@@ -43,6 +43,7 @@ namespace strata::poly {
 
 class Shards;
 struct Likeliest;
+struct PoolClassPlan;
 
 /// The attention caches could not grow to the rows asked for (balanced Metal: not memory enough beside the experts).
 /// The rows they hold are as they were, so a caller can end the answers that needed more and go on.
@@ -1575,6 +1576,11 @@ protected:
                cold_lut_entries_[(size_t) il * (size_t) n_expert_ + (size_t) e].gate != nullptr;
     }
     bool attach_cold_lut(int il, int e, CpuExpert& ce) const;
+
+private:
+    void activate_cold_pool(size_t slots, size_t alloc_bytes,
+                            const std::vector<PoolClassPlan>* commit_classes = nullptr);
+    bool init_unbounded_cold_pool(bool lazy);
 };
 
 }  // namespace strata::poly
