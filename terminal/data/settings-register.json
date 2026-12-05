@@ -23816,6 +23816,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_SMALL_OS_MIB",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 1780,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "on",
+   "code_default": "1536",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Overrides the balanced Metal OS headroom reserve in MiB on <= 20 GiB unified-memory Macs (default 1536 MiB; 0 disables).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_SPIN",
    "backends": [
     "metal"
