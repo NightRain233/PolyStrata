@@ -357,6 +357,30 @@ void bell_add_defer(const ExpertBell* bell, uint32_t* seq, const float* hy_imm, 
                     const float* hy_def0, const float* hy_def1, float* def_acc, int n, void* stream);
 /// Pokes bell->ack = seq from a CUDA/HIP stream after its preceding D2H writes are visible to the peer.
 void bell_ack(ExpertBell* bell, uint32_t seq, void* stream);
+#if defined(STRATA_GPU_METAL)
+constexpr int kMetalBellMaxJobs = 64;
+/// One MoE layer's shared-memory doorbell slot on Metal (unified memory, synchronized via MTLSharedEvent).
+struct MetalBellSlot {
+    int32_t il;
+    int32_t n;
+    int32_t n_used;
+    int32_t n_jobs;
+    int32_t tail_skipped;
+    int32_t has_cpu;
+    int32_t all_ids[kMetalBellMaxJobs];
+    int32_t job_row[kMetalBellMaxJobs];
+    int32_t job_e[kMetalBellMaxJobs];
+    int32_t job_k[kMetalBellMaxJobs];
+    float job_w[kMetalBellMaxJobs];
+};
+/// Scans n * n_used picks against `table` (device pointers, null = miss), writes `bell_ids` (-1 for misses/skips),
+/// populates `slot`, and copies `xn` into `bell_x` when n_jobs > 0.
+void metal_bell_ring(const void* const* table, const int32_t* ids, const float* wts, const float* xn,
+                     int32_t* bell_ids, MetalBellSlot* slot, float* bell_x, int il, int n, int n_used, int n_embd,
+                     int tail_skip, float skip_weight, int route_top, void* stream);
+/// Adds `bell_cpu` into `fo` (total_floats floats) when slot->has_cpu != 0.
+void metal_bell_add(const MetalBellSlot* slot, const float* bell_cpu, float* fo, int total_floats, void* stream);
+#endif
 /// copy2() with a third run.  CUDA and HIP only.
 void copy3(const void* x0, void* y0, int n0, const void* x1, void* y1, int n1, const void* x2, void* y2, int n2,
            void* stream);

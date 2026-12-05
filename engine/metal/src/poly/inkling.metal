@@ -1167,8 +1167,10 @@ kernel void ink_situ(constant SituArgs& a [[buffer(0)]], uint2 g [[thread_positi
     float sg = 1, su = 1;
     if (a.p[2] || a.p[3]) {
         const int e = a.p[4] ? static_cast<device int*>(a.p[4])[r] : a.e[r];
-        if (a.p[2]) sg = static_cast<device float*>(a.p[2])[e];
-        if (a.p[3]) su = static_cast<device float*>(a.p[3])[e];
+        if (e >= 0) {
+            if (a.p[2]) sg = static_cast<device float*>(a.p[2])[e];
+            if (a.p[3]) su = static_cast<device float*>(a.p[3])[e];
+        }
     }
     const float gv = row[i] * sg;
     float u = row[a.n + i] * su;
@@ -1184,8 +1186,10 @@ kernel void ink_situ_half(constant SituArgs& a [[buffer(0)]], uint2 g [[thread_p
     float sg = 1, su = 1;
     if (a.p[2] || a.p[3]) {
         const int e = a.p[4] ? static_cast<device int*>(a.p[4])[r] : a.e[r];
-        if (a.p[2]) sg = static_cast<device float*>(a.p[2])[e];
-        if (a.p[3]) su = static_cast<device float*>(a.p[3])[e];
+        if (e >= 0) {
+            if (a.p[2]) sg = static_cast<device float*>(a.p[2])[e];
+            if (a.p[3]) su = static_cast<device float*>(a.p[3])[e];
+        }
     }
     const float gv = row[i] * sg;
     float u = row[a.n + i] * su;

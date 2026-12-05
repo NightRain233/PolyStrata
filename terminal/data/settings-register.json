@@ -35064,7 +35064,8 @@
   {
    "name": "STRATA_POLY_BELL",
    "backends": [
-    "cuda-hip"
+    "cuda-hip",
+    "metal"
    ],
    "reads": [
     {

@@ -224,7 +224,15 @@ kernel void poly_mul(constant QArgs& a [[buffer(0)]],uint3 group [[threadgroup_p
         no=int(outputs[mj]);
         yrow=0;
     }
-    else if(a.kind==1) { w=static_cast<device const uchar* device const*>(a.p[0])[static_cast<device int*>(a.p[3])[row]]+a.offset; }
+    else if(a.kind==1) {
+        const int eid=static_cast<device int*>(a.p[3])[row];
+        if(eid<0) {
+            const int o0=int(gx)*NR,nr=NR==1?1:min(NR,no-o0);
+            if(lane<uint(nr)) out_y[yrow*a.ystride+o0+lane]=0.0f;
+            return;
+        }
+        w=static_cast<device const uchar* device const*>(a.p[0])[eid]+a.offset;
+    }
     else if(a.kind==2 || a.kind==6) {
         if(a.kind==6 && a.p[4]) row+=static_cast<device int*>(a.p[4])[group.z];
         if(row>=uint(a.rows)) return;
@@ -457,10 +465,15 @@ kernel void poly_mul_k1(constant QArgs& a [[buffer(0)]],uint3 group [[threadgrou
                         uint lane [[thread_index_in_threadgroup]]) {
     constexpr int NR=4;
     const uint row=group.y,gx=group.x;
-    device const uchar* w=static_cast<device const uchar* device const*>(a.p[0])[static_cast<device int*>(a.p[3])[row]]+a.offset;
+    const int eid=static_cast<device int*>(a.p[3])[row];
     device float* out_y=static_cast<device float*>(a.p[2]);
-    device const uchar* x=static_cast<device uchar*>(a.p[1])+ulong(row/a.every)*a.xstride;
     const int o0=int(gx)*NR;
+    if(eid<0) {
+        if(lane<uint(NR)) out_y[ulong(row)*a.ystride+o0+lane]=0.0f;
+        return;
+    }
+    device const uchar* w=static_cast<device const uchar* device const*>(a.p[0])[eid]+a.offset;
+    device const uchar* x=static_cast<device uchar*>(a.p[1])+ulong(row/a.every)*a.xstride;
     const ulong per=ulong(a.ni/QK);
     device const Block* weights=reinterpret_cast<device const Block*>(w)+ulong(o0)*per;
     float acc[NR]={0.f,0.f,0.f,0.f};
@@ -662,10 +675,16 @@ kernel void poly_mul_k1g(constant QArgs& a [[buffer(0)]],uint3 group [[threadgro
     if(g>=grp->n_groups) return;
     const int eid=grp->expert_id[g];
     const int s0=grp->start[g], s1=grp->start[g+1];
-    device const uchar* w=static_cast<device const uchar* device const*>(a.p[0])[eid]+a.offset;
     device float* out_y=static_cast<device float*>(a.p[2]);
-    device const uchar* xbase=static_cast<device const uchar*>(a.p[1]);
     const int o0=int(group.x)*NR;
+    if(eid<0) {
+        if(lane<uint(NR)) {
+            for(int c=s0;c<s1;++c) out_y[ulong(grp->member[c])*a.ystride+o0+lane]=0.0f;
+        }
+        return;
+    }
+    device const uchar* w=static_cast<device const uchar* device const*>(a.p[0])[eid]+a.offset;
+    device const uchar* xbase=static_cast<device const uchar*>(a.p[1]);
     const ulong per=ulong(a.ni/QK);
     device const Block* weights=reinterpret_cast<device const Block*>(w)+ulong(o0)*per;
 

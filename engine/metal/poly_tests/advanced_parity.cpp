@@ -1,4 +1,5 @@
 #include "test_utils.hpp"
+#include "strata/gpu/metal.hpp"
 #include "strata/poly/kernels.hpp"
 #include <algorithm>
 #include <numeric>
@@ -74,4 +75,132 @@ int latent_attention(){
  dsa_attend(nullptr,Q.as(),C.as<uint16_t>(),SEL.as<int>(),stride,top,kpool,pos,rows,dense,nullptr,nullptr,32,O.as(),dim,heads,1.f/16,nullptr);
  return compare(O.read(q.size()),ref,"GLM dense/sparse latent attention");
 }
-int main(){try{return hyper()+recurrence(32,3)+recurrence(128,33)+recurrence(256,2)+indexer(128,3)+indexer(256,64)+latent_attention()?1:0;}catch(const std::exception& e){std::fprintf(stderr,"%s\n",e.what());return 2;}}
+int metal_doorbell() {
+    int bad = 0;
+    g::Stream stream = nullptr;
+    ck(g::stream_create(&stream));
+    constexpr int n = 2, n_used = 4, n_embd = 64, n_exp = 8;
+    // Experts 0, 2, 5 cached (non-null dummy pointers); 1, 3, 4, 6, 7 missing (nullptr).
+    Buffer dummy_w(64);
+    std::vector<const void*> tab(n_exp, nullptr);
+    tab[0] = dummy_w.ptr;
+    tab[2] = dummy_w.ptr;
+    tab[5] = dummy_w.ptr;
+    Buffer d_tab(tab.size() * sizeof(void*));
+    d_tab.put(tab.data(), tab.size() * sizeof(void*));
+
+    // Layer 0 picks: row 0 -> {0(hit), 1(miss,0.3), 3(miss,0.05), 5(hit)}
+    //                row 1 -> {2(hit), 4(miss,0.2), 1(miss,0.02), 6(miss,0.04)}
+    // With skip_weight=0.10: expert 1 has rel 0.3 >= 0.10 on row 0 so BOTH row 0 and row 1 uses of expert 1 are KEPT!
+    // Expert 3 (rel 0.05) and expert 6 (rel 0.04) are skipped; expert 4 (rel 0.2) is kept.
+    std::vector<int32_t> ids0 = {0, 1, 3, 5, 2, 4, 1, 6};
+    std::vector<float> wts0 = {0.55f, 0.30f, 0.05f, 0.10f, 0.74f, 0.20f, 0.02f, 0.04f};
+    // Layer 1 picks: all hits {0, 2, 5, 0, 5, 2, 0, 5}
+    std::vector<int32_t> ids1 = {0, 2, 5, 0, 5, 2, 0, 5};
+    std::vector<float> wts1(n * n_used, 0.25f);
+
+    auto xn = values(n * n_embd, 0.5f);
+    auto fo_init = values(n * n_embd, 1.0f);
+    Buffer d_ids0(ids0.size() * 4), d_wts0(wts0), d_ids1(ids1.size() * 4), d_wts1(wts1);
+    d_ids0.put(ids0.data(), ids0.size() * 4);
+    d_ids1.put(ids1.data(), ids1.size() * 4);
+    Buffer d_xn(xn), d_bell_ids(kMetalBellMaxJobs * 4), d_slots(2 * sizeof(MetalBellSlot));
+    Buffer d_bell_x(n * n_embd * 4), d_bell_cpu(n * n_embd * 4), d_fo(fo_init);
+
+    auto* h_slots = static_cast<MetalBellSlot*>(g::host_view(d_slots.ptr));
+    auto* h_bx = static_cast<float*>(g::host_view(d_bell_x.ptr));
+    auto* h_bcpu = static_cast<float*>(g::host_view(d_bell_cpu.ptr));
+
+    // Capture a 2-slot doorbell graph (verifying ICB segmentation + MTLSharedEvent signal/wait replay)
+    ck(g::begin_capture(stream));
+    metal_bell_ring(d_tab.as<const void*>(), d_ids0.as<int32_t>(), d_wts0.as(), d_xn.as(),
+                    d_bell_ids.as<int32_t>(), static_cast<MetalBellSlot*>(d_slots.ptr) + 0, d_bell_x.as(),
+                    /*il=*/3, n, n_used, n_embd, /*tail_skip=*/0, /*skip_weight=*/0.10f, /*route_top=*/0, stream);
+    ck(g::metal::bell_record_signal(stream, 1));
+    ck(g::metal::bell_record_wait(stream, 2));
+    metal_bell_add(static_cast<MetalBellSlot*>(d_slots.ptr) + 0, d_bell_cpu.as(), d_fo.as(), n * n_embd, stream);
+
+    metal_bell_ring(d_tab.as<const void*>(), d_ids1.as<int32_t>(), d_wts1.as(), d_xn.as(),
+                    d_bell_ids.as<int32_t>(), static_cast<MetalBellSlot*>(d_slots.ptr) + 1, d_bell_x.as(),
+                    /*il=*/4, n, n_used, n_embd, /*tail_skip=*/0, /*skip_weight=*/0.10f, /*route_top=*/0, stream);
+    ck(g::metal::bell_record_signal(stream, 3));
+    ck(g::metal::bell_record_wait(stream, 4));
+    metal_bell_add(static_cast<MetalBellSlot*>(d_slots.ptr) + 1, d_bell_cpu.as(), d_fo.as(), n * n_embd, stream);
+    g::Graph gr = nullptr;
+    ck(g::end_capture(stream, &gr));
+    g::GraphExec ex = nullptr;
+    ck(g::graph_instantiate(&ex, gr));
+    ck(g::graph_destroy(gr));
+
+    for (int rep = 0; rep < 2; ++rep) {
+        d_fo.put(fo_init.data(), fo_init.size() * 4);
+        const uint64_t base = g::metal::bell_begin_pass(stream, 2);
+        ck(g::graph_launch(ex, stream));
+        ck(g::metal::submit(stream));
+
+        if (!g::metal::bell_wait_host(stream, base + 1, 5000)) { ++bad; break; }
+        const MetalBellSlot& s0 = h_slots[0];
+        if (s0.il != 3 || s0.n != n || s0.n_used != n_used || s0.n_jobs != 3 || s0.tail_skipped != 2) ++bad;
+        // Expected kept jobs: (row=0, e=1), (row=1, e=4), (row=1, e=1)
+        if (s0.n_jobs == 3 &&
+            (s0.job_row[0] != 0 || s0.job_e[0] != 1 || s0.job_row[1] != 1 || s0.job_e[1] != 4 ||
+             s0.job_row[2] != 1 || s0.job_e[2] != 1)) ++bad;
+        for (int i = 0; i < n * n_embd; ++i) {
+            if (h_bx[i] != xn[i]) { ++bad; break; }
+            h_bcpu[i] = float(rep + 1) * 0.25f * float(i % 7);
+        }
+        h_slots[0].has_cpu = 1;
+        g::metal::bell_signal_host(stream, base + 2);
+
+        if (!g::metal::bell_wait_host(stream, base + 3, 5000)) { ++bad; break; }
+        if (h_slots[1].il != 4 || h_slots[1].n_jobs != 0 || h_slots[1].tail_skipped != 0) ++bad;
+        // Poison bell_cpu, set has_cpu = 0 -> bell_add must NOT touch fo!
+        for (int i = 0; i < n * n_embd; ++i) h_bcpu[i] = 12345.0f;
+        h_slots[1].has_cpu = 0;
+        g::metal::bell_signal_host(stream, base + 4);
+
+        ck(g::stream_synchronize(stream));
+        std::vector<float> ref(n * n_embd);
+        for (int i = 0; i < n * n_embd; ++i) ref[i] = fo_init[i] + float(rep + 1) * 0.25f * float(i % 7);
+        bad += compare(d_fo.read(n * n_embd), ref, "Metal doorbell graph ping-pong", 1e-6f);
+    }
+
+    // Verify bell_unwind_host unblocks cleanly and subsequent bell_begin_pass remains monotonic.
+    const uint64_t ubase = g::metal::bell_begin_pass(stream, 2);
+    g::metal::bell_unwind_host(stream, ubase + 4);
+    const uint64_t next_base = g::metal::bell_begin_pass(stream, 1);
+    if (next_base < ubase + 4) ++bad;
+
+    // Verify route_rows() maps host_alloc (pinned) destination buffers identically to device buffers.
+    {
+        const int r_exp = 16, r_used = 4, r_rows = 2;
+        auto logits = values(r_rows * r_exp, 0.37f);
+        Buffer d_logits(logits), d_ids_out(r_rows * r_used * 4), d_wts_out(r_rows * r_used * 4);
+        int32_t* h_ids = nullptr;
+        float* h_wts = nullptr;
+        ck(g::host_alloc(&h_ids, r_rows * r_used * 4, g::kHostAllocMapped));
+        ck(g::host_alloc(&h_wts, r_rows * r_used * 4, g::kHostAllocMapped));
+        std::fill_n(h_ids, r_rows * r_used, -99);
+        std::fill_n(h_wts, r_rows * r_used, -99.0f);
+
+        route_rows(d_logits.as(), r_exp, r_used, r_rows, /*gate=*/0, 1.0f, nullptr, nullptr, true, 1.0f,
+                   d_ids_out.as<int32_t>(), d_wts_out.as(), stream);
+        route_rows(d_logits.as(), r_exp, r_used, r_rows, /*gate=*/0, 1.0f, nullptr, nullptr, true, 1.0f,
+                   h_ids, h_wts, stream);
+        ck(g::stream_synchronize(stream));
+
+        auto ref_ids = d_ids_out.read<int32_t>(r_rows * r_used);
+        auto ref_wts = d_wts_out.read(r_rows * r_used);
+        for (int i = 0; i < r_rows * r_used; ++i) {
+            if (h_ids[i] != ref_ids[i] || h_wts[i] != ref_wts[i]) ++bad;
+        }
+        ck(g::free_host(h_ids));
+        ck(g::free_host(h_wts));
+    }
+
+    ck(g::graph_exec_destroy(ex));
+    ck(g::stream_destroy(stream));
+    std::printf("Metal doorbell: %d errors\n", bad);
+    return bad;
+}
+int main(){try{return hyper()+recurrence(32,3)+recurrence(128,33)+recurrence(256,2)+indexer(128,3)+indexer(256,64)+latent_attention()+metal_doorbell()?1:0;}catch(const std::exception& e){std::fprintf(stderr,"%s\n",e.what());return 2;}}

@@ -130,3 +130,128 @@ KERNEL(poly_dsv4_attend){
     for(int j=0;j<64 && int(t+j*32)<dim;++j)F(5)[(ulong(g.y)*heads+g.x)*dim+t+j*32]=acc[j]/sum;
 }
 KERNEL(poly_permute){int i=g.x*256+t,n=a.n[0],groups=a.n[1],rows=a.n[2];if(i>=n*groups*rows)return;int d=i%n,h=(i/n)%groups,r=i/(n*groups);ulong other=(ulong(h)*rows+r)*n+d;if(a.n[3])F(1)[i]=F(0)[other];else F(1)[other]=F(0)[i];}
+constexpr constant int kMetalBellMaxJobs = 64;
+struct MetalBellSlot {
+    int il;
+    int n;
+    int n_used;
+    int n_jobs;
+    int tail_skipped;
+    int has_cpu;
+    int all_ids[kMetalBellMaxJobs];
+    int job_row[kMetalBellMaxJobs];
+    int job_e[kMetalBellMaxJobs];
+    int job_k[kMetalBellMaxJobs];
+    float job_w[kMetalBellMaxJobs];
+};
+KERNEL(poly_metal_bell_ring) {
+    threadgroup int s_m_row[kMetalBellMaxJobs];
+    threadgroup int s_m_e[kMetalBellMaxJobs];
+    threadgroup int s_m_k[kMetalBellMaxJobs];
+    threadgroup float s_m_w[kMetalBellMaxJobs];
+    threadgroup float s_m_rel[kMetalBellMaxJobs];
+    threadgroup int s_n_jobs;
+    const int il = a.n[0], n = a.n[1], n_used = a.n[2], n_embd = a.n[3];
+    const int tail_skip = a.n[4], route_top = a.n[5];
+    const float skip_weight = a.f[0];
+    if (t == 0u) {
+        device const ulong* table = static_cast<device const ulong*>(a.p[0]);
+        device const int* ids = I(1);
+        device const float* wts = F(2);
+        device int* bell_ids = I(4);
+        device MetalBellSlot* slot = static_cast<device MetalBellSlot*>(a.p[5]);
+        int n_miss = 0;
+        int tail_skipped = 0;
+        for (int row = 0; row < n; ++row) {
+            const int base = row * n_used;
+            float w_all = 0.0f;
+            for (int k = 0; k < n_used; ++k) w_all += wts[base + k];
+            for (int k = 0; k < n_used; ++k) {
+                const int r = base + k;
+                if (r >= kMetalBellMaxJobs) break;
+                if (route_top > 0 && k >= route_top) {
+                    slot->all_ids[r] = -1;
+                    bell_ids[r] = -1;
+                    ++tail_skipped;
+                    continue;
+                }
+                const int e = ids[r];
+                slot->all_ids[r] = e;
+                if (e >= 0 && table[e] != 0ul) {
+                    bell_ids[r] = e;
+                } else {
+                    bell_ids[r] = -1;
+                    if (e >= 0 && n_miss < kMetalBellMaxJobs) {
+                        s_m_row[n_miss] = row;
+                        s_m_e[n_miss] = e;
+                        s_m_k[n_miss] = k;
+                        s_m_w[n_miss] = wts[r];
+                        s_m_rel[n_miss] = w_all > 0.0f ? wts[r] / w_all : 1.0f;
+                        ++n_miss;
+                    }
+                }
+            }
+        }
+        int n_jobs = 0;
+        if (skip_weight > 0.0f) {
+            for (int i = 0; i < n_miss; ++i) {
+                bool low = true;
+                for (int j = 0; j < n_miss && low; ++j)
+                    low = (s_m_e[j] != s_m_e[i]) || (s_m_rel[j] < skip_weight);
+                if (low) {
+                    ++tail_skipped;
+                } else {
+                    slot->job_row[n_jobs] = s_m_row[i];
+                    slot->job_e[n_jobs] = s_m_e[i];
+                    slot->job_k[n_jobs] = s_m_k[i];
+                    slot->job_w[n_jobs] = s_m_w[i];
+                    ++n_jobs;
+                }
+            }
+        } else if (tail_skip > 0) {
+            for (int i = 0; i < n_miss; ++i) {
+                bool low = true;
+                for (int j = 0; j < n_miss && low; ++j)
+                    low = (s_m_e[j] != s_m_e[i]) || (s_m_k[j] >= tail_skip);
+                if (low) {
+                    ++tail_skipped;
+                } else {
+                    slot->job_row[n_jobs] = s_m_row[i];
+                    slot->job_e[n_jobs] = s_m_e[i];
+                    slot->job_k[n_jobs] = s_m_k[i];
+                    slot->job_w[n_jobs] = s_m_w[i];
+                    ++n_jobs;
+                }
+            }
+        } else {
+            for (int i = 0; i < n_miss; ++i) {
+                slot->job_row[i] = s_m_row[i];
+                slot->job_e[i] = s_m_e[i];
+                slot->job_k[i] = s_m_k[i];
+                slot->job_w[i] = s_m_w[i];
+            }
+            n_jobs = n_miss;
+        }
+        slot->il = il;
+        slot->n = n;
+        slot->n_used = n_used;
+        slot->n_jobs = n_jobs;
+        slot->tail_skipped = tail_skipped;
+        slot->has_cpu = 0;
+        s_n_jobs = n_jobs;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (s_n_jobs > 0) {
+        const int total = n * n_embd;
+        device const float* xn = F(3);
+        device float* bell_x = F(6);
+        for (int i = int(t); i < total; i += 256) bell_x[i] = xn[i];
+    }
+}
+KERNEL(poly_metal_bell_add) {
+    device const MetalBellSlot* slot = static_cast<device const MetalBellSlot*>(a.p[0]);
+    if (slot->has_cpu == 0) return;
+    const int i = int(g.x) * 256 + int(t);
+    if (i >= a.n[0]) return;
+    F(2)[i] += F(1)[i];
+}
