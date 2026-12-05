@@ -1081,7 +1081,12 @@ protected:
     void settle_swaps();
     virtual void clear_arch_graphs() {}
 #if defined(STRATA_GPU_METAL)
+    static constexpr uint64_t kMetalSmallRamBytes = uint64_t(20) << 30;
+    static uint64_t metal_system_ram_bytes();
     virtual std::optional<uint64_t> metal_host_available() const;
+    virtual uint64_t metal_host_total_bytes() const;
+    bool metal_small_ram() const;
+    bool metal_use_host_budget() const;
     size_t metal_host_headroom();
     void metal_invalidate_graphs();
     void metal_sync_memory();

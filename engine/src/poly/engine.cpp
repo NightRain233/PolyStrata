@@ -76,6 +76,7 @@
 #endif
 #if defined(__APPLE__)
 #include <sys/mman.h>
+#include <sys/sysctl.h>
 #endif
 
 namespace strata::poly {
@@ -1776,13 +1777,49 @@ namespace {
 constexpr size_t kMetalHostReserve = size_t(4) << 30;
 constexpr size_t kMetalGrowthMargin = size_t(512) << 20;
 constexpr size_t kMetalRefillCushion = size_t(256) << 20;
+constexpr size_t kMetalSmallRamOsHeadroom = size_t(1536) << 20;
+
+size_t metal_small_ram_os_headroom(bool small_ram) {
+    if (!small_ram || strata::core::memory_limit_bytes() != 0) return 0;
+    if (const char* v = std::getenv("STRATA_METAL_SMALL_OS_MIB"); v && *v) {
+        char* end = nullptr;
+        const long long parsed = std::strtoll(v, &end, 10);
+        if (end != v && *end == '\0' && parsed >= 0 && uint64_t(parsed) <= (SIZE_MAX >> 20))
+            return size_t(parsed) << 20;
+    }
+    return kMetalSmallRamOsHeadroom;
+}
+}
+
+uint64_t Engine::metal_system_ram_bytes() {
+#if defined(__APPLE__)
+    uint64_t mem = 0;
+    size_t len = sizeof(mem);
+    if (sysctlbyname("hw.memsize", &mem, &len, nullptr, 0) == 0 && len == sizeof(mem)) return mem;
+#endif
+    return 0;
 }
 
 std::optional<uint64_t> Engine::metal_host_available() const {
     return strata::core::available_host_bytes();
 }
 
+uint64_t Engine::metal_host_total_bytes() const {
+    return metal_system_ram_bytes();
+}
+
+bool Engine::metal_small_ram() const {
+    const uint64_t total = metal_host_total_bytes();
+    return total > 0 && total <= kMetalSmallRamBytes;
+}
+
+bool Engine::metal_use_host_budget() const {
+    if (strata::core::memory_limit_bytes() != 0) return true;
+    return !metal_small_ram();
+}
+
 size_t Engine::metal_host_headroom() {
+    if (!metal_use_host_budget()) return SIZE_MAX;
     const auto memory = metal_host_available();
     if (memory) return *memory > kMetalHostReserve ? size_t(*memory - kMetalHostReserve) : 0;
     if (!metal_host_warning_) {
@@ -1847,14 +1884,17 @@ bool Engine::metal_mind_memory() {
     size_t free_b = 0, total_b = 0;
     ck(cudaMemGetInfo(&free_b, &total_b), "balanced Metal budget");
     const size_t reserve = size_t(std::max(reserve_mib_, 256)) << 20;
+    const size_t os_headroom = metal_small_ram_os_headroom(metal_small_ram());
+    const size_t eff_reserve = reserve > SIZE_MAX - os_headroom ? SIZE_MAX : reserve + os_headroom;
     const size_t held = metal_cache_bytes_;
     const size_t available = free_b > SIZE_MAX - held ? SIZE_MAX : free_b + held;
-    size_t target = available > reserve ? available - reserve : 0;
-    const auto host = metal_host_available();
+    size_t target = available > eff_reserve ? available - eff_reserve : 0;
+    const bool use_host = metal_use_host_budget();
+    const auto host = use_host ? metal_host_available() : std::nullopt;
     if (host) {
         const size_t host_total = *host > SIZE_MAX - held ? SIZE_MAX : size_t(*host) + held;
         target = std::min(target, host_total > kMetalHostReserve ? host_total - kMetalHostReserve : 0);
-    } else {
+    } else if (use_host) {
         (void) metal_host_headroom(); // issue the one-time fallback diagnostic
     }
     if (target < held) {
@@ -1896,7 +1936,9 @@ void Engine::metal_cover(int64_t end) {
         size_t free_b = 0, total_b = 0;
         ck(cudaMemGetInfo(&free_b, &total_b), "growing Metal attention cache");
         const size_t reserve = size_t(std::max(reserve_mib_, 256)) << 20;
-        return std::min(free_b > reserve ? free_b - reserve : 0, metal_host_headroom());
+        const size_t os_headroom = metal_small_ram_os_headroom(metal_small_ram());
+        const size_t eff_reserve = reserve > SIZE_MAX - os_headroom ? SIZE_MAX : reserve + os_headroom;
+        return std::min(free_b > eff_reserve ? free_b - eff_reserve : 0, metal_host_headroom());
     };
     size_t room = headroom();
     bool reduced = false;
@@ -3002,10 +3044,18 @@ void Engine::fill_expert_cache() {
         }
         metal_cap = metal_cache_limit_ != SIZE_MAX ? metal_cache_limit_ : metal_host_headroom();
         arena = std::min(arena, metal_cap > 256 ? metal_cap - 256 : 0);
+        if (expert_cap_ < 0 && metal_cache_limit_ == SIZE_MAX) {
+            const size_t os_headroom = metal_small_ram_os_headroom(metal_small_ram());
+            if (os_headroom > 0) {
+                const size_t eff_reserve = reserve > SIZE_MAX - os_headroom ? SIZE_MAX : reserve + os_headroom;
+                const size_t small_cap = free_b > eff_reserve ? free_b - eff_reserve : 0;
+                arena = std::min(arena, small_cap);
+            }
+        }
         if (arena < all) {
             if (mmq_ && !stage_) metal_stage_need += stage_bytes_ + 256 + kTail + 2 * chunk_bytes_;
-            if (!swap_ && opt_.expert_swaps != 0)   // -1 is decided after the cache is filled: as many as it can be
-                metal_stage_need += (size_t) (opt_.expert_swaps < 0 ? default_swaps() : opt_.expert_swaps) * slot_max_;
+            if (!swap_ && opt_.expert_swaps != 0)   // start_swaps() allocates kSwapPins pinned buffers, not expert_swaps
+                metal_stage_need += (size_t) kSwapPins * slot_max_;
             if (metal_cache_limit_ == SIZE_MAX && !recorded_)
                 metal_stage_need += size_t(scratch_at_) * sizeof(float) + state_n_ * sizeof(float) + (size_t(512) << 20);
             else if (arena > (size_t(512) << 20))
@@ -4174,9 +4224,14 @@ void Engine::load(const Options& o) {
 #endif
     load_geometry();
 #if defined(STRATA_GPU_METAL)
+    const char* kv_name = opt_.kv_format == KvFmt::kQ8_0  ? "q8_0"
+                        : opt_.kv_format == KvFmt::kQ4_0  ? "q4_0"
+                        : opt_.kv_format == KvFmt::kFp8   ? "fp8"
+                        : opt_.kv_format == KvFmt::kInt8  ? "int8"
+                        : opt_.kv_format == KvFmt::kInt8K ? "int8k"
+                                                          : "fp16";
     std::fprintf(stderr, "strata-poly: Metal optimize=%s memory=%s kv=%s\n",
-                 opt_.metal_optimize ? "on" : "off", opt_.metal_balanced ? "balanced" : "legacy",
-                 opt_.kv_format == KvFmt::kQ8_0 ? "q8_0" : opt_.kv_format == KvFmt::kQ4_0 ? "q4_0" : "fp16");
+                 opt_.metal_optimize ? "on" : "off", opt_.metal_balanced ? "balanced" : "legacy", kv_name);
 #endif
     if (block_ != dg_.get()) dg_.reset();
     hi_ = end_ < 0 ? n_layer_ : end_;
@@ -4428,6 +4483,11 @@ void Engine::load(const Options& o) {
         for (int pct : {70, 75, 80, 85, 90, 93, 95, 96, 97, 98, 99})
             std::fprintf(stderr, "strata-poly: STRATA_COVER_DUMP: %d%% of the use outside VRAM in %zu MiB, of %zu MiB "
                                  "outside\n", pct, covering(pct) >> 20, outside_bytes_ >> 20);
+#if defined(STRATA_GPU_METAL)
+    // On <= 20 GiB unified-memory Macs, duplicating cold experts into a 1 GiB anonymous RAM pool competes
+    // directly with Metal's working set; leave them file-mapped unless --ram-experts-mib was set explicitly.
+    if (opt_.ram_experts_mib < -1 && metal_small_ram()) opt_.ram_experts_mib = -1;
+#endif
     if (opt_.ram_experts_mib < -1) {
         constexpr size_t kRamHeadroom = size_t(4) << 30;
         size_t avail = ram_available();
@@ -4613,8 +4673,13 @@ void Engine::load(const Options& o) {
     if (!aside_) aside_ = std::make_unique<Aside>();
     if (opt_.defer_rank >= 0 && !defer_aside_) defer_aside_ = std::make_unique<Aside>();
     // save_state()'s pinned memory, and read()'s for the checkpoints inside a read, with the load: made at the
-    // first checkpoint, it held a request up 32 ms
+    // first checkpoint, it held a request up 32 ms.  On balanced Metal UMA, GPU buffers are shared memory so
+    // save_state() copies straight to the caller's buffer without staging through h_state_.
+#if defined(STRATA_GPU_METAL)
+    if (!opt_.metal_balanced && !h_state_) {
+#else
     if (!h_state_) {
+#endif
         h_state_bytes_ = card_state_bytes();
         h_state_ = (uint8_t*) hmalloc(h_state_bytes_, "pinned memory");
         cudaEvent_t ev = nullptr;
@@ -5165,6 +5230,21 @@ void Engine::refreeze_experts() {
 void Engine::save_state(uint8_t* dst) {
     OnCard here(device_, split_);
     const size_t bytes = card_state_bytes();
+#if defined(STRATA_GPU_METAL)
+    if (opt_.metal_balanced) {
+        // On Metal UMA, buffers are storageModeShared: once the stream is idle, encode_copy() reads straight
+        // from shared memory into dst via std::memcpy without allocating a duplicate h_state_ buffer.
+        // The trailing sync guarantees completion if dst itself is a registered/pinned Metal buffer (blit path),
+        // and is a no-op when no command buffer was opened.
+        ck(cudaStreamSynchronize(cs(st_)), "save state");
+        for (int il = 0; il < (int) layers_.size(); ++il)
+            if (runs(il)) save_layer(il, pos_, dst);
+        save_last(dst);
+        ck(cudaStreamSynchronize(cs(st_)), "save state");
+        if (next_) next_->save_state(dst + bytes);
+        return;
+    }
+#endif
     if (h_state_bytes_ < bytes) {
         hfree(h_state_);
         h_state_ = nullptr;
@@ -5202,6 +5282,9 @@ void Engine::state_out(const uint8_t* from, uint8_t* to) {
 // still to make, the checkpoints' own (pageable) states the next read fills, and two states more; a checkpoint
 // without one goes straight to its state, as before.
 void Engine::mark_buffers() {
+#if defined(STRATA_GPU_METAL)
+    if (opt_.metal_balanced) return;
+#endif
     const size_t bytes = card_state_bytes();
     if (h_mark_bytes_ < bytes) {   // the states grew: the buffers made for the smaller ones go
         for (uint8_t* p : h_marks_) hfree(p);
@@ -5227,6 +5310,9 @@ void Engine::mark_buffers() {
 // Null for a mark without a state or a buffer (it goes straight to its state).
 std::vector<uint8_t*> Engine::stage_marks(const Mark* marks, int n_marks) {
     std::vector<uint8_t*> staged((size_t) n_marks, nullptr);
+#if defined(STRATA_GPU_METAL)
+    if (opt_.metal_balanced) return staged;
+#endif
     const size_t bytes = card_state_bytes();
     bool first = h_state_bytes_ >= bytes;
     size_t k = 0, with_state = 0;

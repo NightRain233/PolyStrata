@@ -1040,12 +1040,13 @@ void Inkling2::ds_load2() {
         // token (or shortlist) once for all the block's rows, then the best rows are scored exactly
         // (ds2_screen_topk()).  STRATA_DS2_SCREEN=0 turns it off, =1 forces it on.
         const char* env = std::getenv("STRATA_DS2_SCREEN");
+        const bool env_set = env && *env;
 #if defined(STRATA_GPU_METAL)
-        const bool def_on = true;
+        const bool def_on = !metal_small_ram() || ds2_short_n_ > 0;
 #else
         const bool def_on = every_expert_fits() || ds2_short_n_ > 0;
 #endif
-        const bool want = env ? env[0] != '0' : def_on;
+        const bool want = env_set ? env[0] != '0' : def_on;
         const bool head_ok = output_.type == 8u || output_.type == 12u || output_.type == 13u;
         ds2_screen_ = want && head_ok && n_embd_ == 2304;
         if (ds2_screen_) {
@@ -1062,6 +1063,9 @@ void Inkling2::ds_load_single_sync() {
     if (!ds2_) return;   // single-sync GPU accept+propose targets DFlash2's stateless selector
     const char* env = std::getenv("STRATA_SINGLE_SYNC");
     if (env && env[0] == '0') return;
+#if defined(STRATA_GPU_METAL)
+    if ((!env || !*env) && metal_small_ram()) return;
+#endif
     if (next_ || !tok_embd_ || tok_row_ == 0) return;
     const bool type_ok = tok_type_ == kTypeF32 || tok_type_ == 1u || tok_type_ == kTypeBF16 ||
                          tok_type_ == 8u || tok_type_ == 12u || tok_type_ == 13u;
