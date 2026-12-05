@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <limits>
 #include <mutex>
+#include <string_view>
 #include <vector>
 namespace strata::poly::metal_detail {
 namespace {
@@ -32,6 +33,13 @@ bool mm_ready() {
         return gpu::metal::pipeline("poly_mm",mm_source().c_str(),"poly_mm_q4_K_64_64_64_4",error)!=nullptr;
     }();
     return ready;
+}
+bool is_apple10() {
+    static const bool a10=[] {
+        gpu::DeviceProp p{};
+        return gpu::get_device_properties(&p,0)==gpu::kSuccess && std::string_view(p.gcnArchName)=="apple10";
+    }();
+    return a10;
 }
 struct MmTile { int tm=64,tn=64,tk=64,sg=4; };   // mm.metal's tile: rows, outputs, values a step, SIMD groups
 struct MArgs {   // mm.metal's MmArgs
@@ -107,15 +115,70 @@ constexpr size_t kDqMax=size_t(64)<<20;
 constexpr int64_t kDqRows=128;
 }
 namespace {
+bool use_gemm_64() {
+    static const bool on=[] {
+        const char* v=std::getenv("STRATA_METAL_GEMM_64");
+        if(v && *v) return std::string_view(v)=="1";
+        return !is_apple10();
+    }();
+    return on;
+}
+bool is_valid_mm_tile(const MmTile& t) {
+    return (t.tm==64 && t.tn==64 && t.tk==64 && t.sg==4) ||
+           (t.tm==32 && t.tn==64 && t.tk==64 && t.sg==4) ||
+           (t.tm==32 && t.tn==64 && t.tk==64 && t.sg==2) ||
+           (t.tm==64 && t.tn==64 && t.tk==32 && t.sg==4) ||
+           (t.tm==32 && t.tn==64 && t.tk==32 && t.sg==2) ||
+           (t.tm==16 && t.tn==64 && t.tk==64 && t.sg==2) ||
+           (t.tm==16 && t.tn==64 && t.tk==32 && t.sg==2);
+}
+bool parse_mm_tile(const char* s,MmTile& out) {
+    if(!s || !*s) return false;
+    MmTile t{};
+    char extra=0;
+    if(std::sscanf(s,"%d,%d,%d,%d %c",&t.tm,&t.tn,&t.tk,&t.sg,&extra)!=4) return false;
+    if(!is_valid_mm_tile(t)) return false;
+    out=t;
+    return true;
+}
+struct OptMmTile { bool set=false; MmTile tile{}; };
+OptMmTile read_env_mm_tile(const char* env_name) {
+    OptMmTile r{};
+    r.set=parse_mm_tile(std::getenv(env_name),r.tile);
+    return r;
+}
+const OptMmTile& env_mm_tile() {
+    static const OptMmTile r=read_env_mm_tile("STRATA_METAL_MM_TILE");
+    return r;
+}
+const OptMmTile& env_mm_tile_32() {
+    static const OptMmTile r=read_env_mm_tile("STRATA_METAL_MM_TILE_32");
+    return r;
+}
+const OptMmTile& env_mm_tile_16() {
+    static const OptMmTile r=read_env_mm_tile("STRATA_METAL_MM_TILE_16");
+    return r;
+}
+MmTile default_mm_tile() {
+    const auto& e=env_mm_tile();
+    return e.set?e.tile:MmTile{};
+}
 bool mm_allowed=!(std::getenv("STRATA_METAL_MM") && std::string(std::getenv("STRATA_METAL_MM"))=="0");
-MmTile mm_tile;
+MmTile mm_tile=default_mm_tile();
+bool mm_tile_forced=false;
 }
 void allow_mm_rows(bool on) { mm_allowed=on; }
 void set_mm_tile(const char* tile) {
-    mm_tile=MmTile{};
-    if(tile) std::sscanf(tile,"%d,%d,%d,%d",&mm_tile.tm,&mm_tile.tn,&mm_tile.tk,&mm_tile.sg);
+    if(tile) {
+        mm_tile=MmTile{};
+        std::sscanf(tile,"%d,%d,%d,%d",&mm_tile.tm,&mm_tile.tn,&mm_tile.tk,&mm_tile.sg);
+        mm_tile_forced=true;
+    } else {
+        mm_tile=default_mm_tile();
+        mm_tile_forced=false;
+    }
 }
-bool mm_rows(int64_t cols) { return mm_allowed && cols>0 && cols%mm_tile.tk==0 && gpu::metal::optimize() && mm_ready(); }
+bool mm_rows(int64_t cols) { return mm_allowed && cols>0 && mm_tile.tk>0 && cols%mm_tile.tk==0 && gpu::metal::optimize() && mm_ready(); }
 bool mm_gemm_ready() { return mm_allowed && gpu::metal::optimize() && mm_ready(); }
 bool mm_gemm_ex(const void* a,const void* b,float* y,int m,int n,int k,GemmPrec prec,void* s) {
     if(!mm_allowed || m<=0 || n<=0 || k<=0 || !gpu::metal::optimize() || !mm_ready()) return false;
@@ -127,7 +190,7 @@ bool mm_gemm_ex(const void* a,const void* b,float* y,int m,int n,int k,GemmPrec 
         tm=16;tn=32;sg=1;
     } else if(n<=128) {
         tm=16;tn=64;sg=2;
-    } else if(m>=128 && n>=128) {
+    } else if(m>=128 && n>=128 && !use_gemm_64()) {
         tm=128;tn=64;sg=4;
     }
     const char* pfx=prec==GemmPrec::F32?"poly_gemm_float_":
@@ -546,7 +609,7 @@ void Mmq::quantize(const float* x,const int32_t* ids,void* q,int,int64_t cols,in
 }
 bool Mmq::reads_by_index(int,int64_t cols) {
     static const bool on = std::getenv("STRATA_METAL_MM_INDEXED") && std::string(std::getenv("STRATA_METAL_MM_INDEXED")) == "1";
-    return on && mm_rows(cols);
+    return on && mm_rows(cols) && cols%64==0;
 }
 bool Mmq::int8(int,int64_t) { return false; }   // rows in q8_1 or fp16 here, never gemm_iq_i8_quantize's
 void Mmq::mul(const void* w,int type,int64_t nr,int64_t nc,size_t stride,int n,const void* x,
@@ -554,7 +617,7 @@ void Mmq::mul(const void* w,int type,int64_t nr,int64_t nc,size_t stride,int n,c
               const int32_t* from) {
     if(n<=0 || total<=0 || max_rows<=0) return;
     if(!fits(type,nr,nc)) throw std::invalid_argument("Metal MMQ shape");
-    if(from && (!mm_rows(nc) || !bounds)) throw std::logic_error("Metal MMQ reads no rows by index");
+    if(from && (!mm_rows(nc) || nc%64!=0 || !bounds)) throw std::logic_error("Metal MMQ reads no rows by index");
     const size_t half_bytes=size_t(nr)*size_t(nc)*2;
     if(mm_rows(nc) && !bounds && !ids && ld==nr && total>=kDqRows && half_bytes<=kDqMax) {
         if(void* cur_dq=dq_store().ensure(half_bytes)) {
@@ -574,10 +637,30 @@ void Mmq::mul(const void* w,int type,int64_t nr,int64_t nc,size_t stride,int n,c
         MArgs m;m.p[0]=w;m.p[1]=x;m.p[2]=y;m.p[3]=ids;m.p[4]=bounds;m.p[5]=from;
         m.stride=stride;m.row_bytes=quant::row_bytes(type,nc);m.ld=uint64_t(ld);m.ni=int(nc);m.no=int(nr);m.total=int(total);
         const int64_t rows=bounds?max_rows:total;
-        // matrices of 32 rows or fewer (most of Qwen3.6's 256 experts in a batch of 1,024 tokens) leave half of a
-        // 64-row tile empty: the 32-row one.  The products are the same to the bit whatever the tile.
+        // On Apple9 (!is_apple10), matrices of 16 rows or fewer take the 16x64x64x2 tile; 17..32 rows take 32x64x64x2
+        // for iq2_xs/iq3_xxs/iq2_s (half the register pressure of sg=4) and 32x64x64x4 otherwise.  Apple10 keeps its
+        // original 32x64x64x4 / 64x64x64x4 behavior unchanged.  The products are the same to the bit whatever the tile.
         MmTile t=mm_tile;
-        if(rows<=32 && t.tm==64 && t.tn==64 && t.tk==64 && t.sg==4) t.tm=32;
+        if(from) {
+            // Only (64,64,64,4) and (32,64,64,4) are instantiated for poly_mm_idx.
+            t=MmTile{rows<=32?32:64,64,64,4};
+            if(mm_tile_forced && (mm_tile.tm==32 || mm_tile.tm==64) && mm_tile.tn==64 && mm_tile.tk==64 && mm_tile.sg==4)
+                t=mm_tile;
+        } else if(!mm_tile_forced) {
+            const bool default_tile=(t.tm==64 && t.tn==64 && t.tk==64 && t.sg==4);
+            if(rows<=16) {
+                const auto& e16=env_mm_tile_16();
+                if(e16.set && nc%e16.tile.tk==0) t=e16.tile;
+                else if(default_tile && nc%64==0) t=is_apple10()?MmTile{32,64,64,4}:MmTile{16,64,64,2};
+            } else if(rows<=32) {
+                const auto& e32=env_mm_tile_32();
+                if(e32.set && nc%e32.tile.tk==0) t=e32.tile;
+                else if(default_tile) {
+                    const bool q4_iq=(type==17 || type==18 || type==22); // iq2_xs, iq3_xxs, iq2_s
+                    t=(!is_apple10() && q4_iq)?MmTile{32,64,64,2}:MmTile{32,64,64,4};
+                }
+            }
+        }
         const std::string name=std::string(from?"poly_mm_idx_":"poly_mm_")+quant_name(type)+"_"+std::to_string(t.tm)+"_"+std::to_string(t.tn)+"_"+
                                std::to_string(t.tk)+"_"+std::to_string(t.sg);
         if(__builtin_expect(gpu::metal::prof_level()>0,0)) {

@@ -3,6 +3,7 @@
 #include "strata/gpu/metal.hpp"
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
@@ -19,6 +20,8 @@ static void require(bool ok, const char* what) { if (!ok) throw std::runtime_err
 class MemoryEngine final : public strata::poly::Engine {
 public:
     std::optional<uint64_t> host = uint64_t(64) << 30;
+    uint64_t total_ram = uint64_t(64) << 30;
+    std::optional<size_t> mock_metal_used;
     bool fail_rebind = false;
     bool mock_cache = false;
     unsigned resizes = 0;
@@ -41,6 +44,9 @@ public:
     size_t allocations() const { return dev_allocs_.size(); }
     int64_t covered() const { return kv_rows_; }
     size_t headroom() { return metal_host_headroom(); }
+    size_t host_reserve() const { return metal_host_reserve(); }
+    size_t small_cap() const { return metal_small_ram_cap(); }
+    void set_cache_bytes(size_t b) { metal_cache_bytes_ = b; }
     void policy_fixture() {
         mock_cache = true; opt_.gpu_experts = true; n_moe_ = 1; n_expert_ = 2;
         cached_ = 0; metal_cache_bytes_ = size_t(1) << 20;
@@ -109,6 +115,10 @@ public:
     }
 protected:
     std::optional<uint64_t> metal_host_available() const override { return host; }
+    uint64_t metal_host_total_bytes() const override { return total_ram; }
+    size_t metal_current_allocated_bytes() const override {
+        return mock_metal_used ? *mock_metal_used : Engine::metal_current_allocated_bytes();
+    }
     void metal_resize_cache(size_t limit) override {
         if (!mock_cache) { Engine::metal_resize_cache(limit); return; }
         ++resizes; resized_to = limit; metal_cache_bytes_ = limit;
@@ -206,6 +216,103 @@ int main() {
             require(e.mind() && e.resizes == 2, "two high-headroom boundaries did not grow the cache");
             e.freeze_policy(); e.host = 0;
             require(!e.mind() && e.resizes == 2, "memory pressure resized frozen experts");
+        }
+        {
+            // Adaptive <= 24 GiB balanced Metal budget: 1.5 GiB reserve on <= 16 GiB, total_ram/8 on (16, 24] GiB,
+            // 48% hard Metal working-set cap on <= 24 GiB, and 100% unchanged 4 GiB / no cap above 24 GiB or unknown.
+            constexpr uint64_t kGiB = uint64_t(1) << 30;
+            constexpr uint64_t kMiB = uint64_t(1) << 20;
+            MemoryEngine e;
+            e.total_ram = 0;
+            require(e.host_reserve() == 4 * kGiB && e.small_cap() == SIZE_MAX,
+                    "unknown RAM did not keep 4 GiB reserve and uncapped working set");
+            e.total_ram = 24 * kGiB + 1;
+            require(e.host_reserve() == 4 * kGiB && e.small_cap() == SIZE_MAX,
+                    ">24 GiB RAM did not keep 4 GiB reserve and uncapped working set");
+
+            // 16 GiB Apple Silicon Mac
+            const size_t cap16 = size_t((16 * kGiB / 100) * 48 + ((16 * kGiB % 100) * 48) / 100);
+            e.total_ram = 16 * kGiB;
+            require(e.host_reserve() == 1536 * kMiB, "16 GiB Mac host reserve is not 1.5 GiB");
+            require(e.small_cap() == cap16, "16 GiB Mac working-set cap is not 48% of RAM");
+
+            // Busy 16 GB desktop (~2.6 GiB dense+KV used, ~3.5 GiB available host): gets 2.0 GiB headroom (not 0!)
+            const size_t used_dense = size_t(2600) * kMiB;
+            e.mock_metal_used = used_dense;
+            e.host = 3584 * kMiB;
+            require(e.headroom() == 3584 * kMiB - 1536 * kMiB,
+                    "16 GiB busy desktop did not apply 1.5 GiB host reserve");
+
+            // Quiet 16 GB desktop (~9 GiB available host): clamped to 48% hard Metal cap (7.68 GiB - 2.6 GiB)
+            e.host = 9 * kGiB;
+            require(e.headroom() == cap16 - used_dense,
+                    "16 GiB quiet desktop was not clamped by 48% Metal working-set cap");
+
+            // Over-cap Metal usage: 0 headroom even with ample host RAM
+            e.mock_metal_used = 8 * kGiB;
+            e.host = 6 * kGiB;
+            require(e.headroom() == 0, "16 GiB over-cap Metal usage did not yield 0 headroom");
+
+            // Host reading unavailable on 16 GiB Mac still enforces the 48% cap
+            e.mock_metal_used = used_dense;
+            e.host.reset();
+            require(e.headroom() == cap16 - used_dense,
+                    "16 GiB unknown host memory did not enforce 48% Metal working-set cap");
+
+            // metal_mind_memory() on 16 GiB Mac: host-reserve shrink, 48%-cap shrink, and capped 2-sample growth
+            MemoryEngine p16;
+            p16.total_ram = 16 * kGiB;
+            p16.policy_fixture();
+            p16.mock_metal_used = used_dense + (size_t(1) << 20);
+            p16.host = 1536 * kMiB - (uint64_t(512) << 10);
+            require(p16.mind() && p16.resizes == 1 && p16.resized_to == (size_t(512) << 10),
+                    "16 GiB pressure did not shrink by 1.5 GiB host-reserve deficit");
+
+            // Exceeding 48% cap shrinks cache immediately even when host memory looks plentiful
+            const size_t over_cache = size_t(5500) * kMiB;
+            p16.set_cache_bytes(over_cache);
+            p16.mock_metal_used = used_dense + over_cache;
+            p16.host = 6 * kGiB;
+            require(p16.mind() && p16.resizes == 2 && p16.resized_to == cap16 - used_dense,
+                    "16 GiB metal_mind_memory did not shrink cache to 48% cap");
+
+            // Growing from 1 GiB cache on quiet 16 GiB Mac respects 2-sample hysteresis and stops at 48% cap
+            const size_t small_cache = size_t(1) * kGiB;
+            p16.set_cache_bytes(small_cache);
+            p16.mock_metal_used = used_dense + small_cache;
+            p16.host = 8 * kGiB;
+            require(!p16.mind() && p16.resizes == 2, "16 GiB cache grew on first high-headroom sample");
+            require(p16.mind() && p16.resizes == 3 && p16.resized_to == cap16 - used_dense,
+                    "16 GiB cache did not grow cleanly to 48% cap on second sample");
+
+            // 24 GiB Apple Silicon Mac: host reserve = 24 / 8 = 3 GiB, cap = 48% of 24 GiB (~11.52 GiB)
+            const size_t cap24 = size_t((24 * kGiB / 100) * 48 + ((24 * kGiB % 100) * 48) / 100);
+            e.total_ram = 24 * kGiB;
+            e.mock_metal_used = 3 * kGiB;
+            require(e.host_reserve() == 3 * kGiB, "24 GiB Mac host reserve is not 3 GiB");
+            require(e.small_cap() == cap24, "24 GiB Mac working-set cap is not 48% of RAM");
+            e.host = 5 * kGiB;
+            require(e.headroom() == 2 * kGiB, "24 GiB Mac did not apply 3 GiB host reserve");
+            e.host = 14 * kGiB;
+            require(e.headroom() == cap24 - 3 * kGiB, "24 GiB Mac was not clamped by 48% cap");
+
+            // STRATA_METAL_HOST_RESERVE_MIB override
+            struct EnvGuard {
+                const char* key;
+                std::optional<std::string> prev;
+                explicit EnvGuard(const char* k) : key(k) {
+                    if (const char* v = std::getenv(k)) prev = std::string(v);
+                }
+                ~EnvGuard() {
+                    if (prev) setenv(key, prev->c_str(), 1);
+                    else unsetenv(key);
+                }
+            } env_guard("STRATA_METAL_HOST_RESERVE_MIB");
+            e.total_ram = 16 * kGiB;
+            setenv("STRATA_METAL_HOST_RESERVE_MIB", "2048", 1);
+            require(e.host_reserve() == 2 * kGiB, "STRATA_METAL_HOST_RESERVE_MIB override was ignored");
+            unsetenv("STRATA_METAL_HOST_RESERVE_MIB");
+            require(e.host_reserve() == 1536 * kMiB, "unsetting STRATA_METAL_HOST_RESERVE_MIB did not restore 1.5 GiB");
         }
         {
             MemoryEngine legacy(false), whole(true, true);
