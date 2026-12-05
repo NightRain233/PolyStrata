@@ -2603,7 +2603,7 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
             throw std::runtime_error("--basinkv is supported for qwen35moe / clover_moe / qwen4exp models in v1; this is a '" +
                                      name + "' model");
         if (!basinkv_gpu_available())
-            throw std::runtime_error("--basinkv is not supported on this backend (requires CUDA or HIP)");
+            throw std::runtime_error("--basinkv is not supported on this backend (requires CUDA, HIP, or Metal)");
         if (o.kv_resident > 0)
             throw std::runtime_error("--basinkv cannot be combined with --kv-resident");
         if (o.kv_format != KvFmt::kFp16 && o.kv_format != KvFmt::kAuto)
@@ -8715,17 +8715,7 @@ struct SmePrefillEnv {
     bool fp32 = false;
 };
 
-bool metal_has_arm_sme_non_apple10() {
-    static const bool ok = [] {
-        int sme = 0;
-        size_t len = sizeof(sme);
-        if (sysctlbyname("hw.optional.arm.FEAT_SME", &sme, &len, nullptr, 0) != 0 || sme == 0) return false;
-        return !metal_is_apple10();
-    }();
-    return ok;
-}
-
-SmePrefillEnv read_sme_prefill_env(bool metal_optimize, bool all_cached_experts) {
+SmePrefillEnv read_sme_prefill_env() {
     SmePrefillEnv cfg;
     const char* en = std::getenv("STRATA_METAL_SME_PREFILL");
     if (en && *en) {
@@ -8744,11 +8734,11 @@ SmePrefillEnv read_sme_prefill_env(bool metal_optimize, bool all_cached_experts)
                     cfg.share = std::clamp(parsed, 0.0f, 1.0f);
                 }
             } else {
-                cfg.enabled = metal_optimize && metal_has_arm_sme_non_apple10() && !all_cached_experts;
+                cfg.enabled = false;
             }
         }
     } else {
-        cfg.enabled = metal_optimize && metal_has_arm_sme_non_apple10() && !all_cached_experts;
+        cfg.enabled = false;
     }
     if (!cfg.enabled) return cfg;
     if (const char* sh = std::getenv("STRATA_METAL_SME_SHARE"); sh && *sh) {
@@ -8792,7 +8782,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         ck(cudaEventRecord((cudaEvent_t) ev_slot_ready_[slot], cs(up_)), "expert staging");
     };
 #if defined(STRATA_GPU_METAL) && defined(STRATA_HAS_METAL_SME)
-    const SmePrefillEnv sme_env = read_sme_prefill_env(opt_.metal_optimize, all_cached());
+    const SmePrefillEnv sme_env = read_sme_prefill_env();
     const bool sme_eligible = sme_env.enabled && sme_env.share > 0.0f && n >= 64 &&
                               sme_can_dequant((int) L.gu_type) &&
                               sme_can_dequant((int) L.u_type) &&
