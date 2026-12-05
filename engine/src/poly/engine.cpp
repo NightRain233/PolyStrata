@@ -7464,10 +7464,6 @@ bool Engine::picks_like_alone(const Layer& L) const {
 #if defined(STRATA_GPU_METAL)
 void Engine::metal_bell_serve_range(int start_slot, int end_slot) {
     if (start_slot >= end_slot) return;
-    if (pool_ && prompt_rows_ >= 4096 && !block_pass_) {
-        rekeep();
-        pool_reseed();
-    }
     try {
         for (int slot_idx = start_slot; slot_idx < end_slot; ++slot_idx) {
             const uint64_t wait_val = metal_bell_base_ + (uint64_t) (2 * slot_idx + 1);
@@ -9705,6 +9701,16 @@ void Engine::run(const int32_t* tokens, int n) {
             e.bell_defer_ = false;
         }
     } bell_off{*this};
+#if defined(STRATA_GPU_METAL)
+    // Reseed the bounded RAM pool before committing any doorbell command buffer: rekeep() may call
+    // shrink_host_ram() -> hfree() -> synchronize_all(true) (which would deadlock against an in-flight
+    // encodeWait) and pool_reseed() performs synchronous SSD reads.
+    if (bell_ && pool_ && prompt_rows_ >= 4096 && !block_pass_) {
+        ck(cudaStreamSynchronize(cs(st_)), "metal bell rekeep");
+        rekeep();
+        pool_reseed();
+    }
+#endif
     const bool card = n < kStageRows && card_moe(n);
     int prev_il = -1, prev_pass = 0;
     const auto on_card = [&](int il, int m, size_t rec) {

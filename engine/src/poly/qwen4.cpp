@@ -8,6 +8,7 @@
 #include "q35_scratch_arena.hpp"
 #include "qwen4_kernels.hpp"
 #include "runtime.hpp"
+#include "strata/core/conversation_memory.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/kernels.hpp"
 #if defined(STRATA_GPU_METAL)
@@ -38,7 +39,6 @@
 #endif
 #include <windows.h>
 #elif defined(__APPLE__)
-#include <mach/mach.h>
 #include <sys/mman.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
@@ -1175,12 +1175,12 @@ void Qwen4::dequant_ple_raw(float* emb_dst, int n) const {
 void Qwen4::finish_ple_direct() {
     if (!ple_ticket_pending_) return;
     const int n = ple_ticket_rows_;
-    ple_ticket_pending_ = false;
-    ple_ticket_rows_ = 0;
 #if defined(STRATA_GPU_METAL)
     // Commit layer 0 before waiting on SSD I/O so the GPU executes layer 0 while PleReader finishes.
     ck(gpu::metal::submit(static_cast<gpu::Stream>(st_)), "ple submit");
 #endif
+    ple_ticket_pending_ = false;
+    ple_ticket_rows_ = 0;
     std::string err;
     if (!ple_reader_ || !ple_reader_->collect(ple_ticket_, err))
         throw std::runtime_error(err.empty() ? "PleReader: collect failed" : err);
@@ -1532,19 +1532,7 @@ void Qwen4::start_ple_warmer() {
         avail = kb << 10;
     }
 #elif defined(__APPLE__)
-    vm_statistics64_data_t vs{};
-    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
-    const mach_port_t host = mach_host_self();
-    if (host_statistics64(host, HOST_VM_INFO64, (host_info64_t) &vs, &count) == KERN_SUCCESS) {
-        const uint64_t pg = (uint64_t) std::max<long>(getpagesize(), 4096);
-        const uint64_t pages =
-            (uint64_t) vs.free_count + (uint64_t) vs.inactive_count + (uint64_t) vs.speculative_count;
-        uint64_t bytes = pages * pg;
-        const uint64_t total_ram = query_host_total_ram_bytes();
-        if (total_ram > 0 && bytes > total_ram) bytes = total_ram;
-        avail = (size_t) bytes;
-    }
-    mach_port_deallocate(mach_task_self(), host);
+    avail = (size_t) strata::core::available_host_bytes().value_or(0);
 #endif
     // Only warm when the host comfortably holds the entire PLE table plus >= 4 GiB headroom.
     if (total > std::numeric_limits<size_t>::max() - (size_t(4) << 30) || avail <= total + (size_t(4) << 30)) return;
