@@ -1,4 +1,6 @@
 #include "engine.hpp"
+#include "inkling2.hpp"
+#include "qwen4.hpp"
 #include "runtime.hpp"
 #include "strata/gpu/metal.hpp"
 #include <algorithm>
@@ -24,6 +26,7 @@ public:
     std::optional<size_t> mock_metal_used;
     bool fail_rebind = false;
     bool mock_cache = false;
+    bool bell_defer_ok = true;
     unsigned resizes = 0;
     size_t resized_to = 0;
     void *key = nullptr, *value = nullptr, *ring = nullptr;
@@ -53,6 +56,23 @@ public:
     }
     bool mind() { return metal_mind_memory(); }
     void freeze_policy() { freeze_experts_ = true; }
+    void bell_fixture() {
+        opt_.metal_optimize = true;
+        opt_.gpu_experts = true;
+        opt_.cache_bias = 0.f;
+        opt_.dump = false;
+        n_moe_ = 1;
+        n_expert_ = 2;
+        cached_ = 0;
+        n_used_ = 2;
+        buf_rows_ = 32;
+        metal_bell_ready_ = true;
+        d_metal_bell_ = static_cast<strata::poly::MetalBellSlot*>(dmalloc(sizeof(strata::poly::MetalBellSlot), "test bell"));
+        d_slots_ = static_cast<void**>(dmalloc(2 * sizeof(void*), "test slots"));
+    }
+    void set_defer_rank(int r) { opt_.defer_rank = r; }
+    bool test_bell_on(int n) const { return bell_on(n); }
+    bool metal_bell_defer_ok() const override { return bell_defer_ok; }
     void fill(unsigned char byte) {
         for (const auto& b : bufs_) ck(g::memset_async(b.p, byte, b.capacity, static_cast<g::Stream>(st_)));
         ck(g::stream_synchronize(static_cast<g::Stream>(st_)));
@@ -138,6 +158,7 @@ protected:
     void assign_scratch() override {}
     int widest() const override { return 1; }
     int streams() const override { return 1; }
+    bool bells() const override { return true; }
     void layer_head(Layer&, int, int) override {}
     void layer_tail(Layer&, int, int) override {}
     void output_rows(int, int, float*) override {}
@@ -320,6 +341,32 @@ int main() {
             const auto before = g::metal::testing::allocated_bytes();
             legacy.legacy_cache_fixture(); legacy.resize_cache(-1); legacy.check_graphs_empty();
             require(g::metal::testing::allocated_bytes() == before, "legacy cache resize retained the retired arena");
+        }
+        {
+            // Metal doorbell --defer-rank gating: Inkling2 defaults to exact deferral (defer_inject_fo_==false),
+            // so metal_bell_defer_ok() must return false and prevent bell_on() from hijacking Inkling2 onto fo_.
+            strata::poly::Inkling2 ink;
+            strata::poly::Qwen4 q4;
+            require(!static_cast<const strata::poly::Engine&>(ink).metal_bell_defer_ok(),
+                    "Inkling2 default exact deferral must not report metal_bell_defer_ok()");
+            require(static_cast<const strata::poly::Engine&>(q4).metal_bell_defer_ok(),
+                    "Qwen4 must report metal_bell_defer_ok()");
+
+            MemoryEngine e;
+            e.bell_fixture();
+            e.set_defer_rank(-1);
+            e.bell_defer_ok = false;
+            require(e.test_bell_on(1) && e.test_bell_on(8),
+                    "bell_on() must stay enabled when --defer-rank is off even if metal_bell_defer_ok() is false");
+            e.set_defer_rank(0);
+            require(!e.test_bell_on(1) && !e.test_bell_on(8),
+                    "bell_on() must be disabled when --defer-rank >= 0 and metal_bell_defer_ok() is false");
+            e.set_defer_rank(1);
+            require(!e.test_bell_on(1) && !e.test_bell_on(8),
+                    "bell_on() must be disabled for --defer-rank=1 when metal_bell_defer_ok() is false");
+            e.bell_defer_ok = true;
+            require(e.test_bell_on(1) && e.test_bell_on(8),
+                    "bell_on() must stay enabled when --defer-rank >= 0 and metal_bell_defer_ok() is true");
         }
         std::puts("Metal KV growth, rollback, graphs, sequences and memory reserve: OK");
     } catch (const std::exception& e) { std::fprintf(stderr, "%s\n", e.what()); return 1; }

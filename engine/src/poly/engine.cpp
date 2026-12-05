@@ -7540,6 +7540,7 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
 bool Engine::bell_on(int n) const {
 #if defined(STRATA_GPU_METAL)
     return opt_.metal_optimize && gpu::metal::prof_level() < 2 && metal_bell_ready_ &&
+           (opt_.defer_rank < 0 || metal_bell_defer_ok()) &&
            d_metal_bell_ != nullptr && d_slots_ != nullptr &&
            !all_cached() && !rows_of_ && !in_step_ && !split_ && !block_pass_ && !opt_.dump &&
            opt_.cache_bias <= 0.f &&

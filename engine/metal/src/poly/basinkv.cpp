@@ -262,9 +262,9 @@ struct LayerState {
     int32_t*  gpu_to_cpu         = nullptr; // [H_kv, W]
     int32_t*  cpu_to_gpu         = nullptr; // [H_kv, M]
     int64_t*  last_selected_step = nullptr; // [H_kv, W]
-    int32_t*  src_cpu_blocks     = nullptr; // [H_kv, C]
-    int32_t*  dst_gpu_slots      = nullptr; // [H_kv, C]
-    uint8_t*  admit_valid        = nullptr; // [H_kv, C]
+    int32_t*  src_cpu_blocks     = nullptr; // [H_kv, plan_cap]
+    int32_t*  dst_gpu_slots      = nullptr; // [H_kv, plan_cap]
+    uint8_t*  admit_valid        = nullptr; // [H_kv, plan_cap]
     uint64_t* admitted_counter   = nullptr; // [1]
     float*    q_staging          = nullptr; // [H_q, D]
 
@@ -1154,7 +1154,9 @@ void BasinKvPool::init(const BasinKvConfig& cfg) {
     const int32_t B  = cfg.block_size;
     const int32_t W  = cfg.resident_blocks();
     const int32_t M  = cfg.max_blocks();
-    const int32_t C  = cfg.transfer_cap;
+    // Size transfer-plan and non-UVA staging buffers for kMaxTransferCap so cap_override up to 64
+    // (e.g. post-prefill priming when cfg.transfer_cap < 64) never overflows in UVA or staged modes.
+    const int32_t plan_cap = std::max<int32_t>(cfg.transfer_cap, kMaxTransferCap);
     const int32_t hd = cfg.host_kv_dim();
 
     // Apple Silicon uses unified memory (MTLResourceStorageModeShared), so zero-copy UVA is native
@@ -1241,15 +1243,15 @@ void BasinKvPool::init(const BasinKvConfig& cfg) {
             bck(gpu::malloc_device(&st.gpu_to_cpu,         static_cast<size_t>(Hk) * W * sizeof(int32_t)), "gpu_to_cpu");
             bck(gpu::malloc_device(&st.cpu_to_gpu,         static_cast<size_t>(Hk) * M * sizeof(int32_t)), "cpu_to_gpu");
             bck(gpu::malloc_device(&st.last_selected_step, static_cast<size_t>(Hk) * W * sizeof(int64_t)), "last_selected_step");
-            bck(gpu::malloc_device(&st.src_cpu_blocks,     static_cast<size_t>(Hk) * C * sizeof(int32_t)), "src_cpu_blocks");
-            bck(gpu::malloc_device(&st.dst_gpu_slots,      static_cast<size_t>(Hk) * C * sizeof(int32_t)), "dst_gpu_slots");
-            bck(gpu::malloc_device(&st.admit_valid,        static_cast<size_t>(Hk) * C * sizeof(uint8_t)), "admit_valid");
+            bck(gpu::malloc_device(&st.src_cpu_blocks,     static_cast<size_t>(Hk) * static_cast<size_t>(plan_cap) * sizeof(int32_t)), "src_cpu_blocks");
+            bck(gpu::malloc_device(&st.dst_gpu_slots,      static_cast<size_t>(Hk) * static_cast<size_t>(plan_cap) * sizeof(int32_t)), "dst_gpu_slots");
+            bck(gpu::malloc_device(&st.admit_valid,        static_cast<size_t>(Hk) * static_cast<size_t>(plan_cap) * sizeof(uint8_t)), "admit_valid");
             bck(gpu::malloc_device(&st.admitted_counter,   sizeof(uint64_t)), "admitted_counter");
             bck(gpu::malloc_device(&st.q_staging,          static_cast<size_t>(Hq) * D * sizeof(float)), "q_staging");
         }
 
         if (!impl_->use_uva) {
-            impl_->stage_cap_blks = std::max<int32_t>(Hk * C, Hk * std::min<int32_t>(kPrefillTile, M));
+            impl_->stage_cap_blks = std::max<int32_t>(Hk * plan_cap, Hk * std::min<int32_t>(kPrefillTile, M));
             const size_t cap = static_cast<size_t>(impl_->stage_cap_blks);
             bck(gpu::malloc_device(&impl_->stage_k_dev,  cap * B * static_cast<size_t>(hd)), "stage_k_dev");
             bck(gpu::malloc_device(&impl_->stage_v_dev,  cap * B * static_cast<size_t>(hd)), "stage_v_dev");

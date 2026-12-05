@@ -1225,6 +1225,162 @@ void test_chunked_attention_ml_out() {
     }
 }
 
+// ---- Test 9: cap_override=64 > cfg.transfer_cap=8 (UVA & non-UVA, eager / select / graph) ----
+void test_cap_override_exceeds_transfer_cap(bool disable_uva) {
+    std::printf("Test 9: cap_override=64 > cfg.transfer_cap=8 (seq_len=4096, uva=%s)...\n",
+                disable_uva ? "off" : "on");
+    BasinKvConfig cfg;
+    cfg.n_layers = 1;
+    cfg.n_head_q = 16;
+    cfg.n_head_kv = 2;
+    cfg.head_dim = 256;
+    cfg.rope_dim = 64;
+    cfg.block_size = 16;
+    basinkv_partition_window(2048, cfg.block_size, cfg.sink_blocks, cfg.sparse_blocks, cfg.local_blocks);
+    cfg.max_seq_len = 4096;
+    cfg.transfer_cap = 8;
+    cfg.index_mode = BasinIndexMode::kQuestInt8;
+    cfg.host_quant = BasinHostQuant::kInt8;
+    cfg.disable_uva = disable_uva;
+
+    expect_true(cfg.resident_tokens() == 2048 && cfg.sparse_blocks == 112,
+                "cap_override test uses resident_tokens=2048, sparse_blocks=112");
+
+    BasinKvPool pool;
+    pool.init(cfg);
+    expect_true(pool.is_using_uva() == !disable_uva, "cap_override test UVA mode matches config");
+
+    const int32_t Hq = cfg.n_head_q, Hk = cfg.n_head_kv, D = cfg.head_dim;
+    const int32_t kv_stride = Hk * D;
+    const int32_t seq_len = 4096;   // 256 blocks: sink=[0..3], cold=[4..131], initial sparse=[132..243], local=[244..255]
+    const int32_t M = cfg.max_blocks();
+
+    std::mt19937 rng(91001 + (disable_uva ? 1 : 0));
+    std::normal_distribution<float> nd(0.0f, 0.4f);
+    std::vector<float> h_k(static_cast<size_t>(seq_len) * kv_stride);
+    std::vector<float> h_v(static_cast<size_t>(seq_len) * kv_stride);
+    std::vector<float> h_q(static_cast<size_t>(Hq) * D);
+    for (float& x : h_k) x = nd(rng);
+    for (float& x : h_v) x = nd(rng);
+    for (float& x : h_q) x = nd(rng);
+
+    // Plant 64 strongly aligned cold blocks [4..67] so a single cap_override=64 lookahead admits > 8 blocks/head.
+    const int32_t G = Hq / Hk;
+    for (int32_t b = 4; b < 68; ++b) {
+        const float v_even = 0.5f + 0.01f * static_cast<float>(b);
+        const float v_odd  = -0.25f - 0.01f * static_cast<float>(b);
+        for (int32_t t = 0; t < cfg.block_size; ++t) {
+            for (int32_t h = 0; h < Hk; ++h) {
+                for (int32_t d = 0; d < D; ++d) {
+                    const size_t idx = (static_cast<size_t>(b * cfg.block_size + t) * Hk + h) * D + d;
+                    h_k[idx] = 5.0f * h_q[static_cast<size_t>(h * G) * D + d];
+                    h_v[idx] = (d % 2 == 0) ? v_even : v_odd;
+                }
+            }
+        }
+    }
+
+    float *d_k = nullptr, *d_v = nullptr, *d_q = nullptr, *d_scores = nullptr;
+    check_gpu(gpu::malloc_device(&d_k, h_k.size() * sizeof(float)), "t9 dk");
+    check_gpu(gpu::malloc_device(&d_v, h_v.size() * sizeof(float)), "t9 dv");
+    check_gpu(gpu::malloc_device(&d_q, h_q.size() * sizeof(float)), "t9 dq");
+    check_gpu(gpu::malloc_device(&d_scores, static_cast<size_t>(Hk) * M * sizeof(float)), "t9 ds");
+    check_gpu(gpu::memcpy_sync(d_k, h_k.data(), h_k.size() * sizeof(float), gpu::kHostToDevice), "t9 h2d k");
+    check_gpu(gpu::memcpy_sync(d_v, h_v.data(), h_v.size() * sizeof(float), gpu::kHostToDevice), "t9 h2d v");
+    check_gpu(gpu::memcpy_sync(d_q, h_q.data(), h_q.size() * sizeof(float), gpu::kHostToDevice), "t9 h2d q");
+
+    auto verify_gathered_cold_v = [&](const char* label) {
+        std::vector<int32_t> g2c, c2g;
+        pool.read_page_tables(0, g2c, c2g);
+        std::vector<uint16_t> hot_v(static_cast<size_t>(cfg.resident_tokens()) * kv_stride);
+        check_gpu(gpu::memcpy_sync(hot_v.data(), pool.hot_v(0), hot_v.size() * sizeof(uint16_t), gpu::kDeviceToHost), label);
+        int32_t admitted_planted = 0;
+        float max_v_err = 0.0f;
+        for (int32_t h = 0; h < Hk; ++h) {
+            for (int32_t b = 4; b < 68; ++b) {
+                const int32_t s = c2g[static_cast<size_t>(h) * M + b];
+                if (s < cfg.sink_blocks || s >= cfg.local_slot_start()) continue;
+                ++admitted_planted;
+                const float v_even = 0.5f + 0.01f * static_cast<float>(b);
+                const float v_odd  = -0.25f - 0.01f * static_cast<float>(b);
+                for (int32_t t = 0; t < cfg.block_size; ++t) {
+                    for (int32_t d = 0; d < D; ++d) {
+                        const size_t off = (static_cast<size_t>(s * cfg.block_size + t) * Hk + h) * D + d;
+                        const float got = f16_bits_to_f32(hot_v[off]);
+                        const float ref = (d % 2 == 0) ? v_even : v_odd;
+                        max_v_err = std::max(max_v_err, std::fabs(got - ref));
+                    }
+                }
+            }
+        }
+        expect_true(admitted_planted > 8 * Hk, "cap_override=64 admitted > 8 planted cold blocks per head");
+        expect_true(max_v_err < 0.03f, "cap_override=64 gathered cold V values accurately without corruption");
+    };
+
+    // 9a: submit_lookahead_f32(..., cap_override=64)
+    pool.append_prefill_chunk_f32(0, d_k, d_v, 0, seq_len);
+    pool.submit_lookahead_f32(0, d_q, nullptr, /*cap_override=*/64);
+    check_gpu(gpu::device_synchronize(), "t9a sync");
+    verify_page_table_invariants(pool, 0, disable_uva ? "t9a_non_uva" : "t9a_uva");
+    const uint64_t adm1 = pool.read_admitted_count(0);
+    expect_true(adm1 > static_cast<uint64_t>(8 * Hk),
+                "submit_lookahead_f32(cap_override=64) admitted > 8 blocks per head");
+    verify_gathered_cold_v("t9a_hv");
+
+    // 9b: run_select_from_scores(..., cap_override=64) targeting a disjoint set of 64 cold blocks [68..131]
+    std::vector<float> h_scores(static_cast<size_t>(Hk) * M, 0.0f);
+    for (int32_t h = 0; h < Hk; ++h) {
+        float* row = h_scores.data() + static_cast<size_t>(h) * M;
+        for (int32_t b = 68; b < 132; ++b) row[b] = 200.0f - static_cast<float>(b - 68);
+    }
+    check_gpu(gpu::memcpy_sync(d_scores, h_scores.data(), h_scores.size() * sizeof(float), gpu::kHostToDevice), "t9b h2d sc");
+    pool.run_select_from_scores(0, d_scores, cfg.sink_blocks, 244, /*step=*/50, /*cap_override=*/64);
+    check_gpu(gpu::device_synchronize(), "t9b sync");
+    verify_page_table_invariants(pool, 0, disable_uva ? "t9b_non_uva" : "t9b_uva");
+    const uint64_t adm2 = pool.read_admitted_count(0);
+    expect_true(adm2 - adm1 > static_cast<uint64_t>(8 * Hk),
+                "run_select_from_scores(cap_override=64) admitted > 8 blocks per head");
+
+    // 9c: submit_lookahead_graph_f32(..., cap_override=64)
+    if (disable_uva) {
+        expect_throws([&] { pool.submit_lookahead_graph_f32(0, d_q, nullptr, 64); },
+                      "submit_lookahead_graph_f32 requires UVA in non-UVA mode");
+    } else {
+        pool.reset_all();
+        pool.append_prefill_chunk_f32(0, d_k, d_v, 0, seq_len);
+        check_gpu(gpu::device_synchronize(), "t9c prefill sync");
+
+        gpu::Stream st = nullptr;
+        gpu::Graph graph = nullptr;
+        gpu::GraphExec exec = nullptr;
+        check_gpu(gpu::stream_create(&st, gpu::kStreamNonBlocking), "t9c stream");
+        check_gpu(gpu::begin_capture(st), "t9c begin capture");
+        pool.submit_lookahead_graph_f32(0, d_q, st, /*cap_override=*/64);
+        pool.join_bg_in_capture(st);
+        check_gpu(gpu::end_capture(st, &graph), "t9c end capture");
+        check_gpu(gpu::graph_instantiate(&exec, graph, 0), "t9c instantiate");
+        gpu::graph_destroy(graph);
+
+        pool.mark_device_state_dirty();
+        check_gpu(gpu::graph_launch(exec, st), "t9c launch");
+        check_gpu(gpu::stream_synchronize(st), "t9c sync");
+        pool.sync_host_state(st);
+        verify_page_table_invariants(pool, 0, "t9c_graph_uva");
+        const uint64_t adm_g = pool.read_admitted_count(0, st);
+        expect_true(adm_g > static_cast<uint64_t>(8 * Hk),
+                    "submit_lookahead_graph_f32(cap_override=64) admitted > 8 blocks per head");
+        verify_gathered_cold_v("t9c_hv");
+
+        gpu::graph_exec_destroy(exec);
+        gpu::stream_destroy(st);
+    }
+
+    gpu::free_device(d_scores);
+    gpu::free_device(d_q);
+    gpu::free_device(d_v);
+    gpu::free_device(d_k);
+}
+
 }  // namespace
 
 int main() {
@@ -1257,6 +1413,8 @@ int main() {
     test_metal_graph_replay(BasinIndexMode::kSphereInt4, BasinHostQuant::kInt8, false);
     test_truncate_materialize_export_import();
     test_chunked_attention_ml_out();
+    test_cap_override_exceeds_transfer_cap(false);
+    test_cap_override_exceeds_transfer_cap(true);
 
     if (g_failures > 0) {
         std::fprintf(stderr, "basinkv_metal_test: %d failure(s)\n", g_failures);
