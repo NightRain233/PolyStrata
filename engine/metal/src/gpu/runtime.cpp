@@ -135,6 +135,8 @@ struct Op {
     bool complete_resources = false;
     const void* indirect_table = nullptr;
     uint64_t indirect_table_key = 0;
+    const void* indirect_table2 = nullptr;
+    uint64_t indirect_table2_key = 0;
     bool indirect_readonly = true;
     OpAccess inline_access[kInlineAccess]{};
     uint16_t n_inline_access = 0;
@@ -854,12 +856,14 @@ bool step_wave_hazards(WaveHazardState& hs,
                        int enc_dispatches,
                        const Op& o,
                        const std::shared_ptr<ResourceHold>& indirect_hold,
-                       bool* skipped_by_parallel = nullptr) {
+                       bool* skipped_by_parallel = nullptr,
+                       const std::shared_ptr<ResourceHold>& indirect_hold2 = nullptr) {
     if (skipped_by_parallel) *skipped_by_parallel = false;
     bool want_barrier = false;
     const OpAccess* acc = o.access_data();
     const size_t n_acc = o.access_size();
-    const bool known_indirect = !o.indirect_table || (o.indirect_readonly && indirect_hold != nullptr);
+    const bool known_indirect = (!o.indirect_table || (o.indirect_readonly && indirect_hold != nullptr)) &&
+                                (!o.indirect_table2 || (o.indirect_readonly && indirect_hold2 != nullptr));
     const bool op_known = o.complete_resources && known_indirect;
 
     if (enc_dispatches > 0) {
@@ -888,6 +892,14 @@ bool step_wave_hazards(WaveHazardState& hs,
             }
             if (!want_barrier && indirect_hold) {
                 for (const auto& item : indirect_hold->items) {
+                    for (const auto& w : hs.wave_writes) {
+                        if (intervals_overlap(w, item.key, 0, item.bytes)) { want_barrier = true; break; }
+                    }
+                    if (want_barrier) break;
+                }
+            }
+            if (!want_barrier && indirect_hold2) {
+                for (const auto& item : indirect_hold2->items) {
                     for (const auto& w : hs.wave_writes) {
                         if (intervals_overlap(w, item.key, 0, item.bytes)) { want_barrier = true; break; }
                     }
@@ -943,18 +955,21 @@ bool step_wave_hazards(WaveHazardState& hs,
                 else dst_unknown = true;
             }
         }
-        if (indirect_hold && o.indirect_table_key) {
+        auto record_indirect = [&](uint64_t tkey, const std::shared_ptr<ResourceHold>& hold) {
+            if (!hold || !tkey) return;
             bool found = false;
             for (const auto& ind : dst_indirect) {
-                if (ind.first == o.indirect_table_key) { found = true; break; }
+                if (ind.first == tkey) { found = true; break; }
             }
             if (!found) {
                 if (dst_indirect.size() < kMaxWaveIndirect)
-                    dst_indirect.emplace_back(o.indirect_table_key, indirect_hold);
+                    dst_indirect.emplace_back(tkey, hold);
                 else
                     dst_unknown = true;
             }
-        }
+        };
+        record_indirect(o.indirect_table_key, indirect_hold);
+        record_indirect(o.indirect_table2_key, indirect_hold2);
     }
     return want_barrier;
 }
@@ -967,18 +982,21 @@ Error encode_dispatch(StreamImpl* s, const Op& o, bool skip_direct_use_hold = fa
         s->cb_prof_meta = o.prof_meta;
         s->cb_prof_cat = o.prof_cat;
     }
-    std::shared_ptr<ResourceHold> indirect_hold;
-    if (o.indirect_table) {
-        uint64_t tkey = o.indirect_table_key;
+    std::shared_ptr<ResourceHold> indirect_hold, indirect_hold2;
+    auto resolve_op_indirect = [&](const void* tbl, uint64_t tkey) -> std::shared_ptr<ResourceHold> {
+        if (!tbl) return {};
         if (!tkey) {
             std::lock_guard<std::mutex> lock(r.mu);
             size_t offset = 0;
-            const auto* table = find_unlocked(r, o.indirect_table, &offset);
+            const auto* table = find_unlocked(r, tbl, &offset);
             if (table) tkey = table->gpu;
         }
-        indirect_hold = resolve_indirect_hold(tkey);
-        if (!indirect_hold) s->fallback_residency = true;
-    }
+        auto hold = resolve_indirect_hold(tkey);
+        if (!hold) s->fallback_residency = true;
+        return hold;
+    };
+    indirect_hold = resolve_op_indirect(o.indirect_table, o.indirect_table_key);
+    indirect_hold2 = resolve_op_indirect(o.indirect_table2, o.indirect_table2_key);
     if (!o.complete_resources) s->fallback_residency = true;
     MTL::ComputeCommandEncoder* e = encoder(s);
     if (o.resources) {
@@ -988,10 +1006,11 @@ Error encode_dispatch(StreamImpl* s, const Op& o, bool skip_direct_use_hold = fa
         for (const auto& item : o.resources->items) use_buf(s, e, item.key, item.buf);
     }
     use_hold(s, e, indirect_hold);
+    use_hold(s, e, indirect_hold2);
     e->setComputePipelineState(o.pipe);
     bool skipped_parallel = false;
     const bool want_barrier = step_wave_hazards(
-        s->hs, s->enc_dispatches, o, indirect_hold, &skipped_parallel);
+        s->hs, s->enc_dispatches, o, indirect_hold, &skipped_parallel, indirect_hold2);
     if (want_barrier) {
         if (__builtin_expect(prof_lvl > 0, 0)) {
             const uint64_t tb0 = now_ns();
@@ -1636,7 +1655,7 @@ bool build_icb_segment(GraphExecImpl& gx, size_t begin, size_t end, GraphExecSeg
             hs.parallel_end(kMaxWaveIntervals, kMaxWaveIndirect);
             continue;
         }
-        std::shared_ptr<ResourceHold> ind_hold;
+        std::shared_ptr<ResourceHold> ind_hold, ind_hold2;
         if (o.indirect_table) {
             ind_hold = resolve_indirect_hold(o.indirect_table_key);
             if (o.indirect_table_key &&
@@ -1644,13 +1663,21 @@ bool build_icb_segment(GraphExecImpl& gx, size_t begin, size_t end, GraphExecSeg
                 seg.indirect_tables.push_back(o.indirect_table_key);
             }
         }
-        const bool want_barrier = step_wave_hazards(hs, enc_dispatches, o, ind_hold);
+        if (o.indirect_table2) {
+            ind_hold2 = resolve_indirect_hold(o.indirect_table2_key);
+            if (o.indirect_table2_key &&
+                std::find(seg.indirect_tables.begin(), seg.indirect_tables.end(), o.indirect_table2_key) == seg.indirect_tables.end()) {
+                seg.indirect_tables.push_back(o.indirect_table2_key);
+            }
+        }
+        const bool want_barrier = step_wave_hazards(hs, enc_dispatches, o, ind_hold, nullptr, ind_hold2);
         if (want_barrier) {
             saw_internal_barrier = true;
             ++seg.barrier_count;
         }
         if (!saw_internal_barrier) {
-            const bool known_ind = !o.indirect_table || (o.indirect_readonly && ind_hold != nullptr);
+            const bool known_ind = (!o.indirect_table || (o.indirect_readonly && ind_hold != nullptr)) &&
+                                   (!o.indirect_table2 || (o.indirect_readonly && ind_hold2 != nullptr));
             if (!o.complete_resources || !known_ind) seg.entry_unknown = true;
             const OpAccess* acc = o.access_data();
             const size_t n_acc = o.access_size();
@@ -1658,6 +1685,10 @@ bool build_icb_segment(GraphExecImpl& gx, size_t begin, size_t end, GraphExecSeg
             if (ind_hold && o.indirect_table_key &&
                 std::find(seg.entry_indirect_tables.begin(), seg.entry_indirect_tables.end(), o.indirect_table_key) == seg.entry_indirect_tables.end()) {
                 seg.entry_indirect_tables.push_back(o.indirect_table_key);
+            }
+            if (ind_hold2 && o.indirect_table2_key &&
+                std::find(seg.entry_indirect_tables.begin(), seg.entry_indirect_tables.end(), o.indirect_table2_key) == seg.entry_indirect_tables.end()) {
+                seg.entry_indirect_tables.push_back(o.indirect_table2_key);
             }
         }
         ++enc_dispatches;
@@ -2082,6 +2113,7 @@ Error dispatch(Stream st, MTL::ComputePipelineState* p, const void* args, size_t
     o.kind = Op::Dispatch;
     bool complete = resources.complete;
     o.indirect_table = resources.indirect_table;
+    o.indirect_table2 = resources.indirect_table2;
     o.indirect_readonly = resources.indirect_readonly;
     {
         Runtime& r = rt();
@@ -2090,6 +2122,13 @@ Error dispatch(Stream st, MTL::ComputePipelineState* p, const void* args, size_t
             size_t off = 0;
             const auto* allocation = find_unlocked(r, resources.indirect_table, &off);
             if (allocation) o.indirect_table_key = allocation->gpu;
+            auto it = allocation ? r.indirect.find(allocation->gpu) : r.indirect.end();
+            if (it == r.indirect.end()) complete = false;
+        }
+        if (resources.indirect_table2) {
+            size_t off = 0;
+            const auto* allocation = find_unlocked(r, resources.indirect_table2, &off);
+            if (allocation) o.indirect_table2_key = allocation->gpu;
             auto it = allocation ? r.indirect.find(allocation->gpu) : r.indirect.end();
             if (it == r.indirect.end()) complete = false;
         }

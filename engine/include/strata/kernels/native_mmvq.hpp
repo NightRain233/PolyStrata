@@ -197,6 +197,33 @@ bool native_mmvq_ids_supported(int ggml_type);
 void native_mmvq_ids_group(const int32_t* ids, int count, void* group_buf, void* stream);
 bool native_mmvq_ids(int ggml_type, const MmvqIds& ids, int count, int n_in, int n_out, void* stream);
 
+// Fused MoE gate_up + SiTU + Q8_1 quantization (Metal on-chip SRAM super-operator): reads x once for both gate and up
+// (supporting either fused gate_up with table_u == table_g & offset_u == gu_bytes, or split gate/up tables of the same
+// type), applies optional per-expert gate_s/up_s scales and SiTU(beta, lb), and writes Q8_1 blocks directly to q8_out.
+// Rows with ids[r] < 0 are skipped cleanly (composable with GPU tail-skip).
+struct MmvqIdsGuSitu {
+    const void* const* table_g = nullptr;
+    const void* const* table_u = nullptr;
+    const int32_t* ids = nullptr;
+    std::size_t offset_g = 0;
+    std::size_t offset_u = 0;
+    const void* x = nullptr;
+    std::size_t x_stride = 0;
+    int x_every = 1;
+    void* q8_out = nullptr;
+    const float* gate_s = nullptr;
+    const float* up_s = nullptr;
+    float beta = 0.0f;
+    float lb = 0.0f;
+};
+#if defined(STRATA_GPU_METAL)
+bool native_mmvq_ids_gu_situ_q8_supported(int ggml_type);
+bool native_mmvq_ids_gu_situ_q8(int ggml_type, const MmvqIdsGuSitu& a, int count, int n_in, int n_ff, void* stream);
+#else
+inline bool native_mmvq_ids_gu_situ_q8_supported(int) { return false; }
+inline bool native_mmvq_ids_gu_situ_q8(int, const MmvqIdsGuSitu&, int, int, int, void*) { return false; }
+#endif
+
 // Storage/dispatch helpers take stable GGML type IDs, avoiding a ggml runtime
 // dependency in the engine: Q4_0=2, Q5_0=6, Q8_0=8, Q2_K=10, Q3_K=11, Q4_K=12, Q5_K=13,
 // Q6_K=14, IQ4_NL=20, IQ4_XS=23, MXFP4=39, NVFP4=40, Q2_0=42. Unsupported IDs throw in the byte-count

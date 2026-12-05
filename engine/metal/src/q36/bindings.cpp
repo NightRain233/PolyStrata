@@ -88,9 +88,9 @@ bool Gemm::init(void* s,int64_t n,std::string&) {stream_=s;scratch_elems_=n;retu
 void Gemm::native(const uint16_t* x,int t,const void* w,float* y,int64_t rows,int64_t no,int64_t ni,int64_t ldy,float beta,int64_t ldx) {
     using namespace poly::metal_detail;
     if(beta!=0)throw std::invalid_argument("q36 Metal GEMM beta must be zero");
-    kernels::native_mmvq_weight_bytes(t,ni,no);
+    const size_t w_b=kernels::native_mmvq_weight_bytes(t,ni,no);
     QArgs a;a.p[0]=w;a.p[1]=x;a.p[2]=y;a.ni=ni;a.no=no;a.rows=rows;a.xstride=(ldx?ldx:ni)*2;a.ystride=ldy?ldy:no;a.kind=3;
-    qrun(std::string("poly_mul_")+quant_name(t),a,stream_,{uint32_t(no),uint32_t(rows),1});
+    qrun(std::string("poly_mul_f16_")+quant_name(t),a,stream_,{uint32_t(no),uint32_t(rows),1},w_b);
 }
 namespace mmq {
 bool built(){return true;}

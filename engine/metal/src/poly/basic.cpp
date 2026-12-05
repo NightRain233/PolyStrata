@@ -4,10 +4,13 @@
 #include "quantized.hpp"
 #include "launch.hpp"
 #include <algorithm>
+#include <cstdint>
+#include <cstdlib>
 #include <fstream>
 #include <iterator>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <vector>
 
@@ -128,9 +131,25 @@ static void gemv(const void* w, const float* x, float* y, int ni, int no, int gr
     const gpu::metal::Access modes[3] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W};
     const size_t sizes[3] = {(kind ? 2ULL : 4ULL) * size_t(ni) * size_t(no),
                              4ULL * size_t(ni) * size_t(rows) * size_t(no / group), 4ULL * size_t(no) * size_t(rows)};
-    if (group == no && (ni & 3) == 0 && ni >= 512 && rows <= 8 && gpu::metal::optimize()) {
+    const uintptr_t w_mask = kind ? 7u : 15u;
+    const bool aligned = (reinterpret_cast<uintptr_t>(w) & w_mask) == 0 && (reinterpret_cast<uintptr_t>(x) & 15u) == 0;
+    static const bool is_a10 = [] {
+        gpu::DeviceProp p{};
+        return gpu::get_device_properties(&p, 0) == gpu::kSuccess && std::string_view(p.gcnArchName) == "apple10";
+    }();
+    if (group == no && (ni & 3) == 0 && ni >= 512 && rows <= 8 && aligned && gpu::metal::optimize() &&
+        (rows > 1 || no < 8 || is_a10)) {
         a.count = uint64_t(rows);
         launch(rows == 1 ? "poly_gemv_v4_1" : "poly_gemv_v4_r8", a, stream, {uint32_t(no), 1, 1}, 128,
+               {a.p, 3, true, nullptr, modes, sizes});
+        return;
+    }
+    static const bool fast_gemv = [] {
+        const char* v = std::getenv("STRATA_METAL_FAST_GEMV");
+        return !(v && std::string_view(v) == "0");
+    }();
+    if (fast_gemv && (ni % 4) == 0 && ni >= 256 && aligned) {
+        launch("poly_gemv_v4", a, stream, {uint32_t((no + 3) / 4), uint32_t(rows), 1}, 128,
                {a.p, 3, true, nullptr, modes, sizes});
         return;
     }

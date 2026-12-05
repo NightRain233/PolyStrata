@@ -395,6 +395,61 @@ kernel void ink_control3_gate_t(constant Args& a [[buffer(0)]], uint2 grp [[thre
 template [[host_name("ink_control3_gate_f32")]] kernel decltype(ink_control3_gate_t<false>) ink_control3_gate_t<false>;
 template [[host_name("ink_control3_gate_bf16")]] kernel decltype(ink_control3_gate_t<true>) ink_control3_gate_t<true>;
 
+template <bool BF>
+inline float4 wval4_t(constant Args& a, int k, ulong i4) {
+    if (BF) {
+        const ushort4 u = P<ushort4>(a, k)[i4];
+        return as_type<float4>(uint4(u) << 16);
+    }
+    return P<float4>(a, k)[i4];
+}
+
+// Vectorized ink_control3_gate for rank % 4 == 0 && rank <= 128: 4 outputs per SIMD group (32 outputs per 256-thread TG),
+// 8 lanes per output loading ushort4/float4 (32 elements/iter -> 2 iterations for rank = 64 with 100% lane utilization).
+template <bool BF>
+kernel void ink_control3_gate_v4_t(constant Args& a [[buffer(0)]], uint2 grp [[threadgroup_position_in_grid]],
+                                   uint tid [[thread_index_in_threadgroup]],
+                                   uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    const int n = a.n[0], rank = a.n[1], count = a.n[2], rank4 = rank >> 2;
+    const ulong roff = ulong(grp.y) * n, rch = ulong(grp.y) * rank;
+    threadgroup float4 sch4[3][32];
+    if (int(tid) < rank) {
+        for (int j = 0; j < count; ++j)
+            reinterpret_cast<threadgroup float*>(sch4[j])[tid] = P<float>(a, 6 + j)[rch + tid];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint sub = lane >> 3, li = lane & 7u;
+    const int i = int(grp.x) * 32 + int(sg) * 4 + int(sub);
+    const bool active = i < n;
+    const ulong row4 = ulong(i) * ulong(rank4);
+    float g[3], f[3];
+    for (int j = 0; j < 3; ++j) {
+        if (j >= count) break;
+        float ga = 0.0f, fa = 0.0f;
+        if (active) {
+            for (int k4 = int(li); k4 < rank4; k4 += 8) {
+                const float4 ck = sch4[j][k4];
+                ga += dot(wval4_t<BF>(a, 9 + j, row4 + ulong(k4)), ck);
+                fa += dot(wval4_t<BF>(a, 12 + j, row4 + ulong(k4)), ck);
+            }
+        }
+        for (uint o = 4; o; o >>= 1) {
+            ga += simd_shuffle_xor(ga, o);
+            fa += simd_shuffle_xor(fa, o);
+        }
+        g[j] = ga;
+        f[j] = fa;
+    }
+    if (li || !active) return;
+    float c[3];
+    for (int j = 0; j < 3; ++j)
+        if (j < count) c[j] = P<float>(a, j)[roff + i];
+    for (int j = 0; j < 3; ++j)
+        if (j < count) P<float>(a, 15 + j)[roff + i] = gate_value(c[j], P<float>(a, 3 + j)[roff + i], g[j], f[j]);
+}
+template [[host_name("ink_control3_gate_f32_v4")]] kernel decltype(ink_control3_gate_v4_t<false>) ink_control3_gate_v4_t<false>;
+template [[host_name("ink_control3_gate_bf16_v4")]] kernel decltype(ink_control3_gate_v4_t<true>) ink_control3_gate_v4_t<true>;
+
 // ---- the short convolutions (ink_conv()) ----
 // Token t's convolved value of channel c: past[k] is the input k tokens back, from x or, before the call, the state.
 inline float conv_value(device const float* x, device const float* state, device const float* w,
@@ -1174,7 +1229,7 @@ kernel void ink_situ(constant SituArgs& a [[buffer(0)]], uint2 g [[thread_positi
     float u = row[a.n + i] * su;
     if (a.lb > 0.0f) u = a.lb * precise::tanh(u / a.lb);
     const float h = a.beta * precise::tanh(gv / a.beta) * sigm(gv) * u;
-    static_cast<device float*>(a.p[1])[ulong(r) * a.n + i] = h;
+    if (a.p[1]) static_cast<device float*>(a.p[1])[ulong(r) * a.n + i] = h;
     if (a.p[5]) q8_put(static_cast<device uchar*>(a.p[5]), r * a.n + i, h);
 }
 kernel void ink_situ_half(constant SituArgs& a [[buffer(0)]], uint2 g [[thread_position_in_grid]]) {

@@ -642,6 +642,13 @@ protected:
     virtual void prefetch_layer(int il, int n) { (void) il; (void) n; }
     /// The model's output for `rows` tokens from row `first` of the call, normed: what the output matrix takes.
     virtual void output_rows(int first, int rows, float* h) = 0;
+    /// Optional fused path: compute `output_rows(first, rows, h)` and populate `xq_out` with Q8_1 blocks of `h` when
+    /// supported. Returns `xq_out` if populated, else `nullptr`.
+    virtual const void* output_rows_q8(int first, int rows, float* h, void* xq_out) {
+        (void) xq_out;
+        output_rows(first, rows, h);
+        return nullptr;
+    }
     /// A token's experts and their weights from its scores at layer il's router.  `token` is the token the row is
     /// for, or -1 where it has none (a picture's row, the draft block).  tmp: 2 * n_expert_ floats of scratch.  A
     /// prompt batch's tokens are routed by several threads at once: it changes nothing of the engine's.

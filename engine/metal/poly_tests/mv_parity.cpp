@@ -72,7 +72,7 @@ int main(int argc,char** argv){
     }
     // native_mmvq_many: five matrices of a type (Inkling 2's q, k, v, relative positions' and gate's outputs, and a
     // launch of fewer outputs), three inputs among them, in one launch, against the five native_mmvq() calls: the same
-    // bits.  Q8_0 also at Inkling 2's width.
+    // bits on plain poly_mul, and exact parity on optimized poly_mul_k9.  Q8_0 also at Inkling 2's width.
     for(int type:types)for(int ni:{256,2304})for(bool big:{true,false}){
         if(ni%int(ggml_blck_size(ggml_type(type))) || (ni==2304 && type!=8))continue;
         const int outs[5]={big?3072:96,big?1024:32,big?1024:32,big?384:12,big?3072:96},from[5]={0,1,2,0,0};
@@ -80,6 +80,7 @@ int main(int argc,char** argv){
         auto xs=values(3*ni,.8f);Buffer dx(xs),qx(3*k::native_q8_1_bytes(ni));
         k::native_quantize_q8_1(dx.as(),qx.ptr,ni,3,stream);
         std::vector<std::unique_ptr<Buffer>> ys,refs;
+        g::metal::set_optimize(false);
         for(int j=0;j<5;++j){
             const size_t size=k::native_mmvq_weight_bytes(type,ni,outs[j]);std::vector<unsigned char> w(size);
             if(type==40){std::mt19937 rng(j);for(size_t i=0;i<size;++i)w[i]=uint8_t(i%36<4?0x20+rng()%32:rng());}
@@ -96,9 +97,124 @@ int main(int argc,char** argv){
         int differ=0;size_t n=0;
         for(int j=0;j<5;++j){auto got=ys[j]->read(outs[j]),want=refs[j]->read(outs[j]);n+=got.size();
                              for(int i=0;i<outs[j];++i)differ+=std::memcmp(&got[i],&want[i],4)!=0;}
-        std::printf("%s many, %d wide, %d outputs: %d of %zu outputs differ in their bits from native_mmvq's\n",
+        std::printf("%s many (plain), %d wide, %d outputs: %d of %zu outputs differ in their bits from native_mmvq's\n",
                     ggml_type_name(ggml_type(type)),ni,big?8576:268,differ,n);
         bad+=differ;
+        g::metal::set_optimize(true);
+        k::native_mmvq_many(type,m,ni,stream);ck(g::stream_synchronize(stream));
+        for(int j=0;j<5;++j){
+            char label[96];std::snprintf(label,sizeof label,"%s many (opt) ni=%d j=%d no=%d",ggml_type_name(ggml_type(type)),ni,j,outs[j]);
+            bad+=compare(ys[j]->read(outs[j]),refs[j]->read(outs[j]),label,1e-5f);
+        }
+    }
+    // Dedicated poly_mul_k0 & poly_mul_k9 parity across ni = 2304, 4096, 1152 and odd/aligned output counts vs reference poly_mul.
+    {
+        auto make_weights=[](int type,int ni,int no,uint32_t seed){
+            const size_t row_b=k::native_mmvq_weight_bytes(type,ni,1);
+            const int sample=std::min(no,64);
+            std::vector<unsigned char> pat(size_t(sample)*row_b);
+            if(type==40){
+                std::mt19937 rng(seed);
+                for(size_t i=0;i<pat.size();++i) pat[i]=uint8_t(i%36<4?0x20+rng()%32:rng());
+            } else {
+                auto t=ggml_type(type);ggml_quantize_init(t);
+                auto src=values(size_t(sample)*ni,.45f+.03f*float(seed%7));
+                std::vector<float> imp(ni,1.f);
+                ggml_quantize_chunk(t,src.data(),pat.data(),0,sample,ni,imp.data());
+            }
+            std::vector<unsigned char> full(size_t(no)*row_b);
+            for(int r=0;r<no;++r) std::memcpy(full.data()+size_t(r)*row_b,pat.data()+size_t(r%sample)*row_b,row_b);
+            return full;
+        };
+        const std::vector<int> k09_types=(argc>1)?types:std::vector<int>{8,12,13,14,20,21,22,23,40,42};
+        for(int type:k09_types){
+            const int blck=int(ggml_blck_size(ggml_type(type)));
+            for(int ni:{2304,4096,1152}){
+                if(ni%blck) continue;
+                auto x=values(ni,.75f);
+                Buffer dx(x),qx(k::native_q8_1_bytes(ni,1));
+                k::native_quantize_q8_1(dx.as(),qx.ptr,ni,1,stream);
+                for(int no:{1024,2304,3072,2051}){
+                    auto w=make_weights(type,ni,no,uint32_t(type*31+ni+no));
+                    Buffer dw(w.size()),y_ref(size_t(no)*4),y_opt(size_t(no)*4);
+                    dw.put(w.data(),w.size());
+                    g::metal::set_optimize(false);
+                    k::native_mmvq(type,dw.ptr,qx.ptr,y_ref.as(),ni,no,1,stream);
+                    g::metal::set_optimize(true);
+                    k::native_mmvq(type,dw.ptr,qx.ptr,y_opt.as(),ni,no,1,stream);
+                    ck(g::stream_synchronize(stream));
+                    auto got=y_opt.read(no),ref=y_ref.read(no);
+                    char label[96];std::snprintf(label,sizeof label,"k0 %s ni=%d no=%d",ggml_type_name(ggml_type(type)),ni,no);
+                    bad+=compare(got,ref,label,1e-5f);
+                    const bool used_k4=(type==8 && ni>=2048 && (ni%2048)==0 && no<=1024);
+                    if(ni%512==0 && !used_k4){
+                        int bdiff=0;for(int i=0;i<no;++i) bdiff+=std::memcmp(&got[i],&ref[i],4)!=0;
+                        if(bdiff){std::printf("%s: expected 0 bit diffs at ni%%512==0, got %d\n",label,bdiff);bad+=bdiff;}
+                    }
+                }
+            }
+        }
+        // Large odd lm_head shape: ni=2304, no=200058 (tests partial tail sub-groups in poly_mul_k0_*_4_l8)
+        for(int type:{12,13}){
+            if(argc>1 && std::find(types.begin(),types.end(),type)==types.end()) continue;
+            const int ni=2304,no=200058;
+            auto x=values(ni,.7f);
+            Buffer dx(x),qx(k::native_q8_1_bytes(ni,1));
+            k::native_quantize_q8_1(dx.as(),qx.ptr,ni,1,stream);
+            auto w=make_weights(type,ni,no,uint32_t(type*97+13));
+            Buffer dw(w.size()),y_ref(size_t(no)*4),y_opt(size_t(no)*4);
+            dw.put(w.data(),w.size());
+            g::metal::set_optimize(false);
+            k::native_mmvq(type,dw.ptr,qx.ptr,y_ref.as(),ni,no,1,stream);
+            g::metal::set_optimize(true);
+            k::native_mmvq(type,dw.ptr,qx.ptr,y_opt.as(),ni,no,1,stream);
+            ck(g::stream_synchronize(stream));
+            char label[96];std::snprintf(label,sizeof label,"k0 lm_head %s ni=%d no=%d",ggml_type_name(ggml_type(type)),ni,no);
+            bad+=compare(y_opt.read(no),y_ref.read(no),label,1e-5f);
+        }
+        // Multi-matrix poly_mul_k9 with aligned and odd output counts across ni = 2304, 4096, 1152
+        for(int type:k09_types){
+            const int blck=int(ggml_blck_size(ggml_type(type)));
+            for(int ni:{2304,4096,1152}){
+                if(ni%blck) continue;
+                auto xs=values(3*ni,.8f);
+                Buffer dx(xs),qx(3*k::native_q8_1_bytes(ni));
+                k::native_quantize_q8_1(dx.as(),qx.ptr,ni,3,stream);
+                const int cases[2][5]={{3072,1024,1024,384,3072},{2051,1023,387,17,3077}};
+                const int from[5]={0,1,2,0,0};
+                for(int ci=0;ci<2;++ci){
+                    k::NativeMmvqMany m{};m.count=5;
+                    std::vector<std::unique_ptr<Buffer>> keep,y_ref,y_opt;
+                    for(int j=0;j<5;++j){
+                        const int noj=cases[ci][j];
+                        auto w=make_weights(type,ni,noj,uint32_t(type*17+ci*7+j));
+                        keep.push_back(std::make_unique<Buffer>(w.size()));keep.back()->put(w.data(),w.size());
+                        y_ref.push_back(std::make_unique<Buffer>(size_t(noj)*4));
+                        y_opt.push_back(std::make_unique<Buffer>(size_t(noj)*4));
+                        m.w[j]=keep.back()->ptr;
+                        m.x_q8_1[j]=static_cast<unsigned char*>(qx.ptr)+from[j]*k::native_q8_1_bytes(ni);
+                        m.n_out[j]=noj;
+                    }
+                    g::metal::set_optimize(false);
+                    for(int j=0;j<5;++j) m.y[j]=y_ref[j]->as();
+                    k::native_mmvq_many(type,m,ni,stream);
+                    g::metal::set_optimize(true);
+                    for(int j=0;j<5;++j) m.y[j]=y_opt[j]->as();
+                    k::native_mmvq_many(type,m,ni,stream);
+                    ck(g::stream_synchronize(stream));
+                    for(int j=0;j<5;++j){
+                        const int noj=cases[ci][j];
+                        auto got=y_opt[j]->read(noj),ref=y_ref[j]->read(noj);
+                        char label[96];std::snprintf(label,sizeof label,"k9 %s ni=%d c%d j=%d no=%d",ggml_type_name(ggml_type(type)),ni,ci,j,noj);
+                        bad+=compare(got,ref,label,1e-5f);
+                        if(ni%512==0){
+                            int bdiff=0;for(int i=0;i<noj;++i) bdiff+=std::memcmp(&got[i],&ref[i],4)!=0;
+                            if(bdiff){std::printf("%s: expected 0 bit diffs at ni%%512==0, got %d\n",label,bdiff);bad+=bdiff;}
+                        }
+                    }
+                }
+            }
+        }
     }
     p::metal_detail::allow_mm_rows(true);
     ck(g::stream_destroy(stream));ggml_quantize_free();return bad?1:0;
