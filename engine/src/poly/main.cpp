@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cctype>
 #include <condition_variable>
@@ -2414,6 +2415,15 @@ void usage() {
                  "                         (STRATA_POLY_EXPERT_TILES=0: a launch a run of slots again)\n"
                  "  --skip-weight F        in place of --tail-skip: an expert outside VRAM that every token of a\n"
                  "                         window weighs under F of its experts' weight is left out (default 0 = off)\n"
+                 "  --gpu-skip-weight F    opt-in GPU-native pruning: drop experts whose normalized routing weight\n"
+                 "                         is under F (subject to --gpu-skip-min; range [0, 1), default 0 = off;\n"
+                 "                         STRATA_GPU_SKIP_WEIGHT=F overrides)\n"
+                 "  --gpu-route-top N      opt-in GPU-native pruning: cap kept experts to top N in GPU routing\n"
+                 "                         (0 = off; STRATA_GPU_ROUTE_TOP=N overrides)\n"
+                 "  --gpu-skip-min K       minimum experts kept per token when --gpu-skip-weight > 0 (default 2;\n"
+                 "                         >= 1; STRATA_GPU_SKIP_MIN=K overrides)\n"
+                 "  --tail-renorm          renormalize remaining kept experts' weights after pruning to preserve\n"
+                 "                         original routing energy (--no-tail-renorm turns it off; STRATA_TAIL_RENORM=1)\n"
                  "  --cache-bias F         qwen35moe and Inkling 2: a token's router scores (Inkling 2: its gate\n"
                  "                         plus bias) get F added for each expert in VRAM before it picks, as it\n"
                  "                         comes a few at a time; the weights stay the router's own: fewer\n"
@@ -2592,6 +2602,38 @@ int main(int argc, char** argv) {
         else if (a == "--prompt-int8") o.prompt_int8 = 1;
         else if (a == "--no-prompt-int8") o.prompt_int8 = 0;
         else if (a == "--skip-weight") o.skip_weight = (float) std::atof(val());
+        else if (a == "--gpu-skip-weight") {
+            const char* raw = val();
+            char* end = nullptr;
+            const float x = std::strtof(raw, &end);
+            if (end == raw || *end != '\0' || !std::isfinite(x) || x < 0.f || x >= 1.f) {
+                std::fprintf(stderr, "strata-poly: --gpu-skip-weight %s: expected a number in [0, 1)\n", raw);
+                std::exit(2);
+            }
+            o.gpu_skip_weight = x;
+        }
+        else if (a == "--gpu-route-top") {
+            const char* raw = val();
+            char* end = nullptr;
+            const long x = std::strtol(raw, &end, 10);
+            if (end == raw || *end != '\0' || x < 0 || x > INT_MAX) {
+                std::fprintf(stderr, "strata-poly: --gpu-route-top %s: expected a non-negative integer\n", raw);
+                std::exit(2);
+            }
+            o.gpu_route_top = (int) x;
+        }
+        else if (a == "--gpu-skip-min") {
+            const char* raw = val();
+            char* end = nullptr;
+            const long x = std::strtol(raw, &end, 10);
+            if (end == raw || *end != '\0' || x < 1 || x > INT_MAX) {
+                std::fprintf(stderr, "strata-poly: --gpu-skip-min %s: expected an integer >= 1\n", raw);
+                std::exit(2);
+            }
+            o.gpu_skip_min = (int) x;
+        }
+        else if (a == "--tail-renorm") o.tail_renorm = true;
+        else if (a == "--no-tail-renorm") o.tail_renorm = false;
         else if (a == "--cache-bias") o.cache_bias = (float) std::atof(val());
         else if (a == "--layer-split") o.layer_split = val();
         else if (a == "--expert-gpu") o.expert_gpu = std::atoi(val());

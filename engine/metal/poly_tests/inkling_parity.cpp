@@ -4,12 +4,15 @@
 // loop controllers' gates.
 #include "test_utils.hpp"
 #include "inkling2_kernels.hpp"
+#include "ggml.h"
 #include "strata/gpu/metal.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <limits>
+#include <random>
 
 using namespace strata::poly;
 namespace kernels = strata::kernels;
@@ -845,6 +848,167 @@ int dflash2_metal() {
     return bad;
 }
 
+// Hostile NaN-poisoning & OOB safety across the full Inkling GPU-pruned MoE pipeline:
+//   native_mmvq_ids (gate_up: poly_mul_*_k1 / poly_mul) -> situ_rows & situ_half_rows ->
+//   native_mmvq_ids (down) -> ink_moe_conv_mix / ink_moe_conv_add / ink_moe_conv_add_rows / ink_moe_sum_rows /
+//   moe_sum / expert_weights, with ids = {3, -1, 7, -1, 1, -1, -1, -1} and NaN-poisoned g_, q8_, d_ buffers.
+int gpu_pruning_nan_safety() {
+    int bad = 0;
+    const int n_exp = 8, n_used = 8, n_embd = 512, n_ff = 512, taps = 4;
+    const float beta = 1.7f, lb = 6.0f, qnan = std::numeric_limits<float>::quiet_NaN();
+    const int32_t ids_pruned[n_used] = {3, -1, 7, -1, 1, -1, -1, -1};
+    const float wts_pruned[n_used] = {0.5f, 0.0f, 0.3f, 0.0f, 0.2f, 0.0f, 0.0f, 0.0f};
+    const int32_t ids_kept[3] = {3, 7, 1};
+    const float wts_kept[3] = {0.5f, 0.3f, 0.2f};
+
+    auto x_in = values(n_embd, 0.8f);
+    auto gscale = values(n_exp, 0.4f), uscale = values(n_exp, 0.4f), dscale = values(n_exp, 0.4f);
+    for (int e = 0; e < n_exp; ++e) { gscale[e] += 1.0f; uscale[e] += 1.0f; dscale[e] += 1.0f; }
+
+    Buffer X(x_in), XQ(kernels::native_q8_1_bytes(n_embd, 1));
+    kernels::native_quantize_q8_1(X.as(), XQ.ptr, n_embd, 1, nullptr);
+    Buffer GS(gscale), US(uscale), DS(dscale);
+    Buffer ID_P(sizeof(ids_pruned)), WT_P(sizeof(wts_pruned)), ID_K(sizeof(ids_kept)), WT_K(sizeof(wts_kept));
+    ID_P.put(ids_pruned, sizeof(ids_pruned));
+    WT_P.put(wts_pruned, sizeof(wts_pruned));
+    ID_K.put(ids_kept, sizeof(ids_kept));
+    WT_K.put(wts_kept, sizeof(wts_kept));
+
+    const bool orig_opt = g::metal::optimize();
+    // Test Q4_K (type 12 -> poly_mul_q4_K_k1 + poly_mul) and NVFP4 (type 40 -> poly_mul_nvfp4_k1 + poly_mul)
+    for (int type : {12, 40}) {
+        const size_t gu_bytes = kernels::native_mmvq_weight_bytes(type, n_embd, 2 * n_ff);
+        const size_t d_bytes = kernels::native_mmvq_weight_bytes(type, n_ff, n_embd);
+        const size_t slot_bytes = gu_bytes + d_bytes;
+        std::vector<uint8_t> weights(size_t(n_exp) * slot_bytes);
+        if (type == 40) {
+            std::mt19937 rng(4040);
+            for (size_t i = 0; i < weights.size(); ++i)
+                weights[i] = uint8_t(i % 36 < 4 ? 0x20 + (rng() % 32) : rng());
+        } else {
+            const ggml_type gt = ggml_type(type);
+            ggml_quantize_init(gt);
+            std::vector<float> imp_e(n_embd, 1.0f), imp_f(n_ff, 1.0f);
+            for (int e = 0; e < n_exp; ++e) {
+                auto src_gu = values(size_t(2 * n_ff) * n_embd, 0.3f + 0.05f * e);
+                auto src_d = values(size_t(n_embd) * n_ff, 0.25f + 0.04f * e);
+                uint8_t* slot = weights.data() + size_t(e) * slot_bytes;
+                ggml_quantize_chunk(gt, src_gu.data(), slot, 0, 2 * n_ff, n_embd, imp_e.data());
+                ggml_quantize_chunk(gt, src_d.data(), slot + gu_bytes, 0, n_embd, n_ff, imp_f.data());
+            }
+        }
+        Buffer W(weights.size());
+        W.put(weights.data(), weights.size());
+        std::vector<const void*> table(n_exp);
+        for (int e = 0; e < n_exp; ++e) table[e] = static_cast<uint8_t*>(W.ptr) + size_t(e) * slot_bytes;
+        Buffer TAB(table.size() * sizeof(void*));
+        TAB.put(table.data(), table.size() * sizeof(void*));
+        ck(g::metal::register_indirect(TAB.ptr, table.data(), table.size()));
+
+        for (bool optimized : {true, false}) {
+            g::metal::set_optimize(optimized);
+            const char* tname = type == 40 ? "NVFP4" : "Q4_K";
+            const char* mode = optimized ? "opt" : "plain";
+
+            // 1) Reference run: ONLY the 3 kept experts {3, 7, 1}
+            Buffer G_ref(size_t(3) * 2 * n_ff * 4), H_ref(size_t(3) * n_ff * 4),
+                Q8_ref(kernels::native_q8_1_bytes(n_ff, 3)), D_ref(size_t(3) * n_embd * 4);
+            kernels::MmvqIds gu_ref{TAB.as<const void*>(), ID_K.as<int32_t>(), 0, XQ.ptr,
+                                    kernels::native_q8_1_bytes(n_embd), 3, G_ref.as(), size_t(2 * n_ff)};
+            kernels::native_mmvq_ids(type, gu_ref, 3, n_embd, 2 * n_ff, nullptr);
+            ExpertScales es_ref;
+            es_ref.gate = GS.as(); es_ref.up = US.as(); es_ref.ids = ID_K.as<int32_t>();
+            situ_rows(G_ref.as(), H_ref.as(), n_ff, 3, beta, lb, nullptr, Q8_ref.as(), &es_ref);
+            kernels::MmvqIds dn_ref{TAB.as<const void*>(), ID_K.as<int32_t>(), gu_bytes, Q8_ref.ptr,
+                                    kernels::native_q8_1_bytes(n_ff), 1, D_ref.as(), size_t(n_embd)};
+            kernels::native_mmvq_ids(type, dn_ref, 3, n_ff, n_embd, nullptr);
+
+            // 2) Pruned run: 8 slots with ids = {3, -1, 7, -1, 1, -1, -1, -1} and NaN-poisoned buffers!
+            std::vector<float> nan_g(size_t(n_used) * 2 * n_ff, qnan);
+            std::vector<float> nan_h(size_t(n_used) * n_ff, qnan);
+            std::vector<float> nan_d(size_t(n_used) * n_embd, qnan);
+            std::vector<uint8_t> nan_q8(kernels::native_q8_1_bytes(n_ff, n_used), 0xFF);
+            Buffer G_pr(nan_g), H_f_pr(nan_h), Q8_pr(nan_q8.size()), D_pr(nan_d);
+            Q8_pr.put(nan_q8.data(), nan_q8.size());
+            kernels::MmvqIds gu_pr{TAB.as<const void*>(), ID_P.as<int32_t>(), 0, XQ.ptr,
+                                   kernels::native_q8_1_bytes(n_embd), n_used, G_pr.as(), size_t(2 * n_ff)};
+            kernels::native_mmvq_ids(type, gu_pr, n_used, n_embd, 2 * n_ff, nullptr);
+            ExpertScales es_pr;
+            es_pr.gate = GS.as(); es_pr.up = US.as(); es_pr.ids = ID_P.as<int32_t>();
+            situ_rows(G_pr.as(), H_f_pr.as(), n_ff, n_used, beta, lb, nullptr, Q8_pr.as(), &es_pr);
+            // Also verify situ_half_rows skips pruned rows without OOB on gate/up scales
+            Buffer H_pr(size_t(n_used) * n_ff * 2);
+            situ_half_rows(G_pr.as(), H_pr.ptr, n_ff, n_used, beta, lb, nullptr, &es_pr);
+            kernels::MmvqIds dn_pr{TAB.as<const void*>(), ID_P.as<int32_t>(), gu_bytes, Q8_pr.ptr,
+                                   kernels::native_q8_1_bytes(n_ff), 1, D_pr.as(), size_t(n_embd)};
+            kernels::native_mmvq_ids(type, dn_pr, n_used, n_ff, n_embd, nullptr);
+
+            // Verify downstream Inkling kernels with non-null mscale + NaN-poisoned pruned rows in D_pr:
+            auto s0_v = values(n_embd, 0.7f), s1_v = values(n_embd, 0.9f), acc_v = values(n_embd, 1.1f);
+            auto q_v = values(n_embd, 0.1f), st_v = values(size_t(taps - 1) * n_embd, 0.5f),
+                 cw_v = values(size_t(n_embd) * taps, 0.3f), nw_v = values(n_embd, 0.8f);
+
+            // 2a) ink_moe_conv_mix
+            Buffer S0_r(s0_v), S1_r(s1_v), Acc_r(acc_v), Q_r(q_v), St_r(st_v), CW(cw_v), NW(nw_v);
+            Buffer Fo_r(n_embd * 4), Fc_r(n_embd * 4), Mix_r(n_embd * 4), Norm_r(n_embd * 4);
+            InkStates states_r; states_r.p[0] = S0_r.as(); states_r.p[1] = S1_r.as(); states_r.p[2] = Acc_r.as(); states_r.n = 3;
+            float* out_r[1] = {Mix_r.as()};
+            ink_moe_conv_mix(D_ref.as(), WT_K.as(), DS.as(), ID_K.as<int32_t>(), 3, Fo_r.as(), St_r.as(), CW.as(),
+                             Fc_r.as(), Acc_r.as(), 1.0f, taps, states_r, Q_r.as(), 1, out_r, n_embd, NW.as(),
+                             Norm_r.as(), 1e-6f, nullptr, nullptr);
+
+            Buffer S0_p(s0_v), S1_p(s1_v), Acc_p(acc_v), St_p(st_v);
+            Buffer Fo_p(n_embd * 4), Fc_p(n_embd * 4), Mix_p(n_embd * 4), Norm_p(n_embd * 4);
+            InkStates states_p; states_p.p[0] = S0_p.as(); states_p.p[1] = S1_p.as(); states_p.p[2] = Acc_p.as(); states_p.n = 3;
+            float* out_p[1] = {Mix_p.as()};
+            ink_moe_conv_mix(D_pr.as(), WT_P.as(), DS.as(), ID_P.as<int32_t>(), n_used, Fo_p.as(), St_p.as(), CW.as(),
+                             Fc_p.as(), Acc_p.as(), 1.0f, taps, states_p, Q_r.as(), 1, out_p, n_embd, NW.as(),
+                             Norm_p.as(), 1e-6f, nullptr, nullptr);
+
+            char lbl[96];
+            std::snprintf(lbl, sizeof lbl, "pruned %s %s ink_moe_conv_mix fo", tname, mode);
+            bad += compare(Fo_p.read(n_embd), Fo_r.read(n_embd), lbl, 1e-6f);
+            std::snprintf(lbl, sizeof lbl, "pruned %s %s ink_moe_conv_mix mix", tname, mode);
+            bad += compare(Mix_p.read(n_embd), Mix_r.read(n_embd), lbl, 1e-6f);
+            std::snprintf(lbl, sizeof lbl, "pruned %s %s ink_moe_conv_mix norm", tname, mode);
+            bad += compare(Norm_p.read(n_embd), Norm_r.read(n_embd), lbl, 1e-6f);
+
+            // 2b) ink_moe_conv_add
+            Buffer Fo_ca_r(n_embd * 4), Fc_ca_r(n_embd * 4), St_ca_r(st_v), Acc_ca_r(acc_v);
+            ink_moe_conv_add(D_ref.as(), WT_K.as(), DS.as(), ID_K.as<int32_t>(), 3, Fo_ca_r.as(), St_ca_r.as(),
+                             CW.as(), Fc_ca_r.as(), Acc_ca_r.as(), 1.0f, n_embd, taps, nullptr);
+            Buffer Fo_ca_p(n_embd * 4), Fc_ca_p(n_embd * 4), St_ca_p(st_v), Acc_ca_p(acc_v);
+            ink_moe_conv_add(D_pr.as(), WT_P.as(), DS.as(), ID_P.as<int32_t>(), n_used, Fo_ca_p.as(), St_ca_p.as(),
+                             CW.as(), Fc_ca_p.as(), Acc_ca_p.as(), 1.0f, n_embd, taps, nullptr);
+            std::snprintf(lbl, sizeof lbl, "pruned %s %s ink_moe_conv_add acc", tname, mode);
+            bad += compare(Acc_ca_p.read(n_embd), Acc_ca_r.read(n_embd), lbl, 1e-6f);
+
+            // 2c) ink_moe_conv_add_rows & ink_moe_sum_rows (1 row)
+            Buffer Fo_sr_p(n_embd * 4);
+            ink_moe_sum_rows(D_pr.as(), WT_P.as(), DS.as(), ID_P.as<int32_t>(), n_used, Fo_sr_p.as(), n_embd, 1, nullptr);
+            std::snprintf(lbl, sizeof lbl, "pruned %s %s ink_moe_sum_rows fo", tname, mode);
+            bad += compare(Fo_sr_p.read(n_embd), Fo_r.read(n_embd), lbl, 1e-6f);
+
+            Buffer Fo_car_p(n_embd * 4), Fc_car_p(n_embd * 4), St_car_p(st_v), Acc_car_p(acc_v);
+            ink_moe_conv_add_rows(D_pr.as(), WT_P.as(), DS.as(), ID_P.as<int32_t>(), n_used, Fo_car_p.as(), St_car_p.as(),
+                                  CW.as(), Fc_car_p.as(), Acc_car_p.as(), 1.0f, n_embd, taps, 1, nullptr, nullptr, 0, 0);
+            std::snprintf(lbl, sizeof lbl, "pruned %s %s ink_moe_conv_add_rows acc", tname, mode);
+            bad += compare(Acc_car_p.read(n_embd), Acc_ca_r.read(n_embd), lbl, 1e-6f);
+
+            // 2d) expert_weights + moe_sum (the non-Inkling moe_card() sum path)
+            Buffer WT_ew(sizeof(wts_pruned)), Fo_ms_p(std::vector<float>(n_embd, 0.0f));
+            WT_ew.put(wts_pruned, sizeof(wts_pruned));
+            expert_weights(WT_ew.as(), DS.as(), ID_P.as<int32_t>(), n_used, nullptr);
+            moe_sum(D_pr.as(), WT_ew.as(), Fo_ms_p.as(), n_embd, n_used, 1, nullptr);
+            std::snprintf(lbl, sizeof lbl, "pruned %s %s expert_weights+moe_sum", tname, mode);
+            bad += compare(Fo_ms_p.read(n_embd), Fo_r.read(n_embd), lbl, 1e-6f);
+        }
+    }
+    g::metal::set_optimize(orig_opt);
+    ggml_quantize_free();
+    return bad;
+}
+
 }  // namespace
 
 int main() {
@@ -875,6 +1039,7 @@ int main() {
     bad += loopcd_extrap();
     bad += defer_add();
     bad += dflash2_metal();
+    bad += gpu_pruning_nan_safety();
     std::printf("%s\n", bad ? "FAILED" : "all passed");
     return bad != 0;
 }

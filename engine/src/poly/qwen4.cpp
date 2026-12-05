@@ -2534,7 +2534,7 @@ void Qwen4::route(int, const float* logits, int32_t, int* ids, float* w, float* 
 }
 
 bool Qwen4::route_card(int, int n, int32_t* ids, float* w) {
-    route_rows(rl_, n_expert_, n_used_, n, 0, 1.f, nullptr, nullptr, true, 0.f, ids, w, st_);
+    route_rows_card(n, 0, 1.f, nullptr, nullptr, true, 0.f, ids, w);
     return true;
 }
 

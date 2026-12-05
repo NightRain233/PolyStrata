@@ -979,6 +979,14 @@ Engine::~Engine() {
     if (up_) cudaStreamSynchronize(cs(up_));
     if (rs_) cudaStreamSynchronize(cs(rs_));
     if (st_) cudaStreamSynchronize(cs(st_));
+    if (d_skip_cnt_) {
+        uint32_t cnt[2] = {0, 0};
+        if (cudaMemcpy(cnt, d_skip_cnt_, sizeof(cnt), cudaMemcpyDeviceToHost) == cudaSuccess && cnt[1] > 0) {
+            const double pct = 100.0 * double(cnt[0]) / double(cnt[1]);
+            std::fprintf(stderr, "strata-poly: GPU dynamic pruning skipped %u / %u experts (%.2f%%)\n",
+                         cnt[0], cnt[1], pct);
+        }
+    }
     defer_aside_.reset();
     aside_.reset();
     workers_.reset();
@@ -4000,6 +4008,49 @@ void Engine::load(const Options& o) {
     if (opt_.route_top < 0) throw std::runtime_error("--route-top cannot be negative");
     if (!(opt_.skip_weight >= 0.f && opt_.skip_weight < 1.f))
         throw std::runtime_error("--skip-weight is a share of a token's experts' weight: 0 (off) up to below 1");
+    if (const char* v = std::getenv("STRATA_GPU_SKIP_WEIGHT"); v && *v) {
+        char* end = nullptr;
+        const float x = std::strtof(v, &end);
+        if (end == v || *end != '\0' || !std::isfinite(x))
+            throw std::runtime_error(std::string("invalid STRATA_GPU_SKIP_WEIGHT: ") + v);
+        opt_.gpu_skip_weight = x;
+    }
+    if (const char* v = std::getenv("STRATA_GPU_ROUTE_TOP"); v && *v) {
+        char* end = nullptr;
+        const long x = std::strtol(v, &end, 10);
+        if (end == v || *end != '\0' || x < 0 || x > INT_MAX)
+            throw std::runtime_error(std::string("invalid STRATA_GPU_ROUTE_TOP: ") + v);
+        opt_.gpu_route_top = (int) x;
+    }
+    if (const char* v = std::getenv("STRATA_GPU_SKIP_MIN"); v && *v) {
+        char* end = nullptr;
+        const long x = std::strtol(v, &end, 10);
+        if (end == v || *end != '\0' || x < 1 || x > INT_MAX)
+            throw std::runtime_error(std::string("invalid STRATA_GPU_SKIP_MIN: ") + v);
+        opt_.gpu_skip_min = (int) x;
+    }
+    if (const char* v = std::getenv("STRATA_TAIL_RENORM"); v && *v) {
+        const std::string s(v);
+        if (s == "1" || s == "true" || s == "on") opt_.tail_renorm = true;
+        else if (s == "0" || s == "false" || s == "off") opt_.tail_renorm = false;
+        else throw std::runtime_error(std::string("invalid STRATA_TAIL_RENORM (expected 0 or 1): ") + v);
+    }
+    if (!(std::isfinite(opt_.gpu_skip_weight) && opt_.gpu_skip_weight >= 0.f && opt_.gpu_skip_weight < 1.f))
+        throw std::runtime_error("--gpu-skip-weight (STRATA_GPU_SKIP_WEIGHT) must be in [0, 1)");
+    if (opt_.gpu_route_top < 0)
+        throw std::runtime_error("--gpu-route-top (STRATA_GPU_ROUTE_TOP) cannot be negative");
+    if (opt_.gpu_skip_min < 1)
+        throw std::runtime_error("--gpu-skip-min (STRATA_GPU_SKIP_MIN) must be at least 1");
+#if !defined(STRATA_GPU_METAL)
+    if (opt_.gpu_skip_weight > 0.f || opt_.gpu_route_top > 0)
+        throw std::runtime_error("--gpu-skip-weight and --gpu-route-top are only supported on Metal builds");
+#endif
+    if (opt_.gpu_skip_weight > 0.f || opt_.gpu_route_top > 0 || opt_.tail_renorm) {
+        std::fprintf(stderr,
+                     "strata-poly: dynamic expert pruning active (opt-in): gpu_skip_weight=%.4f gpu_route_top=%d "
+                     "gpu_skip_min=%d tail_renorm=%s\n",
+                     opt_.gpu_skip_weight, opt_.gpu_route_top, opt_.gpu_skip_min, opt_.tail_renorm ? "on" : "off");
+    }
     if (!(opt_.cache_bias >= 0.f && opt_.cache_bias <= 16.f))
         throw std::runtime_error("--cache-bias is added to a router score: 0 (off) up to 16");
     if (opt_.dump || std::min(opt_.prompt_batch, opt_.max_context) == 1) opt_.window = 1;
@@ -4873,6 +4924,12 @@ void Engine::alloc() {
 #endif
         d_ids_ = (int32_t*) dmalloc(rr * sizeof(int32_t), "scratch");
         d_wts_ = (float*) dmalloc(rr * sizeof(float), "scratch");
+#if defined(STRATA_GPU_METAL)
+        if (opt_.gpu_route_top > 0 || opt_.gpu_skip_weight > 0.f) {
+            d_skip_cnt_ = (uint32_t*) dmalloc(2 * sizeof(uint32_t), "scratch");
+            zero_vram(d_skip_cnt_, 2 * sizeof(uint32_t));
+        }
+#endif
         d_grp_ = dmalloc(kernels::kMmvqIdsGroupBytes, "scratch");
         h_ids_ = (int32_t*) hmalloc(rr * sizeof(int32_t), "pinned memory");
         // the weights of step()'s rows and a window's, back from the card where a token alone routes there (doorbell)
@@ -6368,6 +6425,10 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
         int n_far = 0;
 #endif
         float host_rel[kCpuRows * kMaxUsed];   // and its weight's share of its token's experts' weight
+        float host_w[kCpuRows * kMaxUsed];     // unscaled router weight of each host entry (for --tail-renorm)
+        float w_orig[kCpuRows] = {};
+        float w_kept[kCpuRows] = {};
+        bool pruned[kCpuRows] = {};
         int n_host = 0, n_cached = 0;
         // A row's routing is a softmax over every expert and a search for the likeliest: 3.4 us a row of Qwen3.6's
         // 256, which on this thread was 27 us of a step's half of 8 rows.  The workers take a row each, as a prompt's
@@ -6394,19 +6455,39 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
             workers_->run(m, route_row);
         else
             for (int t = 0; t < m; ++t) route_row(t);
+        const int top_cap = (opt_.route_top > 0 && opt_.gpu_route_top > 0)
+                                ? std::min(opt_.route_top, opt_.gpu_route_top)
+                                : (opt_.route_top > 0 ? opt_.route_top : opt_.gpu_route_top);
+        const float* esc = expert_route_scale(il);
+        const auto raw_prob = [&](int id, float wk) -> float {
+            if (esc && id >= 0 && id < n_expert_) {
+                const float s = esc[(size_t) id];
+                return s != 0.f ? (wk / s) : 0.f;
+            }
+            return wk;
+        };
         for (int t = 0; t < m; ++t) {
             const int* ids = ids_of[t];
             const float* w = w_of[t];
             float w_all = 0.f;
-            for (int k = 0; k < n_used_; ++k) w_all += w[k];
+            for (int k = 0; k < n_used_; ++k) w_all += raw_prob(ids[k], w[k]);
+            w_orig[t] = w_all;
             for (int k = 0; k < n_used_; ++k) {
                 // a block of guesses routed among fewer experts than a token takes: the rest weigh nothing
                 if (block_pass_ && w[k] == 0.f) continue;
-                if (opt_.route_top > 0 && k >= opt_.route_top) {   // --route-top: the token's last places
+                if (top_cap > 0 && k >= top_cap) {   // --route-top / --gpu-route-top: the token's last places
                     ++stats_.tail_experts;
+                    pruned[t] = true;
                     continue;
                 }
-                host_rel[n_host] = w_all > 0.f ? w[k] / w_all : 1.f;
+                const float rk = raw_prob(ids[k], w[k]);
+                const float rel = w_all > 0.f ? rk / w_all : 1.f;
+                if (opt_.gpu_skip_weight > 0.f && k >= opt_.gpu_skip_min && rel < opt_.gpu_skip_weight) {
+                    ++stats_.tail_experts;
+                    pruned[t] = true;
+                    continue;
+                }
+                host_rel[n_host] = rel;
                 const size_t e = (size_t) ids[k];
                 // a block's guesses are not the answer's tokens: the cache is not filled by them
                 if (!block_pass_) {
@@ -6417,21 +6498,25 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                 const float we = L.h_s_down.empty() ? w[k] : w[k] * L.h_s_down[e];
                 if (const uint8_t* s = L.slot[e]) {
                     cached[n_cached++] = {s, we, at + t, (int) e};
+                    w_kept[t] += rk;
                     continue;
                 }
                 if (const uint8_t* s = aheads ? ahead_of(il, (int) e, read) : nullptr) {
                     cached[n_cached++] = {s, we, at + t, (int) e};
+                    w_kept[t] += rk;
                     ++stats_.ahead_used;
                     continue;
                 }
 #if !defined(STRATA_GPU_METAL)
                 if (const uint8_t* s = ecard_ ? ecard_->slot(il, (int) e) : nullptr) {
                     card2[n_far++] = {s, we, t, (int) e};
+                    w_kept[t] += rk;
                     continue;
                 }
 #endif
                 host_e[n_host] = (int32_t) e;
                 host_k[n_host] = k;
+                host_w[n_host] = rk;
                 const float gs = L.h_s_gate.empty() ? 1.f : L.h_s_gate[e], us = L.h_s_up.empty() ? 1.f : L.h_s_up[e];
                 if (const uint8_t* m = mirror(il, (int) e))
                     host[n_host++] = {m, m + L.gu_bytes, m + L.gu2(), we, t, gs, us};
@@ -6441,7 +6526,8 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
             }
         }
         // Strata's STRATA_ROUTE_TAIL_SKIP: an expert outside VRAM that every token here ranks at tail_skip or later
-        // adds little to any of them, so it is not computed.  The others keep the weights the router gave them.
+        // adds little to any of them, so it is not computed.  The others keep the weights the router gave them
+        // unless --tail-renorm is enabled to preserve original routing energy.
         // Options::skip_weight in place of the places: one whose weight is under that share of its token's experts'
         // weight, for every token here.  It keeps an expert the router weighs high at any place, and leaves out one it
         // weighs low at any place, so for the same change of the answers it leaves out more (docs/BACKENDS.md).
@@ -6451,8 +6537,14 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
             for (int i = 0; i < n_host; ++i) {
                 bool low = true;
                 for (int j = 0; j < n_host && low; ++j) low = host_e[j] != host_e[i] || host_rel[j] < opt_.skip_weight;
-                if (low) ++stats_.tail_experts;
-                else kept_e[kept] = host_e[i], host[kept++] = host[i];
+                if (low) {
+                    ++stats_.tail_experts;
+                    pruned[host[i].row] = true;
+                } else {
+                    kept_e[kept] = host_e[i];
+                    host_w[kept] = host_w[i];
+                    host[kept++] = host[i];
+                }
             }
             n_host = kept;
             std::copy(kept_e, kept_e + kept, host_e);
@@ -6461,11 +6553,37 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
             for (int i = 0; i < n_host; ++i) {
                 bool low = true;
                 for (int j = 0; j < n_host && low; ++j) low = host_e[j] != host_e[i] || host_k[j] >= opt_.tail_skip;
-                if (low) ++stats_.tail_experts;
-                else kept_e[kept] = host_e[i], host[kept++] = host[i];
+                if (low) {
+                    ++stats_.tail_experts;
+                    pruned[host[i].row] = true;
+                } else {
+                    kept_e[kept] = host_e[i];
+                    host_w[kept] = host_w[i];
+                    host[kept++] = host[i];
+                }
             }
             n_host = kept;
             std::copy(kept_e, kept_e + kept, host_e);
+        }
+        if (opt_.tail_renorm) {
+            for (int i = 0; i < n_host; ++i) w_kept[host[i].row] += host_w[i];
+            float scale[kCpuRows];
+            bool any_scale = false;
+            for (int t = 0; t < m; ++t) {
+                if (pruned[t] && w_kept[t] > 0.f && w_orig[t] > 0.f) {
+                    scale[t] = w_orig[t] / w_kept[t];
+                    any_scale = true;
+                } else {
+                    scale[t] = 1.f;
+                }
+            }
+            if (any_scale) {
+                for (int i = 0; i < n_cached; ++i) cached[i].w *= scale[cached[i].row - at];
+#if !defined(STRATA_GPU_METAL)
+                for (int i = 0; i < n_far; ++i) card2[i].w *= scale[card2[i].row];
+#endif
+                for (int i = 0; i < n_host; ++i) host[i].weight *= scale[host[i].row];
+            }
         }
         // The miss the most tokens here chose goes up from the mirror now, ahead of the card's experts, and the card
         // computes it in the CPU's place: the CPU's share of a call costs it most where it is one expert more, and
@@ -6783,12 +6901,13 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
     std::vector<CpuExpert> host;
     std::vector<Cached> cached;
     std::vector<int32_t> host_e, host_k;
-    std::vector<float> host_rel;
+    std::vector<float> host_rel, host_w;
     host.reserve((size_t) n * n_used_);
     cached.reserve((size_t) n * n_used_);
     host_e.reserve((size_t) n * n_used_);
     host_k.reserve((size_t) n * n_used_);
     host_rel.reserve((size_t) n * n_used_);
+    host_w.reserve((size_t) n * n_used_);
 #if !defined(STRATA_GPU_METAL)
     std::vector<ExpertCard::Job> card2;
 #endif
@@ -6814,18 +6933,40 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
     if (spread) workers_->run(n, route_row);
     else for (int t = 0; t < n; ++t) route_row(t);
 
+    float w_orig[kDeferMaxRows] = {};
+    float w_kept[kDeferMaxRows] = {};
+    bool pruned[kDeferMaxRows] = {};
+    const int top_cap = (opt_.route_top > 0 && opt_.gpu_route_top > 0)
+                            ? std::min(opt_.route_top, opt_.gpu_route_top)
+                            : (opt_.route_top > 0 ? opt_.route_top : opt_.gpu_route_top);
+    const float* esc = expert_route_scale(il);
+    const auto raw_prob = [&](int id, float wk) -> float {
+        if (esc && id >= 0 && id < n_expert_) {
+            const float s = esc[(size_t) id];
+            return s != 0.f ? (wk / s) : 0.f;
+        }
+        return wk;
+    };
     for (int t = 0; t < n; ++t) {
         const int* ids = ids_of[t];
         const float* w = w_of[t];
         float w_all = 0.f;
-        for (int k = 0; k < n_used_; ++k) w_all += w[k];
+        for (int k = 0; k < n_used_; ++k) w_all += raw_prob(ids[k], w[k]);
+        w_orig[t] = w_all;
         for (int k = 0; k < n_used_; ++k) {
             if (block_pass_ && w[k] == 0.f) continue;
-            if (opt_.route_top > 0 && k >= opt_.route_top) {
+            if (top_cap > 0 && k >= top_cap) {
                 ++stats_.tail_experts;
+                pruned[t] = true;
                 continue;
             }
-            const float rel = w_all > 0.f ? w[k] / w_all : 1.f;
+            const float rk = raw_prob(ids[k], w[k]);
+            const float rel = w_all > 0.f ? rk / w_all : 1.f;
+            if (opt_.gpu_skip_weight > 0.f && k >= opt_.gpu_skip_min && rel < opt_.gpu_skip_weight) {
+                ++stats_.tail_experts;
+                pruned[t] = true;
+                continue;
+            }
             const size_t e = (size_t) ids[k];
             if (!block_pass_) {
                 ++use_[(size_t) il * n_expert_ + e];
@@ -6834,22 +6975,26 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
             const float we = L.h_s_down.empty() ? w[k] : w[k] * L.h_s_down[e];
             if (const uint8_t* s = L.slot[e]) {
                 cached.push_back({s, we, t, (int) e});
+                w_kept[t] += rk;
                 continue;
             }
             if (const uint8_t* s = aheads ? ahead_of(il, (int) e, read) : nullptr) {
                 cached.push_back({s, we, t, (int) e});
+                w_kept[t] += rk;
                 ++stats_.ahead_used;
                 continue;
             }
 #if !defined(STRATA_GPU_METAL)
             if (const uint8_t* s = ecard_ ? ecard_->slot(il, (int) e) : nullptr) {
                 card2.push_back({s, we, t, (int) e});
+                w_kept[t] += rk;
                 continue;
             }
 #endif
             host_e.push_back((int32_t) e);
             host_k.push_back(k);
             host_rel.push_back(rel);
+            host_w.push_back(rk);
             const float gs = L.h_s_gate.empty() ? 1.f : L.h_s_gate[e], us = L.h_s_up.empty() ? 1.f : L.h_s_up[e];
             if (const uint8_t* m = mirror(il, (int) e))
                 host.push_back({m, m + L.gu_bytes, m + L.gu2(), we, t, gs, us});
@@ -6864,25 +7009,61 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
         for (int i = 0; i < n_host; ++i) {
             bool low = true;
             for (int j = 0; j < n_host && low; ++j) low = host_e[(size_t) j] != host_e[(size_t) i] || host_rel[(size_t) j] < opt_.skip_weight;
-            if (low) ++stats_.tail_experts;
-            else host_e[(size_t) kept] = host_e[(size_t) i], host_k[(size_t) kept] = host_k[(size_t) i], host[(size_t) kept++] = host[(size_t) i];
+            if (low) {
+                ++stats_.tail_experts;
+                pruned[host[(size_t) i].row] = true;
+            } else {
+                host_e[(size_t) kept] = host_e[(size_t) i];
+                host_k[(size_t) kept] = host_k[(size_t) i];
+                host_w[(size_t) kept] = host_w[(size_t) i];
+                host[(size_t) kept++] = host[(size_t) i];
+            }
         }
         n_host = kept;
         host.resize((size_t) n_host);
         host_e.resize((size_t) n_host);
         host_k.resize((size_t) n_host);
+        host_w.resize((size_t) n_host);
     } else if (opt_.tail_skip > 0) {
         int kept = 0;
         for (int i = 0; i < n_host; ++i) {
             bool low = true;
             for (int j = 0; j < n_host && low; ++j) low = host_e[(size_t) j] != host_e[(size_t) i] || host_k[(size_t) j] >= opt_.tail_skip;
-            if (low) ++stats_.tail_experts;
-            else host_e[(size_t) kept] = host_e[(size_t) i], host_k[(size_t) kept] = host_k[(size_t) i], host[(size_t) kept++] = host[(size_t) i];
+            if (low) {
+                ++stats_.tail_experts;
+                pruned[host[(size_t) i].row] = true;
+            } else {
+                host_e[(size_t) kept] = host_e[(size_t) i];
+                host_k[(size_t) kept] = host_k[(size_t) i];
+                host_w[(size_t) kept] = host_w[(size_t) i];
+                host[(size_t) kept++] = host[(size_t) i];
+            }
         }
         n_host = kept;
         host.resize((size_t) n_host);
         host_e.resize((size_t) n_host);
         host_k.resize((size_t) n_host);
+        host_w.resize((size_t) n_host);
+    }
+    if (opt_.tail_renorm) {
+        for (int i = 0; i < n_host; ++i) w_kept[host[(size_t) i].row] += host_w[(size_t) i];
+        float scale[kDeferMaxRows];
+        bool any_scale = false;
+        for (int t = 0; t < n; ++t) {
+            if (pruned[t] && w_kept[t] > 0.f && w_orig[t] > 0.f) {
+                scale[t] = w_orig[t] / w_kept[t];
+                any_scale = true;
+            } else {
+                scale[t] = 1.f;
+            }
+        }
+        if (any_scale) {
+            for (auto& c : cached) c.w *= scale[c.row];
+#if !defined(STRATA_GPU_METAL)
+            for (auto& c : card2) c.w *= scale[c.row];
+#endif
+            for (auto& h : host) h.weight *= scale[h.row];
+        }
     }
     int own = -1;
     if (aheads && n_host > 0 && !up_busy()) {
@@ -7237,13 +7418,37 @@ bool Engine::card_moe(int n) {
     return true;
 }
 
+void Engine::route_rows_card(int n, int gate, float in_scale, const float* bias, const float* escale,
+                             bool norm, float w_scale, int32_t* ids, float* w) {
+#if defined(STRATA_GPU_METAL)
+    if (route_card_prune_ && (opt_.gpu_route_top > 0 || opt_.gpu_skip_weight > 0.f)) {
+        route_rows(rl_, n_expert_, n_used_, n, gate, in_scale, bias, escale, norm, w_scale, ids, w, st_,
+                   opt_.gpu_route_top, opt_.gpu_skip_weight, opt_.gpu_skip_min, opt_.tail_renorm, d_skip_cnt_);
+        return;
+    }
+#endif
+    route_rows(rl_, n_expert_, n_used_, n, gate, in_scale, bias, escale, norm, w_scale, ids, w, st_);
+}
+
 // moe()'s launches for a few tokens whose experts are all in VRAM, with the card's picks for the host's: routed on
 // the card, an expert's slot read from d_slots_ by its pick.  False, with nothing launched: this layer is routed
 // on the host, or its formats have no kernel for picks on the card.
 bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, int prev_pass, bool defer_cur) {
     if (L.card == 0) return false;
-    if (!kernels::native_mmvq_ids_supported((int) L.gu_type) || !kernels::native_mmvq_ids_supported((int) L.u_type) ||
-        !kernels::native_mmvq_ids_supported((int) L.d_type) || !route_card(il, n, d_ids_, d_wts_)) {
+    bool routed = false;
+    if (kernels::native_mmvq_ids_supported((int) L.gu_type) && kernels::native_mmvq_ids_supported((int) L.u_type) &&
+        kernels::native_mmvq_ids_supported((int) L.d_type)) {
+#if defined(STRATA_GPU_METAL)
+        struct PruneGuard {
+            bool& flag;
+            bool prev;
+            PruneGuard(bool& f, bool on) : flag(f), prev(f) { flag = on; }
+            ~PruneGuard() { flag = prev; }
+        } pg(route_card_prune_, true);
+#endif
+        routed = route_card(il, n, d_ids_, d_wts_);
+    }
+    if (!routed) {
         L.card = 0;
         return false;
     }
@@ -7287,7 +7492,10 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
                                   grp != nullptr};
         kernels::native_mmvq_ids((int) L.u_type, up, rr, n_embd_, n_ff_exp_, st_);
     }
-    const ExpertScales es = expert_scales(L, d_ids_);
+    ExpertScales es = expert_scales(L, d_ids_);
+#if defined(STRATA_GPU_METAL)
+    if (opt_.gpu_route_top > 0 || opt_.gpu_skip_weight > 0.f) es.ids = d_ids_;
+#endif
 #if !defined(STRATA_GPU_METAL)
     const bool fused_swiglu_q8 = swiglu_q8_ && !(situ_beta_ > 0) && !gelu_ && (n_ff_exp_ % 32 == 0);
 #endif

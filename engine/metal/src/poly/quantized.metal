@@ -224,7 +224,11 @@ kernel void poly_mul(constant QArgs& a [[buffer(0)]],uint3 group [[threadgroup_p
         no=int(outputs[mj]);
         yrow=0;
     }
-    else if(a.kind==1) { w=static_cast<device const uchar* device const*>(a.p[0])[static_cast<device int*>(a.p[3])[row]]+a.offset; }
+    else if(a.kind==1) {
+        const int id=static_cast<device int*>(a.p[3])[row];
+        if(id<0) return;
+        w=static_cast<device const uchar* device const*>(a.p[0])[id]+a.offset;
+    }
     else if(a.kind==2 || a.kind==6) {
         if(a.kind==6 && a.p[4]) row+=static_cast<device int*>(a.p[4])[group.z];
         if(row>=uint(a.rows)) return;
@@ -457,7 +461,9 @@ kernel void poly_mul_k1(constant QArgs& a [[buffer(0)]],uint3 group [[threadgrou
                         uint lane [[thread_index_in_threadgroup]]) {
     constexpr int NR=4;
     const uint row=group.y,gx=group.x;
-    device const uchar* w=static_cast<device const uchar* device const*>(a.p[0])[static_cast<device int*>(a.p[3])[row]]+a.offset;
+    const int id=static_cast<device int*>(a.p[3])[row];
+    if(id<0) return;
+    device const uchar* w=static_cast<device const uchar* device const*>(a.p[0])[id]+a.offset;
     device float* out_y=static_cast<device float*>(a.p[2]);
     device const uchar* x=static_cast<device uchar*>(a.p[1])+ulong(row/a.every)*a.xstride;
     const int o0=int(gx)*NR;
@@ -506,8 +512,9 @@ kernel void poly_mmvq_ids_group(constant QArgs& a [[buffer(0)]], uint tid [[thre
     s_ids[tid] = my_id;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    const bool valid = int(tid) < count && my_id >= 0;
     int first_idx = int(tid), rank = 0, gsize = 0;
-    if (int(tid) < count) {
+    if (valid) {
         for (int j = 0; j < count; ++j) {
             if (s_ids[j] == my_id) {
                 if (j < int(tid)) {
@@ -519,7 +526,7 @@ kernel void poly_mmvq_ids_group(constant QArgs& a [[buffer(0)]], uint tid [[thre
             }
         }
     }
-    const int is_rep = (int(tid) < count && first_idx == int(tid)) ? 1 : 0;
+    const int is_rep = (valid && first_idx == int(tid)) ? 1 : 0;
     const int rep_pre = simd_prefix_exclusive_sum(is_rep);
     const int rep_tot = simd_sum(is_rep);
     if (lane == 0u) s_sg[sg] = rep_tot;
@@ -547,11 +554,11 @@ kernel void poly_mmvq_ids_group(constant QArgs& a [[buffer(0)]], uint tid [[thre
     }
     if (tid == 0u) {
         g->n_groups = ng;
-        g->start[ng] = count;
+        g->start[ng] = s_sg[0] + s_sg[1];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (int(tid) < count) {
+    if (valid) {
         const int my_g = s_gid[first_idx];
         g->member[s_pos[my_g] + rank] = int(tid);
     }
@@ -661,6 +668,7 @@ kernel void poly_mul_k1g(constant QArgs& a [[buffer(0)]],uint3 group [[threadgro
     const int g=int(group.y);
     if(g>=grp->n_groups) return;
     const int eid=grp->expert_id[g];
+    if(eid<0) return;
     const int s0=grp->start[g], s1=grp->start[g+1];
     device const uchar* w=static_cast<device const uchar* device const*>(a.p[0])[eid]+a.offset;
     device float* out_y=static_cast<device float*>(a.p[2]);

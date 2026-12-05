@@ -557,7 +557,11 @@ kernel void ink_moe_conv_add(constant Args& a [[buffer(0)]], uint i [[thread_pos
     device const int* ids = P<int>(a, 3);
     float s = 0;
     for (int k = 0; k < used; ++k) {
-        const float wk = scale ? w[k] * scale[ids[k]] : w[k];
+        const float w0 = w[k];
+        if (w0 == 0.0f) continue;
+        const int mid = ids ? ids[k] : 0;
+        if (ids && mid < 0) continue;
+        const float wk = scale ? w0 * scale[mid] : w0;
         s += wk * x[ulong(k) * channels + i];
     }
     device float* fo = P<float>(a, 4);
@@ -587,7 +591,11 @@ kernel void ink_moe_conv_add_rows(constant Args& a [[buffer(0)]], uint i [[threa
         float s = 0;
         const int base = t * used;
         for (int k = 0; k < used; ++k) {
-            const float wk = scale ? w[base + k] * scale[ids[base + k]] : w[base + k];
+            const float w0 = w[base + k];
+            if (w0 == 0.0f) continue;
+            const int mid = ids ? ids[base + k] : 0;
+            if (ids && mid < 0) continue;
+            const float wk = scale ? w0 * scale[mid] : w0;
             s += wk * x[ulong(base + k) * channels + i];
         }
         const ulong idx = ulong(t) * channels + i;
@@ -611,7 +619,11 @@ kernel void ink_moe_sum_rows(constant Args& a [[buffer(0)]], uint idx [[thread_p
     float s = 0.0f;
     const int base = t * used;
     for (int k = 0; k < used; ++k) {
-        const float wk = scale ? w[base + k] * scale[ids[base + k]] : w[base + k];
+        const float w0 = w[base + k];
+        if (w0 == 0.0f) continue;
+        const int mid = ids ? ids[base + k] : 0;
+        if (ids && mid < 0) continue;
+        const float wk = scale ? w0 * scale[mid] : w0;
         s += wk * x[ulong(base + k) * channels + i];
     }
     P<float>(a, 4)[idx] = 0.0f + s;
@@ -826,7 +838,11 @@ kernel void ink_moe_conv_mix_t(constant Args& a [[buffer(0)]], uint tid [[thread
         if (i >= n) break;
         float ms = 0;
         for (int k = 0; k < used; ++k) {
-            const float wk = mscale ? mw[k] * mscale[mids[k]] : mw[k];
+            const float w0 = mw[k];
+            if (w0 == 0.0f) continue;
+            const int mid = mids ? mids[k] : 0;
+            if (mids && mid < 0) continue;
+            const float wk = mscale ? w0 * mscale[mid] : w0;
             ms += wk * mx[ulong(k) * n + i];
         }
         const float f0 = 0.0f + ms;
@@ -1163,6 +1179,7 @@ struct SituArgs {
 kernel void ink_situ(constant SituArgs& a [[buffer(0)]], uint2 g [[thread_position_in_grid]]) {
     const int i = g.x, r = g.y;
     if (i >= a.n) return;
+    if (a.p[4] && static_cast<device int*>(a.p[4])[r] < 0) return;
     device const float* row = static_cast<device float*>(a.p[0]) + ulong(r) * 2 * a.n;
     float sg = 1, su = 1;
     if (a.p[2] || a.p[3]) {
@@ -1180,6 +1197,7 @@ kernel void ink_situ(constant SituArgs& a [[buffer(0)]], uint2 g [[thread_positi
 kernel void ink_situ_half(constant SituArgs& a [[buffer(0)]], uint2 g [[thread_position_in_grid]]) {
     const int i = g.x, r = g.y;
     if (i >= a.n) return;
+    if (a.p[4] && static_cast<device int*>(a.p[4])[r] < 0) return;
     device const float* row = static_cast<device float*>(a.p[0]) + ulong(r) * 2 * a.n;
     float sg = 1, su = 1;
     if (a.p[2] || a.p[3]) {

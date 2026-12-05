@@ -4,6 +4,7 @@
 #include "quantized.hpp"
 #include "launch.hpp"
 #include <algorithm>
+#include <cmath>
 #include <fstream>
 #include <iterator>
 #include <stdexcept>
@@ -194,23 +195,32 @@ void conv4_silu(const float* x, float* state, const float* w, float* out, int ch
     convolution(x,state,w,out,channels,rows,stream,snap,stride,snaps,1);
 }
 void route_rows(const float* logits, int experts, int used, int rows, int gate, float in_scale,
-                const float* bias, const float* escale, bool norm, float w_scale, int32_t* ids, float* weights, void* stream) {
+                const float* bias, const float* escale, bool norm, float w_scale, int32_t* ids, float* weights, void* stream,
+                int gpu_route_top, float gpu_skip_weight, int gpu_skip_min, bool tail_renorm, uint32_t* skip_cnt) {
     if (rows <= 0) return;
     if (experts < 1 || experts > 512 || used < 1 || used > 32 || used > experts || gate < 0 || gate > 3)
         throw std::invalid_argument("invalid Metal expert routing shape");
+    if (gpu_route_top < 0 || !(std::isfinite(gpu_skip_weight) && gpu_skip_weight >= 0.0f && gpu_skip_weight < 1.0f) ||
+        gpu_skip_min < 1)
+        throw std::invalid_argument("invalid Metal expert pruning parameters");
     struct Args {
-        const void* logits; const void* bias; const void* escale; void* ids; void* weights;
+        const void* logits; const void* bias; const void* escale; void* ids; void* weights; void* skip_cnt;
         int experts, used, rows, gate;
         float in_scale, w_scale;
-        int norm;
-    } a{logits,bias,escale,ids,weights,experts,used,rows,gate,in_scale,w_scale,norm};
-    static_assert(sizeof(Args) == 72);
-    const void* refs[]={logits,bias,escale,ids,weights};
-    const gpu::metal::Access modes[5] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
-                                          gpu::metal::Access::W, gpu::metal::Access::W};
-    const size_t sizes[5] = {4ULL * size_t(experts) * size_t(rows), 4ULL * size_t(experts), 4ULL * size_t(experts),
-                             4ULL * size_t(used) * size_t(rows), 4ULL * size_t(used) * size_t(rows)};
-    launch("poly_route",a,stream,{uint32_t(rows),1,1},32,{refs,5,true,nullptr,modes,sizes});
+        int norm, route_top;
+        float skip_weight;
+        int skip_min, tail_renorm, pad;
+    } a{logits, bias, escale, ids, weights, skip_cnt,
+        experts, used, rows, gate, in_scale, w_scale,
+        norm ? 1 : 0, gpu_route_top, gpu_skip_weight, gpu_skip_min, tail_renorm ? 1 : 0, 0};
+    static_assert(sizeof(Args) == 96);
+    const void* refs[6] = {logits, bias, escale, ids, weights, skip_cnt};
+    const gpu::metal::Access modes[6] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+                                         gpu::metal::Access::W, gpu::metal::Access::W, gpu::metal::Access::RW};
+    const size_t sizes[6] = {4ULL * size_t(experts) * size_t(rows), 4ULL * size_t(experts), 4ULL * size_t(experts),
+                             4ULL * size_t(used) * size_t(rows), 4ULL * size_t(used) * size_t(rows), 8ULL};
+    launch("poly_route", a, stream, {uint32_t(rows), 1, 1}, 32,
+           {refs, skip_cnt ? 6u : 5u, true, nullptr, modes, sizes});
 }
 void* blas_create(void* stream) { return new void*(stream); }
 void blas_destroy(void* blas) { delete static_cast<void**>(blas); }
@@ -277,25 +287,25 @@ void scale_expert_rows(const float* gu, float* out, int n, int rows, const Exper
     if (scaled(sc) || out != gu) expert_rows(gu, out, n, rows, scaled(sc) ? *sc : ExpertScales{}, 0, 0, s);
 }
 void swiglu_clamp_rows(const float* gu,float* o,int n,int rows,float limit,void* s,const ExpertScales* sc) {
-    if (scaled(sc)) expert_rows(gu,o,n,rows,*sc,5,limit,s);
+    if (scaled(sc) || (sc && sc->ids)) expert_rows(gu,o,n,rows,*sc,5,limit,s);
     else activation(gu,nullptr,o,n,rows,limit,5,s);
 }
 bool swiglu_clamp_half_rows(const float* gu,void* out_h,int n,int rows,float limit,void* s,const ExpertScales* sc) {
     if (!metal_detail::mm_rows(n)) return false;
     if (rows <= 0) return true;
-    if (scaled(sc)) expert_rows(gu,static_cast<float*>(out_h),n,rows,*sc,15,limit,s);
+    if (scaled(sc) || (sc && sc->ids)) expert_rows(gu,static_cast<float*>(out_h),n,rows,*sc,15,limit,s);
     else activation(gu,nullptr,static_cast<float*>(out_h),n,rows,limit,15,s);
     return true;
 }
 void geglu(const float* g,const float* u,float* o,int n,void* s) { activation(g,u,o,n,1,0,6,s); }
 void geglu_rows(const float* gu,float* o,int n,int rows,void* s,const ExpertScales* sc) {
-    if (scaled(sc)) expert_rows(gu,o,n,rows,*sc,6,0,s);
+    if (scaled(sc) || (sc && sc->ids)) expert_rows(gu,o,n,rows,*sc,6,0,s);
     else activation(gu,nullptr,o,n,rows,0,6,s);
 }
 bool geglu_half_rows(const float* gu,void* out_h,int n,int rows,void* s,const ExpertScales* sc) {
     if (!metal_detail::mm_rows(n)) return false;
     if (rows <= 0) return true;
-    if (scaled(sc)) expert_rows(gu,static_cast<float*>(out_h),n,rows,*sc,16,0,s);
+    if (scaled(sc) || (sc && sc->ids)) expert_rows(gu,static_cast<float*>(out_h),n,rows,*sc,16,0,s);
     else activation(gu,nullptr,static_cast<float*>(out_h),n,rows,0,16,s);
     return true;
 }
