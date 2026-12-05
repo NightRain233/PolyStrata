@@ -445,11 +445,11 @@ void Qwen35::assign_scratch() {
             work_halves_ = kQ8WorkRows * (size_t) n_kv_ * head_dim_;
             q8w_ = fbuf((2 * work_halves_ + 1) / 2);
         }
-        if (kv_ring() > 0 || basinkv_on()) {
-            // a streamed or BasinKV exact-prefill layer's attention pieces: output and (max, sum) pairs
-            part_out_ = fbuf(heads);
-            part_ml_ = fbuf(4 * n * n_head_);
-        }
+    }
+    if (kv_ring() > 0 || basinkv_on()) {
+        // a streamed or BasinKV exact-prefill layer's attention pieces: output and (max, sum) pairs
+        part_out_ = fbuf(heads);
+        part_ml_ = fbuf(4 * n * n_head_);
     }
     if (gdn_mma_.initialize([&] {
 #ifdef STRATA_POLY_GDN_MMA
