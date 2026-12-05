@@ -1567,11 +1567,85 @@ void Qwen4::stop_ple_warmer() {
 
 bool Qwen4::lin_mixed(const Dev* const* ws, float* const* ys, int count, int n) {
 #if defined(STRATA_GPU_METAL)
-    (void) ws;
-    (void) ys;
-    (void) count;
-    (void) n;
-    return false;
+    if (!xq_ || n < 1 || n > 8 || count < 2 || count > 8 || !ws || !ys || !ws[0]) return false;
+    const int n_in = ws[0]->n_in;
+    if (n_in <= 0 || (n_in % 32) != 0) return false;
+    kernels::NativeMmvqMany m{};
+    int types[8]{};
+    bool same_type = true;
+    const uintptr_t xq_lo = uintptr_t(xq_);
+    const uintptr_t xq_hi = xq_lo + kernels::native_q8_1_bytes(n_in, n);
+    uintptr_t y_lo[8]{}, y_hi[8]{};
+    for (int i = 0; i < count; ++i) {
+        const Dev* w = ws[i];
+        if (!w || !w->p || !ys[i] || w->type == kTypeF32 || w->type == kTypeBF16 ||
+            w->scale != 1.0f || w->n_in != n_in || w->n_out <= 0)
+            return false;
+        const int tp = (int) w->type;
+        if (!kernels::native_mmvq_supported(tp)) return false;
+        y_lo[i] = uintptr_t(ys[i]);
+        y_hi[i] = y_lo[i] + size_t(n) * size_t(w->n_out) * sizeof(float);
+        if (y_lo[i] < xq_hi && xq_lo < y_hi[i]) return false;
+        for (int j = 0; j < i; ++j) {
+            if (y_lo[i] < y_hi[j] && y_lo[j] < y_hi[i]) return false;
+        }
+        m.w[i] = w->p;
+        m.x_q8_1[i] = xq_;
+        m.y[i] = ys[i];
+        m.n_out[i] = w->n_out;
+        types[i] = tp;
+        same_type = same_type && (tp == types[0]);
+    }
+    m.count = count;
+    if (same_type) {
+        if (n == 1 && kernels::native_mmvq_many_fits(types[0], m, n_in)) {
+            kernels::native_mmvq_many(types[0], m, n_in, st_);
+            return true;
+        }
+        if (n >= 2 && kernels::native_mmvq_many_rows_fits(types[0], m, n_in, n)) {
+            kernels::native_mmvq_many_rows(types[0], m, n_in, n, st_);
+            return true;
+        }
+    }
+    if (!opt_.metal_optimize) return false;
+    // Verify every individual weight fits before opening ParallelScope; only native_mmvq* runs inside
+    // (reads shared xq_, writes pairwise-disjoint ys[i], touches no shared scratch like q8_).
+    for (int i = 0; i < count; ++i) {
+        kernels::NativeMmvqMany one{};
+        one.w[0] = m.w[i];
+        one.x_q8_1[0] = xq_;
+        one.y[0] = m.y[i];
+        one.n_out[0] = m.n_out[i];
+        one.count = 1;
+        if (!kernels::native_mmvq_many_fits(types[i], one, n_in)) return false;
+    }
+    gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_), true);
+    bool done[8]{};
+    for (int i = 0; i < count; ++i) {
+        if (done[i]) continue;
+        const int tp = types[i];
+        kernels::NativeMmvqMany gm{};
+        for (int j = i; j < count; ++j) {
+            if (!done[j] && types[j] == tp) {
+                done[j] = true;
+                const int k = gm.count++;
+                gm.w[k] = m.w[j];
+                gm.x_q8_1[k] = xq_;
+                gm.y[k] = m.y[j];
+                gm.n_out[k] = m.n_out[j];
+            }
+        }
+        if (gm.count >= 2 && n == 1 && kernels::native_mmvq_many_fits(tp, gm, n_in)) {
+            kernels::native_mmvq_many(tp, gm, n_in, st_);
+        } else if (gm.count >= 2 && n >= 2 && kernels::native_mmvq_many_rows_fits(tp, gm, n_in, n)) {
+            kernels::native_mmvq_many_rows(tp, gm, n_in, n, st_);
+        } else {
+            for (int k = 0; k < gm.count; ++k) {
+                kernels::native_mmvq(tp, gm.w[k], xq_, gm.y[k], n_in, gm.n_out[k], n, st_);
+            }
+        }
+    }
+    return true;
 #else
     if (!xq_ || n < 1 || n > 8 || count < 2 || count > 8) return false;
     const int n_in = ws[0]->n_in;
@@ -2474,13 +2548,30 @@ void Qwen4::attn(Block& B, int il, int64_t pos, int n) {
     const bool use_qsa = B.idx_block > 0 && (at ? (room(n) > idx_top_k_) : (pos + n > qsa_dense_limit(B.idx_block)));
     // Always update QSA indexer raw ring and pooled keys (even while pos+n <= 2051) so later long context has all pools!
 #if defined(STRATA_GPU_METAL)
+    bool idx_proj_done = false;
+    bool qkv_proj_done = false;
     if (B.idx_block > 0) {
-        if (use_qsa) lin_pair(B.idx_q_proj, B.idx_k_proj, xn_, idx_qraw_, idx_kraw_, n, nullptr);
-        else lin(B.idx_k_proj, xn_, idx_kraw_, n);
+        if (use_qsa) {
+            const Dev* ws5[5] = {&B.wq, &B.wk, &B.wv, &B.idx_q_proj, &B.idx_k_proj};
+            float* ys5[5] = {qg_, kraw_, v_, idx_qraw_, idx_kraw_};
+            if (lin_mixed(ws5, ys5, 5, n)) idx_proj_done = qkv_proj_done = true;
+        } else {
+            const Dev* ws4[4] = {&B.wq, &B.wk, &B.wv, &B.idx_k_proj};
+            float* ys4[4] = {qg_, kraw_, v_, idx_kraw_};
+            if (lin_mixed(ws4, ys4, 4, n)) idx_proj_done = qkv_proj_done = true;
+        }
     }
-    lin(B.wq, xn_, qg_, n, xq_);
+    if (!qkv_proj_done) {
+        const Dev* ws3[3] = {&B.wq, &B.wk, &B.wv};
+        float* ys3[3] = {qg_, kraw_, v_};
+        qkv_proj_done = lin_mixed(ws3, ys3, 3, n);
+    }
+    if (B.idx_block > 0 && !idx_proj_done) {
+        if (use_qsa) lin_pair(B.idx_q_proj, B.idx_k_proj, xn_, idx_qraw_, idx_kraw_, n, xq_);
+        else lin(B.idx_k_proj, xn_, idx_kraw_, n, xq_);
+    }
+    if (!qkv_proj_done) lin(B.wq, xn_, qg_, n, xq_);
     if (B.idx_block > 0) idx_store_pool(B, pos, n);
-    const bool qkv_proj_done = false;
 #else
     bool idx_proj_done = false;
     bool qkv_proj_done = false;
@@ -2976,7 +3067,9 @@ void Qwen4::moe_shared(const Layer& L, int il, int n) {
     if (!fuse_sh_gate(L, il, n)) lin(blocks_[(size_t) il].sh_gate_inp, xn_, sg_, n);
     if (!moe_sum_later(n)) mul_sigmoid(fo_, sg_, n_embd_, n, 1, true, st_);
 #else
-    lin_pair(L.sh_gate, L.sh_up, xn_, g_, u_, n, xq_);
+    const Dev* ws[2] = {&L.sh_gate, &L.sh_up};
+    float* ys[2] = {g_, u_};
+    if (!lin_mixed(ws, ys, 2, n)) lin_pair(L.sh_gate, L.sh_up, xn_, g_, u_, n, xq_);
     const bool q_down = (!std::isfinite(clamp_shexp_[(size_t) il]) || clamp_shexp_[(size_t) il] <= 0.f) &&
                         n < kStageRows && L.sh_down.p &&
                         L.sh_down.type != kTypeF32 && L.sh_down.type != kTypeBF16 && (n_ff_shexp_ % 32 == 0);
