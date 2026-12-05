@@ -45,6 +45,12 @@ struct GArgs {   // mm.metal's GemmArgs
     int m=0,n=0,k=0,pad=0;
 };
 static_assert(sizeof(GArgs)==40);
+struct GuSwigluArgs {   // quantized.metal's GuSwigluArgs
+    const void* p[5]{};
+    uint64_t xstride=0,offset_g=0,offset_u=0;
+    int ni=0,n_ff=0,count=0,every=1;
+};
+static_assert(sizeof(GuSwigluArgs)==80);
 // The fp16 copy of a dense matrix (poly_dq) that poly_gemm reads: grown to the largest one, kept; older slabs
 // remain valid in retired until process exit so live GraphExec ICB args_buf pointers never dangle.  Larger matrices
 // than kDqMax bytes of halves (an output head) and calls of fewer than kDqRows rows stay with poly_mm.
@@ -366,6 +372,46 @@ bool native_mmvq_ids(int t,const MmvqIds& a,int count,int ni,int no,void* s) {
     }
     qrun(std::string("poly_mul_")+quant_name(t),q,s,{uint32_t(no),uint32_t(count),1});return true;
 }
+bool native_mmvq_ids_gu_swiglu_q8_supported(int t) {
+    return t==12 || t==17 || t==18 || t==22 || t==40;
+}
+bool native_mmvq_ids_gu_swiglu_q8(int t,const MmvqIdsGuSwiglu& a,int count,int ni,int n_ff,void* s) {
+    if(!native_mmvq_ids_gu_swiglu_q8_supported(t) || count<0 || ni<=0 || n_ff<=0 ||
+       (ni%block_values(t))!=0 || (n_ff%32)!=0 || a.x_every<=0 ||
+       !a.table || !a.ids || !a.x || !a.q8_out || !gpu::metal::optimize())
+        return false;
+    if(!count) return true;
+    static const auto source=quant_source();
+    const bool grouped = a.group_buf && a.group_ready && count>1 && count<=64;
+    GuSwigluArgs g;
+    g.p[0]=a.table;
+    g.p[1]=a.x;
+    g.p[2]=a.q8_out;
+    g.p[3]=a.ids;
+    g.p[4]=grouped?a.group_buf:nullptr;
+    g.xstride=a.x_stride;
+    g.offset_g=a.gate_offset;
+    g.offset_u=a.up_offset;
+    g.ni=ni;
+    g.n_ff=n_ff;
+    g.count=count;
+    g.every=a.x_every;
+    if(__builtin_expect(gpu::metal::prof_level()>0,0)) {
+        const uint64_t x_rows=uint64_t((count-1)/a.x_every+1);
+        const uint64_t b=2ULL*uint64_t(quant::row_bytes(t,ni))*uint64_t(n_ff)*uint64_t(count)+
+                         native_q8_1_bytes(ni,int(x_rows))+native_q8_1_bytes(n_ff,count);
+        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode,b,4ULL*uint64_t(count)*uint64_t(ni)*uint64_t(n_ff)});
+    }
+    const gpu::metal::Access modes[5]={gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::W,
+                                       gpu::metal::Access::R,gpu::metal::Access::R};
+    const size_t x_b=size_t((count-1)/a.x_every)*size_t(a.x_stride)+native_q8_1_bytes(ni,1);
+    const size_t sizes[5]={0,x_b,native_q8_1_bytes(n_ff,count),4ULL*size_t(count),
+                           grouped?kMmvqIdsGroupBytes:0};
+    const std::string k=std::string("poly_mul_")+quant_name(t)+(grouped?"_k1g_gu_swiglu_q8":"_k1_gu_swiglu_q8");
+    dispatch("poly_quantized",source,k.c_str(),g,s,{uint32_t(n_ff/32),uint32_t(count),1},256,
+             {g.p,grouped?5u:4u,true,g.p[0],modes,sizes,true});
+    return true;
+}
 // Any type poly_mul has: the matrices' outputs one after another in one launch (kind 9), each output the sum
 // native_mmvq() gives it
 bool native_mmvq_many_fits(int t,const NativeMmvqMany& m,int ni) {
@@ -465,7 +511,11 @@ Mmq::Mmq() {
                        "poly_mul_nvfp4_k1","poly_mul_q4_K_k1",
                        "poly_mul_iq2_s_k1","poly_mul_iq2_xs_k1","poly_mul_iq3_xxs_k1",
                        "poly_mul_nvfp4_k1g","poly_mul_q4_K_k1g",
-                       "poly_mul_iq2_s_k1g","poly_mul_iq2_xs_k1g","poly_mul_iq3_xxs_k1g"})
+                       "poly_mul_iq2_s_k1g","poly_mul_iq2_xs_k1g","poly_mul_iq3_xxs_k1g",
+                       "poly_mul_nvfp4_k1_gu_swiglu_q8","poly_mul_q4_K_k1_gu_swiglu_q8",
+                       "poly_mul_iq2_s_k1_gu_swiglu_q8","poly_mul_iq2_xs_k1_gu_swiglu_q8","poly_mul_iq3_xxs_k1_gu_swiglu_q8",
+                       "poly_mul_nvfp4_k1g_gu_swiglu_q8","poly_mul_q4_K_k1g_gu_swiglu_q8",
+                       "poly_mul_iq2_s_k1g_gu_swiglu_q8","poly_mul_iq2_xs_k1g_gu_swiglu_q8","poly_mul_iq3_xxs_k1g_gu_swiglu_q8"})
         gpu::metal::pipeline("poly_quantized",source.c_str(),k,error);
 }
 Mmq::~Mmq() = default;

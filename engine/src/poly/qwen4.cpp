@@ -883,14 +883,12 @@ void Qwen4::alloc_caches() {
     blk_axes_ = (int32_t*) dmalloc((size_t) rows_ * 3 * sizeof(int32_t), "a call's indexer block rotary positions");
     h_axes_.resize((size_t) rows_ * 3);
     h_blk_axes_.resize((size_t) rows_ * 3);
-#if !defined(STRATA_GPU_METAL)
     const size_t cnt_bytes =
         (size_t) std::max({16, (hc_lr_ + 31) / 32, (n_embd_ + 31) / 32}) * sizeof(unsigned);
     gr_q8_cnt_ = (unsigned*) dmalloc(cnt_bytes, "GR Q8_1 counters");
     zero_vram(gr_q8_cnt_, cnt_bytes);
     if (hc_lr_ % 32 == 0)
         gr_lo_q8_ = dmalloc(8 * kernels::native_q8_1_bytes(hc_lr_), "GR lo Q8_1 scratch");
-#endif
 }
 
 void Qwen4::assign_scratch() {
@@ -1051,9 +1049,13 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
     const bool q_up = needs_q8(w.up) && (hc_lr_ % 32 == 0);
     void* lo_xq_buf = q_up ? q8_ : nullptr;
 
-#if !defined(STRATA_GPU_METAL)
     bool down_done = false;
-    if (n >= 1 && n <= 8 && gr_q8_cnt_) {
+    const bool try_down =
+#if defined(STRATA_GPU_METAL)
+        opt_.metal_optimize &&
+#endif
+        (n >= 1 && n <= 8 && gr_q8_cnt_ != nullptr);
+    if (try_down) {
         void* const dst_lo_q8 = q_up ? gr_lo_q8_ : nullptr;
         if (w.down_inject.p && w.down_inject.scale == 1.0f && (!q_up || dst_lo_q8)) {
             down_done = q4_gr_down_silu_quant((int) w.down_inject.type, w.down_inject.p,
@@ -1070,7 +1072,6 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
         }
     }
     if (!down_done)
-#endif
     {
         if (w.down_inject.p) {
             lin(w.down_inject, gr_xn_, gr_lo_inj_, n, q_first ? q8_ : nullptr);
@@ -2271,16 +2272,17 @@ void Qwen4::attn_run_stream(Block& B, int il, int64_t pos, int n) {
     } else {
         attn_stream_dense(B, il, pos, n, q_, att_);
     }
-#if !defined(STRATA_GPU_METAL)
-    const bool q_wo = B.wo.p && B.wo.type != kTypeF32 && B.wo.type != kTypeBF16 &&
-                      !(mmq_ && n >= kStageRows && Mmq::fits((int) B.wo.type, B.wo.n_out, B.wo.n_in)) &&
-                      ((n_head_ * head_dim_) % 32 == 0);
+    const bool q_wo =
+#if defined(STRATA_GPU_METAL)
+        opt_.metal_optimize &&
+#endif
+        B.wo.p && B.wo.type != kTypeF32 && B.wo.type != kTypeBF16 &&
+        !(mmq_ && n >= kStageRows && Mmq::fits((int) B.wo.type, B.wo.n_out, B.wo.n_in)) &&
+        ((n_head_ * head_dim_) % 32 == 0);
     if (q_wo) {
         q4_mul_sigmoid_q8_1(att_, qg_, q8_, head_dim_, n_head_, n, st_);
         lin(B.wo, att_, ao_, n, q8_);
-    } else
-#endif
-    {
+    } else {
         mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_);
         lin(B.wo, att_, ao_, n);
     }
@@ -2455,16 +2457,17 @@ void Qwen4::attn_basinkv(Block& B, int, int64_t pos, int n) {
         if (prime_cap > 0) basinkv_->submit_lookahead_f32(B.basin_layer, q_last, st_, prime_cap);
     }
 
-#if !defined(STRATA_GPU_METAL)
-    const bool q_wo = B.wo.p && B.wo.type != kTypeF32 && B.wo.type != kTypeBF16 &&
-                      !(mmq_ && n >= kStageRows && Mmq::fits((int) B.wo.type, B.wo.n_out, B.wo.n_in)) &&
-                      ((n_head_ * head_dim_) % 32 == 0);
+    const bool q_wo =
+#if defined(STRATA_GPU_METAL)
+        opt_.metal_optimize &&
+#endif
+        B.wo.p && B.wo.type != kTypeF32 && B.wo.type != kTypeBF16 &&
+        !(mmq_ && n >= kStageRows && Mmq::fits((int) B.wo.type, B.wo.n_out, B.wo.n_in)) &&
+        ((n_head_ * head_dim_) % 32 == 0);
     if (q_wo) {
         q4_mul_sigmoid_q8_1(att_, qg_, q8_, head_dim_, n_head_, n, st_);
         lin(B.wo, att_, ao_, n, q8_);
-    } else
-#endif
-    {
+    } else {
         mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_);
         lin(B.wo, att_, ao_, n);
     }
@@ -2554,16 +2557,17 @@ void Qwen4::attn(Block& B, int il, int64_t pos, int n) {
                0, 0, false, at, at ? room(n) : 0, 0, kq8, vq8, nullptr, score_floats_);
     }
 
-#if !defined(STRATA_GPU_METAL)
-    const bool q_wo = B.wo.p && B.wo.type != kTypeF32 && B.wo.type != kTypeBF16 &&
-                      !(mmq_ && n >= kStageRows && Mmq::fits((int) B.wo.type, B.wo.n_out, B.wo.n_in)) &&
-                      ((n_head_ * head_dim_) % 32 == 0);
+    const bool q_wo =
+#if defined(STRATA_GPU_METAL)
+        opt_.metal_optimize &&
+#endif
+        B.wo.p && B.wo.type != kTypeF32 && B.wo.type != kTypeBF16 &&
+        !(mmq_ && n >= kStageRows && Mmq::fits((int) B.wo.type, B.wo.n_out, B.wo.n_in)) &&
+        ((n_head_ * head_dim_) % 32 == 0);
     if (q_wo) {
         q4_mul_sigmoid_q8_1(att_, qg_, q8_, head_dim_, n_head_, n, st_);
         lin(B.wo, att_, ao_, n, q8_);
-    } else
-#endif
-    {
+    } else {
         mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_);
         lin(B.wo, att_, ao_, n);
     }
@@ -2695,16 +2699,17 @@ void Qwen4::attn_rows(Block& B, int il, int n) {
                    n_kv_, attn_scale_, st_, 0, 0, false, ai, sized, 0, kq, vq);
         }
     }
-#if !defined(STRATA_GPU_METAL)
-    const bool q_wo = B.wo.p && B.wo.type != kTypeF32 && B.wo.type != kTypeBF16 &&
-                      !(mmq_ && n >= kStageRows && Mmq::fits((int) B.wo.type, B.wo.n_out, B.wo.n_in)) &&
-                      ((n_head_ * head_dim_) % 32 == 0);
+    const bool q_wo =
+#if defined(STRATA_GPU_METAL)
+        opt_.metal_optimize &&
+#endif
+        B.wo.p && B.wo.type != kTypeF32 && B.wo.type != kTypeBF16 &&
+        !(mmq_ && n >= kStageRows && Mmq::fits((int) B.wo.type, B.wo.n_out, B.wo.n_in)) &&
+        ((n_head_ * head_dim_) % 32 == 0);
     if (q_wo) {
         q4_mul_sigmoid_q8_1(att_, qg_, q8_, head_dim_, n_head_, n, st_);
         lin(B.wo, att_, ao_, n, q8_);
-    } else
-#endif
-    {
+    } else {
         mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_);
         lin(B.wo, att_, ao_, n);
     }

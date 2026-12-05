@@ -704,4 +704,90 @@ bool q4_gr_up_gate_mean_quant(const void* w_up, int w_type, const void* lo_q8, c
     return true;
 }
 
+bool q4_gr_down_silu_quant(int w_type, const void* w, const void* xn_xq, const float* /*xn_f32*/,
+                           float* lo, void* lo_xq, float* inject, unsigned* q8_cnt,
+                           int hc_dim, int hc_lr, int hc, bool has_inject, int rows, void* stream) {
+    if (rows < 1 || rows > 8 || hc < 1 || hc > 8 || hc_lr <= 0 || (hc_lr % 32) != 0 || hc_dim <= 0)
+        return false;
+    if (!w || !xn_xq || !lo) return false;
+    if (lo_xq != nullptr && (q8_cnt == nullptr || lo_xq == xn_xq)) return false;
+
+    const char* wname = nullptr;
+    size_t row_bytes = 0;
+    if (w_type == 8) {
+        if ((hc_dim % 32) != 0) return false;
+        wname = "q8_0";
+        row_bytes = size_t(hc_dim >> 5) * 34ULL;
+    } else if (w_type == 12) {
+        if ((hc_dim % 256) != 0) return false;
+        wname = "q4_K";
+        row_bytes = size_t(hc_dim >> 8) * 144ULL;
+    } else if (w_type == 14) {
+        if ((hc_dim % 256) != 0) return false;
+        wname = "q6_K";
+        row_bytes = size_t(hc_dim >> 8) * 210ULL;
+    } else {
+        return false;
+    }
+
+    const int n_out = has_inject ? (hc_lr + hc) : hc_lr;
+    const char* rsuf = (rows == 1) ? "_r1_" : ((rows <= 4) ? "_r4_" : "_r8_");
+    const std::string kname = std::string("q4_gr_down_") + wname + rsuf + (lo_xq ? "1" : "0");
+
+    Q4Args a;
+    a.p[0] = w;
+    a.p[1] = xn_xq;
+    a.p[2] = lo;
+    a.p[3] = lo_xq;
+    a.p[4] = has_inject ? inject : nullptr;
+    a.p[5] = lo_xq ? q8_cnt : nullptr;
+    a.n[0] = hc_dim;
+    a.n[1] = hc_lr;
+    a.n[2] = hc;
+    a.n[3] = rows;
+
+    const size_t w_b = row_bytes * size_t(n_out);
+    const size_t xn_b = q8_bytes(hc_dim, rows);
+    const size_t lo_b = 4ULL * size_t(rows) * size_t(hc_lr);
+    const size_t lo_xq_b = lo_xq ? q8_bytes(hc_lr, rows) : 0ULL;
+    const size_t inj_b = (has_inject && inject) ? 4ULL * size_t(rows) * size_t(hc) : 0ULL;
+    const size_t cnt_b = lo_xq ? 4ULL * size_t(hc_lr >> 5) : 0ULL;
+    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode, w_b + xn_b + lo_b + lo_xq_b + inj_b,
+                                    2ULL * uint64_t(rows) * uint64_t(n_out) * uint64_t(hc_dim)});
+    }
+    const gpu::metal::Access modes[6] = {
+        gpu::metal::Access::R, gpu::metal::Access::R,
+        lo_xq ? gpu::metal::Access::RW : gpu::metal::Access::W,
+        gpu::metal::Access::W, gpu::metal::Access::W, gpu::metal::Access::RW};
+    const size_t sizes[6] = {w_b, xn_b, lo_b, lo_xq_b, inj_b, cnt_b};
+    run(kname.c_str(), a, stream, {uint32_t(n_out), 1, 1}, 128, {a.p, lo_xq ? 6u : 5u, true, nullptr, modes, sizes});
+    return true;
+}
+
+void q4_mul_sigmoid_q8_1(const float* att, const float* qg, void* q8, int head_dim, int n_head, int rows, void* stream) {
+    if (rows <= 0) return;
+    const int d_inner = n_head * head_dim;
+    if (d_inner <= 0 || (d_inner % 32) != 0)
+        throw std::invalid_argument("q4_mul_sigmoid_q8_1: requires n_head * head_dim % 32 == 0");
+    Q4Args a;
+    a.p[0] = att;
+    a.p[1] = qg;
+    a.p[2] = q8;
+    a.n[0] = head_dim;
+    a.n[1] = n_head;
+
+    const size_t att_b = 4ULL * size_t(rows) * size_t(d_inner);
+    const size_t qg_b = 8ULL * size_t(rows) * size_t(d_inner);
+    const size_t q8_b = q8_bytes(d_inner, rows);
+    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+        gpu::metal::prof_push_hint({gpu::metal::ProfCat::Quantize, att_b * 2ULL + q8_b,
+                                    3ULL * uint64_t(rows) * uint64_t(d_inner)});
+    }
+    const gpu::metal::Access modes[3] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W};
+    const size_t sizes[3] = {att_b, qg_b, q8_b};
+    run("q4_mul_sigmoid_q8_1_kernel", a, stream, {grid_div(size_t(d_inner), 256), uint32_t(rows), 1}, 256,
+        {a.p, 3u, true, nullptr, modes, sizes});
+}
+
 }  // namespace strata::poly
