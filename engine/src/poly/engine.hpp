@@ -1404,16 +1404,19 @@ protected:
     MetalBellSlot* d_metal_bell_ = nullptr;       ///< per MoE visit: shared GPU/CPU doorbell slot (dmalloc + host_view)
     MetalBellSlot* h_metal_bell_ = nullptr;       ///< gpu::host_view(d_metal_bell_)
     int32_t* d_bell_ids_ = nullptr;               ///< GPU-filtered expert picks (-1 = miss/skip)
-    float* d_bell_x_ = nullptr;                   ///< GPU->CPU normed input (dmalloc + host_view)
-    float* h_bell_x_ = nullptr;
-    float* d_bell_cpu_ = nullptr;                 ///< CPU->GPU missed experts sum (dmalloc + host_view)
+    float* d_bell_x_[2] = {};                     ///< ping-pong GPU->CPU normed input (dmalloc + host_view)
+    float* h_bell_x_[2] = {};
+    float* d_bell_cpu_ = nullptr;                 ///< CPU->GPU immediate missed experts sum (dmalloc + host_view)
     float* h_bell_cpu_ = nullptr;
+    float* d_bell_cpu_def_[2] = {};               ///< ping-pong CPU->GPU deferred missed experts sum (dmalloc + host_view)
+    float* h_bell_cpu_def_[2] = {};
     int metal_bell_slots_ = 0;                    ///< allocated MetalBellSlot capacity
     int metal_bell_slot_ = -1;                    ///< >= 0 when metal_bell_ring_layer() already ran before moe_shared()
+    int metal_bell_prev_slot_ = -1;               ///< previous MoE slot to merge deferred CPU sum from (-1 = none)
     int metal_bell_active_slots_ = 0;             ///< active doorbell slots in current submitted pass
     uint64_t metal_bell_base_ = 0;                ///< MTLSharedEvent base value of current pass
     bool metal_bell_ready_ = false;               ///< bells() + STRATA_POLY_BELL!=0 + all MoE layers supported
-    bool metal_bell_ring_layer(Layer& L, int il, int n, int slot_idx);
+    bool metal_bell_ring_layer(Layer& L, int il, int n, int slot_idx, bool defer_cur = false);
     void metal_bell_serve_range(int start_slot, int end_slot);
 #endif
     uint8_t* stage_ = nullptr;                    ///< experts that are not cached, on their way through VRAM
