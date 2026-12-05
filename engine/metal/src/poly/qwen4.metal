@@ -21,6 +21,7 @@ constant int kQsaChunk = 64;
 constant float kHalfMax = 65504.0f;
 
 inline float q4_sig(float x) { return 1.0f / (1.0f + exp(-x)); }
+inline float4 q4_sig4(float4 x) { return 1.0f / (1.0f + exp(-x)); }
 
 inline float q8_1_finite(float v) {
     return abs(v) > kHalfMax ? copysign(kHalfMax, v) : v;
@@ -41,6 +42,31 @@ inline void q8_put(device uchar* row_q, int elem_idx, float xi) {
     if ((elem_idx & 31) == 0) {
         reinterpret_cast<device half*>(blk)[0] = half(d);
         reinterpret_cast<device half*>(blk)[1] = half(q8_1_finite(sum));
+    }
+}
+
+// 8-lane sub-warp Q8_1 quantization: 8 consecutive lanes hold 4 consecutive floats each (32 floats = 1 Q8_1 block).
+inline void q8_put4(device uchar* row_q, uint blk_idx, uint lane8, float4 y) {
+    const float4 ay = abs(y);
+    float amax = max(max(ay.x, ay.y), max(ay.z, ay.w));
+    amax = max(amax, simd_shuffle_xor(amax, 4u));
+    amax = max(amax, simd_shuffle_xor(amax, 2u));
+    amax = max(amax, simd_shuffle_xor(amax, 1u));
+    float sum = (y.x + y.y) + (y.z + y.w);
+    sum += simd_shuffle_xor(sum, 4u);
+    sum += simd_shuffle_xor(sum, 2u);
+    sum += simd_shuffle_xor(sum, 1u);
+    const float d = q8_1_finite(amax / 127.0f);
+    char4 q = char4(0);
+    if (amax != 0.0f && d != 0.0f) {
+        const float inv_d = 1.0f / d;
+        const float4 rq = round(y * inv_d);
+        q = char4(clamp(rq, float4(-127.0f), float4(127.0f)));
+    }
+    device uchar* blk = row_q + ulong(blk_idx) * 36ul;
+    reinterpret_cast<device char4*>(blk + 4)[lane8] = q;
+    if (lane8 == 0u) {
+        reinterpret_cast<device half2*>(blk)[0] = half2(half(d), half(q8_1_finite(sum)));
     }
 }
 
@@ -233,6 +259,60 @@ template [[host_name("q4_gr_gate_mean_0_4")]] kernel decltype(q4_gr_gate_mean_ke
 template [[host_name("q4_gr_gate_mean_1_4")]] kernel decltype(q4_gr_gate_mean_kernel<true, 4>) q4_gr_gate_mean_kernel<true, 4>;
 template [[host_name("q4_gr_gate_mean_0_0")]] kernel decltype(q4_gr_gate_mean_kernel<false, 0>) q4_gr_gate_mean_kernel<false, 0>;
 template [[host_name("q4_gr_gate_mean_1_0")]] kernel decltype(q4_gr_gate_mean_kernel<true, 0>) q4_gr_gate_mean_kernel<true, 0>;
+
+// Vectorized float4 GR gate-mean + optional 8-lane sub-warp Q8_1 quantization (requires n_embd % 4 == 0,
+// and n_embd % 32 == 0 when QUANT == true, with 16-byte aligned float buffers).
+// Grid: {ceil((n_embd / 4) / threads), rows, 1}, Threads: 64 / 128 / 256 (multiple of 32).
+template <bool QUANT, int HC_FIXED>
+kernel void q4_gr_gate_mean_vec4_kernel(constant Q4Args& a [[buffer(0)]],
+                                        uint2 gid [[thread_position_in_grid]],
+                                        uint lane [[thread_index_in_simdgroup]]) {
+    const uint n_embd4 = uint(a.n[0]) >> 2u;
+    const uint c4 = gid.x;
+    if (c4 >= n_embd4) return;
+    const ulong t = ulong(gid.y);
+    const int H = HC_FIXED > 0 ? HC_FIXED : a.n[1];
+    const float inv_hc = 1.0f / float(H);
+    const ulong s_stride = ulong(n_embd4);
+    const ulong base = t * ulong(H) * s_stride + ulong(c4);
+
+    device const float4* xn4 = static_cast<device const float4*>(a.p[0]);
+    device const float4* gate4 = static_cast<device const float4*>(a.p[1]);
+    device float4* out4 = static_cast<device float4*>(a.p[2]) + t * s_stride;
+
+    float4 acc;
+    if (HC_FIXED == 4) {
+        const float4 g0 = gate4[base + 0ul * s_stride];
+        const float4 x0 = xn4[base + 0ul * s_stride];
+        const float4 g1 = gate4[base + 1ul * s_stride];
+        const float4 x1 = xn4[base + 1ul * s_stride];
+        acc = fma(x0, q4_sig4(g0), float4(0.0f));
+        const float4 g2 = gate4[base + 2ul * s_stride];
+        const float4 x2 = xn4[base + 2ul * s_stride];
+        acc = fma(x1, q4_sig4(g1), acc);
+        const float4 g3 = gate4[base + 3ul * s_stride];
+        const float4 x3 = xn4[base + 3ul * s_stride];
+        acc = fma(x2, q4_sig4(g2), acc);
+        acc = fma(x3, q4_sig4(g3), acc);
+    } else {
+        acc = float4(0.0f);
+        for (int c = 0; c < H; ++c) {
+            const ulong idx = base + ulong(c) * s_stride;
+            acc = fma(xn4[idx], q4_sig4(gate4[idx]), acc);
+        }
+    }
+    const float4 y = acc * inv_hc;
+    out4[c4] = y;
+    if (QUANT) {
+        device uchar* q_out = static_cast<device uchar*>(a.p[3]) + t * ulong(uint(a.n[0]) >> 5u) * 36ul;
+        q8_put4(q_out, c4 >> 3u, lane & 7u, y);
+    }
+}
+
+template [[host_name("q4_gr_gate_mean_vec4_0_4")]] kernel decltype(q4_gr_gate_mean_vec4_kernel<false, 4>) q4_gr_gate_mean_vec4_kernel<false, 4>;
+template [[host_name("q4_gr_gate_mean_vec4_1_4")]] kernel decltype(q4_gr_gate_mean_vec4_kernel<true, 4>) q4_gr_gate_mean_vec4_kernel<true, 4>;
+template [[host_name("q4_gr_gate_mean_vec4_0_0")]] kernel decltype(q4_gr_gate_mean_vec4_kernel<false, 0>) q4_gr_gate_mean_vec4_kernel<false, 0>;
+template [[host_name("q4_gr_gate_mean_vec4_1_0")]] kernel decltype(q4_gr_gate_mean_vec4_kernel<true, 0>) q4_gr_gate_mean_vec4_kernel<true, 0>;
 
 // ---- 2. PLE N-gram Engram Kernels ----
 
@@ -540,6 +620,137 @@ kernel void q4_qsa_score_kernel(constant Q4Args& a [[buffer(0)]],
         }
     }
     if (lane == 0u) score[ulong(t) * ulong(score_stride) + ulong(b)] = total * inv_sqrt_d;
+}
+
+// High-throughput simdgroup_matrix batch QSA indexer scoring for idx_dim == 128.
+// 128 threads = 4 simdgroups (2x2 layout of 8x16 sub-tiles -> 16x32 tile per TG).
+// Grid: {ceil(max_blocks / 32), ceil(rows / 16), 1}, Threads: 128.
+// Total TG memory = 8,704 (sK) + 4,352 (sQ) + 2,048 (sDot) = 15,104 B (<= 16 KB -> 2 TGs/core on Apple9).
+kernel void q4_qsa_score_batch_mma(constant Q4Args& a [[buffer(0)]],
+                                   uint2 group [[threadgroup_position_in_grid]],
+                                   uint tid [[thread_index_in_threadgroup]]) {
+    constexpr int kStride = 136;  // 128 + 8 half -> 16-byte aligned rows, avoids TG bank conflicts
+    threadgroup uint4 sK_raw[(32 * kStride) / 8];   // 8,704 B -> sK[32][136]
+    threadgroup uint4 sQ_raw[(16 * kStride) / 8];   // 4,352 B -> sQ[16][136]
+    threadgroup float4 sDot_raw[(16 * 32) / 4];     // 2,048 B -> sDot[16][32]
+
+    const int score_stride = a.n[0];
+    const int max_blocks = a.n[1];
+    const int idx_heads = a.n[2];
+    const int idx_block = a.n[4];
+    const int rows = a.n[5];
+
+    const int b0 = int(group.x * 32u);
+    const int t0 = int(group.y * 16u);
+    if (b0 >= max_blocks || t0 >= rows) return;
+
+    const uint warp = tid >> 5u;
+    const uint lane = tid & 31u;
+    const uint sg_t = warp >> 1u;   // 0..1 -> 8 token rows per simdgroup
+    const uint sg_b = warp & 1u;    // 0..1 -> 16 block cols per simdgroup
+    const uint ti = sg_t * 8u + (lane >> 2u);
+    const uint bi = sg_b * 16u + (lane & 3u) * 4u;
+
+    device float* score = static_cast<device float*>(a.p[2]);
+    const int t_last = min(t0 + 16, rows) - 1;
+    const long nv_max = (a.pos + long(t_last) + 1l) / long(idx_block);
+
+    // Causal early-out: entire tile lies beyond the last valid block for all rows in this tile.
+    if (long(b0) >= nv_max) {
+        const int t = t0 + int(ti);
+        if (t < rows) {
+            const ulong row_off = ulong(t) * ulong(score_stride);
+#pragma clang loop unroll(full)
+            for (int k = 0; k < 4; ++k) {
+                const int b = b0 + int(bi) + k;
+                if (b < max_blocks) score[row_off + ulong(b)] = -INFINITY;
+            }
+        }
+        return;
+    }
+
+    threadgroup half* sK = reinterpret_cast<threadgroup half*>(sK_raw);
+    threadgroup half* sQ = reinterpret_cast<threadgroup half*>(sQ_raw);
+    threadgroup float* sDot = reinterpret_cast<threadgroup float*>(sDot_raw);
+
+    device const float* q_ptr = static_cast<device const float*>(a.p[0]);
+    device const float* k_pool = static_cast<device const float*>(a.p[1]);
+
+    // Cooperative coalesced load of K_tile [32, 128] once across all heads (8 rows per warp, 4 floats per lane).
+    // Zero-pad out-of-range or future causal blocks (b >= nv_max) so unwritten pool slots never inject NaN/Inf.
+#pragma clang loop unroll(full)
+    for (uint r = 0u; r < 8u; ++r) {
+        const uint b_loc = warp * 8u + r;
+        const int b = b0 + int(b_loc);
+        half4 kh = half4(0.0h);
+        if (b < max_blocks && long(b) < nv_max) {
+            const float4 kv = *reinterpret_cast<device const float4*>(k_pool + ulong(b) * 128ul + lane * 4u);
+            kh = half4(clamp(kv, float4(-kHalfMax), float4(kHalfMax)));
+        }
+        *reinterpret_cast<threadgroup half4*>(sK + b_loc * uint(kStride) + lane * 4u) = kh;
+    }
+
+    const ulong q_row_stride = ulong(idx_heads) * 128ul;
+    threadgroup half* sq_sg = sQ + sg_t * 8u * uint(kStride);
+    threadgroup half* sk0_sg = sK + (sg_b * 16u) * uint(kStride);
+    threadgroup half* sk1_sg = sK + (sg_b * 16u + 8u) * uint(kStride);
+    threadgroup float* sdot_sg0 = sDot + (sg_t * 8u) * 32u + (sg_b * 16u);
+    threadgroup float* sdot_sg1 = sdot_sg0 + 8u;
+
+    float4 tot = float4(0.0f);
+    for (int h = 0; h < idx_heads; ++h) {
+        // Cooperative coalesced load of Q_tile [16, 128] for head h (4 rows per warp, 4 floats per lane).
+#pragma clang loop unroll(full)
+        for (uint r = 0u; r < 4u; ++r) {
+            const uint t_loc = warp * 4u + r;
+            const int t = t0 + int(t_loc);
+            half4 qh = half4(0.0h);
+            if (t < rows) {
+                const float4 qv = *reinterpret_cast<device const float4*>(
+                    q_ptr + ulong(t) * q_row_stride + ulong(h) * 128ul + lane * 4u);
+                qh = half4(clamp(qv, float4(-kHalfMax), float4(kHalfMax)));
+            }
+            *reinterpret_cast<threadgroup half4*>(sQ + t_loc * uint(kStride) + lane * 4u) = qh;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+#pragma clang loop unroll(full)
+        for (int d = 0; d < 128; d += 8) {
+            simdgroup_half8x8 mq, mk0, mk1;
+            simdgroup_load(mq, sq_sg + d, kStride, ulong2(0, 0), false);
+            simdgroup_load(mk0, sk0_sg + d, kStride, ulong2(0, 0), true);
+            simdgroup_load(mk1, sk1_sg + d, kStride, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(acc0, mq, mk0, acc0);
+            simdgroup_multiply_accumulate(acc1, mq, mk1, acc1);
+        }
+        simdgroup_store(acc0, sdot_sg0, 32, ulong2(0, 0), false);
+        simdgroup_store(acc1, sdot_sg1, 32, ulong2(0, 0), false);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float4 d4 = *reinterpret_cast<threadgroup const float4*>(sDot + ti * 32u + bi);
+        tot += select(float4(0.0f), d4, d4 > 0.0f);
+
+        if (h + 1 < idx_heads) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    const int t = t0 + int(ti);
+    if (t < rows) {
+        const float inv_sqrt_d = rsqrt(128.0f);
+        const long nv = (a.pos + long(t) + 1l) / long(idx_block);
+        const ulong row_off = ulong(t) * ulong(score_stride);
+        const float4 vals = tot * inv_sqrt_d;
+#pragma clang loop unroll(full)
+        for (int k = 0; k < 4; ++k) {
+            const int b = b0 + int(bi) + k;
+            if (b < max_blocks) {
+                score[row_off + ulong(b)] = (long(b) >= nv) ? -INFINITY : vals[k];
+            }
+        }
+    }
 }
 
 inline uint order_key(float s) {
@@ -1340,18 +1551,29 @@ kernel void q4_mtp_eh_concat_kernel(constant Q4Args& a [[buffer(0)]],
 }
 
 kernel void q4_split_2d_kernel(constant Q4Args& a [[buffer(0)]],
-                               uint idx [[thread_position_in_grid]]) {
+                               uint2 gid [[thread_position_in_grid]]) {
     const int na = a.n[0];
     const int nb = a.n[1];
-    const int rows = a.n[2];
     const int width = na + nb;
-    const ulong total = ulong(rows) * ulong(width);
-    if (ulong(idx) >= total) return;
-    const int r = int(ulong(idx) / ulong(width));
-    const int c = int(ulong(idx) - ulong(r) * ulong(width));
-    const float v = static_cast<device const float*>(a.p[0])[idx];
-    if (c < na) static_cast<device float*>(a.p[1])[ulong(r) * ulong(na) + ulong(c)] = v;
-    else static_cast<device float*>(a.p[2])[ulong(r) * ulong(nb) + ulong(c - na)] = v;
+    const int c = int(gid.x);
+    if (c >= width) return;
+    const ulong r = ulong(gid.y);
+    const float v = static_cast<device const float*>(a.p[0])[r * ulong(width) + ulong(c)];
+    if (c < na) static_cast<device float*>(a.p[1])[r * ulong(na) + ulong(c)] = v;
+    else static_cast<device float*>(a.p[2])[r * ulong(nb) + ulong(c - na)] = v;
+}
+
+kernel void q4_split_2d_vec4_kernel(constant Q4Args& a [[buffer(0)]],
+                                    uint2 gid [[thread_position_in_grid]]) {
+    const uint na4 = uint(a.n[0]) >> 2u;
+    const uint nb4 = uint(a.n[1]) >> 2u;
+    const uint width4 = na4 + nb4;
+    const uint c4 = gid.x;
+    if (c4 >= width4) return;
+    const ulong r = ulong(gid.y);
+    const float4 v = static_cast<device const float4*>(a.p[0])[r * ulong(width4) + ulong(c4)];
+    if (c4 < na4) static_cast<device float4*>(a.p[1])[r * ulong(na4) + ulong(c4)] = v;
+    else static_cast<device float4*>(a.p[2])[r * ulong(nb4) + ulong(c4 - na4)] = v;
 }
 
 // ---- 5. Fused GDN Decode Kernels ----
