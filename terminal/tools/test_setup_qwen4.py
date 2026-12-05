@@ -301,7 +301,7 @@ class InstallQwen4OnStrataPoly(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
             # Pre-seed UD-IQ2_XS shard 2 (same 11.52 GB IQ4_NL PLE hash as UD-Q4_K_XL)
-            other_dir = t / "models" / "qwen4-ud-iq2_xs"
+            other_dir = t / "models" / "qwen4-UD-IQ2_XS"
             other_dir.mkdir(parents=True)
             other_ple = other_dir / "Qwen4-35B-A3B-UD-IQ2_XS-00002-of-00002.gguf"
             other_ple.write_bytes(b"ple-table-data")
@@ -317,7 +317,8 @@ class InstallQwen4OnStrataPoly(unittest.TestCase):
             # Only shard 1 was downloaded; shard 2 was hardlinked from UD-IQ2_XS
             dl_names = [p.name for _url, p in dl]
             self.assertEqual(dl_names, ["Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"])
-            s2 = t / "models" / "qwen4-ud-q4_k_xl" / "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf"
+            s2 = t / "models" / "qwen4-UD-Q4_K_XL" / "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf"
+            self.assertIn(s2.parent.name, {p.name for p in (t / "models").iterdir()})
             self.assertEqual(s2.read_bytes(), b"ple-table-data")
 
     def test_choices_from_config_prefers_longest_tag_without_shadowing_feed_models(self):
