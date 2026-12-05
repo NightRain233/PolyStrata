@@ -11,11 +11,13 @@
 #include "dflash2_poly.hpp"
 #include "engine.hpp"
 #include "gdn_mma_control.hpp"
+#include "strata/ngram/ple_reader.hpp"
 
 #include <array>
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -102,6 +104,7 @@ protected:
 
 private:
     static constexpr int kPleRing = 32;
+    static constexpr int kMaxPlePrefetch = 16;
     static constexpr int kIdxRawRing = 32;
     static constexpr int kKvStageRows = 8192;
     static constexpr int kDf2Ring = DFlash2Drafter::kRing;
@@ -193,7 +196,19 @@ private:
                              float* out_mixed, void* out_xq, float* out_inj, int n);
     void gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* out_xq, float* out_inj, int n);
 
+    struct PlePrefetchSlot {
+        bool active = false;
+        strata::ngram::PleReader::Ticket ticket{};
+        std::vector<uint32_t> rows;
+        std::vector<uint8_t> raw;
+    };
+
     void prepare_ple(const int32_t* tokens, int n, bool async_stream, bool direct_metal = false);
+    void dequant_ple_raw(float* emb_dst, int n) const;
+    void finish_ple_direct();
+    void drain_ple_pending();
+    void drain_ple_prefetches();
+    void prefetch_ple_draft(int32_t token, int step_idx);
     void ple(Block& B, int n);
     void gdn(Block& B, int n);
     void attn(Block& B, int il, int64_t pos, int n);
@@ -255,11 +270,27 @@ private:
     int32_t ple_eos_ = 0, ple_img_ = 0;
     std::vector<uint64_t> ple_mult_, ple_offsets_, ple_vocab_sizes_;
     const uint8_t* ple_table_ = nullptr;
+    std::string ple_path_;
+    uint64_t ple_file_offset_ = 0;
     uint32_t ple_type_ = 0;
     size_t ple_row_bytes_ = 0;
     uint64_t ple_table_rows_ = 0;
     std::vector<std::array<int32_t, kPleRing>> ple_ring_;
     std::vector<int64_t> ple_idx_;
+    std::unique_ptr<strata::ngram::PleReader> ple_reader_;
+    std::vector<uint32_t> ple_row_ids_;
+    std::vector<uint8_t> ple_raw_buf_;
+    strata::ngram::PleReader::Ticket ple_ticket_{};
+    bool ple_ticket_pending_ = false;
+    int ple_ticket_rows_ = 0;
+    std::array<PlePrefetchSlot, kMaxPlePrefetch> ple_prefetch_;
+    int ple_prefetch_n_ = 0;
+    std::array<int32_t, kMaxPlePrefetch> ple_draft_tok_{};
+    int ple_draft_n_ = 0;
+    int64_t ple_draft_pos_ = -1;
+    int ple_draft_bound_ = -1;
+    std::vector<uint32_t> ple_miss_ids_;
+    std::vector<uint8_t> ple_miss_raw_;
     float* h_ple_emb_ = nullptr;   ///< pinned [rows_, ple_dim_]
     void* ple_stream_ = nullptr;
     void* ev_ple_ = nullptr;

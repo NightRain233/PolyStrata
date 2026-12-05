@@ -168,6 +168,9 @@ struct Options {
                                   ///< step()); 0: one sequence
     bool batch_mtp = false;       ///< step() takes a guess beside each sequence's token (steps_guesses())
     bool all_logits = false;      ///< size wlogits_ / Mmq::work for sliced eval_all_logits()
+    int ple_direct = -1;          ///< Qwen4 PLE table I/O: -1 = auto (direct when host RAM < table + 8 GiB),
+                                  ///< 0 = force mmap (--ple-mmap), 1 = force direct PleReader (--ple-direct)
+    uint64_t ple_cache_rows = 1048576;   ///< Qwen4 PleReader row cache capacity in rows (0 disables; STRATA_PLE_CACHE_ROWS)
 };
 
 /// A thing a model's file may call by other names than the engine does: converters differ.

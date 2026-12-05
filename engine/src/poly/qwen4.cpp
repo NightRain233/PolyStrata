@@ -11,6 +11,7 @@
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/kernels.hpp"
 #if defined(STRATA_GPU_METAL)
+#include "strata/gpu/metal.hpp"
 #include "strata/gpu/runtime.hpp"
 #endif
 #ifdef STRATA_POLY_GDN_MMA
@@ -23,6 +24,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <numeric>
 #include <stdexcept>
 #include <string>
@@ -35,8 +37,14 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#elif defined(__APPLE__)
+#include <mach/mach.h>
+#include <sys/mman.h>
+#include <sys/sysctl.h>
+#include <unistd.h>
 #elif defined(__linux__)
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 namespace strata::poly {
@@ -53,6 +61,68 @@ void copy_rows(void* dst, size_t dpitch, const void* src, size_t spitch, size_t 
     ck(cudaMemcpy(dst, src, n * width, kind), what);
 }
 
+uint64_t query_host_total_ram_bytes() {
+#if defined(__APPLE__)
+    uint64_t mem = 0;
+    size_t len = sizeof(mem);
+    if (sysctlbyname("hw.memsize", &mem, &len, nullptr, 0) == 0) return mem;
+    return 0;
+#elif defined(_WIN32)
+    MEMORYSTATUSEX st{};
+    st.dwLength = sizeof(st);
+    return GlobalMemoryStatusEx(&st) ? (uint64_t) st.ullTotalPhys : 0;
+#elif defined(__linux__)
+    if (FILE* f = std::fopen("/proc/meminfo", "r")) {
+        char line[128];
+        unsigned long long kb = 0;
+        while (std::fgets(line, sizeof(line), f))
+            if (std::sscanf(line, "MemTotal: %llu kB", &kb) == 1) break;
+        std::fclose(f);
+        return (uint64_t) kb << 10;
+    }
+    return 0;
+#else
+    return 0;
+#endif
+}
+
+void drop_ple_mmap_pages(const uint8_t* p, size_t n) {
+#if defined(__APPLE__)
+    const size_t pg = (size_t) std::max<long>(getpagesize(), 4096);
+    const uintptr_t a = ((uintptr_t) p + pg - 1) & ~(uintptr_t) (pg - 1);
+    const uintptr_t b = ((uintptr_t) p + n) & ~(uintptr_t) (pg - 1);
+    if (p && b > a) {
+        (void) msync((void*) a, b - a, MS_INVALIDATE);
+        (void) madvise((void*) a, b - a, MADV_DONTNEED);
+    }
+#elif defined(__linux__)
+    const size_t pg = (size_t) std::max<long>(sysconf(_SC_PAGESIZE), 4096);
+    const uintptr_t a = ((uintptr_t) p + pg - 1) & ~(uintptr_t) (pg - 1);
+    const uintptr_t b = ((uintptr_t) p + n) & ~(uintptr_t) (pg - 1);
+    if (p && b > a) (void) madvise((void*) a, b - a, MADV_DONTNEED);
+#else
+    (void) p;
+    (void) n;
+#endif
+}
+
+void advise_ple_mmap_random(const uint8_t* p, size_t n) {
+#if defined(__APPLE__)
+    const size_t pg = (size_t) std::max<long>(getpagesize(), 4096);
+    const uintptr_t a = ((uintptr_t) p + pg - 1) & ~(uintptr_t) (pg - 1);
+    const uintptr_t b = ((uintptr_t) p + n) & ~(uintptr_t) (pg - 1);
+    if (p && b > a) (void) madvise((void*) a, b - a, MADV_RANDOM);
+#elif defined(__linux__)
+    const size_t pg = (size_t) std::max<long>(sysconf(_SC_PAGESIZE), 4096);
+    const uintptr_t a = ((uintptr_t) p + pg - 1) & ~(uintptr_t) (pg - 1);
+    const uintptr_t b = ((uintptr_t) p + n) & ~(uintptr_t) (pg - 1);
+    if (p && b > a) (void) madvise((void*) a, b - a, MADV_RANDOM);
+#else
+    (void) p;
+    (void) n;
+#endif
+}
+
 }  // namespace
 
 void Qwen4::begin_pass() {
@@ -67,6 +137,23 @@ void Qwen4::begin_pass() {
 
 Qwen4::~Qwen4() {
     stop_ple_warmer();
+    drain_ple_pending();
+    drain_ple_prefetches();
+    if (ple_reader_ && ple_reader_->is_open()) {
+        const strata::ngram::ReaderStats st = ple_reader_->snapshot();
+        if (st.requests > 0) {
+            const double hit_pct = 100.0 * (double) st.cache_hits / (double) st.requests;
+            const double mib = (double) st.bytes / (1024.0 * 1024.0);
+            const double wait_ms = st.wait_us / 1000.0;
+            std::fprintf(stderr,
+                         "strata-poly: PLE direct reader: %llu rows asked, %llu cache hits (%.1f%%), "
+                         "%llu SSD reads (%.2f MiB), %.1f ms collect wait\n",
+                         (unsigned long long) st.requests, (unsigned long long) st.cache_hits, hit_pct,
+                         (unsigned long long) st.reads, mib, wait_ms);
+        }
+        ple_reader_->close();
+    }
+    ple_reader_.reset();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     if (prev_b6_rows_ >= 0) kernels::native_mmvq_set_b6_rows(prev_b6_rows_);
 #endif
@@ -231,6 +318,9 @@ void Qwen4::load_geometry() {
         ple_type_ = pt->type;
         ple_table_rows_ = pt->shape[1];
         ple_table_ = gg_->data(*pt);
+        ple_path_.clear();
+        ple_file_offset_ = 0;
+        (void) gg_->locate(*pt, ple_path_, ple_file_offset_);
         const size_t payload = gg_->payload(*pt);
         need(ple_table_rows_ > 0 && payload % ple_table_rows_ == 0, "bad per_layer_token_embd payload");
         ple_row_bytes_ = payload / (size_t) ple_table_rows_;
@@ -659,7 +749,65 @@ void Qwen4::alloc_caches() {
         cudaEvent_t pev = nullptr;
         ck(cudaEventCreateWithFlags(&pev, cudaEventDisableTiming), "ev_ple");
         ev_ple_ = pev;
-        start_ple_warmer();
+
+        const uint64_t ple_total_bytes =
+            (ple_row_bytes_ > 0 && ple_table_rows_ <= std::numeric_limits<uint64_t>::max() / ple_row_bytes_)
+                ? ple_table_rows_ * (uint64_t) ple_row_bytes_
+                : std::numeric_limits<uint64_t>::max();
+        const uint64_t host_ram = query_host_total_ram_bytes();
+        const uint64_t direct_thresh = ple_total_bytes > std::numeric_limits<uint64_t>::max() - (8ULL << 30)
+                                           ? std::numeric_limits<uint64_t>::max()
+                                           : ple_total_bytes + (8ULL << 30);
+        const bool want_direct =
+            opt_.ple_direct == 1 || (opt_.ple_direct < 0 && host_ram > 0 && host_ram < direct_thresh);
+        if (want_direct) {
+            if (ple_path_.empty() || ple_row_bytes_ == 0 || ple_row_bytes_ > strata::ngram::PAGE ||
+                ple_table_rows_ > (uint64_t) std::numeric_limits<uint32_t>::max()) {
+                std::fprintf(stderr,
+                             "strata-poly: PLE direct reader unavailable (path=%s, row_bytes=%zu, rows=%llu); "
+                             "falling back to mmap\n",
+                             ple_path_.empty() ? "<none>" : ple_path_.c_str(), ple_row_bytes_,
+                             (unsigned long long) ple_table_rows_);
+            } else {
+                auto rd = std::make_unique<strata::ngram::PleReader>();
+                std::string err;
+                if (rd->open(ple_path_, ple_file_offset_, ple_table_rows_, /*max_inflight=*/256,
+                             opt_.ple_cache_rows, err, /*io_thread=*/true, (uint32_t) ple_row_bytes_)) {
+                    ple_reader_ = std::move(rd);
+                    const size_t max_entries = (size_t) rows_ * (size_t) ple_n_heads_;
+                    ple_row_ids_.resize(max_entries);
+                    ple_raw_buf_.resize(max_entries * ple_row_bytes_);
+                    const size_t miss_cap = (size_t) std::min(rows_, kMaxPlePrefetch) * (size_t) ple_n_heads_;
+                    ple_miss_ids_.reserve(miss_cap);
+                    ple_miss_raw_.reserve(miss_cap * ple_row_bytes_);
+                    for (auto& slot : ple_prefetch_) {
+                        slot.active = false;
+                        slot.rows.resize((size_t) ple_n_heads_);
+                        slot.raw.resize((size_t) ple_n_heads_ * ple_row_bytes_);
+                    }
+                    ple_prefetch_n_ = 0;
+                    ple_draft_n_ = 0;
+                    ple_draft_pos_ = -1;
+                    ple_draft_bound_ = -1;
+                    drop_ple_mmap_pages(ple_table_, (size_t) ple_total_bytes);
+                    std::fprintf(stderr,
+                                 "strata-poly: PLE direct reader: %s (%.2f GiB, %zu B/row, cache=%llu rows / %.1f MiB, %s)\n",
+                                 ple_path_.c_str(), (double) ple_total_bytes / (double) (1ULL << 30), ple_row_bytes_,
+                                 (unsigned long long) ple_reader_->cache_capacity(),
+                                 (double) (ple_reader_->cache_capacity() * (ple_row_bytes_ + sizeof(uint32_t))) / 1048576.0,
+                                 opt_.ple_direct == 1 ? "forced" : "auto");
+                } else {
+                    std::fprintf(stderr, "strata-poly: PLE direct reader failed (%s); falling back to mmap\n",
+                                 err.c_str());
+                }
+            }
+        }
+        if (!ple_reader_) {
+            if (host_ram > 0 && host_ram < direct_thresh) {
+                advise_ple_mmap_random(ple_table_, (size_t) ple_total_bytes);
+            }
+            start_ple_warmer();
+        }
     }
 
     if (ring > 0) {
@@ -864,6 +1012,7 @@ void Qwen4::assign_scratch() {
 }
 
 void Qwen4::reset_call() {
+    drain_ple_pending();
     ple_prepared_rows_ = 0;
     ple_wait_needed_ = false;
     gr_deferred_write_ = false;
@@ -887,7 +1036,8 @@ void Qwen4::shift_rows(ptrdiff_t by) {
 void Qwen4::begin_step(const int32_t* tokens, int n) {
     if (df2_ && df2_pending_n_ > 0 && !df2_in_replay_) flush_df2_pending();
     if (!has_ple_ || !runs(ple_layer_)) return;
-    prepare_ple(tokens, n, n >= kStageRows, n < kStageRows);
+    const bool async_ple = (n >= kStageRows) && !rows_of_;
+    prepare_ple(tokens, n, async_ple, n < kStageRows);
     ple_prepared_rows_ = n;
 }
 
@@ -975,12 +1125,130 @@ void Qwen4::gr_read_after_write(const GrWeights& w, float* r_io, const float* bl
 
 // ---- PLE N-gram Engram (blk.1) ----
 
-void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool direct_metal) {
-    if (!has_ple_ || !runs(ple_layer_) || n <= 0) return;
+void Qwen4::drain_ple_pending() {
+    if (!ple_ticket_pending_) return;
+    ple_ticket_pending_ = false;
+    ple_ticket_rows_ = 0;
+    if (ple_reader_ && ple_reader_->is_open()) {
+        std::string ignored;
+        (void) ple_reader_->collect(ple_ticket_, ignored);
+    }
+}
+
+void Qwen4::drain_ple_prefetches() {
+    if (!ple_reader_ || !ple_reader_->is_open()) {
+        ple_prefetch_n_ = 0;
+        ple_draft_n_ = 0;
+        ple_draft_pos_ = -1;
+        ple_draft_bound_ = -1;
+        return;
+    }
+    std::string ignored;
+    for (int i = 0; i < ple_prefetch_n_; ++i) {
+        if (ple_prefetch_[(size_t) i].active) {
+            (void) ple_reader_->collect(ple_prefetch_[(size_t) i].ticket, ignored);
+            ple_prefetch_[(size_t) i].active = false;
+        }
+    }
+    ple_prefetch_n_ = 0;
+    ple_draft_n_ = 0;
+    ple_draft_pos_ = -1;
+    ple_draft_bound_ = -1;
+}
+
+void Qwen4::dequant_ple_raw(float* emb_dst, int n) const {
+    const size_t H = (size_t) ple_n_heads_;
+    const size_t rb = ple_row_bytes_;
+    auto dequant_tok = [&](int t) {
+        const uint8_t* src_tok = ple_raw_buf_.data() + (size_t) t * H * rb;
+        float* dst = emb_dst + (size_t) t * (size_t) ple_dim_;
+        for (int h = 0; h < ple_n_heads_; ++h) {
+            const uint8_t* src = src_tok + (size_t) h * rb;
+            type_to_floats(ple_type_, src, dst + (size_t) h * (size_t) ple_head_dim_, ple_head_dim_);
+        }
+    };
+    if (n >= 4 && workers_) workers_->run(n, dequant_tok);
+    else for (int t = 0; t < n; ++t) dequant_tok(t);
+}
+
+void Qwen4::finish_ple_direct() {
+    if (!ple_ticket_pending_) return;
+    const int n = ple_ticket_rows_;
+    ple_ticket_pending_ = false;
+    ple_ticket_rows_ = 0;
+#if defined(STRATA_GPU_METAL)
+    // Commit layer 0 before waiting on SSD I/O so the GPU executes layer 0 while PleReader finishes.
+    ck(gpu::metal::submit(static_cast<gpu::Stream>(st_)), "ple submit");
+#endif
+    std::string err;
+    if (!ple_reader_ || !ple_reader_->collect(ple_ticket_, err))
+        throw std::runtime_error(err.empty() ? "PleReader: collect failed" : err);
+    if (n <= 0) return;
     if (ple_inflight_) {
         ck(cudaEventSynchronize((cudaEvent_t) ev_ple_), "ple sync");
         ple_inflight_ = false;
     }
+    dequant_ple_raw(h_ple_emb_, n);
+    const size_t bytes = (size_t) n * (size_t) ple_dim_ * sizeof(float);
+    ck(cudaMemcpyAsync(ple_emb_, h_ple_emb_, bytes, cudaMemcpyHostToDevice, cs(st_)), "ple h2d");
+    ck(cudaEventRecord((cudaEvent_t) ev_ple_, cs(st_)), "ev_ple");
+    ple_inflight_ = true;
+    ple_wait_needed_ = false;
+}
+
+void Qwen4::prefetch_ple_draft(int32_t token, int step_idx) {
+    if (!has_ple_ || !runs(ple_layer_) || !ple_reader_ || !ple_reader_->is_open()) return;
+    if (step_idx < 0 || step_idx >= kMaxPlePrefetch) return;
+    if (step_idx == 0) {
+        drain_ple_prefetches();
+        ple_draft_pos_ = pos_;
+        ple_draft_bound_ = bound_;
+        ple_draft_n_ = 0;
+    } else if (ple_draft_pos_ != pos_ || ple_draft_bound_ != bound_ || step_idx != ple_draft_n_) {
+        return;
+    }
+    if (ple_prefetch_n_ >= kMaxPlePrefetch) return;
+    const int64_t p = pos_ + step_idx;
+    const int32_t tok0 = image_at(p) ? ple_img_ : token;
+    ple_draft_tok_[(size_t) step_idx] = tok0;
+    ple_draft_n_ = step_idx + 1;
+
+    const auto& rg = ple_ring_[(size_t) bound_];
+    int64_t ctx[8];
+    ctx[0] = (int64_t) tok0;
+    bool cut = false;
+    for (int s = 1; s < ple_ngram_; ++s) {
+        const int64_t pp = p - s;
+        int32_t pt = -1;
+        if (!cut && pp >= 0) {
+            pt = (pp >= pos_) ? ple_draft_tok_[(size_t) (pp - pos_)] : rg[(size_t) (pp & (kPleRing - 1))];
+        }
+        cut = cut || pt < 0 || pt == ple_eos_;
+        ctx[s] = cut ? (int64_t) ple_eos_ : (int64_t) pt;
+    }
+    PlePrefetchSlot& slot = ple_prefetch_[(size_t) ple_prefetch_n_];
+    for (int ng = 2; ng <= ple_ngram_; ++ng) {
+        uint64_t mixed = (uint64_t) ctx[0] * ple_mult_[0];
+        for (int j = 1; j < ng; ++j) mixed ^= (uint64_t) ctx[j] * ple_mult_[(size_t) j];
+        const int base = (ng - 2) * ple_per_gram_;
+        for (int g = 0; g < ple_per_gram_; ++g) {
+            const int h = base + g;
+            const uint64_t r = mixed % ple_vocab_sizes_[(size_t) h] + ple_offsets_[(size_t) h];
+            slot.rows[(size_t) h] = r < ple_table_rows_ ? (uint32_t) r : UINT32_MAX;
+        }
+    }
+    const size_t row_id_bytes = (size_t) ple_n_heads_ * sizeof(uint32_t);
+    for (int i = 0; i < ple_prefetch_n_; ++i) {
+        if (std::memcmp(ple_prefetch_[(size_t) i].rows.data(), slot.rows.data(), row_id_bytes) == 0) return;
+    }
+    slot.ticket = ple_reader_->issue(slot.rows.data(), (size_t) ple_n_heads_, slot.raw.data());
+    slot.active = true;
+    ++ple_prefetch_n_;
+}
+
+void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool direct_metal) {
+    if (!has_ple_ || !runs(ple_layer_) || n <= 0) return;
+    drain_ple_pending();
 
     auto hash_token = [&](int t, int32_t tok0, auto&& get_prev) {
         int64_t ctx[8];
@@ -1048,6 +1316,113 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
     (void) direct_metal;
     float* direct_dst = nullptr;
 #endif
+
+    if (ple_reader_ && ple_reader_->is_open()) {
+        const size_t H = (size_t) ple_n_heads_;
+        const size_t rb = ple_row_bytes_;
+        const size_t count = (size_t) n * H;
+        if (count > ple_row_ids_.size()) {
+            ple_row_ids_.resize(count);
+            ple_raw_buf_.resize(count * rb);
+        }
+        for (size_t i = 0; i < count; ++i) {
+            const int64_t r = ple_idx_[i];
+            ple_row_ids_[i] = (r >= 0 && (uint64_t) r < ple_table_rows_) ? (uint32_t) r : UINT32_MAX;
+        }
+        if (async_stream) {
+            drain_ple_prefetches();
+            ple_ticket_ = ple_reader_->issue(ple_row_ids_.data(), count, ple_raw_buf_.data());
+            ple_ticket_pending_ = true;
+            ple_ticket_rows_ = n;
+            ple_wait_needed_ = false;
+            return;
+        }
+
+        if (ple_prefetch_n_ > 0 && n <= kMaxPlePrefetch) {
+            bool slot_ok[kMaxPlePrefetch] = {};
+            const int np = ple_prefetch_n_;
+            for (int s = 0; s < np; ++s) {
+                PlePrefetchSlot& slot = ple_prefetch_[(size_t) s];
+                if (slot.active) {
+                    std::string perr;
+                    slot_ok[s] = ple_reader_->collect(slot.ticket, perr);
+                    slot.active = false;
+                }
+            }
+            const size_t tok_id_bytes = H * sizeof(uint32_t);
+            const size_t tok_raw_bytes = H * rb;
+            int miss_toks[kMaxPlePrefetch];
+            int n_miss = 0;
+            ple_miss_ids_.clear();
+            for (int t = 0; t < n; ++t) {
+                const uint32_t* tids = ple_row_ids_.data() + (size_t) t * H;
+                int matched = -1;
+                for (int s = 0; s < np; ++s) {
+                    if (slot_ok[s] && std::memcmp(ple_prefetch_[(size_t) s].rows.data(), tids, tok_id_bytes) == 0) {
+                        matched = s;
+                        break;
+                    }
+                }
+                if (matched >= 0) {
+                    std::memcpy(ple_raw_buf_.data() + (size_t) t * tok_raw_bytes,
+                                ple_prefetch_[(size_t) matched].raw.data(), tok_raw_bytes);
+                } else {
+                    miss_toks[n_miss++] = t;
+                    ple_miss_ids_.insert(ple_miss_ids_.end(), tids, tids + H);
+                }
+            }
+            ple_prefetch_n_ = 0;
+            ple_draft_n_ = 0;
+            ple_draft_pos_ = -1;
+            ple_draft_bound_ = -1;
+            if (n_miss > 0) {
+                const size_t mcount = (size_t) n_miss * H;
+                if (ple_miss_raw_.size() < mcount * rb) ple_miss_raw_.resize(mcount * rb);
+                const auto tkt = ple_reader_->issue(ple_miss_ids_.data(), mcount, ple_miss_raw_.data());
+                std::string err;
+                if (!ple_reader_->collect(tkt, err)) throw std::runtime_error(err);
+                for (int k = 0; k < n_miss; ++k) {
+                    std::memcpy(ple_raw_buf_.data() + (size_t) miss_toks[k] * tok_raw_bytes,
+                                ple_miss_raw_.data() + (size_t) k * tok_raw_bytes, tok_raw_bytes);
+                }
+            }
+        } else {
+            drain_ple_prefetches();
+            const auto tkt = ple_reader_->issue(ple_row_ids_.data(), count, ple_raw_buf_.data());
+            std::string err;
+            if (!ple_reader_->collect(tkt, err)) throw std::runtime_error(err);
+        }
+
+        if (!direct_dst && ple_inflight_) {
+            ck(cudaEventSynchronize((cudaEvent_t) ev_ple_), "ple sync");
+            ple_inflight_ = false;
+        }
+        float* emb_dst = direct_dst ? direct_dst : h_ple_emb_;
+        dequant_ple_raw(emb_dst, n);
+        if (direct_dst) {
+            ple_inflight_ = false;
+            ple_wait_needed_ = false;
+            return;
+        }
+        const size_t bytes = (size_t) n * (size_t) ple_dim_ * sizeof(float);
+        if (n < kStageRows) {
+            copy2(h_ple_emb_, ple_emb_, n * ple_dim_, nullptr, nullptr, 0, st_);
+            ck(cudaEventRecord((cudaEvent_t) ev_ple_, cs(st_)), "ev_ple");
+            ple_inflight_ = true;
+            ple_wait_needed_ = false;
+        } else {
+            ck(cudaMemcpyAsync(ple_emb_, h_ple_emb_, bytes, cudaMemcpyHostToDevice, cs(st_)), "ple h2d");
+            ck(cudaEventRecord((cudaEvent_t) ev_ple_, cs(st_)), "ev_ple");
+            ple_inflight_ = true;
+            ple_wait_needed_ = false;
+        }
+        return;
+    }
+
+    if (ple_inflight_) {
+        ck(cudaEventSynchronize((cudaEvent_t) ev_ple_), "ple sync");
+        ple_inflight_ = false;
+    }
     float* emb_dst = direct_dst ? direct_dst : h_ple_emb_;
     auto dequant_tok = [&](int t) {
         const int64_t* idx = ple_idx_.data() + (size_t) t * (size_t) ple_n_heads_;
@@ -1088,6 +1463,9 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
 void Qwen4::ple(Block& B, int n) {
     if (!recording_) {
         if (ple_prepared_rows_ >= n) {
+            if (ple_ticket_pending_) {
+                finish_ple_direct();
+            }
             if (ple_wait_needed_) {
                 ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_ple_, 0), "wait ple");
                 ple_wait_needed_ = false;
@@ -1134,7 +1512,9 @@ void Qwen4::ple(Block& B, int n) {
 // ---- PLE Background Page Warmup & Mixed-Type Projection Helper ----
 
 void Qwen4::start_ple_warmer() {
-    if (!has_ple_ || !ple_table_ || ple_table_rows_ == 0 || ple_row_bytes_ == 0 || ple_warmer_.joinable()) return;
+    if (!has_ple_ || ple_reader_ || !ple_table_ || ple_table_rows_ == 0 || ple_row_bytes_ == 0 ||
+        ple_warmer_.joinable())
+        return;
     const size_t total = (size_t) ple_table_rows_ * ple_row_bytes_;
     size_t avail = 0;
 #if defined(_WIN32)
@@ -1150,23 +1530,42 @@ void Qwen4::start_ple_warmer() {
         std::fclose(f);
         avail = kb << 10;
     }
+#elif defined(__APPLE__)
+    vm_statistics64_data_t vs{};
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    const mach_port_t host = mach_host_self();
+    if (host_statistics64(host, HOST_VM_INFO64, (host_info64_t) &vs, &count) == KERN_SUCCESS) {
+        const uint64_t pg = (uint64_t) std::max<long>(getpagesize(), 4096);
+        const uint64_t pages =
+            (uint64_t) vs.free_count + (uint64_t) vs.inactive_count + (uint64_t) vs.speculative_count;
+        uint64_t bytes = pages * pg;
+        const uint64_t total_ram = query_host_total_ram_bytes();
+        if (total_ram > 0 && bytes > total_ram) bytes = total_ram;
+        avail = (size_t) bytes;
+    }
+    mach_port_deallocate(mach_task_self(), host);
 #endif
     // Only warm when the host comfortably holds the entire PLE table plus >= 4 GiB headroom.
-    if (avail <= total + (size_t(4) << 30)) return;
+    if (total > std::numeric_limits<size_t>::max() - (size_t(4) << 30) || avail <= total + (size_t(4) << 30)) return;
     ple_warm_stop_.store(false, std::memory_order_relaxed);
     const uint8_t* base = ple_table_;
     ple_warmer_ = std::thread([this, base, total] {
         constexpr size_t kChunk = size_t(4) << 20;
+#if defined(__APPLE__)
+        const size_t pg = (size_t) std::max<long>(getpagesize(), 4096);
+#else
+        constexpr size_t pg = 4096;
+#endif
         volatile uint8_t sink = 0;
         for (size_t off = 0; off < total; off += kChunk) {
             if (ple_warm_stop_.load(std::memory_order_relaxed)) break;
             const size_t len = std::min(kChunk, total - off);
-#if defined(__linux__)
-            const uintptr_t a = (uintptr_t) (base + off) & ~uintptr_t(4095);
+#if defined(__linux__) || defined(__APPLE__)
+            const uintptr_t a = (uintptr_t) (base + off) & ~(uintptr_t) (pg - 1);
             const uintptr_t b = (uintptr_t) (base + off + len);
             if (b > a) (void) madvise((void*) a, b - a, MADV_WILLNEED);
 #endif
-            for (size_t i = 0; i < len; i += 4096) sink ^= base[off + i];
+            for (size_t i = 0; i < len; i += pg) sink ^= base[off + i];
         }
         (void) sink;
     });
@@ -2465,6 +2864,8 @@ void Qwen4::on_keep(int64_t pos0, int n) {
 }
 
 void Qwen4::on_reset() {
+    drain_ple_pending();
+    drain_ple_prefetches();
     if (df2_) {
         df2_->reset();
         df2_pending_pos0_ = 0;
@@ -2495,6 +2896,7 @@ void Qwen4::guess_block(int32_t token) {
         df2_pending_n_ = 0;
     }
 
+    prefetch_ple_draft(token, 0);
     int32_t toks[DFlash2Drafter::kMaxDrafts] = {};
     float probs[DFlash2Drafter::kMaxDrafts] = {};
     std::string err;
@@ -2503,6 +2905,7 @@ void Qwen4::guess_block(int32_t token) {
     for (int i = 0; i < nd; ++i) {
         h_block_[i].token = toks[i];
         h_block_[i].prob = probs[i];
+        prefetch_ple_draft(toks[i], i + 1);
     }
     block_n_ = nd;
 }
@@ -2673,6 +3076,7 @@ void Qwen4::draft_rows(const int32_t* tokens, int first, int n) {
 }
 
 void Qwen4::draft_step(int32_t token, int i) {
+    prefetch_ple_draft(token, i);
     Layer& L = layers_[(size_t) n_layer_];
     Block& B = blocks_[(size_t) n_layer_];
     float* own = hn_ + hc_dim_;
