@@ -315,15 +315,22 @@ bool mulr2_type(int t) {
     }
 }
 // 256-K superblock-tiled lossless simdgroup_half8x8 -> simdgroup_float8x8 MMA gate (NSG=4, NT=2, 64 outputs/TG):
-// - Q4_K / Q5_K: rows=2..8 when total_no >= 2048 (beats scalar/short4 by ~2x on Apple9 M4!)
-// - Q6_K: rows=3..8 when total_no >= 2048 (rows=2 uses fast_r2 which hits 95-97 GB/s)
-// - Q8_0: rows=4..8 when total_no >= 2048 and ni % 256 == 0 (rows=2..3 use fast_r2/r3 which hit 89-97 GB/s)
+// - 2048 outputs -> 32 TGs saturates 10-core Apple9 (M4), but leaves 48/80 cores idle on Apple10 (M5 Ultra);
+//   Apple10 gates MMA256 at >= 8192 outputs (128+ TGs, measured +53% to +116% on M5 Ultra).
+// - Q4_K / Q5_K: rows=2..8; Q6_K: rows=3..8 (rows=2 uses fast_r2); Q8_0: rows=4..8 (rows=2..3 use fast_r2/r3).
 bool use_mma256(int type,int rows,uint32_t total_no,int ni) {
-    if(total_no<2048u || (ni%256)!=0 || rows>8) return false;
+    const uint32_t min_no = is_apple10() ? 8192u : 2048u;
+    if(total_no<min_no || (ni%256)!=0 || rows>8) return false;
     if(type==12 || type==13) return rows>=2;
     if(type==14) return rows>=3;
     if(type==8)  return rows>=4;
     return false;
+}
+bool use_fast_mulr2(int type,int rows,uint32_t total_no) {
+    if(!(type==13 || type==14 || type==12 || type==8) || rows>8) return false;
+    // On 80-core Apple10, tiny Q4_K/Q5_K matrices (< 2048 outputs) underfill with 8-out/TG fast_r2 vs 1-out/TG 1r4.
+    if(is_apple10() && (type==12 || type==13) && total_no<2048u) return false;
+    return true;
 }
 // native_mmvq() of 2 to 8 rows: uses 256-K lossless MMA for large matrices and specialized low-reg fast SIMD
 // kernels (_fast_r2/r3/r4/r8) for small matrices or rows=2..3 where SIMD already saturates DRAM bandwidth.
@@ -339,7 +346,7 @@ void mulr_run(int type,const QArgs& a,void* s,size_t w_bytes) {
                  {a.p,6,true,nullptr,modes,sizes,true});
         return;
     }
-    if((type==13 || type==14 || type==12 || type==8) && a.rows<=8 && gpu::metal::optimize()) {
+    if(gpu::metal::optimize() && use_fast_mulr2(type,a.rows,uint32_t(a.no))) {
         const char* rsuf = a.rows==2 ? "_fast_r2" : (a.rows==3 ? "_fast_r3" : (a.rows==4 ? "_fast_r4" : "_fast_r8"));
         const uint32_t nr_f = a.rows==2 ? 4u : 2u;
         const uint32_t nsg_f = 2u;
@@ -566,7 +573,7 @@ void native_mmvq_many_rows(int t,const NativeMmvqMany& m,int ni,int rows,void* s
         kernel = std::string("poly_mulr2_") + quant_name(t) + "_mma256";
         threads = 128u;
         gx = fast_grid_x(q,16u,4u);
-    } else if((t==13 || t==14 || t==12 || t==8) && rows<=8 && gpu::metal::optimize()) {
+    } else if(gpu::metal::optimize() && use_fast_mulr2(t,rows,total)) {
         const char* rsuf = rows==2 ? "_fast_r2" : (rows==3 ? "_fast_r3" : (rows==4 ? "_fast_r4" : "_fast_r8"));
         const uint32_t nr_f = rows==2 ? 4u : 2u;
         const uint32_t nsg_f = 2u;
