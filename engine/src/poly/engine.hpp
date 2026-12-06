@@ -529,6 +529,9 @@ public:
     /// Whether Metal's MTLSharedEvent doorbell (which adds deferred CPU expert sums directly into fo_)
     /// is valid for this architecture when --defer-rank >= 0.
     virtual bool metal_bell_defer_ok() const { return true; }
+    /// Whether this architecture's route_card() applies Options::cache_bias on the card (via slots_moved()),
+    /// allowing bell_on() and picks_like_alone() when --cache-bias > 0.
+    virtual bool card_cache_bias() const { return false; }
 
 protected:
     // ---- what an architecture supplies ----

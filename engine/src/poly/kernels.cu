@@ -1413,6 +1413,13 @@ __global__ void route_kernel(const float* __restrict__ logits, int n_expert, int
             pick[k] = e < n_expert ? p[k] + (bias ? bias[e] : 0.0f) : -INFINITY;
             p[k] = e < n_expert ? 1.0f / (1.0f + expf(-p[k])) : -INFINITY;
         }
+    } else if (gate == 4) {   // softmax_logit_add (--cache-bias): pick on scaled raw logits + bias; final weights
+                              // are softmax over only the chosen n_used unbiased scaled logits (Engine::route_cached())
+#pragma unroll
+        for (int k = 0; k < PER; ++k) {
+            const int e = lane + k * WARP;
+            pick[k] = e < n_expert ? p[k] + (bias ? bias[e] : 0.0f) : -INFINITY;
+        }
     } else {
 #pragma unroll
         for (int k = 0; k < PER; ++k) {
@@ -1420,7 +1427,7 @@ __global__ void route_kernel(const float* __restrict__ logits, int n_expert, int
             p[k] = gate == 1 ? 1.0f / (1.0f + expf(-x)) : sqrtf(x > 20.0f ? x : logf(1.0f + expf(x)));
         }
     }
-    if (gate != 3) {
+    if (gate != 3 && gate != 4) {
 #pragma unroll
         for (int k = 0; k < PER; ++k) {
             const int e = lane + k * WARP;
@@ -1448,6 +1455,14 @@ __global__ void route_kernel(const float* __restrict__ logits, int n_expert, int
         pw = __shfl_sync(0xffffffff, pw, at % WARP, WARP);
         sum += pw;
         if (lane == j) mine = pw, my_id = at;
+    }
+    if (gate == 4) {
+        float mx_c = lane < n_used ? mine : -INFINITY;
+#pragma unroll
+        for (int o = WARP / 2; o > 0; o >>= 1) mx_c = fmaxf(mx_c, __shfl_xor_sync(0xffffffff, mx_c, o, WARP));
+        const float wc = lane < n_used ? expf(mine - mx_c) : 0.0f;
+        mine = wc;
+        sum = warp_sum(wc);
     }
     if (lane >= n_used) return;
     float v = mine;

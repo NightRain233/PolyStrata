@@ -86,6 +86,8 @@ protected:
     void prefetch_layer(int il, int n) override;
     void output_rows(int first, int rows, float* h) override;
     void route(int il, const float* logits, int32_t token, int* ids, float* w, float* tmp) const override;
+    void slots_moved() override;
+    bool card_cache_bias() const override { return true; }
     bool route_card(int il, int n, int32_t* ids, float* w) override;
     bool moe_sum_later(int n) const override {
 #if defined(STRATA_GPU_METAL)
@@ -327,6 +329,7 @@ private:
     float *idx_qraw_ = nullptr, *idx_q_ = nullptr, *idx_kraw_ = nullptr;
     int32_t *qsa_sel_ids_ = nullptr, *qsa_sel_count_ = nullptr;
     float *score_ = nullptr, *awork_ = nullptr, *q8w_ = nullptr, *sg_ = nullptr;
+    float* cache_b_ = nullptr;   ///< --cache-bias: each layer's pick bias for the card (slots_moved())
     size_t score_floats_ = 0, work_halves_ = 0;
     bool fattn_ = false, fdec_ = false;
     int64_t fdec_from_ = 0;

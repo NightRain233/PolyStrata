@@ -7633,7 +7633,7 @@ bool Engine::bell_on(int n) const {
            (opt_.defer_rank < 0 || metal_bell_defer_ok()) &&
            d_metal_bell_ != nullptr && d_slots_ != nullptr &&
            !all_cached() && !rows_of_ && !in_step_ && !split_ && !block_pass_ && !opt_.dump &&
-           opt_.cache_bias <= 0.f &&
+           (opt_.cache_bias <= 0.f || card_cache_bias()) &&
            n >= 1 && n <= kMetalBellMaxRows && n < kStageRows &&
            n * n_used_ <= kMetalBellMaxJobs && n * n_used_ <= card_rows() && n * n_used_ <= buf_rows_;
 #else
@@ -7642,10 +7642,11 @@ bool Engine::bell_on(int n) const {
 #endif
 }
 
-// card_moe(1)'s test without its side effects: the doorbell, the card's slot table, no --expert-gpu.  Not with
-// --cache-bias, whose host route() biases the picks.
+// card_moe(1)'s test without its side effects: the doorbell, the card's slot table, no --expert-gpu.  With
+// --cache-bias, only architectures whose route_card() applies the cache bias (card_cache_bias()).
 bool Engine::picks_like_alone() const {
-    bool on = h_wts_ && bell_on(1) && d_slots_ && n_used_ <= card_rows() && !opt_.dump && opt_.cache_bias <= 0.f;
+    bool on = h_wts_ && bell_on(1) && d_slots_ && n_used_ <= card_rows() && !opt_.dump &&
+              (opt_.cache_bias <= 0.f || card_cache_bias());
 #if !defined(STRATA_GPU_METAL)
     on = on && !ecard_;
 #endif
@@ -10159,6 +10160,7 @@ void Engine::run(const int32_t* tokens, int n) {
     }
 #endif
     const bool card = n < kStageRows && card_moe(n);
+    if (!card && like_alone && opt_.cache_bias > 0.f) (void) card_moe(1);
     int prev_il = -1, prev_pass = 0;
     const auto on_card = [&](int il, int m, size_t rec) {
         Layer& L = layers_[(size_t) il];
@@ -10637,6 +10639,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     const bool card = R < kStageRows && card_moe(R);
     // a token alone is routed on the card (the doorbell, bell_on()), so the rows the host takes are too (below)
     const bool like_alone = R > 1 && !guesses && picks_like_alone();
+    if (!card && like_alone && opt_.cache_bias > 0.f) (void) card_moe(1);
     // an architecture that takes the rows in one head: their sequences and positions while it does
     std::vector<Row> rows;
     if (batch_heads())

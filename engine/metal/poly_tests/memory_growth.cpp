@@ -1,6 +1,7 @@
 #include "engine.hpp"
 #include "gguf_types.hpp"
 #include "inkling2.hpp"
+#include "qwen35.hpp"
 #include "qwen4.hpp"
 #include "runtime.hpp"
 #include "strata/gpu/metal.hpp"
@@ -33,6 +34,7 @@ public:
     bool fail_rebind = false;
     bool mock_cache = false;
     bool bell_defer_ok = true;
+    bool supports_card_cache_bias = false;
     unsigned resizes = 0;
     size_t resized_to = 0;
     void *key = nullptr, *value = nullptr, *ring = nullptr;
@@ -82,6 +84,7 @@ public:
         metal_bell_ready_ = true;
         d_metal_bell_ = static_cast<strata::poly::MetalBellSlot*>(dmalloc(sizeof(strata::poly::MetalBellSlot), "test bell"));
         d_slots_ = static_cast<void**>(dmalloc(2 * sizeof(void*), "test slots"));
+        h_wts_ = static_cast<float*>(hmalloc(32 * sizeof(float), "test h_wts"));
     }
     void set_bell_cache(int n_moe, int n_expert, int cached) {
         n_moe_ = n_moe;
@@ -90,8 +93,11 @@ public:
     }
     int test_bell_chunk() const { return metal_bell_chunk_size(); }
     void set_defer_rank(int r) { opt_.defer_rank = r; }
+    void set_cache_bias(float b) { opt_.cache_bias = b; }
     bool test_bell_on(int n) const { return bell_on(n); }
+    bool test_picks_like_alone() const { return picks_like_alone(); }
     bool metal_bell_defer_ok() const override { return bell_defer_ok; }
+    bool card_cache_bias() const override { return supports_card_cache_bias; }
     void small_cache_fill_fixture(int n_exp, size_t mat_bytes) {
         const auto path = std::filesystem::temp_directory_path() /
                           ("poly-metal-small-cache-" + std::to_string(getpid()) + ".gguf");
@@ -434,6 +440,31 @@ public:
         return false;
     }
     size_t graph_count() const { return graphs_.size(); }
+    void set_cache_bias(float cb) {
+        opt_.cache_bias = cb;
+        if (cb > 0.f) bias_rl_.assign(kExperts, 0.f);
+        else bias_rl_.clear();
+    }
+    const float* cache_bias_ptr() const { return cache_b_; }
+    bool test_bell_on(int n) const { return bell_on(n); }
+    void swap_cached_to_high_pair() {
+        size_t arena_off = 0;
+        for (int il = 0; il < kLayers; ++il) {
+            Layer& L = layers_[il];
+            if (!L.moe) continue;
+            L.slot[0] = nullptr;
+            L.slot[1] = nullptr;
+            for (int e = 2; e < 4; ++e) {
+                uint8_t* dst = exp_ + arena_off;
+                arena_off += kSlotBytes;
+                uint8_t* hv = static_cast<uint8_t*>(g::host_view(dst));
+                std::memcpy(hv, L.exp_gate + size_t(e) * kMatBytes, kMatBytes);
+                std::memcpy(hv + kMatBytes, L.exp_up + size_t(e) * kMatBytes, kMatBytes);
+                std::memcpy(hv + 2 * kMatBytes, L.exp_down + size_t(e) * kMatBytes, kMatBytes);
+                L.slot[e] = dst;
+            }
+        }
+    }
 
 protected:
     void on_end_capture() override {
@@ -445,6 +476,22 @@ protected:
     int whole_first_layers() const override { return first_layers_; }
     bool bells() const override { return true; }
     bool metal_bell_defer_ok() const override { return true; }
+    bool card_cache_bias() const override { return true; }
+    void slots_moved() override {
+        if (!(opt_.cache_bias > 0.f)) return;
+        const size_t ne = size_t(n_expert_);
+        std::vector<float> b(layers_.size() * ne, 0.f);
+        for (size_t il = 0; il < layers_.size(); ++il) {
+            const Layer& L = layers_[il];
+            if (!L.moe) continue;
+            const size_t nslot = std::min(ne, L.slot.size());
+            for (size_t e = 0; e < nslot; ++e)
+                if (L.slot[e]) b[il * ne + e] = opt_.cache_bias;
+        }
+        if (!cache_b_) cache_b_ = static_cast<float*>(dmalloc(b.size() * sizeof(float), "bell cache_b"));
+        h2d(cache_b_, b.data(), b.size() * sizeof(float));
+        ck(g::stream_synchronize(static_cast<g::Stream>(st_)));
+    }
     void alloc_caches() override {}
     void load_geometry() override {}
     void load_layer(int) override {}
@@ -470,7 +517,12 @@ protected:
             strata::poly::copy2(rl_, h_rl_, n * kExperts, xn_, h_x_, n * kEmbd, st_);
         }
     }
-    bool route_card(int, int n, int32_t* ids, float* w) override {
+    bool route_card(int il, int n, int32_t* ids, float* w) override {
+        if (opt_.cache_bias > 0.f && cache_b_ && !all_cached() && n < strata::poly::kStageRows) {
+            strata::poly::route_rows(rl_, kExperts, kUsed, n, strata::poly::kGateSoftmaxLogitAdd, 1.0f,
+                                     cache_b_ + size_t(il) * kExperts, nullptr, true, 0.0f, ids, w, st_);
+            return true;
+        }
         strata::poly::route_rows(rl_, kExperts, kUsed, n, /*gate=*/0, 1.0f, nullptr, nullptr, true, 1.0f, ids, w, st_);
         return true;
     }
@@ -496,6 +548,7 @@ protected:
 
 private:
     bool fail_after_first_chunk_ = false;
+    float* cache_b_ = nullptr;
     std::vector<float> tok_table_;
     std::vector<uint8_t> host_exp_;
     std::vector<float*> dense_bias_;
@@ -1032,6 +1085,97 @@ int main() {
             const auto nobell_def = eng.run_and_read(/*tok=*/3, /*defer_rank=*/1);
             require(vec_close(nobell_def, ref_def, 1e-5f),
                     "STRATA_METAL_BELL=0 deferred host fallback diverged from deferred doorbell");
+
+            // Track R4-1: GPU-side --cache-bias gating on bell_on() & picks_like_alone() and end-to-end
+            // Metal Doorbell parity + in-place slots_moved() update on dynamic expert swap.
+            unsetenv("STRATA_METAL_BELL");
+            unsetenv("STRATA_METAL_BELL_CHUNK");
+            require(eng.cache_bias_ptr() == nullptr,
+                    "cache_bias == 0.0f unexpectedly allocated cache_b_");
+
+            {
+                strata::poly::Qwen4 q4;
+                strata::poly::Qwen35 q35;
+                strata::poly::Inkling2 ink;
+                require(static_cast<const strata::poly::Engine&>(q4).card_cache_bias(),
+                        "Qwen4 must report card_cache_bias() == true");
+                require(static_cast<const strata::poly::Engine&>(q35).card_cache_bias(),
+                        "Qwen35 must report card_cache_bias() == true");
+                require(static_cast<const strata::poly::Engine&>(ink).card_cache_bias(),
+                        "Inkling2 must report card_cache_bias() == true");
+
+                MemoryEngine e;
+                e.bell_fixture();
+                require(!static_cast<const strata::poly::Engine&>(e).card_cache_bias(),
+                        "base Engine / non-supporting mock must report card_cache_bias() == false");
+                e.set_cache_bias(0.0f);
+                require(e.test_bell_on(1) && e.test_bell_on(8) && e.test_picks_like_alone(),
+                        "bell_on() / picks_like_alone() must stay true when cache_bias == 0");
+
+                e.set_cache_bias(0.5f);
+                require(!e.test_bell_on(1) && !e.test_bell_on(8) && !e.test_picks_like_alone(),
+                        "bell_on() / picks_like_alone() must stay false with cache_bias > 0 when card_cache_bias() is false");
+
+                e.supports_card_cache_bias = true;
+                require(e.test_bell_on(1) && e.test_bell_on(8) && e.test_picks_like_alone(),
+                        "bell_on() / picks_like_alone() must be true with cache_bias = 0.5f when card_cache_bias() is true");
+            }
+
+            // End-to-end BellChunkEngine with cache_bias = 2.5f:
+            // - flips cold rank-1 expert to cached -> 20 GPU hits / 0 CPU misses (vs 10/10 unbiased)
+            // - matches STRATA_METAL_BELL=0 synchronous CPU route_cached()
+            // - dynamic expert swap updates cache_b_ IN PLACE (same GPU pointer) and replays cleanly!
+            eng.invalidate();
+            eng.set_cache_bias(2.5f);
+            require(eng.test_bell_on(1), "BellChunkEngine with card_cache_bias()==true must allow bell_on(1) at cache_bias=2.5f");
+
+            setenv("STRATA_METAL_BELL", "0", 1);
+            eng.reset_stats();
+            const auto cb_cpu_ref_1 = eng.run_and_read(/*tok=*/3, /*defer_rank=*/-1);
+            require(eng.stats().gpu_experts == 20 && eng.stats().cpu_experts == 0,
+                    "CPU route_cached() with cache_bias=2.5f did not shift picks to cached experts");
+            require(!vec_close(cb_cpu_ref_1, ref_nodef, 1e-6f),
+                    "cache_bias=2.5f did not alter routing relative to unbiased baseline");
+
+            unsetenv("STRATA_METAL_BELL");
+            setenv("STRATA_METAL_BELL_CHUNK", "4", 1);
+            (void) eng.run_and_read(/*tok=*/3, /*defer_rank=*/-1); // rediscover L.card = 1 & allocate cache_b_
+            const float* cb_ptr_before = eng.cache_bias_ptr();
+            require(cb_ptr_before != nullptr, "slots_moved() did not allocate cache_b_ for cache_bias > 0");
+            eng.reset_stats();
+            const auto cb_bell_rec = eng.run_and_read(/*tok=*/3, /*defer_rank=*/-1);
+            require(eng.took_record(), "cache_bias doorbell did not record chunked pass");
+            require(vec_close(cb_bell_rec, cb_cpu_ref_1, 1e-6f),
+                    "cache_bias Metal Doorbell diverged from CPU route_cached()");
+            require(eng.stats().gpu_experts == 20 && eng.stats().cpu_experts == 0,
+                    "cache_bias=2.5f did not shift cold rank-1 picks onto cached GPU experts");
+
+            // Replay recorded chunked pass with cache_bias active.
+            const auto cb_bell_rep = eng.run_and_read(/*tok=*/3, /*defer_rank=*/-1);
+            require(!eng.took_record() && vec_exact(cb_bell_rep, cb_bell_rec),
+                    "cache_bias Metal Doorbell replay mismatch");
+
+            // Dynamic expert swap: move cached experts from {0,1} to {2,3}.
+            // slots_moved() must update cache_b_ in place (same GPU address) so recorded graphs stay valid!
+            eng.swap_cached_to_high_pair();
+            setenv("STRATA_METAL_BELL", "0", 1);
+            eng.reset_stats();
+            const auto cb_cpu_ref_swap = eng.run_and_read(/*tok=*/3, /*defer_rank=*/-1);
+            require(eng.stats().gpu_experts == 10 && eng.stats().cpu_experts == 10,
+                    "post-swap CPU route_cached() expert hit/miss accounting mismatch");
+            require(!vec_close(cb_cpu_ref_swap, cb_cpu_ref_1, 1e-6f),
+                    "dynamic expert swap did not change cache-biased routing output");
+
+            unsetenv("STRATA_METAL_BELL");
+            eng.reset_stats();
+            const auto cb_bell_swap = eng.run_and_read(/*tok=*/3, /*defer_rank=*/-1);
+            require(!eng.took_record(), "dynamic expert swap unexpectedly invalidated recorded graphs");
+            require(eng.cache_bias_ptr() == cb_ptr_before,
+                    "slots_moved() reallocated cache_b_ instead of updating in place");
+            require(vec_close(cb_bell_swap, cb_cpu_ref_swap, 1e-6f),
+                    "post-swap cache_bias Metal Doorbell replay diverged from CPU route_cached()");
+            require(eng.stats().gpu_experts == 10 && eng.stats().cpu_experts == 10,
+                    "post-swap cache_bias=2.5f expert hit/miss accounting mismatch");
         }
         std::puts("Metal KV growth, rollback, graphs, sequences and memory reserve: OK");
     } catch (const std::exception& e) { std::fprintf(stderr, "%s\n", e.what()); return 1; }

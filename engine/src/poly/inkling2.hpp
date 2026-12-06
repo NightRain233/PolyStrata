@@ -100,6 +100,7 @@ protected:
     void route_cached(const Layer& L, int il, const float* logits, int32_t token, int* ids, float* w,
                       float* tmp) override;
     void slots_moved() override;
+    bool card_cache_bias() const override { return true; }
     bool route_card(int il, int n, int32_t* ids, float* w) override;
     void moe_shared(const Layer& L, int il, int n) override;
 
