@@ -556,6 +556,341 @@ private:
     std::vector<std::vector<float>> route_logits_host_;
 };
 
+// Minimal real-Engine fixture for Track R4-2: 1-slot Metal Doorbell in draft_step() for il = n_layer_
+// with partial VRAM cache (8/16 experts cached, n_used = 8), exercising 0 misses, partial misses, all 8 misses,
+// chained i = 0/1/2 draft steps, il = n_layer_ stats/use/recent bounds, metal_bell_ring_layer failure fallback,
+// and exception-safety bell_unwind() before bell_serve().
+class DraftBellEngine final : public strata::poly::Engine {
+public:
+    static constexpr int kEmbd = 64, kFf = 64, kExperts = 16, kUsed = 8, kTrunkLayers = 2, kDraftLayer = 2, kVocab = 16;
+    static constexpr size_t kQ8RowBytes = (kEmbd / 32) * 34;
+    static constexpr size_t kMatBytes = size_t(kFf) * kQ8RowBytes;
+    static constexpr size_t kSlotBytes = ((3 * kMatBytes + 256 + 7) / 8) * 8;
+
+    bool fail_route_card = false;
+    bool throw_after_moe_card = false;
+    bool last_used_bell = false;
+
+    ~DraftBellEngine() override { n_swap_ = 0; }
+
+    DraftBellEngine() {
+        opt_.metal_optimize = true;
+        opt_.metal_balanced = true;
+        opt_.gpu_experts = true;
+        opt_.graphs = false;
+        opt_.max_context = 64;
+        opt_.window = 4;
+        opt_.draft = true;
+        opt_.draft_vocab = kVocab;
+        opt_.expert_swaps = 0;
+        opt_.cache_bias = 0.f;
+        opt_.dump = false;
+        freeze_experts_ = true;
+
+        n_embd_ = kEmbd;
+        n_ff_exp_ = kFf;
+        n_expert_ = kExperts;
+        n_used_ = kUsed;
+        n_vocab_ = kVocab;
+        n_layer_ = kTrunkLayers;
+        lo_ = 0;
+        hi_ = kTrunkLayers;
+        rows_ = 4;
+        buf_rows_ = 32;
+        n_moe_ = kTrunkLayers + 1;
+        draft_ = true;
+        block_layer_ = true;
+        kv_rows_ = 64;
+
+        workers_ = std::make_shared<strata::poly::Workers>(2);
+        aside_ = std::make_unique<strata::poly::Aside>();
+        route_tmp_.resize(size_t(2 * kExperts));
+        g::Stream stream; ck(g::stream_create(&stream)); st_ = stream;
+        g::Event ev; ck(g::event_create(&ev, g::kEventDisableTiming)); ev_ = ev;
+        ev_row_[0] = ev;
+
+        tok_type_ = 0; // kTypeF32
+        tok_row_ = size_t(kEmbd) * sizeof(float);
+        tok_table_.resize(size_t(kVocab) * kEmbd);
+        for (size_t i = 0; i < tok_table_.size(); ++i)
+            tok_table_[i] = 0.08f * std::sin(float(i) * 0.41f + 0.17f);
+        tok_embd_ = reinterpret_cast<const uint8_t*>(tok_table_.data());
+
+        // State + hn_ (row 0 = model output, row 1 = draft own output).
+        rec_n_ = 0;
+        state_n_ = kEmbd;
+        state_ = static_cast<float*>(dmalloc(size_t(1 + rows_) * kEmbd * sizeof(float), "draft state"));
+        hn_ = state_;
+        float* h_hn = static_cast<float*>(g::host_view(hn_));
+        for (int i = 0; i < kEmbd; ++i) h_hn[i] = 0.04f * std::cos(float(i) * 0.23f + 0.3f);
+        h_guess_ = static_cast<strata::poly::Likeliest*>(hmalloc(sizeof(strata::poly::Likeliest), "draft guess"));
+
+        cur_ = static_cast<float*>(dmalloc(size_t(rows_) * kEmbd * sizeof(float), "draft cur"));
+        r_ = static_cast<float*>(dmalloc(size_t(rows_) * kEmbd * sizeof(float), "draft r"));
+        xn_ = static_cast<float*>(dmalloc(size_t(rows_) * kEmbd * sizeof(float), "draft xn"));
+        fo_ = static_cast<float*>(dmalloc(size_t(rows_) * kEmbd * sizeof(float), "draft fo"));
+        g_ = static_cast<float*>(dmalloc(size_t(rows_) * kUsed * 2 * kFf * sizeof(float), "draft g"));
+        h_ = static_cast<float*>(dmalloc(size_t(rows_) * kUsed * kFf * sizeof(float), "draft h"));
+        d_ = static_cast<float*>(dmalloc(size_t(rows_) * kUsed * kEmbd * sizeof(float), "draft d"));
+        rl_ = static_cast<float*>(dmalloc(size_t(rows_) * kExperts * sizeof(float), "draft rl"));
+        logits_ = static_cast<float*>(dmalloc(size_t(kVocab) * sizeof(float), "draft logits"));
+        xq_ = dmalloc(size_t(rows_) * strata::kernels::native_q8_1_bytes(kEmbd), "draft xq");
+        q8_ = dmalloc(size_t(rows_) * kUsed * strata::kernels::native_q8_1_bytes(kFf), "draft q8");
+        d_ids_ = static_cast<int32_t*>(dmalloc(size_t(rows_) * kUsed * sizeof(int32_t), "draft ids"));
+        d_wts_ = static_cast<float*>(dmalloc(size_t(rows_) * kUsed * sizeof(float), "draft wts"));
+        d_slots_ = static_cast<void**>(dmalloc(size_t(kTrunkLayers + 1) * kExperts * sizeof(void*), "draft slots"));
+        h_r_ = static_cast<float*>(hmalloc(size_t(rows_) * kEmbd * sizeof(float), "draft h_r"));
+        h_rl_ = static_cast<float*>(hmalloc(size_t(rows_) * kExperts * sizeof(float), "draft h_rl"));
+        h_x_ = static_cast<float*>(hmalloc(size_t(rows_) * kEmbd * sizeof(float), "draft h_x"));
+        h_cpu_ = static_cast<float*>(hmalloc(size_t(rows_) * kEmbd * sizeof(float), "draft h_cpu"));
+
+        // Shared-expert contribution vector (non-zero so we verify shared + GPU + CPU accumulation into fo_).
+        shared_vec_ = static_cast<float*>(dmalloc(kEmbd * sizeof(float), "draft shared"));
+        float* h_sh = static_cast<float*>(g::host_view(shared_vec_));
+        for (int i = 0; i < kEmbd; ++i) h_sh[i] = 0.03f * std::sin(float(i) * 0.19f - 0.5f);
+
+        // Output head matrix [kEmbd, kVocab] F32.
+        float* head_w = static_cast<float*>(dmalloc(size_t(kVocab) * kEmbd * sizeof(float), "draft head"));
+        float* h_head = static_cast<float*>(g::host_view(head_w));
+        for (int v = 0; v < kVocab; ++v)
+            for (int c = 0; c < kEmbd; ++c)
+                h_head[size_t(v) * kEmbd + c] = 0.15f * std::cos(float(v * 11 + c * 3) * 0.17f);
+        output_ = {head_w, 0u, kEmbd, kVocab, 1.0f};
+
+        // Metal doorbell buffers (>= 1 slot).
+        metal_bell_slots_ = kTrunkLayers;
+        d_metal_bell_ = static_cast<strata::poly::MetalBellSlot*>(
+            dmalloc(size_t(metal_bell_slots_) * sizeof(strata::poly::MetalBellSlot), "draft bell meta"));
+        h_metal_bell_ = static_cast<strata::poly::MetalBellSlot*>(g::host_view(d_metal_bell_));
+        std::memset(h_metal_bell_, 0, size_t(metal_bell_slots_) * sizeof(strata::poly::MetalBellSlot));
+        d_bell_ids_ = static_cast<int32_t*>(dmalloc(size_t(strata::poly::kMetalBellMaxJobs) * sizeof(int32_t), "draft bell ids"));
+        const size_t bell_row_bytes = size_t(strata::poly::kMetalBellMaxRows) * kEmbd * sizeof(float);
+        for (int p = 0; p < 2; ++p) {
+            d_bell_x_[p] = static_cast<float*>(dmalloc(bell_row_bytes, "draft bell x"));
+            h_bell_x_[p] = static_cast<float*>(g::host_view(d_bell_x_[p]));
+            d_bell_cpu_def_[p] = static_cast<float*>(dmalloc(bell_row_bytes, "draft bell def"));
+            h_bell_cpu_def_[p] = static_cast<float*>(g::host_view(d_bell_cpu_def_[p]));
+        }
+        d_bell_cpu_ = static_cast<float*>(dmalloc(bell_row_bytes, "draft bell cpu"));
+        h_bell_cpu_ = static_cast<float*>(g::host_view(d_bell_cpu_));
+        metal_bell_ready_ = true;
+
+        auto fill_q8_matrix = [](uint8_t* dst, int seed) {
+            const uint16_t fp16_small = 0x2400; // 2^-6 = 0.015625
+            for (int row = 0; row < kFf; ++row) {
+                for (int blk = 0; blk < kEmbd / 32; ++blk) {
+                    uint8_t* b = dst + (size_t(row) * (kEmbd / 32) + size_t(blk)) * 34;
+                    std::memcpy(b, &fp16_small, 2);
+                    for (int q = 0; q < 32; ++q) {
+                        const int v = ((seed * 19 + row * 7 + blk * 11 + q * 5) % 15) - 7;
+                        b[2 + q] = static_cast<uint8_t>(static_cast<int8_t>(v));
+                    }
+                }
+            }
+        };
+
+        const size_t n_layers_total = size_t(kTrunkLayers + 1);
+        host_exp_.assign(n_layers_total * kExperts * 3 * kMatBytes, 0);
+        const size_t total_cached = n_layers_total * 8; // 8/16 experts cached per layer (50%)
+        exp_ = static_cast<uint8_t*>(dmalloc(total_cached * kSlotBytes + 256, "draft exp arena"));
+        std::memset(g::host_view(exp_), 0, total_cached * kSlotBytes + 256);
+
+        layers_.resize(n_layers_total);
+        clamp_exp_.assign(n_layers_total, INFINITY);
+        clamp_shexp_.assign(n_layers_total, INFINITY);
+        use_.assign(n_layers_total * kExperts, 0);
+        recent_.assign(n_layers_total * kExperts, 0.f);
+        n_swap_ = 1; // verify recent_ bounds & updates alongside use_
+
+        size_t arena_off = 0;
+        for (int il = 0; il < (int) n_layers_total; ++il) {
+            Layer& L = layers_[(size_t) il];
+            L.fixed = true;
+            L.moe = true;
+            L.gu_type = L.u_type = L.d_type = kTestQ8_0;
+            L.gu_bytes = L.u_bytes = L.d_bytes = kMatBytes;
+            L.gu_stride = L.u_stride = kMatBytes;
+            L.slot_bytes = kSlotBytes;
+            L.slot.assign(kExperts, nullptr);
+
+            uint8_t* layer_base = host_exp_.data() + size_t(il) * kExperts * 3 * kMatBytes;
+            L.exp_gate = layer_base;
+            L.exp_up = layer_base + size_t(kExperts) * kMatBytes;
+            L.exp_down = layer_base + size_t(2 * kExperts) * kMatBytes;
+
+            for (int e = 0; e < kExperts; ++e) {
+                fill_q8_matrix(const_cast<uint8_t*>(L.exp_gate) + size_t(e) * kMatBytes, il * 53 + e * 3 + 1);
+                fill_q8_matrix(const_cast<uint8_t*>(L.exp_up) + size_t(e) * kMatBytes, il * 53 + e * 3 + 2);
+                fill_q8_matrix(const_cast<uint8_t*>(L.exp_down) + size_t(e) * kMatBytes, il * 53 + e * 3 + 3);
+            }
+            for (int e = 0; e < 8; ++e) {
+                uint8_t* dst = exp_ + arena_off;
+                arena_off += kSlotBytes;
+                uint8_t* hv = static_cast<uint8_t*>(g::host_view(dst));
+                std::memcpy(hv, L.exp_gate + size_t(e) * kMatBytes, kMatBytes);
+                std::memcpy(hv + kMatBytes, L.exp_up + size_t(e) * kMatBytes, kMatBytes);
+                std::memcpy(hv + 2 * kMatBytes, L.exp_down + size_t(e) * kMatBytes, kMatBytes);
+                L.slot[(size_t) e] = dst;
+                ++cached_;
+            }
+        }
+        draft_rl_ = static_cast<float*>(dmalloc(kExperts * sizeof(float), "draft rl src"));
+        seqs_.resize(1);
+    }
+
+    // Configure draft router logits to select `n_cold` cold experts (8..8+n_cold-1) and `8 - n_cold` cached (0..).
+    void set_draft_misses(int n_cold) {
+        float* dst = static_cast<float*>(g::host_view(draft_rl_));
+        for (int e = 0; e < kExperts; ++e) dst[e] = -4.0f - 0.05f * float(e);
+        const int n_cached = kUsed - n_cold;
+        for (int i = 0; i < n_cached; ++i) dst[i] = 5.0f - 0.1f * float(i);
+        for (int i = 0; i < n_cold; ++i) dst[8 + i] = 4.5f - 0.1f * float(i);
+    }
+    void reset_counters() {
+        stats_ = {};
+        std::fill(use_.begin(), use_.end(), 0);
+        std::fill(recent_.begin(), recent_.end(), 0.f);
+    }
+    void shrink_use_and_recent_to_trunk() {
+        use_.assign(size_t(kTrunkLayers) * kExperts, 0);
+        recent_.assign(size_t(kTrunkLayers) * kExperts, 0.f);
+    }
+    void restore_use_and_recent_full() {
+        use_.assign(size_t(kTrunkLayers + 1) * kExperts, 0);
+        recent_.assign(size_t(kTrunkLayers + 1) * kExperts, 0.f);
+    }
+    void reset_draft_card() { layers_[kDraftLayer].card = -1; }
+    int8_t draft_card_state() const { return layers_[kDraftLayer].card; }
+    int64_t use_at(int il, int e) const { return use_[size_t(il) * kExperts + size_t(e)]; }
+    float recent_at(int il, int e) const { return recent_[size_t(il) * kExperts + size_t(e)]; }
+    bool all_trunk_use_zero() const {
+        for (size_t i = 0; i < size_t(kTrunkLayers) * kExperts; ++i)
+            if (use_[i] != 0 || recent_[i] != 0.f) return false;
+        return true;
+    }
+    bool bell_state_clean() const {
+        return !draft_bell_pending_ && !bell_ && !bell_defer_ &&
+               metal_bell_slot_ == -1 && metal_bell_prev_slot_ == -1 && metal_bell_active_slots_ == 0;
+    }
+    int64_t ahead_pos() const { return ahead_pos_; }
+    int32_t ahead_tok() const { return ahead_tok_; }
+    std::vector<float> read_logits() const {
+        std::vector<float> out(kVocab);
+        ck(g::memcpy_sync(out.data(), logits_, out.size() * sizeof(float), g::kDeviceToHost));
+        return out;
+    }
+
+protected:
+    bool bells() const override { return true; }
+    bool metal_bell_defer_ok() const override { return true; }
+    void alloc_caches() override {}
+    void load_geometry() override {}
+    void load_layer(int) override {}
+    size_t recurrent_floats() const override { return 0; }
+    size_t card_row_bytes() const override { return 0; }
+    void save_card_rows(int64_t, int64_t, uint8_t*) override {}
+    void load_card_rows(const uint8_t*, int64_t, int64_t, int64_t, int64_t) override {}
+    void assign_scratch() override {}
+    int widest() const override { return kEmbd; }
+    int streams() const override { return 1; }
+    void layer_head(Layer&, int, int) override {}
+    void layer_tail(Layer&, int, int) override {}
+    void output_rows(int, int, float*) override {}
+    void save_layer(int, int64_t, uint8_t*) override {}
+
+    bool route_card(int, int n, int32_t* ids, float* w) override {
+        if (fail_route_card) return false;
+        strata::poly::route_rows(rl_, kExperts, kUsed, n, /*gate=*/0, 1.0f, nullptr, nullptr, true, 1.0f, ids, w, st_);
+        return true;
+    }
+    void route(int, const float* logits, int32_t, int* ids, float* w, float*) const override {
+        float mx = logits[0];
+        for (int e = 1; e < kExperts; ++e) mx = std::max(mx, logits[e]);
+        float p[kExperts];
+        float sum = 0.f;
+        for (int e = 0; e < kExperts; ++e) { p[e] = std::exp(logits[e] - mx); sum += p[e]; }
+        for (int e = 0; e < kExperts; ++e) p[e] /= sum;
+        int ord[kExperts];
+        for (int e = 0; e < kExperts; ++e) ord[e] = e;
+        std::sort(ord, ord + kExperts, [&](int a, int b) { return p[a] != p[b] ? p[a] > p[b] : a < b; });
+        float wsum = 0.f;
+        for (int k = 0; k < kUsed; ++k) { ids[k] = ord[k]; w[k] = p[ord[k]]; wsum += w[k]; }
+        for (int k = 0; k < kUsed; ++k) w[k] /= wsum;
+    }
+    void moe_shared(const Layer&, int, int) override {
+        strata::poly::copy2(shared_vec_, fo_, kEmbd, nullptr, nullptr, 0, st_);
+    }
+
+    // Mirrors Qwen4::draft_step() 1-slot Metal Doorbell ordering & fallback protocol directly on Engine::draft().
+    void draft_step(int32_t token, int i) override {
+        last_used_bell = false;
+        Layer& L = layers_[(size_t) n_layer_];
+        float* own = hn_ + kEmbd;
+        float* direct_cur = static_cast<float*>(g::host_view(cur_));
+        input(token, pos_ + i, direct_cur);
+        // Combine token embedding + previous residual (hn_ for i==0, own for i>0) into r_ and xn_.
+        strata::poly::copy2(cur_, r_, kEmbd, nullptr, nullptr, 0, st_);
+        strata::poly::axpy(i == 0 ? hn_ : own, 0.5f, r_, kEmbd, true, st_);
+        strata::poly::copy2(r_, xn_, kEmbd, draft_rl_, rl_, kExperts, st_);
+        strata::kernels::native_quantize_q8_1(xn_, xq_, kEmbd, 1, st_);
+        strata::poly::copy2(rl_, h_rl_, kExperts, xn_, h_x_, kEmbd, st_);
+
+        const bool draft_bell = !all_cached() && bell_on(1) && card_moe(1) && L.card != 0 &&
+                                metal_bell_slots_ >= 1 &&
+                                strata::kernels::native_mmvq_ids_supported((int) L.gu_type) &&
+                                strata::kernels::native_mmvq_ids_supported((int) L.u_type) &&
+                                strata::kernels::native_mmvq_ids_supported((int) L.d_type);
+        const bool draft_card = (all_cached() && card_moe(1) && L.card != 0 &&
+                                 strata::kernels::native_mmvq_ids_supported((int) L.gu_type) &&
+                                 strata::kernels::native_mmvq_ids_supported((int) L.u_type) &&
+                                 strata::kernels::native_mmvq_ids_supported((int) L.d_type)) || draft_bell;
+        if (draft_bell) {
+            bell_ = true;
+            bell_defer_ = false;
+            metal_bell_base_ = g::metal::bell_begin_pass(static_cast<g::Stream>(st_), 1);
+            metal_bell_active_slots_ = 1;
+            if (metal_bell_ring_layer(L, n_layer_, 1, 0, /*defer_cur=*/false)) {
+                metal_bell_slot_ = 0;
+                metal_bell_prev_slot_ = -1;
+                draft_bell_pending_ = true;
+                bell_counts_ |= true;
+                last_used_bell = true;
+                moe_shared(L, n_layer_, 1);
+                tok_ = nullptr;
+                moe_card(L, n_layer_, 1);
+                metal_bell_slot_ = -1;
+                metal_bell_prev_slot_ = -1;
+                if (throw_after_moe_card) throw std::runtime_error("injected draft_step failure before bell_serve");
+            } else {
+                metal_bell_active_slots_ = 0;
+                bell_ = false;
+                draft_bell_pending_ = false;
+                ck(g::event_record(static_cast<g::Event>(ev_), static_cast<g::Stream>(st_)));
+                moe_shared(L, n_layer_, 1);
+                tok_ = nullptr;
+                if (moe(L, n_layer_, 1)) moe_add(1);
+            }
+        } else {
+            if (!draft_card) ck(g::event_record(static_cast<g::Event>(ev_), static_cast<g::Stream>(st_)));
+            moe_shared(L, n_layer_, 1);
+            tok_ = nullptr;
+            if (!(draft_card && moe_card(L, n_layer_, 1))) {
+                if (draft_card) ck(g::event_record(static_cast<g::Event>(ev_), static_cast<g::Stream>(st_)));
+                if (moe(L, n_layer_, 1)) moe_add(1);
+            }
+        }
+        strata::poly::axpy(fo_, 1.0f, r_, kEmbd, true, st_);
+        strata::poly::copy2(r_, own, kEmbd, nullptr, nullptr, 0, st_);
+        lin(output_, r_, logits_, 1);
+    }
+
+private:
+    std::vector<float> tok_table_;
+    std::vector<uint8_t> host_exp_;
+    float* shared_vec_ = nullptr;
+    float* draft_rl_ = nullptr;
+};
+
 int main() {
     try {
         g::metal::set_scoped_residency(true);
@@ -1176,6 +1511,154 @@ int main() {
                     "post-swap cache_bias Metal Doorbell replay diverged from CPU route_cached()");
             require(eng.stats().gpu_experts == 10 && eng.stats().cpu_experts == 10,
                     "post-swap cache_bias=2.5f expert hit/miss accounting mismatch");
+        }
+        {
+            // Track R4-2: 1-slot Metal Doorbell in draft_step() for partial VRAM cache (il = n_layer_).
+            struct EnvGuard {
+                const char* key;
+                std::optional<std::string> prev;
+                explicit EnvGuard(const char* k) : key(k) {
+                    if (const char* v = std::getenv(k)) prev = std::string(v);
+                }
+                ~EnvGuard() {
+                    if (prev) setenv(key, prev->c_str(), 1);
+                    else unsetenv(key);
+                }
+            };
+            EnvGuard g_bell("STRATA_METAL_BELL"), g_force("STRATA_METAL_BELL_FORCE");
+            unsetenv("STRATA_METAL_BELL");
+            unsetenv("STRATA_METAL_BELL_FORCE");
+
+            auto vec_close = [](const std::vector<float>& a, const std::vector<float>& b, float tol) {
+                if (a.size() != b.size()) return false;
+                for (size_t i = 0; i < a.size(); ++i)
+                    if (!std::isfinite(a[i]) || !std::isfinite(b[i]) || std::fabs(a[i] - b[i]) > tol) return false;
+                return true;
+            };
+
+            DraftBellEngine eng;
+            // 1) 0 misses, partial misses (4/8), and all 8 misses: parity vs STRATA_METAL_BELL=0 + stats/use/recent.
+            for (const int n_cold : {0, 4, 8}) {
+                eng.set_draft_misses(n_cold);
+                setenv("STRATA_METAL_BELL", "0", 1);
+                eng.reset_counters();
+                float p_ref = 0.f;
+                const int32_t tok_ref = eng.draft(5, 0, &p_ref);
+                require(!eng.last_used_bell && eng.bell_state_clean(),
+                        "STRATA_METAL_BELL=0 unexpectedly used draft doorbell");
+                const auto logits_ref = eng.read_logits();
+
+                unsetenv("STRATA_METAL_BELL");
+                eng.reset_counters();
+                float p_bell = 0.f;
+                const int32_t tok_bell = eng.draft(5, 0, &p_bell);
+                require(eng.last_used_bell && eng.bell_state_clean(),
+                        "1-slot draft doorbell did not run or left bell state dirty");
+                const auto logits_bell = eng.read_logits();
+                require(vec_close(logits_bell, logits_ref, 1e-4f),
+                        "1-slot draft doorbell logits diverged from synchronous moe() reference");
+                require(tok_bell == tok_ref && std::fabs(p_bell - p_ref) < 1e-4f,
+                        "1-slot draft doorbell token/prob diverged from synchronous moe() reference");
+                require(eng.stats().gpu_experts == (DraftBellEngine::kUsed - n_cold) &&
+                            eng.stats().cpu_experts == n_cold && eng.stats().deferred_experts == 0,
+                        "1-slot draft doorbell expert stats mismatch");
+                require(eng.all_trunk_use_zero(), "draft doorbell touched trunk use_/recent_ entries");
+                const int n_cached = DraftBellEngine::kUsed - n_cold;
+                for (int e = 0; e < DraftBellEngine::kExperts; ++e) {
+                    const bool picked = (e < n_cached) || (e >= 8 && e < 8 + n_cold);
+                    require(eng.use_at(DraftBellEngine::kDraftLayer, e) == (picked ? 1 : 0) &&
+                                eng.recent_at(DraftBellEngine::kDraftLayer, e) == (picked ? 1.f : 0.f),
+                            "draft doorbell il=n_layer_ use_/recent_ accounting mismatch");
+                }
+            }
+
+            // 2) Chained multi-step draft(i = 0, 1, 2): skips pre-sync on i > 0 cleanly and matches BELL=0.
+            int32_t ref_chain[3] = {}, bell_chain[3] = {};
+            float ref_p[3] = {}, bell_p[3] = {};
+            std::vector<float> ref_l[3], bell_l[3];
+            const int chain_misses[3] = {0, 4, 8};
+
+            setenv("STRATA_METAL_BELL", "0", 1);
+            int32_t cur_tok = 3;
+            for (int step = 0; step < 3; ++step) {
+                eng.set_draft_misses(chain_misses[step]);
+                cur_tok = eng.draft(cur_tok, step, &ref_p[step]);
+                ref_chain[step] = cur_tok;
+                ref_l[step] = eng.read_logits();
+            }
+
+            unsetenv("STRATA_METAL_BELL");
+            eng.reset_counters();
+            cur_tok = 3;
+            for (int step = 0; step < 3; ++step) {
+                eng.set_draft_misses(chain_misses[step]);
+                cur_tok = eng.draft(cur_tok, step, &bell_p[step]);
+                bell_chain[step] = cur_tok;
+                bell_l[step] = eng.read_logits();
+                require(eng.last_used_bell && eng.bell_state_clean(),
+                        "chained draft doorbell step failed or left dirty bell state");
+                require(vec_close(bell_l[step], ref_l[step], 1e-4f) &&
+                            bell_chain[step] == ref_chain[step] &&
+                            std::fabs(bell_p[step] - ref_p[step]) < 1e-4f,
+                        "chained draft doorbell step diverged from reference");
+            }
+            require(eng.ahead_pos() == 0 && eng.ahead_tok() == 3,
+                    "chained draft did not preserve i==0 ahead_pos_/ahead_tok_");
+            require(eng.stats().gpu_experts == 12 && eng.stats().cpu_experts == 12,
+                    "chained 3-step draft doorbell cumulative expert stats mismatch");
+
+            // 3) Under-sized use_/recent_ (n_layer_ * n_expert_ only): il = n_layer_ bounds check prevents OOB write.
+            eng.shrink_use_and_recent_to_trunk();
+            eng.set_draft_misses(4);
+            float p_oob = 0.f;
+            const int32_t tok_oob = eng.draft(3, 0, &p_oob);
+            require(eng.last_used_bell && eng.bell_state_clean() && eng.all_trunk_use_zero(),
+                    "under-sized use_/recent_ bounds check failed on il=n_layer_");
+            require(std::isfinite(p_oob) && tok_oob >= 0 && tok_oob < DraftBellEngine::kVocab,
+                    "under-sized use_/recent_ draft produced invalid token/prob");
+            eng.restore_use_and_recent_full();
+
+            // 4) metal_bell_ring_layer() failure fallback: falls back cleanly to moe() with matching output.
+            eng.set_draft_misses(4);
+            setenv("STRATA_METAL_BELL", "0", 1);
+            float p_fb_ref = 0.f;
+            const int32_t tok_fb_ref = eng.draft(7, 0, &p_fb_ref);
+            const auto logits_fb_ref = eng.read_logits();
+
+            unsetenv("STRATA_METAL_BELL");
+            eng.reset_draft_card();
+            eng.fail_route_card = true;
+            float p_fb = 0.f;
+            const int32_t tok_fb = eng.draft(7, 0, &p_fb);
+            require(!eng.last_used_bell && eng.bell_state_clean() && eng.draft_card_state() == 0,
+                    "metal_bell_ring_layer failure did not fall back cleanly");
+            require(vec_close(eng.read_logits(), logits_fb_ref, 1e-4f) && tok_fb == tok_fb_ref,
+                    "metal_bell_ring_layer fallback output diverged from reference");
+            eng.fail_route_card = false;
+            eng.reset_draft_card();
+
+            // 5) Exception-safety: throw after draft_bell_pending_=true and bell_record_wait(2), before bell_serve().
+            //    DraftBellOff must call bell_unwind() so GPU never deadlocks, and subsequent draft() must succeed!
+            eng.set_draft_misses(4);
+            eng.throw_after_moe_card = true;
+            bool caught = false;
+            try {
+                float p_err = 0.f;
+                (void) eng.draft(7, 0, &p_err);
+            } catch (const std::runtime_error&) {
+                caught = true;
+            }
+            eng.throw_after_moe_card = false;
+            require(caught && eng.bell_state_clean(),
+                    "exception before bell_serve() did not unwind draft doorbell cleanly");
+
+            // Immediate normal draft() after unwind verifies shared event monotonicity and parity.
+            float p_after = 0.f;
+            const int32_t tok_after = eng.draft(7, 0, &p_after);
+            require(eng.last_used_bell && eng.bell_state_clean(),
+                    "draft doorbell did not recover cleanly after bell_unwind()");
+            require(vec_close(eng.read_logits(), logits_fb_ref, 1e-4f) && tok_after == tok_fb_ref,
+                    "post-unwind draft doorbell output diverged from reference");
         }
         std::puts("Metal KV growth, rollback, graphs, sequences and memory reserve: OK");
     } catch (const std::exception& e) { std::fprintf(stderr, "%s\n", e.what()); return 1; }
