@@ -485,7 +485,8 @@ class BenchTests(unittest.TestCase):
                     **owner, "owner_id": owner_id[0]}), \
                 mock.patch("strata_control.runtime.plan_restart", return_value=restart), \
                 mock.patch.dict(os.environ, {"STRATA_API_KEY": self.service.api_key,
-                                             "STRATA_TELEMETRY_KEY": self.service.telemetry_key}):
+                                             "STRATA_TELEMETRY_KEY": self.service.telemetry_key,
+                                             "STRATA_PROFILE_DIR": str(self.root / "profiles")}):
             reviewed = send("bench.run.plan", settings)["plan"]
             self.assertEqual(reviewed["planned_requests"], 5)
             self.assertEqual(reviewed["instance_id"], instance)
