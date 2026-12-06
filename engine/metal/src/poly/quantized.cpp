@@ -274,8 +274,9 @@ bool use_mma256(int type,int rows,uint32_t total_no,int ni) {
 }
 bool use_fast_mulr2(int type,int rows,uint32_t total_no) {
     if(!(type==13 || type==14 || type==12 || type==8) || rows>8) return false;
-    // On high-core-count Apple10, tiny Q4_K/Q5_K matrices (< 2048 outputs) underfill with multi-row fast_r2 vs 1-out/TG 1r4.
-    if(is_apple10() && (type==12 || type==13) && total_no<2048u) return false;
+    // On high-core-count Apple10 (64-core M5 Ultra), small matrices (< 2048 outputs, e.g. 2048->256 GR down)
+    // underfill with multi-output/TG fast_r* (32-64 TGs) vs 1-out/TG k4r4/1r4 (256+ TGs).
+    if(is_apple10() && total_no<2048u) return false;
     return true;
 }
 // native_mmvq() of 2 to 8 rows: uses 256-K lossless MMA for large matrices and specialized low-reg fast SIMD
@@ -302,9 +303,11 @@ void mulr_run(int type,const QArgs& a,void* s,size_t w_bytes) {
         return;
     }
     if(type==8 && a.rows<=8) {
-        const char* kname = a.rows<=4 ? "poly_mulr2_q8_0_1r4" : "poly_mulr2_q8_0_1";
-        dispatch("poly_quantized",source,kname,a,s,{uint32_t(a.no),1,1},32u,
-                 {a.p,6,true,nullptr,modes,sizes,true});
+        const bool k4 = a.ni>=2048 && (a.ni%2048)==0 && a.no<=1024 && gpu::metal::optimize();
+        const char* kname = k4 ? (a.rows<=4 ? "poly_mulr2_q8_0_k4r4" : "poly_mulr2_q8_0_k4r8")
+                               : (a.rows<=4 ? "poly_mulr2_q8_0_1r4" : "poly_mulr2_q8_0_1");
+        dispatch("poly_quantized",source,kname,a,s,{uint32_t(a.no),1,1},
+                 k4?128u:32u,{a.p,6,true,nullptr,modes,sizes,true});
         return;
     }
     if((type==12 || type==13 || type==14) && a.rows<=4) {
@@ -487,7 +490,12 @@ void native_mmvq_many_rows(int t,const NativeMmvqMany& m,int ni,int rows,void* s
         threads = nsg_f * 32u;
         gx = fast_grid_x(q,nr_f,nsg_f);
     } else if(t==8 && rows<=8) {
-        if(rows<=4) kernel="poly_mulr2_q8_0_1r4";
+        if(ni>=2048 && (ni%2048)==0 && total<=1024 && gpu::metal::optimize()) {
+            kernel = rows<=4 ? "poly_mulr2_q8_0_k4r4" : "poly_mulr2_q8_0_k4r8";
+            threads = 128;
+        } else if(rows<=4) {
+            kernel="poly_mulr2_q8_0_1r4";
+        }
         for(int j=0;j<m.count;++j) gx+=(uint32_t(m.n_out[j])+nr-1)/nr;
     } else {
         if((t==12 || t==13 || t==14) && rows<=4) kernel=std::string("poly_mulr2_")+quant_name(t)+"_1r4";
