@@ -131,7 +131,7 @@ bool basinkv_wht_dim_supported(int32_t head_dim) noexcept;
 /// Reduce a `[n_qsa_blocks]` per-indexer-block score plane (the model's own QSA indexer output: one scalar
 /// per `idx_block` tokens, already summed over its query heads) onto this pool's `ratio * idx_block` blocks:
 /// `out[h, b] = max(qsa[b*ratio .. b*ratio+ratio))` for every KV head `h`.
-/// `ratio` = pool block_size / model idx_block (e.g. 16 / 4 = 4). CUDA/HIP only.
+/// `ratio` = pool block_size / model idx_block (e.g. 16 / 4 = 4). CUDA/HIP/Metal.
 void basinkv_qsa_reduce_blocks(const float* qsa_scores, int32_t n_qsa_blocks, float* out,
                                int32_t n_out_blocks, int32_t out_stride, int32_t ratio,
                                int32_t n_kv, void* stream = nullptr);
@@ -148,7 +148,7 @@ BasinHostQuant basinkv_parse_host_quant(const std::string& name);
 const char* basinkv_index_mode_name(BasinIndexMode mode) noexcept;
 const char* basinkv_host_quant_name(BasinHostQuant mode) noexcept;
 
-/// True when this build includes the GPU implementation (CUDA or HIP; false on Metal).
+/// True when this build includes the GPU implementation (CUDA, HIP, or Metal).
 bool basinkv_gpu_available() noexcept;
 
 /// Multi-layer BasinKV GPU Hot-Slab + Compressed Block Index + Pinned Host KV Pool.

@@ -2702,7 +2702,7 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
             throw std::runtime_error("--basinkv is supported for qwen35moe / clover_moe / qwen4exp / inkling2 models in v1; this is a '" +
                                      name + "' model");
         if (!basinkv_gpu_available())
-            throw std::runtime_error("--basinkv is not supported on this backend (requires CUDA or HIP)");
+            throw std::runtime_error("--basinkv is not supported on this backend (requires CUDA, HIP, or Metal)");
         if (o.kv_resident > 0)
             throw std::runtime_error("--basinkv cannot be combined with --kv-resident");
         if (o.kv_format != KvFmt::kFp16 && o.kv_format != KvFmt::kAuto)
@@ -4857,8 +4857,8 @@ void Engine::load(const Options& o) {
         const MetaValue* heads = gg_->get("qwen35moe.attention.head_count_kv");
         const MetaValue* key = gg_->get("qwen35moe.attention.key_length");
         const MetaValue* value = gg_->get("qwen35moe.attention.value_length");
-        // The Q8 attention kernels store a scale for each 32 values within each head.
-        opt_.kv_format = arch && arch->s == "qwen35moe" && heads && heads->u > 0 &&
+        // The Q8 attention kernels store a scale for each 32 values within each head; BasinKV owns an FP16 hot slab.
+        opt_.kv_format = !opt_.basinkv && arch && arch->s == "qwen35moe" && heads && heads->u > 0 &&
                          key && key->u > 0 && key->u % 32 == 0 && value && value->u == key->u
                              ? KvFmt::kQ8_0 : KvFmt::kFp16;
     }

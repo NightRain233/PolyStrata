@@ -1230,8 +1230,13 @@ void Qwen4::alloc_caches() {
         }
     }
 
-    // Ensure score_ holds both dense attention scores and QSA split-K partial buffers (<= 16 rows).
+    // Ensure score_ holds dense attention scores (non-Metal) and QSA split-K partial buffers (<= 16 rows).
+#if defined(STRATA_GPU_METAL)
+    // Metal dense attention uses online softmax (attend_split_floats() == 0) and never reads score_; drop it under BasinKV.
+    const size_t dense_sf = basinkv_on() ? 0 : (size_t) chunk_ * (size_t) n_head_ * (size_t) opt_.max_context;
+#else
     const size_t dense_sf = (size_t) chunk_ * (size_t) n_head_ * (size_t) opt_.max_context;
+#endif
     const size_t qsa_chunks = (qsa_sel_cap_ > 0 && !basinkv_on()) ? (size_t) ((qsa_sel_cap_ + 63) / 64) : 0;
     const size_t qsa_part_sf = qsa_chunks > 0 ? size_t(16) * (size_t) n_head_ * qsa_chunks * (size_t) (head_dim_ + 2) : 0;
     const size_t qsa_score_min = (qsa_sel_cap_ > 0 && !basinkv_on()) ? (size_t) std::max(8, opt_.window) * (size_t) ((opt_.max_context + 3) / 4) : 0;
@@ -1484,7 +1489,7 @@ void Qwen4::assign_scratch() {
     }
 
 #if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP)
-    score_ = fbuf(score_floats_);
+    score_ = score_floats_ > 0 ? fbuf(score_floats_) : nullptr;
 #endif
     if (buf_rows_ >= kStageRows && codes_read()) {
         work_halves_ = kQ8WorkRows * (size_t) n_kv_ * (size_t) head_dim_;
