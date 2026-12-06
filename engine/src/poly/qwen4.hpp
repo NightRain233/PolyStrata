@@ -36,6 +36,8 @@ protected:
 
     void load_geometry() override;
     void load_layer(int il) override;
+    Want shexp_want() const override { return dense_type_ ? kGuessMat : kAnyMat; }
+    Want head_want() const override { return (dense_type_ && dense_requant_head_) ? kGuessMat : kAnyMat; }
     void begin_pass() override;
     void check_draft_block() override;
     void load_drafter() override;
@@ -369,6 +371,10 @@ private:
     bool df2_in_replay_ = false;
     bool df2_ring_dirty_ = false;
     bool full_snaps_ = false;
+
+    // Opt-in load-time dense weight requantization (--dense-requant)
+    uint32_t dense_type_ = 0;
+    bool dense_requant_head_ = false;
 };
 
 }  // namespace strata::poly

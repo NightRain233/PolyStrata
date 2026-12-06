@@ -2521,7 +2521,8 @@ void Engine::load_shape() {
 // tensor, the gate's rows first.
 void Engine::load_moe(int il, bool shared) {
     Layer& L = layers_[(size_t) il];
-    auto mat = [&](const char* n, int64_t a, int64_t b) { return upload(tensor(il, n), blk(il, n), a, b, kAnyMat); };
+    const Want sw = shexp_want();
+    auto mat = [&](const char* n, int64_t a, int64_t b) { return upload(tensor(il, n), blk(il, n), a, b, sw); };
     L.moe = true;
     L.gate_inp = upload(tensor(il, "ffn_gate_inp.weight"), blk(il, "ffn_gate_inp.weight"), n_embd_, n_expert_,
                         router_bf16() ? kExactBF16 : kAnyMat);
@@ -2682,6 +2683,16 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
     if (!o.attn_requant.empty() && o.attn_requant != "q4_0" && o.attn_requant != "q5_0" &&
         o.attn_requant != "iq4_nl" && o.attn_requant != "q5_k" && o.attn_requant != "q6_k")
         throw std::runtime_error("--attn-requant takes q4_0, q5_0, q5_k, q6_k or iq4_nl");
+    if (!o.dense_requant.empty()) {
+        uint32_t dt = 0;
+        bool dhead = false;
+        if (!parse_dense_requant(o.dense_requant, dt, dhead))
+            throw std::runtime_error("--dense-requant takes q4_k, q4_0, q5_0, q5_k or iq4_nl (with optional +head "
+                                     "suffix), not \"" + o.dense_requant + "\"");
+        if (!qwen4)
+            throw std::runtime_error("--dense-requant is supported for qwen4exp models only; this is a '" + name +
+                                     "' model");
+    }
     const auto make = [&]() -> std::unique_ptr<Engine> {
         if (name == "glm5-next" || name == "glm5next") return std::make_unique<Glm5Next>();   // Unsloth: no hyphen
         if (qwen35) return std::make_unique<Qwen35>();
@@ -2837,38 +2848,46 @@ Dev Engine::upload_as(const TensorInfo* t, const std::string& name, int64_t n_in
             if (p) drop_pages(p, n);
         }
     } drop{dense_ ? (const uint8_t*) home(*t).data(*t) : nullptr, bytes};
-    if (want == kGuessMat && !fix && n_in % type_block_values(guess_type_) == 0 && type_converts(t->type)) {
+    if (want == kGuessMat && !fix && type_block_values(guess_type_) > 0 &&
+        n_in % type_block_values(guess_type_) == 0 && (t->type == kTypeF32 || type_converts(t->type))) {
         const size_t row = strata::quant::row_bytes((int) guess_type_, n_in), out = row * (size_t) n_out;
-        const Dev d{dense_ ? dense_ + dense_at_ : nullptr, guess_type_, (int) n_in, (int) n_out};
-        void (*quantize)(const float*, void*, int64_t) = guess_type_ == 6    ? strata::quant::quantize_q5_0_ref
-                                                         : guess_type_ == 13 ? strata::quant::quantize_q5_K_ref
-                                                         : guess_type_ == 14 ? strata::quant::quantize_q6_K_ref
-                                                         : guess_type_ == 20 ? strata::quant::quantize_iq4_nl_ref
-                                                                             : strata::quant::quantize_q4_0_ref;
-        dense_at_ += pad(out) + kTail;
-        if (!dense_) return d;
-        if (dense_at_ > dense_bytes_) throw std::logic_error("the dense arena is too small for " + t->name);
-        // a few thousand rows at a time, to floats and to Q4_0, on threads of their own: the engine's are not
-        // started yet
-        const size_t in_row = bytes / (size_t) n_out, rows = 4096;
-        std::vector<uint8_t> q(out);
-        std::vector<float> f(rows * (size_t) n_in);
-        const uint8_t* src = (const uint8_t*) home(*t).data(*t);
-        Workers pool(std::max(1u, std::thread::hardware_concurrency() / 2));
-        for (size_t r0 = 0; r0 < (size_t) n_out; r0 += rows) {
-            const size_t m = std::min(rows, (size_t) n_out - r0);
-            pool.run((int) ((m + 255) / 256), [&](int k) {
-                const size_t a = (size_t) k * 256, b = std::min(m, a + 256);
-                type_to_floats(t->type, src + (r0 + a) * in_row, f.data() + a * n_in, (int64_t) ((b - a) * n_in));
-                quantize(f.data() + a * n_in, q.data() + (r0 + a) * row, (int64_t) ((b - a) * n_in));
-            });
-        }
-        h2d(d.p, q.data(), out);
+        if (out > 0 && out < bytes) {
+            const Dev d{dense_ ? dense_ + dense_at_ : nullptr, guess_type_, (int) n_in, (int) n_out};
+            void (*quantize)(const float*, void*, int64_t) = guess_type_ == 6    ? strata::quant::quantize_q5_0_ref
+                                                             : guess_type_ == 12 ? strata::quant::quantize_q4_K_ref
+                                                             : guess_type_ == 13 ? strata::quant::quantize_q5_K_ref
+                                                             : guess_type_ == 14 ? strata::quant::quantize_q6_K_ref
+                                                             : guess_type_ == 20 ? strata::quant::quantize_iq4_nl_ref
+                                                                                 : strata::quant::quantize_q4_0_ref;
+            dense_at_ += pad(out) + kTail;
+            if (!dense_) return d;
+            if (dense_at_ > dense_bytes_) throw std::logic_error("the dense arena is too small for " + t->name);
+            ++requant_tensors_;
+            requant_saved_bytes_ += bytes - out;
+            // a few thousand rows at a time, to floats and to guess_type_, on threads of their own: the engine's are
+            // not started yet
+            const size_t in_row = bytes / (size_t) n_out;
+            const size_t rows = std::max<size_t>(1, std::min<size_t>(4096, (size_t) n_out));
+            std::vector<uint8_t> q(out);
+            std::vector<float> f(rows * (size_t) n_in);
+            const uint8_t* src = (const uint8_t*) home(*t).data(*t);
+            Workers pool(std::max(1u, std::thread::hardware_concurrency() / 2));
+            for (size_t r0 = 0; r0 < (size_t) n_out; r0 += rows) {
+                const size_t m = std::min(rows, (size_t) n_out - r0);
+                pool.run((int) ((m + 255) / 256), [&](int k) {
+                    const size_t a = (size_t) k * 256, b = std::min(m, a + 256);
+                    type_to_floats(t->type, src + (r0 + a) * in_row, f.data() + a * n_in, (int64_t) ((b - a) * n_in));
+                    quantize(f.data() + a * n_in, q.data() + (r0 + a) * row, (int64_t) ((b - a) * n_in));
+                });
+            }
+            h2d(d.p, q.data(), out);
 #if defined(STRATA_GPU_METAL)
-        if (opt_.metal_balanced) drop_file_pages(src, bytes);
+            if (opt_.metal_balanced) drop_file_pages(src, bytes);
 #endif
-        return d;
+            return d;
+        }
     }
+    if (want == kGuessMat) want = kAnyMat;
     const bool as_is = !fix && ((t->type == kTypeF32 && want != kExactBF16) ||
                                 (want != kF32 && t->type == kTypeBF16) ||
                                 (want == kAnyMat && kernels::native_mmvq_supported((int) t->type)));
@@ -4322,14 +4341,20 @@ void Engine::load(const Options& o) {
             // a file without an output matrix ties the output to the token table
             const TensorInfo* head = gg_->find("output.weight");
             output_ = upload(head ? head : gg_->find("token_embd.weight"), "output.weight", n_embd_, n_vocab_,
-                             kAnyMat);
+                             head_want());
         }
         if (draft_) load_drafter();
         if (pass == 0) {
             dense_bytes_ = dense_at_;
             dense_ = (uint8_t*) dmalloc(dense_bytes_ + 256, "the dense weights");
             zero_vram(dense_, dense_bytes_ + 256);   // between the tensors: kTail
+            requant_tensors_ = 0;
+            requant_saved_bytes_ = 0;
         }
+    }
+    if (!opt_.dense_requant.empty()) {
+        std::fprintf(stderr, "strata-poly: dense requant (%s): %d tensors requantized, saved %.1f MiB VRAM\n",
+                     opt_.dense_requant.c_str(), requant_tensors_, (double) requant_saved_bytes_ / 1048576.0);
     }
 
     // A guess needs the recurrent layers' state as it was before it.  Where that is a copy in VRAM for every

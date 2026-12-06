@@ -339,6 +339,14 @@ void Qwen4::load_geometry() {
     clamp_shexp_ = clamp_exp_;
     lane_slots_ = true;
     swiglu_q8_ = true;
+    dense_type_ = 0;
+    dense_requant_head_ = false;
+    if (!opt_.dense_requant.empty()) {
+        if (!parse_dense_requant(opt_.dense_requant, dense_type_, dense_requant_head_))
+            throw std::runtime_error("--dense-requant takes q4_k, q4_0, q5_0, q5_k or iq4_nl (with optional +head "
+                                     "suffix), not \"" + opt_.dense_requant + "\"");
+        guess_type_ = dense_type_;
+    }
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     // Enable B6=2 (bitwise-exact 2-row-per-block multi-column MMVQ for Q4_K/Q5_K/Q6_K/IQ4_XS) on CUDA unless the user
     // explicitly set STRATA_B6_MMVQ_ROWS; measured +4-5% on Qwen4 DFlash2 with 0 extra VRAM.
@@ -366,25 +374,28 @@ Qwen4::GrWeights Qwen4::load_gr(int il, const char* prefix, bool need_inject) {
         const std::string s = tname(suf);
         return il >= 0 ? blk(il, s.c_str()) : s;
     };
+    const Want dense_mat = dense_type_ ? kGuessMat : kAnyMat;
     GrWeights w{};
     w.norm = load_hc_norm(get_t("_norm.weight"), full_name("_norm.weight"));
     if (need_inject && get_t("_down_inject.weight")) {
         w.down_inject = upload(get_t("_down_inject.weight"), full_name("_down_inject.weight"),
-                               hc_dim_, hc_lr_ + hc_, kAnyMat);
+                               hc_dim_, hc_lr_ + hc_, dense_mat);
     } else {
-        w.down = upload(get_t("_down.weight"), full_name("_down.weight"), hc_dim_, hc_lr_, kAnyMat);
+        w.down = upload(get_t("_down.weight"), full_name("_down.weight"), hc_dim_, hc_lr_, dense_mat);
         if (need_inject)
             w.inject = upload(get_t("_inject.weight"), full_name("_inject.weight"), hc_dim_, hc_, kAnyMat);
     }
-    w.up = upload(get_t("_up.weight"), full_name("_up.weight"), hc_lr_, hc_dim_, kAnyMat);
+    w.up = upload(get_t("_up.weight"), full_name("_up.weight"), hc_lr_, hc_dim_, dense_mat);
     return w;
 }
 
 void Qwen4::load_layer(int il) {
     Layer& L = layers_[(size_t) il];
     Block& B = blocks_[(size_t) il];
+    const Want dense_mat = dense_type_ ? kGuessMat : kAnyMat;
     auto f32 = [&](const char* n, int64_t a, int64_t b = 1) { return upload(tensor(il, n), blk(il, n), a, b, kF32); };
     auto mat = [&](const char* n, int64_t a, int64_t b) { return upload(tensor(il, n), blk(il, n), a, b, kAnyMat); };
+    auto dmat = [&](const char* n, int64_t a, int64_t b) { return upload(tensor(il, n), blk(il, n), a, b, dense_mat); };
 
     B.hc_attn = load_gr(il, "hc_attn", true);
     B.hc_ffn = load_gr(il, "hc_ffn", true);
@@ -407,10 +418,10 @@ void Qwen4::load_layer(int il) {
 
     if (B.gdn) {
         if (tensor(il, "attn_qkv_gate.weight")) {
-            B.wqkv_gate = mat("attn_qkv_gate.weight", n_embd_, conv_dim_ + d_inner_);
+            B.wqkv_gate = dmat("attn_qkv_gate.weight", n_embd_, conv_dim_ + d_inner_);
         } else {
-            B.wqkv = mat("attn_qkv.weight", n_embd_, conv_dim_);
-            B.wz = mat("attn_gate.weight", n_embd_, d_inner_);
+            B.wqkv = dmat("attn_qkv.weight", n_embd_, conv_dim_);
+            B.wz = dmat("attn_gate.weight", n_embd_, d_inner_);
         }
         if (tensor(il, "ssm_beta_alpha.weight")) {
             B.beta_alpha = mat("ssm_beta_alpha.weight", n_embd_, 2 * v_heads_);
@@ -422,15 +433,15 @@ void Qwen4::load_layer(int il) {
         B.dt = f32("ssm_dt.bias", v_heads_);
         B.a = f32("ssm_a", v_heads_);
         B.o_norm = f32("ssm_norm.weight", s_dim_);
-        B.wo = mat("ssm_out.weight", d_inner_, n_embd_);
+        B.wo = dmat("ssm_out.weight", d_inner_, n_embd_);
         ++n_gdn_;
     } else {
-        B.wq = mat("attn_q.weight", n_embd_, (int64_t) 2 * n_head_ * head_dim_);
-        B.wk = mat("attn_k.weight", n_embd_, (int64_t) n_kv_ * head_dim_);
-        B.wv = mat("attn_v.weight", n_embd_, (int64_t) n_kv_ * head_dim_);
+        B.wq = dmat("attn_q.weight", n_embd_, (int64_t) 2 * n_head_ * head_dim_);
+        B.wk = dmat("attn_k.weight", n_embd_, (int64_t) n_kv_ * head_dim_);
+        B.wv = dmat("attn_v.weight", n_embd_, (int64_t) n_kv_ * head_dim_);
         B.q_norm = f32("attn_q_norm.weight", head_dim_);
         B.k_norm = f32("attn_k_norm.weight", head_dim_);
-        B.wo = mat("attn_output.weight", (int64_t) n_head_ * head_dim_, n_embd_);
+        B.wo = dmat("attn_output.weight", (int64_t) n_head_ * head_dim_, n_embd_);
         if (B.idx_block > 0 && !basinkv_on()) {
             B.idx_q_proj = mat("indexer.q_proj.weight", n_embd_, (int64_t) idx_heads_ * idx_dim_);
             B.idx_k_proj = mat("indexer.k_proj.weight", n_embd_, idx_dim_);
@@ -462,7 +473,7 @@ void Qwen4::load_drafter() {
     auto part = [&](const char* n, int64_t a, int64_t b, Want w) {
         return upload(tensor(n_layer_, n), blk(n_layer_, n), a, b, w);
     };
-    d_proj_ = part("nextn.eh_proj.weight", 2 * n_embd_, n_embd_, kAnyMat);
+    d_proj_ = part("nextn.eh_proj.weight", 2 * n_embd_, n_embd_, dense_type_ ? kGuessMat : kAnyMat);
     d_enorm_ = part("nextn.enorm.weight", n_embd_, 1, kF32);
     d_hnorm_ = load_hc_norm(tensor(n_layer_, "nextn.hnorm.weight"), blk(n_layer_, "nextn.hnorm.weight"));
     d_hc_head_ = load_gr(n_layer_, "nextn.hc_head", false);
@@ -1058,15 +1069,24 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
         return d.p && d.type != kTypeF32 && d.type != kTypeBF16 &&
                !(mmq_ && n >= kStageRows && Mmq::fits((int) d.type, d.n_out, d.n_in));
     };
+#if defined(STRATA_GPU_METAL)
+    const bool metal_up_f32 =
+        opt_.metal_optimize && n >= 1 && n <= 8 && hc_ == 4 && hc_lr_ == 256 &&
+        n_embd_ > 0 && (n_embd_ % 32 == 0) && w.up.p && w.up.scale == 1.0f &&
+        (w.up.type == 14u || w.up.type == 8u || w.up.type == 12u);
+    const bool q_up = !metal_up_f32 && needs_q8(w.up) && (hc_lr_ % 32 == 0);
+#else
     const bool q_up = needs_q8(w.up) && (hc_lr_ % 32 == 0);
+#endif
     void* lo_xq_buf = q_up ? q8_ : nullptr;
 
     bool down_done = false;
     const bool try_down =
 #if defined(STRATA_GPU_METAL)
-        opt_.metal_optimize &&
-#endif
+        opt_.metal_optimize && (n >= 1 && n <= 8);
+#else
         (n >= 1 && n <= 8 && gr_q8_cnt_ != nullptr);
+#endif
     if (try_down) {
         void* const dst_lo_q8 = q_up ? gr_lo_q8_ : nullptr;
         if (w.down_inject.p && w.down_inject.scale == 1.0f && (!q_up || dst_lo_q8)) {
@@ -1103,8 +1123,9 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
         return;
     }
 #else
-    if (q_up && w.up.scale == 1.0f && opt_.metal_optimize &&
-        q4_gr_up_gate_mean_quant(w.up.p, (int) w.up.type, lo_xq_buf, gr_xn_, out_mixed, out_xq, n_embd_, hc_, hc_lr_, n, st_)) {
+    if (metal_up_f32 &&
+        q4_gr_up_gate_mean_quant((int) w.up.type, w.up.p, nullptr, gr_lo_, gr_xn_, out_mixed, out_xq, nullptr,
+                                 n_embd_, hc_, hc_lr_, n, st_)) {
         return;
     }
 #endif

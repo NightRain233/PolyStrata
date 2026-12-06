@@ -319,6 +319,61 @@ static float make_qkx2_quants_ref(int n, int nmax, const float* STRATA_RESTRICT 
     return scale;
 }
 
+void q4_K_ref(const float* STRATA_RESTRICT x, block_q4_K* STRATA_RESTRICT y, int64_t k) {
+    assert(k % QK_K == 0);
+    const int64_t nb = k / QK_K;
+    uint8_t L[QK_K], Laux[32];
+    float mins[QK_K / 32], scales[QK_K / 32], weights[32];
+    for (int64_t i = 0; i < nb; ++i) {
+        float max_scale = 0, max_min = 0;
+        for (int j = 0; j < QK_K / 32; ++j) {
+            float sum_x2 = 0;
+            for (int l = 0; l < 32; ++l) sum_x2 += x[32 * j + l] * x[32 * j + l];
+            float av_x = sqrtf(sum_x2 / 32.0f);
+            for (int l = 0; l < 32; ++l) weights[l] = av_x + fabsf(x[32 * j + l]);
+            scales[j] = make_qkx2_quants_ref(32, 15, x + 32 * j, weights, L + 32 * j, &mins[j], Laux, -1.f, 0.1f, 20);
+            if (scales[j] > max_scale) max_scale = scales[j];
+            if (mins[j] > max_min) max_min = mins[j];
+        }
+        float inv_scale = max_scale > 0 ? 63.f / max_scale : 0.f;
+        float inv_min = max_min > 0 ? 63.f / max_min : 0.f;
+        for (int j = 0; j < QK_K / 32; ++j) {
+            uint8_t ls = (uint8_t) MIN(63, MAX(0, nearest_int(inv_scale * scales[j])));
+            uint8_t lm = (uint8_t) MIN(63, MAX(0, nearest_int(inv_min * mins[j])));
+            if (j < 4) {
+                y[i].scales[j] = ls;
+                y[i].scales[j + 4] = lm;
+            } else {
+                y[i].scales[j + 4] = (uint8_t) ((ls & 0xF) | ((lm & 0xF) << 4));
+                y[i].scales[j - 4] |= (uint8_t) ((ls >> 4) << 6);
+                y[i].scales[j - 0] |= (uint8_t) ((lm >> 4) << 6);
+            }
+        }
+        y[i].d = fp32_to_fp16(max_scale / 63.f);
+        y[i].dmin = fp32_to_fp16(max_min / 63.f);
+        uint8_t sc, m;
+        for (int j = 0; j < QK_K / 32; ++j) {
+            get_scale_min_k4_ref(j, y[i].scales, &sc, &m);
+            const float d = fp16_to_fp32(y[i].d) * sc;
+            if (!d) {
+                for (int ii = 0; ii < 32; ++ii) L[32 * j + ii] = 0;
+                continue;
+            }
+            const float dm = fp16_to_fp32(y[i].dmin) * m;
+            for (int ii = 0; ii < 32; ++ii) {
+                int l = MAX(0, MIN(15, nearest_int((x[32 * j + ii] + dm) / d)));
+                L[32 * j + ii] = (uint8_t) l;
+            }
+        }
+        uint8_t* q = y[i].qs;
+        for (int j = 0; j < QK_K; j += 64) {
+            for (int l = 0; l < 32; ++l) q[l] = (uint8_t) (L[j + l] | (L[j + l + 32] << 4));
+            q += 32;
+        }
+        x += QK_K;
+    }
+}
+
 void q5_K_ref(const float* STRATA_RESTRICT x, block_q5_K* STRATA_RESTRICT y, int64_t k) {
     assert(k % QK_K == 0);
     const int64_t nb = k / QK_K;
@@ -517,6 +572,7 @@ void quantize_q8_K_ref(const float* x, void* y, int64_t n) { q8_K_ref(x, (block_
 void quantize_q4_0_ref(const float* x, void* y, int64_t n) { q4_0_ref(x, (block_q4_0*) y, n); }
 void quantize_q5_0_ref(const float* x, void* y, int64_t n) { q5_0_ref(x, (block_q5_0*) y, n); }
 void quantize_iq4_nl_ref(const float* x, void* y, int64_t n) { iq4_nl_ref(x, (block_iq4_nl*) y, n); }
+void quantize_q4_K_ref(const float* x, void* y, int64_t n) { q4_K_ref(x, (block_q4_K*) y, n); }
 void quantize_q5_K_ref(const float* x, void* y, int64_t n) { q5_K_ref(x, (block_q5_K*) y, n); }
 void quantize_q6_K_ref(const float* x, void* y, int64_t n) { q6_K_ref(x, (block_q6_K*) y, n); }
 
