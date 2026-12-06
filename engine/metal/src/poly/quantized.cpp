@@ -232,7 +232,13 @@ void qrun(const std::string& name,const QArgs& a,void* s,gpu::metal::Grid groups
         }
     }
     uint32_t threads = 32;
-    if((name=="poly_mul_q5_K" || name=="poly_mul_q6_K" || name=="poly_mul_q4_K" || name=="poly_mul_q8_0") &&
+    if(name=="poly_mul_q8_0" && (a.kind==0 || a.kind==9) && a.rows==1 && groups.y==1 && groups.z==1 &&
+       nr==1 && a.ni>=2048 && (a.ni%2048)==0 && total_outputs<=1024 && is_apple10() && gpu::metal::optimize()) {
+        // On high-core-count Apple10 (64-core M5 Ultra), small Q8_0 matrices (e.g. 2048->256 GR down) underfill with
+        // 4-out/TG _fast (64 TGs) vs 1-out/TG _k4 (256 TGs).
+        kernel="poly_mul_q8_0_k4";
+        threads=128;
+    } else if((name=="poly_mul_q5_K" || name=="poly_mul_q6_K" || name=="poly_mul_q4_K" || name=="poly_mul_q8_0") &&
        (a.kind==0 || a.kind==9) && a.rows==1 && groups.y==1 && groups.z==1 && gpu::metal::optimize()) {
         const uint32_t nr_f = total_outputs>=nr4_thresh ? 4u : 2u;
         const uint32_t nsg_f = (nr_f==4u && name!="poly_mul_q5_K") ? 4u : 2u;
