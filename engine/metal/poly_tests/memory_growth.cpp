@@ -434,6 +434,17 @@ public:
         if (!v) rec_off_ = 0;
     }
     void set_fail_after_first_chunk(bool v) { fail_after_first_chunk_ = v; }
+    void set_workers(int threads) { workers_ = std::make_shared<strata::poly::Workers>(threads); }
+    bool test_in_step_bell_on(int n, int defer_rank) {
+        const int prev_defer = opt_.defer_rank;
+        const bool prev_step = in_step_;
+        opt_.defer_rank = defer_rank;
+        in_step_ = true;
+        const bool ok = bell_on(n);
+        in_step_ = prev_step;
+        opt_.defer_rank = prev_defer;
+        return ok;
+    }
     bool has_null_pass() const {
         for (const auto& [k, g] : passes_)
             if (!g) return true;
@@ -889,6 +900,428 @@ private:
     std::vector<uint8_t> host_exp_;
     float* shared_vec_ = nullptr;
     float* draft_rl_ = nullptr;
+};
+
+// Minimal real-Engine fixture for Engine::step() Metal Doorbell: 12 layers (0 dense, 1..10 MoE, 11 dense),
+// 4 sequences, real Q8_0 experts (50% cached in VRAM, 50% cold on CPU), verifying chunked & unchunked whole-pass
+// recording, direct fallback on recording failure, bell_defer_ on vs off, GPU --cache-bias, and trim_step_graphs()
+// eviction cleanup + partial chunk eviction recovery.
+class StepBellEngine final : public strata::poly::Engine {
+public:
+    static constexpr int kEmbd = 64, kFf = 64, kExperts = 4, kUsed = 2, kLayers = 12, kMoeLayers = 10;
+    static constexpr int kVocab = 16, kSeqs = 4;
+    static constexpr size_t kQ8RowBytes = (kEmbd / 32) * 34;
+    static constexpr size_t kMatBytes = size_t(kFf) * kQ8RowBytes;
+    static constexpr size_t kSlotBytes = ((3 * kMatBytes + 256 + 7) / 8) * 8;
+
+    bool tail_by_rows_flag = false;
+    bool bell_defer_ok_flag = true;
+
+    StepBellEngine() {
+        opt_.metal_optimize = true;
+        opt_.metal_balanced = true;
+        opt_.gpu_experts = true;
+        opt_.graphs = true;
+        opt_.max_context = 64;
+        opt_.window = 4;
+        opt_.batch = kSeqs - 1;
+        opt_.expert_swaps = 0;
+        opt_.cache_bias = 0.f;
+        opt_.dump = false;
+        freeze_experts_ = true;
+
+        n_embd_ = kEmbd;
+        n_ff_exp_ = kFf;
+        n_expert_ = kExperts;
+        n_used_ = kUsed;
+        n_vocab_ = kVocab;
+        n_layer_ = kLayers;
+        lo_ = 0;
+        hi_ = kLayers;
+        rows_ = 8;
+        buf_rows_ = 32;
+        n_moe_ = kMoeLayers;
+        kv_rows_ = 64;
+
+        workers_ = std::make_shared<strata::poly::Workers>(2);
+        aside_ = std::make_unique<strata::poly::Aside>();
+        defer_aside_ = std::make_unique<strata::poly::Aside>();
+        route_tmp_.resize(size_t(2 * kExperts));
+        g::Stream stream; ck(g::stream_create(&stream)); st_ = stream;
+        for (int k = 0; k < 2; ++k) {
+            g::Event ev; ck(g::event_create(&ev, g::kEventDisableTiming));
+            ev_row_[k] = ev;
+        }
+        ev_ = ev_row_[0];
+
+        tok_type_ = 0; // kTypeF32
+        tok_row_ = size_t(kEmbd) * sizeof(float);
+        tok_table_.resize(size_t(kVocab) * kEmbd);
+        for (size_t i = 0; i < tok_table_.size(); ++i)
+            tok_table_[i] = 0.05f * std::sin(float(i) * 0.37f + 0.13f);
+        tok_embd_ = reinterpret_cast<const uint8_t*>(tok_table_.data());
+
+        r_ = static_cast<float*>(dmalloc(size_t(rows_) * kEmbd * sizeof(float), "step r"));
+        xn_ = static_cast<float*>(dmalloc(size_t(rows_) * kEmbd * sizeof(float), "step xn"));
+        fo_ = static_cast<float*>(dmalloc(size_t(rows_) * kEmbd * sizeof(float), "step fo"));
+        g_ = static_cast<float*>(dmalloc(size_t(rows_) * kUsed * 2 * kFf * sizeof(float), "step g"));
+        h_ = static_cast<float*>(dmalloc(size_t(rows_) * kUsed * kFf * sizeof(float), "step h"));
+        d_ = static_cast<float*>(dmalloc(size_t(rows_) * kUsed * kEmbd * sizeof(float), "step d"));
+        rl_ = static_cast<float*>(dmalloc(size_t(rows_) * kExperts * sizeof(float), "step rl"));
+        xq_ = dmalloc(size_t(rows_) * strata::kernels::native_q8_1_bytes(kEmbd), "step xq");
+        q8_ = dmalloc(size_t(rows_) * kUsed * strata::kernels::native_q8_1_bytes(kFf), "step q8");
+        d_ids_ = static_cast<int32_t*>(dmalloc(size_t(rows_) * kUsed * sizeof(int32_t), "step ids"));
+        d_wts_ = static_cast<float*>(dmalloc(size_t(rows_) * kUsed * sizeof(float), "step wts"));
+        d_slots_ = static_cast<void**>(dmalloc(size_t(kLayers) * kExperts * sizeof(void*), "step slots"));
+        at_ = static_cast<long long*>(dmalloc(size_t(rows_) * 2 * sizeof(long long), "step at"));
+        h_at_ = static_cast<long long*>(hmalloc(size_t(rows_) * 2 * sizeof(long long), "step h_at"));
+        h_r_ = static_cast<float*>(hmalloc(size_t(rows_) * kEmbd * sizeof(float), "step h_r"));
+        h_rl_ = static_cast<float*>(hmalloc(size_t(rows_) * kExperts * sizeof(float), "step h_rl"));
+        h_x_ = static_cast<float*>(hmalloc(size_t(rows_) * kEmbd * sizeof(float), "step h_x"));
+        h_cpu_ = static_cast<float*>(hmalloc(size_t(rows_) * kEmbd * sizeof(float), "step h_cpu"));
+        h_ids_ = static_cast<int32_t*>(hmalloc(size_t(rows_) * kUsed * sizeof(int32_t), "step h_ids"));
+        h_wts_ = static_cast<float*>(hmalloc(size_t(rows_) * kUsed * sizeof(float), "step h_wts"));
+        for (int p = 0; p < 2; ++p) {
+            h_x_def_[p] = static_cast<float*>(hmalloc(size_t(rows_) * kEmbd * sizeof(float), "step h_x_def"));
+            h_cpu_def_[p] = static_cast<float*>(hmalloc(size_t(rows_) * kEmbd * sizeof(float), "step h_cpu_def"));
+        }
+
+        wlogits_rows_ = rows_;
+        wlogits_ = static_cast<float*>(dmalloc(size_t(rows_) * kVocab * sizeof(float), "step wlogits"));
+        h_wlogits_ = static_cast<float*>(hmalloc(size_t(rows_) * kVocab * sizeof(float), "step h_wlogits"));
+        d_picks_ = static_cast<strata::poly::Likeliest*>(
+            dmalloc(size_t(rows_) * sizeof(strata::poly::Likeliest), "step d_picks"));
+        h_picks_ = static_cast<strata::poly::Likeliest*>(
+            hmalloc(size_t(rows_) * sizeof(strata::poly::Likeliest), "step h_picks"));
+
+        float* head_w = static_cast<float*>(dmalloc(size_t(kVocab) * kEmbd * sizeof(float), "step head"));
+        float* h_head = static_cast<float*>(g::host_view(head_w));
+        for (int v = 0; v < kVocab; ++v)
+            for (int c = 0; c < kEmbd; ++c)
+                h_head[size_t(v) * kEmbd + c] = 0.12f * std::cos(float(v * 7 + c * 5) * 0.19f + 0.1f);
+        output_ = {head_w, 0u, kEmbd, kVocab, 1.0f};
+
+        metal_bell_slots_ = kMoeLayers;
+        d_metal_bell_ = static_cast<strata::poly::MetalBellSlot*>(
+            dmalloc(size_t(kMoeLayers) * sizeof(strata::poly::MetalBellSlot), "step bell meta"));
+        h_metal_bell_ = static_cast<strata::poly::MetalBellSlot*>(g::host_view(d_metal_bell_));
+        std::memset(h_metal_bell_, 0, size_t(kMoeLayers) * sizeof(strata::poly::MetalBellSlot));
+        d_bell_ids_ = static_cast<int32_t*>(
+            dmalloc(size_t(strata::poly::kMetalBellMaxJobs) * sizeof(int32_t), "step bell ids"));
+        const size_t bell_row_bytes = size_t(strata::poly::kMetalBellMaxRows) * kEmbd * sizeof(float);
+        for (int p = 0; p < 2; ++p) {
+            d_bell_x_[p] = static_cast<float*>(dmalloc(bell_row_bytes, "step bell x"));
+            h_bell_x_[p] = static_cast<float*>(g::host_view(d_bell_x_[p]));
+            d_bell_cpu_def_[p] = static_cast<float*>(dmalloc(bell_row_bytes, "step bell def"));
+            h_bell_cpu_def_[p] = static_cast<float*>(g::host_view(d_bell_cpu_def_[p]));
+        }
+        d_bell_cpu_ = static_cast<float*>(dmalloc(bell_row_bytes, "step bell cpu"));
+        h_bell_cpu_ = static_cast<float*>(g::host_view(d_bell_cpu_));
+        metal_bell_ready_ = true;
+
+        auto fill_q8_matrix = [](uint8_t* dst, int seed) {
+            const uint16_t fp16_small = 0x2400; // 2^-6 = 0.015625
+            for (int row = 0; row < kFf; ++row) {
+                for (int blk = 0; blk < kEmbd / 32; ++blk) {
+                    uint8_t* b = dst + (size_t(row) * (kEmbd / 32) + size_t(blk)) * 34;
+                    std::memcpy(b, &fp16_small, 2);
+                    for (int q = 0; q < 32; ++q) {
+                        const int v = ((seed * 17 + row * 7 + blk * 13 + q * 3) % 15) - 7;
+                        b[2 + q] = static_cast<uint8_t>(static_cast<int8_t>(v));
+                    }
+                }
+            }
+        };
+
+        host_exp_.assign(size_t(kLayers) * kExperts * 3 * kMatBytes, 0);
+        const size_t total_cached = size_t(kMoeLayers) * 2;
+        exp_ = static_cast<uint8_t*>(dmalloc(total_cached * kSlotBytes + 256, "step exp arena"));
+        std::memset(g::host_view(exp_), 0, total_cached * kSlotBytes + 256);
+
+        layers_.resize(kLayers);
+        clamp_exp_.assign(kLayers, INFINITY);
+        clamp_shexp_.assign(kLayers, INFINITY);
+        use_.assign(size_t(kLayers) * kExperts, 0);
+        dense_bias_.resize(kLayers, nullptr);
+        route_logits_.resize(kLayers, nullptr);
+
+        size_t arena_off = 0;
+        for (int il = 0; il < kLayers; ++il) {
+            Layer& L = layers_[il];
+            L.fixed = true;
+            std::vector<float> bias(kEmbd);
+            for (int i = 0; i < kEmbd; ++i) bias[i] = 0.01f * float(il + 1) * std::cos(float(i) * 0.29f + float(il));
+            dense_bias_[il] = static_cast<float*>(dmalloc(kEmbd * sizeof(float), "step dense bias"));
+            std::memcpy(g::host_view(dense_bias_[il]), bias.data(), kEmbd * sizeof(float));
+
+            if (il == 0 || il == kLayers - 1) {
+                L.moe = false;
+                continue;
+            }
+            L.moe = true;
+            L.gu_type = L.u_type = L.d_type = kTestQ8_0;
+            L.gu_bytes = L.u_bytes = L.d_bytes = kMatBytes;
+            L.gu_stride = L.u_stride = kMatBytes;
+            L.slot_bytes = kSlotBytes;
+            L.slot.assign(kExperts, nullptr);
+
+            uint8_t* layer_base = host_exp_.data() + size_t(il) * kExperts * 3 * kMatBytes;
+            L.exp_gate = layer_base;
+            L.exp_up = layer_base + size_t(kExperts) * kMatBytes;
+            L.exp_down = layer_base + size_t(2 * kExperts) * kMatBytes;
+
+            for (int e = 0; e < kExperts; ++e) {
+                fill_q8_matrix(const_cast<uint8_t*>(L.exp_gate) + size_t(e) * kMatBytes, il * 31 + e * 3 + 1);
+                fill_q8_matrix(const_cast<uint8_t*>(L.exp_up) + size_t(e) * kMatBytes, il * 31 + e * 3 + 2);
+                fill_q8_matrix(const_cast<uint8_t*>(L.exp_down) + size_t(e) * kMatBytes, il * 31 + e * 3 + 3);
+            }
+            for (int e = 0; e < 2; ++e) {
+                uint8_t* dst = exp_ + arena_off;
+                arena_off += kSlotBytes;
+                uint8_t* hv = static_cast<uint8_t*>(g::host_view(dst));
+                std::memcpy(hv, L.exp_gate + size_t(e) * kMatBytes, kMatBytes);
+                std::memcpy(hv + kMatBytes, L.exp_up + size_t(e) * kMatBytes, kMatBytes);
+                std::memcpy(hv + 2 * kMatBytes, L.exp_down + size_t(e) * kMatBytes, kMatBytes);
+                L.slot[e] = dst;
+                ++cached_;
+            }
+
+            std::vector<float> rl(size_t(rows_) * kExperts);
+            for (int r = 0; r < rows_; ++r) {
+                const bool odd = ((il + r) & 1) != 0;
+                float* row = rl.data() + size_t(r) * kExperts;
+                row[0] = odd ? 1.0f : 4.0f;
+                row[1] = odd ? 4.0f : 1.0f;
+                row[2] = odd ? 0.5f : 3.0f;
+                row[3] = odd ? 3.0f : 0.5f;
+            }
+            route_logits_[il] = static_cast<float*>(dmalloc(rl.size() * sizeof(float), "step rlogits"));
+            std::memcpy(g::host_view(route_logits_[il]), rl.data(), rl.size() * sizeof(float));
+        }
+        seqs_.resize(kSeqs);
+        for (int s = 0; s < kSeqs; ++s) {
+            seqs_[s].pos = 0;
+            seqs_[s].kv_rows = 64;
+            seqs_[s].kv_reach = 0;
+        }
+    }
+
+    void reset_positions() {
+        pos_ = 0;
+        for (auto& q : seqs_) q.pos = 0;
+    }
+
+    std::vector<float> step_and_read(const std::vector<int>& seqs, const std::vector<int32_t>& toks, int defer_rank) {
+        reset_positions();
+        opt_.defer_rank = defer_rank;
+        step(seqs.data(), toks.data(), int(seqs.size()));
+        std::vector<float> out(seqs.size() * kVocab);
+        for (size_t i = 0; i < seqs.size(); ++i)
+            std::memcpy(out.data() + i * kVocab, logits_of(int(i)), kVocab * sizeof(float));
+        return out;
+    }
+
+    void invalidate() { metal_invalidate_graphs(); }
+    void reset_stats() { stats_ = {}; }
+    void set_rec_short(bool v) {
+        rec_short_ = v;
+        if (!v) rec_off_ = 0;
+    }
+    void set_fail_after_first_chunk(bool v) { fail_after_first_chunk_ = v; }
+    void set_workers(int threads) { workers_ = std::make_shared<strata::poly::Workers>(threads); }
+    bool test_in_step_bell_on(int n, int defer_rank) {
+        const int prev_defer = opt_.defer_rank;
+        const bool prev_step = in_step_;
+        opt_.defer_rank = defer_rank;
+        in_step_ = true;
+        const bool ok = bell_on(n);
+        in_step_ = prev_step;
+        opt_.defer_rank = prev_defer;
+        return ok;
+    }
+    void set_cache_bias(float cb) {
+        opt_.cache_bias = cb;
+        if (cb > 0.f) bias_rl_.assign(kExperts, 0.f);
+        else bias_rl_.clear();
+    }
+    size_t step_pass_count() const { return step_passes_.size(); }
+    size_t step_used_count() const { return step_used_.size(); }
+    size_t chunk_slot_count() const { return metal_bell_chunk_slots_.size(); }
+    size_t graph_count() const { return graphs_.size(); }
+    bool has_null_step_pass() const {
+        for (const auto& [k, g] : step_passes_)
+            if (!g) return true;
+        return false;
+    }
+    std::vector<std::pair<int, int>> sorted_chunk_slots() const {
+        std::vector<std::pair<int, int>> out;
+        for (const auto& [gptr, range] : metal_bell_chunk_slots_) out.push_back(range);
+        std::sort(out.begin(), out.end());
+        return out;
+    }
+    void run_trim_step_graphs(size_t keep, bool all) { trim_step_graphs(keep, all); }
+    // Simulate partial chunk corruption: drop one chunk from step_passes_ (destroying it) or erase a slot entry.
+    void corrupt_remove_middle_chunk() {
+        for (auto it = step_passes_.begin(); it != step_passes_.end(); ++it) {
+            if (!it->second) continue;
+            auto sit = metal_bell_chunk_slots_.find(it->second);
+            if (sit != metal_bell_chunk_slots_.end() && sit->second.first > 0) {
+                void* g = it->second;
+                step_passes_.erase(it);
+                graphs_.erase(std::remove(graphs_.begin(), graphs_.end(), g), graphs_.end());
+                rec_made_.erase(g);
+                step_used_.erase(g);
+                metal_bell_chunk_slots_.erase(g);
+                ck(g::graph_exec_destroy(static_cast<g::GraphExec>(g)));
+                return;
+            }
+        }
+    }
+    void corrupt_erase_one_chunk_slot() {
+        if (!metal_bell_chunk_slots_.empty()) metal_bell_chunk_slots_.erase(metal_bell_chunk_slots_.begin());
+    }
+
+protected:
+    void on_end_capture() override {
+        if (fail_after_first_chunk_) {
+            rec_short_ = true;
+            fail_after_first_chunk_ = false;
+        }
+    }
+    bool bells() const override { return true; }
+    bool batch_heads() const override { return true; }
+    bool tail_by_rows() const override { return tail_by_rows_flag; }
+    bool metal_bell_defer_ok() const override { return bell_defer_ok_flag; }
+    bool card_cache_bias() const override { return true; }
+    void slots_moved() override {
+        if (!(opt_.cache_bias > 0.f)) return;
+        const size_t ne = size_t(n_expert_);
+        std::vector<float> b(layers_.size() * ne, 0.f);
+        for (size_t il = 0; il < layers_.size(); ++il) {
+            const Layer& L = layers_[il];
+            if (!L.moe) continue;
+            const size_t nslot = std::min(ne, L.slot.size());
+            for (size_t e = 0; e < nslot; ++e)
+                if (L.slot[e]) b[il * ne + e] = opt_.cache_bias;
+        }
+        if (!cache_b_) cache_b_ = static_cast<float*>(dmalloc(b.size() * sizeof(float), "step cache_b"));
+        h2d(cache_b_, b.data(), b.size() * sizeof(float));
+        ck(g::stream_synchronize(static_cast<g::Stream>(st_)));
+    }
+    void alloc_caches() override {}
+    void load_geometry() override {}
+    void load_layer(int) override {}
+    size_t recurrent_floats() const override { return 0; }
+    size_t card_row_bytes() const override { return 0; }
+    void save_card_rows(int64_t, int64_t, uint8_t*) override {}
+    void load_card_rows(const uint8_t*, int64_t, int64_t, int64_t, int64_t) override {}
+    void assign_scratch() override {}
+    int widest() const override { return kEmbd; }
+    int streams() const override { return 1; }
+    void output_rows(int r0, int m, float* dst) override {
+        strata::poly::copy2(r_ + size_t(r0) * kEmbd, dst, m * kEmbd, nullptr, nullptr, 0, st_);
+    }
+    void save_layer(int, int64_t, uint8_t*) override {}
+
+    void layer_head(Layer& L, int il, int n) override {
+        if (!L.moe) {
+            for (int r = 0; r < n; ++r)
+                strata::poly::axpy(dense_bias_[il], 1.0f, r_ + size_t(r) * kEmbd, kEmbd, true, st_);
+            return;
+        }
+        strata::poly::copy2(r_, xn_, n * kEmbd, route_logits_[il], rl_, n * kExperts, st_);
+        strata::kernels::native_quantize_q8_1(xn_, xq_, kEmbd, n, st_);
+        strata::poly::copy2(rl_, h_rl_, n * kExperts, xn_, h_x_, n * kEmbd, st_);
+    }
+    bool route_card(int il, int n, int32_t* ids, float* w) override {
+        if (opt_.cache_bias > 0.f && cache_b_ && !all_cached() && n < strata::poly::kStageRows) {
+            strata::poly::route_rows(rl_, kExperts, kUsed, n, strata::poly::kGateSoftmaxLogitAdd, 1.0f,
+                                     cache_b_ + size_t(il) * kExperts, nullptr, true, 0.0f, ids, w, st_);
+            return true;
+        }
+        strata::poly::route_rows(rl_, kExperts, kUsed, n, /*gate=*/0, 1.0f, nullptr, nullptr, true, 1.0f, ids, w, st_);
+        return true;
+    }
+    void route(int, const float* logits, int32_t, int* ids, float* w, float*) const override {
+        float mx = logits[0];
+        for (int e = 1; e < kExperts; ++e) mx = std::max(mx, logits[e]);
+        float p[kExperts];
+        float sum = 0.f;
+        for (int e = 0; e < kExperts; ++e) { p[e] = std::exp(logits[e] - mx); sum += p[e]; }
+        for (int e = 0; e < kExperts; ++e) p[e] /= sum;
+        int ord[kExperts] = {0, 1, 2, 3};
+        std::sort(ord, ord + kExperts, [&](int a, int b) { return p[a] != p[b] ? p[a] > p[b] : a < b; });
+        float wsum = 0.f;
+        for (int k = 0; k < kUsed; ++k) { ids[k] = ord[k]; w[k] = p[ord[k]]; wsum += w[k]; }
+        for (int k = 0; k < kUsed; ++k) w[k] /= wsum;
+    }
+    void moe_shared(const Layer&, int, int n) override {
+        ck(g::memset_async(fo_, 0, size_t(n) * kEmbd * sizeof(float), static_cast<g::Stream>(st_)));
+    }
+    void layer_tail(Layer&, int, int n) override {
+        strata::poly::axpy(fo_, 1.0f, r_, n * kEmbd, true, st_);
+    }
+
+private:
+    bool fail_after_first_chunk_ = false;
+    float* cache_b_ = nullptr;
+    std::vector<float> tok_table_;
+    std::vector<uint8_t> host_exp_;
+    std::vector<float*> dense_bias_;
+    std::vector<float*> route_logits_;
+};
+
+// Minimal fixture verifying Engine::alloc() skips step_snap_, step_h_, h_guesses_, and 2x logit_rows
+// when --batch-mtp is passed on draft_h_from_residual() models (Qwen4).
+class BatchMtpAllocEngine final : public strata::poly::Engine {
+public:
+    bool from_residual = true;
+    explicit BatchMtpAllocEngine(bool res) : from_residual(res) {
+        opt_.batch_mtp = true;
+        opt_.batch = 3;
+        opt_.window = 4;
+        opt_.max_context = 64;
+        opt_.prompt_batch = 8;
+        opt_.gpu_experts = false;
+        opt_.metal_balanced = true;
+        g::Stream stream; ck(g::stream_create(&stream)); st_ = stream;
+        n_embd_ = 64;
+        n_ff_ = 64;
+        n_ff_exp_ = 64;
+        n_ff_shexp_ = 64;
+        n_expert_ = 2;
+        n_used_ = 1;
+        n_vocab_ = 16;
+        n_layer_ = 1;
+        lo_ = 0;
+        hi_ = 1;
+        draft_ = true;
+        layers_.resize(1);
+        alloc();
+    }
+    bool has_step_snap() const { return step_snap_ != nullptr; }
+    bool has_step_h() const { return step_h_ != nullptr; }
+    bool has_h_guesses() const { return h_guesses_ != nullptr; }
+    int logit_rows_alloc() const { return wlogits_rows_; }
+
+protected:
+    bool draft_h_from_residual() const override { return from_residual; }
+    size_t recurrent_floats() const override { return 128; }
+    void alloc_caches() override {}
+    void load_geometry() override {}
+    void load_layer(int) override {}
+    size_t card_row_bytes() const override { return 0; }
+    void save_card_rows(int64_t, int64_t, uint8_t*) override {}
+    void load_card_rows(const uint8_t*, int64_t, int64_t, int64_t, int64_t) override {}
+    void assign_scratch() override {}
+    int widest() const override { return 64; }
+    int streams() const override { return 1; }
+    void layer_head(Layer&, int, int) override {}
+    void layer_tail(Layer&, int, int) override {}
+    void output_rows(int, int, float*) override {}
+    void route(int, const float*, int32_t, int*, float*, float*) const override {}
+    void moe_shared(const Layer&, int, int) override {}
+    void save_layer(int, int64_t, uint8_t*) override {}
 };
 
 int main() {
@@ -1659,6 +2092,275 @@ int main() {
                     "draft doorbell did not recover cleanly after bell_unwind()");
             require(vec_close(eng.read_logits(), logits_fb_ref, 1e-4f) && tok_after == tok_fb_ref,
                     "post-unwind draft doorbell output diverged from reference");
+        }
+        {
+            // Engine::step() Metal Doorbell: chunked & unchunked whole-pass recording, direct fallback on recording
+            // failure, bell_defer_ on vs off, GPU --cache-bias, and trim_step_graphs() eviction cleanup.
+            struct EnvGuard {
+                const char* key;
+                std::optional<std::string> prev;
+                explicit EnvGuard(const char* k) : key(k) {
+                    if (const char* v = std::getenv(k)) prev = std::string(v);
+                }
+                ~EnvGuard() {
+                    if (prev) setenv(key, prev->c_str(), 1);
+                    else unsetenv(key);
+                }
+            };
+            EnvGuard g_bell("STRATA_METAL_BELL"), g_force("STRATA_METAL_BELL_FORCE"), g_chunk("STRATA_METAL_BELL_CHUNK");
+            unsetenv("STRATA_METAL_BELL");
+            unsetenv("STRATA_METAL_BELL_FORCE");
+            unsetenv("STRATA_METAL_BELL_CHUNK");
+
+            auto vec_exact = [](const std::vector<float>& a, const std::vector<float>& b) {
+                if (a.size() != b.size()) return false;
+                for (size_t i = 0; i < a.size(); ++i)
+                    if (a[i] != b[i]) return false;
+                return true;
+            };
+            auto vec_close = [](const std::vector<float>& a, const std::vector<float>& b, float tol) {
+                if (a.size() != b.size()) return false;
+                for (size_t i = 0; i < a.size(); ++i)
+                    if (!std::isfinite(a[i]) || !std::isfinite(b[i]) || std::fabs(a[i] - b[i]) > tol) return false;
+                return true;
+            };
+
+            const std::vector<int> seqs4 = {0, 1, 2, 3};
+            const std::vector<int32_t> toks4 = {1, 3, 5, 7};
+            const std::vector<int> seqs2 = {0, 2};
+            const std::vector<int32_t> toks2 = {2, 6};
+
+            StepBellEngine eng;
+            // 0) Verify in_step_ Metal Doorbell gating without STRATA_METAL_BELL_FORCE=1 (< 12 workers vs >= 12 vs defer):
+            require(!eng.test_in_step_bell_on(2, /*defer_rank=*/-1),
+                    "in_step_ bell_on(2) must be false when defer_rank < 0 and workers < 12 without FORCE=1");
+            require(eng.test_in_step_bell_on(2, /*defer_rank=*/0),
+                    "in_step_ bell_on(2) must be true when defer_rank >= 0, !tail_by_rows(), and metal_bell_defer_ok()");
+            eng.tail_by_rows_flag = true;
+            require(!eng.test_in_step_bell_on(2, /*defer_rank=*/0),
+                    "in_step_ bell_on(2) must be false when tail_by_rows() is true and workers < 12");
+            eng.tail_by_rows_flag = false;
+            eng.bell_defer_ok_flag = false;
+            require(!eng.test_in_step_bell_on(2, /*defer_rank=*/0),
+                    "in_step_ bell_on(2) must be false when metal_bell_defer_ok() is false");
+            eng.bell_defer_ok_flag = true;
+            eng.set_workers(12);
+            require(eng.test_in_step_bell_on(2, /*defer_rank=*/-1),
+                    "in_step_ bell_on(2) must be true when workers >= 12 even with defer_rank < 0");
+            eng.set_workers(2);
+            setenv("STRATA_METAL_BELL_FORCE", "1", 1);
+            require(eng.test_in_step_bell_on(2, /*defer_rank=*/-1),
+                    "STRATA_METAL_BELL_FORCE=1 must enable in_step_ bell_on(2) for < 12 workers");
+            setenv("STRATA_METAL_BELL", "0", 1);
+            require(!eng.test_in_step_bell_on(2, /*defer_rank=*/-1),
+                    "STRATA_METAL_BELL=0 must still override STRATA_METAL_BELL_FORCE=1 during in_step_");
+
+            // Synchronous CPU references (STRATA_METAL_BELL=0) for defer_rank=-1 and defer_rank=1.
+            unsetenv("STRATA_METAL_BELL_FORCE");
+            setenv("STRATA_METAL_BELL", "0", 1);
+            const auto cpu_nodef = eng.step_and_read(seqs4, toks4, /*defer_rank=*/-1);
+            const auto cpu_def = eng.step_and_read(seqs4, toks4, /*defer_rank=*/1);
+            require(std::any_of(cpu_nodef.begin(), cpu_nodef.end(), [](float v) { return v != 0.f; }),
+                    "StepBellEngine CPU reference produced all zeros");
+
+            // 1) Unchunked Metal Doorbell in step() (STRATA_METAL_BELL_CHUNK=0): Step 1 warmup -> Step 2 record -> Step 3 replay.
+            //    Set STRATA_METAL_BELL_FORCE=1 to exercise non-deferred step() Metal Doorbell with 2 workers.
+            unsetenv("STRATA_METAL_BELL");
+            setenv("STRATA_METAL_BELL_FORCE", "1", 1);
+            setenv("STRATA_METAL_BELL_CHUNK", "0", 1);
+            eng.invalidate();
+            eng.reset_stats();
+            const auto warm = eng.step_and_read(seqs4, toks4, /*defer_rank=*/-1);
+            require(vec_close(warm, cpu_nodef, 1e-4f), "step() layer-by-layer Metal doorbell diverged from CPU reference");
+            require(eng.stats().gpu_experts == 40 && eng.stats().cpu_experts == 40 && eng.stats().deferred_experts == 0,
+                    "step() layer-by-layer Metal doorbell stats mismatch");
+
+            (void) eng.took_record();
+            eng.reset_stats();
+            const auto unchunk_nodef = eng.step_and_read(seqs4, toks4, /*defer_rank=*/-1);
+            require(eng.took_record() && eng.step_pass_count() == 1 && eng.chunk_slot_count() == 0,
+                    "step() unchunked Metal doorbell did not record single whole pass");
+            require(vec_close(unchunk_nodef, cpu_nodef, 1e-4f), "step() unchunked doorbell diverged from CPU reference");
+            require(eng.stats().gpu_experts == 40 && eng.stats().cpu_experts == 40 && eng.stats().deferred_experts == 0,
+                    "step() unchunked doorbell stats mismatch");
+
+            const auto unchunk_nodef_rep = eng.step_and_read(seqs4, toks4, /*defer_rank=*/-1);
+            require(!eng.took_record() && vec_exact(unchunk_nodef_rep, unchunk_nodef),
+                    "step() unchunked doorbell replay mismatch");
+
+            // Unchunked with bell_defer_ ON (--defer-rank 1): 9 layers defer rank-1 misses across 4 rows (36 deferred).
+            eng.reset_stats();
+            const auto unchunk_def = eng.step_and_read(seqs4, toks4, /*defer_rank=*/1);
+            require(eng.took_record(), "step() unchunked deferred doorbell did not record");
+            require(vec_close(unchunk_def, cpu_def, 1e-4f), "step() unchunked deferred doorbell diverged from CPU reference");
+            require(eng.stats().gpu_experts == 40 && eng.stats().cpu_experts == 40 && eng.stats().deferred_experts == 36,
+                    "step() unchunked deferred doorbell stats mismatch");
+
+            // 2) Chunked Metal Doorbell in step() (STRATA_METAL_BELL_CHUNK=4 -> 3 chunks: [0,4), [4,8), [8,10)).
+            eng.invalidate();
+            setenv("STRATA_METAL_BELL_CHUNK", "4", 1);
+            (void) eng.step_and_read(seqs4, toks4, /*defer_rank=*/-1); // rediscover L.card = 1
+            (void) eng.took_record();
+            eng.reset_stats();
+            const auto chunk_nodef = eng.step_and_read(seqs4, toks4, /*defer_rank=*/-1);
+            require(eng.took_record(), "step() chunked doorbell did not record");
+            require(eng.step_pass_count() == 3 && eng.chunk_slot_count() == 3 && !eng.has_null_step_pass(),
+                    "step() chunked doorbell did not record 3 chunk graphs");
+            const std::vector<std::pair<int, int>> want_slots = {{0, 4}, {4, 8}, {8, 10}};
+            require(eng.sorted_chunk_slots() == want_slots,
+                    "step() chunked doorbell slot ranges did not match [0,4), [4,8), [8,10)");
+            require(vec_exact(chunk_nodef, unchunk_nodef),
+                    "step() chunked doorbell (defer_rank=-1) was not bit-exact with unchunked");
+            require(eng.stats().gpu_experts == 40 && eng.stats().cpu_experts == 40 && eng.stats().deferred_experts == 0,
+                    "step() chunked doorbell (defer_rank=-1) stats mismatch");
+
+            const auto chunk_nodef_rep = eng.step_and_read(seqs4, toks4, /*defer_rank=*/-1);
+            require(!eng.took_record() && vec_exact(chunk_nodef_rep, unchunk_nodef),
+                    "step() chunked doorbell replay mismatch");
+
+            // Chunked with bell_defer_ ON (--defer-rank 1): runs without STRATA_METAL_BELL_FORCE=1 even with 2 workers!
+            unsetenv("STRATA_METAL_BELL_FORCE");
+            eng.reset_stats();
+            const auto chunk_def = eng.step_and_read(seqs4, toks4, /*defer_rank=*/1);
+            require(eng.took_record(), "step() chunked deferred doorbell did not record");
+            require(vec_exact(chunk_def, unchunk_def),
+                    "step() chunked doorbell (--defer-rank=1) was not bit-exact with unchunked");
+            require(eng.stats().gpu_experts == 40 && eng.stats().cpu_experts == 40 && eng.stats().deferred_experts == 36,
+                    "step() chunked doorbell (--defer-rank=1) stats mismatch");
+            const auto chunk_def_rep = eng.step_and_read(seqs4, toks4, /*defer_rank=*/1);
+            require(!eng.took_record() && vec_exact(chunk_def_rep, unchunk_def),
+                    "step() chunked doorbell (--defer-rank=1) replay mismatch");
+            setenv("STRATA_METAL_BELL_FORCE", "1", 1);
+
+            // 3) Direct fallback on recording failure (initial rec_short_ and mid-loop failure after chunk 0).
+            eng.invalidate();
+            setenv("STRATA_METAL_BELL_CHUNK", "4", 1);
+            (void) eng.step_and_read(seqs4, toks4, /*defer_rank=*/-1); // rediscover L.card = 1
+            (void) eng.took_record();
+            const size_t graphs_before_fail = eng.graph_count();
+
+            eng.set_rec_short(true);
+            eng.reset_stats();
+            const auto fb_init = eng.step_and_read(seqs4, toks4, /*defer_rank=*/-1);
+            require(!eng.took_record() && eng.step_pass_count() == 0 && eng.chunk_slot_count() == 0 &&
+                        !eng.has_null_step_pass() && eng.graph_count() == graphs_before_fail,
+                    "step() initial rec_short_ fallback leaked graphs or left stale entries");
+            require(vec_close(fb_init, unchunk_nodef, 1e-5f),
+                    "step() initial rec_short_ direct fallback diverged from unchunked doorbell");
+            require(eng.stats().gpu_experts == 40 && eng.stats().cpu_experts == 40 && eng.stats().deferred_experts == 0,
+                    "step() initial rec_short_ direct fallback stats mismatch");
+
+            eng.set_rec_short(false);
+            eng.set_fail_after_first_chunk(true);
+            eng.reset_stats();
+            const auto fb_mid = eng.step_and_read(seqs4, toks4, /*defer_rank=*/-1);
+            require(eng.step_pass_count() == 0 && eng.chunk_slot_count() == 0 && !eng.has_null_step_pass() &&
+                        eng.graph_count() == graphs_before_fail,
+                    "step() mid-loop recording failure leaked partial chunk graph");
+            require(vec_close(fb_mid, unchunk_nodef, 1e-5f),
+                    "step() mid-loop direct fallback diverged from unchunked doorbell");
+
+            // Unchunked direct fallback when rec_short_ == true.
+            (void) eng.took_record();   // clear sticky recorded_ from fb_mid's chunk 0 capture
+            setenv("STRATA_METAL_BELL_CHUNK", "0", 1);
+            eng.set_rec_short(true);
+            eng.reset_stats();
+            const auto fb_unchunk = eng.step_and_read(seqs4, toks4, /*defer_rank=*/-1);
+            require(!eng.took_record() && eng.step_pass_count() == 0 && !eng.has_null_step_pass() &&
+                        eng.graph_count() == graphs_before_fail,
+                    "step() unchunked rec_short_ fallback leaked graphs or stored null pass");
+            require(vec_close(fb_unchunk, unchunk_nodef, 1e-5f),
+                    "step() unchunked direct fallback diverged from unchunked doorbell");
+            require(eng.stats().gpu_experts == 40 && eng.stats().cpu_experts == 40,
+                    "step() unchunked direct fallback stats mismatch");
+
+            // Recovery after clearing rec_short_.
+            setenv("STRATA_METAL_BELL_CHUNK", "4", 1);
+            eng.set_rec_short(false);
+            (void) eng.took_record();
+            const auto recovered = eng.step_and_read(seqs4, toks4, /*defer_rank=*/-1);
+            require(eng.took_record() && eng.step_pass_count() == 3 && eng.chunk_slot_count() == 3 &&
+                        vec_exact(recovered, unchunk_nodef),
+                    "step() did not resume chunked recording cleanly after rec_short_ cleared");
+
+            // 4) GPU --cache-bias in Engine::step() with Metal Doorbell.
+            eng.invalidate();
+            eng.set_cache_bias(2.5f);
+            setenv("STRATA_METAL_BELL", "0", 1);
+            eng.reset_stats();
+            const auto cb_cpu = eng.step_and_read(seqs4, toks4, /*defer_rank=*/-1);
+            require(eng.stats().gpu_experts == 80 && eng.stats().cpu_experts == 0,
+                    "step() CPU cache_bias did not shift cold picks onto cached experts");
+
+            unsetenv("STRATA_METAL_BELL");
+            setenv("STRATA_METAL_BELL_CHUNK", "4", 1);
+            (void) eng.step_and_read(seqs4, toks4, /*defer_rank=*/-1); // rediscover L.card = 1
+            eng.reset_stats();
+            const auto cb_bell = eng.step_and_read(seqs4, toks4, /*defer_rank=*/-1);
+            require(eng.took_record() && eng.stats().gpu_experts == 80 && eng.stats().cpu_experts == 0,
+                    "step() Metal doorbell cache_bias did not shift cold picks onto cached GPU experts");
+            require(vec_close(cb_bell, cb_cpu, 1e-4f),
+                    "step() Metal doorbell cache_bias diverged from CPU route_cached()");
+            eng.set_cache_bias(0.f);
+
+            // 5) tail_by_rows() == true: bell_defer_ stays off, record_step()/step_used_ tracks chunks,
+            //    trim_step_graphs() evicts chunk sets atomically + erases metal_bell_chunk_slots_,
+            //    and partial eviction/missing slot metadata recovers cleanly without throwing or leaking.
+            eng.invalidate();
+            eng.tail_by_rows_flag = true;
+            setenv("STRATA_METAL_BELL_CHUNK", "4", 1);
+            (void) eng.step_and_read(seqs4, toks4, /*defer_rank=*/1); // rediscover L.card = 1
+            eng.run_trim_step_graphs(0, /*all=*/true);                // clear warmup rows_heads/rows_tails from step_used_
+            eng.reset_stats();
+            const auto tbr_4 = eng.step_and_read(seqs4, toks4, /*defer_rank=*/1);
+            require(eng.stats().deferred_experts == 0 && eng.stats().gpu_experts == 40 && eng.stats().cpu_experts == 40,
+                    "step() with tail_by_rows() unexpectedly enabled bell_defer_");
+            require(vec_exact(tbr_4, unchunk_nodef), "step() tail_by_rows() chunked doorbell diverged");
+            require(eng.step_pass_count() == 3 && eng.step_used_count() == 3 && eng.chunk_slot_count() == 3,
+                    "step() tail_by_rows() did not track chunk graphs in step_used_ and metal_bell_chunk_slots_");
+
+            // Record a second 3-chunk pass for seqs2 (total 6 chunks across 2 passes).
+            const auto tbr_2 = eng.step_and_read(seqs2, toks2, /*defer_rank=*/-1);
+            require(eng.step_pass_count() == 6 && eng.step_used_count() == 6 && eng.chunk_slot_count() == 6,
+                    "step() tail_by_rows() did not record second 3-chunk pass");
+
+            // trim_step_graphs(keep=4, all=false) tries to evict 2 of the older 3-chunk pass -> atomic sibling
+            // eviction must drop all 3 chunks of the older pass and clean metal_bell_chunk_slots_ completely!
+            eng.run_trim_step_graphs(4, /*all=*/false);
+            require(eng.step_pass_count() == 3 && eng.step_used_count() == 3 && eng.chunk_slot_count() == 3,
+                    "trim_step_graphs() did not evict older chunk set atomically and clean metal_bell_chunk_slots_");
+
+            // Partial chunk corruption (missing middle chunk): step() must purge remaining chunks and re-record cleanly!
+            eng.corrupt_remove_middle_chunk();
+            require(eng.step_pass_count() == 2 && eng.chunk_slot_count() == 2,
+                    "test setup did not remove middle chunk");
+            const auto tbr_2_rebuilt = eng.step_and_read(seqs2, toks2, /*defer_rank=*/-1);
+            require(vec_exact(tbr_2_rebuilt, tbr_2) && eng.step_pass_count() == 3 && eng.chunk_slot_count() == 3 &&
+                        eng.step_used_count() == 3,
+                    "step() did not cleanly recover from partial chunk eviction");
+
+            // Missing metal_bell_chunk_slots_ entry: step() must purge and re-record cleanly without throwing!
+            eng.corrupt_erase_one_chunk_slot();
+            const auto tbr_2_rebuilt2 = eng.step_and_read(seqs2, toks2, /*defer_rank=*/-1);
+            require(vec_exact(tbr_2_rebuilt2, tbr_2) && eng.step_pass_count() == 3 && eng.chunk_slot_count() == 3 &&
+                        eng.step_used_count() == 3,
+                    "step() did not cleanly recover from missing metal_bell_chunk_slots_ metadata");
+
+            // Full trim_step_graphs(0, all=true) must leave every step graph table empty.
+            eng.run_trim_step_graphs(0, /*all=*/true);
+            require(eng.step_pass_count() == 0 && eng.step_used_count() == 0 && eng.chunk_slot_count() == 0,
+                    "trim_step_graphs(0, true) left stale entries in step_passes_/step_used_/metal_bell_chunk_slots_");
+        }
+        {
+            // Verify Engine::alloc() skips wasted --batch-mtp buffers when draft_h_from_residual() is true (Qwen4).
+            BatchMtpAllocEngine q4_like(/*res=*/true);
+            require(!q4_like.has_step_snap() && !q4_like.has_step_h() && !q4_like.has_h_guesses() &&
+                        q4_like.logit_rows_alloc() == 4,
+                    "draft_h_from_residual() model still allocated unused --batch-mtp buffers");
+            BatchMtpAllocEngine standard_mtp(/*res=*/false);
+            require(standard_mtp.has_step_snap() && standard_mtp.has_step_h() && standard_mtp.has_h_guesses() &&
+                        standard_mtp.logit_rows_alloc() == 8,
+                    "non-residual MTP model failed to allocate --batch-mtp buffers");
         }
         std::puts("Metal KV growth, rollback, graphs, sequences and memory reserve: OK");
     } catch (const std::exception& e) { std::fprintf(stderr, "%s\n", e.what()); return 1; }

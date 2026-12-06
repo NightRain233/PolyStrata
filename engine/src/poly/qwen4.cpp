@@ -1671,6 +1671,45 @@ void Qwen4::gdn(Block& B, int n) {
         lin(B.wo, gated_, ao_, n, q_wo ? q8_ : nullptr);
         return;
     }
+#if defined(STRATA_GPU_METAL)
+    if (rows_of_ && opt_.metal_optimize && B.wqkv_gate.p && B.beta_alpha.p && s_dim_ == 128 && n < 16) {
+        SeqStates conv, delta;
+        bool fits = true;
+        for (int i = 0, m; i < n; i += m) {
+            const int s = rows_of_[i].seq;
+            m = i + 1 < n && rows_of_[i + 1].seq == s ? 2 : 1;
+            if (conv.n >= 16) {
+                fits = false;
+                break;
+            }
+            float* snap = rows_of_[i].snap;
+            for (SeqStates* q : {&conv, &delta}) {
+                q->first[q->n] = i;
+                q->rows[q->n] = m;
+            }
+            conv.state[conv.n] = seq_state(s, B.past);
+            conv.snap[conv.n++] = snap ? snap + (B.past - state_) : nullptr;
+            delta.state[delta.n] = seq_state(s, B.s);
+            delta.snap[delta.n++] = snap ? snap + (B.s - state_) : nullptr;
+        }
+        if (fits && conv.n >= 1 && conv.n <= 16) {
+            const Dev* ws[2] = {&B.wqkv_gate, &B.beta_alpha};
+            float* ys[2] = {qkv_gate_, beta_alpha_};
+            if (!lin_mixed(ws, ys, 2, n)) {
+                lin(B.wqkv_gate, xn_, qkv_gate_, n, xq_);
+                lin(B.beta_alpha, xn_, beta_alpha_, n, xq_);
+            }
+            const bool q_wo = B.wo.p && B.wo.type != kTypeF32 && B.wo.type != kTypeBF16 &&
+                              !(mmq_ && n >= kStageRows && Mmq::fits((int) B.wo.type, B.wo.n_out, B.wo.n_in)) &&
+                              (d_inner_ % 32 == 0);
+            q4_gdn_decode_fused_seqs(qkv_gate_, beta_alpha_, fp(B.conv), conv, qkv_, alpha_, beta_,
+                                     fp(B.dt), fp(B.a), delta, fp(B.o_norm), gated_, q_wo ? q8_ : nullptr,
+                                     s_dim_, v_heads_, k_heads_, n, rms_eps_, st_, rec_n_);
+            lin(B.wo, gated_, ao_, n, q_wo ? q8_ : nullptr);
+            return;
+        }
+    }
+#endif
 
     float* proj = proj_;
     float* z = z_;

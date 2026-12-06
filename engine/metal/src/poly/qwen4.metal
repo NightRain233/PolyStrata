@@ -16,6 +16,24 @@ struct Q4Args {
     int pad;
 };
 
+struct Q4GdnSeqsArgs {
+    device void* p[10];
+    device void* state[16];
+    device void* snap[16];
+    ulong stride;
+    int first[16];
+    int rows[16];
+    int s_dim;
+    int v_heads;
+    int k_heads;
+    int total_rows;
+    int n_seqs;
+    int conv_dim;
+    float eps;
+    uint pad;
+};
+static_assert(sizeof(Q4GdnSeqsArgs) == 504, "Q4GdnSeqsArgs size mismatch");
+
 constant int kIdxRawRing = 32;
 constant int kQsaChunk = 64;
 constant float kHalfMax = 65504.0f;
@@ -1846,6 +1864,162 @@ kernel void q4_gdn_out_sigmoid_quant_kernel(constant Q4Args& a [[buffer(0)]],
 
 template [[host_name("q4_gdn_out_sigmoid_quant_0")]] kernel decltype(q4_gdn_out_sigmoid_quant_kernel<false>) q4_gdn_out_sigmoid_quant_kernel<false>;
 template [[host_name("q4_gdn_out_sigmoid_quant_1")]] kernel decltype(q4_gdn_out_sigmoid_quant_kernel<true>) q4_gdn_out_sigmoid_quant_kernel<true>;
+
+// Multi-sequence fused GDN decode kernels (Engine::step(), up to 16 sequences, s_dim == 128).
+// Kernel 1: Conv4+SiLU + Q/K L2 norm per sequence + alpha/beta gates across all total_rows.
+// Grid: {conv_heads + 1, n_seqs, 1}, Threads: 128.
+kernel void q4_gdn_conv_l2_gates_seqs_kernel(constant Q4GdnSeqsArgs& a [[buffer(0)]],
+                                             uint2 group [[threadgroup_position_in_grid]],
+                                             uint d [[thread_index_in_threadgroup]]) {
+    const int s_dim = a.s_dim;
+    const int v_heads = a.v_heads;
+    const int k_heads = a.k_heads;
+    const int total_rows = a.total_rows;
+    const float eps = a.eps;
+    const int conv_heads = 2 * k_heads + v_heads;
+    const int b = int(group.x);
+    const int si = int(group.y);
+
+    if (b == conv_heads) {
+        if (si != 0) return;
+        device const float* beta_alpha = static_cast<device const float*>(a.p[1]);
+        device float* alpha_out = static_cast<device float*>(a.p[4]);
+        device float* beta_out = static_cast<device float*>(a.p[5]);
+        device const float* dt = static_cast<device const float*>(a.p[6]);
+        device const float* a_vec = static_cast<device const float*>(a.p[7]);
+        const int total = total_rows * v_heads;
+        for (int at = int(d); at < total; at += s_dim) {
+            const int t = at / v_heads;
+            const int h = at - t * v_heads;
+            device const float* ba = beta_alpha + ulong(t) * ulong(2 * v_heads);
+            const float raw_b = ba[h];
+            const float raw_a = ba[v_heads + h];
+            const float g = raw_a + dt[h];
+            alpha_out[at] = exp((g > 20.0f ? g : log(1.0f + exp(g))) * a_vec[h]);
+            beta_out[at] = q4_sig(raw_b);
+        }
+        return;
+    }
+
+    if (si >= a.n_seqs) return;
+    threadgroup float part[4];
+    const int conv_dim = a.conv_dim;
+    const int d_inner = v_heads * s_dim;
+    const ulong qg_stride = ulong(conv_dim + d_inner);
+    const int c = b * s_dim + int(d);
+    const bool is_q = (b < k_heads);
+    const bool is_qk = (b < 2 * k_heads);
+    const float q_scale = rsqrt(float(s_dim));
+
+    const int first = a.first[si];
+    const int m = a.rows[si];
+    device const float* qkv_gate = static_cast<device const float*>(a.p[0]);
+    device const float* wc = static_cast<device const float*>(a.p[2]) + ulong(c) * 4ul;
+    device float* st = static_cast<device float*>(a.state[si]) + ulong(c) * 3ul;
+    device float* qkv_out = static_cast<device float*>(a.p[3]);
+    device float* snap_past = static_cast<device float*>(a.snap[si]);
+
+    const float w0 = wc[0], w1 = wc[1], w2 = wc[2], w3 = wc[3];
+    float s0 = st[0], s1 = st[1], s2 = st[2];
+
+    for (int t = 0; t < m; ++t) {
+        const int row = first + t;
+        const float v = qkv_gate[ulong(row) * qg_stride + ulong(c)];
+        const float sum = s0 * w0 + s1 * w1 + s2 * w2 + v * w3;
+        s0 = s1;
+        s1 = s2;
+        s2 = v;
+        if (snap_past != nullptr && t == 0) {
+            device float* dst = snap_past + ulong(c) * 3ul;
+            dst[0] = s0;
+            dst[1] = s1;
+            dst[2] = s2;
+        }
+        float y = sum * q4_sig(sum);
+        if (is_qk) {
+            const float ss = block_sum_128(y * y, part, d);
+            y *= rsqrt(ss + eps);
+            if (is_q) y *= q_scale;
+        }
+        qkv_out[ulong(row) * ulong(conv_dim) + ulong(c)] = y;
+    }
+    st[0] = s0;
+    st[1] = s1;
+    st[2] = s2;
+}
+
+// Kernel 2: Register-resident state update for up to 16 sequences (4 columns = 128 threads per TG).
+// Grid: {v_heads * 32, n_seqs, 1}, Threads: 128.
+kernel void q4_gdn_state_reg_128_seqs_kernel(constant Q4GdnSeqsArgs& a [[buffer(0)]],
+                                             uint2 group [[threadgroup_position_in_grid]],
+                                             uint tid [[thread_index_in_threadgroup]]) {
+    const int dim = 128;
+    const int n_head = a.v_heads;
+    const int k_heads = a.k_heads;
+    const int si = int(group.y);
+    if (si >= a.n_seqs) return;
+    const int first = a.first[si];
+    const int m = a.rows[si];
+    const int tg = int(group.x);
+    const int per_head = dim / 4;   // 32 threadgroups per head
+    const int h = tg / per_head;
+    const int hk = h % k_heads;
+    const int j = (tg % per_head) * 4 + int(tid >> 5u);
+    const uint lane = tid & 31u;
+    if (j >= dim) return;
+
+    device const float* qkv = static_cast<device const float*>(a.p[3]);
+    device const float* decay = static_cast<device const float*>(a.p[4]);
+    device const float* share = static_cast<device const float*>(a.p[5]);
+    device float* s = static_cast<device float*>(a.state[si]);
+    device float* out = static_cast<device float*>(a.p[8]);
+    device float* snap = static_cast<device float*>(a.snap[si]);
+
+    const ulong keys = ulong(dim) * ulong(k_heads);
+    const ulong d_inner = ulong(dim) * ulong(n_head);
+    const ulong row_n = 2ul * keys + d_inner;
+    const ulong mine = (ulong(h) * ulong(dim) + ulong(j)) * ulong(dim);
+    device float* col = s + mine;
+
+    float c[4];
+#pragma clang loop unroll(full)
+    for (int k = 0; k < 4; ++k) c[k] = col[lane + uint(k) * 32u];
+
+    for (int t = 0; t < m; ++t) {
+        const int row = first + t;
+        device const float* x = qkv + ulong(row) * row_n;
+        float q[4], kk[4];
+#pragma clang loop unroll(full)
+        for (int k = 0; k < 4; ++k) {
+            q[k] = x[ulong(hk) * ulong(dim) + lane + uint(k) * 32u];
+            kk[k] = x[keys + ulong(hk) * ulong(dim) + lane + uint(k) * 32u];
+        }
+        const float v = x[2ul * keys + ulong(h) * ulong(dim) + ulong(j)];
+        const float dc = decay[ulong(row) * ulong(n_head) + ulong(h)];
+        const float sh = share[ulong(row) * ulong(n_head) + ulong(h)];
+
+        float sk = 0.0f;
+#pragma clang loop unroll(full)
+        for (int k = 0; k < 4; ++k) sk = fma(dc * c[k], kk[k], sk);
+        sk = simd_sum(sk);
+        const float delta = (v - sk) * sh;
+
+        float o = 0.0f;
+        device float* sn = (snap != nullptr && t == 0) ? (snap + mine) : nullptr;
+#pragma clang loop unroll(full)
+        for (int k = 0; k < 4; ++k) {
+            const uint i = lane + uint(k) * 32u;
+            const float nv = fma(dc, c[k], kk[k] * delta);
+            c[k] = nv;
+            if (sn) sn[i] = nv;
+            o = fma(nv, q[k], o);
+        }
+        o = simd_sum(o);
+        if (lane == 0u) out[ulong(row) * d_inner + ulong(h) * ulong(dim) + ulong(j)] = o;
+    }
+#pragma clang loop unroll(full)
+    for (int k = 0; k < 4; ++k) col[lane + uint(k) * 32u] = c[k];
+}
 
 // ---- 6. Fused Shared-Expert Scalar Gate + In-Place Multiply ----
 
