@@ -103,6 +103,7 @@ protected:
     float* carried(int i) override;
     void save_run(int il, int64_t pos, uint8_t* dst) override;
     void output_rows(int first, int rows, float* h) override;
+    const void* output_rows_q8(int first, int rows, float* h, void* xq_out) override;
     void finish_logits(float* logits, int rows) override;
     void route(int il, const float* logits, int32_t token, int* ids, float* w, float* tmp) const override;
     void route_cached(const Layer& L, int il, const float* logits, int32_t token, int* ids, float* w,

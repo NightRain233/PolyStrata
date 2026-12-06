@@ -61,6 +61,7 @@ struct Resources {
     const Access* modes = nullptr;      // optional per-pointer access mode (defaults to RW)
     const size_t* sizes = nullptr;      // optional per-pointer byte span (0 => [offset, alloc->bytes))
     bool indirect_readonly = true;      // pointer-table targets are read-only by default (weight tables)
+    const void* indirect_table2 = nullptr;  // optional second pointer-table dependency (e.g. split gate/up)
 };
 Error register_indirect(const void* table, const void* const* pointers, size_t count);
 

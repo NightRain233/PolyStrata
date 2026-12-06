@@ -53,14 +53,24 @@ struct dot_q8_0 {
         return float(b->d)*s;
     }
 };
-struct dot_q2_0 {   // 2-bit codes, the lowest first, minus 1
-    enum { kSum=1 };
-    static float run(device const block_q2_0* b,short il,thread const float* xv,float xs) {
+#define Q2_0_ENTRY(b) half4(half(((b)&3)-1),half((((b)>>2)&3)-1),half((((b)>>4)&3)-1),half((((b)>>6)&3)-1))
+#define Q2_0_4(b)  Q2_0_ENTRY((b)+0),Q2_0_ENTRY((b)+1),Q2_0_ENTRY((b)+2),Q2_0_ENTRY((b)+3)
+#define Q2_0_16(b) Q2_0_4((b)+0),Q2_0_4((b)+4),Q2_0_4((b)+8),Q2_0_4((b)+12)
+#define Q2_0_64(b) Q2_0_16((b)+0),Q2_0_16((b)+16),Q2_0_16((b)+32),Q2_0_16((b)+48)
+constexpr constant static half4 kq2_0_lut[256]={Q2_0_64(0),Q2_0_64(64),Q2_0_64(128),Q2_0_64(192)};
+#undef Q2_0_64
+#undef Q2_0_16
+#undef Q2_0_4
+#undef Q2_0_ENTRY
+struct dot_q2_0 {   // 2-bit codes, the lowest first, minus 1 (2 KB LUT removes kSum and 16 scalar shifts)
+    enum { kSum=0 };
+    static float run(device const block_q2_0* b,short il,thread const float* xv,float) {
         device const ushort* q=reinterpret_cast<device const ushort*>(b->qs+4*il);
-        const uint v=uint(q[0])|(uint(q[1])<<16);
-        float s=0;
-        for(int j=0;j<16;++j) s+=float((v>>(2*j))&3)*xv[j];
-        return float(b->d)*(s-xs);
+        const uchar4 b4=as_type<uchar4>(uint(q[0])|(uint(q[1])<<16));
+        return float(b->d)*(dot(float4(kq2_0_lut[b4[0]]),float4(xv[0],xv[1],xv[2],xv[3]))+
+                            dot(float4(kq2_0_lut[b4[1]]),float4(xv[4],xv[5],xv[6],xv[7]))+
+                            dot(float4(kq2_0_lut[b4[2]]),float4(xv[8],xv[9],xv[10],xv[11]))+
+                            dot(float4(kq2_0_lut[b4[3]]),float4(xv[12],xv[13],xv[14],xv[15])));
     }
 };
 struct dot_nvfp4 {
@@ -89,6 +99,21 @@ struct dot_q4_K {
         return float(b->d)*float(sc[0])*s-float(b->dmin)*float(sc[1])*xs;
     }
 };
+struct dot_q5_K {
+    enum { kSum=1 };
+    static float run(device const block_q5_K* b,short il,thread const float* xv,float xs) {
+        const uchar2 sc=get_scale_min_k4_just2((il/4)*2,(il&3)/2,b->scales);
+        device const uint* qp=reinterpret_cast<device const uint*>(b->qs+32*(il/4)+16*(il&1));   // 176-byte blocks
+        device const uint* hp=reinterpret_cast<device const uint*>(b->qh+16*(il&1));
+        const uint sh=(il&2)?4u:0u,hsh=uint(il/2);
+        float s=0;
+        for(int i=0;i<4;++i) {
+            const uchar4 c=as_type<uchar4>(((qp[i]>>sh)&0x0F0F0F0Fu)|(((hp[i]>>hsh)&0x01010101u)<<4));
+            s+=dot(float4(c),float4(xv[4*i],xv[4*i+1],xv[4*i+2],xv[4*i+3]));
+        }
+        return float(b->d)*float(sc[0])*s-float(b->dmin)*float(sc[1])*xs;
+    }
+};
 struct dot_q6_K {   // dequantize_q6_K's 6-bit codes, four a word, minus 32
     enum { kSum=1 };
     static float run(device const block_q6_K* b,short il,thread const float* xv,float xs) {
@@ -102,7 +127,7 @@ struct dot_q6_K {   // dequantize_q6_K's 6-bit codes, four a word, minus 32
         for(int i=0;i<4;++i) {
             const uint low=(uint(ql[2*i])|(uint(ql[2*i+1])<<16))&mask2,high=(uint(qh[2*i])|(uint(qh[2*i+1])<<16))&mask1;
             const uchar4 c=as_type<uchar4>(((high<<shl_h)>>shr_h)|(low>>shr_l));
-            s+=float(c[0])*xv[4*i]+float(c[1])*xv[4*i+1]+float(c[2])*xv[4*i+2]+float(c[3])*xv[4*i+3];
+            s+=dot(float4(c),float4(xv[4*i],xv[4*i+1],xv[4*i+2],xv[4*i+3]));
         }
         return float(b->d)*sc*(s-32*xs);
     }
@@ -118,16 +143,33 @@ static inline float signed_grid8_v4(uint2 g,uint signs,float4 x0,float4 x1) {
 static inline float signed_grid8(uint2 g,uint signs,thread const float* xv) {
     return signed_grid8_v4(g,signs,float4(xv[0],xv[1],xv[2],xv[3]),float4(xv[4],xv[5],xv[6],xv[7]));
 }
+// four grid bytes (one word) times xv with the signs' low four bits flipping xv's (vectorized float4 dot)
+static inline float signed_grid4(uint g,uint signs,thread const float* xv) {
+    const float4 g0=float4(as_type<uchar4>(g));
+    const float4 x0=float4(xv[0],xv[1],xv[2],xv[3]);
+    const bool4 s0=bool4((signs&1u)!=0u,(signs&2u)!=0u,(signs&4u)!=0u,(signs&8u)!=0u);
+    return dot(g0,select(x0,-x0,s0));
+}
 struct dot_iq2_s {
     enum { kSum=0 };
     static float run(device const block_iq2_s* b,short il,thread const float* xv,float) {
-        const int ib32=il/2,h=il%2;
-        device const uint8_t* qs=b->qs+4*ib32+2*h;
-        device const uint8_t* signs=qs+QK_K/8;
-        const uint8_t qh=b->qh[ib32]>>4*h;
-        const float dl=float(b->d)*(0.5f+((b->scales[ib32]>>4*h)&0xf))*0.25f;
-        const uint2 g1=as_type<uint2>(iq2s_grid[qs[0]|((qh<<8)&0x300)]),g2=as_type<uint2>(iq2s_grid[qs[1]|((qh<<6)&0x300)]);
-        return dl*(signed_grid8(g1,signs[0],xv)+signed_grid8(g2,signs[1],xv+8));
+        const int ib32=il/2,h=il&1;
+        const uint q01=*reinterpret_cast<device const uint16_t*>(b->qs+4*ib32+2*h);   // 2-byte aligned (82-byte blocks)
+        const uint sg=*reinterpret_cast<device const uint16_t*>(b->qs+QK_K/8+4*ib32+2*h);
+        const uint qh=uint(b->qh[ib32])>>(4*h);
+        const float dl=float(b->d)*(0.5f+((b->scales[ib32]>>(4*h))&0xf))*0.25f;
+        const uint2 g1=as_type<uint2>(iq2s_grid[(q01&255)|((qh<<8)&0x300)]),g2=as_type<uint2>(iq2s_grid[(q01>>8)|((qh<<6)&0x300)]);
+        return dl*(signed_grid8(g1,sg&255,xv)+signed_grid8(g2,sg>>8,xv+8));
+    }
+};
+struct dot_iq2_xs {
+    enum { kSum=0 };
+    static float run(device const block_iq2_xs* b,short il,thread const float* xv,float) {
+        const int ib32=il/2,h=il&1;
+        device const uint16_t* q2=b->qs+4*ib32+2*h;   // 2-byte aligned (74-byte blocks)
+        const float dl=float(b->d)*(0.5f+((b->scales[ib32]>>(4*h))&0xf))*0.25f;
+        const uint2 g1=as_type<uint2>(iq2xs_grid[q2[0]&511]),g2=as_type<uint2>(iq2xs_grid[q2[1]&511]);
+        return dl*(signed_grid8(g1,ksigns_iq2xs[q2[0]>>9],xv)+signed_grid8(g2,ksigns_iq2xs[q2[1]>>9],xv+8));
     }
 };
 struct dot_iq2_xxs {
@@ -141,76 +183,87 @@ struct dot_iq2_xxs {
         return dl*(signed_grid8(g1,ksigns_iq2xs[(aux_s>>(14*h))&127],xv)+signed_grid8(g2,ksigns_iq2xs[(aux_s>>(14*h+7))&127],xv+8));
     }
 };
-struct dot_q5_K {   // uint4 loads, exact match to dequantize_q5_K without float4x4 copy
-    enum { kSum=1 };
-    static float run(device const block_q5_K* b,short il,thread const float* xv,float xs) {
-        const short is=(il/4)*2, il3=il&3;
-        const uchar ul=uchar(1<<(il/2));
-        const uchar2 sc=get_scale_min_k4_just2(is,il3/2,b->scales);
-        const float dl=(il3<2?float(b->d):float(b->d)/16.f)*float(sc[0]);
-        const float ml=float(b->dmin)*float(sc[1]);
-        const uint4 qv=uint4(*reinterpret_cast<device const packed_uint4*>(b->qs+32*(il/4)+16*(il&1)));
-        const uint4 qhv=uint4(*reinterpret_cast<device const packed_uint4*>(b->qh+16*(il&1)));
-        const uint qs[4]={qv.x,qv.y,qv.z,qv.w};
-        const uint hs[4]={qhv.x,qhv.y,qhv.z,qhv.w};
-        const ushort mask=il3<2?0x0F:0xF0;
-        const float qh_val=il3<2?16.f:256.f;
-        float s=0;
-        for(int j=0;j<4;++j) {
-            const uchar4 qb=as_type<uchar4>(qs[j]);
-            const uchar4 hb=as_type<uchar4>(hs[j]);
-            s+=(float(qb[0]&mask)+(hb[0]&ul?qh_val:0.f))*xv[4*j+0]
-              +(float(qb[1]&mask)+(hb[1]&ul?qh_val:0.f))*xv[4*j+1]
-              +(float(qb[2]&mask)+(hb[2]&ul?qh_val:0.f))*xv[4*j+2]
-              +(float(qb[3]&mask)+(hb[3]&ul?qh_val:0.f))*xv[4*j+3];
-        }
-        return dl*s-ml*xs;
-    }
-};
-struct dot_iq2_xs {
+struct dot_iq3_s {
     enum { kSum=0 };
-    static float run(device const block_iq2_xs* b,short il,thread const float* xv,float) {
-        const int ib32=il/2,h=il%2;
-        device const uint16_t* q2=b->qs+4*ib32+2*h;
-        const float dl=float(b->d)*(0.5f+((b->scales[ib32]>>4*h)&0xf))*0.25f;
-        const uint2 g1=as_type<uint2>(iq2xs_grid[q2[0]&511]),g2=as_type<uint2>(iq2xs_grid[q2[1]&511]);
-        return dl*(signed_grid8(g1,ksigns_iq2xs[q2[0]>>9],xv)+signed_grid8(g2,ksigns_iq2xs[q2[1]>>9],xv+8));
+    static float run(device const block_iq3_s* b,short il,thread const float* xv,float) {
+        const int ib32=il/2,h=il&1;
+        device const uint16_t* qsp=reinterpret_cast<device const uint16_t*>(b->qs+8*ib32+4*h);   // 2-byte aligned (110-byte blocks)
+        const uint q01=qsp[0],q23=qsp[1];
+        const uint sg=*reinterpret_cast<device const uint16_t*>(b->signs+4*ib32+2*h);
+        const uint qh=uint(b->qh[ib32])>>(4*h);
+        const float dl=float(b->d)*float(1+2*((b->scales[ib32/2]>>(4*(ib32&1)))&0xf));
+        return dl*(signed_grid4(iq3s_grid[(q01&255)|((qh<<8)&256)],sg,xv)+
+                   signed_grid4(iq3s_grid[(q01>>8)|((qh<<7)&256)],sg>>4,xv+4)+
+                   signed_grid4(iq3s_grid[(q23&255)|((qh<<6)&256)],sg>>8,xv+8)+
+                   signed_grid4(iq3s_grid[(q23>>8)|((qh<<5)&256)],sg>>12,xv+12));
     }
 };
 struct dot_iq3_xxs {
     enum { kSum=0 };
     static float run(device const block_iq3_xxs* b,short il,thread const float* xv,float) {
-        const int ib32=il/2,h=il%2;
-        device const uint8_t* q3=b->qs+8*ib32+4*h;
+        const int ib32=il/2,h=il&1;
+        device const uint16_t* q3=reinterpret_cast<device const uint16_t*>(b->qs+8*ib32+4*h);   // 2-byte aligned (98-byte blocks)
+        const uint q01=q3[0],q23=q3[1];
         device const uint16_t* gas=reinterpret_cast<device const uint16_t*>(b->qs+QK_K/4)+2*ib32;
         const uint aux32=uint(gas[0])|(uint(gas[1])<<16);
         const float dl=float(b->d)*(0.5f+(aux32>>28))*0.5f;
-        const uint2 g1=uint2(iq3xxs_grid[q3[0]],iq3xxs_grid[q3[1]]);
-        const uint2 g2=uint2(iq3xxs_grid[q3[2]],iq3xxs_grid[q3[3]]);
+        const uint2 g1=uint2(iq3xxs_grid[q01&255],iq3xxs_grid[q01>>8]);
+        const uint2 g2=uint2(iq3xxs_grid[q23&255],iq3xxs_grid[q23>>8]);
         const uint s1=ksigns_iq2xs[(aux32>>(14*h))&127];
         const uint s2=ksigns_iq2xs[(aux32>>(14*h+7))&127];
         return dl*(signed_grid8(g1,s1,xv)+signed_grid8(g2,s2,xv+8));
     }
 };
+struct dot_iq4_nl {
+    enum { kSum=0 };
+    static float run(device const block_iq4_nl* b,short il,thread const float* xv,float) {
+        device const uint16_t* q4=reinterpret_cast<device const uint16_t*>(b->qs);   // 2-byte aligned (18-byte blocks)
+        const uint sh=uint(4*il);
+        float s=0;
+        for(int i=0;i<4;++i) {
+            const uchar4 c=as_type<uchar4>(((uint(q4[2*i])|(uint(q4[2*i+1])<<16))>>sh)&0x0F0F0F0Fu);
+            s+=kvalues_iq4nl_f[c[0]]*xv[4*i]+kvalues_iq4nl_f[c[1]]*xv[4*i+1]+kvalues_iq4nl_f[c[2]]*xv[4*i+2]+kvalues_iq4nl_f[c[3]]*xv[4*i+3];
+        }
+        return float(b->d)*s;
+    }
+};
+struct dot_iq4_xs {
+    enum { kSum=0 };
+    static float run(device const block_iq4_xs* b,short il,thread const float* xv,float) {
+        const int ib32=il/2;
+        const uint sh=uint(4*(il&1));
+        device const uint* q4=reinterpret_cast<device const uint*>(b->qs)+4*ib32;   // 136-byte blocks, qs at +8
+        const int ls=((b->scales_l[ib32/2]>>(4*(ib32&1)))&0xf)|(((b->scales_h>>(2*ib32))&3)<<4);
+        const float dl=float(b->d)*float(ls-32);
+        float s=0;
+        for(int i=0;i<4;++i) {
+            const uchar4 c=as_type<uchar4>((q4[i]>>sh)&0x0F0F0F0Fu);
+            s+=kvalues_iq4nl_f[c[0]]*xv[4*i]+kvalues_iq4nl_f[c[1]]*xv[4*i+1]+kvalues_iq4nl_f[c[2]]*xv[4*i+2]+kvalues_iq4nl_f[c[3]]*xv[4*i+3];
+        }
+        return dl*s;
+    }
+};
 struct dot_iq1_s {   // dl (grid + 1) + ml: dl (the grid's sum) + (dl + ml) xs
     enum { kSum=1 };
     static float run(device const block_iq1_s* b,short il,thread const float* xv,float xs) {
-        const int ib32=il/2,h=il%2;
-        device const uint8_t* qs=b->qs+4*ib32+2*h;
+        const int ib32=il/2,h=il&1;
+        const uint q01=*reinterpret_cast<device const uint16_t*>(b->qs+4*ib32+2*h);   // 2-byte aligned (50-byte blocks)
         const uint16_t qh=b->qh[ib32];
         const float dl=float(b->d)*(2*((qh>>12)&7)+1);
         const float ml=dl*(qh&0x8000?-1-IQ1S_DELTA:-1+IQ1S_DELTA);
         const uint16_t hh=qh>>6*h;
-        const uint2 g1=as_type<uint2>(iq1s_grid[qs[0]|((hh<<8)&0x700)]),g2=as_type<uint2>(iq1s_grid[qs[1]|((hh<<5)&0x700)]);
-        const char4 c0=as_type<char4>(g1.x),c1=as_type<char4>(g1.y),c2=as_type<char4>(g2.x),c3=as_type<char4>(g2.y);
-        float s=0;
-        for(int j=0;j<4;++j) s+=float(c0[j])*xv[j]+float(c1[j])*xv[4+j]+float(c2[j])*xv[8+j]+float(c3[j])*xv[12+j];
+        const uint2 g1=as_type<uint2>(iq1s_grid[(q01&255)|((hh<<8)&0x700)]),g2=as_type<uint2>(iq1s_grid[(q01>>8)|((hh<<5)&0x700)]);
+        const float s=dot(float4(as_type<char4>(g1.x)),float4(xv[0],xv[1],xv[2],xv[3]))+
+                      dot(float4(as_type<char4>(g1.y)),float4(xv[4],xv[5],xv[6],xv[7]))+
+                      dot(float4(as_type<char4>(g2.x)),float4(xv[8],xv[9],xv[10],xv[11]))+
+                      dot(float4(as_type<char4>(g2.y)),float4(xv[12],xv[13],xv[14],xv[15]));
         return dl*s+(dl+ml)*xs;
     }
 };
-// A threadgroup is a SIMD group of NR outputs, the rows' values read once for them: 4 where a launch has 8,192 outputs
-// or more (qrun() in quantized.cpp), else 1 (poly_mul_<type>_1).  Its 32 lanes take 16 values at a time, 512 apart.
-template<typename Block,int QK,void Deq(device const Block*,short,thread float4x4&),typename Dot,int NR>
+// A threadgroup is a SIMD group of NR outputs, the rows' values read once for them: 4 where a launch has nr4_min()
+// outputs or more (qrun() in quantized.cpp), else 1 (poly_mul_<type>_1).  Its 32 lanes take 16 values at a time, 512
+// apart.
+template<typename Block,int QK,typename Dot,int NR>
 kernel void poly_mul(constant QArgs& a [[buffer(0)]],uint3 group [[threadgroup_position_in_grid]],
                      uint lane [[thread_index_in_threadgroup]]) {
     uint row=group.y,gx=group.x,mj=0; ulong yrow=row;
@@ -289,10 +342,37 @@ kernel void poly_mul(constant QArgs& a [[buffer(0)]],uint3 group [[threadgroup_p
         if(!lane) out_y[yrow*a.ystride+o0+r]=sum;
     }
 }
+// Half-input quantized matmul for q36 Gemm::native (a.kind == 3): kept separate from poly_mul so Q8_1 kernels do not
+// pay for dead float4x4 deq register pressure.
+template<typename Block,int QK,void Deq(device const Block*,short,thread float4x4&),int NR>
+kernel void poly_mul_f16(constant QArgs& a [[buffer(0)]],uint3 group [[threadgroup_position_in_grid]],
+                         uint lane [[thread_index_in_threadgroup]]) {
+    const uint row=group.y;
+    const int o0=int(group.x)*NR,nr=NR==1?1:min(NR,a.no-o0);
+    const ulong per=a.ni/QK;
+    device const Block* weights=reinterpret_cast<device const Block*>(a.p[0])+ulong(o0)*per;
+    device const uchar* x=static_cast<device const uchar*>(a.p[1])+ulong(row/a.every)*a.xstride;
+    device float* out_y=static_cast<device float*>(a.p[2]);
+    float acc[NR]={};
+    for(int start=lane*16;start<a.ni;start+=32*16) {
+        float xv[16];
+        for(int j=0;j<16;++j) xv[j]=float(reinterpret_cast<device const half*>(x)[start+j]);
+        for(int r=0;r<nr;++r) {
+            device const Block* b=weights+r*per+start/QK;
+            const short il=short((start%QK)/16);
+            float4x4 deq; Deq(b,il,deq);
+            for(int j=0;j<16;++j) acc[r]+=float(half(deq[j/4][j%4]))*xv[j];
+        }
+    }
+    for(int r=0;r<nr;++r) {
+        const float sum=simd_sum(acc[r]);
+        if(!lane) out_y[ulong(row)*a.ystride+o0+r]=sum;
+    }
+}
 // native_mmvq() of 2 to 8 rows (kind 0: the rows' Q8_1 blocks xstride apart, outputs ystride apart): a SIMD group
 // takes NR outputs for every row, so a weight block is read once for all of them where poly_mul reads it once a row.
 // Each row's sum is the one poly_mul gives it alone: the same values in the same order, the same simd_sum.
-template<typename Block,int QK,void Deq(device const Block*,short,thread float4x4&),typename Dot,int NR>
+template<typename Block,int QK,typename Dot,int NR>
 kernel void poly_mulr(constant QArgs& a [[buffer(0)]],uint3 group [[threadgroup_position_in_grid]],
                       uint lane [[thread_index_in_threadgroup]]) {
     const int no=a.no,rows=a.rows;
@@ -903,20 +983,240 @@ MULK1G(nvfp4,64,lut_none,1,4) MULK1G(q4_K,256,lut_none,4,4)
 MULK1G(iq2_s,256,lut_iq2_s,8,8) MULK1G(iq2_xs,256,lut_iq2_xs,8,8) MULK1G(iq3_xxs,256,lut_iq3_xxs,8,8)
 MULR2_(q6_K,256,split_q6_K,4,8,"")
 MULR2(nvfp4,64,split_nvfp4)
-#define MUL_(name,QK,DOT,NR,SUFFIX) template [[host_name("poly_mul_" #name SUFFIX)]] kernel decltype(poly_mul<block_##name,QK,dequantize_##name<float4x4>,DOT,NR>) poly_mul<block_##name,QK,dequantize_##name<float4x4>,DOT,NR>; \
-    template [[host_name("poly_mulr_" #name SUFFIX)]] kernel decltype(poly_mulr<block_##name,QK,dequantize_##name<float4x4>,DOT,NR>) poly_mulr<block_##name,QK,dequantize_##name<float4x4>,DOT,NR>;
+// Generic low-register MoE indirect matvec (kind 1, no dead kind branches).
+// LPR=32: 1 SIMD group per NR outputs, stepping by 512 (32*16).
+// LPR=8:  4 sub-groups of 8 lanes per SIMD group, each taking NR outputs (4*NR outputs/TG), stepping by 128 (8*16)
+//         for full lane utilization when ni is a multiple of 128 (e.g., ni = 1152 = 9 * 128).
+template<typename Block,int QK,typename Dot,int NR,int LPR>
+kernel void poly_mul_k1_nr(constant QArgs& a [[buffer(0)]],uint3 group [[threadgroup_position_in_grid]],
+                           uint lane [[thread_index_in_threadgroup]]) {
+    const uint row=group.y,gx=group.x;
+    const int no=a.no;
+    device const uchar* w=static_cast<device const uchar* device const*>(a.p[0])[static_cast<device int*>(a.p[3])[row]]+a.offset;
+    device float* out_y=static_cast<device float*>(a.p[2]);
+    device const uchar* x=static_cast<device uchar*>(a.p[1])+ulong(row/a.every)*a.xstride;
+    constexpr int SUBS=32/LPR;
+    const uint li=LPR==32?lane:(lane&uint(LPR-1));
+    const uint rg=LPR==32?0u:(lane/uint(LPR));
+    const int o0=(int(gx)*SUBS+int(rg))*NR;
+    const int nr=max(0,min(NR,no-o0));
+    const ulong per=a.ni/QK;
+    device const Block* weights=reinterpret_cast<device const Block*>(w)+ulong(o0)*per;
+    float acc[NR]={};
+    for(int start=int(li)*16;start<a.ni;start+=LPR*16) {
+        float xv[16];
+        device const uchar* block=x+(start/32)*36;
+        const float d=float(*reinterpret_cast<device const half*>(block));
+        device const char4* q=reinterpret_cast<device const char4*>(block+4+start%32);
+        for(int j=0;j<4;++j) { const float4 v=d*float4(q[j]); xv[4*j]=v[0];xv[4*j+1]=v[1];xv[4*j+2]=v[2];xv[4*j+3]=v[3]; }
+        float xs=0;
+        if(Dot::kSum) for(int j=0;j<16;++j) xs+=xv[j];
+        const short il=short((start%QK)/16);
+        for(int r=0;r<nr;++r) acc[r]+=Dot::run(weights+r*per+start/QK,il,xv,xs);
+    }
+    if(LPR==32) {
+        for(int r=0;r<nr;++r) {
+            const float sum=simd_sum(acc[r]);
+            if(!lane) out_y[ulong(row)*a.ystride+o0+r]=sum;
+        }
+    } else {
+        for(int r=0;r<NR;++r) {
+            float sum=acc[r];
+            for(uint off=LPR/2;off;off>>=1) sum+=simd_shuffle_xor(sum,off);
+            if(!li && r<nr) out_y[ulong(row)*a.ystride+o0+r]=sum;
+        }
+    }
+}
+// Dedicated low-register dense matvec (kind 0, rows == 1, no dead kind branches).
+template<typename Block,int QK,typename Dot,int NR,int LPR>
+kernel void poly_mul_k0(constant QArgs& a [[buffer(0)]],uint3 group [[threadgroup_position_in_grid]],
+                        uint lane [[thread_index_in_threadgroup]]) {
+    const int no=a.no;
+    device const uchar* w=static_cast<device const uchar*>(a.p[0]);
+    device const uchar* x=static_cast<device const uchar*>(a.p[1]);
+    device float* out_y=static_cast<device float*>(a.p[2]);
+    constexpr int SUBS=32/LPR;
+    const uint li=LPR==32?lane:(lane&uint(LPR-1));
+    const uint rg=LPR==32?0u:(lane/uint(LPR));
+    const int o0=(int(group.x)*SUBS+int(rg))*NR;
+    const int nr=max(0,min(NR,no-o0));
+    const ulong per=a.ni/QK;
+    device const Block* weights=reinterpret_cast<device const Block*>(w)+ulong(o0)*per;
+    float acc[NR]={};
+    for(int start=int(li)*16;start<a.ni;start+=LPR*16) {
+        float xv[16];
+        device const uchar* block=x+(start/32)*36;
+        const float d=float(*reinterpret_cast<device const half*>(block));
+        device const char4* q=reinterpret_cast<device const char4*>(block+4+start%32);
+        for(int j=0;j<4;++j) { const float4 v=d*float4(q[j]); xv[4*j]=v[0];xv[4*j+1]=v[1];xv[4*j+2]=v[2];xv[4*j+3]=v[3]; }
+        float xs=0;
+        if(Dot::kSum) for(int j=0;j<16;++j) xs+=xv[j];
+        const short il=short((start%QK)/16);
+        for(int r=0;r<nr;++r) acc[r]+=Dot::run(weights+r*per+start/QK,il,xv,xs);
+    }
+    if(LPR==32) {
+        for(int r=0;r<nr;++r) {
+            const float sum=simd_sum(acc[r]);
+            if(!lane) out_y[o0+r]=sum;
+        }
+    } else {
+        for(int r=0;r<NR;++r) {
+            float sum=acc[r];
+            for(uint off=LPR/2;off;off>>=1) sum+=simd_shuffle_xor(sum,off);
+            if(!li && r<nr) out_y[o0+r]=sum;
+        }
+    }
+}
+// Dedicated low-register multi-matrix matvec (kind 9, rows == 1, no dead kind branches).
+template<typename Block,int QK,typename Dot,int NR,int LPR>
+kernel void poly_mul_k9(constant QArgs& a [[buffer(0)]],uint3 group [[threadgroup_position_in_grid]],
+                        uint lane [[thread_index_in_threadgroup]]) {
+    constexpr int SUBS=32/LPR;
+    constexpr uint TG_OUT=uint(SUBS*NR);
+    uint gx=group.x,mj=0;
+    constant uint* outputs=reinterpret_cast<constant uint*>(&a.stride);
+    while(mj+1<uint(a.count) && gx>=(outputs[mj]+TG_OUT-1)/TG_OUT) gx-=(outputs[mj++]+TG_OUT-1)/TG_OUT;
+    device const uchar* w=static_cast<device const uchar*>(a.p[3*mj]);
+    device const uchar* x=static_cast<device const uchar*>(a.p[3*mj+1]);
+    device float* out_y=static_cast<device float*>(a.p[3*mj+2]);
+    const int no=int(outputs[mj]);
+    const uint li=LPR==32?lane:(lane&uint(LPR-1));
+    const uint rg=LPR==32?0u:(lane/uint(LPR));
+    const int o0=(int(gx)*SUBS+int(rg))*NR;
+    const int nr=max(0,min(NR,no-o0));
+    const ulong per=a.ni/QK;
+    device const Block* weights=reinterpret_cast<device const Block*>(w)+ulong(o0)*per;
+    float acc[NR]={};
+    for(int start=int(li)*16;start<a.ni;start+=LPR*16) {
+        float xv[16];
+        device const uchar* block=x+(start/32)*36;
+        const float d=float(*reinterpret_cast<device const half*>(block));
+        device const char4* q=reinterpret_cast<device const char4*>(block+4+start%32);
+        for(int j=0;j<4;++j) { const float4 v=d*float4(q[j]); xv[4*j]=v[0];xv[4*j+1]=v[1];xv[4*j+2]=v[2];xv[4*j+3]=v[3]; }
+        float xs=0;
+        if(Dot::kSum) for(int j=0;j<16;++j) xs+=xv[j];
+        const short il=short((start%QK)/16);
+        for(int r=0;r<nr;++r) acc[r]+=Dot::run(weights+r*per+start/QK,il,xv,xs);
+    }
+    if(LPR==32) {
+        for(int r=0;r<nr;++r) {
+            const float sum=simd_sum(acc[r]);
+            if(!lane) out_y[o0+r]=sum;
+        }
+    } else {
+        for(int r=0;r<NR;++r) {
+            float sum=acc[r];
+            for(uint off=LPR/2;off;off>>=1) sum+=simd_shuffle_xor(sum,off);
+            if(!li && r<nr) out_y[o0+r]=sum;
+        }
+    }
+}
+// Fused MoE gate_up + SiTU + Q8_1 (on-chip SRAM super-operator).
+// Grid: {n_ff / 32, count, 1}, Threadgroup: 128 threads (4 SIMD groups = 16 sub-groups of 8 lanes for LPR=8).
+// Each sub-group computes 2 gate+up pairs (4 float accumulators, same VGPR budget as poly_mul_k1_*_4_l8), writes
+// SiTU into 128-byte threadgroup SRAM sh[32], and SIMD group 0 quantizes the 32 values directly to one Q8_1 block.
+struct GuSituArgs {
+    device void* p[7];   // table_g, x, q8_out, ids, gate_s, up_s, table_u
+    ulong xstride,offset_g,offset_u;
+    int ni,n_ff,count,every;
+    float beta,lb;
+};
+template<typename Block,int QK,typename Dot,int LPR>
+kernel void poly_mul_k1_gu_situ_q8(constant GuSituArgs& a [[buffer(0)]],
+                                   uint2 group [[threadgroup_position_in_grid]],
+                                   uint tid [[thread_index_in_threadgroup]]) {
+    static_assert(LPR==8, "poly_mul_k1_gu_situ_q8 expects LPR==8");
+    const uint row=group.y;
+    const int id=static_cast<device const int*>(a.p[3])[row];
+    if(id<0) return;
+    device const uchar* wg=static_cast<device const uchar* device const*>(a.p[0])[id]+a.offset_g;
+    device const uchar* wu=static_cast<device const uchar* device const*>(a.p[6])[id]+a.offset_u;
+    device const uchar* x=static_cast<device const uchar*>(a.p[1])+ulong(row/uint(a.every))*a.xstride;
+    const uint sub=tid>>3;
+    const uint li=tid&7u;
+    const int o0=int(group.x)*32+int(sub)*2;
+    const ulong per=ulong(a.ni/QK);
+    device const Block* weights_g=reinterpret_cast<device const Block*>(wg)+ulong(o0)*per;
+    device const Block* weights_u=reinterpret_cast<device const Block*>(wu)+ulong(o0)*per;
+    float ag0=0.0f,ag1=0.0f,au0=0.0f,au1=0.0f;
+    for(int start=int(li)*16;start<a.ni;start+=LPR*16) {
+        float xv[16];
+        device const uchar* block=x+(start/32)*36;
+        const float d=float(*reinterpret_cast<device const half*>(block));
+        device const char4* q=reinterpret_cast<device const char4*>(block+4+start%32);
+        for(int j=0;j<4;++j) { const float4 v=d*float4(q[j]); xv[4*j]=v[0];xv[4*j+1]=v[1];xv[4*j+2]=v[2];xv[4*j+3]=v[3]; }
+        float xs=0.0f;
+        if(Dot::kSum) for(int j=0;j<16;++j) xs+=xv[j];
+        const short il=short((start%QK)/16);
+        const ulong blk=ulong(start/QK);
+        ag0+=Dot::run(weights_g+blk,il,xv,xs);
+        ag1+=Dot::run(weights_g+per+blk,il,xv,xs);
+        au0+=Dot::run(weights_u+blk,il,xv,xs);
+        au1+=Dot::run(weights_u+per+blk,il,xv,xs);
+    }
+    for(uint off=LPR/2;off;off>>=1) {
+        ag0+=simd_shuffle_xor(ag0,off);
+        ag1+=simd_shuffle_xor(ag1,off);
+        au0+=simd_shuffle_xor(au0,off);
+        au1+=simd_shuffle_xor(au1,off);
+    }
+    threadgroup float sh[32];
+    if(!li) {
+        const float sg=a.p[4]?static_cast<device const float*>(a.p[4])[id]:1.0f;
+        const float su=a.p[5]?static_cast<device const float*>(a.p[5])[id]:1.0f;
+        const float beta=a.beta,lb=a.lb;
+        const float gv0=ag0*sg;
+        float u0=au0*su;
+        if(lb>0.0f) u0=lb*precise::tanh(u0/lb);
+        sh[sub*2]=beta*precise::tanh(gv0/beta)*(1.0f/(1.0f+exp(-gv0)))*u0;
+        const float gv1=ag1*sg;
+        float u1=au1*su;
+        if(lb>0.0f) u1=lb*precise::tanh(u1/lb);
+        sh[sub*2+1]=beta*precise::tanh(gv1/beta)*(1.0f/(1.0f+exp(-gv1)))*u1;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if(tid<32) {
+        const float v=sh[tid];
+        const float d=simd_max(abs(v))/127.0f;
+        float sum=v;
+        for(uint k=16;k;k>>=1) sum+=simd_shuffle_xor(sum,k);
+        device uchar* dst=static_cast<device uchar*>(a.p[2])+(ulong(row)*ulong(a.n_ff/32)+ulong(group.x))*36;
+        reinterpret_cast<device char*>(dst+4)[tid]=char(d?round(v/d):0);
+        if(!tid) {
+            reinterpret_cast<device half*>(dst)[0]=half(d);
+            reinterpret_cast<device half*>(dst)[1]=half(sum);
+        }
+    }
+}
+#define MUL_(name,QK,DOT,NR,SUFFIX) template [[host_name("poly_mul_" #name SUFFIX)]] kernel decltype(poly_mul<block_##name,QK,DOT,NR>) poly_mul<block_##name,QK,DOT,NR>; \
+    template [[host_name("poly_mulr_" #name SUFFIX)]] kernel decltype(poly_mulr<block_##name,QK,DOT,NR>) poly_mulr<block_##name,QK,DOT,NR>;
 #define MUL(name,QK) MUL_(name,QK,dot_##name,4,"") MUL_(name,QK,dot_##name,1,"_1")
+#define MULF16_(name,QK,NR,SUFFIX) template [[host_name("poly_mul_f16_" #name SUFFIX)]] kernel decltype(poly_mul_f16<block_##name,QK,dequantize_##name<float4x4>,NR>) poly_mul_f16<block_##name,QK,dequantize_##name<float4x4>,NR>;
+#define MULF16(name,QK) MULF16_(name,QK,4,"") MULF16_(name,QK,1,"_1")
+#define MULK1_NR_(name,QK,NR,LPR,SUFFIX) template [[host_name("poly_mul_k1_" #name SUFFIX)]] kernel decltype(poly_mul_k1_nr<block_##name,QK,dot_##name,NR,LPR>) poly_mul_k1_nr<block_##name,QK,dot_##name,NR,LPR>;
+#define MULK1_NR(name,QK) MULK1_NR_(name,QK,4,32,"_4") MULK1_NR_(name,QK,8,32,"_8") MULK1_NR_(name,QK,2,8,"_2_l8") MULK1_NR_(name,QK,4,8,"_4_l8")
+#define MULK0_(name,QK,NR,LPR,SUFFIX) template [[host_name("poly_mul_k0_" #name SUFFIX)]] kernel decltype(poly_mul_k0<block_##name,QK,dot_##name,NR,LPR>) poly_mul_k0<block_##name,QK,dot_##name,NR,LPR>;
+#define MULK0(name,QK) MULK0_(name,QK,4,32,"_4") MULK0_(name,QK,4,8,"_4_l8")
+#define MULK9_(name,QK,NR,LPR,SUFFIX) template [[host_name("poly_mul_k9_" #name SUFFIX)]] kernel decltype(poly_mul_k9<block_##name,QK,dot_##name,NR,LPR>) poly_mul_k9<block_##name,QK,dot_##name,NR,LPR>;
+#define MULK9(name,QK) MULK9_(name,QK,4,32,"_4") MULK9_(name,QK,4,8,"_4_l8")
+#define MULK1_GUSITU(name,QK) template [[host_name("poly_mul_k1_gu_situ_q8_" #name "_l8")]] kernel decltype(poly_mul_k1_gu_situ_q8<block_##name,QK,dot_##name,8>) poly_mul_k1_gu_situ_q8<block_##name,QK,dot_##name,8>;
 #define DEQDOT(name,QK) typedef DeqDot<block_##name,dequantize_##name<float4x4>> dot_##name;
 #define MV_TYPES(M) M(q4_0,32) M(q4_1,32) M(q5_0,32) M(q5_1,32) M(q8_0,32) M(q2_0,64) M(mxfp4,32) M(nvfp4,64) \
     M(q2_K,256) M(q3_K,256) M(q4_K,256) M(q5_K,256) M(q6_K,256) M(iq2_xxs,256) M(iq2_xs,256) M(iq3_xxs,256) M(iq1_s,256) \
     M(iq4_nl,32) M(iq3_s,256) M(iq2_s,256) M(iq4_xs,256) M(iq1_m,256)
-#define MV_TYPES_DEQ(M) M(q4_0,32) M(q4_1,32) M(q5_0,32) M(q5_1,32) M(mxfp4,32) M(q2_K,256) M(q3_K,256) \
-    M(iq4_nl,32) M(iq3_s,256) M(iq4_xs,256) M(iq1_m,256)
-MV_TYPES_DEQ(DEQDOT)
+#define K1_TYPES(M) M(q8_0,32) M(q2_0,64) M(mxfp4,32) M(nvfp4,64) M(q4_K,256) M(q5_K,256) M(q6_K,256) \
+    M(iq2_xxs,256) M(iq2_xs,256) M(iq3_xxs,256) M(iq1_s,256) M(iq4_nl,32) M(iq3_s,256) M(iq2_s,256) M(iq4_xs,256)
+#define MV_TYPES_DEQ_DOT(M) M(q4_0,32) M(q4_1,32) M(q5_0,32) M(q5_1,32) M(mxfp4,32) M(q2_K,256) M(q3_K,256) M(iq1_m,256)
+#define MV_TYPES_DEQ_SPLIT(M) MV_TYPES_DEQ_DOT(M) M(iq2_xs,256) M(iq3_xxs,256) M(iq4_nl,32) M(iq3_s,256) M(iq4_xs,256)
+MV_TYPES_DEQ_DOT(DEQDOT)
 MV_TYPES(MUL)
+MV_TYPES(MULF16)
+K1_TYPES(MULK1_NR)
+K1_TYPES(MULK0)
+K1_TYPES(MULK9)
+K1_TYPES(MULK1_GUSITU)
 #define DEQSPLIT(name,QK) typedef SplitDeq<block_##name,dequantize_##name<float4x4>> split_##name; MULR2(name,QK,split_##name)
-MV_TYPES_DEQ(DEQSPLIT)
-DEQSPLIT(iq2_xs,256) DEQSPLIT(iq3_xxs,256)
+MV_TYPES_DEQ_SPLIT(DEQSPLIT)
 // High-occupancy 4-SIMD-group (128 threads/TG) Q8_0 matvec with float4 FMA for small n_out (< 512) and large n_in (>= 2048).
 static inline float4 load_q8_float4(device const ushort* wq) {
     const char2 c0=as_type<char2>(wq[0]), c1=as_type<char2>(wq[1]);

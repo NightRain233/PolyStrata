@@ -384,6 +384,43 @@ int main() {
     }
     g::metal::set_optimize(true);
     fails += test_route_gate4(stream);
+    // Vectorized poly_gemv_v4 shapes (Inkling router 2304->128, sink 2304->24, k_dyn/v_dyn 2304->32, odd no=13)
+    struct GemvCase { int ni, no, group, rows; };
+    for (GemvCase c : {GemvCase{2304, 128, 128, 1}, GemvCase{2304, 24, 24, 1}, GemvCase{2304, 32, 32, 1},
+                       GemvCase{2304, 13, 13, 1}, GemvCase{2304, 128, 32, 3}, GemvCase{2304, 24, 8, 3}}) {
+        const int ng = c.no / c.group;
+        std::vector<float> x(size_t(c.rows) * ng * c.ni), w(size_t(c.no) * c.ni);
+        for (size_t i = 0; i < x.size(); ++i) x[i] = std::sin(double(i) * .37);
+        for (size_t i = 0; i < w.size(); ++i) w[i] = std::cos(double(i) * .21) * .03;
+        Dev dx(x.size() * 4), dw(w.size() * 4), dy(size_t(c.rows) * c.no * 4);
+        dx.put(x.data(), x.size() * 4);
+        for (int bf = 0; bf < 2; ++bf) {
+            std::vector<float> weights = w;
+            if (bf) {
+                std::vector<uint16_t> bits(w.size());
+                for (size_t i = 0; i < w.size(); ++i) {
+                    uint32_t v; std::memcpy(&v, &w[i], 4);
+                    bits[i] = uint16_t(v >> 16);
+                    v &= 0xffff0000u;
+                    std::memcpy(&weights[i], &v, 4);
+                }
+                dw.put(bits.data(), bits.size() * 2);
+                p::gemv_bf16(static_cast<uint16_t*>(dw.ptr), dx.f(), dy.f(), c.ni, c.no, c.group, c.rows, stream);
+            } else {
+                dw.put(w.data(), w.size() * 4);
+                p::gemv_f32(dw.f(), dx.f(), dy.f(), c.ni, c.no, c.group, c.rows, stream);
+            }
+            ck(g::stream_synchronize(stream));
+            auto y = dy.read(size_t(c.rows) * c.no);
+            for (int r = 0; r < c.rows; ++r)
+                for (int o = 0; o < c.no; ++o) {
+                    double sum = 0;
+                    for (int i = 0; i < c.ni; ++i)
+                        sum += double(weights[size_t(o) * c.ni + i]) * x[(size_t(r) * ng + o / c.group) * c.ni + i];
+                    fails += !near(y[size_t(r) * c.no + o], sum);
+                }
+        }
+    }
     ck(g::stream_destroy(stream));
     std::printf("poly basic CPU-reference mismatches: %d\n",fails);
     return fails ? 1 : 0;

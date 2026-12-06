@@ -163,6 +163,32 @@ kernel void poly_moe_sum_v4(constant BasicArgs& a [[buffer(0)]], uint i [[thread
     acc4[i] += sum;
 }
 
+// Fast vectorized 4-row-per-TG GEMV for ni % 4 == 0 && ni >= 256 (128 threads = 4 SIMD groups, 1 SG per output row,
+// float4/ushort4 loads, zero threadgroup_barrier).
+kernel void poly_gemv_v4(constant BasicArgs& a [[buffer(0)]], uint2 group [[threadgroup_position_in_grid]],
+                         uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    const ulong o = ulong(group.x) * 4 + ulong(sg);
+    if (o >= ulong(a.rows)) return;
+    const ulong token = group.y;
+    const int n4 = a.n >> 2;
+    device const float4* x4 = reinterpret_cast<device const float4*>(
+        a.p[1] + (token * ulong(a.rows / a.stride) + o / ulong(a.stride)) * ulong(a.n));
+    float acc = 0.0f;
+    if (a.kind) {
+        device const ushort4* w4 = reinterpret_cast<device const ushort4*>(a.p[0]) + o * ulong(n4);
+        for (int i = int(lane); i < n4; i += 32) {
+            acc += dot(as_type<float4>(uint4(w4[i]) << 16), x4[i]);
+        }
+    } else {
+        device const float4* w4 = reinterpret_cast<device const float4*>(a.p[0]) + o * ulong(n4);
+        for (int i = int(lane); i < n4; i += 32) {
+            acc += dot(w4[i], x4[i]);
+        }
+    }
+    const float sum = simd_sum(acc);
+    if (!lane) a.p[2][token * ulong(a.rows) + o] = sum;
+}
+
 kernel void poly_elementwise(constant BasicArgs& a [[buffer(0)]], uint i [[thread_position_in_grid]]) {
     if (i >= a.count) return;
     if (a.kind == 0) a.p[1][i] = as_type<float>(uint(reinterpret_cast<device ushort*>(a.p[0])[i]) << 16);

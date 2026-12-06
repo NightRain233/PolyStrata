@@ -4,12 +4,15 @@
 // loop controllers' gates.
 #include "test_utils.hpp"
 #include "inkling2_kernels.hpp"
+#include "ggml.h"
 #include "strata/gpu/metal.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <random>
+#include <string_view>
 
 using namespace strata::poly;
 namespace kernels = strata::kernels;
@@ -514,6 +517,11 @@ int situ_gates() {
     const bool same = Q8.read<uint8_t>(nb) == Q8b.read<uint8_t>(nb);
     std::printf("situ_rows q8: %s\n", same ? "the same bytes" : "DIFFERS from native_quantize_q8_1");
     bad += !same;
+    Buffer Q8_null(nb);
+    situ_rows(GU.as(), nullptr, n, rows, beta, lb, nullptr, Q8_null.as(), &es);
+    const bool same_null = Q8_null.read<uint8_t>(nb) == Q8.read<uint8_t>(nb);
+    std::printf("situ_rows q8 (out=nullptr): %s\n", same_null ? "the same bytes" : "DIFFERS from out!=nullptr");
+    bad += !same_null;
 
     // three controllers' gain and forget products and gates (ink_control3_gate()), one cur shared as out[0]
     auto cur = values(ne, 1.f), m0 = values(ne, .8f), m1 = values(ne, .9f), m2 = values(ne, 1.1f);
@@ -545,6 +553,94 @@ int situ_gates() {
     ink_control3_gate(cs, ms, chs, gws, fws, outs, ne, rank, nullptr, 3, false);
     bad += compare(C.read(ne), want[0], "ink_control3_gate 0", 1e-4f) + compare(O1.read(ne), want[1], "ink_control3_gate 1", 1e-4f) +
            compare(O2.read(ne), want[2], "ink_control3_gate 2", 1e-4f);
+
+    // Vectorized ink_control3_gate_v4 & fallback: BF16 + F32, count = 1 & 3, rows = 1 & 3, aligned (2304) & odd (2307) n
+    auto to_bf16 = [](float f) {
+        uint32_t u;
+        std::memcpy(&u, &f, 4);
+        return uint16_t(u >> 16);
+    };
+    auto from_bf16 = [](uint16_t b) {
+        uint32_t u = uint32_t(b) << 16;
+        float f;
+        std::memcpy(&f, &u, 4);
+        return f;
+    };
+    for (int test_n : {2304, 2307}) {
+        for (int test_rank : {64, 30}) {
+            for (int test_rows : {1, 3}) {
+                for (int test_count : {1, 3}) {
+                    for (bool bf16 : {false, true}) {
+                        auto c_in = values((size_t) test_rows * test_n, 1.0f);
+                        std::vector<std::vector<float>> m_in(3), ch_in(3), gw_f(3), fw_f(3), exp_out(3);
+                        std::vector<std::vector<uint16_t>> gw_b(3), fw_b(3);
+                        for (int j = 0; j < test_count; ++j) {
+                            m_in[j] = values((size_t) test_rows * test_n, 0.8f + 0.1f * j);
+                            ch_in[j] = values((size_t) test_rows * test_rank, 0.3f + 0.1f * j);
+                            gw_f[j] = values((size_t) test_n * test_rank, 0.05f * (j + 1));
+                            fw_f[j] = values((size_t) test_n * test_rank, 0.04f * (j + 1));
+                            gw_b[j].resize(gw_f[j].size());
+                            fw_b[j].resize(fw_f[j].size());
+                            for (size_t idx = 0; idx < gw_f[j].size(); ++idx) {
+                                gw_b[j][idx] = to_bf16(gw_f[j][idx]);
+                                fw_b[j][idx] = to_bf16(fw_f[j][idx]);
+                            }
+                            exp_out[j].resize((size_t) test_rows * test_n);
+                            for (int r = 0; r < test_rows; ++r)
+                                for (int i = 0; i < test_n; ++i) {
+                                    double g = 0, f = 0;
+                                    for (int k = 0; k < test_rank; ++k) {
+                                        const float gv = bf16 ? from_bf16(gw_b[j][(size_t) i * test_rank + k])
+                                                              : gw_f[j][(size_t) i * test_rank + k];
+                                        const float fv = bf16 ? from_bf16(fw_b[j][(size_t) i * test_rank + k])
+                                                              : fw_f[j][(size_t) i * test_rank + k];
+                                        const float cv = ch_in[j][(size_t) r * test_rank + k];
+                                        g += double(gv) * cv;
+                                        f += double(fv) * cv;
+                                    }
+                                    const size_t pos = (size_t) r * test_n + i;
+                                    exp_out[j][pos] = c_in[pos] - std::tanh(float(f)) * c_in[pos] +
+                                                      std::tanh(float(g)) * m_in[j][pos];
+                                }
+                        }
+                        Buffer dC(c_in), dM0(m_in[0]), dM1(test_count > 1 ? m_in[1] : m_in[0]),
+                            dM2(test_count > 2 ? m_in[2] : m_in[0]);
+                        Buffer dCh0(ch_in[0]), dCh1(test_count > 1 ? ch_in[1] : ch_in[0]),
+                            dCh2(test_count > 2 ? ch_in[2] : ch_in[0]);
+                        const size_t wb = (bf16 ? 2u : 4u) * (size_t) test_n * test_rank;
+                        Buffer dG0(wb), dG1(wb), dG2(wb), dF0(wb), dF1(wb), dF2(wb);
+                        Buffer* dGs[3] = {&dG0, &dG1, &dG2};
+                        Buffer* dFs[3] = {&dF0, &dF1, &dF2};
+                        for (int j = 0; j < test_count; ++j) {
+                            if (bf16) {
+                                dGs[j]->put(gw_b[j].data(), wb);
+                                dFs[j]->put(fw_b[j].data(), wb);
+                            } else {
+                                dGs[j]->put(gw_f[j].data(), wb);
+                                dFs[j]->put(fw_f[j].data(), wb);
+                            }
+                        }
+                        Buffer dO1((size_t) test_rows * test_n * 4), dO2((size_t) test_rows * test_n * 4);
+                        const float* p_cur[3] = {dC.as(), dC.as(), dC.as()};
+                        const float* p_msg[3] = {dM0.as(), dM1.as(), dM2.as()};
+                        const float* p_ch[3] = {dCh0.as(), dCh1.as(), dCh2.as()};
+                        const void* p_gw[3] = {dG0.ptr, dG1.ptr, dG2.ptr};
+                        const void* p_fw[3] = {dF0.ptr, dF1.ptr, dF2.ptr};
+                        float* p_out[3] = {dC.as(), dO1.as(), dO2.as()};
+                        ink_control3_gate_rows(p_cur, p_msg, p_ch, p_gw, p_fw, p_out, test_n, test_rank, test_rows,
+                                               nullptr, test_count, bf16);
+                        Buffer* p_bufs[3] = {&dC, &dO1, &dO2};
+                        for (int j = 0; j < test_count; ++j) {
+                            char lbl[96];
+                            std::snprintf(lbl, sizeof lbl, "ink_control3_gate %s n=%d r=%d rows=%d c=%d j=%d",
+                                          bf16 ? "bf16" : "f32", test_n, test_rank, test_rows, test_count, j);
+                            bad += compare(p_bufs[j]->read((size_t) test_rows * test_n), exp_out[j], lbl, 1e-4f);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     // the controllers' norms and down products (ink_ctrl_down()), 2 rows, F32; then gemv_set() of their gain and
     // forget products
@@ -845,6 +941,226 @@ int dflash2_metal() {
     return bad;
 }
 
+// ---- Fused MoE gate_up + SiTU + Q8_1 (poly_mul_k1_gu_situ_q8) ----
+int fused_gu_situ() {
+    int bad = 0;
+    const int ni = 2304, n_ff = 1152, n_exp = 6;
+    const float beta = 4.0f, lb = 25.0f;
+    const int test_types[] = {42, 40, 22, 21, 12, 13};   // Q2_0, NVFP4, IQ2_S, IQ3_S, Q4_K, Q5_K
+    auto decode_q8_block = [](const uint8_t* blk, float& d, float& s, int8_t qs[32]) {
+        uint16_t dh, sh;
+        std::memcpy(&dh, blk, 2);
+        std::memcpy(&sh, blk + 2, 2);
+        d = from_half(dh);
+        s = from_half(sh);
+        std::memcpy(qs, blk + 4, 32);
+    };
+    auto check_q8 = [&](const std::vector<uint8_t>& got, const std::vector<uint8_t>& ref, int rows,
+                        const char* label, bool exact_l8) -> int {
+        const size_t nblk = (size_t) rows * (size_t) (n_ff / 32);
+        int byte_diffs = 0, qs_bad = 0, meta_bad = 0, max_qdiff = 0;
+        for (size_t i = 0; i < got.size(); ++i) byte_diffs += (got[i] != ref[i]);
+        for (size_t b = 0; b < nblk; ++b) {
+            float dg, sg, dr, sr;
+            int8_t qg[32], qr[32];
+            decode_q8_block(got.data() + b * 36, dg, sg, qg);
+            decode_q8_block(ref.data() + b * 36, dr, sr, qr);
+            if (!std::isfinite(dg) || !std::isfinite(sg) ||
+                std::abs(dg - dr) > 1e-3f * (1.0f + std::abs(dr)) ||
+                std::abs(sg - sr) > 1e-2f * (1.0f + std::abs(sr)))
+                ++meta_bad;
+            for (int k = 0; k < 32; ++k) {
+                const int diff = std::abs(int(qg[k]) - int(qr[k]));
+                max_qdiff = std::max(max_qdiff, diff);
+                if (diff > (exact_l8 ? 0 : 1)) ++qs_bad;
+            }
+        }
+        const int fail = (exact_l8 ? (byte_diffs > 0) : 0) + meta_bad + qs_bad;
+        std::printf("%s: %s (byte_diffs=%d, meta_bad=%d, qs_bad=%d, max_qdiff=%d)\n",
+                    label, fail ? "FAIL" : "ok", byte_diffs, meta_bad, qs_bad, max_qdiff);
+        return fail;
+    };
+
+    const auto x_f = values((size_t) 2 * ni, 0.8f);
+    Buffer dX(x_f), dXq(kernels::native_q8_1_bytes(ni, 2));
+    kernels::native_quantize_q8_1(dX.as(), dXq.ptr, ni, 2, nullptr);
+    const size_t xq_row = kernels::native_q8_1_bytes(ni, 1);
+
+    auto gs = values(n_exp, 0.35f), us = values(n_exp, 0.45f);
+    for (float& v : gs) v += 1.0f;
+    for (float& v : us) v += 1.0f;
+    Buffer dGS(gs), dUS(us);
+
+    g::DeviceProp dp{};
+    const bool is_a10 = g::get_device_properties(&dp, 0) == g::kSuccess && std::string_view(dp.gcnArchName) == "apple10";
+
+    strata::gpu::metal::set_optimize(true);
+    for (int type : test_types) {
+        const size_t gu_bytes = kernels::native_mmvq_weight_bytes(type, ni, n_ff);
+        const size_t row_b = kernels::native_mmvq_weight_bytes(type, ni, 1);
+        const int sample_rows = 32;
+        auto fill_matrix = [&](uint32_t seed) {
+            std::vector<uint8_t> pat((size_t) sample_rows * row_b);
+            if (type == 40) {
+                std::mt19937 rng(seed);
+                for (size_t i = 0; i < pat.size(); ++i) pat[i] = uint8_t(i % 36 < 4 ? 0x20 + rng() % 32 : rng());
+            } else {
+                auto t = ggml_type(type);
+                ggml_quantize_init(t);
+                auto src = values((size_t) sample_rows * ni, 0.4f + 0.05f * float(seed % 5));
+                std::vector<float> imp(ni, 1.0f);
+                ggml_quantize_chunk(t, src.data(), pat.data(), 0, sample_rows, ni, imp.data());
+            }
+            std::vector<uint8_t> full(gu_bytes);
+            for (int r = 0; r < n_ff; ++r)
+                std::memcpy(full.data() + (size_t) r * row_b, pat.data() + (size_t) (r % sample_rows) * row_b, row_b);
+            return full;
+        };
+
+        // Allocate BOTH a fused [gate|up] arena and separate gate & up buffers (to exercise indirect_table2)
+        std::vector<uint8_t> fused_host((size_t) n_exp * 2 * gu_bytes);
+        std::vector<uint8_t> gate_host((size_t) n_exp * gu_bytes), up_host((size_t) n_exp * gu_bytes);
+        for (int e = 0; e < n_exp; ++e) {
+            auto gm = fill_matrix(uint32_t(type * 100 + e * 2));
+            auto um = fill_matrix(uint32_t(type * 100 + e * 2 + 1));
+            std::memcpy(fused_host.data() + (size_t) e * 2 * gu_bytes, gm.data(), gu_bytes);
+            std::memcpy(fused_host.data() + (size_t) e * 2 * gu_bytes + gu_bytes, um.data(), gu_bytes);
+            std::memcpy(gate_host.data() + (size_t) e * gu_bytes, gm.data(), gu_bytes);
+            std::memcpy(up_host.data() + (size_t) e * gu_bytes, um.data(), gu_bytes);
+        }
+        Buffer dFused(fused_host.size()), dGate(gate_host.size()), dUp(up_host.size());
+        dFused.put(fused_host.data(), fused_host.size());
+        dGate.put(gate_host.data(), gate_host.size());
+        dUp.put(up_host.data(), up_host.size());
+
+        std::vector<const void*> h_tab_fused(n_exp), h_tab_g(n_exp), h_tab_u(n_exp);
+        for (int e = 0; e < n_exp; ++e) {
+            h_tab_fused[e] = static_cast<const uint8_t*>(dFused.ptr) + (size_t) e * 2 * gu_bytes;
+            h_tab_g[e] = static_cast<const uint8_t*>(dGate.ptr) + (size_t) e * gu_bytes;
+            h_tab_u[e] = static_cast<const uint8_t*>(dUp.ptr) + (size_t) e * gu_bytes;
+        }
+        Buffer dTabFused(n_exp * sizeof(void*)), dTabG(n_exp * sizeof(void*)), dTabU(n_exp * sizeof(void*));
+        dTabFused.put(h_tab_fused.data(), n_exp * sizeof(void*));
+        dTabG.put(h_tab_g.data(), n_exp * sizeof(void*));
+        dTabU.put(h_tab_u.data(), n_exp * sizeof(void*));
+        ck(strata::gpu::metal::register_indirect(dTabFused.ptr, h_tab_fused.data(), h_tab_fused.size()));
+        ck(strata::gpu::metal::register_indirect(dTabG.ptr, h_tab_g.data(), h_tab_g.size()));
+        ck(strata::gpu::metal::register_indirect(dTabU.ptr, h_tab_u.data(), h_tab_u.size()));
+
+        const int32_t ids16[16] = {3, 0, 5, 2, 1, 4, 0, 3, 2, 5, 1, 0, 4, 3, 2, 1};
+        const int32_t ids8_neg[8] = {4, 1, 5, 0, 2, 3, 1, -1};
+        Buffer dIds16(sizeof ids16), dIdsNeg(sizeof ids8_neg);
+        dIds16.put(ids16, sizeof ids16);
+        dIdsNeg.put(ids8_neg, sizeof ids8_neg);
+
+        const size_t g_bytes = (size_t) 16 * 2 * n_ff * 4;
+        const size_t q8_16_b = kernels::native_q8_1_bytes(n_ff, 16);
+        Buffer dG(g_bytes), dQ8Ref(q8_16_b), dQ8Got(q8_16_b);
+
+        // NVFP4 uses LPR=32 in native_mmvq_ids at ni=2304 (and Apple10 uses LPR=32 for all types), while fused uses
+        // LPR=8 (0..1 Q8 step diff on rounding edge). All other K1 types at ni=2304 on Apple9 use LPR=8 in both!
+        const bool exact_l8 = !is_a10 && (type != 40);
+        for (int count : {8, 16}) {
+            const size_t q8_b = kernels::native_q8_1_bytes(n_ff, count);
+            for (bool with_scales : {false, true}) {
+                // Reference unfused: native_mmvq_ids + situ_rows(out=nullptr, q8)
+                const kernels::MmvqIds ref_gu{dTabFused.as<const void*>(), dIds16.as<int32_t>(), 0,
+                                              dXq.ptr, xq_row, 8, dG.as(), (size_t) (2 * n_ff)};
+                if (!kernels::native_mmvq_ids(type, ref_gu, count, ni, 2 * n_ff, nullptr)) { ++bad; continue; }
+                ExpertScales es{};
+                if (with_scales) { es.gate = dGS.as(); es.up = dUS.as(); es.ids = dIds16.as<int32_t>(); }
+                situ_rows(dG.as(), nullptr, n_ff, count, beta, lb, nullptr, dQ8Ref.ptr, with_scales ? &es : nullptr);
+
+                // (a) Fused gate_up (table_u == table_g, offset_u == gu_bytes)
+                const MmvqIdsGuSitu a_fused{dTabFused.as<const void*>(), dTabFused.as<const void*>(),
+                                            dIds16.as<int32_t>(), 0, gu_bytes, dXq.ptr, xq_row, 8,
+                                            dQ8Got.ptr, with_scales ? dGS.as() : nullptr,
+                                            with_scales ? dUS.as() : nullptr, beta, lb};
+                if (!native_mmvq_ids_gu_situ_q8(type, a_fused, count, ni, n_ff, nullptr)) { ++bad; continue; }
+                char lbl[128];
+                std::snprintf(lbl, sizeof lbl, "gu_situ_q8 fused %s c=%d sc=%d",
+                              ggml_type_name(ggml_type(type)), count, int(with_scales));
+                bad += check_q8(dQ8Got.read<uint8_t>(q8_b), dQ8Ref.read<uint8_t>(q8_b), count, lbl, exact_l8);
+
+                // (b) Split gate & up (table_u != table_g, two separate indirect tables!)
+                const MmvqIdsGuSitu a_split{dTabG.as<const void*>(), dTabU.as<const void*>(),
+                                            dIds16.as<int32_t>(), 0, 0, dXq.ptr, xq_row, 8,
+                                            dQ8Got.ptr, with_scales ? dGS.as() : nullptr,
+                                            with_scales ? dUS.as() : nullptr, beta, lb};
+                if (!native_mmvq_ids_gu_situ_q8(type, a_split, count, ni, n_ff, nullptr)) { ++bad; continue; }
+                std::snprintf(lbl, sizeof lbl, "gu_situ_q8 split %s c=%d sc=%d",
+                              ggml_type_name(ggml_type(type)), count, int(with_scales));
+                bad += check_q8(dQ8Got.read<uint8_t>(q8_b), dQ8Ref.read<uint8_t>(q8_b), count, lbl, exact_l8);
+            }
+        }
+
+        // (c) Graph capture + ICB replay of split gate/up (verifies indirect_table + indirect_table2 inside Metal ICB)
+        if (type == 42 || type == 12) {
+            const size_t q8_8_b = kernels::native_q8_1_bytes(n_ff, 8);
+            const kernels::MmvqIds ref_g{dTabFused.as<const void*>(), dIds16.as<int32_t>(), 0,
+                                         dXq.ptr, xq_row, 8, dG.as(), (size_t) (2 * n_ff)};
+            kernels::native_mmvq_ids(type, ref_g, 8, ni, 2 * n_ff, nullptr);
+            situ_rows(dG.as(), nullptr, n_ff, 8, beta, lb, nullptr, dQ8Ref.ptr, nullptr);
+            std::vector<uint8_t> zeros_q8(q8_8_b, 0);
+            dQ8Got.put(zeros_q8.data(), q8_8_b);
+            g::Stream st = nullptr;
+            ck(g::stream_create(&st));
+            ck(g::begin_capture(st));
+            const MmvqIdsGuSitu a_icb{dTabG.as<const void*>(), dTabU.as<const void*>(),
+                                      dIds16.as<int32_t>(), 0, 0, dXq.ptr, xq_row, 8,
+                                      dQ8Got.ptr, nullptr, nullptr, beta, lb};
+            native_mmvq_ids_gu_situ_q8(type, a_icb, 8, ni, n_ff, st);
+            g::Graph gr = nullptr;
+            ck(g::end_capture(st, &gr));
+            g::GraphExec ex = nullptr;
+            ck(g::graph_instantiate(&ex, gr));
+            g::graph_destroy(gr);
+            ck(g::graph_launch(ex, st));
+            ck(g::stream_synchronize(st));
+            ck(g::graph_exec_destroy(ex));
+            ck(g::stream_destroy(st));
+            char lbl[96];
+            std::snprintf(lbl, sizeof lbl, "gu_situ_q8 split ICB %s", ggml_type_name(ggml_type(type)));
+            bad += check_q8(dQ8Got.read<uint8_t>(q8_8_b), dQ8Ref.read<uint8_t>(q8_8_b), 8, lbl, exact_l8);
+        }
+
+        // (d) Negative id (-1) row skip test (composable with GPU tail-skip)
+        const size_t q8_8_b = kernels::native_q8_1_bytes(n_ff, 8);
+        const size_t q8_1_b = kernels::native_q8_1_bytes(n_ff, 1);
+        std::vector<uint8_t> sentinel(q8_8_b, 0x5Au);
+        dQ8Got.put(sentinel.data(), q8_8_b);
+        const kernels::MmvqIds ref_7{dTabFused.as<const void*>(), dIdsNeg.as<int32_t>(), 0,
+                                     dXq.ptr, xq_row, 8, dG.as(), (size_t) (2 * n_ff)};
+        kernels::native_mmvq_ids(type, ref_7, 7, ni, 2 * n_ff, nullptr);
+        situ_rows(dG.as(), nullptr, n_ff, 7, beta, lb, nullptr, dQ8Ref.ptr, nullptr);
+        const MmvqIdsGuSitu a_neg{dTabG.as<const void*>(), dTabU.as<const void*>(),
+                                  dIdsNeg.as<int32_t>(), 0, 0, dXq.ptr, xq_row, 8,
+                                  dQ8Got.ptr, nullptr, nullptr, beta, lb};
+        if (!native_mmvq_ids_gu_situ_q8(type, a_neg, 8, ni, n_ff, nullptr)) { ++bad; }
+        else {
+            auto got8 = dQ8Got.read<uint8_t>(q8_8_b);
+            auto ref7 = dQ8Ref.read<uint8_t>(7 * q8_1_b);
+            std::vector<uint8_t> got7(got8.begin(), got8.begin() + (ptrdiff_t) (7 * q8_1_b));
+            char lbl[96];
+            std::snprintf(lbl, sizeof lbl, "gu_situ_q8 neg-id active %s", ggml_type_name(ggml_type(type)));
+            bad += check_q8(got7, ref7, 7, lbl, exact_l8);
+            int touched = 0;
+            for (size_t i = 7 * q8_1_b; i < q8_8_b; ++i) touched += (got8[i] != 0x5Au);
+            std::printf("gu_situ_q8 neg-id skipped row %s: %s (%d bytes touched)\n",
+                        ggml_type_name(ggml_type(type)), touched ? "FAIL" : "ok", touched);
+            bad += (touched > 0);
+        }
+
+        const void* empty = nullptr;
+        ck(strata::gpu::metal::register_indirect(dTabFused.ptr, &empty, 0));
+        ck(strata::gpu::metal::register_indirect(dTabG.ptr, &empty, 0));
+        ck(strata::gpu::metal::register_indirect(dTabU.ptr, &empty, 0));
+    }
+    strata::gpu::metal::set_optimize(false);
+    ggml_quantize_free();
+    return bad;
+}
+
 }  // namespace
 
 int main() {
@@ -875,6 +1191,7 @@ int main() {
     bad += loopcd_extrap();
     bad += defer_add();
     bad += dflash2_metal();
+    bad += fused_gu_situ();
     std::printf("%s\n", bad ? "FAILED" : "all passed");
     return bad != 0;
 }
