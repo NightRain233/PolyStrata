@@ -12,6 +12,7 @@
 #include "strata/poly/cold_budget.hpp"
 #include "strata/poly/kernels.hpp"
 #if defined(STRATA_GPU_METAL)
+#include "strata/gpu/metal.hpp"
 #include "strata/gpu/runtime.hpp"
 #endif
 #ifdef STRATA_POLY_GDN_MMA
@@ -2843,6 +2844,11 @@ void Qwen4::upload_df2_ring(int64_t pos0, int64_t n) {
 }
 
 void Qwen4::on_eval_done(int64_t pos0, int n) {
+    if (basinkv_ && draft_ && (int) slots_.size() > n_layer_ && n > 0) {
+        const int bl = slots_[(size_t) n_layer_].basin_layer;
+        if (bl >= 0 && basinkv_->seq_len(bl) > (int32_t) (pos0 + n))
+            basinkv_->truncate_layer(bl, (int32_t) (pos0 + n), st_);
+    }
     if (!df2_ || n <= 0) return;
     if (df2_ring_dirty_) {
         if (df2_pending_n_ > 0) flush_df2_pending();
@@ -3101,19 +3107,51 @@ void Qwen4::draft_step(int32_t token, int i) {
     gr_read_after_write(B.hc_ffn, r_, ao_, gr_inj_attn_, xn_, xq_, gr_inj_ffn_, 1);
     moe_router(L, 1);
 #if defined(STRATA_GPU_METAL)
-    const bool draft_card = all_cached() && card_moe(1) && L.card != 0 &&
+    const bool draft_bell = !all_cached() && bell_on(1) && card_moe(1) && L.card != 0 &&
+                            metal_bell_slots_ >= 1 &&
                             kernels::native_mmvq_ids_supported((int) L.gu_type) &&
                             kernels::native_mmvq_ids_supported((int) L.u_type) &&
                             kernels::native_mmvq_ids_supported((int) L.d_type);
+    const bool draft_card = (all_cached() && card_moe(1) && L.card != 0 &&
+                             kernels::native_mmvq_ids_supported((int) L.gu_type) &&
+                             kernels::native_mmvq_ids_supported((int) L.u_type) &&
+                             kernels::native_mmvq_ids_supported((int) L.d_type)) || draft_bell;
+    if (draft_bell) {
+        bell_ = true;
+        bell_defer_ = false;
+        metal_bell_base_ = gpu::metal::bell_begin_pass(static_cast<gpu::Stream>(st_), 1);
+        metal_bell_active_slots_ = 1;
+        if (metal_bell_ring_layer(L, n_layer_, 1, 0, /*defer_cur=*/false)) {
+            metal_bell_slot_ = 0;
+            metal_bell_prev_slot_ = -1;
+            draft_bell_pending_ = true;
+            bell_counts_ |= true;
+            moe_shared(L, n_layer_, 1);
+            tok_ = nullptr;
+            moe_card(L, n_layer_, 1);
+            metal_bell_slot_ = -1;
+            metal_bell_prev_slot_ = -1;
+        } else {
+            metal_bell_active_slots_ = 0;
+            bell_ = false;
+            draft_bell_pending_ = false;
+            ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+            moe_shared(L, n_layer_, 1);
+            tok_ = nullptr;
+            if (moe(L, n_layer_, 1)) moe_add(1);
+        }
+    } else
 #else
     const bool draft_card = false;
 #endif
-    if (!draft_card) ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
-    moe_shared(L, n_layer_, 1);
-    tok_ = nullptr;
-    if (!(draft_card && moe_card(L, n_layer_, 1))) {
-        if (draft_card) ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
-        if (moe(L, n_layer_, 1)) moe_add(1);
+    {
+        if (!draft_card) ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+        moe_shared(L, n_layer_, 1);
+        tok_ = nullptr;
+        if (!(draft_card && moe_card(L, n_layer_, 1))) {
+            if (draft_card) ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+            if (moe(L, n_layer_, 1)) moe_add(1);
+        }
     }
     q4_gr_write(r_, fo_, gr_inj_ffn_, n_embd_, hc_, 1, st_);
     // Save raw 4-stream residual for next chained draft step (i + 1)

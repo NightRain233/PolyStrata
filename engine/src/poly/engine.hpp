@@ -1497,6 +1497,7 @@ protected:
     int metal_bell_active_slots_ = 0;             ///< active doorbell slots in current submitted pass
     uint64_t metal_bell_base_ = 0;                ///< MTLSharedEvent base value of current pass
     bool metal_bell_ready_ = false;               ///< bells() + STRATA_POLY_BELL!=0 + all MoE layers supported
+    bool draft_bell_pending_ = false;             ///< draft_step() encoded a 1-slot Metal doorbell pass awaiting submit + bell_serve()
     std::map<void*, std::pair<int, int>> metal_bell_chunk_slots_; ///< chunk GraphExec -> [slot_begin, slot_end)
     bool metal_bell_cache_ok() const;
     int metal_bell_chunk_size() const;
