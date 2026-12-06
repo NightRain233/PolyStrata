@@ -146,18 +146,16 @@ kernel void poly_moe_sum_v4(constant BasicArgs& a [[buffer(0)]], uint i [[thread
     float4 sum = float4(0.0f);
     if (a.stride == 8) {
         const ulong base = row * 8ul * ulong(n4) + col4;
-        sum = fma(float4(w[0]), x4[base + 0ul * ulong(n4)], sum);
-        sum = fma(float4(w[1]), x4[base + 1ul * ulong(n4)], sum);
-        sum = fma(float4(w[2]), x4[base + 2ul * ulong(n4)], sum);
-        sum = fma(float4(w[3]), x4[base + 3ul * ulong(n4)], sum);
-        sum = fma(float4(w[4]), x4[base + 4ul * ulong(n4)], sum);
-        sum = fma(float4(w[5]), x4[base + 5ul * ulong(n4)], sum);
-        sum = fma(float4(w[6]), x4[base + 6ul * ulong(n4)], sum);
-        sum = fma(float4(w[7]), x4[base + 7ul * ulong(n4)], sum);
+#pragma clang loop unroll(full)
+        for (int k = 0; k < 8; ++k) {
+            const float wk = w[k];
+            if (wk != 0.0f) sum = fma(float4(wk), x4[base + ulong(k) * ulong(n4)], sum);
+        }
     } else {
         const ulong base = row * ulong(a.stride) * ulong(n4) + col4;
         for (int k = 0; k < a.stride; ++k) {
-            sum = fma(float4(w[k]), x4[base + ulong(k) * ulong(n4)], sum);
+            const float wk = w[k];
+            if (wk != 0.0f) sum = fma(float4(wk), x4[base + ulong(k) * ulong(n4)], sum);
         }
     }
     acc4[i] += sum;
@@ -182,7 +180,11 @@ kernel void poly_elementwise(constant BasicArgs& a [[buffer(0)]], uint i [[threa
         else a.p[2][i] = res;
     } else if (a.kind == 7) {
         ulong row=i/a.n, col=i%a.n; float sum=0;
-        for (int k=0;k<a.stride;++k) sum += a.p[1][row*a.stride+k]*a.p[0][(row*a.stride+k)*a.n+col];
+        for (int k=0;k<a.stride;++k) {
+            const float w = a.p[1][row*a.stride+k];
+            if (w == 0.0f) continue;
+            sum += w * a.p[0][(row*a.stride+k)*a.n+col];
+        }
         a.p[2][i]+=sum;
     } else if (a.kind == 8) a.p[0][i] /= 1.0f+exp(-a.p[1][(i/a.n)*a.stride+(a.rows?0:i%a.n)]);
     else if (a.kind == 9) {
@@ -248,9 +250,12 @@ struct RouteArgs {
     device const float* escale;
     device int* ids;
     device float* weights;
+    device atomic_uint* skip_cnt;
     int experts, used, rows, gate;
     float in_scale, w_scale;
-    int norm;
+    int norm, route_top;
+    float skip_weight;
+    int skip_min, tail_renorm, pad;
 };
 kernel void poly_route(constant RouteArgs& a [[buffer(0)]], uint row [[threadgroup_position_in_grid]],
                        uint lane [[thread_index_in_simdgroup]]) {
@@ -306,7 +311,7 @@ kernel void poly_route(constant RouteArgs& a [[buffer(0)]], uint row [[threadgro
         sum+=pw;
         if(int(lane)==j) {mine=pw;my_id=at;}
     }
-    if(a.gate==4) {
+    if (a.gate == 4) {
         const bool ok = int(lane) < a.used && my_id >= 0 && my_id < a.experts && isfinite(mine);
         float mx_c = ok ? mine : -INFINITY;
         mx_c = simd_max(mx_c);
@@ -315,17 +320,53 @@ kernel void poly_route(constant RouteArgs& a [[buffer(0)]], uint row [[threadgro
         mine = wc;
         sum = sum_c;
     }
-    if(int(lane)>=a.used) return;
-    if(my_id<0 || my_id>=a.experts) {
-        a.ids[ulong(row)*a.used+lane]=0;
-        a.weights[ulong(row)*a.used+lane]=0.0f;
+    if (a.route_top <= 0 && a.skip_weight <= 0.0f) {
+        if (int(lane) >= a.used) return;
+        if (my_id < 0 || my_id >= a.experts) {
+            a.ids[ulong(row) * a.used + lane] = 0;
+            a.weights[ulong(row) * a.used + lane] = 0.0f;
+            return;
+        }
+        if (a.norm) mine /= max(sum, 6.103515625e-5f);
+        if (a.escale) mine *= a.escale[my_id];
+        if (a.w_scale != 0) mine *= a.w_scale;
+        a.ids[ulong(row) * a.used + lane] = my_id;
+        a.weights[ulong(row) * a.used + lane] = mine;
         return;
     }
-    if(a.norm) mine/=max(sum,6.103515625e-5f);
-    if(a.escale) mine*=a.escale[my_id];
-    if(a.w_scale!=0) mine*=a.w_scale;
-    a.ids[ulong(row)*a.used+lane]=my_id;
-    a.weights[ulong(row)*a.used+lane]=mine;
+    // Opt-in GPU-native pruning: lanes 0..used-1 are already sorted in descending order of `pick`.
+    const bool active = int(lane) < a.used;
+    const float denom_all = max(sum, 6.103515625e-5f);
+    const float rel = active ? (mine / denom_all) : 0.0f;
+    bool keep = active;
+    if (keep && a.route_top > 0 && int(lane) >= a.route_top) keep = false;
+    if (keep && a.skip_weight > 0.0f && int(lane) >= a.skip_min && rel < a.skip_weight) keep = false;
+    const float sum_kept = simd_sum(keep ? mine : 0.0f);
+    const uint n_skipped = simd_sum((active && !keep) ? 1u : 0u);
+    if (lane == 0 && a.skip_cnt) {
+        atomic_fetch_add_explicit(&a.skip_cnt[0], n_skipped, memory_order_relaxed);
+        atomic_fetch_add_explicit(&a.skip_cnt[1], uint(a.used), memory_order_relaxed);
+    }
+    if (!active) return;
+    if (keep) {
+        if (my_id < 0 || my_id >= a.experts) {
+            a.ids[ulong(row) * a.used + lane] = 0;
+            a.weights[ulong(row) * a.used + lane] = 0.0f;
+            return;
+        }
+        if (a.norm) {
+            mine /= max(a.tail_renorm ? sum_kept : sum, 6.103515625e-5f);
+        } else if (a.tail_renorm && sum_kept > 0.0f) {
+            mine *= sum / max(sum_kept, 6.103515625e-5f);
+        }
+        if (a.escale) mine *= a.escale[my_id];
+        if (a.w_scale != 0) mine *= a.w_scale;
+        a.ids[ulong(row) * a.used + lane] = my_id;
+        a.weights[ulong(row) * a.used + lane] = mine;
+    } else {
+        a.ids[ulong(row) * a.used + lane] = -1;
+        a.weights[ulong(row) * a.used + lane] = 0.0f;
+    }
 }
 
 struct ScaledArgs { device const float* x[32]; device float* acc[32]; float w[32]; int count,n; };
@@ -385,9 +426,17 @@ struct ExpertArgs {
     float limit;
 };
 kernel void poly_expert_rows(constant ExpertArgs& a [[buffer(0)]], uint i [[thread_position_in_grid]]) {
-    if (a.kind == 1) { if (i < uint(a.rows)) a.out[i] *= a.gate[a.ids[i]]; return; }
+    if (a.kind == 1) {
+        if (i < uint(a.rows)) {
+            const int id = a.ids[i];
+            if (id < 0) a.out[i] = 0.0f;
+            else a.out[i] *= a.gate[id];
+        }
+        return;
+    }
     const uint per = a.kind ? a.n : 2 * a.n, row = i / per, col = i % per;
     if (row >= uint(a.rows)) return;
+    if (a.ids && a.ids[row] < 0) return;
     const int e = a.gate || a.up ? (a.ids ? a.ids[row] : a.e[row]) : 0;
     const float sg = a.gate ? a.gate[e] : 1.0f, su = a.up ? a.up[e] : 1.0f;
     device const float* x = a.gu + ulong(row) * 2 * a.n;

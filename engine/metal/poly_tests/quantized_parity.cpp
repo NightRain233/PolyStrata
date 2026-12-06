@@ -6,6 +6,7 @@
 #include "ggml.h"
 #include "strata/gpu/metal.hpp"
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <tuple>
 namespace k=strata::kernels;
@@ -400,6 +401,89 @@ int main(){
                 std::snprintf(glbl, sizeof(glbl), "native_mmvq_ids_group %s every=%d", ggml_type_name(gt), every);
                 bad += compare(gy_grp.read(size_t(gcount) * gno), gy_ung.read(size_t(gcount) * gno), glbl, 1e-4f);
             }
+        }
+
+        // Pruned grouped MoE safety: mixed duplicates + -1 pruned slots AND all-pruned (-1) table
+        // must never OOB in poly_mmvq_ids_group / poly_mul_*_k1g / poly_mul_*_k1 / poly_mul, and must
+        // leave pruned output rows untouched while kept rows match unpruned reference.
+        std::vector<int32_t> pids = {
+            0, -1,  0,  2,  0,  3,  0, -1,
+            0,  2,  0,  1,  0,  4,  0,  5,
+            0, -1,  2, -1,  3,  5, -1,  3,
+           -1,  1,  3, -1,  1,  3,  5, -1,
+        };
+        std::vector<int32_t> all_pruned(gcount, -1);
+        Buffer dpids(gcount * 4), dallp(gcount * 4), dgrp_p(k::kMmvqIdsGroupBytes), dgrp_all(k::kMmvqIdsGroupBytes);
+        dpids.put(pids.data(), gcount * 4);
+        dallp.put(all_pruned.data(), gcount * 4);
+        k::native_mmvq_ids_group(dpids.as<int32_t>(), gcount, dgrp_p.ptr, stream);
+        k::native_mmvq_ids_group(dallp.as<int32_t>(), gcount, dgrp_all.ptr, stream);
+
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        std::vector<float> nan_y(size_t(gcount) * gno, qnan);
+        for (int gtype : {12, 40}) {  // q4_K & nvfp4 (covers _k1g, _k1, and plain poly_mul)
+            auto gt = ggml_type(gtype);
+            ggml_quantize_init(gt);
+            const size_t ebytes = k::native_mmvq_weight_bytes(gtype, gni, gno);
+            std::vector<uint8_t> gpacked(ebytes * n_exp);
+            ggml_quantize_chunk(gt, gwf.data(), gpacked.data(), 0, n_exp * gno, gni, gimp.data());
+            Buffer dgw(gpacked.size());
+            dgw.put(gpacked.data(), gpacked.size());
+            std::vector<const void*> gtab(n_exp);
+            for (int e = 0; e < n_exp; ++e) gtab[e] = static_cast<uint8_t*>(dgw.ptr) + size_t(e) * ebytes;
+            Buffer dgtab(n_exp * sizeof(void*));
+            dgtab.put(gtab.data(), n_exp * sizeof(void*));
+            ck(g::metal::register_indirect(dgtab.ptr, gtab.data(), gtab.size()));
+
+            Buffer gy_ref(size_t(gcount) * gno * 4);
+            k::MmvqIds a_ref{dgtab.as<const void*>(), dgids.as<int32_t>(), 0, gqx.ptr,
+                             k::native_q8_1_bytes(gni), 8, gy_ref.as(), gno};
+            k::native_mmvq_ids(gtype, a_ref, gcount, gni, gno, stream);
+            ck(g::stream_synchronize(stream));
+            auto ref_v = gy_ref.read(size_t(gcount) * gno);
+
+            for (bool opt_mode : {true, false}) {
+                g::metal::set_optimize(opt_mode);
+                Buffer gy_u(nan_y), gy_g(nan_y), gy_a(nan_y);
+                k::MmvqIds a_u{dgtab.as<const void*>(), dpids.as<int32_t>(), 0, gqx.ptr,
+                               k::native_q8_1_bytes(gni), 8, gy_u.as(), gno};
+                k::MmvqIds a_g = a_u;
+                a_g.y = gy_g.as();
+                a_g.group_buf = dgrp_p.ptr;
+                a_g.group_ready = true;
+                k::MmvqIds a_all = a_g;
+                a_all.ids = dallp.as<int32_t>();
+                a_all.y = gy_a.as();
+                a_all.group_buf = dgrp_all.ptr;
+
+                k::native_mmvq_ids(gtype, a_u, gcount, gni, gno, stream);
+                k::native_mmvq_ids(gtype, a_g, gcount, gni, gno, stream);
+                k::native_mmvq_ids(gtype, a_all, gcount, gni, gno, stream);
+                ck(g::stream_synchronize(stream));
+
+                auto got_u = gy_u.read(size_t(gcount) * gno);
+                auto got_g = gy_g.read(size_t(gcount) * gno);
+                auto got_a = gy_a.read(size_t(gcount) * gno);
+                int pbad = 0;
+                for (int r = 0; r < gcount; ++r) {
+                    for (int c = 0; c < gno; ++c) {
+                        const size_t idx = size_t(r) * gno + c;
+                        if (pids[r] >= 0) {
+                            if (!std::isfinite(got_u[idx]) || std::abs(got_u[idx] - ref_v[idx]) > 1e-4f * (1 + std::abs(ref_v[idx]))) ++pbad;
+                            if (!std::isfinite(got_g[idx]) || std::abs(got_g[idx] - ref_v[idx]) > 1e-4f * (1 + std::abs(ref_v[idx]))) ++pbad;
+                        } else {
+                            if (!std::isnan(got_u[idx]) || !std::isnan(got_g[idx])) ++pbad;
+                        }
+                        if (!std::isnan(got_a[idx])) ++pbad;
+                    }
+                }
+                if (pbad) {
+                    std::printf("FAIL pruned native_mmvq_ids_group %s opt=%d: %d mismatches\n",
+                                ggml_type_name(gt), opt_mode ? 1 : 0, pbad);
+                    bad += pbad;
+                }
+            }
+            g::metal::set_optimize(true);
         }
         (void) n_tok;
     }

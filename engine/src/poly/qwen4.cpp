@@ -4035,11 +4035,10 @@ void Qwen4::slots_moved() {
 
 bool Qwen4::route_card(int il, int n, int32_t* ids, float* w) {
     if (opt_.cache_bias > 0.f && cache_b_ && !all_cached() && n < kStageRows) {
-        route_rows(rl_, n_expert_, n_used_, n, kGateSoftmaxLogitAdd, 1.f, cache_b_ + (size_t) il * n_expert_, nullptr,
-                   true, 0.f, ids, w, st_);
+        route_rows_card(n, kGateSoftmaxLogitAdd, 1.f, cache_b_ + (size_t) il * n_expert_, nullptr, true, 0.f, ids, w);
         return true;
     }
-    route_rows(rl_, n_expert_, n_used_, n, 0, 1.f, nullptr, nullptr, true, 0.f, ids, w, st_);
+    route_rows_card(n, 0, 1.f, nullptr, nullptr, true, 0.f, ids, w);
     return true;
 }
 

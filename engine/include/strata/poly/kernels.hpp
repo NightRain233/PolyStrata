@@ -288,8 +288,14 @@ void expert_weights(float* w, const float* scale, const int32_t* ids, int rows, 
 /// chosen `n_used` unbiased scaled logits `exp(raw[id_k] - mx_chosen) / sum`, matching CPU Engine::route_cached().
 /// Throws std::invalid_argument past 512 experts.
 inline constexpr int kGateSoftmaxLogitAdd = 4;
+/// Opt-in GPU-native pruning (Metal): when gpu_route_top > 0 or gpu_skip_weight > 0, pruned slots receive
+/// ids[k] = -1 and w[k] = 0.0f (keeping at least gpu_skip_min experts when gpu_skip_weight > 0); with tail_renorm,
+/// kept weights are renormalized to preserve routing energy.  When skip_cnt is non-null (two uint32_t device
+/// counters), atomically adds [n_skipped, n_used] per row.  Default arguments take the bit-identical path.
 void route_rows(const float* logits, int n_expert, int n_used, int rows, int gate, float in_scale, const float* bias,
-                const float* escale, bool norm, float w_scale, int32_t* ids, float* w, void* stream);
+                const float* escale, bool norm, float w_scale, int32_t* ids, float* w, void* stream,
+                int gpu_route_top = 0, float gpu_skip_weight = 0.0f, int gpu_skip_min = 2,
+                bool tail_renorm = false, uint32_t* skip_cnt = nullptr);
 /// acc[t] += sum over k < n_used of w[t * n_used + k] * x[t * n_used + k], for rows of n values: a token's
 /// weighted experts added to its row.
 void moe_sum(const float* x, const float* w, float* acc, int n, int n_used, int rows, void* stream);

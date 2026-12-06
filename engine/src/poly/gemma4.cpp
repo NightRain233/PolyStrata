@@ -932,9 +932,13 @@ float Gemma4::embed_scale() const { return std::sqrt((float) n_embd_); }
 
 bool Gemma4::route_card(int il, int n, int32_t* ids, float* w) {
     const Block& B = blocks_[(size_t) il];
-    route_rows(rl_, n_expert_, n_used_, n, 0, 1.f / std::sqrt((float) n_embd_), nullptr, fp(B.escale_dev), true, 0.f,
-               ids, w, st_);
+    route_rows_card(n, 0, 1.f / std::sqrt((float) n_embd_), nullptr, fp(B.escale_dev), true, 0.f, ids, w);
     return true;
+}
+
+const float* Gemma4::expert_route_scale(int il) const {
+    const std::vector<float>& escale = blocks_[(size_t) il].escale;
+    return escale.empty() ? nullptr : escale.data();
 }
 
 // What ggml's MoE graph does for this model: the router's scores over the root of the width, a softmax over every

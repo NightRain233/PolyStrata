@@ -177,6 +177,15 @@ struct Options {
     float skip_weight = 0;        ///< in place of tail_skip: a routed expert outside VRAM whose router weight is under
                                   ///< this share of its token's experts' weight, for every token of the call, is left
                                   ///< out (--skip-weight); 0: tail_skip decides
+    float gpu_skip_weight = 0.0f; ///< opt-in GPU-native pruning (--gpu-skip-weight, STRATA_GPU_SKIP_WEIGHT): drop
+                                  ///< experts whose normalized routing weight rel_w < gpu_skip_weight (subject to
+                                  ///< gpu_skip_min), in [0, 1); 0: off
+    int gpu_route_top = 0;        ///< opt-in GPU-native pruning (--gpu-route-top, STRATA_GPU_ROUTE_TOP): cap kept
+                                  ///< experts to top N in poly_route (0: off)
+    int gpu_skip_min = 2;         ///< minimum experts always kept per token when gpu_skip_weight > 0 (--gpu-skip-min,
+                                  ///< STRATA_GPU_SKIP_MIN; >= 1, default 2)
+    bool tail_renorm = false;     ///< opt-in weight renormalization (--tail-renorm, STRATA_TAIL_RENORM=1): renormalize
+                                  ///< remaining kept experts' weights after pruning to preserve original routing energy
     std::string attn_requant;     ///< Inkling 2: its attention's six matrices quantized again to this type at load
                                   ///< (q4_0, q5_0, q5_k, q6_k or iq4_nl; --attn-requant); empty: the file's types
     bool loop_bf16 = false;       ///< Inkling 2: its loop controllers' matrices in BF16, not the file's F32 (--loop-bf16)
@@ -286,7 +295,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 14;
+constexpr uint32_t kPolyEngineAbiRev = 15;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -787,6 +796,14 @@ protected:
         (void) il, (void) n, (void) ids, (void) w;
         return false;
     }
+    /// Per-expert post-routing scale applied inside route() (e.g. Gemma 4 escale), or null when none.
+    /// Used by host pruning/renormalization in moe()/moe_defer() to evaluate relative weights and
+    /// tail renormalization on pre-scale probabilities, matching GPU poly_route().
+    virtual const float* expert_route_scale(int il) const { (void) il; return nullptr; }
+    /// Helper for route_card() overrides: forwards to route_rows(), passing GPU pruning options and telemetry only
+    /// during moe_card() decode/verify when opt-in pruning is enabled.
+    void route_rows_card(int n, int gate, float in_scale, const float* bias, const float* escale,
+                         bool norm, float w_scale, int32_t* ids, float* w);
     /// The shared expert, into fo_.  It runs on the GPU while the host routes.
     virtual void moe_shared(const Layer& L, int il, int n) = 0;
     /// False: run() launches moe_shared() as it is where it replays a layer's other launches (Layer::shared stays
@@ -1525,6 +1542,8 @@ protected:
     int32_t *d_ex_ = nullptr, *h_ex_ = nullptr;   ///< a prompt batch's rows' experts (ExpertScales), in VRAM and pinned
     int32_t* d_ids_ = nullptr;                    ///< a batch's experts and weights when it routes on the card
     float* d_wts_ = nullptr;
+    uint32_t* d_skip_cnt_ = nullptr;              ///< GPU pruning telemetry [skipped, total] (allocated only when active)
+    bool route_card_prune_ = false;               ///< true only around route_card() inside moe_card() on Metal
     void* d_grp_ = nullptr;                       ///< GPU expert dedup table for multi-token moe_card()
     int32_t* h_ids_ = nullptr;                    ///< pinned: the experts, back from the card
     float* h_wts_ = nullptr;                      ///< pinned: their weights, for step()'s and window()'s rows (bells())
