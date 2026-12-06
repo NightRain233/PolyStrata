@@ -8793,9 +8793,10 @@ void Engine::metal_bell_serve_range(int start_slot, int end_slot) {
             if (!block_pass_) {
                 for (int r = 0; r < rr; ++r) {
                     const int e = b.all_ids[r];
-                    if (e >= 0 && e < n_expert_) {
-                        ++use_[(size_t) il * (size_t) n_expert_ + (size_t) e];
-                        if (n_swap_ > 0) recent_[(size_t) il * (size_t) n_expert_ + (size_t) e] += 1.f;
+                    if (il >= 0 && e >= 0 && e < n_expert_) {
+                        const size_t idx = (size_t) il * (size_t) n_expert_ + (size_t) e;
+                        if (idx < use_.size()) ++use_[idx];
+                        if (n_swap_ > 0 && idx < recent_.size()) recent_[idx] += 1.f;
                     }
                 }
             }
@@ -14073,12 +14074,35 @@ int32_t Engine::draft(int32_t token, int i, float* prob) {
         *prob = i < block_n_ ? h_block_[i].prob : 0.f;
         return i < block_n_ ? h_block_[i].token : 0;
     }
+    const int64_t kv_before = kv_rows_;
     cover(pos_ + i + 1);
-    sync_st("draft");
+    if (i == 0 || kv_rows_ != kv_before) sync_st("draft");
+#if defined(STRATA_GPU_METAL)
+    draft_bell_pending_ = false;
+    struct DraftBellOff {
+        Engine& e;
+        const int unwinding = std::uncaught_exceptions();
+        ~DraftBellOff() {
+            if ((e.draft_bell_pending_ || e.bell_) && std::uncaught_exceptions() > unwinding) e.bell_unwind();
+            e.draft_bell_pending_ = false;
+            e.bell_ = false;
+            e.bell_defer_ = false;
+            e.metal_bell_slot_ = -1;
+            e.metal_bell_prev_slot_ = -1;
+        }
+    } draft_bell_off{*this};
+#endif
     draft_step(token, i);
     // The guess and its probability are found on the card.  On the host a vocabulary's softmax takes up to 2 ms
     // where the block is unsure, four times what the block takes.  An architecture may pick it its own way.
     if (!pick_guess(h_guess_)) likeliest(logits_, draft_rows(), h_guess_, st_);
+#if defined(STRATA_GPU_METAL)
+    if (draft_bell_pending_) {
+        draft_bell_pending_ = false;
+        ck(gpu::metal::submit(static_cast<gpu::Stream>(st_)), "metal draft bell submit");
+        bell_serve();
+    }
+#endif
     sync_st("draft");
     if (i == 0) {
         ahead_pos_ = pos_;
