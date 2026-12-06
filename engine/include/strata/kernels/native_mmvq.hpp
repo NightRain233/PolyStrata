@@ -196,6 +196,23 @@ struct MmvqIds {
 bool native_mmvq_ids_supported(int ggml_type);
 void native_mmvq_ids_group(const int32_t* ids, int count, void* group_buf, void* stream);
 bool native_mmvq_ids(int ggml_type, const MmvqIds& ids, int count, int n_in, int n_out, void* stream);
+#if defined(STRATA_GPU_METAL)
+struct MmvqIdsGuSwiglu {
+    const void* const* table;
+    const int32_t* ids;
+    std::size_t gate_offset;
+    std::size_t up_offset;
+    const void* x;
+    std::size_t x_stride;
+    int x_every;
+    void* q8_out;
+    void* group_buf = nullptr; ///< optional kMmvqIdsGroupBytes scratch for GPU expert dedup (count <= 64)
+    bool group_ready = false;  ///< true if native_mmvq_ids_group() already filled group_buf for this ids array
+};
+bool native_mmvq_ids_gu_swiglu_q8_supported(int ggml_type);
+bool native_mmvq_ids_gu_swiglu_q8(int ggml_type, const MmvqIdsGuSwiglu& ids, int count, int n_in, int n_ff,
+                                  void* stream);
+#endif
 
 // Storage/dispatch helpers take stable GGML type IDs, avoiding a ggml runtime
 // dependency in the engine: Q4_0=2, Q5_0=6, Q8_0=8, Q2_K=10, Q3_K=11, Q4_K=12, Q5_K=13,

@@ -1,6 +1,7 @@
 // metal/poly_tests/qwen4_parity.cpp - CPU reference parity tests for all Metal Qwen4 kernels + gdn_step_sigmoid.
 #include "test_utils.hpp"
 #include "qwen4_kernels.hpp"
+#include "strata/gpu/metal.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/kernels.hpp"
 
@@ -12,6 +13,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <numeric>
 #include <vector>
 
@@ -48,57 +50,93 @@ int test_gr(g::Stream s) {
     auto wn = values(hc * n_embd, 0.2f);
     for (auto& v : wn) v += 1.0f;
 
-    // 1) q4_gr_norm_quant
-    {
-        Buffer dr(r), dwn(wn), dxn(r.size() * 4);
-        const size_t qb = k::native_q8_1_bytes(n_embd, rows * hc);
-        Buffer dxq(qb), dxq_ref(qb);
-        p::q4_gr_norm_quant(dr.as(), dwn.as(), dxn.as(), dxq.ptr, n_embd, hc, rows, eps, s);
-        k::native_quantize_q8_1(dxn.as(), dxq_ref.ptr, n_embd * hc, rows, s);
-        ck(g::stream_synchronize(s));
+    // 1) q4_gr_norm_quant & 2) q4_gr_write + q4_gr_write_norm_quant
+    //    Test WRITE_PREV=0/1, QUANT=0/1, scalar fallback (n_embd=66), cached vec4 (256, 2048), uncached vec4 (4608).
+    for (int ne : {66, 256, 2048, 4608}) {
+        const int rcnt = (ne >= 2048) ? 2 : rows;
+        auto rv = values(size_t(rcnt) * hc * ne, 0.9f);
+        auto bov = values(size_t(rcnt) * ne, 0.5f);
+        auto injv = values(size_t(rcnt) * hc, 0.7f);
+        auto wnv = values(size_t(hc) * ne, 0.2f);
+        for (auto& v : wnv) v += 1.0f;
+        const bool can_q = (ne % 32) == 0;
+        const size_t qb = can_q ? k::native_q8_1_bytes(ne, rcnt * hc) : 0;
 
-        std::vector<float> ref_xn(r.size());
-        for (int t = 0; t < rows; ++t) {
-            for (int c = 0; c < hc; ++c) {
-                double ss = 0;
-                const size_t off = size_t(t * hc + c) * n_embd;
-                for (int i = 0; i < n_embd; ++i) ss += double(r[off + i]) * r[off + i];
-                const float inv = 1.0f / std::sqrt(float(ss / n_embd) + eps);
-                for (int i = 0; i < n_embd; ++i) ref_xn[off + i] = r[off + i] * inv * wn[size_t(c) * n_embd + i];
+        // WRITE_PREV = 0, QUANT = 0 and (when ne%32==0) QUANT = 1
+        {
+            Buffer dr(rv), dwn(wnv), dxn0(rv.size() * 4), dxn1(rv.size() * 4);
+            Buffer dxq(std::max<size_t>(qb, 64)), dxq_ref(std::max<size_t>(qb, 64));
+            p::q4_gr_norm_quant(dr.as(), dwn.as(), dxn0.as(), nullptr, ne, hc, rcnt, eps, s);
+            if (can_q) {
+                p::q4_gr_norm_quant(dr.as(), dwn.as(), dxn1.as(), dxq.ptr, ne, hc, rcnt, eps, s);
+                k::native_quantize_q8_1(dxn1.as(), dxq_ref.ptr, ne * hc, rcnt, s);
             }
-        }
-        bad += compare(dxn.read(ref_xn.size()), ref_xn, "q4_gr_norm_quant xn");
-        bad += compare_q8_bytes(dxq, dxq_ref, qb, "q4_gr_norm_quant xq");
-    }
+            ck(g::stream_synchronize(s));
 
-    // 2) q4_gr_write + q4_gr_write_norm_quant
-    {
-        Buffer dr1(r), dr2(r), dbo(bo), dinj(inj), dwn(wn), dxn(r.size() * 4);
-        const size_t qb = k::native_q8_1_bytes(n_embd, rows * hc);
-        Buffer dxq(qb), dxq_ref(qb);
-        p::q4_gr_write(dr1.as(), dbo.as(), dinj.as(), n_embd, hc, rows, s);
-        p::q4_gr_write_norm_quant(dr2.as(), dbo.as(), dinj.as(), dwn.as(), dxn.as(), dxq.ptr, n_embd, hc, rows, eps, s);
-        k::native_quantize_q8_1(dxn.as(), dxq_ref.ptr, n_embd * hc, rows, s);
-        ck(g::stream_synchronize(s));
-
-        std::vector<float> ref_r = r, ref_xn(r.size());
-        for (int t = 0; t < rows; ++t) {
-            for (int c = 0; c < hc; ++c) {
-                const float gw = 2.0f * sig(inj[t * hc + c] / float(hc));
-                const size_t off = size_t(t * hc + c) * n_embd;
-                double ss = 0;
-                for (int i = 0; i < n_embd; ++i) {
-                    ref_r[off + i] += bo[size_t(t) * n_embd + i] * gw;
-                    ss += double(ref_r[off + i]) * ref_r[off + i];
+            std::vector<float> ref_xn(rv.size());
+            for (int t = 0; t < rcnt; ++t) {
+                for (int c = 0; c < hc; ++c) {
+                    double ss = 0;
+                    const size_t off = size_t(t * hc + c) * ne;
+                    for (int i = 0; i < ne; ++i) ss += double(rv[off + i]) * rv[off + i];
+                    const float inv = 1.0f / std::sqrt(float(ss / ne) + eps);
+                    for (int i = 0; i < ne; ++i) ref_xn[off + i] = rv[off + i] * inv * wnv[size_t(c) * ne + i];
                 }
-                const float inv = 1.0f / std::sqrt(float(ss / n_embd) + eps);
-                for (int i = 0; i < n_embd; ++i) ref_xn[off + i] = ref_r[off + i] * inv * wn[size_t(c) * n_embd + i];
+            }
+            char lbl[96];
+            std::snprintf(lbl, sizeof(lbl), "q4_gr_norm_0_0 ne=%d xn", ne);
+            bad += compare(dxn0.read(ref_xn.size()), ref_xn, lbl);
+            if (can_q) {
+                std::snprintf(lbl, sizeof(lbl), "q4_gr_norm_0_1 ne=%d xn", ne);
+                bad += compare(dxn1.read(ref_xn.size()), ref_xn, lbl);
+                std::snprintf(lbl, sizeof(lbl), "q4_gr_norm_0_1 ne=%d xq", ne);
+                bad += compare_q8_bytes(dxq, dxq_ref, qb, lbl);
             }
         }
-        bad += compare(dr1.read(ref_r.size()), ref_r, "q4_gr_write r");
-        bad += compare(dr2.read(ref_r.size()), ref_r, "q4_gr_write_norm_quant r");
-        bad += compare(dxn.read(ref_xn.size()), ref_xn, "q4_gr_write_norm_quant xn");
-        bad += compare_q8_bytes(dxq, dxq_ref, qb, "q4_gr_write_norm_quant xq");
+
+        // WRITE_PREV = 1, QUANT = 0 and (when ne%32==0) QUANT = 1
+        {
+            Buffer dr1(rv), dr2(rv), dr3(rv), dbo(bov), dinj(injv), dwn(wnv);
+            Buffer dxn0(rv.size() * 4), dxn1(rv.size() * 4);
+            Buffer dxq(std::max<size_t>(qb, 64)), dxq_ref(std::max<size_t>(qb, 64));
+            p::q4_gr_write(dr1.as(), dbo.as(), dinj.as(), ne, hc, rcnt, s);
+            p::q4_gr_write_norm_quant(dr2.as(), dbo.as(), dinj.as(), dwn.as(), dxn0.as(), nullptr, ne, hc, rcnt, eps, s);
+            if (can_q) {
+                p::q4_gr_write_norm_quant(dr3.as(), dbo.as(), dinj.as(), dwn.as(), dxn1.as(), dxq.ptr, ne, hc, rcnt, eps, s);
+                k::native_quantize_q8_1(dxn1.as(), dxq_ref.ptr, ne * hc, rcnt, s);
+            }
+            ck(g::stream_synchronize(s));
+
+            std::vector<float> ref_r = rv, ref_xn(rv.size());
+            for (int t = 0; t < rcnt; ++t) {
+                for (int c = 0; c < hc; ++c) {
+                    const float gw = 2.0f * sig(injv[t * hc + c] / float(hc));
+                    const size_t off = size_t(t * hc + c) * ne;
+                    double ss = 0;
+                    for (int i = 0; i < ne; ++i) {
+                        ref_r[off + i] += bov[size_t(t) * ne + i] * gw;
+                        ss += double(ref_r[off + i]) * ref_r[off + i];
+                    }
+                    const float inv = 1.0f / std::sqrt(float(ss / ne) + eps);
+                    for (int i = 0; i < ne; ++i) ref_xn[off + i] = ref_r[off + i] * inv * wnv[size_t(c) * ne + i];
+                }
+            }
+            char lbl[96];
+            std::snprintf(lbl, sizeof(lbl), "q4_gr_write ne=%d r", ne);
+            bad += compare(dr1.read(ref_r.size()), ref_r, lbl);
+            std::snprintf(lbl, sizeof(lbl), "q4_gr_norm_1_0 ne=%d r", ne);
+            bad += compare(dr2.read(ref_r.size()), ref_r, lbl);
+            std::snprintf(lbl, sizeof(lbl), "q4_gr_norm_1_0 ne=%d xn", ne);
+            bad += compare(dxn0.read(ref_xn.size()), ref_xn, lbl);
+            if (can_q) {
+                std::snprintf(lbl, sizeof(lbl), "q4_gr_norm_1_1 ne=%d r", ne);
+                bad += compare(dr3.read(ref_r.size()), ref_r, lbl);
+                std::snprintf(lbl, sizeof(lbl), "q4_gr_norm_1_1 ne=%d xn", ne);
+                bad += compare(dxn1.read(ref_xn.size()), ref_xn, lbl);
+                std::snprintf(lbl, sizeof(lbl), "q4_gr_norm_1_1 ne=%d xq", ne);
+                bad += compare_q8_bytes(dxq, dxq_ref, qb, lbl);
+            }
+        }
     }
 
     // 3) q4_gr_split_silu_quant + q4_gr_silu_quant
@@ -138,28 +176,80 @@ int test_gr(g::Stream s) {
         bad += compare_q8_bytes(dq2, dq2_ref, qb, "q4_gr_silu_quant xq");
     }
 
-    // 4) q4_gr_gate_mean_quant (hc=4 and hc=3)
+    // 4) q4_gr_gate_mean_quant (hc=4 and hc=3; rows=1, 4, 64; n_embd=256, 2048; quant=true/false + scalar fallback)
     for (int hcv : {4, 3}) {
-        auto xn = values(rows * hcv * n_embd, 0.8f);
-        auto gate = values(rows * hcv * n_embd, 1.2f);
-        const size_t qb = k::native_q8_1_bytes(n_embd, rows);
-        Buffer dxn(xn), dgate(gate), dmix(rows * n_embd * 4), dq(qb), dq_ref(qb);
-        p::q4_gr_gate_mean_quant(dxn.as(), dgate.as(), dmix.as(), dq.ptr, n_embd, hcv, rows, s);
-        k::native_quantize_q8_1(dmix.as(), dq_ref.ptr, n_embd, rows, s);
+        for (int rcnt : {1, 4, 64}) {
+            const int ne = (rcnt == 64 && hcv == 4) ? 2048 : n_embd;
+            auto xn = values(size_t(rcnt) * hcv * ne, 0.8f);
+            auto gate = values(size_t(rcnt) * hcv * ne, 1.2f);
+            const size_t qb = k::native_q8_1_bytes(ne, rcnt);
+            Buffer dxn(xn), dgate(gate), dmix(size_t(rcnt) * ne * 4), dmix_noq(size_t(rcnt) * ne * 4);
+            Buffer dq(qb), dq_ref(qb);
+            p::q4_gr_gate_mean_quant(dxn.as(), dgate.as(), dmix.as(), dq.ptr, ne, hcv, rcnt, s);
+            p::q4_gr_gate_mean_quant(dxn.as(), dgate.as(), dmix_noq.as(), nullptr, ne, hcv, rcnt, s);
+            k::native_quantize_q8_1(dmix.as(), dq_ref.ptr, ne, rcnt, s);
+            ck(g::stream_synchronize(s));
+            std::vector<float> ref_mix(size_t(rcnt) * ne, 0.0f);
+            for (int t = 0; t < rcnt; ++t) {
+                for (int d = 0; d < ne; ++d) {
+                    float acc = 0;
+                    for (int c = 0; c < hcv; ++c) {
+                        const size_t idx = (size_t(t) * hcv + c) * ne + d;
+                        acc += xn[idx] * sig(gate[idx]);
+                    }
+                    ref_mix[size_t(t) * ne + d] = acc / float(hcv);
+                }
+            }
+            char lbl[96];
+            std::snprintf(lbl, sizeof(lbl), "q4_gr_gate_mean hc=%d r=%d ne=%d", hcv, rcnt, ne);
+            bad += compare(dmix.read(ref_mix.size()), ref_mix, lbl);
+            std::snprintf(lbl, sizeof(lbl), "q4_gr_gate_mean noq hc=%d r=%d ne=%d", hcv, rcnt, ne);
+            bad += compare(dmix_noq.read(ref_mix.size()), ref_mix, lbl);
+            std::snprintf(lbl, sizeof(lbl), "q4_gr_gate_mean xq hc=%d r=%d ne=%d", hcv, rcnt, ne);
+            bad += compare_q8_bytes(dq, dq_ref, qb, lbl);
+        }
+    }
+    // Non-multiple-of-4 scalar fallback for q4_gr_gate_mean_quant (quant=false)
+    {
+        const int ne = 66, hcv = 4, rcnt = 4;
+        auto xn = values(size_t(rcnt) * hcv * ne, 0.8f);
+        auto gate = values(size_t(rcnt) * hcv * ne, 1.2f);
+        Buffer dxn(xn), dgate(gate), dmix(size_t(rcnt) * ne * 4);
+        p::q4_gr_gate_mean_quant(dxn.as(), dgate.as(), dmix.as(), nullptr, ne, hcv, rcnt, s);
         ck(g::stream_synchronize(s));
-        std::vector<float> ref_mix(rows * n_embd, 0.0f);
-        for (int t = 0; t < rows; ++t) {
-            for (int d = 0; d < n_embd; ++d) {
+        std::vector<float> ref_mix(size_t(rcnt) * ne, 0.0f);
+        for (int t = 0; t < rcnt; ++t) {
+            for (int d = 0; d < ne; ++d) {
                 float acc = 0;
                 for (int c = 0; c < hcv; ++c) {
-                    const size_t idx = (size_t(t) * hcv + c) * n_embd + d;
+                    const size_t idx = (size_t(t) * hcv + c) * ne + d;
                     acc += xn[idx] * sig(gate[idx]);
                 }
-                ref_mix[size_t(t) * n_embd + d] = acc / float(hcv);
+                ref_mix[size_t(t) * ne + d] = acc / float(hcv);
             }
         }
-        bad += compare(dmix.read(ref_mix.size()), ref_mix, hcv == 4 ? "q4_gr_gate_mean hc=4" : "q4_gr_gate_mean hc=3");
-        bad += compare_q8_bytes(dq, dq_ref, qb, hcv == 4 ? "q4_gr_gate_mean xq hc=4" : "q4_gr_gate_mean xq hc=3");
+        bad += compare(dmix.read(ref_mix.size()), ref_mix, "q4_gr_gate_mean scalar fallback ne=66");
+    }
+    // Prefill microbenchmark for vectorized q4_gr_gate_mean_quant (512 x 2048 x hc=4 + Q8_1)
+    {
+        const int ne = 2048, hcv = 4, rcnt = 512;
+        auto xn = values(size_t(rcnt) * hcv * ne, 0.8f);
+        auto gate = values(size_t(rcnt) * hcv * ne, 1.2f);
+        const size_t qb = k::native_q8_1_bytes(ne, rcnt);
+        Buffer dxn(xn), dgate(gate), dmix(size_t(rcnt) * ne * 4), dq(qb);
+        for (int it = 0; it < 3; ++it)
+            p::q4_gr_gate_mean_quant(dxn.as(), dgate.as(), dmix.as(), dq.ptr, ne, hcv, rcnt, s);
+        ck(g::stream_synchronize(s));
+        const int iters = 20;
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int it = 0; it < iters; ++it)
+            p::q4_gr_gate_mean_quant(dxn.as(), dgate.as(), dmix.as(), dq.ptr, ne, hcv, rcnt, s);
+        ck(g::stream_synchronize(s));
+        const auto t1 = std::chrono::steady_clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
+        const double bytes = double(size_t(rcnt) * (2 * hcv + 1) * ne * 4 + qb);
+        std::printf("  bench q4_gr_gate_mean_vec4 r=512 ne=2048 hc=4 q8: %.3f ms/call (%.1f GB/s)\n",
+                    ms, bytes / (ms * 1e6));
     }
 
     // 5) q4_shexp_gate_mul (rows=1, 4, 8)
@@ -182,7 +272,7 @@ int test_gr(g::Stream s) {
         bad += compare(dfo.read(ref.size()), ref, lbl, 1e-5f);
     }
 
-    // 6) q4_gr_up_gate_mean_quant (Q6_K, Q8_0, Q4_K; rows=1, 4, 8; quant=true/false)
+    // 6) q4_gr_up_gate_mean_quant (Q6_K, Q8_0, Q4_K; rows=1, 2, 4, 8; FP32 lo & Q8_1 lo; out_xq=non-null & null)
     for (int wt : {int(GGML_TYPE_Q6_K), int(GGML_TYPE_Q8_0), int(GGML_TYPE_Q4_K)}) {
         const auto gt = ggml_type(wt);
         ggml_quantize_init(gt);
@@ -192,34 +282,71 @@ int test_gr(g::Stream s) {
         const size_t wb = k::native_mmvq_weight_bytes(wt, lr, hcv * ne);
         std::vector<uint8_t> packed(wb);
         ggml_quantize_chunk(gt, wf.data(), packed.data(), 0, hcv * ne, lr, imp.data());
+        std::vector<float> dwf(wf.size());
+        ggml_get_type_traits(gt)->to_float(packed.data(), dwf.data(), dwf.size());
         Buffer dw(wb);
         dw.put(packed.data(), wb);
 
-        for (int rcnt : {1, 4, 8}) {
+        for (int rcnt : {1, 2, 4, 8}) {
             auto lo = values(rcnt * lr, 0.8f);
             auto xn = values(rcnt * hcv * ne, 0.7f);
             const size_t lo_qb = k::native_q8_1_bytes(lr, rcnt);
             const size_t out_qb = k::native_q8_1_bytes(ne, rcnt);
             Buffer dlo(lo), dloq(lo_qb), dxn(xn);
             Buffer dgate(rcnt * hcv * ne * 4), dout_ref(rcnt * ne * 4), dq_ref(out_qb);
-            Buffer dout_got(rcnt * ne * 4), dq_got(out_qb);
+            Buffer dout_q8(rcnt * ne * 4), dout_q8_noq(rcnt * ne * 4), dq_q8(out_qb);
+            Buffer dout_f32(rcnt * ne * 4), dout_f32_noq(rcnt * ne * 4), dq_f32(out_qb), dq_f32_ref(out_qb);
 
+            // Legacy Q8_1 lo path vs unfused native_mmvq + q4_gr_gate_mean_quant
             k::native_quantize_q8_1(dlo.as(), dloq.ptr, lr, rcnt, s);
             k::native_mmvq(wt, dw.ptr, dloq.ptr, dgate.as(), lr, hcv * ne, rcnt, s);
             p::q4_gr_gate_mean_quant(dxn.as(), dgate.as(), dout_ref.as(), dq_ref.ptr, ne, hcv, rcnt, s);
-            const bool ok = p::q4_gr_up_gate_mean_quant(dw.ptr, wt, dloq.ptr, dxn.as(), dout_got.as(), dq_got.ptr,
-                                                        ne, hcv, lr, rcnt, s);
+            const bool ok_q8_1 = p::q4_gr_up_gate_mean_quant(dw.ptr, wt, dloq.ptr, dxn.as(), dout_q8.as(), dq_q8.ptr,
+                                                             ne, hcv, lr, rcnt, s);
+            const bool ok_q8_0 = p::q4_gr_up_gate_mean_quant(dw.ptr, wt, dloq.ptr, dxn.as(), dout_q8_noq.as(), nullptr,
+                                                             ne, hcv, lr, rcnt, s);
+
+            // Direct FP32 lo path (lo_xq = nullptr) vs exact CPU dequantized-weight reference
+            const bool ok_f32_1 = p::q4_gr_up_gate_mean_quant(wt, dw.ptr, nullptr, dlo.as(), dxn.as(),
+                                                              dout_f32.as(), dq_f32.ptr, nullptr, ne, hcv, lr, rcnt, s);
+            const bool ok_f32_0 = p::q4_gr_up_gate_mean_quant(wt, dw.ptr, nullptr, dlo.as(), dxn.as(),
+                                                              dout_f32_noq.as(), nullptr, nullptr, ne, hcv, lr, rcnt, s);
+            k::native_quantize_q8_1(dout_f32.as(), dq_f32_ref.ptr, ne, rcnt, s);
             ck(g::stream_synchronize(s));
-            if (!ok) {
+            if (!ok_q8_1 || !ok_q8_0 || !ok_f32_1 || !ok_f32_0) {
                 std::printf("q4_gr_up_gate_mean_quant returned false for type=%s rows=%d\n", ggml_type_name(gt), rcnt);
                 ++bad;
                 continue;
             }
-            char lbl[96];
-            std::snprintf(lbl, sizeof(lbl), "q4_gr_up_gate_mean %s r=%d out", ggml_type_name(gt), rcnt);
-            bad += compare(dout_got.read(rcnt * ne), dout_ref.read(rcnt * ne), lbl, 1e-4f);
-            std::snprintf(lbl, sizeof(lbl), "q4_gr_up_gate_mean %s r=%d xq", ggml_type_name(gt), rcnt);
-            bad += compare_q8_bytes(dq_got, dq_ref, out_qb, lbl);
+
+            std::vector<float> ref_f32(size_t(rcnt) * ne, 0.0f);
+            for (int t = 0; t < rcnt; ++t) {
+                for (int d = 0; d < ne; ++d) {
+                    float acc = 0.0f;
+                    for (int c = 0; c < hcv; ++c) {
+                        const size_t wrow = size_t(c) * ne + d;
+                        double dot = 0.0;
+                        for (int k0 = 0; k0 < lr; ++k0)
+                            dot += double(dwf[wrow * lr + k0]) * double(lo[size_t(t) * lr + k0]);
+                        acc += xn[(size_t(t) * hcv + c) * ne + d] * sig(float(dot));
+                    }
+                    ref_f32[size_t(t) * ne + d] = acc * 0.25f;
+                }
+            }
+
+            char lbl[128];
+            std::snprintf(lbl, sizeof(lbl), "q4_gr_up q8_lo %s r=%d q=1 out", ggml_type_name(gt), rcnt);
+            bad += compare(dout_q8.read(rcnt * ne), dout_ref.read(rcnt * ne), lbl, 1e-4f);
+            std::snprintf(lbl, sizeof(lbl), "q4_gr_up q8_lo %s r=%d q=0 out", ggml_type_name(gt), rcnt);
+            bad += compare(dout_q8_noq.read(rcnt * ne), dout_ref.read(rcnt * ne), lbl, 1e-4f);
+            std::snprintf(lbl, sizeof(lbl), "q4_gr_up q8_lo %s r=%d xq", ggml_type_name(gt), rcnt);
+            bad += compare_q8_bytes(dq_q8, dq_ref, out_qb, lbl);
+            std::snprintf(lbl, sizeof(lbl), "q4_gr_up f32_lo %s r=%d q=1 out", ggml_type_name(gt), rcnt);
+            bad += compare(dout_f32.read(rcnt * ne), ref_f32, lbl, 1e-4f);
+            std::snprintf(lbl, sizeof(lbl), "q4_gr_up f32_lo %s r=%d q=0 out", ggml_type_name(gt), rcnt);
+            bad += compare(dout_f32_noq.read(rcnt * ne), ref_f32, lbl, 1e-4f);
+            std::snprintf(lbl, sizeof(lbl), "q4_gr_up f32_lo %s r=%d xq", ggml_type_name(gt), rcnt);
+            bad += compare_q8_bytes(dq_f32, dq_f32_ref, out_qb, lbl);
         }
     }
 
@@ -235,7 +362,576 @@ int test_gr(g::Stream s) {
         ck(g::stream_synchronize(s));
         bad += compare_q8_bytes(dq_got, dq_ref, qb, "swiglu_rows_quantize_q8_1");
     }
+
+    // 8) q4_gr_down_silu_quant (Q8_0, Q4_K, Q6_K; has_inject=true/false; rows=1,2,4,8; quant=true/false)
+    {
+        Buffer dcnt(16 * sizeof(uint32_t));
+        ck(g::memset_async(dcnt.ptr, 0, 16 * sizeof(uint32_t), s));
+        for (int wt : {int(GGML_TYPE_Q8_0), int(GGML_TYPE_Q4_K), int(GGML_TYPE_Q6_K)}) {
+            const auto gt = ggml_type(wt);
+            ggml_quantize_init(gt);
+            const int hc_dim = 1024, lr = 128, hcv = 4;
+            std::vector<float> imp(hc_dim, 1.0f);
+            for (bool has_inj : {true, false}) {
+                const int n_out = has_inj ? (lr + hcv) : lr;
+                auto wf = values(n_out * hc_dim, 0.5f);
+                const size_t wb = k::native_mmvq_weight_bytes(wt, hc_dim, n_out);
+                std::vector<uint8_t> packed(wb);
+                ggml_quantize_chunk(gt, wf.data(), packed.data(), 0, n_out, hc_dim, imp.data());
+                std::vector<float> dwf(wf.size());
+                ggml_get_type_traits(gt)->to_float(packed.data(), dwf.data(), dwf.size());
+                Buffer dw(wb);
+                dw.put(packed.data(), wb);
+
+                for (int rcnt : {1, 2, 4, 8}) {
+                    auto xn = values(rcnt * hc_dim, 0.6f);
+                    const size_t xn_qb = k::native_q8_1_bytes(hc_dim, rcnt);
+                    const size_t lo_qb = k::native_q8_1_bytes(lr, rcnt);
+                    Buffer dxn(xn), dxnq(xn_qb);
+                    k::native_quantize_q8_1(dxn.as(), dxnq.ptr, hc_dim, rcnt, s);
+                    ck(g::stream_synchronize(s));
+
+                    // Reconstruct exact dequantized Q8_1 input for CPU reference
+                    auto xqb = dxnq.read<uint8_t>(xn_qb);
+                    std::vector<float> xq_f(xn.size());
+                    for (size_t i = 0; i < xn.size(); ++i) {
+                        uint16_t dh;
+                        std::memcpy(&dh, xqb.data() + (i / 32) * 36, 2);
+                        xq_f[i] = ggml_fp16_to_fp32(dh) * float(reinterpret_cast<const int8_t*>(xqb.data())[(i / 32) * 36 + 4 + (i % 32)]);
+                    }
+                    std::vector<float> ref_lo(rcnt * lr), ref_inj(rcnt * hcv, 0.0f);
+                    for (int t = 0; t < rcnt; ++t) {
+                        for (int o = 0; o < n_out; ++o) {
+                            double acc = 0.0;
+                            for (int i = 0; i < hc_dim; ++i)
+                                acc += double(dwf[size_t(o) * hc_dim + i]) * double(xq_f[size_t(t) * hc_dim + i]);
+                            if (o < lr) {
+                                const float v = float(acc) / float(hcv);
+                                ref_lo[size_t(t) * lr + o] = v * sig(v);
+                            } else {
+                                ref_inj[size_t(t) * hcv + (o - lr)] = float(acc);
+                            }
+                        }
+                    }
+
+                    // Verify aliasing guard returns false, and null q8_cnt succeeds on Metal (fence-free follow-up quant).
+                    if (has_inj && rcnt == 1) {
+                        Buffer dlo_tmp(rcnt * lr * 4), dinj_tmp(rcnt * hcv * 4), dq_tmp(lo_qb);
+                        if (p::q4_gr_down_silu_quant(wt, dw.ptr, dxnq.ptr, nullptr, dlo_tmp.as(), dxnq.ptr,
+                                                     dinj_tmp.as(), dcnt.as<unsigned>(), hc_dim, lr, hcv, true, 1, s)) {
+                            std::printf("FAIL: q4_gr_down_silu_quant allowed lo_xq == xn_xq\n");
+                            ++bad;
+                        }
+                        if (!p::q4_gr_down_silu_quant(wt, dw.ptr, dxnq.ptr, nullptr, dlo_tmp.as(), dq_tmp.ptr,
+                                                      dinj_tmp.as(), nullptr, hc_dim, lr, hcv, true, 1, s)) {
+                            std::printf("FAIL: q4_gr_down_silu_quant rejected null q8_cnt on fence-free Metal path\n");
+                            ++bad;
+                        }
+                    }
+
+                    for (bool do_q : {true, false}) {
+                        Buffer dlo_got(rcnt * lr * 4), dinj_got(rcnt * hcv * 4), dq_got(lo_qb), dq_ref(lo_qb);
+                        ck(g::memset_async(dinj_got.ptr, 0, rcnt * hcv * 4, s));
+                        const bool ok = p::q4_gr_down_silu_quant(
+                            wt, dw.ptr, dxnq.ptr, nullptr, dlo_got.as(), do_q ? dq_got.ptr : nullptr,
+                            has_inj ? dinj_got.as() : nullptr, do_q ? dcnt.as<unsigned>() : nullptr,
+                            hc_dim, lr, hcv, has_inj, rcnt, s);
+                        if (do_q) k::native_quantize_q8_1(dlo_got.as(), dq_ref.ptr, lr, rcnt, s);
+                        ck(g::stream_synchronize(s));
+                        if (!ok) {
+                            std::printf("FAIL: q4_gr_down_silu_quant returned false (type=%s inj=%d r=%d q=%d)\n",
+                                        ggml_type_name(gt), int(has_inj), rcnt, int(do_q));
+                            ++bad;
+                            continue;
+                        }
+                        char lbl[128];
+                        std::snprintf(lbl, sizeof(lbl), "q4_gr_down %s inj=%d r=%d q=%d lo",
+                                      ggml_type_name(gt), int(has_inj), rcnt, int(do_q));
+                        bad += compare(dlo_got.read(ref_lo.size()), ref_lo, lbl, 1e-3f);
+                        if (has_inj) {
+                            std::snprintf(lbl, sizeof(lbl), "q4_gr_down %s inj=1 r=%d q=%d inj",
+                                          ggml_type_name(gt), rcnt, int(do_q));
+                            bad += compare(dinj_got.read(ref_inj.size()), ref_inj, lbl, 1e-3f);
+                        }
+                        if (do_q) {
+                            std::snprintf(lbl, sizeof(lbl), "q4_gr_down %s inj=%d r=%d xq",
+                                          ggml_type_name(gt), int(has_inj), rcnt);
+                            bad += compare_q8_bytes(dq_got, dq_ref, lo_qb, lbl);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 8b) 50-iteration back-to-back wait-free coherence & self-reset stress test (260 TGs, alternating inputs)
+        const int s_hc_dim = 2048, s_lr = 256, s_hc = 4, s_nout = s_lr + s_hc, s_iters = 50;
+        std::vector<float> s_imp(s_hc_dim, 1.0f);
+        for (int wt : {int(GGML_TYPE_Q8_0), int(GGML_TYPE_Q4_K), int(GGML_TYPE_Q6_K)}) {
+            const auto gt = ggml_type(wt);
+            ggml_quantize_init(gt);
+            auto wf = values(s_nout * s_hc_dim, 0.5f);
+            const size_t wb = k::native_mmvq_weight_bytes(wt, s_hc_dim, s_nout);
+            std::vector<uint8_t> packed(wb);
+            ggml_quantize_chunk(gt, wf.data(), packed.data(), 0, s_nout, s_hc_dim, s_imp.data());
+            Buffer dw(wb);
+            dw.put(packed.data(), wb);
+
+            for (int rcnt : {1, 4, 8}) {
+                auto xn_a = values(rcnt * s_hc_dim, 0.6f);
+                auto xn_b = values(rcnt * s_hc_dim, 0.9f);
+                for (size_t i = 0; i < xn_b.size(); ++i) xn_b[i] = -xn_b[i] * 0.7f + 0.15f;
+                const size_t xn_qb = k::native_q8_1_bytes(s_hc_dim, rcnt);
+                const size_t lo_qb = k::native_q8_1_bytes(s_lr, rcnt);
+                Buffer dxna(xn_a), dxnb(xn_b), dxnqa(xn_qb), dxnqb(xn_qb);
+                k::native_quantize_q8_1(dxna.as(), dxnqa.ptr, s_hc_dim, rcnt, s);
+                k::native_quantize_q8_1(dxnb.as(), dxnqb.ptr, s_hc_dim, rcnt, s);
+
+                // Compute exact reference Q8_1 for input A and input B via unfused native_mmvq + q4_gr_split_silu_quant
+                Buffer dli_a(rcnt * s_nout * 4), dli_b(rcnt * s_nout * 4);
+                Buffer dlo_ra(rcnt * s_lr * 4), dlo_rb(rcnt * s_lr * 4);
+                Buffer dinj_ra(rcnt * s_hc * 4), dinj_rb(rcnt * s_hc * 4);
+                Buffer dq_ra(lo_qb), dq_rb(lo_qb);
+                k::native_mmvq(wt, dw.ptr, dxnqa.ptr, dli_a.as(), s_hc_dim, s_nout, rcnt, s);
+                p::q4_gr_split_silu_quant(dli_a.as(), dlo_ra.as(), dq_ra.ptr, dinj_ra.as(), s_lr, s_hc, rcnt, s);
+                k::native_mmvq(wt, dw.ptr, dxnqb.ptr, dli_b.as(), s_hc_dim, s_nout, rcnt, s);
+                p::q4_gr_split_silu_quant(dli_b.as(), dlo_rb.as(), dq_rb.ptr, dinj_rb.as(), s_lr, s_hc, rcnt, s);
+
+                // Launch 50 back-to-back fused dispatches with NO sync and NO counter re-zeroing in between!
+                Buffer dlo_work(rcnt * s_lr * 4), dinj_work(rcnt * s_hc * 4);
+                Buffer dq_all(size_t(s_iters) * lo_qb);
+                ck(g::memset_async(dq_all.ptr, 0x5A, size_t(s_iters) * lo_qb, s));
+                for (int it = 0; it < s_iters; ++it) {
+                    const void* xq_in = (it & 1) ? dxnqb.ptr : dxnqa.ptr;
+                    uint8_t* dst_q = static_cast<uint8_t*>(dq_all.ptr) + size_t(it) * lo_qb;
+                    const bool ok = p::q4_gr_down_silu_quant(
+                        wt, dw.ptr, xq_in, nullptr, dlo_work.as(), dst_q, dinj_work.as(),
+                        dcnt.as<unsigned>(), s_hc_dim, s_lr, s_hc, true, rcnt, s);
+                    if (!ok) ++bad;
+                }
+                ck(g::stream_synchronize(s));
+
+                auto got_all = dq_all.read<uint8_t>(size_t(s_iters) * lo_qb);
+                auto ref_a = dq_ra.read<uint8_t>(lo_qb);
+                auto ref_b = dq_rb.read<uint8_t>(lo_qb);
+                int stress_bad = 0;
+                const size_t nblk = lo_qb / 36;
+                for (int it = 0; it < s_iters; ++it) {
+                    const uint8_t* gp = got_all.data() + size_t(it) * lo_qb;
+                    const uint8_t* rp = (it & 1) ? ref_b.data() : ref_a.data();
+                    for (size_t b = 0; b < nblk; ++b) {
+                        uint16_t gd_h, gs_h, rd_h, rs_h;
+                        std::memcpy(&gd_h, gp + b * 36, 2); std::memcpy(&gs_h, gp + b * 36 + 2, 2);
+                        std::memcpy(&rd_h, rp + b * 36, 2); std::memcpy(&rs_h, rp + b * 36 + 2, 2);
+                        const float gd = ggml_fp16_to_fp32(gd_h), gs = ggml_fp16_to_fp32(gs_h);
+                        const float rd = ggml_fp16_to_fp32(rd_h), rs = ggml_fp16_to_fp32(rs_h);
+                        if (std::abs(gd - rd) > 1e-4f + 2e-3f * std::abs(rd)) ++stress_bad;
+                        if (std::abs(gs - rs) > 1e-3f + 2e-3f * std::abs(rs)) ++stress_bad;
+                        for (int j = 0; j < 32; ++j) {
+                            if (std::abs(int(int8_t(gp[b * 36 + 4 + j])) - int(int8_t(rp[b * 36 + 4 + j]))) > 1)
+                                ++stress_bad;
+                        }
+                    }
+                }
+                auto cnt_vals = dcnt.read<uint32_t>(16);
+                for (uint32_t v : cnt_vals) if (v != 0u) ++stress_bad;
+                std::printf("q4_gr_down stress 50x %s r=%d: %d mismatches\n", ggml_type_name(gt), rcnt, stress_bad);
+                bad += stress_bad;
+            }
+        }
+
+        // 8c) Odd n_out tail test (hc=3, has_inject=true -> n_out=131) to exercise NR=2 odd tail
+        {
+            const int o_hc_dim = 512, o_lr = 128, o_hc = 3, o_nout = o_lr + o_hc, o_rows = 2;
+            std::vector<float> o_imp(o_hc_dim, 1.0f);
+            for (int wt : {int(GGML_TYPE_Q8_0), int(GGML_TYPE_Q4_K), int(GGML_TYPE_Q6_K)}) {
+                const auto gt = ggml_type(wt);
+                ggml_quantize_init(gt);
+                auto wf = values(o_nout * o_hc_dim, 0.5f);
+                const size_t wb = k::native_mmvq_weight_bytes(wt, o_hc_dim, o_nout);
+                std::vector<uint8_t> packed(wb);
+                ggml_quantize_chunk(gt, wf.data(), packed.data(), 0, o_nout, o_hc_dim, o_imp.data());
+                Buffer dw(wb);
+                dw.put(packed.data(), wb);
+                auto xn = values(o_rows * o_hc_dim, 0.6f);
+                const size_t xn_qb = k::native_q8_1_bytes(o_hc_dim, o_rows);
+                Buffer dxn(xn), dxnq(xn_qb), dli(o_rows * o_nout * 4);
+                Buffer dlo_r(o_rows * o_lr * 4), dinj_r(o_rows * o_hc * 4);
+                Buffer dlo_g(o_rows * o_lr * 4), dinj_g(o_rows * o_hc * 4);
+                k::native_quantize_q8_1(dxn.as(), dxnq.ptr, o_hc_dim, o_rows, s);
+                k::native_mmvq(wt, dw.ptr, dxnq.ptr, dli.as(), o_hc_dim, o_nout, o_rows, s);
+                p::q4_gr_split_silu_quant(dli.as(), dlo_r.as(), nullptr, dinj_r.as(), o_lr, o_hc, o_rows, s);
+                const bool ok = p::q4_gr_down_silu_quant(wt, dw.ptr, dxnq.ptr, nullptr, dlo_g.as(), nullptr,
+                                                         dinj_g.as(), nullptr, o_hc_dim, o_lr, o_hc, true, o_rows, s);
+                ck(g::stream_synchronize(s));
+                if (!ok) { ++bad; continue; }
+                char lbl[96];
+                std::snprintf(lbl, sizeof(lbl), "q4_gr_down odd_nout %s lo", ggml_type_name(gt));
+                bad += compare(dlo_g.read(o_rows * o_lr), dlo_r.read(o_rows * o_lr), lbl, 1e-4f);
+                std::snprintf(lbl, sizeof(lbl), "q4_gr_down odd_nout %s inj", ggml_type_name(gt));
+                bad += compare(dinj_g.read(o_rows * o_hc), dinj_r.read(o_rows * o_hc), lbl, 1e-4f);
+            }
+        }
+
+        // 8d) Metal Graph / ICB capture + replay parity for full 3-stage GR pipeline (norm -> down -> up),
+        //     testing BOTH direct FP32-lo path (lo_xq=null) and legacy Q8_1-lo follow-up path (lo_xq!=null).
+        {
+            const int g_ne = 512, g_hc = 4, g_hcdim = g_ne * g_hc, g_lr = 256, g_nout = g_lr + g_hc;
+            struct PairCase { int down_wt; int up_wt; bool use_f32_lo; bool out_q; };
+            const PairCase pairs[] = {
+                {int(GGML_TYPE_Q8_0), int(GGML_TYPE_Q6_K), true,  true},
+                {int(GGML_TYPE_Q4_K), int(GGML_TYPE_Q4_K), true,  true},
+                {int(GGML_TYPE_Q6_K), int(GGML_TYPE_Q8_0), true,  false},
+                {int(GGML_TYPE_Q8_0), int(GGML_TYPE_Q6_K), false, true},
+                {int(GGML_TYPE_Q4_K), int(GGML_TYPE_Q4_K), false, false},
+            };
+            for (const auto& pc : pairs) {
+                const auto gd = ggml_type(pc.down_wt), gu = ggml_type(pc.up_wt);
+                ggml_quantize_init(gd);
+                ggml_quantize_init(gu);
+                std::vector<float> imp_d(g_hcdim, 1.0f), imp_u(g_lr, 1.0f);
+                auto wdf = values(size_t(g_nout) * g_hcdim, 0.4f);
+                auto wuf = values(size_t(g_hcdim) * g_lr, 0.5f);
+                const size_t wdb = k::native_mmvq_weight_bytes(pc.down_wt, g_hcdim, g_nout);
+                const size_t wub = k::native_mmvq_weight_bytes(pc.up_wt, g_lr, g_hcdim);
+                std::vector<uint8_t> pkd(wdb), pku(wub);
+                ggml_quantize_chunk(gd, wdf.data(), pkd.data(), 0, g_nout, g_hcdim, imp_d.data());
+                ggml_quantize_chunk(gu, wuf.data(), pku.data(), 0, g_hcdim, g_lr, imp_u.data());
+                Buffer dwd(wdb), dwu(wub);
+                dwd.put(pkd.data(), wdb);
+                dwu.put(pku.data(), wub);
+
+                auto wn_g = values(g_hcdim, 0.2f);
+                for (auto& v : wn_g) v += 1.0f;
+                Buffer dwn(wn_g);
+
+                for (int rcnt : {1, 2, 4, 8}) {
+                    auto rv = values(size_t(rcnt) * g_hcdim, 0.7f);
+                    auto bov = values(size_t(rcnt) * g_ne, 0.4f);
+                    auto pinj = values(size_t(rcnt) * g_hc, 0.5f);
+                    const size_t xn_qb = k::native_q8_1_bytes(g_hcdim, rcnt);
+                    const size_t lo_qb = k::native_q8_1_bytes(g_lr, rcnt);
+                    const size_t out_qb = k::native_q8_1_bytes(g_ne, rcnt);
+
+                    Buffer dr_dir(rv), dr_grp(rv), dbo(bov), dpinj(pinj);
+                    Buffer dxn_dir(size_t(rcnt) * g_hcdim * 4), dxn_grp(size_t(rcnt) * g_hcdim * 4);
+                    Buffer dxnq_dir(xn_qb), dxnq_grp(xn_qb);
+                    Buffer dlo_dir(size_t(rcnt) * g_lr * 4), dlo_grp(size_t(rcnt) * g_lr * 4);
+                    Buffer dloq_dir(lo_qb), dloq_grp(lo_qb);
+                    Buffer dinj_dir(size_t(rcnt) * g_hc * 4), dinj_grp(size_t(rcnt) * g_hc * 4);
+                    Buffer dout_dir(size_t(rcnt) * g_ne * 4), dout_grp(size_t(rcnt) * g_ne * 4);
+                    Buffer doutq_dir(out_qb), doutq_grp(out_qb);
+
+                    auto run_chain = [&](Buffer& dr, Buffer& dxn, Buffer& dxnq, Buffer& dlo, Buffer& dloq,
+                                         Buffer& dinj, Buffer& dout, Buffer& doutq) {
+                        p::q4_gr_write_norm_quant(dr.as(), dbo.as(), dpinj.as(), dwn.as(), dxn.as(), dxnq.ptr,
+                                                  g_ne, g_hc, rcnt, 1e-6f, s);
+                        const bool ok1 = p::q4_gr_down_silu_quant(
+                            pc.down_wt, dwd.ptr, dxnq.ptr, nullptr, dlo.as(),
+                            pc.use_f32_lo ? nullptr : dloq.ptr, dinj.as(), nullptr,
+                            g_hcdim, g_lr, g_hc, true, rcnt, s);
+                        const bool ok2 = pc.use_f32_lo
+                            ? p::q4_gr_up_gate_mean_quant(pc.up_wt, dwu.ptr, nullptr, dlo.as(), dxn.as(),
+                                                          dout.as(), pc.out_q ? doutq.ptr : nullptr, nullptr,
+                                                          g_ne, g_hc, g_lr, rcnt, s)
+                            : p::q4_gr_up_gate_mean_quant(dwu.ptr, pc.up_wt, dloq.ptr, dxn.as(),
+                                                          dout.as(), pc.out_q ? doutq.ptr : nullptr,
+                                                          g_ne, g_hc, g_lr, rcnt, s);
+                        if (!ok1 || !ok2) ++bad;
+                    };
+
+                    // Direct stream execution
+                    run_chain(dr_dir, dxn_dir, dxnq_dir, dlo_dir, dloq_dir, dinj_dir, dout_dir, doutq_dir);
+                    ck(g::stream_synchronize(s));
+
+                    // Captured Metal Graph / ICB replay (verify repeatability & hazard barriers)
+                    g::Graph gr = nullptr;
+                    g::GraphExec gx = nullptr;
+                    ck(g::begin_capture(s));
+                    run_chain(dr_grp, dxn_grp, dxnq_grp, dlo_grp, dloq_grp, dinj_grp, dout_grp, doutq_grp);
+                    ck(g::end_capture(s, &gr));
+                    ck(g::graph_instantiate(&gx, gr));
+                    ck(g::graph_launch(gx, s));
+                    ck(g::stream_synchronize(s));
+                    ck(g::graph_exec_destroy(gx));
+                    ck(g::graph_destroy(gr));
+
+                    char lbl[128];
+                    std::snprintf(lbl, sizeof(lbl), "q4_gr graph %s+%s f32lo=%d oq=%d r=%d out",
+                                  ggml_type_name(gd), ggml_type_name(gu), int(pc.use_f32_lo), int(pc.out_q), rcnt);
+                    bad += compare(dout_grp.read(size_t(rcnt) * g_ne), dout_dir.read(size_t(rcnt) * g_ne), lbl, 0.0f);
+                    std::snprintf(lbl, sizeof(lbl), "q4_gr graph %s+%s f32lo=%d oq=%d r=%d inj",
+                                  ggml_type_name(gd), ggml_type_name(gu), int(pc.use_f32_lo), int(pc.out_q), rcnt);
+                    bad += compare(dinj_grp.read(size_t(rcnt) * g_hc), dinj_dir.read(size_t(rcnt) * g_hc), lbl, 0.0f);
+                    if (pc.out_q) {
+                        auto gv = doutq_grp.read<uint8_t>(out_qb);
+                        auto dv = doutq_dir.read<uint8_t>(out_qb);
+                        if (std::memcmp(gv.data(), dv.data(), out_qb) != 0) {
+                            std::printf("FAIL: %s xq byte mismatch vs direct\n", lbl);
+                            ++bad;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 9) q4_mul_sigmoid_q8_1 (rows = 1, 4, 8) against exact CPU reference and unfused mul_sigmoid + native_quantize_q8_1
+    for (int rcnt : {1, 4, 8}) {
+        const int head_dim = 256, n_head = 16;
+        const int d_inner = n_head * head_dim;
+        auto att = values(rcnt * d_inner, 0.8f);
+        auto qg = values(rcnt * 2 * d_inner, 1.4f);
+        const size_t qb = k::native_q8_1_bytes(d_inner, rcnt);
+        Buffer datt_f(att), datt_u(att), dqg(qg), dq_fus(qb), dq_unf(qb), dq_cpu(qb);
+
+        p::q4_mul_sigmoid_q8_1(datt_f.as(), dqg.as(), dq_fus.ptr, head_dim, n_head, rcnt, s);
+        p::mul_sigmoid(datt_u.as(), dqg.as() + head_dim, head_dim, rcnt * n_head, 2 * head_dim, false, s);
+        k::native_quantize_q8_1(datt_u.as(), dq_unf.ptr, d_inner, rcnt, s);
+
+        std::vector<float> ref_y(rcnt * d_inner);
+        for (int t = 0; t < rcnt; ++t) {
+            for (int h = 0; h < n_head; ++h) {
+                for (int d = 0; d < head_dim; ++d) {
+                    const size_t ai = (size_t(t) * n_head + h) * head_dim + d;
+                    const size_t gi = (size_t(t) * n_head + h) * (2 * head_dim) + head_dim + d;
+                    ref_y[ai] = att[ai] * sig(qg[gi]);
+                }
+            }
+        }
+        Buffer dref_y(ref_y);
+        k::native_quantize_q8_1(dref_y.as(), dq_cpu.ptr, d_inner, rcnt, s);
+        ck(g::stream_synchronize(s));
+
+        char lbl[96];
+        std::snprintf(lbl, sizeof(lbl), "q4_mul_sigmoid_q8_1 r=%d vs unfused", rcnt);
+        bad += compare_q8_bytes(dq_fus, dq_unf, qb, lbl);
+        // Also verify against CPU FP32 reference (dequantized Q8_1 values + block scales/sums)
+        auto gv = dq_fus.read<uint8_t>(qb);
+        auto cv = dq_cpu.read<uint8_t>(qb);
+        int cpu_bad = 0;
+        const size_t nblk = qb / 36;
+        for (size_t b = 0; b < nblk; ++b) {
+            uint16_t gd_h, gs_h, cd_h, cs_h;
+            std::memcpy(&gd_h, gv.data() + b * 36, 2);
+            std::memcpy(&gs_h, gv.data() + b * 36 + 2, 2);
+            std::memcpy(&cd_h, cv.data() + b * 36, 2);
+            std::memcpy(&cs_h, cv.data() + b * 36 + 2, 2);
+            const float gd = ggml_fp16_to_fp32(gd_h), gs = ggml_fp16_to_fp32(gs_h);
+            const float cd = ggml_fp16_to_fp32(cd_h), cs = ggml_fp16_to_fp32(cs_h);
+            if (std::abs(gd - cd) > 1e-4f + 2e-3f * std::abs(cd)) ++cpu_bad;
+            if (std::abs(gs - cs) > 1e-3f + 2e-3f * std::abs(cs)) ++cpu_bad;
+            for (int j = 0; j < 32; ++j) {
+                if (std::abs(int(int8_t(gv[b * 36 + 4 + j])) - int(int8_t(cv[b * 36 + 4 + j]))) > 1) ++cpu_bad;
+            }
+        }
+        std::printf("q4_mul_sigmoid_q8_1 r=%d vs cpu: %d mismatches across %zu blocks\n", rcnt, cpu_bad, nblk);
+        bad += cpu_bad;
+    }
     return bad;
+}
+
+void bench_gr_decode(g::Stream s) {
+    const int ne = 2048, hc = 4, hc_dim = ne * hc, lr = 256, n_out = lr + hc;
+    const int n_calls = 80; // exact Qwen4 calls/token (40 layers x 2 sub-layers)
+    const int rounds = 5;
+    const int reps_per_round = 16; // >= 25 ms/round so M4 GPU stays at peak clock
+
+    auto bench_graph = [&](const char* label, double bytes_per_call, auto&& emit_one) {
+        // Warmup once outside capture so pipeline is compiled
+        emit_one(0);
+        ck(g::stream_synchronize(s));
+
+        g::Graph gr = nullptr;
+        g::GraphExec gx = nullptr;
+        ck(g::begin_capture(s));
+        for (int i = 0; i < n_calls; ++i) emit_one(i);
+        ck(g::end_capture(s, &gr));
+        ck(g::graph_instantiate(&gx, gr));
+
+        // Warmup graph
+        ck(g::graph_launch(gx, s));
+        ck(g::stream_synchronize(s));
+
+        double best_us = 1e30;
+        for (int rd = 0; rd < rounds; ++rd) {
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int r = 0; r < reps_per_round; ++r) ck(g::graph_launch(gx, s));
+            ck(g::stream_synchronize(s));
+            const auto t1 = std::chrono::steady_clock::now();
+            const double us_per_call =
+                std::chrono::duration<double, std::micro>(t1 - t0).count() / double(reps_per_round * n_calls);
+            best_us = std::min(best_us, us_per_call);
+        }
+        ck(g::graph_exec_destroy(gx));
+        ck(g::graph_destroy(gr));
+        const double ms_per_tok = (best_us * double(n_calls)) / 1000.0;
+        const double gbps = bytes_per_call / (best_us * 1e3);
+        std::printf("  bench %-40s: %6.2f us/call | %5.2f ms/80 | %6.2f GB/s\n",
+                    label, best_us, ms_per_tok, gbps);
+    };
+
+    // 1) q4_gr_norm_quant (WRITE_PREV=0) & q4_gr_write_norm_quant (WRITE_PREV=1), QUANT=1
+    for (int rcnt : {1, 2}) {
+        const int w_copies = 80; // 80 * 32 KiB = 2.56 MiB (exact 40-layer x 2 footprint)
+        auto r = values(size_t(rcnt) * hc_dim, 0.8f);
+        auto bo = values(size_t(rcnt) * ne, 0.5f);
+        auto inj = values(size_t(rcnt) * hc, 0.4f);
+        auto wn1 = values(size_t(hc_dim), 0.2f);
+        for (auto& v : wn1) v += 1.0f;
+        Buffer dr(r), dbo(bo), dinj(inj), dxn(size_t(rcnt) * hc_dim * 4);
+        const size_t xq_b = k::native_q8_1_bytes(ne, rcnt * hc);
+        Buffer dxq(xq_b);
+        Buffer dwn(size_t(w_copies) * hc_dim * 4);
+        for (int c = 0; c < w_copies; ++c)
+            ck(g::memcpy_sync(static_cast<uint8_t*>(dwn.ptr) + size_t(c) * hc_dim * 4,
+                              wn1.data(), size_t(hc_dim) * 4, g::kHostToDevice));
+        char lbl[96];
+        const double bytes0 = double(2ULL * size_t(rcnt) * hc_dim * 4 + size_t(hc_dim) * 4 + xq_b);
+        std::snprintf(lbl, sizeof(lbl), "q4_gr_norm_0_1 r=%d", rcnt);
+        bench_graph(lbl, bytes0, [&](int i) {
+            const float* wnp = dwn.as() + size_t(i % w_copies) * hc_dim;
+            p::q4_gr_norm_quant(dr.as(), wnp, dxn.as(), dxq.ptr, ne, hc, rcnt, 1e-6f, s);
+        });
+        const double bytes1 = double(3ULL * size_t(rcnt) * hc_dim * 4 + size_t(rcnt) * ne * 4 + size_t(hc_dim) * 4 + xq_b);
+        std::snprintf(lbl, sizeof(lbl), "q4_gr_norm_1_1 r=%d", rcnt);
+        bench_graph(lbl, bytes1, [&](int i) {
+            const float* wnp = dwn.as() + size_t(i % w_copies) * hc_dim;
+            p::q4_gr_write_norm_quant(dr.as(), dbo.as(), dinj.as(), wnp, dxn.as(), dxq.ptr, ne, hc, rcnt, 1e-6f, s);
+        });
+    }
+
+    // 2) q4_gr_down_silu_quant (Q8_0, Q6_K, Q4_K; rows=1, 2; with and without lo_xq)
+    for (int wt : {int(GGML_TYPE_Q8_0), int(GGML_TYPE_Q6_K), int(GGML_TYPE_Q4_K)}) {
+        const auto gt = ggml_type(wt);
+        ggml_quantize_init(gt);
+        const size_t wb = k::native_mmvq_weight_bytes(wt, hc_dim, n_out);
+        const int copies = std::max(1, int((15ULL << 20) / wb)); // ~15 MiB total (< 20 MiB VRAM, busts 8 MiB SLC)
+        auto wf = values(size_t(n_out) * hc_dim, 0.5f);
+        std::vector<float> imp(hc_dim, 1.0f);
+        std::vector<uint8_t> packed(wb);
+        ggml_quantize_chunk(gt, wf.data(), packed.data(), 0, n_out, hc_dim, imp.data());
+        Buffer dw(wb * size_t(copies));
+        for (int c = 0; c < copies; ++c)
+            ck(g::memcpy_sync(static_cast<uint8_t*>(dw.ptr) + size_t(c) * wb, packed.data(), wb, g::kHostToDevice));
+        Buffer dcnt(16 * sizeof(uint32_t));
+        ck(g::memset_async(dcnt.ptr, 0, 16 * sizeof(uint32_t), s));
+
+        for (int rcnt : {1, 2}) {
+            auto xn = values(size_t(rcnt) * hc_dim, 0.6f);
+            const size_t xn_qb = k::native_q8_1_bytes(hc_dim, rcnt);
+            const size_t lo_qb = k::native_q8_1_bytes(lr, rcnt);
+            Buffer dxn(xn), dxnq(xn_qb), dlo(size_t(rcnt) * lr * 4), dinj(size_t(rcnt) * hc * 4), dloq(lo_qb);
+            k::native_quantize_q8_1(dxn.as(), dxnq.ptr, hc_dim, rcnt, s);
+            ck(g::stream_synchronize(s));
+
+            for (bool do_q : {false, true}) {
+                char lbl[96];
+                std::snprintf(lbl, sizeof(lbl), "q4_gr_down %s r=%d q=%d", ggml_type_name(gt), rcnt, int(do_q));
+                const double bytes = double(wb + xn_qb + size_t(rcnt) * (lr + hc) * 4 + (do_q ? lo_qb : 0));
+                bench_graph(lbl, bytes, [&](int i) {
+                    const void* wp = static_cast<const uint8_t*>(dw.ptr) + size_t(i % copies) * wb;
+                    p::q4_gr_down_silu_quant(wt, wp, dxnq.ptr, nullptr, dlo.as(),
+                                             do_q ? dloq.ptr : nullptr, dinj.as(),
+                                             do_q ? dcnt.as<unsigned>() : nullptr,
+                                             hc_dim, lr, hc, true, rcnt, s);
+                });
+            }
+        }
+    }
+
+    // 3) q4_gr_up_gate_mean_quant (Q6_K, Q4_K, Q8_0; rows=1, 2; QUANT=1)
+    for (int wt : {int(GGML_TYPE_Q6_K), int(GGML_TYPE_Q4_K), int(GGML_TYPE_Q8_0)}) {
+        const auto gt = ggml_type(wt);
+        ggml_quantize_init(gt);
+        const size_t wb = k::native_mmvq_weight_bytes(wt, lr, hc_dim);
+        const int copies = std::max(1, int((15ULL << 20) / wb)); // ~15 MiB total (< 20 MiB VRAM)
+        auto wf = values(size_t(hc_dim) * lr, 0.6f);
+        std::vector<float> imp(lr, 1.0f);
+        std::vector<uint8_t> packed(wb);
+        ggml_quantize_chunk(gt, wf.data(), packed.data(), 0, hc_dim, lr, imp.data());
+        Buffer dw(wb * size_t(copies));
+        for (int c = 0; c < copies; ++c)
+            ck(g::memcpy_sync(static_cast<uint8_t*>(dw.ptr) + size_t(c) * wb, packed.data(), wb, g::kHostToDevice));
+
+        for (int rcnt : {1, 2}) {
+            auto lo = values(size_t(rcnt) * lr, 0.8f);
+            auto xn = values(size_t(rcnt) * hc_dim, 0.7f);
+            const size_t lo_qb = k::native_q8_1_bytes(lr, rcnt);
+            const size_t out_qb = k::native_q8_1_bytes(ne, rcnt);
+            Buffer dlo(lo), dloq(lo_qb), dxn(xn), dout(size_t(rcnt) * ne * 4), doutq(out_qb);
+            k::native_quantize_q8_1(dlo.as(), dloq.ptr, lr, rcnt, s);
+            ck(g::stream_synchronize(s));
+
+            char lbl[96];
+            std::snprintf(lbl, sizeof(lbl), "q4_gr_up %s r=%d f32_lo", ggml_type_name(gt), rcnt);
+            const double bytes_f32 = double(wb + size_t(rcnt) * lr * 4 + size_t(rcnt) * (hc_dim + ne) * 4 + out_qb);
+            bench_graph(lbl, bytes_f32, [&](int i) {
+                const void* wp = static_cast<const uint8_t*>(dw.ptr) + size_t(i % copies) * wb;
+                p::q4_gr_up_gate_mean_quant(wt, wp, nullptr, dlo.as(), dxn.as(), dout.as(), doutq.ptr, nullptr,
+                                            ne, hc, lr, rcnt, s);
+            });
+            std::snprintf(lbl, sizeof(lbl), "q4_gr_up %s r=%d q8_lo", ggml_type_name(gt), rcnt);
+            const double bytes = double(wb + lo_qb + size_t(rcnt) * (hc_dim + ne) * 4 + out_qb);
+            bench_graph(lbl, bytes, [&](int i) {
+                const void* wp = static_cast<const uint8_t*>(dw.ptr) + size_t(i % copies) * wb;
+                p::q4_gr_up_gate_mean_quant(wp, wt, dloq.ptr, dxn.as(), dout.as(), doutq.ptr,
+                                            ne, hc, lr, rcnt, s);
+            });
+        }
+    }
+
+    // 4) Full 3-stage Qwen4 GR chain (write_norm -> down Q8_0 f32-lo -> up Q6_K f32-lo), 80 calls/tok (< 18 MiB VRAM)
+    {
+        const int wt_d = int(GGML_TYPE_Q8_0), wt_u = int(GGML_TYPE_Q6_K);
+        ggml_quantize_init(ggml_type(wt_d));
+        ggml_quantize_init(ggml_type(wt_u));
+        const size_t wdb = k::native_mmvq_weight_bytes(wt_d, hc_dim, n_out);
+        const size_t wub = k::native_mmvq_weight_bytes(wt_u, lr, hc_dim);
+        const int copies = 4; // 4 * (2.16 + 1.64) = 15.2 MiB (< 20 MiB VRAM, busts 8 MiB SLC)
+        auto wdf = values(size_t(n_out) * hc_dim, 0.4f);
+        auto wuf = values(size_t(hc_dim) * lr, 0.5f);
+        std::vector<float> imp_d(hc_dim, 1.0f), imp_u(lr, 1.0f);
+        std::vector<uint8_t> pkd(wdb), pku(wub);
+        ggml_quantize_chunk(ggml_type(wt_d), wdf.data(), pkd.data(), 0, n_out, hc_dim, imp_d.data());
+        ggml_quantize_chunk(ggml_type(wt_u), wuf.data(), pku.data(), 0, hc_dim, lr, imp_u.data());
+        Buffer dwd(wdb * copies), dwu(wub * copies);
+        for (int c = 0; c < copies; ++c) {
+            ck(g::memcpy_sync(static_cast<uint8_t*>(dwd.ptr) + size_t(c) * wdb, pkd.data(), wdb, g::kHostToDevice));
+            ck(g::memcpy_sync(static_cast<uint8_t*>(dwu.ptr) + size_t(c) * wub, pku.data(), wub, g::kHostToDevice));
+        }
+        auto wn1 = values(hc_dim, 0.2f);
+        for (auto& v : wn1) v += 1.0f;
+        Buffer dwn(size_t(copies) * hc_dim * 4);
+        for (int c = 0; c < copies; ++c)
+            ck(g::memcpy_sync(static_cast<uint8_t*>(dwn.ptr) + size_t(c) * hc_dim * 4,
+                              wn1.data(), size_t(hc_dim) * 4, g::kHostToDevice));
+
+        for (int rcnt : {1, 2}) {
+            auto r = values(size_t(rcnt) * hc_dim, 0.7f);
+            auto bo = values(size_t(rcnt) * ne, 0.5f);
+            auto pinj = values(size_t(rcnt) * hc, 0.4f);
+            const size_t xn_qb = k::native_q8_1_bytes(hc_dim, rcnt);
+            const size_t out_qb = k::native_q8_1_bytes(ne, rcnt);
+            Buffer dr(r), dbo(bo), dpinj(pinj), dxn(size_t(rcnt) * hc_dim * 4), dxnq(xn_qb);
+            Buffer dlo(size_t(rcnt) * lr * 4), dinj(size_t(rcnt) * hc * 4);
+            Buffer dout(size_t(rcnt) * ne * 4), doutq(out_qb);
+            char lbl[96];
+            std::snprintf(lbl, sizeof(lbl), "q4_gr FULL chain Q8+Q6 r=%d", rcnt);
+            const double bytes = double(wdb + wub + size_t(hc_dim) * 4 +
+                                        size_t(rcnt) * (4 * hc_dim + 2 * ne + lr + hc) * 4 + xn_qb + out_qb);
+            bench_graph(lbl, bytes, [&](int i) {
+                const int idx = i % copies;
+                const float* wnp = dwn.as() + size_t(idx) * hc_dim;
+                const void* wdp = static_cast<const uint8_t*>(dwd.ptr) + size_t(idx) * wdb;
+                const void* wup = static_cast<const uint8_t*>(dwu.ptr) + size_t(idx) * wub;
+                p::q4_gr_write_norm_quant(dr.as(), dbo.as(), dpinj.as(), wnp, dxn.as(), dxnq.ptr, ne, hc, rcnt, 1e-6f, s);
+                p::q4_gr_down_silu_quant(wt_d, wdp, dxnq.ptr, nullptr, dlo.as(), nullptr, dinj.as(), nullptr,
+                                         hc_dim, lr, hc, true, rcnt, s);
+                p::q4_gr_up_gate_mean_quant(wt_u, wup, nullptr, dlo.as(), dxn.as(), dout.as(), doutq.ptr, nullptr,
+                                            ne, hc, lr, rcnt, s);
+            });
+        }
+    }
 }
 
 int test_ple(g::Stream s) {
@@ -435,6 +1131,187 @@ int test_qsa(g::Stream s) {
         bad += compare(got_score, ref_score, "q4_qsa_score");
         std::printf("q4_qsa_topk: %d mismatches\n", topk_bad);
         bad += topk_bad;
+    }
+
+    // 2b) q4_qsa_score_batch_mma vs CPU reference across n={1,4,17,64}, max_blocks={16,100,1027}, pos={0,512,4096}
+    //     + NaN-poisoned future pool slots, non-packed score_stride, top-K match, scalar fallback, and timing bench
+    {
+        const bool prev_opt = g::metal::optimize();
+        struct ScoreCase {
+            const char* name;
+            int rows;
+            int max_blocks;
+            int score_stride;
+            int64_t pos;
+            int idx_heads;
+            int idx_block;
+        };
+        const ScoreCase cases[] = {
+            {"r1_b16_p0",      1,   16,   16,    0, 4, 4},
+            {"r4_b16_p0",      4,   16,   16,    0, 4, 4},
+            {"r4_b16_p0_zero", 4,   16,   16,    0, 4, 8},   // nv_max == 0: full-tile causal early-out
+            {"r4_b100_p512",   4,  100,  113,  512, 4, 4},   // strided score buffer
+            {"r17_b16_p0",    17,   16,   16,    0, 4, 4},
+            {"r17_b100_p512", 17,  100,  100,  512, 4, 4},
+            {"r17_b1027_p4k", 17, 1027, 1040, 4096, 4, 4},
+            {"r64_b100_p0",   64,  100,  100,    0, 4, 4},   // partial causal triangle inside 64x100
+            {"r64_b1027_p512",64, 1027, 1027,  512, 4, 4},
+            {"r64_b1027_p4k", 64, 1027, 1027, 4096, 4, 4},
+            {"r17_b100_h1",   17,  100,  100,  512, 1, 4},
+            {"r17_b100_h8",   17,  100,  100,  512, 8, 4},
+        };
+        for (bool opt_mode : {true, false}) {
+            g::metal::set_optimize(opt_mode);
+            for (const auto& tc : cases) {
+                auto iq = values(size_t(tc.rows) * tc.idx_heads * idx_dim, 0.5f);
+                auto pool = values(size_t(tc.max_blocks) * idx_dim, 0.5f);
+                // Poison future causal blocks (b >= nv_max) with NaN to ensure MMA never reads/leaks them
+                const int64_t nv_max_all = (tc.pos + tc.rows) / tc.idx_block;
+                for (int b = int(std::max<int64_t>(0, nv_max_all)); b < tc.max_blocks; ++b) {
+                    for (int d = 0; d < idx_dim; ++d)
+                        pool[size_t(b) * idx_dim + d] = std::numeric_limits<float>::quiet_NaN();
+                }
+
+                Buffer diq(iq), dpool(pool), dscore(size_t(tc.rows) * tc.score_stride * 4);
+                // Poison score buffer with +1234.0f to verify every valid (t, b) is written and padding is untouched
+                std::vector<float> init_sc(size_t(tc.rows) * tc.score_stride, 1234.0f);
+                dscore.put(init_sc.data(), init_sc.size() * 4);
+
+                p::q4_qsa_score(diq.as(), dpool.as(), dscore.as(), tc.score_stride, tc.max_blocks,
+                                tc.idx_heads, idx_dim, tc.idx_block, tc.pos, tc.rows, s, nullptr);
+                ck(g::stream_synchronize(s));
+                auto got = dscore.read(size_t(tc.rows) * tc.score_stride);
+
+                int case_bad = 0;
+                float max_abs_err = 0.0f;
+                const float tol = opt_mode ? 2e-2f : 1e-4f;
+                const float inv_sqrt_d = 1.0f / std::sqrt(float(idx_dim));
+
+                for (int t = 0; t < tc.rows; ++t) {
+                    const int64_t nv = (tc.pos + t + 1) / tc.idx_block;
+                    for (int b = 0; b < tc.max_blocks; ++b) {
+                        const float gv = got[size_t(t) * tc.score_stride + b];
+                        if (int64_t(b) >= nv) {
+                            if (!(std::isinf(gv) && gv < 0.0f)) ++case_bad;
+                        } else {
+                            double tot = 0.0;
+                            for (int h = 0; h < tc.idx_heads; ++h) {
+                                double dot = 0.0;
+                                for (int d = 0; d < idx_dim; ++d)
+                                    dot += double(iq[(size_t(t) * tc.idx_heads + h) * idx_dim + d]) *
+                                           double(pool[size_t(b) * idx_dim + d]);
+                                if (dot > 0.0) tot += dot;
+                            }
+                            const float ref = float(tot) * inv_sqrt_d;
+                            const float err = std::abs(gv - ref);
+                            max_abs_err = std::max(max_abs_err, err);
+                            if (!std::isfinite(gv) || err > tol) ++case_bad;
+                        }
+                    }
+                    // Verify stride padding columns [max_blocks .. score_stride) were not overwritten
+                    for (int b = tc.max_blocks; b < tc.score_stride; ++b) {
+                        if (got[size_t(t) * tc.score_stride + b] != 1234.0f) ++case_bad;
+                    }
+                }
+                std::printf("q4_qsa_score_%s %s: %d mismatches, max_abs_err=%g\n",
+                            opt_mode ? "mma" : "scalar", tc.name, case_bad, max_abs_err);
+                bad += case_bad;
+            }
+        }
+
+        // Top-K exact index match test (distinct score gaps > 0.25 so FP16 MMA selects exact same top-K blocks as CPU)
+        {
+            g::metal::set_optimize(true);
+            const int rows = 32, max_blocks = 256, top_blocks = 64, sel_cap = top_blocks * idx_block + idx_block - 1;
+            const int64_t pos = max_blocks * idx_block - rows; // (pos + rows) / idx_block == max_blocks (causal boundary!)
+            std::vector<float> iq(size_t(rows) * idx_heads * idx_dim, 0.0f);
+            std::vector<float> pool(size_t(max_blocks) * idx_dim, 0.0f);
+            for (int t = 0; t < rows; ++t) {
+                for (int h = 0; h < idx_heads; ++h) {
+                    iq[(size_t(t) * idx_heads + h) * idx_dim + (t % 32)] = 1.0f;
+                    iq[(size_t(t) * idx_heads + h) * idx_dim + 64] = 1.0f;
+                }
+            }
+            for (int b = 0; b < max_blocks; ++b) {
+                // Distinct well-separated rank per block modulated by permutation
+                const int rank = (b * 73 + 19) % max_blocks;
+                pool[size_t(b) * idx_dim + 64] = float(rank) * 0.5f;
+                pool[size_t(b) * idx_dim + (b % 32)] = 0.05f * float(b & 7);
+            }
+            Buffer diq(iq), dpool(pool), dscore(size_t(rows) * max_blocks * 4);
+            Buffer dsel(size_t(rows) * sel_cap * 4), dcnt(size_t(rows) * 4);
+            p::q4_qsa_score(diq.as(), dpool.as(), dscore.as(), max_blocks, max_blocks,
+                            idx_heads, idx_dim, idx_block, pos, rows, s, nullptr);
+            p::q4_qsa_topk(dscore.as(), max_blocks, dsel.as<int32_t>(), sel_cap, dcnt.as<int32_t>(),
+                           top_blocks, idx_block, pos, rows, s, nullptr);
+            ck(g::stream_synchronize(s));
+            auto got_ids = dsel.read<int32_t>(size_t(rows) * sel_cap);
+            auto got_cnt = dcnt.read<int32_t>(rows);
+
+            int topk_mma_bad = 0;
+            const float inv_sqrt_d = 1.0f / std::sqrt(float(idx_dim));
+            for (int t = 0; t < rows; ++t) {
+                const int n_kv = int(pos + t + 1);
+                const int nv = n_kv / idx_block;
+                const int n_tail = n_kv - nv * idx_block;
+                std::vector<float> ref_s(nv, 0.0f);
+                for (int b = 0; b < nv; ++b) {
+                    double tot = 0.0;
+                    for (int h = 0; h < idx_heads; ++h) {
+                        double dot = 0.0;
+                        for (int d = 0; d < idx_dim; ++d)
+                            dot += double(iq[(size_t(t) * idx_heads + h) * idx_dim + d]) *
+                                   double(pool[size_t(b) * idx_dim + d]);
+                        if (dot > 0.0) tot += dot;
+                    }
+                    ref_s[b] = float(tot) * inv_sqrt_d;
+                }
+                std::vector<int> idx(nv);
+                std::iota(idx.begin(), idx.end(), 0);
+                std::stable_sort(idx.begin(), idx.end(), [&](int a, int b) { return ref_s[a] > ref_s[b]; });
+                idx.resize(top_blocks);
+                std::sort(idx.begin(), idx.end());
+                if (got_cnt[t] != top_blocks * idx_block + n_tail) ++topk_mma_bad;
+                for (int k0 = 0; k0 < top_blocks; ++k0) {
+                    for (int c = 0; c < idx_block; ++c) {
+                        if (got_ids[size_t(t) * sel_cap + k0 * idx_block + c] != idx[k0] * idx_block + c) ++topk_mma_bad;
+                    }
+                }
+                for (int c = 0; c < n_tail; ++c) {
+                    if (got_ids[size_t(t) * sel_cap + top_blocks * idx_block + c] != nv * idx_block + c) ++topk_mma_bad;
+                }
+            }
+            std::printf("q4_qsa_score_batch_mma top-K exact match: %d mismatches\n", topk_mma_bad);
+            bad += topk_mma_bad;
+        }
+
+        // Microbenchmark: 4K prefill tile (rows=512, max_blocks=1024, pos=3584, idx_heads=4, idx_dim=128)
+        {
+            const int rows = 512, max_blocks = 1024;
+            const int64_t pos = 3584;
+            auto iq = values(size_t(rows) * idx_heads * idx_dim, 0.5f);
+            auto pool = values(size_t(max_blocks) * idx_dim, 0.5f);
+            Buffer diq(iq), dpool(pool), dscore(size_t(rows) * max_blocks * 4);
+            for (bool opt_mode : {false, true}) {
+                g::metal::set_optimize(opt_mode);
+                for (int it = 0; it < 3; ++it)
+                    p::q4_qsa_score(diq.as(), dpool.as(), dscore.as(), max_blocks, max_blocks,
+                                    idx_heads, idx_dim, idx_block, pos, rows, s, nullptr);
+                ck(g::stream_synchronize(s));
+                const int iters = 10;
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int it = 0; it < iters; ++it)
+                    p::q4_qsa_score(diq.as(), dpool.as(), dscore.as(), max_blocks, max_blocks,
+                                    idx_heads, idx_dim, idx_block, pos, rows, s, nullptr);
+                ck(g::stream_synchronize(s));
+                const auto t1 = std::chrono::steady_clock::now();
+                const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
+                const double flops = 2.0 * double(rows) * double(max_blocks) * double(idx_heads) * double(idx_dim);
+                std::printf("  bench q4_qsa_score %s r=512 b=1024: %.3f ms/call (%.3f TFLOP/s)\n",
+                            opt_mode ? "mma   " : "scalar", ms, (flops / (ms * 1e-3)) / 1e12);
+            }
+        }
+        g::metal::set_optimize(prev_opt);
     }
 
     // 3) q4_qsa_attend (FP16 & Q8_0, split-K & batch)
@@ -783,20 +1660,58 @@ int test_mtp_split_and_gdn(g::Stream s) {
         bad += compare(dout.read(ref.size()), ref, "q4_mtp_eh_concat");
     }
 
-    // 2) q4_split_2d
+    // 2) q4_split_2d (scalar non-multiple-of-4 fallback + vec4 bit-exact parity + prefill microbench)
     {
-        const int na = 97, nb = 61, rows = 5;
-        auto in = values(rows * (na + nb), 1.0f);
-        Buffer din(in), da(rows * na * 4), db(rows * nb * 4);
-        p::q4_split_2d(din.as(), da.as(), db.as(), na, nb, rows, s);
-        ck(g::stream_synchronize(s));
-        std::vector<float> ra(rows * na), rb(rows * nb);
-        for (int r = 0; r < rows; ++r) {
-            for (int c = 0; c < na; ++c) ra[r * na + c] = in[r * (na + nb) + c];
-            for (int c = 0; c < nb; ++c) rb[r * nb + c] = in[r * (na + nb) + na + c];
+        struct SplitCase {
+            const char* name;
+            int na;
+            int nb;
+            int rows;
+        };
+        const SplitCase cases[] = {
+            {"scalar_97_61_r5",       97,   61,    5},
+            {"scalar_128_61_r7",     128,   61,    7},
+            {"scalar_61_128_r7",      61,  128,    7},
+            {"vec4_32_32_r1",         32,   32,    1},
+            {"vec4_2048_2048_r4",   2048, 2048,    4},
+            {"vec4_8192_4096_r17",  8192, 4096,   17},
+            {"vec4_2048_2048_r1024",2048, 2048, 1024},
+        };
+        for (const auto& tc : cases) {
+            const size_t width = size_t(tc.na) + size_t(tc.nb);
+            auto in = values(size_t(tc.rows) * width, 1.0f);
+            Buffer din(in), da(size_t(tc.rows) * tc.na * 4), db(size_t(tc.rows) * tc.nb * 4);
+            p::q4_split_2d(din.as(), da.as(), db.as(), tc.na, tc.nb, tc.rows, s);
+            ck(g::stream_synchronize(s));
+            auto ga = da.read(size_t(tc.rows) * tc.na);
+            auto gb = db.read(size_t(tc.rows) * tc.nb);
+            std::vector<float> ra(size_t(tc.rows) * tc.na), rb(size_t(tc.rows) * tc.nb);
+            for (int r = 0; r < tc.rows; ++r) {
+                std::memcpy(ra.data() + size_t(r) * tc.na, in.data() + size_t(r) * width, size_t(tc.na) * 4);
+                std::memcpy(rb.data() + size_t(r) * tc.nb, in.data() + size_t(r) * width + tc.na, size_t(tc.nb) * 4);
+            }
+            const int eq_a = (std::memcmp(ga.data(), ra.data(), ra.size() * 4) == 0) ? 0 : 1;
+            const int eq_b = (std::memcmp(gb.data(), rb.data(), rb.size() * 4) == 0) ? 0 : 1;
+            std::printf("q4_split_2d %s: bit-exact A=%s B=%s\n", tc.name, eq_a ? "FAIL" : "OK", eq_b ? "FAIL" : "OK");
+            bad += eq_a + eq_b;
         }
-        bad += compare(da.read(ra.size()), ra, "q4_split_2d A");
-        bad += compare(db.read(rb.size()), rb, "q4_split_2d B");
+        // Microbenchmark: 512 x (8192 + 4096) GDN qkv_gate split
+        {
+            const int na = 8192, nb = 4096, rows = 512;
+            auto in = values(size_t(rows) * (na + nb), 1.0f);
+            Buffer din(in), da(size_t(rows) * na * 4), db(size_t(rows) * nb * 4);
+            for (int it = 0; it < 3; ++it) p::q4_split_2d(din.as(), da.as(), db.as(), na, nb, rows, s);
+            ck(g::stream_synchronize(s));
+            const int iters = 20;
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int it = 0; it < iters; ++it) p::q4_split_2d(din.as(), da.as(), db.as(), na, nb, rows, s);
+            ck(g::stream_synchronize(s));
+            const auto t1 = std::chrono::steady_clock::now();
+            const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
+            const double bytes = 2.0 * 4.0 * double(rows) * double(na + nb);
+            std::printf("  bench q4_split_2d_vec4 r=512 na=8192 nb=4096: %.3f ms/call (%.1f GB/s)\n",
+                        ms, bytes / (ms * 1e6));
+        }
     }
 
     // 3) gdn_step_sigmoid (rows=5 and rows=40) + q4_gdn_decode_fused parity against conv4_silu + gdn_step_sigmoid
@@ -863,6 +1778,7 @@ int main() {
     ck(g::stream_create(&s));
     int bad = 0;
     bad += test_gr(s);
+    bench_gr_decode(s);
     bad += test_ple(s);
     bad += test_qsa(s);
     bad += test_mtp_split_and_gdn(s);
