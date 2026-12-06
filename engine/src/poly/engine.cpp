@@ -1831,8 +1831,9 @@ std::optional<uint64_t> Engine::metal_small_ram_host_avail() const {
         return file_backed;
     const uint64_t pg = (uint64_t) vm_page_size;
     const uint64_t wired = (uint64_t) vs.wire_count * pg;
+    // Note: XNU already includes speculative_count inside free_count (<mach/vm_statistics.h>).
     const uint64_t reclaimable =
-        ((uint64_t) vs.free_count + vs.purgeable_count + vs.inactive_count + vs.speculative_count) * pg;
+        ((uint64_t) vs.free_count + vs.purgeable_count + vs.inactive_count) * pg;
     return metal_small_ram_avail_from_vm(file_backed, total_ram, wired, reclaimable);
 #else
     return file_backed;

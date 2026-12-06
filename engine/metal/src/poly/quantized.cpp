@@ -301,7 +301,7 @@ void qrun(const std::string& name,const QArgs& a,void* s,gpu::metal::Grid groups
         groups.x = fast_grid_x(a,nr_f,nsg_f);
         threads = nsg_f * 32u;
     } else if(name=="poly_mul_q8_0" && (a.kind==0 || a.kind==9) && a.rows==1 && groups.y==1 && groups.z==1 &&
-       a.ni>=2048 && (a.ni%2048)==0 && groups.x<=1024 && gpu::metal::optimize()) {
+       nr==1 && a.ni>=2048 && (a.ni%2048)==0 && total_outputs<=1024 && gpu::metal::optimize()) {
         kernel="poly_mul_q8_0_k4";
         threads=128;
     }

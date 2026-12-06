@@ -841,6 +841,81 @@ int main(){
                 }
             }
         }
+        // (c) Q8_0 rows=1 regression for nr=4 vs poly_mul_q8_0_k4 grid-size gating (ni=2048,
+        // no in {1024, 2048, 3072, 4096} for kind=0 and {512,512}, {1024,1024}, {2048,2048} for kind=9):
+        // pre-fills destinations with NaN so any unwritten output element fails immediately.
+        {
+            const int qni = 2048, qno_max = 4096;
+            auto qt = GGML_TYPE_Q8_0;
+            ggml_quantize_init(qt);
+            std::vector<float> qimp(qni, 1.0f);
+            auto qx = values(size_t(2) * qni, 0.65f);
+            Buffer dqx(qx), qq(k::native_q8_1_bytes(qni, 2));
+            k::native_quantize_q8_1(dqx.as(), qq.ptr, qni, 2, stream);
+            ck(g::stream_synchronize(stream));
+            auto qqb = qq.read<uint8_t>(k::native_q8_1_bytes(qni, 2));
+            std::vector<float> qxq(qx.size());
+            for (size_t i = 0; i < qx.size(); ++i) {
+                _Float16 d; std::memcpy(&d, qqb.data() + (i / 32) * 36, 2);
+                qxq[i] = float(d) * reinterpret_cast<int8_t*>(qqb.data())[(i / 32) * 36 + 4 + i % 32];
+            }
+            auto qwf = values(size_t(qno_max) * qni, 0.35f);
+            const size_t qwb_max = k::native_mmvq_weight_bytes(GGML_TYPE_Q8_0, qni, qno_max);
+            const size_t qrow_bytes = qwb_max / size_t(qno_max);
+            std::vector<uint8_t> qpacked(qwb_max);
+            ggml_quantize_chunk(qt, qwf.data(), qpacked.data(), 0, qno_max, qni, qimp.data());
+            std::vector<float> qdwf(qwf.size());
+            ggml_get_type_traits(qt)->to_float(qpacked.data(), qdwf.data(), qdwf.size());
+            Buffer dqw(qwb_max);
+            dqw.put(qpacked.data(), qwb_max);
+
+            auto cpu_ref = [&](int row_off, int n_out, int x_row) {
+                std::vector<float> ref(static_cast<size_t>(n_out));
+                for (int o = 0; o < n_out; ++o) {
+                    double acc = 0.0;
+                    for (int i = 0; i < qni; ++i)
+                        acc += double(qdwf[size_t(row_off + o) * qni + i]) * qxq[size_t(x_row) * qni + i];
+                    ref[size_t(o)] = float(acc);
+                }
+                return ref;
+            };
+
+            for (int qno : {1024, 2048, 3072, 4096}) {
+                std::vector<float> nan_fill(size_t(qno), NAN);
+                Buffer dy(size_t(qno) * 4);
+                dy.put(nan_fill.data(), nan_fill.size() * 4);
+                k::native_mmvq(GGML_TYPE_Q8_0, dqw.ptr, qq.ptr, dy.as(), qni, qno, 1, stream);
+                ck(g::stream_synchronize(stream));
+                char lbl[96];
+                std::snprintf(lbl, sizeof(lbl), "q8_0 nr4/k4 kind=0 %dx%d r=1", qno, qni);
+                bad += compare(dy.read(size_t(qno)), cpu_ref(0, qno, 0), lbl, 1e-3f);
+            }
+
+            const size_t x_row_bytes = k::native_q8_1_bytes(qni, 1);
+            for (auto [n0, n1] : {std::pair{512, 512}, std::pair{1024, 1024}, std::pair{2048, 2048}}) {
+                std::vector<float> nan0(size_t(n0), NAN), nan1(size_t(n1), NAN);
+                Buffer dy0(size_t(n0) * 4), dy1(size_t(n1) * 4);
+                dy0.put(nan0.data(), nan0.size() * 4);
+                dy1.put(nan1.data(), nan1.size() * 4);
+                k::NativeMmvqMany m{};
+                m.count = 2;
+                m.w[0] = dqw.ptr;
+                m.w[1] = static_cast<uint8_t*>(dqw.ptr) + size_t(n0) * qrow_bytes;
+                m.x_q8_1[0] = qq.ptr;
+                m.x_q8_1[1] = static_cast<uint8_t*>(qq.ptr) + x_row_bytes;
+                m.y[0] = dy0.as();
+                m.y[1] = dy1.as();
+                m.n_out[0] = n0;
+                m.n_out[1] = n1;
+                k::native_mmvq_many(GGML_TYPE_Q8_0, m, qni, stream);
+                ck(g::stream_synchronize(stream));
+                char lbl[96];
+                std::snprintf(lbl, sizeof(lbl), "q8_0 nr4/k4 kind=9 {%d,%d}x%d m0", n0, n1, qni);
+                bad += compare(dy0.read(size_t(n0)), cpu_ref(0, n0, 0), lbl, 1e-3f);
+                std::snprintf(lbl, sizeof(lbl), "q8_0 nr4/k4 kind=9 {%d,%d}x%d m1", n0, n1, qni);
+                bad += compare(dy1.read(size_t(n1)), cpu_ref(n0, n1, 1), lbl, 1e-3f);
+            }
+        }
     }
 
     p::metal_detail::allow_mm_rows(true);

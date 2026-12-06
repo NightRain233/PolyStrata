@@ -459,7 +459,7 @@ struct split_nvfp4 {   // dot_nvfp4's
 #define MULR2_(name,QK,SPLIT,NR,MAXR,SUFFIX) template [[host_name("poly_mulr2_" #name SUFFIX)]] kernel decltype(poly_mulr2<block_##name,QK,SPLIT,NR,MAXR>) poly_mulr2<block_##name,QK,SPLIT,NR,MAXR>;
 #define MULR2(name,QK,SPLIT) MULR2_(name,QK,SPLIT,4,8,"") MULR2_(name,QK,SPLIT,1,8,"_1")
 MULR2_(q8_0,32,split_q8_0,4,8,"")
-// Threadgroup-staged LUT helpers for IQ2_XS (4 KiB + 128 B), IQ2_S (8 KiB), and IQ3_XXS (1 KiB + 128 B).
+// Threadgroup-staged LUT helpers for IQ2_XS (8 KiB + 128 B), IQ2_S (8 KiB), and IQ3_XXS (2 KiB + 128 B).
 struct lut_none {
     enum { kHasLut=0 };
     struct Storage { uint dummy; };
