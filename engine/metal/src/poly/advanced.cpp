@@ -3,6 +3,8 @@
 #include "launch.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <stdexcept>
 namespace strata::poly {
 namespace {
 struct Args { const void* p[12]{}; int64_t pos=0; uint64_t stride=0; int n[16]{}; float f[8]{}; };
@@ -145,5 +147,44 @@ void permute_groups(const float* x,float* y,int n,int groups,int rows,bool back,
     const gpu::metal::Access m[2]={gpu::metal::Access::R,gpu::metal::Access::W};
     const size_t sz[2]={4ULL*size_t(n)*size_t(groups)*size_t(rows),4ULL*size_t(n)*size_t(groups)*size_t(rows)};
     run("poly_permute",a,s,grid(n*groups*rows),1,256,{a.p,2,true,nullptr,m,sz});
+}
+static_assert(sizeof(MetalBellSlot) == (8 + 5 * kMetalBellMaxJobs) * 4);
+static_assert(offsetof(MetalBellSlot, all_ids) == 8 * 4);
+void metal_bell_ring(const void* const* table,const int32_t* ids,const float* wts,const float* xn,
+                     int32_t* bell_ids,MetalBellSlot* slot,float* bell_x,int il,int n,int n_used,int n_embd,
+                     int tail_skip,float skip_weight,int route_top,void* s,int defer_from){
+    if(n<=0 || n_used<=0 || n_embd<=0) return;
+    if(n*n_used>kMetalBellMaxJobs) throw std::invalid_argument("metal_bell_ring: n * n_used exceeds kMetalBellMaxJobs");
+    Args a;
+    a.p[0]=table;a.p[1]=ids;a.p[2]=wts;a.p[3]=xn;a.p[4]=bell_ids;a.p[5]=slot;a.p[6]=bell_x;
+    a.n[0]=il;a.n[1]=n;a.n[2]=n_used;a.n[3]=n_embd;a.n[4]=tail_skip;a.n[5]=route_top;
+    a.n[6]=(defer_from>=0 && defer_from<n_used)?defer_from:n_used;
+    a.f[0]=skip_weight;
+    const gpu::metal::Access m[7]={gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R,
+                                   gpu::metal::Access::R,gpu::metal::Access::W,gpu::metal::Access::W,
+                                   gpu::metal::Access::W};
+    const size_t rr=size_t(n)*size_t(n_used);
+    const size_t x_b=4ULL*size_t(n)*size_t(n_embd);
+    const size_t sz[7]={0ULL,4ULL*rr,4ULL*rr,x_b,4ULL*rr,sizeof(MetalBellSlot),x_b};
+    run("poly_metal_bell_ring",a,s,1,1,256,{a.p,7,true,nullptr,m,sz});
+}
+void metal_bell_add(const MetalBellSlot* slot,const float* bell_cpu,float* fo,int total_floats,void* s,
+                    const MetalBellSlot* prev_slot,const float* prev_bell_cpu_def){
+    if(total_floats<=0) return;
+    Args a;
+    a.p[0]=slot;a.p[1]=bell_cpu;a.p[2]=fo;a.p[3]=prev_slot;a.p[4]=prev_bell_cpu_def;
+    a.n[0]=total_floats;
+    const size_t f_b=4ULL*size_t(total_floats);
+    if(prev_slot && prev_bell_cpu_def){
+        const gpu::metal::Access m[5]={gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::RW,
+                                       gpu::metal::Access::R,gpu::metal::Access::R};
+        const size_t sz[5]={sizeof(MetalBellSlot),f_b,f_b,sizeof(MetalBellSlot),f_b};
+        run("poly_metal_bell_add",a,s,grid(total_floats),1,256,{a.p,5,true,nullptr,m,sz});
+    } else {
+        a.p[3]=nullptr;a.p[4]=nullptr;
+        const gpu::metal::Access m[3]={gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::RW};
+        const size_t sz[3]={sizeof(MetalBellSlot),f_b,f_b};
+        run("poly_metal_bell_add",a,s,grid(total_floats),1,256,{a.p,3,true,nullptr,m,sz});
+    }
 }
 }

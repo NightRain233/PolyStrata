@@ -333,11 +333,17 @@ struct ExpertArgs {
     float limit;
 };
 kernel void poly_expert_rows(constant ExpertArgs& a [[buffer(0)]], uint i [[thread_position_in_grid]]) {
-    if (a.kind == 1) { if (i < uint(a.rows)) a.out[i] *= a.gate[a.ids[i]]; return; }
+    if (a.kind == 1) {
+        if (i < uint(a.rows)) {
+            const int id = a.ids[i];
+            if (id >= 0) a.out[i] *= a.gate[id];
+        }
+        return;
+    }
     const uint per = a.kind ? a.n : 2 * a.n, row = i / per, col = i % per;
     if (row >= uint(a.rows)) return;
     const int e = a.gate || a.up ? (a.ids ? a.ids[row] : a.e[row]) : 0;
-    const float sg = a.gate ? a.gate[e] : 1.0f, su = a.up ? a.up[e] : 1.0f;
+    const float sg = (a.gate && e >= 0) ? a.gate[e] : 1.0f, su = (a.up && e >= 0) ? a.up[e] : 1.0f;
     device const float* x = a.gu + ulong(row) * 2 * a.n;
     if (!a.kind) { a.out[i] = x[col] * (col < uint(a.n) ? sg : su); return; }
     float g = x[col] * sg, u = x[a.n + col] * su, res;

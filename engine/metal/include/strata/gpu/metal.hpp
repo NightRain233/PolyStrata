@@ -24,6 +24,13 @@ void set_optimize(bool enabled);
 bool optimize();
 /// Submit pending commands without a host wait; graph capture records the boundary.
 Error submit(Stream s);
+/// MTLSharedEvent doorbell primitives for partial-VRAM decode (graph-recordable signal/wait).
+uint64_t bell_begin_pass(Stream s, uint64_t n_slots);
+Error bell_record_signal(Stream s, uint64_t rel_offset);
+Error bell_record_wait(Stream s, uint64_t rel_offset);
+bool bell_wait_host(Stream s, uint64_t want, uint64_t timeout_ms);
+void bell_signal_host(Stream s, uint64_t val);
+void bell_unwind_host(Stream s, uint64_t target_val);
 /// Dispatches between parallel_begin() and parallel_end() have no data dependencies on each other and may run
 /// concurrently without intervening memory barriers (recorded by graph capture).
 Error parallel_begin(Stream s);
