@@ -44,6 +44,7 @@ const char* const kUsage =
     "  --cold-q2-lut            quantize & repack RAM-resident cold experts to 2-bit T-MAC LUT\n"
     "  --defer-rank N|off       defer cold experts ranked >= N (requires --chunk-size 1)\n"
     "  --attn-requant FMT       Inkling 2 attention requant: q4_0|q5_0|q5_k|q6_k|iq4_nl|off\n"
+    "  --dense-requant SPEC     Qwen4 dense requant: q4_k|q4_0|q5_0|q5_k|iq4_nl[+head]|off\n"
     "  --loop-bf16              Inkling 2 loop controllers in BF16\n"
     "  --no-loop-bf16           Inkling 2 loop controllers in F32\n"
     "  --loopcd-hidden F        Inkling 2 LoopCD-Hidden extrapolation weight in [0, 1]\n"
@@ -277,6 +278,11 @@ int main(int argc, char** argv) {
                 std::string t = val(), low = t;
                 for (char& c : low) c = (char) std::tolower((unsigned char) c);
                 o.attn_requant = (low == "off" || low == "none") ? std::string() : t;
+            }
+            else if (a == "--dense-requant") {
+                std::string low = val();
+                for (char& c : low) c = (char) std::tolower((unsigned char) c);
+                o.dense_requant = (low == "off" || low == "none") ? std::string() : low;
             }
             else if (a == "--loop-bf16") o.loop_bf16 = true;
             else if (a == "--no-loop-bf16") o.loop_bf16 = false;

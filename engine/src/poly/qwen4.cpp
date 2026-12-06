@@ -414,6 +414,14 @@ void Qwen4::load_geometry() {
     clamp_shexp_ = clamp_exp_;
     lane_slots_ = true;
     swiglu_q8_ = true;
+    dense_type_ = 0;
+    dense_requant_head_ = false;
+    if (!opt_.dense_requant.empty()) {
+        if (!parse_dense_requant(opt_.dense_requant, dense_type_, dense_requant_head_))
+            throw std::runtime_error("--dense-requant takes q4_k, q4_0, q5_0, q5_k or iq4_nl (with optional +head "
+                                     "suffix), not \"" + opt_.dense_requant + "\"");
+        guess_type_ = dense_type_;
+    }
 
     // Opt-in Looped Qwen4 sidecar (--loop-adapter)
     loop_host_.reset();
@@ -528,25 +536,28 @@ Qwen4::GrWeights Qwen4::load_gr(int il, const char* prefix, bool need_inject) {
         const std::string s = tname(suf);
         return il >= 0 ? blk(il, s.c_str()) : s;
     };
+    const Want dense_mat = dense_type_ ? kGuessMat : kAnyMat;
     GrWeights w{};
     w.norm = load_hc_norm(get_t("_norm.weight"), full_name("_norm.weight"));
     if (need_inject && get_t("_down_inject.weight")) {
         w.down_inject = upload(get_t("_down_inject.weight"), full_name("_down_inject.weight"),
-                               hc_dim_, hc_lr_ + hc_, kAnyMat);
+                               hc_dim_, hc_lr_ + hc_, dense_mat);
     } else {
-        w.down = upload(get_t("_down.weight"), full_name("_down.weight"), hc_dim_, hc_lr_, kAnyMat);
+        w.down = upload(get_t("_down.weight"), full_name("_down.weight"), hc_dim_, hc_lr_, dense_mat);
         if (need_inject)
             w.inject = upload(get_t("_inject.weight"), full_name("_inject.weight"), hc_dim_, hc_, kAnyMat);
     }
-    w.up = upload(get_t("_up.weight"), full_name("_up.weight"), hc_lr_, hc_dim_, kAnyMat);
+    w.up = upload(get_t("_up.weight"), full_name("_up.weight"), hc_lr_, hc_dim_, dense_mat);
     return w;
 }
 
 void Qwen4::load_layer(int il) {
     Layer& L = layers_[(size_t) il];
     Block& B = blocks_[(size_t) il];
+    const Want dense_mat = dense_type_ ? kGuessMat : kAnyMat;
     auto f32 = [&](const char* n, int64_t a, int64_t b = 1) { return upload(tensor(il, n), blk(il, n), a, b, kF32); };
     auto mat = [&](const char* n, int64_t a, int64_t b) { return upload(tensor(il, n), blk(il, n), a, b, kAnyMat); };
+    auto dmat = [&](const char* n, int64_t a, int64_t b) { return upload(tensor(il, n), blk(il, n), a, b, dense_mat); };
 
     B.hc_attn = load_gr(il, "hc_attn", true);
     B.hc_ffn = load_gr(il, "hc_ffn", true);
@@ -569,10 +580,10 @@ void Qwen4::load_layer(int il) {
 
     if (B.gdn) {
         if (tensor(il, "attn_qkv_gate.weight")) {
-            B.wqkv_gate = mat("attn_qkv_gate.weight", n_embd_, conv_dim_ + d_inner_);
+            B.wqkv_gate = dmat("attn_qkv_gate.weight", n_embd_, conv_dim_ + d_inner_);
         } else {
-            B.wqkv = mat("attn_qkv.weight", n_embd_, conv_dim_);
-            B.wz = mat("attn_gate.weight", n_embd_, d_inner_);
+            B.wqkv = dmat("attn_qkv.weight", n_embd_, conv_dim_);
+            B.wz = dmat("attn_gate.weight", n_embd_, d_inner_);
         }
         if (tensor(il, "ssm_beta_alpha.weight")) {
             B.beta_alpha = mat("ssm_beta_alpha.weight", n_embd_, 2 * v_heads_);
@@ -584,16 +595,16 @@ void Qwen4::load_layer(int il) {
         B.dt = f32("ssm_dt.bias", v_heads_);
         B.a = f32("ssm_a", v_heads_);
         B.o_norm = f32("ssm_norm.weight", s_dim_);
-        B.wo = mat("ssm_out.weight", d_inner_, n_embd_);
+        B.wo = dmat("ssm_out.weight", d_inner_, n_embd_);
         ++n_gdn_;
         n_gdn_slots_ += (loop_on() && il >= loop_core_start_ && il < loop_core_end_) ? loop_n_pass_ : 1;
     } else {
-        B.wq = mat("attn_q.weight", n_embd_, (int64_t) 2 * n_head_ * head_dim_);
-        B.wk = mat("attn_k.weight", n_embd_, (int64_t) n_kv_ * head_dim_);
-        B.wv = mat("attn_v.weight", n_embd_, (int64_t) n_kv_ * head_dim_);
+        B.wq = dmat("attn_q.weight", n_embd_, (int64_t) 2 * n_head_ * head_dim_);
+        B.wk = dmat("attn_k.weight", n_embd_, (int64_t) n_kv_ * head_dim_);
+        B.wv = dmat("attn_v.weight", n_embd_, (int64_t) n_kv_ * head_dim_);
         B.q_norm = f32("attn_q_norm.weight", head_dim_);
         B.k_norm = f32("attn_k_norm.weight", head_dim_);
-        B.wo = mat("attn_output.weight", (int64_t) n_head_ * head_dim_, n_embd_);
+        B.wo = dmat("attn_output.weight", (int64_t) n_head_ * head_dim_, n_embd_);
         const int passes = (loop_on() && il >= loop_core_start_ && il < loop_core_end_) ? loop_n_pass_ : 1;
         // Under --basinkv-qsa, keep the trained QSA indexer resident on trunk attention layers (il < n_layer_) only;
         // exclude the MTP draft block (blk.40) so it does not spend indexer weight/pool VRAM.
@@ -684,7 +695,7 @@ void Qwen4::load_drafter() {
     auto part = [&](const char* n, int64_t a, int64_t b, Want w) {
         return upload(tensor(n_layer_, n), blk(n_layer_, n), a, b, w);
     };
-    d_proj_ = part("nextn.eh_proj.weight", 2 * n_embd_, n_embd_, kAnyMat);
+    d_proj_ = part("nextn.eh_proj.weight", 2 * n_embd_, n_embd_, dense_type_ ? kGuessMat : kAnyMat);
     d_enorm_ = part("nextn.enorm.weight", n_embd_, 1, kF32);
     d_hnorm_ = load_hc_norm(tensor(n_layer_, "nextn.hnorm.weight"), blk(n_layer_, "nextn.hnorm.weight"));
     d_hc_head_ = load_gr(n_layer_, "nextn.hc_head", false);
