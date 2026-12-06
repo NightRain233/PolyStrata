@@ -1794,6 +1794,7 @@ size_t Engine::metal_host_headroom() {
 
 void Engine::metal_sync_memory() {
     settle_swaps();
+    if (bell_pending_) bell_serve();
     for (void* s : {st_, up_, rs_, swap_st_})
         if (s) ck(cudaStreamSynchronize(cs(s)), "moving Metal allocations");
 }
@@ -1813,6 +1814,7 @@ void Engine::metal_invalidate_graphs() {
     step_passes_.clear();
     step_used_.clear();   // (destroyed with graphs_ above)
     rec_made_.clear();
+    metal_bell_chunk_slots_.clear();
     tail_ = tail_picks_ = nullptr;
     for (Seq& q : seqs_) {
         q.heads.clear(); q.passes.clear(); q.tail = q.tail_picks = nullptr;
@@ -5017,6 +5019,39 @@ void Engine::alloc() {
             ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
             ev_bell_ = ev;
         }
+#else
+        const char* bell_env = std::getenv("STRATA_POLY_BELL");
+        bool bell = bells() && !split_ && !(bell_env && bell_env[0] == '0');
+        int bell_visits = 0;
+        for (int il = lo_; il < hi_; il = next_layer(il)) {
+            const Layer& L = layers_[(size_t) il];
+            if (!L.moe) continue;
+            if (bell) {
+                bell = kernels::native_mmvq_ids_supported((int) L.gu_type) &&
+                       kernels::native_mmvq_ids_supported((int) L.u_type) &&
+                       kernels::native_mmvq_ids_supported((int) L.d_type);
+            }
+            ++bell_visits;
+        }
+        if (bell && bell_visits > 0) {
+            metal_bell_slots_ = bell_visits;
+            d_metal_bell_ = (MetalBellSlot*) dmalloc((size_t) bell_visits * sizeof(MetalBellSlot), "metal doorbell");
+            h_metal_bell_ = static_cast<MetalBellSlot*>(gpu::host_view(d_metal_bell_));
+            if (h_metal_bell_) std::memset(h_metal_bell_, 0, (size_t) bell_visits * sizeof(MetalBellSlot));
+            d_bell_ids_ = (int32_t*) dmalloc((size_t) kMetalBellMaxJobs * sizeof(int32_t), "metal doorbell");
+            const size_t bell_row_bytes = (size_t) kMetalBellMaxRows * (size_t) n_embd_ * sizeof(float);
+            for (int p = 0; p < 2; ++p) {
+                d_bell_x_[p] = (float*) dmalloc(bell_row_bytes, "metal doorbell");
+                h_bell_x_[p] = static_cast<float*>(gpu::host_view(d_bell_x_[p]));
+                d_bell_cpu_def_[p] = (float*) dmalloc(bell_row_bytes, "metal doorbell");
+                h_bell_cpu_def_[p] = static_cast<float*>(gpu::host_view(d_bell_cpu_def_[p]));
+            }
+            d_bell_cpu_ = (float*) dmalloc(bell_row_bytes, "metal doorbell");
+            h_bell_cpu_ = static_cast<float*>(gpu::host_view(d_bell_cpu_));
+            metal_bell_ready_ = h_metal_bell_ != nullptr && h_bell_cpu_ != nullptr &&
+                                h_bell_x_[0] != nullptr && h_bell_x_[1] != nullptr &&
+                                h_bell_cpu_def_[0] != nullptr && h_bell_cpu_def_[1] != nullptr;
+        }
 #endif
         tab_ = (int32_t*) dmalloc(tab, "scratch");
         h_tab_ = (int32_t*) hmalloc(tab, "pinned memory");
@@ -5910,7 +5945,12 @@ bool Engine::batched(const Layer& L, int n) const { return mmq_ && L.mmq && n >=
 // host and waited for the card at every layer.
 int Engine::card_rows() const {
     const int step_rows = (opt_.batch_mtp ? 2 : 1) * (opt_.batch + 1);
+#if defined(STRATA_GPU_METAL)
+    const int bell_rows = bells() ? std::min(kMetalBellMaxRows * n_used_, kMetalBellMaxJobs) : 0;
+    return std::max({kSumRows, (block_guess_ ? opt_.window : 1) * n_used_, step_rows * n_used_, bell_rows});
+#else
     return std::max({kSumRows, (block_guess_ ? opt_.window : 1) * n_used_, step_rows * n_used_});
+#endif
 }
 
 // The router's scores, and the copies of them and of the experts' input to the host.
@@ -5938,6 +5978,9 @@ void Engine::moe_router(const Layer& L, int n) {
     }
 #endif
     router_scores(L, n);
+#if defined(STRATA_GPU_METAL)
+    if (whole_rec_ && bell_) return;
+#endif
     if (!ahead && !router_rows_to_host(n)) return;
     copy2(rl_, h_rl_, n * n_expert_, xn_, h_x_, n * n_embd_, st_);
     if (!ahead) return;
@@ -7542,10 +7585,8 @@ bool Engine::card_moe(int n) {
     return true;
 }
 
-// moe()'s launches for a few tokens whose experts are all in VRAM, with the card's picks for the host's: routed on
-// the card, an expert's slot read from d_slots_ by its pick.  False, with nothing launched: this layer is routed
-// on the host, or its formats have no kernel for picks on the card.
-bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, int prev_pass, bool defer_cur) {
+#if defined(STRATA_GPU_METAL)
+bool Engine::metal_bell_ring_layer(Layer& L, int il, int n, int slot_idx, bool defer_cur) {
     if (L.card == 0) return false;
     if (!kernels::native_mmvq_ids_supported((int) L.gu_type) || !kernels::native_mmvq_ids_supported((int) L.u_type) ||
         !kernels::native_mmvq_ids_supported((int) L.d_type) || !route_card(il, n, d_ids_, d_wts_)) {
@@ -7553,10 +7594,63 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
         return false;
     }
     L.card = 1;
+    const void* const* table = d_slots_ + (size_t) il * n_expert_;
+    const int defer_from = (defer_cur && opt_.defer_rank >= 0) ? std::min(opt_.defer_rank, n_used_) : n_used_;
+    metal_bell_ring(table, d_ids_, d_wts_, xn_, d_bell_ids_, d_metal_bell_ + slot_idx, d_bell_x_[slot_idx & 1],
+                    il, n, n_used_, n_embd_, opt_.tail_skip, opt_.skip_weight, opt_.route_top, st_, defer_from);
+    ck(gpu::metal::bell_record_signal(static_cast<gpu::Stream>(st_), (uint64_t) (2 * slot_idx + 1)),
+       "metal bell signal");
+    return true;
+}
+#endif
+
+// moe()'s launches for a few tokens whose experts are all in VRAM, with the card's picks for the host's: routed on
+// the card, an expert's slot read from d_slots_ by its pick.  False, with nothing launched: this layer is routed
+// on the host, or its formats have no kernel for picks on the card.
+bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, int prev_pass, bool defer_cur) {
     const int rr = n * n_used_;
     const void* const* table = d_slots_ + (size_t) il * n_expert_;
-    [[maybe_unused]] const bool rings = bell_ && n >= 1;
-#if !defined(STRATA_GPU_METAL)
+#if defined(STRATA_GPU_METAL)
+    (void) defer_active, (void) prev_il, (void) prev_pass, (void) defer_cur;
+    const bool rings_metal = bell_ && n >= 1;
+    int bell_slot = -1;
+    int bell_prev_slot = -1;
+    if (rings_metal) {
+        if (metal_bell_slot_ >= 0) {
+            bell_slot = metal_bell_slot_;
+            bell_prev_slot = metal_bell_prev_slot_;
+        } else {
+            bell_slot = 0;
+            if (!recording_) {
+                metal_bell_base_ = gpu::metal::bell_begin_pass(static_cast<gpu::Stream>(st_), 1);
+                metal_bell_active_slots_ = 1;
+            }
+            if (!metal_bell_ring_layer(L, il, n, bell_slot, /*defer_cur=*/false)) {
+                if (!recording_) metal_bell_active_slots_ = 0;
+                return false;
+            }
+            if (!recording_ || direct_) bell_pending_ = true;
+        }
+    } else {
+        if (L.card == 0) return false;
+        if (!kernels::native_mmvq_ids_supported((int) L.gu_type) ||
+            !kernels::native_mmvq_ids_supported((int) L.u_type) ||
+            !kernels::native_mmvq_ids_supported((int) L.d_type) || !route_card(il, n, d_ids_, d_wts_)) {
+            L.card = 0;
+            return false;
+        }
+        L.card = 1;
+    }
+    const int32_t* const mmvq_ids = rings_metal ? d_bell_ids_ : d_ids_;
+#else
+    if (L.card == 0) return false;
+    if (!kernels::native_mmvq_ids_supported((int) L.gu_type) || !kernels::native_mmvq_ids_supported((int) L.u_type) ||
+        !kernels::native_mmvq_ids_supported((int) L.d_type) || !route_card(il, n, d_ids_, d_wts_)) {
+        L.card = 0;
+        return false;
+    }
+    L.card = 1;
+    const bool rings = bell_ && n >= 1;
     if (rings) {   // the doorbell: the misses to the host / second card, a token's place under --tail-skip's
         if (!block_pass_) count_picks(d_ids_, rr, n_expert_, d_use_ + (size_t) il * n_expert_, st_);
         const int skip_from = opt_.tail_skip > 0 ? opt_.tail_skip : n_used_;
@@ -7581,6 +7675,7 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
         if (!block_pass_) count_picks(d_ids_, rr, n_expert_, d_use_ + (size_t) il * n_expert_, st_);   // follow()
         table = d_tab_;
     }
+    const int32_t* const mmvq_ids = d_ids_;
 #endif
     const size_t xq_row = kernels::native_q8_1_bytes(n_embd_), ff = (size_t) n_ff_exp_;
 #if defined(STRATA_GPU_METAL)
@@ -7589,12 +7684,12 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
 #else
     void* const grp = (n > 1 && rr <= 64 && d_grp_) ? d_grp_ : nullptr;
 #endif
-    if (grp) kernels::native_mmvq_ids_group(d_ids_, rr, grp, st_);
+    if (grp) kernels::native_mmvq_ids_group(mmvq_ids, rr, grp, st_);
     // a mixed layer's gate and up are each a matrix of n_ff rows of its own type, up's into the second half
-    const kernels::MmvqIds gate_up{table, d_ids_, 0, xq_, xq_row, n_used_, g_, 2 * ff, lane_slots_, grp, grp != nullptr};
+    const kernels::MmvqIds gate_up{table, mmvq_ids, 0, xq_, xq_row, n_used_, g_, 2 * ff, lane_slots_, grp, grp != nullptr};
     kernels::native_mmvq_ids((int) L.gu_type, gate_up, rr, n_embd_, L.mixed() ? n_ff_exp_ : 2 * n_ff_exp_, st_);
     if (L.mixed()) {
-        const kernels::MmvqIds up{table, d_ids_, L.gu_bytes, xq_, xq_row, n_used_, g_ + ff, 2 * ff, lane_slots_, grp,
+        const kernels::MmvqIds up{table, mmvq_ids, L.gu_bytes, xq_, xq_row, n_used_, g_ + ff, 2 * ff, lane_slots_, grp,
                                   grp != nullptr};
         kernels::native_mmvq_ids((int) L.u_type, up, rr, n_embd_, n_ff_exp_, st_);
     }
@@ -7628,12 +7723,20 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
     moe_left_scale_ = moe_sum_later(n) && !L.h_s_down.empty() ? fp(L.s_down) : nullptr;
     if (!L.h_s_down.empty() && !moe_left_scale_) expert_weights(d_wts_, fp(L.s_down), d_ids_, rr, st_);
     if (!fused_q8) kernels::native_quantize_q8_1(h_, q8_, n_ff_exp_ * rr, 1, st_);   // the rows back to back, as one vector
-    const kernels::MmvqIds down{table, d_ids_, L.gu2(), q8_, kernels::native_q8_1_bytes(n_ff_exp_), 1, d_,
+    const kernels::MmvqIds down{table, mmvq_ids, L.gu2(), q8_, kernels::native_q8_1_bytes(n_ff_exp_), 1, d_,
                                 (size_t) n_embd_, lane_slots_, grp, grp != nullptr};
     kernels::native_mmvq_ids((int) L.d_type, down, rr, n_ff_exp_, n_embd_, st_);
     if (moe_sum_later(n)) moe_left_ = true;
     else moe_sum(d_, d_wts_, fo_, n_embd_, n_used_, n, st_);
-#if !defined(STRATA_GPU_METAL)
+#if defined(STRATA_GPU_METAL)
+    if (rings_metal) {
+        ck(gpu::metal::bell_record_wait(static_cast<gpu::Stream>(st_), (uint64_t) (2 * bell_slot + 2)),
+           "metal bell wait");
+        const MetalBellSlot* prev_slot = bell_prev_slot >= 0 ? d_metal_bell_ + bell_prev_slot : nullptr;
+        const float* prev_def = bell_prev_slot >= 0 ? d_bell_cpu_def_[bell_prev_slot & 1] : nullptr;
+        metal_bell_add(d_metal_bell_ + bell_slot, d_bell_cpu_, fo_, n * n_embd_, st_, prev_slot, prev_def);
+    }
+#else
     if (rings) {
         if (defer_active) bell_apply_deferred(prev_il, prev_pass, il, n);
         else bell_add(h_bell_, d_bell_seq_, h_cpu_, fo_, n * n_embd_, st_);   // (bells(): no sum later then)
@@ -7642,10 +7745,40 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
     return true;
 }
 
+#if defined(STRATA_GPU_METAL)
+bool Engine::metal_bell_cache_ok() const {
+    if (const char* v = std::getenv("STRATA_METAL_BELL_FORCE"); v && std::strcmp(v, "1") == 0) {
+        return n_moe_ > 0 && n_expert_ > 0;
+    }
+    if (n_moe_ <= 0 || n_expert_ <= 0 || cached_ <= 0) return false;
+    const int64_t total = (int64_t) n_moe_ * (int64_t) n_expert_;
+    return (int64_t) cached_ * 10 >= total;
+}
+
+int Engine::metal_bell_chunk_size() const {
+    const int64_t total = (n_moe_ > 0 && n_expert_ > 0) ? (int64_t) n_moe_ * (int64_t) n_expert_ : 0;
+    const int def_chunk = (total > 0 && (int64_t) cached_ * 4 >= total) ? 20 : 8;
+    const char* v = std::getenv("STRATA_METAL_BELL_CHUNK");
+    if (!v || !*v) return def_chunk;
+    char* end = nullptr;
+    const long long parsed = std::strtoll(v, &end, 10);
+    if (end == v || *end != '\0' || parsed < 0) return def_chunk;
+    if (parsed == 0) return 0;
+    return (int) std::clamp<long long>(parsed, 1, 64);
+}
+#endif
+
 bool Engine::bell_on(int n) const {
 #if defined(STRATA_GPU_METAL)
-    (void) n;
-    return false;
+    if (const char* v = std::getenv("STRATA_METAL_BELL"); v && std::strcmp(v, "0") == 0) return false;
+    return opt_.metal_optimize && gpu::metal::prof_level() < 2 && metal_bell_ready_ &&
+           metal_bell_cache_ok() &&
+           (opt_.defer_rank < 0 || metal_bell_defer_ok()) &&
+           d_metal_bell_ != nullptr && d_slots_ != nullptr &&
+           !all_cached() && !rows_of_ && !in_step_ && !split_ && !block_pass_ && !opt_.dump &&
+           opt_.cache_bias <= 0.f &&
+           n >= 1 && n <= kMetalBellMaxRows && n < kStageRows &&
+           n * n_used_ <= kMetalBellMaxJobs && n * n_used_ <= card_rows() && n * n_used_ <= buf_rows_;
 #else
     return (n == 1 || (ecard_ && n >= 1 && n <= kCpuRows)) && n * n_used_ <= kBellJobs && h_bell_ && !all_cached() &&
            !card_far_ && (!pool_ || ecard_) && !split_ && !block_pass_ && !opt_.dump;
@@ -7670,12 +7803,153 @@ bool Engine::picks_like_alone(const Layer& L) const {
                            kernels::native_mmvq_ids_supported((int) L.d_type));
 }
 
+#if defined(STRATA_GPU_METAL)
+void Engine::metal_bell_serve_range(int start_slot, int end_slot) {
+    if (start_slot >= end_slot) return;
+    try {
+        for (int slot_idx = start_slot; slot_idx < end_slot; ++slot_idx) {
+            const uint64_t wait_val = metal_bell_base_ + (uint64_t) (2 * slot_idx + 1);
+            const Clock::time_point tw0 = Clock::now();
+            if (!gpu::metal::bell_wait_host(static_cast<gpu::Stream>(st_), wait_val, 60000)) {
+                bell_unwind();
+                throw std::runtime_error("metal doorbell: timed out or GPU failed waiting for layer routing");
+            }
+            stats_.route_wait_ms += ms_since(tw0);
+
+            MetalBellSlot& b = h_metal_bell_[slot_idx];
+            const int il = b.il;
+            const int rows = std::clamp(b.n, 1, kMetalBellMaxRows);
+            const int n_used = std::max(0, b.n_used);
+            const int rr = std::min(rows * n_used, kMetalBellMaxJobs);
+            const int n_jobs = std::clamp(b.n_jobs, 0, kMetalBellMaxJobs);
+            const int defer_n_jobs = std::clamp(b.defer_n_jobs, 0, kMetalBellMaxJobs - n_jobs);
+            const int tail_skipped = std::max(0, b.tail_skipped);
+            if (il < 0 || (size_t) il >= layers_.size()) {
+                b.has_cpu = 0;
+                b.has_def_cpu = 0;
+                gpu::metal::bell_signal_host(static_cast<gpu::Stream>(st_),
+                                             metal_bell_base_ + (uint64_t) (2 * slot_idx + 2));
+                std::atomic_thread_fence(std::memory_order_release);
+                continue;
+            }
+            const Layer& L = layers_[(size_t) il];
+            const float* const bx = h_bell_x_[slot_idx & 1];
+
+            if (!block_pass_) {
+                for (int r = 0; r < rr; ++r) {
+                    const int e = b.all_ids[r];
+                    if (e >= 0 && e < n_expert_) {
+                        ++use_[(size_t) il * (size_t) n_expert_ + (size_t) e];
+                        if (n_swap_ > 0) recent_[(size_t) il * (size_t) n_expert_ + (size_t) e] += 1.f;
+                    }
+                }
+            }
+            stats_.tail_experts += tail_skipped;
+            stats_.cpu_experts += n_jobs + defer_n_jobs;
+            stats_.deferred_experts += defer_n_jobs;
+            stats_.gpu_experts += std::max(0, rr - n_jobs - defer_n_jobs - tail_skipped);
+
+            const auto run_cpu_jobs = [&](int job_off, int count, float* out_buf) -> bool {
+                CpuExpert host[kMetalBellMaxJobs];
+                int n_ok = 0;
+                for (int j = 0; j < count; ++j) {
+                    const int idx = job_off + j;
+                    const int id = b.job_e[idx];
+                    if (id < 0 || id >= n_expert_) continue;
+                    const size_t e = (size_t) id;
+                    const int row = b.job_row[idx];
+                    const float w = L.h_s_down.empty() ? b.job_w[idx] : b.job_w[idx] * L.h_s_down[e];
+                    const float gs = L.h_s_gate.empty() ? 1.f : L.h_s_gate[e];
+                    const float us = L.h_s_up.empty() ? 1.f : L.h_s_up[e];
+                    if (const uint8_t* m = mirror(il, (int) e))
+                        host[n_ok] = {m, m + L.gu_bytes, m + L.gu2(), w, row, gs, us};
+                    else
+                        host[n_ok] = {L.exp_gate + e * L.gu_stride, L.exp_up + e * L.u_stride,
+                                      L.exp_down + e * L.d_bytes, w, row, gs, us};
+                    if (cold_lut_active() && attach_cold_lut(il, (int) e, host[n_ok])) ++stats_.tmac_cpu_experts;
+                    ++n_ok;
+                }
+                if (n_ok == 0) return false;
+                const Clock::time_point t0 = Clock::now();
+                if (pool_) pool_take(L, il, host, n_ok);
+                uint8_t late[kMetalBellMaxJobs]{};
+                bool any_late = false;
+                if (pool_) {
+                    for (const PoolRead& r : pool_reads_) pool_queue(L, r.e, r.s, true);
+                    for (int i = 0; i < n_ok; ++i) {
+                        const size_t v = pool_slot_of(il, host[i].gate);
+                        late[i] = v != SIZE_MAX && pool_state_[v].load(std::memory_order_acquire) != 0;
+                        any_late = any_late || late[i];
+                    }
+                }
+                const std::function<void(int)> wait = [&](int j) {
+                    const size_t v = pool_slot_of(il, host[j].gate);
+                    uint8_t st;
+                    while ((st = pool_state_[v].load(std::memory_order_acquire)) != 0) {
+                        if (st == 2 && pool_state_[v].compare_exchange_strong(st, 3)) {
+                            const size_t x = (size_t) pool_who_[v], e = x % (size_t) n_expert_;
+                            PoolRead r{e, (int32_t) v, false};
+                            pool_read(L, r);
+                            if (!r.ok) {
+                                uint8_t* p = pool_at(v);
+                                std::memcpy(p, L.exp_gate + e * L.gu_stride, L.gu_bytes);
+                                std::memcpy(p + L.gu_bytes, L.exp_up + e * L.u_stride, L.u_bytes);
+                                std::memcpy(p + L.gu2(), L.exp_down + e * L.d_bytes, L.d_bytes);
+                            }
+                            pool_state_[v].store(0, std::memory_order_release);
+                            break;
+                        }
+                        if (!pool_help()) std::this_thread::yield();
+                    }
+                };
+                cpu_experts(*workers_, host, n_ok, rows, (int) L.gu_type, (int) L.u_type, (int) L.d_type, n_embd_,
+                            n_ff_exp_, bx, clamp_exp_[(size_t) il], gelu_, out_buf, nullptr,
+                            any_late ? late : nullptr, any_late ? &wait : nullptr, situ_beta_, situ_lb_);
+                if (pool_) pool_reads_.clear();
+                stats_.cpu_ms += ms_since(t0);
+                return true;
+            };
+
+            if (n_jobs > 0 && run_cpu_jobs(0, n_jobs, h_bell_cpu_)) {
+                b.has_cpu = 1;
+            } else {
+                b.has_cpu = 0;
+            }
+            gpu::metal::bell_signal_host(static_cast<gpu::Stream>(st_),
+                                         metal_bell_base_ + (uint64_t) (2 * slot_idx + 2));
+
+            if (defer_n_jobs > 0 && run_cpu_jobs(n_jobs, defer_n_jobs, h_bell_cpu_def_[slot_idx & 1])) {
+                b.has_def_cpu = 1;
+            } else {
+                b.has_def_cpu = 0;
+            }
+            std::atomic_thread_fence(std::memory_order_release);
+        }
+        if (end_slot >= metal_bell_active_slots_) {
+            metal_bell_active_slots_ = 0;
+            bell_pending_ = false;
+        }
+    } catch (...) {
+        if (pool_) pool_reads_.clear();
+        bell_unwind();
+        throw;
+    }
+}
+#endif
+
 // The doorbell's host side, after a token's launches: each ring is a layer's experts that the card lacks, computed by
 // the workers as moe() computes its CPU experts (the token's input in h_x_, their sum into h_cpu_) and answered, until
 // the card is past the token's last launch.  Here, not on threads of its own: the token's launches are all handed
 // over by then, and this thread would wait for the card anyway.
 void Engine::bell_serve() {
-#if !defined(STRATA_GPU_METAL)
+#if defined(STRATA_GPU_METAL)
+    if (metal_bell_active_slots_ > 0) {
+        ck(gpu::metal::submit(static_cast<gpu::Stream>(st_)), "metal bell submit");
+        metal_bell_serve_range(0, metal_bell_active_slots_);
+    } else {
+        bell_pending_ = false;
+    }
+#else
     ck(cudaEventRecord((cudaEvent_t) ev_bell_, cs(st_)), "the doorbell");
 #if defined(STRATA_USE_HIP)
     // Under WSL2 (dxg) HIP may hold launches back until the host makes another HIP call: a launch followed only by
@@ -7738,7 +8012,17 @@ void Engine::bell_serve() {
 
 // The card's waits on the bell end at once (abort): what it adds is spoiled.  Then the bell as the card left it.
 void Engine::bell_unwind() {
-#if !defined(STRATA_GPU_METAL)
+#if defined(STRATA_GPU_METAL)
+    if (metal_bell_active_slots_ > 0 && st_) {
+        gpu::metal::bell_unwind_host(static_cast<gpu::Stream>(st_),
+                                     metal_bell_base_ + (uint64_t) (2 * metal_bell_active_slots_));
+        metal_bell_active_slots_ = 0;
+    }
+    metal_bell_slot_ = -1;
+    metal_bell_prev_slot_ = -1;
+    if (st_) (void) cudaStreamSynchronize(cs(st_));
+    bell_pending_ = false;
+#else
     if (!h_bell_) {
         bell_pending_ = false;
         return;
@@ -9563,6 +9847,9 @@ size_t Engine::drop_recordings() {
     for (void* g : gone) {
         ck(cudaGraphExecDestroy((cudaGraphExec_t) g), "a recording");
         rec_made_.erase(g);
+#if defined(STRATA_GPU_METAL)
+        metal_bell_chunk_slots_.erase(g);
+#endif
     }
     rec_dropped_ += gone.size();
     std::fprintf(stderr, "strata-poly: recordings: dropped %zu made before this call, %zu held; %zu dropped, %zu runs "
@@ -9806,8 +10093,8 @@ void Engine::run(const int32_t* tokens, int n) {
     // no family with the doorbell has.)
     const bool defer_call = opt_.defer_rank >= 0 && !all_cached() && !block_pass_ && !opt_.dump && !split_ &&
                             (windowed_ || (n == 1 && eval_wants_logits_));
-    const bool halves = !defer_call && n > 1 && windowed_ && !card_routes() && halves_;
-    const bool like_alone = n > 1 && windowed_ && !halves && picks_like_alone();
+    const bool halves = !defer_call && n > 1 && windowed_ && !card_routes() && !bell_on(n) && halves_;
+    const bool like_alone = n > 1 && windowed_ && !halves && !bell_on(n) && picks_like_alone();
     bool card_picks = false;   // the layer up() took last is routed on the card for moe()
     const auto up = [&](int il, int m, size_t rec) {
         Layer& L = layers_[(size_t) il];
@@ -9921,7 +10208,7 @@ void Engine::run(const int32_t* tokens, int n) {
 #if !defined(STRATA_GPU_METAL)
     bell_defer_ = bell_ && defer_call && !ecard_;
 #else
-    bell_defer_ = false;
+    bell_defer_ = bell_ && defer_call;
 #endif
     // a throw after a ring was launched and before bell_serve() answers it: the card's waits end (bell_unwind())
     struct BellOff {
@@ -9929,15 +10216,35 @@ void Engine::run(const int32_t* tokens, int n) {
         const int unwinding = std::uncaught_exceptions();
         ~BellOff() {
             if (e.bell_pending_ || (e.bell_ && std::uncaught_exceptions() > unwinding)) e.bell_unwind();
+#if defined(STRATA_GPU_METAL)
+            e.metal_bell_slot_ = -1;
+            e.metal_bell_prev_slot_ = -1;
+#endif
             e.bell_ = false;
             e.bell_defer_ = false;
         }
     } bell_off{*this};
+#if defined(STRATA_GPU_METAL)
+    // Reseed the bounded RAM pool before committing any doorbell command buffer: rekeep() may call
+    // shrink_host_ram() -> hfree() -> synchronize_all(true) (which would deadlock against an in-flight
+    // encodeWait) and pool_reseed() performs synchronous SSD reads.
+    if (bell_ && pool_ && prompt_rows_ >= 4096 && !block_pass_) {
+        sync_st("metal bell rekeep");
+        rekeep();
+        pool_reseed();
+    }
+#endif
     const bool card = n < kStageRows && card_moe(n);
     int prev_il = -1, prev_pass = 0;
     const auto on_card = [&](int il, int m, size_t rec) {
         Layer& L = layers_[(size_t) il];
         if (!card) return false;
+#if defined(STRATA_GPU_METAL)
+        if (bell_) {
+            if (!moe_card(L, il, m)) return false;
+            return true;   // metal_bell_serve_range() accounts gpu_experts, cpu_experts, and tail_experts
+        }
+#endif
         if (bell_defer_) {
             if (!moe_card(L, il, m, true, prev_il, prev_pass, can_defer_step(il))) return false;
         } else if (replay && L.card == 1) {
@@ -9959,6 +10266,10 @@ void Engine::run(const int32_t* tokens, int n) {
     if (block_pass_ && !whole) replay = false;
     if (whole) {
         std::vector<int> key{block_pass_ ? -n : n, bell_ ? (bell_defer_ ? 2 : 1) : 0};
+#if defined(STRATA_GPU_METAL)
+        const int bell_chunk = bell_ ? metal_bell_chunk_size() : 0;
+        if (bell_) key.push_back(bell_chunk);
+#endif
         for (int il = lo_; il < hi_; ++il) key.push_back(head_key(il, n));
         // Two recordings where the family asks for it: the card starts on the first few layers while this thread
         // still hands it the rest (a launch takes this thread about 0.1 us a kernel).
@@ -9966,12 +10277,37 @@ void Engine::run(const int32_t* tokens, int n) {
         int il = lo_;
         prev_il = -1;
         prev_pass = 0;
+#if defined(STRATA_GPU_METAL)
+        int n_bell_layers = 0;
+        if (bell_) {
+            for (int at = lo_; at < hi_; at = next_layer(at))
+                if (layers_[(size_t) at].moe) ++n_bell_layers;
+            if (n_bell_layers > metal_bell_slots_)
+                throw std::logic_error("metal doorbell: pass has more MoE visits than allocated slots");
+        }
+        int bell_slot = 0;
+#endif
         // (from the layer il is at when it is made: run again unrecorded, a part starts where it started)
-        const auto layers = [&](int count) {
-            return [&, count, from = il, from_prev_il = prev_il, from_prev_pass = prev_pass] {
+        const auto layers = [&](int count
+#if defined(STRATA_GPU_METAL)
+                                , int max_moe = 0
+#endif
+        ) {
+            return [&, count,
+#if defined(STRATA_GPU_METAL)
+                    max_moe,
+#endif
+                    from = il, from_prev_il = prev_il, from_prev_pass = prev_pass
+#if defined(STRATA_GPU_METAL)
+                    , from_slot = bell_slot
+#endif
+            ] {
                 il = from;
                 prev_il = from_prev_il;
                 prev_pass = from_prev_pass;
+#if defined(STRATA_GPU_METAL)
+                bell_slot = from_slot;
+#endif
                 struct Whole {
                     bool& on;
                     bool pdl;
@@ -9979,16 +10315,54 @@ void Engine::run(const int32_t* tokens, int n) {
                 } whole_rec{whole_rec_, whole_pdl_scope()};
                 whole_rec_ = true;
                 whole_pdl_scope() = whole_pdl();
-                for (int done = 0; il < hi_ && done < count; il = next_layer(il), ++done) {
+                for (int done = 0
+#if defined(STRATA_GPU_METAL)
+                     , moe_done = 0
+#endif
+                     ; il < hi_ && done < count; ++done) {
                     Layer& L = layers_[(size_t) il];
                     layer_head(L, il, n);
-                    if (!L.moe) continue;
+                    if (!L.moe) {
+                        il = next_layer(il);
+                        continue;
+                    }
+#if defined(STRATA_GPU_METAL)
+                    if (bell_) {
+                        const int cur_slot = direct_ ? 0 : bell_slot++;
+                        if (direct_) {
+                            metal_bell_base_ = gpu::metal::bell_begin_pass(static_cast<gpu::Stream>(st_), 1);
+                            metal_bell_active_slots_ = 1;
+                        }
+                        const bool defer_cur = bell_defer_ && !direct_ && can_defer_step(il);
+                        if (metal_bell_ring_layer(L, il, n, cur_slot, defer_cur)) {
+                            if (direct_) bell_pending_ = true;
+                        } else if (direct_) {
+                            metal_bell_active_slots_ = 0;
+                        }
+                        metal_bell_slot_ = cur_slot;
+                        metal_bell_prev_slot_ = (bell_defer_ && !direct_ && cur_slot > 0) ? (cur_slot - 1) : -1;
+                    }
+#endif
                     moe_shared(L, il, n);
                     moe_card(L, il, n, bell_defer_, prev_il, prev_pass, bell_defer_ && can_defer_step(il));
+#if defined(STRATA_GPU_METAL)
+                    metal_bell_slot_ = -1;
+                    metal_bell_prev_slot_ = -1;
+#endif
                     prev_il = il;
                     prev_pass = current_pass();
-                    if (direct_ && bell_) bell_serve();   // unrecorded (run_direct())
+                    if (direct_ && bell_) {
+#if defined(STRATA_GPU_METAL)
+                        ck(gpu::metal::submit(static_cast<gpu::Stream>(st_)), "metal bell direct submit");
+#endif
+                        bell_serve();   // unrecorded (run_direct())
+                    }
                     layer_tail(L, il, n);
+                    il = next_layer(il);
+#if defined(STRATA_GPU_METAL)
+                    ++moe_done;
+                    if (max_moe > 0 && moe_done >= max_moe && bell_slot < n_bell_layers) break;
+#endif
                 }
             };
         };
@@ -9998,26 +10372,115 @@ void Engine::run(const int32_t* tokens, int n) {
 #if defined(STRATA_GPU_METAL)
         // Metal encodes a replay into the stream's command buffer, and the card starts on it when it is committed: in
         // recordings of `first` layer runs each, committed one after the other, the card runs one while this thread
-        // encodes the next.  Two recordings left the card idle while the second, 44 of Inkling 2's 48 runs, was
-        // encoded, and a token took 1.4 times as long as without recordings.
-        if (first > 0) {
+        // encodes the next.  With the MTLSharedEvent doorbell enabled, also split long MoE passes into bounded chunks
+        // (default 20 MoE layers when >= 25% of experts are cached, else 8) so no single Metal command buffer can
+        // stall past the macOS IOGPU watchdog, submitting chunk c+1 before serving chunk c's last slot so there is no
+        // GPU idle bubble between chunks.
+        const bool chunk_pass = first > 0 || (bell_ && bell_chunk > 0 && n_bell_layers > bell_chunk);
+        if (chunk_pass) {
+            const int chunk_layers = first > 0 ? first : INT_MAX;
+            const int chunk_moe = bell_ ? bell_chunk : 0;
             const auto part = [&](int c) {
                 std::vector<int> k = key;
                 k.push_back(INT_MIN + c);
                 return k;
             };
-            if (!passes_.count(part(0))) {
+            const auto p0 = passes_.find(part(0));
+            if (p0 == passes_.end() || !p0->second) {
                 std::vector<void*> made;
-                for (int c = 0; il < hi_; ++c) made.push_back(record(layers(first)));
-                for (size_t c = 0; c < made.size(); ++c) passes_[part((int) c)] = made[c];
+                std::vector<std::pair<int, int>> made_slots;
+                bool rec_failed = false;
+                for (int c = 0; il < hi_; ++c) {
+                    const int slot_begin = bell_slot;
+                    void* g = record(layers(chunk_layers, chunk_moe), /*run_if_not=*/false);
+                    if (!g) {
+                        rec_failed = true;
+                        break;
+                    }
+                    made.push_back(g);
+                    made_slots.emplace_back(slot_begin, bell_slot);
+                }
+                if (rec_failed) {
+                    for (void* g : made) {
+                        if (!g) continue;
+                        graphs_.erase(std::remove(graphs_.begin(), graphs_.end(), g), graphs_.end());
+                        rec_made_.erase(g);
+                        ck(cudaGraphExecDestroy((cudaGraphExec_t) g), "a recording");
+                    }
+                    while (il < hi_) il = next_layer(il);
+                    il = lo_;
+                    prev_il = -1;
+                    prev_pass = 0;
+                    bell_slot = 0;
+                    run_direct(layers(INT_MAX, 0));
+                    if (!bell_) runs_done();
+                    return;
+                }
+                if (bell_ && bell_slot != n_bell_layers)
+                    throw std::logic_error("metal doorbell: chunked recording slot count mismatch");
+                for (size_t c = 0; c < made.size(); ++c) {
+                    passes_[part((int) c)] = made[c];
+                    if (bell_) metal_bell_chunk_slots_[made[c]] = made_slots[c];
+                }
             }
+            struct BellChunk {
+                void* exec;
+                int s0;
+                int s1;
+            };
+            std::vector<BellChunk> chunks;
             for (int c = 0;; ++c) {
                 const auto it = passes_.find(part(c));
-                if (it == passes_.end()) break;
-                ck(cudaGraphLaunch((cudaGraphExec_t) it->second, cs(st_)), "layer graph");
-                ck(gpu::metal::submit(static_cast<gpu::Stream>(st_)), "layer graph");
+                if (it == passes_.end() || !it->second) break;
+                int s0 = 0, s1 = 0;
+                if (bell_) {
+                    const auto sit = metal_bell_chunk_slots_.find(it->second);
+                    if (sit == metal_bell_chunk_slots_.end())
+                        throw std::logic_error("metal doorbell: missing chunk slot range");
+                    s0 = sit->second.first;
+                    s1 = sit->second.second;
+                }
+                chunks.push_back({it->second, s0, s1});
             }
-            runs_done();
+            if (chunks.empty()) {
+                if (!bell_) runs_done();
+                else {
+                    if (metal_bell_active_slots_ > 0) metal_bell_active_slots_ = 0;
+                    bell_pending_ = false;
+                }
+                return;
+            }
+            if (bell_) {
+                metal_bell_base_ = gpu::metal::bell_begin_pass(static_cast<gpu::Stream>(st_), (uint64_t) n_bell_layers);
+                metal_bell_active_slots_ = n_bell_layers;
+            }
+            const auto launch_chunk = [&](size_t idx) {
+                on_graph_launch();
+                ck(cudaGraphLaunch((cudaGraphExec_t) chunks[idx].exec, cs(st_)), "layer graph");
+                if (bell_ && chunks[idx].s1 > chunks[idx].s0) bell_pending_ = true;
+                ck(gpu::metal::submit(static_cast<gpu::Stream>(st_)), "layer graph");
+            };
+            launch_chunk(0);
+            for (size_t c = 0; c < chunks.size(); ++c) {
+                if (bell_) {
+                    if (c + 1 < chunks.size() && chunks[c].s1 - chunks[c].s0 >= 2) {
+                        metal_bell_serve_range(chunks[c].s0, chunks[c].s1 - 1);
+                        launch_chunk(c + 1);
+                        metal_bell_serve_range(chunks[c].s1 - 1, chunks[c].s1);
+                    } else {
+                        metal_bell_serve_range(chunks[c].s0, chunks[c].s1);
+                        if (c + 1 < chunks.size()) launch_chunk(c + 1);
+                    }
+                } else {
+                    if (c + 1 < chunks.size()) launch_chunk(c + 1);
+                }
+            }
+            if (!bell_) {
+                runs_done();
+            } else {
+                if (metal_bell_active_slots_ > 0) metal_bell_active_slots_ = 0;
+                bell_pending_ = false;
+            }
             return;
         }
 #endif
@@ -10044,6 +10507,12 @@ void Engine::run(const int32_t* tokens, int n) {
                 *rest = record(rest_work, false);
             }
         }
+#if defined(STRATA_GPU_METAL)
+        if (bell_ && pass) {
+            metal_bell_base_ = gpu::metal::bell_begin_pass(static_cast<gpu::Stream>(st_), (uint64_t) n_bell_layers);
+            metal_bell_active_slots_ = n_bell_layers;
+        }
+#endif
         if (pass) {
             on_graph_launch();
             ck(cudaGraphLaunch((cudaGraphExec_t) pass, cs(st_)), "layer graph");
@@ -10056,8 +10525,19 @@ void Engine::run(const int32_t* tokens, int n) {
         } else if (rest) {
             run_direct(rest_work);
         }
+#if defined(STRATA_GPU_METAL)
+        if (bell_) {
+            if (pass) {
+                ck(gpu::metal::submit(static_cast<gpu::Stream>(st_)), "metal bell submit");
+                bell_serve();
+            }
+        } else {
+            runs_done();
+        }
+#else
         runs_done();
         if (bell_) bell_serve();
+#endif
         return;
     }
     DeferState pending;
@@ -10098,6 +10578,9 @@ void Engine::run(const int32_t* tokens, int n) {
             if (bell_) {
                 // Layer by layer (the first tokens, before the whole pass is recorded): the ring is answered here, since
                 // what this thread does next (a recording, a moe() that waits for the router) may wait for the card.
+#if defined(STRATA_GPU_METAL)
+                ck(gpu::metal::submit(static_cast<gpu::Stream>(st_)), "metal bell layer submit");
+#endif
                 bell_serve();
             }
         }
@@ -11541,7 +12024,7 @@ void Engine::window(const int32_t* tokens, int t) {
     OnCard here(device_, split_);
     end_read();
     // the two ways are a choice only with experts on the CPU; a call that records launches says nothing of them
-    const bool timed = t > 1 && !card_routes();
+    const bool timed = t > 1 && !card_routes() && !bell_on(t);
     const bool recorded = std::exchange(recorded_, false);
     // Under a freeze the way is the measured times', not the request's: a frozen answer's sums are the ones its
     // first token's way gives, whichever way that was.

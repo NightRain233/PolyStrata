@@ -119,7 +119,7 @@ struct HazardInterval {
 
 struct Op {
     static constexpr size_t kInlineAccess = 16;
-    enum Kind { Dispatch, Copy, Fill, Record, Wait, Submit, ParallelBegin, ParallelEnd } kind = Dispatch;
+    enum Kind { Dispatch, Copy, Fill, Record, Wait, Submit, ParallelBegin, ParallelEnd, BellSignal, BellWait } kind = Dispatch;
     MTL::ComputePipelineState* pipe = nullptr;
     uint8_t args[256];
     size_t arg_bytes = 0;
@@ -130,6 +130,7 @@ struct Op {
     const void* src = nullptr;
     size_t bytes = 0;
     int value = 0;
+    uint64_t bell_offset = 0;
     std::shared_ptr<EventState> ev;
     std::shared_ptr<ResourceHold> resources;
     bool complete_resources = false;
@@ -265,6 +266,9 @@ struct StreamImpl {
     MTL::Fence* fence = nullptr;
     bool fence_written = false;
     MTL::SharedEvent* tl = nullptr;
+    MTL::SharedEvent* bell_ev = nullptr;
+    uint64_t bell_ev_next = 0;
+    uint64_t bell_pass_base = 0;
     std::shared_ptr<Completion> completion = std::make_shared<Completion>();
     uint64_t submitted = 0;   // the timeline value the last committed command buffer signals
     int pending = 0;          // dispatches in the open command buffer
@@ -283,6 +287,7 @@ struct StreamImpl {
     metal::ProfCat cb_prof_cat = metal::ProfCat::Other;
     bool cb_prof_is_blit = false;
     ~StreamImpl() {
+        if (bell_ev) bell_ev->release();
         if (fence) fence->release();
         if (q) q->release();
     }
@@ -336,8 +341,9 @@ metal::ProfCat classify_kernel(const char* fn) {
         return metal::ProfCat::ConvMix;
     if (sw("poly_norm") || sw("poly_elementwise") || sw("poly_rope") || sw("poly_route") || sw("poly_expert_rows") ||
         sw("poly_likeliest") || sw("poly_scaled") || sw("poly_hc_") || sw("poly_idx_") || sw("poly_select") ||
-        sw("poly_dsv4_") || sw("poly_permute") || sw("ink_elem") || sw("ink_cat_norm") || sw("ink_gate") ||
-        sw("ink_qkv") || sw("ink_clips") || sw("ink_ctrl_down") || sw("ink_control3_gate") || sw("ink_moe_sum"))
+        sw("poly_dsv4_") || sw("poly_permute") || sw("poly_metal_bell_") || sw("ink_elem") || sw("ink_cat_norm") ||
+        sw("ink_gate") || sw("ink_qkv") || sw("ink_clips") || sw("ink_ctrl_down") || sw("ink_control3_gate") ||
+        sw("ink_moe_sum"))
         return metal::ProfCat::NormElem;
     if (sw("ds_") || sw("ds2_")) return metal::ProfCat::DraftDs;
     return metal::ProfCat::Other;
@@ -1139,6 +1145,18 @@ Error run_op(StreamImpl* s, const Op& o, bool skip_direct_use_hold = false,
             return kSuccess;
         case Op::ParallelEnd:
             s->hs.parallel_end(kMaxWaveIntervals, kMaxWaveIndirect);
+            return kSuccess;
+        case Op::BellSignal:
+            end_encoder(s);
+            if (!s->bell_ev) return fail(kErrorInvalidValue);
+            open_cb(s)->encodeSignalEvent(s->bell_ev, s->bell_pass_base + o.bell_offset);
+            s->hs.reset();
+            return kSuccess;
+        case Op::BellWait:
+            end_encoder(s);
+            if (!s->bell_ev) return fail(kErrorInvalidValue);
+            open_cb(s)->encodeWait(s->bell_ev, s->bell_pass_base + o.bell_offset);
+            s->hs.reset();
             return kSuccess;
     }
     return kSuccess;
@@ -1953,6 +1971,84 @@ Error submit(Stream st) {
     if (s->rec) { Op o; o.kind = Op::Submit; s->rec->ops.push_back(o); }
     else flush(s, FlushReason::Submit);
     return rt().failed.load() ? fail(kErrorLaunchFailure) : kSuccess;
+}
+uint64_t bell_begin_pass(Stream st, uint64_t n_slots) {
+    auto* s = S(st);
+    std::lock_guard<std::recursive_mutex> stream_lock(s->mu);
+    if (!s->bell_ev) {
+        s->bell_ev = rt().dev->newSharedEvent();
+        s->bell_ev->setSignaledValue(0);
+        s->bell_ev_next = 0;
+    }
+    const uint64_t cur = s->bell_ev->signaledValue();
+    if (s->bell_ev_next < cur) s->bell_ev_next = cur;
+    s->bell_pass_base = s->bell_ev_next;
+    s->bell_ev_next += 2 * n_slots;
+    return s->bell_pass_base;
+}
+Error bell_record_signal(Stream st, uint64_t rel_offset) {
+    auto* s = S(st);
+    std::lock_guard<std::recursive_mutex> stream_lock(s->mu);
+    Op o;
+    o.kind = Op::BellSignal;
+    o.bell_offset = rel_offset;
+    if (s->rec) { s->rec->ops.push_back(std::move(o)); return kSuccess; }
+    return run_op(s, o);
+}
+Error bell_record_wait(Stream st, uint64_t rel_offset) {
+    auto* s = S(st);
+    std::lock_guard<std::recursive_mutex> stream_lock(s->mu);
+    Op o;
+    o.kind = Op::BellWait;
+    o.bell_offset = rel_offset;
+    if (s->rec) { s->rec->ops.push_back(std::move(o)); return kSuccess; }
+    return run_op(s, o);
+}
+bool bell_wait_host(Stream st, uint64_t want, uint64_t timeout_ms) {
+    auto* s = S(st);
+    MTL::SharedEvent* ev = nullptr;
+    {
+        std::lock_guard<std::recursive_mutex> stream_lock(s->mu);
+        ev = s->bell_ev;
+    }
+    if (!ev) return false;
+    Runtime& r = rt();
+    if (ev->signaledValue() >= want) {
+        std::atomic_thread_fence(std::memory_order_acquire);
+        return !r.failed.load(std::memory_order_acquire);
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    unsigned spins = 0;
+    while (ev->signaledValue() < want) {
+        if (r.failed.load(std::memory_order_acquire)) return false;
+        if ((++spins & 4095u) == 0u && std::chrono::steady_clock::now() >= deadline) return false;
+#if defined(__aarch64__)
+        __asm__ __volatile__("yield");
+#else
+        std::this_thread::yield();
+#endif
+    }
+    std::atomic_thread_fence(std::memory_order_acquire);
+    return !r.failed.load(std::memory_order_acquire);
+}
+void bell_signal_host(Stream st, uint64_t val) {
+    auto* s = S(st);
+    MTL::SharedEvent* ev = nullptr;
+    {
+        std::lock_guard<std::recursive_mutex> stream_lock(s->mu);
+        ev = s->bell_ev;
+    }
+    if (!ev) return;
+    std::atomic_thread_fence(std::memory_order_release);
+    if (val > ev->signaledValue()) ev->setSignaledValue(val);
+}
+void bell_unwind_host(Stream st, uint64_t target_val) {
+    auto* s = S(st);
+    std::lock_guard<std::recursive_mutex> stream_lock(s->mu);
+    if (!s->bell_ev) return;
+    std::atomic_thread_fence(std::memory_order_release);
+    if (target_val > s->bell_ev->signaledValue()) s->bell_ev->setSignaledValue(target_val);
+    if (s->bell_ev_next < target_val) s->bell_ev_next = target_val;
 }
 Error parallel_begin(Stream st) {
     auto* s = S(st);
