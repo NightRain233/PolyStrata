@@ -7612,12 +7612,13 @@ bool Engine::metal_bell_cache_ok() const {
 }
 
 int Engine::metal_bell_chunk_size() const {
-    constexpr int kDefaultMetalBellChunk = 8;
+    const int64_t total = (n_moe_ > 0 && n_expert_ > 0) ? (int64_t) n_moe_ * (int64_t) n_expert_ : 0;
+    const int def_chunk = (total > 0 && (int64_t) cached_ * 4 >= total) ? 20 : 8;
     const char* v = std::getenv("STRATA_METAL_BELL_CHUNK");
-    if (!v || !*v) return kDefaultMetalBellChunk;
+    if (!v || !*v) return def_chunk;
     char* end = nullptr;
     const long long parsed = std::strtoll(v, &end, 10);
-    if (end == v || *end != '\0' || parsed < 0) return kDefaultMetalBellChunk;
+    if (end == v || *end != '\0' || parsed < 0) return def_chunk;
     if (parsed == 0) return 0;
     return (int) std::clamp<long long>(parsed, 1, 64);
 }
@@ -10291,8 +10292,9 @@ void Engine::run(const int32_t* tokens, int n) {
         // Metal encodes a replay into the stream's command buffer, and the card starts on it when it is committed: in
         // recordings of `first` layer runs each, committed one after the other, the card runs one while this thread
         // encodes the next.  With the MTLSharedEvent doorbell enabled, also split long MoE passes into bounded chunks
-        // (default 8 MoE layers per command buffer) and serve each chunk before submitting the next so no single
-        // Metal command buffer can stall past the macOS IOGPU watchdog.
+        // (default 20 MoE layers when >= 25% of experts are cached, else 8) so no single Metal command buffer can
+        // stall past the macOS IOGPU watchdog, submitting chunk c+1 before serving chunk c's last slot so there is no
+        // GPU idle bubble between chunks.
         const bool chunk_pass = first > 0 || (bell_ && bell_chunk > 0 && n_bell_layers > bell_chunk);
         if (chunk_pass) {
             const int chunk_layers = first > 0 ? first : INT_MAX;
@@ -10302,13 +10304,35 @@ void Engine::run(const int32_t* tokens, int n) {
                 k.push_back(INT_MIN + c);
                 return k;
             };
-            if (!passes_.count(part(0)) || !passes_[part(0)]) {
+            const auto p0 = passes_.find(part(0));
+            if (p0 == passes_.end() || !p0->second) {
                 std::vector<void*> made;
                 std::vector<std::pair<int, int>> made_slots;
+                bool rec_failed = false;
                 for (int c = 0; il < hi_; ++c) {
                     const int slot_begin = bell_slot;
-                    made.push_back(record(layers(chunk_layers, chunk_moe)));
+                    void* g = record(layers(chunk_layers, chunk_moe), /*run_if_not=*/false);
+                    if (!g) {
+                        rec_failed = true;
+                        break;
+                    }
+                    made.push_back(g);
                     made_slots.emplace_back(slot_begin, bell_slot);
+                }
+                if (rec_failed) {
+                    for (void* g : made) {
+                        if (!g) continue;
+                        graphs_.erase(std::remove(graphs_.begin(), graphs_.end(), g), graphs_.end());
+                        rec_made_.erase(g);
+                        ck(cudaGraphExecDestroy((cudaGraphExec_t) g), "a recording");
+                    }
+                    il = lo_;
+                    prev_il = -1;
+                    prev_pass = 0;
+                    bell_slot = 0;
+                    run_direct(layers(INT_MAX, 0));
+                    if (!bell_) runs_done();
+                    return;
                 }
                 if (bell_ && bell_slot != n_bell_layers)
                     throw std::logic_error("metal doorbell: chunked recording slot count mismatch");
@@ -10317,21 +10341,52 @@ void Engine::run(const int32_t* tokens, int n) {
                     if (bell_) metal_bell_chunk_slots_[made[c]] = made_slots[c];
                 }
             }
-            if (bell_) {
-                metal_bell_base_ = gpu::metal::bell_begin_pass(static_cast<gpu::Stream>(st_), (uint64_t) n_bell_layers);
-                metal_bell_active_slots_ = n_bell_layers;
-            }
+            struct BellChunk {
+                void* exec;
+                int s0;
+                int s1;
+            };
+            std::vector<BellChunk> chunks;
             for (int c = 0;; ++c) {
                 const auto it = passes_.find(part(c));
                 if (it == passes_.end() || !it->second) break;
-                on_graph_launch();
-                ck(cudaGraphLaunch((cudaGraphExec_t) it->second, cs(st_)), "layer graph");
-                ck(gpu::metal::submit(static_cast<gpu::Stream>(st_)), "layer graph");
+                int s0 = 0, s1 = 0;
                 if (bell_) {
                     const auto sit = metal_bell_chunk_slots_.find(it->second);
                     if (sit == metal_bell_chunk_slots_.end())
                         throw std::logic_error("metal doorbell: missing chunk slot range");
-                    metal_bell_serve_range(sit->second.first, sit->second.second);
+                    s0 = sit->second.first;
+                    s1 = sit->second.second;
+                }
+                chunks.push_back({it->second, s0, s1});
+            }
+            if (chunks.empty()) {
+                if (!bell_) runs_done();
+                else if (metal_bell_active_slots_ > 0) metal_bell_active_slots_ = 0;
+                return;
+            }
+            if (bell_) {
+                metal_bell_base_ = gpu::metal::bell_begin_pass(static_cast<gpu::Stream>(st_), (uint64_t) n_bell_layers);
+                metal_bell_active_slots_ = n_bell_layers;
+            }
+            const auto launch_chunk = [&](size_t idx) {
+                on_graph_launch();
+                ck(cudaGraphLaunch((cudaGraphExec_t) chunks[idx].exec, cs(st_)), "layer graph");
+                ck(gpu::metal::submit(static_cast<gpu::Stream>(st_)), "layer graph");
+            };
+            launch_chunk(0);
+            for (size_t c = 0; c < chunks.size(); ++c) {
+                if (bell_) {
+                    if (c + 1 < chunks.size() && chunks[c].s1 - chunks[c].s0 >= 2) {
+                        metal_bell_serve_range(chunks[c].s0, chunks[c].s1 - 1);
+                        launch_chunk(c + 1);
+                        metal_bell_serve_range(chunks[c].s1 - 1, chunks[c].s1);
+                    } else {
+                        metal_bell_serve_range(chunks[c].s0, chunks[c].s1);
+                        if (c + 1 < chunks.size()) launch_chunk(c + 1);
+                    }
+                } else {
+                    if (c + 1 < chunks.size()) launch_chunk(c + 1);
                 }
             }
             if (!bell_) runs_done();

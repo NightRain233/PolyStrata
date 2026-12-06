@@ -423,8 +423,25 @@ public:
     }
     void invalidate() { metal_invalidate_graphs(); }
     void reset_stats() { stats_ = {}; }
+    void set_rec_short(bool v) {
+        rec_short_ = v;
+        if (!v) rec_off_ = 0;
+    }
+    void set_fail_after_first_chunk(bool v) { fail_after_first_chunk_ = v; }
+    bool has_null_pass() const {
+        for (const auto& [k, g] : passes_)
+            if (!g) return true;
+        return false;
+    }
+    size_t graph_count() const { return graphs_.size(); }
 
 protected:
+    void on_end_capture() override {
+        if (fail_after_first_chunk_) {
+            rec_short_ = true;
+            fail_after_first_chunk_ = false;
+        }
+    }
     int whole_first_layers() const override { return first_layers_; }
     bool bells() const override { return true; }
     bool metal_bell_defer_ok() const override { return true; }
@@ -478,6 +495,7 @@ protected:
     }
 
 private:
+    bool fail_after_first_chunk_ = false;
     std::vector<float> tok_table_;
     std::vector<uint8_t> host_exp_;
     std::vector<float*> dense_bias_;
@@ -812,8 +830,18 @@ int main() {
             unsetenv("STRATA_METAL_BELL");
             require(e.test_bell_on(1), "unsetting STRATA_METAL_BELL did not re-enable Metal doorbell");
 
-            // STRATA_METAL_BELL_CHUNK parsing & clamping
-            require(e.test_bell_chunk() == 8, "default STRATA_METAL_BELL_CHUNK must be 8");
+            // STRATA_METAL_BELL_CHUNK adaptive default (>= 25% cached -> 20, < 25% cached -> 8) & env parsing/clamping
+            e.set_bell_cache(0, 100, 0);
+            require(e.test_bell_chunk() == 8, "n_moe == 0 default STRATA_METAL_BELL_CHUNK must be 8");
+            e.set_bell_cache(10, 100, 100);
+            require(e.test_bell_chunk() == 8, "10% cached default STRATA_METAL_BELL_CHUNK must be 8");
+            e.set_bell_cache(10, 100, 249);
+            require(e.test_bell_chunk() == 8, "< 25% cached (249/1000) default STRATA_METAL_BELL_CHUNK must be 8");
+            e.set_bell_cache(10, 100, 250);
+            require(e.test_bell_chunk() == 20, "== 25% cached (250/1000) default STRATA_METAL_BELL_CHUNK must be 20");
+            e.set_bell_cache(10, 100, 500);
+            require(e.test_bell_chunk() == 20, "> 25% cached (500/1000) default STRATA_METAL_BELL_CHUNK must be 20");
+
             setenv("STRATA_METAL_BELL_CHUNK", "0", 1);
             require(e.test_bell_chunk() == 0, "STRATA_METAL_BELL_CHUNK=0 must disable chunking");
             setenv("STRATA_METAL_BELL_CHUNK", "4", 1);
@@ -825,9 +853,11 @@ int main() {
             setenv("STRATA_METAL_BELL_CHUNK", "256", 1);
             require(e.test_bell_chunk() == 64, "STRATA_METAL_BELL_CHUNK > 64 must clamp to 64");
             setenv("STRATA_METAL_BELL_CHUNK", "-5", 1);
-            require(e.test_bell_chunk() == 8, "negative STRATA_METAL_BELL_CHUNK must fall back to default 8");
+            require(e.test_bell_chunk() == 20, "negative STRATA_METAL_BELL_CHUNK must fall back to adaptive default 20");
             setenv("STRATA_METAL_BELL_CHUNK", "bad", 1);
-            require(e.test_bell_chunk() == 8, "invalid STRATA_METAL_BELL_CHUNK must fall back to default 8");
+            require(e.test_bell_chunk() == 20, "invalid STRATA_METAL_BELL_CHUNK must fall back to adaptive default 20");
+            e.set_bell_cache(10, 100, 249);
+            require(e.test_bell_chunk() == 8, "invalid STRATA_METAL_BELL_CHUNK (< 25% cached) must fall back to 8");
         }
         {
             // Bug A.2: End-to-end Engine::run() bounded chunked Metal Doorbell parity (with non-MoE layers,
@@ -909,6 +939,79 @@ int main() {
             const auto chunk_def_2 = eng.run_and_read(/*tok=*/3, /*defer_rank=*/1);
             require(!eng.took_record() && vec_exact(chunk_def_2, ref_def),
                     "chunked doorbell (--defer-rank=1) replay mismatch");
+
+            // Single-slot chunk edge case (STRATA_METAL_BELL_CHUNK=1 -> s1 - s0 == 1 for every chunk).
+            eng.invalidate();
+            setenv("STRATA_METAL_BELL_CHUNK", "1", 1);
+            (void) eng.run_and_read(/*tok=*/3, /*defer_rank=*/-1); // rediscover L.card = 1
+            (void) eng.took_record();
+            eng.reset_stats();
+            const auto chunk1_nodef_1 = eng.run_and_read(/*tok=*/3, /*defer_rank=*/-1);
+            require(eng.took_record(), "chunk=1 doorbell did not record");
+            require(eng.pass_count() == 10 && eng.chunk_slot_count() == 10 && !eng.has_null_pass(),
+                    "10 MoE layers with chunk=1 did not record 10 single-slot chunk graphs");
+            std::vector<std::pair<int, int>> want_single_slots;
+            for (int s = 0; s < 10; ++s) want_single_slots.emplace_back(s, s + 1);
+            require(eng.sorted_chunk_slots() == want_single_slots,
+                    "chunk=1 slot ranges did not match [0,1)..[9,10)");
+            require(vec_exact(chunk1_nodef_1, ref_nodef),
+                    "chunk=1 doorbell (defer_rank=-1) was not bit-exact with unchunked doorbell");
+            const auto chunk1_nodef_2 = eng.run_and_read(/*tok=*/3, /*defer_rank=*/-1);
+            require(!eng.took_record() && vec_exact(chunk1_nodef_2, ref_nodef),
+                    "chunk=1 doorbell (defer_rank=-1) replay mismatch");
+
+            eng.reset_stats();
+            const auto chunk1_def_1 = eng.run_and_read(/*tok=*/3, /*defer_rank=*/1);
+            require(eng.took_record(), "chunk=1 deferred doorbell did not record");
+            require(vec_exact(chunk1_def_1, ref_def),
+                    "chunk=1 doorbell (--defer-rank=1) was not bit-exact with unchunked doorbell");
+            require(eng.stats().gpu_experts == 10 && eng.stats().cpu_experts == 10 && eng.stats().deferred_experts == 9,
+                    "chunk=1 doorbell (--defer-rank=1) deferred expert accounting mismatch");
+            const auto chunk1_def_2 = eng.run_and_read(/*tok=*/3, /*defer_rank=*/1);
+            require(!eng.took_record() && vec_exact(chunk1_def_2, ref_def),
+                    "chunk=1 doorbell (--defer-rank=1) replay mismatch");
+
+            // Safe OOM / rec_short_ fallback in chunk_pass (both before chunk 0 and mid-loop after chunk 0):
+            // falls back cleanly to run_direct(), stores zero nullptr in passes_, leaks zero graphs, matches output,
+            // and resumes normal chunked recording once rec_short_ is cleared.
+            eng.invalidate();
+            setenv("STRATA_METAL_BELL_CHUNK", "4", 1);
+            (void) eng.run_and_read(/*tok=*/3, /*defer_rank=*/-1); // rediscover L.card = 1
+            (void) eng.took_record();
+            const size_t graphs_before_oom = eng.graph_count();
+
+            eng.set_rec_short(true);
+            const auto fallback_initial = eng.run_and_read(/*tok=*/3, /*defer_rank=*/-1);
+            require(!eng.took_record(), "rec_short_=true unexpectedly recorded chunk graphs");
+            require(eng.pass_count() == 0 && eng.chunk_slot_count() == 0 && !eng.has_null_pass(),
+                    "rec_short_=true left stale or null entries in passes_/metal_bell_chunk_slots_");
+            require(eng.graph_count() == graphs_before_oom,
+                    "rec_short_=true leaked recorded graphs");
+            require(vec_close(fallback_initial, ref_nodef, 1e-5f),
+                    "rec_short_=true run_direct fallback diverged from unchunked doorbell");
+
+            // Mid-loop recording failure: chunk 0 records, then rec_short_ fires before chunk 1 -> chunk 0 is destroyed.
+            eng.set_rec_short(false);
+            eng.set_fail_after_first_chunk(true);
+            const auto fallback_mid = eng.run_and_read(/*tok=*/3, /*defer_rank=*/-1);
+            require(eng.pass_count() == 0 && eng.chunk_slot_count() == 0 && !eng.has_null_pass(),
+                    "mid-loop rec_short_ left stale or null entries in passes_/metal_bell_chunk_slots_");
+            require(eng.graph_count() == graphs_before_oom,
+                    "mid-loop rec_short_ leaked partial chunk graph");
+            require(vec_close(fallback_mid, ref_nodef, 1e-5f),
+                    "mid-loop rec_short_ run_direct fallback diverged from unchunked doorbell");
+
+            // Clearing rec_short_ restores normal chunked recording on the subsequent call.
+            eng.set_rec_short(false);
+            (void) eng.took_record();
+            const auto recovered = eng.run_and_read(/*tok=*/3, /*defer_rank=*/-1);
+            require(eng.took_record(), "clearing rec_short_ did not resume chunked recording");
+            require(eng.pass_count() == 3 && eng.chunk_slot_count() == 3 && !eng.has_null_pass(),
+                    "resumed chunked doorbell did not record 3 chunk graphs");
+            require(eng.sorted_chunk_slots() == want_slots,
+                    "resumed chunked doorbell slot ranges did not match [0,4), [4,8), [8,10)");
+            require(vec_exact(recovered, ref_nodef),
+                    "resumed chunked doorbell was not bit-exact with unchunked doorbell");
 
             // first > 0 (whole_first_layers() == 3) with bell_ == true serves per chunk and stays bit-exact.
             eng.invalidate();
