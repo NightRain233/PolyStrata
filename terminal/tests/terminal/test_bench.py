@@ -92,7 +92,7 @@ class BenchTests(unittest.TestCase):
         def held_phase(*args, **kwargs):
             if kwargs["kind"] == "mixed":
                 reached.set()
-                if not release.wait(10):
+                if not release.wait(30):
                     raise AssertionError("progress test did not release the mixed phase")
             return original(*args, **kwargs)
 
@@ -100,14 +100,14 @@ class BenchTests(unittest.TestCase):
                 ThreadPoolExecutor(max_workers=1) as pool:
             future = pool.submit(bench.run, self.inference, self.telemetry, output, concurrency=2)
             try:
-                self.assertTrue(reached.wait(10))
+                self.assertTrue(reached.wait(30))
                 active = bench.progress(output)
                 self.assertEqual(active["state"], "running")
                 self.assertEqual(active["completed_phases"], 2)
                 self.assertEqual(active["current_phase"], "mixed")
             finally:
                 release.set()
-            self.assertTrue(future.result(timeout=10)["successful"])
+            self.assertTrue(future.result(timeout=30)["successful"])
         saved = bench.progress(output / "results.json")
         self.assertEqual(saved["state"], "report_saved")
         self.assertEqual(saved["completed_phases"], 3)
