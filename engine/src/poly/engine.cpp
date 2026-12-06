@@ -1006,6 +1006,9 @@ Engine::~Engine() {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     dense_tc_.reset();
 #endif
+#if defined(STRATA_GPU_METAL) && defined(STRATA_HAS_METAL_SME)
+    sme_runner_.reset();
+#endif
 #if defined(STRATA_GPU_METAL)
     // Metal recordings retain their resources. Retire them before releasing the allocation owners.
     for (void* g : graphs_) cudaGraphExecDestroy((cudaGraphExec_t) g);
@@ -9767,6 +9770,44 @@ void Engine::mirror_keep(int il, int e, const uint8_t* vram) {
     mirror_of_[(size_t) il * (size_t) n_expert_ + (size_t) e] = s;
 }
 
+#if defined(STRATA_GPU_METAL) && defined(STRATA_HAS_METAL_SME)
+namespace {
+struct SmePrefillEnv {
+    bool enabled = false;
+    float share = 0.0f;
+    int min_rows = 24;
+    bool fp32 = false;
+};
+
+SmePrefillEnv read_sme_prefill_env() {
+    SmePrefillEnv cfg;
+    const char* en = std::getenv("STRATA_POLY_SME_PREFILL");
+    if (en && std::strcmp(en, "0") == 0) return cfg;
+    const char* sh = std::getenv("STRATA_POLY_SME_SHARE");
+    if (sh && *sh) {
+        char* end = nullptr;
+        const float v = std::strtof(sh, &end);
+        if (end != sh && std::isfinite(v) && v > 0.0f) {
+            cfg.enabled = true;
+            cfg.share = std::clamp(v, 0.0f, 1.0f);
+        } else {
+            return cfg;
+        }
+    } else if (en && std::strcmp(en, "1") == 0) {
+        cfg.enabled = true;
+        cfg.share = 0.25f;
+    } else {
+        return cfg;
+    }
+    if (const char* mr = std::getenv("STRATA_POLY_SME_MIN_ROWS"); mr && *mr)
+        cfg.min_rows = std::max(1, std::atoi(mr));
+    const char* f32 = std::getenv("STRATA_POLY_SME_FP32");
+    cfg.fp32 = (f32 && std::strcmp(f32, "1") == 0);
+    return cfg;
+}
+}  // namespace
+#endif
+
 // A MoE layer for a prompt batch: the experts on the GPU, by llama.cpp's MMQ.  A row is a token and one
 // of the experts it routes to.  The rows are sorted by expert, the experts of the VRAM cache first; the other
 // experts pass through the staging buffer, as many at a time as it holds.  A full batch starts the copy of
@@ -9932,7 +9973,16 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         ring_staging_ = false;
         ck(cudaEventRecord((cudaEvent_t) ev_slot_ready_[slot], cs(up_)), "expert staging");
     };
+#if defined(STRATA_GPU_METAL) && defined(STRATA_HAS_METAL_SME)
+    const SmePrefillEnv sme_env = read_sme_prefill_env();
+    const bool sme_eligible = sme_env.enabled && sme_env.share > 0.0f && n >= 64 &&
+                              sme_can_dequant((int) L.gu_type) &&
+                              sme_can_dequant((int) L.u_type) &&
+                              sme_can_dequant((int) L.d_type);
+    const bool spare = !sme_eligible && !ahead && opt_.cpu_share != 0 && !all_cached();   // the CPU may take some (below)
+#else
     const bool spare = !ahead && opt_.cpu_share != 0 && !all_cached();   // the CPU may take some (below)
+#endif
     // The layer's tables.  tok and place: a row's token, and its place among that token's experts.  bounds: each
     // expert's first row.  rel: the same for the experts of a staging round, counted from the round's first row.
     // w: the weight of each place.
@@ -10108,6 +10158,66 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         n_cpu = (int) std::lround(s * n_spare);
         for (int j = 0; j < n_cpu; ++j) on_cpu_[(size_t) spare_[(size_t) j]] = 1;
     }
+#if defined(STRATA_GPU_METAL) && defined(STRATA_HAS_METAL_SME)
+    bool sme_active = false;
+    int sme_cpu_rows = 0;
+    const float* sme_xn_host = nullptr;
+    if (sme_eligible) {
+        sme_xn_host = static_cast<const float*>(gpu::host_view(xn_));
+        if (sme_xn_host) {
+            on_sme_.assign((size_t) n_expert_, 0);
+            sme_cand_.clear();
+            sme_experts_.clear();
+            const int min_rows = sme_env.share >= 0.999f ? 1 : sme_env.min_rows;
+            const int target_rows = sme_env.share >= 0.999f ? rr : (int) (sme_env.share * (float) rr);
+            const uint8_t* kept = kept_.empty() ? nullptr : kept_.data() + (size_t) il * n_expert_;
+            const auto can_read_expert = [&](int e) -> bool {
+                if (L.slot[(size_t) e]) return gpu::host_view(L.slot[(size_t) e]) != nullptr;
+                if (pool_has(il, e) || mirror(il, e)) return true;
+                const bool ram_ok = (!pool_ && opt_.ram_experts_mib < 0 && !bounded_pinned_) || (kept && kept[e]);
+                return ram_ok && L.exp_gate != nullptr && L.exp_up != nullptr && L.exp_down != nullptr;
+            };
+            for (int e = 0; e < n_expert_; ++e) {
+                const int e_min = (!L.slot[(size_t) e] && sme_env.share < 0.999f) ? std::min(min_rows, 8) : min_rows;
+                if (count_[(size_t) e] < e_min || !can_read_expert(e)) continue;
+                if (sme_env.share < 0.999f && n_ahead > 0 &&
+                    std::find(L.ahead.begin(), L.ahead.begin() + n_ahead, e) != L.ahead.begin() + n_ahead)
+                    continue;
+                sme_cand_.push_back(e);
+            }
+            // Prioritize uncached cold experts first (saves GPU staging rounds on partial-VRAM models),
+            // then largest M_e first for maximum SME2 arithmetic intensity.
+            std::stable_sort(sme_cand_.begin(), sme_cand_.end(), [&](int32_t a, int32_t b) {
+                const bool ac = L.slot[(size_t) a] != nullptr;
+                const bool bc = L.slot[(size_t) b] != nullptr;
+                if (ac != bc) return !ac;
+                return count_[(size_t) a] > count_[(size_t) b];
+            });
+            for (const int32_t e : sme_cand_) {
+                if (sme_cpu_rows >= target_rows) break;
+                on_sme_[(size_t) e] = 1;
+                sme_experts_.push_back(e);
+                sme_cpu_rows += count_[(size_t) e];
+            }
+            if (!sme_experts_.empty()) {
+                sme_active = true;
+                sme_off_.assign((size_t) n_expert_, 0);
+                sme_cur_.assign((size_t) n_expert_, 0);
+                int off = 0;
+                for (const int32_t e : sme_experts_) {
+                    sme_off_[(size_t) e] = off;
+                    sme_cur_[(size_t) e] = off;
+                    off += count_[(size_t) e];
+                }
+                sme_tok_rows_.resize((size_t) off);
+                sme_tok_weights_.resize((size_t) off);
+            }
+        }
+    }
+    const auto gpu_count = [&](int32_t e) -> int {
+        return (sme_active && on_sme_[(size_t) e]) ? 0 : count_[(size_t) e];
+    };
+#endif
     // The cached experts that have rows, class after class and a class's in the order of the slots (chan_ has
     // every cached expert in that order); the experts already on their way; then the others that have rows.
     chan_.clear();
@@ -10119,16 +10229,28 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     group_.clear();
     for (int c = 0; c < kClasses; ++c)
         for (const int32_t e : chan_)
+#if defined(STRATA_GPU_METAL) && defined(STRATA_HAS_METAL_SME)
+            if (gpu_count(e) > 0 && tile_class(gpu_count(e)) == c) group_.push_back(e);
+#else
             if (count_[(size_t) e] > 0 && tile_class(count_[(size_t) e]) == c) group_.push_back(e);
+#endif
     const int n_cached = (int) group_.size();
     group_.insert(group_.end(), L.ahead.begin(), L.ahead.begin() + n_ahead);
     sent_.assign((size_t) n_expert_, 0);
     for (int j = 0; j < n_ahead; ++j) sent_[(size_t) L.ahead[(size_t) j]] = 1;
     for (int e = 0; e < n_expert_; ++e)
+#if defined(STRATA_GPU_METAL) && defined(STRATA_HAS_METAL_SME)
+        if (gpu_count(e) > 0 && !L.slot[(size_t) e] && !sent_[(size_t) e] && !on_cpu_[(size_t) e])
+#else
         if (count_[(size_t) e] > 0 && !L.slot[(size_t) e] && !sent_[(size_t) e] && !on_cpu_[(size_t) e])
+#endif
             group_.push_back(e);
     const int n_group = (int) group_.size();
+#if defined(STRATA_GPU_METAL) && defined(STRATA_HAS_METAL_SME)
+    auto rows_of = [&](int g) { return gpu_count(group_[(size_t) g]); };
+#else
     auto rows_of = [&](int g) { return count_[(size_t) group_[(size_t) g]]; };
+#endif
 
     const size_t gu2 = L.gu2(), step = L.gu_step;   // a slot's down is gu2 in; staged experts are step apart
     // a round is what the staging buffer holds at a time; round_ has the first group of each, and the end
@@ -10201,7 +10323,19 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             continue;
         }
         const size_t e = (size_t) id;
+#if defined(STRATA_GPU_METAL) && defined(STRATA_HAS_METAL_SME)
+        const float raw_w = w[i];
+#endif
         if (!L.h_s_down.empty()) w[i] *= L.h_s_down[e];   // NVFP4's down scale goes on the weight (ExpertScales)
+#if defined(STRATA_GPU_METAL) && defined(STRATA_HAS_METAL_SME)
+        if (sme_active && on_sme_[e]) {
+            const int pos = sme_cur_[e]++;
+            sme_tok_rows_[(size_t) pos] = i / n_used_;
+            sme_tok_weights_[(size_t) pos] = raw_w;
+            w[i] = 0.f;
+            continue;
+        }
+#endif
         if (on_cpu_[e]) {   // by token, as cpu_experts() takes them, and nothing of it in the card's sum
             const float gs = es.gate ? L.h_s_gate[e] : 1.f, us = es.up ? L.h_s_up[e] : 1.f;
             if (const uint8_t* p = pool_has(il, (int) e))
@@ -10220,6 +10354,55 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         place[row] = i;
         h_ex_[row] = (int32_t) e;
     }
+#if defined(STRATA_GPU_METAL) && defined(STRATA_HAS_METAL_SME)
+    if (sme_active) {
+        sme_jobs_.clear();
+        sme_jobs_.reserve(sme_experts_.size());
+        const size_t gu_row_b = L.gu_bytes / (size_t) n_ff_exp_;
+        const size_t u_row_b = L.u_bytes / (size_t) n_ff_exp_;
+        const size_t d_row_b = L.d_bytes / (size_t) n_embd_;
+        for (const int32_t e : sme_experts_) {
+            const size_t ue = (size_t) e;
+            const uint8_t *wg = nullptr, *wu = nullptr, *wd = nullptr;
+            if (L.slot[ue]) {
+                const uint8_t* base = static_cast<const uint8_t*>(gpu::host_view(L.slot[ue]));
+                wg = base;
+                wu = base + L.gu_bytes;
+                wd = base + L.gu2();
+            } else if (const uint8_t* p = pool_has(il, e)) {
+                wg = p;
+                wu = p + L.gu_bytes;
+                wd = p + L.gu2();
+            } else if (const uint8_t* m = mirror(il, e)) {
+                wg = m;
+                wu = m + L.gu_bytes;
+                wd = m + L.gu2();
+            } else {
+                wg = L.exp_gate + ue * L.gu_stride;
+                wu = L.exp_up + ue * L.u_stride;
+                wd = L.exp_down + ue * L.d_bytes;
+            }
+            SmeExpertJob job{};
+            job.expert_id = e;
+            job.w_gate = wg;
+            job.w_up = wu;
+            job.w_down = wd;
+            job.gu_type = (int) L.gu_type;
+            job.u_type = (int) L.u_type;
+            job.d_type = (int) L.d_type;
+            job.gu_row_bytes = gu_row_b;
+            job.u_row_bytes = u_row_b;
+            job.d_row_bytes = d_row_b;
+            job.tok_rows = sme_tok_rows_.data() + sme_off_[ue];
+            job.tok_weights = sme_tok_weights_.data() + sme_off_[ue];
+            job.m_rows = count_[ue];
+            job.gate_scale = L.h_s_gate.empty() ? 1.0f : L.h_s_gate[ue];
+            job.up_scale = L.h_s_up.empty() ? 1.0f : L.h_s_up[ue];
+            job.down_scale = L.h_s_down.empty() ? 1.0f : L.h_s_down[ue];
+            sme_jobs_.push_back(job);
+        }
+    }
+#endif
     for (int r = 0; n_tile == 1 && r < n_round; ++r)
         for (int g = round_[(size_t) r]; g <= round_[(size_t) r + 1]; ++g)
             rel[g - n_cached + r] = bounds[g] - bounds[round_[(size_t) r]];
@@ -10229,7 +10412,11 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         int32_t* b = cb + (size_t) c * cb_row;
         for (int j = 0; j < n_chan; ++j) {
             b[j] = at;
+#if defined(STRATA_GPU_METAL) && defined(STRATA_HAS_METAL_SME)
+            const int rows = gpu_count(chan_[(size_t) j]);
+#else
             const int rows = count_[(size_t) chan_[(size_t) j]];
+#endif
             if (rows > 0 && tile_class(rows) == c) at += rows;
         }
         b[n_chan] = at;
@@ -10239,13 +10426,18 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     const int n_ex = (es.gate || es.up) && rg > 0 ? rg : 0;
     // A read of several calls copies each layer's experts outside the cache ahead (up_), and a copy of the tables
     // would wait behind them: there a kernel reads them from pinned memory.  A call alone keeps the copy.
-    if (kernel_tables_ && opt_.stage_ahead > 0 && shared_ahead_) {
-        copy2(h_tab_, tab_, (int) n_tab, h_ex_, d_ex_, n_ex, st_);
-    } else {
-        ck(cudaMemcpyAsync(tab_, h_tab_, n_tab * sizeof(int32_t), cudaMemcpyHostToDevice, cs(st_)), "expert rows");
-        if (n_ex > 0)
-            ck(cudaMemcpyAsync(d_ex_, h_ex_, (size_t) n_ex * sizeof(int32_t), cudaMemcpyHostToDevice, cs(st_)),
-               "expert rows");
+#if defined(STRATA_GPU_METAL) && defined(STRATA_HAS_METAL_SME)
+    if (rg > 0 || !sme_active)
+#endif
+    {
+        if (kernel_tables_ && opt_.stage_ahead > 0 && shared_ahead_) {
+            copy2(h_tab_, tab_, (int) n_tab, h_ex_, d_ex_, n_ex, st_);
+        } else {
+            ck(cudaMemcpyAsync(tab_, h_tab_, n_tab * sizeof(int32_t), cudaMemcpyHostToDevice, cs(st_)), "expert rows");
+            if (n_ex > 0)
+                ck(cudaMemcpyAsync(d_ex_, h_ex_, (size_t) n_ex * sizeof(int32_t), cudaMemcpyHostToDevice, cs(st_)),
+                   "expert rows");
+        }
     }
 
     const int rc = bounds[n_cached];   // the rows of the cached experts
@@ -10315,7 +10507,14 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     int holds = -1;   // the round in the buffer when this call is done
     // The card's part.  With the CPU's beside it, the rows of its experts' places are left at nothing.
     const auto card = [&] {
-        if (n_cpu > 0) ck(cudaMemsetAsync(dx_, 0, (size_t) rr * n_embd_ * sizeof(float), cs(st_)), "expert rows");
+#if defined(STRATA_GPU_METAL) && defined(STRATA_HAS_METAL_SME)
+        // When sme_active && rg > 0, moe_sum() multiplies w[i]==0.0f by dx_[i], so zero dx_ to stay NaN-safe;
+        // when rg == 0, moe_sum() is skipped and dx_ is never read.
+        if (n_cpu > 0 || (sme_active && rg > 0))
+#else
+        if (n_cpu > 0)
+#endif
+            ck(cudaMemsetAsync(dx_, 0, (size_t) rr * n_embd_ * sizeof(float), cs(st_)), "expert rows");
         if (rg > 0) Mmq::quantize(xn_, tok_of ? nullptr : d_tok, mq_, gt, n_embd_, n_embd_, q_rows, st_);
         if (rg > 0 && L.mixed()) Mmq::quantize(xn_, tok_of ? nullptr : d_tok, mqu_, ut, n_embd_, n_embd_, q_rows, st_);
 
@@ -10330,7 +10529,11 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             for (int c = 0; c < kClasses; ++c) { first_c[c] = j + n_chan; last_c[c] = -1; }
             while (j + m < n_chan && slot_of(j + m) == slot_of(j + m - 1) + L.slot_bytes) ++m;
             for (int i = j; i < j + m; ++i) {
+#if defined(STRATA_GPU_METAL) && defined(STRATA_HAS_METAL_SME)
+                const int rows = gpu_count(chan_[(size_t) i]);
+#else
                 const int rows = count_[(size_t) chan_[(size_t) i]];
+#endif
                 if (rows > 0) {
                     const int c = tile_class(rows);
                     most[c] = std::max(most[c], rows);
@@ -10538,6 +10741,53 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         }
         ck(cudaEventRecord((cudaEvent_t) ev_free_, cs(st_)), "expert staging");
     };
+#if defined(STRATA_GPU_METAL) && defined(STRATA_HAS_METAL_SME)
+    if (sme_active) {
+        card();
+        if (ring) {   // whatever the call copied is in before anything else reads or writes the buffer
+            const bool all_ahead = n_ahead > 0 && n_round == n_early;
+            // (with the next layer's rounds on their way into a half of this one's, the halves are not this layer's)
+            if (all_ahead && (ring_next_il_ < 0 || n_round + ring_next_rounds_ <= 2)) {
+                ring_il_ = il;
+                ring_ahead_.assign(L.ahead.begin(), L.ahead.begin() + n_ahead);
+                ring_held_base_ = ring_base;
+            } else {
+                ring_il_ = -1;
+            }
+            ring_seq_ = ring_base + (unsigned) n_round;
+            for (int h = 0; h < 2; ++h) {   // (not the next layer's halves: its call waits for them, STRATA_POLY_STAGE_NEXT)
+                bool next = false;
+                for (int k = 0; k < (ring_next_il_ >= 0 ? ring_next_rounds_ : 0); ++k)
+                    next = next || (unsigned) h == ((ring_next_base_ + (unsigned) k) & 1u);
+                if (!next) ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_slot_ready_[h], 0), "expert staging");
+            }
+        }
+        if (rg > 0) moe_sum(dx_, d_w, fo_, n_embd_, n_used_, n, st_);
+        // Commit GPU MoE command buffer immediately without blocking CPU so Apple Silicon GPU runs GPU experts
+        // concurrently with CPU SME2.
+        ck(gpu::metal::submit(cs(st_)), "sme gpu submit");
+
+        if (!h_cpu_) h_cpu_ = (float*) hmalloc((size_t) rows_ * (size_t) n_embd_ * sizeof(float), "pinned memory");
+        float* h_cpu_host = static_cast<float*>(gpu::host_view(h_cpu_));
+        if (!h_cpu_host) h_cpu_host = h_cpu_;
+        std::memset(h_cpu_host, 0, (size_t) n * (size_t) n_embd_ * sizeof(float));
+        if (!sme_runner_) sme_runner_ = std::make_unique<SmePrefillRunner>();
+        const Clock::time_point sme_t0 = Clock::now();
+        sme_runner_->run_experts(sme_jobs_.data(), (int) sme_jobs_.size(), sme_xn_host, n, n_embd_, n_ff_exp_,
+                                 limit, gelu_, situ_beta_, situ_lb_, h_cpu_host, sme_env.fp32);
+        stats_.cpu_ms += ms_since(sme_t0);
+        stats_.gpu_experts += rg;
+        stats_.cpu_experts += sme_cpu_rows;
+
+        std::atomic_thread_fence(std::memory_order_release);
+        moe_add(n);
+        if (ahead && holds >= 0) {
+            staged_.assign(group_.begin() + round_[(size_t) holds], group_.begin() + round_[(size_t) holds + 1]);
+            staged_il_ = il;
+        }
+        return;
+    }
+#endif
     if (n_cpu == 0) {
         card();
         if (ring) {   // whatever the call copied is in before anything else reads or writes the buffer

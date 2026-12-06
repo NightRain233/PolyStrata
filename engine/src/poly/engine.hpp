@@ -16,6 +16,9 @@
 
 #include "cpu_experts.hpp"
 #include "host_res_alloc.hpp"
+#if defined(STRATA_GPU_METAL) && defined(STRATA_HAS_METAL_SME)
+#include "cpu_experts_sme.hpp"
+#endif
 #include "strata/poly/kernels.hpp"
 #include "strata/poly/vram_budget.hpp"
 
@@ -1167,6 +1170,13 @@ protected:
     size_t metal_warm_bytes_ = 0;
     unsigned metal_growth_samples_ = 0;
     bool metal_host_warning_ = false;
+#if defined(STRATA_GPU_METAL) && defined(STRATA_HAS_METAL_SME)
+    std::unique_ptr<SmePrefillRunner> sme_runner_;
+    std::vector<uint8_t> on_sme_;
+    std::vector<int32_t> sme_cand_, sme_experts_, sme_off_, sme_cur_, sme_tok_rows_;
+    std::vector<float> sme_tok_weights_;
+    std::vector<SmeExpertJob> sme_jobs_;
+#endif
 #endif
 
     Options opt_;
