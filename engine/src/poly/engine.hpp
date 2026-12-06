@@ -1014,7 +1014,13 @@ protected:
     virtual void clear_arch_graphs() {}
 #if defined(STRATA_GPU_METAL)
     static uint64_t metal_system_ram_bytes();
+    static std::optional<uint64_t> metal_small_ram_avail_from_vm(
+        std::optional<uint64_t> file_backed_avail,
+        uint64_t total_ram,
+        uint64_t wired_bytes,
+        uint64_t reclaimable_bytes);
     virtual std::optional<uint64_t> metal_host_available() const;
+    virtual std::optional<uint64_t> metal_small_ram_host_avail() const;
     virtual uint64_t metal_host_total_bytes() const;
     virtual size_t metal_current_allocated_bytes() const;
     size_t metal_host_reserve() const;
@@ -1435,6 +1441,9 @@ protected:
     int metal_bell_active_slots_ = 0;             ///< active doorbell slots in current submitted pass
     uint64_t metal_bell_base_ = 0;                ///< MTLSharedEvent base value of current pass
     bool metal_bell_ready_ = false;               ///< bells() + STRATA_POLY_BELL!=0 + all MoE layers supported
+    std::map<void*, std::pair<int, int>> metal_bell_chunk_slots_; ///< chunk GraphExec -> [slot_begin, slot_end)
+    bool metal_bell_cache_ok() const;
+    int metal_bell_chunk_size() const;
     bool metal_bell_ring_layer(Layer& L, int il, int n, int slot_idx, bool defer_cur = false);
     void metal_bell_serve_range(int start_slot, int end_slot);
 #endif

@@ -75,6 +75,7 @@
 #include <psapi.h>
 #endif
 #if defined(__APPLE__)
+#include <mach/mach.h>
 #include <sys/mman.h>
 #include <sys/sysctl.h>
 #endif
@@ -1783,6 +1784,7 @@ constexpr size_t kMetalHostReserve = size_t(4) << 30;
 constexpr uint64_t kMetalSmallRamBytes = uint64_t(24) << 30;
 constexpr uint64_t kMetal16GbRamBytes = uint64_t(16) << 30;
 constexpr size_t kMetal16GbHostReserve = size_t(1536) << 20;
+constexpr size_t kMetalSmallInitCushion = size_t(128) << 20;
 constexpr size_t kMetalGrowthMargin = size_t(512) << 20;
 constexpr size_t kMetalRefillCushion = size_t(256) << 20;
 }
@@ -1799,8 +1801,42 @@ uint64_t Engine::metal_system_ram_bytes() {
     return ram;
 }
 
+std::optional<uint64_t> Engine::metal_small_ram_avail_from_vm(
+    std::optional<uint64_t> file_backed_avail,
+    uint64_t total_ram,
+    uint64_t wired_bytes,
+    uint64_t reclaimable_bytes) {
+    if (!file_backed_avail || total_ram == 0) return file_backed_avail;
+    // Hard OOM / external-GPU-pressure guard: if wired pages exceed 55% of RAM, stay strictly on conservative
+    // free + file-backed availability so balanced Metal backs off before hitting IOGPU OOM.
+    const uint64_t wired_limit = (total_ram / 100) * 55 + ((total_ram % 100) * 55) / 100;
+    if (wired_bytes > wired_limit) return file_backed_avail;
+    const uint64_t non_wired = total_ram > wired_bytes ? total_ram - wired_bytes : 0;
+    const uint64_t reclaim = std::min(reclaimable_bytes, non_wired);
+    return std::min(non_wired, std::max(*file_backed_avail, reclaim));
+}
+
 std::optional<uint64_t> Engine::metal_host_available() const {
     return strata::core::available_host_bytes();
+}
+
+std::optional<uint64_t> Engine::metal_small_ram_host_avail() const {
+    const auto file_backed = metal_host_available();
+    const uint64_t total_ram = metal_host_total_bytes();
+    if (!file_backed || total_ram == 0 || strata::core::memory_limit_bytes() > 0) return file_backed;
+#if defined(__APPLE__)
+    vm_statistics64_data_t vs{};
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vs, &count) != KERN_SUCCESS)
+        return file_backed;
+    const uint64_t pg = (uint64_t) vm_page_size;
+    const uint64_t wired = (uint64_t) vs.wire_count * pg;
+    const uint64_t reclaimable =
+        ((uint64_t) vs.free_count + vs.purgeable_count + vs.inactive_count + vs.speculative_count) * pg;
+    return metal_small_ram_avail_from_vm(file_backed, total_ram, wired, reclaimable);
+#else
+    return file_backed;
+#endif
 }
 
 uint64_t Engine::metal_host_total_bytes() const {
@@ -1836,7 +1872,7 @@ size_t Engine::metal_host_headroom() {
     const size_t host_reserve = metal_host_reserve();
     const size_t small_cap = metal_small_ram_cap();
     size_t room = SIZE_MAX;
-    const auto memory = metal_host_available();
+    const auto memory = small_cap != SIZE_MAX ? metal_small_ram_host_avail() : metal_host_available();
     if (memory) {
         room = *memory > host_reserve ? size_t(*memory - host_reserve) : 0;
     } else if (!metal_host_warning_) {
@@ -1882,6 +1918,7 @@ void Engine::metal_invalidate_graphs() {
     step_passes_.clear();
     step_used_.clear();   // (destroyed with graphs_ above)
     rec_made_.clear();
+    metal_bell_chunk_slots_.clear();
     tail_ = tail_picks_ = nullptr;
     for (Seq& q : seqs_) {
         q.heads.clear(); q.passes.clear(); q.tail = q.tail_picks = nullptr;
@@ -1921,7 +1958,7 @@ bool Engine::metal_mind_memory() {
     const size_t held = metal_cache_bytes_;
     const size_t available = free_b > SIZE_MAX - held ? SIZE_MAX : free_b + held;
     size_t target = available > reserve ? available - reserve : 0;
-    const auto host = metal_host_available();
+    const auto host = small_cap != SIZE_MAX ? metal_small_ram_host_avail() : metal_host_available();
     if (host) {
         const size_t host_total = *host > SIZE_MAX - held ? SIZE_MAX : size_t(*host) + held;
         target = std::min(target, host_total > host_reserve ? host_total - host_reserve : 0);
@@ -3018,8 +3055,10 @@ void Engine::fill_expert_cache() {
             if (mmq_ && !stage_) metal_stage_need += stage_bytes_ + 256 + kTail + 2 * chunk_bytes_;
             if (!swap_ && opt_.expert_swaps != 0)   // -1 is decided after the cache is filled: as many as it can be
                 metal_stage_need += (size_t) (opt_.expert_swaps < 0 ? default_swaps() : opt_.expert_swaps) * slot_max_;
+            const size_t init_cushion =
+                metal_small_ram_cap() != SIZE_MAX ? kMetalSmallInitCushion : (size_t(512) << 20);
             if (metal_cache_limit_ == SIZE_MAX && !recorded_)
-                metal_stage_need += size_t(scratch_at_) * sizeof(float) + state_n_ * sizeof(float) + (size_t(512) << 20);
+                metal_stage_need += size_t(scratch_at_) * sizeof(float) + state_n_ * sizeof(float) + init_cushion;
             else if (arena > (size_t(512) << 20))
                 metal_stage_need += kMetalRefillCushion;
             arena = arena > metal_stage_need ? arena - metal_stage_need : 0;
@@ -7537,9 +7576,33 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
     return true;
 }
 
+#if defined(STRATA_GPU_METAL)
+bool Engine::metal_bell_cache_ok() const {
+    if (const char* v = std::getenv("STRATA_METAL_BELL_FORCE"); v && std::strcmp(v, "1") == 0) {
+        return n_moe_ > 0 && n_expert_ > 0;
+    }
+    if (n_moe_ <= 0 || n_expert_ <= 0 || cached_ <= 0) return false;
+    const int64_t total = (int64_t) n_moe_ * (int64_t) n_expert_;
+    return (int64_t) cached_ * 10 >= total;
+}
+
+int Engine::metal_bell_chunk_size() const {
+    constexpr int kDefaultMetalBellChunk = 8;
+    const char* v = std::getenv("STRATA_METAL_BELL_CHUNK");
+    if (!v || !*v) return kDefaultMetalBellChunk;
+    char* end = nullptr;
+    const long long parsed = std::strtoll(v, &end, 10);
+    if (end == v || *end != '\0' || parsed < 0) return kDefaultMetalBellChunk;
+    if (parsed == 0) return 0;
+    return (int) std::clamp<long long>(parsed, 1, 64);
+}
+#endif
+
 bool Engine::bell_on(int n) const {
 #if defined(STRATA_GPU_METAL)
+    if (const char* v = std::getenv("STRATA_METAL_BELL"); v && std::strcmp(v, "0") == 0) return false;
     return opt_.metal_optimize && gpu::metal::prof_level() < 2 && metal_bell_ready_ &&
+           metal_bell_cache_ok() &&
            (opt_.defer_rank < 0 || metal_bell_defer_ok()) &&
            d_metal_bell_ != nullptr && d_slots_ != nullptr &&
            !all_cached() && !rows_of_ && !in_step_ && !split_ && !block_pass_ && !opt_.dump &&
@@ -7678,6 +7741,7 @@ void Engine::metal_bell_serve_range(int start_slot, int end_slot) {
             } else {
                 b.has_def_cpu = 0;
             }
+            std::atomic_thread_fence(std::memory_order_release);
         }
         if (end_slot >= metal_bell_active_slots_) metal_bell_active_slots_ = 0;
     } catch (...) {
@@ -9682,6 +9746,9 @@ size_t Engine::drop_recordings() {
     for (void* g : gone) {
         ck(cudaGraphExecDestroy((cudaGraphExec_t) g), "a recording");
         rec_made_.erase(g);
+#if defined(STRATA_GPU_METAL)
+        metal_bell_chunk_slots_.erase(g);
+#endif
     }
     rec_dropped_ += gone.size();
     std::fprintf(stderr, "strata-poly: recordings: dropped %zu made before this call, %zu held; %zu dropped, %zu runs "
@@ -10096,6 +10163,10 @@ void Engine::run(const int32_t* tokens, int n) {
     if (block_pass_ && !whole) replay = false;
     if (whole) {
         std::vector<int> key{block_pass_ ? -n : n, bell_ ? (bell_defer_ ? 2 : 1) : 0};
+#if defined(STRATA_GPU_METAL)
+        const int bell_chunk = bell_ ? metal_bell_chunk_size() : 0;
+        if (bell_) key.push_back(bell_chunk);
+#endif
         for (int il = lo_; il < hi_; ++il) key.push_back(head_key(il, n));
         // Two recordings where the family asks for it: the card starts on the first few layers while this thread
         // still hands it the rest (a launch takes this thread about 0.1 us a kernel).
@@ -10114,8 +10185,16 @@ void Engine::run(const int32_t* tokens, int n) {
         int bell_slot = 0;
 #endif
         // (from the layer il is at when it is made: run again unrecorded, a part starts where it started)
-        const auto layers = [&](int count) {
-            return [&, count, from = il, from_prev_il = prev_il, from_prev_pass = prev_pass
+        const auto layers = [&](int count
+#if defined(STRATA_GPU_METAL)
+                                , int max_moe = 0
+#endif
+        ) {
+            return [&, count,
+#if defined(STRATA_GPU_METAL)
+                    max_moe,
+#endif
+                    from = il, from_prev_il = prev_il, from_prev_pass = prev_pass
 #if defined(STRATA_GPU_METAL)
                     , from_slot = bell_slot
 #endif
@@ -10133,10 +10212,17 @@ void Engine::run(const int32_t* tokens, int n) {
                 } whole_rec{whole_rec_, whole_pdl_scope()};
                 whole_rec_ = true;
                 whole_pdl_scope() = whole_pdl();
-                for (int done = 0; il < hi_ && done < count; il = next_layer(il), ++done) {
+                for (int done = 0
+#if defined(STRATA_GPU_METAL)
+                     , moe_done = 0
+#endif
+                     ; il < hi_ && done < count; ++done) {
                     Layer& L = layers_[(size_t) il];
                     layer_head(L, il, n);
-                    if (!L.moe) continue;
+                    if (!L.moe) {
+                        il = next_layer(il);
+                        continue;
+                    }
 #if defined(STRATA_GPU_METAL)
                     if (bell_) {
                         const int cur_slot = direct_ ? 0 : bell_slot++;
@@ -10165,6 +10251,11 @@ void Engine::run(const int32_t* tokens, int n) {
                         bell_serve();   // unrecorded (run_direct())
                     }
                     layer_tail(L, il, n);
+                    il = next_layer(il);
+#if defined(STRATA_GPU_METAL)
+                    ++moe_done;
+                    if (max_moe > 0 && moe_done >= max_moe && bell_slot < n_bell_layers) break;
+#endif
                 }
             };
         };
@@ -10174,18 +10265,32 @@ void Engine::run(const int32_t* tokens, int n) {
 #if defined(STRATA_GPU_METAL)
         // Metal encodes a replay into the stream's command buffer, and the card starts on it when it is committed: in
         // recordings of `first` layer runs each, committed one after the other, the card runs one while this thread
-        // encodes the next.  Two recordings left the card idle while the second, 44 of Inkling 2's 48 runs, was
-        // encoded, and a token took 1.4 times as long as without recordings.
-        if (first > 0) {
+        // encodes the next.  With the MTLSharedEvent doorbell enabled, also split long MoE passes into bounded chunks
+        // (default 8 MoE layers per command buffer) and serve each chunk before submitting the next so no single
+        // Metal command buffer can stall past the macOS IOGPU watchdog.
+        const bool chunk_pass = first > 0 || (bell_ && bell_chunk > 0 && n_bell_layers > bell_chunk);
+        if (chunk_pass) {
+            const int chunk_layers = first > 0 ? first : INT_MAX;
+            const int chunk_moe = bell_ ? bell_chunk : 0;
             const auto part = [&](int c) {
                 std::vector<int> k = key;
                 k.push_back(INT_MIN + c);
                 return k;
             };
-            if (!passes_.count(part(0))) {
+            if (!passes_.count(part(0)) || !passes_[part(0)]) {
                 std::vector<void*> made;
-                for (int c = 0; il < hi_; ++c) made.push_back(record(layers(first)));
-                for (size_t c = 0; c < made.size(); ++c) passes_[part((int) c)] = made[c];
+                std::vector<std::pair<int, int>> made_slots;
+                for (int c = 0; il < hi_; ++c) {
+                    const int slot_begin = bell_slot;
+                    made.push_back(record(layers(chunk_layers, chunk_moe)));
+                    made_slots.emplace_back(slot_begin, bell_slot);
+                }
+                if (bell_ && bell_slot != n_bell_layers)
+                    throw std::logic_error("metal doorbell: chunked recording slot count mismatch");
+                for (size_t c = 0; c < made.size(); ++c) {
+                    passes_[part((int) c)] = made[c];
+                    if (bell_) metal_bell_chunk_slots_[made[c]] = made_slots[c];
+                }
             }
             if (bell_) {
                 metal_bell_base_ = gpu::metal::bell_begin_pass(static_cast<gpu::Stream>(st_), (uint64_t) n_bell_layers);
@@ -10193,13 +10298,19 @@ void Engine::run(const int32_t* tokens, int n) {
             }
             for (int c = 0;; ++c) {
                 const auto it = passes_.find(part(c));
-                if (it == passes_.end()) break;
+                if (it == passes_.end() || !it->second) break;
                 on_graph_launch();
                 ck(cudaGraphLaunch((cudaGraphExec_t) it->second, cs(st_)), "layer graph");
                 ck(gpu::metal::submit(static_cast<gpu::Stream>(st_)), "layer graph");
+                if (bell_) {
+                    const auto sit = metal_bell_chunk_slots_.find(it->second);
+                    if (sit == metal_bell_chunk_slots_.end())
+                        throw std::logic_error("metal doorbell: missing chunk slot range");
+                    metal_bell_serve_range(sit->second.first, sit->second.second);
+                }
             }
-            if (bell_) bell_serve();
-            else runs_done();
+            if (!bell_) runs_done();
+            else if (metal_bell_active_slots_ > 0) metal_bell_active_slots_ = 0;
             return;
         }
 #endif
