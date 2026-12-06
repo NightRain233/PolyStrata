@@ -8530,39 +8530,50 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
     void* const grp = (n > 1 && rr <= 64 && d_grp_) ? d_grp_ : nullptr;
 #endif
     if (grp) kernels::native_mmvq_ids_group(d_ids_, rr, grp, st_);
-    // a mixed layer's gate and up are each a matrix of n_ff rows of its own type, up's into the second half
-    const kernels::MmvqIds gate_up{table, d_ids_, 0, xq_, xq_row, n_used_, g_, 2 * ff, lane_slots_, grp, grp != nullptr};
-    kernels::native_mmvq_ids((int) L.gu_type, gate_up, rr, n_embd_, L.mixed() ? n_ff_exp_ : 2 * n_ff_exp_, st_);
-    if (L.mixed()) {
-        const kernels::MmvqIds up{table, d_ids_, L.gu_bytes, xq_, xq_row, n_used_, g_ + ff, 2 * ff, lane_slots_, grp,
-                                  grp != nullptr};
-        kernels::native_mmvq_ids((int) L.u_type, up, rr, n_embd_, n_ff_exp_, st_);
-    }
-    const ExpertScales es = expert_scales(L, d_ids_);
-#if !defined(STRATA_GPU_METAL)
-    const bool fused_swiglu_q8 = swiglu_q8_ && !(situ_beta_ > 0) && !gelu_ && (n_ff_exp_ % 32 == 0);
-#endif
-    // SiTU's rows come out quantized too (situ_rows()), the bytes native_quantize_q8_1() gives them
     bool fused_q8 = false;
-    if (situ_beta_ > 0) {
-        situ_rows(g_, h_, n_ff_exp_, rr, situ_beta_, situ_lb_, st_, q8_, &es);
-        fused_q8 = true;
-    } else if (gelu_) {
-        geglu_rows(g_, h_, n_ff_exp_, rr, st_, &es);
-    } else {
 #if defined(STRATA_GPU_METAL)
-        if ((!std::isfinite(clamp_exp_[(size_t) il]) || clamp_exp_[(size_t) il] <= 0.f) &&
-            L.h_s_gate.empty() && L.h_s_up.empty() && (n_ff_exp_ % 32 == 0)) {
-            swiglu_rows_quantize_q8_1(g_, q8_, n_ff_exp_, rr, st_);
-            fused_q8 = true;
-        } else
-#else
-        if (fused_swiglu_q8) {
-            swiglu_clamp_q8_rows(g_, q8_, n_ff_exp_, rr, clamp_exp_[(size_t) il], st_, &es);
-            fused_q8 = true;
-        } else
+    if (opt_.metal_optimize && !L.mixed() && !(situ_beta_ > 0) && !gelu_ &&
+        (!std::isfinite(clamp_exp_[(size_t) il]) || clamp_exp_[(size_t) il] <= 0.f) &&
+        L.h_s_gate.empty() && L.h_s_up.empty() && (n_ff_exp_ % 32 == 0)) {
+        const MmvqIdsGuSwiglu gu{table, d_ids_, 0, L.gu_bytes, xq_, xq_row, n_used_,
+                                 q8_, grp, grp != nullptr};
+        fused_q8 = native_mmvq_ids_gu_swiglu_q8((int) L.gu_type, gu, rr, n_embd_, n_ff_exp_, st_);
+    }
 #endif
-        swiglu_clamp_rows(g_, h_, n_ff_exp_, rr, clamp_exp_[(size_t) il], st_, &es);
+    if (!fused_q8) {
+        // a mixed layer's gate and up are each a matrix of n_ff rows of its own type, up's into the second half
+        const kernels::MmvqIds gate_up{table, d_ids_, 0, xq_, xq_row, n_used_, g_, 2 * ff, lane_slots_, grp, grp != nullptr};
+        kernels::native_mmvq_ids((int) L.gu_type, gate_up, rr, n_embd_, L.mixed() ? n_ff_exp_ : 2 * n_ff_exp_, st_);
+        if (L.mixed()) {
+            const kernels::MmvqIds up{table, d_ids_, L.gu_bytes, xq_, xq_row, n_used_, g_ + ff, 2 * ff, lane_slots_, grp,
+                                      grp != nullptr};
+            kernels::native_mmvq_ids((int) L.u_type, up, rr, n_embd_, n_ff_exp_, st_);
+        }
+        const ExpertScales es = expert_scales(L, d_ids_);
+#if !defined(STRATA_GPU_METAL)
+        const bool fused_swiglu_q8 = swiglu_q8_ && !(situ_beta_ > 0) && !gelu_ && (n_ff_exp_ % 32 == 0);
+#endif
+        // SiTU's rows come out quantized too (situ_rows()), the bytes native_quantize_q8_1() gives them
+        if (situ_beta_ > 0) {
+            situ_rows(g_, h_, n_ff_exp_, rr, situ_beta_, situ_lb_, st_, q8_, &es);
+            fused_q8 = true;
+        } else if (gelu_) {
+            geglu_rows(g_, h_, n_ff_exp_, rr, st_, &es);
+        } else {
+#if defined(STRATA_GPU_METAL)
+            if ((!std::isfinite(clamp_exp_[(size_t) il]) || clamp_exp_[(size_t) il] <= 0.f) &&
+                L.h_s_gate.empty() && L.h_s_up.empty() && (n_ff_exp_ % 32 == 0)) {
+                swiglu_rows_quantize_q8_1(g_, q8_, n_ff_exp_, rr, st_);
+                fused_q8 = true;
+            } else
+#else
+            if (fused_swiglu_q8) {
+                swiglu_clamp_q8_rows(g_, q8_, n_ff_exp_, rr, clamp_exp_[(size_t) il], st_, &es);
+                fused_q8 = true;
+            } else
+#endif
+            swiglu_clamp_rows(g_, h_, n_ff_exp_, rr, clamp_exp_[(size_t) il], st_, &es);
+        }
     }
     // the down product's scales on the weights; a family that sums the experts later multiplies them there
     moe_left_scale_ = moe_sum_later(n) && !L.h_s_down.empty() ? fp(L.s_down) : nullptr;

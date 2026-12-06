@@ -684,4 +684,22 @@ void dsv4_attend(const float* q, const uint16_t* raw, int ring, int window, cons
 /// y[g][t] = x[t][g] for `rows` tokens of `groups` groups of n values; with back, y[t][g] = x[g][t].
 void permute_groups(const float* x, float* y, int n, int groups, int rows, bool back, void* stream);
 
+#if defined(STRATA_GPU_METAL)
+struct MmvqIdsGuSwiglu {
+    const void* const* table;
+    const int32_t* ids;
+    std::size_t gate_offset;
+    std::size_t up_offset;
+    const void* x;
+    std::size_t x_stride;
+    int x_every;
+    void* q8_out;
+    void* group_buf = nullptr; ///< optional kMmvqIdsGroupBytes scratch for GPU expert dedup (count <= 64)
+    bool group_ready = false;  ///< true if native_mmvq_ids_group() already filled group_buf for this ids array
+};
+bool native_mmvq_ids_gu_swiglu_q8_supported(int ggml_type);
+bool native_mmvq_ids_gu_swiglu_q8(int ggml_type, const MmvqIdsGuSwiglu& ids, int count, int n_in, int n_ff,
+                                  void* stream);
+#endif
+
 }  // namespace strata::poly

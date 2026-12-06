@@ -137,15 +137,39 @@ void q4_gdn_decode_fused(const float* qkv_gate, const float* beta_alpha, const f
                          float eps, void* stream, float* snap_past = nullptr, float* snap_state = nullptr,
                          size_t stride = 0, unsigned snaps = 0);
 
+/// Fused GR down(+inject) GEMV + split + SiLU(/hc) + optional Q8_1 quantization of lo (rows in 1..8).
+/// CUDA/HIP supports Q8_0 (8), Q6_K (14, hc_dim % 256 == 0), and BF16 (30, hc_dim % 8 == 0).
+/// Metal supports Q8_0 (8), Q4_K (12, hc_dim % 256 == 0), and Q6_K (14, hc_dim % 256 == 0), lock- and fence-free.
+/// On CUDA/HIP, when lo_xq != nullptr, q8_cnt must point to >= (hc_lr / 32) zero-initialized uint32 counters.
+/// On Metal, q8_cnt is unused (lo_xq is quantized via a follow-up fence-free launch when non-null).
+/// Returns false (nothing launched) if the weight type or geometry is outside the fused fast path.
+bool q4_gr_down_silu_quant(int w_type, const void* w, const void* xn_xq, const float* xn_f32,
+                           float* lo, void* lo_xq, float* inject, unsigned* q8_cnt,
+                           int hc_dim, int hc_lr, int hc, bool has_inject, int rows, void* stream);
+
+/// Fused GR up GEMV + sigmoid gate + stream mean + optional Q8_1 quantization of mixed (rows in 1..8).
+/// Eliminates the [rows, hc * n_embd] gr_gate_ DRAM round-trip and separate gate_mean launch.
+/// CUDA/HIP supports Q6_K (14, hc_lr % 256 == 0), Q8_0 (8, hc_lr % 32 == 0), and BF16 (30, hc_lr % 8 == 0);
+/// when mixed_xq != nullptr on CUDA/HIP, q8_cnt must point to >= (n_embd / 32) zero-initialized uint32 counters.
+/// Metal supports hc == 4, hc_lr == 256, n_embd % 32 == 0, w_type in {Q6_K (14), Q8_0 (8), Q4_K (12)},
+/// preferring direct FP32 lo_f32 when non-null (eliminating lo Q8_1 quantization) and falling back to lo_xq;
+/// q8_cnt is unused on Metal.
+/// Returns false (nothing launched) if the weight type or geometry is outside the fused fast path.
+bool q4_gr_up_gate_mean_quant(int w_type, const void* w_up, const void* lo_xq, const float* lo_f32,
+                              const float* xn, float* mixed, void* mixed_xq, unsigned* q8_cnt,
+                              int n_embd, int hc, int hc_lr, int rows, void* stream);
+
+/// Fused attention output gate (att * sigmoid(qg + head_dim)) + Q8_1 quantization directly into q8 for B.wo.
+/// Bitwise identical to mul_sigmoid(att, qg + head_dim, head_dim, rows * n_head, 2 * head_dim, false) followed by
+/// native_quantize_q8_1(att, q8, n_head * head_dim, rows).
+void q4_mul_sigmoid_q8_1(const float* att, const float* qg, void* q8, int head_dim, int n_head, int rows, void* stream);
+
 #if defined(STRATA_GPU_METAL)
 /// Fused shared-expert scalar gate + in-place scale: for each row t in [0, rows), computes
 /// s = sigmoid(dot(w_gate, xn[t])) and scales fo[t, :] *= s in one launch.
 void q4_shexp_gate_mul(const float* w_gate, const float* xn, float* fo, int n_embd, int rows, void* stream);
 
-/// Fused GR up-projection + sigmoid gate + hc-stream mean + optional Q8_1 quantization on Metal:
-/// replaces lin(w_up, gr_lo, gr_gate, rows, q_up) + q4_gr_gate_mean_quant(gr_xn, gr_gate, out, out_xq, ...).
-/// Supported for hc == 4, hc_lr == 256, rows in 1..8, n_embd % 32 == 0, w_type in {Q6_K (14), Q8_0 (8), Q4_K (12)}.
-/// Returns true if launched, false to fall back to separate lin + q4_gr_gate_mean_quant.
+/// Legacy Metal overload taking quantized Q8_1 lo directly (forwards to the unified overload above).
 bool q4_gr_up_gate_mean_quant(const void* w_up, int w_type, const void* lo_q8, const float* gr_xn,
                               float* out, void* out_xq, int n_embd, int hc, int hc_lr, int rows, void* stream);
 #else
@@ -154,24 +178,6 @@ bool q4_gr_up_gate_mean_quant(const void* w_up, int w_type, const void* lo_q8, c
 /// Fused SwiGLU clamp + Q8_1 quantization directly into q8 (separate gate [rows, n] and up [rows, n]; n % 32 == 0).
 /// Bitwise identical to swiglu_clamp(gate, up, h, rows * n, limit) followed by native_quantize_q8_1(h, q8, rows * n, 1).
 void q4_swiglu_clamp_q8_1(const float* gate, const float* up, void* q8, int n, int rows, float limit, void* stream);
-
-/// Fused GR down(+inject) GEMV + split + SiLU(/hc) + optional Q8_1 quantization of lo (rows in 1..8).
-/// Supports Q8_0 (type=8), Q6_K (type=14, hc_dim % 256 == 0), and BF16 (type=30, hc_dim % 8 == 0).
-/// Returns false (nothing launched) if the weight type or geometry is outside the fused fast path.
-/// When lo_xq != nullptr, q8_cnt must point to >= (hc_lr / 32) zero-initialized uint32 counters (self-resetting).
-bool q4_gr_down_silu_quant(int w_type, const void* w, const void* xn_xq, const float* xn_f32,
-                           float* lo, void* lo_xq, float* inject, unsigned* q8_cnt,
-                           int hc_dim, int hc_lr, int hc, bool has_inject, int rows, void* stream);
-
-/// Fused GR up GEMV + sigmoid gate + stream mean + optional Q8_1 quantization of mixed (rows in 1..8).
-/// Eliminates the [rows, hc * n_embd] gr_gate_ DRAM round-trip and separate gate_mean launch.
-/// Uses 4 columns per block (n_embd / 4 blocks) to saturate high-SM GPUs (RTX 4090/5090).
-/// Supports Q6_K (type=14, hc_lr % 256 == 0), Q8_0 (type=8, hc_lr % 32 == 0), and BF16 (type=30, hc_lr % 8 == 0).
-/// When mixed_xq != nullptr, q8_cnt must point to >= (n_embd / 32) zero-initialized uint32 counters (self-resetting).
-/// Returns false (nothing launched) if the weight type or geometry is outside the fused fast path.
-bool q4_gr_up_gate_mean_quant(int w_type, const void* w_up, const void* lo_xq, const float* lo_f32,
-                              const float* xn, float* mixed, void* mixed_xq, unsigned* q8_cnt,
-                              int n_embd, int hc, int hc_lr, int rows, void* stream);
 
 /// Fused MoE combine + GR tail write + optional DFlash2 HC mean tap:
 ///   1) fo_i = fo[t, i] * sigmoid(sg[t]) + sum_k (w[t,k] * down_scale[ids[t,k]]) * d[t,k,i]
@@ -186,11 +192,6 @@ void q4_moe_combine_gr_write(float* r, const float* fo, const float* sg, const f
 /// Test override for STRATA_POLY_GR_FAST (opt-in float4 MoE combine + fence-free GR + Q4_K/Q5_K GR):
 /// -1 = read STRATA_POLY_GR_FAST env (default OFF), 0 = force OFF, 1 = force ON.
 void q4_gr_fast_override(int mode);
-
-/// Fused attention output gate (att * sigmoid(qg + head_dim)) + Q8_1 quantization directly into q8 for B.wo.
-/// Bitwise identical to mul_sigmoid(att, qg + head_dim, head_dim, rows * n_head, 2 * head_dim, false) followed by
-/// native_quantize_q8_1(att, q8, n_head * head_dim, rows).
-void q4_mul_sigmoid_q8_1(const float* att, const float* qg, void* q8, int head_dim, int n_head, int rows, void* stream);
 
 // ---- 7. Opt-in Looped Qwen4 Cross-Pass Bridge Kernels (v3 & Open-Channel v4 delta_rms_match) ----
 

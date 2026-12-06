@@ -901,6 +901,225 @@ kernel void poly_mul_k1g(constant QArgs& a [[buffer(0)]],uint3 group [[threadgro
 #define MULK1G(name,QK,LUT,NSG,NR) template [[host_name("poly_mul_" #name "_k1g")]] kernel decltype(poly_mul_k1g<block_##name,QK,LUT,dot_##name##_tg,grp_split_##name,NSG,NR>) poly_mul_k1g<block_##name,QK,LUT,dot_##name##_tg,grp_split_##name,NSG,NR>;
 MULK1G(nvfp4,64,lut_none,1,4) MULK1G(q4_K,256,lut_none,4,4)
 MULK1G(iq2_s,256,lut_iq2_s,8,8) MULK1G(iq2_xs,256,lut_iq2_xs,8,8) MULK1G(iq3_xxs,256,lut_iq3_xxs,8,8)
+
+// Fused MoE routed-expert gate_up + SwiGLU + Q8_1 quantization (on-chip SRAM super-operator).
+// Eliminates the FP32 g_ round-trip and separate swiglu_rows_quantize_q8_1 launch.
+// Grid: {n_ff / 32, count, 1}, Threads: 256 (8 SIMD groups x 4 gate+up pairs -> 32 outputs = 1 Q8_1 block).
+// Supports ids[row] < 0 by writing an exact zero Q8_1 block without dereferencing `table`.
+struct GuSwigluArgs {
+    device void* p[5];   // table, x, q8_out, ids, group_buf
+    ulong xstride, offset_g, offset_u;
+    int ni, n_ff, count, every;
+};
+static inline void write_q8_1_block(device uchar* dst, uint lane, float v) {
+    const float amax = simd_max(abs(v));
+    float sum = v;
+    for (uint k = 16u; k > 0u; k >>= 1u) sum += simd_shuffle_xor(sum, k);
+    const float d0 = amax / 127.0f;
+    const float d = d0 > 65504.0f ? 65504.0f : d0;
+    char q = 0;
+    if (amax != 0.0f && d != 0.0f) {
+        q = char(clamp(round(v / d), -127.0f, 127.0f));
+    }
+    reinterpret_cast<device char*>(dst + 4)[lane] = q;
+    if (lane == 0u) {
+        reinterpret_cast<device half*>(dst)[0] = half(d);
+        const float sf = abs(sum) > 65504.0f ? copysign(65504.0f, sum) : sum;
+        reinterpret_cast<device half*>(dst)[1] = half(sf);
+    }
+}
+static inline void write_zero_q8_1_block(device uchar* dst, uint lane) {
+    reinterpret_cast<device char*>(dst + 4)[lane] = 0;
+    if (lane == 0u) {
+        reinterpret_cast<device half*>(dst)[0] = half(0.0f);
+        reinterpret_cast<device half*>(dst)[1] = half(0.0f);
+    }
+}
+template<typename Block, int QK, typename Lut, typename DotTg>
+kernel void poly_mul_k1_gu_swiglu_q8(constant GuSwigluArgs& a [[buffer(0)]],
+                                     uint2 group [[threadgroup_position_in_grid]],
+                                     uint tid [[thread_index_in_threadgroup]]) {
+    const uint row = group.y;
+    const int id = static_cast<device const int*>(a.p[3])[row];
+    device uchar* dst = static_cast<device uchar*>(a.p[2]) + (ulong(row) * ulong(a.n_ff >> 5) + ulong(group.x)) * 36ul;
+    if (id < 0) {
+        if (tid < 32u) write_zero_q8_1_block(dst, tid);
+        return;
+    }
+    threadgroup typename Lut::Storage lut;
+    if (Lut::kHasLut) {
+        Lut::load(lut, tid, 256u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    device const uchar* base_w = static_cast<device const uchar* device const*>(a.p[0])[id];
+    device const uchar* wg = base_w + a.offset_g;
+    device const uchar* wu = base_w + a.offset_u;
+    device const uchar* x = static_cast<device const uchar*>(a.p[1]) + ulong(row / uint(a.every)) * a.xstride;
+    const uint warp = tid >> 5u;
+    const uint lane = tid & 31u;
+    const int o0 = int(group.x) * 32 + int(warp) * 4;
+    const ulong per = ulong(a.ni / QK);
+    device const Block* weights_g = reinterpret_cast<device const Block*>(wg) + ulong(o0) * per;
+    device const Block* weights_u = reinterpret_cast<device const Block*>(wu) + ulong(o0) * per;
+    float ag[4] = {0.f, 0.f, 0.f, 0.f};
+    float au[4] = {0.f, 0.f, 0.f, 0.f};
+    for (int start = int(lane) * 16; start < a.ni; start += 32 * 16) {
+        device const uchar* block = x + ulong(start >> 5) * 36ul;
+        const float dx = float(*reinterpret_cast<device const half*>(block));
+        device const char4* q = reinterpret_cast<device const char4*>(block + 4 + (start & 16));
+        short4 qv[4], nqv[4];
+        qv[0] = short4(q[0]); qv[1] = short4(q[1]); qv[2] = short4(q[2]); qv[3] = short4(q[3]);
+        if (Lut::kHasLut) { nqv[0] = -qv[0]; nqv[1] = -qv[1]; nqv[2] = -qv[2]; nqv[3] = -qv[3]; }
+        short xsum = 0;
+        if (DotTg::kSum) {
+            const short4 s = (qv[0] + qv[1]) + (qv[2] + qv[3]);
+            xsum = (s.x + s.y) + (s.z + s.w);
+        }
+        const short il = short((start % QK) >> 4);
+        const int sb = start / QK;
+        for (int r = 0; r < 4; ++r) {
+            ag[r] += DotTg::run(weights_g + ulong(r) * per + sb, il, dx, qv, nqv, xsum, lut);
+            au[r] += DotTg::run(weights_u + ulong(r) * per + sb, il, dx, qv, nqv, xsum, lut);
+        }
+    }
+    threadgroup float sh[32];
+    for (int r = 0; r < 4; ++r) {
+        const float gv = simd_sum(ag[r]);
+        const float uv = simd_sum(au[r]);
+        if (lane == 0u) sh[warp * 4u + uint(r)] = (gv / (1.0f + exp(-gv))) * uv;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 32u) {
+        write_q8_1_block(dst, tid, sh[tid]);
+    }
+}
+template<typename Block, int QK, typename Lut, typename DotTg, typename Split>
+kernel void poly_mul_k1g_gu_swiglu_q8(constant GuSwigluArgs& a [[buffer(0)]],
+                                      uint2 group [[threadgroup_position_in_grid]],
+                                      uint tid [[thread_index_in_threadgroup]]) {
+    device const MmvqIdsGroup* grp = static_cast<device const MmvqIdsGroup*>(a.p[4]);
+    const int g = int(group.y);
+    if (g >= grp->n_groups) return;
+    const int eid = grp->expert_id[g];
+    const int s0 = grp->start[g], s1 = grp->start[g + 1];
+    const uint warp = tid >> 5u;
+    const uint lane = tid & 31u;
+    const ulong q8_row_blocks = ulong(a.n_ff >> 5);
+    device uchar* q8_base = static_cast<device uchar*>(a.p[2]);
+
+    if (eid < 0) {
+        if (tid < 32u) {
+            for (int c = s0; c < s1; ++c) {
+                const uint row = uint(grp->member[c]);
+                device uchar* dst = q8_base + (ulong(row) * q8_row_blocks + ulong(group.x)) * 36ul;
+                write_zero_q8_1_block(dst, tid);
+            }
+        }
+        return;
+    }
+    threadgroup typename Lut::Storage lut;
+    if (Lut::kHasLut) {
+        Lut::load(lut, tid, 256u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    device const uchar* base_w = static_cast<device const uchar* device const*>(a.p[0])[eid];
+    device const uchar* wg = base_w + a.offset_g;
+    device const uchar* wu = base_w + a.offset_u;
+    device const uchar* xbase = static_cast<device const uchar*>(a.p[1]);
+    const int o0 = int(group.x) * 32 + int(warp) * 4;
+    const ulong per = ulong(a.ni / QK);
+    device const Block* weights_g = reinterpret_cast<device const Block*>(wg) + ulong(o0) * per;
+    device const Block* weights_u = reinterpret_cast<device const Block*>(wu) + ulong(o0) * per;
+    threadgroup float sh[8][32];
+
+    if (s1 - s0 == 1) {
+        const uint row = uint(grp->member[s0]);
+        device const uchar* x = xbase + ulong(row / uint(a.every)) * a.xstride;
+        float ag[4] = {0.f, 0.f, 0.f, 0.f};
+        float au[4] = {0.f, 0.f, 0.f, 0.f};
+        for (int start = int(lane) * 16; start < a.ni; start += 32 * 16) {
+            device const uchar* block = x + ulong(start >> 5) * 36ul;
+            const float dx = float(*reinterpret_cast<device const half*>(block));
+            device const char4* q = reinterpret_cast<device const char4*>(block + 4 + (start & 16));
+            short4 qv[4], nqv[4];
+            qv[0] = short4(q[0]); qv[1] = short4(q[1]); qv[2] = short4(q[2]); qv[3] = short4(q[3]);
+            if (Lut::kHasLut) { nqv[0] = -qv[0]; nqv[1] = -qv[1]; nqv[2] = -qv[2]; nqv[3] = -qv[3]; }
+            short xsum = 0;
+            if (DotTg::kSum) {
+                const short4 s = (qv[0] + qv[1]) + (qv[2] + qv[3]);
+                xsum = (s.x + s.y) + (s.z + s.w);
+            }
+            const short il = short((start % QK) >> 4);
+            const int sb = start / QK;
+            for (int r = 0; r < 4; ++r) {
+                ag[r] += DotTg::run(weights_g + ulong(r) * per + sb, il, dx, qv, nqv, xsum, lut);
+                au[r] += DotTg::run(weights_u + ulong(r) * per + sb, il, dx, qv, nqv, xsum, lut);
+            }
+        }
+        for (int r = 0; r < 4; ++r) {
+            const float gv = simd_sum(ag[r]);
+            const float uv = simd_sum(au[r]);
+            if (lane == 0u) sh[0][warp * 4u + uint(r)] = (gv / (1.0f + exp(-gv))) * uv;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 32u) {
+            device uchar* dst = q8_base + (ulong(row) * q8_row_blocks + ulong(group.x)) * 36ul;
+            write_q8_1_block(dst, tid, sh[0][tid]);
+        }
+        return;
+    }
+
+    for (int c0 = s0; c0 < s1; c0 += 8) {
+        const int m = min(8, s1 - c0);
+        int slots[8];
+        ulong xoffs[8];
+        for (int c = 0; c < 8; ++c) {
+            if (c >= m) break;
+            slots[c] = grp->member[c0 + c];
+            xoffs[c] = ulong(uint(slots[c]) / uint(a.every)) * a.xstride;
+        }
+        for (int r = 0; r < 4; ++r) {
+            float ag[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            float au[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            device const Block* wr_g = weights_g + ulong(r) * per;
+            device const Block* wr_u = weights_u + ulong(r) * per;
+            for (int start = int(lane) * 16; start < a.ni; start += 32 * 16) {
+                const short il = short((start % QK) >> 4);
+                const int sb = start / QK;
+                float4 wg4[4], wu4[4];
+                float kg = 0.f, mg = 0.f, ku = 0.f, mu = 0.f;
+                Split::decode(wr_g + sb, il, wg4, kg, mg, lut);
+                Split::decode(wr_u + sb, il, wu4, ku, mu, lut);
+                for (int c = 0; c < 8; ++c) {
+                    if (c >= m) break;
+                    device const uchar* block = xbase + xoffs[c] + ulong(start >> 5) * 36ul;
+                    const float dx = float(*reinterpret_cast<device const half*>(block));
+                    device const char4* q = reinterpret_cast<device const char4*>(block + 4 + (start & 16));
+                    ag[c] += Split::apply(wg4, kg, mg, dx, q);
+                    au[c] += Split::apply(wu4, ku, mu, dx, q);
+                }
+            }
+            for (int c = 0; c < 8; ++c) {
+                if (c >= m) break;
+                const float gv = simd_sum(ag[c]);
+                const float uv = simd_sum(au[c]);
+                if (lane == 0u) sh[c][warp * 4u + uint(r)] = (gv / (1.0f + exp(-gv))) * uv;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (int(warp) < m) {
+            device uchar* dst = q8_base + (ulong(slots[warp]) * q8_row_blocks + ulong(group.x)) * 36ul;
+            write_q8_1_block(dst, lane, sh[warp][lane]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+#define MULK1_GUSWIGLU(name,QK,LUT) \
+    template [[host_name("poly_mul_" #name "_k1_gu_swiglu_q8")]] kernel decltype(poly_mul_k1_gu_swiglu_q8<block_##name,QK,LUT,dot_##name##_tg>) poly_mul_k1_gu_swiglu_q8<block_##name,QK,LUT,dot_##name##_tg>; \
+    template [[host_name("poly_mul_" #name "_k1g_gu_swiglu_q8")]] kernel decltype(poly_mul_k1g_gu_swiglu_q8<block_##name,QK,LUT,dot_##name##_tg,grp_split_##name>) poly_mul_k1g_gu_swiglu_q8<block_##name,QK,LUT,dot_##name##_tg,grp_split_##name>;
+MULK1_GUSWIGLU(nvfp4,64,lut_none) MULK1_GUSWIGLU(q4_K,256,lut_none)
+MULK1_GUSWIGLU(iq2_s,256,lut_iq2_s) MULK1_GUSWIGLU(iq2_xs,256,lut_iq2_xs) MULK1_GUSWIGLU(iq3_xxs,256,lut_iq3_xxs)
 MULR2_(q6_K,256,split_q6_K,4,8,"")
 MULR2(nvfp4,64,split_nvfp4)
 #define MUL_(name,QK,DOT,NR,SUFFIX) template [[host_name("poly_mul_" #name SUFFIX)]] kernel decltype(poly_mul<block_##name,QK,dequantize_##name<float4x4>,DOT,NR>) poly_mul<block_##name,QK,dequantize_##name<float4x4>,DOT,NR>; \
