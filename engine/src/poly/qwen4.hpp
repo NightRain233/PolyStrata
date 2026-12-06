@@ -39,6 +39,8 @@ protected:
 
     void load_geometry() override;
     void load_layer(int il) override;
+    Want shexp_want() const override { return dense_type_ ? kGuessMat : kAnyMat; }
+    Want head_want() const override { return (dense_type_ && dense_requant_head_) ? kGuessMat : kAnyMat; }
     void begin_pass() override;
     void check_draft_block() override;
     void load_drafter() override;
@@ -436,6 +438,10 @@ private:
     std::vector<float*> loop_taps_, loop_taps_home_;
     std::vector<float*> loop_next_taps_, loop_next_taps_home_;
     float *loop_cat_ = nullptr, *loop_lo_ = nullptr, *loop_delta_ = nullptr, *loop_stats_ = nullptr;
+
+    // Opt-in load-time dense weight requantization (--dense-requant)
+    uint32_t dense_type_ = 0;
+    bool dense_requant_head_ = false;
 };
 
 }  // namespace strata::poly

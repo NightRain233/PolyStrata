@@ -160,6 +160,8 @@ struct Options {
                                   ///< out (--skip-weight); 0: tail_skip decides
     std::string attn_requant;     ///< Inkling 2: its attention's six matrices quantized again to this type at load
                                   ///< (q4_0, q5_0, q5_k, q6_k or iq4_nl; --attn-requant); empty: the file's types
+    std::string dense_requant;    ///< Qwen4: opt-in load-time dense weight requantization (q4_k, q4_0, q5_0, q5_k or
+                                  ///< iq4_nl, with optional +head suffix; --dense-requant); empty: the file's types
     bool loop_bf16 = false;       ///< Inkling 2: its loop controllers' matrices in BF16, not the file's F32 (--loop-bf16)
     float loopcd_hidden = 0.f;    ///< Inkling 2 & Looped Qwen4: optional LoopCD-Hidden extrapolation weight at loop exit, 0..1 (0 = off)
     bool loopcd_set = false;      ///< true when --loopcd-hidden was explicitly supplied (lets 0 override adapter default)
@@ -849,15 +851,43 @@ protected:
     /// and on that card, the ones of its call of n tokens from row `from` of what the card before handed on.
     void carry_out(float* h, int n);
     void carry_in(int64_t from, int n);
-    /// kGuessMat: quantized again to guess_type_ (Q4_0, Q5_0 or IQ4_NL), for a matrix only guesses are made with: a
-    /// guess is checked, so a less exact one costs a wrong guess now and then and no token.  (Inkling 2 reads its
-    /// attention's matrices so with --attn-requant: inkling2.cpp.)
+    /// kGuessMat: quantized again to guess_type_ (Q4_0, Q5_0, Q4_K, Q5_K, Q6_K or IQ4_NL), for a matrix only guesses
+    /// are made with (or opt-in --attn-requant / --dense-requant).  Never upsizes a tensor that is already the same
+    /// size or smaller.
     /// kExactBF16: an F32 tensor all of whose values are BF16 ones (exact_bf16()) goes to VRAM as BF16, the same
     /// values in half the bytes; any other as kAnyMat.
     enum Want { kF32, kFloatMat, kAnyMat, kGuessMat, kExactBF16 };
+    /// Upload preference for MoE shared expert projections (load_moe()) and LM head (load()).
+    virtual Want shexp_want() const { return kAnyMat; }
+    virtual Want head_want() const { return kAnyMat; }
+    /// Parse a --dense-requant spec ("q4_k", "q4_0", "q5_0", "q5_k", "iq4_nl", with optional "+head" suffix,
+    /// case-insensitive).  Returns false on invalid syntax.
+    static bool parse_dense_requant(const std::string& spec, uint32_t& type_out, bool& head_out) {
+        std::string s = spec;
+        for (char& c : s)
+            if (c >= 'A' && c <= 'Z') c = (char) (c - 'A' + 'a');
+        head_out = false;
+        if (s.size() > 5 && s.compare(s.size() - 5, 5, "+head") == 0) {
+            head_out = true;
+            s.resize(s.size() - 5);
+        }
+        if (s == "q4_0") type_out = 2;
+        else if (s == "q5_0") type_out = 6;
+        else if (s == "q4_k") type_out = 12;
+        else if (s == "q5_k") type_out = 13;
+        else if (s == "iq4_nl") type_out = 20;
+        else {
+            type_out = 0;
+            head_out = false;
+            return false;
+        }
+        return true;
+    }
     /// The tensor is F32 and every value of it is a BF16 one (its low 16 bits are zero).
     bool exact_bf16(const TensorInfo* t) const;
     uint32_t guess_type_ = 2;   ///< kTypeQ4_0
+    int requant_tensors_ = 0;
+    size_t requant_saved_bytes_ = 0;
     Dev upload(const TensorInfo* t, const std::string& name, int64_t n_in, int64_t n_out, Want want,
                float (*fix)(float) = nullptr);
     Dev upload_as(const TensorInfo* t, const std::string& name, int64_t n_in, int64_t n_out, Want want,
