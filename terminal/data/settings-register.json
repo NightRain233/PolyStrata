@@ -34694,6 +34694,40 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PLE_CACHE_ROWS",
+   "backends": [
+    "cuda-hip",
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 2404,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "1048576",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Qwen4 PleReader bounded row cache capacity in rows (default 1048576, 0 disables).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PLE_CHECK",
    "backends": [
     "cuda-hip"
@@ -34845,6 +34879,40 @@
    "status": "opt-in",
    "owner": "prefill",
    "note": "[reviewed] PR 3779 option, off by default, falls back safely. [phaseA-tests/gh027/gates/3779-sm80-checklist.md:12]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PLE_DIRECT",
+   "backends": [
+    "cuda-hip",
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 2396,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": "auto",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "default",
+   "owner": "poly",
+   "note": "Qwen4 PLE table I/O mode: auto (direct PleReader when host RAM < table + 8 GiB, else mmap), 1 (force direct), or 0 (force mmap).",
    "retire_after": "",
    "retired_in": ""
   },

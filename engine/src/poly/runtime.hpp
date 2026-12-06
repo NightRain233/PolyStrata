@@ -162,6 +162,16 @@ public:
         return it == where_.end() ? nullptr : it->second.t;
     }
     const uint8_t* data(const TensorInfo& t) const { return where_.at(t.name).file->tensor_data(t); }
+    /// The shard file path and absolute byte offset (`data_start + t.offset`) of `t` inside that file.
+    bool locate(const TensorInfo& t, std::string& path, uint64_t& file_offset) const {
+        const auto it = where_.find(t.name);
+        if (it == where_.end() || it->second.file == nullptr) return false;
+        const GgufFile& g = *it->second.file;
+        if (t.offset > g.file_size() || g.data_start() > g.file_size() - t.offset) return false;
+        path = g.path();
+        file_offset = g.data_start() + t.offset;
+        return true;
+    }
     /// Each file's mapped bytes, in the order of paths(); {nullptr, 0} for a file without tensors.
     std::vector<std::pair<const uint8_t*, size_t>> views() const {
         std::vector<std::pair<const uint8_t*, size_t>> out;

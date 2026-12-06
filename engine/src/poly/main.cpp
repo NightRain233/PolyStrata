@@ -2233,6 +2233,10 @@ void usage() {
                  "                         into --cold-lut / pool; else pins into pinned memory or locked file pages\n"
                  "  --cold-lut             repack RAM-resident cold experts into T-MAC bit-plane LUT format at load\n"
                  "  --cold-q2-lut          quantize and repack RAM-resident cold experts into 2-bit T-MAC LUT format\n"
+                 "  --ple-direct           Qwen4: read the PLE n-gram table with unbuffered direct I/O + bounded row cache\n"
+                 "                         (STRATA_PLE_DIRECT=1; default: auto when host RAM < table + 8 GiB;\n"
+                 "                         STRATA_PLE_CACHE_ROWS sets row cache size, default 1048576, 0 disables)\n"
+                 "  --ple-mmap             Qwen4: force memory-mapped PLE table I/O (STRATA_PLE_DIRECT=0)\n"
                  "  --prompt-batch N       prompt tokens read at a time (default 1024); about 1.4 MiB of VRAM each\n"
                  "  --stage-mib N          VRAM the experts outside the cache pass through in a prompt batch (default\n"
                  "                         128 on an NVIDIA card where a longer read widens it, else 2048; never more\n"
@@ -2389,6 +2393,25 @@ int main(int argc, char** argv) {
     bool stagger = false;   // --check-stagger
     std::string images, pinned, pin_dir;
     std::vector<int32_t> ids, eos, follow;
+    if (const char* v = std::getenv("STRATA_PLE_DIRECT"); v && *v) {
+        std::string s(v);
+        for (char& c : s) c = (char) std::tolower((unsigned char) c);
+        if (s == "1" || s == "on" || s == "true") o.ple_direct = 1;
+        else if (s == "0" || s == "off" || s == "false") o.ple_direct = 0;
+        else if (s == "auto") o.ple_direct = -1;
+        else std::fprintf(stderr, "strata-poly: unknown STRATA_PLE_DIRECT=%s (expected 0, 1 or auto); using auto\n", v);
+    }
+    if (const char* v = std::getenv("STRATA_PLE_CACHE_ROWS"); v && *v) {
+        char* end = nullptr;
+        const unsigned long long n = v[0] == '-' ? 0ULL : std::strtoull(v, &end, 10);
+        if (v[0] == '-' || end == v || *end != '\0' || n > (1ULL << 26)) {
+            std::fprintf(stderr,
+                         "strata-poly: bad STRATA_PLE_CACHE_ROWS=%s (expected 0..67108864); using default %llu\n",
+                         v, (unsigned long long) o.ple_cache_rows);
+        } else {
+            o.ple_cache_rows = (uint64_t) n;
+        }
+    }
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto val = [&]() -> const char* {
@@ -2426,6 +2449,8 @@ int main(int argc, char** argv) {
         else if (a == "--lock-experts") o.lock_experts = true;
         else if (a == "--cold-lut") o.cold_lut = true;
         else if (a == "--cold-q2-lut") o.cold_q2_lut = true;
+        else if (a == "--ple-direct") o.ple_direct = 1;
+        else if (a == "--ple-mmap") o.ple_direct = 0;
         else if (a == "--no-graphs") o.graphs = false;
         else if (a == "--kv-whole") o.kv_grow = false;
         else if (a == "--kv-resident") o.kv_resident = std::atoi(val());
