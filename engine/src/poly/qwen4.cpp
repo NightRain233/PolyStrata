@@ -1058,15 +1058,24 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
         return d.p && d.type != kTypeF32 && d.type != kTypeBF16 &&
                !(mmq_ && n >= kStageRows && Mmq::fits((int) d.type, d.n_out, d.n_in));
     };
+#if defined(STRATA_GPU_METAL)
+    const bool metal_up_f32 =
+        opt_.metal_optimize && n >= 1 && n <= 8 && hc_ == 4 && hc_lr_ == 256 &&
+        n_embd_ > 0 && (n_embd_ % 32 == 0) && w.up.p && w.up.scale == 1.0f &&
+        (w.up.type == 14u || w.up.type == 8u || w.up.type == 12u);
+    const bool q_up = !metal_up_f32 && needs_q8(w.up) && (hc_lr_ % 32 == 0);
+#else
     const bool q_up = needs_q8(w.up) && (hc_lr_ % 32 == 0);
+#endif
     void* lo_xq_buf = q_up ? q8_ : nullptr;
 
     bool down_done = false;
     const bool try_down =
 #if defined(STRATA_GPU_METAL)
-        opt_.metal_optimize &&
-#endif
+        opt_.metal_optimize && (n >= 1 && n <= 8);
+#else
         (n >= 1 && n <= 8 && gr_q8_cnt_ != nullptr);
+#endif
     if (try_down) {
         void* const dst_lo_q8 = q_up ? gr_lo_q8_ : nullptr;
         if (w.down_inject.p && w.down_inject.scale == 1.0f && (!q_up || dst_lo_q8)) {
@@ -1103,8 +1112,9 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
         return;
     }
 #else
-    if (q_up && w.up.scale == 1.0f && opt_.metal_optimize &&
-        q4_gr_up_gate_mean_quant(w.up.p, (int) w.up.type, lo_xq_buf, gr_xn_, out_mixed, out_xq, n_embd_, hc_, hc_lr_, n, st_)) {
+    if (metal_up_f32 &&
+        q4_gr_up_gate_mean_quant((int) w.up.type, w.up.p, nullptr, gr_lo_, gr_xn_, out_mixed, out_xq, nullptr,
+                                 n_embd_, hc_, hc_lr_, n, st_)) {
         return;
     }
 #endif

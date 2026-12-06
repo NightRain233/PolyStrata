@@ -176,6 +176,101 @@ template [[host_name("q4_gr_norm_0_1")]] kernel decltype(q4_gr_norm_kernel<false
 template [[host_name("q4_gr_norm_1_0")]] kernel decltype(q4_gr_norm_kernel<true, false>) q4_gr_norm_kernel<true, false>;
 template [[host_name("q4_gr_norm_1_1")]] kernel decltype(q4_gr_norm_kernel<true, true>) q4_gr_norm_kernel<true, true>;
 
+template <uint NW>
+inline float q4_gr_reduce_tg(float4 ss4, threadgroup float* part, uint tid) {
+    const uint lane = tid & 31u;
+    const uint warp = tid >> 5u;
+    const float ss = simd_sum((ss4.x + ss4.y) + (ss4.z + ss4.w));
+    if (lane == 0u) part[warp] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = 0.0f;
+#pragma clang loop unroll(full)
+    for (uint w = 0u; w < NW; ++w) tot += part[w];
+    return tot;
+}
+
+// Vectorized float4 GR RMSNorm (+ optional fused residual write + optional 8-lane sub-warp Q8_1 quantization).
+// Requires n_embd % 4 == 0 (and n_embd % 32 == 0 when QUANT == true), 16-byte aligned float buffers, 4-byte aligned xq.
+// Grid: {rows * hc, 1, 1}, Threads: 256 (8 SIMD groups).
+template <bool WRITE_PREV, bool QUANT>
+kernel void q4_gr_norm_vec4_kernel(constant Q4Args& a [[buffer(0)]],
+                                   uint b [[threadgroup_position_in_grid]],
+                                   uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float part[8];
+    const int n_embd = a.n[0];
+    const uint n4 = uint(n_embd) >> 2u;
+    const int hc = a.n[1];
+    const float eps = a.f[0];
+    const int t = int(b) / hc;
+    const int c = int(b) - t * hc;
+    const ulong row_off4 = (ulong(t) * ulong(hc) + ulong(c)) * ulong(n4);
+    const ulong w_off4 = ulong(c) * ulong(n4);
+
+    device float4* r4 = static_cast<device float4*>(a.p[0]) + row_off4;
+    device const float4* wn4 = static_cast<device const float4*>(a.p[3]) + w_off4;
+    device float4* xn4 = static_cast<device float4*>(a.p[4]) + row_off4;
+
+    float gw = 0.0f;
+    device const float4* bo4 = nullptr;
+    if (WRITE_PREV) {
+        device const float* prev_inject = static_cast<device const float*>(a.p[2]);
+        gw = 2.0f * q4_sig(prev_inject[ulong(t) * ulong(hc) + ulong(c)] / float(hc));
+        bo4 = static_cast<device const float4*>(a.p[1]) + ulong(t) * ulong(n4);
+    }
+
+    device uchar* q_base = nullptr;
+    if (QUANT) {
+        q_base = static_cast<device uchar*>(a.p[5]) +
+                 (ulong(t) * ulong(hc) + ulong(c)) * ulong(n_embd >> 5) * 36ul;
+    }
+
+    const uint lane8 = tid & 7u;
+    float4 ss4 = float4(0.0f);
+    if (n4 <= 1024u) {
+        float4 cached[4];
+        uint k = 0u;
+        for (uint i4 = tid; i4 < n4; i4 += 256u, ++k) {
+            float4 v = r4[i4];
+            if (WRITE_PREV) {
+                v = fma(bo4[i4], gw, v);
+                r4[i4] = v;
+            }
+            cached[k] = v;
+            ss4 = fma(v, v, ss4);
+        }
+        const float total_ss = q4_gr_reduce_tg<8u>(ss4, part, tid);
+        const float inv = rsqrt(total_ss / float(n_embd) + eps);
+        k = 0u;
+        for (uint i4 = tid; i4 < n4; i4 += 256u, ++k) {
+            const float4 xi = (cached[k] * inv) * wn4[i4];
+            xn4[i4] = xi;
+            if (QUANT) q8_put4(q_base, i4 >> 3u, lane8, xi);
+        }
+        return;
+    }
+
+    for (uint i4 = tid; i4 < n4; i4 += 256u) {
+        float4 v = r4[i4];
+        if (WRITE_PREV) {
+            v = fma(bo4[i4], gw, v);
+            r4[i4] = v;
+        }
+        ss4 = fma(v, v, ss4);
+    }
+    const float total_ss = q4_gr_reduce_tg<8u>(ss4, part, tid);
+    const float inv = rsqrt(total_ss / float(n_embd) + eps);
+    for (uint i4 = tid; i4 < n4; i4 += 256u) {
+        const float4 xi = (r4[i4] * inv) * wn4[i4];
+        xn4[i4] = xi;
+        if (QUANT) q8_put4(q_base, i4 >> 3u, lane8, xi);
+    }
+}
+
+template [[host_name("q4_gr_norm_vec4_0_0")]] kernel decltype(q4_gr_norm_vec4_kernel<false, false>) q4_gr_norm_vec4_kernel<false, false>;
+template [[host_name("q4_gr_norm_vec4_0_1")]] kernel decltype(q4_gr_norm_vec4_kernel<false, true>)  q4_gr_norm_vec4_kernel<false, true>;
+template [[host_name("q4_gr_norm_vec4_1_0")]] kernel decltype(q4_gr_norm_vec4_kernel<true, false>)  q4_gr_norm_vec4_kernel<true, false>;
+template [[host_name("q4_gr_norm_vec4_1_1")]] kernel decltype(q4_gr_norm_vec4_kernel<true, true>)   q4_gr_norm_vec4_kernel<true, true>;
+
 kernel void q4_gr_write_kernel(constant Q4Args& a [[buffer(0)]],
                                uint b [[threadgroup_position_in_grid]],
                                uint tid [[thread_index_in_threadgroup]]) {
@@ -1769,9 +1864,10 @@ kernel void q4_shexp_gate_mul_kernel(constant Q4Args& a [[buffer(0)]],
     for (int i = int(tid); i < n_embd; i += 256) fo[i] *= g;
 }
 
-// ---- 7. Fused GR Up-Projection + Sigmoid Gate + HC-4 Mean + Q8_1 Quantization ----
-// Supports hc == 4, hc_lr == 256, rows in 1..4, n_embd % 32 == 0.
-// Grid: {n_embd / 32, 1, 1}, Threads: 512 (16 SIMD groups = 32 half-warps of 16 lanes; 1 channel per half-warp).
+// ---- 7. Fused GR Up-Projection + Sigmoid Gate + HC-4 Mean + Optional Q8_1 Quantization ----
+// Supports hc == 4, hc_lr == 256, rows in 1..8, n_embd % 32 == 0, w_type in {Q6_K (14), Q4_K (12), Q8_0 (8)}.
+// Supports direct FP32 lo (a.n[4] != 0, eliminating Q8_1 quantization of lo) or legacy Q8_1 lo (a.n[4] == 0).
+// Grid: {n_embd / 32, 1, 1}. Each TG covers 32 channels (1 full Q8_1 block) so Q8_1 output needs zero atomics/fences.
 
 struct q4_block_q8_0 {
     half d;
@@ -1792,144 +1888,272 @@ struct q4_block_q6_K {
     half d;
 };
 
-static inline uchar2 q4_k4_scale_min(int j, int k, device const uchar* q) {
-    return j < 4
-        ? uchar2(uchar(q[j + k] & 63u), uchar(q[j + 4 + k] & 63u))
-        : uchar2(uchar((q[j + 4 + k] & 0xFu) | ((q[j - 4 + k] & 0xC0u) >> 2u)),
-                 uchar((q[j + 4 + k] >> 4u) | ((q[j + k] & 0xC0u) >> 2u)));
+// Decode (d, dmin) and (sc_lo, m_lo, sc_hi, m_hi) for 64-elem group j in 0..3 from ONE 128-bit header load.
+static inline void q4_k4_hdr_decode(device const q4_block_q4_K* b, uint j,
+                                    thread float& dl_lo, thread float& ml_lo,
+                                    thread float& dl_hi, thread float& ml_hi) {
+    const uint4 hdr = uint4(*reinterpret_cast<device const packed_uint4*>(b));
+    const half2 dd = as_type<half2>(hdr.x);
+    const float d = float(dd.x), dmin = float(dd.y);
+    const uint sh16 = (j & 1u) * 16u;
+    const uint u0 = hdr.y >> sh16;
+    const uint u1 = hdr.z >> sh16;
+    const uint u2 = hdr.w >> sh16;
+    const uint sc_lo = (j < 2u) ? (u0 & 63u)          : ((u2 & 0xFu) | ((u0 & 0xC0u) >> 2u));
+    const uint m_lo  = (j < 2u) ? (u1 & 63u)          : (((u2 >> 4u) & 0xFu) | ((u1 & 0xC0u) >> 2u));
+    const uint sc_hi = (j < 2u) ? ((u0 >> 8u) & 63u)  : (((u2 >> 8u) & 0xFu) | ((u0 >> 10u) & 0x30u));
+    const uint m_hi  = (j < 2u) ? ((u1 >> 8u) & 63u)  : (((u2 >> 12u) & 0xFu) | ((u1 >> 10u) & 0x30u));
+    dl_lo = d * float(sc_lo);
+    ml_lo = -dmin * float(m_lo);
+    dl_hi = d * float(sc_hi);
+    ml_hi = -dmin * float(m_hi);
 }
 
+// Helper: load one float4 of lo (from direct FP32 lo or legacy Q8_1 lo).
+static inline float4 q4_load_lo4(device const uchar* lo_ptr, bool use_f32, uint t, uint idx4) {
+    if (use_f32) {
+        return float4(reinterpret_cast<device const packed_float4*>(lo_ptr)[ulong(t) * 64ul + ulong(idx4)]);
+    }
+    const uint blk = idx4 >> 3u;
+    const uint q4i = idx4 & 7u;
+    device const uchar* qb = lo_ptr + (ulong(t) * 8ul + ulong(blk)) * 36ul;
+    const float d = float(*reinterpret_cast<device const half*>(qb));
+    const char4 q = reinterpret_cast<device const char4*>(qb + 4u)[q4i];
+    return d * float4(q);
+}
+
+// Helper: accumulate one 8-element-per-quadrant (32-element total) Q6_K slice into part[0..rows-1] from TG slo4.
+template <int MAXR>
+static inline void q4_q6k_dot_slice8(device const q4_block_q6_K* b, uint h, uint g,
+                                     threadgroup const float4 (*slo4)[64], int rows,
+                                     thread float* part) {
+    const uint is = g >> 1u;
+    const uint l0 = g * 8u;
+    const uint base4 = h * 32u + g * 2u;
+    const ushort4 ql0 = ushort4(*reinterpret_cast<device const packed_ushort4*>(b->ql + 64u * h + l0));
+    const ushort4 ql1 = ushort4(*reinterpret_cast<device const packed_ushort4*>(b->ql + 64u * h + 32u + l0));
+    const ushort4 qh0 = ushort4(*reinterpret_cast<device const packed_ushort4*>(b->qh + 32u * h + l0));
+    const uint ql0_a = as_type<uint>(ql0.xy), ql0_b = as_type<uint>(ql0.zw);
+    const uint ql1_a = as_type<uint>(ql1.xy), ql1_b = as_type<uint>(ql1.zw);
+    const uint qh0_a = as_type<uint>(qh0.xy), qh0_b = as_type<uint>(qh0.zw);
+    const float d = float(b->d);
+    const float sc0 = d * float(b->scales[8u * h + is + 0u]);
+    const float sc2 = d * float(b->scales[8u * h + is + 2u]);
+    const float sc4 = d * float(b->scales[8u * h + is + 4u]);
+    const float sc6 = d * float(b->scales[8u * h + is + 6u]);
+
+    {
+        const float4 wa = float4(as_type<char4>((ql0_a & 0x0F0F0F0Fu) | ((qh0_a & 0x03030303u) << 4u)) - char4(32));
+        const float4 wb = float4(as_type<char4>((ql0_b & 0x0F0F0F0Fu) | ((qh0_b & 0x03030303u) << 4u)) - char4(32));
+#pragma clang loop unroll(full)
+        for (int t = 0; t < MAXR; ++t) {
+            if (t >= rows) break;
+            part[t] = fma(sc0, dot(wa, slo4[t][base4 + 0u]) + dot(wb, slo4[t][base4 + 1u]), part[t]);
+        }
+    }
+    {
+        const float4 wa = float4(as_type<char4>((ql1_a & 0x0F0F0F0Fu) | ((qh0_a & 0x0C0C0C0Cu) << 2u)) - char4(32));
+        const float4 wb = float4(as_type<char4>((ql1_b & 0x0F0F0F0Fu) | ((qh0_b & 0x0C0C0C0Cu) << 2u)) - char4(32));
+#pragma clang loop unroll(full)
+        for (int t = 0; t < MAXR; ++t) {
+            if (t >= rows) break;
+            part[t] = fma(sc2, dot(wa, slo4[t][base4 + 8u]) + dot(wb, slo4[t][base4 + 9u]), part[t]);
+        }
+    }
+    {
+        const float4 wa = float4(as_type<char4>(((ql0_a >> 4u) & 0x0F0F0F0Fu) | (qh0_a & 0x30303030u)) - char4(32));
+        const float4 wb = float4(as_type<char4>(((ql0_b >> 4u) & 0x0F0F0F0Fu) | (qh0_b & 0x30303030u)) - char4(32));
+#pragma clang loop unroll(full)
+        for (int t = 0; t < MAXR; ++t) {
+            if (t >= rows) break;
+            part[t] = fma(sc4, dot(wa, slo4[t][base4 + 16u]) + dot(wb, slo4[t][base4 + 17u]), part[t]);
+        }
+    }
+    {
+        const float4 wa = float4(as_type<char4>(((ql1_a >> 4u) & 0x0F0F0F0Fu) | ((qh0_a & 0xC0C0C0C0u) >> 2u)) - char4(32));
+        const float4 wb = float4(as_type<char4>(((ql1_b >> 4u) & 0x0F0F0F0Fu) | ((qh0_b & 0xC0C0C0C0u) >> 2u)) - char4(32));
+#pragma clang loop unroll(full)
+        for (int t = 0; t < MAXR; ++t) {
+            if (t >= rows) break;
+            part[t] = fma(sc6, dot(wa, slo4[t][base4 + 24u]) + dot(wb, slo4[t][base4 + 25u]), part[t]);
+        }
+    }
+}
+
+// Helper: accumulate one 16-byte Q4_K slice (16 low + 16 high elements) into part[0..rows-1] from TG slo4.
+template <int MAXR>
+static inline void q4_q4k_dot_slice16(device const q4_block_q4_K* b, uint j, uint h,
+                                      float dl_lo, float ml_lo, float dl_hi, float ml_hi,
+                                      threadgroup const float4 (*slo4)[64],
+                                      threadgroup const float (*slo_sum16)[16],
+                                      int rows, thread float* part) {
+    const uint4 qv = uint4(*reinterpret_cast<device const packed_uint4*>(b->qs + j * 32u + h * 16u));
+    const uint base_lo = j * 16u + h * 4u;
+    const uint base_hi = base_lo + 8u;
+    const uint sidx_lo = j * 4u + h;
+    const uint sidx_hi = sidx_lo + 2u;
+    {
+        const float4 w0 = float4(as_type<uchar4>(qv.x & 0x0F0F0F0Fu));
+        const float4 w1 = float4(as_type<uchar4>(qv.y & 0x0F0F0F0Fu));
+        const float4 w2 = float4(as_type<uchar4>(qv.z & 0x0F0F0F0Fu));
+        const float4 w3 = float4(as_type<uchar4>(qv.w & 0x0F0F0F0Fu));
+#pragma clang loop unroll(full)
+        for (int t = 0; t < MAXR; ++t) {
+            if (t >= rows) break;
+            const float sdot = dot(w0, slo4[t][base_lo + 0u]) + dot(w1, slo4[t][base_lo + 1u])
+                             + dot(w2, slo4[t][base_lo + 2u]) + dot(w3, slo4[t][base_lo + 3u]);
+            part[t] = fma(dl_lo, sdot, fma(ml_lo, slo_sum16[t][sidx_lo], part[t]));
+        }
+    }
+    {
+        const float4 w0 = float4(as_type<uchar4>((qv.x >> 4u) & 0x0F0F0F0Fu));
+        const float4 w1 = float4(as_type<uchar4>((qv.y >> 4u) & 0x0F0F0F0Fu));
+        const float4 w2 = float4(as_type<uchar4>((qv.z >> 4u) & 0x0F0F0F0Fu));
+        const float4 w3 = float4(as_type<uchar4>((qv.w >> 4u) & 0x0F0F0F0Fu));
+#pragma clang loop unroll(full)
+        for (int t = 0; t < MAXR; ++t) {
+            if (t >= rows) break;
+            const float sdot = dot(w0, slo4[t][base_hi + 0u]) + dot(w1, slo4[t][base_hi + 1u])
+                             + dot(w2, slo4[t][base_hi + 2u]) + dot(w3, slo4[t][base_hi + 3u]);
+            part[t] = fma(dl_hi, sdot, fma(ml_hi, slo_sum16[t][sidx_hi], part[t]));
+        }
+    }
+}
+
+// Helper: accumulate one full 32-element Q8_0 block into part[0..rows-1] from TG slo4.
+template <int MAXR>
+static inline void q4_q80_dot_block(device const q4_block_q8_0* b, uint blk,
+                                    threadgroup const float4 (*slo4)[64], int rows,
+                                    thread float* part) {
+    const float dw = float(b->d);
+    device const packed_ushort4* qp = reinterpret_cast<device const packed_ushort4*>(b->qs);
+    const uint base4 = blk * 8u;
+    float lp[MAXR];
+#pragma clang loop unroll(full)
+    for (int t = 0; t < MAXR; ++t) lp[t] = 0.0f;
+#pragma clang loop unroll(full)
+    for (uint h = 0u; h < 2u; ++h) {
+        const ushort4 u0 = ushort4(qp[2u * h + 0u]);
+        const ushort4 u1 = ushort4(qp[2u * h + 1u]);
+        const float4 w0 = float4(as_type<char4>(u0.xy));
+        const float4 w1 = float4(as_type<char4>(u0.zw));
+        const float4 w2 = float4(as_type<char4>(u1.xy));
+        const float4 w3 = float4(as_type<char4>(u1.zw));
+#pragma clang loop unroll(full)
+        for (int t = 0; t < MAXR; ++t) {
+            if (t >= rows) break;
+            lp[t] += dot(w0, slo4[t][base4 + h * 4u + 0u])
+                   + dot(w1, slo4[t][base4 + h * 4u + 1u])
+                   + dot(w2, slo4[t][base4 + h * 4u + 2u])
+                   + dot(w3, slo4[t][base4 + h * 4u + 3u]);
+        }
+    }
+#pragma clang loop unroll(full)
+    for (int t = 0; t < MAXR; ++t) {
+        if (t >= rows) break;
+        part[t] = fma(dw, lp[t], part[t]);
+    }
+}
+
+// Fused GR up-projection + parallel 4-lane sigmoid gate + HC-4 mean + optional Q8_1 quantization.
+// Grid: {n_embd / 32, 1, 1}, Threads: 256 (8 SIMD groups = 32 channels x 8 lanes/ch).
+// Decouples w_up GEMV from gr_xn * sigmoid(gate): all 4 streams issue back-to-back with zero exp()/gr_xn stalls,
+// then lanes lid = 0..3 evaluate all 4 streams' gr_xn * sigmoid(gate) in parallel and reduce in 2 shuffles.
 template <int WTYPE, bool QUANT, int MAXR>
 kernel void q4_gr_up_gate_mean_kernel(constant Q4Args& a [[buffer(0)]],
                                       uint tg [[threadgroup_position_in_grid]],
                                       uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup char4 sq[MAXR][64];
-    threadgroup float sd[MAXR][8];
-    threadgroup short sqs[MAXR][16];
+    threadgroup float4 slo4[MAXR][64];
+    threadgroup float slo_sum16[WTYPE == 12 ? MAXR : 1][16];
     threadgroup float out_blk[MAXR][32];
 
     const int n_embd = a.n[0];
     const int rows = a.n[3];
+    const bool use_f32 = (a.n[4] != 0);
     const int c0 = int(tg) * 32;
 
     device const uchar* w_up = static_cast<device const uchar*>(a.p[0]);
-    device const uchar* lo_q8 = static_cast<device const uchar*>(a.p[1]);
+    device const uchar* lo_ptr = static_cast<device const uchar*>(a.p[1]);
     device const float* gr_xn = static_cast<device const float*>(a.p[2]);
     device float* out = static_cast<device float*>(a.p[3]);
 
-    // Step 1: Stage quantized Q8_1 codes (char4), scales (float), and 16-elem integer sums into TG memory (~3.5 KiB for MAXR=8).
-    if (tid < 256u) {
-        const uint blk = tid >> 5u;
-        const uint lane = tid & 31u;
-        const uint piece = tid >> 4u;
-        const uint p_lane = tid & 15u;
-        for (int t = 0; t < MAXR; ++t) {
-            if (t >= rows) break;
-            device const uchar* qb = lo_q8 + (ulong(t) * 8ul + ulong(blk)) * 36ul;
-            if (lane == 0u) sd[t][blk] = float(*reinterpret_cast<device const half*>(qb));
-            if ((lane & 3u) == 0u) sq[t][tid >> 2u] = reinterpret_cast<device const char4*>(qb + 4)[lane >> 2u];
-            if (WTYPE == 14 || WTYPE == 12) {
-                int ps = int(reinterpret_cast<device const char*>(qb + 4)[lane]);
-                ps += simd_shuffle_xor(ps, 8u);
-                ps += simd_shuffle_xor(ps, 4u);
-                ps += simd_shuffle_xor(ps, 2u);
-                ps += simd_shuffle_xor(ps, 1u);
-                if (p_lane == 0u) sqs[t][piece] = short(ps);
+    // Step 1: Stage FP32 lo (1 KiB/row, or dequantized legacy Q8_1 lo) into threadgroup float4 slo4[MAXR][64].
+    {
+        const uint idx4 = tid & 63u;
+        const uint t0 = tid >> 6u;
+        for (uint t = t0; t < uint(rows); t += 4u) {
+            const float4 v = q4_load_lo4(lo_ptr, use_f32, t, idx4);
+            slo4[t][idx4] = v;
+            if (WTYPE == 12) {
+                float s16 = (v.x + v.y) + (v.z + v.w);
+                s16 += simd_shuffle_xor(s16, 2u);
+                s16 += simd_shuffle_xor(s16, 1u);
+                if ((idx4 & 3u) == 0u) slo_sum16[t][idx4 >> 2u] = s16;
             }
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Step 2: 32 half-warps of 16 lanes compute channels c0..c0+31 across all 4 streams & 1..MAXR rows using float4 FMA.
-    const uint ch = tid >> 4u;        // 0..31
-    const short il = short(tid & 15u); // 0..15 (16-element piece of the 256-element row)
+    // Step 2: Compute all 4 streams' gate projections back-to-back, routing stream s's dot to lane lid == s.
+    const uint ch = tid >> 3u;
+    const uint lid = tid & 7u;
     const int col = c0 + int(ch);
-    const uint qbase = uint(il) * 4u;
-    const uint blk_idx = uint(il >> 1);
 
-    float acc[MAXR];
-    for (int t = 0; t < MAXR; ++t) acc[t] = 0.0f;
-    for (int s = 0; s < 4; ++s) {
+    float my_gate[MAXR];
+#pragma clang loop unroll(full)
+    for (int t = 0; t < MAXR; ++t) my_gate[t] = 0.0f;
+
+    for (uint s = 0u; s < 4u; ++s) {
         const ulong r = ulong(s) * ulong(n_embd) + ulong(col);
-        float4 wv[4];
-        float k_scale = 0.0f;
-        float k_min = 0.0f;
+        float part[MAXR];
+#pragma clang loop unroll(full)
+        for (int t = 0; t < MAXR; ++t) part[t] = 0.0f;
 
-        if (WTYPE == 14) {   // Q6_K: 1 superblock (210 bytes) per output row
+        if (WTYPE == 14) {
             device const q4_block_q6_K* b = reinterpret_cast<device const q4_block_q6_K*>(w_up) + r;
-            device const ushort* ql = reinterpret_cast<device const ushort*>(b->ql) + 32 * (il / 8) + 16 * ((il / 2) & 1) + 8 * (il & 1);
-            device const ushort* qh = reinterpret_cast<device const ushort*>(b->qh) + 16 * (il / 8) + 8 * (il & 1);
-            const float sc = float(b->scales[(il & 1) + 2 * (il / 2)]);
-            const short kk = (il / 2) & 3;
-            const uint mask1 = kk > 1 ? (kk > 2 ? 0xC0C0C0C0u : 0x30303030u) : (kk > 0 ? 0x0C0C0C0Cu : 0x03030303u);
-            const uint mask2 = kk > 1 ? 0xF0F0F0F0u : 0x0F0F0F0Fu;
-            const uint shr_h = kk > 2 ? 2u : 0u;
-            const uint shl_h = kk > 1 ? 0u : (kk > 0 ? 2u : 4u);
-            const uint shr_l = kk > 1 ? 4u : 0u;
-            for (int i = 0; i < 4; ++i) {
-                const uint low = (uint(ql[2 * i]) | (uint(ql[2 * i + 1]) << 16u)) & mask2;
-                const uint high = (uint(qh[2 * i]) | (uint(qh[2 * i + 1]) << 16u)) & mask1;
-                wv[i] = float4(as_type<uchar4>(((high << shl_h) >> shr_h) | (low >> shr_l)));
-            }
-            k_scale = float(b->d) * sc;
-        } else if (WTYPE == 8) {   // Q8_0: 8 blocks (272 bytes) per output row
-            device const q4_block_q8_0* b = reinterpret_cast<device const q4_block_q8_0*>(w_up) + r * 8ul + ulong(blk_idx);
-            device const ushort* q = reinterpret_cast<device const ushort*>(b->qs + 16 * (il & 1));
-            for (int i = 0; i < 4; ++i) {
-                const char2 c0_b = as_type<char2>(q[2 * i]);
-                const char2 c1_b = as_type<char2>(q[2 * i + 1]);
-                wv[i] = float4(float(c0_b.x), float(c0_b.y), float(c1_b.x), float(c1_b.y));
-            }
-            k_scale = float(b->d);
-        } else {   // WTYPE == 12 (Q4_K): 1 superblock (144 bytes) per output row
+            q4_q6k_dot_slice8<MAXR>(b, lid >> 2u, lid & 3u, slo4, rows, part);
+        } else if (WTYPE == 12) {
             device const q4_block_q4_K* b = reinterpret_cast<device const q4_block_q4_K*>(w_up) + r;
-            const uchar2 sc = q4_k4_scale_min((il / 4) * 2, (il & 3) / 2, b->scales);
-            device const uint* q = reinterpret_cast<device const uint*>(b->qs + (il / 4) * 32 + 16 * (il & 1));
-            const uint sh = (il & 2) ? 4u : 0u;
-            for (int i = 0; i < 4; ++i) {
-                wv[i] = float4(as_type<uchar4>((q[i] >> sh) & 0x0F0F0F0Fu));
-            }
-            k_scale = float(b->d) * float(sc[0]);
-            k_min = float(b->dmin) * float(sc[1]);
+            const uint j = lid >> 1u, h = lid & 1u;
+            float dl_lo, ml_lo, dl_hi, ml_hi;
+            q4_k4_hdr_decode(b, j, dl_lo, ml_lo, dl_hi, ml_hi);
+            q4_q4k_dot_slice16<MAXR>(b, j, h, dl_lo, ml_lo, dl_hi, ml_hi, slo4, slo_sum16, rows, part);
+        } else {  // WTYPE == 8 (Q8_0)
+            device const q4_block_q8_0* br = reinterpret_cast<device const q4_block_q8_0*>(w_up) + r * 8ul;
+            q4_q80_dot_block<MAXR>(br + lid, lid, slo4, rows, part);
         }
 
+#pragma clang loop unroll(full)
         for (int t = 0; t < MAXR; ++t) {
             if (t >= rows) break;
-            const float sdot = dot(wv[0], float4(sq[t][qbase + 0u])) + dot(wv[1], float4(sq[t][qbase + 1u])) +
-                               dot(wv[2], float4(sq[t][qbase + 2u])) + dot(wv[3], float4(sq[t][qbase + 3u]));
-            const float dx = sd[t][blk_idx];
-            float part;
-            if (WTYPE == 14) {
-                part = (k_scale * dx) * fma(-32.0f, float(sqs[t][il]), sdot);
-            } else if (WTYPE == 8) {
-                part = (k_scale * dx) * sdot;
-            } else {
-                part = dx * fma(k_scale, sdot, -k_min * float(sqs[t][il]));
-            }
-            part += simd_shuffle_xor(part, 8u);
-            part += simd_shuffle_xor(part, 4u);
-            part += simd_shuffle_xor(part, 2u);
-            part += simd_shuffle_xor(part, 1u);
-            if (il == 0) {
-                const float xv = gr_xn[(ulong(t) * 4ul + ulong(s)) * ulong(n_embd) + ulong(col)];
-                acc[t] = fma(xv, q4_sig(part), acc[t]);
-            }
+            float p = part[t];
+            p += simd_shuffle_xor(p, 4u);
+            p += simd_shuffle_xor(p, 2u);
+            p += simd_shuffle_xor(p, 1u);
+            if (lid == s) my_gate[t] = p;
         }
     }
-    if (il == 0) {
+
+    // Parallel 4-lane sigmoid(gate) * gr_xn + 4-stream mean across lanes lid = 0..3.
+    if (lid < 4u) {
+#pragma clang loop unroll(full)
         for (int t = 0; t < MAXR; ++t) {
             if (t >= rows) break;
-            out_blk[t][ch] = acc[t] * 0.25f;
+            const float xv = gr_xn[(ulong(t) * 4ul + ulong(lid)) * ulong(n_embd) + ulong(col)];
+            float v = xv * q4_sig(my_gate[t]);
+            v += simd_shuffle_xor(v, 2u);
+            v += simd_shuffle_xor(v, 1u);
+            if (lid == 0u) out_blk[t][ch] = v * 0.25f;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Step 3: First `rows` SIMD groups write out[t, c0..c0+31] and (optionally) quantize to Q8_1.
+    // Step 3: Write out[t, c0..c0+31] and (optionally) quantize to Q8_1 with zero atomics/fences.
     const uint warp = tid >> 5u;
     const uint lane = tid & 31u;
     if (int(warp) < rows) {
         const float v = out_blk[warp][lane];
-        out[ulong(warp) * ulong(n_embd) + ulong(c0) + lane] = v;
+        out[ulong(warp) * ulong(n_embd) + ulong(c0) + ulong(lane)] = v;
         if (QUANT) {
             device uchar* q_row = static_cast<device uchar*>(a.p[4]) + ulong(warp) * ulong(n_embd >> 5) * 36ul;
             q8_put(q_row, c0 + int(lane), v);
@@ -1937,203 +2161,511 @@ kernel void q4_gr_up_gate_mean_kernel(constant Q4Args& a [[buffer(0)]],
     }
 }
 
-template [[host_name("q4_gr_up_q6_K_0")]] kernel decltype(q4_gr_up_gate_mean_kernel<14, false, 4>) q4_gr_up_gate_mean_kernel<14, false, 4>;
-template [[host_name("q4_gr_up_q6_K_1")]] kernel decltype(q4_gr_up_gate_mean_kernel<14, true, 4>)  q4_gr_up_gate_mean_kernel<14, true, 4>;
-template [[host_name("q4_gr_up_q8_0_0")]] kernel decltype(q4_gr_up_gate_mean_kernel<8, false, 4>)  q4_gr_up_gate_mean_kernel<8, false, 4>;
-template [[host_name("q4_gr_up_q8_0_1")]] kernel decltype(q4_gr_up_gate_mean_kernel<8, true, 4>)   q4_gr_up_gate_mean_kernel<8, true, 4>;
-template [[host_name("q4_gr_up_q4_K_0")]] kernel decltype(q4_gr_up_gate_mean_kernel<12, false, 4>) q4_gr_up_gate_mean_kernel<12, false, 4>;
-template [[host_name("q4_gr_up_q4_K_1")]] kernel decltype(q4_gr_up_gate_mean_kernel<12, true, 4>)  q4_gr_up_gate_mean_kernel<12, true, 4>;
-template [[host_name("q4_gr_up_q6_K_r8_0")]] kernel decltype(q4_gr_up_gate_mean_kernel<14, false, 8>) q4_gr_up_gate_mean_kernel<14, false, 8>;
-template [[host_name("q4_gr_up_q6_K_r8_1")]] kernel decltype(q4_gr_up_gate_mean_kernel<14, true, 8>)  q4_gr_up_gate_mean_kernel<14, true, 8>;
-template [[host_name("q4_gr_up_q8_0_r8_0")]] kernel decltype(q4_gr_up_gate_mean_kernel<8, false, 8>)  q4_gr_up_gate_mean_kernel<8, false, 8>;
-template [[host_name("q4_gr_up_q8_0_r8_1")]] kernel decltype(q4_gr_up_gate_mean_kernel<8, true, 8>)   q4_gr_up_gate_mean_kernel<8, true, 8>;
-template [[host_name("q4_gr_up_q4_K_r8_0")]] kernel decltype(q4_gr_up_gate_mean_kernel<12, false, 8>) q4_gr_up_gate_mean_kernel<12, false, 8>;
-template [[host_name("q4_gr_up_q4_K_r8_1")]] kernel decltype(q4_gr_up_gate_mean_kernel<12, true, 8>)  q4_gr_up_gate_mean_kernel<12, true, 8>;
+#define Q4_GR_UP_INST(name, wt) \
+    template [[host_name("q4_gr_up_" #name "_r1_0")]] kernel decltype(q4_gr_up_gate_mean_kernel<wt, false, 1>) q4_gr_up_gate_mean_kernel<wt, false, 1>; \
+    template [[host_name("q4_gr_up_" #name "_r1_1")]] kernel decltype(q4_gr_up_gate_mean_kernel<wt, true, 1>)  q4_gr_up_gate_mean_kernel<wt, true, 1>; \
+    template [[host_name("q4_gr_up_" #name "_r2_0")]] kernel decltype(q4_gr_up_gate_mean_kernel<wt, false, 2>) q4_gr_up_gate_mean_kernel<wt, false, 2>; \
+    template [[host_name("q4_gr_up_" #name "_r2_1")]] kernel decltype(q4_gr_up_gate_mean_kernel<wt, true, 2>)  q4_gr_up_gate_mean_kernel<wt, true, 2>; \
+    template [[host_name("q4_gr_up_" #name "_r4_0")]] kernel decltype(q4_gr_up_gate_mean_kernel<wt, false, 4>) q4_gr_up_gate_mean_kernel<wt, false, 4>; \
+    template [[host_name("q4_gr_up_" #name "_r4_1")]] kernel decltype(q4_gr_up_gate_mean_kernel<wt, true, 4>)  q4_gr_up_gate_mean_kernel<wt, true, 4>; \
+    template [[host_name("q4_gr_up_" #name "_r8_0")]] kernel decltype(q4_gr_up_gate_mean_kernel<wt, false, 8>) q4_gr_up_gate_mean_kernel<wt, false, 8>; \
+    template [[host_name("q4_gr_up_" #name "_r8_1")]] kernel decltype(q4_gr_up_gate_mean_kernel<wt, true, 8>)  q4_gr_up_gate_mean_kernel<wt, true, 8>;
+Q4_GR_UP_INST(q6_K, 14)
+Q4_GR_UP_INST(q8_0, 8)
+Q4_GR_UP_INST(q4_K, 12)
+#undef Q4_GR_UP_INST
 
-// ---- 8. Fused GR Down(+Inject) GEMV + Split + SiLU(/hc) + Wait-Free Last-TG-Wins Q8_1 Quantization ----
-// Grid: {n_out, 1, 1} (n_out = has_inject ? hc_lr + hc : hc_lr; e.g. 260 TGs saturating all 64 cores),
-// Threads: 128 (4 SIMD groups split-K across hc_dim, matching poly_mul_q8_0_k4 / poly_mulr2_q8_0_k4r4).
-// For QUANT=true, each 32-output block uses wait-free device-coherent atomic stores into `lo` plus a
-// self-resetting `q8_cnt[o >> 5]` counter so only the 32nd TG quantizes the 32-element block into `lo_xq`.
+// ---- 8. Lock-Free, Fence-Free Fused GR Down(+Inject) GEMV + Split + SiLU(/hc) ----
+// Grid: {ceil(n_out / NR), 1, 1}, Threads: 128 (4 SIMD groups split-K across hc_dim).
+// Shares xn_xq loads across NR output rows per TG and writes FP32 lo & inject with ZERO atomics/fences.
+// When a caller also requests Q8_1 lo_xq, q4_gr_lo_q8_kernel runs as a tiny 1-TG-per-row follow-up kernel.
 
-template <int WTYPE>
-inline void q4_down_decode_piece(device const uchar* w, ulong row_idx, ulong per, int start,
-                                 thread float4* wv, thread float& k_scale, thread float& k_min) {
-    if (WTYPE == 8) {
-        device const q4_block_q8_0* b = reinterpret_cast<device const q4_block_q8_0*>(w) + row_idx * per + ulong(start >> 5);
-        device const ushort* q = reinterpret_cast<device const ushort*>(b->qs + (start & 16));
+template <int MAX_T>
+static inline void q4_down_q8_piece_multi(device const q4_block_q8_0* w_row, ulong blk, uint half_off,
+                                          device const uchar* xn_xq, ulong xn_row_bytes,
+                                          int rows, thread float* acc) {
+    device const q4_block_q8_0* b = w_row + blk;
+    const float dw = float(b->d);
+    device const packed_ushort4* wp = reinterpret_cast<device const packed_ushort4*>(b->qs + half_off);
+    const ushort4 u0 = ushort4(wp[0]);
+    const ushort4 u1 = ushort4(wp[1]);
+    const float4 w0 = float4(as_type<char4>(u0.xy));
+    const float4 w1 = float4(as_type<char4>(u0.zw));
+    const float4 w2 = float4(as_type<char4>(u1.xy));
+    const float4 w3 = float4(as_type<char4>(u1.zw));
+    const ulong x_blk_off = blk * 36ul;
 #pragma clang loop unroll(full)
-        for (int i = 0; i < 4; ++i) {
-            const char2 c0_b = as_type<char2>(q[2 * i]);
-            const char2 c1_b = as_type<char2>(q[2 * i + 1]);
-            wv[i] = float4(float(c0_b.x), float(c0_b.y), float(c1_b.x), float(c1_b.y));
-        }
-        k_scale = float(b->d);
-        k_min = 0.0f;
-    } else if (WTYPE == 12) {
-        const short il = short((start & 255) >> 4);
-        device const q4_block_q4_K* b = reinterpret_cast<device const q4_block_q4_K*>(w) + row_idx * per + ulong(start >> 8);
-        const uchar2 sc = q4_k4_scale_min((il / 4) * 2, (il & 3) / 2, b->scales);
-        device const uint* q = reinterpret_cast<device const uint*>(b->qs + (il / 4) * 32 + 16 * (il & 1));
-        const uint sh = (il & 2) ? 4u : 0u;
-#pragma clang loop unroll(full)
-        for (int i = 0; i < 4; ++i) {
-            wv[i] = float4(as_type<uchar4>((q[i] >> sh) & 0x0F0F0F0Fu));
-        }
-        k_scale = float(b->d) * float(sc[0]);
-        k_min = float(b->dmin) * float(sc[1]);
-    } else {  // WTYPE == 14 (Q6_K)
-        const short il = short((start & 255) >> 4);
-        device const q4_block_q6_K* b = reinterpret_cast<device const q4_block_q6_K*>(w) + row_idx * per + ulong(start >> 8);
-        device const ushort* ql = reinterpret_cast<device const ushort*>(b->ql) + 32 * (il / 8) + 16 * ((il / 2) & 1) + 8 * (il & 1);
-        device const ushort* qh = reinterpret_cast<device const ushort*>(b->qh) + 16 * (il / 8) + 8 * (il & 1);
-        const float sc = float(b->scales[(il & 1) + 2 * (il / 2)]);
-        const short kk = (il / 2) & 3;
-        const uint mask1 = kk > 1 ? (kk > 2 ? 0xC0C0C0C0u : 0x30303030u) : (kk > 0 ? 0x0C0C0C0Cu : 0x03030303u);
-        const uint mask2 = kk > 1 ? 0xF0F0F0F0u : 0x0F0F0F0Fu;
-        const uint shr_h = kk > 2 ? 2u : 0u;
-        const uint shl_h = kk > 1 ? 0u : (kk > 0 ? 2u : 4u);
-        const uint shr_l = kk > 1 ? 4u : 0u;
-#pragma clang loop unroll(full)
-        for (int i = 0; i < 4; ++i) {
-            const uint low = (uint(ql[2 * i]) | (uint(ql[2 * i + 1]) << 16u)) & mask2;
-            const uint high = (uint(qh[2 * i]) | (uint(qh[2 * i + 1]) << 16u)) & mask1;
-            wv[i] = float4(as_type<uchar4>(((high << shl_h) >> shr_h) | (low >> shr_l)));
-        }
-        k_scale = float(b->d) * sc;
-        k_min = 0.0f;
+    for (int t = 0; t < MAX_T; ++t) {
+        if (t >= rows) break;
+        device const uchar* xb = xn_xq + ulong(t) * xn_row_bytes + x_blk_off;
+        const float dx = float(*reinterpret_cast<device const half*>(xb));
+        const uint4 xu = uint4(*reinterpret_cast<device const packed_uint4*>(xb + 4u + half_off));
+        const float s = dot(w0, float4(as_type<char4>(xu.x)))
+                      + dot(w1, float4(as_type<char4>(xu.y)))
+                      + dot(w2, float4(as_type<char4>(xu.z)))
+                      + dot(w3, float4(as_type<char4>(xu.w)));
+        acc[t] = fma(dw * dx, s, acc[t]);
     }
 }
 
-template <int WTYPE>
-inline float q4_down_apply_piece(thread const float4* wv, float k_scale, float k_min,
-                                 float4 xq0, float4 xq1, float4 xq2, float4 xq3, float dx, float xsum) {
-    const float sdot = dot(wv[0], xq0) + dot(wv[1], xq1) + dot(wv[2], xq2) + dot(wv[3], xq3);
-    if (WTYPE == 8) {
-        return (k_scale * dx) * sdot;
-    } else if (WTYPE == 12) {
-        return dx * fma(k_scale, sdot, -k_min * xsum);
-    } else {
-        return (k_scale * dx) * fma(-32.0f, xsum, sdot);
+template <int MAX_T>
+static inline void q4_down_q4k_row(device const q4_block_q4_K* b, uint blk, uint j, uint h,
+                                   device const uchar* xn_xq, ulong xn_row_bytes,
+                                   int rows, thread float* acc) {
+    float dl_lo, ml_lo, dl_hi, ml_hi;
+    q4_k4_hdr_decode(b, j, dl_lo, ml_lo, dl_hi, ml_hi);
+    const uint4 qv = uint4(*reinterpret_cast<device const packed_uint4*>(b->qs + j * 32u + h * 16u));
+    const ulong x_off_lo = ulong(blk * 8u + j * 2u) * 36ul;
+    const ulong x_off_hi = x_off_lo + 36ul;
+    {
+        const float4 w0 = float4(as_type<uchar4>(qv.x & 0x0F0F0F0Fu));
+        const float4 w1 = float4(as_type<uchar4>(qv.y & 0x0F0F0F0Fu));
+        const float4 w2 = float4(as_type<uchar4>(qv.z & 0x0F0F0F0Fu));
+        const float4 w3 = float4(as_type<uchar4>(qv.w & 0x0F0F0F0Fu));
+#pragma clang loop unroll(full)
+        for (int t = 0; t < MAX_T; ++t) {
+            if (t >= rows) break;
+            device const uchar* xb = xn_xq + ulong(t) * xn_row_bytes + x_off_lo;
+            const float dx = float(*reinterpret_cast<device const half*>(xb));
+            const uint4 xu = uint4(reinterpret_cast<device const packed_uint4*>(xb + 4u)[h]);
+            const float4 x0 = float4(as_type<char4>(xu.x)), x1 = float4(as_type<char4>(xu.y));
+            const float4 x2 = float4(as_type<char4>(xu.z)), x3 = float4(as_type<char4>(xu.w));
+            const float xsum = dot((x0 + x1) + (x2 + x3), float4(1.0f));
+            const float sdot = dot(w0, x0) + dot(w1, x1) + dot(w2, x2) + dot(w3, x3);
+            acc[t] = fma(dx, fma(dl_lo, sdot, ml_lo * xsum), acc[t]);
+        }
+    }
+    {
+        const float4 w0 = float4(as_type<uchar4>((qv.x >> 4u) & 0x0F0F0F0Fu));
+        const float4 w1 = float4(as_type<uchar4>((qv.y >> 4u) & 0x0F0F0F0Fu));
+        const float4 w2 = float4(as_type<uchar4>((qv.z >> 4u) & 0x0F0F0F0Fu));
+        const float4 w3 = float4(as_type<uchar4>((qv.w >> 4u) & 0x0F0F0F0Fu));
+#pragma clang loop unroll(full)
+        for (int t = 0; t < MAX_T; ++t) {
+            if (t >= rows) break;
+            device const uchar* xb = xn_xq + ulong(t) * xn_row_bytes + x_off_hi;
+            const float dx = float(*reinterpret_cast<device const half*>(xb));
+            const uint4 xu = uint4(reinterpret_cast<device const packed_uint4*>(xb + 4u)[h]);
+            const float4 x0 = float4(as_type<char4>(xu.x)), x1 = float4(as_type<char4>(xu.y));
+            const float4 x2 = float4(as_type<char4>(xu.z)), x3 = float4(as_type<char4>(xu.w));
+            const float xsum = dot((x0 + x1) + (x2 + x3), float4(1.0f));
+            const float sdot = dot(w0, x0) + dot(w1, x1) + dot(w2, x2) + dot(w3, x3);
+            acc[t] = fma(dx, fma(dl_hi, sdot, ml_hi * xsum), acc[t]);
+        }
     }
 }
 
-template <int WTYPE, bool QUANT, int MAX_T>
-kernel void q4_gr_down_silu_quant_kernel(constant Q4Args& a [[buffer(0)]],
-                                         uint o [[threadgroup_position_in_grid]],
-                                         uint tid [[thread_index_in_threadgroup]]) {
+template <int MAX_T>
+static inline void q4_down_q6k_row(device const q4_block_q6_K* b, uint blk, uint h, uint g,
+                                   device const uchar* xn_xq, ulong xn_row_bytes,
+                                   int rows, thread float* acc) {
+    const uint is = g >> 1u;
+    const uint l0 = g * 8u;
+    const ushort4 ql0 = ushort4(*reinterpret_cast<device const packed_ushort4*>(b->ql + 64u * h + l0));
+    const ushort4 ql1 = ushort4(*reinterpret_cast<device const packed_ushort4*>(b->ql + 64u * h + 32u + l0));
+    const ushort4 qh0 = ushort4(*reinterpret_cast<device const packed_ushort4*>(b->qh + 32u * h + l0));
+    const uint ql0_a = as_type<uint>(ql0.xy), ql0_b = as_type<uint>(ql0.zw);
+    const uint ql1_a = as_type<uint>(ql1.xy), ql1_b = as_type<uint>(ql1.zw);
+    const uint qh0_a = as_type<uint>(qh0.xy), qh0_b = as_type<uint>(qh0.zw);
+    const float d = float(b->d);
+    const float sc0 = d * float(b->scales[8u * h + is + 0u]);
+    const float sc2 = d * float(b->scales[8u * h + is + 2u]);
+    const float sc4 = d * float(b->scales[8u * h + is + 4u]);
+    const float sc6 = d * float(b->scales[8u * h + is + 6u]);
+    const ulong xb_base = ulong(blk * 8u + h * 4u) * 36ul;
+
+    {
+        const float4 wa = float4(as_type<char4>((ql0_a & 0x0F0F0F0Fu) | ((qh0_a & 0x03030303u) << 4u)) - char4(32));
+        const float4 wb = float4(as_type<char4>((ql0_b & 0x0F0F0F0Fu) | ((qh0_b & 0x03030303u) << 4u)) - char4(32));
+#pragma clang loop unroll(full)
+        for (int t = 0; t < MAX_T; ++t) {
+            if (t >= rows) break;
+            device const uchar* xb = xn_xq + ulong(t) * xn_row_bytes + xb_base + 0ul;
+            const float dx = float(*reinterpret_cast<device const half*>(xb));
+            const uint2 xu = uint2(*reinterpret_cast<device const packed_uint2*>(xb + 4u + l0));
+            acc[t] = fma(sc0 * dx, dot(wa, float4(as_type<char4>(xu.x))) + dot(wb, float4(as_type<char4>(xu.y))), acc[t]);
+        }
+    }
+    {
+        const float4 wa = float4(as_type<char4>((ql1_a & 0x0F0F0F0Fu) | ((qh0_a & 0x0C0C0C0Cu) << 2u)) - char4(32));
+        const float4 wb = float4(as_type<char4>((ql1_b & 0x0F0F0F0Fu) | ((qh0_b & 0x0C0C0C0Cu) << 2u)) - char4(32));
+#pragma clang loop unroll(full)
+        for (int t = 0; t < MAX_T; ++t) {
+            if (t >= rows) break;
+            device const uchar* xb = xn_xq + ulong(t) * xn_row_bytes + xb_base + 36ul;
+            const float dx = float(*reinterpret_cast<device const half*>(xb));
+            const uint2 xu = uint2(*reinterpret_cast<device const packed_uint2*>(xb + 4u + l0));
+            acc[t] = fma(sc2 * dx, dot(wa, float4(as_type<char4>(xu.x))) + dot(wb, float4(as_type<char4>(xu.y))), acc[t]);
+        }
+    }
+    {
+        const float4 wa = float4(as_type<char4>(((ql0_a >> 4u) & 0x0F0F0F0Fu) | (qh0_a & 0x30303030u)) - char4(32));
+        const float4 wb = float4(as_type<char4>(((ql0_b >> 4u) & 0x0F0F0F0Fu) | (qh0_b & 0x30303030u)) - char4(32));
+#pragma clang loop unroll(full)
+        for (int t = 0; t < MAX_T; ++t) {
+            if (t >= rows) break;
+            device const uchar* xb = xn_xq + ulong(t) * xn_row_bytes + xb_base + 72ul;
+            const float dx = float(*reinterpret_cast<device const half*>(xb));
+            const uint2 xu = uint2(*reinterpret_cast<device const packed_uint2*>(xb + 4u + l0));
+            acc[t] = fma(sc4 * dx, dot(wa, float4(as_type<char4>(xu.x))) + dot(wb, float4(as_type<char4>(xu.y))), acc[t]);
+        }
+    }
+    {
+        const float4 wa = float4(as_type<char4>(((ql1_a >> 4u) & 0x0F0F0F0Fu) | ((qh0_a & 0xC0C0C0C0u) >> 2u)) - char4(32));
+        const float4 wb = float4(as_type<char4>(((ql1_b >> 4u) & 0x0F0F0F0Fu) | ((qh0_b & 0xC0C0C0C0u) >> 2u)) - char4(32));
+#pragma clang loop unroll(full)
+        for (int t = 0; t < MAX_T; ++t) {
+            if (t >= rows) break;
+            device const uchar* xb = xn_xq + ulong(t) * xn_row_bytes + xb_base + 108ul;
+            const float dx = float(*reinterpret_cast<device const half*>(xb));
+            const uint2 xu = uint2(*reinterpret_cast<device const packed_uint2*>(xb + 4u + l0));
+            acc[t] = fma(sc6 * dx, dot(wa, float4(as_type<char4>(xu.x))) + dot(wb, float4(as_type<char4>(xu.y))), acc[t]);
+        }
+    }
+}
+
+template <int WTYPE, int MAX_T, int NR>
+kernel void q4_gr_down_silu_kernel(constant Q4Args& a [[buffer(0)]],
+                                   uint tg [[threadgroup_position_in_grid]],
+                                   uint tid [[thread_index_in_threadgroup]]) {
     const int hc_dim = a.n[0];
     const int hc_lr = a.n[1];
     const int hc = a.n[2];
     const int rows = a.n[3];
+    const int n_out = a.n[4];
     const uint warp = tid >> 5u;
     const uint lane = tid & 31u;
+
+    const uint o0 = tg * uint(NR);
+    const int nr = min(NR, n_out - int(o0));
 
     device const uchar* w = static_cast<device const uchar*>(a.p[0]);
     device const uchar* xn_xq = static_cast<device const uchar*>(a.p[1]);
     device float* lo = static_cast<device float*>(a.p[2]);
+    device float* inject = static_cast<device float*>(a.p[4]);
     const ulong per = (WTYPE == 8) ? ulong(hc_dim >> 5) : ulong(hc_dim >> 8);
     const ulong xn_row_bytes = ulong(hc_dim >> 5) * 36ul;
 
-    float acc[MAX_T];
+    float acc[NR][MAX_T];
 #pragma clang loop unroll(full)
-    for (int t = 0; t < MAX_T; ++t) acc[t] = 0.0f;
+    for (int r = 0; r < NR; ++r) {
+#pragma clang loop unroll(full)
+        for (int t = 0; t < MAX_T; ++t) acc[r][t] = 0.0f;
+    }
 
-    // 128 threads split-K across hc_dim (2048 elements/step), reading each weight block ONCE across all rows.
-    for (int start = int(tid) * 16; start < hc_dim; start += 128 * 16) {
-        float4 wv[4];
-        float k_scale = 0.0f, k_min = 0.0f;
-        q4_down_decode_piece<WTYPE>(w, ulong(o), per, start, wv, k_scale, k_min);
-        const ulong x_blk_off = ulong(start >> 5) * 36ul;
-        const uint x_half_off = uint(start & 16);
+    if (WTYPE == 8) {
+        // Contiguous 16-element stride across 128 threads (544-byte dense SIMD wave, zero cache-line skipping).
+        device const q4_block_q8_0* w_q8 = reinterpret_cast<device const q4_block_q8_0*>(w) + ulong(o0) * per;
+        if (MAX_T == 1) {
+            for (int start = int(tid) * 16; start < hc_dim; start += 128 * 16) {
+                const ulong blk = ulong(start >> 5);
+                const uint half_off = uint(start & 16);
+                device const uchar* xb = xn_xq + blk * 36ul;
+                const float dx = float(*reinterpret_cast<device const half*>(xb));
+                const uint4 xu = uint4(*reinterpret_cast<device const packed_uint4*>(xb + 4u + half_off));
+                const float4 x0 = float4(as_type<char4>(xu.x));
+                const float4 x1 = float4(as_type<char4>(xu.y));
+                const float4 x2 = float4(as_type<char4>(xu.z));
+                const float4 x3 = float4(as_type<char4>(xu.w));
+#pragma clang loop unroll(full)
+                for (int r = 0; r < NR; ++r) {
+                    if (r >= nr) break;
+                    device const q4_block_q8_0* br = w_q8 + ulong(r) * per + blk;
+                    device const packed_ushort4* wp = reinterpret_cast<device const packed_ushort4*>(br->qs + half_off);
+                    const ushort4 u0 = ushort4(wp[0]);
+                    const ushort4 u1 = ushort4(wp[1]);
+                    const float s = dot(float4(as_type<char4>(u0.xy)), x0)
+                                  + dot(float4(as_type<char4>(u0.zw)), x1)
+                                  + dot(float4(as_type<char4>(u1.xy)), x2)
+                                  + dot(float4(as_type<char4>(u1.zw)), x3);
+                    acc[r][0] = fma(float(br->d) * dx, s, acc[r][0]);
+                }
+            }
+        } else if (MAX_T == 2) {
+            for (int start = int(tid) * 16; start < hc_dim; start += 128 * 16) {
+                const ulong blk = ulong(start >> 5);
+                const uint half_off = uint(start & 16);
+                device const uchar* xb0 = xn_xq + blk * 36ul;
+                const float dx0 = float(*reinterpret_cast<device const half*>(xb0));
+                const uint4 xu0 = uint4(*reinterpret_cast<device const packed_uint4*>(xb0 + 4u + half_off));
+                const float4 x00 = float4(as_type<char4>(xu0.x)), x01 = float4(as_type<char4>(xu0.y));
+                const float4 x02 = float4(as_type<char4>(xu0.z)), x03 = float4(as_type<char4>(xu0.w));
+                device const uchar* xb1 = xb0 + xn_row_bytes;
+                const float dx1 = float(*reinterpret_cast<device const half*>(xb1));
+                const uint4 xu1 = uint4(*reinterpret_cast<device const packed_uint4*>(xb1 + 4u + half_off));
+                const float4 x10 = float4(as_type<char4>(xu1.x)), x11 = float4(as_type<char4>(xu1.y));
+                const float4 x12 = float4(as_type<char4>(xu1.z)), x13 = float4(as_type<char4>(xu1.w));
+#pragma clang loop unroll(full)
+                for (int r = 0; r < NR; ++r) {
+                    if (r >= nr) break;
+                    device const q4_block_q8_0* br = w_q8 + ulong(r) * per + blk;
+                    device const packed_ushort4* wp = reinterpret_cast<device const packed_ushort4*>(br->qs + half_off);
+                    const ushort4 u0 = ushort4(wp[0]);
+                    const ushort4 u1 = ushort4(wp[1]);
+                    const float4 w0 = float4(as_type<char4>(u0.xy));
+                    const float4 w1 = float4(as_type<char4>(u0.zw));
+                    const float4 w2 = float4(as_type<char4>(u1.xy));
+                    const float4 w3 = float4(as_type<char4>(u1.zw));
+                    const float dw = float(br->d);
+                    acc[r][0] = fma(dw * dx0, dot(w0, x00) + dot(w1, x01) + dot(w2, x02) + dot(w3, x03), acc[r][0]);
+                    acc[r][1] = fma(dw * dx1, dot(w0, x10) + dot(w1, x11) + dot(w2, x12) + dot(w3, x13), acc[r][1]);
+                }
+            }
+        } else {
+            for (int start = int(tid) * 16; start < hc_dim; start += 128 * 16) {
+                const ulong blk = ulong(start >> 5);
+                const uint half_off = uint(start & 16);
+#pragma clang loop unroll(full)
+                for (int r = 0; r < NR; ++r) {
+                    if (r >= nr) break;
+                    q4_down_q8_piece_multi<MAX_T>(w_q8 + ulong(r) * per, blk, half_off, xn_xq, xn_row_bytes, rows, acc[r]);
+                }
+            }
+        }
+    } else if (WTYPE == 12) {
+        const uint nchunks = uint(hc_dim >> 5); // 8 chunks per 256-elem block
+        device const q4_block_q4_K* w_q4k = reinterpret_cast<device const q4_block_q4_K*>(w) + ulong(o0) * per;
+        if (MAX_T == 1) {
+            for (uint p = tid; p < nchunks; p += 128u) {
+                const uint blk = p >> 3u;
+                const uint j = (p >> 1u) & 3u;
+                const uint h = p & 1u;
+                const ulong x_off_lo = ulong(blk * 8u + j * 2u) * 36ul;
+                device const uchar* xbl = xn_xq + x_off_lo;
+                const float dxl = float(*reinterpret_cast<device const half*>(xbl));
+                const uint4 xul = uint4(reinterpret_cast<device const packed_uint4*>(xbl + 4u)[h]);
+                const float4 xl0 = float4(as_type<char4>(xul.x)), xl1 = float4(as_type<char4>(xul.y));
+                const float4 xl2 = float4(as_type<char4>(xul.z)), xl3 = float4(as_type<char4>(xul.w));
+                const float xsum_l = dot((xl0 + xl1) + (xl2 + xl3), float4(1.0f));
+
+                device const uchar* xbh = xbl + 36ul;
+                const float dxh = float(*reinterpret_cast<device const half*>(xbh));
+                const uint4 xuh = uint4(reinterpret_cast<device const packed_uint4*>(xbh + 4u)[h]);
+                const float4 xh0 = float4(as_type<char4>(xuh.x)), xh1 = float4(as_type<char4>(xuh.y));
+                const float4 xh2 = float4(as_type<char4>(xuh.z)), xh3 = float4(as_type<char4>(xuh.w));
+                const float xsum_h = dot((xh0 + xh1) + (xh2 + xh3), float4(1.0f));
+
+#pragma clang loop unroll(full)
+                for (int r = 0; r < NR; ++r) {
+                    if (r >= nr) break;
+                    device const q4_block_q4_K* br = w_q4k + ulong(r) * per + ulong(blk);
+                    float dl_l, ml_l, dl_h, ml_h;
+                    q4_k4_hdr_decode(br, j, dl_l, ml_l, dl_h, ml_h);
+                    const uint4 qv = uint4(*reinterpret_cast<device const packed_uint4*>(br->qs + j * 32u + h * 16u));
+                    const float sdot_l = dot(float4(as_type<uchar4>(qv.x & 0x0F0F0F0Fu)), xl0)
+                                       + dot(float4(as_type<uchar4>(qv.y & 0x0F0F0F0Fu)), xl1)
+                                       + dot(float4(as_type<uchar4>(qv.z & 0x0F0F0F0Fu)), xl2)
+                                       + dot(float4(as_type<uchar4>(qv.w & 0x0F0F0F0Fu)), xl3);
+                    const float sdot_h = dot(float4(as_type<uchar4>((qv.x >> 4u) & 0x0F0F0F0Fu)), xh0)
+                                       + dot(float4(as_type<uchar4>((qv.y >> 4u) & 0x0F0F0F0Fu)), xh1)
+                                       + dot(float4(as_type<uchar4>((qv.z >> 4u) & 0x0F0F0F0Fu)), xh2)
+                                       + dot(float4(as_type<uchar4>((qv.w >> 4u) & 0x0F0F0F0Fu)), xh3);
+                    acc[r][0] = fma(dxl, fma(dl_l, sdot_l, ml_l * xsum_l),
+                                fma(dxh, fma(dl_h, sdot_h, ml_h * xsum_h), acc[r][0]));
+                }
+            }
+        } else {
+            for (uint p = tid; p < nchunks; p += 128u) {
+                const uint blk = p >> 3u;
+                const uint j = (p >> 1u) & 3u;
+                const uint h = p & 1u;
+#pragma clang loop unroll(full)
+                for (int r = 0; r < NR; ++r) {
+                    if (r >= nr) break;
+                    q4_down_q4k_row<MAX_T>(w_q4k + ulong(r) * per + ulong(blk), blk, j, h, xn_xq, xn_row_bytes, rows, acc[r]);
+                }
+            }
+        }
+    } else {  // WTYPE == 14 (Q6_K)
+        const uint nchunks = uint(hc_dim >> 5); // 8 chunks per 256-elem block
+        device const q4_block_q6_K* w_q6k = reinterpret_cast<device const q4_block_q6_K*>(w) + ulong(o0) * per;
+        if (MAX_T == 1) {
+            for (uint p = tid; p < nchunks; p += 128u) {
+                const uint blk = p >> 3u;
+                const uint sub = p & 7u;
+                const uint h = sub >> 2u;
+                const uint g = sub & 3u;
+                const uint is = g >> 1u;
+                const uint l0 = g * 8u;
+                const ulong xb_base = ulong(blk * 8u + h * 4u) * 36ul;
+
+                device const uchar* xb0 = xn_xq + xb_base;
+                const float dx0 = float(*reinterpret_cast<device const half*>(xb0));
+                const uint2 xu0 = uint2(*reinterpret_cast<device const packed_uint2*>(xb0 + 4u + l0));
+                device const uchar* xb1 = xb0 + 36ul;
+                const float dx1 = float(*reinterpret_cast<device const half*>(xb1));
+                const uint2 xu1 = uint2(*reinterpret_cast<device const packed_uint2*>(xb1 + 4u + l0));
+                device const uchar* xb2 = xb0 + 72ul;
+                const float dx2 = float(*reinterpret_cast<device const half*>(xb2));
+                const uint2 xu2 = uint2(*reinterpret_cast<device const packed_uint2*>(xb2 + 4u + l0));
+                device const uchar* xb3 = xb0 + 108ul;
+                const float dx3 = float(*reinterpret_cast<device const half*>(xb3));
+                const uint2 xu3 = uint2(*reinterpret_cast<device const packed_uint2*>(xb3 + 4u + l0));
+
+#pragma clang loop unroll(full)
+                for (int r = 0; r < NR; ++r) {
+                    if (r >= nr) break;
+                    device const q4_block_q6_K* br = w_q6k + ulong(r) * per + ulong(blk);
+                    const ushort4 ql0 = ushort4(*reinterpret_cast<device const packed_ushort4*>(br->ql + 64u * h + l0));
+                    const ushort4 ql1 = ushort4(*reinterpret_cast<device const packed_ushort4*>(br->ql + 64u * h + 32u + l0));
+                    const ushort4 qh0 = ushort4(*reinterpret_cast<device const packed_ushort4*>(br->qh + 32u * h + l0));
+                    const uint ql0_a = as_type<uint>(ql0.xy), ql0_b = as_type<uint>(ql0.zw);
+                    const uint ql1_a = as_type<uint>(ql1.xy), ql1_b = as_type<uint>(ql1.zw);
+                    const uint qh0_a = as_type<uint>(qh0.xy), qh0_b = as_type<uint>(qh0.zw);
+                    const float d = float(br->d);
+                    float psum = 0.0f;
+                    psum = fma(d * float(br->scales[8u * h + is + 0u]) * dx0,
+                               dot(float4(as_type<char4>((ql0_a & 0x0F0F0F0Fu) | ((qh0_a & 0x03030303u) << 4u)) - char4(32)), float4(as_type<char4>(xu0.x)))
+                             + dot(float4(as_type<char4>((ql0_b & 0x0F0F0F0Fu) | ((qh0_b & 0x03030303u) << 4u)) - char4(32)), float4(as_type<char4>(xu0.y))), psum);
+                    psum = fma(d * float(br->scales[8u * h + is + 2u]) * dx1,
+                               dot(float4(as_type<char4>((ql1_a & 0x0F0F0F0Fu) | ((qh0_a & 0x0C0C0C0Cu) << 2u)) - char4(32)), float4(as_type<char4>(xu1.x)))
+                             + dot(float4(as_type<char4>((ql1_b & 0x0F0F0F0Fu) | ((qh0_b & 0x0C0C0C0Cu) << 2u)) - char4(32)), float4(as_type<char4>(xu1.y))), psum);
+                    psum = fma(d * float(br->scales[8u * h + is + 4u]) * dx2,
+                               dot(float4(as_type<char4>(((ql0_a >> 4u) & 0x0F0F0F0Fu) | (qh0_a & 0x30303030u)) - char4(32)), float4(as_type<char4>(xu2.x)))
+                             + dot(float4(as_type<char4>(((ql0_b >> 4u) & 0x0F0F0F0Fu) | (qh0_b & 0x30303030u)) - char4(32)), float4(as_type<char4>(xu2.y))), psum);
+                    psum = fma(d * float(br->scales[8u * h + is + 6u]) * dx3,
+                               dot(float4(as_type<char4>(((ql1_a >> 4u) & 0x0F0F0F0Fu) | ((qh0_a & 0xC0C0C0C0u) >> 2u)) - char4(32)), float4(as_type<char4>(xu3.x)))
+                             + dot(float4(as_type<char4>(((ql1_b >> 4u) & 0x0F0F0F0Fu) | ((qh0_b & 0xC0C0C0C0u) >> 2u)) - char4(32)), float4(as_type<char4>(xu3.y))), psum);
+                    acc[r][0] += psum;
+                }
+            }
+        } else if (MAX_T == 2) {
+            for (uint p = tid; p < nchunks; p += 128u) {
+                const uint blk = p >> 3u;
+                const uint sub = p & 7u;
+                const uint h = sub >> 2u;
+                const uint g = sub & 3u;
+                const uint is = g >> 1u;
+                const uint l0 = g * 8u;
+                const ulong xb_base = ulong(blk * 8u + h * 4u) * 36ul;
+
+                device const uchar* xb0 = xn_xq + xb_base;
+                const float dx0_0 = float(*reinterpret_cast<device const half*>(xb0));
+                const uint2 xu0_0 = uint2(*reinterpret_cast<device const packed_uint2*>(xb0 + 4u + l0));
+                const float dx1_0 = float(*reinterpret_cast<device const half*>(xb0 + 36ul));
+                const uint2 xu1_0 = uint2(*reinterpret_cast<device const packed_uint2*>(xb0 + 40u + l0));
+                const float dx2_0 = float(*reinterpret_cast<device const half*>(xb0 + 72ul));
+                const uint2 xu2_0 = uint2(*reinterpret_cast<device const packed_uint2*>(xb0 + 76u + l0));
+                const float dx3_0 = float(*reinterpret_cast<device const half*>(xb0 + 108ul));
+                const uint2 xu3_0 = uint2(*reinterpret_cast<device const packed_uint2*>(xb0 + 112u + l0));
+
+                device const uchar* xb1 = xb0 + xn_row_bytes;
+                const float dx0_1 = float(*reinterpret_cast<device const half*>(xb1));
+                const uint2 xu0_1 = uint2(*reinterpret_cast<device const packed_uint2*>(xb1 + 4u + l0));
+                const float dx1_1 = float(*reinterpret_cast<device const half*>(xb1 + 36ul));
+                const uint2 xu1_1 = uint2(*reinterpret_cast<device const packed_uint2*>(xb1 + 40u + l0));
+                const float dx2_1 = float(*reinterpret_cast<device const half*>(xb1 + 72ul));
+                const uint2 xu2_1 = uint2(*reinterpret_cast<device const packed_uint2*>(xb1 + 76u + l0));
+                const float dx3_1 = float(*reinterpret_cast<device const half*>(xb1 + 108ul));
+                const uint2 xu3_1 = uint2(*reinterpret_cast<device const packed_uint2*>(xb1 + 112u + l0));
+
+#pragma clang loop unroll(full)
+                for (int r = 0; r < NR; ++r) {
+                    if (r >= nr) break;
+                    device const q4_block_q6_K* br = w_q6k + ulong(r) * per + ulong(blk);
+                    const ushort4 ql0 = ushort4(*reinterpret_cast<device const packed_ushort4*>(br->ql + 64u * h + l0));
+                    const ushort4 ql1 = ushort4(*reinterpret_cast<device const packed_ushort4*>(br->ql + 64u * h + 32u + l0));
+                    const ushort4 qh0 = ushort4(*reinterpret_cast<device const packed_ushort4*>(br->qh + 32u * h + l0));
+                    const uint ql0_a = as_type<uint>(ql0.xy), ql0_b = as_type<uint>(ql0.zw);
+                    const uint ql1_a = as_type<uint>(ql1.xy), ql1_b = as_type<uint>(ql1.zw);
+                    const uint qh0_a = as_type<uint>(qh0.xy), qh0_b = as_type<uint>(qh0.zw);
+                    const float d = float(br->d);
+                    {
+                        const float sc = d * float(br->scales[8u * h + is + 0u]);
+                        const float4 wa = float4(as_type<char4>((ql0_a & 0x0F0F0F0Fu) | ((qh0_a & 0x03030303u) << 4u)) - char4(32));
+                        const float4 wb = float4(as_type<char4>((ql0_b & 0x0F0F0F0Fu) | ((qh0_b & 0x03030303u) << 4u)) - char4(32));
+                        acc[r][0] = fma(sc * dx0_0, dot(wa, float4(as_type<char4>(xu0_0.x))) + dot(wb, float4(as_type<char4>(xu0_0.y))), acc[r][0]);
+                        acc[r][1] = fma(sc * dx0_1, dot(wa, float4(as_type<char4>(xu0_1.x))) + dot(wb, float4(as_type<char4>(xu0_1.y))), acc[r][1]);
+                    }
+                    {
+                        const float sc = d * float(br->scales[8u * h + is + 2u]);
+                        const float4 wa = float4(as_type<char4>((ql1_a & 0x0F0F0F0Fu) | ((qh0_a & 0x0C0C0C0Cu) << 2u)) - char4(32));
+                        const float4 wb = float4(as_type<char4>((ql1_b & 0x0F0F0F0Fu) | ((qh0_b & 0x0C0C0C0Cu) << 2u)) - char4(32));
+                        acc[r][0] = fma(sc * dx1_0, dot(wa, float4(as_type<char4>(xu1_0.x))) + dot(wb, float4(as_type<char4>(xu1_0.y))), acc[r][0]);
+                        acc[r][1] = fma(sc * dx1_1, dot(wa, float4(as_type<char4>(xu1_1.x))) + dot(wb, float4(as_type<char4>(xu1_1.y))), acc[r][1]);
+                    }
+                    {
+                        const float sc = d * float(br->scales[8u * h + is + 4u]);
+                        const float4 wa = float4(as_type<char4>(((ql0_a >> 4u) & 0x0F0F0F0Fu) | (qh0_a & 0x30303030u)) - char4(32));
+                        const float4 wb = float4(as_type<char4>(((ql0_b >> 4u) & 0x0F0F0F0Fu) | (qh0_b & 0x30303030u)) - char4(32));
+                        acc[r][0] = fma(sc * dx2_0, dot(wa, float4(as_type<char4>(xu2_0.x))) + dot(wb, float4(as_type<char4>(xu2_0.y))), acc[r][0]);
+                        acc[r][1] = fma(sc * dx2_1, dot(wa, float4(as_type<char4>(xu2_1.x))) + dot(wb, float4(as_type<char4>(xu2_1.y))), acc[r][1]);
+                    }
+                    {
+                        const float sc = d * float(br->scales[8u * h + is + 6u]);
+                        const float4 wa = float4(as_type<char4>(((ql1_a >> 4u) & 0x0F0F0F0Fu) | ((qh0_a & 0xC0C0C0C0u) >> 2u)) - char4(32));
+                        const float4 wb = float4(as_type<char4>(((ql1_b >> 4u) & 0x0F0F0F0Fu) | ((qh0_b & 0xC0C0C0C0u) >> 2u)) - char4(32));
+                        acc[r][0] = fma(sc * dx3_0, dot(wa, float4(as_type<char4>(xu3_0.x))) + dot(wb, float4(as_type<char4>(xu3_0.y))), acc[r][0]);
+                        acc[r][1] = fma(sc * dx3_1, dot(wa, float4(as_type<char4>(xu3_1.x))) + dot(wb, float4(as_type<char4>(xu3_1.y))), acc[r][1]);
+                    }
+                }
+            }
+        } else {
+            for (uint p = tid; p < nchunks; p += 128u) {
+                const uint blk = p >> 3u;
+                const uint sub = p & 7u;
+                const uint h = sub >> 2u;
+                const uint g = sub & 3u;
+#pragma clang loop unroll(full)
+                for (int r = 0; r < NR; ++r) {
+                    if (r >= nr) break;
+                    q4_down_q6k_row<MAX_T>(w_q6k + ulong(r) * per + ulong(blk), blk, h, g, xn_xq, xn_row_bytes, rows, acc[r]);
+                }
+            }
+        }
+    }
+
+    threadgroup float s_red[NR][MAX_T][4];
+#pragma clang loop unroll(full)
+    for (int r = 0; r < NR; ++r) {
+        if (r >= nr) break;
 #pragma clang loop unroll(full)
         for (int t = 0; t < MAX_T; ++t) {
             if (t >= rows) break;
-            device const uchar* xb = xn_xq + ulong(t) * xn_row_bytes + x_blk_off;
-            const float dx = float(*reinterpret_cast<device const half*>(xb));
-            device const char4* xq = reinterpret_cast<device const char4*>(xb + 4u + x_half_off);
-            const float4 x0 = float4(xq[0]), x1 = float4(xq[1]), x2 = float4(xq[2]), x3 = float4(xq[3]);
-            float xsum = 0.0f;
-            if (WTYPE != 8) {
-                const float4 xs4 = (x0 + x1) + (x2 + x3);
-                xsum = (xs4.x + xs4.y) + (xs4.z + xs4.w);
-            }
-            acc[t] += q4_down_apply_piece<WTYPE>(wv, k_scale, k_min, x0, x1, x2, x3, dx, xsum);
+            const float ws = simd_sum(acc[r][t]);
+            if (lane == 0u) s_red[r][t][warp] = ws;
         }
-    }
-
-    threadgroup float s_red[MAX_T][4];
-#pragma clang loop unroll(full)
-    for (int t = 0; t < MAX_T; ++t) {
-        if (t >= rows) break;
-        const float ws = simd_sum(acc[t]);
-        if (lane == 0u) s_red[t][warp] = ws;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Inject rows [hc_lr, hc_lr + hc): write raw dot product (no 1/hc scaling, no SiLU, no counter).
-    if (o >= uint(hc_lr)) {
-        device float* inject = static_cast<device float*>(a.p[4]);
-        if (tid < uint(rows) && inject != nullptr) {
-            const float sum = (s_red[tid][0] + s_red[tid][1]) + (s_red[tid][2] + s_red[tid][3]);
-            inject[ulong(tid) * ulong(hc) + ulong(o - uint(hc_lr))] = sum;
-        }
-        return;
-    }
-
-    const float inv_hc = 1.0f / float(hc);
-    if (!QUANT) {
-        if (tid < uint(rows)) {
-            const float sum = (s_red[tid][0] + s_red[tid][1]) + (s_red[tid][2] + s_red[tid][3]);
-            const float v = sum * inv_hc;
-            lo[ulong(tid) * ulong(hc_lr) + ulong(o)] = v * q4_sig(v);
-        }
-        return;
-    }
-
-    // QUANT == true: wait-free device-coherent atomic stores + self-resetting last-TG-wins Q8_1 packing.
-    device atomic_uint* lo_u32 = reinterpret_cast<device atomic_uint*>(lo);
     if (tid < uint(rows)) {
-        const float sum = (s_red[tid][0] + s_red[tid][1]) + (s_red[tid][2] + s_red[tid][3]);
-        const float v = sum * inv_hc;
-        const float y = v * q4_sig(v);
-        atomic_store_explicit(&lo_u32[ulong(tid) * ulong(hc_lr) + ulong(o)], as_type<uint>(y), memory_order_relaxed);
+        const float inv_hc = 1.0f / float(hc);
+#pragma clang loop unroll(full)
+        for (int r = 0; r < NR; ++r) {
+            if (r >= nr) break;
+            const uint o = o0 + uint(r);
+            const float sum = (s_red[r][tid][0] + s_red[r][tid][1]) + (s_red[r][tid][2] + s_red[r][tid][3]);
+            if (o < uint(hc_lr)) {
+                const float v = sum * inv_hc;
+                lo[ulong(tid) * ulong(hc_lr) + ulong(o)] = v * q4_sig(v);
+            } else if (inject != nullptr) {
+                inject[ulong(tid) * ulong(hc) + ulong(o - uint(hc_lr))] = sum;
+            }
+        }
     }
-    threadgroup_barrier(mem_flags::mem_device);
-    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+}
 
-    threadgroup uint s_last;
-    const uint blk = o >> 5u;
-    device atomic_uint* q8_cnt = static_cast<device atomic_uint*>(a.p[5]);
-    if (tid == 0u) {
-        const uint prev = atomic_fetch_add_explicit(&q8_cnt[blk], 1u, memory_order_relaxed);
-        s_last = (prev == 31u) ? 1u : 0u;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (s_last == 0u) return;
-
-    if (tid == 0u) {
-        atomic_store_explicit(&q8_cnt[blk], 0u, memory_order_relaxed);
-    }
-    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
-
-    const uint g0 = blk << 5u;
-    const ulong n_lo_blocks = ulong(hc_lr >> 5);
-    for (int t = int(warp); t < rows; t += 4) {
-        const float val = as_type<float>(atomic_load_explicit(
-            &lo_u32[ulong(t) * ulong(hc_lr) + ulong(g0 + lane)], memory_order_relaxed));
-        device uchar* q_row = static_cast<device uchar*>(a.p[3]) + ulong(t) * n_lo_blocks * 36ul;
-        q8_put(q_row, int(g0 + lane), val);
+// Tiny lock-free, fence-free follow-up kernel to quantize FP32 lo [rows, hc_lr] to Q8_1 when a caller requests lo_xq != nullptr.
+// Grid: {rows, 1, 1}, Threads: 256 (8 SIMD groups calling q8_put directly).
+kernel void q4_gr_lo_q8_kernel(constant Q4Args& a [[buffer(0)]],
+                               uint t [[threadgroup_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]]) {
+    const int hc_lr = a.n[1];
+    device const float* lo = static_cast<device const float*>(a.p[2]) + ulong(t) * ulong(hc_lr);
+    device uchar* lo_xq = static_cast<device uchar*>(a.p[3]) + ulong(t) * ulong(hc_lr >> 5) * 36ul;
+    for (int k0 = 0; k0 < hc_lr; k0 += 256) {
+        const int k = k0 + int(tid);
+        if (k < hc_lr) {
+            q8_put(lo_xq, k, lo[k]);
+        }
     }
 }
 
 #define Q4_GR_DOWN_INST(name, wt) \
-    template [[host_name("q4_gr_down_" #name "_r1_0")]] kernel decltype(q4_gr_down_silu_quant_kernel<wt, false, 1>) q4_gr_down_silu_quant_kernel<wt, false, 1>; \
-    template [[host_name("q4_gr_down_" #name "_r1_1")]] kernel decltype(q4_gr_down_silu_quant_kernel<wt, true, 1>)  q4_gr_down_silu_quant_kernel<wt, true, 1>; \
-    template [[host_name("q4_gr_down_" #name "_r4_0")]] kernel decltype(q4_gr_down_silu_quant_kernel<wt, false, 4>) q4_gr_down_silu_quant_kernel<wt, false, 4>; \
-    template [[host_name("q4_gr_down_" #name "_r4_1")]] kernel decltype(q4_gr_down_silu_quant_kernel<wt, true, 4>)  q4_gr_down_silu_quant_kernel<wt, true, 4>; \
-    template [[host_name("q4_gr_down_" #name "_r8_0")]] kernel decltype(q4_gr_down_silu_quant_kernel<wt, false, 8>) q4_gr_down_silu_quant_kernel<wt, false, 8>; \
-    template [[host_name("q4_gr_down_" #name "_r8_1")]] kernel decltype(q4_gr_down_silu_quant_kernel<wt, true, 8>)  q4_gr_down_silu_quant_kernel<wt, true, 8>;
+    template [[host_name("q4_gr_down_" #name "_r1")]] kernel decltype(q4_gr_down_silu_kernel<wt, 1, 2>) q4_gr_down_silu_kernel<wt, 1, 2>; \
+    template [[host_name("q4_gr_down_" #name "_r2")]] kernel decltype(q4_gr_down_silu_kernel<wt, 2, 2>) q4_gr_down_silu_kernel<wt, 2, 2>; \
+    template [[host_name("q4_gr_down_" #name "_r4")]] kernel decltype(q4_gr_down_silu_kernel<wt, 4, 2>) q4_gr_down_silu_kernel<wt, 4, 2>; \
+    template [[host_name("q4_gr_down_" #name "_r8")]] kernel decltype(q4_gr_down_silu_kernel<wt, 8, 2>) q4_gr_down_silu_kernel<wt, 8, 2>;
 Q4_GR_DOWN_INST(q8_0, 8)
 Q4_GR_DOWN_INST(q4_K, 12)
 Q4_GR_DOWN_INST(q6_K, 14)
