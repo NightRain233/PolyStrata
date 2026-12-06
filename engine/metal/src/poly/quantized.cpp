@@ -319,9 +319,10 @@ bool mulr2_type(int t) {
 //   Apple10 gates MMA256 at >= 8192 outputs (128+ TGs, measured +53% to +116% on M5 Ultra).
 // - Q4_K / Q5_K: rows=2..8; Q6_K: rows=3..8 (rows=2 uses fast_r2); Q8_0: rows=4..8 (rows=2..3 use fast_r2/r3).
 bool use_mma256(int type,int rows,uint32_t total_no,int ni) {
-    const uint32_t min_no = is_apple10() ? 8192u : 2048u;
+    const bool a10 = is_apple10();
+    const uint32_t min_no = a10 ? 8192u : 2048u;
     if(total_no<min_no || (ni%256)!=0 || rows>8) return false;
-    if(type==12 || type==13) return rows>=2;
+    if(type==12 || type==13) return rows>=(a10?3:2);
     if(type==14) return rows>=3;
     if(type==8)  return rows>=4;
     return false;
@@ -348,7 +349,7 @@ void mulr_run(int type,const QArgs& a,void* s,size_t w_bytes) {
     }
     if(gpu::metal::optimize() && use_fast_mulr2(type,a.rows,uint32_t(a.no))) {
         const char* rsuf = a.rows==2 ? "_fast_r2" : (a.rows==3 ? "_fast_r3" : (a.rows==4 ? "_fast_r4" : "_fast_r8"));
-        const uint32_t nr_f = a.rows==2 ? 4u : 2u;
+        const uint32_t nr_f = (a.rows==2 && (type==14 || type==8)) ? 4u : 2u;
         const uint32_t nsg_f = 2u;
         const std::string kname = std::string("poly_mulr2_") + quant_name(type) + rsuf;
         dispatch("poly_quantized",source,kname.c_str(),a,s,{fast_grid_x(a,nr_f,nsg_f),1,1},nsg_f*32u,
@@ -575,7 +576,7 @@ void native_mmvq_many_rows(int t,const NativeMmvqMany& m,int ni,int rows,void* s
         gx = fast_grid_x(q,16u,4u);
     } else if(gpu::metal::optimize() && use_fast_mulr2(t,rows,total)) {
         const char* rsuf = rows==2 ? "_fast_r2" : (rows==3 ? "_fast_r3" : (rows==4 ? "_fast_r4" : "_fast_r8"));
-        const uint32_t nr_f = rows==2 ? 4u : 2u;
+        const uint32_t nr_f = (rows==2 && (t==14 || t==8)) ? 4u : 2u;
         const uint32_t nsg_f = 2u;
         kernel = std::string("poly_mulr2_") + quant_name(t) + rsuf;
         threads = nsg_f * 32u;
