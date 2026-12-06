@@ -225,7 +225,15 @@ kernel void poly_mul(constant QArgs& a [[buffer(0)]],uint3 group [[threadgroup_p
         no=int(outputs[mj]);
         yrow=0;
     }
-    else if(a.kind==1) { w=static_cast<device const uchar* device const*>(a.p[0])[static_cast<device int*>(a.p[3])[row]]+a.offset; }
+    else if(a.kind==1) {
+        const int eid=static_cast<device int*>(a.p[3])[row];
+        if(eid<0) {
+            const int o0=int(gx)*NR,nr=NR==1?1:min(NR,no-o0);
+            if(lane<uint(nr)) out_y[yrow*a.ystride+o0+lane]=0.0f;
+            return;
+        }
+        w=static_cast<device const uchar* device const*>(a.p[0])[eid]+a.offset;
+    }
     else if(a.kind==2 || a.kind==6) {
         if(a.kind==6 && a.p[4]) row+=static_cast<device int*>(a.p[4])[group.z];
         if(row>=uint(a.rows)) return;
@@ -587,6 +595,10 @@ kernel void poly_mul_k1(constant QArgs& a [[buffer(0)]],uint3 group [[threadgrou
     const int eid=static_cast<device int*>(a.p[3])[row];
     device float* out_y=static_cast<device float*>(a.p[2]);
     const int o0=(int(group.x)*NSG+int(warp))*NR;
+    if(eid<0) {
+        if(lane<uint(NR) && o0+int(lane)<a.no) out_y[ulong(row)*a.ystride+o0+lane]=0.0f;
+        return;
+    }
     threadgroup typename Lut::Storage lut;
     if(Lut::kHasLut) {
         Lut::load(lut,tid,uint(NSG*32));
@@ -823,6 +835,12 @@ kernel void poly_mul_k1g(constant QArgs& a [[buffer(0)]],uint3 group [[threadgro
     const int s0=grp->start[g], s1=grp->start[g+1];
     device float* out_y=static_cast<device float*>(a.p[2]);
     const int o0=(int(group.x)*NSG+int(warp))*NR;
+    if(eid<0) {
+        if(lane<uint(NR) && o0+int(lane)<a.no) {
+            for(int c=s0;c<s1;++c) out_y[ulong(grp->member[c])*a.ystride+o0+lane]=0.0f;
+        }
+        return;
+    }
     threadgroup typename Lut::Storage lut;
     if(Lut::kHasLut) {
         Lut::load(lut,tid,uint(NSG*32));

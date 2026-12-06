@@ -72,7 +72,13 @@ protected:
     void draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out) override;
     size_t recurrent_floats() const override;
     bool snaps_spread() const override { return !full_snaps_; }
-    bool bells() const override { return bells_on_; }
+    bool bells() const override {
+#if defined(STRATA_GPU_METAL)
+        return true;
+#else
+        return bells_on_;
+#endif
+    }
     bool bell_optin() const override { return bells_on_; }
     bool bell_early_ring() const override { return bells_on_; }
     bool whole_pdl() const override { return true; }

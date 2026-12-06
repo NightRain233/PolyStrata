@@ -202,14 +202,23 @@ void route_rows(const float* logits, int experts, int used, int rows, int gate, 
     if (rows <= 0) return;
     if (experts < 1 || experts > 512 || used < 1 || used > 32 || used > experts || gate < 0 || gate > 4)
         throw std::invalid_argument("invalid Metal expert routing shape");
+    auto map_ptr = [](const void* ptr) -> const void* {
+        if (!ptr) return nullptr;
+        void* mapped = nullptr;
+        auto rc = gpu::host_device_pointer_raw(&mapped, const_cast<void*>(ptr));
+        if (rc != gpu::kSuccess) throw std::runtime_error(gpu::error_string(rc));
+        return mapped;
+    };
     struct Args {
         const void* logits; const void* bias; const void* escale; void* ids; void* weights;
         int experts, used, rows, gate;
         float in_scale, w_scale;
         int norm;
-    } a{logits,bias,escale,ids,weights,experts,used,rows,gate,in_scale,w_scale,norm};
+    } a{map_ptr(logits), map_ptr(bias), map_ptr(escale),
+        const_cast<void*>(map_ptr(ids)), const_cast<void*>(map_ptr(weights)),
+        experts, used, rows, gate, in_scale, w_scale, norm};
     static_assert(sizeof(Args) == 72);
-    const void* refs[]={logits,bias,escale,ids,weights};
+    const void* refs[] = {a.logits, a.bias, a.escale, a.ids, a.weights};
     const gpu::metal::Access modes[5] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
                                           gpu::metal::Access::W, gpu::metal::Access::W};
     const size_t sizes[5] = {4ULL * size_t(experts) * size_t(rows), 4ULL * size_t(experts), 4ULL * size_t(experts),

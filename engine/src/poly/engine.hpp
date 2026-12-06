@@ -286,7 +286,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 14;
+constexpr uint32_t kPolyEngineAbiRev = 15;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -606,6 +606,9 @@ public:
     int step_rows_alone() const;
     /// Sequence `to` becomes what sequence `from` is: its position, state, rows and pictures, copied on the card.
     void copy_seq(int from, int to);
+    /// Whether Metal's MTLSharedEvent doorbell (which adds deferred CPU expert sums directly into fo_)
+    /// is valid for this architecture when --defer-rank >= 0.
+    virtual bool metal_bell_defer_ok() const { return true; }
     /// Core Engine layout as compiled into engine.cpp (for check_tu_abi() cross-TU verification).
     PolyEngineAbiLayout core_abi_layout() const noexcept;
     /// Whether this architecture's route_card() applies Options::cache_bias on the card (via slots_moved()),
@@ -1574,6 +1577,28 @@ protected:
     bool bell_job(uint32_t seq);
     void bell_job_defer(uint32_t seq);
     void bell_unwind();
+#if defined(STRATA_GPU_METAL)
+    MetalBellSlot* d_metal_bell_ = nullptr;       ///< per MoE visit: shared GPU/CPU doorbell slot (dmalloc + host_view)
+    MetalBellSlot* h_metal_bell_ = nullptr;       ///< gpu::host_view(d_metal_bell_)
+    int32_t* d_bell_ids_ = nullptr;               ///< GPU-filtered expert picks (-1 = miss/skip)
+    float* d_bell_x_[2] = {};                     ///< ping-pong GPU->CPU normed input (dmalloc + host_view)
+    float* h_bell_x_[2] = {};
+    float* d_bell_cpu_ = nullptr;                 ///< CPU->GPU immediate missed experts sum (dmalloc + host_view)
+    float* h_bell_cpu_ = nullptr;
+    float* d_bell_cpu_def_[2] = {};               ///< ping-pong CPU->GPU deferred missed experts sum (dmalloc + host_view)
+    float* h_bell_cpu_def_[2] = {};
+    int metal_bell_slots_ = 0;                    ///< allocated MetalBellSlot capacity
+    int metal_bell_slot_ = -1;                    ///< >= 0 when metal_bell_ring_layer() already ran before moe_shared()
+    int metal_bell_prev_slot_ = -1;               ///< previous MoE slot to merge deferred CPU sum from (-1 = none)
+    int metal_bell_active_slots_ = 0;             ///< active doorbell slots in current submitted pass
+    uint64_t metal_bell_base_ = 0;                ///< MTLSharedEvent base value of current pass
+    bool metal_bell_ready_ = false;               ///< bells() + STRATA_POLY_BELL!=0 + all MoE layers supported
+    std::map<void*, std::pair<int, int>> metal_bell_chunk_slots_; ///< chunk GraphExec -> [slot_begin, slot_end)
+    bool metal_bell_cache_ok() const;
+    int metal_bell_chunk_size() const;
+    bool metal_bell_ring_layer(Layer& L, int il, int n, int slot_idx, bool defer_cur = false);
+    void metal_bell_serve_range(int start_slot, int end_slot);
+#endif
     uint8_t* stage_ = nullptr;                    ///< experts that are not cached, on their way through VRAM
     uint8_t* h_stage_[2] = {};                    ///< pinned; filled in turn
     void* ev_stage_[2] = {};                      ///< marks the upload out of each
