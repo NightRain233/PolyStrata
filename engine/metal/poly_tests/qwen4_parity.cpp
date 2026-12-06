@@ -817,7 +817,7 @@ void bench_gr_decode(g::Stream s) {
         Buffer dcnt(16 * sizeof(uint32_t));
         ck(g::memset_async(dcnt.ptr, 0, 16 * sizeof(uint32_t), s));
 
-        for (int rcnt : {1, 2}) {
+        for (int rcnt : {1, 2, 4}) {
             auto xn = values(size_t(rcnt) * hc_dim, 0.6f);
             const size_t xn_qb = k::native_q8_1_bytes(hc_dim, rcnt);
             const size_t lo_qb = k::native_q8_1_bytes(lr, rcnt);
@@ -854,7 +854,7 @@ void bench_gr_decode(g::Stream s) {
         for (int c = 0; c < copies; ++c)
             ck(g::memcpy_sync(static_cast<uint8_t*>(dw.ptr) + size_t(c) * wb, packed.data(), wb, g::kHostToDevice));
 
-        for (int rcnt : {1, 2}) {
+        for (int rcnt : {1, 2, 4}) {
             auto lo = values(size_t(rcnt) * lr, 0.8f);
             auto xn = values(size_t(rcnt) * hc_dim, 0.7f);
             const size_t lo_qb = k::native_q8_1_bytes(lr, rcnt);
@@ -907,7 +907,7 @@ void bench_gr_decode(g::Stream s) {
             ck(g::memcpy_sync(static_cast<uint8_t*>(dwn.ptr) + size_t(c) * hc_dim * 4,
                               wn1.data(), size_t(hc_dim) * 4, g::kHostToDevice));
 
-        for (int rcnt : {1, 2}) {
+        for (int rcnt : {1, 2, 4}) {
             auto r = values(size_t(rcnt) * hc_dim, 0.7f);
             auto bo = values(size_t(rcnt) * ne, 0.5f);
             auto pinj = values(size_t(rcnt) * hc, 0.4f);
