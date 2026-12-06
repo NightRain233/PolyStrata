@@ -130,7 +130,7 @@ BasinHostQuant basinkv_parse_host_quant(const std::string& name);
 const char* basinkv_index_mode_name(BasinIndexMode mode) noexcept;
 const char* basinkv_host_quant_name(BasinHostQuant mode) noexcept;
 
-/// True when this build includes the GPU implementation (CUDA or HIP; false on Metal).
+/// True when this build includes the GPU implementation (CUDA, HIP, or Metal).
 bool basinkv_gpu_available() noexcept;
 
 /// Multi-layer BasinKV GPU Hot-Slab + Compressed Block Index + Pinned Host KV Pool.

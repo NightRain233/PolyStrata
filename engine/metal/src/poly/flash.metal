@@ -7,7 +7,7 @@ using namespace metal;
 using namespace mpp::tensor_ops;
 
 struct Args {   // attention.metal's
-    device void* p[10]; long pos;
+    device void* p[11]; long pos;
     int dim,heads,kv,rows,window,ring,whole,stride,rot,sections,kind;
     float scale,eps;
 };
@@ -191,27 +191,46 @@ kernel void poly_flash_g(constant Args& a [[buffer(0)]],uint2 tg [[threadgroup_p
         if(tot0.is_valid_element(i)) {
             const auto ix=tot0.get_multidimensional_index(i);
             const int rr=ix[1];
-            if(rr<n) out[(ulong(t0+rr)*a.heads+h_sg)*D+ix[0]]=tot0[i]/lsum[sg_off+rr];
+            if(rr<n) {
+                const float ls=lsum[sg_off+rr];
+                out[(ulong(t0+rr)*a.heads+h_sg)*D+ix[0]]=ls>0.0f?tot0[i]/ls:0.0f;
+            }
         }
     if(D>=128) for(uint16_t i=0;i<tot1.get_capacity();++i)
         if(tot1.is_valid_element(i)) {
             const auto ix=tot1.get_multidimensional_index(i);
             const int rr=ix[1];
-            if(rr<n) out[(ulong(t0+rr)*a.heads+h_sg)*D+64+ix[0]]=tot1[i]/lsum[sg_off+rr];
+            if(rr<n) {
+                const float ls=lsum[sg_off+rr];
+                out[(ulong(t0+rr)*a.heads+h_sg)*D+64+ix[0]]=ls>0.0f?tot1[i]/ls:0.0f;
+            }
         }
     if(D>=256) {
         for(uint16_t i=0;i<tot2.get_capacity();++i)
             if(tot2.is_valid_element(i)) {
                 const auto ix=tot2.get_multidimensional_index(i);
                 const int rr=ix[1];
-                if(rr<n) out[(ulong(t0+rr)*a.heads+h_sg)*D+128+ix[0]]=tot2[i]/lsum[sg_off+rr];
+                if(rr<n) {
+                    const float ls=lsum[sg_off+rr];
+                    out[(ulong(t0+rr)*a.heads+h_sg)*D+128+ix[0]]=ls>0.0f?tot2[i]/ls:0.0f;
+                }
             }
         for(uint16_t i=0;i<tot3.get_capacity();++i)
             if(tot3.is_valid_element(i)) {
                 const auto ix=tot3.get_multidimensional_index(i);
                 const int rr=ix[1];
-                if(rr<n) out[(ulong(t0+rr)*a.heads+h_sg)*D+192+ix[0]]=tot3[i]/lsum[sg_off+rr];
+                if(rr<n) {
+                    const float ls=lsum[sg_off+rr];
+                    out[(ulong(t0+rr)*a.heads+h_sg)*D+192+ix[0]]=ls>0.0f?tot3[i]/ls:0.0f;
+                }
             }
+    }
+    if(a.p[10] && int(lane)<n) {
+        const int rr=int(lane);
+        const float ls=lsum[sg_off+rr];
+        device float* ml=static_cast<device float*>(a.p[10])+2*(ulong(t0+rr)*a.heads+ulong(h_sg));
+        ml[0]=ls>0.0f?mrun[sg_off+rr]:-INFINITY;
+        ml[1]=ls;
     }
 }
 

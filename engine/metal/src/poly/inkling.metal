@@ -1053,7 +1053,8 @@ kernel void ink_qkv(constant Args& a [[buffer(0)]], uint grp [[threadgroup_posit
         if (is_v) rms_head(head, dim, a.f[4], part, tid, nt);
         else clip_head(head, nullptr, a.f[0], dim, 0.0f, 1.0f, p, part, tid, nt);
         threadgroup_barrier(mem_flags::mem_device);
-        store_kv_head<FMT>(head, P<uchar>(a, is_v ? 15 : 14), ring > 0 ? p % ring : p, n_kv, dim, h, part, tid, nt);
+        device uchar* cache = P<uchar>(a, is_v ? 15 : 14);
+        if (cache) store_kv_head<FMT>(head, cache, ring > 0 ? p % ring : p, n_kv, dim, h, part, tid, nt);
         return;
     }
     b -= 2 * n_kv;
@@ -1106,9 +1107,11 @@ kernel void ink_qkv_win(constant Args& a [[buffer(0)]], uint grp [[threadgroup_p
                 v = y * f;
                 out[ulong(t) * channels + c] = v;
             }
-            long cell = (at ? at[0] : a.pos) + t;
-            if (ring > 0) cell %= ring;
-            store_kv_reg<FMT>(v, cache, cell, n_kv, dim, h, part, tid, nt);
+            if (cache) {
+                long cell = (at ? at[0] : a.pos) + t;
+                if (ring > 0) cell %= ring;
+                store_kv_reg<FMT>(v, cache, cell, n_kv, dim, h, part, tid, nt);
+            }
         }
         if (int(tid) < dim) conv_states(x, state, snap, a.stride, uint(a.n[7]), channels, taps, rows, c);
         return;
@@ -1247,7 +1250,7 @@ inline void ink_kv_load(device const uchar* cache, long cell, int nkv, int dim, 
     }
 }
 
-template <int PER, int G, int FMT>   // a lane's values of a head: dim / 8; G = max query heads per GQA tile (1..4)
+template <int PER, int G, int FMT, bool HOT = false>   // a lane's values of a head: dim / 8; G = max query heads per GQA tile (1..4)
 kernel void ink_attn(constant Args& a [[buffer(0)]], threadgroup float* sh [[threadgroup(0)]],
                      uint3 grp [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
                      uint sg [[simdgroup_index_in_threadgroup]], uint groups [[simdgroups_per_threadgroup]]) {
@@ -1257,7 +1260,8 @@ kernel void ink_attn(constant Args& a [[buffer(0)]], threadgroup float* sh [[thr
     const int g = int(grp.x) / n_gqa, gt = int(grp.x) % n_gqa, hp0 = gt * G, nh_tile = min(G, per - hp0);
     const int t = grp.y, z = grp.z;
     const long p = ink_pos(a, t);
-    long lo = window > 0 ? max(0L, p - window + 1) : 0, hi = p;
+    long lo = HOT ? 0L : (window > 0 ? max(0L, p - window + 1) : 0);
+    long hi = HOT ? (a.p[11] ? *P<long>(a, 11) : a.pos) : p;
     if (splits > 1) {
         const long span = (hi - lo + splits) / splits, first = lo + long(z) * span;
         hi = min(hi, first + span - 1);
@@ -1292,10 +1296,18 @@ kernel void ink_attn(constant Args& a [[buffer(0)]], threadgroup float* sh [[thr
         const long cell = ring > 0 ? (valid ? j : hi) % ring : (valid ? j : hi);
         ink_kv_load<PER, FMT>(keys, cell, nkv, dim, g, l8, k);
         ink_kv_load<PER, FMT>(vals, cell, nkv, dim, g, l8, v);
-        const long dist = p - j;
+        long dist;
+        if (HOT && a.p[12]) {
+            const int hot_W = a.n[11] >> 4;
+            const int slot_idx = int(j >> 4);
+            const int blk = (valid && slot_idx < hot_W) ? P<int>(a, 12)[g * hot_W + slot_idx] : -1;
+            dist = blk >= 0 ? (p - (long(blk) * 16 + (j & 15))) : long(extent);
+        } else {
+            dist = p - j;
+        }
         for (int c = 0; c < 4; ++c) {
             const int i = l8 * 4 + c;
-            rb[c] = valid && i < nrel && dist < extent ? rel[ulong(dist) * nrel + i] : 0.0f;
+            rb[c] = valid && i < nrel && (!HOT || dist >= 0) && dist < extent ? rel[ulong(dist) * nrel + i] : 0.0f;
         }
         for (int hp = 0; hp < nh_tile; ++hp) {
             float d = 0;
@@ -1383,10 +1395,14 @@ kernel void ink_attn(constant Args& a [[buffer(0)]], threadgroup float* sh [[thr
     }
 }
 #define INK_ATTN_GF(G, FMT) \
-    template [[host_name("ink_attn_128_g_" #G "_" #FMT)]] kernel decltype(ink_attn<16, G, FMT>) ink_attn<16, G, FMT>; \
-    template [[host_name("ink_attn_64_g_" #G "_" #FMT)]] kernel decltype(ink_attn<8, G, FMT>) ink_attn<8, G, FMT>;
+    template [[host_name("ink_attn_128_g_" #G "_" #FMT)]] kernel decltype(ink_attn<16, G, FMT, false>) ink_attn<16, G, FMT, false>; \
+    template [[host_name("ink_attn_64_g_" #G "_" #FMT)]] kernel decltype(ink_attn<8, G, FMT, false>) ink_attn<8, G, FMT, false>;
 #define INK_ATTN_G(G) INK_ATTN_GF(G, 0) INK_ATTN_GF(G, 1) INK_ATTN_GF(G, 2) INK_ATTN_GF(G, 3)
 INK_ATTN_G(1) INK_ATTN_G(2) INK_ATTN_G(3) INK_ATTN_G(4)
+#define INK_ATTN_HOT(G) \
+    template [[host_name("ink_attn_128_g_" #G "_0_hot")]] kernel decltype(ink_attn<16, G, 0, true>) ink_attn<16, G, 0, true>; \
+    template [[host_name("ink_attn_64_g_" #G "_0_hot")]] kernel decltype(ink_attn<8, G, 0, true>) ink_attn<8, G, 0, true>;
+INK_ATTN_HOT(1) INK_ATTN_HOT(2) INK_ATTN_HOT(3) INK_ATTN_HOT(4)
 
 // Single- and multi-token (up to 8 rows) fused attention + split join for dim=128 with GQA head grouping:
 // one threadgroup per (kv_head * gqa_tile, row) (grid n_kv * n_gqa x rows).
