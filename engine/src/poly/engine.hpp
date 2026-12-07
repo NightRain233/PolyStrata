@@ -618,6 +618,8 @@ protected:
     virtual int draft_h_floats() const { return n_embd_; }
     /// True when the draft block reads the raw trunk residual r_ (before output_rows) instead of output_rows().
     virtual bool draft_h_from_residual() const { return false; }
+    /// True when the architecture supports --batch-mtp (step() with guesses and draft_rows_of()).
+    virtual bool supports_batch_mtp() const { return !draft_h_from_residual(); }
     /// One guess (draft()): the token through what guesses ahead, its scores into logits_.  hn_'s first row is the
     /// model's output for the token before pos(); the second is this step's to leave and the next step's to read.
     /// The engine's own runs the draft block.
@@ -1383,7 +1385,7 @@ protected:
     Likeliest *d_picks_ = nullptr, *h_picks_ = nullptr;   ///< step_picks()'s, on the card and pinned
     bool step_picks_ = false, picks_ = false;            ///< asked for the next step(); what the last one left
     bool eval_picks_ = false;                            ///< asked for the next eval()
-    void draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out);
+    virtual void draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out);
     std::vector<int> step_seqs_, step_rows_;   ///< the sequences of the step, and how many rows each had
     std::vector<int32_t> step_tok_;            ///< each sequence's token and guess, two places a sequence
     int win_ = 0;                ///< the tokens of the window that keep() has not settled yet

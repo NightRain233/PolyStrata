@@ -63,7 +63,9 @@ protected:
     bool has_output_norm() const override { return false; }
     int draft_h_floats() const override { return hc_dim_; }
     bool draft_h_from_residual() const override { return true; }
+    bool supports_batch_mtp() const override { return true; }
     void draft_rows(const int32_t* tokens, int first, int n) override;
+    void draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out) override;
     void draft_step(int32_t token, int i) override;
     size_t recurrent_floats() const override;
     bool snaps_spread() const override { return !full_snaps_; }

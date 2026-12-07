@@ -4847,9 +4847,11 @@ void Engine::shared_scratch() {
     xn_ = fbuf(e);
     ao_ = fbuf(e);
     fo_ = fbuf(e);
-    g_ = fbuf(ff);   // a routed expert's gate and up rows come out of one launch, back to back
+    const size_t card_gu = (size_t) card_rows() * (size_t) (2 * n_ff_exp_);
+    const size_t card_h = (size_t) card_rows() * (size_t) n_ff_exp_;
+    g_ = fbuf(std::max(ff, card_gu));   // a routed expert's gate and up rows come out of one launch, back to back
     u_ = fbuf(ff);
-    h_ = fbuf(ff);
+    h_ = fbuf(std::max(ff, card_h));
     d_ = fbuf((size_t) card_rows() * n_embd_);   // the routed experts of a few tokens, until they are added up
     rl_ = fbuf(n * n_expert_);
     logits_ = fbuf((size_t) n_vocab_);
@@ -4885,17 +4887,18 @@ void Engine::alloc() {
     snap_places_ = snaps_spread() ? std::min(opt_.window - 1, kSnapPlaces) : opt_.window - 1;
     if (snap_places_ > 0)
         snap_ = (float*) dmalloc(size_t(snap_places_) * rec_n_ * sizeof(float), "the recurrent state");
+    const bool batch_mtp = opt_.batch_mtp && supports_batch_mtp();
     // step() with guesses: every sequence's state after its first row
-    if (opt_.batch_mtp && opt_.batch > 0 && rec_n_ > 0)
+    if (batch_mtp && opt_.batch > 0 && rec_n_ > 0)
         step_snap_ = (float*) dmalloc(size_t(opt_.batch + 1) * rec_n_ * sizeof(float), "the recurrent state");
-    if (opt_.batch_mtp && opt_.batch > 0 && draft_) {
-        step_h_ = (float*) dmalloc(size_t(opt_.batch + 1) * dh * sizeof(float), "scratch");
+    if (batch_mtp && opt_.batch > 0 && draft_) {
+        step_h_ = (float*) dmalloc(size_t(2 * (opt_.batch + 1)) * dh * sizeof(float), "scratch");
         h_guesses_ = (Likeliest*) hmalloc(size_t(opt_.batch + 1) * sizeof(Likeliest), "pinned memory");
     }
     // window()'s, step()'s (two rows a sequence with guesses), and sliced all-logits evaluation
     const int min_logit_rows = opt_.all_logits ? std::min(rows_, 32) : 0;
     const size_t logit_rows =
-        (size_t) std::max({opt_.window, (opt_.batch_mtp ? 2 : 1) * (opt_.batch + 1), min_logit_rows});
+        (size_t) std::max({opt_.window, (batch_mtp ? 2 : 1) * (opt_.batch + 1), min_logit_rows});
     wlogits_rows_ = (int) logit_rows;
     wlogits_ = (float*) dmalloc(logit_rows * n_vocab_ * sizeof(float), "scratch");
     h_wlogits_ = (float*) hmalloc(logit_rows * n_vocab_ * sizeof(float), "pinned memory");
@@ -4947,7 +4950,7 @@ void Engine::alloc() {
     // The scratch in two layouts where the prompt's buffers are lent (below) and the architecture can: the one for
     // a prompt's batch is lent with them, and a call of a few tokens has a layout of its own.  At a prompt batch of
     // 2,048 Qwen3.6's scratch is 450 MB, of which the few tokens' layout keeps some 70 (the attention's scores).
-    const int most_step = (opt_.batch + 1) * (opt_.batch_mtp ? 2 : 1);
+    const int most_step = (opt_.batch + 1) * (batch_mtp ? 2 : 1);
     // Whether the prompt's buffers are lent (prompt_lends_, below).  Not on HIP (STRATA_VMM_NO_PROMPT_LEND, below):
     // there nothing is lent, so the scratch keeps one layout, and a call of a few tokens never finds the prompt's
     // layout left in place (which kept graph replay off for every later step).
@@ -4973,10 +4976,14 @@ void Engine::alloc() {
 
     const int q_max = std::max({n_embd_, n_ff_, n_ff_exp_, n_ff_shexp_, widest(), 256});
     xq_ = dmalloc(n * kernels::native_q8_1_bytes(n_embd_), "scratch");
-    q8_ = dmalloc(n * kernels::native_q8_1_bytes((q_max + 255) / 256 * 256), "scratch");
+    const size_t card_q8_bytes =
+        n_ff_exp_ > 0 ? (size_t) card_rows() * kernels::native_q8_1_bytes((n_ff_exp_ + 31) / 32 * 32) : 0;
+    const size_t q8_bytes = std::max(n * kernels::native_q8_1_bytes((q_max + 255) / 256 * 256), card_q8_bytes);
+    q8_ = dmalloc(q8_bytes, "scratch");
 
     h_r_ = (float*) hmalloc(n * streams() * n_embd_ * sizeof(float), "pinned memory");
-    const size_t at_rows = (size_t) std::max(opt_.window, opt_.batch + 1);   // window()'s tokens, step()'s
+    const size_t at_rows =
+        (size_t) std::max(opt_.window, (batch_mtp ? 2 : 1) * (opt_.batch + 1));   // window()'s tokens, step()'s
     at_ = (long long*) dmalloc(at_rows * 2 * sizeof(long long), "scratch");
     h_at_ = (long long*) hmalloc(at_rows * 2 * sizeof(long long), "pinned memory");
     h_rl_ = (float*) hmalloc(n * n_expert_ * sizeof(float), "pinned memory");
@@ -10243,7 +10250,7 @@ void Engine::run(const int32_t* tokens, int n) {
 void Engine::step(const int* seqs, const int32_t* tokens, int n) { step(seqs, tokens, n, nullptr); }
 
 bool Engine::steps_guesses() const {
-    return opt_.batch_mtp && draft_ && !draft_h_from_residual() && step_h_ && !block_guess_ && !next_ && !pass_ &&
+    return opt_.batch_mtp && draft_ && supports_batch_mtp() && step_h_ && !block_guess_ && !next_ && !pass_ &&
            batch_heads() && (rec_n_ == 0 || (rows_snaps() && step_snap_));
 }
 
@@ -10406,14 +10413,17 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
         }
         // with guesses: each row's output for its sequence's draft block, in its rows after the first, as window()
         // leaves them (draft_rows())
-        if (guesses)
+        if (guesses) {
+            const size_t dh = (size_t) draft_h_floats();
+            const float* const src_base = draft_h_from_residual() ? r_ : xn_;
             for (int i = r0, j = 0; i < r0 + m; ++i, ++j) {
                 if (i > r0 && rseq[(size_t) i] != rseq[(size_t) i - 1]) j = 0;
-                ck(cudaMemcpyAsync(seq_state(rseq[(size_t) i], hn_) + (size_t) (1 + j) * e_row,
-                                   xn_ + (size_t) (i - r0) * e_row, e_row * sizeof(float), cudaMemcpyDeviceToDevice,
+                ck(cudaMemcpyAsync(seq_state(rseq[(size_t) i], hn_) + (size_t) (1 + j) * dh,
+                                   src_base + (size_t) (i - r0) * dh, dh * sizeof(float), cudaMemcpyDeviceToDevice,
                                    cs(st_)),
                    "step");
             }
+        }
     };
     bool out_done[2] = {false, false};   // the halves whose logits are on their way
     // Once every layer has shown it routes on the card, the step's layers and its logits are one recording, as
@@ -10748,7 +10758,7 @@ void Engine::keep_step(const int* kept) {
     if (step_seqs_.empty()) throw std::logic_error("keep_step: no step with guesses to keep");
     OnCard here(device_, split_);
     const int home = bound_;
-    const size_t e = (size_t) n_embd_;
+    const size_t dh = (size_t) draft_h_floats();
     // The draft block's rows of the kept tokens, every sequence's in one pass: token j at the sequence's position
     // + j, with the model's output for the token before it (hn_'s row j).  draft() wrote the first token's already
     // where it guessed from it.
@@ -10761,7 +10771,7 @@ void Engine::keep_step(const int* kept) {
         hold(step_seqs_[i]);
         const int32_t* t = step_tok_.data() + 2 * i;
         for (int j = ahead_pos_ == pos_ && t[0] == ahead_tok_ ? 1 : 0; j < k; ++j) {
-            ck(cudaMemcpyAsync(step_h_ + rows.size() * e, hn_ + (size_t) j * e, e * sizeof(float),
+            ck(cudaMemcpyAsync(step_h_ + rows.size() * dh, hn_ + (size_t) j * dh, dh * sizeof(float),
                                cudaMemcpyDeviceToDevice, cs(st_)),
                "keep_step");
             rows.push_back({step_seqs_[i], pos_ + j});
@@ -10778,7 +10788,7 @@ void Engine::keep_step(const int* kept) {
                                cudaMemcpyDeviceToDevice, cs(st_)),
                "keep_step");
         // the output the next token pairs with
-        if (draft_) copy2(hn_ + (size_t) k * e, hn_, n_embd_, nullptr, nullptr, 0, st_);
+        if (draft_) copy2(hn_ + (size_t) k * dh, hn_, (int) dh, nullptr, nullptr, 0, st_);
         pos_ += k;
         ahead_pos_ = -1;
         stats_.tokens += k;
@@ -10852,7 +10862,7 @@ void Engine::draft_many(const int* seqs, const int32_t* tokens, int n, int32_t* 
     OnCard here(device_, split_);
     end_read();
     const int home = bound_;
-    const size_t e = (size_t) n_embd_;
+    const size_t dh = (size_t) draft_h_floats();
     // a sequence with no room for its token and a guess after it gets no guess
     std::vector<Row> rows;
     std::vector<int32_t> toks;
@@ -10862,7 +10872,7 @@ void Engine::draft_many(const int* seqs, const int32_t* tokens, int n, int32_t* 
         hold(seqs[i]);
         if (pos_ + 2 > opt_.max_context) continue;
         cover(pos_ + 1);
-        ck(cudaMemcpyAsync(step_h_ + rows.size() * e, hn_, e * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
+        ck(cudaMemcpyAsync(step_h_ + rows.size() * dh, hn_, dh * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
            "draft");
         rows.push_back({seqs[i], pos_});
         toks.push_back(tokens[i]);

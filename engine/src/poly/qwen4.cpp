@@ -3491,6 +3491,101 @@ void Qwen4::draft_rows(const int32_t* tokens, int first, int n) {
     ahead_pos_ = -1;
 }
 
+void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out) {
+    if (n <= 0) return;
+    Layer& L = layers_[(size_t) n_layer_];
+    Block& B = blocks_[(size_t) n_layer_];
+    const size_t e = (size_t) n_embd_;
+    const size_t dh = (size_t) hc_dim_;
+    const int home = bound_;
+    struct RestoreBound {
+        Qwen4& e;
+        int home;
+        ~RestoreBound() {
+            if (e.bound_ != home) {
+                try { e.hold(home); } catch (...) {}
+            }
+        }
+    } restore_bound{*this, home};
+
+    bool hr_busy = (ev_hr_ != nullptr);
+    if (!ev_hr_) {
+        cudaEvent_t ev = nullptr;
+        ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
+        ev_hr_ = ev;
+    }
+
+    const int cap = std::max(1, std::min({buf_rows_ / 2, kStageRows - 1, rows_}));
+    for (int off = 0; off < n; off += cap) {
+        const int m = std::min(cap, n - off);
+        if (hr_busy) ck(cudaEventSynchronize((cudaEvent_t) ev_hr_), "embed");
+        for (int i = 0; i < m; ++i) {
+            const Row& row = rows[off + i];
+            hold(row.seq);
+            h_at_[2 * i] = row.pos;
+            h_at_[2 * i + 1] = turn(row.pos);
+            input(tokens[off + i], row.pos, h_r_ + (size_t) i * e);
+        }
+        copy2(h_at_, at_, m * 2 * (int) (sizeof(long long) / 4), nullptr, nullptr, 0, st_);
+        copy2(h_r_, cur_, m * n_embd_, nullptr, nullptr, 0, st_);
+        ck(cudaEventRecord((cudaEvent_t) ev_hr_, cs(st_)), "embed");
+        hr_busy = true;
+
+        q4_mtp_eh_concat(cur_, step_h_ + (size_t) off * dh, fp(d_enorm_), fp(d_hnorm_),
+                         gr_xn_, n_embd_, hc_, m, rms_eps_, st_);
+        const int total_s = m * hc_;
+        if (total_s <= buf_rows_ && !(prompt_lent_ || work_lent_)) {
+            lin(d_proj_, gr_xn_, r_, total_s);
+        } else {
+            const int chunk = std::max(1, std::min({8, kStageRows - 1, buf_rows_}));
+            for (int s = 0; s < total_s; s += chunk) {
+                const int ms = std::min(chunk, total_s - s);
+                lin(d_proj_, gr_xn_ + (size_t) s * (size_t) (2 * n_embd_), r_ + (size_t) s * e, ms);
+            }
+        }
+        gr_read(B.hc_attn, r_, xn_, xq_, gr_inj_attn_, m);
+
+        {
+            struct Clear {
+                const Row*& p;
+                ~Clear() { p = nullptr; }
+            } clear{rows_of_};
+            rows_of_ = rows + off;
+            n_rows_of_ = m;
+            block_attend(rows[off].pos, m);
+            rows_of_ = nullptr;
+        }
+        if (!out) continue;
+
+        gr_read_after_write(B.hc_ffn, r_, ao_, gr_inj_attn_, xn_, xq_, gr_inj_ffn_, m);
+        moe_router(L, m);
+#if defined(STRATA_GPU_METAL)
+        const bool draft_card = all_cached() && card_moe(m) && L.card != 0 &&
+                                kernels::native_mmvq_ids_supported((int) L.gu_type) &&
+                                kernels::native_mmvq_ids_supported((int) L.u_type) &&
+                                kernels::native_mmvq_ids_supported((int) L.d_type);
+#else
+        const bool draft_card = false;
+#endif
+        if (!draft_card) ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+        moe_shared(L, n_layer_, m);
+        tok_ = nullptr;
+        if (!(draft_card && moe_card(L, n_layer_, m))) {
+            if (draft_card) ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+            if (moe(L, n_layer_, m)) moe_add(m);
+        }
+        q4_gr_write(r_, fo_, gr_inj_ffn_, n_embd_, hc_, m, st_);
+        gr_read(d_hc_head_, r_, xn_, xq_, nullptr, m);
+        // Project via output_ directly so out[off + r].token is always a real full-vocab token ID
+        // even if --draft-vocab-file, --draft-head-q4, or STRATA_QWEN4_DRAFT_HEAD2 is active.
+        Dev head = output_;
+        head.n_out = Engine::draft_rows();
+        lin(head, xn_, wlogits_, m, xq_);
+        finish_logits(wlogits_, m);
+        for (int r = 0; r < m; ++r) likeliest(wlogits_ + (size_t) r * head.n_out, head.n_out, out + off + r, st_);
+    }
+}
+
 void Qwen4::draft_step(int32_t token, int i) {
     Layer& L = layers_[(size_t) n_layer_];
     Block& B = blocks_[(size_t) n_layer_];

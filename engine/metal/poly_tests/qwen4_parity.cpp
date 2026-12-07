@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <numeric>
 #include <vector>
 
@@ -856,6 +857,204 @@ int test_mtp_split_and_gdn(g::Stream s) {
     return bad;
 }
 
+int test_batch_mtp_kernels(g::Stream s) {
+    int bad = 0;
+
+    // 1) q4_ple_conv_res_seqs: 4 seqs mixed m=1/m=2 + snap rollback (dil=1 and dil=2) vs CPU reference
+    for (int dil : {1, 2}) {
+        const int channels = 256, conv_k = 4, hlen = (conv_k - 1) * dil;
+        const int n_seqs = 4;
+        const int seq_rows[n_seqs] = {2, 1, 2, 2};
+        const bool has_snap[n_seqs] = {true, false, true, true};
+        int seq_first[n_seqs] = {};
+        int total_rows = 0;
+        for (int si = 0; si < n_seqs; ++si) {
+            seq_first[si] = total_rows;
+            total_rows += seq_rows[si];
+        }
+        const size_t hist_n = size_t(channels) * size_t(hlen);
+
+        auto cin = values(size_t(total_rows) * channels, 0.7f);
+        auto gated = values(size_t(total_rows) * channels, 0.4f);
+        auto w = values(size_t(channels) * conv_k, 0.3f);
+        auto hid = values(size_t(total_rows) * channels, 0.5f);
+
+        std::vector<std::vector<float>> hist0(n_seqs), ref_hist(n_seqs), ref_snap(n_seqs);
+        for (int si = 0; si < n_seqs; ++si) {
+            hist0[si] = values(hist_n, 0.2f * float(si + 1));
+            for (size_t i = 0; i < hist_n; ++i) hist0[si][i] += 0.05f * float(si - 1);
+            ref_hist[si] = hist0[si];
+            ref_snap[si].assign(hist_n, 0.0f);
+        }
+
+        std::vector<float> ref_hid = hid;
+        for (int si = 0; si < n_seqs; ++si) {
+            for (int t = 0; t < seq_rows[si]; ++t) {
+                const int row = seq_first[si] + t;
+                for (int c = 0; c < channels; ++c) {
+                    float* hc_p = ref_hist[si].data() + size_t(c) * hlen;
+                    const float* wc = w.data() + size_t(c) * conv_k;
+                    const float x_cur = cin[size_t(row) * channels + c];
+                    float sum = 0.0f;
+                    for (int k0 = 0; k0 < conv_k - 1; ++k0) sum += hc_p[k0 * dil] * wc[k0];
+                    sum += x_cur * wc[conv_k - 1];
+                    ref_hid[size_t(row) * channels + c] += gated[size_t(row) * channels + c] + sum * sig(sum);
+                    for (int r = 0; r < hlen - 1; ++r) hc_p[r] = hc_p[r + 1];
+                    hc_p[hlen - 1] = x_cur;
+                }
+                if (t == 0 && has_snap[si]) ref_snap[si] = ref_hist[si];
+            }
+        }
+
+        Buffer dcin(cin), dg(gated), dw(w), dhid(hid);
+        std::deque<Buffer> f_hist, f_snap;
+        p::SeqStates ss{};
+        ss.n = n_seqs;
+        for (int si = 0; si < n_seqs; ++si) {
+            f_hist.emplace_back(hist0[si]);
+            f_snap.emplace_back(hist_n * 4);
+            ck(g::memset_async(f_snap.back().ptr, 0, hist_n * 4, s));
+            ss.first[si] = seq_first[si];
+            ss.rows[si] = seq_rows[si];
+            ss.state[si] = f_hist[si].as();
+            ss.snap[si] = has_snap[si] ? f_snap[si].as() : nullptr;
+        }
+        p::q4_ple_conv_res_seqs(dcin.as(), dg.as(), dw.as(), ss, dhid.as(), channels, conv_k, dil, s);
+        ck(g::stream_synchronize(s));
+
+        char lbl[96];
+        std::snprintf(lbl, sizeof(lbl), "batch_mtp ple_seqs dil=%d hid", dil);
+        bad += compare(dhid.read(ref_hid.size()), ref_hid, lbl, 3e-5f);
+        for (int si = 0; si < n_seqs; ++si) {
+            std::snprintf(lbl, sizeof(lbl), "batch_mtp ple_seqs dil=%d hist[%d]", dil, si);
+            bad += compare(f_hist[si].read(hist_n), ref_hist[si], lbl, 3e-5f);
+            if (has_snap[si]) {
+                std::snprintf(lbl, sizeof(lbl), "batch_mtp ple_seqs dil=%d snap_t0[%d]", dil, si);
+                bad += compare(f_snap[si].read(hist_n), ref_snap[si], lbl, 3e-5f);
+            }
+        }
+    }
+
+    // 2) q4_mtp_eh_concat multi-row (rows = 1, 4, 8) vs CPU reference
+    for (int rows : {1, 4, 8}) {
+        const int n_embd = 256, hc = 4;
+        const float eps = 1e-6f;
+        auto e = values(size_t(rows) * n_embd, 0.9f);
+        auto h = values(size_t(rows) * hc * n_embd, 0.7f);
+        auto we = values(n_embd, 0.2f), wh = values(size_t(hc) * n_embd, 0.2f);
+        for (auto& v : we) v += 1.0f;
+        for (auto& v : wh) v += 1.0f;
+        Buffer de(e), dh(h), dwe(we), dwh(wh), dout(size_t(rows) * hc * 2 * n_embd * 4);
+        p::q4_mtp_eh_concat(de.as(), dh.as(), dwe.as(), dwh.as(), dout.as(), n_embd, hc, rows, eps, s);
+        ck(g::stream_synchronize(s));
+
+        std::vector<float> ref(size_t(rows) * hc * 2 * n_embd);
+        for (int t = 0; t < rows; ++t) {
+            double sse = 0.0;
+            for (int d = 0; d < n_embd; ++d)
+                sse += double(e[size_t(t) * n_embd + d]) * double(e[size_t(t) * n_embd + d]);
+            const float ie = 1.0f / std::sqrt(float(sse / n_embd) + eps);
+            for (int c = 0; c < hc; ++c) {
+                double ssh = 0.0;
+                const size_t hoff = (size_t(t) * hc + c) * n_embd;
+                for (int d = 0; d < n_embd; ++d) ssh += double(h[hoff + d]) * double(h[hoff + d]);
+                const float ih = 1.0f / std::sqrt(float(ssh / n_embd) + eps);
+                const size_t doff = (size_t(t) * hc + c) * 2 * n_embd;
+                for (int d = 0; d < n_embd; ++d) {
+                    ref[doff + d] = e[size_t(t) * n_embd + d] * ie * we[d];
+                    ref[doff + n_embd + d] = h[hoff + d] * ih * wh[size_t(c) * n_embd + d];
+                }
+            }
+        }
+        char lbl[64];
+        std::snprintf(lbl, sizeof(lbl), "batch_mtp eh_concat rows=%d", rows);
+        bad += compare(dout.read(ref.size()), ref, lbl, 1e-5f);
+    }
+
+    // 3) q4_idx_store_pool_seqs: 4 seqs mixed m=1/m=2 across block boundaries vs 1-by-1 sequential q4_idx_store_pool
+    {
+        const int idx_dim = 128, idx_block = 4, n_rot = 64, sections = 24, max_blocks = 4;
+        const float theta_scale = std::pow(10000000.0f, -2.0f / float(n_rot));
+        const float eps = 1e-6f;
+        const int n_seqs = 4;
+        // seq0: p=2,3 (completes blk 0); seq1: p=3,4 (completes blk 0 + starts blk 1);
+        // seq2: p=7 (m=1, completes blk 1); seq3: p=10,11 (completes blk 2)
+        const int64_t seq_pos[n_seqs] = {2, 3, 7, 10};
+        const int seq_rows[n_seqs] = {2, 2, 1, 2};
+        int seq_first[n_seqs] = {};
+        int total_rows = 0;
+        for (int si = 0; si < n_seqs; ++si) {
+            seq_first[si] = total_rows;
+            total_rows += seq_rows[si];
+        }
+        const size_t ring_n = size_t(32) * idx_dim;
+        const size_t pool_n = size_t(max_blocks) * idx_dim;
+
+        auto kraw = values(size_t(total_rows) * idx_dim, 0.6f);
+        auto wn = values(idx_dim, 0.2f);
+        for (auto& v : wn) v += 1.0f;
+
+        std::vector<std::vector<float>> ring0(n_seqs);
+        for (int si = 0; si < n_seqs; ++si) {
+            ring0[si] = values(ring_n, 0.4f + 0.1f * float(si));
+            for (size_t i = 0; i < ring_n; ++i) ring0[si][i] += 0.07f * float(si + 1);
+        }
+
+        std::vector<long long> h_at(size_t(total_rows) * 2);
+        for (int si = 0; si < n_seqs; ++si) {
+            for (int j = 0; j < seq_rows[si]; ++j) {
+                const int r = seq_first[si] + j;
+                h_at[size_t(2 * r)] = seq_pos[si] + j;
+                h_at[size_t(2 * r + 1)] = seq_pos[si] + j;
+            }
+        }
+
+        Buffer dkraw(kraw), dwn(wn), dat(h_at.size() * sizeof(long long));
+        dat.put(h_at.data(), h_at.size() * sizeof(long long));
+
+        // Reference: strictly 1-token-at-a-time sequential q4_idx_store_pool per sequence (impossible to race t=0/t=1)
+        std::deque<Buffer> r_ring, r_pool;
+        for (int si = 0; si < n_seqs; ++si) {
+            r_ring.emplace_back(ring0[si]);
+            r_pool.emplace_back(pool_n * 4);
+            ck(g::memset_async(r_pool.back().ptr, 0, pool_n * 4, s));
+            for (int j = 0; j < seq_rows[si]; ++j) {
+                const int r = seq_first[si] + j;
+                const int64_t p = seq_pos[si] + j;
+                p::q4_idx_store_pool(dkraw.as() + size_t(r) * idx_dim, dwn.as(), r_ring[si].as(), r_pool[si].as(),
+                                     idx_dim, idx_block, n_rot, theta_scale, sections, p, p, 1, eps, s);
+            }
+        }
+
+        // Multi-sequence speculative kernel
+        std::deque<Buffer> f_ring, f_pool;
+        p::Q4IdxSeqs iseq{};
+        for (int si = 0; si < n_seqs; ++si) {
+            f_ring.emplace_back(ring0[si]);
+            f_pool.emplace_back(pool_n * 4);
+            ck(g::memset_async(f_pool.back().ptr, 0, pool_n * 4, s));
+            for (int j = 0; j < seq_rows[si]; ++j) {
+                const int r = seq_first[si] + j;
+                iseq.raw_ring[r] = f_ring[si].as();
+                iseq.pool[r] = f_pool[si].as();
+            }
+        }
+        p::q4_idx_store_pool_seqs(dkraw.as(), dwn.as(), iseq, dat.as<long long>(), idx_dim, idx_block,
+                                  n_rot, theta_scale, sections, total_rows, eps, s);
+        ck(g::stream_synchronize(s));
+
+        for (int si = 0; si < n_seqs; ++si) {
+            char lbl[96];
+            std::snprintf(lbl, sizeof(lbl), "batch_mtp idx_seqs ring[%d]", si);
+            bad += compare(f_ring[si].read(ring_n), r_ring[si].read(ring_n), lbl, 1e-6f);
+            std::snprintf(lbl, sizeof(lbl), "batch_mtp idx_seqs pool[%d]", si);
+            bad += compare(f_pool[si].read(pool_n), r_pool[si].read(pool_n), lbl, 1e-5f);
+        }
+    }
+
+    return bad;
+}
+
 }  // namespace
 
 int main() {
@@ -866,6 +1065,7 @@ int main() {
     bad += test_ple(s);
     bad += test_qsa(s);
     bad += test_mtp_split_and_gdn(s);
+    bad += test_batch_mtp_kernels(s);
     ck(g::stream_destroy(s));
     if (bad) std::printf("FAIL: %d total mismatches\n", bad);
     else std::printf("PASS: all Qwen4 Metal parity checks\n");
