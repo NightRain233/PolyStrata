@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <numeric>
 #include <vector>
 
@@ -852,6 +853,146 @@ int test_mtp_split_and_gdn(g::Stream s) {
         bad += compare(dstate_f.read(state_n), dstate_r.read(state_n), "q4_gdn_decode_fused state", 1e-4f);
         bad += compare(dsnap_f.read(stride * 2), dsnap_r.read(stride * 2), "q4_gdn_decode_fused snaps", 1e-4f);
         bad += compare_q8_bytes(dxq_f, dxq_r, qb, "q4_gdn_decode_fused out_xq");
+    }
+
+    // 4) Multi-sequence q4_gdn_decode_fused_seqs parity (4 seqs, mixed m = 1,2, mixed snaps, out_xq null & non-null,
+    //    plus Metal Graph capture/replay) against sequential q4_gdn_decode_fused
+    {
+        const int s_dim = 128, v_heads = 8, k_heads = 4;
+        const int conv_dim = (2 * k_heads + v_heads) * s_dim;
+        const int d_inner = v_heads * s_dim;
+        const int n_seqs = 4;
+        const int seq_rows[n_seqs] = {1, 2, 1, 2};
+        const bool has_snap[n_seqs] = {false, true, true, false};
+        int seq_first[n_seqs] = {};
+        int total_rows = 0;
+        for (int si = 0; si < n_seqs; ++si) {
+            seq_first[si] = total_rows;
+            total_rows += seq_rows[si];
+        }
+        const size_t past_n = size_t(3) * conv_dim;
+        const size_t state_n = size_t(v_heads) * s_dim * s_dim;
+        const size_t stride = past_n + state_n + 13;
+        const size_t qg_row = size_t(conv_dim + d_inner);
+        const size_t ba_row = size_t(2 * v_heads);
+        const size_t qb = k::native_q8_1_bytes(d_inner, total_rows);
+
+        auto qg = values(size_t(total_rows) * qg_row, 0.5f);
+        auto ba = values(size_t(total_rows) * ba_row, 0.3f);
+        auto cw = values(size_t(conv_dim) * 4, 0.25f);
+        auto dt = values(v_heads, 0.1f);
+        auto a_vec = values(v_heads, 0.1f);
+        for (auto& v : a_vec) v = -0.4f - std::abs(v);
+        auto onorm = values(s_dim, 0.1f);
+        for (auto& v : onorm) v += 1.0f;
+
+        std::vector<std::vector<float>> past0(n_seqs), state0(n_seqs);
+        for (int si = 0; si < n_seqs; ++si) {
+            past0[si] = values(past_n, 0.1f * float(si + 1));
+            state0[si] = values(state_n, 0.02f * float(si + 1));
+            for (size_t i = 0; i < past_n; ++i) past0[si][i] += 0.03f * float(si - 1);
+            for (size_t i = 0; i < state_n; ++i) state0[si][i] -= 0.005f * float(si);
+        }
+
+        Buffer dqg(qg), dba(ba), dcw(cw), ddt(dt), da_vec(a_vec), donorm(onorm);
+
+        for (int pass = 0; pass < 3; ++pass) {
+            const bool want_xq = (pass != 0);
+            const bool use_graph = (pass == 2);
+            const char* tag = pass == 0 ? "null_xq" : (pass == 1 ? "with_xq" : "graph_with_xq");
+
+            // Reference: sequential single-sequence q4_gdn_decode_fused
+            std::deque<Buffer> r_past, r_state, r_snap;
+            for (int si = 0; si < n_seqs; ++si) {
+                r_past.emplace_back(past0[si]);
+                r_state.emplace_back(state0[si]);
+                r_snap.emplace_back(stride * 4);
+                ck(g::memset_async(r_snap.back().ptr, 0, stride * 4, s));
+            }
+            Buffer r_qkv(size_t(total_rows) * conv_dim * 4), r_alpha(size_t(total_rows) * v_heads * 4),
+                r_beta(size_t(total_rows) * v_heads * 4), r_out(size_t(total_rows) * d_inner * 4), r_xq(qb);
+            ck(g::memset_async(r_out.ptr, 0, size_t(total_rows) * d_inner * 4, s));
+            ck(g::memset_async(r_xq.ptr, 0, qb, s));
+
+            const size_t q8_row_b = k::native_q8_1_bytes(d_inner, 1);
+            for (int si = 0; si < n_seqs; ++si) {
+                const int f = seq_first[si];
+                const int m = seq_rows[si];
+                p::q4_gdn_decode_fused(dqg.as() + size_t(f) * qg_row,
+                                       dba.as() + size_t(f) * ba_row,
+                                       dcw.as(), r_past[si].as(),
+                                       r_qkv.as() + size_t(f) * conv_dim,
+                                       r_alpha.as() + size_t(f) * v_heads,
+                                       r_beta.as() + size_t(f) * v_heads,
+                                       ddt.as(), da_vec.as(), r_state[si].as(), donorm.as(),
+                                       r_out.as() + size_t(f) * d_inner,
+                                       want_xq ? (static_cast<uint8_t*>(r_xq.ptr) + size_t(f) * q8_row_b) : nullptr,
+                                       s_dim, v_heads, k_heads, m, 1e-6f, s,
+                                       has_snap[si] ? r_snap[si].as() : nullptr,
+                                       has_snap[si] ? (r_snap[si].as() + past_n) : nullptr,
+                                       stride, has_snap[si] ? 1u : 0u);
+            }
+
+            // Multi-sequence fused kernel
+            std::deque<Buffer> f_past, f_state, f_snap;
+            p::SeqStates conv{}, delta{};
+            conv.n = delta.n = n_seqs;
+            for (int si = 0; si < n_seqs; ++si) {
+                f_past.emplace_back(past0[si]);
+                f_state.emplace_back(state0[si]);
+                f_snap.emplace_back(stride * 4);
+                ck(g::memset_async(f_snap.back().ptr, 0, stride * 4, s));
+                conv.first[si] = delta.first[si] = seq_first[si];
+                conv.rows[si] = delta.rows[si] = seq_rows[si];
+                conv.state[si] = f_past[si].as();
+                delta.state[si] = f_state[si].as();
+                conv.snap[si] = has_snap[si] ? f_snap[si].as() : nullptr;
+                delta.snap[si] = has_snap[si] ? (f_snap[si].as() + past_n) : nullptr;
+            }
+            Buffer f_qkv(size_t(total_rows) * conv_dim * 4), f_alpha(size_t(total_rows) * v_heads * 4),
+                f_beta(size_t(total_rows) * v_heads * 4), f_out(size_t(total_rows) * d_inner * 4), f_xq(qb);
+            ck(g::memset_async(f_out.ptr, 0, size_t(total_rows) * d_inner * 4, s));
+            ck(g::memset_async(f_xq.ptr, 0, qb, s));
+
+            auto run_seqs = [&] {
+                p::q4_gdn_decode_fused_seqs(dqg.as(), dba.as(), dcw.as(), conv,
+                                            f_qkv.as(), f_alpha.as(), f_beta.as(),
+                                            ddt.as(), da_vec.as(), delta, donorm.as(),
+                                            f_out.as(), want_xq ? f_xq.ptr : nullptr,
+                                            s_dim, v_heads, k_heads, total_rows, 1e-6f, s, stride);
+            };
+            if (use_graph) {
+                g::Graph graph = nullptr;
+                g::GraphExec exec = nullptr;
+                ck(g::begin_capture(s));
+                run_seqs();
+                ck(g::end_capture(s, &graph));
+                ck(g::graph_instantiate(&exec, graph));
+                ck(g::graph_destroy(graph));
+                ck(g::graph_launch(exec, s));
+                ck(g::stream_synchronize(s));
+                ck(g::graph_exec_destroy(exec));
+            } else {
+                run_seqs();
+                ck(g::stream_synchronize(s));
+            }
+
+            char lbl[96];
+            std::snprintf(lbl, sizeof(lbl), "q4_gdn_decode_fused_seqs[%s] out", tag);
+            bad += compare(f_out.read(size_t(total_rows) * d_inner), r_out.read(size_t(total_rows) * d_inner), lbl, 1e-5f);
+            for (int si = 0; si < n_seqs; ++si) {
+                std::snprintf(lbl, sizeof(lbl), "q4_gdn_decode_fused_seqs[%s] past[%d]", tag, si);
+                bad += compare(f_past[si].read(past_n), r_past[si].read(past_n), lbl, 1e-5f);
+                std::snprintf(lbl, sizeof(lbl), "q4_gdn_decode_fused_seqs[%s] state[%d]", tag, si);
+                bad += compare(f_state[si].read(state_n), r_state[si].read(state_n), lbl, 1e-5f);
+                std::snprintf(lbl, sizeof(lbl), "q4_gdn_decode_fused_seqs[%s] snap[%d]", tag, si);
+                bad += compare(f_snap[si].read(stride), r_snap[si].read(stride), lbl, 1e-5f);
+            }
+            if (want_xq) {
+                std::snprintf(lbl, sizeof(lbl), "q4_gdn_decode_fused_seqs[%s] out_xq", tag);
+                bad += compare_q8_bytes(f_xq, r_xq, qb, lbl);
+            }
+        }
     }
     return bad;
 }
