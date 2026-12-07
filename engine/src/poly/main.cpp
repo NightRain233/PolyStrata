@@ -2081,7 +2081,14 @@ int serve(Session& ss) {
                 last.push_back(c->ids.back());
             }
             try {
-                engine.step(seqs.data(), last.data(), (int) seqs.size());
+                if (engine.steps_guesses()) {
+                    std::vector<int32_t> no_guess(seqs.size(), -1);
+                    std::vector<int> ones(seqs.size(), 1);
+                    engine.step(seqs.data(), last.data(), (int) seqs.size(), no_guess.data());
+                    engine.keep_step(ones.data());
+                } else {
+                    engine.step(seqs.data(), last.data(), (int) seqs.size());
+                }
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "strata-poly: batch: %s\n", e.what());
                 std::printf("ERR %s\n", e.what());
