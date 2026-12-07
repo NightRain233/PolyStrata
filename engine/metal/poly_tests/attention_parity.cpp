@@ -1,4 +1,5 @@
 #include "test_utils.hpp"
+#include "strata/gpu/metal.hpp"
 #include "strata/poly/kernels.hpp"
 #include <algorithm>
 namespace p=strata::poly;
@@ -42,8 +43,10 @@ int main(){
         }
         p::Kvq8 kq{quant?kcache.as<int8_t>():nullptr,kscale.as<uint16_t>()},vq{quant?vcache.as<int8_t>():nullptr,vscale.as<uint16_t>()};
         if(batch){
+            g::metal::set_optimize(true);
             p::attend_batch(nullptr,dq.as(),kcache.as<uint16_t>(),vcache.as<uint16_t>(),pos,rows,nullptr,0,nullptr,out.as(),dim,heads,kv,.125f,s,window,ring,whole,kq,vq);
             ck(g::stream_synchronize(s));
+            g::metal::set_optimize(false);
         } else if(recorded){
             position=pos;at.put(&position,8);
             ck(g::begin_capture(s));p::attend(dq.as(),kcache.as<uint16_t>(),vcache.as<uint16_t>(),0,rows,nullptr,2,out.as(),dim,heads,kv,.125f,s,window,ring,whole,at.as<long long>(),room,0,kq,vq);
@@ -82,6 +85,33 @@ int main(){
     // GQA grouping per=3,4,8 for both attend() and attend_batch()
     for(int per:{3,4,8})for(bool quant:{false,true})for(bool batch:{false,true}){
         attention(128,quant,700,1024,false,per*2,2,batch?40:3,1200,false,0,batch);
+    }
+    // D=256 attend_batch (poly_flash_256_mma): per=1,3,8 with non-power-of-two rows=37, FP16/Q8_0, window & whole
+    for(int per:{1,3,8})for(bool quant:{false,true})for(int window:{0,70})for(bool whole:{false,true}){
+        attention(256,quant,window,window?96:0,whole,per*2,2,37,160,false,0,true);
+        attention(256,quant,window?7:0,window?11:0,whole,per*2,2,37,37,false,0,true);
+    }
+    // D=256 attend_batch ml_out parity against reference attend()
+    for(int per:{1,3,8})for(bool quant:{false,true})for(int window:{0,70})for(bool whole:{false,true}){
+        const int dim=256,kv=2,heads=per*kv,rows=37,total=160,pos=total-rows,ring=window?96:0,n=kv*dim;
+        auto keys=values(size_t(total)*n),vals=values(size_t(total)*n,.63f),query=values(size_t(rows)*heads*dim,.42f);
+        Buffer dk(keys),dv(vals),dq(query),kcache(size_t(total)*n*2),vcache(size_t(total)*n*2),kscale(size_t(total)*n/32*2),
+               vscale(size_t(total)*n/32*2),out_b(size_t(rows)*heads*dim*4),out_r(size_t(rows)*heads*dim*4),
+               ml_b(size_t(rows)*heads*8),ml_r(size_t(rows)*heads*8),at(8);
+        long long position=0;at.put(&position,8);
+        if(quant){p::store_q8_at(dk.as(),kcache.as<int8_t>(),kscale.as<uint16_t>(),n,at.as<long long>(),total,0,s);p::store_q8_at(dv.as(),vcache.as<int8_t>(),vscale.as<uint16_t>(),n,at.as<long long>(),total,0,s);}
+        else {p::store_f16(dk.as(),kcache.as<uint16_t>(),n,0,total,s);p::store_f16_at(dv.as(),vcache.as<uint16_t>(),n,at.as<long long>(),total,0,s);}
+        p::Kvq8 kq{quant?kcache.as<int8_t>():nullptr,kscale.as<uint16_t>()},vq{quant?vcache.as<int8_t>():nullptr,vscale.as<uint16_t>()};
+        g::metal::set_optimize(true);
+        p::attend_batch(nullptr,dq.as(),kcache.as<uint16_t>(),vcache.as<uint16_t>(),pos,rows,nullptr,0,nullptr,out_b.as(),dim,heads,kv,.125f,s,window,ring,whole,kq,vq,nullptr,nullptr,0,nullptr,ml_b.as());
+        g::metal::set_optimize(false);
+        p::attend(dq.as(),kcache.as<uint16_t>(),vcache.as<uint16_t>(),pos,rows,nullptr,2,out_r.as(),dim,heads,kv,.125f,s,window,ring,whole,nullptr,0,0,kq,vq,nullptr,0,ml_r.as());
+        ck(g::stream_synchronize(s));
+        char label[96];
+        std::snprintf(label,sizeof label,"attend_batch_ml dim 256 per %d%s window %d%s",per,quant?" q8":"",window,whole?" whole":"");
+        bad+=compare(out_b.read(size_t(rows)*heads*dim),out_r.read(size_t(rows)*heads*dim),label,2e-3f);
+        std::snprintf(label,sizeof label,"attend_batch_ml ml dim 256 per %d%s window %d%s",per,quant?" q8":"",window,whole?" whole":"");
+        bad+=compare(ml_b.read(size_t(rows)*heads*2),ml_r.read(size_t(rows)*heads*2),label,5e-3f);
     }
     // store_q4, store_q4_at, dequant_q4_to_q8, merge_attn_piece parity
     {
