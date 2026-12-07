@@ -1271,26 +1271,37 @@ private:
     std::vector<float*> route_logits_;
 };
 
-// Minimal fixture verifying Engine::alloc() skips step_snap_, step_h_, h_guesses_, and 2x logit_rows
-// when --batch-mtp is passed on draft_h_from_residual() models (Qwen4).
+// Minimal fixture verifying Engine::alloc() --batch-mtp buffer gating (supports_batch_mtp()),
+// at_ / step_h_ sizing, and moe_card() scratch sizing (g_, h_, q8_) when card_rows() > buf_rows_.
 class BatchMtpAllocEngine final : public strata::poly::Engine {
 public:
-    bool from_residual = true;
-    explicit BatchMtpAllocEngine(bool res) : from_residual(res) {
-        opt_.batch_mtp = true;
-        opt_.batch = 3;
-        opt_.window = 4;
+    struct Config {
+        bool from_residual = true;
+        bool can_batch_mtp = false;
+        bool enable_batch_mtp = true;
+        int window = 4;
+        int batch = 3;
+        int n_used = 1;
+        int n_ff_exp = 64;
+        int prompt_batch = 8;
+        int hc = 1;
+    };
+    Config cfg;
+    explicit BatchMtpAllocEngine(const Config& c) : cfg(c) {
+        opt_.batch_mtp = cfg.enable_batch_mtp;
+        opt_.batch = cfg.batch;
+        opt_.window = cfg.window;
         opt_.max_context = 64;
-        opt_.prompt_batch = 8;
+        opt_.prompt_batch = cfg.prompt_batch;
         opt_.gpu_experts = false;
         opt_.metal_balanced = true;
         g::Stream stream; ck(g::stream_create(&stream)); st_ = stream;
         n_embd_ = 64;
         n_ff_ = 64;
-        n_ff_exp_ = 64;
+        n_ff_exp_ = cfg.n_ff_exp;
         n_ff_shexp_ = 64;
-        n_expert_ = 2;
-        n_used_ = 1;
+        n_expert_ = std::max(2, cfg.n_used);
+        n_used_ = cfg.n_used;
         n_vocab_ = 16;
         n_layer_ = 1;
         lo_ = 0;
@@ -1303,9 +1314,25 @@ public:
     bool has_step_h() const { return step_h_ != nullptr; }
     bool has_h_guesses() const { return h_guesses_ != nullptr; }
     int logit_rows_alloc() const { return wlogits_rows_; }
+    int card_rows_alloc() const { return card_rows(); }
+    size_t g_floats() const { return size_t(u_ - g_); }
+    size_t h_floats() const { return size_t(d_ - h_); }
+    bool check_at_rows(size_t rows) {
+        for (size_t i = 0; i < rows * 2; ++i) h_at_[i] = (long long) i;
+        return g::memcpy_sync(at_, h_at_, rows * 2 * sizeof(long long), g::kHostToDevice) == g::kSuccess;
+    }
+    bool check_step_h_rows(size_t rows) {
+        if (!step_h_) return false;
+        return g::memset_device(step_h_, 0, rows * size_t(draft_h_floats()) * sizeof(float)) == g::kSuccess;
+    }
+    bool check_q8_bytes(size_t bytes) {
+        return g::memset_device(q8_, 0, bytes) == g::kSuccess;
+    }
 
 protected:
-    bool draft_h_from_residual() const override { return from_residual; }
+    bool draft_h_from_residual() const override { return cfg.from_residual; }
+    bool supports_batch_mtp() const override { return cfg.can_batch_mtp; }
+    int draft_h_floats() const override { return cfg.hc * n_embd_; }
     size_t recurrent_floats() const override { return 128; }
     void alloc_caches() override {}
     void load_geometry() override {}
@@ -1314,8 +1341,8 @@ protected:
     void save_card_rows(int64_t, int64_t, uint8_t*) override {}
     void load_card_rows(const uint8_t*, int64_t, int64_t, int64_t, int64_t) override {}
     void assign_scratch() override {}
-    int widest() const override { return 64; }
-    int streams() const override { return 1; }
+    int widest() const override { return std::max(64, cfg.hc * n_embd_); }
+    int streams() const override { return cfg.hc; }
     void layer_head(Layer&, int, int) override {}
     void layer_tail(Layer&, int, int) override {}
     void output_rows(int, int, float*) override {}
@@ -2444,14 +2471,63 @@ int main() {
                     "trim_step_graphs(0, true) left stale entries in step_passes_/step_used_/metal_bell_chunk_slots_");
         }
         {
-            // Verify Engine::alloc() skips wasted --batch-mtp buffers when draft_h_from_residual() is true (Qwen4).
-            BatchMtpAllocEngine q4_like(/*res=*/true);
-            require(!q4_like.has_step_snap() && !q4_like.has_step_h() && !q4_like.has_h_guesses() &&
-                        q4_like.logit_rows_alloc() == 4,
-                    "draft_h_from_residual() model still allocated unused --batch-mtp buffers");
-            BatchMtpAllocEngine standard_mtp(/*res=*/false);
+            // 1) Residual model without supports_batch_mtp() + --batch-mtp ON skips --batch-mtp buffers.
+            BatchMtpAllocEngine::Config c_unsup{};
+            c_unsup.from_residual = true;
+            c_unsup.can_batch_mtp = false;
+            c_unsup.enable_batch_mtp = true;
+            c_unsup.window = 4;
+            c_unsup.batch = 3;
+            BatchMtpAllocEngine res_unsup(c_unsup);
+            require(!res_unsup.has_step_snap() && !res_unsup.has_step_h() && !res_unsup.has_h_guesses() &&
+                        res_unsup.logit_rows_alloc() == 4,
+                    "residual model without supports_batch_mtp() still allocated unused --batch-mtp buffers");
+
+            // 2) Qwen4-like (residual + supports_batch_mtp() + hc=4) + --batch-mtp ON with window=1, batch=3,
+            //    prompt_batch=8, n_used=8, n_ff_exp=512 (card_rows=64 > buf_rows=8) allocates all --batch-mtp
+            //    buffers, 2*(batch+1) at_/step_h_ rows, and card_rows()-sized g_/h_/q8_ scratch.
+            BatchMtpAllocEngine::Config c_q4_on{};
+            c_q4_on.from_residual = true;
+            c_q4_on.can_batch_mtp = true;
+            c_q4_on.enable_batch_mtp = true;
+            c_q4_on.window = 1;
+            c_q4_on.batch = 3;
+            c_q4_on.n_used = 8;
+            c_q4_on.n_ff_exp = 512;
+            c_q4_on.prompt_batch = 8;
+            c_q4_on.hc = 4;
+            BatchMtpAllocEngine q4_on(c_q4_on);
+            const size_t card_r = (size_t) q4_on.card_rows_alloc();
+            require(card_r == 64 && q4_on.has_step_snap() && q4_on.has_step_h() && q4_on.has_h_guesses() &&
+                        q4_on.logit_rows_alloc() == 8,
+                    "Qwen4-like --batch-mtp ON model failed to allocate --batch-mtp buffers");
+            require(q4_on.g_floats() >= card_r * 2 * (size_t) c_q4_on.n_ff_exp &&
+                        q4_on.h_floats() >= card_r * (size_t) c_q4_on.n_ff_exp,
+                    "moe_card() scratch g_/h_ undersized when card_rows() > buf_rows_");
+            require(q4_on.check_q8_bytes(card_r * strata::kernels::native_q8_1_bytes(c_q4_on.n_ff_exp)),
+                    "moe_card() scratch q8_ undersized when card_rows() > buf_rows_");
+            require(q4_on.check_at_rows(8) && q4_on.check_step_h_rows(8),
+                    "Qwen4-like --batch-mtp ON at_ or step_h_ undersized for 2*(batch+1) rows");
+
+            // 3) Qwen4-like + --batch-mtp OFF stays strictly opt-in (allocates none of the --batch-mtp buffers).
+            BatchMtpAllocEngine::Config c_q4_off = c_q4_on;
+            c_q4_off.enable_batch_mtp = false;
+            BatchMtpAllocEngine q4_off(c_q4_off);
+            require(!q4_off.has_step_snap() && !q4_off.has_step_h() && !q4_off.has_h_guesses() &&
+                        q4_off.logit_rows_alloc() == 4,
+                    "Qwen4-like --batch-mtp OFF unexpectedly allocated --batch-mtp buffers");
+
+            // 4) Standard non-residual model + --batch-mtp ON allocates all buffers.
+            BatchMtpAllocEngine::Config c_std{};
+            c_std.from_residual = false;
+            c_std.can_batch_mtp = true;
+            c_std.enable_batch_mtp = true;
+            c_std.window = 4;
+            c_std.batch = 3;
+            BatchMtpAllocEngine standard_mtp(c_std);
             require(standard_mtp.has_step_snap() && standard_mtp.has_step_h() && standard_mtp.has_h_guesses() &&
-                        standard_mtp.logit_rows_alloc() == 8,
+                        standard_mtp.logit_rows_alloc() == 8 && standard_mtp.check_at_rows(8) &&
+                        standard_mtp.check_step_h_rows(8),
                     "non-residual MTP model failed to allocate --batch-mtp buffers");
         }
         {
