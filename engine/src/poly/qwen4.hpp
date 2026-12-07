@@ -27,6 +27,7 @@ class Qwen4 final : public Engine {
 public:
     ~Qwen4() override;
     size_t card_row_bytes() const override;
+    std::string row_format_tag() const override;
     void save_card_rows(int64_t first, int64_t n, uint8_t* dst) override;
     void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) override;
     bool sees() const override { return true; }

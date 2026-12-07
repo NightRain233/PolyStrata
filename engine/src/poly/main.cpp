@@ -1037,6 +1037,8 @@ uint64_t session_binds(const Engine& engine) {
     b.i64("kv", engine.kv_format());
     b.u64("row", engine.row_bytes());
     b.u64("state", engine.state_bytes());
+    if (const std::string tag = engine.row_format_tag(); !tag.empty())
+        b.str("row_fmt", tag);
     return b.digest();
 }
 
@@ -1055,7 +1057,8 @@ std::string session_starts(uint64_t total, uint64_t binds, Get&& get) {
     uint64_t bound = 0;
     if (total < kSessionFrame || !get(magic, sizeof magic) || std::memcmp(magic, kSessionMagic, sizeof magic) != 0)
         return "not a strata-poly session file";
-    if (!get(&bound, 8) || bound != binds) return "the file was saved with another model, engine version or --kv";
+    if (!get(&bound, 8) || bound != binds)
+        return "the file was saved with another model, engine version, --kv or --basinkv";
     return {};
 }
 
