@@ -79,6 +79,7 @@ const char* basinkv_host_quant_name(BasinHostQuant mode) noexcept {
 }
 
 void basinkv_validate_config(const BasinKvConfig& cfg) {
+    if (cfg.n_seqs < 1) throw std::invalid_argument("BasinKV: n_seqs must be >= 1");
     if (cfg.n_layers < 1) throw std::invalid_argument("BasinKV: n_layers must be >= 1");
     if (cfg.n_head_kv < 1 || cfg.n_head_q < cfg.n_head_kv || (cfg.n_head_q % cfg.n_head_kv) != 0)
         throw std::invalid_argument("BasinKV: n_head_q must be a positive multiple of n_head_kv");
@@ -110,9 +111,12 @@ void basinkv_validate_config(const BasinKvConfig& cfg) {
 
 BasinKvFootprint basinkv_estimate_footprint(const BasinKvConfig& cfg) noexcept {
     BasinKvFootprint fp;
-    if (cfg.n_layers <= 0 || cfg.n_head_kv <= 0 || cfg.head_dim <= 0 || cfg.block_size <= 0 || cfg.max_seq_len <= 0)
+    if (cfg.n_seqs <= 0 || cfg.n_layers <= 0 || cfg.n_head_kv <= 0 || cfg.head_dim <= 0 ||
+        cfg.block_size <= 0 || cfg.max_seq_len <= 0)
         return fp;
+    const size_t S  = static_cast<size_t>(cfg.n_seqs);
     const size_t L  = static_cast<size_t>(cfg.n_layers);
+    const size_t SL = S * L;
     const size_t Hq = static_cast<size_t>(cfg.n_head_q);
     const size_t Hk = static_cast<size_t>(cfg.n_head_kv);
     const size_t D  = static_cast<size_t>(cfg.head_dim);
@@ -122,30 +126,30 @@ BasinKvFootprint basinkv_estimate_footprint(const BasinKvConfig& cfg) noexcept {
     const size_t C  = static_cast<size_t>(cfg.transfer_cap);
     const size_t plan_cap = std::max<size_t>(C, static_cast<size_t>(kMaxTransferCap));
 
-    // FP16 hot slab: K and V, [W * B, H_kv, D] per layer
-    fp.gpu_hot_kv_bytes = L * 2u * W * B * Hk * D * sizeof(uint16_t);
+    // FP16 hot slab: K and V, [W * B, H_kv, D] per (seq, layer)
+    fp.gpu_hot_kv_bytes = SL * 2u * W * B * Hk * D * sizeof(uint16_t);
 
-    // GPU block summary index
+    // GPU block summary index (per (seq, layer); d_wht_signs is shared once per pool)
     if (cfg.index_mode == BasinIndexMode::kSphereInt4) {
-        fp.gpu_index_bytes = L * Hk * M * (D / 2u + sizeof(float) + 2u * sizeof(uint16_t)) + D * sizeof(float);
+        fp.gpu_index_bytes = SL * Hk * M * (D / 2u + sizeof(float) + 2u * sizeof(uint16_t)) + D * sizeof(float);
     } else {
-        fp.gpu_index_bytes = L * Hk * M * (2u * D + 2u * sizeof(float)) + L * 2u * Hk * D * sizeof(float);
+        fp.gpu_index_bytes = SL * Hk * M * (2u * D + 2u * sizeof(float)) + SL * 2u * Hk * D * sizeof(float);
     }
 
-    // Metadata: page tables, LRS, transfer plans, q_staging, scores scratch
+    // Metadata: page tables, LRS, transfer plans, q_staging per (seq, layer); shared scores scratch once per pool
     const size_t per_layer_meta =
         Hk * W * (sizeof(int32_t) + sizeof(int64_t)) +             // gpu_to_cpu + last_selected_step
         Hk * M * sizeof(int32_t) +                                 // cpu_to_gpu
-        Hk * plan_cap * (2u * sizeof(int32_t) + sizeof(uint8_t)) + // src/dst/valid plan (sized for cap_override <= 64)
+        Hk * plan_cap * (2u * sizeof(int32_t) + sizeof(uint8_t)) + // src/dst/valid plan
         Hq * D * sizeof(float) +                                   // q_staging
         64u;                                                       // device scalars
-    const size_t shared_meta = Hk * M * sizeof(float);      // shared scores scratch
-    fp.gpu_meta_bytes  = L * per_layer_meta + shared_meta;
+    const size_t shared_meta = Hk * M * sizeof(float);             // shared scores scratch
+    fp.gpu_meta_bytes  = SL * per_layer_meta + shared_meta;
     fp.gpu_total_bytes = fp.gpu_hot_kv_bytes + fp.gpu_index_bytes + fp.gpu_meta_bytes;
 
-    // Pinned host KV: [H_kv, M, B, host_kv_dim] + scales [H_kv, M, B] for both K and V
+    // Pinned host KV: [H_kv, M, B, host_kv_dim] + scales [H_kv, M, B] for both K and V per (seq, layer)
     const size_t hd = static_cast<size_t>(cfg.host_kv_dim());
-    fp.host_pinned_bytes = L * 2u * Hk * M * B * (hd + sizeof(float));
+    fp.host_pinned_bytes = SL * 2u * Hk * M * B * (hd + sizeof(float));
     return fp;
 }
 
@@ -170,64 +174,123 @@ bool BasinKvPool::is_using_uva() const noexcept { return false; }
 const BasinKvConfig& BasinKvPool::config() const noexcept { return impl_->cfg; }
 BasinKvFootprint BasinKvPool::footprint() const noexcept { return {}; }
 void BasinKvPool::reset_all(void*) {}
+void BasinKvPool::reset_seq(int32_t, void*) {}
 void BasinKvPool::reset_layer(int32_t, void*) {}
+void BasinKvPool::reset_layer_seq(int32_t, int32_t, void*) {}
 void BasinKvPool::truncate_all(int32_t, void*) {}
+void BasinKvPool::truncate_seq(int32_t, int32_t, void*) {}
 void BasinKvPool::truncate_layer(int32_t, int32_t, void*) {}
+void BasinKvPool::truncate_layer_seq(int32_t, int32_t, int32_t, void*) {}
+void BasinKvPool::copy_seq(int32_t, int32_t, void*) {}
 uint16_t* BasinKvPool::hot_k(int32_t) const noexcept { return nullptr; }
+uint16_t* BasinKvPool::hot_k_seq(int32_t, int32_t) const noexcept { return nullptr; }
 uint16_t* BasinKvPool::hot_v(int32_t) const noexcept { return nullptr; }
+uint16_t* BasinKvPool::hot_v_seq(int32_t, int32_t) const noexcept { return nullptr; }
 const long long* BasinKvPool::d_eff_pos(int32_t) const noexcept { return nullptr; }
+const long long* BasinKvPool::d_eff_pos_seq(int32_t, int32_t) const noexcept { return nullptr; }
 const int32_t* BasinKvPool::d_gpu_to_cpu(int32_t) const noexcept { return nullptr; }
 int64_t BasinKvPool::effective_pos(int64_t pos) const noexcept { return pos; }
 int32_t BasinKvPool::seq_len(int32_t) const noexcept { return 0; }
+int32_t BasinKvPool::seq_len_seq(int32_t, int32_t) const noexcept { return 0; }
 int32_t BasinKvPool::resident_tokens() const noexcept { return 0; }
 void BasinKvPool::wait_layer_ready(int32_t, void*) {}
+void BasinKvPool::wait_layer_ready_seq(int32_t, int32_t, void*) {}
 void BasinKvPool::join_all_pending(void*) {}
 void BasinKvPool::join_bg_in_capture(void*) {}
 void BasinKvPool::mark_device_state_dirty() noexcept {}
+void BasinKvPool::mark_seq_dirty(int32_t) noexcept {}
 void BasinKvPool::sync_host_state(void*) {}
 void BasinKvPool::sync_background() {}
 void BasinKvPool::append_prefill_chunk_f32(int32_t, const float*, const float*, int32_t, int32_t, void*) {
     throw std::runtime_error("BasinKV is not supported on this backend");
 }
+void BasinKvPool::append_prefill_chunk_seq_f32(int32_t, int32_t, const float*, const float*, int32_t, int32_t, void*) {
+    throw std::runtime_error("BasinKV is not supported on this backend");
+}
+void BasinKvPool::pad_zeros(int32_t, int32_t, void*) {
+    throw std::runtime_error("BasinKV is not supported on this backend");
+}
+void BasinKvPool::pad_zeros_seq(int32_t, int32_t, int32_t, void*) {
+    throw std::runtime_error("BasinKV is not supported on this backend");
+}
 void BasinKvPool::materialize_range_f16(int32_t, int32_t, int32_t, uint16_t*, uint16_t*, void*) {
+    throw std::runtime_error("BasinKV is not supported on this backend");
+}
+void BasinKvPool::materialize_range_seq_f16(int32_t, int32_t, int32_t, int32_t, uint16_t*, uint16_t*, void*) {
     throw std::runtime_error("BasinKV is not supported on this backend");
 }
 void BasinKvPool::append_decode_token_f32(int32_t, const float*, const float*, int32_t, void*) {
     throw std::runtime_error("BasinKV is not supported on this backend");
 }
+void BasinKvPool::append_decode_token_seq_f32(int32_t, int32_t, const float*, const float*, int32_t, void*) {
+    throw std::runtime_error("BasinKV is not supported on this backend");
+}
 void BasinKvPool::submit_lookahead_f32(int32_t, const float*, void*, int32_t) {
+    throw std::runtime_error("BasinKV is not supported on this backend");
+}
+void BasinKvPool::submit_lookahead_seq_f32(int32_t, int32_t, const float*, void*, int32_t) {
     throw std::runtime_error("BasinKV is not supported on this backend");
 }
 void BasinKvPool::append_decode_token_graph_f32(int32_t, const float*, const float*, const long long*, void*) {
     throw std::runtime_error("BasinKV is not supported on this backend");
 }
+void BasinKvPool::append_decode_token_graph_seq_f32(int32_t, int32_t, const float*, const float*, const long long*, void*) {
+    throw std::runtime_error("BasinKV is not supported on this backend");
+}
 void BasinKvPool::submit_lookahead_graph_f32(int32_t, const float*, void*, int32_t) {
+    throw std::runtime_error("BasinKV is not supported on this backend");
+}
+void BasinKvPool::submit_lookahead_graph_seq_f32(int32_t, int32_t, const float*, void*, int32_t) {
     throw std::runtime_error("BasinKV is not supported on this backend");
 }
 void BasinKvPool::export_rows_f16(int32_t, int32_t, int32_t, uint16_t*, uint16_t*, void*) {
     throw std::runtime_error("BasinKV is not supported on this backend");
 }
+void BasinKvPool::export_rows_seq_f16(int32_t, int32_t, int32_t, int32_t, uint16_t*, uint16_t*, void*) {
+    throw std::runtime_error("BasinKV is not supported on this backend");
+}
 void BasinKvPool::import_rows_f16(int32_t, const uint16_t*, const uint16_t*, int32_t, int32_t, void*) {
+    throw std::runtime_error("BasinKV is not supported on this backend");
+}
+void BasinKvPool::import_rows_seq_f16(int32_t, int32_t, const uint16_t*, const uint16_t*, int32_t, int32_t, void*) {
     throw std::runtime_error("BasinKV is not supported on this backend");
 }
 void BasinKvPool::score_layer_f32(int32_t, const float*, float*, void*) {
     throw std::runtime_error("BasinKV is not supported on this backend");
 }
+void BasinKvPool::score_layer_seq_f32(int32_t, int32_t, const float*, float*, void*) {
+    throw std::runtime_error("BasinKV is not supported on this backend");
+}
 void BasinKvPool::run_select_from_scores(int32_t, const float*, int32_t, int32_t, int64_t, int32_t, void*) {
     throw std::runtime_error("BasinKV is not supported on this backend");
 }
+void BasinKvPool::run_select_from_scores_seq(int32_t, int32_t, const float*, int32_t, int32_t, int64_t, int32_t, void*) {
+    throw std::runtime_error("BasinKV is not supported on this backend");
+}
 void BasinKvPool::read_page_tables(int32_t, std::vector<int32_t>&, std::vector<int32_t>&, void*) {
+    throw std::runtime_error("BasinKV is not supported on this backend");
+}
+void BasinKvPool::read_page_tables_seq(int32_t, int32_t, std::vector<int32_t>&, std::vector<int32_t>&, void*) {
     throw std::runtime_error("BasinKV is not supported on this backend");
 }
 void BasinKvPool::read_quest_index(int32_t, std::vector<int8_t>&, std::vector<int8_t>&,
                                    std::vector<float>&, std::vector<float>&, void*) {
     throw std::runtime_error("BasinKV is not supported on this backend");
 }
+void BasinKvPool::read_quest_index_seq(int32_t, int32_t, std::vector<int8_t>&, std::vector<int8_t>&,
+                                       std::vector<float>&, std::vector<float>&, void*) {
+    throw std::runtime_error("BasinKV is not supported on this backend");
+}
 void BasinKvPool::read_sphere_index(int32_t, std::vector<uint8_t>&, std::vector<float>&,
                                     std::vector<uint16_t>&, void*) {
     throw std::runtime_error("BasinKV is not supported on this backend");
 }
+void BasinKvPool::read_sphere_index_seq(int32_t, int32_t, std::vector<uint8_t>&, std::vector<float>&,
+                                        std::vector<uint16_t>&, void*) {
+    throw std::runtime_error("BasinKV is not supported on this backend");
+}
 uint64_t BasinKvPool::read_admitted_count(int32_t, void*) { return 0; }
+uint64_t BasinKvPool::read_admitted_count_seq(int32_t, int32_t, void*) { return 0; }
 #endif
 
 }  // namespace strata::poly

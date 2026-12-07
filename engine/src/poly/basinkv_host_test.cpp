@@ -90,7 +90,19 @@ void test_validate_and_alpha() {
     expect_true(std::fabs(c128.effective_alpha() - 1.0f) < 1e-6f, "auto alpha for D=128 is 1.0");
     expect_true(c128.effective_rope_dim() == 128, "default rope_dim=head_dim");
 
+    BasinKvConfig multi = cfg;
+    multi.n_seqs = 5;
+    basinkv_validate_config(multi);
+
     BasinKvConfig bad = cfg;
+    bad.n_seqs = 0;
+    expect_throws([&] { basinkv_validate_config(bad); }, "n_seqs=0 throws");
+
+    bad = cfg;
+    bad.n_seqs = -3;
+    expect_throws([&] { basinkv_validate_config(bad); }, "n_seqs<0 throws");
+
+    bad = cfg;
     bad.n_head_q = 15;
     expect_throws([&] { basinkv_validate_config(bad); }, "n_head_q not divisible by n_head_kv throws");
 
@@ -150,6 +162,46 @@ void test_footprint() {
     // Total GPU VRAM for 10 layers at 128K is tiny (< 140 MiB Quest, < 70 MiB Sphere)
     expect_true(qfp.gpu_total_bytes < 140ULL * 1024ULL * 1024ULL, "Quest GPU total < 140 MiB at 128K");
     expect_true(sfp.gpu_total_bytes < 70ULL * 1024ULL * 1024ULL, "Sphere GPU total < 70 MiB at 128K");
+
+    // Multi-sequence footprint scaling: per-(seq, layer) scales by n_seqs, while shared_scores & d_wht_signs stay 1x.
+    BasinKvConfig zero_s = q_cfg;
+    zero_s.n_seqs = 0;
+    const BasinKvFootprint zfp = basinkv_estimate_footprint(zero_s);
+    expect_true(zfp.gpu_total_bytes == 0 && zfp.host_pinned_bytes == 0, "n_seqs=0 footprint returns zero");
+
+    BasinKvConfig neg_s = q_cfg;
+    neg_s.n_seqs = -2;
+    const BasinKvFootprint nfp = basinkv_estimate_footprint(neg_s);
+    expect_true(nfp.gpu_total_bytes == 0 && nfp.host_pinned_bytes == 0, "n_seqs<0 footprint returns zero");
+
+    BasinKvConfig q_cfg5 = q_cfg;
+    q_cfg5.n_seqs = 5;
+    BasinKvConfig s_cfg5 = s_cfg;
+    s_cfg5.n_seqs = 5;
+    const BasinKvFootprint qfp5 = basinkv_estimate_footprint(q_cfg5);
+    const BasinKvFootprint sfp5 = basinkv_estimate_footprint(s_cfg5);
+
+    const size_t shared_scores_bytes = static_cast<size_t>(q_cfg.n_head_kv) *
+                                       static_cast<size_t>(q_cfg.max_blocks()) * sizeof(float);
+    const size_t wht_signs_bytes = static_cast<size_t>(q_cfg.head_dim) * sizeof(float);
+
+    expect_true(qfp5.gpu_hot_kv_bytes == 5ULL * qfp.gpu_hot_kv_bytes, "Quest hot_kv scales 5x with n_seqs=5");
+    expect_true(sfp5.gpu_hot_kv_bytes == 5ULL * sfp.gpu_hot_kv_bytes, "Sphere hot_kv scales 5x with n_seqs=5");
+    expect_true(qfp5.host_pinned_bytes == 5ULL * qfp.host_pinned_bytes, "INT8 host_pinned scales 5x with n_seqs=5");
+    expect_true(sfp5.host_pinned_bytes == 5ULL * sfp.host_pinned_bytes, "WHT-INT4 host_pinned scales 5x with n_seqs=5");
+    expect_true(qfp5.gpu_index_bytes == 5ULL * qfp.gpu_index_bytes, "Quest gpu_index scales 5x with n_seqs=5");
+    expect_true(sfp5.gpu_index_bytes - wht_signs_bytes == 5ULL * (sfp.gpu_index_bytes - wht_signs_bytes),
+                "Sphere gpu_index scales 5x with d_wht_signs counted once");
+    expect_true(qfp5.gpu_meta_bytes - shared_scores_bytes == 5ULL * (qfp.gpu_meta_bytes - shared_scores_bytes),
+                "Quest gpu_meta scales 5x with shared_scores counted once");
+    expect_true(sfp5.gpu_meta_bytes - shared_scores_bytes == 5ULL * (sfp.gpu_meta_bytes - shared_scores_bytes),
+                "Sphere gpu_meta scales 5x with shared_scores counted once");
+
+    // Transfer plan uses plan_cap = max(transfer_cap, 64), so transfer_cap=8 and transfer_cap=64 match
+    BasinKvConfig cap64 = q_cfg;
+    cap64.transfer_cap = 64;
+    expect_true(basinkv_estimate_footprint(cap64).gpu_meta_bytes == qfp.gpu_meta_bytes,
+                "transfer_cap=8 and transfer_cap=64 report identical plan_cap meta footprint");
 }
 
 void test_wht_signs() {

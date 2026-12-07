@@ -2575,8 +2575,8 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
         if (o.kv_format != KvFmt::kFp16 && o.kv_format != KvFmt::kAuto)
             throw std::runtime_error("--basinkv uses its own FP16 hot slab + quantized host tier; omit --kv (use "
                                      "--basinkv-kv-quant int8|wht_int4)");
-        if (o.batch > 0)
-            throw std::runtime_error("--basinkv does not support --batch > 0 in v1");
+        if (inkling && o.batch > 0)
+            throw std::runtime_error("--basinkv does not yet support --batch > 0 on Inkling 2");
         if (inkling && !o.draft_model.empty())
             throw std::runtime_error("--basinkv does not yet support --draft-model on Inkling 2");
         if (o.basinkv_resident < 256 || (o.basinkv_resident % 256) != 0)
@@ -9618,6 +9618,7 @@ bool Engine::step_replay(std::map<std::vector<int>, void*>& in, const std::vecto
         ++step_unrecorded_;
         return false;
     }
+    on_graph_launch();
     ck(cudaGraphLaunch((cudaGraphExec_t) g, cs(st_)), "layer graph");
     step_used_[g] = step_no_;
     return true;
@@ -9642,16 +9643,19 @@ void* Engine::record_step(const std::function<void()>& work) {
         return v ? std::max(0, std::atoi(v)) : 0;
     }();
     cudaGraph_t g = nullptr;
+    on_before_capture();
     ck(cudaStreamBeginCapture(cs(st_), cudaStreamCaptureModeThreadLocal), "cudaStreamBeginCapture");
     recording_ = recorded_ = true;
     try {
         work();
     } catch (...) {
         recording_ = false;
+        try { on_end_capture(); } catch (...) {}
         if (cudaStreamEndCapture(cs(st_), &g) == cudaSuccess && g) cudaGraphDestroy(g);
         cudaGetLastError();
         throw;
     }
+    on_end_capture();
     recording_ = false;
     ck(cudaStreamEndCapture(cs(st_), &g), "cudaStreamEndCapture");
     const bool forced = fail_every > 0 && ++step_tries_ % (uint64_t) fail_every == 0;
@@ -10149,6 +10153,14 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
         if (s_pos + m > opt_.max_context)
             throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
     }
+    struct StepLaunchGuard {
+        const int*& s;
+        int& n;
+        ~StepLaunchGuard() {
+            s = nullptr;
+            n = 0;
+        }
+    } step_launch_guard{step_launch_seqs_ = seqs, step_launch_n_ = n};
     const size_t total_kv_more = projected_step_kv_bytes(seqs, n, guesses);
     if (total_kv_more > 0 && !ensure_vram_for_kv(total_kv_more, /*allow_reclaim=*/true)) {
         throw KvFull("not enough VRAM for concurrent batch attention caches; existing rows are preserved");
@@ -10214,11 +10226,12 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     copy2(h_at_, at_, R * 2 * (int) (sizeof(long long) / 4), nullptr, nullptr, 0, st_);
 
     const size_t wn = (size_t) opt_.window, recs = 3 * wn + (size_t) opt_.batch + 1, rec = (size_t) R - 1;
-    const bool replay = opt_.graphs && !opt_.dump && !prompt_scratch_;
+    const bool replay = opt_.graphs && can_record(guesses ? 2 : 1) && !opt_.dump && !prompt_scratch_;
     const auto replayed = [&](std::vector<void*>& made, size_t key, auto&& work) -> bool {
         if (made.size() <= key) made.resize(key + 1, nullptr);
         if (!made[key]) made[key] = record(work);
         if (made[key]) {
+            on_graph_launch();
             ck(cudaGraphLaunch((cudaGraphExec_t) made[key], cs(st_)), "layer graph");   // null: run
             return true;
         }
@@ -10338,6 +10351,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
             void*& pass = step_passes_[wkey];
             if (!pass) pass = record(whole_work);
             if (pass) {
+                on_graph_launch();
                 ck(cudaGraphLaunch((cudaGraphExec_t) pass, cs(st_)), "layer graph");
                 if (bell_) bell_pending_ = true;
             }
@@ -10387,7 +10401,10 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
             if (replay && L.fixed) {
                 void*& made = L.rows_heads[hkey];
                 if (!made) made = record([&] { layer_head(L, il, m); });
-                if (made) ck(cudaGraphLaunch((cudaGraphExec_t) made, cs(st_)), "layer graph");
+                if (made) {
+                    on_graph_launch();
+                    ck(cudaGraphLaunch((cudaGraphExec_t) made, cs(st_)), "layer graph");
+                }
             } else {
                 layer_head(L, il, m);
             }
@@ -10486,7 +10503,10 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
             } else if (replay && L.fixed) {
                 void*& made = L.rows_heads[key];
                 if (!made) made = record([&] { layer_head(L, il, R); });
-                if (made) ck(cudaGraphLaunch((cudaGraphExec_t) made, cs(st_)), "layer graph");
+                if (made) {
+                    on_graph_launch();
+                    ck(cudaGraphLaunch((cudaGraphExec_t) made, cs(st_)), "layer graph");
+                }
             } else {
                 layer_head(L, il, R);
             }
@@ -10653,8 +10673,10 @@ void Engine::keep_step(const int* kept) {
             ck(cudaMemcpyAsync(state_, step_snap_ + (size_t) step_seqs_[i] * rec_n_, rec_n_ * sizeof(float),
                                cudaMemcpyDeviceToDevice, cs(st_)),
                "keep_step");
+        if (k < m) on_keep_truncate(pos_ + k, k, m);
         // the output the next token pairs with
         if (draft_) copy2(hn_ + (size_t) k * e, hn_, n_embd_, nullptr, nullptr, 0, st_);
+        on_after_keep(pos_ + k);
         pos_ += k;
         ahead_pos_ = -1;
         stats_.tokens += k;

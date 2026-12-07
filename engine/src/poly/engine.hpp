@@ -819,6 +819,8 @@ protected:
     };
     const Row* rows_of_ = nullptr;
     int n_rows_of_ = 0;
+    const int* step_launch_seqs_ = nullptr;
+    int step_launch_n_ = 0;
     /// p, a place in the bound sequence's recurrent state, at the same place in sequence s's.
     float* seq_state(int s, const float* p) const;
     /// p, a place in one of the bound sequence's buffers (kv_alloc(), seq_alloc()), at the same place in s's.

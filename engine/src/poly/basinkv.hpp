@@ -54,6 +54,7 @@ enum class BasinGqaReduce : int32_t {
 };
 
 struct BasinKvConfig {
+    int32_t n_seqs         = 1;        ///< Number of independent sequences in the pool (1 + Options::batch)
     int32_t n_layers       = 0;        ///< Number of managed full-attention layers
     int32_t n_head_q       = 0;        ///< Query heads H_q (divisible by n_head_kv)
     int32_t n_head_kv      = 0;        ///< KV heads H_kv
@@ -151,23 +152,35 @@ public:
     const BasinKvConfig& config() const noexcept;
     BasinKvFootprint footprint() const noexcept;
 
-    /// Reset all layers (or one layer) to seq_len = 0, step = 0.
+    /// Reset all sequences & layers (or one sequence, or one (seq, layer)) to seq_len = 0, step = 0.
+    /// Single-seq methods without `_seq` forward to seq = 0.
     void reset_all(void* main_stream = nullptr);
+    void reset_seq(int32_t seq, void* main_stream = nullptr);
     void reset_layer(int32_t layer, void* main_stream = nullptr);
+    void reset_layer_seq(int32_t seq, int32_t layer, void* main_stream = nullptr);
 
-    /// Truncate all layers (or one layer) back to logical length `new_seq_len`.
-    /// Preserves host KV & GPU index for `[0, new_seq_len)`, re-seeds hot slabs and page tables,
-    /// and maintains the zero-hole invariant.
+    /// Truncate all sequences & layers (or one sequence, or one (seq, layer)) back to logical length
+    /// `new_seq_len`. Preserves host KV & GPU index for `[0, new_seq_len)`, re-seeds hot slabs and
+    /// page tables, and maintains the zero-hole invariant.
     void truncate_all(int32_t new_seq_len, void* main_stream = nullptr);
+    void truncate_seq(int32_t seq, int32_t new_seq_len, void* main_stream = nullptr);
     void truncate_layer(int32_t layer, int32_t new_seq_len, void* main_stream = nullptr);
+    void truncate_layer_seq(int32_t seq, int32_t layer, int32_t new_seq_len, void* main_stream = nullptr);
 
-    /// FP16 NHD `[W * B, H_kv, D]` GPU hot-slab pointers for `layer`.
+    /// Deep-copy all layers' active KV, index, page table, and scalar state from `src_seq` to `dst_seq`.
+    /// No-op when `src_seq == dst_seq`.
+    void copy_seq(int32_t src_seq, int32_t dst_seq, void* main_stream = nullptr);
+
+    /// FP16 NHD `[W * B, H_kv, D]` GPU hot-slab pointers for `(seq, layer)`.
     uint16_t* hot_k(int32_t layer) const noexcept;
+    uint16_t* hot_k_seq(int32_t seq, int32_t layer) const noexcept;
     uint16_t* hot_v(int32_t layer) const noexcept;
+    uint16_t* hot_v_seq(int32_t seq, int32_t layer) const noexcept;
 
-    /// Device-side effective position for attend()/fdec_f16() inside CUDA Graphs:
+    /// Device-side effective position for attend()/fdec_f16() inside CUDA/Metal Graphs:
     /// `*d_eff_pos = (pos < W * B) ? pos : ((W - 1) * B + (pos % B))`.
     const long long* d_eff_pos(int32_t layer) const noexcept;
+    const long long* d_eff_pos_seq(int32_t seq, int32_t layer) const noexcept;
 
     /// Device-side page table `[H_kv, W]` mapping `(kv_head, slot)` -> logical block ID.
     const int32_t* d_gpu_to_cpu(int32_t layer) const noexcept;
@@ -176,10 +189,12 @@ public:
     int64_t effective_pos(int64_t pos) const noexcept;
 
     int32_t seq_len(int32_t layer) const noexcept;
+    int32_t seq_len_seq(int32_t seq, int32_t layer) const noexcept;
     int32_t resident_tokens() const noexcept;
 
-    /// Stream-ordered join of any pending background lookahead for `layer` onto `main_stream`.
+    /// Stream-ordered join of any pending background lookahead for `(seq, layer)` onto `main_stream`.
     void wait_layer_ready(int32_t layer, void* main_stream = nullptr);
+    void wait_layer_ready_seq(int32_t seq, int32_t layer, void* main_stream = nullptr);
 
     /// Stream-ordered join of all pending lookaheads onto `main_stream` (before graph capture/launch).
     void join_all_pending(void* main_stream);
@@ -187,8 +202,9 @@ public:
     /// Join forked background stream back into `main_stream` inside a CUDA graph capture before EndCapture.
     void join_bg_in_capture(void* main_stream);
 
-    /// Mark device-side sequence counters dirty when launching a cached CUDA graph replay.
+    /// Mark device-side sequence counters dirty when launching a cached graph replay (all seqs or one seq).
     void mark_device_state_dirty() noexcept;
+    void mark_seq_dirty(int32_t seq) noexcept;
 
     /// Synchronize host-side `seq_len`/`step` mirrors from device scalars if dirty.
     void sync_host_state(void* main_stream = nullptr);
@@ -201,51 +217,85 @@ public:
     /// blocks to pinned host KV, seals their GPU index, and updates the GPU hot slab.
     void append_prefill_chunk_f32(int32_t layer, const float* k_f32, const float* v_f32,
                                   int32_t start_pos, int32_t n_tokens, void* main_stream = nullptr);
+    void append_prefill_chunk_seq_f32(int32_t seq, int32_t layer, const float* k_f32, const float* v_f32,
+                                      int32_t start_pos, int32_t n_tokens, void* main_stream = nullptr);
+
+    /// Pad a layer's K/V history with exact zero rows up to `target_len` (no-op if `seq_len >= target_len`;
+    /// never truncates). Used for MTP draft-block catch-up when non-MTP batch steps skipped draft rows.
+    void pad_zeros(int32_t layer, int32_t target_len, void* main_stream = nullptr);
+    void pad_zeros_seq(int32_t seq, int32_t layer, int32_t target_len, void* main_stream = nullptr);
 
     /// Reconstruct logical rows `[row0, row0 + count)` into contiguous FP16 NHD GPU buffers
     /// `dst_k_f16` / `dst_v_f16` (`[count, H_kv, D]`) from pinned host KV + any open-tail rows
     /// in the hot slab. Used for exact chunked prefill online softmax.
     void materialize_range_f16(int32_t layer, int32_t row0, int32_t count,
                                uint16_t* dst_k_f16, uint16_t* dst_v_f16, void* main_stream = nullptr);
+    void materialize_range_seq_f16(int32_t seq, int32_t layer, int32_t row0, int32_t count,
+                                   uint16_t* dst_k_f16, uint16_t* dst_v_f16, void* main_stream = nullptr);
 
     /// Eager single-token decode append from FP32 `[H_kv, D]`. Auto-truncates if `pos < seq_len`.
     void append_decode_token_f32(int32_t layer, const float* k_f32, const float* v_f32,
                                  int32_t pos, void* main_stream = nullptr);
+    void append_decode_token_seq_f32(int32_t seq, int32_t layer, const float* k_f32, const float* v_f32,
+                                     int32_t pos, void* main_stream = nullptr);
 
     /// Eager asynchronous lookahead on background stream from FP32 query `[H_q, D]`.
     void submit_lookahead_f32(int32_t layer, const float* q_f32, void* main_stream = nullptr,
                               int32_t cap_override = -1);
+    void submit_lookahead_seq_f32(int32_t seq, int32_t layer, const float* q_f32, void* main_stream = nullptr,
+                                  int32_t cap_override = -1);
 
-    /// CUDA-graph-capturable single-token decode append (requires `is_using_uva()`).
+    /// CUDA/Metal-graph-capturable single-token decode append (requires `is_using_uva()`).
     /// If `d_pos_ptr != nullptr`, reads logical position from `*d_pos_ptr`; otherwise reads `*d_seq_len`.
     /// Updates `*d_seq_len = pos + 1` and `*d_eff_pos`.
     void append_decode_token_graph_f32(int32_t layer, const float* k_f32, const float* v_f32,
                                        const long long* d_pos_ptr, void* main_stream = nullptr);
+    void append_decode_token_graph_seq_f32(int32_t seq, int32_t layer, const float* k_f32, const float* v_f32,
+                                           const long long* d_pos_ptr, void* main_stream = nullptr);
 
-    /// CUDA-graph-capturable lookahead (requires `is_using_uva()`). Forks `bg_stream_` inside capture;
+    /// CUDA/Metal-graph-capturable lookahead (requires `is_using_uva()`). Forks `bg_stream_` inside capture;
     /// caller MUST call `join_bg_in_capture(main_stream)` before `cudaStreamEndCapture`.
     void submit_lookahead_graph_f32(int32_t layer, const float* q_f32, void* main_stream = nullptr,
                                     int32_t cap_override = -1);
+    void submit_lookahead_graph_seq_f32(int32_t seq, int32_t layer, const float* q_f32, void* main_stream = nullptr,
+                                        int32_t cap_override = -1);
 
     /// Conversation cache / session snapshot helpers (FP16 NHD rows on host).
     void export_rows_f16(int32_t layer, int32_t first, int32_t count,
                          uint16_t* dst_k_host, uint16_t* dst_v_host, void* main_stream = nullptr);
+    void export_rows_seq_f16(int32_t seq, int32_t layer, int32_t first, int32_t count,
+                             uint16_t* dst_k_host, uint16_t* dst_v_host, void* main_stream = nullptr);
     void import_rows_f16(int32_t layer, const uint16_t* src_k_host, const uint16_t* src_v_host,
                          int32_t first, int32_t count, void* main_stream = nullptr);
+    void import_rows_seq_f16(int32_t seq, int32_t layer, const uint16_t* src_k_host, const uint16_t* src_v_host,
+                             int32_t first, int32_t count, void* main_stream = nullptr);
 
     // ---- Test & diagnostic helpers ----
     void score_layer_f32(int32_t layer, const float* q_f32, float* scores_out_dev, void* stream = nullptr);
+    void score_layer_seq_f32(int32_t seq, int32_t layer, const float* q_f32, float* scores_out_dev,
+                             void* stream = nullptr);
     void run_select_from_scores(int32_t layer, const float* scores_dev,
                                 int32_t elig_start, int32_t elig_end, int64_t step,
                                 int32_t cap_override = -1, void* stream = nullptr);
+    void run_select_from_scores_seq(int32_t seq, int32_t layer, const float* scores_dev,
+                                    int32_t elig_start, int32_t elig_end, int64_t step,
+                                    int32_t cap_override = -1, void* stream = nullptr);
     void read_page_tables(int32_t layer, std::vector<int32_t>& gpu_to_cpu,
                           std::vector<int32_t>& cpu_to_gpu, void* stream = nullptr);
+    void read_page_tables_seq(int32_t seq, int32_t layer, std::vector<int32_t>& gpu_to_cpu,
+                              std::vector<int32_t>& cpu_to_gpu, void* stream = nullptr);
     void read_quest_index(int32_t layer, std::vector<int8_t>& k_min, std::vector<int8_t>& k_max,
                           std::vector<float>& k_min_scale, std::vector<float>& k_max_scale,
                           void* stream = nullptr);
+    void read_quest_index_seq(int32_t seq, int32_t layer, std::vector<int8_t>& k_min, std::vector<int8_t>& k_max,
+                              std::vector<float>& k_min_scale, std::vector<float>& k_max_scale,
+                              void* stream = nullptr);
     void read_sphere_index(int32_t layer, std::vector<uint8_t>& packed, std::vector<float>& scale,
                            std::vector<uint16_t>& radii_f16, void* stream = nullptr);
+    void read_sphere_index_seq(int32_t seq, int32_t layer, std::vector<uint8_t>& packed, std::vector<float>& scale,
+                               std::vector<uint16_t>& radii_f16, void* stream = nullptr);
     uint64_t read_admitted_count(int32_t layer, void* stream = nullptr);
+    uint64_t read_admitted_count_seq(int32_t seq, int32_t layer, void* stream = nullptr);
 
 private:
     struct Impl;
