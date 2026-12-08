@@ -3266,9 +3266,14 @@ void Qwen4::slots_moved() {
 }
 
 bool Qwen4::route_card(int il, int n, int32_t* ids, float* w) {
+    if (consensus_routing_active(il, n) && d_slots_ && !h_slots_.empty()) {
+        route_rows_consensus(rl_, d_slots_ + (size_t) il * n_expert_, n_expert_, n_used_, n, 1.f,
+                             opt_.cache_bias, opt_.consensus_bias, opt_.cache_bias_from_rank, true, 0.f, ids, w, st_);
+        return true;
+    }
     if (opt_.cache_bias > 0.f && cache_b_ && !all_cached() && n < kStageRows) {
         route_rows(rl_, n_expert_, n_used_, n, kGateSoftmaxLogitAdd, 1.f, cache_b_ + (size_t) il * n_expert_, nullptr,
-                   true, 0.f, ids, w, st_);
+                   true, 0.f, ids, w, st_, opt_.cache_bias_from_rank);
         return true;
     }
     route_rows(rl_, n_expert_, n_used_, n, 0, 1.f, nullptr, nullptr, true, 0.f, ids, w, st_);

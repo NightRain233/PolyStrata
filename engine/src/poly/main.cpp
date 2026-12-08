@@ -2598,6 +2598,13 @@ void usage() {
                  "                         plus bias) get F added for each expert in VRAM before it picks, as it\n"
                  "                         comes a few at a time; the weights stay the router's own: fewer\n"
                  "                         experts on the CPU, and the answers move (default 0 = off)\n"
+                 "  --cache-bias-from-rank K  qwen35moe and qwen4exp: keep the top K expert slots (0..K-1) completely\n"
+                 "                         unbiased and apply --cache-bias / --consensus-bias only to tail slots k >= K\n"
+                 "                         (recommended: 2; default 0 = legacy flat --cache-bias on all slots)\n"
+                 "  --consensus-bias F     qwen35moe and qwen4exp: opt-in two-pass batch-consensus routing in multi-row\n"
+                 "                         step() (R >= 2, non-speculative): tail slots k >= K bias VRAM by --cache-bias\n"
+                 "                         and cold experts forced by any row's unbiased Top-K (C_forced) by F;\n"
+                 "                         requires --cache-bias-from-rank K >= 1 (default 0 = off)\n"
                  "environment: STRATA_ROUTE_TAIL_SKIP=N  in place of --tail-skip (0 turns it off)\n"
                  "environment: STRATA_FREEZE_EXPERTS=1  hold the split of the routed experts between the card\n"
                  "                         and the CPU still, so the same request gives the same greedy answer\n"
@@ -2865,6 +2872,8 @@ int main(int argc, char** argv) {
         else if (a == "--tail-renorm") o.tail_renorm = true;
         else if (a == "--no-tail-renorm") o.tail_renorm = false;
         else if (a == "--cache-bias") o.cache_bias = (float) std::atof(val());
+        else if (a == "--cache-bias-from-rank") o.cache_bias_from_rank = std::atoi(val());
+        else if (a == "--consensus-bias") o.consensus_bias = (float) std::atof(val());
         else if (a == "--layer-split") o.layer_split = val();
         else if (a == "--expert-gpu") o.expert_gpu = std::atoi(val());
         else if (a == "--expert-gpu-reserve-mib") o.expert_gpu_reserve_mib = std::atoi(val());
@@ -3041,10 +3050,26 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata-poly: %lld MiB of RAM for the %.1f GiB of experts outside VRAM; the others "
                                  "come from the file cache when a token needs them (--ram-experts-mib, -1 for all)\n",
                          (long long) engine.ram_experts_mib(), engine.outside_gib());
-        if (o.cache_bias > 0)
-            std::fprintf(stderr, "strata-poly: cache bias %.2f: a token that comes a few at a time routes with %.2f "
-                                 "added to the score of each expert in VRAM; the weights stay the router's own\n",
-                         o.cache_bias, o.cache_bias);
+        if (o.cache_bias > 0) {
+            if (o.cache_bias_from_rank > 0)
+                std::fprintf(stderr, "strata-poly: cache bias %.2f from rank %d: Top-%d experts stay unbiased; "
+                                     "tail slots k >= %d add %.2f for VRAM experts; weights stay unbiased softmax\n",
+                             o.cache_bias, o.cache_bias_from_rank, o.cache_bias_from_rank, o.cache_bias_from_rank,
+                             o.cache_bias);
+            else
+                std::fprintf(stderr, "strata-poly: cache bias %.2f: a token that comes a few at a time routes with %.2f "
+                                     "added to the score of each expert in VRAM; the weights stay the router's own\n",
+                             o.cache_bias, o.cache_bias);
+        }
+        if (o.consensus_bias > 0) {
+            std::fprintf(stderr, "strata-poly: batch-consensus routing %.2f (from rank %d): in multi-row step() "
+                                 "(R >= 2, non-speculative), tail slots k >= %d bias C_forced cold experts by %.2f\n",
+                         o.consensus_bias, o.cache_bias_from_rank, o.cache_bias_from_rank, o.consensus_bias);
+            if (o.cache_bias > 0.f && o.consensus_bias > o.cache_bias)
+                std::fprintf(stderr, "strata-poly: warning: --consensus-bias (%.2f) > --cache-bias (%.2f): cold "
+                                     "C_forced experts will outrank VRAM experts at equal router score\n",
+                             o.consensus_bias, o.cache_bias);
+        }
         if (o.skip_weight > 0)
             std::fprintf(stderr, "strata-poly: skip weight %.3f: an expert outside VRAM that every token of a window "
                                  "weighs under %.1f%% of its experts' weight is left out (in place of --tail-skip)%s\n",

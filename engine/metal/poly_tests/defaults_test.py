@@ -401,4 +401,19 @@ with tempfile.TemporaryDirectory() as tmp:
                                timeout=60, env=nobell_env)
         assert res_w.returncode == 0, (sdt, res_w.returncode, res_w.stderr)
 
-print('Metal defaults: effective settings, explicit equivalence, opt-outs, qwen4exp dense-requant, cache-bias, tail-renorm and batch-mtp')
+    # P2-B: --cache-bias-from-rank & --consensus-bias validation, default byte-identity, and opt-in execution
+    run('tiny-lfm.gguf', '--cache-bias-from-rank', '1', error='qwen35moe and qwen4exp')
+    run('tiny-lfm.gguf', '--consensus-bias', '0.5', '--cache-bias-from-rank', '1', error='qwen35moe and qwen4exp')
+    run(q4_path, '--consensus-bias', '0.5', error='requires --cache-bias-from-rank K >= 1')
+    run(q4_path, '--cache-bias-from-rank', '-1', error='cannot be negative')
+    run(q4_path, '--cache-bias-from-rank', '2', error='must be < expert_used_count')
+    run(q4_path, '--cache-bias', '0.5', '--cache-bias-from-rank', '1', '--consensus-bias', '17.0', error='0 (off) up to 16')
+    q4_cb_def, _ = run(q4_path, '--cache-bias', '0.05', env=cb_env)
+    q4_cb_k0, _ = run(q4_path, '--cache-bias', '0.05', '--cache-bias-from-rank', '0', '--consensus-bias', '0', env=cb_env)
+    assert q4_cb_def == q4_cb_k0
+    _, rg_err = run(q4_path, '--cache-bias', '0.5', '--cache-bias-from-rank', '1', env=cb_env)
+    assert 'cache bias 0.50 from rank 1' in rg_err, rg_err
+    _, cons_err = run(q4_path, '--cache-bias', '0.5', '--cache-bias-from-rank', '1', '--consensus-bias', '0.5', env=cb_env)
+    assert 'batch-consensus routing 0.50 (from rank 1)' in cons_err, cons_err
+
+print('Metal defaults: effective settings, explicit equivalence, opt-outs, qwen4exp dense-requant, cache-bias, tail-renorm, batch-mtp and consensus routing')
