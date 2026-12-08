@@ -4736,6 +4736,11 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         pin_mib = cfg.get("pin_cache_mib")
         if isinstance(pin_mib, int) and not isinstance(pin_mib, bool) and pin_mib > 0 and "--pin-cache-mib" not in args:
             args += ["--pin-cache-mib", str(pin_mib)]
+        ram_exp = cfg.get("ram_experts_mib")
+        if isinstance(ram_exp, int) and not isinstance(ram_exp, bool) and ram_exp >= -1 and "--ram-experts-mib" not in args:
+            args += ["--ram-experts-mib", str(ram_exp)]
+        if cfg.get("pool_uncached") is True and "--pool-uncached" not in args and "--no-pool-uncached" not in args:
+            args.append("--pool-uncached")
         args += poly_basinkv_args(cfg, args)
     args = conversation_cache_min_tokens_args(args, exe or cfg.get("exe"))
     return draft_costs_args(cfg, learned_profile_args(cfg, args), exe or cfg.get("exe"))
