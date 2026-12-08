@@ -3112,18 +3112,36 @@ void Qwen4::route(int, const float* logits, int32_t, int* ids, float* w, float* 
 }
 
 void Qwen4::slots_moved() {
-    if (!(opt_.cache_bias > 0.f)) return;
+    const bool want_dec = opt_.cache_bias > 0.f;
+    const bool want_pf = opt_.prefill_cache_bias > 0.f;
+    if (!want_dec && !want_pf) return;
     const size_t ne = (size_t) n_expert_;
-    std::vector<float> b(layers_.size() * ne, 0.f);
-    for (size_t il = 0; il < layers_.size(); ++il) {
-        const Layer& L = layers_[il];
-        if (!L.moe) continue;
-        const size_t nslot = std::min(ne, L.slot.size());
-        for (size_t e = 0; e < nslot; ++e)
-            if (L.slot[e]) b[il * ne + e] = opt_.cache_bias;
+    // Keep separate host buffers live until cudaStreamSynchronize() completes so async H2D copies never race.
+    std::vector<float> b_dec, b_pf;
+    if (want_dec) {
+        b_dec.assign(layers_.size() * ne, 0.f);
+        for (size_t il = 0; il < layers_.size(); ++il) {
+            const Layer& L = layers_[il];
+            if (!L.moe) continue;
+            const size_t nslot = std::min(ne, L.slot.size());
+            for (size_t e = 0; e < nslot; ++e)
+                if (L.slot[e]) b_dec[il * ne + e] = opt_.cache_bias;
+        }
+        if (!cache_b_) cache_b_ = (float*) dmalloc(b_dec.size() * sizeof(float), "scratch");
+        h2d(cache_b_, b_dec.data(), b_dec.size() * sizeof(float));
     }
-    if (!cache_b_) cache_b_ = (float*) dmalloc(b.size() * sizeof(float), "scratch");
-    h2d(cache_b_, b.data(), b.size() * sizeof(float));
+    if (want_pf) {
+        b_pf.assign(layers_.size() * ne, 0.f);
+        for (size_t il = 0; il < layers_.size(); ++il) {
+            const Layer& L = layers_[il];
+            if (!L.moe) continue;
+            const size_t nslot = std::min(ne, L.slot.size());
+            for (size_t e = 0; e < nslot; ++e)
+                if (L.slot[e]) b_pf[il * ne + e] = opt_.prefill_cache_bias;
+        }
+        if (!prefill_cache_b_) prefill_cache_b_ = (float*) dmalloc(b_pf.size() * sizeof(float), "scratch");
+        h2d(prefill_cache_b_, b_pf.data(), b_pf.size() * sizeof(float));
+    }
     ck(cudaStreamSynchronize(cs(st_)), "cache bias");
 }
 
@@ -3131,6 +3149,11 @@ bool Qwen4::route_card(int il, int n, int32_t* ids, float* w) {
     if (opt_.cache_bias > 0.f && cache_b_ && !all_cached() && n < kStageRows) {
         route_rows(rl_, n_expert_, n_used_, n, kGateSoftmaxLogitAdd, 1.f, cache_b_ + (size_t) il * n_expert_, nullptr,
                    true, 0.f, ids, w, st_);
+        return true;
+    }
+    if (prefill_bias_active(n) && prefill_cache_b_) {
+        route_rows(rl_, n_expert_, n_used_, n, kGateSoftmaxLogitAdd, 1.f,
+                   prefill_cache_b_ + (size_t) il * n_expert_, nullptr, true, 0.f, ids, w, st_);
         return true;
     }
     route_rows(rl_, n_expert_, n_used_, n, 0, 1.f, nullptr, nullptr, true, 0.f, ids, w, st_);

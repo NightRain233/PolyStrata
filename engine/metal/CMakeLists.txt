@@ -519,6 +519,16 @@ if(STRATA_METAL_POLY AND BUILD_TESTING)
   target_link_libraries(poly_memory_growth PRIVATE poly_engine_test_host)
   add_test(NAME poly_memory_growth COMMAND poly_memory_growth)
   set_tests_properties(poly_memory_growth PROPERTIES RESOURCE_LOCK metal_gpu TIMEOUT 60 LABELS "metal;gpu;poly")
+  add_executable(poly_prefill_ttft_test ${S}/poly/prefill_ttft_test.cpp)
+  target_link_libraries(poly_prefill_ttft_test PRIVATE poly_engine_test_host)
+  add_test(NAME poly_prefill_ttft_test COMMAND poly_prefill_ttft_test)
+  set_tests_properties(poly_prefill_ttft_test PROPERTIES RESOURCE_LOCK metal_gpu TIMEOUT 60 LABELS "metal;gpu;poly")
+  add_test(NAME poly_tiny_qwen_prefill_ttft COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/poly_tests/prefill_ttft_e2e_test.py
+    $<TARGET_FILE:strata-poly> ${CMAKE_CURRENT_BINARY_DIR}/tiny-qwen35moe.gguf
+    ${CMAKE_CURRENT_BINARY_DIR}/tiny-lfm.gguf)
+  set_tests_properties(poly_tiny_qwen_prefill_ttft PROPERTIES RESOURCE_LOCK metal_gpu TIMEOUT 120
+    LABELS "metal;gpu;poly;synthetic" FIXTURES_REQUIRED "tiny_qwen35moe;tiny_lfm")
   foreach(arch qwen35moe gemma4 glm5-next deepseek4)
     add_test(NAME poly_balanced_${arch}_protocol COMMAND ${Python3_EXECUTABLE}
       ${CMAKE_CURRENT_SOURCE_DIR}/poly_tests/protocol_test.py $<TARGET_FILE:strata-poly>

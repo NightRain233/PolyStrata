@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cctype>
 #include <condition_variable>
@@ -656,7 +657,7 @@ struct Session {
     Result generate(const std::vector<int32_t>& ids, const Pictures& pictures, int32_t pad, int64_t turn_at,
                     int64_t max_new, const Sampling& s, const std::atomic<bool>& stop, OnToken on_token,
                     OnProgress on_progress, const std::function<bool(int64_t)>* between = nullptr,
-                    bool prefill_only = false, int64_t prefix_at = -1) {
+                    bool prefill_only = false, int64_t prefix_at = -1, int64_t min_prefill_scope = 0) {
         Result r;
         const int64_t n = (int64_t) ids.size();
         Clock::time_point t0 = Clock::now(), shown = t0;   // bringing a parked conversation back is prompt time
@@ -684,80 +685,86 @@ struct Session {
         const bool pictures_any = !pictures.at.empty();
         std::vector<std::pair<int64_t, uint8_t*>> due;
         std::vector<Engine::Mark> marks;
-        for (int64_t i = r.resume; i < n;) {
-            if (stop.load()) {
-                r.finish = "cancel";
-                break;
-            }
-            const bool last = i == n - 1;
-            const int64_t most =
-                between ? (piece_max_tokens > 0 ? piece_max_tokens : (int64_t) piece_calls * engine.max_rows())
-                        : INT64_MAX;
-            // How far the text from i runs: to the next picture's first row, or to the last token, which goes in
-            // alone.  read() takes no row of a picture, so only a run of text can go through it.  A run shorter
-            // than a call keeps to eval(): its pieces are the calls it would take anyway.
-            int64_t picture_at = n;
-            bool in_picture = false;
-            for (const auto& im : pictures.at) {
-                if (i >= im.at && i < im.at + im.n) in_picture = true;
-                else if (im.at > i && im.at < picture_at) picture_at = im.at;
-            }
-            const int64_t text_run = in_picture ? 0 : std::min<int64_t>(picture_at, n - 1) - i;
-            const bool text = !pictures_any || text_run >= engine.max_rows();
-            const int64_t room = std::min<int64_t>({text ? text_run : n - 1 - i,
-                                                    text ? engine.max_read() : engine.max_rows(), most});
-            const int64_t m = last ? 1 : text ? room : engine.whole(i, kept.until_checkpoint(i, room));
-            kept.before(i, last);
-            if (text && !last) {
-                kept.inside(i, m, due);
-                marks.clear();
-                for (const auto& d : due) marks.push_back({(int) d.first, d.second});
-                // A long prompt is one read.  Between its layers the read says how far it is, and a request that
-                // was stopped gives it up there: the conversation is then at its last checkpoint.
-                const std::function<bool(int, int)> turn = [&](int done, int of) {
-                    if (stop.load()) return false;
-                    if (ms_since(shown) >= 500.0) {
-                        on_progress(i + m * done / of, n, ms_since(t0), false);
-                        shown = Clock::now();
-                    }
-                    return true;
-                };
-                // the prompts co_read holds go in the same pass as this request's first read (Strata's BCO)
-                const bool with_co = !co_read.empty();
-                if (!engine.read(ids.data() + i, (int) m, marks.data(), (int) marks.size(), &turn,
-                                 with_co ? co_read.data() : nullptr, (int) co_read.size())) {
-                    co_read.clear();
-                    kept.rewind();
+        {
+            int64_t prefill_total = std::max<int64_t>(min_prefill_scope, std::max<int64_t>(0, n - r.resume));
+            for (const auto& c : co_read) prefill_total += c.n;
+            const int prefill_scope_n = (int) std::min<int64_t>(prefill_total, INT_MAX);
+            Engine::PrefillScope prefill_scope(engine, prefill_scope_n);
+            for (int64_t i = r.resume; i < n;) {
+                if (stop.load()) {
                     r.finish = "cancel";
                     break;
                 }
-                co_done = with_co;
-                co_read.clear();
-            } else {
-                // A request with nothing to read but its last token (the server's: one that wrote alone and goes on
-                // in a slot, its prompt in the conversation) reads the BCO prompts on their own first.
-                if (last && !co_read.empty()) {
-                    co_done = engine.read(ids.data() + i, 0, nullptr, 0, nullptr, co_read.data(), (int) co_read.size());
-                    co_read.clear();
+                const bool last = i == n - 1;
+                const int64_t most =
+                    between ? (piece_max_tokens > 0 ? piece_max_tokens : (int64_t) piece_calls * engine.max_rows())
+                            : INT64_MAX;
+                // How far the text from i runs: to the next picture's first row, or to the last token, which goes in
+                // alone.  read() takes no row of a picture, so only a run of text can go through it.  A run shorter
+                // than a call keeps to eval(): its pieces are the calls it would take anyway.
+                int64_t picture_at = n;
+                bool in_picture = false;
+                for (const auto& im : pictures.at) {
+                    if (i >= im.at && i < im.at + im.n) in_picture = true;
+                    else if (im.at > i && im.at < picture_at) picture_at = im.at;
                 }
-                if (last) engine.end_read();   // the last token, as the answer's, with the whole expert cache
-                engine.eval(ids.data() + i, (int) m, last && !prefill_only);
+                const int64_t text_run = in_picture ? 0 : std::min<int64_t>(picture_at, n - 1) - i;
+                const bool text = !pictures_any || text_run >= engine.max_rows();
+                const int64_t room = std::min<int64_t>({text ? text_run : n - 1 - i,
+                                                        text ? engine.max_read() : engine.max_rows(), most});
+                const int64_t m = last ? 1 : text ? room : engine.whole(i, kept.until_checkpoint(i, room));
+                kept.before(i, last);
+                if (text && !last) {
+                    kept.inside(i, m, due);
+                    marks.clear();
+                    for (const auto& d : due) marks.push_back({(int) d.first, d.second});
+                    // A long prompt is one read.  Between its layers the read says how far it is, and a request that
+                    // was stopped gives it up there: the conversation is then at its last checkpoint.
+                    const std::function<bool(int, int)> turn = [&](int done, int of) {
+                        if (stop.load()) return false;
+                        if (ms_since(shown) >= 500.0) {
+                            on_progress(i + m * done / of, n, ms_since(t0), false);
+                            shown = Clock::now();
+                        }
+                        return true;
+                    };
+                    // the prompts co_read holds go in the same pass as this request's first read (Strata's BCO)
+                    const bool with_co = !co_read.empty();
+                    if (!engine.read(ids.data() + i, (int) m, marks.data(), (int) marks.size(), &turn,
+                                     with_co ? co_read.data() : nullptr, (int) co_read.size())) {
+                        co_read.clear();
+                        kept.rewind();
+                        r.finish = "cancel";
+                        break;
+                    }
+                    co_done = with_co;
+                    co_read.clear();
+                } else {
+                    // A request with nothing to read but its last token (the server's: one that wrote alone and goes on
+                    // in a slot, its prompt in the conversation) reads the BCO prompts on their own first.
+                    if (last && !co_read.empty()) {
+                        co_done = engine.read(ids.data() + i, 0, nullptr, 0, nullptr, co_read.data(), (int) co_read.size());
+                        co_read.clear();
+                    }
+                    if (last) engine.end_read();   // the last token, as the answer's, with the whole expert cache
+                    engine.eval(ids.data() + i, (int) m, last && !prefill_only);
+                }
+                kept.read(ids.data() + i, m);
+                i += m;
+                r.read += m;
+                if (ms_since(shown) >= 500.0 || last) {
+                    on_progress(i, n, ms_since(t0), false);
+                    shown = Clock::now();
+                }
+                maybe_shrink_host_ram(false);
+                if (between && i < n - 1 && !(*between)(i)) {
+                    r.gave_way = i;
+                    r.finish = "cancel";
+                    break;
+                }
             }
-            kept.read(ids.data() + i, m);
-            i += m;
-            r.read += m;
-            if (ms_since(shown) >= 500.0 || last) {
-                on_progress(i, n, ms_since(t0), false);
-                shown = Clock::now();
-            }
-            maybe_shrink_host_ram(false);
-            if (between && i < n - 1 && !(*between)(i)) {
-                r.gave_way = i;
-                r.finish = "cancel";
-                break;
-            }
+            engine.end_read();
         }
-        engine.end_read();
         kept.prompt_was(n);
         r.prompt_ms = ms_since(t0);
         if (std::strcmp(r.finish, "cancel") == 0) return r;
@@ -1019,6 +1026,7 @@ struct Slot {
     std::mt19937_64 rng{std::random_device{}()};
     std::vector<int32_t> held;      // what its sequence has read: the prompt and the tokens fed since
     std::vector<float> first;       // a prompt read ahead (BCO), all of it: the logits its first token is picked from
+    int64_t yielded_unread = 0;     // original unread prefill length if parked via BYIELD (0 when not yielded)
     Clock::time_point t0;
 };
 
@@ -1371,12 +1379,15 @@ int serve(Session& ss) {
     std::printf("INFO context=%d expert_slots=%d expert_cache_mib=%lld pool_workers=%d conversation_cache_mib=%lld "
                 "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_elastic=1 "
                 "batch_slots=%d co_read=%d sessions=1 vision_shm=1 bin_tok=1 pinned_tokens=%lld pinned_slots=%zu "
-                "shared_prefix_mib=%lld prefix_at=%d engine=" STRATA_VERSION "\n",
+                "shared_prefix_mib=%lld prefix_at=%d prefill_cache_bias=%.2f prefill_cache_bias_max=%d "
+                "prefill_prefetch=%d engine=" STRATA_VERSION "\n",
                 engine.max_context(), engine.cached_experts(), (long long) (engine.cached_gib() * 1024.0),
                 engine.threads(), (long long) ss.flags.o.park_mib, ss.flags.o.park_slots, ss.flags.min_free_mib,
                 engine.reserve_mib(), (long long) engine.vram_free_mib(), (int) slots.size(),
                 !slots.empty() && engine.co_reads() ? 1 : 0, (long long) ss.kept.pinned_tokens(), ss.kept.pinned_count(),
-                (long long) ss.flags.o.auto_prefix_mib, ss.flags.o.auto_prefix_mib > 0 ? 1 : 0);
+                (long long) ss.flags.o.auto_prefix_mib, ss.flags.o.auto_prefix_mib > 0 ? 1 : 0,
+                engine.prefill_cache_bias(), engine.prefill_cache_bias_max(),
+                engine.prefill_prefetch() ? 1 : 0);
     std::printf("READY %d stop\n", engine.max_context());
     std::fflush(stdout);
     // READY goes to the server alone: without this line the log of an engine that waits for its first request ends
@@ -1522,7 +1533,7 @@ int serve(Session& ss) {
     // A prompt that goes on from what a slot's sequence holds, further than from what sequence 0 holds, starts
     // from a copy of that: a request that left its slot to write alone again (with guesses), or the next turn of
     // a conversation a slot answered.
-    const auto from_slot = [&](const std::vector<int32_t>& ids) {
+    const auto from_slot = [&](const std::vector<int32_t>& ids, size_t* yielded_slot = nullptr) -> int64_t {
         const auto common = [&](const std::vector<int32_t>& a) {
             size_t n = 0;
             while (n < a.size() && n < ids.size() && a[n] == ids[n]) ++n;
@@ -1533,11 +1544,23 @@ int serve(Session& ss) {
             const std::vector<int32_t>& h = slots[b].held;
             if (!h.empty() && h.size() < ids.size() && common(h) == h.size() && h.size() > most) best = b, most = h.size();
         }
-        if (best == slots.size()) return;
+        int64_t resumed_yielded = 0;
+        size_t yslot = slots.size();
+        for (size_t b = 0; b < slots.size(); ++b) {
+            const std::vector<int32_t>& h = slots[b].held;
+            if (!slots[b].active && slots[b].yielded_unread > 0 && !h.empty() && h.size() < ids.size() &&
+                common(h) == h.size() && h.size() >= most && slots[b].yielded_unread > resumed_yielded) {
+                resumed_yielded = slots[b].yielded_unread;
+                yslot = b;
+            }
+        }
+        if (yielded_slot) *yielded_slot = yslot;
+        if (best == slots.size()) return resumed_yielded;
         engine.bind(0);
         ss.kept.leave();
         engine.copy_seq((int) best + 1, 0);
         ss.kept.adopt(slots[best].held);
+        return resumed_yielded;
     };
     // Between two pieces of a prompt read (Session::generate()): BSTOPs that came meanwhile, a BYIELD <slot> that
     // stops the read there to wait in that slot (YIELDED <slot> <tokens read>), and the slots' tokens for half the
@@ -1936,6 +1959,8 @@ int serve(Session& ss) {
         // (Slot::first), reads nothing: its first token is picked from what that step left
         const bool ahead = admit >= 0 && !slots[(size_t) admit].first.empty() && slots[(size_t) admit].held == ids &&
                            pictures.at.empty();
+        int64_t resumed_yielded_unread = 0;
+        size_t yielded_slot = slots.size();
         try {
             if (ahead) {
                 r.resume = n;
@@ -1948,7 +1973,7 @@ int serve(Session& ss) {
                 r.finish = ss.is_eos(first) ? "stop" : lines.stop.load() ? "cancel" : "length";
             } else {
                 engine.bind(0);
-                from_slot(ids);
+                resumed_yielded_unread = from_slot(ids, &yielded_slot);
                 // The BCO prompts of idle slots go with this read when it is text and they all fit in the read with
                 // it.  A slot's sequence starts again for its prompt: what it held is gone (the server gave the slot
                 // to them).
@@ -1998,7 +2023,8 @@ int serve(Session& ss) {
                         }
                         std::fflush(stdout);
                     },
-                    (slots.empty() || req_prefill_only) ? nullptr : &between, req_prefill_only, prefix_at);
+                    (slots.empty() || req_prefill_only) ? nullptr : &between, req_prefill_only, prefix_at,
+                    resumed_yielded_unread);
                 co_ok = ss.co_done;
                 ss.co_read.clear();
                 if (ss.flags.o.auto_prefix_mib > 0 && r.gave_way < 0 && std::strcmp(r.finish, "cancel") != 0 &&
@@ -2008,10 +2034,14 @@ int serve(Session& ss) {
                 pictures.release_views();
             }
             if (r.gave_way >= 0) {
+                const int64_t orig_unread = std::max<int64_t>(resumed_yielded_unread, std::max<int64_t>(0, n - r.resume));
                 engine.copy_seq(0, gives_to + 1);
                 slots[(size_t) gives_to] = Slot{};
                 slots[(size_t) gives_to].held = ss.kept.seq();
+                slots[(size_t) gives_to].yielded_unread = orig_unread;
                 std::printf("YIELDED %d %lld\n", gives_to, (long long) r.gave_way);
+            } else if (yielded_slot < slots.size()) {
+                slots[yielded_slot].yielded_unread = 0;
             }
         } catch (const std::exception& e) {
             pictures.release_views();
@@ -2182,6 +2212,7 @@ int once(Session& ss, const std::vector<int32_t>& ids, const Pictures& pictures,
 int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long long max_new, bool stagger) {
     const auto read = [&](const std::vector<int32_t>& p) {
         engine.reset();
+        Engine::PrefillScope prefill_scope(engine, (int) std::min<size_t>(p.size(), (size_t) INT_MAX));
         for (size_t i = 0; i < p.size(); i += (size_t) engine.max_rows()) {
             const int m = (int) std::min(p.size() - i, (size_t) engine.max_rows());
             engine.eval(p.data() + i, m, i + (size_t) m == p.size());
@@ -2481,6 +2512,12 @@ void usage() {
                  "                         plus bias) get F added for each expert in VRAM before it picks, as it\n"
                  "                         comes a few at a time; the weights stay the router's own: fewer\n"
                  "                         experts on the CPU, and the answers move (default 0 = off)\n"
+                 "  --prefill-cache-bias F qwen35moe and qwen4exp: opt-in short-increment prefill cache bias in [0, 16]\n"
+                 "                         added to VRAM-resident experts when a request's total unread prompt tokens\n"
+                 "                         are <= --prefill-cache-bias-max; weights stay unbiased (default 0 = off)\n"
+                 "  --prefill-cache-bias-max N  max unread prompt tokens for --prefill-cache-bias, 32..4096 (default 256)\n"
+                 "  --prefill-prefetch     opt-in async page prefetch advisory (macOS F_RDADVISE / POSIX madvise) for\n"
+                 "                         the first upcoming cold-expert staging round in prefill (default off)\n"
                  "environment: STRATA_ROUTE_TAIL_SKIP=N  in place of --tail-skip (0 turns it off)\n"
                  "environment: STRATA_FREEZE_EXPERTS=1  hold the split of the routed experts between the card\n"
                  "                         and the CPU still, so the same request gives the same greedy answer\n"
@@ -2692,6 +2729,28 @@ int main(int argc, char** argv) {
         else if (a == "--no-prompt-int8") o.prompt_int8 = 0;
         else if (a == "--skip-weight") o.skip_weight = (float) std::atof(val());
         else if (a == "--cache-bias") o.cache_bias = (float) std::atof(val());
+        else if (a == "--prefill-cache-bias") {
+            const char* raw = val();
+            char* end = nullptr;
+            const float x = std::strtof(raw, &end);
+            if (end == raw || *end != '\0' || !std::isfinite(x) || x < 0.f || x > 16.f) {
+                std::fprintf(stderr, "strata-poly: --prefill-cache-bias %s: expected a finite number in [0, 16]\n", raw);
+                return 2;
+            }
+            o.prefill_cache_bias = x;
+        }
+        else if (a == "--prefill-cache-bias-max") {
+            const char* raw = val();
+            char* end = nullptr;
+            const long x = std::strtol(raw, &end, 10);
+            if (end == raw || *end != '\0' || x < Engine::kPrefillBiasMinTokens || x > 4096) {
+                std::fprintf(stderr, "strata-poly: --prefill-cache-bias-max %s: expected an integer in %d..4096\n",
+                             raw, Engine::kPrefillBiasMinTokens);
+                return 2;
+            }
+            o.prefill_cache_bias_max = (int) x;
+        }
+        else if (a == "--prefill-prefetch") o.prefill_prefetch = true;
         else if (a == "--layer-split") o.layer_split = val();
         else if (a == "--expert-gpu") o.expert_gpu = std::atoi(val());
         else if (a == "--expert-gpu-reserve-mib") o.expert_gpu_reserve_mib = std::atoi(val());

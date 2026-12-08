@@ -75,12 +75,18 @@
 #include <psapi.h>
 #endif
 #if defined(__APPLE__)
+#include <fcntl.h>
 #include <mach/mach.h>
 #include <sys/mman.h>
 #include <sys/sysctl.h>
+#include <unistd.h>
+#elif !defined(_WIN32) && !defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 namespace strata::poly {
+static_assert(Engine::kPrefillBiasMinTokens == kStageRows, "Engine::kPrefillBiasMinTokens must match kStageRows");
 namespace {
 
 // pdl_scope() for a whole pass's recording: CUDA's and HIP's (verify_kernels.cu); the Metal build has no PDL launches
@@ -2672,6 +2678,9 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
     if (o.cache_bias > 0.f && !qwen35 && !qwen4 && !inkling)
         throw std::runtime_error("--cache-bias is supported for qwen35moe, qwen4exp and Inkling 2 models; this is a '" +
                                  name + "' model");
+    if (o.prefill_cache_bias > 0.f && !qwen35 && !qwen4)
+        throw std::runtime_error("--prefill-cache-bias is supported for qwen35moe and qwen4exp models; this is a '" +
+                                 name + "' model");
     if ((!o.attn_requant.empty() || o.loop_bf16 || o.prompt_int8 >= 0 || o.loopcd_hidden != 0.f) && !inkling)
         throw std::runtime_error("--attn-requant, --loop-bf16, --loopcd-hidden and --prompt-int8 / --no-prompt-int8 are Inkling 2's; this is a '" + name + "' model");
     if (!std::isfinite(o.loopcd_hidden) || o.loopcd_hidden < 0.f || o.loopcd_hidden > 1.f)
@@ -4154,6 +4163,11 @@ void Engine::load(const Options& o) {
         throw std::runtime_error("--skip-weight is a share of a token's experts' weight: 0 (off) up to below 1");
     if (!(opt_.cache_bias >= 0.f && opt_.cache_bias <= 16.f))
         throw std::runtime_error("--cache-bias is added to a router score: 0 (off) up to 16");
+    if (!(opt_.prefill_cache_bias >= 0.f && opt_.prefill_cache_bias <= 16.f))
+        throw std::runtime_error("--prefill-cache-bias is added to a router score: 0 (off) up to 16");
+    if (opt_.prefill_cache_bias_max < kStageRows || opt_.prefill_cache_bias_max > 4096)
+        throw std::runtime_error("--prefill-cache-bias-max must be between " + std::to_string(kStageRows) +
+                                 " and 4096");
     if (opt_.dump || std::min(opt_.prompt_batch, opt_.max_context) == 1) opt_.window = 1;
     const char* stream_stage = std::getenv("STRATA_POLY_STREAM_STAGE");
     const bool requested_stream_stage = stream_stage && std::atoi(stream_stage) == 1;
@@ -4657,6 +4671,14 @@ void Engine::load(const Options& o) {
                 if (v[i].first) views_.push_back({v[i].first, v[i].second, sh->paths()[i]});
         }
     }
+    if (opt_.prefill_prefetch && views_.empty()) {
+        for (const Shards* sh : {gg_.get(), dg_.get()}) {
+            if (!sh) continue;
+            const auto v = sh->views();
+            for (size_t i = 0; i < v.size(); ++i)
+                if (v[i].first) views_.push_back({v[i].first, v[i].second, sh->paths()[i]});
+        }
+    }
     for (size_t il = 0; il < layers_.size(); ++il) {
         const Layer& L = layers_[il];
         if (!L.moe) continue;
@@ -4685,6 +4707,13 @@ void Engine::load(const Options& o) {
     }
     route_tmp_.assign((size_t) workers_->threads() * 2 * n_expert_, 0.f);
     if (opt_.cache_bias > 0.f) bias_rl_.assign((size_t) n_expert_, 0.f);
+    if (opt_.prefill_cache_bias > 0.f)
+        prefill_bias_tmp_.assign((size_t) workers_->threads() * (size_t) n_expert_, 0.f);
+    if (opt_.prefill_cache_bias > 0.f || opt_.prefill_prefetch)
+        std::fprintf(stderr, "strata-poly: short-increment prefill TTFT opt: prefill_cache_bias=%.2f (max=%d), "
+                             "prefill_prefetch=%s\n",
+                     opt_.prefill_cache_bias, opt_.prefill_cache_bias_max,
+                     opt_.prefill_prefetch ? "on" : "off");
     start_swaps();
     reset();
     build_cold_lut(lut_budget_bytes, have_selected_lut ? &selected_lut_experts : nullptr);
@@ -6570,6 +6599,144 @@ void Engine::route_cached(const Layer& L, int il, const float* scores, int32_t t
     for (int k = 0; k < n_used_; ++k) w[k] /= sum;
 }
 
+bool Engine::prefill_bias_active(int n) const {
+    return opt_.prefill_cache_bias > 0.f && !all_cached() && !block_pass_ && !in_step_ &&
+           n >= kStageRows && prefill_request_tokens_ > 0 &&
+           prefill_request_tokens_ <= opt_.prefill_cache_bias_max;
+}
+
+void Engine::sync_prefill_bias() {
+    if (!(opt_.prefill_cache_bias > 0.f) || all_cached()) return;
+    const size_t ne = (size_t) n_expert_;
+    const size_t total = layers_.size() * ne;
+    bool same = prefill_slot_mask_.size() == total;
+    for (size_t il = 0; il < layers_.size() && same; ++il) {
+        const Layer& L = layers_[il];
+        if (!L.moe) continue;
+        const size_t nslot = std::min(ne, L.slot.size());
+        for (size_t e = 0; e < nslot; ++e) {
+            if (prefill_slot_mask_[il * ne + e] != (uint8_t) (L.slot[e] != nullptr)) {
+                same = false;
+                break;
+            }
+        }
+    }
+    if (same) return;
+    std::vector<uint8_t> next_mask(total, 0);
+    for (size_t il = 0; il < layers_.size(); ++il) {
+        const Layer& L = layers_[il];
+        if (!L.moe) continue;
+        const size_t nslot = std::min(ne, L.slot.size());
+        for (size_t e = 0; e < nslot; ++e)
+            next_mask[il * ne + e] = (uint8_t) (L.slot[e] != nullptr);
+    }
+    slots_moved();
+    prefill_slot_mask_ = std::move(next_mask);
+}
+
+void Engine::route_prefill_cached(const Layer& L, int il, const float* scores, int32_t token, float bias, int* ids,
+                                  float* w, float* tmp, float* biased_buf) const {
+    for (int e = 0; e < n_expert_; ++e) biased_buf[e] = scores[e] + (L.slot[(size_t) e] ? bias : 0.f);
+    route(il, biased_buf, token, ids, w, tmp);
+    float mx = scores[ids[0]], sum = 0.f;
+    for (int k = 1; k < n_used_; ++k) mx = std::max(mx, scores[ids[k]]);
+    for (int k = 0; k < n_used_; ++k) sum += w[k] = std::exp(scores[ids[k]] - mx);
+    for (int k = 0; k < n_used_; ++k) w[k] /= sum;
+}
+
+void Engine::prefetch_expert_pages(const Layer& L, const int32_t* experts, int m) const {
+#if defined(_WIN32)
+    (void) L;
+    (void) experts;
+    (void) m;
+#else
+    if (!experts || m <= 0 || !L.exp_gate || !L.exp_up || !L.exp_down || pool_uncached_ || views_.empty()) return;
+    const int il = (!layers_.empty() && &L >= layers_.data() && &L < layers_.data() + layers_.size())
+                       ? (int) (&L - layers_.data())
+                       : -1;
+    const int cap = std::min(m, 64);
+    const auto find_view = [&](const uint8_t* ptr, size_t len) -> const FileView* {
+        if (!ptr || len == 0) return nullptr;
+        for (const FileView& f : views_) {
+            if (f.base && ptr >= f.base && len <= f.bytes && (size_t) (ptr - f.base) <= f.bytes - len)
+                return &f;
+        }
+        return nullptr;
+    };
+#if defined(__APPLE__) || defined(__linux__)
+    struct PrefetchFds {
+        std::map<std::string, int> fd;
+        ~PrefetchFds() {
+            for (auto& [path, f] : fd)
+                if (f >= 0) ::close(f);
+        }
+    };
+    thread_local PrefetchFds mine;
+    const auto open_view_fd = [&](const FileView& v) -> int {
+        auto it = mine.fd.find(v.path);
+        if (it == mine.fd.end()) it = mine.fd.emplace(v.path, ::open(v.path.c_str(), O_RDONLY | O_CLOEXEC)).first;
+        return it->second;
+    };
+#endif
+#if defined(__APPLE__)
+    const auto advise_file = [&](const uint8_t* ptr, size_t len) {
+        const FileView* v = find_view(ptr, len);
+        if (!v) return;
+        const int fd = open_view_fd(*v);
+        if (fd < 0) return;
+        size_t off = (size_t) (ptr - v->base);
+        size_t rem = len;
+        while (rem > 0) {
+            const int chunk = (int) std::min<size_t>(rem, (size_t) INT_MAX);
+            struct radvisory ra;
+            ra.ra_offset = (off_t) off;
+            ra.ra_count = chunk;
+            (void) ::fcntl(fd, F_RDADVISE, &ra);
+            off += (size_t) chunk;
+            rem -= (size_t) chunk;
+        }
+    };
+#else
+    const size_t pg = (size_t) std::max<long>(::sysconf(_SC_PAGESIZE), 4096);
+    const auto advise_mmap = [&](const uint8_t* ptr, size_t len) {
+        if (!find_view(ptr, len)) return;
+        const uintptr_t a = (uintptr_t) ptr & ~(uintptr_t) (pg - 1);
+        const uintptr_t b = ((uintptr_t) ptr + len + pg - 1) & ~(uintptr_t) (pg - 1);
+        if (b > a) (void) ::madvise((void*) a, b - a, MADV_WILLNEED);
+    };
+#if defined(__linux__)
+    const auto advise_file = [&](const uint8_t* ptr, size_t len) {
+        const FileView* v = find_view(ptr, len);
+        if (!v) return;
+        const int fd = open_view_fd(*v);
+        if (fd < 0) return;
+        (void) ::posix_fadvise(fd, (off_t) (ptr - v->base), (off_t) len, POSIX_FADV_WILLNEED);
+    };
+#endif
+#endif
+    for (int j = 0; j < cap; ++j) {
+        const int32_t e = experts[j];
+        if (e < 0 || (size_t) e >= L.slot.size()) continue;
+        if (L.slot[(size_t) e]) continue;
+        if (il >= 0 && (pool_has(il, e) || mirror(il, e))) continue;
+#if defined(__APPLE__)
+        expert_bytes(L, e, e + 1, advise_file);
+#else
+        const bool mapped = (!pool_ && opt_.ram_experts_mib < 0 && !bounded_pinned_) ||
+                            (il >= 0 && !kept_.empty() && kept_[(size_t) il * (size_t) n_expert_ + (size_t) e]);
+        if (mapped) {
+            expert_bytes(L, e, e + 1, advise_mmap);
+        }
+#if defined(__linux__)
+        else {
+            expert_bytes(L, e, e + 1, advise_file);
+        }
+#endif
+#endif
+    }
+#endif
+}
+
 // The call's experts from pool_'s slots.  One not there takes the slot pool_victim() gives and goes on
 // pool_reads_, which moe() hands the read threads ahead of everything else.
 void Engine::pool_take(const Layer& L, int il, CpuExpert* host, int n) {
@@ -7529,6 +7696,17 @@ bool Engine::card_moe(int n) {
         if (mirrored) h2d(d_far_, h_far_.data(), h_far_.size() * sizeof(void*));
         ck(cudaStreamSynchronize(cs(st_)), "expert slots");
         slots_moved();
+        if (opt_.prefill_cache_bias > 0.f) {
+            const size_t ne = (size_t) n_expert_;
+            prefill_slot_mask_.assign(layers_.size() * ne, 0);
+            for (size_t il = 0; il < layers_.size(); ++il) {
+                const Layer& L = layers_[il];
+                if (!L.moe) continue;
+                const size_t nslot = std::min(ne, L.slot.size());
+                for (size_t e = 0; e < nslot; ++e)
+                    prefill_slot_mask_[il * ne + e] = (uint8_t) (L.slot[e] != nullptr);
+            }
+        }
 #if defined(STRATA_GPU_METAL)
         ck(gpu::metal::register_indirect(d_slots_, h_slots_.data(), h_slots_.size()), "expert dependencies");
 #endif
@@ -9009,7 +9187,8 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         throw std::logic_error("a prompt's experts with their buffers lent to the expert cache");
     const int rr = n * n_used_;
     const size_t cap = (size_t) rows_ * n_used_;
-    const bool ahead = opt_.stage_ahead > 0 && (n >= opt_.stage_ahead || shared_ahead_);
+    const bool pbias = prefill_bias_active(n);
+    const bool ahead = !pbias && opt_.stage_ahead > 0 && (n >= opt_.stage_ahead || shared_ahead_);
     // STRATA_POLY_STAGE_RING: the staged rounds go through the buffer's two halves in turn, each copied on the upload
     // stream once the half is free and multiplied once it has arrived, so that the copy of a round goes on under the
     // multiplication of the one before it, the next layer's first rounds' under this layer's last.
@@ -9124,10 +9303,25 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     if (on_card) std::copy(h_ids_, h_ids_ + rr, ids_.begin());
     if (parts > 0) workers_->run(parts, [&](int p) {
         float* tmp = route_tmp_.data() + (size_t) p * 2 * n_expert_;
+        std::vector<float> local_bias;
+        float* bbuf = nullptr;
+        if (pbias) {
+            if (prefill_bias_tmp_.size() >= (size_t) parts * (size_t) n_expert_)
+                bbuf = prefill_bias_tmp_.data() + (size_t) p * n_expert_;
+            else {
+                local_bias.resize((size_t) n_expert_);
+                bbuf = local_bias.data();
+            }
+        }
         const int end = (int) ((int64_t) n * (p + 1) / parts);
-        for (int t = (int) ((int64_t) n * p / parts); t < end; ++t)
-            route(il, h_rl_ + (size_t) t * n_expert_, tok_ ? tok_[t] : -1, ids_.data() + (size_t) t * n_used_,
-                  w + (size_t) t * n_used_, tmp);
+        for (int t = (int) ((int64_t) n * p / parts); t < end; ++t) {
+            const float* sc = h_rl_ + (size_t) t * n_expert_;
+            const int32_t tok = tok_ ? tok_[t] : -1;
+            int32_t* id = ids_.data() + (size_t) t * n_used_;
+            float* wt = w + (size_t) t * n_used_;
+            if (pbias) route_prefill_cached(L, il, sc, tok, opt_.prefill_cache_bias, id, wt, tmp, bbuf);
+            else route(il, sc, tok, id, wt, tmp);
+        }
     });
     count_.assign((size_t) n_expert_, 0);
     for (int i = 0; i < rr; ++i) {
@@ -9300,6 +9494,23 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         }
         round_row_[(size_t) n_round] = at;
         bounds[n_group] = at;
+    }
+    if (opt_.prefill_prefetch && n_round > 0 && !host_pages_dropped_ && !early && !ring) {
+        // Mirror card()'s round staging order so we prefetch the exact first round card() will actually stage.
+        int pf_kept = -1;
+        for (int r = 0; r < n_round && mine && pf_kept < 0; ++r) {
+            const auto first = group_.begin() + round_[(size_t) r], last = group_.begin() + round_[(size_t) r + 1];
+            if ((size_t) (last - first) == staged_.size() && std::equal(first, last, staged_.begin())) pf_kept = r;
+        }
+        const int pf_from = mine && pf_kept < 0 ? 1 : 0;
+        for (int turn = 0; turn < n_round; ++turn) {
+            const int r = pf_kept < 0 ? (turn + pf_from) % n_round : turn == 0 ? pf_kept : turn - (turn <= pf_kept ? 1 : 0);
+            if (r == pf_kept) continue;
+            if (round_row_[(size_t) r + 1] <= round_row_[(size_t) r]) continue;
+            const int g0 = round_[(size_t) r], m = std::min(round_[(size_t) r + 1] - g0, 64);
+            if (m > 0) prefetch_expert_pages(L, group_.data() + g0, m);
+            break;
+        }
     }
     const int rg = at;   // the card's rows
     host_.clear();
@@ -10147,6 +10358,7 @@ void Engine::run(const int32_t* tokens, int n) {
         settle_swaps();
         follow(n < kStageRows ? n : 0);
     }
+    if (prefill_bias_active(n)) sync_prefill_bias();
     tok_ = tokens;
     const size_t e_row = (size_t) n_embd_, r_row = (size_t) streams() * e_row;
     if (pass_)   // a later card: the card before it left the rows
@@ -11681,6 +11893,8 @@ void Engine::carry_in(int64_t from, int n) {
 void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
     const bool picks = !next_ && std::exchange(eval_picks_, false) && want_logits && n == 1 && d_picks_;
     OnCard here(device_, split_);
+    std::optional<PrefillScope> prefill_scope;
+    if (prefill_request_tokens_ == 0) prefill_scope.emplace(*this, n);
     struct WantsLogits {
         bool& flag;
         bool prev;
@@ -11752,6 +11966,8 @@ void Engine::eval_all_logits(const int32_t* tokens, int n,
     if (!opt_.all_logits) throw std::logic_error("eval_all_logits requires Options::all_logits");
     if (n > rows_) throw std::logic_error("eval_all_logits takes 1 to max_rows() tokens");
     OnCard here(device_, split_);
+    std::optional<PrefillScope> prefill_scope;
+    if (prefill_request_tokens_ == 0) prefill_scope.emplace(*this, n);
     struct WantsLogits {
         bool& flag;
         bool prev;
@@ -11882,6 +12098,8 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     // (a read of no tokens of its own takes co-reads: a request whose prompt the conversation holds but its last token)
     if (n < (n_co > 0 ? 0 : 1) || all > read_rows_)
         throw std::logic_error("read takes 1 to max_read() tokens, co-reads among them");
+    std::optional<PrefillScope> prefill_scope;
+    if (prefill_request_tokens_ == 0) prefill_scope.emplace(*this, all);
     lock_idle_.store(false, std::memory_order_relaxed);
     if (all >= kStageRows) take_prompt();
     for (const Image& im : images_)
@@ -12045,6 +12263,9 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     } reset_call_guard(*this);
     lock_settle();
     if (n_swap_ > 0) follow(0);
+    if (opt_.prefill_cache_bias > 0.f && !all_cached() && !block_pass_ && !in_step_ &&
+        prefill_request_tokens_ > 0 && prefill_request_tokens_ <= opt_.prefill_cache_bias_max)
+        sync_prefill_bias();
     if (groups) return read_groups(marks, n_marks, turn, n);
     const size_t e_row = (size_t) n_embd_, r_row = (size_t) streams() * e_row, r_bytes = r_row * sizeof(float);
     const size_t part = (size_t) std::max(streams(), draft_ ? 3 : 1) * rows_ * e_row;   // a call's rows of r_

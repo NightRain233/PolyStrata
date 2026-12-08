@@ -1,0 +1,504 @@
+// src/poly/prefill_ttft_test.cpp - Unit tests for opt-in short-increment prefill TTFT optimizations
+// (--prefill-cache-bias, --prefill-cache-bias-max, --prefill-prefetch).
+#include "engine.hpp"
+#include "runtime.hpp"
+#include "strata/poly/kernels.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
+namespace {
+
+using strata::poly::Engine;
+using strata::poly::Layer;
+using strata::poly::Workers;
+using strata::poly::kStageRows;
+
+void require(bool ok, const char* what) {
+    if (!ok) {
+        std::fprintf(stderr, "prefill_ttft_test FAILED: %s\n", what);
+        std::exit(1);
+    }
+}
+
+class PrefillTestEngine final : public Engine {
+public:
+    static constexpr int kExperts = 64;
+    static constexpr int kUsed = 8;
+
+    int slots_moved_calls = 0;
+    bool fail_next_slots_moved = false;
+
+    PrefillTestEngine() {
+        n_layer_ = 2;
+        lo_ = 0;
+        hi_ = 2;
+        n_moe_ = 2;
+        n_expert_ = kExperts;
+        n_used_ = kUsed;
+        cached_ = 16;   // partial VRAM cache (16 of 128)
+        layers_.resize(2);
+        for (Layer& L : layers_) {
+            L.moe = true;
+            L.slot.assign(kExperts, nullptr);
+        }
+        bias_rl_.assign(kExperts, 0.f);
+    }
+
+    void set_options(float pf_bias, int pf_max, bool pf_prefetch, float dec_bias = 0.f) {
+        opt_.prefill_cache_bias = pf_bias;
+        opt_.prefill_cache_bias_max = pf_max;
+        opt_.prefill_prefetch = pf_prefetch;
+        opt_.cache_bias = dec_bias;
+    }
+
+    void set_cached(int c) { cached_ = c; }
+    void set_block_pass(bool v) { block_pass_ = v; }
+    void set_in_step(bool v) { in_step_ = v; }
+    void set_next(std::unique_ptr<Engine> nx) { next_ = std::move(nx); }
+    Engine* next_ptr() const { return next_.get(); }
+
+    Layer& layer_mut(int il) { return layers_[(size_t) il]; }
+    bool check_active(int n) const { return prefill_bias_active(n); }
+    void call_sync_prefill_bias() { sync_prefill_bias(); }
+
+    void call_route_cached(const Layer& L, int il, const float* scores, int* ids, float* w, float* tmp) {
+        route_cached(L, il, scores, -1, ids, w, tmp);
+    }
+
+    void call_route_prefill_cached(const Layer& L, int il, const float* scores, float bias, int* ids, float* w,
+                                   float* tmp, float* bbuf) const {
+        route_prefill_cached(L, il, scores, -1, bias, ids, w, tmp, bbuf);
+    }
+
+    void add_view(const uint8_t* base, size_t bytes, const std::string& path) {
+        views_.push_back({base, bytes, path});
+    }
+    void clear_views() { views_.clear(); }
+    void call_prefetch(const Layer& L, const int32_t* experts, int m) const {
+        prefetch_expert_pages(L, experts, m);
+    }
+
+    void init_gpu_stream() {
+        cudaStream_t s = nullptr;
+        if (cudaStreamCreate(&s) != cudaSuccess) throw std::runtime_error("cudaStreamCreate failed");
+        st_ = s;
+    }
+
+    void* test_dmalloc(size_t bytes) { return dmalloc(bytes, "test"); }
+    void test_h2d(void* dst, const void* src, size_t bytes) { h2d(dst, src, bytes); }
+    void* stream() const { return st_; }
+
+protected:
+    void load_geometry() override {}
+    void load_layer(int) override {}
+    size_t recurrent_floats() const override { return 0; }
+    void alloc_caches() override {}
+    size_t card_row_bytes() const override { return 0; }
+    void save_card_rows(int64_t, int64_t, uint8_t*) override {}
+    void load_card_rows(const uint8_t*, int64_t, int64_t, int64_t, int64_t) override {}
+    void assign_scratch() override {}
+    int widest() const override { return 64; }
+    int streams() const override { return 1; }
+    void layer_head(Layer&, int, int) override {}
+    void layer_tail(Layer&, int, int) override {}
+    void output_rows(int, int, float*) override {}
+    void save_layer(int, int64_t, uint8_t*) override {}
+    void moe_shared(const Layer&, int, int) override {}
+    void slots_moved() override {
+        ++slots_moved_calls;
+        if (fail_next_slots_moved) {
+            fail_next_slots_moved = false;
+            throw std::runtime_error("injected slots_moved failure");
+        }
+    }
+
+    // Same softmax top-k router math as Qwen35 / Qwen4.
+    void route(int, const float* logits, int32_t, int* ids, float* w, float* tmp) const override {
+        float mx = logits[0];
+        for (int e = 1; e < kExperts; ++e) mx = std::max(mx, logits[e]);
+        float sum = 0.f;
+        for (int e = 0; e < kExperts; ++e) sum += tmp[e] = std::exp(logits[e] - mx);
+        const float inv = 1.f / sum;
+        float wsum = 0.f;
+        for (int k = 0; k < kUsed; ++k) {
+            int best = 0;
+            for (int e = 1; e < kExperts; ++e)
+                if (tmp[e] > tmp[best]) best = e;
+            ids[k] = best;
+            w[k] = tmp[best] * inv;
+            wsum += w[k];
+            tmp[best] = -1.f;
+        }
+        const float denom = std::max(wsum, 6.103515625e-5f);
+        for (int k = 0; k < kUsed; ++k) w[k] /= denom;
+    }
+};
+
+void test_prefill_bias_active_predicate() {
+    PrefillTestEngine eng;
+
+    // 1. Default off (prefill_cache_bias == 0.f) -> ALWAYS false
+    eng.set_options(0.f, 256, false);
+    eng.set_prefill_scope(80);
+    require(!eng.check_active(64), "default prefill_cache_bias==0 must be false");
+    require(!eng.check_active(kStageRows), "default prefill_cache_bias==0 at kStageRows must be false");
+
+    // 2. Active in [kStageRows, prefill_cache_bias_max] when request scope <= max
+    eng.set_options(0.75f, 256, false);
+    eng.set_prefill_scope(80);
+    require(!eng.check_active(1), "n=1 < kStageRows must be false");
+    require(!eng.check_active(16), "n=16 < kStageRows must be false");
+    require(!eng.check_active(kStageRows - 1), "n=kStageRows-1 must be false");
+    require(eng.check_active(kStageRows), "n=kStageRows within scope must be true");
+    require(eng.check_active(80), "n=80 within scope=80 <= 256 must be true");
+
+    // 3. Exact boundary prefill_request_tokens_ == prefill_cache_bias_max
+    eng.set_prefill_scope(256);
+    require(eng.check_active(256), "scope == max must be true");
+    eng.set_prefill_scope(257);
+    require(!eng.check_active(256), "scope == max + 1 must be false");
+
+    // 4. Chunked long prompt (12,000 tokens chunked into 64/256-token calls) -> FALSE on every chunk!
+    eng.set_prefill_scope(12000);
+    require(!eng.check_active(kStageRows), "chunked long prompt (n=32) must be false");
+    require(!eng.check_active(64), "chunked long prompt (n=64) must be false");
+    require(!eng.check_active(256), "chunked long prompt (n=256) must be false");
+
+    // 5. Unset scope (0) -> FALSE
+    eng.set_prefill_scope(0);
+    require(!eng.check_active(64), "scope=0 must be false");
+
+    // 6. all_cached() -> FALSE
+    eng.set_prefill_scope(80);
+    eng.set_cached(2 * PrefillTestEngine::kExperts);
+    require(!eng.check_active(64), "all_cached() must be false");
+    eng.set_cached(16);
+    require(eng.check_active(64), "partial cache restored must be true");
+
+    // 7. block_pass_ -> FALSE
+    eng.set_block_pass(true);
+    require(!eng.check_active(64), "block_pass_ must be false");
+    eng.set_block_pass(false);
+
+    // 8. in_step_ -> FALSE (decode batch step must never trigger prefill bias)
+    eng.set_in_step(true);
+    require(!eng.check_active(64), "in_step_ must be false");
+    eng.set_in_step(false);
+    require(eng.check_active(64), "restored normal state must be true");
+
+    std::printf("  [PASS] test_prefill_bias_active_predicate\n");
+}
+
+void test_prefill_scope_raii_and_multigpu() {
+    PrefillTestEngine card0;
+    auto card1_u = std::make_unique<PrefillTestEngine>();
+    auto card2_u = std::make_unique<PrefillTestEngine>();
+    PrefillTestEngine* card1 = card1_u.get();
+    PrefillTestEngine* card2 = card2_u.get();
+    card1->set_next(std::move(card2_u));
+    card0.set_next(std::move(card1_u));
+
+    card0.set_options(0.5f, 256, false);
+    card1->set_options(0.5f, 256, false);
+    card2->set_options(0.5f, 256, false);
+
+    require(card0.prefill_scope() == 0 && card1->prefill_scope() == 0 && card2->prefill_scope() == 0,
+            "initial scope must be 0 across cards");
+    {
+        Engine::PrefillScope outer(card0, 12000);
+        require(card0.prefill_scope() == 12000, "card0 outer scope");
+        require(card1->prefill_scope() == 12000, "card1 propagated outer scope");
+        require(card2->prefill_scope() == 12000, "card2 propagated outer scope");
+        require(!card0.check_active(64) && !card1->check_active(64) && !card2->check_active(64),
+                "chunked long prompt inactive on all cards");
+        {
+            Engine::PrefillScope inner(card0, 80);
+            require(card0.prefill_scope() == 80 && card1->prefill_scope() == 80 && card2->prefill_scope() == 80,
+                    "nested scope propagates");
+            require(card0.check_active(64) && card1->check_active(64) && card2->check_active(64),
+                    "short inner scope active on all cards");
+        }
+        require(card0.prefill_scope() == 12000 && card1->prefill_scope() == 12000 && card2->prefill_scope() == 12000,
+                "nested scope unwinds to 12000");
+    }
+    require(card0.prefill_scope() == 0 && card1->prefill_scope() == 0 && card2->prefill_scope() == 0,
+            "outer scope unwinds to 0");
+
+    // Exception safety
+    bool caught = false;
+    try {
+        Engine::PrefillScope guard(card0, 96);
+        require(card1->prefill_scope() == 96, "exception test scope set");
+        throw std::runtime_error("boom");
+    } catch (const std::runtime_error&) {
+        caught = true;
+    }
+    require(caught, "exception caught");
+    require(card0.prefill_scope() == 0 && card1->prefill_scope() == 0 && card2->prefill_scope() == 0,
+            "scope restored after exception");
+
+    std::printf("  [PASS] test_prefill_scope_raii_and_multigpu\n");
+}
+
+void test_sync_prefill_bias_dirty_tracking() {
+    PrefillTestEngine eng;
+    uint8_t dummy = 1;
+    eng.layer_mut(0).slot[0] = &dummy;
+    eng.layer_mut(1).slot[3] = &dummy;
+
+    // Default off -> never calls slots_moved()
+    eng.set_options(0.f, 256, false);
+    eng.call_sync_prefill_bias();
+    require(eng.slots_moved_calls == 0, "prefill_cache_bias==0 must not call slots_moved()");
+
+    // Enabled -> first call syncs
+    eng.set_options(0.8f, 256, false);
+    eng.call_sync_prefill_bias();
+    require(eng.slots_moved_calls == 1, "first sync must call slots_moved()");
+
+    // Unchanged slots -> no-op
+    eng.call_sync_prefill_bias();
+    require(eng.slots_moved_calls == 1, "unchanged slots must not re-upload");
+
+    // Slot swap -> detects change and re-syncs
+    eng.layer_mut(0).slot[0] = nullptr;
+    eng.layer_mut(0).slot[7] = &dummy;
+    eng.call_sync_prefill_bias();
+    require(eng.slots_moved_calls == 2, "mutated slot must re-sync");
+    eng.call_sync_prefill_bias();
+    require(eng.slots_moved_calls == 2, "stable after re-sync");
+
+    // Exception-safe rollback: if slots_moved() throws, mask must NOT be committed so next call retries
+    eng.layer_mut(0).slot[7] = nullptr;
+    eng.layer_mut(0).slot[9] = &dummy;
+    eng.fail_next_slots_moved = true;
+    bool threw = false;
+    try {
+        eng.call_sync_prefill_bias();
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    require(threw, "injected slots_moved failure must propagate");
+    require(eng.slots_moved_calls == 3, "failing slots_moved was invoked once");
+    eng.call_sync_prefill_bias();
+    require(eng.slots_moved_calls == 4, "sync_prefill_bias must retry after failed slots_moved()");
+    eng.call_sync_prefill_bias();
+    require(eng.slots_moved_calls == 4, "committed after retry succeeds");
+
+    std::printf("  [PASS] test_sync_prefill_bias_dirty_tracking\n");
+}
+
+void test_host_routing_parity_and_thread_safety() {
+    PrefillTestEngine eng;
+    const float bias = 1.25f;
+    eng.set_options(bias, 256, false, bias);
+
+    uint8_t dummy = 1;
+    Layer& L = eng.layer_mut(0);
+    // Mark every 4th expert as resident in VRAM
+    for (int e = 0; e < PrefillTestEngine::kExperts; e += 4) L.slot[(size_t) e] = &dummy;
+
+    constexpr int kRows = 128;
+    std::vector<float> scores((size_t) kRows * PrefillTestEngine::kExperts);
+    uint64_t rng = 0x9E3779B97F4A7C15ull;
+    auto next_f = [&]() {
+        rng = rng * 6364136223846793005ull + 1442695040888963407ull;
+        const double u = double((rng >> 11) & ((1ull << 53) - 1)) / double(1ull << 53);
+        return float((u - 0.5) * 4.0);
+    };
+    for (float& x : scores) x = next_f();
+
+    // Sequential reference via Engine::route_cached
+    std::vector<int32_t> ref_ids((size_t) kRows * PrefillTestEngine::kUsed);
+    std::vector<float> ref_w((size_t) kRows * PrefillTestEngine::kUsed);
+    std::vector<float> tmp_seq(2 * PrefillTestEngine::kExperts, 0.f);
+    int cached_picks_biased = 0;
+    for (int t = 0; t < kRows; ++t) {
+        eng.call_route_cached(L, 0, scores.data() + (size_t) t * PrefillTestEngine::kExperts,
+                              ref_ids.data() + (size_t) t * PrefillTestEngine::kUsed,
+                              ref_w.data() + (size_t) t * PrefillTestEngine::kUsed, tmp_seq.data());
+        float wsum = 0.f;
+        for (int k = 0; k < PrefillTestEngine::kUsed; ++k) {
+            const int id = ref_ids[(size_t) t * PrefillTestEngine::kUsed + (size_t) k];
+            if (L.slot[(size_t) id]) ++cached_picks_biased;
+            wsum += ref_w[(size_t) t * PrefillTestEngine::kUsed + (size_t) k];
+        }
+        require(std::fabs(wsum - 1.f) < 1e-5f, "route_cached weights must sum to 1");
+    }
+
+    // Compare unbiased pick count to ensure bias actually shifts selections toward cached experts
+    eng.set_options(0.f, 256, false, 0.f);
+    int cached_picks_unbiased = 0;
+    std::vector<int32_t> unb_ids(PrefillTestEngine::kUsed);
+    std::vector<float> unb_w(PrefillTestEngine::kUsed);
+    for (int t = 0; t < kRows; ++t) {
+        eng.call_route_cached(L, 0, scores.data() + (size_t) t * PrefillTestEngine::kExperts,
+                              unb_ids.data(), unb_w.data(), tmp_seq.data());
+        for (int k = 0; k < PrefillTestEngine::kUsed; ++k)
+            if (L.slot[(size_t) unb_ids[(size_t) k]]) ++cached_picks_unbiased;
+    }
+    require(cached_picks_biased > cached_picks_unbiased,
+            "positive prefill_cache_bias must increase cached expert selections");
+
+    // Parallel execution across 8 worker threads using per-worker scratch buffers
+    Workers workers(8);
+    constexpr int kParts = 8;
+    std::vector<float> route_tmp((size_t) kParts * 2 * PrefillTestEngine::kExperts, 0.f);
+    std::vector<float> bias_tmp((size_t) kParts * PrefillTestEngine::kExperts, 0.f);
+    std::vector<int32_t> par_ids((size_t) kRows * PrefillTestEngine::kUsed, -1);
+    std::vector<float> par_w((size_t) kRows * PrefillTestEngine::kUsed, 0.f);
+
+    for (int iter = 0; iter < 16; ++iter) {
+        std::fill(par_ids.begin(), par_ids.end(), -1);
+        std::fill(par_w.begin(), par_w.end(), 0.f);
+        workers.run(kParts, [&](int p) {
+            float* tmp = route_tmp.data() + (size_t) p * 2 * PrefillTestEngine::kExperts;
+            float* bbuf = bias_tmp.data() + (size_t) p * PrefillTestEngine::kExperts;
+            const int end = (int) ((int64_t) kRows * (p + 1) / kParts);
+            for (int t = (int) ((int64_t) kRows * p / kParts); t < end; ++t) {
+                eng.call_route_prefill_cached(L, 0, scores.data() + (size_t) t * PrefillTestEngine::kExperts, bias,
+                                              par_ids.data() + (size_t) t * PrefillTestEngine::kUsed,
+                                              par_w.data() + (size_t) t * PrefillTestEngine::kUsed, tmp, bbuf);
+            }
+        });
+        for (size_t i = 0; i < ref_ids.size(); ++i) {
+            require(par_ids[i] == ref_ids[i], "parallel route_prefill_cached id mismatch vs route_cached");
+            require(par_w[i] == ref_w[i], "parallel route_prefill_cached weight mismatch vs route_cached");
+        }
+    }
+
+    // Also verify GPU route_rows(..., kGateSoftmaxLogitAdd, ...) parity for n = 64 (>= kStageRows)
+    bool has_gpu = true;
+#if !defined(STRATA_GPU_METAL)
+    int dev_count = 0;
+    has_gpu = (cudaGetDeviceCount(&dev_count) == cudaSuccess && dev_count > 0);
+#endif
+    if (has_gpu) {
+        eng.init_gpu_stream();
+        constexpr int kGpuRows = 64;
+        static_assert(kGpuRows >= kStageRows, "GPU parity test must run with n >= kStageRows");
+        std::vector<float> h_bias(PrefillTestEngine::kExperts, 0.f);
+        for (int e = 0; e < PrefillTestEngine::kExperts; ++e)
+            if (L.slot[(size_t) e]) h_bias[(size_t) e] = bias;
+        float* d_logits = static_cast<float*>(eng.test_dmalloc((size_t) kGpuRows * PrefillTestEngine::kExperts * sizeof(float)));
+        float* d_bias = static_cast<float*>(eng.test_dmalloc(PrefillTestEngine::kExperts * sizeof(float)));
+        int32_t* d_ids = static_cast<int32_t*>(eng.test_dmalloc((size_t) kGpuRows * PrefillTestEngine::kUsed * sizeof(int32_t)));
+        float* d_w = static_cast<float*>(eng.test_dmalloc((size_t) kGpuRows * PrefillTestEngine::kUsed * sizeof(float)));
+        eng.test_h2d(d_logits, scores.data(), (size_t) kGpuRows * PrefillTestEngine::kExperts * sizeof(float));
+        eng.test_h2d(d_bias, h_bias.data(), PrefillTestEngine::kExperts * sizeof(float));
+        strata::poly::route_rows(d_logits, PrefillTestEngine::kExperts, PrefillTestEngine::kUsed, kGpuRows,
+                                 strata::poly::kGateSoftmaxLogitAdd, 1.f, d_bias, nullptr, true, 0.f, d_ids, d_w,
+                                 eng.stream());
+        std::vector<int32_t> gpu_ids((size_t) kGpuRows * PrefillTestEngine::kUsed);
+        std::vector<float> gpu_w((size_t) kGpuRows * PrefillTestEngine::kUsed);
+        require(cudaMemcpyAsync(gpu_ids.data(), d_ids, gpu_ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost,
+                                (cudaStream_t) eng.stream()) == cudaSuccess,
+                "gpu_ids D2H");
+        require(cudaMemcpyAsync(gpu_w.data(), d_w, gpu_w.size() * sizeof(float), cudaMemcpyDeviceToHost,
+                                (cudaStream_t) eng.stream()) == cudaSuccess,
+                "gpu_w D2H");
+        require(cudaStreamSynchronize((cudaStream_t) eng.stream()) == cudaSuccess, "gpu sync");
+        for (size_t i = 0; i < gpu_ids.size(); ++i) {
+            require(gpu_ids[i] == ref_ids[i], "GPU route_rows kGateSoftmaxLogitAdd id mismatch vs host reference");
+            require(std::fabs(gpu_w[i] - ref_w[i]) < 1e-4f,
+                    "GPU route_rows kGateSoftmaxLogitAdd weight mismatch vs host reference");
+        }
+    }
+
+    std::printf("  [PASS] test_host_routing_parity_and_thread_safety (cached picks %d -> %d)\n",
+                cached_picks_unbiased, cached_picks_biased);
+}
+
+void test_prefetch_expert_pages_safety() {
+    PrefillTestEngine eng;
+    Layer& L = eng.layer_mut(0);
+
+    // Null / empty safety
+    int32_t dummy_ids[4] = {0, 1, -1, 999};
+    eng.call_prefetch(L, nullptr, 4);
+    eng.call_prefetch(L, dummy_ids, 0);
+    eng.call_prefetch(L, dummy_ids, 4);
+
+#if !defined(_WIN32)
+    // Real mmap'd temporary file backing 80 synthetic experts (> 64 cap)
+    namespace fs = std::filesystem;
+    const fs::path tmp_path = fs::temp_directory_path() / ("strata_prefetch_test_" + std::to_string(::getpid()) + ".bin");
+    constexpr size_t kExpertBytes = 16384;   // 4096 gate + 4096 up + 8192 down
+    constexpr size_t kTotalBytes = 80 * kExpertBytes;
+    {
+        std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+        std::vector<char> page(kExpertBytes, 0x5A);
+        for (int e = 0; e < 80; ++e) out.write(page.data(), (std::streamsize) page.size());
+    }
+    const int fd = ::open(tmp_path.c_str(), O_RDONLY);
+    require(fd >= 0, "open temp prefetch file");
+    void* map = ::mmap(nullptr, kTotalBytes, PROT_READ, MAP_PRIVATE, fd, 0);
+    ::close(fd);
+    require(map != MAP_FAILED, "mmap temp prefetch file");
+
+    const uint8_t* base = static_cast<const uint8_t*>(map);
+    eng.add_view(base, kTotalBytes, tmp_path.string());
+
+    // Merged gate+up layout
+    L.gu_bytes = 4096;
+    L.u_bytes = 4096;
+    L.gu_stride = 8192;
+    L.u_stride = 8192;
+    L.d_bytes = 8192;
+    L.exp_gate = base;
+    L.exp_up = base + 4096;
+    L.exp_down = base + 64 * 8192;
+    uint8_t vram_dummy = 1;
+    L.slot[0] = &vram_dummy;   // cached -> skipped
+
+    std::vector<int32_t> batch_ids;
+    batch_ids.push_back(-1);   // invalid -> skipped
+    for (int e = 0; e < PrefillTestEngine::kExperts; ++e) batch_ids.push_back(e);
+    batch_ids.push_back(999);  // out-of-range -> skipped
+    eng.call_prefetch(L, batch_ids.data(), (int) batch_ids.size());
+
+    // Separate gate/up layout
+    L.exp_gate = base;
+    L.gu_stride = 4096;
+    L.exp_up = base + 64 * 4096;
+    L.u_stride = 4096;
+    L.exp_down = base + 64 * 8192;
+    eng.call_prefetch(L, batch_ids.data(), (int) batch_ids.size());
+
+    eng.clear_views();
+    ::munmap(map, kTotalBytes);
+    std::error_code ec;
+    fs::remove(tmp_path, ec);
+#endif
+
+    std::printf("  [PASS] test_prefetch_expert_pages_safety\n");
+}
+
+}  // namespace
+
+int main() {
+    test_prefill_bias_active_predicate();
+    test_prefill_scope_raii_and_multigpu();
+    test_sync_prefill_bias_dirty_tracking();
+    test_host_routing_parity_and_thread_safety();
+    test_prefetch_expert_pages_safety();
+    std::printf("prefill_ttft_test: ALL PASSED\n");
+    return 0;
+}

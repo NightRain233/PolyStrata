@@ -163,6 +163,11 @@ struct Options {
                                   ///< before it picks its experts; their weights stay the router's own
                                   ///< (--cache-bias, qwen35moe and inkling2_loop, route_cached()); 0: the router's own
                                   ///< picks
+    float prefill_cache_bias = 0.f;      ///< opt-in short-increment prefill cache bias added to VRAM-resident experts
+                                         ///< when total unread prompt tokens <= prefill_cache_bias_max (--prefill-cache-bias)
+    int prefill_cache_bias_max = 256;    ///< max unread prompt tokens for prefill_cache_bias (kStageRows..4096;
+                                         ///< --prefill-cache-bias-max)
+    bool prefill_prefetch = false;       ///< opt-in async page prefetch advisory for cold prefill experts (--prefill-prefetch)
     int expert_gpu = -1;          ///< Inkling 2: a second CUDA device (this process's number) for the routed experts
                                   ///< the first card has no room for (--expert-gpu, expert_card.hpp); -1: none
     int expert_gpu_reserve_mib = -1;   ///< VRAM that card keeps free beside them (--expert-gpu-reserve-mib); -1: 512
@@ -368,6 +373,33 @@ public:
         if (carry_lent_ || carry_cut_ > 0) carry_give();
         if (prompt_lends_) lend_prompt();
     }
+
+    static constexpr int kPrefillBiasMinTokens = 32;   ///< matches runtime.hpp's kStageRows
+    float prefill_cache_bias() const { return opt_.prefill_cache_bias; }
+    int prefill_cache_bias_max() const { return opt_.prefill_cache_bias_max; }
+    bool prefill_prefetch() const { return opt_.prefill_prefetch; }
+
+    /// Request-level unread prompt token scope for opt-in short-increment prefill cache bias (propagates to next_).
+    void set_prefill_scope(int total_tokens) {
+        prefill_request_tokens_ = total_tokens;
+        if (next_) next_->set_prefill_scope(total_tokens);
+    }
+    int prefill_scope() const { return prefill_request_tokens_; }
+
+    class PrefillScope {
+    public:
+        PrefillScope(Engine& engine, int total_tokens)
+            : engine_(engine), prev_(engine.prefill_scope()) {
+            engine_.set_prefill_scope(total_tokens);
+        }
+        ~PrefillScope() { engine_.set_prefill_scope(prev_); }
+        PrefillScope(const PrefillScope&) = delete;
+        PrefillScope& operator=(const PrefillScope&) = delete;
+
+    private:
+        Engine& engine_;
+        int prev_ = 0;
+    };
 
     /// Whether the architecture reads pictures.
     virtual bool sees() const { return false; }
@@ -932,6 +964,11 @@ protected:
     void* record_step(const std::function<void()>& work);
     void trim_step_graphs(size_t keep, bool all);
     void moe_rows(Layer& L, int il, int n);
+    bool prefill_bias_active(int n) const;
+    void sync_prefill_bias();
+    void route_prefill_cached(const Layer& L, int il, const float* scores, int32_t token, float bias, int* ids,
+                              float* w, float* tmp, float* biased_buf) const;
+    void prefetch_expert_pages(const Layer& L, const int32_t* experts, int m) const;
     void stage(const Layer& L, const int32_t* experts, int m, void* stream, bool alone = false, size_t at = 0);
     void stage_rest(const Layer& L, const int32_t* experts, const std::vector<int>& which, int m, void* stream,
                     bool alone, size_t at = 0);
@@ -1529,6 +1566,9 @@ protected:
     std::vector<int> staged_tiles_;   ///< STRATA_POLY_STAGED_TILES: the rows that end a size class of staged experts
     std::vector<float> route_tmp_;   ///< route()'s scratch, a share for each host thread
     std::vector<float> bias_rl_;     ///< one token's scores or pick bias with Options::cache_bias (route_cached())
+    std::vector<float> prefill_bias_tmp_;   ///< per-worker biased score scratch for host fallback prefill cache bias
+    std::vector<uint8_t> prefill_slot_mask_; ///< last L.slot residency uploaded for prefill_cache_bias
+    int prefill_request_tokens_ = 0;        ///< total unread tokens in active request prefill (0 = unset)
     struct Run {
         int c, j, m, most;   ///< the rows' class, its first cached expert and how many, the most rows one has
     };

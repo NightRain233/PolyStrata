@@ -893,6 +893,53 @@ def poly_basinkv_args(cfg: dict, args: list[str]) -> list[str]:
     return out
 
 
+def _strip_flag_with_val(args: list[str], flag: str) -> list[str]:
+    out: list[str] = []
+    prefix = flag + "="
+    i = 0
+    while i < len(args):
+        cur = args[i]
+        if cur == flag:
+            i += 2
+            continue
+        if isinstance(cur, str) and cur.startswith(prefix):
+            i += 1
+            continue
+        out.append(cur)
+        i += 1
+    return out
+
+
+def poly_prefill_ttft_args(cfg: dict, args: list[str]) -> list[str]:
+    """Optional strata-poly short-increment prefill TTFT flags from run config (strictly opt-in; off by default)."""
+    out: list[str] = []
+    has_bias_flag = any(
+        x == "--prefill-cache-bias" or (isinstance(x, str) and x.startswith("--prefill-cache-bias="))
+        for x in args
+    )
+    has_max_flag = any(
+        x == "--prefill-cache-bias-max" or (isinstance(x, str) and x.startswith("--prefill-cache-bias-max="))
+        for x in args
+    )
+    bias = cfg.get("prefill_cache_bias")
+    bias_on = (
+        isinstance(bias, (int, float))
+        and not isinstance(bias, bool)
+        and math.isfinite(bias)
+        and 0 < bias <= 16
+    )
+    if bias_on and not has_bias_flag:
+        out += ["--prefill-cache-bias", str(bias)]
+    if bias_on or has_bias_flag:
+        bias_max = cfg.get("prefill_cache_bias_max")
+        if (isinstance(bias_max, int) and not isinstance(bias_max, bool)
+                and 32 <= bias_max <= 4096 and not has_max_flag):
+            out += ["--prefill-cache-bias-max", str(bias_max)]
+    if cfg.get("prefill_prefetch") is True and "--prefill-prefetch" not in args:
+        out.append("--prefill-prefetch")
+    return out
+
+
 EOS_IDS = {248044, 248046}   # <|endoftext|>, <|im_end|>: the engine's default --eos-ids
 
 
@@ -4422,6 +4469,15 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         if isinstance(pin_mib, int) and not isinstance(pin_mib, bool) and pin_mib > 0 and "--pin-cache-mib" not in args:
             args += ["--pin-cache-mib", str(pin_mib)]
         args += poly_basinkv_args(cfg, args)
+        if cfg.get("_cli_prefill_cache_bias"):
+            args = _strip_flag_with_val(args, "--prefill-cache-bias")
+            bias_val = cfg.get("prefill_cache_bias")
+            if not (isinstance(bias_val, (int, float)) and not isinstance(bias_val, bool)
+                    and math.isfinite(bias_val) and bias_val > 0):
+                args = _strip_flag_with_val(args, "--prefill-cache-bias-max")
+        if cfg.get("_cli_prefill_cache_bias_max"):
+            args = _strip_flag_with_val(args, "--prefill-cache-bias-max")
+        args += poly_prefill_ttft_args(cfg, args)
     args = conversation_cache_min_tokens_args(args, exe or cfg.get("exe"))
     return draft_costs_args(cfg, learned_profile_args(cfg, args), exe or cfg.get("exe"))
 
@@ -11387,6 +11443,15 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                     help="opt-in cache directory (<dir>/pins holds persisted prefix pins; also \"cache_dir\" in the config)")
     ap.add_argument("--pin-cache-mib", type=int, default=None, metavar="MIB",
                     help="RAM budget in MiB for named pinned prefixes (default 0 = unlimited)")
+    ap.add_argument("--prefill-cache-bias", type=float, default=None, metavar="F",
+                    help="opt-in strata-poly short-increment prefill cache bias in [0, 16] (also "
+                         "\"prefill_cache_bias\" in the config; default 0 = off)")
+    ap.add_argument("--prefill-cache-bias-max", type=int, default=None, metavar="N",
+                    help="opt-in strata-poly max unread prompt tokens for --prefill-cache-bias, 32..4096 (also "
+                         "\"prefill_cache_bias_max\" in the config; default 256)")
+    ap.add_argument("--prefill-prefetch", action="store_true", default=False,
+                    help="opt-in strata-poly async page prefetch advisory for cold prefill experts (also "
+                         "\"prefill_prefetch\": true in the config; default off)")
     ap.add_argument("--replicas", type=int, default=None, metavar="N",
                     help="data-parallel replicas (opt-in): cut the \"gpu\" list into N equal groups and run one engine on "
                          "each, requests spread over them (also \"replicas\" in the config: a number, or "
@@ -11494,6 +11559,18 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         if a.pin_cache_mib < 0:
             ap.error("--pin-cache-mib must be 0 or more")
         cfg_overrides["pin_cache_mib"] = a.pin_cache_mib
+    if a.prefill_cache_bias is not None:
+        if not math.isfinite(a.prefill_cache_bias) or not 0.0 <= a.prefill_cache_bias <= 16.0:
+            ap.error("--prefill-cache-bias must be a finite number in [0, 16]")
+        cfg_overrides["prefill_cache_bias"] = a.prefill_cache_bias
+        cfg_overrides["_cli_prefill_cache_bias"] = True
+    if a.prefill_cache_bias_max is not None:
+        if not 32 <= a.prefill_cache_bias_max <= 4096:
+            ap.error("--prefill-cache-bias-max must be in 32..4096")
+        cfg_overrides["prefill_cache_bias_max"] = a.prefill_cache_bias_max
+        cfg_overrides["_cli_prefill_cache_bias_max"] = True
+    if a.prefill_prefetch:
+        cfg_overrides["prefill_prefetch"] = True
     # (the file was read above, its saved tuning, --parallel, --batch-groups and --split-serve put on it: read again,
     # it lost them, and a server started with --parallel 16 answered one request at a time)
     cfg = {**cfg, **cfg_overrides} if a.config else dict(cfg_overrides)

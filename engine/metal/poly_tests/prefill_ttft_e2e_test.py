@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""End-to-end Metal regression tests for Feature 2 (--prefill-cache-bias, --prefill-cache-bias-max,
+--prefill-prefetch):
+  1. Combined --cache-bias 0.5 --prefill-cache-bias 1.0 (and 16.0) keeps decode vs short-prefill routing distinct.
+  2. Chunked long prompt (> --prefill-cache-bias-max) stays bit-identical to default.
+  3. BYIELD/YIELDED preemption in --batch mode preserves original unread length across interleaved requests so a
+     short remaining tail never activates --prefill-cache-bias.
+  4. --serve INFO reports prefill_cache_bias / prefill_cache_bias_max / prefill_prefetch cleanly.
+"""
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+
+
+def main() -> int:
+    if len(sys.argv) < 3:
+        print(f"usage: {sys.argv[0]} <strata-poly> <tiny-qwen35moe.gguf> [tiny-lfm.gguf]", file=sys.stderr)
+        return 2
+    exe, qwen = sys.argv[1], sys.argv[2]
+    lfm = sys.argv[3] if len(sys.argv) > 3 else None
+
+    env = dict(os.environ, STRATA_GPU_EXPERTS="1", STRATA_FREEZE_EXPERTS="1")
+    toks_64 = ",".join(str((i % 20) + 1) for i in range(64))
+    toks_320 = ",".join(str((i % 20) + 1) for i in range(320))
+    toks_other = ",".join(str((i % 15) + 30) for i in range(10))
+
+    def run_top(extra: list[str], prompt_batch: int = 64) -> tuple[list[str], str, str]:
+        r = subprocess.run(
+            [exe, "--model", qwen, "--tokens", toks_64, "--max-new", "4", "--max-context", "256",
+             "--prompt-batch", str(prompt_batch), "--threads", "2", "--no-draft", "--top-probs", "3", *extra],
+            text=True, capture_output=True, env=env, timeout=60,
+        )
+        assert r.returncode == 0, r.stderr
+        tops = [l for l in r.stderr.splitlines() if l.startswith("top ")]
+        return tops, r.stdout.strip(), r.stderr
+
+    # 1. Default vs explicit 0 -> bit-identical + no TTFT startup log
+    t_def, o_def, err_def = run_top([])
+    t_zero, o_zero, err_zero = run_top(["--prefill-cache-bias", "0"])
+    assert t_def == t_zero and o_def == o_zero, (t_def, t_zero)
+    assert "prefill TTFT opt" not in err_def and "prefill TTFT opt" not in err_zero
+
+    # 2. Combined --cache-bias + --prefill-cache-bias keeps decode and short-prefill routing distinct
+    t_dec, _, _ = run_top(["--cache-bias", "0.5"])
+    t_pf, _, _ = run_top(["--prefill-cache-bias", "1.0"])
+    t_both, _, _ = run_top(["--cache-bias", "0.5", "--prefill-cache-bias", "1.0"])
+    t_dec_hi, _, _ = run_top(["--cache-bias", "16.0"])
+    t_pf_hi, _, _ = run_top(["--prefill-cache-bias", "16.0"])
+    t_both_hi, _, _ = run_top(["--cache-bias", "0.5", "--prefill-cache-bias", "16.0"])
+    assert t_both != t_dec, (t_both, t_dec)
+    assert t_both != t_pf, (t_both, t_pf)
+    assert t_both_hi != t_dec_hi, (t_both_hi, t_dec_hi)
+    assert t_both_hi != t_pf_hi, (t_both_hi, t_pf_hi)
+
+    # 3. Chunked long prompt (64 > max 48, prompt-batch=32) stays bit-identical to default
+    t_def32, _, _ = run_top([], prompt_batch=32)
+    t_long32, _, _ = run_top(["--prefill-cache-bias", "16.0", "--prefill-cache-bias-max", "48"], prompt_batch=32)
+    t_short32, _, _ = run_top(["--prefill-cache-bias", "16.0", "--prefill-cache-bias-max", "256"], prompt_batch=32)
+    assert t_def32 == t_long32, (t_def32, t_long32)
+    assert t_def32 != t_short32, (t_def32, t_short32)
+
+    # 4. BYIELD/YIELDED preemption in --batch 2 --serve mode (with an interleaved request overwriting seq 0
+    #    so resumption exercises from_slot() + yielded_unread preservation!)
+    def run_yield(extra_flags: list[str]) -> tuple[list[str], list[str], list[str]]:
+        cmd = [exe, "--model", qwen, "--serve", "--max-context", "512", "--prompt-batch", "32",
+               "--threads", "2", "--no-draft", "--batch", "2", *extra_flags]
+        # BGEN 0 starts 320-token prompt (> 256), BYIELD 0 parks after 256 tokens (64 tokens left);
+        # BGEN 1 runs an unrelated 40-token prompt on seq 0 (evicting seq 0's prefix);
+        # BGEN 0 resumes the 320-token prompt via from_slot(slot 0), reading the remaining 64 tokens!
+        script = (
+            f"BGEN 0 4 {toks_320}\n"
+            f"BYIELD 0\n"
+            f"BGEN 1 2 {toks_other}\n"
+            f"BGEN 0 4 {toks_320}\n"
+            f"QUIT\n"
+        )
+        r = subprocess.run(cmd, input=script, text=True, capture_output=True, env=env, timeout=60)
+        assert r.returncode == 0, r.stderr
+        lines = r.stdout.splitlines()
+        yielded = [l for l in lines if l.startswith("YIELDED ")]
+        resumes = [l for l in lines if l.startswith("RESUME ")]
+        toks = [l for l in lines if l.startswith("T ") or l.startswith("BT ")]
+        return yielded, resumes, toks
+
+    y_def, r_def, tok_def = run_yield([])
+    y_pf, r_pf, tok_pf = run_yield(["--prefill-cache-bias", "16.0", "--prefill-cache-bias-max", "256"])
+    assert y_def == ["YIELDED 0 256"] and y_pf == ["YIELDED 0 256"], (y_def, y_pf)
+    assert "RESUME 256" in r_def and "RESUME 256" in r_pf, (r_def, r_pf)
+    assert tok_def == tok_pf, (tok_def, tok_pf)
+
+    # 5. --serve INFO line + --prefill-prefetch
+    r_srv = subprocess.run(
+        [exe, "--model", qwen, "--serve", "--max-context", "256", "--threads", "2", "--no-draft",
+         "--prefill-cache-bias", "0.75", "--prefill-cache-bias-max", "192", "--prefill-prefetch"],
+        input="QUIT\n", text=True, capture_output=True, env=env, timeout=60,
+    )
+    assert r_srv.returncode == 0, r_srv.stderr
+    info = [l for l in r_srv.stdout.splitlines() if l.startswith("INFO ")][0]
+    assert "prefill_cache_bias=0.75" in info and "prefill_cache_bias_max=192" in info and "prefill_prefetch=1" in info, info
+
+    # 6. Unsupported architecture rejects --prefill-cache-bias
+    if lfm:
+        r_lfm = subprocess.run(
+            [exe, "--model", lfm, "--tokens", "1,2,3", "--max-new", "1", "--no-draft", "--prefill-cache-bias", "0.5"],
+            text=True, capture_output=True, env=env, timeout=30,
+        )
+        assert r_lfm.returncode != 0 and "qwen35moe and qwen4exp" in r_lfm.stderr, (r_lfm.returncode, r_lfm.stderr)
+
+    print("prefill_ttft_e2e_test: ALL PASSED")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
