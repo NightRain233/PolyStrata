@@ -127,6 +127,7 @@ struct Options {
     float basinkv_beta = 0.10f;   ///< BasinKV SphereIndex subspace radius weight beta >= 0 (--basinkv-beta)
     int64_t basinkv_pool_mib = 0; ///< BasinKV paged shared host cold-block pool cap in MiB: 0 = legacy static,
                                   ///< > 0 = MiB cap, -1 = auto (--basinkv-pool-mib / --basinkv-paged)
+    std::string basinkv_hot_quant = "fp16"; ///< BasinKV GPU hot-slab format: "fp16" (default) or "q8_0" (--basinkv-hot-quant)
     bool freeze_experts = false;  ///< the experts' split held still for the whole run, as STRATA_FREEZE_EXPERTS=1
 #if defined(STRATA_GPU_METAL)
     KvFmt kv_format = KvFmt::kAuto;   ///< Q8 for compatible Qwen35MoE geometry, otherwise fp16

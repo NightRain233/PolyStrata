@@ -2654,6 +2654,7 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
             throw std::runtime_error("--basinkv-cap must be between 1 and 64");
         (void) basinkv_parse_index_mode(o.basinkv_index);
         (void) basinkv_parse_host_quant(o.basinkv_kv_quant);
+        (void) basinkv_parse_hot_quant(o.basinkv_hot_quant);
         if (!std::isfinite(o.basinkv_alpha) || (o.basinkv_alpha >= 0.f && o.basinkv_alpha > 1.f))
             throw std::runtime_error("--basinkv-alpha must be < 0 (auto) or in [0, 1]");
         if (!std::isfinite(o.basinkv_beta) || o.basinkv_beta < 0.f)
@@ -2662,6 +2663,8 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
             throw std::runtime_error("--basinkv-pool-mib must be 0, auto, or a positive MiB integer");
     } else if (o.basinkv_pool_mib != 0) {
         throw std::runtime_error("--basinkv-pool-mib / --basinkv-paged requires --basinkv");
+    } else if (o.basinkv_hot_quant != "fp16") {
+        throw std::runtime_error("--basinkv-hot-quant requires --basinkv");
     }
     // Inkling 2: the inkling2_loop files llama.cpp runs, or Unsloth's own layout of the same weights ("inkling2")
     const bool inkling = name == "inkling2_loop" || name == "inkling2";

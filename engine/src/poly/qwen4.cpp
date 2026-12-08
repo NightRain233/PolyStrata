@@ -721,6 +721,7 @@ void Qwen4::alloc_caches() {
         cfg.sphere_beta  = opt_.basinkv_beta;
         cfg.index_mode   = basinkv_parse_index_mode(opt_.basinkv_index);
         cfg.host_quant   = basinkv_parse_host_quant(opt_.basinkv_kv_quant);
+        cfg.hot_quant    = basinkv_parse_hot_quant(opt_.basinkv_hot_quant);
         cfg.device_id    = device_;
         cfg.pool_mib     = opt_.basinkv_pool_mib;
         basinkv_ = std::make_unique<BasinKvPool>();
@@ -730,12 +731,25 @@ void Qwen4::alloc_caches() {
         if (cfg.is_paged()) {
             std::fprintf(stderr,
                          "strata-poly: Qwen4 BasinKV: %d seqs x %d attn layers, resident %d tok (%d sink + %d sparse + %d local, B=%d), "
-                         "cap=%d, index=%s (alpha=%.2f, beta=%.2f), host=%s, pool=paged(%d blks), UVA=%s | "
+                         "cap=%d, index=%s (alpha=%.2f, beta=%.2f), host=%s, hot=%s, pool=paged(%d blks), UVA=%s | "
                          "GPU %.1f MiB (hot %.1f + idx %.1f + meta %.1f), pinned RAM %.1f MiB\n",
                          cfg.n_seqs, cfg.n_layers, cfg.resident_tokens(), cfg.sink_blocks, cfg.sparse_blocks, cfg.local_blocks,
                          cfg.block_size, cfg.transfer_cap, basinkv_index_mode_name(cfg.index_mode),
                          cfg.effective_alpha(), cfg.sphere_beta, basinkv_host_quant_name(cfg.host_quant),
+                         basinkv_hot_quant_name(cfg.hot_quant),
                          basinkv_->pool_capacity_blocks(),
+                         basinkv_->is_using_uva() ? "on" : "off (staged fallback)",
+                         fp.gpu_total_bytes * mib, fp.gpu_hot_kv_bytes * mib, fp.gpu_index_bytes * mib,
+                         fp.gpu_meta_bytes * mib, fp.host_pinned_bytes * mib);
+        } else if (cfg.hot_is_q8()) {
+            std::fprintf(stderr,
+                         "strata-poly: Qwen4 BasinKV: %d seqs x %d attn layers, resident %d tok (%d sink + %d sparse + %d local, B=%d), "
+                         "cap=%d, index=%s (alpha=%.2f, beta=%.2f), host=%s, hot=%s, UVA=%s | "
+                         "GPU %.1f MiB (hot %.1f + idx %.1f + meta %.1f), pinned RAM %.1f MiB\n",
+                         cfg.n_seqs, cfg.n_layers, cfg.resident_tokens(), cfg.sink_blocks, cfg.sparse_blocks, cfg.local_blocks,
+                         cfg.block_size, cfg.transfer_cap, basinkv_index_mode_name(cfg.index_mode),
+                         cfg.effective_alpha(), cfg.sphere_beta, basinkv_host_quant_name(cfg.host_quant),
+                         basinkv_hot_quant_name(cfg.hot_quant),
                          basinkv_->is_using_uva() ? "on" : "off (staged fallback)",
                          fp.gpu_total_bytes * mib, fp.gpu_hot_kv_bytes * mib, fp.gpu_index_bytes * mib,
                          fp.gpu_meta_bytes * mib, fp.host_pinned_bytes * mib);
@@ -1027,7 +1041,12 @@ void Qwen4::assign_scratch() {
 #if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP)
     score_ = score_floats_ > 0 ? fbuf(score_floats_) : nullptr;
 #endif
-    if (buf_rows_ >= kStageRows && codes_read()) {
+#if !defined(STRATA_GPU_METAL)
+    const bool basinkv_q8_hot = basinkv_on() && basinkv_parse_hot_quant(opt_.basinkv_hot_quant) == BasinHotQuant::kQ8_0;
+#else
+    const bool basinkv_q8_hot = false;  // Metal attend_batch reads Kvq8 natively without q8w_
+#endif
+    if (buf_rows_ >= kStageRows && (codes_read() || basinkv_q8_hot)) {
         work_halves_ = kQ8WorkRows * (size_t) n_kv_ * (size_t) head_dim_;
         q8w_ = fbuf((2 * work_halves_ + 1) / 2);
     }
@@ -2484,8 +2503,16 @@ void Qwen4::attn_basinkv(Block& B, int, int64_t pos, int n) {
                    st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
 
     const int res = basinkv_->resident_tokens();
-    uint16_t* hk = basinkv_->hot_k_seq(bound_, B.basin_layer);
-    uint16_t* hv = basinkv_->hot_v_seq(bound_, B.basin_layer);
+    const bool q8_hot = basinkv_->hot_quant() == BasinHotQuant::kQ8_0;
+    const size_t kv_rs = (size_t) n_kv_ * (size_t) head_dim_;
+    uint16_t* hk = q8_hot ? nullptr : basinkv_->hot_k_seq(bound_, B.basin_layer);
+    uint16_t* hv = q8_hot ? nullptr : basinkv_->hot_v_seq(bound_, B.basin_layer);
+    const Kvq8 kq8 = q8_hot ? Kvq8{basinkv_->hot_k_q8_seq(bound_, B.basin_layer),
+                                   basinkv_->hot_k_scale_seq(bound_, B.basin_layer), kv_rs}
+                            : Kvq8{};
+    const Kvq8 vq8 = q8_hot ? Kvq8{basinkv_->hot_v_q8_seq(bound_, B.basin_layer),
+                                   basinkv_->hot_v_scale_seq(bound_, B.basin_layer), kv_rs}
+                            : Kvq8{};
 
     if (graph_cap) {
         if (n != 1) throw std::logic_error("BasinKV graph capture supports single-token decode only");
@@ -2494,32 +2521,42 @@ void Qwen4::attn_basinkv(Block& B, int, int64_t pos, int n) {
         const int eff_room = pos < res ? std::min({room(1), res, opt_.max_context}) : std::min(res, opt_.max_context);
         const int64_t bucket_pos = pos < res ? pos : (int64_t) res - 1;
         if (!(fdec_ && bucket_pos >= fdec_from_ &&
-              fdec_f16(q_, hk, hv, pos, 1, d_epos, eff_room, att_, head_dim_, n_head_, n_kv_, attn_scale_, score_,
-                       score_floats_, st_)))
+              (q8_hot ? fdec_q8(q_, kq8, vq8, pos, 1, d_epos, eff_room, att_, head_dim_, n_head_, n_kv_, attn_scale_,
+                                score_, score_floats_, st_)
+                      : fdec_f16(q_, hk, hv, pos, 1, d_epos, eff_room, att_, head_dim_, n_head_, n_kv_, attn_scale_,
+                                 score_, score_floats_, st_))))
             attend(q_, hk, hv, pos, 1, score_, chunk_, att_, head_dim_, n_head_, n_kv_, attn_scale_, st_, 0, 0, false,
-                   d_epos, eff_room, 0, Kvq8{}, Kvq8{}, nullptr, score_floats_);
+                   d_epos, eff_room, 0, kq8, vq8, nullptr, score_floats_);
         basinkv_->submit_lookahead_graph_seq_f32(bound_, B.basin_layer, q_, st_);
     } else if (n == 1) {
         attn_store(B, pos, 1);
         const int64_t epos = basinkv_->effective_pos(pos);
         if (!(fdec_ && epos >= fdec_from_ &&
-              fdec_f16(q_, hk, hv, epos, 1, nullptr, 0, att_, head_dim_, n_head_, n_kv_, attn_scale_, score_,
-                       score_floats_, st_)))
+              (q8_hot ? fdec_q8(q_, kq8, vq8, epos, 1, nullptr, 0, att_, head_dim_, n_head_, n_kv_, attn_scale_,
+                                score_, score_floats_, st_)
+                      : fdec_f16(q_, hk, hv, epos, 1, nullptr, 0, att_, head_dim_, n_head_, n_kv_, attn_scale_, score_,
+                                 score_floats_, st_))))
             attend(q_, hk, hv, epos, 1, score_, chunk_, att_, head_dim_, n_head_, n_kv_, attn_scale_, st_, 0, 0, false,
-                   nullptr, 0, 0, Kvq8{}, Kvq8{}, nullptr, score_floats_);
+                   nullptr, 0, 0, kq8, vq8, nullptr, score_floats_);
         basinkv_->submit_lookahead_seq_f32(bound_, B.basin_layer, q_, st_);
     } else if (pos + n <= res) {
         attn_store(B, pos, n);
         if (n >= kStageRows) {
-            if (!(fattn_ && fattn_f16(q_, hk, hv, pos, n, att_, head_dim_, n_head_, n_kv_, attn_scale_, score_,
-                                      score_floats_, st_)))
+            uint16_t* kw = q8_hot && q8w_ ? (uint16_t*) q8w_ : nullptr;
+            uint16_t* vw = kw ? kw + work_halves_ : nullptr;
+            if (!(fattn_ && (q8_hot ? fattn_q8(q_, kq8, vq8, pos, n, att_, head_dim_, n_head_, n_kv_, attn_scale_,
+                                               score_, score_floats_, st_)
+                                    : fattn_f16(q_, hk, hv, pos, n, att_, head_dim_, n_head_, n_kv_, attn_scale_,
+                                                score_, score_floats_, st_))))
                 attend_batch(blas_, q_, hk, hv, pos, n, score_, score_floats_, awork_, att_, head_dim_, n_head_, n_kv_,
-                             attn_scale_, st_);
+                             attn_scale_, st_, 0, 0, false, kq8, vq8, kw, vw, kw ? work_halves_ : 0);
         } else if (!(fdec_ && pos >= fdec_from_ &&
-                     fdec_f16(q_, hk, hv, pos, n, nullptr, 0, att_, head_dim_, n_head_, n_kv_, attn_scale_, score_,
-                              score_floats_, st_))) {
+                     (q8_hot ? fdec_q8(q_, kq8, vq8, pos, n, nullptr, 0, att_, head_dim_, n_head_, n_kv_, attn_scale_,
+                                       score_, score_floats_, st_)
+                             : fdec_f16(q_, hk, hv, pos, n, nullptr, 0, att_, head_dim_, n_head_, n_kv_, attn_scale_,
+                                        score_, score_floats_, st_)))) {
             attend(q_, hk, hv, pos, n, score_, chunk_, att_, head_dim_, n_head_, n_kv_, attn_scale_, st_, 0, 0, false,
-                   nullptr, 0, 0, Kvq8{}, Kvq8{}, nullptr, score_floats_);
+                   nullptr, 0, 0, kq8, vq8, nullptr, score_floats_);
         }
     } else if (n < kStageRows && (windowed_ || in_keep_replay_)) {
         // Long-context speculative decoding window / keep replay: compute K/V once, then step by contiguous
@@ -2543,10 +2580,12 @@ void Qwen4::attn_basinkv(Block& B, int, int64_t pos, int n) {
             const float* q_seg = q_ + (size_t) off * hq_stride;
             float* out_seg = att_ + (size_t) off * hq_stride;
             if (!(fdec_ && epos >= fdec_from_ &&
-                  fdec_f16(q_seg, hk, hv, epos, seg_n, nullptr, 0, out_seg, head_dim_, n_head_, n_kv_, attn_scale_,
-                           score_, score_floats_, st_)))
+                  (q8_hot ? fdec_q8(q_seg, kq8, vq8, epos, seg_n, nullptr, 0, out_seg, head_dim_, n_head_, n_kv_,
+                                    attn_scale_, score_, score_floats_, st_)
+                          : fdec_f16(q_seg, hk, hv, epos, seg_n, nullptr, 0, out_seg, head_dim_, n_head_, n_kv_,
+                                     attn_scale_, score_, score_floats_, st_))))
                 attend(q_seg, hk, hv, epos, seg_n, score_, chunk_, out_seg, head_dim_, n_head_, n_kv_, attn_scale_, st_,
-                       0, 0, false, nullptr, 0, 0, Kvq8{}, Kvq8{}, nullptr, score_floats_);
+                       0, 0, false, nullptr, 0, 0, kq8, vq8, nullptr, score_floats_);
             off += seg_n;
         }
         const float* q_last = q_ + (size_t) (n - 1) * hq_stride;
@@ -2685,6 +2724,7 @@ void Qwen4::attn_rows(Block& B, int il, int n) {
         lin(B.wq, xn_, qg_, n, xq_);
         lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
         const bool graph_cap = recording_ && !direct_;
+        const bool q8_hot = basinkv_->hot_quant() == BasinHotQuant::kQ8_0;
         const int res = basinkv_->resident_tokens();
         const int bl = B.basin_layer;
         for (int i = 0, m; i < n; i += m) {
@@ -2695,8 +2735,12 @@ void Qwen4::attn_rows(Block& B, int il, int n) {
                            n_head_, n_rot_, theta_scale_, 0, m, rms_eps_, st_, nullptr, nullptr, sections_, ai + 1);
             head_norm_rope(kraw_ + (size_t) i * kv, head_dim_, fp(B.k_norm), k_ + (size_t) i * kv, head_dim_,
                            n_kv_, n_rot_, theta_scale_, 0, m, rms_eps_, st_, nullptr, nullptr, sections_, ai + 1);
-            uint16_t* hk = basinkv_->hot_k_seq(r.seq, bl);
-            uint16_t* hv = basinkv_->hot_v_seq(r.seq, bl);
+            uint16_t* hk = q8_hot ? nullptr : basinkv_->hot_k_seq(r.seq, bl);
+            uint16_t* hv = q8_hot ? nullptr : basinkv_->hot_v_seq(r.seq, bl);
+            const Kvq8 kq8 = q8_hot ? Kvq8{basinkv_->hot_k_q8_seq(r.seq, bl), basinkv_->hot_k_scale_seq(r.seq, bl), kv}
+                                    : Kvq8{};
+            const Kvq8 vq8 = q8_hot ? Kvq8{basinkv_->hot_v_q8_seq(r.seq, bl), basinkv_->hot_v_scale_seq(r.seq, bl), kv}
+                                    : Kvq8{};
             if (graph_cap) {
                 if (m != 1) throw std::logic_error("BasinKV graph capture supports single-token decode per sequence only");
                 basinkv_->append_decode_token_graph_seq_f32(r.seq, bl, k_ + (size_t) i * kv, v_ + (size_t) i * kv, ai, st_);
@@ -2708,10 +2752,14 @@ void Qwen4::attn_rows(Block& B, int il, int n) {
                 const int eff_room = r.pos < res ? std::min({sized, res, opt_.max_context}) : std::min(res, opt_.max_context);
                 const int64_t bucket_pos = r.pos < res ? r.pos : (int64_t) res - 1;
                 if (!(fdec_ && bucket_pos >= fdec_from_ &&
-                      fdec_f16(q_ + (size_t) i * hq, hk, hv, r.pos, 1, d_epos, eff_room, att_ + (size_t) i * hq,
-                               head_dim_, n_head_, n_kv_, attn_scale_, score_, score_floats_, st_)))
+                      (q8_hot ? fdec_q8(q_ + (size_t) i * hq, kq8, vq8, r.pos, 1, d_epos, eff_room,
+                                        att_ + (size_t) i * hq, head_dim_, n_head_, n_kv_, attn_scale_, score_,
+                                        score_floats_, st_)
+                              : fdec_f16(q_ + (size_t) i * hq, hk, hv, r.pos, 1, d_epos, eff_room,
+                                         att_ + (size_t) i * hq, head_dim_, n_head_, n_kv_, attn_scale_, score_,
+                                         score_floats_, st_))))
                     attend(q_ + (size_t) i * hq, hk, hv, r.pos, 1, score_, chunk_, att_ + (size_t) i * hq, head_dim_,
-                           n_head_, n_kv_, attn_scale_, st_, 0, 0, false, d_epos, eff_room, 0, Kvq8{}, Kvq8{}, nullptr,
+                           n_head_, n_kv_, attn_scale_, st_, 0, 0, false, d_epos, eff_room, 0, kq8, vq8, nullptr,
                            score_floats_);
                 basinkv_->submit_lookahead_graph_seq_f32(r.seq, bl, q_ + (size_t) i * hq, st_);
             } else if (m == 1) {
@@ -2719,10 +2767,12 @@ void Qwen4::attn_rows(Block& B, int il, int n) {
                                                       (int32_t) r.pos, st_);
                 const int64_t epos = basinkv_->effective_pos(r.pos);
                 if (!(fdec_ && epos >= fdec_from_ &&
-                      fdec_f16(q_ + (size_t) i * hq, hk, hv, epos, 1, nullptr, 0, att_ + (size_t) i * hq, head_dim_,
-                               n_head_, n_kv_, attn_scale_, score_, score_floats_, st_)))
+                      (q8_hot ? fdec_q8(q_ + (size_t) i * hq, kq8, vq8, epos, 1, nullptr, 0, att_ + (size_t) i * hq,
+                                        head_dim_, n_head_, n_kv_, attn_scale_, score_, score_floats_, st_)
+                              : fdec_f16(q_ + (size_t) i * hq, hk, hv, epos, 1, nullptr, 0, att_ + (size_t) i * hq,
+                                         head_dim_, n_head_, n_kv_, attn_scale_, score_, score_floats_, st_))))
                     attend(q_ + (size_t) i * hq, hk, hv, epos, 1, score_, chunk_, att_ + (size_t) i * hq, head_dim_,
-                           n_head_, n_kv_, attn_scale_, st_, 0, 0, false, nullptr, 0, 0, Kvq8{}, Kvq8{}, nullptr,
+                           n_head_, n_kv_, attn_scale_, st_, 0, 0, false, nullptr, 0, 0, kq8, vq8, nullptr,
                            score_floats_);
                 basinkv_->submit_lookahead_seq_f32(r.seq, bl, q_ + (size_t) i * hq, st_);
             } else {
@@ -2740,10 +2790,12 @@ void Qwen4::attn_rows(Block& B, int il, int n) {
                     const float* q_seg = q_ + (size_t) (i + off) * hq;
                     float* out_seg = att_ + (size_t) (i + off) * hq;
                     if (!(fdec_ && epos >= fdec_from_ &&
-                          fdec_f16(q_seg, hk, hv, epos, seg_n, nullptr, 0, out_seg, head_dim_, n_head_, n_kv_,
-                                   attn_scale_, score_, score_floats_, st_)))
+                          (q8_hot ? fdec_q8(q_seg, kq8, vq8, epos, seg_n, nullptr, 0, out_seg, head_dim_, n_head_,
+                                            n_kv_, attn_scale_, score_, score_floats_, st_)
+                                  : fdec_f16(q_seg, hk, hv, epos, seg_n, nullptr, 0, out_seg, head_dim_, n_head_, n_kv_,
+                                             attn_scale_, score_, score_floats_, st_))))
                         attend(q_seg, hk, hv, epos, seg_n, score_, chunk_, out_seg, head_dim_, n_head_, n_kv_,
-                               attn_scale_, st_, 0, 0, false, nullptr, 0, 0, Kvq8{}, Kvq8{}, nullptr, score_floats_);
+                               attn_scale_, st_, 0, 0, false, nullptr, 0, 0, kq8, vq8, nullptr, score_floats_);
                     off += seg_n;
                 }
                 basinkv_->submit_lookahead_seq_f32(r.seq, bl, q_ + (size_t) (i + m - 1) * hq, st_);
