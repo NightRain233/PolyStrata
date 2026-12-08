@@ -101,6 +101,80 @@ static long long own_kernels_bits() {
     return all;
 }
 
+// Verify every active dot_rows_kernel() against single-row dot_kernel(), bit for bit (memcmp == 0),
+// across rows in {1, 2, 3, 4, 5, 8} and 5 activation distributions including -128 edge codes.
+static long long dot_rows_bits() {
+    std::mt19937 rng(5678);
+    long long all = 0;
+    const sq::Arith ar = sq::default_arith();
+    for (int t = 0; t < 150; ++t) {
+        const sq::TypeInfo* ti = sq::type_info(t);
+        if (ti == nullptr || !ti->has_dot) continue;
+        const sq::DotRowsFn rows_fn = sq::dot_rows_kernel(ti->type, ar);
+        if (rows_fn == nullptr) continue;
+        const sq::DotKernel* k1 = sq::dot_kernel(ti->type, ar);
+        const sq::ActKernel* ak = sq::act_kernel(ti->act, ar);
+        CHECK(k1 != nullptr && ak != nullptr, "%s: dot_rows_kernel without 1-row dot or act kernel", ti->name);
+        if (k1 == nullptr || ak == nullptr) continue;
+
+        long long differ = 0, here = 0;
+        for (const int n : {256, 512, 1024, 2048, 2304, 4096}) {
+            const int w_rows = n <= 1024 ? 64 : 32;
+            const size_t rb = sq::row_bytes(t, n), ab = sq::row_bytes((int) ti->act, n);
+            std::vector<uint8_t> w((size_t) w_rows * rb);
+            for (auto& b : w) b = (uint8_t) rng();
+            std::uniform_real_distribution<float> sc(-3e-2f, 3e-2f);
+            for (size_t o = 0; o + ti->bytes <= w.size(); o += ti->bytes) {
+                const uint16_t h = sq::fp32_to_fp16(sc(rng));
+                std::memcpy(&w[o], &h, 2);
+            }
+            constexpr int kMaxR = 8;
+            std::vector<uint8_t> acts((size_t) kMaxR * ab);
+            const void* act_ptrs[kMaxR];
+            std::normal_distribution<float> nd(0.f, 1.f);
+            for (int r = 0; r < kMaxR; ++r) {
+                uint8_t* dst = acts.data() + (size_t) r * ab;
+                act_ptrs[r] = dst;
+                const int kind = r % 5;
+                if (kind < 4) {
+                    std::vector<float> x((size_t) n);
+                    for (float& v : x) v = nd(rng) * (kind == 1 ? 1e-4f : 1.f);
+                    if (kind == 2) x[(size_t) n / 3] = 50.f;
+                    if (kind == 3)
+                        for (int j = 0; j < n; j += 7) x[(size_t) j] = -40.f;
+                    ak->fn(x.data(), dst, n);
+                } else {
+                    for (size_t j = 0; j < ab; ++j) dst[j] = (uint8_t) rng();
+                    const sq::TypeInfo* ai = sq::type_info(ti->act);
+                    for (size_t o = 0; o + ai->bytes <= ab; o += ai->bytes) {
+                        const float d = 0.01f * (float) ((r & 1) ? -1 : 1);
+                        std::memcpy(dst + o, &d, 4);
+                    }
+                }
+                const sq::TypeInfo* ai = sq::type_info(ti->act);
+                const size_t qs = ti->act == sq::Type::Q8_0 ? 2 : 4;
+                for (size_t o = 0; o + ai->bytes <= ab; o += ai->bytes)
+                    for (int j = 5; j < ai->blck; j += 32) dst[o + qs + (size_t) j] = (uint8_t) 0x80;
+            }
+            for (const int m : {1, 2, 3, 4, 5, 8}) {
+                for (int wr = 0; wr < w_rows; ++wr) {
+                    const uint8_t* wp = w.data() + (size_t) wr * rb;
+                    float got[kMaxR] = {}, ref[kMaxR] = {};
+                    rows_fn(n, m, got, wp, act_ptrs);
+                    for (int r = 0; r < m; ++r, ++here) {
+                        k1->fn(n, &ref[r], wp, act_ptrs[r]);
+                        differ += std::memcmp(&got[r], &ref[r], sizeof(float)) != 0;
+                    }
+                }
+            }
+        }
+        CHECK(differ == 0, "dot_rows %s: %lld of %lld dots differ from %s's bits", ti->name, differ, here, k1->name);
+        std::printf("quant_selftest: dot_rows %-15s %lld of %lld dots differ from %s\n", ti->name, differ, here, k1->name);
+        all += here;
+    }
+    return all;
+}
+
 int main() {
     const sq::Caps& c = sq::caps();
     std::printf("quant_selftest: best isa %s, default contract %s (avx=%d avx2=%d avx512=%d vnni=%d neon=%d)\n", sq::isa_name(sq::best_isa()),
@@ -149,6 +223,16 @@ int main() {
 
     // the own kernels: the ggml port's bits; and STRATA_CPU_IQ3S=0 gives the port back
     const long long own = own_kernels_bits();
+    const long long multi = dot_rows_bits();
+    if (sq::default_arith() == sq::Arith::Neon) {
+        const char* er = std::getenv("STRATA_NEON_DOT_ROWS");
+        const bool want_rows = er != nullptr && std::strcmp(er, "1") == 0;
+        const sq::DotRowsFn iq2_rows = sq::dot_rows_kernel(sq::Type::IQ2_XS, sq::Arith::Neon);
+        const sq::DotRowsFn iq3_rows = sq::dot_rows_kernel(sq::Type::IQ3_XXS, sq::Arith::Neon);
+        CHECK((iq2_rows != nullptr) == want_rows, "neon dot_rows IQ2_XS opt-in gate mismatch (want=%d)", want_rows);
+        CHECK((iq3_rows != nullptr) == want_rows, "neon dot_rows IQ3_XXS opt-in gate mismatch (want=%d)", want_rows);
+        std::printf("quant_selftest: neon multirow=%d (%lld multi-row dots checked)\n", want_rows, multi);
+    }
     {
         const sq::DotKernel* k = sq::dot_kernel(sq::Type::IQ3_S, sq::default_arith());
         const sq::DotKernel* kc = sq::checked_dot_kernel(sq::Type::IQ3_S, sq::default_arith());
