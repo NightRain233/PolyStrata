@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <stdexcept>
 
 namespace strata::poly {
@@ -20,6 +21,51 @@ uint64_t splitmix64_next(uint64_t& state) noexcept {
     return z ^ (z >> 31);
 }
 
+// Pure standard C++ IEEE-754 binary16 -> binary32 conversion (normal, subnormal, zero, Inf, NaN).
+float f16_bits_to_f32(uint16_t bits) noexcept {
+    const uint32_t sign = static_cast<uint32_t>(bits & 0x8000u) << 16;
+    const uint32_t exp  = (bits >> 10) & 0x1Fu;
+    const uint32_t mant = bits & 0x03FFu;
+    uint32_t f32 = 0u;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            f32 = sign;
+        } else {
+            uint32_t m = mant;
+            int32_t e = -14;
+            while ((m & 0x0400u) == 0u) {
+                m <<= 1;
+                --e;
+            }
+            m &= 0x03FFu;
+            const uint32_t f32_exp = static_cast<uint32_t>(e + 127);
+            f32 = sign | (f32_exp << 23) | (m << 13);
+        }
+    } else if (exp == 0x1Fu) {
+        f32 = sign | 0x7F800000u | (mant << 13);
+        if (mant != 0u) f32 |= 0x00400000u;
+    } else {
+        const uint32_t f32_exp = exp + (127u - 15u);
+        f32 = sign | (f32_exp << 23) | (mant << 13);
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &f32, sizeof(float));
+    return out;
+}
+
+void fwht_inplace_f32(float* v, int32_t n) noexcept {
+    for (int32_t len = 1; len < n; len <<= 1) {
+        for (int32_t i = 0; i < n; i += (len << 1)) {
+            for (int32_t j = 0; j < len; ++j) {
+                const float a = v[i + j];
+                const float b = v[i + j + len];
+                v[i + j]       = a + b;
+                v[i + j + len] = a - b;
+            }
+        }
+    }
+}
+
 }  // namespace
 
 bool basinkv_wht_dim_supported(int32_t head_dim) noexcept {
@@ -33,6 +79,69 @@ void basinkv_generate_wht_signs(int32_t head_dim, uint64_t seed, std::vector<flo
     for (int32_t d = 0; d < head_dim; ++d) {
         const uint64_t r = splitmix64_next(st);
         out[static_cast<size_t>(d)] = (r & 1ULL) ? -1.0f : 1.0f;
+    }
+}
+
+size_t basinkv_packed_row_bytes(int32_t n_head_kv, int32_t head_dim, BasinHostQuant host_quant) noexcept {
+    if (n_head_kv <= 0 || head_dim <= 0) return 0u;
+    const size_t hd = (host_quant == BasinHostQuant::kWhtInt4)
+        ? static_cast<size_t>(head_dim / 2)
+        : static_cast<size_t>(head_dim);
+    return 2u * static_cast<size_t>(n_head_kv) * (hd + sizeof(float));
+}
+
+void basinkv_quantize_vec_f16_int8(const uint16_t* src_f16, int32_t head_dim,
+                                   int8_t* dst_q, float* out_scale) noexcept {
+    if (!src_f16 || !dst_q || !out_scale || head_dim <= 0) return;
+    float mk = 0.0f;
+    for (int32_t d = 0; d < head_dim; ++d) {
+        const float a = std::fabs(f16_bits_to_f32(src_f16[d]));
+        if (a > mk) mk = a;
+    }
+    const float scale = std::fmax(mk / 127.0f, 1e-7f);
+    const float inv = 1.0f / scale;
+    *out_scale = scale;
+    for (int32_t d = 0; d < head_dim; ++d) {
+        const float x = f16_bits_to_f32(src_f16[d]);
+        const float q = std::fmin(std::fmax(std::rintf(x * inv), -127.0f), 127.0f);
+        dst_q[d] = static_cast<int8_t>(static_cast<int>(q));
+    }
+}
+
+void basinkv_quantize_vec_f16_wht4(const uint16_t* src_f16, const float* wht_signs, int32_t head_dim,
+                                   uint8_t* dst_packed, float* out_scale) noexcept {
+    if (!src_f16 || !wht_signs || !dst_packed || !out_scale || !basinkv_wht_dim_supported(head_dim)) return;
+    float v[512];
+    for (int32_t d = 0; d < head_dim; ++d) {
+        v[d] = f16_bits_to_f32(src_f16[d]) * wht_signs[d];
+    }
+    float inv_sqrt = 0.125f;
+    if (head_dim == 64 || head_dim == 128 || head_dim == 256 || head_dim == 512) {
+        fwht_inplace_f32(v, head_dim);
+        inv_sqrt = (head_dim == 512) ? 0.04419417382415922f :
+                   (head_dim == 256) ? 0.0625f :
+                   (head_dim == 128) ? 0.08838834764831845f :
+                                       0.125f;
+    } else {
+        // 64-element block-diagonal orthonormal FWHT for D in {192, 320}
+        for (int32_t off = 0; off < head_dim; off += 64) {
+            fwht_inplace_f32(v + off, 64);
+        }
+        inv_sqrt = 0.125f;
+    }
+    float lm = 0.0f;
+    for (int32_t d = 0; d < head_dim; ++d) {
+        v[d] *= inv_sqrt;
+        const float a = std::fabs(v[d]);
+        if (std::isnan(a) || a > lm) lm = a;
+    }
+    const float scale = std::fmax(lm / 7.0f, 1e-30f);
+    *out_scale = scale;
+    const int32_t half_d = head_dim / 2;
+    for (int32_t p = 0; p < half_d; ++p) {
+        const int q0 = static_cast<int>(std::fmin(std::fmax(std::rintf(v[2 * p] / scale), -7.0f), 7.0f));
+        const int q1 = static_cast<int>(std::fmin(std::fmax(std::rintf(v[2 * p + 1] / scale), -7.0f), 7.0f));
+        dst_packed[p] = static_cast<uint8_t>(((q0 + 8) & 0xF) | (((q1 + 8) & 0xF) << 4));
     }
 }
 
@@ -253,6 +362,21 @@ void BasinKvPool::import_rows_f16(int32_t, const uint16_t*, const uint16_t*, int
     throw std::runtime_error("BasinKV is not supported on this backend");
 }
 void BasinKvPool::import_rows_seq_f16(int32_t, int32_t, const uint16_t*, const uint16_t*, int32_t, int32_t, void*) {
+    throw std::runtime_error("BasinKV is not supported on this backend");
+}
+size_t BasinKvPool::packed_row_bytes() const noexcept {
+    return basinkv_packed_row_bytes(impl_->cfg.n_head_kv, impl_->cfg.head_dim, impl_->cfg.host_quant);
+}
+void BasinKvPool::export_rows_packed(int32_t, int32_t, int32_t, uint8_t*, void*) {
+    throw std::runtime_error("BasinKV is not supported on this backend");
+}
+void BasinKvPool::export_rows_seq_packed(int32_t, int32_t, int32_t, int32_t, uint8_t*, void*) {
+    throw std::runtime_error("BasinKV is not supported on this backend");
+}
+void BasinKvPool::import_rows_packed(int32_t, const uint8_t*, int32_t, int32_t, void*) {
+    throw std::runtime_error("BasinKV is not supported on this backend");
+}
+void BasinKvPool::import_rows_seq_packed(int32_t, int32_t, const uint8_t*, int32_t, int32_t, void*) {
     throw std::runtime_error("BasinKV is not supported on this backend");
 }
 void BasinKvPool::score_layer_f32(int32_t, const float*, float*, void*) {

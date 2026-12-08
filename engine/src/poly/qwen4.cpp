@@ -3402,8 +3402,18 @@ void Qwen4::sync_hot_ring(int64_t pos) {
     }
 }
 
+std::string Qwen4::row_format_tag() const {
+    if (!basinkv_on()) return {};
+    const BasinHostQuant hq = basinkv_ ? basinkv_->config().host_quant : basinkv_parse_host_quant(opt_.basinkv_kv_quant);
+    const uint64_t seed = basinkv_ ? basinkv_->config().wht_seed : BasinKvConfig{}.wht_seed;
+    return "basinkv:packed:v1:" + std::string(basinkv_host_quant_name(hq)) + ":seed=" + std::to_string(seed);
+}
+
 size_t Qwen4::card_row_bytes() const {
-    if (basinkv_on()) return (size_t) n_attn_slots_ * 2 * (size_t) n_kv_ * head_dim_ * sizeof(uint16_t);
+    if (basinkv_on()) {
+        const BasinHostQuant hq = basinkv_ ? basinkv_->config().host_quant : basinkv_parse_host_quant(opt_.basinkv_kv_quant);
+        return (size_t) n_attn_slots_ * basinkv_packed_row_bytes(n_kv_, head_dim_, hq);
+    }
     size_t kv_b = 0;
     if (opt_.kv_format == KvFmt::kQ4_0)
         kv_b = (size_t) n_attn_slots_ * 2 * (size_t) n_kv_ * (head_dim_ / 32) * sizeof(block_q4_0);
@@ -3424,13 +3434,13 @@ void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
     if (n == 0) return;
 
     if (basinkv_on()) {
-        const size_t row = (size_t) n_kv_ * head_dim_ * sizeof(uint16_t), bytes = (size_t) n * row;
+        if (!basinkv_) return;
+        const size_t row = basinkv_->packed_row_bytes(), bytes = (size_t) n * row;
         for (const CacheSlot& S : slots_) {
             if (S.basin_layer < 0) continue;
             if (S.il == n_layer_) basinkv_->pad_zeros_seq(bound_, S.basin_layer, (int32_t) (first + n), st_);
-            basinkv_->export_rows_seq_f16(bound_, S.basin_layer, (int32_t) first, (int32_t) n,
-                                          (uint16_t*) dst, (uint16_t*) (dst + bytes), st_);
-            dst += 2 * bytes;
+            basinkv_->export_rows_seq_packed(bound_, S.basin_layer, (int32_t) first, (int32_t) n, dst, st_);
+            dst += bytes;
         }
         return;
     }
@@ -3510,15 +3520,14 @@ void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int6
     if (n == 0) return;
 
     if (basinkv_on()) {
-        const size_t row = (size_t) n_kv_ * head_dim_ * sizeof(uint16_t);
+        if (!basinkv_) return;
+        const size_t row = basinkv_->packed_row_bytes();
         const size_t sk = (size_t) (first - from) * row, all = (size_t) count * row;
         for (const CacheSlot& S : slots_) {
             if (S.basin_layer < 0) continue;
             if (S.il == n_layer_) basinkv_->pad_zeros_seq(bound_, S.basin_layer, (int32_t) first, st_);
-            const uint16_t* k_src = (const uint16_t*) (src + sk);
-            const uint16_t* v_src = (const uint16_t*) (src + all + sk);
-            basinkv_->import_rows_seq_f16(bound_, S.basin_layer, k_src, v_src, (int32_t) first, (int32_t) n, st_);
-            src += 2 * all;
+            basinkv_->import_rows_seq_packed(bound_, S.basin_layer, src + sk, (int32_t) first, (int32_t) n, st_);
+            src += all;
         }
         return;
     }

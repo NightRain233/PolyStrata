@@ -5,6 +5,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -218,6 +220,181 @@ void test_wht_signs() {
     expect_true(pos > 90 && neg > 90, "WHT signs roughly balanced");
 }
 
+uint16_t f32_to_f16_bits(float x) noexcept {
+    uint32_t u = 0;
+    std::memcpy(&u, &x, sizeof(u));
+    const uint32_t sign = (u >> 16) & 0x8000u;
+    int32_t exp = static_cast<int32_t>((u >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = u & 0x007FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) return static_cast<uint16_t>(sign);
+        mant |= 0x00800000u;
+        const int shift = 14 - exp;
+        const uint32_t half_m = (mant >> shift) + ((mant >> (shift - 1)) & 1u);
+        return static_cast<uint16_t>(sign | half_m);
+    }
+    if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | ((mant + 0x00001000u) >> 13));
+}
+
+void fwht_f64_ref(double* v, int32_t n) {
+    for (int32_t len = 1; len < n; len <<= 1) {
+        for (int32_t i = 0; i < n; i += (len << 1)) {
+            for (int32_t j = 0; j < len; ++j) {
+                const double a = v[i + j];
+                const double b = v[i + j + len];
+                v[i + j] = a + b;
+                v[i + j + len] = a - b;
+            }
+        }
+    }
+    const double inv = 1.0 / std::sqrt(static_cast<double>(n));
+    for (int32_t i = 0; i < n; ++i) v[i] *= inv;
+}
+
+void test_packed_row_bytes() {
+    expect_true(basinkv_packed_row_bytes(0, 128, BasinHostQuant::kInt8) == 0u, "H=0 -> 0 bytes");
+    expect_true(basinkv_packed_row_bytes(2, 0, BasinHostQuant::kWhtInt4) == 0u, "D=0 -> 0 bytes");
+    for (int32_t D : {64, 128, 192, 256, 320, 512}) {
+        const int32_t H = 4;
+        const size_t i8_b = basinkv_packed_row_bytes(H, D, BasinHostQuant::kInt8);
+        const size_t w4_b = basinkv_packed_row_bytes(H, D, BasinHostQuant::kWhtInt4);
+        expect_true(i8_b == static_cast<size_t>(2 * H) * (static_cast<size_t>(D) + sizeof(float)),
+                    "packed_row_bytes INT8 exact formula");
+        expect_true(w4_b == static_cast<size_t>(2 * H) * (static_cast<size_t>(D / 2) + sizeof(float)),
+                    "packed_row_bytes WHT-INT4 exact formula");
+    }
+}
+
+void test_cpu_quantize_helpers() {
+    // 1) Zero vector (INT8 and WHT-INT4)
+    {
+        const int32_t D = 128;
+        const size_t Du = static_cast<size_t>(D);
+        std::vector<uint16_t> z(Du, 0u);
+        std::vector<int8_t> qi8(Du, 99);
+        float sc = -1.0f;
+        basinkv_quantize_vec_f16_int8(z.data(), D, qi8.data(), &sc);
+        expect_true(std::fabs(sc - 1e-7f) < 1e-12f, "INT8 zero vec scale == 1e-7");
+        bool all_zero = true;
+        for (int8_t q : qi8) if (q != 0) all_zero = false;
+        expect_true(all_zero, "INT8 zero vec codes == 0");
+
+        std::vector<float> signs;
+        basinkv_generate_wht_signs(D, 2026ULL, signs);
+        std::vector<uint8_t> qw4(Du / 2u, 0u);
+        sc = -1.0f;
+        basinkv_quantize_vec_f16_wht4(z.data(), signs.data(), D, qw4.data(), &sc);
+        expect_true(std::fabs(sc - 1e-30f) < 1e-35f, "WHT4 zero vec scale == 1e-30");
+        bool all_88 = true;
+        for (uint8_t b : qw4) if (b != 0x88u) all_88 = false;
+        expect_true(all_88, "WHT4 zero vec packed bytes == 0x88");
+    }
+
+    // 2) Normal + negative + subnormal values + single-NaN lane parity for INT8 across dims
+    {
+        std::mt19937 rng(202612);
+        std::normal_distribution<float> nd(0.0f, 2.0f);
+        for (int32_t D : {64, 128, 192, 256, 320, 512}) {
+            const size_t Du = static_cast<size_t>(D);
+            std::vector<float> orig(Du);
+            std::vector<uint16_t> hbits(Du);
+            for (size_t d = 0; d < Du; ++d) {
+                orig[d] = (d == 0u) ? 0.0f : (d == 1u ? -1.5e-5f : nd(rng));
+                hbits[d] = f32_to_f16_bits(orig[d]);
+            }
+            std::vector<int8_t> q(Du);
+            float scale = 0.0f;
+            basinkv_quantize_vec_f16_int8(hbits.data(), D, q.data(), &scale);
+            expect_true(scale >= 1e-7f, "INT8 scale positive");
+            float max_err = 0.0f;
+            for (size_t d = 0; d < Du; ++d) {
+                const float recon = static_cast<float>(q[d]) * scale;
+                max_err = std::max(max_err, std::fabs(recon - orig[d]));
+            }
+            expect_true(max_err <= scale * 0.55f + 0.01f, "INT8 CPU quantize reconstruction accurate");
+        }
+
+        // Single NaN lane must be ignored by max reduction (matching GPU quantize_token_int8_warp)
+        const int32_t D = 64;
+        std::vector<uint16_t> hbits(static_cast<size_t>(D), 0u);
+        hbits[0] = 0x7E00u; // quiet NaN in IEEE-754 binary16
+        hbits[1] = f32_to_f16_bits(2.0f);
+        hbits[2] = f32_to_f16_bits(-1.0f);
+        std::vector<int8_t> q(static_cast<size_t>(D), 0);
+        float scale = 0.0f;
+        basinkv_quantize_vec_f16_int8(hbits.data(), D, q.data(), &scale);
+        expect_true(std::isfinite(scale) && std::fabs(scale - (2.0f / 127.0f)) < 1e-6f,
+                    "INT8 single NaN lane does not collapse scale");
+        expect_true(q[1] == 127 && std::abs(static_cast<int>(q[2]) - (-64)) <= 1,
+                    "INT8 finite lanes preserved alongside NaN lane");
+    }
+
+    // 3) WHT-INT4 normal values + block-diagonal (D=192, 320) vs full (D=64, 128, 256, 512)
+    {
+        std::mt19937 rng(314159);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        for (int32_t D : {64, 128, 192, 256, 320, 512}) {
+            const size_t Du = static_cast<size_t>(D);
+            std::vector<float> signs;
+            basinkv_generate_wht_signs(D, 2026ULL, signs);
+            std::vector<float> orig(Du);
+            std::vector<uint16_t> hbits(Du);
+            for (size_t d = 0; d < Du; ++d) {
+                orig[d] = nd(rng);
+                hbits[d] = f32_to_f16_bits(orig[d]);
+            }
+            std::vector<uint8_t> packed(Du / 2u);
+            float scale = 0.0f;
+            basinkv_quantize_vec_f16_wht4(hbits.data(), signs.data(), D, packed.data(), &scale);
+            expect_true(scale >= 1e-30f, "WHT4 scale positive");
+
+            // Dequantize on CPU in FP64 using matching full or 64-block WHT
+            std::vector<double> rec(Du);
+            for (size_t p = 0; p < Du / 2u; ++p) {
+                const uint8_t b = packed[p];
+                rec[2u * p]      = static_cast<double>(static_cast<int>(b & 0xFu) - 8) * static_cast<double>(scale);
+                rec[2u * p + 1u] = static_cast<double>(static_cast<int>((b >> 4) & 0xFu) - 8) * static_cast<double>(scale);
+            }
+            if (D == 64 || D == 128 || D == 256 || D == 512) {
+                fwht_f64_ref(rec.data(), D);
+            } else {
+                for (int32_t off = 0; off < D; off += 64) fwht_f64_ref(rec.data() + off, 64);
+            }
+            double dot = 0.0, nr = 0.0, no = 0.0;
+            for (size_t d = 0; d < Du; ++d) {
+                const double r = rec[d] * static_cast<double>(signs[d]);
+                dot += r * static_cast<double>(orig[d]);
+                nr  += r * r;
+                no  += static_cast<double>(orig[d]) * static_cast<double>(orig[d]);
+            }
+            const double cos_sim = dot / (std::sqrt(nr) * std::sqrt(no));
+            expect_true(cos_sim > 0.96, "WHT4 CPU quantize cosine similarity > 0.96");
+        }
+
+        // Explicitly verify 64-element block-diagonal structure for D=192 and D=320 vs full D=256:
+        // An impulse at index 0 stays inside [0..64) for D=192/320, and spreads across all 256 for D=256.
+        for (int32_t D : {192, 256, 320}) {
+            const size_t Du = static_cast<size_t>(D);
+            std::vector<float> signs(Du, 1.0f);
+            std::vector<uint16_t> imp(Du, 0u);
+            imp[0] = f32_to_f16_bits(4.0f);
+            std::vector<uint8_t> packed(Du / 2u, 0u);
+            float scale = 0.0f;
+            basinkv_quantize_vec_f16_wht4(imp.data(), signs.data(), D, packed.data(), &scale);
+            bool tail_all_zero = true;
+            for (size_t p = 32u; p < Du / 2u; ++p) {
+                if (packed[p] != 0x88u) tail_all_zero = false;
+            }
+            if (D == 256) {
+                expect_true(!tail_all_zero, "D=256 WHT4 uses full 256-point FWHT (impulse spreads past 64)");
+            } else {
+                expect_true(tail_all_zero, "D=192/320 WHT4 uses 64-element block-diagonal FWHT (no leakage past 64)");
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -226,6 +403,8 @@ int main() {
     test_validate_and_alpha();
     test_footprint();
     test_wht_signs();
+    test_packed_row_bytes();
+    test_cpu_quantize_helpers();
     if (g_failures > 0) {
         std::fprintf(stderr, "poly_basinkv_host_test: %d failure(s)\n", g_failures);
         return 1;

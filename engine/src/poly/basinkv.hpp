@@ -122,6 +122,19 @@ bool basinkv_wht_dim_supported(int32_t head_dim) noexcept;
 /// Deterministic SplitMix64 +/-1.0f WHT sign vector generator.
 void basinkv_generate_wht_signs(int32_t head_dim, uint64_t seed, std::vector<float>& out);
 
+/// Bytes per logical token row for one BasinKV layer in native packed host format:
+///   [k_q (H_kv * hd bytes) | v_q (H_kv * hd bytes) | k_scale (H_kv * float) | v_scale (H_kv * float)]
+/// where hd = (host_quant == kWhtInt4) ? (head_dim / 2) : head_dim.
+size_t basinkv_packed_row_bytes(int32_t n_head_kv, int32_t head_dim, BasinHostQuant host_quant) noexcept;
+
+/// CPU-side exact quantization of one FP16 KV head vector (`D` IEEE-754 half bits) into native
+/// BasinKV host format (symmetric INT8 or orthonormal WHT-INT4), matching the GPU kernels.
+/// Used for <= B - 1 unsealed open-tail rows during export_rows_seq_packed / import_rows_seq_packed.
+void basinkv_quantize_vec_f16_int8(const uint16_t* src_f16, int32_t head_dim,
+                                   int8_t* dst_q, float* out_scale) noexcept;
+void basinkv_quantize_vec_f16_wht4(const uint16_t* src_f16, const float* wht_signs, int32_t head_dim,
+                                   uint8_t* dst_packed, float* out_scale) noexcept;
+
 /// Parse index mode string ("quest" or "sphere"); throws std::invalid_argument on unknown value.
 BasinIndexMode basinkv_parse_index_mode(const std::string& name);
 
@@ -269,6 +282,19 @@ public:
                          int32_t first, int32_t count, void* main_stream = nullptr);
     void import_rows_seq_f16(int32_t seq, int32_t layer, const uint16_t* src_k_host, const uint16_t* src_v_host,
                              int32_t first, int32_t count, void* main_stream = nullptr);
+
+    /// Native packed host-tier conversation cache / session snapshot helpers.
+    /// Row-major layout: `count` contiguous rows of `packed_row_bytes()` bytes:
+    ///   [k_q (H_kv * hd) | v_q (H_kv * hd) | k_scale (H_kv * float) | v_scale (H_kv * float)].
+    size_t packed_row_bytes() const noexcept;
+    void export_rows_packed(int32_t layer, int32_t first, int32_t count,
+                            uint8_t* dst_host, void* main_stream = nullptr);
+    void export_rows_seq_packed(int32_t seq, int32_t layer, int32_t first, int32_t count,
+                                uint8_t* dst_host, void* main_stream = nullptr);
+    void import_rows_packed(int32_t layer, const uint8_t* src_host,
+                            int32_t first, int32_t count, void* main_stream = nullptr);
+    void import_rows_seq_packed(int32_t seq, int32_t layer, const uint8_t* src_host,
+                                int32_t first, int32_t count, void* main_stream = nullptr);
 
     // ---- Test & diagnostic helpers ----
     void score_layer_f32(int32_t layer, const float* q_f32, float* scores_out_dev, void* stream = nullptr);
