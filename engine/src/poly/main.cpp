@@ -49,6 +49,12 @@
 #endif
 #include <windows.h>
 #undef far   // a word of this file's
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 #include "strata/core/vision_shm.hpp"
@@ -98,6 +104,7 @@ constexpr double kCoWaitMs = 20.0;
 constexpr char kSessionMagic[8] = {'P', 'O', 'L', 'Y', 'S', 'E', 'S', '1'};
 constexpr size_t kSessionPiece = 16u << 20;
 constexpr uint64_t kSessionFreeMib = 4096;
+constexpr uint64_t kAutoPrefixFreeMib = 2048;
 constexpr uint64_t kSessionFrame = sizeof kSessionMagic + 8 + 8;   // around the conversation's bytes: the magic,
                                                                    // what the file is bound to, the hash
 
@@ -530,11 +537,16 @@ private:
     std::thread th_;
 };
 
+uint64_t session_binds(const Engine& engine);
+strata::poly::DiskPrefixLoad load_shared_prefix_file(Engine& engine, uint64_t binds, const std::string& file_name,
+                                                     const strata::poly::PrefixStreamLoader& load);
+
 // What the conversation cache is told on the command line.
 struct CacheFlags {
     CacheOptions o;
     long long min_free_mib = 2560;   // parking leaves this much physical RAM free
     bool park_auto = false;          // --conversation-cache-mib auto: park_mib from the RAM free once loaded
+    std::string shared_prefix_dir;   // --shared-prefix-dir: persistent disk cache for auto-captured shared prefixes
 };
 
 struct Session {
@@ -542,6 +554,7 @@ struct Session {
     std::vector<int32_t> eos;
     CacheFlags flags;
     std::shared_ptr<strata::core::HostRamPressurePolicy> ram_policy;
+    uint64_t shared_prefix_binds = 0;
     Conversations<Engine> kept;   // the conversation in the engine, and the parked ones
     Sampler sampler;
     std::mt19937_64 rng{std::random_device{}()};
@@ -564,6 +577,7 @@ struct Session {
     bool has_mild_shrink_ = false;
     std::string pinned;                   // --pinned-session: the file serve() pins before its first request
     std::string pin_dir;                  // --pin-dir: folder of persisted <name>.bin named prefix pins
+    std::string shared_prefix_dir;        // --shared-prefix-dir: folder of persisted prefix-<hash>.bin auto prefixes
     std::vector<Engine::CoRead> co_read;  // BCO: prompts for generate()'s first read() to take along
     bool co_done = false;                 // and that read took them
 
@@ -575,12 +589,14 @@ struct Session {
     Session(Engine& e, std::vector<int32_t> eos_ids, const CacheFlags& f, int lookup)
         : engine(e), eos(std::move(eos_ids)), flags(f),
           ram_policy(std::make_shared<strata::core::HostRamPressurePolicy>(min_free_mib_to_bytes(f.min_free_mib))),
-          kept(e, with_floor(f, ram_policy)),
+          shared_prefix_binds(f.shared_prefix_dir.empty() ? 0 : session_binds(e)),
+          kept(e, with_floor(e, f, shared_prefix_binds, ram_policy)),
           most(lookup > 0 || e.drafts() ? std::min<int>(e.max_window(), strata::spec::DraftPolicy::kMaxT) : 1),
           look(lookup > 0 && most > 1),
-          repeats(std::max(lookup, 3), 64, (size_t) e.max_context() + 4096), policy(most) {}
+          repeats(std::max(lookup, 3), 64, (size_t) e.max_context() + 4096), policy(most),
+          shared_prefix_dir(f.shared_prefix_dir) {}
 
-    static CacheOptions with_floor(const CacheFlags& f,
+    static CacheOptions with_floor(Engine& e, const CacheFlags& f, uint64_t sp_binds,
                                    const std::shared_ptr<strata::core::HostRamPressurePolicy>& policy) {
         CacheOptions o = f.o;
         o.log = stderr;
@@ -598,6 +614,12 @@ struct Session {
             const auto avail = strata::core::available_host_bytes();
             return !avail || (*avail > floor_b && (*avail - floor_b) >= need);
         };
+        if (!f.shared_prefix_dir.empty()) {
+            o.load_disk_prefix = [&e, sp_binds](const std::string& path,
+                                                const strata::poly::PrefixStreamLoader& load) {
+                return load_shared_prefix_file(e, sp_binds, path, load);
+            };
+        }
         return o;
     }
 
@@ -657,7 +679,8 @@ struct Session {
     Result generate(const std::vector<int32_t>& ids, const Pictures& pictures, int32_t pad, int64_t turn_at,
                     int64_t max_new, const Sampling& s, const std::atomic<bool>& stop, OnToken on_token,
                     OnProgress on_progress, const std::function<bool(int64_t)>* between = nullptr,
-                    bool prefill_only = false, int64_t prefix_at = -1, int64_t min_prefill_scope = 0) {
+                    bool prefill_only = false, int64_t prefix_at = -1, int64_t min_prefill_scope = 0,
+                    const std::function<void()>* on_prefill_done = nullptr) {
         Result r;
         const int64_t n = (int64_t) ids.size();
         Clock::time_point t0 = Clock::now(), shown = t0;   // bringing a parked conversation back is prompt time
@@ -768,6 +791,7 @@ struct Session {
         kept.prompt_was(n);
         r.prompt_ms = ms_since(t0);
         if (std::strcmp(r.finish, "cancel") == 0) return r;
+        if (on_prefill_done && *on_prefill_done) (*on_prefill_done)();
         if (prefill_only) {
             r.finish = "stop";
             return r;
@@ -1220,6 +1244,579 @@ void load_pin_dir(Session& ss) {
     }
 }
 
+std::string path_utf8(const std::filesystem::path& p) {
+    const auto u8 = p.u8string();
+    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+}
+
+uint64_t prefix_file_key(uint64_t binds, const int32_t* tokens, int64_t at) {
+    strata::core::SessionHasher h(0x5052454649583031ull);   // "PREFIX01"
+    h.update(&binds, sizeof binds);
+    const uint64_t count = (uint64_t) at;
+    h.update(&count, sizeof count);
+    if (at > 0) h.update(tokens, (size_t) at * sizeof(int32_t));
+    return h.digest();
+}
+
+std::string prefix_filename(uint64_t key) {
+    char buf[32];
+    std::snprintf(buf, sizeof buf, "prefix-%016llx.bin", (unsigned long long) key);
+    return buf;
+}
+
+bool is_prefix_bin_name(const std::string& name) {
+    return name.size() > 11 && name.rfind("prefix-", 0) == 0 && name.compare(name.size() - 4, 4, ".bin") == 0;
+}
+
+bool is_prefix_part_name(const std::string& name) {
+    return name.size() > 12 && name.rfind("prefix-", 0) == 0 && name.compare(name.size() - 5, 5, ".part") == 0;
+}
+
+bool parse_prefix_part_pid(const std::string& name, unsigned long& pid_out) {
+    if (!is_prefix_part_name(name)) return false;
+    const size_t bin_dot = name.rfind(".bin.");
+    const size_t part_pos = name.size() - 5;
+    if (bin_dot == std::string::npos || bin_dot <= 7 || bin_dot + 5 >= part_pos) return false;
+    const std::string pid_str = name.substr(bin_dot + 5, part_pos - (bin_dot + 5));
+    for (char c : pid_str)
+        if (!std::isdigit((unsigned char) c)) return false;
+    errno = 0;
+    char* end = nullptr;
+    const unsigned long v = std::strtoul(pid_str.c_str(), &end, 10);
+    if (errno == ERANGE || end == pid_str.c_str() || *end != '\0' || v == 0) return false;
+    pid_out = v;
+    return true;
+}
+
+bool is_pid_alive(unsigned long pid) {
+    if (pid == 0) return true;
+#ifdef _WIN32
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD) pid);
+    if (!h) return GetLastError() == ERROR_ACCESS_DENIED;
+    DWORD code = 0;
+    const bool alive = GetExitCodeProcess(h, &code) && code == STILL_ACTIVE;
+    CloseHandle(h);
+    return alive;
+#else
+    if (::kill((pid_t) pid, 0) == 0) return true;
+    return errno == EPERM;
+#endif
+}
+
+bool part_has_foreign_binds(const std::filesystem::path& path, uint64_t our_binds) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in.is_open()) return true;   // unreadable: conservative, do not delete
+    char magic[sizeof kSessionMagic];
+    uint64_t bound = 0;
+    in.read(magic, sizeof magic);
+    if ((size_t) in.gcount() != sizeof magic) return false;   // truncated < 8 B crash remnant
+    if (std::memcmp(magic, kSessionMagic, sizeof magic) != 0) return false;
+    in.read(reinterpret_cast<char*>(&bound), sizeof bound);
+    if ((size_t) in.gcount() != sizeof bound) return false;   // truncated < 16 B crash remnant
+    return bound != our_binds;
+}
+
+struct PrefixFileHeader {
+    uint64_t binds = 0;
+    Conversations<Engine>::Saved saved{};
+    std::vector<int32_t> tokens;
+    uint64_t file_size = 0;
+    bool foreign_binds = false;
+    bool header_valid = false;
+};
+
+bool inspect_prefix_file(const std::filesystem::path& path, uint64_t want_binds, const Engine& engine, bool read_tokens,
+                         PrefixFileHeader& out) {
+    namespace fs = std::filesystem;
+    out = PrefixFileHeader{};
+    std::error_code ec;
+    out.file_size = fs::file_size(path, ec);
+    if (ec || out.file_size < kSessionFrame + sizeof(Conversations<Engine>::Saved)) return false;
+    std::ifstream in(path, std::ios::binary);
+    if (!in.is_open()) return false;
+    char magic[sizeof kSessionMagic];
+    in.read(magic, sizeof magic);
+    if ((size_t) in.gcount() != sizeof magic || std::memcmp(magic, kSessionMagic, sizeof magic) != 0) return false;
+    in.read(reinterpret_cast<char*>(&out.binds), sizeof out.binds);
+    if ((size_t) in.gcount() != sizeof out.binds) return false;
+    if (out.binds != want_binds) {
+        out.foreign_binds = true;
+        return false;
+    }
+    in.read(reinterpret_cast<char*>(&out.saved), sizeof out.saved);
+    if ((size_t) in.gcount() != sizeof out.saved) return false;
+
+    const size_t row = engine.row_bytes(), state = engine.state_bytes();
+    const int64_t most = engine.max_context();
+    const auto& h = out.saved;
+    if (h.row_bytes != row || h.state_bytes != state || h.tokens == 0 || h.tokens > (uint64_t) most ||
+        h.prompt > h.tokens || h.marks == 0 || h.marks > 64 || h.piece_rows == 0 ||
+        h.piece_rows > std::max<uint64_t>(kSessionPiece / std::max<size_t>(row, 1), 1))
+        return false;
+    const uint64_t expect = kSessionFrame + sizeof(h) + h.tokens * 4 + h.marks * (8 + state) + h.tokens * row;
+    if (out.file_size != expect) return false;
+    if (read_tokens) {
+        try {
+            out.tokens.resize((size_t) h.tokens);
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
+        in.read(reinterpret_cast<char*>(out.tokens.data()), (std::streamsize) (h.tokens * 4));
+        if ((uint64_t) in.gcount() != h.tokens * 4) return false;
+        const int n_vocab = engine.n_vocab();
+        for (int32_t t : out.tokens)
+            if (t < 0 || t >= n_vocab) return false;
+    }
+    out.header_valid = true;
+    return true;
+}
+
+bool verify_prefix_file_integrity(const std::filesystem::path& path, uint64_t want_binds, const Engine& engine,
+                                  int64_t at, const std::vector<int32_t>& ids) {
+    namespace fs = std::filesystem;
+    if (at < 1 || (int64_t) ids.size() < at) return false;
+    std::error_code ec;
+    const uint64_t total = fs::file_size(path, ec);
+    if (ec || total < kSessionFrame + sizeof(Conversations<Engine>::Saved)) return false;
+    std::ifstream in(path, std::ios::binary);
+    if (!in.is_open()) return false;
+    strata::core::SessionHasher hash;
+    const auto get = [&](void* p, size_t n) {
+        in.read(static_cast<char*>(p), (std::streamsize) n);
+        if ((size_t) in.gcount() != n) return false;
+        hash.update(p, n);
+        return true;
+    };
+    char magic[sizeof kSessionMagic];
+    uint64_t bound = 0;
+    Conversations<Engine>::Saved h{};
+    if (!get(magic, sizeof magic) || std::memcmp(magic, kSessionMagic, sizeof magic) != 0) return false;
+    if (!get(&bound, sizeof bound) || bound != want_binds) return false;
+    if (!get(&h, sizeof h)) return false;
+
+    const size_t row = engine.row_bytes(), state = engine.state_bytes();
+    const int64_t most = engine.max_context();
+    if (h.row_bytes != row || h.state_bytes != state || h.tokens != (uint64_t) at || h.tokens > (uint64_t) most ||
+        h.prompt > h.tokens || h.marks == 0 || h.marks > 64 || h.piece_rows == 0 ||
+        h.piece_rows > std::max<uint64_t>(kSessionPiece / std::max<size_t>(row, 1), 1))
+        return false;
+    const uint64_t payload_tail = h.marks * (8 + state) + h.tokens * row;
+    const uint64_t expect = kSessionFrame + sizeof(h) + h.tokens * 4 + payload_tail;
+    if (total != expect) return false;
+
+    std::vector<int32_t> file_tokens;
+    try {
+        file_tokens.resize((size_t) at);
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+    if (!get(file_tokens.data(), (size_t) at * sizeof(int32_t))) return false;
+    if (!std::equal(file_tokens.begin(), file_tokens.end(), ids.begin())) return false;
+
+    uint8_t buf[65536];
+    uint64_t left = payload_tail;
+    while (left > 0) {
+        const size_t chunk = (size_t) std::min<uint64_t>(left, sizeof buf);
+        if (!get(buf, chunk)) return false;
+        left -= chunk;
+    }
+    uint64_t want = 0;
+    in.read(reinterpret_cast<char*>(&want), sizeof want);
+    return (size_t) in.gcount() == sizeof want && want == hash.digest();
+}
+
+strata::poly::DiskPrefixLoad load_shared_prefix_file(Engine& engine, uint64_t binds, const std::string& file_name,
+                                                     const strata::poly::PrefixStreamLoader& load) {
+    namespace fs = std::filesystem;
+    using strata::poly::DiskPrefixLoad;
+    using strata::poly::Restored;
+    std::error_code ec;
+    const fs::path path = session_path(file_name);
+    const uint64_t total = fs::file_size(path, ec);
+    if (ec || total < kSessionFrame) {
+        if (!ec && total < kSessionFrame) fs::remove(path, ec);
+        std::fprintf(stderr, "strata-poly: shared prefix cache: skipped disk reload (%s): %s\n",
+                     file_name.c_str(), ec ? "cannot stat file" : "truncated file (unlinked)");
+        return DiskPrefixLoad::corrupt;
+    }
+    std::ifstream in(path, std::ios::binary);
+    if (!in.is_open()) {
+        std::fprintf(stderr, "strata-poly: shared prefix cache: skipped disk reload (%s): cannot open file\n",
+                     file_name.c_str());
+        return DiskPrefixLoad::corrupt;
+    }
+    strata::core::SessionHasher hash;
+    const auto get = [&](void* p, size_t n) {
+        in.read((char*) p, (std::streamsize) n);
+        if ((size_t) in.gcount() != n) return false;
+        hash.update(p, n);
+        return true;
+    };
+    char magic[sizeof kSessionMagic];
+    uint64_t bound = 0;
+    if (!get(magic, sizeof magic) || std::memcmp(magic, kSessionMagic, sizeof magic) != 0) {
+        in.close();
+        fs::remove(path, ec);
+        std::fprintf(stderr, "strata-poly: shared prefix cache: skipped disk reload (%s): bad magic (unlinked)\n",
+                     file_name.c_str());
+        return DiskPrefixLoad::corrupt;
+    }
+    if (!get(&bound, 8) || bound != binds) {
+        in.close();
+        // Foreign model/version binds: never delete another model's file.
+        std::fprintf(stderr, "strata-poly: shared prefix cache: skipped disk reload (%s): model/version mismatch\n",
+                     file_name.c_str());
+        return DiskPrefixLoad::corrupt;
+    }
+    const Restored r = load(total - kSessionFrame, engine.max_context(), kSessionPiece, get);
+    if (r == Restored::memory) {
+        std::fprintf(stderr, "strata-poly: shared prefix cache: skipped disk reload (%s): memory/budget limit\n",
+                     file_name.c_str());
+        return DiskPrefixLoad::memory;
+    }
+    uint64_t want = 0;
+    bool intact = false;
+    if (r == Restored::ok) {
+        in.read((char*) &want, 8);
+        intact = ((size_t) in.gcount() == 8 && want == hash.digest());
+    }
+    in.close();
+    if (!intact) {
+        fs::remove(path, ec);
+        std::fprintf(stderr, "strata-poly: shared prefix cache: skipped disk reload (%s): corrupt checksum/payload (unlinked)\n",
+                     file_name.c_str());
+        return DiskPrefixLoad::corrupt;
+    }
+    // Keep on-disk mtime synchronized with MRU hydration.
+    fs::last_write_time(path, fs::file_time_type::clock::now(), ec);
+    return DiskPrefixLoad::ok;
+}
+
+void prune_shared_prefix_dir(const std::filesystem::path& dir, uint64_t binds, int max_slots,
+                             const std::vector<std::filesystem::path>& protected_paths) {
+    namespace fs = std::filesystem;
+    if (max_slots < 1) return;
+    std::error_code ec;
+    struct DiskEntry {
+        fs::file_time_type mtime;
+        fs::path path;
+    };
+    std::vector<DiskEntry> matching;
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        const fs::directory_entry& ent = *it;
+        std::error_code entry_ec;
+        if (!ent.is_regular_file(entry_ec) || entry_ec) continue;
+        const fs::path p = ent.path();
+        if (!is_prefix_bin_name(path_utf8(p.filename()))) continue;
+        std::ifstream in(p, std::ios::binary);
+        if (!in.is_open()) continue;
+        char magic[sizeof kSessionMagic];
+        uint64_t bound = 0;
+        in.read(magic, sizeof magic);
+        if ((size_t) in.gcount() != sizeof magic || std::memcmp(magic, kSessionMagic, sizeof magic) != 0) continue;
+        in.read(reinterpret_cast<char*>(&bound), sizeof bound);
+        if ((size_t) in.gcount() != sizeof bound || bound != binds) continue;
+        const fs::file_time_type mt = ent.last_write_time(entry_ec);
+        if (entry_ec) continue;
+        matching.push_back({mt, p});
+    }
+    if (matching.size() <= (size_t) max_slots) return;
+    std::sort(matching.begin(), matching.end(), [](const DiskEntry& a, const DiskEntry& b) {
+        if (a.mtime != b.mtime) return a.mtime < b.mtime;
+        return a.path < b.path;
+    });
+    const auto is_protected = [&](const fs::path& cand) {
+        for (const fs::path& prot : protected_paths) {
+            if (prot.empty()) continue;
+            if (cand == prot) return true;
+            std::error_code eq_ec;
+            if (fs::equivalent(cand, prot, eq_ec) && !eq_ec) return true;
+        }
+        return false;
+    };
+    size_t remaining = matching.size();
+    for (const DiskEntry& item : matching) {
+        if (remaining <= (size_t) max_slots) break;
+        if (is_protected(item.path)) continue;
+        std::error_code rm_ec;
+        fs::remove(item.path, rm_ec);
+        if (!rm_ec) --remaining;
+    }
+}
+
+void save_shared_prefix_file(Session& ss, int64_t at, const std::vector<int32_t>& ids) {
+    namespace fs = std::filesystem;
+    if (ss.shared_prefix_dir.empty() || at < 1 || (int64_t) ids.size() < at) return;
+    const Clock::time_point t0 = Clock::now();
+    std::error_code ec;
+    const fs::path dir = session_path(ss.shared_prefix_dir);
+    if (!fs::exists(dir, ec)) {
+        fs::create_directories(dir, ec);
+        if (ec) {
+            std::fprintf(stderr, "strata-poly: shared prefix cache: skipped disk save (mkdir %s): %s\n",
+                         ss.shared_prefix_dir.c_str(), ec.message().c_str());
+            return;
+        }
+        fs::permissions(dir, fs::perms::owner_all, ec);
+    }
+    const uint64_t binds = ss.shared_prefix_binds ? ss.shared_prefix_binds : session_binds(ss.engine);
+    const uint64_t key = prefix_file_key(binds, ids.data(), at);
+    const std::string fname = prefix_filename(key);
+    const fs::path final_path = dir / fname;
+    const std::string final_utf8 = path_utf8(final_path);
+
+    // Idempotency: skip rewrite ONLY if header, exact tokens, AND full trailing checksum are intact.
+    if (fs::exists(final_path, ec) && verify_prefix_file_integrity(final_path, binds, ss.engine, at, ids)) {
+        fs::last_write_time(final_path, fs::file_time_type::clock::now(), ec);
+        ss.kept.attach_auto_prefix_disk_path(at, ids, final_utf8);
+        return;
+    }
+
+    const uint64_t body = ss.kept.prefix_save_bytes(at, kSessionPiece);
+    if (body == 0) {
+        std::fprintf(stderr, "strata-poly: shared prefix cache: skipped disk save (%s): prefix not saveable\n",
+                     fname.c_str());
+        return;
+    }
+    const uint64_t total = kSessionFrame + body;
+    const fs::space_info room = fs::space(dir, ec);
+    if (ec) {
+        std::fprintf(stderr, "strata-poly: shared prefix cache: skipped disk save (%s): %s\n",
+                     fname.c_str(), ec.message().c_str());
+        return;
+    }
+    if (room.available < total + (kAutoPrefixFreeMib << 20)) {
+        std::fprintf(stderr,
+                     "strata-poly: shared prefix cache: skipped disk save (%s): needs %llu MiB + %llu MiB free floor, "
+                     "disk has %llu MiB\n",
+                     fname.c_str(), (unsigned long long) (total >> 20), (unsigned long long) kAutoPrefixFreeMib,
+                     (unsigned long long) (room.available >> 20));
+        return;
+    }
+
+#ifdef _WIN32
+    const unsigned long pid = (unsigned long) GetCurrentProcessId();
+#else
+    const unsigned long pid = (unsigned long) ::getpid();
+#endif
+    const fs::path part = dir / (fname + "." + std::to_string(pid) + ".part");
+    strata::core::SessionHasher hash;
+    std::string why;
+    bool ok = false;
+
+#ifndef _WIN32
+    int fd = ::open(part.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) {
+        why = std::strerror(errno);
+    } else {
+        (void) ::fchmod(fd, 0600);
+        const auto write_all = [&](const void* p, size_t n) -> bool {
+            const uint8_t* src = static_cast<const uint8_t*>(p);
+            size_t left = n;
+            while (left > 0) {
+                const ssize_t w = ::write(fd, src, left);
+                if (w < 0) {
+                    if (errno == EINTR) continue;
+                    why = std::strerror(errno);
+                    return false;
+                }
+                if (w == 0) {
+                    why = "short write";
+                    return false;
+                }
+                src += w;
+                left -= (size_t) w;
+            }
+            return true;
+        };
+        const auto put = [&](const void* p, size_t n) -> bool {
+            if (!write_all(p, n)) return false;
+            hash.update(p, n);
+            return true;
+        };
+        ok = put(kSessionMagic, sizeof kSessionMagic) && put(&binds, 8);
+        try {
+            if (ok && !ss.kept.save_prefix(at, kSessionPiece, put)) {
+                ok = false;
+                if (why.empty()) why = "save_prefix failed";
+            }
+        } catch (const std::exception& e) {
+            ok = false;
+            why = e.what();
+        }
+        const uint64_t digest = hash.digest();
+        if (ok && !write_all(&digest, 8)) ok = false;
+        if (ok && ::fsync(fd) != 0) {
+            ok = false;
+            why = std::strerror(errno);
+        }
+        if (::close(fd) != 0 && ok) {
+            ok = false;
+            why = std::strerror(errno);
+        }
+    }
+#else
+    {
+        const std::wstring wpart = part.wstring();
+        HANDLE h = CreateFileW(wpart.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            why = "CreateFileW failed (" + std::to_string((unsigned long) GetLastError()) + ")";
+        } else {
+            const auto write_all = [&](const void* p, size_t n) -> bool {
+                const uint8_t* src = static_cast<const uint8_t*>(p);
+                size_t left = n;
+                while (left > 0) {
+                    const DWORD chunk = (DWORD) std::min<size_t>(left, 1u << 24);
+                    DWORD wrote = 0;
+                    if (!WriteFile(h, src, chunk, &wrote, nullptr) || wrote == 0) {
+                        why = "WriteFile failed (" + std::to_string((unsigned long) GetLastError()) + ")";
+                        return false;
+                    }
+                    src += wrote;
+                    left -= wrote;
+                }
+                return true;
+            };
+            const auto put = [&](const void* p, size_t n) -> bool {
+                if (!write_all(p, n)) return false;
+                hash.update(p, n);
+                return true;
+            };
+            ok = put(kSessionMagic, sizeof kSessionMagic) && put(&binds, 8);
+            try {
+                if (ok && !ss.kept.save_prefix(at, kSessionPiece, put)) {
+                    ok = false;
+                    if (why.empty()) why = "save_prefix failed";
+                }
+            } catch (const std::exception& e) {
+                ok = false;
+                why = e.what();
+            }
+            const uint64_t digest = hash.digest();
+            if (ok && !write_all(&digest, 8)) ok = false;
+            if (ok && !FlushFileBuffers(h)) {
+                ok = false;
+                why = "FlushFileBuffers failed (" + std::to_string((unsigned long) GetLastError()) + ")";
+            }
+            if (!CloseHandle(h) && ok) {
+                ok = false;
+                why = "CloseHandle failed (" + std::to_string((unsigned long) GetLastError()) + ")";
+            }
+            if (ok) {
+                std::error_code pec;
+                fs::permissions(part, fs::perms::owner_read | fs::perms::owner_write, pec);
+            }
+        }
+    }
+#endif
+
+    if (ok) {
+        fs::rename(part, final_path, ec);
+        if (ec) {
+            ok = false;
+            why = ec.message();
+        }
+    }
+    if (!ok) {
+        fs::remove(part, ec);
+        std::fprintf(stderr, "strata-poly: shared prefix cache: skipped disk save (%s): %s\n",
+                     fname.c_str(), why.empty() ? "write error" : why.c_str());
+        return;
+    }
+    ss.kept.attach_auto_prefix_disk_path(at, ids, final_utf8);
+    std::fprintf(stderr, "strata-poly: shared prefix cache: saved %lld tokens to disk (%s, %llu MiB in %.0f ms)\n",
+                 (long long) at, fname.c_str(), (unsigned long long) (total >> 20), ms_since(t0));
+    std::vector<fs::path> protected_paths;
+    protected_paths.push_back(final_path);
+    for (const std::string& p : ss.kept.auto_prefix_disk_paths())
+        protected_paths.push_back(session_path(p));
+    prune_shared_prefix_dir(dir, binds, ss.flags.o.auto_prefix_slots, protected_paths);
+}
+
+void load_shared_prefix_dir(Session& ss) {
+    namespace fs = std::filesystem;
+    if (ss.shared_prefix_dir.empty() || ss.flags.o.auto_prefix_mib <= 0 || ss.flags.o.auto_prefix_slots <= 0) return;
+    std::error_code ec;
+    const fs::path dir = session_path(ss.shared_prefix_dir);
+    if (!fs::exists(dir, ec)) {
+        fs::create_directories(dir, ec);
+        if (ec) {
+            std::fprintf(stderr, "strata-poly: shared prefix cache: cannot create %s: %s\n",
+                         ss.shared_prefix_dir.c_str(), ec.message().c_str());
+            return;
+        }
+        fs::permissions(dir, fs::perms::owner_all, ec);
+    }
+    if (!fs::is_directory(dir, ec)) {
+        std::fprintf(stderr, "strata-poly: shared prefix cache: %s is not a directory\n", ss.shared_prefix_dir.c_str());
+        return;
+    }
+
+    const uint64_t binds = ss.shared_prefix_binds ? ss.shared_prefix_binds : session_binds(ss.engine);
+    struct FileItem {
+        fs::file_time_type mtime;
+        fs::path path;
+    };
+    std::vector<FileItem> bins;
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        const fs::directory_entry& ent = *it;
+        std::error_code entry_ec;
+        if (!ent.is_regular_file(entry_ec) || entry_ec) continue;
+        const fs::path p = ent.path();
+        const std::string fname = path_utf8(p.filename());
+        if (is_prefix_part_name(fname)) {
+            unsigned long pid = 0;
+            if (parse_prefix_part_pid(fname, pid) && !is_pid_alive(pid) && !part_has_foreign_binds(p, binds)) {
+                fs::remove(p, entry_ec);
+            }
+            continue;
+        }
+        if (is_prefix_bin_name(fname)) {
+            const fs::file_time_type mt = ent.last_write_time(entry_ec);
+            if (!entry_ec) bins.push_back({mt, p});
+        }
+    }
+    // Newest-mtime first so we select the freshest entries up to auto_prefix_slots.
+    std::sort(bins.begin(), bins.end(), [](const FileItem& a, const FileItem& b) {
+        if (a.mtime != b.mtime) return a.mtime > b.mtime;
+        return a.path < b.path;
+    });
+
+    const size_t budget = (size_t) ss.flags.o.auto_prefix_mib << 20;
+    struct Candidate {
+        std::vector<int32_t> tokens;
+        std::string path;
+        size_t approx_bytes = 0;
+    };
+    std::vector<Candidate> keep;
+    keep.reserve((size_t) ss.flags.o.auto_prefix_slots);
+    for (const FileItem& item : bins) {
+        if (keep.size() >= (size_t) ss.flags.o.auto_prefix_slots) break;
+        PrefixFileHeader hdr;
+        if (!inspect_prefix_file(item.path, binds, ss.engine, true, hdr)) {
+            if (hdr.foreign_binds) continue;   // another model/version: leave untouched
+            std::fprintf(stderr, "strata-poly: shared prefix cache: ignoring corrupt file %s\n",
+                         path_utf8(item.path).c_str());
+            continue;
+        }
+        if ((int64_t) hdr.tokens.size() < ss.flags.o.auto_prefix_min) continue;
+        const size_t approx = (size_t) hdr.saved.marks * ss.engine.state_bytes() +
+                              (size_t) hdr.saved.tokens * ss.engine.row_bytes();
+        if (approx > budget) continue;
+        keep.push_back({std::move(hdr.tokens), path_utf8(item.path), approx});
+    }
+    // Register oldest-of-top-N first -> newest last so newest gets the highest LRU stamp.
+    int indexed = 0;
+    for (auto it = keep.rbegin(); it != keep.rend(); ++it) {
+        if (ss.kept.register_disk_auto_prefix(std::move(it->tokens), std::move(it->path), it->approx_bytes))
+            ++indexed;
+    }
+    if (indexed > 0) {
+        std::fprintf(stderr, "strata-poly: shared prefix cache: indexed %d persisted prefix(es) from %s\n",
+                     indexed, ss.shared_prefix_dir.c_str());
+    }
+}
+
 // SAVE <path> | RESTORE <path> between requests, answered as the Strata project's engine answers them
 // (docs/DETAILS.md, Session files): SAVED / RESTORED <tokens> <bytes> <ms>, SESSION <done> <total> on the way, and
 // SERR <invalid|storage|memory|io> 0 <reason> for a file that is refused or fails, after which the engine goes on.
@@ -1375,18 +1972,19 @@ int serve(Session& ss) {
                          ss.pinned.c_str(), why.c_str());
     }
     if (!ss.pin_dir.empty()) load_pin_dir(ss);
+    if (!ss.shared_prefix_dir.empty()) load_shared_prefix_dir(ss);
     engine.trim();
     std::printf("INFO context=%d expert_slots=%d expert_cache_mib=%lld pool_workers=%d conversation_cache_mib=%lld "
                 "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_elastic=1 "
                 "batch_slots=%d co_read=%d sessions=1 vision_shm=1 bin_tok=1 pinned_tokens=%lld pinned_slots=%zu "
-                "shared_prefix_mib=%lld prefix_at=%d prefill_cache_bias=%.2f prefill_cache_bias_max=%d "
-                "prefill_prefetch=%d engine=" STRATA_VERSION "\n",
+                "shared_prefix_mib=%lld prefix_at=%d shared_prefix_persist=%d prefill_cache_bias=%.2f "
+                "prefill_cache_bias_max=%d prefill_prefetch=%d engine=" STRATA_VERSION "\n",
                 engine.max_context(), engine.cached_experts(), (long long) (engine.cached_gib() * 1024.0),
                 engine.threads(), (long long) ss.flags.o.park_mib, ss.flags.o.park_slots, ss.flags.min_free_mib,
                 engine.reserve_mib(), (long long) engine.vram_free_mib(), (int) slots.size(),
                 !slots.empty() && engine.co_reads() ? 1 : 0, (long long) ss.kept.pinned_tokens(), ss.kept.pinned_count(),
                 (long long) ss.flags.o.auto_prefix_mib, ss.flags.o.auto_prefix_mib > 0 ? 1 : 0,
-                engine.prefill_cache_bias(), engine.prefill_cache_bias_max(),
+                !ss.shared_prefix_dir.empty() ? 1 : 0, engine.prefill_cache_bias(), engine.prefill_cache_bias_max(),
                 engine.prefill_prefetch() ? 1 : 0);
     std::printf("READY %d stop\n", engine.max_context());
     std::fflush(stdout);
@@ -2006,6 +2604,25 @@ int serve(Session& ss) {
                                          "now, %lld MiB left\n",
                                  had, engine.cached_experts(), engine.cached_gib(), (long long) engine.vram_free_mib());
                 ss.maybe_shrink_host_ram(false);
+                std::function<void()> capture_prefix;
+                if (ss.flags.o.auto_prefix_mib > 0 && pictures.at.empty() && prefix_at > 0 && prefix_at < n) {
+                    capture_prefix = [&]() {
+                        bool captured_new = false;
+                        bool explicit_pin_hit = false;
+                        std::string existing_disk;
+                        if (ss.kept.pin_auto_prefix(prefix_at, &captured_new, &existing_disk, &explicit_pin_hit) ==
+                                Conversations<Engine>::Restored::ok &&
+                            !explicit_pin_hit && !ss.shared_prefix_dir.empty()) {
+                            if (captured_new || existing_disk.empty()) {
+                                save_shared_prefix_file(ss, prefix_at, ids);
+                            } else {
+                                std::error_code tec;
+                                std::filesystem::last_write_time(session_path(existing_disk),
+                                                                 std::filesystem::file_time_type::clock::now(), tec);
+                            }
+                        }
+                    };
+                }
                 r = ss.generate(
                     ids, pictures, pad, turn_at, max_new, s, lines.stop,
                     [&](int32_t t) {
@@ -2024,13 +2641,9 @@ int serve(Session& ss) {
                         std::fflush(stdout);
                     },
                     (slots.empty() || req_prefill_only) ? nullptr : &between, req_prefill_only, prefix_at,
-                    resumed_yielded_unread);
+                    resumed_yielded_unread, capture_prefix ? &capture_prefix : nullptr);
                 co_ok = ss.co_done;
                 ss.co_read.clear();
-                if (ss.flags.o.auto_prefix_mib > 0 && r.gave_way < 0 && std::strcmp(r.finish, "cancel") != 0 &&
-                    pictures.at.empty() && prefix_at > 0 && prefix_at < n) {
-                    (void) ss.kept.pin_auto_prefix(prefix_at);
-                }
                 pictures.release_views();
             }
             if (r.gave_way >= 0) {
@@ -2454,7 +3067,9 @@ void usage() {
                  "                         and auto-reloaded at startup\n"
                  "  --pin-cache-mib N      RAM limit in MiB for named pinned prefixes (default 0 = unlimited)\n"
                  "  --shared-prefix-mib N  --serve: RAM/spill budget in MiB for automatically captured shared prefixes\n"
-                 "                         across concurrent --batch requests (default 0 = off)\n"
+                 "                         across single-seq and --batch requests (default 0 = off)\n"
+                 "  --shared-prefix-dir DIR --serve: persistent disk cache directory for auto-captured shared prefixes\n"
+                 "                         (requires --shared-prefix-mib > 0; lazy reload on restart; default off)\n"
                  "  --batch N              N answers written together, each in a sequence of its own with its own\n"
                  "                         state and attention rows (default 0 = one at a time; at most 16);\n"
                  "                         --slots N is the same\n"
@@ -2641,6 +3256,7 @@ int main(int argc, char** argv) {
             }
             cache.o.auto_prefix_mib = x;
         }
+        else if (a == "--shared-prefix-dir") cache.shared_prefix_dir = val();
         else if (a == "--no-gpu-experts") o.gpu_experts = false;
         else if (a == "--any-node") o.stay_near = false;
         else if (a == "--lock-experts") o.lock_experts = true;
@@ -2844,6 +3460,10 @@ int main(int argc, char** argv) {
         cache.o.park_slots < 0 || cache.o.park_slots > 1024 || cache.o.park_min < 0 || cache.min_free_mib < 0 ||
         cache.min_free_mib > most) {
         std::fprintf(stderr, "strata-poly: a cache option is negative or too large\n");
+        return 2;
+    }
+    if (!cache.shared_prefix_dir.empty() && cache.o.auto_prefix_mib <= 0) {
+        std::fprintf(stderr, "strata-poly: --shared-prefix-dir requires --shared-prefix-mib > 0\n");
         return 2;
     }
 
