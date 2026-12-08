@@ -5,6 +5,7 @@
 //
 // The protocol is the one `strata --serve` speaks (src/program/generate.cpp): GEN, GENI for a prompt with pictures,
 // STOP and QUIT in, and RESUME, PP, T, DONE and ERR out.
+#include "basinkv.hpp"
 #include "conversations.hpp"
 #include "engine.hpp"
 #include "guesses.hpp"
@@ -65,13 +66,51 @@
 
 namespace {
 
+using strata::poly::BatchMtpMode;
 using strata::poly::CacheOptions;
 using strata::poly::Conversations;
 using strata::poly::Engine;
 using strata::poly::Guesses;
 using strata::poly::KvFmt;
 using strata::poly::Options;
+using strata::poly::SnapDtype;
 using Clock = std::chrono::steady_clock;
+
+bool parse_batch_mtp_mode(const std::string& raw, BatchMtpMode& out) {
+    std::string s = raw;
+    for (char& c : s) c = (char) std::tolower((unsigned char) c);
+    if (s == "on" || s == "1" || s == "true") {
+        out = BatchMtpMode::kOn;
+        return true;
+    }
+    if (s == "off" || s == "0" || s == "false") {
+        out = BatchMtpMode::kOff;
+        return true;
+    }
+    if (s == "auto") {
+        out = BatchMtpMode::kAuto;
+        return true;
+    }
+    return false;
+}
+
+bool parse_snap_dtype(const std::string& raw, SnapDtype& out) {
+    std::string s = raw;
+    for (char& c : s) c = (char) std::tolower((unsigned char) c);
+    if (s == "f32" || s == "fp32") {
+        out = SnapDtype::kF32;
+        return true;
+    }
+    if (s == "fp16" || s == "f16") {
+        out = SnapDtype::kFP16;
+        return true;
+    }
+    if (s == "bf16") {
+        out = SnapDtype::kBF16;
+        return true;
+    }
+    return false;
+}
 
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 
@@ -1974,12 +2013,16 @@ int serve(Session& ss) {
     if (!ss.pin_dir.empty()) load_pin_dir(ss);
     if (!ss.shared_prefix_dir.empty()) load_shared_prefix_dir(ss);
     engine.trim();
-    std::printf("INFO context=%d expert_slots=%d expert_cache_mib=%lld pool_workers=%d conversation_cache_mib=%lld "
+    const int total_experts = engine.total_experts();
+    const int cached_experts = engine.cached_experts();
+    std::printf("INFO context=%d expert_slots=%d experts=%d all_cached=%d expert_cache_mib=%lld pool_workers=%d conversation_cache_mib=%lld "
                 "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_elastic=1 "
                 "batch_slots=%d co_read=%d sessions=1 vision_shm=1 bin_tok=1 pinned_tokens=%lld pinned_slots=%zu "
                 "shared_prefix_mib=%lld prefix_at=%d shared_prefix_persist=%d prefill_cache_bias=%.2f "
                 "prefill_cache_bias_max=%d prefill_prefetch=%d engine=" STRATA_VERSION "\n",
-                engine.max_context(), engine.cached_experts(), (long long) (engine.cached_gib() * 1024.0),
+                engine.max_context(), cached_experts, total_experts,
+                (total_experts > 0 && cached_experts >= total_experts) ? 1 : 0,
+                (long long) (engine.cached_gib() * 1024.0),
                 engine.threads(), (long long) ss.flags.o.park_mib, ss.flags.o.park_slots, ss.flags.min_free_mib,
                 engine.reserve_mib(), (long long) engine.vram_free_mib(), (int) slots.size(),
                 !slots.empty() && engine.co_reads() ? 1 : 0, (long long) ss.kept.pinned_tokens(), ss.kept.pinned_count(),
@@ -2029,7 +2072,35 @@ int serve(Session& ss) {
                    (s.penalty_last_n == 0 ||
                     (s.penalty_repeat == 1.f && s.penalty_freq == 0.f && s.penalty_present == 0.f));
         });
+        const auto reclaim_idle_for_step = [&]() -> bool {
+            // Tier 2: reclaim idle seq 0 (not in active batch step) while keeping Conversations in sync.
+            if (!ss.kept.seq().empty()) {
+                ss.kept.drop();
+                engine.bind(0);
+                engine.reset();
+                return true;
+            }
+            // Tier 3: reclaim finished inactive batch slots.
+            for (size_t b = 0; b < slots.size(); ++b) {
+                if (!slots[b].active && !slots[b].held.empty()) {
+                    engine.bind((int) b + 1);
+                    engine.reset();
+                    slots[b] = Slot{};
+                    engine.bind(0);
+                    return true;
+                }
+            }
+            return false;
+        };
         try {
+            for (;;) {
+                try {
+                    engine.ensure_step_headroom(seqs.data(), (int) seqs.size(), guessing ? 2 : 1);
+                    break;
+                } catch (const strata::poly::BasinKvPoolExhausted&) {
+                    if (!reclaim_idle_for_step()) throw;
+                }
+            }
             if (guessing) {
                 guess.resize(seqs.size());
                 engine.draft_many(seqs.data(), feed.data(), (int) seqs.size(), guess.data());
@@ -2043,6 +2114,15 @@ int serve(Session& ss) {
                 if (on_card) engine.step_picks();
                 engine.step(seqs.data(), feed.data(), (int) seqs.size());
             }
+        } catch (const strata::poly::BasinKvPoolExhausted& e) {
+            std::fprintf(stderr, "strata-poly: batch: %s; the step's %zu answers end here\n", e.what(), which.size());
+            for (size_t b : which) {
+                Slot& sl = slots[b];
+                std::printf("BDONE %zu %lld length %.1f\n", b, sl.produced, ms_since(sl.t0));
+                sl.active = false;
+            }
+            std::fflush(stdout);
+            return true;
         } catch (const strata::poly::KvFull& e) {
             // The attention caches could not grow for the step, and what they hold is as it was: the step's answers
             // end here, as at the end of the context, and the engine takes the next requests.
@@ -2315,9 +2395,12 @@ int serve(Session& ss) {
                                      "(%.2f of %.2f GiB), %lld MiB free now, in %.0f ms\n",
                              engine.reserve_mib(), before, engine.cached_experts(), engine.full_experts(),
                              engine.cached_gib(), engine.full_gib(), free_mib, ms_since(t0));
-                std::printf("VRAM reserve_mib=%d expert_slots=%d expert_slots_full=%d expert_cache_mib=%lld "
+                const int total_exp = engine.total_experts();
+                const int cached_exp = engine.cached_experts();
+                std::printf("VRAM reserve_mib=%d expert_slots=%d expert_slots_full=%d experts=%d all_cached=%d expert_cache_mib=%lld "
                             "expert_cache_full_mib=%lld vram_free_mib=%lld prompt_chunk=%d\n",
-                            engine.reserve_mib(), engine.cached_experts(), engine.full_experts(),
+                            engine.reserve_mib(), cached_exp, engine.full_experts(), total_exp,
+                            (total_exp > 0 && cached_exp >= total_exp) ? 1 : 0,
                             (long long) (engine.cached_gib() * 1024.0), (long long) (engine.full_gib() * 1024.0),
                             free_mib, engine.max_rows());
             } catch (const std::exception& e) {
@@ -2656,6 +2739,23 @@ int serve(Session& ss) {
             } else if (yielded_slot < slots.size()) {
                 slots[yielded_slot].yielded_unread = 0;
             }
+        } catch (const strata::poly::BasinKvPoolExhausted& e) {
+            pictures.release_views();
+            if (failed) return 1;
+            ss.kept.drop();
+            try { engine.end_read(); } catch (const std::exception&) {}
+            try { engine.bind(0); engine.reset(); } catch (const std::exception&) {}
+            // Tier 3 cleanup: release inactive finished batch slots so subsequent requests recover immediately.
+            for (size_t b = 0; b < slots.size(); ++b) {
+                if (!slots[b].active && !slots[b].held.empty()) {
+                    try { engine.bind((int) b + 1); engine.reset(); } catch (const std::exception&) {}
+                    slots[b] = Slot{};
+                }
+            }
+            try { engine.bind(0); } catch (const std::exception&) {}
+            std::printf("ERR %s\n", e.what());
+            std::fflush(stdout);
+            continue;
         } catch (const std::exception& e) {
             pictures.release_views();
             if (failed) return 1;   // step() said ERR: the slots' sequences are in no known state
@@ -3005,6 +3105,10 @@ void usage() {
                  "  --basinkv-alpha F      BasinKV Quest shrunk-box radius weight in [0, 1] (default -1 = auto:\n"
                  "                         0.25 for head_dim >= 256, 1.0 below)\n"
                  "  --basinkv-beta F       BasinKV SphereIndex subspace radius weight >= 0 (default 0.10)\n"
+                 "  --basinkv-pool-mib M   opt-in BasinKV paged shared cold-block pool cap in MiB: 0 = legacy static\n"
+                 "                         per-sequence preallocation (default), auto = automatic sizing, or positive MiB\n"
+                 "  --basinkv-paged        alias for --basinkv-pool-mib auto (enables CoW sharing & direct prefix mount)\n"
+                 "  --basinkv-hot-quant Q  opt-in BasinKV GPU hot-slab format: fp16 (default) or q8_0 (~47%% less hot VRAM)\n"
                  "  --kv fmt               the K and V attention caches' format, opt-in: fp16 (default,\n"
                  "                         unchanged); q8_0 (ggml Q8_0 blocks: half the KV VRAM, slightly\n"
                  "                         different answers; qwen35moe's, kolibri1's, Flint's and Inkling 2's,\n"
@@ -3073,9 +3177,19 @@ void usage() {
                  "  --batch N              N answers written together, each in a sequence of its own with its own\n"
                  "                         state and attention rows (default 0 = one at a time; at most 16);\n"
                  "                         --slots N is the same\n"
-                 "  --batch-mtp            with --batch and a draft block: each answer written together guesses its\n"
+                 "  --batch-mtp [MODE]     with --batch and a draft block: each answer written together guesses its\n"
                  "                         next token and the step checks it, a guess right gives two tokens\n"
-                 "                         (Qwen3.6's family; STRATA_BATCH_MTP=1 does the same)\n"
+                 "                         (MODE: off [default], on [bare --batch-mtp], or auto [hit-rate-gated\n"
+                 "                         partial-cache speculation]; STRATA_BATCH_MTP=0|1|on|off|auto)\n"
+                 "  --batch-mtp-max-seqs N max active sequences speculating in partial-cache --batch-mtp auto\n"
+                 "                         (1..16, default 2; STRATA_BATCH_MTP_MAX_SEQS)\n"
+                 "  --batch-mtp-min-hit F  minimum decode VRAM expert hit rate for partial-cache --batch-mtp auto\n"
+                 "                         (0..1, default 0.60; STRATA_BATCH_MTP_MIN_HIT)\n"
+                 "  --snap-dtype FMT       recurrent rollback snapshot dtype for speculative decoding: f32\n"
+                 "                         (default, byte-identical), fp16 (half VRAM, auto-switches to bf16 on\n"
+                 "                         overflow), or bf16 (half VRAM, full F32 range; STRATA_SNAP_DTYPE)\n"
+                 "  --draft-cache-boost F  VRAM expert cache priority multiplier for the MTP draft layer\n"
+                 "                         (1.0..16.0, default 1.0 = off; STRATA_DRAFT_CACHE_BOOST)\n"
                  "  --check-batch K        with --tokens and --batch K or more: K prompts answered on their own and\n"
                  "                         then together, compared token by token (takes --kv-whole and\n"
                  "                         --cpu-share 0 and freezes the experts' split, so the expert cache stays as\n"
@@ -3123,6 +3237,9 @@ void usage() {
                  "                         (STRATA_POLY_EXPERT_TILES=0: a launch a run of slots again)\n"
                  "  --skip-weight F        in place of --tail-skip: an expert outside VRAM that every token of a\n"
                  "                         window weighs under F of its experts' weight is left out (default 0 = off)\n"
+                 "  --tail-renorm          opt-in: renormalize surviving experts' weights after --skip-weight /\n"
+                 "                         --tail-skip / --route-top pruning to preserve original routing weight sum\n"
+                 "                         (--no-tail-renorm turns it off; STRATA_TAIL_RENORM=1 overrides)\n"
                  "  --cache-bias F         qwen35moe, qwen4exp and Inkling 2: a token's router scores (Inkling 2: its gate\n"
                  "                         plus bias) get F added for each expert in VRAM before it picks, as it\n"
                  "                         comes a few at a time; the weights stay the router's own: fewer\n"
@@ -3133,6 +3250,13 @@ void usage() {
                  "  --prefill-cache-bias-max N  max unread prompt tokens for --prefill-cache-bias, 32..4096 (default 256)\n"
                  "  --prefill-prefetch     opt-in async page prefetch advisory (macOS F_RDADVISE / POSIX madvise) for\n"
                  "                         the first upcoming cold-expert staging round in prefill (default off)\n"
+                 "  --cache-bias-from-rank K  qwen35moe and qwen4exp: keep the top K expert slots (0..K-1) completely\n"
+                 "                         unbiased and apply --cache-bias / --prefill-cache-bias / --consensus-bias\n"
+                 "                         only to tail slots k >= K (recommended: 2; default 0 = legacy flat bias)\n"
+                 "  --consensus-bias F     qwen35moe and qwen4exp: opt-in two-pass batch-consensus routing in multi-row\n"
+                 "                         step() (R >= 2, non-speculative): tail slots k >= K bias VRAM by --cache-bias\n"
+                 "                         and cold experts forced by any row's unbiased Top-K (C_forced) by F;\n"
+                 "                         requires --cache-bias-from-rank K >= 1 (default 0 = off)\n"
                  "environment: STRATA_ROUTE_TAIL_SKIP=N  in place of --tail-skip (0 turns it off)\n"
                  "environment: STRATA_FREEZE_EXPERTS=1  hold the split of the routed experts between the card\n"
                  "                         and the CPU still, so the same request gives the same greedy answer\n"
@@ -3215,6 +3339,50 @@ int main(int argc, char** argv) {
             o.ple_cache_rows = (uint64_t) n;
         }
     }
+    if (const char* v = std::getenv("STRATA_BATCH_MTP"); v && *v) {
+        BatchMtpMode m = BatchMtpMode::kOff;
+        if (!parse_batch_mtp_mode(v, m)) {
+            std::fprintf(stderr, "strata-poly: STRATA_BATCH_MTP=%s: expected off, on, auto, 0, or 1\n", v);
+            return 2;
+        }
+        o.batch_mtp_mode = m;
+        o.batch_mtp = m != BatchMtpMode::kOff;
+    }
+    if (const char* v = std::getenv("STRATA_BATCH_MTP_MAX_SEQS"); v && *v) {
+        char* end = nullptr;
+        const long n = std::strtol(v, &end, 10);
+        if (end == v || *end != '\0' || n < 1 || n > 16) {
+            std::fprintf(stderr, "strata-poly: STRATA_BATCH_MTP_MAX_SEQS=%s: expected integer in 1..16\n", v);
+            return 2;
+        }
+        o.batch_mtp_max_seqs = (int) n;
+    }
+    if (const char* v = std::getenv("STRATA_BATCH_MTP_MIN_HIT"); v && *v) {
+        char* end = nullptr;
+        const float x = std::strtof(v, &end);
+        if (end == v || *end != '\0' || !std::isfinite(x) || x < 0.f || x > 1.f) {
+            std::fprintf(stderr, "strata-poly: STRATA_BATCH_MTP_MIN_HIT=%s: expected finite float in [0, 1]\n", v);
+            return 2;
+        }
+        o.batch_mtp_min_hit = x;
+    }
+    if (const char* v = std::getenv("STRATA_SNAP_DTYPE"); v && *v) {
+        SnapDtype dt = SnapDtype::kF32;
+        if (!parse_snap_dtype(v, dt)) {
+            std::fprintf(stderr, "strata-poly: STRATA_SNAP_DTYPE=%s: expected f32, fp16, or bf16\n", v);
+            return 2;
+        }
+        o.snap_dtype = dt;
+    }
+    if (const char* v = std::getenv("STRATA_DRAFT_CACHE_BOOST"); v && *v) {
+        char* end = nullptr;
+        const float x = std::strtof(v, &end);
+        if (end == v || *end != '\0' || !std::isfinite(x) || x < 1.f || x > 16.f) {
+            std::fprintf(stderr, "strata-poly: STRATA_DRAFT_CACHE_BOOST=%s: expected finite float in [1, 16]\n", v);
+            return 2;
+        }
+        o.draft_cache_boost = x;
+    }
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto val = [&]() -> const char* {
@@ -3292,6 +3460,16 @@ int main(int argc, char** argv) {
             }
             o.basinkv_beta = x;
         }
+        else if (a == "--basinkv-pool-mib") {
+            try {
+                o.basinkv_pool_mib = strata::poly::basinkv_parse_pool_mib(val());
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "strata-poly: %s\n", e.what());
+                return 2;
+            }
+        }
+        else if (a == "--basinkv-paged") o.basinkv_pool_mib = -1;
+        else if (a == "--basinkv-hot-quant") o.basinkv_hot_quant = val();
         else if (a == "--kv") {
             const std::string fmt = val();
             if (fmt == "fp16") o.kv_format = KvFmt::kFp16;
@@ -3344,6 +3522,8 @@ int main(int argc, char** argv) {
         else if (a == "--prompt-int8") o.prompt_int8 = 1;
         else if (a == "--no-prompt-int8") o.prompt_int8 = 0;
         else if (a == "--skip-weight") o.skip_weight = (float) std::atof(val());
+        else if (a == "--tail-renorm") o.tail_renorm = true;
+        else if (a == "--no-tail-renorm") o.tail_renorm = false;
         else if (a == "--cache-bias") o.cache_bias = (float) std::atof(val());
         else if (a == "--prefill-cache-bias") {
             const char* raw = val();
@@ -3367,11 +3547,71 @@ int main(int argc, char** argv) {
             o.prefill_cache_bias_max = (int) x;
         }
         else if (a == "--prefill-prefetch") o.prefill_prefetch = true;
+        else if (a == "--cache-bias-from-rank") o.cache_bias_from_rank = std::atoi(val());
+        else if (a == "--consensus-bias") o.consensus_bias = (float) std::atof(val());
         else if (a == "--layer-split") o.layer_split = val();
         else if (a == "--expert-gpu") o.expert_gpu = std::atoi(val());
         else if (a == "--expert-gpu-reserve-mib") o.expert_gpu_reserve_mib = std::atoi(val());
         else if (a == "--batch" || a == "--slots") o.batch = std::atoi(val());
-        else if (a == "--batch-mtp") o.batch_mtp = true;
+        else if (a == "--batch-mtp") {
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                const char* raw = argv[++i];
+                BatchMtpMode m = BatchMtpMode::kOff;
+                if (!parse_batch_mtp_mode(raw, m)) {
+                    std::fprintf(stderr, "strata-poly: --batch-mtp %s: expected off, on, or auto\n", raw);
+                    return 2;
+                }
+                o.batch_mtp_mode = m;
+                o.batch_mtp = m != BatchMtpMode::kOff;
+            } else {
+                o.batch_mtp_mode = BatchMtpMode::kOn;
+                o.batch_mtp = true;
+            }
+        } else if (a.rfind("--batch-mtp=", 0) == 0) {
+            const std::string raw = a.substr(12);
+            BatchMtpMode m = BatchMtpMode::kOff;
+            if (!parse_batch_mtp_mode(raw, m)) {
+                std::fprintf(stderr, "strata-poly: --batch-mtp=%s: expected off, on, or auto\n", raw.c_str());
+                return 2;
+            }
+            o.batch_mtp_mode = m;
+            o.batch_mtp = m != BatchMtpMode::kOff;
+        } else if (a == "--batch-mtp-max-seqs") {
+            const char* raw = val();
+            char* end = nullptr;
+            const long n = std::strtol(raw, &end, 10);
+            if (end == raw || *end != '\0' || n < 1 || n > 16) {
+                std::fprintf(stderr, "strata-poly: --batch-mtp-max-seqs %s: expected integer in 1..16\n", raw);
+                return 2;
+            }
+            o.batch_mtp_max_seqs = (int) n;
+        } else if (a == "--batch-mtp-min-hit") {
+            const char* raw = val();
+            char* end = nullptr;
+            const float x = std::strtof(raw, &end);
+            if (end == raw || *end != '\0' || !std::isfinite(x) || x < 0.f || x > 1.f) {
+                std::fprintf(stderr, "strata-poly: --batch-mtp-min-hit %s: expected finite float in [0, 1]\n", raw);
+                return 2;
+            }
+            o.batch_mtp_min_hit = x;
+        } else if (a == "--snap-dtype") {
+            const char* raw = val();
+            SnapDtype dt = SnapDtype::kF32;
+            if (!parse_snap_dtype(raw, dt)) {
+                std::fprintf(stderr, "strata-poly: --snap-dtype %s: expected f32, fp16, or bf16\n", raw);
+                return 2;
+            }
+            o.snap_dtype = dt;
+        } else if (a == "--draft-cache-boost") {
+            const char* raw = val();
+            char* end = nullptr;
+            const float x = std::strtof(raw, &end);
+            if (end == raw || *end != '\0' || !std::isfinite(x) || x < 1.f || x > 16.f) {
+                std::fprintf(stderr, "strata-poly: --draft-cache-boost %s: expected finite float in [1, 16]\n", raw);
+                return 2;
+            }
+            o.draft_cache_boost = x;
+        }
         else if (a == "--check-batch") check = std::atoi(val());
         else if (a == "--check-stagger") stagger = true;
         else if (a == "--draft-vocab") o.draft_vocab = std::atoi(val());
@@ -3428,7 +3668,6 @@ int main(int argc, char** argv) {
                              "with tokens left of --tokens\n");
         return 2;
     }
-    if (const char* v = std::getenv("STRATA_BATCH_MTP"); v && std::string(v) == "1") o.batch_mtp = true;
     // --check-batch: K sequences growing together would take VRAM from the expert cache that the single runs had,
     // and an expert moved to the CPU rounds differently (issue 55).  Their attention rows get VRAM at load instead.
     // The cache moves between prompts too, --expert-swaps 0 or not: it takes a prompt's buffers between reads
@@ -3490,19 +3729,37 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata-poly: %lld MiB of RAM for the %.1f GiB of experts outside VRAM; the others "
                                  "come from the file cache when a token needs them (--ram-experts-mib, -1 for all)\n",
                          (long long) engine.ram_experts_mib(), engine.outside_gib());
-        if (o.cache_bias > 0)
-            std::fprintf(stderr, "strata-poly: cache bias %.2f: a token that comes a few at a time routes with %.2f "
-                                 "added to the score of each expert in VRAM; the weights stay the router's own\n",
-                         o.cache_bias, o.cache_bias);
+        if (o.cache_bias > 0) {
+            if (o.cache_bias_from_rank > 0)
+                std::fprintf(stderr, "strata-poly: cache bias %.2f from rank %d: Top-%d experts stay unbiased; "
+                                     "tail slots k >= %d add %.2f for VRAM experts; weights stay unbiased softmax\n",
+                             o.cache_bias, o.cache_bias_from_rank, o.cache_bias_from_rank, o.cache_bias_from_rank,
+                             o.cache_bias);
+            else
+                std::fprintf(stderr, "strata-poly: cache bias %.2f: a token that comes a few at a time routes with %.2f "
+                                     "added to the score of each expert in VRAM; the weights stay the router's own\n",
+                             o.cache_bias, o.cache_bias);
+        }
+        if (o.consensus_bias > 0) {
+            std::fprintf(stderr, "strata-poly: batch-consensus routing %.2f (from rank %d): in multi-row step() "
+                                 "(R >= 2, non-speculative), tail slots k >= %d bias C_forced cold experts by %.2f\n",
+                         o.consensus_bias, o.cache_bias_from_rank, o.cache_bias_from_rank, o.consensus_bias);
+            if (o.cache_bias > 0.f && o.consensus_bias > o.cache_bias)
+                std::fprintf(stderr, "strata-poly: warning: --consensus-bias (%.2f) > --cache-bias (%.2f): cold "
+                                     "C_forced experts will outrank VRAM experts at equal router score\n",
+                             o.consensus_bias, o.cache_bias);
+        }
         if (o.skip_weight > 0)
             std::fprintf(stderr, "strata-poly: skip weight %.3f: an expert outside VRAM that every token of a window "
-                                 "weighs under %.1f%% of its experts' weight is left out (in place of --tail-skip)\n",
-                         o.skip_weight, 100.0 * o.skip_weight);
+                                 "weighs under %.1f%% of its experts' weight is left out (in place of --tail-skip)%s\n",
+                         o.skip_weight, 100.0 * o.skip_weight, engine.tail_renorm() ? "; tail-renorm on" : "");
         else if (o.tail_skip > 0)
             std::fprintf(stderr, "strata-poly: tail skip %d: an expert outside VRAM that every token of a window ranks "
                                  "at place %d or later among its experts is left out; STRATA_ROUTE_TAIL_SKIP=0 turns "
-                                 "it off\n",
-                         o.tail_skip, o.tail_skip + 1);
+                                 "it off%s\n",
+                         o.tail_skip, o.tail_skip + 1, engine.tail_renorm() ? "; tail-renorm on" : "");
+        else if (engine.tail_renorm() && o.route_top > 0)
+            std::fprintf(stderr, "strata-poly: route top %d with tail-renorm on\n", o.route_top);
         if (o.defer_rank >= 0)
             std::fprintf(stderr, "strata-poly: expert deferral rank %d: CPU-missed experts ranked >= %d in decode/"
                                  "verify overlap asynchronously with the next layer (STRATA_DEFER_RANK=-1 turns it off)\n",

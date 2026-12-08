@@ -33,10 +33,17 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace strata::poly {
+
+/// Raised when the paged shared BasinKV host cold-block pool cannot satisfy a block allocation
+/// even after internal Tier-1 LRU CoW prefix eviction.
+struct BasinKvPoolExhausted : public std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
 
 enum class BasinIndexMode : int32_t {
     kQuestInt8  = 0,  ///< Shrunk-Box INT8 Quest index (2*D + 8 B/block)
@@ -46,6 +53,11 @@ enum class BasinIndexMode : int32_t {
 enum class BasinHostQuant : int32_t {
     kInt8    = 0,  ///< Per-token symmetric INT8 host KV (D bytes + FP32 scale per vector)
     kWhtInt4 = 1,  ///< Per-token randomized WHT + symmetric INT4 host KV (D/2 bytes + FP32 scale)
+};
+
+enum class BasinHotQuant : int32_t {
+    kF16  = 0,  ///< Native FP16 GPU hot slab (default, byte-identical to baseline)
+    kQ8_0 = 1,  ///< Opt-in Q8_0 GPU hot slab (32-elem symmetric INT8 + FP16 scale, matches Kvq8)
 };
 
 enum class BasinGqaReduce : int32_t {
@@ -70,12 +82,17 @@ struct BasinKvConfig {
     float   sphere_beta    = 0.10f;    ///< SphereIndex subspace radius weight beta >= 0
     BasinIndexMode index_mode = BasinIndexMode::kQuestInt8;
     BasinHostQuant host_quant = BasinHostQuant::kInt8;
+    BasinHotQuant  hot_quant  = BasinHotQuant::kF16;
     BasinGqaReduce gqa_reduce = BasinGqaReduce::kMax;
     bool    successor_cofetch = true;  ///< 1-hop successor co-fetch (prevents block-boundary induction splits)
     bool    disable_uva       = false; ///< Force non-UVA staging fallback (for testing or restricted containers)
     int32_t device_id         = 0;     ///< GPU device index
     uint64_t wht_seed         = 2026ULL;
+    int64_t pool_mib          = 0;     ///< Paged shared cold-block pool cap in MiB: 0 = legacy static, >0 = MiB cap, -1 = auto
+    int32_t pool_blocks       = 0;     ///< Explicit physical cold-block cap (overrides pool_mib when > 0; mainly for tests)
 
+    bool is_paged() const noexcept { return pool_mib != 0 || pool_blocks > 0; }
+    bool hot_is_q8() const noexcept { return hot_quant == BasinHotQuant::kQ8_0; }
     int32_t resident_blocks() const noexcept { return sink_blocks + sparse_blocks + local_blocks; }
     int32_t local_slot_start() const noexcept { return sink_blocks + sparse_blocks; }
     int32_t tail_slot() const noexcept { return resident_blocks() - 1; }
@@ -87,6 +104,11 @@ struct BasinKvConfig {
     }
     int32_t gqa_group() const noexcept { return n_head_kv > 0 ? (n_head_q / n_head_kv) : 0; }
     int32_t host_kv_dim() const noexcept { return host_quant == BasinHostQuant::kWhtInt4 ? (head_dim / 2) : head_dim; }
+    size_t  phys_block_bytes() const noexcept {
+        if (n_head_kv <= 0 || head_dim <= 0 || block_size <= 0) return 0u;
+        return 2u * static_cast<size_t>(n_head_kv) * static_cast<size_t>(block_size) *
+               (static_cast<size_t>(host_kv_dim()) + sizeof(float));
+    }
     float   effective_alpha() const noexcept {
         if (quest_alpha >= 0.0f) return quest_alpha;
         return head_dim >= 256 ? 0.25f : 1.0f;
@@ -141,8 +163,25 @@ BasinIndexMode basinkv_parse_index_mode(const std::string& name);
 /// Parse host quant mode string ("int8" or "wht_int4"); throws std::invalid_argument on unknown value.
 BasinHostQuant basinkv_parse_host_quant(const std::string& name);
 
+/// Parse GPU hot-slab quant mode string ("fp16" or "q8_0"); throws std::invalid_argument on unknown value.
+BasinHotQuant basinkv_parse_hot_quant(const std::string& name);
+
+/// Parse --basinkv-pool-mib value ("0"/"off" -> 0, "auto" -> -1, positive MiB integer).
+int64_t basinkv_parse_pool_mib(const std::string& val);
+
+/// Resolve physical cold-block pool capacity P_cap for a paged config (0 when !cfg.is_paged()).
+/// Throws std::invalid_argument if the requested pool size is below the minimum usable floor.
+int32_t basinkv_resolve_pool_blocks(const BasinKvConfig& cfg);
+
 const char* basinkv_index_mode_name(BasinIndexMode mode) noexcept;
 const char* basinkv_host_quant_name(BasinHostQuant mode) noexcept;
+const char* basinkv_hot_quant_name(BasinHotQuant mode) noexcept;
+
+/// CPU helpers for converting small open-tail slices between FP16 and Q8_0 (32-elem symmetric INT8 + FP16 scale).
+void basinkv_dequant_q8_rows_to_f16(const int8_t* codes, const uint16_t* scales, int32_t n_rows,
+                                    int32_t n_head_kv, int32_t head_dim, uint16_t* dst_f16) noexcept;
+void basinkv_quantize_f16_rows_to_q8(const uint16_t* src_f16, int32_t n_rows, int32_t n_head_kv,
+                                     int32_t head_dim, int8_t* dst_codes, uint16_t* dst_scales) noexcept;
 
 /// True when this build includes the GPU implementation (CUDA or HIP; false on Metal).
 bool basinkv_gpu_available() noexcept;
@@ -162,8 +201,30 @@ public:
 
     bool is_initialized() const noexcept;
     bool is_using_uva() const noexcept;
+    bool is_paged() const noexcept;
+    int32_t pool_capacity_blocks() const noexcept;
+    int32_t pool_free_blocks(void* main_stream = nullptr);
     const BasinKvConfig& config() const noexcept;
     BasinKvFootprint footprint() const noexcept;
+
+    /// Proactive decode headroom guard (Contract S2): ensures free blocks for `n_seqs` active sequences
+    /// advancing by `tokens_per_seq` tokens. Evicts LRU CoW prefix snapshots (Tier 1) if needed; throws
+    /// BasinKvPoolExhausted if still insufficient or if an earlier async GPU allocation set d_pool_oom.
+    /// When `allow_sync == false` (active Metal chunked doorbell), never calls stream_synchronize.
+    void ensure_decode_headroom(const int32_t* seqs, int32_t n_seqs, int32_t tokens_per_seq = 1,
+                                void* main_stream = nullptr, bool allow_sync = true);
+
+    /// Check sticky device OOM flag (syncing pool if dirty) and throw BasinKvPoolExhausted if set.
+    void check_pool_oom(void* main_stream = nullptr);
+
+    /// Direct CoW shared-prefix snapshot API (paged mode only): zero host KV copy, zero GPU index rebuild.
+    uint64_t capture_prefix_cow(int32_t src_seq, int32_t prefix_len, void* main_stream = nullptr);
+    bool mount_prefix_cow(uint64_t snapshot_id, int32_t dst_seq, int32_t target_len = -1,
+                          void* main_stream = nullptr);
+    bool has_prefix_cow(uint64_t snapshot_id) const noexcept;
+    size_t prefix_cow_index_bytes(uint64_t snapshot_id) const noexcept;
+    void release_prefix_cow(uint64_t snapshot_id, void* main_stream = nullptr);
+    bool evict_lru_prefix_cow(void* main_stream = nullptr);
 
     /// Reset all sequences & layers (or one sequence, or one (seq, layer)) to seq_len = 0, step = 0.
     /// Single-seq methods without `_seq` forward to seq = 0.
@@ -184,11 +245,23 @@ public:
     /// No-op when `src_seq == dst_seq`.
     void copy_seq(int32_t src_seq, int32_t dst_seq, void* main_stream = nullptr);
 
-    /// FP16 NHD `[W * B, H_kv, D]` GPU hot-slab pointers for `(seq, layer)`.
+    /// FP16 NHD `[W * B, H_kv, D]` GPU hot-slab pointers for `(seq, layer)` (nullptr when `hot_quant() == kQ8_0`).
     uint16_t* hot_k(int32_t layer) const noexcept;
     uint16_t* hot_k_seq(int32_t seq, int32_t layer) const noexcept;
     uint16_t* hot_v(int32_t layer) const noexcept;
     uint16_t* hot_v_seq(int32_t seq, int32_t layer) const noexcept;
+
+    /// Q8_0 GPU hot-slab pointers for `(seq, layer)` matching `Kvq8` (`[W * B, H_kv, D]` INT8 codes +
+    /// `[W * B, H_kv, D / 32]` FP16 scales; nullptr when `hot_quant() == kF16`).
+    BasinHotQuant hot_quant() const noexcept;
+    int8_t*   hot_k_q8(int32_t layer) const noexcept;
+    int8_t*   hot_k_q8_seq(int32_t seq, int32_t layer) const noexcept;
+    int8_t*   hot_v_q8(int32_t layer) const noexcept;
+    int8_t*   hot_v_q8_seq(int32_t seq, int32_t layer) const noexcept;
+    uint16_t* hot_k_scale(int32_t layer) const noexcept;
+    uint16_t* hot_k_scale_seq(int32_t seq, int32_t layer) const noexcept;
+    uint16_t* hot_v_scale(int32_t layer) const noexcept;
+    uint16_t* hot_v_scale_seq(int32_t seq, int32_t layer) const noexcept;
 
     /// Device-side effective position for attend()/fdec_f16() inside CUDA/Metal Graphs:
     /// `*d_eff_pos = (pos < W * B) ? pos : ((W - 1) * B + (pos % B))`.
@@ -319,6 +392,21 @@ public:
                                std::vector<uint16_t>& radii_f16, void* stream = nullptr);
     uint64_t read_admitted_count(int32_t layer, void* stream = nullptr);
     uint64_t read_admitted_count_seq(int32_t seq, int32_t layer, void* stream = nullptr);
+
+    struct PoolAccounting {
+        int32_t capacity      = 0;
+        int32_t free_blocks   = 0;
+        int32_t used_blocks   = 0;
+        int32_t total_refs    = 0;
+        int32_t seq_refs      = 0;
+        int32_t prefix_refs   = 0;
+        int32_t live_prefixes = 0;
+        bool    oom_flag      = false;
+        bool    consistent    = false;
+    };
+    PoolAccounting verify_pool_accounting(void* main_stream = nullptr);
+    void read_block_table_seq(int32_t seq, int32_t layer, std::vector<int32_t>& block_table,
+                              void* main_stream = nullptr);
 
 private:
     struct Impl;

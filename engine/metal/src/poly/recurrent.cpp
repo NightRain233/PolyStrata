@@ -6,12 +6,13 @@ namespace strata::poly {
 namespace {
 void gdn_step_impl(float* qkv,float* alpha,float* beta,const float* dt,const float* a,float* state,const float* z,
                    const float* norm,float* out,int dim,int heads,int keys,int rows,float eps,void* s,
-                   float* snap,size_t stride,unsigned snaps,bool sigmoid_gate) {
+                   void* snap,size_t stride,unsigned snaps,bool sigmoid_gate,int snap_fmt,uint32_t* snap_ovf) {
     if(dim<=0 || dim>256 || dim%32 || keys<=0 || heads%keys) throw std::invalid_argument("Metal GDN shape");
     if(rows<=0) return;
-    struct Args { const void* p[10]; uint64_t stride; int dim,heads,keys,rows; float eps; unsigned snaps; }
-        args{{qkv,alpha,beta,dt,a,state,z,norm,out,snap},stride,dim,heads,keys,rows,eps,snaps};
-    static_assert(sizeof(Args)==112);
+    void* ovf = (snap && snaps && snap_fmt == 1) ? static_cast<void*>(snap_ovf) : nullptr;
+    struct Args { const void* p[11]; uint64_t stride; int dim,heads,keys,rows; float eps; unsigned snaps; int snap_fmt, pad; }
+        args{{qkv,alpha,beta,dt,a,state,z,norm,out,snap,ovf},stride,dim,heads,keys,rows,eps,snaps,snap_fmt,0};
+    static_assert(sizeof(Args)==128);
     static const auto source=metal_detail::read_source(STRATA_POLY_RECURRENT_SOURCE);
     static const std::string dev_name=[] {
         gpu::DeviceProp prop{};
@@ -60,11 +61,12 @@ void gdn_step_impl(float* qkv,float* alpha,float* beta,const float* dt,const flo
         gpu::metal::prof_push_hint({gpu::metal::ProfCat::GdnScan,b,fl});
     }
     {
-        const void* r[6]={qkv,alpha,beta,state,out,snap};
-        const gpu::metal::Access m[6]={gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R,
-                                       gpu::metal::Access::RW,gpu::metal::Access::W,gpu::metal::Access::W};
-        const size_t sz[6]={qkv_b,gate_b,gate_b,state_b,out_b,0};
-        const gpu::metal::Resources scan_res{r,snap?6u:5u,true,nullptr,m,sz};
+        const void* r[7]={qkv,alpha,beta,state,out,snap,ovf};
+        const gpu::metal::Access m[7]={gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R,
+                                       gpu::metal::Access::RW,gpu::metal::Access::W,gpu::metal::Access::W,
+                                       gpu::metal::Access::RW};
+        const size_t sz[7]={qkv_b,gate_b,gate_b,state_b,out_b,0,ovf?4ULL:0ULL};
+        const gpu::metal::Resources scan_res{r,ovf?7u:(snap?6u:5u),true,nullptr,m,sz};
         if(rows>=8 && dim==128) run(scan_128,heads*dim/32,128,scan_res);
         else if(rows>=8 && dim==64) run("poly_gdn_scan_64",heads*dim/32,64,scan_res);
         else run("poly_gdn_state",heads*dim,32,scan_res);
@@ -80,13 +82,13 @@ void gdn_step_impl(float* qkv,float* alpha,float* beta,const float* dt,const flo
 }
 void gdn_step(float* qkv,float* alpha,float* beta,const float* dt,const float* a,float* state,const float* z,
               const float* norm,float* out,int dim,int heads,int keys,int rows,float eps,void* s,
-              float* snap,size_t stride,unsigned snaps) {
-    gdn_step_impl(qkv,alpha,beta,dt,a,state,z,norm,out,dim,heads,keys,rows,eps,s,snap,stride,snaps,false);
+              void* snap,size_t stride,unsigned snaps,int snap_fmt,uint32_t* snap_ovf) {
+    gdn_step_impl(qkv,alpha,beta,dt,a,state,z,norm,out,dim,heads,keys,rows,eps,s,snap,stride,snaps,false,snap_fmt,snap_ovf);
 }
 void gdn_step_sigmoid(float* qkv,float* alpha,float* beta,const float* dt,const float* a,float* state,const float* z,
                       const float* norm,float* out,int dim,int heads,int keys,int rows,float eps,void* s,
-                      float* snap,size_t stride,unsigned snaps) {
-    gdn_step_impl(qkv,alpha,beta,dt,a,state,z,norm,out,dim,heads,keys,rows,eps,s,snap,stride,snaps,true);
+                      void* snap,size_t stride,unsigned snaps,int snap_fmt,uint32_t* snap_ovf) {
+    gdn_step_impl(qkv,alpha,beta,dt,a,state,z,norm,out,dim,heads,keys,rows,eps,s,snap,stride,snaps,true,snap_fmt,snap_ovf);
 }
 void gdn_step_seqs_sigmoid(float* qkv,float* alpha,float* beta,const float* dt,const float* a,const SeqStates& seqs,
                            const float* z,const float* norm,float* out,int dim,int heads,int keys,int rows,
@@ -97,7 +99,8 @@ void gdn_step_seqs_sigmoid(float* qkv,float* alpha,float* beta,const float* dt,c
     for(int k=0;k<seqs.n;++k) {
         const size_t f=size_t(seqs.first[k]);
         gdn_step_impl(qkv+f*row_n,alpha+f*size_t(heads),beta+f*size_t(heads),dt,a,seqs.state[k],z+f*inner,norm,
-                      out+f*inner,dim,heads,keys,seqs.rows[k],eps,s,seqs.snap[k],0,seqs.snap[k]?1u:0u,true);
+                      out+f*inner,dim,heads,keys,seqs.rows[k],eps,s,seqs.snap[k],0,seqs.snap[k]?1u:0u,true,
+                      seqs.snap_fmt,seqs.snap_ovf);
     }
 }
 }

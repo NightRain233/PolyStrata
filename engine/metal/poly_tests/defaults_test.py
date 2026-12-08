@@ -113,12 +113,14 @@ def _pack_tensor_data(name: str, shape: tuple[int, ...], gtype: int, norm: bool 
     raise ValueError(f'unsupported synthetic type {gtype}')
 
 
-def write_tiny_qwen4exp(path: Path, tied_head: bool = False) -> None:
-    """Write a minimal valid 2-layer (1 GDN + 1 Attention) synthetic qwen4exp GGUF."""
+def write_tiny_qwen4exp(path: Path, tied_head: bool = False, with_draft: bool = False) -> None:
+    """Write a minimal valid 2-layer (1 GDN + 1 Attention) synthetic qwen4exp GGUF, optionally with a draft block."""
     arch = 'qwen4exp'
+    n_blocks = 3 if with_draft else 2
+    rec_list = [1, 0, 0] if with_draft else [1, 0]
     kvs = [
         ('general.architecture', 8, arch),
-        (f'{arch}.block_count', 4, 2),
+        (f'{arch}.block_count', 4, n_blocks),
         (f'{arch}.embedding_length', 4, 256),
         (f'{arch}.vocab_size', 4, 256),
         (f'{arch}.attention.layer_norm_rms_epsilon', 6, 1e-5),
@@ -138,8 +140,10 @@ def write_tiny_qwen4exp(path: Path, tied_head: bool = False) -> None:
         (f'{arch}.ssm.inner_size', 4, 256),
         (f'{arch}.ssm.conv_kernel', 4, 4),
         (f'{arch}.rope.freq_base', 6, 10000.0),
-        (f'{arch}.attention.recurrent_layers', 9, (4, [1, 0])),
+        (f'{arch}.attention.recurrent_layers', 9, (4, rec_list)),
     ]
+    if with_draft:
+        kvs.append((f'{arch}.nextn_predict_layers', 4, 1))
 
     # (name, shape, ggml_type, is_norm)
     # Deliberately mixes Q8_0 (8), BF16 (30), F32 (0), and Q4_0 (2) on dense matrices:
@@ -153,7 +157,7 @@ def write_tiny_qwen4exp(path: Path, tied_head: bool = False) -> None:
     if not tied_head:
         specs.append(('output.weight', (256, 256), 8, False))
 
-    for il in (0, 1):
+    for il in range(n_blocks):
         p = f'blk.{il}.'
         specs += [
             (p + 'hc_attn_norm.weight', (1024,), 0, True),
@@ -181,6 +185,15 @@ def write_tiny_qwen4exp(path: Path, tied_head: bool = False) -> None:
                 (p + 'attn_q_norm.weight', (64,), 0, True),
                 (p + 'attn_k_norm.weight', (64,), 0, True),
                 (p + 'attn_output.weight', (256, 256), 8, False),
+            ]
+        if with_draft and il == 2:
+            specs += [
+                (p + 'nextn.eh_proj.weight', (512, 256), 8, False),
+                (p + 'nextn.enorm.weight', (256,), 0, True),
+                (p + 'nextn.hnorm.weight', (1024,), 0, True),
+                (p + 'nextn.hc_head_norm.weight', (1024,), 0, True),
+                (p + 'nextn.hc_head_down.weight', (1024, 256), 8, False),
+                (p + 'nextn.hc_head_up.weight', (256, 1024), 8, False),
             ]
         specs += [
             (p + 'ffn_gate_inp.weight', (256, 4), 0, False),
@@ -291,4 +304,145 @@ with tempfile.TemporaryDirectory() as tmp:
     _, cb_err = run(q4_path, '--cache-bias', '0.05', env=cb_env)
     assert 'cache bias 0.05' in cb_err, cb_err
 
-print('Metal defaults: effective settings, explicit equivalence, opt-outs, qwen4exp dense-requant and cache-bias')
+    # --tail-renorm (WHI-1367): default off is byte-identical to --no-tail-renorm and STRATA_TAIL_RENORM=0
+    tr_no, tr_no_err = run(q4_path, '--no-tail-renorm')
+    tr_env0, tr_env0_err = run(q4_path, env=dict(os.environ, STRATA_TAIL_RENORM='0'))
+    assert q4_def == tr_no == tr_env0
+    assert 'tail-renorm' not in q4_def_err and 'tail-renorm' not in tr_no_err and 'tail-renorm' not in tr_env0_err
+    run(q4_path, error='invalid STRATA_TAIL_RENORM', env=dict(os.environ, STRATA_TAIL_RENORM='maybe'))
+    # Partial VRAM cache: Metal doorbell vs host fallback (STRATA_METAL_BELL=0) with --skip-weight + --tail-renorm
+    part_bell_env = dict(os.environ, STRATA_GPU_EXPERTS='4', STRATA_FREEZE_EXPERTS='1')
+    part_host_env = dict(part_bell_env, STRATA_METAL_BELL='0')
+    sw_bell, sw_bell_err = run(q4_path, '--skip-weight', '0.45', '--tail-renorm', env=part_bell_env)
+    sw_host, sw_host_err = run(q4_path, '--skip-weight', '0.45', '--tail-renorm', env=part_host_env)
+    assert 'tail-renorm on' in sw_bell_err and 'tail-renorm on' in sw_host_err, (sw_bell_err, sw_host_err)
+    m_sw_bell = re.search(r'(\d+) left out', sw_bell_err)
+    m_sw_host = re.search(r'(\d+) left out', sw_host_err)
+    assert m_sw_bell and m_sw_host and int(m_sw_bell.group(1)) > 0, (sw_bell_err, sw_host_err)
+    assert m_sw_bell.group(1) == m_sw_host.group(1) and sw_bell == sw_host, (sw_bell, sw_host)
+    # Also verify STRATA_TAIL_RENORM=1 + --tail-skip + --defer-rank 0 parity between doorbell and host
+    ts_bell, ts_bell_err = run(q4_path, '--tail-skip', '1', '--defer-rank', '0',
+                               env=dict(part_bell_env, STRATA_TAIL_RENORM='1'))
+    ts_host, ts_host_err = run(q4_path, '--tail-skip', '1', '--defer-rank', '0',
+                               env=dict(part_host_env, STRATA_TAIL_RENORM='1'))
+    assert 'tail-renorm on' in ts_bell_err and 'tail-renorm on' in ts_host_err, (ts_bell_err, ts_host_err)
+    m_ts_bell = re.search(r'(\d+) left out', ts_bell_err)
+    m_ts_host = re.search(r'(\d+) left out', ts_host_err)
+    assert m_ts_bell and m_ts_host and int(m_ts_bell.group(1)) > 0, (ts_bell_err, ts_host_err)
+    assert m_ts_bell.group(1) == m_ts_host.group(1) and ts_bell == ts_host, (ts_bell, ts_host)
+
+    # P1-B CLI/env validation: opt-in --batch-mtp [on|off|auto], --snap-dtype, --draft-cache-boost
+    run(q4_path, '--batch-mtp', 'bogus', error='expected off, on, or auto')
+    run(q4_path, '--batch-mtp=bogus', error='expected off, on, or auto')
+    run(q4_path, '--batch-mtp-max-seqs', '0', error='expected integer in 1..16')
+    run(q4_path, '--batch-mtp-max-seqs', '17', error='expected integer in 1..16')
+    run(q4_path, '--batch-mtp-min-hit', '1.5', error='expected finite float in [0, 1]')
+    run(q4_path, '--batch-mtp-min-hit', '-0.1', error='expected finite float in [0, 1]')
+    run(q4_path, '--snap-dtype', 'int8', error='expected f32, fp16, or bf16')
+    run(q4_path, '--draft-cache-boost', '0.5', error='expected finite float in [1, 16]')
+    run(q4_path, '--draft-cache-boost', '20', error='expected finite float in [1, 16]')
+    run(q4_path, env=dict(os.environ, STRATA_BATCH_MTP='bogus'), error='STRATA_BATCH_MTP=bogus')
+    run(q4_path, env=dict(os.environ, STRATA_SNAP_DTYPE='int4'), error='STRATA_SNAP_DTYPE=int4')
+
+    # Default-path equivalence with explicit default values
+    q4_exp_def, _ = run(q4_path, '--batch-mtp', 'off', '--snap-dtype', 'f32', '--draft-cache-boost', '1.0')
+    assert q4_def == q4_exp_def, (q4_def, q4_exp_def)
+
+    # End-to-end synthetic qwen4exp WITH draft block (partial expert cache: 6 of 12 experts in VRAM)
+    q4_mtp_path = Path(tmp) / 'tiny-qwen4exp-mtp.gguf'
+    write_tiny_qwen4exp(q4_mtp_path, tied_head=False, with_draft=True)
+    partial_env = dict(os.environ, STRATA_GPU_EXPERTS='6')
+
+    def run_mtp(*options, env=partial_env):
+        res = subprocess.run([exe, '--model', str(q4_mtp_path), '--tokens', '1,2,3,4,5,6,7,8,9,10,11,12',
+                              '--max-new', '8', '--max-context', '128', '--prompt-batch', '32',
+                              '--threads', '2', '--window', '2', *options],
+                             capture_output=True, text=True, timeout=60, env=env)
+        assert res.returncode == 0, (options, res.returncode, res.stderr)
+        return res.stdout, res.stderr
+
+    # 1) --batch-mtp on + --defer-rank 0 (recorded Metal Doorbell) + --check-batch 2 --check-stagger
+    _, e_on = run_mtp('--batch', '2', '--check-batch', '2', '--check-stagger', '--batch-mtp', 'on', '--defer-rank', '0')
+    assert 'check-batch: --batch-mtp:' in e_on, e_on
+
+    # 2) Bare --batch-mtp (backward compatible == on) + --snap-dtype fp16 + --defer-rank 0
+    _, e_fp16 = run_mtp('--batch', '2', '--check-batch', '2', '--check-stagger', '--batch-mtp', '--defer-rank', '0',
+                        '--snap-dtype', 'fp16')
+    assert 'check-batch: --batch-mtp:' in e_fp16, e_fp16
+
+    # 3) --batch-mtp=auto + --snap-dtype bf16 + --draft-cache-boost 2.0 + --defer-rank 0
+    _, e_auto = run_mtp('--batch', '2', '--check-batch', '2', '--check-stagger', '--batch-mtp=auto',
+                        '--batch-mtp-max-seqs', '2', '--batch-mtp-min-hit', '0.1',
+                        '--defer-rank', '0', '--snap-dtype', 'bf16', '--draft-cache-boost', '2.0')
+    assert 'check-batch: --batch-mtp:' in e_auto, e_auto
+
+    # 4) --batch-mtp auto with high min-hit (trips auto skip cleanly while keeping hn_/KV fresh)
+    _, e_skip = run_mtp('--batch', '2', '--check-batch', '2', '--batch-mtp', 'auto',
+                        '--batch-mtp-min-hit', '0.99', '--defer-rank', '0', '--snap-dtype', 'fp16')
+    assert 'check-batch: --batch-mtp:' in e_skip, e_skip
+
+    # 5) STRATA_METAL_BELL=0 (host moe_defer) parity with --batch-mtp on --defer-rank 0
+    nobell_env = dict(partial_env, STRATA_METAL_BELL='0')
+    _, e_nb = run_mtp('--batch', '2', '--check-batch', '2', '--check-stagger', '--batch-mtp', 'on',
+                      '--defer-rank', '0', env=nobell_env)
+    assert 'check-batch: --batch-mtp:' in e_nb, e_nb
+
+    # 6) --basinkv + --batch-mtp on + --defer-rank 0 (direct chunked Metal Doorbell !whole path)
+    _, e_bkv = run_mtp('--batch', '2', '--check-batch', '2', '--batch-mtp', 'on', '--defer-rank', '0',
+                       '--snap-dtype', 'fp16', '--basinkv', '--basinkv-resident', '256')
+    assert 'check-batch: --batch-mtp:' in e_bkv, e_bkv
+
+    # 7) Solo window=4 with STRATA_METAL_BELL=0 (exercises window() halves) + --snap-dtype fp16 / bf16
+    solo_base = [exe, '--model', str(q4_mtp_path), '--tokens', '1,2,3,4,5,6,7,8',
+                 '--max-new', '12', '--max-context', '128', '--prompt-batch', '32',
+                 '--threads', '2', '--window', '4']
+    for sdt in ('f32', 'fp16', 'bf16'):
+        res_w = subprocess.run(solo_base + ['--snap-dtype', sdt], capture_output=True, text=True,
+                               timeout=60, env=nobell_env)
+        assert res_w.returncode == 0, (sdt, res_w.returncode, res_w.stderr)
+
+    # P2-B: --cache-bias-from-rank & --consensus-bias validation, default byte-identity, and opt-in execution
+    run('tiny-lfm.gguf', '--cache-bias-from-rank', '1', error='qwen35moe and qwen4exp')
+    run('tiny-lfm.gguf', '--consensus-bias', '0.5', '--cache-bias-from-rank', '1', error='qwen35moe and qwen4exp')
+    run(q4_path, '--consensus-bias', '0.5', error='requires --cache-bias-from-rank K >= 1')
+    run(q4_path, '--cache-bias-from-rank', '-1', error='cannot be negative')
+    run(q4_path, '--cache-bias-from-rank', '2', error='must be < expert_used_count')
+    run(q4_path, '--cache-bias', '0.5', '--cache-bias-from-rank', '1', '--consensus-bias', '17.0', error='0 (off) up to 16')
+    q4_cb_def, _ = run(q4_path, '--cache-bias', '0.05', env=cb_env)
+    q4_cb_k0, _ = run(q4_path, '--cache-bias', '0.05', '--cache-bias-from-rank', '0', '--consensus-bias', '0', env=cb_env)
+    assert q4_cb_def == q4_cb_k0
+    _, rg_err = run(q4_path, '--cache-bias', '0.5', '--cache-bias-from-rank', '1', env=cb_env)
+    assert 'cache bias 0.50 from rank 1' in rg_err, rg_err
+    _, cons_err = run(q4_path, '--cache-bias', '0.5', '--cache-bias-from-rank', '1', '--consensus-bias', '0.5', env=cb_env)
+    assert 'batch-consensus routing 0.50 (from rank 1)' in cons_err, cons_err
+
+    # Phase F combined P0 + P1-A + P1-B + P2-A + P2-B + P2-C stack on tiny-qwen4exp-mtp.gguf
+    # (note: tiny-qwen4exp has expert_used_count=2, so valid rank gate K=1 < 2; exercises direct chunked Metal
+    #  Doorbell + Contract S1/S2/S3 + paged CoW BasinKV + Q8_0 hot slab + FP16 snap + tail-renorm + NEON multirow).
+    combo_env = dict(partial_env, STRATA_NEON_DOT_ROWS='1', STRATA_EXPERIMENT_DOWN_MULTIROW='1')
+    combo_flags = [
+        '--batch', '2', '--check-batch', '2', '--check-stagger',
+        '--basinkv', '--basinkv-resident', '256', '--basinkv-index', 'sphere', '--basinkv-kv-quant', 'wht_int4',
+        '--basinkv-paged', '--basinkv-hot-quant', 'q8_0',
+        '--batch-mtp', 'auto', '--batch-mtp-max-seqs', '2', '--snap-dtype', 'fp16',
+        '--defer-rank', '0', '--skip-weight', '0.3', '--tail-renorm',
+        '--cache-bias', '1.0', '--cache-bias-from-rank', '1', '--consensus-bias', '0.8',
+    ]
+    # Active-guess path (min-hit=0.1 -> Contract S2 direct bell + ensure_decode_headroom, Contract S3 tail-renorm)
+    _, e_combo_on = run_mtp(*combo_flags, '--batch-mtp-min-hit', '0.1', env=combo_env)
+    assert 'check-batch: --batch-mtp:' in e_combo_on and 'hot=q8_0, pool=paged' in e_combo_on, e_combo_on
+    # Bypassed-guess path (min-hit=0.99 -> Contract S1 consensus routing active when guesses are -1)
+    _, e_combo_skip = run_mtp(*combo_flags, '--batch-mtp-min-hit', '0.99', env=combo_env)
+    assert 'check-batch: --batch-mtp:' in e_combo_skip and 'batch-consensus routing 0.80' in e_combo_skip, e_combo_skip
+    # Long-context (>256 resident) combined stack crossing block boundaries with paged CoW + Q8_0 hot + batch-mtp
+    long_toks = ','.join(str((i * 17 + 3) % 200 + 1) for i in range(300))
+    res_long = subprocess.run(
+        [exe, '--model', str(q4_mtp_path), '--tokens', long_toks, '--max-new', '12', '--max-context', '512',
+         '--prompt-batch', '64', '--threads', '2', '--window', '2',
+         *combo_flags, '--batch-mtp-min-hit', '0.1'],
+        capture_output=True, text=True, timeout=90, env=combo_env,
+    )
+    assert res_long.returncode == 0, (res_long.returncode, res_long.stderr)
+    assert 'check-batch: --batch-mtp:' in res_long.stderr and 'hot=q8_0, pool=paged' in res_long.stderr, res_long.stderr
+
+print('Metal defaults: effective settings, explicit equivalence, opt-outs, qwen4exp dense-requant, cache-bias, tail-renorm, batch-mtp, consensus routing and Phase F combo')

@@ -188,8 +188,24 @@ kernel void poly_elementwise(constant BasicArgs& a [[buffer(0)]], uint i [[threa
     else if (a.kind == 9) {
         int pair = i < uint(a.n) ? 0 : 2; ulong j = i < uint(a.n) ? i : i-a.n;
         reinterpret_cast<device uint*>(a.p[pair+1])[j]=reinterpret_cast<device uint*>(a.p[pair])[j];
+    } else if (a.kind == 10) {
+        a.p[1][i] = float(reinterpret_cast<device const half*>(a.p[0])[i]);
     }
 
+}
+
+inline ushort basic_snap_pack_bf16(float v) {
+    uint u = as_type<uint>(v);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return ushort(0x7FC0u);
+    u += 0x7FFFu + ((u >> 16u) & 1u);
+    return ushort(u >> 16u);
+}
+inline ushort basic_snap_pack_f16(float v, thread bool& ovf) {
+    if (!(v >= -65504.0f && v <= 65504.0f)) {
+        ovf = true;
+        v = isnan(v) ? 0.0f : (v > 0.0f ? 65504.0f : -65504.0f);
+    }
+    return as_type<ushort>(half(v));
 }
 
 struct ConvArgs {
@@ -197,10 +213,12 @@ struct ConvArgs {
     device float* state;
     device const float* w;
     device float* out;
-    device float* snap;
+    device void* snap;
+    device void* snap_ovf;
     ulong stride;
     int channels, rows, kind;
     uint snaps;
+    int snap_fmt, pad;
 };
 // A channel's input at row r: B * x (kind 0) or x (kind 1); before the call's first row, the state's (it holds the
 // `past` values before row 0, oldest first)
@@ -229,9 +247,35 @@ kernel void poly_conv(constant ConvArgs& a [[buffer(0)]], uint2 tg [[threadgroup
     }
     a.out[ulong(row)*a.channels+c]=y;
     if (a.snap && row < 32 && ((a.snaps >> row) & 1u)) {   // the state after this row
-        device float* dst = a.snap + ulong(popcount(a.snaps & ((1u << row)-1u))) * a.stride + ulong(c)*past;
-        if (a.kind) { dst[0]=s1; dst[1]=s2; dst[2]=v; }
-        else { dst[0]=s1; dst[1]=v; }
+        const ulong off = ulong(popcount(a.snaps & ((1u << row)-1u))) * a.stride + ulong(c)*past;
+        if (a.snap_fmt == 0) {
+            device float* dst = static_cast<device float*>(a.snap) + off;
+            if (a.kind) { dst[0]=s1; dst[1]=s2; dst[2]=v; }
+            else { dst[0]=s1; dst[1]=v; }
+        } else if (a.snap_fmt == 1) {
+            device ushort* dst = static_cast<device ushort*>(a.snap) + off;
+            bool ovf = false;
+            if (a.kind) {
+                dst[0] = basic_snap_pack_f16(s1, ovf);
+                dst[1] = basic_snap_pack_f16(s2, ovf);
+                dst[2] = basic_snap_pack_f16(v, ovf);
+            } else {
+                dst[0] = basic_snap_pack_f16(s1, ovf);
+                dst[1] = basic_snap_pack_f16(v, ovf);
+            }
+            if (ovf && a.snap_ovf)
+                atomic_fetch_or_explicit(static_cast<device atomic_uint*>(a.snap_ovf), 1u, memory_order_relaxed);
+        } else {
+            device ushort* dst = static_cast<device ushort*>(a.snap) + off;
+            if (a.kind) {
+                dst[0] = basic_snap_pack_bf16(s1);
+                dst[1] = basic_snap_pack_bf16(s2);
+                dst[2] = basic_snap_pack_bf16(v);
+            } else {
+                dst[0] = basic_snap_pack_bf16(s1);
+                dst[1] = basic_snap_pack_bf16(v);
+            }
+        }
     }
 }
 // The state after the call's last row: the last `past` inputs, the old state's where the call has fewer rows (read
@@ -251,6 +295,7 @@ struct RouteArgs {
     int experts, used, rows, gate;
     float in_scale, w_scale;
     int norm;
+    int bias_from_rank;
 };
 kernel void poly_route(constant RouteArgs& a [[buffer(0)]], uint row [[threadgroup_position_in_grid]],
                        uint lane [[thread_index_in_simdgroup]]) {
@@ -291,17 +336,59 @@ kernel void poly_route(constant RouteArgs& a [[buffer(0)]], uint row [[threadgro
         pick[k]=e<a.experts ? p[k]+(a.bias?a.bias[e]:0): -INFINITY;
     }
     float sum=0, mine=0; int my_id=0;
-    for(int j=0;j<a.used;++j) {
-        float best=-INFINITY; int at=a.experts;
-        for(int k=0;k<per;++k) if(pick[k]>best) {best=pick[k];at=lane+32*k;}
-        for(int o=16;o;o>>=1) {
-            float b=simd_shuffle_xor(best,o); int id=simd_shuffle_xor(at,o);
-            if(b>best || (b==best && id<at)) {best=b;at=id;}
+    const int k0 = (a.gate == 4 && a.bias_from_rank > 0) ? min(a.bias_from_rank, a.used) : 0;
+    if (k0 > 0) {
+        float raw_pick[16];
+        for (int k = 0; k < per; ++k) raw_pick[k] = p[k];
+        for (int j = 0; j < a.used; ++j) {
+            float best = -INFINITY; int at = a.experts;
+            if (j < k0) {
+                for (int k = 0; k < per; ++k) if (raw_pick[k] > best) { best = raw_pick[k]; at = int(lane) + 32 * k; }
+            } else {
+                for (int k = 0; k < per; ++k) if (pick[k] > best) { best = pick[k]; at = int(lane) + 32 * k; }
+            }
+            for (int o = 16; o; o >>= 1) {
+                float b = simd_shuffle_xor(best, o); int id = simd_shuffle_xor(at, o);
+                if (b > best || (b == best && id < at)) { best = b; at = id; }
+            }
+            float pw = 0;
+            for (int k = 0; k < per; ++k) if (int(lane) + 32 * k == at) { pw = p[k]; raw_pick[k] = -INFINITY; pick[k] = -INFINITY; }
+            pw = simd_shuffle(pw, at % 32); sum += pw;
+            if (int(lane) == j) { mine = pw; my_id = at; }
         }
-        float pw=0;
-        for(int k=0;k<per;++k) if(int(lane)+32*k==at) {pw=p[k];pick[k]=-INFINITY;}
-        pw=simd_shuffle(pw,at%32); sum+=pw;
-        if(int(lane)==j) {mine=pw;my_id=at;}
+        // Re-sort tail [k0, used) descending by unbiased raw scaled logit (ties: lower expert id).
+        if (k0 < a.used) {
+            float rem_v = (int(lane) >= k0 && int(lane) < a.used) ? mine : -INFINITY;
+            int rem_id = (int(lane) >= k0 && int(lane) < a.used) ? my_id : a.experts;
+            float out_v = mine;
+            int out_id = my_id;
+            for (int s = k0; s < a.used; ++s) {
+                float best = rem_v;
+                int at = rem_id;
+                for (int o = 16; o; o >>= 1) {
+                    float b = simd_shuffle_xor(best, o);
+                    int id = simd_shuffle_xor(at, o);
+                    if (b > best || (b == best && id < at)) { best = b; at = id; }
+                }
+                if (int(lane) == s) { out_v = best; out_id = at; }
+                if (rem_id == at) { rem_v = -INFINITY; rem_id = a.experts; }
+            }
+            mine = out_v;
+            my_id = out_id;
+        }
+    } else {
+        for(int j=0;j<a.used;++j) {
+            float best=-INFINITY; int at=a.experts;
+            for(int k=0;k<per;++k) if(pick[k]>best) {best=pick[k];at=lane+32*k;}
+            for(int o=16;o;o>>=1) {
+                float b=simd_shuffle_xor(best,o); int id=simd_shuffle_xor(at,o);
+                if(b>best || (b==best && id<at)) {best=b;at=id;}
+            }
+            float pw=0;
+            for(int k=0;k<per;++k) if(int(lane)+32*k==at) {pw=p[k];pick[k]=-INFINITY;}
+            pw=simd_shuffle(pw,at%32); sum+=pw;
+            if(int(lane)==j) {mine=pw;my_id=at;}
+        }
     }
     if(a.gate==4) {
         float mx_c = int(lane) < a.used ? mine : -INFINITY;
@@ -317,6 +404,131 @@ kernel void poly_route(constant RouteArgs& a [[buffer(0)]], uint row [[threadgro
     if(a.w_scale!=0) mine*=a.w_scale;
     a.ids[ulong(row)*a.used+lane]=my_id;
     a.weights[ulong(row)*a.used+lane]=mine;
+}
+
+struct RouteConsensusArgs {
+    device const float* logits;
+    device const ulong* slots;
+    device int* ids;
+    device float* weights;
+    int experts, used, rows, bias_from_rank;
+    float in_scale, vram_bias, consensus_bias, w_scale;
+    int norm;
+    int pad;
+};
+kernel void poly_route_consensus(constant RouteConsensusArgs& a [[buffer(0)]],
+                                 uint tid [[thread_index_in_threadgroup]],
+                                 uint sg [[simdgroup_index_in_threadgroup]],
+                                 uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup atomic_uint s_forced[16];
+    if (tid < 16u) atomic_store_explicit(&s_forced[tid], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int row = int(sg);
+    const int k0 = clamp(a.bias_from_rank, 0, a.used);
+    const int per = a.experts <= 64 ? 2 : a.experts <= 128 ? 4 : a.experts <= 256 ? 8 : 16;
+    float p[16], raw_p[16];
+    uint picked_bits = 0u;
+    for (int k = 0; k < per; ++k) {
+        int e = int(lane) + 32 * k;
+        float v = (row < a.rows && e < a.experts) ? a.logits[ulong(row) * a.experts + e] * a.in_scale : -INFINITY;
+        p[k] = v;
+        raw_p[k] = v;
+    }
+
+    // Pass 1: unbiased Top-k0 per row; union all cold misses (slots[e] == 0) into s_forced.
+    float mine = 0.0f;
+    int my_id = 0;
+    for (int j = 0; j < k0; ++j) {
+        float best = -INFINITY;
+        int at = a.experts;
+        for (int k = 0; k < per; ++k) if (p[k] > best) { best = p[k]; at = int(lane) + 32 * k; }
+        for (int o = 16; o; o >>= 1) {
+            float b = simd_shuffle_xor(best, o);
+            int id = simd_shuffle_xor(at, o);
+            if (b > best || (b == best && id < at)) { best = b; at = id; }
+        }
+        float pw = 0.0f;
+        for (int k = 0; k < per; ++k) {
+            if (int(lane) + 32 * k == at) {
+                pw = raw_p[k];
+                p[k] = -INFINITY;
+                picked_bits |= (1u << k);
+            }
+        }
+        pw = simd_shuffle(pw, at & 31);
+        if (int(lane) == j) { mine = pw; my_id = at; }
+        if (lane == 0u && row < a.rows && at < a.experts) {
+            bool in_vram = a.slots != nullptr && a.slots[at] != 0ul;
+            if (!in_vram) atomic_fetch_or_explicit(&s_forced[at >> 5], 1u << (at & 31), memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Pass 2: select remaining tail slots [k0, used) using VRAM (+vram_bias) U C_forced (+consensus_bias).
+    float pick[16];
+    for (int k = 0; k < per; ++k) {
+        int e = int(lane) + 32 * k;
+        if (row < a.rows && e < a.experts && !(picked_bits & (1u << k))) {
+            bool in_vram = a.slots != nullptr && a.slots[e] != 0ul;
+            float bonus = 0.0f;
+            if (in_vram) {
+                bonus = a.vram_bias;
+            } else {
+                uint mask = atomic_load_explicit(&s_forced[e >> 5], memory_order_relaxed);
+                if ((mask >> (e & 31)) & 1u) bonus = a.consensus_bias;
+            }
+            pick[k] = raw_p[k] + bonus;
+        } else {
+            pick[k] = -INFINITY;
+        }
+    }
+    for (int j = k0; j < a.used; ++j) {
+        float best = -INFINITY;
+        int at = a.experts;
+        for (int k = 0; k < per; ++k) if (pick[k] > best) { best = pick[k]; at = int(lane) + 32 * k; }
+        for (int o = 16; o; o >>= 1) {
+            float b = simd_shuffle_xor(best, o);
+            int id = simd_shuffle_xor(at, o);
+            if (b > best || (b == best && id < at)) { best = b; at = id; }
+        }
+        float pw = 0.0f;
+        for (int k = 0; k < per; ++k) if (int(lane) + 32 * k == at) { pw = raw_p[k]; pick[k] = -INFINITY; }
+        pw = simd_shuffle(pw, at & 31);
+        if (int(lane) == j) { mine = pw; my_id = at; }
+    }
+
+    // Re-sort tail [k0, used) descending by unbiased raw scaled logit (ties: lower expert id).
+    if (k0 < a.used) {
+        float rem_v = (int(lane) >= k0 && int(lane) < a.used) ? mine : -INFINITY;
+        int rem_id = (int(lane) >= k0 && int(lane) < a.used) ? my_id : a.experts;
+        float out_v = mine;
+        int out_id = my_id;
+        for (int s = k0; s < a.used; ++s) {
+            float best = rem_v;
+            int at = rem_id;
+            for (int o = 16; o; o >>= 1) {
+                float b = simd_shuffle_xor(best, o);
+                int id = simd_shuffle_xor(at, o);
+                if (b > best || (b == best && id < at)) { best = b; at = id; }
+            }
+            if (int(lane) == s) { out_v = best; out_id = at; }
+            if (rem_id == at) { rem_v = -INFINITY; rem_id = a.experts; }
+        }
+        mine = out_v;
+        my_id = out_id;
+    }
+
+    if (row >= a.rows) return;
+    float mx_c = int(lane) < a.used ? mine : -INFINITY;
+    mx_c = simd_max(mx_c);
+    float wc = int(lane) < a.used ? exp(mine - mx_c) : 0.0f;
+    float sum_c = simd_sum(wc);
+    if (int(lane) >= a.used) return;
+    if (a.norm) wc /= max(sum_c, 6.103515625e-5f);
+    if (a.w_scale != 0.0f) wc *= a.w_scale;
+    a.ids[ulong(row) * a.used + lane] = my_id;
+    a.weights[ulong(row) * a.used + lane] = wc;
 }
 
 struct ScaledArgs { device const float* x[32]; device float* acc[32]; float w[32]; int count,n; };

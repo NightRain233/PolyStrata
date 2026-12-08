@@ -14,7 +14,7 @@ constexpr int kQsaChunk = 64;
 constexpr int kIdxRawRing = 32;
 
 struct Q4Args {
-    const void* p[14]{};
+    const void* p[15]{};
     int64_t pos = 0;
     int64_t turn0 = 0;
     uint64_t stride = 0;
@@ -25,7 +25,7 @@ struct Q4Args {
     float f[4]{};
     int pad = 0;
 };
-static_assert(sizeof(Q4Args) == 224);
+static_assert(sizeof(Q4Args) == 232);
 
 struct Q4GdnSeqsArgs {
     const void* p[10]{};
@@ -41,7 +41,7 @@ struct Q4GdnSeqsArgs {
     int n_seqs = 0;
     int conv_dim = 0;
     float eps = 0.0f;
-    uint32_t pad = 0;
+    int snap_fmt = 0;
 };
 static_assert(sizeof(Q4GdnSeqsArgs) == 504);
 
@@ -279,10 +279,11 @@ void q4_ple_gate_norm(const float* ple_k, const float* ple_v, const float* hidde
 
 void q4_ple_conv_res(const float* conv_in, const float* gated, const float* w_conv,
                      float* hist, float* hidden, int channels, int conv_k, int dil, int rows,
-                     void* stream, float* snap, size_t stride, unsigned snaps) {
+                     void* stream, void* snap, size_t stride, unsigned snaps, int snap_fmt, uint32_t* snap_ovf) {
     if (rows <= 0) return;
     const int hlen = (conv_k - 1) * dil;
     if (hlen <= 0 || hlen > 16) throw std::invalid_argument("q4_ple_conv_res: hist_len must be 1..16");
+    void* ovf = (snap && snaps && snap_fmt == 1) ? static_cast<void*>(snap_ovf) : nullptr;
     Q4Args a;
     a.p[0] = conv_in;
     a.p[1] = gated;
@@ -290,11 +291,13 @@ void q4_ple_conv_res(const float* conv_in, const float* gated, const float* w_co
     a.p[3] = hist;
     a.p[4] = hidden;
     a.p[5] = snap;
+    a.p[14] = ovf;
     a.stride = stride;
     a.n[0] = channels;
     a.n[1] = conv_k;
     a.n[2] = dil;
     a.n[3] = rows;
+    a.n[5] = snap_fmt;
     a.snaps = snaps;
 
     const size_t ch_rows = 4ULL * size_t(rows) * size_t(channels);
@@ -314,11 +317,13 @@ void q4_ple_conv_res(const float* conv_in, const float* gated, const float* w_co
         run("q4_ple_hist_update_kernel", ah, stream, {grid_div(size_t(channels), 256), 1, 1}, 256,
             {r2, 2, true, nullptr, m2, s2});
     } else {
-        const gpu::metal::Access m[6] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
-                                         gpu::metal::Access::RW, gpu::metal::Access::RW, gpu::metal::Access::W};
-        const size_t sz[6] = {ch_rows, ch_rows, w_b, hist_b, ch_rows, 0ULL};
+        const void* r[7] = {conv_in, gated, w_conv, hist, hidden, snap, ovf};
+        const gpu::metal::Access m[7] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+                                         gpu::metal::Access::RW, gpu::metal::Access::RW, gpu::metal::Access::W,
+                                         gpu::metal::Access::RW};
+        const size_t sz[7] = {ch_rows, ch_rows, w_b, hist_b, ch_rows, 0ULL, ovf ? 4ULL : 0ULL};
         run("q4_ple_conv_res_kernel", a, stream, {grid_div(size_t(channels), 256), 1, 1}, 256,
-            {a.p, snap ? 6u : 5u, true, nullptr, m, sz});
+            {r, ovf ? 7u : (snap ? 6u : 5u), true, nullptr, m, sz});
     }
 }
 
@@ -331,7 +336,8 @@ void q4_ple_conv_res_seqs(const float* conv_in, const float* gated, const float*
     for (int k = 0; k < seqs.n; ++k) {
         const size_t off = size_t(seqs.first[k]) * size_t(channels);
         q4_ple_conv_res(conv_in + off, gated + off, w_conv, seqs.state[k], hidden + off,
-                        channels, conv_k, dil, seqs.rows[k], stream, seqs.snap[k], 0, seqs.snap[k] ? 1u : 0u);
+                        channels, conv_k, dil, seqs.rows[k], stream, seqs.snap[k], 0, seqs.snap[k] ? 1u : 0u,
+                        seqs.snap_fmt, seqs.snap_ovf);
     }
 }
 
@@ -614,8 +620,8 @@ void q4_gdn_decode_fused(const float* qkv_gate, const float* beta_alpha, const f
                          float* past, float* qkv_tmp, float* alpha_tmp, float* beta_tmp,
                          const float* dt, const float* a_vec, float* state, const float* o_norm,
                          float* out, void* out_xq, int s_dim, int v_heads, int k_heads, int rows,
-                         float eps, void* stream, float* snap_past, float* snap_state,
-                         size_t stride, unsigned snaps) {
+                         float eps, void* stream, void* snap_past, void* snap_state,
+                         size_t stride, unsigned snaps, int snap_fmt, uint32_t* snap_ovf) {
     if (rows <= 0) return;
     if (s_dim != 128)
         throw std::invalid_argument("q4_gdn_decode_fused: requires s_dim == 128");
@@ -634,6 +640,8 @@ void q4_gdn_decode_fused(const float* qkv_gate, const float* beta_alpha, const f
     const size_t norm_b = 4ULL * size_t(s_dim);
     const size_t out_b = 4ULL * size_t(rows) * size_t(d_inner);
     const size_t xq_b = out_xq ? q8_bytes(d_inner, rows) : 0ULL;
+    void* ovf1 = (snap_past && snaps && snap_fmt == 1) ? static_cast<void*>(snap_ovf) : nullptr;
+    void* ovf2 = (snap_state && snaps && snap_fmt == 1) ? static_cast<void*>(snap_ovf) : nullptr;
 
     Q4Args a;
     a.p[0] = qkv_gate;
@@ -650,12 +658,14 @@ void q4_gdn_decode_fused(const float* qkv_gate, const float* beta_alpha, const f
     a.p[11] = out;
     a.p[12] = out_xq;
     a.p[13] = snap_past;
+    a.p[14] = ovf1;
     a.stride = stride;
     a.n[0] = s_dim;
     a.n[1] = v_heads;
     a.n[2] = k_heads;
     a.n[3] = rows;
     a.n[4] = conv_dim;
+    a.n[5] = snap_fmt;
     a.snaps = snap_past ? snaps : 0u;
     a.f[0] = eps;
 
@@ -665,30 +675,34 @@ void q4_gdn_decode_fused(const float* qkv_gate, const float* beta_alpha, const f
                                     10ULL * uint64_t(rows) * uint64_t(conv_dim)});
     }
     {
-        const void* r1[10] = {qkv_gate, beta_alpha, conv_w, past, qkv_tmp, alpha_tmp, beta_tmp, dt, a_vec, snap_past};
-        const gpu::metal::Access m1[10] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+        const void* r1[11] = {qkv_gate, beta_alpha, conv_w, past, qkv_tmp, alpha_tmp, beta_tmp, dt, a_vec, snap_past,
+                              ovf1};
+        const gpu::metal::Access m1[11] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
                                            gpu::metal::Access::RW, gpu::metal::Access::W, gpu::metal::Access::W,
                                            gpu::metal::Access::W, gpu::metal::Access::R, gpu::metal::Access::R,
-                                           gpu::metal::Access::W};
-        const size_t s1[10] = {qg_b, ba_b, cw_b, past_b, qkv_b, gate_b, gate_b, head_b, head_b, 0ULL};
+                                           gpu::metal::Access::W, gpu::metal::Access::RW};
+        const size_t s1[11] = {qg_b, ba_b, cw_b, past_b, qkv_b, gate_b, gate_b, head_b, head_b, 0ULL,
+                               ovf1 ? 4ULL : 0ULL};
         run("q4_gdn_conv_l2_gates_kernel", a, stream, {uint32_t(conv_heads + 1), 1, 1}, uint32_t(s_dim),
-            {r1, snap_past ? 10u : 9u, true, nullptr, m1, s1});
+            {r1, ovf1 ? 11u : (snap_past ? 10u : 9u), true, nullptr, m1, s1});
     }
 
     // 2) Register-resident state update (4 columns = 128 threads per TG)
     a.p[13] = snap_state;
+    a.p[14] = ovf2;
     a.snaps = snap_state ? snaps : 0u;
     if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
         gpu::metal::prof_push_hint({gpu::metal::ProfCat::GdnScan, state_b * 2ULL + qkv_b + out_b,
                                     6ULL * uint64_t(rows) * uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim)});
     }
     {
-        const void* r2[6] = {qkv_tmp, alpha_tmp, beta_tmp, state, out, snap_state};
-        const gpu::metal::Access m2[6] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
-                                          gpu::metal::Access::RW, gpu::metal::Access::W, gpu::metal::Access::W};
-        const size_t s2[6] = {qkv_b, gate_b, gate_b, state_b, out_b, 0ULL};
+        const void* r2[7] = {qkv_tmp, alpha_tmp, beta_tmp, state, out, snap_state, ovf2};
+        const gpu::metal::Access m2[7] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+                                          gpu::metal::Access::RW, gpu::metal::Access::W, gpu::metal::Access::W,
+                                          gpu::metal::Access::RW};
+        const size_t s2[7] = {qkv_b, gate_b, gate_b, state_b, out_b, 0ULL, ovf2 ? 4ULL : 0ULL};
         run("q4_gdn_state_reg_128_kernel", a, stream, {uint32_t(v_heads * (s_dim / 4)), 1, 1}, 128,
-            {r2, snap_state ? 6u : 5u, true, nullptr, m2, s2});
+            {r2, ovf2 ? 7u : (snap_state ? 6u : 5u), true, nullptr, m2, s2});
     }
 
     // 3) Per-head RMSNorm + strided sigmoid(z) gate + optional Q8_1 quantization
@@ -754,7 +768,10 @@ void q4_gdn_decode_fused_seqs(const float* qkv_gate, const float* beta_alpha, co
     a.p[6] = dt;
     a.p[7] = a_vec;
     a.p[8] = out;
-    a.p[9] = nullptr;
+    bool conv_has_snap = false;
+    for (int si = 0; si < n_seqs; ++si) conv_has_snap = conv_has_snap || (conv.snap[si] != nullptr);
+    void* conv_ovf = (conv_has_snap && conv.snap_fmt == 1) ? static_cast<void*>(conv.snap_ovf) : nullptr;
+    a.p[9] = conv_ovf;
     a.stride = stride;
     a.s_dim = s_dim;
     a.v_heads = v_heads;
@@ -763,6 +780,7 @@ void q4_gdn_decode_fused_seqs(const float* qkv_gate, const float* beta_alpha, co
     a.n_seqs = n_seqs;
     a.conv_dim = conv_dim;
     a.eps = eps;
+    a.snap_fmt = conv.snap_fmt;
 
     // 1) Conv4+SiLU + Q/K L2 norm per sequence + alpha/beta gates
     for (int si = 0; si < n_seqs; ++si) {
@@ -777,9 +795,9 @@ void q4_gdn_decode_fused_seqs(const float* qkv_gate, const float* beta_alpha, co
                                     10ULL * uint64_t(total_rows) * uint64_t(conv_dim)});
     }
     {
-        const void* r1[40]{};
-        gpu::metal::Access m1[40]{};
-        size_t s1[40]{};
+        const void* r1[42]{};
+        gpu::metal::Access m1[42]{};
+        size_t s1[42]{};
         size_t cnt = 0;
         const auto add = [&](const void* ptr, gpu::metal::Access acc, size_t sz) {
             r1[cnt] = ptr;
@@ -796,27 +814,34 @@ void q4_gdn_decode_fused_seqs(const float* qkv_gate, const float* beta_alpha, co
         add(dt, gpu::metal::Access::R, head_b);
         add(a_vec, gpu::metal::Access::R, head_b);
         for (int si = 0; si < n_seqs; ++si) add(conv.state[si], gpu::metal::Access::RW, past_b);
+        const size_t snap_past_b = (conv.snap_fmt == 0 ? 4ULL : 2ULL) * size_t(conv_dim) * 3ULL;
         for (int si = 0; si < n_seqs; ++si)
-            if (conv.snap[si]) add(conv.snap[si], gpu::metal::Access::W, past_b);
+            if (conv.snap[si]) add(conv.snap[si], gpu::metal::Access::W, snap_past_b);
+        if (conv_ovf) add(conv_ovf, gpu::metal::Access::RW, 4ULL);
         run("q4_gdn_conv_l2_gates_seqs_kernel", a, stream,
             {uint32_t(conv_heads + 1), uint32_t(n_seqs), 1}, uint32_t(s_dim),
             {r1, cnt, true, nullptr, m1, s1});
     }
 
     // 2) Register-resident state update per sequence (4 columns = 128 threads per TG)
+    bool delta_has_snap = false;
     for (int si = 0; si < n_seqs; ++si) {
         a.state[si] = delta.state[si];
         a.snap[si] = delta.snap[si];
+        delta_has_snap = delta_has_snap || (delta.snap[si] != nullptr);
     }
+    void* delta_ovf = (delta_has_snap && delta.snap_fmt == 1) ? static_cast<void*>(delta.snap_ovf) : nullptr;
+    a.p[9] = delta_ovf;
+    a.snap_fmt = delta.snap_fmt;
     if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
         gpu::metal::prof_push_hint({gpu::metal::ProfCat::GdnScan,
                                     state_b * 2ULL * uint64_t(n_seqs) + qkv_b + out_b,
                                     6ULL * uint64_t(total_rows) * uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim)});
     }
     {
-        const void* r2[36]{};
-        gpu::metal::Access m2[36]{};
-        size_t s2[36]{};
+        const void* r2[38]{};
+        gpu::metal::Access m2[38]{};
+        size_t s2[38]{};
         size_t cnt = 0;
         const auto add = [&](const void* ptr, gpu::metal::Access acc, size_t sz) {
             r2[cnt] = ptr;
@@ -829,8 +854,10 @@ void q4_gdn_decode_fused_seqs(const float* qkv_gate, const float* beta_alpha, co
         add(beta_tmp, gpu::metal::Access::R, gate_b);
         add(out, gpu::metal::Access::W, out_b);
         for (int si = 0; si < n_seqs; ++si) add(delta.state[si], gpu::metal::Access::RW, state_b);
+        const size_t snap_state_b = (delta.snap_fmt == 0 ? 4ULL : 2ULL) * size_t(v_heads) * size_t(s_dim) * size_t(s_dim);
         for (int si = 0; si < n_seqs; ++si)
-            if (delta.snap[si]) add(delta.snap[si], gpu::metal::Access::W, state_b);
+            if (delta.snap[si]) add(delta.snap[si], gpu::metal::Access::W, snap_state_b);
+        if (delta_ovf) add(delta_ovf, gpu::metal::Access::RW, 4ULL);
         run("q4_gdn_state_reg_128_seqs_kernel", a, stream,
             {uint32_t(v_heads * (s_dim / 4)), uint32_t(n_seqs), 1}, 128,
             {r2, cnt, true, nullptr, m2, s2});

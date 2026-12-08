@@ -1078,6 +1078,71 @@ def configure_batch_telemetry_env(env: dict, cfg: dict, override: bool | None) -
         env.pop("STRATA_BATCH_TELEMETRY", None)
 
 
+def parse_max_active_decode(raw):
+    """Opt-in cap on simultaneously active decode slots decoupled from resident --batch slots.
+    None / 0 / 'off' / 'none': disabled (default, uncapped = all batch slots).
+    'auto': cap to 2 when batch > 2 and not all_cached (partial VRAM cache).
+    1..1024: explicit deterministic cap = min(N, batch)."""
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise ValueError(f"max_active_decode must be 'auto', 0 (off), or 1..1024, not {raw!r}")
+    if isinstance(raw, int):
+        if raw == 0:
+            return None
+        if 1 <= raw <= 1024:
+            return raw
+        raise ValueError(f"max_active_decode must be 0 (off) or in 1..1024, not {raw!r}")
+    if isinstance(raw, str):
+        s = raw.strip().lower()
+        if s in ("", "0", "off", "none"):
+            return None
+        if s == "auto":
+            return "auto"
+        if s.isdecimal():
+            n = int(s)
+            if 1 <= n <= 1024:
+                return n
+        raise ValueError(f"max_active_decode must be 'auto', 0/off/none, or 1..1024, not {raw!r}")
+    raise ValueError(f"max_active_decode must be 'auto', 0 (off), or 1..1024, not {raw!r}")
+
+
+def parse_decode_quantum(raw) -> int | None:
+    """Opt-in token quantum for fair round-robin time-slicing when max_active_decode caps active slots.
+    None: default (StrataEngine.DECODE_QUANTUM_DEFAULT = 64).
+    0 / 'off' / 'none': turn-boundary scheduling only (no mid-turn BSTOP preemption).
+    8..4096: yield slot decode permit after this many tokens when another slot is waiting."""
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise ValueError(f"decode_quantum must be 0 (turn-boundary) or 8..4096, not {raw!r}")
+    if isinstance(raw, int):
+        if raw == 0 or 8 <= raw <= 4096:
+            return raw
+        raise ValueError(f"decode_quantum must be 0 (turn-boundary) or 8..4096, not {raw!r}")
+    if isinstance(raw, str):
+        s = raw.strip().lower()
+        if s in ("", "0", "off", "none"):
+            return 0
+        if s.isdecimal():
+            n = int(s)
+            if n == 0 or 8 <= n <= 4096:
+                return n
+        raise ValueError(f"decode_quantum must be 0/off/none or 8..4096, not {raw!r}")
+    raise ValueError(f"decode_quantum must be 0 (turn-boundary) or 8..4096, not {raw!r}")
+
+
+def configured_decode_cap(cfg: dict) -> tuple[int | str | None, int | None]:
+    """Resolve (max_active_decode, decode_quantum) from cfg, falling back to env vars when unset in cfg."""
+    raw_cap = cfg.get("max_active_decode")
+    if raw_cap is None and os.environ.get("STRATA_MAX_ACTIVE_DECODE") not in (None, ""):
+        raw_cap = os.environ["STRATA_MAX_ACTIVE_DECODE"]
+    raw_q = cfg.get("decode_quantum")
+    if raw_q is None and os.environ.get("STRATA_DECODE_QUANTUM") not in (None, ""):
+        raw_q = os.environ["STRATA_DECODE_QUANTUM"]
+    return parse_max_active_decode(raw_cap), parse_decode_quantum(raw_q)
+
+
 class StrataEngine:
     """The resident engine: `strata --serve` reads `GEN <max_new> <ids>` lines and streams `T <id>` lines, then
     `DONE ...`.  Requests are serialized by the service's FIFO, so one pipe is enough.
@@ -1132,9 +1197,22 @@ class StrataEngine:
             return True
         return bool((self.info or {}).get("sessions"))
 
+    DECODE_QUANTUM_DEFAULT = 64          # tokens per time-slice when max_active_decode caps active slots (0 = turn-boundary only)
+    SLICE_MIN_TAIL = 8                   # do not BSTOP-yield a slot with <= this many tokens left before max_new
+
     def __init__(self, exe: str, args: list[str], cwd: str | None = None, log: str | None = None,
                  env: dict | None = None, lazy: bool = False, cpus: list[int] | None = None, _attempt: int = 0,
-                 retry_args: list[str] | None = None, retry_vram_args: list[str] | None = None):
+                 retry_args: list[str] | None = None, retry_vram_args: list[str] | None = None,
+                 max_active_decode: int | str | None = None, decode_quantum: int | None = None):
+        # Preserve scheduler cap settings across restart() (which re-calls __init__(*self.spawn)).
+        if max_active_decode is not None:
+            self.max_active_decode = parse_max_active_decode(max_active_decode)
+        else:
+            self.__dict__.setdefault("max_active_decode", None)
+        if decode_quantum is not None:
+            self.decode_quantum = parse_decode_quantum(decode_quantum)
+        else:
+            self.__dict__.setdefault("decode_quantum", None)
         # retry_args: the arguments to start again with, once, when this start ends before the engine is ready (an Auto start that picked DFlash2: mtp_retry_args)
         # retry_vram_args: the same start with no drafter (nodraft_retry_args), used instead when the engine ended because a card ran out of memory: swapping DFlash2 for
         # the MTP takes MORE memory from a card that is already short, so that direction is never taken then
@@ -1364,7 +1442,13 @@ class StrataEngine:
         self.slot_claims: set[int] = set()
         self.slot_releasing: set[int] = set()
         self.slot_parked: set[int] = set()
+        self.slot_paused: set[int] = set()              # resident slots paused between decode quantums (still owned in slot_claims)
+        self.active_decode_slots: set[int] = set()      # slots currently holding an active decode permit (BGEN / BT..BDONE)
+        self.decode_waiters: collections.deque = collections.deque()   # FIFO waiter tokens for active decode permits
         self._orphan_seen: dict[int, float] = {}
+        if self.slot_gs > 1 and self.max_active_decode is not None:
+            print(f"[strata] max_active_decode={self.max_active_decode}: disabled on pipelined --batch-groups "
+                  f"(slot_gs={self.slot_gs})", flush=True)
         self._last_output_at = time.monotonic()
         # what each slot's sessions hold (prompt + every token a window fed), so a conversation's next turn goes to
         # the slot that has its start (the engine checks it again); when the slot was last used
@@ -1714,7 +1798,10 @@ class StrataEngine:
                 for kv in line.split()[1:]:
                     k, _, v = kv.partition("=")
                     out[k] = int(v) if v.lstrip("-").isdigit() else v
-                self.info.update({k: out[k] for k in ("expert_slots", "vram_free_mib") if k in out})
+                self.info.update({k: out[k] for k in ("expert_slots", "expert_slots_full", "experts", "all_cached", "vram_free_mib")
+                                  if k in out})
+                if isinstance(out.get("experts"), int) and out["experts"] > 0 and isinstance(out.get("expert_slots"), int):
+                    self.info["all_cached"] = 1 if out["expert_slots"] >= out["experts"] else 0
                 cards = out.get("cards")                     # #533 per-GPU free, keyed by CUDA device id (a card the command did not act on is reported too).
                 if isinstance(cards, str):
                     per = {}
@@ -1726,6 +1813,10 @@ class StrataEngine:
                     if per:
                         out["per_device"] = per
                 self.info["vram"] = out
+                cv = getattr(self, "slot_cv", None)
+                if cv is not None:
+                    with cv:
+                        cv.notify_all()
                 return out
             if time.time() > deadline:
                 raise EngineDied("the engine did not answer the VRAM command")
@@ -1965,15 +2056,19 @@ class StrataEngine:
         admission's slot) stay with this exchange - nobody else is given them - until the engine confirms, so what it
         still prints can not reach a later request.  The engine silent for QUARANTINE_S more: it is ended.  (Only after a STOP or
         BSTOP, and only for silence: a generation that is still producing lines is never cut off.)"""
-        busy = releasing = claims = None
+        busy = releasing = claims = active_decode = paused_slots = None
         if slot is not None:
             busy, releasing, claims = self.slot_busy, self.slot_releasing, self.slot_claims
+            active_decode = self.__dict__.get("active_decode_slots")
+            paused_slots = self.__dict__.get("slot_paused")
             if self.gen != born or slot >= len(busy):   # #5657: restart() moves gen before its objects
                 slot = None
             else:
                 with self.slot_cv:
                     releasing.add(slot)                 # busy stays: no request may take the slot
                     claims.discard(slot)
+                    if paused_slots is not None:
+                        paused_slots.discard(slot)
 
         def run():
             try:
@@ -1988,6 +2083,10 @@ class StrataEngine:
                         with self.slot_cv:
                             busy[slot] = False
                             releasing.discard(slot)
+                            if active_decode is not None:
+                                active_decode.discard(slot)
+                            if paused_slots is not None:
+                                paused_slots.discard(slot)
                             self.slot_cv.notify_all()
             finally:
                 if holding:
@@ -2218,6 +2317,8 @@ class StrataEngine:
             pass
         q, busy, held = self.slot_q[slot], self.slot_busy, self.slot_held   # this process's: restart() replaces them
         releasing, claims = self.slot_releasing, self.slot_claims
+        active_decode = self.__dict__.get("active_decode_slots")
+        paused_slots = self.__dict__.get("slot_paused")
         if self.gen != born:     # #5657: a restart came in since the check above (its number moves before its objects
             return               # do): these sets may be the NEW engine's, whose request holds this slot number now
         with self.slot_cv:
@@ -2225,6 +2326,8 @@ class StrataEngine:
             # claim it immediately; the previous request must not discard that new claim afterwards.
             releasing.add(slot)
             claims.discard(slot)
+            if paused_slots is not None:
+                paused_slots.discard(slot)
 
         def wait():
             end = time.monotonic() + self.QUARANTINE_S      # no-progress limit: every line of the slot starts it again
@@ -2260,6 +2363,10 @@ class StrataEngine:
             with self.slot_cv:
                 busy[slot] = False
                 releasing.discard(slot)
+                if active_decode is not None:
+                    active_decode.discard(slot)
+                if paused_slots is not None:
+                    paused_slots.discard(slot)
                 self.slot_cv.notify_all()
         threading.Thread(target=wait, daemon=True).start()
 
@@ -2278,12 +2385,19 @@ class StrataEngine:
         """#1994: the engine refused a BGEN for `slot`.  Keep it parked (and immune to orphan reaping) with backoff,
         then give it back: the engine's view has caught up, or the next refusal parks it again."""
         parked = self.__dict__.setdefault("slot_parked", set())
+        active_decode = self.__dict__.get("active_decode_slots")
+        paused_slots = self.__dict__.get("slot_paused")
         delay = float(self.SLOT_PARK_S if delay_s is None else delay_s)
         with self.slot_cv:
             self.slot_claims.discard(slot)
+            if active_decode is not None:
+                active_decode.discard(slot)
+            if paused_slots is not None:
+                paused_slots.discard(slot)
             self.slot_busy[slot] = True
             parked.add(slot)
             self._orphan_seen.pop(slot, None)
+            self.slot_cv.notify_all()
         busy = self.slot_busy
 
         def free():
@@ -2303,12 +2417,18 @@ class StrataEngine:
         running for them, and not parked in backoff).  The caller holds slot_cv."""
         now = time.monotonic()
         parked = self.__dict__.get("slot_parked") or ()
+        active_decode = self.__dict__.get("active_decode_slots")
+        paused_slots = self.__dict__.get("slot_paused")
         freed = []
         for b, busy in enumerate(self.slot_busy):
             if busy and b not in self.slot_claims and b not in self.slot_releasing and b not in parked:
                 first = self._orphan_seen.setdefault(b, now)
                 if now - first >= self.ORPHAN_SLOT_S:
                     self.slot_busy[b] = False
+                    if active_decode is not None:
+                        active_decode.discard(b)
+                    if paused_slots is not None:
+                        paused_slots.discard(b)
                     self._orphan_seen.pop(b, None)
                     freed.append(b)
             else:
@@ -2400,6 +2520,12 @@ class StrataEngine:
         with self.slot_cv:
             self.slot_busy[slot] = False
             self.slot_claims.discard(slot)
+            active_decode = self.__dict__.get("active_decode_slots")
+            if active_decode is not None:
+                active_decode.discard(slot)
+            paused_slots = self.__dict__.get("slot_paused")
+            if paused_slots is not None:
+                paused_slots.discard(slot)
             self.slot_cv.notify_all()
 
     def _co_n(self) -> int:
@@ -2431,8 +2557,12 @@ class StrataEngine:
         if COALESCE_WAIT_MS > 0:
             time.sleep(COALESCE_WAIT_MS / 1000.0)    # the requests of a burst reach the server a few ms apart
         with self.slot_cv:
+            cap = self._effective_max_active_decode()
+            active_decode = self.active_decode_slots
+            decode_room = max(0, cap - len(active_decode))
+            max_pick = min(co_n - 1, decode_room)
             for e in list(self.wait_lens):
-                if len(picked) >= co_n - 1:
+                if len(picked) >= max_pick:
                     break
                 prompt = e[3] if len(e) > 4 else None
                 rq = e[4] if len(e) > 4 else None
@@ -2445,6 +2575,7 @@ class StrataEngine:
                     break
                 self.slot_busy[slot] = True
                 self.slot_claims.add(slot)
+                active_decode.add(slot)
                 self.slot_held[slot] = []
                 rq._strata_preslot = slot
                 rq._strata_co = True
@@ -2517,6 +2648,34 @@ class StrataEngine:
             return any(not self.slot_busy[b] and self._slot_prefix(b, prompt, agreed) >= self.SLOT_PREFIX_MIN
                        for b in range(self.batch))
 
+    def _is_all_cached(self) -> bool:
+        """True when INFO / VRAM reports every routed expert is resident in VRAM (no CPU cold-expert cliff)."""
+        info = self.info or {}
+        total = info.get("experts")
+        cached = info.get("expert_slots")
+        if isinstance(total, int) and total > 0 and isinstance(cached, int):
+            return cached >= total
+        return info.get("all_cached") == 1
+
+    def _effective_max_active_decode(self) -> int:
+        """Maximum simultaneously active decode slots allowed in Engine::step() (<= self.batch).
+        Default (None / 0): self.batch (uncapped, 100% legacy behavior)."""
+        if self.batch <= 1 or getattr(self, "slot_gs", 0) > 1:
+            return self.batch
+        raw = getattr(self, "max_active_decode", None)
+        if raw is None or raw == 0:
+            return self.batch
+        if raw == "auto":
+            return min(2, self.batch) if (self.batch > 2 and not self._is_all_cached()) else self.batch
+        return max(1, min(int(raw), self.batch))
+
+    def _effective_decode_quantum(self) -> int:
+        """Tokens decoded per slot time-slice before cooperatively yielding to a queued waiter (0 = turn-boundary only)."""
+        q = getattr(self, "decode_quantum", None)
+        if q is None:
+            return self.DECODE_QUANTUM_DEFAULT
+        return max(0, int(q))
+
     def _shorter_waiting(self, plen: int) -> bool:
         """#656: someone waits for the control lines with a prompt under half this one's: worth giving way to."""
         with self.slot_cv:
@@ -2569,7 +2728,8 @@ class StrataEngine:
             return keys0
         orig_len = len(prompt)  # a leg that continues (prompt + what it generated) names where the reply began: pen_from, the penalty window's start
         reused0 = None      # the first read's reused tokens: a continued leg's count includes this request's own output
-        carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path (the final DONE adds to them)
+        carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path / quantum yield
+        carried_last = None  # last dict already folded into `carry` (avoids double-counting if cancelled while paused)
         yielded_legs = []    # prompt reads that gave way before producing output
         bin_ok = self._can_bin_tok()
         prompt_bytes = self._encode_bin_tokens(prompt) if bin_ok else None
@@ -2583,26 +2743,43 @@ class StrataEngine:
         holding, born = True, self.gen                  # (the engine it now has the control lines of)
         lines_q, sq = self.lines, self.slot_q           # #4451: ... and its queues; a restart makes new ones, and a request
         #                                                 of the old process must never read (or answer on) the new ones
+        active_decode, paused_slots, waiters = (
+            self.active_decode_slots, self.slot_paused, self.decode_waiters,
+        )
         btrace("ctl acquired")
         slot, gen0, reserved = None, None, None
+        has_decode_permit = False
+        waiter_id = None
+        resuming_slot = False
         pre = getattr(cancel, "_strata_preslot", None)
         if pre is not None:                             # STRATA_COALESCE_PREFILL: a request before this one read the prompt into this slot
             slot, cancel._strata_preslot = pre, None
-        phase = "none"            # solo -> (admit -> slot) ; "done" once the engine has finished with this request
+            has_decode_permit = True                    # _coalesce() already reserved slot in active_decode_slots
+        seeded_stochastic = (
+            (sampling or {}).get("seed") not in (None, 0)
+            and float((sampling or {}).get("temperature") or 0.0) > 0.0
+        )
+        phase = "none"            # solo -> (admit -> slot [-> paused -> admit...]) ; "done" once the engine has finished with this request
         stop_sent = False
         admission_pending, admission_before = False, None   # the admission's DONE is partial until BADM 0 or BDONE
         yields, solo_again, refused = 0, 0, 0
         admit_wait, admit_since, admit_said = False, 0.0, False   # #1603: waiting for a slot, since when, said
         try:
-            while True:   # a request in a slot that is left alone goes back to the solo path
-                if not holding:
-                    ok = yield from self._take_control(cancel, len(prompt))
-                    if not ok:
-                        return
-                    holding, born = True, self.gen                  # (the engine it now has the control lines of)
-                    lines_q, sq = self.lines, self.slot_q           # (it holds no slot of the engine before: nothing to lose)
-                with self.slot_cv:
-                    alone = not any(self.slot_busy) and self.waiting == 0
+            while True:   # a request in a slot that is left alone goes back to the solo path, or resumes after a quantum pause
+                if not resuming_slot:
+                    if not holding:
+                        ok = yield from self._take_control(cancel, len(prompt))
+                        if not ok:
+                            return
+                        holding, born = True, self.gen                  # (the engine it now has the control lines of)
+                        lines_q, sq = self.lines, self.slot_q           # (it holds no slot of the engine before: nothing to lose)
+                        active_decode, paused_slots, waiters = (
+                            self.active_decode_slots, self.slot_paused, self.decode_waiters,
+                        )
+                    with self.slot_cv:
+                        alone = not any(self.slot_busy) and self.waiting == 0
+                else:
+                    alone = False
                 if alone and left > 1 and not (not embeddings and self._turn_in_slot(prompt)):
                     pf = self.pen_from_key(orig_len, len(prompt))
                     self._last_done = None                  # (#879: this request's DONE decides below)
@@ -2666,6 +2843,7 @@ class StrataEngine:
                         if reused0 is None:
                             reused0 = (self.last or {}).get("reused")
                         carry_leg(carry, self.last)         # #1869: the solo leg's figures; the slot's admission (a copy of
+                        carried_last = self.last
                                                             # the held prefix: prompt_read 1) and BDONE replace them
                         prompt = list(ids) + out            # promoted: it continues in a batch slot from here
                         if bin_ok:
@@ -2725,10 +2903,18 @@ class StrataEngine:
                                     return
                                 holding, born = True, self.gen
                                 lines_q, sq = self.lines, self.slot_q   # (a slot is claimed below, on this engine)
+                                active_decode, paused_slots, waiters = (
+                                    self.active_decode_slots, self.slot_paused, self.decode_waiters,
+                                )
                     if self._yielded is not None:           # it gave way: the others waiting then go first
                         self.slot_held[slot] = list(prompt[:self._yielded[1]])
                         self._yielded = None
                         yields += 1
+                        if has_decode_permit and self.gen == born:
+                            with self.slot_cv:
+                                active_decode.discard(slot)
+                                has_decode_permit = False
+                                self.slot_cv.notify_all()
                         self.ctl.release()
                         holding = False
                         with self.slot_cv:
@@ -2740,19 +2926,87 @@ class StrataEngine:
                             holding = True
                             raise EngineDied("the engine restarted while this request waited for it; it was not completed")
                         holding, born = True, self.gen                  # (the engine it now has the control lines of)
+                    # Tier-2 active decode permit gate (decouples resident KV slots from Engine::step() rows).
+                    # Lock hierarchy: resident slot -> active decode permit -> self.ctl (never wait for a permit holding ctl).
+                    if not has_decode_permit:
+                        live_slots = self.slot_live   # #5657: capture before gen check so restart() cannot be clobbered
+                        if self.gen != born:
+                            raise EngineDied("the engine restarted while this request waited for a decode turn; it was not completed")
+                        with self.slot_cv:
+                            cap = self._effective_max_active_decode()
+                            if not waiters and len(active_decode) < cap:
+                                active_decode.add(slot)
+                                paused_slots.discard(slot)
+                                has_decode_permit = True
+                        if not has_decode_permit:
+                            if holding:
+                                self.ctl.release()
+                                holding = False
+                            if self.gen != born:
+                                raise EngineDied("the engine restarted while this request waited for a decode turn; it was not completed")
+                            if slot < len(live_slots):
+                                if live_slots[slot] is None:
+                                    live_slots[slot] = {
+                                        "slot": slot, "request_id": getattr(cancel, "_strata_request_id", None),
+                                        "state": "paused", "prompt_tokens": orig_len, "prompt_read": 0,
+                                        "generated": len(out), "started": began, "first_token": first_at,
+                                    }
+                                else:
+                                    live_slots[slot]["state"] = "paused"
+                            phase = "paused"
+                            waiter_id = object()
+                            with self.slot_cv:
+                                paused_slots.add(slot)
+                                waiters.append(waiter_id)
+                            beat = time.monotonic()
+                            while True:
+                                deadline = getattr(cancel, "_strata_queue_deadline", None)
+                                if deadline is not None and time.monotonic() >= deadline:
+                                    raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                                if cancel.is_set():
+                                    return
+                                if self.gen != born or (not self.alive() and not getattr(self, "starting", False)):
+                                    raise EngineDied("the engine restarted while this request waited for a decode turn; it was not completed")
+                                with self.slot_cv:
+                                    self._reap_orphan_slots()
+                                    cap = self._effective_max_active_decode()
+                                    if waiters and waiters[0] is waiter_id and len(active_decode) < cap:
+                                        waiters.popleft()
+                                        waiter_id = None
+                                        active_decode.add(slot)
+                                        paused_slots.discard(slot)
+                                        has_decode_permit = True
+                                        if waiters and len(active_decode) < cap:
+                                            self.slot_cv.notify_all()
+                                        break
+                                    wait_remaining = deadline - time.monotonic() if deadline is not None else 1.0
+                                    self.slot_cv.wait(timeout=min(1.0, max(0.0, wait_remaining)))
+                                if time.monotonic() - beat >= 10.0:
+                                    beat = time.monotonic()
+                                    yield None
+                        if not holding:
+                            ok = yield from self._take_control(cancel, len(prompt))
+                            if not ok:
+                                return
+                            if self.gen != born:
+                                holding = True
+                                raise EngineDied("the engine restarted while this request waited for it; it was not completed")
+                            holding = True
+                    resuming_slot = False
                     while not sq[slot].empty():
                         sq[slot].get_nowait()
                     pf = self.pen_from_key(orig_len, len(prompt))
                     sr = " slot_read=1" if self.slot_read else ""    # (the engine may answer without a token: adm_from)
                     live = {"slot": slot, "request_id": getattr(cancel, "_strata_request_id", None),
-                            "state": "reading", "prompt_tokens": len(prompt), "prompt_read": 0, "generated": 0,
-                            "started": began, "first_token": None}
+                            "state": "decoding" if first_at is not None else "reading",
+                            "prompt_tokens": orig_len, "prompt_read": 0, "generated": len(out),
+                            "started": began, "first_token": first_at}
                     deadline = getattr(cancel, "_strata_queue_deadline", None)
                     if deadline is not None and time.monotonic() >= deadline:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                     self.slot_live[slot] = live
                     self._last_done = None                  # (#879: this admission's DONE decides below)
-                    if self._co_n() > 1 and not embeddings:
+                    if self._co_n() > 1 and not embeddings and not out:
                         self._coalesce(cancel, prompt)
                     self._send_gen("BGEN", left, f"{leg_keys()}{pf}" if embeddings else f"{leg_keys()}{pf}{sr}",
                                    prompt, embeddings=embeddings, slot=slot, payload_bytes=prompt_bytes)
@@ -2810,6 +3064,7 @@ class StrataEngine:
                         scale = float(self.SLOT_PARK_S) / 2.0
                         backoff_s = min(4.0 * scale, 0.5 * scale * (2 ** min(refused - 1, 3)))
                         self._park_slot(slot, delay_s=backoff_s)
+                        has_decode_permit = False
                         slot = None
                         with self.slot_cv:
                             has_free = self.pick_slot(prompt) is not None
@@ -2820,6 +3075,11 @@ class StrataEngine:
                     cont = bool(self._ctl_result and self._ctl_result[1])
                     admission_pending = cont
                     phase = "slot" if cont else "none"
+                    if not cont and has_decode_permit and self.gen == born:
+                        with self.slot_cv:
+                            active_decode.discard(slot)
+                            has_decode_permit = False
+                            self.slot_cv.notify_all()
                     while pending:
                         t = pending.pop(0)
                         out.append(t)
@@ -2831,6 +3091,8 @@ class StrataEngine:
                     if not cont and self._yielded is not None and self._yielded[0] == slot and not cancel.is_set():
                         yielded_legs.append(self.last)
                         continue                            # gave way: again once the shorter request is in
+                    if not cont and self._done_finish() in ("stop", "length", "hold"):
+                        self.slot_held[slot] = list(prompt)
                     break
                 self.ctl.release()
                 holding = False
@@ -2841,7 +3103,9 @@ class StrataEngine:
                 live.update(state="decoding" if adm_tok else "reading", first_token=(first_at or time.time()) if adm_tok else None,
                             generated=len(out))
                 gen0 = len(out) - 1 if adm_tok else len(out)   # the admission's own token: the slot feeds it first
+                slice_tokens = 1 if adm_tok else 0
                 going_solo = False
+                yielding_slice = False
                 slot_heard = time.monotonic()
                 slot_stall_state: dict = {}
                 while True:
@@ -2876,6 +3140,7 @@ class StrataEngine:
                     if line.startswith("BT "):
                         t = int(line.split()[2])
                         out.append(t)
+                        slice_tokens += 1
                         live["generated"] = len(out)
                         if live["first_token"] is None:
                             live.update(state="decoding", first_token=first_at or time.time())
@@ -2885,10 +3150,21 @@ class StrataEngine:
                                 stop_sent = True
                             continue
                         yield t
-                        if not going_solo and not stop_sent and self._may_go_solo(int(max_new) - len(out), solo_again,
-                                                                                  embeddings):
-                            self._send_for(born, f"BSTOP {slot}")   # alone now: on with the drafts (below)
-                            going_solo = True
+                        rem = int(max_new) - len(out)
+                        if not going_solo and not yielding_slice and not stop_sent:
+                            quantum = self._effective_decode_quantum()
+                            if (quantum > 0 and slice_tokens >= quantum and rem > self.SLICE_MIN_TAIL
+                                    and not embeddings and not seeded_stochastic
+                                    and self._effective_max_active_decode() < self.batch):
+                                with self.slot_cv:
+                                    has_waiter = bool(waiters)
+                                if has_waiter:
+                                    self._send_for(born, f"BSTOP {slot}")
+                                    yielding_slice = True
+                                    continue
+                            if self._may_go_solo(rem, solo_again, embeddings):
+                                self._send_for(born, f"BSTOP {slot}")   # alone now: on with the drafts (below)
+                                going_solo = True
                     elif line.startswith("BDONE "):
                         phase = "none"
                         f = line.split()
@@ -2896,20 +3172,48 @@ class StrataEngine:
                         admission_pending = False
                         # what the slot's sessions hold now: the prompt and every token fed (all but the last one)
                         self.slot_held[slot] = list(prompt) + out[gen0:-1] if len(out) > gen0 else []
+                        if has_decode_permit and self.gen == born:
+                            with self.slot_cv:
+                                active_decode.discard(slot)
+                                has_decode_permit = False
+                                self.slot_cv.notify_all()
                         if f[3:4] == ["nonfinite"]:              # #879: the engine dropped the slot's state
                             self.slot_held[slot] = []
                             raise EngineNonFinite("the engine's logits became non-finite (#879)")
                         self._raise_if_closed_under(f[3] if len(f) > 3 else None, cancel)   # #6055
+                        if (yielding_slice and f[3:4] == ["cancel"] and not cancel.is_set() and len(out) < int(max_new)
+                                and not (out and out[-1] in self.eos_ids)):
+                            # Yielded our decode quantum to a waiting resident slot: retain this slot's KV cache
+                            # (stay in slot_claims / slot_busy) and rejoin the FIFO decode_waiters tail.
+                            carry_leg(carry, self.last)
+                            carried_last = self.last
+                            if reused0 is None:
+                                reused0 = (self.last or {}).get("reused")
+                            prompt, left = list(ids) + out, int(max_new) - len(out)
+                            gen0 = len(out)                      # guard (a): reset gen0 before next quantum leg
+                            if bin_ok:
+                                prompt_bytes = self._encode_bin_tokens(prompt)
+                                cancel._strata_prompt_bytes = prompt_bytes
+                            live["state"] = "paused"
+                            phase = "paused"
+                            resuming_slot = True
+                            with self.slot_cv:
+                                paused_slots.add(slot)
+                                self.slot_cv.notify_all()
+                            btrace("yielded decode quantum, slot paused", slot)
+                            break
                         if (going_solo and f[3:4] == ["cancel"] and not cancel.is_set() and len(out) < int(max_new)
                                 and not (out and out[-1] in self.eos_ids)):
                             # the solo path continues it: the engine copies the slot's sessions back (all but the
                             # last token are in them) and decodes with MTP drafts again
                             carry_leg(carry, self.last)         # #1869: the solo path's DONE replaces these figures
+                            carried_last = self.last
                             self.slot_live[slot] = None
                             self.slot_used[slot] = time.time()
                             with self.slot_cv:
                                 self.slot_busy[slot] = False
                                 self.slot_claims.discard(slot)
+                                paused_slots.discard(slot)
                                 self.slot_cv.notify_all()
                             slot, gen0 = None, None
                             if reused0 is None:
@@ -2967,7 +3271,7 @@ class StrataEngine:
             if reused0 is not None and isinstance(self.last, dict):
                 self.last = {**self.last, "reused": reused0}
             if carry and isinstance(self.last, dict):
-                self.last = add_carry(carry, self.last)
+                self.last = {**self.last, **carry} if self.last is carried_last else add_carry(carry, self.last)
             earlier_reads = yielded_legs[:-1] if ended_on_yield else yielded_legs
             if earlier_reads and isinstance(self.last, dict):
                 self.last = prefill_leg_stats(earlier_reads, self.last, len(ids))
@@ -2987,6 +3291,13 @@ class StrataEngine:
                     busy[reserved] = False
                     claims.discard(reserved)
                     self.slot_cv.notify_all()
+            if waiter_id is not None:
+                with self.slot_cv:
+                    try:
+                        waiters.remove(waiter_id)
+                    except ValueError:
+                        pass
+                    self.slot_cv.notify_all()
             if slot is not None and same and not handed and slot < len(busy):
                 live_slots[slot] = None
                 used[slot] = time.time()
@@ -2996,15 +3307,19 @@ class StrataEngine:
                     with self.slot_cv:
                         busy[slot] = False
                         claims.discard(slot)
+                        active_decode.discard(slot)
+                        paused_slots.discard(slot)
                         self.slot_cv.notify_all()
                 elif phase == "slot":
                     held[slot] = []
                     stream = list(prompt) + out[gen0:] if gen0 is not None and len(out) > gen0 else None
-                    self._release_slot_when_done(slot, stream, born)    # freed at its BDONE
+                    self._release_slot_when_done(slot, stream, born)    # keeps active_decode until BDONE
                 else:
                     with self.slot_cv:
                         busy[slot] = False
                         claims.discard(slot)
+                        active_decode.discard(slot)
+                        paused_slots.discard(slot)
                         self.slot_cv.notify_all()
 
     slot_groups = 1         # --batch-groups (set when the engine starts)
@@ -6973,6 +7288,9 @@ class Service:
             live.update(parallel=par, running=running, slots=slots, outside_slots=max(0, running - in_slots),
                         waiting=int(getattr(self.engine, "waiting", 0) or 0),
                         admitting=int(getattr(self.engine, "admitting", 0) or 0))
+            if hasattr(self.engine, "_effective_max_active_decode") and getattr(self.engine, "max_active_decode", None) is not None:
+                live["max_active_decode"] = self.engine._effective_max_active_decode()
+                live["active_decode"] = len(getattr(self.engine, "active_decode_slots", ()))
             if running and state == "idle":
                 live["state"] = "generating"
         return live
@@ -11509,6 +11827,7 @@ def start_model(cfg: dict, tok, lazy: bool = False):
     try:
         silence = engine_silence_s(cfg)             # #481: checked before the (minutes-long) start
         apply_ready_timeout(cfg)
+        max_active_decode, decode_quantum = configured_decode_cap(cfg)
     except ValueError as e:
         raise SystemExit(f"[strata] config {e}")
     try:
@@ -11534,6 +11853,18 @@ def start_model(cfg: dict, tok, lazy: bool = False):
     else:
         engine = start_engine_or_fallback(cfg, exe, effort_end, env, lazy, tok, offline=offline, batch_telemetry=batch_telemetry)
     engine.silence_s = silence                      # an attribute of its own: restart() keeps it
+    for target in (getattr(engine, "engines", None) or ([engine.decode] if hasattr(engine, "decode") else [engine])):
+        target.max_active_decode = max_active_decode
+        target.decode_quantum = decode_quantum
+        if max_active_decode is not None and getattr(target, "batch", 0) > 1:
+            if getattr(target, "slot_gs", 0) > 1:
+                print(f"[strata] max_active_decode={max_active_decode}: disabled on pipelined --batch-groups "
+                      f"(slot_gs={target.slot_gs})", flush=True)
+            else:
+                eff = target._effective_max_active_decode()
+                dq = target._effective_decode_quantum()
+                print(f"[strata] active decode cap: max_active_decode={max_active_decode} "
+                      f"(effective {eff}/{target.batch} resident slots, quantum={dq or 'turn-boundary'})", flush=True)
     warn_tight_ram(engine.info.get("arena_mib"))
     note = desktop_vram_note(cfg.get("backend"), engine.info.get("vram_free_mib"), engine.spawn[1],
                              linux_desktop()) if not groups and not split else None
@@ -11709,6 +12040,12 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                     help="opt-in graceful drain deadline in seconds (0..300) before owned requests are cancelled")
     ap.add_argument("--parallel", type=int, default=None,
                     help="request this many simultaneous engine slots without changing the saved config")
+    ap.add_argument("--max-active-decode", default=None,
+                    help="opt-in cap on simultaneously active decode slots decoupled from resident --batch slots "
+                         "('auto', 0/off, or 1..1024; also \"max_active_decode\" in config or $STRATA_MAX_ACTIVE_DECODE)")
+    ap.add_argument("--decode-quantum", default=None,
+                    help="opt-in tokens per time-slice when --max-active-decode caps active slots "
+                         "(0 = turn-boundary only, 8..4096, default 64; also \"decode_quantum\" or $STRATA_DECODE_QUANTUM)")
     ap.add_argument("--batch-groups", default=None,
                     help="pipeline groups: auto or a positive integer, without changing the saved config")
     ap.add_argument("--max-queue", type=int, default=None,
@@ -11859,6 +12196,18 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         if parallel_flag_conflicts(cfg):
             ap.error("--parallel conflicts with an explicit --batch/--slots in the saved engine args")
         cfg["parallel"] = cfg_overrides["parallel"] = a.parallel
+    if a.max_active_decode is not None:
+        try:
+            parsed_mad = parse_max_active_decode(a.max_active_decode)
+        except ValueError as e:
+            ap.error(f"--max-active-decode: {e}")
+        cfg["max_active_decode"] = cfg_overrides["max_active_decode"] = parsed_mad
+    if a.decode_quantum is not None:
+        try:
+            parsed_dq = parse_decode_quantum(a.decode_quantum)
+        except ValueError as e:
+            ap.error(f"--decode-quantum: {e}")
+        cfg["decode_quantum"] = cfg_overrides["decode_quantum"] = parsed_dq
     if a.batch_groups is not None:
         if a.batch_groups != "auto" and (not a.batch_groups.isdecimal() or int(a.batch_groups) < 1):
             ap.error("--batch-groups must be auto or a positive integer")

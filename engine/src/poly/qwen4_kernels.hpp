@@ -61,7 +61,8 @@ void q4_ple_gate_norm(const float* ple_k, const float* ple_v, const float* hidde
 /// and advances hist [D, hist_len] (oldest-first per channel). Supports window snapshots via snap / stride / snaps.
 void q4_ple_conv_res(const float* conv_in, const float* gated, const float* w_conv,
                      float* hist, float* hidden, int channels, int conv_k, int dil, int rows,
-                     void* stream, float* snap = nullptr, size_t stride = 0, unsigned snaps = 0);
+                     void* stream, void* snap = nullptr, size_t stride = 0, unsigned snaps = 0,
+                     int snap_fmt = 0, uint32_t* snap_ovf = nullptr);
 
 /// Multi-sequence variant of q4_ple_conv_res for Engine::step().
 void q4_ple_conv_res_seqs(const float* conv_in, const float* gated, const float* w_conv,
@@ -130,8 +131,9 @@ void q4_gdn_decode_fused(const float* qkv_gate, const float* beta_alpha, const f
                          float* past, float* qkv_tmp, float* alpha_tmp, float* beta_tmp,
                          const float* dt, const float* a, float* state, const float* o_norm,
                          float* out, void* out_xq, int s_dim, int v_heads, int k_heads, int rows,
-                         float eps, void* stream, float* snap_past = nullptr, float* snap_state = nullptr,
-                         size_t stride = 0, unsigned snaps = 0);
+                         float eps, void* stream, void* snap_past = nullptr, void* snap_state = nullptr,
+                         size_t stride = 0, unsigned snaps = 0,
+                         int snap_fmt = 0, uint32_t* snap_ovf = nullptr);
 
 /// Fused GR down(+inject) GEMV + split + SiLU(/hc) + optional Q8_1 quantization of lo (rows in 1..8).
 /// CUDA/HIP supports Q8_0 (8), Q6_K (14, hc_dim % 256 == 0), and BF16 (30, hc_dim % 8 == 0).

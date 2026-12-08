@@ -128,9 +128,26 @@ __device__ __forceinline__ void q8_put(QB* row_q, int elem_idx, float xi) {
     if ((elem_idx & 31) == 0) row_q[elem_idx >> 5].ds = strata::kernels::q8_1_ds(d, sum);
 }
 
-__device__ __forceinline__ float* snap_of(float* snap, size_t stride, unsigned snaps, int row) {
-    if (!snap || !(snaps & (1u << row))) return nullptr;
-    return snap + size_t(__popc(snaps & ((1u << row) - 1u))) * stride;
+__device__ __forceinline__ void* snap_slot_of(void* snap, size_t stride, unsigned snaps, int row, int snap_fmt) {
+    if (!snap || row < 0 || row >= 32 || !((snaps >> row) & 1u)) return nullptr;
+    const size_t slot_elems = size_t(__popc(snaps & ((1u << row) - 1u))) * stride;
+    const size_t eb = (snap_fmt == 0) ? sizeof(float) : sizeof(uint16_t);
+    return static_cast<uint8_t*>(snap) + slot_elems * eb;
+}
+
+__device__ __forceinline__ uint16_t q4_snap_pack_bf16(float v) {
+    uint32_t u = __float_as_uint(v);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return 0x7FC0u;
+    u += 0x7FFFu + ((u >> 16u) & 1u);
+    return (uint16_t) (u >> 16u);
+}
+
+__device__ __forceinline__ uint16_t q4_snap_pack_f16(float v, bool& ovf) {
+    if (!(v >= -65504.0f && v <= 65504.0f)) {
+        ovf = true;
+        v = isnan(v) ? 0.0f : (v > 0.0f ? 65504.0f : -65504.0f);
+    }
+    return __half_as_ushort(__float2half(v));
 }
 
 // ---- 1. Fused Gated Residual Kernels ----
@@ -343,7 +360,8 @@ q4_ple_gate_norm_kernel(const float* __restrict__ ple_k, const float* __restrict
 __device__ __forceinline__ void ple_conv_res_body(const float* __restrict__ conv_in, const float* __restrict__ gated,
                                                   const float* __restrict__ w_conv, float* __restrict__ hist,
                                                   float* __restrict__ hidden, int channels, int conv_k, int dil,
-                                                  int rows, float* __restrict__ snap, size_t stride, unsigned snaps) {
+                                                  int rows, void* __restrict__ snap, size_t stride, unsigned snaps,
+                                                  int snap_fmt, uint32_t* snap_ovf) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= channels) return;
     const int hlen = (conv_k - 1) * dil;   // 9 for conv_k=4, dil=3
@@ -352,6 +370,7 @@ __device__ __forceinline__ void ple_conv_res_body(const float* __restrict__ conv
     for (int r = 0; r < hlen; ++r) h[r] = hc_ptr[r];
 
     const float* wc = w_conv + (size_t) c * conv_k;
+    bool ovf = false;
     for (int t = 0; t < rows; ++t) {
         const size_t idx = (size_t) t * channels + c;
         const float x_cur = conv_in[idx];
@@ -365,11 +384,21 @@ __device__ __forceinline__ void ple_conv_res_body(const float* __restrict__ conv
 
         for (int r = 0; r < hlen - 1; ++r) h[r] = h[r + 1];
         h[hlen - 1] = x_cur;
-        if (float* sp = snap_of(snap, stride, snaps, t)) {
-            float* dst = sp + (size_t) c * hlen;
-            for (int r = 0; r < hlen; ++r) dst[r] = h[r];
+        if (void* sp = snap_slot_of(snap, stride, snaps, t, snap_fmt)) {
+            const size_t off = (size_t) c * hlen;
+            if (snap_fmt == 0) {
+                float* dst = static_cast<float*>(sp) + off;
+                for (int r = 0; r < hlen; ++r) dst[r] = h[r];
+            } else if (snap_fmt == 1) {
+                uint16_t* dst = static_cast<uint16_t*>(sp) + off;
+                for (int r = 0; r < hlen; ++r) dst[r] = q4_snap_pack_f16(h[r], ovf);
+            } else {
+                uint16_t* dst = static_cast<uint16_t*>(sp) + off;
+                for (int r = 0; r < hlen; ++r) dst[r] = q4_snap_pack_bf16(h[r]);
+            }
         }
     }
+    if (ovf && snap_ovf) atomicOr(snap_ovf, 1u);
     for (int r = 0; r < hlen; ++r) hc_ptr[r] = h[r];
 }
 
@@ -377,8 +406,9 @@ __global__ void __launch_bounds__(256)
 q4_ple_conv_res_kernel(const float* __restrict__ conv_in, const float* __restrict__ gated,
                        const float* __restrict__ w_conv, float* __restrict__ hist,
                        float* __restrict__ hidden, int channels, int conv_k, int dil, int rows,
-                       float* __restrict__ snap, size_t stride, unsigned snaps) {
-    ple_conv_res_body(conv_in, gated, w_conv, hist, hidden, channels, conv_k, dil, rows, snap, stride, snaps);
+                       void* __restrict__ snap, size_t stride, unsigned snaps, int snap_fmt, uint32_t* snap_ovf) {
+    ple_conv_res_body(conv_in, gated, w_conv, hist, hidden, channels, conv_k, dil, rows, snap, stride, snaps, snap_fmt,
+                      snap_ovf);
 }
 
 __global__ void __launch_bounds__(256)
@@ -388,7 +418,8 @@ q4_ple_conv_res_seqs_kernel(const float* __restrict__ conv_in, const float* __re
     const int k = blockIdx.y;
     const size_t off = (size_t) seqs.first[k] * channels;
     ple_conv_res_body(conv_in + off, gated + off, w_conv, seqs.state[k], hidden + off,
-                      channels, conv_k, dil, seqs.rows[k], seqs.snap[k], 0, seqs.snap[k] ? 1u : 0u);
+                      channels, conv_k, dil, seqs.rows[k], seqs.snap[k], 0, seqs.snap[k] ? 1u : 0u,
+                      seqs.snap_fmt, seqs.snap_ovf);
 }
 
 // Parallel prefill variant (rows >= 32, no snapshots): 2D grid (grid(channels, 256), rows).
@@ -1056,7 +1087,7 @@ q4_gdn_conv_l2_gates_kernel(const float* qkv_gate, const float* beta_alpha,
                             float* qkv_out, float* alpha_out, float* beta_out,
                             const float* __restrict__ dt, const float* __restrict__ a,
                             int s_dim, int k_heads, int v_heads, int rows, float eps,
-                            float* snap_past, size_t stride, unsigned snaps) {
+                            void* snap_past, size_t stride, unsigned snaps, int snap_fmt, uint32_t* snap_ovf) {
     pdl_trigger();
     pdl_wait();
     const int conv_heads = 2 * k_heads + v_heads;
@@ -1093,17 +1124,31 @@ q4_gdn_conv_l2_gates_kernel(const float* qkv_gate, const float* beta_alpha,
     float* st = past + (size_t) c * 3;
     float s0 = st[0], s1 = st[1], s2 = st[2];
 
+    bool ovf = false;
     for (int t = 0; t < rows; ++t) {
         const float v = qkv_gate[(size_t) t * qg_stride + c];
         const float sum = s0 * w0 + s1 * w1 + s2 * w2 + v * w3;
         s0 = s1;
         s1 = s2;
         s2 = v;
-        if (float* sp = snap_of(snap_past, stride, snaps, t)) {
-            float* dst = sp + (size_t) c * 3;
-            dst[0] = s0;
-            dst[1] = s1;
-            dst[2] = s2;
+        if (void* sp = snap_slot_of(snap_past, stride, snaps, t, snap_fmt)) {
+            const size_t off = (size_t) c * 3;
+            if (snap_fmt == 0) {
+                float* dst = static_cast<float*>(sp) + off;
+                dst[0] = s0;
+                dst[1] = s1;
+                dst[2] = s2;
+            } else if (snap_fmt == 1) {
+                uint16_t* dst = static_cast<uint16_t*>(sp) + off;
+                dst[0] = q4_snap_pack_f16(s0, ovf);
+                dst[1] = q4_snap_pack_f16(s1, ovf);
+                dst[2] = q4_snap_pack_f16(s2, ovf);
+            } else {
+                uint16_t* dst = static_cast<uint16_t*>(sp) + off;
+                dst[0] = q4_snap_pack_bf16(s0);
+                dst[1] = q4_snap_pack_bf16(s1);
+                dst[2] = q4_snap_pack_bf16(s2);
+            }
         }
         float y = sum * q4_sigmoid(sum);
         if (is_qk) {
@@ -1113,6 +1158,7 @@ q4_gdn_conv_l2_gates_kernel(const float* qkv_gate, const float* beta_alpha,
         }
         qkv_out[(size_t) t * conv_dim + c] = y;
     }
+    if (ovf && snap_ovf) atomicOr(snap_ovf, 1u);
     st[0] = s0;
     st[1] = s1;
     st[2] = s2;
@@ -1127,7 +1173,7 @@ __global__ void __launch_bounds__(128)
 q4_gdn_state_reg_kernel(const float* qkv, const float* decay,
                         const float* share, float* s, float* out,
                         int dim, int n_head, int k_heads, int rows,
-                        float* snap, size_t stride, unsigned snaps) {
+                        void* snap, size_t stride, unsigned snaps, int snap_fmt, uint32_t* snap_ovf) {
     pdl_trigger();
     pdl_wait();
     const int per_head = dim / int(blockDim.x / WARP);
@@ -1157,6 +1203,7 @@ q4_gdn_state_reg_kernel(const float* qkv, const float* decay,
         sh = share[(size_t) row * n_head + h];
     };
     if (rows > 0) fetch(0, qa, ka, va, da, sa);
+    bool ovf = false;
     for (int row = 0; row < rows; ++row) {
         float qb[PER], kb[PER], vb = 0.0f, db = 0.0f, sb = 0.0f;
         if (row + 1 < rows) fetch(row + 1, qb, kb, vb, db, sb);
@@ -1166,17 +1213,20 @@ q4_gdn_state_reg_kernel(const float* qkv, const float* decay,
         sk = warp_sum(sk);
         const float delta = (va - sk) * sa;
         float o = 0.0f;
-        float* m = snap_of(snap, stride, snaps, row);
-        if (m) m += mine;
+        void* m = snap_slot_of(snap, stride, snaps, row, snap_fmt);
+        float* mf = (m && snap_fmt == 0) ? (static_cast<float*>(m) + mine) : nullptr;
+        uint16_t* mh = (m && snap_fmt != 0) ? (static_cast<uint16_t*>(m) + mine) : nullptr;
 #pragma unroll
         for (int k = 0; k < PER; ++k) {
             const int i = lane + k * WARP;
             const float nv = fmaf(da, c[k], ka[k] * delta);
             c[k] = nv;
 #if defined(__CUDA_ARCH__) && !defined(__HIPCC__)
-            if (m) __stcs(m + i, nv);
+            if (mf) __stcs(mf + i, nv);
+            else if (mh) __stcs(mh + i, (snap_fmt == 1) ? q4_snap_pack_f16(nv, ovf) : q4_snap_pack_bf16(nv));
 #else
-            if (m) m[i] = nv;
+            if (mf) mf[i] = nv;
+            else if (mh) mh[i] = (snap_fmt == 1) ? q4_snap_pack_f16(nv, ovf) : q4_snap_pack_bf16(nv);
 #endif
             o = fmaf(nv, qa[k], o);
         }
@@ -1188,6 +1238,7 @@ q4_gdn_state_reg_kernel(const float* qkv, const float* decay,
         da = db;
         sa = sb;
     }
+    if (ovf && snap_ovf) atomicOr(snap_ovf, 1u);
 #pragma unroll
     for (int k = 0; k < PER; ++k) col[lane + k * WARP] = c[k];
 }
@@ -1845,7 +1896,7 @@ void q4_ple_gate_norm(const float* ple_k, const float* ple_v, const float* hidde
 
 void q4_ple_conv_res(const float* conv_in, const float* gated, const float* w_conv,
                      float* hist, float* hidden, int channels, int conv_k, int dil, int rows,
-                     void* stream, float* snap, size_t stride, unsigned snaps) {
+                     void* stream, void* snap, size_t stride, unsigned snaps, int snap_fmt, uint32_t* snap_ovf) {
     if (rows <= 0) return;
     const int hlen = (conv_k - 1) * dil;
     if (hlen <= 0 || hlen > 16) throw std::invalid_argument("q4_ple_conv_res: hist_len must be 1..16");
@@ -1856,7 +1907,7 @@ void q4_ple_conv_res(const float* conv_in, const float* gated, const float* w_co
             conv_in, hist, channels, hlen, rows);
     } else {
         q4_ple_conv_res_kernel<<<grid_div(channels, 256), 256, 0, cs(stream)>>>(
-            conv_in, gated, w_conv, hist, hidden, channels, conv_k, dil, rows, snap, stride, snaps);
+            conv_in, gated, w_conv, hist, hidden, channels, conv_k, dil, rows, snap, stride, snaps, snap_fmt, snap_ovf);
     }
     launched("q4_ple_conv_res");
 }
@@ -2008,8 +2059,8 @@ void q4_gdn_decode_fused(const float* qkv_gate, const float* beta_alpha, const f
                          float* past, float* qkv_tmp, float* alpha_tmp, float* beta_tmp,
                          const float* dt, const float* a, float* state, const float* o_norm,
                          float* out, void* out_xq, int s_dim, int v_heads, int k_heads, int rows,
-                         float eps, void* stream, float* snap_past, float* snap_state,
-                         size_t stride, unsigned snaps) {
+                         float eps, void* stream, void* snap_past, void* snap_state,
+                         size_t stride, unsigned snaps, int snap_fmt, uint32_t* snap_ovf) {
     if (rows <= 0) return;
     if (s_dim != 128)
         throw std::invalid_argument("q4_gdn_decode_fused: requires s_dim == 128");
@@ -2020,14 +2071,15 @@ void q4_gdn_decode_fused(const float* qkv_gate, const float* beta_alpha, const f
 
     launch_pdl(q4_gdn_conv_l2_gates_kernel, dim3(conv_heads + 1), dim3(s_dim), 0, cs(stream),
                qkv_gate, beta_alpha, conv_w, past, qkv_tmp, alpha_tmp, beta_tmp, dt, a,
-               s_dim, k_heads, v_heads, rows, eps, snap_past, stride, sn_p);
+               s_dim, k_heads, v_heads, rows, eps, snap_past, stride, sn_p, snap_fmt, snap_ovf);
     launched("q4_gdn_conv_l2_gates");
 
     const int columns = std::min(s_dim, 128 / WARP);
     const int blocks = v_heads * ((s_dim + columns - 1) / columns);
     const int threads = columns * WARP;
     launch_pdl(q4_gdn_state_reg_kernel<4>, dim3(blocks), dim3(threads), 0, cs(stream),
-               qkv_tmp, alpha_tmp, beta_tmp, state, out, s_dim, v_heads, k_heads, rows, snap_state, stride, sn_s);
+               qkv_tmp, alpha_tmp, beta_tmp, state, out, s_dim, v_heads, k_heads, rows, snap_state, stride, sn_s,
+               snap_fmt, snap_ovf);
     launched("q4_gdn_state_reg");
 
     if (out_xq)

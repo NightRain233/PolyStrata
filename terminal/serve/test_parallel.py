@@ -51,6 +51,9 @@ threading.Thread(target=reader, daemon=True).start()
 print("INFO engine=0.1.39" + (f" batch_slots={fit}" if fit >= 2 else "") +
       (" slot_cache=1" if "--slotcache" in args else "") + (f" batch_groups={groups}" if groups > 1 else "") +
       (" slot_read=1" if SR else "") +
+      (" co_read=1" if "--co-read" in args else "") +
+      (" expert_slots=100 experts=100 all_cached=1" if "--all-cached" in args else "") +
+      (" expert_slots=40 experts=100 all_cached=0" if "--partial-cached" in args else "") +
       (" pinned_tokens=0 pinned_slots=0" if "--pins" in args else ""), flush=True)
 if "--fake-stage-plan" in args:
     print("strata serve: layer split: layers 0-11 (CUDA0), 12-23 (CUDA1), 24-35 (CUDA2), "
@@ -76,6 +79,8 @@ def window():        # one batch window: every active slot one token
         print("ERR verify batch: layer 34 never rang (graph finished)", flush=True)
         sys.exit(1)
     processed = len(active)
+    if processed and log and "--log-steps" in args:
+        log.write(f"STEP {processed} {','.join(str(b) for b in sorted(active))}\n"); log.flush()
     for b in sorted(active):
         left, max_new, produced = active[b]
         if b in nf_slots and produced >= 2:
@@ -137,6 +142,17 @@ while True:
         if b in active:
             active[b][1] = 0
             stopped.add(b)
+        continue
+    if line == "VRAM" or line.startswith("VRAM "):
+        parts = line.split()
+        res = int(parts[1]) if len(parts) > 1 else 0
+        cached = 100 if res == 0 else 40
+        ac = 1 if cached >= 100 else 0
+        print(f"VRAM reserve_mib={res} expert_slots={cached} expert_slots_full=100 experts=100 all_cached={ac} vram_free_mib={res}", flush=True)
+        continue
+    if line.startswith("BCO "):
+        if log:
+            log.write(f"BCO {line.split()[1]}\n"); log.flush()
         continue
     if line.startswith("PIN_CUR "):
         if active:
@@ -1562,6 +1578,408 @@ class StrataPinWithBatch(FakeEngineCase):
                 t.join(10)
         # No .bin file created -> user's prompt was NEVER pinned as _warm_start!
         self.assertEqual(list(Path(self.tmp.name).glob("cfg.warm-start-*.bin")), [])
+
+
+class MaxActiveDecodeParsing(unittest.TestCase):
+    """P0-a (WHI-1366): CLI / config / env parsing for --max-active-decode and --decode-quantum."""
+
+    def test_parse_max_active_decode(self):
+        p = server.parse_max_active_decode
+        self.assertIsNone(p(None))
+        self.assertIsNone(p(0))
+        self.assertIsNone(p("0"))
+        self.assertIsNone(p("off"))
+        self.assertIsNone(p("NONE"))
+        self.assertEqual(p("auto"), "auto")
+        self.assertEqual(p(" AUTO "), "auto")
+        self.assertEqual(p(2), 2)
+        self.assertEqual(p("4"), 4)
+        for bad in (True, False, -1, 1025, "1025", "fast", 2.5):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                p(bad)
+
+    def test_parse_decode_quantum(self):
+        p = server.parse_decode_quantum
+        self.assertIsNone(p(None))
+        self.assertEqual(p(0), 0)
+        self.assertEqual(p("0"), 0)
+        self.assertEqual(p("off"), 0)
+        self.assertEqual(p(8), 8)
+        self.assertEqual(p("64"), 64)
+        self.assertEqual(p(4096), 4096)
+        for bad in (True, False, -1, 1, 7, 4097, "7", "auto"):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                p(bad)
+
+    def test_configured_decode_cap_env_fallback_and_cfg_precedence(self):
+        import os
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("STRATA_MAX_ACTIVE_DECODE", None)
+            os.environ.pop("STRATA_DECODE_QUANTUM", None)
+            self.assertEqual(server.configured_decode_cap({}), (None, None))
+            os.environ["STRATA_MAX_ACTIVE_DECODE"] = "auto"
+            os.environ["STRATA_DECODE_QUANTUM"] = "32"
+            self.assertEqual(server.configured_decode_cap({}), ("auto", 32))
+            self.assertEqual(server.configured_decode_cap({"max_active_decode": 2, "decode_quantum": 0}), (2, 0))
+
+
+class MaxActiveDecode(FakeEngineCase):
+    """P0-a (WHI-1366): decouple resident KV slots (--batch 4) from simultaneous Engine::step() rows."""
+
+    def start_capped(self, slots=4, max_active=2, quantum=0, more=()):
+        self.start(slots, reuse=True, more=("--log-steps", *more))
+        self.engine.max_active_decode = server.parse_max_active_decode(max_active)
+        self.engine.decode_quantum = server.parse_decode_quantum(quantum)
+
+    def step_counts(self):
+        return [int(line.split()[1]) for line in self.log.read_text().splitlines() if line.startswith("STEP ")]
+
+    def test_turn_boundary_cap_limits_active_rows_and_preserves_4_resident_kv_slots(self):
+        self.start_capped(slots=4, max_active=2, quantum=0, more=("--partial-cached",))
+        prompts = [f"room{i}_" + chr(ord("a") + i) * 64 + " LONGREPLY" for i in range(4)]
+        out, errors = {}, []
+
+        def run(i):
+            try:
+                out[i] = self.chat(prompts[i], max_tokens=64)
+            except Exception as e:
+                errors.append((i, repr(e)))
+
+        threads = [threading.Thread(target=run, args=(i,)) for i in range(4)]
+        with self.engine.ctl:
+            for t in threads:
+                t.start()
+            deadline = time.monotonic() + 5.0
+            while self.engine.waiting < 4 and time.monotonic() < deadline:
+                time.sleep(0.01)
+        for t in threads:
+            t.join(30)
+        self.assertEqual(errors, [])
+        want = "ok, " + "la " * 15 + "done."
+        for i in range(4):
+            self.assertEqual(out[i]["choices"][0]["message"]["content"], want)
+        steps = self.step_counts()
+        self.assertTrue(steps, "expected batched STEP lines")
+        self.assertLessEqual(max(steps), 2, f"engine stepped >2 rows simultaneously: {steps}")
+        self.assertIn(2, steps, f"expected 2-way active decode concurrency: {steps}")
+        # All 4 resident KV slots hold distinct conversations and are matched on the next turn without eviction.
+        self.assertEqual(sum(1 for h in self.engine.slot_held if h), 4)
+        self.assertEqual(self.engine.active_decode_slots, set())
+        self.assertEqual(self.engine.slot_paused, set())
+        self.assertEqual(len(self.engine.decode_waiters), 0)
+        for b in range(4):
+            follow_up = list(self.engine.slot_held[b]) + [ord("?"), ord("!")]
+            with self.engine.slot_cv:
+                self.assertEqual(self.engine.pick_slot(follow_up), b)
+
+    def test_quantum_time_slicing_fairness_exact_output_and_guard_a_slot_held(self):
+        self.start_capped(slots=4, max_active=2, quantum=12, more=("--partial-cached", "--readfield", "--drafts"))
+        prompts = [f"chat{i}_" + chr(ord("w") + i) * 48 + " LONGREPLY" for i in range(4)]
+        out, errors = {}, []
+        saw_paused = []
+
+        def run(i):
+            try:
+                out[i] = self.chat(prompts[i], max_tokens=64)
+            except Exception as e:
+                errors.append((i, repr(e)))
+
+        threads = [threading.Thread(target=run, args=(i,)) for i in range(4)]
+        with self.engine.ctl:
+            for t in threads:
+                t.start()
+            deadline = time.monotonic() + 5.0
+            while self.engine.waiting < 4 and time.monotonic() < deadline:
+                time.sleep(0.01)
+        poll_end = time.monotonic() + 20.0
+        while any(t.is_alive() for t in threads) and time.monotonic() < poll_end:
+            m = self.get("/metrics")["live"]
+            if any(s["state"] == "paused" for s in m.get("slots", [])):
+                saw_paused.append(m)
+            time.sleep(0.02)
+        for t in threads:
+            t.join(30)
+        self.assertEqual(errors, [])
+        want = "ok, " + "la " * 15 + "done."
+        for i in range(4):
+            self.assertEqual(out[i]["choices"][0]["message"]["content"], want)
+            # Original prompt reuse (3 from FAKE_BATCH --reuse), NOT resumed leg's len(prompt)+out-1.
+            self.assertEqual(out[i]["usage"]["prompt_tokens_details"]["cached_tokens"], 3)
+            self.assertEqual(out[i]["timings"]["predicted_n"], 55)
+            # Multi-leg draft totals summed across quantums (2*55 offered, 55 accepted minus admission tokens).
+            self.assertGreater(out[i]["timings"]["draft_n"], 0)
+        log_lines = self.log.read_text().splitlines()
+        steps = self.step_counts()
+        self.assertTrue(steps)
+        self.assertLessEqual(max(steps), 2, f"engine stepped >2 rows simultaneously: {steps}")
+        bstops = [l for l in log_lines if l.startswith("BSTOP ")]
+        self.assertGreaterEqual(len(bstops), 2, f"expected cooperative quantum BSTOP yields, got: {log_lines}")
+        self.assertTrue(saw_paused, "expected /metrics to expose paused slots while time-slicing")
+        self.assertTrue(any(m.get("max_active_decode") == 2 for m in saw_paused))
+        # Guard (a): every slot_held matches exact prompt + reply[:-1] (54 reply tokens fed before EOS).
+        reply_ids = list(want.encode())
+        for b in range(4):
+            self.assertEqual(self.engine.slot_held[b][-len(reply_ids):], reply_ids, f"slot {b} held tail drifted")
+        self.assertEqual(self.engine.active_decode_slots, set())
+        self.assertEqual(self.engine.slot_paused, set())
+        self.assertEqual(self.engine.slot_busy, [False] * 4)
+
+    def test_no_spurious_bstop_when_no_waiters(self):
+        self.start_capped(slots=4, max_active=2, quantum=12, more=("--partial-cached",))
+        out, errors = {}, []
+
+        def run(i):
+            try:
+                out[i] = self.chat(f"solo2_{i} LONGREPLY", max_tokens=64)
+            except Exception as e:
+                errors.append((i, repr(e)))
+
+        threads = [threading.Thread(target=run, args=(i,)) for i in range(2)]
+        with self.engine.ctl:
+            for t in threads:
+                t.start()
+            deadline = time.monotonic() + 5.0
+            while self.engine.waiting < 2 and time.monotonic() < deadline:
+                time.sleep(0.01)
+        for t in threads:
+            t.join(30)
+        self.assertEqual(errors, [])
+        bstops = [l for l in self.log.read_text().splitlines() if l.startswith("BSTOP ")]
+        self.assertEqual(bstops, [], f"unexpected BSTOP with no queued decode waiters: {bstops}")
+
+    def test_cancel_while_paused_and_mid_decode_cleans_permits_and_avoids_double_count(self):
+        self.start_capped(slots=4, max_active=1, quantum=12, more=("--partial-cached",))
+        p_a = list(b"reqA LONGREPLY " + b"a" * 32)
+        p_b = list(b"reqB LONGREPLY " + b"b" * 32)
+        p_c = list(b"reqC LONGREPLY " + b"c" * 32)
+        cancel_a, cancel_b, cancel_c = threading.Event(), threading.Event(), threading.Event()
+        got, last_snap, errs = {}, {}, []
+
+        def worker(name, ids, cancel, stop_after=None):
+            toks = []
+            try:
+                for tok in self.engine.generate_batched(ids, 64, {}, cancel):
+                    if tok is not None:
+                        toks.append(tok)
+                        if stop_after is not None and len(toks) >= stop_after:
+                            cancel.set()
+            except Exception as e:
+                errs.append((name, repr(e)))
+            got[name] = toks
+            last_snap[name] = dict(self.engine.last or {})
+
+        ta = threading.Thread(target=worker, args=("a", p_a, cancel_a))
+        tb = threading.Thread(target=worker, args=("b", p_b, cancel_b))
+        tc = threading.Thread(target=worker, args=("c", p_c, cancel_c, 6))
+        with self.engine.ctl:
+            ta.start()
+            tb.start()
+            tc.start()
+            deadline = time.monotonic() + 5.0
+            while self.engine.waiting < 3 and time.monotonic() < deadline:
+                time.sleep(0.01)
+        # Wait until at least one request is paused in decode_waiters, then cancel b while paused!
+        deadline = time.monotonic() + 5.0
+        while not self.engine.decode_waiters and time.monotonic() < deadline:
+            time.sleep(0.01)
+        # Let one quantum complete so a pauses with partial output, then cancel a while paused.
+        deadline = time.monotonic() + 5.0
+        while not self.engine.slot_paused and time.monotonic() < deadline:
+            time.sleep(0.01)
+        cancel_b.set()
+        ta.join(30); tb.join(30); tc.join(30)
+        # Wait briefly for any background BDONE cleanup from mid-decode cancel of c.
+        deadline = time.monotonic() + 5.0
+        while any(self.engine.slot_busy) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(errs, [])
+        want = list(b"ok, " + b"la " * 15 + b"done.") + [257]
+        self.assertEqual(got["a"], want)
+        self.assertEqual(self.engine.active_decode_slots, set())
+        self.assertEqual(self.engine.slot_paused, set())
+        self.assertEqual(len(self.engine.decode_waiters), 0)
+        self.assertEqual(self.engine.slot_busy, [False] * 4)
+        # If b emitted tokens before pausing and being cancelled, generated must never exceed 2x actual tokens.
+        if got["b"] and last_snap["b"].get("generated") is not None:
+            self.assertLessEqual(last_snap["b"]["generated"], len(got["b"]) + 2)
+
+    def test_queue_timeout_before_first_token_vs_cleared_across_quantums(self):
+        # Part 1: queue_timeout expires while waiting for first decode permit (quantum=0).
+        self.start_capped(slots=4, max_active=1, quantum=0, more=("--partial-cached",))
+        p_long = list(b"hold LONGREPLY " + b"x" * 32)
+        p_wait = list(b"wait LONGREPLY " + b"y" * 32)
+        res = {}
+        c2 = threading.Event()
+        # Hold ctl briefly so both requests enter batched mode (neither takes solo GEN shortcut).
+        t1 = threading.Thread(target=lambda: res.__setitem__(
+            "1", [t for t in self.engine.generate_batched(p_long, 64, {}, threading.Event()) if t is not None]))
+        def run_c2():
+            try:
+                res["2"] = ("ok", [t for t in self.engine.generate_batched(p_wait, 64, {}, c2) if t is not None])
+            except Exception as e:
+                res["2"] = ("err", e)
+        t2 = threading.Thread(target=run_c2)
+        with self.engine.ctl:
+            t1.start()
+            deadline = time.monotonic() + 5.0
+            while self.engine.waiting < 1 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            c2._strata_queue_deadline = time.monotonic() + 0.25
+            t2.start()
+            while self.engine.waiting < 2 and time.monotonic() < deadline:
+                time.sleep(0.01)
+        t1.join(30); t2.join(30)
+        self.assertEqual(res["2"][0], "err", res)
+        self.assertIsInstance(res["2"][1], server.QueueWaitExpired)
+        self.assertEqual(self.engine.active_decode_slots, set())
+        self.assertEqual(self.engine.slot_busy, [False] * 4)
+
+        # Part 2: once first BGEN starts, deadline is cleared so later quantum pauses never expire.
+        self.engine.decode_quantum = 12
+        out_q, errs = {}, []
+        t0 = time.monotonic()
+
+        def run_with_deadline(name, ids):
+            ev = threading.Event()
+            ev._strata_queue_deadline = time.monotonic() + 0.9
+            try:
+                out_q[name] = [t for t in self.engine.generate_batched(ids, 64, {}, ev) if t is not None]
+            except Exception as e:
+                errs.append((name, repr(e)))
+
+        t_a = threading.Thread(target=run_with_deadline, args=("a", p_long))
+        t_b = threading.Thread(target=run_with_deadline, args=("b", p_wait))
+        with self.engine.ctl:
+            t_a.start()
+            t_b.start()
+            deadline = time.monotonic() + 5.0
+            while self.engine.waiting < 2 and time.monotonic() < deadline:
+                time.sleep(0.01)
+        t_a.join(30); t_b.join(30)
+        elapsed = time.monotonic() - t0
+        self.assertGreater(elapsed, 0.9, "total quantum run must outlive original queue deadline")
+        self.assertEqual(errs, [])
+        want = list(b"ok, " + b"la " * 15 + b"done.") + [257]
+        self.assertEqual(out_q["a"], want)
+        self.assertEqual(out_q["b"], want)
+
+    def test_auto_mode_all_cached_bypass_and_dynamic_vram_resize(self):
+        self.start_capped(slots=4, max_active="auto", quantum=16, more=("--all-cached",))
+        self.assertTrue(self.engine._is_all_cached())
+        self.assertEqual(self.engine._effective_max_active_decode(), 4)
+        # Shrinking VRAM makes cache partial -> auto cap engages immediately to 2.
+        self.engine._vram(2048)
+        self.assertFalse(self.engine._is_all_cached())
+        self.assertEqual(self.engine._effective_max_active_decode(), 2)
+        # Growing VRAM back to 100% cached -> auto cap relaxes back to 4.
+        self.engine._vram(0)
+        self.assertTrue(self.engine._is_all_cached())
+        self.assertEqual(self.engine._effective_max_active_decode(), 4)
+
+    def test_restart_preserves_cap_and_coalesce_respects_cap(self):
+        self.start_capped(slots=4, max_active=2, quantum=16, more=("--partial-cached", "--co-read"))
+        script = Path(self.tmp.name) / "fake_strata.py"
+        real = server.subprocess.Popen
+        with mock.patch.object(server.subprocess, "Popen",
+                               lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)):
+            self.engine.restart()
+        self.assertEqual(self.engine.max_active_decode, 2)
+        self.assertEqual(self.engine.decode_quantum, 16)
+        self.assertEqual(self.engine.active_decode_slots, set())
+        self.assertEqual(self.engine.slot_paused, set())
+        # Coalescing with cap=2 must never cause >2 simultaneous active decode rows.
+        prompts = [f"co{i}_" + "z" * 48 + " LONGREPLY" for i in range(4)]
+        out, errs = {}, []
+
+        def run(i):
+            try:
+                out[i] = self.chat(prompts[i], max_tokens=64)
+            except Exception as e:
+                errs.append((i, repr(e)))
+
+        threads = [threading.Thread(target=run, args=(i,)) for i in range(4)]
+        with self.engine.ctl:
+            for t in threads:
+                t.start()
+            deadline = time.monotonic() + 5.0
+            while self.engine.waiting < 4 and time.monotonic() < deadline:
+                time.sleep(0.01)
+        for t in threads:
+            t.join(30)
+        self.assertEqual(errs, [])
+        self.assertLessEqual(max(self.step_counts()), 2)
+
+    def test_vram_relax_cascades_wakeup_to_all_waiters_and_restart_while_paused(self):
+        # Part 1: _vram(0) raising auto cap 2->4 must wake BOTH queued waiters immediately (<0.5s, not 1.0s poll).
+        self.start_capped(slots=4, max_active="auto", quantum=0, more=("--partial-cached",))
+        prompts = [list(f"w{i} LONGREPLY ".encode() + b"q" * 32) for i in range(4)]
+        out, errs = {}, []
+
+        def run(i):
+            try:
+                out[i] = [t for t in self.engine.generate_batched(prompts[i], 64, {}, threading.Event()) if t is not None]
+            except Exception as e:
+                errs.append((i, repr(e)))
+
+        threads = [threading.Thread(target=run, args=(i,)) for i in range(4)]
+        with self.engine.ctl:
+            for t in threads:
+                t.start()
+            deadline = time.monotonic() + 5.0
+            while self.engine.waiting < 4 and time.monotonic() < deadline:
+                time.sleep(0.01)
+        deadline = time.monotonic() + 5.0
+        while len(self.engine.decode_waiters) < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(len(self.engine.decode_waiters), 2)
+        t0 = time.monotonic()
+        with self.engine.ctl:
+            self.engine._vram(0)
+        deadline = time.monotonic() + 5.0
+        while len(self.engine.decode_waiters) > 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        wake_s = time.monotonic() - t0
+        self.assertEqual(len(self.engine.decode_waiters), 0)
+        self.assertLess(wake_s, 0.5, f"both waiters must wake immediately without 1.0s timeout (took {wake_s:.3f}s)")
+        for t in threads:
+            t.join(30)
+        self.assertEqual(errs, [])
+        self.assertEqual(len(out), 4)
+
+        # Part 2: restart() while a waiter is paused must fail it with EngineDied without clobbering new slot_live.
+        self.engine.close()
+        self.tmp.cleanup()
+        self.start_capped(slots=4, max_active=1, quantum=0, more=("--partial-cached",))
+        errs2 = {}
+
+        def run2(i):
+            try:
+                [t for t in self.engine.generate_batched(prompts[i], 64, {}, threading.Event()) if t is not None]
+                errs2[i] = None
+            except Exception as e:
+                errs2[i] = e
+
+        t_a = threading.Thread(target=run2, args=(0,))
+        t_b = threading.Thread(target=run2, args=(1,))
+        with self.engine.ctl:
+            t_a.start(); t_b.start()
+            deadline = time.monotonic() + 5.0
+            while self.engine.waiting < 2 and time.monotonic() < deadline:
+                time.sleep(0.01)
+        deadline = time.monotonic() + 5.0
+        while len(self.engine.decode_waiters) < 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(len(self.engine.decode_waiters), 1)
+        script = Path(self.tmp.name) / "fake_strata.py"
+        real = server.subprocess.Popen
+        with mock.patch.object(server.subprocess, "Popen",
+                               lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)):
+            self.engine.restart()
+        t_a.join(30); t_b.join(30)
+        self.assertTrue(any(isinstance(e, server.EngineDied) for e in errs2.values()), errs2)
+        self.assertEqual(self.engine.slot_live, [None] * 4)
+        self.assertEqual(self.engine.active_decode_slots, set())
+        self.assertEqual(self.engine.slot_paused, set())
 
 
 if __name__ == "__main__":

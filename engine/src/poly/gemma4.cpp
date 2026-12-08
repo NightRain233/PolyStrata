@@ -936,6 +936,15 @@ bool Gemma4::route_card(int il, int n, int32_t* ids, float* w) {
     return true;
 }
 
+const float* Gemma4::expert_route_scale(int il) const {
+    const Block& B = blocks_[(size_t) il];
+    return B.escale_dev.p ? B.escale.data() : nullptr;
+}
+
+const float* Gemma4::expert_route_scale_dev(int il) const {
+    return fp(blocks_[(size_t) il].escale_dev);
+}
+
 // What ggml's MoE graph does for this model: the router's scores over the root of the width, a softmax over every
 // expert, the n_used most likely with their weights made to sum to one, and each expert's own scale on its output.
 void Gemma4::route(int il, const float* logits, int32_t, int* ids, float* w, float* probs) const {

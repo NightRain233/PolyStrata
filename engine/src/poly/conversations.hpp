@@ -26,6 +26,7 @@
 #include <new>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -48,6 +49,21 @@ enum class DiskPrefixLoad {
 
 using PrefixStreamLoader =
     std::function<Restored(uint64_t bytes, int64_t most, size_t piece, const std::function<bool(void*, size_t)>& get)>;
+
+namespace detail {
+template<class T, class = void>
+struct HasCowPrefixApi : std::false_type {};
+
+template<class T>
+struct HasCowPrefixApi<T, std::void_t<
+    decltype(std::declval<const T&>().supports_cow_prefix()),
+    decltype(std::declval<T&>().capture_cow_prefix(int64_t{})),
+    decltype(std::declval<T&>().mount_cow_prefix(uint64_t{}, int64_t{})),
+    decltype(std::declval<const T&>().has_cow_prefix(uint64_t{})),
+    decltype(std::declval<const T&>().cow_prefix_bytes(uint64_t{})),
+    decltype(std::declval<T&>().release_cow_prefix(uint64_t{}))
+>> : std::true_type {};
+}  // namespace detail
 
 struct CacheOptions {
     int checkpoints = 6;       ///< kept per conversation; 0: a prompt is reread unless it goes on from the last token
@@ -77,6 +93,10 @@ public:
 
     Conversations(E& engine, CacheOptions o)
         : e_(engine), o_(std::move(o)), slots_((size_t) std::max(o_.park_slots, 0) + 1) {}
+    ~Conversations() {
+        for (const PinnedEntry& p : auto_prefixes_) cow_release(p.cow_id);
+        for (const PinnedEntry& p : pinned_) cow_release(p.cow_id);
+    }
 
     /// The tokens the engine has read.
     std::vector<int32_t> seq() const {
@@ -93,8 +113,10 @@ public:
             best = std::max(best, reach(i, common(slots_[i].seq, ids), n));
         for (const PinnedEntry& p : pinned_)
             best = std::max(best, marked(p.slot, common(p.slot.seq, ids), n));
-        for (const PinnedEntry& p : auto_prefixes_)
+        for (const PinnedEntry& p : auto_prefixes_) {
+            if (p.cow_id != 0 && !cow_has(p.cow_id) && p.disk_path.empty()) continue;
             best = std::max(best, marked(p.slot, common(p.slot.seq, ids), n));
+        }
         return best;
     }
 
@@ -105,6 +127,9 @@ public:
         turn_ = -1;
         prefix_ = -1;
         ++clock_;
+        // Prune any CoW shared-prefix snapshots that the paged pool evicted under memory pressure
+        // (disk-backed entries are dehydrated to lazy instead of erased).
+        prune_dead_cow_prefixes();
         std::vector<bool> skip_auto(auto_prefixes_.size(), false);
         for (;;) {
             size_t best = cur_;
@@ -136,6 +161,7 @@ public:
             int64_t best_auto_far = best_far, best_auto_same = 0;
             for (size_t i = 0; i < auto_prefixes_.size(); ++i) {
                 if (i < skip_auto.size() && skip_auto[i]) continue;
+                if (auto_prefixes_[i].cow_id != 0 && !cow_has(auto_prefixes_[i].cow_id)) continue;
                 const int64_t c = common(auto_prefixes_[i].slot.seq, ids);
                 const int64_t f = marked(auto_prefixes_[i].slot, c, n);
                 if (f > best_auto_far ||
@@ -153,21 +179,34 @@ public:
             if (best_auto < auto_prefixes_.size() && best_auto_far > best_far) {
                 if (auto_prefixes_[best_auto].disk_lazy) {
                     size_t idx = best_auto;
-                    const DiskPrefixLoad hr = hydrate_disk_auto_prefix(idx);
+                    const DiskPrefixLoad hr = hydrate_disk_auto_prefix(idx, &skip_auto);
                     if (hr == DiskPrefixLoad::corrupt) {
-                        auto_prefixes_.erase(auto_prefixes_.begin() + (std::ptrdiff_t) best_auto);
-                        if (best_auto < skip_auto.size())
-                            skip_auto.erase(skip_auto.begin() + (std::ptrdiff_t) best_auto);
+                        auto_prefixes_.erase(auto_prefixes_.begin() + (std::ptrdiff_t) idx);
+                        if (idx < skip_auto.size())
+                            skip_auto.erase(skip_auto.begin() + (std::ptrdiff_t) idx);
                         continue;
                     }
                     if (hr == DiskPrefixLoad::memory) {
-                        if (best_auto < skip_auto.size()) skip_auto[best_auto] = true;
+                        if (idx < skip_auto.size()) skip_auto[idx] = true;
                         continue;
                     }
                     best_auto = idx;
+                    auto_prefixes_[best_auto].stamp = clock_;
+                    return from_pinned(auto_prefixes_[best_auto].slot, best_auto_far, " (shared prefix)");
                 }
                 auto_prefixes_[best_auto].stamp = clock_;
-                return from_pinned(auto_prefixes_[best_auto].slot, best_auto_far, " (shared prefix)");
+                const uint64_t cid = auto_prefixes_[best_auto].cow_id;
+                const int64_t got = from_pinned(auto_prefixes_[best_auto].slot, best_auto_far, " (shared prefix)", cid);
+                if (got > 0 || cid == 0) return got;
+                if (!auto_prefixes_[best_auto].disk_path.empty()) {
+                    auto_prefixes_[best_auto].cow_id = 0;
+                    dehydrate_auto_entry(auto_prefixes_[best_auto]);
+                    continue;
+                }
+                auto_prefixes_.erase(auto_prefixes_.begin() + (std::ptrdiff_t) best_auto);
+                if (best_auto < skip_auto.size())
+                    skip_auto.erase(skip_auto.begin() + (std::ptrdiff_t) best_auto);
+                continue;
             }
             if (best_pin < pinned_.size() && best_far > at) {
                 pinned_[best_pin].stamp = clock_;
@@ -560,6 +599,7 @@ public:
         if (len(s) < at) return Restored::other;
         for (int64_t i = 0; i < at; ++i)
             if (s.seq[(size_t) i] < 0) return Restored::other;
+        prune_dead_cow_prefixes();
         for (PinnedEntry& p : pinned_) {
             if (len(p.slot) == at && std::equal(p.slot.seq.begin(), p.slot.seq.end(), s.seq.begin()) &&
                 has_mark(p.slot, at)) {
@@ -572,7 +612,7 @@ public:
         for (size_t i = 0; i < auto_prefixes_.size(); ++i) {
             PinnedEntry& p = auto_prefixes_[i];
             if (len(p.slot) != at || !std::equal(p.slot.seq.begin(), p.slot.seq.end(), s.seq.begin())) continue;
-            if (!p.disk_lazy && has_mark(p.slot, at)) {
+            if (!p.disk_lazy && (p.cow_id == 0 || cow_has(p.cow_id)) && has_mark(p.slot, at)) {
                 p.stamp = ++clock_;
                 if (existing_disk_path) *existing_disk_path = p.disk_path;
                 return Restored::ok;
@@ -583,6 +623,55 @@ public:
             }
         }
         if (!has_mark(s, at)) return Restored::other;
+
+        size_t* keep_ptr = lazy_idx < auto_prefixes_.size() ? &lazy_idx : nullptr;
+
+        // Direct CoW page-table snapshot path (BasinKV paged pool): zero host KV copy, zero GPU index rebuild.
+        if (cow_supported()) {
+            std::vector<const Blob*> cur_blobs;
+            for (const Checkpoint& m : s.marks)
+                if (m.pos <= at && m.state) cur_blobs.push_back(m.state.get());
+            std::sort(cur_blobs.begin(), cur_blobs.end());
+            cur_blobs.erase(std::unique(cur_blobs.begin(), cur_blobs.end()), cur_blobs.end());
+            if (!fit_auto_pins(cur_blobs, 0, keep_ptr)) return Restored::memory;
+            const uint64_t cid = cow_capture(at);
+            if (cid != 0) {
+                const size_t idx_bytes = cow_bytes(cid);
+                const size_t budget = (size_t) o_.auto_prefix_mib << 20;
+                const auto& auto_admit = o_.auto_prefix_admit ? o_.auto_prefix_admit : o_.admit;
+                if (idx_bytes > budget || (auto_admit && !auto_admit(idx_bytes)) ||
+                    !fit_auto_pins(cur_blobs, idx_bytes, keep_ptr)) {
+                    cow_release(cid);
+                    return Restored::memory;
+                }
+                Slot in;
+                in.seq.assign(s.seq.begin(), s.seq.begin() + (std::ptrdiff_t) at);
+                in.prompt = at;
+                for (const Checkpoint& m : s.marks)
+                    if (m.pos <= at && m.state) in.marks.push_back(m);
+                const size_t entry_bytes = slot_bytes(in) + idx_bytes;
+                if (keep_ptr) {
+                    PinnedEntry& entry = auto_prefixes_[lazy_idx];
+                    cow_release(entry.cow_id);
+                    entry.slot = std::move(in);
+                    entry.cow_id = cid;
+                    entry.disk_lazy = false;
+                    entry.stamp = ++clock_;
+                    if (existing_disk_path) *existing_disk_path = entry.disk_path;
+                    if (captured_new) *captured_new = entry.disk_path.empty();
+                } else {
+                    auto_prefixes_.push_back(
+                        {"", /*resident=*/false, ++clock_, std::move(in), "", /*disk_lazy=*/false, cid});
+                    if (captured_new) *captured_new = true;
+                }
+                if (o_.log) {
+                    std::fprintf(o_.log,
+                                 "strata-poly: shared prefix cache: captured %lld tokens (CoW, %zu MiB); slots=%zu bytes=%zu MiB\n",
+                                 (long long) at, entry_bytes >> 20, auto_prefixes_.size(), auto_prefix_bytes_locked() >> 20);
+                }
+                return Restored::ok;
+            }
+        }
 
         const size_t row = e_.row_bytes();
         const int64_t saved_from = saved(s);
@@ -600,7 +689,7 @@ public:
         std::sort(cur_blobs.begin(), cur_blobs.end());
         cur_blobs.erase(std::unique(cur_blobs.begin(), cur_blobs.end()), cur_blobs.end());
 
-        size_t* keep_ptr = lazy_idx < auto_prefixes_.size() ? &lazy_idx : nullptr;
+        keep_ptr = lazy_idx < auto_prefixes_.size() ? &lazy_idx : nullptr;
         if (!fit_auto_pins(cur_blobs, tail_bytes, keep_ptr)) return Restored::memory;
 
         const BlobPtr tail = saved_from < at ? blob(tail_bytes) : nullptr;
@@ -620,13 +709,15 @@ public:
         const size_t entry_bytes = slot_bytes(in);
         if (keep_ptr) {
             PinnedEntry& entry = auto_prefixes_[lazy_idx];
+            cow_release(entry.cow_id);
+            entry.cow_id = 0;
             entry.slot = std::move(in);
             entry.disk_lazy = false;
             entry.stamp = ++clock_;
             if (existing_disk_path) *existing_disk_path = entry.disk_path;
             if (captured_new) *captured_new = entry.disk_path.empty();
         } else {
-            auto_prefixes_.push_back({"", /*resident=*/false, ++clock_, std::move(in), "", /*disk_lazy=*/false});
+            auto_prefixes_.push_back({"", /*resident=*/false, ++clock_, std::move(in), "", /*disk_lazy=*/false, 0});
             if (captured_new) *captured_new = true;
         }
         if (o_.log) {
@@ -663,7 +754,8 @@ public:
         lazy_slot.prompt = at;
         lazy_slot.marks.push_back({at, nullptr});
         lazy_slot.stamp = st;
-        auto_prefixes_.push_back({"", /*resident=*/false, st, std::move(lazy_slot), std::move(disk_path), /*disk_lazy=*/true});
+        auto_prefixes_.push_back(
+            {"", /*resident=*/false, st, std::move(lazy_slot), std::move(disk_path), /*disk_lazy=*/true, 0});
         return true;
     }
     /// Record the persisted `.bin` path on an existing auto-prefix entry so clear_auto_prefixes() dehydrates it cleanly.
@@ -720,6 +812,7 @@ public:
                 }
                 ++it;
             } else {
+                cow_release(it->cow_id);
                 it = auto_prefixes_.erase(it);
                 ++erased;
             }
@@ -745,6 +838,7 @@ public:
             if (pinned_[i].name != name) continue;
             PinnedEntry old = std::move(pinned_[i]);
             pinned_.erase(pinned_.begin() + (std::ptrdiff_t) i);
+            cow_release(old.cow_id);
             release_unpinned_blobs(old);
             return true;
         }
@@ -754,7 +848,10 @@ public:
         std::lock_guard<std::recursive_mutex> lk(m_);
         auto old = std::move(pinned_);
         pinned_.clear();
-        for (const PinnedEntry& p : old) release_unpinned_blobs(p);
+        for (const PinnedEntry& p : old) {
+            cow_release(p.cow_id);
+            release_unpinned_blobs(p);
+        }
     }
     size_t pinned_count() const {
         std::lock_guard<std::recursive_mutex> lk(m_);
@@ -898,12 +995,61 @@ private:
         Slot slot;
         std::string disk_path;
         bool disk_lazy = false;
+        uint64_t cow_id = 0;
     };
+    bool cow_supported() const {
+        if constexpr (detail::HasCowPrefixApi<E>::value) return e_.supports_cow_prefix();
+        return false;
+    }
+    uint64_t cow_capture(int64_t at) {
+        if constexpr (detail::HasCowPrefixApi<E>::value) return e_.capture_cow_prefix(at);
+        (void) at;
+        return 0;
+    }
+    bool cow_mount(uint64_t id, int64_t at) {
+        if constexpr (detail::HasCowPrefixApi<E>::value) return e_.mount_cow_prefix(id, at);
+        (void) id; (void) at;
+        return false;
+    }
+    bool cow_has(uint64_t id) const {
+        if constexpr (detail::HasCowPrefixApi<E>::value) return e_.has_cow_prefix(id);
+        (void) id;
+        return false;
+    }
+    size_t cow_bytes(uint64_t id) const {
+        if constexpr (detail::HasCowPrefixApi<E>::value) return e_.cow_prefix_bytes(id);
+        (void) id;
+        return 0;
+    }
+    void cow_release(uint64_t id) {
+        if constexpr (detail::HasCowPrefixApi<E>::value) {
+            if (id != 0) e_.release_cow_prefix(id);
+        } else {
+            (void) id;
+        }
+    }
+    void prune_dead_cow_prefixes() {
+        for (auto it = auto_prefixes_.begin(); it != auto_prefixes_.end();) {
+            if (it->cow_id != 0 && !cow_has(it->cow_id)) {
+                if (!it->disk_path.empty()) {
+                    it->cow_id = 0;
+                    dehydrate_auto_entry(*it);
+                    ++it;
+                } else {
+                    it = auto_prefixes_.erase(it);
+                }
+            } else {
+                ++it;
+            }
+        }
+    }
     struct Held {
         size_t count = 0, bytes = 0;
     };
 
-    static void dehydrate_auto_entry(PinnedEntry& entry) {
+    void dehydrate_auto_entry(PinnedEntry& entry) {
+        cow_release(entry.cow_id);
+        entry.cow_id = 0;
         const int64_t n = len(entry.slot);
         entry.slot.prompt = n;
         entry.slot.marks.clear();
@@ -968,9 +1114,12 @@ private:
         size_t total = 0;
         for (const Blob* b : seen)
             if (!is_pinned_blob(b)) total += b->bytes();
+        for (const PinnedEntry& p : auto_prefixes_)
+            if (!p.disk_lazy && p.cow_id != 0) total += cow_bytes(p.cow_id);
         return total;
     }
-    bool fit_auto_pins(const std::vector<const Blob*>& cur_blobs, size_t tail_bytes, size_t* keep_idx = nullptr) {
+    bool fit_auto_pins(const std::vector<const Blob*>& cur_blobs, size_t tail_bytes, size_t* keep_idx = nullptr,
+                       std::vector<bool>* skip_flags = nullptr) {
         if (o_.auto_prefix_mib < 1 || o_.auto_prefix_slots < 1) return false;
         const size_t budget = (size_t) o_.auto_prefix_mib << 20;
         size_t alone = tail_bytes;
@@ -990,7 +1139,10 @@ private:
                     victim = i;
             }
             if (victim == auto_prefixes_.size()) return false;
+            cow_release(auto_prefixes_[victim].cow_id);
             auto_prefixes_.erase(auto_prefixes_.begin() + (std::ptrdiff_t) victim);
+            if (skip_flags && victim < skip_flags->size())
+                skip_flags->erase(skip_flags->begin() + (std::ptrdiff_t) victim);
             if (keep_idx && victim < *keep_idx) --(*keep_idx);
         }
 
@@ -998,6 +1150,7 @@ private:
             std::vector<const Blob*> seen;
             for (const Blob* b : cur_blobs)
                 if (b) seen.push_back(b);
+            size_t cow_total = 0;
             for (size_t i = 0; i < auto_prefixes_.size(); ++i) {
                 if (keep_idx && i == *keep_idx) continue;
                 const PinnedEntry& p = auto_prefixes_[i];
@@ -1006,10 +1159,11 @@ private:
                     if (m.state) seen.push_back(m.state.get());
                 for (const Rows& r : p.slot.rows)
                     if (r.blob) seen.push_back(r.blob.get());
+                if (p.cow_id != 0) cow_total += cow_bytes(p.cow_id);
             }
             std::sort(seen.begin(), seen.end());
             seen.erase(std::unique(seen.begin(), seen.end()), seen.end());
-            size_t total = tail_bytes;
+            size_t total = tail_bytes + cow_total;
             for (const Blob* b : seen)
                 if (!is_pinned_blob(b)) total += b->bytes();
             return total;
@@ -1026,13 +1180,16 @@ private:
             if (!auto_prefixes_[victim].disk_path.empty()) {
                 dehydrate_auto_entry(auto_prefixes_[victim]);
             } else {
+                cow_release(auto_prefixes_[victim].cow_id);
                 auto_prefixes_.erase(auto_prefixes_.begin() + (std::ptrdiff_t) victim);
+                if (skip_flags && victim < skip_flags->size())
+                    skip_flags->erase(skip_flags->begin() + (std::ptrdiff_t) victim);
                 if (keep_idx && victim < *keep_idx) --(*keep_idx);
             }
         }
         return true;
     }
-    DiskPrefixLoad hydrate_disk_auto_prefix(size_t& idx) {
+    DiskPrefixLoad hydrate_disk_auto_prefix(size_t& idx, std::vector<bool>* skip_flags = nullptr) {
         if (idx >= auto_prefixes_.size() || !o_.load_disk_prefix) return DiskPrefixLoad::corrupt;
         const Clock::time_point t0 = Clock::now();
         const std::string path = auto_prefixes_[idx].disk_path;
@@ -1106,8 +1263,9 @@ private:
             if (r.blob) staged_blobs.push_back(r.blob.get());
         std::sort(staged_blobs.begin(), staged_blobs.end());
         staged_blobs.erase(std::unique(staged_blobs.begin(), staged_blobs.end()), staged_blobs.end());
-        if (!fit_auto_pins(staged_blobs, 0, &idx)) return DiskPrefixLoad::memory;
+        if (!fit_auto_pins(staged_blobs, 0, &idx, skip_flags)) return DiskPrefixLoad::memory;
 
+        auto_prefixes_[idx].cow_id = 0;
         auto_prefixes_[idx].slot = std::move(staged);
         auto_prefixes_[idx].disk_lazy = false;
         auto_prefixes_[idx].stamp = clock_;
@@ -1169,6 +1327,7 @@ private:
             if (victim == pinned_.size()) return false;
             PinnedEntry gone = std::move(pinned_[victim]);
             pinned_.erase(pinned_.begin() + (std::ptrdiff_t) victim);
+            cow_release(gone.cow_id);
             release_unpinned_blobs(gone);
             if (o_.log)
                 std::fprintf(o_.log, "strata-poly: pinned prefix '%s' evicted (%lld tokens) to stay within %lld MiB\n",
@@ -1245,8 +1404,27 @@ private:
     // The engine takes a copy of the pinned conversation's first `at` tokens, a checkpoint of it, and the pinned one
     // stays as it is.  The conversation that leaves is parked if it can be.  The rows it has from the pinned one's
     // blobs are in the caches already: a chat that began as such a copy gives way to the next one without a copy.
-    int64_t from_pinned(const Slot& p, int64_t at, const char* note = " (pinned)") {
+    int64_t from_pinned(const Slot& p, int64_t at, const char* note = " (pinned)", uint64_t cow_id = 0) {
         const Clock::time_point t0 = Clock::now();
+        if (cow_id != 0) {
+            if (!cur().seq.empty() && park(slots_.size())) cur_ = take(cur_);
+            if (!cow_mount(cow_id, at)) {
+                slots_[cur_] = Slot{};
+                e_.reset();
+                return 0;
+            }
+            e_.load_state(state_at(p, at), at);
+            Slot c;
+            c.seq.assign(p.seq.begin(), p.seq.begin() + (std::ptrdiff_t) at);
+            c.prompt = at;
+            for (const Checkpoint& m : p.marks)
+                if (m.pos <= at) c.marks.push_back(m);
+            while (c.marks.size() > (size_t) std::max(o_.checkpoints, 0)) c.marks.erase(c.marks.begin());
+            c.stamp = clock_;
+            slots_[cur_] = std::move(c);
+            say("restored", at, t0, slots_.size(), " (shared prefix) [CoW]");
+            return at;
+        }
         int64_t have = 0;
         for (size_t k = 0; k < p.rows.size() && k < cur().rows.size() && p.rows[k].blob == cur().rows[k].blob; ++k) {
             have = p.rows[k].first + std::min(p.rows[k].keep, cur().rows[k].keep);

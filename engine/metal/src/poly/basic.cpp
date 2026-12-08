@@ -51,7 +51,7 @@ void element(const BasicArgs& a, void* stream) {
     A modes[4] = {A::RW, A::RW, A::RW, A::RW};
     size_t sizes[4] = {};
     size_t nptrs = 4;
-    if (a.kind == 0) {
+    if (a.kind == 0 || a.kind == 10) {
         nptrs = 2; modes[0] = A::R; modes[1] = A::W;
         sizes[0] = 2ULL * a.count; sizes[1] = 4ULL * a.count;
     } else if (a.kind == 1) {
@@ -150,6 +150,9 @@ void gemv_bf16(const uint16_t* w, const float* x, float* y, int ni, int no, int 
 void bf16_to_f32(const uint16_t* w, float* y, size_t n, void* stream) {
     BasicArgs a{{w, y}}; a.count = n; element(a, stream);
 }
+void f16_to_f32(const uint16_t* w, float* y, size_t n, void* stream) {
+    BasicArgs a{{w, y}}; a.count = n; a.kind = 10; element(a, stream);
+}
 void axpy(const float* x, float scale, float* y, int n, bool add, void* stream) {
     BasicArgs a{{x, y}}; a.count = std::max(n, 0); a.kind = add ? 2 : 1; a.scale = scale; element(a, stream);
 }
@@ -162,26 +165,29 @@ void add_bias(const float* b, float* y, int n, int rows, void* stream) {
 }
 namespace {
 struct ConvArgs {
-    const void* x; void* state; const void* w; void* out; void* snap;
+    const void* x; void* state; const void* w; void* out; void* snap; void* snap_ovf;
     uint64_t stride;
     int channels, rows, kind;
     uint32_t snaps;
+    int snap_fmt, pad;
 };
-static_assert(sizeof(ConvArgs) == 64);
+static_assert(sizeof(ConvArgs) == 80);
 void convolution(const float* x, float* state, const float* w, float* out, int channels, int rows,
-                 void* stream, float* snap, size_t stride, unsigned snaps, int kind) {
+                 void* stream, void* snap, size_t stride, unsigned snaps, int kind,
+                 int snap_fmt = 0, uint32_t* snap_ovf = nullptr) {
     if (rows <= 0 || channels <= 0) return;
-    ConvArgs a{x,state,w,out,snap,stride,channels,rows,kind,snaps};
-    const void* refs[]={x,state,w,out,snap};
+    void* ovf = (snap && snaps && snap_fmt == 1) ? static_cast<void*>(snap_ovf) : nullptr;
+    ConvArgs a{x,state,w,out,snap,ovf,stride,channels,rows,kind,snaps,snap_fmt,0};
+    const void* refs[6]={x,state,w,out,snap,ovf};
     const size_t x_b = 4ULL * size_t(channels) * size_t(rows) * (kind ? 1ULL : 3ULL);
     const size_t s_b = 4ULL * size_t(channels) * (kind ? 3ULL : 2ULL);
     const size_t w_b = 4ULL * size_t(channels) * (kind ? 4ULL : 3ULL);
     const size_t o_b = 4ULL * size_t(channels) * size_t(rows);
-    const gpu::metal::Access modes[5] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
-                                          gpu::metal::Access::W, gpu::metal::Access::W};
-    const size_t sizes[5] = {x_b, s_b, w_b, o_b, 0ULL};
+    const gpu::metal::Access modes[6] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+                                          gpu::metal::Access::W, gpu::metal::Access::W, gpu::metal::Access::RW};
+    const size_t sizes[6] = {x_b, s_b, w_b, o_b, 0ULL, ovf ? 4ULL : 0ULL};
     launch("poly_conv", a, stream, {uint32_t((channels+255)/256),uint32_t(rows),1}, 256,
-           {refs, 5, true, nullptr, modes, sizes});
+           {refs, ovf ? 6u : (snap ? 5u : 4u), true, nullptr, modes, sizes});
     const void* refs_st[2] = {x, state};
     const gpu::metal::Access m_st[2] = {gpu::metal::Access::R, gpu::metal::Access::RW};
     const size_t s_st[2] = {x_b, s_b};
@@ -194,13 +200,15 @@ void shortconv(const float* x, float* state, const float* w, float* out, int cha
     convolution(x,state,w,out,channels,rows,stream,snap,stride,snaps,0);
 }
 void conv4_silu(const float* x, float* state, const float* w, float* out, int channels, int rows,
-               void* stream, float* snap, size_t stride, unsigned snaps) {
-    convolution(x,state,w,out,channels,rows,stream,snap,stride,snaps,1);
+               void* stream, void* snap, size_t stride, unsigned snaps, int snap_fmt, uint32_t* snap_ovf) {
+    convolution(x,state,w,out,channels,rows,stream,snap,stride,snaps,1,snap_fmt,snap_ovf);
 }
 void route_rows(const float* logits, int experts, int used, int rows, int gate, float in_scale,
-                const float* bias, const float* escale, bool norm, float w_scale, int32_t* ids, float* weights, void* stream) {
+                const float* bias, const float* escale, bool norm, float w_scale, int32_t* ids, float* weights,
+                void* stream, int bias_from_rank) {
     if (rows <= 0) return;
-    if (experts < 1 || experts > 512 || used < 1 || used > 32 || used > experts || gate < 0 || gate > 4)
+    if (experts < 1 || experts > 512 || used < 1 || used > 32 || used > experts || gate < 0 || gate > 4 ||
+        bias_from_rank < 0 || bias_from_rank > used)
         throw std::invalid_argument("invalid Metal expert routing shape");
     auto map_ptr = [](const void* ptr) -> const void* {
         if (!ptr) return nullptr;
@@ -214,9 +222,10 @@ void route_rows(const float* logits, int experts, int used, int rows, int gate, 
         int experts, used, rows, gate;
         float in_scale, w_scale;
         int norm;
+        int bias_from_rank;
     } a{map_ptr(logits), map_ptr(bias), map_ptr(escale),
         const_cast<void*>(map_ptr(ids)), const_cast<void*>(map_ptr(weights)),
-        experts, used, rows, gate, in_scale, w_scale, norm};
+        experts, used, rows, gate, in_scale, w_scale, norm, bias_from_rank};
     static_assert(sizeof(Args) == 72);
     const void* refs[] = {a.logits, a.bias, a.escale, a.ids, a.weights};
     const gpu::metal::Access modes[5] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
@@ -224,6 +233,46 @@ void route_rows(const float* logits, int experts, int used, int rows, int gate, 
     const size_t sizes[5] = {4ULL * size_t(experts) * size_t(rows), 4ULL * size_t(experts), 4ULL * size_t(experts),
                              4ULL * size_t(used) * size_t(rows), 4ULL * size_t(used) * size_t(rows)};
     launch("poly_route",a,stream,{uint32_t(rows),1,1},32,{refs,5,true,nullptr,modes,sizes});
+}
+void route_rows_consensus(const float* logits, const void* const* slots, int experts, int used, int rows,
+                          float in_scale, float vram_bias, float consensus_bias, int bias_from_rank, bool norm,
+                          float w_scale, int32_t* ids, float* weights, void* stream) {
+    if (rows <= 0) return;
+    if (experts < 1 || experts > 512 || used < 1 || used > 32 || used > experts ||
+        bias_from_rank < 0 || bias_from_rank > used)
+        throw std::invalid_argument("invalid Metal consensus expert routing shape");
+    auto map_ptr = [](const void* ptr) -> const void* {
+        if (!ptr) return nullptr;
+        void* mapped = nullptr;
+        auto rc = gpu::host_device_pointer_raw(&mapped, const_cast<void*>(ptr));
+        if (rc != gpu::kSuccess) throw std::runtime_error(gpu::error_string(rc));
+        return mapped;
+    };
+    struct Args {
+        const void* logits; const void* slots; void* ids; void* weights;
+        int experts, used, rows, bias_from_rank;
+        float in_scale, vram_bias, consensus_bias, w_scale;
+        int norm;
+        int pad;
+    };
+    static_assert(sizeof(Args) == 72);
+    const void* mapped_slots = map_ptr(slots);
+    for (int r0 = 0; r0 < rows; r0 += 16) {
+        const int m = std::min(16, rows - r0);
+        Args a{map_ptr(logits + size_t(r0) * size_t(experts)),
+               mapped_slots,
+               const_cast<void*>(map_ptr(ids + size_t(r0) * size_t(used))),
+               const_cast<void*>(map_ptr(weights + size_t(r0) * size_t(used))),
+               experts, used, m, bias_from_rank, in_scale, vram_bias, consensus_bias, w_scale, norm ? 1 : 0, 0};
+        const void* refs[] = {a.logits, a.slots, a.ids, a.weights};
+        const gpu::metal::Access modes[4] = {gpu::metal::Access::R, gpu::metal::Access::R,
+                                             gpu::metal::Access::W, gpu::metal::Access::W};
+        const size_t sizes[4] = {4ULL * size_t(experts) * size_t(m),
+                                 a.slots ? 8ULL * size_t(experts) : 0ULL,
+                                 4ULL * size_t(used) * size_t(m),
+                                 4ULL * size_t(used) * size_t(m)};
+        launch("poly_route_consensus", a, stream, {1, 1, 1}, uint32_t(m * 32), {refs, 4, true, nullptr, modes, sizes});
+    }
 }
 void* blas_create(void* stream) { return new void*(stream); }
 void blas_destroy(void* blas) { delete static_cast<void**>(blas); }
