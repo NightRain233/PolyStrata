@@ -40,6 +40,8 @@ const char* const kUsage =
     "  --tail-skip N            skip cold experts ranked >= N (requires --chunk-size < 32)\n"
     "  --skip-weight F          skip cold experts below router weight share F (requires --chunk-size < 32)\n"
     "  --route-top N            drop routed experts from rank N onward (requires --chunk-size < 32)\n"
+    "  --tail-renorm            renormalize remaining experts' weights after pruning (STRATA_TAIL_RENORM=1)\n"
+    "  --no-tail-renorm         disable tail renormalization (default)\n"
     "  --cold-lut               repack RAM-resident cold experts to T-MAC LUT\n"
     "  --cold-q2-lut            quantize & repack RAM-resident cold experts to 2-bit T-MAC LUT\n"
     "  --defer-rank N|off       defer cold experts ranked >= N (requires --chunk-size 1)\n"
@@ -267,6 +269,8 @@ int main(int argc, char** argv) {
             else if (a == "--tail-skip") o.tail_skip = number(a, val(), 0);
             else if (a == "--skip-weight") o.skip_weight = real_num(a, val(), 0.f, 1.f);
             else if (a == "--route-top") o.route_top = number(a, val(), 0);
+            else if (a == "--tail-renorm") o.tail_renorm = true;
+            else if (a == "--no-tail-renorm") o.tail_renorm = false;
             else if (a == "--cold-lut") o.cold_lut = true;
             else if (a == "--cold-q2-lut") o.cold_q2_lut = true;
             else if (a == "--defer-rank") {

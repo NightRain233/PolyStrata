@@ -4152,6 +4152,17 @@ void Engine::load(const Options& o) {
     if (opt_.route_top < 0) throw std::runtime_error("--route-top cannot be negative");
     if (!(opt_.skip_weight >= 0.f && opt_.skip_weight < 1.f))
         throw std::runtime_error("--skip-weight is a share of a token's experts' weight: 0 (off) up to below 1");
+    if (const char* v = std::getenv("STRATA_TAIL_RENORM"); v && *v) {
+        std::string s(v);
+        for (char& c : s) c = (char) std::tolower((unsigned char) c);
+        if (s == "1" || s == "true" || s == "on") opt_.tail_renorm = true;
+        else if (s == "0" || s == "false" || s == "off") opt_.tail_renorm = false;
+        else throw std::runtime_error(std::string("invalid STRATA_TAIL_RENORM (expected 0/1/on/off): ") + v);
+    }
+    if (opt_.tail_renorm && opt_.skip_weight <= 0.f && opt_.tail_skip == 0 && opt_.route_top == 0) {
+        std::fprintf(stderr,
+                     "strata-poly: --tail-renorm enabled without --skip-weight, --tail-skip, or --route-top (no-op)\n");
+    }
     if (!(opt_.cache_bias >= 0.f && opt_.cache_bias <= 16.f))
         throw std::runtime_error("--cache-bias is added to a router score: 0 (off) up to 16");
     if (opt_.dump || std::min(opt_.prompt_batch, opt_.max_context) == 1) opt_.window = 1;
@@ -6663,6 +6674,10 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
         int n_far = 0;
 #endif
         float host_rel[kCpuRows * kMaxUsed];   // and its weight's share of its token's experts' weight
+        float host_w[kCpuRows * kMaxUsed];     // pre-scale weight for opt-in --tail-renorm
+        float w_orig[kCpuRows]{};
+        float w_kept[kCpuRows]{};
+        bool pruned[kCpuRows]{};
         int n_host = 0, n_cached = 0;
         // A row's routing is a softmax over every expert and a search for the likeliest: 3.4 us a row of Qwen3.6's
         // 256, which on this thread was 27 us of a step's half of 8 rows.  The workers take a row each, as a prompt's
@@ -6689,19 +6704,30 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
             workers_->run(m, route_row);
         else
             for (int t = 0; t < m; ++t) route_row(t);
+        const float* esc = (opt_.tail_renorm || opt_.skip_weight > 0.f) ? expert_route_scale(il) : nullptr;
+        const auto raw_prob = [&](int id, float wk) -> float {
+            if (esc && id >= 0 && id < n_expert_) {
+                const float s = esc[(size_t) id];
+                return (s != 0.f && std::isfinite(s)) ? (wk / s) : 0.f;
+            }
+            return wk;
+        };
         for (int t = 0; t < m; ++t) {
             const int* ids = ids_of[t];
             const float* w = w_of[t];
             float w_all = 0.f;
-            for (int k = 0; k < n_used_; ++k) w_all += w[k];
+            for (int k = 0; k < n_used_; ++k) w_all += raw_prob(ids[k], w[k]);
+            w_orig[t] = w_all;
             for (int k = 0; k < n_used_; ++k) {
                 // a block of guesses routed among fewer experts than a token takes: the rest weigh nothing
                 if (block_pass_ && w[k] == 0.f) continue;
                 if (opt_.route_top > 0 && k >= opt_.route_top) {   // --route-top: the token's last places
                     ++stats_.tail_experts;
+                    pruned[t] = true;
                     continue;
                 }
-                host_rel[n_host] = w_all > 0.f ? w[k] / w_all : 1.f;
+                const float rk = raw_prob(ids[k], w[k]);
+                host_rel[n_host] = w_all > 0.f ? rk / w_all : 1.f;
                 const size_t e = (size_t) ids[k];
                 // a block's guesses are not the answer's tokens: the cache is not filled by them
                 if (!block_pass_) {
@@ -6712,21 +6738,25 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                 const float we = L.h_s_down.empty() ? w[k] : w[k] * L.h_s_down[e];
                 if (const uint8_t* s = L.slot[e]) {
                     cached[n_cached++] = {s, we, at + t, (int) e};
+                    w_kept[t] += rk;
                     continue;
                 }
                 if (const uint8_t* s = aheads ? ahead_of(il, (int) e, read) : nullptr) {
                     cached[n_cached++] = {s, we, at + t, (int) e};
+                    w_kept[t] += rk;
                     ++stats_.ahead_used;
                     continue;
                 }
 #if !defined(STRATA_GPU_METAL)
                 if (const uint8_t* s = ecard_ ? ecard_->slot(il, (int) e) : nullptr) {
                     card2[n_far++] = {s, we, t, (int) e};
+                    w_kept[t] += rk;
                     continue;
                 }
 #endif
                 host_e[n_host] = (int32_t) e;
                 host_k[n_host] = k;
+                host_w[n_host] = rk;
                 const float gs = L.h_s_gate.empty() ? 1.f : L.h_s_gate[e], us = L.h_s_up.empty() ? 1.f : L.h_s_up[e];
                 if (const uint8_t* m = mirror(il, (int) e))
                     host[n_host++] = {m, m + L.gu_bytes, m + L.gu2(), we, t, gs, us};
@@ -6736,7 +6766,8 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
             }
         }
         // Strata's STRATA_ROUTE_TAIL_SKIP: an expert outside VRAM that every token here ranks at tail_skip or later
-        // adds little to any of them, so it is not computed.  The others keep the weights the router gave them.
+        // adds little to any of them, so it is not computed.  The others keep the weights the router gave them
+        // unless opt-in --tail-renorm is enabled to preserve original routing weight sum.
         // Options::skip_weight in place of the places: one whose weight is under that share of its token's experts'
         // weight, for every token here.  It keeps an expert the router weighs high at any place, and leaves out one it
         // weighs low at any place, so for the same change of the answers it leaves out more (docs/BACKENDS.md).
@@ -6746,8 +6777,14 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
             for (int i = 0; i < n_host; ++i) {
                 bool low = true;
                 for (int j = 0; j < n_host && low; ++j) low = host_e[j] != host_e[i] || host_rel[j] < opt_.skip_weight;
-                if (low) ++stats_.tail_experts;
-                else kept_e[kept] = host_e[i], host[kept++] = host[i];
+                if (low) {
+                    ++stats_.tail_experts;
+                    pruned[host[i].row] = true;
+                } else {
+                    kept_e[kept] = host_e[i];
+                    host_w[kept] = host_w[i];
+                    host[kept++] = host[i];
+                }
             }
             n_host = kept;
             std::copy(kept_e, kept_e + kept, host_e);
@@ -6756,11 +6793,51 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
             for (int i = 0; i < n_host; ++i) {
                 bool low = true;
                 for (int j = 0; j < n_host && low; ++j) low = host_e[j] != host_e[i] || host_k[j] >= opt_.tail_skip;
-                if (low) ++stats_.tail_experts;
-                else kept_e[kept] = host_e[i], host[kept++] = host[i];
+                if (low) {
+                    ++stats_.tail_experts;
+                    pruned[host[i].row] = true;
+                } else {
+                    kept_e[kept] = host_e[i];
+                    host_w[kept] = host_w[i];
+                    host[kept++] = host[i];
+                }
             }
             n_host = kept;
             std::copy(kept_e, kept_e + kept, host_e);
+        }
+        if (opt_.tail_renorm) {
+            for (int i = 0; i < n_host; ++i) w_kept[host[i].row] += host_w[i];
+            float scale[kCpuRows];
+            bool any_scale = false;
+            for (int t = 0; t < m; ++t) {
+                float sc = 1.f;
+                const float wo = w_orig[t], wk = w_kept[t];
+                if (pruned[t] && std::isfinite(wo) && std::isfinite(wk) && wo > 0.f && wk > 0.f) {
+                    const float denom = std::max(wk, 6.103515625e-5f * wo);
+                    const float ratio = wo / denom;
+                    if (std::isfinite(ratio) && ratio > 0.f) {
+                        sc = ratio;
+                        any_scale = true;
+                    }
+                }
+                scale[t] = sc;
+            }
+            if (any_scale) {
+                for (int i = 0; i < n_cached; ++i) {
+                    const float sc = scale[cached[i].row - at];
+                    if (sc != 1.f) cached[i].w *= sc;
+                }
+#if !defined(STRATA_GPU_METAL)
+                for (int i = 0; i < n_far; ++i) {
+                    const float sc = scale[card2[i].row];
+                    if (sc != 1.f) card2[i].w *= sc;
+                }
+#endif
+                for (int i = 0; i < n_host; ++i) {
+                    const float sc = scale[host[i].row];
+                    if (sc != 1.f) host[i].weight *= sc;
+                }
+            }
         }
         // The miss the most tokens here chose goes up from the mirror now, ahead of the card's experts, and the card
         // computes it in the CPU's place: the CPU's share of a call costs it most where it is one expert more, and
@@ -7080,12 +7157,13 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
     std::vector<CpuExpert> host;
     std::vector<Cached> cached;
     std::vector<int32_t> host_e, host_k;
-    std::vector<float> host_rel;
+    std::vector<float> host_rel, host_w;
     host.reserve((size_t) n * n_used_);
     cached.reserve((size_t) n * n_used_);
     host_e.reserve((size_t) n * n_used_);
     host_k.reserve((size_t) n * n_used_);
     host_rel.reserve((size_t) n * n_used_);
+    host_w.reserve((size_t) n * n_used_);
 #if !defined(STRATA_GPU_METAL)
     std::vector<ExpertCard::Job> card2;
 #endif
@@ -7111,18 +7189,32 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
     if (spread) workers_->run(n, route_row);
     else for (int t = 0; t < n; ++t) route_row(t);
 
+    float w_orig[kDeferMaxRows]{};
+    float w_kept[kDeferMaxRows]{};
+    bool pruned[kDeferMaxRows]{};
+    const float* esc = (opt_.tail_renorm || opt_.skip_weight > 0.f) ? expert_route_scale(il) : nullptr;
+    const auto raw_prob = [&](int id, float wk) -> float {
+        if (esc && id >= 0 && id < n_expert_) {
+            const float s = esc[(size_t) id];
+            return (s != 0.f && std::isfinite(s)) ? (wk / s) : 0.f;
+        }
+        return wk;
+    };
     for (int t = 0; t < n; ++t) {
         const int* ids = ids_of[t];
         const float* w = w_of[t];
         float w_all = 0.f;
-        for (int k = 0; k < n_used_; ++k) w_all += w[k];
+        for (int k = 0; k < n_used_; ++k) w_all += raw_prob(ids[k], w[k]);
+        w_orig[t] = w_all;
         for (int k = 0; k < n_used_; ++k) {
             if (block_pass_ && w[k] == 0.f) continue;
             if (opt_.route_top > 0 && k >= opt_.route_top) {
                 ++stats_.tail_experts;
+                pruned[t] = true;
                 continue;
             }
-            const float rel = w_all > 0.f ? w[k] / w_all : 1.f;
+            const float rk = raw_prob(ids[k], w[k]);
+            const float rel = w_all > 0.f ? rk / w_all : 1.f;
             const size_t e = (size_t) ids[k];
             if (!block_pass_) {
                 ++use_[(size_t) il * n_expert_ + e];
@@ -7131,22 +7223,26 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
             const float we = L.h_s_down.empty() ? w[k] : w[k] * L.h_s_down[e];
             if (const uint8_t* s = L.slot[e]) {
                 cached.push_back({s, we, t, (int) e});
+                w_kept[t] += rk;
                 continue;
             }
             if (const uint8_t* s = aheads ? ahead_of(il, (int) e, read) : nullptr) {
                 cached.push_back({s, we, t, (int) e});
+                w_kept[t] += rk;
                 ++stats_.ahead_used;
                 continue;
             }
 #if !defined(STRATA_GPU_METAL)
             if (const uint8_t* s = ecard_ ? ecard_->slot(il, (int) e) : nullptr) {
                 card2.push_back({s, we, t, (int) e});
+                w_kept[t] += rk;
                 continue;
             }
 #endif
             host_e.push_back((int32_t) e);
             host_k.push_back(k);
             host_rel.push_back(rel);
+            host_w.push_back(rk);
             const float gs = L.h_s_gate.empty() ? 1.f : L.h_s_gate[e], us = L.h_s_up.empty() ? 1.f : L.h_s_up[e];
             if (const uint8_t* m = mirror(il, (int) e))
                 host.push_back({m, m + L.gu_bytes, m + L.gu2(), we, t, gs, us});
@@ -7161,25 +7257,75 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
         for (int i = 0; i < n_host; ++i) {
             bool low = true;
             for (int j = 0; j < n_host && low; ++j) low = host_e[(size_t) j] != host_e[(size_t) i] || host_rel[(size_t) j] < opt_.skip_weight;
-            if (low) ++stats_.tail_experts;
-            else host_e[(size_t) kept] = host_e[(size_t) i], host_k[(size_t) kept] = host_k[(size_t) i], host[(size_t) kept++] = host[(size_t) i];
+            if (low) {
+                ++stats_.tail_experts;
+                pruned[host[(size_t) i].row] = true;
+            } else {
+                host_e[(size_t) kept] = host_e[(size_t) i];
+                host_k[(size_t) kept] = host_k[(size_t) i];
+                host_w[(size_t) kept] = host_w[(size_t) i];
+                host[(size_t) kept++] = host[(size_t) i];
+            }
         }
         n_host = kept;
         host.resize((size_t) n_host);
         host_e.resize((size_t) n_host);
         host_k.resize((size_t) n_host);
+        host_w.resize((size_t) n_host);
     } else if (opt_.tail_skip > 0) {
         int kept = 0;
         for (int i = 0; i < n_host; ++i) {
             bool low = true;
             for (int j = 0; j < n_host && low; ++j) low = host_e[(size_t) j] != host_e[(size_t) i] || host_k[(size_t) j] >= opt_.tail_skip;
-            if (low) ++stats_.tail_experts;
-            else host_e[(size_t) kept] = host_e[(size_t) i], host_k[(size_t) kept] = host_k[(size_t) i], host[(size_t) kept++] = host[(size_t) i];
+            if (low) {
+                ++stats_.tail_experts;
+                pruned[host[(size_t) i].row] = true;
+            } else {
+                host_e[(size_t) kept] = host_e[(size_t) i];
+                host_k[(size_t) kept] = host_k[(size_t) i];
+                host_w[(size_t) kept] = host_w[(size_t) i];
+                host[(size_t) kept++] = host[(size_t) i];
+            }
         }
         n_host = kept;
         host.resize((size_t) n_host);
         host_e.resize((size_t) n_host);
         host_k.resize((size_t) n_host);
+        host_w.resize((size_t) n_host);
+    }
+    if (opt_.tail_renorm) {
+        for (int i = 0; i < n_host; ++i) w_kept[host[(size_t) i].row] += host_w[(size_t) i];
+        float scale[kDeferMaxRows];
+        bool any_scale = false;
+        for (int t = 0; t < n; ++t) {
+            float sc = 1.f;
+            const float wo = w_orig[t], wk = w_kept[t];
+            if (pruned[t] && std::isfinite(wo) && std::isfinite(wk) && wo > 0.f && wk > 0.f) {
+                const float denom = std::max(wk, 6.103515625e-5f * wo);
+                const float ratio = wo / denom;
+                if (std::isfinite(ratio) && ratio > 0.f) {
+                    sc = ratio;
+                    any_scale = true;
+                }
+            }
+            scale[t] = sc;
+        }
+        if (any_scale) {
+            for (auto& c : cached) {
+                const float sc = scale[c.row];
+                if (sc != 1.f) c.w *= sc;
+            }
+#if !defined(STRATA_GPU_METAL)
+            for (auto& c : card2) {
+                const float sc = scale[c.row];
+                if (sc != 1.f) c.w *= sc;
+            }
+#endif
+            for (auto& h : host) {
+                const float sc = scale[h.row];
+                if (sc != 1.f) h.weight *= sc;
+            }
+        }
     }
     int own = -1;
     if (aheads && n_host > 0 && !up_busy()) {
@@ -7547,8 +7693,10 @@ bool Engine::metal_bell_ring_layer(Layer& L, int il, int n, int slot_idx, bool d
     L.card = 1;
     const void* const* table = d_slots_ + (size_t) il * n_expert_;
     const int defer_from = (defer_cur && opt_.defer_rank >= 0) ? std::min(opt_.defer_rank, n_used_) : n_used_;
+    const float* esc_dev = (opt_.tail_renorm || opt_.skip_weight > 0.f) ? expert_route_scale_dev(il) : nullptr;
     metal_bell_ring(table, d_ids_, d_wts_, xn_, d_bell_ids_, d_metal_bell_ + slot_idx, d_bell_x_[slot_idx & 1],
-                    il, n, n_used_, n_embd_, opt_.tail_skip, opt_.skip_weight, opt_.route_top, st_, defer_from);
+                    il, n, n_used_, n_embd_, opt_.tail_skip, opt_.skip_weight, opt_.route_top, st_, defer_from,
+                    opt_.tail_renorm, esc_dev);
     ck(gpu::metal::bell_record_signal(static_cast<gpu::Stream>(st_), (uint64_t) (2 * slot_idx + 1)),
        "metal bell signal");
     return true;
@@ -7604,12 +7752,14 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
     if (rings) {   // the doorbell: the misses to the host / second card, a token's place under --tail-skip's
         if (!block_pass_) count_picks(d_ids_, rr, n_expert_, d_use_ + (size_t) il * n_expert_, st_);
         const int skip_from = opt_.tail_skip > 0 ? opt_.tail_skip : n_used_;
+        const float* esc_dev = opt_.tail_renorm ? expert_route_scale_dev(il) : nullptr;
         if (defer_active) {
             const int defer_from = defer_cur ? std::min(opt_.defer_rank, n_used_) : n_used_;
             bell_ring_defer(table, d_ids_, d_wts_, n_used_, skip_from, defer_from, il, xn_, h_x_def_[0], h_x_def_[1],
-                            n_embd_, h_bell_, d_bell_seq_, st_, n);
+                            n_embd_, h_bell_, d_bell_seq_, st_, n, opt_.tail_renorm, esc_dev);
         } else {
-            bell_ring(table, d_ids_, d_wts_, n_used_, skip_from, il, xn_, h_x_, n_embd_, h_bell_, d_bell_seq_, st_, n);
+            bell_ring(table, d_ids_, d_wts_, n_used_, skip_from, il, xn_, h_x_, n_embd_, h_bell_, d_bell_seq_, st_, n,
+                      opt_.tail_renorm, esc_dev);
         }
         table = d_zslots_ + (size_t) il * n_expert_;
     } else if (!all_cached()) {   // card_far_: the experts it lacks, from the mirror into the staging buffer first
@@ -7747,6 +7897,7 @@ bool Engine::bell_on(int n) const {
 #else
     return (n == 1 || (ecard_ && n >= 1 && n <= kCpuRows)) && n * n_used_ <= kBellJobs && h_bell_ && !all_cached() &&
            !card_far_ && (!pool_ || ecard_) && !split_ && !block_pass_ && !opt_.dump &&
+           opt_.skip_weight <= 0.f && opt_.route_top == 0 &&
            (opt_.cache_bias <= 0.f || card_cache_bias());
 #endif
 }

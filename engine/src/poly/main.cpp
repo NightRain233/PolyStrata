@@ -2484,6 +2484,9 @@ void usage() {
                  "                         (STRATA_POLY_EXPERT_TILES=0: a launch a run of slots again)\n"
                  "  --skip-weight F        in place of --tail-skip: an expert outside VRAM that every token of a\n"
                  "                         window weighs under F of its experts' weight is left out (default 0 = off)\n"
+                 "  --tail-renorm          opt-in: renormalize surviving experts' weights after --skip-weight /\n"
+                 "                         --tail-skip / --route-top pruning to preserve original routing weight sum\n"
+                 "                         (--no-tail-renorm turns it off; STRATA_TAIL_RENORM=1 overrides)\n"
                  "  --cache-bias F         qwen35moe, qwen4exp and Inkling 2: a token's router scores (Inkling 2: its gate\n"
                  "                         plus bias) get F added for each expert in VRAM before it picks, as it\n"
                  "                         comes a few at a time; the weights stay the router's own: fewer\n"
@@ -2698,6 +2701,8 @@ int main(int argc, char** argv) {
         else if (a == "--prompt-int8") o.prompt_int8 = 1;
         else if (a == "--no-prompt-int8") o.prompt_int8 = 0;
         else if (a == "--skip-weight") o.skip_weight = (float) std::atof(val());
+        else if (a == "--tail-renorm") o.tail_renorm = true;
+        else if (a == "--no-tail-renorm") o.tail_renorm = false;
         else if (a == "--cache-bias") o.cache_bias = (float) std::atof(val());
         else if (a == "--layer-split") o.layer_split = val();
         else if (a == "--expert-gpu") o.expert_gpu = std::atoi(val());
@@ -2824,13 +2829,15 @@ int main(int argc, char** argv) {
                          o.cache_bias, o.cache_bias);
         if (o.skip_weight > 0)
             std::fprintf(stderr, "strata-poly: skip weight %.3f: an expert outside VRAM that every token of a window "
-                                 "weighs under %.1f%% of its experts' weight is left out (in place of --tail-skip)\n",
-                         o.skip_weight, 100.0 * o.skip_weight);
+                                 "weighs under %.1f%% of its experts' weight is left out (in place of --tail-skip)%s\n",
+                         o.skip_weight, 100.0 * o.skip_weight, engine.tail_renorm() ? "; tail-renorm on" : "");
         else if (o.tail_skip > 0)
             std::fprintf(stderr, "strata-poly: tail skip %d: an expert outside VRAM that every token of a window ranks "
                                  "at place %d or later among its experts is left out; STRATA_ROUTE_TAIL_SKIP=0 turns "
-                                 "it off\n",
-                         o.tail_skip, o.tail_skip + 1);
+                                 "it off%s\n",
+                         o.tail_skip, o.tail_skip + 1, engine.tail_renorm() ? "; tail-renorm on" : "");
+        else if (engine.tail_renorm() && o.route_top > 0)
+            std::fprintf(stderr, "strata-poly: route top %d with tail-renorm on\n", o.route_top);
         if (o.defer_rank >= 0)
             std::fprintf(stderr, "strata-poly: expert deferral rank %d: CPU-missed experts ranked >= %d in decode/"
                                  "verify overlap asynchronously with the next layer (STRATA_DEFER_RANK=-1 turns it off)\n",

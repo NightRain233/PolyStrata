@@ -343,17 +343,22 @@ struct ExpertBell {
 };
 /// Picks ids[0..rows*n_used) with weights w at layer `layer`: the ones whose slots[] entry is null, at a place
 /// under skip_from, go into the bell, x (rows*n floats) into hx, and the bell rings (seq[0] counts the rings;
-/// seq[1] is this one, or 0 when there is none).  One block.  CUDA and HIP.
-void bell_ring(const void* const* slots, const int32_t* ids, const float* w, int n_used, int skip_from, int layer,
-               const float* x, float* hx, int n, ExpertBell* bell, uint32_t* seq, void* stream, int rows = 1);
+/// seq[1] is this one, or 0 when there is none).  When tail_renorm is true and any cold miss is skipped by skip_from,
+/// surviving GPU hits in w[] and surviving CPU jobs in bell->w[] are renormalized per row to preserve original
+/// pre-scale routing weight sum (escale: optional per-expert post-routing scale such as Gemma 4).  One block.  CUDA and HIP.
+void bell_ring(const void* const* slots, const int32_t* ids, float* w, int n_used, int skip_from, int layer,
+               const float* x, float* hx, int n, ExpertBell* bell, uint32_t* seq, void* stream, int rows = 1,
+               bool tail_renorm = false, const float* escale = nullptr);
 /// Where seq[1] is a ring: wait until the bell's ack is that ring (or abort is set), then acc += hy (n floats).
 void bell_add(const ExpertBell* bell, const uint32_t* seq, const float* hy, float* acc, int n, void* stream);
 /// Doorbell ring with Expert Deferral: misses whose min rank across the call's rows is >= defer_from go into the
 /// deferred share (seq[3]), the rest into the immediate share (seq[1]); seq[2] (previous layer's pending deferred ring)
 /// is preserved for bell_add_defer().  Pass defer_from >= n_used on layers that must not defer (e.g. the last MoE layer).
-void bell_ring_defer(const void* const* slots, const int32_t* ids, const float* w, int n_used, int skip_from,
+/// When tail_renorm is true, surviving GPU hits in w[] and both immediate and deferred CPU jobs are renormalized per row.
+void bell_ring_defer(const void* const* slots, const int32_t* ids, float* w, int n_used, int skip_from,
                      int defer_from, int layer, const float* x, float* hx0, float* hx1, int n, ExpertBell* bell,
-                     uint32_t* seq, void* stream, int rows = 1);
+                     uint32_t* seq, void* stream, int rows = 1, bool tail_renorm = false,
+                     const float* escale = nullptr);
 /// Doorbell merge with Expert Deferral: waits for seq[2] (previous layer's deferred share in hy_def0/1, added onto
 /// def_acc) and seq[1] (current layer's immediate share in hy_imm, added onto imm_acc), then advances seq[2] = seq[3],
 /// seq[3] = 0, seq[1] = 0.
@@ -385,9 +390,14 @@ struct MetalBellSlot {
 /// Scans n * n_used picks against `table` (device pointers, null = miss), writes `bell_ids` (-1 for misses/skips),
 /// populates `slot` (partitioning surviving misses into immediate [0..n_jobs) and deferred [n_jobs..n_jobs+defer_n_jobs)
 /// when 0 <= defer_from < n_used), and copies `xn` into `bell_x` when n_jobs + defer_n_jobs > 0.
-void metal_bell_ring(const void* const* table, const int32_t* ids, const float* wts, const float* xn,
+/// When tail_renorm is true and any expert in a row is pruned (route_top / skip_weight / tail_skip), surviving GPU hit
+/// weights in `wts` and surviving CPU miss weights in `slot->job_w` are scaled in-place to preserve pre-scale weight
+/// sum (optional `escale` recovers pre-scale weights for architectures like Gemma 4).  Default tail_renorm=false leaves
+/// `wts` read-only and bit-identical.
+void metal_bell_ring(const void* const* table, const int32_t* ids, float* wts, const float* xn,
                      int32_t* bell_ids, MetalBellSlot* slot, float* bell_x, int il, int n, int n_used, int n_embd,
-                     int tail_skip, float skip_weight, int route_top, void* stream, int defer_from = -1);
+                     int tail_skip, float skip_weight, int route_top, void* stream, int defer_from = -1,
+                     bool tail_renorm = false, const float* escale = nullptr);
 /// Adds `bell_cpu` into `fo` (total_floats floats) when slot->has_cpu != 0, and optionally adds
 /// `prev_bell_cpu_def` into `fo` when prev_slot != nullptr && prev_slot->has_def_cpu != 0.
 void metal_bell_add(const MetalBellSlot* slot, const float* bell_cpu, float* fo, int total_floats, void* stream,

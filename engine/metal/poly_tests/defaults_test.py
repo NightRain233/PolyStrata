@@ -291,4 +291,31 @@ with tempfile.TemporaryDirectory() as tmp:
     _, cb_err = run(q4_path, '--cache-bias', '0.05', env=cb_env)
     assert 'cache bias 0.05' in cb_err, cb_err
 
-print('Metal defaults: effective settings, explicit equivalence, opt-outs, qwen4exp dense-requant and cache-bias')
+    # --tail-renorm (WHI-1367): default off is byte-identical to --no-tail-renorm and STRATA_TAIL_RENORM=0
+    tr_no, tr_no_err = run(q4_path, '--no-tail-renorm')
+    tr_env0, tr_env0_err = run(q4_path, env=dict(os.environ, STRATA_TAIL_RENORM='0'))
+    assert q4_def == tr_no == tr_env0
+    assert 'tail-renorm' not in q4_def_err and 'tail-renorm' not in tr_no_err and 'tail-renorm' not in tr_env0_err
+    run(q4_path, error='invalid STRATA_TAIL_RENORM', env=dict(os.environ, STRATA_TAIL_RENORM='maybe'))
+    # Partial VRAM cache: Metal doorbell vs host fallback (STRATA_METAL_BELL=0) with --skip-weight + --tail-renorm
+    part_bell_env = dict(os.environ, STRATA_GPU_EXPERTS='4', STRATA_FREEZE_EXPERTS='1')
+    part_host_env = dict(part_bell_env, STRATA_METAL_BELL='0')
+    sw_bell, sw_bell_err = run(q4_path, '--skip-weight', '0.45', '--tail-renorm', env=part_bell_env)
+    sw_host, sw_host_err = run(q4_path, '--skip-weight', '0.45', '--tail-renorm', env=part_host_env)
+    assert 'tail-renorm on' in sw_bell_err and 'tail-renorm on' in sw_host_err, (sw_bell_err, sw_host_err)
+    m_sw_bell = re.search(r'(\d+) left out', sw_bell_err)
+    m_sw_host = re.search(r'(\d+) left out', sw_host_err)
+    assert m_sw_bell and m_sw_host and int(m_sw_bell.group(1)) > 0, (sw_bell_err, sw_host_err)
+    assert m_sw_bell.group(1) == m_sw_host.group(1) and sw_bell == sw_host, (sw_bell, sw_host)
+    # Also verify STRATA_TAIL_RENORM=1 + --tail-skip + --defer-rank 0 parity between doorbell and host
+    ts_bell, ts_bell_err = run(q4_path, '--tail-skip', '1', '--defer-rank', '0',
+                               env=dict(part_bell_env, STRATA_TAIL_RENORM='1'))
+    ts_host, ts_host_err = run(q4_path, '--tail-skip', '1', '--defer-rank', '0',
+                               env=dict(part_host_env, STRATA_TAIL_RENORM='1'))
+    assert 'tail-renorm on' in ts_bell_err and 'tail-renorm on' in ts_host_err, (ts_bell_err, ts_host_err)
+    m_ts_bell = re.search(r'(\d+) left out', ts_bell_err)
+    m_ts_host = re.search(r'(\d+) left out', ts_host_err)
+    assert m_ts_bell and m_ts_host and int(m_ts_bell.group(1)) > 0, (ts_bell_err, ts_host_err)
+    assert m_ts_bell.group(1) == m_ts_host.group(1) and ts_bell == ts_host, (ts_bell, ts_host)
+
+print('Metal defaults: effective settings, explicit equivalence, opt-outs, qwen4exp dense-requant, cache-bias and tail-renorm')

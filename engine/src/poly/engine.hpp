@@ -150,6 +150,9 @@ struct Options {
     float skip_weight = 0;        ///< in place of tail_skip: a routed expert outside VRAM whose router weight is under
                                   ///< this share of its token's experts' weight, for every token of the call, is left
                                   ///< out (--skip-weight); 0: tail_skip decides
+    bool tail_renorm = false;     ///< opt-in: renormalize surviving experts' weights after cold-miss / rank pruning
+                                  ///< to preserve original routing weight sum (--tail-renorm, STRATA_TAIL_RENORM=1;
+                                  ///< false: keep router weights unchanged, byte-identical default path)
     std::string attn_requant;     ///< Inkling 2: its attention's six matrices quantized again to this type at load
                                   ///< (q4_0, q5_0, q5_k, q6_k or iq4_nl; --attn-requant); empty: the file's types
     std::string dense_requant;    ///< Qwen4: opt-in load-time dense weight requantization (q4_k, q4_0, q5_0, q5_k or
@@ -469,6 +472,7 @@ public:
     double cold_lut_orig_gib() const { return double(cold_lut_orig_bytes_) / double(1ull << 30); }
     double cold_lut_repack_s() const { return cold_lut_repack_s_; }
     bool cold_lut_q2() const { return opt_.cold_q2_lut; }
+    bool tail_renorm() const { return opt_.tail_renorm; }
     int total_experts() const { return n_moe_ * n_expert_ + (next_ ? next_->total_experts() : 0); }
     double cached_gib() const { return double(exp_at_) / double(1ull << 30) + (next_ ? next_->cached_gib() : 0); }
     /// The cache as load() filled it, which is as large as resize_cache() makes it again.
@@ -677,6 +681,11 @@ protected:
         (void) il, (void) n, (void) ids, (void) w;
         return false;
     }
+    /// Per-expert post-routing scale applied inside route()/route_card() (e.g. Gemma 4 escale), or null when none.
+    /// Used by cold-miss pruning and --tail-renorm to evaluate relative weights and renormalization on pre-scale
+    /// probabilities on both host (moe/moe_defer) and GPU doorbell paths.
+    virtual const float* expert_route_scale(int il) const { (void) il; return nullptr; }
+    virtual const float* expert_route_scale_dev(int il) const { (void) il; return nullptr; }
     /// The shared expert, into fo_.  It runs on the GPU while the host routes.
     virtual void moe_shared(const Layer& L, int il, int n) = 0;
     /// False: run() launches moe_shared() as it is where it replays a layer's other launches (Layer::shared stays

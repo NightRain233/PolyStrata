@@ -4033,21 +4033,65 @@ void far_pull(const FarFetch* fetch, const int* count, int most, size_t bytes, v
         throw std::runtime_error(std::string("far_pull: ") + cudaGetErrorString(e));
 }
 
+__device__ __forceinline__ float bell_raw_prob(const float* __restrict__ escale, int32_t e, float wk) {
+    if (escale != nullptr && e >= 0) {
+        const float s = escale[e];
+        return (s != 0.0f && isfinite(s)) ? (wk / s) : 0.0f;
+    }
+    return wk;
+}
+
+__device__ __forceinline__ float bell_renorm_scale(bool pruned, float wo, float wk) {
+    if (pruned && isfinite(wo) && isfinite(wk) && wo > 0.0f && wk > 0.0f) {
+        const float denom = fmaxf(wk, 6.103515625e-5f * wo);
+        const float ratio = wo / denom;
+        if (isfinite(ratio) && ratio > 0.0f) return ratio;
+    }
+    return 1.0f;
+}
+
 __global__ void bell_ring_kernel(const void* const* __restrict__ slots, const int32_t* __restrict__ ids,
-                                 const float* __restrict__ w, int n_used, int skip_from, int layer,
+                                 float* __restrict__ w, int n_used, int skip_from, int layer,
                                  const float* __restrict__ x, float* hx, int n, int rows, ExpertBell* bell,
-                                 uint32_t* seq) {
+                                 uint32_t* seq, bool tail_renorm, const float* __restrict__ escale) {
     __shared__ int jobs;
     if (threadIdx.x == 0) {
         int j = 0;
-        for (int t = 0; t < rows && j < kBellJobs; ++t) {
-            for (int u = 0; u < n_used && j < kBellJobs; ++u) {
+        for (int t = 0; t < rows; ++t) {
+            const int j0 = j;
+            float w_orig = 0.0f;
+            float w_kept = 0.0f;
+            bool pruned = false;
+            for (int u = 0; u < n_used; ++u) {
                 const int k = t * n_used + u;
-                if (!slots[ids[k]] && u < skip_from) {
-                    bell->e[j] = ids[k];
-                    bell->row[j] = t;
-                    bell->w[j] = w[k];
-                    ++j;
+                const int32_t e = ids[k];
+                if (e < 0) continue;
+                const float wk = w[k];
+                const float rk = tail_renorm ? bell_raw_prob(escale, e, wk) : 0.0f;
+                if (tail_renorm) w_orig += rk;
+                if (slots[e]) {
+                    if (tail_renorm) w_kept += rk;
+                } else if (u < skip_from) {
+                    if (j < kBellJobs) {
+                        if (tail_renorm) w_kept += rk;
+                        bell->e[j] = e;
+                        bell->row[j] = t;
+                        bell->w[j] = wk;
+                        ++j;
+                    }
+                } else {
+                    pruned = true;
+                }
+            }
+            if (tail_renorm) {
+                const float sc = bell_renorm_scale(pruned, w_orig, w_kept);
+                if (sc != 1.0f) {
+                    for (int u = 0; u < n_used; ++u) {
+                        const int k = t * n_used + u;
+                        const int32_t e = ids[k];
+                        if (e >= 0 && slots[e]) w[k] *= sc;
+                    }
+                    for (int i = j0; i < j; ++i) bell->w[i] *= sc;
                 }
             }
         }
@@ -4085,9 +4129,11 @@ __global__ void bell_add_kernel(const ExpertBell* bell, const uint32_t* __restri
     for (int i = threadIdx.x; i < n; i += blockDim.x) acc[i] += *(volatile const float*) (hy + i);
 }
 
-void bell_ring(const void* const* slots, const int32_t* ids, const float* w, int n_used, int skip_from, int layer,
-               const float* x, float* hx, int n, ExpertBell* bell, uint32_t* seq, void* stream, int rows) {
-    bell_ring_kernel<<<1, 256, 0, cs(stream)>>>(slots, ids, w, n_used, skip_from, layer, x, hx, n, rows, bell, seq);
+void bell_ring(const void* const* slots, const int32_t* ids, float* w, int n_used, int skip_from, int layer,
+               const float* x, float* hx, int n, ExpertBell* bell, uint32_t* seq, void* stream, int rows,
+               bool tail_renorm, const float* escale) {
+    bell_ring_kernel<<<1, 256, 0, cs(stream)>>>(slots, ids, w, n_used, skip_from, layer, x, hx, n, rows, bell, seq,
+                                                tail_renorm, escale);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("bell_ring: ") + cudaGetErrorString(e));
 }
@@ -4104,24 +4150,52 @@ void bell_add(const ExpertBell* bell, const uint32_t* seq, const float* hy, floa
 }
 
 __global__ void bell_ring_defer_kernel(const void* const* __restrict__ slots, const int32_t* __restrict__ ids,
-                                       const float* __restrict__ w, int n_used, int skip_from, int defer_from,
+                                       float* __restrict__ w, int n_used, int skip_from, int defer_from,
                                        int layer, const float* __restrict__ x, float* hx0, float* hx1, int n, int rows,
-                                       ExpertBell* bell, uint32_t* seq) {
+                                       ExpertBell* bell, uint32_t* seq, bool tail_renorm,
+                                       const float* __restrict__ escale) {
     __shared__ int s_n_imm, s_n_def;
     __shared__ uint32_t s_ring;
     if (threadIdx.x == 0) {
         int e_all[kBellJobs], r_all[kBellJobs], rk_all[kBellJobs];
         float w_all[kBellJobs];
         int total_m = 0;
-        for (int t = 0; t < rows && total_m < kBellJobs; ++t) {
-            for (int u = 0; u < n_used && total_m < kBellJobs; ++u) {
+        for (int t = 0; t < rows; ++t) {
+            const int m0 = total_m;
+            float w_orig = 0.0f;
+            float w_kept = 0.0f;
+            bool pruned = false;
+            for (int u = 0; u < n_used; ++u) {
                 const int k = t * n_used + u;
-                if (!slots[ids[k]] && u < skip_from) {
-                    e_all[total_m] = ids[k];
-                    r_all[total_m] = t;
-                    rk_all[total_m] = u;
-                    w_all[total_m] = w[k];
-                    ++total_m;
+                const int32_t e = ids[k];
+                if (e < 0) continue;
+                const float wk = w[k];
+                const float rk = tail_renorm ? bell_raw_prob(escale, e, wk) : 0.0f;
+                if (tail_renorm) w_orig += rk;
+                if (slots[e]) {
+                    if (tail_renorm) w_kept += rk;
+                } else if (u < skip_from) {
+                    if (total_m < kBellJobs) {
+                        if (tail_renorm) w_kept += rk;
+                        e_all[total_m] = e;
+                        r_all[total_m] = t;
+                        rk_all[total_m] = u;
+                        w_all[total_m] = wk;
+                        ++total_m;
+                    }
+                } else {
+                    pruned = true;
+                }
+            }
+            if (tail_renorm) {
+                const float sc = bell_renorm_scale(pruned, w_orig, w_kept);
+                if (sc != 1.0f) {
+                    for (int u = 0; u < n_used; ++u) {
+                        const int k = t * n_used + u;
+                        const int32_t e = ids[k];
+                        if (e >= 0 && slots[e]) w[k] *= sc;
+                    }
+                    for (int i = m0; i < total_m; ++i) w_all[i] *= sc;
                 }
             }
         }
@@ -4202,11 +4276,11 @@ __global__ void bell_add_defer_kernel(const ExpertBell* bell, uint32_t* __restri
     }
 }
 
-void bell_ring_defer(const void* const* slots, const int32_t* ids, const float* w, int n_used, int skip_from,
+void bell_ring_defer(const void* const* slots, const int32_t* ids, float* w, int n_used, int skip_from,
                      int defer_from, int layer, const float* x, float* hx0, float* hx1, int n, ExpertBell* bell,
-                     uint32_t* seq, void* stream, int rows) {
+                     uint32_t* seq, void* stream, int rows, bool tail_renorm, const float* escale) {
     bell_ring_defer_kernel<<<1, 256, 0, cs(stream)>>>(slots, ids, w, n_used, skip_from, defer_from, layer, x, hx0, hx1,
-                                                      n, rows, bell, seq);
+                                                      n, rows, bell, seq, tail_renorm, escale);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("bell_ring_defer: ") + cudaGetErrorString(e));
 }
