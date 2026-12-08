@@ -227,10 +227,11 @@ int main() {
     if (sq::default_arith() == sq::Arith::Neon) {
         const char* er = std::getenv("STRATA_NEON_DOT_ROWS");
         const bool want_rows = er != nullptr && std::strcmp(er, "1") == 0;
-        const sq::DotRowsFn iq2_rows = sq::dot_rows_kernel(sq::Type::IQ2_XS, sq::Arith::Neon);
-        const sq::DotRowsFn iq3_rows = sq::dot_rows_kernel(sq::Type::IQ3_XXS, sq::Arith::Neon);
-        CHECK((iq2_rows != nullptr) == want_rows, "neon dot_rows IQ2_XS opt-in gate mismatch (want=%d)", want_rows);
-        CHECK((iq3_rows != nullptr) == want_rows, "neon dot_rows IQ3_XXS opt-in gate mismatch (want=%d)", want_rows);
+        for (const sq::Type rt : {sq::Type::IQ2_XXS, sq::Type::IQ2_XS, sq::Type::IQ2_S, sq::Type::IQ3_XXS, sq::Type::IQ3_S}) {
+            const sq::DotRowsFn fn = sq::dot_rows_kernel(rt, sq::Arith::Neon);
+            CHECK((fn != nullptr) == want_rows, "neon dot_rows %s opt-in gate mismatch (want=%d)",
+                  sq::type_info(rt)->name, want_rows);
+        }
         std::printf("quant_selftest: neon multirow=%d (%lld multi-row dots checked)\n", want_rows, multi);
     }
     {

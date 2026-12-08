@@ -32,7 +32,7 @@ bool fill(Q::Type t, std::vector<uint8_t>& w, int blocks, std::mt19937& rng) {
         auto put = [&](size_t at) { const uint16_t h = scale_half(rng); std::memcpy(b + at, &h, 2); };
         switch (t) {
             case Q::Type::Q4_0: case Q::Type::Q8_0: case Q::Type::IQ4_XS: case Q::Type::IQ3_XXS:
-            case Q::Type::IQ2_XS: put(0); break;
+            case Q::Type::IQ3_S: case Q::Type::IQ2_XXS: case Q::Type::IQ2_XS: case Q::Type::IQ2_S: put(0); break;
             case Q::Type::Q4_K: case Q::Type::Q5_K: put(0); put(2); break;
             case Q::Type::Q6_K: put(208); break;
             case Q::Type::MXFP4: b[0] = (uint8_t) (118 + rng() % 18); break;
@@ -89,7 +89,7 @@ int main() {
     {
         strata::poly::Workers workers(2);
         const int n_embd = 512, n_ff = 256, n_rows = 4, n_exp = 4;
-        for (const Q::Type t : {Q::Type::IQ2_XS, Q::Type::IQ3_XXS}) {
+        for (const Q::Type t : {Q::Type::IQ2_XXS, Q::Type::IQ2_XS, Q::Type::IQ2_S, Q::Type::IQ3_XXS, Q::Type::IQ3_S}) {
             const Q::TypeInfo* ti = Q::type_info((int) t);
             const size_t gu_row = Q::row_bytes((int) t, n_embd);
             const size_t d_row = Q::row_bytes((int) t, n_ff);
