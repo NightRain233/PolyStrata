@@ -39,6 +39,15 @@ main { flex: 1; min-height: 0; display: flex; }
 .badges .st-badge.on { opacity: 1; }
 .state-card__row { display: flex; justify-content: space-between; gap: var(--st-s-4); font-size: var(--st-fs-sm);
                    font-weight: var(--st-fw-medium); font-variant-numeric: tabular-nums; }
+.bottleneck-banner { display: flex; align-items: center; gap: var(--st-s-2); padding: var(--st-s-2) var(--st-s-3);
+                     border-radius: var(--st-r-md); font-size: var(--st-fs-sm); font-weight: var(--st-fw-medium);
+                     background: var(--st-accent-tint); color: var(--st-accent-text); }
+.bottleneck-banner[data-severity="warn"] { background: var(--st-warn-tint); color: var(--st-warn-text); }
+.bottleneck-banner[data-severity="critical"] { background: var(--st-danger-tint); color: var(--st-danger-text); }
+.bottleneck-banner__dot { flex: none; width: 8px; height: 8px; border-radius: var(--st-r-pill); background: var(--st-accent); }
+.bottleneck-banner[data-severity="warn"] .bottleneck-banner__dot { background: var(--st-warn); }
+.bottleneck-banner[data-severity="critical"] .bottleneck-banner__dot { background: var(--st-danger); }
+.bottleneck-banner__text { min-width: 0; overflow-wrap: anywhere; }
 .metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: var(--st-s-4); }
 .metric-card { padding: var(--st-s-4) var(--st-s-5); }
 .model-card__name { font-size: var(--st-fs-md); font-weight: var(--st-fw-bold); line-height: 1.3; overflow-wrap: anywhere; }

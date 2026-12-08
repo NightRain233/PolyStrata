@@ -4854,6 +4854,162 @@ def budget_tokens(value) -> int | None:
     return value if value > 0 else None
 
 
+def diagnose_bottleneck(live: dict, hardware: dict, engine: dict) -> dict:
+    """Deterministic single-line bottleneck diagnosis for GET /metrics and GET /status.
+
+    Precedence: unloaded -> swap_pressure -> queue_wait -> idle -> ssd_cold_experts -> cold_prefill -> healthy."""
+    live = live if isinstance(live, dict) else {}
+    hardware = hardware if isinstance(hardware, dict) else {}
+    engine = engine if isinstance(engine, dict) else {}
+
+    def num(v) -> float | None:
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return None
+        f = float(v)
+        return f if math.isfinite(f) else None
+
+    def nonneg_int(v) -> int:
+        n = num(v)
+        return max(0, int(n)) if n is not None else 0
+
+    state = str(live.get("state") or "")
+    active = state in ("reading", "generating")
+
+    swap_used = num(hardware.get("swap_used"))
+    swap_gib = swap_used / (1024 ** 3) if swap_used is not None and swap_used >= 0 else None
+
+    ram_used = num(hardware.get("ram_used"))
+    ram_total = num(hardware.get("ram_total"))
+    ram_pct = (100.0 * ram_used / ram_total) if (ram_used is not None and ram_total is not None
+                                                 and ram_used > 0 and ram_total > 0) else None
+
+    pressure_raw = hardware.get("memory_pressure")
+    pressure = pressure_raw if pressure_raw in ("normal", "warn", "critical") else None
+
+    disk_read = num(hardware.get("disk_read_mb"))
+    if disk_read is not None and disk_read < 0:
+        disk_read = None
+
+    gpu_util = num(hardware.get("gpu_util"))
+    if gpu_util is not None and gpu_util < 0:
+        gpu_util = None
+
+    queued_only = nonneg_int(live.get("queued"))
+    waiting_only = nonneg_int(live.get("waiting"))
+    queued = queued_only + waiting_only
+
+    tok_s = num(live.get("tok_s"))
+    if tok_s is not None and tok_s < 0:
+        tok_s = None
+
+    prefill_tok_s = num(live.get("prefill_tok_s_mean"))
+    if prefill_tok_s is not None and prefill_tok_s < 0:
+        prefill_tok_s = None
+
+    pt = nonneg_int(live.get("prompt_total"))
+    prompt_total = pt if pt > 0 else nonneg_int(live.get("prompt_tokens"))
+    prompt_read = nonneg_int(live.get("prompt_read"))
+    reused = nonneg_int(live.get("reused"))
+
+    details = {
+        "swap_gib": round(swap_gib, 2) if swap_gib is not None else None,
+        "ram_pct": round(ram_pct, 1) if ram_pct is not None else None,
+        "memory_pressure": pressure,
+        "disk_read_mb": round(disk_read, 1) if disk_read is not None else None,
+        "gpu_util": round(gpu_util, 1) if gpu_util is not None else None,
+        "tok_s": round(tok_s, 1) if tok_s is not None else None,
+        "prefill_tok_s": round(prefill_tok_s, 1) if prefill_tok_s is not None else None,
+        "prompt_read": prompt_read,
+        "prompt_total": prompt_total,
+        "reused": reused,
+        "queued": queued,
+    }
+
+    if state == "unloaded":
+        return {"code": "unloaded", "severity": "ok",
+                "summary": "Engine is unloaded; the next request will load the model.",
+                "details": details}
+
+    critical_pressure = (pressure == "critical") or (
+        swap_gib is not None and swap_gib >= 4.0 and ram_pct is not None and ram_pct >= 85.0
+    )
+    warn_pressure = (pressure == "warn") or (
+        swap_gib is not None and swap_gib >= 2.0 and (ram_pct is None or ram_pct >= 80.0)
+    )
+    if critical_pressure:
+        severity = "critical" if active else "warn"
+        parts = []
+        if swap_gib is not None:
+            parts.append(f"{swap_gib:.1f} GB swap")
+        if ram_pct is not None:
+            parts.append(f"{ram_pct:.0f}% RAM")
+        if pressure == "critical":
+            parts.append("critical OS pressure")
+        cause = ", ".join(parts) or "critical memory pressure"
+        return {"code": "swap_pressure", "severity": severity,
+                "summary": f"Severe memory pressure ({cause}); close memory-heavy apps or lower concurrency.",
+                "details": details}
+    if warn_pressure and (active or pressure == "warn"):
+        severity = "warn"
+        if active and ((disk_read is not None and disk_read >= 100.0)
+                       or (state == "generating" and tok_s is not None and tok_s < 6.0)):
+            severity = "critical"
+        parts = []
+        if swap_gib is not None:
+            parts.append(f"{swap_gib:.1f} GB swap")
+        if ram_pct is not None:
+            parts.append(f"{ram_pct:.0f}% RAM")
+        if pressure == "warn":
+            parts.append("warn OS pressure")
+        cause = ", ".join(parts) or "elevated memory pressure"
+        if severity == "critical":
+            summary = f"Memory pressure slowing inference ({cause}); close memory-heavy apps or lower concurrency."
+        else:
+            summary = f"Elevated memory pressure ({cause}); close memory-heavy apps or lower concurrency if speed drops."
+        return {"code": "swap_pressure", "severity": severity, "summary": summary, "details": details}
+
+    parallel = max(1, nonneg_int(live.get("parallel")) or 1)
+    if queued > 0 and (state == "idle" or waiting_only > 0 or queued >= parallel):
+        if waiting_only > 0 and queued_only > 0:
+            summary = f"{queued} requests queued ({waiting_only} waiting for a slot)."
+        elif waiting_only > 0:
+            summary = f"{waiting_only} {'request' if waiting_only == 1 else 'requests'} waiting for a free slot."
+        else:
+            summary = f"{queued} {'request' if queued == 1 else 'requests'} queued behind active work."
+        return {"code": "queue_wait", "severity": "warn", "summary": summary, "details": details}
+
+    if not active:
+        return {"code": "idle", "severity": "ok", "summary": "Engine idle and ready.", "details": details}
+
+    if (disk_read is not None and disk_read >= 150.0
+            and (gpu_util is None or gpu_util < 65.0)
+            and ((state == "generating" and tok_s is not None and tok_s < 10.0)
+                 or (state == "reading" and prefill_tok_s is not None and prefill_tok_s < 40.0))):
+        gpu_part = f", GPU {gpu_util:.0f}%" if gpu_util is not None else ""
+        return {"code": "ssd_cold_experts", "severity": "warn",
+                "summary": f"Cold experts streaming from SSD (disk read {disk_read:.0f} MB/s{gpu_part}); warming cache will speed up replies.",
+                "details": details}
+
+    if (state == "reading" and prompt_total >= 4096
+            and (prompt_total - reused) >= 4096
+            and reused < prompt_total * 0.5):
+        cached_pct = int(round(100.0 * reused / prompt_total)) if prompt_total > 0 else 0
+        return {"code": "cold_prefill", "severity": "warn",
+                "summary": f"Cold prefill ({prompt_read:,} / {prompt_total:,} tokens, {cached_pct}% cached); prefix cache will be reused on follow-up turns.",
+                "details": details}
+
+    if state == "generating" and tok_s is not None:
+        speed_part = f"Generating at {tok_s:.1f} tok/s"
+    elif state == "reading" and prefill_tok_s is not None:
+        speed_part = f"Reading prompt at {prefill_tok_s:.0f} tok/s"
+    elif state == "reading":
+        speed_part = "Reading prompt"
+    else:
+        speed_part = "Generating"
+    gpu_part = f" · GPU {gpu_util:.0f}%" if gpu_util is not None else ""
+    return {"code": "healthy", "severity": "ok", "summary": f"{speed_part}{gpu_part}.", "details": details}
+
+
 class Service:
     def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "qwen3.8-flash-next",
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
@@ -6584,16 +6740,7 @@ class Service:
                     | {"wallclock_s": r.get("wallclock_s", round(time.perf_counter() - r["_clock"], 3))}
                     for r in reversed(records)]
 
-    def metrics(self, all_requests=False) -> dict:
-        """GET /metrics: what the Monitor tab shows - the engine's facts, what it is doing, the last requests, and
-        the hardware (with a minute of history per series)."""
-        with self.status_lock:
-            s = dict(self.status)
-            if self.live_reqs:                          # parallel requests: the newest one's status
-                s = {**s, **dict(list(self.live_reqs.values())[-1][0]), "queued": s.get("queued", 0)}
-            hist = list(self.history)
-            totals = dict(self.totals)
-        now = time.time()
+    def _live_state(self, s: dict, now: float) -> dict:
         progress = getattr(self.engine, "progress", None)
         if s.get("busy") and s.get("first_token") is None:
             state = "reading"
@@ -6630,6 +6777,19 @@ class Service:
                         admitting=int(getattr(self.engine, "admitting", 0) or 0))
             if running and state == "idle":
                 live["state"] = "generating"
+        return live
+
+    def metrics(self, all_requests=False) -> dict:
+        """GET /metrics: what the Monitor tab shows - the engine's facts, what it is doing, the last requests, and
+        the hardware (with a minute of history per series)."""
+        with self.status_lock:
+            s = dict(self.status)
+            if self.live_reqs:                          # parallel requests: the newest one's status
+                s = {**s, **dict(list(self.live_reqs.values())[-1][0]), "queued": s.get("queued", 0)}
+            hist = list(self.history)
+            totals = dict(self.totals)
+        now = time.time()
+        live = self._live_state(s, now)
         if hasattr(self.engine, "replica_view"):        # opt-in replicas: each one's state and requests routed to it
             live["replicas"] = self.engine.replica_view()
         if hasattr(self.engine, "split_view"):          # opt-in split serving: the hand-overs so far (serve/split.py)
@@ -6649,7 +6809,8 @@ class Service:
         return {"engine": engine, "live": live, "requests": hist[::-1][:None if all_requests else 12],
                 "conversation_cache": conversation_cache_view(engine, hist, totals, parked),
                 "requests_kept": len(hist), "totals": totals, "hardware": tel["now"],
-                "hardware_static": static, "history": tel["history"], "time": now}
+                "hardware_static": static, "history": tel["history"],
+                "bottleneck": diagnose_bottleneck(live, tel["now"], engine), "time": now}
 
     def prometheus(self) -> str:
         """GET /metrics/prometheus: the totals and what is running in Prometheus' text format, under llama-server's
@@ -9536,7 +9697,13 @@ def make_handler(svc: Service):
                     return
                 with svc.status_lock:
                     s = dict(svc.status)
+                    s_live = ({**s, **dict(list(svc.live_reqs.values())[-1][0]), "queued": s.get("queued", 0)}
+                              if svc.live_reqs else s)
                 now = time.time()
+                live = svc._live_state(s_live, now)
+                tel = svc.telemetry.snapshot() if getattr(svc, "telemetry", None) else {"now": {}}
+                eng = {"model": svc.model, "max_context": svc.reported_ctx(),
+                       **dict(getattr(svc.engine, "info", {}) or {})}
                 if s.get("busy"):
                     s["elapsed_s"] = round(now - s["started"], 1)
                     if s.get("first_token"):
@@ -9544,6 +9711,7 @@ def make_handler(svc: Service):
                         s["tokens_per_s_mean"] = round(svc._tok_s_mean(), 1)
                 for k in ("started", "first_token"):
                     s.pop(k, None)
+                s["bottleneck"] = diagnose_bottleneck(live, tel["now"], eng)
                 self._json(200, s)
             elif path in ("/v1/models", "/models") or path.startswith(("/v1/models/", "/models/")):
                 if self._authorized():

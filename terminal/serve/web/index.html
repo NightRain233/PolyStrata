@@ -81,6 +81,10 @@
         </div>
         <div class="state-card__row"><span id="state-label">Waiting for a request</span><span class="muted" id="state-detail"></span></div>
         <div class="st-progress" id="state-progress"><div class="st-progress__bar" id="state-bar" style="width:0%"></div></div>
+        <div class="bottleneck-banner" id="bottleneck-banner" hidden data-severity="ok">
+          <span class="bottleneck-banner__dot" aria-hidden="true"></span>
+          <span class="bottleneck-banner__text" id="bottleneck-text"></span>
+        </div>
       </div>
 
       <div class="metrics" id="metrics">
@@ -115,6 +119,8 @@
           <div class="st-progress"><div class="st-progress__bar" id="slots-bar" style="width:0%"></div></div>
           <div class="bar-row"><span>System RAM</span><span class="muted" id="ram-text">&ndash;</span></div>
           <div class="st-progress" id="ram-progress"><div class="st-progress__bar" id="ram-bar" style="width:0%"></div></div>
+          <div class="bar-row" id="swap-row" hidden><span>System Swap</span><span class="muted" id="swap-text">&ndash;</span></div>
+          <div class="st-progress" id="swap-progress" hidden><div class="st-progress__bar" id="swap-bar" style="width:0%"></div></div>
           <div class="bar-row"><span>GPU temperature</span><span class="muted" id="temp-text">&ndash;</span></div>
           <div class="st-progress" data-tone="warn"><div class="st-progress__bar" id="temp-bar" style="width:0%"></div></div>
         </div>

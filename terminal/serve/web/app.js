@@ -416,7 +416,7 @@ function render(m) {
   }
   modelButton(live);
   if (!modelOp && !localLoad && live.queued > 0) setPill("queued", tr("pill.queued", "{n} queued", {n: live.queued}));
-  if (tab === "monitor") renderMonitor(live, hw, st, eng, h, last, m.requests || [], m.totals, m.requests_kept);
+  if (tab === "monitor") renderMonitor(live, hw, st, eng, h, last, m.requests || [], m.totals, m.requests_kept, m.bottleneck);
   if (tab === "monitor") renderConvCache(m.conversation_cache);
   if (tab === "about") renderAbout(eng, hw, st);
 }
@@ -598,7 +598,7 @@ function renderContext(live, eng, last, on) {
   }
   $("ctx-note").hidden = !c.queued;
 }
-function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
+function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, bottleneck) {
   // model state
   const imageNow = imageLive(live);
   const starting = modelOp === "load" || imageNow;
@@ -762,6 +762,8 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   if (ramPct > 92) $("ram-progress").dataset.tone = "danger"; else delete $("ram-progress").dataset.tone;
   $("temp-text").textContent = hw.gpu_temp == null ? "–" : `${fmt(hw.gpu_temp)} °C`;
   $("temp-bar").style.width = hw.gpu_temp == null ? "0%" : `${Math.min(100, hw.gpu_temp)}%`;
+  renderSwap(hw);
+  renderBottleneck(bottleneck);
 
   // recent requests
   const body = $("req-body");
@@ -795,6 +797,44 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   all.textContent = reqShowAll ? "Show fewer" : `Show all (${kept})`;
   $("req-wrap").classList.toggle("all", reqShowAll);
   $("req-totals").textContent = renderTotals(totals);
+}
+
+function renderBottleneck(b) {
+  const banner = $("bottleneck-banner"), text = $("bottleneck-text");
+  if (!banner || !text) return;
+  const hide = !b || (b.code === "idle" && b.severity === "ok") || !b.summary;
+  banner.hidden = hide;
+  if (hide) {
+    banner.dataset.severity = "ok";
+    text.textContent = "";
+    return;
+  }
+  banner.dataset.severity = b.severity === "critical" || b.severity === "warn" ? b.severity : "ok";
+  text.textContent = b.summary;
+}
+
+function renderSwap(hw) {
+  const row = $("swap-row"), prog = $("swap-progress"), text = $("swap-text"), bar = $("swap-bar");
+  if (!row || !prog || !text || !bar) return;
+  const total = hw && hw.swap_total;
+  const show = typeof total === "number" && total > 0;
+  row.hidden = !show;
+  prog.hidden = !show;
+  if (!show) {
+    text.textContent = "–";
+    bar.style.width = "0%";
+    prog.dataset.tone = "";
+    return;
+  }
+  const hasUsed = typeof hw.swap_used === "number" && hw.swap_used >= 0;
+  const used = hasUsed ? hw.swap_used : 0;
+  const pressure = hw.memory_pressure;
+  const pressureTag = pressure === "critical" ? " · critical pressure" : pressure === "warn" ? " · warn pressure" : "";
+  text.textContent = `${hasUsed ? gb(used) : "–"} / ${gb(total)} GB${pressureTag}`;
+  bar.style.width = `${Math.min(100, Math.max(0, (100 * used) / total))}%`;
+  const usedGib = used / 1073741824;
+  prog.dataset.tone = pressure === "critical" || usedGib >= 4 ? "danger"
+                    : pressure === "warn" || usedGib >= 2 ? "warn" : "";
 }
 
 function facts(el, rows) {
