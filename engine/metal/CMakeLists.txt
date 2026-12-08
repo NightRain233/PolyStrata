@@ -334,6 +334,12 @@ if(STRATA_METAL_POLY)
       set_tests_properties(poly_${t}_parity PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120)
     endif()
   endforeach()
+  if(BUILD_TESTING)
+    add_test(NAME poly_quantized_parity_iq3s_k1 COMMAND poly_quantized_parity)
+    set_tests_properties(poly_quantized_parity_iq3s_k1 PROPERTIES
+      LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120
+      ENVIRONMENT "STRATA_METAL_IQ3S_K1=1")
+  endif()
   if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
     add_executable(poly_sme_prefill_parity poly_tests/sme_prefill_parity.cpp ${S}/poly/cpu_experts_sme.cpp)
     target_include_directories(poly_sme_prefill_parity PRIVATE ${S}/poly ${STRATA_ROOT}/include ${_strata_ggml_root}/ggml/include)

@@ -5,8 +5,10 @@
 #include "../src/poly/quantized.hpp"
 #include "ggml.h"
 #include "strata/gpu/metal.hpp"
+#include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <string>
 #include <tuple>
 namespace k=strata::kernels;
 namespace p=strata::poly;
@@ -373,7 +375,10 @@ int main(){
         dgids.put(gids.data(), gcount * 4);
         k::native_mmvq_ids_group(dgids.as<int32_t>(), gcount, dgrp.ptr, stream);
 
-        for (int gtype : {12, 17, 18, 22, 40}) {  // q4_K, iq2_xs, iq3_xxs, iq2_s, nvfp4
+        std::vector<int> gtypes = {12, 17, 18, 22, 40};  // q4_K, iq2_xs, iq3_xxs, iq2_s, nvfp4
+        if (k::native_mmvq_ids_gu_swiglu_q8_supported(21)) gtypes.push_back(21);  // iq3_s (STRATA_METAL_IQ3S_K1=1)
+        if (k::native_mmvq_ids_gu_swiglu_q8_supported(16)) gtypes.push_back(16);  // iq2_xxs (STRATA_METAL_IQ3S_K1=1)
+        for (int gtype : gtypes) {
             auto gt = ggml_type(gtype);
             ggml_quantize_init(gt);
             const size_t ebytes = k::native_mmvq_weight_bytes(gtype, gni, gno);
@@ -480,7 +485,10 @@ int main(){
         std::vector<float> poison(size_t(scount) * sno, 999.0f);
         std::vector<float> zeros(size_t(scount) * sno, 0.0f);
 
-        for (int stype : {17, 22, 12, 18, 40, 8}) {  // iq2_xs, iq2_s, q4_K, iq3_xxs, nvfp4, q8_0 (generic)
+        std::vector<int> stypes = {17, 22, 12, 18, 40, 8};  // iq2_xs, iq2_s, q4_K, iq3_xxs, nvfp4, q8_0 (generic)
+        if (k::native_mmvq_ids_gu_swiglu_q8_supported(21)) stypes.push_back(21);  // iq3_s (STRATA_METAL_IQ3S_K1=1)
+        if (k::native_mmvq_ids_gu_swiglu_q8_supported(16)) stypes.push_back(16);  // iq2_xxs (STRATA_METAL_IQ3S_K1=1)
+        for (int stype : stypes) {
             auto st = ggml_type(stype);
             ggml_quantize_init(st);
             const size_t ebytes = k::native_mmvq_weight_bytes(stype, sni, sno);
@@ -631,7 +639,16 @@ int main(){
             return mism;
         };
 
-        for (int ftype : {12, 17, 18, 22, 40}) {
+        const char* iq3s_env = std::getenv("STRATA_METAL_IQ3S_K1");
+        const bool want_iq3s = iq3s_env && std::string(iq3s_env) == "1";
+        if (k::native_mmvq_ids_gu_swiglu_q8_supported(21) != want_iq3s ||
+            k::native_mmvq_ids_gu_swiglu_q8_supported(16) != want_iq3s) {
+            std::printf("FAIL: STRATA_METAL_IQ3S_K1 opt-in gate mismatch (want=%d)\n", want_iq3s);
+            ++bad;
+        }
+        std::vector<int> ftypes = {12, 17, 18, 22, 40};
+        if (want_iq3s) { ftypes.push_back(21); ftypes.push_back(16); }
+        for (int ftype : ftypes) {
             auto ft = ggml_type(ftype);
             ggml_quantize_init(ft);
             const size_t gu_half_bytes = k::native_mmvq_weight_bytes(ftype, fni, fnf);
@@ -799,7 +816,10 @@ int main(){
             constexpr float kGuard = 777.5f;
             std::vector<float> poison(size_t(mcnt) * ystride, kGuard);
 
-            for (int t : {12, 17, 18, 22}) {  // q4_K, iq2_xs, iq3_xxs, iq2_s
+            std::vector<int> ttypes = {12, 17, 18, 22};  // q4_K, iq2_xs, iq3_xxs, iq2_s
+            if (k::native_mmvq_ids_gu_swiglu_q8_supported(21)) ttypes.push_back(21);  // iq3_s (STRATA_METAL_IQ3S_K1=1)
+            if (k::native_mmvq_ids_gu_swiglu_q8_supported(16)) ttypes.push_back(16);  // iq2_xxs (STRATA_METAL_IQ3S_K1=1)
+            for (int t : ttypes) {
                 auto gt = ggml_type(t);
                 ggml_quantize_init(gt);
                 const size_t eb = k::native_mmvq_weight_bytes(t, mni, mno);
