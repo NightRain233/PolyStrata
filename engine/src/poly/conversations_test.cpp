@@ -1444,10 +1444,12 @@ struct CowFake : Fake {
         size_t index_bytes = 0;
     };
     bool cow_enabled = true;
+    bool fail_next_mount = false;
     uint64_t next_cow_id = 0;
     std::unordered_map<uint64_t, CowSnap> snaps;
     int64_t cow_capture_calls = 0;
     int64_t cow_mount_calls = 0;
+    int64_t cow_mount_fail_calls = 0;
     int64_t cow_release_calls = 0;
 
     bool supports_cow_prefix() const { return cow_enabled; }
@@ -1463,8 +1465,17 @@ struct CowFake : Fake {
         return id;
     }
     bool mount_cow_prefix(uint64_t id, int64_t target_len) {
+        if (fail_next_mount) {
+            fail_next_mount = false;
+            ++cow_mount_fail_calls;
+            snaps.erase(id);
+            return false;
+        }
         auto it = snaps.find(id);
-        if (it == snaps.end()) return false;
+        if (it == snaps.end()) {
+            ++cow_mount_fail_calls;
+            return false;
+        }
         const int64_t avail = static_cast<int64_t>(it->second.a.size());
         const int64_t n = (target_len >= 0 && target_len < avail) ? target_len : avail;
         ++cow_mount_calls;
@@ -1573,6 +1584,297 @@ void auto_shared_prefix_cow() {
     check(e.snaps.empty(), "~Conversations releases all remaining cow prefix snapshots");
 }
 
+void auto_shared_prefix_cow_disk_seam() {
+    namespace fs = std::filesystem;
+    constexpr char kMagic[8] = {'P', 'O', 'L', 'Y', 'S', 'E', 'S', '1'};
+    constexpr uint64_t kFrame = sizeof(kMagic) + 8 + 8;
+    constexpr size_t kPiece = 1000;
+    constexpr uint64_t kBinds = 0x55AA12349876CDEFULL;
+
+    auto fnv = [](uint64_t h, const void* p, size_t n) {
+        const auto* b = static_cast<const uint8_t*>(p);
+        for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ull;
+        return h;
+    };
+
+    const fs::path tmp_dir =
+        fs::temp_directory_path() /
+        ("polystrata_cow_disk_seam_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::error_code ec;
+    fs::create_directories(tmp_dir, ec);
+    check(!ec && fs::is_directory(tmp_dir), "temp dir created for CoW x disk seam tests");
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() {
+            std::error_code e;
+            fs::remove_all(dir, e);
+        }
+    } cleanup{tmp_dir};
+
+    auto write_prefix_file = [&](Conversations<CowFake>& kept, int64_t at, const fs::path& path) {
+        const uint64_t body = kept.prefix_save_bytes(at, kPiece);
+        check(body > 0, "cow+disk prefix_save_bytes > 0");
+        std::vector<uint8_t> raw;
+        uint64_t h = 1469598103934665603ull;
+        auto put = [&](const void* p, size_t n) {
+            raw.insert(raw.end(), static_cast<const uint8_t*>(p), static_cast<const uint8_t*>(p) + n);
+            h = fnv(h, p, n);
+            return true;
+        };
+        check(put(kMagic, sizeof kMagic) && put(&kBinds, 8), "cow+disk header written");
+        check(kept.save_prefix(at, kPiece, put), "cow+disk save_prefix succeeded");
+        check(raw.size() == sizeof(kMagic) + 8 + body, "cow+disk save_prefix exact size");
+        raw.insert(raw.end(), reinterpret_cast<const uint8_t*>(&h), reinterpret_cast<const uint8_t*>(&h) + 8);
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(raw.data()), (std::streamsize) raw.size());
+        out.close();
+        check(out.good(), "cow+disk file written");
+    };
+
+    auto make_loader = [&](int* load_calls, bool* deny_mem = nullptr) {
+        return [&, load_calls, deny_mem](const std::string& path_str,
+                                         const PrefixStreamLoader& load) -> DiskPrefixLoad {
+            if (load_calls) ++(*load_calls);
+            if (deny_mem && *deny_mem) return DiskPrefixLoad::memory;
+            std::error_code e;
+            const fs::path p(path_str);
+            const uint64_t total = fs::file_size(p, e);
+            if (e || total < kFrame) return DiskPrefixLoad::corrupt;
+            std::ifstream in(p, std::ios::binary);
+            if (!in.is_open()) return DiskPrefixLoad::corrupt;
+            uint64_t h = 1469598103934665603ull;
+            auto get = [&](void* dst, size_t n) {
+                in.read(static_cast<char*>(dst), (std::streamsize) n);
+                if ((size_t) in.gcount() != n) return false;
+                h = fnv(h, dst, n);
+                return true;
+            };
+            char magic[8] = {};
+            uint64_t bound = 0;
+            if (!get(magic, 8) || std::memcmp(magic, kMagic, 8) != 0) return DiskPrefixLoad::corrupt;
+            if (!get(&bound, 8) || bound != kBinds) return DiskPrefixLoad::corrupt;
+            const Restored r = load(total - kFrame, Fake::ctx, kPiece, get);
+            if (r == Restored::memory) return DiskPrefixLoad::memory;
+            uint64_t want = 0;
+            bool intact = false;
+            if (r == Restored::ok) {
+                in.read(reinterpret_cast<char*>(&want), 8);
+                intact = ((size_t) in.gcount() == 8 && want == h);
+            }
+            return intact ? DiskPrefixLoad::ok : DiskPrefixLoad::corrupt;
+        };
+    };
+
+    auto run_req = [](CowFake& e, Conversations<CowFake>& kept, const std::vector<int32_t>& ids,
+                      int64_t prefix_pos) -> int64_t {
+        const int64_t n = static_cast<int64_t>(ids.size());
+        const int64_t from = kept.resume(ids);
+        if (prefix_pos > 0 && prefix_pos < n) kept.prefix_at(prefix_pos);
+        check(from >= 0 && from < n && e.at == from, "cow+disk resume leaves engine at from");
+        for (int64_t i = from; i < n;) {
+            const bool last = (i == n - 1);
+            const int64_t m = last ? 1 : kept.until_checkpoint(i, std::min<int64_t>(n - 1 - i, 100));
+            kept.before(i, last);
+            e.eval(ids.data() + i, m);
+            kept.read(ids.data() + i, m);
+            i += m;
+        }
+        kept.prompt_was(n);
+        check(e.holds(ids), "cow+disk engine state exact");
+        kept.release();
+        return from;
+    };
+
+    const std::vector<int32_t> sys1 = text(901, 512);
+    const std::vector<int32_t> sys2 = text(902, 400);
+    const std::vector<int32_t> noise = text(903, 50);
+    const fs::path f1 = tmp_dir / "cow-sys1.bin";
+
+    // Test A: CoW capture + disk persistence + severe RAM dehydration via clear_auto_prefixes() ->
+    // releases cow_id (0 live CoW snaps), leaves disk_lazy == 1, and resumes via load_disk_prefix.
+    {
+        int load_calls = 0;
+        CacheOptions o = options(0, 0);
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_slots = 4;
+        o.auto_prefix_min = 256;
+        o.every = 256;
+        o.load_disk_prefix = make_loader(&load_calls);
+
+        CowFake e;
+        Conversations<CowFake> kept(e, o);
+
+        std::vector<int32_t> p1 = sys1 + text(910, 40);
+        check(run_req(e, kept, p1, 512) == 0, "Test A: first prompt reads from 0");
+        bool cap_new = false, exp_hit = true;
+        std::string existing_disk = "x";
+        check(kept.pin_auto_prefix(512, &cap_new, &existing_disk, &exp_hit) == Restored::ok,
+              "Test A: CoW pin_auto_prefix ok");
+        check(cap_new && existing_disk.empty() && !exp_hit, "Test A: brand-new CoW capture flags");
+        check(e.cow_capture_calls == 1 && e.snaps.size() == 1 && e.save_rows_calls == 0,
+              "Test A: CoW capture succeeded with zero save_rows");
+
+        write_prefix_file(kept, 512, f1);
+        check(kept.attach_auto_prefix_disk_path(512, p1, f1.string()), "Test A: attach disk_path");
+
+        // Second unpersisted CoW entry to verify clear_auto_prefixes releases its cow_id AND erases it.
+        std::vector<int32_t> p2 = sys2 + text(911, 30);
+        check(run_req(e, kept, p2, 400) == 0, "Test A: second prompt reads from 0");
+        check(kept.pin_auto_prefix(400) == Restored::ok && e.snaps.size() == 2,
+              "Test A: two live CoW snapshots before clear_auto_prefixes");
+
+        kept.clear_auto_prefixes();
+        check(e.snaps.empty() && e.cow_release_calls == 2,
+              "Test A: clear_auto_prefixes released ALL CoW refcounts (both dehydrated and erased)");
+        check(kept.auto_prefix_count() == 1 && kept.auto_prefix_disk_lazy_count() == 1 &&
+                  kept.auto_prefix_bytes() == 0,
+              "Test A: disk-backed entry dehydrated to lazy while RAM-only entry erased");
+
+        check(run_req(e, kept, noise, -1) == 0, "Test A: wipe cur_");
+        std::vector<int32_t> q1 = sys1 + text(912, 35);
+        check(run_req(e, kept, q1, 512) == 512, "Test A: resume hydrates dehydrated entry from disk");
+        check(load_calls == 1 && kept.auto_prefix_disk_lazy_count() == 0 && kept.auto_prefix_bytes() > 0,
+              "Test A: exactly one disk hydration restored entry cleanly");
+    }
+
+    // Test B: CoW pool eviction of disk-backed entry (both before resume() AND mid-resume() mount failure) ->
+    // entry is dehydrated (NOT erased) and seamlessly hydrates from disk via load_disk_prefix!
+    {
+        // B1: CoW snapshot evicted by pool BEFORE resume()
+        int load_calls = 0;
+        CacheOptions o = options(0, 0);
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_slots = 4;
+        o.auto_prefix_min = 256;
+        o.every = 256;
+        o.load_disk_prefix = make_loader(&load_calls);
+
+        CowFake e;
+        Conversations<CowFake> kept(e, o);
+        std::vector<int32_t> p1 = sys1 + text(920, 40);
+        check(run_req(e, kept, p1, 512) == 0, "Test B1: initial prompt");
+        check(kept.pin_auto_prefix(512) == Restored::ok && e.snaps.size() == 1, "Test B1: CoW capture");
+        check(kept.attach_auto_prefix_disk_path(512, p1, f1.string()), "Test B1: attach disk_path");
+        check(run_req(e, kept, noise, -1) == 0, "Test B1: wipe cur_");
+
+        const uint64_t cid = e.snaps.begin()->first;
+        e.evict_cow_id(cid);
+        check(!e.has_cow_prefix(cid) && e.snaps.empty(), "Test B1: CoW snapshot evicted from pool");
+
+        std::vector<int32_t> q1 = sys1 + text(921, 30);
+        check(kept.max_reach(q1) == 512,
+              "Test B1: max_reach still reports 512 for disk-backed entry after CoW eviction");
+        check(run_req(e, kept, q1, 512) == 512,
+              "Test B1: resume dehydrates evicted disk-backed CoW entry and hydrates from disk");
+        check(load_calls == 1 && kept.auto_prefix_count() == 1 && kept.auto_prefix_disk_lazy_count() == 0,
+              "Test B1: entry preserved and hydrated from disk");
+    }
+    {
+        // B2: CoW mount fails mid-resume() on disk-backed entry -> dehydrates and hydrates in the SAME resume() call
+        int load_calls = 0;
+        CacheOptions o = options(0, 0);
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_slots = 4;
+        o.auto_prefix_min = 256;
+        o.every = 256;
+        o.load_disk_prefix = make_loader(&load_calls);
+
+        CowFake e;
+        Conversations<CowFake> kept(e, o);
+        std::vector<int32_t> p1 = sys1 + text(922, 40);
+        check(run_req(e, kept, p1, 512) == 0, "Test B2: initial prompt");
+        check(kept.pin_auto_prefix(512) == Restored::ok && e.snaps.size() == 1, "Test B2: CoW capture");
+        check(kept.attach_auto_prefix_disk_path(512, p1, f1.string()), "Test B2: attach disk_path");
+        check(run_req(e, kept, noise, -1) == 0, "Test B2: wipe cur_");
+
+        e.fail_next_mount = true;
+        std::vector<int32_t> q2 = sys1 + text(923, 30);
+        check(run_req(e, kept, q2, 512) == 512,
+              "Test B2: mid-resume mount failure falls back to disk hydration in same resume() call");
+        check(e.cow_mount_fail_calls == 1 && load_calls == 1 && kept.auto_prefix_count() == 1 &&
+                  kept.auto_prefix_disk_lazy_count() == 0,
+              "Test B2: mount attempted once, then disk hydration succeeded");
+    }
+    {
+        // B3: CoW mount fails mid-resume() on RAM-only entry -> erases dead entry and falls back to explicit pin
+        CacheOptions o = options(0, 0);
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_slots = 4;
+        o.auto_prefix_min = 256;
+        o.every = 256;
+
+        CowFake e;
+        Conversations<CowFake> kept(e, o);
+        std::vector<int32_t> short_pin(sys1.begin(), sys1.begin() + 300);
+        check(run_req(e, kept, short_pin, -1) == 0, "Test B3: read shorter explicit pin");
+        check(kept.pin_current("fallback", true) == Restored::ok, "Test B3: explicit 300-token pin");
+
+        std::vector<int32_t> p1 = sys1 + text(924, 40);
+        check(run_req(e, kept, p1, 512) == 300, "Test B3: read full 512 prompt from explicit pin");
+        check(kept.pin_auto_prefix(512) == Restored::ok && e.snaps.size() == 1, "Test B3: RAM-only CoW capture");
+        check(run_req(e, kept, noise, -1) == 0, "Test B3: wipe cur_");
+
+        e.fail_next_mount = true;
+        std::vector<int32_t> q3 = sys1 + text(925, 30);
+        check(run_req(e, kept, q3, -1) == 300,
+              "Test B3: mid-resume mount failure on RAM-only entry falls back to 300-token explicit pin");
+        check(e.cow_mount_fail_calls == 1 && kept.auto_prefix_count() == 0,
+              "Test B3: dead RAM-only CoW entry erased cleanly");
+    }
+
+    // Test C: CoW upgrade of lazy disk entry in place -> cow_id != 0, disk_lazy == false, disk_path preserved,
+    // captured_new == false, existing_disk_path == disk_path.
+    {
+        int load_calls = 0;
+        bool deny_mem = true;
+        CacheOptions o = options(0, 0);
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_slots = 4;
+        o.auto_prefix_min = 256;
+        o.every = 256;
+        o.load_disk_prefix = make_loader(&load_calls, &deny_mem);
+
+        CowFake e;
+        {
+            Conversations<CowFake> kept(e, o);
+            check(kept.register_disk_auto_prefix(sys1, f1.string(), 512 * 16 + 3 * 8),
+                  "Test C: register lazy disk prefix");
+            check(kept.auto_prefix_count() == 1 && kept.auto_prefix_disk_lazy_count() == 1 && e.snaps.empty(),
+                  "Test C: lazy entry starts with 0 live CoW snapshots");
+
+            // Disk hydration temporarily refuses for RAM pressure -> prompt reads from 0 while lazy entry stays.
+            std::vector<int32_t> p1 = sys1 + text(930, 40);
+            check(run_req(e, kept, p1, 512) == 0, "Test C: prompt reads from 0 when lazy disk load refused");
+            check(load_calls == 1 && kept.auto_prefix_disk_lazy_count() == 1,
+                  "Test C: lazy entry still lazy after memory refusal");
+
+            // Now pin_auto_prefix upgrades the matching lazy entry IN PLACE via CoW!
+            bool cap_new = true, exp_hit = true;
+            std::string existing_disk;
+            const int64_t saves0 = e.save_rows_calls;
+            check(kept.pin_auto_prefix(512, &cap_new, &existing_disk, &exp_hit) == Restored::ok,
+                  "Test C: pin_auto_prefix upgrades lazy disk entry in place");
+            check(!cap_new && !exp_hit && existing_disk == f1.string(),
+                  "Test C: reports captured_new=false and preserves existing_disk_path");
+            check(kept.auto_prefix_count() == 1 && kept.auto_prefix_disk_lazy_count() == 0,
+                  "Test C: upgraded in place with disk_lazy=false and no duplicate slot");
+            check(e.snaps.size() == 1 && e.cow_capture_calls == 1 && e.save_rows_calls == saves0,
+                  "Test C: upgraded via CoW with cow_id != 0 and zero save_rows");
+            const auto paths = kept.auto_prefix_disk_paths();
+            check(paths.size() == 1 && paths[0] == f1.string(), "Test C: disk_path preserved on upgraded entry");
+
+            // Subsequent matching prompt after wipe mounts directly via CoW with zero disk loads!
+            deny_mem = false;
+            check(run_req(e, kept, noise, -1) == 0, "Test C: wipe cur_");
+            std::vector<int32_t> q2 = sys1 + text(931, 30);
+            check(run_req(e, kept, q2, 512) == 512, "Test C: upgraded CoW entry serves subsequent resume");
+            check(e.cow_mount_calls == 1 && load_calls == 1,
+                  "Test C: resumed via CoW mount with zero extra disk loads");
+        }
+        check(e.snaps.empty(), "Test C: ~Conversations released upgraded CoW snapshot");
+    }
+}
+
 int main() {
     spill();
     for (const int64_t f : {0, 6000, 700}) {   // 700: reads that start and end between checkpoints
@@ -1593,6 +1895,7 @@ int main() {
     auto_shared_prefix();
     persistent_shared_prefix();
     auto_shared_prefix_cow();
+    auto_shared_prefix_cow_disk_seam();
     quits = 3;   // with reads given up, the places a prompt is taken up from are others: any order, any options
     for (const int64_t f : {6000, 700}) {
         far = f;

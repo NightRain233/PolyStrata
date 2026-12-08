@@ -61,11 +61,12 @@ public:
         bias_rl_.assign(kExperts, 0.f);
     }
 
-    void set_options(float pf_bias, int pf_max, bool pf_prefetch, float dec_bias = 0.f) {
+    void set_options(float pf_bias, int pf_max, bool pf_prefetch, float dec_bias = 0.f, int bias_from_rank = 0) {
         opt_.prefill_cache_bias = pf_bias;
         opt_.prefill_cache_bias_max = pf_max;
         opt_.prefill_prefetch = pf_prefetch;
         opt_.cache_bias = dec_bias;
+        opt_.cache_bias_from_rank = bias_from_rank;
     }
 
     void set_cached(int c) { cached_ = c; }
@@ -491,6 +492,180 @@ void test_prefetch_expert_pages_safety() {
     std::printf("  [PASS] test_prefetch_expert_pages_safety\n");
 }
 
+void test_prefill_bias_rank_gated_seam() {
+    PrefillTestEngine eng;
+    constexpr float kBias = 6.0f;
+    constexpr int kRank = 2;
+    constexpr int kRows = 64;
+    static_assert(kRows >= kStageRows, "rank-gated prefill bias test must cover n >= kStageRows");
+
+    uint8_t dummy = 1;
+    Layer& L = eng.layer_mut(0);
+    // Mark every even expert as VRAM-resident, odd experts as cold.
+    for (int e = 0; e < PrefillTestEngine::kExperts; e += 2) L.slot[(size_t) e] = &dummy;
+
+    std::vector<float> scores((size_t) kRows * PrefillTestEngine::kExperts, 0.f);
+    uint64_t rng = 0xD1B54A32D192ED03ull;
+    auto next_f = [&]() {
+        rng = rng * 6364136223846793005ull + 1442695040888963407ull;
+        const double u = double((rng >> 11) & ((1ull << 53) - 1)) / double(1ull << 53);
+        return float((u - 0.5) * 2.0);
+    };
+    for (int t = 0; t < kRows; ++t) {
+        float* row = scores.data() + (size_t) t * PrefillTestEngine::kExperts;
+        for (int e = 0; e < PrefillTestEngine::kExperts; ++e) row[e] = next_f();
+        // Force two COLD experts to be the unmistakable Top-2 unbiased picks (still < hot + 6.0f),
+        // and one cold expert slightly above hot experts for rank 2 to prove bias shifts tail ranks!
+        const int cold0 = 1 + 2 * (t % 10);
+        const int cold1 = 3 + 2 * ((t + 3) % 10);
+        const int cold2 = 5 + 2 * ((t + 6) % 10);
+        row[cold0] = 3.5f;
+        row[cold1] = (t == 0) ? 3.5f : 3.0f;   // Row 0 exercises exact Top-2 tie-breaking (lower id first)
+        row[cold2] = 2.0f;
+        if (t == 1) {
+            // Row 1 exercises exact tie-breaking inside tail [kRank..kUsed-1]
+            row[0] = 1.5f;
+            row[2] = 1.5f;
+        }
+    }
+
+    std::vector<float> tmp_seq(2 * PrefillTestEngine::kExperts, 0.f);
+    std::vector<float> bbuf_seq(PrefillTestEngine::kExperts, 0.f);
+
+    // 1. Sanity check: flat bias (cache_bias_from_rank == 0) displaces cold Top-2 experts.
+    eng.set_options(kBias, 256, false, kBias, 0);
+    int flat_displaced = 0;
+    for (int t = 0; t < kRows; ++t) {
+        int32_t ids[PrefillTestEngine::kUsed] = {};
+        float w[PrefillTestEngine::kUsed] = {};
+        eng.call_route_prefill_cached(L, 0, scores.data() + (size_t) t * PrefillTestEngine::kExperts, kBias, ids, w,
+                                      tmp_seq.data(), bbuf_seq.data());
+        if (L.slot[(size_t) ids[0]] || L.slot[(size_t) ids[1]]) ++flat_displaced;
+    }
+    require(flat_displaced == kRows, "flat prefill_cache_bias=6.0 must displace cold Top-2 experts");
+
+    // 2. Rank-gated prefill_cache_bias + cache_bias_from_rank=2:
+    //    - Top-2 [0..1] strictly unbiased (protects cold Top-2 experts, lower index on ties)
+    //    - Tail [2..7] biased by prefill_cache_bias toward VRAM experts, sorted descending by unbiased score
+    //    - Weights are exact unbiased softmax over selected ids[0..7]
+    eng.set_options(kBias, 256, false, kBias, kRank);
+    std::vector<int32_t> expected_ids((size_t) kRows * PrefillTestEngine::kUsed, -1);
+    std::vector<float> expected_w((size_t) kRows * PrefillTestEngine::kUsed, 0.f);
+    std::vector<int32_t> dec_ids((size_t) kRows * PrefillTestEngine::kUsed, -1);
+    std::vector<float> dec_w((size_t) kRows * PrefillTestEngine::kUsed, 0.f);
+
+    int tail_hot_picks = 0;
+    for (int t = 0; t < kRows; ++t) {
+        const float* sc = scores.data() + (size_t) t * PrefillTestEngine::kExperts;
+        int32_t* eid = expected_ids.data() + (size_t) t * PrefillTestEngine::kUsed;
+        float* ew = expected_w.data() + (size_t) t * PrefillTestEngine::kUsed;
+
+        // Independent reference calculation
+        std::vector<int> order(PrefillTestEngine::kExperts);
+        for (int e = 0; e < PrefillTestEngine::kExperts; ++e) order[(size_t) e] = e;
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return sc[a] > sc[b]; });
+        eid[0] = order[0];
+        eid[1] = order[1];
+        require(!L.slot[(size_t) eid[0]] && !L.slot[(size_t) eid[1]],
+                "test setup invariant: unbiased Top-2 experts are cold");
+
+        std::vector<int> tail_cand;
+        for (int e = 0; e < PrefillTestEngine::kExperts; ++e)
+            if (e != eid[0] && e != eid[1]) tail_cand.push_back(e);
+        std::stable_sort(tail_cand.begin(), tail_cand.end(), [&](int a, int b) {
+            const float sa = sc[a] + (L.slot[(size_t) a] ? kBias : 0.f);
+            const float sb = sc[b] + (L.slot[(size_t) b] ? kBias : 0.f);
+            return sa > sb;
+        });
+        for (int k = kRank; k < PrefillTestEngine::kUsed; ++k) eid[k] = tail_cand[(size_t) (k - kRank)];
+        std::sort(eid + kRank, eid + PrefillTestEngine::kUsed, [&](int a, int b) {
+            return sc[a] != sc[b] ? sc[a] > sc[b] : a < b;
+        });
+        for (int k = kRank; k < PrefillTestEngine::kUsed; ++k)
+            if (L.slot[(size_t) eid[k]]) ++tail_hot_picks;
+
+        float mx = sc[eid[0]], sum = 0.f;
+        for (int k = 1; k < PrefillTestEngine::kUsed; ++k) mx = std::max(mx, sc[eid[k]]);
+        for (int k = 0; k < PrefillTestEngine::kUsed; ++k) sum += ew[k] = std::exp(sc[eid[k]] - mx);
+        const float denom = std::max(sum, 6.103515625e-5f);
+        for (int k = 0; k < PrefillTestEngine::kUsed; ++k) ew[k] /= denom;
+
+        // Decode route_cached reference with same rank gating
+        eng.call_route_cached(L, 0, sc, dec_ids.data() + (size_t) t * PrefillTestEngine::kUsed,
+                              dec_w.data() + (size_t) t * PrefillTestEngine::kUsed, tmp_seq.data());
+    }
+    require(tail_hot_picks == kRows * (PrefillTestEngine::kUsed - kRank),
+            "prefill_cache_bias=6.0 must bias all tail slots [2..7] toward VRAM experts");
+
+    // Verify Row 0 Top-2 tie-breaking explicitly (cold0=1, cold1=9 both 3.5f -> id 1 before 9)
+    require(expected_ids[0] == 1 && expected_ids[1] == 9, "Row 0 Top-2 tie-breaking picks lower id first");
+
+    // Verify parallel host route_prefill_cached matches BOTH independent reference and route_cached bit-for-bit!
+    Workers workers(8);
+    constexpr int kParts = 8;
+    std::vector<float> route_tmp((size_t) kParts * 2 * PrefillTestEngine::kExperts, 0.f);
+    std::vector<float> bias_tmp((size_t) kParts * PrefillTestEngine::kExperts, 0.f);
+    std::vector<int32_t> par_ids((size_t) kRows * PrefillTestEngine::kUsed, -1);
+    std::vector<float> par_w((size_t) kRows * PrefillTestEngine::kUsed, 0.f);
+
+    workers.run(kParts, [&](int p) {
+        float* tmp = route_tmp.data() + (size_t) p * 2 * PrefillTestEngine::kExperts;
+        float* bbuf = bias_tmp.data() + (size_t) p * PrefillTestEngine::kExperts;
+        const int end = (int) ((int64_t) kRows * (p + 1) / kParts);
+        for (int t = (int) ((int64_t) kRows * p / kParts); t < end; ++t) {
+            eng.call_route_prefill_cached(L, 0, scores.data() + (size_t) t * PrefillTestEngine::kExperts, kBias,
+                                          par_ids.data() + (size_t) t * PrefillTestEngine::kUsed,
+                                          par_w.data() + (size_t) t * PrefillTestEngine::kUsed, tmp, bbuf);
+        }
+    });
+
+    for (size_t i = 0; i < expected_ids.size(); ++i) {
+        require(par_ids[i] == expected_ids[i], "rank-gated route_prefill_cached id mismatch vs reference");
+        require(par_w[i] == expected_w[i], "rank-gated route_prefill_cached weight mismatch vs unbiased softmax");
+        require(par_ids[i] == dec_ids[i], "rank-gated route_prefill_cached id mismatch vs route_cached");
+        require(par_w[i] == dec_w[i], "rank-gated route_prefill_cached weight mismatch vs route_cached");
+    }
+
+    // Verify GPU route_rows(..., kGateSoftmaxLogitAdd, ..., /*bias_from_rank=*/2) parity for n = 64 >= kStageRows!
+    bool has_gpu = true;
+#if !defined(STRATA_GPU_METAL)
+    int dev_count = 0;
+    has_gpu = (cudaGetDeviceCount(&dev_count) == cudaSuccess && dev_count > 0);
+#endif
+    if (has_gpu) {
+        eng.init_gpu_stream();
+        std::vector<float> h_bias(PrefillTestEngine::kExperts, 0.f);
+        for (int e = 0; e < PrefillTestEngine::kExperts; ++e)
+            if (L.slot[(size_t) e]) h_bias[(size_t) e] = kBias;
+        float* d_logits = static_cast<float*>(eng.test_dmalloc((size_t) kRows * PrefillTestEngine::kExperts * sizeof(float)));
+        float* d_bias = static_cast<float*>(eng.test_dmalloc(PrefillTestEngine::kExperts * sizeof(float)));
+        int32_t* d_ids = static_cast<int32_t*>(eng.test_dmalloc((size_t) kRows * PrefillTestEngine::kUsed * sizeof(int32_t)));
+        float* d_w = static_cast<float*>(eng.test_dmalloc((size_t) kRows * PrefillTestEngine::kUsed * sizeof(float)));
+        eng.test_h2d(d_logits, scores.data(), (size_t) kRows * PrefillTestEngine::kExperts * sizeof(float));
+        eng.test_h2d(d_bias, h_bias.data(), PrefillTestEngine::kExperts * sizeof(float));
+        strata::poly::route_rows(d_logits, PrefillTestEngine::kExperts, PrefillTestEngine::kUsed, kRows,
+                                 strata::poly::kGateSoftmaxLogitAdd, 1.f, d_bias, nullptr, true, 0.f, d_ids, d_w,
+                                 eng.stream(), kRank);
+        std::vector<int32_t> gpu_ids((size_t) kRows * PrefillTestEngine::kUsed);
+        std::vector<float> gpu_w((size_t) kRows * PrefillTestEngine::kUsed);
+        require(cudaMemcpyAsync(gpu_ids.data(), d_ids, gpu_ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost,
+                                (cudaStream_t) eng.stream()) == cudaSuccess,
+                "rank-gated gpu_ids D2H");
+        require(cudaMemcpyAsync(gpu_w.data(), d_w, gpu_w.size() * sizeof(float), cudaMemcpyDeviceToHost,
+                                (cudaStream_t) eng.stream()) == cudaSuccess,
+                "rank-gated gpu_w D2H");
+        require(cudaStreamSynchronize((cudaStream_t) eng.stream()) == cudaSuccess, "rank-gated gpu sync");
+        for (size_t i = 0; i < gpu_ids.size(); ++i) {
+            require(gpu_ids[i] == expected_ids[i],
+                    "GPU route_rows kGateSoftmaxLogitAdd bias_from_rank=2 id mismatch vs host route_prefill_cached");
+            require(std::fabs(gpu_w[i] - expected_w[i]) < 1e-4f,
+                    "GPU route_rows kGateSoftmaxLogitAdd bias_from_rank=2 weight mismatch vs host route_prefill_cached");
+        }
+    }
+
+    std::printf("  [PASS] test_prefill_bias_rank_gated_seam\n");
+}
+
 }  // namespace
 
 int main() {
@@ -499,6 +674,7 @@ int main() {
     test_sync_prefill_bias_dirty_tracking();
     test_host_routing_parity_and_thread_safety();
     test_prefetch_expert_pages_safety();
+    test_prefill_bias_rank_gated_seam();
     std::printf("prefill_ttft_test: ALL PASSED\n");
     return 0;
 }
