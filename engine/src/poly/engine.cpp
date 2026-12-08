@@ -2658,6 +2658,10 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
             throw std::runtime_error("--basinkv-alpha must be < 0 (auto) or in [0, 1]");
         if (!std::isfinite(o.basinkv_beta) || o.basinkv_beta < 0.f)
             throw std::runtime_error("--basinkv-beta must be >= 0");
+        if (o.basinkv_pool_mib < -1)
+            throw std::runtime_error("--basinkv-pool-mib must be 0, auto, or a positive MiB integer");
+    } else if (o.basinkv_pool_mib != 0) {
+        throw std::runtime_error("--basinkv-pool-mib / --basinkv-paged requires --basinkv");
     }
     // Inkling 2: the inkling2_loop files llama.cpp runs, or Unsloth's own layout of the same weights ("inkling2")
     const bool inkling = name == "inkling2_loop" || name == "inkling2";

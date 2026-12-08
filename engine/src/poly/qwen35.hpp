@@ -18,6 +18,13 @@ public:
     ~Qwen35() override;
     size_t card_row_bytes() const override;
     std::string row_format_tag() const override;
+    bool supports_cow_prefix() const override;
+    uint64_t capture_cow_prefix(int64_t prefix_len) override;
+    bool mount_cow_prefix(uint64_t snapshot_id, int64_t target_len) override;
+    bool has_cow_prefix(uint64_t snapshot_id) const override;
+    size_t cow_prefix_bytes(uint64_t snapshot_id) const override;
+    void release_cow_prefix(uint64_t snapshot_id) override;
+    void ensure_step_headroom(const int* seqs, int n_seqs, int tokens_per_seq = 1) override;
     void save_card_rows(int64_t first, int64_t n, uint8_t* dst) override;
     void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) override;
     bool sees() const override { return !clover_; }
@@ -59,6 +66,7 @@ protected:
     int block_mask() const override { return mask_; }
     void route_block(int il, float* scores, int n) override;
     void on_reset() override;
+    void on_eval_done(int64_t pos0, int n) override;
     void on_copy_seq(int from, int to) override;
     void on_keep_truncate(int64_t new_pos, int kept, int win) override;
     void on_after_keep(int64_t new_pos) override;

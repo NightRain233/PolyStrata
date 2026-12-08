@@ -722,11 +722,24 @@ void Qwen4::alloc_caches() {
         cfg.index_mode   = basinkv_parse_index_mode(opt_.basinkv_index);
         cfg.host_quant   = basinkv_parse_host_quant(opt_.basinkv_kv_quant);
         cfg.device_id    = device_;
+        cfg.pool_mib     = opt_.basinkv_pool_mib;
         basinkv_ = std::make_unique<BasinKvPool>();
         basinkv_->init(cfg);
         const BasinKvFootprint fp = basinkv_->footprint();
         const double mib = 1.0 / double(1024 * 1024);
-        if (cfg.n_seqs > 1) {
+        if (cfg.is_paged()) {
+            std::fprintf(stderr,
+                         "strata-poly: Qwen4 BasinKV: %d seqs x %d attn layers, resident %d tok (%d sink + %d sparse + %d local, B=%d), "
+                         "cap=%d, index=%s (alpha=%.2f, beta=%.2f), host=%s, pool=paged(%d blks), UVA=%s | "
+                         "GPU %.1f MiB (hot %.1f + idx %.1f + meta %.1f), pinned RAM %.1f MiB\n",
+                         cfg.n_seqs, cfg.n_layers, cfg.resident_tokens(), cfg.sink_blocks, cfg.sparse_blocks, cfg.local_blocks,
+                         cfg.block_size, cfg.transfer_cap, basinkv_index_mode_name(cfg.index_mode),
+                         cfg.effective_alpha(), cfg.sphere_beta, basinkv_host_quant_name(cfg.host_quant),
+                         basinkv_->pool_capacity_blocks(),
+                         basinkv_->is_using_uva() ? "on" : "off (staged fallback)",
+                         fp.gpu_total_bytes * mib, fp.gpu_hot_kv_bytes * mib, fp.gpu_index_bytes * mib,
+                         fp.gpu_meta_bytes * mib, fp.host_pinned_bytes * mib);
+        } else if (cfg.n_seqs > 1) {
             std::fprintf(stderr,
                          "strata-poly: Qwen4 BasinKV: %d seqs x %d attn layers, resident %d tok (%d sink + %d sparse + %d local, B=%d), "
                          "cap=%d, index=%s (alpha=%.2f, beta=%.2f), host=%s, UVA=%s | "
@@ -2392,7 +2405,12 @@ bool Qwen4::can_record(int n) const {
 }
 
 void Qwen4::on_before_capture() {
-    if (basinkv_) basinkv_->join_all_pending(st_);
+    if (!basinkv_) return;
+    basinkv_->join_all_pending(st_);
+    if (basinkv_->is_paged()) {
+        const int32_t s = bound_;
+        basinkv_->ensure_decode_headroom(&s, 1, 1, st_, /*allow_sync=*/true);
+    }
 }
 
 void Qwen4::on_end_capture() {
@@ -2402,9 +2420,16 @@ void Qwen4::on_end_capture() {
 void Qwen4::on_graph_launch() {
     if (!basinkv_) return;
     basinkv_->join_all_pending(st_);
+    const bool allow_sync = (metal_bell_active_slots_ == 0);
     if (step_launch_seqs_ && step_launch_n_ > 0) {
+        if (basinkv_->is_paged())
+            basinkv_->ensure_decode_headroom(step_launch_seqs_, step_launch_n_, 1, st_, allow_sync);
         for (int i = 0; i < step_launch_n_; ++i) basinkv_->mark_seq_dirty(step_launch_seqs_[i]);
     } else {
+        if (basinkv_->is_paged()) {
+            const int32_t s = bound_;
+            basinkv_->ensure_decode_headroom(&s, 1, 1, st_, allow_sync);
+        }
         basinkv_->mark_seq_dirty(bound_);
     }
 }
@@ -2995,6 +3020,10 @@ void Qwen4::upload_df2_ring(int64_t pos0, int64_t n) {
 }
 
 void Qwen4::on_eval_done(int64_t pos0, int n) {
+    if (basinkv_ && basinkv_->is_paged() && metal_bell_active_slots_ == 0) {
+        const int32_t s = bound_;
+        basinkv_->ensure_decode_headroom(&s, 1, 1, st_, /*allow_sync=*/true);
+    }
     if (basinkv_ && draft_ && (int) blocks_.size() > n_layer_ && n > 0) {
         const int bl = blocks_[(size_t) n_layer_].basin_layer;
         if (bl >= 0 && basinkv_->seq_len_seq(bound_, bl) > (int32_t) (pos0 + n))
@@ -3653,6 +3682,39 @@ std::string Qwen4::row_format_tag() const {
     const BasinHostQuant hq = basinkv_ ? basinkv_->config().host_quant : basinkv_parse_host_quant(opt_.basinkv_kv_quant);
     const uint64_t seed = basinkv_ ? basinkv_->config().wht_seed : BasinKvConfig{}.wht_seed;
     return "basinkv:packed:v1:" + std::string(basinkv_host_quant_name(hq)) + ":seed=" + std::to_string(seed);
+}
+
+bool Qwen4::supports_cow_prefix() const {
+    return !next_ && basinkv_on() && basinkv_ && basinkv_->is_paged();
+}
+
+uint64_t Qwen4::capture_cow_prefix(int64_t prefix_len) {
+    if (!supports_cow_prefix() || prefix_len <= 0) return 0;
+    return basinkv_->capture_prefix_cow(bound_, (int32_t) prefix_len, st_);
+}
+
+bool Qwen4::mount_cow_prefix(uint64_t snapshot_id, int64_t target_len) {
+    if (!supports_cow_prefix() || snapshot_id == 0) return false;
+    return basinkv_->mount_prefix_cow(snapshot_id, bound_, (int32_t) target_len, st_);
+}
+
+bool Qwen4::has_cow_prefix(uint64_t snapshot_id) const {
+    return supports_cow_prefix() && basinkv_->has_prefix_cow(snapshot_id);
+}
+
+size_t Qwen4::cow_prefix_bytes(uint64_t snapshot_id) const {
+    return supports_cow_prefix() ? basinkv_->prefix_cow_index_bytes(snapshot_id) : 0u;
+}
+
+void Qwen4::release_cow_prefix(uint64_t snapshot_id) {
+    if (basinkv_ && basinkv_->is_paged() && snapshot_id != 0) basinkv_->release_prefix_cow(snapshot_id, st_);
+}
+
+void Qwen4::ensure_step_headroom(const int* seqs, int n_seqs, int tokens_per_seq) {
+    if (basinkv_ && basinkv_->is_paged()) {
+        basinkv_->ensure_decode_headroom(seqs, n_seqs, tokens_per_seq, st_, /*allow_sync=*/true);
+    }
+    if (next_) next_->ensure_step_headroom(seqs, n_seqs, tokens_per_seq);
 }
 
 size_t Qwen4::card_row_bytes() const {

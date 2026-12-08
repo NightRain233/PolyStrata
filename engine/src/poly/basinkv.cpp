@@ -179,6 +179,79 @@ BasinHostQuant basinkv_parse_host_quant(const std::string& name) {
     throw std::invalid_argument("--basinkv-kv-quant " + name + ": unknown format (use int8 or wht_int4)");
 }
 
+int64_t basinkv_parse_pool_mib(const std::string& val) {
+    if (val == "auto") return -1;
+    if (val == "0" || val == "off" || val == "none") return 0;
+    if (val.empty())
+        throw std::invalid_argument("--basinkv-pool-mib: expected 0, auto, or positive MiB integer");
+    for (char c : val) {
+        if (c < '0' || c > '9')
+            throw std::invalid_argument("--basinkv-pool-mib " + val + ": expected 0, auto, or positive MiB integer");
+    }
+    int64_t parsed = 0;
+    try {
+        size_t idx = 0;
+        parsed = std::stoll(val, &idx, 10);
+        if (idx != val.size() || parsed < 0)
+            throw std::invalid_argument("invalid");
+    } catch (...) {
+        throw std::invalid_argument("--basinkv-pool-mib " + val + ": out of range");
+    }
+    return parsed;
+}
+
+int32_t basinkv_resolve_pool_blocks(const BasinKvConfig& cfg) {
+    if (!cfg.is_paged()) return 0;
+    const size_t blk_bytes = cfg.phys_block_bytes();
+    if (blk_bytes == 0u || cfg.n_seqs < 1 || cfg.n_layers < 1 || cfg.max_blocks() < 1)
+        throw std::invalid_argument("BasinKV: invalid geometry for paged pool sizing");
+
+    const int64_t S = static_cast<int64_t>(cfg.n_seqs);
+    const int64_t L = static_cast<int64_t>(cfg.n_layers);
+    const int64_t M = static_cast<int64_t>(cfg.max_blocks());
+    const int64_t W = static_cast<int64_t>(cfg.resident_blocks());
+    const int64_t static_total_blocks = S * L * M;
+
+    int64_t cap = 0;
+    if (cfg.pool_blocks > 0) {
+        cap = static_cast<int64_t>(cfg.pool_blocks);
+        const int64_t test_floor = std::min<int64_t>(static_total_blocks, L * 2);
+        if (cap < test_floor)
+            throw std::invalid_argument("BasinKV: pool_blocks is below minimum usable floor (" +
+                                        std::to_string(test_floor) + " blocks)");
+    } else if (cfg.pool_mib == -1) {
+        // Auto sizing: ~1.5x single-sequence full cold KV clamped to [256, 512] MiB, capped at static total.
+        const uint64_t single_seq_bytes = static_cast<uint64_t>(L) * static_cast<uint64_t>(M) * blk_bytes;
+        const uint64_t target_mib_raw   = ((single_seq_bytes * 3ULL / 2ULL) + ((1ULL << 20) - 1ULL)) >> 20;
+        const uint64_t target_mib       = std::clamp<uint64_t>(target_mib_raw, 256ULL, 512ULL);
+        const uint64_t target_bytes     = target_mib << 20;
+        cap = static_cast<int64_t>(target_bytes / blk_bytes);
+        cap = std::min<int64_t>(cap, static_total_blocks);
+        const int64_t floor_blks = std::min<int64_t>(static_total_blocks, L * std::min<int64_t>(M, W + 4));
+        if (cap < floor_blks) cap = floor_blks;
+    } else if (cfg.pool_mib > 0) {
+        if (static_cast<uint64_t>(cfg.pool_mib) > (UINT64_MAX >> 20))
+            throw std::invalid_argument("BasinKV: pool_mib overflow");
+        const uint64_t target_bytes = static_cast<uint64_t>(cfg.pool_mib) << 20;
+        cap = static_cast<int64_t>(target_bytes / blk_bytes);
+        const int64_t floor_blks = std::min<int64_t>(static_total_blocks, L * std::min<int64_t>(M, W + 4));
+        if (cap < floor_blks) {
+            const uint64_t min_mib = ((static_cast<uint64_t>(floor_blks) * blk_bytes) + ((1ULL << 20) - 1ULL)) >> 20;
+            throw std::invalid_argument("--basinkv-pool-mib " + std::to_string(cfg.pool_mib) +
+                                        " is too small for this geometry (need at least " +
+                                        std::to_string(std::max<uint64_t>(1ULL, min_mib)) + " MiB / " +
+                                        std::to_string(floor_blks) + " physical blocks)");
+        }
+        cap = std::min<int64_t>(cap, static_total_blocks);
+    } else {
+        throw std::invalid_argument("BasinKV: pool_mib must be >= -1");
+    }
+
+    if (cap < 1 || cap > INT32_MAX)
+        throw std::invalid_argument("BasinKV: resolved pool_blocks out of int32 range");
+    return static_cast<int32_t>(cap);
+}
+
 const char* basinkv_index_mode_name(BasinIndexMode mode) noexcept {
     return mode == BasinIndexMode::kSphereInt4 ? "sphere" : "quest";
 }
@@ -215,6 +288,13 @@ void basinkv_validate_config(const BasinKvConfig& cfg) {
     if ((cfg.index_mode == BasinIndexMode::kSphereInt4 || cfg.host_quant == BasinHostQuant::kWhtInt4) &&
         !basinkv_wht_dim_supported(cfg.head_dim)) {
         throw std::invalid_argument("BasinKV: SphereIndex / WHT-INT4 require head_dim in {64, 128, 192, 256, 320, 512}");
+    }
+    if (cfg.pool_mib < -1)
+        throw std::invalid_argument("BasinKV: pool_mib must be >= -1 (0=static, -1=auto, >0=MiB cap)");
+    if (cfg.pool_blocks < 0)
+        throw std::invalid_argument("BasinKV: pool_blocks must be >= 0");
+    if (cfg.is_paged()) {
+        (void) basinkv_resolve_pool_blocks(cfg);
     }
 }
 
@@ -254,11 +334,24 @@ BasinKvFootprint basinkv_estimate_footprint(const BasinKvConfig& cfg) noexcept {
         64u;                                                       // device scalars
     const size_t shared_meta = Hk * M * sizeof(float);             // shared scores scratch
     fp.gpu_meta_bytes  = SL * per_layer_meta + shared_meta;
-    fp.gpu_total_bytes = fp.gpu_hot_kv_bytes + fp.gpu_index_bytes + fp.gpu_meta_bytes;
 
-    // Pinned host KV: [H_kv, M, B, host_kv_dim] + scales [H_kv, M, B] for both K and V per (seq, layer)
+    // Pinned host KV: static per-(seq, layer) or paged shared cold-block pool
     const size_t hd = static_cast<size_t>(cfg.host_kv_dim());
-    fp.host_pinned_bytes = SL * 2u * Hk * M * B * (hd + sizeof(float));
+    if (cfg.is_paged()) {
+        int32_t p_cap = 0;
+        try {
+            p_cap = basinkv_resolve_pool_blocks(cfg);
+        } catch (...) {
+            p_cap = 0;
+        }
+        const size_t P = static_cast<size_t>(std::max<int32_t>(0, p_cap));
+        // Add per-(seq, layer) logical-to-physical block_table[M] + shared free_stack/refcount/scalars
+        fp.gpu_meta_bytes += SL * M * sizeof(int32_t) + (2u * P + 2u) * sizeof(int32_t);
+        fp.host_pinned_bytes = P * 2u * Hk * B * (hd + sizeof(float));
+    } else {
+        fp.host_pinned_bytes = SL * 2u * Hk * M * B * (hd + sizeof(float));
+    }
+    fp.gpu_total_bytes = fp.gpu_hot_kv_bytes + fp.gpu_index_bytes + fp.gpu_meta_bytes;
     return fp;
 }
 
@@ -280,8 +373,19 @@ void BasinKvPool::init(const BasinKvConfig&) {
 void BasinKvPool::destroy() {}
 bool BasinKvPool::is_initialized() const noexcept { return false; }
 bool BasinKvPool::is_using_uva() const noexcept { return false; }
+bool BasinKvPool::is_paged() const noexcept { return false; }
+int32_t BasinKvPool::pool_capacity_blocks() const noexcept { return 0; }
+int32_t BasinKvPool::pool_free_blocks(void*) { return 0; }
 const BasinKvConfig& BasinKvPool::config() const noexcept { return impl_->cfg; }
 BasinKvFootprint BasinKvPool::footprint() const noexcept { return {}; }
+void BasinKvPool::ensure_decode_headroom(const int32_t*, int32_t, int32_t, void*, bool) {}
+void BasinKvPool::check_pool_oom(void*) {}
+uint64_t BasinKvPool::capture_prefix_cow(int32_t, int32_t, void*) { return 0; }
+bool BasinKvPool::mount_prefix_cow(uint64_t, int32_t, int32_t, void*) { return false; }
+bool BasinKvPool::has_prefix_cow(uint64_t) const noexcept { return false; }
+size_t BasinKvPool::prefix_cow_index_bytes(uint64_t) const noexcept { return 0; }
+void BasinKvPool::release_prefix_cow(uint64_t, void*) {}
+bool BasinKvPool::evict_lru_prefix_cow(void*) { return false; }
 void BasinKvPool::reset_all(void*) {}
 void BasinKvPool::reset_seq(int32_t, void*) {}
 void BasinKvPool::reset_layer(int32_t, void*) {}
@@ -414,6 +518,10 @@ void BasinKvPool::read_sphere_index_seq(int32_t, int32_t, std::vector<uint8_t>&,
 }
 uint64_t BasinKvPool::read_admitted_count(int32_t, void*) { return 0; }
 uint64_t BasinKvPool::read_admitted_count_seq(int32_t, int32_t, void*) { return 0; }
+BasinKvPool::PoolAccounting BasinKvPool::verify_pool_accounting(void*) { return {}; }
+void BasinKvPool::read_block_table_seq(int32_t, int32_t, std::vector<int32_t>&, void*) {
+    throw std::runtime_error("BasinKV is not supported on this backend");
+}
 #endif
 
 }  // namespace strata::poly

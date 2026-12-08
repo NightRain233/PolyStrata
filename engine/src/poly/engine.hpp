@@ -125,6 +125,8 @@ struct Options {
     std::string basinkv_kv_quant = "int8";  ///< BasinKV pinned host KV format: "int8" or "wht_int4" (--basinkv-kv-quant)
     float basinkv_alpha = -1.f;   ///< BasinKV Quest shrunk-box radius weight in [0, 1]; < 0: auto (0.25 if D>=256 else 1.0)
     float basinkv_beta = 0.10f;   ///< BasinKV SphereIndex subspace radius weight beta >= 0 (--basinkv-beta)
+    int64_t basinkv_pool_mib = 0; ///< BasinKV paged shared host cold-block pool cap in MiB: 0 = legacy static,
+                                  ///< > 0 = MiB cap, -1 = auto (--basinkv-pool-mib / --basinkv-paged)
     bool freeze_experts = false;  ///< the experts' split held still for the whole run, as STRATA_FREEZE_EXPERTS=1
 #if defined(STRATA_GPU_METAL)
     KvFmt kv_format = KvFmt::kAuto;   ///< Q8 for compatible Qwen35MoE geometry, otherwise fp16
@@ -443,6 +445,19 @@ public:
     size_t state_bytes() const { return card_state_bytes() + (next_ ? next_->state_bytes() : 0); }
     size_t row_bytes() const { return card_row_bytes() + (next_ ? next_->row_bytes() : 0); }
     virtual std::string row_format_tag() const { return next_ ? next_->row_format_tag() : std::string{}; }
+    /// Direct CoW shared-prefix snapshot hooks (BasinKV paged pool). Default no-op when paged BasinKV is off.
+    virtual bool supports_cow_prefix() const { return false; }
+    virtual uint64_t capture_cow_prefix(int64_t prefix_len) { (void) prefix_len; return 0; }
+    virtual bool mount_cow_prefix(uint64_t snapshot_id, int64_t target_len) {
+        (void) snapshot_id; (void) target_len; return false;
+    }
+    virtual bool has_cow_prefix(uint64_t snapshot_id) const { (void) snapshot_id; return false; }
+    virtual size_t cow_prefix_bytes(uint64_t snapshot_id) const { (void) snapshot_id; return 0; }
+    virtual void release_cow_prefix(uint64_t snapshot_id) { (void) snapshot_id; }
+    /// Proactive paged cold-pool headroom check before a decode step (no-op when paged BasinKV is off).
+    virtual void ensure_step_headroom(const int* seqs, int n_seqs, int tokens_per_seq = 1) {
+        if (next_) next_->ensure_step_headroom(seqs, n_seqs, tokens_per_seq);
+    }
     /// The bytes of the mapped files that the cards' expert caches hold, on every card.
     size_t cached_file_bytes() const;
     size_t covering(int pct) const;

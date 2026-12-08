@@ -33,10 +33,17 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace strata::poly {
+
+/// Raised when the paged shared BasinKV host cold-block pool cannot satisfy a block allocation
+/// even after internal Tier-1 LRU CoW prefix eviction.
+struct BasinKvPoolExhausted : public std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
 
 enum class BasinIndexMode : int32_t {
     kQuestInt8  = 0,  ///< Shrunk-Box INT8 Quest index (2*D + 8 B/block)
@@ -75,7 +82,10 @@ struct BasinKvConfig {
     bool    disable_uva       = false; ///< Force non-UVA staging fallback (for testing or restricted containers)
     int32_t device_id         = 0;     ///< GPU device index
     uint64_t wht_seed         = 2026ULL;
+    int64_t pool_mib          = 0;     ///< Paged shared cold-block pool cap in MiB: 0 = legacy static, >0 = MiB cap, -1 = auto
+    int32_t pool_blocks       = 0;     ///< Explicit physical cold-block cap (overrides pool_mib when > 0; mainly for tests)
 
+    bool is_paged() const noexcept { return pool_mib != 0 || pool_blocks > 0; }
     int32_t resident_blocks() const noexcept { return sink_blocks + sparse_blocks + local_blocks; }
     int32_t local_slot_start() const noexcept { return sink_blocks + sparse_blocks; }
     int32_t tail_slot() const noexcept { return resident_blocks() - 1; }
@@ -87,6 +97,11 @@ struct BasinKvConfig {
     }
     int32_t gqa_group() const noexcept { return n_head_kv > 0 ? (n_head_q / n_head_kv) : 0; }
     int32_t host_kv_dim() const noexcept { return host_quant == BasinHostQuant::kWhtInt4 ? (head_dim / 2) : head_dim; }
+    size_t  phys_block_bytes() const noexcept {
+        if (n_head_kv <= 0 || head_dim <= 0 || block_size <= 0) return 0u;
+        return 2u * static_cast<size_t>(n_head_kv) * static_cast<size_t>(block_size) *
+               (static_cast<size_t>(host_kv_dim()) + sizeof(float));
+    }
     float   effective_alpha() const noexcept {
         if (quest_alpha >= 0.0f) return quest_alpha;
         return head_dim >= 256 ? 0.25f : 1.0f;
@@ -141,6 +156,13 @@ BasinIndexMode basinkv_parse_index_mode(const std::string& name);
 /// Parse host quant mode string ("int8" or "wht_int4"); throws std::invalid_argument on unknown value.
 BasinHostQuant basinkv_parse_host_quant(const std::string& name);
 
+/// Parse --basinkv-pool-mib value ("0"/"off" -> 0, "auto" -> -1, positive MiB integer).
+int64_t basinkv_parse_pool_mib(const std::string& val);
+
+/// Resolve physical cold-block pool capacity P_cap for a paged config (0 when !cfg.is_paged()).
+/// Throws std::invalid_argument if the requested pool size is below the minimum usable floor.
+int32_t basinkv_resolve_pool_blocks(const BasinKvConfig& cfg);
+
 const char* basinkv_index_mode_name(BasinIndexMode mode) noexcept;
 const char* basinkv_host_quant_name(BasinHostQuant mode) noexcept;
 
@@ -162,8 +184,30 @@ public:
 
     bool is_initialized() const noexcept;
     bool is_using_uva() const noexcept;
+    bool is_paged() const noexcept;
+    int32_t pool_capacity_blocks() const noexcept;
+    int32_t pool_free_blocks(void* main_stream = nullptr);
     const BasinKvConfig& config() const noexcept;
     BasinKvFootprint footprint() const noexcept;
+
+    /// Proactive decode headroom guard (Contract S2): ensures free blocks for `n_seqs` active sequences
+    /// advancing by `tokens_per_seq` tokens. Evicts LRU CoW prefix snapshots (Tier 1) if needed; throws
+    /// BasinKvPoolExhausted if still insufficient or if an earlier async GPU allocation set d_pool_oom.
+    /// When `allow_sync == false` (active Metal chunked doorbell), never calls stream_synchronize.
+    void ensure_decode_headroom(const int32_t* seqs, int32_t n_seqs, int32_t tokens_per_seq = 1,
+                                void* main_stream = nullptr, bool allow_sync = true);
+
+    /// Check sticky device OOM flag (syncing pool if dirty) and throw BasinKvPoolExhausted if set.
+    void check_pool_oom(void* main_stream = nullptr);
+
+    /// Direct CoW shared-prefix snapshot API (paged mode only): zero host KV copy, zero GPU index rebuild.
+    uint64_t capture_prefix_cow(int32_t src_seq, int32_t prefix_len, void* main_stream = nullptr);
+    bool mount_prefix_cow(uint64_t snapshot_id, int32_t dst_seq, int32_t target_len = -1,
+                          void* main_stream = nullptr);
+    bool has_prefix_cow(uint64_t snapshot_id) const noexcept;
+    size_t prefix_cow_index_bytes(uint64_t snapshot_id) const noexcept;
+    void release_prefix_cow(uint64_t snapshot_id, void* main_stream = nullptr);
+    bool evict_lru_prefix_cow(void* main_stream = nullptr);
 
     /// Reset all sequences & layers (or one sequence, or one (seq, layer)) to seq_len = 0, step = 0.
     /// Single-seq methods without `_seq` forward to seq = 0.
@@ -319,6 +363,21 @@ public:
                                std::vector<uint16_t>& radii_f16, void* stream = nullptr);
     uint64_t read_admitted_count(int32_t layer, void* stream = nullptr);
     uint64_t read_admitted_count_seq(int32_t seq, int32_t layer, void* stream = nullptr);
+
+    struct PoolAccounting {
+        int32_t capacity      = 0;
+        int32_t free_blocks   = 0;
+        int32_t used_blocks   = 0;
+        int32_t total_refs    = 0;
+        int32_t seq_refs      = 0;
+        int32_t prefix_refs   = 0;
+        int32_t live_prefixes = 0;
+        bool    oom_flag      = false;
+        bool    consistent    = false;
+    };
+    PoolAccounting verify_pool_accounting(void* main_stream = nullptr);
+    void read_block_table_seq(int32_t seq, int32_t layer, std::vector<int32_t>& block_table,
+                              void* main_stream = nullptr);
 
 private:
     struct Impl;

@@ -1015,6 +1015,141 @@ void auto_shared_prefix() {
     }
 }
 
+struct CowFake : Fake {
+    struct CowSnap {
+        std::vector<uint64_t> a, b;
+        size_t index_bytes = 0;
+    };
+    bool cow_enabled = true;
+    uint64_t next_cow_id = 0;
+    std::unordered_map<uint64_t, CowSnap> snaps;
+    int64_t cow_capture_calls = 0;
+    int64_t cow_mount_calls = 0;
+    int64_t cow_release_calls = 0;
+
+    bool supports_cow_prefix() const { return cow_enabled; }
+    uint64_t capture_cow_prefix(int64_t prefix_len) {
+        check(prefix_len > 0 && prefix_len <= at, "cow capture valid range");
+        ++cow_capture_calls;
+        const uint64_t id = ++next_cow_id;
+        CowSnap s;
+        s.a.assign(a.begin(), a.begin() + prefix_len);
+        s.b.assign(b.begin(), b.begin() + prefix_len);
+        s.index_bytes = static_cast<size_t>(prefix_len) * 2u;   // compact index metadata (much smaller than KV rows)
+        snaps.emplace(id, std::move(s));
+        return id;
+    }
+    bool mount_cow_prefix(uint64_t id, int64_t target_len) {
+        auto it = snaps.find(id);
+        if (it == snaps.end()) return false;
+        const int64_t avail = static_cast<int64_t>(it->second.a.size());
+        const int64_t n = (target_len >= 0 && target_len < avail) ? target_len : avail;
+        ++cow_mount_calls;
+        std::copy(it->second.a.begin(), it->second.a.begin() + n, a.begin());
+        std::copy(it->second.b.begin(), it->second.b.begin() + n, b.begin());
+        at = n;
+        return true;
+    }
+    bool has_cow_prefix(uint64_t id) const { return snaps.find(id) != snaps.end(); }
+    size_t cow_prefix_bytes(uint64_t id) const {
+        auto it = snaps.find(id);
+        return it != snaps.end() ? it->second.index_bytes : 0u;
+    }
+    void release_cow_prefix(uint64_t id) {
+        if (snaps.erase(id) > 0) ++cow_release_calls;
+    }
+    void evict_cow_id(uint64_t id) { snaps.erase(id); }
+};
+
+static_assert(!strata::poly::detail::HasCowPrefixApi<Fake>::value, "Fake must stay CoW-unaware");
+static_assert(strata::poly::detail::HasCowPrefixApi<CowFake>::value, "CowFake must satisfy HasCowPrefixApi");
+
+void auto_shared_prefix_cow() {
+    CacheOptions o = options(0, 0);
+    o.auto_prefix_mib = 16;
+    o.auto_prefix_slots = 2;
+    o.auto_prefix_min = 256;
+    o.every = 256;
+
+    CowFake e;
+    {
+        Conversations<CowFake> kept(e, o);
+        auto run_req = [&](std::vector<int32_t>& ids, int64_t prefix_pos, bool capture) -> int64_t {
+            const int64_t n = static_cast<int64_t>(ids.size());
+            const int64_t from = kept.resume(ids);
+            if (prefix_pos > 0 && prefix_pos < n) kept.prefix_at(prefix_pos);
+            check(from >= 0 && from < n && e.at == from, "cow resume leaves engine at from");
+            for (int64_t i = from; i < n;) {
+                const bool last = (i == n - 1);
+                const int64_t m = last ? 1 : kept.until_checkpoint(i, std::min<int64_t>(n - 1 - i, 100));
+                kept.before(i, last);
+                e.eval(ids.data() + i, m);
+                kept.read(ids.data() + i, m);
+                i += m;
+            }
+            kept.prompt_was(n);
+            check(e.holds(ids), "cow engine state exact");
+            if (capture && prefix_pos > 0 && prefix_pos < n) {
+                check(kept.pin_auto_prefix(prefix_pos) == Conversations<CowFake>::Restored::ok,
+                      "cow pin_auto_prefix ok");
+            }
+            kept.release();
+            return from;
+        };
+
+        // 1. Capture uses capture_cow_prefix with ZERO save_rows calls
+        const std::vector<int32_t> sys1 = text(701, 512);
+        std::vector<int32_t> p1 = sys1 + text(702, 60);
+        const int64_t saves0 = e.save_rows_calls;
+        check(run_req(p1, 512, true) == 0, "cow first prompt reads from 0");
+        check(e.save_rows_calls == saves0 && e.cow_capture_calls == 1,
+              "cow pin_auto_prefix skips save_rows and calls capture_cow_prefix");
+        check(kept.auto_prefix_count() == 1 && kept.auto_prefix_tokens() == 512, "cow auto_prefix tracked");
+
+        // 2. Wipe cur_ with unrelated prompt, then resume shares sys1 via mount_cow_prefix with ZERO load_rows
+        std::vector<int32_t> noise = text(703, 50);
+        check(run_req(noise, -1, false) == 0, "cow wipe cur_");
+        std::vector<int32_t> p2 = sys1 + text(704, 40);
+        const int64_t loads0 = e.load_rows_calls;
+        check(kept.max_reach(p2) == 512, "cow max_reach == 512");
+        check(run_req(p2, 512, true) == 512, "cow second prompt resumes at 512");
+        check(e.load_rows_calls == loads0 && e.cow_mount_calls == 1,
+              "cow resume uses mount_cow_prefix with zero load_rows");
+        check(e.cow_capture_calls == 1, "cow idempotent re-capture does not re-capture");
+
+        // 3. Partial checkpoint mount (target_len=256 < prefix_len=512)
+        check(run_req(noise, -1, false) == 0, "cow wipe before partial mount");
+        std::vector<int32_t> p_partial(sys1.begin(), sys1.begin() + 280);
+        p_partial.insert(p_partial.end(), {99991, 99992, 99993});
+        const int64_t loads1 = e.load_rows_calls;
+        check(kept.max_reach(p_partial) == 256, "cow max_reach finds intermediate checkpoint 256");
+        check(run_req(p_partial, -1, false) == 256, "cow partial checkpoint mounts cleanly at 256");
+        check(e.load_rows_calls == loads1 && e.cow_mount_calls == 2,
+              "cow partial mount uses mount_cow_prefix with zero load_rows");
+
+        // 4. Engine-side Tier-1 eviction of CoW snapshot: max_reach/resume prune dead entry & fall back cleanly
+        check(run_req(noise, -1, false) == 0, "cow wipe before tier1 eviction");
+        const uint64_t dead_id = e.snaps.begin()->first;
+        e.evict_cow_id(dead_id);
+        check(kept.max_reach(p2) == 0, "cow max_reach returns 0 after engine-side snapshot eviction");
+        check(run_req(p2, 512, true) == 0, "cow resume falls back cleanly to 0 and re-captures");
+        check(e.cow_capture_calls == 2 && e.snaps.size() == 1, "cow re-captured after eviction");
+
+        // 5. Slot-limit LRU eviction releases old CoW snapshot IDs
+        const std::vector<int32_t> sys2 = text(710, 512);
+        const std::vector<int32_t> sys3 = text(711, 512);
+        std::vector<int32_t> q2 = sys2 + text(712, 30);
+        std::vector<int32_t> q3 = sys3 + text(713, 30);
+        run_req(q2, 512, true);
+        check(e.snaps.size() == 2, "two live cow snapshots");
+        run_req(q3, 512, true);
+        check(e.snaps.size() == 2 && e.cow_release_calls >= 1,
+              "auto_prefix_slots=2 eviction calls release_cow_prefix");
+    }
+    // 6. ~Conversations() releases all remaining CoW snapshots (zero leaks)
+    check(e.snaps.empty(), "~Conversations releases all remaining cow prefix snapshots");
+}
+
 int main() {
     spill();
     for (const int64_t f : {0, 6000, 700}) {   // 700: reads that start and end between checkpoints
@@ -1033,6 +1168,7 @@ int main() {
     resident_pin_skips_spill_and_respects_budget();
     evict_to_ram_budget_cases();
     auto_shared_prefix();
+    auto_shared_prefix_cow();
     quits = 3;   // with reads given up, the places a prompt is taken up from are others: any order, any options
     for (const int64_t f : {6000, 700}) {
         far = f;

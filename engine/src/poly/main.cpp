@@ -5,6 +5,7 @@
 //
 // The protocol is the one `strata --serve` speaks (src/program/generate.cpp): GEN, GENI for a prompt with pictures,
 // STOP and QUIT in, and RESUME, PP, T, DONE and ERR out.
+#include "basinkv.hpp"
 #include "conversations.hpp"
 #include "engine.hpp"
 #include "guesses.hpp"
@@ -1424,7 +1425,35 @@ int serve(Session& ss) {
                    (s.penalty_last_n == 0 ||
                     (s.penalty_repeat == 1.f && s.penalty_freq == 0.f && s.penalty_present == 0.f));
         });
+        const auto reclaim_idle_for_step = [&]() -> bool {
+            // Tier 2: reclaim idle seq 0 (not in active batch step) while keeping Conversations in sync.
+            if (!ss.kept.seq().empty()) {
+                ss.kept.drop();
+                engine.bind(0);
+                engine.reset();
+                return true;
+            }
+            // Tier 3: reclaim finished inactive batch slots.
+            for (size_t b = 0; b < slots.size(); ++b) {
+                if (!slots[b].active && !slots[b].held.empty()) {
+                    engine.bind((int) b + 1);
+                    engine.reset();
+                    slots[b] = Slot{};
+                    engine.bind(0);
+                    return true;
+                }
+            }
+            return false;
+        };
         try {
+            for (;;) {
+                try {
+                    engine.ensure_step_headroom(seqs.data(), (int) seqs.size(), guessing ? 2 : 1);
+                    break;
+                } catch (const strata::poly::BasinKvPoolExhausted&) {
+                    if (!reclaim_idle_for_step()) throw;
+                }
+            }
             if (guessing) {
                 guess.resize(seqs.size());
                 engine.draft_many(seqs.data(), feed.data(), (int) seqs.size(), guess.data());
@@ -1438,6 +1467,15 @@ int serve(Session& ss) {
                 if (on_card) engine.step_picks();
                 engine.step(seqs.data(), feed.data(), (int) seqs.size());
             }
+        } catch (const strata::poly::BasinKvPoolExhausted& e) {
+            std::fprintf(stderr, "strata-poly: batch: %s; the step's %zu answers end here\n", e.what(), which.size());
+            for (size_t b : which) {
+                Slot& sl = slots[b];
+                std::printf("BDONE %zu %lld length %.1f\n", b, sl.produced, ms_since(sl.t0));
+                sl.active = false;
+            }
+            std::fflush(stdout);
+            return true;
         } catch (const strata::poly::KvFull& e) {
             // The attention caches could not grow for the step, and what they hold is as it was: the step's answers
             // end here, as at the end of the context, and the engine takes the next requests.
@@ -2020,6 +2058,23 @@ int serve(Session& ss) {
                 slots[(size_t) gives_to].held = ss.kept.seq();
                 std::printf("YIELDED %d %lld\n", gives_to, (long long) r.gave_way);
             }
+        } catch (const strata::poly::BasinKvPoolExhausted& e) {
+            pictures.release_views();
+            if (failed) return 1;
+            ss.kept.drop();
+            try { engine.end_read(); } catch (const std::exception&) {}
+            try { engine.bind(0); engine.reset(); } catch (const std::exception&) {}
+            // Tier 3 cleanup: release inactive finished batch slots so subsequent requests recover immediately.
+            for (size_t b = 0; b < slots.size(); ++b) {
+                if (!slots[b].active && !slots[b].held.empty()) {
+                    try { engine.bind((int) b + 1); engine.reset(); } catch (const std::exception&) {}
+                    slots[b] = Slot{};
+                }
+            }
+            try { engine.bind(0); } catch (const std::exception&) {}
+            std::printf("ERR %s\n", e.what());
+            std::fflush(stdout);
+            continue;
         } catch (const std::exception& e) {
             pictures.release_views();
             if (failed) return 1;   // step() said ERR: the slots' sequences are in no known state
@@ -2368,6 +2423,9 @@ void usage() {
                  "  --basinkv-alpha F      BasinKV Quest shrunk-box radius weight in [0, 1] (default -1 = auto:\n"
                  "                         0.25 for head_dim >= 256, 1.0 below)\n"
                  "  --basinkv-beta F       BasinKV SphereIndex subspace radius weight >= 0 (default 0.10)\n"
+                 "  --basinkv-pool-mib M   opt-in BasinKV paged shared cold-block pool cap in MiB: 0 = legacy static\n"
+                 "                         per-sequence preallocation (default), auto = automatic sizing, or positive MiB\n"
+                 "  --basinkv-paged        alias for --basinkv-pool-mib auto (enables CoW sharing & direct prefix mount)\n"
                  "  --kv fmt               the K and V attention caches' format, opt-in: fp16 (default,\n"
                  "                         unchanged); q8_0 (ggml Q8_0 blocks: half the KV VRAM, slightly\n"
                  "                         different answers; qwen35moe's, kolibri1's, Flint's and Inkling 2's,\n"
@@ -2649,6 +2707,15 @@ int main(int argc, char** argv) {
             }
             o.basinkv_beta = x;
         }
+        else if (a == "--basinkv-pool-mib") {
+            try {
+                o.basinkv_pool_mib = strata::poly::basinkv_parse_pool_mib(val());
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "strata-poly: %s\n", e.what());
+                return 2;
+            }
+        }
+        else if (a == "--basinkv-paged") o.basinkv_pool_mib = -1;
         else if (a == "--kv") {
             const std::string fmt = val();
             if (fmt == "fp16") o.kv_format = KvFmt::kFp16;
