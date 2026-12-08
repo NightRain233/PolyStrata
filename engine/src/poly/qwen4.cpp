@@ -133,6 +133,8 @@ struct HasBasinEnsureDecodeHeadroom<
     T, std::void_t<decltype(std::declval<T&>().ensure_decode_headroom(
            std::declval<const int*>(), std::declval<int>(), std::declval<int>(), std::declval<void*>()))>>
     : std::true_type {};
+static_assert(HasBasinEnsureDecodeHeadroom<BasinKvPool>::value,
+              "Contract S2: Qwen4::on_before_direct_bell SFINAE must bind BasinKvPool::ensure_decode_headroom");
 
 template <typename T>
 void call_basinkv_ensure_decode_headroom(T& pool, const int* seqs, int n, int tokens_per_seq, void* stream) {

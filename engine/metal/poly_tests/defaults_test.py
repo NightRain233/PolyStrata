@@ -416,4 +416,33 @@ with tempfile.TemporaryDirectory() as tmp:
     _, cons_err = run(q4_path, '--cache-bias', '0.5', '--cache-bias-from-rank', '1', '--consensus-bias', '0.5', env=cb_env)
     assert 'batch-consensus routing 0.50 (from rank 1)' in cons_err, cons_err
 
-print('Metal defaults: effective settings, explicit equivalence, opt-outs, qwen4exp dense-requant, cache-bias, tail-renorm, batch-mtp and consensus routing')
+    # Phase F combined P0 + P1-A + P1-B + P2-A + P2-B + P2-C stack on tiny-qwen4exp-mtp.gguf
+    # (note: tiny-qwen4exp has expert_used_count=2, so valid rank gate K=1 < 2; exercises direct chunked Metal
+    #  Doorbell + Contract S1/S2/S3 + paged CoW BasinKV + Q8_0 hot slab + FP16 snap + tail-renorm + NEON multirow).
+    combo_env = dict(partial_env, STRATA_NEON_DOT_ROWS='1', STRATA_EXPERIMENT_DOWN_MULTIROW='1')
+    combo_flags = [
+        '--batch', '2', '--check-batch', '2', '--check-stagger',
+        '--basinkv', '--basinkv-resident', '256', '--basinkv-index', 'sphere', '--basinkv-kv-quant', 'wht_int4',
+        '--basinkv-paged', '--basinkv-hot-quant', 'q8_0',
+        '--batch-mtp', 'auto', '--batch-mtp-max-seqs', '2', '--snap-dtype', 'fp16',
+        '--defer-rank', '0', '--skip-weight', '0.3', '--tail-renorm',
+        '--cache-bias', '1.0', '--cache-bias-from-rank', '1', '--consensus-bias', '0.8',
+    ]
+    # Active-guess path (min-hit=0.1 -> Contract S2 direct bell + ensure_decode_headroom, Contract S3 tail-renorm)
+    _, e_combo_on = run_mtp(*combo_flags, '--batch-mtp-min-hit', '0.1', env=combo_env)
+    assert 'check-batch: --batch-mtp:' in e_combo_on and 'hot=q8_0, pool=paged' in e_combo_on, e_combo_on
+    # Bypassed-guess path (min-hit=0.99 -> Contract S1 consensus routing active when guesses are -1)
+    _, e_combo_skip = run_mtp(*combo_flags, '--batch-mtp-min-hit', '0.99', env=combo_env)
+    assert 'check-batch: --batch-mtp:' in e_combo_skip and 'batch-consensus routing 0.80' in e_combo_skip, e_combo_skip
+    # Long-context (>256 resident) combined stack crossing block boundaries with paged CoW + Q8_0 hot + batch-mtp
+    long_toks = ','.join(str((i * 17 + 3) % 200 + 1) for i in range(300))
+    res_long = subprocess.run(
+        [exe, '--model', str(q4_mtp_path), '--tokens', long_toks, '--max-new', '12', '--max-context', '512',
+         '--prompt-batch', '64', '--threads', '2', '--window', '2',
+         *combo_flags, '--batch-mtp-min-hit', '0.1'],
+        capture_output=True, text=True, timeout=90, env=combo_env,
+    )
+    assert res_long.returncode == 0, (res_long.returncode, res_long.stderr)
+    assert 'check-batch: --batch-mtp:' in res_long.stderr and 'hot=q8_0, pool=paged' in res_long.stderr, res_long.stderr
+
+print('Metal defaults: effective settings, explicit equivalence, opt-outs, qwen4exp dense-requant, cache-bias, tail-renorm, batch-mtp, consensus routing and Phase F combo')
