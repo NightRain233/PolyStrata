@@ -4,7 +4,7 @@
 using namespace metal;
 
 struct Q4Args {
-    device void* p[14];
+    device void* p[15];
     long pos;
     long turn0;
     ulong stride;
@@ -15,6 +15,7 @@ struct Q4Args {
     float f[4];
     int pad;
 };
+static_assert(sizeof(Q4Args) == 232, "Q4Args size mismatch");
 
 struct Q4GdnSeqsArgs {
     device void* p[10];
@@ -30,7 +31,7 @@ struct Q4GdnSeqsArgs {
     int n_seqs;
     int conv_dim;
     float eps;
-    uint pad;
+    int snap_fmt;
 };
 static_assert(sizeof(Q4GdnSeqsArgs) == 504, "Q4GdnSeqsArgs size mismatch");
 
@@ -110,9 +111,32 @@ inline float block_sum_256(float v, threadgroup float* part, uint tid) {
     return total;
 }
 
-inline device float* snap_of(device float* snap, ulong stride, uint snaps, int row) {
+inline ushort q4_snap_pack_bf16(float v) {
+    uint u = as_type<uint>(v);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return ushort(0x7FC0u);
+    u += 0x7FFFu + ((u >> 16u) & 1u);
+    return ushort(u >> 16u);
+}
+
+inline ushort q4_snap_pack_f16(float v, thread bool& ovf) {
+    if (!(v >= -kHalfMax && v <= kHalfMax)) {
+        ovf = true;
+        v = isnan(v) ? 0.0f : (v > 0.0f ? kHalfMax : -kHalfMax);
+    }
+    return as_type<ushort>(half(v));
+}
+
+inline void q4_snap_mark_ovf(device void* ovf_ptr) {
+    if (ovf_ptr) {
+        atomic_fetch_or_explicit(static_cast<device atomic_uint*>(ovf_ptr), 1u, memory_order_relaxed);
+    }
+}
+
+inline device void* snap_slot_of(device void* snap, ulong stride, uint snaps, int row, int snap_fmt) {
     if (!snap || row < 0 || row >= 32 || !((snaps >> uint(row)) & 1u)) return nullptr;
-    return snap + ulong(popcount(snaps & ((1u << uint(row)) - 1u))) * stride;
+    const ulong slot_elems = ulong(popcount(snaps & ((1u << uint(row)) - 1u))) * stride;
+    const ulong eb = (snap_fmt == 0) ? 4ul : 2ul;
+    return static_cast<device uchar*>(snap) + slot_elems * eb;
 }
 
 // ---- 1. Fused Gated Residual Kernels ----
@@ -488,6 +512,7 @@ kernel void q4_ple_conv_res_kernel(constant Q4Args& a [[buffer(0)]],
     const int conv_k = a.n[1];
     const int dil = a.n[2];
     const int rows = a.n[3];
+    const int snap_fmt = a.n[5];
     if (int(c) >= channels) return;
     const int hlen = (conv_k - 1) * dil;
     float h[16];
@@ -496,12 +521,14 @@ kernel void q4_ple_conv_res_kernel(constant Q4Args& a [[buffer(0)]],
     device const float* w_conv = static_cast<device const float*>(a.p[2]);
     device float* hist = static_cast<device float*>(a.p[3]);
     device float* hidden = static_cast<device float*>(a.p[4]);
-    device float* snap = static_cast<device float*>(a.p[5]);
+    device void* snap = a.p[5];
+    device void* snap_ovf = a.p[14];
 
     device float* hc_ptr = hist + ulong(c) * ulong(hlen);
     for (int r = 0; r < hlen; ++r) h[r] = hc_ptr[r];
     device const float* wc = w_conv + ulong(c) * ulong(conv_k);
 
+    bool ovf = false;
     for (int t = 0; t < rows; ++t) {
         const ulong idx = ulong(t) * ulong(channels) + ulong(c);
         const float x_cur = conv_in[idx];
@@ -515,11 +542,21 @@ kernel void q4_ple_conv_res_kernel(constant Q4Args& a [[buffer(0)]],
 
         for (int r = 0; r < hlen - 1; ++r) h[r] = h[r + 1];
         h[hlen - 1] = x_cur;
-        if (device float* sp = snap_of(snap, a.stride, a.snaps, t)) {
-            device float* dst = sp + ulong(c) * ulong(hlen);
-            for (int r = 0; r < hlen; ++r) dst[r] = h[r];
+        if (device void* sp = snap_slot_of(snap, a.stride, a.snaps, t, snap_fmt)) {
+            const ulong off = ulong(c) * ulong(hlen);
+            if (snap_fmt == 0) {
+                device float* dst = static_cast<device float*>(sp) + off;
+                for (int r = 0; r < hlen; ++r) dst[r] = h[r];
+            } else if (snap_fmt == 1) {
+                device ushort* dst = static_cast<device ushort*>(sp) + off;
+                for (int r = 0; r < hlen; ++r) dst[r] = q4_snap_pack_f16(h[r], ovf);
+            } else {
+                device ushort* dst = static_cast<device ushort*>(sp) + off;
+                for (int r = 0; r < hlen; ++r) dst[r] = q4_snap_pack_bf16(h[r]);
+            }
         }
     }
+    if (ovf) q4_snap_mark_ovf(snap_ovf);
     for (int r = 0; r < hlen; ++r) hc_ptr[r] = h[r];
 }
 
@@ -1734,22 +1771,38 @@ kernel void q4_gdn_conv_l2_gates_kernel(constant Q4Args& a [[buffer(0)]],
     device const float* wc = static_cast<device const float*>(a.p[2]) + ulong(c) * 4ul;
     device float* st = static_cast<device float*>(a.p[3]) + ulong(c) * 3ul;
     device float* qkv_out = static_cast<device float*>(a.p[4]);
-    device float* snap_past = static_cast<device float*>(a.p[13]);
+    device void* snap_past = a.p[13];
+    device void* snap_ovf = a.p[14];
+    const int snap_fmt = a.n[5];
 
     const float w0 = wc[0], w1 = wc[1], w2 = wc[2], w3 = wc[3];
     float s0 = st[0], s1 = st[1], s2 = st[2];
 
+    bool ovf = false;
     for (int t = 0; t < rows; ++t) {
         const float v = qkv_gate[ulong(t) * qg_stride + ulong(c)];
         const float sum = s0 * w0 + s1 * w1 + s2 * w2 + v * w3;
         s0 = s1;
         s1 = s2;
         s2 = v;
-        if (device float* sp = snap_of(snap_past, a.stride, a.snaps, t)) {
-            device float* dst = sp + ulong(c) * 3ul;
-            dst[0] = s0;
-            dst[1] = s1;
-            dst[2] = s2;
+        if (device void* sp = snap_slot_of(snap_past, a.stride, a.snaps, t, snap_fmt)) {
+            const ulong off = ulong(c) * 3ul;
+            if (snap_fmt == 0) {
+                device float* dst = static_cast<device float*>(sp) + off;
+                dst[0] = s0;
+                dst[1] = s1;
+                dst[2] = s2;
+            } else if (snap_fmt == 1) {
+                device ushort* dst = static_cast<device ushort*>(sp) + off;
+                dst[0] = q4_snap_pack_f16(s0, ovf);
+                dst[1] = q4_snap_pack_f16(s1, ovf);
+                dst[2] = q4_snap_pack_f16(s2, ovf);
+            } else {
+                device ushort* dst = static_cast<device ushort*>(sp) + off;
+                dst[0] = q4_snap_pack_bf16(s0);
+                dst[1] = q4_snap_pack_bf16(s1);
+                dst[2] = q4_snap_pack_bf16(s2);
+            }
         }
         float y = sum * q4_sig(sum);
         if (is_qk) {
@@ -1759,6 +1812,7 @@ kernel void q4_gdn_conv_l2_gates_kernel(constant Q4Args& a [[buffer(0)]],
         }
         qkv_out[ulong(t) * ulong(conv_dim) + ulong(c)] = y;
     }
+    if (ovf) q4_snap_mark_ovf(snap_ovf);
     st[0] = s0;
     st[1] = s1;
     st[2] = s2;
@@ -1784,7 +1838,9 @@ kernel void q4_gdn_state_reg_128_kernel(constant Q4Args& a [[buffer(0)]],
     device const float* share = static_cast<device const float*>(a.p[6]);
     device float* s = static_cast<device float*>(a.p[9]);
     device float* out = static_cast<device float*>(a.p[11]);
-    device float* snap = static_cast<device float*>(a.p[13]);
+    device void* snap = a.p[13];
+    device void* snap_ovf = a.p[14];
+    const int snap_fmt = a.n[5];
 
     const ulong keys = ulong(dim) * ulong(k_heads);
     const ulong d_inner = ulong(dim) * ulong(n_head);
@@ -1796,6 +1852,7 @@ kernel void q4_gdn_state_reg_128_kernel(constant Q4Args& a [[buffer(0)]],
 #pragma clang loop unroll(full)
     for (int k = 0; k < 4; ++k) c[k] = col[lane + uint(k) * 32u];
 
+    bool ovf = false;
     for (int row = 0; row < rows; ++row) {
         device const float* x = qkv + ulong(row) * row_n;
         float q[4], kk[4];
@@ -1815,19 +1872,22 @@ kernel void q4_gdn_state_reg_128_kernel(constant Q4Args& a [[buffer(0)]],
         const float delta = (v - sk) * sh;
 
         float o = 0.0f;
-        device float* m = snap_of(snap, a.stride, a.snaps, row);
-        if (m) m += mine;
+        device void* m = snap_slot_of(snap, a.stride, a.snaps, row, snap_fmt);
+        device float* mf = (m && snap_fmt == 0) ? (static_cast<device float*>(m) + mine) : nullptr;
+        device ushort* mh = (m && snap_fmt != 0) ? (static_cast<device ushort*>(m) + mine) : nullptr;
 #pragma clang loop unroll(full)
         for (int k = 0; k < 4; ++k) {
             const uint i = lane + uint(k) * 32u;
             const float nv = fma(dc, c[k], kk[k] * delta);
             c[k] = nv;
-            if (m) m[i] = nv;
+            if (mf) mf[i] = nv;
+            else if (mh) mh[i] = (snap_fmt == 1) ? q4_snap_pack_f16(nv, ovf) : q4_snap_pack_bf16(nv);
             o = fma(nv, q[k], o);
         }
         o = simd_sum(o);
         if (lane == 0u) out[ulong(row) * d_inner + ulong(h) * ulong(dim) + ulong(j)] = o;
     }
+    if (ovf) q4_snap_mark_ovf(snap_ovf);
 #pragma clang loop unroll(full)
     for (int k = 0; k < 4; ++k) col[lane + uint(k) * 32u] = c[k];
 }
@@ -1917,11 +1977,14 @@ kernel void q4_gdn_conv_l2_gates_seqs_kernel(constant Q4GdnSeqsArgs& a [[buffer(
     device const float* wc = static_cast<device const float*>(a.p[2]) + ulong(c) * 4ul;
     device float* st = static_cast<device float*>(a.state[si]) + ulong(c) * 3ul;
     device float* qkv_out = static_cast<device float*>(a.p[3]);
-    device float* snap_past = static_cast<device float*>(a.snap[si]);
+    device void* snap_past = a.snap[si];
+    device void* snap_ovf = a.p[9];
+    const int snap_fmt = a.snap_fmt;
 
     const float w0 = wc[0], w1 = wc[1], w2 = wc[2], w3 = wc[3];
     float s0 = st[0], s1 = st[1], s2 = st[2];
 
+    bool ovf = false;
     for (int t = 0; t < m; ++t) {
         const int row = first + t;
         const float v = qkv_gate[ulong(row) * qg_stride + ulong(c)];
@@ -1930,10 +1993,23 @@ kernel void q4_gdn_conv_l2_gates_seqs_kernel(constant Q4GdnSeqsArgs& a [[buffer(
         s1 = s2;
         s2 = v;
         if (snap_past != nullptr && t == 0) {
-            device float* dst = snap_past + ulong(c) * 3ul;
-            dst[0] = s0;
-            dst[1] = s1;
-            dst[2] = s2;
+            const ulong off = ulong(c) * 3ul;
+            if (snap_fmt == 0) {
+                device float* dst = static_cast<device float*>(snap_past) + off;
+                dst[0] = s0;
+                dst[1] = s1;
+                dst[2] = s2;
+            } else if (snap_fmt == 1) {
+                device ushort* dst = static_cast<device ushort*>(snap_past) + off;
+                dst[0] = q4_snap_pack_f16(s0, ovf);
+                dst[1] = q4_snap_pack_f16(s1, ovf);
+                dst[2] = q4_snap_pack_f16(s2, ovf);
+            } else {
+                device ushort* dst = static_cast<device ushort*>(snap_past) + off;
+                dst[0] = q4_snap_pack_bf16(s0);
+                dst[1] = q4_snap_pack_bf16(s1);
+                dst[2] = q4_snap_pack_bf16(s2);
+            }
         }
         float y = sum * q4_sig(sum);
         if (is_qk) {
@@ -1943,6 +2019,7 @@ kernel void q4_gdn_conv_l2_gates_seqs_kernel(constant Q4GdnSeqsArgs& a [[buffer(
         }
         qkv_out[ulong(row) * ulong(conv_dim) + ulong(c)] = y;
     }
+    if (ovf) q4_snap_mark_ovf(snap_ovf);
     st[0] = s0;
     st[1] = s1;
     st[2] = s2;
@@ -1973,7 +2050,9 @@ kernel void q4_gdn_state_reg_128_seqs_kernel(constant Q4GdnSeqsArgs& a [[buffer(
     device const float* share = static_cast<device const float*>(a.p[5]);
     device float* s = static_cast<device float*>(a.state[si]);
     device float* out = static_cast<device float*>(a.p[8]);
-    device float* snap = static_cast<device float*>(a.snap[si]);
+    device void* snap = a.snap[si];
+    device void* snap_ovf = a.p[9];
+    const int snap_fmt = a.snap_fmt;
 
     const ulong keys = ulong(dim) * ulong(k_heads);
     const ulong d_inner = ulong(dim) * ulong(n_head);
@@ -1985,6 +2064,7 @@ kernel void q4_gdn_state_reg_128_seqs_kernel(constant Q4GdnSeqsArgs& a [[buffer(
 #pragma clang loop unroll(full)
     for (int k = 0; k < 4; ++k) c[k] = col[lane + uint(k) * 32u];
 
+    bool ovf = false;
     for (int t = 0; t < m; ++t) {
         const int row = first + t;
         device const float* x = qkv + ulong(row) * row_n;
@@ -2005,18 +2085,22 @@ kernel void q4_gdn_state_reg_128_seqs_kernel(constant Q4GdnSeqsArgs& a [[buffer(
         const float delta = (v - sk) * sh;
 
         float o = 0.0f;
-        device float* sn = (snap != nullptr && t == 0) ? (snap + mine) : nullptr;
+        const bool do_snap = (snap != nullptr && t == 0);
+        device float* snf = (do_snap && snap_fmt == 0) ? (static_cast<device float*>(snap) + mine) : nullptr;
+        device ushort* snh = (do_snap && snap_fmt != 0) ? (static_cast<device ushort*>(snap) + mine) : nullptr;
 #pragma clang loop unroll(full)
         for (int k = 0; k < 4; ++k) {
             const uint i = lane + uint(k) * 32u;
             const float nv = fma(dc, c[k], kk[k] * delta);
             c[k] = nv;
-            if (sn) sn[i] = nv;
+            if (snf) snf[i] = nv;
+            else if (snh) snh[i] = (snap_fmt == 1) ? q4_snap_pack_f16(nv, ovf) : q4_snap_pack_bf16(nv);
             o = fma(nv, q[k], o);
         }
         o = simd_sum(o);
         if (lane == 0u) out[ulong(row) * d_inner + ulong(h) * ulong(dim) + ulong(j)] = o;
     }
+    if (ovf) q4_snap_mark_ovf(snap_ovf);
 #pragma clang loop unroll(full)
     for (int k = 0; k < 4; ++k) col[lane + uint(k) * 32u] = c[k];
 }

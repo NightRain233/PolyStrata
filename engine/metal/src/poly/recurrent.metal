@@ -1,7 +1,25 @@
 #include <metal_stdlib>
 using namespace metal;
-struct Args { device float* p[10]; ulong stride; int dim,heads,keys,rows; float eps; uint snaps; };
+struct Args { device float* p[11]; ulong stride; int dim,heads,keys,rows; float eps; uint snaps; int snap_fmt, pad; };
 inline float warp_sum(float v) { for(uint k=16;k;k>>=1) v+=simd_shuffle_xor(v,k);return v; }
+inline ushort rec_snap_pack_bf16(float v) {
+    uint u = as_type<uint>(v);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return ushort(0x7FC0u);
+    u += 0x7FFFu + ((u >> 16u) & 1u);
+    return ushort(u >> 16u);
+}
+inline ushort rec_snap_pack_f16(float v, thread bool& ovf) {
+    if (!(v >= -65504.0f && v <= 65504.0f)) {
+        ovf = true;
+        v = isnan(v) ? 0.0f : (v > 0.0f ? 65504.0f : -65504.0f);
+    }
+    return as_type<ushort>(half(v));
+}
+inline void rec_snap_mark_ovf(device float* ovf_ptr) {
+    if (ovf_ptr) {
+        atomic_fetch_or_explicit(reinterpret_cast<device atomic_uint*>(ovf_ptr), 1u, memory_order_relaxed);
+    }
+}
 kernel void poly_gdn_norm(constant Args& a [[buffer(0)]],uint head [[threadgroup_position_in_grid]],uint lane [[thread_index_in_threadgroup]]) {
     ulong row_n=ulong(2*a.keys+a.heads)*a.dim;
     device float* q=a.p[0]+(head/a.keys)*row_n+(head%a.keys)*a.dim;
@@ -30,10 +48,16 @@ kernel void poly_gdn_state(constant Args& a [[buffer(0)]],uint col [[threadgroup
         float delta=(x[2*keys+h*a.dim+j]-warp_sum(sk))*a.p[2][row*a.heads+h],o=0;
         bool save=a.p[9] && row<32 && ((a.snaps>>row)&1u);
         ulong snap_at=save?ulong(popcount(a.snaps&((1u<<row)-1)))*a.stride+mine:0;
+        bool ovf = false;
         for(int i=lane;i<a.dim;i+=32) {
             float v=state[i/32]*decay+k[i]*delta; state[i/32]=v;o+=v*q[i];
-            if(save) a.p[9][snap_at+i]=v;
+            if(save) {
+                if (a.snap_fmt == 0) a.p[9][snap_at+i]=v;
+                else if (a.snap_fmt == 1) reinterpret_cast<device ushort*>(a.p[9])[snap_at+i] = rec_snap_pack_f16(v, ovf);
+                else reinterpret_cast<device ushort*>(a.p[9])[snap_at+i] = rec_snap_pack_bf16(v);
+            }
         }
+        if (ovf) rec_snap_mark_ovf(a.p[10]);
         o=warp_sum(o); if(!lane) a.p[8][ulong(row)*inner+h*a.dim+j]=o;
     }
     for(int i=lane;i<a.dim;i+=32) a.p[5][mine+i]=state[i/32];
@@ -97,9 +121,22 @@ kernel void poly_gdn_scan(constant Args& a [[buffer(0)]],uint tg [[threadgroup_p
                 st[4*w+2]=fma(decay,st[4*w+2],k4.z*delta);st[4*w+3]=fma(decay,st[4*w+3],k4.w*delta);
             }
             if(a.p[9] && row<32 && ((a.snaps>>row)&1u)) {
-                device float* snap=a.p[9]+ulong(popcount(a.snaps&((1u<<row)-1)))*a.stride+mine;
+                const ulong snap_at = ulong(popcount(a.snaps&((1u<<row)-1)))*a.stride+mine;
+                if (a.snap_fmt == 0) {
+                    device float* snap = a.p[9] + snap_at;
 #pragma clang loop unroll(full)
-                for(int i=0;i<R;++i) snap[i]=st[i];
+                    for(int i=0;i<R;++i) snap[i]=st[i];
+                } else if (a.snap_fmt == 1) {
+                    device ushort* snap = reinterpret_cast<device ushort*>(a.p[9]) + snap_at;
+                    bool ovf = false;
+#pragma clang loop unroll(full)
+                    for(int i=0;i<R;++i) snap[i] = rec_snap_pack_f16(st[i], ovf);
+                    if (ovf) rec_snap_mark_ovf(a.p[10]);
+                } else {
+                    device ushort* snap = reinterpret_cast<device ushort*>(a.p[9]) + snap_at;
+#pragma clang loop unroll(full)
+                    for(int i=0;i<R;++i) snap[i] = rec_snap_pack_bf16(st[i]);
+                }
             }
         }
     }

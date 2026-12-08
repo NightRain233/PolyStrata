@@ -61,6 +61,8 @@ protected:
     void on_keep_truncate(int64_t new_pos, int kept, int win) override;
     void on_after_keep(int64_t new_pos) override;
     bool can_record(int n) const override;
+    bool can_direct_bell() const override;
+    void on_before_direct_bell(const int* seqs, int n) override;
     void on_before_capture() override;
     void on_end_capture() override;
     void on_graph_launch() override;
@@ -68,6 +70,7 @@ protected:
     int draft_h_floats() const override { return hc_dim_; }
     bool draft_h_from_residual() const override { return true; }
     bool supports_batch_mtp() const override { return true; }
+    bool supports_snap16() const override { return true; }
     void draft_rows(const int32_t* tokens, int first, int n) override;
     void draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out) override;
     void draft_step(int32_t token, int i) override;
@@ -113,6 +116,7 @@ protected:
     void moe_shared(const Layer& L, int il, int n) override;
     void block_attend(int64_t pos, int n) override;
     void block_rows(int64_t pos, int n) override;
+    void block_rows_of(int n);
     int head_key(int il, int n) const override;
     bool batch_heads() const override { return true; }
     bool rows_snaps() const override { return true; }

@@ -41,6 +41,12 @@ inline bool mm_rows_active(int64_t) { return false; }
 #endif
 /// n BF16 values as floats, for gemm_f32.
 void bf16_to_f32(const uint16_t* w, float* out, size_t n, void* stream);
+/// n IEEE-754 FP16 values as floats (for FP16 rollback snapshot restore).
+void f16_to_f32(const uint16_t* w, float* out, size_t n, void* stream);
+/// Rollback snapshot element format for GDN/PLE recurrent state snapshots (Options::snap_dtype).
+inline constexpr int kSnapF32  = 0;
+inline constexpr int kSnapFP16 = 1;
+inline constexpr int kSnapBF16 = 2;
 /// Before a Q8_1 quantization whose blocks keep their sums in halves (llama.cpp's MMQ for Q4_K, Q5_K, Q2_K, Q4_1,
 /// Q5_1 and IQ1_S rows; Mmq::half_sums()): each of the rows of x (ld floats apart, width values) whose sums or
 /// values would leave a half's range is divided by a power of two, and factor[r] holds it (1 for the others).  A
@@ -609,7 +615,8 @@ void mul_softplus(float* acc, const float* g, int n, int rows, int g_stride, boo
 /// tokens to go back to (gdn_step too): `snaps` has a bit for each token that leaves it, and the states lie in
 /// the tokens' order, `stride` floats apart.
 void conv4_silu(const float* x, float* state, const float* w, float* out, int channels, int rows, void* stream,
-                float* snap = nullptr, size_t stride = 0, unsigned snaps = 0);
+                void* snap = nullptr, size_t stride = 0, unsigned snaps = 0,
+                int snap_fmt = 0, uint32_t* snap_ovf = nullptr);
 /// LFM2's gated short convolution (llama.cpp's shortconv block between its two projections).  bcx: B, C and x of a
 /// token, `channels` values each, as the in_proj writes them.  out = C * conv3(B * x), `channels` values a token,
 /// a causal convolution of three taps w (3, channels).  state: the 2 B * x before the call a channel, oldest
@@ -624,7 +631,8 @@ void shortconv(const float* bcx, float* state, const float* w, float* out, int c
 /// out = rms_norm(o) * o_norm * silu(z), n_head * dim values a token.  qkv, alpha and beta are overwritten.
 void gdn_step(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s,
               const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows,
-              float norm_eps, void* stream, float* snap = nullptr, size_t stride = 0, unsigned snaps = 0);
+              float norm_eps, void* stream, void* snap = nullptr, size_t stride = 0, unsigned snaps = 0,
+              int snap_fmt = 0, uint32_t* snap_ovf = nullptr);
 /// The rows of several sequences in one call, each with a recurrent state of its own: sequence k has rows
 /// [first[k], first[k] + rows[k]) of the call, its state in state[k], and snap[k], when not null, takes the state as
 /// it is after its first row (a token and its guess).  CUDA only.
@@ -633,7 +641,9 @@ struct SeqStates {
     int n = 0;
     int first[kMax] = {}, rows[kMax] = {};
     float* state[kMax] = {};
-    float* snap[kMax] = {};
+    void* snap[kMax] = {};
+    int snap_fmt = 0;
+    uint32_t* snap_ovf = nullptr;
 };
 /// conv4_silu() and gdn_step() for each sequence of `seqs`, in one launch a kernel where they launched one a
 /// sequence: each sequence's values are the bits a call of its own gives.  rows: all of the call's.
@@ -647,7 +657,8 @@ void gdn_step_seqs(float* qkv, float* alpha, float* beta, const float* dt, const
 /// silu(z).
 void gdn_step_sigmoid(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s,
                       const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows,
-                      float norm_eps, void* stream, float* snap = nullptr, size_t stride = 0, unsigned snaps = 0);
+                      float norm_eps, void* stream, void* snap = nullptr, size_t stride = 0, unsigned snaps = 0,
+                      int snap_fmt = 0, uint32_t* snap_ovf = nullptr);
 void gdn_step_seqs_sigmoid(float* qkv, float* alpha, float* beta, const float* dt, const float* a,
                            const SeqStates& seqs, const float* z, const float* o_norm, float* out, int dim,
                            int n_head, int k_heads, int rows, float norm_eps, void* stream);

@@ -397,6 +397,11 @@ __global__ void bf16_to_f32_kernel(const uint16_t* __restrict__ w, float* __rest
     if (i < n) out[i] = ldw(w, i);
 }
 
+__global__ void f16_to_f32_kernel(const uint16_t* __restrict__ w, float* __restrict__ out, size_t n) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = __half2float(__ushort_as_half(w[i]));
+}
+
 __global__ void rms_norm_kernel(const float* __restrict__ x, const float* __restrict__ w, float* y, int n,
                                 float eps, int y_stride) {
     __shared__ float part[32];
@@ -2951,21 +2956,45 @@ __global__ void mul_softplus_kernel(float* __restrict__ acc, const float* __rest
 }
 
 // Where a token leaves the recurrent state as it is after it: `snaps` has a bit for each of a call's tokens that
-// does, and their states lie in the tokens' order, `stride` floats apart.  Null for a token that leaves none.
+// does, and their states lie in the tokens' order, `stride` elements apart.  Null for a token that leaves none.
 __device__ __forceinline__ float* snap_of(float* snap, size_t stride, unsigned snaps, int row) {
     return row < 32 && (snaps >> row & 1u) ? snap + size_t(__popc(snaps & ((1u << row) - 1u))) * stride : nullptr;
 }
 
+__device__ __forceinline__ void* snap_slot_of(void* snap, size_t stride, unsigned snaps, int row, int snap_fmt) {
+    if (!snap || row < 0 || row >= 32 || !((snaps >> row) & 1u)) return nullptr;
+    const size_t slot_elems = size_t(__popc(snaps & ((1u << row) - 1u))) * stride;
+    const size_t eb = (snap_fmt == 0) ? sizeof(float) : sizeof(uint16_t);
+    return static_cast<uint8_t*>(snap) + slot_elems * eb;
+}
+
+__device__ __forceinline__ uint16_t poly_snap_pack_bf16(float v) {
+    uint32_t u = __float_as_uint(v);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return 0x7FC0u;
+    u += 0x7FFFu + ((u >> 16u) & 1u);
+    return (uint16_t) (u >> 16u);
+}
+
+__device__ __forceinline__ uint16_t poly_snap_pack_f16(float v, bool& ovf) {
+    if (!(v >= -65504.0f && v <= 65504.0f)) {
+        ovf = true;
+        v = isnan(v) ? 0.0f : (v > 0.0f ? 65504.0f : -65504.0f);
+    }
+    return __half_as_ushort(__float2half(v));
+}
+
 // Three past inputs per channel, then the new one.  A thread is a channel and walks the tokens.  The state as it
-// is after a token of `snaps` goes to snap (snap_of()).
+// is after a token of `snaps` goes to snap (snap_slot_of()).
 __device__ __forceinline__ void conv4_silu_body(const float* __restrict__ x, float* __restrict__ state,
                                                 const float* __restrict__ w, float* __restrict__ out, int channels,
-                                                int rows, float* __restrict__ snap, size_t stride, unsigned snaps) {
+                                                int rows, void* __restrict__ snap, size_t stride, unsigned snaps,
+                                                int snap_fmt, uint32_t* snap_ovf) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= channels) return;
     const float* wc = w + 4 * size_t(c);
     float* st = state + size_t(c) * 3;
     float s0 = st[0], s1 = st[1], s2 = st[2];
+    bool ovf = false;
     for (int row = 0; row < rows; ++row) {
         const size_t at = size_t(row) * channels + c;
         const float v = x[at];
@@ -2974,13 +3003,27 @@ __device__ __forceinline__ void conv4_silu_body(const float* __restrict__ x, flo
         s1 = s2;
         s2 = v;
         out[at] = y * sigmoid(y);
-        if (float* m = snap_of(snap, stride, snaps, row)) {
-            m += size_t(c) * 3;
-            m[0] = s0;
-            m[1] = s1;
-            m[2] = s2;
+        if (void* sp = snap_slot_of(snap, stride, snaps, row, snap_fmt)) {
+            const size_t off = size_t(c) * 3;
+            if (snap_fmt == 0) {
+                float* m = static_cast<float*>(sp) + off;
+                m[0] = s0;
+                m[1] = s1;
+                m[2] = s2;
+            } else if (snap_fmt == 1) {
+                uint16_t* m = static_cast<uint16_t*>(sp) + off;
+                m[0] = poly_snap_pack_f16(s0, ovf);
+                m[1] = poly_snap_pack_f16(s1, ovf);
+                m[2] = poly_snap_pack_f16(s2, ovf);
+            } else {
+                uint16_t* m = static_cast<uint16_t*>(sp) + off;
+                m[0] = poly_snap_pack_bf16(s0);
+                m[1] = poly_snap_pack_bf16(s1);
+                m[2] = poly_snap_pack_bf16(s2);
+            }
         }
     }
+    if (ovf && snap_ovf) atomicOr(snap_ovf, 1u);
     st[0] = s0;
     st[1] = s1;
     st[2] = s2;
@@ -2988,8 +3031,9 @@ __device__ __forceinline__ void conv4_silu_body(const float* __restrict__ x, flo
 
 __global__ void conv4_silu_kernel(const float* __restrict__ x, float* __restrict__ state,
                                   const float* __restrict__ w, float* __restrict__ out, int channels, int rows,
-                                  float* __restrict__ snap, size_t stride, unsigned snaps) {
-    conv4_silu_body(x, state, w, out, channels, rows, snap, stride, snaps);
+                                  void* __restrict__ snap, size_t stride, unsigned snaps, int snap_fmt,
+                                  uint32_t* snap_ovf) {
+    conv4_silu_body(x, state, w, out, channels, rows, snap, stride, snaps, snap_fmt, snap_ovf);
 }
 
 // conv4_silu_kernel for each sequence of a step, blockIdx.y the sequence: the same code on its rows and state.
@@ -2998,7 +3042,7 @@ __global__ void conv4_silu_seqs_kernel(const float* __restrict__ x, const SeqSta
     const int k = blockIdx.y;
     const size_t at = size_t(seqs.first[k]) * channels;
     conv4_silu_body(x + at, seqs.state[k], w, out + at, channels, seqs.rows[k], seqs.snap[k], 0,
-                    seqs.snap[k] ? 1u : 0u);
+                    seqs.snap[k] ? 1u : 0u, seqs.snap_fmt, seqs.snap_ovf);
 }
 
 // From this many tokens a causal convolution takes them all at once: a walk is one launch, and the two launches of
@@ -3162,7 +3206,8 @@ __global__ void gdn_log_gates_kernel(float* __restrict__ alpha, float* __restric
 __device__ __forceinline__ void gdn_state_body(const float* __restrict__ qkv, const float* __restrict__ decay,
                                                const float* __restrict__ share, float* __restrict__ s,
                                                float* __restrict__ out, int dim, int n_head, int k_heads, int rows,
-                                               float* __restrict__ snap, size_t stride, unsigned snaps) {
+                                               void* __restrict__ snap, size_t stride, unsigned snaps, int snap_fmt,
+                                               uint32_t* snap_ovf) {
     const int per_head = dim / int(blockDim.x / WARP);   // blocks a head
     const int h = blockIdx.x / per_head, hk = h % k_heads;
     const int j = (blockIdx.x % per_head) * int(blockDim.x / WARP) + int(threadIdx.x / WARP);
@@ -3171,6 +3216,7 @@ __device__ __forceinline__ void gdn_state_body(const float* __restrict__ qkv, co
     const size_t keys = size_t(dim) * k_heads, d_inner = size_t(dim) * n_head, row_n = 2 * keys + d_inner;
     const size_t mine = (size_t(h) * dim + j) * dim;
     float* col = s + mine;
+    bool ovf = false;
     for (int row = 0; row < rows; ++row) {
         const float* x = qkv + size_t(row) * row_n;
         const float* qn = x + size_t(hk) * dim;
@@ -3182,24 +3228,27 @@ __device__ __forceinline__ void gdn_state_body(const float* __restrict__ qkv, co
         sk = warp_sum(sk);
         const float d = (v - sk) * share[size_t(row) * n_head + h];
         float o = 0.0f;
-        float* m = snap_of(snap, stride, snaps, row);
-        if (m) m += mine;
+        void* m = snap_slot_of(snap, stride, snaps, row, snap_fmt);
+        float* mf = (m && snap_fmt == 0) ? (static_cast<float*>(m) + mine) : nullptr;
+        uint16_t* mh = (m && snap_fmt != 0) ? (static_cast<uint16_t*>(m) + mine) : nullptr;
         for (int i = lane; i < dim; i += WARP) {
             const float n = col[i] * dc + kn[i] * d;
             col[i] = n;
-            if (m) m[i] = n;
+            if (mf) mf[i] = n;
+            else if (mh) mh[i] = (snap_fmt == 1) ? poly_snap_pack_f16(n, ovf) : poly_snap_pack_bf16(n);
             o += n * qn[i];
         }
         o = warp_sum(o);
         if (lane == 0) out[size_t(row) * d_inner + size_t(h) * dim + j] = o;
     }
+    if (ovf && snap_ovf) atomicOr(snap_ovf, 1u);
 }
 
 __global__ void gdn_state_kernel(const float* __restrict__ qkv, const float* __restrict__ decay,
                                  const float* __restrict__ share, float* __restrict__ s, float* __restrict__ out,
-                                 int dim, int n_head, int k_heads, int rows, float* __restrict__ snap, size_t stride,
-                                 unsigned snaps) {
-    gdn_state_body(qkv, decay, share, s, out, dim, n_head, k_heads, rows, snap, stride, snaps);
+                                 int dim, int n_head, int k_heads, int rows, void* __restrict__ snap, size_t stride,
+                                 unsigned snaps, int snap_fmt, uint32_t* snap_ovf) {
+    gdn_state_body(qkv, decay, share, s, out, dim, n_head, k_heads, rows, snap, stride, snaps, snap_fmt, snap_ovf);
 }
 
 // gdn_state_kernel with the warp's column in registers, PER values a lane, for the whole walk over the tokens:
@@ -3211,7 +3260,8 @@ template <int PER>
 __device__ __forceinline__ void gdn_state_reg_body(const float* __restrict__ qkv, const float* __restrict__ decay,
                                                    const float* __restrict__ share, float* __restrict__ s,
                                                    float* __restrict__ out, int dim, int n_head, int k_heads, int rows,
-                                                   float* __restrict__ snap, size_t stride, unsigned snaps) {
+                                                   void* __restrict__ snap, size_t stride, unsigned snaps,
+                                                   int snap_fmt, uint32_t* snap_ovf) {
     const int per_head = dim / int(blockDim.x / WARP);
     const int h = blockIdx.x / per_head, hk = h % k_heads;
     const int j = (blockIdx.x % per_head) * int(blockDim.x / WARP) + int(threadIdx.x / WARP);
@@ -3237,6 +3287,7 @@ __device__ __forceinline__ void gdn_state_reg_body(const float* __restrict__ qkv
         sh = share[size_t(row) * n_head + h];
     };
     if (rows > 0) fetch(0, qa, ka, va, da, sa);
+    bool ovf = false;
     for (int row = 0; row < rows; ++row) {
         float qb[PER], kb[PER], vb = 0.0f, db = 0.0f, sb = 0.0f;
         if (row + 1 < rows) fetch(row + 1, qb, kb, vb, db, sb);
@@ -3247,14 +3298,16 @@ __device__ __forceinline__ void gdn_state_reg_body(const float* __restrict__ qkv
         sk = warp_sum(sk);
         const float d = __fmul_rn(__fsub_rn(va, sk), sa);
         float o = 0.0f;
-        float* m = snap_of(snap, stride, snaps, row);
-        if (m) m += mine;
+        void* m = snap_slot_of(snap, stride, snaps, row, snap_fmt);
+        float* mf = (m && snap_fmt == 0) ? (static_cast<float*>(m) + mine) : nullptr;
+        uint16_t* mh = (m && snap_fmt != 0) ? (static_cast<uint16_t*>(m) + mine) : nullptr;
 #pragma unroll
         for (int k = 0; k < PER; ++k) {
             const int i = lane + k * WARP;
             const float n = __fmaf_rn(da, c[k], __fmul_rn(ka[k], d));
             c[k] = n;
-            if (m) m[i] = n;
+            if (mf) mf[i] = n;
+            else if (mh) mh[i] = (snap_fmt == 1) ? poly_snap_pack_f16(n, ovf) : poly_snap_pack_bf16(n);
             o = __fmaf_rn(n, qa[k], o);
         }
         o = warp_sum(o);
@@ -3263,6 +3316,7 @@ __device__ __forceinline__ void gdn_state_reg_body(const float* __restrict__ qkv
         for (int k = 0; k < PER; ++k) qa[k] = qb[k], ka[k] = kb[k];
         va = vb, da = db, sa = sb;
     }
+    if (ovf && snap_ovf) atomicOr(snap_ovf, 1u);
 #pragma unroll
     for (int k = 0; k < PER; ++k) col[lane + k * WARP] = c[k];
 }
@@ -3271,8 +3325,9 @@ template <int PER>
 __global__ void __launch_bounds__(1024)
 gdn_state_reg_kernel(const float* __restrict__ qkv, const float* __restrict__ decay, const float* __restrict__ share,
                      float* __restrict__ s, float* __restrict__ out, int dim, int n_head, int k_heads, int rows,
-                     float* __restrict__ snap, size_t stride, unsigned snaps) {
-    gdn_state_reg_body<PER>(qkv, decay, share, s, out, dim, n_head, k_heads, rows, snap, stride, snaps);
+                     void* __restrict__ snap, size_t stride, unsigned snaps, int snap_fmt, uint32_t* snap_ovf) {
+    gdn_state_reg_body<PER>(qkv, decay, share, s, out, dim, n_head, k_heads, rows, snap, stride, snaps, snap_fmt,
+                            snap_ovf);
 }
 
 // The state's update for each sequence of a step, blockIdx.y the sequence: gdn_state_reg_kernel's code (PER > 0) or
@@ -3290,9 +3345,11 @@ gdn_state_seqs_kernel(const float* __restrict__ qkv, const float* __restrict__ d
     float* o = out + row0 * d_inner;
     const unsigned sn = seqs.snap[k] ? 1u : 0u;
     if constexpr (PER > 0)
-        gdn_state_reg_body<PER>(q, dc, sh, seqs.state[k], o, dim, n_head, k_heads, seqs.rows[k], seqs.snap[k], 0, sn);
+        gdn_state_reg_body<PER>(q, dc, sh, seqs.state[k], o, dim, n_head, k_heads, seqs.rows[k], seqs.snap[k], 0, sn,
+                                seqs.snap_fmt, seqs.snap_ovf);
     else
-        gdn_state_body(q, dc, sh, seqs.state[k], o, dim, n_head, k_heads, seqs.rows[k], seqs.snap[k], 0, sn);
+        gdn_state_body(q, dc, sh, seqs.state[k], o, dim, n_head, k_heads, seqs.rows[k], seqs.snap[k], 0, sn,
+                       seqs.snap_fmt, seqs.snap_ovf);
 }
 
 // One block a token and value head: the output's norm, its weights and the gate.
@@ -3626,6 +3683,11 @@ void scale_rows(float* y, int64_t ld, int width, int rows, const int32_t* place,
 
 void bf16_to_f32(const uint16_t* w, float* out, size_t n, void* stream) {
     bf16_to_f32_kernel<<<grid(n, 256), 256, 0, cs(stream)>>>(w, out, n);
+}
+
+void f16_to_f32(const uint16_t* w, float* out, size_t n, void* stream) {
+    if (n == 0) return;
+    f16_to_f32_kernel<<<grid(n, 256), 256, 0, cs(stream)>>>(w, out, n);
 }
 
 void rms_norm(const float* x, const float* w, float* y, int n, int rows, float eps, void* stream, int y_stride) {
@@ -5529,7 +5591,7 @@ void mul_softplus(float* acc, const float* g, int n, int rows, int g_stride, boo
 }
 
 void conv4_silu(const float* x, float* state, const float* w, float* out, int channels, int rows, void* stream,
-                float* snap, size_t stride, unsigned snaps) {
+                void* snap, size_t stride, unsigned snaps, int snap_fmt, uint32_t* snap_ovf) {
     if (rows <= 0) return;
     if (rows >= CONV_ROWS && (!snap || !snaps)) {
         conv4_silu_rows_kernel<<<dim3(grid(channels, 256), rows), 256, 0, cs(stream)>>>(x, state, w, out, channels);
@@ -5537,7 +5599,7 @@ void conv4_silu(const float* x, float* state, const float* w, float* out, int ch
         return;
     }
     conv4_silu_kernel<<<grid(channels, 256), 256, 0, cs(stream)>>>(x, state, w, out, channels, rows, snap, stride,
-                                                                  snaps);
+                                                                  snaps, snap_fmt, snap_ovf);
 }
 
 void shortconv(const float* bcx, float* state, const float* w, float* out, int channels, int rows, void* stream,
@@ -5606,7 +5668,8 @@ bool gdn_mma_step_sigmoid(float* qkv, float* alpha, float* beta, const float* dt
 template <bool SIGMOID>
 static void gdn_step_impl(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s,
                           const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows,
-                          float norm_eps, void* stream, float* snap, size_t stride, unsigned snaps) {
+                          float norm_eps, void* stream, void* snap, size_t stride, unsigned snaps, int snap_fmt,
+                          uint32_t* snap_ovf) {
     if (dim % WARP != 0 || dim > 256) throw std::invalid_argument("gdn_step: a head of 32 to 256 values, in 32s");
     const size_t row_n = (2 * size_t(k_heads) + n_head) * dim;
     const int gates = rows * n_head, columns = std::min(dim, 1024 / WARP);   // a block's columns: a warp each
@@ -5616,31 +5679,31 @@ static void gdn_step_impl(float* qkv, float* alpha, float* beta, const float* dt
     const unsigned sn = snap ? snaps : 0u;
     switch (dim / WARP) {
     case 1: gdn_state_reg_kernel<1><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads,
-                                                                          rows, snap, stride, sn); break;
+                                                                          rows, snap, stride, sn, snap_fmt, snap_ovf); break;
     case 2: gdn_state_reg_kernel<2><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads,
-                                                                          rows, snap, stride, sn); break;
+                                                                          rows, snap, stride, sn, snap_fmt, snap_ovf); break;
     case 4: gdn_state_reg_kernel<4><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads,
-                                                                          rows, snap, stride, sn); break;
+                                                                          rows, snap, stride, sn, snap_fmt, snap_ovf); break;
     case 8: gdn_state_reg_kernel<8><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads,
-                                                                          rows, snap, stride, sn); break;
+                                                                          rows, snap, stride, sn, snap_fmt, snap_ovf); break;
     default: gdn_state_kernel<<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads, rows,
-                                                                  snap, stride, sn);
+                                                                  snap, stride, sn, snap_fmt, snap_ovf);
     }
     gdn_out_kernel<SIGMOID><<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps);
 }
 
 void gdn_step(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s, const float* z,
               const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows, float norm_eps, void* stream,
-              float* snap, size_t stride, unsigned snaps) {
+              void* snap, size_t stride, unsigned snaps, int snap_fmt, uint32_t* snap_ovf) {
     gdn_step_impl<false>(qkv, alpha, beta, dt, a, s, z, o_norm, out, dim, n_head, k_heads, rows, norm_eps, stream, snap,
-                         stride, snaps);
+                         stride, snaps, snap_fmt, snap_ovf);
 }
 
 void gdn_step_sigmoid(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s, const float* z,
                       const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows, float norm_eps,
-                      void* stream, float* snap, size_t stride, unsigned snaps) {
+                      void* stream, void* snap, size_t stride, unsigned snaps, int snap_fmt, uint32_t* snap_ovf) {
     gdn_step_impl<true>(qkv, alpha, beta, dt, a, s, z, o_norm, out, dim, n_head, k_heads, rows, norm_eps, stream, snap,
-                        stride, snaps);
+                        stride, snaps, snap_fmt, snap_ovf);
 }
 
 // A step's sequences one launch a kernel.  Of gdn_step()'s four kernels only the state's update reads a sequence's

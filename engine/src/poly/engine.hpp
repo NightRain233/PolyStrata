@@ -62,6 +62,12 @@ struct KvFull : std::runtime_error {
 /// 2's: E4M3 codes and a float scale a head and row.
 enum class KvFmt { kAuto = -1, kFp16 = 0, kQ8_0 = 1, kInt8 = 2, kInt8K = 3, kQ4_0 = 4, kFp8 = 5 };
 
+/// Recurrent rollback snapshot precision (opt-in via --snap-dtype).
+enum class SnapDtype : uint8_t { kF32 = 0, kFP16 = 1, kBF16 = 2 };
+
+/// Batch speculative decoding policy (opt-in via --batch-mtp [on|off|auto]).
+enum class BatchMtpMode : uint8_t { kOff = 0, kOn = 1, kAuto = 2 };
+
 struct Options {
 #if defined(STRATA_GPU_METAL)
     bool metal_optimize = true;
@@ -178,6 +184,11 @@ struct Options {
     int batch = 0;                ///< sequences beside the first, each with a state and caches of its own (bind(),
                                   ///< step()); 0: one sequence
     bool batch_mtp = false;       ///< step() takes a guess beside each sequence's token (steps_guesses())
+    BatchMtpMode batch_mtp_mode = BatchMtpMode::kOff;   ///< --batch-mtp off|on|auto (off: default)
+    int batch_mtp_max_seqs = 2;   ///< max active seqs speculating in partial-cache --batch-mtp auto
+    float batch_mtp_min_hit = 0.60f;    ///< min decode VRAM expert hit EMA for partial-cache --batch-mtp auto
+    SnapDtype snap_dtype = SnapDtype::kF32;   ///< rollback snapshot dtype (--snap-dtype f32|fp16|bf16)
+    float draft_cache_boost = 1.0f;     ///< VRAM cache priority multiplier for MTP draft layer (--draft-cache-boost)
     bool all_logits = false;      ///< size wlogits_ / Mmq::work for sliced eval_all_logits()
     int ple_direct = -1;          ///< Qwen4 PLE table I/O: -1 = auto (direct when host RAM < table + 8 GiB),
                                   ///< 0 = force mmap (--ple-mmap), 1 = force direct PleReader (--ple-direct)
@@ -583,6 +594,8 @@ protected:
     virtual bool draft_h_from_residual() const { return false; }
     /// True when the architecture supports --batch-mtp (step() with guesses and draft_rows_of()).
     virtual bool supports_batch_mtp() const { return !draft_h_from_residual(); }
+    /// True when the architecture supports 16-bit (FP16/BF16) rollback snapshots via --snap-dtype.
+    virtual bool supports_snap16() const { return false; }
     /// One guess (draft()): the token through what guesses ahead, its scores into logits_.  hn_'s first row is the
     /// model's output for the token before pos(); the second is this step's to leave and the next step's to read.
     /// The engine's own runs the draft block.
@@ -629,6 +642,8 @@ protected:
     virtual void on_keep_truncate(int64_t new_pos, int kept, int win) { (void) new_pos, (void) kept, (void) win; }
     virtual void on_after_keep(int64_t new_pos) { (void) new_pos; }
     virtual bool can_record(int n) const { (void) n; return true; }
+    virtual bool can_direct_bell() const { return true; }
+    virtual void on_before_direct_bell(const int* seqs, int n) { (void) seqs; (void) n; }
     virtual void on_before_capture() {}
     virtual void on_end_capture() {}
     virtual void on_graph_launch() {}
@@ -810,6 +825,21 @@ protected:
     size_t card_state_bytes() const { return state_n_ * sizeof(float) + extra_bytes(); }
     /// Every expert of this engine's layers is in its cache.
     bool all_cached() const { return cached_ == n_moe_ * n_expert_; }
+    BatchMtpMode effective_batch_mtp_mode() const {
+        if (opt_.batch_mtp_mode != BatchMtpMode::kOff) return opt_.batch_mtp_mode;
+        return opt_.batch_mtp ? BatchMtpMode::kOn : BatchMtpMode::kOff;
+    }
+    bool batch_mtp_enabled() const { return effective_batch_mtp_mode() != BatchMtpMode::kOff; }
+    /// Adaptive gate for --batch-mtp auto: returns true when draft_many() should run the draft layer for `active_seqs`.
+    bool should_draft_step(int active_seqs);
+    void record_gate_step_stats(int64_t d_gpu, int64_t d_cpu, double d_cpu_ms, double step_ms);
+    void record_gate_accept(int offered, int accepted);
+    size_t snap_elem_bytes() const { return snap_dtype_ == SnapDtype::kF32 ? sizeof(float) : sizeof(uint16_t); }
+    void* snap_ptr(void* base, size_t elem_off) const {
+        return base ? static_cast<uint8_t*>(base) + elem_off * snap_elem_bytes() : nullptr;
+    }
+    void restore_snap(float* dst, const void* src, size_t n);
+    void check_snap_overflow_and_fallback();
     /// The rows a call of n tokens leaves in r_, to h (pinned) for the next card's engine, which goes on from them.
     void hand_on(int64_t pos, int n, float* h);
     float* pass_rows(int n);
@@ -1209,7 +1239,7 @@ protected:
     size_t step_bytes_ = 0;         ///< what cudaMemGetInfo() lost to them before the first drop (for the log)
     size_t step_made_ = 0, step_dropped_ = 0, step_unrecorded_ = 0, step_logged_ = 0;
     bool in_step_ = false;          ///< inside step(): record() keeps this step's step recordings
-    bool in_step_guesses_ = false;  ///< inside step() with guesses != nullptr (expert deferral inactive)
+    bool in_step_guesses_ = false;  ///< inside step() with at least one active speculative guess (guesses[i] >= 0)
     /// record()'s recordings: the call (rec_call_) that made each one.  drop_recordings() keeps that call's.
     std::map<void*, uint64_t> rec_made_;
     uint64_t rec_call_ = 0;         ///< run()s and step()s so far
@@ -1224,7 +1254,8 @@ protected:
     // A recorded launch cannot be given the position as an argument: it reads it here when it runs.  eval() writes
     // the token's place in the sequence and its rotary position before it replays the layers.
     long long* at_ = nullptr;     ///< on the card: {pos(), turn(pos())}, and the same for a window's later tokens
-    long long* h_at_ = nullptr;   ///< pinned
+    long long* h_at_ = nullptr;   ///< pinned (two ping-pong halves of h_at_stride_ elements)
+    size_t h_at_stride_ = 0;
     bool recording_ = false;      ///< a layer's launches are being recorded: positions are read from at_
     bool recorded_ = false;       ///< took_record()
 
@@ -1376,12 +1407,19 @@ protected:
     int32_t win_tok_[8] = {};           ///< the window's tokens, for keep()
     int64_t ahead_pos_ = -1;            ///< draft() has left the block's row of this position as its token leaves it,
     int32_t ahead_tok_ = 0;             ///< which is this one
-    float* snap_ = nullptr;      ///< window(): the recurrent state after tokens of it (snap_tokens()), rec_n_ apart
+    float* snap_ = nullptr;      ///< window(): the recurrent state after tokens of it (snap_tokens()), snap_stride_ apart
     int snap_places_ = 0;        ///< how many states it holds
     float* snap_at_ = nullptr;   ///< where the call under way leaves the first of its states
     unsigned snap_bits_ = 0;     ///< the tokens of the call under way that leave their state, a bit a token
     bool windowed_ = false;      ///< the call under way is a window's
-    // step() with guesses: a place for every sequence's state after its first row, and what keep_step() settles
+    SnapDtype snap_dtype_ = SnapDtype::kF32;   ///< active rollback snapshot format (may auto-fallback FP16 -> BF16)
+    size_t snap_stride_ = 0;     ///< elements per snapshot slot (equals rec_n_ for F32, 16-aligned for FP16/BF16)
+    size_t snap_alloc_bytes_ = 0;///< total unified snapshot buffer bytes allocated in alloc()
+    int step_snap_slots_ = 0;    ///< max concurrent speculating sequences supported by step_snap_
+    uint32_t* d_snap_ovf_ = nullptr;  ///< device pointer for FP16 snapshot overflow / non-finite flag
+    uint32_t* h_snap_ovf_ = nullptr;  ///< host-visible zero-copy view of d_snap_ovf_
+    uint64_t snap_ovf_fallbacks_ = 0; ///< count of FP16 -> BF16 snapshot overflow fallbacks
+    // step() with guesses: shared rollback buffer (aliased with snap_ when both are present)
     float* step_snap_ = nullptr;
     float* step_h_ = nullptr;           ///< draft_many() and keep_step(): the rows' model outputs, gathered
     Likeliest* h_guesses_ = nullptr;    ///< draft_many()'s guesses, pinned
@@ -1389,7 +1427,7 @@ protected:
     bool step_picks_ = false, picks_ = false;            ///< asked for the next step(); what the last one left
     bool eval_picks_ = false;                            ///< asked for the next eval()
     virtual void draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out);
-    std::vector<int> step_seqs_, step_rows_;   ///< the sequences of the step, and how many rows each had
+    std::vector<int> step_seqs_, step_rows_, step_snap_idx_;   ///< the sequences of the step, row counts, and snap slots
     std::vector<int32_t> step_tok_;            ///< each sequence's token and guess, two places a sequence
     int win_ = 0;                ///< the tokens of the window that keep() has not settled yet
     // A window with experts on the CPU goes through the layers whole, or in two halves one behind the other
@@ -1537,7 +1575,20 @@ protected:
                                                   ///< copied them all ahead and nothing else, so the next call of it finds them
     std::vector<int32_t> ring_ahead_;             ///< stage_ring: those experts, in the halves' order
     unsigned ring_held_base_ = 0;                 ///< stage_ring: the half the first of them is in, by parity
-    void* ev_hr_ = nullptr;                       ///< marks the card's last read of h_r_ by draft_input()
+    void* ev_hr_ = nullptr;                       ///< marks the card's last read of h_r_ slot 0 by draft_input()/draft_rows_of()
+    void* ev_hr_alt_ = nullptr;                   ///< marks the card's last read of h_r_ slot 1 by ping-pong draft_rows_of()
+    // Adaptive hit-rate-gated batch speculation state (--batch-mtp auto, updated strictly during decode step()/keep_step()).
+    double hit_ema_ = 1.0;          ///< decode-only VRAM expert hit rate EMA
+    double accept_ema_ = 0.5;       ///< speculative acceptance rate EMA
+    double cpu_ratio_ema_ = 0.0;    ///< decode CPU expert wall time / step wall time EMA
+    bool auto_draft_on_ = true;     ///< current hysteresis gate state for partial-cache --batch-mtp auto
+    int gate_hold_ = 0;             ///< hysteresis cooldown steps remaining before next state flip
+    int gate_off_steps_ = 0;        ///< consecutive skipped steps while off (triggers periodic 1-step re-probe)
+    int gate_samples_ = 0;          ///< decode step() samples recorded into hit_ema_/cpu_ratio_ema_
+    int gate_accept_samples_ = 0;   ///< keep_step() samples with offered > 0 recorded into accept_ema_
+    uint64_t gate_skip_steps_ = 0;  ///< diagnostic counter: draft_many() calls cleanly skipped by gate
+    uint64_t gate_draft_steps_ = 0; ///< diagnostic counter: draft_many() calls that ran drafting
+    int hr_slot_ = 0;                             ///< next ping-pong slot (0 or 1) for draft_rows_of()
     int staged_il_ = -1;                          ///< the layer whose experts the buffer holds for its next call, or -1
     std::vector<int32_t> staged_;                 ///< those experts, in the buffer's order: one round of the layer's
     double ahead_ms_ = 0, route_ms_ = 0;          ///< what that layer's copy ahead took, and the card to its routing

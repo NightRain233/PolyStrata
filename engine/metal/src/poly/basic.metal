@@ -188,8 +188,24 @@ kernel void poly_elementwise(constant BasicArgs& a [[buffer(0)]], uint i [[threa
     else if (a.kind == 9) {
         int pair = i < uint(a.n) ? 0 : 2; ulong j = i < uint(a.n) ? i : i-a.n;
         reinterpret_cast<device uint*>(a.p[pair+1])[j]=reinterpret_cast<device uint*>(a.p[pair])[j];
+    } else if (a.kind == 10) {
+        a.p[1][i] = float(reinterpret_cast<device const half*>(a.p[0])[i]);
     }
 
+}
+
+inline ushort basic_snap_pack_bf16(float v) {
+    uint u = as_type<uint>(v);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return ushort(0x7FC0u);
+    u += 0x7FFFu + ((u >> 16u) & 1u);
+    return ushort(u >> 16u);
+}
+inline ushort basic_snap_pack_f16(float v, thread bool& ovf) {
+    if (!(v >= -65504.0f && v <= 65504.0f)) {
+        ovf = true;
+        v = isnan(v) ? 0.0f : (v > 0.0f ? 65504.0f : -65504.0f);
+    }
+    return as_type<ushort>(half(v));
 }
 
 struct ConvArgs {
@@ -197,10 +213,12 @@ struct ConvArgs {
     device float* state;
     device const float* w;
     device float* out;
-    device float* snap;
+    device void* snap;
+    device void* snap_ovf;
     ulong stride;
     int channels, rows, kind;
     uint snaps;
+    int snap_fmt, pad;
 };
 // A channel's input at row r: B * x (kind 0) or x (kind 1); before the call's first row, the state's (it holds the
 // `past` values before row 0, oldest first)
@@ -229,9 +247,35 @@ kernel void poly_conv(constant ConvArgs& a [[buffer(0)]], uint2 tg [[threadgroup
     }
     a.out[ulong(row)*a.channels+c]=y;
     if (a.snap && row < 32 && ((a.snaps >> row) & 1u)) {   // the state after this row
-        device float* dst = a.snap + ulong(popcount(a.snaps & ((1u << row)-1u))) * a.stride + ulong(c)*past;
-        if (a.kind) { dst[0]=s1; dst[1]=s2; dst[2]=v; }
-        else { dst[0]=s1; dst[1]=v; }
+        const ulong off = ulong(popcount(a.snaps & ((1u << row)-1u))) * a.stride + ulong(c)*past;
+        if (a.snap_fmt == 0) {
+            device float* dst = static_cast<device float*>(a.snap) + off;
+            if (a.kind) { dst[0]=s1; dst[1]=s2; dst[2]=v; }
+            else { dst[0]=s1; dst[1]=v; }
+        } else if (a.snap_fmt == 1) {
+            device ushort* dst = static_cast<device ushort*>(a.snap) + off;
+            bool ovf = false;
+            if (a.kind) {
+                dst[0] = basic_snap_pack_f16(s1, ovf);
+                dst[1] = basic_snap_pack_f16(s2, ovf);
+                dst[2] = basic_snap_pack_f16(v, ovf);
+            } else {
+                dst[0] = basic_snap_pack_f16(s1, ovf);
+                dst[1] = basic_snap_pack_f16(v, ovf);
+            }
+            if (ovf && a.snap_ovf)
+                atomic_fetch_or_explicit(static_cast<device atomic_uint*>(a.snap_ovf), 1u, memory_order_relaxed);
+        } else {
+            device ushort* dst = static_cast<device ushort*>(a.snap) + off;
+            if (a.kind) {
+                dst[0] = basic_snap_pack_bf16(s1);
+                dst[1] = basic_snap_pack_bf16(s2);
+                dst[2] = basic_snap_pack_bf16(v);
+            } else {
+                dst[0] = basic_snap_pack_bf16(s1);
+                dst[1] = basic_snap_pack_bf16(v);
+            }
+        }
     }
 }
 // The state after the call's last row: the last `past` inputs, the old state's where the call has fewer rows (read
