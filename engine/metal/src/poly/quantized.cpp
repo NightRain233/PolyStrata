@@ -389,6 +389,15 @@ const char* quant_name(int t) {
     default:return nullptr;
     }
 }
+// Opt-in Metal k1/k1g/k1_gu_swiglu_q8 fast paths for IQ3_S (type 21) and IQ2_XXS (type 16).
+// Keeps default paths 100% byte-identical until measured faster on target models (e.g. GSQ-RCO-IQ3_XXS).
+bool metal_iq3s_k1_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_METAL_IQ3S_K1");
+        return v && std::string_view(v) == "1";
+    }();
+    return on;
+}
 }
 namespace strata::kernels {
 using namespace poly::metal_detail;
@@ -470,7 +479,8 @@ bool native_mmvq_ids(int t,const MmvqIds& a,int count,int ni,int no,void* s) {
         gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode,b,2ULL*uint64_t(count)*ni*no});
     }
     const uint64_t k1_thresh = is_apple10() ? 8192ULL : 2048ULL;
-    if((t==40 || t==12 || t==17 || t==18 || t==22) && no%4==0 && gpu::metal::optimize() && uint64_t(no)*count>=k1_thresh) {
+    const bool iq3s_k1 = (t==16 || t==21) && metal_iq3s_k1_enabled();
+    if((t==40 || t==12 || t==17 || t==18 || t==22 || iq3s_k1) && no%4==0 && gpu::metal::optimize() && uint64_t(no)*count>=k1_thresh) {
         static const auto source=quant_source();
         const bool grouped = a.group_buf && a.group_ready && count>1 && count<=64;
         if(grouped) q.p[4]=a.group_buf;
@@ -479,7 +489,7 @@ bool native_mmvq_ids(int t,const MmvqIds& a,int count,int ni,int no,void* s) {
         const size_t sizes[6]={0,0,4ULL*((size_t(count-1)*size_t(a.y_stride))+size_t(no)),4ULL*size_t(count),
                                grouped?kMmvqIdsGroupBytes:0,0};
         const uint32_t nsg_k1 = (t==40) ? 1u : (t==12 ? 4u : 8u);
-        const uint32_t nr_k1 = (t==17 || t==18 || t==22) ? 8u : 4u;
+        const uint32_t nr_k1 = (t==16 || t==17 || t==18 || t==21 || t==22) ? 8u : 4u;
         const uint32_t out_per_tg = nsg_k1 * nr_k1;
         const std::string k=std::string("poly_mul_")+quant_name(t)+(grouped?"_k1g":"_k1");
         dispatch("poly_quantized",source,k.c_str(),q,s,
@@ -490,6 +500,7 @@ bool native_mmvq_ids(int t,const MmvqIds& a,int count,int ni,int no,void* s) {
     qrun(std::string("poly_mul_")+quant_name(t),q,s,{uint32_t(no),uint32_t(count),1});return true;
 }
 bool native_mmvq_ids_gu_swiglu_q8_supported(int t) {
+    if((t==16 || t==21) && metal_iq3s_k1_enabled()) return true;
     return t==12 || t==17 || t==18 || t==22 || t==40;
 }
 bool native_mmvq_ids_gu_swiglu_q8(int t,const MmvqIdsGuSwiglu& a,int count,int ni,int n_ff,void* s) {
@@ -642,6 +653,13 @@ Mmq::Mmq() {
                        "poly_mul_nvfp4_k1g_gu_swiglu_q8","poly_mul_q4_K_k1g_gu_swiglu_q8",
                        "poly_mul_iq2_s_k1g_gu_swiglu_q8","poly_mul_iq2_xs_k1g_gu_swiglu_q8","poly_mul_iq3_xxs_k1g_gu_swiglu_q8"})
         gpu::metal::pipeline("poly_quantized",source.c_str(),k,error);
+    if(metal_iq3s_k1_enabled()) {
+        for(const char* k:{"poly_mul_iq2_xxs_k1","poly_mul_iq3_s_k1",
+                           "poly_mul_iq2_xxs_k1g","poly_mul_iq3_s_k1g",
+                           "poly_mul_iq2_xxs_k1_gu_swiglu_q8","poly_mul_iq3_s_k1_gu_swiglu_q8",
+                           "poly_mul_iq2_xxs_k1g_gu_swiglu_q8","poly_mul_iq3_s_k1g_gu_swiglu_q8"})
+            gpu::metal::pipeline("poly_quantized",source.c_str(),k,error);
+    }
 }
 Mmq::~Mmq() = default;
 bool Mmq::fits(int t,int64_t rows,int64_t cols) {

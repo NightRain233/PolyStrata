@@ -42,6 +42,7 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <cerrno>
 #include <chrono>
 #include <climits>
 #include <cmath>
@@ -413,6 +414,9 @@ int open_uncached(const char* path) {
         ::close(fd);
         return -1;
     }
+#if defined(F_RDAHEAD)
+    if (fd >= 0) (void) fcntl(fd, F_RDAHEAD, 0);
+#endif
     return fd;
 #else
     (void) path;
@@ -423,6 +427,7 @@ int open_uncached(const char* path) {
 // n bytes at off of open_uncached()'s fd into dst: the blocks around them into a buffer of the thread's, then dst.
 // macOS serves an F_NOCACHE read from the file cache all the same unless it is in whole 16 KiB pages.
 bool read_uncached(int fd, uint8_t* dst, uint64_t off, size_t n) {
+    if (n == 0) return true;
 #if defined(__APPLE__)
     constexpr size_t kBlock = 16384;
 #else
@@ -445,7 +450,11 @@ bool read_uncached(int fd, uint8_t* dst, uint64_t off, size_t n) {
     size_t done = 0;
     while (done < need) {   // the file's last block may end short of hi
         const ssize_t got = ::pread(fd, b.p + done, span - done, (off_t) (lo + done));
-        if (got <= 0) return false;
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (got == 0) return false;
         done += (size_t) got;
     }
     std::memcpy(dst, b.p + (off - lo), n);
@@ -4264,6 +4273,13 @@ void Engine::load(const Options& o) {
     if (opt_.route_top < 0) throw std::runtime_error("--route-top cannot be negative");
     if (!(opt_.skip_weight >= 0.f && opt_.skip_weight < 1.f))
         throw std::runtime_error("--skip-weight is a share of a token's experts' weight: 0 (off) up to below 1");
+    if (const char* v = std::getenv("STRATA_POOL_UNCACHED"); v && *v) {
+        std::string s(v);
+        for (char& c : s) c = (char) std::tolower((unsigned char) c);
+        if (s == "1" || s == "true" || s == "on") opt_.pool_uncached = true;
+        else if (s == "0" || s == "false" || s == "off") opt_.pool_uncached = false;
+        else throw std::runtime_error(std::string("invalid STRATA_POOL_UNCACHED (expected 0/1/on/off): ") + v);
+    }
     if (const char* v = std::getenv("STRATA_TAIL_RENORM"); v && *v) {
         std::string s(v);
         for (char& c : s) c = (char) std::tolower((unsigned char) c);
@@ -4610,7 +4626,14 @@ void Engine::load(const Options& o) {
     {
         bool own = false;
         ram_available(&own);
-        pool_uncached_ = own;   // read_file()
+#if defined(O_DIRECT) || defined(F_NOCACHE)
+        pool_uncached_ = own || opt_.pool_uncached;   // read_file()
+#else
+        pool_uncached_ = own;
+        if (opt_.pool_uncached)
+            std::fprintf(stderr, "strata-poly: --pool-uncached is unsupported on this platform (no O_DIRECT/F_NOCACHE); "
+                                 "using default OS file-cache pool\n");
+#endif
     }
     if (const char* dump = std::getenv("STRATA_COVER_DUMP"); dump && dump[0] == '1')   // measuring only
         for (int pct : {70, 75, 80, 85, 90, 93, 95, 96, 97, 98, 99})
@@ -4656,6 +4679,12 @@ void Engine::load(const Options& o) {
 #endif
             opt_.ram_experts_mib = std::max<int64_t>(1024, (int64_t) (budget >> 20));
         }
+    }
+    if (!all_cached() && pool_uncached_ && opt_.pool_uncached && opt_.ram_experts_mib < 0) {
+        std::fprintf(stderr, "strata-poly: --pool-uncached requested without a bounded RAM pool "
+                             "(ram_experts_mib=%lld; %.1f GiB outside VRAM fit in RAM or -1 was set; "
+                             "pass --ram-experts-mib N to force a bounded uncached pool)\n",
+                     (long long) opt_.ram_experts_mib, (double) outside_bytes_ / (1 << 30));
     }
     // Under a budget the experts swapped into VRAM come from the pool or the disk, as the CPU's own do, and the one
     // that goes out is read back for the CPU.  The cache that follows the answer is worth those reads all the same.
@@ -4897,8 +4926,10 @@ void Engine::load(const Options& o) {
             for (int e = 0; layers_[il].moe && e < n_expert_; ++e)
                 if (!layers_[il].slot[(size_t) e] && !has_cold_lut((int) il, e)) outside.emplace_back((int) il, e);
     }
-    // nothing is read from the files when every expert is in VRAM, nor through the mapping for the mirror, bounded pinned, or cold LUT
-    if (!all_cached() && mirror_of_.empty() && !bounded_pinned_ && (!cold_lut_active() || !outside.empty())) {
+    // nothing is read from the files when every expert is in VRAM, nor through the mapping for the mirror,
+    // bounded pinned, cold LUT, or an opt-in/cgroup uncached pool (whose cold misses bypass the OS file cache)
+    if (!all_cached() && mirror_of_.empty() && !bounded_pinned_ && !(pool_uncached_ && pool_) &&
+        (!cold_lut_active() || !outside.empty())) {
 #if defined(STRATA_GPU_METAL)
         if (opt_.metal_balanced) {
             if (metal_warm_bytes_ > 0) {
@@ -5455,7 +5486,7 @@ void Engine::save_profile() const {
 
 void Engine::reset() {
     OnCard here(device_, split_);
-    ck(cudaMemsetAsync(state_, 0, state_n_ * sizeof(float), cs(st_)), "reset");
+    if (state_ && state_n_ > 0) ck(cudaMemsetAsync(state_, 0, state_n_ * sizeof(float), cs(st_)), "reset");
     pos_ = 0;
     ahead_pos_ = -1;
     on_reset();
@@ -6382,7 +6413,7 @@ void Engine::moe_router(const Layer& L, int n) {
 #endif
     router_scores(L, n);
 #if defined(STRATA_GPU_METAL)
-    if (whole_rec_ && bell_) return;
+    if ((whole_rec_ || metal_bell_in_pass()) && bell_) return;
 #endif
     if (!ahead && !router_rows_to_host(n)) return;
     copy2(rl_, h_rl_, n * n_expert_, xn_, h_x_, n * n_embd_, st_);
@@ -6542,6 +6573,7 @@ std::vector<uint8_t> Engine::ram_keep(const std::vector<float>* lately) const {
     std::vector<uint8_t> keep(layers_.size() * ne, 1);
     if (opt_.ram_experts_mib < 0) return keep;
     std::fill(keep.begin(), keep.end(), 0);
+    if (pool_uncached_) return keep;   // 100% of --ram-experts-mib belongs to pool_; keep no mmap residue in kept_
     struct Cand {
         float recent;
         int64_t used;
@@ -6583,6 +6615,7 @@ void Engine::rekeep() {
             return;
         }
     }
+    if (pool_uncached_) return;   // kept_ is intentionally empty; pool_reseed() handles uncached pool refresh
     std::vector<uint8_t> was = ram_keep(&prompt_use_);
     {
         std::lock_guard<std::mutex> l(swap_m_);   // the follower looks at it (follow_loop())
@@ -11375,6 +11408,79 @@ void Engine::run(const int32_t* tokens, int n) {
 #endif
         return;
     }
+#if defined(STRATA_GPU_METAL)
+    // Direct chunked Metal Doorbell with Expert Deferral for non-graph-recordable calls (e.g. BasinKV speculative
+    // windows where can_record(n) is false, or --no-graphs). Keeps whole_rec_ == false and avoids layer-by-layer
+    // synchronous doorbell stalls by encoding chunks of MoE layers through bell_defer_ and double-buffering
+    // submission with metal_bell_serve_range().
+    bool has_images = false;
+    for (int t = 0; t < n && !has_images; ++t) has_images = image_at(pos_ + t) != nullptr;
+    if (card && bell_ && bell_defer_ && !next_ && !prompt_scratch_ && !has_images && can_direct_bell(n)) {
+        bool direct_ok = true;
+        int n_bell_layers = 0;
+        for (int at_l = lo_; at_l < hi_; at_l = next_layer(at_l)) {
+            const Layer& L = layers_[(size_t) at_l];
+            if (!(L.fixed && (!L.moe || (picks_like_alone(L) && !batched(L, n))))) direct_ok = false;
+            if (L.moe) ++n_bell_layers;
+        }
+        if (direct_ok && n_bell_layers > 0 && n_bell_layers <= metal_bell_slots_) {
+            const int seq = bound_;
+            on_before_direct_bell(&seq, 1, n);
+            metal_bell_base_ =
+                gpu::metal::bell_begin_pass(static_cast<gpu::Stream>(st_), (uint64_t) n_bell_layers);
+            metal_bell_active_slots_ = n_bell_layers;
+            const int cfg_chunk = metal_bell_chunk_size();
+            const int chunk_sz = cfg_chunk > 0 ? cfg_chunk : n_bell_layers;
+            int il = lo_, bell_slot = 0;
+            prev_il = -1;
+            prev_pass = 0;
+            const auto encode_chunk = [&]() -> std::pair<int, int> {
+                const int s0 = bell_slot;
+                for (int moe_done = 0; il < hi_;) {
+                    Layer& L = layers_[(size_t) il];
+                    layer_head(L, il, n);
+                    if (!L.moe) {
+                        il = next_layer(il);
+                        continue;
+                    }
+                    const int cur_slot = bell_slot++;
+                    const bool defer_cur = bell_defer_ && can_defer_step(il);
+                    if (!metal_bell_ring_layer(L, il, n, cur_slot, defer_cur))
+                        throw std::logic_error("metal doorbell: direct run layer routing failed");
+                    metal_bell_slot_ = cur_slot;
+                    metal_bell_prev_slot_ = (bell_defer_ && cur_slot > 0) ? (cur_slot - 1) : -1;
+                    moe_shared(L, il, n);
+                    moe_card(L, il, n, bell_defer_, prev_il, prev_pass, defer_cur);
+                    metal_bell_slot_ = -1;
+                    metal_bell_prev_slot_ = -1;
+                    prev_il = il;
+                    prev_pass = current_pass();
+                    layer_tail(L, il, n);
+                    il = next_layer(il);
+                    ++moe_done;
+                    if (moe_done >= chunk_sz && bell_slot < n_bell_layers) break;
+                }
+                ck(gpu::metal::submit(static_cast<gpu::Stream>(st_)), "metal bell run direct chunk submit");
+                return {s0, bell_slot};
+            };
+            std::pair<int, int> cur = encode_chunk();
+            while (cur.second < n_bell_layers) {
+                if (cur.second - cur.first >= 2) {
+                    metal_bell_serve_range(cur.first, cur.second - 1);
+                    const std::pair<int, int> next = encode_chunk();
+                    metal_bell_serve_range(cur.second - 1, cur.second);
+                    cur = next;
+                } else {
+                    metal_bell_serve_range(cur.first, cur.second);
+                    cur = encode_chunk();
+                }
+            }
+            metal_bell_serve_range(cur.first, cur.second);
+            if (metal_bell_active_slots_ > 0) metal_bell_active_slots_ = 0;
+            return;
+        }
+    }
+#endif
     DeferState pending;
     struct DeferGuard {
         Engine& e;
@@ -12060,16 +12166,17 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     // speculative guesses, where can_record(2) is false). Keeps whole_rec_ == false and avoids layer-by-layer
     // synchronous doorbell stalls by encoding chunks of MoE layers through bell_defer_ and double-buffering
     // submission with metal_bell_serve_range().
-    if (!whole && card && bell_ && bell_defer_ && batch_heads() && !tail_by_rows() && !next_ && can_direct_bell()) {
+    if (!whole && card && bell_ && bell_defer_ && batch_heads() && !tail_by_rows() && !next_ &&
+        can_direct_bell(any_guess ? 2 : 1)) {
         bool direct_ok = true;
         int n_bell_layers = 0;
-        for (int at_l = lo_; at_l < hi_ && direct_ok; at_l = next_layer(at_l)) {
+        for (int at_l = lo_; at_l < hi_; at_l = next_layer(at_l)) {
             const Layer& L = layers_[(size_t) at_l];
-            direct_ok = L.fixed && (!L.moe || (picks_like_alone(L) && !batched(L, R)));
+            if (!(L.fixed && (!L.moe || (picks_like_alone(L) && !batched(L, R))))) direct_ok = false;
             if (L.moe) ++n_bell_layers;
         }
         if (direct_ok && n_bell_layers > 0 && n_bell_layers <= metal_bell_slots_) {
-            on_before_direct_bell(seqs, n);
+            on_before_direct_bell(seqs, n, 2);
             metal_bell_base_ =
                 gpu::metal::bell_begin_pass(static_cast<gpu::Stream>(st_), (uint64_t) n_bell_layers);
             metal_bell_active_slots_ = n_bell_layers;

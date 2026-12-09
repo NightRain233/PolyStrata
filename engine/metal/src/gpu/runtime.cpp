@@ -766,6 +766,7 @@ void check_purged(const Alloc* a, const char* what) {
 
 Error encode_copy(StreamImpl* s, void* dst, const void* src, size_t n, bool* did_blit = nullptr) {
     if (did_blit) *did_blit = false;
+    if (n == 0) return kSuccess;
     size_t od = 0, os = 0;
     const Alloc* ad = find(dst, &od);
     const Alloc* as = find(src, &os);
@@ -813,6 +814,7 @@ Error encode_copy(StreamImpl* s, void* dst, const void* src, size_t n, bool* did
 }
 
 Error encode_fill(StreamImpl* s, void* p, int value, size_t n) {
+    if (n == 0) return kSuccess;
     size_t off = 0;
     const Alloc* a = find(p, &off);
     if (!a) return fail(kErrorInvalidValue);
@@ -1341,6 +1343,7 @@ Error host_device_pointer_raw(void** dev, void* host) {
     return kSuccess;
 }
 Error memset_device(void* p, int value, size_t bytes) {
+    if (bytes == 0) return kSuccess;
     StreamImpl* s = S(nullptr);
     std::lock_guard<std::recursive_mutex> stream_lock(s->mu);
     const Error e = encode_fill(s, p, value, bytes);
@@ -1349,6 +1352,7 @@ Error memset_device(void* p, int value, size_t bytes) {
     return e == kSuccess ? done : e;
 }
 Error memset_async(void* p, int value, size_t bytes, Stream st) {
+    if (bytes == 0) return kSuccess;
     StreamImpl* s = S(st);
     std::lock_guard<std::recursive_mutex> stream_lock(s->mu);
     if (s->rec) {
@@ -1385,6 +1389,7 @@ Error memcpy_peer_async(void* dst, int dst_dev, const void* src, int src_dev, si
     return memcpy_async(dst, src, bytes, kDeviceToDevice, st);
 }
 Error memcpy_async(void* dst, const void* src, size_t bytes, CopyKind, Stream st) {
+    if (bytes == 0) return kSuccess;
     StreamImpl* s = S(st);
     std::lock_guard<std::recursive_mutex> stream_lock(s->mu);
     if (s->rec) {

@@ -586,6 +586,39 @@ with tempfile.TemporaryDirectory() as tmp:
     assert 'MTP curated draft vocab (64/256 rows' in err_seam_batch, err_seam_batch
     assert 'summary_first_layer=2' in err_seam_batch and 'hot=q8_0, pool=paged' in err_seam_batch, err_seam_batch
 
+    # 8) Combined Track B (--draft-vocab-file) x Track C (--basinkv-qsa) x P3 direct-chunked Metal Doorbell
+    #    (partial-cache STRATA_GPU_EXPERTS=8, --defer-rank 0, STRATA_METAL_BELL_CHUNK=1):
+    #    - 8a: Short prompt tail (len=5, 1 < n < kStageRows) proves Qwen4::can_direct_bell(n) prevents
+    #          append_prefill_chunk_seq_f32() deadlock inside metal_bell_in_pass(), matching host bell=0!
+    #    - 8b: Long prompt (> 256, non-multiple of 64 tail) exercises direct-chunked bell_defer_ windows
+    #          across pos + n > res with QSA selection, matching host bell=0 output!
+    #    - 8c: Batch-2 --batch-mtp on with partial-cache direct-chunked bell_defer_ + QSA + curated vocab.
+    host_env = dict(os.environ, STRATA_GPU_EXPERTS='8', STRATA_METAL_BELL='0')
+    bell_env = dict(os.environ, STRATA_GPU_EXPERTS='8', STRATA_METAL_BELL_CHUNK='1')
+    bell_env.pop('STRATA_METAL_BELL', None)
+
+    SHORT_TAIL_PROMPT = [1, 2, 3, 4, 5]
+    out_short_host, _ = run_cli(q4_qsa, SHORT_TAIL_PROMPT, '--window', '2', '--defer-rank', '0', *seam_flags, env=host_env)
+    out_short_bell, err_short_bell = run_cli(
+        q4_qsa, SHORT_TAIL_PROMPT, '--window', '2', '--defer-rank', '0', *seam_flags, env=bell_env)
+    assert out_short_bell == out_short_host, (
+        f'short prompt tail direct-bell x BasinKV-QSA mismatch:\n{out_short_bell!r}\n!=\n{out_short_host!r}\n'
+        f'stderr:\n{err_short_bell}')
+
+    out_long_host, _ = run_cli(q4_qsa, LONG_PROMPT, '--window', '2', '--defer-rank', '0', *seam_flags, env=host_env)
+    out_long_bell, err_long_bell = run_cli(
+        q4_qsa, LONG_PROMPT, '--window', '2', '--defer-rank', '0', *seam_flags, env=bell_env)
+    assert out_long_bell == out_long_host, (
+        f'long prompt direct-bell x BasinKV-QSA mismatch:\n{out_long_bell!r}\n!=\n{out_long_host!r}\n'
+        f'stderr:\n{err_long_bell}')
+
+    _, err_bell_batch = run_cli(
+        q4_qsa, LONG_PROMPT, '--window', '2', '--defer-rank', '0',
+        '--batch', '2', '--check-batch', '2', '--check-stagger', '--batch-mtp', 'on',
+        *seam_flags, env=bell_env)
+    assert 'MTP curated draft vocab (64/256 rows' in err_bell_batch, err_bell_batch
+    assert 'summary_first_layer=2' in err_bell_batch and 'hot=q8_0, pool=paged' in err_bell_batch, err_bell_batch
+
 print('Qwen4 Metal BasinKV-QSA E2E: validation, opt-in default, single-seq (MTP + no-draft + paged/q8_0/sphere), '
       'batch-2 + batch-mtp doorbell, SAVE/RESTORE + row_format_tag rejection, paged CoW prefix mount, '
-      'and Track B x Track C (--draft-vocab-file x --basinkv-qsa) seam ALL PASSED')
+      'Track B x Track C (--draft-vocab-file x --basinkv-qsa), and P3 direct-chunked bell_defer_ seam ALL PASSED')

@@ -4925,6 +4925,11 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
             args = _strip_arg_flag(args, "--shared-prefix-dir")
             if sp_dir:
                 args += ["--shared-prefix-dir", sp_dir]
+        ram_exp = cfg.get("ram_experts_mib")
+        if isinstance(ram_exp, int) and not isinstance(ram_exp, bool) and ram_exp >= -1 and "--ram-experts-mib" not in args:
+            args += ["--ram-experts-mib", str(ram_exp)]
+        if cfg.get("pool_uncached") is True and "--pool-uncached" not in args and "--no-pool-uncached" not in args:
+            args.append("--pool-uncached")
         args += poly_basinkv_args(cfg, args)
         if cfg.get("_cli_prefill_cache_bias"):
             args = _strip_arg_flag(args, "--prefill-cache-bias")

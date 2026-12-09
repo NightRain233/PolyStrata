@@ -1,3 +1,4 @@
+#include "basinkv.hpp"
 #include "draft_vocab.hpp"
 #include "engine.hpp"
 #include "gguf_types.hpp"
@@ -976,7 +977,7 @@ private:
 // 4 sequences, real Q8_0 experts (50% cached in VRAM, 50% cold on CPU), verifying chunked & unchunked whole-pass
 // recording, direct fallback on recording failure, bell_defer_ on vs off, GPU --cache-bias, and trim_step_graphs()
 // eviction cleanup + partial chunk eviction recovery.
-class StepBellEngine final : public strata::poly::Engine {
+class StepBellEngine : public strata::poly::Engine {
 public:
     static constexpr int kEmbd = 64, kFf = 64, kExperts = 4, kUsed = 2, kLayers = 12, kMoeLayers = 10;
     static constexpr int kVocab = 16, kSeqs = 4;
@@ -1060,6 +1061,8 @@ public:
         wlogits_rows_ = rows_;
         wlogits_ = static_cast<float*>(dmalloc(size_t(rows_) * kVocab * sizeof(float), "step wlogits"));
         h_wlogits_ = static_cast<float*>(hmalloc(size_t(rows_) * kVocab * sizeof(float), "step h_wlogits"));
+        logits_ = static_cast<float*>(dmalloc(size_t(kVocab) * sizeof(float), "step logits"));
+        h_logits_ = static_cast<float*>(hmalloc(size_t(kVocab) * sizeof(float), "step h_logits"));
         d_picks_ = static_cast<strata::poly::Likeliest*>(
             dmalloc(size_t(rows_) * sizeof(strata::poly::Likeliest), "step d_picks"));
         h_picks_ = static_cast<strata::poly::Likeliest*>(
@@ -1352,12 +1355,102 @@ public:
         return v;
     }
     void set_can_record_multi(bool v) { can_record_multi_ = v; }
+    void set_can_direct_bell(bool v) { can_direct_bell_flag_ = v; }
+    void set_image_lookback(int lb) { image_lookback_ = lb; }
+    void set_test_image(int64_t at, int n) {
+        img_rows_.resize(size_t(n) * kEmbd);
+        for (size_t i = 0; i < img_rows_.size(); ++i)
+            img_rows_[i] = 0.06f * std::cos(float(i) * 0.27f + 0.11f);
+        images_.clear();
+        images_.push_back({at, n, n, img_rows_.data()});
+        ++images_set_;
+    }
+    void clear_test_images() {
+        images_.clear();
+        ++images_set_;
+    }
+    void set_pos_for_test(int64_t p) { pos_ = p; }
+    void set_fixed_layer_override(int il) {
+        if (fixed_layer_override_ >= 0 && fixed_layer_override_ < kLayers)
+            layers_[size_t(fixed_layer_override_)].fixed = true;
+        fixed_layer_override_ = il;
+        if (fixed_layer_override_ >= 0 && fixed_layer_override_ < kLayers)
+            layers_[size_t(fixed_layer_override_)].fixed = false;
+    }
+    void set_throw_at_layer(int il) { throw_at_layer_ = il; }
+    int throw_at_layer() const { return throw_at_layer_; }
+    void set_graphs(bool v) { opt_.graphs = v; }
+    void set_defer_rank(int r) { opt_.defer_rank = r; }
+    void set_snap_places(int p) { snap_places_ = p; }
     void set_win_for_test(int w) { win_ = w; }
     void clear_step_seqs_for_test() { step_seqs_.clear(); step_snap_idx_.clear(); }
     bool last_in_step_guesses() const { return last_in_step_guesses_; }
     int last_can_record_n() const { return last_can_record_n_; }
     int before_direct_bell_calls() const { return before_direct_bell_calls_; }
-    void reset_direct_bell_calls() { before_direct_bell_calls_ = 0; }
+    int last_direct_bell_tokens_per_seq() const { return last_direct_bell_tokens_per_seq_; }
+    void reset_direct_bell_calls() {
+        before_direct_bell_calls_ = 0;
+        last_direct_bell_tokens_per_seq_ = -1;
+    }
+    int keep_replay_calls() const { return keep_replay_calls_; }
+    void reset_keep_replay_calls() { keep_replay_calls_ = 0; }
+    bool bell_state_clean() const {
+        return !bell_ && !bell_defer_ && metal_bell_active_slots_ == 0 &&
+               metal_bell_slot_ == -1 && metal_bell_prev_slot_ == -1;
+    }
+    void configure_window_snapshots(strata::poly::SnapDtype dtype, int places) {
+        enable_batch_mtp_for_test();
+        snap_places_ = places;
+        snap_dtype_ = dtype;
+        if (dtype == strata::poly::SnapDtype::kFP16) {
+            snap_stride_ = (rec_n_ + 15u) & ~size_t(15u);
+            const size_t slots = size_t(std::max(places, kSeqs));
+            snap_ = static_cast<float*>(dmalloc(slots * snap_stride_ * sizeof(uint16_t), "win fp16 snap"));
+            if (!tok_fp16_dev_) {
+                tok_fp16_dev_ = static_cast<uint16_t*>(
+                    dmalloc(size_t(kVocab) * kEmbd * sizeof(uint16_t), "tok fp16 table"));
+                uint16_t* hv = static_cast<uint16_t*>(g::host_view(tok_fp16_dev_));
+                for (size_t i = 0; i < tok_table_.size(); ++i) {
+                    const _Float16 h = static_cast<_Float16>(tok_table_[i]);
+                    std::memcpy(hv + i, &h, sizeof(uint16_t));
+                }
+            }
+        } else {
+            snap_stride_ = rec_n_;
+            const size_t slots = size_t(std::max(places, kSeqs));
+            snap_ = static_cast<float*>(dmalloc(slots * snap_stride_ * sizeof(float), "win f32 snap"));
+        }
+        step_snap_ = snap_;
+    }
+    std::vector<float> window_and_read(const std::vector<int32_t>& toks, int defer_rank, int keep_n = 0) {
+        bind(0);
+        reset_positions();
+        opt_.defer_rank = defer_rank;
+        window(toks.data(), int(toks.size()));
+        std::vector<float> out(toks.size() * kVocab);
+        for (size_t i = 0; i < toks.size(); ++i)
+            std::memcpy(out.data() + i * kVocab, logits_of(int(i)), kVocab * sizeof(float));
+        if (keep_n > 0) {
+            keep(keep_n);
+            ck(g::stream_synchronize(static_cast<g::Stream>(st_)));
+        } else {
+            win_ = 0;
+        }
+        return out;
+    }
+    std::vector<float> eval_and_read(const std::vector<int32_t>& toks, bool want_logits, int defer_rank) {
+        bind(0);
+        reset_positions();
+        opt_.defer_rank = defer_rank;
+        eval(toks.data(), int(toks.size()), want_logits);
+        if (!want_logits) {
+            ck(g::stream_synchronize(static_cast<g::Stream>(st_)));
+            return {};
+        }
+        std::vector<float> out(kVocab);
+        std::memcpy(out.data(), logits(), kVocab * sizeof(float));
+        return out;
+    }
 
     // Test Engine::run() window() halves branch with 16-bit FP16 snapshots (tight 3 * snap_stride_ * 2B allocation).
     std::vector<float> test_window_halves_fp16(const std::vector<int32_t>& toks4, int keep_n) {
@@ -1420,8 +1513,25 @@ protected:
         last_can_record_n_ = n;
         return n <= 1 || can_record_multi_;
     }
-    bool can_direct_bell() const override { return true; }
-    void on_before_direct_bell(const int*, int) override { ++before_direct_bell_calls_; }
+    bool can_direct_bell(int n = 1) const override {
+        if (!can_direct_bell_flag_) return false;
+        if (!in_step_ && image_lookback_ > 0 && !images_.empty()) {
+            const bool hits_image = std::any_of(images_.begin(), images_.end(), [&](const strata::poly::Image& im) {
+                return im.at < pos_ + n && im.at + im.n > pos_ - image_lookback_;
+            });
+            if (hits_image) return false;
+        }
+        return true;
+    }
+    void on_before_direct_bell(const int*, int, int tokens_per_seq = 2) override {
+        ++before_direct_bell_calls_;
+        last_direct_bell_tokens_per_seq_ = tokens_per_seq;
+    }
+    void on_keep_replay(bool active) override {
+        in_keep_replay_ = active;
+        if (active) ++keep_replay_calls_;
+    }
+    void draft_rows(const int32_t*, int, int) override {}
     void draft_rows_of(const Row*, const int32_t*, int, strata::poly::Likeliest*) override {}
     void slots_moved() override {
         if (!(opt_.cache_bias > 0.f)) return;
@@ -1454,6 +1564,7 @@ protected:
     void save_layer(int, int64_t, uint8_t*) override {}
 
     void layer_head(Layer& L, int il, int n) override {
+        if (throw_at_layer_ == il) throw std::runtime_error("injected layer_head failure");
         if (il == 0) {
             last_in_step_guesses_ = in_step_guesses_;
             if (guesses_ready_ && rows_of_) {
@@ -1464,17 +1575,30 @@ protected:
                         strata::poly::copy2(st_dst, rows_of_[r].snap, kEmbd, nullptr, nullptr, 0, st_);
                     }
                 }
-            } else if (guesses_ready_ && !rows_of_ && snap_bits_ != 0 && snap_at_ != nullptr &&
-                       snap_dtype_ == strata::poly::SnapDtype::kFP16 && tok_fp16_dev_ && tok_) {
-                halves_snap_at_seen_.push_back(snap_at_);
-                size_t slot = 0;
-                for (int r = 0; r < n; ++r) {
-                    if ((snap_bits_ >> r) & 1u) {
-                        void* dst = snap_ptr(snap_at_, slot * snap_stride_);
-                        ck(g::memcpy_async(dst, tok_fp16_dev_ + size_t(tok_[r]) * kEmbd,
-                                           size_t(kEmbd) * sizeof(uint16_t), g::kDeviceToDevice,
-                                           static_cast<g::Stream>(st_)));
-                        ++slot;
+            } else if (guesses_ready_ && !rows_of_) {
+                strata::poly::copy2(r_ + size_t(n - 1) * kEmbd, state_, kEmbd, nullptr, nullptr, 0, st_);
+                if (snap_bits_ != 0 && snap_at_ != nullptr) {
+                    if (snap_dtype_ == strata::poly::SnapDtype::kFP16 && tok_fp16_dev_ && tok_) {
+                        halves_snap_at_seen_.push_back(snap_at_);
+                        size_t slot = 0;
+                        for (int r = 0; r < n; ++r) {
+                            if ((snap_bits_ >> r) & 1u) {
+                                void* dst = snap_ptr(snap_at_, slot * snap_stride_);
+                                ck(g::memcpy_async(dst, tok_fp16_dev_ + size_t(tok_[r]) * kEmbd,
+                                                   size_t(kEmbd) * sizeof(uint16_t), g::kDeviceToDevice,
+                                                   static_cast<g::Stream>(st_)));
+                                ++slot;
+                            }
+                        }
+                    } else if (snap_dtype_ == strata::poly::SnapDtype::kF32) {
+                        size_t slot = 0;
+                        for (int r = 0; r < n; ++r) {
+                            if ((snap_bits_ >> r) & 1u) {
+                                float* dst = static_cast<float*>(snap_ptr(snap_at_, slot * snap_stride_));
+                                strata::poly::copy2(r_ + size_t(r) * kEmbd, dst, kEmbd, nullptr, nullptr, 0, st_);
+                                ++slot;
+                            }
+                        }
                     }
                 }
             }
@@ -1484,12 +1608,22 @@ protected:
                 strata::poly::axpy(dense_bias_[il], 1.0f, r_ + size_t(r) * kEmbd, kEmbd, true, st_);
             return;
         }
+        if (il == 2 && !in_step_ && !images_.empty()) {
+            // Simulate Qwen4::turns() / block_turns() synchronous stream sync when images overlap lookback window:
+            // would deadlock Metal GPU if direct bell had not been safely rejected!
+            const bool hits_image = std::any_of(images_.begin(), images_.end(), [&](const strata::poly::Image& im) {
+                return im.at < pos_ + n && im.at + im.n > pos_ - image_lookback_;
+            });
+            if (hits_image) ck(g::stream_synchronize(static_cast<g::Stream>(st_)));
+        }
         const int r0 = (rows_of_ && n_rows_of_ > 0 && rows_of_[0].seq >= 0 && rows_of_[0].seq + n <= rows_)
                            ? rows_of_[0].seq
                            : 0;
         strata::poly::copy2(r_, xn_, n * kEmbd, route_logits_[il] + size_t(r0) * kExperts, rl_, n * kExperts, st_);
         strata::kernels::native_quantize_q8_1(xn_, xq_, kEmbd, n, st_);
-        strata::poly::copy2(rl_, h_rl_, n * kExperts, xn_, h_x_, n * kEmbd, st_);
+        if (!((whole_rec_ || metal_bell_in_pass()) && bell_)) {
+            strata::poly::copy2(rl_, h_rl_, n * kExperts, xn_, h_x_, n * kEmbd, st_);
+        }
     }
     bool route_card(int il, int n, int32_t* ids, float* w) override {
         if (consensus_routing_active(il, n) && d_slots_ && !h_slots_.empty()) {
@@ -1527,20 +1661,263 @@ protected:
         strata::poly::axpy(fo_, 1.0f, r_, n * kEmbd, true, st_);
     }
 
+protected:
+    bool in_keep_replay_ = false;
+
 private:
     bool fail_after_first_chunk_ = false;
     bool guesses_ready_ = false;
     bool can_record_multi_ = true;
+    bool can_direct_bell_flag_ = true;
+    int image_lookback_ = 0;
+    int fixed_layer_override_ = -1;
+    int throw_at_layer_ = -1;
     bool last_in_step_guesses_ = false;
     mutable int last_can_record_n_ = 0;
     int before_direct_bell_calls_ = 0;
+    int last_direct_bell_tokens_per_seq_ = -1;
+    int keep_replay_calls_ = 0;
     float* cache_b_ = nullptr;
     uint16_t* tok_fp16_dev_ = nullptr;
     std::vector<const void*> halves_snap_at_seen_;
+    std::vector<float> img_rows_;
     std::vector<float> tok_table_;
     std::vector<uint8_t> host_exp_;
     std::vector<float*> dense_bias_;
     std::vector<float*> route_logits_;
+};
+
+// Extension of StepBellEngine wired to a real paged UVA BasinKvPool (res=64, max_seq_len=256)
+// across two attention+MoE layers in separate doorbell chunks, verifying zero-sync Contract S2 short- and
+// long-context block-boundary crossings, real attend() parity, CoW eviction on on_after_keep(), and stale
+// truncation recovery under Engine::run() direct chunked Metal Doorbell.
+class BasinRunDirectBellEngine final : public StepBellEngine {
+public:
+    static constexpr int kAttnLayer0 = 3;
+    static constexpr int kAttnLayer1 = 7;
+    static constexpr int kBkvLayers = 2;
+    static constexpr int kHeadQ = 4;
+    static constexpr int kHeadKv = 2;
+    static constexpr int kHeadDim = 32;
+    static constexpr int kBlockSize = 16;
+    static constexpr int kSinkBlocks = 1;
+    static constexpr int kSparseBlocks = 1;
+    static constexpr int kLocalBlocks = 2;
+    static constexpr int kMaxSeqLen = 256;
+    static constexpr int kPoolBlocks = 32;
+
+    explicit BasinRunDirectBellEngine(int pool_blocks = kPoolBlocks) {
+        opt_.max_context = kMaxSeqLen;
+        kv_rows_ = kMaxSeqLen;
+        for (auto& q : seqs_) q.kv_rows = kMaxSeqLen;
+        configure_window_snapshots(strata::poly::SnapDtype::kF32, 3);
+        set_can_record_multi(false);
+
+        strata::poly::BasinKvConfig cfg;
+        cfg.n_seqs = 1;
+        cfg.n_layers = kBkvLayers;
+        cfg.n_head_q = kHeadQ;
+        cfg.n_head_kv = kHeadKv;
+        cfg.head_dim = kHeadDim;
+        cfg.block_size = kBlockSize;
+        cfg.sink_blocks = kSinkBlocks;
+        cfg.sparse_blocks = kSparseBlocks;
+        cfg.local_blocks = kLocalBlocks;
+        cfg.max_seq_len = kMaxSeqLen;
+        cfg.pool_blocks = pool_blocks;
+        basinkv_ = std::make_unique<strata::poly::BasinKvPool>();
+        basinkv_->init(cfg);
+
+        const size_t q_floats = size_t(rows_) * kHeadQ * kHeadDim;
+        const size_t kv_floats = size_t(rows_) * kHeadKv * kHeadDim;
+        d_bkv_q_ = static_cast<float*>(dmalloc(q_floats * sizeof(float), "bkv test q"));
+        d_bkv_k_ = static_cast<float*>(dmalloc(kv_floats * sizeof(float), "bkv test k"));
+        d_bkv_v_ = static_cast<float*>(dmalloc(kv_floats * sizeof(float), "bkv test v"));
+        for (int bl = 0; bl < kBkvLayers; ++bl)
+            d_bkv_att_[bl] = static_cast<float*>(dmalloc(q_floats * sizeof(float), "bkv test att"));
+        float* hq = static_cast<float*>(g::host_view(d_bkv_q_));
+        float* hk = static_cast<float*>(g::host_view(d_bkv_k_));
+        float* hv = static_cast<float*>(g::host_view(d_bkv_v_));
+        for (size_t i = 0; i < q_floats; ++i) hq[i] = 0.25f * std::sin(float(i) * 0.13f + 0.2f);
+        for (size_t i = 0; i < kv_floats; ++i) {
+            hk[i] = 0.20f * std::cos(float(i) * 0.17f + 0.1f);
+            hv[i] = 0.20f * std::sin(float(i) * 0.19f - 0.3f);
+        }
+    }
+
+    ~BasinRunDirectBellEngine() override {
+        if (st_) (void) g::stream_synchronize(static_cast<g::Stream>(st_));
+        if (basinkv_) basinkv_->destroy();
+    }
+
+    bool basinkv_paged_uva() const { return basinkv_ && basinkv_->is_paged() && basinkv_->is_using_uva(); }
+    int32_t basinkv_resident_tokens() const { return basinkv_->resident_tokens(); }
+    int32_t basinkv_seq_len(int bl) const { return basinkv_->seq_len_seq(0, bl); }
+    void check_basinkv_oom() { basinkv_->check_pool_oom(st_); }
+    uint64_t capture_cow(int32_t prefix_len) { return basinkv_->capture_prefix_cow(0, prefix_len, st_); }
+    bool has_cow(uint64_t snap_id) const { return basinkv_->has_prefix_cow(snap_id); }
+    int32_t free_blocks() { return basinkv_->pool_free_blocks(st_); }
+    int bell_segmented_calls() const { return bell_segmented_calls_; }
+    void reset_bell_segmented_calls() { bell_segmented_calls_ = 0; }
+    void sync_stream() { ck(g::stream_synchronize(static_cast<g::Stream>(st_))); }
+
+    std::vector<float> read_att_out(int bl, int n) {
+        ck(g::stream_synchronize(static_cast<g::Stream>(st_)));
+        std::vector<float> out(size_t(n) * kHeadQ * kHeadDim);
+        ck(g::memcpy_sync(out.data(), d_bkv_att_[bl], out.size() * sizeof(float), g::kDeviceToHost));
+        return out;
+    }
+
+    void prefill_tokens(int count) {
+        std::vector<int32_t> chunk;
+        for (int done = 0; done < count;) {
+            const int m = std::min(rows_, count - done);
+            chunk.resize(size_t(m));
+            for (int i = 0; i < m; ++i) chunk[size_t(i)] = (done + i) % kVocab;
+            eval(chunk.data(), m, /*want_logits=*/false);
+            done += m;
+        }
+        ck(g::stream_synchronize(static_cast<g::Stream>(st_)));
+    }
+
+protected:
+    bool can_direct_bell(int n = 1) const override {
+        return StepBellEngine::can_direct_bell(n) && basinkv_ && basinkv_->is_using_uva();
+    }
+
+    void on_before_direct_bell(const int* seqs, int n, int tokens_per_seq = 2) override {
+        StepBellEngine::on_before_direct_bell(seqs, n, tokens_per_seq);
+        if (!basinkv_) return;
+        basinkv_->join_all_pending(st_);
+        basinkv_->sync_host_state(st_);
+        for (int i = 0; i < n; ++i) {
+            const int s = seqs[i];
+            const int64_t s_pos = (s == bound_) ? pos_ : seqs_[size_t(s)].pos;
+            for (int bl = 0; bl < kBkvLayers; ++bl) {
+                if (basinkv_->seq_len_seq(s, bl) > static_cast<int32_t>(s_pos))
+                    basinkv_->truncate_layer_seq(s, bl, static_cast<int32_t>(s_pos), st_);
+            }
+        }
+        basinkv_->ensure_decode_headroom(seqs, n, std::max(1, tokens_per_seq), st_);
+    }
+
+    void on_keep_truncate(int64_t new_pos, int, int) override {
+        if (!basinkv_) return;
+        for (int bl = 0; bl < kBkvLayers; ++bl)
+            basinkv_->truncate_layer_seq(bound_, bl, static_cast<int32_t>(new_pos), st_);
+    }
+
+    void on_after_keep(int64_t) override {
+        if (!basinkv_) return;
+        if (basinkv_->is_paged() && !metal_bell_in_pass()) {
+            const int32_t s = bound_;
+            basinkv_->ensure_decode_headroom(&s, 1, 1, st_, /*allow_sync=*/true);
+        }
+    }
+
+    void on_reset() override {
+        if (basinkv_) basinkv_->reset_seq(bound_, st_);
+    }
+
+    void layer_head(Layer& L, int il, int n) override {
+        if (throw_at_layer() == il) throw std::runtime_error("injected layer_head failure");
+        const int bl = (il == kAttnLayer0) ? 0 : ((il == kAttnLayer1) ? 1 : -1);
+        if (bl >= 0 && basinkv_) {
+            const int res = basinkv_->resident_tokens();
+            const size_t kv_stride = size_t(kHeadKv) * kHeadDim;
+            const size_t hq_stride = size_t(kHeadQ) * kHeadDim;
+            const float scale = 1.f / std::sqrt(float(kHeadDim));
+            uint16_t* hk = basinkv_->hot_k_seq(bound_, bl);
+            uint16_t* hv = basinkv_->hot_v_seq(bound_, bl);
+            if (n == 1) {
+                basinkv_->append_decode_token_seq_f32(bound_, bl, d_bkv_k_, d_bkv_v_, static_cast<int32_t>(pos_), st_);
+                const int64_t epos = basinkv_->effective_pos(pos_);
+                strata::poly::attend(d_bkv_q_, hk, hv, epos, 1, nullptr, 1, d_bkv_att_[bl],
+                                     kHeadDim, kHeadQ, kHeadKv, scale, st_);
+                basinkv_->submit_lookahead_seq_f32(bound_, bl, d_bkv_q_, st_);
+            } else if (pos_ + n <= res && !metal_bell_in_pass()) {
+                basinkv_->append_prefill_chunk_seq_f32(bound_, bl, d_bkv_k_, d_bkv_v_, static_cast<int32_t>(pos_), n, st_);
+                strata::poly::attend(d_bkv_q_, hk, hv, pos_, n, nullptr, n, d_bkv_att_[bl],
+                                     kHeadDim, kHeadQ, kHeadKv, scale, st_);
+            } else if (windowed_ || in_keep_replay_) {
+                if (metal_bell_in_pass()) ++bell_segmented_calls_;
+                for (int off = 0; off < n;) {
+                    const int64_t cur_pos = pos_ + off;
+                    const int rem_in_blk = kBlockSize - int(cur_pos % kBlockSize);
+                    const int seg_n = std::min(n - off, rem_in_blk);
+                    for (int t = 0; t < seg_n; ++t) {
+                        const size_t row_off = size_t(off + t) * kv_stride;
+                        basinkv_->append_decode_token_seq_f32(bound_, bl, d_bkv_k_ + row_off, d_bkv_v_ + row_off,
+                                                              static_cast<int32_t>(cur_pos + t), st_);
+                    }
+                    const int64_t epos = basinkv_->effective_pos(cur_pos);
+                    strata::poly::attend(d_bkv_q_ + size_t(off) * hq_stride, hk, hv, epos, seg_n, nullptr, seg_n,
+                                         d_bkv_att_[bl] + size_t(off) * hq_stride,
+                                         kHeadDim, kHeadQ, kHeadKv, scale, st_);
+                    off += seg_n;
+                }
+                basinkv_->submit_lookahead_seq_f32(bound_, bl, d_bkv_q_ + size_t(n - 1) * hq_stride, st_);
+            } else {
+                basinkv_->append_prefill_chunk_seq_f32(bound_, bl, d_bkv_k_, d_bkv_v_, static_cast<int32_t>(pos_), n, st_);
+                basinkv_->submit_lookahead_seq_f32(bound_, bl, d_bkv_q_ + size_t(n - 1) * hq_stride, st_);
+            }
+        }
+        StepBellEngine::layer_head(L, il, n);
+    }
+
+private:
+    std::unique_ptr<strata::poly::BasinKvPool> basinkv_;
+    float* d_bkv_q_ = nullptr;
+    float* d_bkv_k_ = nullptr;
+    float* d_bkv_v_ = nullptr;
+    float* d_bkv_att_[kBkvLayers] = {};
+    int bell_segmented_calls_ = 0;
+};
+
+// Looped next_layer() subclass (Inkling2-like): core layers [2, 6) run 2 passes (14 MoE visits, 16 total visits),
+// verifying direct bell execution across loop passes AND non-short-circuiting direct_ok scan on !L.fixed.
+class LoopedDirectBellEngine final : public StepBellEngine {
+public:
+    static constexpr int kCoreStart = 2;
+    static constexpr int kCoreEnd = 6;
+    static constexpr int kNumPasses = 2;
+    static constexpr int kTotalMoeVisits = 14;
+    static constexpr int kTotalLayerVisits = 16;
+
+    LoopedDirectBellEngine() {
+        metal_bell_slots_ = kTotalMoeVisits;
+        d_metal_bell_ = static_cast<strata::poly::MetalBellSlot*>(
+            dmalloc(size_t(kTotalMoeVisits) * sizeof(strata::poly::MetalBellSlot), "looped bell meta"));
+        h_metal_bell_ = static_cast<strata::poly::MetalBellSlot*>(g::host_view(d_metal_bell_));
+        std::memset(h_metal_bell_, 0, size_t(kTotalMoeVisits) * sizeof(strata::poly::MetalBellSlot));
+        configure_window_snapshots(strata::poly::SnapDtype::kF32, 3);
+        set_can_record_multi(false);
+    }
+
+    int loop_pass() const { return loop_pass_; }
+    int layer_head_visits() const { return layer_head_visits_; }
+    void reset_layer_head_visits() { layer_head_visits_ = 0; }
+
+protected:
+    int next_layer(int il) override {
+        if (il == kCoreEnd - 1) {
+            if (loop_pass_ + 1 < kNumPasses) {
+                ++loop_pass_;
+                return kCoreStart;
+            }
+            loop_pass_ = 0;
+        }
+        return il + 1;
+    }
+    int current_pass() const override { return loop_pass_; }
+    void layer_head(Layer& L, int il, int n) override {
+        ++layer_head_visits_;
+        StepBellEngine::layer_head(L, il, n);
+    }
+
+private:
+    int loop_pass_ = 0;
+    int layer_head_visits_ = 0;
 };
 
 // Minimal fixture verifying Engine::alloc() --batch-mtp buffer gating (supports_batch_mtp()),
@@ -3834,6 +4211,487 @@ int main() {
                     else if (mode == 2) o.window = 1;    // must still fast-fail under --window 1!
                     expect_reject(o, substr, label);
                 }
+            }
+        }
+        {
+            // Engine::run() !whole direct chunked Metal Doorbell with Expert Deferral (bell_defer_):
+            // 1) Parity & chunking (t=2,3,4; CHUNK=2,1,0 vs host moe_defer and recorded whole Metal Doorbell)
+            // 2) Rollback & keep() internal replay exclusion (F32 + FP16 snapshots, from == n and from < n)
+            // 3) Guards (--defer-rank -1, can_direct_bell=false, L.fixed=false, n==1 no-graphs eval, prefill eval)
+            // 4) Exception / BellOff unwind safety (chunk 0 & chunk 1 throws + clean post-unwind recovery)
+            // 5) Real paged UVA BasinKvPool integration (short-context pos+n<=res & long-context pos+n>res)
+            struct EnvGuard {
+                const char* key;
+                std::optional<std::string> prev;
+                explicit EnvGuard(const char* k) : key(k) {
+                    if (const char* v = std::getenv(k)) prev = std::string(v);
+                }
+                ~EnvGuard() {
+                    if (prev) setenv(key, prev->c_str(), 1);
+                    else unsetenv(key);
+                }
+            };
+            EnvGuard g_bell("STRATA_METAL_BELL"), g_force("STRATA_METAL_BELL_FORCE"), g_chunk("STRATA_METAL_BELL_CHUNK");
+            unsetenv("STRATA_METAL_BELL");
+            unsetenv("STRATA_METAL_BELL_FORCE");
+            unsetenv("STRATA_METAL_BELL_CHUNK");
+
+            auto vec_exact = [](const std::vector<float>& a, const std::vector<float>& b) {
+                if (a.size() != b.size()) return false;
+                for (size_t i = 0; i < a.size(); ++i)
+                    if (a[i] != b[i]) return false;
+                return true;
+            };
+            auto vec_close = [](const std::vector<float>& a, const std::vector<float>& b, float tol) {
+                if (a.size() != b.size()) return false;
+                for (size_t i = 0; i < a.size(); ++i)
+                    if (!std::isfinite(a[i]) || !std::isfinite(b[i]) || std::fabs(a[i] - b[i]) > tol) return false;
+                return true;
+            };
+
+            const std::vector<int32_t> toks2 = {2, 6};
+            const std::vector<int32_t> toks3 = {1, 4, 9};
+            const std::vector<int32_t> toks4 = {1, 3, 5, 7};
+            const std::vector<int32_t> tok1 = {5};
+
+            StepBellEngine eng;
+            eng.configure_window_snapshots(strata::poly::SnapDtype::kF32, 3);
+
+            // 1) Parity & Chunking: t = 2, 3, 4 across STRATA_METAL_BELL_CHUNK = 2, 1, 0
+            //    vs host moe_defer (STRATA_METAL_BELL=0) AND vs recorded whole Metal Doorbell.
+            std::vector<float> host_ref4;
+            for (const std::vector<int32_t>& toks : {toks2, toks3, toks4}) {
+                const int t = int(toks.size());
+
+                // Host moe_defer reference (STRATA_METAL_BELL=0)
+                setenv("STRATA_METAL_BELL", "0", 1);
+                eng.set_can_record_multi(false);
+                eng.reset_stats();
+                const auto host_ref = eng.window_and_read(toks, /*defer_rank=*/0, /*keep_n=*/1);
+                require(eng.stats().deferred_experts > 0,
+                        "run() host moe_defer reference did not defer CPU misses");
+                if (t == 4) host_ref4 = host_ref;
+
+                // Recorded whole Metal Doorbell reference (can_record_multi_ = true)
+                unsetenv("STRATA_METAL_BELL");
+                setenv("STRATA_METAL_BELL_CHUNK", "2", 1);
+                eng.invalidate();
+                eng.set_can_record_multi(true);
+                (void) eng.window_and_read(toks, /*defer_rank=*/0, /*keep_n=*/1); // warmup: discover L.card = 1
+                (void) eng.took_record();
+                eng.reset_direct_bell_calls();
+                eng.reset_stats();
+                const auto whole_ref = eng.window_and_read(toks, /*defer_rank=*/0, /*keep_n=*/1);
+                require(eng.took_record() && eng.before_direct_bell_calls() == 0,
+                        "run() recorded whole Metal Doorbell did not record or unexpectedly called on_before_direct_bell");
+                require(vec_close(whole_ref, host_ref, 1e-4f),
+                        "run() recorded whole Metal Doorbell diverged from host moe_defer");
+
+                // Direct chunked Metal Doorbell (!whole: can_record_multi_ = false) for CHUNK = 2, 1, 0
+                eng.set_can_record_multi(false);
+                for (const char* chunk_str : {"2", "1", "0"}) {
+                    setenv("STRATA_METAL_BELL_CHUNK", chunk_str, 1);
+                    eng.reset_direct_bell_calls();
+                    eng.reset_stats();
+                    const auto direct_out = eng.window_and_read(toks, /*defer_rank=*/0, /*keep_n=*/1);
+                    require(eng.before_direct_bell_calls() == 1 && eng.last_direct_bell_tokens_per_seq() == t,
+                            "run() direct bell did not invoke on_before_direct_bell once with tokens_per_seq == t");
+                    require(eng.stats().deferred_experts > 0 && eng.stats().deferred_experts == 9 * t &&
+                                eng.stats().gpu_experts == 10 * t && eng.stats().cpu_experts == 10 * t,
+                            "run() direct bell expert / deferral accounting mismatch");
+                    require(vec_close(direct_out, host_ref, 1e-4f),
+                            "run() direct chunked Metal Doorbell diverged from host moe_defer reference");
+                    require(vec_close(direct_out, whole_ref, 1e-6f),
+                            "run() direct chunked Metal Doorbell diverged from recorded whole Metal Doorbell");
+                }
+            }
+
+            // 2) Rollback & keep() Replay Exclusion (both F32 and FP16 snapshots)
+            setenv("STRATA_METAL_BELL_CHUNK", "2", 1);
+            eng.set_can_record_multi(false);
+            for (const auto dtype : {strata::poly::SnapDtype::kF32, strata::poly::SnapDtype::kFP16}) {
+                // Full snapshot places (3): keep(1), keep(2), keep(3), keep(4) exact restored state
+                eng.configure_window_snapshots(dtype, /*places=*/3);
+                for (int k = 1; k <= 4; ++k) {
+                    eng.reset_direct_bell_calls();
+                    eng.reset_keep_replay_calls();
+                    (void) eng.window_and_read(toks4, /*defer_rank=*/0, /*keep_n=*/k);
+                    require(eng.before_direct_bell_calls() == 1 && eng.last_direct_bell_tokens_per_seq() == 4,
+                            "run() direct bell rollback test did not invoke on_before_direct_bell once");
+                    require(eng.keep_replay_calls() == 0,
+                            "full-snapshot keep() unexpectedly triggered replay");
+                    const auto want = (dtype == strata::poly::SnapDtype::kFP16 && k < 4)
+                                          ? eng.tok_embed_fp16_ref(toks4[size_t(k - 1)])
+                                          : eng.tok_embed_ref(toks4[size_t(k - 1)]);
+                    require(vec_exact(eng.read_seq_state_rec(0), want),
+                            "run() direct bell window() + keep(k) did not restore exact snapshot state");
+                }
+
+                // Spread snapshot places (2 -> from=2 < 3 replays 1 token; 1 -> from=1 < 3 replays 2 tokens):
+                // verify keep() internal replay runs cleanly and does NOT trigger on_before_direct_bell.
+                for (int places : {2, 1}) {
+                    eng.configure_window_snapshots(dtype, places);
+                    eng.reset_direct_bell_calls();
+                    eng.reset_keep_replay_calls();
+                    (void) eng.window_and_read(toks4, /*defer_rank=*/0, /*keep_n=*/3);
+                    require(eng.keep_replay_calls() == 1,
+                            "spread-snapshot keep(3) did not exercise internal replay (from < n)");
+                    require(eng.before_direct_bell_calls() == 1 && eng.last_direct_bell_tokens_per_seq() == 4,
+                            "keep() internal replay unexpectedly triggered on_before_direct_bell");
+                    require(vec_exact(eng.read_seq_state_rec(0), eng.tok_embed_ref(toks4[2])),
+                            "spread-snapshot keep(3) replay did not reconstruct exact token-2 state");
+                }
+            }
+            eng.configure_window_snapshots(strata::poly::SnapDtype::kF32, /*places=*/3);
+
+            // 3) Guards
+            // 3a) --defer-rank -1 (default): direct bell stays off and zero experts deferred
+            eng.set_can_record_multi(false);
+            eng.reset_direct_bell_calls();
+            eng.reset_stats();
+            const auto nodef_ref4 = eng.window_and_read(toks4, /*defer_rank=*/-1, /*keep_n=*/1);
+            require(eng.before_direct_bell_calls() == 0 && eng.stats().deferred_experts == 0,
+                    "run() with --defer-rank -1 unexpectedly entered direct bell or deferred experts");
+
+            // 3b) can_direct_bell() == false: falls back cleanly to non-deferred layer-by-layer doorbell
+            eng.set_can_direct_bell(false);
+            eng.reset_direct_bell_calls();
+            eng.reset_stats();
+            const auto no_direct_out = eng.window_and_read(toks4, /*defer_rank=*/0, /*keep_n=*/1);
+            require(eng.before_direct_bell_calls() == 0 && eng.stats().deferred_experts == 0,
+                    "can_direct_bell()==false unexpectedly invoked direct bell or deferred experts");
+            require(vec_close(no_direct_out, nodef_ref4, 1e-4f),
+                    "can_direct_bell()==false fallback diverged from non-deferred reference");
+            eng.set_can_direct_bell(true);
+
+            // 3c) L.fixed == false on one layer: falls back cleanly to non-deferred layer-by-layer doorbell
+            eng.set_fixed_layer_override(5);
+            eng.reset_direct_bell_calls();
+            eng.reset_stats();
+            const auto nonfixed_out = eng.window_and_read(toks4, /*defer_rank=*/0, /*keep_n=*/1);
+            require(eng.before_direct_bell_calls() == 0 && eng.stats().deferred_experts == 0,
+                    "L.fixed==false on one layer unexpectedly invoked direct bell or deferred experts");
+            require(vec_close(nonfixed_out, nodef_ref4, 1e-4f),
+                    "L.fixed==false fallback diverged from non-deferred reference");
+            eng.set_fixed_layer_override(-1);
+
+            // 3f) Multimodal images_ & QSA lookback guard: direct bell must be skipped whenever images overlap
+            //     [pos_ - lookback, pos_ + n) so turns()/block_turns() stream_synchronize() cannot deadlock Metal GPU.
+            eng.set_can_record_multi(false);
+            eng.set_defer_rank(0);
+            eng.set_test_image(/*at=*/4, /*n=*/4); // image spans [4, 8)
+            eng.set_image_lookback(0);
+            // Overlapping window [2, 6): rejected by engine-level has_images guard
+            eng.bind(0);
+            eng.set_pos_for_test(2);
+            eng.reset_direct_bell_calls();
+            eng.reset_stats();
+            eng.window(toks4.data(), 4);
+            eng.keep(1);
+            require(eng.before_direct_bell_calls() == 0 && eng.stats().deferred_experts == 0,
+                    "run() direct bell did not reject window overlapping images_");
+
+            // Pure-text decode right after image with QSA idx_block=4 lookback (lookback=3):
+            // [8, 12) and [10, 14) do not overlap [4, 8) directly, but pos - 3 < 8 -> rejected by can_direct_bell(n).
+            eng.set_image_lookback(3);
+            for (int64_t p : {int64_t(8), int64_t(10)}) {
+                eng.set_pos_for_test(p);
+                eng.reset_direct_bell_calls();
+                eng.reset_stats();
+                eng.window(toks4.data(), 4);
+                eng.keep(1);
+                require(eng.before_direct_bell_calls() == 0 && eng.stats().deferred_experts == 0,
+                        "run() direct bell did not honor QSA image lookback window");
+            }
+            // Past lookback (pos=11 -> 11 - 3 == 8 >= im.at + im.n): direct bell re-enables cleanly!
+            eng.set_pos_for_test(11);
+            eng.reset_direct_bell_calls();
+            eng.reset_stats();
+            eng.window(toks4.data(), 4);
+            eng.keep(1);
+            require(eng.before_direct_bell_calls() == 1 && eng.last_direct_bell_tokens_per_seq() == 4 &&
+                        eng.stats().deferred_experts > 0,
+                    "run() direct bell did not re-enable once pos moved past image lookback window");
+            eng.set_image_lookback(0);
+            eng.clear_test_images();
+
+            // 3d) n == 1 with opt_.graphs = false and eval(tok, 1, want_logits=true) + --defer-rank 0
+            eng.set_graphs(false);
+            setenv("STRATA_METAL_BELL", "0", 1);
+            const auto eval1_ref = eng.eval_and_read(tok1, /*want_logits=*/true, /*defer_rank=*/0);
+            unsetenv("STRATA_METAL_BELL");
+            setenv("STRATA_METAL_BELL_CHUNK", "2", 1);
+            eng.reset_direct_bell_calls();
+            eng.reset_stats();
+            const auto eval1_out = eng.eval_and_read(tok1, /*want_logits=*/true, /*defer_rank=*/0);
+            require(eng.before_direct_bell_calls() == 1 && eng.last_direct_bell_tokens_per_seq() == 1,
+                    "n==1 --no-graphs eval(want_logits=true) did not invoke on_before_direct_bell with tokens_per_seq==1");
+            require(eng.stats().deferred_experts > 0 && vec_close(eval1_out, eval1_ref, 1e-4f),
+                    "n==1 --no-graphs eval(want_logits=true) direct bell did not defer or diverged from reference");
+            eng.set_graphs(true);
+
+            // 3e) Prefill eval(toks4, 4, want_logits=false) with --defer-rank 0: must NOT trigger direct bell
+            eng.reset_direct_bell_calls();
+            (void) eng.eval_and_read(toks4, /*want_logits=*/false, /*defer_rank=*/0);
+            require(eng.before_direct_bell_calls() == 0,
+                    "prefill eval(toks4, 4, want_logits=false) unexpectedly triggered direct bell");
+
+            // 4) Exception / Unwind Safety: throw in chunk 0 (layers 1 & 2) and chunk 1 (layer 3)
+            setenv("STRATA_METAL_BELL_CHUNK", "2", 1);
+            eng.set_can_record_multi(false);
+            for (int fail_layer : {1, 2, 3}) {
+                eng.set_throw_at_layer(fail_layer);
+                eng.reset_direct_bell_calls();
+                bool caught = false;
+                try {
+                    (void) eng.window_and_read(toks4, /*defer_rank=*/0, /*keep_n=*/1);
+                } catch (const std::runtime_error&) {
+                    caught = true;
+                }
+                eng.set_throw_at_layer(-1);
+                require(caught && eng.bell_state_clean(),
+                        "run() direct bell exception did not unwind cleanly via BellOff / bell_unwind()");
+
+                // Immediate subsequent window(toks4, 4) must succeed with exact parity and zero deadlock.
+                eng.reset_direct_bell_calls();
+                eng.reset_stats();
+                const auto after_unwind = eng.window_and_read(toks4, /*defer_rank=*/0, /*keep_n=*/1);
+                require(eng.before_direct_bell_calls() == 1 && eng.last_direct_bell_tokens_per_seq() == 4 &&
+                            eng.bell_state_clean() && eng.stats().deferred_experts > 0 &&
+                            vec_close(after_unwind, host_ref4, 1e-4f),
+                        "run() direct bell did not recover cleanly after exception unwind");
+            }
+
+            // 5) Real Paged UVA BasinKvPool + Engine::run() Direct Bell Integration
+            {
+                setenv("STRATA_METAL_BELL_CHUNK", "2", 1);
+                BasinRunDirectBellEngine bkv;
+                require(bkv.basinkv_paged_uva() && bkv.basinkv_resident_tokens() == 64,
+                        "BasinRunDirectBellEngine did not initialize paged UVA BasinKvPool with res=64");
+                bkv.set_defer_rank(0);
+
+                // 5a) Short context (pos + n <= res) real attend() parity + block-boundary crossing:
+                //     First run !metal_bell_in_pass() reference (defer_rank=-1 -> append_prefill_chunk_seq_f32 + attend),
+                //     then run direct-bell segmented path (defer_rank=0 -> append_decode_token_seq_f32 + segmented attend)
+                //     and verify attention outputs match within 1e-4f across both attention layers.
+                bkv.set_defer_rank(-1);
+                bkv.prefill_tokens(14);
+                bkv.window(toks4.data(), 4);
+                const auto att_ref0 = bkv.read_att_out(0, 4);
+                const auto att_ref1 = bkv.read_att_out(1, 4);
+                require(std::any_of(att_ref0.begin(), att_ref0.end(), [](float v) { return v != 0.f; }) &&
+                            std::any_of(att_ref1.begin(), att_ref1.end(), [](float v) { return v != 0.f; }),
+                        "BasinKV short-context attend() reference produced all zeros");
+                bkv.keep(1);
+                bkv.reset();
+                bkv.sync_stream();
+
+                bkv.set_defer_rank(0);
+                bkv.reset_direct_bell_calls();
+                bkv.reset_bell_segmented_calls();
+                bkv.prefill_tokens(14);
+                require(bkv.pos() == 14 && bkv.basinkv_seq_len(0) == 14 && bkv.basinkv_seq_len(1) == 14 &&
+                            bkv.before_direct_bell_calls() == 0,
+                        "BasinKV short-context prefill(14) tracking mismatch or unexpected direct bell");
+
+                bkv.reset_stats();
+                bkv.window(toks4.data(), 4);
+                bkv.check_basinkv_oom();
+                const auto att_bell0 = bkv.read_att_out(0, 4);
+                const auto att_bell1 = bkv.read_att_out(1, 4);
+                require(vec_close(att_bell0, att_ref0, 1e-4f) && vec_close(att_bell1, att_ref1, 1e-4f),
+                        "BasinKV short-context direct bell segmented attend() diverged from prefill-chunk attend()");
+                require(bkv.before_direct_bell_calls() == 1 && bkv.last_direct_bell_tokens_per_seq() == 4 &&
+                            bkv.bell_segmented_calls() == 2 && bkv.stats().deferred_experts > 0 &&
+                            bkv.basinkv_seq_len(0) == 18 && bkv.basinkv_seq_len(1) == 18,
+                        "BasinKV short-context window(4) crossing pos=16 failed direct bell / seq_len checks");
+
+                bkv.keep(2);
+                bkv.sync_stream();
+                bkv.check_basinkv_oom();
+                require(bkv.pos() == 16 && bkv.basinkv_seq_len(0) == 16 && bkv.basinkv_seq_len(1) == 16,
+                        "BasinKV short-context keep(2) did not truncate seq_len back to 16");
+
+                bkv.window(toks4.data(), 4);
+                bkv.check_basinkv_oom();
+                require(bkv.before_direct_bell_calls() == 2 && bkv.last_direct_bell_tokens_per_seq() == 4 &&
+                            bkv.bell_segmented_calls() == 4 &&
+                            bkv.basinkv_seq_len(0) == 20 && bkv.basinkv_seq_len(1) == 20,
+                        "BasinKV short-context second window(4) failed direct bell / seq_len checks");
+
+                bkv.keep(4);
+                bkv.sync_stream();
+                bkv.check_basinkv_oom();
+                require(bkv.pos() == 20 && bkv.basinkv_seq_len(0) == 20 && bkv.basinkv_seq_len(1) == 20,
+                        "BasinKV short-context keep(4) did not advance pos/seq_len to 20");
+
+                // 5b) Short-to-long transition (pos < res < pos + n) + exact boundary keep(2) -> pos == res (64):
+                //     prefill 62 -> window(toks4, 4) straddling pos=64 -> keep(2) to pos=64 -> next window(toks4, 4).
+                bkv.reset();
+                bkv.sync_stream();
+                bkv.reset_direct_bell_calls();
+                bkv.reset_bell_segmented_calls();
+                bkv.reset_stats();
+                bkv.prefill_tokens(62);
+                bkv.check_basinkv_oom();
+                require(bkv.pos() == 62 && bkv.basinkv_seq_len(0) == 62 && bkv.basinkv_seq_len(1) == 62,
+                        "BasinKV straddle prefill(62) seq_len mismatch");
+
+                bkv.window(toks4.data(), 4);
+                bkv.check_basinkv_oom();
+                require(bkv.before_direct_bell_calls() == 1 && bkv.last_direct_bell_tokens_per_seq() == 4 &&
+                            bkv.bell_segmented_calls() == 2 && bkv.stats().deferred_experts > 0 &&
+                            bkv.basinkv_seq_len(0) == 66 && bkv.basinkv_seq_len(1) == 66,
+                        "BasinKV short-to-long straddle window(4) across pos=64 failed");
+
+                bkv.keep(2);
+                bkv.sync_stream();
+                bkv.check_basinkv_oom();
+                require(bkv.pos() == 64 && bkv.basinkv_seq_len(0) == 64 && bkv.basinkv_seq_len(1) == 64,
+                        "BasinKV exact-boundary keep(2) did not truncate seq_len to res=64");
+
+                bkv.window(toks4.data(), 4);
+                bkv.check_basinkv_oom();
+                require(bkv.before_direct_bell_calls() == 2 && bkv.bell_segmented_calls() == 4 &&
+                            bkv.basinkv_seq_len(0) == 68 && bkv.basinkv_seq_len(1) == 68,
+                        "BasinKV post-boundary window(4) from pos=64 failed");
+                bkv.keep(4);
+                bkv.sync_stream();
+                bkv.check_basinkv_oom();
+                require(bkv.pos() == 68 && bkv.basinkv_seq_len(0) == 68 && bkv.basinkv_seq_len(1) == 68,
+                        "BasinKV post-boundary keep(4) seq_len mismatch");
+
+                // 5c) Long context (pos + n > res): prefill 78 -> window(toks4, 4) crossing pos=80 -> keep(3).
+                bkv.reset();
+                bkv.sync_stream();
+                bkv.reset_direct_bell_calls();
+                bkv.reset_bell_segmented_calls();
+                bkv.reset_stats();
+                bkv.prefill_tokens(78);
+                bkv.check_basinkv_oom();
+                require(bkv.pos() == 78 && bkv.basinkv_seq_len(0) == 78 && bkv.basinkv_seq_len(1) == 78 &&
+                            bkv.before_direct_bell_calls() == 0,
+                        "BasinKV long-context prefill(78) tracking mismatch or unexpected direct bell");
+
+                bkv.window(toks4.data(), 4);
+                bkv.check_basinkv_oom();
+                require(bkv.before_direct_bell_calls() == 1 && bkv.last_direct_bell_tokens_per_seq() == 4 &&
+                            bkv.bell_segmented_calls() == 2 && bkv.stats().deferred_experts > 0 &&
+                            bkv.basinkv_seq_len(0) == 82 && bkv.basinkv_seq_len(1) == 82,
+                        "BasinKV long-context window(4) crossing pos=80 failed direct bell / seq_len checks");
+
+                bkv.keep(3);
+                bkv.sync_stream();
+                bkv.check_basinkv_oom();
+                require(bkv.pos() == 81 && bkv.basinkv_seq_len(0) == 81 && bkv.basinkv_seq_len(1) == 81,
+                        "BasinKV long-context keep(3) did not truncate seq_len back to 81");
+
+                // 5d) Mid-pass BasinKV throw recovery: throw at kAttnLayer1 (chunk 3) AFTER chunk 1 already appended
+                //     4 tokens to bl=0; verify BellOff unwind leaves bell clean and next window() truncates stale bl=0.
+                bkv.reset();
+                bkv.sync_stream();
+                bkv.prefill_tokens(14);
+                bkv.set_throw_at_layer(BasinRunDirectBellEngine::kAttnLayer1);
+                bool bkv_caught = false;
+                try {
+                    bkv.window(toks4.data(), 4);
+                } catch (const std::runtime_error&) {
+                    bkv_caught = true;
+                }
+                bkv.set_throw_at_layer(-1);
+                require(bkv_caught && bkv.bell_state_clean() && bkv.pos() == 14 &&
+                            bkv.basinkv_seq_len(0) == 18 && bkv.basinkv_seq_len(1) == 14,
+                        "BasinKV mid-pass throw did not unwind cleanly or leave expected partial stale bl=0");
+                bkv.reset_direct_bell_calls();
+                bkv.window(toks4.data(), 4);
+                bkv.check_basinkv_oom();
+                require(bkv.before_direct_bell_calls() == 1 && bkv.bell_state_clean() &&
+                            bkv.basinkv_seq_len(0) == 18 && bkv.basinkv_seq_len(1) == 18,
+                        "BasinKV post-throw window() did not truncate stale bl=0 and recover cleanly");
+                bkv.keep(2);
+                bkv.sync_stream();
+                bkv.check_basinkv_oom();
+                require(bkv.pos() == 16 && bkv.basinkv_seq_len(0) == 16 && bkv.basinkv_seq_len(1) == 16,
+                        "BasinKV post-throw keep(2) seq_len mismatch");
+
+                // 5e) Tight paged pool headroom + CoW eviction in on_after_keep() when keep(win_) skips on_keep_truncate:
+                //     pool_blocks=8: capture CoW of 32 tokens (4 blocks held by snap), reset, prefill 30 tokens
+                //     (2 blocks used -> 2 free = exact headroom for 1 crossing), window(4) crossing pos=32 drains
+                //     free to 0 -> keep(4) triggers on_after_keep() ensure_decode_headroom(..., allow_sync=true)
+                //     which evicts CoW snapshot (free -> 4), allowing subsequent crossing at pos=48 with zero OOM.
+                BasinRunDirectBellEngine bkv_tight(/*pool_blocks=*/8);
+                bkv_tight.set_defer_rank(0);
+                bkv_tight.prefill_tokens(32);
+                const uint64_t cow_snap = bkv_tight.capture_cow(32);
+                require(cow_snap != 0 && bkv_tight.has_cow(cow_snap),
+                        "BasinKV tight-pool test failed to capture CoW prefix snapshot");
+                bkv_tight.reset();
+                bkv_tight.sync_stream();
+                bkv_tight.prefill_tokens(30); // 1 sealed block/layer (2 blocks) + 4 snap blocks = 6/8 used, 2 free
+                require(bkv_tight.free_blocks() == 2 && bkv_tight.has_cow(cow_snap),
+                        "BasinKV tight-pool test did not reach exact 2-block headroom before window");
+                bkv_tight.reset_direct_bell_calls();
+                bkv_tight.window(toks4.data(), 4); // crosses pos=32 -> drains free from 2 to 0 on GPU
+                require(bkv_tight.before_direct_bell_calls() == 1 && bkv_tight.has_cow(cow_snap),
+                        "BasinKV tight-pool window(4) should not evict CoW before crossing consumes last 2 blocks");
+                bkv_tight.keep(4); // full keep skips on_keep_truncate -> on_after_keep() refreshes headroom & evicts CoW!
+                bkv_tight.sync_stream();
+                bkv_tight.check_basinkv_oom();
+                require(!bkv_tight.has_cow(cow_snap) && bkv_tight.free_blocks() == 4 &&
+                            bkv_tight.pos() == 34 && bkv_tight.basinkv_seq_len(0) == 34 && bkv_tight.basinkv_seq_len(1) == 34,
+                        "BasinKV on_after_keep() did not evict CoW prefix to restore decode headroom");
+                bkv_tight.prefill_tokens(12); // pos=46
+                bkv_tight.window(toks4.data(), 4); // crosses pos=48 cleanly using reclaimed blocks
+                bkv_tight.keep(4);
+                bkv_tight.sync_stream();
+                bkv_tight.check_basinkv_oom();
+                require(bkv_tight.pos() == 50 && bkv_tight.basinkv_seq_len(0) == 50 && bkv_tight.basinkv_seq_len(1) == 50,
+                        "BasinKV subsequent boundary crossing after CoW eviction failed");
+            }
+
+            // 6) Looped next_layer() (Inkling2-like, 2 passes over core [2,6) -> 14 MoE visits, 16 total visits):
+            //    verify (i) direct bell executes all 14 MoE visits across loop passes and leaves loop_pass == 0,
+            //    and (ii) !direct_ok fallback (L.fixed=false inside core) finishes scan cleanly with loop_pass == 0.
+            {
+                LoopedDirectBellEngine looped;
+                setenv("STRATA_METAL_BELL", "0", 1);
+                const auto loop_host_ref = looped.window_and_read(toks4, /*defer_rank=*/0, /*keep_n=*/1);
+                require(looped.loop_pass() == 0, "looped host moe_defer did not leave loop_pass == 0");
+
+                unsetenv("STRATA_METAL_BELL");
+                setenv("STRATA_METAL_BELL_CHUNK", "3", 1);
+                const auto loop_nodef_ref = looped.window_and_read(toks4, /*defer_rank=*/-1, /*keep_n=*/1);
+                require(looped.loop_pass() == 0, "looped non-deferred baseline did not leave loop_pass == 0");
+
+                // (i) Direct chunked Metal Doorbell across 2 loop passes (14 MoE visits -> 13 deferred, 1 immediate)
+                looped.reset_direct_bell_calls();
+                looped.reset_layer_head_visits();
+                looped.reset_stats();
+                const auto loop_direct = looped.window_and_read(toks4, /*defer_rank=*/0, /*keep_n=*/1);
+                require(looped.before_direct_bell_calls() == 1 && looped.last_direct_bell_tokens_per_seq() == 4 &&
+                            looped.loop_pass() == 0 &&
+                            looped.layer_head_visits() == LoopedDirectBellEngine::kTotalLayerVisits,
+                        "looped direct bell did not run all 16 layer visits or left loop_pass != 0");
+                require(looped.stats().gpu_experts == 14 * 4 && looped.stats().cpu_experts == 14 * 4 &&
+                            looped.stats().deferred_experts == 13 * 4,
+                        "looped direct bell expert / deferral accounting mismatch");
+                require(vec_close(loop_direct, loop_host_ref, 1e-4f),
+                        "looped direct bell diverged from looped host moe_defer");
+
+                // (ii) !direct_ok with L.fixed=false on layer 3 (inside core): direct_ok scan must finish loop
+                //      without short-circuiting so fallback starts at pass 0 and visits all 16 layers cleanly!
+                looped.set_fixed_layer_override(3);
+                looped.reset_direct_bell_calls();
+                looped.reset_layer_head_visits();
+                looped.reset_stats();
+                const auto loop_fb = looped.window_and_read(toks4, /*defer_rank=*/0, /*keep_n=*/1);
+                looped.set_fixed_layer_override(-1);
+                require(looped.before_direct_bell_calls() == 0 && looped.loop_pass() == 0 &&
+                            looped.layer_head_visits() == LoopedDirectBellEngine::kTotalLayerVisits &&
+                            looped.stats().deferred_experts == 0,
+                        "looped !direct_ok scan short-circuited pass_ or failed fallback visit count");
+                require(vec_close(loop_fb, loop_nodef_ref, 1e-4f),
+                        "looped !direct_ok fallback diverged from non-deferred baseline");
             }
         }
         std::puts("Metal KV growth, rollback, graphs, sequences and memory reserve: OK");
