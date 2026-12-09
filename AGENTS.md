@@ -49,6 +49,20 @@ backend compatible.
 - Tests: the Terminal and Control tests are in `terminal/tests/terminal` (`python -m pytest terminal/tests/terminal`).
   Setup's own tests run without a GPU or downloads:
   `python terminal/tools/test_setup_<name>.py` (for example `terminal/tools/test_setup_amd.py`, `terminal/tools/test_setup_choices.py`).
+- **3-layer benchmark pyramid (currently calibrated and validated ONLY on 16 GB Apple M4 MacBooks / macOS Metal; not yet
+  validated on 24 GB+ Macs, other Apple Silicon generations, CUDA, HIP, SYCL, Linux, or Windows)**: see
+  [docs/M4_QUICK_BENCH.md](docs/M4_QUICK_BENCH.md). Use the smallest layer that answers the question and never run two
+  35B processes at once on a 16 GB Mac:
+  - **Layer 1 (`tools/bench_m4_ops.py`, ~15–30 s)**: Metal (`MTL_DEBUG_LAYER=1`) / NEON 0-ULP kernel parity and
+    `poly_mv_bench` microbenchmark after C++/Metal kernel edits.
+  - **Layer 2 (`tools/bench_m4_quick.py`)**: daytime deterministic HTTP benchmark + `--save`/`--compare` diff gate
+    (`--suites single,longctx` ~5 min measured on 16 GB M4 `GSQ-RCO-IQ3_XXS`; `--suites all --concurrent-turns 4`
+    ~16.6 min measured, adding 4-turn growing-context dual-concurrency CoW checks and 10 judge-free quality probes).
+    Presets (`m4-16gb-*`), Swap tracking, and `2.75 chars/token` sizing target 16 GB M4 + Qwen4; `--url` attach mode can
+    target other OpenAI-compatible servers manually.
+  - **Layer 3 (`tools/bench_m4_l2.py`)**: Linger end-to-end `--mode smoke` (`L2-03`, ~15–25 min) before major merges and
+    `--mode full --grade` (`L2-01..L2-03`, ~45–75 min) overnight.
+  - Offline unit tests (no GPU): `python3 -m unittest -v tools/test_bench_m4_ops.py tools/test_bench_m4_quick.py tools/test_bench_m4_l2.py`.
 - Keep the docs' style: plain words, short sentences, written for non-technical users first. Give measured numbers
   with what they were measured on. Make no claim without a measurement.
 

@@ -1,7 +1,9 @@
-# Apple Silicon 16 GB Benchmark Guide (3-Layer Pyramid)
+# Apple M4 (16 GB) Benchmark Guide (3-Layer Pyramid)
 
-This guide explains how to test engine changes on an Apple Silicon Mac (such as a 16 GB M4) without waiting hours for every edit.
+This guide explains how to test engine changes on a **16 GB Apple M4 MacBook (macOS Metal)** without waiting hours for every edit.
 All three tools use only the Python 3.9+ standard library. No extra Python packages are needed.
+
+> **Hardware scope & limits:** This 3-layer pyramid (including its `m4-16gb-*` presets, 16 GB single-process guard, macOS `sysctl vm.swapusage` Swap tracking, Layer 1 Metal/NEON binary list, and Qwen4 BPE `2.75 chars/token` corpus sizing) is **currently calibrated and validated only on a 16 GB Apple M4 MacBook running macOS Metal** (`Qwen4-35B-A3B` `UD-IQ2_XS` / `GSQ-RCO-IQ3_XXS`). It has **not** yet been validated on 24 GB+ Macs, other Apple Silicon generations, CUDA, HIP, SYCL, Linux, or Windows (though `--url` attach mode can point at other OpenAI-compatible servers with manual flag tuning).
 
 > **On this page:** [Overview](#overview-the-3-layer-pyramid) · [16 GB safety rules](#16-gb-safety-rules) ·
 > [Layer 1: Kernel ops gate](#layer-1-kernel-parity-and-microbench-1530-s) ·
@@ -15,11 +17,11 @@ All three tools use only the Python 3.9+ standard library. No extra Python packa
 
 Run the smallest layer that answers your question. Move up only after the lower layer passes.
 
-| Layer | Script | Typical time | What it checks | When to run |
+| Layer | Script | Measured time (16 GB M4) | What it checks | When to run |
 |---|---|---|---|---|
 | **Layer 1** | `tools/bench_m4_ops.py` | ~15–30 s | Metal kernel parity (`MTL_DEBUG_LAYER=1`), ARM64 NEON multi-row 0-ULP parity, opt-in Metal `IQ3_S`/`IQ2_XXS` `k1` parity, and `poly_mv_bench` throughput | After every C++ or Metal kernel edit |
-| **Layer 2** | `tools/bench_m4_quick.py` | ~5–7 min | Real HTTP SSE server: `single` decode, `longctx` (~12K needle), `concurrent` (**4 consecutive growing-context turns**, ~6K -> ~10K+, configurable up to 24K+), and `quality` (10 judge-free objective probes) | Daytime before/after check for engine, routing, KV, or preset changes |
-| **Layer 3** | `tools/bench_m4_l2.py` | ~15 min (`smoke`) or overnight (`full`) | End-to-end Linger multi-room concurrent tasks (`L2-03` smoke or `L2-01..L2-03` full) with unified LLM judge (`ungraded == 0` gate) | Final daytime sanity (`smoke`) and overnight soft quality + cross-room linkage (`full`) |
+| **Layer 2** | `tools/bench_m4_quick.py` | **~5 min** (`--suites single,longctx`) / **~16.6 min** (`--suites all --concurrent-turns 4`) | Real HTTP SSE server: `single` decode, `longctx` (~12K needle), `concurrent` (**4 consecutive growing-context turns**, ~6K -> ~10K+, configurable up to 24K+), and `quality` (10 judge-free objective probes) | Daytime fast check (`single,longctx`) or full daytime regression (`all`) for engine, routing, KV, or preset changes |
+| **Layer 3** | `tools/bench_m4_l2.py` | ~15–25 min (`smoke`) or ~45–75 min overnight (`full`) | End-to-end Linger multi-room concurrent tasks (`L2-03` smoke or `L2-01..L2-03` full) with unified LLM judge (`ungraded == 0` gate) | Final daytime sanity (`smoke`) and overnight soft quality + cross-room linkage (`full`) |
 
 Layer 2's `concurrent` suite runs **4 consecutive growing-context concurrent turns** (`--concurrent-turns 4`, growing each stream from ~6K to ~10K+ tokens by default, configurable up to 24K+ via CLI flags). That catches incremental prefill slowdown, `[CoW]` restore latency creep, pure `agg_decode_tps` regressions, and macOS Swap drift during a short daytime run, leaving overnight Layer 3 `L2-01..L2-03` for long-run soft quality and cross-room linkage.
 
