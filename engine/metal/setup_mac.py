@@ -635,6 +635,13 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
     if why:
         estimate["reason"] = why
     P.report(estimate, S.say)
+    plan = P.apply_auto_profile(
+        cfg, a, previous,
+        info=info, family=a.family, model=model, model_spec=d,
+        context=ctx, parallel=cfg.get("parallel", previous.get("parallel", 1)),
+        draft=draft_on, headers=headers, estimate=estimate,
+    )
+    P.report_plan(plan, S.say)
     if P.flag_value(cfg["args"], "--metal-memory") == "balanced":
         S.say("  balanced KV grows in 4096-token steps with 1024 tokens ahead, up to the chosen context")
     def inkling_effort_default(done: dict) -> None:

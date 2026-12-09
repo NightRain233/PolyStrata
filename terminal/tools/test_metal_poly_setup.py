@@ -213,5 +213,467 @@ class Estimates(unittest.TestCase):
             self.assertIn('unavailable', why)
 
 
+def qwen4_header(draft=True, has_ple=True, key_len=256):
+    meta = {
+        'general.architecture': 'qwen4exp',
+        'qwen4exp.block_count': 41 if draft else 40,
+        'qwen4exp.nextn_predict_layers': int(draft),
+        'qwen4exp.attention.head_count_kv': 2,
+        'qwen4exp.attention.key_length': key_len,
+        'qwen4exp.attention.value_length': key_len,
+        'qwen4exp.ssm.state_size': 128,
+        'qwen4exp.ssm.group_count': 16,
+        'qwen4exp.ssm.time_step_rank': 32,
+        'qwen4exp.ssm.inner_size': 4096,
+    }
+    names = [
+        f'blk.{i}.attn_k.weight' if i % 4 == 3 or i == 40 else f'blk.{i}.attn_qkv_gate.weight'
+        for i in range(41 if draft else 40)
+    ]
+    if draft:
+        names.append('blk.40.nextn.eh_proj.weight')
+    if has_ple:
+        names.append('per_layer_token_embd.weight')
+    return SimpleNamespace(metadata=meta, tensors=[SimpleNamespace(name=n) for n in names])
+
+
+class AppleChipClassification(unittest.TestCase):
+    def test_parse_apple_chip_all_generations_and_tiers(self):
+        from strata_control import mac_fit
+        cases = [
+            ('Apple M1', 1, 'base', 'apple7', 68),
+            ('Apple M1 Pro', 1, 'pro', 'apple7', 200),
+            ('Apple M1 Max', 1, 'max', 'apple7', 400),
+            ('Apple M1 Ultra', 1, 'ultra', 'apple7', 800),
+            ('Apple M2', 2, 'base', 'apple8', 100),
+            ('Apple M2 Pro', 2, 'pro', 'apple8', 200),
+            ('Apple M2 Max', 2, 'max', 'apple8', 400),
+            ('Apple M2 Ultra', 2, 'ultra', 'apple8', 800),
+            ('Apple M3', 3, 'base', 'apple9', 100),
+            ('Apple M3 Pro', 3, 'pro', 'apple9', 150),
+            ('Apple M3 Max', 3, 'max', 'apple9', 400),
+            ('Apple M4', 4, 'base', 'apple9', 120),
+            ('Apple M4 Pro', 4, 'pro', 'apple9', 273),
+            ('Apple M4 Max', 4, 'max', 'apple9', 546),
+            ('Apple M5', 5, 'base', 'apple10', 153),
+            ('Apple M5 Max', 5, 'max', 'apple10', 614),
+            ('Apple M5 Ultra', 5, 'ultra', 'apple10', 1024),
+            ('Apple M6 Max', 6, 'max', 'apple10', 400),
+            ('M1 Pro', 1, 'pro', 'apple7', 200),
+            ('Intel Core i9', 0, 'base', 'unknown', 120),
+            ('unknown chip', 0, 'base', 'unknown', 120),
+            ('', 0, 'base', 'unknown', 120),
+        ]
+        for chip, gen, tier, gpu_family, bw in cases:
+            with self.subTest(chip=chip):
+                parsed = mac_fit.parse_apple_chip(chip, ram_gb=32, perf_cores=8, gpu_cores=16)
+                self.assertEqual(parsed['gen'], gen)
+                self.assertEqual(parsed['tier'], tier)
+                self.assertEqual(parsed['gpu_family'], gpu_family)
+                self.assertEqual(parsed['est_bandwidth_gbs'], bw)
+                self.assertEqual(parsed['ram_gb'], 32.0)
+                self.assertEqual(parsed['perf_cores'], 8)
+                self.assertEqual(parsed['gpu_cores'], 16)
+
+    def test_probe_gpu_cores_and_mac_info_no_ioreg(self):
+        import subprocess
+        from strata_control import mac_fit
+        self.assertEqual(
+            mac_fit.probe_gpu_cores(lambda cmd, **kw: subprocess.CompletedProcess(
+                cmd, 0, '    "model" = "Apple M4"\n    "gpu-core-count" = 10\n', '')),
+            10,
+        )
+        self.assertEqual(
+            mac_fit.probe_gpu_cores(lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, '"model" = "Apple M4"', '')),
+            0,
+        )
+        self.assertEqual(
+            mac_fit.probe_gpu_cores(lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, '"gpu-core-count" = 40', '')),
+            0,
+        )
+        def fail_run(*a, **kw):
+            raise OSError('no ioreg')
+        self.assertEqual(mac_fit.probe_gpu_cores(fail_run), 0)
+        # mac_info must keep fake_run compatibility (never invokes ioreg) and include eff_cores.
+        with mock.patch.object(mac_fit.platform, 'machine', return_value='arm64'):
+            info = mac_fit.mac_info(H.fake_run({**H.M5, 'hw.perflevel1.physicalcpu': '6'}))
+        self.assertEqual(info['perf_cores'], 12)
+        self.assertEqual(info['eff_cores'], 6)
+
+
+class Qwen4Estimates(unittest.TestCase):
+    def test_qwen4exp_auto_q8_fp16_draft_and_ple(self):
+        h = qwen4_header(draft=True, has_ple=True)
+        auto = P.estimate([h], 16384, kv='auto', memory='balanced')
+        explicit = P.estimate([h], 16384, kv='q8_0', memory='balanced')
+        self.assertEqual(auto, explicit)
+        self.assertEqual(auto['architecture'], 'qwen4exp')
+        self.assertEqual(auto['kv_format'], 'q8_0')
+        self.assertTrue(auto['has_ple'])
+        self.assertTrue(auto['draft_enabled'])
+        self.assertEqual(auto['attention_layers'], 11)
+        row_q8 = 2 * 2 * (256 + 8 * 2)
+        self.assertEqual(auto['kv_initial_bytes'], 11 * row_q8 * 4096)
+        self.assertEqual(auto['kv_max_bytes'], 11 * row_q8 * 16384)
+        self.assertEqual(auto['recurrent_bytes'], 30 * (3 * (2 * 16 * 128 + 4096) + 32 * 128 * 128) * 4)
+
+        fp16 = P.estimate([qwen4_header(draft=False, has_ple=False)], 8192, kv='fp16', memory='legacy', parallel=2)
+        self.assertEqual(fp16['kv_format'], 'fp16')
+        self.assertFalse(fp16['has_ple'])
+        self.assertFalse(fp16['draft_enabled'])
+        self.assertEqual(fp16['attention_layers'], 10)
+        self.assertEqual(fp16['sequence_count'], 3)
+        self.assertEqual(fp16['kv_initial_bytes'], fp16['kv_max_bytes'])
+        self.assertEqual(fp16['kv_max_bytes'], 10 * (2 * 2 * 512) * 8192 * 3)
+
+        odd = qwen4_header(key_len=48)
+        self.assertEqual(P.estimate([odd], 8192, kv='auto')['kv_format'], 'fp16')
+
+        broken = qwen4_header()
+        del broken.metadata['qwen4exp.attention.key_length']
+        res = P.estimate([broken], 8192, kv='auto')
+        self.assertIsNone(res['kv_max_bytes'])
+        self.assertIn('Qwen4', res['reason'])
+
+
+class HardwareAutoConfigMatrix(unittest.TestCase):
+    def setUp(self):
+        H.no_feed(self)
+        self.qwen4 = M.S.QWEN4_FAMILIES['qwen4']['models']
+
+    def _plan(self, chip, ram_gb, family='qwen4', model='UD-IQ2_XS', *, context=8192, parallel=1,
+              draft=True, profile='lossless', model_spec=None, estimate=None, metal_memory='balanced'):
+        if model_spec is None:
+            model_spec = M.S.family_models(family)[model]
+        return P.recommend_poly_args(
+            {'chip': chip, 'ram_gb': ram_gb, 'perf_cores': 4},
+            family=family, model=model, model_spec=model_spec,
+            context=context, parallel=parallel, draft=draft, profile=profile,
+            estimate=estimate, metal_memory=metal_memory,
+        )
+
+    def test_16gb_m1_and_m4_qwen4_ud_iq2_xs_matrix(self):
+        for chip in ('Apple M1', 'Apple M4'):
+            with self.subTest(chip=chip):
+                # Single 16K lossless
+                p1 = self._plan(chip, 16, 'qwen4', 'UD-IQ2_XS', context=16384, parallel=1, profile='lossless')
+                self.assertEqual(p1['regime'], 'partial_cache')
+                a1 = p1['args']
+                self.assertIn('--ple-direct', a1)
+                self.assertEqual(P.flag_value(a1, '--conversation-cache-min-free-mib'), '1024')
+                self.assertEqual(P.flag_value(a1, '--kv'), 'q8_0')
+                self.assertEqual(P.flag_value(a1, '--window'), '2')
+                self.assertEqual(P.flag_value(a1, '--defer-rank'), '0')
+                self.assertEqual(P.flag_value(a1, '--shared-prefix-mib'), '512')
+                for forbidden in ('--ram-experts-mib', '--cold-q2-lut', '--basinkv', '--cache-bias', '--dense-requant'):
+                    self.assertNotIn(forbidden, a1)
+
+                # Single 16K fast
+                p1f = self._plan(chip, 16, 'qwen4', 'UD-IQ2_XS', context=16384, parallel=1, profile='fast')
+                a1f = p1f['args']
+                self.assertEqual(P.flag_value(a1f, '--dense-requant'), 'q4_k')
+                self.assertEqual(P.flag_value(a1f, '--cache-bias'), '0.5')
+                self.assertEqual(P.flag_value(a1f, '--prefill-cache-bias'), '0.5')
+                self.assertNotIn('--ram-experts-mib', a1f)
+                self.assertNotIn('--cold-q2-lut', a1f)
+
+                # Batch=2 32K lossless -> switches from --kv q8_0 to BasinKV
+                p2 = self._plan(chip, 16, 'qwen4', 'UD-IQ2_XS', context=32768, parallel=2, profile='lossless')
+                a2 = p2['args']
+                self.assertIn('--basinkv', a2)
+                self.assertEqual(P.flag_value(a2, '--basinkv-index'), 'sphere')
+                self.assertEqual(P.flag_value(a2, '--basinkv-kv-quant'), 'wht_int4')
+                self.assertEqual(P.flag_value(a2, '--basinkv-hot-quant'), 'q8_0')
+                self.assertEqual(P.flag_value(a2, '--basinkv-pool-mib'), '320')
+                self.assertEqual(P.flag_value(a2, '--batch-mtp'), 'auto')
+                self.assertEqual(P.flag_value(a2, '--snap-dtype'), 'fp16')
+                self.assertEqual(P.flag_value(a2, '--shared-prefix-mib'), '1024')
+                self.assertEqual(P.flag_value(a2, '--defer-rank'), '0')
+                self.assertIn('--ple-direct', a2)
+                self.assertEqual(P.flag_value(a2, '--conversation-cache-min-free-mib'), '1024')
+                self.assertNotIn('--window', a2)
+                self.assertNotIn('--kv', a2)
+
+                # Batch=4 64K fast
+                p4 = self._plan(chip, 16, 'qwen4', 'UD-IQ2_XS', context=65536, parallel=4, profile='fast')
+                a4 = p4['args']
+                self.assertEqual(P.flag_value(a4, '--basinkv-pool-mib'), '480')
+                self.assertEqual(p4['cfg_updates'].get('max_active_decode'), 'auto')
+                self.assertEqual(P.flag_value(a4, '--cache-bias'), '1.0')
+                self.assertEqual(P.flag_value(a4, '--cache-bias-from-rank'), '2')
+                self.assertEqual(P.flag_value(a4, '--consensus-bias'), '0.8')
+                self.assertEqual(P.flag_value(a4, '--prefill-cache-bias'), '0.5')
+                self.assertEqual(P.flag_value(a4, '--skip-weight'), '0.06')
+                self.assertIn('--tail-renorm', a4)
+                self.assertEqual(P.flag_value(a4, '--dense-requant'), 'q4_k')
+
+    def test_24gb_m3_and_m4_qwen4_tiers(self):
+        for chip, model in (('Apple M3', 'UD-IQ2_XS'), ('Apple M4', 'UD-Q2_K_XL')):
+            with self.subTest(chip=chip, model=model):
+                p2 = self._plan(chip, 24, 'qwen4', model, context=32768, parallel=2)
+                self.assertEqual(p2['regime'], 'partial_cache')
+                self.assertEqual(P.flag_value(p2['args'], '--conversation-cache-min-free-mib'), '1536')
+                self.assertIn('--ple-direct', p2['args'])
+                self.assertEqual(P.flag_value(p2['args'], '--basinkv-pool-mib'), '512')
+                p4 = self._plan(chip, 24, 'qwen4', model, context=32768, parallel=4)
+                self.assertEqual(P.flag_value(p4['args'], '--basinkv-pool-mib'), '768')
+                self.assertEqual(p4['cfg_updates'].get('max_active_decode'), 'auto')
+
+    def test_32gb_m1_pro_and_m4_all_cached_vs_tight_fit(self):
+        for chip in ('Apple M1 Pro', 'Apple M4'):
+            with self.subTest(chip=chip):
+                small = self._plan(chip, 32, 'qwen4', 'UD-IQ2_XS', context=8192, parallel=1)
+                self.assertEqual(small['regime'], 'all_cached')
+                self.assertIn('--ple-direct', small['args'])
+                for absent in ('--conversation-cache-min-free-mib', '--defer-rank', '--window', '--basinkv', '--kv'):
+                    self.assertNotIn(absent, small['args'])
+
+                big_single = self._plan(chip, 32, 'qwen4', 'UD-Q4_K_XL', context=8192, parallel=1)
+                self.assertIn(big_single['regime'], ('tight_fit', 'partial_cache'))
+                self.assertEqual(P.flag_value(big_single['args'], '--kv'), 'q8_0')
+                self.assertIn('--ple-direct', big_single['args'])
+
+                big_batch = self._plan(chip, 32, 'qwen4', 'UD-Q4_K_XL', context=32768, parallel=2)
+                self.assertIn(big_batch['regime'], ('tight_fit', 'partial_cache'))
+                self.assertIn('--basinkv', big_batch['args'])
+                self.assertEqual(P.flag_value(big_batch['args'], '--batch-mtp'), 'auto')
+                self.assertEqual(P.flag_value(big_batch['args'], '--snap-dtype'), 'fp16')
+
+    def test_36gb_and_48gb_m4_pro_max(self):
+        # 36 GB + UD-Q3_K_XL: all_cached; 48 GB + UD-Q4_K_XL: all_cached without --ple-direct or fast distortion
+        p36_q3 = self._plan('Apple M4 Pro', 36, 'qwen4', 'UD-Q3_K_XL', context=8192, parallel=1, profile='fast')
+        self.assertEqual(p36_q3['regime'], 'all_cached')
+        for absent in ('--defer-rank', '--basinkv', '--dense-requant', '--cache-bias', '--window'):
+            self.assertNotIn(absent, p36_q3['args'])
+
+        p48_q4 = self._plan('Apple M4 Max', 48, 'qwen4', 'UD-Q4_K_XL', context=8192, parallel=1, profile='fast')
+        self.assertEqual(p48_q4['regime'], 'all_cached')
+        for absent in ('--ple-direct', '--defer-rank', '--basinkv', '--dense-requant', '--cache-bias', '--window'):
+            self.assertNotIn(absent, p48_q4['args'])
+
+    def test_64gb_to_256gb_high_ram_macs_stay_clean_even_in_fast_mode(self):
+        cases = [
+            ('Apple M4 Max', 64, 'UD-Q4_K_XL', False),
+            ('Apple M4 Max', 64, 'UD-Q8_K_XL', True),   # 38.81 + 21.76 + 6.0 > 64 -> keeps PLE direct!
+            ('Apple M4 Max', 96, 'UD-Q8_K_XL', False),
+            ('Apple M5 Max', 128, 'UD-Q4_K_XL', False),
+            ('Apple M5 Max', 128, 'UD-Q8_K_XL', False),
+            ('Apple M5 Ultra', 256, 'UD-Q8_K_XL', False),
+        ]
+        for chip, ram, model, expect_ple in cases:
+            with self.subTest(chip=chip, ram=ram, model=model):
+                p_single = self._plan(chip, ram, 'qwen4', model, context=32768, parallel=1, profile='fast')
+                self.assertEqual(p_single['regime'], 'all_cached')
+                self.assertEqual('--ple-direct' in p_single['args'], expect_ple)
+                for absent in ('--basinkv', '--defer-rank', '--window', '--cache-bias', '--dense-requant',
+                               '--conversation-cache-min-free-mib'):
+                    self.assertNotIn(absent, p_single['args'])
+
+                p_batch = self._plan(chip, ram, 'qwen4', model, context=32768, parallel=4, profile='fast')
+                self.assertEqual(p_batch['regime'], 'all_cached')
+                self.assertEqual(P.flag_value(p_batch['args'], '--batch-mtp'), 'auto')
+                self.assertEqual(P.flag_value(p_batch['args'], '--shared-prefix-mib'), '4096')
+                self.assertNotIn('--snap-dtype', p_batch['args'])
+                self.assertNotIn('--basinkv', p_batch['args'])
+                self.assertNotIn('--cache-bias', p_batch['args'])
+                self.assertNotIn('--dense-requant', p_batch['args'])
+
+    def test_non_qwen_families_never_emit_unsupported_flags(self):
+        unsupported = (
+            '--kv', '--basinkv', '--ple-direct', '--dense-requant',
+            '--cache-bias', '--consensus-bias', '--batch-mtp', '--window',
+            '--ram-experts-mib', '--cold-q2-lut',
+        )
+        for family in ('lfm25', 'gemma4', 'deepseek', 'glm'):
+            model = next(iter(M.S.family_models(family)))
+            for ram in (16, 24, 32, 64):
+                for profile in ('lossless', 'fast'):
+                    for parallel in (1, 2):
+                        with self.subTest(family=family, ram=ram, profile=profile, parallel=parallel):
+                            plan = self._plan('Apple M4', ram, family, model, context=32768, parallel=parallel, profile=profile)
+                            for flag in unsupported:
+                                self.assertNotIn(flag, plan['args'])
+
+    def test_profile_off_and_validation(self):
+        cfg = {'args': ['--metal-optimize', '--metal-memory', 'balanced']}
+        a = args('--family', 'qwen4', '--poly-profile', 'off')
+        plan = P.apply_auto_profile(
+            cfg, a, {}, info={'chip': 'Apple M4', 'ram_gb': 16, 'perf_cores': 4},
+            family='qwen4', model='UD-IQ2_XS', model_spec=self.qwen4['UD-IQ2_XS'], context=32768, parallel=2,
+        )
+        self.assertEqual(plan['args'], [])
+        self.assertEqual(cfg['args'], ['--metal-optimize', '--metal-memory', 'balanced'])
+        self.assertEqual(cfg['poly_profile'], 'off')
+
+        # Persists across reruns when CLI omits --poly-profile
+        cfg2 = {'args': ['--metal-optimize', '--metal-memory', 'balanced']}
+        P.apply_auto_profile(
+            cfg2, args('--family', 'qwen4'), {'poly_profile': 'off'},
+            info={'chip': 'Apple M4', 'ram_gb': 16, 'perf_cores': 4},
+            family='qwen4', model='UD-IQ2_XS', model_spec=self.qwen4['UD-IQ2_XS'], context=32768, parallel=2,
+        )
+        self.assertEqual(cfg2['args'], ['--metal-optimize', '--metal-memory', 'balanced'])
+        self.assertEqual(cfg2['poly_profile'], 'off')
+
+        # Non-poly family rejects --poly-profile before setup side effects
+        with mock.patch.object(M.S, 'data_folder', side_effect=AssertionError('side effect')):
+            with self.assertRaises(SystemExit) as ex:
+                M.main(['--family', 'qwen', '--poly-profile', 'fast'])
+            self.assertEqual(ex.exception.code, 2)
+
+    def test_explicit_flag_precedence_and_saved_profile_override(self):
+        info = {'chip': 'Apple M4', 'ram_gb': 16, 'perf_cores': 4}
+        spec = self.qwen4['UD-IQ2_XS']
+
+        # Explicit --kv fp16 suppresses auto --basinkv* and --kv q8_0; explicit --window / min-free / --ple-mmap win.
+        cfg = {'args': ['--metal-optimize', '--metal-memory', 'balanced', '--kv', 'fp16',
+                        '--window', '4', '--conversation-cache-min-free-mib', '2048', '--ple-mmap']}
+        P.apply_auto_profile(
+            cfg, args('--family', 'qwen4'), {}, info=info, family='qwen4', model='UD-IQ2_XS',
+            model_spec=spec, context=32768, parallel=2,
+        )
+        self.assertEqual(P.flag_value(cfg['args'], '--kv'), 'fp16')
+        self.assertEqual(cfg['args'].count('--kv'), 1)
+        self.assertFalse(any(tok.startswith('--basinkv') for tok in cfg['args']))
+        self.assertEqual(P.flag_value(cfg['args'], '--window'), '4')
+        self.assertEqual(P.flag_value(cfg['args'], '--conversation-cache-min-free-mib'), '2048')
+        self.assertNotIn('--ple-direct', cfg['args'])
+        self.assertIn('--defer-rank', cfg['args'])
+
+        # Explicit --basinkv already present suppresses auto --kv q8_0
+        cfg_bkv = {'args': ['--metal-optimize', '--metal-memory', 'balanced', '--basinkv']}
+        P.apply_auto_profile(
+            cfg_bkv, args('--family', 'qwen4'), {}, info=info, family='qwen4', model='UD-IQ2_XS',
+            model_spec=spec, context=8192, parallel=1,
+        )
+        self.assertNotIn('--kv', cfg_bkv['args'])
+
+        # Saved poly_profile='fast' persists on rerun, unless overridden by --poly-profile lossless
+        cfg_fast = {'args': ['--metal-optimize', '--metal-memory', 'balanced']}
+        P.apply_auto_profile(
+            cfg_fast, args('--family', 'qwen4'), {'poly_profile': 'fast', 'max_active_decode': 0},
+            info=info, family='qwen4', model='UD-IQ2_XS', model_spec=spec, context=16384, parallel=4,
+        )
+        self.assertEqual(cfg_fast['poly_profile'], 'fast')
+        self.assertEqual(P.flag_value(cfg_fast['args'], '--dense-requant'), 'q4_k')
+        self.assertNotIn('max_active_decode', cfg_fast)  # old user value (0) not overwritten
+
+        cfg_lossless = {'args': ['--metal-optimize', '--metal-memory', 'balanced']}
+        P.apply_auto_profile(
+            cfg_lossless, args('--family', 'qwen4', '--poly-profile', 'lossless'), {'poly_profile': 'fast'},
+            info=info, family='qwen4', model='UD-IQ2_XS', model_spec=spec, context=16384, parallel=1,
+        )
+        self.assertEqual(cfg_lossless['poly_profile'], 'lossless')
+        self.assertNotIn('--dense-requant', cfg_lossless['args'])
+        self.assertNotIn('--cache-bias', cfg_lossless['args'])
+
+    def test_report_plan_and_global_invariants(self):
+        lines = []
+        p_part = self._plan('Apple M4', 16, 'qwen4', 'UD-IQ2_XS', context=16384, parallel=1, profile='lossless')
+        P.report_plan(p_part, lines.append)
+        text = '\n'.join(lines)
+        self.assertIn('Apple M4', text)
+        self.assertIn('partial_cache', text)
+        self.assertIn('--poly-profile fast', text)
+
+        lines_big = []
+        p_big = self._plan('Apple M5 Max', 128, 'qwen4', 'UD-Q4_K_XL', context=8192, parallel=1, profile='lossless')
+        P.report_plan(p_big, lines_big.append)
+        self.assertNotIn('--poly-profile fast', '\n'.join(lines_big))
+
+        # Global safety invariants across every RAM x family x profile x workload
+        for ram in (16, 24, 32, 36, 48, 64, 96, 128, 256):
+            for family in M.MAC_POLY_FAMILIES:
+                model = next(iter(M.S.family_models(family)))
+                for profile in P.POLY_PROFILES:
+                    for parallel in (1, 2, 4):
+                        for ctx in (8192, 32768, 65536):
+                            p = self._plan('Apple M4 Max', ram, family, model, context=ctx, parallel=parallel, profile=profile)
+                            a = p['args']
+                            self.assertNotIn('--ram-experts-mib', a)
+                            self.assertNotIn('--cold-q2-lut', a)
+                            self.assertFalse('--basinkv' in a and '--kv' in a, (ram, family, profile, parallel, ctx, a))
+                            flags_seen = [f for f, _ in P._iter_flag_groups(a)]
+                            self.assertEqual(len(flags_seen), len(set(flags_seen)), flags_seen)
+
+    def test_setup_poly_e2e_profile_wiring_and_rerun(self):
+        from contextlib import ExitStack
+        fam = M.S.QWEN4_FAMILIES['qwen4']
+        model = 'UD-IQ2_XS'
+        names = [M.S.model_file(fam, model, i) for i in range(1, M.S.model_shards(fam, model) + 1)]
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            root = Path(tmp)
+            for name in names:
+                (root / name).write_bytes(b'fixture')
+            def patch(obj, name, **kw):
+                return stack.enter_context(mock.patch.object(obj, name, **kw))
+            patch(M, 'ROOT', new=root)
+            patch(M.S, '_CONTROL_HOME', new=root)
+            patch(M.S, 'feed_models_setup')
+            patch(M, 'mac_configs', return_value=[])
+            patch(M, 'mac_info', return_value={'chip': 'Apple M4', 'ram_gb': 16.0, 'macos': '26.0',
+                                               'arm64': True, 'clt': '/tools', 'perf_cores': 4, 'eff_cores': 6})
+            patch(M.S, 'data_folder', return_value=(root, []))
+            patch(M.S, 'free_gb', return_value=200.0)
+            patch(M.S, 'pip_install')
+            patch(M.S, 'llama_override', return_value=root / 'llama')
+            patch(M, 'build_engine', return_value=root / 'strata-poly')
+            patch(M.S, 'download', side_effect=AssertionError('download'))
+            patch(M.S, 'done', return_value=True)
+            patch(M.S, 'verify_sha256')
+            patch(M.S, 'check_shards')
+            patch(M.S, 'run')
+            patch(M.S, 'find_in', return_value=None)
+            patch(M.shutil, 'copyfile')
+            patch(M.S, 'write_run_script', return_value=root / 'run.sh')
+            patch(M, 'start', side_effect=AssertionError('start'))
+            patch(P, 'read_headers', return_value=([qwen4_header(draft=True, has_ple=True)], None))
+            for fn in ('say', 'ok', 'step', 'warn'):
+                patch(M.S, fn)
+
+            base_argv = ['--family', 'qwen4', '--model', model, '--gguf-dir', str(root),
+                         '--yes', '--no-start', '--no-download-models', '--vision', 'no',
+                         '--context', '32768', '--parallel', '2']
+            cfg_file = root / f'strata-{fam["tag"]}{model.lower()}.json'
+
+            # 1) Default lossless on 16 GB M4 batch=2 32K
+            self.assertEqual(M.main(base_argv), 0)
+            cfg1 = json.loads(cfg_file.read_text(encoding='utf-8'))
+            self.assertEqual(cfg1['poly_profile'], 'lossless')
+            self.assertIn('--basinkv', cfg1['args'])
+            self.assertEqual(P.flag_value(cfg1['args'], '--basinkv-pool-mib'), '320')
+            self.assertEqual(P.flag_value(cfg1['args'], '--conversation-cache-min-free-mib'), '1024')
+            self.assertIn('--ple-direct', cfg1['args'])
+            self.assertNotIn('--dense-requant', cfg1['args'])
+            self.assertNotIn('--cache-bias', cfg1['args'])
+
+            # 2) Switch to --poly-profile fast
+            self.assertEqual(M.main(base_argv + ['--poly-profile', 'fast']), 0)
+            cfg2 = json.loads(cfg_file.read_text(encoding='utf-8'))
+            self.assertEqual(cfg2['poly_profile'], 'fast')
+            self.assertEqual(P.flag_value(cfg2['args'], '--dense-requant'), 'q4_k')
+            self.assertEqual(P.flag_value(cfg2['args'], '--cache-bias'), '1.0')
+            self.assertEqual(P.flag_value(cfg2['args'], '--consensus-bias'), '0.8')
+
+            # 3) Switch back to --poly-profile lossless -> fast flags must be dropped cleanly
+            self.assertEqual(M.main(base_argv + ['--poly-profile', 'lossless']), 0)
+            cfg3 = json.loads(cfg_file.read_text(encoding='utf-8'))
+            self.assertEqual(cfg3['poly_profile'], 'lossless')
+            self.assertNotIn('--dense-requant', cfg3['args'])
+            self.assertNotIn('--cache-bias', cfg3['args'])
+            self.assertIn('--basinkv', cfg3['args'])
+
+            # 4) --poly-profile off -> no auto flags; rerun without --poly-profile stays off
+            self.assertEqual(M.main(base_argv + ['--poly-profile', 'off']), 0)
+            cfg4 = json.loads(cfg_file.read_text(encoding='utf-8'))
+            self.assertEqual(cfg4['poly_profile'], 'off')
+            for auto_f in ('--basinkv', '--ple-direct', '--defer-rank', '--conversation-cache-min-free-mib'):
+                self.assertNotIn(auto_f, cfg4['args'])
+            self.assertEqual(M.main(base_argv), 0)
+            cfg5 = json.loads(cfg_file.read_text(encoding='utf-8'))
+            self.assertEqual(cfg5['poly_profile'], 'off')
+            self.assertNotIn('--basinkv', cfg5['args'])
+
+
 if __name__ == '__main__':
     unittest.main()
