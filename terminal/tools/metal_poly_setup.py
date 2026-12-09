@@ -268,6 +268,14 @@ def recommend_poly_args(info, *, family, model="", model_spec=None, context=8192
         args += ["--conversation-cache-min-free-mib", str(min_free)]
         reasons.append(f"{ram_gb:g} GB unified memory: proportional host RAM floor {min_free} MiB")
 
+    if family == "qwen4" and 0.0 < ram_gb <= 24.0:
+        args += ["--conversation-cache-mib", "1024"]
+        reasons.append("conversation KV cache (1024 MiB, bounded by host RAM floor) survives interleaved requests")
+        cfg_updates["effort_position"] = "end"
+        cfg_updates["reasoning_budget_tokens"] = 1024
+        reasons.append("effort_position=end preserves KV prefix across reasoning_effort changes; "
+                       "default thinking budget 1024 tokens guards against runaway unbudgeted thinking")
+
     if has_ple and ((0.0 < ram_gb <= 32.0) or (ram_gb > 0.0 and active_weights_gb + ple_gb + 6.0 > ram_gb)):
         args.append("--ple-direct")
         reasons.append("direct PLE reader avoids page-cache pressure on unified memory")
@@ -309,11 +317,11 @@ def recommend_poly_args(info, *, family, model="", model_spec=None, context=8192
         args += ["--defer-rank", "0"]
         reasons.append("async cold-expert deferral overlaps CPU experts with Metal GPU execution")
 
-    if ram_gb > 0.0 and (parallel >= 2 or context >= 16384):
+    if ram_gb > 0.0 and (parallel >= 2 or context >= 16384 or (family == "qwen4" and ram_gb <= 24.0)):
         if ram_gb <= 16.0:
             sp_mib = 1024 if parallel >= 2 else 512
         elif ram_gb <= 24.0:
-            sp_mib = 1024
+            sp_mib = 1024 if parallel >= 2 else 512
         elif ram_gb <= 48.0:
             sp_mib = 2048
         else:
@@ -330,12 +338,27 @@ def recommend_poly_args(info, *, family, model="", model_spec=None, context=8192
             args += ["--dense-requant", "q4_k"]
             reasons.append("fast profile: Q4_K dense requant frees VRAM for additional hot experts")
         if family in GDN_FAMILIES:
-            if parallel <= 1:
-                args += ["--cache-bias", "0.5", "--prefill-cache-bias", "0.5"]
+            if family == "qwen4" and 0.0 < ram_gb <= 24.0:
+                if parallel <= 1:
+                    args += ["--cache-bias", "1.0", "--cache-bias-from-rank", "2",
+                             "--skip-weight", "0.06", "--tail-renorm",
+                             "--prefill-cache-bias", "1.0", "--prefill-cache-bias-max", "2048",
+                             "--prefill-prefetch"]
+                    reasons.append("fast profile: rank-gated VRAM cache-bias, 2048-token prefill cache-bias "
+                                   "and prefetch for <=24 GB Qwen4")
+                else:
+                    args += ["--cache-bias", "1.0", "--cache-bias-from-rank", "2", "--consensus-bias", "0.8",
+                             "--prefill-cache-bias", "1.0", "--prefill-cache-bias-max", "2048",
+                             "--prefill-prefetch", "--skip-weight", "0.06", "--tail-renorm"]
+                    reasons.append("fast profile: rank-gated consensus routing, 2048-token prefill cache-bias "
+                                   "and tail pruning for <=24 GB Qwen4 batch")
+            elif parallel <= 1:
+                args += ["--cache-bias", "0.5", "--prefill-cache-bias", "0.5", "--prefill-cache-bias-max", "2048"]
                 reasons.append("fast profile: single-stream VRAM cache-bias (0.5) reduces cold CPU misses")
             else:
                 args += ["--cache-bias", "1.0", "--cache-bias-from-rank", "2", "--consensus-bias", "0.8",
-                         "--prefill-cache-bias", "0.5", "--skip-weight", "0.06", "--tail-renorm"]
+                         "--prefill-cache-bias", "0.5", "--prefill-cache-bias-max", "2048",
+                         "--skip-weight", "0.06", "--tail-renorm"]
                 reasons.append("fast profile: rank-gated consensus routing and tail pruning for partial-cache batch")
 
     return {**base_plan, "args": args, "cfg_updates": cfg_updates, "reasons": reasons}
@@ -424,8 +447,22 @@ def apply_auto_profile(cfg, a, old, *, info, family, model="", model_spec=None,
         _has_flag(existing, "--tail-renorm") or _has_flag(existing, "--no-tail-renorm")
         or _has_flag(user_preserved, "--tail-renorm") or _has_flag(user_preserved, "--no-tail-renorm")
     )
+    user_pb_raw = flag_value(existing, "--prefill-cache-bias", None)
+    if user_pb_raw is None:
+        user_pb_raw = flag_value(user_preserved, "--prefill-cache-bias", None)
+    try:
+        user_pb_off = user_pb_raw is not None and float(user_pb_raw) <= 0.0
+    except (TypeError, ValueError):
+        user_pb_off = False
+    user_sp_off = (
+        cfg.get("shared_prefix_mib") == 0
+        or old.get("shared_prefix_mib") == 0
+        or flag_value(existing, "--shared-prefix-mib", None) == "0"
+        or flag_value(user_preserved, "--shared-prefix-mib", None) == "0"
+    )
     applied_args = []
     auto_added_kv = False
+    auto_added_sp_mib = False
     for flag, val in _iter_flag_groups(plan["args"]):
         if _has_flag(existing, flag) or _has_flag(user_preserved, flag):
             continue
@@ -441,6 +478,10 @@ def apply_auto_profile(cfg, a, old, *, info, family, model="", model_spec=None,
             continue
         if has_user_tail_renorm and flag in ("--tail-renorm", "--no-tail-renorm"):
             continue
+        if user_pb_off and flag == "--prefill-cache-bias-max":
+            continue
+        if user_sp_off and flag == "--shared-prefix-mib":
+            continue
         existing.append(flag)
         applied_args.append(flag)
         if val is not None:
@@ -448,12 +489,28 @@ def apply_auto_profile(cfg, a, old, *, info, family, model="", model_spec=None,
             applied_args.append(val)
         if flag == "--kv":
             auto_added_kv = True
+        elif flag == "--shared-prefix-mib":
+            auto_added_sp_mib = True
+    ram_gb = float((info or {}).get("ram_gb") or 0.0)
+    has_sp_dir = (
+        _has_flag(existing, "--shared-prefix-dir") or _has_flag(user_preserved, "--shared-prefix-dir")
+        or bool(cfg.get("shared_prefix_dir")) or bool(old.get("shared_prefix_dir"))
+    )
+    if (auto_added_sp_mib and family == "qwen4" and 0.0 < ram_gb <= 24.0
+            and not has_sp_dir and isinstance(cfg.get("tokenizer"), str) and cfg["tokenizer"].strip()):
+        sp_dir = str(Path(cfg["tokenizer"]).parent / "shared-prefix")
+        existing += ["--shared-prefix-dir", sp_dir]
+        applied_args += ["--shared-prefix-dir", sp_dir]
     plan["applied_args"] = applied_args
     cfg["poly_profile"] = profile
     cfg["poly_auto_kv"] = auto_added_kv
     old_auto_mad = (old.get("poly_auto_max_active_decode") is True
                     and old.get("max_active_decode") == "auto")
+    old_auto_defaults = old.get("poly_auto_cfg_defaults")
+    if not isinstance(old_auto_defaults, dict):
+        old_auto_defaults = {}
     auto_set_mad = False
+    new_auto_defaults = {}
     for key, val in plan["cfg_updates"].items():
         if key == "poly_profile":
             continue
@@ -461,9 +518,14 @@ def apply_auto_profile(cfg, a, old, *, info, family, model="", model_spec=None,
             if key not in cfg and (key not in old or old_auto_mad):
                 cfg[key] = val
                 auto_set_mad = True
-        elif key not in cfg and key not in old:
-            cfg[key] = val
+        else:
+            was_auto = key in old_auto_defaults and old.get(key) == old_auto_defaults[key]
+            if key not in cfg and (key not in old or was_auto):
+                cfg[key] = val
+                new_auto_defaults[key] = val
     cfg["poly_auto_max_active_decode"] = auto_set_mad
+    if new_auto_defaults or old_auto_defaults:
+        cfg["poly_auto_cfg_defaults"] = new_auto_defaults
     return plan
 
 
@@ -475,6 +537,15 @@ def reconcile_carried_config(done: dict, plan: dict | None, previous: dict | Non
             and not done.get("poly_auto_max_active_decode")
             and done.get("max_active_decode") == "auto"):
         done.pop("max_active_decode", None)
+    prev_auto_defaults = prev.get("poly_auto_cfg_defaults")
+    cur_auto_defaults = done.get("poly_auto_cfg_defaults")
+    if isinstance(prev_auto_defaults, dict):
+        cur_map = cur_auto_defaults if isinstance(cur_auto_defaults, dict) else {}
+        for key, auto_val in prev_auto_defaults.items():
+            if key not in cur_map and done.get(key) == auto_val:
+                done.pop(key, None)
+    if done.get("poly_auto_cfg_defaults") == {}:
+        done.pop("poly_auto_cfg_defaults", None)
 
     args_list = done.get("args")
     if not isinstance(args_list, list) or not isinstance(plan, dict):
@@ -501,6 +572,17 @@ def reconcile_carried_config(done: dict, plan: dict | None, previous: dict | Non
         drop.add("--ple-direct")
     if "--tail-renorm" in applied_flags and "--no-tail-renorm" in final_flags:
         drop.add("--tail-renorm")
+    if "--shared-prefix-dir" in applied_flags:
+        sp_val = flag_value(args_list, "--shared-prefix-mib", None)
+        if done.get("shared_prefix_mib") == 0 or (sp_val is None and not done.get("shared_prefix_mib")) or sp_val == "0":
+            drop.add("--shared-prefix-dir")
+    if "--prefill-cache-bias-max" in applied_flags:
+        pb_val = flag_value(args_list, "--prefill-cache-bias", None)
+        try:
+            if pb_val is None or float(pb_val) <= 0.0:
+                drop.add("--prefill-cache-bias-max")
+        except (TypeError, ValueError):
+            drop.add("--prefill-cache-bias-max")
     if drop:
         done["args"] = user_args.flat([g for g in gs if _gflag(g) not in drop])
 
