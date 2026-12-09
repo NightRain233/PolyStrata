@@ -3961,6 +3961,10 @@ void Engine::follow_loop() {
             err = cudaMemcpyAsync(spare, s->slot, L.slot_bytes, cudaMemcpyDeviceToHost, cs(swap_st_));
         if (err == cudaSuccess && mirrored) {
             err = cudaMemcpyAsync(s->slot, mirrored, gu2 + L.d_bytes, cudaMemcpyHostToDevice, cs(swap_st_));
+            if (err == cudaSuccess) {
+                swap_htod_bytes_.fetch_add((int64_t) (gu2 + L.d_bytes), std::memory_order_relaxed);
+                swap_htod_count_.fetch_add(1, std::memory_order_relaxed);
+            }
         } else if (err == cudaSuccess && (err = cudaEventSynchronize((cudaEvent_t) swap_pin_ev_[b])) == cudaSuccess) {
             // h's last upload has left it
             const auto get = [&](uint8_t* dst, const uint8_t* src, size_t n) {
@@ -3974,6 +3978,10 @@ void Engine::follow_loop() {
                 get(h + gu2, L.exp_down + e * L.d_bytes, L.d_bytes);
             }
             err = cudaMemcpyAsync(s->slot, h, gu2 + L.d_bytes, cudaMemcpyHostToDevice, cs(swap_st_));
+            if (err == cudaSuccess) {
+                swap_htod_bytes_.fetch_add((int64_t) (gu2 + L.d_bytes), std::memory_order_relaxed);
+                swap_htod_count_.fetch_add(1, std::memory_order_relaxed);
+            }
         }
         if (err == cudaSuccess) {
             if (takes >= 0) {
@@ -6121,8 +6129,9 @@ bool Engine::read_file(uint8_t* dst, const uint8_t* src, size_t n, bool copy) co
 }
 
 const Stats& Engine::stats() const {
-    if (!next_) return stats_;
     all_stats_ = stats_;   // the tokens are counted once
+    all_stats_.htod_bytes += swap_htod_bytes_.load(std::memory_order_relaxed);
+    all_stats_.htod_count += swap_htod_count_.load(std::memory_order_relaxed);
     for (const Engine* e = next_.get(); e; e = e->next_.get()) {
         const Stats& s = e->stats_;
         all_stats_.gpu_experts += s.gpu_experts;
@@ -6135,8 +6144,11 @@ const Stats& Engine::stats() const {
         all_stats_.ahead_sent += s.ahead_sent;
         all_stats_.ahead_used += s.ahead_used;
         all_stats_.tmac_cpu_experts += s.tmac_cpu_experts;
+        all_stats_.htod_bytes += s.htod_bytes + e->swap_htod_bytes_.load(std::memory_order_relaxed);
+        all_stats_.htod_count += s.htod_count + e->swap_htod_count_.load(std::memory_order_relaxed);
         all_stats_.cpu_ms += s.cpu_ms;
         all_stats_.route_wait_ms += s.route_wait_ms;
+        all_stats_.stage_wait_ms += s.stage_wait_ms;
     }
     return all_stats_;
 }
@@ -6534,6 +6546,8 @@ void Engine::vram_ahead(int j, int n, size_t part) {
     g.here = 0;
     g.il = j;
     stats_.ahead_sent += g.n;
+    stats_.htod_bytes += (int64_t) g.n * (int64_t) (L.gu2() + L.d_bytes);
+    stats_.htod_count += g.n;
 }
 
 bool Engine::up_busy() const { return up_last_ && cudaEventQuery((cudaEvent_t) up_last_) == cudaErrorNotReady; }
@@ -8843,7 +8857,9 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
     const size_t step = L.gu_step, down_at = pad((size_t) m * step);
 #if defined(STRATA_GPU_METAL)
     if (uint8_t* const dst = static_cast<uint8_t*>(gpu::host_view(sb))) {
+        const Clock::time_point tw = Clock::now();
         ck(cudaStreamSynchronize(cs(stream)), "expert staging");
+        stats_.stage_wait_ms += ms_since(tw);
         const int il = (int) (&L - layers_.data());
         if (!host_dropped_.empty())
             for (int j = 0; j < m; ++j) clear_host_dropped(il, (size_t) experts[j]);
@@ -8881,6 +8897,8 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
         const auto piece = [&](const void* src, void* dst, size_t n) {
             if (!dma && (((uintptr_t) src | (uintptr_t) dst) % 16) == 0 && n % 16 == 0) q[k++] = {src, dst, n, 0};
             else ck(cudaMemcpyAsync(dst, src, n, cudaMemcpyHostToDevice, cs(stream)), "expert staging");
+            stats_.htod_bytes += (int64_t) n;
+            ++stats_.htod_count;
         };
         stage_rest_.clear();
         for (int j = 0; j < m; ++j) {
@@ -8913,7 +8931,9 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
         stage_turn_ ^= 1;
         uint8_t* h = h_stage_[stage_turn_];
         const cudaEvent_t left = (cudaEvent_t) ev_stage_[stage_turn_];
+        const Clock::time_point tw = Clock::now();
         ck(cudaEventSynchronize(left), "expert staging");
+        stats_.stage_wait_ms += ms_since(tw);
         // Under the RAM budget an expert outside kept_ comes from its pool_ slot, or else from the file, not the
         // mapping (read_file()).  Nothing takes a slot while a prompt batch is read.
         const int il = (int) (&L - layers_.data());
@@ -8940,6 +8960,8 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
         ck(cudaMemcpyAsync(sb + down_at + (size_t) j0 * L.d_bytes, h + c * step, c * L.d_bytes,
                            cudaMemcpyHostToDevice, cs(stream)),
            "expert staging");
+        stats_.htod_bytes += (int64_t) (c * (step + L.d_bytes));
+        stats_.htod_count += 2;
         ck(cudaEventRecord(left, cs(stream)), "expert staging");
     }
     ck(cudaMemsetAsync(sb + down_at + (size_t) m * L.d_bytes, 0, kTail, cs(stream)), "expert staging");
@@ -8961,7 +8983,9 @@ void Engine::stage_rest(const Layer& L, const int32_t* experts, const std::vecto
         const size_t c = std::min((size_t) per, which.size() - i0);
         stage_turn_ ^= 1;
         uint8_t* h = h_stage_[stage_turn_];
+        const Clock::time_point tw = Clock::now();
         ck(cudaEventSynchronize((cudaEvent_t) ev_stage_[stage_turn_]), "expert staging");
+        stats_.stage_wait_ms += ms_since(tw);
         (alone ? *stagers_ : *workers_).run((int) c, [&](int i) {
             const size_t e = (size_t) experts[which[i0 + (size_t) i]];
             uint8_t* d = h + (size_t) i * one;
@@ -8976,6 +9000,8 @@ void Engine::stage_rest(const Layer& L, const int32_t* experts, const std::vecto
                                cs(stream)),
                "expert staging");
         }
+        stats_.htod_bytes += (int64_t) (c * one);
+        stats_.htod_count += (int64_t) (2 * c);
         ck(cudaEventRecord((cudaEvent_t) ev_stage_[stage_turn_], cs(stream)), "expert staging");
     }
 }
