@@ -1999,6 +1999,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_AUTO_WINDOW",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 4467,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "bool",
+   "default_state": "on",
+   "code_default": "1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": "v0.2.20",
+   "last_commit": "",
+   "last_date": "",
+   "status": "rollback",
+   "owner": "poly/metal",
+   "note": "WHI-1413: disables partial-cache Metal unified-memory auto --window 2 override (engine/src/poly/engine.cpp:4467)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_AUX_CPUS",
    "backends": [
     "cuda-hip"

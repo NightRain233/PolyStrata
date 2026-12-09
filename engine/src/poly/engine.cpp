@@ -1905,6 +1905,54 @@ size_t Engine::metal_host_headroom() {
     return room;
 }
 
+bool Engine::metal_predict_partial_cache() const {
+    if (!opt_.gpu_experts || n_moe_ == 0) return false;
+    size_t total_moe_experts = 0;
+    size_t all_expert_bytes = 0;
+    for (const Layer& L : layers_) {
+        if (!L.moe) continue;
+        if (!kernels::native_mmvq_supported((int) L.gu_type) ||
+            !kernels::native_mmvq_supported((int) L.u_type) ||
+            !kernels::native_mmvq_supported((int) L.d_type)) {
+            return true;
+        }
+        const size_t unit = std::lcm(std::lcm(std::lcm(type_block_bytes(L.gu_type),
+                                                       type_block_bytes(L.u_type)),
+                                              type_block_bytes(L.d_type)),
+                                     size_t(8));
+        const size_t bytes = (L.gu2() + L.d_bytes + kTail + unit - 1) / unit * unit;
+        total_moe_experts += (size_t) n_expert_;
+        all_expert_bytes += bytes * (size_t) n_expert_;
+    }
+    if (total_moe_experts == 0) return false;
+    if (expert_cap_ >= 0) return (size_t) expert_cap_ < total_moe_experts;
+    size_t free_b = 0, total_b = 0;
+    ck(cudaMemGetInfo(&free_b, &total_b), "auto window budget");
+    const int res_mib = opt_.vram_reserve_mib >= 0 ? std::max(opt_.vram_reserve_mib, 256)
+                                                   : std::max(reserve_mib_, 256);
+    const size_t reserve = (size_t) res_mib << 20;
+    size_t avail_for_exp = free_b > reserve ? free_b - reserve : 0;
+    if (opt_.metal_balanced) {
+        const size_t small_cap = metal_small_ram_cap();
+        if (small_cap != SIZE_MAX) {
+            const size_t used = metal_current_allocated_bytes();
+            const size_t cap_room = small_cap > used ? small_cap - used : 0;
+            avail_for_exp = std::min(avail_for_exp, cap_room);
+        }
+    }
+    return all_expert_bytes > avail_for_exp;
+}
+
+bool Engine::metal_ram_experts_conflict() const {
+    if (!ram_experts_explicit_all_ || all_cached() || outside_bytes_ == 0) return false;
+    const uint64_t total_ram = metal_host_total_bytes();
+    const auto avail = metal_host_available();
+    const uint64_t need = strata::core::saturating_add_u64(uint64_t(outside_bytes_), host_min_free_bytes_);
+    const bool tight_total = total_ram > 0 && total_ram <= (uint64_t(32) << 30) && need > total_ram / 2;
+    const bool tight_avail = avail && need > *avail;
+    return tight_total || tight_avail;
+}
+
 void Engine::metal_sync_memory() {
     settle_swaps();
     for (void* s : {st_, up_, rs_, swap_st_})
@@ -4414,7 +4462,32 @@ void Engine::load(const Options& o) {
     // without such layers pays nothing for a longer one, and one whose layers leave the state after a few of a
     // window's tokens (snaps_spread()) no more than for four.  A repeat of the conversation can fill a window
     // of eight.  The layers are counted by now.
-    if (opt_.window == 0) opt_.window = recurrent_floats() == 0 || snaps_spread() ? 8 : 4;
+#if defined(STRATA_GPU_METAL)
+    bool auto_window = true;
+    if (const char* v = std::getenv("STRATA_AUTO_WINDOW"); v && *v) {
+        std::string s(v);
+        for (char& c : s) c = (char) std::tolower((unsigned char) c);
+        if (s == "0" || s == "off" || s == "false") auto_window = false;
+        else if (s == "1" || s == "on" || s == "true") auto_window = true;
+        else throw std::runtime_error(std::string("invalid STRATA_AUTO_WINDOW (expected 0/1/on/off): ") + v);
+    }
+#endif
+    if (opt_.window == 0) {
+        const bool has_recurrent = recurrent_floats() > 0;
+        opt_.window = (!has_recurrent || snaps_spread()) ? 8 : 4;
+#if defined(STRATA_GPU_METAL)
+        if (auto_window && has_recurrent && metal_predict_partial_cache()) {
+            const int next_w = metal_auto_window(opt_.window, has_recurrent, true, auto_window);
+            if (next_w != opt_.window) {
+                opt_.window = next_w;
+                std::fprintf(stderr,
+                             "strata-poly: partial-cache Metal unified memory: auto --window %d "
+                             "(override with --window N or STRATA_AUTO_WINDOW=0)\n",
+                             opt_.window);
+            }
+        }
+#endif
+    }
     opt_.window = std::min({opt_.window, opt_.prompt_batch, opt_.max_context});
     load_block_drafter();
     // A model that guesses its own block runs every layer for it, so on one card.  Off unless STRATA_BLOCK_GUESS=1:
@@ -4501,6 +4574,7 @@ void Engine::load(const Options& o) {
         for (int pct : {70, 75, 80, 85, 90, 93, 95, 96, 97, 98, 99})
             std::fprintf(stderr, "strata-poly: STRATA_COVER_DUMP: %d%% of the use outside VRAM in %zu MiB, of %zu MiB "
                                  "outside\n", pct, covering(pct) >> 20, outside_bytes_ >> 20);
+    ram_experts_explicit_all_ = (opt_.ram_experts_mib == -1);
     if (opt_.ram_experts_mib < -1) {
         constexpr size_t kRamHeadroom = size_t(4) << 30;
         size_t avail = ram_available();
@@ -5715,6 +5789,19 @@ void Engine::trim() {
 void Engine::set_host_min_free_bytes(uint64_t bytes) {
     host_min_free_bytes_ = bytes;
     if (next_) next_->set_host_min_free_bytes(bytes);
+}
+
+void Engine::warn_host_ram_config() const {
+#if defined(STRATA_GPU_METAL)
+    if (metal_ram_experts_conflict()) {
+        std::fprintf(stderr,
+                     "strata-poly: warning: --ram-experts-mib -1 maps %.1f GiB of cold experts outside VRAM alongside "
+                     "soft_floor=%llu MiB; on tight unified memory this can cause swap/host-buffer eviction thrash "
+                     "(omit --ram-experts-mib to use the bounded auto pool)\n",
+                     (double) outside_bytes_ / double(1 << 30),
+                     (unsigned long long) (host_min_free_bytes_ >> 20));
+    }
+#endif
 }
 
 void Engine::note_host_ram_ok() {

@@ -58,6 +58,28 @@ public:
     size_t headroom() { return metal_host_headroom(); }
     size_t host_reserve() const { return metal_host_reserve(); }
     size_t small_cap() const { return metal_small_ram_cap(); }
+    bool test_predict_partial_cache() const { return metal_predict_partial_cache(); }
+    bool test_ram_experts_conflict() const { return metal_ram_experts_conflict(); }
+    void configure_auto_window_fixture(int n_exp, size_t mat_bytes, int expert_cap = -1) {
+        opt_.gpu_experts = true;
+        n_moe_ = 1;
+        n_expert_ = n_exp;
+        expert_cap_ = expert_cap;
+        Layer& L = layers_[0];
+        L.moe = true;
+        L.gu_type = L.u_type = L.d_type = kTestQ8_0;
+        L.gu_bytes = L.u_bytes = L.d_bytes = mat_bytes;
+        L.gu_stride = L.u_stride = mat_bytes;
+    }
+    void configure_ram_conflict_fixture(bool explicit_all, int cached, int total, size_t outside_bytes,
+                                        uint64_t soft_floor_bytes) {
+        ram_experts_explicit_all_ = explicit_all;
+        n_moe_ = 1;
+        n_expert_ = total;
+        cached_ = cached;
+        outside_bytes_ = outside_bytes;
+        host_min_free_bytes_ = soft_floor_bytes;
+    }
     static std::optional<uint64_t> eval_small_ram_vm(std::optional<uint64_t> file_backed,
                                                      uint64_t total,
                                                      uint64_t wired,
@@ -3192,6 +3214,67 @@ int main() {
                         eng.dropped_at(4) == 0 && eng.dropped_at(5) == 0,
                     "kept_ emergency shrink_host_ram(SIZE_MAX) did not drop all 4 eligible experts");
             eng.clear_kept();
+        }
+        {
+            // WHI-1413: Metal partial-cache auto-window and --ram-experts-mib -1 tight-unified-RAM conflict guard.
+            using strata::poly::Engine;
+            require(Engine::metal_auto_window(8, true, true, true) == 2,
+                    "metal_auto_window should reduce recurrent partial-cache default 8 -> 2 (Qwen4/Qwen3.5)");
+            require(Engine::metal_auto_window(8, true, false, true) == 8,
+                    "metal_auto_window must keep 8 when all experts fit in VRAM");
+            require(Engine::metal_auto_window(4, true, true, true) == 2,
+                    "metal_auto_window should reduce recurrent partial-cache default 4 -> 2 (GLM5/Inkling2)");
+            require(Engine::metal_auto_window(4, true, false, true) == 4,
+                    "metal_auto_window must keep 4 when all experts fit in VRAM");
+            require(Engine::metal_auto_window(4, true, true, false) == 4,
+                    "metal_auto_window must keep 4 when STRATA_AUTO_WINDOW=0");
+            require(Engine::metal_auto_window(8, false, true, true) == 8,
+                    "metal_auto_window must keep 8 when model has no recurrent state");
+            require(Engine::metal_auto_window(1, true, true, true) == 1,
+                    "metal_auto_window must never raise window 1");
+
+            MemoryEngine eng(true);
+            constexpr uint64_t GiB = uint64_t(1) << 30;
+            // Small-RAM 16 GiB balanced cap (48% = ~7.68 GiB): 6 GiB used + 4 GiB experts -> partial cache.
+            eng.total_ram = 16 * GiB;
+            eng.mock_metal_used = size_t(6) * GiB;
+            eng.configure_auto_window_fixture(4, size_t(350) << 20);  // ~4.1 GiB total experts > ~1.68 GiB room
+            require(eng.test_predict_partial_cache(),
+                    "16 GiB balanced Metal with 4 GiB experts > 1.68 GiB cap room should predict partial cache");
+            // Same experts with plenty of cap room on 64 GiB (no small_cap): tiny experts -> all cached.
+            eng.total_ram = 64 * GiB;
+            eng.mock_metal_used.reset();
+            eng.configure_auto_window_fixture(4, size_t(1) << 20);
+            require(!eng.test_predict_partial_cache(),
+                    "64 GiB Metal with 12 MiB experts should predict all-cached");
+            // Explicit STRATA_GPU_EXPERTS cap below total experts -> partial cache; equal -> all cached.
+            eng.configure_auto_window_fixture(4, size_t(1) << 20, 2);
+            require(eng.test_predict_partial_cache(), "expert_cap_ < total should predict partial cache");
+            eng.configure_auto_window_fixture(4, size_t(1) << 20, 4);
+            require(!eng.test_predict_partial_cache(), "expert_cap_ == total should predict all-cached");
+
+            // Conflict guard: --ram-experts-mib -1 on tight unified RAM.
+            eng.total_ram = 16 * GiB;
+            eng.host = 5 * GiB;
+            // Explicit -1, partial cache, 8 GiB outside + 1.25 GiB soft floor > 8 GiB (total/2) -> conflict!
+            eng.configure_ram_conflict_fixture(true, 2, 10, size_t(8) * GiB, uint64_t(1280) << 20);
+            require(eng.test_ram_experts_conflict(),
+                    "explicit --ram-experts-mib -1 with 8 GiB cold on 16 GiB RAM should warn");
+            // Not explicit (-2 auto) -> no conflict warning.
+            eng.configure_ram_conflict_fixture(false, 2, 10, size_t(8) * GiB, uint64_t(1280) << 20);
+            require(!eng.test_ram_experts_conflict(), "auto ram_experts_mib must not trigger explicit -1 warning");
+            // All cached -> no conflict warning.
+            eng.configure_ram_conflict_fixture(true, 10, 10, size_t(8) * GiB, uint64_t(1280) << 20);
+            require(!eng.test_ram_experts_conflict(), "all-cached model must not trigger -1 warning");
+            // Plenty of RAM (64 GiB total, 40 GiB available) -> no conflict warning.
+            eng.total_ram = 64 * GiB;
+            eng.host = 40 * GiB;
+            eng.configure_ram_conflict_fixture(true, 2, 10, size_t(8) * GiB, uint64_t(3072) << 20);
+            require(!eng.test_ram_experts_conflict(), "64 GiB RAM with 40 GiB free must not trigger -1 warning");
+            // 64 GiB total but only 6 GiB available right now -> tight_avail triggers warning.
+            eng.host = 6 * GiB;
+            require(eng.test_ram_experts_conflict(),
+                    "64 GiB RAM with only 6 GiB available vs 8+3 GiB need should trigger tight_avail warning");
         }
         std::puts("Metal KV growth, rollback, graphs, sequences and memory reserve: OK");
     } catch (const std::exception& e) { std::fprintf(stderr, "%s\n", e.what()); return 1; }

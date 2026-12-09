@@ -563,8 +563,15 @@ public:
     /// Runtime host RAM floor enforcement: updates minimum free host RAM target (recursively across split cards)
     /// and proactively shrinks releasable host buffers (h_marks_, h_res_, unlocked kept_ / cold mmap pages, images).
     void set_host_min_free_bytes(uint64_t bytes);
+    void warn_host_ram_config() const;
     void note_host_ram_ok();
     size_t shrink_host_ram(size_t target_bytes = SIZE_MAX);
+#if defined(STRATA_GPU_METAL)
+    static uint64_t metal_system_ram_bytes();
+#endif
+    static int metal_auto_window(int default_window, bool has_recurrent, bool partial_cache, bool auto_enabled) {
+        return (auto_enabled && has_recurrent && partial_cache && default_window > 2) ? 2 : default_window;
+    }
 
     /// Options::batch + 1 sequences, each with its own position, recurrent state, attention rows and pictures.  One
     /// is bound at a time, and every call above but step() is the bound one's.  bind(s) leaves the bound one as it
@@ -1158,12 +1165,13 @@ protected:
     void settle_swaps();
     virtual void clear_arch_graphs() {}
 #if defined(STRATA_GPU_METAL)
-    static uint64_t metal_system_ram_bytes();
     static std::optional<uint64_t> metal_small_ram_avail_from_vm(
         std::optional<uint64_t> file_backed_avail,
         uint64_t total_ram,
         uint64_t wired_bytes,
         uint64_t reclaimable_bytes);
+    bool metal_predict_partial_cache() const;
+    bool metal_ram_experts_conflict() const;
     virtual std::optional<uint64_t> metal_host_available() const;
     virtual std::optional<uint64_t> metal_small_ram_host_avail() const;
     virtual uint64_t metal_host_total_bytes() const;
@@ -1707,6 +1715,7 @@ protected:
     /// (ram_keep(), at the load and after a long prompt); the others come from pool_
     std::vector<uint8_t> kept_;
     size_t outside_bytes_ = 0;   ///< the routed experts the card does not have, after load()
+    bool ram_experts_explicit_all_ = false;   ///< caller explicitly passed --ram-experts-mib -1
     bool bounded_pinned_ = false;   ///< --lock-experts combined with --ram-experts-mib >= 0
     std::vector<std::pair<void*, uint64_t>> pinned_host_ranges_;   ///< host buffers locked via lock_resident_ranges()
     void rekeep();

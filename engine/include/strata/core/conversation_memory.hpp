@@ -211,6 +211,17 @@ inline uint64_t host_ram_soft_floor(uint64_t min_free_bytes) {
     return saturating_add_u64(min_free_bytes, std::min<uint64_t>(uint64_t(512) << 20, min_free_bytes / 4));
 }
 
+/// Default --conversation-cache-min-free-mib: 2560 MiB on discrete-VRAM hosts and >= 32 GiB unified-memory hosts;
+/// on <= 24 GiB unified memory, scales proportionally (total_mib / 16, clamped to [512, 2560]) so proactive host RAM
+/// shrinkage does not starve tight unified-memory machines.
+inline int64_t default_conversation_min_free_mib(uint64_t total_ram_bytes, bool unified_memory) {
+    if (!unified_memory || total_ram_bytes == 0) return 2560;
+    const uint64_t total_mib = total_ram_bytes >> 20;
+    if (total_mib >= 32768) return 2560;
+    const int64_t scaled = static_cast<int64_t>(total_mib / 16);
+    return std::clamp<int64_t>(scaled, 512, 2560);
+}
+
 struct HostRamPressureDecision {
     bool polled = false;
     bool under_pressure = false;

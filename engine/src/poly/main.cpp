@@ -3217,7 +3217,7 @@ void usage() {
                  "  --conversation-cache-slots N        parked conversations at most (default 4)\n"
                  "  --conversation-cache-min-tokens N   a conversation shorter than this is not parked (default 1024)\n"
                  "  --conversation-cache-min-free-mib N park only while this much physical RAM stays free (default\n"
-                 "                         2560)\n"
+                 "                         2560; scales down proportionally on <= 24 GiB unified memory)\n"
                  "  --pinned-session FILE  --serve: a session file (SAVE) whose conversation stays for the whole run,\n"
                  "                         a system prompt read once: a prompt that starts with it goes on from\n"
                  "                         its end, whatever took the engine since; it is never pushed out\n"
@@ -3367,6 +3367,7 @@ int main(int argc, char** argv) {
 #endif
     Options o;
     CacheFlags cache;
+    bool min_free_mib_explicit = false;
     Sampling s;
     bool want_serve = false;
     long long max_new = 32;
@@ -3684,7 +3685,10 @@ int main(int argc, char** argv) {
         }
         else if (a == "--conversation-cache-slots") cache.o.park_slots = std::atoi(val());
         else if (a == "--conversation-cache-min-tokens") cache.o.park_min = std::atoll(val());
-        else if (a == "--conversation-cache-min-free-mib") cache.min_free_mib = std::atoll(val());
+        else if (a == "--conversation-cache-min-free-mib") {
+            cache.min_free_mib = std::atoll(val());
+            min_free_mib_explicit = true;
+        }
         else if (a == "--dump-layers") o.dump = true;
         else if (a == "--images") images = val();
         else if (a == "--image-pad") image_pad = std::atoi(val());
@@ -3834,6 +3838,21 @@ int main(int argc, char** argv) {
                 const int64_t id = engine.meta_u(key, -1);
                 if (id >= 0 && std::find(eos.begin(), eos.end(), (int32_t) id) == eos.end()) eos.push_back((int32_t) id);
             }
+#if defined(STRATA_GPU_METAL)
+        if (!min_free_mib_explicit) {
+            const uint64_t total_ram = Engine::metal_system_ram_bytes();
+            const int64_t scaled = strata::core::default_conversation_min_free_mib(total_ram, true);
+            if (scaled != cache.min_free_mib) {
+                cache.min_free_mib = scaled;
+                const uint64_t soft_mib = strata::core::host_ram_soft_floor(uint64_t(scaled) << 20) >> 20;
+                std::fprintf(stderr,
+                             "strata-poly: unified-memory default --conversation-cache-min-free-mib %lld "
+                             "(soft_floor=%llu MiB for %llu GiB RAM; override with --conversation-cache-min-free-mib N)\n",
+                             (long long) cache.min_free_mib, (unsigned long long) soft_mib,
+                             (unsigned long long) (total_ram >> 30));
+            }
+        }
+#endif
         // A fixed 8 GiB on a PC whose RAM the model's file already fills pushed that file out of the file cache.
         // Sized as Strata's engine sizes it (#3493); admit() still keeps min_free_mib free at every park.
         if (cache.park_auto && want_serve && cache.o.checkpoints > 0 && cache.o.park_slots > 0) {
@@ -3853,6 +3872,7 @@ int main(int argc, char** argv) {
         }
         Session ss(engine, eos, cache, lookup);
         engine.set_host_min_free_bytes(ss.ram_policy ? ss.ram_policy->soft_floor_bytes() : 0);
+        engine.warn_host_ram_config();
         ss.pinned = pinned;
         ss.pin_dir = pin_dir;
         int rc = 0;

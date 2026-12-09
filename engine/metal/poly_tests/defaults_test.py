@@ -445,4 +445,71 @@ with tempfile.TemporaryDirectory() as tmp:
     assert res_long.returncode == 0, (res_long.returncode, res_long.stderr)
     assert 'check-batch: --batch-mtp:' in res_long.stderr and 'hot=q8_0, pool=paged' in res_long.stderr, res_long.stderr
 
-print('Metal defaults: effective settings, explicit equivalence, opt-outs, qwen4exp dense-requant, cache-bias, tail-renorm, batch-mtp, consensus routing and Phase F combo')
+    # WHI-1413 Layer 1: partial-cache Metal auto --window 2, unified-memory proportional min_free_mib,
+    # and --ram-experts-mib -1 tight unified-memory conflict warning guard.
+    def run_win(*options, env=None, expect_rc=0):
+        res = subprocess.run(
+            [exe, '--model', str(q4_mtp_path), '--tokens', '1,2,3,4,5',
+             '--max-new', '4', '--max-context', '128', '--prompt-batch', '32',
+             '--threads', '2', *options],
+            capture_output=True, text=True, timeout=60, env=env,
+        )
+        assert res.returncode == expect_rc, (options, res.returncode, res.stderr)
+        return res.stdout, res.stderr
+
+    # 1) All-cached default: must NOT trigger auto --window 2
+    _, e_win_all = run_win()
+    assert 'auto --window 2' not in e_win_all, e_win_all
+
+    # 2) Forced partial-cache (STRATA_GPU_EXPERTS=2 out of 12): triggers auto --window 2
+    part2_env = dict(os.environ, STRATA_GPU_EXPERTS='2')
+    _, e_win_part = run_win(env=part2_env)
+    assert 'partial-cache Metal unified memory: auto --window 2' in e_win_part, e_win_part
+
+    # 3) STRATA_AUTO_WINDOW=0 / off / false disables auto --window 2; invalid value errors cleanly
+    for off_val in ('0', 'off', 'FALSE'):
+        _, e_win_off = run_win(env=dict(part2_env, STRATA_AUTO_WINDOW=off_val))
+        assert 'auto --window 2' not in e_win_off, (off_val, e_win_off)
+    _, e_win_bad = run_win(env=dict(part2_env, STRATA_AUTO_WINDOW='maybe'), expect_rc=1)
+    assert 'invalid STRATA_AUTO_WINDOW' in e_win_bad, e_win_bad
+
+    # 4) Explicit --window 4 overrides auto --window 2
+    _, e_win_exp = run_win('--window', '4', env=part2_env)
+    assert 'auto --window 2' not in e_win_exp, e_win_exp
+
+    # 5) Unified-memory proportional default --conversation-cache-min-free-mib in --serve INFO
+    mem_bytes = int(subprocess.check_output(['sysctl', '-n', 'hw.memsize'], text=True).strip())
+    total_mib = mem_bytes >> 20
+    expected_default_floor = 2560 if total_mib >= 32768 else max(512, min(2560, total_mib // 16))
+
+    def serve_info(*extra_args):
+        res = subprocess.run(
+            [exe, '--model', str(q4_mtp_path), '--max-context', '128', '--prompt-batch', '32',
+             '--threads', '2', '--serve', *extra_args],
+            input='INFO\nQUIT\n', capture_output=True, text=True, timeout=60,
+        )
+        assert res.returncode == 0, (extra_args, res.returncode, res.stdout, res.stderr)
+        return res.stdout, res.stderr
+
+    info_def_out, info_def_err = serve_info()
+    assert f'conversation_cache_min_free_mib={expected_default_floor}' in info_def_out, (
+        expected_default_floor, info_def_out, info_def_err)
+    if expected_default_floor != 2560:
+        assert f'unified-memory default --conversation-cache-min-free-mib {expected_default_floor}' in info_def_err, (
+            info_def_err)
+    info_2560_out, info_2560_err = serve_info('--conversation-cache-min-free-mib', '2560')
+    assert 'conversation_cache_min_free_mib=2560' in info_2560_out, info_2560_out
+    assert 'unified-memory default --conversation-cache-min-free-mib' not in info_2560_err, info_2560_err
+    info_0_out, info_0_err = serve_info('--conversation-cache-min-free-mib', '0')
+    assert 'conversation_cache_min_free_mib=0' in info_0_out, info_0_out
+    assert 'unified-memory default --conversation-cache-min-free-mib' not in info_0_err, info_0_err
+
+    # 6) --ram-experts-mib -1 conflict warning guard on tight unified memory (partial cache vs all-cached/auto)
+    _, e_ram_warn = run_win('--ram-experts-mib', '-1', '--conversation-cache-min-free-mib', '20000', env=part2_env)
+    assert 'warning: --ram-experts-mib -1 maps' in e_ram_warn, e_ram_warn
+    _, e_ram_auto = run_win('--conversation-cache-min-free-mib', '20000', env=part2_env)
+    assert 'warning: --ram-experts-mib -1 maps' not in e_ram_auto, e_ram_auto
+    _, e_ram_all = run_win('--ram-experts-mib', '-1', '--conversation-cache-min-free-mib', '20000')
+    assert 'warning: --ram-experts-mib -1 maps' not in e_ram_all, e_ram_all
+
+print('Metal defaults: effective settings, explicit equivalence, opt-outs, qwen4exp dense-requant, cache-bias, tail-renorm, batch-mtp, consensus routing, Phase F combo and WHI-1413 Layer 1 auto-config')

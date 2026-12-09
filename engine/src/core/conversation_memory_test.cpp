@@ -170,6 +170,27 @@ void host_ram_pressure_policy_cases() {
           "HostRamPressurePolicy soft_floor saturates near UINT64_MAX");
     check(sat.recover_bytes() == std::numeric_limits<uint64_t>::max(),
           "HostRamPressurePolicy recover_bytes saturates near UINT64_MAX");
+
+    // WHI-1413: default_conversation_min_free_mib proportional unified-memory scaling.
+    constexpr uint64_t GiB = MiB << 10;
+    for (uint64_t gb : {uint64_t(8), uint64_t(16), uint64_t(24), uint64_t(32), uint64_t(64)}) {
+        check(default_conversation_min_free_mib(gb * GiB, false) == 2560,
+              "discrete-VRAM host always defaults to 2560 MiB");
+    }
+    check(default_conversation_min_free_mib(0, true) == 2560, "zero RAM falls back to 2560 MiB");
+    check(default_conversation_min_free_mib(4 * GiB, true) == 512, "4 GiB unified RAM clamps to 512 MiB floor");
+    check(default_conversation_min_free_mib(8 * GiB, true) == 512, "8 GiB unified RAM scales to 512 MiB");
+    check(default_conversation_min_free_mib(16 * GiB, true) == 1024, "16 GiB unified RAM scales to 1024 MiB");
+    check(host_ram_soft_floor(uint64_t(default_conversation_min_free_mib(16 * GiB, true)) << 20) == 1280 * MiB,
+          "16 GiB unified RAM soft floor is 1280 MiB");
+    check(default_conversation_min_free_mib(18 * GiB, true) == 1152, "18 GiB unified RAM scales to 1152 MiB");
+    check(default_conversation_min_free_mib(24 * GiB, true) == 1536, "24 GiB unified RAM scales to 1536 MiB");
+    check(host_ram_soft_floor(uint64_t(default_conversation_min_free_mib(24 * GiB, true)) << 20) == 1920 * MiB,
+          "24 GiB unified RAM soft floor is 1920 MiB");
+    for (uint64_t gb : {uint64_t(32), uint64_t(64), uint64_t(128), uint64_t(256)}) {
+        check(default_conversation_min_free_mib(gb * GiB, true) == 2560,
+              ">= 32 GiB unified RAM keeps 2560 MiB default");
+    }
 }
 
 }  // namespace
