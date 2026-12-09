@@ -1908,6 +1908,35 @@ class SharedPrefix(unittest.TestCase):
             with self.assertRaises(ValueError, msg=bad):
                 self.svc.prepare(self.MSGS, None, {}, 16, req={"strata_prefix": bad})
 
+    def test_a_head_the_template_refuses_alone_is_ignored_not_refused(self):
+        """#8183 / #8370 / #8420: the app marks the leading system message as the prefix of a first agent turn; Qwen's template raises "No user query found in messages." for a head with no user turn, which
+        made every new chat a 400.  The request must go on, with no pin."""
+        with tempfile.TemporaryDirectory() as d:
+            tpl = Path(d) / "chat_template.jinja"
+            tpl.write_text("{% set ns = namespace(user=false) %}{% for m in messages %}{% if m.role == 'user' %}{% set ns.user = true %}{% endif %}{% endfor %}"
+                           "{% if not ns.user %}{{ raise_exception('No user query found in messages.') }}{% endif %}"
+                           "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}", encoding="utf-8")
+            svc = Service(MockEngine(self.tok, "ok", max_context=CTX), self.tok, ChatTemplate(tpl))
+            msgs = [{"role": "system", "content": "You are helpful."}, {"role": "user", "content": "Hello"}]
+            for spec, msgs_c, expect_ignored in (
+                ({"messages": 1}, msgs, True),
+                ({"message": 0, "chars": 3}, msgs, True),
+                ({"message": 0, "chars": 3}, [{"role": "user", "content": "Hello there, friend"}], False),
+            ):
+                req = {"strata_prefix": spec}
+                with contextlib.redirect_stdout(io.StringIO()) as said:
+                    ids, _, _ = svc.prepare(msgs_c, None, {}, 16, req=req)
+                self.assertTrue(ids, spec)
+                if expect_ignored:
+                    self.assertEqual(req["strata_prefix"], {}, spec)
+                    self.assertIn("ignored", said.getvalue())
+                    self.assertIn("No user query found", said.getvalue())
+                else:
+                    self.assertIn("tokens", req["strata_prefix"], spec)
+            # the whole conversation still refuses a template that finds no user turn: the 400 of #365 is unchanged
+            with self.assertRaises(ValueError):
+                svc.prepare([{"role": "system", "content": "Only a system."}], None, {}, 16)
+
     def test_chars_end_inside_a_message(self):
         # a document and its question in ONE message: the prefix is the first 160 characters of it
         text = "DOC " * 40 + "Which word repeats?"
@@ -3554,6 +3583,25 @@ class DraftHeadHint(unittest.TestCase):
         self.assertEqual(start_failure_hint(p, off), "")
         self.assertEqual(start_failure_hint(None, 0), "")
         self.assertEqual(start_failure_hint(str(Path(tempfile.mkdtemp()) / "missing.log"), 0), "")
+
+    def test_unknown_cli_option_is_surfaced_even_above_long_usage_wall(self):
+        """#560: an invalid CLI flag printed above a long --help wall still appears in start_failure_hint()."""
+        usage_wall = "\n".join(f"  --flag-{i}  description {i}" for i in range(120))
+        p, off = self.log("strata-poly: unknown option --spec\nusage: strata-poly ...\n" + usage_wall + "\n")
+        h = start_failure_hint(p, off)
+        self.assertIn("strata-poly: unknown option --spec", h)
+        self.assertIn("--help", h)
+
+        p2, off2 = self.log("strata-poly: --kv badfmt: unknown format (use fp16, q8_0, q4_0, nvfp4, int8, int8k or fp8)\n")
+        self.assertIn("--kv badfmt: unknown format", start_failure_hint(p2, off2))
+
+        p3, off3 = self.log("strata-poly: --draft-model needs a value\n")
+        self.assertIn("--draft-model needs a value", start_failure_hint(p3, off3))
+
+        # Earlier start's bad flag before offset must not leak into this start
+        p4, off4 = self.log("strata serve: cannot open the pack\n",
+                            before="strata-poly: unknown option --spec\n")
+        self.assertEqual(start_failure_hint(p4, off4), "")
 
 
 class DesktopVramNote(unittest.TestCase):

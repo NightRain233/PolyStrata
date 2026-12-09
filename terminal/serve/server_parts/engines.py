@@ -212,6 +212,24 @@ def commit_failure_hint(text: str) -> str:
     return ". memory: " + COMMIT_FAIL_HINT.format(left=warned["left_gib"], planned=warned["planned_gib"], floor=warned["floor_gib"])
 
 
+def cli_option_failure_hint(text: str) -> str:
+    """#560: surface an invalid or unknown CLI flag from this start's full log, even if an engine printed a long
+    --help usage block after the error line and pushed it out of start_log_tail()."""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        low = line.lower()
+        if ("unknown option" in low
+                or "unrecognized option" in low
+                or "unrecognized argument" in low
+                or (low.startswith(("strata-poly:", "strata:"))
+                    and ("needs a value" in low or "unknown format" in low))):
+            return (f'. option: {line}. Check the "args" list in your model config '
+                    "(run the engine with --help to list supported flags)")
+    return ""
+
+
 def start_failure_hint(log: str | None, offset: int) -> str:
     """#474: what to change when the engine stopped at the start because the MTP draft head did not fit the VRAM
     left: the engine's own `strata mtp:` lines after that failure (0.1.36+: what it needs, what is free, the smaller
@@ -225,7 +243,7 @@ def start_failure_hint(log: str | None, offset: int) -> str:
     except (OSError, ValueError):
         return ""
     if DRAFT_HEAD_FAIL not in text:
-        return commit_failure_hint(text)
+        return commit_failure_hint(text) or cli_option_failure_hint(text)
     said = [x.strip()[len("strata mtp: "):] for x in text.splitlines()
             if x.strip().startswith("strata mtp: ") and ("draft head over" in x or "hint:" in x)]
     return ". mtp: " + DRAFT_HEAD_FAIL + ". " + (" ".join(said) if said else "Hint: " + DRAFT_HEAD_HINT)
