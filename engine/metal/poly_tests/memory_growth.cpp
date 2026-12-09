@@ -74,6 +74,20 @@ public:
     void set_ram_experts_mib(int64_t m) { opt_.ram_experts_mib = m; }
     void set_pool_uncached(bool v) { opt_.pool_uncached = v; pool_uncached_ = v; }
     void set_stage_mib(int m) { opt_.stage_mib = m; }
+    std::pair<size_t, size_t> test_plan_pool_sizes(size_t want, const std::vector<size_t>& cls_bytes,
+                                                   const std::vector<size_t>& outside_cnt) {
+        pool_sizes_.clear();
+        std::vector<size_t> outside_bytes;
+        outside_bytes.reserve(cls_bytes.size());
+        for (size_t c = 0; c < cls_bytes.size(); ++c) {
+            pool_sizes_.push_back({cls_bytes[c], 0, 0, 0, 0, 0, 0});
+            outside_bytes.push_back(cls_bytes[c] * outside_cnt[c]);
+        }
+        size_t slots = 0, bytes = 0;
+        plan_pool_sizes(want, outside_bytes, outside_cnt, slots, bytes);
+        return {slots, bytes};
+    }
+    const std::vector<PoolSize>& test_pool_sizes() const { return pool_sizes_; }
     void set_batched_fixture(bool enable_mmq, bool in_step, bool windowed, bool block_pass, bool all_cached = false) {
         if (enable_mmq && !mmq_) mmq_ = std::make_unique<strata::poly::Mmq>();
         if (!enable_mmq) mmq_.reset();
@@ -2539,6 +2553,50 @@ int main() {
                 h16.total_ram = 32 * kGiB;
                 require(h16.auto_ram_mib(0) == 1024 && h16.auto_ram_mib(4 * kGiB) == 4096,
                         "> 24 GiB auto ram_experts_mib must remain unchanged");
+
+                // Mixed-quant multi-size-class pool_bytes_ must stay bounded near `want` (~128 MiB for
+                // ram_experts_mib=512) instead of multiplying 64 slots * 12 classes (~890 MiB), while
+                // keeping >= 1 slot per class so dynamic VRAM shrinks never leave a class with 0 pool slots.
+                {
+                    const size_t want_128 = 128 * kMiB;
+                    // 12 mixed-quant classes (~0.95..1.50 MiB, like Qwen4 GSQ-RCO-IQ3_XXS), including
+                    // classes with 0 outside experts, tiny outside counts, and large outside counts.
+                    const std::vector<size_t> cls12 = {
+                        970 * 1024,  1024 * 1024, 1080 * 1024, 1120 * 1024, 1160 * 1024, 1200 * 1024,
+                        1240 * 1024, 1280 * 1024, 1340 * 1024, 1400 * 1024, 1460 * 1024, 1520 * 1024,
+                    };
+                    const std::vector<size_t> out12 = {0, 0, 2, 10, 400, 500, 600, 700, 800, 900, 1000, 1100};
+                    auto [slots12, bytes12] = h16.test_plan_pool_sizes(want_128, cls12, out12);
+                    require(bytes12 > 0 && bytes12 <= want_128,
+                            "12-class mixed-quant pool_bytes_ must stay <= 128 MiB (no 64*12=890 MiB overshoot)");
+                    require(bytes12 >= 100 * kMiB && slots12 >= 60,
+                            "12-class mixed-quant pool should still utilize its ~128 MiB budget");
+                    for (size_t c = 0; c < cls12.size(); ++c) {
+                        const auto& z = h16.test_pool_sizes()[c];
+                        require(z.n >= 4 && z.prot_max <= z.n,
+                                "each mixed-quant class must keep >= 4 shrink-safe slots with valid prot_max");
+                    }
+                    // Classes fully in VRAM (outside == 0) must stay at the floor (no wasted extra budget).
+                    require(h16.test_pool_sizes()[0].n == 5 && h16.test_pool_sizes()[1].n == 5,
+                            "0-outside classes in 12-class model should receive only the shrink-safe floor");
+
+                    // Single-class model must preserve exact legacy 64-slot floor even for tiny want.
+                    auto [slots1_tiny, bytes1_tiny] = h16.test_plan_pool_sizes(16 * kMiB, {1160 * 1024}, {500});
+                    require(slots1_tiny == 64 && bytes1_tiny == 64 * 1160 * 1024,
+                            "single-class pool must keep exact legacy 64-slot floor");
+                    auto [slots1_128, bytes1_128] = h16.test_plan_pool_sizes(want_128, {1160 * 1024}, {500});
+                    require(slots1_128 == want_128 / (1160 * 1024) && bytes1_128 <= want_128,
+                            "single-class pool with 128 MiB want must match want / slot_bytes");
+
+                    // Extreme 32-class model with 128 MiB want must step floor down (>= 1 slot/class) to stay <= want.
+                    std::vector<size_t> cls32(32, 1500 * 1024);
+                    std::vector<size_t> out32(32, 200);
+                    auto [slots32, bytes32] = h16.test_plan_pool_sizes(want_128, cls32, out32);
+                    require(bytes32 <= want_128 && slots32 >= 32,
+                            "32-class mixed-quant pool must step down floor to stay <= 128 MiB");
+                    for (const auto& z : h16.test_pool_sizes())
+                        require(z.n >= 1 && z.prot_max <= z.n, "every class must retain >= 1 slot for shrink safety");
+                }
             }
 
             // Fix 4: 17..31 token prompt routing on Metal avoids the pure-CPU Engine::moe() cliff by entering
