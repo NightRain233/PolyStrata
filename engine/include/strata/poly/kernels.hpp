@@ -36,6 +36,14 @@ bool mm_rows_active(int64_t cols);
 bool gemm_bf16(const uint16_t* w, const float* x, const void* x_h, void* scratch_h, size_t scratch_bytes,
                float* y, int n_in, int n_out, int rows_per_x, int rows, void* stream);
 void to_half(const float* x, void* out_h, int64_t cols, int64_t ld, int64_t rows, void* stream);
+/// Zero-copy indexed-row GEMV over device weights `weights[row_ids[o]]` (`o` in `[0, n_out)`), leaving the full
+/// weight matrix untouched. When `row_ids` is null, equivalent to contiguous `[0, n_out)`.
+void mmvq_indexed(int ggml_type, const void* weights, const int32_t* row_ids, const void* x_q8_1, float* y,
+                  int n_in, int n_out, int rows, void* stream);
+void gemv_f32_indexed(const float* w, const int32_t* row_ids, const float* x, float* y, int n_in, int n_out,
+                      int rows, void* stream);
+void gemv_bf16_indexed(const uint16_t* w, const int32_t* row_ids, const float* x, float* y, int n_in, int n_out,
+                       int rows, void* stream);
 #else
 inline bool mm_rows_active(int64_t) { return false; }
 #endif
@@ -616,6 +624,11 @@ struct Likeliest {
 void likeliest(const float* logits, int n, Likeliest* out, void* stream);
 /// likeliest() for `rows` rows of n scores back to back, out[r] row r's.
 void likeliest_rows(const float* logits, int n, int rows, Likeliest* out, void* stream);
+#if defined(STRATA_GPU_METAL)
+/// likeliest() / likeliest_rows() with optional token-ID remapping (`vocab_dev ? vocab_dev[at] : at`).
+void likeliest_remap(const float* logits, int n, const int32_t* vocab_dev, Likeliest* out, void* stream);
+void likeliest_rows_remap(const float* logits, int n, int rows, const int32_t* vocab_dev, Likeliest* out, void* stream);
+#endif
 /// acc[r][i] *= sigmoid(g[r][i]) for `rows` groups of n values; group r's gates start r * g_stride floats into g.
 /// With one_gate a group has one gate for all its values.
 void mul_sigmoid(float* acc, const float* g, int n, int rows, int g_stride, bool one_gate, void* stream);

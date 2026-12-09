@@ -1055,6 +1055,110 @@ int main(){
                 }
             }
         }
+        // (e) Zero-copy indexed-row GEMV (mmvq_indexed) bit-exact parity vs gathered-row native_mmvq:
+        // Covers Q6_K, Q8_0, Q4_K, Q5_K, IQ4_XS (poly_mulr2), Q4_0 (poly_mulr2), and IQ2_S (poly_mulr)
+        // across rows in {1, 2, 3, 4, 7, 8, 9}, both optimize=true and optimize=false, and unsorted non-contiguous
+        // high-index row_ids spanning up to row 5999 (exercising _fast, _fast4, _fast_r2..r8, _mma256, and fallback).
+        {
+            const int ini = 512, total_rows = 6000, kPad = 64;
+            const float kGuard = -98765.25f;
+            auto ix = values(size_t(9) * ini, 0.7f);
+            Buffer dix(ix), iq(k::native_q8_1_bytes(ini, 9));
+            k::native_quantize_q8_1(dix.as(), iq.ptr, ini, 9, stream);
+            ck(g::stream_synchronize(stream));
+            auto iwf = values(size_t(total_rows) * ini, 0.35f);
+            std::vector<float> iimp(ini, 1.0f);
+
+            // Deterministic unsorted non-contiguous permutation spanning [0, total_rows), with high indices first.
+            std::vector<int32_t> perm;
+            perm.reserve(size_t(total_rows));
+            for (int i = 0; i < total_rows; ++i) {
+                const int id = int((uint64_t(i) * 4001ULL + 5999ULL) % uint64_t(total_rows));
+                perm.push_back(id);
+            }
+
+            for (int t : {14, 8, 12, 13, 23, 2, 22}) {  // Q6_K, Q8_0, Q4_K, Q5_K, IQ4_XS, Q4_0, IQ2_S
+                auto gt = ggml_type(t);
+                ggml_quantize_init(gt);
+                const size_t full_wb = k::native_mmvq_weight_bytes(t, ini, total_rows);
+                const size_t rb = full_wb / size_t(total_rows);
+                std::vector<uint8_t> packed(full_wb);
+                ggml_quantize_chunk(gt, iwf.data(), packed.data(), 0, total_rows, ini, iimp.data());
+                Buffer dw_full(full_wb);
+                dw_full.put(packed.data(), full_wb);
+
+                for (int no : {257, 2051}) {
+                    std::vector<int32_t> rids(perm.begin(), perm.begin() + no);
+                    // Ensure upper indices are well beyond `no` so any clamped hazard span / offset bug fails immediately.
+                    int32_t max_id = 0;
+                    for (int32_t id : rids) max_id = std::max(max_id, id);
+                    if (max_id < 5900) {
+                        std::printf("FAIL: indexed test permutation max_id=%d < 5900\n", max_id);
+                        ++bad;
+                    }
+                    Buffer d_rids(size_t(no) * sizeof(int32_t));
+                    d_rids.put(rids.data(), size_t(no) * sizeof(int32_t));
+
+                    std::vector<uint8_t> gathered(size_t(no) * rb);
+                    for (int o = 0; o < no; ++o)
+                        std::memcpy(gathered.data() + size_t(o) * rb, packed.data() + size_t(rids[size_t(o)]) * rb, rb);
+                    Buffer dw_gath(gathered.size());
+                    dw_gath.put(gathered.data(), gathered.size());
+
+                    for (bool opt : {false, true}) {
+                        g::metal::set_optimize(opt);
+                        for (int rows : {1, 2, 3, 4, 7, 8, 9}) {
+                            // Keep non-fast types fast under optimize=false by testing representative row counts
+                            if (!opt && (t == 23 || t == 2 || t == 22) && rows != 1 && rows != 4 && rows != 9) continue;
+                            const size_t out_n = size_t(rows) * size_t(no);
+                            std::vector<float> init(out_n + kPad, NAN);
+                            for (int p_i = 0; p_i < kPad; ++p_i) init[out_n + size_t(p_i)] = kGuard;
+                            Buffer dy_idx(init.size() * 4), dy_ref(out_n * 4);
+                            dy_idx.put(init.data(), init.size() * 4);
+                            dy_ref.put(init.data(), out_n * 4);
+
+                            p::mmvq_indexed(t, dw_full.ptr, d_rids.as<int32_t>(), iq.ptr, dy_idx.as(), ini, no, rows,
+                                            stream);
+                            k::native_mmvq(t, dw_gath.ptr, iq.ptr, dy_ref.as(), ini, no, rows, stream);
+                            ck(g::stream_synchronize(stream));
+
+                            auto got_full = dy_idx.read(init.size());
+                            auto ref_v = dy_ref.read(out_n);
+                            int oob = 0;
+                            for (int p_i = 0; p_i < kPad; ++p_i)
+                                if (got_full[out_n + size_t(p_i)] != kGuard) ++oob;
+                            if (oob) {
+                                std::printf("FAIL: mmvq_indexed %s opt=%d no=%d r=%d wrote %d OOB guard floats\n",
+                                            ggml_type_name(gt), int(opt), no, rows, oob);
+                                bad += oob;
+                            }
+                            if (std::memcmp(got_full.data(), ref_v.data(), out_n * sizeof(float)) != 0) {
+                                char lbl[96];
+                                std::snprintf(lbl, sizeof(lbl), "mmvq_indexed bit-exact %s opt=%d no=%d r=%d",
+                                              ggml_type_name(gt), int(opt), no, rows);
+                                bad += compare(std::vector<float>(got_full.begin(), got_full.begin() + ptrdiff_t(out_n)),
+                                               ref_v, lbl, 0.0f);
+                            }
+                        }
+                    }
+                    // Also verify row_ids == nullptr matches native_mmvq bit-for-bit on dw_full prefix
+                    if (no == 257 && t == 14) {
+                        g::metal::set_optimize(true);
+                        const size_t out_n = size_t(4) * size_t(no);
+                        Buffer dy_idx(out_n * 4), dy_ref(out_n * 4);
+                        p::mmvq_indexed(t, dw_full.ptr, nullptr, iq.ptr, dy_idx.as(), ini, no, 4, stream);
+                        k::native_mmvq(t, dw_full.ptr, iq.ptr, dy_ref.as(), ini, no, 4, stream);
+                        ck(g::stream_synchronize(stream));
+                        auto gv = dy_idx.read(out_n), rv = dy_ref.read(out_n);
+                        if (std::memcmp(gv.data(), rv.data(), out_n * sizeof(float)) != 0) {
+                            std::printf("FAIL: mmvq_indexed(row_ids=nullptr) != native_mmvq\n");
+                            ++bad;
+                        }
+                    }
+                }
+            }
+            g::metal::set_optimize(true);
+        }
     }
 
     p::metal_detail::allow_mm_rows(true);

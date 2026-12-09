@@ -624,6 +624,148 @@ int main() {
         }
     }
     fails += test_route_rank_gated_and_consensus(stream);
+    // Indexed-row GEMV (gemv_f32_indexed / gemv_bf16_indexed) and likeliest_remap / likeliest_rows_remap parity
+    {
+        const int total_rows = 1024, no = 257, kPad = 32;
+        const float kGuard = -54321.5f;
+        std::vector<int32_t> rids(static_cast<size_t>(no));
+        for (int o = 0; o < no; ++o)
+            rids[size_t(o)] = int((uint64_t(o) * 733ULL + 1023ULL) % uint64_t(total_rows));
+        Dev d_rids(size_t(no) * sizeof(int32_t));
+        d_rids.put(rids.data(), size_t(no) * sizeof(int32_t));
+
+        for (int ni : {256, 512}) {
+            std::vector<float> wf(size_t(total_rows) * ni);
+            for (size_t i = 0; i < wf.size(); ++i) wf[i] = std::cos(double(i) * 0.13 + ni) * 0.03f;
+            std::vector<uint16_t> wbf(wf.size());
+            std::vector<float> wf_bf(wf.size());
+            for (size_t i = 0; i < wf.size(); ++i) {
+                uint32_t u; std::memcpy(&u, &wf[i], 4);
+                wbf[i] = uint16_t(u >> 16);
+                u &= 0xffff0000u;
+                std::memcpy(&wf_bf[i], &u, 4);
+            }
+            std::vector<float> wf_gath(size_t(no) * ni);
+            std::vector<uint16_t> wbf_gath(size_t(no) * ni);
+            for (int o = 0; o < no; ++o) {
+                const int src = rids[size_t(o)];
+                std::memcpy(wf_gath.data() + size_t(o) * ni, wf.data() + size_t(src) * ni, size_t(ni) * 4);
+                std::memcpy(wbf_gath.data() + size_t(o) * ni, wbf.data() + size_t(src) * ni, size_t(ni) * 2);
+            }
+            Dev dwf(wf.size() * 4), dwbf(wbf.size() * 2);
+            Dev dwf_g(wf_gath.size() * 4), dwbf_g(wbf_gath.size() * 2);
+            dwf.put(wf.data(), wf.size() * 4);
+            dwbf.put(wbf.data(), wbf.size() * 2);
+            dwf_g.put(wf_gath.data(), wf_gath.size() * 4);
+            dwbf_g.put(wbf_gath.data(), wbf_gath.size() * 2);
+
+            for (bool opt : {false, true}) {
+                g::metal::set_optimize(opt);
+                for (int rows : {1, 2, 4, 8, 9}) {
+                    std::vector<float> x(size_t(rows) * ni);
+                    for (size_t i = 0; i < x.size(); ++i) x[i] = std::sin(double(i) * 0.27 + rows + ni);
+                    const size_t out_n = size_t(rows) * size_t(no);
+                    std::vector<float> init(out_n + kPad, NAN);
+                    for (int k = 0; k < kPad; ++k) init[out_n + size_t(k)] = kGuard;
+                    Dev dx(x.size() * 4), dy_idx(init.size() * 4), dy_ref(out_n * 4);
+                    dx.put(x.data(), x.size() * 4);
+                    for (int bf = 0; bf < 2; ++bf) {
+                        dy_idx.put(init.data(), init.size() * 4);
+                        dy_ref.put(init.data(), out_n * 4);
+                        if (bf) {
+                            p::gemv_bf16_indexed(static_cast<uint16_t*>(dwbf.ptr), d_rids.i32(), dx.f(), dy_idx.f(),
+                                                 ni, no, rows, stream);
+                            p::gemv_bf16(static_cast<uint16_t*>(dwbf_g.ptr), dx.f(), dy_ref.f(), ni, no, no, rows,
+                                         stream);
+                        } else {
+                            p::gemv_f32_indexed(dwf.f(), d_rids.i32(), dx.f(), dy_idx.f(), ni, no, rows, stream);
+                            p::gemv_f32(dwf_g.f(), dx.f(), dy_ref.f(), ni, no, no, rows, stream);
+                        }
+                        ck(g::stream_synchronize(stream));
+                        auto got = dy_idx.read(init.size());
+                        auto ref = dy_ref.read(out_n);
+                        for (int k = 0; k < kPad; ++k) fails += (got[out_n + size_t(k)] != kGuard);
+                        if (std::memcmp(got.data(), ref.data(), out_n * sizeof(float)) != 0) ++fails;
+                        const auto& wr = bf ? wf_bf : wf;
+                        for (int r = 0; r < rows; ++r) {
+                            for (int o = 0; o < no; ++o) {
+                                double sum = 0.0;
+                                const int src = rids[size_t(o)];
+                                for (int i = 0; i < ni; ++i)
+                                    sum += double(wr[size_t(src) * ni + i]) * x[size_t(r) * ni + i];
+                                fails += !near(got[size_t(r) * no + o], sum);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        g::metal::set_optimize(true);
+
+        // likeliest_remap & likeliest_rows_remap: high-ID remap, unsorted vocab tie-breaking preservation, null remap
+        const int n_log = 1029, n_rows = 5;
+        std::vector<int32_t> vocab(static_cast<size_t>(n_log));
+        for (int i = 0; i < n_log; ++i) vocab[size_t(i)] = 248000 - i * 17;  // strictly descending high IDs!
+        vocab[3] = 248044;
+        vocab[517] = 7;
+        Dev d_vocab(size_t(n_log) * sizeof(int32_t));
+        d_vocab.put(vocab.data(), size_t(n_log) * sizeof(int32_t));
+
+        std::vector<float> logits(size_t(n_rows) * n_log, -5.0f);
+        // Row 0: tie between draft index 3 (vocab[3]=248044) and draft index 517 (vocab[517]=7); must pick draft index 3!
+        logits[3] = 9.25f;
+        logits[517] = 9.25f;
+        // Row 1: distinct winner at last index n_log - 1
+        logits[size_t(1) * n_log + (n_log - 1)] = 11.5f;
+        // Row 2: distinct winner at index 0
+        logits[size_t(2) * n_log + 0] = 8.0f;
+        // Row 3: multi-way tie across SIMD groups (indices 41, 319, 999); must pick index 41!
+        logits[size_t(3) * n_log + 41] = 6.5f;
+        logits[size_t(3) * n_log + 319] = 6.5f;
+        logits[size_t(3) * n_log + 999] = 6.5f;
+        // Row 4: all negative, winner at index 700
+        logits[size_t(4) * n_log + 700] = -0.25f;
+
+        const int expected_idx[n_rows] = {3, n_log - 1, 0, 41, 700};
+        Dev d_logits(logits.size() * 4);
+        d_logits.put(logits.data(), logits.size() * 4);
+        Dev d_out1(sizeof(p::Likeliest)), d_outm(size_t(n_rows) * sizeof(p::Likeliest));
+        Dev d_out1_null(sizeof(p::Likeliest)), d_outm_null(size_t(n_rows) * sizeof(p::Likeliest));
+
+        p::likeliest_remap(d_logits.f(), n_log, d_vocab.i32(), static_cast<p::Likeliest*>(d_out1.ptr), stream);
+        p::likeliest_rows_remap(d_logits.f(), n_log, n_rows, d_vocab.i32(), static_cast<p::Likeliest*>(d_outm.ptr),
+                                stream);
+        p::likeliest_remap(d_logits.f(), n_log, nullptr, static_cast<p::Likeliest*>(d_out1_null.ptr), stream);
+        p::likeliest_rows_remap(d_logits.f(), n_log, n_rows, nullptr, static_cast<p::Likeliest*>(d_outm_null.ptr),
+                                stream);
+        ck(g::stream_synchronize(stream));
+
+        p::Likeliest out1{}, out1_null{};
+        std::vector<p::Likeliest> outm(static_cast<size_t>(n_rows)), outm_null(static_cast<size_t>(n_rows));
+        ck(g::memcpy_sync(&out1, d_out1.ptr, sizeof(p::Likeliest), g::kDeviceToHost));
+        ck(g::memcpy_sync(&out1_null, d_out1_null.ptr, sizeof(p::Likeliest), g::kDeviceToHost));
+        ck(g::memcpy_sync(outm.data(), d_outm.ptr, size_t(n_rows) * sizeof(p::Likeliest), g::kDeviceToHost));
+        ck(g::memcpy_sync(outm_null.data(), d_outm_null.ptr, size_t(n_rows) * sizeof(p::Likeliest), g::kDeviceToHost));
+
+        auto cpu_prob = [&](int r, int best) {
+            const float* row = logits.data() + size_t(r) * n_log;
+            const float mx = row[best];
+            double s = 0.0;
+            for (int i = 0; i < n_log; ++i)
+                if (row[i] > mx - 20.0f) s += std::exp(double(row[i] - mx));
+            return 1.0 / s;
+        };
+        fails += (out1.token != vocab[size_t(expected_idx[0])]);
+        fails += !near(out1.prob, cpu_prob(0, expected_idx[0]));
+        fails += (out1_null.token != expected_idx[0]);
+        fails += !near(out1_null.prob, cpu_prob(0, expected_idx[0]));
+        for (int r = 0; r < n_rows; ++r) {
+            fails += (outm[size_t(r)].token != vocab[size_t(expected_idx[r])]);
+            fails += !near(outm[size_t(r)].prob, cpu_prob(r, expected_idx[r]));
+            fails += (outm_null[size_t(r)].token != expected_idx[r]);
+            fails += !near(outm_null[size_t(r)].prob, cpu_prob(r, expected_idx[r]));
+        }
+    }
     g::metal::set_optimize(true);
     ck(g::stream_destroy(stream));
     std::printf("poly basic CPU-reference mismatches: %d\n",fails);
