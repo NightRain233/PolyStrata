@@ -1213,6 +1213,8 @@ protected:
     int64_t kv_ahead() const;   ///< and the rows it maps past the call's
     void held_is_budget();
     void settle_swaps();
+    void plan_pool_sizes(size_t want, const std::vector<size_t>& outside_bytes_cls,
+                         const std::vector<size_t>& outside_cnt_cls, size_t& slots_out, size_t& bytes_out);
     virtual void clear_arch_graphs() {}
 #if defined(STRATA_GPU_METAL)
     static std::optional<uint64_t> metal_small_ram_avail_from_vm(

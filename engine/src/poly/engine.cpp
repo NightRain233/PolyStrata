@@ -4890,19 +4890,7 @@ void Engine::load(const Options& o) {
             // Elsewhere a quarter, and kept_ the rest.
             size_t want = (size_t) opt_.ram_experts_mib << 20;
             if (!pool_uncached_) want /= 4;
-            size_t all = 0;
-            for (size_t b : outside_bytes_cls) all += b;
-            for (size_t c = 0; c < pool_sizes_.size(); ++c) {
-                PoolSize& z = pool_sizes_[c];
-                const double part = all ? (double) outside_bytes_cls[c] / (double) all : 0.0;
-                z.n = std::max<size_t>((size_t) ((double) want * part) / z.bytes, 64);
-                const size_t turn = std::min(z.n, (size_t) 2 * kCpuRows * kMaxUsed);
-                z.prot_max = z.n - std::max(turn, z.n / 4);
-                z.first = slots;
-                z.at = pool_bytes_;
-                slots += z.n;
-                pool_bytes_ += z.n * z.bytes;
-            }
+            plan_pool_sizes(want, outside_bytes_cls, outside_cnt_cls, slots, pool_bytes_);
             if (opt_.lock_experts) {
                 lut_budget_bytes = compute_unbounded_lock_cap(ram_available(), cached_file_bytes(), kIsWindows);
             }
@@ -6863,6 +6851,66 @@ void Engine::pool_reseed() {
     for (PoolSize& z : pool_sizes_)
         z.nprot = (size_t) std::count(pool_prot_.begin() + (ptrdiff_t) z.first,
                                       pool_prot_.begin() + (ptrdiff_t) (z.first + z.n), 1);
+}
+
+void Engine::plan_pool_sizes(size_t want, const std::vector<size_t>& outside_bytes_cls,
+                             const std::vector<size_t>& outside_cnt_cls, size_t& slots_out, size_t& bytes_out) {
+    slots_out = 0;
+    bytes_out = 0;
+    const size_t n_cls = pool_sizes_.size();
+    if (n_cls == 0) return;
+
+    // Reserve a shrink-safe slot floor per size class so pool_victim() always has slots even if
+    // metal_resize_cache() later evicts experts of a class that started 100% in VRAM. Single-class models
+    // keep the exact legacy 64-slot floor; mixed-quant multi-class models distribute the 64-slot floor
+    // across classes (>= 4 slots/class when budget permits, stepping down to >= 1 only if even 4/class
+    // exceeds `want`) and then distribute remaining `want` budget proportionally to outside_bytes_cls.
+    size_t per_cls_floor = n_cls == 1 ? size_t(64) : std::max<size_t>(4, size_t(64) / n_cls);
+    const auto calc_floor_bytes = [&](size_t fl) {
+        size_t tot = 0;
+        for (size_t c = 0; c < n_cls; ++c) {
+            const size_t b = pool_sizes_[c].bytes;
+            if (b == 0) continue;
+            if (fl > (SIZE_MAX - tot) / b) return SIZE_MAX;
+            tot += fl * b;
+        }
+        return tot;
+    };
+    size_t floor_bytes = calc_floor_bytes(per_cls_floor);
+    if (n_cls > 1 && want > 0) {
+        while (per_cls_floor > 1 && floor_bytes > want) {
+            --per_cls_floor;
+            floor_bytes = calc_floor_bytes(per_cls_floor);
+        }
+    }
+
+    const size_t rem = want > floor_bytes ? want - floor_bytes : 0;
+    size_t extra_weight_all = 0;
+    for (size_t c = 0; c < n_cls; ++c) {
+        if (pool_sizes_[c].bytes == 0) continue;
+        if (n_cls == 1 || (c < outside_cnt_cls.size() && outside_cnt_cls[c] > per_cls_floor))
+            extra_weight_all += c < outside_bytes_cls.size() ? outside_bytes_cls[c] : 0;
+    }
+
+    for (size_t c = 0; c < n_cls; ++c) {
+        PoolSize& z = pool_sizes_[c];
+        size_t n_slots = z.bytes > 0 ? per_cls_floor : 0;
+        const size_t out_cnt = c < outside_cnt_cls.size() ? outside_cnt_cls[c] : 0;
+        const size_t out_bytes = c < outside_bytes_cls.size() ? outside_bytes_cls[c] : 0;
+        if (z.bytes > 0 && rem > 0 && extra_weight_all > 0 && (n_cls == 1 || out_cnt > per_cls_floor)) {
+            const double part = (double) out_bytes / (double) extra_weight_all;
+            size_t extra = (size_t) (((double) rem * part) / (double) z.bytes);
+            if (n_cls > 1) extra = std::min(extra, out_cnt - per_cls_floor);
+            n_slots += extra;
+        }
+        z.n = n_slots;
+        const size_t turn = std::min(z.n, (size_t) 2 * kCpuRows * kMaxUsed);
+        z.prot_max = z.n - std::max(turn, z.n / 4);
+        z.first = slots_out;
+        z.at = bytes_out;
+        slots_out += z.n;
+        bytes_out += z.n * z.bytes;
+    }
 }
 
 uint8_t* Engine::pool_at(size_t v) const {
