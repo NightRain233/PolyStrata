@@ -114,7 +114,12 @@ public:
         for (const PinnedEntry& p : pinned_)
             best = std::max(best, marked(p.slot, common(p.slot.seq, ids), n));
         for (const PinnedEntry& p : auto_prefixes_) {
-            if (p.cow_id != 0 && !cow_has(p.cow_id) && p.disk_path.empty()) continue;
+            if (p.cow_id != 0 && !cow_has(p.cow_id)) {
+                if (p.disk_path.empty()) continue;
+                const int64_t l = len(p.slot);
+                if (l > 0 && l < n && common(p.slot.seq, ids) == l) best = std::max(best, l);
+                continue;
+            }
             best = std::max(best, marked(p.slot, common(p.slot.seq, ids), n));
         }
         return best;

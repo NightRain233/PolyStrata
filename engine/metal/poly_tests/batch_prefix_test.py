@@ -213,4 +213,169 @@ on_a, on_b = run_concurrent_batch(64, want_resume_b=260)
 assert on_a == base_a, f"Shared-prefix Request A tokens mismatch: {on_a} != {base_a}"
 assert on_b == base_b, f"Shared-prefix Request B tokens mismatch: {on_b} != {base_b}"
 
+
+def test_basinkv_between_step_preserves_seq0():
+    """Fix 1 (P0): reclaim_idle_for_step() inside between() must NEVER drop/reset mid-prefill seq 0.
+    Uses exact block-boundary arithmetic (pool=481 blks of 16 tok) with 2 active batch slots
+    (so step(seq0_busy=true) needs 2 blocks while Piece 1 leaves free=1, passing on_eval_done's
+    1-block check and deterministically triggering reclaim_idle_for_step() on the first step(true)).
+    """
+    env = os.environ.copy()
+    env["STRATA_FREEZE_EXPERTS"] = "1"
+
+    p1_s = [((i * 5 + 3) % 250) + 1 for i in range(10)]
+    p2_a = [((i * 17 + 9) % 250) + 1 for i in range(140)]
+    p2_b = [((i * 17 + 9) % 250) + 1 for i in range(148)]
+
+    def single_token_basinkv(prompt):
+        cmd_ref = [
+            exe, "--model", model, "--serve",
+            "--max-context", "8192",
+            "--prompt-batch", "128",
+            "--threads", "2",
+            "--no-draft",
+            "--basinkv",
+            "--basinkv-resident", "256",
+            "--basinkv-pool-mib", "1",
+            "--basinkv-hot-quant", "q8_0",
+        ]
+        p = subprocess.run(
+            cmd_ref, input=f"GEN 1 temperature=0 {fmt(prompt)}\nQUIT\n",
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, timeout=120,
+        )
+        assert p.returncode == 0, p.stderr
+        toks = [int(l.split()[1]) for l in p.stdout.splitlines() if l.startswith("T ")]
+        assert len(toks) == 1, p.stdout
+        return toks[0]
+
+    ref_a = single_token_basinkv(p2_a)
+    ref_b = single_token_basinkv(p2_b)
+
+    # Case A (--batch 3, no inactive slot to reclaim):
+    # slot 0 = 7568 tok (472 sealed blks) + slot 1 = 10 tok (0 blks) + Piece 1 of p2_a = 128 tok (8 blks)
+    # -> 480/481 blks (free=1). First step(seq0_busy=true) needs 2 blks -> must NOT drop seq 0;
+    # ends slots 0 & 1 cleanly (BDONE 0/1 1 length), leaving seq 0 100% intact for Piece 2 & RESUME 140.
+    cmd_a = [
+        exe, "--model", model, "--serve",
+        "--max-context", "8192",
+        "--prompt-batch", "128",
+        "--threads", "2",
+        "--batch", "3",
+        "--no-draft",
+        "--basinkv",
+        "--basinkv-resident", "256",
+        "--basinkv-pool-mib", "1",
+        "--basinkv-hot-quant", "q8_0",
+    ]
+    p0_a = [((i * 13 + 5) % 250) + 1 for i in range(7568)]
+    script_a = (
+        f"BGEN 0 20 temperature=0 {fmt(p0_a)}\n"
+        f"BGEN 1 20 temperature=0 {fmt(p1_s)}\n"
+        f"BGEN 2 2 temperature=0 {fmt(p2_a)}\n"
+        f"GEN 1 temperature=0 {fmt(p2_a + [99])}\n"
+        "QUIT\n"
+    )
+    proc = subprocess.Popen(cmd_a, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+    out, err = proc.communicate(script_a, timeout=120)
+    assert proc.returncode == 0, f"P0-A exited {proc.returncode}:\nSTDOUT:\n{out}\nSTDERR:\n{err}"
+    out_lines = out.splitlines()
+    assert not any(l.startswith("ERR ") for l in out_lines), f"P0-A unexpected ERR:\n{out}\nERR:\n{err}"
+    assert any(l.startswith("BDONE 0 1 length ") for l in out_lines), f"P0-A expected BDONE 0 1 length:\n{out}\nERR:\n{err}"
+    assert any(l.startswith("BDONE 1 1 length ") for l in out_lines), f"P0-A expected BDONE 1 1 length:\n{out}\nERR:\n{err}"
+    assert "BasinKV paged cold pool exhausted before decode: need 2 blocks for 2 active seq(s), free=1" in err, err
+    assert "BADM 2 1" in out_lines, f"P0-A BGEN 2 must complete cleanly:\n{out}\nERR:\n{err}"
+    t_lines = [int(l.split()[1]) for l in out_lines if l.startswith("T ")]
+    assert len(t_lines) >= 3 and t_lines[2] == ref_a, f"P0-A BGEN 2 token corrupted: got {t_lines}, expected T[2]={ref_a}"
+    resumes = [int(l.split()[1]) for l in out_lines if l.startswith("RESUME ")]
+    assert resumes == [0, 0, 0, 140], f"P0-A seq 0 prefix corruption detected: {resumes}\nOUT:\n{out}\nERR:\n{err}"
+
+    # Case B (--batch 4, inactive finished slot 3 holds 19 blks):
+    # slot 3 = 320 tok (19 blks, inactive) + slot 0 = 7264 tok (453 blks) + slot 1 = 10 tok (0 blks)
+    # + Piece 1 of p2_b = 128 tok (8 blks) -> 480/481 blks (free=1). First step(seq0_busy=true) needs 2 blks,
+    # MUST skip Tier 2 (seq 0) and reclaim Tier 3 (inactive slot 3, freeing 19 blks), so BT 0 & BT 1 succeed,
+    # BGEN 2 produces exact baseline token ref_b, RESUME 148 succeeds, and slot 3 is no longer resumable.
+    cmd_b = [
+        exe, "--model", model, "--serve",
+        "--max-context", "8192",
+        "--prompt-batch", "128",
+        "--threads", "2",
+        "--batch", "4",
+        "--no-draft",
+        "--basinkv",
+        "--basinkv-resident", "256",
+        "--basinkv-pool-mib", "1",
+        "--basinkv-hot-quant", "q8_0",
+    ]
+    p_idle = [((i * 7 + 2) % 250) + 1 for i in range(320)]
+    p0_b = [((i * 13 + 5) % 250) + 1 for i in range(7264)]
+    script_b = (
+        f"BGEN 3 1 temperature=0 {fmt(p_idle)}\n"
+        f"BGEN 0 20 temperature=0 {fmt(p0_b)}\n"
+        f"BGEN 1 20 temperature=0 {fmt(p1_s)}\n"
+        f"BGEN 2 2 temperature=0 {fmt(p2_b)}\n"
+        f"GEN 1 temperature=0 {fmt(p2_b + [99])}\n"
+        "QUIT\n"
+    )
+    proc_b = subprocess.Popen(cmd_b, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+    out_b, err_b = proc_b.communicate(script_b, timeout=120)
+    assert proc_b.returncode == 0, f"P0-B exited {proc_b.returncode}:\nSTDOUT:\n{out_b}\nSTDERR:\n{err_b}"
+    out_b_lines = out_b.splitlines()
+    assert not any(l.startswith("ERR ") for l in out_b_lines), f"P0-B unexpected ERR:\n{out_b}\nERR:\n{err_b}"
+    assert "BADM 3 0" in out_b_lines and "BADM 0 1" in out_b_lines and "BADM 1 1" in out_b_lines and "BADM 2 1" in out_b_lines, out_b_lines
+    assert any(l.startswith("BT 0 ") for l in out_b_lines) and any(l.startswith("BT 1 ") for l in out_b_lines), (
+        f"P0-B expected BT 0 and BT 1 to succeed after Tier 3 reclamation:\n{out_b}\nERR:\n{err_b}"
+    )
+    assert not any(l.startswith("BDONE 0 1 length") for l in out_b_lines), f"P0-B unexpected early BDONE:\n{out_b}"
+    assert "BasinKV paged cold pool exhausted" not in err_b, f"P0-B unexpected pool exhaustion:\n{err_b}"
+    t_b = [int(l.split()[1]) for l in out_b_lines if l.startswith("T ")]
+    assert len(t_b) >= 4 and t_b[3] == ref_b, f"P0-B BGEN 2 token corrupted: got {t_b}, expected T[3]={ref_b}"
+    resumes_b = [int(l.split()[1]) for l in out_b_lines if l.startswith("RESUME ")]
+    assert resumes_b == [0, 0, 0, 0, 148], f"P0-B expected intact seq 0 RESUME 148, got {resumes_b}\nOUT:\n{out_b}"
+
+
+def test_basinkv_bco_tail_graceful_skip():
+    """Fix 2 (P1): BCO tail engine.step() under tight BasinKV pool skips gracefully instead of killing the engine."""
+    env = os.environ.copy()
+    env["STRATA_FREEZE_EXPERTS"] = "1"
+    cmd = [
+        exe, "--model", model, "--serve",
+        "--max-context", "8192",
+        "--prompt-batch", "64",
+        "--threads", "2",
+        "--batch", "4",
+        "--no-draft",
+        "--basinkv",
+        "--basinkv-resident", "256",
+        "--basinkv-pool-mib", "1",
+        "--basinkv-hot-quant", "q8_0",
+    ]
+    p0 = [((i * 11 + 3) % 250) + 1 for i in range(6240)]
+    lead = [((i * 13 + 5) % 250) + 1 for i in range(10)]
+    co2 = [((i * 19 + 7) % 250) + 1 for i in range(1441)]
+    co3 = [((i * 29 + 3) % 250) + 1 for i in range(17)]
+    follow = [((i * 23 + 1) % 250) + 1 for i in range(40)]
+    script = (
+        f"BGEN 0 20 temperature=0 {fmt(p0)}\n"
+        f"BCO 2 {fmt(co2)}\n"
+        f"BCO 3 {fmt(co3)}\n"
+        f"BGEN 1 2 temperature=0 {fmt(lead)}\n"
+        f"BGEN 2 2 temperature=0 {fmt(follow)}\n"
+        "QUIT\n"
+    )
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+    out, err = proc.communicate(script, timeout=120)
+    assert proc.returncode == 0, f"P1 BCO test crashed/exited {proc.returncode}:\nSTDOUT:\n{out}\nSTDERR:\n{err}"
+    out_lines = out.splitlines()
+    assert not any(l.startswith("ERR ") for l in out_lines), f"unexpected ERR on graceful BCO skip:\n{out}\nERR:\n{err}"
+    assert not any(l.startswith("BCOK ") for l in out_lines), f"BCOK must not be emitted when BCO tail skipped:\n{out}"
+    assert "BCO tail skipped (" in err, f"expected BCO tail skip diagnostic in stderr:\n{err}"
+    assert "BADM 0 1" in out_lines and "BADM 1 1" in out_lines and "BADM 2 1" in out_lines, (
+        f"lead and follow-up BGEN must all succeed after graceful BCO tail skip:\n{out}\nERR:\n{err}"
+    )
+
+
+if "qwen" in os.path.basename(model).lower() and "q8_0" not in extra:
+    test_basinkv_between_step_preserves_seq0()
+    test_basinkv_bco_tail_graceful_skip()
+
 print("batch_prefix_test: default-off parity + opt-in shared-prefix RESUME 260 during active batch passed")

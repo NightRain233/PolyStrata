@@ -1873,6 +1873,59 @@ void auto_shared_prefix_cow_disk_seam() {
         }
         check(e.snaps.empty(), "Test C: ~Conversations released upgraded CoW snapshot");
     }
+
+    // Test D (Fix 4): max_reach() matches resume()'s dehydrated reach when a disk-backed CoW prefix
+    // with intermediate checkpoints (mark at 300 inside 600-token prefix) is evicted from BasinKV Tier-1:
+    // partial match (350 tokens) returns 0 (matching resume()), full match (>600 tokens) returns 600.
+    {
+        const std::vector<int32_t> sys600 = text(940, 600);
+        const fs::path f600 = tmp_dir / "cow-sys600.bin";
+        int load_calls = 0;
+        CacheOptions o = options(0, 0);
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_slots = 4;
+        o.auto_prefix_min = 256;
+        o.every = 300;   // places intermediate checkpoint at 300 inside 600-token prefix
+        o.load_disk_prefix = make_loader(&load_calls);
+
+        CowFake e;
+        Conversations<CowFake> kept(e, o);
+        std::vector<int32_t> p600 = sys600 + text(941, 30);
+        check(run_req(e, kept, p600, 600) == 0, "Test D: initial 600-token prefix read from 0");
+        check(kept.pin_auto_prefix(600) == Restored::ok && e.snaps.size() == 1, "Test D: CoW capture 600");
+        write_prefix_file(kept, 600, f600);
+        check(kept.attach_auto_prefix_disk_path(600, p600, f600.string()), "Test D: attach disk_path");
+        check(run_req(e, kept, noise, -1) == 0, "Test D: wipe cur_");
+
+        // While CoW is live, partial 350-token match hits intermediate mark 300.
+        std::vector<int32_t> q_partial(sys600.begin(), sys600.begin() + 350);
+        q_partial.insert(q_partial.end(), {99901, 99902, 99903});
+        std::vector<int32_t> q_full = sys600 + text(942, 20);
+        check(kept.max_reach(q_partial) == 300, "Test D: live CoW max_reach sees intermediate mark 300");
+        check(kept.max_reach(q_full) == 600, "Test D: live CoW max_reach sees full 600");
+
+        // Evict CoW snapshot from BasinKV pool: resume() will dehydrate to lazy ({600, nullptr}).
+        const uint64_t cid = e.snaps.begin()->first;
+        e.evict_cow_id(cid);
+        check(!e.has_cow_prefix(cid), "Test D: CoW snapshot evicted");
+
+        // max_reach() MUST agree with dehydrated resume(): 0 for 350-token partial match, 600 for >600 full match.
+        check(kept.max_reach(q_partial) == 0,
+              "Test D: evicted disk-backed CoW max_reach returns 0 for partial 350-token match");
+        check(kept.max_reach(q_full) == 600,
+              "Test D: evicted disk-backed CoW max_reach returns 600 for full >600-token match");
+        // Exact-length (n == 600) also cannot resume at 600 (must leave >=1 token to eval).
+        check(kept.max_reach(sys600) == 0,
+              "Test D: evicted disk-backed CoW max_reach returns 0 when prompt length == prefix length");
+
+        // Confirm resume() agrees on partial match (returns 0 without hydrating) and then hydrates on full match!
+        check(run_req(e, kept, q_partial, -1) == 0 && load_calls == 0,
+              "Test D: partial match resumes at 0 with 0 disk loads (matches max_reach)");
+        check(kept.auto_prefix_disk_lazy_count() == 1, "Test D: evicted entry dehydrated to lazy");
+        check(run_req(e, kept, noise, -1) == 0, "Test D: wipe cur_ before full match");
+        check(run_req(e, kept, q_full, 600) == 600 && load_calls == 1,
+              "Test D: full match hydrates from disk and resumes at 600");
+    }
 }
 
 int main() {

@@ -2052,7 +2052,7 @@ int serve(Session& ss) {
     std::vector<int> seqs, kept, row_of;
     std::vector<int32_t> feed, guess, picked;
     std::vector<size_t> which;
-    const auto step = [&] {
+    const auto step = [&](bool seq0_busy = false) -> bool {
         seqs.clear();
         feed.clear();
         which.clear();
@@ -2073,8 +2073,8 @@ int serve(Session& ss) {
                     (s.penalty_repeat == 1.f && s.penalty_freq == 0.f && s.penalty_present == 0.f));
         });
         const auto reclaim_idle_for_step = [&]() -> bool {
-            // Tier 2: reclaim idle seq 0 (not in active batch step) while keeping Conversations in sync.
-            if (!ss.kept.seq().empty()) {
+            // Tier 2: reclaim idle seq 0 (never while seq 0 is mid-prefill inside between()).
+            if (!seq0_busy && !ss.kept.seq().empty()) {
                 ss.kept.drop();
                 engine.bind(0);
                 engine.reset();
@@ -2121,6 +2121,7 @@ int serve(Session& ss) {
                 std::printf("BDONE %zu %lld length %.1f\n", b, sl.produced, ms_since(sl.t0));
                 sl.active = false;
             }
+            engine.bind(0);
             std::fflush(stdout);
             return true;
         } catch (const strata::poly::KvFull& e) {
@@ -2132,6 +2133,7 @@ int serve(Session& ss) {
                 std::printf("BDONE %zu %lld length %.1f\n", b, sl.produced, ms_since(sl.t0));
                 sl.active = false;
             }
+            engine.bind(0);
             std::fflush(stdout);
             return true;
         } catch (const std::exception& e) {
@@ -2273,7 +2275,7 @@ int serve(Session& ss) {
         const double piece_ms = ms_since(piece_t0);
         const Clock::time_point t0 = Clock::now();
         while (writing() && ms_since(t0) < 0.5 * piece_ms) {
-            if (!step()) {
+            if (!step(/*seq0_busy=*/true)) {
                 failed = true;
                 throw std::runtime_error("a batch step failed");
             }
@@ -2294,7 +2296,7 @@ int serve(Session& ss) {
             }
         } else if (!lines.try_pop(line) && !(co_due > 0 && lines.pop_for(line, kCoWaitMs))) {
             co_due = 0;   // (they stopped coming: the slots go on)
-            if (!step()) return 1;
+            if (!step(/*seq0_busy=*/false)) return 1;
             ss.maybe_shrink_host_ram(false);
             continue;
         }
@@ -2745,7 +2747,11 @@ int serve(Session& ss) {
             ss.kept.drop();
             try { engine.end_read(); } catch (const std::exception&) {}
             try { engine.bind(0); engine.reset(); } catch (const std::exception&) {}
-            // Tier 3 cleanup: release inactive finished batch slots so subsequent requests recover immediately.
+            // Tier 3 cleanup: release inactive finished batch slots and any partially co-read slots.
+            for (const CoReq* c : co_used) {
+                try { engine.bind(c->slot + 1); engine.reset(); } catch (const std::exception&) {}
+                slots[(size_t) c->slot] = Slot{};
+            }
             for (size_t b = 0; b < slots.size(); ++b) {
                 if (!slots[b].active && !slots[b].held.empty()) {
                     try { engine.bind((int) b + 1); engine.reset(); } catch (const std::exception&) {}
@@ -2820,36 +2826,84 @@ int serve(Session& ss) {
         // and the logits of its first token (Slot::first).  Each on its own in its BGEN took 14 ms of Qwen3.6 at
         // 12 GB, and the slots waited for all of them.
         if (co_ok && !co_used.empty()) {
-            std::vector<int> seqs;
+            std::vector<int> co_seqs;
             std::vector<int32_t> last;
             for (const CoReq* c : co_used) {
-                seqs.push_back(c->slot + 1);
+                co_seqs.push_back(c->slot + 1);
                 last.push_back(c->ids.back());
             }
+            const auto reclaim_idle_for_co = [&]() -> bool {
+                // Tier 2: seq 0 is idle here (primary BGEN already copied out to its slot).
+                if (!ss.kept.seq().empty()) {
+                    ss.kept.drop();
+                    engine.bind(0);
+                    engine.reset();
+                    return true;
+                }
+                // Tier 3: reclaim finished inactive batch slots, excluding any slot in co_used.
+                for (size_t b = 0; b < slots.size(); ++b) {
+                    if (slots[b].active || slots[b].held.empty()) continue;
+                    const bool in_co = std::any_of(co_used.begin(), co_used.end(),
+                                                   [&](const CoReq* c) { return c->slot == (int) b; });
+                    if (in_co) continue;
+                    engine.bind((int) b + 1);
+                    engine.reset();
+                    slots[b] = Slot{};
+                    engine.bind(0);
+                    return true;
+                }
+                return false;
+            };
+            const auto skip_co_tail = [&](const char* why) {
+                std::fprintf(stderr,
+                             "strata-poly: batch: BCO tail skipped (%s); waiting requests fall back to BGEN\n", why);
+                for (const CoReq* c : co_used) {
+                    engine.bind(c->slot + 1);
+                    engine.reset();
+                    slots[(size_t) c->slot] = Slot{};
+                }
+                engine.bind(0);
+            };
+            bool co_stepped = false;
             try {
+                for (;;) {
+                    try {
+                        engine.ensure_step_headroom(co_seqs.data(), (int) co_seqs.size(), 1);
+                        break;
+                    } catch (const strata::poly::BasinKvPoolExhausted&) {
+                        if (!reclaim_idle_for_co()) throw;
+                    }
+                }
                 if (engine.steps_guesses()) {
-                    std::vector<int32_t> no_guess(seqs.size(), -1);
-                    std::vector<int> ones(seqs.size(), 1);
-                    engine.step(seqs.data(), last.data(), (int) seqs.size(), no_guess.data());
+                    std::vector<int32_t> no_guess(co_seqs.size(), -1);
+                    std::vector<int> ones(co_seqs.size(), 1);
+                    engine.step(co_seqs.data(), last.data(), (int) co_seqs.size(), no_guess.data());
                     engine.keep_step(ones.data());
                 } else {
-                    engine.step(seqs.data(), last.data(), (int) seqs.size());
+                    engine.step(co_seqs.data(), last.data(), (int) co_seqs.size());
                 }
+                co_stepped = true;
+            } catch (const strata::poly::BasinKvPoolExhausted& e) {
+                skip_co_tail(e.what());
+            } catch (const strata::poly::KvFull& e) {
+                skip_co_tail(e.what());
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "strata-poly: batch: %s\n", e.what());
                 std::printf("ERR %s\n", e.what());
                 std::fflush(stdout);
                 return 1;
             }
-            for (size_t i = 0; i < co_used.size(); ++i) {
-                Slot& sl = slots[(size_t) co_used[i]->slot];
-                const float* lg = engine.logits_of((int) i);
-                sl.held = co_used[i]->ids;
-                sl.first.assign(lg, lg + engine.n_vocab());
-                std::printf("BCOK %d %zu\n", co_used[i]->slot, sl.held.size());
+            if (co_stepped) {
+                for (size_t i = 0; i < co_used.size(); ++i) {
+                    Slot& sl = slots[(size_t) co_used[i]->slot];
+                    const float* lg = engine.logits_of((int) i);
+                    sl.held = co_used[i]->ids;
+                    sl.first.assign(lg, lg + engine.n_vocab());
+                    std::printf("BCOK %d %zu\n", co_used[i]->slot, sl.held.size());
+                }
+                std::fflush(stdout);
+                co_due = co_used.size();
             }
-            std::fflush(stdout);
-            co_due = co_used.size();
         }
         if (ms_since(saved) >= kProfileSaveMs) {
             try {
