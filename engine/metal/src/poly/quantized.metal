@@ -3,6 +3,9 @@ struct QArgs {
     device void* p[24]; ulong stride,xstride,ystride,offset;
     int ni,no,rows,count,every,kind;
 };
+static inline ulong indexed_row(constant QArgs& a, int o) {
+    return (a.kind == 0 && a.p[3]) ? ulong(reinterpret_cast<device const int*>(a.p[3])[o]) : ulong(o);
+}
 kernel void poly_quantize(constant QArgs& a [[buffer(0)]],uint2 group [[threadgroup_position_in_grid]],
                           uint lane [[thread_index_in_threadgroup]],uint2 shape [[threads_per_threadgroup]]) {
     int row=a.p[2]?static_cast<device int*>(a.p[2])[group.y]:int(group.y);
@@ -275,7 +278,9 @@ kernel void poly_mul(constant QArgs& a [[buffer(0)]],uint3 group [[threadgroup_p
     // were 3-15% slower than before the 4)
     const int o0=int(gx)*NR,nr=NR==1?1:min(NR,no-o0);
     const ulong per=a.ni/QK;
-    device const Block* weights=reinterpret_cast<device const Block*>(w)+ulong(o0)*per;
+    device const Block* w_base=reinterpret_cast<device const Block*>(w);
+    device const Block* w_row[NR];
+    for(int r=0;r<NR;++r) w_row[r]=w_base+indexed_row(a,min(o0+r,no-1))*per;
     float acc[NR]={};
     for(int start=lane*16;start<a.ni;start+=32*16) {
         float xv[16];
@@ -287,7 +292,7 @@ kernel void poly_mul(constant QArgs& a [[buffer(0)]],uint3 group [[threadgroup_p
         float xs=0;
         if(Dot::kSum) for(int j=0;j<16;++j) xs+=xv[j];
         for(int r=0;r<nr;++r) {
-            device const Block* b=weights+r*per+start/QK;
+            device const Block* b=w_row[r]+start/QK;
             const short il=short((start%QK)/16);
             acc[r]+=Dot::run(b,il,xv,xs);
         }
@@ -306,7 +311,9 @@ kernel void poly_mulr(constant QArgs& a [[buffer(0)]],uint3 group [[threadgroup_
     const int no=a.no,rows=a.rows;
     const int o0=int(group.x)*NR,nr=NR==1?1:min(NR,no-o0);
     const ulong per=a.ni/QK;
-    device const Block* weights=reinterpret_cast<device const Block*>(static_cast<device uchar*>(a.p[0]))+ulong(o0)*per;
+    device const Block* w_base=reinterpret_cast<device const Block*>(static_cast<device uchar*>(a.p[0]));
+    device const Block* w_row[NR];
+    for(int r=0;r<NR;++r) w_row[r]=w_base+indexed_row(a,min(o0+r,no-1))*per;
     device const uchar* x0=static_cast<device uchar*>(a.p[1]);
     device float* out_y=static_cast<device float*>(a.p[2]);
     float acc[8][NR]={};
@@ -321,7 +328,7 @@ kernel void poly_mulr(constant QArgs& a [[buffer(0)]],uint3 group [[threadgroup_
             for(int j=0;j<4;++j) { const float4 v=d*float4(q[j]); xv[4*j]=v[0];xv[4*j+1]=v[1];xv[4*j+2]=v[2];xv[4*j+3]=v[3]; }
             float xs=0;
             if(Dot::kSum) for(int j=0;j<16;++j) xs+=xv[j];
-            for(int r=0;r<nr;++r) acc[t][r]+=Dot::run(weights+r*per+start/QK,il,xv,xs);
+            for(int r=0;r<nr;++r) acc[t][r]+=Dot::run(w_row[r]+start/QK,il,xv,xs);
         }
     }
     for(int t=0;t<8;++t) {
@@ -411,12 +418,14 @@ kernel void poly_mulr2(constant QArgs& a [[buffer(0)]],uint3 group [[threadgroup
     }
     const int o0=int(gx)*NR,nr=NR==1?1:min(NR,no-o0);
     const ulong per=a.ni/QK;
-    device const Block* weights=reinterpret_cast<device const Block*>(w0)+ulong(o0)*per;
+    device const Block* w_base=reinterpret_cast<device const Block*>(w0);
+    device const Block* w_row[NR];
+    for(int r=0;r<NR;++r) w_row[r]=w_base+indexed_row(a,min(o0+r,no-1))*per;
     float acc[MAXR][NR]={};
     for(int start=lane*16;start<a.ni;start+=32*16) {
         const short il=short((start%QK)/16);
         float w[NR][16],k[NR];
-        for(int r=0;r<nr;++r) Split::decode(weights+r*per+start/QK,il,w[r],k[r]);
+        for(int r=0;r<nr;++r) Split::decode(w_row[r]+start/QK,il,w[r],k[r]);
         for(int t=0;t<MAXR;++t) {
             if(t>=rows) break;
             float xv[16];
@@ -1175,7 +1184,7 @@ kernel void poly_mul_q8_0_k4(constant QArgs& a [[buffer(0)]],uint3 group [[threa
         out_y=static_cast<device float*>(a.p[3*mj+2]);
     }
     const ulong per=ulong(a.ni>>5);
-    device const block_q8_0* row_w=reinterpret_cast<device const block_q8_0*>(w)+ulong(gx)*per;
+    device const block_q8_0* row_w=reinterpret_cast<device const block_q8_0*>(w)+indexed_row(a,int(gx))*per;
     float acc=0.0f;
     for(int start=int(tid)*16; start<a.ni; start+=128*16) {
         device const uchar* xb=x+ulong(start>>5)*36ul;
@@ -1215,7 +1224,7 @@ kernel void poly_mulr2_q8_0_k4_t(constant QArgs& a [[buffer(0)]],uint3 group [[t
         ystride=ulong(no);
     }
     const ulong per=ulong(a.ni>>5);
-    device const block_q8_0* row_w=reinterpret_cast<device const block_q8_0*>(w0)+ulong(gx)*per;
+    device const block_q8_0* row_w=reinterpret_cast<device const block_q8_0*>(w0)+indexed_row(a,int(gx))*per;
     float acc[MAXR];
     for(int t=0;t<MAXR;++t) acc[t]=0.0f;
     for(int start=int(tid)*16; start<a.ni; start+=128*16) {
@@ -1287,7 +1296,7 @@ kernel void poly_mulr2_q5_K_mma(constant QArgs& a [[buffer(0)]], uint3 group [[t
     const bool valid_sg = int(rt * 8u) < no;
 
     float acc0 = 0.0f, acc1 = 0.0f;
-    device const block_q5_K* rw5k = reinterpret_cast<device const block_q5_K*>(w0) + ulong(r_safe) * ulong(nb >> 3);
+    device const block_q5_K* rw5k = valid_sg ? (reinterpret_cast<device const block_q5_K*>(w0) + indexed_row(a, r_safe) * ulong(nb >> 3)) : nullptr;
 
     for (int b0 = 0; b0 < nb; b0 += 2) {
         for (int sub = 0; sub < 2; ++sub) {
@@ -1435,7 +1444,7 @@ kernel void poly_mulr2_q4_K_mma256_t(constant QArgs& a [[buffer(0)]], uint3 grou
 #pragma clang loop unroll(full)
     for (int nt = 0; nt < NT; ++nt) {
         const int r_safe = valid_sg ? min(o0 + nt * 8 + int(fm), no - 1) : 0;
-        w_row[nt] = valid_sg ? (reinterpret_cast<device const block_q4_K*>(w0) + ulong(r_safe) * ulong(nb)) : nullptr;
+        w_row[nt] = valid_sg ? (reinterpret_cast<device const block_q4_K*>(w0) + indexed_row(a, r_safe) * ulong(nb)) : nullptr;
     }
 
     for (uint t = uint(rows); t < 8u; ++t) {
@@ -1606,7 +1615,7 @@ kernel void poly_mulr2_q5_K_mma256_t(constant QArgs& a [[buffer(0)]], uint3 grou
 #pragma clang loop unroll(full)
     for (int nt = 0; nt < NT; ++nt) {
         const int r_safe = valid_sg ? min(o0 + nt * 8 + int(fm), no - 1) : 0;
-        w_row[nt] = valid_sg ? (reinterpret_cast<device const block_q5_K*>(w0) + ulong(r_safe) * ulong(nb)) : nullptr;
+        w_row[nt] = valid_sg ? (reinterpret_cast<device const block_q5_K*>(w0) + indexed_row(a, r_safe) * ulong(nb)) : nullptr;
     }
 
     for (uint t = uint(rows); t < 8u; ++t) {
@@ -1776,7 +1785,7 @@ kernel void poly_mulr2_q6_K_mma256_t(constant QArgs& a [[buffer(0)]], uint3 grou
 #pragma clang loop unroll(full)
     for (int nt = 0; nt < NT; ++nt) {
         const int r_safe = valid_sg ? min(o0 + nt * 8 + int(fm), no - 1) : 0;
-        w_row[nt] = valid_sg ? (reinterpret_cast<device const block_q6_K*>(w0) + ulong(r_safe) * ulong(nb)) : nullptr;
+        w_row[nt] = valid_sg ? (reinterpret_cast<device const block_q6_K*>(w0) + indexed_row(a, r_safe) * ulong(nb)) : nullptr;
     }
 
     for (uint t = uint(rows); t < 8u; ++t) {
@@ -1899,7 +1908,7 @@ kernel void poly_mulr2_q8_0_mma256_t(constant QArgs& a [[buffer(0)]], uint3 grou
 #pragma clang loop unroll(full)
     for (int nt = 0; nt < NT; ++nt) {
         const int r_safe = valid_sg ? min(o0 + nt * 8 + int(fm), no - 1) : 0;
-        w_row[nt] = valid_sg ? (reinterpret_cast<device const block_q8_0*>(w0) + ulong(r_safe) * ulong(nb32)) : nullptr;
+        w_row[nt] = valid_sg ? (reinterpret_cast<device const block_q8_0*>(w0) + indexed_row(a, r_safe) * ulong(nb32)) : nullptr;
     }
 
     for (uint t = uint(rows); t < 8u; ++t) {
@@ -2070,7 +2079,7 @@ kernel void poly_mul_q5_K_fast_t(constant QArgs& a [[buffer(0)]], uint3 group [[
 
     device const block_q5_K* w_base = reinterpret_cast<device const block_q5_K*>(w0);
     device const block_q5_K* w_row[NR];
-    for (int r = 0; r < NR; ++r) w_row[r] = w_base + ulong(min(o0 + r, no - 1)) * ulong(nb);
+    for (int r = 0; r < NR; ++r) w_row[r] = w_base + indexed_row(a, min(o0 + r, no - 1)) * ulong(nb);
 
     float sumf[NR];
     for (int r = 0; r < NR; ++r) sumf[r] = 0.0f;
@@ -2161,7 +2170,7 @@ kernel void poly_mulr2_q5_K_fast_t(constant QArgs& a [[buffer(0)]], uint3 group 
     device const block_q5_K* w_base = reinterpret_cast<device const block_q5_K*>(w0);
     device const block_q5_K* w_row[NR];
 #pragma clang loop unroll(full)
-    for (int r = 0; r < NR; ++r) w_row[r] = w_base + ulong(min(o0 + r, no - 1)) * ulong(nb);
+    for (int r = 0; r < NR; ++r) w_row[r] = w_base + indexed_row(a, min(o0 + r, no - 1)) * ulong(nb);
 
     float sumf[MAXR][NR];
 #pragma clang loop unroll(full)
@@ -2270,7 +2279,7 @@ kernel void poly_mul_q6_K_fast_t(constant QArgs& a [[buffer(0)]], uint3 group [[
 
     device const block_q6_K* w_base = reinterpret_cast<device const block_q6_K*>(w0);
     device const block_q6_K* w_row[NR];
-    for (int r = 0; r < NR; ++r) w_row[r] = w_base + ulong(min(o0 + r, no - 1)) * ulong(nb);
+    for (int r = 0; r < NR; ++r) w_row[r] = w_base + indexed_row(a, min(o0 + r, no - 1)) * ulong(nb);
 
     float sumf[NR];
     for (int r = 0; r < NR; ++r) sumf[r] = 0.0f;
@@ -2342,7 +2351,7 @@ kernel void poly_mulr2_q6_K_fast_t(constant QArgs& a [[buffer(0)]], uint3 group 
     device const block_q6_K* w_base = reinterpret_cast<device const block_q6_K*>(w0);
     device const block_q6_K* w_row[NR];
 #pragma clang loop unroll(full)
-    for (int r = 0; r < NR; ++r) w_row[r] = w_base + ulong(min(o0 + r, no - 1)) * ulong(nb);
+    for (int r = 0; r < NR; ++r) w_row[r] = w_base + indexed_row(a, min(o0 + r, no - 1)) * ulong(nb);
 
     float sumf[MAXR][NR];
 #pragma clang loop unroll(full)
@@ -2493,7 +2502,7 @@ kernel void poly_mul_q4_K_fast_t(constant QArgs& a [[buffer(0)]], uint3 group [[
 
     device const block_q4_K* w_base = reinterpret_cast<device const block_q4_K*>(w0);
     device const block_q4_K* w_row[NR];
-    for (int r = 0; r < NR; ++r) w_row[r] = w_base + ulong(min(o0 + r, no - 1)) * ulong(nb);
+    for (int r = 0; r < NR; ++r) w_row[r] = w_base + indexed_row(a, min(o0 + r, no - 1)) * ulong(nb);
 
     float sumf[NR];
     for (int r = 0; r < NR; ++r) sumf[r] = 0.0f;
@@ -2581,7 +2590,7 @@ kernel void poly_mulr2_q4_K_fast_t(constant QArgs& a [[buffer(0)]], uint3 group 
     device const block_q4_K* w_base = reinterpret_cast<device const block_q4_K*>(w0);
     device const block_q4_K* w_row[NR];
 #pragma clang loop unroll(full)
-    for (int r = 0; r < NR; ++r) w_row[r] = w_base + ulong(min(o0 + r, no - 1)) * ulong(nb);
+    for (int r = 0; r < NR; ++r) w_row[r] = w_base + indexed_row(a, min(o0 + r, no - 1)) * ulong(nb);
 
     float sumf[MAXR][NR];
 #pragma clang loop unroll(full)
@@ -2681,7 +2690,7 @@ kernel void poly_mul_q8_0_fast_t(constant QArgs& a [[buffer(0)]], uint3 group [[
     device const block_q8_0* w_base = reinterpret_cast<device const block_q8_0*>(w0);
     device const block_q8_0* w_row[NR];
 #pragma clang loop unroll(full)
-    for (int r = 0; r < NR; ++r) w_row[r] = w_base + ulong(min(o0 + r, no - 1)) * ulong(nb);
+    for (int r = 0; r < NR; ++r) w_row[r] = w_base + indexed_row(a, min(o0 + r, no - 1)) * ulong(nb);
 
     float sumf[NR];
 #pragma clang loop unroll(full)
@@ -2731,7 +2740,7 @@ kernel void poly_mulr2_q8_0_fast_t(constant QArgs& a [[buffer(0)]], uint3 group 
     device const block_q8_0* w_base = reinterpret_cast<device const block_q8_0*>(w0);
     device const block_q8_0* w_row[NR];
 #pragma clang loop unroll(full)
-    for (int r = 0; r < NR; ++r) w_row[r] = w_base + ulong(min(o0 + r, no - 1)) * ulong(nb);
+    for (int r = 0; r < NR; ++r) w_row[r] = w_base + indexed_row(a, min(o0 + r, no - 1)) * ulong(nb);
 
     float sumf[MAXR][NR];
 #pragma clang loop unroll(full)

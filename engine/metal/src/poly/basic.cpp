@@ -118,34 +118,47 @@ void layer_norm(const float* x, const float* w, const float* b, float* y, int n,
     const size_t sizes[4] = {4ULL * size_t(n) * size_t(rows), 4ULL * size_t(n), 4ULL * size_t(n) * size_t(rows), 4ULL * size_t(n)};
     launch("poly_norm", a, stream, {uint32_t(rows), 1, 1}, sum_threads(n), {a.p, 4, true, nullptr, modes, sizes});
 }
-static void gemv(const void* w, const float* x, float* y, int ni, int no, int group, int rows, int kind, void* stream) {
+static void gemv(const void* w, const int32_t* row_ids, const float* x, float* y, int ni, int no, int group, int rows,
+                 int kind, void* stream) {
     if (ni <= 0 || no <= 0 || rows <= 0 || group <= 0 || no % group) throw std::invalid_argument("invalid Metal GEMV shape");
-    BasicArgs a{{w, x, y, nullptr}};
+    BasicArgs a{{w, x, y, row_ids}};
     a.n = ni; a.rows = no; a.stride = group; a.kind = kind;
     if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        const uint64_t b = (kind ? 2ULL : 4ULL) * uint64_t(ni) * no + 4ULL * uint64_t(ni) * rows + 4ULL * uint64_t(no) * rows;
+        const uint64_t b = (kind ? 2ULL : 4ULL) * uint64_t(ni) * no + (row_ids ? 4ULL * uint64_t(no) : 0ULL) +
+                           4ULL * uint64_t(ni) * rows + 4ULL * uint64_t(no) * rows;
         gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode, b, 2ULL * uint64_t(rows) * ni * no});
     }
-    const gpu::metal::Access modes[3] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W};
-    const size_t sizes[3] = {(kind ? 2ULL : 4ULL) * size_t(ni) * size_t(no),
-                             4ULL * size_t(ni) * size_t(rows) * size_t(no / group), 4ULL * size_t(no) * size_t(rows)};
+    const gpu::metal::Access modes[4] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W,
+                                         gpu::metal::Access::R};
+    const size_t sizes[4] = {row_ids ? 0ULL : (kind ? 2ULL : 4ULL) * size_t(ni) * size_t(no),
+                             4ULL * size_t(ni) * size_t(rows) * size_t(no / group), 4ULL * size_t(no) * size_t(rows),
+                             row_ids ? 4ULL * size_t(no) : 0ULL};
+    const size_t nptrs = row_ids ? 4u : 3u;
     if (group == no && (ni & 3) == 0 && ni >= 512 && rows <= 8 && gpu::metal::optimize()) {
         a.count = uint64_t(rows);
         const char* kname = rows == 1 ? "poly_gemv_v4_1" :
                             (rows == 2 ? "poly_gemv_v4_r2" :
                             (rows <= 4 ? "poly_gemv_v4_r4" : "poly_gemv_v4_r8"));
         launch(kname, a, stream, {uint32_t(no), 1, 1}, 128,
-               {a.p, 3, true, nullptr, modes, sizes});
+               {a.p, nptrs, true, nullptr, modes, sizes});
         return;
     }
     launch("poly_gemv", a, stream, {uint32_t(no), uint32_t(rows), 1}, ni < 128 ? 32 : sum_threads(ni),
-           {a.p, 3, true, nullptr, modes, sizes});
+           {a.p, nptrs, true, nullptr, modes, sizes});
 }
 void gemv_f32(const float* w, const float* x, float* y, int ni, int no, int group, int rows, void* stream) {
-    gemv(w, x, y, ni, no, group, rows, 0, stream);
+    gemv(w, nullptr, x, y, ni, no, group, rows, 0, stream);
 }
 void gemv_bf16(const uint16_t* w, const float* x, float* y, int ni, int no, int group, int rows, void* stream) {
-    gemv(w, x, y, ni, no, group, rows, 1, stream);
+    gemv(w, nullptr, x, y, ni, no, group, rows, 1, stream);
+}
+void gemv_f32_indexed(const float* w, const int32_t* row_ids, const float* x, float* y, int ni, int no, int rows,
+                      void* stream) {
+    gemv(w, row_ids, x, y, ni, no, no, rows, 0, stream);
+}
+void gemv_bf16_indexed(const uint16_t* w, const int32_t* row_ids, const float* x, float* y, int ni, int no, int rows,
+                       void* stream) {
+    gemv(w, row_ids, x, y, ni, no, no, rows, 1, stream);
 }
 void bf16_to_f32(const uint16_t* w, float* y, size_t n, void* stream) {
     BasicArgs a{{w, y}}; a.count = n; element(a, stream);
@@ -418,19 +431,27 @@ void add_scaled(const ScaledRows& rows,int count,int n,void* s) {
     }
     launch("poly_scaled",a,s,{uint32_t((n+255)/256),1,1},256,{refs.data(),refs.size(),true,nullptr,modes.data(),sizes.data()});
 }
-void likeliest(const float* logits,int n,Likeliest* out,void* s) {
-    BasicArgs a{{logits,out}}; a.n=n;
-    const gpu::metal::Access modes[2] = {gpu::metal::Access::R, gpu::metal::Access::W};
-    const size_t sizes[2] = {4ULL*size_t(n), 8ULL};
-    launch("poly_likeliest",a,s,{1,1,1},uint32_t(std::clamp((n+31)/32*32,32,1024)),{a.p,2,true,nullptr,modes,sizes});
+void likeliest_remap(const float* logits, int n, const int32_t* vocab_dev, Likeliest* out, void* s) {
+    BasicArgs a{{logits, out, vocab_dev}}; a.n = n;
+    const gpu::metal::Access modes[3] = {gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::R};
+    const size_t sizes[3] = {4ULL * size_t(n), 8ULL, vocab_dev ? 4ULL * size_t(n) : 0ULL};
+    launch("poly_likeliest", a, s, {1, 1, 1}, uint32_t(std::clamp((n + 31) / 32 * 32, 32, 1024)),
+           {a.p, vocab_dev ? 3u : 2u, true, nullptr, modes, sizes});
 }
 // a batch step's or window's few rows in one launch (one TG per row)
-void likeliest_rows(const float* logits,int n,int rows,Likeliest* out,void* s) {
-    if(rows<=0) return;
-    BasicArgs a{{logits,out}}; a.n=n;
-    const gpu::metal::Access modes[2] = {gpu::metal::Access::R, gpu::metal::Access::W};
-    const size_t sizes[2] = {4ULL*size_t(n)*size_t(rows), 8ULL*size_t(rows)};
-    launch("poly_likeliest",a,s,{uint32_t(rows),1,1},uint32_t(std::clamp((n+31)/32*32,32,1024)),
-           {a.p,2,true,nullptr,modes,sizes});
+void likeliest_rows_remap(const float* logits, int n, int rows, const int32_t* vocab_dev, Likeliest* out, void* s) {
+    if (rows <= 0) return;
+    BasicArgs a{{logits, out, vocab_dev}}; a.n = n;
+    const gpu::metal::Access modes[3] = {gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::R};
+    const size_t sizes[3] = {4ULL * size_t(n) * size_t(rows), 8ULL * size_t(rows),
+                             vocab_dev ? 4ULL * size_t(n) : 0ULL};
+    launch("poly_likeliest", a, s, {uint32_t(rows), 1, 1}, uint32_t(std::clamp((n + 31) / 32 * 32, 32, 1024)),
+           {a.p, vocab_dev ? 3u : 2u, true, nullptr, modes, sizes});
+}
+void likeliest(const float* logits, int n, Likeliest* out, void* s) {
+    likeliest_remap(logits, n, nullptr, out, s);
+}
+void likeliest_rows(const float* logits, int n, int rows, Likeliest* out, void* s) {
+    likeliest_rows_remap(logits, n, rows, nullptr, out, s);
 }
 } // namespace strata::poly

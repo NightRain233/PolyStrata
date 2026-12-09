@@ -7,6 +7,7 @@
 //      Loads a real DFlash2 directory (e.g. RadixArk/Qwen4-35B-A3B-Dflash2), checks parity against a PyTorch/NumPy case
 //      file if provided, and benchmarks graph-captured draft latency (ms/round).
 #include "dflash2_poly.hpp"
+#include "draft_vocab.hpp"
 #include "runtime.hpp"
 #include "gguf_types.hpp"
 
@@ -48,6 +49,40 @@ float bf16_to_f32(uint16_t b) {
     float f = 0.0f;
     std::memcpy(&f, &u, 4);
     return f;
+}
+
+uint16_t f32_to_f16_bits(float f) {
+    uint32_t x = 0;
+    std::memcpy(&x, &f, 4);
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    int32_t exp = (int32_t) ((x >> 23) & 0xffu) - 127 + 15;
+    uint32_t mant = x & 0x007fffffu;
+    if (exp <= 0) return (uint16_t) sign;
+    if (exp >= 31) return (uint16_t) (sign | 0x7c00u);
+    return (uint16_t) (sign | ((uint32_t) exp << 10) | ((mant + 0x1000u) >> 13));
+}
+
+std::vector<uint8_t> pack_q8_0_rows(const std::vector<float>& src, int n_rows, int n_in) {
+    const int nb = n_in / 32;
+    std::vector<uint8_t> out((size_t) n_rows * (size_t) nb * 34u, 0u);
+    for (int r = 0; r < n_rows; ++r) {
+        for (int b = 0; b < nb; ++b) {
+            const float* xp = src.data() + (size_t) r * n_in + (size_t) b * 32u;
+            float amax = 0.0f;
+            for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(xp[i]));
+            const float d = amax / 127.0f;
+            const float inv = d > 0.0f ? (1.0f / d) : 0.0f;
+            uint8_t* dst = out.data() + ((size_t) r * nb + (size_t) b) * 34u;
+            const uint16_t dh = f32_to_f16_bits(d);
+            dst[0] = (uint8_t) (dh & 0xffu);
+            dst[1] = (uint8_t) (dh >> 8u);
+            for (int i = 0; i < 32; ++i) {
+                const int q = std::max(-127, std::min(127, (int) std::lrintf(xp[i] * inv)));
+                dst[2 + i] = (uint8_t) (int8_t) q;
+            }
+        }
+    }
+    return out;
 }
 
 // Deterministic PRNG for synthetic fixtures
@@ -692,6 +727,169 @@ bool run_synthetic_suite() {
             }
         }
 
+        // Test non-contiguous unsorted curated draft_vocab remapping across F32, BF16, and Q8_0 heads:
+        // verifies high-ID remapping (>= ref.V/2), graph == non-graph parity, untouched target head, and on Metal
+        // proves zero-copy indexed-row VRAM accounting (no gathered dhead allocation, clean rebind accounting).
+        if (is_causal) {
+            const int32_t planted_hi[7] = {36, 40, 44, 48, 52, 56, 60};
+            std::vector<float> planted_head = ref.head;
+            for (int r = 0; r < 7; ++r) {
+                const float* hrow = ref_fn.data() + (size_t) (r + 1) * N;
+                float* wrow = planted_head.data() + (size_t) planted_hi[r] * N;
+                for (int i = 0; i < N; ++i) wrow[i] = hrow[i] * 8.0f;
+            }
+            std::vector<uint16_t> planted_bf16(planted_head.size());
+            for (size_t i = 0; i < planted_head.size(); ++i) planted_bf16[i] = f32_to_bf16(planted_head[i]);
+            std::vector<uint8_t> planted_q8 = pack_q8_0_rows(planted_head, ref.V, N);
+
+            void *d_phead_f32 = nullptr, *d_phead_bf16 = nullptr, *d_phead_q8 = nullptr;
+            cudaMalloc(&d_phead_f32, planted_head.size() * sizeof(float));
+            cudaMalloc(&d_phead_bf16, planted_bf16.size() * sizeof(uint16_t));
+            cudaMalloc(&d_phead_q8, planted_q8.size());
+            cudaMemcpy(d_phead_f32, planted_head.data(), planted_head.size() * sizeof(float), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_phead_bf16, planted_bf16.data(), planted_bf16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_phead_q8, planted_q8.data(), planted_q8.size(), cudaMemcpyHostToDevice);
+
+            // Unsorted non-contiguous curated vocab: upper-half IDs reversed [63..32] + low IDs [0..15] (middle [16..31] omitted!)
+            std::vector<int32_t> curated;
+            for (int32_t id = ref.V - 1; id >= ref.V / 2; --id) curated.push_back(id);
+            for (int32_t id = 0; id < 16; ++id) curated.push_back(id);
+
+            struct HeadCase {
+                const char* name;
+                uint32_t type;
+                const void* dev_ptr;
+                const void* host_ptr;
+                size_t bytes;
+            };
+            const HeadCase cases[3] = {
+                {"curated_f32", 0u, d_phead_f32, planted_head.data(), planted_head.size() * sizeof(float)},
+                {"curated_bf16", 30u, d_phead_bf16, planted_bf16.data(), planted_bf16.size() * sizeof(uint16_t)},
+                {"curated_q8_0", 8u, d_phead_q8, planted_q8.data(), planted_q8.size()},
+            };
+
+            bool curated_ok = true;
+            for (const HeadCase& hc : cases) {
+                DFlash2Drafter df;
+                std::string err;
+                DFlash2Drafter::LoadOptions opt;
+                opt.quant = DFlash2Drafter::WeightQuant::kBF16;
+                opt.target_n_layer = 4;
+                opt.target_n_embd = N;
+                opt.target_n_vocab = ref.V;
+                if (!df.load(tmpdir.string(), 0, err, opt) || !df.bind_device_embed(d_emb, 0u, ref.V, err)) {
+                    std::fprintf(stderr, "FAIL %s setup: %s\n", hc.name, err.c_str());
+                    curated_ok = false;
+                    break;
+                }
+                const uint64_t vram_before_head = df.vram_bytes();
+                if (!df.bind_head(hc.dev_ptr, hc.type, ref.V, curated, err)) {
+                    std::fprintf(stderr, "FAIL %s bind_head: %s\n", hc.name, err.c_str());
+                    curated_ok = false;
+                    break;
+                }
+                const uint64_t vram_curated = df.vram_bytes();
+#if defined(STRATA_GPU_METAL)
+                // Zero-copy Metal DFlash2 must allocate ONLY dvocab (int32 index) + logits, NEVER a gathered dhead copy.
+                const uint64_t expected_head_vram =
+                    (uint64_t) curated.size() * sizeof(int32_t) +
+                    (uint64_t) DFlash2Drafter::kMaxDrafts * (uint64_t) curated.size() * sizeof(float);
+                if (vram_curated != vram_before_head + expected_head_vram) {
+                    std::fprintf(stderr,
+                                 "FAIL %s zero-copy VRAM check: got delta=%llu want=%llu (dhead copy allocated?)\n",
+                                 hc.name, (unsigned long long) (vram_curated - vram_before_head),
+                                 (unsigned long long) expected_head_vram);
+                    curated_ok = false;
+                    break;
+                }
+#endif
+                if (!df.context(d_taps, n_pre, 0, err)) {
+                    std::fprintf(stderr, "FAIL %s context: %s\n", hc.name, err.c_str());
+                    curated_ok = false;
+                    break;
+                }
+                cudaMemcpy(df.landing(), taps.data() + (size_t) n_pre * TAP_N, (size_t) n_new * TAP_N * 4,
+                           cudaMemcpyHostToDevice);
+                int32_t gt[7] = {}, ngt[7] = {};
+                float gp[7] = {}, ngp[7] = {};
+                if (!df.draft(df.landing(), n_new, n_pre, anchor, gt, gp, err)) {
+                    std::fprintf(stderr, "FAIL %s draft(graph): %s\n", hc.name, err.c_str());
+                    curated_ok = false;
+                    break;
+                }
+                df.reset();
+                df.set_graphs_enabled(false);
+                if (!df.context(d_taps, n_pre, 0, err) ||
+                    !df.draft(df.landing(), n_new, n_pre, anchor, ngt, ngp, err)) {
+                    std::fprintf(stderr, "FAIL %s draft(non-graph): %s\n", hc.name, err.c_str());
+                    curated_ok = false;
+                    break;
+                }
+                for (int i = 0; i < 7; ++i) {
+                    if (gt[i] != planted_hi[i] || gt[i] != ngt[i] ||
+                        std::memcmp(&gp[i], &ngp[i], sizeof(float)) != 0) {
+                        std::fprintf(stderr, "FAIL %s high-ID remap pos %d: got=%d (%.6f) ng=%d (%.6f) want=%d\n",
+                                     hc.name, i, gt[i], gp[i], ngt[i], ngp[i], planted_hi[i]);
+                        curated_ok = false;
+                        break;
+                    }
+                }
+                if (!curated_ok) break;
+
+                // Target head buffer must remain 100% bit-exact untouched.
+                std::vector<uint8_t> after(hc.bytes);
+                cudaMemcpy(after.data(), hc.dev_ptr, hc.bytes, cudaMemcpyDeviceToHost);
+                if (std::memcmp(after.data(), hc.host_ptr, hc.bytes) != 0) {
+                    std::fprintf(stderr, "FAIL %s: target head buffer was mutated!\n", hc.name);
+                    curated_ok = false;
+                    break;
+                }
+
+#if defined(STRATA_GPU_METAL)
+                // Rebind to full vocab and verify head_vram accounting has zero leak/double-count.
+                if (!df.bind_head(hc.dev_ptr, hc.type, ref.V, {}, err)) {
+                    std::fprintf(stderr, "FAIL %s rebind full: %s\n", hc.name, err.c_str());
+                    curated_ok = false;
+                    break;
+                }
+                const uint64_t expected_full_vram =
+                    (uint64_t) DFlash2Drafter::kMaxDrafts * (uint64_t) ref.V * sizeof(float);
+                if (df.vram_bytes() != vram_before_head + expected_full_vram) {
+                    std::fprintf(stderr, "FAIL %s rebind VRAM accounting: got delta=%llu want=%llu\n", hc.name,
+                                 (unsigned long long) (df.vram_bytes() - vram_before_head),
+                                 (unsigned long long) expected_full_vram);
+                    curated_ok = false;
+                    break;
+                }
+                // Out-of-range ID in bind_head must fail without corrupting prior binding VRAM accounting.
+                std::vector<int32_t> bad_ids = {0, ref.V};
+                std::string bad_err;
+                if (df.bind_head(hc.dev_ptr, hc.type, ref.V, bad_ids, bad_err)) {
+                    std::fprintf(stderr, "FAIL %s expected OOB draft_vocab rejection\n", hc.name);
+                    curated_ok = false;
+                    break;
+                }
+                if (df.vram_bytes() != vram_before_head + expected_full_vram) {
+                    std::fprintf(stderr, "FAIL %s failed bind_head mutated vram_bytes\n", hc.name);
+                    curated_ok = false;
+                    break;
+                }
+#endif
+                std::fprintf(stderr,
+                             "[PASS] %s: 7/7 high-ID tokens remapped, graph==non-graph, head_delta=%llu B\n",
+                             hc.name, (unsigned long long) (vram_curated - vram_before_head));
+            }
+            cudaFree(d_phead_f32);
+            cudaFree(d_phead_bf16);
+            cudaFree(d_phead_q8);
+            if (!curated_ok) {
+                cudaFree(d_emb);
+                cudaFree(d_head);
+                cudaFree(d_taps);
+                return false;
+            }
+        }
+
         cudaFree(d_emb);
         cudaFree(d_head);
         cudaFree(d_taps);
@@ -785,8 +983,8 @@ bool load_parity_case(const std::string& path, ParityCase& out, std::string& err
 }
 
 int run_real_mode(const std::string& model_dir, const std::string& gguf_path, const std::string& parity_path,
-                  const std::string& quant_str, bool cb_q4, int draft_vocab_n, int ctx_len, int n_new, int iters,
-                  int target_n_layer) {
+                  const std::string& quant_str, bool cb_q4, int draft_vocab_n, const std::string& draft_vocab_file,
+                  int ctx_len, int n_new, int iters, int target_n_layer) {
     // Load target token_embd & output.weight from GGUF if provided
     std::unique_ptr<strata::poly::Shards> shards;
     void* d_tok_embd = nullptr;
@@ -873,7 +1071,14 @@ int run_real_mode(const std::string& model_dir, const std::string& gguf_path, co
     }
 
     std::vector<int32_t> dvocab;
-    if (draft_vocab_n > 0 && draft_vocab_n < head_rows) {
+    if (!draft_vocab_file.empty()) {
+        std::string verr;
+        if (!strata::poly::load_draft_vocab_file(draft_vocab_file, head_rows, dvocab, verr)) {
+            std::fprintf(stderr, "FAIL draft-vocab-file: %s\n", verr.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "Loaded draft vocab file %s: %zu ids\n", draft_vocab_file.c_str(), dvocab.size());
+    } else if (draft_vocab_n > 0 && draft_vocab_n < head_rows) {
         dvocab.resize((size_t) draft_vocab_n);
         std::iota(dvocab.begin(), dvocab.end(), 0);
         // Ensure EOS (248044) is included if head_rows covers it
@@ -1048,7 +1253,7 @@ int run_real_mode(const std::string& model_dir, const std::string& gguf_path, co
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string model_dir, gguf_path, parity_path, quant_str = "all";
+    std::string model_dir, gguf_path, parity_path, quant_str = "all", draft_vocab_file;
     bool cb_q4 = false;
     int draft_vocab = 0, ctx_len = 512, n_new = 4, iters = 200, target_n_layer = 40;
     for (int i = 1; i < argc; ++i) {
@@ -1066,6 +1271,7 @@ int main(int argc, char** argv) {
         else if (a == "--quant") quant_str = next();
         else if (a == "--cb-q4") cb_q4 = true;
         else if (a == "--draft-vocab") draft_vocab = std::atoi(next().c_str());
+        else if (a == "--draft-vocab-file") draft_vocab_file = next();
         else if (a == "--ctx-len") ctx_len = std::atoi(next().c_str());
         else if (a == "--n-new") n_new = std::atoi(next().c_str());
         else if (a == "--iters") iters = std::atoi(next().c_str());
@@ -1081,6 +1287,6 @@ int main(int argc, char** argv) {
         if (ok) std::fprintf(stderr, "poly_dflash2_test: ALL SYNTHETIC TESTS PASSED\n");
         return ok ? 0 : 1;
     }
-    return run_real_mode(model_dir, gguf_path, parity_path, quant_str, cb_q4, draft_vocab, ctx_len, n_new, iters,
-                         target_n_layer);
+    return run_real_mode(model_dir, gguf_path, parity_path, quant_str, cb_q4, draft_vocab, draft_vocab_file, ctx_len,
+                         n_new, iters, target_n_layer);
 }

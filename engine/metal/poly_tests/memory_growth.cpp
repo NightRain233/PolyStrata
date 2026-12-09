@@ -1,3 +1,4 @@
+#include "draft_vocab.hpp"
 #include "engine.hpp"
 #include "gguf_types.hpp"
 #include "inkling2.hpp"
@@ -14,6 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
+#include <tuple>
 #include <vector>
 #include <unistd.h>
 
@@ -3281,6 +3283,558 @@ int main() {
             eng.host = 6 * GiB;
             require(eng.test_ram_experts_conflict(),
                     "64 GiB RAM with only 6 GiB available vs 8+3 GiB need should trigger tight_avail warning");
+        }
+        // Track B: Zero-copy indexed-row --draft-vocab-file (Qwen4 single-stream MTP, --batch-mtp on/auto,
+        // STRATA_QWEN4_DRAFT_VOCAB_FILE, F32 & Q8_0 heads, fast-fail validation, and zero GPU alloc when disabled).
+        {
+            namespace fs = std::filesystem;
+            using strata::poly::BatchMtpMode;
+            using strata::poly::Engine;
+            using strata::poly::Options;
+            using strata::poly::Qwen4;
+
+            struct ScopedEnv {
+                std::string key, old_val;
+                bool had = false;
+                ScopedEnv(const char* k, const char* v) : key(k) {
+                    if (const char* cur = std::getenv(k)) { had = true; old_val = cur; }
+                    if (v) setenv(key.c_str(), v, 1);
+                    else unsetenv(key.c_str());
+                }
+                ~ScopedEnv() {
+                    if (had) setenv(key.c_str(), old_val.c_str(), 1);
+                    else unsetenv(key.c_str());
+                }
+            };
+
+            struct TempDir {
+                fs::path path;
+                TempDir() {
+                    path = fs::temp_directory_path() / ("poly_metal_draft_vocab_" + std::to_string(getpid()));
+                    fs::remove_all(path);
+                    fs::create_directories(path);
+                }
+                ~TempDir() {
+                    std::error_code ec;
+                    fs::remove_all(path, ec);
+                }
+            } tmp;
+
+            // Minimal self-contained GGUF v3 builder (mirrors poly_regression_test.cpp)
+            struct MiniGguf {
+                struct Kv { std::string k; uint32_t t; std::vector<uint8_t> v; };
+                struct Tensor { std::string n; std::vector<uint64_t> dims; uint32_t t; std::vector<uint8_t> raw; };
+                std::vector<Kv> kvs;
+                std::vector<Tensor> tensors;
+
+                static void put_u32(std::vector<uint8_t>& b, uint32_t x) {
+                    const size_t o = b.size(); b.resize(o + 4); std::memcpy(b.data() + o, &x, 4);
+                }
+                static void put_u64(std::vector<uint8_t>& b, uint64_t x) {
+                    const size_t o = b.size(); b.resize(o + 8); std::memcpy(b.data() + o, &x, 8);
+                }
+                static void put_f32(std::vector<uint8_t>& b, float x) {
+                    const size_t o = b.size(); b.resize(o + 4); std::memcpy(b.data() + o, &x, 4);
+                }
+                static void put_str(std::vector<uint8_t>& b, const std::string& s) {
+                    put_u64(b, s.size()); b.insert(b.end(), s.begin(), s.end());
+                }
+                void add_str(const std::string& k, const std::string& s) {
+                    std::vector<uint8_t> v; put_str(v, s); kvs.push_back({k, 8u, std::move(v)});
+                }
+                void add_u32(const std::string& k, uint32_t x) {
+                    std::vector<uint8_t> v; put_u32(v, x); kvs.push_back({k, 4u, std::move(v)});
+                }
+                void add_f32(const std::string& k, float x) {
+                    std::vector<uint8_t> v; put_f32(v, x); kvs.push_back({k, 6u, std::move(v)});
+                }
+                void add_u32_arr(const std::string& k, const std::vector<uint32_t>& xs) {
+                    std::vector<uint8_t> v; put_u32(v, 4u); put_u64(v, xs.size());
+                    for (uint32_t x : xs) put_u32(v, x);
+                    kvs.push_back({k, 9u, std::move(v)});
+                }
+                void add_f32_tensor(const std::string& n, std::vector<uint64_t> dims, float fill) {
+                    size_t cnt = 1; for (uint64_t d : dims) cnt *= (size_t) d;
+                    std::vector<float> vals(cnt, fill);
+                    add_f32_data(n, std::move(dims), vals);
+                }
+                void add_f32_data(const std::string& n, std::vector<uint64_t> dims, const std::vector<float>& vals) {
+                    std::vector<uint8_t> raw(vals.size() * 4);
+                    if (!vals.empty()) std::memcpy(raw.data(), vals.data(), raw.size());
+                    tensors.push_back({n, std::move(dims), 0u, std::move(raw)});
+                }
+                void add_q8_0_zero(const std::string& n, std::vector<uint64_t> dims) {
+                    size_t rows = 1; for (size_t i = 1; i < dims.size(); ++i) rows *= (size_t) dims[i];
+                    const size_t nb = (size_t) dims[0] / 32u;
+                    tensors.push_back({n, std::move(dims), 8u, std::vector<uint8_t>(rows * nb * 34u, 0u)});
+                }
+                void add_q8_0_data(const std::string& n, std::vector<uint64_t> dims, const std::vector<float>& vals) {
+                    const size_t ni = (size_t) dims[0];
+                    size_t rows = 1; for (size_t i = 1; i < dims.size(); ++i) rows *= (size_t) dims[i];
+                    const size_t nb = ni / 32u;
+                    std::vector<uint8_t> raw(rows * nb * 34u, 0u);
+                    for (size_t r = 0; r < rows; ++r) {
+                        for (size_t b = 0; b < nb; ++b) {
+                            const float* xp = vals.data() + r * ni + b * 32u;
+                            float amax = 0.0f;
+                            for (size_t i = 0; i < 32u; ++i) amax = std::max(amax, std::fabs(xp[i]));
+                            const float d = amax / 127.0f;
+                            const float inv = d > 0.0f ? 1.0f / d : 0.0f;
+                            const _Float16 dh = _Float16(d);
+                            uint8_t* dst = raw.data() + (r * nb + b) * 34u;
+                            std::memcpy(dst, &dh, 2);
+                            for (size_t i = 0; i < 32u; ++i) {
+                                const int q = std::max(-127, std::min(127, (int) std::lrintf(xp[i] * inv)));
+                                dst[2 + i] = (uint8_t) (int8_t) q;
+                            }
+                        }
+                    }
+                    tensors.push_back({n, std::move(dims), 8u, std::move(raw)});
+                }
+                void write(const fs::path& out_path) const {
+                    std::vector<uint8_t> hdr;
+                    put_u32(hdr, 0x46554747u);
+                    put_u32(hdr, 3u);
+                    put_u64(hdr, tensors.size());
+                    put_u64(hdr, kvs.size());
+                    for (const auto& kv : kvs) {
+                        put_str(hdr, kv.k); put_u32(hdr, kv.t);
+                        hdr.insert(hdr.end(), kv.v.begin(), kv.v.end());
+                    }
+                    auto align32 = [](uint64_t x) { return (x + 31u) & ~uint64_t(31u); };
+                    uint64_t off = 0;
+                    for (const auto& t : tensors) {
+                        put_str(hdr, t.n); put_u32(hdr, (uint32_t) t.dims.size());
+                        for (uint64_t d : t.dims) put_u64(hdr, d);
+                        put_u32(hdr, t.t); put_u64(hdr, off);
+                        off = align32(off + t.raw.size());
+                    }
+                    while ((hdr.size() & 31u) != 0) hdr.push_back(0u);
+                    std::ofstream f(out_path, std::ios::binary | std::ios::trunc);
+                    require(bool(f), "failed to create synthetic GGUF");
+                    f.write(reinterpret_cast<const char*>(hdr.data()), (std::streamsize) hdr.size());
+                    uint64_t pos = 0;
+                    for (const auto& t : tensors) {
+                        if (!t.raw.empty()) f.write(reinterpret_cast<const char*>(t.raw.data()), (std::streamsize) t.raw.size());
+                        pos += t.raw.size();
+                        const uint64_t pad = align32(pos) - pos;
+                        if (pad) {
+                            const uint8_t zeros[32] = {};
+                            f.write(reinterpret_cast<const char*>(zeros), (std::streamsize) pad);
+                            pos += pad;
+                        }
+                    }
+                    require(bool(f), "failed writing synthetic GGUF");
+                }
+            };
+
+            auto write_synth_qwen4 = [&](const fs::path& model_path, bool q8_head) {
+                constexpr uint32_t kTrunk = 1, kNextn = 1, kAll = kTrunk + kNextn;
+                constexpr uint32_t kEmbd = 256, kVocab = 512, kHc = 4, kHcDim = kHc * kEmbd, kHcLr = 64;
+                constexpr uint32_t kExp = 4, kUsed = 2, kFfExp = 64, kFfShexp = 64;
+                constexpr uint32_t kHead = 2, kKv = 1, kDim = 64;
+                MiniGguf m;
+                m.add_str("general.architecture", "qwen4exp");
+                m.add_u32("qwen4exp.block_count", kAll);
+                m.add_u32("qwen4exp.nextn_predict_layers", kNextn);
+                m.add_u32("qwen4exp.embedding_length", kEmbd);
+                m.add_u32("qwen4exp.vocab_size", kVocab);
+                m.add_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
+                m.add_u32("qwen4exp.hyper_connection.count", kHc);
+                m.add_u32("qwen4exp.hyper_connection.low_rank", kHcLr);
+                m.add_u32("qwen4exp.expert_count", kExp);
+                m.add_u32("qwen4exp.expert_used_count", kUsed);
+                m.add_u32("qwen4exp.expert_feed_forward_length", kFfExp);
+                m.add_u32("qwen4exp.expert_shared_feed_forward_length", kFfShexp);
+                m.add_u32("qwen4exp.attention.head_count", kHead);
+                m.add_u32("qwen4exp.attention.head_count_kv", kKv);
+                m.add_u32("qwen4exp.attention.key_length", kDim);
+                m.add_u32("qwen4exp.attention.value_length", kDim);
+                m.add_f32("qwen4exp.rope.freq_base", 10000000.0f);
+                m.add_u32("qwen4exp.ssm.conv_kernel", 4u);
+                m.add_u32("qwen4exp.ssm.state_size", 32u);
+                m.add_u32("qwen4exp.ssm.group_count", 1u);
+                m.add_u32("qwen4exp.ssm.time_step_rank", 1u);
+                m.add_u32("qwen4exp.ssm.inner_size", 32u);
+                m.add_u32_arr("qwen4exp.attention.recurrent_layers", {0u, 0u});
+                m.add_u32_arr("qwen4exp.attention.compress_ratios", {0u, 0u});
+
+                std::vector<float> emb((size_t) kVocab * kEmbd, 0.25f);
+                m.add_f32_data("token_embd.weight", {kEmbd, kVocab}, emb);
+
+                std::vector<float> out_w((size_t) kVocab * kEmbd, 0.0f);
+                for (uint32_t i = 0; i < kEmbd; ++i) {
+                    out_w[(size_t) 17 * kEmbd + i] = 2.0f;    // global winner (full/prefix vocab)
+                    out_w[(size_t) 411 * kEmbd + i] = 1.25f;  // high-ID winner (>= n_vocab/2) when 17 absent
+                    out_w[(size_t) 5 * kEmbd + i] = 0.40f;    // low-ID runner-up
+                }
+                if (q8_head) m.add_q8_0_data("output.weight", {kEmbd, kVocab}, out_w);
+                else m.add_f32_data("output.weight", {kEmbd, kVocab}, out_w);
+
+                auto add_gr = [&](const std::string& prefix, bool need_inject) {
+                    m.add_f32_tensor(prefix + "_norm.weight", {kHcDim}, 1.0f);
+                    m.add_f32_tensor(prefix + "_down.weight", {kHcDim, kHcLr}, 0.0f);
+                    m.add_f32_tensor(prefix + "_up.weight", {kHcLr, kHcDim}, 0.0f);
+                    if (need_inject) m.add_f32_tensor(prefix + "_inject.weight", {kHcDim, kHc}, 0.0f);
+                };
+                add_gr("output_hc", false);
+                for (uint32_t il = 0; il < kAll; ++il) {
+                    const std::string p = "blk." + std::to_string(il) + ".";
+                    add_gr(p + "hc_attn", true);
+                    add_gr(p + "hc_ffn", true);
+                    m.add_q8_0_zero(p + "attn_q.weight", {kEmbd, 2u * kHead * kDim});
+                    m.add_q8_0_zero(p + "attn_k.weight", {kEmbd, kKv * kDim});
+                    m.add_q8_0_zero(p + "attn_v.weight", {kEmbd, kKv * kDim});
+                    m.add_f32_tensor(p + "attn_q_norm.weight", {kDim}, 1.0f);
+                    m.add_f32_tensor(p + "attn_k_norm.weight", {kDim}, 1.0f);
+                    m.add_q8_0_zero(p + "attn_output.weight", {kHead * kDim, kEmbd});
+                    m.add_f32_tensor(p + "ffn_gate_inp.weight", {kEmbd, kExp}, 0.0f);
+                    m.add_f32_tensor(p + "ffn_gate_inp_shexp.weight", {kEmbd}, 0.0f);
+                    m.add_q8_0_zero(p + "ffn_gate_shexp.weight", {kEmbd, kFfShexp});
+                    m.add_q8_0_zero(p + "ffn_up_shexp.weight", {kEmbd, kFfShexp});
+                    m.add_q8_0_zero(p + "ffn_down_shexp.weight", {kFfShexp, kEmbd});
+                    m.add_q8_0_zero(p + "ffn_gate_up_exps.weight", {kEmbd, 2u * kFfExp, kExp});
+                    m.add_q8_0_zero(p + "ffn_down_exps.weight", {kFfExp, kEmbd, kExp});
+                }
+                const std::string mp = "blk." + std::to_string(kTrunk) + ".";
+                std::vector<float> eh((size_t) kEmbd * (2u * kEmbd), 0.0f);
+                for (uint32_t i = 0; i < kEmbd; ++i) eh[(size_t) i * (2u * kEmbd) + i] = 1.0f;
+                m.add_f32_data(mp + "nextn.eh_proj.weight", {2u * kEmbd, kEmbd}, eh);
+                m.add_f32_tensor(mp + "nextn.enorm.weight", {kEmbd}, 1.0f);
+                m.add_f32_tensor(mp + "nextn.hnorm.weight", {kHcDim}, 1.0f);
+                add_gr(mp + "nextn.hc_head", false);
+                m.write(model_path);
+            };
+
+            auto write_synth_non_qwen4 = [&](const fs::path& model_path) {
+                constexpr uint32_t kEmbd = 64, kVocab = 64, kExp = 2, kUsed = 1, kFf = 32, kHead = 2, kKv = 1, kDim = 32;
+                MiniGguf m;
+                m.add_str("general.architecture", "qwen35moe");
+                m.add_u32("qwen35moe.block_count", 1u);
+                m.add_u32("qwen35moe.embedding_length", kEmbd);
+                m.add_u32("qwen35moe.vocab_size", kVocab);
+                m.add_f32("qwen35moe.attention.layer_norm_rms_epsilon", 1e-6f);
+                m.add_u32("qwen35moe.expert_count", kExp);
+                m.add_u32("qwen35moe.expert_used_count", kUsed);
+                m.add_u32("qwen35moe.expert_feed_forward_length", kFf);
+                m.add_u32("qwen35moe.expert_shared_feed_forward_length", kFf);
+                m.add_u32("qwen35moe.attention.head_count", kHead);
+                m.add_u32("qwen35moe.attention.head_count_kv", kKv);
+                m.add_u32("qwen35moe.attention.key_length", kDim);
+                m.add_u32("qwen35moe.attention.value_length", kDim);
+                m.add_f32("qwen35moe.rope.freq_base", 1000000.0f);
+                m.add_u32_arr("qwen35moe.rope.dimension_sections", {8u, 8u, 8u});
+                m.add_u32("qwen35moe.full_attention_interval", 1u);
+                m.add_u32("qwen35moe.ssm.conv_kernel", 4u);
+                m.add_u32("qwen35moe.ssm.state_size", 32u);
+                m.add_u32("qwen35moe.ssm.group_count", 1u);
+                m.add_u32("qwen35moe.ssm.time_step_rank", 1u);
+                m.add_u32("qwen35moe.ssm.inner_size", 32u);
+                m.add_f32_tensor("token_embd.weight", {kEmbd, kVocab}, 0.1f);
+                m.write(model_path);
+            };
+
+            auto write_ids = [](const fs::path& p, const std::vector<int32_t>& ids) {
+                std::ofstream f(p, std::ios::binary | std::ios::trunc);
+                f.write(reinterpret_cast<const char*>(ids.data()), (std::streamsize) (ids.size() * sizeof(int32_t)));
+            };
+
+            const fs::path q4_f32_path = tmp.path / "qwen4_f32.gguf";
+            const fs::path q4_q8_path = tmp.path / "qwen4_q8.gguf";
+            const fs::path non_q4_path = tmp.path / "qwen35_tiny.gguf";
+            write_synth_qwen4(q4_f32_path, false);
+            write_synth_qwen4(q4_q8_path, true);
+            write_synth_non_qwen4(non_q4_path);
+
+            // Unsorted non-contiguous curated vocab: excludes global winner 17, includes high-ID 411 (>= 256) & runner-up 5.
+            const std::vector<int32_t> cur_ids = {500, 411, 5, 0, 1, 2, 3, 4, 10, 20, 300, 511};
+            const fs::path vocab_cur = tmp.path / "curated.bin";
+            const fs::path vocab_empty = tmp.path / "empty.bin";
+            const fs::path vocab_mis = tmp.path / "misaligned.bin";
+            const fs::path vocab_big = tmp.path / "toobig.bin";
+            const fs::path vocab_neg = tmp.path / "neg.bin";
+            const fs::path vocab_oob = tmp.path / "oob.bin";
+            const fs::path vocab_dup = tmp.path / "dup.bin";
+            write_ids(vocab_cur, cur_ids);
+            { std::ofstream f(vocab_empty, std::ios::binary | std::ios::trunc); }
+            { std::ofstream f(vocab_mis, std::ios::binary | std::ios::trunc); const char b[5] = {1, 0, 0, 0, 2}; f.write(b, 5); }
+            { std::vector<int32_t> big(513); for (int i = 0; i < 513; ++i) big[(size_t) i] = i % 512; write_ids(vocab_big, big); }
+            write_ids(vocab_neg, {0, -1, 5});
+            write_ids(vocab_oob, {0, 5, 512});
+            write_ids(vocab_dup, {0, 411, 5, 411});
+
+            // 1. Direct loader validation + order preservation (must NOT sort!)
+            {
+                std::vector<int32_t> loaded;
+                std::string err;
+                require(strata::poly::load_draft_vocab_file(vocab_cur.string(), 512, loaded, err),
+                        "load_draft_vocab_file must accept valid curated file");
+                require(loaded == cur_ids, "load_draft_vocab_file must preserve exact file order (never sort)");
+                require(!strata::poly::load_draft_vocab_file("", 512, loaded, err), "reject empty path");
+                require(!strata::poly::load_draft_vocab_file(vocab_cur.string(), 0, loaded, err), "reject n_vocab <= 0");
+                require(!strata::poly::load_draft_vocab_file((tmp.path / "missing.bin").string(), 512, loaded, err), "reject missing");
+                require(!strata::poly::load_draft_vocab_file(vocab_empty.string(), 512, loaded, err), "reject empty file");
+                require(!strata::poly::load_draft_vocab_file(vocab_mis.string(), 512, loaded, err), "reject misaligned file");
+                require(!strata::poly::load_draft_vocab_file(vocab_big.string(), 512, loaded, err), "reject > n_vocab entries");
+                require(!strata::poly::load_draft_vocab_file(vocab_neg.string(), 512, loaded, err), "reject negative token id");
+                require(!strata::poly::load_draft_vocab_file(vocab_oob.string(), 512, loaded, err), "reject >= n_vocab token id");
+                require(!strata::poly::load_draft_vocab_file(vocab_dup.string(), 512, loaded, err), "reject duplicate token id");
+
+                // Validate real repo terminal/data/draft_vocab.bin if reachable
+                const fs::path repo_vocab = fs::path(__FILE__).parent_path().parent_path().parent_path().parent_path() /
+                                            "terminal" / "data" / "draft_vocab.bin";
+                if (fs::exists(repo_vocab)) {
+                    std::vector<int32_t> real_ids;
+                    require(strata::poly::load_draft_vocab_file(repo_vocab.string(), 248320, real_ids, err),
+                            "in-repo terminal/data/draft_vocab.bin must validate cleanly for Qwen4 n_vocab=248320");
+                    require(real_ids.size() == 106299, "draft_vocab.bin must contain 106,299 entries");
+                }
+            }
+
+            ScopedEnv e_vf("STRATA_QWEN4_DRAFT_VOCAB_FILE", nullptr);
+            ScopedEnv e_dv("STRATA_POLY_DF2_VOCAB", nullptr);
+
+            // 2. Test BOTH F32 and Q8_0 target output.weight E2E on Metal Qwen4 MTP (single-stream & --batch-mtp on/auto)
+            for (bool q8_head : {false, true}) {
+                const fs::path& mp = q8_head ? q4_q8_path : q4_f32_path;
+                auto base_opts = [&]() {
+                    Options o;
+                    o.model = mp.string();
+                    o.metal_balanced = false;
+                    o.max_context = 64;
+                    o.prompt_batch = 32;
+                    o.graphs = false;
+                    o.kv_grow = false;
+                    o.window = 4;
+                    return o;
+                };
+
+                // Baseline: --no-draft vs default-OFF MTP must be bit-exact on target eval() logits
+                std::vector<float> base_logits;
+                int32_t base_pick = -1;
+                {
+                    Options o = base_opts();
+                    o.draft = false;
+                    auto eng = Engine::open(o);
+                    const int32_t toks[2] = {1, 2};
+                    eng->eval(toks, 2, true);
+                    base_logits.assign(eng->logits(), eng->logits() + eng->n_vocab());
+                    base_pick = strata::poly::most_likely(base_logits.data(), (int) base_logits.size());
+                    require(base_pick == 17, "synthetic Qwen4 baseline target pick must be 17");
+                }
+                {
+                    Options o = base_opts();
+                    require(o.draft_vocab_file.empty(), "Options::draft_vocab_file must default empty (OFF)");
+                    auto eng = Engine::open(o);
+                    const int32_t toks[2] = {1, 2};
+                    eng->eval(toks, 2, true);
+                    require(std::memcmp(eng->logits(), base_logits.data(), base_logits.size() * sizeof(float)) == 0,
+                            "default-OFF Qwen4 MTP target logits must be bit-exact with --no-draft");
+                    float prob = 0.f;
+                    const int32_t g = eng->draft(base_pick, 0, &prob);
+                    require(g == 17, "default-OFF Qwen4 MTP must draft token 17");
+                    auto* q4 = dynamic_cast<Qwen4*>(eng.get());
+                    require(q4 && q4->mtp_curated_vocab_rows() == 0, "default-OFF MTP must not allocate mtp_dvocab_");
+                }
+
+                // Single-stream MTP with --draft-vocab-file: target logits bit-exact, MTP remaps to high-ID 411
+                {
+                    Options o = base_opts();
+                    o.draft_vocab_file = vocab_cur.string();
+                    auto eng = Engine::open(o);
+                    auto* q4 = dynamic_cast<Qwen4*>(eng.get());
+                    require(q4 && q4->mtp_curated_vocab_rows() == (int) cur_ids.size(),
+                            "--draft-vocab-file must populate mtp_dvocab_ with curated row count");
+                    const int32_t toks[2] = {1, 2};
+                    eng->eval(toks, 2, true);
+                    require(std::memcmp(eng->logits(), base_logits.data(), base_logits.size() * sizeof(float)) == 0,
+                            "--draft-vocab-file must keep target eval() logits 100% bit-exact");
+                    float prob0 = 0.f, prob1 = 0.f;
+                    const int32_t g0 = eng->draft(base_pick, 0, &prob0);
+                    const int32_t g1 = eng->draft(g0, 1, &prob1);
+                    require(g0 == 411 && g1 == 411 && prob0 > 0.f && prob1 > 0.f,
+                            "--draft-vocab-file single-stream MTP must remap draft picks to high-ID 411");
+                }
+
+                // Single-stream MTP with STRATA_QWEN4_DRAFT_VOCAB_FILE env var + CLI precedence over env var
+                {
+                    ScopedEnv sv("STRATA_QWEN4_DRAFT_VOCAB_FILE", vocab_cur.string().c_str());
+                    Options o = base_opts();
+                    auto eng = Engine::open(o);
+                    const int32_t toks[2] = {1, 2};
+                    eng->eval(toks, 2, true);
+                    require(std::memcmp(eng->logits(), base_logits.data(), base_logits.size() * sizeof(float)) == 0,
+                            "STRATA_QWEN4_DRAFT_VOCAB_FILE must keep target logits bit-exact");
+                    float prob = 0.f;
+                    require(eng->draft(base_pick, 0, &prob) == 411,
+                            "STRATA_QWEN4_DRAFT_VOCAB_FILE must remap single-stream MTP to 411");
+                }
+                {
+                    // CLI --draft-vocab-file takes precedence over STRATA_QWEN4_DRAFT_VOCAB_FILE
+                    ScopedEnv sv("STRATA_QWEN4_DRAFT_VOCAB_FILE", (tmp.path / "nonexistent_env.bin").string().c_str());
+                    Options o = base_opts();
+                    o.draft_vocab_file = vocab_cur.string();
+                    auto eng = Engine::open(o);
+                    const int32_t toks[2] = {1, 2};
+                    eng->eval(toks, 2, true);
+                    float prob = 0.f;
+                    require(eng->draft(base_pick, 0, &prob) == 411,
+                            "CLI --draft-vocab-file must take precedence over STRATA_QWEN4_DRAFT_VOCAB_FILE");
+                }
+
+                // --batch-mtp on AND --batch-mtp auto with --draft-vocab-file and STRATA_QWEN4_DRAFT_VOCAB_FILE
+                for (BatchMtpMode mode : {BatchMtpMode::kOn, BatchMtpMode::kAuto}) {
+                    for (bool use_env : {false, true}) {
+                        ScopedEnv sv("STRATA_QWEN4_DRAFT_VOCAB_FILE", use_env ? vocab_cur.string().c_str() : nullptr);
+                        Options o = base_opts();
+                        o.batch = 2;
+                        o.batch_mtp = true;
+                        o.batch_mtp_mode = mode;
+                        if (!use_env) o.draft_vocab_file = vocab_cur.string();
+                        auto eng = Engine::open(o);
+                        require(eng->steps_guesses(), "Qwen4 --batch-mtp on/auto must report steps_guesses() == true");
+                        const int32_t toks[2] = {1, 2};
+                        eng->bind(0); eng->eval(toks, 2, true);
+                        require(std::memcmp(eng->logits(), base_logits.data(), base_logits.size() * sizeof(float)) == 0,
+                                "--batch-mtp curated vocab seq 0 target logits must be bit-exact");
+                        eng->bind(1); eng->eval(toks, 2, true);
+                        require(std::memcmp(eng->logits(), base_logits.data(), base_logits.size() * sizeof(float)) == 0,
+                                "--batch-mtp curated vocab seq 1 target logits must be bit-exact");
+                        const int seqs[2] = {0, 1};
+                        const int32_t cur_toks[2] = {base_pick, base_pick};
+                        int32_t guesses[2] = {-1, -1};
+                        eng->draft_many(seqs, cur_toks, 2, guesses);
+                        require(guesses[0] == 411 && guesses[1] == 411,
+                                "--batch-mtp draft_many() must remap both sequences to high-ID 411");
+                        // Exercise step() with guesses + keep_step() end-to-end
+                        eng->step(seqs, cur_toks, 2, guesses);
+                        const int kept[2] = {1, 2};
+                        eng->keep_step(kept);
+                    }
+                }
+
+                // Partial-cache Metal doorbell path (STRATA_GPU_EXPERTS=1, defer_rank=0) with curated vocab:
+                // covers both single-stream draft() and --batch-mtp auto draft_many() single-submit doorbell ordering.
+                if (q8_head) {
+                    ScopedEnv sge("STRATA_GPU_EXPERTS", "1");
+                    {
+                        Options o = base_opts();
+                        o.draft_vocab_file = vocab_cur.string();
+                        o.defer_rank = 0;
+                        auto eng = Engine::open(o);
+                        const int32_t toks[2] = {1, 2};
+                        eng->eval(toks, 2, true);
+                        require(std::memcmp(eng->logits(), base_logits.data(), base_logits.size() * sizeof(float)) == 0,
+                                "partial-cache doorbell single-stream target logits must be bit-exact");
+                        float prob = 0.f;
+                        require(eng->draft(base_pick, 0, &prob) == 411 && prob > 0.f,
+                                "partial-cache doorbell single-stream draft() must remap to 411");
+                    }
+                    {
+                        Options o = base_opts();
+                        o.batch = 2;
+                        o.batch_mtp = true;
+                        o.batch_mtp_mode = BatchMtpMode::kAuto;
+                        o.defer_rank = 0;
+                        o.draft_vocab_file = vocab_cur.string();
+                        auto eng = Engine::open(o);
+                        const int32_t toks[2] = {1, 2};
+                        eng->bind(0); eng->eval(toks, 2, true);
+                        eng->bind(1); eng->eval(toks, 2, true);
+                        const int seqs[2] = {0, 1};
+                        const int32_t cur_toks[2] = {base_pick, base_pick};
+                        int32_t guesses[2] = {-1, -1};
+                        eng->draft_many(seqs, cur_toks, 2, guesses);
+                        require(guesses[0] == 411 && guesses[1] == 411,
+                                "partial-cache doorbell --batch-mtp auto draft_many() must remap both seqs to 411");
+                    }
+                }
+            }
+
+            // 3. Zero GPU allocation when --no-draft or --window 1 with valid --draft-vocab-file
+            {
+                auto measure_used = [](const Options& o) -> size_t {
+                    size_t free0 = 0, tot0 = 0, free1 = 0, tot1 = 0;
+                    ck(g::device_synchronize());
+                    ck(g::mem_get_info(&free0, &tot0));
+                    auto eng = Engine::open(o);
+                    auto* q4 = dynamic_cast<Qwen4*>(eng.get());
+                    require(q4 && q4->mtp_curated_vocab_rows() == 0,
+                            "--no-draft / --window 1 must NOT allocate mtp_dvocab_");
+                    ck(g::device_synchronize());
+                    ck(g::mem_get_info(&free1, &tot1));
+                    const size_t used0 = tot0 > free0 ? tot0 - free0 : 0;
+                    const size_t used1 = tot1 > free1 ? tot1 - free1 : 0;
+                    return used1 > used0 ? used1 - used0 : 0;
+                };
+                for (bool use_no_draft : {true, false}) {
+                    Options o0;
+                    o0.model = q4_f32_path.string();
+                    o0.metal_balanced = false;
+                    o0.max_context = 64; o0.prompt_batch = 32; o0.graphs = false; o0.kv_grow = false;
+                    if (use_no_draft) { o0.draft = false; o0.window = 4; }
+                    else { o0.draft = true; o0.window = 1; }
+                    Options o1 = o0;
+                    o1.draft_vocab_file = vocab_cur.string();
+                    const size_t b0 = measure_used(o0);
+                    const size_t b1 = measure_used(o1);
+                    require(b1 == b0, "valid --draft-vocab-file with --no-draft / --window 1 must allocate 0 extra GPU bytes");
+                }
+            }
+
+            // 4. Fast-fail checks: non-qwen4exp, flag/env conflicts, invalid files (including with --no-draft / --window 1)
+            auto expect_reject = [&](const Options& o, const char* substr, const char* label) {
+                bool ok = false;
+                try {
+                    (void) Engine::open(o);
+                } catch (const std::exception& e) {
+                    ok = std::string(e.what()).find(substr) != std::string::npos;
+                    if (!ok) std::fprintf(stderr, "unexpected error for %s: %s\n", label, e.what());
+                }
+                require(ok, label);
+            };
+            {
+                Options o;
+                o.model = non_q4_path.string();
+                o.max_context = 64; o.prompt_batch = 32; o.graphs = false; o.kv_grow = false;
+                o.draft_vocab_file = vocab_cur.string();
+                expect_reject(o, "supported only for qwen4exp", "reject --draft-vocab-file on non-qwen4exp");
+            }
+            {
+                Options o;
+                o.model = q4_f32_path.string();
+                o.max_context = 64; o.prompt_batch = 32; o.graphs = false; o.kv_grow = false;
+                o.draft_vocab_file = vocab_cur.string();
+                o.draft_vocab = 128;
+                expect_reject(o, "cannot be combined with --draft-vocab", "reject --draft-vocab-file + --draft-vocab");
+            }
+            {
+                ScopedEnv sdv("STRATA_POLY_DF2_VOCAB", "128");
+                Options o;
+                o.model = q4_f32_path.string();
+                o.max_context = 64; o.prompt_batch = 32; o.graphs = false; o.kv_grow = false;
+                o.draft_vocab_file = vocab_cur.string();
+                expect_reject(o, "cannot be combined with STRATA_POLY_DF2_VOCAB",
+                              "reject --draft-vocab-file + STRATA_POLY_DF2_VOCAB");
+            }
+            for (auto [bad_path, substr, label] : std::vector<std::tuple<std::string, const char*, const char*>>{
+                     {(tmp.path / "missing.bin").string(), "cannot open draft vocabulary file", "reject missing file"},
+                     {vocab_empty.string(), "is empty", "reject empty file"},
+                     {vocab_mis.string(), "multiple of 4", "reject misaligned file"},
+                     {vocab_big.string(), "exceeding model vocabulary size", "reject too-large file"},
+                     {vocab_neg.string(), "out-of-range token id", "reject negative id"},
+                     {vocab_oob.string(), "out-of-range token id", "reject OOB id"},
+                     {vocab_dup.string(), "duplicate token id", "reject duplicate id"}}) {
+                for (int mode = 0; mode < 3; ++mode) {
+                    Options o;
+                    o.model = q4_f32_path.string();
+                    o.max_context = 64; o.prompt_batch = 32; o.graphs = false; o.kv_grow = false;
+                    o.draft_vocab_file = bad_path;
+                    if (mode == 1) o.draft = false;      // must still fast-fail under --no-draft!
+                    else if (mode == 2) o.window = 1;    // must still fast-fail under --window 1!
+                    expect_reject(o, substr, label);
+                }
+            }
         }
         std::puts("Metal KV growth, rollback, graphs, sequences and memory reserve: OK");
     } catch (const std::exception& e) { std::fprintf(stderr, "%s\n", e.what()); return 1; }

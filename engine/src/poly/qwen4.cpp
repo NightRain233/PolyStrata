@@ -2,6 +2,7 @@
 // Reference: llama.cpp src/models/qwen4exp.cpp and src/llama-memory-hybrid-idx.cpp.
 #include "qwen4.hpp"
 
+#include "draft_vocab.hpp"
 #include "fattn.hpp"
 #include "gguf_types.hpp"
 #include "mmq.hpp"
@@ -158,6 +159,8 @@ void Qwen4::begin_pass() {
     ple_extra_off_ = 0;
     out_hc_ = {};
     d_hc_head_ = {};
+    mtp_dvocab_ = nullptr;
+    mtp_head_rows_ = 0;
     full_snaps_ = false;
 }
 
@@ -373,6 +376,7 @@ void Qwen4::load_geometry() {
                                      "suffix), not \"" + opt_.dense_requant + "\"");
         guess_type_ = dense_type_;
     }
+    validate_draft_head_options();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     // Enable B6=2 (bitwise-exact 2-row-per-block multi-column MMVQ for Q4_K/Q5_K/Q6_K/IQ4_XS) on CUDA unless the user
     // explicitly set STRATA_B6_MMVQ_ROWS; measured +4-5% on Qwen4 DFlash2 with 0 extra VRAM.
@@ -494,6 +498,36 @@ void Qwen4::load_layer(int il) {
     }
 }
 
+void Qwen4::validate_draft_head_options() {
+    draft_vocab_file_.clear();
+    draft_vocab_ids_.clear();
+
+    const char* env_vf = std::getenv("STRATA_QWEN4_DRAFT_VOCAB_FILE");
+    draft_vocab_file_ = !opt_.draft_vocab_file.empty() ? opt_.draft_vocab_file : (env_vf && *env_vf ? env_vf : "");
+
+    const char* env_dv = std::getenv("STRATA_POLY_DF2_VOCAB");
+    const bool df2_vocab_env_on = (env_dv && *env_dv);
+
+    if (!draft_vocab_file_.empty() && opt_.draft_vocab >= 0)
+        throw std::runtime_error(
+            "qwen4: --draft-vocab-file / STRATA_QWEN4_DRAFT_VOCAB_FILE cannot be combined with --draft-vocab");
+    if (!draft_vocab_file_.empty() && df2_vocab_env_on)
+        throw std::runtime_error(
+            "qwen4: --draft-vocab-file / STRATA_QWEN4_DRAFT_VOCAB_FILE cannot be combined with STRATA_POLY_DF2_VOCAB");
+
+    if (!draft_vocab_file_.empty()) {
+        std::string err;
+        if (!load_draft_vocab_file(draft_vocab_file_, n_vocab_, draft_vocab_ids_, err))
+            throw std::runtime_error("qwen4: " + err);
+    }
+
+#if !defined(STRATA_GPU_METAL)
+    if (!draft_vocab_ids_.empty() && (opt_.draft_model.empty() || dg_ != nullptr))
+        throw std::runtime_error(
+            "qwen4: --draft-vocab-file / STRATA_QWEN4_DRAFT_VOCAB_FILE with MTP requires Metal on this branch");
+#endif
+}
+
 void Qwen4::load_drafter() {
     check_draft_block();
     auto part = [&](const char* n, int64_t a, int64_t b, Want w) {
@@ -503,6 +537,37 @@ void Qwen4::load_drafter() {
     d_enorm_ = part("nextn.enorm.weight", n_embd_, 1, kF32);
     d_hnorm_ = load_hc_norm(tensor(n_layer_, "nextn.hnorm.weight"), blk(n_layer_, "nextn.hnorm.weight"));
     d_hc_head_ = load_gr(n_layer_, "nextn.hc_head", false);
+#if defined(STRATA_GPU_METAL)
+    // Pass 1 only (output_.p is populated after dense_ allocation). Only allocate the zero-copy index table when
+    // the embedded or standalone-GGUF MTP block is active (not when --no-draft, --window 1, or DFlash2 is active).
+    const bool mtp_active = opt_.draft && opt_.window != 1 && (opt_.draft_model.empty() || dg_ != nullptr);
+    if (mtp_active && output_.p && !draft_vocab_ids_.empty()) {
+        if (output_.type != kTypeF32 && output_.type != kTypeBF16 &&
+            !kernels::native_mmvq_supported((int) output_.type))
+            throw std::runtime_error("qwen4: --draft-vocab-file unsupported output.weight GGUF type " +
+                                     std::to_string(output_.type));
+        const size_t dv_bytes = draft_vocab_ids_.size() * sizeof(int32_t);
+        mtp_dvocab_ = (int32_t*) dmalloc(dv_bytes, "MTP curated draft vocab");
+        h2d(mtp_dvocab_, draft_vocab_ids_.data(), dv_bytes);
+        mtp_head_rows_ = (int) draft_vocab_ids_.size();
+        std::fprintf(stderr,
+                     "strata-poly: qwen4: MTP curated draft vocab (%d/%d rows, zero-copy indexed, %.2f MiB index; "
+                     "target output.weight untouched)\n",
+                     mtp_head_rows_, n_vocab_, (double) dv_bytes / 1048576.0);
+    }
+#endif
+}
+
+bool Qwen4::pick_guess(Likeliest* out) {
+#if defined(STRATA_GPU_METAL)
+    if (mtp_dvocab_) {
+        likeliest_remap(logits_, mtp_head_rows_, mtp_dvocab_, out, st_);
+        return true;
+    }
+#else
+    (void) out;
+#endif
+    return false;
 }
 
 void Qwen4::load_block_drafter() {
@@ -544,17 +609,22 @@ void Qwen4::load_block_drafter() {
             err))
         throw std::runtime_error("failed to bind DFlash2 embeddings: " + err);
 
-    int64_t head_rows = n_vocab_;
-    if (const char* dv = std::getenv("STRATA_POLY_DF2_VOCAB"); dv && *dv) {
+    int64_t bind_rows = n_vocab_;
+    int64_t active_rows = n_vocab_;
+    if (!draft_vocab_ids_.empty()) {
+        bind_rows = n_vocab_;
+        active_rows = (int64_t) draft_vocab_ids_.size();
+    } else if (const char* dv = std::getenv("STRATA_POLY_DF2_VOCAB"); dv && *dv) {
         const int v = std::atoi(dv);
-        if (v > 0 && v < n_vocab_) head_rows = v;
+        if (v > 0 && v < n_vocab_) bind_rows = active_rows = v;
     } else if (opt_.draft_vocab > 0 && opt_.draft_vocab < n_vocab_) {
-        head_rows = opt_.draft_vocab;
+        bind_rows = active_rows = opt_.draft_vocab;
     } else if (opt_.draft_vocab < 0) {
-        head_rows = Engine::draft_rows();
+        bind_rows = active_rows = Engine::draft_rows();
     }
-    // Slice output_.p in-place to the first head_rows tokens (zero extra head VRAM).
-    if (!d->bind_head(output_.p, output_.type, head_rows, {}, err, output_.scale))
+    // Without draft_vocab_ids_, slices output_.p in-place (zero extra head VRAM).
+    // With draft_vocab_ids_, Metal uses zero-copy indexed-row GEMV (~0.41 MiB index) leaving target output_.p untouched.
+    if (!d->bind_head(output_.p, output_.type, bind_rows, draft_vocab_ids_, err, output_.scale))
         throw std::runtime_error("failed to bind DFlash2 LM head: " + err);
 
     opt_.window = std::min(opt_.window, d->block_size());
@@ -585,11 +655,11 @@ void Qwen4::load_block_drafter() {
     df2_ring_dirty_ = false;
 
     std::fprintf(stderr,
-                 "strata-poly: DFlash2 drafter loaded (%s, %d layers, block=%d, taps=%d, head_vocab=%lld/%d, "
+                 "strata-poly: DFlash2 drafter loaded (%s, %d layers, block=%d, taps=%d, head_vocab=%lld/%d%s, "
                  "causal=%d, %.1f MiB VRAM, capture=%.1f ms)\n",
                  d->weight_quant_name(), d->config().num_layers, d->block_size(), d->n_taps(),
-                 (long long) head_rows, n_vocab_, d->is_causal() ? 1 : 0,
-                 (double) d->vram_bytes() / 1048576.0, d->ms_capture);
+                 (long long) active_rows, n_vocab_, !draft_vocab_ids_.empty() ? " (file)" : "",
+                 d->is_causal() ? 1 : 0, (double) d->vram_bytes() / 1048576.0, d->ms_capture);
     df2_ = std::move(d);
 #if !defined(STRATA_GPU_METAL)
     if (opt_.window > kSnapPlaces + 1) {
@@ -3706,11 +3776,20 @@ void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likelie
 #endif
         q4_gr_write(r_, fo_, gr_inj_ffn_, n_embd_, hc_, m, st_);
         gr_read(d_hc_head_, r_, xn_, xq_, nullptr, m);
-        Dev head = output_;
-        head.n_out = Engine::draft_rows();
-        lin(head, xn_, wlogits_, m, xq_);
-        finish_logits(wlogits_, m);
-        likeliest_rows(wlogits_, head.n_out, m, out + off, st_);
+#if defined(STRATA_GPU_METAL)
+        if (mtp_dvocab_) {
+            lin_indexed(output_, mtp_dvocab_, mtp_head_rows_, xn_, wlogits_, m, xq_);
+            finish_logits(wlogits_, m);
+            likeliest_rows_remap(wlogits_, mtp_head_rows_, m, mtp_dvocab_, out + off, st_);
+        } else
+#endif
+        {
+            Dev head = output_;
+            head.n_out = Engine::draft_rows();
+            lin(head, xn_, wlogits_, m, xq_);
+            finish_logits(wlogits_, m);
+            likeliest_rows(wlogits_, head.n_out, m, out + off, st_);
+        }
 #if defined(STRATA_GPU_METAL)
         if (draft_bell_pending_) {
             draft_bell_pending_ = false;
@@ -3783,6 +3862,13 @@ void Qwen4::draft_step(int32_t token, int i) {
     copy2(r_, own, hc_dim_, nullptr, nullptr, 0, st_);
     // Final MTP head collapses 4 streams via nextn.hc_head_* then projects via shared output.weight
     gr_read(d_hc_head_, r_, xn_, xq_, nullptr, 1);
+#if defined(STRATA_GPU_METAL)
+    if (mtp_dvocab_) {
+        lin_indexed(output_, mtp_dvocab_, mtp_head_rows_, xn_, logits_, 1, xq_);
+        finish_logits(logits_, 1);
+        return;
+    }
+#endif
     Dev head = output_;
     head.n_out = Engine::draft_rows();
     lin(head, xn_, logits_, 1, xq_);

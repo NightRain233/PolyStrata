@@ -42542,6 +42542,40 @@
    "retired_in": "0.2.16"
   },
   {
+   "name": "STRATA_QWEN4_DRAFT_VOCAB_FILE",
+   "backends": [
+    "cuda-hip",
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 505,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": "v0.2.20",
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "PATH: Qwen4 (qwen4exp) loads a raw little-endian int32 curated draft vocabulary (such as terminal/data/draft_vocab.bin, 106,299 EN+CJK tokens covering all Han tokens in 99K-151K+ and control tokens >=248000) and scores it via zero-copy indexed-row GEMV on Metal (both single-stream MTP, --batch-mtp, and DFlash2; ~0.41 MiB index buffer, target output.weight untouched; same as --draft-vocab-file; mutually exclusive with --draft-vocab and STRATA_POLY_DF2_VOCAB). Off by default (engine/src/poly/qwen4.cpp, draft_vocab.hpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_RAM_ADAPT",
    "backends": [
     "cuda-hip"

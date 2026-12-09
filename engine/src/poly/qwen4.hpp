@@ -38,6 +38,7 @@ public:
     void save_card_rows(int64_t first, int64_t n, uint8_t* dst) override;
     void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) override;
     bool sees() const override { return true; }
+    int mtp_curated_vocab_rows() const { return mtp_dvocab_ ? mtp_head_rows_ : 0; }
 
 protected:
     using Engine::draft_rows;
@@ -74,6 +75,7 @@ protected:
     void draft_rows(const int32_t* tokens, int first, int n) override;
     void draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out) override;
     void draft_step(int32_t token, int i) override;
+    bool pick_guess(Likeliest* out) override;
     size_t recurrent_floats() const override;
     bool snaps_spread() const override { return !full_snaps_; }
     bool whole_pdl() const override { return true; }
@@ -254,6 +256,7 @@ private:
     const int32_t* turns(int64_t pos, int n, int64_t* first);
     const int32_t* block_turns(int64_t pos, int n, int idx_block);
     void draft_input_q4(const int32_t* tokens, int64_t row, const float* h, int n, bool synced_metal = false);
+    void validate_draft_head_options();
     void flush_df2_pending();
     void upload_df2_ring(int64_t pos0, int64_t n);
     bool fuse_sh_gate(const Layer& L, int il, int n) const;
@@ -393,6 +396,12 @@ private:
     // Opt-in load-time dense weight requantization (--dense-requant)
     uint32_t dense_type_ = 0;
     bool dense_requant_head_ = false;
+
+    // Opt-in curated draft vocabulary (--draft-vocab-file / STRATA_QWEN4_DRAFT_VOCAB_FILE)
+    std::string draft_vocab_file_;
+    std::vector<int32_t> draft_vocab_ids_;
+    int32_t* mtp_dvocab_ = nullptr;
+    int mtp_head_rows_ = 0;
 };
 
 }  // namespace strata::poly

@@ -145,6 +145,8 @@ struct Options {
     bool draft = true;            ///< run the block that guesses ahead, when there is one and window is above 1
     int draft_vocab = -1;         ///< the guesses come from the vocabulary's first this many tokens; 0: all of it;
                                   ///< -1: as many as the architecture's vocabulary has in order of use (guess_vocab())
+    std::string draft_vocab_file; ///< opt-in curated draft vocabulary file (raw little-endian int32 token IDs, e.g.
+                                  ///< terminal/data/draft_vocab.bin; qwen4exp); empty = off (byte-identical default)
     std::string draft_model;      ///< a file of the same model to take that block from, when the model's has none;
                                   ///< for an architecture that guesses with a model of its own, that model's file
     int tail_skip = 0;            ///< a routed expert outside VRAM that every token of a call ranks this far down or
@@ -645,6 +647,12 @@ protected:
     /// model's output for the token before pos(); the second is this step's to leave and the next step's to read.
     /// The engine's own runs the draft block.
     virtual void draft_step(int32_t token, int i);
+    /// Optional architecture override for picking the draft token from logits_ after draft_step().
+    /// Returns true if *out was written on st_; false falls back to likeliest(logits_, draft_rows(), out, st_).
+    virtual bool pick_guess(Likeliest* out) {
+        (void) out;
+        return false;
+    }
     /// The floats of every recurrent layer's state together.  They are state_'s first.
     virtual size_t recurrent_floats() const = 0;
     /// Whether the recurrent layers leave their state after any tokens of a call, and not only after its first
@@ -970,6 +978,11 @@ protected:
     bool input(int32_t token, int64_t row, float* dst) const;
     void embed_rows(const int32_t* tokens, int64_t pos, int n, float* rows) const;
     void lin(const Dev& w, const float* x, float* y, int n, const void* xq = nullptr, int rows_per_x = 0);
+#if defined(STRATA_GPU_METAL)
+    /// Zero-copy indexed-row projection `y[t][o] = w[row_ids[o]] . x[t]` for `o` in `[0, n_out)`, leaving `w` untouched.
+    void lin_indexed(const Dev& w, const int32_t* row_ids, int n_out, const float* x, float* y, int n,
+                     const void* xq = nullptr);
+#endif
     void lin_half(const Dev& w, const float* x, float* y, int n, const void* x_h, int rows_per_x = 0);
     /// lin(w1 -> y1) and lin(w2 -> y2) of one input, in one launch where the two are Q8_0 of one shape.
     void lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, float* y2, int n, const void* xq);

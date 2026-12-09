@@ -42,13 +42,14 @@ kernel void poly_gemv(constant BasicArgs& a [[buffer(0)]], uint2 group [[threadg
     const uint nt = shape.x;
     threadgroup float partial[32];
     const ulong o = group.x, token = group.y;
+    const ulong src_o = a.p[3] ? ulong(reinterpret_cast<device const int*>(a.p[3])[o]) : o;
     device const float* x = a.p[1] + (token * (a.rows / a.stride) + o / a.stride) * a.n;
     float acc = 0;
     if (a.kind) {
-        device const ushort* w = reinterpret_cast<device const ushort*>(a.p[0]) + o * a.n;
+        device const ushort* w = reinterpret_cast<device const ushort*>(a.p[0]) + src_o * a.n;
         for (int i = tid; i < a.n; i += nt) acc += as_type<float>(uint(w[i]) << 16) * x[i];
     } else {
-        device const float* w = a.p[0] + o * a.n;
+        device const float* w = a.p[0] + src_o * a.n;
         for (int i = tid; i < a.n; i += nt) acc += w[i] * x[i];
     }
     for (uint k = 16; k; k >>= 1) acc += simd_shuffle_xor(acc, k);
@@ -66,10 +67,11 @@ kernel void poly_gemv_v4_1(constant BasicArgs& a [[buffer(0)]], uint o [[threadg
     threadgroup float partial[4];
     const uint warp = tid >> 5u, lane = tid & 31u;
     const int n4 = a.n >> 2;
+    const ulong src_o = a.p[3] ? ulong(reinterpret_cast<device const int*>(a.p[3])[o]) : ulong(o);
     device const float4* x4 = reinterpret_cast<device const float4*>(a.p[1]);
     float acc = 0.0f;
     if (a.kind) {
-        device const ushort4* w4 = reinterpret_cast<device const ushort4*>(a.p[0]) + ulong(o) * ulong(n4);
+        device const ushort4* w4 = reinterpret_cast<device const ushort4*>(a.p[0]) + src_o * ulong(n4);
         for (int i = int(tid); i < n4; i += 128) {
             const ushort4 u = w4[i];
             const float4 wf = float4(as_type<float>(uint(u.x) << 16), as_type<float>(uint(u.y) << 16),
@@ -77,7 +79,7 @@ kernel void poly_gemv_v4_1(constant BasicArgs& a [[buffer(0)]], uint o [[threadg
             acc += dot(wf, x4[i]);
         }
     } else {
-        device const float4* w4 = reinterpret_cast<device const float4*>(a.p[0]) + ulong(o) * ulong(n4);
+        device const float4* w4 = reinterpret_cast<device const float4*>(a.p[0]) + src_o * ulong(n4);
         for (int i = int(tid); i < n4; i += 128) acc += dot(w4[i], x4[i]);
     }
     const float ws = simd_sum(acc);
@@ -93,12 +95,13 @@ kernel void poly_gemv_v4_r_t(constant BasicArgs& a [[buffer(0)]], uint o [[threa
     const uint warp = tid >> 5u, lane = tid & 31u;
     const int n4 = a.n >> 2;
     const int ntok = int(a.count);
+    const ulong src_o = a.p[3] ? ulong(reinterpret_cast<device const int*>(a.p[3])[o]) : ulong(o);
     device const float4* x4 = reinterpret_cast<device const float4*>(a.p[1]);
     float acc[MAXR];
 #pragma clang loop unroll(full)
     for (int t = 0; t < MAXR; ++t) acc[t] = 0.0f;
     if (a.kind) {
-        device const ushort4* w4 = reinterpret_cast<device const ushort4*>(a.p[0]) + ulong(o) * ulong(n4);
+        device const ushort4* w4 = reinterpret_cast<device const ushort4*>(a.p[0]) + src_o * ulong(n4);
         for (int i = int(tid); i < n4; i += 128) {
             const ushort4 u = w4[i];
             const float4 wf = float4(as_type<float>(uint(u.x) << 16), as_type<float>(uint(u.y) << 16),
@@ -109,7 +112,7 @@ kernel void poly_gemv_v4_r_t(constant BasicArgs& a [[buffer(0)]], uint o [[threa
             }
         }
     } else {
-        device const float4* w4 = reinterpret_cast<device const float4*>(a.p[0]) + ulong(o) * ulong(n4);
+        device const float4* w4 = reinterpret_cast<device const float4*>(a.p[0]) + src_o * ulong(n4);
         for (int i = int(tid); i < n4; i += 128) {
             const float4 wf = w4[i];
 #pragma clang loop unroll(full)
@@ -569,7 +572,8 @@ kernel void poly_likeliest(constant BasicArgs& a [[buffer(0)]], uint row [[threa
     sum = 0;
     at = a.n;
     for (uint g = 0; g < groups; ++g) { sum += ts[g]; at = min(at, ta[g]); }
-    reinterpret_cast<device int*>(out)[0] = at < a.n ? at : 0;
+    const int idx = at < a.n ? at : 0;
+    reinterpret_cast<device int*>(out)[0] = a.p[2] ? reinterpret_cast<device const int*>(a.p[2])[idx] : idx;
     out[1] = 1.0f / sum;
 }
 

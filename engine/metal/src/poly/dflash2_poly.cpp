@@ -412,6 +412,7 @@ struct DFlash2Drafter::Impl {
     bool graphs_on = true;
     int device = -1;
     uint64_t vram = 0;
+    uint64_t head_vram = 0;
     int ndraft = 7;
 
     uint8_t* blob = nullptr;
@@ -439,7 +440,6 @@ struct DFlash2Drafter::Impl {
     int64_t n_dvocab = 0;
     float head_scale = 1.0f;
     int32_t* dvocab = nullptr;
-    uint8_t* dhead = nullptr;
 
     cudaStream_t cs = nullptr;
     cudaEvent_t ev_a = nullptr;
@@ -523,7 +523,6 @@ struct DFlash2Drafter::Impl {
         fr(mask_emb_dev); mask_emb_dev = nullptr;
         if (h_anchor_emb) { cudaFreeHost(h_anchor_emb); h_anchor_emb = nullptr; m_anchor_emb = nullptr; }
         fr(dvocab); dvocab = nullptr;
-        fr(dhead); dhead = nullptr;
         fr(d_meta); d_meta = nullptr;
         if (h_meta) { cudaFreeHost(h_meta); h_meta = nullptr; m_meta = nullptr; }
         if (h_out) { cudaFreeHost(h_out); h_out = nullptr; out_tok = nullptr; out_prob = nullptr; }
@@ -559,6 +558,7 @@ struct DFlash2Drafter::Impl {
         bound_head = false;
         device = -1;
         vram = 0;
+        head_vram = 0;
     }
 
     ~Impl() { release_all(); }
@@ -1023,14 +1023,28 @@ struct DFlash2Drafter::Impl {
             }
 
             if (head_type == 0u) {
-                gemv_f32(static_cast<const float*>(head_w), mask_rows, logits, N, (int) n_dvocab, (int) n_dvocab,
-                         ndraft, st);
+                if (dvocab) {
+                    gemv_f32_indexed(static_cast<const float*>(head_w), dvocab, mask_rows, logits, N, (int) n_dvocab,
+                                     ndraft, st);
+                } else {
+                    gemv_f32(static_cast<const float*>(head_w), mask_rows, logits, N, (int) n_dvocab, (int) n_dvocab,
+                             ndraft, st);
+                }
             } else if (head_type == 30u) {
-                gemv_bf16(static_cast<const uint16_t*>(head_w), mask_rows, logits, N, (int) n_dvocab, (int) n_dvocab,
-                          ndraft, st);
+                if (dvocab) {
+                    gemv_bf16_indexed(static_cast<const uint16_t*>(head_w), dvocab, mask_rows, logits, N,
+                                      (int) n_dvocab, ndraft, st);
+                } else {
+                    gemv_bf16(static_cast<const uint16_t*>(head_w), mask_rows, logits, N, (int) n_dvocab,
+                              (int) n_dvocab, ndraft, st);
+                }
             } else {
                 kernels::native_quantize_q8_1(mask_rows, xq_head, N, ndraft, st);
-                kernels::native_mmvq((int) head_type, head_w, xq_head, logits, N, (int) n_dvocab, ndraft, st);
+                if (dvocab) {
+                    mmvq_indexed((int) head_type, head_w, dvocab, xq_head, logits, N, (int) n_dvocab, ndraft, st);
+                } else {
+                    kernels::native_mmvq((int) head_type, head_w, xq_head, logits, N, (int) n_dvocab, ndraft, st);
+                }
             }
             if (head_scale != 1.0f) axpy(logits, head_scale, logits, (int) (ndraft * n_dvocab), false, st);
 
@@ -1794,67 +1808,52 @@ bool DFlash2Drafter::bind_head(const void* head_w_dev, uint32_t head_type, int64
         return false;
     }
 
-    impl_->drop_graphs();
-    if (impl_->dvocab) { cudaFree(impl_->dvocab); impl_->dvocab = nullptr; }
-    if (impl_->dhead) { cudaFree(impl_->dhead); impl_->dhead = nullptr; }
-    if (impl_->logits) { cudaFree(impl_->logits); impl_->logits = nullptr; }
-
-    const int N = impl_->cfg.hidden_size;
-    const void* active_head = head_w_dev;
-    int64_t active_rows = head_rows;
-
     if (!draft_vocab.empty()) {
-        const size_t row_bytes = (head_type == 0u)    ? ((size_t) N * 4u)
-                                 : (head_type == 30u) ? ((size_t) N * 2u)
-                                                      : kernels::native_mmvq_weight_bytes((int) head_type, N, 1);
         for (int32_t id : draft_vocab) {
             if (id < 0 || id >= head_rows) {
                 err = "dflash2_poly: draft_vocab id out of range";
                 return false;
             }
         }
-        const size_t dv_bytes = draft_vocab.size() * sizeof(int32_t);
-        const size_t dh_bytes = draft_vocab.size() * row_bytes;
-        if (cudaMalloc((void**) &impl_->dvocab, dv_bytes) != cudaSuccess ||
-            cudaMalloc((void**) &impl_->dhead, dh_bytes) != cudaSuccess) {
-            if (impl_->dvocab) { cudaFree(impl_->dvocab); impl_->dvocab = nullptr; }
-            if (impl_->dhead) { cudaFree(impl_->dhead); impl_->dhead = nullptr; }
-            err = "dflash2_poly: draft head subset does not fit in VRAM";
-            return false;
-        }
-        cudaMemcpy(impl_->dvocab, draft_vocab.data(), dv_bytes, cudaMemcpyHostToDevice);
-        try {
-            Df2Args a;
-            a.p[0] = head_w_dev;
-            a.p[1] = impl_->dvocab;
-            a.p[2] = impl_->dhead;
-            a.i64[0] = (int64_t) row_bytes;
-            a.i64[1] = (int64_t) draft_vocab.size();
-            const gpu::metal::Access m[3] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W};
-            const size_t sz[3] = {0u, dv_bytes, dh_bytes};
-            run_df2("df2_gather_rows", a, impl_->cs, {uint32_t(draft_vocab.size()), 1, 1}, 256,
-                    {a.p, 3, true, nullptr, m, sz});
-            cudaStreamSynchronize(impl_->cs);
-        } catch (const std::exception& ex) {
-            err = std::string("dflash2_poly: draft head gather failed: ") + ex.what();
-            return false;
-        }
-        impl_->vram += dv_bytes + dh_bytes;
-        active_head = impl_->dhead;
-        active_rows = (int64_t) draft_vocab.size();
     }
-
+    const int64_t active_rows = !draft_vocab.empty() ? (int64_t) draft_vocab.size() : head_rows;
     if ((active_rows + kTopBlocks - 1) / kTopBlocks > kTopChunkMax) {
         err = "dflash2_poly: head_rows exceeds top-k capacity";
         return false;
     }
+
+    impl_->drop_graphs();
+    impl_->bound_head = false;
+    impl_->vram -= impl_->head_vram;
+    impl_->head_vram = 0;
+    if (impl_->dvocab) { cudaFree(impl_->dvocab); impl_->dvocab = nullptr; }
+    if (impl_->logits) { cudaFree(impl_->logits); impl_->logits = nullptr; }
+
+    size_t dv_bytes = 0;
+    if (!draft_vocab.empty()) {
+        dv_bytes = draft_vocab.size() * sizeof(int32_t);
+        if (cudaMalloc((void**) &impl_->dvocab, dv_bytes) != cudaSuccess) {
+            impl_->dvocab = nullptr;
+            err = "dflash2_poly: draft vocab index table does not fit in VRAM";
+            return false;
+        }
+        if (cudaMemcpy(impl_->dvocab, draft_vocab.data(), dv_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+            cudaFree(impl_->dvocab);
+            impl_->dvocab = nullptr;
+            err = "dflash2_poly: failed uploading draft vocab index table";
+            return false;
+        }
+    }
+
     const size_t logits_bytes = (size_t) kMaxDrafts * (size_t) active_rows * sizeof(float);
     if (cudaMalloc((void**) &impl_->logits, logits_bytes) != cudaSuccess) {
+        if (impl_->dvocab) { cudaFree(impl_->dvocab); impl_->dvocab = nullptr; }
         err = "dflash2_poly: failed allocating draft logits buffer";
         return false;
     }
-    impl_->vram += logits_bytes;
-    impl_->head_w = active_head;
+    impl_->head_vram = dv_bytes + logits_bytes;
+    impl_->vram += impl_->head_vram;
+    impl_->head_w = head_w_dev;
     impl_->head_type = head_type;
     impl_->n_dvocab = active_rows;
     impl_->head_scale = head_scale;

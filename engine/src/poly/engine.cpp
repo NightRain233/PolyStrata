@@ -4303,6 +4303,11 @@ void Engine::load(const Options& o) {
     }
 #endif
     load_geometry();
+    if (!opt_.draft_vocab_file.empty()) {
+        const MetaValue* ga = gg_->get("general.architecture");
+        if (!ga || ga->s != "qwen4exp")
+            throw std::runtime_error("--draft-vocab-file is supported only for qwen4exp");
+    }
 #if defined(STRATA_GPU_METAL)
     std::fprintf(stderr, "strata-poly: Metal optimize=%s memory=%s kv=%s\n",
                  opt_.metal_optimize ? "on" : "off", opt_.metal_balanced ? "balanced" : "legacy",
@@ -6132,6 +6137,29 @@ void Engine::lin(const Dev& w, const float* x, float* y, int n, const void* xq, 
     lin_raw(w, x, y, n, xq, rows_per_x, false);
     if (w.scale != 1.0f) axpy(y, w.scale, y, n * w.n_out, false, st_);
 }
+
+#if defined(STRATA_GPU_METAL)
+void Engine::lin_indexed(const Dev& w, const int32_t* row_ids, int n_out, const float* x, float* y, int n,
+                         const void* xq) {
+    if (n <= 0 || n_out <= 0) return;
+    if (w.type == kTypeF32) {
+        gemv_f32_indexed(fp(w), row_ids, x, y, w.n_in, n_out, n, st_);
+    } else if (w.type == kTypeBF16) {
+        gemv_bf16_indexed((const uint16_t*) w.p, row_ids, x, y, w.n_in, n_out, n, st_);
+    } else {
+        if (!xq) {
+            kernels::native_quantize_q8_1(x, q8_, w.n_in * n, 1, st_);
+            xq = q8_;
+        }
+        const size_t token = kernels::native_q8_1_bytes(w.n_in);
+        for (int at = 0; at < n; at += 8) {
+            mmvq_indexed((int) w.type, w.p, row_ids, (const uint8_t*) xq + (size_t) at * token,
+                         y + (size_t) at * n_out, w.n_in, n_out, std::min(8, n - at), st_);
+        }
+    }
+    if (w.scale != 1.0f) axpy(y, w.scale, y, n * n_out, false, st_);
+}
+#endif
 
 void Engine::lin_half(const Dev& w, const float* x, float* y, int n, const void* x_h, int rows_per_x) {
     lin_raw(w, x, y, n, x_h, rows_per_x, true);
@@ -13549,7 +13577,7 @@ int32_t Engine::draft(int32_t token, int i, float* prob) {
     draft_step(token, i);
     // The guess and its probability are found on the card.  On the host a vocabulary's softmax takes up to 2 ms
     // where the block is unsure, four times what the block takes.
-    likeliest(logits_, draft_rows(), h_guess_, st_);
+    if (!pick_guess(h_guess_)) likeliest(logits_, draft_rows(), h_guess_, st_);
 #if defined(STRATA_GPU_METAL)
     if (draft_bell_pending_) {
         draft_bell_pending_ = false;
