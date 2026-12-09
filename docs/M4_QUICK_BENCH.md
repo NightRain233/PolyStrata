@@ -5,7 +5,7 @@ All three tools use only the Python 3.9+ standard library. No extra Python packa
 
 > **On this page:** [Overview](#overview-the-3-layer-pyramid) · [16 GB safety rules](#16-gb-safety-rules) ·
 > [Layer 1: Kernel ops gate](#layer-1-kernel-parity-and-microbench-1530-s) ·
-> [Layer 2: Daytime quick benchmark](#layer-2-daytime-quick-benchmark-46-min) ·
+> [Layer 2: Daytime quick benchmark](#layer-2-daytime-quick-benchmark-57-min) ·
 > [Layer 3: Full Linger L2 suite](#layer-3-linger-l2-smoke-and-overnight-full-suite) ·
 > [Baseline diff workflow](#baseline-diff-workflow)
 
@@ -18,10 +18,10 @@ Run the smallest layer that answers your question. Move up only after the lower 
 | Layer | Script | Typical time | What it checks | When to run |
 |---|---|---|---|---|
 | **Layer 1** | `tools/bench_m4_ops.py` | ~15–30 s | Metal kernel parity (`MTL_DEBUG_LAYER=1`), ARM64 NEON multi-row 0-ULP parity, opt-in Metal `IQ3_S`/`IQ2_XXS` `k1` parity, and `poly_mv_bench` throughput | After every C++ or Metal kernel edit |
-| **Layer 2** | `tools/bench_m4_quick.py` | ~4–6 min | Real HTTP SSE server: `single` decode, `longctx` (~16K needle), `concurrent` (**4 consecutive growing-context turns**, ~8K -> ~13K+), and `quality` (10 judge-free objective probes) | Daytime before/after check for engine, routing, KV, or preset changes |
+| **Layer 2** | `tools/bench_m4_quick.py` | ~5–7 min | Real HTTP SSE server: `single` decode, `longctx` (~12K needle), `concurrent` (**4 consecutive growing-context turns**, ~6K -> ~10K+, configurable up to 24K+), and `quality` (10 judge-free objective probes) | Daytime before/after check for engine, routing, KV, or preset changes |
 | **Layer 3** | `tools/bench_m4_l2.py` | ~15 min (`smoke`) or overnight (`full`) | End-to-end Linger multi-room concurrent tasks (`L2-03` smoke or `L2-01..L2-03` full) with unified LLM judge (`ungraded == 0` gate) | Final daytime sanity (`smoke`) and overnight soft quality + cross-room linkage (`full`) |
 
-Layer 2's `concurrent` suite runs **4 consecutive growing-context concurrent turns** (`--concurrent-turns 4`, growing each stream from ~8K to ~13K+ tokens). That catches incremental prefill slowdown, `[CoW]` restore latency creep, and macOS Swap drift during a short daytime run, leaving overnight Layer 3 `L2-01..L2-03` for long-run soft quality and cross-room linkage.
+Layer 2's `concurrent` suite runs **4 consecutive growing-context concurrent turns** (`--concurrent-turns 4`, growing each stream from ~6K to ~10K+ tokens by default, configurable up to 24K+ via CLI flags). That catches incremental prefill slowdown, `[CoW]` restore latency creep, pure `agg_decode_tps` regressions, and macOS Swap drift during a short daytime run, leaving overnight Layer 3 `L2-01..L2-03` for long-run soft quality and cross-room linkage.
 
 > **Measured numbers note:** Exact speeds, latencies, and Swap numbers depend on your Mac chip, unified memory size, model quantization, and background apps. Always compare against a same-day baseline run on the same machine ([COMMUNITY_BENCHMARKS.md](COMMUNITY_BENCHMARKS.md)).
 
@@ -80,14 +80,14 @@ python3 tools/bench_m4_ops.py --checks neon,metal_k1
 
 ---
 
-## Layer 2: Daytime quick benchmark (4–6 min)
+## Layer 2: Daytime quick benchmark (5–7 min)
 
-`tools/bench_m4_quick.py` benchmarks a live OpenAI-compatible server over SSE (`temperature=0`, `seed=42`) with four deterministic suites (`--suites all` or comma-separated `single,longctx,concurrent,quality`):
+`tools/bench_m4_quick.py` benchmarks a live OpenAI-compatible server over SSE (`temperature=0`, `seed=42`) with four deterministic suites (`--suites all` or comma-separated `single,longctx,concurrent,quality`). Corpus lengths are calibrated to ~2.75 chars/token for structured log lines under Qwen4 BPE and stay configurable up to 24K+ via CLI flags:
 
 - **`single`**: 1 short warmup (excluded from averages) plus 3 fixed prompts (code generation, technical explanation, and short `reasoning_effort="low"` response).
-- **`longctx`**: deterministic ~16K-token prompt (`--longctx-tokens 16000`) with an embedded needle, measuring cold prefill TTFT, warm cached follow-up decode speed, Swap delta, and exact needle recall.
-- **`concurrent`**: primes a shared ~8K-token prefix (`--shared-prefix-tokens 8000`), then runs **4 consecutive growing-context turns** (`--concurrent-turns 4`, adding `--concurrent-turn-tokens 1500` per turn so each stream grows from ~8K to ~13K+) with 2 heterogeneous concurrent streams (`A` and `B`). Reports per-turn trajectory (`agg_tps`, `per_stream_tps`, `ttft_ms`, `swap_mib`), `ttft_drift_ratio`, `swap_drift_mib`, and cross-stream CoW isolation (`PASS`/`FAIL`).
-- **`quality`**: 10 judge-free objective probes requiring zero external API calls (3 strict JSON / OpenAI `tools` probes, 3 ~10K-token multi-needle cross-section aggregation probes, and 4 executable Python code & exact-answer logic probes).
+- **`longctx`**: deterministic ~12K-token prompt (`--longctx-tokens 12000`) with an embedded needle, measuring cold prefill TTFT, warm cached follow-up decode speed, Swap delta, and exact needle recall.
+- **`concurrent`**: primes a shared ~6K-token prefix (`--shared-prefix-tokens 6000`), then runs **4 consecutive growing-context turns** (`--concurrent-turns 4`, adding `--concurrent-turn-tokens 1000` per turn so each stream grows from ~6K to ~10K+) with 2 heterogeneous concurrent streams (`A` and `B`) carrying distinct service build tags. Reports per-turn trajectory (`agg_tps`, pure `agg_decode_tps` excluding prefill TTFT, `per_stream_tps`, `ttft_ms`, `swap_mib`), `ttft_drift_ratio`, `swap_drift_mib`, and cross-stream CoW isolation (`PASS`/`FAIL`).
+- **`quality`**: 10 judge-free objective probes requiring zero external API calls (3 strict JSON / OpenAI `tools` probes, 3 ~8K-token multi-needle cross-section aggregation probes via `--quality-longctx-tokens 8000`, and 4 executable Python code & exact-answer logic probes).
 
 ### Commands
 
@@ -137,7 +137,7 @@ python3 tools/bench_m4_quick.py \
   --url http://127.0.0.1:8080 \
   --suites concurrent,quality \
   --concurrent-turns 4 \
-  --concurrent-turn-tokens 1500
+  --concurrent-turn-tokens 1000
 ```
 
 ---
@@ -224,7 +224,7 @@ Use the same `--save` -> `--compare` pattern across all three layers:
    - Layer 2: `python3 tools/bench_m4_quick.py --url http://127.0.0.1:8080 --save base_l2.json`
    - Layer 3 (when needed): `python3 tools/bench_m4_l2.py --mode smoke --grade --save base_l3.json`
 2. **Iterate fast with Layer 1 (~15–30 s)** after each C++/Metal edit using `--compare base_l1.json --fail-on-regression`.
-3. **Validate end-to-end daytime behavior with Layer 2 (~4–6 min)** using `--compare base_l2.json --fail-on-regression`. Check `single`, `longctx`, the 4-turn `concurrent` trajectory (`ttft_drift_ratio`, `swap_drift_mib`, CoW isolation), and `quality` (`10/10` target).
+3. **Validate end-to-end daytime behavior with Layer 2 (~5–7 min)** using `--compare base_l2.json --fail-on-regression`. Check `single`, `longctx`, the 4-turn `concurrent` trajectory (`agg_decode_tps`, `ttft_drift_ratio`, `swap_drift_mib`, CoW isolation), and `quality` (`10/10` target).
 4. **Confirm with Layer 3** (`--mode smoke --grade` daytime or `--mode full --grade` overnight) using `--compare base_l3.json`, verifying `ungraded == 0` alongside Health, Linkage, room assertion %, elapsed minutes, and Swap delta.
 
 ### Exit codes

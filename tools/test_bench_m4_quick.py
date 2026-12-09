@@ -201,20 +201,20 @@ def _make_handler(state: MockOpenAIState):
                     (state.inject_cross_bleed_turn is not None and turn_idx == state.inject_cross_bleed_turn)
                     or (state.inject_cross_bleed and state.inject_cross_bleed_turn is None and "SHARED_KEY_404" in user_txt)
                 )
-                bleed = " MAPLE-4419" if should_bleed else ""
+                bleed = " BUILD-MAPLE-4419" if should_bleed else ""
 
                 if "SHARED_KEY_404" in user_txt:
-                    # Final recall turn: verify Turn-1 PIN is actually present in conversation history!
-                    pin_map = {
-                        "stream_a": ("STREAM_A_PIN", "PINE-8831"),
-                        "stream_b": ("STREAM_B_PIN", "MAPLE-4419"),
-                        "stream_c": ("STREAM_C_PIN", "CEDAR-6104"),
-                        "stream_d": ("STREAM_D_PIN", "BIRCH-2957"),
+                    # Final recall turn: verify Turn-1 build tag is actually present in conversation history!
+                    tag_map = {
+                        "stream_a": ("STREAM_A_BUILD_TAG", "BUILD-PINE-8831"),
+                        "stream_b": ("STREAM_B_BUILD_TAG", "BUILD-MAPLE-4419"),
+                        "stream_c": ("STREAM_C_BUILD_TAG", "BUILD-CEDAR-6104"),
+                        "stream_d": ("STREAM_D_BUILD_TAG", "BUILD-BIRCH-2957"),
                     }
-                    pin_key, pin_val = pin_map[sname]
-                    recalled_pin = pin_val if pin_val in all_hist_txt else "MISSING_FROM_HISTORY"
+                    tag_key, tag_val = tag_map[sname]
+                    recalled_tag = tag_val if tag_val in all_hist_txt else "MISSING_FROM_HISTORY"
                     return (
-                        f"SHARED_KEY_404={bench.SHARED_KEY_VAL} {pin_key}={recalled_pin}{bleed}\n"
+                        f"SHARED_KEY_404={bench.SHARED_KEY_VAL} {tag_key}={recalled_tag}{bleed}\n"
                         f"Turn {turn_idx} delta summarized for {sname} with isolated CoW paged KV blocks.",
                         "",
                         None,
@@ -612,7 +612,39 @@ class TestQualityGraders(unittest.TestCase):
     def test_exact_number_grader(self):
         self.assertTrue(bench.grade_exact_number({"final_text": "Result.\nFINAL_ANSWER: 30"}, 30.0)[0])
         self.assertTrue(bench.grade_exact_number({"final_text": "<think>calc 29?</think>FINAL_ANSWER: 30"}, 30.0)[0])
+        self.assertTrue(bench.grade_exact_number({"final_text": "FINAL_ANSWER: **9,300**"}, 9300.0)[0])
         self.assertFalse(bench.grade_exact_number({"final_text": "FINAL_ANSWER: 29"}, 30.0)[0])
+
+    def test_extract_final_number_ignores_hyphenated_identifiers(self):
+        # Bug #2 regression: hyphenated codes like AMBER-19 / BASALT-73 must never parse as -19 / -73
+        self.assertIsNone(bench.extract_final_number("Found AMBER-19 and BASALT-73 in ledger"))
+        self.assertIsNone(bench.extract_final_number("BUG-315 m4-prod-01 BUILD-MAPLE-4419"))
+        self.assertEqual(
+            bench.extract_final_number("Sum is 4280 + 3150 + 1870 = 9,300 (codes AMBER-19, BASALT-73)."),
+            9300.0,
+        )
+        self.assertEqual(
+            bench.extract_final_number("4280 - 1870 = 2410 from BASALT-73"),
+            2410.0,
+        )
+        self.assertEqual(bench.extract_final_number("**A = 5**"), 5.0)
+        self.assertEqual(bench.extract_final_number("Temperature delta = -19"), -19.0)
+
+    def test_calibrated_corpus_density_and_cli_defaults(self):
+        # Bug #3 regression: ~2.75 chars/token calibration (not 4.0 chars/token) + crisp daytime defaults
+        self.assertAlmostEqual(bench.CHARS_PER_TOKEN, 2.75)
+        doc_12k = bench.build_deterministic_corpus(12000, [(0.5, "FACT_LINE")])
+        self.assertGreater(len(doc_12k), 30000)
+        self.assertLess(len(doc_12k), 36000)
+        delta_1k = bench.build_turn_tool_output("stream_a", 1, 0, 1000)
+        self.assertGreater(len(delta_1k), 2300)
+        self.assertLess(len(delta_1k), 3300)
+
+        args = bench.build_arg_parser().parse_args(["--url", "http://127.0.0.1:8080"])
+        self.assertEqual(args.longctx_tokens, 12000)
+        self.assertEqual(args.shared_prefix_tokens, 6000)
+        self.assertEqual(args.concurrent_turn_tokens, 1000)
+        self.assertEqual(args.quality_longctx_tokens, 8000)
 
 
 class TestMockServerEndToEnd(unittest.TestCase):
@@ -659,11 +691,38 @@ class TestMockServerEndToEnd(unittest.TestCase):
             self.assertTrue(cc["cow_isolation_pass"])
             self.assertGreater(cc["mean_agg_tps"], 0)
             self.assertGreater(cc["final_turn_agg_tps"], 0)
+            self.assertGreater(cc["agg_decode_tps"], 0)
             self.assertIsNotNone(cc["ttft_drift_ratio"])
             self.assertEqual([t["max_tokens"] for t in cc["turns"]], [128, 128, 128, 256])
+            self.assertIn("[progress]", summary_text)
+            self.assertIn("agg_decode=", summary_text)
             self.assertIn("trajectory:", summary_text)
             self.assertIn("ttft_drift=", summary_text)
             self.assertIn("swap_drift=", summary_text)
+
+            # Bug #1 regression: concurrent prompts must use harmless build tags (zero credential/PIN/secret wording)
+            conc_reqs = [
+                req for req in state.requests
+                if "stream=stream_" in req["messages"][-1].get("content", "")
+            ]
+            self.assertEqual(len(conc_reqs), 8)
+            for req in conc_reqs:
+                combined = "\n".join(m.get("content", "") for m in req["messages"]).lower()
+                self.assertNotRegex(combined, r"\b(credential|credentials|pin|pins|secret)\b")
+
+            # Bug #2 regression: verify q05/q06 max_tokens=192 + reasoning_effort=none and q09/q10 max_tokens=320
+            q_reqs = {
+                "q05": next(r for r in state.requests if "ALPHA_BUDGET_MIB + BETA_BUDGET_MIB" in r["messages"][-1].get("content", "")),
+                "q06": next(r for r in state.requests if "ALPHA_BUDGET_MIB - GAMMA_BUDGET_MIB" in r["messages"][-1].get("content", "")),
+                "q09": next(r for r in state.requests if "40 MoE layers" in r["messages"][-1].get("content", "")),
+                "q10": next(r for r in state.requests if "Five servers A, B, C, D, E" in r["messages"][-1].get("content", "")),
+            }
+            self.assertEqual(q_reqs["q05"]["max_tokens"], 192)
+            self.assertEqual(q_reqs["q05"]["reasoning_effort"], "none")
+            self.assertEqual(q_reqs["q06"]["max_tokens"], 192)
+            self.assertEqual(q_reqs["q06"]["reasoning_effort"], "none")
+            self.assertEqual(q_reqs["q09"]["max_tokens"], 320)
+            self.assertEqual(q_reqs["q10"]["max_tokens"], 320)
 
             # Verify multi-turn message history actually grew across turns (2 -> 4 -> 6 -> 8 messages)
             stream_a_msg_lens = [
@@ -677,12 +736,14 @@ class TestMockServerEndToEnd(unittest.TestCase):
             self.assertEqual(report["suites"]["quality"]["passed"], 10, report["suites"]["quality"]["probes"])
             self.assertEqual(report["suites"]["quality"]["total"], 10)
 
-            # Verify --compare against itself exits 0 with SAME badges
+            # Verify --compare against itself exits 0 with SAME badges and Concurrent agg decode row
             buf2 = io.StringIO()
             with redirect_stdout(buf2):
                 rc2 = bench.main(["--diff-only", str(save_path), str(save_path), "--fail-on-regression"])
             self.assertEqual(rc2, 0)
             self.assertIn("SAME", buf2.getvalue())
+            self.assertIn("Concurrent agg decode", buf2.getvalue())
+            self.assertNotIn("[progress]", buf2.getvalue())
 
     def test_multi_turn_concurrent_trajectory_drift_swap_and_pressure(self):
         with tempfile.TemporaryDirectory() as td:
@@ -723,6 +784,9 @@ class TestMockServerEndToEnd(unittest.TestCase):
             # TTFT drift must reflect Turn 4 >> Turn 1 prefill growth
             self.assertGreater(res["ttft_drift_ratio"], 2.0)
             self.assertGreater(res["turns"][3]["ttft_ms"], res["turns"][0]["ttft_ms"])
+            # Pure decode aggregate (excluding prefill TTFT) must exceed wall aggregate on prefill-heavy Turn 4
+            self.assertGreater(res["turns"][3]["agg_decode_tps"], res["turns"][3]["agg_tps"])
+            self.assertGreater(res["agg_decode_tps"], res["mean_agg_tps"])
             # Exact per-turn swap trajectory & Turn1->Turn4 swap_drift_mib
             self.assertEqual([t["swap_mib"] for t in res["turns"]], [1030.0, 1065.0, 1120.0, 1190.0])
             self.assertEqual(res["swap_before_turn_1_mib"], 1010.0)
@@ -754,7 +818,7 @@ class TestMockServerEndToEnd(unittest.TestCase):
         self.assertTrue(res["turns"][0]["cow_isolation_pass"])
         self.assertFalse(res["turns"][2]["cow_isolation_pass"])
         self.assertFalse(res["streams"]["stream_a"]["isolation_pass"])
-        self.assertEqual(res["streams"]["stream_a"]["cross_bleed_pins"], ["MAPLE-4419"])
+        self.assertEqual(res["streams"]["stream_a"]["cross_bleed_tags"], ["BUILD-MAPLE-4419"])
 
         # Case 2: cross-bleed on intermediate Turn 2 (even when final Turn 3 is clean)
         state_mid = MockOpenAIState(api_key=None, inject_cross_bleed_turn=2)
@@ -772,7 +836,7 @@ class TestMockServerEndToEnd(unittest.TestCase):
             )
         self.assertFalse(res_mid["cow_isolation_pass"])
         self.assertFalse(res_mid["turns"][1]["cow_isolation_pass"])
-        self.assertEqual(res_mid["turns"][1]["streams"]["stream_a"]["cross_bleed_pins"], ["MAPLE-4419"])
+        self.assertEqual(res_mid["turns"][1]["streams"]["stream_a"]["cross_bleed_tags"], ["BUILD-MAPLE-4419"])
         self.assertTrue(res_mid["turns"][2]["cow_isolation_pass"])
 
     def test_concurrent_turns_bounds_validation(self):
@@ -810,6 +874,7 @@ class TestCompareAndRegressionGate(unittest.TestCase):
         warm_tps=28.0,
         mean_agg_tps=34.0,
         final_agg_tps=32.0,
+        agg_decode_tps=40.0,
         ttft_drift=1.20,
         swap_drift=0.0,
         q_pass=10,
@@ -827,6 +892,7 @@ class TestCompareAndRegressionGate(unittest.TestCase):
                 "longctx_needle_pass": needle,
                 "concurrent_mean_agg_tps": mean_agg_tps,
                 "concurrent_final_turn_agg_tps": final_agg_tps,
+                "concurrent_agg_decode_tps": agg_decode_tps,
                 "concurrent_per_stream_tps": mean_agg_tps / 2.0,
                 "concurrent_ttft_drift_ratio": ttft_drift,
                 "concurrent_swap_drift_mib": swap_drift,
@@ -843,6 +909,7 @@ class TestCompareAndRegressionGate(unittest.TestCase):
             tps=33.0,
             mean_agg_tps=38.0,
             final_agg_tps=36.0,
+            agg_decode_tps=45.0,
             ttft_drift=1.05,
             swap_drift=-96.0,
             swap=-120.0,
@@ -853,6 +920,7 @@ class TestCompareAndRegressionGate(unittest.TestCase):
         self.assertEqual(statuses["single_avg_decode_tps"], "IMPROVED")
         self.assertEqual(statuses["concurrent_mean_agg_tps"], "IMPROVED")
         self.assertEqual(statuses["concurrent_final_turn_agg_tps"], "IMPROVED")
+        self.assertEqual(statuses["concurrent_agg_decode_tps"], "IMPROVED")
         self.assertEqual(statuses["concurrent_ttft_drift_ratio"], "IMPROVED")
         self.assertEqual(statuses["concurrent_swap_drift_mib"], "IMPROVED")
         self.assertEqual(statuses["longctx_warm_decode_tps"], "SAME")

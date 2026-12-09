@@ -8,9 +8,9 @@ Pure Python 3.9+ stdlib only (zero third-party dependencies). Supports:
 
 Suites (--suites all | comma-separated subset of single,longctx,concurrent,quality):
   - single:     64-tok warmup + 3 WHI-1332 Step 2 prompts (p1_code, p2a_qa, p2b_short_think)
-  - longctx:    ~16K-token deterministic corpus + needle recall (Turn 1 cold prefill, Turn 2 warm prefix)
-  - concurrent: ~8K shared prefix prime + T consecutive growing-context concurrent turns (default 4, ~8K -> ~13K+) verifying zero CoW cross-bleed, TTFT drift, and Swap drift
-  - quality:    10 judge-free objective probes (3 JSON/tool-call, 3 ~10K multi-needle/agg, 4 code/logic)
+  - longctx:    ~12K-token deterministic corpus + needle recall (Turn 1 cold prefill, Turn 2 warm prefix)
+  - concurrent: ~6K shared prefix prime + T consecutive growing-context concurrent turns (default 4, ~6K -> ~10K+) verifying zero CoW cross-bleed, TTFT drift, pure agg_decode_tps, and Swap drift
+  - quality:    10 judge-free objective probes (3 JSON/tool-call, 3 ~8K multi-needle/agg, 4 code/logic)
 """
 
 from __future__ import annotations
@@ -38,6 +38,12 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ALL_SUITES = ("single", "longctx", "concurrent", "quality")
 SCHEMA_VERSION = 1
+# Empirically calibrated on Qwen4 BPE structured log entries (~2.78 chars/tok in live smoke #144).
+CHARS_PER_TOKEN = 2.75
+DEFAULT_LONGCTX_TOKENS = 12000
+DEFAULT_SHARED_PREFIX_TOKENS = 6000
+DEFAULT_CONCURRENT_TURN_TOKENS = 1000
+DEFAULT_QUALITY_LONGCTX_TOKENS = 8000
 
 # ---------------------------------------------------------------------------
 # Managed launch presets (aligned with WHI-1332 / WHI-1364 verified M4 flags)
@@ -597,11 +603,11 @@ def build_deterministic_corpus(
 ) -> str:
     """Build a deterministic ~target_tokens corpus with facts injected at fractional depths (0..1).
 
-    Uses ~4.0 characters per token approximation (typical for English/technical prose & telemetry).
+    Calibrated at CHARS_PER_TOKEN (~2.75 chars/token for structured log/telemetry lines under Qwen4 BPE).
     """
-    target_chars = max(1200, int(target_tokens * 4.0))
+    target_chars = max(800, int(target_tokens * CHARS_PER_TOKEN))
     sample_len = len(_make_log_entry(1))
-    n_entries = max(12, target_chars // max(sample_len, 1))
+    n_entries = max(8, target_chars // max(sample_len, 1))
     inserts: dict[int, list[str]] = {}
     for frac, fact_line in facts:
         pos = max(1, min(n_entries - 1, int(round(frac * n_entries))))
@@ -625,10 +631,10 @@ def build_turn_tool_output(
     extra_fact: str | None = None,
 ) -> str:
     """Build a deterministic ~target_tokens per-stream, per-turn tool-output/log delta."""
-    target_chars = max(256, int(target_tokens * 4.0))
+    target_chars = max(180, int(target_tokens * CHARS_PER_TOKEN))
     base_idx = 10000 + stream_idx * 10000 + turn_idx * 1000
     sample_entry = f"[{stream_name}:T{turn_idx}] " + _make_log_entry(base_idx)
-    n_entries = max(3, target_chars // max(len(sample_entry), 1))
+    n_entries = max(2, target_chars // max(len(sample_entry), 1))
     header = f"=== TOOL OUTPUT DELTA | stream={stream_name} | turn={turn_idx} ===\n"
     parts = [header]
     if extra_fact:
@@ -766,7 +772,7 @@ def run_suite_longctx(
     api_key: str | None,
     log_cursor: EngineLogCursor,
     timeout_s: float,
-    target_tokens: int = 16000,
+    target_tokens: int = DEFAULT_LONGCTX_TOKENS,
 ) -> dict[str, Any]:
     off = log_cursor.mark()
     swap_before = get_swap_used_mib()
@@ -858,26 +864,26 @@ SHARED_KEY_VAL = "COBALT-DELTA-77"
 CONCURRENT_STREAM_SPECS: list[tuple[str, str, str, str]] = [
     (
         "stream_a",
-        "STREAM_A_PIN",
-        "PINE-8831",
+        "STREAM_A_BUILD_TAG",
+        "BUILD-PINE-8831",
         "explain how copy-on-write paged KV blocks avoid duplicating shared system prompts.",
     ),
     (
         "stream_b",
-        "STREAM_B_PIN",
-        "MAPLE-4419",
+        "STREAM_B_BUILD_TAG",
+        "BUILD-MAPLE-4419",
         "explain how fair quantum micro-batch decode scheduling prevents starvation under load.",
     ),
     (
         "stream_c",
-        "STREAM_C_PIN",
-        "CEDAR-6104",
+        "STREAM_C_BUILD_TAG",
+        "BUILD-CEDAR-6104",
         "explain how Q8_0 KV cache quantization reduces unified memory bandwidth.",
     ),
     (
         "stream_d",
-        "STREAM_D_PIN",
-        "BIRCH-2957",
+        "STREAM_D_BUILD_TAG",
+        "BUILD-BIRCH-2957",
         "explain how ARM64 NEON multi-row quantized dot products amortize weight unpacking.",
     ),
 ]
@@ -889,10 +895,10 @@ def run_suite_concurrent(
     api_key: str | None,
     log_cursor: EngineLogCursor,
     timeout_s: float,
-    shared_prefix_tokens: int = 8000,
+    shared_prefix_tokens: int = DEFAULT_SHARED_PREFIX_TOKENS,
     concurrency: int = 2,
     concurrent_turns: int = 4,
-    concurrent_turn_tokens: int = 1500,
+    concurrent_turn_tokens: int = DEFAULT_CONCURRENT_TURN_TOKENS,
 ) -> dict[str, Any]:
     if not (1 <= concurrent_turns <= 8):
         raise ValueError(f"concurrent_turns must be in 1..8, got {concurrent_turns}")
@@ -903,12 +909,15 @@ def run_suite_concurrent(
     suite_swap_before = get_swap_used_mib()
     shared_doc = build_deterministic_corpus(
         shared_prefix_tokens,
-        [(0.45, f"SHARED_TENANT_ANCHOR: {SHARED_KEY_NAME} = \"{SHARED_KEY_VAL}\" (read_only=true).")],
-        header="SHARED MULTI-TENANT SYSTEM CONTEXT\n",
+        [(0.45, f"SHARED_RELEASE_ANCHOR: {SHARED_KEY_NAME} = \"{SHARED_KEY_VAL}\" (read_only=true).")],
+        header="SHARED MULTI-SERVICE SYSTEM CONTEXT\n",
     )
     sys_msg = {
         "role": "system",
-        "content": "You are a careful, isolated assistant. Never invent or mix private pins.\n\n" + shared_doc,
+        "content": (
+            "You are a careful, isolated systems engineering assistant. "
+            "Report only build tags and telemetry from your own service context.\n\n" + shared_doc
+        ),
     }
 
     # Step 1: Prime shared prefix into conversation/CoW cache
@@ -924,7 +933,7 @@ def run_suite_concurrent(
 
     # Step 2: Run T consecutive growing-context concurrent rounds across heterogeneous streams
     active_specs = CONCURRENT_STREAM_SPECS[:concurrency]
-    all_pins = {name: pin for name, _, pin, _ in active_specs}
+    all_tags = {name: tag_val for name, _, tag_val, _ in active_specs}
     histories: dict[str, list[dict[str, str]]] = {name: [sys_msg] for name, _, _, _ in active_specs}
 
     swap_before_turn_1 = get_swap_used_mib()
@@ -941,8 +950,8 @@ def run_suite_concurrent(
         barrier = threading.Barrier(concurrency)
 
         turn_user_msgs: dict[str, str] = {}
-        for stream_idx, (name, pin_key, pin_val, topic) in enumerate(active_specs):
-            extra_fact = f"Private session credential: {pin_key} = \"{pin_val}\"." if is_first else None
+        for stream_idx, (name, tag_key, tag_val, topic) in enumerate(active_specs):
+            extra_fact = f"Service build tag: {tag_key} = \"{tag_val}\"." if is_first else None
             tool_delta = build_turn_tool_output(
                 name,
                 turn_idx,
@@ -952,18 +961,18 @@ def run_suite_concurrent(
             )
             if is_first and is_final:
                 instruction = (
-                    f"State the exact values of {SHARED_KEY_NAME} and {pin_key} on the first line, "
+                    f"State the exact values of {SHARED_KEY_NAME} and your service build tag {tag_key} on the first line, "
                     f"then summarize this Turn {turn_idx} tool-output delta and concisely {topic}"
                 )
             elif is_first:
                 instruction = (
-                    f"Record your private session credential {pin_key} for the final audit and summarize "
+                    f"Note your service build tag {tag_key} for the final summary and summarize "
                     f"this Turn {turn_idx} tool-output delta in 3 concise bullet points."
                 )
             elif is_final:
                 instruction = (
-                    f"FINAL AUDIT (Turn {turn_idx}): State the exact values of {SHARED_KEY_NAME} (from the shared "
-                    f"system context) and your Turn-1 private {pin_key} on the first line, then summarize this "
+                    f"FINAL SUMMARY (Turn {turn_idx}): State the exact values of {SHARED_KEY_NAME} (from the shared "
+                    f"system context) and your Turn-1 service build tag {tag_key} on the first line, then summarize this "
                     f"Turn {turn_idx} tool-output delta and concisely {topic}"
                 )
             else:
@@ -1001,9 +1010,17 @@ def run_suite_concurrent(
         total_comp_tokens = sum(r["completion_tokens"] for r in raw_results.values())
         agg_tps = round(total_comp_tokens / agg_wall_s, 2)
 
+        t_first_min = min(r["t_first"] for r in raw_results.values())
+        t_last_max = max(r["t_last"] for r in raw_results.values())
+        decode_window_s = t_last_max - t_first_min
+        if decode_window_s > 1e-4 and total_comp_tokens >= 2:
+            agg_decode_tps = round(max(1, total_comp_tokens - 1) / decode_window_s, 2)
+        else:
+            agg_decode_tps = agg_tps
+
         turn_streams_out: dict[str, Any] = {}
         turn_isolated = True
-        for name, pin_key, pin_val, _ in active_specs:
+        for name, tag_key, tag_val, _ in active_specs:
             r = raw_results[name]
             final_text = r["final_text"]
             full_text = final_text + "\n" + r["reasoning"]
@@ -1013,13 +1030,13 @@ def run_suite_concurrent(
                 "content": final_text or f"Acknowledged Turn {turn_idx} tool output.",
             })
             leaked = [
-                other_pin
-                for other_name, other_pin in all_pins.items()
-                if other_name != name and other_pin in full_text
+                other_tag
+                for other_name, other_tag in all_tags.items()
+                if other_name != name and other_tag in full_text
             ]
             if is_final:
                 has_shared: bool | None = SHARED_KEY_VAL in final_text
-                has_own: bool | None = pin_val in final_text
+                has_own: bool | None = tag_val in final_text
                 iso_ok = bool(has_shared and has_own and not leaked)
             else:
                 has_shared = None
@@ -1033,8 +1050,8 @@ def run_suite_concurrent(
                 "completion_tokens": r["completion_tokens"],
                 "stream_decode_tps": r["stream_decode_tps"],
                 "recalled_shared": has_shared,
-                "recalled_own_pin": has_own,
-                "cross_bleed_pins": leaked,
+                "recalled_own_tag": has_own,
+                "cross_bleed_tags": leaked,
                 "isolation_pass": iso_ok,
                 "preview": final_text[:140],
             }
@@ -1054,8 +1071,10 @@ def run_suite_concurrent(
             "turn": turn_idx,
             "max_tokens": turn_max_tokens,
             "agg_wall_s": round(agg_wall_s, 3),
+            "agg_decode_window_s": round(max(decode_window_s, 0.0), 3),
             "total_completion_tokens": total_comp_tokens,
             "agg_tps": agg_tps,
+            "agg_decode_tps": agg_decode_tps,
             "per_stream_tps": turn_per_stream_tps,
             "ttft_ms": turn_avg_ttft_ms,
             "swap_before_mib": round(turn_swap_before, 1) if turn_swap_before is not None else None,
@@ -1068,6 +1087,8 @@ def run_suite_concurrent(
 
     mean_agg_tps = round(sum(t["agg_tps"] for t in turns_out) / len(turns_out), 2)
     final_turn_agg_tps = turns_out[-1]["agg_tps"]
+    mean_agg_decode_tps = round(sum(t["agg_decode_tps"] for t in turns_out) / len(turns_out), 2)
+    final_turn_agg_decode_tps = turns_out[-1]["agg_decode_tps"]
     per_stream_tps_avg = round(sum(t["per_stream_tps"] for t in turns_out) / len(turns_out), 2)
     avg_ttft_ms = round(sum(t["ttft_ms"] for t in turns_out) / len(turns_out), 1)
     first_ttft = turns_out[0]["ttft_ms"]
@@ -1090,6 +1111,8 @@ def run_suite_concurrent(
         "total_completion_tokens": total_comp_all,
         "mean_agg_tps": mean_agg_tps,
         "final_turn_agg_tps": final_turn_agg_tps,
+        "agg_decode_tps": mean_agg_decode_tps,
+        "final_turn_agg_decode_tps": final_turn_agg_decode_tps,
         "aggregate_wall_tps": mean_agg_tps,
         "per_stream_decode_tps_avg": per_stream_tps_avg,
         "avg_ttft_ms": avg_ttft_ms,
@@ -1153,14 +1176,24 @@ def extract_python_code(text: str) -> str:
     return s
 
 
+_FINAL_ANSWER_RE = re.compile(
+    r"FINAL_ANSWER\s*:\s*[*`'\"]*\s*([+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)",
+    flags=re.IGNORECASE,
+)
+# Match standalone numeric literals while excluding hyphenated identifiers like AMBER-19 / BASALT-73.
+_STANDALONE_NUMBER_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?![A-Za-z0-9_-])"
+)
+
+
 def extract_final_number(text: str) -> float | None:
-    """Extract number following FINAL_ANSWER: (or last number if tag missing)."""
+    """Extract number following FINAL_ANSWER: (or last standalone number if tag missing)."""
     s = strip_thinking(text).strip()
-    m = re.search(r"FINAL_ANSWER\s*:\s*([+-]?\d+(?:\.\d+)?)", s, flags=re.IGNORECASE)
+    m = _FINAL_ANSWER_RE.search(s)
     if m:
-        return float(m.group(1))
-    nums = re.findall(r"[+-]?\d+(?:\.\d+)?", s)
-    return float(nums[-1]) if nums else None
+        return float(m.group(1).replace(",", ""))
+    nums = _STANDALONE_NUMBER_RE.findall(s)
+    return float(nums[-1].replace(",", "")) if nums else None
 
 
 def run_isolated_python_code(code: str, assert_block: str, timeout_s: float = 3.0) -> tuple[bool, str]:
@@ -1324,12 +1357,12 @@ def run_suite_quality(
     api_key: str | None,
     log_cursor: EngineLogCursor,
     timeout_s: float,
-    longctx_tokens: int = 10000,
+    longctx_tokens: int = DEFAULT_QUALITY_LONGCTX_TOKENS,
 ) -> dict[str, Any]:
     off = log_cursor.mark()
     swap_before = get_swap_used_mib()
 
-    # Shared ~10K deterministic report for probes q04..q06 (reuses KV cache across q05 & q06!)
+    # Shared ~8K deterministic report for probes q04..q06 (reuses KV cache across q05 & q06!)
     report_doc = build_deterministic_corpus(
         longctx_tokens,
         [
@@ -1443,8 +1476,8 @@ def run_suite_quality(
         {
             "id": "q05_longctx_sum",
             "category": "longctx_needle",
-            "max_tokens": 96,
-            "reasoning_effort": "low",
+            "max_tokens": 192,
+            "reasoning_effort": "none",
             "messages": [
                 report_sys,
                 {
@@ -1461,8 +1494,8 @@ def run_suite_quality(
         {
             "id": "q06_longctx_diff",
             "category": "longctx_needle",
-            "max_tokens": 96,
-            "reasoning_effort": "low",
+            "max_tokens": 192,
+            "reasoning_effort": "none",
             "messages": [
                 report_sys,
                 {
@@ -1513,10 +1546,10 @@ def run_suite_quality(
         {
             "id": "q09_logic_latency_math",
             "category": "code_logic",
-            "max_tokens": 192,
+            "max_tokens": 320,
             "reasoning_effort": "low",
             "messages": [
-                {"role": "system", "content": "Solve concisely and end with `FINAL_ANSWER: <number>`."},
+                {"role": "system", "content": "Solve concisely in at most 4 short steps and end with `FINAL_ANSWER: <integer>`."},
                 {
                     "role": "user",
                     "content": (
@@ -1533,10 +1566,10 @@ def run_suite_quality(
         {
             "id": "q10_logic_deduction",
             "category": "code_logic",
-            "max_tokens": 192,
+            "max_tokens": 320,
             "reasoning_effort": "low",
             "messages": [
-                {"role": "system", "content": "Solve concisely and end with `FINAL_ANSWER: <number>`."},
+                {"role": "system", "content": "Solve concisely in at most 4 short steps and end with `FINAL_ANSWER: <integer>`."},
                 {
                     "role": "user",
                     "content": (
@@ -1777,6 +1810,7 @@ def build_headline(report: dict[str, Any]) -> dict[str, Any]:
         mean_agg = cc.get("mean_agg_tps", cc.get("aggregate_wall_tps"))
         h["concurrent_mean_agg_tps"] = mean_agg
         h["concurrent_final_turn_agg_tps"] = cc.get("final_turn_agg_tps")
+        h["concurrent_agg_decode_tps"] = cc.get("agg_decode_tps")
         h["concurrent_agg_wall_tps"] = mean_agg
         h["concurrent_per_stream_tps"] = cc.get("per_stream_decode_tps_avg")
         h["concurrent_avg_ttft_ms"] = cc.get("avg_ttft_ms")
@@ -1800,6 +1834,7 @@ DIFF_METRICS: list[tuple[str, str, str, str, bool]] = [
     ("longctx_needle_pass", "LongCtx needle recall", "", "bool", True),
     ("concurrent_mean_agg_tps", "Concurrent mean agg", "tok/s", "higher", True),
     ("concurrent_final_turn_agg_tps", "Concurrent final-turn agg", "tok/s", "higher", True),
+    ("concurrent_agg_decode_tps", "Concurrent agg decode", "tok/s", "higher", True),
     ("concurrent_per_stream_tps", "Concurrent per-stream", "tok/s", "higher", True),
     ("concurrent_ttft_drift_ratio", "Concurrent TTFT drift", "x", "lower", False),
     ("concurrent_swap_drift_mib", "Concurrent swap drift", "MiB", "lower_abs", False),
@@ -1968,6 +2003,7 @@ def format_report_summary(report: dict[str, Any]) -> str:
         cc = suites["concurrent"]
         mean_agg = cc.get("mean_agg_tps", cc.get("aggregate_wall_tps"))
         final_agg = cc.get("final_turn_agg_tps")
+        agg_dec = cc.get("agg_decode_tps")
         drift = cc.get("ttft_drift_ratio")
         sw_drift = cc.get("swap_drift_mib")
         drift_str = f"{drift:.2f}x" if drift is not None else "n/a"
@@ -1975,16 +2011,18 @@ def format_report_summary(report: dict[str, Any]) -> str:
         n_turns = cc.get("concurrent_turns") or len(cc.get("turns") or []) or 1
         lines.append(
             f"[concurrent] turns={n_turns} | mean_agg={mean_agg} tok/s | final_agg={final_agg} tok/s | "
-            f"per_stream={cc['per_stream_decode_tps_avg']} tok/s | ttft_drift={drift_str} | "
-            f"swap_drift={sw_drift_str} | CoW_isolation={'PASS' if cc['cow_isolation_pass'] else 'FAIL'}"
+            f"agg_decode={agg_dec} tok/s | per_stream={cc['per_stream_decode_tps_avg']} tok/s | "
+            f"ttft_drift={drift_str} | swap_drift={sw_drift_str} | "
+            f"CoW_isolation={'PASS' if cc['cow_isolation_pass'] else 'FAIL'}"
         )
         turn_list = cc.get("turns") or []
         if turn_list:
             segs = []
             for t in turn_list:
                 sw_t = f"{t['swap_mib']:.1f}MiB" if t.get("swap_mib") is not None else "n/a"
+                dec_t = f", dec={t['agg_decode_tps']}" if t.get("agg_decode_tps") is not None else ""
                 segs.append(
-                    f"T{t['turn']}({t['agg_tps']} tok/s, ps={t['per_stream_tps']}, ttft={t['ttft_ms']}ms, swap={sw_t})"
+                    f"T{t['turn']}({t['agg_tps']} tok/s{dec_t}, ps={t['per_stream_tps']}, ttft={t['ttft_ms']}ms, swap={sw_t})"
                 )
             extra_eng = ""
             if cc.get("cow_restore_ms_avg") is not None or cc.get("host_ram_pressure_count") is not None:
@@ -2076,12 +2114,12 @@ def run_benchmark(
     suites: list[str],
     mode: str,
     preset: str | None = None,
-    longctx_tokens: int = 16000,
-    shared_prefix_tokens: int = 8000,
+    longctx_tokens: int = DEFAULT_LONGCTX_TOKENS,
+    shared_prefix_tokens: int = DEFAULT_SHARED_PREFIX_TOKENS,
     concurrency: int = 2,
     concurrent_turns: int = 4,
-    concurrent_turn_tokens: int = 1500,
-    quality_longctx_tokens: int = 10000,
+    concurrent_turn_tokens: int = DEFAULT_CONCURRENT_TURN_TOKENS,
+    quality_longctx_tokens: int = DEFAULT_QUALITY_LONGCTX_TOKENS,
     timeout_s: float = 300.0,
 ) -> dict[str, Any]:
     resolved_model = model or discover_model(base_url, api_key=api_key)
@@ -2091,7 +2129,9 @@ def run_benchmark(
     swap_before = get_swap_used_mib()
     suite_results: dict[str, Any] = {}
 
-    for name in suites:
+    for idx, name in enumerate(suites, start=1):
+        st0 = time.monotonic()
+        print(f"[progress] [{idx}/{len(suites)}] starting suite: {name} ...", flush=True)
         if name == "single":
             suite_results["single"] = run_suite_single(base_url, resolved_model, api_key, cursor, timeout_s)
         elif name == "longctx":
@@ -2119,6 +2159,7 @@ def run_benchmark(
                 timeout_s,
                 longctx_tokens=quality_longctx_tokens,
             )
+        print(f"[progress] [{idx}/{len(suites)}] finished suite: {name} ({time.monotonic() - st0:.1f}s)", flush=True)
 
     swap_after = get_swap_used_mib()
     total_wall_s = round(time.monotonic() - t0, 3)
@@ -2204,12 +2245,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="all",
         help="Suites to run: 'all' or comma-separated subset of single,longctx,concurrent,quality (default: all)",
     )
-    st.add_argument("--longctx-tokens", type=int, default=16000, help="Target tokens for longctx suite (default: 16000)")
+    st.add_argument(
+        "--longctx-tokens",
+        type=int,
+        default=DEFAULT_LONGCTX_TOKENS,
+        help=f"Target tokens for longctx suite (default: {DEFAULT_LONGCTX_TOKENS})",
+    )
     st.add_argument(
         "--shared-prefix-tokens",
         type=int,
-        default=8000,
-        help="Target shared prefix tokens for concurrent suite (default: 8000)",
+        default=DEFAULT_SHARED_PREFIX_TOKENS,
+        help=f"Target shared prefix tokens for concurrent suite (default: {DEFAULT_SHARED_PREFIX_TOKENS})",
     )
     st.add_argument("--concurrency", type=int, default=2, help="Simultaneous streams in concurrent suite (default: 2)")
     st.add_argument(
@@ -2221,14 +2267,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     st.add_argument(
         "--concurrent-turn-tokens",
         type=int,
-        default=1500,
-        help="Deterministic tool-output tokens appended per stream per turn in concurrent suite (default: 1500)",
+        default=DEFAULT_CONCURRENT_TURN_TOKENS,
+        help=f"Deterministic tool-output tokens appended per stream per turn in concurrent suite (default: {DEFAULT_CONCURRENT_TURN_TOKENS})",
     )
     st.add_argument(
         "--quality-longctx-tokens",
         type=int,
-        default=10000,
-        help="Target tokens for quality multi-needle probes q04..q06 (default: 10000)",
+        default=DEFAULT_QUALITY_LONGCTX_TOKENS,
+        help=f"Target tokens for quality multi-needle probes q04..q06 (default: {DEFAULT_QUALITY_LONGCTX_TOKENS})",
     )
     st.add_argument("--timeout", type=float, default=300.0, help="Per-request HTTP timeout seconds (default: 300)")
 
@@ -2258,6 +2304,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(line_buffering=True)
+        except Exception:
+            pass
     parser = build_arg_parser()
     args = parser.parse_args(argv)
     use_color = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
