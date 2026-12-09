@@ -463,6 +463,18 @@ function renderTotals(t) {
   return `Since ${since}: ${fmt(t.requests)} requests · ${fmt(read)} prompt tokens read${pSpeed} (${fmt(t.reused)} reused) · ` +
          `${fmt(t.output_tokens)} written${oSpeed}`;
 }
+function renderReqAvg(t) {
+  if (!t || !(t.requests > 0) || !(t.decode_ms > 0) || !(t.output_tokens > 0)) return null;
+  const decode = t.output_tokens / (t.decode_ms / 1000);
+  if (!Number.isFinite(decode) || decode <= 0) return null;
+  const read = Math.max(0, (t.prompt_tokens || 0) - (t.reused || 0));
+  const prefill = t.prompt_ms > 0 && read > 0 ? read / (t.prompt_ms / 1000) : null;
+  return {
+    text: `Avg ${fmt(decode, 1)} tok/s`,
+    title: `Token-weighted average decode speed across ${fmt(t.requests)} requests (${fmt(t.output_tokens)} tokens in ${fmt(t.decode_ms / 1000, 1)} s)` +
+           (prefill != null && Number.isFinite(prefill) ? ` · Prefill avg ${fmt(prefill)} tok/s` : ""),
+  };
+}
 /* The machine's PCIe link for the PCIe card: with several cards the one with the slowest link (gpu_pcie_bottleneck, which the server names
    from ONE card: its generation, width and the generation it can reach), else the top-level fields (one card, or a server from before it).
    gen is the generation the link can reach (NVML reports a lower one while a card is idle), cur the one it runs at now. */
@@ -797,6 +809,13 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, bottl
   all.textContent = reqShowAll ? "Show fewer" : `Show all (${kept})`;
   $("req-wrap").classList.toggle("all", reqShowAll);
   $("req-totals").textContent = renderTotals(totals);
+  const avgEl = $("req-avg");
+  if (avgEl) {
+    const avg = renderReqAvg(totals);
+    avgEl.hidden = !avg;
+    avgEl.textContent = avg ? avg.text : "";
+    avgEl.title = avg ? avg.title : "";
+  }
 }
 
 function renderBottleneck(b) {
