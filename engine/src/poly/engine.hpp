@@ -1089,6 +1089,8 @@ protected:
     void trim_step_graphs(size_t keep, bool all);
     void moe_rows(Layer& L, int il, int n);
     bool prefill_bias_active(int n) const;
+    bool moe_rows_ahead(int n) const;
+    bool read_cross_layer_prefetch(int all) const;
     void sync_prefill_bias();
     void route_prefill_cached(const Layer& L, int il, const float* scores, int32_t token, float bias, int* ids,
                               float* w, float* tmp, float* biased_buf) const;

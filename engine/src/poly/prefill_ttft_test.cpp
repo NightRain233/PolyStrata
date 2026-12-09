@@ -77,6 +77,10 @@ public:
 
     Layer& layer_mut(int il) { return layers_[(size_t) il]; }
     bool check_active(int n) const { return prefill_bias_active(n); }
+    bool check_moe_rows_ahead(int n) const { return moe_rows_ahead(n); }
+    bool check_read_cross_layer_prefetch(int all) const { return read_cross_layer_prefetch(all); }
+    void set_stage_ahead(int v) { opt_.stage_ahead = v; }
+    void set_shared_ahead(bool v) { shared_ahead_ = v; }
     void call_sync_prefill_bias() { sync_prefill_bias(); }
 
     void call_route_cached(const Layer& L, int il, const float* scores, int* ids, float* w, float* tmp) {
@@ -692,6 +696,51 @@ void test_prefill_bias_rank_gated_seam() {
     std::printf("  [PASS] test_prefill_bias_rank_gated_seam\n");
 }
 
+void test_pbias_disables_blind_ahead_and_cross_layer_prefetch() {
+    PrefillTestEngine eng;
+    eng.set_stage_ahead(256);
+    eng.set_options(/*pf_bias=*/1.0f, /*pf_max=*/2048, /*pf_prefetch=*/true);
+
+    // 1. Short/medium pbias-active read in [stage_ahead, prefill_cache_bias_max] (e.g. 384 or 1024 tokens):
+    //    even when shared_ahead_ is true in layer-major read(), moe_rows_ahead() MUST remain false so
+    //    plan_ahead() never blindly stages cold experts before biased routing, and cross-layer cold prefetch
+    //    MUST stay off so F_RDADVISE does not pull avoided cold experts into page cache.
+    eng.set_prefill_scope(384);
+    eng.set_shared_ahead(false);
+    require(eng.check_active(384), "384-tok scope <= 2048 must activate pbias");
+    require(!eng.check_moe_rows_ahead(384), "pbias-active single-pack read must not stage ahead");
+    require(!eng.check_read_cross_layer_prefetch(384), "pbias-active read must skip speculative cross-layer prefetch");
+
+    eng.set_prefill_scope(1024);
+    eng.set_shared_ahead(true);
+    require(eng.check_active(512), "512-tok pack within 1024 scope <= 2048 must activate pbias");
+    require(!eng.check_moe_rows_ahead(512), "pbias-active multi-pack read must not force ahead via shared_ahead_");
+    require(!eng.check_read_cross_layer_prefetch(1024),
+            "pbias-active multi-pack read must skip speculative cross-layer prefetch");
+
+    // 2. Long cold read (> prefill_cache_bias_max): pbias is inactive -> BOTH ahead + cross-layer prefetch active.
+    eng.set_prefill_scope(4096);
+    eng.set_shared_ahead(true);
+    require(!eng.check_active(512), "scope 4096 > 2048 must deactivate pbias");
+    require(eng.check_moe_rows_ahead(512), "long cold read (> max) must enable ahead + shared_ahead_ reuse");
+    require(eng.check_read_cross_layer_prefetch(4096),
+            "long cold read (> max) with --prefill-prefetch must enable cross-layer prefetch");
+
+    // 3. --prefill-cache-bias 0 with --prefill-prefetch: pbias inactive -> ahead + cross-layer prefetch active;
+    //    host_pages_dropped_ or --prefill-prefetch off still disables cross-layer prefetch.
+    eng.set_options(/*pf_bias=*/0.f, /*pf_max=*/2048, /*pf_prefetch=*/true);
+    eng.set_prefill_scope(1024);
+    require(eng.check_moe_rows_ahead(512), "unbiased multi-pack read must enable ahead");
+    require(eng.check_read_cross_layer_prefetch(1024), "unbiased read with --prefill-prefetch must enable cross-layer prefetch");
+    eng.set_host_pages_dropped(true);
+    require(!eng.check_read_cross_layer_prefetch(1024), "host_pages_dropped_ must disable cross-layer prefetch");
+    eng.set_host_pages_dropped(false);
+    eng.set_options(/*pf_bias=*/0.f, /*pf_max=*/2048, /*pf_prefetch=*/false);
+    require(!eng.check_read_cross_layer_prefetch(1024), "--prefill-prefetch off must disable cross-layer prefetch");
+
+    std::printf("  [PASS] test_pbias_disables_blind_ahead_and_cross_layer_prefetch\n");
+}
+
 }  // namespace
 
 int main() {
@@ -701,6 +750,7 @@ int main() {
     test_host_routing_parity_and_thread_safety();
     test_prefetch_expert_pages_safety();
     test_prefill_bias_rank_gated_seam();
+    test_pbias_disables_blind_ahead_and_cross_layer_prefetch();
     std::printf("prefill_ttft_test: ALL PASSED\n");
     return 0;
 }

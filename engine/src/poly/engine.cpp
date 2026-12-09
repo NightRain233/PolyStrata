@@ -7132,6 +7132,14 @@ bool Engine::prefill_bias_active(int n) const {
            prefill_request_tokens_ <= opt_.prefill_cache_bias_max;
 }
 
+bool Engine::moe_rows_ahead(int n) const {
+    return !prefill_bias_active(n) && opt_.stage_ahead > 0 && (n >= opt_.stage_ahead || shared_ahead_);
+}
+
+bool Engine::read_cross_layer_prefetch(int all) const {
+    return opt_.prefill_prefetch && !host_pages_dropped_ && !prefill_bias_active(all);
+}
+
 void Engine::sync_prefill_bias() {
     if (!(opt_.prefill_cache_bias > 0.f) || all_cached()) return;
     const size_t ne = (size_t) n_expert_;
@@ -9885,7 +9893,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     const int rr = n * n_used_;
     const size_t cap = (size_t) rows_ * n_used_;
     const bool pbias = prefill_bias_active(n);
-    const bool ahead = (!pbias || shared_ahead_) && opt_.stage_ahead > 0 && (n >= opt_.stage_ahead || shared_ahead_);
+    const bool ahead = moe_rows_ahead(n);
     // STRATA_POLY_STAGE_RING: the staged rounds go through the buffer's two halves in turn, each copied on the upload
     // stream once the half is free and multiplied once it has arrived, so that the copy of a round goes on under the
     // multiplication of the one before it, the next layer's first rounds' under this layer's last.
@@ -13326,6 +13334,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     // at the layer, so the card goes on.  They go to pinned memory, at the card's speed, and to their states after
     // the read (stage_marks()).
     const std::vector<uint8_t*> staged = stage_marks(marks, n_marks);
+    const bool cross_layer_prefetch = read_cross_layer_prefetch(all);
     shared_ahead_ = all >= opt_.stage_ahead;   // (co-reads of fewer tokens: one pack, its own experts)
     try {
         for (int k = 0; k < turns; ++k) {
@@ -13342,7 +13351,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 pos_ = pos0;
                 return false;
             }
-            if (k == 0 && il < n_layer_ && opt_.prefill_prefetch && !host_pages_dropped_)
+            if (k == 0 && il < n_layer_ && cross_layer_prefetch)
                 prefetch_layer_cold_experts(il);
             if (n_co == 0 && n_packs > 0 && packs_[0].n == 1 && il < n_layer_) {
                 const Call& c0 = calls_[(size_t) packs_[0].first];
@@ -13388,7 +13397,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                         }
                     }
                 }
-                if (p == 0 && il < n_layer_ && opt_.prefill_prefetch && !host_pages_dropped_) {
+                if (p == 0 && il < n_layer_ && cross_layer_prefetch) {
                     int next_il = il + 1;
                     const int lim = std::min(hi_, n_layer_);
                     while (next_il < lim && !layers_[(size_t) next_il].moe) ++next_il;
