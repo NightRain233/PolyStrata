@@ -34,6 +34,11 @@ if(STRATA_BUILD_TESTS)
   add_executable(sparse_logits_test src/poly/sparse_logits_test.cpp)
   target_include_directories(sparse_logits_test PRIVATE src/poly)
   add_test(NAME sparse_logits_test COMMAND sparse_logits_test)
+  if(NOT MSVC)
+    add_executable(poly_metal_compat_fp16_test src/poly/metal_compat_fp16_test.cpp)
+    target_include_directories(poly_metal_compat_fp16_test PRIVATE metal/include)
+    add_test(NAME poly_metal_compat_fp16_test COMMAND poly_metal_compat_fp16_test)
+  endif()
 
 endif()
 

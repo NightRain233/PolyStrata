@@ -3716,13 +3716,26 @@ int main(int argc, char** argv) {
                 return 2;
             }
         } else {
-            if (a != "--help" && a != "-h") std::fprintf(stderr, "strata-poly: unknown option %s\n", a.c_str());
-            usage();
+            if (a == "--help" || a == "-h") {
+                usage();
+                return 2;
+            }
+            std::fprintf(stderr, "strata-poly: unknown option %s (run with --help to list supported options)\n", a.c_str());
             return 2;
         }
     }
     if (o.model.empty() || (!want_serve && ids.empty()) || max_new < 1) {
-        usage();
+        if (argc <= 1) {
+            usage();
+            return 2;
+        }
+        if (o.model.empty()) {
+            std::fprintf(stderr, "strata-poly: missing --model FILE.gguf (run with --help for usage)\n");
+        } else if (!want_serve && ids.empty()) {
+            std::fprintf(stderr, "strata-poly: pass --serve or --tokens ID,ID,... (run with --help for usage)\n");
+        } else {
+            std::fprintf(stderr, "strata-poly: --max-new must be at least 1\n");
+        }
         return 2;
     }
     if (o.batch < 0 || o.batch > 16 || check < 0 || check > o.batch || (check > 0 && (int) ids.size() <= check)) {

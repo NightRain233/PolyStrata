@@ -335,11 +335,24 @@ kernel void poly_route(constant RouteArgs& a [[buffer(0)]], uint row [[threadgro
         int e=lane+32*k;
         pick[k]=e<a.experts ? p[k]+(a.bias?a.bias[e]:0): -INFINITY;
     }
+    // Guard against non-finite or -inf router scores: keep every valid expert strictly above -INFINITY so the
+    // selection loop below always picks distinct valid expert IDs in [0, a.experts) instead of leaving `at == a.experts`.
+    // Finite scores (> -INFINITY) are untouched, keeping the normal path bit-identical.
+    for(int k=0;k<per;++k) {
+        int e=int(lane)+32*k;
+        if(e<a.experts && !(pick[k]>-INFINITY)) {
+            pick[k]=-FLT_MAX;
+            p[k]=a.gate==4 ? -FLT_MAX : 0.0f;
+        }
+    }
     float sum=0, mine=0; int my_id=0;
     const int k0 = (a.gate == 4 && a.bias_from_rank > 0) ? min(a.bias_from_rank, a.used) : 0;
     if (k0 > 0) {
         float raw_pick[16];
-        for (int k = 0; k < per; ++k) raw_pick[k] = p[k];
+        for (int k = 0; k < per; ++k) {
+            int e = int(lane) + 32 * k;
+            raw_pick[k] = (e < a.experts && !(p[k] > -INFINITY)) ? -FLT_MAX : p[k];
+        }
         for (int j = 0; j < a.used; ++j) {
             float best = -INFINITY; int at = a.experts;
             if (j < k0) {
@@ -351,9 +364,14 @@ kernel void poly_route(constant RouteArgs& a [[buffer(0)]], uint row [[threadgro
                 float b = simd_shuffle_xor(best, o); int id = simd_shuffle_xor(at, o);
                 if (b > best || (b == best && id < at)) { best = b; at = id; }
             }
+            if (at >= a.experts) at = j < a.experts ? j : 0;
             float pw = 0;
-            for (int k = 0; k < per; ++k) if (int(lane) + 32 * k == at) { pw = p[k]; raw_pick[k] = -INFINITY; pick[k] = -INFINITY; }
-            pw = simd_shuffle(pw, at % 32); sum += pw;
+            if (at < a.experts) {
+                for (int k = 0; k < per; ++k) if (int(lane) + 32 * k == at) { pw = p[k]; raw_pick[k] = -INFINITY; pick[k] = -INFINITY; }
+                pw = simd_shuffle(pw, at % 32);
+                if (!isfinite(pw)) pw = 0.0f;
+            }
+            sum += pw;
             if (int(lane) == j) { mine = pw; my_id = at; }
         }
         // Re-sort tail [k0, used) descending by unbiased raw scaled logit (ties: lower expert id).
@@ -384,9 +402,14 @@ kernel void poly_route(constant RouteArgs& a [[buffer(0)]], uint row [[threadgro
                 float b=simd_shuffle_xor(best,o); int id=simd_shuffle_xor(at,o);
                 if(b>best || (b==best && id<at)) {best=b;at=id;}
             }
+            if(at>=a.experts) at=j<a.experts ? j : 0;
             float pw=0;
-            for(int k=0;k<per;++k) if(int(lane)+32*k==at) {pw=p[k];pick[k]=-INFINITY;}
-            pw=simd_shuffle(pw,at%32); sum+=pw;
+            if(at<a.experts) {
+                for(int k=0;k<per;++k) if(int(lane)+32*k==at) {pw=p[k];pick[k]=-INFINITY;}
+                pw=simd_shuffle(pw,at%32);
+                if(!isfinite(pw)) pw=0.0f;
+            }
+            sum+=pw;
             if(int(lane)==j) {mine=pw;my_id=at;}
         }
     }

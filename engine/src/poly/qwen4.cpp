@@ -10,6 +10,7 @@
 #include "runtime.hpp"
 #include "strata/core/conversation_memory.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/poly/cold_budget.hpp"
 #include "strata/poly/kernels.hpp"
 #if defined(STRATA_GPU_METAL)
 #include "strata/gpu/metal.hpp"
@@ -896,7 +897,6 @@ void Qwen4::alloc_caches() {
             if (host_ram > 0 && host_ram < direct_thresh) {
                 advise_ple_mmap_random(ple_table_, (size_t) ple_total_bytes);
             }
-            start_ple_warmer();
         }
     }
 
@@ -1622,30 +1622,20 @@ void Qwen4::ple(Block& B, int n) {
 
 // ---- PLE Background Page Warmup & Mixed-Type Projection Helper ----
 
+void Qwen4::on_loaded() {
+    if (has_ple_ && runs(ple_layer_) && !ple_reader_) start_ple_warmer();
+}
+
 void Qwen4::start_ple_warmer() {
     if (!has_ple_ || ple_reader_ || !ple_table_ || ple_table_rows_ == 0 || ple_row_bytes_ == 0 ||
         ple_warmer_.joinable())
         return;
-    const size_t total = (size_t) ple_table_rows_ * ple_row_bytes_;
-    size_t avail = 0;
-#if defined(_WIN32)
-    MEMORYSTATUSEX st{};
-    st.dwLength = sizeof(st);
-    if (GlobalMemoryStatusEx(&st)) avail = (size_t) st.ullAvailPhys;
-#elif defined(__linux__)
-    if (FILE* f = std::fopen("/proc/meminfo", "r")) {
-        char line[128];
-        size_t kb = 0;
-        while (std::fgets(line, sizeof(line), f))
-            if (std::sscanf(line, "MemAvailable: %zu kB", &kb) == 1) break;
-        std::fclose(f);
-        avail = kb << 10;
-    }
-#elif defined(__APPLE__)
-    avail = (size_t) strata::core::available_host_bytes().value_or(0);
-#endif
-    // Only warm when the host comfortably holds the entire PLE table plus >= 4 GiB headroom.
-    if (total > std::numeric_limits<size_t>::max() - (size_t(4) << 30) || avail <= total + (size_t(4) << 30)) return;
+    const size_t total = saturating_mul_sz((size_t) ple_table_rows_, ple_row_bytes_);
+    const size_t avail = host_ram_available();
+    const size_t pending_cold = pending_cold_expert_ram_bytes();
+    // Only warm once load() has finished sizing VRAM/RAM experts and only when the host comfortably
+    // holds the entire PLE table alongside pending cold routed experts plus >= 4 GiB headroom.
+    if (!should_warm_ple_table(avail, total, pending_cold)) return;
     ple_warm_stop_.store(false, std::memory_order_relaxed);
     const uint8_t* base = ple_table_;
     ple_warmer_ = std::thread([this, base, total] {
@@ -2203,7 +2193,7 @@ void Qwen4::prefetch_layer(int il, int n) {
 
 void Qwen4::attn_piece(const float* q, const uint16_t* kc, const uint16_t* vc, Kvq8 kq8, Kvq8 vq8, int64_t pos, int n,
                        bool whole, float* out, float* ml_out, bool fd) {
-    const bool q8 = kq8.codes != nullptr;
+    const bool q8 = (kq8.codes != nullptr && vq8.codes != nullptr);
     if (n >= kStageRows) {
         uint16_t* kw = q8 ? (uint16_t*) q8w_ : nullptr;
         uint16_t* vw = q8 ? kw + work_halves_ : nullptr;

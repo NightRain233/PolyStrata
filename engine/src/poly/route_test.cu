@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -206,6 +207,85 @@ int check_rank_gated_consensus(int n_expert, int n_used, int rows, int k0, float
     return ok ? 0 : 1;
 }
 
+int check_nan_safety() {
+    constexpr int n_expert = 256;
+    constexpr int n_used = 8;
+    constexpr int rows = 5;
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float ninf = -std::numeric_limits<float>::infinity();
+    const float pinf = std::numeric_limits<float>::infinity();
+
+    std::vector<float> h_logits((size_t) rows * n_expert, 0.0f);
+    // Row 0: all NaN
+    for (int e = 0; e < n_expert; ++e) h_logits[0 * n_expert + e] = qnan;
+    // Row 1: all -INFINITY
+    for (int e = 0; e < n_expert; ++e) h_logits[1 * n_expert + e] = ninf;
+    // Row 2: 3 finite entries (including negative), rest NaN
+    for (int e = 0; e < n_expert; ++e) h_logits[2 * n_expert + e] = qnan;
+    h_logits[2 * n_expert + 7] = -2.0f;
+    h_logits[2 * n_expert + 42] = 5.0f;
+    h_logits[2 * n_expert + 200] = 3.0f;
+    // Row 3: +INFINITY + finite
+    for (int e = 0; e < n_expert; ++e) h_logits[3 * n_expert + e] = float(e) * 0.01f;
+    h_logits[3 * n_expert + 13] = pinf;
+    // Row 4: all finite (strictly increasing -> top-8 must be 255..248)
+    for (int e = 0; e < n_expert; ++e) h_logits[4 * n_expert + e] = float(e) * 0.05f;
+
+    float *d_logits = nullptr, *d_w = nullptr;
+    int32_t* d_ids = nullptr;
+    cudaMalloc(&d_logits, h_logits.size() * sizeof(float));
+    cudaMalloc(&d_ids, (size_t) rows * n_used * sizeof(int32_t));
+    cudaMalloc(&d_w, (size_t) rows * n_used * sizeof(float));
+    cudaMemcpy(d_logits, h_logits.data(), h_logits.size() * sizeof(float), cudaMemcpyHostToDevice);
+
+    int bad = 0;
+    const struct {
+        int gate;
+        int k0;
+    } cases[] = {{0, 0}, {1, 0}, {2, 0}, {3, 0}, {kGateSoftmaxLogitAdd, 0}, {kGateSoftmaxLogitAdd, 2}};
+    for (const auto& tc : cases) {
+        route_rows(d_logits, n_expert, n_used, rows, tc.gate, 1.0f, nullptr, nullptr, true, 0.0f, d_ids, d_w,
+                   nullptr, tc.k0);
+        std::vector<int32_t> h_ids((size_t) rows * n_used);
+        std::vector<float> h_w((size_t) rows * n_used);
+        cudaMemcpy(h_ids.data(), d_ids, h_ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost);
+        cudaMemcpy(h_w.data(), d_w, h_w.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        for (int r = 0; r < rows; ++r) {
+            std::vector<uint8_t> seen((size_t) n_expert, 0);
+            for (int k = 0; k < n_used; ++k) {
+                const int32_t id = h_ids[(size_t) r * n_used + k];
+                const float wt = h_w[(size_t) r * n_used + k];
+                if (id < 0 || id >= n_expert || seen[(size_t) id] || !std::isfinite(wt)) {
+                    std::printf("nan_safety FAIL (gate=%d k0=%d row=%d k=%d): id=%d w=%.6g\n",
+                                tc.gate, tc.k0, r, k, id, wt);
+                    ++bad;
+                } else {
+                    seen[(size_t) id] = 1;
+                }
+            }
+        }
+        // Row 2 for gate 4: the 3 finite experts (42, 200, 7) must all beat NaN fallbacks (including -2.0f)
+        if (tc.gate == kGateSoftmaxLogitAdd) {
+            if (h_ids[2 * n_used + 0] != 42 || h_ids[2 * n_used + 1] != 200 || h_ids[2 * n_used + 2] != 7) {
+                std::printf("nan_safety FAIL gate4 row2 finite order (k0=%d): got %d,%d,%d want 42,200,7\n",
+                            tc.k0, h_ids[2 * n_used + 0], h_ids[2 * n_used + 1], h_ids[2 * n_used + 2]);
+                ++bad;
+            }
+        }
+        // Row 4 finite check: top-8 experts must be 255, 254, ..., 248 in order
+        for (int k = 0; k < n_used; ++k) {
+            if (h_ids[4 * n_used + k] != n_expert - 1 - k) {
+                std::printf("nan_safety FAIL finite order (gate=%d k0=%d k=%d): got %d want %d\n",
+                            tc.gate, tc.k0, k, h_ids[4 * n_used + k], n_expert - 1 - k);
+                ++bad;
+            }
+        }
+    }
+    cudaFree(d_w), cudaFree(d_ids), cudaFree(d_logits);
+    std::printf("nan_safety (gates=0/1/2/3/4, k0=0/2, NaN/-inf/+inf/finite): %s\n", bad ? "FAIL" : "ok");
+    return bad ? 1 : 0;
+}
+
 }  // namespace
 
 int main() {
@@ -220,6 +300,7 @@ int main() {
     bad += check_rank_gated_consensus(256, 8, 16, 2, 1.0f, 0.0f, rng);             // Qwen4 rank-gated
     bad += check_rank_gated_consensus(256, 8, 4, 2, 1.0f, 1.0f, rng);              // Qwen4 consensus (R=4)
     bad += check_rank_gated_consensus(256, 8, 16, 2, 0.0f, 1.2f, rng);             // Qwen4 pure consensus (R=16)
+    bad += check_nan_safety();
     if (cudaGetLastError() != cudaSuccess) {
         std::printf("CUDA error\n");
         return 2;
