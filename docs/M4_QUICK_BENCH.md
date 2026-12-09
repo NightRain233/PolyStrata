@@ -111,7 +111,7 @@ python3 tools/bench_m4_quick.py \
   --fail-on-regression
 ```
 
-**Managed launch mode** (starts and tears down `terminal/serve/server.py` automatically, capturing engine logs):
+**Managed launch mode** (starts and tears down `terminal/serve/server.py` automatically, capturing engine logs; presets: `m4-16gb-p3`, `m4-16gb-lossless`, `m4-16gb-single16k`):
 
 ```sh
 python3 tools/bench_m4_quick.py \
@@ -120,6 +120,14 @@ python3 tools/bench_m4_quick.py \
   --preset m4-16gb-p3 \
   --port 18089 \
   --save /tmp/m4_quick_p3.json
+```
+
+Compare two previously saved Layer 2 reports offline without starting or contacting a server:
+
+```sh
+python3 tools/bench_m4_quick.py \
+  --diff-only /tmp/m4_quick_base.json /tmp/m4_quick_cand.json \
+  --fail-on-regression
 ```
 
 Run only the multi-turn growing-context concurrent suite and objective quality probes:
@@ -224,5 +232,5 @@ Use the same `--save` -> `--compare` pattern across all three layers:
 | Exit code | Meaning |
 |---|---|
 | `0` | All checks passed (and no regression / `ungraded == 0`) |
-| `1` | CLI error, missing binary/file, preflight failure, process guard triggered, or runtime crash |
-| `2` | Gate failure: `--fail-on-regression` triggered (Layer 1 / Layer 2), or `ungraded > 0` during `--grade` (Layer 3) |
+| `1` | Missing binary/file, preflight failure, process guard triggered, or runtime error |
+| `2` | Gate failure (`--fail-on-regression` in Layer 1/2, or `ungraded > 0` during `--grade` in Layer 3) or invalid CLI arguments |
