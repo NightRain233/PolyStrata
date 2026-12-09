@@ -4734,6 +4734,754 @@ void test_q8_hot_long_graph_paged_cow_and_crossload(BasinIndexMode idx_mode, Bas
     }
 }
 
+// ---- Test 28: QSA block reduction & multi-layer / multi-seq submit_select_from_scores ----
+// Verifies:
+//   (a) basinkv_qsa_reduce_blocks exact NaN-safe max-reduce over `ratio` QSA blocks per Basin block
+//       (ratio=4 for Qwen4's 16/4 and ratio=1), unaligned/empty tail -> -inf, broadcast across Hk.
+//   (b) Multi-layer submit_select_from_scores with per-layer external_scores_buffer(l) AND a caller-shared
+//       buffer across layers (both UVA and non-UVA) gathers each layer's own planted blocks.
+//   (c) Multi-seq submit_select_from_scores_seq with n_seqs=2 isolates per-(seq, layer) score planes & hot slabs.
+void test_qsa_external_scores_multilayer_and_multiseq() {
+    std::printf("Test 28: QSA block reduction & multi-layer/multi-seq submit_select_from_scores...\n");
+    gpu::Stream st = nullptr;
+    check_gpu(gpu::stream_create(&st), "t28 stream");
+
+    // (a1) Qwen4 ratio=4 (4 QSA 4-token blocks per 16-token Basin block), NaN-safe max + partial/empty tails.
+    {
+        const int32_t n_qsa = 10;   // Basin b=0 (0..3), b=1 (4..7), partial b=2 (8..9), empty b=3,4
+        const int32_t n_out = 5;
+        const int32_t out_stride = 8;
+        const int32_t Hk = 2;
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        std::vector<float> h_qsa = {
+            -3.0f, qnan, 2.5f, 1.0f,         // b=0 -> 2.5
+            qnan, qnan, qnan, qnan,           // b=1 -> -inf
+            -5.0f, -1.25f                     // b=2 (partial tail) -> -1.25; b=3,4 -> -inf
+        };
+        float *d_qsa = nullptr, *d_out = nullptr;
+        check_gpu(gpu::malloc_device(&d_qsa, h_qsa.size() * sizeof(float)), "t28a1 dqsa");
+        check_gpu(gpu::malloc_device(&d_out, static_cast<size_t>(Hk) * out_stride * sizeof(float)), "t28a1 dout");
+        check_gpu(gpu::memcpy_sync(d_qsa, h_qsa.data(), h_qsa.size() * sizeof(float), gpu::kHostToDevice), "t28a1 h2d");
+        basinkv_qsa_reduce_blocks(d_qsa, n_qsa, d_out, n_out, out_stride, 4, Hk, st);
+        check_gpu(gpu::stream_synchronize(st), "t28a1 sync");
+        std::vector<float> h_out(static_cast<size_t>(Hk) * out_stride, 0.0f);
+        check_gpu(gpu::memcpy_sync(h_out.data(), d_out, h_out.size() * sizeof(float), gpu::kDeviceToHost), "t28a1 d2h");
+        int bad = 0;
+        for (int32_t h = 0; h < Hk; ++h) {
+            const float* row = h_out.data() + static_cast<size_t>(h) * out_stride;
+            if (std::fabs(row[0] - 2.5f) > 1e-6f) ++bad;
+            if (!(std::isinf(row[1]) && row[1] < 0.0f)) ++bad;
+            if (std::fabs(row[2] - (-1.25f)) > 1e-6f) ++bad;
+            if (!(std::isinf(row[3]) && row[3] < 0.0f)) ++bad;
+            if (!(std::isinf(row[4]) && row[4] < 0.0f)) ++bad;
+        }
+        expect_true(bad == 0, "t28a1 qsa_reduce_blocks ratio=4 NaN-safe max, broadcast to Hk, tail -inf");
+        gpu::free_device(d_out);
+        gpu::free_device(d_qsa);
+    }
+
+    // (a2) Ratio=1 (1:1 pass-through + NaN masking + tail -inf).
+    {
+        const int32_t n_qsa = 4;
+        const int32_t n_out = 6;
+        const int32_t out_stride = 8;
+        const int32_t Hk = 2;
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        std::vector<float> h_qsa = {1.5f, -2.0f, qnan, 4.0f};
+        float *d_qsa = nullptr, *d_out = nullptr;
+        check_gpu(gpu::malloc_device(&d_qsa, h_qsa.size() * sizeof(float)), "t28a2 dqsa");
+        check_gpu(gpu::malloc_device(&d_out, static_cast<size_t>(Hk) * out_stride * sizeof(float)), "t28a2 dout");
+        check_gpu(gpu::memcpy_sync(d_qsa, h_qsa.data(), h_qsa.size() * sizeof(float), gpu::kHostToDevice), "t28a2 h2d");
+        basinkv_qsa_reduce_blocks(d_qsa, n_qsa, d_out, n_out, out_stride, 1, Hk, st);
+        check_gpu(gpu::stream_synchronize(st), "t28a2 sync");
+        std::vector<float> h_out(static_cast<size_t>(Hk) * out_stride, 0.0f);
+        check_gpu(gpu::memcpy_sync(h_out.data(), d_out, h_out.size() * sizeof(float), gpu::kDeviceToHost), "t28a2 d2h");
+        int bad = 0;
+        for (int32_t h = 0; h < Hk; ++h) {
+            const float* row = h_out.data() + static_cast<size_t>(h) * out_stride;
+            if (std::fabs(row[0] - 1.5f) > 1e-6f) ++bad;
+            if (std::fabs(row[1] - (-2.0f)) > 1e-6f) ++bad;
+            if (!(std::isinf(row[2]) && row[2] < 0.0f)) ++bad;
+            if (std::fabs(row[3] - 4.0f) > 1e-6f) ++bad;
+            if (!(std::isinf(row[4]) && row[4] < 0.0f)) ++bad;
+            if (!(std::isinf(row[5]) && row[5] < 0.0f)) ++bad;
+        }
+        expect_true(bad == 0, "t28a2 qsa_reduce_blocks ratio=1 copies values, masks NaN, pads tail -inf");
+        gpu::free_device(d_out);
+        gpu::free_device(d_qsa);
+    }
+
+    // (b) Multi-layer submit_select_from_scores: per-layer external_scores_buffer vs shared caller buffer.
+    for (bool disable_uva : {false, true}) {
+        for (bool use_shared_caller_buf : {false, true}) {
+            BasinKvConfig cfg;
+            cfg.n_layers = 4;
+            cfg.n_head_q = 8;
+            cfg.n_head_kv = 2;
+            cfg.head_dim = 128;
+            cfg.block_size = 16;
+            cfg.sink_blocks = 2;
+            cfg.sparse_blocks = 8;
+            cfg.local_blocks = 4;    // W = 14 (224 hot tokens)
+            cfg.max_seq_len = 1024;  // 64 blocks
+            cfg.transfer_cap = 4;
+            cfg.successor_cofetch = false;
+            cfg.disable_uva = disable_uva;
+            cfg.external_scores = !use_shared_caller_buf;
+
+            BasinKvPool pool;
+            pool.init(cfg);
+            if (!use_shared_caller_buf) {
+                expect_true(pool.external_scores_buffer(0) != nullptr &&
+                                pool.external_scores_buffer(0) != pool.external_scores_buffer(1),
+                            "t28b external_scores_buffer returns distinct per-layer device planes");
+            } else {
+                expect_true(pool.external_scores_buffer(0) == nullptr,
+                            "t28b external_scores_buffer is null when external_scores=false");
+            }
+
+            const int32_t L = cfg.n_layers;
+            const int32_t Hk = cfg.n_head_kv, D = cfg.head_dim;
+            const int32_t kv_stride = Hk * D;
+            const int32_t seq_len = 640;   // 40 blocks > 14 resident -> cold eligible [2..35]
+            const int32_t n_blocks = seq_len / cfg.block_size;
+            const int32_t M = cfg.max_blocks();
+            const int32_t ratio = 4;
+            const int32_t n_qsa = n_blocks * ratio;
+
+            std::vector<float> h_k(static_cast<size_t>(seq_len) * kv_stride, 0.25f);
+            std::vector<float> h_v(static_cast<size_t>(seq_len) * kv_stride, 0.0f);
+            float *d_k = nullptr, *d_v = nullptr;
+            check_gpu(gpu::malloc_device(&d_k, h_k.size() * sizeof(float)), "t28b dk");
+            check_gpu(gpu::malloc_device(&d_v, h_v.size() * sizeof(float)), "t28b dv");
+            check_gpu(gpu::memcpy_sync(d_k, h_k.data(), h_k.size() * sizeof(float), gpu::kHostToDevice), "t28b h2d k");
+
+            for (int32_t l = 0; l < L; ++l) {
+                for (int32_t b = 0; b < n_blocks; ++b) {
+                    const float val = static_cast<float>(100 * l + b);
+                    for (int32_t t = 0; t < cfg.block_size; ++t)
+                        for (int32_t h = 0; h < Hk; ++h)
+                            h_v[(static_cast<size_t>(b * cfg.block_size + t) * Hk + h) * D] = val;
+                }
+                check_gpu(gpu::memcpy_sync(d_v, h_v.data(), h_v.size() * sizeof(float), gpu::kHostToDevice), "t28b h2d v");
+                pool.append_prefill_chunk_f32(l, d_k, d_v, 0, seq_len, st);
+                check_gpu(gpu::stream_synchronize(st), "t28b layer prefill sync");
+            }
+
+            constexpr int kRounds = 3;
+            std::vector<float> h_qsa_all(static_cast<size_t>(kRounds * L) * n_qsa, -10.0f);
+            for (int round = 0; round < kRounds; ++round) {
+                for (int32_t l = 0; l < L; ++l) {
+                    float* row = h_qsa_all.data() + static_cast<size_t>(round * L + l) * n_qsa;
+                    const int32_t base_b = 4 * (1 + l) + (round == 1 ? 16 : 0);
+                    for (int32_t k = 0; k < 4; ++k) {
+                        row[(base_b + k) * ratio + (k % ratio)] = 50.0f + static_cast<float>(k);
+                    }
+                }
+            }
+            float *d_qsa_all = nullptr, *d_shared_scores = nullptr;
+            check_gpu(gpu::malloc_device(&d_qsa_all, h_qsa_all.size() * sizeof(float)), "t28b dqsa_all");
+            check_gpu(gpu::malloc_device(&d_shared_scores, static_cast<size_t>(Hk) * M * sizeof(float)), "t28b dshared");
+            check_gpu(gpu::memcpy_sync(d_qsa_all, h_qsa_all.data(), h_qsa_all.size() * sizeof(float),
+                                       gpu::kHostToDevice), "t28b qsa h2d");
+
+            for (int round = 0; round < kRounds; ++round) {
+                for (int32_t l = 0; l < L; ++l) {
+                    const float* d_qsa = d_qsa_all + static_cast<size_t>(round * L + l) * n_qsa;
+                    float* scores_dst = use_shared_caller_buf ? d_shared_scores : pool.external_scores_buffer(l);
+                    expect_true(scores_dst != nullptr, "t28b scores buffer non-null");
+                    if (!use_shared_caller_buf) pool.wait_layer_ready(l, st);
+                    basinkv_qsa_reduce_blocks(d_qsa, n_qsa, scores_dst, n_blocks, M, ratio, Hk, st);
+                    pool.submit_select_from_scores(l, scores_dst, st, 4);
+                }
+            }
+            for (int32_t l = 0; l < L; ++l) pool.wait_layer_ready(l, st);
+            check_gpu(gpu::stream_synchronize(st), "t28b final sync");
+
+            int bad_slots = 0, bad_vals = 0;
+            const size_t hot_elems = static_cast<size_t>(cfg.resident_tokens()) * kv_stride;
+            std::vector<uint16_t> h_hot_v(hot_elems);
+            for (int32_t l = 0; l < L; ++l) {
+                verify_page_table_invariants(pool, l, use_shared_caller_buf ? "t28b_shared" : "t28b_per_layer");
+                expect_true(pool.seq_len(l) == seq_len, "t28b bkv_set_step preserves seq_len");
+                std::vector<int32_t> g2c, c2g;
+                pool.read_page_tables(l, g2c, c2g, st);
+                check_gpu(gpu::memcpy_sync(h_hot_v.data(), pool.hot_v(l), hot_elems * sizeof(uint16_t),
+                                           gpu::kDeviceToHost), "t28b d2h hot_v");
+                const int32_t base_b = 4 * (1 + l);
+                for (int32_t h = 0; h < Hk; ++h) {
+                    for (int32_t b = base_b; b < base_b + 4; ++b) {
+                        const int32_t slot = c2g[static_cast<size_t>(h) * M + b];
+                        if (slot < cfg.sink_blocks || slot >= cfg.local_slot_start()) {
+                            ++bad_slots;
+                            continue;
+                        }
+                        const size_t hot_idx = (static_cast<size_t>(slot * cfg.block_size) * Hk + h) * D;
+                        const float got = f16_bits_to_f32(h_hot_v[hot_idx]);
+                        const float want = static_cast<float>(100 * l + b);
+                        if (std::fabs(got - want) > 1.0f) ++bad_vals;
+                    }
+                }
+            }
+            expect_true(bad_slots == 0 && bad_vals == 0,
+                        "t28b all 4 layers gathered their own disjoint QSA target blocks cleanly");
+
+            gpu::free_device(d_shared_scores);
+            gpu::free_device(d_qsa_all);
+            gpu::free_device(d_v);
+            gpu::free_device(d_k);
+        }
+    }
+
+    // (c) Multi-seq submit_select_from_scores_seq isolation (n_seqs=2, L=2).
+    {
+        BasinKvConfig cfg;
+        cfg.n_seqs = 2;
+        cfg.n_layers = 2;
+        cfg.n_head_q = 8;
+        cfg.n_head_kv = 2;
+        cfg.head_dim = 128;
+        cfg.block_size = 16;
+        cfg.sink_blocks = 2;
+        cfg.sparse_blocks = 8;
+        cfg.local_blocks = 4;    // W = 14
+        cfg.max_seq_len = 1024;  // 64 blocks
+        cfg.transfer_cap = 4;
+        cfg.successor_cofetch = false;
+        cfg.external_scores = true;
+
+        BasinKvPool pool;
+        pool.init(cfg);
+        expect_true(pool.external_scores_buffer_seq(0, 0) != pool.external_scores_buffer_seq(1, 0),
+                    "t28c distinct external_scores_buffer_seq across seq 0 and seq 1");
+
+        const int32_t Hk = cfg.n_head_kv, D = cfg.head_dim, M = cfg.max_blocks();
+        const int32_t kv_stride = Hk * D;
+        const int32_t seq_len = 640;
+        const int32_t n_blocks = seq_len / cfg.block_size;
+        const int32_t ratio = 4, n_qsa = n_blocks * ratio;
+
+        std::vector<float> h_k(static_cast<size_t>(seq_len) * kv_stride, 0.25f);
+        std::vector<float> h_v(static_cast<size_t>(seq_len) * kv_stride, 0.0f);
+        float *d_k = nullptr, *d_v = nullptr, *d_qsa = nullptr;
+        check_gpu(gpu::malloc_device(&d_k, h_k.size() * sizeof(float)), "t28c dk");
+        check_gpu(gpu::malloc_device(&d_v, h_v.size() * sizeof(float)), "t28c dv");
+        check_gpu(gpu::malloc_device(&d_qsa, static_cast<size_t>(n_qsa) * sizeof(float)), "t28c dqsa");
+        check_gpu(gpu::memcpy_sync(d_k, h_k.data(), h_k.size() * sizeof(float), gpu::kHostToDevice), "t28c h2d k");
+
+        for (int32_t s = 0; s < 2; ++s) {
+            for (int32_t l = 0; l < 2; ++l) {
+                for (int32_t b = 0; b < n_blocks; ++b) {
+                    const float val = static_cast<float>(500 * s + 100 * l + b);
+                    for (int32_t t = 0; t < cfg.block_size; ++t)
+                        for (int32_t h = 0; h < Hk; ++h)
+                            h_v[(static_cast<size_t>(b * cfg.block_size + t) * Hk + h) * D] = val;
+                }
+                check_gpu(gpu::memcpy_sync(d_v, h_v.data(), h_v.size() * sizeof(float), gpu::kHostToDevice), "t28c h2d v");
+                pool.append_prefill_chunk_seq_f32(s, l, d_k, d_v, 0, seq_len, st);
+                check_gpu(gpu::stream_synchronize(st), "t28c layer prefill sync");
+            }
+        }
+
+        for (int32_t s = 0; s < 2; ++s) {
+            for (int32_t l = 0; l < 2; ++l) {
+                std::vector<float> h_qsa(static_cast<size_t>(n_qsa), -10.0f);
+                const int32_t base_b = 4 + 8 * s + 4 * l; // (0,0)->4..7, (0,1)->8..11, (1,0)->12..15, (1,1)->16..19
+                for (int32_t k = 0; k < 4; ++k) h_qsa[(base_b + k) * ratio + 1] = 60.0f + static_cast<float>(k);
+                check_gpu(gpu::memcpy_sync(d_qsa, h_qsa.data(), h_qsa.size() * sizeof(float), gpu::kHostToDevice), "t28c qsa");
+                float* dst = pool.external_scores_buffer_seq(s, l);
+                basinkv_qsa_reduce_blocks(d_qsa, n_qsa, dst, n_blocks, M, ratio, Hk, st);
+                pool.submit_select_from_scores_seq(s, l, dst, st, 4);
+                check_gpu(gpu::stream_synchronize(st), "t28c sel sync");
+            }
+        }
+
+        const size_t hot_elems = static_cast<size_t>(cfg.resident_tokens()) * kv_stride;
+        std::vector<uint16_t> h_hot_v(hot_elems);
+        int bad = 0;
+        for (int32_t s = 0; s < 2; ++s) {
+            for (int32_t l = 0; l < 2; ++l) {
+                verify_page_table_invariants_seq(pool, s, l, "t28c_multiseq");
+                std::vector<int32_t> g2c, c2g;
+                pool.read_page_tables_seq(s, l, g2c, c2g, st);
+                check_gpu(gpu::memcpy_sync(h_hot_v.data(), pool.hot_v_seq(s, l), hot_elems * sizeof(uint16_t),
+                                           gpu::kDeviceToHost), "t28c d2h hot_v");
+                const int32_t base_b = 4 + 8 * s + 4 * l;
+                for (int32_t h = 0; h < Hk; ++h) {
+                    for (int32_t b = base_b; b < base_b + 4; ++b) {
+                        const int32_t slot = c2g[static_cast<size_t>(h) * M + b];
+                        if (slot < cfg.sink_blocks || slot >= cfg.local_slot_start()) { ++bad; continue; }
+                        const float got = f16_bits_to_f32(h_hot_v[(static_cast<size_t>(slot * cfg.block_size) * Hk + h) * D]);
+                        const float want = static_cast<float>(500 * s + 100 * l + b);
+                        if (std::fabs(got - want) > 1.0f) ++bad;
+                    }
+                }
+            }
+        }
+        expect_true(bad == 0, "t28c multi-seq submit_select_from_scores_seq isolates and gathers all (seq, layer) targets");
+        gpu::free_device(d_qsa);
+        gpu::free_device(d_v);
+        gpu::free_device(d_k);
+    }
+
+    gpu::stream_destroy(st);
+}
+
+// ---- Test 29: Summary-Index Skip (PR #591) for both QuestInt8 and SphereInt4 ----
+void test_summary_index_skip_quest_and_sphere(BasinIndexMode idx_mode) {
+    std::printf("Test 29: Summary-index skip (mode=%s)...\n", basinkv_index_mode_name(idx_mode));
+    gpu::Stream st = nullptr;
+    check_gpu(gpu::stream_create(&st), "t29 stream");
+
+    const bool is_sphere = (idx_mode == BasinIndexMode::kSphereInt4);
+    BasinKvConfig cfg;
+    cfg.n_layers = 4;
+    cfg.n_head_q = 8;
+    cfg.n_head_kv = 2;
+    cfg.head_dim = 128;
+    cfg.rope_dim = 64;
+    cfg.block_size = 16;
+    cfg.sink_blocks = 2;
+    cfg.sparse_blocks = 8;
+    cfg.local_blocks = 4;    // W = 14
+    cfg.max_seq_len = 1024;  // 64 blocks
+    cfg.transfer_cap = 4;
+    cfg.successor_cofetch = false;
+    cfg.sphere_beta = 0.10f;
+    cfg.index_mode = idx_mode;
+    cfg.host_quant = is_sphere ? BasinHostQuant::kWhtInt4 : BasinHostQuant::kInt8;
+    cfg.external_scores = true;
+
+    const int32_t Hk = cfg.n_head_kv, D = cfg.head_dim;
+    const size_t M = static_cast<size_t>(cfg.max_blocks());
+    const size_t per_layer_summary = is_sphere
+        ? (static_cast<size_t>(Hk) * M * (static_cast<size_t>(D) / 2u + sizeof(float) + 2u * sizeof(uint16_t)))
+        : (static_cast<size_t>(Hk) * M * (2u * static_cast<size_t>(D) + 2u * sizeof(float)) +
+           2u * static_cast<size_t>(Hk) * static_cast<size_t>(D) * sizeof(float));
+    const size_t shared_idx = is_sphere ? (static_cast<size_t>(D) * sizeof(float)) : 0u;
+
+    cfg.summary_first_layer = 0;
+    const BasinKvFootprint fp_all = basinkv_estimate_footprint(cfg);
+    cfg.summary_first_layer = 2;
+    const BasinKvFootprint fp_skip = basinkv_estimate_footprint(cfg);
+    expect_true(fp_all.gpu_index_bytes == 4u * per_layer_summary + shared_idx,
+                "t29 default pool charges 4 layer summaries");
+    expect_true(fp_skip.gpu_index_bytes == 2u * per_layer_summary + shared_idx,
+                "t29 summary_first_layer=2 charges only 2 layer summaries");
+    expect_true(fp_all.gpu_hot_kv_bytes == fp_skip.gpu_hot_kv_bytes &&
+                    fp_all.gpu_meta_bytes == fp_skip.gpu_meta_bytes,
+                "t29 skipping summary leaves hot KV and meta unchanged");
+    expect_true(fp_all.gpu_total_bytes - fp_skip.gpu_total_bytes == 2u * per_layer_summary,
+                "t29 total GPU savings equal 2 skipped summaries");
+
+    BasinKvPool pool;
+    pool.init(cfg);
+
+    const int32_t L = cfg.n_layers;
+    const int32_t kv_stride = Hk * D;
+    const int32_t seq_len = 640;   // 40 blocks > 14 resident
+    const int32_t n_blocks = seq_len / cfg.block_size;
+    std::vector<float> h_k(static_cast<size_t>(seq_len + 20) * kv_stride, 0.25f);
+    std::vector<float> h_v(static_cast<size_t>(seq_len + 20) * kv_stride, 0.0f);
+    float *d_k = nullptr, *d_v = nullptr;
+    check_gpu(gpu::malloc_device(&d_k, h_k.size() * sizeof(float)), "t29 dk");
+    check_gpu(gpu::malloc_device(&d_v, h_v.size() * sizeof(float)), "t29 dv");
+    check_gpu(gpu::memcpy_sync(d_k, h_k.data(), h_k.size() * sizeof(float), gpu::kHostToDevice), "t29 h2d k");
+    const int32_t total_blks = (seq_len + 20 + cfg.block_size - 1) / cfg.block_size;
+    for (int32_t l = 0; l < L; ++l) {
+        for (int32_t b = 0; b < total_blks; ++b) {
+            const float val = static_cast<float>(100 * l + b);
+            for (int32_t t = 0; t < cfg.block_size && b * cfg.block_size + t < seq_len + 20; ++t)
+                for (int32_t h = 0; h < Hk; ++h)
+                    h_v[(static_cast<size_t>(b * cfg.block_size + t) * Hk + h) * D] = val;
+        }
+        check_gpu(gpu::memcpy_sync(d_v, h_v.data(), h_v.size() * sizeof(float), gpu::kHostToDevice), "t29 h2d v");
+        // Prefill 640 tokens + decode 20 tokens across block boundary (exercises prefill seal + flush_rotate_seal!)
+        pool.append_prefill_chunk_f32(l, d_k, d_v, 0, seq_len, st);
+        for (int32_t dt = 0; dt < 20; ++dt) {
+            const size_t off = static_cast<size_t>(seq_len + dt) * kv_stride;
+            pool.append_decode_token_f32(l, d_k + off, d_v + off, seq_len + dt, st);
+        }
+        check_gpu(gpu::stream_synchronize(st), "t29 layer prefill+decode sync");
+    }
+
+    // Verify layer 0 hot slab still sealed KV accurately despite null summary
+    const size_t hot_elems = static_cast<size_t>(cfg.resident_tokens()) * kv_stride;
+    std::vector<uint16_t> h_hot(hot_elems, 0);
+    check_gpu(gpu::memcpy_sync(h_hot.data(), pool.hot_v(0), hot_elems * sizeof(uint16_t), gpu::kDeviceToHost), "t29 hot_v");
+    std::vector<int32_t> g2c0, c2g0;
+    pool.read_page_tables(0, g2c0, c2g0, st);
+    int bad_vals = 0, checked = 0;
+    for (int32_t b = 0; b < total_blks; ++b) {
+        const int32_t slot = c2g0[static_cast<size_t>(b)];
+        if (slot < 0 || slot >= cfg.resident_blocks()) continue;
+        const size_t hot_idx = (static_cast<size_t>(slot * cfg.block_size) * Hk + 0) * D;
+        const float got = f16_bits_to_f32(h_hot[hot_idx]);
+        if (std::fabs(got - static_cast<float>(b)) > 2.0f) ++bad_vals;
+        ++checked;
+    }
+    expect_true(checked > 0 && bad_vals == 0, "t29 summary-less layer seals KV into hot slab accurately");
+
+    // Lookahead on summary-less layer 0 must be a no-op
+    std::vector<float> h_q(static_cast<size_t>(cfg.n_head_q) * D, 0.05f);
+    float *d_q = nullptr, *d_scores = nullptr;
+    check_gpu(gpu::malloc_device(&d_q, h_q.size() * sizeof(float)), "t29 dq");
+    check_gpu(gpu::malloc_device(&d_scores, static_cast<size_t>(Hk) * M * sizeof(float)), "t29 dscores");
+    check_gpu(gpu::memcpy_sync(d_q, h_q.data(), h_q.size() * sizeof(float), gpu::kHostToDevice), "t29 h2d q");
+    {
+        std::vector<int32_t> g2c_before, c2g_before, g2c_after, c2g_after;
+        pool.read_page_tables(0, g2c_before, c2g_before, st);
+        pool.submit_lookahead_f32(0, d_q, st);
+        check_gpu(gpu::stream_synchronize(st), "t29 lookahead sync");
+        pool.read_page_tables(0, g2c_after, c2g_after, st);
+        expect_true(g2c_before == g2c_after && c2g_before == c2g_after,
+                    "t29 lookahead on summary-less layer is a no-op");
+    }
+
+    // score_layer_f32 and read_quest_index / read_sphere_index must throw std::logic_error on layer 0
+    bool score_threw = false;
+    try { pool.score_layer_f32(0, d_q, d_scores, st); } catch (const std::logic_error&) { score_threw = true; }
+    expect_true(score_threw, "t29 score_layer_f32 throws std::logic_error on summary-less layer");
+
+    bool read_threw = false;
+    if (is_sphere) {
+        std::vector<uint8_t> pk; std::vector<float> sc; std::vector<uint16_t> rad;
+        try { pool.read_sphere_index(0, pk, sc, rad, st); } catch (const std::logic_error&) { read_threw = true; }
+    } else {
+        std::vector<int8_t> kmin, kmax; std::vector<float> smin, smax;
+        try { pool.read_quest_index(0, kmin, kmax, smin, smax, st); } catch (const std::logic_error&) { read_threw = true; }
+    }
+    expect_true(read_threw, "t29 read_*_index throws std::logic_error on summary-less layer");
+
+    // Layer 2 owns a summary and exposes finite sealed values
+    if (is_sphere) {
+        std::vector<uint8_t> pk; std::vector<float> sc; std::vector<uint16_t> rad;
+        pool.read_sphere_index(2, pk, sc, rad, st);
+        bool finite = !pk.empty() && pk.size() == M * static_cast<size_t>(Hk) * static_cast<size_t>(D / 2);
+        for (float v : sc) if (!std::isfinite(v)) finite = false;
+        expect_true(finite, "t29 summary-owning sphere layer keeps readable finite index");
+    } else {
+        std::vector<int8_t> kmin, kmax; std::vector<float> smin, smax;
+        pool.read_quest_index(2, kmin, kmax, smin, smax, st);
+        bool finite = !kmin.empty() && kmin.size() == kmax.size() && !smin.empty();
+        for (float v : smin) if (!std::isfinite(v)) finite = false;
+        expect_true(finite, "t29 summary-owning quest layer keeps readable finite index");
+    }
+
+    gpu::free_device(d_scores);
+    gpu::free_device(d_q);
+    gpu::free_device(d_v);
+    gpu::free_device(d_k);
+    gpu::stream_destroy(st);
+}
+
+// ---- Test 30: Branch-specific Summary-Skip x {Multi-Seq copy_seq, Q8_0 Hot Slab, Paged CoW + Import} ----
+void test_summary_skip_branch_features(BasinIndexMode idx_mode) {
+    const bool is_sphere = (idx_mode == BasinIndexMode::kSphereInt4);
+    const BasinHostQuant hq_mode = is_sphere ? BasinHostQuant::kWhtInt4 : BasinHostQuant::kInt8;
+    std::printf("Test 30: Summary-skip x (multi-seq copy_seq, Q8_0 hot slab, paged CoW + import) [mode=%s]...\n",
+                basinkv_index_mode_name(idx_mode));
+    gpu::Stream st = nullptr;
+    check_gpu(gpu::stream_create(&st), "t30 stream");
+
+    // (a) summary_first_layer + n_seqs=2 + copy_seq(0, 1): catches slot%L bug & copy_seq null-deref
+    {
+        BasinKvConfig cfg;
+        cfg.n_seqs = 2;
+        cfg.n_layers = 3;
+        cfg.n_head_q = 8;
+        cfg.n_head_kv = 2;
+        cfg.head_dim = 128;
+        cfg.rope_dim = 64;
+        cfg.block_size = 16;
+        cfg.sink_blocks = 2;
+        cfg.sparse_blocks = 8;
+        cfg.local_blocks = 4;    // W = 14 (224 resident)
+        cfg.max_seq_len = 512;   // 32 blocks
+        cfg.transfer_cap = 4;
+        cfg.successor_cofetch = false;
+        cfg.index_mode = idx_mode;
+        cfg.host_quant = hq_mode;
+        cfg.external_scores = true;
+        cfg.summary_first_layer = 2; // layers 0,1 skipped; layer 2 owns summary for BOTH seq 0 & seq 1
+
+        BasinKvPool pool;
+        pool.init(cfg);
+
+        const int32_t Hk = cfg.n_head_kv, D = cfg.head_dim, M = cfg.max_blocks();
+        const int32_t kv_stride = Hk * D;
+        const int32_t seq_len = 368; // 23 blocks > 14 resident
+        std::vector<float> h_k(static_cast<size_t>(seq_len) * kv_stride, 0.3f);
+        std::vector<float> h_v(static_cast<size_t>(seq_len) * kv_stride, 0.0f);
+        float *d_k = nullptr, *d_v = nullptr, *d_q = nullptr, *d_sc = nullptr;
+        check_gpu(gpu::malloc_device(&d_k, h_k.size() * sizeof(float)), "t30a dk");
+        check_gpu(gpu::malloc_device(&d_v, h_v.size() * sizeof(float)), "t30a dv");
+        check_gpu(gpu::malloc_device(&d_q, static_cast<size_t>(cfg.n_head_q) * D * sizeof(float)), "t30a dq");
+        check_gpu(gpu::malloc_device(&d_sc, static_cast<size_t>(Hk) * M * sizeof(float)), "t30a dsc");
+        check_gpu(gpu::memcpy_sync(d_k, h_k.data(), h_k.size() * sizeof(float), gpu::kHostToDevice), "t30a h2d k");
+        std::vector<float> h_q(static_cast<size_t>(cfg.n_head_q) * D, 0.1f);
+        check_gpu(gpu::memcpy_sync(d_q, h_q.data(), h_q.size() * sizeof(float), gpu::kHostToDevice), "t30a h2d q");
+
+        for (int32_t l = 0; l < 3; ++l) {
+            for (int32_t b = 0; b < seq_len / 16; ++b)
+                for (int32_t t = 0; t < 16; ++t)
+                    for (int32_t h = 0; h < Hk; ++h)
+                        h_v[(static_cast<size_t>(b * 16 + t) * Hk + h) * D] = static_cast<float>(100 * l + b);
+            check_gpu(gpu::memcpy_sync(d_v, h_v.data(), h_v.size() * sizeof(float), gpu::kHostToDevice), "t30a h2d v");
+            pool.append_prefill_chunk_seq_f32(0, l, d_k, d_v, 0, seq_len, st);
+            check_gpu(gpu::stream_synchronize(st), "t30a layer prefill sync");
+        }
+
+        // Must NOT null-deref on summary-less layers 0 & 1, MUST copy summary on layer 2
+        pool.copy_seq(0, 1, st);
+        check_gpu(gpu::stream_synchronize(st), "t30a copy_seq sync");
+
+        for (int32_t l = 0; l < 3; ++l) verify_page_table_invariants_seq(pool, 1, l, "t30a_seq1");
+
+        // Seq 1 layers 0 and 1 MUST be summary-less (verifies slot % L in init()!)
+        for (int32_t l : {0, 1}) {
+            bool threw = false;
+            try { pool.score_layer_seq_f32(1, l, d_q, d_sc, st); } catch (const std::logic_error&) { threw = true; }
+            expect_true(threw, "t30a seq1 layer < summary_first_layer throws on score_layer_seq_f32 (slot % L check)");
+        }
+        // Seq 1 layer 2 MUST have bit-identical copied summary from seq 0 layer 2
+        if (is_sphere) {
+            std::vector<uint8_t> pk0, pk1; std::vector<float> sc0, sc1; std::vector<uint16_t> r0, r1;
+            pool.read_sphere_index_seq(0, 2, pk0, sc0, r0, st);
+            pool.read_sphere_index_seq(1, 2, pk1, sc1, r1, st);
+            expect_true(!pk0.empty() && pk0 == pk1 && sc0 == sc1 && r0 == r1,
+                        "t30a copy_seq copies layer 2 sphere summary bit-identically");
+        } else {
+            std::vector<int8_t> mn0, mx0, mn1, mx1; std::vector<float> smn0, smx0, smn1, smx1;
+            pool.read_quest_index_seq(0, 2, mn0, mx0, smn0, smx0, st);
+            pool.read_quest_index_seq(1, 2, mn1, mx1, smn1, smx1, st);
+            expect_true(!mn0.empty() && mn0 == mn1 && mx0 == mx1 && smn0 == smn1 && smx0 == smx1,
+                        "t30a copy_seq copies layer 2 quest summary bit-identically");
+        }
+
+        // Run external QSA selection on seq 1 layer 0 to gather cold blocks [6..9]
+        std::vector<float> h_scores(static_cast<size_t>(Hk) * M, -10.0f);
+        for (int32_t h = 0; h < Hk; ++h)
+            for (int32_t b = 6; b < 10; ++b)
+                h_scores[static_cast<size_t>(h) * M + b] = 50.0f + static_cast<float>(b);
+        float* ext10 = pool.external_scores_buffer_seq(1, 0);
+        check_gpu(gpu::memcpy_sync(ext10, h_scores.data(), h_scores.size() * sizeof(float), gpu::kHostToDevice), "t30a ext");
+        pool.submit_select_from_scores_seq(1, 0, ext10, st, 4);
+        check_gpu(gpu::stream_synchronize(st), "t30a sel sync");
+        std::vector<int32_t> g2c1, c2g1;
+        pool.read_page_tables_seq(1, 0, g2c1, c2g1, st);
+        int gathered = 0;
+        for (int32_t b = 6; b < 10; ++b) {
+            const int32_t slot = c2g1[static_cast<size_t>(b)];
+            if (slot >= cfg.sink_blocks && slot < cfg.local_slot_start()) ++gathered;
+        }
+        expect_true(gathered == 4, "t30a seq1 layer 0 gathers planted blocks via submit_select_from_scores_seq");
+
+        gpu::free_device(d_sc);
+        gpu::free_device(d_q);
+        gpu::free_device(d_v);
+        gpu::free_device(d_k);
+    }
+
+    // (b) summary_first_layer + BasinHotQuant::kQ8_0 x {Quest, Sphere}: prefill + decode flush + QSA select
+    {
+        BasinKvConfig cfg;
+        cfg.n_seqs = 2;
+        cfg.n_layers = 2;
+        cfg.n_head_q = 8;
+        cfg.n_head_kv = 2;
+        cfg.head_dim = 128;
+        cfg.rope_dim = 64;
+        cfg.block_size = 16;
+        cfg.sink_blocks = 2;
+        cfg.sparse_blocks = 8;
+        cfg.local_blocks = 4;    // W = 14 (224 resident)
+        cfg.max_seq_len = 512;   // 32 blocks
+        cfg.transfer_cap = 4;
+        cfg.successor_cofetch = false;
+        cfg.index_mode = idx_mode;
+        cfg.host_quant = hq_mode;
+        cfg.hot_quant = BasinHotQuant::kQ8_0;
+        cfg.external_scores = true;
+        cfg.summary_first_layer = 1; // layer 0 skipped, layer 1 keeps summary
+
+        BasinKvPool pool;
+        pool.init(cfg);
+
+        const int32_t Hk = cfg.n_head_kv, D = cfg.head_dim, M = cfg.max_blocks();
+        const int32_t kv_stride = Hk * D;
+        const int32_t prefill_n = 340; // 21 full + 4 open
+        const int32_t dec_n = 20;      // crosses block 21->22 boundary (triggers Q8_0 flush_rotate_seal + seal_hot_slot!)
+        const int32_t total_n = prefill_n + dec_n;
+
+        std::vector<float> h_k(static_cast<size_t>(total_n) * kv_stride, 0.4f);
+        std::vector<float> h_v(static_cast<size_t>(total_n) * kv_stride, 0.0f);
+        for (int32_t r = 0; r < total_n; ++r) {
+            const float val = static_cast<float>(r / 16 + 1);
+            for (int32_t h = 0; h < Hk; ++h) h_v[(static_cast<size_t>(r) * Hk + h) * D] = val;
+        }
+        float *d_k = nullptr, *d_v = nullptr;
+        check_gpu(gpu::malloc_device(&d_k, h_k.size() * sizeof(float)), "t30b dk");
+        check_gpu(gpu::malloc_device(&d_v, h_v.size() * sizeof(float)), "t30b dv");
+        check_gpu(gpu::memcpy_sync(d_k, h_k.data(), h_k.size() * sizeof(float), gpu::kHostToDevice), "t30b h2d k");
+        check_gpu(gpu::memcpy_sync(d_v, h_v.data(), h_v.size() * sizeof(float), gpu::kHostToDevice), "t30b h2d v");
+
+        for (int32_t s = 0; s < 2; ++s) {
+            for (int32_t l = 0; l < 2; ++l) {
+                pool.append_prefill_chunk_seq_f32(s, l, d_k, d_v, 0, prefill_n, st);
+                for (int32_t t = 0; t < dec_n; ++t) {
+                    const size_t off = static_cast<size_t>(prefill_n + t) * kv_stride;
+                    pool.append_decode_token_seq_f32(s, l, d_k + off, d_v + off, prefill_n + t, st);
+                }
+            }
+        }
+        check_gpu(gpu::stream_synchronize(st), "t30b prefill+decode sync");
+
+        // Submit external scores on Q8_0 summary-less layer 0 for both seq 0 and seq 1
+        for (int32_t s = 0; s < 2; ++s) {
+            std::vector<float> h_sc(static_cast<size_t>(Hk) * M, -10.0f);
+            const int32_t target = 5 + 4 * s;
+            for (int32_t h = 0; h < Hk; ++h)
+                for (int32_t b = target; b < target + 3; ++b)
+                    h_sc[static_cast<size_t>(h) * M + b] = 80.0f + static_cast<float>(b);
+            float* ext = pool.external_scores_buffer_seq(s, 0);
+            check_gpu(gpu::memcpy_sync(ext, h_sc.data(), h_sc.size() * sizeof(float), gpu::kHostToDevice), "t30b ext");
+            pool.submit_select_from_scores_seq(s, 0, ext, st, 4);
+        }
+        check_gpu(gpu::stream_synchronize(st), "t30b select sync");
+
+        for (int32_t s = 0; s < 2; ++s) {
+            expect_true(pool.seq_len_seq(s, 0) == total_n, "t30b Q8_0 seq_len preserved after bkv_set_step");
+            verify_page_table_invariants_seq(pool, s, 0, "t30b_q8_l0");
+            verify_page_table_invariants_seq(pool, s, 1, "t30b_q8_l1");
+            std::vector<int32_t> g2c, c2g;
+            pool.read_page_tables_seq(s, 0, g2c, c2g, st);
+            const int32_t target = 5 + 4 * s;
+            for (int32_t b = target; b < target + 3; ++b) {
+                const int32_t slot = c2g[static_cast<size_t>(b)];
+                expect_true(slot >= cfg.sink_blocks && slot < cfg.local_slot_start(),
+                            "t30b Q8_0 hot slab gathered planted cold block on summary-less layer");
+            }
+        }
+        // Layer 1 (summary-owning) keeps finite summary under Q8_0 hot slab
+        if (is_sphere) {
+            std::vector<uint8_t> pk; std::vector<float> sc; std::vector<uint16_t> rad;
+            pool.read_sphere_index_seq(1, 1, pk, sc, rad, st);
+            expect_true(!pk.empty() && std::isfinite(sc[0]), "t30b Q8_0 layer 1 sphere summary finite");
+        } else {
+            std::vector<int8_t> mn, mx; std::vector<float> smn, smx;
+            pool.read_quest_index_seq(1, 1, mn, mx, smn, smx, st);
+            expect_true(!mn.empty() && std::isfinite(smn[0]), "t30b Q8_0 layer 1 quest summary finite");
+        }
+
+        gpu::free_device(d_v);
+        gpu::free_device(d_k);
+    }
+
+    // (c) summary_first_layer + paged pool + capture/mount_prefix_cow + import_rows_seq_packed
+    {
+        BasinKvConfig cfg;
+        cfg.n_seqs = 2;
+        cfg.n_layers = 2;
+        cfg.n_head_q = 8;
+        cfg.n_head_kv = 2;
+        cfg.head_dim = 128;
+        cfg.rope_dim = 64;
+        cfg.block_size = 16;
+        cfg.sink_blocks = 2;
+        cfg.sparse_blocks = 8;
+        cfg.local_blocks = 4;    // W = 14 (224 resident)
+        cfg.max_seq_len = 512;   // 32 blocks
+        cfg.transfer_cap = 4;
+        cfg.successor_cofetch = false;
+        cfg.index_mode = idx_mode;
+        cfg.host_quant = hq_mode;
+        cfg.pool_blocks = 128;
+        cfg.external_scores = true;
+        cfg.summary_first_layer = 1; // layer 0 skipped, layer 1 owns summary
+
+        BasinKvPool pool;
+        pool.init(cfg);
+
+        const int32_t Hk = cfg.n_head_kv, D = cfg.head_dim, M = cfg.max_blocks();
+        const int32_t kv_stride = Hk * D;
+        const int32_t seq_len = 400; // 25 full blocks > 14 resident
+        std::vector<float> h_k(static_cast<size_t>(seq_len) * kv_stride, 0.2f);
+        std::vector<float> h_v(static_cast<size_t>(seq_len) * kv_stride, 0.0f);
+        for (int32_t b = 0; b < seq_len / 16; ++b)
+            for (int32_t t = 0; t < 16; ++t)
+                for (int32_t h = 0; h < Hk; ++h)
+                    h_v[(static_cast<size_t>(b * 16 + t) * Hk + h) * D] = static_cast<float>(b + 10);
+        float *d_k = nullptr, *d_v = nullptr;
+        check_gpu(gpu::malloc_device(&d_k, h_k.size() * sizeof(float)), "t30c dk");
+        check_gpu(gpu::malloc_device(&d_v, h_v.size() * sizeof(float)), "t30c dv");
+        check_gpu(gpu::memcpy_sync(d_k, h_k.data(), h_k.size() * sizeof(float), gpu::kHostToDevice), "t30c h2d k");
+        check_gpu(gpu::memcpy_sync(d_v, h_v.data(), h_v.size() * sizeof(float), gpu::kHostToDevice), "t30c h2d v");
+
+        for (int32_t l = 0; l < 2; ++l) pool.append_prefill_chunk_seq_f32(0, l, d_k, d_v, 0, seq_len, st);
+        check_gpu(gpu::stream_synchronize(st), "t30c prefill sync");
+
+        // Capture & mount CoW snapshot with summary_first_layer=1 (must skip index D2H/H2D on layer 0, keep on layer 1)
+        const uint64_t snap = pool.capture_prefix_cow(0, seq_len, st);
+        expect_true(snap != 0 && pool.has_prefix_cow(snap), "t30c capture_prefix_cow succeeded with summary skip");
+        const bool mounted = pool.mount_prefix_cow(snap, 1, seq_len, st);
+        expect_true(mounted && pool.seq_len_seq(1, 0) == seq_len && pool.seq_len_seq(1, 1) == seq_len,
+                    "t30c mount_prefix_cow succeeded with summary skip");
+        auto acc = pool.verify_pool_accounting(st);
+        expect_true(acc.consistent && acc.live_prefixes == 1, "t30c pool accounting consistent after CoW mount");
+
+        // QSA gather on CoW-mounted seq 1 layer 0
+        std::vector<float> h_sc(static_cast<size_t>(Hk) * M, -10.0f);
+        for (int32_t h = 0; h < Hk; ++h)
+            for (int32_t b = 7; b < 11; ++b)
+                h_sc[static_cast<size_t>(h) * M + b] = 90.0f + static_cast<float>(b);
+        float* ext = pool.external_scores_buffer_seq(1, 0);
+        check_gpu(gpu::memcpy_sync(ext, h_sc.data(), h_sc.size() * sizeof(float), gpu::kHostToDevice), "t30c ext");
+        pool.submit_select_from_scores_seq(1, 0, ext, st, 4);
+        check_gpu(gpu::stream_synchronize(st), "t30c cow select sync");
+        std::vector<int32_t> g2c, c2g;
+        pool.read_page_tables_seq(1, 0, g2c, c2g, st);
+        for (int32_t b = 7; b < 11; ++b) {
+            expect_true(c2g[static_cast<size_t>(b)] >= cfg.sink_blocks &&
+                            c2g[static_cast<size_t>(b)] < cfg.local_slot_start(),
+                        "t30c CoW-mounted summary-less layer gathers cold blocks cleanly");
+        }
+
+        // Packed export/import on summary-less layer 0 AND summary-owning layer 1
+        const size_t row_b = pool.packed_row_bytes();
+        std::vector<uint8_t> exp0(static_cast<size_t>(seq_len) * row_b);
+        std::vector<uint8_t> exp1(static_cast<size_t>(seq_len) * row_b);
+        std::vector<uint8_t> reexp0(static_cast<size_t>(seq_len) * row_b);
+        pool.export_rows_seq_packed(0, 0, 0, seq_len, exp0.data(), st);
+        pool.export_rows_seq_packed(0, 1, 0, seq_len, exp1.data(), st);
+        pool.reset_seq(1, st);
+        pool.import_rows_seq_packed(1, 0, exp0.data(), 0, seq_len, st);
+        pool.import_rows_seq_packed(1, 1, exp1.data(), 0, seq_len, st);
+        pool.export_rows_seq_packed(1, 0, 0, seq_len, reexp0.data(), st);
+        expect_true(exp0 == reexp0, "t30c import_rows_seq_packed on summary-less layer 0 round-trips bit-identically");
+        if (is_sphere) {
+            std::vector<uint8_t> pk; std::vector<float> sc; std::vector<uint16_t> rad;
+            pool.read_sphere_index_seq(1, 1, pk, sc, rad, st);
+            expect_true(!pk.empty() && std::isfinite(sc[0]), "t30c import_rows_seq_packed rebuilt layer 1 sphere index");
+        } else {
+            std::vector<int8_t> mn, mx; std::vector<float> smn, smx;
+            pool.read_quest_index_seq(1, 1, mn, mx, smn, smx, st);
+            expect_true(!mn.empty() && std::isfinite(smn[0]), "t30c import_rows_seq_packed rebuilt layer 1 quest index");
+        }
+
+        pool.release_prefix_cow(snap, st);
+        pool.reset_all(st);
+        acc = pool.verify_pool_accounting(st);
+        expect_true(acc.consistent && acc.used_blocks == 0 && acc.free_blocks == 128 && acc.live_prefixes == 0,
+                    "t30c full cleanup reclaims 100% of paged pool blocks");
+
+        gpu::free_device(d_v);
+        gpu::free_device(d_k);
+    }
+
+    gpu::stream_destroy(st);
+}
+
 }  // namespace
 
 int main() {
@@ -4814,6 +5562,11 @@ int main() {
     test_q8_hot_long_graph_paged_cow_and_crossload(BasinIndexMode::kQuestInt8, BasinHostQuant::kInt8, false);
     test_q8_hot_long_graph_paged_cow_and_crossload(BasinIndexMode::kSphereInt4, BasinHostQuant::kWhtInt4, false);
     test_q8_hot_long_graph_paged_cow_and_crossload(BasinIndexMode::kSphereInt4, BasinHostQuant::kWhtInt4, true);
+    test_qsa_external_scores_multilayer_and_multiseq();
+    test_summary_index_skip_quest_and_sphere(BasinIndexMode::kQuestInt8);
+    test_summary_index_skip_quest_and_sphere(BasinIndexMode::kSphereInt4);
+    test_summary_skip_branch_features(BasinIndexMode::kQuestInt8);
+    test_summary_skip_branch_features(BasinIndexMode::kSphereInt4);
 
     if (g_failures > 0) {
         std::fprintf(stderr, "basinkv_metal_test: %d failure(s)\n", g_failures);

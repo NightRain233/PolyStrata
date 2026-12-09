@@ -381,6 +381,8 @@ void basinkv_validate_config(const BasinKvConfig& cfg) {
         throw std::invalid_argument("BasinKV: pool_mib must be >= -1 (0=static, -1=auto, >0=MiB cap)");
     if (cfg.pool_blocks < 0)
         throw std::invalid_argument("BasinKV: pool_blocks must be >= 0");
+    if (cfg.summary_first_layer < 0)
+        throw std::invalid_argument("BasinKV: summary_first_layer must be >= 0");
     if (cfg.is_paged()) {
         (void) basinkv_resolve_pool_blocks(cfg);
     }
@@ -411,19 +413,26 @@ BasinKvFootprint basinkv_estimate_footprint(const BasinKvConfig& cfg) noexcept {
         fp.gpu_hot_kv_bytes = SL * 2u * W * B * Hk * D * sizeof(uint16_t);
     }
 
-    // GPU block summary index (per (seq, layer); d_wht_signs is shared once per pool)
+    // GPU block summary index (per (seq, layer); d_wht_signs is shared once per pool).
+    // Only layers at or above `summary_first_layer` keep one: trunk layers under --basinkv-qsa
+    // are scored with the model's own indexer and never read the summary.
+    const size_t Ls  = static_cast<size_t>(std::max<int32_t>(
+        0, cfg.n_layers - std::min<int32_t>(cfg.n_layers, std::max<int32_t>(0, cfg.summary_first_layer))));
+    const size_t SLs = S * Ls;
     if (cfg.index_mode == BasinIndexMode::kSphereInt4) {
-        fp.gpu_index_bytes = SL * Hk * M * (D / 2u + sizeof(float) + 2u * sizeof(uint16_t)) + D * sizeof(float);
+        fp.gpu_index_bytes = SLs * Hk * M * (D / 2u + sizeof(float) + 2u * sizeof(uint16_t)) + D * sizeof(float);
     } else {
-        fp.gpu_index_bytes = SL * Hk * M * (2u * D + 2u * sizeof(float)) + SL * 2u * Hk * D * sizeof(float);
+        fp.gpu_index_bytes = SLs * Hk * M * (2u * D + 2u * sizeof(float)) + SLs * 2u * Hk * D * sizeof(float);
     }
 
-    // Metadata: page tables, LRS, transfer plans, q_staging per (seq, layer); shared scores scratch once per pool
+    // Metadata: page tables, LRS, transfer plans, q_staging, optional external scores per (seq, layer);
+    // shared scores scratch once per pool
     const size_t per_layer_meta =
         Hk * W * (sizeof(int32_t) + sizeof(int64_t)) +             // gpu_to_cpu + last_selected_step
         Hk * M * sizeof(int32_t) +                                 // cpu_to_gpu
         Hk * plan_cap * (2u * sizeof(int32_t) + sizeof(uint8_t)) + // src/dst/valid plan
         Hq * D * sizeof(float) +                                   // q_staging
+        (cfg.external_scores ? Hk * M * sizeof(float) : 0u) +      // per-(seq, layer) external score plane (--basinkv-qsa)
         64u;                                                       // device scalars
     const size_t shared_meta = Hk * M * sizeof(float);             // shared scores scratch
     fp.gpu_meta_bytes  = SL * per_layer_meta + shared_meta;
@@ -543,6 +552,17 @@ void BasinKvPool::submit_lookahead_f32(int32_t, const float*, void*, int32_t) {
     throw std::runtime_error("BasinKV is not supported on this backend");
 }
 void BasinKvPool::submit_lookahead_seq_f32(int32_t, int32_t, const float*, void*, int32_t) {
+    throw std::runtime_error("BasinKV is not supported on this backend");
+}
+float* BasinKvPool::external_scores_buffer(int32_t) const noexcept { return nullptr; }
+float* BasinKvPool::external_scores_buffer_seq(int32_t, int32_t) const noexcept { return nullptr; }
+void BasinKvPool::submit_select_from_scores(int32_t, const float*, void*, int32_t) {
+    throw std::runtime_error("BasinKV is not supported on this backend");
+}
+void BasinKvPool::submit_select_from_scores_seq(int32_t, int32_t, const float*, void*, int32_t) {
+    throw std::runtime_error("BasinKV is not supported on this backend");
+}
+void basinkv_qsa_reduce_blocks(const float*, int32_t, float*, int32_t, int32_t, int32_t, int32_t, void*) {
     throw std::runtime_error("BasinKV is not supported on this backend");
 }
 void BasinKvPool::append_decode_token_graph_f32(int32_t, const float*, const float*, const long long*, void*) {

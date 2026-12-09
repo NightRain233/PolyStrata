@@ -134,6 +134,8 @@ struct Options {
     int64_t basinkv_pool_mib = 0; ///< BasinKV paged shared host cold-block pool cap in MiB: 0 = legacy static,
                                   ///< > 0 = MiB cap, -1 = auto (--basinkv-pool-mib / --basinkv-paged)
     std::string basinkv_hot_quant = "fp16"; ///< BasinKV GPU hot-slab format: "fp16" (default) or "q8_0" (--basinkv-hot-quant)
+    bool basinkv_qsa = false;     ///< BasinKV block selection from the model's own QSA indexer instead of Quest/Sphere
+                                  ///< (--basinkv-qsa, qwen4exp); keeps the learned indexer resident and scores blocks with it
     bool freeze_experts = false;  ///< the experts' split held still for the whole run, as STRATA_FREEZE_EXPERTS=1
 #if defined(STRATA_GPU_METAL)
     KvFmt kv_format = KvFmt::kAuto;   ///< Q8 for compatible Qwen35MoE geometry, otherwise fp16

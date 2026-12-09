@@ -86,6 +86,11 @@ struct BasinKvConfig {
     BasinGqaReduce gqa_reduce = BasinGqaReduce::kMax;
     bool    successor_cofetch = true;  ///< 1-hop successor co-fetch (prevents block-boundary induction splits)
     bool    disable_uva       = false; ///< Force non-UVA staging fallback (for testing or restricted containers)
+    bool    external_scores   = false; ///< Pre-allocate per-(seq, layer) `[H_kv, max_blocks]` external score buffers (for --basinkv-qsa)
+    /// First layer that keeps its block summary index (Quest/Sphere) in GPU memory. Layers below it
+    /// are scored externally (`--basinkv-qsa` trunk layers), never read the summary, so the pool does
+    /// not allocate it for them. 0 (default) = every layer keeps it, i.e. byte-identical to before.
+    int32_t summary_first_layer = 0;
     int32_t device_id         = 0;     ///< GPU device index
     uint64_t wht_seed         = 2026ULL;
     int64_t pool_mib          = 0;     ///< Paged shared cold-block pool cap in MiB: 0 = legacy static, >0 = MiB cap, -1 = auto
@@ -117,6 +122,11 @@ struct BasinKvConfig {
         if (rope_dim < 0 || rope_dim > head_dim) return head_dim;
         return rope_dim;
     }
+    /// True when layer `layer` owns a block summary index. False for externally scored layers
+    /// (`--basinkv-qsa` trunk): their seal kernels skip the summary write and `launch_score` refuses.
+    bool layer_has_summary(int32_t layer) const noexcept {
+        return layer >= summary_first_layer;
+    }
 };
 
 struct BasinKvFootprint {
@@ -140,6 +150,14 @@ BasinKvFootprint basinkv_estimate_footprint(const BasinKvConfig& cfg) noexcept;
 
 /// True for head dimensions supported by SphereIndex INT4 / WHT-INT4 ({64, 128, 192, 256, 320, 512}).
 bool basinkv_wht_dim_supported(int32_t head_dim) noexcept;
+
+/// Reduce a `[n_qsa_blocks]` per-indexer-block score plane (the model's own QSA indexer output: one scalar
+/// per `idx_block` tokens, already summed over its query heads) onto this pool's `ratio * idx_block` blocks:
+/// `out[h, b] = max(qsa[b*ratio .. b*ratio+ratio))` for every KV head `h`.
+/// `ratio` = pool block_size / model idx_block (e.g. 16 / 4 = 4).
+void basinkv_qsa_reduce_blocks(const float* qsa_scores, int32_t n_qsa_blocks, float* out,
+                               int32_t n_out_blocks, int32_t out_stride, int32_t ratio,
+                               int32_t n_kv, void* stream = nullptr);
 
 /// Deterministic SplitMix64 +/-1.0f WHT sign vector generator.
 void basinkv_generate_wht_signs(int32_t head_dim, uint64_t seed, std::vector<float>& out);
@@ -322,11 +340,26 @@ public:
     void append_decode_token_seq_f32(int32_t seq, int32_t layer, const float* k_f32, const float* v_f32,
                                      int32_t pos, void* main_stream = nullptr);
 
+    /// Per-(seq, layer) external score plane `[H_kv, max_blocks]` (device memory, non-null when `cfg.external_scores`).
+    /// Callers must join `wait_layer_ready_seq(seq, layer, main_stream)` before writing to this buffer.
+    float* external_scores_buffer(int32_t layer) const noexcept;
+    float* external_scores_buffer_seq(int32_t seq, int32_t layer) const noexcept;
+
     /// Eager asynchronous lookahead on background stream from FP32 query `[H_q, D]`.
     void submit_lookahead_f32(int32_t layer, const float* q_f32, void* main_stream = nullptr,
                               int32_t cap_override = -1);
     void submit_lookahead_seq_f32(int32_t seq, int32_t layer, const float* q_f32, void* main_stream = nullptr,
                                   int32_t cap_override = -1);
+
+    /// Asynchronous lookahead driven by an externally computed `[H_kv, max_blocks]` score plane
+    /// (device memory, e.g. the model's own QSA indexer reduced onto this pool's block size).
+    /// The scores must be ready on `main_stream`; on dual-stream backends (CUDA/HIP), when
+    /// `scores_dev != external_scores_buffer_seq(seq, layer)`, they are staged asynchronously on
+    /// `main_stream` into this slot's private buffer so subsequent layers can never race with `bg_stream`.
+    void submit_select_from_scores(int32_t layer, const float* scores_dev, void* main_stream = nullptr,
+                                   int32_t cap_override = -1);
+    void submit_select_from_scores_seq(int32_t seq, int32_t layer, const float* scores_dev, void* main_stream = nullptr,
+                                       int32_t cap_override = -1);
 
     /// CUDA/Metal-graph-capturable single-token decode append (requires `is_using_uva()`).
     /// If `d_pos_ptr != nullptr`, reads logical position from `*d_pos_ptr`; otherwise reads `*d_seq_len`.
