@@ -56,6 +56,10 @@ PRESETS: dict[str, dict[str, Any]] = {
     "m4-16gb-p3": {
         "description": "16 GB M4 P0-P3 concurrent 32K BasinKV + ramAuto + Metal IQ3S_K1 + NEON multi-row",
         "parallel": 2,
+        "server_config": {
+            "max_active_decode": 2,
+            "decode_quantum": 8,
+        },
         "env": {
             "STRATA_NEON_DOT_ROWS": "1",
             "STRATA_METAL_IQ3S_K1": "1",
@@ -64,8 +68,6 @@ PRESETS: dict[str, dict[str, Any]] = {
             "--max-context", "32768",
             "--batch", "2",
             "--batch-mtp", "auto",
-            "--max-active-decode", "2",
-            "--decode-quantum", "8",
             "--basinkv",
             "--basinkv-index", "sphere",
             "--basinkv-kv-quant", "wht_int4",
@@ -1973,6 +1975,8 @@ class ManagedServer:
             "backend": "metal",
             "open_browser": False,
         }
+        for k, v in (spec.get("server_config") or {}).items():
+            cfg[k] = v
         if self.tokenizer_dir:
             cfg["tokenizer"] = self.tokenizer_dir
         cfg_path = tmp_dir / "serve_config.json"
