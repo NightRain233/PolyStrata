@@ -2006,7 +2006,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 4480,
+     "line": 4509,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -2027,7 +2027,7 @@
    "last_date": "",
    "status": "rollback",
    "owner": "poly/metal",
-   "note": "WHI-1413: disables partial-cache Metal unified-memory auto --window 2 override (engine/src/poly/engine.cpp:4480)",
+   "note": "WHI-1413: disables partial-cache Metal unified-memory auto --window 2 override (engine/src/poly/engine.cpp:4509)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -42550,12 +42550,12 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 505,
+     "line": 512,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
-   "parse": "flag",
+   "parse": "string",
    "default_state": null,
    "code_default": null,
    "engine_sets": [],
@@ -42571,7 +42571,7 @@
    "last_date": "",
    "status": "opt-in",
    "owner": "poly",
-   "note": "PATH: Qwen4 (qwen4exp) loads a raw little-endian int32 curated draft vocabulary (such as terminal/data/draft_vocab.bin, 106,299 EN+CJK tokens covering all Han tokens in 99K-151K+ and control tokens >=248000) and scores it via zero-copy indexed-row GEMV on Metal (both single-stream MTP, --batch-mtp, and DFlash2; ~0.41 MiB index buffer, target output.weight untouched; same as --draft-vocab-file; mutually exclusive with --draft-vocab and STRATA_POLY_DF2_VOCAB). Off by default (engine/src/poly/qwen4.cpp, draft_vocab.hpp)",
+   "note": "PATH: Qwen4 (qwen4exp) loads a raw little-endian int32 curated draft vocabulary (such as terminal/data/draft_vocab.bin, 106,299 EN+CJK tokens covering all Han tokens in 99K-151K+ and control tokens >=248000) and scores it via zero-copy indexed-row GEMV on Metal (both single-stream MTP, --batch-mtp, and DFlash2; ~0.41 MiB index buffer, target output.weight untouched; same as --draft-vocab-file; mutually exclusive with --draft-vocab and STRATA_POLY_DF2_VOCAB). Off by default (engine/src/poly/qwen4.cpp:512, draft_vocab.hpp)",
    "retire_after": "",
    "retired_in": ""
   },

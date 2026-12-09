@@ -1163,6 +1163,93 @@ class CustomGgufMac(unittest.TestCase):
             self.assertIn("--ple-direct", cfg["args"])
             self.assertEqual(cfg["args"][cfg["args"].index("--model") + 1], str(gguf))
 
+    def test_custom_gguf_qwen4_multishard_embedded_mtp_and_estimate_consistency(self):
+        from contextlib import ExitStack
+        from types import SimpleNamespace
+        no_feed(self)
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            root = Path(tmp)
+            eng_root = root / "engine"
+            eng_root.mkdir()
+            (root / "terminal" / "data").mkdir(parents=True)
+            for p in ("expert-profile-qwen4.txt", "expert-profile-qwen4-35b-a3b.txt"):
+                (root / "terminal" / "data" / p).write_text("", encoding="utf-8")
+            shard1 = root / "Custom-Qwen4-35B-A3B-Q4_K_M-00001-of-00002.gguf"
+            shard2 = root / "Custom-Qwen4-35B-A3B-Q4_K_M-00002-of-00002.gguf"
+            unrelated_sidecar = root / "mtp-Other-Qwen4-Q8_0.gguf"
+            for f in (shard1, shard2, unrelated_sidecar):
+                f.write_bytes(b"fixture")
+            hdr1 = SimpleNamespace(
+                metadata={"general.architecture": "qwen4exp", "qwen4exp.block_count": 41, "qwen4exp.nextn_predict_layers": 1},
+                tensors=[SimpleNamespace(name="blk.0.attn_qkv.weight")],
+            )
+            hdr2 = SimpleNamespace(
+                metadata={"general.architecture": "qwen4exp"},
+                tensors=[SimpleNamespace(name="blk.40.nextn.eh_proj.weight"),
+                         SimpleNamespace(name="per_layer_token_embd.weight", expected_bytes=lambda: int(11.52e9))],
+            )
+            hdr_sidecar = SimpleNamespace(
+                metadata={"general.architecture": "qwen4exp"},
+                tensors=[SimpleNamespace(name="blk.40.nextn.eh_proj.weight")],
+            )
+            hdr_map = {shard1: hdr1, shard2: hdr2, unrelated_sidecar: hdr_sidecar}
+
+            def fake_read_headers(paths):
+                return [hdr_map[Path(p)] for p in paths if Path(p) in hdr_map], None
+
+            def patch(obj, name, **kw):
+                return stack.enter_context(mock.patch.object(obj, name, **kw))
+
+            patch(M, "ROOT", new=eng_root)
+            patch(setup, "_CONTROL_HOME", new=root)
+            patch(M, "mac_configs", return_value=[])
+            patch(M, "mac_info", return_value={"chip": "Apple M3 Max", "ram_gb": 64.0, "macos": "27.3", "arm64": True, "clt": "/tools", "perf_cores": 12})
+            patch(setup, "data_folder_for", return_value=(root, []))
+            patch(setup, "free_gb", return_value=500)
+            patch(setup, "llama_override", return_value=None)
+            patch(setup, "find_in", return_value=None)
+            patch(setup, "resolve_custom_gguf", return_value=("qwen4", "Q4_K_M", [shard1, shard2]))
+            patch(M, "build_engine", return_value=root / "strata-poly")
+            patch(setup, "download", side_effect=AssertionError("must not download"))
+            for name in ("pip_install", "check_shards", "run", "say", "ok", "step"):
+                patch(setup, name)
+            warn = patch(setup, "warn")
+            patch(M.P, "read_headers", side_effect=fake_read_headers)
+            est = patch(M.P, "estimate", return_value={"kv_initial_bytes": 1 << 28, "kv_max_bytes": 1 << 30,
+                                                       "recurrent_bytes": 1 << 27, "working_bytes": None,
+                                                       "kv_format": "fp16", "has_ple": True, "reason": None})
+            patch(M.P, "report")
+            apply_spy = patch(M.P, "apply_auto_profile", wraps=M.P.apply_auto_profile)
+            write = patch(setup, "write_setup_config")
+            patch(setup, "write_run_script", return_value=root / "run.sh")
+
+            rc = M.main(["--custom-gguf", str(shard1), "--context", "32768", "--vision", "no", "--yes", "--no-start"])
+            self.assertEqual(rc, 0)
+            _cfg_path, cfg = write.call_args.args
+            self.assertNotIn("--draft-model", cfg["args"])
+            self.assertNotIn("--no-draft", cfg["args"])
+            self.assertTrue(est.call_args.kwargs["draft"])
+            self.assertTrue(apply_spy.call_args.kwargs["draft"])
+            warn_text = "\n".join(str(c.args[0]) for c in warn.call_args_list if c.args)
+            self.assertNotIn("no draft block of its own", warn_text)
+
+            # Also verify a custom Qwen4 lacking both embedded MTP and sidecar passes draft=False to BOTH estimate and apply_auto_profile
+            alone = root / "Alone-Qwen4-35B-A3B-Q4_K_M.gguf"
+            alone.write_bytes(b"fixture")
+            hdr_alone = SimpleNamespace(
+                metadata={"general.architecture": "qwen4exp", "qwen4exp.block_count": 40, "qwen4exp.nextn_predict_layers": 0},
+                tensors=[SimpleNamespace(name="blk.0.attn_qkv.weight")],
+            )
+            hdr_map[alone] = hdr_alone
+            unrelated_sidecar.unlink()
+            patch(setup, "resolve_custom_gguf", return_value=("qwen4", "Q4_K_M", [alone]))
+            est.reset_mock()
+            apply_spy.reset_mock()
+            rc2 = M.main(["--custom-gguf", str(alone), "--context", "32768", "--vision", "no", "--yes", "--no-start"])
+            self.assertEqual(rc2, 0)
+            self.assertFalse(est.call_args.kwargs["draft"])
+            self.assertFalse(apply_spy.call_args.kwargs["draft"])
+
     def test_custom_gguf_rejects_unsupported_family_instead_of_downloading_qwen(self):
         no_feed(self)
         with tempfile.TemporaryDirectory() as tmp:

@@ -4325,7 +4325,7 @@ void test_summary_index_skip_quest_and_sphere(BasinIndexMode idx_mode) {
     pool.init(cfg);
 
     const int32_t L = cfg.n_layers, Hk = cfg.n_head_kv, D = cfg.head_dim, M = cfg.max_blocks();
-    const int32_t kv_stride = Hk * D, seq_len = 640, n_blocks = seq_len / 16;
+    const int32_t kv_stride = Hk * D, seq_len = 640;
     std::vector<float> h_k(static_cast<size_t>(seq_len + 20) * kv_stride, 0.25f);
     std::vector<float> h_v(static_cast<size_t>(seq_len + 20) * kv_stride, 0.0f);
     float *d_k = nullptr, *d_v = nullptr, *d_q = nullptr, *d_sc = nullptr;

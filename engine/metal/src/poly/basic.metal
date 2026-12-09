@@ -340,12 +340,17 @@ kernel void poly_route(constant RouteArgs& a [[buffer(0)]], uint row [[threadgro
     }
     // Guard against non-finite or -inf router scores: keep every valid expert strictly above -INFINITY so the
     // selection loop below always picks distinct valid expert IDs in [0, a.experts) instead of leaving `at == a.experts`.
-    // Finite scores (> -INFINITY) are untouched, keeping the normal path bit-identical.
+    // Clamp +INFINITY logits under gate == 4 to FLT_MAX so softmax exp(mine - mx_c) never produces exp(+inf - +inf) = NaN.
+    // Finite scores are untouched, keeping the normal path bit-identical.
     for(int k=0;k<per;++k) {
         int e=int(lane)+32*k;
-        if(e<a.experts && !(pick[k]>-INFINITY)) {
-            pick[k]=-FLT_MAX;
-            p[k]=a.gate==4 ? -FLT_MAX : 0.0f;
+        if(e<a.experts) {
+            if(!(pick[k]>-INFINITY)) {
+                pick[k]=-FLT_MAX;
+                p[k]=a.gate==4 ? -FLT_MAX : 0.0f;
+            } else if(a.gate==4 && !isfinite(p[k])) {
+                p[k]=FLT_MAX;
+            }
         }
     }
     float sum=0, mine=0; int my_id=0;
@@ -458,6 +463,12 @@ kernel void poly_route_consensus(constant RouteConsensusArgs& a [[buffer(0)]],
     for (int k = 0; k < per; ++k) {
         int e = int(lane) + 32 * k;
         float v = (row < a.rows && e < a.experts) ? a.logits[ulong(row) * a.experts + e] * a.in_scale : -INFINITY;
+        // Guard against non-finite or -inf logits: keep valid experts strictly in [-FLT_MAX, FLT_MAX] so Pass 1/2
+        // never emit `at == a.experts` and final softmax never computes exp(+inf - +inf) = NaN. Finite inputs are untouched.
+        if (row < a.rows && e < a.experts) {
+            if (!(v > -INFINITY)) v = -FLT_MAX;
+            else if (!isfinite(v)) v = FLT_MAX;
+        }
         p[k] = v;
         raw_p[k] = v;
     }
@@ -474,15 +485,19 @@ kernel void poly_route_consensus(constant RouteConsensusArgs& a [[buffer(0)]],
             int id = simd_shuffle_xor(at, o);
             if (b > best || (b == best && id < at)) { best = b; at = id; }
         }
+        if (at >= a.experts) at = j < a.experts ? j : 0;
         float pw = 0.0f;
-        for (int k = 0; k < per; ++k) {
-            if (int(lane) + 32 * k == at) {
-                pw = raw_p[k];
-                p[k] = -INFINITY;
-                picked_bits |= (1u << k);
+        if (at < a.experts) {
+            for (int k = 0; k < per; ++k) {
+                if (int(lane) + 32 * k == at) {
+                    pw = raw_p[k];
+                    p[k] = -INFINITY;
+                    picked_bits |= (1u << k);
+                }
             }
+            pw = simd_shuffle(pw, at & 31);
+            if (!isfinite(pw)) pw = 0.0f;
         }
-        pw = simd_shuffle(pw, at & 31);
         if (int(lane) == j) { mine = pw; my_id = at; }
         if (lane == 0u && row < a.rows && at < a.experts) {
             bool in_vram = a.slots != nullptr && a.slots[at] != 0ul;
@@ -504,7 +519,9 @@ kernel void poly_route_consensus(constant RouteConsensusArgs& a [[buffer(0)]],
                 uint mask = atomic_load_explicit(&s_forced[e >> 5], memory_order_relaxed);
                 if ((mask >> (e & 31)) & 1u) bonus = a.consensus_bias;
             }
-            pick[k] = raw_p[k] + bonus;
+            float pk = raw_p[k] + bonus;
+            if (!(pk > -INFINITY)) pk = -FLT_MAX;
+            pick[k] = pk;
         } else {
             pick[k] = -INFINITY;
         }
@@ -518,9 +535,13 @@ kernel void poly_route_consensus(constant RouteConsensusArgs& a [[buffer(0)]],
             int id = simd_shuffle_xor(at, o);
             if (b > best || (b == best && id < at)) { best = b; at = id; }
         }
+        if (at >= a.experts) at = j < a.experts ? j : 0;
         float pw = 0.0f;
-        for (int k = 0; k < per; ++k) if (int(lane) + 32 * k == at) { pw = raw_p[k]; pick[k] = -INFINITY; }
-        pw = simd_shuffle(pw, at & 31);
+        if (at < a.experts) {
+            for (int k = 0; k < per; ++k) if (int(lane) + 32 * k == at) { pw = raw_p[k]; pick[k] = -INFINITY; }
+            pw = simd_shuffle(pw, at & 31);
+            if (!isfinite(pw)) pw = 0.0f;
+        }
         if (int(lane) == j) { mine = pw; my_id = at; }
     }
 

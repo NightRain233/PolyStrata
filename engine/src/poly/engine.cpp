@@ -3425,6 +3425,7 @@ void Engine::resize_card_cache(int mib) {
     std::fill(coming_.begin(), coming_.end(), (uint8_t) 0);
     for (Layer& L : layers_) std::fill(L.slot.begin(), L.slot.end(), nullptr);
     refill_.clear();
+    if (up_) ck(cudaStreamSynchronize(cs(up_)), "resize");
     staged_il_ = -1;
     ring_il_ = -1;
     for (Ahead& g : ahead_) g.il = -1;

@@ -52,19 +52,20 @@ def _pack_tensor_data(name, shape, gtype, norm=False):
     raise ValueError(f'unsupported synthetic type {gtype}')
 
 
-def write_tiny_qwen4exp_qsa(path: Path) -> None:
+def write_tiny_qwen4exp_qsa(path: Path, idx_block: int = 4) -> None:
     """Write a 4-trunk (2 GDN + 2 QSA attn) + 1-MTP synthetic qwen4exp GGUF.
 
     blk.0: GDN
-    blk.1: Full Attn + QSA indexer (compress_ratio=4)
+    blk.1: Full Attn + QSA indexer (compress_ratio=idx_block)
     blk.2: GDN
-    blk.3: Full Attn + QSA indexer (compress_ratio=4)
+    blk.3: Full Attn + QSA indexer (compress_ratio=idx_block)
     blk.4: MTP draft Full Attn (compress_ratio=4 in metadata, NO indexer tensors on purpose!)
     """
     arch = 'qwen4exp'
     n_blocks = 5
     rec_list = [1, 0, 1, 0, 0]
-    compress_ratios = [0, 4, 0, 4, 4]
+    compress_ratios = [0, idx_block, 0, idx_block, 4]
+    idx_top_k = max(16, idx_block * 4)
     kvs = [
         ('general.architecture', 8, arch),
         (f'{arch}.block_count', 4, n_blocks),
@@ -83,7 +84,7 @@ def write_tiny_qwen4exp_qsa(path: Path) -> None:
         (f'{arch}.attention.value_length', 4, 64),
         (f'{arch}.attention.indexer.head_count', 4, 2),
         (f'{arch}.attention.indexer.key_length', 4, 64),
-        (f'{arch}.attention.indexer.top_k', 4, 16),
+        (f'{arch}.attention.indexer.top_k', 4, idx_top_k),
         (f'{arch}.ssm.state_size', 4, 64),
         (f'{arch}.ssm.group_count', 4, 2),
         (f'{arch}.ssm.time_step_rank', 4, 4),
@@ -283,12 +284,17 @@ with tempfile.TemporaryDirectory() as tmp:
     SUF_B = [((i * 17 + 5) % 240) + 1 for i in range(20)]
     NOISE_40 = [((i * 29 + 9) % 240) + 1 for i in range(40)]
 
-    # 1) Fast-fail validation: --basinkv-qsa without --basinkv, and on non-qwen4exp model (qwen35moe supports --basinkv)
+    # 1) Fast-fail validation: --basinkv-qsa without --basinkv, on non-qwen4exp model, and non-divisor/oversized idx_block
     run_cli(q4_qsa, [1, 2, 3, 4], '--no-draft', '--basinkv-qsa',
             expect_err='--basinkv-qsa requires --basinkv')
     assert q35_model.exists(), f'missing fixture {q35_model}'
     run_cli(q35_model, [1, 2, 3, 4], '--no-draft', '--basinkv', '--basinkv-resident', '256', '--basinkv-qsa',
             expect_err='--basinkv-qsa is supported only for Qwen4 (qwen4exp) models')
+    for bad_idx_block in (6, 24):
+        bad_qsa = tmp_dir / f'tiny-qwen4exp-qsa-idx{bad_idx_block}.gguf'
+        write_tiny_qwen4exp_qsa(bad_qsa, idx_block=bad_idx_block)
+        run_cli(bad_qsa, [1, 2, 3, 4], '--no-draft', '--basinkv', '--basinkv-resident', '256', '--basinkv-qsa',
+                expect_err='multiple of QSA idx_block')
 
     # 2) Default opt-in invariant: --basinkv without --basinkv-qsa works and does NOT enable QSA
     _, err_noqsa = run_cli(q4_qsa, LONG_PROMPT, '--window', '2', '--basinkv', '--basinkv-resident', '256')
@@ -552,5 +558,34 @@ with tempfile.TemporaryDirectory() as tmp:
     cow_b = first_b + slot_toks[1]
     assert cow_b == fresh_b, f'CoW-mounted QSA output mismatch: {cow_b} != {fresh_b}\nstderr:\n{cow_stderr}'
 
+    # 7) Combined Track B (--draft-vocab-file) x Track C (--basinkv --basinkv-qsa --basinkv-paged --basinkv-hot-quant q8_0 --basinkv-index sphere):
+    #    Exercise zero-copy indexed-row MTP draft vocab alongside BasinKV-QSA on both single-stream (--window 2) and --batch 2 --batch-mtp on.
+    draft_vocab = tmp_dir / 'draft_vocab_64.bin'
+    curated_ids = [((i * 37 + 13) % 256) for i in range(64)]
+    assert len(set(curated_ids)) == 64 and max(curated_ids) < 256
+    draft_vocab.write_bytes(struct.pack('<64i', *curated_ids))
+    seam_flags = (
+        '--basinkv', '--basinkv-qsa', '--basinkv-resident', '256',
+        '--basinkv-paged', '--basinkv-hot-quant', 'q8_0', '--basinkv-index', 'sphere', '--basinkv-kv-quant', 'wht_int4',
+        '--draft-vocab-file', str(draft_vocab),
+    )
+    out_seam_ref, _ = run_cli(
+        q4_qsa, LONG_PROMPT, '--no-draft',
+        '--basinkv', '--basinkv-qsa', '--basinkv-resident', '256',
+        '--basinkv-paged', '--basinkv-hot-quant', 'q8_0', '--basinkv-index', 'sphere', '--basinkv-kv-quant', 'wht_int4')
+    out_seam_solo, err_seam_solo = run_cli(q4_qsa, LONG_PROMPT, '--window', '2', *seam_flags)
+    assert 'MTP curated draft vocab (64/256 rows' in err_seam_solo, err_seam_solo
+    assert 'Qwen4 BasinKV-QSA: trunk indexer resident' in err_seam_solo, err_seam_solo
+    assert 'summary_first_layer=2' in err_seam_solo and 'hot=q8_0, pool=paged' in err_seam_solo, err_seam_solo
+    assert out_seam_solo == out_seam_ref, (
+        f'Track B x Track C solo MTP output mismatch vs no-draft baseline:\n{out_seam_solo!r}\n!=\n{out_seam_ref!r}')
+
+    _, err_seam_batch = run_cli(
+        q4_qsa, LONG_PROMPT, '--window', '2', '--batch', '2', '--check-batch', '2', '--check-stagger',
+        '--batch-mtp', 'on', *seam_flags)
+    assert 'MTP curated draft vocab (64/256 rows' in err_seam_batch, err_seam_batch
+    assert 'summary_first_layer=2' in err_seam_batch and 'hot=q8_0, pool=paged' in err_seam_batch, err_seam_batch
+
 print('Qwen4 Metal BasinKV-QSA E2E: validation, opt-in default, single-seq (MTP + no-draft + paged/q8_0/sphere), '
-      'batch-2 + batch-mtp doorbell, SAVE/RESTORE + row_format_tag rejection, and paged CoW prefix mount ALL PASSED')
+      'batch-2 + batch-mtp doorbell, SAVE/RESTORE + row_format_tag rejection, paged CoW prefix mount, '
+      'and Track B x Track C (--draft-vocab-file x --basinkv-qsa) seam ALL PASSED')

@@ -271,6 +271,12 @@ int check_nan_safety() {
                             tc.k0, h_ids[2 * n_used + 0], h_ids[2 * n_used + 1], h_ids[2 * n_used + 2]);
                 ++bad;
             }
+            // Row 3 (+INFINITY at expert 13): must pick 13 first with weight ~1.0 (never NaN)
+            if (h_ids[3 * n_used + 0] != 13 || std::abs(h_w[3 * n_used + 0] - 1.0f) > 1e-5f) {
+                std::printf("nan_safety FAIL gate4 row3 +inf (k0=%d): got id=%d w=%.6g want id=13 w=1\n",
+                            tc.k0, h_ids[3 * n_used + 0], h_w[3 * n_used + 0]);
+                ++bad;
+            }
         }
         // Row 4 finite check: top-8 experts must be 255, 254, ..., 248 in order
         for (int k = 0; k < n_used; ++k) {
@@ -281,8 +287,71 @@ int check_nan_safety() {
             }
         }
     }
-    cudaFree(d_w), cudaFree(d_ids), cudaFree(d_logits);
-    std::printf("nan_safety (gates=0/1/2/3/4, k0=0/2, NaN/-inf/+inf/finite): %s\n", bad ? "FAIL" : "ok");
+    // Consensus routing NaN / -inf / +inf safety (both k0=0 and k0=2, with slots and without slots)
+    std::vector<const void*> slots_h((size_t) n_expert, nullptr);
+    for (int e = 0; e < n_expert; ++e) {
+        if ((e * 7 + 3) % 10 < 3) slots_h[(size_t) e] = reinterpret_cast<const void*>(uintptr_t(0x100000 + e * 64));
+    }
+    const void** d_slots = nullptr;
+    cudaMalloc(&d_slots, slots_h.size() * sizeof(void*));
+    cudaMemcpy(d_slots, slots_h.data(), slots_h.size() * sizeof(void*), cudaMemcpyHostToDevice);
+    const struct {
+        int k0;
+        float vb;
+        float cb;
+        bool use_slots;
+    } c_cases[] = {
+        {0, 0.0f, 0.0f, false},
+        {2, 0.0f, 0.0f, false},
+        {2, 1.0f, 0.8f, true},
+        {2, 0.0f, 1.2f, true},
+    };
+    for (const auto& cc : c_cases) {
+        route_rows_consensus(d_logits, cc.use_slots ? d_slots : nullptr, n_expert, n_used, rows, 1.0f,
+                             cc.vb, cc.cb, cc.k0, true, 0.0f, d_ids, d_w, nullptr);
+        std::vector<int32_t> h_ids((size_t) rows * n_used);
+        std::vector<float> h_w((size_t) rows * n_used);
+        cudaMemcpy(h_ids.data(), d_ids, h_ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost);
+        cudaMemcpy(h_w.data(), d_w, h_w.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        for (int r = 0; r < rows; ++r) {
+            std::vector<uint8_t> seen((size_t) n_expert, 0);
+            for (int k = 0; k < n_used; ++k) {
+                const int32_t id = h_ids[(size_t) r * n_used + k];
+                const float wt = h_w[(size_t) r * n_used + k];
+                if (id < 0 || id >= n_expert || seen[(size_t) id] || !std::isfinite(wt)) {
+                    std::printf("consensus nan_safety FAIL (k0=%d vb=%.1f cb=%.1f row=%d k=%d): id=%d w=%.6g\n",
+                                cc.k0, cc.vb, cc.cb, r, k, id, wt);
+                    ++bad;
+                } else {
+                    seen[(size_t) id] = 1;
+                }
+            }
+        }
+        // Row 2 (3 finite entries 42:5.0, 200:3.0, 7:-2.0 + rest NaN): finite experts must occupy top 3 slots
+        if (h_ids[2 * n_used + 0] != 42 || h_ids[2 * n_used + 1] != 200 || h_ids[2 * n_used + 2] != 7) {
+            std::printf("consensus nan_safety FAIL row2 finite order (k0=%d vb=%.1f cb=%.1f): got %d,%d,%d want 42,200,7\n",
+                        cc.k0, cc.vb, cc.cb, h_ids[2 * n_used + 0], h_ids[2 * n_used + 1], h_ids[2 * n_used + 2]);
+            ++bad;
+        }
+        // Row 3 (+INFINITY at expert 13): must pick 13 first with weight ~1.0 (never NaN)
+        if (h_ids[3 * n_used + 0] != 13 || std::abs(h_w[3 * n_used + 0] - 1.0f) > 1e-5f) {
+            std::printf("consensus nan_safety FAIL row3 +inf (k0=%d vb=%.1f cb=%.1f): got id=%d w=%.6g want id=13 w=1\n",
+                        cc.k0, cc.vb, cc.cb, h_ids[3 * n_used + 0], h_w[3 * n_used + 0]);
+            ++bad;
+        }
+        // Row 4 (unbiased case): finite top-8 parity must stay exact
+        if (cc.vb == 0.0f && cc.cb == 0.0f) {
+            for (int k = 0; k < n_used; ++k) {
+                if (h_ids[4 * n_used + k] != n_expert - 1 - k) {
+                    std::printf("consensus nan_safety FAIL finite order (k0=%d k=%d): got %d want %d\n",
+                                cc.k0, k, h_ids[4 * n_used + k], n_expert - 1 - k);
+                    ++bad;
+                }
+            }
+        }
+    }
+    cudaFree(d_slots), cudaFree(d_w), cudaFree(d_ids), cudaFree(d_logits);
+    std::printf("nan_safety (gates=0/1/2/3/4+consensus, k0=0/2, NaN/-inf/+inf/finite): %s\n", bad ? "FAIL" : "ok");
     return bad ? 1 : 0;
 }
 

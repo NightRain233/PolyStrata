@@ -446,8 +446,13 @@ def _qwen4_mtp_sidecar(files: list[Path]) -> tuple[bool, Path | None]:
     nextn = int(meta.get(f"{arch}.nextn_predict_layers") or 0)
     trunk = blocks - nextn
     probe = f"blk.{trunk}.nextn.eh_proj.weight"
-    if nextn == 1 and any(t.name == probe for t in headers[0].tensors):
-        return True, None
+    if nextn == 1:
+        if any(t.name == probe for t in headers[0].tensors):
+            return True, None
+        for sh in reversed(files[1:]):
+            sh_hdrs, _ = P.read_headers([sh])
+            if sh_hdrs and any(t.name == probe for t in sh_hdrs[0].tensors):
+                return True, None
     main = files[0]
     gguf_quant = getattr(S, "GGUF_QUANT", None)
 
@@ -702,9 +707,10 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
     if getattr(a, "poly_kv", None) == "q8_0" and (
             not headers or headers[0].metadata.get("general.architecture") not in ("qwen35moe", "qwen4exp")):
         S.fail("--poly-kv q8_0 requires a verified Qwen35MoE or Qwen4 GGUF header")
+    effective_draft = draft_on and not (custom_shards and fam.get("arch") == "qwen4exp" and not draft and not embedded)
     estimate = P.estimate(headers, ctx, kv=P.flag_value(cfg["args"], "--kv", "auto"),
                           memory=P.flag_value(cfg["args"], "--metal-memory", "balanced"),
-                          parallel=cfg.get("parallel", previous.get("parallel", 1)), draft=draft_on)
+                          parallel=cfg.get("parallel", previous.get("parallel", 1)), draft=effective_draft)
     if why:
         estimate["reason"] = why
     P.report(estimate, S.say)
@@ -721,7 +727,6 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
             auto_spec["ple_gb"] = ple_bytes / 1e9
     else:
         auto_spec = d
-    effective_draft = draft_on and not (custom_shards and fam.get("arch") == "qwen4exp" and not draft and not embedded)
     plan = P.apply_auto_profile(
         cfg, a, previous,
         info=info, family=a.family, model=model, model_spec=auto_spec,

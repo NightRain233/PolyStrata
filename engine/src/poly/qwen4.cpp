@@ -843,6 +843,17 @@ void Qwen4::alloc_caches() {
         cfg.host_quant   = basinkv_parse_host_quant(opt_.basinkv_kv_quant);
         cfg.hot_quant    = basinkv_parse_hot_quant(opt_.basinkv_hot_quant);
         cfg.external_scores = basinkv_qsa_on() && idx_dim_ > 0 && n_qsa_ > 0;
+        if (cfg.external_scores) {
+            for (int il = 0; il < n_layer_; ++il) {
+                if (!runs(il) || !layer_uses_basinkv_qsa(il)) continue;
+                const int r = blocks_[(size_t) il].idx_block;
+                if (r <= 0 || r > cfg.block_size || (cfg.block_size % r) != 0)
+                    throw std::runtime_error("qwen4: --basinkv-qsa requires BasinKV block_size (" +
+                                             std::to_string(cfg.block_size) +
+                                             ") to be a positive multiple of QSA idx_block (" + std::to_string(r) +
+                                             ") at layer " + std::to_string(il));
+            }
+        }
         // Layers [0, n_basin_qsa) are scored by the model's own indexer and never read the Quest/Sphere
         // block summary; keeping one for them cost ~16 MiB per layer at 256K context for nothing.
         cfg.summary_first_layer = (cfg.external_scores && n_basin_qsa > 0 && basin_qsa_prefix) ? n_basin_qsa : 0;
@@ -907,8 +918,10 @@ void Qwen4::alloc_caches() {
         // --basinkv-qsa: working plane for one QSA score per index block on st_ (per-layer reduced [n_kv, max_blocks]
         // score planes live inside BasinKvPool so background selection across layers never aliases).
         if (cfg.external_scores) {
+            const int blk_sz = basinkv_->config().block_size;
             int min_idx_block = 0;
             for (int il = 0; il < n_layer_; ++il) {
+                if (!runs(il) || !layer_uses_basinkv_qsa(il)) continue;
                 const int r = blocks_[(size_t) il].idx_block;
                 if (r > 0 && (min_idx_block == 0 || r < min_idx_block)) min_idx_block = r;
             }
@@ -920,7 +933,7 @@ void Qwen4::alloc_caches() {
                              "strata-poly: Qwen4 BasinKV-QSA: trunk indexer resident (%d blocks x %d dim, ratio %d, "
                              "summary_first_layer=%d)\n",
                              max_qsa_blocks, idx_dim_,
-                             std::max(1, basinkv_->config().block_size / min_idx_block),
+                             blk_sz / min_idx_block,
                              cfg.summary_first_layer);
             }
         }
@@ -2629,9 +2642,11 @@ void Qwen4::on_graph_launch() {
 // background selection across layers never aliases).
 void Qwen4::basin_qsa_select(Block& B, int64_t pos, int n, const int32_t* axes, int cap, bool last_row_at_zero) {
     if (!basinkv_qsa_on() || !basinkv_ || B.basin_layer < 0 || B.idx_block <= 0 || !basin_qsa_buf_ || !B.idx_pool) return;
+    const int blk_sz = basinkv_->config().block_size;
+    if (B.idx_block > blk_sz || (blk_sz % B.idx_block) != 0) return;
     float* dst = basinkv_->external_scores_buffer_seq(bound_, B.basin_layer);
     if (!dst) return;
-    const int ratio = std::max(1, basinkv_->config().block_size / B.idx_block);
+    const int ratio = blk_sz / B.idx_block;
     const int nb4 = (int) ((pos + n) / B.idx_block);
     const int nb16 = nb4 / ratio;
     const int eff_cap = cap >= 0 ? cap : opt_.basinkv_cap;
@@ -2662,9 +2677,11 @@ void Qwen4::basin_qsa_select(Block& B, int64_t pos, int n, const int32_t* axes, 
 void Qwen4::basin_qsa_select_seq(Block& B, int seq, int64_t pos, int m, int row_off, const long long* at_last,
                                  int cap) {
     if (!basinkv_qsa_on() || !basinkv_ || B.basin_layer < 0 || B.idx_block <= 0 || !basin_qsa_buf_ || !B.idx_pool) return;
+    const int blk_sz = basinkv_->config().block_size;
+    if (B.idx_block > blk_sz || (blk_sz % B.idx_block) != 0) return;
     float* dst = basinkv_->external_scores_buffer_seq(seq, B.basin_layer);
     if (!dst) return;
-    const int ratio = std::max(1, basinkv_->config().block_size / B.idx_block);
+    const int ratio = blk_sz / B.idx_block;
     const int nb4 = (int) ((pos + m) / B.idx_block);
     const int nb16 = nb4 / ratio;
     const int eff_cap = cap >= 0 ? cap : opt_.basinkv_cap;
