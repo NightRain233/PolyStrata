@@ -2006,7 +2006,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 4467,
+     "line": 4480,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -2027,7 +2027,7 @@
    "last_date": "",
    "status": "rollback",
    "owner": "poly/metal",
-   "note": "WHI-1413: disables partial-cache Metal unified-memory auto --window 2 override (engine/src/poly/engine.cpp:4467)",
+   "note": "WHI-1413: disables partial-cache Metal unified-memory auto --window 2 override (engine/src/poly/engine.cpp:4480)",
    "retire_after": "",
    "retired_in": ""
   },

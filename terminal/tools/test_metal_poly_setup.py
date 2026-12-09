@@ -302,20 +302,27 @@ class AppleChipClassification(unittest.TestCase):
 
 
 class Qwen4Estimates(unittest.TestCase):
-    def test_qwen4exp_auto_q8_fp16_draft_and_ple(self):
+    def test_qwen4exp_auto_fp16_explicit_q8_draft_and_ple(self):
         h = qwen4_header(draft=True, has_ple=True)
+        # Engine defaults qwen4exp to fp16 when --kv is omitted; explicit q8_0 uses Q8_0 row sizing.
         auto = P.estimate([h], 16384, kv='auto', memory='balanced')
-        explicit = P.estimate([h], 16384, kv='q8_0', memory='balanced')
-        self.assertEqual(auto, explicit)
+        explicit_fp16 = P.estimate([h], 16384, kv='fp16', memory='balanced')
+        self.assertEqual(auto, explicit_fp16)
         self.assertEqual(auto['architecture'], 'qwen4exp')
-        self.assertEqual(auto['kv_format'], 'q8_0')
+        self.assertEqual(auto['kv_format'], 'fp16')
         self.assertTrue(auto['has_ple'])
         self.assertTrue(auto['draft_enabled'])
         self.assertEqual(auto['attention_layers'], 11)
-        row_q8 = 2 * 2 * (256 + 8 * 2)
-        self.assertEqual(auto['kv_initial_bytes'], 11 * row_q8 * 4096)
-        self.assertEqual(auto['kv_max_bytes'], 11 * row_q8 * 16384)
+        row_fp16 = 2 * 2 * (256 * 2)
+        self.assertEqual(auto['kv_initial_bytes'], 11 * row_fp16 * 4096)
+        self.assertEqual(auto['kv_max_bytes'], 11 * row_fp16 * 16384)
         self.assertEqual(auto['recurrent_bytes'], 30 * (3 * (2 * 16 * 128 + 4096) + 32 * 128 * 128) * 4)
+
+        q8 = P.estimate([h], 16384, kv='q8_0', memory='balanced')
+        row_q8 = 2 * 2 * (256 + 8 * 2)
+        self.assertEqual(q8['kv_format'], 'q8_0')
+        self.assertEqual(q8['kv_initial_bytes'], 11 * row_q8 * 4096)
+        self.assertEqual(q8['kv_max_bytes'], 11 * row_q8 * 16384)
 
         fp16 = P.estimate([qwen4_header(draft=False, has_ple=False)], 8192, kv='fp16', memory='legacy', parallel=2)
         self.assertEqual(fp16['kv_format'], 'fp16')
@@ -673,6 +680,256 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
             cfg5 = json.loads(cfg_file.read_text(encoding='utf-8'))
             self.assertEqual(cfg5['poly_profile'], 'off')
             self.assertNotIn('--basinkv', cfg5['args'])
+
+    def test_continuous_min_free_unknown_ram_and_snap16_scope(self):
+        # Fix 5: continuous proportional default_min_free_mib matching Layer 1 C++ helper
+        self.assertEqual(P.default_min_free_mib(8), 512)
+        self.assertEqual(P.default_min_free_mib(16), 1024)
+        self.assertEqual(P.default_min_free_mib(18), 1152)
+        self.assertEqual(P.default_min_free_mib(24), 1536)
+        self.assertIsNone(P.default_min_free_mib(32))
+        self.assertIsNone(P.default_min_free_mib(0))
+
+        p8 = self._plan('Apple M1', 8, 'qwen4', 'UD-IQ2_XS', context=8192, parallel=1)
+        self.assertEqual(P.flag_value(p8['args'], '--conversation-cache-min-free-mib'), '512')
+        p18 = self._plan('Apple M3 Pro', 18, 'qwen4', 'UD-IQ2_XS', context=8192, parallel=1)
+        self.assertEqual(P.flag_value(p18['args'], '--conversation-cache-min-free-mib'), '1152')
+
+        # Unknown RAM (ram_gb=0): regime='unknown' and no bogus RAM-sized flags
+        p0 = self._plan('unknown chip', 0, 'qwen4', 'UD-IQ2_XS', context=32768, parallel=2)
+        self.assertEqual(p0['regime'], 'unknown')
+        for absent in ('--shared-prefix-mib', '--conversation-cache-min-free-mib', '--basinkv', '--ple-direct'):
+            self.assertNotIn(absent, p0['args'])
+
+        # Fix 8: --snap-dtype fp16 is scoped strictly to family='qwen4' (supports_snap16() == true)
+        p_q36 = self._plan('Apple M4', 16, 'qwen36', 'UD-Q2_K_XL', context=16384, parallel=2)
+        self.assertEqual(P.flag_value(p_q36['args'], '--batch-mtp'), 'auto')
+        self.assertNotIn('--snap-dtype', p_q36['args'])
+        p_q4 = self._plan('Apple M4', 16, 'qwen4', 'UD-IQ2_XS', context=16384, parallel=2)
+        self.assertEqual(P.flag_value(p_q4['args'], '--batch-mtp'), 'auto')
+        self.assertEqual(P.flag_value(p_q4['args'], '--snap-dtype'), 'fp16')
+
+        # report_plan prints applied_args rather than skipped flags
+        cfg = {'args': ['--metal-optimize', '--metal-memory', 'balanced', '--kv', 'fp16']}
+        plan = P.apply_auto_profile(
+            cfg, args('--family', 'qwen4'), {},
+            info={'chip': 'Apple M4', 'ram_gb': 16, 'perf_cores': 4},
+            family='qwen4', model='UD-IQ2_XS', model_spec=self.qwen4['UD-IQ2_XS'],
+            context=32768, parallel=2,
+        )
+        lines = []
+        P.report_plan(plan, lines.append)
+        joined = '\n'.join(lines)
+        self.assertNotIn('--basinkv', joined)
+
+    def _run_qwen4_e2e(self, stack, root, *, ram_gb=16.0):
+        fam = M.S.QWEN4_FAMILIES['qwen4']
+        model = 'UD-IQ2_XS'
+        for i in range(1, M.S.model_shards(fam, model) + 1):
+            (root / M.S.model_file(fam, model, i)).write_bytes(b'fixture')
+        def patch(obj, name, **kw):
+            return stack.enter_context(mock.patch.object(obj, name, **kw))
+        patch(M, 'ROOT', new=root)
+        patch(M.S, '_CONTROL_HOME', new=root)
+        patch(M.S, 'feed_models_setup')
+        patch(M, 'mac_configs', return_value=[])
+        patch(M, 'mac_info', return_value={'chip': 'Apple M4', 'ram_gb': ram_gb, 'macos': '26.0',
+                                           'arm64': True, 'clt': '/tools', 'perf_cores': 4, 'eff_cores': 6})
+        patch(M.S, 'data_folder', return_value=(root, []))
+        patch(M.S, 'free_gb', return_value=200.0)
+        patch(M.S, 'pip_install')
+        patch(M.S, 'llama_override', return_value=root / 'llama')
+        patch(M, 'build_engine', return_value=root / 'strata-poly')
+        patch(M.S, 'download', side_effect=AssertionError('download'))
+        patch(M.S, 'done', return_value=True)
+        patch(M.S, 'verify_sha256')
+        patch(M.S, 'check_shards')
+        patch(M.S, 'run')
+        patch(M.S, 'find_in', return_value=None)
+        patch(M.shutil, 'copyfile')
+        patch(M.S, 'write_run_script', return_value=root / 'run.sh')
+        patch(M, 'start', side_effect=AssertionError('start'))
+        patch(P, 'read_headers', return_value=([qwen4_header(draft=True, has_ple=True)], None))
+        for fn in ('say', 'ok', 'step', 'warn'):
+            patch(M.S, fn)
+        base_argv = ['--family', 'qwen4', '--model', model, '--gguf-dir', str(root),
+                     '--yes', '--no-start', '--no-download-models', '--vision', 'no']
+        cfg_file = root / f'strata-{fam["tag"]}{model.lower()}.json'
+        return base_argv, cfg_file
+
+    def test_p0_rerun_user_conflicts_never_collide(self):
+        from contextlib import ExitStack
+
+        # A) User adds "basinkv": true to config JSON after Run 1 (8K single -> auto --kv q8_0)
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            base, cfg_file = self._run_qwen4_e2e(stack, Path(tmp))
+            self.assertEqual(M.main(base + ['--context', '8192', '--parallel', '1']), 0)
+            c1 = json.loads(cfg_file.read_text(encoding='utf-8'))
+            self.assertEqual(P.flag_value(c1['args'], '--kv'), 'q8_0')
+            self.assertTrue(c1['poly_auto_kv'])
+            c1['basinkv'] = True
+            cfg_file.write_text(json.dumps(c1), encoding='utf-8')
+
+            self.assertEqual(M.main(base + ['--context', '8192', '--parallel', '1']), 0)
+            c2 = json.loads(cfg_file.read_text(encoding='utf-8'))
+            self.assertTrue(c2.get('basinkv'))
+            self.assertNotIn('--kv', c2['args'])
+            self.assertFalse(c2['poly_auto_kv'])
+            # Effective launch args (config args + server.poly_basinkv_args expansion) never combine --basinkv and --kv.
+            eff_args = list(c2['args']) + (['--basinkv'] if c2.get('basinkv') is True and '--basinkv' not in c2['args'] else [])
+            self.assertIn('--basinkv', eff_args)
+            self.assertNotIn('--kv', eff_args)
+
+        # B) User hand-edits --basinkv into args (and separately user_args) after Run 1 -> no --kv collision
+        for mode in ('hand_args', 'user_args'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+                base, cfg_file = self._run_qwen4_e2e(stack, Path(tmp))
+                self.assertEqual(M.main(base + ['--context', '8192', '--parallel', '1']), 0)
+                c1 = json.loads(cfg_file.read_text(encoding='utf-8'))
+                if mode == 'hand_args':
+                    c1['args'].append('--basinkv')
+                else:
+                    c1['user_args'] = ['--basinkv']
+                cfg_file.write_text(json.dumps(c1), encoding='utf-8')
+
+                self.assertEqual(M.main(base + ['--context', '8192', '--parallel', '1']), 0)
+                c2 = json.loads(cfg_file.read_text(encoding='utf-8'))
+                self.assertIn('--basinkv', c2['args'])
+                self.assertNotIn('--kv', c2['args'])
+
+        # C) User sets user_args: ["--kv", "q8_0"] or ["--kv", "fp16"] -> Run 2 at 32K batch=2 keeps --kv and skips --basinkv*
+        for kv_val in ('q8_0', 'fp16'):
+            with self.subTest(kv_val=kv_val), tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+                base, cfg_file = self._run_qwen4_e2e(stack, Path(tmp))
+                self.assertEqual(M.main(base + ['--context', '8192', '--parallel', '1']), 0)
+                c1 = json.loads(cfg_file.read_text(encoding='utf-8'))
+                c1['user_args'] = ['--kv', kv_val]
+                cfg_file.write_text(json.dumps(c1), encoding='utf-8')
+
+                self.assertEqual(M.main(base + ['--context', '32768', '--parallel', '2']), 0)
+                c2 = json.loads(cfg_file.read_text(encoding='utf-8'))
+                self.assertEqual(P.flag_value(c2['args'], '--kv'), kv_val)
+                self.assertFalse(any(t.startswith('--basinkv') for t in c2['args']), c2['args'])
+
+        # D) User hand-edits --ple-mmap and --no-tail-renorm -> fast batch rerun keeps user flags without conflicting auto flags
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            base, cfg_file = self._run_qwen4_e2e(stack, Path(tmp))
+            self.assertEqual(M.main(base + ['--context', '32768', '--parallel', '4', '--poly-profile', 'fast']), 0)
+            c1 = json.loads(cfg_file.read_text(encoding='utf-8'))
+            c1['args'] = [x for x in c1['args'] if x not in ('--ple-direct', '--tail-renorm')] + [
+                '--ple-mmap', '--no-tail-renorm',
+            ]
+            cfg_file.write_text(json.dumps(c1), encoding='utf-8')
+
+            self.assertEqual(M.main(base + ['--context', '32768', '--parallel', '4', '--poly-profile', 'fast']), 0)
+            c2 = json.loads(cfg_file.read_text(encoding='utf-8'))
+            self.assertIn('--ple-mmap', c2['args'])
+            self.assertIn('--no-tail-renorm', c2['args'])
+            self.assertNotIn('--ple-direct', c2['args'])
+            self.assertNotIn('--tail-renorm', c2['args'])
+
+        # E) Defensive post-carry reconcile strips conflicting auto-added flags without touching user flags
+        done_bkv = {
+            'args': ['--metal-optimize', '--basinkv', '--basinkv-index', 'sphere', '--basinkv-pool-mib', '320',
+                     '--ple-direct', '--ple-mmap', '--tail-renorm', '--no-tail-renorm', '--kv', 'fp16'],
+        }
+        plan_bkv = {'applied_args': ['--basinkv', '--basinkv-index', 'sphere', '--basinkv-pool-mib', '320',
+                                     '--ple-direct', '--tail-renorm']}
+        P.reconcile_carried_config(done_bkv, plan_bkv, {})
+        self.assertEqual(P.flag_value(done_bkv['args'], '--kv'), 'fp16')
+        self.assertFalse(any(t.startswith('--basinkv') for t in done_bkv['args']))
+        self.assertIn('--ple-mmap', done_bkv['args'])
+        self.assertNotIn('--ple-direct', done_bkv['args'])
+        self.assertIn('--no-tail-renorm', done_bkv['args'])
+        self.assertNotIn('--tail-renorm', done_bkv['args'])
+
+        done_kv = {'basinkv': True, 'poly_auto_kv': True, 'args': ['--metal-optimize', '--kv', 'q8_0']}
+        P.reconcile_carried_config(done_kv, {'applied_args': ['--kv', 'q8_0']}, {})
+        self.assertNotIn('--kv', done_kv['args'])
+        self.assertFalse(done_kv['poly_auto_kv'])
+
+    def test_p1_auto_kv_provenance_upgrade_and_off(self):
+        from contextlib import ExitStack
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            base, cfg_file = self._run_qwen4_e2e(stack, Path(tmp))
+
+            # 1) Run 1 (8K, parallel=1, no --poly-kv): auto --kv q8_0 with poly_auto_kv=True
+            self.assertEqual(M.main(base + ['--context', '8192', '--parallel', '1']), 0)
+            c1 = json.loads(cfg_file.read_text(encoding='utf-8'))
+            self.assertEqual(P.flag_value(c1['args'], '--kv'), 'q8_0')
+            self.assertTrue(c1['poly_auto_kv'])
+            self.assertNotIn('--basinkv', c1['args'])
+
+            # 2) Run 2 (32K, parallel=2): upgrades cleanly from auto --kv q8_0 to --basinkv!
+            self.assertEqual(M.main(base + ['--context', '32768', '--parallel', '2']), 0)
+            c2 = json.loads(cfg_file.read_text(encoding='utf-8'))
+            self.assertIn('--basinkv', c2['args'])
+            self.assertNotIn('--kv', c2['args'])
+            self.assertFalse(c2['poly_auto_kv'])
+
+            # 3) Back to 8K single -> auto --kv q8_0 again, then --poly-profile off cleanly removes auto --kv q8_0!
+            self.assertEqual(M.main(base + ['--context', '8192', '--parallel', '1']), 0)
+            c3 = json.loads(cfg_file.read_text(encoding='utf-8'))
+            self.assertEqual(P.flag_value(c3['args'], '--kv'), 'q8_0')
+            self.assertTrue(c3['poly_auto_kv'])
+
+            self.assertEqual(M.main(base + ['--context', '8192', '--parallel', '1', '--poly-profile', 'off']), 0)
+            c4 = json.loads(cfg_file.read_text(encoding='utf-8'))
+            self.assertNotIn('--kv', c4['args'])
+            self.assertFalse(c4['poly_auto_kv'])
+
+            # 4) Explicit --poly-kv fp16 sets poly_auto_kv=False and persists across 32K batch rerun (suppressing BasinKV)
+            self.assertEqual(M.main(base + ['--context', '8192', '--parallel', '1', '--poly-profile', 'lossless',
+                                            '--poly-kv', 'fp16']), 0)
+            c5 = json.loads(cfg_file.read_text(encoding='utf-8'))
+            self.assertEqual(P.flag_value(c5['args'], '--kv'), 'fp16')
+            self.assertFalse(c5['poly_auto_kv'])
+
+            self.assertEqual(M.main(base + ['--context', '32768', '--parallel', '2']), 0)
+            c6 = json.loads(cfg_file.read_text(encoding='utf-8'))
+            self.assertEqual(P.flag_value(c6['args'], '--kv'), 'fp16')
+            self.assertFalse(any(t.startswith('--basinkv') for t in c6['args']))
+            self.assertFalse(c6['poly_auto_kv'])
+
+    def test_p1_max_active_decode_provenance_cleanup(self):
+        from contextlib import ExitStack
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            base, cfg_file = self._run_qwen4_e2e(stack, Path(tmp))
+
+            # 1) Run 1 (16K, parallel=4): auto sets max_active_decode='auto' + poly_auto_max_active_decode=True
+            self.assertEqual(M.main(base + ['--context', '16384', '--parallel', '4']), 0)
+            c1 = json.loads(cfg_file.read_text(encoding='utf-8'))
+            self.assertEqual(c1.get('max_active_decode'), 'auto')
+            self.assertTrue(c1.get('poly_auto_max_active_decode'))
+
+            # 2) Same rerun keeps max_active_decode='auto' + poly_auto_max_active_decode=True
+            self.assertEqual(M.main(base + ['--context', '16384', '--parallel', '4']), 0)
+            c2 = json.loads(cfg_file.read_text(encoding='utf-8'))
+            self.assertEqual(c2.get('max_active_decode'), 'auto')
+            self.assertTrue(c2.get('poly_auto_max_active_decode'))
+
+            # 3) Switch to --poly-profile off -> auto max_active_decode cleanly removed
+            self.assertEqual(M.main(base + ['--context', '16384', '--parallel', '4', '--poly-profile', 'off']), 0)
+            c3 = json.loads(cfg_file.read_text(encoding='utf-8'))
+            self.assertNotIn('max_active_decode', c3)
+            self.assertFalse(c3.get('poly_auto_max_active_decode'))
+
+            # 4) Re-enable lossless parallel=4, then drop to parallel=1 -> auto max_active_decode cleanly removed
+            self.assertEqual(M.main(base + ['--context', '16384', '--parallel', '4', '--poly-profile', 'lossless']), 0)
+            self.assertEqual(json.loads(cfg_file.read_text(encoding='utf-8')).get('max_active_decode'), 'auto')
+            self.assertEqual(M.main(base + ['--context', '16384', '--parallel', '1']), 0)
+            c4 = json.loads(cfg_file.read_text(encoding='utf-8'))
+            self.assertNotIn('max_active_decode', c4)
+            self.assertFalse(c4.get('poly_auto_max_active_decode'))
+
+            # 5) User hand-edits max_active_decode=1 -> preserved across parallel=4, parallel=1, and --poly-profile off
+            c4['max_active_decode'] = 1
+            cfg_file.write_text(json.dumps(c4), encoding='utf-8')
+            for extra in (['--parallel', '4'], ['--parallel', '1'], ['--parallel', '4', '--poly-profile', 'off']):
+                self.assertEqual(M.main(base + ['--context', '16384', *extra]), 0)
+                cu = json.loads(cfg_file.read_text(encoding='utf-8'))
+                self.assertEqual(cu.get('max_active_decode'), 1, extra)
+                self.assertFalse(cu.get('poly_auto_max_active_decode'), extra)
 
 
 if __name__ == '__main__':

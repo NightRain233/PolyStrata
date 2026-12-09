@@ -3367,7 +3367,9 @@ int main(int argc, char** argv) {
 #endif
     Options o;
     CacheFlags cache;
+#if defined(STRATA_GPU_METAL)
     bool min_free_mib_explicit = false;
+#endif
     Sampling s;
     bool want_serve = false;
     long long max_new = 32;
@@ -3687,7 +3689,9 @@ int main(int argc, char** argv) {
         else if (a == "--conversation-cache-min-tokens") cache.o.park_min = std::atoll(val());
         else if (a == "--conversation-cache-min-free-mib") {
             cache.min_free_mib = std::atoll(val());
+#if defined(STRATA_GPU_METAL)
             min_free_mib_explicit = true;
+#endif
         }
         else if (a == "--dump-layers") o.dump = true;
         else if (a == "--images") images = val();

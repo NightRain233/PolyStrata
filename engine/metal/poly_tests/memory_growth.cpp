@@ -3243,10 +3243,16 @@ int main() {
                     "16 GiB balanced Metal with 4 GiB experts > 1.68 GiB cap room should predict partial cache");
             // Same experts with plenty of cap room on 64 GiB (no small_cap): tiny experts -> all cached.
             eng.total_ram = 64 * GiB;
+            eng.host = 40 * GiB;
             eng.mock_metal_used.reset();
             eng.configure_auto_window_fixture(4, size_t(1) << 20);
             require(!eng.test_predict_partial_cache(),
-                    "64 GiB Metal with 12 MiB experts should predict all-cached");
+                    "64 GiB Metal with 12 MiB experts and 40 GiB available should predict all-cached");
+            // > 24 GiB balanced Metal with tight live host headroom (4 GiB reserve leaves only 8 MiB < 12 MiB experts).
+            eng.host = 4 * GiB + (size_t(8) << 20);
+            require(eng.test_predict_partial_cache(),
+                    "64 GiB balanced Metal with tightened host headroom should predict partial cache");
+            eng.host = 40 * GiB;
             // Explicit STRATA_GPU_EXPERTS cap below total experts -> partial cache; equal -> all cached.
             eng.configure_auto_window_fixture(4, size_t(1) << 20, 2);
             require(eng.test_predict_partial_cache(), "expert_cap_ < total should predict partial cache");
