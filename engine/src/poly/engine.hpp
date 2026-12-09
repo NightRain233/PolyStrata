@@ -653,8 +653,19 @@ protected:
     virtual void on_keep_truncate(int64_t new_pos, int kept, int win) { (void) new_pos, (void) kept, (void) win; }
     virtual void on_after_keep(int64_t new_pos) { (void) new_pos; }
     virtual bool can_record(int n) const { (void) n; return true; }
-    virtual bool can_direct_bell() const { return true; }
-    virtual void on_before_direct_bell(const int* seqs, int n) { (void) seqs; (void) n; }
+    virtual bool can_direct_bell(int n = 1) const { (void) n; return true; }
+    virtual void on_before_direct_bell(const int* seqs, int n, int tokens_per_seq = 2) {
+        (void) seqs;
+        (void) n;
+        (void) tokens_per_seq;
+    }
+    bool metal_bell_in_pass() const {
+#if defined(STRATA_GPU_METAL)
+        return metal_bell_active_slots_ > 0;
+#else
+        return false;
+#endif
+    }
     virtual void on_before_capture() {}
     virtual void on_end_capture() {}
     virtual void on_graph_launch() {}

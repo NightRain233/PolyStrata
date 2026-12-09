@@ -6210,7 +6210,7 @@ void Engine::moe_router(const Layer& L, int n) {
 #endif
     router_scores(L, n);
 #if defined(STRATA_GPU_METAL)
-    if (whole_rec_ && bell_) return;
+    if ((whole_rec_ || metal_bell_in_pass()) && bell_) return;
 #endif
     if (!ahead && !router_rows_to_host(n)) return;
     copy2(rl_, h_rl_, n * n_expert_, xn_, h_x_, n * n_embd_, st_);
@@ -10976,6 +10976,79 @@ void Engine::run(const int32_t* tokens, int n) {
 #endif
         return;
     }
+#if defined(STRATA_GPU_METAL)
+    // Direct chunked Metal Doorbell with Expert Deferral for non-graph-recordable calls (e.g. BasinKV speculative
+    // windows where can_record(n) is false, or --no-graphs). Keeps whole_rec_ == false and avoids layer-by-layer
+    // synchronous doorbell stalls by encoding chunks of MoE layers through bell_defer_ and double-buffering
+    // submission with metal_bell_serve_range().
+    bool has_images = false;
+    for (int t = 0; t < n && !has_images; ++t) has_images = image_at(pos_ + t) != nullptr;
+    if (card && bell_ && bell_defer_ && !next_ && !prompt_scratch_ && !has_images && can_direct_bell(n)) {
+        bool direct_ok = true;
+        int n_bell_layers = 0;
+        for (int at_l = lo_; at_l < hi_; at_l = next_layer(at_l)) {
+            const Layer& L = layers_[(size_t) at_l];
+            if (!(L.fixed && (!L.moe || (picks_like_alone(L) && !batched(L, n))))) direct_ok = false;
+            if (L.moe) ++n_bell_layers;
+        }
+        if (direct_ok && n_bell_layers > 0 && n_bell_layers <= metal_bell_slots_) {
+            const int seq = bound_;
+            on_before_direct_bell(&seq, 1, n);
+            metal_bell_base_ =
+                gpu::metal::bell_begin_pass(static_cast<gpu::Stream>(st_), (uint64_t) n_bell_layers);
+            metal_bell_active_slots_ = n_bell_layers;
+            const int cfg_chunk = metal_bell_chunk_size();
+            const int chunk_sz = cfg_chunk > 0 ? cfg_chunk : n_bell_layers;
+            int il = lo_, bell_slot = 0;
+            prev_il = -1;
+            prev_pass = 0;
+            const auto encode_chunk = [&]() -> std::pair<int, int> {
+                const int s0 = bell_slot;
+                for (int moe_done = 0; il < hi_;) {
+                    Layer& L = layers_[(size_t) il];
+                    layer_head(L, il, n);
+                    if (!L.moe) {
+                        il = next_layer(il);
+                        continue;
+                    }
+                    const int cur_slot = bell_slot++;
+                    const bool defer_cur = bell_defer_ && can_defer_step(il);
+                    if (!metal_bell_ring_layer(L, il, n, cur_slot, defer_cur))
+                        throw std::logic_error("metal doorbell: direct run layer routing failed");
+                    metal_bell_slot_ = cur_slot;
+                    metal_bell_prev_slot_ = (bell_defer_ && cur_slot > 0) ? (cur_slot - 1) : -1;
+                    moe_shared(L, il, n);
+                    moe_card(L, il, n, bell_defer_, prev_il, prev_pass, defer_cur);
+                    metal_bell_slot_ = -1;
+                    metal_bell_prev_slot_ = -1;
+                    prev_il = il;
+                    prev_pass = current_pass();
+                    layer_tail(L, il, n);
+                    il = next_layer(il);
+                    ++moe_done;
+                    if (moe_done >= chunk_sz && bell_slot < n_bell_layers) break;
+                }
+                ck(gpu::metal::submit(static_cast<gpu::Stream>(st_)), "metal bell run direct chunk submit");
+                return {s0, bell_slot};
+            };
+            std::pair<int, int> cur = encode_chunk();
+            while (cur.second < n_bell_layers) {
+                if (cur.second - cur.first >= 2) {
+                    metal_bell_serve_range(cur.first, cur.second - 1);
+                    const std::pair<int, int> next = encode_chunk();
+                    metal_bell_serve_range(cur.second - 1, cur.second);
+                    cur = next;
+                } else {
+                    metal_bell_serve_range(cur.first, cur.second);
+                    cur = encode_chunk();
+                }
+            }
+            metal_bell_serve_range(cur.first, cur.second);
+            if (metal_bell_active_slots_ > 0) metal_bell_active_slots_ = 0;
+            return;
+        }
+    }
+#endif
     DeferState pending;
     struct DeferGuard {
         Engine& e;
@@ -11661,16 +11734,17 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     // speculative guesses, where can_record(2) is false). Keeps whole_rec_ == false and avoids layer-by-layer
     // synchronous doorbell stalls by encoding chunks of MoE layers through bell_defer_ and double-buffering
     // submission with metal_bell_serve_range().
-    if (!whole && card && bell_ && bell_defer_ && batch_heads() && !tail_by_rows() && !next_ && can_direct_bell()) {
+    if (!whole && card && bell_ && bell_defer_ && batch_heads() && !tail_by_rows() && !next_ &&
+        can_direct_bell(any_guess ? 2 : 1)) {
         bool direct_ok = true;
         int n_bell_layers = 0;
-        for (int at_l = lo_; at_l < hi_ && direct_ok; at_l = next_layer(at_l)) {
+        for (int at_l = lo_; at_l < hi_; at_l = next_layer(at_l)) {
             const Layer& L = layers_[(size_t) at_l];
-            direct_ok = L.fixed && (!L.moe || (picks_like_alone(L) && !batched(L, R)));
+            if (!(L.fixed && (!L.moe || (picks_like_alone(L) && !batched(L, R))))) direct_ok = false;
             if (L.moe) ++n_bell_layers;
         }
         if (direct_ok && n_bell_layers > 0 && n_bell_layers <= metal_bell_slots_) {
-            on_before_direct_bell(seqs, n);
+            on_before_direct_bell(seqs, n, 2);
             metal_bell_base_ =
                 gpu::metal::bell_begin_pass(static_cast<gpu::Stream>(st_), (uint64_t) n_bell_layers);
             metal_bell_active_slots_ = n_bell_layers;

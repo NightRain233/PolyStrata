@@ -2450,7 +2450,12 @@ void Qwen4::on_keep_truncate(int64_t new_pos, int, int) {
 }
 
 void Qwen4::on_after_keep(int64_t new_pos) {
-    if (!basinkv_ || !draft_ || (int) blocks_.size() <= n_layer_) return;
+    if (!basinkv_) return;
+    if (basinkv_->is_paged() && !metal_bell_in_pass()) {
+        const int32_t s = bound_;
+        basinkv_->ensure_decode_headroom(&s, 1, 1, st_, /*allow_sync=*/true);
+    }
+    if (!draft_ || (int) blocks_.size() <= n_layer_) return;
     const int bl = blocks_[(size_t) n_layer_].basin_layer;
     if (bl >= 0) basinkv_->truncate_layer_seq(bound_, bl, (int32_t) new_pos, st_);
 }
@@ -2460,13 +2465,25 @@ bool Qwen4::can_record(int n) const {
     return n == 1 && basinkv_ && basinkv_->is_using_uva();
 }
 
-bool Qwen4::can_direct_bell() const {
+bool Qwen4::can_direct_bell(int n) const {
     if (kv_ring() > 0) return false;
+    if (!in_step_ && !images_.empty()) {
+        int max_idx_block = 0;
+        if (!basinkv_on()) {
+            for (int il = lo_; il < hi_; ++il)
+                max_idx_block = std::max(max_idx_block, blocks_[(size_t) il].idx_block);
+        }
+        const int64_t lookback = max_idx_block > 0 ? (int64_t) (max_idx_block - 1) : 0;
+        const bool hits_image = std::any_of(images_.begin(), images_.end(), [&](const Image& im) {
+            return im.at < pos_ + n && im.at + im.n > pos_ - lookback;
+        });
+        if (hits_image) return false;
+    }
     if (!basinkv_on()) return true;
     return basinkv_ && basinkv_->is_using_uva();
 }
 
-void Qwen4::on_before_direct_bell(const int* seqs, int n) {
+void Qwen4::on_before_direct_bell(const int* seqs, int n, int tokens_per_seq) {
     if (!basinkv_) return;
     basinkv_->join_all_pending(st_);
     basinkv_->sync_host_state(st_);
@@ -2479,7 +2496,7 @@ void Qwen4::on_before_direct_bell(const int* seqs, int n) {
                 basinkv_->truncate_layer_seq(s, bl, (int32_t) s_pos, st_);
         }
     }
-    call_basinkv_ensure_decode_headroom(*basinkv_, seqs, n, /*tokens_per_seq=*/2, st_);
+    call_basinkv_ensure_decode_headroom(*basinkv_, seqs, n, std::max(1, tokens_per_seq), st_);
 }
 
 void Qwen4::on_before_capture() {
@@ -2598,7 +2615,11 @@ void Qwen4::attn_basinkv(Block& B, int, int64_t pos, int n) {
             attend(q_, hk, hv, epos, 1, score_, chunk_, att_, head_dim_, n_head_, n_kv_, attn_scale_, st_, 0, 0, false,
                    nullptr, 0, 0, kq8, vq8, nullptr, score_floats_);
         basinkv_->submit_lookahead_seq_f32(bound_, B.basin_layer, q_, st_);
-    } else if (pos + n <= res) {
+    } else if (pos + n <= res && !metal_bell_in_pass()) {
+        // Outside an active Metal chunked doorbell pass, append_prefill_chunk_seq_f32() keeps short-context
+        // behavior byte-identical. Inside an active pass it could call stream_synchronize() (dirty sync /
+        // paged block lease / tail flush) and deadlock against in-flight waits, so fall through to the
+        // zero-sync segmented append_decode_token_seq_f32() branch below (Contract S2).
         attn_store(B, pos, n);
         if (n >= kStageRows) {
             uint16_t* kw = q8_hot && q8w_ ? (uint16_t*) q8w_ : nullptr;
