@@ -1,0 +1,459 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+if [ -n "${POLYSTRATA_PKG_DIR:-}" ]; then
+  PKG_DIR="$POLYSTRATA_PKG_DIR"
+else
+  PKG_DIR="$SCRIPT_DIR"
+fi
+
+# Detect portable package layout (<pkg>/terminal + <pkg>/bin/strata-poly) vs repo checkout (terminal/tools/run-qwen4.sh)
+if [ -d "$PKG_DIR/terminal" ] && [ -f "$PKG_DIR/terminal/serve/server.py" ]; then
+  TERMINAL_DIR="$PKG_DIR/terminal"
+elif [ -f "$(cd "$SCRIPT_DIR/.." && pwd)/serve/server.py" ]; then
+  TERMINAL_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+else
+  TERMINAL_DIR="$PKG_DIR/terminal"
+fi
+
+EXE_PATH="${POLYSTRATA_BIN:-$PKG_DIR/bin/strata-poly}"
+TOKENIZER_DIR="${POLYSTRATA_TOKENIZER:-$PKG_DIR/tokenizer}"
+CACHE_DIR="$PKG_DIR/.cache"
+PREFIX_DIR=""
+
+MODE="multi"
+MODEL_INPUT=""
+PORT="8080"
+HOST="127.0.0.1"
+API_KEY=""
+CTX_OVERRIDE=""
+BATCH_OVERRIDE=""
+CONV_CACHE_MIB="1024"
+SHARED_PREFIX_MIB_OVERRIDE=""
+PREFILL_BIAS_MAX="2048"
+EFFORT_POSITION="end"
+REASONING_BUDGET="1024"
+USE_DRAFT_VOCAB="1"
+USE_QSA="1"
+USE_PROFILE="1"
+FORCE_LOSSLESS="0"
+FORCE_FAST="0"
+DRY_RUN="0"
+MODEL_NAME="qwen4-35b-a3b"
+EXTRA_ARGS=()
+
+usage() {
+  cat <<'EOF'
+用法: ./run-qwen4.sh --model <模型目录或00001.gguf> [选项] [-- 额外透传给 strata-poly 的参数]
+
+内置模式 (--mode):
+  multi            [默认] 32K 多路长上下文最佳参数（BasinKV Paged+CoW+Q8_0+QSA + 2路并发 + 共享前缀持久化 + 对话缓存）
+  linger           24K Linger 单机优化模式（Q8_0 KV + 1024 MiB 对话缓存 + 512 MiB 共享前缀持久化 + effort_position=end + 1024 思考预算，16–24 GB Mac 首选）
+  single           16K 单路极速模式（同样开启 1024 MiB 对话缓存 + 512 MiB 共享前缀持久化，避免后台调用冲掉主会话）
+  single-lossless  16K 100% 无损单路模式（关闭 requant/剪枝/偏置，严格零近似损失；仍保留无损 KV 缓存与防失控思考预算）
+
+常用选项:
+  --model <PATH>             必填。模型目录（如 ~/models/qwen4-gsq-rco-iq3_xxs）或 *-00001-of-00002.gguf 路径
+  --mode <MODE>              模式：multi | linger | single | single-lossless（默认 multi）
+  --port <PORT>              监听端口（默认 8080；若与本机 Linger TeamHub 8080 同机运行，建议传 --port 18080）
+  --host <ADDR>              监听地址（默认 127.0.0.1；对外监听 0.0.0.0 时强烈建议同时传 --api-key）
+  --api-key <KEY>            可选 API Key（Bearer token）
+  --context <N>              覆盖上下文窗口（如 24576 / 32768 / 65536）
+  --batch <N>                覆盖 multi 模式并发槽数（默认 2，可设 4）
+  --model-name <ID>          OpenAI /v1/models 暴露的模型名（默认 qwen4-35b-a3b）
+  --cache-dir <DIR>          运行配置、日志与共享前缀缓存目录（默认 <PKG_DIR>/.cache）
+  --prefix-dir <DIR>         覆盖共享前缀持久化目录（默认 <CACHE_DIR>/shared-prefix）
+  --conv-cache-mib <N>       覆盖 --conversation-cache-mib（默认 1024；0 关闭）
+  --shared-prefix-mib <N>    覆盖 --shared-prefix-mib（默认 512；0 关闭）
+  --prefill-bias-max <N>     覆盖 --prefill-cache-bias-max（32..4096，默认 2048，避免 256 token 断崖）
+  --effort-position <POS>    覆盖 server JSON effort_position：end（默认，保持 KV 前缀对齐）或 start
+  --reasoning-budget <N>     覆盖未指定预算时的默认思考上限 reasoning_budget_tokens（默认 1024；0 不限）
+  --no-draft-vocab           关闭零拷贝 106K 中英草稿词表（默认开启，仅占 0.41 MB）
+  --no-qsa                   关闭 --basinkv-qsa（默认在 BasinKV 模式下开启）
+  --no-profile               不加载 expert-profile.txt
+  --lossless                 即使在 16–36 GB Mac 上也关闭 16 GB 提速近似项（dense-requant/skip-weight/cache-bias）
+  --force-fast               即使在 >=48 GB Mac 上也强开 16 GB 提速近似项
+  --dry-run                  仅打印将要生成的配置 JSON 与启动命令，不写入缓存目录也不启动服务
+  -h, --help                 显示帮助
+
+说明:
+  * 脚本默认开启 Apple Silicon 加速内核环境变量：STRATA_METAL_IQ3S_K1=1、STRATA_NEON_DOT_ROWS=1（可通过外部环境变量覆盖为 0）。
+  * 脚本自动检测当前 Mac 统一内存：>=48 GB 机型默认自动取消 16 GB 近似提速项，直接跑 100% 无损满速。
+  * 所有模式默认开启 effort_position="end" 与 reasoning_budget_tokens=1024（客户端显式传 reasoning_effort="none" 或自定义预算时始终以客户端为准）。
+  * 启动后 OpenAI/Anthropic API 地址：http://127.0.0.1:<PORT>/v1 ，Monitor 实时监控面板：http://127.0.0.1:<PORT>
+EOF
+}
+
+need_val() {
+  if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+    echo "错误: 选项 '$1' 需要参数值（运行 --help 查看用法）" >&2
+    exit 2
+  fi
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --model) need_val "$@"; MODEL_INPUT="$2"; shift 2;;
+    --mode) need_val "$@"; MODE="$2"; shift 2;;
+    --port) need_val "$@"; PORT="$2"; shift 2;;
+    --host) need_val "$@"; HOST="$2"; shift 2;;
+    --api-key) need_val "$@"; API_KEY="$2"; shift 2;;
+    --context) need_val "$@"; CTX_OVERRIDE="$2"; shift 2;;
+    --batch) need_val "$@"; BATCH_OVERRIDE="$2"; shift 2;;
+    --model-name) need_val "$@"; MODEL_NAME="$2"; shift 2;;
+    --cache-dir) need_val "$@"; CACHE_DIR="$2"; shift 2;;
+    --prefix-dir) need_val "$@"; PREFIX_DIR="$2"; shift 2;;
+    --conv-cache-mib) need_val "$@"; CONV_CACHE_MIB="$2"; shift 2;;
+    --shared-prefix-mib) need_val "$@"; SHARED_PREFIX_MIB_OVERRIDE="$2"; shift 2;;
+    --prefill-bias-max) need_val "$@"; PREFILL_BIAS_MAX="$2"; shift 2;;
+    --effort-position) need_val "$@"; EFFORT_POSITION="$2"; shift 2;;
+    --reasoning-budget) need_val "$@"; REASONING_BUDGET="$2"; shift 2;;
+    --no-draft-vocab) USE_DRAFT_VOCAB="0"; shift;;
+    --no-qsa) USE_QSA="0"; shift;;
+    --no-profile) USE_PROFILE="0"; shift;;
+    --lossless) FORCE_LOSSLESS="1"; shift;;
+    --force-fast) FORCE_FAST="1"; shift;;
+    --dry-run) DRY_RUN="1"; shift;;
+    -h|--help) usage; exit 0;;
+    --) shift; EXTRA_ARGS+=("$@"); break;;
+    *) echo "错误: 未知参数 '$1'（运行 --help 查看用法）" >&2; exit 2;;
+  esac
+done
+
+[ -n "$MODEL_INPUT" ] || { echo "错误: 请通过 --model 指定模型目录或 00001.gguf 文件路径" >&2; usage >&2; exit 2; }
+
+case "$MODE" in
+  multi|linger|single|single-lossless) ;;
+  *) echo "错误: --mode 仅支持 multi | linger | single | single-lossless，收到 '$MODE'" >&2; exit 2;;
+esac
+
+case "$EFFORT_POSITION" in
+  start|end) ;;
+  *) echo "错误: --effort-position 仅支持 start | end，收到 '$EFFORT_POSITION'" >&2; exit 2;;
+esac
+
+case "$PREFILL_BIAS_MAX" in
+  ''|*[!0-9]*) echo "错误: --prefill-bias-max 必须是 32..4096 的整数，收到 '$PREFILL_BIAS_MAX'" >&2; exit 2;;
+  *)
+    if [ "$PREFILL_BIAS_MAX" -lt 32 ] || [ "$PREFILL_BIAS_MAX" -gt 4096 ]; then
+      echo "错误: --prefill-bias-max 必须在 32..4096 之间，收到 '$PREFILL_BIAS_MAX'" >&2; exit 2
+    fi
+    ;;
+esac
+
+case "$CONV_CACHE_MIB" in
+  ''|*[!0-9]*) echo "错误: --conv-cache-mib 必须是非负整数，收到 '$CONV_CACHE_MIB'" >&2; exit 2;;
+esac
+
+case "$REASONING_BUDGET" in
+  ''|*[!0-9]*) echo "错误: --reasoning-budget 必须是非负整数，收到 '$REASONING_BUDGET'" >&2; exit 2;;
+esac
+
+if [ -n "$SHARED_PREFIX_MIB_OVERRIDE" ]; then
+  case "$SHARED_PREFIX_MIB_OVERRIDE" in
+    *[!0-9]*) echo "错误: --shared-prefix-mib 必须是非负整数，收到 '$SHARED_PREFIX_MIB_OVERRIDE'" >&2; exit 2;;
+  esac
+fi
+
+if [ -z "$PREFIX_DIR" ]; then
+  PREFIX_DIR="$CACHE_DIR/shared-prefix"
+fi
+
+if [ "$HOST" != "127.0.0.1" ] && [ "$HOST" != "localhost" ] && [ -z "$API_KEY" ]; then
+  echo "警告: 监听非本机地址 ($HOST) 且未设置 --api-key，存在未授权访问风险，建议补充 --api-key！" >&2
+fi
+
+# Resolve model GGUF path & expert-profile.txt
+if [ -d "$MODEL_INPUT" ]; then
+  MODEL_DIR="$(cd "$MODEL_INPUT" && pwd)"
+  MODEL_FILE="$(find "$MODEL_DIR" -maxdepth 1 -type f -name '*-00001-of-*.gguf' | head -n 1 || true)"
+  if [ -z "$MODEL_FILE" ]; then
+    MODEL_FILE="$(find "$MODEL_DIR" -maxdepth 1 -type f -name '*.gguf' | sort | head -n 1 || true)"
+  fi
+  [ -n "$MODEL_FILE" ] || { echo "错误: 目录 '$MODEL_DIR' 下未找到 .gguf 模型文件" >&2; exit 2; }
+else
+  [ -f "$MODEL_INPUT" ] || { echo "错误: 模型文件不存在: '$MODEL_INPUT'" >&2; exit 2; }
+  MODEL_DIR="$(cd "$(dirname "$MODEL_INPUT")" && pwd)"
+  MODEL_FILE="$MODEL_DIR/$(basename "$MODEL_INPUT")"
+fi
+
+PROFILE_FILE=""
+if [ "$USE_PROFILE" = "1" ]; then
+  if [ -f "$MODEL_DIR/expert-profile.txt" ]; then
+    PROFILE_FILE="$MODEL_DIR/expert-profile.txt"
+  elif [ -f "$PKG_DIR/profiles/qwen4-expert-profile.txt" ]; then
+    PROFILE_FILE="$PKG_DIR/profiles/qwen4-expert-profile.txt"
+  fi
+fi
+
+# Detect Apple Silicon unified memory (GiB); allow POLYSTRATA_TEST_RAM_GB override for dry-run testing
+if [ -n "${POLYSTRATA_TEST_RAM_GB:-}" ]; then
+  RAM_GB="$POLYSTRATA_TEST_RAM_GB"
+else
+  MEM_BYTES="$(sysctl -n hw.memsize 2>/dev/null || echo 17179869184)"
+  RAM_GB="$(( (MEM_BYTES + 536870912) / 1073741824 ))"
+fi
+
+USE_PARTIAL_OPT="1"
+if [ "$MODE" = "single-lossless" ] || [ "$FORCE_LOSSLESS" = "1" ]; then
+  USE_PARTIAL_OPT="0"
+elif [ "$RAM_GB" -ge 48 ] && [ "$FORCE_FAST" != "1" ]; then
+  USE_PARTIAL_OPT="0"
+fi
+
+# Proportional unified-memory host floor matching metal_poly_setup.default_min_free_mib()
+if [ "$RAM_GB" -le 16 ]; then
+  MIN_FREE_MIB="1024"
+elif [ "$RAM_GB" -le 24 ]; then
+  MIN_FREE_MIB="1536"
+else
+  MIN_FREE_MIB="2560"
+fi
+
+# Build strata-poly args
+ARGS=(
+  "--model" "$MODEL_FILE"
+  "--prompt-batch" "256"
+  "--metal-optimize"
+  "--metal-memory" "balanced"
+  "--ple-direct"
+  "--defer-rank" "0"
+  "--window" "2"
+  "--conversation-cache-min-free-mib" "$MIN_FREE_MIB"
+)
+
+if [ "$CONV_CACHE_MIB" -gt 0 ]; then
+  ARGS+=("--conversation-cache-mib" "$CONV_CACHE_MIB")
+fi
+
+if [ -n "$PROFILE_FILE" ]; then
+  ARGS+=("--expert-profile" "$PROFILE_FILE")
+fi
+
+if [ "$USE_DRAFT_VOCAB" = "1" ] && [ -f "$TERMINAL_DIR/data/draft_vocab.bin" ]; then
+  ARGS+=("--draft-vocab-file" "$TERMINAL_DIR/data/draft_vocab.bin")
+fi
+
+PARALLEL="0"
+SHARED_PREFIX_MIB="${SHARED_PREFIX_MIB_OVERRIDE:-512}"
+
+if [ "$MODE" = "multi" ]; then
+  CTX="${CTX_OVERRIDE:-32768}"
+  PARALLEL="${BATCH_OVERRIDE:-2}"
+  ARGS+=("--max-context" "$CTX")
+  if [ "$RAM_GB" -lt 48 ] || [ "$CTX" -ge 32768 ]; then
+    POOL_MIB="320"
+    if [ "$RAM_GB" -gt 16 ] && [ "$RAM_GB" -le 24 ]; then
+      POOL_MIB="512"
+    elif [ "$RAM_GB" -gt 24 ] && [ "$RAM_GB" -le 48 ]; then
+      POOL_MIB="768"
+    elif [ "$RAM_GB" -gt 48 ]; then
+      POOL_MIB="1024"
+    fi
+    ARGS+=(
+      "--basinkv"
+      "--basinkv-index" "sphere"
+      "--basinkv-kv-quant" "wht_int4"
+      "--basinkv-pool-mib" "$POOL_MIB"
+      "--basinkv-hot-quant" "q8_0"
+    )
+    if [ "$USE_QSA" = "1" ]; then
+      ARGS+=("--basinkv-qsa")
+    fi
+  else
+    ARGS+=("--kv" "q8_0")
+  fi
+  ARGS+=(
+    "--batch-mtp" "auto"
+    "--snap-dtype" "fp16"
+  )
+  if [ "$USE_PARTIAL_OPT" = "1" ]; then
+    ARGS+=(
+      "--dense-requant" "q4_k"
+      "--skip-weight" "0.06"
+      "--tail-renorm"
+      "--cache-bias" "1.0"
+      "--cache-bias-from-rank" "2"
+      "--prefill-cache-bias" "1.0"
+      "--prefill-cache-bias-max" "$PREFILL_BIAS_MAX"
+      "--prefill-prefetch"
+      "--consensus-bias" "0.8"
+    )
+  fi
+elif [ "$MODE" = "linger" ]; then
+  CTX="${CTX_OVERRIDE:-24576}"
+  ARGS+=("--max-context" "$CTX")
+  if [ "$RAM_GB" -lt 48 ] && [ "$CTX" -ge 32768 ]; then
+    POOL_MIB="320"
+    if [ "$RAM_GB" -gt 16 ]; then
+      POOL_MIB="512"
+    fi
+    ARGS+=(
+      "--basinkv"
+      "--basinkv-index" "sphere"
+      "--basinkv-kv-quant" "wht_int4"
+      "--basinkv-pool-mib" "$POOL_MIB"
+      "--basinkv-hot-quant" "q8_0"
+    )
+    if [ "$USE_QSA" = "1" ]; then
+      ARGS+=("--basinkv-qsa")
+    fi
+  else
+    ARGS+=("--kv" "q8_0")
+  fi
+  if [ "$USE_PARTIAL_OPT" = "1" ]; then
+    ARGS+=(
+      "--dense-requant" "q4_k"
+      "--skip-weight" "0.06"
+      "--tail-renorm"
+      "--cache-bias" "1.0"
+      "--cache-bias-from-rank" "2"
+      "--prefill-cache-bias" "1.0"
+      "--prefill-cache-bias-max" "$PREFILL_BIAS_MAX"
+      "--prefill-prefetch"
+    )
+  fi
+else
+  # single | single-lossless
+  CTX="${CTX_OVERRIDE:-16384}"
+  ARGS+=("--max-context" "$CTX")
+  if [ "$RAM_GB" -lt 48 ] && [ "$CTX" -ge 32768 ]; then
+    POOL_MIB="320"
+    if [ "$RAM_GB" -gt 16 ]; then
+      POOL_MIB="512"
+    fi
+    ARGS+=(
+      "--basinkv"
+      "--basinkv-index" "sphere"
+      "--basinkv-kv-quant" "wht_int4"
+      "--basinkv-pool-mib" "$POOL_MIB"
+      "--basinkv-hot-quant" "q8_0"
+    )
+    if [ "$USE_QSA" = "1" ]; then
+      ARGS+=("--basinkv-qsa")
+    fi
+  else
+    ARGS+=("--kv" "q8_0")
+  fi
+  if [ "$USE_PARTIAL_OPT" = "1" ]; then
+    ARGS+=(
+      "--dense-requant" "q4_k"
+      "--skip-weight" "0.06"
+      "--tail-renorm"
+      "--cache-bias" "1.0"
+      "--cache-bias-from-rank" "2"
+      "--prefill-cache-bias" "1.0"
+      "--prefill-cache-bias-max" "$PREFILL_BIAS_MAX"
+      "--prefill-prefetch"
+    )
+  fi
+fi
+
+# Enable shared-prefix persistence across ALL modes (multi, linger, single, single-lossless)
+if [ "$SHARED_PREFIX_MIB" -gt 0 ]; then
+  ARGS+=(
+    "--shared-prefix-mib" "$SHARED_PREFIX_MIB"
+    "--shared-prefix-dir" "$PREFIX_DIR"
+  )
+fi
+
+if [ "${#EXTRA_ARGS[@]}" -gt 0 ]; then
+  ARGS+=("${EXTRA_ARGS[@]}")
+fi
+
+CFG_FILE="$CACHE_DIR/runtime-${MODE}-${PORT}.json"
+LOG_FILE="$CACHE_DIR/engine-${MODE}-${PORT}.log"
+
+render_config_json() {
+  python3 - "$EXE_PATH" "$TERMINAL_DIR" "$TOKENIZER_DIR" "$MODEL_NAME" "$MODE" "$RAM_GB" "$PORT" \
+    "$PARALLEL" "$SHARED_PREFIX_MIB" "$PREFIX_DIR" "$LOG_FILE" "$EFFORT_POSITION" "$REASONING_BUDGET" \
+    "${ARGS[@]}" <<'PY'
+import json, sys
+(exe_path, term_dir, tok_dir, model_name, mode, ram_gb, port,
+ parallel, sp_mib, sp_dir, log_file, effort_pos, budget_toks, *args) = sys.argv[1:]
+cfg = {
+    "exe": exe_path,
+    "args": args,
+    "cwd": term_dir,
+    "tokenizer": tok_dir,
+    "model_name": model_name,
+    "display_name": f"Qwen4-35B-A3B ({mode}, {ram_gb}GB Mac, Linger-Opt)",
+    "arch": "qwen4exp",
+    "effort_position": effort_pos,
+    "reasoning_budget_tokens": int(budget_toks),
+    "log": log_file,
+    "lib_dirs": [],
+    "port": int(port),
+    "backend": "metal",
+    "open_browser": False,
+}
+if int(parallel) > 0:
+    cfg["parallel"] = int(parallel)
+    cfg["max_active_decode"] = min(int(parallel), 2) if int(ram_gb) < 48 else int(parallel)
+    cfg["decode_quantum"] = 8
+if int(sp_mib) > 0:
+    cfg["shared_prefix_mib"] = int(sp_mib)
+    cfg["shared_prefix_dir"] = sp_dir
+print(json.dumps(cfg, indent=2, ensure_ascii=False))
+PY
+}
+
+export STRATA_METAL_IQ3S_K1="${STRATA_METAL_IQ3S_K1:-1}"
+export STRATA_NEON_DOT_ROWS="${STRATA_NEON_DOT_ROWS:-1}"
+
+if [ "$DRY_RUN" = "1" ]; then
+  echo "=== DRY RUN ==="
+  echo "Detected RAM: ${RAM_GB} GiB | Mode: ${MODE} | Partial-Cache Opts: ${USE_PARTIAL_OPT}"
+  echo "ENV: STRATA_METAL_IQ3S_K1=$STRATA_METAL_IQ3S_K1 STRATA_NEON_DOT_ROWS=$STRATA_NEON_DOT_ROWS"
+  echo "Config JSON ($CFG_FILE):"
+  render_config_json
+  exit 0
+fi
+
+mkdir -p "$CACHE_DIR"
+if [ "$SHARED_PREFIX_MIB" -gt 0 ]; then
+  mkdir -p "$PREFIX_DIR"
+fi
+render_config_json > "$CFG_FILE"
+
+# Bootstrap lightweight Python venv once for serve.server + Monitor UI
+VENV_PY="$PKG_DIR/.venv/bin/python"
+if [ ! -x "$VENV_PY" ]; then
+  echo "== 首次启动：初始化轻量 Python 运行环境 (.venv) =="
+  PY_SYS=""
+  for c in python3.13 python3.12 python3.11 python3.10 python3; do
+    if command -v "$c" >/dev/null 2>&1 && "$c" -c 'import sys, venv; sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then
+      PY_SYS="$(command -v "$c")"
+      break
+    fi
+  done
+  if [ -n "$PY_SYS" ]; then
+    "$PY_SYS" -m venv "$PKG_DIR/.venv"
+    "$VENV_PY" -m pip install -q --upgrade pip
+    "$VENV_PY" -m pip install -q -r "$TERMINAL_DIR/requirements.txt"
+  elif command -v uv >/dev/null 2>&1; then
+    uv venv --python 3.12 "$PKG_DIR/.venv"
+    uv pip install --python "$VENV_PY" -r "$TERMINAL_DIR/requirements.txt"
+  else
+    echo "错误: 需要 Python >= 3.10（或 uv）来运行 HTTP API 与 Monitor 面板；可用 'brew install python@3.12' 或 'brew install uv' 安装一次。" >&2
+    exit 1
+  fi
+fi
+
+echo "============================================================"
+echo " PolyStrata Apple Silicon Qwen4 (Linger-Opt) 正在启动"
+echo " 模式: $MODE | 内存识别: ${RAM_GB} GiB | 16GB提速项: ${USE_PARTIAL_OPT}"
+echo " 缓存: conv=${CONV_CACHE_MIB} MiB | prefix=${SHARED_PREFIX_MIB} MiB | effort=${EFFORT_POSITION} | budget=${REASONING_BUDGET}"
+echo " 模型: $MODEL_FILE"
+echo " API : http://${HOST}:${PORT}/v1"
+echo " 监控: http://${HOST}:${PORT}"
+echo " 日志: $LOG_FILE"
+echo "============================================================"
+
+cd "$TERMINAL_DIR"
+SRV_ARGS=(-m serve.server --engine strata --config "$CFG_FILE" --host "$HOST" --port "$PORT")
+if [ -n "$API_KEY" ]; then
+  SRV_ARGS+=(--api-key "$API_KEY")
+fi
+exec "$VENV_PY" "${SRV_ARGS[@]}"

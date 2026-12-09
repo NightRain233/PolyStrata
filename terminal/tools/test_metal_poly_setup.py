@@ -368,19 +368,39 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
                 a1 = p1['args']
                 self.assertIn('--ple-direct', a1)
                 self.assertEqual(P.flag_value(a1, '--conversation-cache-min-free-mib'), '1024')
+                self.assertEqual(P.flag_value(a1, '--conversation-cache-mib'), '1024')
                 self.assertEqual(P.flag_value(a1, '--kv'), 'q8_0')
                 self.assertEqual(P.flag_value(a1, '--window'), '2')
                 self.assertEqual(P.flag_value(a1, '--defer-rank'), '0')
                 self.assertEqual(P.flag_value(a1, '--shared-prefix-mib'), '512')
-                for forbidden in ('--ram-experts-mib', '--cold-q2-lut', '--basinkv', '--cache-bias', '--dense-requant'):
+                self.assertEqual(p1['cfg_updates'].get('effort_position'), 'end')
+                self.assertEqual(p1['cfg_updates'].get('reasoning_budget_tokens'), 1024)
+                for forbidden in ('--ram-experts-mib', '--cold-q2-lut', '--basinkv', '--cache-bias',
+                                  '--prefill-cache-bias', '--dense-requant'):
                     self.assertNotIn(forbidden, a1)
+
+                # Single 8K lossless still gets shared-prefix + conversation-cache + effort/budget guard
+                p1_8k = self._plan(chip, 16, 'qwen4', 'UD-IQ2_XS', context=8192, parallel=1, profile='lossless')
+                self.assertEqual(P.flag_value(p1_8k['args'], '--shared-prefix-mib'), '512')
+                self.assertEqual(P.flag_value(p1_8k['args'], '--conversation-cache-mib'), '1024')
+                self.assertEqual(p1_8k['cfg_updates'].get('effort_position'), 'end')
+                self.assertEqual(p1_8k['cfg_updates'].get('reasoning_budget_tokens'), 1024)
 
                 # Single 16K fast
                 p1f = self._plan(chip, 16, 'qwen4', 'UD-IQ2_XS', context=16384, parallel=1, profile='fast')
                 a1f = p1f['args']
                 self.assertEqual(P.flag_value(a1f, '--dense-requant'), 'q4_k')
-                self.assertEqual(P.flag_value(a1f, '--cache-bias'), '0.5')
-                self.assertEqual(P.flag_value(a1f, '--prefill-cache-bias'), '0.5')
+                self.assertEqual(P.flag_value(a1f, '--cache-bias'), '1.0')
+                self.assertEqual(P.flag_value(a1f, '--cache-bias-from-rank'), '2')
+                self.assertEqual(P.flag_value(a1f, '--skip-weight'), '0.06')
+                self.assertIn('--tail-renorm', a1f)
+                self.assertEqual(P.flag_value(a1f, '--prefill-cache-bias'), '1.0')
+                self.assertEqual(P.flag_value(a1f, '--prefill-cache-bias-max'), '2048')
+                self.assertIn('--prefill-prefetch', a1f)
+                self.assertEqual(P.flag_value(a1f, '--conversation-cache-mib'), '1024')
+                self.assertEqual(P.flag_value(a1f, '--shared-prefix-mib'), '512')
+                self.assertEqual(p1f['cfg_updates'].get('effort_position'), 'end')
+                self.assertEqual(p1f['cfg_updates'].get('reasoning_budget_tokens'), 1024)
                 self.assertNotIn('--ram-experts-mib', a1f)
                 self.assertNotIn('--cold-q2-lut', a1f)
 
@@ -409,7 +429,9 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
                 self.assertEqual(P.flag_value(a4, '--cache-bias'), '1.0')
                 self.assertEqual(P.flag_value(a4, '--cache-bias-from-rank'), '2')
                 self.assertEqual(P.flag_value(a4, '--consensus-bias'), '0.8')
-                self.assertEqual(P.flag_value(a4, '--prefill-cache-bias'), '0.5')
+                self.assertEqual(P.flag_value(a4, '--prefill-cache-bias'), '1.0')
+                self.assertEqual(P.flag_value(a4, '--prefill-cache-bias-max'), '2048')
+                self.assertIn('--prefill-prefetch', a4)
                 self.assertEqual(P.flag_value(a4, '--skip-weight'), '0.06')
                 self.assertIn('--tail-renorm', a4)
                 self.assertEqual(P.flag_value(a4, '--dense-requant'), 'q4_k')
@@ -455,8 +477,11 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
 
         p48_q4 = self._plan('Apple M4 Max', 48, 'qwen4', 'UD-Q4_K_XL', context=8192, parallel=1, profile='fast')
         self.assertEqual(p48_q4['regime'], 'all_cached')
-        for absent in ('--ple-direct', '--defer-rank', '--basinkv', '--dense-requant', '--cache-bias', '--window'):
+        for absent in ('--ple-direct', '--defer-rank', '--basinkv', '--dense-requant', '--cache-bias',
+                       '--prefill-cache-bias', '--prefill-cache-bias-max', '--conversation-cache-mib', '--window'):
             self.assertNotIn(absent, p48_q4['args'])
+        self.assertNotIn('reasoning_budget_tokens', p48_q4['cfg_updates'])
+        self.assertNotIn('effort_position', p48_q4['cfg_updates'])
 
     def test_64gb_to_256gb_high_ram_macs_stay_clean_even_in_fast_mode(self):
         cases = [
