@@ -139,6 +139,16 @@ void dispatch_set_scalars(BasinDevScalars* d_scalars, int32_t seq_val,
     run_kernel("bkv_set_scalars", a, stream, {1, 1, 1}, 1, rb);
 }
 
+void dispatch_set_step(BasinDevScalars* d_scalars, int64_t step_val, gpu::Stream stream) {
+    if (!d_scalars) return;
+    BasinArgs a;
+    a.p[0] = d_scalars;
+    a.i64[0] = step_val;
+    ResBuilder rb;
+    rb.add(d_scalars, gpu::metal::Access::RW);
+    run_kernel("bkv_set_step", a, stream, {1, 1, 1}, 1, rb);
+}
+
 void dispatch_alloc_phys_blk_if_boundary(int32_t* d_block_table, int32_t* d_free_stack,
                                          int32_t* d_free_top, int32_t* d_refcount,
                                          int32_t* d_pool_oom, BasinDevScalars* d_scalars,
@@ -449,6 +459,7 @@ struct LayerState {
     uint8_t*  admit_valid        = nullptr; // [H_kv, plan_cap]
     uint64_t* admitted_counter   = nullptr; // [1]
     float*    q_staging          = nullptr; // [H_q, D]
+    float*    ext_scores         = nullptr; // [H_kv, M] per-(seq, layer) external scores (--basinkv-qsa)
 
     int32_t seq_len            = 0;
     int32_t flushed_blks       = 0;
@@ -1043,6 +1054,12 @@ struct BasinKvPool::Impl {
                       int32_t elig_start, int32_t elig_end, const int32_t* d_seq_len_ptr,
                       gpu::Stream stream) {
         LayerState& st = layers[static_cast<size_t>(slot)];
+        if (cfg.index_mode == BasinIndexMode::kQuestInt8 && st.idx_k_min == nullptr)
+            throw std::logic_error("BasinKV: launch_score on a layer without a block summary index "
+                                   "(it must be scored through submit_select_from_scores)");
+        if (cfg.index_mode == BasinIndexMode::kSphereInt4 && st.sphere_packed == nullptr)
+            throw std::logic_error("BasinKV: launch_score on a layer without a block summary index "
+                                   "(it must be scored through submit_select_from_scores)");
         const int32_t M  = cfg.max_blocks();
         const int32_t G  = cfg.gqa_group();
         const int32_t rm = static_cast<int32_t>(cfg.gqa_reduce);
@@ -2173,17 +2190,22 @@ void BasinKvPool::init(const BasinKvConfig& cfg) {
                 }
             }
 
-            if (cfg.index_mode == BasinIndexMode::kSphereInt4) {
-                bck(gpu::malloc_device(&st.sphere_packed, static_cast<size_t>(Hk) * M * (D / 2)), "sphere_packed");
-                bck(gpu::malloc_device(&st.sphere_scale,  static_cast<size_t>(Hk) * M * sizeof(float)), "sphere_scale");
-                bck(gpu::malloc_device(&st.sphere_radii,  static_cast<size_t>(Hk) * M * 2 * sizeof(uint16_t)), "sphere_radii");
-            } else {
-                bck(gpu::malloc_device(&st.idx_k_min,  static_cast<size_t>(Hk) * M * D), "idx_k_min");
-                bck(gpu::malloc_device(&st.idx_k_max,  static_cast<size_t>(Hk) * M * D), "idx_k_max");
-                bck(gpu::malloc_device(&st.idx_smin,   static_cast<size_t>(Hk) * M * sizeof(float)), "idx_smin");
-                bck(gpu::malloc_device(&st.idx_smax,   static_cast<size_t>(Hk) * M * sizeof(float)), "idx_smax");
-                bck(gpu::malloc_device(&st.tail_k_min, static_cast<size_t>(Hk) * D * sizeof(float)), "tail_k_min");
-                bck(gpu::malloc_device(&st.tail_k_max, static_cast<size_t>(Hk) * D * sizeof(float)), "tail_k_max");
+            // Block summary index: kept only for layers that seal and score with it (slot % L).
+            // Layers below `summary_first_layer` are scored externally (--basinkv-qsa trunk) and never read it.
+            const int32_t layer_idx = static_cast<int32_t>(slot % static_cast<size_t>(L));
+            if (cfg.layer_has_summary(layer_idx)) {
+                if (cfg.index_mode == BasinIndexMode::kSphereInt4) {
+                    bck(gpu::malloc_device(&st.sphere_packed, static_cast<size_t>(Hk) * M * (D / 2)), "sphere_packed");
+                    bck(gpu::malloc_device(&st.sphere_scale,  static_cast<size_t>(Hk) * M * sizeof(float)), "sphere_scale");
+                    bck(gpu::malloc_device(&st.sphere_radii,  static_cast<size_t>(Hk) * M * 2 * sizeof(uint16_t)), "sphere_radii");
+                } else {
+                    bck(gpu::malloc_device(&st.idx_k_min,  static_cast<size_t>(Hk) * M * D), "idx_k_min");
+                    bck(gpu::malloc_device(&st.idx_k_max,  static_cast<size_t>(Hk) * M * D), "idx_k_max");
+                    bck(gpu::malloc_device(&st.idx_smin,   static_cast<size_t>(Hk) * M * sizeof(float)), "idx_smin");
+                    bck(gpu::malloc_device(&st.idx_smax,   static_cast<size_t>(Hk) * M * sizeof(float)), "idx_smax");
+                    bck(gpu::malloc_device(&st.tail_k_min, static_cast<size_t>(Hk) * D * sizeof(float)), "tail_k_min");
+                    bck(gpu::malloc_device(&st.tail_k_max, static_cast<size_t>(Hk) * D * sizeof(float)), "tail_k_max");
+                }
             }
 
             bck(gpu::malloc_device(&st.d_scalars, sizeof(BasinDevScalars)), "d_scalars");
@@ -2200,6 +2222,9 @@ void BasinKvPool::init(const BasinKvConfig& cfg) {
             bck(gpu::malloc_device(&st.admit_valid,        static_cast<size_t>(Hk) * static_cast<size_t>(plan_cap) * sizeof(uint8_t)), "admit_valid");
             bck(gpu::malloc_device(&st.admitted_counter,   sizeof(uint64_t)), "admitted_counter");
             bck(gpu::malloc_device(&st.q_staging,          static_cast<size_t>(Hq) * D * sizeof(float)), "q_staging");
+            if (cfg.external_scores) {
+                bck(gpu::malloc_device(&st.ext_scores, static_cast<size_t>(Hk) * M * sizeof(float)), "ext_scores");
+            }
         }
 
         if (!impl_->use_uva) {
@@ -2255,6 +2280,7 @@ void BasinKvPool::destroy() {
         if (st.admit_valid) gpu::free_device(st.admit_valid);
         if (st.admitted_counter) gpu::free_device(st.admitted_counter);
         if (st.q_staging) gpu::free_device(st.q_staging);
+        if (st.ext_scores) gpu::free_device(st.ext_scores);
     }
     impl_->layers.clear();
     impl_->prefix_snapshots.clear();
@@ -2345,6 +2371,18 @@ const long long* BasinKvPool::d_eff_pos_seq(int32_t seq, int32_t layer) const no
     return impl_->layers[idx].d_eff_pos_ptr();
 }
 const long long* BasinKvPool::d_eff_pos(int32_t layer) const noexcept { return d_eff_pos_seq(0, layer); }
+
+float* BasinKvPool::external_scores_buffer_seq(int32_t seq, int32_t layer) const noexcept {
+    if (!impl_ || !impl_->initialized || seq < 0 || seq >= impl_->cfg.n_seqs ||
+        layer < 0 || layer >= impl_->cfg.n_layers)
+        return nullptr;
+    const size_t idx = static_cast<size_t>(seq) * static_cast<size_t>(impl_->cfg.n_layers) +
+                       static_cast<size_t>(layer);
+    return impl_->layers[idx].ext_scores;
+}
+float* BasinKvPool::external_scores_buffer(int32_t layer) const noexcept {
+    return external_scores_buffer_seq(0, layer);
+}
 
 int64_t BasinKvPool::effective_pos(int64_t pos) const noexcept {
     const int32_t W = impl_->cfg.resident_blocks();
@@ -2751,7 +2789,7 @@ void BasinKvPool::copy_seq(int32_t src_seq, int32_t dst_seq, void* main_stream) 
             }
         }
 
-        if (src.flushed_blks > 0) {
+        if (src.flushed_blks > 0 && impl_->cfg.layer_has_summary(layer)) {
             const size_t fb = static_cast<size_t>(src.flushed_blks);
             if (impl_->cfg.index_mode == BasinIndexMode::kSphereInt4) {
                 const size_t packed_d = static_cast<size_t>(D / 2);
@@ -3223,6 +3261,9 @@ void BasinKvPool::submit_lookahead_seq_f32(int32_t seq, int32_t layer, const flo
     const int32_t W = impl_->cfg.resident_blocks();
     const int32_t B = impl_->cfg.block_size;
     if (st.seq_len <= W * B || impl_->cfg.sparse_blocks <= 0 || eff_cap <= 0) return;
+    // Externally scored layer (--basinkv-qsa trunk) has no Quest/Sphere lookahead to run; its blocks
+    // are selected by submit_select_from_scores_seq(). Degrade to "no lookahead" instead of scoring null.
+    if (!st.idx_k_min && !st.sphere_packed) return;
 
     const int32_t nb = (st.seq_len + B - 1) / B;
     const int32_t elig_start = impl_->cfg.sink_blocks;
@@ -3241,6 +3282,65 @@ void BasinKvPool::submit_lookahead_seq_f32(int32_t seq, int32_t layer, const flo
 }
 void BasinKvPool::submit_lookahead_f32(int32_t layer, const float* q_f32, void* main_stream, int32_t cap_override) {
     submit_lookahead_seq_f32(0, layer, q_f32, main_stream, cap_override);
+}
+
+void basinkv_qsa_reduce_blocks(const float* qsa_scores, int32_t n_qsa_blocks, float* out,
+                               int32_t n_out_blocks, int32_t out_stride, int32_t ratio,
+                               int32_t n_kv, void* stream) {
+    if (!qsa_scores || !out || n_out_blocks <= 0 || n_qsa_blocks <= 0 || ratio <= 0 || n_kv <= 0 ||
+        out_stride < n_out_blocks)
+        return;
+    BasinArgs a;
+    a.p[0] = qsa_scores;
+    a.p[1] = out;
+    a.n[0] = n_qsa_blocks;
+    a.n[1] = n_out_blocks;
+    a.n[2] = out_stride;
+    a.n[3] = ratio;
+    a.n[4] = n_kv;
+    ResBuilder rb;
+    rb.add(qsa_scores, gpu::metal::Access::R);
+    rb.add(out, gpu::metal::Access::W);
+    run_kernel("bkv_qsa_reduce_blocks", a, to_stream(stream), {grid_div(n_out_blocks, 256), 1, 1}, 256, rb);
+}
+
+void BasinKvPool::submit_select_from_scores_seq(int32_t seq, int32_t layer, const float* scores_dev,
+                                                void* main_stream, int32_t cap_override) {
+    const int32_t slot = impl_->slot_index(seq, layer);
+    if (!scores_dev) throw std::invalid_argument("BasinKV: null score plane for select");
+    ScopedDevice dev(impl_->cfg.device_id);
+    gpu::Stream ms = to_stream(main_stream);
+    wait_layer_ready_seq(seq, layer, main_stream);
+    impl_->sync_layer_if_dirty(slot, ms);
+
+    LayerState& st = impl_->layers[static_cast<size_t>(slot)];
+    const int32_t eff_cap = (cap_override >= 0) ? std::min<int32_t>(cap_override, kMaxTransferCap)
+                                                : std::min<int32_t>(impl_->cfg.transfer_cap, kMaxTransferCap);
+    ++st.step;
+    dispatch_set_step(st.d_scalars, st.step, ms);
+
+    const int32_t W = impl_->cfg.resident_blocks();
+    const int32_t B = impl_->cfg.block_size;
+    // Short context (<= W * B): every block is resident linearly, nothing to select or fetch.
+    if (st.seq_len <= W * B || impl_->cfg.sparse_blocks <= 0 || eff_cap <= 0) return;
+
+    const int32_t nb = (st.seq_len + B - 1) / B;
+    const int32_t elig_start = impl_->cfg.sink_blocks;
+    const int32_t elig_end = std::min<int32_t>(impl_->cfg.max_blocks(), std::max<int32_t>(0, nb - impl_->cfg.local_blocks));
+    if (elig_end <= elig_start) return;
+
+    // Single-stream UMA: stream-ordered directly on main_stream (zero redundant D2D copy).
+    impl_->launch_topk_evict_rebind(st, scores_dev, elig_start, elig_end,
+                                    nullptr, nullptr, eff_cap, st.step, ms);
+    if (impl_->use_uva) {
+        impl_->launch_uva_gather(st, eff_cap, ms);
+    } else {
+        impl_->run_non_uva_gather(st, eff_cap, ms);
+    }
+}
+void BasinKvPool::submit_select_from_scores(int32_t layer, const float* scores_dev,
+                                            void* main_stream, int32_t cap_override) {
+    submit_select_from_scores_seq(0, layer, scores_dev, main_stream, cap_override);
 }
 
 void BasinKvPool::append_decode_token_graph_seq_f32(int32_t seq, int32_t layer, const float* k_f32, const float* v_f32,
@@ -3294,6 +3394,8 @@ void BasinKvPool::submit_lookahead_graph_seq_f32(int32_t seq, int32_t layer, con
     st.device_state_dirty = true;
 
     if (impl_->cfg.sparse_blocks <= 0 || eff_cap <= 0) return;
+    // Externally scored layer (--basinkv-qsa trunk): nothing to score here (see submit_lookahead_seq_f32).
+    if (!st.idx_k_min && !st.sphere_packed) return;
 
     // 100% stream-ordered on main_stream inside Metal graph capture (ICB-compatible)
     impl_->launch_score(slot, st.q_staging, impl_->shared_scores,
@@ -3677,7 +3779,7 @@ void BasinKvPool::import_rows_seq_packed(int32_t seq, int32_t layer, const uint8
     }
 
     // Rebuild GPU block summary index (Quest or Sphere) for all newly completed blocks [start_blk .. end_full_blks)
-    if (end_full_blks > start_blk) {
+    if (end_full_blks > start_blk && impl_->cfg.layer_has_summary(layer)) {
         const int32_t n_new_blks = end_full_blks - start_blk;
         const int32_t max_chunk_blks = std::max<int32_t>(1, 2048 / B);
         const int32_t chunk_blks = std::min<int32_t>(n_new_blks, max_chunk_blks);
@@ -3866,6 +3968,8 @@ void BasinKvPool::read_quest_index_seq(int32_t seq, int32_t layer, std::vector<i
     const int32_t slot = impl_->slot_index(seq, layer);
     if (impl_->cfg.index_mode != BasinIndexMode::kQuestInt8)
         throw std::logic_error("BasinKV: read_quest_index called in non-Quest mode");
+    if (!impl_->layers[static_cast<size_t>(slot)].idx_k_min)
+        throw std::logic_error("BasinKV: read_quest_index on a layer without a block summary index");
     ScopedDevice dev(impl_->cfg.device_id);
     gpu::Stream s = to_stream(stream);
     const LayerState& st = impl_->layers[static_cast<size_t>(slot)];
@@ -3890,6 +3994,8 @@ void BasinKvPool::read_sphere_index_seq(int32_t seq, int32_t layer, std::vector<
     const int32_t slot = impl_->slot_index(seq, layer);
     if (impl_->cfg.index_mode != BasinIndexMode::kSphereInt4)
         throw std::logic_error("BasinKV: read_sphere_index called in non-Sphere mode");
+    if (!impl_->layers[static_cast<size_t>(slot)].sphere_packed)
+        throw std::logic_error("BasinKV: read_sphere_index on a layer without a block summary index");
     ScopedDevice dev(impl_->cfg.device_id);
     gpu::Stream s = to_stream(stream);
     const LayerState& st = impl_->layers[static_cast<size_t>(slot)];
@@ -3982,50 +4088,52 @@ uint64_t BasinKvPool::capture_prefix_cow(int32_t src_seq, int32_t prefix_len, vo
                     throw std::logic_error("BasinKV: capture_prefix_cow missing physical block " + std::to_string(b));
                 snap.phys_blocks[static_cast<size_t>(l)][static_cast<size_t>(b)] = phys;
             }
-            const size_t fb = static_cast<size_t>(full_blks);
-            if (is_sphere) {
-                const size_t pd = static_cast<size_t>(D / 2);
-                auto& pk = snap.sp_packed[static_cast<size_t>(l)];
-                auto& sc = snap.sp_scale[static_cast<size_t>(l)];
-                auto& rd = snap.sp_radii[static_cast<size_t>(l)];
-                pk.resize(static_cast<size_t>(H) * fb * pd);
-                sc.resize(static_cast<size_t>(H) * fb);
-                rd.resize(static_cast<size_t>(H) * fb * 2u);
-                for (int32_t h = 0; h < H; ++h) {
-                    const size_t src_hm = static_cast<size_t>(h) * static_cast<size_t>(M);
-                    const size_t dst_hf = static_cast<size_t>(h) * fb;
-                    bck(gpu::memcpy_async(pk.data() + dst_hf * pd, st.sphere_packed + src_hm * pd,
-                                          fb * pd, gpu::kDeviceToHost, ms), "cow cap sp_packed");
-                    bck(gpu::memcpy_async(sc.data() + dst_hf, st.sphere_scale + src_hm,
-                                          fb * sizeof(float), gpu::kDeviceToHost, ms), "cow cap sp_scale");
-                    bck(gpu::memcpy_async(rd.data() + dst_hf * 2u, st.sphere_radii + src_hm * 2u,
-                                          fb * 2u * sizeof(uint16_t), gpu::kDeviceToHost, ms), "cow cap sp_radii");
+            if (impl_->cfg.layer_has_summary(l)) {
+                const size_t fb = static_cast<size_t>(full_blks);
+                if (is_sphere) {
+                    const size_t pd = static_cast<size_t>(D / 2);
+                    auto& pk = snap.sp_packed[static_cast<size_t>(l)];
+                    auto& sc = snap.sp_scale[static_cast<size_t>(l)];
+                    auto& rd = snap.sp_radii[static_cast<size_t>(l)];
+                    pk.resize(static_cast<size_t>(H) * fb * pd);
+                    sc.resize(static_cast<size_t>(H) * fb);
+                    rd.resize(static_cast<size_t>(H) * fb * 2u);
+                    for (int32_t h = 0; h < H; ++h) {
+                        const size_t src_hm = static_cast<size_t>(h) * static_cast<size_t>(M);
+                        const size_t dst_hf = static_cast<size_t>(h) * fb;
+                        bck(gpu::memcpy_async(pk.data() + dst_hf * pd, st.sphere_packed + src_hm * pd,
+                                              fb * pd, gpu::kDeviceToHost, ms), "cow cap sp_packed");
+                        bck(gpu::memcpy_async(sc.data() + dst_hf, st.sphere_scale + src_hm,
+                                              fb * sizeof(float), gpu::kDeviceToHost, ms), "cow cap sp_scale");
+                        bck(gpu::memcpy_async(rd.data() + dst_hf * 2u, st.sphere_radii + src_hm * 2u,
+                                              fb * 2u * sizeof(uint16_t), gpu::kDeviceToHost, ms), "cow cap sp_radii");
+                    }
+                    snap.index_bytes += pk.size() + sc.size() * sizeof(float) + rd.size() * sizeof(uint16_t);
+                } else {
+                    auto& mn  = snap.q_kmin[static_cast<size_t>(l)];
+                    auto& mx  = snap.q_kmax[static_cast<size_t>(l)];
+                    auto& smn = snap.q_smin[static_cast<size_t>(l)];
+                    auto& smx = snap.q_smax[static_cast<size_t>(l)];
+                    mn.resize(static_cast<size_t>(H) * fb * static_cast<size_t>(D));
+                    mx.resize(static_cast<size_t>(H) * fb * static_cast<size_t>(D));
+                    smn.resize(static_cast<size_t>(H) * fb);
+                    smx.resize(static_cast<size_t>(H) * fb);
+                    for (int32_t h = 0; h < H; ++h) {
+                        const size_t src_hm = static_cast<size_t>(h) * static_cast<size_t>(M);
+                        const size_t dst_hf = static_cast<size_t>(h) * fb;
+                        bck(gpu::memcpy_async(mn.data() + dst_hf * static_cast<size_t>(D),
+                                              st.idx_k_min + src_hm * static_cast<size_t>(D),
+                                              fb * static_cast<size_t>(D), gpu::kDeviceToHost, ms), "cow cap q_kmin");
+                        bck(gpu::memcpy_async(mx.data() + dst_hf * static_cast<size_t>(D),
+                                              st.idx_k_max + src_hm * static_cast<size_t>(D),
+                                              fb * static_cast<size_t>(D), gpu::kDeviceToHost, ms), "cow cap q_kmax");
+                        bck(gpu::memcpy_async(smn.data() + dst_hf, st.idx_smin + src_hm,
+                                              fb * sizeof(float), gpu::kDeviceToHost, ms), "cow cap q_smin");
+                        bck(gpu::memcpy_async(smx.data() + dst_hf, st.idx_smax + src_hm,
+                                              fb * sizeof(float), gpu::kDeviceToHost, ms), "cow cap q_smax");
+                    }
+                    snap.index_bytes += mn.size() + mx.size() + smn.size() * sizeof(float) + smx.size() * sizeof(float);
                 }
-                snap.index_bytes += pk.size() + sc.size() * sizeof(float) + rd.size() * sizeof(uint16_t);
-            } else {
-                auto& mn  = snap.q_kmin[static_cast<size_t>(l)];
-                auto& mx  = snap.q_kmax[static_cast<size_t>(l)];
-                auto& smn = snap.q_smin[static_cast<size_t>(l)];
-                auto& smx = snap.q_smax[static_cast<size_t>(l)];
-                mn.resize(static_cast<size_t>(H) * fb * static_cast<size_t>(D));
-                mx.resize(static_cast<size_t>(H) * fb * static_cast<size_t>(D));
-                smn.resize(static_cast<size_t>(H) * fb);
-                smx.resize(static_cast<size_t>(H) * fb);
-                for (int32_t h = 0; h < H; ++h) {
-                    const size_t src_hm = static_cast<size_t>(h) * static_cast<size_t>(M);
-                    const size_t dst_hf = static_cast<size_t>(h) * fb;
-                    bck(gpu::memcpy_async(mn.data() + dst_hf * static_cast<size_t>(D),
-                                          st.idx_k_min + src_hm * static_cast<size_t>(D),
-                                          fb * static_cast<size_t>(D), gpu::kDeviceToHost, ms), "cow cap q_kmin");
-                    bck(gpu::memcpy_async(mx.data() + dst_hf * static_cast<size_t>(D),
-                                          st.idx_k_max + src_hm * static_cast<size_t>(D),
-                                          fb * static_cast<size_t>(D), gpu::kDeviceToHost, ms), "cow cap q_kmax");
-                    bck(gpu::memcpy_async(smn.data() + dst_hf, st.idx_smin + src_hm,
-                                          fb * sizeof(float), gpu::kDeviceToHost, ms), "cow cap q_smin");
-                    bck(gpu::memcpy_async(smx.data() + dst_hf, st.idx_smax + src_hm,
-                                          fb * sizeof(float), gpu::kDeviceToHost, ms), "cow cap q_smax");
-                }
-                snap.index_bytes += mn.size() + mx.size() + smn.size() * sizeof(float) + smx.size() * sizeof(float);
             }
         }
 
@@ -4132,7 +4240,7 @@ bool BasinKvPool::mount_prefix_cow(uint64_t snapshot_id, int32_t dst_seq, int32_
         }
 
         // Restore compact GPU index for [0..full_blks-1] directly (zero GPU dequant/rebuild).
-        if (full_blks > 0) {
+        if (full_blks > 0 && impl_->cfg.layer_has_summary(l)) {
             const size_t fb = static_cast<size_t>(full_blks);
             const size_t snap_fb = src_blks.size();
             if (is_sphere) {

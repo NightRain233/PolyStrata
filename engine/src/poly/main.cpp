@@ -3163,6 +3163,8 @@ void usage() {
                  "                         per-sequence preallocation (default), auto = automatic sizing, or positive MiB\n"
                  "  --basinkv-paged        alias for --basinkv-pool-mib auto (enables CoW sharing & direct prefix mount)\n"
                  "  --basinkv-hot-quant Q  opt-in BasinKV GPU hot-slab format: fp16 (default) or q8_0 (~47%% less hot VRAM)\n"
+                 "  --basinkv-qsa          pick BasinKV's blocks with the model's own QSA indexer instead of the quest /\n"
+                 "                         sphere index (qwen4exp; keeps trunk indexers resident; eager decode, no graph)\n"
                  "  --kv fmt               the K and V attention caches' format, opt-in: fp16 (default,\n"
                  "                         unchanged); q8_0 (ggml Q8_0 blocks: half the KV VRAM, slightly\n"
                  "                         different answers; qwen35moe's, kolibri1's, Flint's and Inkling 2's,\n"
@@ -3527,6 +3529,7 @@ int main(int argc, char** argv) {
         }
         else if (a == "--basinkv-paged") o.basinkv_pool_mib = -1;
         else if (a == "--basinkv-hot-quant") o.basinkv_hot_quant = val();
+        else if (a == "--basinkv-qsa") o.basinkv_qsa = true;
         else if (a == "--kv") {
             const std::string fmt = val();
             if (fmt == "fp16") o.kv_format = KvFmt::kFp16;

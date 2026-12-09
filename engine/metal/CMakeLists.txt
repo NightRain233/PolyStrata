@@ -298,10 +298,15 @@ if(STRATA_METAL_POLY)
   add_executable(poly_dflash2_metal_test ${S}/poly/dflash2_poly_test.cu)
   target_include_directories(poly_dflash2_metal_test PRIVATE ${S}/poly)
   target_link_libraries(poly_dflash2_metal_test PRIVATE strata_poly_metal_kernels strata_quant)
+  add_executable(poly_basinkv_host_test ${S}/poly/basinkv_host_test.cpp ${S}/poly/basinkv.cpp)
+  target_include_directories(poly_basinkv_host_test PRIVATE ${S}/poly)
+  target_compile_definitions(poly_basinkv_host_test PRIVATE STRATA_BASINKV_HOST_ONLY=1)
   add_executable(basinkv_metal_test poly_tests/basinkv_metal_test.cpp ${S}/poly/basinkv.cpp)
   target_include_directories(basinkv_metal_test PRIVATE ${S}/poly)
   target_link_libraries(basinkv_metal_test PRIVATE strata_poly_metal_kernels)
   if(BUILD_TESTING)
+    add_test(NAME poly_basinkv_host_test COMMAND poly_basinkv_host_test)
+    set_tests_properties(poly_basinkv_host_test PROPERTIES LABELS "metal;cpu;poly" TIMEOUT 60)
     add_test(NAME poly_norm_q8_metal_test COMMAND poly_norm_q8_metal_test)
     set_tests_properties(poly_norm_q8_metal_test PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120)
     add_test(NAME poly_dflash2_metal_test COMMAND poly_dflash2_metal_test)
@@ -562,6 +567,11 @@ if(STRATA_METAL_POLY AND BUILD_TESTING)
   set_tests_properties(poly_metal_defaults PROPERTIES RESOURCE_LOCK metal_gpu TIMEOUT 180
     LABELS "metal;gpu;poly;synthetic"
     FIXTURES_REQUIRED "tiny_lfm;tiny_qwen35moe;tiny_gemma4;tiny_glm5-next;tiny_deepseek4;tiny_qwen_fp16")
+  add_test(NAME poly_qwen4_basinkv_qsa COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/poly_tests/qwen4_basinkv_qsa_test.py $<TARGET_FILE:strata-poly> ${CMAKE_CURRENT_BINARY_DIR})
+  set_tests_properties(poly_qwen4_basinkv_qsa PROPERTIES RESOURCE_LOCK metal_gpu TIMEOUT 240
+    LABELS "metal;gpu;poly;synthetic"
+    FIXTURES_REQUIRED "tiny_qwen35moe")
   add_test(NAME poly_legacy_qwen_protocol COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_CURRENT_SOURCE_DIR}/poly_tests/protocol_test.py $<TARGET_FILE:strata-poly>
     ${CMAKE_CURRENT_BINARY_DIR}/tiny-qwen35moe.gguf --no-metal-optimize --metal-memory legacy --kv fp16)

@@ -456,6 +456,45 @@ kernel void bkv_set_scalars(constant BasinArgs& a [[buffer(0)]],
     }
 }
 
+// 1-thread step-only writer for externally scored selection (--basinkv-qsa).
+// Writes ONLY d_scalars->step so packed seq_len / eff_pos / flush_dst_phys remain untouched.
+kernel void bkv_set_step(constant BasinArgs& a [[buffer(0)]],
+                         uint tid [[thread_position_in_grid]]) {
+    if (tid == 0u && a.p[0]) {
+        device BasinDevScalars* s = static_cast<device BasinDevScalars*>(a.p[0]);
+        s->step = a.i64[0];
+    }
+}
+
+// QSA index-block scores -> BasinKV block scores, broadcast over KV heads.
+// Computes NaN-safe max over qsa_scores[b*ratio .. min((b+1)*ratio, n_qsa_blocks)),
+// pads tail blocks (b*ratio >= n_qsa_blocks or all-NaN) with -INFINITY, and broadcasts across n_kv.
+kernel void bkv_qsa_reduce_blocks(constant BasinArgs& a [[buffer(0)]],
+                                  uint gid [[thread_position_in_grid]]) {
+    const int n_qsa_blocks = a.n[0];
+    const int n_out_blocks = a.n[1];
+    const int out_stride   = a.n[2];
+    const int ratio        = a.n[3];
+    const int n_kv         = a.n[4];
+    const int b = int(gid);
+    if (b >= n_out_blocks) return;
+
+    device const float* qsa = static_cast<device const float*>(a.p[0]);
+    device float*       out = static_cast<device float*>(a.p[1]);
+
+    const long lo = long(b) * long(ratio);
+    long hi = lo + long(ratio);
+    if (hi > long(n_qsa_blocks)) hi = long(n_qsa_blocks);
+    float m = -INFINITY;
+    for (long i = lo; i < hi; ++i) {
+        const float v = qsa[i];
+        if (!isnan(v) && v > m) m = v;
+    }
+    for (int h = 0; h < n_kv; ++h) {
+        out[long(h) * long(out_stride) + long(b)] = m;
+    }
+}
+
 // 1-thread stream-ordered paged cold-block allocator / CoW fault handler on block boundaries.
 // Early-exits in 1 cycle on non-boundary steps; preserves shared blocks & sets *pool_oom on exhaustion.
 kernel void bkv_alloc_phys_blk_if_boundary(constant BasinArgs& a [[buffer(0)]],
@@ -1874,10 +1913,11 @@ kernel void bkv_flush_rotate_seal_wht_t(
 
     // 3) Seal completed block into GPU index (BEFORE zeroing new_slot!)
     if (is_sphere) {
-        if (warp_id == 0u && prev_slot >= 0 && prev_blk >= 0 && prev_blk < M) {
+        device uchar* sp_packed = static_cast<device uchar*>(a.p[9]);
+        // Externally scored layer (--basinkv-qsa trunk): no sphere index to seal.
+        if (sp_packed != nullptr && warp_id == 0u && prev_slot >= 0 && prev_blk >= 0 && prev_blk < M) {
             const long src_base = long(prev_slot) * slot_stride + head_off;
             const long bidx = long(h) * long(M) + long(prev_blk);
-            device uchar* sp_packed = static_cast<device uchar*>(a.p[9]);
             device float* sp_scale  = static_cast<device float*>(a.p[10]);
             device half*  sp_radii  = static_cast<device half*>(a.p[11]);
             seal_sphere_block_warp<half, D_CONST>(
@@ -2064,28 +2104,30 @@ kernel void bkv_prefill_seal_quest_i8(
         }
     }
 
-    threadgroup float* s_min = smem_mm;
-    threadgroup float* s_max = smem_mm + D;
-    for (int d = int(tid); d < D; d += 256) {
-        float mn = float(half(k_in[in_blk_base + d]));
-        float mx = mn;
-        for (int t = 1; t < B; ++t) {
-            float f = float(half(k_in[in_blk_base + long(t) * in_tok_stride + d]));
-            mn = fmin(mn, f);
-            mx = fmax(mx, f);
+    device char* idx_k_min = static_cast<device char*>(a.p[6]);
+    if (idx_k_min != nullptr) {
+        threadgroup float* s_min = smem_mm;
+        threadgroup float* s_max = smem_mm + D;
+        for (int d = int(tid); d < D; d += 256) {
+            float mn = float(half(k_in[in_blk_base + d]));
+            float mx = mn;
+            for (int t = 1; t < B; ++t) {
+                float f = float(half(k_in[in_blk_base + long(t) * in_tok_stride + d]));
+                mn = fmin(mn, f);
+                mx = fmax(mx, f);
+            }
+            s_min[d] = mn;
+            s_max[d] = mx;
         }
-        s_min[d] = mn;
-        s_max[d] = mx;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const long idx_blk = long(h) * long(M) + long(blk);
-    device char*  idx_k_min = static_cast<device char*>(a.p[6]);
-    device char*  idx_k_max = static_cast<device char*>(a.p[7]);
-    device float* idx_smin  = static_cast<device float*>(a.p[8]);
-    device float* idx_smax  = static_cast<device float*>(a.p[9]);
-    seal_quest_int8_head_tg(s_min, s_max, idx_k_min + idx_blk * long(D), idx_k_max + idx_blk * long(D),
-                            idx_smin + idx_blk, idx_smax + idx_blk, D, warp_id, lane);
+        const long idx_blk = long(h) * long(M) + long(blk);
+        device char*  idx_k_max = static_cast<device char*>(a.p[7]);
+        device float* idx_smin  = static_cast<device float*>(a.p[8]);
+        device float* idx_smax  = static_cast<device float*>(a.p[9]);
+        seal_quest_int8_head_tg(s_min, s_max, idx_k_min + idx_blk * long(D), idx_k_max + idx_blk * long(D),
+                                idx_smin + idx_blk, idx_smax + idx_blk, D, warp_id, lane);
+    }
 }
 
 template <int D_CONST>
@@ -2152,8 +2194,9 @@ kernel void bkv_prefill_seal_wht_t(
 
     const long idx_blk = long(h) * long(M) + long(blk);
     if (is_sphere) {
-        if (warp_id == 0u) {
-            device uchar* sp_packed = static_cast<device uchar*>(a.p[6]);
+        device uchar* sp_packed = static_cast<device uchar*>(a.p[6]);
+        // Externally scored layer (--basinkv-qsa trunk): no sphere index to seal.
+        if (sp_packed != nullptr && warp_id == 0u) {
             device float* sp_scale  = static_cast<device float*>(a.p[7]);
             device half*  sp_radii  = static_cast<device half*>(a.p[8]);
             seal_sphere_block_warp<float, D_CONST>(
@@ -2161,26 +2204,28 @@ kernel void bkv_prefill_seal_wht_t(
                 sp_packed + idx_blk * long(D_CONST / 2), sp_scale + idx_blk, sp_radii + idx_blk * 2L, lane);
         }
     } else {
-        threadgroup float* s_min = smem_mm;
-        threadgroup float* s_max = smem_mm + D_CONST;
-        for (int d = int(tid); d < D_CONST; d += 256) {
-            float mn = float(half(k_in[in_blk_base + d]));
-            float mx = mn;
-            for (int t = 1; t < B; ++t) {
-                float f = float(half(k_in[in_blk_base + long(t) * in_tok_stride + d]));
-                mn = fmin(mn, f);
-                mx = fmax(mx, f);
+        device char* idx_k_min = static_cast<device char*>(a.p[6]);
+        if (idx_k_min != nullptr) {
+            threadgroup float* s_min = smem_mm;
+            threadgroup float* s_max = smem_mm + D_CONST;
+            for (int d = int(tid); d < D_CONST; d += 256) {
+                float mn = float(half(k_in[in_blk_base + d]));
+                float mx = mn;
+                for (int t = 1; t < B; ++t) {
+                    float f = float(half(k_in[in_blk_base + long(t) * in_tok_stride + d]));
+                    mn = fmin(mn, f);
+                    mx = fmax(mx, f);
+                }
+                s_min[d] = mn;
+                s_max[d] = mx;
             }
-            s_min[d] = mn;
-            s_max[d] = mx;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            device char*  idx_k_max = static_cast<device char*>(a.p[7]);
+            device float* idx_smin  = static_cast<device float*>(a.p[8]);
+            device float* idx_smax  = static_cast<device float*>(a.p[9]);
+            seal_quest_int8_head_tg(s_min, s_max, idx_k_min + idx_blk * long(D_CONST), idx_k_max + idx_blk * long(D_CONST),
+                                    idx_smin + idx_blk, idx_smax + idx_blk, D_CONST, warp_id, lane);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        device char*  idx_k_min = static_cast<device char*>(a.p[6]);
-        device char*  idx_k_max = static_cast<device char*>(a.p[7]);
-        device float* idx_smin  = static_cast<device float*>(a.p[8]);
-        device float* idx_smax  = static_cast<device float*>(a.p[9]);
-        seal_quest_int8_head_tg(s_min, s_max, idx_k_min + idx_blk * long(D_CONST), idx_k_max + idx_blk * long(D_CONST),
-                                idx_smin + idx_blk, idx_smax + idx_blk, D_CONST, warp_id, lane);
     }
 }
 
@@ -2231,28 +2276,30 @@ kernel void bkv_seal_hot_slot_quest_i8(
         }
     }
 
-    threadgroup float* s_min = smem_mm;
-    threadgroup float* s_max = smem_mm + D;
-    for (int d = int(tid); d < D; d += 256) {
-        float mn = float(hot_k[src_base + d]);
-        float mx = mn;
-        for (int t = 1; t < B; ++t) {
-            float f = float(hot_k[src_base + long(t) * tok_stride + d]);
-            mn = fmin(mn, f);
-            mx = fmax(mx, f);
+    device char* idx_k_min = static_cast<device char*>(a.p[6]);
+    if (idx_k_min != nullptr) {
+        threadgroup float* s_min = smem_mm;
+        threadgroup float* s_max = smem_mm + D;
+        for (int d = int(tid); d < D; d += 256) {
+            float mn = float(hot_k[src_base + d]);
+            float mx = mn;
+            for (int t = 1; t < B; ++t) {
+                float f = float(hot_k[src_base + long(t) * tok_stride + d]);
+                mn = fmin(mn, f);
+                mx = fmax(mx, f);
+            }
+            s_min[d] = mn;
+            s_max[d] = mx;
         }
-        s_min[d] = mn;
-        s_max[d] = mx;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const long idx_blk = long(h) * long(M) + long(blk);
-    device char*  idx_k_min = static_cast<device char*>(a.p[6]);
-    device char*  idx_k_max = static_cast<device char*>(a.p[7]);
-    device float* idx_smin  = static_cast<device float*>(a.p[8]);
-    device float* idx_smax  = static_cast<device float*>(a.p[9]);
-    seal_quest_int8_head_tg(s_min, s_max, idx_k_min + idx_blk * long(D), idx_k_max + idx_blk * long(D),
-                            idx_smin + idx_blk, idx_smax + idx_blk, D, warp_id, lane);
+        const long idx_blk = long(h) * long(M) + long(blk);
+        device char*  idx_k_max = static_cast<device char*>(a.p[7]);
+        device float* idx_smin  = static_cast<device float*>(a.p[8]);
+        device float* idx_smax  = static_cast<device float*>(a.p[9]);
+        seal_quest_int8_head_tg(s_min, s_max, idx_k_min + idx_blk * long(D), idx_k_max + idx_blk * long(D),
+                                idx_smin + idx_blk, idx_smax + idx_blk, D, warp_id, lane);
+    }
 }
 
 template <int D_CONST>
@@ -2309,8 +2356,9 @@ kernel void bkv_seal_hot_slot_wht_t(
 
     const long idx_blk = long(h) * long(M) + long(blk);
     if (is_sphere) {
-        if (warp_id == 0u) {
-            device uchar* sp_packed = static_cast<device uchar*>(a.p[6]);
+        device uchar* sp_packed = static_cast<device uchar*>(a.p[6]);
+        // Externally scored layer (--basinkv-qsa trunk): no sphere index to seal.
+        if (sp_packed != nullptr && warp_id == 0u) {
             device float* sp_scale  = static_cast<device float*>(a.p[7]);
             device half*  sp_radii  = static_cast<device half*>(a.p[8]);
             seal_sphere_block_warp<half, D_CONST>(
@@ -2318,26 +2366,28 @@ kernel void bkv_seal_hot_slot_wht_t(
                 sp_packed + idx_blk * long(D_CONST / 2), sp_scale + idx_blk, sp_radii + idx_blk * 2L, lane);
         }
     } else {
-        threadgroup float* s_min = smem_mm;
-        threadgroup float* s_max = smem_mm + D_CONST;
-        for (int d = int(tid); d < D_CONST; d += 256) {
-            float mn = float(hot_k[src_base + d]);
-            float mx = mn;
-            for (int t = 1; t < B; ++t) {
-                float f = float(hot_k[src_base + long(t) * tok_stride + d]);
-                mn = fmin(mn, f);
-                mx = fmax(mx, f);
+        device char* idx_k_min = static_cast<device char*>(a.p[6]);
+        if (idx_k_min != nullptr) {
+            threadgroup float* s_min = smem_mm;
+            threadgroup float* s_max = smem_mm + D_CONST;
+            for (int d = int(tid); d < D_CONST; d += 256) {
+                float mn = float(hot_k[src_base + d]);
+                float mx = mn;
+                for (int t = 1; t < B; ++t) {
+                    float f = float(hot_k[src_base + long(t) * tok_stride + d]);
+                    mn = fmin(mn, f);
+                    mx = fmax(mx, f);
+                }
+                s_min[d] = mn;
+                s_max[d] = mx;
             }
-            s_min[d] = mn;
-            s_max[d] = mx;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            device char*  idx_k_max = static_cast<device char*>(a.p[7]);
+            device float* idx_smin  = static_cast<device float*>(a.p[8]);
+            device float* idx_smax  = static_cast<device float*>(a.p[9]);
+            seal_quest_int8_head_tg(s_min, s_max, idx_k_min + idx_blk * long(D_CONST), idx_k_max + idx_blk * long(D_CONST),
+                                    idx_smin + idx_blk, idx_smax + idx_blk, D_CONST, warp_id, lane);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        device char*  idx_k_min = static_cast<device char*>(a.p[6]);
-        device char*  idx_k_max = static_cast<device char*>(a.p[7]);
-        device float* idx_smin  = static_cast<device float*>(a.p[8]);
-        device float* idx_smax  = static_cast<device float*>(a.p[9]);
-        seal_quest_int8_head_tg(s_min, s_max, idx_k_min + idx_blk * long(D_CONST), idx_k_max + idx_blk * long(D_CONST),
-                                idx_smin + idx_blk, idx_smax + idx_blk, D_CONST, warp_id, lane);
     }
 }
 
@@ -3463,11 +3513,12 @@ kernel void bkv_flush_rotate_seal_wht_q8_t(
 
     // 3) Seal completed block into GPU index (BEFORE zeroing new_slot!)
     if (is_sphere) {
-        if (warp_id == 0u && prev_slot >= 0 && prev_blk >= 0 && prev_blk < M) {
+        device uchar* sp_packed = static_cast<device uchar*>(a.p[9]);
+        // Externally scored layer (--basinkv-qsa trunk): no sphere index to seal.
+        if (sp_packed != nullptr && warp_id == 0u && prev_slot >= 0 && prev_blk >= 0 && prev_blk < M) {
             const long src_base    = long(prev_slot) * slot_stride + head_off;
             const long sc_src_base = long(prev_slot) * sc_slot_stride + sc_head_off;
             const long bidx = long(h) * long(M) + long(prev_blk);
-            device uchar* sp_packed = static_cast<device uchar*>(a.p[9]);
             device float* sp_scale  = static_cast<device float*>(a.p[10]);
             device half*  sp_radii  = static_cast<device half*>(a.p[11]);
             seal_sphere_block_from_q8_warp<D_CONST>(
@@ -3582,30 +3633,32 @@ kernel void bkv_seal_hot_slot_quest_i8_q8(
         }
     }
 
-    threadgroup float* s_min = smem_mm;
-    threadgroup float* s_max = smem_mm + D;
-    for (int d = int(tid); d < D; d += 256) {
-        const long g = long(d >> 5);
-        float mn = float(hot_k_q8[src_base + d]) * float(hot_k_scale[sc_src_base + g]);
-        float mx = mn;
-        for (int t = 1; t < B; ++t) {
-            float f = float(hot_k_q8[src_base + long(t) * tok_stride + d]) *
-                      float(hot_k_scale[sc_src_base + long(t) * sc_tok_stride + g]);
-            mn = fmin(mn, f);
-            mx = fmax(mx, f);
+    device char* idx_k_min = static_cast<device char*>(a.p[6]);
+    if (idx_k_min != nullptr) {
+        threadgroup float* s_min = smem_mm;
+        threadgroup float* s_max = smem_mm + D;
+        for (int d = int(tid); d < D; d += 256) {
+            const long g = long(d >> 5);
+            float mn = float(hot_k_q8[src_base + d]) * float(hot_k_scale[sc_src_base + g]);
+            float mx = mn;
+            for (int t = 1; t < B; ++t) {
+                float f = float(hot_k_q8[src_base + long(t) * tok_stride + d]) *
+                          float(hot_k_scale[sc_src_base + long(t) * sc_tok_stride + g]);
+                mn = fmin(mn, f);
+                mx = fmax(mx, f);
+            }
+            s_min[d] = mn;
+            s_max[d] = mx;
         }
-        s_min[d] = mn;
-        s_max[d] = mx;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const long idx_blk = long(h) * long(M) + long(blk);
-    device char*  idx_k_min = static_cast<device char*>(a.p[6]);
-    device char*  idx_k_max = static_cast<device char*>(a.p[7]);
-    device float* idx_smin  = static_cast<device float*>(a.p[8]);
-    device float* idx_smax  = static_cast<device float*>(a.p[9]);
-    seal_quest_int8_head_tg(s_min, s_max, idx_k_min + idx_blk * long(D), idx_k_max + idx_blk * long(D),
-                            idx_smin + idx_blk, idx_smax + idx_blk, D, warp_id, lane);
+        const long idx_blk = long(h) * long(M) + long(blk);
+        device char*  idx_k_max = static_cast<device char*>(a.p[7]);
+        device float* idx_smin  = static_cast<device float*>(a.p[8]);
+        device float* idx_smax  = static_cast<device float*>(a.p[9]);
+        seal_quest_int8_head_tg(s_min, s_max, idx_k_min + idx_blk * long(D), idx_k_max + idx_blk * long(D),
+                                idx_smin + idx_blk, idx_smax + idx_blk, D, warp_id, lane);
+    }
 }
 
 template <int D_CONST>
@@ -3670,8 +3723,9 @@ kernel void bkv_seal_hot_slot_wht_q8_t(
 
     const long idx_blk = long(h) * long(M) + long(blk);
     if (is_sphere) {
-        if (warp_id == 0u) {
-            device uchar* sp_packed = static_cast<device uchar*>(a.p[6]);
+        device uchar* sp_packed = static_cast<device uchar*>(a.p[6]);
+        // Externally scored layer (--basinkv-qsa trunk): no sphere index to seal.
+        if (sp_packed != nullptr && warp_id == 0u) {
             device float* sp_scale  = static_cast<device float*>(a.p[7]);
             device half*  sp_radii  = static_cast<device half*>(a.p[8]);
             seal_sphere_block_from_q8_warp<D_CONST>(
@@ -3680,28 +3734,30 @@ kernel void bkv_seal_hot_slot_wht_q8_t(
                 sp_packed + idx_blk * long(D_CONST / 2), sp_scale + idx_blk, sp_radii + idx_blk * 2L, lane);
         }
     } else {
-        threadgroup float* s_min = smem_mm;
-        threadgroup float* s_max = smem_mm + D_CONST;
-        for (int d = int(tid); d < D_CONST; d += 256) {
-            const long g = long(d >> 5);
-            float mn = float(hot_k_q8[src_base + d]) * float(hot_k_scale[sc_src_base + g]);
-            float mx = mn;
-            for (int t = 1; t < B; ++t) {
-                float f = float(hot_k_q8[src_base + long(t) * tok_stride + d]) *
-                          float(hot_k_scale[sc_src_base + long(t) * sc_tok_stride + g]);
-                mn = fmin(mn, f);
-                mx = fmax(mx, f);
+        device char* idx_k_min = static_cast<device char*>(a.p[6]);
+        if (idx_k_min != nullptr) {
+            threadgroup float* s_min = smem_mm;
+            threadgroup float* s_max = smem_mm + D_CONST;
+            for (int d = int(tid); d < D_CONST; d += 256) {
+                const long g = long(d >> 5);
+                float mn = float(hot_k_q8[src_base + d]) * float(hot_k_scale[sc_src_base + g]);
+                float mx = mn;
+                for (int t = 1; t < B; ++t) {
+                    float f = float(hot_k_q8[src_base + long(t) * tok_stride + d]) *
+                              float(hot_k_scale[sc_src_base + long(t) * sc_tok_stride + g]);
+                    mn = fmin(mn, f);
+                    mx = fmax(mx, f);
+                }
+                s_min[d] = mn;
+                s_max[d] = mx;
             }
-            s_min[d] = mn;
-            s_max[d] = mx;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            device char*  idx_k_max = static_cast<device char*>(a.p[7]);
+            device float* idx_smin  = static_cast<device float*>(a.p[8]);
+            device float* idx_smax  = static_cast<device float*>(a.p[9]);
+            seal_quest_int8_head_tg(s_min, s_max, idx_k_min + idx_blk * long(D_CONST), idx_k_max + idx_blk * long(D_CONST),
+                                    idx_smin + idx_blk, idx_smax + idx_blk, D_CONST, warp_id, lane);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        device char*  idx_k_min = static_cast<device char*>(a.p[6]);
-        device char*  idx_k_max = static_cast<device char*>(a.p[7]);
-        device float* idx_smin  = static_cast<device float*>(a.p[8]);
-        device float* idx_smax  = static_cast<device float*>(a.p[9]);
-        seal_quest_int8_head_tg(s_min, s_max, idx_k_min + idx_blk * long(D_CONST), idx_k_max + idx_blk * long(D_CONST),
-                                idx_smin + idx_blk, idx_smax + idx_blk, D_CONST, warp_id, lane);
     }
 }
 

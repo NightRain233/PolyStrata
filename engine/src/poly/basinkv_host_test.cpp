@@ -133,6 +133,25 @@ void test_validate_and_alpha() {
     bad.sphere_beta = -0.1f;
     expect_throws([&] { basinkv_validate_config(bad); }, "sphere_beta < 0 throws");
 
+    bad = cfg;
+    bad.summary_first_layer = -1;
+    expect_throws([&] { basinkv_validate_config(bad); }, "summary_first_layer < 0 throws");
+
+    BasinKvConfig skip_ok = cfg;
+    skip_ok.summary_first_layer = 0;
+    basinkv_validate_config(skip_ok);
+    expect_true(skip_ok.layer_has_summary(0) && skip_ok.layer_has_summary(10), "summary_first_layer=0 keeps all");
+    skip_ok.summary_first_layer = 10;
+    basinkv_validate_config(skip_ok);
+    expect_true(!skip_ok.layer_has_summary(0) && !skip_ok.layer_has_summary(9) && skip_ok.layer_has_summary(10),
+                "summary_first_layer=10 skips [0..9] and keeps layer 10");
+    skip_ok.summary_first_layer = cfg.n_layers;
+    basinkv_validate_config(skip_ok);
+    expect_true(!skip_ok.layer_has_summary(cfg.n_layers - 1), "summary_first_layer==n_layers skips all layers");
+    skip_ok.summary_first_layer = cfg.n_layers + 4;
+    basinkv_validate_config(skip_ok);
+    expect_true(!skip_ok.layer_has_summary(cfg.n_layers - 1), "summary_first_layer>n_layers accepted and skips all");
+
     expect_true(basinkv_wht_dim_supported(64) && basinkv_wht_dim_supported(128) &&
                     basinkv_wht_dim_supported(192) && basinkv_wht_dim_supported(256) &&
                     basinkv_wht_dim_supported(320) && basinkv_wht_dim_supported(512),
@@ -612,6 +631,60 @@ void test_q8_hot_slab_host_helpers() {
     }
 }
 
+void test_external_scores_and_summary_skip_footprint() {
+    for (int32_t n_seqs : {1, 2}) {
+        for (BasinIndexMode idx_mode : {BasinIndexMode::kQuestInt8, BasinIndexMode::kSphereInt4}) {
+            BasinKvConfig base;
+            base.n_seqs = n_seqs;
+            base.n_layers = 11;
+            base.n_head_q = 16;
+            base.n_head_kv = 2;
+            base.head_dim = 256;
+            base.rope_dim = 64;
+            base.block_size = 16;
+            base.max_seq_len = 262144;
+            base.index_mode = idx_mode;
+            base.host_quant = (idx_mode == BasinIndexMode::kSphereInt4) ? BasinHostQuant::kWhtInt4 : BasinHostQuant::kInt8;
+
+            const size_t S = static_cast<size_t>(base.n_seqs);
+            const size_t L = static_cast<size_t>(base.n_layers);
+            const size_t Hk = static_cast<size_t>(base.n_head_kv);
+            const size_t D = static_cast<size_t>(base.head_dim);
+            const size_t M = static_cast<size_t>(base.max_blocks());
+
+            const size_t per_layer_summary = (idx_mode == BasinIndexMode::kSphereInt4)
+                ? (Hk * M * (D / 2u + sizeof(float) + 2u * sizeof(uint16_t)))
+                : (Hk * M * (2u * D + 2u * sizeof(float)) + 2u * Hk * D * sizeof(float));
+            const size_t shared_idx_bytes = (idx_mode == BasinIndexMode::kSphereInt4) ? (D * sizeof(float)) : 0u;
+            const size_t ext_scores_delta = S * L * Hk * M * sizeof(float);
+
+            const BasinKvFootprint fp_base = basinkv_estimate_footprint(base);
+            expect_true(fp_base.gpu_index_bytes == S * L * per_layer_summary + shared_idx_bytes,
+                        "summary_first_layer=0 charges S*L summaries + shared idx bytes");
+
+            for (bool ext : {false, true}) {
+                for (int32_t sfl : {0, 1, 10, 11, 15}) {
+                    BasinKvConfig cfg = base;
+                    cfg.external_scores = ext;
+                    cfg.summary_first_layer = sfl;
+                    basinkv_validate_config(cfg);
+                    const BasinKvFootprint fp = basinkv_estimate_footprint(cfg);
+                    const size_t Ls = static_cast<size_t>(base.n_layers - std::min(base.n_layers, sfl));
+
+                    expect_true(fp.gpu_hot_kv_bytes == fp_base.gpu_hot_kv_bytes,
+                                "summary_first_layer & external_scores leave gpu_hot_kv_bytes unchanged");
+                    expect_true(fp.host_pinned_bytes == fp_base.host_pinned_bytes,
+                                "summary_first_layer & external_scores leave host_pinned_bytes unchanged");
+                    expect_true(fp.gpu_index_bytes == S * Ls * per_layer_summary + shared_idx_bytes,
+                                "gpu_index_bytes scales strictly by S * Ls (+ shared d_wht_signs in Sphere mode)");
+                    expect_true(fp.gpu_meta_bytes == fp_base.gpu_meta_bytes + (ext ? ext_scores_delta : 0u),
+                                "external_scores adds exact S * L * Hk * M * sizeof(float) to gpu_meta_bytes");
+                }
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -619,6 +692,7 @@ int main() {
     test_parsers();
     test_validate_and_alpha();
     test_footprint();
+    test_external_scores_and_summary_skip_footprint();
     test_paged_pool_sizing_and_footprint();
     test_wht_signs();
     test_packed_row_bytes();

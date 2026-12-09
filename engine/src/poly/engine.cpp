@@ -2729,10 +2729,15 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
             throw std::runtime_error("--basinkv-beta must be >= 0");
         if (o.basinkv_pool_mib < -1)
             throw std::runtime_error("--basinkv-pool-mib must be 0, auto, or a positive MiB integer");
+        if (o.basinkv_qsa && !qwen4)
+            throw std::runtime_error("--basinkv-qsa is supported only for Qwen4 (qwen4exp) models; this is a '" +
+                                     name + "' model");
     } else if (o.basinkv_pool_mib != 0) {
         throw std::runtime_error("--basinkv-pool-mib / --basinkv-paged requires --basinkv");
     } else if (o.basinkv_hot_quant != "fp16") {
         throw std::runtime_error("--basinkv-hot-quant requires --basinkv");
+    } else if (o.basinkv_qsa) {
+        throw std::runtime_error("--basinkv-qsa requires --basinkv");
     }
     // Inkling 2: the inkling2_loop files llama.cpp runs, or Unsloth's own layout of the same weights ("inkling2")
     const bool inkling = name == "inkling2_loop" || name == "inkling2";
