@@ -3,6 +3,7 @@
 #include "engine.hpp"
 #include "gguf_types.hpp"
 #include "inkling2.hpp"
+#include "mmq.hpp"
 #include "qwen35.hpp"
 #include "qwen4.hpp"
 #include "runtime.hpp"
@@ -34,6 +35,7 @@ public:
     std::optional<uint64_t> small_host;
     uint64_t total_ram = uint64_t(64) << 30;
     std::optional<size_t> mock_metal_used;
+    size_t mock_host_extra = 0;
     bool fail_rebind = false;
     bool mock_cache = false;
     bool bell_defer_ok = true;
@@ -61,6 +63,29 @@ public:
     size_t headroom() { return metal_host_headroom(); }
     size_t host_reserve() const { return metal_host_reserve(); }
     size_t small_cap() const { return metal_small_ram_cap(); }
+    size_t host_footprint() const { return metal_host_footprint_bytes(); }
+    size_t planned_pool() const { return metal_planned_pool_bytes(); }
+    int64_t auto_ram_mib(size_t budget_bytes) const { return metal_auto_ram_experts_mib(budget_bytes); }
+    int test_default_stage_mib(bool lend) const { return default_stage_mib(lend); }
+    int test_moe_stage_min_rows() const { return moe_stage_min_rows(); }
+    bool test_batched(int n) const { return batched(layers_[0], n); }
+    void set_pool_bytes(size_t b) { pool_bytes_ = b; }
+    void set_cold_lut_bytes(size_t b) { cold_lut_bytes_ = b; }
+    void set_ram_experts_mib(int64_t m) { opt_.ram_experts_mib = m; }
+    void set_pool_uncached(bool v) { opt_.pool_uncached = v; pool_uncached_ = v; }
+    void set_stage_mib(int m) { opt_.stage_mib = m; }
+    void set_batched_fixture(bool enable_mmq, bool in_step, bool windowed, bool block_pass, bool all_cached = false) {
+        if (enable_mmq && !mmq_) mmq_ = std::make_unique<strata::poly::Mmq>();
+        if (!enable_mmq) mmq_.reset();
+        n_moe_ = 1;
+        n_expert_ = 4;
+        cached_ = all_cached ? 4 : 1;
+        layers_[0].moe = true;
+        layers_[0].mmq = enable_mmq;
+        in_step_ = in_step;
+        windowed_ = windowed;
+        block_pass_ = block_pass;
+    }
     bool test_predict_partial_cache() const { return metal_predict_partial_cache(); }
     bool test_ram_experts_conflict() const { return metal_ram_experts_conflict(); }
     void configure_auto_window_fixture(int n_exp, size_t mat_bytes, int expert_cap = -1) {
@@ -123,7 +148,8 @@ public:
     bool test_picks_like_alone() const { return picks_like_alone(); }
     bool metal_bell_defer_ok() const override { return bell_defer_ok; }
     bool card_cache_bias() const override { return supports_card_cache_bias; }
-    void small_cache_fill_fixture(int n_exp, size_t mat_bytes) {
+    void small_cache_fill_fixture(int n_exp, size_t mat_bytes, size_t fake_scratch_floats = 0,
+                                  size_t fake_state_floats = 4, bool alloc_h_state = false, int swaps = 0) {
         const auto path = std::filesystem::temp_directory_path() /
                           ("poly-metal-small-cache-" + std::to_string(getpid()) + ".gguf");
         const uint64_t header[] = {(uint64_t(3) << 32) | 0x46554747, 0, 0, 0};
@@ -132,12 +158,17 @@ public:
         catch (...) { std::filesystem::remove(path); throw; }
         std::filesystem::remove(path);
         opt_.gpu_experts = true;
-        opt_.expert_swaps = 0;
+        opt_.expert_swaps = swaps;
         n_moe_ = 1;
         n_expert_ = n_exp;
         cached_ = 0;
         exp_at_ = 0;
-        scratch_at_ = 0;
+        scratch_at_ = fake_scratch_floats;
+        state_n_ = fake_state_floats;
+        if (alloc_h_state && !h_state_) {
+            h_state_bytes_ = 16;
+            h_state_ = static_cast<uint8_t*>(hmalloc(h_state_bytes_, "test h_state"));
+        }
         recorded_ = false;
         metal_cache_limit_ = SIZE_MAX;
         metal_cache_bytes_ = 0;
@@ -223,6 +254,7 @@ protected:
     size_t metal_current_allocated_bytes() const override {
         return mock_metal_used ? *mock_metal_used : Engine::metal_current_allocated_bytes();
     }
+    size_t host_extra_bytes() const override { return mock_host_extra; }
     void metal_resize_cache(size_t limit) override {
         if (!mock_cache) { Engine::metal_resize_cache(limit); return; }
         ++resizes; resized_to = limit; metal_cache_bytes_ = limit;
@@ -2255,14 +2287,33 @@ int main() {
             require(p16.mind() && p16.resizes == 2 && p16.resized_to == cap16 - used_dense,
                     "16 GiB metal_mind_memory did not shrink cache to 48% cap");
 
-            // Growing from 1 GiB cache on quiet 16 GiB Mac respects 2-sample hysteresis and stops at 48% cap
-            const size_t small_cache = size_t(1) * kGiB;
-            p16.set_cache_bytes(small_cache);
-            p16.mock_metal_used = used_dense + small_cache;
+            // Small fluctuation (< 1 GiB gap, e.g. 850 MiB) on 16 GiB Mac still requires 2 consecutive samples
+            // (and resets on dip) so normal headroom jitter never causes cache thrashing.
+            const size_t small_gap_cache = (cap16 - used_dense) - size_t(850) * kMiB;
+            p16.set_cache_bytes(small_gap_cache);
+            p16.mock_metal_used = used_dense + small_gap_cache;
             p16.host = 8 * kGiB;
-            require(!p16.mind() && p16.resizes == 2, "16 GiB cache grew on first high-headroom sample");
+            require(!p16.mind() && p16.resizes == 2,
+                    "16 GiB cache grew on first sample for small (< 1 GiB) gap");
+            p16.host = 1536 * kMiB + 64 * kMiB; // dip below growth margin resets debounce
+            require(!p16.mind() && p16.resizes == 2, "16 GiB low headroom should not resize");
+            p16.host = 8 * kGiB;
+            require(!p16.mind() && p16.resizes == 2, "16 GiB dip did not reset 2-sample growth debounce");
             require(p16.mind() && p16.resizes == 3 && p16.resized_to == cap16 - used_dense,
-                    "16 GiB cache did not grow cleanly to 48% cap on second sample");
+                    "16 GiB cache did not grow cleanly to 48% cap on second consecutive sample");
+
+            // Severe under-fill (>= 1 GiB gap, e.g. 2.7 GiB held vs 5.26 GiB cap) recovers IMMEDIATELY on the
+            // 1st healthy sample so Request #1 does not stay stuck at 2,550 experts.
+            const size_t underfilled_cache = size_t(2700) * kMiB;
+            p16.set_cache_bytes(underfilled_cache);
+            p16.mock_metal_used = used_dense + underfilled_cache;
+            p16.host = 8 * kGiB;
+            require(p16.mind() && p16.resizes == 4 && p16.resized_to == cap16 - used_dense,
+                    "16 GiB severe under-fill (>= 1 GiB gap) did not recover on 1st healthy sample");
+            // Post-refill cushion (256 MiB below cap) stays quiet without thrashing.
+            p16.set_cache_bytes((cap16 - used_dense) - size_t(256) * kMiB);
+            p16.mock_metal_used = used_dense + ((cap16 - used_dense) - size_t(256) * kMiB);
+            require(!p16.mind() && p16.resizes == 4, "post-refill cushion triggered spurious resize");
 
             // 24 GiB Apple Silicon Mac: host reserve = 24 / 8 = 3 GiB, cap = 48% of 24 GiB (~11.52 GiB)
             const size_t cap24 = size_t((24 * kGiB / 100) * 48 + ((24 * kGiB % 100) * 48) / 100);
@@ -2406,6 +2457,119 @@ int main() {
             f32.small_cache_fill_fixture(/*n_exp=*/8, /*mat_bytes=*/size_t(16) << 20);
             require(f32.cached_experts() == 0,
                     "> 24 GiB fill_expert_cache() did not preserve 512 MiB initial cushion");
+
+            // Fix 1: fill_expert_cache() must NOT double-count already-allocated scratch_ / state_ and must
+            // reserve kSwapPins (2) swap buffers instead of 64 * slot_max_. With 300 MiB headroom, 400 MiB
+            // already-allocated scratch_, 60 MiB already-allocated state_ (h_state_ already allocated), and
+            // default swaps (-1 -> 64), the old double-count subtracted > 1,000 MiB and cached 0 experts;
+            // fixed code reserves only 2 * 48 MiB + 128 MiB = 224 MiB -> fits 1 expert (48 MiB).
+            MemoryEngine f_nodbl;
+            f_nodbl.total_ram = total16;
+            f_nodbl.mock_metal_used = 2 * kGiB;
+            f_nodbl.host = 1000 * kMiB;
+            f_nodbl.small_host = (1536 + 300) * kMiB; // headroom = 300 MiB
+            f_nodbl.small_cache_fill_fixture(/*n_exp=*/8, /*mat_bytes=*/size_t(16) << 20,
+                                             /*fake_scratch_floats=*/size_t(100) << 20, // 400 MiB already allocated
+                                             /*fake_state_floats=*/size_t(15) << 20,    // 60 MiB already allocated
+                                             /*alloc_h_state=*/true, /*swaps=*/-1);
+            require(f_nodbl.cached_experts() == 1,
+                    "fill_expert_cache() double-counted scratch_/state_ or over-reserved 64 swap pins");
+
+            // Fix 1b: default stage_mib caps at 128 MiB on <= 24 GiB balanced Metal, honors explicit --stage-mib,
+            // and leaves > 24 GiB and legacy Metal unchanged (2048 MiB).
+            {
+                MemoryEngine s16_d(true), s24_d(true), s32_d(true), s16_leg(false);
+                s16_d.total_ram = 16 * kGiB;
+                s24_d.total_ram = 24 * kGiB;
+                s32_d.total_ram = 32 * kGiB;
+                s16_leg.total_ram = 16 * kGiB;
+                require(s16_d.test_default_stage_mib(false) == 128,
+                        "16 GiB balanced Metal default stage_mib should be 128");
+                require(s24_d.test_default_stage_mib(false) == 128,
+                        "24 GiB balanced Metal default stage_mib should be 128");
+                require(s32_d.test_default_stage_mib(false) == 2048,
+                        "> 24 GiB balanced Metal default stage_mib must stay 2048");
+                require(s16_leg.test_default_stage_mib(false) == 2048,
+                        "legacy Metal default stage_mib must stay 2048");
+                s16_d.set_stage_mib(64);
+                require(s16_d.test_default_stage_mib(false) == 64,
+                        "explicit --stage-mib 64 must override balanced Metal default");
+                s16_d.set_stage_mib(256);
+                require(s16_d.test_default_stage_mib(false) == 256,
+                        "explicit --stage-mib 256 must override balanced Metal default");
+            }
+
+            // Fix 2: <= 24 GiB cap accounts for strata-poly's non-Metal host buffers (pool_ + PLE cache + cold_lut)
+            // and bounds auto ram_experts_mib so total process footprint stays <= 48% RAM.
+            {
+                const size_t cap16 = size_t((16 * kGiB / 100) * 48 + ((16 * kGiB % 100) * 48) / 100);
+                MemoryEngine h16;
+                h16.total_ram = 16 * kGiB;
+                h16.mock_metal_used = 2200 * kMiB;
+                h16.set_pool_bytes(128 * kMiB);
+                h16.mock_host_extra = 76 * kMiB; // Qwen4 PleReader row cache
+                h16.host = 9 * kGiB;
+                h16.small_host = 9 * kGiB;
+                require(h16.host_footprint() == 204 * kMiB, "metal_host_footprint_bytes mismatch");
+                require(h16.headroom() == cap16 - (2200 + 204) * kMiB,
+                        "16 GiB headroom did not deduct pool_ + PLE host footprint from 48% cap");
+
+                // metal_mind_memory() shrinks cache when Metal + host footprint exceeds 48% cap.
+                h16.policy_fixture();
+                const size_t big_cache = 5600 * kMiB;
+                h16.set_cache_bytes(big_cache);
+                h16.mock_metal_used = 2200 * kMiB + big_cache; // 7800 MiB Metal alone < 7864, but +204 host = 8004!
+                require(h16.mind() && h16.resizes == 1 && h16.resized_to == cap16 - (2200 + 204) * kMiB,
+                        "16 GiB metal_mind_memory() did not shrink to keep Metal + host footprint <= 48% cap");
+
+                // Auto ram_experts_mib bounds on <= 16 GiB, 24 GiB, and > 24 GiB.
+                require(h16.auto_ram_mib(0) == 512, "16 GiB default auto ram_experts_mib should be 512 MiB");
+                h16.set_pool_uncached(true);
+                require(h16.auto_ram_mib(0) == 256, "16 GiB uncached auto ram_experts_mib should be 256 MiB");
+                h16.set_pool_uncached(false);
+
+                h16.total_ram = 24 * kGiB;
+                require(h16.auto_ram_mib(0) == 512 && h16.auto_ram_mib(4 * kGiB) == 1024,
+                        "24 GiB auto ram_experts_mib should clamp to [512, 1024] MiB");
+                h16.set_pool_uncached(true);
+                require(h16.auto_ram_mib(4 * kGiB) == 512,
+                        "24 GiB uncached auto ram_experts_mib should cap at 512 MiB");
+                h16.set_pool_uncached(false);
+
+                h16.total_ram = 32 * kGiB;
+                require(h16.auto_ram_mib(0) == 1024 && h16.auto_ram_mib(4 * kGiB) == 4096,
+                        "> 24 GiB auto ram_experts_mib must remain unchanged");
+            }
+
+            // Fix 4: 17..31 token prompt routing on Metal avoids the pure-CPU Engine::moe() cliff by entering
+            // batched() / moe_rows() for prefill while keeping 1..16 on GPU doorbell and decode/step/window/block at 32.
+            {
+                MemoryEngine b;
+                b.set_batched_fixture(/*enable_mmq=*/true, /*in_step=*/false, /*windowed=*/false, /*block_pass=*/false);
+                require(b.test_moe_stage_min_rows() == strata::poly::kMetalBellMaxRows + 1,
+                        "Metal prefill moe_stage_min_rows() must be kMetalBellMaxRows + 1 (17)");
+                require(!b.test_batched(1) && !b.test_batched(8) && !b.test_batched(16),
+                        "1..16 tokens must stay on Metal doorbell / decode path");
+                require(b.test_batched(17) && b.test_batched(26) && b.test_batched(31) && b.test_batched(32),
+                        "17..32 prompt tokens must route to batched moe_rows() on Metal");
+
+                // in_step_, windowed_, block_pass_, and all_cached() must stay at kStageRows (32).
+                b.set_batched_fixture(true, /*in_step=*/true, false, false);
+                require(b.test_moe_stage_min_rows() == strata::poly::kStageRows && !b.test_batched(26) && b.test_batched(32),
+                        "in_step_ must keep kStageRows (32) threshold");
+                b.set_batched_fixture(true, false, /*windowed=*/true, false);
+                require(b.test_moe_stage_min_rows() == strata::poly::kStageRows && !b.test_batched(26),
+                        "windowed_ must keep kStageRows (32) threshold");
+                b.set_batched_fixture(true, false, false, /*block_pass=*/true);
+                require(b.test_moe_stage_min_rows() == strata::poly::kStageRows && !b.test_batched(26),
+                        "block_pass_ must keep kStageRows (32) threshold");
+                b.set_batched_fixture(true, false, false, false, /*all_cached=*/true);
+                require(b.test_moe_stage_min_rows() == strata::poly::kStageRows && !b.test_batched(26) && b.test_batched(32),
+                        "all_cached() must keep kStageRows (32) threshold");
+                b.set_batched_fixture(/*enable_mmq=*/false, false, false, false);
+                require(!b.test_batched(26) && !b.test_batched(32),
+                        "disabled mmq_ must keep batched() false");
+            }
         }
         {
             // Bug A.1: Metal Doorbell cache-coverage floor (>= 10% cached) + STRATA_METAL_BELL / FORCE / CHUNK env guards.

@@ -2134,12 +2134,13 @@ bool Qwen35::route_card(int il, int n, int32_t* ids, float* w) {
                              opt_.cache_bias, opt_.consensus_bias, opt_.cache_bias_from_rank, true, 0.f, ids, w, st_);
         return true;
     }
-    if (opt_.cache_bias > 0.f && cache_b_ && !all_cached() && n < kStageRows && !block_pass_) {
+    const bool is_batched = il >= 0 && (size_t) il < layers_.size() && batched(layers_[(size_t) il], n);
+    if (opt_.cache_bias > 0.f && cache_b_ && !all_cached() && !is_batched && n < kStageRows && !block_pass_) {
         route_rows(rl_, n_expert_, n_used_, n, kGateSoftmaxLogitAdd, 1.f, cache_b_ + (size_t) il * n_expert_, nullptr,
                    true, 0.f, ids, w, st_, opt_.cache_bias_from_rank);
         return true;
     }
-    if (prefill_bias_active(n) && prefill_cache_b_) {
+    if (is_batched && prefill_bias_active(n) && prefill_cache_b_) {
         route_rows(rl_, n_expert_, n_used_, n, kGateSoftmaxLogitAdd, 1.f,
                    prefill_cache_b_ + (size_t) il * n_expert_, nullptr, true, 0.f, ids, w, st_,
                    opt_.cache_bias_from_rank);

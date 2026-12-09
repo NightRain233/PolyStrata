@@ -1805,6 +1805,7 @@ constexpr size_t kMetal16GbHostReserve = size_t(1536) << 20;
 constexpr size_t kMetalSmallInitCushion = size_t(128) << 20;
 constexpr size_t kMetalGrowthMargin = size_t(512) << 20;
 constexpr size_t kMetalRefillCushion = size_t(256) << 20;
+constexpr size_t kMetalFastGrowthDelta = size_t(1024) << 20;
 }
 
 uint64_t Engine::metal_system_ram_bytes() {
@@ -1887,6 +1888,60 @@ size_t Engine::metal_small_ram_cap() const {
     return size_t((total_ram / 100) * 48 + ((total_ram % 100) * 48) / 100);
 }
 
+size_t Engine::metal_host_footprint_bytes() const {
+    size_t total = pool_bytes_;
+    if (cold_lut_bytes_ <= SIZE_MAX - total) total += cold_lut_bytes_;
+    else return SIZE_MAX;
+    const size_t extra = host_extra_bytes();
+    if (extra <= SIZE_MAX - total) total += extra;
+    else return SIZE_MAX;
+    return total;
+}
+
+int64_t Engine::metal_auto_ram_experts_mib(size_t budget_bytes) const {
+    const uint64_t total_ram = metal_host_total_bytes();
+    const bool uncached = pool_uncached_ || opt_.pool_uncached;
+    if (total_ram > 0 && total_ram <= kMetal16GbRamBytes) {
+        // On <= 16 GiB UMA, bound auto ram_experts_mib so Metal + host pool + PLE stays under the 48%
+        // process footprint cap: 512 MiB (!uncached -> 128 MiB pool_ heap + 384 MiB clean mmap) or
+        // 256 MiB (uncached -> 256 MiB anonymous pool_ heap).
+        return uncached ? 256 : 512;
+    }
+    if (total_ram > 0 && total_ram <= kMetalSmallRamBytes) {
+        const int64_t hi = uncached ? 512 : 1024;
+        return std::clamp<int64_t>((int64_t) (budget_bytes >> 20), 512, hi);
+    }
+    return std::max<int64_t>(1024, (int64_t) (budget_bytes >> 20));
+}
+
+size_t Engine::metal_planned_pool_bytes() const {
+    if (pool_ || pool_bytes_ > 0 || opt_.ram_experts_mib == -1) return 0;
+    const bool uncached = pool_uncached_ || opt_.pool_uncached;
+    if (opt_.ram_experts_mib >= 0) {
+        const size_t full = size_t(opt_.ram_experts_mib) << 20;
+        if (opt_.lock_experts) return full;
+        const size_t want = uncached ? full : (full / 4);
+        if (slot_max_ == 0 || full == 0) return want;
+        const size_t min_slots = slot_max_ <= SIZE_MAX / 64 ? size_t(64) * slot_max_ : SIZE_MAX;
+        return std::min(full, std::max(want, min_slots));
+    }
+    const uint64_t total_ram = metal_host_total_bytes();
+    const int64_t max_mib = (total_ram > 0 && total_ram <= kMetal16GbRamBytes)
+                                ? (uncached ? 256 : 512)
+                                : (uncached ? 512 : 1024);
+    const size_t full = size_t(max_mib) << 20;
+    const size_t want = uncached ? full : (full / 4);
+    if (slot_max_ == 0) return want;
+    const size_t min_slots = slot_max_ <= SIZE_MAX / 64 ? size_t(64) * slot_max_ : SIZE_MAX;
+    return std::min(full, std::max(want, min_slots));
+}
+
+int Engine::default_stage_mib(bool lend) const {
+    if (opt_.stage_mib > 0) return opt_.stage_mib;
+    if (opt_.metal_balanced && metal_small_ram_cap() != SIZE_MAX) return 128;
+    return lend ? 128 : 2048;
+}
+
 size_t Engine::metal_host_headroom() {
     const size_t host_reserve = metal_host_reserve();
     const size_t small_cap = metal_small_ram_cap();
@@ -1899,15 +1954,18 @@ size_t Engine::metal_host_headroom() {
         metal_host_warning_ = true;
     }
     if (small_cap != SIZE_MAX) {
-        const size_t used = metal_current_allocated_bytes();
+        const size_t metal_used = metal_current_allocated_bytes();
+        const size_t host_own = metal_host_footprint_bytes();
+        const size_t used = metal_used > SIZE_MAX - host_own ? SIZE_MAX : metal_used + host_own;
         const size_t cap_room = small_cap > used ? small_cap - used : 0;
         if (cap_room < room) {
             if (!metal_small_cap_logged_) {
                 std::fprintf(stderr,
-                             "strata-poly: <= 24 GiB balanced Metal budget: capping total Metal working set at "
-                             "%zu MiB (48%% of %zu MiB RAM; %zu MiB used, %zu MiB headroom, %zu MiB host reserve)\n",
-                             small_cap >> 20, size_t(metal_host_total_bytes() >> 20), used >> 20,
-                             cap_room >> 20, host_reserve >> 20);
+                             "strata-poly: <= 24 GiB balanced Metal budget: capping total working set at "
+                             "%zu MiB (48%% of %zu MiB RAM; %zu MiB Metal + %zu MiB host used, %zu MiB headroom, "
+                             "%zu MiB host reserve)\n",
+                             small_cap >> 20, size_t(metal_host_total_bytes() >> 20), metal_used >> 20,
+                             host_own >> 20, cap_room >> 20, host_reserve >> 20);
                 metal_small_cap_logged_ = true;
             }
             room = cap_room;
@@ -1959,7 +2017,9 @@ bool Engine::metal_predict_partial_cache() const {
             avail_for_exp = std::min(avail_for_exp, host_room);
         }
         if (small_cap != SIZE_MAX) {
-            const size_t used = metal_current_allocated_bytes();
+            const size_t metal_used = metal_current_allocated_bytes();
+            const size_t host_own = metal_host_footprint_bytes();
+            const size_t used = metal_used > SIZE_MAX - host_own ? SIZE_MAX : metal_used + host_own;
             const size_t cap_room = small_cap > used ? small_cap - used : 0;
             avail_for_exp = std::min(avail_for_exp, cap_room);
         }
@@ -2047,15 +2107,19 @@ bool Engine::metal_mind_memory() {
     }
     if (small_cap != SIZE_MAX) {
         const size_t used = metal_current_allocated_bytes();
-        const size_t used_non_cache = used > held ? used - held : 0;
+        const size_t metal_non_cache = used > held ? used - held : 0;
+        const size_t host_own = metal_host_footprint_bytes();
+        const size_t used_non_cache =
+            metal_non_cache > SIZE_MAX - host_own ? SIZE_MAX : metal_non_cache + host_own;
         const size_t cap_target = small_cap > used_non_cache ? small_cap - used_non_cache : 0;
         if (cap_target < target) {
             if (!metal_small_cap_logged_) {
                 std::fprintf(stderr,
-                             "strata-poly: <= 24 GiB balanced Metal budget: capping total Metal working set at "
-                             "%zu MiB (48%% of %zu MiB RAM; %zu MiB non-cache, %zu MiB max cache, %zu MiB host reserve)\n",
-                             small_cap >> 20, size_t(metal_host_total_bytes() >> 20), used_non_cache >> 20,
-                             cap_target >> 20, host_reserve >> 20);
+                             "strata-poly: <= 24 GiB balanced Metal budget: capping total working set at "
+                             "%zu MiB (48%% of %zu MiB RAM; %zu MiB Metal non-cache + %zu MiB host, "
+                             "%zu MiB max cache, %zu MiB host reserve)\n",
+                             small_cap >> 20, size_t(metal_host_total_bytes() >> 20), metal_non_cache >> 20,
+                             host_own >> 20, cap_target >> 20, host_reserve >> 20);
                 metal_small_cap_logged_ = true;
             }
             target = cap_target;
@@ -2067,12 +2131,17 @@ bool Engine::metal_mind_memory() {
         return metal_cache_bytes_ != held;
     }
     // A refill leaves its own cushion. Require a useful net increase before rereading the whole cache.
-    if (all_cached() || target - held < kMetalGrowthMargin + kMetalRefillCushion ||
+    const size_t growth_delta = target - held;
+    if (all_cached() || growth_delta < kMetalGrowthMargin + kMetalRefillCushion ||
         (host && *host < host_reserve + kMetalGrowthMargin)) {
         metal_growth_samples_ = 0;
         return false;
     }
-    if (++metal_growth_samples_ < 2) return false;
+    // Recover severely under-filled caches (>= 1 GiB gap, e.g. transient load-time pressure) on the first
+    // healthy sample; keep 2-sample debounce for smaller fluctuations (< 1 GiB) to prevent resize thrashing.
+    const bool severe_underfill =
+        growth_delta >= kMetalFastGrowthDelta && (!host || *host >= host_reserve + kMetalFastGrowthDelta);
+    if (!severe_underfill && ++metal_growth_samples_ < 2) return false;
     metal_growth_samples_ = 0;
     metal_resize_cache(target);
     return metal_cache_bytes_ != held;
@@ -3174,15 +3243,35 @@ void Engine::fill_expert_cache() {
         metal_cap = metal_cache_limit_ != SIZE_MAX ? metal_cache_limit_ : metal_host_headroom();
         arena = std::min(arena, metal_cap > 256 ? metal_cap - 256 : 0);
         if (arena < all) {
+            const size_t small_cap = metal_small_ram_cap();
+            // Account for the host RAM expert pool that load() will allocate right after fill_expert_cache()
+            // against the <= 24 GiB process working-set cap so Metal + pool_ + PLE stays bounded from startup.
+            if (small_cap != SIZE_MAX && !pool_ && metal_cache_limit_ == SIZE_MAX) {
+                const size_t planned_pool = metal_planned_pool_bytes();
+                if (planned_pool > 0) {
+                    const size_t metal_used = metal_current_allocated_bytes();
+                    const size_t host_own = metal_host_footprint_bytes();
+                    const size_t used = metal_used > SIZE_MAX - host_own ? SIZE_MAX : metal_used + host_own;
+                    const size_t total_used = used > SIZE_MAX - planned_pool ? SIZE_MAX : used + planned_pool;
+                    const size_t cap_after_pool = small_cap > total_used ? small_cap - total_used : 0;
+                    metal_cap = std::min(metal_cap, cap_after_pool);
+                    arena = std::min(arena, metal_cap > 256 ? metal_cap - 256 : 0);
+                }
+            }
+            // Only reserve post-fill allocations that have not happened yet: stage_, kSwapPins pinned swap
+            // buffers (2, not 64), h_state_, and init_cushion. scratch_ and state_ were already allocated
+            // in alloc() before fill_expert_cache() and are already reflected in free_b / currentAllocatedSize().
             if (mmq_ && !stage_) metal_stage_need += stage_bytes_ + 256 + kTail;
-            if (!swap_ && opt_.expert_swaps != 0)   // -1 is decided after the cache is filled: as many as it can be
-                metal_stage_need += (size_t) (opt_.expert_swaps < 0 ? default_swaps() : opt_.expert_swaps) * slot_max_;
+            if (!swap_ && opt_.expert_swaps != 0)
+                metal_stage_need += size_t(kSwapPins) * slot_max_;
             const size_t init_cushion =
-                metal_small_ram_cap() != SIZE_MAX ? kMetalSmallInitCushion : (size_t(512) << 20);
-            if (metal_cache_limit_ == SIZE_MAX && !recorded_)
-                metal_stage_need += size_t(scratch_at_) * sizeof(float) + state_n_ * sizeof(float) + init_cushion;
-            else if (arena > (size_t(512) << 20))
+                small_cap != SIZE_MAX ? kMetalSmallInitCushion : (size_t(512) << 20);
+            if (metal_cache_limit_ == SIZE_MAX && !recorded_) {
+                if (!h_state_) metal_stage_need += card_state_bytes();
+                metal_stage_need += init_cushion;
+            } else if (arena > (size_t(512) << 20)) {
                 metal_stage_need += kMetalRefillCushion;
+            }
             arena = arena > metal_stage_need ? arena - metal_stage_need : 0;
         }
     }
@@ -4677,7 +4766,12 @@ void Engine::load(const Options& o) {
                                      "VRAM, or three quarters of the budget\n", most >> 20, kCover);
             }
 #endif
-            opt_.ram_experts_mib = std::max<int64_t>(1024, (int64_t) (budget >> 20));
+#if defined(STRATA_GPU_METAL)
+            if (opt_.metal_balanced && metal_small_ram_cap() != SIZE_MAX)
+                opt_.ram_experts_mib = metal_auto_ram_experts_mib(budget);
+            else
+#endif
+                opt_.ram_experts_mib = std::max<int64_t>(1024, (int64_t) (budget >> 20));
         }
     }
     if (!all_cached() && pool_uncached_ && opt_.pool_uncached && opt_.ram_experts_mib < 0) {
@@ -5413,7 +5507,11 @@ void Engine::alloc() {
 #else
         const bool lend = widens;
 #endif
+#if defined(STRATA_GPU_METAL)
+        const int stage_mib = default_stage_mib(lend);
+#else
         const int stage_mib = opt_.stage_mib > 0 ? opt_.stage_mib : lend ? 128 : 2048;
+#endif
         const int read_mib = opt_.stage_read_mib >= 0 ? opt_.stage_read_mib : opt_.stage_mib > 0 || !lend ? 0 : 2048;
         stage_bytes_ = std::max(std::min((size_t) stage_mib << 20, (size_t) n_expert_ * one_expert), one_expert);
         chunk_bytes_ = std::max(kChunkBytes, one_expert);
@@ -6372,7 +6470,19 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
 
 void Engine::router_scores(const Layer& L, int n) { lin(L.gate_inp, xn_, rl_, n, xq_); }
 
-bool Engine::batched(const Layer& L, int n) const { return mmq_ && L.mmq && n >= kStageRows; }
+int Engine::moe_stage_min_rows() const {
+#if defined(STRATA_GPU_METAL)
+    // Partial-cache Metal prompts of 17..31 tokens are above kMetalBellMaxRows (16) and below kStageRows (32),
+    // which otherwise bypasses both the GPU doorbell and batched moe_rows() into pure CPU Engine::moe().
+    // Keep kStageRows when all_cached() (already 100% GPU with zero CPU cliff, preserving moe_card parity)
+    // and during step()/window()/block_pass_.
+    return (!all_cached() && !in_step_ && !windowed_ && !block_pass_) ? (kMetalBellMaxRows + 1) : kStageRows;
+#else
+    return kStageRows;
+#endif
+}
+
+bool Engine::batched(const Layer& L, int n) const { return mmq_ && L.mmq && n >= moe_stage_min_rows(); }
 
 // The routed experts' rows a call routed on the card can have: window()'s with guesses, and step()'s, every
 // sequence's token and its guess.  Sized for kSumRows only, a step of more than four sequences was routed on the
@@ -7018,7 +7128,7 @@ void Engine::route_host_batch(const Layer& L, int il, int at, int m, bool allow_
 
 bool Engine::prefill_bias_active(int n) const {
     return opt_.prefill_cache_bias > 0.f && !all_cached() && !block_pass_ && !in_step_ &&
-           n >= kStageRows && prefill_request_tokens_ > 0 &&
+           n >= moe_stage_min_rows() && prefill_request_tokens_ > 0 &&
            prefill_request_tokens_ <= opt_.prefill_cache_bias_max;
 }
 
@@ -7184,6 +7294,28 @@ void Engine::prefetch_expert_pages(const Layer& L, const int32_t* experts, int m
 #endif
     }
 #endif
+}
+
+void Engine::prefetch_layer_cold_experts(int il) const {
+    if (!opt_.prefill_prefetch || host_pages_dropped_ || pool_uncached_ || views_.empty()) return;
+    if (il < 0 || il >= n_layer_ || (size_t) il >= layers_.size()) return;
+    const Layer& L = layers_[(size_t) il];
+    if (!L.moe || L.slot.empty() || !L.exp_gate || !L.exp_up || !L.exp_down) return;
+    const int n_exp = std::min(n_expert_, (int) L.slot.size());
+    std::vector<int32_t> cold;
+    cold.reserve((size_t) n_exp);
+    for (int e = 0; e < n_exp; ++e) {
+        if (L.slot[(size_t) e]) continue;
+        if (pool_has(il, e) || mirror(il, e)) continue;
+        cold.push_back(e);
+    }
+    if (cold.empty()) return;
+    if (!prior_.empty() && (size_t) (il + 1) * (size_t) n_expert_ <= prior_.size()) {
+        const int64_t* used = prior_.data() + (size_t) il * (size_t) n_expert_;
+        std::stable_sort(cold.begin(), cold.end(), [used](int32_t a, int32_t b) { return used[a] > used[b]; });
+    }
+    const int cap = std::min<int>((int) cold.size(), 64);
+    prefetch_expert_pages(L, cold.data(), cap);
 }
 
 // The call's experts from pool_'s slots.  One not there takes the slot pool_victim() gives and goes on
@@ -9753,7 +9885,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     const int rr = n * n_used_;
     const size_t cap = (size_t) rows_ * n_used_;
     const bool pbias = prefill_bias_active(n);
-    const bool ahead = !pbias && opt_.stage_ahead > 0 && (n >= opt_.stage_ahead || shared_ahead_);
+    const bool ahead = (!pbias || shared_ahead_) && opt_.stage_ahead > 0 && (n >= opt_.stage_ahead || shared_ahead_);
     // STRATA_POLY_STAGE_RING: the staged rounds go through the buffer's two halves in turn, each copied on the upload
     // stream once the half is free and multiplied once it has arrived, so that the copy of a round goes on under the
     // multiplication of the one before it, the next layer's first rounds' under this layer's last.
@@ -10060,8 +10192,9 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         round_row_[(size_t) n_round] = at;
         bounds[n_group] = at;
     }
-    if (opt_.prefill_prefetch && n_round > 0 && !host_pages_dropped_ && !early && !ring) {
-        // Mirror card()'s round staging order so we prefetch the exact first round card() will actually stage.
+    if (opt_.prefill_prefetch && n_round > 0 && !host_pages_dropped_ && !ring) {
+        // Mirror card()'s round staging order so we prefetch the exact next round card() will actually stage.
+        // When early==true, round 0 was already staged ahead; still prefetch round 1 when n_round > 1.
         int pf_kept = -1;
         for (int r = 0; r < n_round && mine && pf_kept < 0; ++r) {
             const auto first = group_.begin() + round_[(size_t) r], last = group_.begin() + round_[(size_t) r + 1];
@@ -10070,7 +10203,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         const int pf_from = mine && pf_kept < 0 ? 1 : 0;
         for (int turn = 0; turn < n_round; ++turn) {
             const int r = pf_kept < 0 ? (turn + pf_from) % n_round : turn == 0 ? pf_kept : turn - (turn <= pf_kept ? 1 : 0);
-            if (r == pf_kept) continue;
+            if (r == pf_kept || (early && r == 0)) continue;
             if (round_row_[(size_t) r + 1] <= round_row_[(size_t) r]) continue;
             const int g0 = round_[(size_t) r], m = std::min(round_[(size_t) r + 1] - g0, 64);
             if (m > 0) prefetch_expert_pages(L, group_.data() + g0, m);
@@ -10898,7 +11031,7 @@ void Engine::run(const int32_t* tokens, int n) {
     if (n < 1 || n > rows_) throw std::logic_error("eval takes 1 to max_rows() tokens");
     lock_idle_.store(false, std::memory_order_relaxed);
     if (!block_pass_) mind_card_vram();
-    if (n >= kStageRows) take_prompt();
+    if (n >= moe_stage_min_rows()) take_prompt();
     if (pos_ + n > opt_.max_context)
         throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
     cover(pos_ + n);
@@ -10922,7 +11055,7 @@ void Engine::run(const int32_t* tokens, int n) {
     lock_settle();
     if (n_swap_ > 0) {
         settle_swaps();
-        follow(n < kStageRows ? n : 0);
+        follow(n < moe_stage_min_rows() ? n : 0);
     }
     if (prefill_bias_active(n)) sync_prefill_bias();
     tok_ = tokens;
@@ -11116,7 +11249,7 @@ void Engine::run(const int32_t* tokens, int n) {
         pool_reseed();
     }
 #endif
-    const bool card = n < kStageRows && card_moe(n);
+    const bool card = n < moe_stage_min_rows() && card_moe(n);
     if (!card && like_alone && opt_.cache_bias > 0.f) (void) card_moe(1);
     int prev_il = -1, prev_pass = 0;
     const auto on_card = [&](int il, int m, size_t rec) {
@@ -12978,7 +13111,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     std::optional<PrefillScope> prefill_scope;
     if (prefill_request_tokens_ == 0) prefill_scope.emplace(*this, all);
     lock_idle_.store(false, std::memory_order_relaxed);
-    if (all >= kStageRows) take_prompt();
+    if (all >= moe_stage_min_rows()) take_prompt();
     for (const Image& im : images_)
         if (im.at < pos_ + n && im.at + im.n > pos_)
             throw std::logic_error("read takes no rows of a picture: eval() does, a picture a call");
@@ -13209,6 +13342,15 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 pos_ = pos0;
                 return false;
             }
+            if (k == 0 && il < n_layer_ && opt_.prefill_prefetch && !host_pages_dropped_)
+                prefetch_layer_cold_experts(il);
+            if (n_co == 0 && n_packs > 0 && packs_[0].n == 1 && il < n_layer_) {
+                const Call& c0 = calls_[(size_t) packs_[0].first];
+                if (c0.seq == lead) {
+                    if (bound_ != lead) hold(lead);
+                    prepare_read_ple(il, c0.tok, c0.pos, c0.m);
+                }
+            }
             for (int p = 0; p < n_packs; ++p) {
                 const Pack& pk = packs_[(size_t) p];
                 if (host) ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_in_[p % 2], 0), "read");
@@ -13222,7 +13364,16 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                         pos_ = call.pos;
                         tok_ = call.tok;
                         if (il < n_layer_) {
+                            const bool queue_next_ple =
+                                n_co == 0 && pk.n == 1 && call.mark < 0 && p + 1 < n_packs &&
+                                packs_[(size_t) (p + 1)].n == 1 &&
+                                calls_[(size_t) packs_[(size_t) (p + 1)].first].seq == call.seq;
+                            if (queue_next_ple) {
+                                const Call& nxt = calls_[(size_t) packs_[(size_t) (p + 1)].first];
+                                set_read_next_ple(nxt.tok, nxt.pos, nxt.m);
+                            }
                             layer(il, call.m);
+                            if (queue_next_ple) set_read_next_ple(nullptr, 0, 0);
                         } else {
                             if (draft_h_from_residual()) {
                                 const size_t dh = (size_t) draft_h_floats();
@@ -13236,6 +13387,12 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                             ++read_draft_calls_;
                         }
                     }
+                }
+                if (p == 0 && il < n_layer_ && opt_.prefill_prefetch && !host_pages_dropped_) {
+                    int next_il = il + 1;
+                    const int lim = std::min(hi_, n_layer_);
+                    while (next_il < lim && !layers_[(size_t) next_il].moe) ++next_il;
+                    if (next_il < lim) prefetch_layer_cold_experts(next_il);
                 }
                 const Call& call = calls_[(size_t) (pk.first + pk.n - 1)];   // (a mark ends its pack)
                 if (uint8_t* state = call.mark >= 0 ? marks[call.mark].state : nullptr) {

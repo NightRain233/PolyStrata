@@ -95,6 +95,8 @@ public:
     void call_prefetch(const Layer& L, const int32_t* experts, int m) const {
         prefetch_expert_pages(L, experts, m);
     }
+    void call_prefetch_layer(int il) const { prefetch_layer_cold_experts(il); }
+    void set_host_pages_dropped(bool v) { host_pages_dropped_ = v; }
 
     void init_gpu_stream() {
         cudaStream_t s = nullptr;
@@ -161,23 +163,37 @@ void test_prefill_bias_active_predicate() {
     require(!eng.check_active(64), "default prefill_cache_bias==0 must be false");
     require(!eng.check_active(kStageRows), "default prefill_cache_bias==0 at kStageRows must be false");
 
-    // 2. Active in [kStageRows, prefill_cache_bias_max] when request scope <= max
+    // 2. Active in [min_rows, prefill_cache_bias_max] when request scope <= max
+    //    (On Metal, min_rows is kMetalBellMaxRows + 1 = 17 so 17..31 prompts route through moe_rows().)
     eng.set_options(0.75f, 256, false);
     eng.set_prefill_scope(80);
-    require(!eng.check_active(1), "n=1 < kStageRows must be false");
-    require(!eng.check_active(16), "n=16 < kStageRows must be false");
+    require(!eng.check_active(1), "n=1 must be false");
+    require(!eng.check_active(16), "n=16 must be false");
+#if defined(STRATA_GPU_METAL)
+    require(eng.check_active(17), "Metal n=17 within scope must be true");
+    require(eng.check_active(26), "Metal n=26 within scope must be true");
+    require(eng.check_active(kStageRows - 1), "Metal n=kStageRows-1 within scope must be true");
+#else
     require(!eng.check_active(kStageRows - 1), "n=kStageRows-1 must be false");
+#endif
     require(eng.check_active(kStageRows), "n=kStageRows within scope must be true");
     require(eng.check_active(80), "n=80 within scope=80 <= 256 must be true");
 
-    // 3. Exact boundary prefill_request_tokens_ == prefill_cache_bias_max
+    // 3. Exact boundary prefill_request_tokens_ == prefill_cache_bias_max (including 4096 max)
     eng.set_prefill_scope(256);
     require(eng.check_active(256), "scope == max must be true");
     eng.set_prefill_scope(257);
     require(!eng.check_active(256), "scope == max + 1 must be false");
+    eng.set_options(0.75f, 4096, false);
+    eng.set_prefill_scope(4096);
+    require(eng.check_active(256), "scope == 4096 with max=4096 must be true");
+    eng.set_prefill_scope(4097);
+    require(!eng.check_active(256), "scope == 4097 with max=4096 must be false");
+    eng.set_options(0.75f, 256, false);
 
-    // 4. Chunked long prompt (12,000 tokens chunked into 64/256-token calls) -> FALSE on every chunk!
+    // 4. Chunked long prompt (12,000 tokens chunked into 26/32/64/256-token calls) -> FALSE on every chunk!
     eng.set_prefill_scope(12000);
+    require(!eng.check_active(26), "chunked long prompt (n=26) must be false");
     require(!eng.check_active(kStageRows), "chunked long prompt (n=32) must be false");
     require(!eng.check_active(64), "chunked long prompt (n=64) must be false");
     require(!eng.check_active(256), "chunked long prompt (n=256) must be false");
@@ -482,6 +498,16 @@ void test_prefetch_expert_pages_safety() {
     L.u_stride = 4096;
     L.exp_down = base + 64 * 8192;
     eng.call_prefetch(L, batch_ids.data(), (int) batch_ids.size());
+
+    // Cross-layer lookahead prefetch_layer_cold_experts() safety: bounds, opt flag, host_pages_dropped_ guard
+    eng.set_options(0.f, 256, true);
+    eng.call_prefetch_layer(-1);
+    eng.call_prefetch_layer(0);
+    eng.call_prefetch_layer(1);   // uninitialized layer 1 pointers -> safely skipped
+    eng.call_prefetch_layer(999);
+    eng.set_host_pages_dropped(true);
+    eng.call_prefetch_layer(0);   // host_pages_dropped_ -> safely skipped
+    eng.set_host_pages_dropped(false);
 
     eng.clear_views();
     ::munmap(map, kTotalBytes);

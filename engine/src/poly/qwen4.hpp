@@ -86,6 +86,9 @@ protected:
     void router_scores(const Layer& L, int n) override;
     int guess_vocab() const override { return 131072; }
     size_t extra_bytes() const override;
+    size_t host_extra_bytes() const override;
+    void prepare_read_ple(int il, const int32_t* tokens, int64_t pos, int n) override;
+    void set_read_next_ple(const int32_t* tokens, int64_t pos, int n) override;
     void save_layer(int il, int64_t pos, uint8_t* dst) override;
     void load_extra(const uint8_t* src, int64_t pos) override;
     void alloc_caches() override;
@@ -333,6 +336,12 @@ private:
     void* ple_stream_ = nullptr;
     void* ev_ple_ = nullptr;
     int ple_prepared_rows_ = 0;
+    struct ReadNextPle {
+        const int32_t* tokens = nullptr;
+        int64_t pos = 0;
+        int n = 0;
+    };
+    ReadNextPle read_next_ple_{};
     bool ple_inflight_ = false;
     bool ple_wait_needed_ = false;
     bool gr_deferred_write_ = false;

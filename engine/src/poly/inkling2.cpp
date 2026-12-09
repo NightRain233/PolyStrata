@@ -3587,7 +3587,8 @@ bool Inkling2::route_card(int il, int n, int32_t* ids, float* w) {
     const Block& B = blocks_[(size_t) il];
     const float* bias = B.probs_b_dev.p ? fp(B.probs_b_dev) : nullptr;
     // a few tokens (moe_card()) with --cache-bias pick by slots_moved()'s bias; a prompt batch as before
-    if (cache_b_ && n < kStageRows) bias = cache_b_ + (size_t) il * n_expert_;
+    const bool is_batched = il >= 0 && (size_t) il < layers_.size() && batched(layers_[(size_t) il], n);
+    if (cache_b_ && !is_batched && n < kStageRows) bias = cache_b_ + (size_t) il * n_expert_;
     route_rows(rl_, n_expert_, n_used_, n, 1, 1.f, bias, nullptr, true, w_scale_, ids, w, st_);
     return true;
 }

@@ -54,12 +54,18 @@ def main() -> int:
     assert t_both_hi != t_dec_hi, (t_both_hi, t_dec_hi)
     assert t_both_hi != t_pf_hi, (t_both_hi, t_pf_hi)
 
-    # 3. Chunked long prompt (64 > max 48, prompt-batch=32) stays bit-identical to default
+    # 3. Chunked long prompt (64 > max 48, prompt-batch=32) stays bit-identical to default,
+    #    while max 256 activates prefill_cache_bias across both the 32-token and 31-token chunks.
+    #    Use --kv fp16 for the short32 logit delta check so Q8_0 KV quantization step boundaries on the
+    #    tiny synthetic fixture do not mask the 1-expert routing delta, and still check default q8_0 long32 parity.
     t_def32, _, _ = run_top([], prompt_batch=32)
     t_long32, _, _ = run_top(["--prefill-cache-bias", "16.0", "--prefill-cache-bias-max", "48"], prompt_batch=32)
-    t_short32, _, _ = run_top(["--prefill-cache-bias", "16.0", "--prefill-cache-bias-max", "256"], prompt_batch=32)
     assert t_def32 == t_long32, (t_def32, t_long32)
-    assert t_def32 != t_short32, (t_def32, t_short32)
+    t_def32_f16, _, _ = run_top(["--kv", "fp16"], prompt_batch=32)
+    t_long32_f16, _, _ = run_top(["--kv", "fp16", "--prefill-cache-bias", "16.0", "--prefill-cache-bias-max", "48"], prompt_batch=32)
+    t_short32_f16, _, _ = run_top(["--kv", "fp16", "--prefill-cache-bias", "16.0", "--prefill-cache-bias-max", "256"], prompt_batch=32)
+    assert t_def32_f16 == t_long32_f16, (t_def32_f16, t_long32_f16)
+    assert t_def32_f16 != t_short32_f16, (t_def32_f16, t_short32_f16)
 
     # 4. BYIELD/YIELDED preemption in --batch 2 --serve mode (with an interleaved request overwriting seq 0
     #    so resumption exercises from_slot() + yielded_unread preservation!)
@@ -90,15 +96,40 @@ def main() -> int:
     assert "RESUME 256" in r_def and "RESUME 256" in r_pf, (r_def, r_pf)
     assert tok_def == tok_pf, (tok_def, tok_pf)
 
-    # 5. --serve INFO line + --prefill-prefetch
+    # 5. --serve INFO line + --prefill-prefetch + --prefill-cache-bias-max 4096
     r_srv = subprocess.run(
         [exe, "--model", qwen, "--serve", "--max-context", "256", "--threads", "2", "--no-draft",
-         "--prefill-cache-bias", "0.75", "--prefill-cache-bias-max", "192", "--prefill-prefetch"],
+         "--prefill-cache-bias", "0.75", "--prefill-cache-bias-max", "4096", "--prefill-prefetch"],
         input="QUIT\n", text=True, capture_output=True, env=env, timeout=60,
     )
     assert r_srv.returncode == 0, r_srv.stderr
     info = [l for l in r_srv.stdout.splitlines() if l.startswith("INFO ")][0]
-    assert "prefill_cache_bias=0.75" in info and "prefill_cache_bias_max=192" in info and "prefill_prefetch=1" in info, info
+    assert "prefill_cache_bias=0.75" in info and "prefill_cache_bias_max=4096" in info and "prefill_prefetch=1" in info, info
+
+    # 5b. 17..31 token prompt (26 tokens -> read(25) + eval(1)) on partial-cache Metal routes through batched
+    #     moe_rows() + prefill_cache_bias instead of pure CPU Engine::moe(). Verify:
+    #       - --prefill-cache-bias 16.0 changes generated top-probs vs default (proving moe_rows(25) + prefill_bias_active(25)),
+    #       - --cache-bias 16.0 + --prefill-cache-bias 16.0 stays distinct from both --cache-bias alone and --prefill-cache-bias alone,
+    #       - default 26-token prompt with --prefill-prefetch and --prefill-cache-bias-max 4096 succeeds cleanly.
+    toks_26 = ",".join(str((i % 20) + 1) for i in range(26))
+
+    def run_top_26(extra: list[str]) -> tuple[list[str], str]:
+        r = subprocess.run(
+            [exe, "--model", qwen, "--tokens", toks_26, "--max-new", "4", "--max-context", "256",
+             "--prompt-batch", "64", "--threads", "2", "--no-draft", "--top-probs", "3", *extra],
+            text=True, capture_output=True, env=env, timeout=60,
+        )
+        assert r.returncode == 0, r.stderr
+        tops = [l for l in r.stderr.splitlines() if l.startswith("top ")]
+        return tops, r.stdout.strip()
+
+    t26_def, _ = run_top_26(["--prefill-prefetch"])
+    t26_pf, _ = run_top_26(["--prefill-cache-bias", "16.0", "--prefill-cache-bias-max", "4096", "--prefill-prefetch"])
+    t26_dec, _ = run_top_26(["--cache-bias", "16.0"])
+    t26_both, _ = run_top_26(["--cache-bias", "16.0", "--prefill-cache-bias", "16.0", "--prefill-cache-bias-max", "4096"])
+    assert t26_pf != t26_def, ("26-token Metal prompt did not activate prefill_cache_bias in moe_rows()", t26_def, t26_pf)
+    assert t26_both != t26_dec, ("26-token Metal prompt prefill_cache_bias did not stay distinct from decode cache_bias", t26_dec, t26_both)
+    assert t26_both != t26_pf, ("decode cache_bias did not stay distinct from 26-token prefill_cache_bias", t26_pf, t26_both)
 
     # 6. Unsupported architecture rejects --prefill-cache-bias
     if lfm:

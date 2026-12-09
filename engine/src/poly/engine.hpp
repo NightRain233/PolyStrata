@@ -909,6 +909,12 @@ protected:
     /// Whether layer il is this engine's: one of [lo_, hi_), or the draft block on the card that ends the model.
     bool runs(int il) const { return il >= lo_ && (il < hi_ || hi_ == n_layer_); }
     size_t card_state_bytes() const { return state_n_ * sizeof(float) + extra_bytes(); }
+    /// Non-Metal host heap caches owned by this architecture (e.g. Qwen4 PleReader row cache) that count toward
+    /// process physical footprint but are not tracked by MTLDevice::currentAllocatedSize().
+    virtual size_t host_extra_bytes() const { return 0; }
+    /// Layer-major Engine::read() hooks for asynchronous PLE I/O overlap (no-op on architectures without PLE).
+    virtual void prepare_read_ple(int /*il*/, const int32_t* /*tokens*/, int64_t /*pos*/, int /*n*/) {}
+    virtual void set_read_next_ple(const int32_t* /*tokens*/, int64_t /*pos*/, int /*n*/) {}
     /// Every expert of this engine's layers is in its cache.
     bool all_cached() const { return cached_ == n_moe_ * n_expert_; }
     BatchMtpMode effective_batch_mtp_mode() const {
@@ -1050,6 +1056,10 @@ protected:
     bool card_moe(int n);
     bool moe_card(Layer& L, int il, int n, bool defer_active = false, int prev_il = -1, int prev_pass = 0,
                   bool defer_cur = false);
+    /// Minimum token count for batched GPU MoE (moe_rows()). On Metal, prompt calls of 17..31 tokens exceed
+    /// kMetalBellMaxRows (16) and bypass the GPU doorbell, so routing them through moe_rows() avoids the pure-CPU
+    /// Engine::moe() cliff while keeping decode windows, batch step(), and block passes at kStageRows (32).
+    int moe_stage_min_rows() const;
     /// Whether n tokens take layer L's routed experts as a prompt batch, through MMQ (moe_rows()), and not a few at
     /// a time (moe()).
     bool batched(const Layer& L, int n) const;
@@ -1083,6 +1093,7 @@ protected:
     void route_prefill_cached(const Layer& L, int il, const float* scores, int32_t token, float bias, int* ids,
                               float* w, float* tmp, float* biased_buf) const;
     void prefetch_expert_pages(const Layer& L, const int32_t* experts, int m) const;
+    void prefetch_layer_cold_experts(int il) const;
     void stage(const Layer& L, const int32_t* experts, int m, void* stream, bool alone = false, size_t at = 0);
     void stage_rest(const Layer& L, const int32_t* experts, const std::vector<int>& which, int m, void* stream,
                     bool alone, size_t at = 0);
@@ -1215,6 +1226,10 @@ protected:
     virtual size_t metal_current_allocated_bytes() const;
     size_t metal_host_reserve() const;
     size_t metal_small_ram_cap() const;
+    size_t metal_host_footprint_bytes() const;
+    size_t metal_planned_pool_bytes() const;
+    int64_t metal_auto_ram_experts_mib(size_t budget_bytes) const;
+    int default_stage_mib(bool lend) const;
     size_t metal_host_headroom();
     void metal_invalidate_graphs();
     void metal_sync_memory();

@@ -689,6 +689,13 @@ size_t Qwen4::recurrent_floats() const {
 
 size_t Qwen4::extra_bytes() const { return extra_bytes_; }
 
+size_t Qwen4::host_extra_bytes() const {
+    if (!ple_reader_ || !ple_reader_->is_open() || ple_row_bytes_ == 0) return 0;
+    const uint64_t cap = ple_reader_->cache_capacity();
+    const size_t entry_bytes = ple_row_bytes_ + sizeof(uint32_t);
+    return cap <= (uint64_t) (SIZE_MAX / entry_bytes) ? (size_t) cap * entry_bytes : SIZE_MAX;
+}
+
 int Qwen4::widest() const { return std::max({hc_dim_, d_inner_, n_head_ * head_dim_, 2 * n_embd_}); }
 
 void Qwen4::alloc_caches() {
@@ -1240,6 +1247,7 @@ void Qwen4::assign_scratch() {
 void Qwen4::reset_call() {
     drain_ple_pending();
     ple_prepared_rows_ = 0;
+    read_next_ple_ = {};
     ple_wait_needed_ = false;
     gr_deferred_write_ = false;
     df2_row_off_ = 0;
@@ -1263,9 +1271,28 @@ void Qwen4::shift_rows(ptrdiff_t by) {
 void Qwen4::begin_step(const int32_t* tokens, int n) {
     if (df2_ && df2_pending_n_ > 0 && !df2_in_replay_) flush_df2_pending();
     if (!has_ple_ || !runs(ple_layer_)) return;
-    const bool async_ple = (n >= kStageRows) && !rows_of_;
-    prepare_ple(tokens, n, async_ple, n < kStageRows);
+    const int stage_min = moe_stage_min_rows();
+    const bool async_ple = (n >= stage_min) && !rows_of_;
+    prepare_ple(tokens, n, async_ple, n < stage_min);
     ple_prepared_rows_ = n;
+}
+
+void Qwen4::prepare_read_ple(int il, const int32_t* tokens, int64_t pos, int n) {
+    if (!has_ple_ || !runs(ple_layer_) || il != ple_layer_ - 1) return;
+    if (!ple_reader_ || !ple_reader_->is_open() || !tokens || n <= 0 || rows_of_) return;
+    struct PosGuard {
+        int64_t& p;
+        int64_t saved;
+        ~PosGuard() { p = saved; }
+    } guard{pos_, pos_};
+    pos_ = pos;
+    prepare_ple(tokens, n, /*async_stream=*/true, /*direct_metal=*/false);
+    ple_prepared_rows_ = n;
+}
+
+void Qwen4::set_read_next_ple(const int32_t* tokens, int64_t pos, int n) {
+    if (!tokens || n <= 0) read_next_ple_ = {};
+    else read_next_ple_ = {tokens, pos, n};
 }
 
 // ---- Fused Gated Residual ----
@@ -1750,6 +1777,19 @@ void Qwen4::ple(Block& B, int n) {
         q4_ple_conv_res(ple_conv_in_, ple_gated_, fp(B.ple_conv1d), B.ple_hist, r_, hc_dim_, ple_conv_k_, ple_dil_,
                         n, st_, snap_bits_ ? snap_ptr(snap_at_, (size_t) (B.ple_hist - state_)) : nullptr, snap_stride_,
                         snap_bits_, (int) snap_dtype_, d_snap_ovf_);
+    }
+    if (!recording_ && !rows_of_ && read_next_ple_.tokens && read_next_ple_.n > 0 &&
+        ple_reader_ && ple_reader_->is_open()) {
+        const ReadNextPle nxt = read_next_ple_;
+        read_next_ple_ = {};
+        struct PosGuard {
+            int64_t& p;
+            int64_t saved;
+            ~PosGuard() { p = saved; }
+        } guard{pos_, pos_};
+        pos_ = nxt.pos;
+        prepare_ple(nxt.tokens, nxt.n, /*async_stream=*/true, /*direct_metal=*/false);
+        ple_prepared_rows_ = nxt.n;
     }
 }
 
@@ -3581,12 +3621,13 @@ bool Qwen4::route_card(int il, int n, int32_t* ids, float* w) {
                              opt_.cache_bias, opt_.consensus_bias, opt_.cache_bias_from_rank, true, 0.f, ids, w, st_);
         return true;
     }
-    if (opt_.cache_bias > 0.f && cache_b_ && !all_cached() && n < kStageRows) {
+    const bool is_batched = il >= 0 && (size_t) il < layers_.size() && batched(layers_[(size_t) il], n);
+    if (opt_.cache_bias > 0.f && cache_b_ && !all_cached() && !is_batched && n < kStageRows) {
         route_rows(rl_, n_expert_, n_used_, n, kGateSoftmaxLogitAdd, 1.f, cache_b_ + (size_t) il * n_expert_, nullptr,
                    true, 0.f, ids, w, st_, opt_.cache_bias_from_rank);
         return true;
     }
-    if (prefill_bias_active(n) && prefill_cache_b_) {
+    if (is_batched && prefill_bias_active(n) && prefill_cache_b_) {
         route_rows(rl_, n_expert_, n_used_, n, kGateSoftmaxLogitAdd, 1.f,
                    prefill_cache_b_ + (size_t) il * n_expert_, nullptr, true, 0.f, ids, w, st_,
                    opt_.cache_bias_from_rank);
