@@ -1181,6 +1181,146 @@ int main(){
         }
     }
 
+    // [T1-B] Mmq::mul_at parity: scattered non-contiguous offsets inside one Metal buffer
+    // across IQ3_XXS (18), IQ2_XS (17), Q4_K (12), Q8_0 (8), multiple tile classes,
+    // both from == nullptr and from != nullptr, plus error handling and no-op edge cases.
+    p::metal_detail::allow_mm_rows(true);
+    g::metal::set_optimize(true);
+    if (p::metal_detail::mm_rows(256)) {
+        const int ni_at = 256, no_at = 128;
+        constexpr int n_exp = 6;
+        auto wf_at = values(size_t(n_exp) * no_at * ni_at, 0.45f);
+        std::vector<float> imp_at(ni_at, 1.0f);
+
+        // Scatter experts in non-contiguous permuted order inside a single buffer with irregular 16B-aligned gaps.
+        // Start slot0 at a non-zero base offset (64 bytes) inside the Metal allocation to exercise base-offset handling.
+        constexpr size_t kBaseOff = 64;
+        constexpr int kOrder[n_exp] = {4, 1, 5, 0, 3, 2};
+        constexpr size_t kGap[n_exp] = {32, 160, 48, 256, 80, 112};
+
+        struct CaseCfg {
+            const char* name;
+            std::vector<int32_t> counts;   // per-expert row counts (includes empty expert!)
+            int32_t bound0;                // non-zero starting bound to exercise slicing
+            bool use_from;
+        };
+        const std::vector<CaseCfg> cases = {
+            {"tile16_direct",  {6, 0, 10, 4, 9, 3},    2, false},
+            {"tile32_direct",  {12, 24, 0, 19, 8, 21}, 0, false},
+            {"tile64_direct",  {35, 0, 44, 17, 29, 9}, 3, false},
+            {"tile32_indexed", {15, 22, 0, 11, 18, 7}, 1, true},
+            {"tile64_indexed", {40, 12, 0, 38, 5, 27}, 0, true},
+        };
+
+        for (int t : {18, 17, 12, 8}) {  // IQ3_XXS, IQ2_XS, Q4_K, Q8_0
+            auto gt = ggml_type(t);
+            ggml_quantize_init(gt);
+            const size_t wb = k::native_mmvq_weight_bytes(t, ni_at, no_at);
+            const size_t wb_aligned = (wb + 15u) & ~size_t(15u);
+            std::vector<uint8_t> packed(size_t(n_exp) * wb_aligned, 0);
+            for (int e = 0; e < n_exp; ++e) {
+                ggml_quantize_chunk(gt, wf_at.data() + size_t(e) * no_at * ni_at,
+                                    packed.data() + size_t(e) * wb_aligned, 0, no_at, ni_at, imp_at.data());
+            }
+
+            // Build scattered single-buffer layout + device offsets relative to w_base (= buf + kBaseOff).
+            size_t cur = kBaseOff;
+            std::vector<int64_t> offsets(n_exp, 0);
+            for (int slot = 0; slot < n_exp; ++slot) {
+                const int e = kOrder[slot];
+                offsets[size_t(e)] = int64_t(cur - kBaseOff);
+                cur += wb_aligned + kGap[slot];
+            }
+            const size_t total_buf = cur + 256;
+            std::vector<uint8_t> scattered(total_buf, 0xA5);
+            for (int e = 0; e < n_exp; ++e) {
+                std::memcpy(scattered.data() + kBaseOff + size_t(offsets[size_t(e)]),
+                            packed.data() + size_t(e) * wb_aligned, wb);
+            }
+
+            Buffer dw_contig(packed.size()), dw_scat(total_buf), d_at(size_t(n_exp) * sizeof(int64_t));
+            dw_contig.put(packed.data(), packed.size());
+            dw_scat.put(scattered.data(), scattered.size());
+            d_at.put(offsets.data(), size_t(n_exp) * sizeof(int64_t));
+            const uint8_t* w_base = static_cast<const uint8_t*>(dw_scat.ptr) + kBaseOff;
+
+            p::Mmq mmq;
+            for (const auto& cc : cases) {
+                std::vector<int32_t> bounds(size_t(n_exp) + 1, 0);
+                bounds[0] = cc.bound0;
+                int max_r = 0;
+                for (int e = 0; e < n_exp; ++e) {
+                    bounds[size_t(e) + 1] = bounds[size_t(e)] + cc.counts[size_t(e)];
+                    max_r = std::max(max_r, cc.counts[size_t(e)]);
+                }
+                const int total_r = bounds[n_exp];
+                const int x_rows = cc.use_from ? 48 : total_r;
+                auto x_in = values(size_t(x_rows) * ni_at, 0.65f);
+                std::vector<int32_t> scatter_ids(static_cast<size_t>(total_r), 0);
+                std::vector<int32_t> from_ids(static_cast<size_t>(total_r), 0);
+                for (int r = 0; r < total_r; ++r) {
+                    scatter_ids[size_t(r)] = (r * 29 + 7) % total_r;
+                    from_ids[size_t(r)] = (r * 17 + 5) % x_rows;
+                }
+                const int ld = no_at + 12;   // non-tight output stride
+                Buffer dx_at(x_in), qx_at(p::Mmq::q8_bytes(x_rows, ni_at)),
+                    db_at(bounds.size() * 4), ds_at(scatter_ids.size() * 4), df_at(from_ids.size() * 4),
+                    y_ref(size_t(total_r) * ld * 4), y_at(size_t(total_r) * ld * 4);
+                db_at.put(bounds.data(), bounds.size() * 4);
+                ds_at.put(scatter_ids.data(), scatter_ids.size() * 4);
+                df_at.put(from_ids.data(), from_ids.size() * 4);
+                p::Mmq::quantize(dx_at.as(), nullptr, qx_at.ptr, t, ni_at, ni_at, x_rows, stream);
+
+                std::vector<float> init_y(size_t(total_r) * ld, -123.5f);
+                y_ref.put(init_y.data(), init_y.size() * 4);
+                y_at.put(init_y.data(), init_y.size() * 4);
+
+                const int32_t* d_from = cc.use_from ? df_at.as<int32_t>() : nullptr;
+                mmq.mul(dw_contig.ptr, t, no_at, ni_at, wb_aligned, n_exp, qx_at.ptr,
+                        db_at.as<int32_t>(), ds_at.as<int32_t>(), x_rows, max_r, y_ref.as(), ld, stream, d_from);
+                mmq.mul_at(w_base, d_at.as<int64_t>(), t, no_at, ni_at, n_exp, qx_at.ptr,
+                           db_at.as<int32_t>(), ds_at.as<int32_t>(), x_rows, max_r, y_at.as(), ld, stream, d_from);
+                ck(g::stream_synchronize(stream));
+
+                auto got = y_at.read(init_y.size());
+                auto ref = y_ref.read(init_y.size());
+                if (std::memcmp(got.data(), ref.data(), init_y.size() * sizeof(float)) != 0) {
+                    char lbl[96];
+                    std::snprintf(lbl, sizeof lbl, "Mmq::mul_at bit-exact %s %s", ggml_type_name(gt), cc.name);
+                    bad += compare(got, ref, lbl, 0.0f);
+                }
+            }
+
+            // No-op early-return checks and invalid-argument checks (run once on Q8_0)
+            if (t == 8) {
+                Buffer db_min(8), d_x(p::Mmq::q8_bytes(4, ni_at)), d_y(4 * no_at * 4);
+                int32_t b01[2] = {0, 4};
+                db_min.put(b01, 8);
+                mmq.mul_at(w_base, d_at.as<int64_t>(), t, no_at, ni_at, 0, d_x.ptr, db_min.as<int32_t>(), nullptr, 4, 4, d_y.as(), no_at, stream);
+                mmq.mul_at(w_base, d_at.as<int64_t>(), t, no_at, ni_at, 1, d_x.ptr, db_min.as<int32_t>(), nullptr, 0, 4, d_y.as(), no_at, stream);
+                mmq.mul_at(w_base, d_at.as<int64_t>(), t, no_at, ni_at, 1, d_x.ptr, db_min.as<int32_t>(), nullptr, 4, 0, d_y.as(), no_at, stream);
+
+                auto expect_invalid = [&](const char* what, auto fn) {
+                    bool threw = false;
+                    try { fn(); } catch (const std::invalid_argument&) { threw = true; }
+                    if (!threw) { std::printf("FAIL: Mmq::mul_at did not throw invalid_argument for %s\n", what); ++bad; }
+                };
+                expect_invalid("null at", [&] {
+                    mmq.mul_at(w_base, nullptr, t, no_at, ni_at, 1, d_x.ptr, db_min.as<int32_t>(), nullptr, 4, 4, d_y.as(), no_at, stream);
+                });
+                expect_invalid("null bounds", [&] {
+                    mmq.mul_at(w_base, d_at.as<int64_t>(), t, no_at, ni_at, 1, d_x.ptr, nullptr, nullptr, 4, 4, d_y.as(), no_at, stream);
+                });
+                p::metal_detail::allow_mm_rows(false);
+                expect_invalid("!mm_rows", [&] {
+                    mmq.mul_at(w_base, d_at.as<int64_t>(), t, no_at, ni_at, 1, d_x.ptr, db_min.as<int32_t>(), nullptr, 4, 4, d_y.as(), no_at, stream);
+                });
+                p::metal_detail::allow_mm_rows(true);
+            }
+        }
+        std::printf("Mmq::mul_at bit-exact parity: 4 types x %zu cases + error/noop checks done\n", cases.size());
+    }
+
     p::metal_detail::allow_mm_rows(true);
     ck(g::stream_synchronize(stream));ck(g::stream_destroy(stream));ggml_quantize_free();return bad?1:0;
 }
