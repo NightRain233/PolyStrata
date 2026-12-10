@@ -5038,8 +5038,9 @@ int main() {
                 const uint64_t limit65 = (total16 / 100) * 65 + ((total16 % 100) * 65) / 100;
                 const size_t cap16 = size_t((total16 / 100) * 48 + ((total16 % 100) * 48) / 100);
 
-                // 9a. metal_small_ram_avail_from_vm(): wired + compressor > 65% OR swap >= 5 GiB -> strict file_backed;
-                //     normal macOS 16 GiB dev desktop (54% wired+comp, 3.5 GiB static swap) keeps reclaimable bounded by non_pinned.
+                // 9a. metal_small_ram_avail_from_vm(): wired > 55% OR wired + compressor > 65% OR swap >= 6.5 GiB ->
+                //     strict file_backed; calm static desktop swap up to 6.4 GiB keeps non_pinned-bounded reclaimable.
+                const uint64_t calm_ceil = (uint64_t(65) << 30) / 10;
                 const auto ok_clean =
                     MemoryEngine::eval_small_ram_vm(1200 * kMiB, total16, 2500 * kMiB, 4062 * kMiB, 1000 * kMiB, 512 * kMiB);
                 require(ok_clean && *ok_clean == 4062 * kMiB, "clean 16 GiB Mac with low compressor/swap must keep reclaimable");
@@ -5047,17 +5048,21 @@ int main() {
                     MemoryEngine::eval_small_ram_vm(2200 * kMiB, total16, 2500 * kMiB, 4062 * kMiB, 6360 * kMiB, 3500 * kMiB);
                 require(ok_dev_desktop && *ok_dev_desktop == 4062 * kMiB,
                         "normal 16 GiB dev Mac (54% wired+comp, 3.5 GiB static swap) must keep non_pinned-bounded reclaimable");
+                const auto ok_calm_64 =
+                    MemoryEngine::eval_small_ram_vm(2300 * kMiB, total16, 2659 * kMiB, 5100 * kMiB, 1921 * kMiB, 6550 * kMiB);
+                require(ok_calm_64 && *ok_calm_64 == 5100 * kMiB,
+                        "calm 6.40 GiB static swap (28% wired+comp) must keep non_pinned-bounded reclaimable");
                 const auto at_edge =
-                    MemoryEngine::eval_small_ram_vm(1200 * kMiB, total16, limit65 - 2 * kGiB, 4062 * kMiB, 2 * kGiB, 5 * kGiB - 1);
-                require(at_edge && *at_edge == 4062 * kMiB, "exact 65% wired+comp and <5 GiB swap must still allow reclaimable");
+                    MemoryEngine::eval_small_ram_vm(1200 * kMiB, total16, limit65 - 2 * kGiB, 4062 * kMiB, 2 * kGiB, calm_ceil - 1);
+                require(at_edge && *at_edge == 4062 * kMiB, "exact 65% wired+comp and <6.5 GiB swap must still allow reclaimable");
                 const auto comp_high =
                     MemoryEngine::eval_small_ram_vm(1200 * kMiB, total16, 2500 * kMiB, 4062 * kMiB, 8500 * kMiB, 0);
                 require(comp_high && *comp_high == 1200 * kMiB,
                         "wired + compressor > 65% did not fall back strictly to conservative file_backed");
-                const auto swap_5g =
-                    MemoryEngine::eval_small_ram_vm(1200 * kMiB, total16, 2000 * kMiB, 4062 * kMiB, 500 * kMiB, 5 * kGiB);
-                require(swap_5g && *swap_5g == 1200 * kMiB,
-                        "swap >= 5 GiB did not fall back strictly to conservative file_backed");
+                const auto swap_65g =
+                    MemoryEngine::eval_small_ram_vm(1200 * kMiB, total16, 2000 * kMiB, 4062 * kMiB, 500 * kMiB, calm_ceil);
+                require(swap_65g && *swap_65g == 1200 * kMiB,
+                        "swap >= 6.5 GiB did not fall back strictly to conservative file_backed");
 
                 // 9b. metal_small_ram_cap_for(): zero change < 4 GiB swap; gentle <= 768 MiB trim for calm static
                 //     [4, 6.5) GiB swap; full 1..2 GiB trim when swap_growing == true or swap >= 6.5 GiB.
@@ -5078,7 +5083,6 @@ int main() {
                         "5.5 GiB (5632 MiB) calm static swap cap must trim gently by 768 MiB (~7,096 MiB cap)");
                 require(MemoryEngine::eval_small_ram_cap_for(total16, 6 * kGiB, /*growing=*/false) == cap16 - 768 * kMiB,
                         "6.0 GiB calm static swap cap must stay capped at 768 MiB gentle trim");
-                const uint64_t calm_ceil = (uint64_t(65) << 30) / 10;
                 require(MemoryEngine::eval_small_ram_cap_for(total16, calm_ceil - 1, /*growing=*/false) == cap16 - 768 * kMiB,
                         "just below 6.5 GiB calm static swap must still use gentle 768 MiB trim");
                 require(MemoryEngine::eval_small_ram_cap_for(total16, calm_ceil, /*growing=*/false) == cap16 - 2 * kGiB,
@@ -5112,10 +5116,10 @@ int main() {
                 sw.mock_vm_stats = {2 * kGiB, 1 * kGiB, 8 * kGiB, 2240 * kMiB, true};
                 require(!sw.mind() && sw.resizes == 0,
                         "metal_mind_memory() grew cache while swap crept upward");
-                // Heavy swap (>= 5 GiB) even when flat: growth MUST be blocked!
-                sw.mock_vm_stats = {2 * kGiB, 1 * kGiB, 8 * kGiB, 5 * kGiB, true};
+                // Heavy swap (>= 6.5 GiB) even when flat: growth MUST be blocked!
+                sw.mock_vm_stats = {2 * kGiB, 1 * kGiB, 8 * kGiB, calm_ceil, true};
                 require(!sw.mind() && !sw.mind() && !sw.mind() && sw.resizes == 0,
-                        "metal_mind_memory() grew cache while swap >= 5 GiB");
+                        "metal_mind_memory() grew cache while swap >= 6.5 GiB");
                 // Under wired + compressor > 65% (even with 0 swap): growth MUST be blocked!
                 sw.mock_vm_stats = {3 * kGiB, 8 * kGiB, 8 * kGiB, 0, true};
                 require(!sw.mind() && !sw.mind() && !sw.mind() && sw.resizes == 0,
@@ -5147,23 +5151,28 @@ int main() {
                 require(sw.mind() && sw.resizes == 4 && sw.resized_to == 0,
                         "target == 0 must shrink immediately even when held < 512 MiB");
 
-                // 9c2. Calm static 5.5 GiB (5632 MiB) swap in metal_mind_memory() keeps gentle 768 MiB cap (~7,096 MiB)
-                //      instead of slashing -2 GiB; once swap jumps +64 MiB (growing), shrinks to full -2 GiB cap!
+                // 9c2. Calm static 6.4 GiB (6550 MiB) swap in metal_mind_memory() recovers to gentle 768 MiB cap
+                //      (~7,096 MiB total) on 2nd calm sample and holds steady; active +64 MiB jump slashes to -2 GiB!
                 MemoryEngine calm;
                 calm.total_ram = total16;
                 calm.policy_fixture();
                 const size_t calm_cache = (cap16 - 768 * kMiB) - dense_b;
-                calm.set_cache_bytes(calm_cache);
-                calm.mock_metal_used = dense_b + calm_cache;
+                calm.set_cache_bytes(2500 * kMiB);
+                calm.mock_metal_used = dense_b + 2500 * kMiB;
                 calm.host = 8 * kGiB;
                 calm.small_host = 8 * kGiB;
-                calm.mock_vm_stats = {2500 * kMiB, 3000 * kMiB, 8 * kGiB, 5632 * kMiB, true};
-                require(!calm.mind() && !calm.mind() && calm.resizes == 0,
-                        "calm flat 5.5 GiB swap must preserve gentle 768 MiB cap without slashing cache");
+                calm.mock_vm_stats = {2659 * kMiB, 1921 * kMiB, 8 * kGiB, 6550 * kMiB, true};
+                require(!calm.mind() && calm.resizes == 0,
+                        "1st calm 6.4 GiB swap sample must wait for 2nd calm confirmation");
+                require(calm.mind() && calm.resizes == 1 && calm.resized_to == calm_cache,
+                        "2nd calm 6.4 GiB swap sample must recover cache to gentle 768 MiB-trimmed cap");
+                calm.mock_metal_used = dense_b + calm_cache;
+                require(!calm.mind() && calm.resizes == 1,
+                        "calm flat 6.4 GiB swap must preserve gentle 768 MiB cap without slashing cache");
                 // Active +64 MiB swap jump -> swap_growing == true -> immediately slashes to full -2 GiB cap!
-                calm.mock_vm_stats = {2500 * kMiB, 3000 * kMiB, 8 * kGiB, 5696 * kMiB, true};
-                require(calm.mind() && calm.resizes == 1 && calm.resized_to == (cap16 - 2 * kGiB) - dense_b,
-                        "growing 5.5 GiB swap must immediately enforce full -2 GiB trim");
+                calm.mock_vm_stats = {2659 * kMiB, 1921 * kMiB, 8 * kGiB, 6614 * kMiB, true};
+                require(calm.mind() && calm.resizes == 2 && calm.resized_to == (cap16 - 2 * kGiB) - dense_b,
+                        "growing 6.4 GiB swap must immediately enforce full -2 GiB trim");
 
                 // 9d. pool_reseed() pressure skip: avail < host_min_free_bytes_, swap >= 4 GiB, and rekeep() backoff.
                 MemoryEngine rs;
