@@ -2742,6 +2742,103 @@ class StreamUsageChunk(unittest.TestCase):
         split = self.stream(stream_options={"include_usage": True})[-1]["usage"]
         self.assertEqual((split["prompt_tokens"], split["completion_tokens"]), (plain["prompt_tokens"], plain["completion_tokens"]))
 
+    def test_include_usage_uses_fast_stream_plain_meta_path_and_burst_flush(self):
+        """stream_options.include_usage=True activates plain_meta + _fast_stream.sse_delta_frame() for delta chunks,
+        still emits the split final usage chunk, and coalesces already-queued burst frames into fewer flushes."""
+        import queue as _queue
+        from serve import server
+
+        fast_calls = []
+        real_fast = server._fast_stream()
+
+        class SpyFast:
+            @staticmethod
+            def sse_delta_frame(pfx, text, sfx):
+                fast_calls.append(text)
+                if real_fast is not None:
+                    return real_fast.sse_delta_frame(pfx, text, sfx)
+                return pfx + json.dumps(text, ensure_ascii=False).encode() + sfx
+
+        # 1) Verify include_usage=True hits fast_ext.sse_delta_frame AND splits usage into choices=[]
+        with mock.patch.object(server, "_fast_stream", return_value=SpyFast):
+            chunks = self.stream(stream_options={"include_usage": True})
+        self.assertGreater(len(fast_calls), 0, "include_usage=True must use fast plain_meta delta path")
+        self.assertEqual("".join(fast_calls), "answer")
+        self.assertEqual(chunks[-1]["choices"], [])
+        self.assertIn("usage", chunks[-1])
+        self.assertEqual(chunks[-2]["choices"][0]["finish_reason"], "stop")
+        self.assertNotIn("usage", chunks[-2])
+
+        # 2) Verify burst-drain coalescing: a 6-token queued burst flushes ONCE (vs 6 flushes when empty)
+        tok = ByteTokenizer()
+
+        class BurstMockEngine(MockEngine):
+            def __init__(self, reply, burst_queued: bool):
+                super().__init__(tok, reply, max_context=CTX)
+                self.burst_queued = burst_queued
+
+            def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+                out_ids = list(super().generate(ids, max_new, sampling, cancel, embeddings=embeddings))
+                if not self.burst_queued:
+                    yield from out_ids
+                    return
+                q = _queue.Queue()
+                for tid in out_ids:
+                    q.put(tid)
+                cancel._strata_burst_q = q
+                while not q.empty():
+                    tid = q.get_nowait()
+                    yield tid
+                flush_cb = getattr(cancel, "_strata_flush_cb", None)
+                if flush_cb is not None:
+                    flush_cb()
+
+        def run_and_count_writes(reply: str, burst_queued: bool):
+            eng = BurstMockEngine(reply, burst_queued=burst_queued)
+            svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+            httpd = serve(svc, port=0)
+            base = f"http://127.0.0.1:{httpd.server_address[1]}"
+            orig_sse_write = httpd.RequestHandlerClass._sse_write
+            writes = []
+
+            def spy_write(handler_self, data: bytes):
+                writes.append(data)
+                return orig_sse_write(handler_self, data)
+
+            try:
+                with mock.patch.object(httpd.RequestHandlerClass, "_sse_write", spy_write):
+                    body = {"model": "m", "messages": [{"role": "user", "content": "hi"}],
+                            "max_tokens": 64, "stream": True, "stream_options": {"include_usage": True}}
+                    req = urllib.request.Request(base + "/v1/chat/completions", data=json.dumps(body).encode(),
+                                                 headers={"Content-Type": "application/json"})
+                    with urllib.request.urlopen(req, timeout=30) as r:
+                        raw = r.read().decode()
+                frames = [json.loads(x[6:]) for x in raw.split("\n\n")
+                          if x.startswith("data: ") and x[6:] != "[DONE]"]
+                return writes, frames
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
+        writes_single, frames_single = run_and_count_writes("</think>\n\nhello world", burst_queued=False)
+        writes_burst, frames_burst = run_and_count_writes("</think>\n\nhello world", burst_queued=True)
+        # Reconstructed content and final usage chunk are identical, with far fewer socket writes in burst mode
+        text_single = "".join(c["choices"][0]["delta"].get("content", "") for c in frames_single if c["choices"])
+        text_burst = "".join(c["choices"][0]["delta"].get("content", "") for c in frames_burst if c["choices"])
+        self.assertEqual((text_single, text_burst), ("hello world", "hello world"))
+        self.assertEqual(frames_burst[-1]["choices"], [])
+        self.assertIn("usage", frames_burst[-1])
+        self.assertLess(len(writes_burst), len(writes_single) // 2,
+                        f"expected burst coalescing to cut writes: burst={len(writes_burst)} vs single={len(writes_single)}")
+
+        # 3) Verify build_fast_stream helper falls back cleanly when compiler is absent
+        from serve import build_fast_stream as bfs
+        with mock.patch.object(bfs, "_find_compiler", return_value=None):
+            ok, msg = bfs.build_fast_stream(force=True, quiet=True)
+            self.assertFalse(ok)
+            self.assertIn("pure-Python fallback", msg)
+            self.assertEqual(bfs.main(["--force", "--best-effort", "--quiet"]), 0)
+
 
 class RecordingPrompt(MockEngine):
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):

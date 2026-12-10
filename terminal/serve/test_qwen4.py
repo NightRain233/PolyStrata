@@ -635,7 +635,7 @@ class Qwen4ThreeAPIsE2E(unittest.TestCase):
         st, raw = self.get("/v1/models")
         self.assertEqual(st, 200, raw)
         data = json.loads(raw)["data"]
-        self.assertEqual(data[0]["supported_reasoning_efforts"], ["none", "low", "high", "xhigh"])
+        self.assertEqual(data[0]["supported_reasoning_efforts"], ["none", "low", "medium", "high", "xhigh"])
 
         # Aliases inherit the advertised efforts cleanly
         prev_aliases = list(self.svc.aliases)
@@ -645,9 +645,29 @@ class Qwen4ThreeAPIsE2E(unittest.TestCase):
             self.assertEqual(st_a, 200, raw_a)
             entries = json.loads(raw_a)["data"]
             self.assertEqual([e["supported_reasoning_efforts"] for e in entries],
-                             [["none", "low", "high", "xhigh"], ["none", "low", "high", "xhigh"]])
+                             [["none", "low", "medium", "high", "xhigh"],
+                              ["none", "low", "medium", "high", "xhigh"]])
         finally:
             self.svc.set_aliases(prev_aliases)
+
+        # Advertised "medium" effort works end-to-end across effort_end=False and effort_end=True on all 3 APIs
+        prev_end = self.svc.effort_end
+        try:
+            for effort_end in (False, True):
+                self.svc.effort_end = effort_end
+                for path, body in (
+                    ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "medium"}),
+                    ("/v1/responses", {"input": "hi", "reasoning": {"effort": "medium"}}),
+                    ("/v1/messages", {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 64,
+                                      "output_config": {"effort": "medium"}}),
+                ):
+                    with self.subTest(effort_end=effort_end, path=path):
+                        self.set_reply("plan</think>Final answer.")
+                        st_m, raw_m = self.post(path, body)
+                        self.assertEqual(st_m, 200, raw_m)
+                        self.assertIn("Reasoning effort is set to high.", self.last_prompt_text())
+        finally:
+            self.svc.effort_end = prev_end
 
         # Family helper consistency across Inkling, Hy4, and generic templates
         try:
@@ -1132,6 +1152,44 @@ class Qwen4RedTeamSecurityAndPolyWiring(unittest.TestCase):
         self.assertNotEqual(end1, end2)
         self.assertEqual(s1.get(PREFIX_AT_KEY), end1)
         self.assertEqual(s2.get(PREFIX_AT_KEY), end2)
+
+    def test_system_turn_end_stops_at_first_non_system_turn_on_128k_prompt(self):
+        """_system_turn_end() scans only up to the first non-system turn (+16-token role header) instead of
+        walking a 128K token list."""
+        svc = self._make_qwen4_svc()
+        sys_msgs = [{"role": "system", "content": "Policy " * 30}, {"role": "user", "content": "Hello"}]
+        base_ids = svc.encode_prompt(sys_msgs, None, {"reasoning_effort": "high"})
+        want_end = svc._system_turn_end(base_ids)
+        self.assertIsNotNone(want_end)
+        # Append 128K plain user body tokens after the user turn opener (no further turn tokens needed)
+        huge_plain = base_ids[:want_end + 32] + ([ord("a")] * 131072) + base_ids[want_end + 32:]
+        self.assertEqual(svc._system_turn_end(huge_plain), want_end)
+
+        # Custom sequence verifies no element past want_end + 32 is ever touched (even without list.index C path)
+        class BoundedSeq:
+            def __init__(self, data, limit):
+                self._data = data
+                self._limit = limit
+                self.max_idx = -1
+
+            def __len__(self):
+                return len(self._data)
+
+            def __getitem__(self, key):
+                if isinstance(key, slice):
+                    stop = key.stop if key.stop is not None else len(self._data)
+                    if stop > self._limit:
+                        raise AssertionError(f"scanned past limit {self._limit}: slice {key}")
+                    self.max_idx = max(self.max_idx, stop - 1)
+                    return self._data[key]
+                if key >= self._limit:
+                    raise AssertionError(f"scanned past limit {self._limit}: index {key}")
+                self.max_idx = max(self.max_idx, key)
+                return self._data[key]
+
+        seq = BoundedSeq(huge_plain, limit=want_end + 32)
+        self.assertEqual(svc._system_turn_end(seq), want_end)
+        self.assertLess(seq.max_idx, want_end + 32)
 
 
 if __name__ == "__main__":

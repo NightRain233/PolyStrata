@@ -1981,6 +1981,43 @@ class MaxActiveDecode(FakeEngineCase):
         self.assertEqual(self.engine.active_decode_slots, set())
         self.assertEqual(self.engine.slot_paused, set())
 
+    def test_send_tokens_guards_mismatched_binary_payload_length(self):
+        """_send_tokens() must never emit a binary frame whose payload byte length disagrees with bin=<N>."""
+        import io
+        import struct
+        import types
+
+        eng = StrataEngine.__new__(StrataEngine)
+        eng.info = {"bin_tok": 1}
+        eng.wlock = threading.Lock()
+        eng.closing = False
+
+        class FakeStdin:
+            def __init__(self):
+                self.buffer = io.BytesIO()
+                self.flushed = 0
+
+            def flush(self):
+                self.flushed += 1
+
+        prompt = [10, 20, 30]
+        expected = b"BGEN 0 10 bin=3\n" + struct.pack("<3i", *prompt)
+        with mock.patch.dict("os.environ", {"STRATA_BIN_TOK": "1"}):
+            for bad_payload in (
+                b"\x01" * 16,               # too long (2nd solo->batch bounce bug)
+                b"\x01" * 8,                # too short
+                b"\x01" * 11,               # misaligned
+                None,                       # missing
+                struct.pack("<3i", *prompt),  # exact match
+            ):
+                stdin = FakeStdin()
+                eng.proc = types.SimpleNamespace(stdin=stdin)
+                eng._send_tokens("BGEN 0 10", prompt, payload_bytes=bad_payload)
+                self.assertEqual(
+                    stdin.buffer.getvalue(), expected,
+                    f"failed for payload len={None if bad_payload is None else len(bad_payload)}",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

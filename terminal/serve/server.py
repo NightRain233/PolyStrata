@@ -2029,7 +2029,9 @@ class StrataEngine:
                         raise EngineClosing("this instance is draining; retry against the next instance") from None
                     raise self._engine_died(proc0) from None
             return
-        raw = payload_bytes if payload_bytes is not None else self._encode_bin_tokens(prompt)
+        expected_bytes = len(prompt) * 4
+        raw = (payload_bytes if (payload_bytes is not None and len(payload_bytes) == expected_bytes)
+               else self._encode_bin_tokens(prompt))
         head = f"{header} bin={len(prompt)}\n".encode("ascii")
         btrace("send>", f"{header} bin={len(prompt)}")
         wlock = getattr(self, "wlock", None)
@@ -2138,6 +2140,7 @@ class StrataEngine:
         def send_stop():
             if lines_q is self.lines:               # (a STOP to the engine that replaced this one would stop another request)
                 self._send("STOP")
+        cancel._strata_burst_q = lines_q
         while True:
             if held is not NO_LINE:
                 line, held = held, NO_LINE
@@ -2145,7 +2148,13 @@ class StrataEngine:
                 try:
                     # A client can leave before the first PP/token.  Poll its Event as often as _take_control does;
                     # the ten-second HTTP heartbeat is independent of how promptly STOP reaches the engine.
-                    line = lines_q.get(timeout=0.5)
+                    try:
+                        line = lines_q.get_nowait()
+                    except queue.Empty:
+                        flush_cb = getattr(cancel, "_strata_flush_cb", None)
+                        if flush_cb is not None:
+                            flush_cb()
+                        line = lines_q.get(timeout=0.5)
                 except queue.Empty:
                     if cancel.is_set() and not stopped:
                         send_stop()
@@ -2873,7 +2882,12 @@ class StrataEngine:
                                                             # the held prefix: prompt_read 1) and BDONE replace them
                         prompt = list(ids) + out            # promoted: it continues in a batch slot from here
                         if bin_ok:
-                            prompt_bytes = (prompt_bytes + self._encode_bin_tokens(out)) if (prompt_bytes is not None and out) else self._encode_bin_tokens(prompt)
+                            have = (len(prompt_bytes) // 4) if (prompt_bytes is not None and len(prompt_bytes) % 4 == 0) else -1
+                            if 0 <= have <= len(prompt):
+                                if have < len(prompt):
+                                    prompt_bytes = prompt_bytes + self._encode_bin_tokens(prompt[have:])
+                            else:
+                                prompt_bytes = self._encode_bin_tokens(prompt)
                             cancel._strata_prompt_bytes = prompt_bytes
                 while True:
                     if slot is None:
@@ -3132,10 +3146,17 @@ class StrataEngine:
                 yielding_slice = False
                 slot_heard = time.monotonic()
                 slot_stall_state: dict = {}
+                cancel._strata_burst_q = sq[slot]
                 while True:
                     try:
-                        poll_s = 0.25 if getattr(cancel, "_fast_poll", False) else 10.0
-                        line = sq[slot].get(timeout=poll_s)
+                        try:
+                            line = sq[slot].get_nowait()
+                        except queue.Empty:
+                            flush_cb = getattr(cancel, "_strata_flush_cb", None)
+                            if flush_cb is not None:
+                                flush_cb()
+                            poll_s = 0.25 if getattr(cancel, "_fast_poll", False) else 10.0
+                            line = sq[slot].get(timeout=poll_s)
                     except queue.Empty:
                         if self.gen != born:                # #4451: the engine it was admitted on is gone (and so is its slot)
                             phase = "none"
@@ -3515,6 +3536,7 @@ class StrataEngine:
         silence_grace_cap = max(allow, silence)
         silence_grace_used = 0.0
         last_silence_act = self._activity() if allow > 0 else None
+        cancel._strata_burst_q = lines_q
         try:
             while True:
                 wait = 10.0
@@ -3543,8 +3565,14 @@ class StrataEngine:
                     if carry is not NO_LINE:              # the line read after a token for its LP line
                         line, carry = carry, NO_LINE
                     else:
-                        poll_s = 0.05 if getattr(cancel, "_fast_poll", False) else 0.5
-                        line = lines_q.get(timeout=min(wait, poll_s))
+                        try:
+                            line = lines_q.get_nowait()
+                        except queue.Empty:
+                            flush_cb = getattr(cancel, "_strata_flush_cb", None)
+                            if flush_cb is not None:
+                                flush_cb()
+                            poll_s = 0.05 if getattr(cancel, "_fast_poll", False) else 0.5
+                            line = lines_q.get(timeout=min(wait, poll_s))
                 except queue.Empty:
                     if cancel.is_set():
                         return
@@ -4904,7 +4932,9 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
             args = [x for x in args if x != "--no-draft"]
             decision = drafting.Decision(asked, "mtp")
         else:
-            decision = drafting.Decision(asked, "dflash2" if asked == "dflash2" and "--draft-model" in args else "mtp")
+            decision = drafting.Decision(
+                asked, "dflash2" if asked == "dflash2" and ("--draft-model" in args or "--dflash2" in args) else "mtp"
+            )
     else:
         shaped = {**cfg, "args": args, **({"user_args": mine} if mine else {})}
         decision = drafting.apply(shaped, klass=drafting.card_class(archs) if archs else drafting_card_class(), data_dir=drafting.data_dir_of(args), backend=backend, archs=archs,
@@ -5924,24 +5954,49 @@ class Service:
         before the first non-system turn).  Returns None when the prompt has no leading system/developer turn."""
         if getattr(self.tok, "pre", "") == "laguna":
             return None
-        opens = [i for i, t in enumerate(ids) if t in self.turn_ids]
-        if not opens:
+        turn_ids = self.turn_ids
+        if not turn_ids:
+            return None
+        n_ids = len(ids)
+        if len(turn_ids) == 1 and isinstance(ids, (list, tuple)):
+            only_tid = next(iter(turn_ids))
+
+            def next_open(start: int, stop: int | None = None) -> int | None:
+                if start >= n_ids:
+                    return None
+                try:
+                    return ids.index(only_tid, start) if stop is None else ids.index(only_tid, start, stop)
+                except ValueError:
+                    return None
+        else:
+            def next_open(start: int, stop: int | None = None) -> int | None:
+                end = n_ids if stop is None else min(stop, n_ids)
+                for i in range(start, end):
+                    if ids[i] in turn_ids:
+                        return i
+                return None
+
+        first = next_open(0)
+        if first is None:
             return None
         if self.call_format == "inkling":
             sys_id = self.tok.encode("<|message_system|>", parse_special=True)
             sys_tok = sys_id[0] if len(sys_id) == 1 else None
-            if sys_tok is not None and ids[opens[0]] != sys_tok:
+            if sys_tok is not None and ids[first] != sys_tok:
                 return None
-            for idx, p in enumerate(opens):
+            p = first
+            while p is not None:
                 if sys_tok is not None and ids[p] != sys_tok:
                     return p
-                nxt = opens[idx + 1] if idx + 1 < len(opens) else len(ids)
-                head = self.tok.decode(ids[p:min(nxt, p + 64)])
+                limit = min(n_ids, p + 64)
+                nxt_head = next_open(p + 1, limit)
+                head = self.tok.decode(ids[p:nxt_head if nxt_head is not None else limit])
                 if "Thinking effort level:" in head:
                     return p
+                p = nxt_head if nxt_head is not None else next_open(limit)
             return None
         if self.call_format == "dsml":
-            p = opens[0]
+            p = first
             if p <= 0:
                 return None
             special = getattr(self.tok, "special_ids", None) or {}
@@ -5957,24 +6012,32 @@ class Service:
             # Qwen4 emits `<|im_start|>system\nReasoning effort is set to ...` (+ tools) as its first turn, followed
             # by separate `<|im_start|>system\n...` turns for leading system/developer messages before the first
             # non-system turn.
-            def _is_qwen4_system(pos: int, nxt: int) -> bool:
-                role_head = self.tok.decode(ids[pos + 1:min(nxt, pos + 16)])
-                return role_head.startswith("system\n")
-            if len(opens) < 2 or not _is_qwen4_system(opens[0], opens[1]):
+            second = next_open(first + 1)
+            if second is None:
                 return None
-            for idx in range(1, len(opens)):
-                p = opens[idx]
-                nxt = opens[idx + 1] if idx + 1 < len(opens) else len(ids)
-                if not _is_qwen4_system(p, nxt):
+
+            def _is_qwen4_system(pos: int, end_head: int) -> bool:
+                role_head = self.tok.decode(ids[pos + 1:end_head])
+                return role_head.startswith("system\n")
+
+            if not _is_qwen4_system(first, min(second, first + 16)):
+                return None
+            p = second
+            while p is not None:
+                limit = min(n_ids, p + 16)
+                nxt_head = next_open(p + 1, limit)
+                if not _is_qwen4_system(p, nxt_head if nxt_head is not None else limit):
                     return p
+                p = nxt_head if nxt_head is not None else next_open(limit)
             return None
-        if len(opens) < 2:
+        second = next_open(first + 1)
+        if second is None:
             return None
-        head = self.tok.decode(ids[opens[0]:min(opens[1], opens[0] + 16)])
+        head = self.tok.decode(ids[first:min(second, first + 16)])
         header_line = head.split("\n", 1)[0].lower()
         if "system" not in header_line and "developer" not in header_line:
             return None
-        return opens[1]
+        return second
 
     def keep_start(self, ids, seed: bool = False) -> None:
         """"warm_start": keep the prompt's static system/tools prefix for start_warm(), when it is long and not the one
@@ -6413,7 +6476,7 @@ class Service:
         if self.call_format == "inkling":
             return ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
         if self.qwen4:
-            return ["none", "low", "high", "xhigh"]
+            return ["none", "low", "medium", "high", "xhigh"]
         return None
 
     def v1_models(self) -> list[dict]:
@@ -11228,18 +11291,31 @@ def make_handler(svc: Service):
             split_usage = isinstance(stream_options, dict) and bool(stream_options.get("include_usage"))
             fast_ext = _fast_stream()
             plain_meta = None
+            burst_buf: list[bytes] = []
+            burst_cap = 16
+
+            def _flush_burst():
+                if burst_buf:
+                    payload = b"".join(burst_buf) if len(burst_buf) > 1 else burst_buf[0]
+                    burst_buf.clear()
+                    self._sse_write(payload)
+                    self.wfile.flush()
+
+            cancel._strata_flush_cb = _flush_burst
             try:
                 for c in chunks:
                     if c is None:
-                        self._sse_write(b": keep-alive\n\n")      # an SSE comment: clients ignore it
+                        burst_buf.append(b": keep-alive\n\n")      # an SSE comment: clients ignore it
+                        _flush_burst()
                     elif split_usage and c.get("usage") is not None:
                         head = {k: v for k, v in c.items() if k != "usage"}
                         tail = {"id": c["id"], "object": c["object"], "created": c["created"], "model": c["model"],
                                 "choices": [], "usage": c["usage"]}
                         for part in (head, tail):
-                            self._sse_write(b"data: " + json.dumps(part, ensure_ascii=False).encode() + b"\n\n")
+                            burst_buf.append(b"data: " + json.dumps(part, ensure_ascii=False).encode() + b"\n\n")
+                        _flush_burst()
                     elif (
-                        not split_usage and len(c) == 5 and "choices" in c
+                        len(c) == 5 and "choices" in c and "usage" not in c
                         and len(c["choices"]) == 1 and len(c["choices"][0]) == 3
                         and c["choices"][0].get("index") == 0
                         and c["choices"][0].get("finish_reason") is None
@@ -11248,7 +11324,8 @@ def make_handler(svc: Service):
                         delta = c["choices"][0]["delta"]
                         key = "content" if "content" in delta else ("reasoning_content" if "reasoning_content" in delta else None)
                         if key is not None and isinstance(delta[key], str):
-                            if plain_meta is None:
+                            meta_key = (c["id"], c["object"], c["created"], c["model"])
+                            if plain_meta is None or plain_meta[0] != meta_key:
                                 meta_head = (
                                     b'data: {"id": ' + json.dumps(c["id"], ensure_ascii=False).encode()
                                     + b', "object": ' + json.dumps(c["object"], ensure_ascii=False).encode()
@@ -11257,22 +11334,28 @@ def make_handler(svc: Service):
                                     + b', "choices": [{"index": 0, "delta": {'
                                 )
                                 plain_meta = (
+                                    meta_key,
                                     meta_head + b'"content": ',
                                     meta_head + b'"reasoning_content": ',
                                     b'}, "finish_reason": null}]}\n\n',
                                 )
-                            pfx = plain_meta[0] if key == "content" else plain_meta[1]
-                            sfx = plain_meta[2]
+                            pfx = plain_meta[1] if key == "content" else plain_meta[2]
+                            sfx = plain_meta[3]
                             frame = fast_ext.sse_delta_frame(pfx, delta[key], sfx) if fast_ext is not None else None
                             if frame is None:
                                 frame = pfx + json.dumps(delta[key], ensure_ascii=False).encode() + sfx
-                            self._sse_write(frame)
+                            burst_buf.append(frame)
+                            burst_q = getattr(cancel, "_strata_burst_q", None)
+                            if len(burst_buf) >= burst_cap or burst_q is None or burst_q.empty():
+                                _flush_burst()
                         else:
-                            self._sse_write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
+                            burst_buf.append(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
+                            _flush_burst()
                     else:
-                        self._sse_write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
-                    self.wfile.flush()
-                self._sse_write(b"data: [DONE]\n\n")
+                        burst_buf.append(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
+                        _flush_burst()
+                burst_buf.append(b"data: [DONE]\n\n")
+                _flush_burst()
                 self._sse_end()
             except OSError:
                 self.close_connection = True
@@ -11280,20 +11363,47 @@ def make_handler(svc: Service):
                 svc.note_client_disconnect(cancel)           # client went away: stop the engine
                 chunks.close()
             except EngineDied as e:                          # mid-stream: say so, then end the stream properly
+                try:
+                    _flush_burst()
+                except OSError:
+                    pass
                 self._chat_failed(died_note(e))
             except QueueWaitExpired as e:
+                try:
+                    _flush_burst()
+                except OSError:
+                    pass
                 self._chat_failed(str(e), "rate_limit_error", "queue_wait_timeout")
             except StructuredOutputError as e:
+                try:
+                    _flush_burst()
+                except OSError:
+                    pass
                 self._chat_failed(str(e), "structured_output_failed", "structured_output_failed")
             except ValueError as e:                          # the engine's ERR after the stream started: the
+                try:
+                    _flush_burst()
+                except OSError:
+                    pass
                 self._chat_failed(str(e))   # headers are sent, so no 400 now
             except (GpuBusy, EngineStarting, EngineStuck, ModelBusy) as e:
+                try:
+                    _flush_burst()
+                except OSError:
+                    pass
                 self._chat_failed(str(e))   # _post's handler would write HTTP into the stream's body
             except ClientGone:
                 self.close_connection = True
                 raise
             except Exception:                                # no silent end: the client would take it for a whole answer
+                try:
+                    _flush_burst()
+                except OSError:
+                    pass
                 self._chat_failed(self._stream_crashed())
+            finally:
+                cancel._strata_flush_cb = None
+                cancel._strata_burst_q = None
 
         def _stream_crashed(self):
             """An unexpected error in a started stream: the traceback for the log, a plain sentence for the client."""

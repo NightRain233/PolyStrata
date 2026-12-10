@@ -498,10 +498,15 @@ public:
     }
     /// The lines waiting that start with `head`, out of the queue, the others left in their order.
     std::vector<std::string> take(const char* head) {
+        return take_if(head, [](const std::string&) { return true; });
+    }
+    /// The lines waiting that start with `head` and satisfy `pred`, out of the queue, the others left in their order.
+    template<class Pred>
+    std::vector<std::string> take_if(const char* head, Pred&& pred) {
         std::lock_guard<std::mutex> l(m_);
         std::vector<std::string> out;
         for (auto it = q_.begin(); it != q_.end();) {
-            if (it->line.rfind(head, 0) == 0) {
+            if (it->line.rfind(head, 0) == 0 && pred(it->line)) {
                 out.push_back(std::move(it->line));
                 it = q_.erase(it);
             } else {
@@ -687,7 +692,9 @@ struct Session {
           most(lookup > 0 || e.drafts() ? std::min<int>(e.max_window(), strata::spec::DraftPolicy::kMaxT) : 1),
           look(lookup > 0 && most > 1),
           repeats(std::max(lookup, 3), 64, (size_t) e.max_context() + 4096), policy(most),
-          shared_prefix_dir(f.shared_prefix_dir) {}
+          shared_prefix_dir(f.shared_prefix_dir) {
+        policy.set_all_cached(engine.cached_experts() >= engine.total_experts());
+    }
 
     static CacheOptions with_floor(Engine& e, const CacheFlags& f, uint64_t sp_binds,
                                    const std::shared_ptr<strata::core::HostRamPressurePolicy>& policy) {
@@ -773,7 +780,8 @@ struct Session {
                     int64_t max_new, const Sampling& s, const std::atomic<bool>& stop, OnToken on_token,
                     OnProgress on_progress, const std::function<bool(int64_t)>* between = nullptr,
                     bool prefill_only = false, int64_t prefix_at = -1, int64_t min_prefill_scope = 0,
-                    const std::function<void()>* on_prefill_done = nullptr) {
+                    const std::function<void()>* on_prefill_done = nullptr,
+                    const std::function<void()>* on_flush = nullptr) {
         Result r;
         const int64_t n = (int64_t) ids.size();
         Clock::time_point t0 = Clock::now(), shown = t0;   // bringing a parked conversation back is prompt time
@@ -930,9 +938,14 @@ struct Session {
             if (follow && r.produced < (int64_t) follow->size()) return (*follow)[(size_t) r.produced];
             return (int32_t) sampler.pick(logits, engine.n_vocab(), s, history, rng);
         };
-        // Shows a token.  False when the answer ends with it.
-        const auto show = [&](int32_t t) {
+        const auto flush_tokens = [&]() {
+            if (on_flush && *on_flush) (*on_flush)();
+        };
+        // Shows a token.  False when the answer ends with it.  Speculative accept bursts pass flush=false and
+        // flush once at the end of the verify step (avoiding per-token pipe write syscalls under MTP/DFlash2).
+        const auto show = [&](int32_t t, bool flush = true) {
             on_token(t);
+            if (flush) flush_tokens();
             ++r.produced;
             flush_decode_window(false);
             history.push_back(t);
@@ -1051,7 +1064,7 @@ struct Session {
                 int right = 0;
                 bool more = true;
                 t = card_picks ? engine.picked(0) : pick(engine.logits_of(0));
-                while (right < use.t - 1 && t == w[right + 1] && (more = show(t)))
+                while (right < use.t - 1 && t == w[right + 1] && (more = show(t, /*flush=*/false)))
                     t = card_picks ? engine.picked(++right) : pick(engine.logits_of(++right));
                 engine.keep(right + 1);
                 kept.read(w, right + 1);
@@ -1060,7 +1073,10 @@ struct Session {
                 if (use_dcut && !use.lookup && dcut_sent > 0) guesses.observe_block(use.t - 1, right);
                 policy.observe(use.lookup, use.t, right, match,
                                count(use.t, right + 1, engine.fused_draft_ready()));
-                if (!more) break;
+                if (!more) {
+                    flush_tokens();
+                    break;
+                }
                 if (engine.fused_draft_ready()) {
                     prefetched_draft = true;
                     prefetched_anchor = t;
@@ -2283,9 +2299,12 @@ int serve(Session& ss) {
         pp_prev_at = at;
     };
     const std::function<bool(int64_t)> between = [&](int64_t at) {
-        for (const std::string& l : lines.take("BSTOP ")) {
+        for (const std::string& l : lines.take_if("BSTOP ", [&](const std::string& s) {
+                 const int b = std::atoi(s.c_str() + 6);
+                 return b >= 0 && b < (int) slots.size() && b != admit && slots[(size_t) b].active;
+             })) {
             const int b = std::atoi(l.c_str() + 6);
-            if (b >= 0 && b < (int) slots.size()) slots[(size_t) b].stop = true;
+            slots[(size_t) b].stop = true;
         }
         int to = -1;
         for (const std::string& l : lines.take("BYIELD")) to = l.size() > 7 ? std::atoi(l.c_str() + 7) : -1;
@@ -2432,6 +2451,7 @@ int serve(Session& ss) {
                 engine.unfreeze_experts();
                 engine.resize_cache((int) reserve);
                 engine.refreeze_experts();
+                ss.policy.set_all_cached(engine.cached_experts() >= engine.total_experts());
                 const long long free_mib = (long long) engine.vram_free_mib();
                 std::fprintf(stderr, "strata-poly: VRAM %d MiB kept free: the expert cache %d -> %d of %d experts "
                                      "(%.2f of %.2f GiB), %lld MiB free now, in %.0f ms\n",
@@ -2741,10 +2761,12 @@ int serve(Session& ss) {
                 ss.piece_max_tokens = writing() ? std::min<int64_t>(engine.max_rows(), 512) : 0;
                 piece_t0 = Clock::now();
                 const int had = engine.cached_experts();
-                if (engine.mind_vram())
+                if (engine.mind_vram()) {
+                    ss.policy.set_all_cached(engine.cached_experts() >= engine.total_experts());
                     std::fprintf(stderr, "strata-poly: the expert cache %d -> %d experts (%.2f GiB) for the VRAM free "
                                          "now, %lld MiB left\n",
                                  had, engine.cached_experts(), engine.cached_gib(), (long long) engine.vram_free_mib());
+                }
                 ss.maybe_shrink_host_ram(false);
                 std::function<void()> capture_prefix;
                 if (ss.flags.o.auto_prefix_mib > 0 && pictures.at.empty() && prefix_at > 0 && prefix_at < n) {
@@ -2766,12 +2788,12 @@ int serve(Session& ss) {
                         }
                     };
                 }
+                const std::function<void()> flush_stdout = []() { std::fflush(stdout); };
                 r = ss.generate(
                     ids, pictures, pad, turn_at, max_new, s, lines.stop,
                     [&](int32_t t) {
                         first = t;
                         std::printf("T %d\n", (int) t);
-                        std::fflush(stdout);
                     },
                     [&](int64_t at, int64_t total, double ms, bool first) {
                         if (first) {
@@ -2790,7 +2812,7 @@ int serve(Session& ss) {
                         std::fflush(stdout);
                     },
                     (slots.empty() || req_prefill_only) ? nullptr : &between, req_prefill_only, prefix_at,
-                    resumed_yielded_unread, capture_prefix ? &capture_prefix : nullptr);
+                    resumed_yielded_unread, capture_prefix ? &capture_prefix : nullptr, &flush_stdout);
                 co_ok = ss.co_done;
                 ss.co_read.clear();
                 pictures.release_views();
@@ -2938,6 +2960,7 @@ int serve(Session& ss) {
                 engine.bind(0);
             };
             bool co_stepped = false;
+            std::vector<std::vector<float>> first_logits(co_used.size());
             try {
                 for (;;) {
                     try {
@@ -2951,9 +2974,17 @@ int serve(Session& ss) {
                     std::vector<int32_t> no_guess(co_seqs.size(), -1);
                     std::vector<int> ones(co_seqs.size(), 1);
                     engine.step(co_seqs.data(), last.data(), (int) co_seqs.size(), no_guess.data());
+                    for (size_t i = 0; i < co_used.size(); ++i) {
+                        const float* lg = engine.logits_of((int) i);
+                        first_logits[i].assign(lg, lg + engine.n_vocab());
+                    }
                     engine.keep_step(ones.data());
                 } else {
                     engine.step(co_seqs.data(), last.data(), (int) co_seqs.size());
+                    for (size_t i = 0; i < co_used.size(); ++i) {
+                        const float* lg = engine.logits_of((int) i);
+                        first_logits[i].assign(lg, lg + engine.n_vocab());
+                    }
                 }
                 co_stepped = true;
             } catch (const strata::poly::BasinKvPoolExhausted& e) {
@@ -2969,9 +3000,8 @@ int serve(Session& ss) {
             if (co_stepped) {
                 for (size_t i = 0; i < co_used.size(); ++i) {
                     Slot& sl = slots[(size_t) co_used[i]->slot];
-                    const float* lg = engine.logits_of((int) i);
                     sl.held = co_used[i]->ids;
-                    sl.first.assign(lg, lg + engine.n_vocab());
+                    sl.first = std::move(first_logits[i]);
                     std::printf("BCOK %d %zu\n", co_used[i]->slot, sl.held.size());
                 }
                 std::fflush(stdout);
