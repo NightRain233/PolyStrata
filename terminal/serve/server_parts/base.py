@@ -154,6 +154,107 @@ LOOP_TAIL_CHARS = 2048           # chars at the end of the reasoning also checke
 LOOP_TAIL_PERIOD = 64            # a period at most this long in that tail reads as a fully repeated window
 
 
+DEGENERATE_ORPHAN_TAG_LIMIT = 8     # consecutive orphan/malformed structural tags in answering/tool-call phase
+DEGENERATE_LOOP_WINDOW = 128        # repeating token n-gram span for runaway tool-call / structural-tag loop guard
+DEGENERATE_LOOP_MAX_PERIOD = 32     # max repeating period (<= 32 tokens -> >= 4 exact verbatim cycles in 128 tokens)
+
+_ORPHAN_STRUCT_TAG_RE = re.compile(
+    r"</?(?:think|reasoning|thought|tool_call)>|</(?:function|parameter|invoke)>|<tool_call>[ \t]*[^\s<>]{1,40}>",
+    re.IGNORECASE,
+)
+_MALFORMED_TOOL_OPEN_RE = re.compile(
+    r"<tool_call>[ \t]*(?!<function=|</?invoke\b|<parameter=|\{)[^\s<>]{1,40}>",
+    re.IGNORECASE,
+)
+_LOOP_STRUCT_TAG_RE = re.compile(
+    r"</?(?:think|reasoning|thought|tool_call|function|parameter|invoke)\b|<function=|<parameter=",
+    re.IGNORECASE,
+)
+_TRIVIAL_LOOP_UNIT_RE = re.compile(r"[\s{}\[\](),:;|_\-=*#`\"'.+/\\<>]+")
+
+
+def trailing_orphan_structural_tags(text: str, limit: int = DEGENERATE_ORPHAN_TAG_LIMIT) -> int:
+    """Count consecutive trailing orphan/malformed LLM structural tags separated only by whitespace.
+    Linear O(len(tail)) backwards scan with zero backtracking."""
+    s = text[-512:].rstrip()
+    pos = len(s)
+    count = 0
+    while pos > 0 and s[pos - 1] == ">":
+        lt = s.rfind("<", 0, pos)
+        if lt < 0:
+            break
+        if not _ORPHAN_STRUCT_TAG_RE.fullmatch(s[lt:pos]):
+            break
+        count += 1
+        if count >= limit:
+            return count
+        pos = lt
+        while pos > 0 and s[pos - 1].isspace():
+            pos -= 1
+    return count
+
+
+class DegenerateLoopGuard:
+    """Conservative circuit breaker for 3-bit malformed tool-call / orphan structural-tag loops during
+    answering (`content`) and tool-call (`call`/`json`/`invoke`) phases.
+
+    Triggers only on:
+      (a) >= 8 consecutive orphan/malformed structural tags (</think>, </reasoning>, <tool_call>,
+          </tool_call>, <tool_call>bash>, </function>, </parameter>, </invoke>), or
+      (b) exact short-period repeating token n-gram (period 1..32) spanning >= 128 tokens whose
+          repeating unit either carries an LLM structural/tool tag, or repeats non-trivial content
+          inside an open tool call or after malformed <tool_call> markup.
+
+    Designed for zero false positives on valid code, nested braces, indentation, JSON arrays,
+    markdown tables, repeated test assertions, HTML/JSX tags, and Chinese/English prose."""
+
+    def __init__(self, tok):
+        self._tok = tok
+        self._ids: list[int] = []
+        self._text: str = ""
+        self.has_malformed_tool: bool = False
+
+    def reset(self) -> None:
+        self._ids.clear()
+        self._text = ""
+        self.has_malformed_tool = False
+
+    def feed(self, token_id: int, piece: str, *, state: str, malformed_tool: bool = False) -> str | None:
+        if state not in ("content", "call", "json", "invoke"):
+            return None
+        self._ids.append(token_id)
+        if len(self._ids) > DEGENERATE_LOOP_WINDOW * 2:
+            del self._ids[:-DEGENERATE_LOOP_WINDOW]
+        if piece:
+            self._text = (self._text + piece)[-1024:]
+        if malformed_tool:
+            self.has_malformed_tool = True
+        elif ">" in piece and "<tool_call>" in self._text[-96:].lower():
+            if _MALFORMED_TOOL_OPEN_RE.search(self._text[-96:]):
+                self.has_malformed_tool = True
+
+        # (a) Consecutive orphan / malformed structural tags (only check when a tag closes)
+        if ">" in piece:
+            tag_run = trailing_orphan_structural_tags(self._text, DEGENERATE_ORPHAN_TAG_LIMIT)
+            if tag_run >= DEGENERATE_ORPHAN_TAG_LIMIT:
+                return f"orphan_structural_tags({tag_run})"
+
+        # (b) Exact short-period token n-gram loop spanning >= 128 tokens
+        if len(self._ids) >= DEGENERATE_LOOP_WINDOW:
+            window = self._ids[-DEGENERATE_LOOP_WINDOW:]
+            last_tok = window[-1]
+            for p in range(1, DEGENERATE_LOOP_MAX_PERIOD + 1):
+                if window[-1 - p] == last_tok and window[p:] == window[:-p]:
+                    unit = self._tok.decode(window[-p:])
+                    if _LOOP_STRUCT_TAG_RE.search(unit):
+                        return f"repeating_tag_loop(period={p},tokens={DEGENERATE_LOOP_WINDOW})"
+                    if (state in ("call", "json", "invoke") or self.has_malformed_tool):
+                        if unit.strip() and not _TRIVIAL_LOOP_UNIT_RE.fullmatch(unit):
+                            return f"repeating_tool_loop(period={p},tokens={DEGENERATE_LOOP_WINDOW})"
+                    break
+        return None
+
+
 def reasoning_repeat_coverage(text):
     """Coverage of recent words by 12-word passages seen at least three times.
 

@@ -309,9 +309,6 @@ def recommend_poly_args(info, *, family, model="", model_spec=None, context=8192
     elif parallel >= 2 and draft and family in GDN_FAMILIES:
         args += ["--batch-mtp", "auto"]
         reasons.append("adaptive batched speculative decoding (--batch-mtp auto)")
-        if family == "qwen4" and (regime in ("partial_cache", "tight_fit") or 0.0 < ram_gb <= 32.0):
-            args += ["--snap-dtype", "fp16"]
-            reasons.append("FP16 GDN rollback snapshots halve speculative state memory")
 
     if regime == "partial_cache":
         args += ["--defer-rank", "0"]
@@ -328,6 +325,14 @@ def recommend_poly_args(info, *, family, model="", model_spec=None, context=8192
             sp_mib = 4096
         args += ["--shared-prefix-mib", str(sp_mib)]
         reasons.append(f"shared-prefix KV cache ({sp_mib} MiB)")
+
+    has_cache_snap = _has_flag(args, "--shared-prefix-mib") or _has_flag(args, "--conversation-cache-mib")
+    if family == "qwen4" and (
+        (0.0 < ram_gb <= 24.0 and has_cache_snap)
+        or (parallel >= 2 and draft and (regime in ("partial_cache", "tight_fit") or 0.0 < ram_gb <= 32.0))
+    ):
+        args += ["--snap-dtype", "fp16"]
+        reasons.append("FP16 GDN snapshots halve speculative rollback and KV-cache snapshot memory")
 
     if parallel >= 3 and regime in ("partial_cache", "tight_fit"):
         cfg_updates["max_active_decode"] = "auto"
@@ -460,6 +465,10 @@ def apply_auto_profile(cfg, a, old, *, info, family, model="", model_spec=None,
         or flag_value(existing, "--shared-prefix-mib", None) == "0"
         or flag_value(user_preserved, "--shared-prefix-mib", None) == "0"
     )
+    user_conv_off = (
+        flag_value(existing, "--conversation-cache-mib", None) == "0"
+        or flag_value(user_preserved, "--conversation-cache-mib", None) == "0"
+    )
     applied_args = []
     auto_added_kv = False
     auto_added_sp_mib = False
@@ -481,6 +490,8 @@ def apply_auto_profile(cfg, a, old, *, info, family, model="", model_spec=None,
         if user_pb_off and flag == "--prefill-cache-bias-max":
             continue
         if user_sp_off and flag == "--shared-prefix-mib":
+            continue
+        if user_sp_off and user_conv_off and not (parallel >= 2 and draft) and flag == "--snap-dtype":
             continue
         existing.append(flag)
         applied_args.append(flag)
