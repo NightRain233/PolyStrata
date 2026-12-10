@@ -403,7 +403,7 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
         self.assertEqual(P.flag_value(args_16, "--snap-dtype"), "fp16")
         self.assertEqual(args_16.count("--snap-dtype"), 1)
         self.assertEqual(cfg_16["effort_position"], "end")
-        self.assertEqual(cfg_16["reasoning_budget_tokens"], 1024)
+        self.assertNotIn("reasoning_budget_tokens", cfg_16)
         self.assertEqual(plan_16["profile"], "fast")
 
         # 24 GB single-stream lossless also enables --snap-dtype fp16 when caches are active,
@@ -498,7 +498,7 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                 args = cfg["args"]
                 self.assertEqual(cfg["arch"], "qwen4exp")
                 self.assertEqual(cfg["effort_position"], "end")
-                self.assertEqual(cfg["reasoning_budget_tokens"], 1024)
+                self.assertEqual(cfg["reasoning_budget_tokens"], 0)
                 self.assertEqual(cfg["shared_prefix_mib"], 512)
                 self.assertEqual(P.flag_value(args, "--shared-prefix-mib"), "512")
                 self.assertIsNotNone(P.flag_value(args, "--shared-prefix-dir"))
@@ -509,6 +509,11 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                 self.assertEqual(P.flag_value(args, "--snap-dtype"), "fp16")
                 self.assertEqual(args.count("--snap-dtype"), 1)
                 self.assertIn("--prefill-prefetch", args)
+
+            # Explicit --reasoning-budget override remains opt-in and renders directly into config JSON
+            cfg_budget = dry_run(16, "--mode", "linger", "--reasoning-budget", "2048")
+            self.assertEqual(cfg_budget["effort_position"], "end")
+            self.assertEqual(cfg_budget["reasoning_budget_tokens"], 2048)
 
             # Auto-tiered --mode linger matrix across 16 / 18 / 24 / 32 / 36 / 48 / 64 GB Macs,
             # ALL tiers default to 2-slot concurrency and match metal_poly_setup.recommend_linger_tier() 1-to-1
