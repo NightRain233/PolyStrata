@@ -165,6 +165,8 @@ void Qwen4::begin_pass() {
     full_snaps_ = false;
     basin_qsa_buf_ = nullptr;
     basin_bscore_blocks_ = 0;
+    gr_fused_part_ = nullptr;
+    gr_fused_ssg_ = nullptr;
     qsa_cow_snaps_.clear();
 }
 
@@ -1126,6 +1128,15 @@ void Qwen4::alloc_caches() {
     zero_vram(gr_q8_cnt_, cnt_bytes);
     if (hc_lr_ % 32 == 0)
         gr_lo_q8_ = dmalloc(8 * kernels::native_q8_1_bytes(hc_lr_), "GR lo Q8_1 scratch");
+#if defined(STRATA_GPU_METAL)
+    if (opt_.metal_optimize && q4_metal_gr_fused_enabled()) {
+        const auto sc = q4_gr_fused_scratch_size(n_embd_, hc_, hc_lr_, 4);
+        if (sc.part_floats > 0 && sc.ssg_floats > 0) {
+            gr_fused_part_ = (float*) dmalloc(sc.part_floats * sizeof(float), "GR fused part");
+            gr_fused_ssg_ = (float*) dmalloc(sc.ssg_floats * sizeof(float), "GR fused ssg");
+        }
+    }
+#endif
 }
 
 void Qwen4::assign_scratch() {
@@ -1419,7 +1430,39 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
     q4_gr_gate_mean_quant(gr_xn_, gr_gate_, out_mixed, out_xq, n_embd_, hc_, n, st_);
 }
 
+bool Qwen4::try_gr_fused(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
+                         float* out_mixed, void* out_xq, float* out_inj, int n) {
+#if defined(STRATA_GPU_METAL)
+    if (!opt_.metal_optimize || n < 1 || n > 4 || !gr_fused_part_ || !gr_fused_ssg_) return false;
+    if (!w.norm.p || !w.up.p || w.up.scale != 1.0f) return false;
+    const bool has_merged = (w.down_inject.p != nullptr);
+    const Dev& wd = has_merged ? w.down_inject : w.down;
+    if (!wd.p || wd.scale != 1.0f) return false;
+    const bool has_inj = has_merged || (w.inject.p != nullptr);
+    if (!has_merged && w.inject.p && w.inject.scale != 1.0f) return false;
+    return q4_gr_fused_read((int) wd.type, wd.p,
+                            (!has_merged && w.inject.p) ? (int) w.inject.type : 0,
+                            (!has_merged && w.inject.p) ? w.inject.p : nullptr,
+                            has_inj,
+                            (int) w.up.type, w.up.p,
+                            r_io, block_out, prev_inj, fp(w.norm),
+                            out_mixed, out_xq, out_inj,
+                            gr_fused_part_, gr_fused_ssg_,
+                            n_embd_, hc_, hc_lr_, n, rms_eps_, st_);
+#else
+    (void) w; (void) r_io; (void) block_out; (void) prev_inj;
+    (void) out_mixed; (void) out_xq; (void) out_inj; (void) n;
+    return false;
+#endif
+}
+
 void Qwen4::gr_read(const GrWeights& w, const float* r_in, float* out_mixed, void* out_xq, float* out_inj, int n) {
+#if defined(STRATA_GPU_METAL)
+    if (opt_.metal_optimize && q4_metal_gr_fused_enabled() && n >= 1 && n <= 4 &&
+        try_gr_fused(w, const_cast<float*>(r_in), nullptr, nullptr, out_mixed, out_xq, out_inj, n)) {
+        return;
+    }
+#endif
     auto needs_q8 = [&](const Dev& d) {
         return d.p && d.type != kTypeF32 && d.type != kTypeBF16 &&
                !(mmq_ && n >= kStageRows && Mmq::fits((int) d.type, d.n_out, d.n_in));
@@ -1432,6 +1475,12 @@ void Qwen4::gr_read(const GrWeights& w, const float* r_in, float* out_mixed, voi
 
 void Qwen4::gr_read_after_write(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
                                 float* out_mixed, void* out_xq, float* out_inj, int n) {
+#if defined(STRATA_GPU_METAL)
+    if (opt_.metal_optimize && q4_metal_gr_fused_enabled() && n >= 1 && n <= 4 &&
+        try_gr_fused(w, r_io, block_out, prev_inj, out_mixed, out_xq, out_inj, n)) {
+        return;
+    }
+#endif
     auto needs_q8 = [&](const Dev& d) {
         return d.p && d.type != kTypeF32 && d.type != kTypeBF16 &&
                !(mmq_ && n >= kStageRows && Mmq::fits((int) d.type, d.n_out, d.n_in));

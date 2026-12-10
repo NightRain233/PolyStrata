@@ -22,6 +22,7 @@
 #include "strata/poly/vram_budget.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -111,6 +112,8 @@ struct Options {
     int expert_swaps = -1;        ///< experts on their way into the cache at a time while an answer is written, each
                                   ///< to the slot of one the answer uses less; 0: the cache stays as it was loaded;
                                   ///< -1: Engine::default_swaps() (64; Inkling 2: 128 on CUDA/HIP)
+    bool swap_adaptive = false;   ///< opt-in (--swap-adaptive / STRATA_METAL_SWAP_ADAPTIVE=1): throttle follow()
+                                  ///< expert swap bursts by available host RAM (default off, byte-identical)
     int64_t ram_experts_mib = -2; ///< the memory this process holds for the experts outside VRAM, answer or not:
                                   ///< the ones used most lately are read into it from the files; the others are left
                                   ///< to the file cache, which gives them to whatever needs the memory, and come back
@@ -285,7 +288,9 @@ struct Stats {
     int64_t deferred_experts = 0;  ///< CPU-missed experts deferred to the next MoE step by Options::defer_rank
     int64_t ahead_sent = 0, ahead_used = 0;   ///< experts uploaded ahead of their layer (vram_ahead()), and run so
     int64_t tmac_cpu_experts = 0;  ///< CPU experts computed through T-MAC bit-plane LUT kernels
-    double cpu_ms = 0, route_wait_ms = 0;
+    int64_t htod_bytes = 0;        ///< expert weight bytes transferred host-to-device (staging, ahead, swaps)
+    int64_t htod_count = 0;        ///< number of expert HtoD transfer batches/uploads
+    double cpu_ms = 0, route_wait_ms = 0, stage_wait_ms = 0;
 };
 
 /// The most likely token of n logits: the first of the largest.
@@ -583,6 +588,9 @@ public:
     static int metal_auto_window(int default_window, bool has_recurrent, bool partial_cache, bool auto_enabled) {
         return (auto_enabled && has_recurrent && partial_cache && default_window > 2) ? 2 : default_window;
     }
+    /// Opt-in host-RAM adaptive swap trade cap used by follow() under Options::swap_adaptive.
+    static int adaptive_swap_trade_cap(int base_cap, std::optional<uint64_t> avail_bytes,
+                                       uint64_t min_free_bytes, int in_flight = 0) noexcept;
 
     /// Options::batch + 1 sequences, each with its own position, recurrent state, attention rows and pictures.  One
     /// is bound at a time, and every call above but step() is the bound one's.  bind(s) leaves the bound one as it
@@ -1806,6 +1814,7 @@ protected:
     // turns it off).  The int8 products only, whose rows do not depend on the launch: the same numbers in fewer
     // launches.
     bool expert_tiles_ = false;
+    bool metal_mul_at_ = false;                   ///< opt-in Metal Mmq::mul_at() cached-expert tile collapse (STRATA_METAL_MUL_AT=1)
     int64_t *d_slot_at_ = nullptr, *h_slot_at_ = nullptr;   ///< the cached experts' offsets, VRAM and pinned
     std::vector<int32_t> chan_;    ///< a layer's cached experts in the order of their slots
     std::vector<uint8_t> sent_;
@@ -1830,6 +1839,8 @@ protected:
     int n_swap_ = 0, n_trade_ = 0;
     size_t slot_max_ = 0;            ///< the largest expert of the cache
     void* swap_st_ = nullptr;        ///< the stream of their uploads
+    std::atomic<int64_t> swap_htod_bytes_{0};
+    std::atomic<int64_t> swap_htod_count_{0};
     std::thread follower_;
     static constexpr int kSwapPins = 2;
     uint8_t* swap_pin_[kSwapPins] = {};   ///< the follower's pinned buffers (follow_loop())
@@ -1949,6 +1960,9 @@ protected:
     std::vector<uint8_t> coming_;    ///< per (layer, expert): on its way into the cache
     std::vector<Pick> in_, out_;     ///< per trade number: the experts to bring in, and the ones to give up
     std::vector<size_t> trade_at_;   ///< per trade number: how many of its pairs follow() has taken
+    std::chrono::steady_clock::time_point swap_avail_at_{};
+    bool swap_avail_valid_ = false;
+    std::optional<uint64_t> swap_avail_cached_;
 
     int64_t pos_ = 0;
     const int32_t* tok_ = nullptr;       ///< the tokens of the call under way, a row each as h_rl_ has them (route())

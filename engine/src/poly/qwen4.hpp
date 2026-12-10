@@ -229,6 +229,8 @@ private:
     void gr_read(const GrWeights& w, const float* r_in, float* out_mixed, void* out_xq, float* out_inj, int n);
     void gr_read_after_write(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
                              float* out_mixed, void* out_xq, float* out_inj, int n);
+    bool try_gr_fused(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
+                      float* out_mixed, void* out_xq, float* out_inj, int n);
     void gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* out_xq, float* out_inj, int n);
 
     struct PlePrefetchSlot {
@@ -378,6 +380,7 @@ private:
     float *gr_inj_attn_ = nullptr, *gr_inj_ffn_ = nullptr;
     unsigned* gr_q8_cnt_ = nullptr;
     void* gr_lo_q8_ = nullptr;
+    float *gr_fused_part_ = nullptr, *gr_fused_ssg_ = nullptr;
     float *ple_emb_ = nullptr, *ple_k_ = nullptr, *ple_v_ = nullptr, *ple_gated_ = nullptr, *ple_conv_in_ = nullptr;
     float *qkv_gate_ = nullptr, *proj_ = nullptr, *qkv_ = nullptr, *z_ = nullptr;
     float *beta_alpha_ = nullptr, *alpha_ = nullptr, *beta_ = nullptr, *gated_ = nullptr;
