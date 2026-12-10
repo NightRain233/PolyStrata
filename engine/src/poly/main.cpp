@@ -9,6 +9,7 @@
 #include "conversations.hpp"
 #include "engine.hpp"
 #include "guesses.hpp"
+#include "conv_disk_writer.hpp"
 #include "shared_prefix_writer.hpp"
 #include "strata/core/conversation_file.hpp"
 #include "strata/core/conversation_memory.hpp"
@@ -77,6 +78,7 @@ using strata::poly::Engine;
 using strata::poly::Guesses;
 using strata::poly::KvFmt;
 using strata::poly::Options;
+using strata::poly::CheckpointDtype;
 using strata::poly::SnapDtype;
 using Clock = std::chrono::steady_clock;
 
@@ -111,6 +113,20 @@ bool parse_snap_dtype(const std::string& raw, SnapDtype& out) {
     }
     if (s == "bf16") {
         out = SnapDtype::kBF16;
+        return true;
+    }
+    return false;
+}
+
+bool parse_checkpoint_dtype(const std::string& raw, CheckpointDtype& out) {
+    std::string s = raw;
+    for (char& c : s) c = (char) std::tolower((unsigned char) c);
+    if (s == "f32" || s == "fp32") {
+        out = CheckpointDtype::kF32;
+        return true;
+    }
+    if (s == "bf16") {
+        out = CheckpointDtype::kBF16;
         return true;
     }
     return false;
@@ -622,6 +638,8 @@ private:
 };
 
 uint64_t session_binds(const Engine& engine);
+std::filesystem::path session_path(const std::string& name);
+std::string path_utf8(const std::filesystem::path& p);
 strata::poly::DiskPrefixLoad load_shared_prefix_file(Engine& engine, uint64_t binds, const std::string& file_name,
                                                      const strata::poly::PrefixStreamLoader& load);
 
@@ -631,6 +649,8 @@ struct CacheFlags {
     long long min_free_mib = 2560;   // parking leaves this much physical RAM free
     bool park_auto = false;          // --conversation-cache-mib auto: park_mib from the RAM free once loaded
     std::string shared_prefix_dir;   // --shared-prefix-dir: persistent disk cache for auto-captured shared prefixes
+    std::string conv_cache_dir;      // --conversation-cache-dir: optional disk spill tier for parked conversations
+    long long conv_cache_disk_mib = -1;   // --conversation-cache-disk-mib: -1 unset (defaults to 2048 when dir set)
 };
 
 struct Session {
@@ -638,7 +658,11 @@ struct Session {
     std::vector<int32_t> eos;
     CacheFlags flags;
     std::shared_ptr<strata::core::HostRamPressurePolicy> ram_policy;
+    using ConvWriter = strata::poly::ConvDiskWriterT<strata::core::SessionHasher>;
     uint64_t shared_prefix_binds = 0;
+    uint64_t conv_disk_binds = 0;
+    strata::poly::ConvDirLock conv_dir_lock;          // destroyed LAST: holds dir lock until writer has joined
+    std::shared_ptr<ConvWriter> conv_disk_writer;     // created BEFORE kept so callbacks never dangle
     Conversations<Engine> kept;   // the conversation in the engine, and the parked ones
     Sampler sampler;
     std::mt19937_64 rng{std::random_device{}()};
@@ -662,11 +686,19 @@ struct Session {
     std::string pinned;                   // --pinned-session: the file serve() pins before its first request
     std::string pin_dir;                  // --pin-dir: folder of persisted <name>.bin named prefix pins
     std::string shared_prefix_dir;        // --shared-prefix-dir: folder of persisted prefix-<hash>.bin auto prefixes
+    std::string conv_cache_dir;           // --conversation-cache-dir: folder of spilled conv-<hash>.bin rooms
+    long long conv_cache_disk_mib = 0;    // effective requested disk quota in MiB (0 = off)
     std::vector<Engine::CoRead> co_read;  // BCO: prompts for generate()'s first read() to take along
     bool co_done = false;                 // and that read took them
     bool trace_events = false;            // --trace-events / STRATA_TRACE_EVENTS=1: opt-in TTRACE control lines
-    // Declared strictly AFTER `kept` so ~Session() drains and joins the async disk writer BEFORE `kept` is destroyed.
+    // Declared strictly AFTER `kept` so ~Session() drains and joins BOTH async disk writers BEFORE `kept` is destroyed.
     strata::poly::SharedPrefixDiskWriterT<strata::core::SessionHasher> shared_prefix_writer;
+    struct ConvDiskStopper {
+        std::shared_ptr<ConvWriter> w;
+        ~ConvDiskStopper() {
+            if (w) w->stop_and_join();
+        }
+    } conv_disk_stopper;
 
     void drain_completed_prefix_saves() {
         for (const auto& done : shared_prefix_writer.take_completed()) {
@@ -683,13 +715,21 @@ struct Session {
         : engine(e), eos(std::move(eos_ids)), flags(f),
           ram_policy(std::make_shared<strata::core::HostRamPressurePolicy>(min_free_mib_to_bytes(f.min_free_mib))),
           shared_prefix_binds(f.shared_prefix_dir.empty() ? 0 : session_binds(e)),
-          kept(e, with_floor(e, f, shared_prefix_binds, ram_policy)),
+          conv_disk_binds(f.conv_cache_dir.empty() ? 0 : session_binds(e)),
+          conv_disk_writer(f.conv_cache_dir.empty() ? nullptr : std::make_shared<ConvWriter>(2, stderr)),
+          kept(e, with_floor(e, f, shared_prefix_binds, conv_disk_binds, conv_disk_writer, ram_policy)),
           most(lookup > 0 || e.drafts() ? std::min<int>(e.max_window(), strata::spec::DraftPolicy::kMaxT) : 1),
           look(lookup > 0 && most > 1),
           repeats(std::max(lookup, 3), 64, (size_t) e.max_context() + 4096), policy(most),
-          shared_prefix_dir(f.shared_prefix_dir) {}
+          shared_prefix_dir(f.shared_prefix_dir),
+          conv_cache_dir(f.conv_cache_dir),
+          conv_cache_disk_mib(f.conv_cache_dir.empty() ? 0
+                              : (f.conv_cache_disk_mib > 0 ? f.conv_cache_disk_mib
+                                                           : (long long) strata::poly::kConvDefaultDiskMib)),
+          conv_disk_stopper{conv_disk_writer} {}
 
-    static CacheOptions with_floor(Engine& e, const CacheFlags& f, uint64_t sp_binds,
+    static CacheOptions with_floor(Engine& e, const CacheFlags& f, uint64_t sp_binds, uint64_t cd_binds,
+                                   const std::shared_ptr<ConvWriter>& cd_writer,
                                    const std::shared_ptr<strata::core::HostRamPressurePolicy>& policy) {
         CacheOptions o = f.o;
         o.log = stderr;
@@ -711,6 +751,137 @@ struct Session {
             o.load_disk_prefix = [&e, sp_binds](const std::string& path,
                                                 const strata::poly::PrefixStreamLoader& load) {
                 return load_shared_prefix_file(e, sp_binds, path, load);
+            };
+        }
+        if (!f.conv_cache_dir.empty() && cd_writer) {
+            const std::filesystem::path dir = session_path(f.conv_cache_dir);
+            o.spill_disk_conv = [cd_writer, dir, cd_binds](strata::poly::ConvDiskPayload&& payload,
+                                                           size_t pinned_bytes, bool sync_heap, bool nonblocking_io,
+                                                           const std::vector<std::string>& protected_paths) {
+                strata::poly::DiskConvSpillOutcome out;
+                if (cd_writer->disk_budget_bytes() == 0 || !payload.valid()) return out;
+                const uint64_t key = strata::poly::conv_file_key<strata::core::SessionHasher>(
+                    cd_binds, payload.tokens.data(), (int64_t) payload.tokens.size());
+                const std::string fname = strata::poly::conv_filename(key);
+                const std::filesystem::path final_path = dir / fname;
+                const std::string final_utf8 = path_utf8(final_path);
+                std::vector<std::filesystem::path> prot;
+                prot.reserve(protected_paths.size());
+                for (const std::string& sp : protected_paths) prot.push_back(session_path(sp));
+                if (sync_heap) {
+                    const auto stream_body = [&](auto&& put) -> bool {
+                        if (!put(&payload.head, sizeof(payload.head))) return false;
+                        if (!put(payload.tokens.data(), payload.tokens.size() * sizeof(int32_t))) return false;
+                        const size_t state_b = (size_t) payload.head.state_bytes;
+                        for (const auto& m : payload.marks) {
+                            if (!m.pin || m.pin.bytes() < state_b) return false;
+                            if (!put(&m.pos, sizeof(m.pos)) || !put(m.pin.data(), state_b)) return false;
+                        }
+                        for (const auto& rs : payload.row_segs)
+                            if (!put(&rs.desc, sizeof(rs.desc))) return false;
+                        for (const auto& rs : payload.row_segs) {
+                            if (rs.byte_len > 0) {
+                                if (!rs.pin || rs.pin.bytes() < rs.byte_len) return false;
+                                if (!put(rs.pin.data(), rs.byte_len)) return false;
+                            }
+                        }
+                        return true;
+                    };
+                    auto sr = cd_writer->write_sync({cd_binds, key}, dir, fname, final_path, final_utf8,
+                                                    payload.body_bytes, prot, nonblocking_io, stream_body);
+                    payload.release_buffers();
+                    out.key = key;
+                    out.path_utf8 = final_utf8;
+                    out.pruned_fnames = std::move(sr.pruned_fnames);
+                    if (sr.ok) out.status = strata::poly::DiskConvSpillStatus::ready;
+                    else if (sr.dedup_inflight) out.status = strata::poly::DiskConvSpillStatus::queued;
+                    return out;
+                }
+                const uint64_t total = strata::poly::kConvFrameBytes + payload.body_bytes;
+                const auto pre = cd_writer->precheck(cd_binds, key, total, final_path);
+                if (pre == ConvWriter::EnqueueResult::dedup_saved) {
+                    std::error_code ec;
+                    std::filesystem::last_write_time(final_path, std::filesystem::file_time_type::clock::now(), ec);
+                    out.status = strata::poly::DiskConvSpillStatus::ready;
+                    out.key = key;
+                    out.path_utf8 = final_utf8;
+                    return out;
+                }
+                if (pre == ConvWriter::EnqueueResult::dedup_inflight) {
+                    out.status = strata::poly::DiskConvSpillStatus::queued;
+                    out.key = key;
+                    out.path_utf8 = final_utf8;
+                    return out;
+                }
+                if (pre != ConvWriter::EnqueueResult::queued) return out;
+                ConvWriter::Job job;
+                job.key = {cd_binds, key};
+                job.dir = dir;
+                job.fname = fname;
+                job.final_path = final_path;
+                job.final_utf8 = final_utf8;
+                job.pinned_bytes = pinned_bytes;
+                job.protected_paths = std::move(prot);
+                job.payload = std::move(payload);
+                const auto er = cd_writer->enqueue(std::move(job));
+                out.key = key;
+                out.path_utf8 = final_utf8;
+                if (er == ConvWriter::EnqueueResult::queued || er == ConvWriter::EnqueueResult::dedup_inflight)
+                    out.status = strata::poly::DiskConvSpillStatus::queued;
+                else if (er == ConvWriter::EnqueueResult::dedup_saved)
+                    out.status = strata::poly::DiskConvSpillStatus::ready;
+                return out;
+            };
+            o.spill_disk_conv_direct = [cd_writer, dir, cd_binds](
+                                           const strata::poly::ConvSavedHeader&,
+                                           uint64_t body_bytes, const std::vector<int32_t>& tokens,
+                                           const std::function<bool(const std::function<bool(const void*, size_t)>&)>&
+                                               stream_body,
+                                           const std::vector<std::string>& protected_paths) {
+                strata::poly::DiskConvSpillOutcome out;
+                if (cd_writer->disk_budget_bytes() == 0 || tokens.empty()) return out;
+                const uint64_t key = strata::poly::conv_file_key<strata::core::SessionHasher>(
+                    cd_binds, tokens.data(), (int64_t) tokens.size());
+                const std::string fname = strata::poly::conv_filename(key);
+                const std::filesystem::path final_path = dir / fname;
+                const std::string final_utf8 = path_utf8(final_path);
+                std::vector<std::filesystem::path> prot;
+                prot.reserve(protected_paths.size());
+                for (const std::string& sp : protected_paths) prot.push_back(session_path(sp));
+                auto sr = cd_writer->write_sync({cd_binds, key}, dir, fname, final_path, final_utf8, body_bytes,
+                                                prot, /*try_lock_io=*/false, stream_body);
+                out.key = key;
+                out.path_utf8 = final_utf8;
+                out.pruned_fnames = std::move(sr.pruned_fnames);
+                if (sr.ok) out.status = strata::poly::DiskConvSpillStatus::ready;
+                else if (sr.dedup_inflight) out.status = strata::poly::DiskConvSpillStatus::queued;
+                return out;
+            };
+            o.take_completed_disk_convs = [cd_writer]() {
+                std::vector<strata::poly::DiskConvCompleted> out;
+                for (auto& ev : cd_writer->take_completed()) {
+                    out.push_back({ev.key.hash, std::move(ev.path_utf8), ev.ok, std::move(ev.pruned_fnames)});
+                }
+                return out;
+            };
+            o.wait_disk_conv = [cd_writer, cd_binds](uint64_t key) {
+                cd_writer->wait_for_key({cd_binds, key});
+            };
+            o.pending_disk_conv_bytes = [cd_writer]() { return cd_writer->pending_bytes(); };
+            o.load_disk_conv = [&e, cd_writer, cd_binds](
+                                   const std::string& path_str, const std::vector<int32_t>& expected_seq,
+                                   int64_t need, const strata::poly::DiskConvCommitFn& commit) {
+                const std::filesystem::path p = session_path(path_str);
+                auto guard = cd_writer->protect_restore(p);
+                const auto r = strata::poly::load_conv_file_mmap<strata::core::SessionHasher>(
+                    p, cd_binds, e.row_bytes(), e.state_bytes(), e.max_context(), expected_seq, need, commit,
+                    stderr);
+                if (r == strata::poly::DiskConvLoad::corrupt || r == strata::poly::DiskConvLoad::cut) {
+                    uint64_t h = 0;
+                    if (strata::poly::parse_conv_hash_from_name(path_utf8(p.filename()), h))
+                        cd_writer->forget_saved(cd_binds, h);
+                }
+                return r;
             };
         }
         return o;
@@ -1200,6 +1371,7 @@ uint64_t session_binds(const Engine& engine) {
     b.u64("state", engine.state_bytes());
     if (const std::string tag = engine.row_format_tag(); !tag.empty())
         b.str("row_fmt", tag);
+    if (engine.checkpoint_bf16()) b.str("ckpt_dtype", "bf16");
     return b.digest();
 }
 
@@ -1799,6 +1971,129 @@ void load_shared_prefix_dir(Session& ss) {
     }
 }
 
+void load_conv_cache_dir(Session& ss) {
+    namespace fs = std::filesystem;
+    if (ss.conv_cache_dir.empty() || !ss.conv_disk_writer) return;
+    if (ss.conv_cache_disk_mib <= 0 || ss.flags.o.park_mib <= 0 || ss.flags.o.park_slots <= 0 ||
+        ss.flags.o.checkpoints <= 0) {
+        ss.conv_disk_writer->configure(0);
+        std::fprintf(stderr, "strata-poly: conversation disk cache: disabled (conversation parking is off)\n");
+        return;
+    }
+    const fs::path dir = session_path(ss.conv_cache_dir);
+    bool already_locked = false;
+    std::string lock_err;
+    if (!ss.conv_dir_lock.acquire(dir, &already_locked, &lock_err)) {
+        ss.conv_disk_writer->configure(0);
+        if (already_locked) {
+            std::fprintf(stderr,
+                         "strata-poly: conversation disk cache: %s is already locked by another process; "
+                         "disabling disk cache\n",
+                         ss.conv_cache_dir.c_str());
+        } else {
+            std::fprintf(stderr, "strata-poly: conversation disk cache: cannot lock %s: %s; disabling disk cache\n",
+                         ss.conv_cache_dir.c_str(), lock_err.c_str());
+        }
+        return;
+    }
+    const uint64_t binds = ss.conv_disk_binds ? ss.conv_disk_binds : session_binds(ss.engine);
+    (void) strata::poly::cleanup_stale_conv_parts(dir, binds);
+
+    std::error_code ec;
+    struct FileItem {
+        fs::file_time_type mtime;
+        fs::path path;
+    };
+    std::vector<FileItem> bins;
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code eec;
+        if (!it->is_regular_file(eec) || eec) continue;
+        const fs::path p = it->path();
+        if (!strata::poly::is_conv_bin_name(path_utf8(p.filename()))) continue;
+        const fs::file_time_type mt = it->last_write_time(eec);
+        if (!eec) bins.push_back({mt, p});
+    }
+    std::sort(bins.begin(), bins.end(), [](const FileItem& a, const FileItem& b) {
+        if (a.mtime != b.mtime) return a.mtime > b.mtime;
+        return a.path < b.path;
+    });
+
+    struct Candidate {
+        uint64_t key = 0;
+        uint64_t file_size = 0;
+        std::vector<int32_t> tokens;
+        int64_t prompt = 0;
+        std::vector<int64_t> mark_positions;
+        std::string path;
+    };
+    std::vector<Candidate> valid;
+    uint64_t existing_own_bytes = 0;
+    for (const FileItem& item : bins) {
+        strata::poly::ConvFileInspect hdr;
+        if (!strata::poly::inspect_conv_file(item.path, binds, ss.engine.row_bytes(), ss.engine.state_bytes(),
+                                             ss.engine.max_context(), ss.engine.n_vocab(), /*read_tokens=*/true, hdr)) {
+            if (hdr.foreign_binds) continue;
+            std::fprintf(stderr, "strata-poly: conversation disk cache: ignoring corrupt file %s\n",
+                         path_utf8(item.path).c_str());
+            continue;
+        }
+        existing_own_bytes += hdr.file_size;
+        if ((int64_t) hdr.tokens.size() < ss.flags.o.park_min) continue;
+        const uint64_t key = strata::poly::conv_file_key<strata::core::SessionHasher>(
+            binds, hdr.tokens.data(), (int64_t) hdr.tokens.size());
+        valid.push_back({key, hdr.file_size, std::move(hdr.tokens), (int64_t) hdr.head.prompt,
+                         std::move(hdr.mark_positions), path_utf8(item.path)});
+    }
+
+    const uint64_t requested = (uint64_t) ss.conv_cache_disk_mib << 20;
+    const uint64_t floor_b = strata::poly::kConvDefaultFreeFloorMib << 20;
+    const fs::space_info room = fs::space(dir, ec);
+    const uint64_t free_above_floor = (!ec && room.available > floor_b) ? (room.available - floor_b) : 0;
+    const uint64_t max_usable = (existing_own_bytes > UINT64_MAX - free_above_floor)
+                                    ? UINT64_MAX
+                                    : (existing_own_bytes + free_above_floor);
+    const uint64_t effective = std::min(requested, max_usable);
+    if (effective < requested) {
+        std::fprintf(stderr,
+                     "strata-poly: conversation disk cache: clamped quota %llu MiB -> %llu MiB "
+                     "(free=%llu MiB, floor=%llu MiB)\n",
+                     (unsigned long long) (requested >> 20), (unsigned long long) (effective >> 20),
+                     (unsigned long long) (ec ? 0ULL : (room.available >> 20)),
+                     (unsigned long long) (floor_b >> 20));
+    }
+    ss.conv_cache_disk_mib = (long long) (effective >> 20);
+    ss.conv_disk_writer->configure(effective, floor_b);
+    if (effective == 0) {
+        ss.conv_dir_lock.release();
+        std::fprintf(stderr,
+                     "strata-poly: conversation disk cache: disabled (free disk below %llu MiB swap-safety floor)\n",
+                     (unsigned long long) (floor_b >> 20));
+        return;
+    }
+
+    const auto pruned = ss.conv_disk_writer->prune_dir_to_budget(dir, binds, effective, 0, {});
+    const auto was_pruned = [&](const std::string& p_utf8) {
+        for (const std::string& pf : pruned)
+            if (p_utf8.size() >= pf.size() && p_utf8.compare(p_utf8.size() - pf.size(), pf.size(), pf) == 0)
+                return true;
+        return false;
+    };
+    // Register oldest-of-kept first -> newest last so newest gets the highest LRU stamp.
+    int indexed = 0;
+    for (auto it = valid.rbegin(); it != valid.rend(); ++it) {
+        if (was_pruned(it->path)) continue;
+        if (ss.kept.register_disk_conv(it->key, std::move(it->tokens), it->prompt, std::move(it->mark_positions),
+                                       std::move(it->path))) {
+            ss.conv_disk_writer->mark_existing(binds, it->key);
+            ++indexed;
+        }
+    }
+    std::fprintf(stderr,
+                 "strata-poly: conversation disk cache: ready (%s, quota=%llu MiB, floor=%llu MiB, indexed=%d)\n",
+                 ss.conv_cache_dir.c_str(), (unsigned long long) (effective >> 20),
+                 (unsigned long long) (floor_b >> 20), indexed);
+}
+
 // SAVE <path> | RESTORE <path> between requests, answered as the Strata project's engine answers them
 // (docs/DETAILS.md, Session files): SAVED / RESTORED <tokens> <bytes> <ms>, SESSION <done> <total> on the way, and
 // SERR <invalid|storage|memory|io> 0 <reason> for a file that is refused or fails, after which the engine goes on.
@@ -1956,14 +2251,17 @@ int serve(Session& ss) {
     }
     if (!ss.pin_dir.empty()) load_pin_dir(ss);
     if (!ss.shared_prefix_dir.empty()) load_shared_prefix_dir(ss);
+    if (!ss.conv_cache_dir.empty()) load_conv_cache_dir(ss);
     engine.trim();
     const int total_experts = engine.total_experts();
     const int cached_experts = engine.cached_experts();
+    const bool extra_conv_info =
+        engine.checkpoint_bf16() || ss.flags.o.park_checkpoints > 0 || !ss.conv_cache_dir.empty();
     std::printf("INFO context=%d expert_slots=%d experts=%d all_cached=%d expert_cache_mib=%lld pool_workers=%d conversation_cache_mib=%lld "
                 "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_elastic=1 "
                 "batch_slots=%d co_read=%d sessions=1 vision_shm=1 bin_tok=1 pinned_tokens=%lld pinned_slots=%zu "
                 "shared_prefix_mib=%lld prefix_at=%d shared_prefix_persist=%d prefill_cache_bias=%.2f "
-                "prefill_cache_bias_max=%d prefill_prefetch=%d engine=" STRATA_VERSION "\n",
+                "prefill_cache_bias_max=%d prefill_prefetch=%d engine=" STRATA_VERSION,
                 engine.max_context(), cached_experts, total_experts,
                 (total_experts > 0 && cached_experts >= total_experts) ? 1 : 0,
                 (long long) (engine.cached_gib() * 1024.0),
@@ -1973,6 +2271,12 @@ int serve(Session& ss) {
                 (long long) ss.flags.o.auto_prefix_mib, ss.flags.o.auto_prefix_mib > 0 ? 1 : 0,
                 !ss.shared_prefix_dir.empty() ? 1 : 0, engine.prefill_cache_bias(), engine.prefill_cache_bias_max(),
                 engine.prefill_prefetch() ? 1 : 0);
+    if (extra_conv_info) {
+        std::printf(" checkpoint_dtype=%s park_checkpoints=%d conversation_cache_disk_mib=%lld",
+                    strata::poly::checkpoint_dtype_name(engine.checkpoint_dtype()), ss.flags.o.park_checkpoints,
+                    ss.conv_cache_disk_mib);
+    }
+    std::printf("\n");
     std::printf("READY %d stop\n", engine.max_context());
     std::fflush(stdout);
     // READY goes to the server alone: without this line the log of an engine that waits for its first request ends
@@ -3304,6 +3608,17 @@ void usage() {
                  "  --conversation-cache-min-tokens N   a conversation shorter than this is not parked (default 1024)\n"
                  "  --conversation-cache-min-free-mib N park only while this much physical RAM stays free (default\n"
                  "                         2560; scales down proportionally on <= 24 GiB unified memory)\n"
+                 "  --checkpoint-dtype FMT host checkpoint recurrent-state dtype: f32 (default, byte-identical) or\n"
+                 "                         bf16 (halves checkpoint RAM; lossy 7-bit mantissa for recurrent state,\n"
+                 "                         extra state bytes preserved verbatim)\n"
+                 "  --park-checkpoints N   non-shared checkpoints kept per parked conversation (default 0 = keep all;\n"
+                 "                         valid 0 or 2..64; always preserves tip, last turn, and shared prefixes)\n"
+                 "  --conversation-cache-dir DIR --serve: disk spill directory for evicted parked conversations\n"
+                 "                         (default off; writes conversation token IDs and KV/checkpoint state to\n"
+                 "                         0600 files in a 0700 single-owner locked directory, cleared by LRU or\n"
+                 "                         manual deletion; requires --conversation-cache-mib > 0)\n"
+                 "  --conversation-cache-disk-mib N  max disk space in MiB for --conversation-cache-dir (default\n"
+                 "                         2048 when dir is set; clamped to leave >= 3 GiB free for OS swap)\n"
                  "  --pinned-session FILE  --serve: a session file (SAVE) whose conversation stays for the whole run,\n"
                  "                         a system prompt read once: a prompt that starts with it goes on from\n"
                  "                         its end, whatever took the engine since; it is never pushed out\n"
@@ -3786,6 +4101,18 @@ int main(int argc, char** argv) {
             min_free_mib_explicit = true;
 #endif
         }
+        else if (a == "--checkpoint-dtype") {
+            const char* raw = val();
+            CheckpointDtype dt = CheckpointDtype::kF32;
+            if (!parse_checkpoint_dtype(raw, dt)) {
+                std::fprintf(stderr, "strata-poly: --checkpoint-dtype %s: expected f32 or bf16\n", raw);
+                return 2;
+            }
+            o.checkpoint_dtype = dt;
+        }
+        else if (a == "--park-checkpoints") cache.o.park_checkpoints = std::atoi(val());
+        else if (a == "--conversation-cache-dir") cache.conv_cache_dir = val();
+        else if (a == "--conversation-cache-disk-mib") cache.conv_cache_disk_mib = std::atoll(val());
         else if (a == "--dump-layers") o.dump = true;
         else if (a == "--images") images = val();
         else if (a == "--image-pad") image_pad = std::atoi(val());
@@ -3871,6 +4198,23 @@ int main(int argc, char** argv) {
     }
     if (!cache.shared_prefix_dir.empty() && cache.o.auto_prefix_mib <= 0) {
         std::fprintf(stderr, "strata-poly: --shared-prefix-dir requires --shared-prefix-mib > 0\n");
+        return 2;
+    }
+    if (cache.o.park_checkpoints < 0 || cache.o.park_checkpoints == 1 || cache.o.park_checkpoints > 64) {
+        std::fprintf(stderr, "strata-poly: --park-checkpoints must be 0 (keep all) or 2..64\n");
+        return 2;
+    }
+    if (cache.conv_cache_dir.empty() && cache.conv_cache_disk_mib > 0) {
+        std::fprintf(stderr, "strata-poly: --conversation-cache-disk-mib requires --conversation-cache-dir\n");
+        return 2;
+    }
+    if (cache.conv_cache_disk_mib < -1 || cache.conv_cache_disk_mib > most ||
+        (!cache.conv_cache_dir.empty() && cache.conv_cache_disk_mib == 0)) {
+        std::fprintf(stderr, "strata-poly: --conversation-cache-disk-mib must be positive (1..%lld)\n", most);
+        return 2;
+    }
+    if (!cache.conv_cache_dir.empty() && cache.o.park_mib <= 0 && !cache.park_auto) {
+        std::fprintf(stderr, "strata-poly: --conversation-cache-dir requires --conversation-cache-mib > 0 (or auto)\n");
         return 2;
     }
 #if defined(__linux__) && defined(PR_SET_PTRACER) && defined(PR_SET_PTRACER_ANY)

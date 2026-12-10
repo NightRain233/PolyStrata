@@ -3360,7 +3360,7 @@ void Engine::fill_expert_cache() {
             const size_t init_cushion =
                 small_cap != SIZE_MAX ? kMetalSmallInitCushion : (size_t(512) << 20);
             if (metal_cache_limit_ == SIZE_MAX && !recorded_) {
-                if (!h_state_) metal_stage_need += card_state_bytes();
+                if (!h_state_) metal_stage_need += card_raw_state_bytes();
                 metal_stage_need += init_cushion;
             } else if (arena > (size_t(512) << 20)) {
                 metal_stage_need += kMetalRefillCushion;
@@ -5303,7 +5303,7 @@ void Engine::load(const Options& o) {
     // save_state()'s pinned memory, and read()'s for the checkpoints inside a read, with the load: made at the
     // first checkpoint, it held a request up 32 ms
     if (!h_state_) {
-        h_state_bytes_ = card_state_bytes();
+        h_state_bytes_ = card_raw_state_bytes();
         h_state_ = (uint8_t*) hmalloc(h_state_bytes_, "pinned memory");
         cudaEvent_t ev = nullptr;
         ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
@@ -5942,25 +5942,41 @@ void Engine::refreeze_experts() {
 // a 4,833-token prompt (a conversation's checkpoints).
 void Engine::save_state(uint8_t* dst) {
     OnCard here(device_, split_);
-    const size_t bytes = card_state_bytes();
-    if (h_state_bytes_ < bytes) {
+    const size_t raw_bytes = card_raw_state_bytes();
+    if (h_state_bytes_ < raw_bytes) {
         hfree(h_state_);
         h_state_ = nullptr;
-        h_state_ = (uint8_t*) hmalloc(bytes, "pinned memory");
-        h_state_bytes_ = bytes;
+        h_state_ = (uint8_t*) hmalloc(raw_bytes, "pinned memory");
+        h_state_bytes_ = raw_bytes;
+    }
+    for (int il = 0; il < (int) layers_.size(); ++il)
+        if (runs(il)) save_layer(il, pos_, h_state_);
+    save_last(h_state_);
+    ck(cudaStreamSynchronize(cs(st_)), "save state");
+    pack_card_state(h_state_, dst);
+    if (next_) next_->save_state(dst + card_state_bytes());
+}
+
+void Engine::save_raw_state(uint8_t* dst) {
+    OnCard here(device_, split_);
+    const size_t raw_bytes = card_raw_state_bytes();
+    if (h_state_bytes_ < raw_bytes) {
+        hfree(h_state_);
+        h_state_ = nullptr;
+        h_state_ = (uint8_t*) hmalloc(raw_bytes, "pinned memory");
+        h_state_bytes_ = raw_bytes;
     }
     for (int il = 0; il < (int) layers_.size(); ++il)
         if (runs(il)) save_layer(il, pos_, h_state_);
     save_last(h_state_);
     ck(cudaStreamSynchronize(cs(st_)), "save state");
     state_out(h_state_, dst);
-    if (next_) next_->save_state(dst + bytes);
+    if (next_) next_->save_raw_state(dst + raw_bytes);
 }
 
-// A card's state from pinned memory to its place, a piece a CPU thread.
-void Engine::state_out(const uint8_t* from, uint8_t* to) {
+void Engine::copy_parallel(const uint8_t* from, uint8_t* to, size_t bytes) const {
+    if (bytes == 0) return;
     constexpr size_t kPiece = size_t(1) << 20;
-    const size_t bytes = card_state_bytes();
     const int pieces = (int) ((bytes + kPiece - 1) / kPiece);
     const auto piece = [&](int i) {
         const size_t at = (size_t) i * kPiece;
@@ -5969,6 +5985,46 @@ void Engine::state_out(const uint8_t* from, uint8_t* to) {
     if (workers_) workers_->run(pieces, piece);
     else
         for (int i = 0; i < pieces; ++i) piece(i);
+}
+
+void Engine::pack_card_state(const uint8_t* raw, uint8_t* dst) const {
+    if (!checkpoint_bf16()) {
+        copy_parallel(raw, dst, card_raw_state_bytes());
+        return;
+    }
+    const auto run_chunks = [&](int pieces, auto&& fn) {
+        if (workers_) workers_->run(pieces, fn);
+        else
+            for (int i = 0; i < pieces; ++i) fn(i);
+    };
+    pack_state_f32_to_bf16(raw, dst, state_n_, extra_bytes(), run_chunks);
+}
+
+// Compact a raw checkpoint buffer into this card's idle h_state_ scratch (never overlapping in_read_ /
+// behind_states, since Settle::now() always completes before Engine::read() returns).
+void Engine::pack_state_stage(const uint8_t* raw) {
+    if (in_read_) throw std::logic_error("pack_state_stage: read() is still active");
+    const size_t raw_bytes = card_raw_state_bytes();
+    if (h_state_bytes_ < raw_bytes) {
+        OnCard here(device_, split_);
+        hfree(h_state_);
+        h_state_ = nullptr;
+        h_state_ = (uint8_t*) hmalloc(raw_bytes, "pinned memory");
+        h_state_bytes_ = raw_bytes;
+    }
+    pack_card_state(raw, h_state_);
+    if (next_) next_->pack_state_stage(raw + raw_bytes);
+}
+
+void Engine::pack_state_take(uint8_t* dst) const {
+    const size_t out_bytes = card_state_bytes();
+    copy_parallel(h_state_, dst, out_bytes);
+    if (next_) next_->pack_state_take(dst + out_bytes);
+}
+
+// A card's raw state from pinned memory to its place, a piece a CPU thread.
+void Engine::state_out(const uint8_t* from, uint8_t* to) {
+    copy_parallel(from, to, card_raw_state_bytes());
 }
 
 // Pinned buffers for the states of a read's checkpoints, where the layers' copies go in the stream: h_state_ for
@@ -5980,7 +6036,7 @@ void Engine::state_out(const uint8_t* from, uint8_t* to) {
 // still to make, the checkpoints' own (pageable) states the next read fills, and two states more; a checkpoint
 // without one goes straight to its state, as before.
 void Engine::mark_buffers() {
-    const size_t bytes = card_state_bytes();
+    const size_t bytes = card_raw_state_bytes();
     if (h_mark_bytes_ < bytes) {   // the states grew: the buffers made for the smaller ones go
         for (uint8_t* p : h_marks_) hfree(p);
         h_marks_.clear();
@@ -6005,7 +6061,7 @@ void Engine::mark_buffers() {
 // Null for a mark without a state or a buffer (it goes straight to its state).
 std::vector<uint8_t*> Engine::stage_marks(const Mark* marks, int n_marks) {
     std::vector<uint8_t*> staged((size_t) n_marks, nullptr);
-    const size_t bytes = card_state_bytes();
+    const size_t bytes = card_raw_state_bytes();
     bool first = h_state_bytes_ >= bytes;
     size_t k = 0, with_state = 0;
     for (int m = 0; m < n_marks; ++m) {
@@ -6035,9 +6091,29 @@ void Engine::load_state(const uint8_t* src, int64_t pos) {
     if (pos < 0 || pos > opt_.max_context) throw std::logic_error("load_state: the position is outside the context");
     OnCard here(device_, split_);
     ck(cudaStreamSynchronize(cs(st_)), "load state");
-    h2d(state_, src, state_n_ * sizeof(float));
-    ck(cudaStreamSynchronize(cs(st_)), "load state");
-    load_extra(src + state_n_ * sizeof(float), pos);
+    if (checkpoint_bf16()) {
+        if (state_n_ > 0) {
+            const size_t raw_bytes = card_raw_state_bytes();
+            if (h_state_bytes_ < raw_bytes) {
+                hfree(h_state_);
+                h_state_ = nullptr;
+                h_state_ = (uint8_t*) hmalloc(raw_bytes, "pinned memory");
+                h_state_bytes_ = raw_bytes;
+            }
+            const auto run_chunks = [&](int pieces, auto&& fn) {
+                if (workers_) workers_->run(pieces, fn);
+                else
+                    for (int i = 0; i < pieces; ++i) fn(i);
+            };
+            unpack_state_bf16_to_f32(src, h_state_, state_n_, run_chunks);
+            h2d(state_, h_state_, state_n_ * sizeof(float));
+            ck(cudaStreamSynchronize(cs(st_)), "load state");
+        }
+    } else {
+        h2d(state_, src, state_n_ * sizeof(float));
+        ck(cudaStreamSynchronize(cs(st_)), "load state");
+    }
+    load_extra(src + card_state_data_bytes(), pos);
     pos_ = pos;
     ahead_pos_ = -1;
     if (next_) next_->load_state(src + card_state_bytes(), pos);
@@ -14055,12 +14131,12 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         // On one card a checkpoint's state goes to pinned memory in the stream, behind its call, and from there to
         // the checkpoint on aside_ while the card reads the next call.  As save_state() it held the card 8 ms a
         // checkpoint of Qwen3.6 (66 MB), most of it the copy into the checkpoint's fresh pageable memory.
-        const bool behind_states = !next_ && aside_ && ev_saved_ && h_state_bytes_ >= card_state_bytes();
+        const bool behind_states = !next_ && aside_ && ev_saved_ && h_state_bytes_ >= card_raw_state_bytes();
         uint8_t* stage = h_state_;
         uint8_t* stage_to = nullptr;
         const std::function<void()> state_copy = [&] {
             ck(cudaEventSynchronize((cudaEvent_t) ev_saved_), "read");
-            std::memcpy(stage_to, stage, card_state_bytes());
+            std::memcpy(stage_to, stage, card_raw_state_bytes());
         };
         struct Settle {   // the copy is done before the checkpoint is anyone's, however the read ends
             Aside* a;
@@ -14098,7 +14174,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 settle.on = true;
             } else if (call.mark >= 0 && marks[call.mark].state) {
                 behind.wait();
-                save_state(marks[call.mark].state);
+                save_raw_state(marks[call.mark].state);
             }
             if (turn && c + 1 < n_calls && !(*turn)(c + 1, n_calls)) {
                 behind.wait();
@@ -14318,7 +14394,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         next_->pass_at_ = pos0;
         std::vector<Mark> on(marks, marks + n_marks);   // the next card's part of each state is after this one's
         for (Mark& m : on)
-            if (m.state) m.state += card_state_bytes();
+            if (m.state) m.state += card_raw_state_bytes();
         if (!next_->read(tokens, n, on.data(), n_marks, asked)) return false;
     }
     if (n_co == 0 && n > 0) on_read_done(pos0, n);
