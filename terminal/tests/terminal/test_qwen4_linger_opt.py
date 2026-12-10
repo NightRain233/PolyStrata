@@ -548,6 +548,7 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                         self.assertEqual(args.count("--snap-dtype"), 1)
                     else:
                         self.assertNotIn("--snap-dtype", args)
+                    self.assertEqual("--swap-adaptive" in args, tier["swap_adaptive"])
                     if tier["lossless"]:
                         for approx in ("--dense-requant", "--skip-weight", "--cache-bias",
                                        "--prefill-cache-bias", "--prefill-cache-bias-max", "--consensus-bias"):
@@ -555,6 +556,12 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                     else:
                         self.assertEqual(P.flag_value(args, "--prefill-cache-bias-max"), "2048")
                         self.assertIn("--prefill-prefetch", args)
+
+            # --no-swap-adaptive cleanly disables --swap-adaptive on <= 24 GB Macs, and multi/single leave it off
+            cfg_no_sa = dry_run(16, "--mode", "linger", "--no-swap-adaptive")
+            self.assertNotIn("--swap-adaptive", cfg_no_sa["args"])
+            self.assertNotIn("--swap-adaptive", dry_run(16, "--mode", "multi")["args"])
+            self.assertNotIn("--swap-adaptive", dry_run(16, "--mode", "single")["args"])
 
             # Explicit --mode linger --batch 1 escape hatch on 16 / 18 / 24 / 48 GB switches cleanly to 1-slot Q8_0 KV
             for ram_gb, exp_ctx, exp_sp, exp_snap in (

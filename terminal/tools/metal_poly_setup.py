@@ -210,6 +210,7 @@ def recommend_linger_tier(ram_gb: float) -> dict:
             "shared_prefix_mib": 1024,
             "conversation_cache_mib": 1024,
             "min_free_mib": 2560,
+            "swap_adaptive": False,
             "effort_position": "end",
             "reasoning_budget_tokens": 1024,
         }
@@ -228,6 +229,7 @@ def recommend_linger_tier(ram_gb: float) -> dict:
             "shared_prefix_mib": 512,
             "conversation_cache_mib": 1024,
             "min_free_mib": 1536 if ram <= 24.0 else 2560,
+            "swap_adaptive": ram <= 24.0,
             "effort_position": "end",
             "reasoning_budget_tokens": 1024,
         }
@@ -245,6 +247,7 @@ def recommend_linger_tier(ram_gb: float) -> dict:
         "shared_prefix_mib": 512,
         "conversation_cache_mib": 512,
         "min_free_mib": 1024 if ram <= 16.0 else 1152,
+        "swap_adaptive": True,
         "effort_position": "end",
         "reasoning_budget_tokens": 1024,
     }

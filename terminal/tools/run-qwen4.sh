@@ -39,6 +39,7 @@ SAVE_PROFILE=""
 USE_DRAFT_VOCAB="1"
 USE_QSA="1"
 USE_PROFILE="1"
+USE_SWAP_ADAPTIVE="1"
 FORCE_LOSSLESS="0"
 FORCE_FAST="0"
 DRY_RUN="0"
@@ -79,6 +80,7 @@ usage() {
   --reasoning-budget <N>     覆盖未指定预算时的默认思考上限 reasoning_budget_tokens（默认 1024；0 不限）
   --no-draft-vocab           关闭零拷贝 106K 中英草稿词表（默认开启，仅占 0.41 MB）
   --no-qsa                   关闭 --basinkv-qsa（默认在 BasinKV 模式下开启）
+  --no-swap-adaptive         关闭 <=24 GB Linger 模式自动开启的 --swap-adaptive 内存水位限流
   --no-profile               不加载 expert-profile.txt（若同时传 --save-profile 则以 --save-profile 为准）
   --lossless                 即使在 16–36 GB Mac 上也关闭提速近似项（dense-requant/skip-weight/cache-bias/consensus-bias）
   --force-fast               即使在 >=48 GB Mac 上也强开提速近似项
@@ -121,6 +123,7 @@ while [ $# -gt 0 ]; do
     --reasoning-budget) need_val "$@"; REASONING_BUDGET="$2"; shift 2;;
     --no-draft-vocab) USE_DRAFT_VOCAB="0"; shift;;
     --no-qsa) USE_QSA="0"; shift;;
+    --no-swap-adaptive) USE_SWAP_ADAPTIVE="0"; shift;;
     --no-profile) USE_PROFILE="0"; shift;;
     --lossless) FORCE_LOSSLESS="1"; shift;;
     --force-fast) FORCE_FAST="1"; shift;;
@@ -499,6 +502,11 @@ if [ -z "$SNAP_DTYPE" ]; then
 fi
 if [ -n "$SNAP_DTYPE" ]; then
   ARGS+=("--snap-dtype" "$SNAP_DTYPE")
+fi
+
+# Enable --swap-adaptive for <=24 GB Macs in linger / linger-batch2 modes (engine CLI stays opt-in by default)
+if [ "$USE_SWAP_ADAPTIVE" = "1" ] && [ "$RAM_GB" -le 24 ] && { [ "$MODE" = "linger" ] || [ "$MODE" = "linger-batch2" ]; }; then
+  ARGS+=("--swap-adaptive")
 fi
 
 # Enable shared-prefix persistence across ALL modes (multi, linger, linger-batch2, single, single-lossless)

@@ -3,7 +3,7 @@
 
 Pure Python 3.9+ stdlib only (zero third-party dependencies). Supports:
   - Attach mode:   --url http://127.0.0.1:8080 [--api-key ...] [--model ...] [--engine-log path]
-  - Managed mode:  --exe build-metal/strata-poly --model-path <gguf> [--preset m4-16gb-p3|m4-16gb-lossless|m4-16gb-single16k]
+  - Managed mode:  --exe build-metal/strata-poly --model-path <gguf> [--preset m4-16gb-p3|m4-16gb-v6|m4-16gb-lossless|m4-16gb-single16k]
   - Offline diff:  --diff-only <baseline.json> <candidate.json> [--regression-pct 5.0] [--fail-on-regression]
 
 Suites (--suites all | comma-separated subset of single,longctx,concurrent,quality):
@@ -19,6 +19,7 @@ import argparse
 import concurrent.futures
 import datetime
 import json
+import math
 import os
 import platform
 import re
@@ -44,44 +45,68 @@ DEFAULT_LONGCTX_TOKENS = 12000
 DEFAULT_SHARED_PREFIX_TOKENS = 6000
 DEFAULT_CONCURRENT_TURN_TOKENS = 1000
 DEFAULT_QUALITY_LONGCTX_TOKENS = 8000
+TRACE_SCHEMA = "polystrata.trace/v1"
+TRACE_STALL_THRESHOLD_MS = 1500.0
 
 # ---------------------------------------------------------------------------
 # Managed launch presets (aligned with WHI-1332 / WHI-1364 verified M4 flags)
 # ---------------------------------------------------------------------------
 
+_M4_16GB_P3_ARGS: list[str] = [
+    "--max-context", "32768",
+    "--batch", "2",
+    "--batch-mtp", "auto",
+    "--basinkv",
+    "--basinkv-index", "sphere",
+    "--basinkv-kv-quant", "wht_int4",
+    "--basinkv-pool-mib", "320",
+    "--basinkv-hot-quant", "q8_0",
+    "--dense-requant", "q4_k",
+    "--skip-weight", "0.06",
+    "--tail-renorm",
+    "--cache-bias", "1.0",
+    "--cache-bias-from-rank", "2",
+    "--prefill-cache-bias", "1.0",
+    "--prefill-cache-bias-max", "2048",
+    "--prefill-prefetch",
+    "--consensus-bias", "0.8",
+    "--snap-dtype", "fp16",
+    "--ple-direct",
+    "--metal-memory", "balanced",
+    "--metal-optimize",
+    "--defer-rank", "0",
+    "--window", "2",
+    "--prompt-batch", "256",
+    "--conversation-cache-min-free-mib", "1024",
+]
+
 PRESETS: dict[str, dict[str, Any]] = {
     "m4-16gb-p3": {
         "description": "16 GB M4 P0-P3 concurrent 32K BasinKV + ramAuto + Metal IQ3S_K1 + NEON multi-row",
         "parallel": 2,
+        "server_config": {
+            "max_active_decode": 2,
+            "decode_quantum": 8,
+        },
         "env": {
             "STRATA_NEON_DOT_ROWS": "1",
             "STRATA_METAL_IQ3S_K1": "1",
         },
-        "args": [
-            "--max-context", "32768",
-            "--batch", "2",
-            "--batch-mtp", "auto",
-            "--max-active-decode", "2",
-            "--decode-quantum", "8",
-            "--basinkv",
-            "--basinkv-index", "sphere",
-            "--basinkv-kv-quant", "wht_int4",
-            "--basinkv-pool-mib", "320",
-            "--basinkv-hot-quant", "q8_0",
-            "--dense-requant", "q4_k",
-            "--skip-weight", "0.06",
-            "--tail-renorm",
-            "--cache-bias", "1.0",
-            "--cache-bias-from-rank", "2",
-            "--snap-dtype", "fp16",
-            "--ple-direct",
-            "--metal-memory", "balanced",
-            "--metal-optimize",
-            "--defer-rank", "0",
-            "--window", "2",
-            "--prompt-batch", "256",
-            "--conversation-cache-min-free-mib", "1024",
-        ],
+        "args": list(_M4_16GB_P3_ARGS),
+    },
+    "m4-16gb-v6": {
+        "description": "16 GB M4 v6 opt-in (m4-16gb-p3 + --swap-adaptive + curated draft vocab when present)",
+        "parallel": 2,
+        "server_config": {
+            "max_active_decode": 2,
+            "decode_quantum": 8,
+        },
+        "env": {
+            "STRATA_NEON_DOT_ROWS": "1",
+            "STRATA_METAL_IQ3S_K1": "1",
+        },
+        "draft_vocab": "data/draft_vocab.bin",
+        "args": list(_M4_16GB_P3_ARGS) + ["--swap-adaptive"],
     },
     "m4-16gb-lossless": {
         "description": "16 GB M4 100% lossless 16K single-stream (--kv q8_0, ramAuto, 0-ULP NEON/Metal)",
@@ -416,6 +441,257 @@ def discover_model(base_url: str, api_key: str | None = None, timeout_s: float =
     if not models or not isinstance(models[0], dict) or not models[0].get("id"):
         raise RuntimeError(f"GET {url} returned no model ids: {data}")
     return str(models[0]["id"])
+
+
+# ---------------------------------------------------------------------------
+# PolyStrata /v1/trace fetcher & micro-architectural aggregator
+# ---------------------------------------------------------------------------
+
+
+def _safe_nonneg_int(val: Any) -> int:
+    if isinstance(val, bool) or val is None:
+        return 0
+    if isinstance(val, int):
+        return val if val > 0 else 0
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return 0
+    if not math.isfinite(f) or f <= 0.0:
+        return 0
+    return int(f)
+
+
+def _safe_nonneg_float(val: Any) -> float:
+    if isinstance(val, bool) or val is None:
+        return 0.0
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(f) or f <= 0.0:
+        return 0.0
+    return f
+
+
+def _percentile(sorted_vals: list[float], pct: float) -> float | None:
+    if not sorted_vals:
+        return None
+    if len(sorted_vals) == 1:
+        return sorted_vals[0]
+    pos = (pct / 100.0) * (len(sorted_vals) - 1)
+    lo = int(math.floor(pos))
+    hi = int(math.ceil(pos))
+    if lo == hi:
+        return sorted_vals[lo]
+    return sorted_vals[lo] + (pos - lo) * (sorted_vals[hi] - sorted_vals[lo])
+
+
+def _trace_event_key(ev: dict[str, Any]) -> tuple[Any, ...]:
+    return (
+        ev.get("kind"),
+        ev.get("source"),
+        ev.get("ts_ms"),
+        ev.get("dur_ms"),
+        ev.get("tokens"),
+        ev.get("total_generated"),
+        ev.get("tokens_done"),
+        ev.get("reused"),
+        ev.get("prompt_tokens"),
+        ev.get("generated"),
+    )
+
+
+def fetch_trace_window(
+    base_url: str,
+    *,
+    api_key: str | None = None,
+    since_ms: int | None = None,
+    until_ms: int | None = None,
+    timeout_s: float = 5.0,
+) -> dict[str, Any] | None:
+    """Query GET /v1/trace for [since_ms, until_ms]; return None cleanly on any error or foreign server."""
+    params: dict[str, str] = {}
+    if since_ms is not None:
+        params["since_ms"] = str(int(since_ms))
+    if until_ms is not None:
+        params["until_ms"] = str(int(until_ms))
+    url = base_url.rstrip("/") + "/v1/trace"
+    if params:
+        url += "?" + urllib.parse.urlencode(params)
+    req = urllib.request.Request(url, headers=build_headers(api_key), method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+        payload = json.loads(raw)
+    except (urllib.error.URLError, TimeoutError, socket.timeout, OSError, ValueError, TypeError):
+        return None
+    if not isinstance(payload, dict) or payload.get("schema") != TRACE_SCHEMA:
+        return None
+    if not isinstance(payload.get("events"), list):
+        return None
+    return payload
+
+
+def summarize_trace_events(
+    events: list[dict[str, Any]],
+    *,
+    binary_trace: bool = False,
+) -> dict[str, Any]:
+    """Deterministically summarize raw /v1/trace events into expert, timing, speed-tail, and stall metrics."""
+    valid = [ev for ev in (events or []) if isinstance(ev, dict)]
+    fallback_only = bool(valid) and all(ev.get("source") == "history_fallback" for ev in valid)
+
+    pin_restore_count = 0
+    prefill_chunk_count = 0
+    decode_window_count = 0
+    batch_decode_window_count = 0
+    max_active_slots = 0
+
+    pin_restore_ms = 0.0
+    prefill_ms = 0.0
+    decode_ms = 0.0
+
+    gpu_experts = 0
+    cpu_experts = 0
+    tmac_cpu_experts = 0
+    batch_cached = 0
+    batch_staged = 0
+    swapped_experts = 0
+    htod_bytes = 0
+
+    cpu_ms = 0.0
+    route_wait_ms = 0.0
+    stage_wait_ms = 0.0
+
+    window_tps: list[float] = []
+    max_window_dur_ms: float | None = None
+    stall_window_count = 0
+    stall_ms_total = 0.0
+
+    batch_drafts_offered = 0
+    batch_drafts_accepted = 0
+
+    for ev in valid:
+        kind = ev.get("kind")
+        dur_ms = _safe_nonneg_float(ev.get("dur_ms"))
+        if kind == "pin_restore":
+            pin_restore_count += 1
+            pin_restore_ms += dur_ms
+        elif kind == "prefill_chunk":
+            prefill_chunk_count += 1
+            prefill_ms += dur_ms
+            gpu_experts += _safe_nonneg_int(ev.get("gpu_experts"))
+            cpu_experts += _safe_nonneg_int(ev.get("cpu_experts"))
+            tmac_cpu_experts += _safe_nonneg_int(ev.get("tmac_cpu_experts"))
+            batch_cached += _safe_nonneg_int(ev.get("batch_cached"))
+            batch_staged += _safe_nonneg_int(ev.get("batch_staged"))
+            swapped_experts += _safe_nonneg_int(ev.get("swapped_experts"))
+            htod_bytes += _safe_nonneg_int(ev.get("htod_bytes"))
+            cpu_ms += _safe_nonneg_float(ev.get("cpu_ms"))
+            route_wait_ms += _safe_nonneg_float(ev.get("route_wait_ms"))
+            stage_wait_ms += _safe_nonneg_float(ev.get("stage_wait_ms"))
+        elif kind == "decode_window":
+            decode_window_count += 1
+            decode_ms += dur_ms
+            is_batch = ev.get("batch") is True
+            slots = _safe_nonneg_int(ev.get("active_slots"))
+            if is_batch:
+                batch_decode_window_count += 1
+                if slots > max_active_slots:
+                    max_active_slots = slots
+            else:
+                eff_slots = slots if slots > 0 else 1
+                if eff_slots > max_active_slots:
+                    max_active_slots = eff_slots
+            ev_gpu = _safe_nonneg_int(ev.get("gpu_experts"))
+            ev_cpu = _safe_nonneg_int(ev.get("cpu_experts"))
+            ev_bc = _safe_nonneg_int(ev.get("batch_cached"))
+            ev_bs = _safe_nonneg_int(ev.get("batch_staged"))
+            gpu_experts += ev_gpu
+            cpu_experts += ev_cpu
+            tmac_cpu_experts += _safe_nonneg_int(ev.get("tmac_cpu_experts"))
+            batch_cached += ev_bc
+            batch_staged += ev_bs
+            swapped_experts += _safe_nonneg_int(ev.get("swapped_experts"))
+            htod_bytes += _safe_nonneg_int(ev.get("htod_bytes"))
+            cpu_ms += _safe_nonneg_float(ev.get("cpu_ms"))
+            route_wait_ms += _safe_nonneg_float(ev.get("route_wait_ms"))
+            stage_wait_ms += _safe_nonneg_float(ev.get("stage_wait_ms"))
+            if dur_ms > 0.0:
+                if max_window_dur_ms is None or dur_ms > max_window_dur_ms:
+                    max_window_dur_ms = dur_ms
+                if dur_ms >= TRACE_STALL_THRESHOLD_MS:
+                    stall_window_count += 1
+                    stall_ms_total += dur_ms
+                tokens = _safe_nonneg_int(ev.get("tokens"))
+                is_zero_fwd_admission = (
+                    not is_batch
+                    and tokens <= 1
+                    and ev_gpu == 0
+                    and ev_cpu == 0
+                    and ev_bc == 0
+                    and ev_bs == 0
+                    and dur_ms < 5.0
+                )
+                if tokens > 0 and not is_zero_fwd_admission:
+                    window_tps.append(tokens / (dur_ms / 1000.0))
+            drafts_off = _safe_nonneg_int(ev.get("drafts_offered"))
+            if drafts_off > 0:
+                batch_drafts_offered += drafts_off
+                batch_drafts_accepted += _safe_nonneg_int(ev.get("drafts_accepted"))
+
+    total_experts = gpu_experts + cpu_experts
+    gpu_hit_pct = round(100.0 * gpu_experts / total_experts, 2) if total_experts > 0 else None
+    total_phase_ms = prefill_ms + decode_ms
+    cpu_share_pct = round(100.0 * cpu_ms / total_phase_ms, 1) if total_phase_ms > 0.0 else None
+    route_wait_share_pct = round(100.0 * route_wait_ms / total_phase_ms, 1) if total_phase_ms > 0.0 else None
+
+    window_tps.sort()
+    p50 = _percentile(window_tps, 50.0)
+    p10 = _percentile(window_tps, 10.0)
+    batch_draft_accept_pct = (
+        round(100.0 * batch_drafts_accepted / batch_drafts_offered, 1)
+        if batch_drafts_offered > 0
+        else None
+    )
+
+    return {
+        "binary_trace": bool(binary_trace),
+        "fallback_only": fallback_only,
+        "event_count": len(valid),
+        "pin_restore_count": pin_restore_count,
+        "prefill_chunk_count": prefill_chunk_count,
+        "decode_window_count": decode_window_count,
+        "batch_decode_window_count": batch_decode_window_count,
+        "max_active_slots": max_active_slots,
+        "pin_restore_ms": round(pin_restore_ms, 2),
+        "prefill_ms": round(prefill_ms, 2),
+        "decode_ms": round(decode_ms, 2),
+        "gpu_experts": gpu_experts,
+        "cpu_experts": cpu_experts,
+        "tmac_cpu_experts": tmac_cpu_experts,
+        "batch_cached": batch_cached,
+        "batch_staged": batch_staged,
+        "swapped_experts": swapped_experts,
+        "htod_bytes": htod_bytes,
+        "gpu_hit_pct": gpu_hit_pct,
+        "cpu_ms": round(cpu_ms, 2),
+        "route_wait_ms": round(route_wait_ms, 2),
+        "stage_wait_ms": round(stage_wait_ms, 2),
+        "cpu_share_pct": cpu_share_pct,
+        "route_wait_share_pct": route_wait_share_pct,
+        "window_tps_p50": round(p50, 2) if p50 is not None else None,
+        "window_tps_p10": round(p10, 2) if p10 is not None else None,
+        "window_tps_min": round(window_tps[0], 2) if window_tps else None,
+        "window_tps_max": round(window_tps[-1], 2) if window_tps else None,
+        "max_window_dur_ms": round(max_window_dur_ms, 2) if max_window_dur_ms is not None else None,
+        "stall_window_count": stall_window_count,
+        "stall_ms_total": round(stall_ms_total, 2),
+        "batch_drafts_offered": batch_drafts_offered,
+        "batch_drafts_accepted": batch_drafts_accepted,
+        "batch_draft_accept_pct": batch_draft_accept_pct,
+    }
 
 
 def strip_thinking(text: str) -> str:
@@ -1665,6 +1941,7 @@ class ManagedServer:
         python_exe: str | None = None,
         startup_timeout_s: float = 240.0,
         allow_concurrent_proc: bool = False,
+        trace_events: bool = False,
     ) -> None:
         if preset not in PRESETS:
             raise ValueError(f"Unknown preset {preset!r}; choose from {', '.join(PRESETS)}")
@@ -1677,6 +1954,9 @@ class ManagedServer:
         self.expert_profile = str(Path(expert_profile).resolve()) if expert_profile else None
         self.extra_args = list(extra_args or [])
         self.extra_env = dict(extra_env or {})
+        self.trace_events = bool(trace_events)
+        if self.trace_events:
+            self.extra_env["STRATA_TRACE_EVENTS"] = "1"
         self.terminal_dir = str(Path(terminal_dir).resolve()) if terminal_dir else str(REPO_ROOT / "terminal")
         self.python_exe = python_exe or sys.executable
         self.startup_timeout_s = startup_timeout_s
@@ -1693,7 +1973,28 @@ class ManagedServer:
 
     def build_config(self, tmp_dir: Path) -> tuple[Path, dict[str, Any], dict[str, str]]:
         spec = PRESETS[self.preset]
+        env = os.environ.copy()
+        env.update(spec["env"])
+        env.update(self.extra_env)
+
         args = ["--model", self.model_path] + list(spec["args"])
+        draft_vocab = spec.get("draft_vocab")
+        has_draft_vocab_arg = any(
+            a in ("--draft-vocab-file", "--draft-vocab")
+            or a.startswith("--draft-vocab-file=")
+            or a.startswith("--draft-vocab=")
+            for a in self.extra_args
+        )
+        has_draft_vocab_env = bool(
+            (env.get("STRATA_POLY_DF2_VOCAB") or "").strip()
+            or (env.get("STRATA_QWEN4_DRAFT_VOCAB_FILE") or "").strip()
+        )
+        if draft_vocab and not has_draft_vocab_arg and not has_draft_vocab_env:
+            dv_path = Path(draft_vocab)
+            if not dv_path.is_absolute():
+                dv_path = Path(self.terminal_dir) / dv_path
+            if dv_path.is_file():
+                args += ["--draft-vocab-file", str(dv_path)]
         if self.expert_profile:
             prof_copy = tmp_dir / "expert-profile.txt"
             shutil.copy2(self.expert_profile, prof_copy)
@@ -1715,14 +2016,13 @@ class ManagedServer:
             "backend": "metal",
             "open_browser": False,
         }
+        for k, v in (spec.get("server_config") or {}).items():
+            cfg[k] = v
         if self.tokenizer_dir:
             cfg["tokenizer"] = self.tokenizer_dir
         cfg_path = tmp_dir / "serve_config.json"
         cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
 
-        env = os.environ.copy()
-        env.update(spec["env"])
-        env.update(self.extra_env)
         return cfg_path, cfg, env
 
     def __enter__(self) -> ManagedServer:
@@ -2034,6 +2334,49 @@ def format_report_summary(report: dict[str, Any]) -> str:
         failed = [p["id"] for p in q["probes"] if not p["passed"]]
         tail = f" (failed: {', '.join(failed)})" if failed else ""
         lines.append(f"[quality]    {q['passed']}/{q['total']} ({q['pass_rate_pct']}%){tail}")
+    tr = report.get("trace")
+    if (
+        isinstance(tr, dict)
+        and not tr.get("fallback_only")
+        and (int(tr.get("decode_window_count") or 0) + int(tr.get("prefill_chunk_count") or 0)) > 0
+    ):
+        hit_s = f"{tr['gpu_hit_pct']:.2f}%" if tr.get("gpu_hit_pct") is not None else "n/a"
+        cpu_pct_s = f" ({tr['cpu_share_pct']:.1f}%)" if tr.get("cpu_share_pct") is not None else ""
+        rw_pct_s = f" ({tr['route_wait_share_pct']:.1f}%)" if tr.get("route_wait_share_pct") is not None else ""
+        p50_s = f"{tr['window_tps_p50']:.2f}" if tr.get("window_tps_p50") is not None else "n/a"
+        p10_s = f"{tr['window_tps_p10']:.2f}" if tr.get("window_tps_p10") is not None else "n/a"
+        max_w_s = f"{tr['max_window_dur_ms']:.1f}ms" if tr.get("max_window_dur_ms") is not None else "n/a"
+        stalls = int(tr.get("stall_window_count") or 0)
+        stall_ms = float(tr.get("stall_ms_total") or 0.0)
+        stall_s = f"{stalls} ({stall_ms:.0f}ms)" if stalls > 0 else "0"
+        lines.append(
+            f"[trace]      gpu_hit={hit_s} (gpu={tr.get('gpu_experts', 0)}/cpu={tr.get('cpu_experts', 0)}) | "
+            f"cpu_ms={float(tr.get('cpu_ms') or 0.0):.1f}{cpu_pct_s} | "
+            f"route_wait_ms={float(tr.get('route_wait_ms') or 0.0):.1f}{rw_pct_s} | "
+            f"win_tps p50={p50_s}/p10={p10_s} | max_win_ms={max_w_s} | stalls>=1.5s={stall_s}"
+        )
+        for sname in ALL_SUITES:
+            sdata = suites.get(sname)
+            strace = sdata.get("trace") if isinstance(sdata, dict) else None
+            if (
+                isinstance(strace, dict)
+                and not strace.get("fallback_only")
+                and (int(strace.get("decode_window_count") or 0) + int(strace.get("prefill_chunk_count") or 0)) > 0
+            ):
+                sh = f"{strace['gpu_hit_pct']:.1f}%" if strace.get("gpu_hit_pct") is not None else "n/a"
+                sp50 = f"{strace['window_tps_p50']:.1f}" if strace.get("window_tps_p50") is not None else "n/a"
+                sp10 = f"{strace['window_tps_p10']:.1f}" if strace.get("window_tps_p10") is not None else "n/a"
+                smax = f"{strace['max_window_dur_ms']:.0f}ms" if strace.get("max_window_dur_ms") is not None else "n/a"
+                s_extra = ""
+                if int(strace.get("batch_decode_window_count") or 0) > 0:
+                    s_extra += f" batch_wins={strace['batch_decode_window_count']}(slots<={strace.get('max_active_slots', 0)})"
+                    if strace.get("batch_draft_accept_pct") is not None:
+                        s_extra += f" bmtp={strace['batch_draft_accept_pct']:.1f}%"
+                lines.append(
+                    f"             {sname}: gpu_hit={sh} cpu_ms={float(strace.get('cpu_ms') or 0.0):.0f} "
+                    f"rw_ms={float(strace.get('route_wait_ms') or 0.0):.0f} win_tps={sp50}/{sp10} "
+                    f"max_win={smax} stalls={int(strace.get('stall_window_count') or 0)}{s_extra}"
+                )
     return "\n".join(lines)
 
 
@@ -2121,6 +2464,8 @@ def run_benchmark(
     concurrent_turn_tokens: int = DEFAULT_CONCURRENT_TURN_TOKENS,
     quality_longctx_tokens: int = DEFAULT_QUALITY_LONGCTX_TOKENS,
     timeout_s: float = 300.0,
+    trace_enabled: bool = True,
+    save_trace: str | Path | None = None,
 ) -> dict[str, Any]:
     resolved_model = model or discover_model(base_url, api_key=api_key)
     cursor = EngineLogCursor(engine_log)
@@ -2128,9 +2473,15 @@ def run_benchmark(
     t0 = time.monotonic()
     swap_before = get_swap_used_mib()
     suite_results: dict[str, Any] = {}
+    prior_seen_trace_counts: dict[tuple[Any, ...], int] = {}
+    all_trace_events: list[dict[str, Any]] = []
+    raw_trace_by_suite: dict[str, list[dict[str, Any]]] = {}
+    trace_available = False
+    any_binary_trace = False
 
     for idx, name in enumerate(suites, start=1):
         st0 = time.monotonic()
+        suite_t0_ms = int(time.time() * 1000)
         print(f"[progress] [{idx}/{len(suites)}] starting suite: {name} ...", flush=True)
         if name == "single":
             suite_results["single"] = run_suite_single(base_url, resolved_model, api_key, cursor, timeout_s)
@@ -2159,6 +2510,40 @@ def run_benchmark(
                 timeout_s,
                 longctx_tokens=quality_longctx_tokens,
             )
+        suite_t1_ms = int(time.time() * 1000)
+        if trace_enabled:
+            trace_payload = fetch_trace_window(
+                base_url,
+                api_key=api_key,
+                since_ms=suite_t0_ms,
+                until_ms=suite_t1_ms + 250,
+            )
+            if trace_payload is not None:
+                trace_available = True
+                eng_meta = trace_payload.get("engine") or {}
+                bin_trace = bool(eng_meta.get("binary_trace"))
+                any_binary_trace = any_binary_trace or bin_trace
+                skip = dict(prior_seen_trace_counts)
+                suite_events: list[dict[str, Any]] = []
+                for ev in trace_payload.get("events") or []:
+                    if not isinstance(ev, dict):
+                        continue
+                    ts = ev.get("ts_ms")
+                    if isinstance(ts, bool) or not isinstance(ts, (int, float)) or not math.isfinite(float(ts)):
+                        continue
+                    if float(ts) < float(suite_t0_ms) or float(ts) > float(suite_t1_ms + 250):
+                        continue
+                    key = _trace_event_key(ev)
+                    if skip.get(key, 0) > 0:
+                        skip[key] -= 1
+                        continue
+                    suite_events.append(ev)
+                for ev in suite_events:
+                    key = _trace_event_key(ev)
+                    prior_seen_trace_counts[key] = prior_seen_trace_counts.get(key, 0) + 1
+                suite_results[name]["trace"] = summarize_trace_events(suite_events, binary_trace=bin_trace)
+                raw_trace_by_suite[name] = suite_events
+                all_trace_events.extend(suite_events)
         print(f"[progress] [{idx}/{len(suites)}] finished suite: {name} ({time.monotonic() - st0:.1f}s)", flush=True)
 
     swap_after = get_swap_used_mib()
@@ -2184,7 +2569,28 @@ def run_benchmark(
         "engine": aggregate_engine_telemetry(banner, suite_results),
         "suites": suite_results,
     }
+    if trace_available:
+        report["trace"] = summarize_trace_events(all_trace_events, binary_trace=any_binary_trace)
     report["headline"] = build_headline(report)
+    if save_trace:
+        trace_path = Path(save_trace)
+        trace_path.parent.mkdir(parents=True, exist_ok=True)
+        capture = {
+            "schema": "polystrata.trace.capture/v1",
+            "timestamp_utc": report["timestamp_utc"],
+            "url": base_url,
+            "model": resolved_model,
+            "summary": report.get("trace"),
+            "suites": {
+                sname: {
+                    "summary": suite_results[sname].get("trace"),
+                    "events": raw_trace_by_suite.get(sname, []),
+                }
+                for sname in suite_results
+                if sname in raw_trace_by_suite
+            },
+        }
+        trace_path.write_text(json.dumps(capture, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return report
 
 
@@ -2237,6 +2643,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Allow managed launch even if another strata-poly or llama-server is running",
     )
+    mgd.add_argument(
+        "--trace-events",
+        action="store_true",
+        help="Enable opt-in engine TTRACE telemetry (sets STRATA_TRACE_EVENTS=1 in managed mode)",
+    )
 
     # Suites & sizing
     st = p.add_argument_group("Suites & parameters")
@@ -2281,6 +2692,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     # Output & comparison
     out = p.add_argument_group("Reporting & baseline diff")
     out.add_argument("--save", default=None, help="Write structured JSON report to this path")
+    out.add_argument("--no-trace", action="store_true", help="Skip GET /v1/trace queries after each suite")
+    out.add_argument(
+        "--save-trace",
+        default=None,
+        help="Write raw per-suite fetched /v1/trace events and summary JSON to this path",
+    )
     out.add_argument("--compare", default=None, help="Baseline JSON path for side-by-side diff table")
     out.add_argument(
         "--diff-only",
@@ -2353,6 +2770,8 @@ def main(argv: list[str] | None = None) -> int:
             concurrent_turn_tokens=args.concurrent_turn_tokens,
             quality_longctx_tokens=args.quality_longctx_tokens,
             timeout_s=args.timeout,
+            trace_enabled=not args.no_trace,
+            save_trace=args.save_trace,
         )
     else:
         with ManagedServer(
@@ -2369,6 +2788,7 @@ def main(argv: list[str] | None = None) -> int:
             python_exe=args.python_exe,
             startup_timeout_s=args.startup_timeout,
             allow_concurrent_proc=args.allow_concurrent_proc,
+            trace_events=args.trace_events,
         ) as srv:
             report = run_benchmark(
                 base_url=srv.base_url,
@@ -2385,6 +2805,8 @@ def main(argv: list[str] | None = None) -> int:
                 concurrent_turn_tokens=args.concurrent_turn_tokens,
                 quality_longctx_tokens=args.quality_longctx_tokens,
                 timeout_s=args.timeout,
+                trace_enabled=not args.no_trace,
+                save_trace=args.save_trace,
             )
 
     if args.save:

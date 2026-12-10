@@ -23833,6 +23833,37 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_SME_PREFILL",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 9920,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "text",
+   "default_state": "auto",
+   "code_default": "auto",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md",
+    "docs/DETAILS.md"
+   ],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Apple M4+ (FEAT_SME) BNNS SME2 prefill assist in strata-poly. Default auto (0.15 share for 24..1024-tok prefill-cache-bias reads with read-ahead off; auto-off on M1-M3). 0 disables; 1 or a float forces it on every prompt.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_SPIN",
    "backends": [
     "metal"
@@ -51843,6 +51874,39 @@
    "status": "research",
    "owner": "program",
    "note": "[auto] diagnostic / trace / measurement switch by name or by code, not documented for users",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_TRACE_EVENTS",
+   "backends": [
+    "cuda-hip",
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 3579,
+     "backend": "cuda-hip",
+     "fn": "env_flag_truthy"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [
+    "terminal/serve/server.py"
+   ],
+   "launch_sets": [],
+   "launch_reads": [
+    "terminal/serve/server.py"
+   ],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in structured TTRACE control lines (pin_restore, prefill_chunk, decode_window, request_done) in strata-poly for GET /v1/trace and external profilers, plus same-UID Linux Yama prctl(PR_SET_PTRACER_ANY). Default off (engine/src/poly/main.cpp, terminal/serve/server.py)",
    "retire_after": "",
    "retired_in": ""
   },

@@ -965,24 +965,27 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
         t16 = P.recommend_linger_tier(16)
         self.assertEqual((t16['tier'], t16['mode'], t16['context'], t16['parallel'], t16['kv'],
                           t16['basinkv_pool_mib'], t16['snap_dtype'], t16['conversation_cache_mib'],
-                          t16['shared_prefix_mib'], t16['min_free_mib']),
-                         ('<=18GB', 'linger-compact-batch2', 24576, 2, 'basinkv', 256, 'fp16', 512, 512, 1024))
+                          t16['shared_prefix_mib'], t16['min_free_mib'], t16['swap_adaptive']),
+                         ('<=18GB', 'linger-compact-batch2', 24576, 2, 'basinkv', 256, 'fp16', 512, 512, 1024, True))
         t18 = P.recommend_linger_tier(18)
-        self.assertEqual((t18['tier'], t18['mode'], t18['parallel'], t18['basinkv_pool_mib'], t18['min_free_mib']),
-                         ('<=18GB', 'linger-compact-batch2', 2, 256, 1152))
+        self.assertEqual((t18['tier'], t18['mode'], t18['parallel'], t18['basinkv_pool_mib'], t18['min_free_mib'],
+                          t18['swap_adaptive']),
+                         ('<=18GB', 'linger-compact-batch2', 2, 256, 1152, True))
 
         t24 = P.recommend_linger_tier(24)
         self.assertEqual((t24['tier'], t24['mode'], t24['context'], t24['parallel'], t24['kv'],
-                          t24['basinkv_pool_mib'], t24['snap_dtype'], t24['shared_prefix_mib'], t24['min_free_mib']),
-                         ('24-36GB', 'linger-batch2', 32768, 2, 'basinkv', 512, 'fp16', 512, 1536))
+                          t24['basinkv_pool_mib'], t24['snap_dtype'], t24['shared_prefix_mib'], t24['min_free_mib'],
+                          t24['swap_adaptive']),
+                         ('24-36GB', 'linger-batch2', 32768, 2, 'basinkv', 512, 'fp16', 512, 1536, True))
         t32 = P.recommend_linger_tier(32)
-        self.assertEqual((t32['tier'], t32['basinkv_pool_mib'], t32['min_free_mib']), ('24-36GB', 768, 2560))
+        self.assertEqual((t32['tier'], t32['basinkv_pool_mib'], t32['min_free_mib'], t32['swap_adaptive']),
+                         ('24-36GB', 768, 2560, False))
 
         for ram in (48, 64, 128):
             t = P.recommend_linger_tier(ram)
             self.assertEqual((t['tier'], t['mode'], t['context'], t['parallel'], t['kv'], t['lossless'],
-                              t['snap_dtype'], t['shared_prefix_mib'], t['min_free_mib']),
-                             ('>=48GB', 'linger-lossless-batch2', 32768, 2, 'q8_0', True, None, 1024, 2560))
+                              t['snap_dtype'], t['shared_prefix_mib'], t['min_free_mib'], t['swap_adaptive']),
+                             ('>=48GB', 'linger-lossless-batch2', 32768, 2, 'q8_0', True, None, 1024, 2560, False))
 
 
 if __name__ == '__main__':

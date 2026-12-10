@@ -1238,6 +1238,9 @@ class StrataEngine:
         self.terminal_stages: list[dict] = []  # final layer ranges from this engine start's bounded stderr log
         self.terminal_batch_sample: dict | None = None
         self.terminal_stage_sample: dict | None = None
+        self.trace_events: collections.deque = collections.deque(maxlen=4096)
+        self._trace_lock = threading.Lock()
+        self.binary_trace_events = "--trace-events" in args
         self.prefill_tok_s_mean = None
         self.progress = None             # (read, total) prompt tokens while a prompt is read, from PP lines
         self.progress_ms = 0             # PP's own milliseconds since the prompt started (its third field)
@@ -1514,6 +1517,16 @@ class StrataEngine:
                 sample = parse_stage_in_flight_sample(line)
                 if sample is not None and self.proc is proc:
                     self.terminal_stage_sample = {**sample, "observed_monotonic": time.monotonic()}
+                continue
+            if line.startswith("TTRACE "):
+                try:
+                    ev = json.loads(line[7:])
+                    if isinstance(ev, dict) and self.proc is proc:
+                        self.binary_trace_events = True
+                        with self._trace_lock:
+                            self.trace_events.append(ev)
+                except (ValueError, TypeError):
+                    pass
                 continue
             if line.startswith(("BT ", "BDONE ")) and slot_q:   # --batch: a batch slot's own lines
                 try:
@@ -5004,7 +5017,25 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
             args = _strip_arg_flag(args, "--prefill-cache-bias-max")
         args += poly_prefill_ttft_args(cfg, args)
     args = conversation_cache_min_tokens_args(args, exe or cfg.get("exe"))
+    args = trace_events_args(args, exe or cfg.get("exe"), cfg)
     return draft_costs_args(cfg, learned_profile_args(cfg, args), exe or cfg.get("exe"))
+
+
+def trace_events_args(args: list[str], exe: str | None = None, cfg: dict | None = None) -> list[str]:
+    """Opt-in lightweight engine trace control lines (TTRACE) when STRATA_TRACE_EVENTS is truthy."""
+    if "--trace-events" in args:
+        return args
+    cfg_env = cfg.get("env") if isinstance(cfg, dict) else None
+    if isinstance(cfg_env, dict) and "STRATA_TRACE_EVENTS" in cfg_env:
+        val = cfg_env.get("STRATA_TRACE_EVENTS")
+        raw = "" if val is None else str(val).strip().lower()
+    else:
+        raw = (os.environ.get("STRATA_TRACE_EVENTS") or "").strip().lower()
+    if raw not in ("1", "true", "yes", "on"):
+        return args
+    if not exe or engine_has_text(exe, b"--trace-events") is not True:
+        return args
+    return [*args, "--trace-events"]
 
 
 CONVERSATION_CACHE_MIN_TOKENS_DEFAULT = 1024
@@ -7429,6 +7460,87 @@ class Service:
                 "requests_kept": len(hist), "totals": totals, "hardware": tel["now"],
                 "hardware_static": static, "history": tel["history"],
                 "bottleneck": diagnose_bottleneck(live, tel["now"], engine), "time": now}
+
+    def trace_snapshot(self, since_ms: int | None = None, until_ms: int | None = None) -> dict:
+        """GET /v1/trace: bounded ring buffer of lightweight engine trace events for external profilers."""
+        now_ms = int(time.time() * 1000)
+        raw_events: list[dict] = []
+        binary_trace = False
+        eng = getattr(self, "engine", None)
+        if eng is not None:
+            binary_trace = bool(getattr(eng, "binary_trace_events", False))
+            lock = getattr(eng, "_trace_lock", None)
+            buf = getattr(eng, "trace_events", None)
+            if buf is not None:
+                if lock is not None:
+                    with lock:
+                        raw_events = list(buf)
+                else:
+                    raw_events = list(buf)
+        if not raw_events:
+            with self.status_lock:
+                hist = list(self.history)
+            for rec in hist:
+                t_start_s = rec.get("time")
+                if not isinstance(t_start_s, (int, float)):
+                    continue
+                dur_s = rec.get("duration_s")
+                prompt_ms = float(rec.get("prompt_ms") or 0.0)
+                decode_ms = float(rec.get("decode_ms") or 0.0)
+                dur_ms = (prompt_ms + decode_ms) or (float(dur_s or 0.0) * 1000.0)
+                end_ms = int(round(float(t_start_s) * 1000.0 + dur_ms))
+                raw_events.append({
+                    "kind": "request_done",
+                    "source": "history_fallback",
+                    "ts_ms": end_ms,
+                    "dur_ms": round(dur_ms, 2),
+                    "prompt_tokens": int(rec.get("prompt_tokens") or 0),
+                    "reused": int(rec.get("reused") or 0),
+                    "prompt_read": int(rec.get("prompt_read") or 0),
+                    "prompt_ms": round(prompt_ms, 2),
+                    "generated": int(rec.get("engine_generated") or rec.get("output_tokens") or 0),
+                    "decode_ms": round(decode_ms, 2),
+                    "finish": str(rec.get("finish") or ""),
+                    "hit_rate": rec.get("hit_rate"),
+                    "pcie_share": rec.get("pcie_share"),
+                })
+        events: list[dict] = []
+        for ev in raw_events:
+            ts = ev.get("ts_ms")
+            if isinstance(ts, bool) or not isinstance(ts, (int, float)):
+                continue
+            if isinstance(ts, float) and not math.isfinite(ts):
+                continue
+            raw_dur = ev.get("dur_ms")
+            if (
+                isinstance(raw_dur, (int, float))
+                and not isinstance(raw_dur, bool)
+                and (not isinstance(raw_dur, float) or math.isfinite(raw_dur))
+                and raw_dur > 0
+            ):
+                dur = raw_dur
+            else:
+                dur = 0
+            try:
+                start_ts = ts - dur
+            except OverflowError:
+                continue
+            if since_ms is not None and ts < since_ms:
+                continue
+            if until_ms is not None and start_ts > until_ms:
+                continue
+            events.append(ev)
+        return {
+            "schema": "polystrata.trace/v1",
+            "server_time_ms": now_ms,
+            "engine": {
+                "model": self.model,
+                "backend": getattr(self, "backend", None),
+                "binary_trace": binary_trace,
+                "max_context": self.reported_ctx(),
+            },
+            "events": events,
+        }
 
     def prometheus(self) -> str:
         """GET /metrics/prometheus: the totals and what is running in Prometheus' text format, under llama-server's
@@ -10140,6 +10252,19 @@ def make_handler(svc: Service):
                 if self._authorized():
                     # the last 12 requests; `?requests=all` every one kept (the Monitor's "Show all", issue #35)
                     self._json(200, svc.metrics(all_requests="requests=all" in self.path))
+                return
+            if path == "/v1/trace":
+                if self._authorized_telemetry():
+                    qs = parse_qs(urlsplit(self.path).query)
+                    def _qint(name):
+                        vals = qs.get(name)
+                        if not vals:
+                            return None
+                        try:
+                            return int(vals[0])
+                        except (TypeError, ValueError):
+                            return None
+                    self._json(200, svc.trace_snapshot(since_ms=_qint("since_ms"), until_ms=_qint("until_ms")))
                 return
             if path == "/v1/telemetry":
                 if self._authorized_telemetry():

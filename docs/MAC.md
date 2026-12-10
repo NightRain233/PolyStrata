@@ -177,8 +177,8 @@ starting the server. Every automatic setting can be overridden with explicit fla
 
 | Unified memory (`--mode linger`) | Effective mode | Context | Slots | KV cache & snapshots | Approximations & caches |
 | --- | --- | --- | --- | --- | --- |
-| `<= 18 GB` (16 / 18 GB Mac) | `linger-compact-batch2` | 24,576 | 2 | BasinKV QSA (`wht_int4` / `q8_0` / `sphere`, pool 256 MiB), `--snap-dtype fp16` | Fast partial-cache flags (`--prefill-cache-bias-max 2048`, `--consensus-bias 0.8`, `--batch-mtp auto`), 512 MiB conv cache, 512 MiB shared prefix, `parallel: 2`, `max_active_decode: 2`, `decode_quantum: 8`, `effort_position: "end"`, `reasoning_budget_tokens: 1024` |
-| `19–47 GB` (24 / 32 / 36 GB Mac) | `linger-batch2` | 32,768 | 2 | BasinKV QSA (`wht_int4` / `q8_0` / `sphere`, pool 512 MiB at 24 GB, 768 MiB at 32–36 GB), `--snap-dtype fp16` | Same + 1,024 MiB conv cache, 512 MiB shared prefix |
+| `<= 18 GB` (16 / 18 GB Mac) | `linger-compact-batch2` | 24,576 | 2 | BasinKV QSA (`wht_int4` / `q8_0` / `sphere`, pool 256 MiB), `--snap-dtype fp16` | Fast partial-cache flags (`--prefill-cache-bias-max 2048`, `--consensus-bias 0.8`, `--batch-mtp auto`, `--swap-adaptive`), 512 MiB conv cache, 512 MiB shared prefix, `parallel: 2`, `max_active_decode: 2`, `decode_quantum: 8`, `effort_position: "end"`, `reasoning_budget_tokens: 1024` |
+| `19–47 GB` (24 / 32 / 36 GB Mac) | `linger-batch2` | 32,768 | 2 | BasinKV QSA (`wht_int4` / `q8_0` / `sphere`, pool 512 MiB at 24 GB, 768 MiB at 32–36 GB), `--snap-dtype fp16` | Same + 1,024 MiB conv cache, 512 MiB shared prefix (`--swap-adaptive` auto-on at `<= 24 GB`) |
 | `>= 48 GB` (48 / 64 / 128 GB Mac) | `linger-lossless-batch2` | 32,768 | 2 | `--kv q8_0` (lossless), FP32 snapshots | **100% lossless** (no requant, skip or cache-bias), `--batch-mtp auto`, 1,024 MiB conv cache, 1,024 MiB shared prefix, `effort_position: "end"`, `reasoning_budget_tokens: 1024` |
 
 Every unified-memory tier defaults to real 2-slot concurrency so foreground chat does not wait behind a
@@ -230,9 +230,21 @@ Key Apple Silicon `strata-poly` and server controls behind these numbers:
   14.2 tok/s on 16 GB M4.
 - **Async shared-prefix persistence (`--shared-prefix-mib`, `--shared-prefix-dir`, `--conversation-cache-mib`):**
   Shared prefixes write on a single background thread with deduplication and atomic rename, dropping
-  request-thread save time on 16 GB M4 from 787–1,546 ms to 0.04–1.62 ms (24K). Proportional host-RAM floor
+  request-thread save time on 16 GB M4 from 787–1,546 ms to 0.04–1.62 ms (24K). Repeated `pin_current()`
+  pins of an unchanged prefix are idempotent and skip redundant work. Proportional host-RAM floor
   `--conversation-cache-min-free-mib` scales to 1,024 MiB (16 GB), 1,152 MiB (18 GB), 1,536 MiB (24 GB) and
   2,560 MiB (32 GB+).
+- **Adaptive swap throttling (`--swap-adaptive`, `STRATA_METAL_SWAP_ADAPTIVE`):** Opt-in at the engine CLI,
+  enabled automatically on `<= 24 GB` Macs in `run-qwen4.sh --mode linger` / `linger-batch2` (turn off with
+  `--no-swap-adaptive`). Throttles background expert-cache swaps in `follow()` using the same
+  compressor-and-swap availability budget (from 64 down to 4 below 2 GiB free, and 0 below
+  `--conversation-cache-min-free-mib`). In a live 16 GB Apple M4 A/B (`V6-0` vs `V6-1`), `--swap-adaptive`
+  cut total stall time by **-66%**, reduced concurrent stalls from **6 to 1**, and reduced memory-pressure
+  events from **3 to 0**.
+- **Lightweight trace events (`--trace-events`, `STRATA_TRACE_EVENTS=1`, `GET /v1/trace`):** Opt-in
+  structured `TTRACE` timing lines (`pin_restore`, `prefill_chunk`, `decode_window`, `request_done`) served
+  through `GET /v1/trace` (`polystrata.trace/v1`) for external profilers and `tools/bench_m4_quick.py`. See
+  [API request monitor](DETAILS.md#api-request-monitor).
 - **Hot-expert profiling (`--save-profile PATH` / `--expert-profile PATH`):** `strata-poly --expert-profile`
   loads expert hit counts at startup and updates the file atomically while serving; `run-qwen4.sh
   --save-profile PATH` wires that flag and creates the parent directory on launch. On 16 GB M4, the generic
@@ -557,6 +569,10 @@ For testing. All are off unless set; the defaults are described above.
 | `STRATA_METAL_TRACE=1`, `STRATA_METAL_PROFILE=1`, `STRATA_METAL_KPROF=T` | Per-window traces, a time breakdown, per-kernel GPU times |
 | `STRATA_POLY_STAGE_RING=0\|1` | `strata-poly`: turn off (`0`) or force on (`1`) the Metal async double-buffered prompt staging ring (`--stage-ring 0\|1`). Automatic: on by default on Metal with `--metal-optimize`, off on CUDA/HIP/SYCL |
 | `STRATA_METAL_SME_PREFILL=auto\|0\|1\|<share>` | `strata-poly`: Apple M4+ SME2 prefill assist via Accelerate BNNS. Default `auto` (`0.15` on `FEAT_SME` Macs for `--prefill-cache-bias` reads of 24–1,024 tokens with read-ahead off; auto-off on M1–M3). `0` turns it off; `1` or a fraction forces it on every prompt |
+| `STRATA_METAL_SWAP_ADAPTIVE=1` | `strata-poly`: enable `--swap-adaptive` memory-waterline throttling in `follow()` (off by default on the engine CLI; enabled automatically for `<= 24 GB` Macs in `run-qwen4.sh --mode linger` / `linger-batch2`) |
+| `STRATA_METAL_MUL_AT=1` | `strata-poly` (opt-in): Metal `Mmq::mul_at()` prompt projection kernel. Off by default pending A/B evaluation |
+| `STRATA_METAL_GR_FUSED=1` | `strata-poly` (opt-in): Metal fused Qwen4 Gated Residual kernel. Off by default pending A/B evaluation |
+| `STRATA_TRACE_EVENTS=1` | `strata-poly` (opt-in): pass `--trace-events` to emit structured `TTRACE` control lines for `GET /v1/trace` |
 | `STRATA_METAL_IQ3S_K1=1\|0`, `STRATA_NEON_DOT_ROWS=1\|0` | `strata-poly` Apple Silicon kernel toggles set to `1` by `run-qwen4.sh` (override to `0` in the environment to turn off) |
 | `STRATA_MACOS_SENSORS=1` | The Monitor's GPU temperature and power without root (see below) |
 

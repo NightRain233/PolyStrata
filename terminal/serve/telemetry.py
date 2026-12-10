@@ -75,6 +75,13 @@ class _Nvml:
         except (AttributeError, OSError):
             return None
 
+    def _ulonglong(self, fn, *args):
+        v = ctypes.c_ulonglong()
+        try:
+            return v.value if getattr(self.lib, fn)(self.dev, *args, ctypes.byref(v)) == 0 else None
+        except (AttributeError, OSError):
+            return None
+
     def name(self):
         buf = ctypes.create_string_buffer(96)
         try:
@@ -90,6 +97,7 @@ class _Nvml:
         try:
             if self.lib.nvmlDeviceGetUtilizationRates(self.dev, ctypes.byref(u)) == 0:
                 out["util"] = u.gpu
+                out["mem_util"] = u.memory
         except (AttributeError, OSError):
             pass
         m = self.Mem()
@@ -111,6 +119,9 @@ class _Nvml:
         out["pcie_width_max"] = self._uint("nvmlDeviceGetMaxPcieLinkWidth")
         out["pcie_rx_mb"] = self._pcie_mb(1)                                             # NVML_PCIE_UTIL_RX_BYTES
         out["pcie_tx_mb"] = self._pcie_mb(0)
+        out["sm_clock_mhz"] = self._uint("nvmlDeviceGetClockInfo", ctypes.c_uint(1))     # NVML_CLOCK_SM
+        out["mem_clock_mhz"] = self._uint("nvmlDeviceGetClockInfo", ctypes.c_uint(2))    # NVML_CLOCK_MEM
+        out["throttle_reasons"] = self._ulonglong("nvmlDeviceGetCurrentClocksThrottleReasons")
         return out
 
     def _pcie_mb(self, counter):
