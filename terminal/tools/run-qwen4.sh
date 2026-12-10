@@ -254,9 +254,14 @@ ARGS=(
   "--metal-memory" "balanced"
   "--ple-direct"
   "--defer-rank" "0"
-  "--window" "2"
   "--conversation-cache-min-free-mib" "$MIN_FREE_MIB"
 )
+
+if [ "$USE_PARTIAL_OPT" = "1" ] && [ "$RAM_GB" -le 24 ] && { [ "$MODE" = "linger" ] || [ "$MODE" = "linger-batch2" ] || [ "$MODE" = "multi" ]; }; then
+  ARGS+=("--partial-window" "4")
+else
+  ARGS+=("--window" "2")
+fi
 
 if [ -n "$PROFILE_FILE" ]; then
   ARGS+=("--expert-profile" "$PROFILE_FILE")
@@ -319,8 +324,18 @@ else
   CONV_CACHE_MIB="1024"
 fi
 
+CONV_DISK_DIR=""
 if [ "$CONV_CACHE_MIB" -gt 0 ]; then
   ARGS+=("--conversation-cache-mib" "$CONV_CACHE_MIB")
+  if [ "$USE_PARTIAL_OPT" = "1" ] && [ "$RAM_GB" -le 24 ] && { [ "$MODE" = "linger" ] || [ "$MODE" = "linger-batch2" ] || [ "$MODE" = "multi" ]; }; then
+    CONV_DISK_DIR="$CACHE_DIR/conv-disk"
+    ARGS+=(
+      "--checkpoint-dtype" "bf16"
+      "--park-checkpoints" "2"
+      "--conversation-cache-dir" "$CONV_DISK_DIR"
+      "--conversation-cache-disk-mib" "512"
+    )
+  fi
 fi
 
 if [ -n "$SHARED_PREFIX_MIB_OVERRIDE" ]; then
@@ -355,6 +370,7 @@ if [ "$EFFECTIVE_MODE" = "linger-compact-batch2" ]; then
       "--cache-bias-from-rank" "2"
       "--prefill-cache-bias" "1.0"
       "--prefill-cache-bias-max" "$PREFILL_BIAS_MAX"
+      "--prefill-skip-weight" "0.04"
       "--prefill-prefetch"
       "--consensus-bias" "0.8"
     )
@@ -395,6 +411,7 @@ elif [ "$EFFECTIVE_MODE" = "multi" ] || [ "$EFFECTIVE_MODE" = "linger-batch2" ];
       "--cache-bias-from-rank" "2"
       "--prefill-cache-bias" "1.0"
       "--prefill-cache-bias-max" "$PREFILL_BIAS_MAX"
+      "--prefill-skip-weight" "0.04"
       "--prefill-prefetch"
       "--consensus-bias" "0.8"
     )
@@ -412,6 +429,7 @@ elif [ "$EFFECTIVE_MODE" = "linger-lossless-batch2" ]; then
       "--cache-bias-from-rank" "2"
       "--prefill-cache-bias" "1.0"
       "--prefill-cache-bias-max" "$PREFILL_BIAS_MAX"
+      "--prefill-skip-weight" "0.04"
       "--prefill-prefetch"
       "--consensus-bias" "0.8"
     )
@@ -452,6 +470,7 @@ elif [ "$EFFECTIVE_MODE" = "linger" ]; then
       "--cache-bias-from-rank" "2"
       "--prefill-cache-bias" "1.0"
       "--prefill-cache-bias-max" "$PREFILL_BIAS_MAX"
+      "--prefill-skip-weight" "0.04"
       "--prefill-prefetch"
     )
   fi
@@ -488,6 +507,7 @@ else
       "--cache-bias-from-rank" "2"
       "--prefill-cache-bias" "1.0"
       "--prefill-cache-bias-max" "$PREFILL_BIAS_MAX"
+      "--prefill-skip-weight" "0.04"
       "--prefill-prefetch"
     )
   fi
@@ -570,12 +590,14 @@ export STRATA_METAL_IQ3S_K1="${STRATA_METAL_IQ3S_K1:-1}"
 export STRATA_NEON_DOT_ROWS="${STRATA_NEON_DOT_ROWS:-1}"
 if [ "$MODE" = "linger" ] || [ "$MODE" = "linger-batch2" ]; then
   export STRATA_METAL_GR_FUSED="${STRATA_METAL_GR_FUSED:-1}"
+  export STRATA_METAL_STAGE_SORT="${STRATA_METAL_STAGE_SORT:-1}"
+  export STRATA_METAL_STAGERS="${STRATA_METAL_STAGERS:-8}"
 fi
 
 if [ "$DRY_RUN" = "1" ]; then
   echo "=== DRY RUN ==="
   echo "Detected RAM: ${RAM_GB} GiB | Mode: ${EFFECTIVE_MODE}${LINGER_TIER:+ | Tier: ${LINGER_TIER}} | Partial-Cache Opts: ${USE_PARTIAL_OPT}"
-  echo "ENV: STRATA_METAL_IQ3S_K1=$STRATA_METAL_IQ3S_K1 STRATA_NEON_DOT_ROWS=$STRATA_NEON_DOT_ROWS${STRATA_METAL_GR_FUSED:+ STRATA_METAL_GR_FUSED=$STRATA_METAL_GR_FUSED}"
+  echo "ENV: STRATA_METAL_IQ3S_K1=$STRATA_METAL_IQ3S_K1 STRATA_NEON_DOT_ROWS=$STRATA_NEON_DOT_ROWS${STRATA_METAL_GR_FUSED:+ STRATA_METAL_GR_FUSED=$STRATA_METAL_GR_FUSED}${STRATA_METAL_STAGE_SORT:+ STRATA_METAL_STAGE_SORT=$STRATA_METAL_STAGE_SORT}${STRATA_METAL_STAGERS:+ STRATA_METAL_STAGERS=$STRATA_METAL_STAGERS}"
   echo "Config JSON ($CFG_FILE):"
   render_config_json
   exit 0
@@ -584,6 +606,9 @@ fi
 mkdir -p "$CACHE_DIR"
 if [ "$SHARED_PREFIX_MIB" -gt 0 ]; then
   mkdir -p "$PREFIX_DIR"
+fi
+if [ -n "$CONV_DISK_DIR" ]; then
+  mkdir -p "$CONV_DISK_DIR"
 fi
 if [ -n "$SAVE_PROFILE" ] && [ -n "$PROFILE_FILE" ]; then
   mkdir -p "$(dirname "$PROFILE_FILE")"

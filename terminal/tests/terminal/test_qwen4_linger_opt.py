@@ -567,6 +567,15 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             # and --trace / --trace-events opt-in forwards --trace-events cleanly
             out_linger, cfg_linger_def = dry_run_full(16, "--mode", "linger")
             self.assertIn("STRATA_METAL_GR_FUSED=1", out_linger)
+            self.assertIn("STRATA_METAL_STAGE_SORT=1", out_linger)
+            self.assertIn("STRATA_METAL_STAGERS=8", out_linger)
+            self.assertEqual(P.flag_value(cfg_linger_def["args"], "--partial-window"), "4")
+            self.assertNotIn("--window", cfg_linger_def["args"])
+            self.assertEqual(P.flag_value(cfg_linger_def["args"], "--prefill-skip-weight"), "0.04")
+            self.assertEqual(P.flag_value(cfg_linger_def["args"], "--checkpoint-dtype"), "bf16")
+            self.assertEqual(P.flag_value(cfg_linger_def["args"], "--park-checkpoints"), "2")
+            self.assertEqual(P.flag_value(cfg_linger_def["args"], "--conversation-cache-disk-mib"), "512")
+            self.assertTrue(P.flag_value(cfg_linger_def["args"], "--conversation-cache-dir").endswith("/conv-disk"))
             self.assertNotIn("--trace-events", cfg_linger_def["args"])
 
             out_lb2_env, _ = dry_run_full(16, "--mode", "linger-batch2")
