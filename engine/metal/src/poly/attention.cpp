@@ -1,5 +1,8 @@
 #include "strata/poly/kernels.hpp"
 #include "launch.hpp"
+#if defined(STRATA_POLY_MOE_MPP_SOURCE)
+#include "moe_mpp.hpp"
+#endif
 #include <algorithm>
 #include <cstdlib>
 namespace strata::poly {
@@ -192,6 +195,11 @@ void attend_batch(void*,const float* q,const uint16_t* k,const uint16_t* v,int64
         return !(e && std::string(e)=="0");
     }();
     const int per=heads/kv;
+#if defined(STRATA_POLY_MOE_MPP_SOURCE)
+    const bool use_256_mpp=(dim==256 && per>=1 && per<=16 && metal_detail::qsa_mpp_enabled() && metal_detail::coop_k4());
+#else
+    const bool use_256_mpp=false;
+#endif
     const bool use_256_mma=(dim==256 && per>=1 && per<=8 && flash256_mma);
     const bool is_q8=kq.codes!=nullptr;
     Args a;a.p[0]=q;a.p[1]=k;a.p[2]=v;a.p[3]=out;
@@ -210,6 +218,13 @@ void attend_batch(void*,const float* q,const uint16_t* k,const uint16_t* v,int64
                                      gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R,
                                      gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::W};
     const size_t sf[11]={q_b,0,0,q_b,0,0,0,0,0,0,ml_b};
+    if(use_256_mpp) {
+        const int qt=16/per;
+        const char* name=is_q8?"poly_flash_256_mpp_1":"poly_flash_256_mpp_0";
+        metal_detail::dispatch("poly_flash",source,name,a,s,{uint32_t(kv),uint32_t((rows+qt-1)/qt),1},
+                               128u,{a.p,11,true,nullptr,mf,sf});
+        return;
+    }
     if(use_256_mma) {
         const int qt=8/per;
         const char* name=is_q8?"poly_flash_256_mma_1":"poly_flash_256_mma_0";

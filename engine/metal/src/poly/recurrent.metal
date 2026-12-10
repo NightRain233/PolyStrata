@@ -147,6 +147,304 @@ template [[host_name("poly_gdn_scan_128")]] kernel decltype(poly_gdn_scan<128,4,
 template [[host_name("poly_gdn_scan_128_tb8")]] kernel decltype(poly_gdn_scan<128,4,8>) poly_gdn_scan<128,4,8>;
 template [[host_name("poly_gdn_scan_128_tb4")]] kernel decltype(poly_gdn_scan<128,4,4>) poly_gdn_scan<128,4,4>;
 template [[host_name("poly_gdn_scan_64")]] kernel decltype(poly_gdn_scan<64,2,16>) poly_gdn_scan<64,2,16>;
+
+// WY / UT chunked GDN recurrence (GC = 32, D = 128, FP32 simdgroup_float8x8 — works on all Apple Silicon M1..M5).
+// Ported from strata engine's gdn_prompt.metal (gdn_cprep2 + gdn_cstate2) and adapted for strata-poly's layout:
+//  - qkv is interleaved [rows][2*keys + heads][128], with q ALREADY scaled by 1/sqrt(128) in poly_gdn_norm.
+//  - state is stored transposed as state[(h * 128 + j) * 128 + i] (j = value dim, i = key dim).
+//  - Partial tail chunks (nb < 32) stage q/k through 1 KB per-TG qk_tmp to guarantee zero out-of-bounds reads.
+struct GdnChunkArgs {
+    device float* p[9];   // 0:qkv, 1:alpha, 2:beta, 3:state, 4:out, 5:U, 6:W, 7:lgo, 8:Mo
+    int heads, keys, rows, pad;
+};
+
+kernel void poly_gdn_cprep(constant GdnChunkArgs& a [[buffer(0)]],
+                           uint3 tg [[threadgroup_position_in_grid]],
+                           ushort tid [[thread_index_in_threadgroup]]) {
+    constexpr int S = 128;
+    constexpr int GC = 32;
+    threadgroup float4 Ks[GC * 32];
+    threadgroup float4 A4[GC * 8];
+    threadgroup float* A = reinterpret_cast<threadgroup float*>(A4);
+    threadgroup float lg[GC], bt[GC];
+
+    const int h = int(tg.x), c = int(tg.y);
+    const int hv = a.heads, hkn = a.keys, hk = h % hkn, T = a.rows;
+    const int NC = (T + GC - 1) / GC, t0 = c * GC, nb = min(GC, T - t0);
+    const ulong keys_off = ulong(hkn) * ulong(S);
+    const ulong row_n = ulong(2 * hkn + hv) * ulong(S);
+    device const float* qkv = a.p[0];
+    device const float* alpha = a.p[1];
+    device const float* beta = a.p[2];
+
+    if (tid == 0) {
+        float s = 0.0f;
+        for (int t = 0; t < GC; ++t) {
+            if (t < nb) {
+                const float dec = max(alpha[ulong(t0 + t) * ulong(hv) + ulong(h)], 1e-35f);
+                s += clamp(log(dec), -80.0f, 0.0f);
+            }
+            lg[t] = s;
+            bt[t] = t < nb ? beta[ulong(t0 + t) * ulong(hv) + ulong(h)] : 0.0f;
+        }
+    }
+    for (int idx = int(tid); idx < GC * 32; idx += 256) {
+        const int t = idx >> 5, w = idx & 31;
+        if (t < nb) {
+            device const float4* k4 = reinterpret_cast<device const float4*>(
+                qkv + ulong(t0 + t) * row_n + keys_off + ulong(hk) * ulong(S));
+            Ks[idx] = k4[w];
+        } else {
+            Ks[idx] = float4(0.0f);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device float* Mo = a.p[8];
+    for (int idx = int(tid); idx < GC * GC; idx += 256) {
+        const int t = idx / GC, s = idx % GC;
+        float av = 0.0f, mv = 0.0f;
+        if (t < nb && s <= t) {
+            device const float4* qt = reinterpret_cast<device const float4*>(
+                qkv + ulong(t0 + t) * row_n + ulong(hk) * ulong(S));
+            float dm = 0.0f, da = 0.0f;
+            for (int i = 0; i < S / 4; ++i) {
+                const float4 ks = Ks[s * 32 + i];
+                dm += dot(qt[i], ks);
+                da += dot(Ks[t * 32 + i], ks);
+            }
+            const float f = exp(lg[t] - lg[s]);
+            mv = dm * f;
+            if (s < t) av = bt[t] * da * f;
+        }
+        A[t * GC + s] = av;
+        Mo[((ulong(h) * ulong(NC) + ulong(c)) * ulong(GC) + ulong(t)) * ulong(GC) + ulong(s)] = mv;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int j = int(tid & 127u);
+    const bool isw = tid >= 128u;
+    threadgroup const float* Kf = reinterpret_cast<threadgroup const float*>(Ks);
+    float x[GC];
+#pragma clang loop unroll(full)
+    for (int t = 0; t < GC; ++t) x[t] = 0.0f;
+#pragma clang loop unroll(full)
+    for (int t = 0; t < GC; ++t) {
+        float b = 0.0f;
+        if (t < nb) {
+            b = isw ? (bt[t] * exp(lg[t]) * Kf[t * S + j])
+                    : (bt[t] * qkv[ulong(t0 + t) * row_n + 2ul * keys_off + ulong(h) * ulong(S) + ulong(j)]);
+        }
+#pragma clang loop unroll(full)
+        for (int s4 = 0; s4 < (t + 3) / 4; ++s4) {
+            const float4 ar = A4[t * 8 + s4];
+            b = fma(-ar.x, x[4 * s4], b);
+            b = fma(-ar.y, x[4 * s4 + 1], b);
+            b = fma(-ar.z, x[4 * s4 + 2], b);
+            b = fma(-ar.w, x[4 * s4 + 3], b);
+        }
+        x[t] = b;
+    }
+    device float* o = (isw ? a.p[6] : a.p[5]) + (ulong(h) * ulong(NC) + ulong(c)) * ulong(GC * S) + ulong(j);
+#pragma clang loop unroll(full)
+    for (int t = 0; t < GC; ++t) o[ulong(t) * ulong(S)] = x[t];
+    if (tid < GC) a.p[7][(ulong(h) * ulong(NC) + ulong(c)) * ulong(GC) + ulong(tid)] = lg[tid];
+}
+
+kernel void poly_gdn_cstate(constant GdnChunkArgs& a [[buffer(0)]],
+                            uint3 tg [[threadgroup_position_in_grid]],
+                            ushort tid [[thread_index_in_threadgroup]],
+                            ushort sg [[simdgroup_index_in_threadgroup]],
+                            ushort lane [[thread_index_in_simdgroup]]) {
+    constexpr int S = 128;
+    constexpr int GC = 32;
+    threadgroup float Sm[S][32];       // 16 KB
+    threadgroup float Dl[GC][32];      //  4 KB
+    threadgroup float X[GC][32];       //  4 KB
+    threadgroup float Y[GC][32];       //  4 KB
+    threadgroup float qk_tmp[4][64];   //  1 KB (guarded staging for partial tail chunks nb < 32)
+
+    const int h = int(tg.x) / 4;
+    const int j0 = (int(tg.x) % 4) * 32;
+    const int hv = a.heads, hkn = a.keys, hk = h % hkn, T = a.rows;
+    const int NC = (T + GC - 1) / GC;
+    const ulong keys_off = ulong(hkn) * ulong(S);
+    const ulong inner = ulong(hv) * ulong(S);
+    const ulong row_n = 2ul * keys_off + inner;
+
+    device const float* qkv = a.p[0];
+    device float* state = a.p[3];
+    device float* out = a.p[4];
+    device const float* U = a.p[5];
+    device const float* W = a.p[6];
+    device const float* lgo = a.p[7];
+    device const float* Mo = a.p[8];
+
+    // Load transposed state[(h * 128 + j0 + j_loc) * 128 + i] coalesced along i into Sm[i][j_loc].
+    for (int idx = int(tid); idx < 32 * 32; idx += 128) {
+        const int j_loc = idx >> 5, i4 = idx & 31;
+        const float4 v = *reinterpret_cast<device const float4*>(
+            state + ulong(h * S + j0 + j_loc) * ulong(S) + ulong(i4 * 4));
+        Sm[i4 * 4 + 0][j_loc] = v.x;
+        Sm[i4 * 4 + 1][j_loc] = v.y;
+        Sm[i4 * 4 + 2][j_loc] = v.z;
+        Sm[i4 * 4 + 3][j_loc] = v.w;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_float8x8 st[4][4];
+#pragma clang loop unroll(full)
+    for (int rt = 0; rt < 4; ++rt)
+#pragma clang loop unroll(full)
+        for (int jt = 0; jt < 4; ++jt)
+            simdgroup_load(st[rt][jt], &Sm[32 * sg + 8 * rt][8 * jt], 32);
+
+    for (int c = 0; c < NC; ++c) {
+        const int t0 = c * GC, nb = min(GC, T - t0);
+        device const float* Uc = U + (ulong(h) * ulong(NC) + ulong(c)) * ulong(GC * S);
+        device const float* Wc = W + (ulong(h) * ulong(NC) + ulong(c)) * ulong(GC * S);
+        device const float* Mc = Mo + (ulong(h) * ulong(NC) + ulong(c)) * ulong(GC * GC);
+        device const float* lg = lgo + (ulong(h) * ulong(NC) + ulong(c)) * ulong(GC);
+        if (c > 0) {
+#pragma clang loop unroll(full)
+            for (int rt = 0; rt < 4; ++rt)
+#pragma clang loop unroll(full)
+                for (int jt = 0; jt < 4; ++jt)
+                    simdgroup_store(st[rt][jt], &Sm[32 * sg + 8 * rt][8 * jt], 32);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        // P1 = W S0 (into X) and P2 = Q S0 (into Y), reading S tiles once for both.
+        simdgroup_float8x8 acc1[4], acc2[4];
+#pragma clang loop unroll(full)
+        for (int jt = 0; jt < 4; ++jt) {
+            acc1[jt] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            acc2[jt] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+        const bool full_chunk = (nb == GC);
+        device const float* qrow = qkv + ulong(t0 + 8 * int(sg)) * row_n + ulong(hk) * ulong(S);
+#pragma clang loop unroll(full)
+        for (int kb = 0; kb < 16; ++kb) {
+            simdgroup_float8x8 aw, aq, bs;
+            simdgroup_load(aw, Wc + ulong(8 * int(sg)) * ulong(S) + ulong(8 * kb), S);
+            if (full_chunk) {
+                simdgroup_load(aq, qrow + ulong(8 * kb), row_n);
+            } else {
+                const int r0 = int(lane) >> 3, c0 = int(lane) & 7;
+                const int r1 = (int(lane) + 32) >> 3, c1 = (int(lane) + 32) & 7;
+                const int tr0 = t0 + 8 * int(sg) + r0;
+                const int tr1 = t0 + 8 * int(sg) + r1;
+                qk_tmp[sg][lane] = (tr0 < T) ? qkv[ulong(tr0) * row_n + ulong(hk) * ulong(S) + ulong(8 * kb + c0)] : 0.0f;
+                qk_tmp[sg][lane + 32] = (tr1 < T) ? qkv[ulong(tr1) * row_n + ulong(hk) * ulong(S) + ulong(8 * kb + c1)] : 0.0f;
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                simdgroup_load(aq, qk_tmp[sg], 8);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+#pragma clang loop unroll(full)
+            for (int jt = 0; jt < 4; ++jt) {
+                simdgroup_load(bs, &Sm[8 * kb][8 * jt], 32);
+                simdgroup_multiply_accumulate(acc1[jt], aw, bs, acc1[jt]);
+                simdgroup_multiply_accumulate(acc2[jt], aq, bs, acc2[jt]);
+            }
+        }
+#pragma clang loop unroll(full)
+        for (int jt = 0; jt < 4; ++jt) {
+            simdgroup_store(acc1[jt], &X[8 * sg][8 * jt], 32);
+            simdgroup_store(acc2[jt], &Y[8 * sg][8 * jt], 32);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (int idx = int(tid); idx < GC * 32; idx += 128) {
+            const int t = idx >> 5, j = idx & 31;
+            Dl[t][j] = t < nb ? (Uc[ulong(t) * ulong(S) + ulong(j0 + j)] - X[t][j]) : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // intra = M * delta (into X)
+#pragma clang loop unroll(full)
+        for (int jt = 0; jt < 4; ++jt) acc1[jt] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+#pragma clang loop unroll(full)
+        for (int kb = 0; kb < 4; ++kb) {
+            simdgroup_float8x8 am, bd;
+            simdgroup_load(am, Mc + ulong(8 * int(sg)) * ulong(GC) + ulong(8 * kb), GC);
+#pragma clang loop unroll(full)
+            for (int jt = 0; jt < 4; ++jt) {
+                simdgroup_load(bd, &Dl[8 * kb][8 * jt], 32);
+                simdgroup_multiply_accumulate(acc1[jt], am, bd, acc1[jt]);
+            }
+        }
+#pragma clang loop unroll(full)
+        for (int jt = 0; jt < 4; ++jt) simdgroup_store(acc1[jt], &X[8 * sg][8 * jt], 32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float lgl = lg[nb - 1], gl = exp(lgl);
+        for (int idx = int(tid); idx < GC * 32; idx += 128) {
+            const int t = idx >> 5, j = idx & 31;
+            if (t < nb) {
+                // q is already scaled by 1/sqrt(128) in poly_gdn_norm, so no extra scale factor here.
+                out[ulong(t0 + t) * inner + ulong(h) * ulong(S) + ulong(j0 + j)] = fma(exp(lg[t]), Y[t][j], X[t][j]);
+                Dl[t][j] *= exp(lgl - lg[t]);
+            } else {
+                Dl[t][j] = 0.0f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // S = G_L * S + K^T * Dl'
+#pragma clang loop unroll(full)
+        for (int rt = 0; rt < 4; ++rt)
+#pragma clang loop unroll(full)
+            for (int jt = 0; jt < 4; ++jt) {
+                st[rt][jt].thread_elements()[0] *= gl;
+                st[rt][jt].thread_elements()[1] *= gl;
+            }
+#pragma clang loop unroll(full)
+        for (int kb = 0; kb < 4; ++kb) {
+            simdgroup_float8x8 bd[4];
+#pragma clang loop unroll(full)
+            for (int jt = 0; jt < 4; ++jt) simdgroup_load(bd[jt], &Dl[8 * kb][8 * jt], 32);
+#pragma clang loop unroll(full)
+            for (int rt = 0; rt < 4; ++rt) {
+                simdgroup_float8x8 ak;
+                if (full_chunk) {
+                    device const float* kptr = qkv + ulong(t0 + 8 * kb) * row_n + keys_off +
+                                               ulong(hk) * ulong(S) + ulong(32 * int(sg) + 8 * rt);
+                    simdgroup_load(ak, kptr, row_n, ulong2(0, 0), true);
+                } else {
+                    const int ri0 = int(lane) >> 3, cs0 = int(lane) & 7;
+                    const int ri1 = (int(lane) + 32) >> 3, cs1 = (int(lane) + 32) & 7;
+                    const int tk0 = t0 + 8 * kb + cs0;
+                    const int tk1 = t0 + 8 * kb + cs1;
+                    qk_tmp[sg][lane] = (tk0 < T)
+                        ? qkv[ulong(tk0) * row_n + keys_off + ulong(hk) * ulong(S) + ulong(32 * int(sg) + 8 * rt + ri0)]
+                        : 0.0f;
+                    qk_tmp[sg][lane + 32] = (tk1 < T)
+                        ? qkv[ulong(tk1) * row_n + keys_off + ulong(hk) * ulong(S) + ulong(32 * int(sg) + 8 * rt + ri1)]
+                        : 0.0f;
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    simdgroup_load(ak, qk_tmp[sg], 8);
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                }
+#pragma clang loop unroll(full)
+                for (int jt = 0; jt < 4; ++jt) simdgroup_multiply_accumulate(st[rt][jt], ak, bd[jt], st[rt][jt]);
+            }
+        }
+    }
+
+    // Store final state transposed back into state[(h * 128 + j0 + j_loc) * 128 + i] coalesced along i.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(full)
+    for (int rt = 0; rt < 4; ++rt)
+#pragma clang loop unroll(full)
+        for (int jt = 0; jt < 4; ++jt)
+            simdgroup_store(st[rt][jt], &Sm[32 * sg + 8 * rt][8 * jt], 32);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int idx = int(tid); idx < 32 * 32; idx += 128) {
+        const int j_loc = idx >> 5, i4 = idx & 31;
+        const float4 v(Sm[i4 * 4 + 0][j_loc], Sm[i4 * 4 + 1][j_loc], Sm[i4 * 4 + 2][j_loc], Sm[i4 * 4 + 3][j_loc]);
+        *reinterpret_cast<device float4*>(state + ulong(h * S + j0 + j_loc) * ulong(S) + ulong(i4 * 4)) = v;
+    }
+}
 kernel void poly_gdn_out(constant Args& a [[buffer(0)]],uint head [[threadgroup_position_in_grid]],uint lane [[thread_index_in_threadgroup]]) {
     ulong base=ulong(head)*a.dim;float ss=0;
     for(int i=lane;i<a.dim;i+=32) {float v=a.p[8][base+i];ss+=v*v;}

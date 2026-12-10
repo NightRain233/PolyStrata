@@ -5,6 +5,7 @@
 #include "strata/quant/types.hpp"
 #include "launch.hpp"
 #include "quantized.hpp"
+#include "moe_mpp.hpp"
 #include "mmq.hpp"
 #include <algorithm>
 #include <cstdio>
@@ -340,6 +341,7 @@ bool use_fast_mulr2(int type,int rows,uint32_t total_no) {
 // native_mmvq() of 2 to 8 rows: uses 256-K lossless MMA for large matrices and specialized low-reg fast SIMD
 // kernels (_fast_r2/r3/r4/r8) for small matrices or rows=2..3 where SIMD already saturates DRAM bandwidth.
 void mulr_run(int type,const QArgs& a,void* s,size_t w_bytes) {
+    if(mpp_verify_mmvq(type,a,s,w_bytes)) return;
     static const auto source=quant_source();
     const bool indexed = a.kind==0 && a.p[3]!=nullptr;
     const gpu::metal::Access modes[6]={gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::W,
@@ -437,8 +439,18 @@ void native_mmvq(int type,const void* w,const void* x,float* y,int ni,int no,int
         const uint64_t b=uint64_t(quant::row_bytes(type,ni))*no+native_q8_1_bytes(ni,rows)+4ULL*uint64_t(no)*rows;
         gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode,b,2ULL*uint64_t(rows)*ni*no});
     }
-    if(rows>=2 && rows<=8 && gpu::metal::optimize()) {   // the weights read once for the rows (poly_mulr, poly_mulr2)
-        mulr_run(type,a,s,w_b);
+    if(rows>=2 && rows<=16 && gpu::metal::optimize()) {   // the weights read once for the rows (poly_mulr, poly_mulr2, or Apple10 MPP)
+        if(rows<=8) { mulr_run(type,a,s,w_b); return; }
+        if(mpp_verify_mmvq(type,a,s,w_b)) return;
+        const size_t x_row_b=native_q8_1_bytes(ni);
+        for(int off=0;off<rows;off+=8) {
+            QArgs sub=a;
+            sub.p[1]=static_cast<const uint8_t*>(x)+size_t(off)*x_row_b;
+            sub.p[2]=y+size_t(off)*size_t(no);
+            sub.rows=std::min(8,rows-off);
+            if(sub.rows>=2) mulr_run(type,sub,s,w_b);
+            else qrun(std::string("poly_mul_")+quant_name(type),sub,s,{uint32_t(no),1,1},w_b);
+        }
         return;
     }
     qrun(std::string("poly_mul_")+quant_name(type),a,s,{uint32_t(no),uint32_t(rows),1},w_b);
@@ -566,11 +578,27 @@ void native_mmvq_many(int t,const NativeMmvqMany& m,int ni,void* s) {
 }
 bool native_mmvq_many_rows_fits(int t,const NativeMmvqMany& m,int ni,int rows) {
     if(rows==1) return native_mmvq_many_fits(t,m,ni);
+    if(rows>=9 && rows<=16) return native_mmvq_many_fits(t,m,ni) && mpp_verify_can_chunk16(t,ni,m.n_out[0],rows);
     return rows>=2 && rows<=8 && mulr2_type(t) && gpu::metal::optimize() && native_mmvq_many_fits(t,m,ni);
 }
 void native_mmvq_many_rows(int t,const NativeMmvqMany& m,int ni,int rows,void* s) {
     if(rows==1) { native_mmvq_many(t,m,ni,s); return; }
     if(!native_mmvq_many_rows_fits(t,m,ni,rows)) throw std::invalid_argument("native_mmvq_many_rows: not these matrices");
+    if(rows>=4 && rows<=16 && mpp_verify_mmvq_many(t,m,ni,rows,s)) return;
+    if(rows>8) {
+        const size_t x_row_b=native_q8_1_bytes(ni);
+        for(int off=0;off<rows;off+=8) {
+            NativeMmvqMany sub=m;
+            const int take=std::min(8,rows-off);
+            for(int j=0;j<m.count;++j) {
+                sub.x_q8_1[j]=static_cast<const uint8_t*>(m.x_q8_1[j])+size_t(off)*x_row_b;
+                sub.y[j]=m.y[j]+size_t(off)*size_t(m.n_out[j]);
+            }
+            if(native_mmvq_many_rows_fits(t,sub,ni,take)) native_mmvq_many_rows(t,sub,ni,take,s);
+            else for(int j=0;j<m.count;++j) native_mmvq(t,sub.w[j],sub.x_q8_1[j],sub.y[j],ni,sub.n_out[j],take,s);
+        }
+        return;
+    }
     QArgs q;q.ni=ni;q.rows=rows;q.count=m.count;q.kind=9;
     uint64_t packed[4]={};
     uint32_t total=0;
@@ -765,6 +793,7 @@ void Mmq::mul(const void* w,int type,int64_t nr,int64_t nc,size_t stride,int n,c
         }
     }
     if(mm_rows(nc)) {   // TM rows of one matrix and TN outputs a threadgroup, the rows past a matrix's bounds idle
+        if(!bounds && !from && n==1 && mpp_dense_mul_f16(w,type,nr,nc,x,ids,total,y,ld,s)) return;
         mm_mul_launch(w,nullptr,type,nr,nc,stride,n,x,bounds,ids,total,max_rows,y,ld,s,from);
         return;
     }
@@ -811,8 +840,21 @@ void mmvq_indexed(int ggml_type, const void* weights, const int32_t* row_ids, co
         gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode, b,
                                     2ULL * uint64_t(rows) * uint64_t(n_in) * uint64_t(n_out)});
     }
-    if (rows >= 2 && rows <= 8 && gpu::metal::optimize()) {
-        metal_detail::mulr_run(ggml_type, a, stream, w_b);
+    if (rows >= 2 && rows <= 16 && gpu::metal::optimize()) {
+        if (rows <= 8) {
+            metal_detail::mulr_run(ggml_type, a, stream, w_b);
+            return;
+        }
+        if (metal_detail::mpp_verify_mmvq(ggml_type, a, stream, w_b)) return;
+        for (int off = 0; off < rows; off += 8) {
+            metal_detail::QArgs sub = a;
+            sub.p[1] = static_cast<const uint8_t*>(x_q8_1) + size_t(off) * x_row_b;
+            sub.p[2] = y + size_t(off) * size_t(n_out);
+            sub.rows = std::min(8, rows - off);
+            if (sub.rows >= 2) metal_detail::mulr_run(ggml_type, sub, stream, w_b);
+            else metal_detail::qrun(std::string("poly_mul_") + metal_detail::quant_name(ggml_type), sub, stream,
+                                    {uint32_t(n_out), 1, 1}, w_b);
+        }
         return;
     }
     metal_detail::qrun(std::string("poly_mul_") + metal_detail::quant_name(ggml_type), a, stream,

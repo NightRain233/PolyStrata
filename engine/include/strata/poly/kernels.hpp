@@ -44,8 +44,19 @@ void gemv_f32_indexed(const float* w, const int32_t* row_ids, const float* x, fl
                       int rows, void* stream);
 void gemv_bf16_indexed(const uint16_t* w, const int32_t* row_ids, const float* x, float* y, int n_in, int n_out,
                        int rows, void* stream);
+bool mpp_verify_chunk16(int ggml_type, int n_in, int n_out, int rows) noexcept;
+bool metal_moe_mpp_ready_for(int gu_type, int d_type, int n_expert, int n_embd, int n_ff) noexcept;
+bool metal_moe_mpp_run(const void* const* table, int gu_type, int d_type,
+                       size_t up_off, size_t down_off, int n_expert, int n_used,
+                       int n_embd, int n_ff, int n, float clamp_limit,
+                       const float* xn, const int32_t* ids, float* dx, void* stream);
+bool metal_moe_mpp_verify_run(const void* const* table, int gu_type, int d_type,
+                              size_t up_off, size_t down_off, int n_expert, int n_used,
+                              int n_embd, int n_ff, int n, float clamp_limit,
+                              const float* xn, const int32_t* ids, float* dx, void* stream);
 #else
 inline bool mm_rows_active(int64_t) { return false; }
+inline bool mpp_verify_chunk16(int, int, int, int) noexcept { return false; }
 #endif
 /// n BF16 values as floats, for gemm_f32.
 void bf16_to_f32(const uint16_t* w, float* out, size_t n, void* stream);

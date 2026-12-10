@@ -1,6 +1,7 @@
 // metal/src/poly/qwen4.cpp - Native Metal host launchers for Qwen4 (qwen4_kernels.hpp, qwen4.metal).
 #include "qwen4_kernels.hpp"
 #include "launch.hpp"
+#include "qsa_mpp.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -546,6 +547,10 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
         run("q4_qsa_merge_kernel", a, stream, {uint32_t(n_head), uint32_t(rows), 1}, 256,
             {r2, 4, true, nullptr, m2, s2});
     } else {
+        if (metal_detail::qsa_mpp_attend_batch(q, keys, vals, kq8, vq8, sel_ids, sel_cap, sel_count,
+                                               out, dim, n_head, n_kv, rows, scale, ring, stream)) {
+            return;
+        }
         a.p[9] = out;
         const gpu::metal::Access m[10] = {
             gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
