@@ -51,8 +51,11 @@ usage() {
 
 内置模式 (--mode):
   multi            [默认] 32K 多路长上下文最佳参数（BasinKV Paged+CoW+Q8_0+QSA + 2路并发 + 共享前缀持久化 + 对话缓存）
-  linger           24K Linger 单路优化模式（Q8_0 KV + 1024 MiB 对话缓存 + 512 MiB 共享前缀持久化 + fp16 快照 + effort_position=end + 1024 思考预算，16–24 GB Mac 首选；配合 --batch 2 自动切换为 2 路 BasinKV 并发）
-  linger-batch2    32K Linger 双路防阻塞模式（BasinKV QSA + 2 路并发 + batch-mtp auto + consensus-bias 0.8 + fp16 快照，避免 50s 后台 model_invoke 阻塞前台聊天）
+  linger           Linger 按内存自动分档模式（推荐一键启动；可用 --batch/--context/--lossless/--force-fast 显式覆盖）:
+                     - <=18 GB Mac (16/18 GB): 24K 单路 Q8_0 KV + fp16 快照 + 1024 MiB 对话缓存 + 512 MiB 共享前缀 + 16 GB 提速项（最低 swap 风险）
+                     - 19–47 GB Mac (24/32/36 GB): 自动切 32K 2路 BasinKV QSA（pool 512/768 MiB + batch-mtp auto + consensus-bias 0.8 + fp16 快照，后台调用不阻塞前台）
+                     - >=48 GB Mac (48/64/128 GB): 自动切 32K 2路 100% 无损（Q8_0 KV + 无近似项 + FP32 快照 + 1024 MiB 共享前缀）
+  linger-batch2    强制 32K 双路防阻塞模式（<=18 GB 用 320 MiB BasinKV QSA + fp16；24–36 GB 用 512/768 MiB BasinKV；>=48 GB 用无损 Q8_0 KV）
   single           16K 单路极速模式（同样开启 1024 MiB 对话缓存 + 512 MiB 共享前缀持久化，避免后台调用冲掉主会话）
   single-lossless  16K 100% 无损单路模式（关闭 requant/剪枝/偏置，严格零近似损失；仍保留无损 KV 缓存与防失控思考预算）
 
@@ -63,29 +66,29 @@ usage() {
   --host <ADDR>              监听地址（默认 127.0.0.1；对外监听 0.0.0.0 时强烈建议同时传 --api-key）
   --api-key <KEY>            可选 API Key（Bearer token）
   --context <N>              覆盖上下文窗口（如 24576 / 32768 / 65536）
-  --batch <N>                覆盖并发槽数（multi/linger-batch2 默认 2，可设 4；--mode linger --batch 2 自动启用双路 BasinKV）
+  --batch <N>                覆盖并发槽数（--mode linger 下：16 GB 传 --batch 2 强制 2路 BasinKV；>=24 GB 传 --batch 1 回退单路）
   --model-name <ID>          OpenAI /v1/models 暴露的模型名（默认 qwen4-35b-a3b）
   --cache-dir <DIR>          运行配置、日志与共享前缀缓存目录（默认 <PKG_DIR>/.cache）
   --prefix-dir <DIR>         覆盖共享前缀持久化目录（默认 <CACHE_DIR>/shared-prefix）
   --conv-cache-mib <N>       覆盖 --conversation-cache-mib（默认 1024；0 关闭）
-  --shared-prefix-mib <N>    覆盖 --shared-prefix-mib（默认 512；0 关闭）
+  --shared-prefix-mib <N>    覆盖 --shared-prefix-mib（>=48 GB linger 默认 1024，其余默认 512；0 关闭）
   --prefill-bias-max <N>     覆盖 --prefill-cache-bias-max（32..4096，默认 2048，避免 256 token 断崖）
-  --snap-dtype <FMT>         覆盖 --snap-dtype（f32 | fp16 | bf16；<=24 GB 开启缓存或双路模式默认 fp16）
+  --snap-dtype <FMT>         覆盖 --snap-dtype（f32 | fp16 | bf16；<=24 GB 开启缓存或 <48 GB 双路默认 fp16；>=48 GB linger 默认无损 f32）
   --save-profile <PATH>      指定并持续记录热点专家统计文件（透传给 strata-poly --expert-profile，如 expert-profile-linger.txt）
   --effort-position <POS>    覆盖 server JSON effort_position：end（默认，保持 KV 前缀对齐）或 start
   --reasoning-budget <N>     覆盖未指定预算时的默认思考上限 reasoning_budget_tokens（默认 1024；0 不限）
   --no-draft-vocab           关闭零拷贝 106K 中英草稿词表（默认开启，仅占 0.41 MB）
   --no-qsa                   关闭 --basinkv-qsa（默认在 BasinKV 模式下开启）
   --no-profile               不加载 expert-profile.txt（若同时传 --save-profile 则以 --save-profile 为准）
-  --lossless                 即使在 16–36 GB Mac 上也关闭 16 GB 提速近似项（dense-requant/skip-weight/cache-bias）
-  --force-fast               即使在 >=48 GB Mac 上也强开 16 GB 提速近似项
-  --dry-run                  仅打印将要生成的配置 JSON 与启动命令，不写入缓存目录也不启动服务
+  --lossless                 即使在 16–36 GB Mac 上也关闭提速近似项（dense-requant/skip-weight/cache-bias/consensus-bias）
+  --force-fast               即使在 >=48 GB Mac 上也强开提速近似项
+  --dry-run                  仅打印自动识别的分档、配置 JSON 与启动命令，不写入缓存目录也不启动服务
   -h, --help                 显示帮助
 
 说明:
   * 脚本默认开启 Apple Silicon 加速内核环境变量：STRATA_METAL_IQ3S_K1=1、STRATA_NEON_DOT_ROWS=1（可通过外部环境变量覆盖为 0）。
-  * 脚本自动检测当前 Mac 统一内存：>=48 GB 机型默认自动取消 16 GB 近似提速项，直接跑 100% 无损满速。
-  * 所有模式默认开启 effort_position="end" 与 reasoning_budget_tokens=1024（客户端显式传 reasoning_effort="none" 或自定义预算时始终以客户端为准）。
+  * 引擎内置 Metal 自动优化保持默认生效：双缓冲异步 staging（STRATA_POLY_STAGE_RING，Metal 默认开启）与 M4+ 自动 SME2 短提示加速（STRATA_METAL_SME_PREFILL=auto，M1–M3 自动关闭）。
+  * 所有模式默认开启 effort_position="end"、reasoning_budget_tokens=1024 与 3-bit 退化工具调用循环保护（STRATA_DEGENERATE_LOOP_GUARD=1）；客户端显式传参始终优先。
   * 启动后 OpenAI/Anthropic API 地址：http://127.0.0.1:<PORT>/v1 ，Monitor 实时监控面板：http://127.0.0.1:<PORT>
 EOF
 }
@@ -227,6 +230,8 @@ fi
 # Proportional unified-memory host floor matching metal_poly_setup.default_min_free_mib()
 if [ "$RAM_GB" -le 16 ]; then
   MIN_FREE_MIB="1024"
+elif [ "$RAM_GB" -le 18 ]; then
+  MIN_FREE_MIB="1152"
 elif [ "$RAM_GB" -le 24 ]; then
   MIN_FREE_MIB="1536"
 else
@@ -258,10 +263,52 @@ if [ "$USE_DRAFT_VOCAB" = "1" ] && [ -f "$TERMINAL_DIR/data/draft_vocab.bin" ]; 
 fi
 
 PARALLEL="0"
-SHARED_PREFIX_MIB="${SHARED_PREFIX_MIB_OVERRIDE:-512}"
 EFFECTIVE_MODE="$MODE"
-if [ "$MODE" = "linger" ] && [ -n "$BATCH_OVERRIDE" ] && [ "$BATCH_OVERRIDE" -ge 2 ]; then
-  EFFECTIVE_MODE="linger-batch2"
+LINGER_TIER=""
+
+if [ "$MODE" = "linger" ]; then
+  if [ "$RAM_GB" -ge 48 ]; then
+    if [ -n "$BATCH_OVERRIDE" ] && [ "$BATCH_OVERRIDE" -eq 1 ]; then
+      EFFECTIVE_MODE="linger"
+      LINGER_TIER=">=48GB (32K 1-slot lossless, --batch 1 override)"
+    else
+      EFFECTIVE_MODE="linger-lossless-batch2"
+      LINGER_TIER=">=48GB (32K 2-slot lossless)"
+    fi
+  elif [ "$RAM_GB" -gt 18 ]; then
+    if [ -n "$BATCH_OVERRIDE" ] && [ "$BATCH_OVERRIDE" -eq 1 ]; then
+      EFFECTIVE_MODE="linger"
+      LINGER_TIER="24-36GB (24K 1-slot fast, --batch 1 override)"
+    else
+      EFFECTIVE_MODE="linger-batch2"
+      LINGER_TIER="24-36GB (32K 2-slot BasinKV)"
+    fi
+  else
+    if [ -n "$BATCH_OVERRIDE" ] && [ "$BATCH_OVERRIDE" -ge 2 ]; then
+      EFFECTIVE_MODE="linger-batch2"
+      LINGER_TIER="<=18GB (32K 2-slot BasinKV, --batch ${BATCH_OVERRIDE} override)"
+    else
+      EFFECTIVE_MODE="linger"
+      LINGER_TIER="<=18GB (24K 1-slot fast)"
+    fi
+  fi
+elif [ "$MODE" = "linger-batch2" ]; then
+  if [ "$RAM_GB" -ge 48 ]; then
+    EFFECTIVE_MODE="linger-lossless-batch2"
+    LINGER_TIER=">=48GB (32K 2-slot lossless)"
+  elif [ "$RAM_GB" -gt 18 ]; then
+    LINGER_TIER="24-36GB (32K 2-slot BasinKV)"
+  else
+    LINGER_TIER="<=18GB (32K 2-slot BasinKV)"
+  fi
+fi
+
+if [ -n "$SHARED_PREFIX_MIB_OVERRIDE" ]; then
+  SHARED_PREFIX_MIB="$SHARED_PREFIX_MIB_OVERRIDE"
+elif [ "$RAM_GB" -ge 48 ] && { [ "$MODE" = "linger" ] || [ "$MODE" = "linger-batch2" ]; }; then
+  SHARED_PREFIX_MIB="1024"
+else
+  SHARED_PREFIX_MIB="512"
 fi
 
 if [ "$EFFECTIVE_MODE" = "multi" ] || [ "$EFFECTIVE_MODE" = "linger-batch2" ]; then
@@ -270,7 +317,7 @@ if [ "$EFFECTIVE_MODE" = "multi" ] || [ "$EFFECTIVE_MODE" = "linger-batch2" ]; t
   ARGS+=("--max-context" "$CTX")
   if [ "$RAM_GB" -lt 48 ] || [ "$CTX" -ge 32768 ]; then
     POOL_MIB="320"
-    if [ "$RAM_GB" -gt 16 ] && [ "$RAM_GB" -le 24 ]; then
+    if [ "$RAM_GB" -gt 18 ] && [ "$RAM_GB" -le 24 ]; then
       POOL_MIB="512"
     elif [ "$RAM_GB" -gt 24 ] && [ "$RAM_GB" -le 48 ]; then
       POOL_MIB="768"
@@ -304,13 +351,36 @@ if [ "$EFFECTIVE_MODE" = "multi" ] || [ "$EFFECTIVE_MODE" = "linger-batch2" ]; t
       "--consensus-bias" "0.8"
     )
   fi
+elif [ "$EFFECTIVE_MODE" = "linger-lossless-batch2" ]; then
+  CTX="${CTX_OVERRIDE:-32768}"
+  PARALLEL="${BATCH_OVERRIDE:-2}"
+  ARGS+=("--max-context" "$CTX" "--kv" "q8_0" "--batch-mtp" "auto")
+  if [ "$USE_PARTIAL_OPT" = "1" ]; then
+    ARGS+=(
+      "--dense-requant" "q4_k"
+      "--skip-weight" "0.06"
+      "--tail-renorm"
+      "--cache-bias" "1.0"
+      "--cache-bias-from-rank" "2"
+      "--prefill-cache-bias" "1.0"
+      "--prefill-cache-bias-max" "$PREFILL_BIAS_MAX"
+      "--prefill-prefetch"
+      "--consensus-bias" "0.8"
+    )
+  fi
 elif [ "$EFFECTIVE_MODE" = "linger" ]; then
-  CTX="${CTX_OVERRIDE:-24576}"
+  if [ "$RAM_GB" -ge 48 ]; then
+    CTX="${CTX_OVERRIDE:-32768}"
+  else
+    CTX="${CTX_OVERRIDE:-24576}"
+  fi
   ARGS+=("--max-context" "$CTX")
   if [ "$RAM_GB" -lt 48 ] && [ "$CTX" -ge 32768 ]; then
     POOL_MIB="320"
-    if [ "$RAM_GB" -gt 16 ]; then
+    if [ "$RAM_GB" -gt 18 ] && [ "$RAM_GB" -le 24 ]; then
       POOL_MIB="512"
+    elif [ "$RAM_GB" -gt 24 ]; then
+      POOL_MIB="768"
     fi
     ARGS+=(
       "--basinkv"
@@ -343,8 +413,10 @@ else
   ARGS+=("--max-context" "$CTX")
   if [ "$RAM_GB" -lt 48 ] && [ "$CTX" -ge 32768 ]; then
     POOL_MIB="320"
-    if [ "$RAM_GB" -gt 16 ]; then
+    if [ "$RAM_GB" -gt 18 ] && [ "$RAM_GB" -le 24 ]; then
       POOL_MIB="512"
+    elif [ "$RAM_GB" -gt 24 ]; then
+      POOL_MIB="768"
     fi
     ARGS+=(
       "--basinkv"
@@ -374,7 +446,7 @@ else
 fi
 
 # Enable --snap-dtype fp16 on <=24 GB Macs whenever shared-prefix or conversation caching is active,
-# and in multi/linger-batch2 modes (halves snapshot RAM & disk footprint; overridable via --snap-dtype)
+# and in multi or <48 GB linger-batch2 modes (>=48 GB lossless linger keeps FP32 snapshots; overridable via --snap-dtype)
 SNAP_DTYPE="$SNAP_DTYPE_OVERRIDE"
 if [ -z "$SNAP_DTYPE" ]; then
   if [ "$EFFECTIVE_MODE" = "multi" ] || [ "$EFFECTIVE_MODE" = "linger-batch2" ]; then
@@ -441,7 +513,7 @@ export STRATA_NEON_DOT_ROWS="${STRATA_NEON_DOT_ROWS:-1}"
 
 if [ "$DRY_RUN" = "1" ]; then
   echo "=== DRY RUN ==="
-  echo "Detected RAM: ${RAM_GB} GiB | Mode: ${EFFECTIVE_MODE} | Partial-Cache Opts: ${USE_PARTIAL_OPT}"
+  echo "Detected RAM: ${RAM_GB} GiB | Mode: ${EFFECTIVE_MODE}${LINGER_TIER:+ | Tier: ${LINGER_TIER}} | Partial-Cache Opts: ${USE_PARTIAL_OPT}"
   echo "ENV: STRATA_METAL_IQ3S_K1=$STRATA_METAL_IQ3S_K1 STRATA_NEON_DOT_ROWS=$STRATA_NEON_DOT_ROWS"
   echo "Config JSON ($CFG_FILE):"
   render_config_json
@@ -483,7 +555,7 @@ fi
 
 echo "============================================================"
 echo " PolyStrata Apple Silicon Qwen4 (Linger-Opt) 正在启动"
-echo " 模式: $EFFECTIVE_MODE | 内存识别: ${RAM_GB} GiB | 16GB提速项: ${USE_PARTIAL_OPT}"
+echo " 模式: $EFFECTIVE_MODE${LINGER_TIER:+ [$LINGER_TIER]} | 内存识别: ${RAM_GB} GiB | 提速近似项: ${USE_PARTIAL_OPT}"
 echo " 缓存: conv=${CONV_CACHE_MIB} MiB | prefix=${SHARED_PREFIX_MIB} MiB | snap=${SNAP_DTYPE:-f32} | effort=${EFFORT_POSITION} | budget=${REASONING_BUDGET}"
 echo " 模型: $MODEL_FILE"
 echo " API : http://${HOST}:${PORT}/v1"

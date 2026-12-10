@@ -186,6 +186,69 @@ def default_min_free_mib(ram_gb: float) -> int | None:
     return max(512, min(2560, total_mib // 16))
 
 
+def recommend_linger_tier(ram_gb: float) -> dict:
+    """Auto-tiered Qwen4 Linger preset by Apple Silicon unified memory (mirrors terminal/tools/run-qwen4.sh).
+
+    - <= 18 GiB (16 / 18 GB Macs): 24K 1-slot Q8_0 KV + fp16 snapshots + fast partial-cache flags (lowest swap risk)
+    - 19..47 GiB (24 / 32 / 36 GB Macs): 32K 2-slot BasinKV QSA + fp16 snapshots + consensus-bias (no BG blocking)
+    - >= 48 GiB (48 / 64 / 128 GB Macs): 32K 2-slot 100% lossless Q8_0 KV + FP32 snapshots + 1024 MiB shared prefix
+    """
+    ram = float(ram_gb or 0.0)
+    if ram >= 48.0:
+        return {
+            "tier": ">=48GB",
+            "mode": "linger-lossless-batch2",
+            "context": 32768,
+            "parallel": 2,
+            "max_active_decode": 2,
+            "decode_quantum": 8,
+            "kv": "q8_0",
+            "basinkv_pool_mib": None,
+            "lossless": True,
+            "snap_dtype": None,
+            "shared_prefix_mib": 1024,
+            "conversation_cache_mib": 1024,
+            "min_free_mib": 2560,
+            "effort_position": "end",
+            "reasoning_budget_tokens": 1024,
+        }
+    if ram > 18.0:
+        return {
+            "tier": "24-36GB",
+            "mode": "linger-batch2",
+            "context": 32768,
+            "parallel": 2,
+            "max_active_decode": 2,
+            "decode_quantum": 8,
+            "kv": "basinkv",
+            "basinkv_pool_mib": 512 if ram <= 24.0 else 768,
+            "lossless": False,
+            "snap_dtype": "fp16",
+            "shared_prefix_mib": 512,
+            "conversation_cache_mib": 1024,
+            "min_free_mib": 1536 if ram <= 24.0 else 2560,
+            "effort_position": "end",
+            "reasoning_budget_tokens": 1024,
+        }
+    return {
+        "tier": "<=18GB",
+        "mode": "linger",
+        "context": 24576,
+        "parallel": 1,
+        "max_active_decode": 1,
+        "decode_quantum": None,
+        "kv": "q8_0",
+        "basinkv_pool_mib": None,
+        "lossless": False,
+        "snap_dtype": "fp16",
+        "shared_prefix_mib": 512,
+        "conversation_cache_mib": 1024,
+        "min_free_mib": 1024 if ram <= 16.0 else 1152,
+        "effort_position": "end",
+        "reasoning_budget_tokens": 1024,
+    }
+
+
 def recommend_poly_args(info, *, family, model="", model_spec=None, context=8192, parallel=1,
                         draft=True, profile="lossless", headers=(), estimate=None,
                         metal_memory="balanced") -> dict:
@@ -288,7 +351,7 @@ def recommend_poly_args(info, *, family, model="", model_spec=None, context=8192
         or (regime == "all_cached" and kv_tight and context >= 65536)
     )
     if use_basinkv and ram_gb > 0.0:
-        if ram_gb <= 16.0:
+        if ram_gb <= 18.0:
             pool_mib = 320 if parallel <= 2 else 480
         elif ram_gb <= 24.0:
             pool_mib = 512 if parallel <= 2 else 768

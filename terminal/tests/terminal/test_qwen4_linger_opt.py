@@ -476,7 +476,7 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             model_file.write_bytes(b"GGUF")
             cache_dir = Path(td) / "cache"
 
-            def dry_run(ram_gb: int, *extra: str) -> dict:
+            def dry_run_full(ram_gb: int, *extra: str) -> tuple[str, dict]:
                 env = {**os.environ, "POLYSTRATA_TEST_RAM_GB": str(ram_gb)}
                 proc = subprocess.run(
                     ["bash", str(RUN_QWEN4_SH), "--model", str(model_file), "--cache-dir", str(cache_dir),
@@ -488,7 +488,10 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                 json_text = proc.stdout[proc.stdout.index("\n", idx) + 1:].strip()
                 # --dry-run must never create cache directories on disk
                 self.assertFalse(cache_dir.exists())
-                return json.loads(json_text)
+                return proc.stdout, json.loads(json_text)
+
+            def dry_run(ram_gb: int, *extra: str) -> dict:
+                return dry_run_full(ram_gb, *extra)[1]
 
             for mode in ("linger", "linger-batch2", "multi", "single"):
                 cfg = dry_run(16, "--mode", mode)
@@ -507,14 +510,78 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                 self.assertEqual(args.count("--snap-dtype"), 1)
                 self.assertIn("--prefill-prefetch", args)
 
-            # linger mode defaults to 24K Q8_0 KV; multi mode defaults to 32K BasinKV + parallel=2
-            cfg_linger = dry_run(16, "--mode", "linger")
-            self.assertEqual(P.flag_value(cfg_linger["args"], "--max-context"), "24576")
-            self.assertEqual(P.flag_value(cfg_linger["args"], "--kv"), "q8_0")
-            self.assertEqual(P.flag_value(cfg_linger["args"], "--snap-dtype"), "fp16")
-            self.assertNotIn("--basinkv", cfg_linger["args"])
+            # Auto-tiered --mode linger matrix across 16 / 18 / 24 / 32 / 36 / 48 / 64 GB Macs,
+            # verified 1-to-1 against metal_poly_setup.recommend_linger_tier()
+            for ram_gb in (16, 18, 24, 32, 36, 48, 64):
+                with self.subTest(linger_auto_ram_gb=ram_gb):
+                    tier = P.recommend_linger_tier(ram_gb)
+                    stdout, cfg = dry_run_full(ram_gb, "--mode", "linger")
+                    args = cfg["args"]
+                    self.assertIn(f"Tier: {tier['tier']}", stdout)
+                    self.assertEqual(cfg["arch"], "qwen4exp")
+                    self.assertEqual(cfg["effort_position"], tier["effort_position"])
+                    self.assertEqual(cfg["reasoning_budget_tokens"], tier["reasoning_budget_tokens"])
+                    self.assertEqual(cfg["shared_prefix_mib"], tier["shared_prefix_mib"])
+                    self.assertEqual(P.flag_value(args, "--shared-prefix-mib"), str(tier["shared_prefix_mib"]))
+                    self.assertEqual(P.flag_value(args, "--conversation-cache-mib"), str(tier["conversation_cache_mib"]))
+                    self.assertEqual(P.flag_value(args, "--conversation-cache-min-free-mib"), str(tier["min_free_mib"]))
+                    self.assertEqual(P.flag_value(args, "--max-context"), str(tier["context"]))
+                    if tier["parallel"] >= 2:
+                        self.assertEqual(cfg["parallel"], tier["parallel"])
+                        self.assertEqual(cfg["max_active_decode"], tier["max_active_decode"])
+                        self.assertEqual(cfg["decode_quantum"], tier["decode_quantum"])
+                        self.assertEqual(P.flag_value(args, "--batch-mtp"), "auto")
+                    else:
+                        self.assertNotIn("parallel", cfg)
+                    if tier["kv"] == "basinkv":
+                        self.assertIn("--basinkv", args)
+                        self.assertIn("--basinkv-qsa", args)
+                        self.assertEqual(P.flag_value(args, "--basinkv-index"), "sphere")
+                        self.assertEqual(P.flag_value(args, "--basinkv-kv-quant"), "wht_int4")
+                        self.assertEqual(P.flag_value(args, "--basinkv-hot-quant"), "q8_0")
+                        self.assertEqual(P.flag_value(args, "--basinkv-pool-mib"), str(tier["basinkv_pool_mib"]))
+                        self.assertEqual(P.flag_value(args, "--consensus-bias"), "0.8")
+                        self.assertNotIn("--kv", args)
+                    else:
+                        self.assertEqual(P.flag_value(args, "--kv"), "q8_0")
+                        self.assertNotIn("--basinkv", args)
+                    if tier["snap_dtype"] is not None:
+                        self.assertEqual(P.flag_value(args, "--snap-dtype"), tier["snap_dtype"])
+                        self.assertEqual(args.count("--snap-dtype"), 1)
+                    else:
+                        self.assertNotIn("--snap-dtype", args)
+                    if tier["lossless"]:
+                        for approx in ("--dense-requant", "--skip-weight", "--cache-bias",
+                                       "--prefill-cache-bias", "--prefill-cache-bias-max", "--consensus-bias"):
+                            self.assertNotIn(approx, args)
+                    else:
+                        self.assertEqual(P.flag_value(args, "--prefill-cache-bias-max"), "2048")
+                        self.assertIn("--prefill-prefetch", args)
 
-            # Both --mode linger-batch2 and --mode linger --batch 2 produce 2-slot 32K BasinKV QSA + consensus-bias + fp16
+            # Explicit --batch 1 overrides 24/32/48 GB linger back to 1-slot; --lossless / --force-fast work on any tier
+            cfg_24_b1 = dry_run(24, "--mode", "linger", "--batch", "1")
+            self.assertNotIn("parallel", cfg_24_b1)
+            self.assertEqual(P.flag_value(cfg_24_b1["args"], "--max-context"), "24576")
+            self.assertEqual(P.flag_value(cfg_24_b1["args"], "--kv"), "q8_0")
+            self.assertNotIn("--basinkv", cfg_24_b1["args"])
+
+            cfg_48_b1 = dry_run(48, "--mode", "linger", "--batch", "1")
+            self.assertNotIn("parallel", cfg_48_b1)
+            self.assertEqual(P.flag_value(cfg_48_b1["args"], "--max-context"), "32768")
+            self.assertEqual(P.flag_value(cfg_48_b1["args"], "--kv"), "q8_0")
+            self.assertEqual(cfg_48_b1["shared_prefix_mib"], 1024)
+            self.assertNotIn("--snap-dtype", cfg_48_b1["args"])
+
+            cfg_24_ll = dry_run(24, "--mode", "linger", "--lossless")
+            for approx in ("--dense-requant", "--skip-weight", "--cache-bias", "--consensus-bias"):
+                self.assertNotIn(approx, cfg_24_ll["args"])
+            self.assertEqual(cfg_24_ll["parallel"], 2)
+
+            cfg_64_fast = dry_run(64, "--mode", "linger", "--force-fast")
+            self.assertEqual(P.flag_value(cfg_64_fast["args"], "--dense-requant"), "q4_k")
+            self.assertEqual(P.flag_value(cfg_64_fast["args"], "--consensus-bias"), "0.8")
+
+            # Both --mode linger-batch2 and --mode linger --batch 2 on 16 GB produce 2-slot 32K BasinKV QSA + fp16
             for extra_args in (("--mode", "linger-batch2"), ("--mode", "linger", "--batch", "2")):
                 cfg_lb2 = dry_run(16, *extra_args)
                 a_lb2 = cfg_lb2["args"]
@@ -544,14 +611,17 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             self.assertEqual(cfg_multi["parallel"], 2)
             self.assertIn("--basinkv", cfg_multi["args"])
 
-            # single-lossless & 64 GB Mac disable 16 GB approximation flags while keeping lossless KV caches
-            for ram_gb, extra in ((16, ("--mode", "single-lossless")), (64, ("--mode", "linger"))):
+            # single-lossless (16 GB) and >=48 GB linger disable approximation flags while keeping lossless KV caches
+            for ram_gb, extra, exp_sp in (
+                (16, ("--mode", "single-lossless"), "512"),
+                (64, ("--mode", "linger"), "1024"),
+            ):
                 cfg_ll = dry_run(ram_gb, *extra)
                 for approx in ("--dense-requant", "--skip-weight", "--cache-bias",
-                               "--prefill-cache-bias", "--prefill-cache-bias-max"):
+                               "--prefill-cache-bias", "--prefill-cache-bias-max", "--consensus-bias"):
                     self.assertNotIn(approx, cfg_ll["args"])
                 self.assertEqual(P.flag_value(cfg_ll["args"], "--conversation-cache-mib"), "1024")
-                self.assertEqual(P.flag_value(cfg_ll["args"], "--shared-prefix-mib"), "512")
+                self.assertEqual(P.flag_value(cfg_ll["args"], "--shared-prefix-mib"), exp_sp)
                 self.assertEqual(cfg_ll["effort_position"], "end")
                 if ram_gb <= 24:
                     self.assertEqual(P.flag_value(cfg_ll["args"], "--snap-dtype"), "fp16")
