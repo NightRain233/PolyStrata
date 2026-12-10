@@ -5035,24 +5035,29 @@ int main() {
                 constexpr uint64_t kGiB = uint64_t(1) << 30;
                 constexpr uint64_t kMiB = uint64_t(1) << 20;
                 const uint64_t total16 = 16 * kGiB;
-                const uint64_t limit55 = (total16 / 100) * 55 + ((total16 % 100) * 55) / 100;
+                const uint64_t limit65 = (total16 / 100) * 65 + ((total16 % 100) * 65) / 100;
                 const size_t cap16 = size_t((total16 / 100) * 48 + ((total16 % 100) * 48) / 100);
 
-                // 9a. metal_small_ram_avail_from_vm(): wired + compressor > 55% OR swap >= 2 GiB -> strict file_backed
+                // 9a. metal_small_ram_avail_from_vm(): wired + compressor > 65% OR swap >= 5 GiB -> strict file_backed;
+                //     normal macOS 16 GiB dev desktop (54% wired+comp, 3.5 GiB static swap) keeps reclaimable bounded by non_pinned.
                 const auto ok_clean =
                     MemoryEngine::eval_small_ram_vm(1200 * kMiB, total16, 2500 * kMiB, 4062 * kMiB, 1000 * kMiB, 512 * kMiB);
                 require(ok_clean && *ok_clean == 4062 * kMiB, "clean 16 GiB Mac with low compressor/swap must keep reclaimable");
+                const auto ok_dev_desktop =
+                    MemoryEngine::eval_small_ram_vm(2200 * kMiB, total16, 2500 * kMiB, 4062 * kMiB, 6360 * kMiB, 3500 * kMiB);
+                require(ok_dev_desktop && *ok_dev_desktop == 4062 * kMiB,
+                        "normal 16 GiB dev Mac (54% wired+comp, 3.5 GiB static swap) must keep non_pinned-bounded reclaimable");
                 const auto at_edge =
-                    MemoryEngine::eval_small_ram_vm(1200 * kMiB, total16, limit55 - 2 * kGiB, 4062 * kMiB, 2 * kGiB, 2 * kGiB - 1);
-                require(at_edge && *at_edge == 4062 * kMiB, "exact 55% wired+comp and <2 GiB swap must still allow reclaimable");
+                    MemoryEngine::eval_small_ram_vm(1200 * kMiB, total16, limit65 - 2 * kGiB, 4062 * kMiB, 2 * kGiB, 5 * kGiB - 1);
+                require(at_edge && *at_edge == 4062 * kMiB, "exact 65% wired+comp and <5 GiB swap must still allow reclaimable");
                 const auto comp_high =
-                    MemoryEngine::eval_small_ram_vm(1200 * kMiB, total16, 2500 * kMiB, 4062 * kMiB, 6600 * kMiB, 0);
+                    MemoryEngine::eval_small_ram_vm(1200 * kMiB, total16, 2500 * kMiB, 4062 * kMiB, 8500 * kMiB, 0);
                 require(comp_high && *comp_high == 1200 * kMiB,
-                        "wired + compressor > 55% did not fall back strictly to conservative file_backed");
-                const auto swap_2g =
-                    MemoryEngine::eval_small_ram_vm(1200 * kMiB, total16, 2000 * kMiB, 4062 * kMiB, 500 * kMiB, 2 * kGiB);
-                require(swap_2g && *swap_2g == 1200 * kMiB,
-                        "swap >= 2 GiB did not fall back strictly to conservative file_backed");
+                        "wired + compressor > 65% did not fall back strictly to conservative file_backed");
+                const auto swap_5g =
+                    MemoryEngine::eval_small_ram_vm(1200 * kMiB, total16, 2000 * kMiB, 4062 * kMiB, 500 * kMiB, 5 * kGiB);
+                require(swap_5g && *swap_5g == 1200 * kMiB,
+                        "swap >= 5 GiB did not fall back strictly to conservative file_backed");
 
                 // 9b. metal_small_ram_cap_for(): zero change < 4 GiB swap; smooth 1..2 GiB trim >= 4 GiB swap
                 require(MemoryEngine::eval_small_ram_cap_for(total16, 0) == cap16, "0 swap cap must equal 48%");
@@ -5093,10 +5098,10 @@ int main() {
                 sw.mock_vm_stats = {2 * kGiB, 1 * kGiB, 8 * kGiB, 5 * kGiB, true};
                 require(!sw.mind() && !sw.mind() && !sw.mind() && sw.resizes == 0,
                         "metal_mind_memory() grew cache while swap >= 5 GiB");
-                // Under wired + compressor > 50% (even with 0 swap): growth MUST be blocked!
-                sw.mock_vm_stats = {3 * kGiB, 5 * kGiB + 1, 8 * kGiB, 0, true};
+                // Under wired + compressor > 65% (even with 0 swap): growth MUST be blocked!
+                sw.mock_vm_stats = {3 * kGiB, 8 * kGiB, 8 * kGiB, 0, true};
                 require(!sw.mind() && !sw.mind() && !sw.mind() && sw.resizes == 0,
-                        "metal_mind_memory() grew cache while wired + compressor > 50% RAM");
+                        "metal_mind_memory() grew cache while wired + compressor > 65% RAM");
                 // Clean Mac (swap < 2 GiB, wired + compressor <= 50%): severe underfill recovers on 1st sample!
                 sw.mock_vm_stats = {2500 * kMiB, 1000 * kMiB, 8 * kGiB, 512 * kMiB, true};
                 require(sw.mind() && sw.resizes == 1 && sw.resized_to == cap16 - dense_b,

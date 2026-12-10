@@ -1845,13 +1845,16 @@ std::optional<uint64_t> Engine::metal_small_ram_avail_from_vm(
     uint64_t compressor_bytes,
     uint64_t swap_used_bytes) {
     if (!file_backed_avail || total_ram == 0) return file_backed_avail;
-    // Hard OOM / swap-thrash / external-GPU-pressure guard: if wired + compressed pages exceed 55% of RAM OR
-    // macOS swap usage is >= 2 GiB, fall back strictly to conservative free + file-backed availability so balanced
-    // Metal never mistakes compressed/swapped desktop working set (inactive_count) for free RAM.
-    const uint64_t pressure_limit = (total_ram / 100) * 55 + ((total_ram % 100) * 55) / 100;
+    // Hard OOM / swap-thrash / external-GPU-pressure guard: wired alone > 55% (unpageable kernel/GPU pressure),
+    // wired + compressor > 65% (macOS routinely holds 35-55% in idle compressed pages on 16 GiB dev Macs),
+    // or swap >= 5 GiB falls back strictly to conservative file-backed availability; below that, `non_pinned`
+    // already deducts every wired and compressed byte.
+    const uint64_t wired_limit = (total_ram / 100) * 55 + ((total_ram % 100) * 55) / 100;
+    const uint64_t pressure_limit = (total_ram / 100) * 65 + ((total_ram % 100) * 65) / 100;
     const uint64_t pinned_or_compressed =
         wired_bytes > UINT64_MAX - compressor_bytes ? UINT64_MAX : wired_bytes + compressor_bytes;
-    if (pinned_or_compressed > pressure_limit || swap_used_bytes >= kMetalSwapPressureBytes)
+    if (wired_bytes > wired_limit || pinned_or_compressed > pressure_limit ||
+        swap_used_bytes >= kMetalSwapGrowthCeilingBytes)
         return file_backed_avail;
     const uint64_t non_pinned = total_ram > pinned_or_compressed ? total_ram - pinned_or_compressed : 0;
     const uint64_t reclaim = std::min(reclaimable_bytes, non_pinned);
@@ -2194,14 +2197,16 @@ bool Engine::metal_mind_memory() {
         return metal_cache_bytes_ != held;
     }
     // Block cache growth when swap is actively growing, exceeds the 5 GiB ceiling, or wired + compressed
-    // pages exceed 50% of RAM. Flat/falling static swap in [2, 5) GiB (idle OS/IDE pages) is allowed to
-    // recover after 2 consecutive calm samples using conservative file-backed host availability.
+    // pages exceed 65% of RAM. Flat/falling static swap in [2, 5) GiB (idle OS/IDE pages) is allowed to
+    // recover after 2 consecutive calm samples once swap stabilizes.
     const uint64_t pinned_or_compressed =
         vm.wired_bytes > UINT64_MAX - vm.compressor_bytes ? UINT64_MAX : vm.wired_bytes + vm.compressor_bytes;
+    const uint64_t growth_pressure_limit =
+        (total_ram / 100) * 65 + ((total_ram % 100) * 65) / 100;
     const bool swap_or_comp_pressure =
         swap_growing ||
         vm.swap_used_bytes >= kMetalSwapGrowthCeilingBytes ||
-        (total_ram > 0 && vm.valid && pinned_or_compressed > total_ram / 2);
+        (total_ram > 0 && vm.valid && pinned_or_compressed > growth_pressure_limit);
     if (swap_or_comp_pressure) {
         metal_growth_samples_ = 0;
         return false;
