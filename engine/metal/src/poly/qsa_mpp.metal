@@ -156,8 +156,8 @@ kernel void q4_qsa_attend_batch_mpp(constant QsaMppArgs& a [[buffer(0)]],
             if (h < G) {
                 const int q0 = h * QCH + int(lane);
                 const int q1 = q0 + 32;
-                const bool v0 = int(lane) < nc;
-                const bool v1 = int(lane) + 32 < nc;
+                const bool v0 = (int(lane) < nc) && (cid[lane] >= 0);
+                const bool v1 = (int(lane) + 32 < nc) && (cid[lane + 32] >= 0);
                 const float s0 = v0 ? (((sp0[q0] + sp1[q0]) + (sp2[q0] + sp3[q0])) * a.scale) : -INFINITY;
                 const float s1 = v1 ? (((sp0[q1] + sp1[q1]) + (sp2[q1] + sp3[q1])) * a.scale) : -INFINITY;
                 const float m_chunk = simd_max(max(s0, s1));

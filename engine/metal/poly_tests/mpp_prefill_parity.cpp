@@ -648,6 +648,79 @@ int test_qsa_and_flash_mpp(g::Stream s, std::mt19937& rng) {
         bad += compare(out_mpp.read(q_h.size()), out_ref.read(q_h.size()), tc.name, 2e-3f);
     }
 
+    // 1b) Negative sentinel (-1) entries inside sel_ids[0..n_ids-1] must be masked out of softmax (not weighted as s=0).
+    {
+        const int dim = 256, G = 8, n_kv = 2, n_head = G * n_kv, rows = 3, kv_len = 128, sel_cap = 128;
+        const size_t base_n = static_cast<size_t>(n_kv) * static_cast<size_t>(dim);
+        auto q_h = values(static_cast<size_t>(rows) * static_cast<size_t>(n_head) * static_cast<size_t>(dim), 0.4f);
+        auto k_src = values(static_cast<size_t>(kv_len) * base_n, 0.7f);
+        auto v_src = values(static_cast<size_t>(kv_len) * base_n, 0.6f);
+        Buffer dq(q_h), dk_f(k_src), dv_f(v_src), out_mpp(q_h.size() * 4ULL);
+        Buffer dk16(static_cast<size_t>(kv_len) * base_n * 2ULL);
+        Buffer dv16(static_cast<size_t>(kv_len) * base_n * 2ULL);
+        p::store_f16(dk_f.as(), dk16.as<uint16_t>(), static_cast<int>(base_n), 0, kv_len, s);
+        p::store_f16(dv_f.as(), dv16.as<uint16_t>(), static_cast<int>(base_n), 0, kv_len, s);
+
+        // Row 0: mixed valid + (-1) sentinels across 2 chunks; Row 1: all (-1) sentinels; Row 2: single valid surrounded by -1.
+        std::vector<int32_t> sel_cnt = {96, 64, 40};
+        std::vector<int32_t> sel_ids(static_cast<size_t>(rows) * static_cast<size_t>(sel_cap), -1);
+        for (int c = 0; c < 96; ++c) sel_ids[static_cast<size_t>(c)] = (c % 3 == 0) ? -1 : ((c * 7) % kv_len);
+        // Row 1 stays all -1.
+        sel_ids[static_cast<size_t>(2 * sel_cap + 17)] = 42;
+        Buffer dcnt(sel_cnt.size() * 4ULL), dids(sel_ids.size() * 4ULL);
+        dcnt.put(sel_cnt.data(), sel_cnt.size() * 4ULL);
+        dids.put(sel_ids.data(), sel_ids.size() * 4ULL);
+
+        p::metal_detail::set_mpp_overrides_for_test(1, 1, 1, 8);
+        p::q4_qsa_attend(dq.as(), dk16.as<uint16_t>(), dv16.as<uint16_t>(), p::Kvq8{}, p::Kvq8{},
+                         dids.as<int32_t>(), sel_cap, dcnt.as<int32_t>(), out_mpp.as(),
+                         nullptr, 0, dim, n_head, n_kv, rows, 0.0625f, 0, s);
+        ck(g::stream_synchronize(s));
+
+        // Exact CPU reference skipping any sel_ids[r, c] < 0.
+        std::vector<float> ref(q_h.size(), 0.0f);
+        for (int r = 0; r < rows; ++r) {
+            const int nc = sel_cnt[static_cast<size_t>(r)];
+            for (int h = 0; h < n_head; ++h) {
+                const int kvh = h / G;
+                std::vector<int> valid_cells;
+                std::vector<double> scores;
+                double mx = -1e100;
+                for (int c = 0; c < nc; ++c) {
+                    const int cell = sel_ids[static_cast<size_t>(r) * static_cast<size_t>(sel_cap) + static_cast<size_t>(c)];
+                    if (cell < 0) continue;
+                    double dot = 0.0;
+                    for (int d = 0; d < dim; ++d) {
+                        const float qv = static_cast<float>(static_cast<_Float16>(
+                            q_h[(static_cast<size_t>(r) * static_cast<size_t>(n_head) + static_cast<size_t>(h)) * static_cast<size_t>(dim) + static_cast<size_t>(d)]));
+                        const float kv = static_cast<float>(static_cast<_Float16>(
+                            k_src[(static_cast<size_t>(cell) * static_cast<size_t>(n_kv) + static_cast<size_t>(kvh)) * static_cast<size_t>(dim) + static_cast<size_t>(d)]));
+                        dot += static_cast<double>(qv) * static_cast<double>(kv);
+                    }
+                    const double sc = dot * 0.0625;
+                    valid_cells.push_back(cell);
+                    scores.push_back(sc);
+                    mx = std::max(mx, sc);
+                }
+                if (valid_cells.empty()) continue;
+                double denom = 0.0;
+                for (double& sc : scores) { sc = std::exp(sc - mx); denom += sc; }
+                for (int d = 0; d < dim; ++d) {
+                    double acc = 0.0;
+                    for (size_t idx = 0; idx < valid_cells.size(); ++idx) {
+                        const int cell = valid_cells[idx];
+                        const float vv = static_cast<float>(static_cast<_Float16>(
+                            v_src[(static_cast<size_t>(cell) * static_cast<size_t>(n_kv) + static_cast<size_t>(kvh)) * static_cast<size_t>(dim) + static_cast<size_t>(d)]));
+                        acc += scores[idx] * static_cast<double>(vv);
+                    }
+                    ref[(static_cast<size_t>(r) * static_cast<size_t>(n_head) + static_cast<size_t>(h)) * static_cast<size_t>(dim) + static_cast<size_t>(d)] =
+                        static_cast<float>(acc / denom);
+                }
+            }
+        }
+        bad += compare(out_mpp.read(q_h.size()), ref, "qsa_mpp f16 neg_sentinel", 2e-3f);
+    }
+
     // 2) poly_flash_256_mpp vs reference attend() across per in {1, 3, 4, 8, 16}, Q8_0/FP16, window/ring/whole/ml_out.
     p::metal_detail::set_mpp_overrides_for_test(1, 1, 1, 8);
     for (int per : {1, 3, 4, 8, 16}) {
