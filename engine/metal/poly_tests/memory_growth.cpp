@@ -135,8 +135,8 @@ public:
                                                      uint64_t swap = 0) {
         return metal_small_ram_avail_from_vm(file_backed, total, wired, reclaim, comp, swap);
     }
-    static size_t eval_small_ram_cap_for(uint64_t total, uint64_t swap) {
-        return metal_small_ram_cap_for(total, swap);
+    static size_t eval_small_ram_cap_for(uint64_t total, uint64_t swap, bool growing = true) {
+        return metal_small_ram_cap_for(total, swap, growing);
     }
     void set_reseed_fixture(size_t min_free, int64_t prows) {
         host_min_free_bytes_ = min_free;
@@ -5059,13 +5059,31 @@ int main() {
                 require(swap_5g && *swap_5g == 1200 * kMiB,
                         "swap >= 5 GiB did not fall back strictly to conservative file_backed");
 
-                // 9b. metal_small_ram_cap_for(): zero change < 4 GiB swap; smooth 1..2 GiB trim >= 4 GiB swap
+                // 9b. metal_small_ram_cap_for(): zero change < 4 GiB swap; gentle <= 768 MiB trim for calm static
+                //     [4, 6.5) GiB swap; full 1..2 GiB trim when swap_growing == true or swap >= 6.5 GiB.
                 require(MemoryEngine::eval_small_ram_cap_for(total16, 0) == cap16, "0 swap cap must equal 48%");
                 require(MemoryEngine::eval_small_ram_cap_for(total16, 4 * kGiB - 1) == cap16,
                         "< 4 GiB swap cap must remain unchanged at 48%");
-                require(MemoryEngine::eval_small_ram_cap_for(total16, 4 * kGiB) == cap16 - kGiB,
-                        "4 GiB swap cap must trim by 1 GiB");
-                require(MemoryEngine::eval_small_ram_cap_for(total16, 7500 * kMiB) == cap16 - 2 * kGiB,
+                require(MemoryEngine::eval_small_ram_cap_for(total16, 4 * kGiB, /*growing=*/true) == cap16 - kGiB,
+                        "4 GiB growing swap cap must trim by 1 GiB");
+                require(MemoryEngine::eval_small_ram_cap_for(total16, 5500 * kMiB, /*growing=*/true) == cap16 - 2 * kGiB,
+                        "5.5 GiB growing swap cap must trim by full 2 GiB");
+                require(MemoryEngine::eval_small_ram_cap_for(total16, 4 * kGiB, /*growing=*/false) == cap16,
+                        "4.0 GiB calm static swap cap must trim by 0");
+                require(MemoryEngine::eval_small_ram_cap_for(total16, 5 * kGiB, /*growing=*/false) == cap16 - 512 * kMiB,
+                        "5.0 GiB calm static swap cap must trim gently by 512 MiB");
+                require(MemoryEngine::eval_small_ram_cap_for(total16, 5500 * kMiB, /*growing=*/false) == cap16 - 702 * kMiB,
+                        "5500 MiB (5.37 GiB) calm static swap cap must trim smoothly by 702 MiB");
+                require(MemoryEngine::eval_small_ram_cap_for(total16, 5632 * kMiB, /*growing=*/false) == cap16 - 768 * kMiB,
+                        "5.5 GiB (5632 MiB) calm static swap cap must trim gently by 768 MiB (~7,096 MiB cap)");
+                require(MemoryEngine::eval_small_ram_cap_for(total16, 6 * kGiB, /*growing=*/false) == cap16 - 768 * kMiB,
+                        "6.0 GiB calm static swap cap must stay capped at 768 MiB gentle trim");
+                const uint64_t calm_ceil = (uint64_t(65) << 30) / 10;
+                require(MemoryEngine::eval_small_ram_cap_for(total16, calm_ceil - 1, /*growing=*/false) == cap16 - 768 * kMiB,
+                        "just below 6.5 GiB calm static swap must still use gentle 768 MiB trim");
+                require(MemoryEngine::eval_small_ram_cap_for(total16, calm_ceil, /*growing=*/false) == cap16 - 2 * kGiB,
+                        "at 6.5 GiB swap ceiling even calm swap must use full 2 GiB trim");
+                require(MemoryEngine::eval_small_ram_cap_for(total16, 7500 * kMiB, /*growing=*/false) == cap16 - 2 * kGiB,
                         "7.5 GiB swap cap must trim by max 2 GiB");
                 const size_t floor8 = size_t(((8 * kGiB) / 100) * 30 + (((8 * kGiB) % 100) * 30) / 100);
                 require(MemoryEngine::eval_small_ram_cap_for(8 * kGiB, 7500 * kMiB) == floor8,
@@ -5128,6 +5146,24 @@ int main() {
                 sw.host = 0;
                 require(sw.mind() && sw.resizes == 4 && sw.resized_to == 0,
                         "target == 0 must shrink immediately even when held < 512 MiB");
+
+                // 9c2. Calm static 5.5 GiB (5632 MiB) swap in metal_mind_memory() keeps gentle 768 MiB cap (~7,096 MiB)
+                //      instead of slashing -2 GiB; once swap jumps +64 MiB (growing), shrinks to full -2 GiB cap!
+                MemoryEngine calm;
+                calm.total_ram = total16;
+                calm.policy_fixture();
+                const size_t calm_cache = (cap16 - 768 * kMiB) - dense_b;
+                calm.set_cache_bytes(calm_cache);
+                calm.mock_metal_used = dense_b + calm_cache;
+                calm.host = 8 * kGiB;
+                calm.small_host = 8 * kGiB;
+                calm.mock_vm_stats = {2500 * kMiB, 3000 * kMiB, 8 * kGiB, 5632 * kMiB, true};
+                require(!calm.mind() && !calm.mind() && calm.resizes == 0,
+                        "calm flat 5.5 GiB swap must preserve gentle 768 MiB cap without slashing cache");
+                // Active +64 MiB swap jump -> swap_growing == true -> immediately slashes to full -2 GiB cap!
+                calm.mock_vm_stats = {2500 * kMiB, 3000 * kMiB, 8 * kGiB, 5696 * kMiB, true};
+                require(calm.mind() && calm.resizes == 1 && calm.resized_to == (cap16 - 2 * kGiB) - dense_b,
+                        "growing 5.5 GiB swap must immediately enforce full -2 GiB trim");
 
                 // 9d. pool_reseed() pressure skip: avail < host_min_free_bytes_, swap >= 4 GiB, and rekeep() backoff.
                 MemoryEngine rs;

@@ -1104,6 +1104,9 @@ protected:
     void sync_prefill_bias();
     void route_prefill_cached(const Layer& L, int il, const float* scores, int32_t token, float bias, int* ids,
                               float* w, float* tmp, float* biased_buf) const;
+    int64_t prune_prefill_tail_cold(const Layer& L, int il, int n, int32_t* ids, float* w) const;
+    static bool prefill_spare_cpu_enabled(bool sme_eligible, bool ahead, float cpu_share,
+                                          bool all_cached, bool metal_ring) noexcept;
     void prefetch_expert_pages(const Layer& L, const int32_t* experts, int m) const;
     void prefetch_layer_cold_experts(int il) const;
     void stage(const Layer& L, const int32_t* experts, int m, void* stream, bool alone = false, size_t at = 0);
@@ -1269,7 +1272,8 @@ protected:
         uint64_t reclaimable_bytes,
         uint64_t compressor_bytes = 0,
         uint64_t swap_used_bytes = 0);
-    static size_t metal_small_ram_cap_for(uint64_t total_ram, uint64_t swap_used_bytes) noexcept;
+    static size_t metal_small_ram_cap_for(uint64_t total_ram, uint64_t swap_used_bytes,
+                                          bool swap_growing = true) noexcept;
     bool metal_predict_partial_cache() const;
     bool metal_ram_experts_conflict() const;
     virtual std::optional<uint64_t> metal_host_available() const;
@@ -1313,6 +1317,7 @@ protected:
     static SmePrefillEnv read_sme_prefill_env();
     bool sme_prefill_eligible_for(const SmePrefillEnv& cfg, int n, bool pbias, bool ahead,
                                   int gu_type, int u_type, int d_type) const noexcept;
+    int select_sme_prefill_experts(const Layer& L, int il, const SmePrefillEnv& sme_env, int rr, int n_ahead);
     std::unique_ptr<SmePrefillRunner> sme_runner_;
     std::vector<uint8_t> on_sme_;
     std::vector<int32_t> sme_cand_, sme_experts_, sme_off_, sme_cur_, sme_tok_rows_;

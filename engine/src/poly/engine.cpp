@@ -1821,6 +1821,8 @@ constexpr size_t kMetalShrinkHysteresis = size_t(512) << 20;
 constexpr uint64_t kMetalSwapPressureBytes = uint64_t(2) << 30;
 constexpr uint64_t kMetalSevereSwapBytes = uint64_t(4) << 30;
 constexpr uint64_t kMetalSwapGrowthCeilingBytes = uint64_t(5) << 30;
+constexpr uint64_t kMetalCalmSwapCeilingBytes = (uint64_t(65) << 30) / 10;   // 6.5 GiB
+constexpr uint64_t kMetalCalmSwapMaxTrimBytes = uint64_t(768) << 20;         // 768 MiB
 constexpr uint64_t kMetalSwapJumpBytes = uint64_t(32) << 20;
 constexpr uint64_t kMetalSwapCreepBytes = uint64_t(128) << 20;
 }
@@ -1861,15 +1863,20 @@ std::optional<uint64_t> Engine::metal_small_ram_avail_from_vm(
     return std::min(non_pinned, std::max(*file_backed_avail, reclaim));
 }
 
-size_t Engine::metal_small_ram_cap_for(uint64_t total_ram, uint64_t swap_used_bytes) noexcept {
+size_t Engine::metal_small_ram_cap_for(uint64_t total_ram, uint64_t swap_used_bytes, bool swap_growing) noexcept {
     if (total_ram == 0 || total_ram > kMetalSmallRamBytes) return SIZE_MAX;
     const size_t base = size_t((total_ram / 100) * 48 + ((total_ram % 100) * 48) / 100);
     if (swap_used_bytes < kMetalSevereSwapBytes) return base;
-    // Severe-swap ceiling (>= 4 GiB swap on <= 24 GiB Mac): smoothly trim the working-set cap by 1..2 GiB down
-    // to a 30% RAM floor so Metal buffers stay resident instead of thrashing compressed in swap, while clean Macs
-    // (< 4 GiB swap) keep 100% of the full 48% cap.
-    const uint64_t trim = std::min<uint64_t>(swap_used_bytes - (uint64_t(3) << 30), uint64_t(2) << 30);
     const size_t floor = size_t((total_ram / 100) * 30 + ((total_ram % 100) * 30) / 100);
+    // Calm static desktop swap in [4, 6.5) GiB (flat/falling): trim gently by up to 768 MiB so 16 GiB Macs
+    // retain ~3,900-4,100 VRAM experts (~95% decode hit) instead of slashing -2 GiB down to ~3,000 experts.
+    // Actively growing swap OR severe >= 6.5 GiB swap keeps the full aggressive 1..2 GiB trim down to 30%.
+    uint64_t trim = 0;
+    if (!swap_growing && swap_used_bytes < kMetalCalmSwapCeilingBytes) {
+        trim = std::min<uint64_t>((swap_used_bytes - kMetalSevereSwapBytes) / 2, kMetalCalmSwapMaxTrimBytes);
+    } else {
+        trim = std::min<uint64_t>(swap_used_bytes - (uint64_t(3) << 30), uint64_t(2) << 30);
+    }
     const size_t trimmed = base > (size_t) trim ? base - (size_t) trim : 0;
     return std::max(floor, trimmed);
 }
@@ -1935,7 +1942,7 @@ size_t Engine::metal_host_reserve() const {
 }
 
 size_t Engine::metal_small_ram_cap() const {
-    return metal_small_ram_cap_for(metal_host_total_bytes(), metal_vm_stats().swap_used_bytes);
+    return metal_small_ram_cap_for(metal_host_total_bytes(), metal_vm_stats().swap_used_bytes, /*swap_growing=*/false);
 }
 
 size_t Engine::metal_host_footprint_bytes() const {
@@ -2155,7 +2162,7 @@ bool Engine::metal_mind_memory() {
         metal_swap_prev_bytes_ = vm.swap_used_bytes;
         metal_swap_low_bytes_ = std::min(metal_swap_low_bytes_, vm.swap_used_bytes);
     }
-    const size_t small_cap = metal_small_ram_cap_for(total_ram, vm.swap_used_bytes);
+    const size_t small_cap = metal_small_ram_cap_for(total_ram, vm.swap_used_bytes, swap_growing);
     const size_t held = metal_cache_bytes_;
     const size_t available = free_b > SIZE_MAX - held ? SIZE_MAX : free_b + held;
     size_t target = available > reserve ? available - reserve : 0;
@@ -7635,6 +7642,66 @@ void Engine::route_prefill_cached(const Layer& L, int il, const float* scores, i
     for (int k = 0; k < n_used_; ++k) w[k] /= denom;
 }
 
+int64_t Engine::prune_prefill_tail_cold(const Layer& L, int il, int n, int32_t* ids, float* w) const {
+    if (opt_.skip_weight <= 0.f || n <= 0 || n_used_ <= 0) return 0;
+    // Never drop Top-2 ranks (0, 1) or any rank below cache_bias_from_rank.
+    const int min_rank = std::max(2, opt_.cache_bias_from_rank);
+    if (min_rank >= n_used_) return 0;
+    const float* esc = expert_route_scale(il);
+    const auto raw_prob = [&](int id, float wk) -> float {
+        if (esc && id >= 0 && id < n_expert_) {
+            const float s = esc[(size_t) id];
+            return (s != 0.f && std::isfinite(s)) ? (wk / s) : 0.f;
+        }
+        return wk;
+    };
+    int64_t dropped = 0;
+    for (int t = 0; t < n; ++t) {
+        int32_t* tid = ids + (size_t) t * n_used_;
+        float* tw = w + (size_t) t * n_used_;
+        float w_orig = 0.f;
+        for (int k = 0; k < n_used_; ++k) w_orig += raw_prob(tid[k], tw[k]);
+        if (!(std::isfinite(w_orig) && w_orig > 0.f)) continue;
+        float w_kept = 0.f;
+        int kept_cnt = 0;
+        bool pruned = false;
+        for (int k = 0; k < min_rank; ++k) {
+            ++kept_cnt;
+            w_kept += raw_prob(tid[k], tw[k]);
+        }
+        for (int k = min_rank; k < n_used_; ++k) {
+            const int id = tid[k];
+            const float rk = raw_prob(id, tw[k]);
+            const float rel = rk / w_orig;
+            if (id >= 0 && id < n_expert_ && !L.slot[(size_t) id] && rel < opt_.skip_weight && kept_cnt > 0) {
+                tid[k] = -1;
+                tw[k] = 0.f;
+                pruned = true;
+                ++dropped;
+            } else {
+                ++kept_cnt;
+                w_kept += rk;
+            }
+        }
+        if (pruned && opt_.tail_renorm && std::isfinite(w_kept) && w_kept > 0.f) {
+            const float denom = std::max(w_kept, 6.103515625e-5f * w_orig);
+            const float ratio = w_orig / denom;
+            if (std::isfinite(ratio) && ratio > 0.f) {
+                for (int k = 0; k < n_used_; ++k)
+                    if (tid[k] >= 0) tw[k] *= ratio;
+            }
+        }
+    }
+    return dropped;
+}
+
+bool Engine::prefill_spare_cpu_enabled(bool sme_eligible, bool ahead, float cpu_share,
+                                       bool all_cached, bool metal_ring) noexcept {
+    // Under Metal async double-buffered metal_ring, auto cpu_share (< 0) disables legacy scalar `spare`
+    // CPU split so tail chunks never stall stage_ring; explicit --cpu-share > 0 is still honored.
+    return !sme_eligible && !ahead && cpu_share != 0.f && !all_cached && !(metal_ring && cpu_share < 0.f);
+}
+
 void Engine::prefetch_expert_pages(const Layer& L, const int32_t* experts, int m) const {
 #if defined(_WIN32)
     (void) L;
@@ -10356,6 +10423,74 @@ bool Engine::sme_prefill_eligible_for(const SmePrefillEnv& cfg, int n, bool pbia
     }
     return n >= 64;
 }
+
+int Engine::select_sme_prefill_experts(const Layer& L, int il, const SmePrefillEnv& sme_env, int rr, int n_ahead) {
+    on_sme_.assign((size_t) n_expert_, 0);
+    sme_cand_.clear();
+    sme_experts_.clear();
+    const int min_rows = sme_env.share >= 0.999f ? 1 : sme_env.min_rows;
+    const int target_rows = sme_env.share >= 0.999f ? rr : (int) (sme_env.share * (float) rr);
+    const auto is_ram_cold = [&](int e) -> bool {
+        return !L.slot[(size_t) e] && (pool_has(il, e) != nullptr || mirror(il, e) != nullptr);
+    };
+    const auto can_read_expert = [&](int e) -> bool {
+        if (L.slot[(size_t) e]) return gpu::host_view(L.slot[(size_t) e]) != nullptr;
+        if (pool_has(il, e) || mirror(il, e)) return true;
+        // Under bounded RAM on <= 24 GiB Macs (pool_ active, kept_ sparse), cold experts outside
+        // pool_/kept_ are streamed one expert at a time via read_file() into sme_expert_buf_ after
+        // gpu::metal::submit(), keeping RSS flat without faulting mmap pages.
+        return L.exp_gate != nullptr && L.exp_up != nullptr && L.exp_down != nullptr;
+    };
+    for (int e = 0; e < n_expert_; ++e) {
+        // Auto-SME NEVER steals already-VRAM-cached hot experts onto CPU.
+        if (sme_env.auto_mode && L.slot[(size_t) e]) continue;
+        int e_min = min_rows;
+        if (sme_env.auto_mode) {
+            // Cold-only auto-SME thresholds: offload RAM/pool-resident cold experts down to 2 rows
+            // (zero SSD I/O, avoids hauling ~1.2 MB through stage_) and disk-only cold experts down to 4 rows.
+            e_min = is_ram_cold(e) ? std::min(min_rows, 2) : std::min(min_rows, 4);
+        } else if (!L.slot[(size_t) e] && sme_env.share < 0.999f) {
+            e_min = std::min(min_rows, 8);
+        }
+        if (count_[(size_t) e] < e_min || !can_read_expert(e)) continue;
+        if (sme_env.share < 0.999f && n_ahead > 0 &&
+            std::find(L.ahead.begin(), L.ahead.begin() + n_ahead, e) != L.ahead.begin() + n_ahead)
+            continue;
+        sme_cand_.push_back(e);
+    }
+    // Prioritize uncached cold experts first (and in auto_mode, RAM/pool-resident cold before disk-only cold),
+    // then largest M_e first for maximum SME2 arithmetic intensity.
+    std::stable_sort(sme_cand_.begin(), sme_cand_.end(), [&](int32_t a, int32_t b) {
+        const bool ac = L.slot[(size_t) a] != nullptr;
+        const bool bc = L.slot[(size_t) b] != nullptr;
+        if (ac != bc) return !ac;
+        if (sme_env.auto_mode) {
+            const bool ar = is_ram_cold(a);
+            const bool br = is_ram_cold(b);
+            if (ar != br) return ar;
+        }
+        return count_[(size_t) a] > count_[(size_t) b];
+    });
+    // Cap disk-only cold reads in auto_mode so CPU read_file() never starves stage_ring on SSD bandwidth.
+    const int disk_row_cap = sme_env.auto_mode ? std::max(1, target_rows / 2) : INT_MAX;
+    const int disk_exp_cap = sme_env.auto_mode ? 16 : INT_MAX;
+    int sme_cpu_rows = 0;
+    int disk_rows = 0;
+    int disk_exps = 0;
+    for (const int32_t e : sme_cand_) {
+        if (sme_cpu_rows >= target_rows) break;
+        const bool is_disk = sme_env.auto_mode && !L.slot[(size_t) e] && !is_ram_cold(e);
+        if (is_disk) {
+            if (disk_exps >= disk_exp_cap || disk_rows >= disk_row_cap) continue;
+            ++disk_exps;
+            disk_rows += count_[(size_t) e];
+        }
+        on_sme_[(size_t) e] = 1;
+        sme_experts_.push_back(e);
+        sme_cpu_rows += count_[(size_t) e];
+    }
+    return sme_cpu_rows;
+}
 #endif
 
 // A MoE layer for a prompt batch: the experts on the GPU, by llama.cpp's MMQ.  A row is a token and one
@@ -10398,7 +10533,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
 #else
     const bool sme_eligible = false;
 #endif
-    const bool spare = !sme_eligible && !ahead && opt_.cpu_share != 0 && !all_cached();   // the CPU may take some (below)
+    const bool spare = prefill_spare_cpu_enabled(sme_eligible, ahead, opt_.cpu_share, all_cached(), metal_ring);   // the CPU may take some (below)
     // The layer's tables.  tok and place: a row's token, and its place among that token's experts.  bounds: each
     // expert's first row.  rel: the same for the experts of a staging round, counted from the round's first row.
     // w: the weight of each place.
@@ -10545,11 +10680,18 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             else route(il, sc, tok, id, wt, tmp);
         }
     });
+    int64_t prefill_pruned = 0;
+    if (pbias && opt_.skip_weight > 0.f) {
+        prefill_pruned = prune_prefill_tail_cold(L, il, n, ids_.data(), w);
+        stats_.tail_experts += prefill_pruned;
+    }
     count_.assign((size_t) n_expert_, 0);
     for (int i = 0; i < rr; ++i) {
-        ++count_[(size_t) ids_[(size_t) i]];
-        ++use_[(size_t) il * n_expert_ + (size_t) ids_[(size_t) i]];
-        if (pool_) prompt_use_[(size_t) il * n_expert_ + (size_t) ids_[(size_t) i]] += 1.f;
+        const int32_t id = ids_[(size_t) i];
+        if (id < 0) continue;
+        ++count_[(size_t) id];
+        ++use_[(size_t) il * n_expert_ + (size_t) id];
+        if (pool_) prompt_use_[(size_t) il * n_expert_ + (size_t) id] += 1.f;
     }
     if (pool_ && il == first_moe_layer()) prompt_rows_ += n;
     // The CPU computes some of the routed experts outside VRAM while the others are copied: the ones the fewest
@@ -10580,42 +10722,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     if (sme_eligible) {
         sme_xn_host = static_cast<const float*>(gpu::host_view(xn_));
         if (sme_xn_host) {
-            on_sme_.assign((size_t) n_expert_, 0);
-            sme_cand_.clear();
-            sme_experts_.clear();
-            const int min_rows = sme_env.share >= 0.999f ? 1 : sme_env.min_rows;
-            const int target_rows = sme_env.share >= 0.999f ? rr : (int) (sme_env.share * (float) rr);
-            const uint8_t* kept = kept_.empty() ? nullptr : kept_.data() + (size_t) il * n_expert_;
-            const auto can_read_expert = [&](int e) -> bool {
-                if (L.slot[(size_t) e]) return gpu::host_view(L.slot[(size_t) e]) != nullptr;
-                if (pool_has(il, e) || mirror(il, e)) return true;
-                // Under bounded RAM on <= 24 GiB Macs (pool_ active, kept_ sparse), cold experts outside
-                // pool_/kept_ are streamed one expert at a time via read_file() into sme_expert_buf_ after
-                // gpu::metal::submit(), keeping RSS flat without faulting mmap pages.
-                return L.exp_gate != nullptr && L.exp_up != nullptr && L.exp_down != nullptr;
-            };
-            for (int e = 0; e < n_expert_; ++e) {
-                const int e_min = (!L.slot[(size_t) e] && sme_env.share < 0.999f) ? std::min(min_rows, 8) : min_rows;
-                if (count_[(size_t) e] < e_min || !can_read_expert(e)) continue;
-                if (sme_env.share < 0.999f && n_ahead > 0 &&
-                    std::find(L.ahead.begin(), L.ahead.begin() + n_ahead, e) != L.ahead.begin() + n_ahead)
-                    continue;
-                sme_cand_.push_back(e);
-            }
-            // Prioritize uncached cold experts first (saves GPU staging rounds on partial-VRAM models),
-            // then largest M_e first for maximum SME2 arithmetic intensity.
-            std::stable_sort(sme_cand_.begin(), sme_cand_.end(), [&](int32_t a, int32_t b) {
-                const bool ac = L.slot[(size_t) a] != nullptr;
-                const bool bc = L.slot[(size_t) b] != nullptr;
-                if (ac != bc) return !ac;
-                return count_[(size_t) a] > count_[(size_t) b];
-            });
-            for (const int32_t e : sme_cand_) {
-                if (sme_cpu_rows >= target_rows) break;
-                on_sme_[(size_t) e] = 1;
-                sme_experts_.push_back(e);
-                sme_cpu_rows += count_[(size_t) e];
-            }
+            sme_cpu_rows = select_sme_prefill_experts(L, il, sme_env, rr, n_ahead);
             if (!sme_experts_.empty()) {
                 sme_active = true;
                 sme_off_.assign((size_t) n_expert_, 0);
@@ -10741,7 +10848,12 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     host_.clear();
     const ExpertScales es = expert_scales(L, d_ex_);
     for (int i = 0; i < rr; ++i) {
-        const size_t e = (size_t) ids_[(size_t) i];
+        const int32_t id = ids_[(size_t) i];
+        if (id < 0) {
+            w[i] = 0.f;
+            continue;
+        }
+        const size_t e = (size_t) id;
         [[maybe_unused]] const float raw_w = w[i];
         if (!L.h_s_down.empty()) w[i] *= L.h_s_down[e];   // NVFP4's down scale goes on the weight (ExpertScales)
 #if defined(STRATA_GPU_METAL) && defined(STRATA_HAS_METAL_SME)
@@ -10946,7 +11058,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     // Note: keep dx_ zeroed when sme_active && rg > 0 because Metal's poly_element kind==7 (moe_sum) computes
     // w * dx_[...] unconditionally without skipping w == 0.0f, so uninitialized NaN/Inf in dx_ would poison fo_.
     const auto card = [&] {
-        if (n_cpu > 0 || (sme_active && rg > 0))
+        if (n_cpu > 0 || ((sme_active || prefill_pruned > 0) && rg > 0))
             ck(cudaMemsetAsync(dx_, 0, (size_t) rr * n_embd_ * sizeof(float), cs(st_)), "expert rows");
         if (rg > 0) Mmq::quantize(xn_, tok_of ? nullptr : d_tok, mq_, gt, n_embd_, n_embd_, q_rows, st_);
         if (rg > 0 && L.mixed()) Mmq::quantize(xn_, tok_of ? nullptr : d_tok, mqu_, ut, n_embd_, n_embd_, q_rows, st_);

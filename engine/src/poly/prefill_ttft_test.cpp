@@ -44,6 +44,7 @@ public:
 
     int slots_moved_calls = 0;
     bool fail_next_slots_moved = false;
+    std::vector<float> mock_route_scale;
 
     PrefillTestEngine() {
         n_layer_ = 2;
@@ -67,6 +68,18 @@ public:
         opt_.prefill_prefetch = pf_prefetch;
         opt_.cache_bias = dec_bias;
         opt_.cache_bias_from_rank = bias_from_rank;
+    }
+    void set_skip_weight(float sw, bool renorm = true, int from_rank = 2) {
+        opt_.skip_weight = sw;
+        opt_.tail_renorm = renorm;
+        opt_.cache_bias_from_rank = from_rank;
+    }
+    int64_t call_prune_prefill_tail_cold(int il, int n, int32_t* ids, float* w) const {
+        return prune_prefill_tail_cold(layers_[(size_t) il], il, n, ids, w);
+    }
+    static bool check_spare_cpu(bool sme_eligible, bool ahead, float cpu_share,
+                                bool all_cached, bool metal_ring) {
+        return prefill_spare_cpu_enabled(sme_eligible, ahead, cpu_share, all_cached, metal_ring);
     }
 
     void set_cached(int c) { cached_ = c; }
@@ -109,6 +122,20 @@ public:
     bool test_sme_eligible(const SmePrefillEnv& cfg, int n, bool pbias, bool ahead, int qtype = 8) const {
         return sme_prefill_eligible_for(cfg, n, pbias, ahead, qtype, qtype, qtype);
     }
+    void setup_sme_select_fixture(int il, const std::vector<int>& counts, const std::vector<int>& ram_cold_ids) {
+        count_ = counts;
+        mirror_of_.assign(layers_.size() * (size_t) n_expert_, nullptr);
+        static uint8_t dummy_ram = 1;
+        for (int e : ram_cold_ids) mirror_of_[(size_t) il * (size_t) n_expert_ + (size_t) e] = &dummy_ram;
+        Layer& L = layers_[(size_t) il];
+        static uint8_t dummy_disk = 2;
+        L.exp_gate = L.exp_up = L.exp_down = &dummy_disk;
+    }
+    int call_select_sme(int il, const SmePrefillEnv& cfg, int rr, int n_ahead = 0) {
+        return select_sme_prefill_experts(layers_[(size_t) il], il, cfg, rr, n_ahead);
+    }
+    const std::vector<uint8_t>& get_on_sme() const { return on_sme_; }
+    const std::vector<int32_t>& get_sme_experts() const { return sme_experts_; }
 #endif
 
     void init_gpu_stream() {
@@ -124,6 +151,9 @@ public:
 protected:
     void load_geometry() override {}
     void load_layer(int) override {}
+    const float* expert_route_scale(int) const override {
+        return mock_route_scale.empty() ? nullptr : mock_route_scale.data();
+    }
     size_t recurrent_floats() const override { return 0; }
     void alloc_caches() override {}
     size_t card_row_bytes() const override { return 0; }
@@ -876,6 +906,193 @@ void test_adaptive_swap_trade_cap() {
     std::printf("  [PASS] test_adaptive_swap_trade_cap\n");
 }
 
+void test_auto_sme_never_steals_hot_and_cold_thresholds() {
+#if defined(STRATA_GPU_METAL) && defined(STRATA_HAS_METAL_SME)
+    PrefillTestEngine eng;
+    Layer& L = eng.layer_mut(0);
+    // Use real Metal device buffers for cached hot experts so gpu::host_view(L.slot[e]) != nullptr,
+    // proving auto_mode skips L.slot[e] on principle (not because host_view was null!).
+    void* dev_slot = eng.test_dmalloc(64);
+    for (int e = 0; e < 8; ++e) L.slot[(size_t) e] = static_cast<uint8_t*>(dev_slot);
+
+    std::vector<int> counts((size_t) PrefillTestEngine::kExperts, 0);
+    // Hot VRAM experts 0..7 have huge row counts (50 each -> 400 rows).
+    for (int e = 0; e < 8; ++e) counts[(size_t) e] = 50;
+    // RAM-resident cold experts: e=10 (count=1, skipped), e=11 (count=2, picked!), e=12 (count=3, picked!).
+    counts[10] = 1;
+    counts[11] = 2;
+    counts[12] = 3;
+    // Disk-only cold experts: e=20 (count=2, skipped), e=21 (count=3, skipped), e=22 (count=4, picked!), e=23 (count=10, picked!).
+    counts[20] = 2;
+    counts[21] = 3;
+    counts[22] = 4;
+    counts[23] = 10;
+    // Add 20 more disk-only cold experts with count=5 to exercise disk_row_cap & disk_exp_cap.
+    for (int e = 30; e < 50; ++e) counts[(size_t) e] = 5;
+
+    eng.setup_sme_select_fixture(0, counts, {10, 11, 12});
+
+    const auto auto_cfg = PrefillTestEngine::test_parse_sme("auto", /*has_sme=*/true);
+    // rr = 1376 (172 * 8) -> target_rows = 206, disk_row_cap = 103, disk_exp_cap = 16.
+    const int picked_rows = eng.call_select_sme(0, auto_cfg, /*rr=*/1376, /*n_ahead=*/0);
+    const auto& on_sme = eng.get_on_sme();
+    const auto& exps = eng.get_sme_experts();
+    require(picked_rows > 0, "auto SME must pick eligible cold experts");
+    // 1. NEVER steal VRAM-cached hot experts 0..7!
+    for (int e = 0; e < 8; ++e) {
+        require(on_sme[(size_t) e] == 0, "auto SME MUST NEVER steal VRAM-cached hot expert L.slot[e]");
+    }
+    // 2. RAM-resident cold experts: e=10 (count=1) skipped, e=11 (count=2) & e=12 (count=3) picked FIRST!
+    require(on_sme[10] == 0, "RAM cold count=1 skipped under default auto min_rows");
+    require(on_sme[11] == 1 && on_sme[12] == 1, "RAM cold count=2,3 must be selected in auto mode");
+    require(exps.size() >= 2 && exps[0] == 12 && exps[1] == 11,
+            "RAM cold experts must be prioritized before disk-only cold experts, largest count first");
+    // 3. Disk-only cold experts: count=2,3 skipped; count=4,10 eligible; capped by disk_row_cap (103) and <= 16 experts!
+    require(on_sme[20] == 0 && on_sme[21] == 0, "disk-only cold experts with count < 4 must be skipped");
+    require(on_sme[23] == 1, "disk-only cold expert with count=10 must be selected");
+    int disk_exps_picked = 0;
+    int disk_rows_picked = 0;
+    for (int32_t e : exps) {
+        if (e != 11 && e != 12) {
+            ++disk_exps_picked;
+            disk_rows_picked += counts[(size_t) e];
+        }
+    }
+    require(disk_exps_picked <= 16, "auto SME must cap disk-only cold experts <= 16 per layer");
+    require(disk_rows_picked <= 103 + 10, "auto SME must bound disk-only cold rows by target_rows/2");
+
+    // 4. When ONLY hot VRAM experts have rows, auto_mode picks ZERO experts (never falls back to stealing VRAM!).
+    std::vector<int> hot_only((size_t) PrefillTestEngine::kExperts, 0);
+    for (int e = 0; e < 8; ++e) hot_only[(size_t) e] = 60;
+    eng.setup_sme_select_fixture(0, hot_only, {});
+    require(eng.call_select_sme(0, auto_cfg, /*rr=*/480, /*n_ahead=*/0) == 0 && eng.get_sme_experts().empty(),
+            "auto SME must select 0 experts when only VRAM-cached experts have rows");
+
+    // 5. Explicit forced STRATA_METAL_SME_PREFILL=0.25 keeps existing behavior (can pick hot VRAM experts).
+    const auto forced_cfg = PrefillTestEngine::test_parse_sme("0.25", /*has_sme=*/true);
+    require(eng.call_select_sme(0, forced_cfg, /*rr=*/480, /*n_ahead=*/0) > 0,
+            "forced non-auto SME must preserve existing ability to pick high-row hot experts");
+
+    std::printf("  [PASS] test_auto_sme_never_steals_hot_and_cold_thresholds\n");
+#endif
+}
+
+void test_pbias_prefill_skip_weight_and_tail_renorm() {
+    PrefillTestEngine eng;
+    Layer& L = eng.layer_mut(0);
+    uint8_t dummy_slot = 1;
+    // Mark experts 0, 2, 4 as VRAM-cached; odd experts & >= 6 are cold.
+    L.slot[0] = &dummy_slot;
+    L.slot[2] = &dummy_slot;
+    L.slot[4] = &dummy_slot;
+
+    // 1. skip_weight == 0 -> byte-identical no-op.
+    {
+        eng.set_skip_weight(0.f, /*renorm=*/true, /*from_rank=*/2);
+        std::vector<int32_t> ids = {1, 3, 2, 5, 4, 7, 9, 11};
+        std::vector<float> w = {0.01f, 0.01f, 0.02f, 0.50f, 0.01f, 0.40f, 0.03f, 0.02f};
+        const auto ids_orig = ids;
+        const auto w_orig = w;
+        require(eng.call_prune_prefill_tail_cold(0, 1, ids.data(), w.data()) == 0,
+                "skip_weight == 0 must prune 0 experts");
+        require(ids == ids_orig && w == w_orig, "skip_weight == 0 must leave ids and weights byte-identical");
+    }
+
+    // 2. skip_weight == 0.05, cache_bias_from_rank == 2, tail_renorm == true:
+    //    - ranks 0, 1 (cold ids 1, 3) have rel 0.01 < 0.05 -> PROTECTED (Top-2 NEVER dropped!)
+    //    - rank 2 (cached id 2) has rel 0.02 < 0.05 -> KEPT (VRAM-cached never dropped!)
+    //    - rank 3 (cold id 5) has rel 0.50 >= 0.05 -> KEPT
+    //    - rank 4 (cached id 4) has rel 0.01 < 0.05 -> KEPT (VRAM-cached!)
+    //    - rank 5 (cold id 7) has rel 0.40 >= 0.05 -> KEPT
+    //    - ranks 6, 7 (cold ids 9, 11) have rel 0.03, 0.02 < 0.05 -> DROPPED (-1, 0.f)!
+    //    - Kept weight sum before renorm = 0.95 -> renormalized back to 1.00!
+    {
+        eng.set_skip_weight(0.05f, /*renorm=*/true, /*from_rank=*/2);
+        std::vector<int32_t> ids = {1, 3, 2, 5, 4, 7, 9, 11};
+        std::vector<float> w = {0.01f, 0.01f, 0.02f, 0.50f, 0.01f, 0.40f, 0.03f, 0.02f};
+        const int64_t dropped = eng.call_prune_prefill_tail_cold(0, 1, ids.data(), w.data());
+        require(dropped == 2, "must drop exactly 2 low-weight cold tail experts at ranks 6, 7");
+        require(ids[0] == 1 && ids[1] == 3, "Top-2 cold experts must NEVER be dropped even when rel < skip_weight");
+        require(ids[2] == 2 && ids[4] == 4, "VRAM-cached experts must NEVER be dropped");
+        require(ids[3] == 5 && ids[5] == 7, "high-weight cold experts >= skip_weight must be kept");
+        require(ids[6] == -1 && ids[7] == -1 && w[6] == 0.f && w[7] == 0.f,
+                "dropped tail cold experts must become id=-1, w=0.f");
+        float sum = 0.f;
+        for (float v : w) sum += v;
+        require(std::fabs(sum - 1.0f) < 1e-5f, "tail_renorm must preserve original total weight sum");
+        require(std::fabs(w[3] - (0.50f / 0.95f)) < 1e-5f, "tail_renorm must scale kept weights proportionally");
+    }
+
+    // 3. tail_renorm == false: drops same 2 slots without rescaling kept weights.
+    {
+        eng.set_skip_weight(0.05f, /*renorm=*/false, /*from_rank=*/2);
+        std::vector<int32_t> ids = {1, 3, 2, 5, 4, 7, 9, 11};
+        std::vector<float> w = {0.01f, 0.01f, 0.02f, 0.50f, 0.01f, 0.40f, 0.03f, 0.02f};
+        const int64_t dropped = eng.call_prune_prefill_tail_cold(0, 1, ids.data(), w.data());
+        require(dropped == 2 && ids[6] == -1 && ids[7] == -1, "tail_renorm=false still drops cold tail picks");
+        require(std::fabs(w[3] - 0.50f) < 1e-6f && std::fabs(w[5] - 0.40f) < 1e-6f,
+                "tail_renorm=false must leave kept weights unscaled");
+    }
+
+    // 4. cache_bias_from_rank == 0 still enforces Top-2 protection (min_rank = max(2, 0) = 2),
+    //    and cache_bias_from_rank == 4 protects ranks 0..3.
+    {
+        eng.set_skip_weight(0.99f, /*renorm=*/true, /*from_rank=*/0);
+        std::vector<int32_t> ids = {1, 3, 5, 7, 9, 11, 13, 15};
+        std::vector<float> w = {0.20f, 0.20f, 0.10f, 0.10f, 0.10f, 0.10f, 0.10f, 0.10f};
+        const int64_t dropped = eng.call_prune_prefill_tail_cold(0, 1, ids.data(), w.data());
+        require(dropped == 6 && ids[0] == 1 && ids[1] == 3,
+                "from_rank=0 must still protect Top-2 and never drop all experts of a token");
+        require(std::fabs((w[0] + w[1]) - 1.0f) < 1e-5f, "Top-2 remaining weights must renorm to 1.0");
+
+        eng.set_skip_weight(0.99f, /*renorm=*/true, /*from_rank=*/4);
+        ids = {1, 3, 5, 7, 9, 11, 13, 15};
+        w = {0.20f, 0.20f, 0.10f, 0.10f, 0.10f, 0.10f, 0.10f, 0.10f};
+        require(eng.call_prune_prefill_tail_cold(0, 1, ids.data(), w.data()) == 4 &&
+                    ids[0] == 1 && ids[1] == 3 && ids[2] == 5 && ids[3] == 7,
+                "from_rank=4 must protect ranks 0..3");
+    }
+
+    // 5. expert_route_scale(il) (e.g. Gemma 4 escale): relative weight & renorm use pre-scale probabilities!
+    {
+        eng.mock_route_scale.assign((size_t) PrefillTestEngine::kExperts, 1.f);
+        eng.mock_route_scale[9] = 10.f;  // raw prob = 0.20 / 10 = 0.02 < 0.05 -> must be dropped despite scaled w=0.20!
+        eng.set_skip_weight(0.05f, /*renorm=*/true, /*from_rank=*/2);
+        std::vector<int32_t> ids = {0, 2, 4, 5, 7, 11, 13, 9};
+        std::vector<float> w = {0.30f, 0.20f, 0.15f, 0.10f, 0.10f, 0.07f, 0.06f, 0.20f};
+        // Pre-scale sum = 0.98 + 0.02 = 1.00; id=9 has rel 0.02 < 0.05 -> dropped; ratio = 1.00 / 0.98.
+        const int64_t dropped = eng.call_prune_prefill_tail_cold(0, 1, ids.data(), w.data());
+        require(dropped == 1 && ids[7] == -1 && w[7] == 0.f,
+                "expert_route_scale must evaluate relative weight on pre-scale probabilities");
+        require(std::fabs(w[0] - (0.30f / 0.98f)) < 1e-5f,
+                "tail_renorm with expert_route_scale must scale by pre-scale w_orig / w_kept");
+        eng.mock_route_scale.clear();
+    }
+
+    std::printf("  [PASS] test_pbias_prefill_skip_weight_and_tail_renorm\n");
+}
+
+void test_metal_ring_disables_legacy_spare() {
+    // Auto cpu_share (< 0) under Metal metal_ring must disable legacy scalar `spare` CPU split.
+    require(!PrefillTestEngine::check_spare_cpu(/*sme=*/false, /*ahead=*/false, /*cpu_share=*/-1.f,
+                                                /*all_cached=*/false, /*metal_ring=*/true),
+            "metal_ring with auto cpu_share (< 0) must disable legacy scalar spare");
+    // Explicit user --cpu-share > 0 is still honored under metal_ring.
+    require(PrefillTestEngine::check_spare_cpu(/*sme=*/false, /*ahead=*/false, /*cpu_share=*/0.25f,
+                                               /*all_cached=*/false, /*metal_ring=*/true),
+            "metal_ring must still honor explicit --cpu-share > 0");
+    // Non-metal_ring keeps auto cpu_share (< 0) enabled as before.
+    require(PrefillTestEngine::check_spare_cpu(/*sme=*/false, /*ahead=*/false, /*cpu_share=*/-1.f,
+                                               /*all_cached=*/false, /*metal_ring=*/false),
+            "non-metal_ring must preserve existing auto spare behavior");
+    // Existing guards stay intact.
+    require(!PrefillTestEngine::check_spare_cpu(true, false, 0.25f, false, false), "sme_eligible disables spare");
+    require(!PrefillTestEngine::check_spare_cpu(false, true, 0.25f, false, false), "ahead disables spare");
+    require(!PrefillTestEngine::check_spare_cpu(false, false, 0.f, false, false), "cpu_share=0 disables spare");
+    require(!PrefillTestEngine::check_spare_cpu(false, false, 0.25f, true, false), "all_cached disables spare");
+    std::printf("  [PASS] test_metal_ring_disables_legacy_spare\n");
+}
+
 }  // namespace
 
 int main() {
@@ -888,6 +1105,9 @@ int main() {
     test_pbias_disables_blind_ahead_and_cross_layer_prefetch();
     test_metal_auto_sme_prefill_gating();
     test_adaptive_swap_trade_cap();
+    test_auto_sme_never_steals_hot_and_cold_thresholds();
+    test_pbias_prefill_skip_weight_and_tail_renorm();
+    test_metal_ring_disables_legacy_spare();
     std::printf("prefill_ttft_test: ALL PASSED\n");
     return 0;
 }

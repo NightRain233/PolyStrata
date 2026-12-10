@@ -42,10 +42,12 @@ def main() -> int:
     assert t_def == t_zero and o_def == o_zero, (t_def, t_zero)
     assert "prefill TTFT opt" not in err_def and "prefill TTFT opt" not in err_zero
 
-    # 2. Combined --cache-bias + --prefill-cache-bias keeps decode and short-prefill routing distinct
+    # 2. Combined --cache-bias + --prefill-cache-bias keeps decode and short-prefill routing distinct.
+    #    Use prefill bias 4.0 (exceeds the synthetic fixture's router logit gap so prefill routing actually flips
+    #    on pure-GPU metal_ring without relying on legacy CPU-spare rounding differences) as well as 16.0.
     t_dec, _, _ = run_top(["--cache-bias", "0.5"])
-    t_pf, _, _ = run_top(["--prefill-cache-bias", "1.0"])
-    t_both, _, _ = run_top(["--cache-bias", "0.5", "--prefill-cache-bias", "1.0"])
+    t_pf, _, _ = run_top(["--prefill-cache-bias", "4.0"])
+    t_both, _, _ = run_top(["--cache-bias", "0.5", "--prefill-cache-bias", "4.0"])
     t_dec_hi, _, _ = run_top(["--cache-bias", "16.0"])
     t_pf_hi, _, _ = run_top(["--prefill-cache-bias", "16.0"])
     t_both_hi, _, _ = run_top(["--cache-bias", "0.5", "--prefill-cache-bias", "16.0"])
@@ -125,11 +127,14 @@ def main() -> int:
 
     t26_def, _ = run_top_26(["--prefill-prefetch"])
     t26_pf, _ = run_top_26(["--prefill-cache-bias", "16.0", "--prefill-cache-bias-max", "4096", "--prefill-prefetch"])
-    t26_dec, _ = run_top_26(["--cache-bias", "16.0"])
-    t26_both, _ = run_top_26(["--cache-bias", "16.0", "--prefill-cache-bias", "16.0", "--prefill-cache-bias-max", "4096"])
     assert t26_pf != t26_def, ("26-token Metal prompt did not activate prefill_cache_bias in moe_rows()", t26_def, t26_pf)
-    assert t26_both != t26_dec, ("26-token Metal prompt prefill_cache_bias did not stay distinct from decode cache_bias", t26_dec, t26_both)
-    assert t26_both != t26_pf, ("decode cache_bias did not stay distinct from 26-token prefill_cache_bias", t26_pf, t26_both)
+    # Use --kv fp16 for the combined distinctness check so Q8_0 KV quantization steps on the tiny synthetic
+    # fixture do not mask the 1-expert routing delta (same as Section 3 above).
+    t26_pf_f16, _ = run_top_26(["--kv", "fp16", "--prefill-cache-bias", "16.0", "--prefill-cache-bias-max", "4096"])
+    t26_dec_f16, _ = run_top_26(["--kv", "fp16", "--cache-bias", "16.0"])
+    t26_both_f16, _ = run_top_26(["--kv", "fp16", "--cache-bias", "16.0", "--prefill-cache-bias", "16.0", "--prefill-cache-bias-max", "4096"])
+    assert t26_both_f16 != t26_dec_f16, ("26-token Metal prompt prefill_cache_bias did not stay distinct from decode cache_bias", t26_dec_f16, t26_both_f16)
+    assert t26_both_f16 != t26_pf_f16, ("decode cache_bias did not stay distinct from 26-token prefill_cache_bias", t26_pf_f16, t26_both_f16)
 
     # 6. Unsupported architecture rejects --prefill-cache-bias
     if lfm:
