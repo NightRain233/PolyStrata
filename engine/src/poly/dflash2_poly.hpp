@@ -118,6 +118,50 @@ public:
     bool context_async(const float* taps_dev, int64_t n, int64_t pos0, std::string& err);
     bool context_wait(std::string& err);
 
+#if defined(STRATA_GPU_METAL)
+    /// Pre-warm early context commit kernels & graphs on an idle device. Resets the ring after.
+    bool warm_commit(std::string& err);
+
+    /// Launch async context commit for `n` rows (`1..kMaxRows`) at `[pos0, pos0 + n)` from `taps_dev` on the
+    /// drafter's dedicated early-commit stream once `ev_after` fires, overlapping target LM head.
+    bool commit_after(void* ev_after, const float* taps_dev, int n, int64_t pos0, std::string& err);
+
+    /// Queue a stream-ordered wait on `stream` for any in-flight commit_after() before writing taps.
+    void wait_early_commit(void* stream);
+
+    /// Host-synchronize any in-flight commit_after() (no-op if idle).
+    bool early_commit_sync(std::string& err);
+
+    /// True when device-side token embedding (kDeviceBuf or kCallback) is bound so anchor can be read on GPU.
+    bool has_device_embed() const;
+
+    /// Single-sync verify+draft on `target_stream` (STRATA_METAL_DF2_FUSE_NEXT=1): evaluates greedy accept
+    /// from `d_picks` vs `d_win_tok` on GPU, commits accepted rows `[0..right]`, and drafts the next block.
+    bool draft_fused_after_window(const float* taps_dev, int t, const void* d_picks, const int32_t* d_win_tok,
+                                  int64_t pos0, void* target_stream, std::string& err);
+
+    /// Read fused draft results and optional accept count after `target_stream` has synchronized.
+    void read_fused_draft(int32_t* drafts, float* probs, int* right_out = nullptr,
+                          int32_t* anchor_out = nullptr) const;
+#else
+    bool warm_commit(std::string& err) {
+        err = "dflash2_poly: early commit not implemented on this backend";
+        return false;
+    }
+    bool commit_after(void*, const float*, int, int64_t, std::string& err) {
+        err = "dflash2_poly: early commit not implemented on this backend";
+        return false;
+    }
+    void wait_early_commit(void*) {}
+    bool early_commit_sync(std::string&) { return true; }
+    bool has_device_embed() const { return false; }
+    bool draft_fused_after_window(const float*, int, const void*, const int32_t*, int64_t, void*, std::string& err) {
+        err = "dflash2_poly: fused draft not implemented on this backend";
+        return false;
+    }
+    void read_fused_draft(int32_t*, float*, int*, int32_t*) const {}
+#endif
+
     /// Pre-capture CUDA/HIP graphs for n_new = 0..kMaxRows on the fixed device buffer `taps_dev` (typically landing()).
     bool prepare(const float* taps_dev, std::string& err);
 
