@@ -135,8 +135,17 @@ public:
                                                      uint64_t swap = 0) {
         return metal_small_ram_avail_from_vm(file_backed, total, wired, reclaim, comp, swap);
     }
+    using Engine::MetalVmStats;
     static size_t eval_small_ram_cap_for(uint64_t total, uint64_t swap, bool growing = true) {
         return metal_small_ram_cap_for(total, swap, growing);
+    }
+    static bool eval_swap_is_growing(const MetalVmStats& vm, uint64_t prev_swap, uint64_t low_swap) {
+        return metal_swap_is_growing(vm, prev_swap, low_swap);
+    }
+    static bool eval_pool_reseed_allowed(bool backed_off, size_t avail, size_t min_free, uint64_t total_ram,
+                                         const MetalVmStats& vm, uint64_t prev_swap, uint64_t low_swap,
+                                         const char** reason_out = nullptr) {
+        return metal_pool_reseed_allowed(backed_off, avail, min_free, total_ram, vm, prev_swap, low_swap, reason_out);
     }
     void set_reseed_fixture(size_t min_free, int64_t prows) {
         host_min_free_bytes_ = min_free;
@@ -146,7 +155,48 @@ public:
         layers_[0].moe = true;
         layers_[0].slot.assign(4, nullptr);
         prompt_use_.assign(4, 10.f);
+        pool_uncached_ = true;
+        rekeep_backed_off_ = false;
     }
+    void setup_bounded_reseed_pool(size_t min_free, size_t n_slots, size_t slot_bytes) {
+        set_reseed_fixture(min_free, 4096);
+        n_expert_ = (int) n_slots;
+        layers_[0].slot.assign(n_slots, nullptr);
+        layers_[0].gu_bytes = slot_bytes / 3;
+        layers_[0].u_bytes = slot_bytes / 3;
+        layers_[0].d_bytes = slot_bytes - 2 * (slot_bytes / 3);
+        layers_[0].gu_stride = layers_[0].gu_bytes;
+        layers_[0].u_stride = layers_[0].u_bytes;
+        dummy_exp_backing.assign(n_slots * slot_bytes, 0x5A);
+        layers_[0].exp_gate = dummy_exp_backing.data();
+        layers_[0].exp_up = dummy_exp_backing.data();
+        layers_[0].exp_down = dummy_exp_backing.data();
+        prompt_use_.assign(n_slots, 0.f);
+        for (size_t e = 0; e < n_slots; ++e) prompt_use_[e] = float(100 - e);
+        pool_sizes_.clear();
+        pool_sizes_.push_back({slot_bytes, 0, 0, n_slots, 0, 0, n_slots});
+        pool_size_of_.assign(layers_.size(), 0);
+        pool_bytes_ = n_slots * slot_bytes;
+        pool_ = std::make_unique<uint8_t[]>(pool_bytes_);
+        pool_of_.assign(layers_.size() * n_slots, -1);
+        pool_who_.assign(n_slots, -1);
+        pool_prot_.assign(n_slots, 0);
+        pool_pin_.assign(n_slots, 0);
+        pool_tick_.assign(n_slots, 0);
+        pool_ref_.assign(n_slots, 0);
+        pool_state_ = std::make_unique<std::atomic<uint8_t>[]>(n_slots);
+        for (size_t i = 0; i < n_slots; ++i) pool_state_[i].store(0, std::memory_order_relaxed);
+        if (!workers_) workers_ = std::make_shared<strata::poly::Workers>(1);
+    }
+    void set_swap_baseline(uint64_t prev_swap, uint64_t low_swap) {
+        metal_swap_prev_bytes_ = prev_swap;
+        metal_swap_low_bytes_ = low_swap;
+    }
+    uint64_t swap_prev() const { return metal_swap_prev_bytes_; }
+    uint64_t swap_low() const { return metal_swap_low_bytes_; }
+    bool rekeep_backed_off_flag() const { return rekeep_backed_off_; }
+    size_t last_reseed_fills() const { return last_pool_reseed_fills_; }
+    size_t last_reseed_bytes() const { return last_pool_reseed_bytes_; }
     void call_rekeep() { rekeep(); }
     void call_pool_reseed() { pool_reseed(); }
     uint64_t reseed_skips() const { return pool_reseed_skips_; }
@@ -5174,34 +5224,186 @@ int main() {
                 require(calm.mind() && calm.resizes == 2 && calm.resized_to == (cap16 - 2 * kGiB) - dense_b,
                         "growing 6.4 GiB swap must immediately enforce full -2 GiB trim");
 
-                // 9d. pool_reseed() pressure skip: avail < host_min_free_bytes_, swap >= 4 GiB, and rekeep() backoff.
+                // 9d. metal_pool_reseed_allowed() + rekeep()/pool_reseed() calm-swap alignment (89d1e5c):
+                //     allows calm static desktop swap < 6.5 GiB with reclaimable small_ram avail; blocks active swap
+                //     growth (+32 MiB jump / +128 MiB creep), >= 6.5 GiB ceiling, wired>55%, wired+comp>65%, low RAM,
+                //     and rekeep backoff; never mutates metal_swap_{prev,low}_bytes_; bounds fill bytes by RAM floor.
+                {
+                    const uint64_t wired55 = (total16 / 100) * 55 + ((total16 % 100) * 55) / 100;
+                    const char* why = nullptr;
+                    // Pure helper truth table
+                    const MemoryEngine::MetalVmStats vm_calm55 = {2600 * kMiB, 1900 * kMiB, 5 * kGiB, 5500 * kMiB, true};
+                    require(MemoryEngine::eval_pool_reseed_allowed(false, 4000 * kMiB, 1280 * kMiB, total16, vm_calm55,
+                                                                   UINT64_MAX, UINT64_MAX, &why) && why == nullptr,
+                            "calm 5.5 GiB swap with no baseline must allow pool_reseed");
+                    const MemoryEngine::MetalVmStats vm_calm64 = {2659 * kMiB, 1921 * kMiB, 5 * kGiB, calm_ceil - 1, true};
+                    require(MemoryEngine::eval_pool_reseed_allowed(false, 4000 * kMiB, 1280 * kMiB, total16, vm_calm64,
+                                                                   calm_ceil - 1, calm_ceil - 1, &why),
+                            "flat 6.5 GiB - 1 calm static swap must allow pool_reseed");
+                    // Exact 6.5 GiB ceiling -> blocked
+                    const MemoryEngine::MetalVmStats vm_ceil65 = {2 * kGiB, 1 * kGiB, 5 * kGiB, calm_ceil, true};
+                    require(!MemoryEngine::eval_pool_reseed_allowed(false, 4000 * kMiB, 1280 * kMiB, total16, vm_ceil65,
+                                                                    calm_ceil, calm_ceil, &why) &&
+                                why && std::strcmp(why, "swap>=6.5GiB") == 0,
+                            "swap >= 6.5 GiB must block pool_reseed");
+                    // Active +32 MiB jump boundary (exact +32 MiB allowed, +32 MiB + 1 blocked)
+                    const MemoryEngine::MetalVmStats vm_j32 = {2 * kGiB, 1 * kGiB, 5 * kGiB, 4 * kGiB + 32 * kMiB, true};
+                    require(MemoryEngine::eval_pool_reseed_allowed(false, 4000 * kMiB, 1280 * kMiB, total16, vm_j32,
+                                                                   4 * kGiB, 4 * kGiB, &why),
+                            "exact +32 MiB swap delta must stay allowed");
+                    const MemoryEngine::MetalVmStats vm_j32p = {2 * kGiB, 1 * kGiB, 5 * kGiB, 4 * kGiB + 32 * kMiB + 1, true};
+                    require(!MemoryEngine::eval_pool_reseed_allowed(false, 4000 * kMiB, 1280 * kMiB, total16, vm_j32p,
+                                                                    4 * kGiB, 4 * kGiB, &why) &&
+                                why && std::strcmp(why, "swap-growing") == 0,
+                            "+32 MiB + 1 swap jump must block pool_reseed");
+                    // Active +128 MiB creep boundary (exact +128 MiB allowed, +128 MiB + 1 blocked)
+                    const MemoryEngine::MetalVmStats vm_c128 = {2 * kGiB, 1 * kGiB, 5 * kGiB, 4 * kGiB + 128 * kMiB, true};
+                    require(MemoryEngine::eval_pool_reseed_allowed(false, 4000 * kMiB, 1280 * kMiB, total16, vm_c128,
+                                                                   4 * kGiB + 128 * kMiB, 4 * kGiB, &why),
+                            "exact +128 MiB swap creep must stay allowed");
+                    const MemoryEngine::MetalVmStats vm_c128p = {2 * kGiB, 1 * kGiB, 5 * kGiB, 4 * kGiB + 128 * kMiB + 1, true};
+                    require(!MemoryEngine::eval_pool_reseed_allowed(false, 4000 * kMiB, 1280 * kMiB, total16, vm_c128p,
+                                                                    4 * kGiB + 128 * kMiB + 1, 4 * kGiB, &why) &&
+                                why && std::strcmp(why, "swap-growing") == 0,
+                            "+128 MiB + 1 swap creep must block pool_reseed");
+                    // Overflow safety on UINT64_MAX - 10 baselines
+                    const MemoryEngine::MetalVmStats vm_ovf = {2 * kGiB, 1 * kGiB, 5 * kGiB, 4 * kGiB, true};
+                    require(!MemoryEngine::eval_swap_is_growing(vm_ovf, UINT64_MAX - 10, UINT64_MAX - 10),
+                            "swap growth check must not overflow near UINT64_MAX");
+                    // wired > 55% and wired + comp > 65%
+                    const MemoryEngine::MetalVmStats vm_w55 = {wired55 + 1, 0, 5 * kGiB, 0, true};
+                    require(!MemoryEngine::eval_pool_reseed_allowed(false, 4000 * kMiB, 1280 * kMiB, total16, vm_w55,
+                                                                    0, 0, &why) &&
+                                why && std::strcmp(why, "vm-pressure") == 0,
+                            "wired > 55% must block pool_reseed");
+                    const MemoryEngine::MetalVmStats vm_p65 = {limit65 - 2 * kGiB, 2 * kGiB + 1, 5 * kGiB, 0, true};
+                    require(!MemoryEngine::eval_pool_reseed_allowed(false, 4000 * kMiB, 1280 * kMiB, total16, vm_p65,
+                                                                    0, 0, &why) &&
+                                why && std::strcmp(why, "vm-pressure") == 0,
+                            "wired + comp > 65% must block pool_reseed");
+                    // low-ram and rekeep-shrunk
+                    require(!MemoryEngine::eval_pool_reseed_allowed(false, 854 * kMiB, 1280 * kMiB, total16, vm_calm55,
+                                                                    UINT64_MAX, UINT64_MAX, &why) &&
+                                why && std::strcmp(why, "low-ram") == 0,
+                            "avail < floor must block pool_reseed");
+                    require(!MemoryEngine::eval_pool_reseed_allowed(true, 4000 * kMiB, 1280 * kMiB, total16, vm_calm55,
+                                                                    UINT64_MAX, UINT64_MAX, &why) &&
+                                why && std::strcmp(why, "rekeep-shrunk") == 0,
+                            "rekeep_backed_off must block pool_reseed");
+                }
+
+                // Live MemoryEngine rekeep() + pool_reseed() checks
                 MemoryEngine rs;
                 rs.total_ram = total16;
                 rs.set_reseed_fixture(/*min_free=*/1280 * kMiB, /*prows=*/4096);
-                rs.host = 854 * kMiB; // below 1280 MiB floor (real user trace!)
+                rs.host = 854 * kMiB;   // low file-backed AND no small_host override -> below 1280 MiB floor
                 rs.mock_vm_stats = {2 * kGiB, 1 * kGiB, 4 * kGiB, 0, true};
                 rs.call_pool_reseed();
                 require(rs.current_prompt_rows() == 0 && rs.reseed_skips() == 1,
                         "pool_reseed() did not skip when avail < host_min_free_bytes_");
+                require(rs.swap_prev() == UINT64_MAX && rs.swap_low() == UINT64_MAX,
+                        "pool_reseed() must never seed or mutate metal_swap_{prev,low}_bytes_");
 
-                // High swap (>= 4 GiB) also skips pool_reseed() even if avail looks above floor.
+                // Calm 5.5 GiB static desktop swap with low file-backed host (850 MiB) but healthy small_ram avail
+                // (4000 MiB): BOTH rekeep() and pool_reseed() MUST succeed without skipping or mutating swap baseline!
                 rs.set_reseed_fixture(/*min_free=*/1280 * kMiB, /*prows=*/4096);
-                rs.host = 2048 * kMiB;
-                rs.mock_vm_stats = {2 * kGiB, 5 * kGiB, 4 * kGiB, 4 * kGiB, true};
+                rs.host = 850 * kMiB;
+                rs.small_host = 4000 * kMiB;
+                rs.mock_vm_stats = {2600 * kMiB, 1900 * kMiB, 5 * kGiB, 5500 * kMiB, true};
+                rs.call_rekeep();
+                require(!rs.rekeep_backed_off_flag(),
+                        "rekeep() must allow calm 5.5 GiB desktop swap with healthy small_ram avail");
                 rs.call_pool_reseed();
-                require(rs.current_prompt_rows() == 0 && rs.reseed_skips() == 2,
-                        "pool_reseed() did not skip under severe >= 4 GiB swap");
+                require(rs.current_prompt_rows() == 0 && rs.reseed_skips() == 1,
+                        "pool_reseed() must NOT skip under calm 5.5 GiB desktop swap");
+                require(rs.swap_prev() == UINT64_MAX && rs.swap_low() == UINT64_MAX,
+                        "allowed pool_reseed() must not mutate metal_swap_{prev,low}_bytes_");
 
-                // rekeep() shrinking under pressure sets backoff flag so subsequent pool_reseed() skips even if
+                // Swap >= 6.5 GiB blocks BOTH rekeep() and pool_reseed().
+                rs.set_reseed_fixture(/*min_free=*/1280 * kMiB, /*prows=*/4096);
+                rs.small_host = 4000 * kMiB;
+                rs.mock_vm_stats = {2 * kGiB, 1 * kGiB, 5 * kGiB, calm_ceil, true};
+                rs.call_rekeep();
+                require(rs.rekeep_backed_off_flag(), "rekeep() must back off under swap >= 6.5 GiB");
+                rs.call_pool_reseed();
+                require(rs.reseed_skips() == 2, "pool_reseed() must skip under swap >= 6.5 GiB");
+
+                // Actively growing swap (+64 MiB over baseline) blocks BOTH rekeep() and pool_reseed() without
+                // mutating the baseline (so metal_mind_memory() still observes the jump!).
+                rs.set_reseed_fixture(/*min_free=*/1280 * kMiB, /*prows=*/4096);
+                rs.set_swap_baseline(4 * kGiB, 4 * kGiB);
+                rs.small_host = 4000 * kMiB;
+                rs.mock_vm_stats = {2 * kGiB, 1 * kGiB, 5 * kGiB, 4 * kGiB + 64 * kMiB, true};
+                rs.call_rekeep();
+                require(rs.rekeep_backed_off_flag(), "rekeep() must back off under active swap growth");
+                rs.set_reseed_fixture(/*min_free=*/1280 * kMiB, /*prows=*/4096);
+                rs.call_pool_reseed();
+                require(rs.reseed_skips() == 3, "pool_reseed() must skip under active swap growth");
+                require(rs.swap_prev() == 4 * kGiB && rs.swap_low() == 4 * kGiB,
+                        "pool_reseed() must leave swap baseline untouched for metal_mind_memory()");
+
+                // wired + compressor > 65% blocks BOTH rekeep() and pool_reseed() even at 0 swap.
+                rs.set_reseed_fixture(/*min_free=*/1280 * kMiB, /*prows=*/4096);
+                rs.set_swap_baseline(0, 0);
+                rs.small_host = 4000 * kMiB;
+                rs.mock_vm_stats = {2500 * kMiB, 8500 * kMiB, 5 * kGiB, 0, true};
+                rs.call_rekeep();
+                require(rs.rekeep_backed_off_flag(), "rekeep() must back off when wired + comp > 65%");
+                rs.set_reseed_fixture(/*min_free=*/1280 * kMiB, /*prows=*/4096);
+                rs.call_pool_reseed();
+                require(rs.reseed_skips() == 4, "pool_reseed() must skip when wired + comp > 65%");
+
+                // rekeep() shrinking under low RAM sets backoff flag so subsequent pool_reseed() skips even if
                 // avail momentarily bounces above floor right after shrink_host_ram()!
                 rs.set_reseed_fixture(/*min_free=*/1280 * kMiB, /*prows=*/4096);
+                rs.small_host = std::nullopt;
                 rs.host = 854 * kMiB;
                 rs.mock_vm_stats = {2 * kGiB, 1 * kGiB, 4 * kGiB, 0, true};
                 rs.call_rekeep();
+                require(rs.rekeep_backed_off_flag(), "rekeep() must set backoff on low RAM");
                 rs.host = 1400 * kMiB; // rebounded right after shrink_host_ram()
                 rs.call_pool_reseed();
-                require(rs.current_prompt_rows() == 0 && rs.reseed_skips() == 3,
+                require(rs.current_prompt_rows() == 0 && rs.reseed_skips() == 5,
                         "pool_reseed() ran right after rekeep() backed off under host RAM pressure");
+
+                // Bounded fill test: avail - sum(fill_bytes) >= host_min_free_bytes_!
+                // 4 slots x 1 MiB each, floor = 1280 MiB, small_host = 1282 MiB -> fill_budget = 2 MiB -> fills <= 2!
+                MemoryEngine bf;
+                bf.total_ram = total16;
+                bf.setup_bounded_reseed_pool(/*min_free=*/1280 * kMiB, /*n_slots=*/4, /*slot_bytes=*/size_t(1) << 20);
+                bf.host = 850 * kMiB;
+                bf.small_host = 1282 * kMiB;
+                bf.mock_vm_stats = {2600 * kMiB, 1900 * kMiB, 5 * kGiB, 5500 * kMiB, true};
+                bf.call_pool_reseed();
+                require(bf.reseed_skips() == 0, "bounded calm-swap pool_reseed() must not skip");
+                require(bf.last_reseed_fills() == 2 && bf.last_reseed_bytes() == (size_t(2) << 20),
+                        "pool_reseed() must cap fill bytes so avail - fill_bytes >= host_min_free_bytes_");
+
+                // 9e. 16 GiB Metal --prompt-batch 512 permanent scratch/MMQ/pinned budget audit (Qwen4-35B-A3B):
+                //     Metal has vmm_=false (prompt_lends_=false, two_scratch_=false), so rows_=512 adds ~148-151 MiB
+                //     permanent scratch over rows_=256 (alloc() precedes fill_expert_cache(), so metal_small_ram_cap
+                //     accounts for it automatically). Verify clean & calm-6.4 GiB-swap expert counts stay healthy.
+                {
+                    const size_t n256 = 256, n512 = 512;
+                    // Per-token permanent Qwen4-35B-A3B Metal scratch/MMQ/pinned bytes:
+                    // shared_scratch (~109 KiB/tok) + Qwen4::assign_scratch (~218.5 KiB/tok)
+                    // + MMQ prompt bufs (~166 KiB/tok worst-case mixed) + state/xq/q8/h_* (~106 KiB/tok) ~= 600 KiB/tok.
+                    const size_t bytes_per_tok = size_t(600) << 10;
+                    const size_t delta_512 = (n512 - n256) * bytes_per_tok;   // ~150 MiB
+                    require(delta_512 <= (size_t(155) << 20), "--prompt-batch 512 delta exceeded 155 MiB");
+                    const size_t fixed_non_kv_512 = (size_t(1750) << 20) + delta_512;
+                    const size_t non_expert_512 = fixed_non_kv_512 + 3 * (size_t(66) << 20) + 3 * (size_t(33) << 20) +
+                                                  30 * (size_t(4) << 20) + (size_t(450) << 20) + (size_t(196) << 20);
+                    const size_t avg_exp = size_t(1100) << 10;
+                    const size_t clean_vram_exp = (cap16 > non_expert_512 ? cap16 - non_expert_512 : 0) / avg_exp;
+                    const size_t calm64_cap = MemoryEngine::eval_small_ram_cap_for(total16, calm_ceil - 1, false);
+                    const size_t calm64_vram_exp =
+                        (calm64_cap > non_expert_512 ? calm64_cap - non_expert_512 : 0) / avg_exp;
+                    require(clean_vram_exp >= 4350,
+                            "--prompt-batch 512 on clean 16 GiB Mac must leave >= 4,350 VRAM experts");
+                    require(calm64_vram_exp >= 3650,
+                            "--prompt-batch 512 under calm 6.4 GiB swap must leave >= 3,650 VRAM experts");
+                }
             }
         }
         std::puts("Metal KV growth, rollback, graphs, sequences and memory reserve: OK");

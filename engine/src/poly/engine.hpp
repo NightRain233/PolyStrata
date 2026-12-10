@@ -171,6 +171,9 @@ struct Options {
     float skip_weight = 0;        ///< in place of tail_skip: a routed expert outside VRAM whose router weight is under
                                   ///< this share of its token's experts' weight, for every token of the call, is left
                                   ///< out (--skip-weight); 0: tail_skip decides
+    float prefill_skip_weight = -1.f; ///< opt-in prefill tail-cold pruning threshold (--prefill-skip-weight): -1 (default)
+                                      ///< inherits skip_weight when pbias is active; 0 disables prefill pruning; (0, 1)
+                                      ///< prunes cold experts at rank >= max(2, cache_bias_from_rank) on ALL batched prefills
     bool tail_renorm = false;     ///< opt-in: renormalize surviving experts' weights after cold-miss / rank pruning
                                   ///< to preserve original routing weight sum (--tail-renorm, STRATA_TAIL_RENORM=1;
                                   ///< false: keep router weights unchanged, byte-identical default path)
@@ -189,8 +192,8 @@ struct Options {
                                   ///< picks
     float prefill_cache_bias = 0.f;      ///< opt-in short-increment prefill cache bias added to VRAM-resident experts
                                          ///< when total unread prompt tokens <= prefill_cache_bias_max (--prefill-cache-bias)
-    int prefill_cache_bias_max = 256;    ///< max unread prompt tokens for prefill_cache_bias (kStageRows..4096;
-                                         ///< --prefill-cache-bias-max)
+    int prefill_cache_bias_max = 256;    ///< max unread prompt tokens for prefill_cache_bias (0 = unlimited, or
+                                         ///< kStageRows..kPrefillBiasMaxTokens; --prefill-cache-bias-max)
     bool prefill_prefetch = false;       ///< opt-in async page prefetch advisory for cold prefill experts (--prefill-prefetch)
     int cache_bias_from_rank = 0; ///< opt-in rank-gated --cache-bias (--cache-bias-from-rank K): keep Top-K [0..K-1]
                                   ///< completely unbiased and apply cache/consensus bias only to tail slots k >= K;
@@ -411,9 +414,11 @@ public:
         if (prompt_lends_) lend_prompt();
     }
 
-    static constexpr int kPrefillBiasMinTokens = 32;   ///< matches runtime.hpp's kStageRows
+    static constexpr int kPrefillBiasMinTokens = 32;        ///< matches runtime.hpp's kStageRows
+    static constexpr int kPrefillBiasMaxTokens = 1048576;   ///< upper bound for --prefill-cache-bias-max (0 = unlimited)
     float prefill_cache_bias() const { return opt_.prefill_cache_bias; }
     int prefill_cache_bias_max() const { return opt_.prefill_cache_bias_max; }
+    float prefill_skip_weight() const { return opt_.prefill_skip_weight; }
     bool prefill_prefetch() const { return opt_.prefill_prefetch; }
 
     /// Request-level unread prompt token scope for opt-in short-increment prefill cache bias (propagates to next_).
@@ -1104,7 +1109,9 @@ protected:
     void sync_prefill_bias();
     void route_prefill_cached(const Layer& L, int il, const float* scores, int32_t token, float bias, int* ids,
                               float* w, float* tmp, float* biased_buf) const;
-    int64_t prune_prefill_tail_cold(const Layer& L, int il, int n, int32_t* ids, float* w) const;
+    float effective_prefill_skip_weight(bool pbias) const noexcept;
+    int64_t prune_prefill_tail_cold(const Layer& L, int il, int n, int32_t* ids, float* w,
+                                    float threshold = -1.f) const;
     static bool prefill_spare_cpu_enabled(bool sme_eligible, bool ahead, float cpu_share,
                                           bool all_cached, bool metal_ring) noexcept;
     void prefetch_expert_pages(const Layer& L, const int32_t* experts, int m) const;
@@ -1116,6 +1123,14 @@ protected:
     bool ring_plan(int* half);
     void reset_call_state();
 #if defined(STRATA_GPU_METAL)
+    struct StageCopyItem {
+        int32_t expert = 0;
+        int32_t j = 0;
+    };
+    static bool parse_metal_stage_sort_env(const char* raw);
+    static int parse_metal_stagers_env(const char* raw);
+    void metal_stage_copy(const Layer& L, int il, const int32_t* experts, int m, uint8_t* dst, Workers& pool,
+                          std::vector<StageCopyItem>& scratch_order) const;
     struct MetalStageJob {
         const Layer* L = nullptr;
         int il = -1;
@@ -1274,6 +1289,16 @@ protected:
         uint64_t swap_used_bytes = 0);
     static size_t metal_small_ram_cap_for(uint64_t total_ram, uint64_t swap_used_bytes,
                                           bool swap_growing = true) noexcept;
+    static bool metal_swap_is_growing(const MetalVmStats& vm, uint64_t prev_swap_bytes,
+                                      uint64_t low_swap_bytes) noexcept;
+    static bool metal_pool_reseed_allowed(bool rekeep_backed_off,
+                                          size_t avail_bytes,
+                                          size_t host_min_free_bytes,
+                                          uint64_t total_ram,
+                                          const MetalVmStats& vm,
+                                          uint64_t prev_swap_bytes,
+                                          uint64_t low_swap_bytes,
+                                          const char** reason_out = nullptr) noexcept;
     bool metal_predict_partial_cache() const;
     bool metal_ram_experts_conflict() const;
     virtual std::optional<uint64_t> metal_host_available() const;
@@ -1308,18 +1333,20 @@ protected:
         float share = 0.25f;
         int min_rows = 24;
         bool fp32 = false;
+        bool long_prefill = false;
     };
     static bool metal_cpu_has_sme();
     static SmePrefillEnv parse_sme_prefill_env(const char* env_val, bool has_sme,
                                                const char* share_env = nullptr,
                                                const char* min_rows_env = nullptr,
-                                               const char* fp32_env = nullptr);
+                                               const char* fp32_env = nullptr,
+                                               const char* long_env = nullptr);
     static SmePrefillEnv read_sme_prefill_env();
     bool sme_prefill_eligible_for(const SmePrefillEnv& cfg, int n, bool pbias, bool ahead,
                                   int gu_type, int u_type, int d_type) const noexcept;
     int select_sme_prefill_experts(const Layer& L, int il, const SmePrefillEnv& sme_env, int rr, int n_ahead);
     std::unique_ptr<SmePrefillRunner> sme_runner_;
-    std::vector<uint8_t> on_sme_;
+    std::vector<uint8_t> on_sme_, sme_in_ahead_;
     std::vector<int32_t> sme_cand_, sme_experts_, sme_off_, sme_cur_, sme_tok_rows_;
     std::vector<float> sme_tok_weights_;
     std::vector<SmeExpertJob> sme_jobs_;
@@ -1777,6 +1804,10 @@ protected:
     bool mstage_ev_recorded_[2] = {false, false}; ///< main thread only: ev_slot_free_[slot] pending GPU completion
     bool mstage_need_ev_free_ = false;            ///< main thread only: non-ring moe_rows() used stage_ since last sync
     int read_next_moe_il_ = -1;                   ///< main thread only: next MoE layer for cross-layer pre-staging on last pack
+    int metal_stagers_ = 4;                       ///< opt-in STRATA_METAL_STAGERS (1..16, default 4)
+    bool metal_stage_sort_ = false;               ///< opt-in STRATA_METAL_STAGE_SORT=1 (sorted tensor-phase staging)
+    std::vector<StageCopyItem> mstage_order_;     ///< mstage_thread_ only: reusable sorted staging order buffer
+    std::vector<StageCopyItem> stage_order_;      ///< stage() caller only: reusable sorted staging order buffer
 #endif
     void* ev_hr_ = nullptr;                       ///< marks the card's last read of h_r_ slot 0 by draft_input()/draft_rows_of()
     void* ev_hr_alt_ = nullptr;                   ///< marks the card's last read of h_r_ slot 1 by ping-pong draft_rows_of()
@@ -1926,6 +1957,8 @@ protected:
     int64_t prompt_rows_ = 0;
     bool rekeep_backed_off_ = false;      ///< set by rekeep() when host RAM pressure triggered shrink_host_ram()
     uint64_t pool_reseed_skips_ = 0;      ///< diagnostic counter: pool_reseed() skipped under host RAM/swap pressure
+    size_t last_pool_reseed_fills_ = 0;   ///< diagnostic: expert count filled by most recent pool_reseed()
+    size_t last_pool_reseed_bytes_ = 0;   ///< diagnostic: bytes filled by most recent pool_reseed()
     void pool_reseed();
     // Read ahead: moe_router() also scores the next MoE layer's router on this layer's input (on the card, copied to
     // h_ahead_ before ev_, a part of a window apiece, as ev_row_; a head recorded as a graph copies it too), and

@@ -69,14 +69,26 @@ public:
         opt_.cache_bias = dec_bias;
         opt_.cache_bias_from_rank = bias_from_rank;
     }
-    void set_skip_weight(float sw, bool renorm = true, int from_rank = 2) {
+    void set_skip_weight(float sw, bool renorm = true, int from_rank = 2, float pf_sw = -1.f) {
         opt_.skip_weight = sw;
+        opt_.prefill_skip_weight = pf_sw;
         opt_.tail_renorm = renorm;
         opt_.cache_bias_from_rank = from_rank;
     }
-    int64_t call_prune_prefill_tail_cold(int il, int n, int32_t* ids, float* w) const {
-        return prune_prefill_tail_cold(layers_[(size_t) il], il, n, ids, w);
+    float check_effective_prefill_skip_weight(bool pbias) const {
+        return effective_prefill_skip_weight(pbias);
     }
+    int64_t call_prune_prefill_tail_cold(int il, int n, int32_t* ids, float* w, float threshold = -1.f) const {
+        return prune_prefill_tail_cold(layers_[(size_t) il], il, n, ids, w, threshold);
+    }
+#if defined(STRATA_GPU_METAL)
+    static bool test_parse_stage_sort(const char* raw) { return parse_metal_stage_sort_env(raw); }
+    static int test_parse_stagers(const char* raw) { return parse_metal_stagers_env(raw); }
+    void set_metal_stage_sort(bool on) { metal_stage_sort_ = on; }
+    void call_metal_stage_copy(const Layer& L, int il, const int32_t* experts, int m, uint8_t* dst, Workers& pool) {
+        metal_stage_copy(L, il, experts, m, dst, pool, stage_order_);
+    }
+#endif
     static bool check_spare_cpu(bool sme_eligible, bool ahead, float cpu_share,
                                 bool all_cached, bool metal_ring) {
         return prefill_spare_cpu_enabled(sme_eligible, ahead, cpu_share, all_cached, metal_ring);
@@ -116,8 +128,9 @@ public:
     void set_host_pages_dropped(bool v) { host_pages_dropped_ = v; }
 #if defined(STRATA_GPU_METAL) && defined(STRATA_HAS_METAL_SME)
     static SmePrefillEnv test_parse_sme(const char* en, bool has_sme,
-                                        const char* sh = nullptr, const char* mr = nullptr, const char* f32 = nullptr) {
-        return parse_sme_prefill_env(en, has_sme, sh, mr, f32);
+                                        const char* sh = nullptr, const char* mr = nullptr,
+                                        const char* f32 = nullptr, const char* lng = nullptr) {
+        return parse_sme_prefill_env(en, has_sme, sh, mr, f32, lng);
     }
     bool test_sme_eligible(const SmePrefillEnv& cfg, int n, bool pbias, bool ahead, int qtype = 8) const {
         return sme_prefill_eligible_for(cfg, n, pbias, ahead, qtype, qtype, qtype);
@@ -1093,6 +1106,200 @@ void test_metal_ring_disables_legacy_spare() {
     std::printf("  [PASS] test_metal_ring_disables_legacy_spare\n");
 }
 
+void test_metal_stage_sort_and_stagers() {
+#if defined(STRATA_GPU_METAL)
+    // 1. Env parsers: valid defaults/values + invalid throw
+    require(!PrefillTestEngine::test_parse_stage_sort(nullptr), "unset STAGE_SORT -> false");
+    require(!PrefillTestEngine::test_parse_stage_sort(""), "empty STAGE_SORT -> false");
+    require(!PrefillTestEngine::test_parse_stage_sort("0"), "STAGE_SORT=0 -> false");
+    require(!PrefillTestEngine::test_parse_stage_sort("off"), "STAGE_SORT=off -> false");
+    require(!PrefillTestEngine::test_parse_stage_sort("FALSE"), "STAGE_SORT=FALSE -> false");
+    require(PrefillTestEngine::test_parse_stage_sort("1"), "STAGE_SORT=1 -> true");
+    require(PrefillTestEngine::test_parse_stage_sort("on"), "STAGE_SORT=on -> true");
+    require(PrefillTestEngine::test_parse_stage_sort("True"), "STAGE_SORT=True -> true");
+    for (const char* bad : {"2", "-1", "yes", "abc"}) {
+        bool threw = false;
+        try { (void) PrefillTestEngine::test_parse_stage_sort(bad); } catch (const std::runtime_error&) { threw = true; }
+        require(threw, "invalid STRATA_METAL_STAGE_SORT must throw");
+    }
+
+    require(PrefillTestEngine::test_parse_stagers(nullptr) == 4, "unset STAGERS -> 4");
+    require(PrefillTestEngine::test_parse_stagers("") == 4, "empty STAGERS -> 4");
+    require(PrefillTestEngine::test_parse_stagers("1") == 1, "STAGERS=1 -> 1");
+    require(PrefillTestEngine::test_parse_stagers("8") == 8, "STAGERS=8 -> 8");
+    require(PrefillTestEngine::test_parse_stagers("16") == 16, "STAGERS=16 -> 16");
+    for (const char* bad : {"0", "-1", "17", "100", "abc", "4x"}) {
+        bool threw = false;
+        try { (void) PrefillTestEngine::test_parse_stagers(bad); } catch (const std::runtime_error&) { threw = true; }
+        require(threw, "invalid STRATA_METAL_STAGERS must throw");
+    }
+
+    // 2. Bit-identical staging output: unsorted vs sorted across m=0, m=1, random order + duplicate expert IDs,
+    //    with 1, 4, and 8 worker threads!
+    PrefillTestEngine eng;
+    Layer& L = eng.layer_mut(0);
+    L.gu_bytes = 512;
+    L.u_bytes = 512;
+    L.d_bytes = 768;
+    L.gu_stride = 512;
+    L.u_stride = 512;
+    L.gu_step = 1024;
+    std::vector<uint8_t> gate_mem((size_t) PrefillTestEngine::kExperts * L.gu_stride);
+    std::vector<uint8_t> up_mem((size_t) PrefillTestEngine::kExperts * L.u_stride);
+    std::vector<uint8_t> down_mem((size_t) PrefillTestEngine::kExperts * L.d_bytes);
+    for (size_t i = 0; i < gate_mem.size(); ++i) gate_mem[i] = (uint8_t) ((i * 131 + 17) & 0xFF);
+    for (size_t i = 0; i < up_mem.size(); ++i) up_mem[i] = (uint8_t) ((i * 73 + 53) & 0xFF);
+    for (size_t i = 0; i < down_mem.size(); ++i) down_mem[i] = (uint8_t) ((i * 29 + 97) & 0xFF);
+    L.exp_gate = gate_mem.data();
+    L.exp_up = up_mem.data();
+    L.exp_down = down_mem.data();
+
+    const std::vector<std::vector<int32_t>> cases = {
+        {},
+        {7},
+        {31, 3, 19, 0, 63, 12, 3, 45, 7, 19, 2, 58},   // unsorted + duplicate expert IDs (3, 19)
+    };
+    for (int n_th : {1, 4, 8}) {
+        Workers pool(n_th);
+        for (const auto& ex : cases) {
+            const int m = (int) ex.size();
+            const size_t down_at = (((size_t) m * L.gu_step) + 255) / 256 * 256;
+            const size_t buf_sz = down_at + (size_t) m * L.d_bytes + strata::poly::kTail;
+            std::vector<uint8_t> ref(buf_sz, 0xCC), sorted(buf_sz, 0xCC);
+            eng.set_metal_stage_sort(false);
+            eng.call_metal_stage_copy(L, 0, ex.data(), m, ref.data(), pool);
+            eng.set_metal_stage_sort(true);
+            eng.call_metal_stage_copy(L, 0, ex.data(), m, sorted.data(), pool);
+            require(ref == sorted, "STRATA_METAL_STAGE_SORT=1 must produce bit-identical staged buffer");
+            // Tail kTail zero padding check
+            for (size_t z = down_at + (size_t) m * L.d_bytes; z < buf_sz; ++z) {
+                require(sorted[z] == 0, "kTail padding after staged down matrices must be zeroed");
+            }
+        }
+    }
+    std::printf("  [PASS] test_metal_stage_sort_and_stagers\n");
+#endif
+}
+
+void test_long_prefill_bias_max_and_prefill_skip_weight() {
+    PrefillTestEngine eng;
+    Layer& L = eng.layer_mut(0);
+    uint8_t dummy_slot = 1;
+    L.slot[0] = &dummy_slot;
+    L.slot[2] = &dummy_slot;
+
+    // 1. --prefill-cache-bias-max 0 (unlimited) and 1048576
+    eng.set_options(/*pf_bias=*/1.0f, /*pf_max=*/0, /*pf_prefetch=*/false);
+    eng.set_prefill_scope(100000);
+    require(eng.check_active(512), "prefill_cache_bias_max=0 must activate pbias for unlimited unread tokens");
+    eng.set_prefill_scope(0);
+    require(!eng.check_active(512), "prefill_scope=0 must still keep pbias inactive even when max=0");
+
+    eng.set_options(/*pf_bias=*/1.0f, /*pf_max=*/Engine::kPrefillBiasMaxTokens, /*pf_prefetch=*/false);
+    eng.set_prefill_scope(Engine::kPrefillBiasMaxTokens);
+    require(eng.check_active(512), "scope == 1048576 with max=1048576 must activate pbias");
+    eng.set_prefill_scope(Engine::kPrefillBiasMaxTokens + 1);
+    require(!eng.check_active(512), "scope == 1048577 with max=1048576 must deactivate pbias");
+
+    // 2. effective_prefill_skip_weight(pbias):
+    //    -1 (default) inherits skip_weight ONLY when pbias==true;
+    //    0 disables prefill pruning even when pbias==true and skip_weight > 0;
+    //    >0 enables prefill pruning on ALL batched prefills (pbias==true AND pbias==false).
+    eng.set_skip_weight(/*sw=*/0.05f, /*renorm=*/true, /*from_rank=*/2, /*pf_sw=*/-1.f);
+    require(std::fabs(eng.check_effective_prefill_skip_weight(true) - 0.05f) < 1e-6f,
+            "default prefill_skip_weight=-1 must inherit skip_weight when pbias active");
+    require(eng.check_effective_prefill_skip_weight(false) == 0.f,
+            "default prefill_skip_weight=-1 must stay 0 on unbiased long prefill (byte-identical)");
+
+    eng.set_skip_weight(/*sw=*/0.05f, /*renorm=*/true, /*from_rank=*/2, /*pf_sw=*/0.f);
+    require(eng.check_effective_prefill_skip_weight(true) == 0.f &&
+                eng.check_effective_prefill_skip_weight(false) == 0.f,
+            "prefill_skip_weight=0 must disable prefill pruning even when skip_weight > 0");
+
+    eng.set_skip_weight(/*sw=*/0.f, /*renorm=*/true, /*from_rank=*/2, /*pf_sw=*/0.04f);
+    require(std::fabs(eng.check_effective_prefill_skip_weight(true) - 0.04f) < 1e-6f &&
+                std::fabs(eng.check_effective_prefill_skip_weight(false) - 0.04f) < 1e-6f,
+            "explicit prefill_skip_weight > 0 must activate on both pbias and long unbiased prefills");
+
+    // Explicit threshold passed into prune_prefill_tail_cold works even when opt_.skip_weight == 0!
+    std::vector<int32_t> ids = {1, 3, 0, 5, 2, 7, 9, 11};
+    std::vector<float> w = {0.01f, 0.01f, 0.02f, 0.50f, 0.01f, 0.40f, 0.03f, 0.02f};
+    const int64_t dropped = eng.call_prune_prefill_tail_cold(0, 1, ids.data(), w.data(), 0.04f);
+    require(dropped == 2 && ids[0] == 1 && ids[1] == 3 && ids[2] == 0 && ids[4] == 2 &&
+                ids[6] == -1 && ids[7] == -1 && w[6] == 0.f && w[7] == 0.f,
+            "prune_prefill_tail_cold(threshold=0.04) must prune tail cold picks while protecting Top-2 & VRAM");
+    float sum = 0.f;
+    for (float v : w) sum += v;
+    require(std::fabs(sum - 1.0f) < 1e-5f, "tail_renorm must preserve total weight sum with prefill_skip_weight");
+    std::printf("  [PASS] test_long_prefill_bias_max_and_prefill_skip_weight\n");
+}
+
+void test_metal_sme_long_prefill() {
+#if defined(STRATA_GPU_METAL) && defined(STRATA_HAS_METAL_SME)
+    // 1. Env parsing
+    const auto def_cfg = PrefillTestEngine::test_parse_sme(nullptr, /*has_sme=*/true);
+    require(def_cfg.enabled && def_cfg.auto_mode && !def_cfg.long_prefill, "default SME_LONG must be false");
+    const auto lng_cfg = PrefillTestEngine::test_parse_sme(nullptr, /*has_sme=*/true, nullptr, nullptr, nullptr, "1");
+    require(lng_cfg.enabled && lng_cfg.auto_mode && lng_cfg.long_prefill, "SME_LONG=1 on M4 must enable long_prefill");
+    const auto lng_off_sme0 = PrefillTestEngine::test_parse_sme("0", /*has_sme=*/true, nullptr, nullptr, nullptr, "1");
+    require(!lng_off_sme0.enabled, "STRATA_METAL_SME_PREFILL=0 must override STRATA_METAL_SME_LONG=1");
+    const auto lng_m3 = PrefillTestEngine::test_parse_sme(nullptr, /*has_sme=*/false, nullptr, nullptr, nullptr, "1");
+    require(!lng_m3.enabled, "non-SME M1-M3 must stay OFF even with STRATA_METAL_SME_LONG=1");
+    bool threw = false;
+    try { (void) PrefillTestEngine::test_parse_sme(nullptr, true, nullptr, nullptr, nullptr, "2"); }
+    catch (const std::runtime_error&) { threw = true; }
+    require(threw, "invalid STRATA_METAL_SME_LONG must throw");
+
+    // 2. Eligibility for long prefills (n >= 64, including ahead==true & scope > 1024)
+    PrefillTestEngine eng;
+    eng.set_prefill_scope(10000);
+    // Default (long_prefill=false): long unbiased / ahead prefill stays ineligible
+    require(!eng.test_sme_eligible(def_cfg, /*n=*/256, /*pbias=*/false, /*ahead=*/true, /*IQ3_XXS=*/18),
+            "default auto-SME must stay off for 10K ahead prefill");
+    // SME_LONG=1: eligible for n >= 64 (incl. IQ3_XXS = 18, ahead = true, pbias = false)
+    require(eng.test_sme_eligible(lng_cfg, /*n=*/64, /*pbias=*/false, /*ahead=*/true, /*IQ3_XXS=*/18),
+            "SME_LONG=1 must activate at n=64 on IQ3_XXS ahead prefill");
+    require(eng.test_sme_eligible(lng_cfg, /*n=*/512, /*pbias=*/false, /*ahead=*/true, /*IQ3_XXS=*/18),
+            "SME_LONG=1 must activate at n=512 on IQ3_XXS ahead prefill");
+    require(!eng.test_sme_eligible(lng_cfg, /*n=*/63, /*pbias=*/false, /*ahead=*/true, /*IQ3_XXS=*/18),
+            "SME_LONG=1 must stay off below n=64 when !pbias");
+
+    // 3. Selection with n_ahead > 0:
+    //    - NEVER steals hot VRAM experts L.slot[e] (0..7)
+    //    - Strictly excludes ALL L.ahead experts (both RAM-cold e=10 and disk-only e=20)
+    //    - Prioritizes RAM-cold spillover (e=11,12) before disk-only spillover (e=21..45)
+    //    - Enforces disk_exp_cap <= 16 and disk_row_cap <= target_rows / 2
+    Layer& L = eng.layer_mut(0);
+    void* dev_slot = eng.test_dmalloc(64);
+    for (int e = 0; e < 8; ++e) L.slot[(size_t) e] = static_cast<uint8_t*>(dev_slot);
+    L.ahead = {10, 20};   // e=10 is RAM-cold in L.ahead; e=20 is disk-only in L.ahead
+    std::vector<int> counts((size_t) PrefillTestEngine::kExperts, 0);
+    for (int e = 0; e < 8; ++e) counts[(size_t) e] = 80;
+    counts[10] = 30;  // RAM-cold IN L.ahead -> must be excluded
+    counts[11] = 4;   // RAM-cold spillover -> picked 2nd
+    counts[12] = 9;   // RAM-cold spillover -> picked 1st
+    counts[20] = 40;  // disk-only IN L.ahead -> must be excluded
+    for (int e = 25; e < 50; ++e) counts[(size_t) e] = 8;   // 25 disk-only spillover experts
+
+    eng.setup_sme_select_fixture(0, counts, {10, 11, 12});
+    // rr = 4096 (512 * 8) -> target_rows = 614, disk_row_cap = 307, disk_exp_cap = 16
+    const int picked = eng.call_select_sme(0, lng_cfg, /*rr=*/4096, /*n_ahead=*/2);
+    const auto& on_sme = eng.get_on_sme();
+    const auto& exps = eng.get_sme_experts();
+    require(picked > 0, "SME_LONG selection must pick spillover cold experts");
+    for (int e = 0; e < 8; ++e) require(on_sme[(size_t) e] == 0, "SME_LONG MUST NEVER steal hot VRAM expert");
+    require(on_sme[10] == 0 && on_sme[20] == 0, "SME_LONG MUST exclude all L.ahead experts");
+    require(exps.size() >= 2 && exps[0] == 12 && exps[1] == 11,
+            "SME_LONG must prioritize RAM-cold spillover before disk-only spillover, largest count first");
+    int disk_exps = 0;
+    for (int32_t e : exps) {
+        if (e != 11 && e != 12) ++disk_exps;
+    }
+    require(disk_exps <= 16, "SME_LONG must cap disk-only spillover experts <= 16 per layer");
+    std::printf("  [PASS] test_metal_sme_long_prefill\n");
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -1108,6 +1315,9 @@ int main() {
     test_auto_sme_never_steals_hot_and_cold_thresholds();
     test_pbias_prefill_skip_weight_and_tail_renorm();
     test_metal_ring_disables_legacy_spare();
+    test_metal_stage_sort_and_stagers();
+    test_long_prefill_bias_max_and_prefill_skip_weight();
+    test_metal_sme_long_prefill();
     std::printf("prefill_ttft_test: ALL PASSED\n");
     return 0;
 }

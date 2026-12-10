@@ -229,6 +229,146 @@ def main() -> int:
     assert o_pb_sme_auto == o_pb_sme0, (o_pb_sme0, o_pb_sme_auto)
     assert r_pb_unset.stdout.strip() == o_pb_sme0, (o_pb_sme0, r_pb_unset.stdout.strip())
 
+    # 9. P0-1 opt-in Metal sorted/parallel staging (STRATA_METAL_STAGE_SORT=1 + STRATA_METAL_STAGERS=1,4,8):
+    #    100% bit-identical logits/tokens vs default on both --stage-ring 1 and --stage-ring 0, plus invalid env error.
+    def run_320_env(extra_args: list[str], extra_env: dict[str, str]) -> tuple[list[str], str, str]:
+        e = dict(env)
+        e.update(extra_env)
+        r = subprocess.run(
+            [exe, "--model", qwen, "--tokens", toks_320, "--max-new", "4", "--max-context", "512",
+             "--prompt-batch", "64", "--stage-ahead", "64", "--threads", "2", "--no-draft", "--top-probs", "3",
+             *extra_args],
+            text=True, capture_output=True, env=e, timeout=60,
+        )
+        assert r.returncode == 0, r.stderr
+        tops = [l for l in r.stderr.splitlines() if l.startswith("top ")]
+        return tops, r.stdout.strip(), r.stderr
+
+    t_sdef, o_sdef, err_sdef = run_320_env(["--stage-ring", "1"], {})
+    assert "Metal staging opt:" not in err_sdef, err_sdef
+    for stagers in ("1", "4", "8"):
+        t_ss, o_ss, err_ss = run_320_env(["--stage-ring", "1"],
+                                         {"STRATA_METAL_STAGE_SORT": "1", "STRATA_METAL_STAGERS": stagers})
+        assert t_ss == t_sdef and o_ss == o_sdef, (stagers, t_ss, t_sdef)
+        assert f"stage_sort=on stagers={stagers}" in err_ss, err_ss
+    t_ss0, o_ss0, _ = run_320_env(["--stage-ring", "0"], {"STRATA_METAL_STAGE_SORT": "1", "STRATA_METAL_STAGERS": "8"})
+    assert t_ss0 == t_sdef and o_ss0 == o_sdef, (t_ss0, t_sdef)
+
+    for bad_env in (
+        {"STRATA_METAL_STAGERS": "0"},
+        {"STRATA_METAL_STAGERS": "17"},
+        {"STRATA_METAL_STAGERS": "abc"},
+        {"STRATA_METAL_STAGE_SORT": "2"},
+        {"STRATA_METAL_SME_LONG": "2"},
+    ):
+        e = dict(env)
+        e.update(bad_env)
+        r_bad = subprocess.run(
+            [exe, "--model", qwen, "--tokens", toks_64, "--max-new", "1", "--max-context", "256",
+             "--prompt-batch", "64", "--threads", "2", "--no-draft"],
+            text=True, capture_output=True, env=e, timeout=60,
+        )
+        assert r_bad.returncode != 0, f"expected failure for {bad_env}"
+
+    # 10. P0-1 --prefill-cache-bias-max 0 (unlimited) + --prefill-skip-weight on unbiased long prefill (route_card=true):
+    t_pb0, o_pb0, _ = run_320_env(["--kv", "fp16", "--prefill-cache-bias", "16.0", "--prefill-cache-bias-max", "0"], {})
+    t_pb48, _, _ = run_320_env(["--kv", "fp16", "--prefill-cache-bias", "16.0", "--prefill-cache-bias-max", "48"], {})
+    t_nopb, _, _ = run_320_env(["--kv", "fp16"], {})
+    assert t_pb48 == t_nopb and t_pb0 != t_nopb, (t_pb0, t_nopb)
+    r_info0 = subprocess.run(
+        [exe, "--model", qwen, "--serve", "--max-context", "256", "--prompt-batch", "64", "--threads", "2",
+         "--no-draft", "--prefill-cache-bias", "0.5", "--prefill-cache-bias-max", "0"],
+        input="QUIT\n", text=True, capture_output=True, env=env, timeout=60,
+    )
+    assert r_info0.returncode == 0 and "prefill_cache_bias_max=0" in r_info0.stdout, r_info0.stdout
+
+    # --prefill-skip-weight -1 byte-identical to default; on n_used=2 tiny-qwen35moe Top-2 protection keeps
+    # 0 left out; on an n_used=4 copy (same weights, expert_used_count patched 2 -> 4) unbiased route_card() prefill
+    # pruning fires tail_experts > 0, alters output vs unpruned (proving GPU reads host-pruned ids_/w, not d_ids_/d_wts_),
+    # and stays finite & deterministic across 2 runs!
+    import re, struct, tempfile
+    t_sw_def, o_sw_def, err_sw_def = run_320_env(["--tail-renorm"], {})
+    t_sw_neg, o_sw_neg, err_sw_neg = run_320_env(["--tail-renorm", "--prefill-skip-weight", "-1"], {})
+    assert t_sw_neg == t_sw_def and o_sw_neg == o_sw_def, (t_sw_neg, t_sw_def)
+    assert "prefill skip weight" not in err_sw_def and "prefill skip weight" not in err_sw_neg
+
+    raw_qwen = bytearray(open(qwen, "rb").read())
+    key = b"qwen35moe.expert_used_count"
+    pos = raw_qwen.find(struct.pack("<Q", len(key)) + key)
+    assert pos >= 0, "qwen35moe.expert_used_count not found in tiny-qwen35moe.gguf"
+    val_off = pos + 8 + len(key)
+    vtype, old_used = struct.unpack_from("<II", raw_qwen, val_off)
+    assert vtype == 4 and old_used == 2, (vtype, old_used)
+    struct.pack_into("<I", raw_qwen, val_off + 4, 4)
+    with tempfile.TemporaryDirectory() as td:
+        qwen4u = os.path.join(td, "tiny-qwen35moe-used4.gguf")
+        with open(qwen4u, "wb") as f:
+            f.write(raw_qwen)
+
+        def run_q4u(extra_args: list[str]) -> tuple[list[str], str, str]:
+            r = subprocess.run(
+                [exe, "--model", qwen4u, "--tokens", toks_320, "--max-new", "4", "--max-context", "512",
+                 "--prompt-batch", "64", "--stage-ahead", "64", "--kv", "fp16", "--threads", "2", "--no-draft",
+                 "--top-probs", "3", *extra_args],
+                text=True, capture_output=True, env=env, timeout=60,
+            )
+            assert r.returncode == 0, r.stderr
+            tops = [l for l in r.stderr.splitlines() if l.startswith("top ")]
+            return tops, r.stdout.strip(), r.stderr
+
+        t4_def, o4_def, err4_def = run_q4u(["--tail-renorm"])
+        t4_neg, o4_neg, err4_neg = run_q4u(["--tail-renorm", "--prefill-skip-weight", "-1"])
+        assert t4_neg == t4_def and o4_neg == o4_def, (t4_neg, t4_def)
+        assert "prefill skip weight" not in err4_def and "prefill skip weight" not in err4_neg
+
+        # --prefill-skip-weight 0 disables prefill pruning even when --skip-weight 0.5 and pbias are active
+        # (only the few single-token decode/last-token calls still apply decode --skip-weight, vs >500 with -1).
+        _, _, err4_inh = run_q4u(["--tail-renorm", "--skip-weight", "0.5", "--prefill-skip-weight", "-1",
+                                  "--prefill-cache-bias", "1.0", "--prefill-cache-bias-max", "0"])
+        _, _, err4_zero = run_q4u(["--tail-renorm", "--skip-weight", "0.5", "--prefill-skip-weight", "0",
+                                   "--prefill-cache-bias", "1.0", "--prefill-cache-bias-max", "0"])
+        m_inh = re.search(r"(\d+) left out", err4_inh)
+        m_z = re.search(r"(\d+) left out", err4_zero)
+        assert m_inh and m_z and int(m_inh.group(1)) > 500 and int(m_z.group(1)) < 60, (err4_inh, err4_zero)
+
+        # Pure unbiased long prefill (pbias=false, route_card=true) with --prefill-skip-weight 0.5 --tail-renorm
+        t4_hi1, o4_hi1, err4_hi1 = run_q4u(["--tail-renorm", "--prefill-skip-weight", "0.5"])
+        t4_hi2, o4_hi2, _ = run_q4u(["--tail-renorm", "--prefill-skip-weight", "0.5"])
+        assert t4_hi1 == t4_hi2 and o4_hi1 == o4_hi2, (t4_hi1, t4_hi2)
+        m_left = re.search(r"(\d+) left out", err4_hi1)
+        assert m_left and int(m_left.group(1)) > 0, err4_hi1
+        assert t4_hi1 != t4_def, "pruned unbiased prefill must change logits (GPU must use host-pruned ids_/w)"
+        assert not any("nan" in l.lower() or "inf" in l.lower() for l in t4_hi1), t4_hi1
+
+    for bad_cli in (
+        ["--prefill-cache-bias-max", "-1"],
+        ["--prefill-cache-bias-max", "31"],
+        ["--prefill-cache-bias-max", "1048577"],
+        ["--prefill-skip-weight", "-0.5"],
+        ["--prefill-skip-weight", "1.0"],
+        ["--prefill-skip-weight", "nan"],
+    ):
+        r_bad = subprocess.run(
+            [exe, "--model", qwen, "--tokens", toks_64, "--max-new", "1", "--max-context", "256",
+             "--prompt-batch", "64", "--threads", "2", "--no-draft", *bad_cli],
+            text=True, capture_output=True, env=env, timeout=60,
+        )
+        assert r_bad.returncode == 2, f"expected rc=2 for {bad_cli}, got {r_bad.returncode}: {r_bad.stderr}"
+
+    # 11. P0-1 STRATA_METAL_SME_LONG=1 on ahead=true long prefill + --prompt-batch 512 sanity
+    _, o_sme_long0 = run_sme({"STRATA_METAL_SME_PREFILL": "0"}, ["--stage-ahead", "64"])
+    _, o_sme_long1 = run_sme({"STRATA_METAL_SME_PREFILL": "auto", "STRATA_METAL_SME_LONG": "1",
+                              "STRATA_METAL_SME_MIN_ROWS": "1"}, ["--stage-ahead", "64"])
+    assert o_sme_long1 == o_sme_long0, (o_sme_long0, o_sme_long1)
+
+    r_pb512 = subprocess.run(
+        [exe, "--model", qwen, "--tokens", toks_320, "--max-new", "4", "--max-context", "512",
+         "--prompt-batch", "512", "--threads", "2", "--no-draft", "--top-probs", "3"],
+        text=True, capture_output=True, env=env, timeout=60,
+    )
+    assert r_pb512.returncode == 0, r_pb512.stderr
+    assert r_pb512.stdout.strip() == o_sdef, (r_pb512.stdout.strip(), o_sdef)
+
     print("prefill_ttft_e2e_test: ALL PASSED")
     return 0
 
