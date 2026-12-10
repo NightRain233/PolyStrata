@@ -118,7 +118,7 @@ bool try_gdn_chunk(const std::string& source, float* qkv, float* alpha, float* b
             };
             const size_t sp[7] = {qkv_b, gate_b, gate_b, cur_uw_b, cur_uw_b, cur_lgo_b, cur_mo_b};
             metal_detail::dispatch("poly_recurrent", source, "poly_gdn_cprep", ca, s,
-                                   {uint32_t(heads), nc, 1}, 256u, {rp, 7, true, nullptr, mp, sp});
+                                   {uint32_t(heads), nc, 1}, 128u, {rp, 7, true, nullptr, mp, sp});
         }
 
         if (prof) {
@@ -134,7 +134,7 @@ bool try_gdn_chunk(const std::string& source, float* qkv, float* alpha, float* b
             };
             const size_t ss[7] = {qkv_b, state_b, out_b, cur_uw_b, cur_uw_b, cur_lgo_b, cur_mo_b};
             metal_detail::dispatch("poly_recurrent", source, "poly_gdn_cstate", ca, s,
-                                   {uint32_t(heads * 4), 1, 1}, 128u, {rs, 7, true, nullptr, ms, ss});
+                                   {uint32_t(heads * 8), 1, 1}, 128u, {rs, 7, true, nullptr, ms, ss});
         }
     }
     return true;

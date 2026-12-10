@@ -6663,10 +6663,9 @@ void Engine::lin_indexed(const Dev& w, const int32_t* row_ids, int n_out, const 
             xq = q8_;
         }
         const size_t token = kernels::native_q8_1_bytes(w.n_in);
-        const int chunk = mpp_verify_chunk16((int) w.type, w.n_in, n_out, n) ? 16 : 8;
-        for (int at = 0; at < n; at += chunk) {
+        for (int at = 0; at < n; at += 8) {
             mmvq_indexed((int) w.type, w.p, row_ids, (const uint8_t*) xq + (size_t) at * token,
-                         y + (size_t) at * n_out, w.n_in, n_out, std::min(chunk, n - at), st_);
+                         y + (size_t) at * n_out, w.n_in, n_out, std::min(8, n - at), st_);
         }
     }
     if (w.scale != 1.0f) axpy(y, w.scale, y, n * n_out, false, st_);
@@ -6717,8 +6716,7 @@ void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, f
             return;
         }
     }
-    const int max_pair_n = mpp_verify_chunk16((int) w1.type, w1.n_in, w1.n_out + w2.n_out, n) ? 16 : 8;
-    if (n >= 1 && n <= max_pair_n && w1.type == w2.type && w1.n_in == w2.n_in && w1.scale == 1.0f && w2.scale == 1.0f &&
+    if (n >= 1 && n <= 8 && w1.type == w2.type && w1.n_in == w2.n_in && w1.scale == 1.0f && w2.scale == 1.0f &&
         w1.type != kTypeF32 && w1.type != kTypeBF16 && !(mmq_ && n >= kStageRows)) {
         const void* qin = xq;
         if (!qin && (w1.n_in % 32) == 0) {
@@ -6797,12 +6795,11 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
         kernels::native_quantize_q8_1(x, q8_, w.n_in * n, 1, st_);
         xq = q8_;
     }
-    // a launch takes up to 8 tokens (or 16 with Apple10 MPP verify), and each comes out as it would alone
+    // a launch takes up to 8 tokens, and each comes out as it would alone
     const size_t token = kernels::native_q8_1_bytes(w.n_in);
-    const int chunk = mpp_verify_chunk16((int) w.type, w.n_in, w.n_out, n) ? 16 : 8;
-    for (int at = 0; at < n; at += chunk)
+    for (int at = 0; at < n; at += 8)
         kernels::native_mmvq((int) w.type, w.p, (const uint8_t*) xq + (size_t) at * token,
-                             y + (size_t) at * w.n_out, w.n_in, w.n_out, std::min(chunk, n - at), st_);
+                             y + (size_t) at * w.n_out, w.n_in, w.n_out, std::min(8, n - at), st_);
 }
 
 void Engine::router_scores(const Layer& L, int n) { lin(L.gate_inp, xn_, rl_, n, xq_); }

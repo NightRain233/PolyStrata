@@ -36,7 +36,7 @@ int moe_verify_min_rows() {
             const int parsed = std::atoi(v);
             if (parsed >= 4 && parsed <= 64) return parsed;
         }
-        return 16;
+        return 8;
     }();
     return val;
 }
@@ -257,8 +257,9 @@ bool run_moe_mpp_chunk(const void* const* table, int gu_type, int d_type,
     const int64_t n_ent64 = int64_t(n) * int64_t(n_used);
     if (n_ent64 <= 0 || n_ent64 > 65536) return false;
     const uint32_t n_ent = uint32_t(n_ent64);
-    const uint32_t ms = (n > 64) ? 4u : 1u;
-    const uint32_t block_th = (n_ent <= 256u) ? 256u : 1024u;
+    const uint32_t avg_r = n_ent / std::max<uint32_t>(1u, uint32_t(n_expert));
+    const uint32_t ms = (n <= 32 || avg_r <= 4u) ? 1u : ((avg_r <= 24u) ? 2u : 4u);
+    const uint32_t block_th = 256u;
     const uint32_t n_blocks = (n_ent + block_th - 1u) / block_th;
     const uint32_t act_exp_max = std::min<uint32_t>(uint32_t(n_expert), n_ent);
     const uint32_t max_rows = ((n_ent + 15u * act_exp_max + 15u) / 16u) * 16u;
@@ -366,8 +367,13 @@ bool run_moe_mpp_chunk(const void* const* table, int gu_type, int d_type,
 
     const uint32_t gu_row = uint32_t(quant::row_bytes(gu_type, n_embd));
     const uint32_t d_row = uint32_t(quant::row_bytes(d_type, n_ff));
-    const uint32_t gu_tn = 16u, gu_sg = (ms == 4u) ? 4u : 2u;
-    const uint32_t dn_tn = 32u, dn_sg = (ms == 4u) ? 4u : 2u;
+    auto is_wide_type = [](int t) { return t == 7 || t == 8 || t == 12 || t == 13 || t == 14; };
+    const bool wide_gu = (ms >= 2u) && (n_ff >= 256) && is_wide_type(gu_type);
+    const bool wide_dn = (ms >= 2u) && (n_embd >= 512) && is_wide_type(d_type);
+    const uint32_t gu_tn = wide_gu ? 32u : 16u;
+    const uint32_t gu_sg = (ms == 1u) ? 2u : 4u;
+    const uint32_t dn_tn = wide_dn ? 64u : 32u;
+    const uint32_t dn_sg = (ms == 1u || wide_dn) ? 2u : 4u;
 
     // 5. poly_moe_gu6 (fused Gate + Up + SwiGLU -> HS fp16)
     {
@@ -476,99 +482,6 @@ void set_mpp_overrides_for_test(int moe_mpp, int qsa_mpp, int mpp_verify, int mo
 
 bool mpp_k4_type_supported(int t) noexcept { return mpp_type_name(t) != nullptr; }
 
-bool mpp_verify_can_chunk16(int type, int ni, int no, int rows) noexcept {
-    if (rows <= 8 || !mpp_verify_enabled() || !gpu::metal::optimize() || !coop_k4() || !moe_mpp_ready())
-        return false;
-    if (!mpp_k4_type_supported(type) || ni <= 0 || no <= 0 || (ni % 32) != 0) return false;
-    const auto* info = quant::type_info(type);
-    return info != nullptr && (ni % info->blck) == 0;
-}
-
-bool mpp_verify_mmvq(int type, const QArgs& a, void* stream, size_t w_bytes) {
-    if (!mpp_verify_enabled() || !gpu::metal::optimize() || !coop_k4() || !moe_mpp_ready()) return false;
-    if (a.kind != 0 || a.rows < 4 || a.rows > 16 || a.ni <= 0 || a.no <= 0 || (a.ni % 32) != 0) return false;
-    const char* tname = mpp_type_name(type);
-    if (!tname) return false;
-    const auto* info = quant::type_info(type);
-    if (!info || (a.ni % info->blck) != 0) return false;
-
-    const uint32_t tn = (a.no > 2048) ? 32u : 16u;
-    const uint32_t sg = (a.no <= 1024) ? 1u : 2u;
-    const uint32_t out_per_tg = tn * sg;
-    const uint32_t gx = (uint32_t(a.no) + out_per_tg - 1u) / out_per_tg;
-    const bool indexed = a.p[3] != nullptr;
-
-    const gpu::metal::Access modes[4] = {
-        gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::R
-    };
-    const size_t sizes[4] = {
-        indexed ? 0ULL : w_bytes,
-        size_t(a.ni / 32) * 36ULL * size_t(a.rows),
-        4ULL * ((size_t(std::max(a.rows, 1) - 1) * size_t(a.ystride)) + size_t(a.no)),
-        indexed ? 4ULL * size_t(a.no) : 0ULL
-    };
-    const std::string kname = std::string("poly_mm_k4_q8_") + tname + "_" + std::to_string(tn) + "_" + std::to_string(sg);
-    dispatch("poly_moe_mpp", moe_mpp_source(), kname.c_str(), a, stream,
-             {gx, 1u, 1u}, sg * 32u, {a.p, indexed ? 4u : 3u, true, nullptr, modes, sizes, true});
-    return true;
-}
-
-bool mpp_verify_mmvq_many(int type, const kernels::NativeMmvqMany& m, int ni, int rows, void* stream) {
-    if (!mpp_verify_enabled() || !gpu::metal::optimize() || !coop_k4() || !moe_mpp_ready()) return false;
-    if (rows < 4 || rows > 16 || m.count < 1 || m.count > 8 || ni <= 0 || (ni % 32) != 0) return false;
-    const char* tname = mpp_type_name(type);
-    if (!tname) return false;
-    const auto* info = quant::type_info(type);
-    if (!info || (ni % info->blck) != 0) return false;
-
-    QArgs q{};
-    q.ni = ni;
-    q.rows = rows;
-    q.count = m.count;
-    q.kind = 9;
-    uint64_t packed[4]{};
-    uint32_t total_no = 0;
-    for (int j = 0; j < m.count; ++j) {
-        q.p[3 * j] = m.w[j];
-        q.p[3 * j + 1] = m.x_q8_1[j];
-        q.p[3 * j + 2] = m.y[j];
-        packed[j / 2] |= uint64_t(uint32_t(m.n_out[j])) << (32 * (j % 2));
-        total_no += uint32_t(m.n_out[j]);
-    }
-    q.stride = packed[0];
-    q.xstride = packed[1];
-    q.ystride = packed[2];
-    q.offset = packed[3];
-
-    const uint32_t tn = (total_no > 2048u) ? 32u : 16u;
-    const uint32_t sg = (total_no <= 1024u) ? 1u : 2u;
-    uint32_t total_sg = 0;
-    for (int j = 0; j < m.count; ++j) total_sg += (uint32_t(m.n_out[j]) + tn - 1u) / tn;
-    const uint32_t gx = (total_sg + sg - 1u) / sg;
-
-    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        const uint64_t b = uint64_t(quant::row_bytes(type, ni)) * total_no +
-                           kernels::native_q8_1_bytes(ni, rows) * uint64_t(m.count) +
-                           4ULL * uint64_t(total_no) * uint64_t(rows);
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode, b, 2ULL * uint64_t(rows) * uint64_t(ni) * total_no});
-    }
-    gpu::metal::Access modes[24]{};
-    size_t sizes[24]{};
-    const size_t x_b = kernels::native_q8_1_bytes(ni, rows);
-    for (int j = 0; j < m.count; ++j) {
-        modes[3 * j] = gpu::metal::Access::R;
-        modes[3 * j + 1] = gpu::metal::Access::R;
-        modes[3 * j + 2] = gpu::metal::Access::W;
-        sizes[3 * j] = 0;
-        sizes[3 * j + 1] = x_b;
-        sizes[3 * j + 2] = 4ULL * size_t(m.n_out[j]) * size_t(rows);
-    }
-    const std::string kname = std::string("poly_mm_k4_q8_") + tname + "_" + std::to_string(tn) + "_" + std::to_string(sg);
-    dispatch("poly_moe_mpp", moe_mpp_source(), kname.c_str(), q, stream,
-             {gx, 1u, 1u}, sg * 32u, {q.p, size_t(3 * m.count), true, nullptr, modes, sizes, true});
-    return true;
-}
-
 bool mpp_dense_mul_f16(const void* w, int type, int64_t nr, int64_t nc, const void* x_f16,
                        const int32_t* ids, int64_t total, float* y, int64_t ld, void* stream) {
     if (!mpp_verify_enabled() || !gpu::metal::optimize() || !coop_k4() || !moe_mpp_ready()) return false;
@@ -623,10 +536,6 @@ bool mpp_dense_mul_f16(const void* w, int type, int64_t nr, int64_t nc, const vo
 }  // namespace strata::poly::metal_detail
 
 namespace strata::poly {
-
-bool mpp_verify_chunk16(int ggml_type, int n_in, int n_out, int rows) noexcept {
-    return metal_detail::mpp_verify_can_chunk16(ggml_type, n_in, n_out, rows);
-}
 
 bool metal_moe_mpp_ready_for(int gu_type, int d_type, int n_expert, int n_embd, int n_ff) noexcept {
     if (!metal_detail::moe_mpp_enabled() || !gpu::metal::optimize() || !metal_detail::coop_k4() ||
