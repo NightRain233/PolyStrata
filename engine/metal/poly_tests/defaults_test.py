@@ -477,6 +477,60 @@ with tempfile.TemporaryDirectory() as tmp:
     _, e_win_exp = run_win('--window', '4', env=part2_env)
     assert 'auto --window 2' not in e_win_exp, e_win_exp
 
+    # 4b) P1 --partial-window N (opt-in, wide_cap.hpp): partial-cache Metal takes a window of N in place of the auto 2
+    auto2 = 'partial-cache Metal unified memory: auto --window 2 (override with --window N or STRATA_AUTO_WINDOW=0)'
+    assert auto2 in e_win_part and '--partial-window' not in e_win_part, e_win_part
+    _, e_pw2 = run_win('--partial-window', '2', env=part2_env)   # 2 is the auto window: no change
+    assert auto2 in e_pw2 and '--partial-window' not in e_pw2, e_pw2
+    for n in ('4', '8'):
+        _, e_pw = run_win('--partial-window', n, env=part2_env)
+        assert f'auto --window {n} (--partial-window;' in e_pw and 'auto --window 2' not in e_pw, (n, e_pw)
+        assert '--partial-window: 3 snapshots' in e_pw and 'MiB against --window 2' in e_pw, (n, e_pw)
+    _, e_pw_fp16 = run_win('--partial-window', '4', '--snap-dtype', 'fp16', env=part2_env)
+    assert '--partial-window: 3 snapshots' in e_pw_fp16 and 'halves them' not in e_pw_fp16, e_pw_fp16
+    for bad in ('1', '9', '-1'):
+        _, e_bad = run_win('--partial-window', bad, env=part2_env, expect_rc=1)
+        assert '--partial-window is 0 (off) or 2 to 8' in e_bad, (bad, e_bad)
+    # explicit --window and STRATA_AUTO_WINDOW=0 win; all-cached starts ignore it (no message, same tokens)
+    _, e_pw_exp = run_win('--window', '2', '--partial-window', '8', env=part2_env)
+    assert 'auto --window' not in e_pw_exp and '--partial-window' not in e_pw_exp, e_pw_exp
+    _, e_pw_off = run_win('--partial-window', '8', env=dict(part2_env, STRATA_AUTO_WINDOW='0'))
+    assert 'auto --window' not in e_pw_off and '--partial-window' not in e_pw_off, e_pw_off
+    o_all, _ = run_win()
+    o_pw_all, e_pw_all = run_win('--partial-window', '8')
+    assert o_pw_all == o_all and 'auto --window' not in e_pw_all and '--partial-window' not in e_pw_all, e_pw_all
+    # greedy answers: a guess is kept only when it is what the model picks, so the tokens are those of --window 2,
+    # with the block's guesses (STRATA_GPU_EXPERTS=2) and with a prompt that repeats (lookup windows up to 8)
+    rep = ','.join(['5,9,3,7,11,2'] * 6)
+    def run_rep(*options, env=part2_env):
+        res = subprocess.run(
+            [exe, '--model', str(q4_mtp_path), '--tokens', rep, '--max-new', '24', '--max-context', '256',
+             '--prompt-batch', '32', '--threads', '2', *options],
+            capture_output=True, text=True, timeout=60, env=env,
+        )
+        assert res.returncode == 0, (options, res.returncode, res.stderr)
+        return res.stdout, res.stderr
+    o_w2, _ = run_rep('--window', '2')
+    for n in ('4', '8'):
+        o_pw, e_pw = run_rep('--partial-window', n)
+        assert o_pw == o_w2, (n, o_pw, o_w2, e_pw)
+        o_pw_nl, _ = run_rep('--partial-window', n, '--lookup', '0')
+        assert o_pw_nl == o_w2, (n, o_pw_nl, o_w2)
+    # TTRACE decode_window carries the cap only when --partial-window is on
+    o_tr, _ = run_rep('--partial-window', '4', '--trace-events')
+    assert '"wide_cap":' in o_tr and '"wide_backoffs":' in o_tr, o_tr
+    o_tr_def, _ = run_rep('--trace-events')
+    assert 'decode_window' in o_tr_def and '"wide_cap"' not in o_tr_def, o_tr_def
+    # --serve shares one Session across requests; verify 2 consecutive GEN requests under --partial-window 4
+    res_srv = subprocess.run(
+        [exe, '--model', str(q4_mtp_path), '--max-context', '256', '--prompt-batch', '32',
+         '--threads', '2', '--serve', '--partial-window', '4', '--trace-events'],
+        input=f'GEN 16 {rep}\nGEN 16 1,2,3,4,5,6\nQUIT\n',
+        capture_output=True, text=True, timeout=60, env=part2_env,
+    )
+    assert res_srv.returncode == 0, (res_srv.returncode, res_srv.stdout, res_srv.stderr)
+    assert res_srv.stdout.count('DONE ') == 2 and '"wide_cap":' in res_srv.stdout, (res_srv.stdout, res_srv.stderr)
+
     # 5) Unified-memory proportional default --conversation-cache-min-free-mib in --serve INFO
     mem_bytes = int(subprocess.check_output(['sysctl', '-n', 'hw.memsize'], text=True).strip())
     total_mib = mem_bytes >> 20

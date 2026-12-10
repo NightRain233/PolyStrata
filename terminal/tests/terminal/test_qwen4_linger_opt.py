@@ -403,7 +403,7 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
         self.assertEqual(P.flag_value(args_16, "--snap-dtype"), "fp16")
         self.assertEqual(args_16.count("--snap-dtype"), 1)
         self.assertEqual(cfg_16["effort_position"], "end")
-        self.assertEqual(cfg_16["reasoning_budget_tokens"], 1024)
+        self.assertNotIn("reasoning_budget_tokens", cfg_16)
         self.assertEqual(plan_16["profile"], "fast")
 
         # 24 GB single-stream lossless also enables --snap-dtype fp16 when caches are active,
@@ -503,7 +503,7 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                 args = cfg["args"]
                 self.assertEqual(cfg["arch"], "qwen4exp")
                 self.assertEqual(cfg["effort_position"], "end")
-                self.assertEqual(cfg["reasoning_budget_tokens"], 1024)
+                self.assertEqual(cfg["reasoning_budget_tokens"], 0)
                 self.assertEqual(cfg["shared_prefix_mib"], 512)
                 self.assertEqual(P.flag_value(args, "--shared-prefix-mib"), "512")
                 self.assertIsNotNone(P.flag_value(args, "--shared-prefix-dir"))
@@ -514,6 +514,11 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                 self.assertEqual(P.flag_value(args, "--snap-dtype"), "fp16")
                 self.assertEqual(args.count("--snap-dtype"), 1)
                 self.assertIn("--prefill-prefetch", args)
+
+            # Explicit --reasoning-budget override remains opt-in and renders directly into config JSON
+            cfg_budget = dry_run(16, "--mode", "linger", "--reasoning-budget", "2048")
+            self.assertEqual(cfg_budget["effort_position"], "end")
+            self.assertEqual(cfg_budget["reasoning_budget_tokens"], 2048)
 
             # Auto-tiered --mode linger matrix across 16 / 18 / 24 / 32 / 36 / 48 / 64 / 96 / 128 / 256 GB Macs,
             # matching metal_poly_setup.recommend_linger_tier() 1-to-1 and removing <=24 GB crutches on >=32 GB Macs
@@ -541,7 +546,11 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                         self.assertNotIn("--ple-mmap", args)
                         self.assertEqual(P.flag_value(args, "--prompt-batch"), "256")
                         self.assertEqual(P.flag_value(args, "--defer-rank"), "0")
-                        self.assertEqual(P.flag_value(args, "--window"), "2")
+                        if ram_gb <= 24:
+                            self.assertEqual(P.flag_value(args, "--partial-window"), "4")
+                            self.assertNotIn("--window", args)
+                        else:
+                            self.assertEqual(P.flag_value(args, "--window"), "2")
                     else:
                         self.assertIn("--ple-mmap", args)
                         self.assertNotIn("--ple-direct", args)
@@ -601,6 +610,17 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                 self.assertIn("STRATA_METAL_GR_FUSED=1", out_m, m)
                 self.assertNotIn("--trace-events", cfg_m["args"], m)
 
+            out_linger, cfg_linger_def = dry_run_full(16, "--mode", "linger")
+            self.assertIn("STRATA_METAL_STAGE_SORT=1", out_linger)
+            self.assertIn("STRATA_METAL_STAGERS=8", out_linger)
+            self.assertEqual(P.flag_value(cfg_linger_def["args"], "--partial-window"), "4")
+            self.assertNotIn("--window", cfg_linger_def["args"])
+            self.assertEqual(P.flag_value(cfg_linger_def["args"], "--prefill-skip-weight"), "0.04")
+            self.assertEqual(P.flag_value(cfg_linger_def["args"], "--checkpoint-dtype"), "bf16")
+            self.assertEqual(P.flag_value(cfg_linger_def["args"], "--park-checkpoints"), "2")
+            self.assertEqual(P.flag_value(cfg_linger_def["args"], "--conversation-cache-disk-mib"), "512")
+            self.assertTrue(P.flag_value(cfg_linger_def["args"], "--conversation-cache-dir").endswith("/conv-disk"))
+
             env_gr0 = {**os.environ, "POLYSTRATA_TEST_RAM_GB": "16", "STRATA_METAL_GR_FUSED": "0"}
             proc_gr0 = subprocess.run(
                 ["bash", str(RUN_QWEN4_SH), "--model", str(model_file), "--cache-dir", str(cache_dir),
@@ -615,10 +635,10 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
 
             # Explicit --mode linger --batch 1 escape hatch on 16 / 18 / 24 / 48 / 96 GB switches cleanly to 1-slot Q8_0 KV
             for ram_gb, exp_ctx, exp_conv, exp_sp, exp_snap, exp_budget in (
-                (16, "24576", "1024", 512, "fp16", 1024),
-                (18, "24576", "1024", 512, "fp16", 1024),
-                (24, "24576", "1024", 512, "fp16", 1024),
-                (48, "65536", "2048", 2048, None, 1024),
+                (16, "24576", "1024", 512, "fp16", 0),
+                (18, "24576", "1024", 512, "fp16", 0),
+                (24, "24576", "1024", 512, "fp16", 0),
+                (48, "65536", "2048", 2048, None, 0),
                 (96, "131072", "8192", 8192, None, 0),
             ):
                 with self.subTest(linger_batch1_ram_gb=ram_gb):

@@ -111,9 +111,12 @@ class TestPrefillTtftForwarding(unittest.TestCase):
         for bad in (True, False, float("nan"), float("inf"), -1.0, 16.5, "0.5"):
             out = S.poly_prefill_ttft_args({"prefill_cache_bias": bad}, [])
             self.assertEqual(out, [], f"unexpected output for prefill_cache_bias={bad!r}")
-        for bad_max in (True, False, "256", 256.5, 0, 16, 31, 4097):
+        for bad_max in (True, False, "256", 256.5, -1, 16, 31, 1048577):
             out = S.poly_prefill_ttft_args({"prefill_cache_bias": 0.5, "prefill_cache_bias_max": bad_max}, [])
             self.assertEqual(out, ["--prefill-cache-bias", "0.5"], f"unexpected output for prefill_cache_bias_max={bad_max!r}")
+        for ok_max in (0, 32, 4096, 1048576):
+            out = S.poly_prefill_ttft_args({"prefill_cache_bias": 0.5, "prefill_cache_bias_max": ok_max}, [])
+            self.assertEqual(out, ["--prefill-cache-bias", "0.5", "--prefill-cache-bias-max", str(ok_max)])
 
     def test_info_line_parses_prefill_ttft_fields(self):
         stub = (
@@ -145,9 +148,10 @@ class TestPrefillTtftForwarding(unittest.TestCase):
             ["--engine", "mock", "--prefill-cache-bias", "-0.1"],
             ["--engine", "mock", "--prefill-cache-bias", "16.5"],
             ["--engine", "mock", "--prefill-cache-bias", "nan"],
+            ["--engine", "mock", "--prefill-cache-bias-max", "-1"],
             ["--engine", "mock", "--prefill-cache-bias-max", "16"],
             ["--engine", "mock", "--prefill-cache-bias-max", "31"],
-            ["--engine", "mock", "--prefill-cache-bias-max", "4097"],
+            ["--engine", "mock", "--prefill-cache-bias-max", "1048577"],
         ):
             stderr = io.StringIO()
             with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as ctx:

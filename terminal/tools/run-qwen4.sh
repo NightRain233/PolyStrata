@@ -66,7 +66,7 @@ usage() {
                      - >=96 GB Mac (96/128/256 GB): 128K 8 路旗舰 100% 无损（--kv-whole --kv q8_0 + 无近似项 + FP32 快照 + 8192 MiB 对话缓存 + 8192 MiB 共享前缀 + decode_quantum=16 + 思考预算默认不限）
   linger-batch2    强制 32K 双路防阻塞模式（<=18 GB 用 320 MiB BasinKV QSA + fp16；24–36 GB 用 512/768 MiB BasinKV；>=48 GB 用无损 --kv-whole --kv q8_0）
   single           16K 单路极速模式（同样开启 1024 MiB 对话缓存 + 512 MiB 共享前缀持久化，避免后台调用冲掉主会话）
-  single-lossless  16K 100% 无损单路模式（关闭 requant/剪枝/偏置，严格零近似损失；仍保留无损 KV 缓存与防失控思考预算）
+  single-lossless  16K 100% 无损单路模式（关闭 requant/剪枝/偏置，严格零近似损失；仍保留无损 KV 缓存与默认 answer_room 动态回答预留）
 
 常用选项:
   --model <PATH>             必填。模型目录（如 ~/models/qwen4-gsq-rco-iq3_xxs）或 *-00001-of-00002.gguf 路径
@@ -92,7 +92,7 @@ usage() {
   --mmproj <PATH>            启用视觉编码器（写入 server.py vision 配置；默认自动查找同目录 strata-vision，可用 POLYSTRATA_VISION_BIN 覆盖）
   --save-profile <PATH>      指定并持续记录热点专家统计文件（透传给 strata-poly --expert-profile，如 expert-profile-linger.txt）
   --effort-position <POS>    覆盖 server JSON effort_position：end（默认，保持 KV 前缀对齐）或 start
-  --reasoning-budget <N>     覆盖未指定预算时的默认思考上限 reasoning_budget_tokens（>=96 GB linger 旗舰档默认 0 不限，其余默认 1024）
+  --reasoning-budget <N>     覆盖未指定预算时的默认思考上限 reasoning_budget_tokens（默认 0，交由 server answer_room 动态为回答预留 25% max_tokens；可显式指定正整数硬上限如 2048）
   --no-draft-vocab           关闭零拷贝 106K 中英草稿词表（默认开启，仅占 0.41 MB）
   --no-qsa                   关闭 --basinkv-qsa（默认在 BasinKV 模式下开启）
   --no-swap-adaptive         关闭 <=24 GB Linger 模式自动开启的 --swap-adaptive 内存水位限流
@@ -107,7 +107,7 @@ usage() {
   * 脚本在所有模式下默认开启 Apple Silicon 加速内核环境变量：STRATA_METAL_IQ3S_K1=1、STRATA_NEON_DOT_ROWS=1、STRATA_METAL_GR_FUSED=1（均可通过外部环境变量覆盖为 0）。
   * >=32 GB Mac 自动解除小内存限制：启用 --ple-mmap、--prompt-batch 1024，并省略 --defer-rank 0 与 --window 2（释放默认 8 窗口供 3-draft MTP / 7-draft DFlash2 使用）。
   * 引擎内置 Metal 自动优化保持默认生效：双缓冲异步 staging（STRATA_POLY_STAGE_RING，Metal 默认开启）与 M4+ 自动 SME2 短提示加速（STRATA_METAL_SME_PREFILL=auto，M1–M3 自动关闭）。
-  * 所有模式默认开启 effort_position="end" 与 3-bit 退化工具调用循环保护（STRATA_DEGENERATE_LOOP_GUARD=1）；>=96 GB 旗舰 linger 默认思考预算不限（0），其余档默认 1024；客户端显式传参始终优先。
+  * 所有模式默认开启 effort_position="end"、reasoning_budget_tokens=0（交由 server answer_room 动态为回答预留 25% max_tokens，仍支持 --reasoning-budget <N> 显式设限）与 3-bit 退化工具调用循环保护（STRATA_DEGENERATE_LOOP_GUARD=1）；客户端显式传参始终优先。
   * 启动前若本机存在 C 编译器将自动增量编译 terminal/serve/_fast_stream 加速扩展（缺失编译器时自动无缝回退纯 Python）。
   * 启动后 OpenAI/Anthropic API 地址：http://127.0.0.1:<PORT>/v1 ，Monitor 实时监控面板：http://127.0.0.1:<PORT> （瓶颈分析：/#ttrace）
 EOF
@@ -336,6 +336,7 @@ ARGS=(
   "--metal-optimize"
   "--metal-memory" "balanced"
   "$PLE_FLAG"
+  "--conversation-cache-min-free-mib" "$MIN_FREE_MIB"
 )
 
 if [ "$RAM_GB" -lt 32 ]; then
@@ -344,12 +345,11 @@ fi
 
 if [ -n "$WINDOW_OVERRIDE" ]; then
   ARGS+=("--window" "$WINDOW_OVERRIDE")
+elif [ "$USE_PARTIAL_OPT" = "1" ] && [ "$RAM_GB" -le 24 ] && { [ "$MODE" = "linger" ] || [ "$MODE" = "linger-batch2" ] || [ "$MODE" = "multi" ]; }; then
+  ARGS+=("--partial-window" "4")
 elif [ "$RAM_GB" -lt 32 ]; then
   ARGS+=("--window" "2")
 fi
-
-ARGS+=("--conversation-cache-min-free-mib" "$MIN_FREE_MIB")
-
 if [ -n "$PROFILE_FILE" ]; then
   ARGS+=("--expert-profile" "$PROFILE_FILE")
 fi
@@ -473,8 +473,18 @@ else
   CONV_CACHE_MIB="1024"
 fi
 
+CONV_DISK_DIR=""
 if [ "$CONV_CACHE_MIB" -gt 0 ]; then
   ARGS+=("--conversation-cache-mib" "$CONV_CACHE_MIB")
+  if [ "$USE_PARTIAL_OPT" = "1" ] && [ "$RAM_GB" -le 24 ] && { [ "$MODE" = "linger" ] || [ "$MODE" = "linger-batch2" ] || [ "$MODE" = "multi" ]; }; then
+    CONV_DISK_DIR="$CACHE_DIR/conv-disk"
+    ARGS+=(
+      "--checkpoint-dtype" "bf16"
+      "--park-checkpoints" "2"
+      "--conversation-cache-dir" "$CONV_DISK_DIR"
+      "--conversation-cache-disk-mib" "512"
+    )
+  fi
 fi
 
 if [ -n "$SHARED_PREFIX_MIB_OVERRIDE" ]; then
@@ -489,13 +499,7 @@ else
   SHARED_PREFIX_MIB="512"
 fi
 
-if [ -n "$REASONING_BUDGET_OVERRIDE" ]; then
-  REASONING_BUDGET="$REASONING_BUDGET_OVERRIDE"
-elif [ "$MODE" = "linger" ] && [ "$RAM_GB" -ge 96 ]; then
-  REASONING_BUDGET="0"
-else
-  REASONING_BUDGET="1024"
-fi
+REASONING_BUDGET="${REASONING_BUDGET_OVERRIDE:-0}"
 
 append_basinkv_args() {
   local pool_mib="$1"
@@ -533,6 +537,7 @@ append_partial_opt_args() {
     "--cache-bias-from-rank" "2"
     "--prefill-cache-bias" "1.0"
     "--prefill-cache-bias-max" "$PREFILL_BIAS_MAX"
+    "--prefill-skip-weight" "0.04"
     "--prefill-prefetch"
   )
   if [ "$with_consensus" = "1" ]; then
@@ -732,11 +737,15 @@ PY
 export STRATA_METAL_IQ3S_K1="${STRATA_METAL_IQ3S_K1:-1}"
 export STRATA_NEON_DOT_ROWS="${STRATA_NEON_DOT_ROWS:-1}"
 export STRATA_METAL_GR_FUSED="${STRATA_METAL_GR_FUSED:-1}"
+if [ "$MODE" = "linger" ] || [ "$MODE" = "linger-batch2" ]; then
+  export STRATA_METAL_STAGE_SORT="${STRATA_METAL_STAGE_SORT:-1}"
+  export STRATA_METAL_STAGERS="${STRATA_METAL_STAGERS:-8}"
+fi
 
 if [ "$DRY_RUN" = "1" ]; then
   echo "=== DRY RUN ==="
   echo "Detected RAM: ${RAM_GB} GiB | Mode: ${EFFECTIVE_MODE}${LINGER_TIER:+ | Tier: ${LINGER_TIER}} | Partial-Cache Opts: ${USE_PARTIAL_OPT}${DFLASH2_PATH:+ | DFlash2: ${DFLASH2_PATH}}${MMPROJ_PATH:+ | MMProj: ${MMPROJ_PATH}}"
-  echo "ENV: STRATA_METAL_IQ3S_K1=$STRATA_METAL_IQ3S_K1 STRATA_NEON_DOT_ROWS=$STRATA_NEON_DOT_ROWS STRATA_METAL_GR_FUSED=$STRATA_METAL_GR_FUSED"
+  echo "ENV: STRATA_METAL_IQ3S_K1=$STRATA_METAL_IQ3S_K1 STRATA_NEON_DOT_ROWS=$STRATA_NEON_DOT_ROWS STRATA_METAL_GR_FUSED=$STRATA_METAL_GR_FUSED${STRATA_METAL_STAGE_SORT:+ STRATA_METAL_STAGE_SORT=$STRATA_METAL_STAGE_SORT}${STRATA_METAL_STAGERS:+ STRATA_METAL_STAGERS=$STRATA_METAL_STAGERS}"
   echo "Config JSON ($CFG_FILE):"
   render_config_json
   exit 0
@@ -745,6 +754,9 @@ fi
 mkdir -p "$CACHE_DIR"
 if [ "$SHARED_PREFIX_MIB" -gt 0 ]; then
   mkdir -p "$PREFIX_DIR"
+fi
+if [ -n "$CONV_DISK_DIR" ]; then
+  mkdir -p "$CONV_DISK_DIR"
 fi
 if [ -n "$SAVE_PROFILE" ] && [ -n "$PROFILE_FILE" ]; then
   mkdir -p "$(dirname "$PROFILE_FILE")"

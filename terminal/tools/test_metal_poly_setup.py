@@ -375,18 +375,18 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
                 self.assertEqual(P.flag_value(a1, '--shared-prefix-mib'), '512')
                 self.assertEqual(P.flag_value(a1, '--snap-dtype'), 'fp16')
                 self.assertEqual(p1['cfg_updates'].get('effort_position'), 'end')
-                self.assertEqual(p1['cfg_updates'].get('reasoning_budget_tokens'), 1024)
+                self.assertNotIn('reasoning_budget_tokens', p1['cfg_updates'])
                 for forbidden in ('--ram-experts-mib', '--cold-q2-lut', '--basinkv', '--cache-bias',
                                   '--prefill-cache-bias', '--dense-requant'):
                     self.assertNotIn(forbidden, a1)
 
-                # Single 8K lossless still gets shared-prefix + conversation-cache + effort/budget guard
+                # Single 8K lossless still gets shared-prefix + conversation-cache + effort_position=end
                 p1_8k = self._plan(chip, 16, 'qwen4', 'UD-IQ2_XS', context=8192, parallel=1, profile='lossless')
                 self.assertEqual(P.flag_value(p1_8k['args'], '--shared-prefix-mib'), '512')
                 self.assertEqual(P.flag_value(p1_8k['args'], '--conversation-cache-mib'), '1024')
                 self.assertEqual(P.flag_value(p1_8k['args'], '--snap-dtype'), 'fp16')
                 self.assertEqual(p1_8k['cfg_updates'].get('effort_position'), 'end')
-                self.assertEqual(p1_8k['cfg_updates'].get('reasoning_budget_tokens'), 1024)
+                self.assertNotIn('reasoning_budget_tokens', p1_8k['cfg_updates'])
 
                 # Single 16K fast
                 p1f = self._plan(chip, 16, 'qwen4', 'UD-IQ2_XS', context=16384, parallel=1, profile='fast')
@@ -404,7 +404,7 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
                 self.assertEqual(P.flag_value(a1f, '--snap-dtype'), 'fp16')
                 self.assertEqual(a1f.count('--snap-dtype'), 1)
                 self.assertEqual(p1f['cfg_updates'].get('effort_position'), 'end')
-                self.assertEqual(p1f['cfg_updates'].get('reasoning_budget_tokens'), 1024)
+                self.assertNotIn('reasoning_budget_tokens', p1f['cfg_updates'])
                 self.assertNotIn('--ram-experts-mib', a1f)
                 self.assertNotIn('--cold-q2-lut', a1f)
 
@@ -997,7 +997,7 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
                               t['conversation_cache_mib'], t['shared_prefix_mib'], t['min_free_mib'],
                               t['swap_adaptive'], t['reasoning_budget_tokens']),
                              ('48-95GB', 'linger-lossless-batch4', 65536, 4, 4, 8, 'q8_0', True, True, None,
-                              2048, 2048, 2560, False, 1024))
+                              2048, 2048, 2560, False, 0))
 
         for ram in (96, 128, 256):
             t = P.recommend_linger_tier(ram)
@@ -1063,6 +1063,51 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
                     self.assertEqual(P.flag_value(cfg['args'], '--conversation-cache-mib'),
                                      '8192' if ram_gb >= 96.0 else '2048')
                     self.assertEqual(cfg.get('effort_position'), 'end')
+
+        for ram in (16, 18, 24, 32, 48, 64, 128):
+            with self.subTest(ram_gb=ram):
+                t = P.recommend_linger_tier(ram)
+                self.assertEqual(t['effort_position'], 'end')
+                self.assertEqual(t['reasoning_budget_tokens'], 0)
+
+    def test_run_qwen4_sh_reasoning_budget_default_and_override(self):
+        import os
+        import shutil
+        import subprocess
+        if not shutil.which('bash'):
+            self.skipTest('bash unavailable')
+        script = Path(__file__).resolve().parent / 'run-qwen4.sh'
+        self.assertTrue(script.is_file(), f'missing launcher: {script}')
+        subprocess.run(['bash', '-n', str(script)], check=True)
+        with tempfile.TemporaryDirectory() as td:
+            model_file = Path(td) / 'Qwen4-35B-A3B-00001-of-00002.gguf'
+            model_file.write_bytes(b'GGUF')
+            cache_dir = Path(td) / 'cache'
+
+            def dry_run_cfg(*extra):
+                env = {**os.environ, 'POLYSTRATA_TEST_RAM_GB': '16'}
+                proc = subprocess.run(
+                    ['bash', str(script), '--model', str(model_file), '--cache-dir', str(cache_dir),
+                     '--dry-run', *extra],
+                    capture_output=True, text=True, check=True, env=env,
+                )
+                marker = 'Config JSON ('
+                idx = proc.stdout.index(marker)
+                return json.loads(proc.stdout[proc.stdout.index('\n', idx) + 1:].strip())
+
+            cfg_default = dry_run_cfg('--mode', 'linger')
+            self.assertEqual(cfg_default['effort_position'], 'end')
+            self.assertEqual(cfg_default['reasoning_budget_tokens'], 0)
+
+            cfg_override = dry_run_cfg('--mode', 'linger', '--reasoning-budget', '2048')
+            self.assertEqual(cfg_override['effort_position'], 'end')
+            self.assertEqual(cfg_override['reasoning_budget_tokens'], 2048)
+
+            bad = subprocess.run(
+                ['bash', str(script), '--model', str(model_file), '--dry-run', '--reasoning-budget', '-1'],
+                capture_output=True, text=True, env={**os.environ, 'POLYSTRATA_TEST_RAM_GB': '16'},
+            )
+            self.assertEqual(bad.returncode, 2)
 
 
 if __name__ == '__main__':
