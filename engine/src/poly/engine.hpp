@@ -1247,15 +1247,26 @@ protected:
                          const std::vector<size_t>& outside_cnt_cls, size_t& slots_out, size_t& bytes_out);
     virtual void clear_arch_graphs() {}
 #if defined(STRATA_GPU_METAL)
+    struct MetalVmStats {
+        uint64_t wired_bytes = 0;
+        uint64_t compressor_bytes = 0;
+        uint64_t reclaimable_bytes = 0;
+        uint64_t swap_used_bytes = 0;
+        bool valid = false;
+    };
     static std::optional<uint64_t> metal_small_ram_avail_from_vm(
         std::optional<uint64_t> file_backed_avail,
         uint64_t total_ram,
         uint64_t wired_bytes,
-        uint64_t reclaimable_bytes);
+        uint64_t reclaimable_bytes,
+        uint64_t compressor_bytes = 0,
+        uint64_t swap_used_bytes = 0);
+    static size_t metal_small_ram_cap_for(uint64_t total_ram, uint64_t swap_used_bytes) noexcept;
     bool metal_predict_partial_cache() const;
     bool metal_ram_experts_conflict() const;
     virtual std::optional<uint64_t> metal_host_available() const;
     virtual std::optional<uint64_t> metal_small_ram_host_avail() const;
+    virtual MetalVmStats metal_vm_stats() const;
     virtual uint64_t metal_host_total_bytes() const;
     virtual size_t metal_current_allocated_bytes() const;
     size_t metal_host_reserve() const;
@@ -1277,6 +1288,21 @@ protected:
     bool metal_host_warning_ = false;
     bool metal_small_cap_logged_ = false;
 #if defined(STRATA_HAS_METAL_SME)
+    struct SmePrefillEnv {
+        bool enabled = false;
+        bool auto_mode = false;
+        float share = 0.25f;
+        int min_rows = 24;
+        bool fp32 = false;
+    };
+    static bool metal_cpu_has_sme();
+    static SmePrefillEnv parse_sme_prefill_env(const char* env_val, bool has_sme,
+                                               const char* share_env = nullptr,
+                                               const char* min_rows_env = nullptr,
+                                               const char* fp32_env = nullptr);
+    static SmePrefillEnv read_sme_prefill_env();
+    bool sme_prefill_eligible_for(const SmePrefillEnv& cfg, int n, bool pbias, bool ahead,
+                                  int gu_type, int u_type, int d_type) const noexcept;
     std::unique_ptr<SmePrefillRunner> sme_runner_;
     std::vector<uint8_t> on_sme_;
     std::vector<int32_t> sme_cand_, sme_experts_, sme_off_, sme_cur_, sme_tok_rows_;
@@ -1880,6 +1906,8 @@ protected:
     // first call has the slots take the experts it used most (pool_reseed()).
     std::vector<float> prompt_use_;
     int64_t prompt_rows_ = 0;
+    bool rekeep_backed_off_ = false;      ///< set by rekeep() when host RAM pressure triggered shrink_host_ram()
+    uint64_t pool_reseed_skips_ = 0;      ///< diagnostic counter: pool_reseed() skipped under host RAM/swap pressure
     void pool_reseed();
     // Read ahead: moe_router() also scores the next MoE layer's router on this layer's input (on the card, copied to
     // h_ahead_ before ev_, a part of a window apiece, as ev_row_; a head recorded as a graph copies it too), and
