@@ -16,6 +16,7 @@
 #include "mmq.hpp"
 #include "../src/poly/launch.hpp"
 #include "../src/poly/quantized.hpp"
+#include "../src/poly/repack.hpp"
 #include "ggml.h"
 #include "strata/gpu/metal.hpp"
 #include <algorithm>
@@ -47,6 +48,91 @@ int main(int argc,char** argv){
     const std::string source=blocks+"#define MV_DEQ\n"+md::read_source(STRATA_POLY_QUANT_SOURCE);
     const std::string old_source=old?blocks+"#define NVFP4_ROWS 4\n"+md::read_source(old):"";
     g::Stream s;ck(g::stream_create(&s));g::metal::set_optimize(true);
+    if(only=="planar_q8"){
+        auto make_q8_rows=[](int ni,int no){
+            const size_t rb=k::native_mmvq_weight_bytes(8,ni,1);
+            const int sample=std::min(no,512);
+            std::vector<unsigned char> head(rb*static_cast<size_t>(sample));
+            ggml_quantize_init(GGML_TYPE_Q8_0);
+            std::vector<float> wf(static_cast<size_t>(sample)*static_cast<size_t>(ni));
+            for(size_t i=0;i<wf.size();++i) wf[i]=0.4f*std::sin(float(i)*0.37f+0.13f);
+            std::vector<float> imp(static_cast<size_t>(ni),1.0f);
+            ggml_quantize_chunk(GGML_TYPE_Q8_0,wf.data(),head.data(),0,sample,ni,imp.data());
+            std::vector<unsigned char> out(rb*static_cast<size_t>(no));
+            for(int r=0;r<no;++r) std::memcpy(out.data()+static_cast<size_t>(r)*rb,head.data()+static_cast<size_t>(r%sample)*rb,rb);
+            return out;
+        };
+        struct Sh{const char* label; int ni,no;};
+        const Sh shapes[]={
+            {"wqkv_gate",2048,12288},
+            {"wq",2048,8192},
+            {"ssm_out/wo",4096,2048},
+            {"sh_down",512,2048},
+            {"wk/wv/sh_gu",2048,512},
+            {"beta_alpha",2048,64},
+            {"hc_down_inj",8192,260},
+            {"hc_up",256,8192},
+        };
+        std::printf("%-12s %-14s %9s %9s %9s %9s %7s %8s\n",
+                    "tensor","shape","gguf us","plan us","gguf GB/s","plan GB/s","ratio","max|d|");
+        for(const Sh& sh:shapes){
+            const size_t per=k::native_mmvq_weight_bytes(8,sh.ni,sh.no);
+            const int copies=per>(64ull<<20)?1:std::clamp<int>(int((64ull<<20)/std::max<size_t>(per,1)),2,32);
+            auto one=make_q8_rows(sh.ni,sh.no);
+            std::vector<unsigned char> one_p(per);
+            p::repack_q8_0_to_planar_cpu(one.data(),one_p.data(),sh.ni,sh.no);
+            Buffer dw_g(per*static_cast<size_t>(copies));
+            Buffer dw_p(per*static_cast<size_t>(copies));
+            for(int e=0;e<copies;++e){
+                ck(g::memcpy_sync(static_cast<unsigned char*>(dw_g.ptr)+per*static_cast<size_t>(e),one.data(),per,g::kHostToDevice));
+                ck(g::memcpy_sync(static_cast<unsigned char*>(dw_p.ptr)+per*static_cast<size_t>(e),one_p.data(),per,g::kHostToDevice));
+            }
+            for(int rows:{1,2,4,8}){
+                Buffer dx(values(static_cast<size_t>(rows)*static_cast<size_t>(sh.ni))),
+                       q(k::native_q8_1_bytes(sh.ni,rows)),
+                       y0(static_cast<size_t>(rows)*static_cast<size_t>(sh.no)*4),
+                       y1(static_cast<size_t>(rows)*static_cast<size_t>(sh.no)*4);
+                k::native_quantize_q8_1(dx.as(),q.ptr,sh.ni,rows,s);
+                ck(g::stream_synchronize(s));
+                auto run_gguf=[&](int i){
+                    const void* w=static_cast<unsigned char*>(dw_g.ptr)+per*static_cast<size_t>(i%copies);
+                    k::native_mmvq(8,w,q.ptr,y0.as(),sh.ni,sh.no,rows,s);
+                };
+                auto run_plan=[&](int i){
+                    const void* w=static_cast<unsigned char*>(dw_p.ptr)+per*static_cast<size_t>(i%copies);
+                    p::planar_q8_mmvq(w,q.ptr,y1.as(),sh.ni,sh.no,rows,s,p::metal_fast_math_enabled());
+                };
+                run_gguf(0); run_plan(0); ck(g::stream_synchronize(s));
+                auto ref=y0.read(static_cast<size_t>(rows)*static_cast<size_t>(sh.no));
+                auto got=y1.read(static_cast<size_t>(rows)*static_cast<size_t>(sh.no));
+                float mdiff=0;
+                for(size_t i=0;i<ref.size();++i) mdiff=std::max(mdiff,std::fabs(ref[i]-got[i]));
+                int reps=std::max(20,std::min(reps0,300));
+                const auto t0=std::chrono::steady_clock::now();
+                for(int i=0;i<reps;++i) run_gguf(i);
+                ck(g::stream_synchronize(s));
+                const double us0=std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-t0).count();
+                if(us0<25000) reps=std::min(kMaxReps,int(reps*25000.0/std::max(us0,1.0))+1);
+                else if(us0>100000) reps=std::max(10,int(reps*40000.0/us0));
+                double best[2]={1e30,1e30};
+                for(int r=0;r<rounds;++r) for(int v=0;v<2;++v){
+                    if(v==0) run_gguf(0); else run_plan(0);
+                    ck(g::stream_synchronize(s));
+                    const auto a0=std::chrono::steady_clock::now();
+                    for(int i=1;i<=reps;++i){ if(v==0) run_gguf(i); else run_plan(i); }
+                    ck(g::stream_synchronize(s));
+                    best[v]=std::min(best[v],std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-a0).count()/reps);
+                }
+                const double bytes=double(per)+double(k::native_q8_1_bytes(sh.ni,rows))+4.0*double(sh.no)*rows;
+                char lb[32]; std::snprintf(lb,sizeof lb,"%dx%d r=%d",sh.ni,sh.no,rows);
+                std::printf("%-12s %-14s %9.1f %9.1f %9.1f %9.1f %6.2fx %8.2e\n",
+                            sh.label,lb,best[0],best[1],bytes/best[0]/1e3,bytes/best[1]/1e3,
+                            best[0]/std::max(best[1],1e-9),mdiff);
+                std::fflush(stdout);
+            }
+        }
+        return 0;
+    }
     if(only=="qwen4_bw2"){
         auto make_quant_rows=[](int type,int ni,int no){
             const size_t rb=k::native_mmvq_weight_bytes(type,ni,1);
