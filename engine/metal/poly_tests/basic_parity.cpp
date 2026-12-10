@@ -551,7 +551,7 @@ static int test_route_parallel_parity(g::Stream stream) {
     for (int ne : {64, 128, 256, 257, 384, 512}) {
         const int n_used = 8, rows = 4;
         std::vector<float> logits(size_t(rows) * size_t(ne));
-        std::vector<float> bias(size_t(ne)), escale(size_t(ne));
+        std::vector<float> bias(static_cast<size_t>(ne)), escale(static_cast<size_t>(ne));
         for (int r = 0; r < rows; ++r) {
             for (int e = 0; e < ne; ++e) {
                 const double x = double(r * 173 + e * 19 + ne * 7);
@@ -874,7 +874,7 @@ int main() {
             d_bl.put(bl.data(), bl.size() * 4);
             p::likeliest_rows_remap(d_bl.f(), big_n, big_rows, nullptr, static_cast<p::Likeliest*>(d_bo.ptr), stream);
             ck(g::stream_synchronize(stream));
-            std::vector<p::Likeliest> bo(size_t(big_rows));
+            std::vector<p::Likeliest> bo(static_cast<size_t>(big_rows));
             ck(g::memcpy_sync(bo.data(), d_bo.ptr, size_t(big_rows) * sizeof(p::Likeliest), g::kDeviceToHost));
             for (int r = 0; r < big_rows; ++r) {
                 const float* row = bl.data() + size_t(r) * big_n;

@@ -1377,7 +1377,7 @@ int main(){
                 for (int cnt : {128, 256}) {
                     // Patterns: 0 = mixed duplicates (>16 dups + singletons + -1), 1 = all distinct, 2 = all -1
                     for (int pat = 0; pat < 3; ++pat) {
-                        std::vector<int32_t> ids(size_t(cnt));
+                        std::vector<int32_t> ids(static_cast<size_t>(cnt));
                         if (pat == 0) {
                             for (int i = 0; i < cnt; ++i) {
                                 if ((i % 19) == 3) ids[size_t(i)] = -1;
@@ -1598,7 +1598,7 @@ int main(){
             // mmvq_indexed hitting k4 / k4r4 / k4r8
             {
                 const int ino = 1537;
-                std::vector<int32_t> rids(size_t(ino));
+                std::vector<int32_t> rids(static_cast<size_t>(ino));
                 std::vector<uint8_t> gath(size_t(ino) * krb);
                 for (int o = 0; o < ino; ++o) {
                     const int id = int((uint64_t(o) * 1997ULL + 2499ULL) % uint64_t(kno_max));
@@ -1633,7 +1633,7 @@ int main(){
             }
             auto mwf = values(size_t(mtot) * mni, 0.35f);
             std::vector<float> mimp(mni, 1.0f);
-            std::vector<int32_t> mrids(size_t(mno));
+            std::vector<int32_t> mrids(static_cast<size_t>(mno));
             for (int o = 0; o < mno; ++o) mrids[size_t(o)] = int((uint64_t(o) * 3001ULL + 4199ULL) % uint64_t(mtot));
             Buffer dmrids(size_t(mno) * 4); dmrids.put(mrids.data(), size_t(mno) * 4);
             for (int t : {12, 13, 14, 8}) {

@@ -72,14 +72,14 @@ kernel void poly_gemv_v4_1(constant BasicArgs& a [[buffer(0)]], uint o [[threadg
     float acc = 0.0f;
     if (a.kind) {
         device const packed_ushort4* w4 = reinterpret_cast<device const packed_ushort4*>(a.p[0]) + src_o * ulong(n4);
-#pragma clang loop unroll(2)
+#pragma clang loop unroll_count(2)
         for (int i = int(tid); i < n4; i += 128) {
             const float4 wf = as_type<float4>(uint4(ushort4(w4[i])) << 16u);
             acc += dot(wf, float4(x4[i]));
         }
     } else {
         device const packed_float4* w4 = reinterpret_cast<device const packed_float4*>(a.p[0]) + src_o * ulong(n4);
-#pragma clang loop unroll(2)
+#pragma clang loop unroll_count(2)
         for (int i = int(tid); i < n4; i += 128) acc += dot(float4(w4[i]), float4(x4[i]));
     }
     const float ws = simd_sum(acc);
@@ -148,14 +148,14 @@ kernel void poly_gemv_v4_sg_1(constant BasicArgs& a [[buffer(0)]], uint grp [[th
     float acc = 0.0f;
     if (a.kind) {
         device const packed_ushort4* w4 = reinterpret_cast<device const packed_ushort4*>(a.p[0]) + src_o * ulong(n4);
-#pragma clang loop unroll(2)
+#pragma clang loop unroll_count(2)
         for (int i = int(lane); i < n4; i += 32) {
             const float4 wf = as_type<float4>(uint4(ushort4(w4[i])) << 16u);
             acc += dot(wf, float4(x4[i]));
         }
     } else {
         device const packed_float4* w4 = reinterpret_cast<device const packed_float4*>(a.p[0]) + src_o * ulong(n4);
-#pragma clang loop unroll(2)
+#pragma clang loop unroll_count(2)
         for (int i = int(lane); i < n4; i += 32) acc += dot(float4(w4[i]), float4(x4[i]));
     }
     const float sum = simd_sum(acc);
