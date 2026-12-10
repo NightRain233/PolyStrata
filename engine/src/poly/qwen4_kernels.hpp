@@ -162,6 +162,17 @@ bool q4_gr_up_gate_mean_quant(int w_type, const void* w_up, const void* lo_xq, c
 /// native_quantize_q8_1(att, q8, n_head * head_dim, rows).
 void q4_mul_sigmoid_q8_1(const float* att, const float* qg, void* q8, int head_dim, int n_head, int rows, void* stream);
 
+/// Optional fused MoE combine inputs absorbed into `q4_gr_fused_read` (Metal, rows == 1, apply == true):
+/// computes `fo[i] = sh_fo[i] * sigmoid(sg[0]) + sum_{k=0..n_used-1} moe_w[k] * moe_d[k, i]` on the fly
+/// inside `q4_gr_fused_down`, materializing `fo` into `block_out` for `q4_gr_fused_up` behind the existing barrier.
+struct Q4GrMoeCombine {
+    const float* sh_fo = nullptr;
+    const float* sg = nullptr;
+    const float* moe_d = nullptr;
+    const float* moe_w = nullptr;
+    int n_used = 0;
+};
+
 #if defined(STRATA_GPU_METAL)
 /// Multi-sequence fused Qwen4 GDN decode path for Engine::step() (1..16 sequences, s_dim == 128):
 /// replaces 2x q4_split_2d + per-sequence conv4_silu/gdn_step_sigmoid + separate Q8_1 quantization (3 launches total).
@@ -183,6 +194,12 @@ bool q4_gr_up_gate_mean_quant(const void* w_up, int w_type, const void* lo_q8, c
 /// Returns true iff STRATA_METAL_GR_FUSED=1 is set in the environment (cached once, opt-in).
 bool q4_metal_gr_fused_enabled() noexcept;
 
+/// Returns true iff STRATA_METAL_PARALLEL_WAVES=1 is set (default 0, opt-in).
+bool q4_metal_parallel_waves_enabled() noexcept;
+
+/// Returns true iff STRATA_METAL_FUSED_EPILOGUE=1 is set (default 0, opt-in).
+bool q4_metal_fused_epilogue_enabled() noexcept;
+
 /// Workspace sizes (in floats) required for `part_buf` and `ssg_buf` in `q4_gr_fused_read`
 /// for up to `max_rows` (<= 8; chunks of 4 reuse the same scratch).
 struct Q4GrFusedScratch {
@@ -196,6 +213,8 @@ Q4GrFusedScratch q4_gr_fused_scratch_size(int n_embd, int hc, int hc_lr, int max
 /// Supports rows in 1..8 (chunked in groups of up to 4), hc == 4, hc_lr == 256, n_embd > 0 && (n_embd % 32) == 0
 /// (and (n_embd % 256) == 0 when w_down_type or separate w_inj_type is Q4_K or Q6_K),
 /// and weight GGML types Q4_K (12), Q8_0 (8), Q6_K (14), BF16 (30), F16 (1).
+/// When `moe_combine != nullptr` (requires rows == 1 and block_out != nullptr), absorbs MoE combine into
+/// Kernel 1 and materializes the combined vector into `block_out` before Kernel 2.
 /// Returns true if launched, false if the caller should fall back to the stock GR path.
 bool q4_gr_fused_read(int w_down_type, const void* w_down,
                       int w_inj_type, const void* w_inj,
@@ -211,15 +230,23 @@ bool q4_gr_fused_read(int w_down_type, const void* w_down,
                       float* part_buf,
                       float* ssg_buf,
                       int n_embd, int hc, int hc_lr, int rows, float eps,
-                      void* stream);
+                      void* stream,
+                      const Q4GrMoeCombine* moe_combine = nullptr);
+
+/// Fused Router logits [rows, n_expert] (F32 or BF16 weights) + Shared-Expert scalar gate [rows] (F32 weights)
+/// in a single Metal dispatch (eliminating standalone q4_shexp_gate_mul).
+void q4_router_plus_shgate(const void* w_gate, bool gate_is_bf16, const float* w_sh_gate,
+                           const float* xn, float* rl_out, float* sg_out,
+                           int n_embd, int n_expert, int rows, void* stream);
 #else
 // ---- 6. CUDA/HIP Fused MoE & GR Acceleration Kernels ----
 
 /// Fused SwiGLU clamp + Q8_1 quantization directly into q8 (separate gate [rows, n] and up [rows, n]; n % 32 == 0).
 /// Bitwise identical to swiglu_clamp(gate, up, h, rows * n, limit) followed by native_quantize_q8_1(h, q8, rows * n, 1).
 void q4_swiglu_clamp_q8_1(const float* gate, const float* up, void* q8, int n, int rows, float limit, void* stream);
+#endif
 
-/// Fused MoE combine + GR tail write + optional DFlash2 HC mean tap:
+/// Fused MoE combine + GR tail write + optional DFlash2 HC mean tap (CUDA/HIP and Metal):
 ///   1) fo_i = fo[t, i] * sigmoid(sg[t]) + sum_k (w[t,k] * down_scale[ids[t,k]]) * d[t,k,i]
 ///   2) r[t, c, i] = fmaf(fo_i, 2 * sigmoid(inject[t, c] / hc), r[t, c, i])  for c = 0..hc-1
 ///   3) if tap_out != nullptr: tap_out[t * tap_stride + i] = mean_c r[t, c, i]
@@ -228,6 +255,5 @@ void q4_moe_combine_gr_write(float* r, const float* fo, const float* sg, const f
                              const float* w, const float* down_scale, const int32_t* ids,
                              const float* inject, float* tap_out, int64_t tap_stride,
                              int n_embd, int n_used, int hc, int rows, void* stream);
-#endif
 
 }  // namespace strata::poly
