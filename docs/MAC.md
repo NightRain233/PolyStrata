@@ -177,9 +177,9 @@ starting the server. Every automatic setting can be overridden with explicit fla
 
 | Unified memory (`--mode linger`) | Effective mode | Context | Slots | KV cache & snapshots | Approximations & caches |
 | --- | --- | --- | --- | --- | --- |
-| `<= 18 GB` (16 / 18 GB Mac) | `linger-compact-batch2` | 24,576 | 2 | BasinKV QSA (`wht_int4` / `q8_0` / `sphere`, pool 256 MiB), `--snap-dtype fp16` | Fast partial-cache flags (`--prefill-cache-bias-max 2048`, `--consensus-bias 0.8`, `--batch-mtp auto`, `--swap-adaptive`), 512 MiB conv cache, 512 MiB shared prefix, `parallel: 2`, `max_active_decode: 2`, `decode_quantum: 8`, `effort_position: "end"`, `reasoning_budget_tokens: 1024` |
+| `<= 18 GB` (16 / 18 GB Mac) | `linger-compact-batch2` | 24,576 | 2 | BasinKV QSA (`wht_int4` / `q8_0` / `sphere`, pool 256 MiB), `--snap-dtype fp16` | Fast partial-cache flags (`--prefill-cache-bias-max 2048`, `--consensus-bias 0.8`, `--batch-mtp auto`, `--swap-adaptive`), 512 MiB conv cache, 512 MiB shared prefix, `parallel: 2`, `max_active_decode: 2`, `decode_quantum: 8`, `effort_position: "end"`, `reasoning_budget_tokens: 0` (uses `answer_room`; `--reasoning-budget <N>` opt-in) |
 | `19–47 GB` (24 / 32 / 36 GB Mac) | `linger-batch2` | 32,768 | 2 | BasinKV QSA (`wht_int4` / `q8_0` / `sphere`, pool 512 MiB at 24 GB, 768 MiB at 32–36 GB), `--snap-dtype fp16` | Same + 1,024 MiB conv cache, 512 MiB shared prefix (`--swap-adaptive` auto-on at `<= 24 GB`) |
-| `>= 48 GB` (48 / 64 / 128 GB Mac) | `linger-lossless-batch2` | 32,768 | 2 | `--kv q8_0` (lossless), FP32 snapshots | **100% lossless** (no requant, skip or cache-bias), `--batch-mtp auto`, 1,024 MiB conv cache, 1,024 MiB shared prefix, `effort_position: "end"`, `reasoning_budget_tokens: 1024` |
+| `>= 48 GB` (48 / 64 / 128 GB Mac) | `linger-lossless-batch2` | 32,768 | 2 | `--kv q8_0` (lossless), FP32 snapshots | **100% lossless** (no requant, skip or cache-bias), `--batch-mtp auto`, 1,024 MiB conv cache, 1,024 MiB shared prefix, `effort_position: "end"`, `reasoning_budget_tokens: 0` (uses `answer_room`; `--reasoning-budget <N>` opt-in) |
 
 Every unified-memory tier defaults to real 2-slot concurrency so foreground chat does not wait behind a
 background `model_invoke` or second agent decode. On 16–18 GB Macs, the default uses compact 24K BasinKV
@@ -259,11 +259,13 @@ Key Apple Silicon `strata-poly` and server controls behind these numbers:
   while warming tool experts.
 - **Server guards for 3-bit agent turns (`effort_position`, `reasoning_budget_tokens`, `degenerate_loop_guard`):**
   See [Config keys](DETAILS.md#config-keys) in `docs/DETAILS.md`. `qwen4exp` defaults `effort_position` to
-  `"end"` so mixed `none`/`low` calls keep the cached KV prefix; `<= 24 GiB` presets default
-  `reasoning_budget_tokens` to `1024` to cap unbudgeted thinking; and `degenerate_loop_guard` (on by default;
-  `STRATA_DEGENERATE_LOOP_GUARD=0` disables it) breaks rare 3-bit malformed tool-call/tag loops cleanly as
-  `"length"` (stopped a captured 3,250-token IQ3_XXS loop at token 310 with initial `<tool_call>bash>` and
-  token 763 without it, with 0 false positives on valid `write` tool calls and live runs).
+  `"end"` so mixed `none`/`low` calls keep the cached KV prefix. Apple Silicon Qwen4 presets and `run-qwen4.sh`
+  default `reasoning_budget_tokens` to `0`, relying on `answer_room` to reserve 25% of `max_tokens` for the
+  answer instead of hard-capping `medium`/`high` thinking at 1,024 tokens (`--reasoning-budget <N>` remains
+  opt-in). `degenerate_loop_guard` (on by default; `STRATA_DEGENERATE_LOOP_GUARD=0` disables it) breaks rare
+  3-bit malformed tool-call/tag loops cleanly as `"length"` (stopped a captured 3,250-token IQ3_XXS loop at
+  token 310 with initial `<tool_call>bash>` and token 763 without it, with 0 false positives on valid `write`
+  tool calls and live runs).
 
 ### Additional Qwen and ready-pack choices
 

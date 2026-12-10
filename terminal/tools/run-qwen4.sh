@@ -33,7 +33,7 @@ CONV_CACHE_MIB_OVERRIDE=""
 SHARED_PREFIX_MIB_OVERRIDE=""
 PREFILL_BIAS_MAX="2048"
 EFFORT_POSITION="end"
-REASONING_BUDGET="1024"
+REASONING_BUDGET="0"
 SNAP_DTYPE_OVERRIDE=""
 SAVE_PROFILE=""
 USE_DRAFT_VOCAB="1"
@@ -59,7 +59,7 @@ usage() {
                      - >=48 GB Mac (48/64/128 GB): 32K 2 路 100% 无损（Q8_0 KV + 无近似项 + FP32 快照 + 1024 MiB 对话缓存 + 1024 MiB 共享前缀）
   linger-batch2    强制 32K 双路防阻塞模式（<=18 GB 用 320 MiB BasinKV QSA + fp16；24–36 GB 用 512/768 MiB BasinKV；>=48 GB 用无损 Q8_0 KV）
   single           16K 单路极速模式（同样开启 1024 MiB 对话缓存 + 512 MiB 共享前缀持久化，避免后台调用冲掉主会话）
-  single-lossless  16K 100% 无损单路模式（关闭 requant/剪枝/偏置，严格零近似损失；仍保留无损 KV 缓存与防失控思考预算）
+  single-lossless  16K 100% 无损单路模式（关闭 requant/剪枝/偏置，严格零近似损失；仍保留无损 KV 缓存与默认 answer_room 动态回答预留）
 
 常用选项:
   --model <PATH>             必填。模型目录（如 ~/models/qwen4-gsq-rco-iq3_xxs）或 *-00001-of-00002.gguf 路径
@@ -78,7 +78,7 @@ usage() {
   --snap-dtype <FMT>         覆盖 --snap-dtype（f32 | fp16 | bf16；<=24 GB 开启缓存或 <48 GB 双路默认 fp16；>=48 GB linger 默认无损 f32）
   --save-profile <PATH>      指定并持续记录热点专家统计文件（透传给 strata-poly --expert-profile，如 expert-profile-linger.txt）
   --effort-position <POS>    覆盖 server JSON effort_position：end（默认，保持 KV 前缀对齐）或 start
-  --reasoning-budget <N>     覆盖未指定预算时的默认思考上限 reasoning_budget_tokens（默认 1024；0 不限）
+  --reasoning-budget <N>     覆盖未指定预算时的思考上限 reasoning_budget_tokens（默认 0，交由 server answer_room 动态为回答预留 25% max_tokens；可显式指定正整数硬上限如 2048）
   --no-draft-vocab           关闭零拷贝 106K 中英草稿词表（默认开启，仅占 0.41 MB）
   --no-qsa                   关闭 --basinkv-qsa（默认在 BasinKV 模式下开启）
   --no-swap-adaptive         关闭 <=24 GB Linger 模式自动开启的 --swap-adaptive 内存水位限流
@@ -92,7 +92,7 @@ usage() {
 说明:
   * 脚本默认开启 Apple Silicon 加速内核环境变量：STRATA_METAL_IQ3S_K1=1、STRATA_NEON_DOT_ROWS=1；--mode linger / linger-batch2 额外开启 STRATA_METAL_GR_FUSED=1（均可通过外部环境变量覆盖为 0）。
   * 引擎内置 Metal 自动优化保持默认生效：双缓冲异步 staging（STRATA_POLY_STAGE_RING，Metal 默认开启）与 M4+ 自动 SME2 短提示加速（STRATA_METAL_SME_PREFILL=auto，M1–M3 自动关闭）。
-  * 所有模式默认开启 effort_position="end"、reasoning_budget_tokens=1024 与 3-bit 退化工具调用循环保护（STRATA_DEGENERATE_LOOP_GUARD=1）；客户端显式传参始终优先。
+  * 所有模式默认开启 effort_position="end"、reasoning_budget_tokens=0（交由 server answer_room 动态为回答预留 25% max_tokens，仍支持 --reasoning-budget <N> 显式设限）与 3-bit 退化工具调用循环保护（STRATA_DEGENERATE_LOOP_GUARD=1）；客户端显式传参始终优先。
   * 启动后 OpenAI/Anthropic API 地址：http://127.0.0.1:<PORT>/v1 ，Monitor 实时监控面板：http://127.0.0.1:<PORT> （瓶颈分析：/#ttrace）
 EOF
 }

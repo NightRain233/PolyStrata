@@ -212,7 +212,7 @@ def recommend_linger_tier(ram_gb: float) -> dict:
             "min_free_mib": 2560,
             "swap_adaptive": False,
             "effort_position": "end",
-            "reasoning_budget_tokens": 1024,
+            "reasoning_budget_tokens": 0,
         }
     if ram > 18.0:
         return {
@@ -231,7 +231,7 @@ def recommend_linger_tier(ram_gb: float) -> dict:
             "min_free_mib": 1536 if ram <= 24.0 else 2560,
             "swap_adaptive": ram <= 24.0,
             "effort_position": "end",
-            "reasoning_budget_tokens": 1024,
+            "reasoning_budget_tokens": 0,
         }
     return {
         "tier": "<=18GB",
@@ -249,7 +249,7 @@ def recommend_linger_tier(ram_gb: float) -> dict:
         "min_free_mib": 1024 if ram <= 16.0 else 1152,
         "swap_adaptive": True,
         "effort_position": "end",
-        "reasoning_budget_tokens": 1024,
+        "reasoning_budget_tokens": 0,
     }
 
 
@@ -339,9 +339,8 @@ def recommend_poly_args(info, *, family, model="", model_spec=None, context=8192
         args += ["--conversation-cache-mib", "1024"]
         reasons.append("conversation KV cache (1024 MiB, bounded by host RAM floor) survives interleaved requests")
         cfg_updates["effort_position"] = "end"
-        cfg_updates["reasoning_budget_tokens"] = 1024
         reasons.append("effort_position=end preserves KV prefix across reasoning_effort changes; "
-                       "default thinking budget 1024 tokens guards against runaway unbudgeted thinking")
+                       "server answer_room handles dynamic thinking room unless an explicit budget is set")
 
     if has_ple and ((0.0 < ram_gb <= 32.0) or (ram_gb > 0.0 and active_weights_gb + ple_gb + 6.0 > ram_gb)):
         args.append("--ple-direct")
