@@ -14,9 +14,9 @@
 #include "gdn_mma_control.hpp"
 #include "qwen4_kv_nvfp4.hpp"
 #include "qwen4_loop.hpp"
+#include "strata/ngram/ple_reader.hpp"
 #if !defined(STRATA_GPU_METAL)
 #include "qwen4_lm_head_sm120.hpp"
-#include "strata/ngram/ple_reader.hpp"
 #endif
 
 #include <array>
@@ -101,8 +101,8 @@ protected:
     bool pick_guess(Likeliest* out) override;   // the 2-bit draft head (STRATA_QWEN4_DRAFT_HEAD2=1); not on Metal
     void prepare_lm_head() override;            // opt-in STRATA_POLY_LM_HEAD_SM120=1 bit-plane LM head
     bool try_bitplane_picks(const float* h, int rows, Likeliest* out) override;
-    void read_begins(const int32_t* tokens, int n) override;   // --ple-direct's prompt read-ahead; not on Metal
 #endif
+    void read_begins(const int32_t* tokens, int n) override;   // --ple-direct's prompt read-ahead
     void on_copy_seq(int from, int to) override;
     void layer_head(Layer& L, int il, int n) override;
     void layer_tail(Layer& L, int il, int n) override;
@@ -299,7 +299,6 @@ private:
 
     void prepare_ple(const int32_t* tokens, int n, bool async_stream, bool direct_metal = false,
                      bool upload_gpu = true);
-#if !defined(STRATA_GPU_METAL)   // the --ple-direct reader's read-ahead (the reader is not on Metal)
     /// The direct PLE reader's rows of `token` at `pos`, the verify window's token at pos - pos_, asked for while
     /// the guesses after it are drafted: the reads land in the reader's row cache, and the window's own read in
     /// prepare_ple() takes them from there.  Rows only; nothing the model computes changes.
@@ -312,7 +311,6 @@ private:
     void ple_prompt_drain(int64_t end);
     /// Waits for every read ahead and forgets the prompt's (on_reset(), or a read that is not the call's).
     void ple_ahead_reset();
-#endif
     void ple(Block& B, int n);
     void gdn(Block& B, CacheSlot& S, int n);
     void attn(Block& B, CacheSlot& S, int il, int64_t pos, int n);
@@ -386,7 +384,6 @@ private:
     std::unique_ptr<strata::GgufFile> ple_gg_;   ///< external PLE table GGUF (--ple-gguf); null when read from gg_
     size_t ple_gg_bytes_ = 0;                    ///< file_size() of ple_gg_ (0 when null)
     size_t gg_shadowed_ple_bytes_ = 0;           ///< unused per_layer_token_embd bytes inside gg_ when --ple-gguf overrides it
-#if !defined(STRATA_GPU_METAL)
     static constexpr int kPleAhead = 8;                          ///< a window's tokens read ahead at most
     std::vector<uint8_t> ple_ahead_raw_;                         ///< kPleAhead tokens' rows, the reads' landing place
     strata::ngram::PleReader::Ticket ple_ahead_tk_[kPleAhead];   ///< the reads ple_read_ahead() has out
@@ -410,7 +407,6 @@ private:
     /// Last of the PLE members, so that it is destroyed first: its I/O thread stops before the landing places above
     /// (ple_ahead_raw_, ple_pr_) are freed.
     std::unique_ptr<strata::ngram::PleReader> ple_reader_;   ///< rows straight from disk (--ple-direct); null when mapped
-#endif
     bool ple_direct_ = false;        ///< the reader is open; ple_table_ stays null with it
     void* head2_ = nullptr;          ///< the output matrix's 2-bit copy for the draft block's guesses (pick_guess())
     void* head2_scratch_ = nullptr;

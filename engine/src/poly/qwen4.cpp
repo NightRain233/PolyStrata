@@ -32,8 +32,12 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
-#if defined(__linux__)
+#if defined(__APPLE__)
 #include <sys/mman.h>
+#include <unistd.h>
+#elif defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 namespace strata::poly {
@@ -43,6 +47,26 @@ constexpr int kConv = 4;
 constexpr float kMinWeightSum = 6.103515625e-5f;
 constexpr size_t kScoreFloats = size_t(16) << 20;
 constexpr size_t kQ8WorkRows = 2048;
+
+void drop_ple_mmap_pages(const uint8_t* p, size_t n) {
+#if defined(__APPLE__)
+    const size_t pg = (size_t) std::max<long>(getpagesize(), 4096);
+    const uintptr_t a = ((uintptr_t) p + pg - 1) & ~(uintptr_t) (pg - 1);
+    const uintptr_t b = ((uintptr_t) p + n) & ~(uintptr_t) (pg - 1);
+    if (p && b > a) {
+        (void) msync((void*) a, b - a, MS_INVALIDATE);
+        (void) madvise((void*) a, b - a, MADV_DONTNEED);
+    }
+#elif defined(__linux__)
+    const size_t pg = (size_t) std::max<long>(sysconf(_SC_PAGESIZE), 4096);
+    const uintptr_t a = ((uintptr_t) p + pg - 1) & ~(uintptr_t) (pg - 1);
+    const uintptr_t b = ((uintptr_t) p + n) & ~(uintptr_t) (pg - 1);
+    if (p && b > a) (void) madvise((void*) a, b - a, MADV_DONTNEED);
+#else
+    (void) p;
+    (void) n;
+#endif
+}
 
 }  // namespace
 
@@ -91,7 +115,6 @@ Qwen4::~Qwen4() {
     stop_ple_warmer();
     if (bell_pending_) bell_unwind();
     if (st_) cudaStreamSynchronize(cs(st_));
-#if !defined(STRATA_GPU_METAL)
     // the reads' landing places go before the reader, each queue on its own (a throw from one does not skip the other)
     try {
         ple_drain_ahead();
@@ -109,7 +132,6 @@ Qwen4::~Qwen4() {
                      (unsigned long long) s.requests, (unsigned long long) s.cache_hits, (unsigned long long) s.reads,
                      (unsigned long long) s.bytes, s.wait_us / 1000.0);
     }
-#endif
 #if !defined(STRATA_GPU_METAL)
     if (lm_head_sm120_) {
         q4_lm_head_sm120_destroy(lm_head_sm120_);
@@ -354,9 +376,6 @@ void Qwen4::load_geometry() {
         for (int i = 0; i < ple_n_heads_; ++i)
             need(ple_offsets_[(size_t) i] + ple_vocab_sizes_[(size_t) i] <= ple_table_rows_,
                  "ple head offset + vocab_size exceeds per_layer_token_embd rows");
-#if !defined(STRATA_GPU_METAL)
-        // Metal keeps the map: its unified-memory path writes small gathers into ple_emb_'s host view with no
-        // copy at all, and there the map costs nothing extra.  Everywhere else the reader's own reads replace it.
         if (opt_.ple_direct) {
             std::string ple_path;
             uint64_t ple_off = 0;
@@ -374,12 +393,25 @@ void Qwen4::load_geometry() {
                 }
             }
             if (have_loc) {
+                size_t cache_rows = size_t(1) << 20;
+                if (const char* v = std::getenv("STRATA_PLE_CACHE_ROWS"); v && *v) {
+                    char* end = nullptr;
+                    const unsigned long long parsed = v[0] == '-' ? 0ULL : std::strtoull(v, &end, 10);
+                    if (v[0] == '-' || end == v || *end != '\0' || parsed > (1ULL << 26)) {
+                        std::fprintf(stderr,
+                                     "strata-poly: qwen4: bad STRATA_PLE_CACHE_ROWS=%s (expected 0..67108864); using default %zu\n",
+                                     v, cache_rows);
+                    } else {
+                        cache_rows = (size_t) parsed;
+                    }
+                }
                 ple_reader_ = std::make_unique<strata::ngram::PleReader>();
                 std::string err;
-                if (ple_reader_->open(ple_path, ple_off, ple_table_rows_, 256, 1u << 20, err, true,
+                if (ple_reader_->open(ple_path, ple_off, ple_table_rows_, 256, cache_rows, err, true,
                                       (uint32_t) ple_row_bytes_)) {
                     ple_reader_->set_keepalive(100.0, 60.0);   // the Flash Next serve's own defaults
                     ple_direct_ = true;
+                    drop_ple_mmap_pages(table_bytes, payload);
                     const char* ahead = std::getenv("STRATA_QWEN4_PLE_AHEAD");
 #ifdef _WIN32
                     // Windows: off unless asked (#508: an RX 5700 XT with a QLC NVMe read a 6,000-token prompt no faster
@@ -398,7 +430,6 @@ void Qwen4::load_geometry() {
                 }
             }
         }
-#endif
         if (!ple_direct_) ple_table_ = table_bytes;
         if (ple_gg_) {
             std::fprintf(stderr, "strata-poly: qwen4: PLE table from %s (%s, %llu rows, %.2f GiB, %s)\n",
@@ -1810,7 +1841,6 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
     float* direct_dst = nullptr;
 #endif
     float* emb_dst = direct_dst ? direct_dst : h_ple_emb_;
-#if !defined(STRATA_GPU_METAL)
     if (ple_direct_) {
         // the whole step's rows at once: the reader dedupes them, sorts them by page and runs its reads on its
         // io thread, and collect blocks only for the ones the disk still owes - the same issue/collect pair the
@@ -1844,7 +1874,6 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
         if (!ple_reader_->collect(tk, err))
             throw std::runtime_error("qwen4: the direct PLE table read failed: " + err);
     }
-#endif
     auto dequant_tok = [&](int t) {
         const int64_t* idx = ple_idx_.data() + (size_t) t * (size_t) ple_n_heads_;
         float* dst = emb_dst + (size_t) t * (size_t) ple_dim_;
@@ -1883,7 +1912,6 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
     }
 }
 
-#if !defined(STRATA_GPU_METAL)   // the --ple-direct reader's read-ahead (the reader is not on Metal)
 void Qwen4::ple_read_ahead(int32_t token, int64_t pos) {
     if (!ple_direct_ || !ple_ahead_ || rows_of_ || ple_ahead_raw_.empty()) return;
     const int64_t at = pos - pos_;
@@ -2012,7 +2040,6 @@ void Qwen4::ple_ahead_reset() {
     ple_pr_pos0_ = ple_pr_next_ = 0;
     ple_pr_seq_ = -1;
 }
-#endif
 
 void Qwen4::ple(Block& B, int n) {
     if (!recording_) {
@@ -2067,7 +2094,9 @@ void Qwen4::on_loaded() {
 }
 
 void Qwen4::start_ple_warmer() {
-    if (!has_ple_ || !ple_table_ || ple_table_rows_ == 0 || ple_row_bytes_ == 0 || ple_warmer_.joinable()) return;
+    if (!has_ple_ || ple_direct_ || ple_reader_ || !ple_table_ || ple_table_rows_ == 0 || ple_row_bytes_ == 0 ||
+        ple_warmer_.joinable())
+        return;
     const size_t total = saturating_mul_sz((size_t) ple_table_rows_, ple_row_bytes_);
     const size_t avail = host_ram_available();
     const size_t pending_cold = pending_cold_expert_ram_bytes();
@@ -2078,16 +2107,21 @@ void Qwen4::start_ple_warmer() {
     const uint8_t* base = ple_table_;
     ple_warmer_ = std::thread([this, base, total] {
         constexpr size_t kChunk = size_t(4) << 20;
+#if defined(__APPLE__)
+        const size_t pg = (size_t) std::max<long>(getpagesize(), 4096);
+#else
+        constexpr size_t pg = 4096;
+#endif
         volatile uint8_t sink = 0;
         for (size_t off = 0; off < total; off += kChunk) {
             if (ple_warm_stop_.load(std::memory_order_relaxed)) break;
             const size_t len = std::min(kChunk, total - off);
-#if defined(__linux__)
-            const uintptr_t a = (uintptr_t) (base + off) & ~uintptr_t(4095);
+#if defined(__linux__) || defined(__APPLE__)
+            const uintptr_t a = (uintptr_t) (base + off) & ~(uintptr_t) (pg - 1);
             const uintptr_t b = (uintptr_t) (base + off + len);
             if (b > a) (void) madvise((void*) a, b - a, MADV_WILLNEED);
 #endif
-            for (size_t i = 0; i < len; i += 4096) sink ^= base[off + i];
+            for (size_t i = 0; i < len; i += pg) sink ^= base[off + i];
         }
         (void) sink;
     });
@@ -3937,9 +3971,7 @@ void Qwen4::on_keep(int64_t pos0, int n) {
 }
 
 void Qwen4::on_reset() {
-#if !defined(STRATA_GPU_METAL)
     ple_ahead_reset();   // a read given up, or the decode window's: nothing of it is the next request's
-#endif
     if (df2_) {
         df2_->reset();
         df2_pending_pos0_ = 0;
@@ -4178,9 +4210,7 @@ void Qwen4::draft_step(int32_t token, int i) {
     Layer& L = layers_[(size_t) n_layer_];
     Block& B = blocks_[(size_t) n_layer_];
     float* own = hn_ + hc_dim_;
-#if !defined(STRATA_GPU_METAL)
     ple_read_ahead(token, pos_ + i);   // the next window's rows of this token, read while the guesses are drafted
-#endif
     draft_input_q4(&token, pos_ + i, i == 0 ? hn_ : own, 1, /*synced_metal=*/true);
     block_attend(pos_ + i, 1);
     gr_read_after_write(B.hc_ffn, r_, ao_, gr_inj_attn_, xn_, xq_, gr_inj_ffn_, 1);
