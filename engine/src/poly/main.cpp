@@ -10,6 +10,7 @@
 #include "engine.hpp"
 #include "guesses.hpp"
 #include "shared_prefix_writer.hpp"
+#include "wide_cap.hpp"
 #include "strata/core/conversation_file.hpp"
 #include "strata/core/conversation_memory.hpp"
 #include "strata/quant/tmac.hpp"
@@ -655,6 +656,10 @@ struct Session {
     strata::spec::SuffixDrafter repeats;
     strata::spec::DraftPolicy policy;
     Guesses guesses;                      // whether the block is asked in a round, and for how many (guesses.hpp)
+    // --partial-window: the window tokens the block's guesses may fill, from 2 up while they are right (wide_cap.hpp).
+    // One for the Session, so for every request and room of --serve: each answer starts at 2, and what it learned of
+    // the machine (the hold, the means) stays.  The batch slots' step() rounds do not go through it.
+    strata::poly::WideCap wide;
     int piece_calls = kPiece;             // generate()'s pieces when it is given `between`
     int64_t piece_max_tokens = 0;         // when > 0, caps a piece's tokens (while batch slots write)
     Clock::time_point last_mild_shrink_{};
@@ -687,6 +692,7 @@ struct Session {
           most(lookup > 0 || e.drafts() ? std::min<int>(e.max_window(), strata::spec::DraftPolicy::kMaxT) : 1),
           look(lookup > 0 && most > 1),
           repeats(std::max(lookup, 3), 64, (size_t) e.max_context() + 4096), policy(most),
+          wide(e.partial_window_on() && e.drafts() ? std::min(most, e.guesses_at_once() ? most : kBlockWindow) : 0),
           shared_prefix_dir(f.shared_prefix_dir) {}
 
     static CacheOptions with_floor(Engine& e, const CacheFlags& f, uint64_t sp_binds,
@@ -910,9 +916,12 @@ struct Session {
             if (!force && wms < 250.0) return;
             if (dtok <= 0) return;
             const strata::poly::Stats cur = engine.stats();
-            char extra[96];
-            std::snprintf(extra, sizeof(extra), "\"tokens\":%lld,\"total_generated\":%lld",
-                          (long long) dtok, (long long) r.produced);
+            char extra[160];
+            const int used = std::snprintf(extra, sizeof(extra), "\"tokens\":%lld,\"total_generated\":%lld",
+                                           (long long) dtok, (long long) r.produced);
+            if (wide.active() && used > 0 && used < (int) sizeof(extra))
+                std::snprintf(extra + used, sizeof(extra) - (size_t) used, ",\"wide_cap\":%d,\"wide_backoffs\":%lld",
+                              wide.cap(), wide.backoffs());
             emit_ttrace_stats("decode_window", unix_ms_now(), wms, cur, dec_win_st, extra);
             std::fflush(stdout);
             dec_win_t0 = Clock::now();
@@ -947,6 +956,7 @@ struct Session {
         // prompt (RTX 5090, UD-Q3_K_M).
         const bool card_picks =
             Sampler::greedy(s) && !follow && !reads_logits && (!engine.drafts() || engine.guesses_at_once());
+        wide.start();
         if (max_new > 0) {
             int32_t w[strata::spec::DraftPolicy::kMaxT], d[strata::spec::DraftPolicy::kMaxT];
             float dp[strata::spec::DraftPolicy::kMaxT];
@@ -986,8 +996,10 @@ struct Session {
                 prefetched_draft = false;
                 strata::spec::DraftPolicy::Pick use = policy.choose(1, k, match);
                 int dcut_sent = 0;
+                const int64_t cold0 = wide.active() ? engine.stats().cpu_experts : 0;   // --partial-window only
+                int drafts_called = 0;
                 if (ask) {
-                    const int max_d = std::min(most, block_window) - 1;
+                    const int max_d = std::min(wide.active() ? std::min(most, wide.cap()) : most, block_window) - 1;
                     int n_d = 0;
                     if (use_dcut && max_d > 0) {
                         double ask_ms = 0.0;
@@ -1001,6 +1013,7 @@ struct Session {
                         } else {
                             const Clock::time_point asked_at = Clock::now();
                             d[0] = engine.draft(t, 0, &dp[0]);
+                            ++drafts_called;
                             ask_ms = ms_since(asked_at);
                             avail = std::min(max_d, engine.block_drafts());
                             for (int i = 1; i < avail; ++i) {
@@ -1022,6 +1035,7 @@ struct Session {
                             float p = 0.f;
                             const Clock::time_point asked_at = Clock::now();
                             d[n_d] = engine.draft(from, n_d, &p);
+                            ++drafts_called;
                             if (!guesses.takes(n_d, p, ms_since(asked_at))) break;
                         }
                     }
@@ -1034,6 +1048,7 @@ struct Session {
                     kept.read(&t, 1);
                     t = card_picks ? engine.picked(0) : pick(engine.logits());
                     policy.observe(false, 1, 0, 0, count(1, 1));
+                    if (wide.active()) wide.saw(false, 1, 0, 0, 0.0, 1);
                     continue;
                 }
                 w[0] = t;
@@ -1060,6 +1075,9 @@ struct Session {
                 if (use_dcut && !use.lookup && dcut_sent > 0) guesses.observe_block(use.t - 1, right);
                 policy.observe(use.lookup, use.t, right, match,
                                count(use.t, right + 1, engine.fused_draft_ready()));
+                if (more && wide.active())   // an answer's last window is cut by its end, not by a wrong guess
+                    wide.saw(use.lookup, use.t, use.lookup ? 0 : use.t - 1, right,
+                             (double) (engine.stats().cpu_experts - cold0), drafts_called + use.t);
                 if (!more) break;
                 if (engine.fused_draft_ready()) {
                     prefetched_draft = true;
@@ -3210,6 +3228,12 @@ void usage() {
                  "                         the block guesses 3, and 4 for GLM 5.3 Flash)\n"
                  "  --lookup N             guess what followed an earlier repeat of the last N or more tokens\n"
                  "                         (default 3, 0 = never)\n"
+                 "  --partial-window N     Metal, when not every expert fits in memory and --window is not given:\n"
+                 "                         a window of N (3 to 8) in place of the automatic 2.  The draft block's\n"
+                 "                         guesses start at 2 tokens an answer and widen while they are right; a\n"
+                 "                         repeat of the conversation may fill all N.  Costs two more snapshots of\n"
+                 "                         the recurrent state (Qwen4 35B: +126 MiB, +63 with --snap-dtype fp16)\n"
+                 "                         (default 0 = off)\n"
                  "  --no-draft             do not run the block that guesses ahead\n"
                  "  --draft-model PATH     external draft block (.gguf), Gemma 4 assistant (.gguf), or Qwen4 DFlash2\n"
                  "                         drafter (directory with config.json + model.safetensors, or .safetensors)\n"
@@ -3632,6 +3656,7 @@ int main(int argc, char** argv) {
         }
         else if (a == "--window") o.window = std::atoi(val());
         else if (a == "--lookup") lookup = std::atoi(val());
+        else if (a == "--partial-window") o.partial_window = std::atoi(val());
         else if (a == "--no-draft") o.draft = false;
         else if (a == "--draft-model" || a == "--dflash2") o.draft_model = val();
         else if (a == "--expert-swaps") o.expert_swaps = std::atoi(val());

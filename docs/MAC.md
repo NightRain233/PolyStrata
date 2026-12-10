@@ -220,6 +220,14 @@ Key Apple Silicon `strata-poly` and server controls behind these numbers:
   incremental read by **+22%** (3.19 s to 2.61 s), while forcing it on a cold 4,262-token read slowed that
   prompt to 48.71 s because CPU file reads competed with async staging. Set `=0` to disable or a fraction
   like `=0.25` to force it on every prompt.
+- **Adaptive wider window on partial-cache Macs (`--partial-window N`, `0` = off, `3..8`):** Opt-in. On
+  partial-cache Metal unified memory, `--window` defaults to `2` to keep snapshot memory and CPU misses low.
+  `--partial-window N` widens the verify window to `N` (clamped to `4` on non-spread recurrent models) so
+  conversation repeats (`--lookup`, on by default) can speculate up to `N` tokens while MTP drafting starts
+  at `2` per answer, widens toward `min(N, 4)` after consecutive full accepts, and backs off to `2` if
+  acceptance drops or CPU cold-expert misses spike. On Qwen4-35B-A3B, widening from 1 to 3 snapshots uses
+  ~126 MiB more unified memory in `f32` (~63 MiB with `--snap-dtype fp16`, which is recommended alongside
+  `--partial-window`) out of the expert cache budget.
 - **FP16 rollback snapshots (`--snap-dtype f32|fp16|bf16`):** Enabled as `fp16` by default in `<= 24 GiB`
   Qwen4 presets (and `< 48 GiB` 2-slot batch modes) whenever `--shared-prefix-mib` or
   `--conversation-cache-mib` is active. Cuts speculative GDN rollback snapshot VRAM by ~31 MiB (+29 VRAM
@@ -256,7 +264,9 @@ Key Apple Silicon `strata-poly` and server controls behind these numbers:
   `expert-profile.txt` averaged 95.20% VRAM hits (`zh 95.5%`, `en 95.7%`, `tool_zh 94.5%`, `tool_code 95.1%`);
   a fresh Linger tool-call profile lifted tool hits (`tool_zh 94.9%`, `tool_code 96.2%`). Copy the generic
   profile as a starting seed (`cp expert-profile.txt expert-profile-linger.txt`) to keep prose hits high
-  while warming tool experts.
+  while warming tool experts. To extract only what a Linger run added and blend it with a chosen weight into
+  the base profile, use `python terminal/tools/blend_poly_profile.py delta ...` and `blend ...` (write to a
+  new file while the server is stopped).
 - **Server guards for 3-bit agent turns (`effort_position`, `reasoning_budget_tokens`, `degenerate_loop_guard`):**
   See [Config keys](DETAILS.md#config-keys) in `docs/DETAILS.md`. `qwen4exp` defaults `effort_position` to
   `"end"` so mixed `none`/`low` calls keep the cached KV prefix; `<= 24 GiB` presets default

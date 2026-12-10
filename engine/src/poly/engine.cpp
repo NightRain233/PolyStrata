@@ -21,6 +21,7 @@
 #include "qwen35.hpp"
 #include "runtime.hpp"
 #include "split_plan.hpp"
+#include "wide_cap.hpp"
 #include "strata/poly/cold_budget.hpp"
 #include "strata/poly/cpu_topology.hpp"
 #include "strata/poly/kernels.hpp"
@@ -4687,6 +4688,8 @@ void Engine::load(const Options& o) {
         throw std::runtime_error("0 to 256 experts can be on their way into the cache at a time (-1: the default)");
     if (opt_.window < 0 || opt_.window > 8)
         throw std::runtime_error("a window is 1 to 8 tokens, or 0 for the model's own");
+    if (opt_.partial_window != 0 && (opt_.partial_window < 2 || opt_.partial_window > kPartialWindowMax))
+        throw std::runtime_error("--partial-window is 0 (off) or 2 to 8 tokens");
     if (opt_.tail_skip < 0) throw std::runtime_error("--tail-skip (STRATA_ROUTE_TAIL_SKIP) cannot be negative");
     if (opt_.defer_rank < -1)
         throw std::runtime_error("--defer-rank (STRATA_DEFER_RANK) must be -1 (off) or non-negative");
@@ -4967,7 +4970,15 @@ void Engine::load(const Options& o) {
 #if defined(STRATA_GPU_METAL)
         if (auto_window && has_recurrent && metal_predict_partial_cache()) {
             const int next_w = metal_auto_window(opt_.window, has_recurrent, true, auto_window);
-            if (next_w != opt_.window) {
+            const int wide_w = partial_window(opt_.window, next_w, snaps_spread(), opt_.partial_window, kSnapPlaces);
+            if (wide_w != next_w) {
+                opt_.window = wide_w;
+                partial_window_on_ = true;
+                std::fprintf(stderr,
+                             "strata-poly: partial-cache Metal unified memory: auto --window %d (--partial-window; "
+                             "the draft block's guesses start at 2 tokens and widen while they are right)\n",
+                             opt_.window);
+            } else if (next_w != opt_.window) {
                 opt_.window = next_w;
                 std::fprintf(stderr,
                              "strata-poly: partial-cache Metal unified memory: auto --window %d "
@@ -4978,6 +4989,7 @@ void Engine::load(const Options& o) {
 #endif
     }
     opt_.window = std::min({opt_.window, opt_.prompt_batch, opt_.max_context});
+    partial_window_on_ = partial_window_on_ && opt_.window > 2;
     load_block_drafter();
     // A model that guesses its own block runs every layer for it, so on one card.  Off unless STRATA_BLOCK_GUESS=1:
     // a call of a few tokens costs about as much more as it has tokens, each with experts of its own, and the block is
@@ -4988,6 +5000,15 @@ void Engine::load(const Options& o) {
                    opt_.window > 1;
     if (block_guess_ && !own_blocks()) std::fprintf(stderr, "strata-poly: STRATA_BLOCK_GUESS: the model guesses its own blocks\n");
     alloc();
+    if (partial_window_on_ && snap_alloc_bytes_ > 0) {
+        // what the wider window's snapshots take from the expert cache, against the one --window 2 holds
+        const size_t slot = snap_stride_ * snap_elem_bytes();
+        const size_t narrow = (size_t) std::max(1, step_snap_slots_) * slot;
+        const double more = snap_alloc_bytes_ > narrow ? (double) (snap_alloc_bytes_ - narrow) / 1048576.0 : 0.0;
+        std::fprintf(stderr, "strata-poly: --partial-window: %d snapshots, %.1f MiB (+%.1f MiB against --window 2)%s\n",
+                     snap_places_, (double) snap_alloc_bytes_ / 1048576.0, more,
+                     snap_dtype_ == SnapDtype::kF32 ? "; --snap-dtype fp16 halves them" : "");
+    }
     if (!opt_.profile.empty()) read_profile(opt_.profile, (int) layers_.size(), n_expert_, prior_);
     fill_expert_cache();
 #if !defined(STRATA_GPU_METAL)
