@@ -26,6 +26,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <exception>
 #include <functional>
 #include <map>
 #include <memory>
@@ -94,10 +95,11 @@ struct Options {
                                   ///< done (end_read()), so that each layer's experts are copied once a read, not
                                   ///< once a call; 0 (or no more than stage_mib): never; below 0: 2048 with the
                                   ///< 128 MiB default of stage_mib, else never
-    bool stage_ring = false;      ///< a prompt batch's staged experts go through the staging buffer's two halves in turn:
+    int stage_ring = -1;          ///< a prompt batch's staged experts go through the staging buffer's two halves in turn:
                                   ///< the copy of a round (and of the next layer's first) goes on while the round before
                                   ///< it is multiplied, where one buffer holds the card until a layer's rounds are done
-                                  ///< (STRATA_POLY_STAGE_RING=1, --stage-ring 1; off: as before)
+                                  ///< (-1: auto — enabled on Metal with metal_optimize, off on CUDA/HIP/SYCL;
+                                  ///< 0/1: explicit override via STRATA_POLY_STAGE_RING or --stage-ring)
     int stage_ahead = 1024;       ///< from this many tokens, a call routes to most of a layer's experts, and the
                                   ///< ones that are not cached start their copy before the layer has routed; in a
                                   ///< read of several calls and this many tokens every call does; 0: never.  Under
@@ -1099,7 +1101,35 @@ protected:
     void stage(const Layer& L, const int32_t* experts, int m, void* stream, bool alone = false, size_t at = 0);
     void stage_rest(const Layer& L, const int32_t* experts, const std::vector<int>& which, int m, void* stream,
                     bool alone, size_t at = 0);
+    bool stage_ring_enabled() const noexcept;
     bool ring_plan(int* half);
+    void reset_call_state();
+#if defined(STRATA_GPU_METAL)
+    struct MetalStageJob {
+        const Layer* L = nullptr;
+        int il = -1;
+        unsigned slot = 0;
+        std::vector<int32_t> experts;
+        void* wait_ev = nullptr;
+    };
+    struct MetalStageHalf {
+        int il = -1;
+        std::vector<int32_t> experts;
+        bool matches(int layer_il, const int32_t* ex, int m) const {
+            return il == layer_il && (int) experts.size() == m && std::equal(experts.begin(), experts.end(), ex);
+        }
+        void clear() {
+            il = -1;
+            experts.clear();
+        }
+    };
+    void metal_stage_loop();
+    void metal_stage_launch(const Layer& L, int il, const int32_t* ex, int m, unsigned slot);
+    void metal_stage_wait(unsigned slot);
+    void metal_stage_drain();
+    void metal_stage_clear_halves();
+    void metal_stage_stop();
+#endif
     // The pinned mirror (build_mirror()): the routed experts the card does not hold, in pinned host memory in a
     // card slot's layout.
     void build_mirror();
@@ -1252,6 +1282,7 @@ protected:
     std::vector<int32_t> sme_cand_, sme_experts_, sme_off_, sme_cur_, sme_tok_rows_;
     std::vector<float> sme_tok_weights_;
     std::vector<SmeExpertJob> sme_jobs_;
+    std::vector<uint8_t> sme_expert_buf_;   ///< reusable single-expert read buffer for bounded-RAM cold SME2 prefill
 #endif
 #endif
 
@@ -1691,6 +1722,21 @@ protected:
                                                   ///< copied them all ahead and nothing else, so the next call of it finds them
     std::vector<int32_t> ring_ahead_;             ///< stage_ring: those experts, in the halves' order
     unsigned ring_held_base_ = 0;                 ///< stage_ring: the half the first of them is in, by parity
+#if defined(STRATA_GPU_METAL)
+    // Metal async double-buffered stage_ worker state (uses stagers_, never workers_).
+    std::mutex mstage_mu_;
+    std::condition_variable mstage_cv_;
+    std::thread mstage_thread_;
+    bool mstage_started_ = false;
+    bool mstage_quit_ = false;
+    std::deque<MetalStageJob> mstage_q_;
+    int mstage_slot_pending_[2] = {0, 0};
+    std::exception_ptr mstage_err_;
+    MetalStageHalf mstage_half_[2];               ///< main thread only: experts resident/in-flight in each half
+    bool mstage_ev_recorded_[2] = {false, false}; ///< main thread only: ev_slot_free_[slot] pending GPU completion
+    bool mstage_need_ev_free_ = false;            ///< main thread only: non-ring moe_rows() used stage_ since last sync
+    int read_next_moe_il_ = -1;                   ///< main thread only: next MoE layer for cross-layer pre-staging on last pack
+#endif
     void* ev_hr_ = nullptr;                       ///< marks the card's last read of h_r_ slot 0 by draft_input()/draft_rows_of()
     void* ev_hr_alt_ = nullptr;                   ///< marks the card's last read of h_r_ slot 1 by ping-pong draft_rows_of()
     // Adaptive hit-rate-gated batch speculation state (--batch-mtp auto, updated strictly during decode step()/keep_step()).

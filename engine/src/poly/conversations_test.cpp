@@ -3,9 +3,11 @@
 //
 //   g++ -std=c++20 src/poly/conversations_test.cpp src/poly/spill.cpp -o conversations_test && ./conversations_test
 #include "conversations.hpp"
+#include "shared_prefix_writer.hpp"
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -1928,6 +1930,220 @@ void auto_shared_prefix_cow_disk_seam() {
     }
 }
 
+void async_shared_prefix_disk_writer() {
+    namespace fs = std::filesystem;
+    struct TestHasher {
+        uint64_t h = 0xcbf29ce484222325ULL;
+        void update(const void* data, size_t n) {
+            const auto* p = static_cast<const uint8_t*>(data);
+            for (size_t i = 0; i < n; ++i) {
+                h ^= p[i];
+                h *= 0x100000001b3ULL;
+            }
+        }
+        uint64_t digest() const { return h; }
+    };
+    using Writer = strata::poly::SharedPrefixDiskWriterT<TestHasher>;
+
+    const fs::path tmp = fs::temp_directory_path() / "strata_async_prefix_writer_test";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp, ec);
+
+    // 1. Spill::ReadPin keeps blob readable across release() until unpin_read().
+    {
+        auto s = std::make_shared<strata::poly::Spill>(4096);
+        uint8_t* p = s->data();
+        check(p != nullptr, "Spill::ReadPin: allocated");
+        for (size_t i = 0; i < 4096; ++i) p[i] = (uint8_t) ((i * 7 + 3) & 0xFF);
+        strata::poly::Spill::ReadPin pin(s);
+        check((bool) pin && pin.data() == p, "Spill::ReadPin: zero-copy heap pin");
+        s->release();
+        bool intact = true;
+        for (size_t i = 0; i < 4096; ++i)
+            if (pin.data()[i] != (uint8_t) ((i * 7 + 3) & 0xFF)) intact = false;
+        check(intact, "Spill::ReadPin: payload stays valid after release()");
+        pin.reset();
+    }
+
+    // 2. capture_prefix_snapshot() produces byte-identical files to save_prefix() via async writer,
+    //    returns non-blocking, deduplicates in-flight & saved (binds, hash), enforces bounded queue depth,
+    //    and cleanly drains pending jobs on RAII destruction.
+    {
+        Fake e;
+        CacheOptions o;
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_slots = 4;
+        o.auto_prefix_min = 64;
+        o.every = 128;
+        Conversations<Fake> kept(e, o);
+
+        auto make_prompt = [](int base, int n) {
+            std::vector<int32_t> ids((size_t) n);
+            for (int i = 0; i < n; ++i) ids[(size_t) i] = base + i;
+            return ids;
+        };
+        const auto p1 = make_prompt(100, 256);
+        const auto p2 = make_prompt(500, 256);
+        const auto p3 = make_prompt(900, 256);
+        const auto p4 = make_prompt(1300, 256);
+
+        auto feed = [&](const std::vector<int32_t>& ids, int64_t at) {
+            const int64_t n = (int64_t) ids.size();
+            const int64_t from = kept.resume(ids);
+            kept.prefix_at(at);
+            for (int64_t i = from; i < n;) {
+                const bool last = i == n - 1;
+                const int64_t m = last ? 1 : kept.until_checkpoint(i, n - 1 - i);
+                kept.before(i, last);
+                e.eval(ids.data() + i, m);
+                kept.read(ids.data() + i, m);
+                i += m;
+            }
+            kept.prompt_was(n);
+            bool cap_new = false;
+            check(kept.pin_auto_prefix(at, &cap_new) == strata::poly::Restored::ok, "async test: pin_auto_prefix");
+        };
+
+        // Feed p1 and capture both sync reference bytes and async zero-copy snapshot.
+        feed(p1, 192);
+        std::vector<uint8_t> sync_bytes;
+        const uint64_t binds = 0x1122334455667788ULL;
+        {
+            TestHasher h;
+            auto put = [&](const void* d, size_t n) {
+                const auto* b = static_cast<const uint8_t*>(d);
+                sync_bytes.insert(sync_bytes.end(), b, b + n);
+                h.update(d, n);
+                return true;
+            };
+            check(put(Writer::kMagic, sizeof(Writer::kMagic)) && put(&binds, sizeof(binds)), "sync hdr");
+            check(kept.save_prefix(192, 65536, put), "sync save_prefix");
+            const uint64_t dig = h.digest();
+            const auto* db = reinterpret_cast<const uint8_t*>(&dig);
+            sync_bytes.insert(sync_bytes.end(), db, db + sizeof(dig));
+        }
+
+        auto make_job = [&](uint64_t key_hash, const std::string& fname, int64_t at) -> Writer::Job {
+            Conversations<Fake>::PrefixDiskSnapshot snap;
+            check(kept.capture_prefix_snapshot(at, 65536, snap) && snap.valid(), "capture_prefix_snapshot");
+            check(!snap.row_slices.empty() && snap.copied_rows.empty(),
+                  "standard KV snapshot uses zero-copy Spill::ReadPin slices");
+            Writer::Job j;
+            j.key = {binds, key_hash};
+            j.at = at;
+            j.max_context = 4096;
+            j.piece_bytes = 65536;
+            j.free_floor_mib = 0;   // avoid host disk-free dependency in unit test
+            j.max_slots = 4;
+            j.dir = tmp;
+            j.fname = fname;
+            j.final_path = tmp / fname;
+            j.final_utf8 = j.final_path.string();
+            j.payload.head = {snap.head.row_bytes, snap.head.state_bytes, snap.head.tokens,
+                              snap.head.prompt,    snap.head.marks,       snap.head.piece_rows};
+            j.payload.body_bytes = snap.body_bytes;
+            j.payload.tokens = std::move(snap.tokens);
+            for (auto& m : snap.marks) j.payload.marks.push_back({m.pos, std::move(m.pin)});
+            for (auto& rs : snap.row_slices) j.payload.row_slices.push_back({std::move(rs.pin), rs.byte_offset, rs.byte_len});
+            j.payload.copied_rows = std::move(snap.copied_rows);
+            return j;
+        };
+
+        std::mutex gate_mu;
+        std::condition_variable gate_cv;
+        bool started_first = false;
+        bool release_first = false;
+        std::atomic<int> on_saved_calls{0};
+
+        {
+            Writer writer(/*max_pending=*/1, /*log=*/nullptr);
+
+            // Job 1 blocks inside worker hook so we can test non-blocking enqueue, in-flight dedup, and queue-full drop.
+            Writer::Job j1 = make_job(0x0000000000000001ULL, "prefix-0000000000000001.bin", 192);
+            j1.before_write_hook = [&] {
+                std::unique_lock<std::mutex> lk(gate_mu);
+                started_first = true;
+                gate_cv.notify_all();
+                gate_cv.wait(lk, [&] { return release_first; });
+            };
+            j1.on_saved = [&](int64_t, const std::vector<int32_t>&, const std::string&) {
+                ++on_saved_calls;
+                return std::vector<fs::path>{};
+            };
+            const auto t_enq0 = std::chrono::steady_clock::now();
+            check(writer.enqueue(std::move(j1)) == Writer::EnqueueResult::queued, "async job 1 queued");
+            const double enq_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_enq0).count();
+            check(enq_ms < 50.0, "async enqueue returns immediately without blocking on disk");
+
+            // Wait until worker thread is actively holding job 1.
+            {
+                std::unique_lock<std::mutex> lk(gate_mu);
+                gate_cv.wait(lk, [&] { return started_first; });
+            }
+
+            // Duplicate of in-flight key 1 -> dedup_inflight!
+            Writer::Job j1_dup = make_job(0x0000000000000001ULL, "prefix-0000000000000001.bin", 192);
+            check(writer.enqueue(std::move(j1_dup)) == Writer::EnqueueResult::dedup_inflight,
+                  "in-flight duplicate key must be deduplicated");
+
+            // Queue depth = 1: job 2 fills the single pending slot; job 3 must drop cleanly (queue_full)!
+            feed(p2, 192);
+            Writer::Job j2 = make_job(0x0000000000000002ULL, "prefix-0000000000000002.bin", 192);
+            j2.on_saved = [&](int64_t, const std::vector<int32_t>&, const std::string&) {
+                ++on_saved_calls;
+                return std::vector<fs::path>{};
+            };
+            check(writer.enqueue(std::move(j2)) == Writer::EnqueueResult::queued, "job 2 fills bounded pending queue");
+
+            feed(p3, 192);
+            Writer::Job j3 = make_job(0x0000000000000003ULL, "prefix-0000000000000003.bin", 192);
+            check(writer.enqueue(std::move(j3)) == Writer::EnqueueResult::queue_full,
+                  "job 3 must be dropped when pending queue is full");
+
+            // Release worker and let RAII ~Writer() drain both job 1 and job 2 cleanly!
+            {
+                std::lock_guard<std::mutex> lk(gate_mu);
+                release_first = true;
+            }
+            gate_cv.notify_all();
+            writer.flush();
+
+            const auto st = writer.stats();
+            check(st.written == 2 && st.dedup_inflight == 1 && st.dropped_full == 1 && st.errors == 0,
+                  "writer stats match 2 written, 1 in-flight dedup, 1 queue-full drop");
+            check(on_saved_calls.load() == 2, "on_saved invoked for both written jobs");
+            const auto completed = writer.take_completed();
+            check(completed.size() == 2, "take_completed returns both written jobs for main-thread attach");
+            for (const auto& c : completed) kept.attach_auto_prefix_disk_path(c.at, c.tokens, c.path_utf8);
+            check(kept.auto_prefix_disk_paths().size() == 2, "main-thread attach recorded both disk paths");
+
+            // Already-saved key 1 -> dedup_saved!
+            feed(p1, 192);
+            Writer::Job j1_again = make_job(0x0000000000000001ULL, "prefix-0000000000000001.bin", 192);
+            check(writer.enqueue(std::move(j1_again)) == Writer::EnqueueResult::dedup_saved,
+                  "already-saved key on disk must be deduplicated without rewrite");
+
+            // Queue job 4 right before scope exit to prove ~Writer() drains pending job before returning.
+            feed(p4, 192);
+            Writer::Job j4 = make_job(0x0000000000000004ULL, "prefix-0000000000000004.bin", 192);
+            check(writer.enqueue(std::move(j4)) == Writer::EnqueueResult::queued, "job 4 queued before destruction");
+        }   // ~Writer() drains job 4 and joins cleanly
+
+        // Verify byte-for-byte identity of job 1 file against synchronous save_prefix() output,
+        // and verify job 4 completed during RAII destructor drain.
+        const fs::path f1 = tmp / "prefix-0000000000000001.bin";
+        const fs::path f4 = tmp / "prefix-0000000000000004.bin";
+        check(fs::exists(f1) && fs::exists(f4), "both job 1 and destructor-drained job 4 exist on disk");
+        std::ifstream in(f1, std::ios::binary);
+        std::vector<uint8_t> async_bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        check(async_bytes == sync_bytes, "async writer output is byte-for-byte identical to sync save_prefix()");
+    }
+
+    fs::remove_all(tmp, ec);
+}
+
 int main() {
     spill();
     for (const int64_t f : {0, 6000, 700}) {   // 700: reads that start and end between checkpoints
@@ -1949,6 +2165,7 @@ int main() {
     persistent_shared_prefix();
     auto_shared_prefix_cow();
     auto_shared_prefix_cow_disk_seam();
+    async_shared_prefix_disk_writer();
     quits = 3;   // with reads given up, the places a prompt is taken up from are others: any order, any options
     for (const int64_t f : {6000, 700}) {
         far = f;

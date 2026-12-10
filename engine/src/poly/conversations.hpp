@@ -465,6 +465,97 @@ public:
         return true;
     }
 
+    /// Immutable self-contained snapshot of [0..at) for off-thread disk persistence (zero-copy via Spill::ReadPin
+    /// when cur()'s rows are already captured in s.rows, falling back to an on-thread row copy for BasinKV CoW).
+    struct PrefixDiskSnapshot {
+        Saved head{};
+        uint64_t body_bytes = 0;
+        std::vector<int32_t> tokens;
+        struct MarkSlice {
+            int64_t pos = 0;
+            Spill::ReadPin pin;
+        };
+        struct RowSlice {
+            Spill::ReadPin pin;
+            size_t byte_offset = 0;
+            size_t byte_len = 0;
+        };
+        std::vector<MarkSlice> marks;
+        std::vector<RowSlice> row_slices;
+        std::vector<uint8_t> copied_rows;
+
+        bool valid() const noexcept { return body_bytes > 0 && head.tokens > 0; }
+        void release_payload() noexcept {
+            marks.clear();
+            row_slices.clear();
+            std::vector<uint8_t>().swap(copied_rows);
+        }
+    };
+
+    /// Capture an immutable snapshot of [0..at) on the request thread so a background writer can serialize, hash,
+    /// write, and fsync without touching Engine or Conversations state.
+    bool capture_prefix_snapshot(int64_t at, size_t piece, PrefixDiskSnapshot& out) {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        out = PrefixDiskSnapshot{};
+        const Slot& s = cur();
+        if (at < 1 || len(s) < at) return false;
+        for (int64_t i = 0; i < at; ++i)
+            if (s.seq[(size_t) i] < 0) return false;
+        const std::vector<const Checkpoint*> marks = prefix_marks(s, at);
+        if (marks.empty()) return false;
+
+        const size_t row = e_.row_bytes(), state = e_.state_bytes();
+        const int64_t per = std::max<int64_t>((int64_t) (piece / std::max<size_t>(row, 1)), 1);
+        out.head = Saved{row, state, (uint64_t) at, (uint64_t) at, (uint64_t) marks.size(), (uint64_t) per};
+        out.body_bytes =
+            sizeof(Saved) + (uint64_t) at * 4 + (uint64_t) marks.size() * (8 + state) + (uint64_t) at * row;
+        out.tokens.assign(s.seq.begin(), s.seq.begin() + (std::ptrdiff_t) at);
+
+        out.marks.reserve(marks.size());
+        for (const Checkpoint* m : marks) {
+            if (!m || !m->state) return false;
+            Spill::ReadPin pin(m->state);
+            if (!pin || pin.bytes() < state) return false;
+            out.marks.push_back({m->pos, std::move(pin)});
+        }
+
+        // Fast zero-copy path: pin existing immutable s.rows blobs if they contiguously cover [0..at).
+        int64_t covered = 0;
+        out.row_slices.reserve(s.rows.size());
+        for (const Rows& r : s.rows) {
+            if (covered >= at) break;
+            if (!r.blob || r.keep <= 0 || r.first != covered) {
+                covered = -1;
+                break;
+            }
+            const int64_t take = std::min(r.keep, at - covered);
+            const size_t bytes = (size_t) take * row;
+            Spill::ReadPin pin(r.blob);
+            if (!pin || pin.bytes() < bytes) {
+                covered = -1;
+                break;
+            }
+            out.row_slices.push_back({std::move(pin), 0, bytes});
+            covered += take;
+        }
+        if (covered == at) return true;
+
+        // Fallback (e.g. BasinKV CoW where s.rows is empty): copy rows on request thread so worker never touches Engine.
+        out.row_slices.clear();
+        const size_t total_row_bytes = (size_t) at * row;
+        try {
+            out.copied_rows.resize(total_row_bytes);
+        } catch (const std::bad_alloc&) {
+            out = PrefixDiskSnapshot{};
+            return false;
+        }
+        for (int64_t first = 0; first < at; first += per) {
+            const int64_t m = std::min(per, at - first);
+            e_.save_rows(first, m, out.copied_rows.data() + (size_t) first * row);
+        }
+        return true;
+    }
+
     /// What save() wrote, `bytes` of it from get(data, bytes), becomes the conversation in the engine, with its
     /// checkpoints.  The one that was there is parked if it can be.  The caller that then finds the bytes were
     /// not the saved ones (a hash) calls drop() and resets the engine.
