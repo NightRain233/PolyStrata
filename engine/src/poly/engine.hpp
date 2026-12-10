@@ -152,6 +152,8 @@ struct Options {
 #endif
     int window = 0;               ///< the most tokens window() takes: the known one and guesses after it; 1: none;
                                   ///< 0: 8, or 4 where every guess keeps a copy of the recurrent state
+    int partial_window = 0;       ///< --partial-window: 0 (off) or 2..8, the window a partial-cache Metal start takes
+                                  ///< in place of metal_auto_window()'s 2 (wide_cap.hpp); explicit --window wins
     bool draft = true;            ///< run the block that guesses ahead, when there is one and window is above 1
     int draft_vocab = -1;         ///< the guesses come from the vocabulary's first this many tokens; 0: all of it;
                                   ///< -1: as many as the architecture's vocabulary has in order of use (guess_vocab())
@@ -453,6 +455,8 @@ public:
     /// the guesses can be checked, and keep(n) makes the first n tokens part of the sequence and forgets the rest.
     /// What a kept token computed is what eval() would have computed for it.
     int max_window() const { return opt_.window; }
+    /// --partial-window widened this start's window (wide_cap.hpp): the draft block's guesses then go through WideCap.
+    bool partial_window_on() const { return partial_window_on_; }
     void window(const int32_t* tokens, int t);
     const float* logits_of(int i) const { return next_ ? next_->logits_of(i) : h_wlogits_ + (size_t) i * n_vocab_; }
     /// The next step() leaves its rows' most likely tokens (picked()) on the host in place of their scores, which
@@ -1603,6 +1607,7 @@ protected:
     SnapDtype snap_dtype_ = SnapDtype::kF32;   ///< active rollback snapshot format (may auto-fallback FP16 -> BF16)
     size_t snap_stride_ = 0;     ///< elements per snapshot slot (equals rec_n_ for F32, 16-aligned for FP16/BF16)
     size_t snap_alloc_bytes_ = 0;///< total unified snapshot buffer bytes allocated in alloc()
+    bool partial_window_on_ = false;  ///< --partial-window took this start's window above metal_auto_window()'s
     int step_snap_slots_ = 0;    ///< max concurrent speculating sequences supported by step_snap_
     uint32_t* d_snap_ovf_ = nullptr;  ///< device pointer for FP16 snapshot overflow / non-finite flag
     uint32_t* h_snap_ovf_ = nullptr;  ///< host-visible zero-copy view of d_snap_ovf_
