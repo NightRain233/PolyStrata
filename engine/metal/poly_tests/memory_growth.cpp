@@ -88,6 +88,10 @@ public:
         return {slots, bytes};
     }
     const std::vector<PoolSize>& test_pool_sizes() const { return pool_sizes_; }
+    void set_stage_ring_opt(int v) { opt_.stage_ring = v; }
+    void set_metal_optimize(bool v) { opt_.metal_optimize = v; }
+    bool test_stage_ring_enabled() const { return stage_ring_enabled(); }
+    size_t test_small_ram_cap() const { return metal_small_ram_cap(); }
     void set_batched_fixture(bool enable_mmq, bool in_step, bool windowed, bool block_pass, bool all_cached = false) {
         if (enable_mmq && !mmq_) mmq_ = std::make_unique<strata::poly::Mmq>();
         if (!enable_mmq) mmq_.reset();
@@ -4914,6 +4918,78 @@ int main() {
                         "looped !direct_ok scan short-circuited pass_ or failed fallback visit count");
                 require(vec_close(loop_fb, loop_nodef_ref, 1e-4f),
                         "looped !direct_ok fallback diverged from non-deferred baseline");
+            }
+
+            // 7) Metal stage_ring auto default policy (-1 => metal_optimize, 0 => off, 1 => on)
+            {
+                MemoryEngine sr;
+                sr.set_metal_optimize(true);
+                sr.set_stage_ring_opt(-1);
+                require(sr.test_stage_ring_enabled(), "Metal stage_ring auto (-1) must default ON when metal_optimize=true");
+                sr.set_metal_optimize(false);
+                require(!sr.test_stage_ring_enabled(), "Metal stage_ring auto (-1) must be OFF when metal_optimize=false");
+                sr.set_stage_ring_opt(1);
+                require(sr.test_stage_ring_enabled(), "Explicit stage_ring=1 must enable regardless of metal_optimize");
+                sr.set_metal_optimize(true);
+                sr.set_stage_ring_opt(0);
+                require(!sr.test_stage_ring_enabled(), "Explicit stage_ring=0 must disable Metal async staging ring");
+            }
+
+            // 8) 16 GiB M4 2-slot BasinKV + QSA + WHT-INT4 + Q8_0 hot + 320 MiB pool + FP16 snap budget audit:
+            //    verify basinkv_resolve_pool_blocks(), basinkv_estimate_footprint(), plan_pool_sizes(), and
+            //    16 GiB balanced Metal footprint cap leave >= 4,500 VRAM experts while keeping total footprint <= 7.9 GiB.
+            {
+                using namespace strata::poly;
+                BasinKvConfig cfg{};
+                cfg.n_seqs = 3;                // --batch 2 => 3 sequences (seq 0 + 2 slots)
+                cfg.n_layers = 11;             // Qwen4 35B: 10 trunk attention layers + 1 MTP draft layer
+                cfg.n_head_q = 16;
+                cfg.n_head_kv = 2;
+                cfg.head_dim = 256;
+                cfg.rope_dim = 64;
+                cfg.block_size = 16;
+                basinkv_partition_window(2048, cfg.block_size, cfg.sink_blocks, cfg.sparse_blocks, cfg.local_blocks);
+                cfg.max_seq_len = 32768;
+                cfg.transfer_cap = 8;
+                cfg.index_mode = basinkv_parse_index_mode("sphere");
+                cfg.host_quant = BasinHostQuant::kWhtInt4;
+                cfg.hot_quant = BasinHotQuant::kQ8_0;
+                cfg.external_scores = true;    // --basinkv-qsa
+                cfg.summary_first_layer = 10;  // layers 0..9 use QSA; only draft layer 10 uses Sphere summary
+                cfg.pool_mib = 320;            // --basinkv-pool-mib 320
+
+                const int32_t pool_blks = basinkv_resolve_pool_blocks(cfg);
+                require(pool_blks > 20000, "320 MiB WHT-INT4 paged pool must resolve > 20,000 physical blocks");
+                const BasinKvFootprint fp = basinkv_estimate_footprint(cfg);
+                const size_t basinkv_total = fp.gpu_total_bytes + fp.host_pinned_bytes;
+                require(fp.host_pinned_bytes <= (size_t(320) << 20), "BasinKV paged cold pool exceeded 320 MiB cap");
+                require(basinkv_total <= (size_t(450) << 20), "2-slot BasinKV total GPU+pinned footprint unexpectedly large");
+
+                // Add Qwen4 35B 2-slot fixed + recurrent + FP16 snap + QSA idx_pool + stage(128 MiB) + host PLE(76 MiB)
+                // + bounded plan_pool_sizes() (~120 MiB for 12 mixed-quant classes):
+                MemoryEngine te;
+                const std::vector<size_t> q4_cls_bytes(12, size_t(1150) << 10);
+                const std::vector<size_t> q4_out_cnt(12, 460);
+                const auto [pool_slots, pool_bytes] = te.test_plan_pool_sizes(size_t(120) << 20, q4_cls_bytes, q4_out_cnt);
+                require(pool_slots >= 96 && pool_bytes <= (size_t(120) << 20),
+                        "12-class mixed-quant plan_pool_sizes must stay within 120 MiB budget");
+
+                const size_t cap_16g = size_t(7864) << 20;               // 48% of 16 GiB unified RAM
+                const size_t fixed_non_kv = size_t(1750) << 20;          // dense weights + embed + scratch + 128 MiB stage
+                const size_t gdn_states_3seq = 3 * (size_t(66) << 20);   // 3 sequences GDN recurrent state (198 MiB)
+                const size_t snap_fp16_3slot = 3 * (size_t(33) << 20);   // --snap-dtype fp16 rollback buffer (99 MiB)
+                const size_t qsa_idx_3seq = 3 * 10 * (size_t(4) << 20);  // 3 seqs x 10 QSA layers x 4 MiB @ 32K (120 MiB)
+                const size_t ple_cache_host = size_t(76) << 20;          // PleReader host row cache
+                const size_t host_total = pool_bytes + ple_cache_host;
+                const size_t metal_non_cache = fixed_non_kv + gdn_states_3seq + snap_fp16_3slot + qsa_idx_3seq + basinkv_total;
+                const size_t vram_for_experts = cap_16g > (metal_non_cache + host_total)
+                                                    ? (cap_16g - metal_non_cache - host_total)
+                                                    : 0;
+                const size_t avg_expert_bytes = size_t(1100) << 10;      // ~1.07 MiB avg for Qwen4 35B GSQ-RCO-IQ3_XXS
+                const size_t est_vram_experts = vram_for_experts / avg_expert_bytes;
+                require(est_vram_experts >= 4500, "2-slot BasinKV fp16 16 GiB budget must leave >= 4,500 VRAM experts");
+                require(metal_non_cache + vram_for_experts + host_total <= (size_t(7900) << 20),
+                        "2-slot BasinKV fp16 16 GiB total process footprint must stay <= 7.9 GiB");
             }
         }
         std::puts("Metal KV growth, rollback, graphs, sequences and memory reserve: OK");

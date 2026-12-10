@@ -239,9 +239,11 @@ private:
     };
 
     void prepare_ple(const int32_t* tokens, int n, bool async_stream, bool direct_metal = false);
+    void dequant_ple_raw_from(const uint8_t* raw_base, float* emb_dst, int n) const;
     void dequant_ple_raw(float* emb_dst, int n) const;
     void finish_ple_direct();
     void drain_ple_pending();
+    void release_read_ple_buffers();
     void drain_ple_prefetches();
     void prefetch_ple_draft(int32_t token, int step_idx);
     void ple(Block& B, int n);
@@ -342,6 +344,20 @@ private:
         int n = 0;
     };
     ReadNextPle read_next_ple_{};
+    static constexpr int kMaxReadPleTokens = 16384;
+    struct ReadPleBatch {
+        bool active = false;
+        bool collected = false;
+        int seq = -1;
+        int64_t pos0 = 0;
+        int total = 0;
+        int consumed = 0;
+        strata::ngram::PleReader::Ticket ticket{};
+        std::vector<int32_t> tokens;
+        std::vector<uint32_t> row_ids;
+        std::vector<uint8_t> raw;
+    };
+    ReadPleBatch read_ple_{};
     bool ple_inflight_ = false;
     bool ple_wait_needed_ = false;
     bool gr_deferred_write_ = false;
