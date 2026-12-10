@@ -2603,7 +2603,7 @@
     },
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 3481,
+     "line": 3529,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -5551,7 +5551,7 @@
     },
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 3514,
+     "line": 3562,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -36408,6 +36408,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_DECODE_SHARE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/prefill_slice.hpp",
+     "line": 72,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_DENSE_TC",
    "backends": [
     "cuda-hip"
@@ -37395,6 +37423,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_MIXED_BATCH",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/prefill_slice.hpp",
+     "line": 54,
+     "backend": "cuda-hip",
+     "fn": "env_truthy"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_MOE_FUSED",
    "backends": [
     "cuda-hip"
@@ -37591,6 +37647,90 @@
    "status": "opt-in",
    "owner": "poly",
    "note": "Opt-in (default off) prefill speedup: raises default prompt_batch to 2048 on >=20 GiB GPUs and allows Windows pinned expert mirror without subtracting OS file cache (engine/src/poly/engine.cpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_PREFILL_MAX_CHUNK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/prefill_slice.hpp",
+     "line": 65,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_PREFILL_MIN_CHUNK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/prefill_slice.hpp",
+     "line": 60,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_PREFILL_SLICE_MS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/prefill_slice.hpp",
+     "line": 55,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "",
    "retire_after": "",
    "retired_in": ""
   },
@@ -38134,7 +38274,7 @@
     },
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 3152,
+     "line": 3200,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -46430,7 +46570,7 @@
     },
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 3513,
+     "line": 3561,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -48086,7 +48226,7 @@
     },
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 3143,
+     "line": 3191,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -48101,11 +48241,11 @@
     },
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 3145
+     "line": 3193
     },
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 3147
+     "line": 3195
     }
    ],
    "engine_defaults": [],
@@ -49005,7 +49145,7 @@
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 3482,
+     "line": 3530,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -54880,7 +55020,7 @@
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 3168,
+     "line": 3216,
      "backend": "cuda-hip",
      "fn": "env_flag_truthy"
     }
