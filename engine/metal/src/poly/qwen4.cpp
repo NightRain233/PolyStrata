@@ -1137,7 +1137,7 @@ bool fused_up_type_info(int w_type, int hc_lr, const char*& name, size_t& row_by
 bool q4_metal_gr_fused_enabled() noexcept {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_METAL_GR_FUSED");
-        return v == nullptr || std::strcmp(v, "0") != 0;
+        return v != nullptr && std::strcmp(v, "1") == 0;
     }();
     return on;
 }
@@ -1198,11 +1198,13 @@ bool q4_gr_fused_read(int w_down_type, const void* w_down,
     if (!fused_up_type_info(w_up_type, hc_lr, up_name, up_row_bytes))
         return false;
 
-    // Dynamic threadgroup memory for Kernel 1: chunk_rows * n_embd * sizeof(half) + 16 B s_part <= 32 KiB.
-    const int max_chunk = std::min(rows, 4);
-    const size_t max_tg_bytes = size_t(max_chunk) * size_t(n_embd) * sizeof(uint16_t);
-    if (max_tg_bytes + 64ULL > 32768ULL)
+    // Dynamic threadgroup memory for Kernel 1: chunk_rows * n_embd * sizeof(half) + 64 B s_part <= 32 KiB.
+    // Cap chunk size dynamically so larger n_embd (e.g. 4096 -> max_chunk=3) still succeeds for rows=1..8.
+    const size_t row_tg_bytes = size_t(n_embd) * sizeof(uint16_t);
+    const int tg_max_rows = int((32768ULL - 64ULL) / row_tg_bytes);
+    if (tg_max_rows < 1)
         return false;
+    const int max_chunk = std::min({rows, 4, tg_max_rows});
 
     const int n_out = need_inj ? (hc_lr + hc) : hc_lr;
     const size_t wn_b = 4ULL * size_t(hc) * size_t(n_embd);
@@ -1211,9 +1213,9 @@ bool q4_gr_fused_read(int w_down_type, const void* w_down,
     const bool sep_diff_type = (eff_w_inj != nullptr && w_inj_type != w_down_type);
     const std::string kname2 = std::string("q4_gr_fused_up_") + up_name + "_r1" + (out_xq ? "_1" : "_0");
 
-    // Process rows in chunks of up to 4 so rows=5..8 reuse the tested 4-row TG/scratch layout cleanly.
-    for (int r0 = 0; r0 < rows; r0 += 4) {
-        const int m = std::min(4, rows - r0);
+    // Process rows in chunks of up to max_chunk (<= 4) so rows=5..8 and wide n_embd reuse the 4-row scratch cleanly.
+    for (int r0 = 0; r0 < rows; r0 += max_chunk) {
+        const int m = std::min(max_chunk, rows - r0);
         float* r_chunk = r_io + size_t(r0) * size_t(hc) * size_t(n_embd);
         const float* bo_chunk = apply ? (block_out + size_t(r0) * size_t(n_embd)) : nullptr;
         const float* pinj_chunk = apply ? (prev_inject + size_t(r0) * size_t(hc)) : nullptr;

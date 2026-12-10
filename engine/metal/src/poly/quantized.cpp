@@ -299,9 +299,11 @@ void qrun(const std::string& name,const QArgs& a,void* s,gpu::metal::Grid groups
     uint32_t threads = 32;
     if(name=="poly_mul_q8_0" && (a.kind==0 || a.kind==9) && a.rows==1 && groups.y==1 && groups.z==1 &&
        total_outputs<=2048ULL && a.ni>=1024 && gpu::metal::optimize()) {
-        kernel = "poly_mul_q8_0_k4";
-        groups.x = uint32_t(total_outputs);
-        threads = 128u;
+        // 1-SG/row (bit-exact with _fast and _fast4 -> preserves native_mmvq_many bit-exact parity) with 1 row/TG
+        // to saturate all 64 Apple10 cores on small/medium projections (beta_alpha=64, sh_gu=1024, wo=2048) with 0 barriers.
+        kernel = "poly_mul_q8_0_fast1";
+        groups.x = fast_grid_x(a,1u,1u);
+        threads = 32u;
     } else if((name=="poly_mul_q5_K" || name=="poly_mul_q6_K" || name=="poly_mul_q4_K" || name=="poly_mul_q8_0") &&
        (a.kind==0 || a.kind==9) && a.rows==1 && groups.y==1 && groups.z==1 && gpu::metal::optimize()) {
         const uint32_t nr_f = total_outputs>=nr4_thresh ? 4u : 2u;
@@ -426,14 +428,19 @@ bool metal_iq3s_k1_enabled() {
     }();
     return on;
 }
-// Default-on Metal k1/k1g/k1_gu_swiglu_q8 fast paths for Q8_0 (8), Q5_K (13), and Q6_K (14) MoE experts
-// (set STRATA_METAL_Q568_K1=0 to roll back to generic poly_mul).
-bool metal_q568_k1_enabled() {
-    static const bool on = [] {
+// Metal k1/k1g/k1_gu_swiglu_q8 control for Q8_0 (8), Q5_K (13), and Q6_K (14) MoE experts:
+// - STRATA_METAL_Q568_K1=0: disable all Q5_K/Q6_K/Q8_0 k1/k1g/gu_swiglu_q8 fast paths (rollback to generic poly_mul).
+// - STRATA_METAL_Q568_K1=1: force all three including ungrouped k1.
+// - unset (default): measured-faster selective mode on M5 Ultra — Q5_K/Q8_0 use fused gu_swiglu_q8 + grouped k1g,
+//   while Q6_K (whose ungrouped k1 measured 338 GB/s vs stock poly_mul_q6_K 475 GB/s) is gated to grouped count>=32.
+int metal_q568_k1_mode() {
+    static const int mode = [] {
         const char* v = std::getenv("STRATA_METAL_Q568_K1");
-        return !v || std::string_view(v) != "0";
+        if (!v || !*v) return 2;               // default: selective (measured-faster)
+        if (std::string_view(v) == "0") return 0;
+        return 1;                              // explicit force-all
     }();
-    return on;
+    return mode;
 }
 }
 namespace strata::kernels {
@@ -517,10 +524,13 @@ bool native_mmvq_ids(int t,const MmvqIds& a,int count,int ni,int no,void* s) {
     }
     const uint64_t k1_thresh = is_apple10() ? 8192ULL : 2048ULL;
     const bool iq3s_k1 = (t==16 || t==21) && metal_iq3s_k1_enabled();
-    const bool q568_k1 = (t==8 || t==13 || t==14) && metal_q568_k1_enabled();
+    const bool can_group = a.group_buf && a.group_ready && count>1 && count<=256;
+    const int q568_mode = metal_q568_k1_mode();
+    const bool q568_k1 = (q568_mode==1 && (t==8 || t==13 || t==14)) ||
+                         (q568_mode==2 && can_group && ((t==8 || t==13) ? (count>=16) : (t==14 && count>=32)));
     if((t==40 || t==12 || t==17 || t==18 || t==22 || iq3s_k1 || q568_k1) && no%4==0 && gpu::metal::optimize() && uint64_t(no)*count>=k1_thresh) {
         static const auto source=quant_source();
-        const bool grouped = a.group_buf && a.group_ready && count>1 && count<=256;
+        const bool grouped = can_group;
         if(grouped) q.p[4]=a.group_buf;
         const gpu::metal::Access modes[6]={gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::W,
                                            gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R};
@@ -542,7 +552,9 @@ bool native_mmvq_ids(int t,const MmvqIds& a,int count,int ni,int no,void* s) {
 }
 bool native_mmvq_ids_gu_swiglu_q8_supported(int t) {
     if((t==16 || t==21) && metal_iq3s_k1_enabled()) return true;
-    if((t==8 || t==13 || t==14) && metal_q568_k1_enabled()) return true;
+    const int q568_mode = metal_q568_k1_mode();
+    if(q568_mode==1 && (t==8 || t==13 || t==14)) return true;
+    if(q568_mode==2 && (t==8 || t==13 || t==14)) return true;
     return t==12 || t==17 || t==18 || t==22 || t==40;
 }
 bool native_mmvq_ids_gu_swiglu_q8(int t,const MmvqIdsGuSwiglu& a,int count,int ni,int n_ff,void* s) {
@@ -676,7 +688,7 @@ Mmq::Mmq() {
     for(int t=0;t<64;++t) if(quant_name(t))
         for(const char* tile:{"","_1"})
             gpu::metal::pipeline("poly_quantized",source.c_str(),(std::string("poly_mul_")+quant_name(t)+tile).c_str(),error);
-    for(const char* k:{"poly_mul_q8_0_fast","poly_mul_q8_0_fast4",
+    for(const char* k:{"poly_mul_q8_0_fast1","poly_mul_q8_0_fast","poly_mul_q8_0_fast4",
                        "poly_mulr2_q8_0_fast_r2","poly_mulr2_q8_0_fast_r3","poly_mulr2_q8_0_fast_r4","poly_mulr2_q8_0_fast_r8",
                        "poly_mulr2_q8_0_mma256","poly_mulr2_q8_0_mma256_32",
                        "poly_mul_q8_0_k4","poly_mulr2_q8_0_k4r4","poly_mulr2_q8_0_k4r8",

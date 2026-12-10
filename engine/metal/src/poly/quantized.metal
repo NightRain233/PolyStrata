@@ -3260,6 +3260,7 @@ template [[host_name("poly_mulr2_q4_K_fast_r2")]]  kernel decltype(poly_mulr2_q4
 template [[host_name("poly_mulr2_q4_K_fast_r3")]]  kernel decltype(poly_mulr2_q4_K_fast_t<2, 2, 3>)   poly_mulr2_q4_K_fast_t<2, 2, 3>;
 template [[host_name("poly_mulr2_q4_K_fast_r4")]]  kernel decltype(poly_mulr2_q4_K_fast_t<2, 2, 4>)   poly_mulr2_q4_K_fast_t<2, 2, 4>;
 template [[host_name("poly_mulr2_q4_K_fast_r8")]]  kernel decltype(poly_mulr2_q4_K_fast_t<4, 1, 8>)   poly_mulr2_q4_K_fast_t<4, 1, 8>;
+template [[host_name("poly_mul_q8_0_fast1")]]      kernel decltype(poly_mul_q8_0_fast_t<1, 1>)        poly_mul_q8_0_fast_t<1, 1>;
 template [[host_name("poly_mul_q8_0_fast")]]       kernel decltype(poly_mul_q8_0_fast_t<2, 2>)        poly_mul_q8_0_fast_t<2, 2>;
 template [[host_name("poly_mul_q8_0_fast4")]]      kernel decltype(poly_mul_q8_0_fast_t<4, 4>)        poly_mul_q8_0_fast_t<4, 4>;
 template [[host_name("poly_mulr2_q8_0_fast_r2")]]  kernel decltype(poly_mulr2_q8_0_fast_t<2, 4, 2>)   poly_mulr2_q8_0_fast_t<2, 4, 2>;
