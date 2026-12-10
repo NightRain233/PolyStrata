@@ -34,6 +34,8 @@ SHARED_PREFIX_MIB_OVERRIDE=""
 PREFILL_BIAS_MAX="2048"
 EFFORT_POSITION="end"
 REASONING_BUDGET="1024"
+SNAP_DTYPE_OVERRIDE=""
+SAVE_PROFILE=""
 USE_DRAFT_VOCAB="1"
 USE_QSA="1"
 USE_PROFILE="1"
@@ -49,29 +51,32 @@ usage() {
 
 内置模式 (--mode):
   multi            [默认] 32K 多路长上下文最佳参数（BasinKV Paged+CoW+Q8_0+QSA + 2路并发 + 共享前缀持久化 + 对话缓存）
-  linger           24K Linger 单机优化模式（Q8_0 KV + 1024 MiB 对话缓存 + 512 MiB 共享前缀持久化 + effort_position=end + 1024 思考预算，16–24 GB Mac 首选）
+  linger           24K Linger 单路优化模式（Q8_0 KV + 1024 MiB 对话缓存 + 512 MiB 共享前缀持久化 + fp16 快照 + effort_position=end + 1024 思考预算，16–24 GB Mac 首选；配合 --batch 2 自动切换为 2 路 BasinKV 并发）
+  linger-batch2    32K Linger 双路防阻塞模式（BasinKV QSA + 2 路并发 + batch-mtp auto + consensus-bias 0.8 + fp16 快照，避免 50s 后台 model_invoke 阻塞前台聊天）
   single           16K 单路极速模式（同样开启 1024 MiB 对话缓存 + 512 MiB 共享前缀持久化，避免后台调用冲掉主会话）
   single-lossless  16K 100% 无损单路模式（关闭 requant/剪枝/偏置，严格零近似损失；仍保留无损 KV 缓存与防失控思考预算）
 
 常用选项:
   --model <PATH>             必填。模型目录（如 ~/models/qwen4-gsq-rco-iq3_xxs）或 *-00001-of-00002.gguf 路径
-  --mode <MODE>              模式：multi | linger | single | single-lossless（默认 multi）
+  --mode <MODE>              模式：multi | linger | linger-batch2 | single | single-lossless（默认 multi）
   --port <PORT>              监听端口（默认 8080；若与本机 Linger TeamHub 8080 同机运行，建议传 --port 18080）
   --host <ADDR>              监听地址（默认 127.0.0.1；对外监听 0.0.0.0 时强烈建议同时传 --api-key）
   --api-key <KEY>            可选 API Key（Bearer token）
   --context <N>              覆盖上下文窗口（如 24576 / 32768 / 65536）
-  --batch <N>                覆盖 multi 模式并发槽数（默认 2，可设 4）
+  --batch <N>                覆盖并发槽数（multi/linger-batch2 默认 2，可设 4；--mode linger --batch 2 自动启用双路 BasinKV）
   --model-name <ID>          OpenAI /v1/models 暴露的模型名（默认 qwen4-35b-a3b）
   --cache-dir <DIR>          运行配置、日志与共享前缀缓存目录（默认 <PKG_DIR>/.cache）
   --prefix-dir <DIR>         覆盖共享前缀持久化目录（默认 <CACHE_DIR>/shared-prefix）
   --conv-cache-mib <N>       覆盖 --conversation-cache-mib（默认 1024；0 关闭）
   --shared-prefix-mib <N>    覆盖 --shared-prefix-mib（默认 512；0 关闭）
   --prefill-bias-max <N>     覆盖 --prefill-cache-bias-max（32..4096，默认 2048，避免 256 token 断崖）
+  --snap-dtype <FMT>         覆盖 --snap-dtype（f32 | fp16 | bf16；<=24 GB 开启缓存或双路模式默认 fp16）
+  --save-profile <PATH>      指定并持续记录热点专家统计文件（透传给 strata-poly --expert-profile，如 expert-profile-linger.txt）
   --effort-position <POS>    覆盖 server JSON effort_position：end（默认，保持 KV 前缀对齐）或 start
   --reasoning-budget <N>     覆盖未指定预算时的默认思考上限 reasoning_budget_tokens（默认 1024；0 不限）
   --no-draft-vocab           关闭零拷贝 106K 中英草稿词表（默认开启，仅占 0.41 MB）
   --no-qsa                   关闭 --basinkv-qsa（默认在 BasinKV 模式下开启）
-  --no-profile               不加载 expert-profile.txt
+  --no-profile               不加载 expert-profile.txt（若同时传 --save-profile 则以 --save-profile 为准）
   --lossless                 即使在 16–36 GB Mac 上也关闭 16 GB 提速近似项（dense-requant/skip-weight/cache-bias）
   --force-fast               即使在 >=48 GB Mac 上也强开 16 GB 提速近似项
   --dry-run                  仅打印将要生成的配置 JSON 与启动命令，不写入缓存目录也不启动服务
@@ -107,6 +112,8 @@ while [ $# -gt 0 ]; do
     --conv-cache-mib) need_val "$@"; CONV_CACHE_MIB="$2"; shift 2;;
     --shared-prefix-mib) need_val "$@"; SHARED_PREFIX_MIB_OVERRIDE="$2"; shift 2;;
     --prefill-bias-max) need_val "$@"; PREFILL_BIAS_MAX="$2"; shift 2;;
+    --snap-dtype) need_val "$@"; SNAP_DTYPE_OVERRIDE="$2"; shift 2;;
+    --save-profile) need_val "$@"; SAVE_PROFILE="$2"; shift 2;;
     --effort-position) need_val "$@"; EFFORT_POSITION="$2"; shift 2;;
     --reasoning-budget) need_val "$@"; REASONING_BUDGET="$2"; shift 2;;
     --no-draft-vocab) USE_DRAFT_VOCAB="0"; shift;;
@@ -124,9 +131,22 @@ done
 [ -n "$MODEL_INPUT" ] || { echo "错误: 请通过 --model 指定模型目录或 00001.gguf 文件路径" >&2; usage >&2; exit 2; }
 
 case "$MODE" in
-  multi|linger|single|single-lossless) ;;
-  *) echo "错误: --mode 仅支持 multi | linger | single | single-lossless，收到 '$MODE'" >&2; exit 2;;
+  multi|linger|linger-batch2|single|single-lossless) ;;
+  *) echo "错误: --mode 仅支持 multi | linger | linger-batch2 | single | single-lossless，收到 '$MODE'" >&2; exit 2;;
 esac
+
+if [ -n "$BATCH_OVERRIDE" ]; then
+  case "$BATCH_OVERRIDE" in
+    *[!0-9]*|0) echo "错误: --batch 必须是正整数，收到 '$BATCH_OVERRIDE'" >&2; exit 2;;
+  esac
+fi
+
+if [ -n "$SNAP_DTYPE_OVERRIDE" ]; then
+  case "$SNAP_DTYPE_OVERRIDE" in
+    f32|fp16|bf16) ;;
+    *) echo "错误: --snap-dtype 仅支持 f32 | fp16 | bf16，收到 '$SNAP_DTYPE_OVERRIDE'" >&2; exit 2;;
+  esac
+fi
 
 case "$EFFORT_POSITION" in
   start|end) ;;
@@ -179,7 +199,9 @@ else
 fi
 
 PROFILE_FILE=""
-if [ "$USE_PROFILE" = "1" ]; then
+if [ -n "$SAVE_PROFILE" ]; then
+  PROFILE_FILE="$(python3 -c 'import os, sys; print(os.path.realpath(os.path.expanduser(sys.argv[1])))' "$SAVE_PROFILE")"
+elif [ "$USE_PROFILE" = "1" ]; then
   if [ -f "$MODEL_DIR/expert-profile.txt" ]; then
     PROFILE_FILE="$MODEL_DIR/expert-profile.txt"
   elif [ -f "$PKG_DIR/profiles/qwen4-expert-profile.txt" ]; then
@@ -237,8 +259,12 @@ fi
 
 PARALLEL="0"
 SHARED_PREFIX_MIB="${SHARED_PREFIX_MIB_OVERRIDE:-512}"
+EFFECTIVE_MODE="$MODE"
+if [ "$MODE" = "linger" ] && [ -n "$BATCH_OVERRIDE" ] && [ "$BATCH_OVERRIDE" -ge 2 ]; then
+  EFFECTIVE_MODE="linger-batch2"
+fi
 
-if [ "$MODE" = "multi" ]; then
+if [ "$EFFECTIVE_MODE" = "multi" ] || [ "$EFFECTIVE_MODE" = "linger-batch2" ]; then
   CTX="${CTX_OVERRIDE:-32768}"
   PARALLEL="${BATCH_OVERRIDE:-2}"
   ARGS+=("--max-context" "$CTX")
@@ -264,10 +290,7 @@ if [ "$MODE" = "multi" ]; then
   else
     ARGS+=("--kv" "q8_0")
   fi
-  ARGS+=(
-    "--batch-mtp" "auto"
-    "--snap-dtype" "fp16"
-  )
+  ARGS+=("--batch-mtp" "auto")
   if [ "$USE_PARTIAL_OPT" = "1" ]; then
     ARGS+=(
       "--dense-requant" "q4_k"
@@ -281,7 +304,7 @@ if [ "$MODE" = "multi" ]; then
       "--consensus-bias" "0.8"
     )
   fi
-elif [ "$MODE" = "linger" ]; then
+elif [ "$EFFECTIVE_MODE" = "linger" ]; then
   CTX="${CTX_OVERRIDE:-24576}"
   ARGS+=("--max-context" "$CTX")
   if [ "$RAM_GB" -lt 48 ] && [ "$CTX" -ge 32768 ]; then
@@ -350,7 +373,21 @@ else
   fi
 fi
 
-# Enable shared-prefix persistence across ALL modes (multi, linger, single, single-lossless)
+# Enable --snap-dtype fp16 on <=24 GB Macs whenever shared-prefix or conversation caching is active,
+# and in multi/linger-batch2 modes (halves snapshot RAM & disk footprint; overridable via --snap-dtype)
+SNAP_DTYPE="$SNAP_DTYPE_OVERRIDE"
+if [ -z "$SNAP_DTYPE" ]; then
+  if [ "$EFFECTIVE_MODE" = "multi" ] || [ "$EFFECTIVE_MODE" = "linger-batch2" ]; then
+    SNAP_DTYPE="fp16"
+  elif [ "$RAM_GB" -le 24 ] && { [ "$SHARED_PREFIX_MIB" -gt 0 ] || [ "$CONV_CACHE_MIB" -gt 0 ]; }; then
+    SNAP_DTYPE="fp16"
+  fi
+fi
+if [ -n "$SNAP_DTYPE" ]; then
+  ARGS+=("--snap-dtype" "$SNAP_DTYPE")
+fi
+
+# Enable shared-prefix persistence across ALL modes (multi, linger, linger-batch2, single, single-lossless)
 if [ "$SHARED_PREFIX_MIB" -gt 0 ]; then
   ARGS+=(
     "--shared-prefix-mib" "$SHARED_PREFIX_MIB"
@@ -362,11 +399,11 @@ if [ "${#EXTRA_ARGS[@]}" -gt 0 ]; then
   ARGS+=("${EXTRA_ARGS[@]}")
 fi
 
-CFG_FILE="$CACHE_DIR/runtime-${MODE}-${PORT}.json"
-LOG_FILE="$CACHE_DIR/engine-${MODE}-${PORT}.log"
+CFG_FILE="$CACHE_DIR/runtime-${EFFECTIVE_MODE}-${PORT}.json"
+LOG_FILE="$CACHE_DIR/engine-${EFFECTIVE_MODE}-${PORT}.log"
 
 render_config_json() {
-  python3 - "$EXE_PATH" "$TERMINAL_DIR" "$TOKENIZER_DIR" "$MODEL_NAME" "$MODE" "$RAM_GB" "$PORT" \
+  python3 - "$EXE_PATH" "$TERMINAL_DIR" "$TOKENIZER_DIR" "$MODEL_NAME" "$EFFECTIVE_MODE" "$RAM_GB" "$PORT" \
     "$PARALLEL" "$SHARED_PREFIX_MIB" "$PREFIX_DIR" "$LOG_FILE" "$EFFORT_POSITION" "$REASONING_BUDGET" \
     "${ARGS[@]}" <<'PY'
 import json, sys
@@ -404,7 +441,7 @@ export STRATA_NEON_DOT_ROWS="${STRATA_NEON_DOT_ROWS:-1}"
 
 if [ "$DRY_RUN" = "1" ]; then
   echo "=== DRY RUN ==="
-  echo "Detected RAM: ${RAM_GB} GiB | Mode: ${MODE} | Partial-Cache Opts: ${USE_PARTIAL_OPT}"
+  echo "Detected RAM: ${RAM_GB} GiB | Mode: ${EFFECTIVE_MODE} | Partial-Cache Opts: ${USE_PARTIAL_OPT}"
   echo "ENV: STRATA_METAL_IQ3S_K1=$STRATA_METAL_IQ3S_K1 STRATA_NEON_DOT_ROWS=$STRATA_NEON_DOT_ROWS"
   echo "Config JSON ($CFG_FILE):"
   render_config_json
@@ -414,6 +451,9 @@ fi
 mkdir -p "$CACHE_DIR"
 if [ "$SHARED_PREFIX_MIB" -gt 0 ]; then
   mkdir -p "$PREFIX_DIR"
+fi
+if [ -n "$SAVE_PROFILE" ] && [ -n "$PROFILE_FILE" ]; then
+  mkdir -p "$(dirname "$PROFILE_FILE")"
 fi
 render_config_json > "$CFG_FILE"
 
@@ -443,8 +483,8 @@ fi
 
 echo "============================================================"
 echo " PolyStrata Apple Silicon Qwen4 (Linger-Opt) 正在启动"
-echo " 模式: $MODE | 内存识别: ${RAM_GB} GiB | 16GB提速项: ${USE_PARTIAL_OPT}"
-echo " 缓存: conv=${CONV_CACHE_MIB} MiB | prefix=${SHARED_PREFIX_MIB} MiB | effort=${EFFORT_POSITION} | budget=${REASONING_BUDGET}"
+echo " 模式: $EFFECTIVE_MODE | 内存识别: ${RAM_GB} GiB | 16GB提速项: ${USE_PARTIAL_OPT}"
+echo " 缓存: conv=${CONV_CACHE_MIB} MiB | prefix=${SHARED_PREFIX_MIB} MiB | snap=${SNAP_DTYPE:-f32} | effort=${EFFORT_POSITION} | budget=${REASONING_BUDGET}"
 echo " 模型: $MODEL_FILE"
 echo " API : http://${HOST}:${PORT}/v1"
 echo " 监控: http://${HOST}:${PORT}"

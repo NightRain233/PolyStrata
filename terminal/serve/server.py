@@ -83,6 +83,7 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     COALESCE_WAIT_MS,
     CTX_SLACK,
     ContextOverflow,
+    DegenerateLoopGuard,
     EFFORT_TEXT,
     EFFORT_TURN,
     ENGINE_SILENCE_S,
@@ -5664,7 +5665,8 @@ class Service:
         # since the server started (the Monitor's totals, issue #35)
         self.totals = {"since": time.time(), "requests": 0, "prompt_tokens": 0, "reused": 0, "output_tokens": 0,
                        "prompt_ms": 0.0, "decode_ms": 0.0,
-                       "drafts_offered": 0, "drafts_accepted": 0}   # #457: the MTP drafts, summed where reported
+                       "drafts_offered": 0, "drafts_accepted": 0,   # #457: the MTP drafts, summed where reported
+                       "degenerate_loop_aborts": 0}
         self.last_timings = None                         # the last finished request's, llama.cpp's names (/v1/status)
         # /metrics/prometheus' two throughput gauges need the totals as they stood at the last scrape, because
         # llama.cpp averages them over the window between two scrapes (#2341).
@@ -5706,6 +5708,9 @@ class Service:
         # (a): a reply to a request with tools that ends in tool-call markup that is no call is written again once (default
         # on; STRATA_TOOL_MARKUP_RETRY=0 is the way back to sending it as text)
         self.tool_markup_retry = os.environ.get("STRATA_TOOL_MARKUP_RETRY", "1").strip().lower() not in ("0", "off", "false", "no")
+        # Conservative circuit breaker for 3-bit malformed tool-call / orphan structural-tag loops during answering and
+        # tool-call phases (default on; STRATA_DEGENERATE_LOOP_GUARD=0 or "degenerate_loop_guard": false turns it off)
+        self.degenerate_loop_guard = os.environ.get("STRATA_DEGENERATE_LOOP_GUARD", "1").strip().lower() not in ("0", "off", "false", "no")
         # opt-in "warm_start": the first turn of the last long prompt with tools (an agent's system prompt), kept
         # next to the config and read when the server starts; a request stops that read and goes first
         self.warm_start = False
@@ -7462,6 +7467,8 @@ class Service:
              t.get("tool_markup_retries", 0)),
             ("strata:tool_args_repaired_total", "counter", "Tool call arguments (a JSON array or object) that were damaged and read as written",
              t.get("tool_args_repaired", 0)),
+            ("strata:degenerate_loop_aborts_total", "counter", "Replies stopped early by the degenerate output / tool-call loop circuit breaker",
+             t.get("degenerate_loop_aborts", 0)),
             ("strata:model_loaded", "gauge", "1 while the model is loaded", int(self.loaded())),
         ]
         # #6081: the conversation cache from the engine's log: parks, restores, evictions and the refused parks by reason
@@ -8544,6 +8551,10 @@ class Service:
         timings, before = None, None                    # this request's timings; the engine's `last` before it
         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
         looped, next_loop_check = False, LOOP_CHECK_EVERY       # #728: reasoning that repeats whole passages
+        loop_guard = DegenerateLoopGuard(self.tok) if self.degenerate_loop_guard else None
+        degenerate_loop: str | None = None
+        last_unread = 0
+        was_post_call_lookahead = False
         raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
         admission_rejected = False                      # #3040: the engine's batch slots refused it before it read anything
         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
@@ -8752,6 +8763,7 @@ class Service:
                                     break
                                 piece = detok.push(t)
                                 tail = (tail + piece)[-2:]
+                                prev_state = parser.state
                                 evs = cut(parser.feed(piece))
                                 if evs:
                                     pending_note_evs.extend(evs)
@@ -8777,6 +8789,30 @@ class Service:
                                 if stops is not None and stops.hit is not None:
                                     finish = "stop"         # gen.close() below STOPs the engine, as for a stop token
                                     break
+                                if loop_guard is not None:
+                                    if prev_state in ("reasoning", "rcall") and parser.state not in ("reasoning", "rcall"):
+                                        loop_guard.reset()
+                                        last_unread = parser.unread
+                                        was_post_call_lookahead = False
+                                    elif parser.state in ("content", "call", "json", "invoke"):
+                                        in_post_call_lookahead = (
+                                            parser.state == "call" and getattr(parser, "_pending_call", -1) >= 0
+                                        )
+                                        if (in_post_call_lookahead and not was_post_call_lookahead) or any(
+                                            ev.kind == "tool_call" for ev in evs
+                                        ):
+                                            loop_guard.has_malformed_tool = False
+                                        was_post_call_lookahead = in_post_call_lookahead
+                                        new_unread = parser.unread > last_unread
+                                        last_unread = parser.unread
+                                        guard_state = "content" if in_post_call_lookahead else parser.state
+                                        guard_hit = loop_guard.feed(
+                                            t, piece, state=guard_state, malformed_tool=new_unread
+                                        )
+                                        if guard_hit is not None:
+                                            degenerate_loop = guard_hit
+                                            finish = "length"
+                                            break
                                 if (self.reasoning_loop_recovery and not recovery_count and parser.state == "reasoning"
                                         and n >= next_loop_check and not parser.buf and not parser.pending
                                         and not detok.pending()):
@@ -8901,14 +8937,15 @@ class Service:
                                 finish = "length"
                                 continue
                         if (held and not (wrap or opens) and not cancel.is_set() and finish != "stop" and not repeated
-                                and not looped and n < max_new and segments and segments[-1].get("finish") == "hold"
+                                and not looped and degenerate_loop is None and n < max_new and segments and segments[-1].get("finish") == "hold"
                                 and len(segments) > segments_before):
                             # the engine stopped at the hold but the cut is not clean yet (a character split across
                             # tokens, a tag held back) or the reasoning count is short: on from the live session
                             prompt = prompt + seg
                             continue
                         if (hold.armed and not hold.calls and finish == "stop" and not (wrap or opens)
-                                and not cancel.is_set() and not repeated and not looped and parser.state != "reasoning"
+                                and not cancel.is_set() and not repeated and not looped and degenerate_loop is None
+                                and parser.state != "reasoning"
                                 and (stops is None or (stops.hit is None and not stops.held))):
                             # (a): the model stopped (a request with tools).  Read the rest of its output here, as the
                             # end would: a call that is whole there goes out as one; when the reply ends in tool-call
@@ -8948,6 +8985,10 @@ class Service:
                                                              call_format=self.call_format,
                                                              compact_think=self.compact_think)
                                     detok, tail, parser_done, force, budget = Detokenizer(self.tok), "", False, None, None
+                                    if loop_guard is not None:
+                                        loop_guard.reset()
+                                        last_unread = 0
+                                        was_post_call_lookahead = False
                                     if forced_text:     # a forced call (tool_choice): its opening again, read as
                                         for ev in cut(parser.feed(forced_text)):     # if the model had written it
                                             yield "event", ev
@@ -8997,6 +9038,9 @@ class Service:
                         prompt = prompt + seg + extra
                     if cancel.is_set():
                         finish = "cancel"
+                    elif degenerate_loop is not None:
+                        print(f"[strata] degenerate loop guard triggered ({degenerate_loop}) at {n} tokens: "
+                              "ended as \"length\" (STRATA_DEGENERATE_LOOP_GUARD=0 turns this off)", flush=True)
                     elif looped:
                         print(f"[strata] the thinking repeated the same passages (coverage={repeat_coverage:.3f}) at "
                               f"{n} tokens: ended as \"length\" (reasoning_loop_recovery: \"stop\" in "
@@ -9053,7 +9097,8 @@ class Service:
                                 "file_blobs": last.get("file_blobs"), "file_mb": last.get("file_mb"),
                                 # #457: the speculative drafts from the DONE line (None: the engine did not say)
                                 "drafts_offered": last.get("drafts_offered"),
-                                "drafts_accepted": last.get("drafts_accepted")})
+                                "drafts_accepted": last.get("drafts_accepted"),
+                                **({"degenerate_loop_guard": degenerate_loop} if degenerate_loop is not None else {})})
                             if not admission_rejected:                  # #3040: a refused admission did no work
                                 t = self.totals
                                 t["requests"] += 1
@@ -9064,6 +9109,8 @@ class Service:
                                 t["decode_ms"] += last.get("decode_ms") or 0.0
                                 t["drafts_offered"] += last.get("drafts_offered") or 0
                                 t["drafts_accepted"] += last.get("drafts_accepted") or 0
+                                if degenerate_loop is not None:
+                                    t["degenerate_loop_aborts"] = t.get("degenerate_loop_aborts", 0) + 1
                                 ft0 = st.get("first_token")             # this request's own (#465: one per request)
                                 self.latencies.observe(ft0 - started if ft0 else None, n,
                                                        (last.get("decode_ms") or 0.0) / 1000, time.time() - started)
@@ -12606,6 +12653,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if not isinstance(retry, bool):
         raise SystemExit(f"[strata] config \"tool_markup_retry\" must be true or false, not {retry!r}")
     svc.tool_markup_retry = svc.tool_markup_retry and retry
+    dlg = cfg.get("degenerate_loop_guard", True)
+    if not isinstance(dlg, bool):
+        raise SystemExit(f"[strata] config \"degenerate_loop_guard\" must be true or false, not {dlg!r}")
+    svc.degenerate_loop_guard = svc.degenerate_loop_guard and dlg
     etu = cfg.get("env_to_user", False)                # opt-in: see frontend._env_to_user
     if not isinstance(etu, bool):
         raise SystemExit(f"[strata] config \"env_to_user\" must be true or false, not {etu!r}")

@@ -373,6 +373,7 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
                 self.assertEqual(P.flag_value(a1, '--window'), '2')
                 self.assertEqual(P.flag_value(a1, '--defer-rank'), '0')
                 self.assertEqual(P.flag_value(a1, '--shared-prefix-mib'), '512')
+                self.assertEqual(P.flag_value(a1, '--snap-dtype'), 'fp16')
                 self.assertEqual(p1['cfg_updates'].get('effort_position'), 'end')
                 self.assertEqual(p1['cfg_updates'].get('reasoning_budget_tokens'), 1024)
                 for forbidden in ('--ram-experts-mib', '--cold-q2-lut', '--basinkv', '--cache-bias',
@@ -383,6 +384,7 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
                 p1_8k = self._plan(chip, 16, 'qwen4', 'UD-IQ2_XS', context=8192, parallel=1, profile='lossless')
                 self.assertEqual(P.flag_value(p1_8k['args'], '--shared-prefix-mib'), '512')
                 self.assertEqual(P.flag_value(p1_8k['args'], '--conversation-cache-mib'), '1024')
+                self.assertEqual(P.flag_value(p1_8k['args'], '--snap-dtype'), 'fp16')
                 self.assertEqual(p1_8k['cfg_updates'].get('effort_position'), 'end')
                 self.assertEqual(p1_8k['cfg_updates'].get('reasoning_budget_tokens'), 1024)
 
@@ -399,6 +401,8 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
                 self.assertIn('--prefill-prefetch', a1f)
                 self.assertEqual(P.flag_value(a1f, '--conversation-cache-mib'), '1024')
                 self.assertEqual(P.flag_value(a1f, '--shared-prefix-mib'), '512')
+                self.assertEqual(P.flag_value(a1f, '--snap-dtype'), 'fp16')
+                self.assertEqual(a1f.count('--snap-dtype'), 1)
                 self.assertEqual(p1f['cfg_updates'].get('effort_position'), 'end')
                 self.assertEqual(p1f['cfg_updates'].get('reasoning_budget_tokens'), 1024)
                 self.assertNotIn('--ram-experts-mib', a1f)
@@ -478,7 +482,8 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
         p48_q4 = self._plan('Apple M4 Max', 48, 'qwen4', 'UD-Q4_K_XL', context=8192, parallel=1, profile='fast')
         self.assertEqual(p48_q4['regime'], 'all_cached')
         for absent in ('--ple-direct', '--defer-rank', '--basinkv', '--dense-requant', '--cache-bias',
-                       '--prefill-cache-bias', '--prefill-cache-bias-max', '--conversation-cache-mib', '--window'):
+                       '--prefill-cache-bias', '--prefill-cache-bias-max', '--conversation-cache-mib',
+                       '--snap-dtype', '--window'):
             self.assertNotIn(absent, p48_q4['args'])
         self.assertNotIn('reasoning_budget_tokens', p48_q4['cfg_updates'])
         self.assertNotIn('effort_position', p48_q4['cfg_updates'])
