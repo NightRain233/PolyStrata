@@ -508,6 +508,97 @@ static int test_route_rank_gated_and_consensus(g::Stream stream) {
     return fails;
 }
 
+// Parallel 256-thread poly_route_256_{1,2} (optimize=true) vs 32-thread poly_route (optimize=false) parity:
+// Covers experts in {64, 128, 256, 257, 384, 512}, gate in {0, 1, 2, 3, 4}, norm in {false, true},
+// bias/escale/in_scale/w_scale, bias_from_rank, cross-SG & PER=2 ties, and non-finite logits (-inf, +inf, NaN).
+static int test_route_parallel_parity(g::Stream stream) {
+    int fails = 0;
+    auto check_pair = [&](const char* label, const std::vector<float>& logits, int ne, int n_used, int rows,
+                          int gate, float in_scale, const std::vector<float>* bias,
+                          const std::vector<float>* escale, bool norm, float w_scale, int bias_from_rank = 0) {
+        Dev d_lg(logits.size() * 4);
+        d_lg.put(logits.data(), logits.size() * 4);
+        Dev d_bias(std::max<size_t>(1, bias ? bias->size() : 1) * 4);
+        if (bias) d_bias.put(bias->data(), bias->size() * 4);
+        Dev d_es(std::max<size_t>(1, escale ? escale->size() : 1) * 4);
+        if (escale) d_es.put(escale->data(), escale->size() * 4);
+        const size_t out_n = size_t(rows) * size_t(n_used);
+        Dev id_ref(out_n * 4), w_ref(out_n * 4), id_par(out_n * 4), w_par(out_n * 4);
+
+        g::metal::set_optimize(false);
+        p::route_rows(d_lg.f(), ne, n_used, rows, gate, in_scale, bias ? d_bias.f() : nullptr,
+                      escale ? d_es.f() : nullptr, norm, w_scale, id_ref.i32(), w_ref.f(), stream, bias_from_rank);
+        g::metal::set_optimize(true);
+        p::route_rows(d_lg.f(), ne, n_used, rows, gate, in_scale, bias ? d_bias.f() : nullptr,
+                      escale ? d_es.f() : nullptr, norm, w_scale, id_par.i32(), w_par.f(), stream, bias_from_rank);
+        ck(g::stream_synchronize(stream));
+
+        const auto ir = id_ref.read_i32(out_n), ip = id_par.read_i32(out_n);
+        const auto wr = w_ref.read(out_n), wp = w_par.read(out_n);
+        int local_bad = 0;
+        for (size_t i = 0; i < out_n; ++i) {
+            if (ir[i] != ip[i] || !near(wp[i], wr[i])) {
+                if (local_bad < 4) {
+                    std::fprintf(stderr, "route_256 mismatch [%s] idx=%zu: par=(%d, %.8g) ref=(%d, %.8g)\n",
+                                 label, i, ip[i], wp[i], ir[i], wr[i]);
+                }
+                ++local_bad;
+            }
+        }
+        fails += local_bad;
+    };
+
+    for (int ne : {64, 128, 256, 257, 384, 512}) {
+        const int n_used = 8, rows = 4;
+        std::vector<float> logits(size_t(rows) * size_t(ne));
+        std::vector<float> bias(static_cast<size_t>(ne)), escale(static_cast<size_t>(ne));
+        for (int r = 0; r < rows; ++r) {
+            for (int e = 0; e < ne; ++e) {
+                const double x = double(r * 173 + e * 19 + ne * 7);
+                logits[size_t(r) * size_t(ne) + size_t(e)] =
+                    float(3.8 * std::sin(x * 0.27) + 1.9 * std::cos(x * 0.63) - 0.005 * double(e % 37));
+            }
+        }
+        for (int e = 0; e < ne; ++e) {
+            bias[size_t(e)] = ((e * 5 + 1) % 7 < 3) ? (0.4f + 0.05f * float(e % 5)) : 0.0f;
+            escale[size_t(e)] = 0.6f + 0.01f * float(e % 23);
+        }
+        // Row 1: deliberate cross-SG and PER=2 exact ties (including 32 vs 256 when ne > 256!)
+        for (int e = 0; e < ne; ++e) logits[size_t(ne) + size_t(e)] = -4.0f;
+        const int tie_candidates[] = {0, 31, 32, 63, 64, 127, 128, 255, 256, 288, 383, 511};
+        for (int idx : tie_candidates) {
+            if (idx < ne) logits[size_t(ne) + size_t(idx)] = 5.25f;
+        }
+        // Row 2: all-equal logits (must pick 0..7 when bias=nullptr)
+        for (int e = 0; e < ne; ++e) logits[size_t(2) * size_t(ne) + size_t(e)] = 1.5f;
+        // Row 3: non-finite logits (-inf, +inf, NaN) mixed with finite values
+        for (int e = 0; e < ne; ++e) logits[size_t(3) * size_t(ne) + size_t(e)] = -INFINITY;
+        logits[size_t(3) * size_t(ne) + 3] = NAN;
+        logits[size_t(3) * size_t(ne) + 17] = 2.0f;
+        logits[size_t(3) * size_t(ne) + (ne - 1)] = 3.5f;
+        logits[size_t(3) * size_t(ne) + (ne / 2)] = INFINITY;
+
+        for (int gate : {0, 1, 2, 3, 4}) {
+            for (bool norm : {false, true}) {
+                char lbl[96];
+                std::snprintf(lbl, sizeof(lbl), "ne=%d gate=%d norm=%d plain", ne, gate, int(norm));
+                check_pair(lbl, logits, ne, n_used, rows, gate, 1.0f, nullptr, nullptr, norm, 0.0f);
+                std::snprintf(lbl, sizeof(lbl), "ne=%d gate=%d norm=%d scaled", ne, gate, int(norm));
+                check_pair(lbl, logits, ne, n_used, rows, gate, 0.75f, &bias, &escale, norm, 1.8f);
+            }
+            if (gate == 4) {
+                for (int k0 : {1, 2, 4}) {
+                    char lbl[96];
+                    std::snprintf(lbl, sizeof(lbl), "ne=%d gate=4 k0=%d", ne, k0);
+                    check_pair(lbl, logits, ne, n_used, rows, gate, 1.0f, &bias, nullptr, true, 0.0f, k0);
+                }
+            }
+        }
+    }
+    g::metal::set_optimize(true);
+    return fails;
+}
+
 int main() {
     int fails = 0;
     g::Stream stream; ck(g::stream_create(&stream));
@@ -549,11 +640,11 @@ int main() {
         for(int i=0;i<n;++i) fails+=!near(y[i],2*std::tanh((.75*x[i]+bias[i])/2));
     }
     fails += test_route_gate4(stream);
-    // Extended parity: poly_gemv_v4_1 / r2 / r4 / r8 (group == no, ni == 2048) with NaN-initialized output
-    {
-        const int ni = 2048, no = 257;
+    // Extended parity: poly_gemv_v4_{1,r2,r4,r8} (split-K, no=257) and poly_gemv_v4_sg_{1,r2,r4,r8}
+    // (barrier-free multi-row, no=513 at ni=256 and ni=2048) with NaN-initialized output
+    for (auto [ni, no] : {std::pair{2048, 257}, std::pair{256, 513}, std::pair{2048, 513}}) {
         std::vector<float> wf(size_t(no) * ni);
-        for (size_t i = 0; i < wf.size(); ++i) wf[i] = std::cos(double(i) * 0.17) * 0.025f;
+        for (size_t i = 0; i < wf.size(); ++i) wf[i] = std::cos(double(i) * 0.17 + ni) * 0.025f;
         std::vector<uint16_t> wbf(wf.size());
         std::vector<float> wf_bf(wf.size());
         for (size_t i = 0; i < wf.size(); ++i) {
@@ -624,6 +715,7 @@ int main() {
         }
     }
     fails += test_route_rank_gated_and_consensus(stream);
+    fails += test_route_parallel_parity(stream);
     // Indexed-row GEMV (gemv_f32_indexed / gemv_bf16_indexed) and likeliest_remap / likeliest_rows_remap parity
     {
         const int total_rows = 1024, no = 257, kPad = 32;
@@ -764,6 +856,35 @@ int main() {
             fails += !near(outm[size_t(r)].prob, cpu_prob(r, expected_idx[r]));
             fails += (outm_null[size_t(r)].token != expected_idx[r]);
             fails += !near(outm_null[size_t(r)].prob, cpu_prob(r, expected_idx[r]));
+        }
+
+        // Large-n odd-stride vectorized poly_likeliest check (n=16387 -> multiple packed_float4 iters + scalar tail,
+        // rows 1 & 3 start on odd float offsets verifying 4-byte packed_float4 alignment safety).
+        {
+            const int big_n = 16387, big_rows = 4;
+            std::vector<float> bl(size_t(big_rows) * big_n, -6.0f);
+            const int exp_big[big_rows] = {16386, 4099, 0, 8193};
+            bl[size_t(0) * big_n + 16386] = 10.25f;
+            bl[size_t(1) * big_n + 4099] = 9.0f;
+            bl[size_t(1) * big_n + 12345] = 9.0f;  // tie across float4 chunks -> must pick 4099
+            bl[size_t(2) * big_n + 0] = 7.5f;
+            bl[size_t(2) * big_n + 16384] = 7.5f;  // tie with tail -> must pick 0
+            bl[size_t(3) * big_n + 8193] = 11.0f;
+            Dev d_bl(bl.size() * 4), d_bo(size_t(big_rows) * sizeof(p::Likeliest));
+            d_bl.put(bl.data(), bl.size() * 4);
+            p::likeliest_rows_remap(d_bl.f(), big_n, big_rows, nullptr, static_cast<p::Likeliest*>(d_bo.ptr), stream);
+            ck(g::stream_synchronize(stream));
+            std::vector<p::Likeliest> bo(static_cast<size_t>(big_rows));
+            ck(g::memcpy_sync(bo.data(), d_bo.ptr, size_t(big_rows) * sizeof(p::Likeliest), g::kDeviceToHost));
+            for (int r = 0; r < big_rows; ++r) {
+                const float* row = bl.data() + size_t(r) * big_n;
+                const float mx = row[exp_big[r]];
+                double s = 0.0;
+                for (int i = 0; i < big_n; ++i)
+                    if (row[i] > mx - 20.0f) s += std::exp(double(row[i] - mx));
+                fails += (bo[size_t(r)].token != exp_big[r]);
+                fails += !near(bo[size_t(r)].prob, 1.0 / s);
+            }
         }
     }
     g::metal::set_optimize(true);

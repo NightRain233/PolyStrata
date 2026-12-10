@@ -134,14 +134,24 @@ static void gemv(const void* w, const int32_t* row_ids, const float* x, float* y
                              4ULL * size_t(ni) * size_t(rows) * size_t(no / group), 4ULL * size_t(no) * size_t(rows),
                              row_ids ? 4ULL * size_t(no) : 0ULL};
     const size_t nptrs = row_ids ? 4u : 3u;
-    if (group == no && (ni & 3) == 0 && ni >= 512 && rows <= 8 && gpu::metal::optimize()) {
+    if (group == no && (ni & 3) == 0 && rows <= 8 && gpu::metal::optimize()) {
         a.count = uint64_t(rows);
-        const char* kname = rows == 1 ? "poly_gemv_v4_1" :
-                            (rows == 2 ? "poly_gemv_v4_r2" :
-                            (rows <= 4 ? "poly_gemv_v4_r4" : "poly_gemv_v4_r8"));
-        launch(kname, a, stream, {uint32_t(no), 1, 1}, 128,
-               {a.p, nptrs, true, nullptr, modes, sizes});
-        return;
+        if ((ni >= 128 && no >= 512) || (ni >= 128 && ni < 512 && no >= 256)) {
+            const char* kname = rows == 1 ? "poly_gemv_v4_sg_1" :
+                                (rows == 2 ? "poly_gemv_v4_sg_r2" :
+                                (rows <= 4 ? "poly_gemv_v4_sg_r4" : "poly_gemv_v4_sg_r8"));
+            launch(kname, a, stream, {(uint32_t(no) + 3u) / 4u, 1, 1}, 128,
+                   {a.p, nptrs, true, nullptr, modes, sizes});
+            return;
+        }
+        if (ni >= 512) {
+            const char* kname = rows == 1 ? "poly_gemv_v4_1" :
+                                (rows == 2 ? "poly_gemv_v4_r2" :
+                                (rows <= 4 ? "poly_gemv_v4_r4" : "poly_gemv_v4_r8"));
+            launch(kname, a, stream, {uint32_t(no), 1, 1}, 128,
+                   {a.p, nptrs, true, nullptr, modes, sizes});
+            return;
+        }
     }
     launch("poly_gemv", a, stream, {uint32_t(no), uint32_t(rows), 1}, ni < 128 ? 32 : sum_threads(ni),
            {a.p, nptrs, true, nullptr, modes, sizes});
@@ -245,7 +255,12 @@ void route_rows(const float* logits, int experts, int used, int rows, int gate, 
                                           gpu::metal::Access::W, gpu::metal::Access::W};
     const size_t sizes[5] = {4ULL * size_t(experts) * size_t(rows), 4ULL * size_t(experts), 4ULL * size_t(experts),
                              4ULL * size_t(used) * size_t(rows), 4ULL * size_t(used) * size_t(rows)};
-    launch("poly_route",a,stream,{uint32_t(rows),1,1},32,{refs,5,true,nullptr,modes,sizes});
+    if (experts >= 64 && experts <= 512 && used <= 32 && gpu::metal::optimize()) {
+        const char* kname = experts <= 256 ? "poly_route_256_1" : "poly_route_256_2";
+        launch(kname, a, stream, {uint32_t(rows), 1, 1}, 256, {refs, 5, true, nullptr, modes, sizes});
+    } else {
+        launch("poly_route",a,stream,{uint32_t(rows),1,1},32,{refs,5,true,nullptr,modes,sizes});
+    }
 }
 void route_rows_consensus(const float* logits, const void* const* slots, int experts, int used, int rows,
                           float in_scale, float vram_bias, float consensus_bias, int bias_from_rank, bool norm,
