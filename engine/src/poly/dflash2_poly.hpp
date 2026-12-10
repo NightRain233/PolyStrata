@@ -142,7 +142,7 @@ public:
 
     /// Read fused draft results and optional accept count after `target_stream` has synchronized.
     void read_fused_draft(int32_t* drafts, float* probs, int* right_out = nullptr,
-                          int32_t* anchor_out = nullptr) const;
+                          int32_t* anchor_out = nullptr);
 #else
     bool warm_commit(std::string& err) {
         err = "dflash2_poly: early commit not implemented on this backend";
@@ -159,7 +159,7 @@ public:
         err = "dflash2_poly: fused draft not implemented on this backend";
         return false;
     }
-    void read_fused_draft(int32_t*, float*, int*, int32_t*) const {}
+    void read_fused_draft(int32_t*, float*, int*, int32_t*) {}
 #endif
 
     /// Pre-capture CUDA/HIP graphs for n_new = 0..kMaxRows on the fixed device buffer `taps_dev` (typically landing()).

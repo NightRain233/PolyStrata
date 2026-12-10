@@ -500,7 +500,6 @@ private:
     int32_t* d_mtp_tok_ = nullptr;
     Likeliest* d_mtp_block_ = nullptr;
     long long* d_mtp_at_ = nullptr;
-    Likeliest* d_draft_rows_out_ = nullptr;
     std::map<std::vector<int>, void*> mtp_chain_graphs_;
     std::map<std::vector<int>, void*> draft_rows_graphs_;
     int mtp_chain_n_ = 0;

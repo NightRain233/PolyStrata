@@ -2129,7 +2129,8 @@ bool DFlash2Drafter::draft_fused_after_window(const float* taps_dev, int t, cons
     return true;
 }
 
-void DFlash2Drafter::read_fused_draft(int32_t* drafts, float* probs, int* right_out, int32_t* anchor_out) const {
+void DFlash2Drafter::read_fused_draft(int32_t* drafts, float* probs, int* right_out, int32_t* anchor_out) {
+    impl_->early_inflight = false;
     const float* hp = reinterpret_cast<const float*>(impl_->h_out) + 16;
     const int k_max = impl_->cfg.block_size - 1;
     for (int i = 0; i < k_max; ++i) {

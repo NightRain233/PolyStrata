@@ -724,7 +724,7 @@ void Qwen4::load_block_drafter() {
     h_df2_ring_ = (float*) hmalloc((size_t) kDf2Ring * tap_floats * sizeof(float), "DFlash2 prompt tap ring");
     d_df2_ring_ = nullptr;
 #if defined(STRATA_GPU_METAL)
-    if (const char* zb = std::getenv("STRATA_METAL_DF2_ZERO_BLIT"); !(zb && zb[0] == '0')) {
+    if (const char* zb = std::getenv("STRATA_METAL_DF2_ZERO_BLIT"); zb && zb[0] == '1') {
         void* dev_ring = nullptr;
         if (cudaHostGetDevicePointer(&dev_ring, h_df2_ring_, 0) == cudaSuccess && dev_ring) {
             d_df2_ring_ = static_cast<float*>(dev_ring);
@@ -1237,8 +1237,6 @@ void Qwen4::alloc_caches() {
         d_mtp_tok_ = (int32_t*) dmalloc(16 * sizeof(int32_t), "MTP chain tokens");
         d_mtp_block_ = (Likeliest*) dmalloc(8 * sizeof(Likeliest), "MTP chain picks");
         d_mtp_at_ = (long long*) dmalloc(16 * sizeof(long long), "MTP chain positions");
-        d_draft_rows_out_ = (Likeliest*) dmalloc((size_t) std::max(1, opt_.batch + 1) * sizeof(Likeliest),
-                                                 "draft_rows_of picks");
     }
     if (opt_.metal_optimize && q4_metal_gr_fused_enabled()) {
         const auto sc = q4_gr_fused_scratch_size(n_embd_, hc_, hc_lr_, 4);
@@ -3964,7 +3962,10 @@ bool Qwen4::can_fuse_draft() const {
 
 bool Qwen4::fuse_draft_after_window(const int32_t* w, int t) {
 #if defined(STRATA_GPU_METAL)
-    if (!can_fuse_draft() || !d_picks_ || !d_tok_ids_ || t < 1 || t > DFlash2Drafter::kMaxRows) return false;
+    if (!can_fuse_draft() || pass_ || !d_picks_ || !d_tok_ids_ || t < 1 || t > DFlash2Drafter::kMaxRows) return false;
+    for (int i = 0; i < t; ++i) {
+        if (image_at(pos_ + i) || w[i] < 0 || w[i] >= n_vocab_) return false;
+    }
     const int room = (int) std::min<int64_t>(opt_.window - 1, opt_.max_context - pos_ - t);
     const int nd = std::min(room, df2_->block_size() - 1);
     if (nd < 1) return false;
@@ -5092,7 +5093,7 @@ bool Qwen4::try_mtp_chain_draft(int32_t token, int i, float* prob, int32_t* out_
                 tok_ = nullptr;
                 moe_card(L, n_layer_, 1);
                 q4_gr_write(r_, fo_, gr_inj_ffn_, n_embd_, hc_, 1, st_);
-                if (j + 1 < max_room) copy2(r_, own, hc_dim_, nullptr, nullptr, 0, st_);
+                copy2(r_, own, hc_dim_, nullptr, nullptr, 0, st_);
                 gr_read(d_hc_head_, r_, xn_, xq_, nullptr, 1);
                 if (mtp_dvocab_) {
                     lin_indexed(output_, mtp_dvocab_, mtp_head_rows_, xn_, logits_, 1, xq_);
