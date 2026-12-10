@@ -1837,18 +1837,25 @@ void Qwen4::ple(Block& B, int n) {
             read_ple_.consumed += n;
             if (read_ple_.consumed >= read_ple_.total) read_ple_.active = false;
             ple_prepared_rows_ = 0;
-        } else if (ple_prepared_rows_ >= n) {
-            if (ple_ticket_pending_) {
-                finish_ple_direct();
-            }
-            if (ple_wait_needed_) {
-                ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_ple_, 0), "wait ple");
-                ple_wait_needed_ = false;
-            }
-            ple_prepared_rows_ -= n;
         } else {
-            prepare_ple(tok_, n, false);
-            ple_prepared_rows_ = 0;
+            if (read_ple_.active && (rows_of_ || read_ple_.seq != bound_ ||
+                                     pos_ + n > read_ple_.pos0 + read_ple_.total ||
+                                     pos_ != read_ple_.pos0 + read_ple_.consumed)) {
+                drain_ple_pending();
+            }
+            if (ple_prepared_rows_ >= n) {
+                if (ple_ticket_pending_) {
+                    finish_ple_direct();
+                }
+                if (ple_wait_needed_) {
+                    ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_ple_, 0), "wait ple");
+                    ple_wait_needed_ = false;
+                }
+                ple_prepared_rows_ -= n;
+            } else {
+                prepare_ple(tok_, n, false);
+                ple_prepared_rows_ = 0;
+            }
         }
     }
     lin_pair(B.ple_key, B.ple_value, ple_emb_, ple_k_, ple_v_, n, nullptr);

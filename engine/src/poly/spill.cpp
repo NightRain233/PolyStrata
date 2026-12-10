@@ -258,13 +258,13 @@ void Spill::release() const {
 
 const uint8_t* Spill::pin_read() const {
     std::lock_guard<std::mutex> l(m_);
-    used_ = true;
     if (heap_) {
         ++readers_;
         return heap_;
     }
     if (!filed_) return nullptr;   // null: no memory for it
     if (!view_) map();
+    if (!view_) return nullptr;
     if (cold_) bring_in(view_, n_);
     cold_ = false;
     ++readers_;

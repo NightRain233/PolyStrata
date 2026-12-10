@@ -166,6 +166,24 @@ def main() -> int:
     t_ring1_pb, o_ring1_pb, _ = run_320(["--stage-ring", "1", "--prefill-cache-bias", "1.0", "--prefill-cache-bias-max", "4096"])
     assert t_ring1_pb == t_ring0_pb and o_ring1_pb == o_ring0_pb, (t_ring1_pb, t_ring0_pb)
 
+    # 7b. Multi-turn prefill -> decode -> prefill -> decode bit-identical parity (--stage-ring 0 vs 1 vs auto):
+    #     ensures decode stage_ overwrites and reset_call_state() invalidate mstage_half_[0..1] cleanly across turns.
+    toks_320_b = ",".join(str(((i * 7 + 5) % 20) + 1) for i in range(320))
+
+    def run_multi_turn_ring(extra: list[str]) -> list[str]:
+        cmd = [exe, "--model", qwen, "--serve", "--max-context", "512", "--prompt-batch", "64",
+               "--stage-ahead", "64", "--threads", "2", "--no-draft", *extra]
+        script = f"GEN 6 {toks_320}\nGEN 6 {toks_320_b}\nGEN 6 {toks_320}\nQUIT\n"
+        r = subprocess.run(cmd, input=script, text=True, capture_output=True, env=env, timeout=60)
+        assert r.returncode == 0, r.stderr
+        return [l for l in r.stdout.splitlines() if l.startswith(("T ", "RESUME "))]
+
+    mt_ring0 = run_multi_turn_ring(["--stage-ring", "0"])
+    mt_ring_auto = run_multi_turn_ring([])
+    mt_ring1 = run_multi_turn_ring(["--stage-ring", "1"])
+    assert mt_ring_auto == mt_ring0, (mt_ring_auto, mt_ring0)
+    assert mt_ring1 == mt_ring0, (mt_ring1, mt_ring0)
+
     # 8. STRATA_METAL_SME_PREFILL bounded-RAM cold-expert streaming (simulates 16 GB M4 partial-cache with pool_
     #    active, reading cold experts via read_file() into reusable sme_expert_buf_ concurrently with Metal GPU).
     toks_128 = ",".join(str((i % 20) + 1) for i in range(128))

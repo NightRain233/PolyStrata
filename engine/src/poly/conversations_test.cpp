@@ -1950,7 +1950,8 @@ void async_shared_prefix_disk_writer() {
     fs::remove_all(tmp, ec);
     fs::create_directories(tmp, ec);
 
-    // 1. Spill::ReadPin keeps blob readable across release() until unpin_read().
+    // 1. Spill::ReadPin keeps blob readable across release() until unpin_read(), AND release() -> pin_read() ->
+    //    unpin_read() never leaks used_=true (heap_ is freed once written to temp spill file).
     {
         auto s = std::make_shared<strata::poly::Spill>(4096);
         uint8_t* p = s->data();
@@ -1964,6 +1965,30 @@ void async_shared_prefix_disk_writer() {
             if (pin.data()[i] != (uint8_t) ((i * 7 + 3) & 0xFF)) intact = false;
         check(intact, "Spill::ReadPin: payload stays valid after release()");
         pin.reset();
+
+        // Exercise release() -> pin_read() -> unpin_read() (previously leaked used_=true, preventing heap_ free).
+        auto s2 = std::make_shared<strata::poly::Spill>(4096);
+        uint8_t* p2 = s2->data();
+        check(p2 != nullptr, "Spill::ReadPin(s2): allocated");
+        for (size_t i = 0; i < 4096; ++i) p2[i] = (uint8_t) ((i * 11 + 5) & 0xFF);
+        s2->release();
+        {
+            strata::poly::Spill::ReadPin pin2(s2);
+            check((bool) pin2, "Spill::ReadPin(s2): pin_read after release()");
+            bool intact2 = true;
+            for (size_t i = 0; i < 4096; ++i)
+                if (pin2.data()[i] != (uint8_t) ((i * 11 + 5) & 0xFF)) intact2 = false;
+            check(intact2, "Spill::ReadPin(s2): payload intact after release() -> pin_read()");
+        }
+        const char* no_spill = std::getenv("STRATA_NO_SPILL");
+        if (!no_spill || std::atoi(no_spill) == 0) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while ((s->has_heap() || s2->has_heap()) && std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            check(!s->has_heap() && !s2->has_heap(),
+                  "Spill::unpin_read() must free heap_ once filed without leaking used_=true");
+        }
     }
 
     // 2. capture_prefix_snapshot() produces byte-identical files to save_prefix() via async writer,

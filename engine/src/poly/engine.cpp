@@ -1477,6 +1477,10 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim) {
             if (more > vpool_bytes() && stage_lent_) {
                 if (up_) ck(cudaStreamSynchronize(cs(up_)), "the expert staging buffer");
                 ck(cudaStreamSynchronize(cs(st_)), "the expert staging buffer");
+#if defined(STRATA_GPU_METAL)
+                metal_stage_drain();
+                metal_stage_clear_halves();
+#endif
                 const size_t before = vpool_bytes();
                 vmm_unmap(stage_map_, stage_narrow_ + 256 + kTail);
                 stage_bytes_ = stage_narrow_;
@@ -1548,6 +1552,10 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim) {
         if (stage_lent_ && dec.action == VramPressureAction::ShrinkAndFree) {
             if (up_) ck(cudaStreamSynchronize(cs(up_)), "the expert staging buffer");
             ck(cudaStreamSynchronize(cs(st_)), "the expert staging buffer");
+#if defined(STRATA_GPU_METAL)
+            metal_stage_drain();
+            metal_stage_clear_halves();
+#endif
             vmm_unmap(stage_map_, stage_narrow_ + 256 + kTail);
             stage_bytes_ = stage_narrow_;
             staged_il_ = -1;
@@ -2568,6 +2576,9 @@ void Engine::shrink_cache(size_t bytes) {
     exp_at_ = std::min(exp_at_, end);
     staged_il_ = -1;
     ring_il_ = -1;
+#if defined(STRATA_GPU_METAL)
+    metal_stage_clear_halves();
+#endif
 }
 
 float* Engine::fbuf(size_t n) {
@@ -3736,6 +3747,10 @@ void Engine::widen_stage() {
     if (stage_lent_ || stage_wide_ <= stage_narrow_) return;
     if (up_) ck(cudaStreamSynchronize(cs(up_)), "the expert staging buffer");
     ck(cudaStreamSynchronize(cs(st_)), "the expert staging buffer");
+#if defined(STRATA_GPU_METAL)
+    metal_stage_drain();
+    metal_stage_clear_halves();
+#endif
     const size_t want = up_to(stage_wide_ + 256 + kTail, pool_on_ ? pg_ : grain_) - stage_map_.mapped;
     size_t free_b = 0, total_b = 0;
     ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
@@ -3775,6 +3790,10 @@ void Engine::narrow_stage() {
     if (stage_lent_) {
         if (up_) ck(cudaStreamSynchronize(cs(up_)), "the expert staging buffer");
         ck(cudaStreamSynchronize(cs(st_)), "the expert staging buffer");
+#if defined(STRATA_GPU_METAL)
+        metal_stage_drain();
+        metal_stage_clear_halves();
+#endif
         vmm_unmap(stage_map_, stage_narrow_ + 256 + kTail);
         stage_bytes_ = stage_narrow_;
         staged_il_ = -1;
@@ -3961,6 +3980,9 @@ int Engine::grow_cache(size_t bytes, bool later) {
     }
     staged_il_ = -1;
     ring_il_ = -1;
+#if defined(STRATA_GPU_METAL)
+    metal_stage_clear_halves();
+#endif
     held_is_budget();
     return (int) taken.size();
 }
@@ -3997,8 +4019,7 @@ bool Engine::stage_ring_enabled() const noexcept {
 void Engine::reset_call_state() {
 #if defined(STRATA_GPU_METAL)
     metal_stage_drain();
-    mstage_ev_recorded_[0] = mstage_ev_recorded_[1] = false;
-    mstage_need_ev_free_ = false;
+    metal_stage_clear_halves();
     read_next_moe_il_ = -1;
 #endif
     reset_call();
@@ -4345,6 +4366,9 @@ void Engine::follow(int written) {
             ++stats_.swapped_experts;
             staged_il_ = -1;   // the staging buffer holds what was not cached
             ring_il_ = -1;
+#if defined(STRATA_GPU_METAL)
+            metal_stage_clear_halves();
+#endif
         }
         n_free += s.at.load() == Swap::kFree;
     }
@@ -4463,6 +4487,9 @@ void Engine::follow(int written) {
         given = nullptr;
         staged_il_ = -1;
         ring_il_ = -1;
+#if defined(STRATA_GPU_METAL)
+        metal_stage_clear_halves();
+#endif
         coming_[(size_t) in.il * ne + (size_t) in.e] = 1;
         from_pool(*s);
         s->mirror = mirror(in.il, in.e);
@@ -6789,6 +6816,10 @@ void Engine::vram_ahead(int j, int n, size_t part) {
     ahead_turn_ = (ahead_turn_ + 1) % kAheadGroups;
     staged_il_ = -1;   // the staging buffer holds other experts now
     ring_il_ = -1;
+#if defined(STRATA_GPU_METAL)
+    metal_stage_drain();
+    metal_stage_clear_halves();
+#endif
     if (ev_free_) ck(cudaStreamWaitEvent(cs(up_), (cudaEvent_t) ev_free_, 0), "upload ahead");
     ck(cudaStreamWaitEvent(cs(up_), (cudaEvent_t) g.read, 0), "upload ahead");
     uint8_t* at = stage_ + (size_t) me * ahead_slots_ * ahead_stride_;
@@ -7802,6 +7833,10 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                 uint8_t* slot = stage_ + (size_t) kAheadGroups * ahead_slots_ * ahead_stride_;
                 staged_il_ = -1;   // uploading into stage_ invalidates any prompt-staged layer
                 ring_il_ = -1;
+#if defined(STRATA_GPU_METAL)
+                metal_stage_drain();
+                metal_stage_clear_halves();
+#endif
                 g.il = il;
                 g.n = 1;
                 g.e[0] = best;
@@ -8270,6 +8305,10 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
             uint8_t* slot = stage_ + (size_t) kAheadGroups * ahead_slots_ * ahead_stride_;
             staged_il_ = -1;   // uploading into stage_ invalidates any prompt-staged layer
             ring_il_ = -1;
+#if defined(STRATA_GPU_METAL)
+            metal_stage_drain();
+            metal_stage_clear_halves();
+#endif
             g.il = il;
             g.n = 1;
             g.e[0] = best;
@@ -8708,6 +8747,10 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
     } else if (!all_cached()) {   // card_far_: the experts it lacks, from the mirror into the staging buffer first
         staged_il_ = -1;
         ring_il_ = -1;
+#if defined(STRATA_GPU_METAL)
+        metal_stage_drain();
+        metal_stage_clear_halves();
+#endif
         far_plan(table, d_far_ + (size_t) il * n_expert_, d_ids_, rr, n_expert_, stage_, ahead_stride_, d_tab_,
                  d_fetch_, d_nfetch_, st_);
         far_pull(d_fetch_, d_nfetch_, rr, (L.gu2() + L.d_bytes + 15) / 16 * 16, st_);
