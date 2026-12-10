@@ -95,7 +95,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "args": list(_M4_16GB_P3_ARGS),
     },
     "m4-16gb-v6": {
-        "description": "16 GB M4 v6 opt-in (m4-16gb-p3 + --swap-adaptive + curated draft vocab when present)",
+        "description": "16 GB M4 v6 opt-in (m4-16gb-p3 + --swap-adaptive + curated draft vocab + Metal stage_ring/mul_at/gr_fused)",
         "parallel": 2,
         "server_config": {
             "max_active_decode": 2,
@@ -104,6 +104,9 @@ PRESETS: dict[str, dict[str, Any]] = {
         "env": {
             "STRATA_NEON_DOT_ROWS": "1",
             "STRATA_METAL_IQ3S_K1": "1",
+            "STRATA_METAL_STAGE_RING": "1",
+            "STRATA_METAL_MUL_AT": "1",
+            "STRATA_METAL_GR_FUSED": "1",
         },
         "draft_vocab": "data/draft_vocab.bin",
         "args": list(_M4_16GB_P3_ARGS) + ["--swap-adaptive"],

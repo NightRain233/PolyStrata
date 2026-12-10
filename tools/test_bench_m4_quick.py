@@ -581,11 +581,19 @@ class TestSafetyGuardsAndManagedConfig(unittest.TestCase):
         self.assertEqual(_flag_pair(p3["args"], "--consensus-bias"), "0.8")
         self.assertNotIn("--swap-adaptive", p3["args"])
 
-        # m4-16gb-v6 mirrors m4-16gb-p3 + --swap-adaptive + optional draft_vocab.
+        # m4-16gb-v6 mirrors m4-16gb-p3 + --swap-adaptive + optional draft_vocab + v6 opt-in Metal kernels.
         self.assertEqual(v6["args"], p3["args"] + ["--swap-adaptive"])
         self.assertEqual(v6["parallel"], p3["parallel"])
         self.assertEqual(v6["server_config"], p3["server_config"])
-        self.assertEqual(v6["env"], p3["env"])
+        self.assertEqual(
+            v6["env"],
+            {
+                **p3["env"],
+                "STRATA_METAL_STAGE_RING": "1",
+                "STRATA_METAL_MUL_AT": "1",
+                "STRATA_METAL_GR_FUSED": "1",
+            },
+        )
         self.assertEqual(v6.get("draft_vocab"), "data/draft_vocab.bin")
 
         with tempfile.TemporaryDirectory() as td:
