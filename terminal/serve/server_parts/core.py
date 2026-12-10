@@ -45,6 +45,13 @@ class Detokenizer:
             self._str_table = None
             self._str_dict = None
 
+    def fast_path_ok(self) -> bool:
+        """True when incremental UTF-8 decoding has no pending partial bytes and a fast token string table exists."""
+        return self.inc is not None and self._inc_clean and not self.pending() and self._str_table is not None
+
+    def token_str_table(self) -> list | None:
+        return self._str_table
+
     def pending(self) -> bool:
         """A character is split across the tokens so far: its first bytes are held."""
         if self.inc is not None:
@@ -209,6 +216,16 @@ class StopMatcher:
                     break
         self.held = buf[len(buf) - keep:] if keep else ""
         return buf[:len(buf) - keep]
+
+    def fast_path_ok(self) -> bool:
+        """True when no stop string has matched and no partial stop prefix is held."""
+        return self.hit is None and not self.held
+
+    def first_bytes(self) -> bytes:
+        """UTF-8 bytes of the first character of every configured stop string (for _fast_stream stop_chars)."""
+        if not self._first_chars:
+            return b""
+        return "".join(self._first_chars).encode("utf-8")
 
     def flush(self) -> str:
         held, self.held = self.held, ""
@@ -522,6 +539,15 @@ class ToolMarkupHold:
         self.calls = False                              # a tool call came out: the reply does not end in dead markup
         self.started: set = set()                       # the ids of calls announced (tool_start) ...
         self.finished: set = set()                      # ... and of those whose final tool_call came
+
+    def fast_path_ok(self) -> bool:
+        """True when no tool-call markup or partial tag prefix is currently held."""
+        return not self.held and not self._tag_buf
+
+    def record_plain_sent(self, text: str) -> None:
+        """Record plain content text emitted via the batched SSE fast path."""
+        if text:
+            self._send(Event("content", text))
 
     def _current_line(self) -> str:
         if len(self._line_parts) > 1:

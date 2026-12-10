@@ -9,6 +9,7 @@
 #include "conversations.hpp"
 #include "engine.hpp"
 #include "guesses.hpp"
+#include "prefill_slice.hpp"
 #include "shared_prefix_writer.hpp"
 #include "strata/core/conversation_file.hpp"
 #include "strata/core/conversation_memory.hpp"
@@ -498,10 +499,15 @@ public:
     }
     /// The lines waiting that start with `head`, out of the queue, the others left in their order.
     std::vector<std::string> take(const char* head) {
+        return take_if(head, [](const std::string&) { return true; });
+    }
+    /// The lines waiting that start with `head` and satisfy `pred`, out of the queue, the others left in their order.
+    template<class Pred>
+    std::vector<std::string> take_if(const char* head, Pred&& pred) {
         std::lock_guard<std::mutex> l(m_);
         std::vector<std::string> out;
         for (auto it = q_.begin(); it != q_.end();) {
-            if (it->line.rfind(head, 0) == 0) {
+            if (it->line.rfind(head, 0) == 0 && pred(it->line)) {
                 out.push_back(std::move(it->line));
                 it = q_.erase(it);
             } else {
@@ -657,6 +663,7 @@ struct Session {
     Guesses guesses;                      // whether the block is asked in a round, and for how many (guesses.hpp)
     int piece_calls = kPiece;             // generate()'s pieces when it is given `between`
     int64_t piece_max_tokens = 0;         // when > 0, caps a piece's tokens (while batch slots write)
+    strata::poly::PrefillSliceController prefill_slice{strata::poly::PrefillSliceConfig::from_env()};
     Clock::time_point last_mild_shrink_{};
     bool has_mild_shrink_ = false;
     std::string pinned;                   // --pinned-session: the file serve() pins before its first request
@@ -2266,39 +2273,67 @@ int serve(Session& ss) {
     bool text = true, failed = false;
     Clock::time_point piece_t0;
     // The first progress callback of generate() starts a new prefill trace segment.
-    int64_t resume = 0, pp_prev_at = 0;
+    int64_t resume = 0, pp_prev_at = 0, piece_start_at = 0;
     Clock::time_point pp_chunk_t0;
     strata::poly::Stats pp_prev_st;
+    const auto all_cached_now = [&]() -> bool {
+        const int tot = engine.total_experts();
+        return tot > 0 && engine.cached_experts() >= tot;
+    };
+    const auto drain_bstop_active = [&]() {
+        for (const std::string& l : lines.take_if("BSTOP ", [&](const std::string& s) {
+                 const int b = std::atoi(s.c_str() + 6);
+                 return b >= 0 && b < (int) slots.size() && b != admit && slots[(size_t) b].active;
+             })) {
+            const int b = std::atoi(l.c_str() + 6);
+            slots[(size_t) b].stop = true;
+        }
+    };
     const auto trace_prefill_chunk = [&](int64_t at, int64_t total) {
         const strata::poly::Stats cur = engine.stats();
         const double dms = ms_since(pp_chunk_t0);
         const int64_t dtok = std::max<int64_t>(0, at - pp_prev_at);
-        char extra[160];
-        std::snprintf(extra, sizeof(extra),
-                      "\"tokens_done\":%lld,\"tokens_total\":%lld,\"chunk_tokens\":%lld,\"reused\":%lld",
-                      (long long) at, (long long) total, (long long) dtok, (long long) resume);
+        char extra[256];
+        if (ss.prefill_slice.enabled()) {
+            std::snprintf(extra, sizeof(extra),
+                          "\"tokens_done\":%lld,\"tokens_total\":%lld,\"chunk_tokens\":%lld,\"reused\":%lld,"
+                          "\"slice_chunk\":%lld,\"slice_target_ms\":%.1f,\"slice_ewma_ms\":%.2f",
+                          (long long) at, (long long) total, (long long) dtok, (long long) resume,
+                          (long long) ss.piece_max_tokens, ss.prefill_slice.config().target_slice_ms,
+                          ss.prefill_slice.ewma_chunk_ms());
+        } else {
+            std::snprintf(extra, sizeof(extra),
+                          "\"tokens_done\":%lld,\"tokens_total\":%lld,\"chunk_tokens\":%lld,\"reused\":%lld",
+                          (long long) at, (long long) total, (long long) dtok, (long long) resume);
+        }
         emit_ttrace_stats("prefill_chunk", unix_ms_now(), dms, cur, pp_prev_st, extra);
         pp_prev_st = cur;
         pp_chunk_t0 = Clock::now();
         pp_prev_at = at;
     };
+    // Note: opt-in STRATA_POLY_MIXED_BATCH=1 adapts prefill chunk size (multiples of 64 in [64, 512] when
+    // all_cached) between decode steps. Changing chunk boundaries slightly alters FP reduction order across
+    // WY-GDN chunks and MoE tile shapes, so Room B's prefill logits can vary within FP tolerance with schedule.
     const std::function<bool(int64_t)> between = [&](int64_t at) {
-        for (const std::string& l : lines.take("BSTOP ")) {
-            const int b = std::atoi(l.c_str() + 6);
-            if (b >= 0 && b < (int) slots.size()) slots[(size_t) b].stop = true;
-        }
+        drain_bstop_active();
+        const bool cached = all_cached_now();
         int to = -1;
         for (const std::string& l : lines.take("BYIELD")) to = l.size() > 7 ? std::atoi(l.c_str() + 7) : -1;
         const int64_t piece_lim = ss.piece_max_tokens > 0 ? ss.piece_max_tokens : (int64_t) engine.max_rows();
+        const int64_t yield_min = ss.prefill_slice.byield_min_remaining(piece_lim, cached);
         if (to >= 0 && to < (int) slots.size() && !slots[(size_t) to].active && (admit < 0 || to == admit) && text &&
-            ids_n - at > piece_lim) {
+            ids_n - at > yield_min) {
             gives_to = to;
             return false;
         }
         const double piece_ms = ms_since(piece_t0);
+        const int64_t piece_toks = std::max<int64_t>(0, at - piece_start_at);
+        if (writing()) ss.prefill_slice.observe_chunk(piece_toks, piece_ms, engine.max_rows(), cached);
         const Clock::time_point t0 = Clock::now();
         bool traced_between = false;
-        while (writing() && ms_since(t0) < 0.5 * piece_ms) {
+        int burst_steps = 0;
+        while (writing() && ss.prefill_slice.decode_burst_continue(burst_steps, ms_since(t0), piece_ms, cached)) {
+            if (burst_steps > 0) drain_bstop_active();
             if (ss.trace_events && !traced_between) {
                 // Close the prompt segment before decoding. PP may have just traced this same boundary.
                 if (at > pp_prev_at) {
@@ -2311,17 +2346,19 @@ int serve(Session& ss) {
                 failed = true;
                 throw std::runtime_error("a batch step failed");
             }
+            ++burst_steps;
             ss.maybe_shrink_host_ram(false);
         }
         ss.maybe_shrink_host_ram(false);
         ss.piece_calls = writing() ? 1 : kPiece;
-        ss.piece_max_tokens = writing() ? std::min<int64_t>(engine.max_rows(), 512) : 0;
+        ss.piece_max_tokens = ss.prefill_slice.next_chunk(engine.max_rows(), writing(), all_cached_now());
         if (traced_between) {
             flush_batch_decode_window(true);
             // The next prompt segment starts after the decode burst, with fresh counters and time.
             pp_prev_st = engine.stats();
             pp_chunk_t0 = Clock::now();
         }
+        piece_start_at = at;
         piece_t0 = Clock::now();
         return true;
     };
@@ -2738,7 +2775,8 @@ int serve(Session& ss) {
                 ids_n = n;
                 text = pictures.at.empty();
                 ss.piece_calls = writing() ? 1 : kPiece;
-                ss.piece_max_tokens = writing() ? std::min<int64_t>(engine.max_rows(), 512) : 0;
+                ss.piece_max_tokens = ss.prefill_slice.next_chunk(engine.max_rows(), writing(), all_cached_now());
+                piece_start_at = 0;
                 piece_t0 = Clock::now();
                 const int had = engine.cached_experts();
                 if (engine.mind_vram())
@@ -2776,6 +2814,7 @@ int serve(Session& ss) {
                     [&](int64_t at, int64_t total, double ms, bool first) {
                         if (first) {
                             resume = at;
+                            piece_start_at = at;
                             if (ss.trace_events) {
                                 pp_prev_at = at;
                                 pp_prev_st = engine.stats();

@@ -22,11 +22,44 @@ if sys.platform == "win32":
 
 import bisect
 import json
+import os
 import pathlib
 import sys
 import threading
 
 import regex
+
+_FAST_BPE_MOD = None
+_FAST_BPE_TRIED = False
+
+_FAST_BPE_CANARY = (
+    "Hello, world! It's we'll don't 'should",
+    "def f(x):\n\treturn x  # comment\r\n\r\n",
+    "  leading   and\n\n  trailing  \u00a0\u2028",
+    "\u4f60\u597d\uff0c\u4e16\u754c \U0001f600\U0001f680",
+    "e\u0301\u0301 combining \x00\x01\x7f 1234567890",
+    "a" * 80 + "\u4f60\u597d" * 30,
+)
+
+
+def _fast_bpe_enabled() -> bool:
+    return os.environ.get("STRATA_FAST_BPE", "0").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _load_fast_bpe_mod():
+    global _FAST_BPE_MOD, _FAST_BPE_TRIED
+    if not _FAST_BPE_TRIED:
+        _FAST_BPE_TRIED = True
+        try:
+            import _fast_bpe as mod
+            _FAST_BPE_MOD = mod
+        except ImportError:
+            try:
+                from tools import _fast_bpe as mod
+                _FAST_BPE_MOD = mod
+            except ImportError:
+                _FAST_BPE_MOD = None
+    return _FAST_BPE_MOD
 
 # ------------------------------------------------------------------ byte <-> unicode (GPT-2 byte-level BPE)
 def bytes_to_unicode() -> dict[int, str]:
@@ -299,6 +332,52 @@ class Tokenizer:
         self._bytes_cache: dict[int, bytes] = {}
         # How far a special-token match can look ahead of where it starts (PromptEncoder's margin).
         self.max_special_len = max((len(t) for t in self.special_tokens), default=1)
+        self._fast_bpe = None
+        if not self.raw and _fast_bpe_enabled():
+            self._init_fast_bpe(merges)
+
+    def _init_fast_bpe(self, merges: list[str]) -> None:
+        mod = _load_fast_bpe_mod()
+        if mod is None:
+            return
+        try:
+            fb = mod.FastBPE(self.tokens, merges, self.token_types, self.ignore_merges, self.PIECE_CACHE_MAX)
+        except Exception as e:
+            print(f"[strata] _fast_bpe disabled during init (falling back to pure Python): {e}",
+                  file=sys.stderr, flush=True)
+            return
+        # Canary parity self-check: verify bit-exact agreement with pure-Python BPE on diverse strings
+        # (including >64-byte heap path and, when ignore_merges=True, a direct vocab probe).
+        samples = list(_FAST_BPE_CANARY)
+        if self.ignore_merges:
+            for idx, tok in enumerate(self.tokens):
+                if len(tok) >= 4 and (not self.token_types or self.token_types[idx] not in (3, 4, 5)):
+                    try:
+                        raw_probe = bytes(UNICODE_TO_BYTE[c] for c in tok).decode("utf-8")
+                    except (KeyError, UnicodeDecodeError):
+                        continue
+                    if raw_probe:
+                        samples.append(raw_probe)
+                        if len(samples) >= len(_FAST_BPE_CANARY) + 2:
+                            break
+        try:
+            for sample in samples:
+                want = self._encode_plain_py(sample)
+                got = fb.encode_pieces(self._pieces_concurrent(sample))
+                if got != want:
+                    print(f"[strata] _fast_bpe canary mismatch on {sample[:32]!r} "
+                          f"(got {len(got) if got is not None else None} ids vs {len(want)}); "
+                          "auto-disabling _fast_bpe", file=sys.stderr, flush=True)
+                    self._piece_ids.clear()
+                    return
+        except Exception as e:
+            print(f"[strata] _fast_bpe canary error ({e}); auto-disabling _fast_bpe",
+                  file=sys.stderr, flush=True)
+            self._piece_ids.clear()
+            return
+        self._piece_ids.clear()
+        fb.clear_cache()
+        self._fast_bpe = fb
 
     @staticmethod
     def _alt(literals: list[str]):
@@ -463,9 +542,27 @@ class Tokenizer:
             pieces = out
         return pieces
 
-    def _encode_plain(self, text: str) -> list[int]:
-        if self.raw:
-            return self._encode_raw(text)
+    def _pieces_concurrent(self, text: str) -> list[str]:
+        """Same splitting rule as _pieces(), releasing the GIL inside `regex` via concurrent=True."""
+        if not self._seq:
+            return self._re.findall(text, concurrent=True)
+        pieces = [text]
+        for pat in self._seq:
+            out = []
+            for piece in pieces:
+                at = 0
+                for m in pat.finditer(piece, concurrent=True):
+                    if m.start() > at:
+                        out.append(piece[at:m.start()])
+                    if m.end() > m.start():
+                        out.append(m.group())
+                    at = m.end()
+                if at < len(piece):
+                    out.append(piece[at:])
+            pieces = out
+        return pieces
+
+    def _encode_plain_py(self, text: str) -> list[int]:
         out: list[int] = []
         # A piece's ids depend on the piece alone, so repeated pieces (most of a resent conversation) are looked up
         # instead of merged again.  The ids are the ones _bpe gives: this only skips the work.
@@ -488,6 +585,16 @@ class Tokenizer:
                     cache[piece] = got
             out.extend(got)
         return out
+
+    def _encode_plain(self, text: str) -> list[int]:
+        if self.raw:
+            return self._encode_raw(text)
+        fb = self._fast_bpe
+        if fb is not None and _fast_bpe_enabled():
+            res = fb.encode_pieces(self._pieces_concurrent(text))
+            if res is not None:
+                return res
+        return self._encode_plain_py(text)
 
     def _encode_matching(self, text: str, pat, plain=(), marks: list | None = None) -> list[int]:
         """Encode `text`, emitting any literal `pat` matches as single tokens and BPE-ing the rest.
