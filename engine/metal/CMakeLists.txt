@@ -345,6 +345,17 @@ if(STRATA_METAL_POLY)
       LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120
       ENVIRONMENT "STRATA_METAL_IQ3S_K1=1")
   endif()
+  add_executable(qwen4_gr_fused_metal_test poly_tests/qwen4_gr_fused_metal_test.cpp)
+  target_include_directories(qwen4_gr_fused_metal_test PRIVATE ${S}/poly ${_strata_ggml_root}/ggml/include)
+  target_link_libraries(qwen4_gr_fused_metal_test PRIVATE strata_poly_metal_kernels ggml-base)
+  if(BUILD_TESTING)
+    add_test(NAME qwen4_gr_fused_metal_test COMMAND qwen4_gr_fused_metal_test)
+    set_tests_properties(qwen4_gr_fused_metal_test PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120)
+    add_test(NAME qwen4_gr_fused_metal_test_enabled COMMAND qwen4_gr_fused_metal_test)
+    set_tests_properties(qwen4_gr_fused_metal_test_enabled PROPERTIES
+      LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120
+      ENVIRONMENT "STRATA_METAL_GR_FUSED=1")
+  endif()
   if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
     add_executable(poly_sme_prefill_parity poly_tests/sme_prefill_parity.cpp ${S}/poly/cpu_experts_sme.cpp)
     target_include_directories(poly_sme_prefill_parity PRIVATE ${S}/poly ${STRATA_ROOT}/include ${_strata_ggml_root}/ggml/include)
