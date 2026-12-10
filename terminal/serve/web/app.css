@@ -99,6 +99,9 @@ main { flex: 1; min-height: 0; display: flex; }
   padding-inline: 8px;
 }
 .req-head { display: flex; align-items: center; justify-content: space-between; gap: var(--st-s-2); }
+.req-head-left { display: flex; align-items: center; gap: var(--st-s-2); flex-wrap: wrap; min-width: 0; }
+.req-avg { font-variant-numeric: tabular-nums; }
+.req-avg[hidden] { display: none; }
 .table-wrap.all { max-height: 420px; overflow-y: auto; }
 .req-totals { margin: 0; font-size: var(--st-fs-sm); }
 .req-totals:empty { display: none; }

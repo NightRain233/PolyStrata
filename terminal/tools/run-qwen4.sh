@@ -29,7 +29,7 @@ HOST="127.0.0.1"
 API_KEY=""
 CTX_OVERRIDE=""
 BATCH_OVERRIDE=""
-CONV_CACHE_MIB="1024"
+CONV_CACHE_MIB_OVERRIDE=""
 SHARED_PREFIX_MIB_OVERRIDE=""
 PREFILL_BIAS_MAX="2048"
 EFFORT_POSITION="end"
@@ -39,6 +39,7 @@ SAVE_PROFILE=""
 USE_DRAFT_VOCAB="1"
 USE_QSA="1"
 USE_PROFILE="1"
+USE_SWAP_ADAPTIVE="1"
 FORCE_LOSSLESS="0"
 FORCE_FAST="0"
 DRY_RUN="0"
@@ -51,10 +52,10 @@ usage() {
 
 内置模式 (--mode):
   multi            [默认] 32K 多路长上下文最佳参数（BasinKV Paged+CoW+Q8_0+QSA + 2路并发 + 共享前缀持久化 + 对话缓存）
-  linger           Linger 按内存自动分档模式（推荐一键启动；可用 --batch/--context/--lossless/--force-fast 显式覆盖）:
-                     - <=18 GB Mac (16/18 GB): 24K 单路 Q8_0 KV + fp16 快照 + 1024 MiB 对话缓存 + 512 MiB 共享前缀 + 16 GB 提速项（最低 swap 风险）
-                     - 19–47 GB Mac (24/32/36 GB): 自动切 32K 2路 BasinKV QSA（pool 512/768 MiB + batch-mtp auto + consensus-bias 0.8 + fp16 快照，后台调用不阻塞前台）
-                     - >=48 GB Mac (48/64/128 GB): 自动切 32K 2路 100% 无损（Q8_0 KV + 无近似项 + FP32 快照 + 1024 MiB 共享前缀）
+  linger           Linger 按内存自动分档模式（全档位默认真 2 路并发，推荐一键启动；可用 --batch/--context/--lossless/--force-fast 显式覆盖）:
+                     - <=18 GB Mac (16/18 GB): 24K 轻量 2 路 BasinKV QSA（pool 256 MiB + fp16 快照 + 512 MiB 对话缓存 + 512 MiB 共享前缀 + batch-mtp auto + consensus-bias 0.8；加 --batch 1 回退 24K 单路极速 Q8_0 KV + 1024 MiB 对话缓存）
+                     - 19–47 GB Mac (24/32/36 GB): 32K 2 路 BasinKV QSA（pool 512/768 MiB + fp16 快照 + 1024 MiB 对话缓存 + batch-mtp auto + consensus-bias 0.8，后台调用不阻塞前台）
+                     - >=48 GB Mac (48/64/128 GB): 32K 2 路 100% 无损（Q8_0 KV + 无近似项 + FP32 快照 + 1024 MiB 对话缓存 + 1024 MiB 共享前缀）
   linger-batch2    强制 32K 双路防阻塞模式（<=18 GB 用 320 MiB BasinKV QSA + fp16；24–36 GB 用 512/768 MiB BasinKV；>=48 GB 用无损 Q8_0 KV）
   single           16K 单路极速模式（同样开启 1024 MiB 对话缓存 + 512 MiB 共享前缀持久化，避免后台调用冲掉主会话）
   single-lossless  16K 100% 无损单路模式（关闭 requant/剪枝/偏置，严格零近似损失；仍保留无损 KV 缓存与防失控思考预算）
@@ -66,11 +67,11 @@ usage() {
   --host <ADDR>              监听地址（默认 127.0.0.1；对外监听 0.0.0.0 时强烈建议同时传 --api-key）
   --api-key <KEY>            可选 API Key（Bearer token）
   --context <N>              覆盖上下文窗口（如 24576 / 32768 / 65536）
-  --batch <N>                覆盖并发槽数（--mode linger 下：16 GB 传 --batch 2 强制 2路 BasinKV；>=24 GB 传 --batch 1 回退单路）
+  --batch <N>                覆盖并发槽数（--mode linger 全档默认 2 路；传 --batch 1 回退单路极速 Q8_0 KV）
   --model-name <ID>          OpenAI /v1/models 暴露的模型名（默认 qwen4-35b-a3b）
   --cache-dir <DIR>          运行配置、日志与共享前缀缓存目录（默认 <PKG_DIR>/.cache）
   --prefix-dir <DIR>         覆盖共享前缀持久化目录（默认 <CACHE_DIR>/shared-prefix）
-  --conv-cache-mib <N>       覆盖 --conversation-cache-mib（默认 1024；0 关闭）
+  --conv-cache-mib <N>       覆盖 --conversation-cache-mib（<=18 GB 轻量 2 路默认 512，其余默认 1024；0 关闭）
   --shared-prefix-mib <N>    覆盖 --shared-prefix-mib（>=48 GB linger 默认 1024，其余默认 512；0 关闭）
   --prefill-bias-max <N>     覆盖 --prefill-cache-bias-max（32..4096，默认 2048，避免 256 token 断崖）
   --snap-dtype <FMT>         覆盖 --snap-dtype（f32 | fp16 | bf16；<=24 GB 开启缓存或 <48 GB 双路默认 fp16；>=48 GB linger 默认无损 f32）
@@ -79,6 +80,7 @@ usage() {
   --reasoning-budget <N>     覆盖未指定预算时的默认思考上限 reasoning_budget_tokens（默认 1024；0 不限）
   --no-draft-vocab           关闭零拷贝 106K 中英草稿词表（默认开启，仅占 0.41 MB）
   --no-qsa                   关闭 --basinkv-qsa（默认在 BasinKV 模式下开启）
+  --no-swap-adaptive         关闭 <=24 GB Linger 模式自动开启的 --swap-adaptive 内存水位限流
   --no-profile               不加载 expert-profile.txt（若同时传 --save-profile 则以 --save-profile 为准）
   --lossless                 即使在 16–36 GB Mac 上也关闭提速近似项（dense-requant/skip-weight/cache-bias/consensus-bias）
   --force-fast               即使在 >=48 GB Mac 上也强开提速近似项
@@ -112,7 +114,7 @@ while [ $# -gt 0 ]; do
     --model-name) need_val "$@"; MODEL_NAME="$2"; shift 2;;
     --cache-dir) need_val "$@"; CACHE_DIR="$2"; shift 2;;
     --prefix-dir) need_val "$@"; PREFIX_DIR="$2"; shift 2;;
-    --conv-cache-mib) need_val "$@"; CONV_CACHE_MIB="$2"; shift 2;;
+    --conv-cache-mib) need_val "$@"; CONV_CACHE_MIB_OVERRIDE="$2"; shift 2;;
     --shared-prefix-mib) need_val "$@"; SHARED_PREFIX_MIB_OVERRIDE="$2"; shift 2;;
     --prefill-bias-max) need_val "$@"; PREFILL_BIAS_MAX="$2"; shift 2;;
     --snap-dtype) need_val "$@"; SNAP_DTYPE_OVERRIDE="$2"; shift 2;;
@@ -121,6 +123,7 @@ while [ $# -gt 0 ]; do
     --reasoning-budget) need_val "$@"; REASONING_BUDGET="$2"; shift 2;;
     --no-draft-vocab) USE_DRAFT_VOCAB="0"; shift;;
     --no-qsa) USE_QSA="0"; shift;;
+    --no-swap-adaptive) USE_SWAP_ADAPTIVE="0"; shift;;
     --no-profile) USE_PROFILE="0"; shift;;
     --lossless) FORCE_LOSSLESS="1"; shift;;
     --force-fast) FORCE_FAST="1"; shift;;
@@ -165,9 +168,11 @@ case "$PREFILL_BIAS_MAX" in
     ;;
 esac
 
-case "$CONV_CACHE_MIB" in
-  ''|*[!0-9]*) echo "错误: --conv-cache-mib 必须是非负整数，收到 '$CONV_CACHE_MIB'" >&2; exit 2;;
-esac
+if [ -n "$CONV_CACHE_MIB_OVERRIDE" ]; then
+  case "$CONV_CACHE_MIB_OVERRIDE" in
+    *[!0-9]*) echo "错误: --conv-cache-mib 必须是非负整数，收到 '$CONV_CACHE_MIB_OVERRIDE'" >&2; exit 2;;
+  esac
+fi
 
 case "$REASONING_BUDGET" in
   ''|*[!0-9]*) echo "错误: --reasoning-budget 必须是非负整数，收到 '$REASONING_BUDGET'" >&2; exit 2;;
@@ -250,10 +255,6 @@ ARGS=(
   "--conversation-cache-min-free-mib" "$MIN_FREE_MIB"
 )
 
-if [ "$CONV_CACHE_MIB" -gt 0 ]; then
-  ARGS+=("--conversation-cache-mib" "$CONV_CACHE_MIB")
-fi
-
 if [ -n "$PROFILE_FILE" ]; then
   ARGS+=("--expert-profile" "$PROFILE_FILE")
 fi
@@ -284,12 +285,16 @@ if [ "$MODE" = "linger" ]; then
       LINGER_TIER="24-36GB (32K 2-slot BasinKV)"
     fi
   else
-    if [ -n "$BATCH_OVERRIDE" ] && [ "$BATCH_OVERRIDE" -ge 2 ]; then
-      EFFECTIVE_MODE="linger-batch2"
-      LINGER_TIER="<=18GB (32K 2-slot BasinKV, --batch ${BATCH_OVERRIDE} override)"
-    else
+    if [ -n "$BATCH_OVERRIDE" ] && [ "$BATCH_OVERRIDE" -eq 1 ]; then
       EFFECTIVE_MODE="linger"
-      LINGER_TIER="<=18GB (24K 1-slot fast)"
+      LINGER_TIER="<=18GB (24K 1-slot fast, --batch 1 override)"
+    else
+      EFFECTIVE_MODE="linger-compact-batch2"
+      if [ -n "$BATCH_OVERRIDE" ] && [ "$BATCH_OVERRIDE" -gt 2 ]; then
+        LINGER_TIER="<=18GB (24K ${BATCH_OVERRIDE}-slot BasinKV compact, --batch ${BATCH_OVERRIDE} override)"
+      else
+        LINGER_TIER="<=18GB (24K 2-slot BasinKV compact)"
+      fi
     fi
   fi
 elif [ "$MODE" = "linger-batch2" ]; then
@@ -303,6 +308,18 @@ elif [ "$MODE" = "linger-batch2" ]; then
   fi
 fi
 
+if [ -n "$CONV_CACHE_MIB_OVERRIDE" ]; then
+  CONV_CACHE_MIB="$CONV_CACHE_MIB_OVERRIDE"
+elif [ "$EFFECTIVE_MODE" = "linger-compact-batch2" ]; then
+  CONV_CACHE_MIB="512"
+else
+  CONV_CACHE_MIB="1024"
+fi
+
+if [ "$CONV_CACHE_MIB" -gt 0 ]; then
+  ARGS+=("--conversation-cache-mib" "$CONV_CACHE_MIB")
+fi
+
 if [ -n "$SHARED_PREFIX_MIB_OVERRIDE" ]; then
   SHARED_PREFIX_MIB="$SHARED_PREFIX_MIB_OVERRIDE"
 elif [ "$RAM_GB" -ge 48 ] && { [ "$MODE" = "linger" ] || [ "$MODE" = "linger-batch2" ]; }; then
@@ -311,7 +328,35 @@ else
   SHARED_PREFIX_MIB="512"
 fi
 
-if [ "$EFFECTIVE_MODE" = "multi" ] || [ "$EFFECTIVE_MODE" = "linger-batch2" ]; then
+if [ "$EFFECTIVE_MODE" = "linger-compact-batch2" ]; then
+  CTX="${CTX_OVERRIDE:-24576}"
+  PARALLEL="${BATCH_OVERRIDE:-2}"
+  ARGS+=(
+    "--max-context" "$CTX"
+    "--basinkv"
+    "--basinkv-index" "sphere"
+    "--basinkv-kv-quant" "wht_int4"
+    "--basinkv-pool-mib" "256"
+    "--basinkv-hot-quant" "q8_0"
+  )
+  if [ "$USE_QSA" = "1" ]; then
+    ARGS+=("--basinkv-qsa")
+  fi
+  ARGS+=("--batch-mtp" "auto")
+  if [ "$USE_PARTIAL_OPT" = "1" ]; then
+    ARGS+=(
+      "--dense-requant" "q4_k"
+      "--skip-weight" "0.06"
+      "--tail-renorm"
+      "--cache-bias" "1.0"
+      "--cache-bias-from-rank" "2"
+      "--prefill-cache-bias" "1.0"
+      "--prefill-cache-bias-max" "$PREFILL_BIAS_MAX"
+      "--prefill-prefetch"
+      "--consensus-bias" "0.8"
+    )
+  fi
+elif [ "$EFFECTIVE_MODE" = "multi" ] || [ "$EFFECTIVE_MODE" = "linger-batch2" ]; then
   CTX="${CTX_OVERRIDE:-32768}"
   PARALLEL="${BATCH_OVERRIDE:-2}"
   ARGS+=("--max-context" "$CTX")
@@ -449,7 +494,7 @@ fi
 # and in multi or <48 GB linger-batch2 modes (>=48 GB lossless linger keeps FP32 snapshots; overridable via --snap-dtype)
 SNAP_DTYPE="$SNAP_DTYPE_OVERRIDE"
 if [ -z "$SNAP_DTYPE" ]; then
-  if [ "$EFFECTIVE_MODE" = "multi" ] || [ "$EFFECTIVE_MODE" = "linger-batch2" ]; then
+  if [ "$EFFECTIVE_MODE" = "multi" ] || [ "$EFFECTIVE_MODE" = "linger-batch2" ] || [ "$EFFECTIVE_MODE" = "linger-compact-batch2" ]; then
     SNAP_DTYPE="fp16"
   elif [ "$RAM_GB" -le 24 ] && { [ "$SHARED_PREFIX_MIB" -gt 0 ] || [ "$CONV_CACHE_MIB" -gt 0 ]; }; then
     SNAP_DTYPE="fp16"
@@ -457,6 +502,11 @@ if [ -z "$SNAP_DTYPE" ]; then
 fi
 if [ -n "$SNAP_DTYPE" ]; then
   ARGS+=("--snap-dtype" "$SNAP_DTYPE")
+fi
+
+# Enable --swap-adaptive for <=24 GB Macs in linger / linger-batch2 modes (engine CLI stays opt-in by default)
+if [ "$USE_SWAP_ADAPTIVE" = "1" ] && [ "$RAM_GB" -le 24 ] && { [ "$MODE" = "linger" ] || [ "$MODE" = "linger-batch2" ]; }; then
+  ARGS+=("--swap-adaptive")
 fi
 
 # Enable shared-prefix persistence across ALL modes (multi, linger, linger-batch2, single, single-lossless)

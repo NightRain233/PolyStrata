@@ -82,6 +82,9 @@ class MockOpenAIState:
         self.reject_reasoning_effort = reject_reasoning_effort
         self.lock = threading.Lock()
         self.requests: list[dict] = []
+        self.trace_events: list[dict] = []
+        self.trace_enabled: bool = False
+        self.trace_get_count: int = 0
         self.in_flight = 0
         self.max_in_flight = 0
 
@@ -124,6 +127,27 @@ def _make_handler(state: MockOpenAIState):
                 self.end_headers()
                 self.wfile.write(body)
                 return
+            if self.path.startswith("/v1/trace") and state.trace_enabled:
+                with state.lock:
+                    state.trace_get_count += 1
+                    events = list(state.trace_events)
+                body = json.dumps({
+                    "schema": "polystrata.trace/v1",
+                    "server_time_ms": int(time.time() * 1000),
+                    "engine": {
+                        "model": state.model_id,
+                        "backend": "metal",
+                        "binary_trace": True,
+                        "max_context": 32768,
+                    },
+                    "events": events,
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             self.send_response(404)
             self.send_header("Content-Length", "0")
             self.end_headers()
@@ -152,6 +176,25 @@ def _make_handler(state: MockOpenAIState):
                 state.requests.append(payload)
                 state.in_flight += 1
                 state.max_in_flight = max(state.max_in_flight, state.in_flight)
+                if state.trace_enabled:
+                    now_ms = int(time.time() * 1000)
+                    state.trace_events.append({
+                        "kind": "decode_window",
+                        "ts_ms": now_ms,
+                        "dur_ms": 250.0,
+                        "tokens": 8,
+                        "total_generated": len(state.requests) * 8,
+                        "gpu_experts": 160,
+                        "cpu_experts": 40,
+                        "tmac_cpu_experts": 10,
+                        "batch_cached": 0,
+                        "batch_staged": 0,
+                        "swapped_experts": 1,
+                        "htod_bytes": 0,
+                        "cpu_ms": 40.0,
+                        "route_wait_ms": 15.0,
+                        "stage_wait_ms": 0.0,
+                    })
 
             try:
                 content, reasoning, tool_calls, delay, prefill_delay = self._synthesize(payload)
@@ -500,7 +543,7 @@ class TestSafetyGuardsAndManagedConfig(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             src_prof = Path(td) / "orig-profile.txt"
             src_prof.write_text("0 0 100\n", encoding="utf-8")
-            for preset in ("m4-16gb-p3", "m4-16gb-lossless", "m4-16gb-single16k"):
+            for preset in ("m4-16gb-p3", "m4-16gb-v6", "m4-16gb-lossless", "m4-16gb-single16k"):
                 srv = bench.ManagedServer(
                     exe=str(Path(td) / "strata-poly"),
                     model_path=str(Path(td) / "model.gguf"),
@@ -522,6 +565,139 @@ class TestSafetyGuardsAndManagedConfig(unittest.TestCase):
                 # Profile must be copied to temp dir, not pointing at original
                 idx = cfg["args"].index("--expert-profile")
                 self.assertNotEqual(Path(cfg["args"][idx + 1]).resolve(), src_prof.resolve())
+
+    def test_m4_16gb_p3_aligned_and_v6_draft_vocab_resolution(self):
+        p3 = bench.PRESETS["m4-16gb-p3"]
+        v6 = bench.PRESETS["m4-16gb-v6"]
+
+        # m4-16gb-p3 carries the live-48496d4 prefill/consensus flags and stays default-off for --swap-adaptive.
+        def _flag_pair(args: list[str], flag: str) -> str:
+            idx = args.index(flag)
+            return args[idx + 1]
+
+        self.assertEqual(_flag_pair(p3["args"], "--prefill-cache-bias"), "1.0")
+        self.assertEqual(_flag_pair(p3["args"], "--prefill-cache-bias-max"), "2048")
+        self.assertIn("--prefill-prefetch", p3["args"])
+        self.assertEqual(_flag_pair(p3["args"], "--consensus-bias"), "0.8")
+        self.assertNotIn("--swap-adaptive", p3["args"])
+
+        # m4-16gb-v6 mirrors m4-16gb-p3 + --swap-adaptive + optional draft_vocab.
+        self.assertEqual(v6["args"], p3["args"] + ["--swap-adaptive"])
+        self.assertEqual(v6["parallel"], p3["parallel"])
+        self.assertEqual(v6["server_config"], p3["server_config"])
+        self.assertEqual(v6["env"], p3["env"])
+        self.assertEqual(v6.get("draft_vocab"), "data/draft_vocab.bin")
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            clean_env = {
+                k: v for k, v in os.environ.items()
+                if k not in ("STRATA_POLY_DF2_VOCAB", "STRATA_QWEN4_DRAFT_VOCAB_FILE")
+            }
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                # Case 1: draft_vocab file present under terminal_dir -> resolved and appended.
+                term_with = td_path / "term_with"
+                dv_file = term_with / "data" / "draft_vocab.bin"
+                dv_file.parent.mkdir(parents=True)
+                dv_file.write_bytes(b"\x00\x00\x00\x00")
+                run_with = td_path / "run_with"
+                run_with.mkdir()
+                srv_with = bench.ManagedServer(
+                    exe=str(td_path / "strata-poly"),
+                    model_path=str(td_path / "model.gguf"),
+                    preset="m4-16gb-v6",
+                    terminal_dir=str(term_with),
+                )
+                _, cfg_with, _ = srv_with.build_config(run_with)
+                self.assertIn("--swap-adaptive", cfg_with["args"])
+                self.assertEqual(_flag_pair(cfg_with["args"], "--draft-vocab-file"), str(dv_file.resolve()))
+
+                # Case 2: draft_vocab file missing -> cleanly omitted without crashing.
+                term_empty = td_path / "term_empty"
+                term_empty.mkdir()
+                run_empty = td_path / "run_empty"
+                run_empty.mkdir()
+                srv_empty = bench.ManagedServer(
+                    exe=str(td_path / "strata-poly"),
+                    model_path=str(td_path / "model.gguf"),
+                    preset="m4-16gb-v6",
+                    terminal_dir=str(term_empty),
+                )
+                _, cfg_empty, _ = srv_empty.build_config(run_empty)
+                self.assertIn("--swap-adaptive", cfg_empty["args"])
+                self.assertNotIn("--draft-vocab-file", cfg_empty["args"])
+
+                # Case 3: explicit --draft-vocab-file in extra_args -> preset does not duplicate it.
+                custom_dv = td_path / "custom_vocab.bin"
+                custom_dv.write_bytes(b"\x01\x00\x00\x00")
+                run_override = td_path / "run_override"
+                run_override.mkdir()
+                srv_override = bench.ManagedServer(
+                    exe=str(td_path / "strata-poly"),
+                    model_path=str(td_path / "model.gguf"),
+                    preset="m4-16gb-v6",
+                    terminal_dir=str(term_with),
+                    extra_args=["--draft-vocab-file", str(custom_dv)],
+                )
+                _, cfg_override, _ = srv_override.build_config(run_override)
+                self.assertEqual(cfg_override["args"].count("--draft-vocab-file"), 1)
+                self.assertEqual(_flag_pair(cfg_override["args"], "--draft-vocab-file"), str(custom_dv))
+
+                # Case 4: conflicting --draft-vocab CLI flags (separate or =form) suppress auto --draft-vocab-file.
+                for idx, extra in enumerate((["--draft-vocab", "65536"], ["--draft-vocab=65536"])):
+                    run_dv = td_path / f"run_dv_{idx}"
+                    run_dv.mkdir()
+                    srv_dv = bench.ManagedServer(
+                        exe=str(td_path / "strata-poly"),
+                        model_path=str(td_path / "model.gguf"),
+                        preset="m4-16gb-v6",
+                        terminal_dir=str(term_with),
+                        extra_args=extra,
+                    )
+                    _, cfg_dv, _ = srv_dv.build_config(run_dv)
+                    self.assertNotIn("--draft-vocab-file", cfg_dv["args"])
+
+                # Case 5: conflicting env vars (extra_env or inherited os.environ) suppress auto --draft-vocab-file.
+                for idx, extra_env in enumerate((
+                    {"STRATA_POLY_DF2_VOCAB": "65536"},
+                    {"STRATA_QWEN4_DRAFT_VOCAB_FILE": str(custom_dv)},
+                )):
+                    run_env = td_path / f"run_env_{idx}"
+                    run_env.mkdir()
+                    srv_env = bench.ManagedServer(
+                        exe=str(td_path / "strata-poly"),
+                        model_path=str(td_path / "model.gguf"),
+                        preset="m4-16gb-v6",
+                        terminal_dir=str(term_with),
+                        extra_env=extra_env,
+                    )
+                    _, cfg_env, _ = srv_env.build_config(run_env)
+                    self.assertNotIn("--draft-vocab-file", cfg_env["args"])
+
+            # Inherited os.environ suppresses auto --draft-vocab-file unless explicitly cleared by extra_env.
+            with mock.patch.dict(os.environ, {**clean_env, "STRATA_POLY_DF2_VOCAB": "65536"}, clear=True):
+                run_inh = td_path / "run_inh"
+                run_inh.mkdir()
+                srv_inh = bench.ManagedServer(
+                    exe=str(td_path / "strata-poly"),
+                    model_path=str(td_path / "model.gguf"),
+                    preset="m4-16gb-v6",
+                    terminal_dir=str(term_with),
+                )
+                _, cfg_inh, _ = srv_inh.build_config(run_inh)
+                self.assertNotIn("--draft-vocab-file", cfg_inh["args"])
+
+                run_clr = td_path / "run_clr"
+                run_clr.mkdir()
+                srv_clr = bench.ManagedServer(
+                    exe=str(td_path / "strata-poly"),
+                    model_path=str(td_path / "model.gguf"),
+                    preset="m4-16gb-v6",
+                    terminal_dir=str(term_with),
+                    extra_env={"STRATA_POLY_DF2_VOCAB": ""},
+                )
+                _, cfg_clr, _ = srv_clr.build_config(run_clr)
+                self.assertEqual(_flag_pair(cfg_clr["args"], "--draft-vocab-file"), str(dv_file.resolve()))
 
     def test_parse_suites_and_env(self):
         self.assertEqual(bench.parse_suites_arg("all"), list(bench.ALL_SUITES))
@@ -959,6 +1135,516 @@ class TestCompareAndRegressionGate(unittest.TestCase):
                     rc = bench.main(["--diff-only", str(bp), str(cp), "--regression-pct", "5.0", "--fail-on-regression"])
                 self.assertEqual(rc, 2, f"{name} must trigger exit code 2:\n{buf.getvalue()}")
                 self.assertIn("REGRESSED", buf.getvalue())
+
+
+class TestTraceTelemetryAndIntegration(unittest.TestCase):
+    def test_summarize_trace_events_mixed_live_and_stalls(self):
+        events = [
+            {"kind": "pin_restore", "ts_ms": 1000, "dur_ms": 28.5, "reused": 4096, "prompt_tokens": 4200},
+            {
+                "kind": "prefill_chunk",
+                "ts_ms": 1500,
+                "dur_ms": 400.0,
+                "gpu_experts": 100,
+                "cpu_experts": 50,
+                "tmac_cpu_experts": 20,
+                "batch_cached": 120,
+                "batch_staged": 40,
+                "swapped_experts": 5,
+                "htod_bytes": 1024,
+                "cpu_ms": 100.0,
+                "route_wait_ms": 20.0,
+                "stage_wait_ms": 15.0,
+            },
+            {
+                "kind": "prefill_chunk",
+                "ts_ms": 2100,
+                "dur_ms": 600.0,
+                "gpu_experts": 200,
+                "cpu_experts": 50,
+                "tmac_cpu_experts": 30,
+                "batch_cached": 180,
+                "batch_staged": 60,
+                "swapped_experts": 10,
+                "htod_bytes": 2048,
+                "cpu_ms": 150.0,
+                "route_wait_ms": 30.0,
+                "stage_wait_ms": 25.0,
+            },
+            # Solo decode windows: 10/0.25=40 tok/s, 15/0.5=30 tok/s
+            {
+                "kind": "decode_window",
+                "ts_ms": 2400,
+                "dur_ms": 250.0,
+                "tokens": 10,
+                "total_generated": 10,
+                "gpu_experts": 300,
+                "cpu_experts": 100,
+                "tmac_cpu_experts": 40,
+                "swapped_experts": 2,
+                "htod_bytes": 512,
+                "cpu_ms": 50.0,
+                "route_wait_ms": 10.0,
+                "stage_wait_ms": 0.0,
+            },
+            {
+                "kind": "decode_window",
+                "ts_ms": 2900,
+                "dur_ms": 500.0,
+                "tokens": 15,
+                "total_generated": 25,
+                "gpu_experts": 150,
+                "cpu_experts": 50,
+                "tmac_cpu_experts": 10,
+                "swapped_experts": 3,
+                "htod_bytes": 512,
+                "cpu_ms": 100.0,
+                "route_wait_ms": 20.0,
+                "stage_wait_ms": 0.0,
+            },
+            # Batch decode windows: 12/0.25=48 tok/s, plus Swap/OS stall outlier 4/2.0=2 tok/s
+            {
+                "kind": "decode_window",
+                "ts_ms": 3200,
+                "dur_ms": 250.0,
+                "tokens": 12,
+                "batch": True,
+                "active_slots": 2,
+                "steps": 4,
+                "drafts_offered": 8,
+                "drafts_accepted": 6,
+                "gpu_experts": 200,
+                "cpu_experts": 25,
+                "cpu_ms": 40.0,
+                "route_wait_ms": 10.0,
+                "stage_wait_ms": 5.0,
+            },
+            {
+                "kind": "decode_window",
+                "ts_ms": 5200,
+                "dur_ms": 2000.0,
+                "tokens": 4,
+                "batch": True,
+                "active_slots": 3,
+                "steps": 2,
+                "drafts_offered": 4,
+                "drafts_accepted": 2,
+                "gpu_experts": 50,
+                "cpu_experts": 25,
+                "cpu_ms": 60.0,
+                "route_wait_ms": 10.0,
+                "stage_wait_ms": 5.0,
+            },
+            # request_done must NOT be double-counted into expert/timing totals
+            {
+                "kind": "request_done",
+                "ts_ms": 5300,
+                "dur_ms": 4300.0,
+                "gpu_experts": 99999,
+                "cpu_experts": 99999,
+                "cpu_ms": 9999.0,
+            },
+        ]
+        s = bench.summarize_trace_events(events, binary_trace=True)
+        self.assertTrue(s["binary_trace"])
+        self.assertFalse(s["fallback_only"])
+        self.assertEqual(s["event_count"], 8)
+        self.assertEqual(s["pin_restore_count"], 1)
+        self.assertEqual(s["prefill_chunk_count"], 2)
+        self.assertEqual(s["decode_window_count"], 4)
+        self.assertEqual(s["batch_decode_window_count"], 2)
+        self.assertEqual(s["max_active_slots"], 3)
+        self.assertAlmostEqual(s["pin_restore_ms"], 28.5)
+        self.assertAlmostEqual(s["prefill_ms"], 1000.0)
+        self.assertAlmostEqual(s["decode_ms"], 3000.0)
+        self.assertEqual(s["gpu_experts"], 1000)
+        self.assertEqual(s["cpu_experts"], 300)
+        self.assertEqual(s["tmac_cpu_experts"], 100)
+        self.assertEqual(s["batch_cached"], 300)
+        self.assertEqual(s["batch_staged"], 100)
+        self.assertEqual(s["swapped_experts"], 20)
+        self.assertEqual(s["htod_bytes"], 4096)
+        self.assertAlmostEqual(s["gpu_hit_pct"], round(100.0 * 1000 / 1300, 2))
+        self.assertAlmostEqual(s["cpu_ms"], 500.0)
+        self.assertAlmostEqual(s["route_wait_ms"], 100.0)
+        self.assertAlmostEqual(s["stage_wait_ms"], 50.0)
+        # total_phase_ms = 1000 + 3000 = 4000 -> cpu 12.5%, route_wait 2.5%
+        self.assertAlmostEqual(s["cpu_share_pct"], 12.5)
+        self.assertAlmostEqual(s["route_wait_share_pct"], 2.5)
+        # sorted window_tps = [2.0, 30.0, 40.0, 48.0]
+        self.assertAlmostEqual(s["window_tps_min"], 2.0)
+        self.assertAlmostEqual(s["window_tps_max"], 48.0)
+        self.assertAlmostEqual(s["window_tps_p50"], 35.0)
+        self.assertAlmostEqual(s["window_tps_p10"], 10.4)
+        self.assertAlmostEqual(s["max_window_dur_ms"], 2000.0)
+        self.assertEqual(s["stall_window_count"], 1)
+        self.assertAlmostEqual(s["stall_ms_total"], 2000.0)
+        self.assertEqual(s["batch_drafts_offered"], 12)
+        self.assertEqual(s["batch_drafts_accepted"], 8)
+        self.assertAlmostEqual(s["batch_draft_accept_pct"], 66.7)
+
+    def test_summarize_trace_events_empty_fallback_and_corrupted(self):
+        empty = bench.summarize_trace_events([], binary_trace=False)
+        self.assertFalse(empty["binary_trace"])
+        self.assertFalse(empty["fallback_only"])
+        self.assertEqual(empty["event_count"], 0)
+        self.assertEqual(empty["max_active_slots"], 0)
+        self.assertIsNone(empty["gpu_hit_pct"])
+        self.assertIsNone(empty["cpu_share_pct"])
+        self.assertIsNone(empty["route_wait_share_pct"])
+        self.assertIsNone(empty["window_tps_p50"])
+        self.assertIsNone(empty["window_tps_p10"])
+        self.assertIsNone(empty["max_window_dur_ms"])
+        self.assertEqual(empty["stall_window_count"], 0)
+        self.assertEqual(empty["stall_ms_total"], 0.0)
+        self.assertIsNone(empty["batch_draft_accept_pct"])
+
+        fallback = bench.summarize_trace_events(
+            [
+                {"kind": "request_done", "source": "history_fallback", "ts_ms": 1000, "dur_ms": 500.0},
+                {"kind": "request_done", "source": "history_fallback", "ts_ms": 2000, "dur_ms": 600.0},
+            ],
+            binary_trace=False,
+        )
+        self.assertTrue(fallback["fallback_only"])
+        self.assertEqual(fallback["event_count"], 2)
+        self.assertEqual(fallback["decode_window_count"], 0)
+        self.assertIsNone(fallback["gpu_hit_pct"])
+
+        corrupted = bench.summarize_trace_events(
+            [
+                None,  # type: ignore[list-item]
+                "not-a-dict",  # type: ignore[list-item]
+                {"kind": "unknown_kind", "dur_ms": "bad"},
+                {
+                    "kind": "decode_window",
+                    "dur_ms": 0.0,
+                    "tokens": 10,
+                    "gpu_experts": -5,
+                    "cpu_experts": None,
+                    "cpu_ms": float("nan"),
+                    "route_wait_ms": float("inf"),
+                    "stage_wait_ms": "oops",
+                    "active_slots": True,
+                    "drafts_offered": -1,
+                },
+                {
+                    "kind": "decode_window",
+                    "dur_ms": 300.0,
+                    "tokens": 0,
+                    "batch": True,
+                    "active_slots": "bad",
+                },
+            ],
+            binary_trace=True,
+        )
+        self.assertEqual(corrupted["event_count"], 3)
+        self.assertEqual(corrupted["decode_window_count"], 2)
+        self.assertEqual(corrupted["batch_decode_window_count"], 1)
+        self.assertEqual(corrupted["gpu_experts"], 0)
+        self.assertEqual(corrupted["cpu_experts"], 0)
+        self.assertIsNone(corrupted["gpu_hit_pct"])
+        self.assertIsNone(corrupted["window_tps_p50"])
+        self.assertAlmostEqual(corrupted["max_window_dur_ms"], 300.0)
+        self.assertEqual(corrupted["cpu_ms"], 0.0)
+        self.assertEqual(corrupted["route_wait_ms"], 0.0)
+        self.assertEqual(corrupted["stage_wait_ms"], 0.0)
+
+    def test_fetch_trace_window_valid_errors_and_schema_validation(self):
+        response_cfg: dict[str, object] = {
+            "status": 200,
+            "body": "",
+            "last_path": None,
+            "last_auth": None,
+        }
+
+        class TraceHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                response_cfg["last_path"] = self.path
+                response_cfg["last_auth"] = self.headers.get("Authorization")
+                status = int(response_cfg["status"])
+                body = str(response_cfg["body"]).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), TraceHandler)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            host, port = srv.server_address
+            base_url = f"http://{host}:{port}"
+
+            valid_payload = {
+                "schema": "polystrata.trace/v1",
+                "server_time_ms": 5000,
+                "engine": {"model": "m", "backend": "metal", "binary_trace": True},
+                "events": [{"kind": "decode_window", "ts_ms": 4000, "dur_ms": 250.0, "tokens": 8}],
+            }
+            response_cfg["status"] = 200
+            response_cfg["body"] = json.dumps(valid_payload)
+            got = bench.fetch_trace_window(base_url, api_key="tok-xyz", since_ms=1000, until_ms=5000)
+            self.assertEqual(got, valid_payload)
+            self.assertEqual(response_cfg["last_auth"], "Bearer tok-xyz")
+            self.assertIn("since_ms=1000", str(response_cfg["last_path"]))
+            self.assertIn("until_ms=5000", str(response_cfg["last_path"]))
+
+            for code, body in [
+                (404, "{}"),
+                (401, '{"error":"unauthorized"}'),
+                (500, '{"error":"boom"}'),
+                (200, "not valid json"),
+                (200, json.dumps({"schema": "foreign.trace/v0", "events": []})),
+                (200, json.dumps({"schema": "polystrata.trace/v1", "events": "not-a-list"})),
+            ]:
+                response_cfg["status"] = code
+                response_cfg["body"] = body
+                self.assertIsNone(bench.fetch_trace_window(base_url, since_ms=1, until_ms=2))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=5)
+
+    def test_managed_server_build_config_trace_events_opt_in(self):
+        with tempfile.TemporaryDirectory() as td:
+            clean_env = {k: v for k, v in os.environ.items() if k != "STRATA_TRACE_EVENTS"}
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                srv_off = bench.ManagedServer(
+                    exe=str(Path(td) / "strata-poly"),
+                    model_path=str(Path(td) / "model.gguf"),
+                    preset="m4-16gb-p3",
+                )
+                d_off = Path(td) / "off"
+                d_off.mkdir()
+                _, cfg_off, env_off = srv_off.build_config(d_off)
+                self.assertNotIn("STRATA_TRACE_EVENTS", env_off)
+                self.assertNotIn("--trace-events", cfg_off["args"])
+
+                srv_on = bench.ManagedServer(
+                    exe=str(Path(td) / "strata-poly"),
+                    model_path=str(Path(td) / "model.gguf"),
+                    preset="m4-16gb-p3",
+                    trace_events=True,
+                )
+                d_on = Path(td) / "on"
+                d_on.mkdir()
+                _, _, env_on = srv_on.build_config(d_on)
+                self.assertEqual(env_on["STRATA_TRACE_EVENTS"], "1")
+
+    def test_format_report_summary_and_compare_backward_compat(self):
+        base_report = {
+            "schema_version": 1,
+            "git_sha": "abc1234",
+            "mode": "attach",
+            "url": "http://127.0.0.1:8080",
+            "model": "qwen4",
+            "system": {"swap_before_mib": 100.0, "swap_after_mib": 100.0, "swap_delta_mib": 0.0, "total_wall_s": 12.0},
+            "engine": {},
+            "suites": {
+                "single": {"avg_decode_tps": 30.0, "avg_ttft_ms": 200.0, "swap_delta_mib": 0.0},
+            },
+            "headline": {"single_avg_decode_tps": 30.0, "single_avg_ttft_ms": 200.0, "swap_delta_mib": 0.0},
+        }
+        # Old report without "trace" renders cleanly without [trace]
+        txt_old = bench.format_report_summary(base_report)
+        self.assertNotIn("[trace]", txt_old)
+
+        # Fallback-only trace must also omit [trace] block
+        fb_report = {
+            **base_report,
+            "trace": bench.summarize_trace_events(
+                [{"kind": "request_done", "source": "history_fallback", "ts_ms": 1000, "dur_ms": 500.0}],
+                binary_trace=False,
+            ),
+        }
+        self.assertNotIn("[trace]", bench.format_report_summary(fb_report))
+
+        # Live trace renders concise [trace] summary and per-suite one-liner
+        live_events = [
+            {
+                "kind": "decode_window",
+                "ts_ms": 2000,
+                "dur_ms": 250.0,
+                "tokens": 10,
+                "gpu_experts": 180,
+                "cpu_experts": 20,
+                "cpu_ms": 40.0,
+                "route_wait_ms": 10.0,
+            },
+            {
+                "kind": "decode_window",
+                "ts_ms": 4000,
+                "dur_ms": 1800.0,
+                "tokens": 5,
+                "batch": True,
+                "active_slots": 2,
+                "drafts_offered": 4,
+                "drafts_accepted": 3,
+                "gpu_experts": 160,
+                "cpu_experts": 40,
+                "cpu_ms": 200.0,
+                "route_wait_ms": 50.0,
+            },
+        ]
+        tr_sum = bench.summarize_trace_events(live_events, binary_trace=True)
+        new_report = {
+            **base_report,
+            "suites": {
+                "single": {**base_report["suites"]["single"], "trace": tr_sum},
+            },
+            "trace": tr_sum,
+        }
+        txt_live = bench.format_report_summary(new_report)
+        self.assertIn("[trace]", txt_live)
+        self.assertIn("gpu_hit=85.00%", txt_live)
+        self.assertIn("stalls>=1.5s=1 (1800ms)", txt_live)
+        self.assertIn("single: gpu_hit=85.0%", txt_live)
+        self.assertIn("bmtp=75.0%", txt_live)
+
+        # compare_reports between old baseline (no trace) and new report (with trace) stays compatible
+        diff = bench.compare_reports(base_report, new_report, regression_pct=5.0)
+        self.assertFalse(diff["has_regression"])
+        self.assertEqual(diff["rows"][0]["status"], "SAME")
+
+    def test_e2e_trace_capture_dedup_save_trace_and_no_trace(self):
+        with tempfile.TemporaryDirectory() as td:
+            save_path = Path(td) / "report.json"
+            trace_path = Path(td) / "trace.json"
+            state = MockOpenAIState(api_key="k123")
+            state.trace_enabled = True
+
+            with MockServerFixture(state) as mock_srv:
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = bench.main([
+                        "--url", mock_srv.url,
+                        "--api-key", "k123",
+                        "--suites", "single,longctx",
+                        "--longctx-tokens", "400",
+                        "--save", str(save_path),
+                        "--save-trace", str(trace_path),
+                    ])
+                self.assertEqual(rc, 0, buf.getvalue())
+                summary_txt = buf.getvalue()
+
+                report = json.loads(save_path.read_text(encoding="utf-8"))
+                saved_trace = json.loads(trace_path.read_text(encoding="utf-8"))
+                self.assertEqual(state.trace_get_count, 2)
+                self.assertIn("trace", report)
+                self.assertTrue(report["trace"]["binary_trace"])
+                self.assertEqual(report["suites"]["single"]["trace"]["decode_window_count"], 4)
+                self.assertEqual(report["suites"]["longctx"]["trace"]["decode_window_count"], 2)
+                # Verify zero double-counting across consecutive suites
+                self.assertEqual(report["trace"]["decode_window_count"], 6)
+                self.assertEqual(saved_trace["schema"], "polystrata.trace.capture/v1")
+                self.assertEqual(len(saved_trace["suites"]["single"]["events"]), 4)
+                self.assertEqual(len(saved_trace["suites"]["longctx"]["events"]), 2)
+                self.assertIn("[trace]", summary_txt)
+
+                # Now verify --no-trace skips /v1/trace completely
+                state.trace_get_count = 0
+                save_no_trace = Path(td) / "no_trace.json"
+                buf2 = io.StringIO()
+                with redirect_stdout(buf2):
+                    rc2 = bench.main([
+                        "--url", mock_srv.url,
+                        "--api-key", "k123",
+                        "--suites", "single",
+                        "--no-trace",
+                        "--save", str(save_no_trace),
+                    ])
+                self.assertEqual(rc2, 0, buf2.getvalue())
+                self.assertEqual(state.trace_get_count, 0)
+                rep2 = json.loads(save_no_trace.read_text(encoding="utf-8"))
+                self.assertNotIn("trace", rep2)
+                self.assertNotIn("trace", rep2["suites"]["single"])
+
+    def test_run_benchmark_boundary_event_dedup_same_ms(self):
+        ev1 = {"kind": "decode_window", "ts_ms": 1000000, "dur_ms": 250.0, "tokens": 10, "total_generated": 10}
+        ev2 = {"kind": "decode_window", "ts_ms": 1000000, "dur_ms": 250.0, "tokens": 12, "total_generated": 12}
+        fake_single = {"avg_decode_tps": 30.0, "avg_ttft_ms": 100.0, "turns": {}, "engine": None}
+        fake_longctx = {
+            "needle_pass": True,
+            "turn1_cold": {"ttft_ms": 500.0},
+            "turn2_warm": {"ttft_ms": 100.0, "stream_decode_tps": 28.0},
+            "engine": None,
+        }
+        payloads = [
+            {"schema": "polystrata.trace/v1", "engine": {"binary_trace": True}, "events": [ev1]},
+            {"schema": "polystrata.trace/v1", "engine": {"binary_trace": True}, "events": [ev1, ev2]},
+        ]
+        with (
+            mock.patch.object(bench, "run_suite_single", return_value=dict(fake_single)),
+            mock.patch.object(bench, "run_suite_longctx", return_value=dict(fake_longctx)),
+            mock.patch.object(bench, "fetch_trace_window", side_effect=payloads),
+            mock.patch.object(bench.time, "time", return_value=1000.0),
+        ):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rep = bench.run_benchmark(
+                    base_url="http://127.0.0.1:18080",
+                    model="mock-m4",
+                    api_key=None,
+                    engine_log=None,
+                    suites=["single", "longctx"],
+                    mode="attach",
+                )
+        self.assertEqual(rep["suites"]["single"]["trace"]["decode_window_count"], 1)
+        self.assertEqual(rep["suites"]["single"]["trace"]["window_tps_max"], 40.0)
+        self.assertEqual(rep["suites"]["longctx"]["trace"]["decode_window_count"], 1)
+        self.assertEqual(rep["suites"]["longctx"]["trace"]["window_tps_max"], 48.0)
+        self.assertEqual(rep["trace"]["decode_window_count"], 2)
+
+    def test_summarize_trace_events_excludes_zero_forward_admission_spike(self):
+        events = [
+            # Simulated unpatched 0-decode-step admission window (1 token from prefill logits in 0.08 ms = 12,500 tok/s!)
+            {
+                "kind": "decode_window",
+                "ts_ms": 1000,
+                "dur_ms": 0.08,
+                "tokens": 1,
+                "total_generated": 1,
+                "gpu_experts": 0,
+                "cpu_experts": 0,
+                "batch_cached": 0,
+                "batch_staged": 0,
+            },
+            # Real solo decode windows: 8/0.25=32.0 tok/s, 10/0.25=40.0 tok/s
+            {
+                "kind": "decode_window",
+                "ts_ms": 1300,
+                "dur_ms": 250.0,
+                "tokens": 8,
+                "total_generated": 9,
+                "gpu_experts": 160,
+                "cpu_experts": 40,
+            },
+            {
+                "kind": "decode_window",
+                "ts_ms": 1550,
+                "dur_ms": 250.0,
+                "tokens": 10,
+                "total_generated": 19,
+                "gpu_experts": 180,
+                "cpu_experts": 20,
+            },
+        ]
+        s = bench.summarize_trace_events(events, binary_trace=True)
+        self.assertEqual(s["event_count"], 3)
+        self.assertAlmostEqual(s["window_tps_min"], 32.0)
+        self.assertAlmostEqual(s["window_tps_p50"], 36.0)
+        self.assertAlmostEqual(s["window_tps_max"], 40.0)
+
+        # Only zero-forward admission events -> window_tps stats stay None instead of spiking
+        only_adm = bench.summarize_trace_events([events[0]], binary_trace=True)
+        self.assertEqual(only_adm["event_count"], 1)
+        self.assertIsNone(only_adm["window_tps_max"])
+        self.assertIsNone(only_adm["window_tps_p50"])
 
 
 if __name__ == "__main__":
