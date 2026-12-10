@@ -14,6 +14,7 @@
 // memory, and the next one goes on from them.
 #pragma once
 
+#include "checkpoint_dtype.hpp"
 #include "cpu_experts.hpp"
 #if defined(STRATA_GPU_METAL) && defined(STRATA_HAS_METAL_SME)
 #include "cpu_experts_sme.hpp"
@@ -216,6 +217,7 @@ struct Options {
     int batch_mtp_max_seqs = 2;   ///< max active seqs speculating in partial-cache --batch-mtp auto
     float batch_mtp_min_hit = 0.60f;    ///< min decode VRAM expert hit EMA for partial-cache --batch-mtp auto
     SnapDtype snap_dtype = SnapDtype::kF32;   ///< rollback snapshot dtype (--snap-dtype f32|fp16|bf16)
+    CheckpointDtype checkpoint_dtype = CheckpointDtype::kF32;   ///< host checkpoint state dtype (--checkpoint-dtype f32|bf16; lossy 7-bit mantissa)
     float draft_cache_boost = 1.0f;     ///< VRAM cache priority multiplier for MTP draft layer (--draft-cache-boost)
     bool all_logits = false;      ///< size wlogits_ / Mmq::work for sliced eval_all_logits()
     int ple_direct = -1;          ///< Qwen4 PLE table I/O: -1 = auto (direct when host RAM < table + 8 GiB),
@@ -515,7 +517,12 @@ public:
     // A sequence's state, to leave the sequence and come back to it.  The recurrent layers have a state that
     // every token changes.  Each token also leaves a row in the attention caches, which stays as it was written.
     // On several cards: the first card's part, then the next one's.
+    CheckpointDtype checkpoint_dtype() const { return opt_.checkpoint_dtype; }
+    bool checkpoint_bf16() const { return opt_.checkpoint_dtype == CheckpointDtype::kBF16; }
     size_t state_bytes() const { return card_state_bytes() + (next_ ? next_->state_bytes() : 0); }
+    /// Raw GPU-staged checkpoint state size (FP32 recurrent state + verbatim extra_bytes()), summed across cards.
+    /// Equals state_bytes() under default kF32; read() / read_groups() always write raw_state_bytes() into marks.
+    size_t raw_state_bytes() const { return card_raw_state_bytes() + (next_ ? next_->raw_state_bytes() : 0); }
     size_t row_bytes() const { return card_row_bytes() + (next_ ? next_->row_bytes() : 0); }
     virtual std::string row_format_tag() const { return next_ ? next_->row_format_tag() : std::string{}; }
     /// Direct CoW shared-prefix snapshot hooks (BasinKV paged pool). Default no-op when paged BasinKV is off.
@@ -536,6 +543,12 @@ public:
     size_t covering(int pct) const;
     /// The recurrent state at pos(), state_bytes() long.
     void save_state(uint8_t* dst);
+    /// Compact raw_state_bytes() (written by read()/read_groups()) into each card's idle h_state_ scratch,
+    /// allowing Conversations::read() to release the raw blob before allocating the smaller state_bytes() blob.
+    /// Must only be called when no read() / behind_states copy is active (in_read_ == false, Settle completed).
+    void pack_state_stage(const uint8_t* raw);
+    /// Copy the compacted state_bytes() staged by pack_state_stage() into dst.
+    void pack_state_take(uint8_t* dst) const;
     /// Back to position `pos` with the recurrent state it had there.  The rows before pos must be the sequence's.
     void load_state(const uint8_t* src, int64_t pos);
     /// The rows of positions [first, first + n), n * row_bytes() long: layer after layer, a layer's rows together.
@@ -927,7 +940,11 @@ protected:
     // ---- what it builds on ----
     /// Whether layer il is this engine's: one of [lo_, hi_), or the draft block on the card that ends the model.
     bool runs(int il) const { return il >= lo_ && (il < hi_ || hi_ == n_layer_); }
-    size_t card_state_bytes() const { return state_n_ * sizeof(float) + extra_bytes(); }
+    size_t card_raw_state_bytes() const { return state_n_ * sizeof(float) + extra_bytes(); }
+    size_t card_state_data_bytes() const {
+        return state_n_ * (checkpoint_bf16() ? sizeof(uint16_t) : sizeof(float));
+    }
+    size_t card_state_bytes() const { return card_state_data_bytes() + extra_bytes(); }
     /// Non-Metal host heap caches owned by this architecture (e.g. Qwen4 PleReader row cache) that count toward
     /// process physical footprint but are not tracked by MTLDevice::currentAllocatedSize().
     virtual size_t host_extra_bytes() const { return 0; }
@@ -1681,6 +1698,9 @@ protected:
         }
     }
     uint64_t host_min_free_bytes_ = uint64_t(2560) << 20;   ///< target free host RAM headroom for F2 shrink / mark_buffers
+    void copy_parallel(const uint8_t* from, uint8_t* to, size_t bytes) const;
+    void pack_card_state(const uint8_t* raw, uint8_t* dst) const;
+    void save_raw_state(uint8_t* dst);
     void state_out(const uint8_t* from, uint8_t* to);
     std::vector<uint8_t*> stage_marks(const Mark* marks, int n_marks);
     void mark_buffers();

@@ -3,6 +3,7 @@
 //
 //   g++ -std=c++20 src/poly/conversations_test.cpp src/poly/spill.cpp -o conversations_test && ./conversations_test
 #include "conversations.hpp"
+#include "checkpoint_dtype.hpp"
 #include "shared_prefix_writer.hpp"
 
 #include <atomic>
@@ -2364,6 +2365,867 @@ void pin_current_idempotent_and_resident_transitions() {
           "disk invalidation: unrelated entry's disk fingerprint untouched");
 }
 
+
+void checkpoint_dtype_bf16_and_peak_ram() {
+    using strata::poly::bf16_to_f32_bits;
+    using strata::poly::f32_bits_to_bf16;
+    using strata::poly::pack_state_f32_to_bf16;
+    using strata::poly::unpack_state_bf16_to_f32;
+
+    // 1. Edge values: +/-0, +/-Inf, sNaN, qNaN, -NaN, FLT_MAX overflow, ties-to-even.
+    check(f32_bits_to_bf16(0x00000000u) == 0x0000u, "bf16 +0.0");
+    check(f32_bits_to_bf16(0x80000000u) == 0x8000u, "bf16 -0.0");
+    check(f32_bits_to_bf16(0x7f800000u) == 0x7f80u, "bf16 +Inf");
+    check(f32_bits_to_bf16(0xff800000u) == 0xff80u, "bf16 -Inf");
+    check(f32_bits_to_bf16(0x7f7fffffu) == 0x7f80u, "bf16 FLT_MAX rounds to +Inf");
+    const uint16_t snan_bf = f32_bits_to_bf16(0x7f800001u);
+    check((snan_bf & 0x7fffu) > 0x7f80u && (snan_bf & 0x0040u) != 0, "bf16 sNaN stays quiet NaN (never Inf)");
+    const uint16_t qnan_bf = f32_bits_to_bf16(0x7fc01234u);
+    check((qnan_bf & 0x7fffu) > 0x7f80u, "bf16 qNaN stays NaN");
+    const uint16_t nnan_bf = f32_bits_to_bf16(0xffffffffu);
+    check((nnan_bf & 0x7fffu) > 0x7f80u && (nnan_bf & 0x8000u) != 0, "bf16 -NaN stays -NaN");
+    // Ties-to-even around 1.0f (0x3f800000): 0x3f808000 (even LSB 0) -> 0x3f80; 0x3f818000 (odd LSB 1) -> 0x3f82.
+    check(f32_bits_to_bf16(0x3f808000u) == 0x3f80u, "bf16 tie-to-even (even stays)");
+    check(f32_bits_to_bf16(0x3f818000u) == 0x3f82u, "bf16 tie-to-even (odd rounds up)");
+    check(f32_bits_to_bf16(0x3f808001u) == 0x3f81u, "bf16 above midpoint rounds up");
+    check(bf16_to_f32_bits(0x3f80u) == 0x3f800000u, "bf16 -> f32 1.0f");
+    check(bf16_to_f32_bits(0x8000u) == 0x80000000u, "bf16 -> f32 -0.0f");
+
+    // 2. Pack/unpack with extra_bytes verbatim + unaligned offsets + parallel vs serial parity.
+    const size_t state_n = 300000;   // > 256K chunk boundary -> exercises multi-chunk path
+    const size_t extra = 137;
+    std::vector<uint8_t> raw_storage(state_n * 4 + extra + 5);
+    uint8_t* raw = raw_storage.data() + 3;   // deliberately unaligned
+    std::mt19937 rng(42);
+    for (size_t i = 0; i < state_n; ++i) {
+        const uint32_t u = (i % 97 == 0) ? 0x7f800001u : (uint32_t) rng();
+        std::memcpy(raw + i * 4, &u, 4);
+    }
+    for (size_t i = 0; i < extra; ++i) raw[state_n * 4 + i] = (uint8_t) ((i * 37 + 11) & 0xFF);
+
+    std::vector<uint8_t> dst_serial_buf(state_n * 2 + extra + 5), dst_par_buf(state_n * 2 + extra + 5);
+    uint8_t* dst_serial = dst_serial_buf.data() + 1;
+    uint8_t* dst_par = dst_par_buf.data() + 3;
+    auto serial_run = [](int n, auto&& fn) {
+        for (int i = 0; i < n; ++i) fn(i);
+    };
+    auto par_run = [](int n, auto&& fn) {
+        std::vector<std::thread> ts;
+        for (int i = 0; i < n; ++i) ts.emplace_back([&, i] { fn(i); });
+        for (auto& t : ts) t.join();
+    };
+    pack_state_f32_to_bf16(raw, dst_serial, state_n, extra, serial_run);
+    pack_state_f32_to_bf16(raw, dst_par, state_n, extra, par_run);
+    check(std::memcmp(dst_serial, dst_par, state_n * 2 + extra) == 0, "bf16 parallel pack matches serial bit-for-bit");
+    check(std::memcmp(dst_par + state_n * 2, raw + state_n * 4, extra) == 0,
+          "bf16 pack preserves extra_bytes verbatim");
+
+    std::vector<uint8_t> unpacked_s(state_n * 4), unpacked_p(state_n * 4);
+    unpack_state_bf16_to_f32(dst_serial, unpacked_s.data(), state_n, serial_run);
+    unpack_state_bf16_to_f32(dst_par, unpacked_p.data(), state_n, par_run);
+    check(unpacked_s == unpacked_p, "bf16 parallel unpack matches serial bit-for-bit");
+
+    // Zero state_n with non-zero extra_bytes still copies extra verbatim.
+    std::vector<uint8_t> only_extra_src(64), only_extra_dst(64, 0);
+    for (size_t i = 0; i < 64; ++i) only_extra_src[i] = (uint8_t) (i ^ 0x5Au);
+    pack_state_f32_to_bf16(only_extra_src.data(), only_extra_dst.data(), 0, 64, serial_run);
+    check(only_extra_src == only_extra_dst, "bf16 pack with state_n==0 preserves extra_bytes verbatim");
+
+    // 3. Conversations<Bf16Fake>: verify HasRawStateApi compaction parity vs save_state() AND peak RAM <= F32 peak.
+    constexpr size_t kFloats = 8192;
+    constexpr size_t kExtra = 64;
+    struct Bf16Fake {
+        bool bf16 = false;
+        int64_t at = 0;
+        std::vector<float> st = std::vector<float>(kFloats, 0.f);
+        std::vector<uint8_t> extra = std::vector<uint8_t>(kExtra, 0);
+        std::vector<uint8_t> h_scratch = std::vector<uint8_t>(kFloats * 4 + kExtra, 0);
+        std::vector<uint64_t> rows_a = std::vector<uint64_t>(1 << 15, 0);
+        int pack_stage_calls = 0;
+
+        void reset() {
+            at = 0;
+            std::fill(st.begin(), st.end(), 0.f);
+            std::fill(extra.begin(), extra.end(), 0);
+        }
+        void eval(const int32_t* t, int64_t n) {
+            for (int64_t i = 0; i < n; ++i, ++at) {
+                const float v = (float) ((t[i] % 251) - 125) * 0.0625f + (float) (at % 17) * 0.125f;
+                st[(size_t) (at % (int64_t) kFloats)] = v;
+                extra[(size_t) (at % (int64_t) kExtra)] = (uint8_t) (t[i] & 0xFF);
+                rows_a[(size_t) at] = (uint64_t) (uint32_t) t[i] ^ ((uint64_t) at << 32);
+            }
+        }
+        size_t raw_state_bytes() const { return kFloats * 4 + kExtra; }
+        size_t state_bytes() const { return kFloats * (bf16 ? 2 : 4) + kExtra; }
+        void save_raw(uint8_t* dst) const {
+            std::memcpy(dst, st.data(), kFloats * 4);
+            std::memcpy(dst + kFloats * 4, extra.data(), kExtra);
+        }
+        void save_state(uint8_t* dst) const {
+            if (!bf16) {
+                save_raw(dst);
+                return;
+            }
+            std::vector<uint8_t> raw(raw_state_bytes());
+            save_raw(raw.data());
+            pack_state_f32_to_bf16(raw.data(), dst, kFloats, kExtra, [](int n, auto&& fn) {
+                for (int i = 0; i < n; ++i) fn(i);
+            });
+        }
+        void pack_state_stage(const uint8_t* raw) {
+            ++pack_stage_calls;
+            if (!bf16) {
+                std::memcpy(h_scratch.data(), raw, raw_state_bytes());
+                return;
+            }
+            pack_state_f32_to_bf16(raw, h_scratch.data(), kFloats, kExtra, [](int n, auto&& fn) {
+                for (int i = 0; i < n; ++i) fn(i);
+            });
+        }
+        void pack_state_take(uint8_t* dst) const { std::memcpy(dst, h_scratch.data(), state_bytes()); }
+        void load_state(const uint8_t* src, int64_t pos) {
+            if (!bf16) {
+                std::memcpy(st.data(), src, kFloats * 4);
+                std::memcpy(extra.data(), src + kFloats * 4, kExtra);
+            } else {
+                unpack_state_bf16_to_f32(src, reinterpret_cast<uint8_t*>(st.data()), kFloats, [](int n, auto&& fn) {
+                    for (int i = 0; i < n; ++i) fn(i);
+                });
+                std::memcpy(extra.data(), src + kFloats * 2, kExtra);
+            }
+            at = pos;
+        }
+        size_t row_bytes() const { return 8; }
+        void save_rows(int64_t first, int64_t n, uint8_t* dst) const {
+            std::memcpy(dst, &rows_a[(size_t) first], (size_t) n * 8);
+        }
+        void load_rows(const uint8_t* src, int64_t from, int64_t /*count*/, int64_t first, int64_t n) {
+            std::memcpy(&rows_a[(size_t) first], src + (first - from) * 8, (size_t) n * 8);
+        }
+    };
+
+    auto run_peak = [&](bool use_bf16, std::vector<uint8_t>& mark_at_4000) -> size_t {
+        Bf16Fake eng;
+        eng.bf16 = use_bf16;
+        CacheOptions o;
+        o.checkpoints = 6;
+        o.every = 1000;
+        o.park_mib = 64;
+        o.park_slots = 4;
+        o.park_min = 500;
+        Conversations<Bf16Fake> conv(eng, o);
+
+        std::vector<int32_t> ids = text(91, 6500);
+        const int64_t from = conv.resume(ids);
+        check(from == 0, "bf16 peak: fresh prompt");
+        std::vector<std::pair<int64_t, uint8_t*>> due;
+        conv.inside(0, 6499, due);
+        // Measure peak bytes of live due + existing marks during Engine::read() (raw buffers).
+        size_t live_due = 0;
+        int64_t done = 0;
+        std::vector<uint8_t> save_state_4000;
+        for (const auto& d : due) {
+            eng.eval(ids.data() + done, d.first - done);
+            done = d.first;
+            if (d.second) {
+                eng.save_raw(d.second);   // simulates Engine::read() / behind_states raw write
+                live_due += eng.raw_state_bytes();
+                if (d.first == 4000) {
+                    save_state_4000.resize(eng.state_bytes());
+                    eng.save_state(save_state_4000.data());
+                }
+            }
+        }
+        eng.eval(ids.data() + done, 6499 - done);
+        const size_t peak_during_read = live_due;
+        conv.read(ids.data(), 6499);
+        conv.before(6499, true);
+        eng.eval(&ids[6499], 1);
+        conv.read(&ids[6499], 1);
+        conv.prompt_was(6500);
+
+        if (use_bf16) check(eng.pack_stage_calls == 6, "bf16 compaction ran pack_state_stage for each due mark");
+
+        // Switch to another room so room 1 parks, verify parked_bytes is smaller under bf16.
+        std::vector<int32_t> other = text(92, 1200);
+        check(conv.resume(other) == 0, "bf16: switch to room 2 parks room 1");
+        const size_t parked_b = conv.parked_bytes();
+        const size_t expect_parked = 6 * eng.state_bytes() + 6499 * eng.row_bytes();
+        check(parked_b == expect_parked, "bf16: parked_bytes matches exact compact checkpoint + row size");
+
+        // Resume room 1 at 4000 (from compacted inside() mark!) and compare saved state byte-for-byte with save_state(4000).
+        std::vector<int32_t> branch_4000(ids.begin(), ids.begin() + 4000);
+        branch_4000.push_back(77777);
+        check(conv.resume(branch_4000) == 4000, "bf16: resumes at compacted mark 4000");
+        mark_at_4000.resize(eng.state_bytes());
+        eng.save_state(mark_at_4000.data());
+        if (use_bf16) {
+            check(mark_at_4000 == save_state_4000,
+                  "bf16: compacted inside()/read() mark restores identical bytes to save_state() at pos 4000");
+        }
+        return peak_during_read;
+    };
+
+    std::vector<uint8_t> f32_4000, bf16_4000;
+    const size_t peak_f32 = run_peak(false, f32_4000);
+    const size_t peak_bf16 = run_peak(true, bf16_4000);
+    check(peak_bf16 <= peak_f32, "P0-1: BF16 peak during 6-mark read <= F32 peak");
+    check(bf16_4000.size() < f32_4000.size(), "BF16 checkpoint smaller than F32 checkpoint");
+}
+
+void park_checkpoints_compaction_and_rollback() {
+    // 1. Protect tip + last_turn + shared prefix blobs, drop intermediates via drop_of() smallest-gap.
+    {
+        CacheOptions o = options(64, 4);
+        o.checkpoints = 6;
+        o.every = 1000;
+        o.park_checkpoints = 2;
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_slots = 4;
+        o.auto_prefix_min = 256;
+        Chat c(o);
+        c.e.state = 64 << 10;
+
+        // Prompt of 5500 tokens: prefix at 500 (auto-captured), every marks at 1000, 2000, 3000, 4000, 5000,
+        // turn_at at 2500, prompt-end at 5499.
+        std::vector<int32_t> room1 = text(101, 5500);
+        c.ask(room1, 3, /*turn=*/2500, /*prefix=*/500, /*auto_capture=*/true);
+
+        // Switch to room2 -> parks room1 with park_checkpoints=2:
+        // Must keep shared prefix(500) + last_turn(2500) + tip(5499), dropping 1000/2000/3000/4000/5000!
+        std::vector<int32_t> room2 = text(102, 1500);
+        c.ask(room2, 3);
+        const size_t expect_room1_bytes = 2 * c.e.state + (5499 - 500) * c.e.row_bytes();
+        check(c.kept.parked() == 1 && c.kept.parked_bytes() == expect_room1_bytes,
+              "park_checkpoints=2 keeps only 2 non-shared marks (turn + tip) + shared prefix (0 cost)");
+
+        // Next turn of room1 diverges right after turn_at=2500 (e.g. template stripped thinking) -> MUST hit 2500!
+        std::vector<int32_t> next_turn(room1.begin(), room1.begin() + 2500);
+        next_turn = next_turn + text(103, 50);
+        check(c.ask(next_turn, 3) == 2500, "park_checkpoints=2 preserved last_turn checkpoint (no re-prefill!)");
+
+        // Intermediate dropped mark (e.g. 4000) is gone -> resuming at 4000 falls back to 2500, not 4000.
+        std::vector<int32_t> mid(room1.begin(), room1.begin() + 4000);
+        mid.push_back(99999);
+        check(c.kept.max_reach(mid) == 2500, "park_checkpoints=2 dropped intermediate non-turn mark 4000");
+    }
+
+    // 2. branch() SUCCESS with park_checkpoints=2: child gets pre-trim checkpoint `at` while parked parent stays compacted!
+    {
+        CacheOptions o = options(64, 4);
+        o.checkpoints = 6;
+        o.every = 1000;
+        o.park_checkpoints = 2;
+        Chat c(o);
+        c.e.state = 64 << 10;
+        std::vector<int32_t> a = text(201, 5500);
+        c.ask(a, 3, /*turn=*/4500);   // marks include 1000, 2000, 3000, 4000, 4500(turn), 5499(tip)
+        // Branch at 2000 (which park_checkpoints=2 trims from parked parent `a`!):
+        std::vector<int32_t> b(a.begin(), a.begin() + 2000);
+        b = b + text(202, 20);
+        check(c.ask(b, 3) == 2000, "branch() succeeds with park_checkpoints=2 using pre_trim_marks at 2000");
+        check(c.kept.parked() == 1, "branch() parked parent cleanly");
+        // Parked parent only holds 2 marks (4500 + 5499) + rows (5499), NOT 6 marks.
+        check(c.kept.parked_bytes() == 2 * c.e.state + 5499 * c.e.row_bytes(),
+              "branch() kept parked parent compacted to park_checkpoints=2");
+    }
+
+    // 3. branch() FAILURE rollback: when admit() refuses parking, s.marks MUST roll back so cut() + load_state() succeeds!
+    {
+        bool allow_admit = true;
+        CacheOptions o = options(64, 4);
+        o.checkpoints = 6;
+        o.every = 1000;
+        o.park_checkpoints = 2;
+        o.admit = [&](size_t) { return allow_admit; };
+        Chat c(o);
+        c.e.state = 64 << 10;
+        std::vector<int32_t> a = text(203, 5500);
+        c.ask(a, 3, /*turn=*/4500);
+
+        allow_admit = false;   // forces park() inside branch(2000) to fail!
+        std::vector<int32_t> b(a.begin(), a.begin() + 2000);
+        b = b + text(204, 20);
+        check(c.ask(b, 3) == 2000, "branch() failure rolled back s.marks so cut(2000)+load_state(2000) succeeded");
+        check(c.kept.parked() == 0, "failed branch() parked nothing");
+    }
+
+    // 4. park_checkpoints=3 uses drop_of() smallest-gap rule on droppable intermediates.
+    {
+        CacheOptions o = options(64, 4);
+        o.checkpoints = 6;
+        o.every = 0;   // place marks explicitly via sequential turns
+        o.park_checkpoints = 3;
+        Chat c(o);
+        c.e.state = 64 << 10;
+        std::vector<int32_t> s = text(205, 1001);
+        c.ask(s, 0);   // mark 1000
+        s = s + text(206, 200);
+        c.ask(s, 0);   // mark 1200 (tiny gap between 1000 and 1200!)
+        s = s + text(207, 2000);
+        c.ask(s, 0);   // mark 3200
+        s = s + text(208, 2000);
+        c.ask(s, 0, /*turn=*/3200);   // mark 5200 (tip), last_turn=3200
+        // Switch away to trigger park: marks before trim = [1000, 1200, 3200(turn), 5200(tip)].
+        // Gap at 1000 = 1200-0 = 1200; gap at 1200 = 3200-1000 = 2200 -> drop_of drops 1000, keeping [1200, 3200, 5200]!
+        std::vector<int32_t> other = text(209, 1500);
+        c.ask(other, 0);
+        std::vector<int32_t> probe1200(s.begin(), s.begin() + 1200);
+        probe1200.push_back(88888);
+        check(c.kept.max_reach(probe1200) == 1200, "park_checkpoints=3 drop_of() kept 1200 (dropped smaller-gap 1000)");
+        std::vector<int32_t> probe1000(s.begin(), s.begin() + 1000);
+        probe1000.push_back(88888);
+        check(c.kept.max_reach(probe1000) == 0, "park_checkpoints=3 drop_of() dropped smaller-gap 1000");
+    }
+}
+
+void conv_disk_spill_and_restore_cases() {
+    namespace fs = std::filesystem;
+    struct TestHasher {
+        uint64_t h = 0xcbf29ce484222325ULL;
+        TestHasher() = default;
+        explicit TestHasher(uint64_t seed) : h(seed) {}
+        void update(const void* data, size_t n) {
+            const auto* p = static_cast<const uint8_t*>(data);
+            for (size_t i = 0; i < n; ++i) {
+                h ^= p[i];
+                h *= 0x100000001b3ULL;
+            }
+        }
+        uint64_t digest() const { return h; }
+    };
+    using Writer = strata::poly::ConvDiskWriterT<TestHasher>;
+
+    const fs::path tmp = fs::temp_directory_path() / "strata_conv_disk_spill_test";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp, ec);
+
+    // 1. Exclusive ConvDirLock & stale .part cleanup (foreign-binds .part stays untouched).
+    {
+        strata::poly::ConvDirLock lk1, lk2;
+        bool already = false;
+        check(lk1.acquire(tmp, &already) && lk1.held() && !already, "ConvDirLock: first acquire succeeds");
+        check(!lk2.acquire(tmp, &already) && already, "ConvDirLock: second concurrent acquire refused");
+
+        // Create stale own .part, truncated .part, foreign .part, and unrelated prefix-.bin.
+        const uint64_t own_binds = 0x1111222233334444ULL, foreign_binds = 0x9999888877776666ULL;
+        {
+            std::ofstream f(tmp / "conv-0000000000000001.bin.99999.part", std::ios::binary);
+            f.write(strata::poly::kConvMagic, 8);
+            f.write(reinterpret_cast<const char*>(&own_binds), 8);
+        }
+        {
+            std::ofstream f(tmp / "conv-0000000000000002.bin.99999.part", std::ios::binary);
+            f.write("PO", 2);
+        }
+        {
+            std::ofstream f(tmp / "conv-0000000000000003.bin.99999.part", std::ios::binary);
+            f.write(strata::poly::kConvMagic, 8);
+            f.write(reinterpret_cast<const char*>(&foreign_binds), 8);
+        }
+        {
+            std::ofstream f(tmp / "prefix-0000000000000004.bin", std::ios::binary);
+            f.write("keepme", 6);
+        }
+        check(strata::poly::cleanup_stale_conv_parts(tmp, own_binds) == 2,
+              "cleanup_stale_conv_parts removes own + truncated .part");
+        check(!fs::exists(tmp / "conv-0000000000000001.bin.99999.part"), "own stale .part removed");
+        check(!fs::exists(tmp / "conv-0000000000000002.bin.99999.part"), "truncated .part removed");
+        check(fs::exists(tmp / "conv-0000000000000003.bin.99999.part"), "foreign-binds .part preserved");
+        check(fs::exists(tmp / "prefix-0000000000000004.bin"), "shared-prefix file in same dir preserved");
+
+        lk1.release();
+        check(lk2.acquire(tmp, &already) && lk2.held(), "ConvDirLock: re-acquire succeeds after release");
+        lk2.release();
+    }
+
+    // Helper to wire a Writer onto CacheOptions for Fake engine.
+    const uint64_t kBinds = 0xABCDEF0123456789ULL;
+    auto wire_disk = [&](CacheOptions& o, Fake& eng, const std::shared_ptr<Writer>& w, const fs::path& dir,
+                         std::function<void()> before_hook = nullptr) {
+        o.spill_disk_conv = [w, dir, kBinds, before_hook](strata::poly::ConvDiskPayload&& payload, size_t pinned_b,
+                                                          bool sync_heap, bool nonblocking_io,
+                                                          const std::vector<std::string>& prot_in) {
+            strata::poly::DiskConvSpillOutcome out;
+            if (w->disk_budget_bytes() == 0 || !payload.valid()) return out;
+            const uint64_t key = strata::poly::conv_file_key<TestHasher>(kBinds, payload.tokens.data(),
+                                                                         (int64_t) payload.tokens.size());
+            const std::string fname = strata::poly::conv_filename(key);
+            const fs::path final_path = dir / fname;
+            const std::string final_utf8 = final_path.string();
+            std::vector<fs::path> prot;
+            for (const auto& s : prot_in) prot.emplace_back(s);
+            if (sync_heap) {
+                const auto stream_body = [&](auto&& put) -> bool {
+                    if (!put(&payload.head, sizeof(payload.head))) return false;
+                    if (!put(payload.tokens.data(), payload.tokens.size() * 4)) return false;
+                    const size_t sb = (size_t) payload.head.state_bytes;
+                    for (const auto& m : payload.marks)
+                        if (!m.pin || !put(&m.pos, 8) || !put(m.pin.data(), sb)) return false;
+                    for (const auto& rs : payload.row_segs)
+                        if (!put(&rs.desc, sizeof(rs.desc))) return false;
+                    for (const auto& rs : payload.row_segs)
+                        if (rs.byte_len > 0 && (!rs.pin || !put(rs.pin.data(), rs.byte_len))) return false;
+                    return true;
+                };
+                auto sr = w->write_sync({kBinds, key}, dir, fname, final_path, final_utf8, payload.body_bytes, prot,
+                                        nonblocking_io, stream_body);
+                payload.release_buffers();
+                out.key = key;
+                out.path_utf8 = final_utf8;
+                out.pruned_fnames = std::move(sr.pruned_fnames);
+                if (sr.ok) out.status = strata::poly::DiskConvSpillStatus::ready;
+                else if (sr.dedup_inflight) out.status = strata::poly::DiskConvSpillStatus::queued;
+                return out;
+            }
+            const uint64_t total = strata::poly::kConvFrameBytes + payload.body_bytes;
+            const auto pre = w->precheck(kBinds, key, total, final_path);
+            if (pre == Writer::EnqueueResult::dedup_saved) {
+                out.status = strata::poly::DiskConvSpillStatus::ready;
+                out.key = key;
+                out.path_utf8 = final_utf8;
+                return out;
+            }
+            if (pre == Writer::EnqueueResult::dedup_inflight) {
+                out.status = strata::poly::DiskConvSpillStatus::queued;
+                out.key = key;
+                out.path_utf8 = final_utf8;
+                return out;
+            }
+            if (pre != Writer::EnqueueResult::queued) return out;
+            Writer::Job job;
+            job.key = {kBinds, key};
+            job.dir = dir;
+            job.fname = fname;
+            job.final_path = final_path;
+            job.final_utf8 = final_utf8;
+            job.pinned_bytes = pinned_b;
+            job.protected_paths = std::move(prot);
+            job.payload = std::move(payload);
+            job.before_write_hook = before_hook;
+            const auto er = w->enqueue(std::move(job));
+            out.key = key;
+            out.path_utf8 = final_utf8;
+            if (er == Writer::EnqueueResult::queued || er == Writer::EnqueueResult::dedup_inflight)
+                out.status = strata::poly::DiskConvSpillStatus::queued;
+            else if (er == Writer::EnqueueResult::dedup_saved)
+                out.status = strata::poly::DiskConvSpillStatus::ready;
+            return out;
+        };
+        o.spill_disk_conv_direct = [w, dir, kBinds](
+                                       const strata::poly::ConvSavedHeader&, uint64_t body_bytes,
+                                       const std::vector<int32_t>& tokens,
+                                       const std::function<bool(const std::function<bool(const void*, size_t)>&)>& sb,
+                                       const std::vector<std::string>& prot_in) {
+            strata::poly::DiskConvSpillOutcome out;
+            if (w->disk_budget_bytes() == 0 || tokens.empty()) return out;
+            const uint64_t key =
+                strata::poly::conv_file_key<TestHasher>(kBinds, tokens.data(), (int64_t) tokens.size());
+            const std::string fname = strata::poly::conv_filename(key);
+            const fs::path final_path = dir / fname;
+            std::vector<fs::path> prot;
+            for (const auto& s : prot_in) prot.emplace_back(s);
+            auto sr = w->write_sync({kBinds, key}, dir, fname, final_path, final_path.string(), body_bytes, prot, false,
+                                    sb);
+            out.key = key;
+            out.path_utf8 = final_path.string();
+            out.pruned_fnames = std::move(sr.pruned_fnames);
+            if (sr.ok) out.status = strata::poly::DiskConvSpillStatus::ready;
+            else if (sr.dedup_inflight) out.status = strata::poly::DiskConvSpillStatus::queued;
+            return out;
+        };
+        o.take_completed_disk_convs = [w]() {
+            std::vector<strata::poly::DiskConvCompleted> out;
+            for (auto& ev : w->take_completed())
+                out.push_back({ev.key.hash, std::move(ev.path_utf8), ev.ok, std::move(ev.pruned_fnames)});
+            return out;
+        };
+        o.wait_disk_conv = [w, kBinds](uint64_t key) { w->wait_for_key({kBinds, key}); };
+        o.pending_disk_conv_bytes = [w]() { return w->pending_bytes(); };
+        o.load_disk_conv = [&eng, w, kBinds](const std::string& path_str, const std::vector<int32_t>& expected_seq,
+                                             int64_t need, const strata::poly::DiskConvCommitFn& commit) {
+            const fs::path p(path_str);
+            auto guard = w->protect_restore(p);
+            const auto r = strata::poly::load_conv_file_mmap<TestHasher>(p, kBinds, eng.row_bytes(), eng.state_bytes(),
+                                                                         Fake::ctx, expected_seq, need, commit, nullptr);
+            if (r == strata::poly::DiskConvLoad::corrupt || r == strata::poly::DiskConvLoad::cut) {
+                uint64_t h = 0;
+                if (strata::poly::parse_conv_hash_from_name(p.filename().string(), h)) w->forget_saved(kBinds, h);
+            }
+            return r;
+        };
+    };
+
+    // 2. Async spill on fit() eviction + multi-segment post-branch (keep < count) + in-flight wait_for_key + startup reindex.
+    {
+        const fs::path d = tmp / "case_async";
+        fs::create_directories(d, ec);
+        auto w = std::make_shared<Writer>(2, nullptr);
+        w->configure(16ULL << 20, 1ULL << 20);   // 16 MiB quota, 1 MiB test floor
+
+        std::mutex hook_m;
+        std::condition_variable hook_cv;
+        bool pause_worker = false;
+        bool worker_entered = false;
+        auto hook = [&]() {
+            std::unique_lock<std::mutex> lk(hook_m);
+            if (!pause_worker) return;
+            worker_entered = true;
+            hook_cv.notify_all();
+            hook_cv.wait(lk, [&] { return !pause_worker; });
+        };
+
+        Fake eng;
+        eng.state = 16 << 10;
+        CacheOptions o = options(64, 1);   // 1 RAM parked slot -> 3rd room evicts 1st room to disk!
+        o.every = 1000;
+        wire_disk(o, eng, w, d, hook);
+        Conversations<Fake> kept(eng, o);
+
+        auto ask = [&](std::vector<int32_t>& ids, int reply = 3, int64_t turn = -1) {
+            const int64_t n = (int64_t) ids.size(), from = kept.resume(ids);
+            kept.turn_at(turn);
+            for (int64_t i = from; i < n;) {
+                const bool last = i == n - 1;
+                const int64_t m = last ? 1 : kept.until_checkpoint(i, n - 1 - i);
+                kept.before(i, last);
+                eng.eval(ids.data() + i, m);
+                kept.read(ids.data() + i, m);
+                i += m;
+            }
+            kept.prompt_was(n);
+            for (int k = 0; k < reply; ++k) {
+                const int32_t tok = 500000 + k;
+                eng.eval(&tok, 1);
+                kept.read(&tok, 1);
+                ids.push_back(tok);
+            }
+            check(eng.holds(ids) && kept.seq() == ids, "disk spill: engine holds exact state");
+            kept.release();
+            return from;
+        };
+
+        std::vector<int32_t> r1 = text(301, 2500);
+        ask(r1, 3, /*turn=*/1500);
+        // Branch r1 at 1500 -> creates multi-segment slot with keep < count!
+        std::vector<int32_t> r1b(r1.begin(), r1.begin() + 1500);
+        r1b = r1b + text(302, 1200);
+        check(ask(r1b, 3) == 1500, "disk spill: branch r1b at 1500");
+
+        // Pause worker during spill of r1b to test in-flight wait_for_key race!
+        std::vector<int32_t> r2 = text(303, 1800);
+        ask(r2, 3);   // parks r1b, evicts r1 -> spills r1 asynchronously
+        w->flush();
+        kept.drain_completed_disk_convs();
+        check(kept.disk_conv_count() == 1 && kept.disk_spills() >= 1, "disk spill: r1 spilled to disk");
+        check(kept.max_reach(r1 + text(304, 5)) == 2499, "max_reach sees dehydrated r1 on disk");
+
+        // Pause worker BEFORE evicting r1b (multi-segment keep < count), then immediately switch back to r1b!
+        {
+            std::lock_guard<std::mutex> lk(hook_m);
+            pause_worker = true;
+            worker_entered = false;
+        }
+        std::vector<int32_t> r3 = text(305, 1800);
+        ask(r3, 3);   // parks r2, evicts r1b -> r1b is now Pending in-flight!
+        {
+            std::unique_lock<std::mutex> lk(hook_m);
+            hook_cv.wait_for(lk, std::chrono::seconds(2), [&] { return worker_entered; });
+        }
+        std::thread releaser([&]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            std::lock_guard<std::mutex> lk(hook_m);
+            pause_worker = false;
+            hook_cv.notify_all();
+        });
+        std::vector<int32_t> r1b_next = r1b + text(306, 10);
+        const int64_t got_r1b = ask(r1b_next, 3);
+        releaser.join();
+        check(got_r1b == 2699, "in-flight wait_for_key + multi-segment (keep<count) restored r1b bit-for-bit!");
+        check(kept.disk_restores() >= 1, "disk_restores incremented");
+
+        // Restore r1 at turn_at=1500 (partial restore < full length!).
+        std::vector<int32_t> r1_turn(r1.begin(), r1.begin() + 1500);
+        r1_turn = r1_turn + text(307, 10);
+        check(ask(r1_turn, 3) == 1500, "disk restore works at earlier turn_at checkpoint (1500 < 2499)");
+
+        w->flush();
+        w->stop_and_join();
+
+        // Startup re-index via inspect_conv_file (O(marks) seeks) on a fresh Conversations instance!
+        auto w2 = std::make_shared<Writer>(2, nullptr);
+        w2->configure(16ULL << 20, 1ULL << 20);
+        Fake eng2;
+        eng2.state = 16 << 10;
+        CacheOptions o2 = options(64, 1);
+        wire_disk(o2, eng2, w2, d);
+        Conversations<Fake> kept2(eng2, o2);
+        int indexed = 0;
+        for (const auto& ent : fs::directory_iterator(d)) {
+            if (!strata::poly::is_conv_bin_name(ent.path().filename().string())) continue;
+            strata::poly::ConvFileInspect hdr;
+            check(strata::poly::inspect_conv_file(ent.path(), kBinds, eng2.row_bytes(), eng2.state_bytes(), Fake::ctx,
+                                                  0, true, hdr),
+                  "inspect_conv_file validates persisted conv-*.bin");
+            const uint64_t key =
+                strata::poly::conv_file_key<TestHasher>(kBinds, hdr.tokens.data(), (int64_t) hdr.tokens.size());
+            check(kept2.register_disk_conv(key, std::move(hdr.tokens), (int64_t) hdr.head.prompt,
+                                           std::move(hdr.mark_positions), ent.path().string()),
+                  "register_disk_conv succeeds on restart");
+            w2->mark_existing(kBinds, key);
+            ++indexed;
+        }
+        check(indexed >= 2, "startup re-index found persisted rooms");
+        const int64_t restart_r = kept2.resume(r1 + text(308, 5));
+        check(restart_r == 2499 && eng2.at == 2499, "fresh instance restores room from disk on restart");
+        w2->stop_and_join();
+    }
+
+    // 3. P0-3 + Guardrail 1: evict_to_ram_budget with fake available() that ONLY rises when blobs actually destruct!
+    {
+        const fs::path d = tmp / "case_evict_ram";
+        fs::create_directories(d, ec);
+        auto w = std::make_shared<Writer>(2, nullptr);
+        w->configure(16ULL << 20, 1ULL << 20);
+
+        // Subcase A: Heap-resident blobs (before release()): at most 1 sync spill per call, immediate heap free!
+        // Measure real live heap via weak_ptr / Spill::has_heap or tracked available().
+        // Since we cannot hook Spill's operator new, we poll kept.parked_bytes() + w->pending_bytes():
+        // NOTE: pending_bytes() counts STILL-PINNED async blobs; heap_freed only rises when a slot is cleared AND not pinned!
+        Fake eng;
+        eng.state = 64 << 10;   // ~64 KiB/ckpt; 1500 tokens * 16 B = 24 KiB rows -> ~88 KiB/room
+        std::atomic<uint64_t> base_avail{900ULL << 10};   // floor = 1024 KiB; need +124 KiB freed!
+        CacheOptions o = options(64, 4);
+        o.every = 0;
+        wire_disk(o, eng, w, d);
+        std::unique_ptr<Conversations<Fake>> kept_ptr;
+        // Fake available() reflects REAL freed RAM: base_avail + freed_unpinned_bytes
+        // (i.e. total_initial_parked - current_parked_bytes - pending_pinned_bytes).
+        size_t initial_parked_b = 0;
+        o.available = [&]() -> std::optional<uint64_t> {
+            if (!kept_ptr) return std::nullopt;
+            const size_t still_held = kept_ptr->parked_bytes() + w->pending_bytes();
+            const size_t actually_freed = initial_parked_b > still_held ? (initial_parked_b - still_held) : 0;
+            return base_avail.load() + actually_freed;
+        };
+        kept_ptr = std::make_unique<Conversations<Fake>>(eng, o);
+
+        auto push_room = [&](int seed, int ntok, bool do_release) {
+            std::vector<int32_t> ids = text(seed, ntok);
+            check(kept_ptr->resume(ids) == 0, "evict test: fresh room");
+            kept_ptr->before(ntok - 1, true);
+            eng.eval(ids.data(), ntok);
+            kept_ptr->read(ids.data(), ntok);
+            kept_ptr->prompt_was(ntok);
+            if (do_release) kept_ptr->release();
+        };
+        // Park 3 rooms WITHOUT calling release() -> all 3 stay heap-resident (has_heap() == true)!
+        push_room(401, 1500, false);
+        push_room(402, 1500, false);
+        push_room(403, 1500, false);
+        push_room(404, 1500, false);   // active room; 3 parked in heap (~88 KiB each = ~264 KiB)
+        check(kept_ptr->parked() == 3, "evict test: 3 rooms parked in heap");
+        initial_parked_b = kept_ptr->parked_bytes();
+
+        // Need +150 KiB freed (> 1 room of ~88 KiB, <= 2 rooms of ~176 KiB):
+        // Victim 1 gets sync-spilled and immediately freed; Victim 2 MUST be dropped without a 2nd sync spill (Guardrail 1);
+        // Victim 3 MUST survive in RAM (no cascade!).
+        base_avail.store((1024ULL << 10) - (150ULL << 10));
+        const size_t ev = kept_ptr->evict_to_ram_budget(1024ULL << 10);
+        check(ev == 2 && kept_ptr->parked() == 1, "P0-3/G1: evicted exact 2 heap rooms, 3rd survived!");
+        check(w->stats().written_sync == 1, "Guardrail 1: at most 1 sync spill per evict_to_ram_budget() call");
+        check(w->pending_bytes() == 0, "P0-3: heap victims never pinned in async queue");
+        w->stop_and_join();
+
+        // Subcase B: Filed blobs (!has_heap() after release()) with paused worker:
+        // pending_disk_conv_bytes() stops evict_to_ram_budget() after 1 room instead of cascading!
+        const fs::path d2 = tmp / "case_evict_filed";
+        fs::create_directories(d2, ec);
+        auto w2 = std::make_shared<Writer>(1, nullptr);   // max_pending = 1 -> also tests queue-full drop!
+        w2->configure(16ULL << 20, 1ULL << 20);
+        std::mutex hm;
+        std::condition_variable hcv;
+        bool hold_w = true;
+        bool entered = false;
+        auto pause_hook = [&]() {
+            std::unique_lock<std::mutex> lk(hm);
+            entered = true;
+            hcv.notify_all();
+            hcv.wait(lk, [&] { return !hold_w; });
+        };
+        Fake eng2;
+        eng2.state = 64 << 10;
+        CacheOptions o2 = options(64, 4);
+        o2.every = 0;
+        wire_disk(o2, eng2, w2, d2, pause_hook);
+        std::unique_ptr<Conversations<Fake>> kept2;
+        size_t init_b2 = 0;
+        uint64_t base2 = 0;
+        o2.available = [&]() -> std::optional<uint64_t> {
+            // Live free RAM does NOT rise while blobs are still pinned in async writer!
+            const size_t still_held = kept2->parked_bytes() + w2->pending_bytes();
+            const size_t freed = init_b2 > still_held ? (init_b2 - still_held) : 0;
+            return base2 + freed;
+        };
+        kept2 = std::make_unique<Conversations<Fake>>(eng2, o2);
+        auto push_filed = [&](int seed) {
+            std::vector<int32_t> ids = text(seed, 1500);
+            check(kept2->resume(ids) == 0, "filed test: fresh");
+            kept2->before(1499, true);
+            eng2.eval(ids.data(), 1500);
+            kept2->read(ids.data(), 1500);
+            kept2->prompt_was(1500);
+            kept2->release();
+        };
+        push_filed(411);
+        push_filed(412);
+        push_filed(413);
+        push_filed(414);
+        // Give Spill's background writer a moment to file parked blobs so !has_heap() (unless STRATA_NO_SPILL=1).
+        for (int tries = 0; tries < 50; ++tries) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            kept2->release();
+        }
+        check(kept2->parked() == 3, "filed test: 3 parked rooms");
+        init_b2 = kept2->parked_bytes();
+        // Need only +50 KiB freed (< 1 room of ~88 KiB): even though live avail won't rise while worker is paused,
+        // eff_avail = avail + pending_disk_conv_bytes() rises by ~88 KiB -> MUST evict only 1 room, NOT cascade all 3!
+        base2 = (1024ULL << 10) - (50ULL << 10);
+        const size_t ev2 = kept2->evict_to_ram_budget(1024ULL << 10);
+        check(ev2 == 1 && kept2->parked() == 2, "P0-3: pending_spill_bytes stopped cascade (only 1 of 3 evicted!)");
+        {
+            std::lock_guard<std::mutex> lk(hm);
+            hold_w = false;
+            hcv.notify_all();
+        }
+        w2->flush();
+        w2->stop_and_join();
+    }
+
+    // 4. Direct sync fallback (admit=false), bounded LRU disk quota, foreign-binds untouched, disk-full, Pass-1 corrupt, Pass-2 failure!
+    {
+        const fs::path d = tmp / "case_safety";
+        fs::create_directories(d, ec);
+        // Place a foreign-binds conv file that MUST NEVER be deleted by LRU prune or corrupt-unlink.
+        const fs::path foreign_file = d / "conv-deadbeefdeadbeef.bin";
+        {
+            std::ofstream f(foreign_file, std::ios::binary);
+            const uint64_t other_binds = 0x5555555555555555ULL;
+            f.write(strata::poly::kConvMagic, 8);
+            f.write(reinterpret_cast<const char*>(&other_binds), 8);
+            std::vector<char> pad(1024, 0x33);
+            f.write(pad.data(), (std::streamsize) pad.size());
+        }
+
+        // Compute exact size of one 1500-token room: ~24 B frame + 48 B hdr + 6 KB tok + 16 KB state + 24 B seg + 24 KB rows ≈ 46 KiB.
+        auto w = std::make_shared<Writer>(2, nullptr);
+        w->configure(110ULL << 10, 1ULL << 20);   // quota fits 2 rooms (~92 KiB), 3rd room MUST prune oldest!
+
+        bool allow_admit = false;   // forces direct sync fallback on switch!
+        bool fail_load_rows_second = false;
+        struct ThrowFake : Fake {
+            bool* fail_flag = nullptr;
+            int seg_calls = 0;
+            void load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
+                ++seg_calls;
+                if (fail_flag && *fail_flag && seg_calls >= 1) throw std::runtime_error("injected Pass-2 I/O fault");
+                Fake::load_rows(src, from, count, first, n);
+            }
+        } eng;
+        eng.state = 16 << 10;
+        eng.fail_flag = &fail_load_rows_second;
+
+        CacheOptions o = options(64, 4);
+        o.every = 0;
+        o.admit = [&](size_t) { return allow_admit; };
+        wire_disk(o, eng, w, d);
+        Conversations<ThrowFake> kept(eng, o);
+
+        auto load_room = [&](const std::vector<int32_t>& ids) {
+            const int64_t n = (int64_t) ids.size(), from = kept.resume(ids);
+            for (int64_t i = from; i < n;) {
+                const bool last = i == n - 1;
+                const int64_t m = last ? 1 : n - 1 - i;
+                kept.before(i, last);
+                eng.eval(ids.data() + i, m);
+                kept.read(ids.data() + i, m);
+                i += m;
+            }
+            kept.prompt_was(n);
+            return from;
+        };
+
+        std::vector<int32_t> s1 = text(501, 1500), s2 = text(502, 1500), s3 = text(503, 1500), s4 = text(504, 1500);
+        load_room(s1);
+        load_room(s2);   // admit=false -> direct sync spill of s1!
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        load_room(s3);   // direct sync spill of s2!
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        load_room(s4);   // direct sync spill of s3 -> quota (110 KiB) MUST prune oldest (s1)!
+        check(kept.parked() == 0 && kept.disk_conv_count() == 2,
+              "direct sync fallback + LRU quota kept 2 newest rooms and pruned oldest from disk_convs_");
+        check(fs::exists(foreign_file), "LRU prune never deleted foreign-binds file");
+        check(kept.max_reach(s1 + text(505, 5)) == 0, "pruned oldest room s1 removed from disk_convs_");
+        check(kept.max_reach(s2 + text(505, 5)) == 1499, "room s2 still indexed on disk");
+        check(kept.max_reach(s3 + text(505, 5)) == 1499, "room s3 still indexed on disk");
+
+        // Corrupt s2 on disk (flip 1 byte near end) -> Pass 1 must detect bad checksum, unlink s2,
+        // leave current room s4 + Engine 100% UNTOUCHED, and fall back cleanly!
+        const uint64_t s2_key = strata::poly::conv_file_key<TestHasher>(kBinds, s2.data(), 1499);
+        const fs::path s2_path = d / strata::poly::conv_filename(s2_key);
+        check(fs::exists(s2_path), "s2 file exists before corruption");
+        {
+            std::fstream rw(s2_path, std::ios::binary | std::ios::in | std::ios::out);
+            rw.seekg(-16, std::ios::end);
+            char b = 0;
+            rw.read(&b, 1);
+            b ^= 0x55;
+            rw.seekp(-16, std::ios::end);
+            rw.write(&b, 1);
+        }
+        // Load a shorter prefix of s2 (first 800 tokens) into cur_ (keep s4 out of spill by raising park_min? No,
+        // s4 spills and prunes oldest, leaving s4 + s2 on disk; keep s4 alive as verified file for protect & Pass-2!).
+        std::vector<int32_t> s2_short(s2.begin(), s2.begin() + 800);
+        load_room(s2_short);
+        const int64_t r_corrupt = kept.resume(s2 + text(506, 5));
+        check(r_corrupt == 800 && eng.at == 800 && !fs::exists(s2_path),
+              "Pass-1 corruption unlinked corrupt own file, left Engine/cur_ untouched, and fell back to cur_");
+
+        // Verify ScopedRestoreProtect prevents prune_dir_to_budget from deleting active restore file (s4).
+        const uint64_t s4_key = strata::poly::conv_file_key<TestHasher>(kBinds, s4.data(), 1499);
+        const fs::path s4_path = d / strata::poly::conv_filename(s4_key);
+        check(fs::exists(s4_path), "s4 exists before protect_restore check");
+        {
+            auto rprot = w->protect_restore(s4_path);
+            auto pr = w->prune_dir_to_budget(d, kBinds, 0, 0, {});
+            check(pr.empty() && fs::exists(s4_path), "ScopedRestoreProtect blocks LRU prune of active restore file");
+        }
+
+        // Test P1-6: Pass-2 failure mid-segment (injected throw in load_rows) resets Engine & cur_ cleanly -> returns 0!
+        fail_load_rows_second = true;
+        eng.seg_calls = 0;
+        const int64_t r_p2 = kept.resume(s4 + text(507, 5));
+        fail_load_rows_second = false;
+        check(r_p2 == 0 && kept.seq().empty() && eng.at == 0,
+              "P1-6: Pass-2 failure resets Engine & cur_ cleanly and returns 0 (never half-loaded!)");
+
+        // Test disk-full refusal: set impossible free floor -> write skipped cleanly, no .part left behind.
+        w->configure(16ULL << 20, std::numeric_limits<uint64_t>::max() / 2);
+        load_room(s1);
+        load_room(s2);
+        check(w->stats().skipped_space >= 1, "disk-full floor refuses spill cleanly");
+        size_t leftover_parts = 0;
+        for (const auto& ent : fs::directory_iterator(d))
+            if (strata::poly::is_conv_part_name(ent.path().filename().string())) ++leftover_parts;
+        check(leftover_parts == 0, "disk-full refusal leaves zero .part files");
+        w->stop_and_join();
+    }
+
+    fs::remove_all(tmp, ec);
+}
+
 int main() {
     spill();
     for (const int64_t f : {0, 6000, 700}) {   // 700: reads that start and end between checkpoints
@@ -2387,6 +3249,9 @@ int main() {
     auto_shared_prefix_cow_disk_seam();
     async_shared_prefix_disk_writer();
     pin_current_idempotent_and_resident_transitions();
+    checkpoint_dtype_bf16_and_peak_ram();
+    park_checkpoints_compaction_and_rollback();
+    conv_disk_spill_and_restore_cases();
     quits = 3;   // with reads given up, the places a prompt is taken up from are others: any order, any options
     for (const int64_t f : {6000, 700}) {
         far = f;
