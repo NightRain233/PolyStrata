@@ -75,14 +75,26 @@ matchMedia("(prefers-color-scheme: dark)").addEventListener("change", (e) => {
 let tab = "monitor";
 const bootHash = location.hash;                       // the tab asked for in the address, kept for a tab that shows later (Experts)
 function showTab(name) {
-  tab = ["images", "monitor", "experts", "requests", "about"].includes(name) ? name : "monitor";
+  const wantTtrace = name === "ttrace";
+  tab = wantTtrace ? "monitor" : (["images", "monitor", "experts", "requests", "about"].includes(name) ? name : "monitor");
   if (tab === "experts" && $("tab-btn-experts").hidden) tab = "monitor";       // only when the model saves its expert profile (#5723)
-  for (const b of document.querySelectorAll(".st-tab")) b.setAttribute("aria-selected", String(b.dataset.tab === tab));
+  const activeNav = wantTtrace ? "ttrace" : tab;
+  for (const b of document.querySelectorAll(".st-tab")) b.setAttribute("aria-selected", String(b.dataset.tab === activeNav));
   for (const v of ["images", "monitor", "experts", "requests", "about"]) $(`view-${v}`).hidden = v !== tab;
   if (tab === "experts") StrataExperts.start($("view-experts")); else StrataExperts.stop();
   if (tab === "images") $("img-prompt").focus();
-  if (location.hash.slice(1) !== tab) history.replaceState(null, "", tab === "monitor" ? location.pathname : `#${tab}`);
-  if (tab === "monitor") loadMcp();
+  const targetHash = wantTtrace ? "#ttrace" : (tab === "monitor" ? "" : `#${tab}`);
+  if (location.hash !== targetHash) history.replaceState(null, "", targetHash || location.pathname);
+  if (tab === "monitor") {
+    loadMcp();
+    if (wantTtrace) {
+      setTtraceOpen(true, {scroll: true});
+    } else if (ttraceOpen) {
+      scheduleTtrace(true);
+    }
+  } else {
+    stopTtraceTimer();
+  }
   if (tab === "about") loadConfig();
   if (tab === "requests") showRequests();
   if (lastMetrics) render(lastMetrics);
@@ -902,6 +914,392 @@ document.addEventListener("click", (e) => {
   if (b) copyText(b.dataset.copy, b);
 });
 $("req-all").addEventListener("click", () => { reqShowAll = !reqShowAll; if (lastMetrics) render(lastMetrics); });
+
+// ------------------------------------------------------------------ TTRACE Bottlenecks (GET /v1/trace, #ttrace)
+const TTRACE_STALL_MS = 1500;
+const TTRACE_POLL_MS = 3000;
+let ttraceOpen = false, ttraceAuto = true, ttraceSubTab = "prefill";
+let ttraceTimer = null, ttraceInflight = false, lastTtrace = null, ttraceErr = null;
+
+function summarizeTtrace(snapshot) {
+  const num = (v) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : 0);
+  const events = Array.isArray(snapshot && snapshot.events) ? snapshot.events.filter((e) => e && typeof e === "object") : [];
+  const binaryTrace = Boolean(snapshot && snapshot.engine && snapshot.engine.binary_trace);
+  const prefill = {total_ms: 0, route_wait_ms: 0, stage_wait_ms: 0, cpu_ms: 0, other_ms: 0, count: 0};
+  const decode = {total_ms: 0, route_wait_ms: 0, cpu_ms: 0, other_ms: 0, count: 0};
+  let stallCount = 0, maxDecodeWinMs = null;
+  let decodeGpuExp = 0, decodeCpuExp = 0, decodeWinTokens = 0, decodeWinMs = 0;
+  let warmPrefillTok = 0, warmPrefillMs = 0, allPrefillTok = 0, allPrefillMs = 0;
+  let reqDecodeTok = 0, reqDecodeMs = 0, reqWarmTok = 0, reqWarmMs = 0;
+  const prefillRows = [], decodeRows = [], requestRows = [];
+  for (const ev of events) {
+    const kind = ev.kind;
+    const dur = num(ev.dur_ms);
+    if (kind === "prefill_chunk") {
+      const rw = num(ev.route_wait_ms), sw = num(ev.stage_wait_ms), cm = num(ev.cpu_ms);
+      const other = Math.max(0, dur - rw - sw - cm);
+      prefill.count += 1;
+      prefill.total_ms += dur;
+      prefill.route_wait_ms += rw;
+      prefill.stage_wait_ms += sw;
+      prefill.cpu_ms += cm;
+      prefill.other_ms += other;
+      const ctok = num(ev.chunk_tokens), reused = num(ev.reused);
+      if (ctok > 0 && dur > 0) {
+        allPrefillTok += ctok;
+        allPrefillMs += dur;
+        if (reused > 0) {
+          warmPrefillTok += ctok;
+          warmPrefillMs += dur;
+        }
+      }
+      const bc = num(ev.batch_cached), bs = num(ev.batch_staged);
+      prefillRows.push({
+        ts_ms: num(ev.ts_ms),
+        dur_ms: dur,
+        chunk_tokens: ctok,
+        reused,
+        route_wait_ms: rw,
+        stage_wait_ms: sw,
+        cpu_ms: cm,
+        htod_mb: num(ev.htod_bytes) / 1048576,
+        batch_cached_pct: bc + bs > 0 ? (100 * bc) / (bc + bs) : null,
+      });
+    } else if (kind === "decode_window") {
+      const rw = num(ev.route_wait_ms), cm = num(ev.cpu_ms);
+      const other = Math.max(0, dur - rw - cm);
+      const gExp = num(ev.gpu_experts), cExp = num(ev.cpu_experts), swp = num(ev.swapped_experts);
+      const tok = num(ev.tokens);
+      decode.count += 1;
+      decode.total_ms += dur;
+      decode.route_wait_ms += rw;
+      decode.cpu_ms += cm;
+      decode.other_ms += other;
+      decodeGpuExp += gExp;
+      decodeCpuExp += cExp;
+      if (dur > 0) {
+        if (maxDecodeWinMs == null || dur > maxDecodeWinMs) maxDecodeWinMs = dur;
+        if (dur >= TTRACE_STALL_MS) stallCount += 1;
+        if (tok > 0) {
+          decodeWinTokens += tok;
+          decodeWinMs += dur;
+        }
+      }
+      decodeRows.push({
+        ts_ms: num(ev.ts_ms),
+        dur_ms: dur,
+        tokens: tok,
+        route_wait_ms: rw,
+        cpu_ms: cm,
+        gpu_experts: gExp,
+        cpu_experts: cExp,
+        swapped_experts: swp,
+        htod_mb: num(ev.htod_bytes) / 1048576,
+        active_slots: num(ev.active_slots),
+        batch: ev.batch === true,
+        is_stall: dur >= TTRACE_STALL_MS,
+      });
+    } else if (kind === "request_done") {
+      const ptok = num(ev.prompt_tokens), reused = num(ev.reused);
+      const pread = num(ev.prompt_read), pms = num(ev.prompt_ms);
+      const gen = num(ev.generated), dms = num(ev.decode_ms);
+      if (gen > 0 && dms > 0) {
+        reqDecodeTok += gen;
+        reqDecodeMs += dms;
+      }
+      if (reused > 0 && pread > 0 && pms > 0) {
+        reqWarmTok += pread;
+        reqWarmMs += pms;
+      }
+      requestRows.push({
+        ts_ms: num(ev.ts_ms),
+        prompt_tokens: ptok,
+        reused,
+        reused_pct: ptok > 0 ? Math.min(100, (100 * reused) / ptok) : 0,
+        prompt_ms: pms,
+        generated: gen,
+        decode_ms: dms,
+        decode_tps: gen > 0 && dms > 0 ? gen / (dms / 1000) : null,
+        finish: typeof ev.finish === "string" ? ev.finish : "",
+        source: typeof ev.source === "string" ? ev.source : "",
+      });
+    }
+  }
+  prefillRows.sort((a, b) => b.dur_ms - a.dur_ms || b.ts_ms - a.ts_ms);
+  decodeRows.sort((a, b) => b.dur_ms - a.dur_ms || b.ts_ms - a.ts_ms);
+  requestRows.sort((a, b) => b.ts_ms - a.ts_ms);
+  const hasLiveTtrace = binaryTrace || prefill.count > 0 || decode.count > 0;
+  const fallbackOnly = !hasLiveTtrace && requestRows.length > 0 && requestRows.every((r) => r.source === "history_fallback");
+  const decodeGpuHitPct = decodeGpuExp + decodeCpuExp > 0 ? (100 * decodeGpuExp) / (decodeGpuExp + decodeCpuExp) : null;
+  let avgWarmPrefillTps = null, warmPrefillLabel = "reused > 0";
+  if (warmPrefillMs > 0) {
+    avgWarmPrefillTps = warmPrefillTok / (warmPrefillMs / 1000);
+  } else if (reqWarmMs > 0) {
+    avgWarmPrefillTps = reqWarmTok / (reqWarmMs / 1000);
+  } else if (allPrefillMs > 0) {
+    avgWarmPrefillTps = allPrefillTok / (allPrefillMs / 1000);
+    warmPrefillLabel = "all prefill";
+  }
+  const avgDecodeTps = reqDecodeMs > 0 ? reqDecodeTok / (reqDecodeMs / 1000)
+    : (decodeWinMs > 0 ? decodeWinTokens / (decodeWinMs / 1000) : null);
+  return {
+    binary_trace: binaryTrace,
+    has_live_ttrace: hasLiveTtrace,
+    fallback_only: fallbackOnly,
+    total_events: events.length,
+    total_requests: requestRows.length,
+    stall_count: stallCount,
+    max_decode_win_ms: maxDecodeWinMs,
+    decode_gpu_hit_pct: decodeGpuHitPct,
+    decode_gpu_experts: decodeGpuExp,
+    decode_cpu_experts: decodeCpuExp,
+    avg_warm_prefill_tps: avgWarmPrefillTps,
+    warm_prefill_label: warmPrefillLabel,
+    avg_decode_tps: avgDecodeTps,
+    prefill,
+    decode,
+    slowest_prefill: prefillRows.slice(0, 12),
+    slowest_decode: decodeRows.slice(0, 12),
+    recent_requests: requestRows.slice(0, 15),
+  };
+}
+
+function stopTtraceTimer() {
+  clearTimeout(ttraceTimer);
+  ttraceTimer = null;
+}
+
+function scheduleTtrace(immediate = false) {
+  stopTtraceTimer();
+  if (!ttraceOpen || tab !== "monitor") return;
+  if (immediate) {
+    loadTtrace();
+    return;
+  }
+  if (ttraceAuto) ttraceTimer = setTimeout(loadTtrace, TTRACE_POLL_MS);
+}
+
+function setTtraceOpen(open, opts = {}) {
+  const card = $("ttrace"), body = $("ttrace-body"), toggle = $("ttrace-toggle"), actions = $("ttrace-actions");
+  if (!card || !body || !toggle) return;
+  ttraceOpen = Boolean(open);
+  card.dataset.open = String(ttraceOpen);
+  toggle.setAttribute("aria-expanded", String(ttraceOpen));
+  body.hidden = !ttraceOpen;
+  if (actions) actions.hidden = !ttraceOpen;
+  if (ttraceOpen) {
+    if (opts.scroll) requestAnimationFrame(() => card.scrollIntoView({behavior: "smooth", block: "start"}));
+    loadTtrace();
+  } else {
+    stopTtraceTimer();
+    const meta = $("ttrace-meta");
+    if (meta && !lastTtrace) meta.textContent = "Click to inspect prefill & decode stalls";
+  }
+}
+
+async function loadTtrace() {
+  if (!ttraceOpen || tab !== "monitor") return;
+  if (ttraceInflight) return;
+  ttraceInflight = true;
+  stopTtraceTimer();
+  try {
+    const r = await fetch("v1/trace", {headers: headers()});
+    if (r.status === 401) {
+      ttraceErr = {kind: "auth", message: "API key required to read /v1/trace — enter your key under About \u2192 Settings."};
+      lastTtrace = null;
+    } else if (!r.ok) {
+      ttraceErr = {kind: "http", message: `Failed to load /v1/trace (HTTP ${r.status}).`};
+    } else {
+      lastTtrace = await r.json();
+      ttraceErr = null;
+    }
+  } catch (e) {
+    ttraceErr = {kind: "net", message: "Could not reach /v1/trace."};
+  } finally {
+    ttraceInflight = false;
+    renderTtrace();
+    if (ttraceOpen && tab === "monitor" && ttraceAuto && !(ttraceErr && ttraceErr.kind === "auth")) {
+      ttraceTimer = setTimeout(loadTtrace, TTRACE_POLL_MS);
+    }
+  }
+}
+
+function renderTtraceBar(title, totalMs, parts) {
+  const sum = parts.reduce((acc, p) => acc + p.ms, 0);
+  const denom = sum > 0 ? sum : 0;
+  const segs = denom > 0
+    ? parts.map((p) => {
+        const pct = (100 * p.ms) / denom;
+        return `<span class="ttrace-seg ttrace-seg--${esc(p.cls)}" style="width:${pct.toFixed(2)}%" title="${esc(p.label)}: ${fmt(pct, 1)}% (${fmt(p.ms / 1000, 2)} s)"></span>`;
+      }).join("")
+    : "";
+  const leg = parts.map((p) => {
+    const pct = denom > 0 ? (100 * p.ms) / denom : 0;
+    return `<span class="ttrace-legend__item"><span class="ttrace-dot ttrace-dot--${esc(p.cls)}"></span>` +
+      `<span>${esc(p.label)} ${fmt(pct, 1)}% (${fmt(p.ms / 1000, 2)} s)</span></span>`;
+  }).join("");
+  return `<div class="ttrace-bar-box"><div class="ttrace-bar-head"><span>${esc(title)}</span>` +
+    `<span class="muted">${fmt(totalMs / 1000, 2)} s</span></div>` +
+    `<div class="ttrace-stack">${segs}</div><div class="ttrace-legend">${leg}</div></div>`;
+}
+
+function renderTtraceTable(summary) {
+  const wrap = $("ttrace-table-wrap");
+  if (!wrap) return;
+  if (ttraceSubTab === "prefill") {
+    const rows = summary.slowest_prefill;
+    wrap.innerHTML = `<table class="st-table"><thead><tr><th>Time</th><th class="num">dur_ms</th><th class="num">chunk_tokens</th>` +
+      `<th class="num">route_wait</th><th class="num">stage_wait</th><th class="num">cpu</th><th class="num">htod MB</th><th class="num">batch_cached %</th></tr></thead><tbody>` +
+      (rows.length ? rows.map((r) => `<tr><td>${r.ts_ms ? esc(timeStr(r.ts_ms)) : "–"}</td>` +
+        `<td class="num">${fmt(r.dur_ms, 1)} ms</td><td class="num">${fmt(r.chunk_tokens)}</td>` +
+        `<td class="num">${fmt(r.route_wait_ms, 1)} ms</td><td class="num">${fmt(r.stage_wait_ms, 1)} ms</td>` +
+        `<td class="num">${fmt(r.cpu_ms, 1)} ms</td><td class="num">${fmt(r.htod_mb, 1)}</td>` +
+        `<td class="num">${r.batch_cached_pct == null ? "–" : `${fmt(r.batch_cached_pct, 1)}%`}</td></tr>`).join("")
+        : `<tr><td colspan="8" class="muted">No prefill_chunk events captured yet</td></tr>`) +
+      `</tbody></table>`;
+  } else if (ttraceSubTab === "decode") {
+    const rows = summary.slowest_decode;
+    wrap.innerHTML = `<table class="st-table"><thead><tr><th>Time</th><th class="num">dur_ms</th><th class="num">route_wait</th>` +
+      `<th class="num">cpu</th><th class="num">gpu / cpu experts</th><th class="num">swapped</th><th class="num">htod MB</th></tr></thead><tbody>` +
+      (rows.length ? rows.map((r) => `<tr><td>${r.ts_ms ? esc(timeStr(r.ts_ms)) : "–"}</td>` +
+        `<td class="num">${fmt(r.dur_ms, 1)} ms${r.is_stall ? `<span class="st-badge st-badge--error ttrace-stall-badge">STALL</span>` : ""}</td>` +
+        `<td class="num">${fmt(r.route_wait_ms, 1)} ms</td><td class="num">${fmt(r.cpu_ms, 1)} ms</td>` +
+        `<td class="num">${fmt(r.gpu_experts)} / ${fmt(r.cpu_experts)}</td><td class="num">${fmt(r.swapped_experts)}</td>` +
+        `<td class="num">${fmt(r.htod_mb, 1)}</td></tr>`).join("")
+        : `<tr><td colspan="7" class="muted">No decode_window events captured yet</td></tr>`) +
+      `</tbody></table>`;
+  } else {
+    const rows = summary.recent_requests;
+    wrap.innerHTML = `<table class="st-table"><thead><tr><th>Time</th><th class="num">prompt_tokens</th><th class="num">reused %</th>` +
+      `<th class="num">prompt_ms</th><th class="num">generated</th><th class="num">decode_ms</th><th class="num">decode tok/s</th><th>Finish</th></tr></thead><tbody>` +
+      (rows.length ? rows.map((r) => `<tr><td>${r.ts_ms ? esc(timeStr(r.ts_ms)) : "–"}</td>` +
+        `<td class="num">${fmt(r.prompt_tokens)}</td><td class="num">${fmt(r.reused_pct, 1)}%</td>` +
+        `<td class="num">${fmt(r.prompt_ms, 0)} ms</td><td class="num">${fmt(r.generated)}</td>` +
+        `<td class="num">${fmt(r.decode_ms, 0)} ms</td><td class="num">${r.decode_tps == null ? "–" : fmt(r.decode_tps, 1)}</td>` +
+        `<td>${esc(r.finish || "–")}</td></tr>`).join("")
+        : `<tr><td colspan="8" class="muted">No request_done events captured yet</td></tr>`) +
+      `</tbody></table>`;
+  }
+}
+
+function renderTtrace() {
+  const modeEl = $("ttrace-mode"), metaEl = $("ttrace-meta"), noticeEl = $("ttrace-notice");
+  const kpisEl = $("ttrace-kpis"), barsEl = $("ttrace-bars"), tabsEl = $("ttrace-tabs"), wrapEl = $("ttrace-table-wrap");
+  if (!noticeEl || !kpisEl || !barsEl || !tabsEl || !wrapEl) return;
+
+  if (ttraceErr) {
+    if (modeEl) modeEl.hidden = true;
+    if (metaEl) metaEl.textContent = ttraceErr.kind === "auth" ? "API key needed" : "Unavailable";
+    noticeEl.hidden = false;
+    noticeEl.dataset.tone = ttraceErr.kind === "auth" ? "warn" : "danger";
+    noticeEl.innerHTML = `<span>${esc(ttraceErr.message)}</span>` +
+      (ttraceErr.kind === "auth" ? `<button class="st-btn st-btn--secondary" id="ttrace-open-settings" type="button">Open Settings</button>` : "");
+    const btn = $("ttrace-open-settings");
+    if (btn) btn.onclick = () => { showTab("about"); $("api-key").focus(); };
+    kpisEl.hidden = barsEl.hidden = tabsEl.hidden = wrapEl.hidden = true;
+    return;
+  }
+  if (!lastTtrace) return;
+
+  const s = summarizeTtrace(lastTtrace);
+  if (modeEl) {
+    modeEl.hidden = false;
+    modeEl.className = `st-badge ttrace-mode ${s.binary_trace ? "st-badge--generating" : "st-badge--queued"}`;
+    modeEl.textContent = s.binary_trace ? "binary_trace: on" : (s.fallback_only ? "history fallback" : "binary_trace: off");
+  }
+  if (metaEl) {
+    const updated = lastTtrace.server_time_ms ? timeStr(lastTtrace.server_time_ms) : "";
+    metaEl.textContent = `${fmt(s.total_events)} events · ${fmt(s.total_requests)} requests${updated ? ` · updated ${updated}` : ""}`;
+  }
+
+  if (!s.has_live_ttrace) {
+    noticeEl.hidden = false;
+    noticeEl.dataset.tone = "warn";
+    noticeEl.innerHTML = `<span>Start with <code>--trace-events</code> or <code>STRATA_TRACE_EVENTS=1</code> to capture TTRACE events` +
+      `${s.fallback_only ? " (showing completed request history fallback below)." : "."}</span>`;
+    if (s.total_events === 0) {
+      kpisEl.hidden = barsEl.hidden = tabsEl.hidden = wrapEl.hidden = true;
+      return;
+    }
+    if (ttraceSubTab !== "requests" && s.prefill.count === 0 && s.decode.count === 0) ttraceSubTab = "requests";
+  } else {
+    noticeEl.hidden = true;
+  }
+
+  const stallTone = s.stall_count > 0 ? "danger" : "ok";
+  const maxWinTone = s.max_decode_win_ms != null && s.max_decode_win_ms >= TTRACE_STALL_MS ? "danger"
+    : (s.max_decode_win_ms != null && s.max_decode_win_ms >= 800 ? "warn" : "");
+  const kpiHtml = [
+    {lbl: "Total requests", val: fmt(s.total_requests), sub: `${fmt(s.prefill.count)} prefill · ${fmt(s.decode.count)} decode`, tone: ""},
+    {lbl: "Stalls \u2265 1.5s", val: fmt(s.stall_count), sub: s.stall_count > 0 ? "decode windows stalled" : "zero decode stalls", tone: stallTone},
+    {lbl: "Max decode window", val: s.max_decode_win_ms == null ? "–" : `${fmt(s.max_decode_win_ms, 0)} ms`, sub: s.decode.count ? `${fmt(s.decode.count)} windows` : "no decode windows", tone: maxWinTone},
+    {lbl: "Decode GPU hit", val: s.decode_gpu_hit_pct == null ? "–" : `${fmt(s.decode_gpu_hit_pct, 1)}%`, sub: s.decode_gpu_hit_pct == null ? "no expert counts" : `${kfmt(s.decode_gpu_experts)} / ${kfmt(s.decode_gpu_experts + s.decode_cpu_experts)}`, tone: ""},
+    {lbl: "Avg warm prefill", val: s.avg_warm_prefill_tps == null ? "–" : `${fmt(s.avg_warm_prefill_tps, 1)} tok/s`, sub: s.warm_prefill_label, tone: ""},
+    {lbl: "Avg decode", val: s.avg_decode_tps == null ? "–" : `${fmt(s.avg_decode_tps, 1)} tok/s`, sub: s.binary_trace ? "binary TTRACE" : "history fallback", tone: ""},
+  ].map((k) => `<div class="ttrace-kpi"${k.tone ? ` data-tone="${k.tone}"` : ""}>` +
+    `<span class="ttrace-kpi__lbl">${esc(k.lbl)}</span><span class="ttrace-kpi__val">${esc(k.val)}</span>` +
+    `<span class="ttrace-kpi__sub">${esc(k.sub)}</span></div>`).join("");
+  kpisEl.innerHTML = kpiHtml;
+  kpisEl.hidden = false;
+
+  if (s.prefill.count > 0 || s.decode.count > 0) {
+    barsEl.innerHTML =
+      renderTtraceBar("Prefill time budget", s.prefill.total_ms, [
+        {label: "route_wait", ms: s.prefill.route_wait_ms, cls: "route"},
+        {label: "stage_wait", ms: s.prefill.stage_wait_ms, cls: "stage"},
+        {label: "cpu", ms: s.prefill.cpu_ms, cls: "cpu"},
+        {label: "other", ms: s.prefill.other_ms, cls: "other"},
+      ]) +
+      renderTtraceBar("Decode time budget", s.decode.total_ms, [
+        {label: "route_wait", ms: s.decode.route_wait_ms, cls: "route"},
+        {label: "cpu", ms: s.decode.cpu_ms, cls: "cpu"},
+        {label: "other", ms: s.decode.other_ms, cls: "other"},
+      ]);
+    barsEl.hidden = false;
+  } else {
+    barsEl.hidden = true;
+  }
+
+  for (const b of tabsEl.querySelectorAll(".ttrace-subtab")) {
+    const on = b.dataset.ttTab === ttraceSubTab;
+    b.classList.toggle("is-active", on);
+    b.setAttribute("aria-selected", String(on));
+  }
+  tabsEl.hidden = false;
+  wrapEl.hidden = false;
+  renderTtraceTable(s);
+}
+
+if ($("ttrace-toggle")) {
+  $("ttrace-toggle").addEventListener("click", () => {
+    const next = !ttraceOpen;
+    setTtraceOpen(next);
+    if (!next && location.hash === "#ttrace") {
+      history.replaceState(null, "", location.pathname);
+      for (const b of document.querySelectorAll(".st-tab")) b.setAttribute("aria-selected", String(b.dataset.tab === "monitor"));
+    }
+  });
+}
+if ($("ttrace-refresh")) $("ttrace-refresh").addEventListener("click", () => loadTtrace());
+if ($("ttrace-auto")) {
+  $("ttrace-auto").addEventListener("change", (e) => {
+    ttraceAuto = Boolean(e.target.checked);
+    if (ttraceAuto) scheduleTtrace(false); else stopTtraceTimer();
+  });
+}
+if ($("ttrace-tabs")) {
+  $("ttrace-tabs").addEventListener("click", (e) => {
+    const b = e.target.closest(".ttrace-subtab");
+    if (!b || !b.dataset.ttTab) return;
+    ttraceSubTab = b.dataset.ttTab;
+    if (lastTtrace) renderTtrace();
+  });
+}
+if ($("api-key")) {
+  $("api-key").addEventListener("change", () => {
+    if (ttraceOpen && tab === "monitor") loadTtrace();
+  });
+}
 
 // ------------------------------------------------------------------ MCP servers (GET /mcp)
 // Tools from the MCP servers in the run config, offered to the model on requests that ask for them ("strata_mcp": true);

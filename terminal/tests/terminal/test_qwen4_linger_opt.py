@@ -563,6 +563,30 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             self.assertNotIn("--swap-adaptive", dry_run(16, "--mode", "multi")["args"])
             self.assertNotIn("--swap-adaptive", dry_run(16, "--mode", "single")["args"])
 
+            # STRATA_METAL_GR_FUSED=1 defaults ON in linger/linger-batch2 (overridable to 0), unset in single-lossless,
+            # and --trace / --trace-events opt-in forwards --trace-events cleanly
+            out_linger, cfg_linger_def = dry_run_full(16, "--mode", "linger")
+            self.assertIn("STRATA_METAL_GR_FUSED=1", out_linger)
+            self.assertNotIn("--trace-events", cfg_linger_def["args"])
+
+            out_lb2_env, _ = dry_run_full(16, "--mode", "linger-batch2")
+            self.assertIn("STRATA_METAL_GR_FUSED=1", out_lb2_env)
+
+            out_sl_env, _ = dry_run_full(16, "--mode", "single-lossless")
+            self.assertNotIn("STRATA_METAL_GR_FUSED=", out_sl_env)
+
+            env_gr0 = {**os.environ, "POLYSTRATA_TEST_RAM_GB": "16", "STRATA_METAL_GR_FUSED": "0"}
+            proc_gr0 = subprocess.run(
+                ["bash", str(RUN_QWEN4_SH), "--model", str(model_file), "--cache-dir", str(cache_dir),
+                 "--dry-run", "--mode", "linger", "--trace"],
+                capture_output=True, text=True, check=True, env=env_gr0,
+            )
+            self.assertIn("STRATA_METAL_GR_FUSED=0", proc_gr0.stdout)
+            marker = "Config JSON ("
+            idx = proc_gr0.stdout.index(marker)
+            cfg_tr = json.loads(proc_gr0.stdout[proc_gr0.stdout.index("\n", idx) + 1:].strip())
+            self.assertIn("--trace-events", cfg_tr["args"])
+
             # Explicit --mode linger --batch 1 escape hatch on 16 / 18 / 24 / 48 GB switches cleanly to 1-slot Q8_0 KV
             for ram_gb, exp_ctx, exp_sp, exp_snap in (
                 (16, "24576", 512, "fp16"),
