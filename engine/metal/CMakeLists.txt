@@ -375,7 +375,9 @@ if(STRATA_METAL_POLY)
       LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 180
       ENVIRONMENT "STRATA_METAL_FAST_MATH=1")
     add_test(NAME poly_fusion_barrier_parity COMMAND poly_fusion_barrier_parity)
-    set_tests_properties(poly_fusion_barrier_parity PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 180)
+    set_tests_properties(poly_fusion_barrier_parity PROPERTIES
+      LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 180
+      ENVIRONMENT "STRATA_METAL_PROF=1")
   endif()
   if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
     add_executable(poly_sme_prefill_parity poly_tests/sme_prefill_parity.cpp ${S}/poly/cpu_experts_sme.cpp)

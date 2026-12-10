@@ -1307,7 +1307,7 @@ void Qwen4::reset_call() {
     ple_wait_needed_ = false;
     gr_deferred_write_ = false;
     gr_deferred_moe_combine_ = false;
-    sh_gu_done_ = false;
+    sh_gu_mode_ = 0;
     df2_row_off_ = 0;
 }
 
@@ -3717,7 +3717,7 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
     const bool deferred_mc = gr_deferred_moe_combine_;
     gr_deferred_write_ = false;
     gr_deferred_moe_combine_ = false;
-    sh_gu_done_ = false;
+    sh_gu_mode_ = 0;
     if (B.has_ple) {
         ple(B, n);
         dbg("ple", il, r_, hc_dim_);
@@ -3746,10 +3746,18 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
     if (!batched(L, n)) {
 #if defined(STRATA_GPU_METAL)
         if (can_moe_parallel_wave(L, il, n)) {
+            const bool use_fused_sh = can_sh_gu_swiglu_q8(L, il, n);
             {
                 gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_), true);
                 router_scores(L, n);
-                sh_gu_done_ = launch_sh_gu_swiglu_q8(L, il, n);
+                if (use_fused_sh && launch_sh_gu_swiglu_q8(L, il, n)) {
+                    sh_gu_mode_ = 1;
+                } else {
+                    // High-occupancy path for n <= 3 (n_ff_shexp/32 < 64 TGs): lin_pair uses 1024-TG fast1 (~647 GB/s)
+                    // saturating all 64 M5 Ultra cores instead of 16-TG k1_gu_swiglu_q8 (~108 GB/s).
+                    lin_pair(L.sh_gate, L.sh_up, xn_, g_, u_, n, xq_);
+                    sh_gu_mode_ = 2;
+                }
             }
             if (router_rows_to_host(n)) {
                 copy2(rl_, h_rl_, n * n_expert_, xn_, h_x_, n * n_embd_, st_);
@@ -3767,19 +3775,11 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
     bool tap_done = false;
 #if defined(STRATA_GPU_METAL)
     if (std::exchange(moe_left_, false)) {
-        // Complete 10-boundary B6 deferral guard: defer cross-layer MoE combine into il+1's hc_attn GR ONLY when
-        // every single boundary invariant holds; otherwise materialize r_ immediately via q4_moe_combine_gr_write.
+        // Materialize combined MoE + GR write ONCE at full 64-core occupancy (64*n TGs) so the next layer's
+        // hc_attn gr_read runs full-occupancy q4_gr_fused_down_a0 (~198 GB/s) with zero fo_ round-trip and
+        // zero 132x redundant combine across experts. Works uniformly across n=1..8 and all 10 B6 boundaries.
         const bool is_tap = df2_ && !rows_of_ && !in_step_ && il < (int) df2_tap_slot_.size() &&
                             df2_tap_slot_[(size_t) il] >= 0;
-        const bool can_defer_mc = whole_rec_ && !chunk_end_ && !opt_.dump && !basinkv_on() &&
-                                  !rows_of_ && !in_step_ && snap_bits_ == 0 && n == 1 &&
-                                  il + 1 < hi_ && !blocks_[(size_t) (il + 1)].has_ple && !is_tap &&
-                                  q4_metal_gr_fused_enabled() && gr_fused_part_ && gr_fused_ssg_;
-        if (can_defer_mc) {
-            gr_deferred_write_ = true;
-            gr_deferred_moe_combine_ = true;
-            return;
-        }
         float* tap_dst = nullptr;
         int64_t tap_stride = 0;
         if (is_tap && !in_read_ && df2_row_off_ + n <= DFlash2Drafter::kMaxRows) {
@@ -4119,6 +4119,9 @@ bool Qwen4::allow_planar_q8_tensor(const std::string& name) const {
 bool Qwen4::can_sh_gu_swiglu_q8(const Layer& L, int il, int n) const {
     if (!q4_metal_parallel_waves_enabled() || !opt_.metal_optimize) return false;
     if (n < 1 || n > 8 || n >= kStageRows || !xq_ || !sh_q8_ || !d_sh_tables_ || !d_sh_zero_ids_) return false;
+    // Require >= 64 TGs (e.g. n >= 4 for n_ff_shexp=512) so 1-entry k1_gu_swiglu_q8 never starves 64-core M5 Ultra
+    // (16 TGs at n=1 measured 108 GB/s vs 647 GB/s for 1024-TG lin_pair fast1).
+    if ((n_ff_shexp_ % 32) != 0 || (n_embd_ % 32) != 0 || (n * (n_ff_shexp_ / 32)) < 64) return false;
     if (!L.sh_gate.p || !L.sh_up.p || L.sh_gate.type != L.sh_up.type) return false;
     if (L.sh_gate.scale != 1.0f || L.sh_up.scale != 1.0f) return false;
     if (!L.sh_down.p || L.sh_down.type == kTypeF32 || L.sh_down.type == kTypeBF16 || L.sh_down.scale != 1.0f)
@@ -4129,7 +4132,6 @@ bool Qwen4::can_sh_gu_swiglu_q8(const Layer& L, int il, int n) const {
     const uintptr_t gp = reinterpret_cast<uintptr_t>(L.sh_gate.p);
     const uintptr_t up = reinterpret_cast<uintptr_t>(L.sh_up.p);
     if (gp < base || gp >= end || up <= gp || up >= end) return false;
-    if ((n_ff_shexp_ % 32) != 0 || (n_embd_ % 32) != 0) return false;
     if (L.sh_gate.type != 8u && (n_embd_ % 256) != 0) return false;
     if (std::isfinite(clamp_shexp_[(size_t) il]) && clamp_shexp_[(size_t) il] > 0.f) return false;
     if (metal_planar_q8_registry_active() &&
@@ -4137,6 +4139,16 @@ bool Qwen4::can_sh_gu_swiglu_q8(const Layer& L, int il, int n) const {
         return false;
     }
     return kernels::native_mmvq_ids_gu_swiglu_q8_supported((int) L.sh_gate.type);
+}
+
+bool Qwen4::can_sh_lin_pair_wave(const Layer& L, int il, int n) const {
+    if (!q4_metal_parallel_waves_enabled() || !opt_.metal_optimize) return false;
+    if (n < 1 || n > 8 || n >= kStageRows || !xq_ || !sh_q8_) return false;
+    if (!L.sh_gate.p || !L.sh_up.p || !L.sh_down.p) return false;
+    if (L.sh_gate.scale != 1.0f || L.sh_up.scale != 1.0f || L.sh_down.scale != 1.0f) return false;
+    if (L.sh_down.type == kTypeF32 || L.sh_down.type == kTypeBF16 || (n_ff_shexp_ % 32) != 0) return false;
+    if (std::isfinite(clamp_shexp_[(size_t) il]) && clamp_shexp_[(size_t) il] > 0.f) return false;
+    return true;
 }
 
 bool Qwen4::launch_sh_gu_swiglu_q8(const Layer& L, int il, int n) {
@@ -4150,7 +4162,8 @@ bool Qwen4::launch_sh_gu_swiglu_q8(const Layer& L, int il, int n) {
 bool Qwen4::can_moe_parallel_wave(const Layer& L, int il, int n) const {
     if (!q4_metal_parallel_waves_enabled() || !opt_.metal_optimize || !L.moe) return false;
     if (!whole_rec_ || bell_ || !all_cached() || prefetch_k_ > 0 || rows_of_ || in_step_ || L.card != 1) return false;
-    if (n < 1 || n > 8 || n >= kStageRows || L.gate_inp.scale != 1.0f || !can_sh_gu_swiglu_q8(L, il, n)) return false;
+    if (n < 1 || n > 8 || n >= kStageRows || L.gate_inp.scale != 1.0f) return false;
+    if (!can_sh_gu_swiglu_q8(L, il, n) && !can_sh_lin_pair_wave(L, il, n)) return false;
     if (!kernels::native_mmvq_ids_supported((int) L.gu_type) ||
         !kernels::native_mmvq_ids_supported((int) L.u_type) ||
         !kernels::native_mmvq_ids_supported((int) L.d_type)) {
@@ -4160,8 +4173,8 @@ bool Qwen4::can_moe_parallel_wave(const Layer& L, int il, int n) const {
 }
 
 bool Qwen4::moe_parallel_wave(Layer& L, int il, int n) {
-    const bool sh_pre_done = std::exchange(sh_gu_done_, false);
-    if (!sh_pre_done || !can_moe_parallel_wave(L, il, n)) return false;
+    const int sh_mode = std::exchange(sh_gu_mode_, 0);
+    if (sh_mode == 0 || !can_moe_parallel_wave(L, il, n)) return false;
 
     const int rr = n * n_used_;
     const void* const* table = d_slots_ + (size_t) il * n_expert_;
@@ -4169,47 +4182,61 @@ bool Qwen4::moe_parallel_wave(Layer& L, int il, int n) {
     const bool defer_sum = moe_sum_later(n);
     float* const sh_dst = defer_sum ? sh_fo_ : fo_;
 
-    // Wave 2 (ParallelScope): route_card (1 TG) runs completely concurrently with sh_down (256-512 TGs),
-    // hiding poly_route latency with zero barrier between Shared Expert and Routed MoE!
+    // Wave 2 (ParallelScope): hide route_card (1 TG) behind sh_down (mode 1) or sh_swiglu_q8 (mode 2).
+    bool sh_down_done = false;
     {
         gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_), true);
         if (!route_card(il, n, d_ids_, d_wts_)) {
             L.card = 0;
             return false;
         }
-        lin(L.sh_down, h_, sh_dst, n, sh_q8_);
+        if (sh_mode == 1) {
+            lin(L.sh_down, h_, sh_dst, n, sh_q8_);
+            sh_down_done = true;
+        } else {
+            kernels::native_swiglu_quantize_q8_1(g_, u_, sh_q8_, n_ff_shexp_, n, st_);
+        }
     }
 
     void* const grp = (n > 2 && rr <= 256 && d_grp_) ? d_grp_ : nullptr;
     bool sh_gate_done = defer_sum;   // defer_sum: sg_ already computed by q4_router_plus_shgate; multiply deferred
     if (grp) {
-        gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_), !sh_gate_done);
+        const bool par_grp = !sh_down_done || !sh_gate_done;
+        gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_), par_grp);
         kernels::native_mmvq_ids_group(d_ids_, rr, grp, st_);
-        if (!sh_gate_done) {
+        if (!sh_down_done) {
+            lin(L.sh_down, h_, sh_dst, n, sh_q8_);
+            sh_down_done = true;
+        } else if (!sh_gate_done) {
             q4_shexp_gate_mul(fp(blocks_[(size_t) il].sh_gate_inp), xn_, fo_, n_embd_, n, st_);
             sh_gate_done = true;
         }
     }
 
-    // Wave 3: routed gate+up(+SwiGLU+Q8_1), overlapping q4_shexp_gate_mul if FUSED_EPILOGUE=0.
+    // Wave 3: routed gate+up(+SwiGLU+Q8_1), overlapping sh_down (mode 2) or q4_shexp_gate_mul (mode 1, FE=0).
     bool fused_q8 = false;
     const bool can_routed_gu_q8 = opt_.metal_optimize && !L.mixed() && !(situ_beta_ > 0.f) && !gelu_ &&
                                   (!std::isfinite(clamp_exp_[(size_t) il]) || clamp_exp_[(size_t) il] <= 0.f) &&
                                   L.h_s_gate.empty() && L.h_s_up.empty() && (n_ff_exp_ % 32 == 0) &&
                                   kernels::native_mmvq_ids_gu_swiglu_q8_supported((int) L.gu_type);
     if (can_routed_gu_q8) {
-        gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_), !sh_gate_done);
+        const bool par_w3 = !sh_down_done || !sh_gate_done;
+        gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_), par_w3);
         const kernels::MmvqIdsGuSwiglu gu{table, d_ids_, 0, L.gu_bytes, xq_, xq_row, n_used_,
                                           q8_, grp, grp != nullptr};
         fused_q8 = kernels::native_mmvq_ids_gu_swiglu_q8((int) L.gu_type, gu, rr, n_embd_, n_ff_exp_, st_);
-        if (!sh_gate_done) {
+        if (!sh_down_done) {
+            lin(L.sh_down, h_, sh_dst, n, sh_q8_);
+            sh_down_done = true;
+        } else if (!sh_gate_done) {
             q4_shexp_gate_mul(fp(blocks_[(size_t) il].sh_gate_inp), xn_, fo_, n_embd_, n, st_);
             sh_gate_done = true;
         }
     }
     if (!fused_q8) {
         {
-            gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_), !sh_gate_done);
+            const bool par_w3 = !sh_down_done || !sh_gate_done;
+            gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_), par_w3);
             const kernels::MmvqIds gate_up{table, d_ids_, 0, xq_, xq_row, n_used_, g_, 2 * ff, lane_slots_, grp,
                                            grp != nullptr};
             kernels::native_mmvq_ids((int) L.gu_type, gate_up, rr, n_embd_, L.mixed() ? n_ff_exp_ : 2 * n_ff_exp_, st_);
@@ -4218,7 +4245,10 @@ bool Qwen4::moe_parallel_wave(Layer& L, int il, int n) {
                                           lane_slots_, grp, grp != nullptr};
                 kernels::native_mmvq_ids((int) L.u_type, up, rr, n_embd_, n_ff_exp_, st_);
             }
-            if (!sh_gate_done) {
+            if (!sh_down_done) {
+                lin(L.sh_down, h_, sh_dst, n, sh_q8_);
+                sh_down_done = true;
+            } else if (!sh_gate_done) {
                 q4_shexp_gate_mul(fp(blocks_[(size_t) il].sh_gate_inp), xn_, fo_, n_embd_, n, st_);
                 sh_gate_done = true;
             }
@@ -4238,13 +4268,20 @@ bool Qwen4::moe_parallel_wave(Layer& L, int il, int n) {
         }
     }
 
-    // Wave 4: routed down projection (+ optional deferred combine into next layer GR / layer_tail).
+    // Wave 4: routed down projection (+ concurrent q4_shexp_gate_mul if sh_down finished in Wave 3 with FE=0).
     moe_left_scale_ = defer_sum && !L.h_s_down.empty() ? fp(L.s_down) : nullptr;
     if (!L.h_s_down.empty() && !moe_left_scale_) expert_weights(d_wts_, fp(L.s_down), d_ids_, rr, st_);
     if (!fused_q8) kernels::native_quantize_q8_1(h_, q8_, n_ff_exp_ * rr, 1, st_);
-    const kernels::MmvqIds down{table, d_ids_, L.gu2(), q8_, kernels::native_q8_1_bytes(n_ff_exp_), 1, d_,
-                                (size_t) n_embd_, lane_slots_, grp, grp != nullptr};
-    kernels::native_mmvq_ids((int) L.d_type, down, rr, n_ff_exp_, n_embd_, st_);
+    {
+        gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_), !sh_gate_done);
+        const kernels::MmvqIds down{table, d_ids_, L.gu2(), q8_, kernels::native_q8_1_bytes(n_ff_exp_), 1, d_,
+                                    (size_t) n_embd_, lane_slots_, grp, grp != nullptr};
+        kernels::native_mmvq_ids((int) L.d_type, down, rr, n_ff_exp_, n_embd_, st_);
+        if (!sh_gate_done) {
+            q4_shexp_gate_mul(fp(blocks_[(size_t) il].sh_gate_inp), xn_, fo_, n_embd_, n, st_);
+            sh_gate_done = true;
+        }
+    }
     if (defer_sum) moe_left_ = true;
     else moe_sum(d_, d_wts_, fo_, n_embd_, n_used_, n, st_);
     return true;

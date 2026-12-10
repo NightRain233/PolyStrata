@@ -250,6 +250,7 @@ private:
                       const Q4GrMoeCombine* moe_combine = nullptr);
 #if defined(STRATA_GPU_METAL)
     bool can_sh_gu_swiglu_q8(const Layer& L, int il, int n) const;
+    bool can_sh_lin_pair_wave(const Layer& L, int il, int n) const;
     bool can_moe_parallel_wave(const Layer& L, int il, int n) const;
     bool launch_sh_gu_swiglu_q8(const Layer& L, int il, int n);
 #endif
@@ -386,7 +387,7 @@ private:
     bool ple_wait_needed_ = false;
     bool gr_deferred_write_ = false;
     bool gr_deferred_moe_combine_ = false;
-    bool sh_gu_done_ = false;
+    int sh_gu_mode_ = 0;               // 0=none, 1=sh_q8_ ready (fused ids_gu_swiglu), 2=g_/u_ ready (lin_pair)
     bool all_layers_moe_combine_ok_ = false;
     std::atomic<bool> ple_warm_stop_{false};
     std::thread ple_warmer_;

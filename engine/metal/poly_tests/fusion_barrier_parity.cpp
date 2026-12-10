@@ -458,40 +458,47 @@ int test_parallel_waves_direct_and_icb(g::Stream stream, std::mt19937& rng) {
     }
     g::metal::set_optimize(true);
 
-    const int ni = 512;
     const int no = 128;
     const int n_waves = 3;
     const int k_par = 4;  // 4 independent projections per wave -> 3 * 4 = 12 dispatches (>= 4 triggers ICB!)
 
-    auto w0 = make_weight(int(GGML_TYPE_Q8_0), ni, no, rng, 0.25f);
-    auto w1 = make_weight(int(GGML_TYPE_Q8_0), ni, no, rng, 0.25f);
-    auto w2 = make_weight(int(GGML_TYPE_Q8_0), ni, no, rng, 0.25f);
-    auto w3 = make_weight(int(GGML_TYPE_Q8_0), ni, no, rng, 0.25f);
-    Buffer dw0(w0.raw.size()), dw1(w1.raw.size()), dw2(w2.raw.size()), dw3(w3.raw.size());
-    dw0.put(w0.raw.data(), w0.raw.size());
-    dw1.put(w1.raw.data(), w1.raw.size());
-    dw2.put(w2.raw.data(), w2.raw.size());
-    dw3.put(w3.raw.data(), w3.raw.size());
-
-    auto x = rand_vec(static_cast<size_t>(ni), rng, 0.8f);
+    auto x = rand_vec(static_cast<size_t>(no), rng, 0.8f);
     Buffer dx(x);
-    Buffer qx(k::native_q8_1_bytes(ni, 1));
-    k::native_quantize_q8_1(dx.as(), qx.ptr, ni, 1, stream);
-    ck(g::stream_synchronize(stream));
 
     // Separate output buffers per wave slot (total 12 distinct outputs so every wave is 100% race-free).
+    // Use a lightweight compute kernel whose Resources declare default Access::RW on the shared read-only input `x`
+    // (mirroring indirect/untagged dispatches in real waves): serially, step_wave_hazards inserts a barrier between
+    // every pair in a wave (9 barriers), while ParallelScope skips all 9 intra-wave barriers in Direct & ICB paths!
+    std::string err;
+    auto* pipe = g::metal::pipeline("par_wave_test", R"(
+        #include <metal_stdlib>
+        using namespace metal;
+        struct A { device const float* x; device float* y; uint n; float scale; };
+        kernel void scale_copy(constant A& a [[buffer(0)]], uint tid [[thread_position_in_grid]]) {
+            if (tid < a.n) a.y[tid] = a.x[tid] * a.scale;
+        }
+    )", "scale_copy", err);
+    if (!pipe) {
+        std::printf("FAIL test_parallel_waves_direct_and_icb pipeline compile: %s\n", err.c_str());
+        return 1;
+    }
+
     std::vector<std::unique_ptr<Buffer>> ys_ser, ys_par;
     for (int i = 0; i < n_waves * k_par; ++i) {
         ys_ser.push_back(std::make_unique<Buffer>(static_cast<size_t>(no) * sizeof(float)));
         ys_par.push_back(std::make_unique<Buffer>(static_cast<size_t>(no) * sizeof(float)));
     }
-    const void* ws[4] = {dw0.ptr, dw1.ptr, dw2.ptr, dw3.ptr};
+    struct ScaleArgs { const void* x; void* y; uint32_t n; float scale; };
 
     auto encode_workload = [&](g::Stream st, std::vector<std::unique_ptr<Buffer>>& ys, bool use_parallel) {
         for (int w = 0; w < n_waves; ++w) {
             g::metal::ParallelScope scope(st, use_parallel);
             for (int j = 0; j < k_par; ++j) {
-                k::native_mmvq(int(GGML_TYPE_Q8_0), ws[j], qx.ptr, ys[size_t(w * k_par + j)]->as(), ni, no, 1, st);
+                const int idx = w * k_par + j;
+                const ScaleArgs a{dx.ptr, ys[size_t(idx)]->ptr, uint32_t(no), 0.25f * float(idx + 1)};
+                const void* ptrs[2] = {dx.ptr, ys[size_t(idx)]->ptr};
+                ck(g::metal::dispatch(st, pipe, &a, sizeof(a), {uint32_t((no + 31) / 32), 1, 1}, {32, 1, 1}, 0,
+                                      {ptrs, 2, true}));
             }
         }
     };
