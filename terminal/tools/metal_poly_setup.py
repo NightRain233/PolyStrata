@@ -189,8 +189,9 @@ def default_min_free_mib(ram_gb: float) -> int | None:
 def recommend_linger_tier(ram_gb: float) -> dict:
     """Auto-tiered Qwen4 Linger preset by Apple Silicon unified memory (mirrors terminal/tools/run-qwen4.sh).
 
-    - <= 18 GiB (16 / 18 GB Macs): 24K 1-slot Q8_0 KV + fp16 snapshots + fast partial-cache flags (lowest swap risk)
-    - 19..47 GiB (24 / 32 / 36 GB Macs): 32K 2-slot BasinKV QSA + fp16 snapshots + consensus-bias (no BG blocking)
+    All tiers default to 2-slot concurrency so foreground chat never blocks behind background model_invoke:
+    - <= 18 GiB (16 / 18 GB Macs): 24K compact 2-slot BasinKV QSA (pool 256 MiB, conv cache 512 MiB, fp16 snapshots)
+    - 19..47 GiB (24 / 32 / 36 GB Macs): 32K 2-slot BasinKV QSA (pool 512/768 MiB, conv cache 1024 MiB, fp16 snapshots)
     - >= 48 GiB (48 / 64 / 128 GB Macs): 32K 2-slot 100% lossless Q8_0 KV + FP32 snapshots + 1024 MiB shared prefix
     """
     ram = float(ram_gb or 0.0)
@@ -232,17 +233,17 @@ def recommend_linger_tier(ram_gb: float) -> dict:
         }
     return {
         "tier": "<=18GB",
-        "mode": "linger",
+        "mode": "linger-compact-batch2",
         "context": 24576,
-        "parallel": 1,
-        "max_active_decode": 1,
-        "decode_quantum": None,
-        "kv": "q8_0",
-        "basinkv_pool_mib": None,
+        "parallel": 2,
+        "max_active_decode": 2,
+        "decode_quantum": 8,
+        "kv": "basinkv",
+        "basinkv_pool_mib": 256,
         "lossless": False,
         "snap_dtype": "fp16",
         "shared_prefix_mib": 512,
-        "conversation_cache_mib": 1024,
+        "conversation_cache_mib": 512,
         "min_free_mib": 1024 if ram <= 16.0 else 1152,
         "effort_position": "end",
         "reasoning_budget_tokens": 1024,

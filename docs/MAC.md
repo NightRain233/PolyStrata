@@ -177,20 +177,23 @@ starting the server. Every automatic setting can be overridden with explicit fla
 
 | Unified memory (`--mode linger`) | Effective mode | Context | Slots | KV cache & snapshots | Approximations & caches |
 | --- | --- | --- | --- | --- | --- |
-| `<= 18 GB` (16 / 18 GB Mac) | `linger` | 24,576 | 1 | `--kv q8_0`, `--snap-dtype fp16` | Fast partial-cache flags (`--prefill-cache-bias-max 2048`), 1,024 MiB conv cache, 512 MiB shared prefix, `effort_position: "end"`, `reasoning_budget_tokens: 1024` |
-| `19–47 GB` (24 / 32 / 36 GB Mac) | `linger-batch2` | 32,768 | 2 | BasinKV QSA (`wht_int4` / `q8_0` / `sphere`, pool 512 MiB at 24 GB, 768 MiB at 32–36 GB), `--snap-dtype fp16` | Same + `--batch-mtp auto`, `--consensus-bias 0.8`, `parallel: 2`, `max_active_decode: 2`, `decode_quantum: 8` |
+| `<= 18 GB` (16 / 18 GB Mac) | `linger-compact-batch2` | 24,576 | 2 | BasinKV QSA (`wht_int4` / `q8_0` / `sphere`, pool 256 MiB), `--snap-dtype fp16` | Fast partial-cache flags (`--prefill-cache-bias-max 2048`, `--consensus-bias 0.8`, `--batch-mtp auto`), 512 MiB conv cache, 512 MiB shared prefix, `parallel: 2`, `max_active_decode: 2`, `decode_quantum: 8`, `effort_position: "end"`, `reasoning_budget_tokens: 1024` |
+| `19–47 GB` (24 / 32 / 36 GB Mac) | `linger-batch2` | 32,768 | 2 | BasinKV QSA (`wht_int4` / `q8_0` / `sphere`, pool 512 MiB at 24 GB, 768 MiB at 32–36 GB), `--snap-dtype fp16` | Same + 1,024 MiB conv cache, 512 MiB shared prefix |
 | `>= 48 GB` (48 / 64 / 128 GB Mac) | `linger-lossless-batch2` | 32,768 | 2 | `--kv q8_0` (lossless), FP32 snapshots | **100% lossless** (no requant, skip or cache-bias), `--batch-mtp auto`, 1,024 MiB conv cache, 1,024 MiB shared prefix, `effort_position: "end"`, `reasoning_budget_tokens: 1024` |
 
-On a 16 GB Mac, 1-slot 24K is the default because desktop apps plus 3-sequence BasinKV state can trigger
-macOS swap thrash. Pass `--mode linger-batch2` (or `--mode linger --batch 2`) on 16 GB to force 32K 2-slot
-BasinKV (`pool 320 MiB`); pass `--batch 1` on 24–128 GB Macs to force 1-slot mode. The 24–36 GB and 48+ GB
-tiers are sized from the 16 GB measurements and unified-memory headroom rules and have not been benchmarked
+Every unified-memory tier defaults to real 2-slot concurrency so foreground chat does not wait behind a
+background `model_invoke` or second agent decode. On 16–18 GB Macs, the default uses compact 24K BasinKV
+(`pool 256 MiB`, well above the 12 MiB minimum floor) and trims the conversation cache to 512 MiB to keep
+macOS swap headroom comfortable. Pass `--mode linger --batch 1` on any Mac to switch to 1-slot `--kv q8_0`
+(24K + 1,024 MiB conversation cache on `<= 18 GB`, no BasinKV flags) for maximum single-stream speed, or
+`--mode linger-batch2` for full 32K BasinKV (`pool 320 MiB` on `<= 18 GB`). The 24–36 GB and 48+ GB tiers
+are sized from the 16 GB measurements and unified-memory headroom rules and have not been benchmarked
 separately on 24–128 GB hardware yet.
 
 **Measured on:** 16 GB Apple M4, `Qwen4-35B-A3B GSQ-RCO-IQ3_XXS`, Metal `strata-poly` (portable arm64
 Release build, 0 `i8mm`/`sme` binary opcodes):
 
-| Workload | Earlier single-buffered (`19ac538` 24K) | 24K 1-slot (`--mode linger`) | 32K 2-slot BasinKV (`--mode linger-batch2`, pool 320) |
+| Workload | Earlier single-buffered (`19ac538` 24K) | 24K 1-slot (`--mode linger --batch 1`) | 32K 2-slot BasinKV (`--mode linger-batch2`, pool 320) |
 | --- | --- | --- | --- |
 | Routed experts in VRAM | 4,926–4,927 / 10,496 (5.3 GiB) | **4,955–4,957 / 10,496 (5.4 GiB)** | 4,393 / 10,496 (4.7 GiB) |
 | Process footprint (`top`) | 7.35–7.78 GiB | **7.01–7.39 GiB** | 6.66–6.96 GiB |
