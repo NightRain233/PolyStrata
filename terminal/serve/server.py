@@ -1061,7 +1061,7 @@ def poly_prefill_ttft_args(cfg: dict, args: list[str]) -> list[str]:
     if bias_on or has_bias_flag:
         bias_max = cfg.get("prefill_cache_bias_max")
         if (isinstance(bias_max, int) and not isinstance(bias_max, bool)
-                and 32 <= bias_max <= 4096 and not has_max_flag):
+                and (bias_max == 0 or 32 <= bias_max <= 1048576) and not has_max_flag):
             out += ["--prefill-cache-bias-max", str(bias_max)]
     if cfg.get("prefill_prefetch") is True and "--prefill-prefetch" not in args:
         out.append("--prefill-prefetch")
@@ -12403,8 +12403,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                     help="opt-in strata-poly short-increment prefill cache bias in [0, 16] (also "
                          "\"prefill_cache_bias\" in the config; default 0 = off)")
     ap.add_argument("--prefill-cache-bias-max", type=int, default=None, metavar="N",
-                    help="opt-in strata-poly max unread prompt tokens for --prefill-cache-bias, 32..4096 (also "
-                         "\"prefill_cache_bias_max\" in the config; default 256)")
+                    help="opt-in strata-poly max unread prompt tokens for --prefill-cache-bias, 0 (unlimited) or "
+                         "32..1048576 (also \"prefill_cache_bias_max\" in the config; default 256)")
     ap.add_argument("--prefill-prefetch", action="store_true", default=False,
                     help="opt-in strata-poly async page prefetch advisory for cold prefill experts (also "
                          "\"prefill_prefetch\": true in the config; default off)")
@@ -12545,8 +12545,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         cfg_overrides["prefill_cache_bias"] = a.prefill_cache_bias
         cfg_overrides["_cli_prefill_cache_bias"] = True
     if a.prefill_cache_bias_max is not None:
-        if not 32 <= a.prefill_cache_bias_max <= 4096:
-            ap.error("--prefill-cache-bias-max must be in 32..4096")
+        if a.prefill_cache_bias_max != 0 and not 32 <= a.prefill_cache_bias_max <= 1048576:
+            ap.error("--prefill-cache-bias-max must be 0 (unlimited) or in 32..1048576")
         cfg_overrides["prefill_cache_bias_max"] = a.prefill_cache_bias_max
         cfg_overrides["_cli_prefill_cache_bias_max"] = True
     if a.prefill_prefetch:

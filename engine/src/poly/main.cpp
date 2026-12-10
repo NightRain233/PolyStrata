@@ -3401,6 +3401,9 @@ void usage() {
                  "                         (STRATA_POLY_EXPERT_TILES=0: a launch a run of slots again)\n"
                  "  --skip-weight F        in place of --tail-skip: an expert outside VRAM that every token of a\n"
                  "                         window weighs under F of its experts' weight is left out (default 0 = off)\n"
+                 "  --prefill-skip-weight F  opt-in prefill tail cold-expert pruning threshold in [0, 1) (default -1:\n"
+                 "                         inherit --skip-weight only while --prefill-cache-bias is active; 0: off;\n"
+                 "                         >0: prune cold rank >= max(2, cache-bias-from-rank) on all batched prefills)\n"
                  "  --tail-renorm          opt-in: renormalize surviving experts' weights after --skip-weight /\n"
                  "                         --tail-skip / --route-top pruning to preserve original routing weight sum\n"
                  "                         (--no-tail-renorm turns it off; STRATA_TAIL_RENORM=1 overrides)\n"
@@ -3411,7 +3414,7 @@ void usage() {
                  "  --prefill-cache-bias F qwen35moe and qwen4exp: opt-in short-increment prefill cache bias in [0, 16]\n"
                  "                         added to VRAM-resident experts when a request's total unread prompt tokens\n"
                  "                         are <= --prefill-cache-bias-max; weights stay unbiased (default 0 = off)\n"
-                 "  --prefill-cache-bias-max N  max unread prompt tokens for --prefill-cache-bias, 32..4096 (default 256)\n"
+                 "  --prefill-cache-bias-max N  max unread prompt tokens for --prefill-cache-bias, 0 (unlimited) or 32..1048576 (default 256)\n"
                  "  --prefill-prefetch     opt-in async page prefetch advisory (macOS F_RDADVISE / POSIX madvise) for\n"
                  "                         the first upcoming cold-expert staging round in prefill (default off)\n"
                  "  --cache-bias-from-rank K  qwen35moe and qwen4exp: keep the top K expert slots (0..K-1) completely\n"
@@ -3696,6 +3699,19 @@ int main(int argc, char** argv) {
         else if (a == "--prompt-int8") o.prompt_int8 = 1;
         else if (a == "--no-prompt-int8") o.prompt_int8 = 0;
         else if (a == "--skip-weight") o.skip_weight = (float) std::atof(val());
+        else if (a == "--prefill-skip-weight") {
+            const char* raw = val();
+            char* end = nullptr;
+            const float x = std::strtof(raw, &end);
+            if (end == raw || *end != '\0' || !std::isfinite(x) ||
+                !(x == -1.f || (x >= 0.f && x < 1.f))) {
+                std::fprintf(stderr,
+                             "strata-poly: --prefill-skip-weight %s: expected -1 (default) or a finite number in [0, 1)\n",
+                             raw);
+                return 2;
+            }
+            o.prefill_skip_weight = x;
+        }
         else if (a == "--tail-renorm") o.tail_renorm = true;
         else if (a == "--no-tail-renorm") o.tail_renorm = false;
         else if (a == "--cache-bias") o.cache_bias = (float) std::atof(val());
@@ -3713,9 +3729,11 @@ int main(int argc, char** argv) {
             const char* raw = val();
             char* end = nullptr;
             const long x = std::strtol(raw, &end, 10);
-            if (end == raw || *end != '\0' || x < Engine::kPrefillBiasMinTokens || x > 4096) {
-                std::fprintf(stderr, "strata-poly: --prefill-cache-bias-max %s: expected an integer in %d..4096\n",
-                             raw, Engine::kPrefillBiasMinTokens);
+            if (end == raw || *end != '\0' ||
+                (x != 0 && (x < Engine::kPrefillBiasMinTokens || x > Engine::kPrefillBiasMaxTokens))) {
+                std::fprintf(stderr,
+                             "strata-poly: --prefill-cache-bias-max %s: expected 0 (unlimited) or an integer in %d..%d\n",
+                             raw, Engine::kPrefillBiasMinTokens, Engine::kPrefillBiasMaxTokens);
                 return 2;
             }
             o.prefill_cache_bias_max = (int) x;
@@ -3970,6 +3988,16 @@ int main(int argc, char** argv) {
                          o.tail_skip, o.tail_skip + 1, engine.tail_renorm() ? "; tail-renorm on" : "");
         else if (engine.tail_renorm() && o.route_top > 0)
             std::fprintf(stderr, "strata-poly: route top %d with tail-renorm on\n", o.route_top);
+        if (o.prefill_skip_weight >= 0.f) {
+            if (o.prefill_skip_weight > 0.f)
+                std::fprintf(stderr,
+                             "strata-poly: prefill skip weight %.3f: cold experts at rank >= %d under %.1f%% weight "
+                             "pruned on all batched prefills%s\n",
+                             o.prefill_skip_weight, std::max(2, o.cache_bias_from_rank),
+                             100.0 * o.prefill_skip_weight, engine.tail_renorm() ? "; tail-renorm on" : "");
+            else
+                std::fprintf(stderr, "strata-poly: prefill skip weight 0: prefill tail cold pruning disabled\n");
+        }
         if (o.defer_rank >= 0)
             std::fprintf(stderr, "strata-poly: expert deferral rank %d: CPU-missed experts ranked >= %d in decode/"
                                  "verify overlap asynchronously with the next layer (STRATA_DEFER_RANK=-1 turns it off)\n",

@@ -1881,6 +1881,47 @@ size_t Engine::metal_small_ram_cap_for(uint64_t total_ram, uint64_t swap_used_by
     return std::max(floor, trimmed);
 }
 
+bool Engine::metal_swap_is_growing(const MetalVmStats& vm, uint64_t prev_swap_bytes,
+                                   uint64_t low_swap_bytes) noexcept {
+    const bool has_prev = vm.valid && prev_swap_bytes != UINT64_MAX;
+    if (!has_prev || vm.swap_used_bytes < kMetalSwapPressureBytes) return false;
+    const bool jumped = vm.swap_used_bytes > prev_swap_bytes &&
+                        (vm.swap_used_bytes - prev_swap_bytes) > kMetalSwapJumpBytes;
+    const bool crept = low_swap_bytes != UINT64_MAX && vm.swap_used_bytes > low_swap_bytes &&
+                       (vm.swap_used_bytes - low_swap_bytes) > kMetalSwapCreepBytes;
+    return jumped || crept;
+}
+
+bool Engine::metal_pool_reseed_allowed(
+    bool rekeep_backed_off,
+    size_t avail_bytes,
+    size_t host_min_free_bytes,
+    uint64_t total_ram,
+    const MetalVmStats& vm,
+    uint64_t prev_swap_bytes,
+    uint64_t low_swap_bytes,
+    const char** reason_out) noexcept {
+    const auto deny = [&](const char* why) noexcept {
+        if (reason_out) *reason_out = why;
+        return false;
+    };
+    if (rekeep_backed_off) return deny("rekeep-shrunk");
+    if (host_min_free_bytes > 0 && avail_bytes > 0 && avail_bytes < host_min_free_bytes)
+        return deny("low-ram");
+    if (metal_swap_is_growing(vm, prev_swap_bytes, low_swap_bytes)) return deny("swap-growing");
+    if (vm.swap_used_bytes >= kMetalCalmSwapCeilingBytes) return deny("swap>=6.5GiB");
+    if (total_ram > 0 && vm.valid) {
+        const uint64_t wired_limit = (total_ram / 100) * 55 + ((total_ram % 100) * 55) / 100;
+        const uint64_t pressure_limit = (total_ram / 100) * 65 + ((total_ram % 100) * 65) / 100;
+        const uint64_t pinned_or_compressed =
+            vm.wired_bytes > UINT64_MAX - vm.compressor_bytes ? UINT64_MAX : vm.wired_bytes + vm.compressor_bytes;
+        if (vm.wired_bytes > wired_limit || pinned_or_compressed > pressure_limit)
+            return deny("vm-pressure");
+    }
+    if (reason_out) *reason_out = nullptr;
+    return true;
+}
+
 Engine::MetalVmStats Engine::metal_vm_stats() const {
     MetalVmStats st{};
 #if defined(__APPLE__)
@@ -2153,11 +2194,7 @@ bool Engine::metal_mind_memory() {
     const size_t host_reserve = metal_host_reserve();
     const uint64_t total_ram = metal_host_total_bytes();
     const MetalVmStats vm = metal_vm_stats();
-    const bool has_prev_swap = vm.valid && metal_swap_prev_bytes_ != UINT64_MAX;
-    const bool swap_growing = has_prev_swap && vm.swap_used_bytes >= kMetalSwapPressureBytes &&
-        (vm.swap_used_bytes > metal_swap_prev_bytes_ + kMetalSwapJumpBytes ||
-         (metal_swap_low_bytes_ != UINT64_MAX &&
-          vm.swap_used_bytes > metal_swap_low_bytes_ + kMetalSwapCreepBytes));
+    const bool swap_growing = metal_swap_is_growing(vm, metal_swap_prev_bytes_, metal_swap_low_bytes_);
     if (vm.valid) {
         metal_swap_prev_bytes_ = vm.swap_used_bytes;
         metal_swap_low_bytes_ = std::min(metal_swap_low_bytes_, vm.swap_used_bytes);
@@ -4106,6 +4143,70 @@ void Engine::reset_call_state() {
 }
 
 #if defined(STRATA_GPU_METAL)
+bool Engine::parse_metal_stage_sort_env(const char* raw) {
+    if (!raw || !*raw) return false;
+    std::string s(raw);
+    for (char& c : s) c = (char) std::tolower((unsigned char) c);
+    if (s == "0" || s == "false" || s == "off") return false;
+    if (s == "1" || s == "true" || s == "on") return true;
+    throw std::runtime_error(std::string("invalid STRATA_METAL_STAGE_SORT (expected 0/1/on/off): ") + raw);
+}
+
+int Engine::parse_metal_stagers_env(const char* raw) {
+    if (!raw || !*raw) return 4;
+    char* end = nullptr;
+    const long v = std::strtol(raw, &end, 10);
+    if (end == raw || *end != '\0' || v < 1 || v > 16)
+        throw std::runtime_error(std::string("invalid STRATA_METAL_STAGERS (expected integer in 1..16): ") + raw);
+    return (int) v;
+}
+
+void Engine::metal_stage_copy(const Layer& L, int il, const int32_t* experts, int m, uint8_t* dst, Workers& pool,
+                              std::vector<StageCopyItem>& scratch_order) const {
+    const size_t step = L.gu_step, down_at = pad((size_t) m * step);
+    const auto put = [&](void* to, const void* src, size_t bytes) {
+        if (stream_stage_) stage_copy_streaming(to, src, bytes);
+        else std::memcpy(to, src, bytes);
+    };
+    const auto copy_piece = [&](size_t j, size_t e, int phase) {
+        const uint8_t* in = pool_has(il, (int) e);
+        const bool mapped = (!pool_ && opt_.ram_experts_mib < 0 && !bounded_pinned_) ||
+                            (!kept_.empty() && kept_[(size_t) il * n_expert_ + e]);
+        const auto get = [&](uint8_t* to, const uint8_t* src, size_t n, size_t off) {
+            if (in) put(to, in + off, n);
+            else if (mapped || !read_file(to, src, n)) put(to, src, n);
+        };
+        if (phase == 0) get(dst + j * step, L.exp_gate + e * L.gu_stride, L.gu_bytes, 0);
+        else if (phase == 1) get(dst + j * step + L.gu_bytes, L.exp_up + e * L.u_stride, L.u_bytes, L.gu_bytes);
+        else get(dst + down_at + j * L.d_bytes, L.exp_down + e * L.d_bytes, L.d_bytes, L.gu2());
+    };
+    if (m > 0) {
+        if (metal_stage_sort_) {
+            scratch_order.clear();
+            scratch_order.reserve((size_t) m);
+            for (int j = 0; j < m; ++j) scratch_order.push_back({experts[j], j});
+            std::sort(scratch_order.begin(), scratch_order.end(), [](const StageCopyItem& a, const StageCopyItem& b) {
+                return a.expert != b.expert ? a.expert < b.expert : a.j < b.j;
+            });
+            const StageCopyItem* const ord = scratch_order.data();
+            const auto copy_sorted = [&](int i) {
+                const int phase = i / m;
+                const StageCopyItem& item = ord[i % m];
+                copy_piece((size_t) item.j, (size_t) item.expert, phase);
+            };
+            pool.run(3 * m, copy_sorted);
+        } else {
+            const auto copy = [&](int i) {
+                const size_t j = (size_t) i / 3, e = (size_t) experts[j];
+                copy_piece(j, e, i % 3);
+            };
+            pool.run(3 * m, copy);
+        }
+    }
+    std::memset(dst + down_at + (size_t) m * L.d_bytes, 0, kTail);
+    std::atomic_thread_fence(std::memory_order_release);
+}
+
 void Engine::metal_stage_loop() {
     lower_background_thread_priority();
     for (;;) {
@@ -4126,29 +4227,8 @@ void Engine::metal_stage_loop() {
             const Layer& L = *job.L;
             const int il = job.il;
             const int m = (int) job.experts.size();
-            const int32_t* const experts = job.experts.data();
             uint8_t* const dst = static_cast<uint8_t*>(gpu::host_view(stage_ + (size_t) job.slot * ring_stride_));
-            const size_t step = L.gu_step, down_at = pad((size_t) m * step);
-            const auto put = [&](void* to, const void* src, size_t bytes) {
-                if (stream_stage_) stage_copy_streaming(to, src, bytes);
-                else std::memcpy(to, src, bytes);
-            };
-            const auto copy = [&](int i) {
-                const size_t j = (size_t) i / 3, e = (size_t) experts[j];
-                const uint8_t* in = pool_has(il, (int) e);
-                const bool mapped = (!pool_ && opt_.ram_experts_mib < 0 && !bounded_pinned_) ||
-                                    (!kept_.empty() && kept_[(size_t) il * n_expert_ + e]);
-                const auto get = [&](uint8_t* to, const uint8_t* src, size_t n, size_t off) {
-                    if (in) put(to, in + off, n);
-                    else if (mapped || !read_file(to, src, n)) put(to, src, n);
-                };
-                if (i % 3 == 0) get(dst + j * step, L.exp_gate + e * L.gu_stride, L.gu_bytes, 0);
-                else if (i % 3 == 1) get(dst + j * step + L.gu_bytes, L.exp_up + e * L.u_stride, L.u_bytes, L.gu_bytes);
-                else get(dst + down_at + j * L.d_bytes, L.exp_down + e * L.d_bytes, L.d_bytes, L.gu2());
-            };
-            if (m > 0) stagers_->run(3 * m, copy);
-            std::memset(dst + down_at + (size_t) m * L.d_bytes, 0, kTail);
-            std::atomic_thread_fence(std::memory_order_release);
+            metal_stage_copy(L, il, job.experts.data(), m, dst, *stagers_, mstage_order_);
         } catch (...) {
             err = std::current_exception();
         }
@@ -4173,7 +4253,7 @@ void Engine::metal_stage_launch(const Layer& L, int il, const int32_t* ex, int m
         mstage_need_ev_free_ = false;
         mstage_ev_recorded_[0] = mstage_ev_recorded_[1] = false;
     }
-    if (!stagers_) stagers_ = std::make_unique<Workers>(4);
+    if (!stagers_) stagers_ = std::make_unique<Workers>(metal_stagers_);
     if (!host_dropped_.empty()) {
         for (int j = 0; j < m; ++j) clear_host_dropped(il, (size_t) ex[j]);
     }
@@ -4696,6 +4776,8 @@ void Engine::load(const Options& o) {
     if (opt_.route_top < 0) throw std::runtime_error("--route-top cannot be negative");
     if (!(opt_.skip_weight >= 0.f && opt_.skip_weight < 1.f))
         throw std::runtime_error("--skip-weight is a share of a token's experts' weight: 0 (off) up to below 1");
+    if (!(opt_.prefill_skip_weight == -1.f || (opt_.prefill_skip_weight >= 0.f && opt_.prefill_skip_weight < 1.f)))
+        throw std::runtime_error("--prefill-skip-weight must be -1 (default/inherit) or a share in [0, 1)");
     if (const char* v = std::getenv("STRATA_POOL_UNCACHED"); v && *v) {
         std::string s(v);
         for (char& c : s) c = (char) std::tolower((unsigned char) c);
@@ -4710,17 +4792,20 @@ void Engine::load(const Options& o) {
         else if (s == "0" || s == "false" || s == "off") opt_.tail_renorm = false;
         else throw std::runtime_error(std::string("invalid STRATA_TAIL_RENORM (expected 0/1/on/off): ") + v);
     }
-    if (opt_.tail_renorm && opt_.skip_weight <= 0.f && opt_.tail_skip == 0 && opt_.route_top == 0) {
+    if (opt_.tail_renorm && opt_.skip_weight <= 0.f && opt_.prefill_skip_weight <= 0.f &&
+        opt_.tail_skip == 0 && opt_.route_top == 0) {
         std::fprintf(stderr,
-                     "strata-poly: --tail-renorm enabled without --skip-weight, --tail-skip, or --route-top (no-op)\n");
+                     "strata-poly: --tail-renorm enabled without --skip-weight, --prefill-skip-weight, "
+                     "--tail-skip, or --route-top (no-op)\n");
     }
     if (!(opt_.cache_bias >= 0.f && opt_.cache_bias <= 16.f))
         throw std::runtime_error("--cache-bias is added to a router score: 0 (off) up to 16");
     if (!(opt_.prefill_cache_bias >= 0.f && opt_.prefill_cache_bias <= 16.f))
         throw std::runtime_error("--prefill-cache-bias is added to a router score: 0 (off) up to 16");
-    if (opt_.prefill_cache_bias_max < kStageRows || opt_.prefill_cache_bias_max > 4096)
-        throw std::runtime_error("--prefill-cache-bias-max must be between " + std::to_string(kStageRows) +
-                                 " and 4096");
+    if (opt_.prefill_cache_bias_max != 0 &&
+        (opt_.prefill_cache_bias_max < kStageRows || opt_.prefill_cache_bias_max > kPrefillBiasMaxTokens))
+        throw std::runtime_error("--prefill-cache-bias-max must be 0 (unlimited) or between " +
+                                 std::to_string(kStageRows) + " and " + std::to_string(kPrefillBiasMaxTokens));
     if (opt_.cache_bias_from_rank < 0)
         throw std::runtime_error("--cache-bias-from-rank cannot be negative");
     if (!(opt_.consensus_bias >= 0.f && opt_.consensus_bias <= 16.f))
@@ -4786,6 +4871,14 @@ void Engine::load(const Options& o) {
     if (const char* v = std::getenv("STRATA_METAL_STAGE_RING"); v && *v) opt_.stage_ring = v[0] != '0' ? 1 : 0;
     if (const char* v = std::getenv("STRATA_METAL_MUL_AT"); v && std::strcmp(v, "1") == 0)
         metal_mul_at_ = true;
+    metal_stage_sort_ = parse_metal_stage_sort_env(std::getenv("STRATA_METAL_STAGE_SORT"));
+    metal_stagers_ = parse_metal_stagers_env(std::getenv("STRATA_METAL_STAGERS"));
+    if (metal_stage_sort_ || metal_stagers_ != 4)
+        std::fprintf(stderr, "strata-poly: Metal staging opt: stage_sort=%s stagers=%d\n",
+                     metal_stage_sort_ ? "on" : "off", metal_stagers_);
+#if defined(STRATA_HAS_METAL_SME)
+    (void) read_sme_prefill_env();   // fail fast at load on invalid STRATA_METAL_SME_LONG
+#endif
 #endif
     // STRATA_METAL_SWAP_ADAPTIVE=1: --swap-adaptive (0 forces off)
     if (const char* v = std::getenv("STRATA_METAL_SWAP_ADAPTIVE"); v && *v) {
@@ -7080,19 +7173,31 @@ std::vector<uint8_t> Engine::ram_keep(const std::vector<float>* lately) const {
 void Engine::rekeep() {
     rekeep_backed_off_ = false;
     if (bounded_pinned_ || opt_.lock_experts || (opt_.ram_experts_mib >= 0 && !pool_)) return;
-    if (host_min_free_bytes_ > 0) {
-        const size_t avail =
 #if defined(STRATA_GPU_METAL)
-            (size_t) metal_host_available().value_or(0);
+    // Thread affinity: rekeep()/pool_reseed() run on the single engine thread (same thread as main.cpp's
+    // mind_vram() in Session::run() and serve()), so reading metal_swap_{prev,low}_bytes_ is race-free;
+    // never mutate them here so metal_mind_memory()'s swap-growth baseline stays untouched.
+    const uint64_t total_ram = metal_host_total_bytes();
+    const MetalVmStats vm = metal_vm_stats();
+    const size_t avail =
+        (size_t) (metal_small_ram_cap() != SIZE_MAX ? metal_small_ram_host_avail() : metal_host_available())
+            .value_or(0);
+    if (!metal_pool_reseed_allowed(/*rekeep_backed_off=*/false, avail, host_min_free_bytes_, total_ram, vm,
+                                   metal_swap_prev_bytes_, metal_swap_low_bytes_)) {
+        rekeep_backed_off_ = true;
+        shrink_host_ram();
+        return;
+    }
 #else
-            ram_available();
-#endif
+    if (host_min_free_bytes_ > 0) {
+        const size_t avail = ram_available();
         if (avail > 0 && avail < host_min_free_bytes_) {
             rekeep_backed_off_ = true;
             shrink_host_ram();
             return;
         }
     }
+#endif
     if (pool_uncached_) return;   // kept_ is intentionally empty; pool_reseed() handles uncached pool refresh
     std::vector<uint8_t> was = ram_keep(&prompt_use_);
     {
@@ -7172,29 +7277,44 @@ void Engine::pool_fill() {
 // missed 4.5 experts a token, and waiting for them was the CPU's whole extra time.
 void Engine::pool_reseed() {
     prompt_rows_ = 0;
+    last_pool_reseed_fills_ = 0;
+    last_pool_reseed_bytes_ = 0;
     const bool backed_off = std::exchange(rekeep_backed_off_, false);
+#if defined(STRATA_GPU_METAL)
+    // Thread affinity: runs on the same single engine thread as mind_vram() (main.cpp Session::run / serve).
+    // Read-only on metal_swap_{prev,low}_bytes_ so metal_mind_memory()'s baseline is never altered.
+    const uint64_t total_ram = metal_host_total_bytes();
+    const MetalVmStats vm = metal_vm_stats();
     const size_t avail =
-#if defined(STRATA_GPU_METAL)
-        (size_t) metal_host_available().value_or(0);
-#else
-        ram_available();
-#endif
-    const bool low_ram = host_min_free_bytes_ > 0 && avail > 0 && avail < host_min_free_bytes_;
-#if defined(STRATA_GPU_METAL)
-    const bool severe_swap = metal_vm_stats().swap_used_bytes >= kMetalSevereSwapBytes;
-#else
-    constexpr bool severe_swap = false;
-#endif
-    if (backed_off || low_ram || severe_swap) {
+        (size_t) (metal_small_ram_cap() != SIZE_MAX ? metal_small_ram_host_avail() : metal_host_available())
+            .value_or(0);
+    const char* skip_reason = nullptr;
+    const bool allowed = metal_pool_reseed_allowed(backed_off, avail, host_min_free_bytes_, total_ram, vm,
+                                                   metal_swap_prev_bytes_, metal_swap_low_bytes_, &skip_reason);
+    if (!allowed) {
         ++pool_reseed_skips_;
         std::fill(prompt_use_.begin(), prompt_use_.end(), 0.f);
         std::fprintf(stderr,
                      "strata-poly: skipping pool_reseed under host memory pressure "
-                     "(avail=%zu MiB, floor=%zu MiB%s%s)\n",
-                     avail >> 20, (size_t) (host_min_free_bytes_ >> 20), backed_off ? ", rekeep-shrunk" : "",
-                     severe_swap ? ", swap>=4GiB" : "");
+                     "(avail=%zu MiB, floor=%zu MiB, swap=%.2f GiB, reason=%s)\n",
+                     avail >> 20, (size_t) (host_min_free_bytes_ >> 20),
+                     double(vm.swap_used_bytes) / double(uint64_t(1) << 30),
+                     skip_reason ? skip_reason : "pressure");
         return;
     }
+#else
+    const size_t avail = ram_available();
+    const bool low_ram = host_min_free_bytes_ > 0 && avail > 0 && avail < host_min_free_bytes_;
+    if (backed_off || low_ram) {
+        ++pool_reseed_skips_;
+        std::fill(prompt_use_.begin(), prompt_use_.end(), 0.f);
+        std::fprintf(stderr,
+                     "strata-poly: skipping pool_reseed under host memory pressure "
+                     "(avail=%zu MiB, floor=%zu MiB%s)\n",
+                     avail >> 20, (size_t) (host_min_free_bytes_ >> 20), backed_off ? ", rekeep-shrunk" : "");
+        return;
+    }
+#endif
     const size_t ne = (size_t) n_expert_;
     std::vector<std::pair<float, size_t>> cands;
     for (size_t il = 0; il < layers_.size(); ++il)
@@ -7225,16 +7345,28 @@ void Engine::pool_reseed() {
         size_t x;
         PoolRead r;
     };
+    const size_t fill_budget =
+        (host_min_free_bytes_ > 0 && avail > 0)
+            ? (avail > host_min_free_bytes_ ? avail - host_min_free_bytes_ : size_t(0))
+            : SIZE_MAX;
+    size_t fill_bytes = 0;
+    size_t skipped_budget = 0;
     std::vector<Fill> fills;
     for (size_t k = 0; k < want; ++k) {
         const size_t x = cands[k].second, c = pool_size_of_[x / ne];
         if (room[c] == 0) continue;
-        --room[c];
         if (pool_of_[x] >= 0) {
+            --room[c];
             pool_prot_[(size_t) pool_of_[x]] = 1;
             continue;
         }
         if (free[c].empty()) continue;
+        const size_t slot_b = pool_sizes_[c].bytes;
+        if (slot_b > fill_budget - fill_bytes) {
+            ++skipped_budget;
+            continue;
+        }
+        --room[c];
         const size_t v = free[c].back();
         free[c].pop_back();
         if (pool_who_[v] >= 0) pool_of_[(size_t) pool_who_[v]] = -1;
@@ -7242,9 +7374,24 @@ void Engine::pool_reseed() {
         pool_of_[x] = (int32_t) v;
         pool_prot_[v] = 1;
         pool_tick_[v] = pool_ref_[v] = 0;
+        fill_bytes += slot_b;
         fills.push_back({x, {x % ne, (int32_t) v, false}});
     }
-    workers_->run((int) fills.size(), [&](int t) { pool_read(layers_[fills[(size_t) t].x / ne], fills[(size_t) t].r); });
+    last_pool_reseed_fills_ = fills.size();
+    last_pool_reseed_bytes_ = fill_bytes;
+    if (!fills.empty()) {
+        workers_->run((int) fills.size(), [&](int t) { pool_read(layers_[fills[(size_t) t].x / ne], fills[(size_t) t].r); });
+    }
+#if defined(STRATA_GPU_METAL)
+    if (!fills.empty() || skipped_budget > 0) {
+        std::fprintf(stderr,
+                     "strata-poly: pool_reseed filled %zu experts (%zu MiB%s; avail=%zu MiB, floor=%zu MiB)\n",
+                     fills.size(), fill_bytes >> 20, skipped_budget > 0 ? ", capped by RAM floor" : "",
+                     avail >> 20, (size_t) (host_min_free_bytes_ >> 20));
+    }
+#else
+    (void) skipped_budget;
+#endif
     for (const Fill& f : fills)
         if (!f.r.ok) {
             pool_of_[f.x] = -1;
@@ -7580,7 +7727,7 @@ void Engine::route_host_batch(const Layer& L, int il, int at, int m, bool allow_
 bool Engine::prefill_bias_active(int n) const {
     return opt_.prefill_cache_bias > 0.f && !all_cached() && !block_pass_ && !in_step_ &&
            n >= moe_stage_min_rows() && prefill_request_tokens_ > 0 &&
-           prefill_request_tokens_ <= opt_.prefill_cache_bias_max;
+           (opt_.prefill_cache_bias_max == 0 || prefill_request_tokens_ <= opt_.prefill_cache_bias_max);
 }
 
 bool Engine::moe_rows_ahead(int n) const {
@@ -7662,8 +7809,14 @@ void Engine::route_prefill_cached(const Layer& L, int il, const float* scores, i
     for (int k = 0; k < n_used_; ++k) w[k] /= denom;
 }
 
-int64_t Engine::prune_prefill_tail_cold(const Layer& L, int il, int n, int32_t* ids, float* w) const {
-    if (opt_.skip_weight <= 0.f || n <= 0 || n_used_ <= 0) return 0;
+float Engine::effective_prefill_skip_weight(bool pbias) const noexcept {
+    if (opt_.prefill_skip_weight >= 0.f) return opt_.prefill_skip_weight;
+    return pbias ? opt_.skip_weight : 0.f;
+}
+
+int64_t Engine::prune_prefill_tail_cold(const Layer& L, int il, int n, int32_t* ids, float* w, float threshold) const {
+    const float cut = threshold >= 0.f ? threshold : opt_.skip_weight;
+    if (cut <= 0.f || n <= 0 || n_used_ <= 0) return 0;
     // Never drop Top-2 ranks (0, 1) or any rank below cache_bias_from_rank.
     const int min_rank = std::max(2, opt_.cache_bias_from_rank);
     if (min_rank >= n_used_) return 0;
@@ -7693,7 +7846,7 @@ int64_t Engine::prune_prefill_tail_cold(const Layer& L, int il, int n, int32_t* 
             const int id = tid[k];
             const float rk = raw_prob(id, tw[k]);
             const float rel = rk / w_orig;
-            if (id >= 0 && id < n_expert_ && !L.slot[(size_t) id] && rel < opt_.skip_weight && kept_cnt > 0) {
+            if (id >= 0 && id < n_expert_ && !L.slot[(size_t) id] && rel < cut && kept_cnt > 0) {
                 tid[k] = -1;
                 tw[k] = 0.f;
                 pruned = true;
@@ -9514,26 +9667,7 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
         const int il = (int) (&L - layers_.data());
         if (!host_dropped_.empty())
             for (int j = 0; j < m; ++j) clear_host_dropped(il, (size_t) experts[j]);
-        const auto put = [&](void* to, const void* src, size_t bytes) {
-            if (stream_stage_) stage_copy_streaming(to, src, bytes);
-            else std::memcpy(to, src, bytes);
-        };
-        const auto copy = [&](int i) {
-            const size_t j = (size_t) i / 3, e = (size_t) experts[j];
-            const uint8_t* in = pool_has(il, (int) e);
-            const bool mapped = (!pool_ && opt_.ram_experts_mib < 0 && !bounded_pinned_) ||
-                                (!kept_.empty() && kept_[(size_t) il * n_expert_ + e]);
-            const auto get = [&](uint8_t* to, const uint8_t* src, size_t n, size_t off) {
-                if (in) put(to, in + off, n);
-                else if (mapped || !read_file(to, src, n)) put(to, src, n);
-            };
-            if (i % 3 == 0) get(dst + j * step, L.exp_gate + e * L.gu_stride, L.gu_bytes, 0);
-            else if (i % 3 == 1) get(dst + j * step + L.gu_bytes, L.exp_up + e * L.u_stride, L.u_bytes, L.gu_bytes);
-            else get(dst + down_at + j * L.d_bytes, L.exp_down + e * L.d_bytes, L.d_bytes, L.gu2());
-        };
-        if (m > 0) (alone ? *stagers_ : *workers_).run(3 * m, copy);
-        std::memset(dst + down_at + (size_t) m * L.d_bytes, 0, kTail);
-        std::atomic_thread_fence(std::memory_order_release);
+        metal_stage_copy(L, il, experts, m, dst, alone ? *stagers_ : *workers_, stage_order_);
         mstage_need_ev_free_ = true;
         return;
     }
@@ -10384,8 +10518,17 @@ bool Engine::metal_cpu_has_sme() {
 }
 
 Engine::SmePrefillEnv Engine::parse_sme_prefill_env(const char* en, bool has_sme,
-                                                    const char* sh, const char* mr, const char* f32) {
+                                                    const char* sh, const char* mr, const char* f32,
+                                                    const char* lng) {
     SmePrefillEnv cfg;
+    bool long_req = false;
+    if (lng && *lng) {
+        std::string s(lng);
+        for (char& c : s) c = (char) std::tolower((unsigned char) c);
+        if (s == "0" || s == "false" || s == "off") long_req = false;
+        else if (s == "1" || s == "true" || s == "on") long_req = true;
+        else throw std::runtime_error(std::string("invalid STRATA_METAL_SME_LONG (expected 0/1/on/off): ") + lng);
+    }
     const auto is_auto = [](const char* s) {
         return s && (s[0] == 'a' || s[0] == 'A') && (s[1] == 'u' || s[1] == 'U') &&
                (s[2] == 't' || s[2] == 'T') && (s[3] == 'o' || s[3] == 'O') && s[4] == '\0';
@@ -10425,13 +10568,14 @@ Engine::SmePrefillEnv Engine::parse_sme_prefill_env(const char* en, bool has_sme
     }
     if (mr && *mr) cfg.min_rows = std::max(1, std::atoi(mr));
     cfg.fp32 = (f32 && f32[0] == '1' && f32[1] == '\0');
+    cfg.long_prefill = long_req;
     return cfg;
 }
 
 Engine::SmePrefillEnv Engine::read_sme_prefill_env() {
     return parse_sme_prefill_env(std::getenv("STRATA_METAL_SME_PREFILL"), metal_cpu_has_sme(),
                                  std::getenv("STRATA_METAL_SME_SHARE"), std::getenv("STRATA_METAL_SME_MIN_ROWS"),
-                                 std::getenv("STRATA_METAL_SME_FP32"));
+                                 std::getenv("STRATA_METAL_SME_FP32"), std::getenv("STRATA_METAL_SME_LONG"));
 }
 
 bool Engine::sme_prefill_eligible_for(const SmePrefillEnv& cfg, int n, bool pbias, bool ahead,
@@ -10439,6 +10583,7 @@ bool Engine::sme_prefill_eligible_for(const SmePrefillEnv& cfg, int n, bool pbia
     if (!cfg.enabled || cfg.share <= 0.0f) return false;
     if (!sme_can_dequant(gu_type) || !sme_can_dequant(u_type) || !sme_can_dequant(d_type)) return false;
     if (cfg.auto_mode) {
+        if (cfg.long_prefill && n >= 64) return true;
         return pbias && !ahead && n >= 24 && prefill_request_tokens_ > 0 && prefill_request_tokens_ <= 1024;
     }
     return n >= 64;
@@ -10461,9 +10606,20 @@ int Engine::select_sme_prefill_experts(const Layer& L, int il, const SmePrefillE
         // gpu::metal::submit(), keeping RSS flat without faulting mmap pages.
         return L.exp_gate != nullptr && L.exp_up != nullptr && L.exp_down != nullptr;
     };
+    const bool check_ahead = sme_env.share < 0.999f && n_ahead > 0;
+    if (check_ahead) {
+        sme_in_ahead_.assign((size_t) n_expert_, 0);
+        const int lim = std::min(n_ahead, (int) L.ahead.size());
+        for (int i = 0; i < lim; ++i) {
+            const int32_t ae = L.ahead[(size_t) i];
+            if (ae >= 0 && ae < n_expert_) sme_in_ahead_[(size_t) ae] = 1;
+        }
+    }
     for (int e = 0; e < n_expert_; ++e) {
         // Auto-SME NEVER steals already-VRAM-cached hot experts onto CPU.
         if (sme_env.auto_mode && L.slot[(size_t) e]) continue;
+        // Keep L.ahead experts out of SME: their staged copy is already paid/in-flight in stage_ring.
+        if (check_ahead && sme_in_ahead_[(size_t) e]) continue;
         int e_min = min_rows;
         if (sme_env.auto_mode) {
             // Cold-only auto-SME thresholds: offload RAM/pool-resident cold experts down to 2 rows
@@ -10473,9 +10629,6 @@ int Engine::select_sme_prefill_experts(const Layer& L, int il, const SmePrefillE
             e_min = std::min(min_rows, 8);
         }
         if (count_[(size_t) e] < e_min || !can_read_expert(e)) continue;
-        if (sme_env.share < 0.999f && n_ahead > 0 &&
-            std::find(L.ahead.begin(), L.ahead.begin() + n_ahead, e) != L.ahead.begin() + n_ahead)
-            continue;
         sme_cand_.push_back(e);
     }
     // Prioritize uncached cold experts first (and in auto_mode, RAM/pool-resident cold before disk-only cold),
@@ -10700,9 +10853,12 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             else route(il, sc, tok, id, wt, tmp);
         }
     });
+    // Invariant: when route_card() == true, d_ids_/d_wts_ were copied into host ids_/w at copy2() above and are
+    // never read again; every downstream GPU consumer (placement, tab_/d_w, moe_sum) uses host-pruned ids_/w.
     int64_t prefill_pruned = 0;
-    if (pbias && opt_.skip_weight > 0.f) {
-        prefill_pruned = prune_prefill_tail_cold(L, il, n, ids_.data(), w);
+    const float pf_skip = !block_pass_ ? effective_prefill_skip_weight(pbias) : 0.f;
+    if (pf_skip > 0.f && !all_cached()) {
+        prefill_pruned = prune_prefill_tail_cold(L, il, n, ids_.data(), w, pf_skip);
         stats_.tail_experts += prefill_pruned;
     }
     count_.assign((size_t) n_expert_, 0);
@@ -11499,7 +11655,11 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                 ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_slot_ready_[h], 0), "expert staging");
         }
     } else {   // the card's part on a thread of its own, and the CPU's on the workers
+#if defined(STRATA_GPU_METAL)
+        if (!stagers_) stagers_ = std::make_unique<Workers>(metal_stagers_);   // one thread copied slower than the bus
+#else
         if (!stagers_) stagers_ = std::make_unique<Workers>(4);   // one thread copied slower than the bus
+#endif
         Clock::time_point done;
         Behind behind;
         const Clock::time_point start = Clock::now();
@@ -14146,7 +14306,8 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     lock_settle();
     if (n_swap_ > 0) follow(0);
     if (opt_.prefill_cache_bias > 0.f && !all_cached() && !block_pass_ && !in_step_ &&
-        prefill_request_tokens_ > 0 && prefill_request_tokens_ <= opt_.prefill_cache_bias_max)
+        prefill_request_tokens_ > 0 &&
+        (opt_.prefill_cache_bias_max == 0 || prefill_request_tokens_ <= opt_.prefill_cache_bias_max))
         sync_prefill_bias();
     if (groups) return read_groups(marks, n_marks, turn, n);
     const size_t e_row = (size_t) n_embd_, r_row = (size_t) streams() * e_row, r_bytes = r_row * sizeof(float);
