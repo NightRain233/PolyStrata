@@ -9,6 +9,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -558,6 +559,64 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                     self.assertNotIn("--snap-dtype", cfg_ll["args"])
 
 
+class _SubwordTok(ByteTokenizer):
+    """Word/punctuation-level stand-in tokenizer (~3-4 chars/token) for testing realistic BPE-period
+    repeating cycles (e.g. 65-85 token prose + structural-tag loops)."""
+
+    _CHUNK_RE = re.compile(r"</?[A-Za-z_]+(?:=[A-Za-z_]+)?>|[A-Za-z0-9_]+|\s+|[^\sA-Za-z0-9_]+")
+
+    def __init__(self):
+        self._s2id: dict[str, int] = {}
+        self._id2s: dict[int, str] = {}
+        self._next = 1000
+
+    def _intern(self, piece: str) -> int:
+        tid = self._s2id.get(piece)
+        if tid is None:
+            tid = self._next
+            self._next += 1
+            self._s2id[piece] = tid
+            self._id2s[tid] = piece
+        return tid
+
+    def encode_marked(self, text, parse_special=False, plain=()):
+        out, marks, i = [], [], 0
+        while i < len(text):
+            matched_special = False
+            for k, s in enumerate(self.SPECIALS):
+                if (parse_special or s in self.ALWAYS) and text.startswith(s, i) and not any(
+                        a <= i < b for a, b in plain):
+                    out.append(256 + k)
+                    i += len(s)
+                    marks.append((i, len(out)))
+                    matched_special = True
+                    break
+            if matched_special:
+                continue
+            nxt = len(text)
+            for s in self.SPECIALS:
+                if parse_special or s in self.ALWAYS:
+                    pos = text.find(s, i)
+                    if pos >= 0 and pos < nxt:
+                        nxt = pos
+            seg = text[i:nxt]
+            for m in self._CHUNK_RE.finditer(seg):
+                out.append(self._intern(m.group(0)))
+            i = nxt
+        return out, marks
+
+    def decode(self, ids, errors="replace"):
+        parts = []
+        for t in ids:
+            if t >= 1000:
+                parts.append(self._id2s[t])
+            elif t >= 256:
+                parts.append(self.SPECIALS[t - 256])
+            else:
+                parts.append(bytes([t]).decode("utf-8", errors=errors))
+        return "".join(parts)
+
+
 class TestDegenerateLoopCircuitBreaker(unittest.TestCase):
     """Phase B: 3-bit malformed tool-call / orphan structural-tag loop guard + zero false-positive suite."""
 
@@ -569,9 +628,21 @@ class TestDegenerateLoopCircuitBreaker(unittest.TestCase):
             "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]},
         },
     }]
+    WRITE_TOOLS = [{
+        "type": "function",
+        "function": {
+            "name": "write",
+            "description": "Write a file",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+                "required": ["path", "content"],
+            },
+        },
+    }]
 
-    def _serve_scripted(self, reply: str, *, thinking: bool = False):
-        tok = ByteTokenizer()
+    def _serve_scripted(self, reply: str, *, thinking: bool = False, tok=None):
+        tok = tok or ByteTokenizer()
         tpl = ChatTemplate(QWEN4_TPL)
         eng = MockEngine(tok, reply, max_context=32768)
         svc = Service(eng, tok, tpl, model_name="qwen4-35b-a3b")
@@ -685,10 +756,10 @@ class TestDegenerateLoopCircuitBreaker(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
 
-        # B) Runaway repeating n-gram inside an open `<tool_call><function=bash>` call
-        open_call_prefix = "<tool_call>\n<function=bash>\n<parameter=command>\n"
-        open_call_loop = open_call_prefix + ("echo hello && " * 80)
-        svc2, httpd2, port2 = self._serve_scripted(open_call_loop)
+        # B) Malformed `<tool_call>bash>` followed by non-tag repeating text -> caught within 128 repeated tokens
+        malformed_prefix = "<tool_call>bash>\n"
+        malformed_loop = malformed_prefix + ("echo hello && " * 80)
+        svc2, httpd2, port2 = self._serve_scripted(malformed_loop)
         try:
             st, raw = self._post_raw(port2, "/v1/chat/completions", {
                 "model": "qwen4-35b-a3b",
@@ -700,13 +771,76 @@ class TestDegenerateLoopCircuitBreaker(unittest.TestCase):
             self.assertEqual(st, 200)
             body = json.loads(raw)
             self.assertEqual(body["choices"][0]["finish_reason"], "length")
-            self.assertLessEqual(body["usage"]["completion_tokens"], len(open_call_prefix) + 128)
+            self.assertLessEqual(body["usage"]["completion_tokens"], len(malformed_prefix) + 128)
             self.assertEqual(svc2.totals["degenerate_loop_aborts"], 1)
         finally:
             httpd2.shutdown()
             httpd2.server_close()
 
-        # C) Repeated reasoning inside `<think>...</think>` must NOT trigger the answering/tool-call loop guard
+        # C) Realistic Phase 3 Turn 1 P0 failure: 65-85 token prose + `</reasoning>` + `<tool_call><function=bash>`
+        #    repeating cycle WITHOUT prior malformed `<tool_call>bash>` -> caught by extended p<=128 rule at 3x period
+        sw_tok = _SubwordTok()
+        phase3_cycle = (
+            "<tool_call>\n<function=bash>\n<parameter=command>\n"
+            'teamhub message send --room general --text "Hello! How can I help you today?"\n'
+            "</reasoning>The user said \"hi\" so I should greet them warmly and send a friendly message "
+            "via teamhub right away without extra delay.\n\n"
+        )
+        cycle_len = len(sw_tok.encode(phase3_cycle, parse_special=True))
+        self.assertTrue(65 <= cycle_len <= 85, f"expected 65..85 token cycle, got {cycle_len}")
+        svc_p3, httpd_p3, port_p3 = self._serve_scripted(phase3_cycle * 30, tok=sw_tok)
+        try:
+            st, raw = self._post_raw(port_p3, "/v1/chat/completions", {
+                "model": "qwen4-35b-a3b",
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": self.BASH_TOOLS,
+                "reasoning_effort": "none",
+                "max_tokens": 4096,
+            })
+            self.assertEqual(st, 200)
+            body = json.loads(raw)
+            self.assertEqual(body["choices"][0]["finish_reason"], "length")
+            self.assertEqual(body["usage"]["completion_tokens"], 3 * cycle_len)
+            self.assertEqual(svc_p3.totals["degenerate_loop_aborts"], 1)
+        finally:
+            httpd_p3.shutdown()
+            httpd_p3.server_close()
+
+        # D) Realistic Phase 3 Turn 1 P0 failure with initial `<tool_call>bash>` AND alternating non-verbatim prose
+        #    (so it never locks into a verbatim period) -> caught early by nested malformed tool-loop guard
+        sw_tok2 = _SubwordTok()
+        alt_a = (
+            "<tool_call>\n<function=bash>\n<parameter=command>\n"
+            'teamhub message send --text "Hi there, version A"\n'
+            "</reasoning>The user greeted me with hi so let me reply cleanly via bash.\n"
+        )
+        alt_b = (
+            "<tool_call>\n<function=bash>\n<parameter=command>\n"
+            'teamhub message send --text "Hello again, version B"\n'
+            "</reasoning>I noticed the user said hello so I will send a quick response now.\n"
+        )
+        non_verbatim_p3 = "<tool_call>bash>\n" + "".join(
+            f"{alt_a if i % 2 == 0 else alt_b}note_{i}\n" for i in range(20)
+        )
+        svc_p3b, httpd_p3b, port_p3b = self._serve_scripted(non_verbatim_p3, tok=sw_tok2)
+        try:
+            st, raw = self._post_raw(port_p3b, "/v1/chat/completions", {
+                "model": "qwen4-35b-a3b",
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": self.BASH_TOOLS,
+                "reasoning_effort": "none",
+                "max_tokens": 4096,
+            })
+            self.assertEqual(st, 200)
+            body = json.loads(raw)
+            self.assertEqual(body["choices"][0]["finish_reason"], "length")
+            self.assertLess(body["usage"]["completion_tokens"], 400)
+            self.assertEqual(svc_p3b.totals["degenerate_loop_aborts"], 1)
+        finally:
+            httpd_p3b.shutdown()
+            httpd_p3b.server_close()
+
+        # E) Repeated reasoning inside `<think>...</think>` must NOT trigger the answering/tool-call loop guard
         #    and normal answer after `</think>` completes with finish_reason='stop'
         thinking_then_answer = ("step </reasoning> check\n" * 20) + "</think>All good, here is the answer."
         svc3, httpd3, port3 = self._serve_scripted(thinking_then_answer)
@@ -764,26 +898,69 @@ class TestDegenerateLoopCircuitBreaker(unittest.TestCase):
             for i in range(5)
         )
 
-        # 1) Direct DegenerateLoopGuard stress test across all valid payloads
-        for name, payload, state in (
-            ("nested_code_and_assertions", nested_code, "content"),
-            ("long_json_array", long_json, "content"),
-            ("repeated_json_content", repeated_json_content, "content"),
-            ("markdown_table", markdown_table, "content"),
-            ("html_and_zh_en_prose", html_and_prose, "content"),
-            ("valid_multi_tools", valid_multi_tools, "content"),
-            ("braces_and_indent_in_tool", ("    " * 60) + ("}" * 160) + ("|---" * 50), "call"),
-            ("valid_code_in_tool_call", nested_code, "call"),
-            ("valid_json_in_tool_call", long_json, "call"),
-            ("valid_table_in_tool_call", markdown_table, "call"),
-        ):
-            guard = DegenerateLoopGuard(tok)
-            ids = tok.encode(payload, parse_special=True)
-            for t in ids:
-                hit = guard.feed(t, tok.decode([t]), state=state)
-                self.assertIsNone(hit, f"false positive on {name}: {hit}")
+        # Valid repetitive JSON and markdown payloads inside a well-formed `write` tool call (`state="call"`)
+        repetitive_json_fixture = "[\n" + '  {"status": "pending", "retries": 0},\n' * 25 + '  {"status": "pending", "retries": 0}\n]'
+        repetitive_md_table = "| A | B | C |\n| --- | --- | --- |\n" + ("| TBD | TBD | TBD |\n" * 25)
+        docs_with_tags_in_write = "\n".join(
+            f"Example {i}: the parser ignores stray </reasoning> before a valid <tool_call> block for tool_{i}."
+            for i in range(6)
+        )
 
-        # 2) End-to-end HTTP check with valid bash tool call containing real code/JSON/table -> finish_reason='tool_calls'
+        # 1) Direct DegenerateLoopGuard stress test across all valid payloads (both byte and subword tokenizers)
+        for tok_name, active_tok in (("byte", tok), ("subword", _SubwordTok())):
+            for name, payload, state in (
+                ("nested_code_and_assertions", nested_code, "content"),
+                ("long_json_array", long_json, "content"),
+                ("repeated_json_content", repeated_json_content, "content"),
+                ("markdown_table", markdown_table, "content"),
+                ("html_and_zh_en_prose", html_and_prose, "content"),
+                ("valid_multi_tools", valid_multi_tools, "content"),
+                ("braces_and_indent_in_tool", ("    " * 60) + ("}" * 160) + ("|---" * 50), "call"),
+                ("valid_code_in_tool_call", nested_code, "call"),
+                ("valid_json_in_tool_call", long_json, "call"),
+                ("valid_table_in_tool_call", markdown_table, "call"),
+                ("valid_write_25_repeated_json_rows", repetitive_json_fixture, "call"),
+                ("valid_write_25_repeated_md_rows", repetitive_md_table, "call"),
+                ("valid_write_docs_with_tag_examples", docs_with_tags_in_write, "call"),
+            ):
+                guard = DegenerateLoopGuard(active_tok)
+                ids = active_tok.encode(payload, parse_special=True)
+                for t in ids:
+                    hit = guard.feed(t, active_tok.decode([t]), state=state)
+                    self.assertIsNone(hit, f"false positive ({tok_name}) on {name}: {hit}")
+
+        # 2) End-to-end HTTP checks for valid `write` tool calls with 25 repeated JSON objects,
+        #    25 repeated markdown rows, and docs mentioning </reasoning>/<tool_call> -> finish_reason='tool_calls'
+        for filename, content_body in (
+            ("fixtures.json", repetitive_json_fixture),
+            ("table.md", repetitive_md_table),
+            ("docs/prompt.md", docs_with_tags_in_write),
+        ):
+            write_reply = (
+                "<tool_call>\n<function=write>\n"
+                f"<parameter=path>{filename}</parameter>\n"
+                f"<parameter=content>\n{content_body}\n</parameter>\n"
+                "</function>\n</tool_call>"
+            )
+            svc_w, httpd_w, port_w = self._serve_scripted(write_reply, tok=_SubwordTok())
+            try:
+                st, raw = self._post_raw(port_w, "/v1/chat/completions", {
+                    "model": "qwen4-35b-a3b",
+                    "messages": [{"role": "user", "content": f"write {filename}"}],
+                    "tools": self.WRITE_TOOLS,
+                    "reasoning_effort": "none",
+                    "max_tokens": 4096,
+                })
+                self.assertEqual(st, 200)
+                body = json.loads(raw)
+                self.assertEqual(body["choices"][0]["finish_reason"], "tool_calls", f"false abort on {filename}")
+                self.assertEqual(len(body["choices"][0]["message"]["tool_calls"]), 1)
+                self.assertEqual(svc_w.totals["degenerate_loop_aborts"], 0)
+            finally:
+                httpd_w.shutdown()
+                httpd_w.server_close()
+
+        # 3) End-to-end HTTP check with valid bash tool call containing real code/JSON/table -> finish_reason='tool_calls'
         valid_call_reply = (
             "<tool_call>\n<function=bash>\n<parameter=command>\n"
             "cat <<'EOF'\n" + markdown_table[:800] + "\nEOF\n"

@@ -155,8 +155,11 @@ LOOP_TAIL_PERIOD = 64            # a period at most this long in that tail reads
 
 
 DEGENERATE_ORPHAN_TAG_LIMIT = 8     # consecutive orphan/malformed structural tags in answering/tool-call phase
-DEGENERATE_LOOP_WINDOW = 128        # repeating token n-gram span for runaway tool-call / structural-tag loop guard
-DEGENERATE_LOOP_MAX_PERIOD = 32     # max repeating period (<= 32 tokens -> >= 4 exact verbatim cycles in 128 tokens)
+DEGENERATE_LOOP_WINDOW = 128        # minimum repeating token span for short periods (p <= 42)
+DEGENERATE_LOOP_MAX_PERIOD = 128    # max repeating period (covers 68..78-tok 3-bit prose+tag loops)
+DEGENERATE_LOOP_MIN_CYCLES = 3      # require >= 3 exact verbatim cycles (span = max(128, 3 * p) <= 384)
+DEGENERATE_NESTED_TAG_LIMIT = 4     # nested </reasoning> + <tool_call> pairs inside an open call after malformed markup
+_DEGENERATE_LOOP_KEEP = DEGENERATE_LOOP_MAX_PERIOD * DEGENERATE_LOOP_MIN_CYCLES
 
 _ORPHAN_STRUCT_TAG_RE = re.compile(
     r"</?(?:think|reasoning|thought|tool_call)>|</(?:function|parameter|invoke)>|<tool_call>[ \t]*[^\s<>]{1,40}>",
@@ -170,6 +173,8 @@ _LOOP_STRUCT_TAG_RE = re.compile(
     r"</?(?:think|reasoning|thought|tool_call|function|parameter|invoke)\b|<function=|<parameter=",
     re.IGNORECASE,
 )
+_NESTED_THINK_CLOSE_RE = re.compile(r"</(?:think|reasoning|thought)>", re.IGNORECASE)
+_NESTED_TOOL_OPEN_RE = re.compile(r"<tool_call>", re.IGNORECASE)
 _TRIVIAL_LOOP_UNIT_RE = re.compile(r"[\s{}\[\](),:;|_\-=*#`\"'.+/\\<>]+")
 
 
@@ -200,31 +205,42 @@ class DegenerateLoopGuard:
 
     Triggers only on:
       (a) >= 8 consecutive orphan/malformed structural tags (</think>, </reasoning>, <tool_call>,
-          </tool_call>, <tool_call>bash>, </function>, </parameter>, </invoke>), or
-      (b) exact short-period repeating token n-gram (period 1..32) spanning >= 128 tokens whose
-          repeating unit either carries an LLM structural/tool tag, or repeats non-trivial content
-          inside an open tool call or after malformed <tool_call> markup.
+          </tool_call>, <tool_call>bash>, </function>, </parameter>, </invoke>),
+      (b) exact verbatim repeating token n-gram (period 1..128, span = max(128, 3 * period)) whose
+          repeating unit carries an LLM structural/tool tag (including across the cycle boundary),
+          or repeats non-trivial content after malformed `<tool_call>` markup, or
+      (c) after malformed `<tool_call>` markup, >= 4 `</reasoning>`/`</think>` closers AND >= 4 nested
+          `<tool_call>` tags inside the same unclosed tool call (catches non-verbatim alternating loops).
 
     Designed for zero false positives on valid code, nested braces, indentation, JSON arrays,
-    markdown tables, repeated test assertions, HTML/JSX tags, and Chinese/English prose."""
+    markdown tables (including valid `write` tool calls with repetitive JSON/markdown rows),
+    repeated test assertions, HTML/JSX tags, and Chinese/English prose."""
 
     def __init__(self, tok):
         self._tok = tok
         self._ids: list[int] = []
         self._text: str = ""
         self.has_malformed_tool: bool = False
+        self._in_call: bool = False
+        self._call_tail: str = ""
+        self._nested_think_closers: int = 0
+        self._nested_tool_opens: int = 0
 
     def reset(self) -> None:
         self._ids.clear()
         self._text = ""
         self.has_malformed_tool = False
+        self._in_call = False
+        self._call_tail = ""
+        self._nested_think_closers = 0
+        self._nested_tool_opens = 0
 
     def feed(self, token_id: int, piece: str, *, state: str, malformed_tool: bool = False) -> str | None:
         if state not in ("content", "call", "json", "invoke"):
             return None
         self._ids.append(token_id)
-        if len(self._ids) > DEGENERATE_LOOP_WINDOW * 2:
-            del self._ids[:-DEGENERATE_LOOP_WINDOW]
+        if len(self._ids) > _DEGENERATE_LOOP_KEEP * 2:
+            del self._ids[:-_DEGENERATE_LOOP_KEEP]
         if piece:
             self._text = (self._text + piece)[-1024:]
         if malformed_tool:
@@ -233,24 +249,62 @@ class DegenerateLoopGuard:
             if _MALFORMED_TOOL_OPEN_RE.search(self._text[-96:]):
                 self.has_malformed_tool = True
 
+        # Track nested structural-tag storms inside an unclosed tool call after malformed markup
+        if state in ("call", "json", "invoke"):
+            if not self._in_call:
+                self._in_call = True
+                self._call_tail = ""
+                self._nested_think_closers = 0
+                self._nested_tool_opens = 0
+            elif piece:
+                prev_tail = self._call_tail
+                combined = prev_tail + piece
+                if self.has_malformed_tool and ">" in piece:
+                    cut = len(prev_tail)
+                    for m in _NESTED_THINK_CLOSE_RE.finditer(combined):
+                        if m.end() > cut:
+                            self._nested_think_closers += 1
+                    for m in _NESTED_TOOL_OPEN_RE.finditer(combined):
+                        if m.end() > cut:
+                            self._nested_tool_opens += 1
+                    if (self._nested_think_closers >= DEGENERATE_NESTED_TAG_LIMIT
+                            and self._nested_tool_opens >= DEGENERATE_NESTED_TAG_LIMIT):
+                        return (f"nested_malformed_tool_loop("
+                                f"thinks={self._nested_think_closers},calls={self._nested_tool_opens})")
+                self._call_tail = combined[-32:]
+        elif self._in_call:
+            self._in_call = False
+            self._call_tail = ""
+            self._nested_think_closers = 0
+            self._nested_tool_opens = 0
+
         # (a) Consecutive orphan / malformed structural tags (only check when a tag closes)
         if ">" in piece:
             tag_run = trailing_orphan_structural_tags(self._text, DEGENERATE_ORPHAN_TAG_LIMIT)
             if tag_run >= DEGENERATE_ORPHAN_TAG_LIMIT:
                 return f"orphan_structural_tags({tag_run})"
 
-        # (b) Exact short-period token n-gram loop spanning >= 128 tokens
-        if len(self._ids) >= DEGENERATE_LOOP_WINDOW:
-            window = self._ids[-DEGENERATE_LOOP_WINDOW:]
-            last_tok = window[-1]
-            for p in range(1, DEGENERATE_LOOP_MAX_PERIOD + 1):
-                if window[-1 - p] == last_tok and window[p:] == window[:-p]:
-                    unit = self._tok.decode(window[-p:])
-                    if _LOOP_STRUCT_TAG_RE.search(unit):
-                        return f"repeating_tag_loop(period={p},tokens={DEGENERATE_LOOP_WINDOW})"
-                    if (state in ("call", "json", "invoke") or self.has_malformed_tool):
-                        if unit.strip() and not _TRIVIAL_LOOP_UNIT_RE.fullmatch(unit):
-                            return f"repeating_tool_loop(period={p},tokens={DEGENERATE_LOOP_WINDOW})"
+        # (b) Exact repeating token n-gram loop (period 1..128, span = max(128, 3 * period))
+        n_ids = len(self._ids)
+        if n_ids >= DEGENERATE_LOOP_WINDOW:
+            ids = self._ids
+            last_tok = ids[-1]
+            max_p = min(DEGENERATE_LOOP_MAX_PERIOD, n_ids // DEGENERATE_LOOP_MIN_CYCLES)
+            for p in range(1, max_p + 1):
+                if ids[-1 - p] != last_tok or ids[-1 - 2 * p] != last_tok:
+                    continue
+                span = p * DEGENERATE_LOOP_MIN_CYCLES
+                if span < DEGENERATE_LOOP_WINDOW:
+                    span = DEGENERATE_LOOP_WINDOW
+                if n_ids < span:
+                    continue
+                start = n_ids - span
+                if ids[start + p:] == ids[start:n_ids - p]:
+                    unit = self._tok.decode(ids[-p:])
+                    if _LOOP_STRUCT_TAG_RE.search(unit + unit):
+                        return f"repeating_tag_loop(period={p},tokens={span})"
+                    if self.has_malformed_tool and unit.strip() and not _TRIVIAL_LOOP_UNIT_RE.fullmatch(unit):
+                        return f"repeating_tool_loop(period={p},tokens={span})"
                     break
         return None
 
