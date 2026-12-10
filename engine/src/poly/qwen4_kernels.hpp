@@ -180,20 +180,20 @@ void q4_shexp_gate_mul(const float* w_gate, const float* xn, float* fo, int n_em
 bool q4_gr_up_gate_mean_quant(const void* w_up, int w_type, const void* lo_q8, const float* gr_xn,
                               float* out, void* out_xq, int n_embd, int hc, int hc_lr, int rows, void* stream);
 
-/// Returns true iff STRATA_METAL_GR_FUSED=1 is set in the environment (cached once).
+/// Returns true unless STRATA_METAL_GR_FUSED=0 is set in the environment (cached once, default on).
 bool q4_metal_gr_fused_enabled() noexcept;
 
 /// Workspace sizes (in floats) required for `part_buf` and `ssg_buf` in `q4_gr_fused_read`
-/// for up to `max_rows` (<= 4).
+/// for up to `max_rows` (<= 8; chunks of 4 reuse the same scratch).
 struct Q4GrFusedScratch {
     size_t part_floats = 0;
     size_t ssg_floats = 0;
 };
-Q4GrFusedScratch q4_gr_fused_scratch_size(int n_embd, int hc, int hc_lr, int max_rows = 4) noexcept;
+Q4GrFusedScratch q4_gr_fused_scratch_size(int n_embd, int hc, int hc_lr, int max_rows = 8) noexcept;
 
-/// Opt-in fully fused 2-kernel Metal Gated Residual read (and optional preceding residual write):
+/// Fully fused 2-kernel Metal Gated Residual read (and optional preceding residual write):
 /// eliminates standalone q4_gr_norm_quant / q4_gr_write_norm_quant launches and gr_xn_ / q8_ round-trips.
-/// Supports rows in 1..4, hc == 4, hc_lr == 256, n_embd > 0 && (n_embd % 32) == 0
+/// Supports rows in 1..8 (chunked in groups of up to 4), hc == 4, hc_lr == 256, n_embd > 0 && (n_embd % 32) == 0
 /// (and (n_embd % 256) == 0 when w_down_type or separate w_inj_type is Q4_K or Q6_K),
 /// and weight GGML types Q4_K (12), Q8_0 (8), Q6_K (14), BF16 (30), F16 (1).
 /// Returns true if launched, false if the caller should fall back to the stock GR path.

@@ -9004,7 +9004,7 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
     const size_t xq_row = kernels::native_q8_1_bytes(n_embd_), ff = (size_t) n_ff_exp_;
 #if defined(STRATA_GPU_METAL)
     // On Metal with 256-expert MoE, n<=2 has <3% duplicate experts (not worth the extra group pass + barrier).
-    void* const grp = (n > 2 && rr <= 64 && d_grp_) ? d_grp_ : nullptr;
+    void* const grp = (n > 2 && rr <= 256 && d_grp_) ? d_grp_ : nullptr;
 #else
     void* const grp = (n > 1 && rr <= 64 && d_grp_) ? d_grp_ : nullptr;
 #endif

@@ -238,7 +238,7 @@ int run_case(const CaseSpec& cs, std::mt19937& rng, g::Stream s, bool check_stoc
                  cs.apply, cs.has_inject, cs.separate_inj,
                  cs.n_embd, hc, hc_lr, cs.rows, eps, r_ref, inj_ref, mix_ref);
 
-    const auto sc = p::q4_gr_fused_scratch_size(cs.n_embd, hc, hc_lr, 4);
+    const auto sc = p::q4_gr_fused_scratch_size(cs.n_embd, hc, hc_lr, std::max(cs.rows, 4));
     Buffer dwd(wd.raw.size()), dwu(wu.raw.size());
     dwd.put(wd.raw.data(), wd.raw.size());
     dwu.put(wu.raw.data(), wu.raw.size());
@@ -353,11 +353,14 @@ int test_guards(g::Stream s) {
     int bad = 0;
     const int n_embd = 256, hc = 4, hc_lr = 256;
     const auto sc = p::q4_gr_fused_scratch_size(n_embd, hc, hc_lr, 4);
-    if (sc.part_floats != 4u * 260u * 4u || sc.ssg_floats != 16u) {
-        std::printf("FAIL scratch_size: got part=%zu ssg=%zu\n", sc.part_floats, sc.ssg_floats);
+    const auto sc8 = p::q4_gr_fused_scratch_size(n_embd, hc, hc_lr, 8);
+    if (sc.part_floats != 4u * 260u * 4u || sc.ssg_floats != 16u ||
+        sc8.part_floats != 4u * 260u * 4u || sc8.ssg_floats != 16u) {
+        std::printf("FAIL scratch_size: got part=%zu ssg=%zu (r8: %zu %zu)\n",
+                    sc.part_floats, sc.ssg_floats, sc8.part_floats, sc8.ssg_floats);
         ++bad;
     }
-    if (p::q4_gr_fused_scratch_size(256, 4, 256, 5).part_floats != 0 ||
+    if (p::q4_gr_fused_scratch_size(256, 4, 256, 9).part_floats != 0 ||
         p::q4_gr_fused_scratch_size(256, 2, 256, 4).part_floats != 0 ||
         p::q4_gr_fused_scratch_size(256, 4, 128, 4).part_floats != 0 ||
         p::q4_gr_fused_scratch_size(30, 4, 256, 4).part_floats != 0) {
@@ -379,9 +382,9 @@ int test_guards(g::Stream s) {
     expect_false("rows=0", p::q4_gr_fused_read(12, wd.ptr, 0, nullptr, true, 12, wu.ptr,
                                                r.as(), nullptr, nullptr, wn.as(), mix.as(), nullptr, oinj.as(),
                                                part.as(), ssg.as(), 256, 4, 256, 0, 1e-6f, s));
-    expect_false("rows=5", p::q4_gr_fused_read(12, wd.ptr, 0, nullptr, true, 12, wu.ptr,
+    expect_false("rows=9", p::q4_gr_fused_read(12, wd.ptr, 0, nullptr, true, 12, wu.ptr,
                                                r.as(), nullptr, nullptr, wn.as(), mix.as(), nullptr, oinj.as(),
-                                               part.as(), ssg.as(), 256, 4, 256, 5, 1e-6f, s));
+                                               part.as(), ssg.as(), 256, 4, 256, 9, 1e-6f, s));
     // Geometry bounds
     expect_false("hc=2", p::q4_gr_fused_read(8, wd.ptr, 0, nullptr, true, 8, wu.ptr,
                                              r.as(), nullptr, nullptr, wn.as(), mix.as(), nullptr, oinj.as(),
@@ -467,7 +470,7 @@ int test_graph_capture(std::mt19937& rng, g::Stream s) {
         dwu1.put(wu1.raw.data(), wu1.raw.size());
         Buffer dwn0(wn0), dwn1(wn1);
 
-        for (int rows : {1, 2, 4}) {
+        for (int rows : {1, 2, 4, 5, 8}) {
             auto r0 = rand_vec(size_t(rows) * hc_dim, rng, 0.7f);
             auto ao = rand_vec(size_t(rows) * n_embd, rng, 0.4f);
             auto fo = rand_vec(size_t(rows) * n_embd, rng, 0.4f);
@@ -568,7 +571,7 @@ int test_graph_capture(std::mt19937& rng, g::Stream s) {
         dwu1.put(wu1.raw.data(), wu1.raw.size());
         Buffer dwn0(wn0), dwn1(wn1);
 
-        for (int rows : {1, 2, 4}) {
+        for (int rows : {1, 2, 4, 5, 8}) {
             auto r0 = rand_vec(size_t(rows) * hc_dim, rng, 0.7f);
             auto ao = rand_vec(size_t(rows) * n_embd, rng, 0.4f);
             auto fo = rand_vec(size_t(rows) * n_embd, rng, 0.4f);
@@ -878,7 +881,7 @@ void bench_gr_fused_vs_stock(std::mt19937& rng, g::Stream s) {
         for (float& v : wn) v += 1.0f;
         Buffer dwn(wn);
 
-        for (int rows : {1, 2, 4}) {
+        for (int rows : {1, 2, 4, 8}) {
             auto r0 = rand_vec(size_t(rows) * hc_dim, rng, 0.7f);
             auto bo = rand_vec(size_t(rows) * ne, rng, 0.4f);
             auto pi = rand_vec(size_t(rows) * hc, rng, 0.5f);
@@ -930,9 +933,9 @@ int main(int argc, char** argv) {
     std::mt19937 rng(42);
     int bad = 0;
 
-    // 0) Verify env helper matches process environment
+    // 0) Verify env helper matches process environment (default ON unless STRATA_METAL_GR_FUSED=0)
     const char* env = std::getenv("STRATA_METAL_GR_FUSED");
-    const bool expect_en = (env != nullptr && std::strcmp(env, "1") == 0);
+    const bool expect_en = (env == nullptr || std::strcmp(env, "0") != 0);
     if (p::q4_metal_gr_fused_enabled() != expect_en) {
         std::printf("FAIL q4_metal_gr_fused_enabled()=%d expected %d\n",
                     int(p::q4_metal_gr_fused_enabled()), int(expect_en));
@@ -942,7 +945,7 @@ int main(int argc, char** argv) {
     // 1) Guard / fallback checks
     bad += test_guards(s);
 
-    // 2) Full weight-type matrix: Q4_K, Q8_0, Q6_K, BF16, F16 x apply={false,true} x rows={1,2,4} x quant={true,false}
+    // 2) Full weight-type matrix: Q4_K, Q8_0, Q6_K, BF16, F16 x apply={false,true} x rows={1,2,3,4,5,8} x quant={true,false}
     const int all_wt[] = {
         int(GGML_TYPE_Q4_K),
         int(GGML_TYPE_Q8_0),
@@ -952,7 +955,7 @@ int main(int argc, char** argv) {
     };
     for (int wt : all_wt) {
         for (bool apply : {false, true}) {
-            for (int rows : {1, 2, 4}) {
+            for (int rows : {1, 2, 3, 4, 5, 8}) {
                 for (bool quant : {true, false}) {
                     bad += run_case({wt, 0, wt, false, true, true, apply, quant, 512, rows}, rng, s, true);
                 }
@@ -989,9 +992,15 @@ int main(int argc, char** argv) {
         {int(GGML_TYPE_Q8_0), 0, int(GGML_TYPE_Q8_0), false, true, true, true,  true,  288, 2},
         {int(GGML_TYPE_BF16), 0, int(GGML_TYPE_BF16), false, true, true, false, true,  288, 4},
         {int(GGML_TYPE_F16),  0, int(GGML_TYPE_F16),  false, true, true, true,  false, 288, 1},
-        // Large n_embd = 4096 (r=2, cached Phase 1) and 4608 (r=1, uncached n4 > 1024 Phase 1)
+        // Large n_embd = 4096 (r=2 & r=5, uncached n4 > 512 Phase 1) and 4608 (r=1)
         {int(GGML_TYPE_Q4_K), 0, int(GGML_TYPE_Q4_K), false, true, true, true,  true,  4096, 2},
         {int(GGML_TYPE_Q8_0), 0, int(GGML_TYPE_Q6_K), false, true, true, true,  true,  4608, 1},
+        // Multi-chunk rows = 5..8 at real Qwen4 dimensions (n_embd = 2048 & 4096, mixed types, separate inj, !has_inject)
+        {int(GGML_TYPE_Q8_0), 0, int(GGML_TYPE_Q6_K), false, true, true, true,  true,  2048, 5},
+        {int(GGML_TYPE_Q4_K), 0, int(GGML_TYPE_Q4_K), false, true, true, false, true,  2048, 8},
+        {int(GGML_TYPE_Q4_K), int(GGML_TYPE_F16),  int(GGML_TYPE_Q4_K), true, true, true, true,  true, 2048, 6},
+        {int(GGML_TYPE_Q8_0), 0, int(GGML_TYPE_Q6_K), false, false, false, true, false, 2048, 8},
+        {int(GGML_TYPE_Q4_K), 0, int(GGML_TYPE_Q4_K), false, true, true, true,  true,  4096, 5},
     };
     for (const auto& cs : extra_cases) {
         bad += run_case(cs, rng, s, true);
