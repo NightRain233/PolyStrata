@@ -2133,7 +2133,9 @@ void Qwen4::gdn(Block& B, int n) {
         float* ys[2] = {qkv_gate_, beta_alpha_};
         if (!lin_mixed(ws, ys, 2, n)) {
 #if defined(STRATA_GPU_METAL)
-            gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_), q4_metal_parallel_waves_enabled());
+            const bool par_gdn = q4_metal_parallel_waves_enabled() && n < kStageRows && xq_ != nullptr &&
+                                 B.wqkv_gate.scale == 1.0f && B.beta_alpha.scale == 1.0f;
+            gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_), par_gdn);
 #endif
             lin(B.wqkv_gate, xn_, qkv_gate_, n, xq_);
             lin(B.beta_alpha, xn_, beta_alpha_, n, xq_);
@@ -3255,7 +3257,9 @@ void Qwen4::attn(Block& B, int il, int64_t pos, int n) {
     bool qkv_proj_done = false;
     bool k_rope_done = false;
     bool idx_q_rope_done = false;
-    const bool par_waves = q4_metal_parallel_waves_enabled() && n < kStageRows && xq_ != nullptr;
+    const bool par_waves = q4_metal_parallel_waves_enabled() && n < kStageRows && xq_ != nullptr &&
+                           B.wq.scale == 1.0f && B.wk.scale == 1.0f && B.wv.scale == 1.0f &&
+                           (!B.idx_block || (B.idx_k_proj.scale == 1.0f && (!use_qsa || B.idx_q_proj.scale == 1.0f)));
     if (par_waves) {
         {
             gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_), true);
@@ -4117,7 +4121,8 @@ bool Qwen4::can_sh_gu_swiglu_q8(const Layer& L, int il, int n) const {
     if (n < 1 || n > 8 || n >= kStageRows || !xq_ || !sh_q8_ || !d_sh_tables_ || !d_sh_zero_ids_) return false;
     if (!L.sh_gate.p || !L.sh_up.p || L.sh_gate.type != L.sh_up.type) return false;
     if (L.sh_gate.scale != 1.0f || L.sh_up.scale != 1.0f) return false;
-    if (!L.sh_down.p || L.sh_down.type == kTypeF32 || L.sh_down.type == kTypeBF16) return false;
+    if (!L.sh_down.p || L.sh_down.type == kTypeF32 || L.sh_down.type == kTypeBF16 || L.sh_down.scale != 1.0f)
+        return false;
     if (!dense_ || dense_bytes_ == 0) return false;
     const uintptr_t base = reinterpret_cast<uintptr_t>(dense_);
     const uintptr_t end = base + dense_bytes_;
@@ -4145,7 +4150,7 @@ bool Qwen4::launch_sh_gu_swiglu_q8(const Layer& L, int il, int n) {
 bool Qwen4::can_moe_parallel_wave(const Layer& L, int il, int n) const {
     if (!q4_metal_parallel_waves_enabled() || !opt_.metal_optimize || !L.moe) return false;
     if (!whole_rec_ || bell_ || !all_cached() || prefetch_k_ > 0 || rows_of_ || in_step_ || L.card != 1) return false;
-    if (n < 1 || n > 8 || n >= kStageRows || !can_sh_gu_swiglu_q8(L, il, n)) return false;
+    if (n < 1 || n > 8 || n >= kStageRows || L.gate_inp.scale != 1.0f || !can_sh_gu_swiglu_q8(L, il, n)) return false;
     if (!kernels::native_mmvq_ids_supported((int) L.gu_type) ||
         !kernels::native_mmvq_ids_supported((int) L.u_type) ||
         !kernels::native_mmvq_ids_supported((int) L.d_type)) {
