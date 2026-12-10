@@ -1817,6 +1817,9 @@ constexpr size_t kMetalSmallInitCushion = size_t(128) << 20;
 constexpr size_t kMetalGrowthMargin = size_t(512) << 20;
 constexpr size_t kMetalRefillCushion = size_t(256) << 20;
 constexpr size_t kMetalFastGrowthDelta = size_t(1024) << 20;
+constexpr size_t kMetalShrinkHysteresis = size_t(512) << 20;
+constexpr uint64_t kMetalSwapPressureBytes = uint64_t(2) << 30;
+constexpr uint64_t kMetalSevereSwapBytes = uint64_t(4) << 30;
 }
 
 uint64_t Engine::metal_system_ram_bytes() {
@@ -1835,15 +1838,56 @@ std::optional<uint64_t> Engine::metal_small_ram_avail_from_vm(
     std::optional<uint64_t> file_backed_avail,
     uint64_t total_ram,
     uint64_t wired_bytes,
-    uint64_t reclaimable_bytes) {
+    uint64_t reclaimable_bytes,
+    uint64_t compressor_bytes,
+    uint64_t swap_used_bytes) {
     if (!file_backed_avail || total_ram == 0) return file_backed_avail;
-    // Hard OOM / external-GPU-pressure guard: if wired pages exceed 55% of RAM, stay strictly on conservative
-    // free + file-backed availability so balanced Metal backs off before hitting IOGPU OOM.
-    const uint64_t wired_limit = (total_ram / 100) * 55 + ((total_ram % 100) * 55) / 100;
-    if (wired_bytes > wired_limit) return file_backed_avail;
-    const uint64_t non_wired = total_ram > wired_bytes ? total_ram - wired_bytes : 0;
-    const uint64_t reclaim = std::min(reclaimable_bytes, non_wired);
-    return std::min(non_wired, std::max(*file_backed_avail, reclaim));
+    // Hard OOM / swap-thrash / external-GPU-pressure guard: if wired + compressed pages exceed 55% of RAM OR
+    // macOS swap usage is >= 2 GiB, fall back strictly to conservative free + file-backed availability so balanced
+    // Metal never mistakes compressed/swapped desktop working set (inactive_count) for free RAM.
+    const uint64_t pressure_limit = (total_ram / 100) * 55 + ((total_ram % 100) * 55) / 100;
+    const uint64_t pinned_or_compressed =
+        wired_bytes > UINT64_MAX - compressor_bytes ? UINT64_MAX : wired_bytes + compressor_bytes;
+    if (pinned_or_compressed > pressure_limit || swap_used_bytes >= kMetalSwapPressureBytes)
+        return file_backed_avail;
+    const uint64_t non_pinned = total_ram > pinned_or_compressed ? total_ram - pinned_or_compressed : 0;
+    const uint64_t reclaim = std::min(reclaimable_bytes, non_pinned);
+    return std::min(non_pinned, std::max(*file_backed_avail, reclaim));
+}
+
+size_t Engine::metal_small_ram_cap_for(uint64_t total_ram, uint64_t swap_used_bytes) noexcept {
+    if (total_ram == 0 || total_ram > kMetalSmallRamBytes) return SIZE_MAX;
+    const size_t base = size_t((total_ram / 100) * 48 + ((total_ram % 100) * 48) / 100);
+    if (swap_used_bytes < kMetalSevereSwapBytes) return base;
+    // Severe-swap ceiling (>= 4 GiB swap on <= 24 GiB Mac): smoothly trim the working-set cap by 1..2 GiB down
+    // to a 30% RAM floor so Metal buffers stay resident instead of thrashing compressed in swap, while clean Macs
+    // (< 4 GiB swap) keep 100% of the full 48% cap.
+    const uint64_t trim = std::min<uint64_t>(swap_used_bytes - (uint64_t(3) << 30), uint64_t(2) << 30);
+    const size_t floor = size_t((total_ram / 100) * 30 + ((total_ram % 100) * 30) / 100);
+    const size_t trimmed = base > (size_t) trim ? base - (size_t) trim : 0;
+    return std::max(floor, trimmed);
+}
+
+Engine::MetalVmStats Engine::metal_vm_stats() const {
+    MetalVmStats st{};
+#if defined(__APPLE__)
+    vm_statistics64_data_t vs{};
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vs, &count) == KERN_SUCCESS) {
+        const uint64_t pg = (uint64_t) vm_page_size;
+        st.wired_bytes = (uint64_t) vs.wire_count * pg;
+        st.compressor_bytes = (uint64_t) vs.compressor_page_count * pg;
+        // Note: XNU already includes speculative_count inside free_count (<mach/vm_statistics.h>).
+        st.reclaimable_bytes = ((uint64_t) vs.free_count + vs.purgeable_count + vs.inactive_count) * pg;
+        st.valid = true;
+    }
+    struct xsw_usage xsu{};
+    size_t xsu_len = sizeof(xsu);
+    if (sysctlbyname("vm.swapusage", &xsu, &xsu_len, nullptr, 0) == 0 && xsu_len == sizeof(xsu)) {
+        st.swap_used_bytes = (uint64_t) xsu.xsu_used;
+    }
+#endif
+    return st;
 }
 
 std::optional<uint64_t> Engine::metal_host_available() const {
@@ -1854,20 +1898,11 @@ std::optional<uint64_t> Engine::metal_small_ram_host_avail() const {
     const auto file_backed = metal_host_available();
     const uint64_t total_ram = metal_host_total_bytes();
     if (!file_backed || total_ram == 0 || strata::core::memory_limit_bytes() > 0) return file_backed;
-#if defined(__APPLE__)
-    vm_statistics64_data_t vs{};
-    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
-    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vs, &count) != KERN_SUCCESS)
-        return file_backed;
-    const uint64_t pg = (uint64_t) vm_page_size;
-    const uint64_t wired = (uint64_t) vs.wire_count * pg;
-    // Note: XNU already includes speculative_count inside free_count (<mach/vm_statistics.h>).
-    const uint64_t reclaimable =
-        ((uint64_t) vs.free_count + vs.purgeable_count + vs.inactive_count) * pg;
-    return metal_small_ram_avail_from_vm(file_backed, total_ram, wired, reclaimable);
-#else
-    return file_backed;
-#endif
+    const MetalVmStats vm = metal_vm_stats();
+    if (!vm.valid) return file_backed;
+    return metal_small_ram_avail_from_vm(
+        file_backed, total_ram, vm.wired_bytes, vm.reclaimable_bytes,
+        vm.compressor_bytes, vm.swap_used_bytes);
 }
 
 uint64_t Engine::metal_host_total_bytes() const {
@@ -1894,9 +1929,7 @@ size_t Engine::metal_host_reserve() const {
 }
 
 size_t Engine::metal_small_ram_cap() const {
-    const uint64_t total_ram = metal_host_total_bytes();
-    if (total_ram == 0 || total_ram > kMetalSmallRamBytes) return SIZE_MAX;
-    return size_t((total_ram / 100) * 48 + ((total_ram % 100) * 48) / 100);
+    return metal_small_ram_cap_for(metal_host_total_bytes(), metal_vm_stats().swap_used_bytes);
 }
 
 size_t Engine::metal_host_footprint_bytes() const {
@@ -2105,7 +2138,9 @@ bool Engine::metal_mind_memory() {
     ck(cudaMemGetInfo(&free_b, &total_b), "balanced Metal budget");
     const size_t reserve = size_t(std::max(reserve_mib_, 256)) << 20;
     const size_t host_reserve = metal_host_reserve();
-    const size_t small_cap = metal_small_ram_cap();
+    const uint64_t total_ram = metal_host_total_bytes();
+    const MetalVmStats vm = metal_vm_stats();
+    const size_t small_cap = metal_small_ram_cap_for(total_ram, vm.swap_used_bytes);
     const size_t held = metal_cache_bytes_;
     const size_t available = free_b > SIZE_MAX - held ? SIZE_MAX : free_b + held;
     size_t target = available > reserve ? available - reserve : 0;
@@ -2127,10 +2162,11 @@ bool Engine::metal_mind_memory() {
             if (!metal_small_cap_logged_) {
                 std::fprintf(stderr,
                              "strata-poly: <= 24 GiB balanced Metal budget: capping total working set at "
-                             "%zu MiB (48%% of %zu MiB RAM; %zu MiB Metal non-cache + %zu MiB host, "
+                             "%zu MiB (48%% of %zu MiB RAM%s; %zu MiB Metal non-cache + %zu MiB host, "
                              "%zu MiB max cache, %zu MiB host reserve)\n",
-                             small_cap >> 20, size_t(metal_host_total_bytes() >> 20), metal_non_cache >> 20,
-                             host_own >> 20, cap_target >> 20, host_reserve >> 20);
+                             small_cap >> 20, size_t(total_ram >> 20),
+                             vm.swap_used_bytes >= kMetalSevereSwapBytes ? ", swap-trimmed" : "",
+                             metal_non_cache >> 20, host_own >> 20, cap_target >> 20, host_reserve >> 20);
                 metal_small_cap_logged_ = true;
             }
             target = cap_target;
@@ -2138,8 +2174,21 @@ bool Engine::metal_mind_memory() {
     }
     if (target < held) {
         metal_growth_samples_ = 0;
+        // Shrink hysteresis (512 MiB deadband): avoid freeing and re-reading 4-5 GiB of experts from SSD
+        // on minor macOS VM fluctuations; always shrink immediately if target == 0 (hard reserve deficit).
+        if (target > 0 && (held - target) < kMetalShrinkHysteresis) return false;
         metal_resize_cache(target);
         return metal_cache_bytes_ != held;
+    }
+    // Block cache growth under swap (>= 2 GiB) or heavy compressor/wired pressure (> 50% RAM).
+    const uint64_t pinned_or_compressed =
+        vm.wired_bytes > UINT64_MAX - vm.compressor_bytes ? UINT64_MAX : vm.wired_bytes + vm.compressor_bytes;
+    const bool swap_or_comp_pressure =
+        vm.swap_used_bytes >= kMetalSwapPressureBytes ||
+        (total_ram > 0 && vm.valid && pinned_or_compressed > total_ram / 2);
+    if (swap_or_comp_pressure) {
+        metal_growth_samples_ = 0;
+        return false;
     }
     // A refill leaves its own cushion. Require a useful net increase before rereading the whole cache.
     const size_t growth_delta = target - held;
@@ -6905,10 +6954,17 @@ std::vector<uint8_t> Engine::ram_keep(const std::vector<float>* lately) const {
 // After a long prompt (with pool_reseed()): kept_ by the prompt's own uses, then the counts.  The pages of the
 // experts that leave it go, and those that come in are read into the working set, by the read threads.
 void Engine::rekeep() {
+    rekeep_backed_off_ = false;
     if (bounded_pinned_ || opt_.lock_experts || (opt_.ram_experts_mib >= 0 && !pool_)) return;
     if (host_min_free_bytes_ > 0) {
-        const size_t avail = ram_available();
+        const size_t avail =
+#if defined(STRATA_GPU_METAL)
+            (size_t) metal_host_available().value_or(0);
+#else
+            ram_available();
+#endif
         if (avail > 0 && avail < host_min_free_bytes_) {
+            rekeep_backed_off_ = true;
             shrink_host_ram();
             return;
         }
@@ -6992,6 +7048,29 @@ void Engine::pool_fill() {
 // missed 4.5 experts a token, and waiting for them was the CPU's whole extra time.
 void Engine::pool_reseed() {
     prompt_rows_ = 0;
+    const bool backed_off = std::exchange(rekeep_backed_off_, false);
+    const size_t avail =
+#if defined(STRATA_GPU_METAL)
+        (size_t) metal_host_available().value_or(0);
+#else
+        ram_available();
+#endif
+    const bool low_ram = host_min_free_bytes_ > 0 && avail > 0 && avail < host_min_free_bytes_;
+#if defined(STRATA_GPU_METAL)
+    const bool severe_swap = metal_vm_stats().swap_used_bytes >= kMetalSevereSwapBytes;
+#else
+    constexpr bool severe_swap = false;
+#endif
+    if (backed_off || low_ram || severe_swap) {
+        ++pool_reseed_skips_;
+        std::fill(prompt_use_.begin(), prompt_use_.end(), 0.f);
+        std::fprintf(stderr,
+                     "strata-poly: skipping pool_reseed under host memory pressure "
+                     "(avail=%zu MiB, floor=%zu MiB%s%s)\n",
+                     avail >> 20, (size_t) (host_min_free_bytes_ >> 20), backed_off ? ", rekeep-shrunk" : "",
+                     severe_swap ? ", swap>=4GiB" : "");
+        return;
+    }
     const size_t ne = (size_t) n_expert_;
     std::vector<std::pair<float, size_t>> cands;
     for (size_t il = 0; il < layers_.size(); ++il)
@@ -10095,53 +10174,79 @@ void Engine::mirror_keep(int il, int e, const uint8_t* vram) {
 }
 
 #if defined(STRATA_GPU_METAL) && defined(STRATA_HAS_METAL_SME)
-namespace {
-struct SmePrefillEnv {
-    bool enabled = false;
-    float share = 0.25f;
-    int min_rows = 24;
-    bool fp32 = false;
-};
+bool Engine::metal_cpu_has_sme() {
+    static const bool has_sme = [] {
+#if defined(__APPLE__)
+        int val = 0;
+        size_t len = sizeof(val);
+        if (sysctlbyname("hw.optional.arm.FEAT_SME", &val, &len, nullptr, 0) == 0 && len == sizeof(val))
+            return val != 0;
+#endif
+        return false;
+    }();
+    return has_sme;
+}
 
-SmePrefillEnv read_sme_prefill_env() {
+Engine::SmePrefillEnv Engine::parse_sme_prefill_env(const char* en, bool has_sme,
+                                                    const char* sh, const char* mr, const char* f32) {
     SmePrefillEnv cfg;
-    const char* en = std::getenv("STRATA_METAL_SME_PREFILL");
-    if (en && *en) {
-        if (std::strcmp(en, "0") == 0) {
-            cfg.enabled = false;
-        } else if (std::strcmp(en, "1") == 0) {
+    const auto is_auto = [](const char* s) {
+        return s && (s[0] == 'a' || s[0] == 'A') && (s[1] == 'u' || s[1] == 'U') &&
+               (s[2] == 't' || s[2] == 'T') && (s[3] == 'o' || s[3] == 'O') && s[4] == '\0';
+    };
+    if (!en || !*en || is_auto(en)) {
+        if (has_sme) {
             cfg.enabled = true;
-        } else {
-            char* end = nullptr;
-            const float parsed = std::strtof(en, &end);
-            if (end != en && *end == '\0' && std::isfinite(parsed)) {
-                if (parsed <= 0.0f) {
-                    cfg.enabled = false;
-                } else {
-                    cfg.enabled = true;
-                    cfg.share = std::clamp(parsed, 0.0f, 1.0f);
-                }
-            } else {
-                cfg.enabled = false;
-            }
+            cfg.auto_mode = true;
+            cfg.share = 0.15f;
         }
-    } else {
+    } else if (std::strcmp(en, "0") == 0) {
         cfg.enabled = false;
+    } else if (std::strcmp(en, "1") == 0) {
+        cfg.enabled = true;
+        cfg.auto_mode = false;
+    } else {
+        char* end = nullptr;
+        const float parsed = std::strtof(en, &end);
+        if (end != en && *end == '\0' && std::isfinite(parsed)) {
+            if (parsed <= 0.0f) {
+                cfg.enabled = false;
+            } else {
+                cfg.enabled = true;
+                cfg.auto_mode = false;
+                cfg.share = std::clamp(parsed, 0.0f, 1.0f);
+            }
+        } else {
+            cfg.enabled = false;
+        }
     }
     if (!cfg.enabled) return cfg;
-    if (const char* sh = std::getenv("STRATA_METAL_SME_SHARE"); sh && *sh) {
+    if (sh && *sh) {
         char* end = nullptr;
         const float parsed = std::strtof(sh, &end);
         if (end != sh && *end == '\0' && std::isfinite(parsed))
             cfg.share = std::clamp(parsed, 0.0f, 1.0f);
     }
-    if (const char* mr = std::getenv("STRATA_METAL_SME_MIN_ROWS"); mr && *mr)
-        cfg.min_rows = std::max(1, std::atoi(mr));
-    const char* f32 = std::getenv("STRATA_METAL_SME_FP32");
+    if (mr && *mr) cfg.min_rows = std::max(1, std::atoi(mr));
     cfg.fp32 = (f32 && f32[0] == '1' && f32[1] == '\0');
     return cfg;
 }
-}  // namespace
+
+Engine::SmePrefillEnv Engine::read_sme_prefill_env() {
+    return parse_sme_prefill_env(std::getenv("STRATA_METAL_SME_PREFILL"), metal_cpu_has_sme(),
+                                 std::getenv("STRATA_METAL_SME_SHARE"), std::getenv("STRATA_METAL_SME_MIN_ROWS"),
+                                 std::getenv("STRATA_METAL_SME_FP32"));
+}
+
+bool Engine::sme_prefill_eligible_for(const SmePrefillEnv& cfg, int n, bool pbias, bool ahead,
+                                      int gu_type, int u_type, int d_type) const noexcept {
+    if (!cfg.enabled || cfg.share <= 0.0f) return false;
+    if (!sme_can_dequant(gu_type) || !sme_can_dequant(u_type) || !sme_can_dequant(d_type)) return false;
+    if (cfg.auto_mode) {
+        return pbias && !ahead && n >= 24 && prefill_request_tokens_ > 0 && prefill_request_tokens_ <= 1024;
+    }
+    return n >= 64;
+}
 #endif
 
 // A MoE layer for a prompt batch: the experts on the GPU, by llama.cpp's MMQ.  A row is a token and one
@@ -10179,10 +10284,8 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     };
 #if defined(STRATA_GPU_METAL) && defined(STRATA_HAS_METAL_SME)
     const SmePrefillEnv sme_env = read_sme_prefill_env();
-    const bool sme_eligible = sme_env.enabled && sme_env.share > 0.0f && n >= 64 &&
-                              sme_can_dequant((int) L.gu_type) &&
-                              sme_can_dequant((int) L.u_type) &&
-                              sme_can_dequant((int) L.d_type);
+    const bool sme_eligible = sme_prefill_eligible_for(
+        sme_env, n, pbias, ahead, (int) L.gu_type, (int) L.u_type, (int) L.d_type);
 #else
     const bool sme_eligible = false;
 #endif

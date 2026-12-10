@@ -101,6 +101,15 @@ public:
     }
     void call_prefetch_layer(int il) const { prefetch_layer_cold_experts(il); }
     void set_host_pages_dropped(bool v) { host_pages_dropped_ = v; }
+#if defined(STRATA_GPU_METAL) && defined(STRATA_HAS_METAL_SME)
+    static SmePrefillEnv test_parse_sme(const char* en, bool has_sme,
+                                        const char* sh = nullptr, const char* mr = nullptr, const char* f32 = nullptr) {
+        return parse_sme_prefill_env(en, has_sme, sh, mr, f32);
+    }
+    bool test_sme_eligible(const SmePrefillEnv& cfg, int n, bool pbias, bool ahead, int qtype = 8) const {
+        return sme_prefill_eligible_for(cfg, n, pbias, ahead, qtype, qtype, qtype);
+    }
+#endif
 
     void init_gpu_stream() {
         cudaStream_t s = nullptr;
@@ -741,6 +750,72 @@ void test_pbias_disables_blind_ahead_and_cross_layer_prefetch() {
     std::printf("  [PASS] test_pbias_disables_blind_ahead_and_cross_layer_prefetch\n");
 }
 
+void test_metal_auto_sme_prefill_gating() {
+#if defined(STRATA_GPU_METAL) && defined(STRATA_HAS_METAL_SME)
+    // 1. Env parsing: unset / "auto" enables auto_mode (share=0.15) ONLY on FEAT_SME hardware;
+    //    "0" always off; "1" / "<float>" forced non-auto mode even on non-SME CPUs.
+    const auto m4_def = PrefillTestEngine::test_parse_sme(nullptr, /*has_sme=*/true);
+    require(m4_def.enabled && m4_def.auto_mode && std::fabs(m4_def.share - 0.15f) < 1e-6f,
+            "unset STRATA_METAL_SME_PREFILL on FEAT_SME=1 must enable auto mode with share=0.15");
+    const auto m4_auto = PrefillTestEngine::test_parse_sme("auto", /*has_sme=*/true);
+    require(m4_auto.enabled && m4_auto.auto_mode && std::fabs(m4_auto.share - 0.15f) < 1e-6f,
+            "STRATA_METAL_SME_PREFILL=auto on FEAT_SME=1 must enable auto mode with share=0.15");
+    const auto m3_def = PrefillTestEngine::test_parse_sme(nullptr, /*has_sme=*/false);
+    require(!m3_def.enabled && !m3_def.auto_mode, "unset STRATA_METAL_SME_PREFILL on M1-M3 must stay OFF");
+    const auto m3_auto = PrefillTestEngine::test_parse_sme("auto", /*has_sme=*/false);
+    require(!m3_auto.enabled && !m3_auto.auto_mode, "auto on M1-M3 (FEAT_SME=0) must stay OFF");
+    const auto off = PrefillTestEngine::test_parse_sme("0", /*has_sme=*/true);
+    require(!off.enabled, "STRATA_METAL_SME_PREFILL=0 must force OFF even on M4");
+    const auto forced = PrefillTestEngine::test_parse_sme("0.25", /*has_sme=*/true);
+    require(forced.enabled && !forced.auto_mode && std::fabs(forced.share - 0.25f) < 1e-6f,
+            "STRATA_METAL_SME_PREFILL=0.25 must force non-auto mode with share=0.25");
+    const auto forced1 = PrefillTestEngine::test_parse_sme("1", /*has_sme=*/false);
+    require(forced1.enabled && !forced1.auto_mode && std::fabs(forced1.share - 0.25f) < 1e-6f,
+            "STRATA_METAL_SME_PREFILL=1 must force non-auto mode");
+
+    // 2. Per-request gating in auto mode: ON for <= 1024 pbias-active !ahead (n >= 24), OFF for 4.2K ahead / > 1024.
+    PrefillTestEngine eng;
+    eng.set_options(/*pf_bias=*/1.0f, /*pf_max=*/2048, /*pf_prefetch=*/true);
+    eng.set_stage_ahead(1024);
+
+    // 406-tok pbias increment -> auto ON
+    eng.set_prefill_scope(406);
+    require(eng.test_sme_eligible(m4_auto, /*n=*/405, /*pbias=*/true, /*ahead=*/false),
+            "auto SME must activate for 406-tok pbias !ahead prefill");
+    // 26-tok pbias probe (n=25 >= 24) -> auto ON
+    eng.set_prefill_scope(26);
+    require(eng.test_sme_eligible(m4_auto, /*n=*/25, /*pbias=*/true, /*ahead=*/false),
+            "auto SME must allow n=25 >= 24 pbias !ahead prefill");
+    require(!eng.test_sme_eligible(m4_auto, /*n=*/23, /*pbias=*/true, /*ahead=*/false),
+            "auto SME must not activate below n=24");
+    // Exact 1024 boundary ON, 1025 OFF
+    eng.set_prefill_scope(1024);
+    require(eng.test_sme_eligible(m4_auto, /*n=*/512, /*pbias=*/true, /*ahead=*/false),
+            "auto SME must activate at prefill_request_tokens_ == 1024");
+    eng.set_prefill_scope(1025);
+    require(!eng.test_sme_eligible(m4_auto, /*n=*/512, /*pbias=*/true, /*ahead=*/false),
+            "auto SME must NOT activate above 1024 tokens");
+    // 4,262-tok cold prefill (ahead=true, pbias=false) -> auto OFF, forced 0.25 ON
+    eng.set_prefill_scope(4262);
+    require(!eng.test_sme_eligible(m4_auto, /*n=*/512, /*pbias=*/false, /*ahead=*/true),
+            "auto SME must NOT activate on 4,262-tok cold ahead prefill");
+    require(eng.test_sme_eligible(forced, /*n=*/512, /*pbias=*/false, /*ahead=*/true),
+            "forced STRATA_METAL_SME_PREFILL=0.25 must still activate on 4,262-tok prefill");
+    // pbias=false or ahead=true -> auto OFF; STRATA_METAL_SME_PREFILL=0 -> always OFF
+    eng.set_prefill_scope(406);
+    require(!eng.test_sme_eligible(m4_auto, /*n=*/405, /*pbias=*/false, /*ahead=*/false),
+            "auto SME must require pbias=true");
+    require(!eng.test_sme_eligible(m4_auto, /*n=*/405, /*pbias=*/true, /*ahead=*/true),
+            "auto SME must require ahead=false");
+    require(!eng.test_sme_eligible(off, /*n=*/405, /*pbias=*/true, /*ahead=*/false),
+            "STRATA_METAL_SME_PREFILL=0 must always stay OFF");
+    require(!eng.test_sme_eligible(m3_def, /*n=*/405, /*pbias=*/true, /*ahead=*/false),
+            "non-SME CPU (FEAT_SME=0) must always stay OFF");
+
+    std::printf("  [PASS] test_metal_auto_sme_prefill_gating\n");
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -751,6 +826,7 @@ int main() {
     test_prefetch_expert_pages_safety();
     test_prefill_bias_rank_gated_seam();
     test_pbias_disables_blind_ahead_and_cross_layer_prefetch();
+    test_metal_auto_sme_prefill_gating();
     std::printf("prefill_ttft_test: ALL PASSED\n");
     return 0;
 }

@@ -188,12 +188,13 @@ def main() -> int:
     #    active, reading cold experts via read_file() into reusable sme_expert_buf_ concurrently with Metal GPU).
     toks_128 = ",".join(str((i % 20) + 1) for i in range(128))
 
-    def run_sme(extra_env: dict[str, str]) -> tuple[list[str], str]:
+    def run_sme(extra_env: dict[str, str], extra_args: list[str] | None = None) -> tuple[list[str], str]:
         e = dict(env)
         e.update(extra_env)
         r = subprocess.run(
             [exe, "--model", qwen, "--tokens", toks_128, "--max-new", "4", "--max-context", "256",
-             "--prompt-batch", "128", "--ram-experts-mib", "1", "--threads", "2", "--no-draft", "--top-probs", "3"],
+             "--prompt-batch", "128", "--ram-experts-mib", "1", "--threads", "2", "--no-draft", "--top-probs", "3",
+             *(extra_args or [])],
             text=True, capture_output=True, env=e, timeout=60,
         )
         assert r.returncode == 0, r.stderr
@@ -206,6 +207,22 @@ def main() -> int:
     _, o_sme_f16_25 = run_sme({"STRATA_METAL_SME_PREFILL": "0.25", "STRATA_METAL_SME_MIN_ROWS": "1"})
     assert o_sme_f32_25 == o_sme0 and o_sme_f32_all == o_sme0, (o_sme0, o_sme_f32_25, o_sme_f32_all)
     assert o_sme_f16_25 == o_sme0, (o_sme0, o_sme_f16_25)
+
+    # 8b. Per-request auto SME prefill (STRATA_METAL_SME_PREFILL=auto + unset default) on pbias-active <= 1024 prompt
+    #     must stay parity-equivalent with STRATA_METAL_SME_PREFILL=0.
+    pb_args = ["--prefill-cache-bias", "1.0", "--prefill-cache-bias-max", "4096"]
+    _, o_pb_sme0 = run_sme({"STRATA_METAL_SME_PREFILL": "0"}, pb_args)
+    _, o_pb_sme_auto = run_sme({"STRATA_METAL_SME_PREFILL": "auto", "STRATA_METAL_SME_MIN_ROWS": "1"}, pb_args)
+    e_unset = {k: v for k, v in env.items() if k != "STRATA_METAL_SME_PREFILL"}
+    e_unset["STRATA_METAL_SME_MIN_ROWS"] = "1"
+    r_pb_unset = subprocess.run(
+        [exe, "--model", qwen, "--tokens", toks_128, "--max-new", "4", "--max-context", "256",
+         "--prompt-batch", "128", "--ram-experts-mib", "1", "--threads", "2", "--no-draft", "--top-probs", "3", *pb_args],
+        text=True, capture_output=True, env=e_unset, timeout=60,
+    )
+    assert r_pb_unset.returncode == 0, r_pb_unset.stderr
+    assert o_pb_sme_auto == o_pb_sme0, (o_pb_sme0, o_pb_sme_auto)
+    assert r_pb_unset.stdout.strip() == o_pb_sme0, (o_pb_sme0, r_pb_unset.stdout.strip())
 
     print("prefill_ttft_e2e_test: ALL PASSED")
     return 0

@@ -33,6 +33,7 @@ class MemoryEngine final : public strata::poly::Engine {
 public:
     std::optional<uint64_t> host = uint64_t(64) << 30;
     std::optional<uint64_t> small_host;
+    MetalVmStats mock_vm_stats{};
     uint64_t total_ram = uint64_t(64) << 30;
     std::optional<size_t> mock_metal_used;
     size_t mock_host_extra = 0;
@@ -129,9 +130,27 @@ public:
     static std::optional<uint64_t> eval_small_ram_vm(std::optional<uint64_t> file_backed,
                                                      uint64_t total,
                                                      uint64_t wired,
-                                                     uint64_t reclaim) {
-        return metal_small_ram_avail_from_vm(file_backed, total, wired, reclaim);
+                                                     uint64_t reclaim,
+                                                     uint64_t comp = 0,
+                                                     uint64_t swap = 0) {
+        return metal_small_ram_avail_from_vm(file_backed, total, wired, reclaim, comp, swap);
     }
+    static size_t eval_small_ram_cap_for(uint64_t total, uint64_t swap) {
+        return metal_small_ram_cap_for(total, swap);
+    }
+    void set_reseed_fixture(size_t min_free, int64_t prows) {
+        host_min_free_bytes_ = min_free;
+        prompt_rows_ = prows;
+        n_expert_ = 4;
+        if (layers_.empty()) layers_.resize(1);
+        layers_[0].moe = true;
+        layers_[0].slot.assign(4, nullptr);
+        prompt_use_.assign(4, 10.f);
+    }
+    void call_rekeep() { rekeep(); }
+    void call_pool_reseed() { pool_reseed(); }
+    uint64_t reseed_skips() const { return pool_reseed_skips_; }
+    int64_t current_prompt_rows() const { return prompt_rows_; }
     void set_cache_bytes(size_t b) { metal_cache_bytes_ = b; }
     void policy_fixture() {
         mock_cache = true; opt_.gpu_experts = true; n_moe_ = 1; n_expert_ = 2;
@@ -268,6 +287,7 @@ public:
 protected:
     std::optional<uint64_t> metal_host_available() const override { return host; }
     std::optional<uint64_t> metal_small_ram_host_avail() const override { return small_host ? small_host : host; }
+    MetalVmStats metal_vm_stats() const override { return mock_vm_stats; }
     uint64_t metal_host_total_bytes() const override { return total_ram; }
     size_t metal_current_allocated_bytes() const override {
         return mock_metal_used ? *mock_metal_used : Engine::metal_current_allocated_bytes();
@@ -2230,9 +2250,13 @@ int main() {
         }
         {
             MemoryEngine e; e.policy_fixture();
-            e.host = (uint64_t(4) << 30) - (uint64_t(512) << 10);
-            require(e.mind() && e.resizes == 1 && e.resized_to == (size_t(512) << 10),
-                    "pressure did not immediately shrink by the host reserve deficit");
+            // Sub-512 MiB shrink deficit is absorbed by shrink hysteresis; >= 512 MiB (or target == 0) shrinks immediately.
+            e.set_cache_bytes(size_t(1024) << 20);
+            e.host = (uint64_t(4) << 30) - (uint64_t(256) << 20);
+            require(!e.mind() && e.resizes == 0, "sub-512 MiB deficit should not thrash cache");
+            e.host = (uint64_t(4) << 30) - (uint64_t(600) << 20);
+            require(e.mind() && e.resizes == 1 && e.resized_to == (size_t(424) << 20),
+                    "pressure >= 512 MiB did not immediately shrink by the host reserve deficit");
             e.host = (uint64_t(4) << 30) + (uint64_t(640) << 20);
             require(!e.mind() && !e.mind() && e.resizes == 1,
                     "growth margin ignored the refill cushion");
@@ -2288,20 +2312,27 @@ int main() {
             require(e.headroom() == cap16 - used_dense,
                     "16 GiB unknown host memory did not enforce 48% Metal working-set cap");
 
-            // metal_mind_memory() on 16 GiB Mac: host-reserve shrink, 48%-cap shrink, and capped 2-sample growth
+            // metal_mind_memory() on 16 GiB Mac: host-reserve shrink (with 512 MiB hysteresis), 48%-cap shrink, and capped 2-sample growth
             MemoryEngine p16;
             p16.total_ram = 16 * kGiB;
             p16.policy_fixture();
-            p16.mock_metal_used = used_dense + (size_t(1) << 20);
-            p16.host = 1536 * kMiB - (uint64_t(512) << 10);
-            require(p16.mind() && p16.resizes == 1 && p16.resized_to == (size_t(512) << 10),
-                    "16 GiB pressure did not shrink by 1.5 GiB host-reserve deficit");
+            p16.set_cache_bytes(size_t(1024) * kMiB);
+            p16.mock_metal_used = used_dense + size_t(1024) * kMiB;
+            p16.host = 1536 * kMiB - 256 * kMiB;
+            require(!p16.mind() && p16.resizes == 0, "16 GiB sub-512 MiB dip should not thrash cache");
+            p16.host = 1536 * kMiB - 600 * kMiB;
+            require(p16.mind() && p16.resizes == 1 && p16.resized_to == (size_t(424) * kMiB),
+                    "16 GiB pressure >= 512 MiB did not shrink by 1.5 GiB host-reserve deficit");
 
-            // Exceeding 48% cap shrinks cache immediately even when host memory looks plentiful
-            const size_t over_cache = size_t(5500) * kMiB;
+            // Exceeding 48% cap by >= 512 MiB shrinks cache immediately even when host memory looks plentiful
+            // (while small < 512 MiB overshoot stays quiet to avoid SSD reload ping-pong).
+            p16.set_cache_bytes(size_t(5500) * kMiB);
+            p16.mock_metal_used = used_dense + size_t(5500) * kMiB;
+            p16.host = 6 * kGiB;
+            require(!p16.mind() && p16.resizes == 1, "16 GiB small (<512 MiB) cap overshoot should not thrash cache");
+            const size_t over_cache = size_t(5900) * kMiB;
             p16.set_cache_bytes(over_cache);
             p16.mock_metal_used = used_dense + over_cache;
-            p16.host = 6 * kGiB;
             require(p16.mind() && p16.resizes == 2 && p16.resized_to == cap16 - used_dense,
                     "16 GiB metal_mind_memory did not shrink cache to 48% cap");
 
@@ -2445,10 +2476,13 @@ int main() {
             require(!m16.mind() && m16.resizes == 0,
                     "16 GiB metal_mind_memory() inconsistently shrank cache using conservative host_available()");
 
-            // If small-RAM availability drops (e.g. wired > 55% falls back to conservative 1,200 MiB), shrink immediately.
+            // Small-RAM dip < 512 MiB (336 MiB) stays quiet via shrink hysteresis; >= 512 MiB (636 MiB) shrinks immediately.
             m16.small_host = 1200 * kMiB;
-            require(m16.mind() && m16.resizes == 1 && m16.resized_to == (1200 * kMiB + held - 1536 * kMiB),
-                    "16 GiB metal_mind_memory() did not shrink under small-RAM pressure");
+            require(!m16.mind() && m16.resizes == 0,
+                    "16 GiB metal_mind_memory() thrashed cache on 336 MiB (<512 MiB) dip");
+            m16.small_host = 900 * kMiB;
+            require(m16.mind() && m16.resizes == 1 && m16.resized_to == (900 * kMiB + held - 1536 * kMiB),
+                    "16 GiB metal_mind_memory() did not shrink under >= 512 MiB small-RAM pressure");
 
             // > 24 GiB Macs stay 100% unchanged: ignore small_host and use metal_host_available() strictly.
             MemoryEngine big;
@@ -2532,11 +2566,14 @@ int main() {
                 require(h16.headroom() == cap16 - (2200 + 204) * kMiB,
                         "16 GiB headroom did not deduct pool_ + PLE host footprint from 48% cap");
 
-                // metal_mind_memory() shrinks cache when Metal + host footprint exceeds 48% cap.
+                // metal_mind_memory() shrinks cache when Metal + host footprint exceeds 48% cap by >= 512 MiB.
                 h16.policy_fixture();
-                const size_t big_cache = 5600 * kMiB;
+                h16.set_cache_bytes(5600 * kMiB);
+                h16.mock_metal_used = 2200 * kMiB + 5600 * kMiB; // 140 MiB overshoot (<512 MiB deadband)
+                require(!h16.mind() && h16.resizes == 0, "140 MiB cap overshoot should be absorbed by shrink hysteresis");
+                const size_t big_cache = 6000 * kMiB;
                 h16.set_cache_bytes(big_cache);
-                h16.mock_metal_used = 2200 * kMiB + big_cache; // 7800 MiB Metal alone < 7864, but +204 host = 8004!
+                h16.mock_metal_used = 2200 * kMiB + big_cache; // 540 MiB overshoot (>= 512 MiB)
                 require(h16.mind() && h16.resizes == 1 && h16.resized_to == cap16 - (2200 + 204) * kMiB,
                         "16 GiB metal_mind_memory() did not shrink to keep Metal + host footprint <= 48% cap");
 
@@ -4990,6 +5027,111 @@ int main() {
                 require(est_vram_experts >= 4500, "2-slot BasinKV fp16 16 GiB budget must leave >= 4,500 VRAM experts");
                 require(metal_non_cache + vram_for_experts + host_total <= (size_t(7900) << 20),
                         "2-slot BasinKV fp16 16 GiB total process footprint must stay <= 7.9 GiB");
+            }
+
+            // 9) Phase B.2: Anti-swap Metal budget (compressor + vm.swapusage), 512 MiB shrink hysteresis,
+            //    growth-block under swap/compressor pressure, severe-swap cap, and pool_reseed() pressure skip.
+            {
+                constexpr uint64_t kGiB = uint64_t(1) << 30;
+                constexpr uint64_t kMiB = uint64_t(1) << 20;
+                const uint64_t total16 = 16 * kGiB;
+                const uint64_t limit55 = (total16 / 100) * 55 + ((total16 % 100) * 55) / 100;
+                const size_t cap16 = size_t((total16 / 100) * 48 + ((total16 % 100) * 48) / 100);
+
+                // 9a. metal_small_ram_avail_from_vm(): wired + compressor > 55% OR swap >= 2 GiB -> strict file_backed
+                const auto ok_clean =
+                    MemoryEngine::eval_small_ram_vm(1200 * kMiB, total16, 2500 * kMiB, 4062 * kMiB, 1000 * kMiB, 512 * kMiB);
+                require(ok_clean && *ok_clean == 4062 * kMiB, "clean 16 GiB Mac with low compressor/swap must keep reclaimable");
+                const auto at_edge =
+                    MemoryEngine::eval_small_ram_vm(1200 * kMiB, total16, limit55 - 2 * kGiB, 4062 * kMiB, 2 * kGiB, 2 * kGiB - 1);
+                require(at_edge && *at_edge == 4062 * kMiB, "exact 55% wired+comp and <2 GiB swap must still allow reclaimable");
+                const auto comp_high =
+                    MemoryEngine::eval_small_ram_vm(1200 * kMiB, total16, 2500 * kMiB, 4062 * kMiB, 6600 * kMiB, 0);
+                require(comp_high && *comp_high == 1200 * kMiB,
+                        "wired + compressor > 55% did not fall back strictly to conservative file_backed");
+                const auto swap_2g =
+                    MemoryEngine::eval_small_ram_vm(1200 * kMiB, total16, 2000 * kMiB, 4062 * kMiB, 500 * kMiB, 2 * kGiB);
+                require(swap_2g && *swap_2g == 1200 * kMiB,
+                        "swap >= 2 GiB did not fall back strictly to conservative file_backed");
+
+                // 9b. metal_small_ram_cap_for(): zero change < 4 GiB swap; smooth 1..2 GiB trim >= 4 GiB swap
+                require(MemoryEngine::eval_small_ram_cap_for(total16, 0) == cap16, "0 swap cap must equal 48%");
+                require(MemoryEngine::eval_small_ram_cap_for(total16, 4 * kGiB - 1) == cap16,
+                        "< 4 GiB swap cap must remain unchanged at 48%");
+                require(MemoryEngine::eval_small_ram_cap_for(total16, 4 * kGiB) == cap16 - kGiB,
+                        "4 GiB swap cap must trim by 1 GiB");
+                require(MemoryEngine::eval_small_ram_cap_for(total16, 7500 * kMiB) == cap16 - 2 * kGiB,
+                        "7.5 GiB swap cap must trim by max 2 GiB");
+                const size_t floor8 = size_t(((8 * kGiB) / 100) * 30 + (((8 * kGiB) % 100) * 30) / 100);
+                require(MemoryEngine::eval_small_ram_cap_for(8 * kGiB, 7500 * kMiB) == floor8,
+                        "8 GiB severe-swap trim must clamp at 30% floor");
+                require(MemoryEngine::eval_small_ram_cap_for(32 * kGiB, 8 * kGiB) == SIZE_MAX,
+                        "> 24 GiB cap must stay SIZE_MAX regardless of swap");
+
+                // 9c. metal_mind_memory(): blocks growth under swap >= 2 GiB or wired+comp > 50%, allows clean growth,
+                //     applies severe-swap ceiling (>= 4 GiB), and always shrinks immediately when target == 0.
+                MemoryEngine sw;
+                sw.total_ram = total16;
+                sw.policy_fixture();
+                const size_t dense_b = 2200 * kMiB;
+                sw.set_cache_bytes(3000 * kMiB);
+                sw.mock_metal_used = dense_b + 3000 * kMiB;
+                sw.host = 8 * kGiB;
+                sw.small_host = 8 * kGiB;
+                // Under 2 GiB swap: growth MUST be blocked (even with +2.6 GiB gap!).
+                sw.mock_vm_stats = {2 * kGiB, 1 * kGiB, 8 * kGiB, 2 * kGiB, true};
+                require(!sw.mind() && !sw.mind() && !sw.mind() && sw.resizes == 0,
+                        "metal_mind_memory() grew cache while swap >= 2 GiB");
+                // Under wired + compressor > 50% (even with 0 swap): growth MUST be blocked!
+                sw.mock_vm_stats = {3 * kGiB, 5 * kGiB + 1, 8 * kGiB, 0, true};
+                require(!sw.mind() && !sw.mind() && !sw.mind() && sw.resizes == 0,
+                        "metal_mind_memory() grew cache while wired + compressor > 50% RAM");
+                // Clean Mac (swap < 2 GiB, wired + compressor <= 50%): severe underfill recovers on 1st sample!
+                sw.mock_vm_stats = {2500 * kMiB, 1000 * kMiB, 8 * kGiB, 512 * kMiB, true};
+                require(sw.mind() && sw.resizes == 1 && sw.resized_to == cap16 - dense_b,
+                        "clean 16 GiB Mac did not recover expert cache after pressure cleared");
+                // Severe swap (7.5 GiB): trims cap by 2 GiB -> shrinks cleanly once, then stays stable.
+                sw.mock_metal_used = dense_b + sw.resized_to;
+                sw.mock_vm_stats = {2500 * kMiB, 6500 * kMiB, 8 * kGiB, 7500 * kMiB, true};
+                const size_t expect_sw_target = (cap16 - 2 * kGiB) - dense_b;
+                require(sw.mind() && sw.resizes == 2 && sw.resized_to == expect_sw_target,
+                        "severe 7.5 GiB swap did not trim working-set cap smoothly");
+                // Target == 0 always shrinks immediately even if held < 512 MiB!
+                sw.set_cache_bytes(100 * kMiB);
+                sw.mock_metal_used = dense_b + 100 * kMiB;
+                sw.small_host = 0;
+                sw.host = 0;
+                require(sw.mind() && sw.resizes == 3 && sw.resized_to == 0,
+                        "target == 0 must shrink immediately even when held < 512 MiB");
+
+                // 9d. pool_reseed() pressure skip: avail < host_min_free_bytes_, swap >= 4 GiB, and rekeep() backoff.
+                MemoryEngine rs;
+                rs.total_ram = total16;
+                rs.set_reseed_fixture(/*min_free=*/1280 * kMiB, /*prows=*/4096);
+                rs.host = 854 * kMiB; // below 1280 MiB floor (real user trace!)
+                rs.mock_vm_stats = {2 * kGiB, 1 * kGiB, 4 * kGiB, 0, true};
+                rs.call_pool_reseed();
+                require(rs.current_prompt_rows() == 0 && rs.reseed_skips() == 1,
+                        "pool_reseed() did not skip when avail < host_min_free_bytes_");
+
+                // High swap (>= 4 GiB) also skips pool_reseed() even if avail looks above floor.
+                rs.set_reseed_fixture(/*min_free=*/1280 * kMiB, /*prows=*/4096);
+                rs.host = 2048 * kMiB;
+                rs.mock_vm_stats = {2 * kGiB, 5 * kGiB, 4 * kGiB, 4 * kGiB, true};
+                rs.call_pool_reseed();
+                require(rs.current_prompt_rows() == 0 && rs.reseed_skips() == 2,
+                        "pool_reseed() did not skip under severe >= 4 GiB swap");
+
+                // rekeep() shrinking under pressure sets backoff flag so subsequent pool_reseed() skips even if
+                // avail momentarily bounces above floor right after shrink_host_ram()!
+                rs.set_reseed_fixture(/*min_free=*/1280 * kMiB, /*prows=*/4096);
+                rs.host = 854 * kMiB;
+                rs.mock_vm_stats = {2 * kGiB, 1 * kGiB, 4 * kGiB, 0, true};
+                rs.call_rekeep();
+                rs.host = 1400 * kMiB; // rebounded right after shrink_host_ram()
+                rs.call_pool_reseed();
+                require(rs.current_prompt_rows() == 0 && rs.reseed_skips() == 3,
+                        "pool_reseed() ran right after rekeep() backed off under host RAM pressure");
             }
         }
         std::puts("Metal KV growth, rollback, graphs, sequences and memory reserve: OK");
