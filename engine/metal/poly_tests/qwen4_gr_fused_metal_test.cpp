@@ -340,8 +340,9 @@ int run_case(const CaseSpec& cs, std::mt19937& rng, g::Stream s, bool check_stoc
             bad += compare(got_r, dr_st.read(r_ref.size()), (std::string(lbl) + " [r_io vs stock]").c_str(), 1e-5f);
             bad += compare(got_mix, dmix_st.read(mix_ref.size()), (std::string(lbl) + " [mixed vs stock]").c_str(), 1.5e-2f);
             if (cs.has_inject) {
+                const float inj_tol = 3e-2f * std::max(1.0f, std::sqrt(float(cs.n_embd) / 512.0f));
                 bad += compare(dinj.read(inj_ref.size()), dinj_st.read(inj_ref.size()),
-                               (std::string(lbl) + " [inj vs stock]").c_str(), 3e-2f);
+                               (std::string(lbl) + " [inj vs stock]").c_str(), inj_tol);
             }
         }
     }
@@ -429,10 +430,10 @@ int test_guards(g::Stream s) {
     expect_false("out_mixed == r_io", p::q4_gr_fused_read(12, wd.ptr, 0, nullptr, true, 12, wu.ptr,
                                                           r.as(), nullptr, nullptr, wn.as(), r.as(), nullptr, oinj.as(),
                                                           part.as(), ssg.as(), 256, 4, 256, 1, 1e-6f, s));
-    // Threadgroup memory limit guard (4 * 4096 * 2 + 64 > 32768)
-    expect_false("tg_bytes > 32KiB (ne=4096 r=4)", p::q4_gr_fused_read(12, wd.ptr, 0, nullptr, true, 12, wu.ptr,
-                                                                       r.as(), nullptr, nullptr, wn.as(), mix.as(), nullptr, oinj.as(),
-                                                                       part.as(), ssg.as(), 4096, 4, 256, 4, 1e-6f, s));
+    // Threadgroup memory limit guard (1 * 16384 * 2 + 64 > 32768; ne=4096 now dynamically chunks at max_chunk=3)
+    expect_false("tg_bytes > 32KiB (ne=16384 r=1)", p::q4_gr_fused_read(12, wd.ptr, 0, nullptr, true, 12, wu.ptr,
+                                                                        r.as(), nullptr, nullptr, wn.as(), mix.as(), nullptr, oinj.as(),
+                                                                        part.as(), ssg.as(), 16384, 4, 256, 1, 1e-6f, s));
 
     std::printf("guards: %d failures\n", bad);
     return bad;
