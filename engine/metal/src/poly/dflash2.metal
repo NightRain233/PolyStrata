@@ -522,6 +522,9 @@ kernel void df2_kv_ring(constant Df2Args& a [[buffer(0)]], uint2 tg [[threadgrou
     device long* tag = static_cast<device long*>(a.p[7]);
     device const int* epoch_ptr = static_cast<device const int*>(a.p[8]);
 
+    const int pr = pos[r];
+    if (pr < 0) return;
+
     const ulong idx = (ulong(r) * ulong(heads) + ulong(h)) * ulong(kHd) + ulong(d);
     const float x = kin[idx];
     const float ss = simd_sum(x * x);
@@ -533,7 +536,6 @@ kernel void df2_kv_ring(constant Df2Args& a [[buffer(0)]], uint2 tg [[threadgrou
     const uint i = d & 63u;
     const float c = table[(ulong(r) * 2ul + 0ul) * 64ul + i];
     const float sn = table[(ulong(r) * 2ul + 1ul) * 64ul + i];
-    const int pr = pos[r];
     const int slot = pr % slots;
     const ulong at = (ulong(h) * ulong(slots) + ulong(slot)) * ulong(kHd) + ulong(d);
     kring[at] = d < 64u ? (v * c - y[d + 64u] * sn) : (v * c + y[d - 64u] * sn);

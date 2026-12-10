@@ -54,13 +54,20 @@ protected:
     void load_drafter() override;
     void load_block_drafter() override;
     bool own_blocks() const override { return df2_ != nullptr; }
+    bool df2_needs_seed() const override;
     int draft_block_cap() const override { return df2_ ? std::min(opt_.window, df2_->block_size()) : opt_.window; }
+    bool can_fuse_draft() const override;
+    bool fuse_draft_after_window(const int32_t* w, int t) override;
+    void on_fused_draft_synced() override;
     void guess_block(int32_t token) override;
+    void on_trunk_done(int64_t pos0, int n) override;
     void on_eval_done(int64_t pos0, int n) override;
     void on_read_done(int64_t pos0, int n) override;
     void on_keep(int64_t pos0, int n) override;
     void on_keep_replay(bool active) override;
     void on_reset() override;
+    void on_before_step(const int* seqs, int n) override;
+    void on_drop_recordings() override;
     void on_keep_truncate(int64_t new_pos, int kept, int win) override;
     void on_after_keep(int64_t new_pos) override;
     bool can_record(int n) const override;
@@ -78,10 +85,23 @@ protected:
     void draft_rows(const int32_t* tokens, int first, int n) override;
     void draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out) override;
     void draft_step(int32_t token, int i) override;
+    bool try_mtp_chain_draft(int32_t token, int i, float* prob, int32_t* out_tok) override;
     bool pick_guess(Likeliest* out) override;
     size_t recurrent_floats() const override;
     bool snaps_spread() const override { return !full_snaps_; }
     bool whole_pdl() const override { return true; }
+    bool card_route_supported() const override { return true; }
+    bool router_rows_to_host(int) const override {
+#if defined(STRATA_GPU_METAL)
+        if (q4_metal_fused_epilogue_enabled() && whole_rec_ && !bell_ && all_cached()) return false;
+#endif
+        return !((full_graph_enabled() || mtp_chain_rec_) && whole_rec_ && !bell_);
+    }
+    bool prepare_step_host_only(const int32_t* tokens, int n, const void** h_extra, void** d_extra,
+                                int* extra_words) override;
+    bool window_full_graph_ready() const override {
+        return df2_row_off_ == 0 && (!df2_ || !df2_ring_dirty_);
+    }
     bool router_bf16() const override { return true; }
     bool plain_router() const override { return ahead_slots_ > 0; }
     void router_scores(const Layer& L, int n) override;
@@ -118,16 +138,6 @@ protected:
                n >= 1 && n <= 8;
 #else
         return whole_rec_ && !bell_ && !rows_of_ && !opt_.dump && n >= 1 && n <= 8;
-#endif
-    }
-    bool router_rows_to_host(int n) const override {
-#if defined(STRATA_GPU_METAL)
-        (void) n;
-        if (q4_metal_fused_epilogue_enabled()) return !(whole_rec_ && !bell_ && all_cached());
-        return true;
-#else
-        (void) n;
-        return true;
 #endif
     }
 #if defined(STRATA_GPU_METAL)
@@ -263,7 +273,8 @@ private:
         std::vector<uint8_t> raw;
     };
 
-    void prepare_ple(const int32_t* tokens, int n, bool async_stream, bool direct_metal = false);
+    void prepare_ple(const int32_t* tokens, int n, bool async_stream, bool direct_metal = false,
+                     bool upload_gpu = true);
     void dequant_ple_raw_from(const uint8_t* raw_base, float* emb_dst, int n) const;
     void dequant_ple_raw(float* emb_dst, int n) const;
     void finish_ple_direct();
@@ -303,7 +314,15 @@ private:
     void validate_draft_head_options();
     void flush_df2_pending();
     void upload_df2_ring(int64_t pos0, int64_t n);
+    void ensure_df2_owner_for_pos(int64_t pos0);
     bool fuse_sh_gate(const Layer& L, int il, int n) const;
+#if defined(STRATA_GPU_METAL)
+    static bool metal_gpu_ple_enabled() noexcept;
+    static bool metal_mtp_chain_enabled() noexcept;
+    static int metal_mtp_chain_k() noexcept;
+    static bool metal_df2_fuse_next_enabled() noexcept;
+    void drop_qwen4_metal_graphs();
+#endif
 
     std::vector<Block> blocks_;
     std::vector<bool> rec_layers_;
@@ -472,15 +491,45 @@ private:
     std::unique_ptr<DFlash2Drafter> df2_;
     std::vector<int> df2_tap_slot_;
     float* h_df2_ring_ = nullptr;
+    float* d_df2_ring_ = nullptr;   ///< Metal UMA device pointer aliasing h_df2_ring_ (0 extra RAM)
     float* d_df2_stage_ = nullptr;
     float* d_df2_backup_ = nullptr;
     void* ev_df2_tap_ = nullptr;
     int64_t df2_pending_pos0_ = 0;
     int df2_pending_n_ = 0;
+    int64_t df2_early_pos0_ = 0;
+    int df2_early_n_ = 0;
+    int64_t df2_fused_pos0_ = 0;
+    int df2_fused_n_ = 0;
     int df2_row_off_ = 0;
+    bool df2_early_commit_ = false;
     bool df2_in_replay_ = false;
     bool df2_ring_dirty_ = false;
+    int df2_owner_seq_ = -1;        ///< Hybrid DFlash2: seq owning df2_'s KV ring (-1 = unowned)
+    int64_t df2_synced_pos_ = -1;   ///< Hybrid DFlash2: pos through which owner seq's taps are synced (-1 = stale)
+    int64_t df2_warm_tokens_ = 0;   ///< Hybrid DFlash2: contiguous warm context tokens in df2_'s ring
     bool full_snaps_ = false;
+
+#if defined(STRATA_GPU_METAL)
+    // Zero-copy GPU PLE (STRATA_METAL_GPU_PLE=1, >=32 GiB unified memory)
+    const void* d_ple_table_ = nullptr;
+    uint64_t* d_ple_mult_ = nullptr;
+    uint64_t* d_ple_offsets_ = nullptr;
+    uint64_t* d_ple_vocab_sizes_ = nullptr;
+    int32_t* d_ple_ctx_ = nullptr;
+    int32_t* h_ple_ctx_ = nullptr;
+
+    // GPU-chained MTP (STRATA_METAL_MTP_CHAIN=1) + graph-captured draft_rows_of()
+    int32_t* d_mtp_tok_ = nullptr;
+    Likeliest* d_mtp_block_ = nullptr;
+    long long* d_mtp_at_ = nullptr;
+    std::map<std::vector<int>, void*> mtp_chain_graphs_;
+    std::map<std::vector<int>, void*> draft_rows_graphs_;
+    int mtp_chain_n_ = 0;
+    int64_t mtp_chain_pos_ = -1;
+    int mtp_chain_bound_ = -1;
+#endif
+    bool mtp_chain_rec_ = false;
 
     // Opt-in load-time dense weight requantization (--dense-requant)
     uint32_t dense_type_ = 0;

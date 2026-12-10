@@ -471,6 +471,11 @@ public:
         last_ids_ = std::move(it.ids);
         return std::move(it.line);
     }
+    /// True when at least one command line is already queued from stdin (non-blocking).
+    bool has_waiting() {
+        std::lock_guard<std::mutex> l(m_);
+        return !q_.empty();
+    }
     /// The next line when there is one.
     bool try_pop(std::string& line) {
         std::lock_guard<std::mutex> l(m_);
@@ -2042,6 +2047,22 @@ int serve(Session& ss) {
     std::vector<int> seqs, kept, row_of;
     std::vector<int32_t> feed, guess, picked;
     std::vector<size_t> which;
+    struct SoloDf2State {
+        int slot = -1;
+        Guesses guesses;
+        strata::spec::DraftPolicy policy{strata::spec::DraftPolicy::kMaxT};
+        bool prefetched = false;
+        int32_t prefetched_anchor = -1;
+        int64_t prefetched_pos = -1;
+        void reset(int s, int max_t) {
+            slot = s;
+            guesses = Guesses{};
+            policy = strata::spec::DraftPolicy{max_t};
+            prefetched = false;
+            prefetched_anchor = -1;
+            prefetched_pos = -1;
+        }
+    } solo_df2;
     const auto step = [&](bool seq0_busy = false) -> bool {
         seqs.clear();
         feed.clear();
@@ -2087,6 +2108,239 @@ int serve(Session& ss) {
             bdec_t0 = Clock::now();
             bdec_st0 = engine.stats();
         }
+        // Opt-in Hybrid DFlash2 (STRATA_POLY_HYBRID_DF2=1): when exactly one batch slot is active,
+        // seq 0 is idle, and no new stdin command is queued, run that lone slot through DFlash2
+        // block verify (preserving blk.40 KV/hn_ for instant lossless handoff to --batch-mtp on active>=2).
+        if (which.size() == 1 && !seq0_busy && engine.hybrid_df2_active() && engine.max_window() > 1 &&
+            !lines.has_waiting()) {
+            const size_t b = which[0];
+            Slot& sl = slots[b];
+            const int seq = (int) b + 1;
+            const int most = std::min(engine.max_window(), (int) strata::spec::DraftPolicy::kMaxT);
+            if (!sl.stop && (sl.max_new - sl.produced) >= 2 &&
+                (long long) sl.held.size() + most + 1 <= engine.max_context()) {
+                if (solo_df2.slot != (int) b) solo_df2.reset((int) b, most);
+                struct RestoreBound {
+                    strata::poly::Engine& e;
+                    ~RestoreBound() {
+                        try { e.bind(0); } catch (...) {}
+                    }
+                } restore_bound{engine};
+                engine.bind(seq);
+
+                const Clock::time_point round = Clock::now();
+                Sampler& sp = samplers[b];
+                const char* fin = nullptr;
+                auto emit_tok = [&](int32_t tok) -> bool {
+                    ++sl.produced;
+                    std::printf("BT %zu %d\n", b, (int) tok);
+                    fin = ss.is_eos(tok) ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
+                        : (long long) sl.held.size() + 2 > engine.max_context() ? "length" : nullptr;
+                    if (fin) sl.active = false;
+                    return fin == nullptr;
+                };
+
+                try {
+                    if (engine.df2_needs_seed()) {
+                        solo_df2.prefetched = false;
+                        engine.clear_fused_draft();
+                        for (;;) {
+                            try {
+                                engine.ensure_step_headroom(&seq, 1, 1);
+                                break;
+                            } catch (const strata::poly::BasinKvPoolExhausted&) {
+                                engine.bind(0);
+                                if (!reclaim_idle_for_step()) throw;
+                                engine.bind(seq);
+                            }
+                        }
+                        if (on_card) engine.eval_picks();
+                        engine.eval(&sl.next, 1, true);
+                        sl.held.push_back(sl.next);
+                        const int32_t t =
+                            on_card ? engine.picked(0)
+                                    : (int32_t) sp.pick(engine.logits(), engine.n_vocab(), sl.s, sl.held, sl.rng);
+                        emit_tok(t);
+                        sl.next = t;
+                        if (ss.trace_events) {
+                            ++bdec_steps;
+                            bdec_slots_max = std::max(bdec_slots_max, 1);
+                            bdec_tokens += 1;
+                            flush_batch_decode_window(!writing());
+                        }
+                        if (fin) std::printf("BDONE %zu %lld %s %.1f\n", b, sl.produced, fin, ms_since(sl.t0));
+                        std::fflush(stdout);
+                        return true;
+                    }
+
+                    for (;;) {
+                        try {
+                            engine.ensure_step_headroom(&seq, 1, most);
+                            break;
+                        } catch (const strata::poly::BasinKvPoolExhausted&) {
+                            engine.bind(0);
+                            if (!reclaim_idle_for_step()) throw;
+                            engine.bind(seq);
+                        }
+                    }
+
+                    int32_t w[strata::spec::DraftPolicy::kMaxT], d[strata::spec::DraftPolicy::kMaxT];
+                    float dp[strata::spec::DraftPolicy::kMaxT];
+                    const bool use_dcut = Guesses::dcut_enabled();
+                    const bool ask = solo_df2.guesses.begin(/*blocks=*/true, solo_df2.policy, /*at_once=*/true);
+                    const auto count = [&](int in, int n, bool fused = false) {
+                        return solo_df2.guesses.end(in, n, ms_since(round), engine.took_record(), fused);
+                    };
+                    const bool have_prefetched = solo_df2.prefetched && solo_df2.prefetched_anchor == sl.next &&
+                                                 solo_df2.prefetched_pos == engine.pos() && engine.fused_draft_ready();
+                    solo_df2.prefetched = false;
+
+                    strata::spec::DraftPolicy::Pick use = solo_df2.policy.choose(1, 0, 0);
+                    int dcut_sent = 0;
+                    if (ask) {
+                        const int max_d = most - 1;
+                        int n_d = 0;
+                        if (use_dcut && max_d > 0) {
+                            double ask_ms = 0.0;
+                            int avail = 0;
+                            if (have_prefetched && solo_df2.guesses.has_ask_ms()) {
+                                avail = std::min(max_d, engine.block_drafts());
+                                for (int i = 0; i < avail; ++i) {
+                                    d[i] = engine.block_token(i);
+                                    dp[i] = engine.block_prob(i);
+                                }
+                            } else {
+                                const Clock::time_point asked_at = Clock::now();
+                                d[0] = engine.draft(sl.next, 0, &dp[0]);
+                                ask_ms = ms_since(asked_at);
+                                avail = std::min(max_d, engine.block_drafts());
+                                for (int i = 1; i < avail; ++i) {
+                                    d[i] = engine.block_token(i);
+                                    dp[i] = engine.block_prob(i);
+                                }
+                            }
+                            n_d = solo_df2.guesses.choose_block(dp, avail, ask_ms);
+                            dcut_sent = n_d;
+                        } else if (have_prefetched && solo_df2.guesses.has_ask_ms()) {
+                            const int avail = std::min(max_d, engine.block_drafts());
+                            for (int i = 0; i < avail && solo_df2.guesses.wants(n_d); ++i) {
+                                d[n_d] = engine.block_token(i);
+                                if (!solo_df2.guesses.takes(n_d, engine.block_prob(i), 0.0)) break;
+                                ++n_d;
+                            }
+                        } else {
+                            for (int32_t from = sl.next; n_d < max_d && solo_df2.guesses.wants(n_d); from = d[n_d++]) {
+                                float p = 0.f;
+                                const Clock::time_point asked_at = Clock::now();
+                                d[n_d] = engine.draft(from, n_d, &p);
+                                if (!solo_df2.guesses.takes(n_d, p, ms_since(asked_at))) break;
+                            }
+                        }
+                        use = solo_df2.policy.choose(1 + n_d, 0, 0);
+                    }
+                    const int max_t = (int) std::min<int64_t>(
+                        {(int64_t) use.t, sl.max_new - sl.produced,
+                         (int64_t) engine.max_context() - (int64_t) sl.held.size() - 1});
+                    use.t = std::max(1, max_t);
+
+                    if (use.t == 1) {
+                        engine.clear_fused_draft();
+                        if (on_card) engine.eval_picks();
+                        engine.eval(&sl.next, 1, true);
+                        sl.held.push_back(sl.next);
+                        const int32_t t =
+                            on_card ? engine.picked(0)
+                                    : (int32_t) sp.pick(engine.logits(), engine.n_vocab(), sl.s, sl.held, sl.rng);
+                        emit_tok(t);
+                        sl.next = t;
+                        solo_df2.policy.observe(false, 1, 0, 0, count(1, 1));
+                        if (ss.trace_events) {
+                            ++bdec_steps;
+                            bdec_slots_max = std::max(bdec_slots_max, 1);
+                            bdec_tokens += 1;
+                            flush_batch_decode_window(!writing());
+                        }
+                        if (fin) std::printf("BDONE %zu %lld %s %.1f\n", b, sl.produced, fin, ms_since(sl.t0));
+                        std::fflush(stdout);
+                        return true;
+                    }
+
+                    w[0] = sl.next;
+                    std::copy(d, d + use.t - 1, w + 1);
+                    if (on_card) {
+                        engine.eval_picks();
+                        if (engine.can_fuse_draft() &&
+                            engine.pos() + use.t + engine.draft_block_cap() <= engine.max_context() &&
+                            sl.produced + use.t < sl.max_new) {
+                            engine.fuse_draft_next();
+                        }
+                    }
+                    engine.window(w, use.t);
+                    auto pick_row = [&](int row) -> int32_t {
+                        return on_card ? engine.picked(row)
+                                       : (int32_t) sp.pick(engine.logits_of(row), engine.n_vocab(), sl.s, sl.held,
+                                                           sl.rng);
+                    };
+                    sl.held.push_back(w[0]);
+                    int kept_n = 1;
+                    int right = 0;
+                    int32_t t = pick_row(0);
+                    bool more = emit_tok(t);
+                    while (more && kept_n < use.t && t == w[kept_n]) {
+                        sl.held.push_back(t);
+                        t = pick_row(kept_n);
+                        ++right;
+                        ++kept_n;
+                        more = emit_tok(t);
+                    }
+                    sl.next = t;
+                    engine.keep(kept_n);
+
+                    if (use_dcut && dcut_sent > 0) solo_df2.guesses.observe_block(use.t - 1, right);
+                    solo_df2.policy.observe(false, use.t, right, 0,
+                                            count(use.t, kept_n, engine.fused_draft_ready()));
+                    if (more && engine.fused_draft_ready()) {
+                        solo_df2.prefetched = true;
+                        solo_df2.prefetched_anchor = t;
+                        solo_df2.prefetched_pos = engine.pos();
+                    }
+                    if (ss.trace_events) {
+                        ++bdec_steps;
+                        bdec_slots_max = std::max(bdec_slots_max, 1);
+                        bdec_tokens += kept_n;
+                        bdec_drafts_off += use.t - 1;
+                        bdec_drafts_acc += right + (more ? 0 : (kept_n < use.t && t == w[kept_n] ? 1 : 0));
+                        flush_batch_decode_window(!writing());
+                    }
+                    if (fin) std::printf("BDONE %zu %lld %s %.1f\n", b, sl.produced, fin, ms_since(sl.t0));
+                    std::fflush(stdout);
+                    return true;
+                } catch (const strata::poly::BasinKvPoolExhausted& e) {
+                    std::fprintf(stderr, "strata-poly: batch-df2: %s; ending slot %zu\n", e.what(), b);
+                    flush_batch_decode_window(true);
+                    std::printf("BDONE %zu %lld length %.1f\n", b, sl.produced, ms_since(sl.t0));
+                    sl.active = false;
+                    solo_df2.prefetched = false;
+                    std::fflush(stdout);
+                    return true;
+                } catch (const strata::poly::KvFull& e) {
+                    std::fprintf(stderr, "strata-poly: batch-df2: %s; ending slot %zu\n", e.what(), b);
+                    flush_batch_decode_window(true);
+                    std::printf("BDONE %zu %lld length %.1f\n", b, sl.produced, ms_since(sl.t0));
+                    sl.active = false;
+                    solo_df2.prefetched = false;
+                    std::fflush(stdout);
+                    return true;
+                } catch (const std::exception& e) {
+                    flush_batch_decode_window(true);
+                    std::fprintf(stderr, "strata-poly: batch-df2: %s\n", e.what());
+                    std::printf("ERR %s\n", e.what());
+                    std::fflush(stdout);
+                    return false;
+                }
+            }
+        }
+        solo_df2.prefetched = false;
         try {
             for (;;) {
                 try {
