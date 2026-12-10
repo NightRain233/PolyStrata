@@ -543,7 +543,7 @@ class TestSafetyGuardsAndManagedConfig(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             src_prof = Path(td) / "orig-profile.txt"
             src_prof.write_text("0 0 100\n", encoding="utf-8")
-            for preset in ("m4-16gb-p3", "m4-16gb-lossless", "m4-16gb-single16k"):
+            for preset in ("m4-16gb-p3", "m4-16gb-v6", "m4-16gb-lossless", "m4-16gb-single16k"):
                 srv = bench.ManagedServer(
                     exe=str(Path(td) / "strata-poly"),
                     model_path=str(Path(td) / "model.gguf"),
@@ -565,6 +565,139 @@ class TestSafetyGuardsAndManagedConfig(unittest.TestCase):
                 # Profile must be copied to temp dir, not pointing at original
                 idx = cfg["args"].index("--expert-profile")
                 self.assertNotEqual(Path(cfg["args"][idx + 1]).resolve(), src_prof.resolve())
+
+    def test_m4_16gb_p3_aligned_and_v6_draft_vocab_resolution(self):
+        p3 = bench.PRESETS["m4-16gb-p3"]
+        v6 = bench.PRESETS["m4-16gb-v6"]
+
+        # m4-16gb-p3 carries the live-48496d4 prefill/consensus flags and stays default-off for --swap-adaptive.
+        def _flag_pair(args: list[str], flag: str) -> str:
+            idx = args.index(flag)
+            return args[idx + 1]
+
+        self.assertEqual(_flag_pair(p3["args"], "--prefill-cache-bias"), "1.0")
+        self.assertEqual(_flag_pair(p3["args"], "--prefill-cache-bias-max"), "2048")
+        self.assertIn("--prefill-prefetch", p3["args"])
+        self.assertEqual(_flag_pair(p3["args"], "--consensus-bias"), "0.8")
+        self.assertNotIn("--swap-adaptive", p3["args"])
+
+        # m4-16gb-v6 mirrors m4-16gb-p3 + --swap-adaptive + optional draft_vocab.
+        self.assertEqual(v6["args"], p3["args"] + ["--swap-adaptive"])
+        self.assertEqual(v6["parallel"], p3["parallel"])
+        self.assertEqual(v6["server_config"], p3["server_config"])
+        self.assertEqual(v6["env"], p3["env"])
+        self.assertEqual(v6.get("draft_vocab"), "data/draft_vocab.bin")
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            clean_env = {
+                k: v for k, v in os.environ.items()
+                if k not in ("STRATA_POLY_DF2_VOCAB", "STRATA_QWEN4_DRAFT_VOCAB_FILE")
+            }
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                # Case 1: draft_vocab file present under terminal_dir -> resolved and appended.
+                term_with = td_path / "term_with"
+                dv_file = term_with / "data" / "draft_vocab.bin"
+                dv_file.parent.mkdir(parents=True)
+                dv_file.write_bytes(b"\x00\x00\x00\x00")
+                run_with = td_path / "run_with"
+                run_with.mkdir()
+                srv_with = bench.ManagedServer(
+                    exe=str(td_path / "strata-poly"),
+                    model_path=str(td_path / "model.gguf"),
+                    preset="m4-16gb-v6",
+                    terminal_dir=str(term_with),
+                )
+                _, cfg_with, _ = srv_with.build_config(run_with)
+                self.assertIn("--swap-adaptive", cfg_with["args"])
+                self.assertEqual(_flag_pair(cfg_with["args"], "--draft-vocab-file"), str(dv_file.resolve()))
+
+                # Case 2: draft_vocab file missing -> cleanly omitted without crashing.
+                term_empty = td_path / "term_empty"
+                term_empty.mkdir()
+                run_empty = td_path / "run_empty"
+                run_empty.mkdir()
+                srv_empty = bench.ManagedServer(
+                    exe=str(td_path / "strata-poly"),
+                    model_path=str(td_path / "model.gguf"),
+                    preset="m4-16gb-v6",
+                    terminal_dir=str(term_empty),
+                )
+                _, cfg_empty, _ = srv_empty.build_config(run_empty)
+                self.assertIn("--swap-adaptive", cfg_empty["args"])
+                self.assertNotIn("--draft-vocab-file", cfg_empty["args"])
+
+                # Case 3: explicit --draft-vocab-file in extra_args -> preset does not duplicate it.
+                custom_dv = td_path / "custom_vocab.bin"
+                custom_dv.write_bytes(b"\x01\x00\x00\x00")
+                run_override = td_path / "run_override"
+                run_override.mkdir()
+                srv_override = bench.ManagedServer(
+                    exe=str(td_path / "strata-poly"),
+                    model_path=str(td_path / "model.gguf"),
+                    preset="m4-16gb-v6",
+                    terminal_dir=str(term_with),
+                    extra_args=["--draft-vocab-file", str(custom_dv)],
+                )
+                _, cfg_override, _ = srv_override.build_config(run_override)
+                self.assertEqual(cfg_override["args"].count("--draft-vocab-file"), 1)
+                self.assertEqual(_flag_pair(cfg_override["args"], "--draft-vocab-file"), str(custom_dv))
+
+                # Case 4: conflicting --draft-vocab CLI flags (separate or =form) suppress auto --draft-vocab-file.
+                for idx, extra in enumerate((["--draft-vocab", "65536"], ["--draft-vocab=65536"])):
+                    run_dv = td_path / f"run_dv_{idx}"
+                    run_dv.mkdir()
+                    srv_dv = bench.ManagedServer(
+                        exe=str(td_path / "strata-poly"),
+                        model_path=str(td_path / "model.gguf"),
+                        preset="m4-16gb-v6",
+                        terminal_dir=str(term_with),
+                        extra_args=extra,
+                    )
+                    _, cfg_dv, _ = srv_dv.build_config(run_dv)
+                    self.assertNotIn("--draft-vocab-file", cfg_dv["args"])
+
+                # Case 5: conflicting env vars (extra_env or inherited os.environ) suppress auto --draft-vocab-file.
+                for idx, extra_env in enumerate((
+                    {"STRATA_POLY_DF2_VOCAB": "65536"},
+                    {"STRATA_QWEN4_DRAFT_VOCAB_FILE": str(custom_dv)},
+                )):
+                    run_env = td_path / f"run_env_{idx}"
+                    run_env.mkdir()
+                    srv_env = bench.ManagedServer(
+                        exe=str(td_path / "strata-poly"),
+                        model_path=str(td_path / "model.gguf"),
+                        preset="m4-16gb-v6",
+                        terminal_dir=str(term_with),
+                        extra_env=extra_env,
+                    )
+                    _, cfg_env, _ = srv_env.build_config(run_env)
+                    self.assertNotIn("--draft-vocab-file", cfg_env["args"])
+
+            # Inherited os.environ suppresses auto --draft-vocab-file unless explicitly cleared by extra_env.
+            with mock.patch.dict(os.environ, {**clean_env, "STRATA_POLY_DF2_VOCAB": "65536"}, clear=True):
+                run_inh = td_path / "run_inh"
+                run_inh.mkdir()
+                srv_inh = bench.ManagedServer(
+                    exe=str(td_path / "strata-poly"),
+                    model_path=str(td_path / "model.gguf"),
+                    preset="m4-16gb-v6",
+                    terminal_dir=str(term_with),
+                )
+                _, cfg_inh, _ = srv_inh.build_config(run_inh)
+                self.assertNotIn("--draft-vocab-file", cfg_inh["args"])
+
+                run_clr = td_path / "run_clr"
+                run_clr.mkdir()
+                srv_clr = bench.ManagedServer(
+                    exe=str(td_path / "strata-poly"),
+                    model_path=str(td_path / "model.gguf"),
+                    preset="m4-16gb-v6",
+                    terminal_dir=str(term_with),
+                    extra_env={"STRATA_POLY_DF2_VOCAB": ""},
+                )
+                _, cfg_clr, _ = srv_clr.build_config(run_clr)
+                self.assertEqual(_flag_pair(cfg_clr["args"], "--draft-vocab-file"), str(dv_file.resolve()))
 
     def test_parse_suites_and_env(self):
         self.assertEqual(bench.parse_suites_arg("all"), list(bench.ALL_SUITES))

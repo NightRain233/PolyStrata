@@ -26,8 +26,8 @@
 #include "strata/poly/kernels.hpp"
 #include "strata/poly/vram_budget.hpp"
 #include "strata/poly/vmm_rollback.hpp"
-#if defined(STRATA_GPU_METAL)
 #include "strata/core/conversation_memory.hpp"
+#if defined(STRATA_GPU_METAL)
 #include "strata/gpu/metal.hpp"
 #endif
 #include "strata/kernels/native_mmvq.hpp"
@@ -4021,6 +4021,31 @@ int Engine::swap_half() const { return kSwapHalf; }
 // slots.  Then, for written tokens, the experts used lately that the cache lacks start on their way, each to the
 // slot of the cached expert of its size that was used least (among equals, the one the profile ranks last).
 //
+int Engine::adaptive_swap_trade_cap(int base_cap, std::optional<uint64_t> avail_bytes,
+                                    uint64_t min_free_bytes, int in_flight) noexcept {
+    if (base_cap <= 0) return 0;
+    constexpr uint64_t kFloorMin = uint64_t(1024) << 20;
+    constexpr uint64_t kSoftMidMin = uint64_t(1792) << 20;
+    constexpr uint64_t kSoftHiMin = uint64_t(2560) << 20;
+    const uint64_t floor = std::max<uint64_t>(min_free_bytes, kFloorMin);
+    const uint64_t floor_3_2 = floor > (UINT64_MAX / 3) ? UINT64_MAX : (floor * 3) / 2;
+    const uint64_t floor_2 = floor > (UINT64_MAX / 2) ? UINT64_MAX : floor * 2;
+    const uint64_t soft_mid = std::max<uint64_t>(floor_3_2, kSoftMidMin);
+    const uint64_t soft_hi = std::max<uint64_t>(floor_2, kSoftHiMin);
+    int cap = base_cap;
+    if (!avail_bytes) {
+        cap = std::min(base_cap, 8);
+    } else if (*avail_bytes < floor) {
+        cap = 0;
+    } else if (*avail_bytes < soft_mid) {
+        cap = std::min(base_cap, 2);
+    } else if (*avail_bytes < soft_hi) {
+        cap = std::min(base_cap, 6);
+    }
+    const int active = std::max(0, in_flight);
+    return cap > active ? cap - active : 0;
+}
+
 // A prompt batch neither counts nor moves anything.  What a prompt routes to says no more about the answer than
 // the profile does, and moving the cache while the prompt was read cost 3% of the reading speed (measured).
 void Engine::follow(int written) {
@@ -4133,6 +4158,7 @@ void Engine::follow(int written) {
         asked = true;
         --n_free;
     }
+    const int actual_free = n_free;
     // card_far_: a trade's outgoing expert is copied on st_ (below), so a window asks kFarTrades at most.  At 12 GB,
     // forced, 16 a window took the mirror's spares faster than arrivals gave them back, and calls fell back to the
     // host; 1 a window kept the cache from following the answer.
@@ -4140,6 +4166,18 @@ void Engine::follow(int written) {
     // Trades take a mirror spare each for the expert that goes out (build_mirror() keeps about kSwapTrades): more
     // uploads at a time (Inkling 2's default_swaps()) only fill a read's empty slots sooner, trades stay as many.
     n_free = std::min(n_free, kSwapTrades);
+    if (opt_.swap_adaptive && n_free > 0) {
+        const Clock::time_point now = Clock::now();
+        if (!swap_avail_valid_ || (now - swap_avail_at_) >= std::chrono::milliseconds(250)) {
+            swap_avail_cached_ = strata::core::available_host_bytes();
+            swap_avail_at_ = now;
+            swap_avail_valid_ = true;
+        }
+        const int in_flight = std::max(0, n_swap_ - actual_free);
+        const int trade_budget =
+            adaptive_swap_trade_cap(kSwapTrades, swap_avail_cached_, host_min_free_bytes_, in_flight);
+        n_free = std::min(n_free, trade_budget);
+    }
     if (n_free == 0) {
         if (asked) {
             { std::lock_guard<std::mutex> l(swap_m_); }
@@ -4366,6 +4404,11 @@ void Engine::load(const Options& o) {
 
     // STRATA_POLY_STAGE_RING=1: --stage-ring 1
     if (const char* v = std::getenv("STRATA_POLY_STAGE_RING"); v && *v) opt_.stage_ring = v[0] != '0';
+    // STRATA_METAL_SWAP_ADAPTIVE=1: --swap-adaptive (0 forces off)
+    if (const char* v = std::getenv("STRATA_METAL_SWAP_ADAPTIVE"); v && *v) {
+        if (std::strcmp(v, "1") == 0) opt_.swap_adaptive = true;
+        else if (std::strcmp(v, "0") == 0) opt_.swap_adaptive = false;
+    }
     // STRATA_POLY_STAGED_TILES=8,16,32: a prompt batch's staged experts go to llama.cpp's MMQ in size classes, the
     // experts of up to 8 rows in one launch, up to 16 in the next, up to 32 in the next, the rest in the last.  One
     // launch takes its tile width from its largest expert, and a tile computes that many columns whatever rows

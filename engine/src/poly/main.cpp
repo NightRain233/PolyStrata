@@ -1200,6 +1200,24 @@ std::filesystem::path session_path(const std::string& name) {
     return std::filesystem::path(utf8);
 }
 
+std::string path_utf8(const std::filesystem::path& p) {
+    const auto u8 = p.u8string();
+    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+}
+
+bool stat_pin_file(const std::filesystem::path& p, uint64_t& size_out, int64_t& mtime_out) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (!fs::is_regular_file(p, ec) || ec) return false;
+    const uintmax_t sz = fs::file_size(p, ec);
+    if (ec || sz == 0) return false;
+    const auto wt = fs::last_write_time(p, ec);
+    if (ec) return false;
+    size_out = (uint64_t) sz;
+    mtime_out = (int64_t) wt.time_since_epoch().count();
+    return true;
+}
+
 // Whether a file of `total` bytes starts as this engine's session files do: the magic and the binding, read with
 // get().  Returns what is wrong with it, or nothing.
 template<class Get>
@@ -1255,6 +1273,10 @@ std::string pin_session_named(Session& ss, const std::string& slot_name, bool re
     uint64_t want = 0;
     if (r == Restored::ok) in.read((char*) &want, 8);
     if (r != Restored::ok || in.gcount() != 8 || want != hash.digest()) return no("the file is damaged");
+    uint64_t disk_size = 0;
+    int64_t disk_mtime = 0;
+    const bool st_ok = stat_pin_file(path, disk_size, disk_mtime) && disk_size == total;
+    ss.kept.set_pinned_disk_path(slot_name, path_utf8(path), disk_size, disk_mtime, st_ok);
     const long long tok = ss.kept.pinned_tokens(slot_name);
     const size_t bytes = ss.kept.pinned_bytes(slot_name);
     std::fprintf(stderr, "strata-poly: pinned session%s%s: %lld tokens, %zu MiB (%s) beside the conversation cache, "
@@ -1352,20 +1374,16 @@ void load_pin_dir(Session& ss) {
     for (const fs::path& p : bins) {
         const auto u8stem = p.stem().u8string();
         const std::string name(reinterpret_cast<const char*>(u8stem.data()), u8stem.size());
+        const std::string p_utf8 = path_utf8(p);
         if (!is_valid_pin_name(name)) {
-            std::fprintf(stderr, "strata-poly: --pin-dir skipping %s: invalid pin name\n", p.string().c_str());
+            std::fprintf(stderr, "strata-poly: --pin-dir skipping %s: invalid pin name\n", p_utf8.c_str());
             continue;
         }
         bool io = false;
-        if (const std::string why = pin_session_named(ss, name, true, p.string(), io); !why.empty()) {
-            std::fprintf(stderr, "strata-poly: --pin-dir %s: %s; skipped\n", p.string().c_str(), why.c_str());
+        if (const std::string why = pin_session_named(ss, name, true, p_utf8, io); !why.empty()) {
+            std::fprintf(stderr, "strata-poly: --pin-dir %s: %s; skipped\n", p_utf8.c_str(), why.c_str());
         }
     }
-}
-
-std::string path_utf8(const std::filesystem::path& p) {
-    const auto u8 = p.u8string();
-    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
 }
 
 uint64_t prefix_file_key(uint64_t binds, const int32_t* tokens, int64_t at) {
@@ -2017,6 +2035,7 @@ bool session_file(Session& ss, bool save, const std::string& name, bool batch) {
             return refuse(!ec && left.available < total ? SessionError::storage : SessionError::io,
                           why.empty() ? "the file cannot be written" : why);
         }
+        ss.kept.invalidate_pinned_disk_path(path_utf8(path));
         done = total;
         moved();
         std::fprintf(stderr, "strata-poly: session saved: %zu tokens, %llu MiB in %.0f ms\n", ss.kept.seq().size(),
@@ -2666,7 +2685,9 @@ int serve(Session& ss) {
                 refuse(strata::core::SessionError::invalid, "no active conversation to pin");
                 continue;
             }
-            const auto r = ss.kept.pin_current(slot_name, resident);
+            bool pin_reused = false;
+            Conversations<Engine>::PinDiskInfo existing_disk;
+            const auto r = ss.kept.pin_current(slot_name, resident, &pin_reused, &existing_disk);
             if (r == Conversations<Engine>::Restored::memory) {
                 refuse(strata::core::SessionError::memory, "no memory for pinned prefix");
                 continue;
@@ -2679,11 +2700,23 @@ int serve(Session& ss) {
             if (!save_path.empty()) disk_path = session_path(save_path);
             else if (save_mode != 0 && !ss.pin_dir.empty()) disk_path = session_path(ss.pin_dir) / (slot_name + ".bin");
             if (!disk_path.empty()) {
-                strata::core::SessionError kind = strata::core::SessionError::io;
-                std::string why;
-                if (!save_pin_file(ss, disk_path, kind, why)) {
-                    refuse(kind, why);
-                    continue;
+                const std::string disk_path_utf8 = path_utf8(disk_path);
+                uint64_t cur_size = 0;
+                int64_t cur_mtime = 0;
+                const bool disk_ok = pin_reused && existing_disk.verified && existing_disk.path == disk_path_utf8 &&
+                                     stat_pin_file(disk_path, cur_size, cur_mtime) &&
+                                     cur_size == existing_disk.size && cur_mtime == existing_disk.mtime_ns;
+                if (!disk_ok) {
+                    strata::core::SessionError kind = strata::core::SessionError::io;
+                    std::string why;
+                    if (!save_pin_file(ss, disk_path, kind, why)) {
+                        refuse(kind, why);
+                        continue;
+                    }
+                    uint64_t saved_size = 0;
+                    int64_t saved_mtime = 0;
+                    const bool st_ok = stat_pin_file(disk_path, saved_size, saved_mtime);
+                    ss.kept.set_pinned_disk_path(slot_name, disk_path_utf8, saved_size, saved_mtime, st_ok);
                 }
             } else if (save_mode == 1) {
                 refuse(strata::core::SessionError::invalid, "save=1 needs --pin-dir or path=");
@@ -2691,8 +2724,9 @@ int serve(Session& ss) {
             }
             const long long tok = ss.kept.pinned_tokens(slot_name);
             const size_t bytes = ss.kept.pinned_bytes(slot_name);
-            std::fprintf(stderr, "strata-poly: pinned slot '%s': %lld tokens, %zu MiB (%s) in %.1f ms\n",
-                         slot_name.c_str(), tok, bytes >> 20, resident ? "ram" : "spill", ms_since(t0));
+            std::fprintf(stderr, "strata-poly: pinned slot '%s': %lld tokens, %zu MiB (%s%s) in %.1f ms\n",
+                         slot_name.c_str(), tok, bytes >> 20, resident ? "ram" : "spill",
+                         pin_reused ? ", reused" : "", ms_since(t0));
             std::printf("PINNED %lld %zu %.1f\n", tok, bytes, ms_since(t0));
             std::fflush(stdout);
             continue;
@@ -2748,7 +2782,9 @@ int serve(Session& ss) {
                     ss.kept.unpin_named(name);
                     if (unlink_disk && !ss.pin_dir.empty()) {
                         std::error_code ec;
-                        std::filesystem::remove(session_path(ss.pin_dir) / (name + ".bin"), ec);
+                        const std::filesystem::path p = session_path(ss.pin_dir) / (name + ".bin");
+                        std::filesystem::remove(p, ec);
+                        ss.kept.invalidate_pinned_disk_path(path_utf8(p));
                     }
                 }
             }
@@ -3374,6 +3410,8 @@ void usage() {
                  "  --expert-swaps N       while an answer is written, up to N experts it keeps using are on their way\n"
                  "                         into VRAM, in place of cached ones it uses less (default 64, Inkling 2: 128;\n"
                  "                         up to 256; 0 = the cache stays as it was loaded)\n"
+                 "  --swap-adaptive        opt-in: throttle follow() expert swap bursts by available host RAM to avoid\n"
+                 "                         unified-memory swap stalls (default off; STRATA_METAL_SWAP_ADAPTIVE=1)\n"
                  "  --ram-experts-mib N    hold N MiB of RAM for the experts outside VRAM, during answers too: the ones\n"
                  "                         used most lately; the rest stay in the file cache for other programs to take,\n"
                  "                         and are read back when a token needs them (default: all of them when they\n"
@@ -3750,6 +3788,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-draft") o.draft = false;
         else if (a == "--draft-model" || a == "--dflash2") o.draft_model = val();
         else if (a == "--expert-swaps") o.expert_swaps = std::atoi(val());
+        else if (a == "--swap-adaptive") o.swap_adaptive = true;
         else if (a == "--ram-experts-mib") o.ram_experts_mib = std::atoll(val());
         else if (a == "--pool-uncached") o.pool_uncached = true;
         else if (a == "--no-pool-uncached") o.pool_uncached = false;

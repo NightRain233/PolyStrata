@@ -38,6 +38,7 @@ struct Fake {
     static constexpr int64_t ctx = 1 << 16;
     uint64_t h = 1;
     int64_t at = 0, read = 0;
+    mutable int64_t save_state_calls = 0;
     mutable int64_t save_rows_calls = 0;
     int64_t load_rows_calls = 0;
     size_t state = 8;   // bytes a checkpoint takes; the hash is the first 8
@@ -51,7 +52,10 @@ struct Fake {
         }
     }
     size_t state_bytes() const { return state; }
-    void save_state(uint8_t* dst) const { std::memcpy(dst, &h, 8); }
+    void save_state(uint8_t* dst) const {
+        ++save_state_calls;
+        std::memcpy(dst, &h, 8);
+    }
     void load_state(const uint8_t* src, int64_t pos) { std::memcpy(&h, src, 8), at = pos; }
     size_t row_bytes() const { return 16; }
     void save_rows(int64_t first, int64_t n, uint8_t* dst) const {
@@ -1928,6 +1932,197 @@ void auto_shared_prefix_cow_disk_seam() {
     }
 }
 
+void pin_current_idempotent_and_resident_transitions() {
+    using PinDiskInfo = Conversations<Fake>::PinDiskInfo;
+    Chat c(options(0, 0));
+    const std::vector<int32_t> sys_a = text(951, 512);
+    const std::vector<int32_t> sys_b = text(952, 512);
+    const std::vector<int32_t> other = text(953, 300);
+
+    // Helper: read exact token list into cur_ with reply=0.
+    auto load_exact = [&](const std::vector<int32_t>& toks) {
+        std::vector<int32_t> copy = toks;
+        c.ask(copy, /*reply=*/0);
+    };
+    auto find_resident = [&](const std::string& slot_name) -> int {
+        for (const auto& info : c.kept.pinned_info())
+            if (info.name == slot_name) return info.resident ? 1 : 0;
+        return -1;
+    };
+
+    // 1. First pin_current("sys", resident=true): fresh capture, reused == false, saves state and rows.
+    load_exact(sys_a);
+    const int64_t st0 = c.e.save_state_calls;
+    const int64_t rw0 = c.e.save_rows_calls;
+    bool reused = true;
+    PinDiskInfo disk{"stale", 99, 88, true};
+    check(c.kept.pin_current("sys", /*resident=*/true, &reused, &disk) == Restored::ok,
+          "idempotent pin_current: initial capture succeeds");
+    check(!reused && disk.path.empty() && !disk.verified && disk.size == 0 && disk.mtime_ns == 0,
+          "idempotent pin_current: initial capture sets reused=false and clears disk metadata");
+    check(c.e.save_state_calls > st0 && c.e.save_rows_calls > rw0,
+          "idempotent pin_current: initial capture saves state and rows");
+
+    c.kept.set_pinned_disk_path("sys", "/tmp/pin-sys.bin", 123456, 789012345, /*verified=*/true);
+
+    // 2. Repeated pin_current("sys", resident=true) on exact same cur_: reused == true, ZERO save_state/save_rows calls.
+    const int64_t st1 = c.e.save_state_calls;
+    const int64_t rw1 = c.e.save_rows_calls;
+    reused = false;
+    disk = {};
+    check(c.kept.pin_current("sys", /*resident=*/true, &reused, &disk) == Restored::ok,
+          "idempotent pin_current: immediate repeat succeeds");
+    check(reused && disk.verified && disk.path == "/tmp/pin-sys.bin" && disk.size == 123456 &&
+              disk.mtime_ns == 789012345,
+          "idempotent pin_current: immediate repeat returns reused=true and exact disk fingerprint");
+    check(c.e.save_state_calls == st1 && c.e.save_rows_calls == rw1,
+          "idempotent pin_current: immediate repeat makes zero save_state/save_rows calls");
+
+    // 3. Switch away and re-read sys_a (cur_ has no end mark and unsaved last token row): still hits fast path!
+    load_exact(other);
+    load_exact(sys_a);
+    const int64_t st2 = c.e.save_state_calls;
+    const int64_t rw2 = c.e.save_rows_calls;
+    reused = false;
+    disk = {};
+    check(c.kept.pin_current("sys", /*resident=*/true, &reused, &disk) == Restored::ok,
+          "idempotent pin_current: repeat after switching away succeeds");
+    check(reused && disk.verified && disk.path == "/tmp/pin-sys.bin" && disk.size == 123456 &&
+              disk.mtime_ns == 789012345,
+          "idempotent pin_current: repeat after switch returns reused=true and exact disk fingerprint");
+    check(c.e.save_state_calls == st2 && c.e.save_rows_calls == rw2,
+          "idempotent pin_current: repeat after switch makes zero save_state/save_rows calls");
+
+    // 4. Same name, DIFFERENT tokens: invalidates old entry (reused == false, empty disk) and saves new content.
+    load_exact(sys_b);
+    const int64_t st3 = c.e.save_state_calls;
+    const int64_t rw3 = c.e.save_rows_calls;
+    reused = true;
+    disk = {"stale", 1, 2, true};
+    check(c.kept.pin_current("sys", /*resident=*/true, &reused, &disk) == Restored::ok,
+          "idempotent pin_current: different tokens re-pin succeeds");
+    check(!reused && disk.path.empty() && !disk.verified,
+          "idempotent pin_current: different tokens invalidates reuse and clears disk metadata");
+    check(c.e.save_state_calls > st3 && c.e.save_rows_calls > rw3,
+          "idempotent pin_current: different tokens saves new state and rows");
+    load_exact(other);
+    std::vector<int32_t> follow_b = sys_b + text(954, 16);
+    check(c.ask(follow_b, /*reply=*/1) == (int64_t) sys_b.size(),
+          "idempotent pin_current: updated pin serves new sequence");
+
+    // 5. Resident upgrade (false -> true): reuses existing slot in place with zero save_state/save_rows calls.
+    load_exact(sys_a);
+    reused = true;
+    disk = {};
+    check(c.kept.pin_current("spill_slot", /*resident=*/false, &reused, &disk) == Restored::ok,
+          "idempotent pin_current: non-resident spill pin succeeds");
+    check(!reused, "idempotent pin_current: initial non-resident pin sets reused=false");
+    c.kept.set_pinned_disk_path("spill_slot", "/tmp/pin-spill.bin", 222222, 333333333, /*verified=*/true);
+    c.kept.release();
+    check(find_resident("spill_slot") == 0, "idempotent pin_current: spill_slot starts resident=false");
+    check(c.kept.pinned_ram_blobs("spill_slot") == 0,
+          "idempotent pin_current: spill_slot blobs are not RAM-pinned before upgrade");
+
+    const int64_t st4 = c.e.save_state_calls;
+    const int64_t rw4 = c.e.save_rows_calls;
+    reused = false;
+    disk = {};
+    check(c.kept.pin_current("spill_slot", /*resident=*/true, &reused, &disk) == Restored::ok,
+          "idempotent pin_current: upgrade false -> true succeeds");
+    check(reused && disk.verified && disk.path == "/tmp/pin-spill.bin" && disk.size == 222222 &&
+              disk.mtime_ns == 333333333,
+          "idempotent pin_current: upgrade false -> true hits fast path and preserves disk fingerprint");
+    check(c.e.save_state_calls == st4 && c.e.save_rows_calls == rw4,
+          "idempotent pin_current: upgrade false -> true makes zero save_state/save_rows calls");
+    check(find_resident("spill_slot") == 1 && c.kept.pinned_ram_blobs("spill_slot") > 0,
+          "idempotent pin_current: spill_slot upgraded to resident=true with RAM-pinned blobs");
+
+    // 6. In-place resident downgrade (true -> false) on unshared blobs: reused == true, ZERO save_state/save_rows,
+    //    resident flips to false, and blobs are unpinned from RAM.
+    load_exact(sys_b);
+    c.kept.set_pinned_disk_path("sys", "/tmp/pin-sys-b.bin", 444444, 555555555, /*verified=*/true);
+    check(find_resident("sys") == 1 && c.kept.pinned_ram_blobs("sys") > 0,
+          "idempotent pin_current: sys starts resident=true with RAM-pinned blobs before downgrade");
+    const int64_t st5 = c.e.save_state_calls;
+    const int64_t rw5 = c.e.save_rows_calls;
+    reused = false;
+    disk = {};
+    check(c.kept.pin_current("sys", /*resident=*/false, &reused, &disk) == Restored::ok,
+          "idempotent pin_current: in-place downgrade true -> false succeeds");
+    check(reused && disk.verified && disk.path == "/tmp/pin-sys-b.bin" && disk.size == 444444 &&
+              disk.mtime_ns == 555555555,
+          "idempotent pin_current: in-place downgrade returns reused=true and preserves disk fingerprint");
+    check(c.e.save_state_calls == st5 && c.e.save_rows_calls == rw5,
+          "idempotent pin_current: in-place downgrade makes zero save_state/save_rows calls");
+    check(find_resident("sys") == 0 && c.kept.pinned_ram_blobs("sys") == 0,
+          "idempotent pin_current: in-place downgrade clears resident and unpins unshared blobs");
+
+    // 7. Shared-blob safety across two resident pins: downgrading shared_a must NOT unpin blobs shared with shared_b!
+    const std::vector<int32_t> sys_shared = text(955, 512);
+    load_exact(sys_shared);
+    check(c.kept.pin_current("shared_a", /*resident=*/true) == Restored::ok,
+          "shared-blob downgrade: pin shared_a succeeds");
+    check(c.kept.pin_current("shared_b", /*resident=*/true) == Restored::ok,
+          "shared-blob downgrade: pin shared_b from same cur_ succeeds");
+    const size_t shared_b_pinned_before = c.kept.pinned_ram_blobs("shared_b");
+    check(shared_b_pinned_before > 0 && c.kept.pinned_ram_blobs("shared_a") > 0,
+          "shared-blob downgrade: both shared pins have RAM-pinned blobs");
+
+    const int64_t st6 = c.e.save_state_calls;
+    const int64_t rw6 = c.e.save_rows_calls;
+    reused = false;
+    check(c.kept.pin_current("shared_a", /*resident=*/false, &reused) == Restored::ok,
+          "shared-blob downgrade: downgrade shared_a succeeds");
+    check(reused && c.e.save_state_calls == st6 && c.e.save_rows_calls == rw6,
+          "shared-blob downgrade: downgrade shared_a is in-place with zero saves");
+    check(find_resident("shared_a") == 0 && find_resident("shared_b") == 1,
+          "shared-blob downgrade: shared_a is spill while shared_b remains resident");
+    check(c.kept.pinned_ram_blobs("shared_b") == shared_b_pinned_before,
+          "shared-blob downgrade: blobs shared with resident shared_b stay RAM-pinned");
+
+    // Once shared_b is also downgraded, all shared blobs unpin cleanly.
+    reused = false;
+    check(c.kept.pin_current("shared_b", /*resident=*/false, &reused) == Restored::ok,
+          "shared-blob downgrade: downgrade shared_b succeeds");
+    check(reused && find_resident("shared_b") == 0 && c.kept.pinned_ram_blobs("shared_b") == 0 &&
+              c.kept.pinned_ram_blobs("shared_a") == 0,
+          "shared-blob downgrade: downgrading last resident sharer unpins all shared blobs");
+
+    // 8. Disk path uniqueness + invalidate_pinned_disk_path():
+    //    Assigning the same path to shared_b must invalidate shared_a's stale claim, and invalidate_pinned_disk_path
+    //    must clear only the matching path.
+    c.kept.set_pinned_disk_path("shared_a", "/tmp/shared-pin.bin", 1000, 2000, /*verified=*/true);
+    c.kept.set_pinned_disk_path("sys", "/tmp/other-pin.bin", 3000, 4000, /*verified=*/true);
+    c.kept.set_pinned_disk_path("shared_b", "/tmp/shared-pin.bin", 5000, 6000, /*verified=*/true);
+
+    disk = {"stale", 1, 2, true};
+    check(c.kept.pin_current("shared_a", /*resident=*/false, &reused, &disk) == Restored::ok && reused,
+          "disk uniqueness: shared_a still reuses in-memory entry");
+    check(disk.path.empty() && !disk.verified && disk.size == 0 && disk.mtime_ns == 0,
+          "disk uniqueness: set_pinned_disk_path on shared_b cleared shared_a's duplicate path");
+
+    disk = {};
+    check(c.kept.pin_current("shared_b", /*resident=*/false, &reused, &disk) == Restored::ok && reused,
+          "disk uniqueness: shared_b reuses in-memory entry");
+    check(disk.verified && disk.path == "/tmp/shared-pin.bin" && disk.size == 5000 && disk.mtime_ns == 6000,
+          "disk uniqueness: shared_b retains new fingerprint");
+
+    c.kept.invalidate_pinned_disk_path("/tmp/shared-pin.bin");
+    disk = {"stale", 1, 2, true};
+    check(c.kept.pin_current("shared_b", /*resident=*/false, &reused, &disk) == Restored::ok && reused,
+          "disk invalidation: shared_b still reuses in-memory entry");
+    check(disk.path.empty() && !disk.verified && disk.size == 0 && disk.mtime_ns == 0,
+          "disk invalidation: invalidate_pinned_disk_path cleared shared_b's fingerprint");
+
+    // Unrelated entry on /tmp/other-pin.bin stays intact.
+    load_exact(sys_b);
+    disk = {};
+    check(c.kept.pin_current("sys", /*resident=*/false, &reused, &disk) == Restored::ok && reused,
+          "disk invalidation: unrelated sys slot reuses");
+    check(disk.verified && disk.path == "/tmp/other-pin.bin" && disk.size == 3000 && disk.mtime_ns == 4000,
+          "disk invalidation: unrelated entry's disk fingerprint untouched");
+}
+
 int main() {
     spill();
     for (const int64_t f : {0, 6000, 700}) {   // 700: reads that start and end between checkpoints
@@ -1949,6 +2144,7 @@ int main() {
     persistent_shared_prefix();
     auto_shared_prefix_cow();
     auto_shared_prefix_cow_disk_seam();
+    pin_current_idempotent_and_resident_transitions();
     quits = 3;   // with reads given up, the places a prompt is taken up from are others: any order, any options
     for (const int64_t f : {6000, 700}) {
         far = f;

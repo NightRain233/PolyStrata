@@ -666,6 +666,70 @@ void test_prefill_bias_rank_gated_seam() {
     std::printf("  [PASS] test_prefill_bias_rank_gated_seam\n");
 }
 
+void test_adaptive_swap_trade_cap() {
+    constexpr uint64_t MiB = uint64_t(1) << 20;
+
+    // Default opt-in invariant: swap_adaptive must default OFF.
+    require(!strata::poly::Options{}.swap_adaptive, "Options::swap_adaptive must default to false");
+
+    // Non-positive base_cap always yields 0.
+    require(Engine::adaptive_swap_trade_cap(0, 8192 * MiB, 1024 * MiB, 0) == 0, "base_cap=0 must return 0");
+    require(Engine::adaptive_swap_trade_cap(-4, 8192 * MiB, 1024 * MiB, 0) == 0, "base_cap<0 must return 0");
+
+    // Unavailable host RAM (nullopt): conservative cap min(base_cap, 8), minus in_flight.
+    require(Engine::adaptive_swap_trade_cap(64, std::nullopt, 1024 * MiB, 0) == 8, "nullopt cap with base=64");
+    require(Engine::adaptive_swap_trade_cap(4, std::nullopt, 1024 * MiB, 0) == 4, "nullopt cap respects smaller base");
+    require(Engine::adaptive_swap_trade_cap(64, std::nullopt, 1024 * MiB, 5) == 3, "nullopt subtracts in_flight");
+    require(Engine::adaptive_swap_trade_cap(64, std::nullopt, 1024 * MiB, 8) == 0, "nullopt saturated at 0");
+    require(Engine::adaptive_swap_trade_cap(64, std::nullopt, 1024 * MiB, 12) == 0, "nullopt clamps over-cap in_flight");
+
+    // Standard 16 GB floor (min_free_bytes = 1024 MiB -> floor=1024, soft_mid=1792, soft_hi=2560 MiB).
+    const uint64_t f1024 = 1024 * MiB;
+    // Low: < floor -> 0
+    require(Engine::adaptive_swap_trade_cap(64, uint64_t(0), f1024, 0) == 0, "avail=0 < floor -> 0");
+    require(Engine::adaptive_swap_trade_cap(64, 512 * MiB, f1024, 0) == 0, "avail=512 MiB < floor -> 0");
+    require(Engine::adaptive_swap_trade_cap(64, 1024 * MiB - 1, f1024, 0) == 0, "avail=floor-1 -> 0");
+    // Mid: [floor, soft_mid) -> min(base_cap, 2)
+    require(Engine::adaptive_swap_trade_cap(64, 1024 * MiB, f1024, 0) == 2, "avail==floor -> 2");
+    require(Engine::adaptive_swap_trade_cap(64, 1792 * MiB - 1, f1024, 0) == 2, "avail==soft_mid-1 -> 2");
+    require(Engine::adaptive_swap_trade_cap(1, 1500 * MiB, f1024, 0) == 1, "mid respects base_cap=1");
+    require(Engine::adaptive_swap_trade_cap(64, 1500 * MiB, f1024, 1) == 1, "mid subtracts in_flight=1");
+    require(Engine::adaptive_swap_trade_cap(64, 1500 * MiB, f1024, 2) == 0, "mid saturates at in_flight=2");
+    require(Engine::adaptive_swap_trade_cap(64, 1500 * MiB, f1024, 10) == 0, "mid clamps in_flight>cap");
+    // Hi: [soft_mid, soft_hi) -> min(base_cap, 6)
+    require(Engine::adaptive_swap_trade_cap(64, 1792 * MiB, f1024, 0) == 6, "avail==soft_mid -> 6");
+    require(Engine::adaptive_swap_trade_cap(64, 2560 * MiB - 1, f1024, 0) == 6, "avail==soft_hi-1 -> 6");
+    require(Engine::adaptive_swap_trade_cap(4, 2048 * MiB, f1024, 0) == 4, "hi respects base_cap=4");
+    require(Engine::adaptive_swap_trade_cap(64, 2048 * MiB, f1024, 2) == 4, "hi subtracts in_flight=2");
+    require(Engine::adaptive_swap_trade_cap(64, 2048 * MiB, f1024, 6) == 0, "hi saturates at in_flight=6");
+    // Plentiful: >= soft_hi -> base_cap
+    require(Engine::adaptive_swap_trade_cap(64, 2560 * MiB, f1024, 0) == 64, "avail==soft_hi -> base_cap");
+    require(Engine::adaptive_swap_trade_cap(64, 8192 * MiB, f1024, 0) == 64, "avail=8 GiB -> base_cap");
+    require(Engine::adaptive_swap_trade_cap(64, 8192 * MiB, f1024, 10) == 54, "plentiful subtracts in_flight");
+    require(Engine::adaptive_swap_trade_cap(64, 8192 * MiB, f1024, 64) == 0, "plentiful saturates at base_cap");
+    require(Engine::adaptive_swap_trade_cap(64, 8192 * MiB, f1024, -3) == 64, "negative in_flight treated as 0");
+
+    // Larger min_free_bytes scales thresholds: min_free=2560 MiB -> floor=2560, soft_mid=3840, soft_hi=5120 MiB.
+    const uint64_t f2560 = 2560 * MiB;
+    require(Engine::adaptive_swap_trade_cap(64, 2560 * MiB - 1, f2560, 0) == 0, "scaled floor-1 -> 0");
+    require(Engine::adaptive_swap_trade_cap(64, 2560 * MiB, f2560, 0) == 2, "scaled floor -> 2");
+    require(Engine::adaptive_swap_trade_cap(64, 3840 * MiB - 1, f2560, 0) == 2, "scaled soft_mid-1 -> 2");
+    require(Engine::adaptive_swap_trade_cap(64, 3840 * MiB, f2560, 0) == 6, "scaled soft_mid -> 6");
+    require(Engine::adaptive_swap_trade_cap(64, 5120 * MiB - 1, f2560, 0) == 6, "scaled soft_hi-1 -> 6");
+    require(Engine::adaptive_swap_trade_cap(64, 5120 * MiB, f2560, 0) == 64, "scaled soft_hi -> base_cap");
+
+    // Zero min_free_bytes still enforces minimum floors (1024 / 1792 / 2560 MiB).
+    require(Engine::adaptive_swap_trade_cap(64, 1024 * MiB - 1, 0, 0) == 0, "min_free=0 enforces 1024 MiB floor");
+    require(Engine::adaptive_swap_trade_cap(64, 1792 * MiB, 0, 0) == 6, "min_free=0 enforces 1792 MiB soft_mid");
+    require(Engine::adaptive_swap_trade_cap(64, 2560 * MiB, 0, 0) == 64, "min_free=0 enforces 2560 MiB soft_hi");
+
+    // Saturating arithmetic safety for huge min_free_bytes.
+    require(Engine::adaptive_swap_trade_cap(64, UINT64_MAX - 1, UINT64_MAX, 0) == 0, "huge floor saturates cleanly");
+    require(Engine::adaptive_swap_trade_cap(64, UINT64_MAX, UINT64_MAX, 0) == 64, "huge avail==UINT64_MAX -> base_cap");
+
+    std::printf("  [PASS] test_adaptive_swap_trade_cap\n");
+}
+
 }  // namespace
 
 int main() {
@@ -675,6 +739,7 @@ int main() {
     test_host_routing_parity_and_thread_safety();
     test_prefetch_expert_pages_safety();
     test_prefill_bias_rank_gated_seam();
+    test_adaptive_swap_trade_cap();
     std::printf("prefill_ttft_test: ALL PASSED\n");
     return 0;
 }

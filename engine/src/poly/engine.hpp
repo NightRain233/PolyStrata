@@ -22,6 +22,7 @@
 #include "strata/poly/vram_budget.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -109,6 +110,8 @@ struct Options {
     int expert_swaps = -1;        ///< experts on their way into the cache at a time while an answer is written, each
                                   ///< to the slot of one the answer uses less; 0: the cache stays as it was loaded;
                                   ///< -1: Engine::default_swaps() (64; Inkling 2: 128 on CUDA/HIP)
+    bool swap_adaptive = false;   ///< opt-in (--swap-adaptive / STRATA_METAL_SWAP_ADAPTIVE=1): throttle follow()
+                                  ///< expert swap bursts by available host RAM (default off, byte-identical)
     int64_t ram_experts_mib = -2; ///< the memory this process holds for the experts outside VRAM, answer or not:
                                   ///< the ones used most lately are read into it from the files; the others are left
                                   ///< to the file cache, which gives them to whatever needs the memory, and come back
@@ -583,6 +586,9 @@ public:
     static int metal_auto_window(int default_window, bool has_recurrent, bool partial_cache, bool auto_enabled) {
         return (auto_enabled && has_recurrent && partial_cache && default_window > 2) ? 2 : default_window;
     }
+    /// Opt-in host-RAM adaptive swap trade cap used by follow() under Options::swap_adaptive.
+    static int adaptive_swap_trade_cap(int base_cap, std::optional<uint64_t> avail_bytes,
+                                       uint64_t min_free_bytes, int in_flight = 0) noexcept;
 
     /// Options::batch + 1 sequences, each with its own position, recurrent state, attention rows and pictures.  One
     /// is bound at a time, and every call above but step() is the bound one's.  bind(s) leaves the bound one as it
@@ -1860,6 +1866,9 @@ protected:
     std::vector<uint8_t> coming_;    ///< per (layer, expert): on its way into the cache
     std::vector<Pick> in_, out_;     ///< per trade number: the experts to bring in, and the ones to give up
     std::vector<size_t> trade_at_;   ///< per trade number: how many of its pairs follow() has taken
+    std::chrono::steady_clock::time_point swap_avail_at_{};
+    bool swap_avail_valid_ = false;
+    std::optional<uint64_t> swap_avail_cached_;
 
     int64_t pos_ = 0;
     const int32_t* tok_ = nullptr;       ///< the tokens of the call under way, a row each as h_rl_ has them (route())

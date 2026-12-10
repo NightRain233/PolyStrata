@@ -3,7 +3,7 @@
 
 Pure Python 3.9+ stdlib only (zero third-party dependencies). Supports:
   - Attach mode:   --url http://127.0.0.1:8080 [--api-key ...] [--model ...] [--engine-log path]
-  - Managed mode:  --exe build-metal/strata-poly --model-path <gguf> [--preset m4-16gb-p3|m4-16gb-lossless|m4-16gb-single16k]
+  - Managed mode:  --exe build-metal/strata-poly --model-path <gguf> [--preset m4-16gb-p3|m4-16gb-v6|m4-16gb-lossless|m4-16gb-single16k]
   - Offline diff:  --diff-only <baseline.json> <candidate.json> [--regression-pct 5.0] [--fail-on-regression]
 
 Suites (--suites all | comma-separated subset of single,longctx,concurrent,quality):
@@ -52,6 +52,34 @@ TRACE_STALL_THRESHOLD_MS = 1500.0
 # Managed launch presets (aligned with WHI-1332 / WHI-1364 verified M4 flags)
 # ---------------------------------------------------------------------------
 
+_M4_16GB_P3_ARGS: list[str] = [
+    "--max-context", "32768",
+    "--batch", "2",
+    "--batch-mtp", "auto",
+    "--basinkv",
+    "--basinkv-index", "sphere",
+    "--basinkv-kv-quant", "wht_int4",
+    "--basinkv-pool-mib", "320",
+    "--basinkv-hot-quant", "q8_0",
+    "--dense-requant", "q4_k",
+    "--skip-weight", "0.06",
+    "--tail-renorm",
+    "--cache-bias", "1.0",
+    "--cache-bias-from-rank", "2",
+    "--prefill-cache-bias", "1.0",
+    "--prefill-cache-bias-max", "2048",
+    "--prefill-prefetch",
+    "--consensus-bias", "0.8",
+    "--snap-dtype", "fp16",
+    "--ple-direct",
+    "--metal-memory", "balanced",
+    "--metal-optimize",
+    "--defer-rank", "0",
+    "--window", "2",
+    "--prompt-batch", "256",
+    "--conversation-cache-min-free-mib", "1024",
+]
+
 PRESETS: dict[str, dict[str, Any]] = {
     "m4-16gb-p3": {
         "description": "16 GB M4 P0-P3 concurrent 32K BasinKV + ramAuto + Metal IQ3S_K1 + NEON multi-row",
@@ -64,29 +92,21 @@ PRESETS: dict[str, dict[str, Any]] = {
             "STRATA_NEON_DOT_ROWS": "1",
             "STRATA_METAL_IQ3S_K1": "1",
         },
-        "args": [
-            "--max-context", "32768",
-            "--batch", "2",
-            "--batch-mtp", "auto",
-            "--basinkv",
-            "--basinkv-index", "sphere",
-            "--basinkv-kv-quant", "wht_int4",
-            "--basinkv-pool-mib", "320",
-            "--basinkv-hot-quant", "q8_0",
-            "--dense-requant", "q4_k",
-            "--skip-weight", "0.06",
-            "--tail-renorm",
-            "--cache-bias", "1.0",
-            "--cache-bias-from-rank", "2",
-            "--snap-dtype", "fp16",
-            "--ple-direct",
-            "--metal-memory", "balanced",
-            "--metal-optimize",
-            "--defer-rank", "0",
-            "--window", "2",
-            "--prompt-batch", "256",
-            "--conversation-cache-min-free-mib", "1024",
-        ],
+        "args": list(_M4_16GB_P3_ARGS),
+    },
+    "m4-16gb-v6": {
+        "description": "16 GB M4 v6 opt-in (m4-16gb-p3 + --swap-adaptive + curated draft vocab when present)",
+        "parallel": 2,
+        "server_config": {
+            "max_active_decode": 2,
+            "decode_quantum": 8,
+        },
+        "env": {
+            "STRATA_NEON_DOT_ROWS": "1",
+            "STRATA_METAL_IQ3S_K1": "1",
+        },
+        "draft_vocab": "data/draft_vocab.bin",
+        "args": list(_M4_16GB_P3_ARGS) + ["--swap-adaptive"],
     },
     "m4-16gb-lossless": {
         "description": "16 GB M4 100% lossless 16K single-stream (--kv q8_0, ramAuto, 0-ULP NEON/Metal)",
@@ -1953,7 +1973,28 @@ class ManagedServer:
 
     def build_config(self, tmp_dir: Path) -> tuple[Path, dict[str, Any], dict[str, str]]:
         spec = PRESETS[self.preset]
+        env = os.environ.copy()
+        env.update(spec["env"])
+        env.update(self.extra_env)
+
         args = ["--model", self.model_path] + list(spec["args"])
+        draft_vocab = spec.get("draft_vocab")
+        has_draft_vocab_arg = any(
+            a in ("--draft-vocab-file", "--draft-vocab")
+            or a.startswith("--draft-vocab-file=")
+            or a.startswith("--draft-vocab=")
+            for a in self.extra_args
+        )
+        has_draft_vocab_env = bool(
+            (env.get("STRATA_POLY_DF2_VOCAB") or "").strip()
+            or (env.get("STRATA_QWEN4_DRAFT_VOCAB_FILE") or "").strip()
+        )
+        if draft_vocab and not has_draft_vocab_arg and not has_draft_vocab_env:
+            dv_path = Path(draft_vocab)
+            if not dv_path.is_absolute():
+                dv_path = Path(self.terminal_dir) / dv_path
+            if dv_path.is_file():
+                args += ["--draft-vocab-file", str(dv_path)]
         if self.expert_profile:
             prof_copy = tmp_dir / "expert-profile.txt"
             shutil.copy2(self.expert_profile, prof_copy)
@@ -1982,9 +2023,6 @@ class ManagedServer:
         cfg_path = tmp_dir / "serve_config.json"
         cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
 
-        env = os.environ.copy()
-        env.update(spec["env"])
-        env.update(self.extra_env)
         return cfg_path, cfg, env
 
     def __enter__(self) -> ManagedServer:

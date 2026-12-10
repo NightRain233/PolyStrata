@@ -507,6 +507,12 @@ public:
         size_t bytes = 0;
         bool resident = true;
     };
+    struct PinDiskInfo {
+        std::string path;
+        uint64_t size = 0;
+        int64_t mtime_ns = 0;
+        bool verified = false;
+    };
 
     /// What save() wrote becomes the anonymous pinned conversation (`""`), in place of one pinned before: a system
     /// prompt that every chat starts with, read once.
@@ -544,12 +550,68 @@ public:
         return Restored::ok;
     }
     /// Capture the current conversation in the engine into a named pinned slot (`name` must be non-empty).
-    Restored pin_current(const std::string& name, bool resident = true) {
+    /// Idempotent when `name` already holds the exact same tokens with a valid end checkpoint and saved rows
+    /// (upgrades spill -> resident and downgrades resident -> spill in place with zero save_state/save_rows calls).
+    Restored pin_current(const std::string& name, bool resident = true, bool* reused = nullptr,
+                         PinDiskInfo* existing_disk = nullptr) {
         std::lock_guard<std::recursive_mutex> lk(m_);
+        if (reused) *reused = false;
+        if (existing_disk) *existing_disk = PinDiskInfo{};
         if (name.empty()) return Restored::other;
         Slot& s = cur();
         const int64_t n = len(s);
         if (n < 1) return Restored::other;
+        for (PinnedEntry& p : pinned_) {
+            if (p.name != name) continue;
+            if (!p.disk_lazy && len(p.slot) == n &&
+                std::equal(p.slot.seq.begin(), p.slot.seq.end(), s.seq.begin()) &&
+                has_mark(p.slot, n) && saved(p.slot) == n &&
+                (p.cow_id == 0 || cow_has(p.cow_id))) {
+                if (p.resident == resident) {
+                    p.stamp = ++clock_;
+                    if (reused) *reused = true;
+                    if (existing_disk) *existing_disk = {p.disk_path, p.disk_size, p.disk_mtime_ns, p.disk_verified};
+                    return Restored::ok;
+                }
+                if (!p.resident && resident) {
+                    struct PinRollback {
+                        std::vector<const Blob*> blobs;
+                        bool committed = false;
+                        ~PinRollback() {
+                            if (!committed)
+                                for (const Blob* b : blobs) b->unpin_ram();
+                        }
+                    } guard;
+                    guard.blobs.reserve(p.slot.marks.size() + p.slot.rows.size());
+                    for (const Checkpoint& m : p.slot.marks) {
+                        if (!m.state) continue;
+                        const bool was_pinned = is_resident_pinned(m.state.get());
+                        if (!m.state->pin_ram()) return Restored::memory;
+                        if (!was_pinned) guard.blobs.push_back(m.state.get());
+                    }
+                    for (const Rows& r : p.slot.rows) {
+                        if (!r.blob) continue;
+                        const bool was_pinned = is_resident_pinned(r.blob.get());
+                        if (!r.blob->pin_ram()) return Restored::memory;
+                        if (!was_pinned) guard.blobs.push_back(r.blob.get());
+                    }
+                    guard.committed = true;
+                    p.resident = true;
+                    p.stamp = ++clock_;
+                    if (reused) *reused = true;
+                    if (existing_disk) *existing_disk = {p.disk_path, p.disk_size, p.disk_mtime_ns, p.disk_verified};
+                    return Restored::ok;
+                }
+                // p.resident && !resident: downgrade in place without re-saving state/rows.
+                p.resident = false;
+                release_unpinned_blobs(p.slot);
+                p.stamp = ++clock_;
+                if (reused) *reused = true;
+                if (existing_disk) *existing_disk = {p.disk_path, p.disk_size, p.disk_mtime_ns, p.disk_verified};
+                return Restored::ok;
+            }
+            break;
+        }
         const size_t row = e_.row_bytes(), state = e_.state_bytes();
         const int64_t from = saved(s);
         const bool need_end = !at_end(s);
@@ -587,6 +649,52 @@ public:
         unpin_named(name);
         pinned_.push_back({name, resident, ++clock_, std::move(in)});
         return Restored::ok;
+    }
+    /// Record the persisted `.bin` path and fingerprint on an existing pinned entry so repeated PIN_CUR can skip
+    /// redundant disk writes; clears any other pinned entry that previously referenced the same path.
+    void set_pinned_disk_path(const std::string& name, const std::string& path, uint64_t size = 0,
+                              int64_t mtime_ns = 0, bool verified = false) {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        for (PinnedEntry& p : pinned_) {
+            if (p.name == name) {
+                p.disk_path = path;
+                p.disk_size = verified ? size : 0;
+                p.disk_mtime_ns = verified ? mtime_ns : 0;
+                p.disk_verified = verified && !path.empty() && size > 0;
+            } else if (!path.empty() && p.disk_path == path) {
+                p.disk_path.clear();
+                p.disk_size = 0;
+                p.disk_mtime_ns = 0;
+                p.disk_verified = false;
+            }
+        }
+    }
+    /// Invalidate persisted disk metadata on any pinned entry referencing `path` (e.g. after SAVE / unlink).
+    void invalidate_pinned_disk_path(const std::string& path) {
+        if (path.empty()) return;
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        for (PinnedEntry& p : pinned_) {
+            if (p.disk_path == path) {
+                p.disk_path.clear();
+                p.disk_size = 0;
+                p.disk_mtime_ns = 0;
+                p.disk_verified = false;
+            }
+        }
+    }
+    /// Count blobs in pinned slot `name` currently locked in RAM (for tests and diagnostics).
+    size_t pinned_ram_blobs(const std::string& name) const {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        for (const PinnedEntry& p : pinned_) {
+            if (p.name != name) continue;
+            size_t n = 0;
+            for (const Checkpoint& m : p.slot.marks)
+                if (m.state && m.state->is_pinned_ram()) ++n;
+            for (const Rows& r : p.slot.rows)
+                if (r.blob && r.blob->is_pinned_ram()) ++n;
+            return n;
+        }
+        return 0;
     }
     /// Automatically capture the first `at` tokens of the current conversation as a Spill-backed shared prefix.
     /// Explicit `pinned_` entries are never evicted; only `auto_prefixes_` is LRU-managed within `auto_prefix_mib`,
@@ -1001,6 +1109,9 @@ private:
         std::string disk_path;
         bool disk_lazy = false;
         uint64_t cow_id = 0;
+        uint64_t disk_size = 0;
+        int64_t disk_mtime_ns = 0;
+        bool disk_verified = false;
     };
     bool cow_supported() const {
         if constexpr (detail::HasCowPrefixApi<E>::value) return e_.supports_cow_prefix();
@@ -1301,12 +1412,15 @@ private:
         }
         return false;
     }
+    void release_unpinned_blobs(const Slot& slot) const {
+        for (const Checkpoint& m : slot.marks)
+            if (m.state && !is_resident_pinned(m.state.get())) m.state->unpin_ram();
+        for (const Rows& r : slot.rows)
+            if (r.blob && !is_resident_pinned(r.blob.get())) r.blob->unpin_ram();
+    }
     void release_unpinned_blobs(const PinnedEntry& dropped) const {
         if (!dropped.resident) return;
-        for (const Checkpoint& m : dropped.slot.marks)
-            if (!is_resident_pinned(m.state.get())) m.state->unpin_ram();
-        for (const Rows& r : dropped.slot.rows)
-            if (!is_resident_pinned(r.blob.get())) r.blob->unpin_ram();
+        release_unpinned_blobs(dropped.slot);
     }
     size_t pinned_bytes_excluding(const std::string* exclude) const {
         std::vector<const Blob*> seen;
