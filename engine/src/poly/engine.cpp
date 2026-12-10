@@ -1820,7 +1820,6 @@ constexpr size_t kMetalFastGrowthDelta = size_t(1024) << 20;
 constexpr size_t kMetalShrinkHysteresis = size_t(512) << 20;
 constexpr uint64_t kMetalSwapPressureBytes = uint64_t(2) << 30;
 constexpr uint64_t kMetalSevereSwapBytes = uint64_t(4) << 30;
-constexpr uint64_t kMetalSwapGrowthCeilingBytes = uint64_t(5) << 30;
 constexpr uint64_t kMetalCalmSwapCeilingBytes = (uint64_t(65) << 30) / 10;   // 6.5 GiB
 constexpr uint64_t kMetalCalmSwapMaxTrimBytes = uint64_t(768) << 20;         // 768 MiB
 constexpr uint64_t kMetalSwapJumpBytes = uint64_t(32) << 20;
@@ -1849,14 +1848,14 @@ std::optional<uint64_t> Engine::metal_small_ram_avail_from_vm(
     if (!file_backed_avail || total_ram == 0) return file_backed_avail;
     // Hard OOM / swap-thrash / external-GPU-pressure guard: wired alone > 55% (unpageable kernel/GPU pressure),
     // wired + compressor > 65% (macOS routinely holds 35-55% in idle compressed pages on 16 GiB dev Macs),
-    // or swap >= 5 GiB falls back strictly to conservative file-backed availability; below that, `non_pinned`
-    // already deducts every wired and compressed byte.
+    // or swap >= 6.5 GiB (aligned with metal_small_ram_cap_for's calm-swap ceiling) falls back strictly to
+    // conservative file-backed availability; below that, `non_pinned` already deducts every wired and compressed byte.
     const uint64_t wired_limit = (total_ram / 100) * 55 + ((total_ram % 100) * 55) / 100;
     const uint64_t pressure_limit = (total_ram / 100) * 65 + ((total_ram % 100) * 65) / 100;
     const uint64_t pinned_or_compressed =
         wired_bytes > UINT64_MAX - compressor_bytes ? UINT64_MAX : wired_bytes + compressor_bytes;
     if (wired_bytes > wired_limit || pinned_or_compressed > pressure_limit ||
-        swap_used_bytes >= kMetalSwapGrowthCeilingBytes)
+        swap_used_bytes >= kMetalCalmSwapCeilingBytes)
         return file_backed_avail;
     const uint64_t non_pinned = total_ram > pinned_or_compressed ? total_ram - pinned_or_compressed : 0;
     const uint64_t reclaim = std::min(reclaimable_bytes, non_pinned);
@@ -2203,16 +2202,16 @@ bool Engine::metal_mind_memory() {
         if (metal_cache_bytes_ != held && vm.valid) metal_swap_low_bytes_ = vm.swap_used_bytes;
         return metal_cache_bytes_ != held;
     }
-    // Block cache growth when swap is actively growing, exceeds the 5 GiB ceiling, or wired + compressed
-    // pages exceed 65% of RAM. Flat/falling static swap in [2, 5) GiB (idle OS/IDE pages) is allowed to
-    // recover after 2 consecutive calm samples once swap stabilizes.
+    // Block cache growth when swap is actively growing, exceeds the 6.5 GiB calm ceiling, or wired + compressed
+    // pages exceed 65% of RAM. Flat/falling static swap in [2, 6.5) GiB (idle OS/IDE pages) is allowed to
+    // recover after 2 consecutive calm samples once swap stabilizes (capped by metal_small_ram_cap_for).
     const uint64_t pinned_or_compressed =
         vm.wired_bytes > UINT64_MAX - vm.compressor_bytes ? UINT64_MAX : vm.wired_bytes + vm.compressor_bytes;
     const uint64_t growth_pressure_limit =
         (total_ram / 100) * 65 + ((total_ram % 100) * 65) / 100;
     const bool swap_or_comp_pressure =
         swap_growing ||
-        vm.swap_used_bytes >= kMetalSwapGrowthCeilingBytes ||
+        vm.swap_used_bytes >= kMetalCalmSwapCeilingBytes ||
         (total_ram > 0 && vm.valid && pinned_or_compressed > growth_pressure_limit);
     if (swap_or_comp_pressure) {
         metal_growth_samples_ = 0;
@@ -2226,7 +2225,7 @@ bool Engine::metal_mind_memory() {
         return false;
     }
     // Recover severely under-filled caches (>= 1 GiB gap, e.g. transient load-time pressure) on the first
-    // healthy sample when swap is low (< 2 GiB); when static swap is in [2, 5) GiB, require 2 consecutive
+    // healthy sample when swap is low (< 2 GiB); when static swap is in [2, 6.5) GiB, require 2 consecutive
     // non-growing samples so we only grow back once swap has genuinely stabilized.
     const bool static_mid_swap = vm.valid && vm.swap_used_bytes >= kMetalSwapPressureBytes;
     const bool severe_underfill = !static_mid_swap &&
