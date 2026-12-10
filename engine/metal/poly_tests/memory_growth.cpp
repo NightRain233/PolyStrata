@@ -5068,8 +5068,9 @@ int main() {
                 require(MemoryEngine::eval_small_ram_cap_for(32 * kGiB, 8 * kGiB) == SIZE_MAX,
                         "> 24 GiB cap must stay SIZE_MAX regardless of swap");
 
-                // 9c. metal_mind_memory(): blocks growth under swap >= 2 GiB or wired+comp > 50%, allows clean growth,
-                //     applies severe-swap ceiling (>= 4 GiB), and always shrinks immediately when target == 0.
+                // 9c. metal_mind_memory(): blocks growth under actively growing swap, severe swap (>= 5 GiB), or
+                //     wired+comp > 50%; allows calm static mid-swap [2, 5) GiB recovery on 2nd non-growing sample;
+                //     allows clean (< 2 GiB) severe-underfill recovery on 1st sample; applies severe-swap ceiling.
                 MemoryEngine sw;
                 sw.total_ram = total16;
                 sw.policy_fixture();
@@ -5078,10 +5079,20 @@ int main() {
                 sw.mock_metal_used = dense_b + 3000 * kMiB;
                 sw.host = 8 * kGiB;
                 sw.small_host = 8 * kGiB;
-                // Under 2 GiB swap: growth MUST be blocked (even with +2.6 GiB gap!).
-                sw.mock_vm_stats = {2 * kGiB, 1 * kGiB, 8 * kGiB, 2 * kGiB, true};
+                // Actively growing swap (+64 MiB/sample in [2, 5) GiB): growth MUST be blocked!
+                sw.mock_vm_stats = {2 * kGiB, 1 * kGiB, 8 * kGiB, 2048 * kMiB, true};
+                require(!sw.mind() && sw.resizes == 0,
+                        "1st mid-swap sample must wait for calm confirmation");
+                sw.mock_vm_stats = {2 * kGiB, 1 * kGiB, 8 * kGiB, 2112 * kMiB, true};
+                require(!sw.mind() && sw.resizes == 0,
+                        "metal_mind_memory() grew cache while swap jumped +64 MiB");
+                sw.mock_vm_stats = {2 * kGiB, 1 * kGiB, 8 * kGiB, 2240 * kMiB, true};
+                require(!sw.mind() && sw.resizes == 0,
+                        "metal_mind_memory() grew cache while swap crept upward");
+                // Heavy swap (>= 5 GiB) even when flat: growth MUST be blocked!
+                sw.mock_vm_stats = {2 * kGiB, 1 * kGiB, 8 * kGiB, 5 * kGiB, true};
                 require(!sw.mind() && !sw.mind() && !sw.mind() && sw.resizes == 0,
-                        "metal_mind_memory() grew cache while swap >= 2 GiB");
+                        "metal_mind_memory() grew cache while swap >= 5 GiB");
                 // Under wired + compressor > 50% (even with 0 swap): growth MUST be blocked!
                 sw.mock_vm_stats = {3 * kGiB, 5 * kGiB + 1, 8 * kGiB, 0, true};
                 require(!sw.mind() && !sw.mind() && !sw.mind() && sw.resizes == 0,
@@ -5096,12 +5107,21 @@ int main() {
                 const size_t expect_sw_target = (cap16 - 2 * kGiB) - dense_b;
                 require(sw.mind() && sw.resizes == 2 && sw.resized_to == expect_sw_target,
                         "severe 7.5 GiB swap did not trim working-set cap smoothly");
+                // Static flat/falling mid-swap (3.5 GiB, wired+comp <= 50%): waits 1 calm sample, then recovers!
+                sw.set_cache_bytes(3000 * kMiB);
+                sw.mock_metal_used = dense_b + 3000 * kMiB;
+                sw.mock_vm_stats = {2500 * kMiB, 1500 * kMiB, 8 * kGiB, 3584 * kMiB, true};
+                require(!sw.mind() && sw.resizes == 2,
+                        "static 3.5 GiB swap must require 2 calm samples before growing");
+                sw.mock_vm_stats = {2500 * kMiB, 1500 * kMiB, 8 * kGiB, 3520 * kMiB, true};
+                require(sw.mind() && sw.resizes == 3 && sw.resized_to == cap16 - dense_b,
+                        "static falling 3.5 GiB swap did not recover expert cache on 2nd calm sample");
                 // Target == 0 always shrinks immediately even if held < 512 MiB!
                 sw.set_cache_bytes(100 * kMiB);
                 sw.mock_metal_used = dense_b + 100 * kMiB;
                 sw.small_host = 0;
                 sw.host = 0;
-                require(sw.mind() && sw.resizes == 3 && sw.resized_to == 0,
+                require(sw.mind() && sw.resizes == 4 && sw.resized_to == 0,
                         "target == 0 must shrink immediately even when held < 512 MiB");
 
                 // 9d. pool_reseed() pressure skip: avail < host_min_free_bytes_, swap >= 4 GiB, and rekeep() backoff.

@@ -1293,6 +1293,8 @@ protected:
     size_t metal_cache_bytes_ = 0;
     size_t metal_warm_bytes_ = 0;
     unsigned metal_growth_samples_ = 0;
+    uint64_t metal_swap_prev_bytes_ = UINT64_MAX;
+    uint64_t metal_swap_low_bytes_ = UINT64_MAX;
     bool metal_host_warning_ = false;
     bool metal_small_cap_logged_ = false;
 #if defined(STRATA_HAS_METAL_SME)

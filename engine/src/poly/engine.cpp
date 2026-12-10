@@ -1820,6 +1820,9 @@ constexpr size_t kMetalFastGrowthDelta = size_t(1024) << 20;
 constexpr size_t kMetalShrinkHysteresis = size_t(512) << 20;
 constexpr uint64_t kMetalSwapPressureBytes = uint64_t(2) << 30;
 constexpr uint64_t kMetalSevereSwapBytes = uint64_t(4) << 30;
+constexpr uint64_t kMetalSwapGrowthCeilingBytes = uint64_t(5) << 30;
+constexpr uint64_t kMetalSwapJumpBytes = uint64_t(32) << 20;
+constexpr uint64_t kMetalSwapCreepBytes = uint64_t(128) << 20;
 }
 
 uint64_t Engine::metal_system_ram_bytes() {
@@ -2140,6 +2143,15 @@ bool Engine::metal_mind_memory() {
     const size_t host_reserve = metal_host_reserve();
     const uint64_t total_ram = metal_host_total_bytes();
     const MetalVmStats vm = metal_vm_stats();
+    const bool has_prev_swap = vm.valid && metal_swap_prev_bytes_ != UINT64_MAX;
+    const bool swap_growing = has_prev_swap && vm.swap_used_bytes >= kMetalSwapPressureBytes &&
+        (vm.swap_used_bytes > metal_swap_prev_bytes_ + kMetalSwapJumpBytes ||
+         (metal_swap_low_bytes_ != UINT64_MAX &&
+          vm.swap_used_bytes > metal_swap_low_bytes_ + kMetalSwapCreepBytes));
+    if (vm.valid) {
+        metal_swap_prev_bytes_ = vm.swap_used_bytes;
+        metal_swap_low_bytes_ = std::min(metal_swap_low_bytes_, vm.swap_used_bytes);
+    }
     const size_t small_cap = metal_small_ram_cap_for(total_ram, vm.swap_used_bytes);
     const size_t held = metal_cache_bytes_;
     const size_t available = free_b > SIZE_MAX - held ? SIZE_MAX : free_b + held;
@@ -2178,13 +2190,17 @@ bool Engine::metal_mind_memory() {
         // on minor macOS VM fluctuations; always shrink immediately if target == 0 (hard reserve deficit).
         if (target > 0 && (held - target) < kMetalShrinkHysteresis) return false;
         metal_resize_cache(target);
+        if (metal_cache_bytes_ != held && vm.valid) metal_swap_low_bytes_ = vm.swap_used_bytes;
         return metal_cache_bytes_ != held;
     }
-    // Block cache growth under swap (>= 2 GiB) or heavy compressor/wired pressure (> 50% RAM).
+    // Block cache growth when swap is actively growing, exceeds the 5 GiB ceiling, or wired + compressed
+    // pages exceed 50% of RAM. Flat/falling static swap in [2, 5) GiB (idle OS/IDE pages) is allowed to
+    // recover after 2 consecutive calm samples using conservative file-backed host availability.
     const uint64_t pinned_or_compressed =
         vm.wired_bytes > UINT64_MAX - vm.compressor_bytes ? UINT64_MAX : vm.wired_bytes + vm.compressor_bytes;
     const bool swap_or_comp_pressure =
-        vm.swap_used_bytes >= kMetalSwapPressureBytes ||
+        swap_growing ||
+        vm.swap_used_bytes >= kMetalSwapGrowthCeilingBytes ||
         (total_ram > 0 && vm.valid && pinned_or_compressed > total_ram / 2);
     if (swap_or_comp_pressure) {
         metal_growth_samples_ = 0;
@@ -2198,12 +2214,15 @@ bool Engine::metal_mind_memory() {
         return false;
     }
     // Recover severely under-filled caches (>= 1 GiB gap, e.g. transient load-time pressure) on the first
-    // healthy sample; keep 2-sample debounce for smaller fluctuations (< 1 GiB) to prevent resize thrashing.
-    const bool severe_underfill =
+    // healthy sample when swap is low (< 2 GiB); when static swap is in [2, 5) GiB, require 2 consecutive
+    // non-growing samples so we only grow back once swap has genuinely stabilized.
+    const bool static_mid_swap = vm.valid && vm.swap_used_bytes >= kMetalSwapPressureBytes;
+    const bool severe_underfill = !static_mid_swap &&
         growth_delta >= kMetalFastGrowthDelta && (!host || *host >= host_reserve + kMetalFastGrowthDelta);
     if (!severe_underfill && ++metal_growth_samples_ < 2) return false;
     metal_growth_samples_ = 0;
     metal_resize_cache(target);
+    if (metal_cache_bytes_ != held && vm.valid) metal_swap_low_bytes_ = vm.swap_used_bytes;
     return metal_cache_bytes_ != held;
 }
 
