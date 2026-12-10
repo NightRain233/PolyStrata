@@ -180,7 +180,7 @@ void q4_shexp_gate_mul(const float* w_gate, const float* xn, float* fo, int n_em
 bool q4_gr_up_gate_mean_quant(const void* w_up, int w_type, const void* lo_q8, const float* gr_xn,
                               float* out, void* out_xq, int n_embd, int hc, int hc_lr, int rows, void* stream);
 
-/// Returns true unless STRATA_METAL_GR_FUSED=0 is set in the environment (cached once, default on).
+/// Returns true iff STRATA_METAL_GR_FUSED=1 is set in the environment (cached once, opt-in).
 bool q4_metal_gr_fused_enabled() noexcept;
 
 /// Workspace sizes (in floats) required for `part_buf` and `ssg_buf` in `q4_gr_fused_read`

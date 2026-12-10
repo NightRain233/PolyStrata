@@ -933,9 +933,9 @@ int main(int argc, char** argv) {
     std::mt19937 rng(42);
     int bad = 0;
 
-    // 0) Verify env helper matches process environment (default ON unless STRATA_METAL_GR_FUSED=0)
+    // 0) Verify env helper matches process environment (opt-in via STRATA_METAL_GR_FUSED=1)
     const char* env = std::getenv("STRATA_METAL_GR_FUSED");
-    const bool expect_en = (env == nullptr || std::strcmp(env, "0") != 0);
+    const bool expect_en = (env != nullptr && std::strcmp(env, "1") == 0);
     if (p::q4_metal_gr_fused_enabled() != expect_en) {
         std::printf("FAIL q4_metal_gr_fused_enabled()=%d expected %d\n",
                     int(p::q4_metal_gr_fused_enabled()), int(expect_en));
