@@ -602,4 +602,14 @@ if(STRATA_METAL_POLY AND BUILD_TESTING)
     ${CMAKE_CURRENT_BINARY_DIR}/tiny-qwen35moe.gguf --no-metal-optimize --metal-memory legacy --kv fp16)
   set_tests_properties(poly_legacy_qwen_protocol PROPERTIES RESOURCE_LOCK metal_gpu TIMEOUT 120
     LABELS "metal;gpu;poly;synthetic" FIXTURES_REQUIRED tiny_qwen35moe)
+  add_executable(poly_prefill_slice_test ${S}/poly/prefill_slice_test.cpp)
+  target_include_directories(poly_prefill_slice_test PRIVATE ${S}/poly)
+  add_test(NAME poly_prefill_slice_test COMMAND poly_prefill_slice_test)
+  set_tests_properties(poly_prefill_slice_test PROPERTIES LABELS "metal;poly;cpu")
+  add_executable(poly_prefill_chunk_parity poly_tests/prefill_chunk_parity.cpp)
+  target_link_libraries(poly_prefill_chunk_parity PRIVATE poly_engine_test_host)
+  add_test(NAME poly_prefill_chunk_parity COMMAND poly_prefill_chunk_parity
+    ${CMAKE_CURRENT_BINARY_DIR}/tiny-qwen35moe.gguf)
+  set_tests_properties(poly_prefill_chunk_parity PROPERTIES RESOURCE_LOCK metal_gpu TIMEOUT 120
+    LABELS "metal;gpu;poly;synthetic" FIXTURES_REQUIRED tiny_qwen35moe)
 endif()

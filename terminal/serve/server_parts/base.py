@@ -226,6 +226,23 @@ class DegenerateLoopGuard:
         self._nested_think_closers: int = 0
         self._nested_tool_opens: int = 0
 
+    def fast_path_ok(self) -> bool:
+        """True when plain-text tokens without '<', '>', or '[' cannot trigger loop termination."""
+        return (
+            not self.has_malformed_tool
+            and not self._in_call
+            and "<" not in self._text
+            and "[|" not in self._text
+        )
+
+    def record_plain_batch(self, token_ids, text: str) -> None:
+        """Mirror per-token _ids and _text tracking for a plain content burst."""
+        self._ids.extend(token_ids)
+        if len(self._ids) > _DEGENERATE_LOOP_KEEP * 2:
+            del self._ids[:-_DEGENERATE_LOOP_KEEP]
+        if text:
+            self._text = (self._text + text)[-1024:]
+
     def reset(self) -> None:
         self._ids.clear()
         self._text = ""

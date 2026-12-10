@@ -2019,5 +2019,49 @@ class MaxActiveDecode(FakeEngineCase):
                 )
 
 
+class BatchFastStreamDrainTests(FakeEngineCase):
+    """Verify opt-in _strata_yield_batches non-blocking drain in generate_batched() preserves exact tokens and BDONE."""
+
+    def test_parallel_batch_yield_parity_and_slot_cleanup(self):
+        self.start(slots=4)
+        prompts = [list(f"LONGREPLY req-{i}".encode("utf-8")) for i in range(4)]
+
+        def collect(use_batches: bool):
+            out = {}
+            errs = []
+
+            def run(idx):
+                try:
+                    cancel = threading.Event()
+                    if use_batches:
+                        cancel._strata_yield_batches = True
+                    flat = []
+                    for item in self.engine.generate_batched(prompts[idx], 80, {}, cancel):
+                        if item is None:
+                            continue
+                        if isinstance(item, tuple):
+                            self.assertTrue(use_batches)
+                            flat.extend(item)
+                        else:
+                            flat.append(item)
+                    out[idx] = flat
+                except Exception as e:
+                    errs.append(e)
+
+            threads = [threading.Thread(target=run, args=(i,)) for i in range(4)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join(30)
+            self.assertEqual(errs, [])
+            return out
+
+        ref = collect(False)
+        batched = collect(True)
+        self.assertEqual(batched, ref)
+        self.assertEqual(self.engine.slot_claims, set())
+        self.assertEqual(self.engine.slot_releasing, set())
+
+
 if __name__ == "__main__":
     unittest.main()

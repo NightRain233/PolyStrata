@@ -3093,6 +3093,26 @@ class OutputParser:
             return bool(parts or self._line_blocks)
         return bool(self.line)
 
+    def fast_path_ok(self, field: str) -> bool:
+        """True when OutputParser is in clean plain streaming mode for `field` ('content' or 'reasoning_content')."""
+        if type(self) is not OutputParser or self._held or self.buf or self.pending:
+            return False
+        if field == "reasoning_content":
+            return self.state == "reasoning" and not self._think_lead
+        if field == "content":
+            return (
+                self.state == "content"
+                and not self.opening
+                and not self.lead
+                and (not (self.recover and self.schemas) or self._has_line())
+            )
+        return False
+
+    def record_plain(self, text: str) -> None:
+        """Update line/fence tracking for plain text emitted via the batched SSE fast path."""
+        if text:
+            self._track(text)
+
     def feed(self, delta: str) -> list[Event]:
         if not self._held and not self.buf and delta and "<" not in delta:
             st = self.state
