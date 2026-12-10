@@ -241,10 +241,15 @@ Key Apple Silicon `strata-poly` and server controls behind these numbers:
   `--conversation-cache-min-free-mib`). In a live 16 GB Apple M4 A/B (`V6-0` vs `V6-1`), `--swap-adaptive`
   cut total stall time by **-66%**, reduced concurrent stalls from **6 to 1**, and reduced memory-pressure
   events from **3 to 0**.
-- **Lightweight trace events (`--trace-events`, `STRATA_TRACE_EVENTS=1`, `GET /v1/trace`):** Opt-in
+- **Lightweight trace events (`--trace-events`, `STRATA_TRACE_EVENTS=1`, `GET /v1/trace`, Monitor `#ttrace`):** Opt-in
   structured `TTRACE` timing lines (`pin_restore`, `prefill_chunk`, `decode_window`, `request_done`) served
-  through `GET /v1/trace` (`polystrata.trace/v1`) for external profilers and `tools/bench_m4_quick.py`. See
-  [API request monitor](DETAILS.md#api-request-monitor).
+  through `GET /v1/trace` (`polystrata.trace/v1`) for external profilers, `tools/bench_m4_quick.py`, and the
+  collapsible **TTRACE Bottlenecks** viewer in PolyStrata Monitor (`http://127.0.0.1:<PORT>/#ttrace`). Pass
+  `--trace` to `run-qwen4.sh` to enable it. See [API request monitor](DETAILS.md#api-request-monitor).
+- **Fused Qwen4 Gated Residual kernel (`STRATA_METAL_GR_FUSED=1`):** Opt-in on the engine CLI, enabled by
+  default in `run-qwen4.sh --mode linger` / `linger-batch2` (override with `STRATA_METAL_GR_FUSED=0`). In a
+  16 GB Apple M4 A/B (`V6-4` vs `V6-0`), it boosted concurrent `win_tps` p50 by **+28.7%** (`12.2 -> 15.7
+  tok/s`) and aggregate decode by **+17.8%** (`6.29 -> 7.41 tok/s`), with 0 errors across 19 live Linger turns.
 - **Hot-expert profiling (`--save-profile PATH` / `--expert-profile PATH`):** `strata-poly --expert-profile`
   loads expert hit counts at startup and updates the file atomically while serving; `run-qwen4.sh
   --save-profile PATH` wires that flag and creates the parent directory on launch. On 16 GB M4, the generic
@@ -571,8 +576,8 @@ For testing. All are off unless set; the defaults are described above.
 | `STRATA_METAL_SME_PREFILL=auto\|0\|1\|<share>` | `strata-poly`: Apple M4+ SME2 prefill assist via Accelerate BNNS. Default `auto` (`0.15` on `FEAT_SME` Macs for `--prefill-cache-bias` reads of 24–1,024 tokens with read-ahead off; auto-off on M1–M3). `0` turns it off; `1` or a fraction forces it on every prompt |
 | `STRATA_METAL_SWAP_ADAPTIVE=1` | `strata-poly`: enable `--swap-adaptive` memory-waterline throttling in `follow()` (off by default on the engine CLI; enabled automatically for `<= 24 GB` Macs in `run-qwen4.sh --mode linger` / `linger-batch2`) |
 | `STRATA_METAL_MUL_AT=1` | `strata-poly` (opt-in): Metal `Mmq::mul_at()` prompt projection kernel. Off by default pending A/B evaluation |
-| `STRATA_METAL_GR_FUSED=1` | `strata-poly` (opt-in): Metal fused Qwen4 Gated Residual kernel. Off by default pending A/B evaluation |
-| `STRATA_TRACE_EVENTS=1` | `strata-poly` (opt-in): pass `--trace-events` to emit structured `TTRACE` control lines for `GET /v1/trace` |
+| `STRATA_METAL_GR_FUSED=1\|0` | `strata-poly`: Metal fused Qwen4 Gated Residual kernel (opt-in on engine CLI; enabled by default in `run-qwen4.sh --mode linger` / `linger-batch2`, override with `=0`; +28.7% concurrent `win_tps` p50 on 16 GB M4 `V6-4`) |
+| `STRATA_TRACE_EVENTS=1` | `strata-poly` (opt-in): pass `--trace-events` (or `run-qwen4.sh --trace`) to emit structured `TTRACE` control lines for `GET /v1/trace` and Monitor `#ttrace` |
 | `STRATA_METAL_IQ3S_K1=1\|0`, `STRATA_NEON_DOT_ROWS=1\|0` | `strata-poly` Apple Silicon kernel toggles set to `1` by `run-qwen4.sh` (override to `0` in the environment to turn off) |
 | `STRATA_MACOS_SENSORS=1` | The Monitor's GPU temperature and power without root (see below) |
 

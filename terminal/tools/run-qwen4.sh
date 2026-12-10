@@ -40,6 +40,7 @@ USE_DRAFT_VOCAB="1"
 USE_QSA="1"
 USE_PROFILE="1"
 USE_SWAP_ADAPTIVE="1"
+USE_TRACE_EVENTS="0"
 FORCE_LOSSLESS="0"
 FORCE_FAST="0"
 DRY_RUN="0"
@@ -81,6 +82,7 @@ usage() {
   --no-draft-vocab           关闭零拷贝 106K 中英草稿词表（默认开启，仅占 0.41 MB）
   --no-qsa                   关闭 --basinkv-qsa（默认在 BasinKV 模式下开启）
   --no-swap-adaptive         关闭 <=24 GB Linger 模式自动开启的 --swap-adaptive 内存水位限流
+  --trace                    开启轻量 TTRACE 事件采集（透传 --trace-events，可在 Monitor http://127.0.0.1:<PORT>/#ttrace 查看）
   --no-profile               不加载 expert-profile.txt（若同时传 --save-profile 则以 --save-profile 为准）
   --lossless                 即使在 16–36 GB Mac 上也关闭提速近似项（dense-requant/skip-weight/cache-bias/consensus-bias）
   --force-fast               即使在 >=48 GB Mac 上也强开提速近似项
@@ -88,10 +90,10 @@ usage() {
   -h, --help                 显示帮助
 
 说明:
-  * 脚本默认开启 Apple Silicon 加速内核环境变量：STRATA_METAL_IQ3S_K1=1、STRATA_NEON_DOT_ROWS=1（可通过外部环境变量覆盖为 0）。
+  * 脚本默认开启 Apple Silicon 加速内核环境变量：STRATA_METAL_IQ3S_K1=1、STRATA_NEON_DOT_ROWS=1；--mode linger / linger-batch2 额外开启 STRATA_METAL_GR_FUSED=1（均可通过外部环境变量覆盖为 0）。
   * 引擎内置 Metal 自动优化保持默认生效：双缓冲异步 staging（STRATA_POLY_STAGE_RING，Metal 默认开启）与 M4+ 自动 SME2 短提示加速（STRATA_METAL_SME_PREFILL=auto，M1–M3 自动关闭）。
   * 所有模式默认开启 effort_position="end"、reasoning_budget_tokens=1024 与 3-bit 退化工具调用循环保护（STRATA_DEGENERATE_LOOP_GUARD=1）；客户端显式传参始终优先。
-  * 启动后 OpenAI/Anthropic API 地址：http://127.0.0.1:<PORT>/v1 ，Monitor 实时监控面板：http://127.0.0.1:<PORT>
+  * 启动后 OpenAI/Anthropic API 地址：http://127.0.0.1:<PORT>/v1 ，Monitor 实时监控面板：http://127.0.0.1:<PORT> （瓶颈分析：/#ttrace）
 EOF
 }
 
@@ -124,6 +126,7 @@ while [ $# -gt 0 ]; do
     --no-draft-vocab) USE_DRAFT_VOCAB="0"; shift;;
     --no-qsa) USE_QSA="0"; shift;;
     --no-swap-adaptive) USE_SWAP_ADAPTIVE="0"; shift;;
+    --trace|--trace-events) USE_TRACE_EVENTS="1"; shift;;
     --no-profile) USE_PROFILE="0"; shift;;
     --lossless) FORCE_LOSSLESS="1"; shift;;
     --force-fast) FORCE_FAST="1"; shift;;
@@ -509,6 +512,11 @@ if [ "$USE_SWAP_ADAPTIVE" = "1" ] && [ "$RAM_GB" -le 24 ] && { [ "$MODE" = "ling
   ARGS+=("--swap-adaptive")
 fi
 
+# Opt-in lightweight TTRACE control lines for GET /v1/trace and Monitor #ttrace
+if [ "$USE_TRACE_EVENTS" = "1" ]; then
+  ARGS+=("--trace-events")
+fi
+
 # Enable shared-prefix persistence across ALL modes (multi, linger, linger-batch2, single, single-lossless)
 if [ "$SHARED_PREFIX_MIB" -gt 0 ]; then
   ARGS+=(
@@ -560,11 +568,14 @@ PY
 
 export STRATA_METAL_IQ3S_K1="${STRATA_METAL_IQ3S_K1:-1}"
 export STRATA_NEON_DOT_ROWS="${STRATA_NEON_DOT_ROWS:-1}"
+if [ "$MODE" = "linger" ] || [ "$MODE" = "linger-batch2" ]; then
+  export STRATA_METAL_GR_FUSED="${STRATA_METAL_GR_FUSED:-1}"
+fi
 
 if [ "$DRY_RUN" = "1" ]; then
   echo "=== DRY RUN ==="
   echo "Detected RAM: ${RAM_GB} GiB | Mode: ${EFFECTIVE_MODE}${LINGER_TIER:+ | Tier: ${LINGER_TIER}} | Partial-Cache Opts: ${USE_PARTIAL_OPT}"
-  echo "ENV: STRATA_METAL_IQ3S_K1=$STRATA_METAL_IQ3S_K1 STRATA_NEON_DOT_ROWS=$STRATA_NEON_DOT_ROWS"
+  echo "ENV: STRATA_METAL_IQ3S_K1=$STRATA_METAL_IQ3S_K1 STRATA_NEON_DOT_ROWS=$STRATA_NEON_DOT_ROWS${STRATA_METAL_GR_FUSED:+ STRATA_METAL_GR_FUSED=$STRATA_METAL_GR_FUSED}"
   echo "Config JSON ($CFG_FILE):"
   render_config_json
   exit 0
