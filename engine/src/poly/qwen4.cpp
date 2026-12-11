@@ -3832,30 +3832,29 @@ void Qwen4::attn_rows(Block& B, int il, int n) {
                 if (use_qsa_sel) basin_qsa_select_seq(B, r.seq, r.pos, 1, i, ai);
                 else basinkv_->submit_lookahead_seq_f32(r.seq, bl, q_ + (size_t) i * hq, st_);
             } else {
-                const int blk_sz = basinkv_->config().block_size;
-                for (int off = 0; off < m;) {
-                    const int64_t cur_pos = r.pos + off;
-                    const int rem_in_blk = blk_sz - (int) (cur_pos % blk_sz);
-                    const int seg_n = std::min(m - off, rem_in_blk);
-                    for (int t = 0; t < seg_n; ++t) {
-                        const size_t row_off = (size_t) (i + off + t) * kv;
-                        basinkv_->append_decode_token_seq_f32(r.seq, bl, k_ + row_off, v_ + row_off,
-                                                              (int32_t) (cur_pos + t), st_);
-                    }
+                // A token and its MTP guess (m == 2): each row appends, attends and then selects as a step of one
+                // row would, but the guess row never selects.  Selecting with the guess's query left the sparse
+                // working set chosen by a token that keep_step() may reject (truncate_layer_seq() drops the row,
+                // not the selection), so later tokens attended over other blocks than on the sequence's own.
+                for (int t = 0; t < m; ++t) {
+                    const int row = i + t;
+                    const int64_t cur_pos = r.pos + t;
+                    basinkv_->append_decode_token_seq_f32(r.seq, bl, k_ + (size_t) row * kv, v_ + (size_t) row * kv,
+                                                          (int32_t) cur_pos, st_);
                     const int64_t epos = basinkv_->effective_pos(cur_pos);
-                    const float* q_seg = q_ + (size_t) (i + off) * hq;
-                    float* out_seg = att_ + (size_t) (i + off) * hq;
+                    const float* q_row = q_ + (size_t) row * hq;
+                    float* out_row = att_ + (size_t) row * hq;
                     if (!(fdec_ && epos >= fdec_from_ &&
-                          (q8_hot ? fdec_q8(q_seg, kq8, vq8, epos, seg_n, nullptr, 0, out_seg, head_dim_, n_head_,
+                          (q8_hot ? fdec_q8(q_row, kq8, vq8, epos, 1, nullptr, 0, out_row, head_dim_, n_head_,
                                             n_kv_, attn_scale_, score_, score_floats_, st_)
-                                  : fdec_f16(q_seg, hk, hv, epos, seg_n, nullptr, 0, out_seg, head_dim_, n_head_, n_kv_,
+                                  : fdec_f16(q_row, hk, hv, epos, 1, nullptr, 0, out_row, head_dim_, n_head_, n_kv_,
                                              attn_scale_, score_, score_floats_, st_))))
-                        attend(q_seg, hk, hv, epos, seg_n, score_, chunk_, out_seg, head_dim_, n_head_, n_kv_,
+                        attend(q_row, hk, hv, epos, 1, score_, chunk_, out_row, head_dim_, n_head_, n_kv_,
                                attn_scale_, st_, 0, 0, false, nullptr, 0, 0, kq8, vq8, nullptr, score_floats_);
-                    off += seg_n;
+                    if (t + 1 == m) break;   // the guess row
+                    if (use_qsa_sel) basin_qsa_select_seq(B, r.seq, cur_pos, 1, row, ai + 2 * t);
+                    else basinkv_->submit_lookahead_seq_f32(r.seq, bl, q_row, st_);
                 }
-                if (use_qsa_sel) basin_qsa_select_seq(B, r.seq, r.pos, m, i, ai + 2 * (m - 1));
-                else basinkv_->submit_lookahead_seq_f32(r.seq, bl, q_ + (size_t) (i + m - 1) * hq, st_);
             }
         }
         const bool q_wo =
