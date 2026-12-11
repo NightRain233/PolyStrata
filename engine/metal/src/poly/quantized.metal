@@ -1641,7 +1641,10 @@ kernel void poly_mul_k1_nr(constant QArgs& a [[buffer(0)]],uint3 group [[threadg
                            uint lane [[thread_index_in_threadgroup]]) {
     const uint row=group.y,gx=group.x;
     const int no=a.no;
-    device const uchar* w=static_cast<device const uchar* device const*>(a.p[0])[static_cast<device int*>(a.p[3])[row]]+a.offset;
+    // a pruned or missed expert slot (id < 0) has no weights and keeps its output rows, as in poly_mul and the k1 kernels
+    const int id=static_cast<device int*>(a.p[3])[row];
+    if(id<0) return;
+    device const uchar* w=static_cast<device const uchar* device const*>(a.p[0])[id]+a.offset;
     device float* out_y=static_cast<device float*>(a.p[2]);
     device const uchar* x=static_cast<device uchar*>(a.p[1])+ulong(row/a.every)*a.xstride;
     constexpr int SUBS=32/LPR;

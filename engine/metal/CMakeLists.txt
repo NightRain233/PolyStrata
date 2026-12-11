@@ -345,6 +345,11 @@ if(STRATA_METAL_POLY)
     set_tests_properties(poly_quantized_parity_iq3s_k1 PROPERTIES
       LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120
       ENVIRONMENT "STRATA_METAL_IQ3S_K1=1")
+    # the Apple9 (M1-M4) k1 prefill path poly_mul_k1_nr, forced on any GPU so an M5 run covers it too
+    add_test(NAME poly_quantized_parity_k1_nr COMMAND poly_quantized_parity)
+    set_tests_properties(poly_quantized_parity_k1_nr PROPERTIES
+      LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120
+      ENVIRONMENT "STRATA_METAL_K1=1")
     add_test(NAME poly_quantized_parity_m5_decode COMMAND poly_quantized_parity)
     set_tests_properties(poly_quantized_parity_m5_decode PROPERTIES
       LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 180
