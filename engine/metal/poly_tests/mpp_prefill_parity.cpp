@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -167,6 +168,7 @@ int test_dense_f16(g::Stream s, std::mt19937& rng) {
     return bad;
 }
 
+bool g_diag = false;   // MPP_SWEEP diagnostics (run by hand)
 int run_moe_case(g::Stream s, std::mt19937& rng, int gu_type, int d_type,
                  int n_expert, int n_used, int n_embd, int n_ff, int n,
                  float clamp_limit, bool skewed, bool use_verify, bool graph_replay, const char* tag) {
@@ -339,7 +341,68 @@ int run_moe_case(g::Stream s, std::mt19937& rng, int gu_type, int d_type,
             }
         }
     }
-    return compare(d_dx.read(ref.size()), ref, tag, 5e-3f);
+    auto got = d_dx.read(ref.size());
+    if (g_diag) {   // MPP_SWEEP: the worst element against references with less fp16 rounding
+        // exact: fp32 x / weights / hs (no fp16 anywhere); hs32: fp16 x and weights, fp32 hs
+        size_t worst = 0; double wd = -1; int bad_n = 0; float top = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            const double d = std::fabs(double(got[i]) - ref[i]);
+            top = std::max(top, std::fabs(ref[i]));
+            if (!std::isfinite(got[i]) || d > 5e-3 * (1 + std::fabs(ref[i]))) ++bad_n;
+            if (!std::isfinite(got[i]) || d > wd) { wd = std::isfinite(got[i]) ? d : 1e30; worst = i; }
+        }
+        // the reference variants for every element (to count their own "mismatches" against exact)
+        int ref_bad = 0, hs32_bad_gpu = 0; double ref_vs_exact_max = 0, gpu_vs_hs32_max = 0;
+        double hs_absmax = 0, gu_absmax = 0, worst_exact = 0, worst_hs32 = 0, worst_hs_max = 0; int worst_e = -1;
+        std::vector<double> hx(n_ff), h32(n_ff);
+        for (int t = 0; t < n; ++t) for (int k_i = 0; k_i < n_used; ++k_i) {
+            const int ent = t * n_used + k_i, e = ids[size_t(ent)];
+            const auto& wg = g_map[size_t(e)]; const auto& wu = u_map[size_t(e)]; const auto& wd2 = d_map[size_t(e)];
+            double ent_hs_max = 0;
+            for (int f = 0; f < n_ff; ++f) {
+                double ag = 0, au = 0, agh = 0, auh = 0;
+                for (int i = 0; i < n_embd; ++i) {
+                    const float xv = xn[size_t(t) * n_embd + i];
+                    const float xhv = float(_Float16(std::clamp(xv, -65504.f, 65504.f)));
+                    const size_t at = size_t(f) * n_embd + i;
+                    ag += double(wg[at]) * xv; au += double(wu[at]) * xv;
+                    agh += double(float(_Float16(wg[at]))) * xhv; auh += double(float(_Float16(wu[at]))) * xhv;
+                }
+                gu_absmax = std::max({gu_absmax, std::fabs(agh), std::fabs(auh)});
+                float gf = float(ag), uf = float(au), gh = float(agh), uh = float(auh);
+                if (do_clamp) { gf = std::min(gf, clamp_limit); uf = std::clamp(uf, -clamp_limit, clamp_limit);
+                                gh = std::min(gh, clamp_limit); uh = std::clamp(uh, -clamp_limit, clamp_limit); }
+                hx[f] = (gf / (1.0 + std::exp(-double(gf)))) * uf;
+                h32[f] = (gh / (1.0 + std::exp(-double(gh)))) * uh;
+                ent_hs_max = std::max(ent_hs_max, std::fabs(h32[f]));
+            }
+            hs_absmax = std::max(hs_absmax, ent_hs_max);
+            for (int o = 0; o < n_embd; ++o) {
+                double ax = 0, a32 = 0;
+                for (int f = 0; f < n_ff; ++f) {
+                    const size_t at = size_t(o) * n_ff + f;
+                    ax += double(wd2[at]) * hx[f];
+                    a32 += double(float(_Float16(wd2[at]))) * h32[f];
+                }
+                const size_t i = size_t(ent) * n_embd + o;
+                const double r = ref[i];
+                ref_vs_exact_max = std::max(ref_vs_exact_max, std::fabs(r - ax));
+                if (std::fabs(r - ax) > 5e-3 * (1 + std::fabs(ax))) ++ref_bad;
+                gpu_vs_hs32_max = std::max(gpu_vs_hs32_max, std::fabs(double(got[i]) - a32));
+                if (std::fabs(double(got[i]) - a32) > 5e-3 * (1 + std::fabs(a32))) ++hs32_bad_gpu;
+                if (i == worst) { worst_exact = ax; worst_hs32 = a32; worst_hs_max = ent_hs_max; worst_e = e; }
+            }
+        }
+        const size_t went = worst / size_t(n_embd);
+        std::printf("DIAG %s: gpu-vs-ref bad=%d max=%.4g (max|ref| %.4g) | worst ent=%zu tok=%zu expert=%d out=%zu "
+                    "ref=%.6g gpu=%.6g exact=%.6g hs32ref=%.6g rel=%.3g ent|hs|max=%.4g | ref-vs-exact bad=%d max=%.4g | "
+                    "gpu-vs-hs32ref bad=%d max=%.4g | |gate/up|max=%.4g |hs|max=%.4g\n",
+                    tag, bad_n, wd, top, went, went / size_t(n_used), worst_e, worst % size_t(n_embd),
+                    ref[worst], got[worst], worst_exact, worst_hs32, wd / std::max(1e-30, std::fabs(double(ref[worst]))),
+                    worst_hs_max, ref_bad, ref_vs_exact_max, hs32_bad_gpu, gpu_vs_hs32_max, gu_absmax, hs_absmax);
+        return bad_n ? 1 : 0;
+    }
+    return compare(got, ref, tag, 5e-3f);
 }
 
 int test_moe_mpp(g::Stream s, std::mt19937& rng) {
@@ -681,6 +744,22 @@ int main() {
     }
 
     p::metal_detail::set_mpp_overrides_for_test(1, 1, 1, 8);
+    // MPP_SWEEP="gu,d,n,seeds[,clamp]": that MoE case (256 experts, top 8, 256 x 256, skewed) on seeds 0..seeds-1
+    // alone, with the worst element against references of less fp16 rounding.  By hand, not a test.
+    if (const char* sw = std::getenv("MPP_SWEEP")) {
+        int gu = 0, d = 0, nn = 0, seeds = 0; float cl = std::numeric_limits<float>::infinity();
+        if (std::sscanf(sw, "%d,%d,%d,%d,%f", &gu, &d, &nn, &seeds, &cl) < 4) return 2;
+        g_diag = true;
+        int fails = 0;
+        for (int seed = 0; seed < seeds; ++seed) {
+            std::mt19937 r{static_cast<uint32_t>(seed)};
+            char tag[64]; std::snprintf(tag, sizeof tag, "seed=%d", seed);
+            fails += run_moe_case(s, r, gu, d, 256, 8, 256, 256, nn, cl, true, false, false, tag);
+        }
+        std::printf("SWEEP gu=%d d=%d n=%d clamp=%g: %d of %d seeds fail\n", gu, d, nn, cl, fails, seeds);
+        g::stream_destroy(s);
+        return 0;
+    }
     std::mt19937 rng(20261210u);
     bad += test_dense_f16(s, rng);
     bad += test_moe_mpp(s, rng);
