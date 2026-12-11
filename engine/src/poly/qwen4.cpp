@@ -1,6 +1,7 @@
 // src/poly/qwen4.cpp - Qwen4 MoE (llama.cpp architecture "qwen4exp") forward pass, QSA indexer, PLE engram, and 4-stream MTP.
 // Reference: llama.cpp src/models/qwen4exp.cpp and src/llama-memory-hybrid-idx.cpp.
 #include "qwen4.hpp"
+#include "basinkv_paged.hpp"
 
 #include "draft_head_q4.hpp"
 #include "fattn.hpp"
@@ -219,6 +220,7 @@ Qwen4::~Qwen4() {
     if (ev_df2_tap_) cudaEventDestroy((cudaEvent_t) ev_df2_tap_);
     df2_.reset();
     basinkvs_.clear();
+    basin_store_.reset();
     if (ple_stream_) cudaStreamSynchronize(cs(ple_stream_));
     if (ev_ple_) cudaEventDestroy((cudaEvent_t) ev_ple_);
     if (ple_stream_) cudaStreamDestroy(cs(ple_stream_));
@@ -1313,10 +1315,12 @@ void Qwen4::alloc_caches() {
         cfg.summary_first_layer = (cfg.external_scores && n_basin_qsa > 0 && basin_qsa_prefix) ? n_basin_qsa : 0;
         cfg.device_id    = device_;
         const int n_seqs = std::max(1, opt_.batch + 1);
+        basin_store_ = basinkv_make_store(cfg, n_seqs, opt_.basinkv_pool_mib, "Qwen4");
         basinkvs_.resize((size_t) n_seqs);
         for (int s = 0; s < n_seqs; ++s) {
             basinkvs_[(size_t) s] = std::make_unique<BasinKvPool>();
-            basinkvs_[(size_t) s]->init(cfg);
+            if (basin_store_) basinkvs_[(size_t) s]->init(cfg, basin_store_);
+            else basinkvs_[(size_t) s]->init(cfg);
         }
         const BasinKvFootprint fp = basinkvs_[0]->footprint();
         const double mib = 1.0 / double(1024 * 1024);
@@ -6522,6 +6526,45 @@ void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int6
         src += (size_t) count * key_b;
     }
     if (ring > 0 && !basinkv_on()) sync_hot_ring(first + n);
+}
+
+// --basinkv-pool-mib / --basinkv-paged: cold-pool reservation and CoW prefix snapshots (Metal only)
+void Qwen4::reserve_cold(const int* seqs, const int* tokens, int n) {
+    basinkv_reserve_cold(basin_store_.get(), [this](int s) { return basinkv_of(s); }, seqs, tokens, n, st_);
+}
+
+bool Qwen4::supports_cow_prefix() const {
+    return basin_store_ && !next_ && !basinkv_qsa_on();
+}
+
+uint64_t Qwen4::capture_cow_prefix(int64_t len) {
+    BasinKvPool* pool = basinkv_cur();
+    if (!supports_cow_prefix() || !pool || len <= 0 || len > pos_) return 0;
+    // The MTP layer's rows lag the trunk by one; pad it so the snapshot holds len rows on every layer.
+    int mtp = -1;
+    for (const CacheSlot& S : slots_)
+        if (S.il == n_layer_ && S.basin_layer >= 0) { mtp = S.basin_layer; break; }
+    if (mtp >= 0) pool->pad_zeros_to(mtp, (int32_t) len, st_);
+    return pool->capture_prefix_cow((int32_t) len, st_);
+}
+
+bool Qwen4::mount_cow_prefix(uint64_t id, int64_t len) {
+    BasinKvPool* pool = basinkv_cur();
+    if (!supports_cow_prefix() || !pool || id == 0 || !basin_store_->has_prefix(id)) return false;
+    if (len > 0) cover_pages(len);   // the attention caches' pages, as load_rows() maps them
+    return pool->mount_prefix_cow(id, (int32_t) len, st_);
+}
+
+bool Qwen4::has_cow_prefix(uint64_t id) const {
+    return basin_store_ && id != 0 && basin_store_->has_prefix(id);
+}
+
+size_t Qwen4::cow_prefix_bytes(uint64_t id) const {
+    return basin_store_ && id != 0 ? basin_store_->prefix_bytes(id) : 0;
+}
+
+void Qwen4::release_cow_prefix(uint64_t id) {
+    if (basin_store_ && id != 0) basin_store_->release_prefix(id);
 }
 
 }  // namespace strata::poly

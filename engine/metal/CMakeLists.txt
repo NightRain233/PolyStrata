@@ -307,6 +307,11 @@ if(STRATA_METAL_POLY)
   add_executable(poly_basinkv_parity poly_tests/basinkv_parity.cpp ${S}/poly/basinkv.cpp)
   target_include_directories(poly_basinkv_parity PRIVATE ${S}/poly)
   target_link_libraries(poly_basinkv_parity PRIVATE strata_poly_metal_kernels)
+  add_executable(basinkv_paged_test poly_tests/basinkv_paged_test.cpp ${S}/poly/basinkv.cpp)
+  target_include_directories(basinkv_paged_test PRIVATE ${S}/poly)
+  target_link_libraries(basinkv_paged_test PRIVATE strata_poly_metal_kernels)
+  add_executable(poly_basinkv_host_test ${S}/poly/basinkv_host_test.cpp ${S}/poly/basinkv.cpp)
+  target_compile_definitions(poly_basinkv_host_test PRIVATE STRATA_BASINKV_HOST_ONLY=1)
   if(BUILD_TESTING)
     add_test(NAME poly_norm_q8_metal_test COMMAND poly_norm_q8_metal_test)
     set_tests_properties(poly_norm_q8_metal_test PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120)
@@ -314,6 +319,10 @@ if(STRATA_METAL_POLY)
     set_tests_properties(poly_dflash2_metal_test PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 180)
     add_test(NAME poly_basinkv_parity COMMAND poly_basinkv_parity)
     set_tests_properties(poly_basinkv_parity PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 180)
+    add_test(NAME basinkv_paged_test COMMAND basinkv_paged_test)
+    set_tests_properties(basinkv_paged_test PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 300
+                         SKIP_RETURN_CODE 77)
+    add_test(NAME poly_basinkv_host_test COMMAND poly_basinkv_host_test)
   endif()
 endif()
 
@@ -544,6 +553,11 @@ if(STRATA_METAL_POLY AND BUILD_TESTING)
   add_test(NAME poly_basinkv_batch_qsa COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_CURRENT_SOURCE_DIR}/poly_tests/basinkv_batch_qsa_test.py $<TARGET_FILE:strata-poly> ${CMAKE_CURRENT_BINARY_DIR})
   set_tests_properties(poly_basinkv_batch_qsa PROPERTIES LABELS "metal;gpu;poly;synthetic"
+    RESOURCE_LOCK metal_gpu TIMEOUT 300 FIXTURES_REQUIRED tiny_qwen35moe)
+  # --basinkv-pool-mib / --basinkv-paged: paged answers == static ones, --batch, served BGEN and pool exhaustion
+  add_test(NAME poly_basinkv_paged_e2e COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/poly_tests/basinkv_paged_e2e_test.py $<TARGET_FILE:strata-poly> ${CMAKE_CURRENT_BINARY_DIR})
+  set_tests_properties(poly_basinkv_paged_e2e PROPERTIES LABELS "metal;gpu;poly;synthetic"
     RESOURCE_LOCK metal_gpu TIMEOUT 300 FIXTURES_REQUIRED tiny_qwen35moe)
 endif()
 

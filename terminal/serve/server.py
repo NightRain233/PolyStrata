@@ -890,7 +890,8 @@ class ConvCacheLog:
     REASONS = (("gave no memory back", "ram_no_progress"), ("physical RAM admission", "ram_floor"),
                ("RAM floor after capture", "ram_after_capture"), ("exceeds available budget", "budget"),
                ("below the", "short"), ("stage CUDA", "estimate"))
-    SP_CAPTURED = re.compile(r"shared prefix cache: captured (\d+) tokens \((\d+) MiB\); slots=(\d+) bytes=(\d+) MiB")
+    SP_CAPTURED = re.compile(  # a BasinKV paged-pool capture says "(CoW, N MiB)"
+        r"shared prefix cache: captured (\d+) tokens \((?:CoW,\s*)?(\d+) MiB\); slots=(\d+) bytes=(\d+) MiB")
     SP_INDEXED = re.compile(r"shared prefix cache: indexed (\d+) persisted prefix")
     SP_SAVED = re.compile(r"shared prefix cache: saved (\d+) tokens to disk")
     SP_LOADED = re.compile(r"shared prefix cache: loaded (\d+) tokens from disk")
@@ -2656,7 +2657,7 @@ class StrataEngine:
             time.sleep(COALESCE_WAIT_MS / 1000.0)    # the requests of a burst reach the server a few ms apart
         with self.slot_cv:
             cap = self._effective_max_active_decode()
-            active_decode = self.active_decode_slots
+            active_decode = self.__dict__.setdefault("active_decode_slots", set())
             decode_room = max(0, cap - len(active_decode))
             max_pick = min(co_n - 1, decode_room)
             for e in list(self.wait_lens):
@@ -2767,6 +2768,13 @@ class StrataEngine:
             return min(2, self.batch) if (self.batch > 2 and not self._is_all_cached()) else self.batch
         return max(1, min(int(raw), self.batch))
 
+    def _decode_permit_state(self):
+        return (
+            self.__dict__.setdefault("active_decode_slots", set()),
+            self.__dict__.setdefault("slot_paused", set()),
+            self.__dict__.setdefault("decode_waiters", collections.deque()),
+        )
+
     def _effective_decode_quantum(self) -> int:
         """Tokens decoded per slot time-slice before cooperatively yielding to a queued waiter (0 = turn-boundary only)."""
         q = getattr(self, "decode_quantum", None)
@@ -2841,9 +2849,7 @@ class StrataEngine:
         holding, born = True, self.gen                  # (the engine it now has the control lines of)
         lines_q, sq = self.lines, self.slot_q           # #4451: ... and its queues; a restart makes new ones, and a request
         #                                                 of the old process must never read (or answer on) the new ones
-        active_decode, paused_slots, waiters = (
-            self.active_decode_slots, self.slot_paused, self.decode_waiters,
-        )
+        active_decode, paused_slots, waiters = self._decode_permit_state()
         btrace("ctl acquired")
         slot, gen0, reserved = None, None, None
         has_decode_permit = False
@@ -2871,9 +2877,7 @@ class StrataEngine:
                             return
                         holding, born = True, self.gen                  # (the engine it now has the control lines of)
                         lines_q, sq = self.lines, self.slot_q           # (it holds no slot of the engine before: nothing to lose)
-                        active_decode, paused_slots, waiters = (
-                            self.active_decode_slots, self.slot_paused, self.decode_waiters,
-                        )
+                        active_decode, paused_slots, waiters = self._decode_permit_state()
                     with self.slot_cv:
                         alone = not any(self.slot_busy) and self.waiting == 0
                 else:
@@ -3020,9 +3024,7 @@ class StrataEngine:
                                     return
                                 holding, born = True, self.gen
                                 lines_q, sq = self.lines, self.slot_q   # (a slot is claimed below, on this engine)
-                                active_decode, paused_slots, waiters = (
-                                    self.active_decode_slots, self.slot_paused, self.decode_waiters,
-                                )
+                                active_decode, paused_slots, waiters = self._decode_permit_state()
                     if self._yielded is not None:           # it gave way: the others waiting then go first
                         self.slot_held[slot] = list(prompt[:self._yielded[1]])
                         self._yielded = None

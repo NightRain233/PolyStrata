@@ -2986,6 +2986,16 @@ void Engine::bind(int s) {
 
 // The buffers of the two sequences were asked for in the same order with the same sizes.  Of a growing one the rows
 // before the position are copied, of another one all of it.
+namespace {
+// cover() with no paged BasinKV promise: it maps pages for rows no write takes cold blocks for
+struct MapOnly {
+    bool& on;
+    bool was;
+    explicit MapOnly(bool& f) : on(f), was(f) { on = true; }
+    ~MapOnly() { on = was; }
+};
+}  // namespace
+
 void Engine::copy_seq(int from, int to) {
     if (from < 0 || from >= sequences() || to < 0 || to >= sequences()) throw std::logic_error("copy_seq: no such sequence");
     if (win_ > 0) throw std::logic_error("copy_seq: a window's tokens are not kept yet");
@@ -3009,7 +3019,7 @@ void Engine::copy_seq(int from, int to) {
         const float* state = state_;
         const std::vector<Image> images = images_;
         hold(to);
-        if (pos > 0) cover(pos);
+        if (pos > 0) cover_pages(pos);   // paged BasinKV: copy_from() shares the cold blocks
         for (size_t i = 0; i < bufs_.size(); ++i) {
             const Buf& b = src[i];
             const size_t bytes = b.per ? (size_t) ((pos + b.per - 1) / b.per) * b.bytes : b.bytes;
@@ -3036,7 +3046,18 @@ void Engine::copy_seq(int from, int to) {
 // on.  The expert cache gives it up (shrink_cache()), as if the rows had been there when it was filled: the
 // reserve stays for what is recorded later.  A quarter of the reserve stays free whatever else took VRAM since
 // (mind_vram()).
+void Engine::cover_pages(int64_t end) {
+    const MapOnly pages(map_only_);
+    cover(end);
+}
+
 void Engine::cover(int64_t end) {
+    if (opt_.basinkv_pool_mib != 0 && !in_step_ && !map_only_ && end > pos_ && bound_ >= 0) {
+        // Paged BasinKV: prefill, solo decode and row loads promise their cold blocks before writing any.
+        const int seq = bound_;
+        const int tokens = (int) std::min<int64_t>(end - pos_, INT32_MAX);
+        reserve_cold_all(&seq, &tokens, 1);
+    }
 #if defined(STRATA_GPU_METAL)
     if (opt_.metal_balanced && opt_.kv_grow) {
         metal_cover(end);
@@ -3655,6 +3676,18 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
         if (o.basinkv_qsa && !qwen4)
             throw std::runtime_error("--basinkv-qsa is supported only for Qwen4 (qwen4exp) models; this is a '" +
                                      name + "' model");
+        if (o.basinkv_pool_mib < -1)
+            throw std::runtime_error("--basinkv-pool-mib must be 0, off, auto or a positive number of MiB");
+        if (o.basinkv_pool_mib != 0) {
+#if !defined(STRATA_GPU_METAL)
+            throw std::runtime_error("--basinkv-pool-mib / --basinkv-paged (the paged shared BasinKV cold pool) is "
+                                     "currently supported only on Metal");
+#endif
+            if (inkling)
+                throw std::runtime_error("--basinkv-pool-mib / --basinkv-paged is not supported on Inkling 2");
+        }
+    } else if (o.basinkv_pool_mib != 0) {
+        throw std::runtime_error("--basinkv-pool-mib/--basinkv-paged requires --basinkv");
     } else if (o.basinkv_qsa) {
         throw std::runtime_error("--basinkv-qsa requires --basinkv");
     } else if (o.basinkv_hot_quant != "fp16") {
@@ -6751,6 +6784,7 @@ void Engine::load(const Options& o) {
                     park_bound();
                     take_bound(s);
                 }
+                const MapOnly pages(map_only_);   // the whole context's pages, not rows written
                 cover(opt_.max_context);
             }
         }
@@ -15434,6 +15468,12 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
             throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
     }
     on_before_step(seqs, n);
+    if (opt_.basinkv_pool_mib != 0) {
+        // Paged BasinKV: promise the cold blocks this step may take, before any state changes (KvFull otherwise).
+        std::vector<int> toks((size_t) n);
+        for (int i = 0; i < n; ++i) toks[(size_t) i] = guesses && guesses[i] >= 0 ? 2 : 1;
+        reserve_cold_all(seqs, toks.data(), n);
+    }
     // Only mark speculative-guess mode when at least one sequence actually carries a draft token.
     // Preserves Contract S1 for downstream consensus routing (which skips draft-polluted steps via !in_step_guesses_).
     in_step_guesses_ = any_guess;

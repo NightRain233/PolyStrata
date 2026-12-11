@@ -1,6 +1,7 @@
 // src/poly/qwen35.cpp - the layers of Qwen3.5 and Qwen3.6 with routed experts.  The reference for the math is
 // llama.cpp's qwen35moe graph.
 #include "qwen35.hpp"
+#include "basinkv_paged.hpp"
 
 #include "q35_scratch_arena.hpp"
 
@@ -45,6 +46,8 @@ void Qwen35::begin_pass() {
 
 Qwen35::~Qwen35() {
     for (auto& p : basinkvs_) if (p) p->destroy();
+    basinkvs_.clear();
+    basin_store_.reset();
     if (kv_stream_) cudaStreamSynchronize(cs(kv_stream_));
     for (int i = 0; i < 2; ++i) {
         if (kv_ev_[i]) cudaEventDestroy((cudaEvent_t) kv_ev_[i]);
@@ -295,10 +298,12 @@ void Qwen35::alloc_caches() {
         cfg.hot_quant    = basinkv_parse_hot_quant(opt_.basinkv_hot_quant);
         cfg.device_id    = device_;
         const int n_seqs = std::max(1, opt_.batch + 1);
+        basin_store_ = basinkv_make_store(cfg, n_seqs, opt_.basinkv_pool_mib, "Qwen35");
         basinkvs_.resize((size_t) n_seqs);
         for (int s = 0; s < n_seqs; ++s) {
             basinkvs_[(size_t) s] = std::make_unique<BasinKvPool>();
-            basinkvs_[(size_t) s]->init(cfg);
+            if (basin_store_) basinkvs_[(size_t) s]->init(cfg, basin_store_);
+            else basinkvs_[(size_t) s]->init(cfg);
         }
         const BasinKvFootprint fp = basinkvs_[0]->footprint();
         const double mib = 1.0 / double(1024 * 1024);
@@ -2091,6 +2096,43 @@ void Qwen35::on_zero_draft_gap(int64_t from, int64_t to) {
     (void) from;
     (void) to;
 #endif
+}
+
+// --basinkv-pool-mib / --basinkv-paged: cold-pool reservation and CoW prefix snapshots (Metal only)
+void Qwen35::reserve_cold(const int* seqs, const int* tokens, int n) {
+    basinkv_reserve_cold(basin_store_.get(), [this](int s) { return basinkv_of(s); }, seqs, tokens, n, st_);
+}
+
+bool Qwen35::supports_cow_prefix() const {
+    return basin_store_ && !next_;
+}
+
+uint64_t Qwen35::capture_cow_prefix(int64_t len) {
+    BasinKvPool* pool = basinkv_cur();
+    if (!supports_cow_prefix() || !pool || len <= 0 || len > pos_) return 0;
+    // The MTP layer's rows lag the trunk by one; pad it so the snapshot holds len rows on every layer.
+    const int mtp = (size_t) n_layer_ < blocks_.size() ? blocks_[(size_t) n_layer_].basin_layer : -1;
+    if (mtp >= 0) pool->pad_zeros_to(mtp, (int32_t) len, st_);
+    return pool->capture_prefix_cow((int32_t) len, st_);
+}
+
+bool Qwen35::mount_cow_prefix(uint64_t id, int64_t len) {
+    BasinKvPool* pool = basinkv_cur();
+    if (!supports_cow_prefix() || !pool || id == 0 || !basin_store_->has_prefix(id)) return false;
+    if (len > 0) cover_pages(len);   // the attention caches' pages, as load_rows() maps them
+    return pool->mount_prefix_cow(id, (int32_t) len, st_);
+}
+
+bool Qwen35::has_cow_prefix(uint64_t id) const {
+    return basin_store_ && id != 0 && basin_store_->has_prefix(id);
+}
+
+size_t Qwen35::cow_prefix_bytes(uint64_t id) const {
+    return basin_store_ && id != 0 ? basin_store_->prefix_bytes(id) : 0;
+}
+
+void Qwen35::release_cow_prefix(uint64_t id) {
+    if (basin_store_ && id != 0) basin_store_->release_prefix(id);
 }
 
 }  // namespace strata::poly

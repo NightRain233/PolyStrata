@@ -4,8 +4,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <climits>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 
 namespace strata::poly {
 
@@ -354,6 +356,82 @@ BasinKvFootprint basinkv_estimate_footprint(const BasinKvConfig& cfg) noexcept {
     return fp;
 }
 
+BasinKvFootprint basinkv_estimate_footprint(const BasinKvConfig& cfg, bool paged) noexcept {
+    BasinKvFootprint fp = basinkv_estimate_footprint(cfg);
+    if (!paged || fp.gpu_total_bytes == 0u) return fp;
+    const size_t L  = static_cast<size_t>(cfg.n_layers);
+    const size_t M  = static_cast<size_t>(cfg.max_blocks());
+    // Cold tier moves to the shared BasinKvBlockStore. Each layer adds its block table [M] and one
+    // flush staging block (codes + scales for K and V).
+    fp.host_pinned_bytes = 0u;
+    fp.gpu_meta_bytes += L * (M * sizeof(int32_t) + cfg.phys_block_bytes());
+    fp.gpu_total_bytes = fp.gpu_hot_kv_bytes + fp.gpu_index_bytes + fp.gpu_meta_bytes;
+    return fp;
+}
+
+int64_t basinkv_parse_pool_mib(const std::string& value) {
+    if (value == "auto") return -1;
+    if (value == "0" || value == "off" || value == "none") return 0;
+    const std::string bad = "--basinkv-pool-mib " + value + ": expected 0, off, auto or a positive number of MiB";
+    if (value.empty() || value.size() > 12) throw std::invalid_argument(bad);
+    int64_t parsed = 0;
+    for (char c : value) {
+        if (c < '0' || c > '9') throw std::invalid_argument(bad);
+        parsed = parsed * 10 + (c - '0');
+    }
+    return parsed;
+}
+
+int32_t basinkv_resolve_pool_blocks(const BasinKvConfig& cfg, int32_t n_seqs, int64_t pool_mib,
+                                    int32_t pool_blocks) {
+    const size_t blk_bytes = cfg.phys_block_bytes();
+    if (blk_bytes == 0u || n_seqs < 1 || cfg.n_layers < 1 || cfg.max_blocks() < 1)
+        throw std::invalid_argument("BasinKV: invalid geometry for paged pool sizing");
+    if (pool_blocks < 0) throw std::invalid_argument("BasinKV: pool_blocks must be >= 0");
+    if (pool_mib < -1) throw std::invalid_argument("--basinkv-pool-mib must be 0, auto (-1) or a positive MiB count");
+
+    const int64_t S = n_seqs;
+    const int64_t L = cfg.n_layers;
+    const int64_t M = cfg.max_blocks();
+    const int64_t W = cfg.resident_blocks();
+    const int64_t static_total = S * L * M;
+    const int64_t floor_blks   = std::min<int64_t>(static_total, L * std::min<int64_t>(M, W + 4));
+
+    int64_t cap = 0;
+    if (pool_blocks > 0) {
+        cap = pool_blocks;
+        const int64_t test_floor = std::min<int64_t>(static_total, L * 2);
+        if (cap < test_floor)
+            throw std::invalid_argument("BasinKV: pool_blocks is below the minimum usable floor (" +
+                                        std::to_string(test_floor) + " blocks)");
+        cap = std::min<int64_t>(cap, static_total);
+    } else if (pool_mib == -1) {
+        // Auto: 1.5x one sequence's full cold tier, clamped to [256, 512] MiB, at most the static total.
+        const uint64_t one_seq = static_cast<uint64_t>(L) * static_cast<uint64_t>(M) * blk_bytes;
+        const uint64_t raw_mib = ((one_seq * 3ULL / 2ULL) + ((1ULL << 20) - 1ULL)) >> 20;
+        const uint64_t mib     = std::clamp<uint64_t>(raw_mib, 256ULL, 512ULL);
+        cap = static_cast<int64_t>((mib << 20) / blk_bytes);
+        cap = std::max<int64_t>(std::min<int64_t>(cap, static_total), floor_blks);
+    } else if (pool_mib > 0) {
+        if (static_cast<uint64_t>(pool_mib) > (UINT64_MAX >> 21))
+            throw std::invalid_argument("--basinkv-pool-mib " + std::to_string(pool_mib) + " is too large");
+        cap = static_cast<int64_t>((static_cast<uint64_t>(pool_mib) << 20) / blk_bytes);
+        if (cap < floor_blks) {
+            const uint64_t min_mib = ((static_cast<uint64_t>(floor_blks) * blk_bytes) + ((1ULL << 20) - 1ULL)) >> 20;
+            throw std::invalid_argument("--basinkv-pool-mib " + std::to_string(pool_mib) +
+                                        " is too small for this geometry (need at least " +
+                                        std::to_string(std::max<uint64_t>(1ULL, min_mib)) + " MiB / " +
+                                        std::to_string(floor_blks) + " physical blocks)");
+        }
+        cap = std::min<int64_t>(cap, static_total);
+    } else {
+        throw std::invalid_argument("BasinKV: paged pool needs --basinkv-pool-mib auto or a MiB count");
+    }
+    if (cap < 1 || cap > INT32_MAX)
+        throw std::invalid_argument("BasinKV: resolved pool_blocks out of int32 range");
+    return static_cast<int32_t>(cap);
+}
+
 #if defined(STRATA_BASINKV_HOST_ONLY)
 // Host-only stub for CPU-only unit tests (Metal links engine/metal/src/poly/basinkv.cpp;
 // CUDA and HIP link engine/src/poly/basinkv.cu).
@@ -369,7 +447,36 @@ BasinKvPool::~BasinKvPool() = default;
 void BasinKvPool::init(const BasinKvConfig&) {
     throw std::runtime_error("BasinKV requires a CUDA, HIP, or Metal build");
 }
+void BasinKvPool::init(const BasinKvConfig& cfg, std::shared_ptr<BasinKvBlockStore> store) {
+    if (store) throw std::runtime_error("paged BasinKV is Metal-only in this release");
+    init(cfg);
+}
 void BasinKvPool::destroy() {}
+bool BasinKvPool::is_paged() const noexcept { return false; }
+const std::shared_ptr<BasinKvBlockStore>& BasinKvPool::store() const noexcept {
+    static const std::shared_ptr<BasinKvBlockStore> none;
+    return none;
+}
+int32_t BasinKvPool::blocks_needed(int32_t) const noexcept { return 0; }
+uint64_t BasinKvPool::capture_prefix_cow(int32_t, void*) { return 0; }
+bool BasinKvPool::mount_prefix_cow(uint64_t, int32_t, void*) { return false; }
+void BasinKvPool::read_block_table(int32_t, std::vector<int32_t>& table, void*) { table.clear(); }
+
+struct BasinKvBlockStore::Impl {};
+BasinKvBlockStore::BasinKvBlockStore() = default;
+BasinKvBlockStore::~BasinKvBlockStore() = default;
+std::shared_ptr<BasinKvBlockStore> BasinKvBlockStore::create(const BasinKvConfig&, int32_t, int64_t, int32_t) {
+    throw std::runtime_error("paged BasinKV is Metal-only in this release");
+}
+int32_t BasinKvBlockStore::capacity_blocks() const noexcept { return 0; }
+int32_t BasinKvBlockStore::free_blocks(void*) { return 0; }
+size_t BasinKvBlockStore::host_bytes() const noexcept { return 0; }
+void BasinKvBlockStore::reserve(int32_t, void*, bool) {}
+bool BasinKvBlockStore::has_prefix(uint64_t) const noexcept { return false; }
+size_t BasinKvBlockStore::prefix_bytes(uint64_t) const noexcept { return 0; }
+void BasinKvBlockStore::release_prefix(uint64_t, void*) {}
+bool BasinKvBlockStore::evict_lru_prefix(void*) { return false; }
+BasinKvBlockStore::Accounting BasinKvBlockStore::verify(void*) { return {}; }
 bool BasinKvPool::is_initialized() const noexcept { return false; }
 bool BasinKvPool::is_using_uva() const noexcept { return false; }
 const BasinKvConfig& BasinKvPool::config() const noexcept { return impl_->cfg; }

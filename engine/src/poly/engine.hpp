@@ -175,6 +175,8 @@ struct Options {
     float basinkv_beta = 0.10f;   ///< BasinKV SphereIndex subspace radius weight beta >= 0 (--basinkv-beta)
     bool basinkv_qsa = false;     ///< BasinKV block selection from the model's own QSA indexer instead of Quest/Sphere
                                   ///< (--basinkv-qsa, qwen4exp); keeps the learned indexer resident and scores blocks with it
+    int64_t basinkv_pool_mib = 0; ///< BasinKV paged shared cold-block pool: 0 = off (static per-sequence cold tier),
+                                  ///< -1 = auto, > 0 = MiB cap (--basinkv-pool-mib, --basinkv-paged = auto). Metal only.
     bool ple_direct = false;      ///< --ple-direct (opt-in): a qwen4exp PLE n-gram table read row by row from
                                   ///< disk through the Direct row reader (the Flash Next engine's own, F_NOCACHE
                                   ///< on macOS); by default the table is mapped on host, as before
@@ -442,6 +444,8 @@ public:
     }
     int n_embd() const { return n_embd_; }
     int max_context() const { return opt_.max_context; }
+    /// --basinkv-pool-mib / --basinkv-paged: the BasinKV cold blocks come from one pool shared by all sequences.
+    bool basinkv_paged() const { return opt_.basinkv && opt_.basinkv_pool_mib != 0; }
     int threads() const { return workers_ ? workers_->threads() : 0; }
     /// fn(0..n-1) on the CPU threads, returning when all are done (Workers::run()); fn must not throw.
     void on_threads(int n, const std::function<void(int)>& fn) {
@@ -730,6 +734,17 @@ public:
     /// Whether this architecture's route_card() applies Options::cache_bias on the card (via slots_moved()),
     /// allowing bell_on() and picks_like_alone() when --cache-bias > 0.
     virtual bool card_cache_bias() const { return false; }
+    /// Opt-in paged BasinKV (--basinkv-pool-mib): copy-on-write prefix snapshots of the bound sequence's
+    /// attention rows. A snapshot holds block references in the model's shared cold-block pool, not row bytes.
+    /// Defaults: unsupported, every call a no-op.
+    virtual bool supports_cow_prefix() const { return false; }
+    /// Snapshot rows [0, len) of the bound sequence; 0 when unsupported.
+    virtual uint64_t capture_cow_prefix(int64_t len) { (void) len; return 0; }
+    /// Replace the bound sequence's rows with snapshot `id` cut to `len` rows; false when the snapshot is gone.
+    virtual bool mount_cow_prefix(uint64_t id, int64_t len) { (void) id; (void) len; return false; }
+    virtual bool has_cow_prefix(uint64_t id) const { (void) id; return false; }
+    virtual size_t cow_prefix_bytes(uint64_t id) const { (void) id; return 0; }
+    virtual void release_cow_prefix(uint64_t id) { (void) id; }
 
 protected:
     /// Verifies that the caller's translation unit agrees with engine.cpp on Options/Engine sizes and key offsets.
@@ -822,6 +837,14 @@ protected:
     virtual void read_begins(const int32_t* tokens, int n) { (void) tokens; (void) n; }
     /// Optional hook called by copy_seq() to duplicate any architecture-private per-sequence host state.
     virtual void on_copy_seq(int from, int to) { (void) from; (void) to; }
+    /// Promise the paged cold pool the blocks that appending tokens[i] tokens to seqs[i] may take, before any
+    /// state changes; throws KvFull (rows preserved) when they cannot be had. No-op without a paged pool.
+    virtual void reserve_cold(const int* seqs, const int* tokens, int n) { (void) seqs; (void) tokens; (void) n; }
+    /// reserve_cold() on this card and every card after it.
+    void reserve_cold_all(const int* seqs, const int* tokens, int n) {
+        reserve_cold(seqs, tokens, n);
+        if (next_) next_->reserve_cold_all(seqs, tokens, n);
+    }
     /// Optional architecture lifecycle hooks (no-op by default; used by opt-in BasinKV).
     virtual void on_keep_truncate(int64_t new_pos, int kept, int win) { (void) new_pos, (void) kept, (void) win; }
     virtual void on_after_keep(int64_t new_pos) { (void) new_pos; }
@@ -1382,6 +1405,8 @@ protected:
     };
     /// VRAM in every attention cache for the rows below `end`, before a call writes them.
     void cover(int64_t end);
+    /// cover() for rows whose cold blocks are not written here (copy_seq(), a CoW mount): no paged BasinKV promise.
+    void cover_pages(int64_t end);
 
     // VRAM mapped onto addresses reserved for the most it can be, a piece at a time (CUDA's virtual memory
     // management): it grows and shrinks at its end and keeps its address, which recorded launches hold.
@@ -1690,6 +1715,7 @@ protected:
     size_t step_bytes_ = 0;         ///< what cudaMemGetInfo() lost to them before the first drop (for the log)
     size_t step_made_ = 0, step_dropped_ = 0, step_unrecorded_ = 0, step_logged_ = 0;
     bool in_step_ = false;          ///< inside step(): record() keeps this step's step recordings
+    bool map_only_ = false;   ///< cover() maps rows ahead of any write (start-up): no paged BasinKV promise
     bool in_step_guesses_ = false;  ///< inside step() with at least one active speculative guess (guesses[i] >= 0); disables --consensus-bias
     /// record()'s recordings: the call (rec_call_) that made each one.  drop_recordings() keeps that call's.
     std::map<void*, uint64_t> rec_made_;

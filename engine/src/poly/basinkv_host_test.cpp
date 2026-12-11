@@ -3,6 +3,7 @@
 #include "basinkv.hpp"
 
 #include <cmath>
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -482,7 +483,43 @@ void test_q8_hot_slab_host_helpers() {
 
 }  // namespace
 
+void test_paged_pool_sizing_and_footprint() {
+    expect_true(basinkv_parse_pool_mib("auto") == -1, "pool_mib auto");
+    expect_true(basinkv_parse_pool_mib("0") == 0 && basinkv_parse_pool_mib("off") == 0, "pool_mib off");
+    expect_true(basinkv_parse_pool_mib("320") == 320, "pool_mib 320");
+    expect_throws([] { basinkv_parse_pool_mib("-5"); }, "pool_mib negative rejected");
+    expect_throws([] { basinkv_parse_pool_mib("12x"); }, "pool_mib garbage rejected");
+    expect_throws([] { basinkv_parse_pool_mib(""); }, "pool_mib empty rejected");
+
+    BasinKvConfig c;
+    c.n_layers = 4; c.n_head_q = 16; c.n_head_kv = 2; c.head_dim = 256; c.block_size = 16;
+    c.sink_blocks = 4; c.sparse_blocks = 112; c.local_blocks = 12; c.max_seq_len = 32768;
+    const size_t blk = c.phys_block_bytes();
+    expect_true(blk == 2u * 2u * 16u * (256u + 4u), "phys_block_bytes");
+    const int32_t M = c.max_blocks(), W = c.resident_blocks();
+    const int32_t floor_blks = 4 * std::min(M, W + 4);
+    expect_true(basinkv_resolve_pool_blocks(c, 2, 0, 100) == 100, "explicit pool_blocks");
+    expect_throws([&] { basinkv_resolve_pool_blocks(c, 2, 0, 3); }, "pool_blocks below floor");
+    expect_throws([&] { basinkv_resolve_pool_blocks(c, 2, 1, 0); }, "1 MiB too small");
+    bool msg_ok = false;
+    try { basinkv_resolve_pool_blocks(c, 2, 1, 0); } catch (const std::invalid_argument& e) {
+        msg_ok = std::string(e.what()).find("is too small for this geometry (need at least") != std::string::npos;
+    }
+    expect_true(msg_ok, "too-small message");
+    const int32_t p320 = basinkv_resolve_pool_blocks(c, 2, 320, 0);
+    expect_true(p320 == std::min<int32_t>(static_cast<int32_t>((320ull << 20) / blk), 2 * 4 * M) && p320 >= floor_blks, "320 MiB blocks");
+    const int32_t pa = basinkv_resolve_pool_blocks(c, 2, -1, 0);
+    expect_true(static_cast<uint64_t>(pa) * blk <= (512ull << 20) && static_cast<uint64_t>(pa) * blk >= (255ull << 20),
+                "auto within [256, 512] MiB");
+    const BasinKvFootprint st = basinkv_estimate_footprint(c);
+    const BasinKvFootprint pg = basinkv_estimate_footprint(c, true);
+    expect_true(pg.host_pinned_bytes == 0 && st.host_pinned_bytes > 0, "paged pool has no own cold tier");
+    expect_true(pg.gpu_meta_bytes > st.gpu_meta_bytes, "paged adds block tables and staging");
+    expect_true(basinkv_estimate_footprint(c, false).gpu_total_bytes == st.gpu_total_bytes, "static overload unchanged");
+}
+
 int main() {
+    test_paged_pool_sizing_and_footprint();
     test_partition_window();
     test_parsers();
     test_validate_and_alpha();

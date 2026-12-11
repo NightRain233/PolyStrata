@@ -71,6 +71,8 @@ Via run config (`strata-*.json` read by `terminal/serve/server.py`):
 | `--basinkv-qsa` | off | Qwen4 (`qwen4exp`) only: select BasinKV blocks with the model's trained QSA indexer (trunk layers) instead of Quest/Sphere. Keeps trunk indexer weights and pooled keys resident; runs eager decode (no CUDA Graph). |
 | `--basinkv-alpha F` | `-1` (auto) | Quest Shrunk-Box radius weight in `[0, 1]`. Auto picks `0.25` for `head_dim >= 256` (partial-RoPE hybrids) and `1.0` below. |
 | `--basinkv-beta F` | `0.10` | SphereIndex subspace radius weight (`>= 0`). |
+| `--basinkv-pool-mib X` | `0` (off) | Metal only. One shared pool of cold blocks for all sequences: `X` MiB, `auto`, or `0` / `off`. See [Shared cold pool on Metal](#shared-cold-pool-on-metal-opt-in). |
+| `--basinkv-paged` | off | The same as `--basinkv-pool-mib auto`. |
 
 ## How it works
 
@@ -78,6 +80,32 @@ Via run config (`strata-*.json` read by `terminal/serve/server.py`):
 2. **Zero-hole sparse steady state (`pos >= basinkv_resident`)**: slots `[0, sink)` hold fixed sink blocks, `[sink, lstart)` hold per-KV-head dynamic sparse blocks, `[lstart, W - 1)` hold the local ring of `local - 1` sealed blocks, and slot `W - 1` holds the open tail block. Every row in `[0, (W - 1)*B + open_valid)` is contiguous with no holes, so `strata-poly`'s unmodified attention kernels run without an attention mask.
 3. **Exact chunked prefill + priming**: prompts longer than `basinkv_resident` run exact chunked online-softmax attention over materialized host KV, and prime the sparse working set with the last prompt query so the first generated token already has top-scoring cold blocks in VRAM.
 4. **Lookahead prefetch & CUDA Graphs**: after each decode step, a background stream scores all eligible cold blocks, applies 1-hop successor co-fetch (`score'[b+1] = max(score[b+1], nextafter(score[b], -inf))`), runs 1-launch Radix Top-K + LRS eviction, and gathers admitted blocks via zero-copy UVA (with automatic non-UVA staging fallback). Single-token decode (`--window 1`) stays CUDA-graph-capturable across block boundaries; speculative decoding (`--window > 1` with MTP) steps across contiguous block segments with zero-sync intra-tail rollbacks.
+
+## Shared cold pool on Metal (opt-in)
+
+By default every sequence gets its own cold area, sized for the whole context. With `--batch N` that is `N + 1`
+full areas, even when the sequences are short or share the same system prompt.
+
+`--basinkv-pool-mib X` (or `--basinkv-paged`) gives all sequences one shared pool of cold blocks instead. It works
+on Metal only. A sequence takes blocks from the pool as it grows and gives them back when it ends.
+
+- **Sizes**: `X` is in MiB. `auto` picks 256 to 512 MiB. The pool is never larger than the per-sequence areas would
+  be together. A pool too small for one sequence stops the start with a message that says the least it needs. A pool
+  smaller than every sequence at its longest prints a warning.
+- **Same answers**: with the pool, a prompt gives the same tokens as without it. The tests check this token by token
+  on small test models, with `--batch 2`, and with the Q8_0 hot slab, the sphere index and `wht_int4`.
+- **Shared prompts**: when two sequences read the same prompt, the second one uses the first one's cold blocks
+  without a copy. A block is copied only when a sequence writes to a block that another one still uses.
+- **Shared-prefix cache**: with `--shared-prefix-mib`, a captured prefix keeps the pool's blocks instead of a copy in
+  RAM. The next request with that prefix mounts it directly. Files in `--shared-prefix-dir` keep their format:
+  they are written from the rows as before, and a file loaded at start is a normal copy in RAM.
+- **When the pool is full**: the engine first drops the oldest captured prefixes (one with a file is read from the
+  file next time), then the rows of finished batch slots. If that is not enough, the answers of that step end with `length`, or a new prompt gets an error. The engine
+  keeps running and takes the next request.
+- **Limits**: Metal only (CUDA, HIP and SYCL refuse the flags). It needs `--basinkv` and unified memory. It is not
+  for Inkling 2. With `--basinkv-qsa`, the pool works but captured prefixes are copied to RAM as before.
+
+No speed or memory numbers are measured for the shared pool yet. Without the flags, nothing changes.
 
 ## Measured validation
 

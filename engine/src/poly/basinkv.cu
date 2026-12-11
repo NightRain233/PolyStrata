@@ -6034,4 +6034,45 @@ uint64_t BasinKvPool::read_admitted_count(int32_t layer, void* stream) {
     return val;
 }
 
+// ---- Paged shared cold-block pool: Metal-only in this release ----
+void BasinKvPool::init(const BasinKvConfig& cfg, std::shared_ptr<BasinKvBlockStore> store) {
+    if (store) throw std::runtime_error("paged BasinKV is Metal-only in this release");
+    init(cfg);
+}
+bool BasinKvPool::is_paged() const noexcept { return false; }
+const std::shared_ptr<BasinKvBlockStore>& BasinKvPool::store() const noexcept {
+    static const std::shared_ptr<BasinKvBlockStore> none;
+    return none;
+}
+int32_t BasinKvPool::blocks_needed(int32_t) const noexcept { return 0; }
+uint64_t BasinKvPool::capture_prefix_cow(int32_t, void*) {
+    throw std::logic_error("paged BasinKV is Metal-only in this release");
+}
+bool BasinKvPool::mount_prefix_cow(uint64_t, int32_t, void*) {
+    throw std::logic_error("paged BasinKV is Metal-only in this release");
+}
+void BasinKvPool::read_block_table(int32_t, std::vector<int32_t>&, void*) {
+    throw std::logic_error("paged BasinKV is Metal-only in this release");
+}
+
+struct BasinKvBlockStore::Impl {};
+BasinKvBlockStore::BasinKvBlockStore() = default;
+BasinKvBlockStore::~BasinKvBlockStore() = default;
+std::shared_ptr<BasinKvBlockStore> BasinKvBlockStore::create(const BasinKvConfig&, int32_t, int64_t, int32_t) {
+    throw std::runtime_error("paged BasinKV is Metal-only in this release");
+}
+int32_t BasinKvBlockStore::capacity_blocks() const noexcept { return 0; }
+int32_t BasinKvBlockStore::free_blocks(void*) { return 0; }
+size_t BasinKvBlockStore::host_bytes() const noexcept { return 0; }
+void BasinKvBlockStore::reserve(int32_t, void*, bool) {
+    throw std::logic_error("paged BasinKV is Metal-only in this release");
+}
+bool BasinKvBlockStore::has_prefix(uint64_t) const noexcept { return false; }
+size_t BasinKvBlockStore::prefix_bytes(uint64_t) const noexcept { return 0; }
+void BasinKvBlockStore::release_prefix(uint64_t, void*) {}
+bool BasinKvBlockStore::evict_lru_prefix(void*) { return false; }
+BasinKvBlockStore::Accounting BasinKvBlockStore::verify(void*) {
+    throw std::logic_error("paged BasinKV is Metal-only in this release");
+}
+
 }  // namespace strata::poly

@@ -6,6 +6,7 @@
 // The protocol is the one `strata --serve` speaks (src/program/generate.cpp): GEN, GENI for a prompt with pictures,
 // STOP and QUIT in, and RESUME, PP, T, DONE and ERR out.
 #include "conversations.hpp"
+#include "basinkv.hpp"
 #include "engine.hpp"
 #include "runtime.hpp"
 #include "sampler.hpp"
@@ -80,6 +81,8 @@ using strata::poly::BatchMtpMode;
 using strata::poly::CacheOptions;
 using strata::poly::Conversations;
 using strata::poly::Engine;
+// the shared-prefix cache reaches the paged BasinKV pool's CoW snapshots through these (--basinkv-pool-mib)
+static_assert(strata::poly::detail::HasCowPrefixApi<Engine>::value, "Engine must expose the CoW prefix hooks");
 using strata::poly::Guesses;
 using strata::poly::KvFmt;
 using strata::poly::Options;
@@ -2526,6 +2529,10 @@ int serve(Session& ss) {
             }
         }
         solo_df2.prefetched = false;
+        // --basinkv-pool-mib: a step the shared cold pool cannot take first gives it the blocks that finished slots
+        // still hold for a later request (once), then ends the step's answers as below
+        bool reclaimed = false;
+    retry_step:
         try {
             if (guessing) {
                 guess.resize(seqs.size());
@@ -2541,6 +2548,23 @@ int serve(Session& ss) {
                 engine.step(seqs.data(), feed.data(), (int) seqs.size());
             }
         } catch (const strata::poly::KvFull& e) {
+            if (engine.basinkv_paged() && !reclaimed) {
+                reclaimed = true;
+                size_t freed = 0;
+                for (size_t b = 0; b < slots.size(); ++b)
+                    if (!slots[b].active && !slots[b].held.empty()) {
+                        slots[b] = Slot{};
+                        engine.bind((int) b + 1);
+                        engine.reset();
+                        ++freed;
+                    }
+                engine.bind(0);
+                if (freed > 0) {
+                    std::fprintf(stderr, "strata-poly: batch: %s; freed %zu finished slot(s) and tries the step again\n",
+                                 e.what(), freed);
+                    goto retry_step;
+                }
+            }
             // The attention caches could not grow for the step, and what they hold is as it was: the step's answers
             // end here, as at the end of the context, and the engine takes the next requests.
             std::fprintf(stderr, "strata-poly: batch: %s; the step's %zu answers end here\n", e.what(), which.size());
@@ -2550,6 +2574,21 @@ int serve(Session& ss) {
                             strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
                 sl.active = false;
             }
+            std::fflush(stdout);
+            return true;
+        } catch (const strata::poly::BasinKvPoolExhausted& e) {
+            // The shared cold pool ran out inside the step (past its reservation): the step's sequences are in no
+            // known state, so they start again empty and their answers end here.
+            std::fprintf(stderr, "strata-poly: batch: %s; the step's %zu answers end here\n", e.what(), which.size());
+            for (size_t b : which) {
+                Slot& sl = slots[b];
+                std::printf("BDONE %zu %lld length %.1f%s\n", b, sl.produced, ms_since(sl.t0),
+                            strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
+                sl = Slot{};
+                engine.bind((int) b + 1);
+                engine.reset();
+            }
+            engine.bind(0);
             std::fflush(stdout);
             return true;
         } catch (const std::exception& e) {
@@ -3689,6 +3728,9 @@ void usage() {
                  "  --basinkv-hot-quant Q  opt-in BasinKV GPU hot-slab format: fp16 (default) or q8_0 (~47%% less hot VRAM)\n"
                  "  --basinkv-qsa          pick BasinKV's blocks with the model's own QSA indexer instead of the quest /\n"
                  "                         sphere index (qwen4exp; keeps trunk indexers resident; eager decode, no CUDA graph)\n"
+                 "  --basinkv-pool-mib X   opt-in, Metal only: one shared pool of BasinKV cold blocks for all sequences,\n"
+                 "                         X MiB, auto, or 0/off (default off: each sequence keeps its own full cold area)\n"
+                 "  --basinkv-paged        the same as --basinkv-pool-mib auto\n"
                  "  --basinkv-alpha F      BasinKV Quest shrunk-box radius weight in [0, 1] (default -1 = auto:\n"
                  "                         0.25 for head_dim >= 256, 1.0 below)\n"
                  "  --basinkv-beta F       BasinKV SphereIndex subspace radius weight >= 0 (default 0.10)\n"
@@ -4060,6 +4102,15 @@ int main(int argc, char** argv) {
         else if (a == "--basinkv-kv-quant") o.basinkv_kv_quant = val();
         else if (a == "--basinkv-hot-quant") o.basinkv_hot_quant = val();
         else if (a == "--basinkv-qsa") o.basinkv_qsa = true;
+        else if (a == "--basinkv-paged") o.basinkv_pool_mib = -1;
+        else if (a == "--basinkv-pool-mib") {
+            try {
+                o.basinkv_pool_mib = strata::poly::basinkv_parse_pool_mib(val());
+            } catch (const std::invalid_argument& e) {
+                std::fprintf(stderr, "strata-poly: %s\n", e.what());
+                return 2;
+            }
+        }
         else if (a == "--basinkv-alpha") {
             const char* raw = val();
             char* end = nullptr;

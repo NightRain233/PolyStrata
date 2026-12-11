@@ -239,5 +239,30 @@ class SharedPrefixPersistTests(unittest.TestCase):
             self.assertEqual(m["conversation_cache"]["shared_prefix"]["disk_loads"], 1)
 
 
+    def test_conv_cache_log_parses_both_spill_and_cow_captured_lines(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "strata_cow.log"
+            log.write_text("", encoding="utf-8")
+            c = ConvCacheLog()
+
+            with log.open("a", encoding="utf-8") as f:
+                f.write("strata-poly: shared prefix cache: captured 512 tokens (128 MiB); slots=1 bytes=128 MiB\n")
+            st1 = c.poll(str(log), 0)["shared_prefix"]
+            self.assertEqual(st1["captured"], 1)
+            self.assertEqual(st1["slots"], 1)
+            self.assertEqual(st1["bytes_mib"], 128)
+            self.assertEqual(st1["last_event"], "captured")
+            self.assertEqual(st1["last_tokens"], 512)
+
+            with log.open("a", encoding="utf-8") as f:
+                f.write("strata-poly: shared prefix cache: captured 1024 tokens (CoW, 0 MiB); slots=2 bytes=130 MiB\n")
+            st2 = c.poll(str(log), 0)["shared_prefix"]
+            self.assertEqual(st2["captured"], 2)
+            self.assertEqual(st2["slots"], 2)
+            self.assertEqual(st2["bytes_mib"], 130)
+            self.assertEqual(st2["last_event"], "captured")
+            self.assertEqual(st2["last_tokens"], 1024)
+
+
 if __name__ == "__main__":
     unittest.main()
