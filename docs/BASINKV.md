@@ -103,7 +103,8 @@ on Metal only. A sequence takes blocks from the pool as it grows and gives them 
   file next time), then the rows of finished batch slots. If that is not enough, the answers of that step end with `length`, or a new prompt gets an error. The engine
   keeps running and takes the next request.
 - **Limits**: Metal only (CUDA, HIP and SYCL refuse the flags). It needs `--basinkv` and unified memory. It is not
-  for Inkling 2. With `--basinkv-qsa`, the pool works but captured prefixes are copied to RAM as before.
+  for Inkling 2. With `--basinkv-qsa`, a captured prefix also keeps a RAM copy of the indexer's block keys
+  (one row of keys per indexer block, per indexer layer).
 
 No speed or memory numbers are measured for the shared pool yet. Without the flags, nothing changes.
 

@@ -7,7 +7,9 @@ Reuses basinkv_batch_qsa_test.py's synthetic qwen4exp writer and its run/serve h
   3) --batch 2 --check-batch with the paged pool;
   4) served BGEN with two concurrent long requests == their solo answers;
   5) an exhausted pool refuses a prompt or ends the step's answers with `length`, and the engine goes on;
-  6) the shared-prefix cache: CoW capture, mount, the file in --shared-prefix-dir, restart and hydrate.
+  6) the shared-prefix cache: CoW capture, mount, the file in --shared-prefix-dir, restart and hydrate;
+  7) --basinkv-qsa with CoW prefixes (two sequences mounting one snapshot);
+  8) a snapshot evicted under pool pressure falls back to its file or to reading the prefix again.
 """
 from pathlib import Path
 import queue
@@ -185,5 +187,63 @@ with tempfile.TemporaryDirectory() as tmp:
             assert f'shared prefix cache: loaded {P} tokens from disk' in err, err[-3000:]
             assert f'RESUME {P}' in out, out
             assert gen_tokens(out) == host, f'hydrated prefix ({model.name} {first}->{second}) differs from a host copy'
+
+    # 7) --basinkv-qsa with CoW prefixes (ported from the fork's qwen4_basinkv_qsa_test.py, cases 3b, 4a and 6): the
+    #    snapshot keeps the trunk indexer's pooled block keys too. 282 is not a multiple of the indexer block (4), so
+    #    the open indexer block comes back from the checkpoint.
+    QSA = ('--no-draft', '--basinkv', '--basinkv-qsa', *RES)
+    for opts in (QSA, (*QSA, *Q8_SPHERE)):
+        _, err = run_cli(q4, LONG, *opts, *PAGED)
+        assert 'BasinKV-QSA' in err and 'BasinKV paged cold pool' in err, err
+        _, err = run_cli(q4, LONG, '--batch', '2', '--check-batch', '2', '--check-stagger', *opts, *PAGED)
+        assert_check_batch(err, 12)
+        sp0 = ('--shared-prefix-mib', '64')
+        pa, pb = SYS + SUF_A, SYS + SUF_B
+        fresh = gen_tokens(serve(q4, (*opts, *PAGED, *sp0), f'GEN 8 temperature=0 prefix_at={P} {fmt_ids(pb)}\n')[0])
+        assert len(fresh) == 8, fresh
+        out, err = serve(q4, (*opts, *PAGED, *sp0),
+                         f'GEN 8 temperature=0 prefix_at={P} {fmt_ids(pa)}\nGEN 8 temperature=0 {fmt_ids(noise)}\n'
+                         f'GEN 8 temperature=0 prefix_at={P} {fmt_ids(pb)}\n')
+        assert f'captured {P} tokens (CoW, ' in err and f'restored {P} tokens (shared prefix) [CoW]' in err, err[-3000:]
+        assert gen_tokens(out)[-8:] == fresh, f'QSA CoW mount ({opts}) differs from continuing the original'
+        # two sequences mount the same snapshot and give the same answer
+        b3 = ('--batch', '3', *opts, *PAGED, *sp0)
+        out, err = serve(q4, b3, f'BGEN 0 1 temperature=0 prefix_at={P} {fmt_ids(pa)}\n'
+                                 f'BGEN 2 1 temperature=0 {fmt_ids(noise)}\n'
+                                 f'BGEN 0 8 temperature=0 prefix_at={P} {fmt_ids(pb)}\n'
+                                 f'BGEN 2 1 temperature=0 {fmt_ids(noise[::-1])}\n'
+                                 f'BGEN 1 8 temperature=0 prefix_at={P} {fmt_ids(pb)}\n', 5)
+        assert err.count(f'restored {P} tokens (shared prefix) [CoW]') == 2, err[-3000:]
+        toks = batch_tokens(out)
+        assert toks.get(0) == toks.get(1) and len(toks[0]) == 8, toks
+
+    # 8) Pool pressure evicts a CoW snapshot: the next request reads the prefix from its file (disk-backed) or reads
+    #    it again (RAM only), with the answers of those paths.
+    for opts in (('--no-draft', '--basinkv', *RES), QSA):
+        small = (*opts, '--max-context', '8192', '--basinkv-pool-mib', '1', '--shared-prefix-mib', '64')
+        _, err = run_cli(q4, [1, 2, 3, 4], *small[:-2])
+        blocks = int(err.split('BasinKV paged cold pool: ')[1].split()[0])
+        layers = int(err.split('BasinKV')[2].split(' attn layers')[0].split()[-1]) if 'attn layers' in err else 2
+        filler = [((i * 7 + 2) % 240) + 1 for i in range(16 * (blocks // layers - 6))]
+        pa, pb = SYS + SUF_A, SYS + SUF_B
+        fresh = gen_tokens(serve(q4, small, f'GEN 8 temperature=0 prefix_at={P} {fmt_ids(pb)}\n')[0])
+        for with_dir in (False, True):
+            d = tmp_dir / f'evict-{len(opts)}-{int(with_dir)}'
+            d.mkdir()
+            sp = ('--shared-prefix-dir', str(d)) if with_dir else ()
+            out, err = serve(q4, (*small, *sp),
+                             f'GEN 8 temperature=0 prefix_at={P} {fmt_ids(pa)}\n'
+                             f'GEN 1 temperature=0 {fmt_ids(filler)}\n'
+                             f'GEN 8 temperature=0 prefix_at={P} {fmt_ids(pb)}\n')
+            assert f'captured {P} tokens (CoW, ' in err, err[-3000:]
+            assert f'restored {P} tokens (shared prefix) [CoW]' not in err, 'the snapshot should have been evicted'
+            got = gen_tokens(out)[-8:]
+            if with_dir:
+                assert f'loaded {P} tokens from disk' in err and f'RESUME {P}' in out, err[-3000:]
+                host = gen_tokens(serve(q4, (*small[:-2], *small[-2:], *sp), f'GEN 8 temperature=0 {fmt_ids(pb)}\n')[0])
+                assert got == host, f'evicted CoW prefix read from disk differs from the file read alone: {got} != {host}'
+            else:
+                assert 'RESUME 0' in out[-12:], out[-12:]
+                assert got == fresh, f'evicted CoW prefix read again differs: {got} != {fresh}'
 
 print('basinkv_paged_e2e_test: ALL PASSED')
