@@ -271,6 +271,7 @@ struct Dev {
     uint32_t type = 0;
     int n_in = 0, n_out = 0;
     float scale = 1.0f;   ///< on the product: an NVFP4 matrix's global scale (Engine::global_scale())
+    bool planar = false;  ///< Metal opt-in: repacked in-place to 128-bit aligned Planar Q8_0 (STRATA_METAL_PLANAR_Q8=1)
 };
 
 /// What a layer has in every architecture.  Its attention's weights, and a dense FFN's, are the architecture's.
@@ -972,6 +973,22 @@ protected:
     }
     bool whole_rec_ = false;         ///< a call's whole pass is being recorded (head, experts and tail of every layer)
     bool whole_chunk_end_ = false;   ///< last layer run of a split whole-pass chunk (blocks cross-layer fusion)
+#if defined(STRATA_GPU_METAL)
+    bool planar_q8_ok_ = false;
+    int planar_repack_tensors_ = 0;
+    size_t planar_repack_bytes_ = 0;
+    /// Opt-in per architecture: returns true if a dense Q8_0 tensor `name` may be repacked to Planar Q8_0 at load.
+    virtual bool allow_planar_q8_tensor(const std::string& name) const {
+        (void) name;
+        return false;
+    }
+    /// Opt-in per architecture: run moe_shared() + moe_card() as concurrent ParallelScope waves inside whole_rec_.
+    /// Returning false falls through to stock moe_shared() + moe_card().
+    virtual bool moe_parallel_wave(Layer& L, int il, int n) {
+        (void) L, (void) il, (void) n;
+        return false;
+    }
+#endif
     /// The scores of a layer's router for n tokens, into rl_.  The engine's own: the router's matrix times the
     /// experts' input (xn_).
     virtual void router_scores(const Layer& L, int n);

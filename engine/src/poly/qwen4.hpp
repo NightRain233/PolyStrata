@@ -12,6 +12,7 @@
 #include "dflash2_poly.hpp"
 #include "engine.hpp"
 #include "gdn_mma_control.hpp"
+#include "qwen4_kernels.hpp"
 #include "qwen4_kv_nvfp4.hpp"
 #include "qwen4_loop.hpp"
 #include "strata/ngram/ple_reader.hpp"
@@ -88,6 +89,9 @@ protected:
     bool whole_pdl() const override { return true; }
     bool card_route_supported() const override { return true; }
     bool router_rows_to_host(int) const override {
+#if defined(STRATA_GPU_METAL)
+        if (q4_metal_fused_epilogue_enabled()) return !(whole_rec_ && !bell_ && all_cached());
+#endif
         return !(whole_rec_ && (bells_on_ || (full_graph_enabled() && !bell_)));
     }
     bool prepare_step_host_only(const int32_t* tokens, int n, const void** h_extra, void** d_extra,
@@ -135,12 +139,18 @@ protected:
     size_t extra_file_bytes() const override { return ple_gg_bytes_; }
     bool moe_sum_later(int n) const override {
 #if defined(STRATA_GPU_METAL)
-        (void) n;
-        return false;
+        return q4_metal_fused_epilogue_enabled() && opt_.metal_optimize && all_layers_moe_combine_ok_ &&
+               whole_rec_ && !bell_ && all_cached() && !rows_of_ && !in_step_ && !opt_.dump && !basinkv_on() &&
+               snap_bits_ == 0 && !gelu_ && !(situ_beta_ > 0.f) && sh_fo_ != nullptr && sg_ != nullptr &&
+               n >= 1 && n <= 8;
 #else
         return whole_rec_ && !bell_ && !rows_of_ && !opt_.dump && n >= 1 && n <= 8;
 #endif
     }
+#if defined(STRATA_GPU_METAL)
+    bool allow_planar_q8_tensor(const std::string& name) const override;
+    bool moe_parallel_wave(Layer& L, int il, int n) override;
+#endif
     void moe_shared(const Layer& L, int il, int n) override;
     void block_attend(int64_t pos, int n) override;
     void block_rows(int64_t pos, int n) override;
@@ -305,9 +315,17 @@ private:
     Dev load_hc_norm(const TensorInfo* t, const std::string& name);
     void gr_read(const GrWeights& w, const float* r_in, float* out_mixed, void* out_xq, float* out_inj, int n);
     void gr_read_after_write(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
-                             float* out_mixed, void* out_xq, float* out_inj, int n);
+                             float* out_mixed, void* out_xq, float* out_inj, int n,
+                             const Q4GrMoeCombine* moe_combine = nullptr);
     bool try_gr_fused(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
-                      float* out_mixed, void* out_xq, float* out_inj, int n);
+                      float* out_mixed, void* out_xq, float* out_inj, int n,
+                      const Q4GrMoeCombine* moe_combine = nullptr);
+#if defined(STRATA_GPU_METAL)
+    bool can_sh_gu_swiglu_q8(const Layer& L, int il, int n) const;
+    bool can_sh_lin_pair_wave(const Layer& L, int il, int n) const;
+    bool can_moe_parallel_wave(const Layer& L, int il, int n) const;
+    bool launch_sh_gu_swiglu_q8(const Layer& L, int il, int n);
+#endif
     void gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* out_xq, float* out_inj, int n);
 
     void prepare_ple(const int32_t* tokens, int n, bool async_stream, bool direct_metal = false,
@@ -328,7 +346,7 @@ private:
     void gdn(Block& B, CacheSlot& S, int n);
     void attn(Block& B, CacheSlot& S, int il, int64_t pos, int n);
     void attn_rows(Block& B, CacheSlot& S, int il, int n, bool store_only = false);
-    void attn_store(Block& B, CacheSlot& S, int64_t pos, int n, bool kv_proj_done = false);
+    void attn_store(Block& B, CacheSlot& S, int64_t pos, int n, bool kv_proj_done = false, bool k_rope_done = false);
     void idx_store_pool(Block& B, CacheSlot& S, int64_t pos, int n);
     bool lin_mixed(const Dev* const* ws, float* const* ys, int count, int n);
     void start_ple_warmer();
@@ -444,6 +462,9 @@ private:
     bool ple_inflight_ = false;
     bool ple_wait_needed_ = false;
     bool gr_deferred_write_ = false;
+    bool gr_deferred_moe_combine_ = false;
+    int sh_gu_mode_ = 0;               // 0=none, 1=sh_q8_ ready (fused ids_gu_swiglu), 2=g_/u_ ready (lin_pair)
+    bool all_layers_moe_combine_ok_ = false;
     std::atomic<bool> ple_warm_stop_{false};
     std::thread ple_warmer_;
     int prev_b6_rows_ = -1;
@@ -462,6 +483,10 @@ private:
     unsigned* gr_q8_cnt_ = nullptr;
     void* gr_lo_q8_ = nullptr;
     float *gr_fused_part_ = nullptr, *gr_fused_ssg_ = nullptr;
+    void* sh_q8_ = nullptr;
+    float* sh_fo_ = nullptr;
+    const void** d_sh_tables_ = nullptr;
+    int32_t* d_sh_zero_ids_ = nullptr;
     float *ple_emb_ = nullptr, *ple_k_ = nullptr, *ple_v_ = nullptr, *ple_gated_ = nullptr, *ple_conv_in_ = nullptr;
     float *qkv_gate_ = nullptr, *proj_ = nullptr, *qkv_ = nullptr, *z_ = nullptr;
     float *beta_alpha_ = nullptr, *alpha_ = nullptr, *beta_ = nullptr, *gated_ = nullptr;

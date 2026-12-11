@@ -1,6 +1,7 @@
 // metal/src/poly/qwen4.cpp - Native Metal host launchers for Qwen4 (qwen4_kernels.hpp, qwen4.metal).
 #include "qwen4_kernels.hpp"
 #include "launch.hpp"
+#include "repack.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -918,6 +919,7 @@ void q4_shexp_gate_mul(const float* w_gate, const float* xn, float* fo, int n_em
 bool q4_gr_up_gate_mean_quant(int w_type, const void* w_up, const void* lo_xq, const float* lo_f32,
                               const float* gr_xn, float* out, void* out_xq, unsigned* /*q8_cnt*/,
                               int n_embd, int hc, int hc_lr, int rows, void* stream) {
+    metal_planar_q8_guard("q4_gr_up_gate_mean_quant", w_type, w_up);
     if (rows <= 0 || rows > 8 || hc != 4 || hc_lr != 256 || n_embd <= 0 || (n_embd % 32) != 0) return false;
     if (!w_up || (!lo_f32 && !lo_xq) || !gr_xn || !out) return false;
     const bool use_f32 = (lo_f32 != nullptr);
@@ -978,6 +980,7 @@ bool q4_gr_up_gate_mean_quant(const void* w_up, int w_type, const void* lo_q8, c
 bool q4_gr_down_silu_quant(int w_type, const void* w, const void* xn_xq, const float* /*xn_f32*/,
                            float* lo, void* lo_xq, float* inject, unsigned* /*q8_cnt*/,
                            int hc_dim, int hc_lr, int hc, bool has_inject, int rows, void* stream) {
+    metal_planar_q8_guard("q4_gr_down_silu_quant", w_type, w);
     if (rows < 1 || rows > 8 || hc < 1 || hc > 8 || hc_lr <= 0 || (hc_lr % 32) != 0 || hc_dim <= 0)
         return false;
     if (!w || !xn_xq || !lo) return false;
@@ -1149,6 +1152,22 @@ bool q4_metal_gr_fused_enabled() noexcept {
     return on;
 }
 
+bool q4_metal_parallel_waves_enabled() noexcept {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_METAL_PARALLEL_WAVES");
+        return v != nullptr && std::strcmp(v, "1") == 0;
+    }();
+    return on;
+}
+
+bool q4_metal_fused_epilogue_enabled() noexcept {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_METAL_FUSED_EPILOGUE");
+        return v != nullptr && std::strcmp(v, "1") == 0;
+    }();
+    return on;
+}
+
 Q4GrFusedScratch q4_gr_fused_scratch_size(int n_embd, int hc, int hc_lr, int max_rows) noexcept {
     Q4GrFusedScratch s{};
     if (n_embd <= 0 || (n_embd % 32) != 0 || hc != 4 || hc_lr != 256 || max_rows < 1 || max_rows > 8)
@@ -1173,7 +1192,12 @@ bool q4_gr_fused_read(int w_down_type, const void* w_down,
                       float* part_buf,
                       float* ssg_buf,
                       int n_embd, int hc, int hc_lr, int rows, float eps,
-                      void* stream) {
+                      void* stream,
+                      const Q4GrMoeCombine* moe_combine) {
+    metal_planar_q8_guard("q4_gr_fused_read(w_down)", w_down_type, w_down);
+    if (w_inj) metal_planar_q8_guard("q4_gr_fused_read(w_inj)", w_inj_type, w_inj);
+    metal_planar_q8_guard("q4_gr_fused_read(w_up)", w_up_type, w_up);
+
     if (rows < 1 || rows > 8 || hc != 4 || hc_lr != 256 || n_embd <= 0 || (n_embd % 32) != 0)
         return false;
     if (!w_down || !w_up || !r_io || !w_norm || !out_mixed || !part_buf || !ssg_buf)
@@ -1182,6 +1206,12 @@ bool q4_gr_fused_read(int w_down_type, const void* w_down,
         return false;
 
     const bool apply = (block_out != nullptr);
+    const bool do_combine = (moe_combine != nullptr);
+    if (do_combine) {
+        if (!apply || rows != 1 || !moe_combine->sh_fo || !moe_combine->sg || !moe_combine->moe_d ||
+            !moe_combine->moe_w || moe_combine->n_used <= 0 || moe_combine->sh_fo == block_out)
+            return false;
+    }
     const bool need_inj = has_inject && (out_inj != nullptr);
     const void* eff_w_inj = need_inj ? w_inj : nullptr;
     float* eff_out_inj = need_inj ? out_inj : nullptr;
@@ -1216,7 +1246,7 @@ bool q4_gr_fused_read(int w_down_type, const void* w_down,
     const int n_out = need_inj ? (hc_lr + hc) : hc_lr;
     const size_t wn_b = 4ULL * size_t(hc) * size_t(n_embd);
     const size_t up_b = up_row_bytes * size_t(hc) * size_t(n_embd);
-    const char* asuf = apply ? "_a1" : "_a0";
+    const char* asuf = do_combine ? "_a1_mc" : (apply ? "_a1" : "_a0");
     const bool sep_diff_type = (eff_w_inj != nullptr && w_inj_type != w_down_type);
 
     // Process rows in chunks of up to max_chunk (<= 4) so wide n_embd reuses the 4-row TG/scratch layout cleanly.
@@ -1263,6 +1293,35 @@ bool q4_gr_fused_read(int w_down_type, const void* w_down,
 
             const size_t w0_b = w_rb * wp0_rows;
             const size_t w1_b = wp1 ? (w_rb * wp1_rows) : 0ULL;
+            if (do_combine) {
+                a.p[8] = moe_combine->sh_fo;
+                a.p[9] = moe_combine->sg;
+                a.p[10] = moe_combine->moe_d;
+                a.p[11] = moe_combine->moe_w;
+                a.n[8] = moe_combine->n_used;
+                const size_t d_b = 4ULL * size_t(m) * size_t(moe_combine->n_used) * size_t(n_embd);
+                const size_t mw_b = 4ULL * size_t(m) * size_t(moe_combine->n_used);
+                const size_t sg_b = 4ULL * size_t(m);
+                if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+                    const uint64_t bytes = w0_b + w1_b + r_b + bo_b + d_b + mw_b + sg_b + wn_b + part_b +
+                                           (write_ssg ? (ssg_b + bo_b) : 0ULL);
+                    const uint64_t flops = 2ULL * uint64_t(m) * uint64_t(n_rows_this) * uint64_t(hc) * uint64_t(n_embd);
+                    gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode, bytes, flops});
+                }
+                const void* refs[12] = {wp0, wp1, r_chunk, write_ssg ? bo_chunk : nullptr, pinj_chunk, w_norm,
+                                        part_buf, write_ssg ? ssg_buf : nullptr,
+                                        moe_combine->sh_fo, moe_combine->sg, moe_combine->moe_d, moe_combine->moe_w};
+                const gpu::metal::Access modes[12] = {
+                    gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+                    write_ssg ? gpu::metal::Access::W : gpu::metal::Access::R,
+                    gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::W,
+                    gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R};
+                const size_t sizes[12] = {w0_b, w1_b, r_b, write_ssg ? bo_b : 0ULL, inj_b, wn_b, part_b,
+                                          write_ssg ? ssg_b : 0ULL, bo_b, sg_b, d_b, mw_b};
+                run(kname.c_str(), a, stream, {grid_div(size_t(n_rows_this), 8u), 4u, 1u}, 128u,
+                    {refs, 12u, true, nullptr, modes, sizes}, down_tg_bytes);
+                return;
+            }
             if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
                 const uint64_t bytes = w0_b + w1_b + r_b + bo_b + wn_b + part_b + (write_ssg ? ssg_b : 0ULL);
                 const uint64_t flops = 2ULL * uint64_t(m) * uint64_t(n_rows_this) * uint64_t(hc) * uint64_t(n_embd);
@@ -1328,6 +1387,105 @@ bool q4_gr_fused_read(int w_down_type, const void* w_down,
             {refs2, 10u, true, nullptr, modes2, sizes2});
     }
     return true;
+}
+
+namespace {
+
+struct Q4EpilogueArgs {
+    const void* p[10]{};
+    int64_t tap_stride = 0;
+    int n[6]{};
+};
+static_assert(sizeof(Q4EpilogueArgs) == 112);
+
+const std::string& epilogue_source() {
+    static const std::string src = metal_detail::read_source(STRATA_POLY_EPILOGUE_SOURCE);
+    return src;
+}
+
+}  // namespace
+
+void q4_router_plus_shgate(const void* w_gate, bool gate_is_bf16, const float* w_sh_gate,
+                           const float* xn, float* rl_out, float* sg_out,
+                           int n_embd, int n_expert, int rows, void* stream) {
+    if (rows <= 0 || n_embd <= 0 || n_expert <= 0) return;
+    if (!w_gate || !w_sh_gate || !xn || !rl_out || !sg_out) {
+        throw std::invalid_argument("q4_router_plus_shgate: null pointer");
+    }
+    Q4EpilogueArgs a;
+    a.p[0] = w_gate;
+    a.p[1] = w_sh_gate;
+    a.p[2] = xn;
+    a.p[3] = rl_out;
+    a.p[4] = sg_out;
+    a.n[0] = n_embd;
+    a.n[1] = n_expert;
+    a.n[2] = rows;
+    a.n[3] = gate_is_bf16 ? 1 : 0;
+
+    const size_t wg_b = (gate_is_bf16 ? 2ULL : 4ULL) * size_t(n_expert) * size_t(n_embd);
+    const size_t wsh_b = 4ULL * size_t(n_embd);
+    const size_t xn_b = 4ULL * size_t(rows) * size_t(n_embd);
+    const size_t rl_b = 4ULL * size_t(rows) * size_t(n_expert);
+    const size_t sg_b = 4ULL * size_t(rows);
+    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode,
+                                    uint64_t(wg_b + wsh_b + xn_b + rl_b + sg_b),
+                                    2ULL * uint64_t(rows) * uint64_t(n_expert + 1) * uint64_t(n_embd)});
+    }
+    const gpu::metal::Access modes[5] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+                                         gpu::metal::Access::W, gpu::metal::Access::W};
+    const size_t sizes[5] = {wg_b, wsh_b, xn_b, rl_b, sg_b};
+    metal_detail::dispatch("poly_qwen4_epilogue", epilogue_source(), "q4_router_plus_shgate_kernel", a, stream,
+                           {uint32_t(n_expert + 1), uint32_t(rows), 1u}, 128u,
+                           {a.p, 5u, true, nullptr, modes, sizes});
+}
+
+void q4_moe_combine_gr_write(float* r, const float* fo, const float* sg, const float* d,
+                             const float* w, const float* down_scale, const int32_t* ids,
+                             const float* inject, float* tap_out, int64_t tap_stride,
+                             int n_embd, int n_used, int hc, int rows, void* stream) {
+    if (rows <= 0 || n_embd <= 0 || n_used <= 0 || hc <= 0) return;
+    if (!r || !fo || !sg || !d || !w || !inject) {
+        throw std::invalid_argument("q4_moe_combine_gr_write: null pointer");
+    }
+    Q4EpilogueArgs a;
+    a.p[0] = r;
+    a.p[1] = fo;
+    a.p[2] = sg;
+    a.p[3] = d;
+    a.p[4] = w;
+    a.p[5] = down_scale;
+    a.p[6] = ids;
+    a.p[7] = inject;
+    a.p[8] = tap_out;
+    a.tap_stride = tap_stride;
+    a.n[0] = n_embd;
+    a.n[1] = n_used;
+    a.n[2] = hc;
+    a.n[3] = rows;
+
+    const size_t r_b = 4ULL * size_t(rows) * size_t(hc) * size_t(n_embd);
+    const size_t fo_b = 4ULL * size_t(rows) * size_t(n_embd);
+    const size_t sg_b = 4ULL * size_t(rows);
+    const size_t d_b = 4ULL * size_t(rows) * size_t(n_used) * size_t(n_embd);
+    const size_t w_b = 4ULL * size_t(rows) * size_t(n_used);
+    const size_t inj_b = 4ULL * size_t(rows) * size_t(hc);
+    const size_t tap_b = tap_out ? 4ULL * ((size_t(rows - 1) * size_t(tap_stride)) + size_t(n_embd)) : 0ULL;
+    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+        gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem,
+                                    uint64_t(2ULL * r_b + fo_b + sg_b + d_b + w_b + inj_b + tap_b),
+                                    uint64_t(rows) * uint64_t(n_embd) * uint64_t(2 * n_used + 2 * hc)});
+    }
+    const gpu::metal::Access modes[9] = {
+        gpu::metal::Access::RW, gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+        gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+        gpu::metal::Access::W};
+    const size_t sizes[9] = {r_b, fo_b, sg_b, d_b, w_b, 0ULL, ids ? w_b : 0ULL, inj_b, tap_b};
+    const char* kname = tap_out ? "q4_moe_combine_gr_write_1" : "q4_moe_combine_gr_write_0";
+    metal_detail::dispatch("poly_qwen4_epilogue", epilogue_source(), kname, a, stream,
+                           {grid_div(size_t(n_embd), 32u), uint32_t(rows), 1u}, 32u,
+                           {a.p, tap_out ? 9u : 8u, true, nullptr, modes, sizes});
 }
 
 }  // namespace strata::poly

@@ -45,6 +45,7 @@ inline constexpr size_t kPolyMaxKernelStackBytes = 0;
 #include "strata/core/conversation_memory.hpp"
 #if defined(STRATA_GPU_METAL)
 #include "strata/gpu/metal.hpp"
+#include "strata/poly/metal_repack.hpp"
 #include "../../metal/src/poly/bell_compat.hpp"
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
@@ -1253,6 +1254,7 @@ Engine::~Engine() {
     sme_runner_.reset();
 #endif
 #if defined(STRATA_GPU_METAL)
+    if (dense_ && dense_bytes_ > 0) metal_planar_q8_unregister_range(dense_, dense_bytes_);
     // Metal recordings retain their resources. Retire them before releasing the allocation owners.
     for (void* g : graphs_) cudaGraphExecDestroy((cudaGraphExec_t) g);
     graphs_.clear();
@@ -3771,6 +3773,21 @@ Dev Engine::upload_as(const TensorInfo* t, const std::string& name, int64_t n_in
     if (!dense_) return d;
     if (dense_at_ > dense_bytes_) throw std::logic_error("the dense arena is too small for " + t->name);
     if (as_is) {
+#if defined(STRATA_GPU_METAL)
+        if (type == 8u /* GGML_TYPE_Q8_0 */ && planar_q8_ok_ && allow_planar_q8_tensor(name) &&
+            metal_planar_q8_shape_eligible(n_in, n_out)) {
+            if (void* hp = gpu::host_view(d.p)) {
+                repack_q8_0_to_planar_cpu(home(*t).data(*t), hp, n_in, n_out);
+                metal_planar_q8_register(d.p, bytes, n_in, n_out);
+                ++planar_repack_tensors_;
+                planar_repack_bytes_ += bytes;
+                if (opt_.metal_balanced) drop_file_pages(home(*t).data(*t), bytes);
+                Dev dp = d;
+                dp.planar = true;
+                return dp;
+            }
+        }
+#endif
         h2d(d.p, home(*t).data(*t), bytes);
 #if defined(STRATA_GPU_METAL)
         if (opt_.metal_balanced) drop_file_pages(home(*t).data(*t), bytes);
@@ -6235,6 +6252,11 @@ void Engine::load(const Options& o) {
     tok_embd_ = gg_->data(*te);
 
     // twice: the first pass adds up the arena, the second fills it
+#if defined(STRATA_GPU_METAL)
+    planar_q8_ok_ = metal_planar_q8_allowed(opt_.metal_optimize, !opt_.dense_requant.empty(), true);
+    planar_repack_tensors_ = 0;
+    planar_repack_bytes_ = 0;
+#endif
     for (int pass = 0; pass < 2; ++pass) {
         const int n_all = n_layer_ + (block_layer_ ? 1 : 0);
         layers_.assign((size_t) n_all, Layer{});
@@ -6269,6 +6291,12 @@ void Engine::load(const Options& o) {
         std::fprintf(stderr, "strata-poly: dense requant (%s): %d tensors requantized, saved %.1f MiB VRAM\n",
                      opt_.dense_requant.c_str(), requant_tensors_, (double) requant_saved_bytes_ / 1048576.0);
     }
+#if defined(STRATA_GPU_METAL)
+    if (planar_repack_tensors_ > 0) {
+        std::fprintf(stderr, "strata-poly: Metal planar Q8_0: %d dense tensors repacked in-place (%.1f MiB, 0 extra VRAM)\n",
+                     planar_repack_tensors_, (double) planar_repack_bytes_ / 1048576.0);
+    }
+#endif
     prepare_lm_head();
 
     // A guess needs the recurrent layers' state as it was before it.  Where that is a copy in VRAM for every
@@ -14278,8 +14306,10 @@ void Engine::run(const int32_t* tokens, int n) {
                         metal_bell_slot_ = cur_slot;
                         metal_bell_prev_slot_ = (bell_defer_ && !direct_ && cur_slot > 0) ? (cur_slot - 1) : -1;
                     }
-                    moe_shared(L, il, n);
-                    moe_card(L, il, n, bell_defer_, prev_il, prev_pass, bell_defer_ && can_defer_step(il));
+                    if (!moe_parallel_wave(L, il, n)) {
+                        moe_shared(L, il, n);
+                        moe_card(L, il, n, bell_defer_, prev_il, prev_pass, bell_defer_ && can_defer_step(il));
+                    }
                     metal_bell_slot_ = -1;
                     metal_bell_prev_slot_ = -1;
 #else
@@ -14296,6 +14326,9 @@ void Engine::run(const int32_t* tokens, int n) {
 #endif
                         bell_serve();   // unrecorded (run_direct())
                     }
+#if defined(STRATA_GPU_METAL)
+                    if (max_moe > 0 && moe_done + 1 >= max_moe && bell_slot < n_bell_layers) whole_chunk_end_ = true;
+#endif
                     layer_tail(L, il, n);
                     il = next_layer(il);
 #if defined(STRATA_GPU_METAL)

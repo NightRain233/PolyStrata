@@ -229,6 +229,7 @@ struct GraphExecSeg {
     size_t op_end = 0;
     uint32_t dispatch_count = 0;
     uint32_t barrier_count = 0;
+    uint32_t parallel_skipped_count = 0;
     std::shared_ptr<IcbHold> icb_hold;
     std::vector<HeldBuf> unique_bufs;
     std::vector<uint64_t> indirect_tables;
@@ -371,6 +372,8 @@ struct Runtime {
     std::map<uint64_t, std::vector<const void*>> indirect;
     std::map<uint64_t, Alloc> by_gpu;   // gpuAddress -> allocation
     std::map<uintptr_t, uint64_t> by_cpu;   // contents() -> gpuAddress
+    size_t live_alloc_bytes = 0;
+    size_t peak_alloc_bytes = 0;
     StreamImpl* legacy = nullptr;
     std::map<std::string, MTL::ComputePipelineState*> pipes;
     std::map<std::string, MTL::Library*> libs;
@@ -483,6 +486,7 @@ void dispose_alloc(std::map<uint64_t, Alloc>::iterator it) {
     r.rs->removeAllocation(a.buf);
     r.rs->commit();
     r.by_gpu.erase(it);
+    r.live_alloc_bytes = r.live_alloc_bytes >= a.bytes ? (r.live_alloc_bytes - a.bytes) : 0;
     if (!a.purged) a.buf->setPurgeableState(MTL::PurgeableStateEmpty);
     a.buf->release();
 }
@@ -1204,6 +1208,8 @@ Error new_alloc(void** p, size_t bytes, bool host) {
         std::lock_guard<std::mutex> lk(r.mu);
         r.by_gpu[a.gpu] = a;
         r.by_cpu[(uintptr_t) a.cpu] = a.gpu;
+        r.live_alloc_bytes += a.bytes;
+        if (r.live_alloc_bytes > r.peak_alloc_bytes) r.peak_alloc_bytes = r.live_alloc_bytes;
         r.rs->addAllocation(b);
         r.rs->commit();
     }
@@ -1645,6 +1651,7 @@ bool build_icb_segment(GraphExecImpl& gx, size_t begin, size_t end, GraphExecSeg
     seg.op_end = end;
     seg.dispatch_count = disp_count;
     seg.barrier_count = 0;
+    seg.parallel_skipped_count = 0;
     seg.icb_hold = std::move(hold);
     {
         std::vector<uint64_t> seen_keys;
@@ -1688,10 +1695,13 @@ bool build_icb_segment(GraphExecImpl& gx, size_t begin, size_t end, GraphExecSeg
                 seg.indirect_tables.push_back(o.indirect_table2_key);
             }
         }
-        const bool want_barrier = step_wave_hazards(hs, enc_dispatches, o, ind_hold, nullptr, ind_hold2);
+        bool skipped_par = false;
+        const bool want_barrier = step_wave_hazards(hs, enc_dispatches, o, ind_hold, &skipped_par, ind_hold2);
         if (want_barrier) {
             saw_internal_barrier = true;
             ++seg.barrier_count;
+        } else if (skipped_par) {
+            ++seg.parallel_skipped_count;
         }
         if (!saw_internal_barrier) {
             const bool known_ind = (!o.indirect_table || (o.indirect_readonly && ind_hold != nullptr)) &&
@@ -1940,6 +1950,9 @@ Error graph_launch(GraphExec x, Stream st) {
             if (__builtin_expect(prof_lvl > 0, 0)) {
                 const uint64_t total_b = seg.barrier_count + (entry_barrier ? 1u : 0u);
                 r.prof.barriers.fetch_add(total_b, std::memory_order_relaxed);
+                if (seg.parallel_skipped_count) {
+                    r.prof.parallel_skipped_barriers.fetch_add(seg.parallel_skipped_count, std::memory_order_relaxed);
+                }
                 for (size_t i = seg.op_begin; i < seg.op_end; ++i) {
                     const Op& o = x->ops[i];
                     if (o.kind == Op::ParallelBegin) {
@@ -2102,20 +2115,22 @@ Error parallel_end(Stream st) {
 }
 
 
-MTL::ComputePipelineState* pipeline(const char* source_name, const char* source, const char* function, std::string& err) {
+MTL::ComputePipelineState* pipeline(const char* source_name, const char* source, const char* function, std::string& err,
+                                    bool fast_math) {
     Runtime& r = rt();
-    const std::string key = std::string(source_name) + "::" + function;
+    const std::string lib_key = fast_math ? (std::string(source_name) + "_fm") : std::string(source_name);
+    const std::string key = lib_key + "::" + function;
     std::lock_guard<std::mutex> lk(r.mu);
     if (auto it = r.pipes.find(key); it != r.pipes.end()) return it->second;
-    MTL::Library*& lib = r.libs[source_name];
+    MTL::Library*& lib = r.libs[lib_key];
     NS::Error* e = nullptr;
     if (!lib) {
         MTL::CompileOptions* co = MTL::CompileOptions::alloc()->init();
-        co->setMathMode(MTL::MathModeSafe);   // no fast-math reassociation: parity with the CUDA reference first
+        co->setMathMode(fast_math ? MTL::MathModeFast : MTL::MathModeSafe);
         lib = r.dev->newLibrary(NS::String::string(source, NS::UTF8StringEncoding), co, &e);
         co->release();
         if (!lib) {
-            err = std::string("MSL compile of ") + source_name + ": " + (e ? e->localizedDescription()->utf8String() : "?");
+            err = std::string("MSL compile of ") + lib_key + ": " + (e ? e->localizedDescription()->utf8String() : "?");
             return nullptr;
         }
     }
@@ -2145,6 +2160,24 @@ MTL::ComputePipelineState* pipeline(const char* source_name, const char* source,
 
 uint32_t max_threads(MTL::ComputePipelineState* p) {
     return p ? (uint32_t) p->maxTotalThreadsPerThreadgroup() : 0;
+}
+
+size_t current_allocated_bytes() {
+    Runtime& r = rt();
+    std::lock_guard<std::mutex> lock(r.mu);
+    return r.live_alloc_bytes;
+}
+
+size_t peak_allocated_bytes() {
+    Runtime& r = rt();
+    std::lock_guard<std::mutex> lock(r.mu);
+    return r.peak_alloc_bytes;
+}
+
+void reset_peak_allocated_bytes() {
+    Runtime& r = rt();
+    std::lock_guard<std::mutex> lock(r.mu);
+    r.peak_alloc_bytes = r.live_alloc_bytes;
 }
 
 Error register_indirect(const void* table, const void* const* pointers, size_t count) {
@@ -2295,6 +2328,14 @@ Stats stats() {
 }
 
 int prof_level() { return rt().prof.level; }
+
+ProfCounts prof_counts() {
+    Runtime& r = rt();
+    return {r.stats.dispatches.load(std::memory_order_relaxed),
+            r.prof.barriers.load(std::memory_order_relaxed),
+            r.prof.parallel_begins.load(std::memory_order_relaxed),
+            r.prof.parallel_skipped_barriers.load(std::memory_order_relaxed)};
+}
 
 void prof_push_hint(ProfHint h) {
     if (__builtin_expect(rt().prof.level > 0, 0)) {
