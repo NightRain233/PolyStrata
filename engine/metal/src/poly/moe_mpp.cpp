@@ -489,6 +489,16 @@ bool qsa_mpp_enabled() {
     return on;
 }
 
+bool gemm64_enabled() {
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_METAL_GEMM64");
+        if (!v || !*v) return -1;
+        return std::string_view(v) == "1" ? 1 : 0;
+    }();
+    if (env >= 0) return env == 1;
+    return moe_mpp_enabled() || mpp_verify_enabled();
+}
+
 bool mpp_verify_enabled() {
     const int ov = g_override_mpp_verify.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;

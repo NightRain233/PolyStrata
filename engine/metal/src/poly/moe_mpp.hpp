@@ -17,6 +17,10 @@ bool coop_k4();
 bool moe_mpp_enabled();
 bool qsa_mpp_enabled();
 bool mpp_verify_enabled();
+/// 64-core prompt GEMM tiling (quantized.cpp mm_gemm_ex): STRATA_METAL_GEMM64=1 turns it on alone, =0 turns it off even
+/// under STRATA_METAL_MOE_MPP=1 / STRATA_METAL_MPP_VERIFY=1 (which turned it on before it had its own switch); unset
+/// keeps that old coupling. Same sums as the 128x64 tile (bit-identical outputs); only the tile shape changes.
+bool gemm64_enabled();
 
 /// Whether ggml_type has a W8<F> direct-dequant COOP_K4 decoder in moe_mpp.metal.
 bool mpp_k4_type_supported(int ggml_type) noexcept;

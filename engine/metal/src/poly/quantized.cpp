@@ -193,7 +193,7 @@ bool mm_gemm_ex(const void* a,const void* b,float* y,int m,int n,int k,GemmPrec 
     } else if(n<=128) {
         tm=16;tn=64;sg=2;
     } else if(m>=128 && n>=128 && !use_gemm_64()) {
-        const bool opt_64core = (moe_mpp_enabled() || mpp_verify_enabled()) && coop_k4();
+        const bool opt_64core = gemm64_enabled() && coop_k4();
         if(!opt_64core) {
             tm=128;tn=64;sg=4;
         } else {
