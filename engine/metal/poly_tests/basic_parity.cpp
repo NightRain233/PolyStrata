@@ -643,6 +643,272 @@ int test_route_pruning(g::Stream stream) {
     }
     return fails;
 }
+
+static void cpu_route_rank_gated(const float* logits, int n_expert, int n_used, int rows, float in_scale,
+                                 const float* bias, int bias_from_rank, bool norm, float w_scale,
+                                 std::vector<int32_t>& ids, std::vector<float>& w) {
+    ids.assign(size_t(rows) * size_t(n_used), -1);
+    w.assign(size_t(rows) * size_t(n_used), 0.0f);
+    const int k0 = std::clamp(bias_from_rank, 0, n_used);
+    std::vector<float> raw(static_cast<size_t>(n_expert)), pick(static_cast<size_t>(n_expert));
+    for (int r = 0; r < rows; ++r) {
+        const float* lg = logits + size_t(r) * size_t(n_expert);
+        for (int e = 0; e < n_expert; ++e) raw[size_t(e)] = lg[e] * in_scale;
+        int32_t* rid = ids.data() + size_t(r) * size_t(n_used);
+        float* rw = w.data() + size_t(r) * size_t(n_used);
+        pick = raw;
+        for (int k = 0; k < k0; ++k) {
+            int best = 0;
+            for (int e = 1; e < n_expert; ++e)
+                if (pick[size_t(e)] > pick[size_t(best)]) best = e;
+            rid[k] = best;
+            pick[size_t(best)] = -INFINITY;
+        }
+        for (int e = 0; e < n_expert; ++e) pick[size_t(e)] = raw[size_t(e)] + (bias ? bias[e] : 0.0f);
+        for (int k = 0; k < k0; ++k) pick[size_t(rid[k])] = -INFINITY;
+        for (int k = k0; k < n_used; ++k) {
+            int best = 0;
+            for (int e = 1; e < n_expert; ++e)
+                if (pick[size_t(e)] > pick[size_t(best)]) best = e;
+            rid[k] = best;
+            pick[size_t(best)] = -INFINITY;
+        }
+        if (k0 > 0 && k0 < n_used) {
+            std::sort(rid + k0, rid + n_used, [&](int32_t a, int32_t b) {
+                return raw[size_t(a)] != raw[size_t(b)] ? raw[size_t(a)] > raw[size_t(b)] : a < b;
+            });
+        }
+        float mx = raw[size_t(rid[0])];
+        for (int k = 1; k < n_used; ++k) mx = std::max(mx, raw[size_t(rid[k])]);
+        float sum = 0.0f;
+        for (int k = 0; k < n_used; ++k) {
+            rw[k] = std::exp(raw[size_t(rid[k])] - mx);
+            sum += rw[k];
+        }
+        for (int k = 0; k < n_used; ++k) {
+            if (norm) rw[k] /= std::max(sum, 6.103515625e-5f);
+            if (w_scale != 0.0f) rw[k] *= w_scale;
+        }
+    }
+}
+
+static void cpu_route_consensus(const float* logits, const std::vector<uint8_t>& in_vram, int n_expert, int n_used,
+                                int rows, float in_scale, float vram_bias, float consensus_bias, int bias_from_rank,
+                                bool norm, float w_scale, std::vector<int32_t>& ids, std::vector<float>& w) {
+    ids.assign(size_t(rows) * size_t(n_used), -1);
+    w.assign(size_t(rows) * size_t(n_used), 0.0f);
+    const int k0 = std::clamp(bias_from_rank, 0, n_used);
+    for (int r0 = 0; r0 < rows; r0 += 16) {
+        const int m = std::min(16, rows - r0);
+        std::vector<uint8_t> forced(size_t(n_expert), 0);
+        std::vector<float> raw(static_cast<size_t>(n_expert)), pick(static_cast<size_t>(n_expert));
+        for (int t = 0; t < m; ++t) {
+            const float* lg = logits + size_t(r0 + t) * size_t(n_expert);
+            for (int e = 0; e < n_expert; ++e) pick[size_t(e)] = lg[e] * in_scale;
+            int32_t* rid = ids.data() + size_t(r0 + t) * size_t(n_used);
+            for (int k = 0; k < k0; ++k) {
+                int best = 0;
+                for (int e = 1; e < n_expert; ++e)
+                    if (pick[size_t(e)] > pick[size_t(best)]) best = e;
+                rid[k] = best;
+                pick[size_t(best)] = -INFINITY;
+                if (!in_vram[size_t(best)]) forced[size_t(best)] = 1;
+            }
+        }
+        for (int t = 0; t < m; ++t) {
+            const float* lg = logits + size_t(r0 + t) * size_t(n_expert);
+            int32_t* rid = ids.data() + size_t(r0 + t) * size_t(n_used);
+            float* rw = w.data() + size_t(r0 + t) * size_t(n_used);
+            for (int e = 0; e < n_expert; ++e) {
+                raw[size_t(e)] = lg[e] * in_scale;
+                const float bonus = in_vram[size_t(e)] ? vram_bias : (forced[size_t(e)] ? consensus_bias : 0.0f);
+                pick[size_t(e)] = raw[size_t(e)] + bonus;
+            }
+            for (int k = 0; k < k0; ++k) pick[size_t(rid[k])] = -INFINITY;
+            for (int k = k0; k < n_used; ++k) {
+                int best = 0;
+                for (int e = 1; e < n_expert; ++e)
+                    if (pick[size_t(e)] > pick[size_t(best)]) best = e;
+                rid[k] = best;
+                pick[size_t(best)] = -INFINITY;
+            }
+            if (k0 < n_used) {
+                std::sort(rid + k0, rid + n_used, [&](int32_t a, int32_t b) {
+                    return raw[size_t(a)] != raw[size_t(b)] ? raw[size_t(a)] > raw[size_t(b)] : a < b;
+                });
+            }
+            float mx = raw[size_t(rid[0])];
+            for (int k = 1; k < n_used; ++k) mx = std::max(mx, raw[size_t(rid[k])]);
+            float sum = 0.0f;
+            for (int k = 0; k < n_used; ++k) {
+                rw[k] = std::exp(raw[size_t(rid[k])] - mx);
+                sum += rw[k];
+            }
+            for (int k = 0; k < n_used; ++k) {
+                if (norm) rw[k] /= std::max(sum, 6.103515625e-5f);
+                if (w_scale != 0.0f) rw[k] *= w_scale;
+            }
+        }
+    }
+}
+
+static int test_route_rank_gated_and_consensus(g::Stream stream) {
+    int fails = 0;
+    // 1. Rank-Gated cache-bias sweep: Top-K strictly matches unbiased gate=0, tail re-sorted & matches CPU ref.
+    for (int ne : {64, 128, 256}) {
+        const int n_used = 8;
+        for (int rows : {1, 2, 4, 8}) {
+            std::vector<float> logits(size_t(rows) * size_t(ne));
+            for (int r = 0; r < rows; ++r)
+                for (int e = 0; e < ne; ++e) {
+                    const double x = double(r * 137 + e * 19 + ne * 5);
+                    logits[size_t(r) * size_t(ne) + size_t(e)] =
+                        float(4.0 * std::sin(x * 0.29) + 2.0 * std::cos(x * 0.67) - 0.01 * double(e % 31));
+                }
+            Dev d_lg(logits.size() * 4), d_id0(size_t(rows) * n_used * 4), d_w0(size_t(rows) * n_used * 4);
+            d_lg.put(logits.data(), logits.size() * 4);
+            p::route_rows(d_lg.f(), ne, n_used, rows, 0, 1.0f, nullptr, nullptr, true, 0.0f, d_id0.i32(), d_w0.f(), stream);
+            ck(g::stream_synchronize(stream));
+            const auto unb_ids = d_id0.read_i32(size_t(rows) * n_used);
+
+            for (float cb : {0.5f, 1.5f, 16.0f}) {
+                std::vector<float> bias(size_t(ne), 0.0f);
+                for (int e = 0; e < ne; ++e)
+                    if ((e * 7 + 1) % 10 < 3) bias[size_t(e)] = cb;
+                Dev d_bias(size_t(ne) * 4), d_ids(size_t(rows) * n_used * 4), d_w(size_t(rows) * n_used * 4);
+                d_bias.put(bias.data(), bias.size() * 4);
+                for (int k0 : {0, 1, 2, 4, 8}) {
+                    p::route_rows(d_lg.f(), ne, n_used, rows, p::kGateSoftmaxLogitAdd, 1.0f, d_bias.f(), nullptr,
+                                  true, 0.0f, d_ids.i32(), d_w.f(), stream, 0, 0.0f, 2, false, nullptr, k0);
+                    ck(g::stream_synchronize(stream));
+                    const auto gpu_ids = d_ids.read_i32(size_t(rows) * n_used);
+                    const auto gpu_w = d_w.read(size_t(rows) * n_used);
+                    std::vector<int32_t> ref_ids;
+                    std::vector<float> ref_w;
+                    cpu_route_rank_gated(logits.data(), ne, n_used, rows, 1.0f, bias.data(), k0, true, 0.0f, ref_ids, ref_w);
+                    for (int r = 0; r < rows; ++r) {
+                        for (int k = 0; k < k0; ++k)
+                            if (gpu_ids[size_t(r) * n_used + k] != unb_ids[size_t(r) * n_used + k]) ++fails;
+                        float wsum = 0.0f;
+                        for (int k = 0; k < n_used; ++k) {
+                            const size_t idx = size_t(r) * n_used + k;
+                            if (gpu_ids[idx] != ref_ids[idx] || !near(gpu_w[idx], ref_w[idx])) ++fails;
+                            if (k0 > 0 && k > 0 && gpu_w[idx] > gpu_w[idx - 1] + 1e-5f) ++fails;
+                            for (int j = 0; j < k; ++j)
+                                if (gpu_ids[idx] == gpu_ids[size_t(r) * n_used + j]) ++fails;
+                            wsum += gpu_w[idx];
+                        }
+                        if (!near(wsum, 1.0)) ++fails;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Two-pass Batch-Consensus grid sweep (rows in {1, 2, 3, 4, 8, 16}, partial/zero/full VRAM, pure & combined).
+    for (int ne : {64, 128, 256}) {
+        const int n_used = 8;
+        for (int rows : {1, 2, 3, 4, 8, 16}) {
+            std::vector<float> logits(size_t(rows) * size_t(ne));
+            for (int r = 0; r < rows; ++r)
+                for (int e = 0; e < ne; ++e) {
+                    const double x = double(r * 193 + e * 23 + ne * 7);
+                    logits[size_t(r) * size_t(ne) + size_t(e)] =
+                        float(4.2 * std::sin(x * 0.27) + 1.8 * std::cos(x * 0.83) - 0.012 * double(e % 29));
+                }
+            // Plant exact ties across cached & cold experts on row 0.
+            logits[5] = logits[9] = 9.0f;
+            logits[12] = logits[15] = 3.0f;
+
+            Dev d_lg(logits.size() * 4), d_ids(size_t(rows) * n_used * 4), d_w(size_t(rows) * n_used * 4);
+            d_lg.put(logits.data(), logits.size() * 4);
+
+            for (int mask_mode = 0; mask_mode < 3; ++mask_mode) {
+                std::vector<uint8_t> in_vram(size_t(ne), 0);
+                std::vector<uint64_t> slots_u64(size_t(ne), 0);
+                for (int e = 0; e < ne; ++e) {
+                    const bool v = mask_mode == 1 ? false : mask_mode == 2 ? true : ((e * 7 + 3) % 10 < 3);
+                    in_vram[size_t(e)] = v ? 1 : 0;
+                    slots_u64[size_t(e)] = v ? (0x100000ULL + uint64_t(e) * 64ULL) : 0ULL;
+                }
+                Dev d_slots(size_t(ne) * sizeof(uint64_t));
+                d_slots.put(slots_u64.data(), slots_u64.size() * sizeof(uint64_t));
+
+                const std::pair<float, float> pairs[] = {{0.0f, 1.2f}, {1.0f, 0.8f}, {1.0f, 1.0f}, {16.0f, 16.0f}};
+                for (const auto& [vb, cb] : pairs) {
+                    for (int k0 : {1, 2, 3}) {
+                        p::route_rows_consensus(d_lg.f(), static_cast<const void* const*>(d_slots.ptr), ne, n_used, rows,
+                                                1.0f, vb, cb, k0, true, 0.0f, d_ids.i32(), d_w.f(), stream);
+                        ck(g::stream_synchronize(stream));
+                        const auto gpu_ids = d_ids.read_i32(size_t(rows) * n_used);
+                        const auto gpu_w = d_w.read(size_t(rows) * n_used);
+                        std::vector<int32_t> ref_ids;
+                        std::vector<float> ref_w;
+                        cpu_route_consensus(logits.data(), in_vram, ne, n_used, rows, 1.0f, vb, cb, k0, true, 0.0f,
+                                            ref_ids, ref_w);
+                        for (size_t i = 0; i < ref_ids.size(); ++i) {
+                            if (gpu_ids[i] != ref_ids[i] || !near(gpu_w[i], ref_w[i])) ++fails;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Explicit convergence proof: Row 0's unbiased Top-2 forces cold expert e_c=42; rows 1..3 rank e_c=42 at #9
+    //    (just below Top-8). With consensus_bias=1.5, rows 1..3 MUST pull e_c=42 into their tail while keeping Top-2 exact!
+    {
+        const int ne = 64, n_used = 8, rows = 4, e_c = 42;
+        std::vector<float> logits(size_t(rows) * size_t(ne), -10.0f);
+        std::vector<uint64_t> slots_u64(size_t(ne), 0);
+        for (int e = 0; e < 8; ++e) slots_u64[size_t(e)] = 0x200000ULL + uint64_t(e) * 64ULL; // 0..7 cached
+        // Row 0: Top-2 = {42 (cold), 0 (VRAM)}, tail = {1..7 (VRAM)}
+        logits[e_c] = 10.0f;
+        logits[0] = 9.0f;
+        for (int e = 1; e < 8; ++e) logits[size_t(e)] = 4.0f - 0.1f * float(e);
+        // Rows 1..3: Top-2 = {10+r, 20+r} (cold), next 6 = {30..35} (cold, logits 3.0..2.5), e_c=42 at logit 2.0 (#9!)
+        for (int r = 1; r < rows; ++r) {
+            float* lg = logits.data() + size_t(r) * size_t(ne);
+            lg[10 + r] = 10.0f;
+            lg[20 + r] = 9.0f;
+            for (int j = 0; j < 6; ++j) lg[30 + j] = 3.0f - 0.1f * float(j);
+            lg[e_c] = 2.0f;
+        }
+        Dev d_lg(logits.size() * 4), d_slots(size_t(ne) * 8), d_ids(size_t(rows) * n_used * 4), d_w(size_t(rows) * n_used * 4);
+        d_lg.put(logits.data(), logits.size() * 4);
+        d_slots.put(slots_u64.data(), slots_u64.size() * 8);
+        p::route_rows_consensus(d_lg.f(), static_cast<const void* const*>(d_slots.ptr), ne, n_used, rows, 1.0f,
+                                0.0f, 1.5f, 2, true, 0.0f, d_ids.i32(), d_w.f(), stream);
+        ck(g::stream_synchronize(stream));
+        const auto ids = d_ids.read_i32(size_t(rows) * n_used);
+        for (int r = 1; r < rows; ++r) {
+            const int32_t* rid = ids.data() + size_t(r) * n_used;
+            if (rid[0] != 10 + r || rid[1] != 20 + r) ++fails; // Top-2 strictly unbiased!
+            bool has_ec = false;
+            for (int k = 2; k < n_used; ++k) if (rid[k] == e_c) has_ec = true;
+            if (!has_ec) ++fails; // e_c=42 MUST converge into tail!
+        }
+    }
+
+    // 4. Invalid shape validation for route_rows(bias_from_rank) and route_rows_consensus().
+    {
+        Dev d_lg(64 * 4), d_ids(8 * 4), d_w(8 * 4);
+        for (int bad_k : {-1, 9}) {
+            bool t1 = false, t2 = false;
+            try {
+                p::route_rows(d_lg.f(), 64, 8, 1, p::kGateSoftmaxLogitAdd, 1.0f, nullptr, nullptr, true, 0.0f,
+                              d_ids.i32(), d_w.f(), stream, 0, 0.0f, 2, false, nullptr, bad_k);
+            } catch (const std::invalid_argument&) { t1 = true; }
+            try {
+                p::route_rows_consensus(d_lg.f(), nullptr, 64, 8, 2, 1.0f, 0.5f, 0.5f, bad_k, true, 0.0f,
+                                        d_ids.i32(), d_w.f(), stream);
+            } catch (const std::invalid_argument&) { t2 = true; }
+            if (!t1 || !t2) ++fails;
+        }
+    }
+    return fails;
+}
+
 int main() {
     int fails = 0;
     g::Stream stream; ck(g::stream_create(&stream));
@@ -757,6 +1023,7 @@ int main() {
             }
         }
     }
+    fails += test_route_rank_gated_and_consensus(stream);
     g::metal::set_optimize(true);
     fails += test_route_gate4(stream);
     fails += test_route_pruning(stream);

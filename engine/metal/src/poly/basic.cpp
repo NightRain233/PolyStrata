@@ -224,9 +224,10 @@ void conv4_silu(const float* x, float* state, const float* w, float* out, int ch
 }
 void route_rows(const float* logits, int experts, int used, int rows, int gate, float in_scale,
                 const float* bias, const float* escale, bool norm, float w_scale, int32_t* ids, float* weights, void* stream,
-                int gpu_route_top, float gpu_skip_weight, int gpu_skip_min, bool tail_renorm, uint32_t* skip_cnt) {
+                int gpu_route_top, float gpu_skip_weight, int gpu_skip_min, bool tail_renorm, uint32_t* skip_cnt, int bias_from_rank) {
     if (rows <= 0) return;
-    if (experts < 1 || experts > 512 || used < 1 || used > 32 || used > experts || gate < 0 || gate > 4)
+    if (experts < 1 || experts > 512 || used < 1 || used > 32 || used > experts || gate < 0 || gate > 4 ||
+        bias_from_rank < 0 || bias_from_rank > used)
         throw std::invalid_argument("invalid Metal expert routing shape");
     if (gpu_route_top < 0 || !(std::isfinite(gpu_skip_weight) && gpu_skip_weight >= 0.0f && gpu_skip_weight < 1.0f) ||
         gpu_skip_min < 1)
@@ -244,11 +245,11 @@ void route_rows(const float* logits, int experts, int used, int rows, int gate, 
         float in_scale, w_scale;
         int norm, route_top;
         float skip_weight;
-        int skip_min, tail_renorm, pad;
+        int skip_min, tail_renorm, bias_from_rank;
     } a{map_ptr(logits), map_ptr(bias), map_ptr(escale),
         const_cast<void*>(map_ptr(ids)), const_cast<void*>(map_ptr(weights)), const_cast<void*>(map_ptr(skip_cnt)),
         experts, used, rows, gate, in_scale, w_scale,
-        norm ? 1 : 0, gpu_route_top, gpu_skip_weight, gpu_skip_min, tail_renorm ? 1 : 0, 0};
+        norm ? 1 : 0, gpu_route_top, gpu_skip_weight, gpu_skip_min, tail_renorm ? 1 : 0, bias_from_rank};
     static_assert(sizeof(Args) == 96);
     const void* refs[6] = {a.logits, a.bias, a.escale, a.ids, a.weights, a.skip_cnt};
     const gpu::metal::Access modes[6] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
@@ -257,6 +258,46 @@ void route_rows(const float* logits, int experts, int used, int rows, int gate, 
                              4ULL * size_t(used) * size_t(rows), 4ULL * size_t(used) * size_t(rows), 8ULL};
     launch("poly_route", a, stream, {uint32_t(rows), 1, 1}, 32,
            {refs, a.skip_cnt ? 6u : 5u, true, nullptr, modes, sizes});
+}
+void route_rows_consensus(const float* logits, const void* const* slots, int experts, int used, int rows,
+                          float in_scale, float vram_bias, float consensus_bias, int bias_from_rank, bool norm,
+                          float w_scale, int32_t* ids, float* weights, void* stream) {
+    if (rows <= 0) return;
+    if (experts < 1 || experts > 512 || used < 1 || used > 32 || used > experts ||
+        bias_from_rank < 0 || bias_from_rank > used)
+        throw std::invalid_argument("invalid Metal consensus expert routing shape");
+    auto map_ptr = [](const void* ptr) -> const void* {
+        if (!ptr) return nullptr;
+        void* mapped = nullptr;
+        auto rc = gpu::host_device_pointer_raw(&mapped, const_cast<void*>(ptr));
+        if (rc != gpu::kSuccess) throw std::runtime_error(gpu::error_string(rc));
+        return mapped;
+    };
+    struct Args {
+        const void* logits; const void* slots; void* ids; void* weights;
+        int experts, used, rows, bias_from_rank;
+        float in_scale, vram_bias, consensus_bias, w_scale;
+        int norm;
+        int pad;
+    };
+    static_assert(sizeof(Args) == 72);
+    const void* mapped_slots = map_ptr(slots);
+    for (int r0 = 0; r0 < rows; r0 += 16) {
+        const int m = std::min(16, rows - r0);
+        Args a{map_ptr(logits + size_t(r0) * size_t(experts)),
+               mapped_slots,
+               const_cast<void*>(map_ptr(ids + size_t(r0) * size_t(used))),
+               const_cast<void*>(map_ptr(weights + size_t(r0) * size_t(used))),
+               experts, used, m, bias_from_rank, in_scale, vram_bias, consensus_bias, w_scale, norm ? 1 : 0, 0};
+        const void* refs[] = {a.logits, a.slots, a.ids, a.weights};
+        const gpu::metal::Access modes[4] = {gpu::metal::Access::R, gpu::metal::Access::R,
+                                             gpu::metal::Access::W, gpu::metal::Access::W};
+        const size_t sizes[4] = {4ULL * size_t(experts) * size_t(m),
+                                 a.slots ? 8ULL * size_t(experts) : 0ULL,
+                                 4ULL * size_t(used) * size_t(m),
+                                 4ULL * size_t(used) * size_t(m)};
+        launch("poly_route_consensus", a, stream, {1, 1, 1}, uint32_t(m * 32), {refs, 4, true, nullptr, modes, sizes});
+    }
 }
 void* blas_create(void* stream) { return new void*(stream); }
 void blas_destroy(void* blas) { delete static_cast<void**>(blas); }

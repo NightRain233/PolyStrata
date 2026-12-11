@@ -53265,7 +53265,7 @@
    "last_date": "2026-12-10",
    "status": "opt-in",
    "owner": "poly",
-   "note": "Opt-in (--tail-renorm, default off): renormalize remaining kept experts' weights after pruning to preserve original routing energy (Metal poly_route and host moe()/moe_defer()).",
+   "note": "Opt-in (--tail-renorm, default off): renormalize the surviving experts' weights after --skip-weight / --tail-skip / --route-top / cold-miss pruning so a token's pre-scale routing weight sum is kept. Covers Metal poly_route and doorbell, host moe()/moe_defer(), and the CUDA/HIP doorbell (bell_ring / bell_ring_defer); --no-tail-renorm turns it off.",
    "retire_after": "",
    "retired_in": ""
   },

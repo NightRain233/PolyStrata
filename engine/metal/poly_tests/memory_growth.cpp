@@ -764,6 +764,13 @@ public:
     }
     void invalidate() { metal_invalidate_graphs(); }
     void reset_stats() { stats_ = {}; }
+    void reset_use() { std::fill(use_.begin(), use_.end(), 0); }
+    int64_t total_use(int e) const {
+        int64_t s = 0;
+        for (int il = 0; il < kLayers; ++il)
+            if (layers_[il].moe) s += use_[size_t(il) * kExperts + size_t(e)];
+        return s;
+    }
     void set_rec_short(bool v) {
         rec_short_ = v;
         if (!v) rec_off_ = 0;
@@ -797,6 +804,21 @@ protected:
     int whole_first_layers() const override { return first_layers_; }
     bool bells() const override { return true; }
     bool metal_bell_defer_ok() const override { return true; }
+    void slots_moved() override {
+        if (!(opt_.cache_bias > 0.f)) return;
+        const size_t ne = size_t(n_expert_);
+        std::vector<float> b(layers_.size() * ne, 0.f);
+        for (size_t il = 0; il < layers_.size(); ++il) {
+            const Layer& L = layers_[il];
+            if (!L.moe) continue;
+            const size_t nslot = std::min(ne, L.slot.size());
+            for (size_t e = 0; e < nslot; ++e)
+                if (L.slot[e]) b[il * ne + e] = opt_.cache_bias;
+        }
+        if (!cache_b_) cache_b_ = static_cast<float*>(dmalloc(b.size() * sizeof(float), "bell cache_b"));
+        h2d(cache_b_, b.data(), b.size() * sizeof(float));
+        ck(g::stream_synchronize(static_cast<g::Stream>(st_)));
+    }
     void alloc_caches() override {}
     void load_geometry() override {}
     void load_layer(int) override {}
@@ -822,7 +844,19 @@ protected:
             strata::poly::copy2(rl_, h_rl_, n * kExperts, xn_, h_x_, n * kEmbd, st_);
         }
     }
-    bool route_card(int, int n, int32_t* ids, float* w) override {
+    bool route_card(int il, int n, int32_t* ids, float* w) override {
+        if (consensus_routing_active(il, n) && d_slots_ && !h_slots_.empty()) {
+            strata::poly::route_rows_consensus(rl_, d_slots_ + size_t(il) * kExperts, kExperts, kUsed, n, 1.0f,
+                                               opt_.cache_bias, opt_.consensus_bias, opt_.cache_bias_from_rank, true,
+                                               0.0f, ids, w, st_);
+            return true;
+        }
+        if (opt_.cache_bias > 0.f && cache_b_ && !all_cached() && n < strata::poly::kStageRows) {
+            strata::poly::route_rows(rl_, kExperts, kUsed, n, strata::poly::kGateSoftmaxLogitAdd, 1.0f,
+                                     cache_b_ + size_t(il) * kExperts, nullptr, true, 0.0f, ids, w, st_, 0, 0.0f, 2,
+                                     false, nullptr, opt_.cache_bias_from_rank);
+            return true;
+        }
         strata::poly::route_rows(rl_, kExperts, kUsed, n, /*gate=*/0, 1.0f, nullptr, nullptr, true, 1.0f, ids, w, st_);
         return true;
     }
@@ -856,6 +890,7 @@ private:
     std::vector<float*> dense_bias_;
     std::vector<float*> route_logits_;
     std::vector<std::vector<float>> route_logits_host_;
+    float* cache_b_ = nullptr;
 };
 
 // Minimal real-Engine fixture for Engine::step() Metal Doorbell: 12 layers (0 dense, 1..10 MoE, 11 dense),
@@ -1079,6 +1114,13 @@ public:
 
     void invalidate() { metal_invalidate_graphs(); }
     void reset_stats() { stats_ = {}; }
+    void reset_use() { std::fill(use_.begin(), use_.end(), 0); }
+    int64_t total_use(int e) const {
+        int64_t s = 0;
+        for (int il = 0; il < kLayers; ++il)
+            if (layers_[il].moe) s += use_[size_t(il) * kExperts + size_t(e)];
+        return s;
+    }
     void set_rec_short(bool v) {
         rec_short_ = v;
         if (!v) rec_off_ = 0;
@@ -1098,10 +1140,48 @@ public:
         opt_.defer_rank = prev_defer;
         return ok;
     }
-    void set_cache_bias(float cb) {
+    void set_cache_bias(float cb, int from_rank = 0, float cons_bias = 0.f) {
         opt_.cache_bias = cb;
-        if (cb > 0.f) bias_rl_.assign(kExperts, 0.f);
+        opt_.cache_bias_from_rank = from_rank;
+        opt_.consensus_bias = cons_bias;
+        if (cb > 0.f || cons_bias > 0.f) bias_rl_.assign(kExperts, 0.f);
         else bias_rl_.clear();
+        if (cb > 0.f) slots_moved();
+    }
+    bool test_consensus_active(int il, int n, bool in_step, bool in_step_guesses) {
+        const bool prev_s = in_step_, prev_g = in_step_guesses_;
+        in_step_ = in_step;
+        in_step_guesses_ = in_step_guesses;
+        const bool ok = consensus_routing_active(il, n);
+        in_step_ = prev_s;
+        in_step_guesses_ = prev_g;
+        return ok;
+    }
+    void set_consensus_test_logits(bool enable) {
+        for (int il = 0; il < kLayers; ++il) {
+            if (!layers_[il].moe) continue;
+            std::vector<float> rl(size_t(rows_) * kExperts);
+            for (int r = 0; r < rows_; ++r) {
+                float* row = rl.data() + size_t(r) * kExperts;
+                if (enable) {
+                    if (r == 0) {
+                        // Row 0: cold e2 (5.0) is Top-1 -> enters C_forced; VRAM e0 (3.5) is #2.
+                        row[0] = 3.5f; row[1] = 1.0f; row[2] = 5.0f; row[3] = 0.5f;
+                    } else {
+                        // Rows 1..3: VRAM e0 (5.0) is Top-1; cold e3 (3.0) beats cold e2 (2.0) without consensus,
+                        // but with consensus_bias=1.5 e2 gets 3.5 > 3.0 and converges onto row 0's forced e2!
+                        row[0] = 5.0f; row[1] = 0.5f; row[2] = 2.0f; row[3] = 3.0f;
+                    }
+                } else {
+                    const bool odd = ((il + r) & 1) != 0;
+                    row[0] = odd ? 1.0f : 4.0f;
+                    row[1] = odd ? 4.0f : 1.0f;
+                    row[2] = odd ? 0.5f : 3.0f;
+                    row[3] = odd ? 3.0f : 0.5f;
+                }
+            }
+            std::memcpy(g::host_view(route_logits_[il]), rl.data(), rl.size() * sizeof(float));
+        }
     }
     size_t step_pass_count() const { return step_passes_.size(); }
     size_t step_used_count() const { return step_used_.size(); }
@@ -1159,6 +1239,21 @@ protected:
     bool batch_heads() const override { return true; }
     bool tail_by_rows() const override { return tail_by_rows_flag; }
     bool metal_bell_defer_ok() const override { return bell_defer_ok_flag; }
+    void slots_moved() override {
+        if (!(opt_.cache_bias > 0.f)) return;
+        const size_t ne = size_t(n_expert_);
+        std::vector<float> b(layers_.size() * ne, 0.f);
+        for (size_t il = 0; il < layers_.size(); ++il) {
+            const Layer& L = layers_[il];
+            if (!L.moe) continue;
+            const size_t nslot = std::min(ne, L.slot.size());
+            for (size_t e = 0; e < nslot; ++e)
+                if (L.slot[e]) b[il * ne + e] = opt_.cache_bias;
+        }
+        if (!cache_b_) cache_b_ = static_cast<float*>(dmalloc(b.size() * sizeof(float), "step cache_b"));
+        h2d(cache_b_, b.data(), b.size() * sizeof(float));
+        ck(g::stream_synchronize(static_cast<g::Stream>(st_)));
+    }
     void alloc_caches() override {}
     void load_geometry() override {}
     void load_layer(int) override {}
@@ -1180,11 +1275,26 @@ protected:
                 strata::poly::axpy(dense_bias_[il], 1.0f, r_ + size_t(r) * kEmbd, kEmbd, true, st_);
             return;
         }
-        strata::poly::copy2(r_, xn_, n * kEmbd, route_logits_[il], rl_, n * kExperts, st_);
+        const int r0 = (rows_of_ && n_rows_of_ > 0 && rows_of_[0].seq >= 0 && rows_of_[0].seq + n <= rows_)
+                           ? rows_of_[0].seq
+                           : 0;
+        strata::poly::copy2(r_, xn_, n * kEmbd, route_logits_[il] + size_t(r0) * kExperts, rl_, n * kExperts, st_);
         strata::kernels::native_quantize_q8_1(xn_, xq_, kEmbd, n, st_);
         strata::poly::copy2(rl_, h_rl_, n * kExperts, xn_, h_x_, n * kEmbd, st_);
     }
-    bool route_card(int, int n, int32_t* ids, float* w) override {
+    bool route_card(int il, int n, int32_t* ids, float* w) override {
+        if (consensus_routing_active(il, n) && d_slots_ && !h_slots_.empty()) {
+            strata::poly::route_rows_consensus(rl_, d_slots_ + size_t(il) * kExperts, kExperts, kUsed, n, 1.0f,
+                                               opt_.cache_bias, opt_.consensus_bias, opt_.cache_bias_from_rank, true,
+                                               0.0f, ids, w, st_);
+            return true;
+        }
+        if (opt_.cache_bias > 0.f && cache_b_ && !all_cached() && n < strata::poly::kStageRows) {
+            strata::poly::route_rows(rl_, kExperts, kUsed, n, strata::poly::kGateSoftmaxLogitAdd, 1.0f,
+                                     cache_b_ + size_t(il) * kExperts, nullptr, true, 0.0f, ids, w, st_, 0, 0.0f, 2,
+                                     false, nullptr, opt_.cache_bias_from_rank);
+            return true;
+        }
         strata::poly::route_rows(rl_, kExperts, kUsed, n, /*gate=*/0, 1.0f, nullptr, nullptr, true, 1.0f, ids, w, st_);
         return true;
     }
@@ -1217,6 +1327,7 @@ private:
     std::vector<uint8_t> host_exp_;
     std::vector<float*> dense_bias_;
     std::vector<float*> route_logits_;
+    float* cache_b_ = nullptr;
 };
 
 // Minimal real-Engine fixture for Track R4-2: 1-slot Metal Doorbell in draft_step() for il = n_layer_
@@ -2818,6 +2929,79 @@ int main() {
             require(vec_close(cb_fallback, cb_cpu, 1e-4f),
                     "step() cache_bias fallback diverged from CPU route_cached()");
             eng.set_cache_bias(0.f);
+
+            // 4b) Rank-Gated --cache-bias-from-rank 1 + Two-Pass Batch-Consensus (--consensus-bias) + Contract S1!
+            eng.set_consensus_test_logits(true);
+            // Rank-gated: cache_bias=3.0 from_rank=1 keeps Row 0's cold Top-1 (e2=5.0) unbiased while shifting
+            // rows 1..3's tail slot from cold e3 (3.0) to VRAM e1 (0.5 + 3.0 = 3.5): 10 layers * (1 cold + 7 VRAM).
+            eng.invalidate();
+            eng.set_cache_bias(3.0f, /*from_rank=*/1, /*cons_bias=*/0.f);
+            setenv("STRATA_METAL_BELL", "0", 1);
+            eng.reset_stats();
+            const auto rg_cpu = eng.step_and_read(seqs4, toks4, /*defer_rank=*/-1);
+            require(eng.stats().gpu_experts == 70 && eng.stats().cpu_experts == 10,
+                    "step() CPU rank-gated cache_bias did not protect Row 0 cold Top-1");
+
+            // Like --cache-bias, --cache-bias-from-rank keeps step() off the Metal doorbell (bell_on()), so with the
+            // doorbell enabled the host route must give the same answer.
+            unsetenv("STRATA_METAL_BELL");
+            setenv("STRATA_METAL_BELL_CHUNK", "4", 1);
+            eng.reset_stats();
+            const auto rg_fallback = eng.step_and_read(seqs4, toks4, /*defer_rank=*/-1);
+            require(eng.step_pass_count() == 0 && eng.chunk_slot_count() == 0 && eng.stats().gpu_experts == 70 &&
+                        eng.stats().cpu_experts == 10,
+                    "step() with rank-gated cache_bias did not stay off Metal doorbell");
+            require(vec_close(rg_fallback, rg_cpu, 1e-4f),
+                    "step() rank-gated cache_bias fallback diverged from CPU route_cached()");
+
+            // Pure batch-consensus: cache_bias=0.0, from_rank=1, consensus_bias=1.5 -> Row 0 forces e2 into C_forced,
+            // pulling rows 1..3's tail from e3 to e2 (proves exact expert-count convergence on both CPU & Metal GPU).
+            eng.invalidate();
+            eng.set_cache_bias(0.f, /*from_rank=*/0, /*cons_bias=*/0.f);
+            setenv("STRATA_METAL_BELL", "0", 1);
+            eng.reset_use();
+            const auto unb_cons_logits = eng.step_and_read(seqs4, toks4, /*defer_rank=*/-1);
+            require(eng.total_use(0) == 40 && eng.total_use(2) == 10 && eng.total_use(3) == 30,
+                    "step() unbiased consensus baseline expert counts mismatch");
+
+            eng.invalidate();
+            eng.set_cache_bias(0.f, /*from_rank=*/1, /*cons_bias=*/1.5f);
+            require(eng.test_consensus_active(1, 4, /*in_step=*/true, /*in_step_guesses=*/false),
+                    "consensus_routing_active must be true for in_step_ && !in_step_guesses_ && R>=2");
+            require(!eng.test_consensus_active(1, 4, /*in_step=*/true, /*in_step_guesses=*/true),
+                    "Contract S1 violated: consensus_routing_active must be false when in_step_guesses_ is true");
+            require(!eng.test_consensus_active(1, 1, /*in_step=*/true, /*in_step_guesses=*/false),
+                    "consensus_routing_active must be false for R == 1");
+            require(!eng.test_consensus_active(1, 4, /*in_step=*/false, /*in_step_guesses=*/false),
+                    "consensus_routing_active must be false outside step()");
+            require(!eng.test_consensus_active(12, 4, /*in_step=*/true, /*in_step_guesses=*/false),
+                    "consensus_routing_active must be false for draft layer il >= n_layer_");
+
+            setenv("STRATA_METAL_BELL", "0", 1);
+            eng.reset_stats();
+            eng.reset_use();
+            const auto cons_cpu = eng.step_and_read(seqs4, toks4, /*defer_rank=*/-1);
+            require(eng.total_use(0) == 40 && eng.total_use(2) == 40 && eng.total_use(3) == 0 &&
+                        !vec_exact(cons_cpu, unb_cons_logits),
+                    "step() CPU batch-consensus routing did not redirect rows 1..3 onto C_forced");
+            require(eng.stats().gpu_experts == 40 && eng.stats().cpu_experts == 40,
+                    "step() CPU batch-consensus stats mismatch");
+
+            // --consensus-bias also keeps step() off the Metal doorbell; the host route is the answer there too.
+            unsetenv("STRATA_METAL_BELL");
+            setenv("STRATA_METAL_BELL_CHUNK", "4", 1);
+            eng.reset_stats();
+            eng.reset_use();
+            const auto cons_fallback = eng.step_and_read(seqs4, toks4, /*defer_rank=*/-1);
+            require(eng.step_pass_count() == 0 && eng.chunk_slot_count() == 0 && eng.stats().gpu_experts == 40 &&
+                        eng.stats().cpu_experts == 40 && eng.total_use(0) == 40 && eng.total_use(2) == 40 &&
+                        eng.total_use(3) == 0,
+                    "step() with batch-consensus did not stay off Metal doorbell on C_forced");
+            require(vec_close(cons_fallback, cons_cpu, 1e-4f),
+                    "step() batch-consensus fallback diverged from CPU route_consensus()");
+
+            eng.set_consensus_test_logits(false);
+            eng.set_cache_bias(0.f, 0, 0.f);
 
             // 5) tail_by_rows() == true: bell_defer_ stays off, record_step()/step_used_ tracks chunks,
             //    trim_step_graphs() evicts chunk sets atomically + erases metal_bell_chunk_slots_,

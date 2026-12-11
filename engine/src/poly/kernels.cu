@@ -1387,7 +1387,8 @@ template<int PER>
 
 __global__ void route_kernel(const float* __restrict__ logits, int n_expert, int n_used, int rows, int gate,
                              float in_scale, const float* __restrict__ bias, const float* __restrict__ escale,
-                             bool norm, float w_scale, int32_t* __restrict__ ids, float* __restrict__ w) {
+                             bool norm, float w_scale, int32_t* __restrict__ ids, float* __restrict__ w,
+                             int bias_from_rank) {
     const int row = (blockIdx.x * blockDim.x + threadIdx.x) / WARP, lane = threadIdx.x % WARP;
     if (row >= rows) return;
     const float* lg = logits + size_t(row) * n_expert;
@@ -1453,29 +1454,90 @@ __global__ void route_kernel(const float* __restrict__ logits, int n_expert, int
     }
     float sum = 0.0f, mine = 0.0f;
     int my_id = 0;
-    for (int j = 0; j < n_used; ++j) {
-        float best = -INFINITY;
-        int at = n_expert;
+    const int k0 = (gate == 4 && bias_from_rank > 0) ? (bias_from_rank < n_used ? bias_from_rank : n_used) : 0;
+    if (k0 > 0) {
+        // Opt-in --cache-bias-from-rank: slots [0, k0) pick on the unbiased scaled logits, the rest on the biased
+        // scores among what is left, then the tail is re-sorted by unbiased logit (ties: lower index).
+        float raw_pick[PER];
 #pragma unroll
-        for (int k = 0; k < PER; ++k)
-            if (pick[k] > best) best = pick[k], at = lane + k * WARP;
-#pragma unroll
-        for (int o = WARP / 2; o > 0; o >>= 1) {
-            const float b = __shfl_xor_sync(0xffffffff, best, o, WARP);
-            const int a = __shfl_xor_sync(0xffffffff, at, o, WARP);
-            if (b > best || (b == best && a < at)) best = b, at = a;
+        for (int k = 0; k < PER; ++k) {
+            const int e = lane + k * WARP;
+            raw_pick[k] = e < n_expert ? (p[k] > -INFINITY ? p[k] : -FLT_MAX) : -INFINITY;
         }
-        if (at >= n_expert) at = j < n_expert ? j : 0;
-        float pw = gate == 4 ? -INFINITY : 0.0f;
-        if (at < n_expert) {
+        for (int j = 0; j < n_used; ++j) {
+            float best = -INFINITY;
+            int at = n_expert;
+            if (j < k0) {
+#pragma unroll
+                for (int k = 0; k < PER; ++k)
+                    if (raw_pick[k] > best) best = raw_pick[k], at = lane + k * WARP;
+            } else {
+#pragma unroll
+                for (int k = 0; k < PER; ++k)
+                    if (pick[k] > best) best = pick[k], at = lane + k * WARP;
+            }
+#pragma unroll
+            for (int o = WARP / 2; o > 0; o >>= 1) {
+                const float b = __shfl_xor_sync(0xffffffff, best, o, WARP);
+                const int a = __shfl_xor_sync(0xffffffff, at, o, WARP);
+                if (b > best || (b == best && a < at)) best = b, at = a;
+            }
+            if (at >= n_expert) at = j < n_expert ? j : 0;
+            float pw = -INFINITY;
+            if (at < n_expert) {
+#pragma unroll
+                for (int k = 0; k < PER; ++k)
+                    if (lane + k * WARP == at) pw = p[k], raw_pick[k] = -INFINITY, pick[k] = -INFINITY;
+                pw = __shfl_sync(0xffffffff, pw, at % WARP, WARP);
+            }
+            sum += pw;
+            if (lane == j) mine = pw, my_id = at;
+        }
+        if (k0 < n_used) {
+            float rem_v = (lane >= k0 && lane < n_used) ? mine : -INFINITY;
+            int rem_id = (lane >= k0 && lane < n_used) ? my_id : n_expert;
+            float out_v = mine;
+            int out_id = my_id;
+            for (int s = k0; s < n_used; ++s) {
+                float best = rem_v;
+                int at = rem_id;
+#pragma unroll
+                for (int o = WARP / 2; o > 0; o >>= 1) {
+                    const float b = __shfl_xor_sync(0xffffffff, best, o, WARP);
+                    const int a = __shfl_xor_sync(0xffffffff, at, o, WARP);
+                    if (b > best || (b == best && a < at)) best = b, at = a;
+                }
+                if (lane == s) out_v = best, out_id = at;
+                if (rem_id == at) rem_v = -INFINITY, rem_id = n_expert;
+            }
+            mine = out_v;
+            my_id = out_id;
+        }
+    } else {
+        for (int j = 0; j < n_used; ++j) {
+            float best = -INFINITY;
+            int at = n_expert;
 #pragma unroll
             for (int k = 0; k < PER; ++k)
-                if (lane + k * WARP == at) pw = p[k], pick[k] = -INFINITY;
-            pw = __shfl_sync(0xffffffff, pw, at % WARP, WARP);
-            if (gate != 4 && !isfinite(pw)) pw = 0.0f;
+                if (pick[k] > best) best = pick[k], at = lane + k * WARP;
+#pragma unroll
+            for (int o = WARP / 2; o > 0; o >>= 1) {
+                const float b = __shfl_xor_sync(0xffffffff, best, o, WARP);
+                const int a = __shfl_xor_sync(0xffffffff, at, o, WARP);
+                if (b > best || (b == best && a < at)) best = b, at = a;
+            }
+            if (at >= n_expert) at = j < n_expert ? j : 0;
+            float pw = gate == 4 ? -INFINITY : 0.0f;
+            if (at < n_expert) {
+#pragma unroll
+                for (int k = 0; k < PER; ++k)
+                    if (lane + k * WARP == at) pw = p[k], pick[k] = -INFINITY;
+                pw = __shfl_sync(0xffffffff, pw, at % WARP, WARP);
+                if (gate != 4 && !isfinite(pw)) pw = 0.0f;
+            }
+            sum += pw;
+            if (lane == j) mine = pw, my_id = at;
         }
-        sum += pw;
-        if (lane == j) mine = pw, my_id = at;
     }
     if (gate == 4) {
         const bool ok = lane < n_used && my_id >= 0 && my_id < n_expert && isfinite(mine);
@@ -1497,6 +1559,134 @@ __global__ void route_kernel(const float* __restrict__ logits, int n_expert, int
     float v = mine;
     if (norm) v /= fmaxf(sum, 6.103515625e-5f);   // the floor ggml's MoE graph puts under the gate sum
     if (escale) v *= escale[my_id];
+    if (w_scale != 0.0f) v *= w_scale;
+    ids[size_t(row) * n_used + lane] = my_id;
+    w[size_t(row) * n_used + lane] = v;
+}
+
+template<int PER>
+__global__ void route_consensus_kernel(const float* __restrict__ logits, const void* const* __restrict__ slots,
+                                       int n_expert, int n_used, int rows, float in_scale, float vram_bias,
+                                       float consensus_bias, int bias_from_rank, bool norm, float w_scale,
+                                       int32_t* __restrict__ ids, float* __restrict__ w) {
+    __shared__ uint32_t s_forced[32];   // up to 1024 experts (covers wave64 HIP 16 * 64)
+    if (threadIdx.x < 32) s_forced[threadIdx.x] = 0u;
+    __syncthreads();
+
+    const int row = threadIdx.x / WARP, lane = threadIdx.x % WARP;
+    const int k0 = bias_from_rank < 0 ? 0 : (bias_from_rank < n_used ? bias_from_rank : n_used);
+    const float* lg = row < rows ? (logits + size_t(row) * n_expert) : nullptr;
+    float p[PER], raw_p[PER];
+    uint32_t picked_bits = 0u;
+#pragma unroll
+    for (int k = 0; k < PER; ++k) {
+        const int e = lane + k * WARP;
+        const float v = (row < rows && e < n_expert) ? lg[e] * in_scale : -INFINITY;
+        p[k] = v;
+        raw_p[k] = v;
+    }
+
+    float mine = 0.0f;
+    int my_id = 0;
+    for (int j = 0; j < k0; ++j) {
+        float best = -INFINITY;
+        int at = n_expert;
+#pragma unroll
+        for (int k = 0; k < PER; ++k)
+            if (p[k] > best) best = p[k], at = lane + k * WARP;
+#pragma unroll
+        for (int o = WARP / 2; o > 0; o >>= 1) {
+            const float b = __shfl_xor_sync(0xffffffff, best, o, WARP);
+            const int a = __shfl_xor_sync(0xffffffff, at, o, WARP);
+            if (b > best || (b == best && a < at)) best = b, at = a;
+        }
+        float pw = 0.0f;
+#pragma unroll
+        for (int k = 0; k < PER; ++k)
+            if (lane + k * WARP == at) pw = raw_p[k], p[k] = -INFINITY, picked_bits |= (1u << k);
+        pw = __shfl_sync(0xffffffff, pw, at % WARP, WARP);
+        if (lane == j) mine = pw, my_id = at;
+        if (lane == 0 && row < rows && at < n_expert) {
+            const bool in_vram = slots != nullptr && slots[at] != nullptr;
+            if (!in_vram) atomicOr(&s_forced[at >> 5], 1u << (at & 31));
+        }
+    }
+    __syncthreads();
+
+    float pick[PER];
+#pragma unroll
+    for (int k = 0; k < PER; ++k) {
+        const int e = lane + k * WARP;
+        if (row < rows && e < n_expert && !(picked_bits & (1u << k))) {
+            const bool in_vram = slots != nullptr && slots[e] != nullptr;
+            float bonus = 0.0f;
+            if (in_vram) {
+                bonus = vram_bias;
+            } else if ((s_forced[e >> 5] >> (e & 31)) & 1u) {
+                bonus = consensus_bias;
+            }
+            pick[k] = raw_p[k] + bonus;
+        } else {
+            pick[k] = -INFINITY;
+        }
+    }
+    for (int j = k0; j < n_used; ++j) {
+        float best = -INFINITY;
+        int at = n_expert;
+#pragma unroll
+        for (int k = 0; k < PER; ++k)
+            if (pick[k] > best) best = pick[k], at = lane + k * WARP;
+#pragma unroll
+        for (int o = WARP / 2; o > 0; o >>= 1) {
+            const float b = __shfl_xor_sync(0xffffffff, best, o, WARP);
+            const int a = __shfl_xor_sync(0xffffffff, at, o, WARP);
+            if (b > best || (b == best && a < at)) best = b, at = a;
+        }
+        float pw = 0.0f;
+#pragma unroll
+        for (int k = 0; k < PER; ++k)
+            if (lane + k * WARP == at) pw = raw_p[k], pick[k] = -INFINITY;
+        pw = __shfl_sync(0xffffffff, pw, at % WARP, WARP);
+        if (lane == j) mine = pw, my_id = at;
+    }
+
+    if (k0 < n_used) {
+        float rem_v = (lane >= k0 && lane < n_used) ? mine : -INFINITY;
+        int rem_id = (lane >= k0 && lane < n_used) ? my_id : n_expert;
+        float out_v = mine;
+        int out_id = my_id;
+        for (int s = k0; s < n_used; ++s) {
+            float best = rem_v;
+            int at = rem_id;
+#pragma unroll
+            for (int o = WARP / 2; o > 0; o >>= 1) {
+                const float b = __shfl_xor_sync(0xffffffff, best, o, WARP);
+                const int a = __shfl_xor_sync(0xffffffff, at, o, WARP);
+                if (b > best || (b == best && a < at)) best = b, at = a;
+            }
+            if (lane == s) out_v = best, out_id = at;
+            if (rem_id == at) rem_v = -INFINITY, rem_id = n_expert;
+        }
+        mine = out_v;
+        my_id = out_id;
+    }
+
+    if (row >= rows) return;
+    // A degenerate row (all logits -inf or NaN) can leave my_id at the sentinel n_expert (same guard as route_kernel).
+    const bool ok = lane < n_used && my_id >= 0 && my_id < n_expert && isfinite(mine);
+    float mx_c = ok ? mine : -INFINITY;
+#pragma unroll
+    for (int o = WARP / 2; o > 0; o >>= 1) mx_c = fmaxf(mx_c, __shfl_xor_sync(0xffffffff, mx_c, o, WARP));
+    const float wc = (ok && isfinite(mx_c)) ? expf(mine - mx_c) : 0.0f;
+    const float sum_c = warp_sum(wc);
+    if (lane >= n_used) return;
+    if (my_id < 0 || my_id >= n_expert) {
+        ids[size_t(row) * n_used + lane] = 0;
+        w[size_t(row) * n_used + lane] = 0.0f;
+        return;
+    }
+    float v = wc;
+    if (norm) v /= fmaxf(sum_c, 6.103515625e-5f);
     if (w_scale != 0.0f) v *= w_scale;
     ids[size_t(row) * n_used + lane] = my_id;
     w[size_t(row) * n_used + lane] = v;
@@ -4216,25 +4406,68 @@ void far_pull(const FarFetch* fetch, const int* count, int most, size_t bytes, v
         throw std::runtime_error(std::string("far_pull: ") + cudaGetErrorString(e));
 }
 
+__device__ __forceinline__ float bell_raw_prob(const float* __restrict__ escale, int32_t e, float wk) {
+    if (escale != nullptr && e >= 0) {
+        const float s = escale[e];
+        return (s != 0.0f && isfinite(s)) ? (wk / s) : 0.0f;
+    }
+    return wk;
+}
+
+__device__ __forceinline__ float bell_renorm_scale(bool pruned, float wo, float wk) {
+    if (pruned && isfinite(wo) && isfinite(wk) && wo > 0.0f && wk > 0.0f) {
+        const float denom = fmaxf(wk, 6.103515625e-5f * wo);
+        const float ratio = wo / denom;
+        if (isfinite(ratio) && ratio > 0.0f) return ratio;
+    }
+    return 1.0f;
+}
+
 __global__ void bell_ring_kernel(const void* const* __restrict__ slots, const int32_t* __restrict__ ids,
-                                 const float* __restrict__ w, int n_expert, int n_used, int skip_from, int layer,
+                                 float* __restrict__ w, int n_expert, int n_used, int skip_from, int layer,
                                  const float* __restrict__ x, float* hx, int n, int rows, ExpertBell* bell,
-                                 uint32_t* seq) {
+                                 uint32_t* seq, bool tail_renorm, const float* __restrict__ escale) {
     __shared__ int jobs;
     if (threadIdx.x == 0) {
         if (bell_peek(&bell->abort)) {
             jobs = 0;
         } else {
             int j = 0;
-            for (int t = 0; t < rows && j < kBellJobs; ++t) {
-                for (int u = 0; u < n_used && j < kBellJobs; ++u) {
+            for (int t = 0; t < rows; ++t) {
+                const int j0 = j;
+                float w_orig = 0.0f;
+                float w_kept = 0.0f;
+                bool pruned = false;
+                for (int u = 0; u < n_used; ++u) {
                     const int k = t * n_used + u;
-                    const int e = ids[k];
-                    if (e >= 0 && e < n_expert && !slots[e] && u < skip_from) {
-                        bell->e[j] = e;
-                        bell->row[j] = t;
-                        bell->w[j] = w[k];
-                        ++j;
+                    const int32_t e = ids[k];
+                    if (e < 0 || e >= n_expert) continue;
+                    const float wk = w[k];
+                    const float rk = tail_renorm ? bell_raw_prob(escale, e, wk) : 0.0f;
+                    if (tail_renorm) w_orig += rk;
+                    if (slots[e]) {
+                        if (tail_renorm) w_kept += rk;
+                    } else if (u < skip_from) {
+                        if (j < kBellJobs) {
+                            if (tail_renorm) w_kept += rk;
+                            bell->e[j] = e;
+                            bell->row[j] = t;
+                            bell->w[j] = wk;
+                            ++j;
+                        }
+                    } else {
+                        pruned = true;
+                    }
+                }
+                if (tail_renorm) {
+                    const float sc = bell_renorm_scale(pruned, w_orig, w_kept);
+                    if (sc != 1.0f) {
+                        for (int u = 0; u < n_used; ++u) {
+                            const int k = t * n_used + u;
+                            const int32_t e = ids[k];
+                            if (e >= 0 && e < n_expert && slots[e]) w[k] *= sc;
+                        }
+                        for (int i = j0; i < j; ++i) bell->w[i] *= sc;
                     }
                 }
             }
@@ -4274,10 +4507,11 @@ __global__ void bell_add_kernel(const ExpertBell* bell, const uint32_t* __restri
     for (int i = threadIdx.x; i < n; i += blockDim.x) acc[i] += *(volatile const float*) (hy + i);
 }
 
-void bell_ring(const void* const* slots, const int32_t* ids, const float* w, int n_expert, int n_used, int skip_from,
-               int layer, const float* x, float* hx, int n, ExpertBell* bell, uint32_t* seq, void* stream, int rows) {
+void bell_ring(const void* const* slots, const int32_t* ids, float* w, int n_expert, int n_used, int skip_from,
+               int layer, const float* x, float* hx, int n, ExpertBell* bell, uint32_t* seq, void* stream, int rows,
+               bool tail_renorm, const float* escale) {
     bell_ring_kernel<<<1, 256, 0, cs(stream)>>>(slots, ids, w, n_expert, n_used, skip_from, layer, x, hx, n, rows, bell,
-                                               seq);
+                                               seq, tail_renorm, escale);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("bell_ring: ") + cudaGetErrorString(e));
 }
@@ -4294,9 +4528,10 @@ void bell_add(const ExpertBell* bell, const uint32_t* seq, const float* hy, floa
 }
 
 __global__ void bell_ring_defer_kernel(const void* const* __restrict__ slots, const int32_t* __restrict__ ids,
-                                       const float* __restrict__ w, int n_expert, int n_used, int skip_from,
+                                       float* __restrict__ w, int n_expert, int n_used, int skip_from,
                                        int defer_from, int layer, const float* __restrict__ x, float* hx0, float* hx1,
-                                       int n, int rows, ExpertBell* bell, uint32_t* seq) {
+                                       int n, int rows, ExpertBell* bell, uint32_t* seq, bool tail_renorm,
+                                       const float* __restrict__ escale) {
     __shared__ int s_n_imm, s_n_def;
     __shared__ uint32_t s_ring;
     // Keep staging arrays in shared memory (only thread 0 touches them before __syncthreads())
@@ -4313,16 +4548,42 @@ __global__ void bell_ring_defer_kernel(const void* const* __restrict__ slots, co
             seq[3] = 0;
         } else {
             int total_m = 0;
-            for (int t = 0; t < rows && total_m < kBellJobs; ++t) {
-                for (int u = 0; u < n_used && total_m < kBellJobs; ++u) {
+            for (int t = 0; t < rows; ++t) {
+                const int m0 = total_m;
+                float w_orig = 0.0f;
+                float w_kept = 0.0f;
+                bool pruned = false;
+                for (int u = 0; u < n_used; ++u) {
                     const int k = t * n_used + u;
-                    const int e = ids[k];
-                    if (e >= 0 && e < n_expert && !slots[e] && u < skip_from) {
-                        e_all[total_m] = e;
-                        r_all[total_m] = t;
-                        rk_all[total_m] = u;
-                        w_all[total_m] = w[k];
-                        ++total_m;
+                    const int32_t e = ids[k];
+                    if (e < 0 || e >= n_expert) continue;
+                    const float wk = w[k];
+                    const float rk = tail_renorm ? bell_raw_prob(escale, e, wk) : 0.0f;
+                    if (tail_renorm) w_orig += rk;
+                    if (slots[e]) {
+                        if (tail_renorm) w_kept += rk;
+                    } else if (u < skip_from) {
+                        if (total_m < kBellJobs) {
+                            if (tail_renorm) w_kept += rk;
+                            e_all[total_m] = e;
+                            r_all[total_m] = t;
+                            rk_all[total_m] = u;
+                            w_all[total_m] = wk;
+                            ++total_m;
+                        }
+                    } else {
+                        pruned = true;
+                    }
+                }
+                if (tail_renorm) {
+                    const float sc = bell_renorm_scale(pruned, w_orig, w_kept);
+                    if (sc != 1.0f) {
+                        for (int u = 0; u < n_used; ++u) {
+                            const int k = t * n_used + u;
+                            const int32_t e = ids[k];
+                            if (e >= 0 && e < n_expert && slots[e]) w[k] *= sc;
+                        }
+                        for (int i = m0; i < total_m; ++i) w_all[i] *= sc;
                     }
                 }
             }
@@ -4403,11 +4664,12 @@ __global__ void bell_add_defer_kernel(const ExpertBell* bell, uint32_t* __restri
     }
 }
 
-void bell_ring_defer(const void* const* slots, const int32_t* ids, const float* w, int n_expert, int n_used,
+void bell_ring_defer(const void* const* slots, const int32_t* ids, float* w, int n_expert, int n_used,
                      int skip_from, int defer_from, int layer, const float* x, float* hx0, float* hx1, int n,
-                     ExpertBell* bell, uint32_t* seq, void* stream, int rows) {
+                     ExpertBell* bell, uint32_t* seq, void* stream, int rows, bool tail_renorm,
+                     const float* escale) {
     bell_ring_defer_kernel<<<1, 256, 0, cs(stream)>>>(slots, ids, w, n_expert, n_used, skip_from, defer_from, layer, x,
-                                                      hx0, hx1, n, rows, bell, seq);
+                                                      hx0, hx1, n, rows, bell, seq, tail_renorm, escale);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("bell_ring_defer: ") + cudaGetErrorString(e));
 }
@@ -4476,23 +4738,48 @@ void geglu_rows(const float* gate_up, float* out, int n, int rows, void* stream,
 
 void route_rows(const float* logits, int n_expert, int n_used, int rows, int gate, float in_scale, const float* bias,
                 const float* escale, bool norm, float w_scale, int32_t* ids, float* w, void* stream,
-                int gpu_route_top, float gpu_skip_weight, int gpu_skip_min, bool tail_renorm, uint32_t* skip_cnt) {
+                int gpu_route_top, float gpu_skip_weight, int gpu_skip_min, bool tail_renorm, uint32_t* skip_cnt,
+                int bias_from_rank) {
     (void) gpu_skip_min;
     (void) tail_renorm;
     (void) skip_cnt;
     if (gpu_route_top > 0 || gpu_skip_weight > 0.f)
         throw std::invalid_argument("route_rows: GPU-native pruning is currently supported on Metal only");
     if (rows <= 0) return;
-    if (n_expert > ROUTE_PER * WARP || n_used > WARP)
-        throw std::invalid_argument("route_rows: more than 512 experts, or more than 32 a token");
+    if (n_expert > ROUTE_PER * WARP || n_used > WARP || bias_from_rank < 0 || bias_from_rank > n_used)
+        throw std::invalid_argument("route_rows: more than 512 experts, more than 32 a token, or bad bias_from_rank");
     const auto launch = [&](auto kernel) {
         kernel<<<grid(rows * WARP, 256), 256, 0, cs(stream)>>>(logits, n_expert, n_used, rows, gate, in_scale, bias,
-                                                               escale, norm, w_scale, ids, w);
+                                                               escale, norm, w_scale, ids, w, bias_from_rank);
     };
     if (n_expert <= 2 * WARP) launch(route_kernel<2>);
     else if (n_expert <= 4 * WARP) launch(route_kernel<4>);
     else if (n_expert <= 8 * WARP) launch(route_kernel<8>);
     else launch(route_kernel<ROUTE_PER>);
+}
+
+void route_rows_consensus(const float* logits, const void* const* slots, int n_expert, int n_used, int rows,
+                          float in_scale, float vram_bias, float consensus_bias, int bias_from_rank, bool norm,
+                          float w_scale, int32_t* ids, float* w, void* stream) {
+    if (rows <= 0) return;
+    if (n_expert < 1 || n_expert > ROUTE_PER * WARP || n_used < 1 || n_used > WARP || n_used > n_expert ||
+        bias_from_rank < 0 || bias_from_rank > n_used)
+        throw std::invalid_argument("route_rows_consensus: invalid expert routing shape");
+    const int chunk = std::min(16, 1024 / WARP);
+    for (int r0 = 0; r0 < rows; r0 += chunk) {
+        const int m = std::min(chunk, rows - r0);
+        const float* lg = logits + size_t(r0) * size_t(n_expert);
+        int32_t* out_ids = ids + size_t(r0) * size_t(n_used);
+        float* out_w = w + size_t(r0) * size_t(n_used);
+        const auto launch = [&](auto kernel) {
+            kernel<<<1, m * WARP, 0, cs(stream)>>>(lg, slots, n_expert, n_used, m, in_scale, vram_bias, consensus_bias,
+                                                   bias_from_rank, norm, w_scale, out_ids, out_w);
+        };
+        if (n_expert <= 2 * WARP) launch(route_consensus_kernel<2>);
+        else if (n_expert <= 4 * WARP) launch(route_consensus_kernel<4>);
+        else if (n_expert <= 8 * WARP) launch(route_consensus_kernel<8>);
+        else launch(route_consensus_kernel<ROUTE_PER>);
+    }
 }
 
 void moe_sum(const float* x, const float* w, float* acc, int n, int n_used, int rows, void* stream) {

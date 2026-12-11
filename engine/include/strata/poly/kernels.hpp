@@ -292,6 +292,9 @@ void expert_weights(float* w, const float* scale, const int32_t* ids, int rows, 
 /// the weights are sigmoid(scores) and the pick is scores + bias.  Gate 4 (kGateSoftmaxLogitAdd) is --cache-bias for
 /// softmax routers: pick Top-K on `logits * in_scale + bias`, then compute final weights via softmax over ONLY the
 /// chosen `n_used` unbiased scaled logits `exp(raw[id_k] - mx_chosen) / sum`, matching CPU Engine::route_cached().
+/// When `bias_from_rank > 0` (opt-in --cache-bias-from-rank), slots `[0, bias_from_rank)` pick strictly on unbiased
+/// scaled logits, slots `[bias_from_rank, n_used)` pick on biased scores among remaining experts and are re-sorted
+/// descending by unbiased scaled logit (ties: lower index).
 /// Throws std::invalid_argument past 512 experts.
 inline constexpr int kGateSoftmaxLogitAdd = 4;
 /// Opt-in GPU-native pruning (Metal): when gpu_route_top > 0 or gpu_skip_weight > 0, pruned slots receive
@@ -301,7 +304,16 @@ inline constexpr int kGateSoftmaxLogitAdd = 4;
 void route_rows(const float* logits, int n_expert, int n_used, int rows, int gate, float in_scale, const float* bias,
                 const float* escale, bool norm, float w_scale, int32_t* ids, float* w, void* stream,
                 int gpu_route_top = 0, float gpu_skip_weight = 0.0f, int gpu_skip_min = 2,
-                bool tail_renorm = false, uint32_t* skip_cnt = nullptr);
+                bool tail_renorm = false, uint32_t* skip_cnt = nullptr, int bias_from_rank = 0);
+/// Two-pass batch-consensus softmax routing for decode rows (chunked in blocks of up to 16 rows):
+/// Pass 1 picks each row's unbiased Top-`bias_from_rank` experts and unions all cold misses (`slots[e] == nullptr`)
+/// into `C_forced`. Pass 2 picks each row's remaining tail slots `[bias_from_rank, n_used)` using
+/// `logits * in_scale + (slots[e] != nullptr ? vram_bias : (e in C_forced ? consensus_bias : 0))`, re-sorts the tail
+/// descending by unbiased scaled logit (ties: lower index), and computes softmax weights over ONLY the chosen `n_used`
+/// unbiased scaled logits. Matches CPU Engine::route_consensus().
+void route_rows_consensus(const float* logits, const void* const* slots, int n_expert, int n_used, int rows,
+                          float in_scale, float vram_bias, float consensus_bias, int bias_from_rank, bool norm,
+                          float w_scale, int32_t* ids, float* w, void* stream);
 /// acc[t] += sum over k < n_used of w[t * n_used + k] * x[t * n_used + k], for rows of n values: a token's
 /// weighted experts added to its row.
 void moe_sum(const float* x, const float* w, float* acc, int n, int n_used, int rows, void* stream);
@@ -355,19 +367,24 @@ struct ExpertBell {
 };
 /// Picks ids[0..rows*n_used) with weights w at layer `layer`: the ones in [0, n_expert) whose slots[] entry is null,
 /// at a place under skip_from, go into the bell, x (rows*n floats) into hx, and the bell rings (seq[0] counts the
-/// rings; seq[1] is this one, or 0 when there is none).  One block.  CUDA and HIP.
-void bell_ring(const void* const* slots, const int32_t* ids, const float* w, int n_expert, int n_used, int skip_from,
+/// rings; seq[1] is this one, or 0 when there is none).  When tail_renorm is true and any cold miss is skipped by
+/// skip_from, surviving GPU hits in w[] and surviving CPU jobs in bell->w[] are renormalized per row to preserve the
+/// original pre-scale routing weight sum (escale: optional per-expert post-routing scale such as Gemma 4; the scale
+/// is divided out to get the pre-scale weight).  One block.  CUDA and HIP.
+void bell_ring(const void* const* slots, const int32_t* ids, float* w, int n_expert, int n_used, int skip_from,
                int layer, const float* x, float* hx, int n, ExpertBell* bell, uint32_t* seq, void* stream,
-               int rows = 1);
+               int rows = 1, bool tail_renorm = false, const float* escale = nullptr);
 /// Where seq[1] is a ring: wait until the bell's ack is that ring (or abort is set), then acc += hy (n floats).
 void bell_add(const ExpertBell* bell, const uint32_t* seq, const float* hy, float* acc, int n, void* stream);
 /// Doorbell ring with Expert Deferral: misses in [0, n_expert) whose min rank across the call's rows is >= defer_from
 /// go into the deferred share (seq[3]), the rest into the immediate share (seq[1]); seq[2] (previous layer's pending
 /// deferred ring) is preserved for bell_add_defer().  Pass defer_from >= n_used on layers that must not defer (e.g.
-/// the last MoE layer).
-void bell_ring_defer(const void* const* slots, const int32_t* ids, const float* w, int n_expert, int n_used,
+/// the last MoE layer).  When tail_renorm is true, surviving GPU hits in w[] and both immediate and deferred CPU jobs
+/// are renormalized per row.
+void bell_ring_defer(const void* const* slots, const int32_t* ids, float* w, int n_expert, int n_used,
                      int skip_from, int defer_from, int layer, const float* x, float* hx0, float* hx1, int n,
-                     ExpertBell* bell, uint32_t* seq, void* stream, int rows = 1);
+                     ExpertBell* bell, uint32_t* seq, void* stream, int rows = 1, bool tail_renorm = false,
+                     const float* escale = nullptr);
 /// Doorbell merge with Expert Deferral: waits for seq[2] (previous layer's deferred share in hy_def0/1, added onto
 /// def_acc) and seq[1] (current layer's immediate share in hy_imm, added onto imm_acc), then advances seq[2] = seq[3],
 /// seq[3] = 0, seq[1] = 0.
@@ -399,9 +416,14 @@ struct MetalBellSlot {
 /// Scans n * n_used picks against `table` (device pointers, null = miss), writes `bell_ids` (-1 for misses/skips),
 /// populates `slot` (partitioning surviving misses into immediate [0..n_jobs) and deferred [n_jobs..n_jobs+defer_n_jobs)
 /// when 0 <= defer_from < n_used), and copies `xn` into `bell_x` when n_jobs + defer_n_jobs > 0.
-void metal_bell_ring(const void* const* table, const int32_t* ids, const float* wts, const float* xn,
+/// When tail_renorm is true and any expert in a row is pruned (route_top / skip_weight / tail_skip), surviving GPU hit
+/// weights in `wts` and surviving CPU miss weights in `slot->job_w` are scaled in-place to preserve pre-scale weight
+/// sum (optional `escale` recovers pre-scale weights for architectures like Gemma 4).  Default tail_renorm=false leaves
+/// `wts` read-only and bit-identical.
+void metal_bell_ring(const void* const* table, const int32_t* ids, float* wts, const float* xn,
                      int32_t* bell_ids, MetalBellSlot* slot, float* bell_x, int il, int n, int n_used, int n_embd,
-                     int tail_skip, float skip_weight, int route_top, void* stream, int defer_from = -1);
+                     int tail_skip, float skip_weight, int route_top, void* stream, int defer_from = -1,
+                     bool tail_renorm = false, const float* escale = nullptr);
 /// Adds `bell_cpu` into `fo` (total_floats floats) when slot->has_cpu != 0, and optionally adds
 /// `prev_bell_cpu_def` into `fo` when prev_slot != nullptr && prev_slot->has_def_cpu != 0.
 void metal_bell_add(const MetalBellSlot* slot, const float* bell_cpu, float* fo, int total_floats, void* stream,

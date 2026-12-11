@@ -669,4 +669,248 @@ int metal_doorbell_defer() {
     std::printf("Metal doorbell defer: %d errors\n", bad);
     return bad;
 }
-int main(){try{return hyper()+recurrence(32,3)+recurrence(128,33)+recurrence(256,2)+indexer(128,3)+indexer(256,64)+latent_attention()+metal_doorbell()+metal_doorbell_defer()?1:0;}catch(const std::exception& e){std::fprintf(stderr,"%s\n",e.what());return 2;}}
+
+int metal_doorbell_tail_renorm() {
+    int bad = 0;
+    g::Stream stream = nullptr;
+    ck(g::stream_create(&stream));
+
+    auto run_renorm_case = [&](const char* label, int n, int n_used,
+                               const std::vector<const void*>& tab,
+                               const std::vector<int32_t>& ids,
+                               const std::vector<float>& wts,
+                               int tail_skip, float skip_weight, int route_top, int defer_from,
+                               bool tail_renorm, const std::vector<float>* escale = nullptr) {
+        const int rr = n * n_used;
+        const int n_embd = 64;
+        auto xn = values(n * n_embd, 0.23f);
+        std::vector<float> sentinel_x(n * n_embd, -555.0f);
+        Buffer d_tab(tab.size() * sizeof(void*));
+        d_tab.put(tab.data(), tab.size() * sizeof(void*));
+        Buffer d_ids(ids.size() * 4), d_wts(wts), d_xn(xn);
+        d_ids.put(ids.data(), ids.size() * 4);
+        Buffer d_bell_ids(kMetalBellMaxJobs * 4), d_slot(sizeof(MetalBellSlot)), d_bell_x(sentinel_x);
+        Buffer d_esc(escale ? escale->size() * 4 : 4);
+        if (escale) d_esc.put(escale->data(), escale->size() * 4);
+        auto* h_slot = static_cast<MetalBellSlot*>(g::host_view(d_slot.ptr));
+        std::memset(h_slot, 0x5A, sizeof(MetalBellSlot));
+
+        metal_bell_ring(d_tab.as<const void*>(), d_ids.as<int32_t>(), d_wts.as(), d_xn.as(),
+                        d_bell_ids.as<int32_t>(), static_cast<MetalBellSlot*>(d_slot.ptr), d_bell_x.as(),
+                        /*il=*/9, n, n_used, n_embd, tail_skip, skip_weight, route_top, stream, defer_from,
+                        tail_renorm, escale ? d_esc.as() : nullptr);
+        ck(g::stream_synchronize(stream));
+
+        // Build exact host reference matching Engine::moe()/moe_defer() + poly_metal_bell_ring.
+        auto raw_prob = [&](int e, float wk) -> float {
+            if (escale && e >= 0 && e < (int) escale->size()) {
+                const float s = (*escale)[(size_t) e];
+                return (s != 0.0f && std::isfinite(s)) ? (wk / s) : 0.0f;
+            }
+            return wk;
+        };
+        struct Job { int row, e, k; float w, raw, rel; };
+        std::vector<int32_t> ref_bell(rr, -1);
+        std::vector<float> ref_wts = wts;
+        std::vector<float> w_orig(n, 0.0f), w_kept(n, 0.0f);
+        std::vector<bool> pruned(n, false);
+        std::vector<Job> misses;
+        int ref_tail = 0;
+        for (int row = 0; row < n; ++row) {
+            float w_all = 0.0f;
+            for (int k = 0; k < n_used; ++k) w_all += raw_prob(ids[row * n_used + k], wts[row * n_used + k]);
+            w_orig[row] = w_all;
+            for (int k = 0; k < n_used; ++k) {
+                const int r = row * n_used + k;
+                if (route_top > 0 && k >= route_top) {
+                    ref_bell[r] = -1;
+                    ++ref_tail;
+                    pruned[row] = true;
+                    continue;
+                }
+                const int e = ids[r];
+                const float rk = raw_prob(e, wts[r]);
+                if (e >= 0 && tab[e] != nullptr) {
+                    ref_bell[r] = e;
+                    w_kept[row] += rk;
+                } else {
+                    ref_bell[r] = -1;
+                    if (e >= 0) misses.push_back({row, e, k, wts[r], rk, w_all > 0.0f ? rk / w_all : 1.0f});
+                }
+            }
+        }
+        std::vector<Job> kept;
+        if (skip_weight > 0.0f) {
+            for (size_t i = 0; i < misses.size(); ++i) {
+                bool low = true;
+                for (size_t j = 0; j < misses.size() && low; ++j)
+                    low = (misses[j].e != misses[i].e) || (misses[j].rel < skip_weight);
+                if (low) { ++ref_tail; pruned[misses[i].row] = true; }
+                else kept.push_back(misses[i]);
+            }
+        } else if (tail_skip > 0) {
+            for (size_t i = 0; i < misses.size(); ++i) {
+                bool low = true;
+                for (size_t j = 0; j < misses.size() && low; ++j)
+                    low = (misses[j].e != misses[i].e) || (misses[j].k >= tail_skip);
+                if (low) { ++ref_tail; pruned[misses[i].row] = true; }
+                else kept.push_back(misses[i]);
+            }
+        } else {
+            kept = misses;
+        }
+        if (tail_renorm) {
+            for (const auto& jb : kept) w_kept[jb.row] += jb.raw;
+            std::vector<float> scale(n, 1.0f);
+            bool any_scale = false;
+            for (int row = 0; row < n; ++row) {
+                if (pruned[row] && std::isfinite(w_orig[row]) && std::isfinite(w_kept[row]) &&
+                    w_orig[row] > 0.0f && w_kept[row] > 0.0f) {
+                    const float denom = std::max(w_kept[row], 6.103515625e-5f * w_orig[row]);
+                    const float ratio = w_orig[row] / denom;
+                    if (std::isfinite(ratio) && ratio > 0.0f) {
+                        scale[row] = ratio;
+                        any_scale = true;
+                    }
+                }
+            }
+            if (any_scale) {
+                for (int row = 0; row < n; ++row) {
+                    if (scale[row] == 1.0f) continue;
+                    for (int k = 0; k < n_used; ++k) {
+                        const int r = row * n_used + k;
+                        if (ref_bell[r] >= 0) ref_wts[r] *= scale[row];
+                    }
+                }
+                for (auto& jb : kept) {
+                    if (scale[jb.row] != 1.0f) jb.w *= scale[jb.row];
+                }
+            }
+        }
+        std::vector<Job> ref_imm, ref_def;
+        if (defer_from >= 0 && defer_from < n_used) {
+            for (size_t i = 0; i < kept.size(); ++i) {
+                bool d = true;
+                for (size_t j = 0; j < kept.size() && d; ++j)
+                    if (kept[j].e == kept[i].e && kept[j].k < defer_from) d = false;
+                if (d) ref_def.push_back(kept[i]);
+                else ref_imm.push_back(kept[i]);
+            }
+        } else {
+            ref_imm = kept;
+        }
+
+        int err = 0;
+        if (h_slot->n_jobs != int(ref_imm.size()) || h_slot->defer_n_jobs != int(ref_def.size()) ||
+            h_slot->tail_skipped != ref_tail) ++err;
+        auto got_wts = d_wts.read(rr);
+        if (!tail_renorm) {
+            // Default off MUST leave d_wts bit-for-bit identical.
+            if (std::memcmp(got_wts.data(), wts.data(), (size_t) rr * sizeof(float)) != 0) ++err;
+        } else {
+            for (int r = 0; r < rr; ++r) {
+                if (std::isnan(ref_wts[r])) {
+                    if (!std::isnan(got_wts[r])) ++err;
+                } else if (std::fabs(got_wts[r] - ref_wts[r]) > 1e-5f * std::max(1.0f, std::fabs(ref_wts[r]))) {
+                    ++err;
+                }
+            }
+        }
+        for (size_t i = 0; i < ref_imm.size(); ++i) {
+            const float got = h_slot->job_w[i], want = ref_imm[i].w;
+            if (std::isnan(want)) {
+                if (!std::isnan(got)) ++err;
+            } else if (std::fabs(got - want) > 1e-5f * std::max(1.0f, std::fabs(want))) {
+                ++err;
+            }
+        }
+        for (size_t i = 0; i < ref_def.size(); ++i) {
+            const float got = h_slot->job_w[ref_imm.size() + i], want = ref_def[i].w;
+            if (std::isnan(want)) {
+                if (!std::isnan(got)) ++err;
+            } else if (std::fabs(got - want) > 1e-5f * std::max(1.0f, std::fabs(want))) {
+                ++err;
+            }
+        }
+        auto got_x = d_bell_x.read(n * n_embd);
+        const auto& exp_x = (ref_imm.empty() && ref_def.empty()) ? sentinel_x : xn;
+        for (int i = 0; i < n * n_embd; ++i) {
+            if (got_x[i] != exp_x[i]) { ++err; break; }
+        }
+        if (err) std::printf("FAIL renorm %s: %d mismatches\n", label, err);
+        bad += err;
+    };
+
+    Buffer dummy_w(64);
+    constexpr int n_exp = 32;
+    std::vector<const void*> tab(n_exp, nullptr);
+    for (int e = 0; e < n_exp; e += 2) tab[e] = dummy_w.ptr;
+
+    // 1. skip_weight + defer_from with tail_renorm off (bit-identical) vs on (scales GPU hits + imm + def CPU jobs)
+    {
+        std::vector<int32_t> ids = {
+            0, 2, 1, 3, 5, 4, 7, 6,
+            0, 2, 4, 6, 1, 3, 5, 7,
+        };
+        std::vector<float> wts = {
+            0.30f, 0.25f, 0.04f, 0.04f, 0.20f, 0.10f, 0.02f, 0.05f,
+            0.29f, 0.20f, 0.10f, 0.08f, 0.03f, 0.25f, 0.02f, 0.03f,
+        };
+        run_renorm_case("skip_weight+defer off", 2, 8, tab, ids, wts, 0, 0.10f, 0, 4, false);
+        run_renorm_case("skip_weight+defer on", 2, 8, tab, ids, wts, 0, 0.10f, 0, 4, true);
+        run_renorm_case("tail_skip+defer on", 2, 8, tab, ids, wts, 6, 0.0f, 0, 4, true);
+        run_renorm_case("route_top+defer on", 2, 8, tab, ids, wts, 0, 0.0f, 6, 4, true);
+    }
+
+    // 2. All misses skipped (n_jobs=0, defer_n_jobs=0): GPU hit weights MUST still be renormalized & bell_x untouched!
+    {
+        std::vector<int32_t> ids = {0, 2, 4, 6, 1, 3, 5, 7};
+        std::vector<float> wts = {0.35f, 0.25f, 0.15f, 0.15f, 0.03f, 0.03f, 0.02f, 0.02f};
+        run_renorm_case("all misses skipped, hits renormed", 1, 8, tab, ids, wts, 0, 0.05f, 0, 0, true);
+    }
+
+    // 3. Adversarial safety: all-experts-skipped (w_kept=0), zero weight sum, NaN, and subnormal w_kept
+    {
+        std::vector<const void*> all_miss(n_exp, nullptr);
+        std::vector<int32_t> ids = {
+            1, 3, 5, 7,   // row 0: all cold & rel=0.25 < 0.50 -> all skipped (w_kept == 0)
+            1, 3, 5, 7,   // row 1: all zero weights (w_orig == 0)
+            0, 1, 3, 5,   // row 2: NaN weight
+            0, 1, 3, 5,   // row 3: tiny surviving weight (1e-38) vs 1.0 skipped -> bounded finite renorm
+        };
+        std::vector<const void*> tab_mix(n_exp, nullptr);
+        tab_mix[0] = dummy_w.ptr;
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        std::vector<float> wts = {
+            0.25f, 0.25f, 0.25f, 0.25f,
+            0.0f,  0.0f,  0.0f,  0.0f,
+            0.5f,  qnan,  0.2f,  0.3f,
+            1e-38f, 0.4f, 0.3f,  0.3f,
+        };
+        run_renorm_case("adversarial all-skip/zero/NaN/subnormal", 4, 4, tab_mix, ids, wts, 1, 0.0f, 0, 4, true);
+        // Also all-miss with skip_weight > 0.25 -> every expert skipped -> w_kept == 0, zero NaNs.
+        std::vector<int32_t> ids_allskip = {1, 3, 5, 7};
+        std::vector<float> wts_allskip = {0.25f, 0.25f, 0.25f, 0.25f};
+        run_renorm_case("all-skipped skip_weight", 1, 4, all_miss, ids_allskip, wts_allskip, 0, 0.50f, 0, 4, true);
+    }
+
+    // 4. Gemma 4 non-uniform + negative escale parity: weak cold expert with huge escale=100 is still pruned,
+    //    and surviving negative/tiny escale experts preserve sign & exact pre-scale renorm factor.
+    {
+        std::vector<float> escale(n_exp, 1.0f);
+        escale[0] = 3.7f;    // hit, positive
+        escale[2] = -2.5f;   // hit, negative
+        escale[1] = 100.0f;  // weak cold miss with huge scale -> MUST be pruned!
+        escale[3] = -0.05f;  // strong cold miss with tiny negative scale -> MUST be kept!
+        std::vector<int32_t> ids = {0, 2, 3, 1};
+        // Pre-scale probs: [0.45, 0.30, 0.20, 0.05] -> post-scale wts = prob * escale
+        std::vector<float> wts = {0.45f * escale[0], 0.30f * escale[2], 0.20f * escale[3], 0.05f * escale[1]};
+        run_renorm_case("gemma4 escale skip_weight+renorm", 1, 4, tab, ids, wts, 0, 0.10f, 0, 2, true, &escale);
+    }
+
+    ck(g::stream_destroy(stream));
+    std::printf("Metal doorbell tail_renorm: %d errors\n", bad);
+    return bad;
+}
+
+int main(){try{return hyper()+recurrence(32,3)+recurrence(128,33)+recurrence(256,2)+indexer(128,3)+indexer(256,64)+latent_attention()+metal_doorbell()+metal_doorbell_defer()+metal_doorbell_tail_renorm()?1:0;}catch(const std::exception& e){std::fprintf(stderr,"%s\n",e.what());return 2;}}

@@ -239,6 +239,12 @@ struct Options {
     int prefill_cache_bias_max = 256;    ///< max unread prompt tokens for prefill_cache_bias (0 = unlimited, or
                                          ///< kPrefillBiasMinTokens..kPrefillBiasMaxTokens; --prefill-cache-bias-max)
     bool prefill_prefetch = false;       ///< opt-in async page prefetch advisory for cold prefill experts (--prefill-prefetch)
+    int cache_bias_from_rank = 0; ///< opt-in rank-gated --cache-bias (--cache-bias-from-rank K): keep Top-K [0..K-1]
+                                  ///< completely unbiased and apply cache/consensus bias only to tail slots k >= K;
+                                  ///< 0: legacy flat --cache-bias on all slots (default, byte-identical)
+    float consensus_bias = 0;     ///< opt-in two-pass batch-consensus routing (--consensus-bias F): in multi-row
+                                  ///< step() (R >= 2, !in_step_guesses_), bias tail slots k >= cache_bias_from_rank
+                                  ///< toward VRAM U C_forced (cold experts forced by any row's unbiased Top-K); 0: off
     int expert_gpu = -1;          ///< Inkling 2: a second CUDA device (this process's number) for the routed experts
                                   ///< the first card has no room for (--expert-gpu, expert_card.hpp); -1: none
     int expert_gpu_reserve_mib = -1;   ///< VRAM that card keeps free beside them (--expert-gpu-reserve-mib); -1: 512
@@ -638,6 +644,7 @@ public:
     double cold_lut_orig_gib() const { return double(cold_lut_orig_bytes_) / double(1ull << 30); }
     double cold_lut_repack_s() const { return cold_lut_repack_s_; }
     bool cold_lut_q2() const { return opt_.cold_q2_lut; }
+    bool tail_renorm() const { return opt_.tail_renorm; }
     int total_experts() const { return n_moe_ * n_expert_ + (next_ ? next_->total_experts() : 0); }
     double cached_gib() const { return double(exp_at_) / double(1ull << 30) + (next_ ? next_->cached_gib() : 0); }
     /// The cache as load() filled it, which is as large as resize_cache() makes it again.
@@ -894,6 +901,15 @@ protected:
     int64_t prune_prefill_tail_cold(const Layer& L, int il, int n, int32_t* ids, float* w,
                                     float threshold = -1.f) const;
     void prefetch_expert_pages(const Layer& L, const int32_t* experts, int m) const;
+    /// Whether two-pass batch-consensus routing is active for layer `il` and `n` decode rows (Contract S1: never in
+    /// speculative guess steps `in_step_guesses_`, block passes, draft layer `il >= n_layer_`, prefill, or `all_cached()`).
+    bool consensus_routing_active(int il, int n) const noexcept;
+    /// Two-pass host batch-consensus routing matching GPU route_rows_consensus().
+    void route_consensus(const Layer& L, const float* scores_base, int m, int* ids_of, float* w_of, int stride);
+    /// Unified host routing helper for moe() and moe_defer(): reuses GPU step_ids_ when present, else runs two-pass
+    /// consensus routing when active, else rank-gated/flat route_cached() or unbiased route().
+    void route_host_batch(const Layer& L, int il, int at, int m, bool allow_spread, int* ids_of, float* w_of,
+                          int stride);
     /// card_moe() has put a new set of experts in VRAM on the card (d_slots_), before the call's launches.
     virtual void slots_moved() {}
     /// A prompt batch's routing on the card: n tokens' experts and weights from their scores in rl_, n_used_ a token
@@ -907,10 +923,12 @@ protected:
     /// Used by host pruning/renormalization in moe()/moe_defer() to evaluate relative weights and
     /// tail renormalization on pre-scale probabilities, matching GPU poly_route().
     virtual const float* expert_route_scale(int il) const { (void) il; return nullptr; }
+    /// Device copy of expert_route_scale() for the doorbell kernels (bell_ring/bell_ring_defer --tail-renorm).
+    virtual const float* expert_route_scale_dev(int il) const { (void) il; return nullptr; }
     /// Helper for route_card() overrides: forwards to route_rows(), passing GPU pruning options and telemetry only
     /// during moe_card() decode/verify when opt-in pruning is enabled.
     void route_rows_card(int n, int gate, float in_scale, const float* bias, const float* escale,
-                         bool norm, float w_scale, int32_t* ids, float* w);
+                         bool norm, float w_scale, int32_t* ids, float* w, int bias_from_rank = 0);
     /// The shared expert, into fo_.  It runs on the GPU while the host routes.
     virtual void moe_shared(const Layer& L, int il, int n) = 0;
     /// False: run() launches moe_shared() as it is where it replays a layer's other launches (Layer::shared stays
@@ -1545,6 +1563,7 @@ protected:
     size_t step_bytes_ = 0;         ///< what cudaMemGetInfo() lost to them before the first drop (for the log)
     size_t step_made_ = 0, step_dropped_ = 0, step_unrecorded_ = 0, step_logged_ = 0;
     bool in_step_ = false;          ///< inside step(): record() keeps this step's step recordings
+    bool in_step_guesses_ = false;  ///< inside step() with guesses (batch_mtp): --consensus-bias routing is off
     /// record()'s recordings: the call (rec_call_) that made each one.  drop_recordings() keeps that call's.
     std::map<void*, uint64_t> rec_made_;
     uint64_t rec_call_ = 0;         ///< run()s and step()s so far

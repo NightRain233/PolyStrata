@@ -40,6 +40,8 @@ const char* const kUsage =
     "  --tail-skip N            skip cold experts ranked >= N (requires --chunk-size < 32)\n"
     "  --skip-weight F          skip cold experts below router weight share F (requires --chunk-size < 32)\n"
     "  --route-top N            drop routed experts from rank N onward (requires --chunk-size < 32)\n"
+    "  --tail-renorm            renormalize remaining experts' weights after pruning (STRATA_TAIL_RENORM=1)\n"
+    "  --no-tail-renorm         disable tail renormalization (default)\n"
     "  --cold-lut               repack RAM-resident cold experts to T-MAC LUT\n"
     "  --cold-q2-lut            quantize & repack RAM-resident cold experts to 2-bit T-MAC LUT\n"
     "  --defer-rank N|off       defer cold experts ranked >= N (requires --chunk-size 1)\n"
@@ -51,6 +53,8 @@ const char* const kUsage =
     "  --prompt-int8            enable Turing int8 prompt GEMM\n"
     "  --no-prompt-int8         disable int8 prompt GEMM\n"
     "  --cache-bias F           add F to VRAM-cached expert router scores\n"
+    "  --cache-bias-from-rank K keep Top-K slots unbiased; apply bias on tail slots k >= K\n"
+    "  --consensus-bias F       two-pass batch-consensus bias on C_forced cold experts (requires K >= 1)\n"
     "  --vram-reserve-mib N     VRAM reserve left free after expert cache fill\n"
     "  --gpu-experts N          cap resident GPU experts via STRATA_GPU_EXPERTS=N\n"
     "  --freeze-experts         freeze expert cache split for entire run\n"
@@ -270,6 +274,8 @@ int main(int argc, char** argv) {
             else if (a == "--tail-skip") o.tail_skip = number(a, val(), 0);
             else if (a == "--skip-weight") o.skip_weight = real_num(a, val(), 0.f, 1.f);
             else if (a == "--route-top") o.route_top = number(a, val(), 0);
+            else if (a == "--tail-renorm") o.tail_renorm = true;
+            else if (a == "--no-tail-renorm") o.tail_renorm = false;
             else if (a == "--cold-lut") o.cold_lut = true;
             else if (a == "--cold-q2-lut") o.cold_q2_lut = true;
             else if (a == "--defer-rank") {
@@ -292,6 +298,8 @@ int main(int argc, char** argv) {
             else if (a == "--prompt-int8") o.prompt_int8 = 1;
             else if (a == "--no-prompt-int8") o.prompt_int8 = 0;
             else if (a == "--cache-bias") o.cache_bias = real_num(a, val(), 0.f, 1e6f);
+            else if (a == "--cache-bias-from-rank") o.cache_bias_from_rank = number(a, val(), 0);
+            else if (a == "--consensus-bias") o.consensus_bias = real_num(a, val(), 0.f, 1e6f);
             else if (a == "--threads") o.threads = number(a, val(), 0);
             else if (a == "--no-graphs") o.graphs = false;
             else if (a == "--no-gpu-experts") o.gpu_experts = false;

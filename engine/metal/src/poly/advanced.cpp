@@ -150,23 +150,27 @@ void permute_groups(const float* x,float* y,int n,int groups,int rows,bool back,
 }
 static_assert(sizeof(MetalBellSlot) == (8 + 5 * kMetalBellMaxJobs) * 4);
 static_assert(offsetof(MetalBellSlot, all_ids) == 8 * 4);
-void metal_bell_ring(const void* const* table,const int32_t* ids,const float* wts,const float* xn,
+void metal_bell_ring(const void* const* table,const int32_t* ids,float* wts,const float* xn,
                      int32_t* bell_ids,MetalBellSlot* slot,float* bell_x,int il,int n,int n_used,int n_embd,
-                     int tail_skip,float skip_weight,int route_top,void* s,int defer_from){
+                     int tail_skip,float skip_weight,int route_top,void* s,int defer_from,
+                     bool tail_renorm,const float* escale){
     if(n<=0 || n_used<=0 || n_embd<=0) return;
     if(n*n_used>kMetalBellMaxJobs) throw std::invalid_argument("metal_bell_ring: n * n_used exceeds kMetalBellMaxJobs");
     Args a;
-    a.p[0]=table;a.p[1]=ids;a.p[2]=wts;a.p[3]=xn;a.p[4]=bell_ids;a.p[5]=slot;a.p[6]=bell_x;
+    a.p[0]=table;a.p[1]=ids;a.p[2]=wts;a.p[3]=xn;a.p[4]=bell_ids;a.p[5]=slot;a.p[6]=bell_x;a.p[7]=escale;
     a.n[0]=il;a.n[1]=n;a.n[2]=n_used;a.n[3]=n_embd;a.n[4]=tail_skip;a.n[5]=route_top;
     a.n[6]=(defer_from>=0 && defer_from<n_used)?defer_from:n_used;
+    a.n[7]=tail_renorm?1:0;
     a.f[0]=skip_weight;
-    const gpu::metal::Access m[7]={gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R,
+    const gpu::metal::Access w_acc=tail_renorm?gpu::metal::Access::RW:gpu::metal::Access::R;
+    const gpu::metal::Access m[8]={gpu::metal::Access::R,gpu::metal::Access::R,w_acc,
                                    gpu::metal::Access::R,gpu::metal::Access::W,gpu::metal::Access::W,
-                                   gpu::metal::Access::W};
+                                   gpu::metal::Access::W,gpu::metal::Access::R};
     const size_t rr=size_t(n)*size_t(n_used);
     const size_t x_b=4ULL*size_t(n)*size_t(n_embd);
-    const size_t sz[7]={0ULL,4ULL*rr,4ULL*rr,x_b,4ULL*rr,sizeof(MetalBellSlot),x_b};
-    run("poly_metal_bell_ring",a,s,1,1,256,{a.p,7,true,nullptr,m,sz});
+    const size_t sz[8]={0ULL,4ULL*rr,4ULL*rr,x_b,4ULL*rr,sizeof(MetalBellSlot),x_b,0ULL};
+    const size_t n_res=escale?8u:7u;
+    run("poly_metal_bell_ring",a,s,1,1,256,{a.p,n_res,true,nullptr,m,sz});
 }
 void metal_bell_add(const MetalBellSlot* slot,const float* bell_cpu,float* fo,int total_floats,void* s,
                     const MetalBellSlot* prev_slot,const float* prev_bell_cpu_def){

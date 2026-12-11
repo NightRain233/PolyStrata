@@ -3431,6 +3431,9 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
     if (o.cache_bias > 0.f && !qwen35 && !qwen4 && !inkling)
         throw std::runtime_error("--cache-bias is supported for qwen35moe, qwen4exp and Inkling 2 models; this is a '" +
                                  name + "' model");
+    if ((o.cache_bias_from_rank > 0 || o.consensus_bias > 0.f) && !qwen35 && !qwen4)
+        throw std::runtime_error("--cache-bias-from-rank and --consensus-bias are supported for qwen35moe and qwen4exp "
+                                 "models; this is a '" + name + "' model");
     const bool gemma4 = name == "gemma4";
     if ((!o.attn_requant.empty() || o.loop_bf16) && !inkling)
         throw std::runtime_error("--attn-requant and --loop-bf16 are Inkling 2's; this is a '" + name + "' model");
@@ -5736,10 +5739,11 @@ void Engine::load(const Options& o) {
         else throw std::runtime_error(std::string("invalid STRATA_POOL_UNCACHED (expected 0/1/on/off): ") + v);
     }
     if (const char* v = std::getenv("STRATA_TAIL_RENORM"); v && *v) {
-        const std::string s(v);
+        std::string s(v);
+        for (char& c : s) c = (char) std::tolower((unsigned char) c);
         if (s == "1" || s == "true" || s == "on") opt_.tail_renorm = true;
         else if (s == "0" || s == "false" || s == "off") opt_.tail_renorm = false;
-        else throw std::runtime_error(std::string("invalid STRATA_TAIL_RENORM (expected 0 or 1): ") + v);
+        else throw std::runtime_error(std::string("invalid STRATA_TAIL_RENORM (expected 0/1/on/off): ") + v);
     }
     if (!(std::isfinite(opt_.gpu_skip_weight) && opt_.gpu_skip_weight >= 0.f && opt_.gpu_skip_weight < 1.f))
         throw std::runtime_error("--gpu-skip-weight (STRATA_GPU_SKIP_WEIGHT) must be in [0, 1)");
@@ -5757,8 +5761,19 @@ void Engine::load(const Options& o) {
                      "gpu_skip_min=%d tail_renorm=%s\n",
                      opt_.gpu_skip_weight, opt_.gpu_route_top, opt_.gpu_skip_min, opt_.tail_renorm ? "on" : "off");
     }
+    if (opt_.tail_renorm && opt_.skip_weight <= 0.f && opt_.tail_skip == 0 && opt_.route_top == 0 &&
+        opt_.gpu_skip_weight <= 0.f && opt_.gpu_route_top == 0) {
+        std::fprintf(stderr,
+                     "strata-poly: --tail-renorm enabled without --skip-weight, --tail-skip, or --route-top (no-op)\n");
+    }
     if (!(opt_.cache_bias >= 0.f && opt_.cache_bias <= 16.f))
         throw std::runtime_error("--cache-bias is added to a router score: 0 (off) up to 16");
+    if (opt_.cache_bias_from_rank < 0)
+        throw std::runtime_error("--cache-bias-from-rank cannot be negative");
+    if (!(opt_.consensus_bias >= 0.f && opt_.consensus_bias <= 16.f))
+        throw std::runtime_error("--consensus-bias is added to a router score: 0 (off) up to 16");
+    if (opt_.consensus_bias > 0.f && opt_.cache_bias_from_rank <= 0)
+        throw std::runtime_error("--consensus-bias requires --cache-bias-from-rank K >= 1 (recommended: 2)");
     if (opt_.dump || std::min(opt_.prompt_batch, opt_.max_context) == 1) opt_.window = 1;
     const char* stream_stage = std::getenv("STRATA_POLY_STREAM_STAGE");
     const bool requested_stream_stage = stream_stage && std::atoi(stream_stage) == 1;
@@ -6568,8 +6583,11 @@ void Engine::load(const Options& o) {
         ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
         ev_saved_ = ev;
     }
+    if (opt_.cache_bias_from_rank > 0 && opt_.cache_bias_from_rank >= n_used_)
+        throw std::runtime_error("--cache-bias-from-rank (" + std::to_string(opt_.cache_bias_from_rank) +
+                                 ") must be < expert_used_count (" + std::to_string(n_used_) + ")");
     route_tmp_.assign((size_t) workers_->threads() * 2 * n_expert_, 0.f);
-    if (opt_.cache_bias > 0.f) bias_rl_.assign((size_t) n_expert_, 0.f);
+    if (opt_.cache_bias > 0.f || opt_.consensus_bias > 0.f) bias_rl_.assign((size_t) n_expert_, 0.f);
     start_swaps();
     reset();
     build_cold_lut(lut_budget_bytes, have_selected_lut ? &selected_lut_experts : nullptr);
@@ -8885,15 +8903,145 @@ void Engine::pool_queue(const Layer& L, size_t e, int32_t s, bool first) {
     pool_cv_.notify_all();
 }
 
-// qwen35moe's: the router's scores with Options::cache_bias added to the ones of the experts in VRAM choose the
-// experts; the weights are the router's own, a softmax of the scores it gave the chosen ones.
+// qwen35moe/qwen4exp: the router's scores with Options::cache_bias added to the ones of the experts in VRAM choose the
+// experts; the weights are the router's own, a softmax of the scores it gave the chosen ones.  When
+// Options::cache_bias_from_rank > 0 (opt-in), Top-K [0..K-1] are picked strictly unbiased, tail slots [K..n_used-1]
+// are picked with VRAM bias and re-sorted descending by unbiased score (ties: lower expert index).
 void Engine::route_cached(const Layer& L, int il, const float* scores, int32_t token, int* ids, float* w, float* tmp) {
-    for (int e = 0; e < n_expert_; ++e) bias_rl_[(size_t) e] = scores[e] + (L.slot[(size_t) e] ? opt_.cache_bias : 0.f);
-    route(il, bias_rl_.data(), token, ids, w, tmp);
+    if (opt_.cache_bias_from_rank <= 0) {
+        for (int e = 0; e < n_expert_; ++e) bias_rl_[(size_t) e] = scores[e] + (L.slot[(size_t) e] ? opt_.cache_bias : 0.f);
+        route(il, bias_rl_.data(), token, ids, w, tmp);
+        float mx = scores[ids[0]], sum = 0.f;
+        for (int k = 1; k < n_used_; ++k) mx = std::max(mx, scores[ids[k]]);
+        for (int k = 0; k < n_used_; ++k) sum += w[k] = std::exp(scores[ids[k]] - mx);
+        for (int k = 0; k < n_used_; ++k) w[k] /= sum;
+        return;
+    }
+    const int k0 = std::min(opt_.cache_bias_from_rank, n_used_);
+    float* pick = bias_rl_.data();
+    for (int e = 0; e < n_expert_; ++e) pick[e] = scores[e];
+    for (int k = 0; k < k0; ++k) {
+        int best = 0;
+        for (int e = 1; e < n_expert_; ++e)
+            if (pick[e] > pick[best]) best = e;
+        ids[k] = best;
+        pick[best] = -INFINITY;
+    }
+    for (int e = 0; e < n_expert_; ++e) pick[e] = scores[e] + (L.slot[(size_t) e] ? opt_.cache_bias : 0.f);
+    for (int k = 0; k < k0; ++k) pick[ids[k]] = -INFINITY;
+    for (int k = k0; k < n_used_; ++k) {
+        int best = 0;
+        for (int e = 1; e < n_expert_; ++e)
+            if (pick[e] > pick[best]) best = e;
+        ids[k] = best;
+        pick[best] = -INFINITY;
+    }
+    if (k0 < n_used_) {
+        std::sort(ids + k0, ids + n_used_, [&](int a, int b) {
+            return scores[a] != scores[b] ? scores[a] > scores[b] : a < b;
+        });
+    }
     float mx = scores[ids[0]], sum = 0.f;
     for (int k = 1; k < n_used_; ++k) mx = std::max(mx, scores[ids[k]]);
     for (int k = 0; k < n_used_; ++k) sum += w[k] = std::exp(scores[ids[k]] - mx);
-    for (int k = 0; k < n_used_; ++k) w[k] /= sum;
+    const float denom = std::max(sum, 6.103515625e-5f);
+    for (int k = 0; k < n_used_; ++k) w[k] /= denom;
+}
+
+bool Engine::consensus_routing_active(int il, int n) const noexcept {
+    return opt_.consensus_bias > 0.f && opt_.cache_bias_from_rank > 0 && opt_.cache_bias_from_rank < n_used_ &&
+           in_step_ && !in_step_guesses_ && !block_pass_ && !all_cached() &&
+           n >= 2 && n < kStageRows && il >= 0 && il < n_layer_;
+}
+
+void Engine::route_consensus(const Layer& L, const float* scores_base, int m, int* ids_of, float* w_of, int stride) {
+    const int k0 = std::clamp(opt_.cache_bias_from_rank, 0, n_used_);
+    uint8_t forced_stack[1024];
+    std::vector<uint8_t> forced_heap;
+    uint8_t* forced = forced_stack;
+    if (n_expert_ <= 1024) {
+        std::memset(forced_stack, 0, (size_t) n_expert_);
+    } else {
+        forced_heap.assign((size_t) n_expert_, 0);
+        forced = forced_heap.data();
+    }
+    float* pick = bias_rl_.data();
+
+    // Pass 1: unbiased Top-k0 per row + collect C_forced (cold experts forced by any row's Top-k0).
+    for (int t = 0; t < m; ++t) {
+        const float* scores = scores_base + (size_t) t * n_expert_;
+        int* ids = ids_of + (size_t) t * stride;
+        for (int e = 0; e < n_expert_; ++e) pick[e] = scores[e];
+        for (int k = 0; k < k0; ++k) {
+            int best = 0;
+            for (int e = 1; e < n_expert_; ++e)
+                if (pick[e] > pick[best]) best = e;
+            ids[k] = best;
+            pick[best] = -INFINITY;
+            if (!L.slot[(size_t) best]) forced[best] = 1;
+        }
+    }
+
+    // Pass 2: select remaining tail slots [k0, n_used) using VRAM (+cache_bias) U C_forced (+consensus_bias),
+    // re-sort tail descending by unbiased raw score, and compute unbiased softmax weights over chosen experts.
+    for (int t = 0; t < m; ++t) {
+        const float* scores = scores_base + (size_t) t * n_expert_;
+        int* ids = ids_of + (size_t) t * stride;
+        float* w = w_of + (size_t) t * stride;
+        for (int e = 0; e < n_expert_; ++e) {
+            const float bonus = L.slot[(size_t) e] ? opt_.cache_bias : (forced[e] ? opt_.consensus_bias : 0.f);
+            pick[e] = scores[e] + bonus;
+        }
+        for (int k = 0; k < k0; ++k) pick[ids[k]] = -INFINITY;
+        for (int k = k0; k < n_used_; ++k) {
+            int best = 0;
+            for (int e = 1; e < n_expert_; ++e)
+                if (pick[e] > pick[best]) best = e;
+            ids[k] = best;
+            pick[best] = -INFINITY;
+        }
+        if (k0 < n_used_) {
+            std::sort(ids + k0, ids + n_used_, [&](int a, int b) {
+                return scores[a] != scores[b] ? scores[a] > scores[b] : a < b;
+            });
+        }
+        float mx = scores[ids[0]], sum = 0.f;
+        for (int k = 1; k < n_used_; ++k) mx = std::max(mx, scores[ids[k]]);
+        for (int k = 0; k < n_used_; ++k) sum += w[k] = std::exp(scores[ids[k]] - mx);
+        const float denom = std::max(sum, 6.103515625e-5f);
+        for (int k = 0; k < n_used_; ++k) w[k] /= denom;
+    }
+}
+
+void Engine::route_host_batch(const Layer& L, int il, int at, int m, bool allow_spread, int* ids_of, float* w_of,
+                              int stride) {
+    if (step_ids_) {
+        const size_t base = (size_t) (step_ids_ - h_ids_);
+        for (int t = 0; t < m; ++t) {
+            const size_t from = base + (size_t) (at + t) * n_used_;
+            std::copy(h_ids_ + from, h_ids_ + from + n_used_, ids_of + (size_t) t * stride);
+            std::copy(h_wts_ + from, h_wts_ + from + n_used_, w_of + (size_t) t * stride);
+        }
+        return;
+    }
+    if (consensus_routing_active(il, m)) {
+        route_consensus(L, h_rl_ + (size_t) at * n_expert_, m, ids_of, w_of, stride);
+        return;
+    }
+    const bool spread = allow_spread && m > 1 && opt_.cache_bias <= 0.f &&
+                        route_tmp_.size() >= (size_t) m * 2 * n_expert_;
+    const auto route_row = [&](int t) {
+        int* ids = ids_of + (size_t) t * stride;
+        float* w = w_of + (size_t) t * stride;
+        const float* scores = h_rl_ + (size_t) (at + t) * n_expert_;
+        float* tmp = route_tmp_.data() + (size_t) (spread ? t : 0) * 2 * n_expert_;
+        if (opt_.cache_bias > 0.f && !all_cached() && !block_pass_)
+            route_cached(L, il, scores, tok_ ? tok_[at + t] : -1, ids, w, tmp);
+        else
+            route(il, scores, tok_ ? tok_[at + t] : -1, ids, w, tmp);
+    };
+    if (spread) workers_->run(m, route_row);
+    else for (int t = 0; t < m; ++t) route_row(t);
 }
 
 // The call's experts from pool_'s slots.  One not there takes the slot pool_victim() gives and goes on
@@ -9002,26 +9150,7 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
         // rows (moe_rows()); --cache-bias's scores are in one buffer, so its rows go one by one here.
         int ids_of[kCpuRows][kMaxUsed];
         float w_of[kCpuRows][kMaxUsed];
-        // route_tmp_ has a share for each host thread: the workers' rows take a share each, rows on this thread the first
-        const bool spread = m > 1 && opt_.cache_bias <= 0.f && route_tmp_.size() >= (size_t) m * 2 * n_expert_;
-        const auto route_row = [&](int t) {
-            int* ids = ids_of[t];
-            float* w = w_of[t];
-            if (step_ids_) {   // step()'s rows or a window's: the card's picks and weights (step_ids_)
-                const size_t from = (size_t) (step_ids_ - h_ids_) + (size_t) (at + t) * n_used_;
-                std::copy(h_ids_ + from, h_ids_ + from + n_used_, ids);
-                std::copy(h_wts_ + from, h_wts_ + from + n_used_, w);
-                return;
-            }
-            const float* scores = h_rl_ + (size_t) (at + t) * n_expert_;
-            float* tmp = route_tmp_.data() + (size_t) (spread ? t : 0) * 2 * n_expert_;
-            if (opt_.cache_bias > 0.f) route_cached(L, il, scores, tok_ ? tok_[at + t] : -1, ids, w, tmp);
-            else route(il, scores, tok_ ? tok_[at + t] : -1, ids, w, tmp);
-        };
-        if (spread)
-            workers_->run(m, route_row);
-        else
-            for (int t = 0; t < m; ++t) route_row(t);
+        route_host_batch(L, il, at, m, /*allow_spread=*/true, &ids_of[0][0], &w_of[0][0], kMaxUsed);
         const int top_cap = (opt_.route_top > 0 && opt_.gpu_route_top > 0)
                                 ? std::min(opt_.route_top, opt_.gpu_route_top)
                                 : (opt_.route_top > 0 ? opt_.route_top : opt_.gpu_route_top);
@@ -9029,7 +9158,7 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
         const auto raw_prob = [&](int id, float wk) -> float {
             if (esc && id >= 0 && id < n_expert_) {
                 const float s = esc[(size_t) id];
-                return s != 0.f ? (wk / s) : 0.f;
+                return (s != 0.f && std::isfinite(s)) ? (wk / s) : 0.f;
             }
             return wk;
         };
@@ -9096,7 +9225,7 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
         }
         // Strata's STRATA_ROUTE_TAIL_SKIP: an expert outside VRAM that every token here ranks at tail_skip or later
         // adds little to any of them, so it is not computed.  The others keep the weights the router gave them
-        // unless --tail-renorm is enabled to preserve original routing energy.
+        // unless opt-in --tail-renorm is enabled to preserve original routing weight sum.
         // Options::skip_weight in place of the places: one whose weight is under that share of its token's experts'
         // weight, for every token here.  It keeps an expert the router weighs high at any place, and leaves out one it
         // weighs low at any place, so for the same change of the answers it leaves out more (docs/BACKENDS.md).
@@ -9139,19 +9268,33 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
             float scale[kCpuRows];
             bool any_scale = false;
             for (int t = 0; t < m; ++t) {
-                if (pruned[t] && w_kept[t] > 0.f && w_orig[t] > 0.f) {
-                    scale[t] = w_orig[t] / w_kept[t];
-                    any_scale = true;
-                } else {
-                    scale[t] = 1.f;
+                float sc = 1.f;
+                const float wo = w_orig[t], wk = w_kept[t];
+                if (pruned[t] && std::isfinite(wo) && std::isfinite(wk) && wo > 0.f && wk > 0.f) {
+                    const float denom = std::max(wk, 6.103515625e-5f * wo);
+                    const float ratio = wo / denom;
+                    if (std::isfinite(ratio) && ratio > 0.f) {
+                        sc = ratio;
+                        any_scale = true;
+                    }
                 }
+                scale[t] = sc;
             }
             if (any_scale) {
-                for (int i = 0; i < n_cached; ++i) cached[i].w *= scale[cached[i].row - at];
+                for (int i = 0; i < n_cached; ++i) {
+                    const float sc = scale[cached[i].row - at];
+                    if (sc != 1.f) cached[i].w *= sc;
+                }
 #if !defined(STRATA_GPU_METAL)
-                for (int i = 0; i < n_far; ++i) card2[i].w *= scale[card2[i].row];
+                for (int i = 0; i < n_far; ++i) {
+                    const float sc = scale[card2[i].row];
+                    if (sc != 1.f) card2[i].w *= sc;
+                }
 #endif
-                for (int i = 0; i < n_host; ++i) host[i].weight *= scale[host[i].row];
+                for (int i = 0; i < n_host; ++i) {
+                    const float sc = scale[host[i].row];
+                    if (sc != 1.f) host[i].weight *= sc;
+                }
             }
         }
         // The miss the most tokens here chose goes up from the mirror now, ahead of the card's experts, and the card
@@ -9489,24 +9632,7 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
     int ids_of[kDeferMaxRows][kMaxUsed];
     float w_of[kDeferMaxRows][kMaxUsed];
     // Avoid contending on workers_'s mutex with a background deferred batch while routing small decode windows.
-    const bool spread = !pending.active && n > 1 && opt_.cache_bias <= 0.f &&
-                        route_tmp_.size() >= (size_t) n * 2 * n_expert_;
-    const auto route_row = [&](int t) {
-        int* ids = ids_of[t];
-        float* w = w_of[t];
-        if (step_ids_) {
-            const size_t from = (size_t) (step_ids_ - h_ids_) + (size_t) t * n_used_;
-            std::copy(h_ids_ + from, h_ids_ + from + n_used_, ids);
-            std::copy(h_wts_ + from, h_wts_ + from + n_used_, w);
-            return;
-        }
-        const float* scores = h_rl_ + (size_t) t * n_expert_;
-        float* tmp = route_tmp_.data() + (size_t) (spread ? t : 0) * 2 * n_expert_;
-        if (opt_.cache_bias > 0.f) route_cached(L, il, scores, tok_ ? tok_[t] : -1, ids, w, tmp);
-        else route(il, scores, tok_ ? tok_[t] : -1, ids, w, tmp);
-    };
-    if (spread) workers_->run(n, route_row);
-    else for (int t = 0; t < n; ++t) route_row(t);
+    route_host_batch(L, il, /*at=*/0, n, /*allow_spread=*/!pending.active, &ids_of[0][0], &w_of[0][0], kMaxUsed);
 
     float w_orig[kDeferMaxRows] = {};
     float w_kept[kDeferMaxRows] = {};
@@ -9518,7 +9644,7 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
     const auto raw_prob = [&](int id, float wk) -> float {
         if (esc && id >= 0 && id < n_expert_) {
             const float s = esc[(size_t) id];
-            return s != 0.f ? (wk / s) : 0.f;
+            return (s != 0.f && std::isfinite(s)) ? (wk / s) : 0.f;
         }
         return wk;
     };
@@ -9627,19 +9753,33 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
         float scale[kDeferMaxRows];
         bool any_scale = false;
         for (int t = 0; t < n; ++t) {
-            if (pruned[t] && w_kept[t] > 0.f && w_orig[t] > 0.f) {
-                scale[t] = w_orig[t] / w_kept[t];
-                any_scale = true;
-            } else {
-                scale[t] = 1.f;
+            float sc = 1.f;
+            const float wo = w_orig[t], wk = w_kept[t];
+            if (pruned[t] && std::isfinite(wo) && std::isfinite(wk) && wo > 0.f && wk > 0.f) {
+                const float denom = std::max(wk, 6.103515625e-5f * wo);
+                const float ratio = wo / denom;
+                if (std::isfinite(ratio) && ratio > 0.f) {
+                    sc = ratio;
+                    any_scale = true;
+                }
             }
+            scale[t] = sc;
         }
         if (any_scale) {
-            for (auto& c : cached) c.w *= scale[c.row];
+            for (auto& c : cached) {
+                const float sc = scale[c.row];
+                if (sc != 1.f) c.w *= sc;
+            }
 #if !defined(STRATA_GPU_METAL)
-            for (auto& c : card2) c.w *= scale[c.row];
+            for (auto& c : card2) {
+                const float sc = scale[c.row];
+                if (sc != 1.f) c.w *= sc;
+            }
 #endif
-            for (auto& h : host) h.weight *= scale[h.row];
+            for (auto& h : host) {
+                const float sc = scale[h.row];
+                if (sc != 1.f) h.weight *= sc;
+            }
         }
     }
     int own = -1;
@@ -9997,13 +10137,14 @@ bool Engine::moe_card_ring(Layer& L, int il, int n, bool defer_active, bool defe
     const void* const* table = d_slots_ + (size_t) il * n_expert_;
     if (!block_pass_) count_picks(d_ids_, rr, n_expert_, d_use_ + (size_t) il * n_expert_, st_);
     const int skip_from = opt_.tail_skip > 0 ? opt_.tail_skip : n_used_;
+    const float* esc_dev = opt_.tail_renorm ? expert_route_scale_dev(il) : nullptr;
     if (defer_active) {
         const int defer_from = defer_cur ? std::min(opt_.defer_rank, n_used_) : n_used_;
         bell_ring_defer(table, d_ids_, d_wts_, n_expert_, n_used_, skip_from, defer_from, il, xn_, h_x_def_[0],
-                        h_x_def_[1], n_embd_, h_bell_, d_bell_seq_, st_, n);
+                        h_x_def_[1], n_embd_, h_bell_, d_bell_seq_, st_, n, opt_.tail_renorm, esc_dev);
     } else {
         bell_ring(table, d_ids_, d_wts_, n_expert_, n_used_, skip_from, il, xn_, h_x_, n_embd_, h_bell_, d_bell_seq_,
-                  st_, n);
+                  st_, n, opt_.tail_renorm, esc_dev);
     }
     if (!recording_ || direct_) bell_pending_ = true;
     return true;
@@ -10011,15 +10152,17 @@ bool Engine::moe_card_ring(Layer& L, int il, int n, bool defer_active, bool defe
 }
 
 void Engine::route_rows_card(int n, int gate, float in_scale, const float* bias, const float* escale,
-                             bool norm, float w_scale, int32_t* ids, float* w) {
+                             bool norm, float w_scale, int32_t* ids, float* w, int bias_from_rank) {
 #if defined(STRATA_GPU_METAL)
     if (route_card_prune_ && (opt_.gpu_route_top > 0 || opt_.gpu_skip_weight > 0.f)) {
         route_rows(rl_, n_expert_, n_used_, n, gate, in_scale, bias, escale, norm, w_scale, ids, w, st_,
-                   opt_.gpu_route_top, opt_.gpu_skip_weight, opt_.gpu_skip_min, opt_.tail_renorm, d_skip_cnt_);
+                   opt_.gpu_route_top, opt_.gpu_skip_weight, opt_.gpu_skip_min, opt_.tail_renorm, d_skip_cnt_,
+                   bias_from_rank);
         return;
     }
 #endif
-    route_rows(rl_, n_expert_, n_used_, n, gate, in_scale, bias, escale, norm, w_scale, ids, w, st_);
+    route_rows(rl_, n_expert_, n_used_, n, gate, in_scale, bias, escale, norm, w_scale, ids, w, st_, 0, 0.0f, 2, false,
+               nullptr, bias_from_rank);
 }
 
 #if defined(STRATA_GPU_METAL)
@@ -10033,8 +10176,10 @@ bool Engine::metal_bell_ring_layer(Layer& L, int il, int n, int slot_idx, bool d
     L.card = 1;
     const void* const* table = d_slots_ + (size_t) il * n_expert_;
     const int defer_from = (defer_cur && opt_.defer_rank >= 0) ? std::min(opt_.defer_rank, n_used_) : n_used_;
+    const float* esc_dev = (opt_.tail_renorm || opt_.skip_weight > 0.f) ? expert_route_scale_dev(il) : nullptr;
     metal_bell_ring(table, d_ids_, d_wts_, xn_, d_bell_ids_, d_metal_bell_ + slot_idx, d_bell_x_[slot_idx & 1],
-                    il, n, n_used_, n_embd_, opt_.tail_skip, opt_.skip_weight, opt_.route_top, st_, defer_from);
+                    il, n, n_used_, n_embd_, opt_.tail_skip, opt_.skip_weight, opt_.route_top, st_, defer_from,
+                    opt_.tail_renorm, esc_dev);
     ck(metal_bell::record_signal(static_cast<gpu::Stream>(st_), (uint64_t) (2 * slot_idx + 1)),
        "metal bell signal");
     return true;
@@ -10108,13 +10253,14 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
         if (!pre_rung) {
             if (!block_pass_) count_picks(d_ids_, rr, n_expert_, d_use_ + (size_t) il * n_expert_, st_);
             const int skip_from = opt_.tail_skip > 0 ? opt_.tail_skip : n_used_;
+            const float* esc_dev = opt_.tail_renorm ? expert_route_scale_dev(il) : nullptr;
             if (defer_active) {
                 const int defer_from = defer_cur ? std::min(opt_.defer_rank, n_used_) : n_used_;
                 bell_ring_defer(table, d_ids_, d_wts_, n_expert_, n_used_, skip_from, defer_from, il, xn_, h_x_def_[0],
-                                h_x_def_[1], n_embd_, h_bell_, d_bell_seq_, st_, n);
+                                h_x_def_[1], n_embd_, h_bell_, d_bell_seq_, st_, n, opt_.tail_renorm, esc_dev);
             } else {
                 bell_ring(table, d_ids_, d_wts_, n_expert_, n_used_, skip_from, il, xn_, h_x_, n_embd_, h_bell_,
-                          d_bell_seq_, st_, n);
+                          d_bell_seq_, st_, n, opt_.tail_renorm, esc_dev);
             }
             if (!recording_ || direct_) bell_pending_ = true;
         }
@@ -10309,7 +10455,7 @@ bool Engine::bell_on(int n) const {
            (opt_.defer_rank < 0 || metal_bell_defer_ok()) &&
            d_metal_bell_ != nullptr && d_slots_ != nullptr &&
            !all_cached() && !rows_of_ && !split_ && !block_pass_ && !opt_.dump &&
-           opt_.cache_bias <= 0.f &&
+           opt_.cache_bias <= 0.f && opt_.consensus_bias <= 0.f &&
            n >= 1 && n <= kMetalBellMaxRows && n < kStageRows &&
            n * n_used_ <= kMetalBellMaxJobs && n * n_used_ <= card_rows() && n * n_used_ <= buf_rows_;
 #elif defined(STRATA_GPU_SYCL)
@@ -10325,15 +10471,15 @@ bool Engine::bell_on(int n) const {
     const bool filter_ok = !optin || (opt_.skip_weight == 0.f && opt_.route_top == 0);
     return (n == 1 || multi_ok) && n * n_used_ <= std::min(kBellJobs, card_rows()) && h_bell_ && !all_cached() &&
            !card_far_ && pool_ok && filter_ok && !split_ && !block_pass_ && !opt_.dump &&
-           (opt_.cache_bias <= 0.f || card_cache_bias());
+           ((opt_.cache_bias <= 0.f && opt_.consensus_bias <= 0.f) || card_cache_bias());
 #endif
 }
 
 // card_moe(1)'s test without its side effects: the doorbell, the card's slot table, no --expert-gpu.  With
-// --cache-bias, only architectures whose route_card() applies the cache bias (card_cache_bias()).
+// --cache-bias or --consensus-bias, only architectures whose route_card() applies it on the card (card_cache_bias()).
 bool Engine::picks_like_alone() const {
     bool on = h_wts_ && bell_on(1) && d_slots_ && n_used_ <= card_rows() && !opt_.dump &&
-              (opt_.cache_bias <= 0.f || card_cache_bias());
+              ((opt_.cache_bias <= 0.f && opt_.consensus_bias <= 0.f) || card_cache_bias());
 #if !defined(STRATA_GPU_METAL)
     on = on && !ecard_;
 #endif
@@ -14253,6 +14399,10 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
         bool& on;
         ~InStep() { on = false; }
     } in_step{in_step_ = true};
+    struct InStepGuesses {   // rows that carry a speculative guess are never routed by --consensus-bias
+        bool& on;
+        ~InStepGuesses() { on = false; }
+    } in_step_guesses{in_step_guesses_ = guesses != nullptr};
     if (n < 1 || n > std::min(rows_, sequences())) throw std::logic_error("step takes 1 to sequences() tokens");
     if (guesses && !steps_guesses()) throw std::logic_error("step: guesses need --batch-mtp, a draft block and one card");
     if (!step_seqs_.empty()) throw std::logic_error("step: the rows of the step before are not kept yet (keep_step())");
@@ -14408,7 +14558,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     const bool card = R < kStageRows && card_moe(R);
     // a token alone is routed on the card (the doorbell, bell_on()), so the rows the host takes are too (below)
     const bool like_alone = R > 1 && R < kStageRows && !guesses && picks_like_alone();
-    if (!card && like_alone && opt_.cache_bias > 0.f) (void) card_moe(1);
+    if (!card && like_alone && (opt_.cache_bias > 0.f || opt_.consensus_bias > 0.f)) (void) card_moe(1);
     // an architecture that takes the rows in one head: their sequences and positions while it does
     std::vector<Row> rows;
     if (batch_heads())
@@ -14812,9 +14962,10 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     }();
     int mid = R / 2;
     while (mid < R && mid > 0 && rseq[(size_t) mid] == rseq[(size_t) mid - 1]) ++mid;
-    // (not where the tails take the rows: a half's tail is recorded by its place in the buffers, not by sequence)
+    // (not where the tails take the rows: a half's tail is recorded by its place in the buffers, not by sequence;
+    //  nor when --consensus-bias is active on real decode rows, so all R rows share one C_forced set as on GPU)
     const bool can_halve = !whole && !defer_call && halves_mode != 0 && !card && batch_heads() && !tail_by_rows() &&
-                           !all_cached() && mid > 0 && mid < R && !batched(layers_[(size_t) first_moe_layer()], R);
+                           !all_cached() && !(opt_.consensus_bias > 0.f && !in_step_guesses_) && mid > 0 && mid < R && !batched(layers_[(size_t) first_moe_layer()], R);
     const bool timed_step_way = can_halve && halves_mode < 0 && R >= 2 && R < 4 && !next_;
     const bool prev_recorded = std::exchange(recorded_, false);
     const Clock::time_point step_way_t0 = Clock::now();

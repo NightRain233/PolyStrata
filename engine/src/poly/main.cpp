@@ -3094,6 +3094,13 @@ void usage() {
                  "  --prefill-cache-bias-max N  max unread prompt tokens for --prefill-cache-bias, 0 (unlimited) or 32..1048576 (default 256)\n"
                  "  --prefill-prefetch     opt-in async page prefetch advisory (macOS F_RDADVISE / POSIX madvise) for\n"
                  "                         the first upcoming cold-expert staging round in prefill (default off)\n"
+                 "  --cache-bias-from-rank K  qwen35moe and qwen4exp: keep the top K expert slots (0..K-1) completely\n"
+                 "                         unbiased and apply --cache-bias / --consensus-bias only to tail slots k >= K\n"
+                 "                         (recommended: 2; default 0 = legacy flat --cache-bias on all slots)\n"
+                 "  --consensus-bias F     qwen35moe and qwen4exp: opt-in two-pass batch-consensus routing in multi-row\n"
+                 "                         step() (R >= 2, non-speculative): tail slots k >= K bias VRAM by --cache-bias\n"
+                 "                         and cold experts forced by any row's unbiased Top-K (C_forced) by F;\n"
+                 "                         requires --cache-bias-from-rank K >= 1 (default 0 = off)\n"
                  "environment: STRATA_ROUTE_TAIL_SKIP=N  in place of --tail-skip (0 turns it off)\n"
                  "environment: STRATA_FREEZE_EXPERTS=1  hold the split of the routed experts between the card\n"
                  "                         and the CPU still, so the same request gives the same greedy answer\n"
@@ -3356,6 +3363,8 @@ int main(int argc, char** argv) {
         else if (a == "--tail-renorm") o.tail_renorm = true;
         else if (a == "--no-tail-renorm") o.tail_renorm = false;
         else if (a == "--cache-bias") o.cache_bias = (float) std::atof(val());
+        else if (a == "--cache-bias-from-rank") o.cache_bias_from_rank = std::atoi(val());
+        else if (a == "--consensus-bias") o.consensus_bias = (float) std::atof(val());
         else if (a == "--prefill-cache-bias") {
             const char* raw = val();
             char* end = nullptr;
@@ -3579,14 +3588,26 @@ int main(int argc, char** argv) {
                              (long long) engine.ram_experts_mib(), engine.outside_gib());
             }
         }
-        if (o.cache_bias > 0)
-            std::fprintf(stderr, "strata-poly: cache bias %.2f: a token that comes a few at a time routes with %.2f "
-                                 "added to the score of each expert in VRAM; the weights stay the router's own\n",
-                         o.cache_bias, o.cache_bias);
+        if (o.cache_bias > 0) {
+            if (o.cache_bias_from_rank > 0)
+                std::fprintf(stderr, "strata-poly: cache bias %.2f from rank %d: Top-%d experts stay unbiased; "
+                                     "tail slots k >= %d add %.2f for VRAM experts; weights stay unbiased softmax\n",
+                             o.cache_bias, o.cache_bias_from_rank, o.cache_bias_from_rank, o.cache_bias_from_rank,
+                             o.cache_bias);
+            else
+                std::fprintf(stderr, "strata-poly: cache bias %.2f: a token that comes a few at a time routes with %.2f "
+                                     "added to the score of each expert in VRAM; the weights stay the router's own\n",
+                             o.cache_bias, o.cache_bias);
+        }
+        if (o.consensus_bias > 0) {
+            std::fprintf(stderr, "strata-poly: batch-consensus routing %.2f (from rank %d): in multi-row step() "
+                                 "(R >= 2, non-speculative), tail slots k >= %d bias C_forced cold experts by %.2f\n",
+                         o.consensus_bias, o.cache_bias_from_rank, o.cache_bias_from_rank, o.consensus_bias);
+        }
         if (o.skip_weight > 0)
             std::fprintf(stderr, "strata-poly: skip weight %.3f: an expert outside VRAM that every token of a window "
-                                 "weighs under %.1f%% of its experts' weight is left out (in place of --tail-skip)\n",
-                         o.skip_weight, 100.0 * o.skip_weight);
+                                 "weighs under %.1f%% of its experts' weight is left out (in place of --tail-skip)%s\n",
+                         o.skip_weight, 100.0 * o.skip_weight, engine.tail_renorm() ? "; tail-renorm on" : "");
         if (o.prefill_skip_weight >= 0.f) {
             if (o.prefill_skip_weight > 0.f)
                 std::fprintf(stderr,
@@ -3600,8 +3621,10 @@ int main(int argc, char** argv) {
         if (o.tail_skip > 0)
             std::fprintf(stderr, "strata-poly: tail skip %d: an expert outside VRAM that every token of a window ranks "
                                  "at place %d or later among its experts is left out; STRATA_ROUTE_TAIL_SKIP=0 turns "
-                                 "it off\n",
-                         o.tail_skip, o.tail_skip + 1);
+                                 "it off%s\n",
+                         o.tail_skip, o.tail_skip + 1, engine.tail_renorm() ? "; tail-renorm on" : "");
+        else if (engine.tail_renorm() && o.route_top > 0)
+            std::fprintf(stderr, "strata-poly: route top %d with tail-renorm on\n", o.route_top);
         if (o.defer_rank >= 0)
             std::fprintf(stderr, "strata-poly: expert deferral rank %d: CPU-missed experts ranked >= %d in decode/"
                                  "verify overlap asynchronously with the next layer (STRATA_DEFER_RANK=-1 turns it off)\n",

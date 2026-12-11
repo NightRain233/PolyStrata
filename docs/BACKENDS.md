@@ -1960,6 +1960,26 @@ with F = 1, while the share of experts read from VRAM went from about 60% to 80%
 the expert split frozen, the median of three runs wrote 196 / 165 tokens/s at F = 0, 234 / 227 at 0.5 and 259 / 202
 at 1 (short prompt / after the long one). It has not been built on every backend.
 
+`--tail-renorm` (opt-in, off by default; `--no-tail-renorm`, `STRATA_TAIL_RENORM=1`) gives a token's weight back when
+`--skip-weight`, `--tail-skip` or `--route-top` leaves experts out: the experts that stay are scaled so the token's
+routing weight sum (before a per-expert scale such as Gemma 4's) is the one it had. The host path, the Metal route and
+doorbell, and the CUDA and HIP doorbell do the same sum in the same way; a row where nothing was left out, or where
+nothing is left, is not scaled. It has no effect without one of those options. Parity is checked by `bell_test` and
+`defer_test` on CUDA and by `advanced_parity` on Metal; no speed or answer-quality figure was measured for it.
+
+`--cache-bias-from-rank K` (opt-in, off by default, `qwen35moe` and `qwen4exp`) makes `--cache-bias` skip a token's first
+K places: those are picked on the router's own scores, the other places on the biased scores among the experts that are
+left, and then the tail is put back in the order of the router's scores (equal scores: the lower expert number first).
+K must be below the number of experts a token uses. With K = 0 or `--cache-bias` 0 nothing changes. `--consensus-bias F`
+(needs K >= 1) adds a second pass for a call that routes several decode rows at once: the experts outside VRAM that any
+row's first K places pick are collected, and in the tail places F is added to those (`--cache-bias` to the ones in
+VRAM), so the rows share the experts the CPU has to compute anyway. It is not used for a guess step, a prompt batch, a
+single row, or when every expert is in VRAM, and like `--cache-bias` it keeps a Metal step off the doorbell. The weights
+stay the softmax of the router's scores of the chosen experts. The host and the card (`route_rows`,
+`route_rows_consensus`) give the same picks; `route_test` checks this on CUDA for mixed, all-cached and none-cached
+VRAM, one row and several chunks of rows, and `basic_parity` does on Metal. No speed or answer-quality figure was
+measured for these two options.
+
 Inkling 2's router picks a token's experts by the sigmoid of each score plus a bias of the expert's own, and weighs the
 picks by the bare sigmoids. There F goes onto the pick (sigmoid plus bias), not onto the score, so the experts in VRAM
 keep their order among themselves, as do the others, and every pass of the looped layers picks among the same experts
