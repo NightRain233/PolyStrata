@@ -50,8 +50,19 @@ public:
     void set_block_pass(bool v) { block_pass_ = v; }
     void set_in_step(bool v) { in_step_ = v; }
 
+    void set_prefill_prefetch(bool v) { opt_.prefill_prefetch = v; }
+    void set_stage_ahead(int v) { opt_.stage_ahead = v; }
+    void set_shared_ahead(bool v) { shared_ahead_ = v; }
+    void set_host_pages_dropped(bool v) { host_pages_dropped_ = v; }
+
     bool test_pbias_active(int n) const { return prefill_bias_active(n); }
     bool test_moe_rows_ahead(int n) const { return moe_rows_ahead(n); }
+    bool test_read_cross_layer_prefetch(int all) const { return read_cross_layer_prefetch(all); }
+    void call_prefetch_layer(int il) const { prefetch_layer_cold_experts(il); }
+    static int test_adaptive_swap_trade_cap(int base_cap, std::optional<uint64_t> avail_bytes,
+                                            uint64_t min_free_bytes, int in_flight = 0) noexcept {
+        return adaptive_swap_trade_cap(base_cap, avail_bytes, min_free_bytes, in_flight);
+    }
     float test_eff_skip(bool pb) const { return effective_prefill_skip_weight(pb); }
     int64_t test_prune(int n, int32_t* ids, float* w, float thresh = -1.f) const {
         return prune_prefill_tail_cold(layers_[0], 0, n, ids, w, thresh);
@@ -454,7 +465,30 @@ int main() {
 
     eng.set_opts(1.0f, 256, 0.f, -1.f, false);
     require(eng.test_pbias_active(64), "pbias active for 64 <= 256");
-    require(!eng.test_pbias_active(16), "pbias inactive below kStageRows");
+    require(!eng.test_pbias_active(1), "pbias inactive for n=1");
+    require(!eng.test_pbias_active(16), "pbias inactive for n=16");
+#if defined(STRATA_GPU_METAL)
+    require(eng.test_pbias_active(17), "Metal pbias active at n=17");
+    require(eng.test_pbias_active(26), "Metal pbias active at n=26");
+    require(eng.test_pbias_active(31), "Metal pbias active at n=31");
+#else
+    require(!eng.test_pbias_active(31), "non-Metal pbias inactive below kStageRows");
+#endif
+    require(eng.test_pbias_active(32), "pbias active at kStageRows=32");
+    eng.set_prefill_request_tokens(256);
+    require(eng.test_pbias_active(256), "pbias active at scope == max");
+    eng.set_prefill_request_tokens(257);
+    require(!eng.test_pbias_active(256), "pbias inactive at scope == max + 1");
+    eng.set_opts(1.0f, 4096, 0.f, -1.f, false);
+    eng.set_prefill_request_tokens(4096);
+    require(eng.test_pbias_active(256), "pbias active at scope == 4096 with max=4096");
+    eng.set_prefill_request_tokens(4097);
+    require(!eng.test_pbias_active(256), "pbias inactive at scope == 4097 with max=4096");
+    eng.set_prefill_request_tokens(12000);
+    require(!eng.test_pbias_active(26), "chunked long prompt (n=26) must deactivate pbias");
+    require(!eng.test_pbias_active(32), "chunked long prompt (n=32) must deactivate pbias");
+    require(!eng.test_pbias_active(64), "chunked long prompt (n=64) must deactivate pbias");
+    eng.set_opts(1.0f, 256, 0.f, -1.f, false);
     eng.set_prefill_request_tokens(300);
     require(!eng.test_pbias_active(64), "pbias inactive for 300 > 256");
     eng.set_opts(1.0f, 0, 0.f, -1.f, false);
@@ -555,6 +589,111 @@ int main() {
 #endif
 
     test_metal_stage_ring_plan_and_lifecycle();
+
+    // 6. pbias-active reads stay off blind stage-ahead and speculative cross-layer prefetch;
+    //    prefetch_layer_cold_experts() handles out-of-range layers and host_pages_dropped_ safely.
+    {
+        PrefillTestEngine pf_eng;
+        pf_eng.set_stage_ahead(256);
+        pf_eng.set_opts(1.0f, 2048, 0.f, -1.f, false);
+        pf_eng.set_prefill_prefetch(true);
+
+        pf_eng.set_prefill_request_tokens(384);
+        pf_eng.set_shared_ahead(false);
+        require(pf_eng.test_pbias_active(384), "384-tok scope <= 2048 must activate pbias");
+        require(!pf_eng.test_moe_rows_ahead(384), "pbias-active single-pack read must not stage ahead");
+        require(!pf_eng.test_read_cross_layer_prefetch(384),
+                "pbias-active read must skip speculative cross-layer prefetch");
+
+        pf_eng.set_prefill_request_tokens(1024);
+        pf_eng.set_shared_ahead(true);
+        require(pf_eng.test_pbias_active(512), "512-tok pack within 1024 scope <= 2048 must activate pbias");
+        require(!pf_eng.test_moe_rows_ahead(512),
+                "pbias-active multi-pack read must not force ahead via shared_ahead_");
+        require(!pf_eng.test_read_cross_layer_prefetch(1024),
+                "pbias-active multi-pack read must skip speculative cross-layer prefetch");
+
+        pf_eng.set_prefill_request_tokens(4096);
+        pf_eng.set_shared_ahead(true);
+        require(!pf_eng.test_pbias_active(512), "scope 4096 > 2048 must deactivate pbias");
+        require(pf_eng.test_moe_rows_ahead(512), "long cold read (> max) must enable ahead + shared_ahead_ reuse");
+        require(pf_eng.test_read_cross_layer_prefetch(4096),
+                "long cold read (> max) with --prefill-prefetch must enable cross-layer prefetch");
+
+        pf_eng.set_opts(0.f, 2048, 0.f, -1.f, false);
+        pf_eng.set_prefill_request_tokens(1024);
+        require(pf_eng.test_moe_rows_ahead(512), "unbiased multi-pack read must enable ahead");
+        require(pf_eng.test_read_cross_layer_prefetch(1024),
+                "unbiased read with --prefill-prefetch must enable cross-layer prefetch");
+        pf_eng.set_host_pages_dropped(true);
+        require(!pf_eng.test_read_cross_layer_prefetch(1024),
+                "host_pages_dropped_ must disable cross-layer prefetch");
+        pf_eng.set_host_pages_dropped(false);
+        pf_eng.set_prefill_prefetch(false);
+        require(!pf_eng.test_read_cross_layer_prefetch(1024),
+                "--prefill-prefetch off must disable cross-layer prefetch");
+
+        // Bounds & guard checks for prefetch_layer_cold_experts().
+        pf_eng.set_prefill_prefetch(true);
+        pf_eng.call_prefetch_layer(-1);
+        pf_eng.call_prefetch_layer(0);
+        pf_eng.call_prefetch_layer(1);
+        pf_eng.call_prefetch_layer(999);
+        pf_eng.set_host_pages_dropped(true);
+        pf_eng.call_prefetch_layer(0);
+        pf_eng.set_host_pages_dropped(false);
+    }
+
+    // 7. PrefillTestEngine::test_adaptive_swap_trade_cap() opt-in host-RAM swap throttling curve
+    {
+        constexpr uint64_t MiB = uint64_t(1) << 20;
+        require(!strata::poly::Options{}.swap_adaptive, "Options::swap_adaptive must default to false");
+        require(PrefillTestEngine::test_adaptive_swap_trade_cap(0, 8192 * MiB, 1024 * MiB, 0) == 0, "base_cap=0 must return 0");
+        require(PrefillTestEngine::test_adaptive_swap_trade_cap(-4, 8192 * MiB, 1024 * MiB, 0) == 0, "base_cap<0 must return 0");
+
+        require(PrefillTestEngine::test_adaptive_swap_trade_cap(64, std::nullopt, 1024 * MiB, 0) == 8, "nullopt cap with base=64");
+        require(PrefillTestEngine::test_adaptive_swap_trade_cap(4, std::nullopt, 1024 * MiB, 0) == 4, "nullopt respects smaller base");
+        require(PrefillTestEngine::test_adaptive_swap_trade_cap(64, std::nullopt, 1024 * MiB, 5) == 3, "nullopt subtracts in_flight");
+        require(PrefillTestEngine::test_adaptive_swap_trade_cap(64, std::nullopt, 1024 * MiB, 8) == 0, "nullopt saturated at 0");
+        require(PrefillTestEngine::test_adaptive_swap_trade_cap(64, std::nullopt, 1024 * MiB, 12) == 0, "nullopt clamps over-cap");
+
+        const uint64_t f1024 = 1024 * MiB;
+        require(PrefillTestEngine::test_adaptive_swap_trade_cap(64, uint64_t(0), f1024, 0) == 0, "avail=0 < floor -> 0");
+        require(PrefillTestEngine::test_adaptive_swap_trade_cap(64, 512 * MiB, f1024, 0) == 0, "avail=512 MiB < floor -> 0");
+        require(PrefillTestEngine::test_adaptive_swap_trade_cap(64, 1024 * MiB - 1, f1024, 0) == 0, "avail=floor-1 -> 0");
+        require(PrefillTestEngine::test_adaptive_swap_trade_cap(64, 1024 * MiB, f1024, 0) == 2, "avail==floor -> 2");
+        require(PrefillTestEngine::test_adaptive_swap_trade_cap(64, 1792 * MiB - 1, f1024, 0) == 2, "avail==soft_mid-1 -> 2");
+        require(PrefillTestEngine::test_adaptive_swap_trade_cap(1, 1500 * MiB, f1024, 0) == 1, "mid respects base_cap=1");
+        require(PrefillTestEngine::test_adaptive_swap_trade_cap(64, 1500 * MiB, f1024, 1) == 1, "mid subtracts in_flight=1");
+        require(PrefillTestEngine::test_adaptive_swap_trade_cap(64, 1500 * MiB, f1024, 2) == 0, "mid saturates at in_flight=2");
+        require(PrefillTestEngine::test_adaptive_swap_trade_cap(64, 1500 * MiB, f1024, 10) == 0, "mid clamps in_flight>cap");
+        require(PrefillTestEngine::test_adaptive_swap_trade_cap(64, 1792 * MiB, f1024, 0) == 6, "avail==soft_mid -> 6");
+        require(PrefillTestEngine::test_adaptive_swap_trade_cap(64, 2560 * MiB - 1, f1024, 0) == 6, "avail==soft_hi-1 -> 6");
+        require(PrefillTestEngine::test_adaptive_swap_trade_cap(4, 2048 * MiB, f1024, 0) == 4, "hi respects base_cap=4");
+        require(PrefillTestEngine::test_adaptive_swap_trade_cap(64, 2048 * MiB, f1024, 2) == 4, "hi subtracts in_flight=2");
+        require(PrefillTestEngine::test_adaptive_swap_trade_cap(64, 2048 * MiB, f1024, 6) == 0, "hi saturates at in_flight=6");
+        require(PrefillTestEngine::test_adaptive_swap_trade_cap(64, 2560 * MiB, f1024, 0) == 64, "avail==soft_hi -> base_cap");
+        require(PrefillTestEngine::test_adaptive_swap_trade_cap(64, 8192 * MiB, f1024, 0) == 64, "avail=8 GiB -> base_cap");
+        require(PrefillTestEngine::test_adaptive_swap_trade_cap(64, 8192 * MiB, f1024, 10) == 54, "plentiful subtracts in_flight");
+        require(PrefillTestEngine::test_adaptive_swap_trade_cap(64, 8192 * MiB, f1024, 64) == 0, "plentiful saturates at base_cap");
+        require(PrefillTestEngine::test_adaptive_swap_trade_cap(64, 8192 * MiB, f1024, -3) == 64, "negative in_flight treated as 0");
+
+        const uint64_t f2560 = 2560 * MiB;
+        require(PrefillTestEngine::test_adaptive_swap_trade_cap(64, 2560 * MiB - 1, f2560, 0) == 0, "scaled floor-1 -> 0");
+        require(PrefillTestEngine::test_adaptive_swap_trade_cap(64, 2560 * MiB, f2560, 0) == 2, "scaled floor -> 2");
+        require(PrefillTestEngine::test_adaptive_swap_trade_cap(64, 3840 * MiB - 1, f2560, 0) == 2, "scaled soft_mid-1 -> 2");
+        require(PrefillTestEngine::test_adaptive_swap_trade_cap(64, 3840 * MiB, f2560, 0) == 6, "scaled soft_mid -> 6");
+        require(PrefillTestEngine::test_adaptive_swap_trade_cap(64, 5120 * MiB - 1, f2560, 0) == 6, "scaled soft_hi-1 -> 6");
+        require(PrefillTestEngine::test_adaptive_swap_trade_cap(64, 5120 * MiB, f2560, 0) == 64, "scaled soft_hi -> base_cap");
+
+        require(PrefillTestEngine::test_adaptive_swap_trade_cap(64, 1024 * MiB - 1, 0, 0) == 0, "min_free=0 enforces 1024 MiB floor");
+        require(PrefillTestEngine::test_adaptive_swap_trade_cap(64, 1792 * MiB, 0, 0) == 6, "min_free=0 enforces 1792 MiB soft_mid");
+        require(PrefillTestEngine::test_adaptive_swap_trade_cap(64, 2560 * MiB, 0, 0) == 64, "min_free=0 enforces 2560 MiB soft_hi");
+
+        require(PrefillTestEngine::test_adaptive_swap_trade_cap(64, UINT64_MAX - 1, UINT64_MAX, 0) == 0, "huge floor saturates cleanly");
+        require(PrefillTestEngine::test_adaptive_swap_trade_cap(64, UINT64_MAX, UINT64_MAX, 0) == 64, "huge avail==UINT64_MAX");
+    }
+
     std::puts("prefill_ttft_test: ALL PASSED");
     return 0;
 }

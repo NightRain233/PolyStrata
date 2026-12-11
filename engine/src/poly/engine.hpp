@@ -894,6 +894,7 @@ protected:
                               float* tmp);
     bool prefill_bias_active(int n) const;
     bool moe_rows_ahead(int n) const;
+    bool read_cross_layer_prefetch(int all) const;
     void sync_prefill_bias();
     void route_prefill_cached(const Layer& L, int il, const float* scores, int32_t token, float bias, int* ids,
                               float* w, float* tmp, float* biased_buf) const;
@@ -901,6 +902,7 @@ protected:
     int64_t prune_prefill_tail_cold(const Layer& L, int il, int n, int32_t* ids, float* w,
                                     float threshold = -1.f) const;
     void prefetch_expert_pages(const Layer& L, const int32_t* experts, int m) const;
+    void prefetch_layer_cold_experts(int il) const;
     /// Whether two-pass batch-consensus routing is active for layer `il` and `n` decode rows (Contract S1: never in
     /// speculative guess steps `in_step_guesses_`, block passes, draft layer `il >= n_layer_`, prefill, or `all_cached()`).
     bool consensus_routing_active(int il, int n) const noexcept;
@@ -1057,6 +1059,9 @@ protected:
         return state_n_ * (checkpoint_bf16() ? sizeof(uint16_t) : sizeof(float));
     }
     size_t card_state_bytes() const { return card_state_data_bytes() + extra_bytes(); }
+    /// Non-Metal host heap caches owned by this architecture (e.g. Qwen4 PleReader row cache) that count toward
+    /// process physical footprint but are not tracked by MTLDevice::currentAllocatedSize().
+    virtual size_t host_extra_bytes() const { return 0; }
     /// Every expert of this engine's layers is in its cache.
     bool all_cached() const { return cached_ == n_moe_ * n_expert_; }
     size_t snap_elem_bytes() const { return snap_dtype_ == SnapDtype::kF32 ? sizeof(float) : sizeof(uint16_t); }
@@ -1192,6 +1197,11 @@ protected:
     bool moe_card_ring(Layer& L, int il, int n, bool defer_active = false, bool defer_cur = false);
     bool moe_card(Layer& L, int il, int n, bool defer_active = false, int prev_il = -1, int prev_pass = 0,
                   bool defer_cur = false, bool pre_rung = false);
+    /// Minimum token count for batched GPU MoE (moe_rows()). On Metal, partial-cache prompt calls of 17..31 tokens
+    /// exceed kMetalBellMaxRows (16) and bypass the GPU doorbell, so routing them through moe_rows() avoids the
+    /// pure-CPU Engine::moe() cliff while keeping all_cached(), decode windows, batch step(), and block passes at
+    /// kStageRows (32).
+    int moe_stage_min_rows() const;
     /// Whether n tokens take layer L's routed experts as a prompt batch, through MMQ (moe_rows()), and not a few at
     /// a time (moe()).
     bool batched(const Layer& L, int n) const;
@@ -1394,6 +1404,10 @@ protected:
     virtual size_t metal_current_allocated_bytes() const;
     size_t metal_host_reserve() const;
     size_t metal_small_ram_cap() const;
+    size_t metal_host_footprint_bytes() const;
+    size_t metal_planned_pool_bytes() const;
+    int64_t metal_auto_ram_experts_mib(size_t budget_bytes) const;
+    int default_stage_mib(bool lend) const;
     size_t metal_host_headroom();
     void metal_invalidate_graphs();
     void metal_sync_memory();
@@ -2139,6 +2153,8 @@ protected:
     void pool_loop();
     void pool_run(const PoolJob& job);
     bool pool_help();
+    void plan_pool_sizes(size_t want, const std::vector<size_t>& outside_bytes_cls,
+                         const std::vector<size_t>& outside_cnt_cls, size_t& slots_out, size_t& bytes_out);
     static int adaptive_swap_trade_cap(int base_cap, std::optional<uint64_t> avail_bytes,
                                        uint64_t min_free_bytes, int in_flight) noexcept;
     std::optional<uint64_t> swap_avail_cached_;

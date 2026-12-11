@@ -1006,6 +1006,13 @@ size_t Qwen4::recurrent_floats() const {
 
 size_t Qwen4::extra_bytes() const { return extra_bytes_; }
 
+size_t Qwen4::host_extra_bytes() const {
+    if (!ple_reader_ || !ple_reader_->is_open() || ple_row_bytes_ == 0) return 0;
+    const uint64_t cap = ple_reader_->cache_capacity();
+    const size_t entry_bytes = ple_row_bytes_ + sizeof(uint32_t);
+    return cap <= (uint64_t) (SIZE_MAX / entry_bytes) ? (size_t) cap * entry_bytes : SIZE_MAX;
+}
+
 int Qwen4::widest() const {
     int w = std::max({hc_dim_, d_inner_, n_head_ * head_dim_, 2 * n_embd_});
     if (loop_on()) w = std::max(w, 2 * hc_dim_);
@@ -1669,7 +1676,9 @@ void Qwen4::begin_step(const int32_t* tokens, int n) {
         if (!df2_in_replay_) df2_early_n_ = 0;
     }
     if (!has_ple_ || !runs(ple_layer_)) return;
-    prepare_ple(tokens, n, n >= kStageRows, n < kStageRows, /*upload_gpu=*/true);
+    const int stage_min = moe_stage_min_rows();
+    const bool async_ple = (n >= stage_min) && !rows_of_;
+    prepare_ple(tokens, n, async_ple, n < stage_min, /*upload_gpu=*/true);
     ple_prepared_rows_ = n;
 }
 
@@ -4402,17 +4411,18 @@ void Qwen4::slots_moved() {
 }
 
 bool Qwen4::route_card(int il, int n, int32_t* ids, float* w) {
-    if (consensus_routing_active(il, n) && d_slots_ && !h_slots_.empty()) {
+    const bool is_batched = il >= 0 && (size_t) il < layers_.size() && batched(layers_[(size_t) il], n);
+    if (!is_batched && consensus_routing_active(il, n) && d_slots_ && !h_slots_.empty()) {
         route_rows_consensus(rl_, d_slots_ + (size_t) il * n_expert_, n_expert_, n_used_, n, 1.f,
                              opt_.cache_bias, opt_.consensus_bias, opt_.cache_bias_from_rank, true, 0.f, ids, w, st_);
         return true;
     }
-    if (opt_.cache_bias > 0.f && cache_b_ && !all_cached() && n < kStageRows) {
+    if (opt_.cache_bias > 0.f && cache_b_ && !all_cached() && !is_batched && n < kStageRows) {
         route_rows_card(n, kGateSoftmaxLogitAdd, 1.f, cache_b_ + (size_t) il * n_expert_, nullptr, true, 0.f, ids, w,
                         opt_.cache_bias_from_rank);
         return true;
     }
-    if (prefill_bias_active(n) && prefill_cache_b_) {
+    if (is_batched && prefill_bias_active(n) && prefill_cache_b_) {
         route_rows_card(n, kGateSoftmaxLogitAdd, 1.f, prefill_cache_b_ + (size_t) il * n_expert_, nullptr, true, 0.f,
                         ids, w);
         return true;

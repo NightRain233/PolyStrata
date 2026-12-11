@@ -416,6 +416,35 @@ void test_plan_unbounded_cold_pool_near_size_max() {
     CHECK(bytes == kMax);
 }
 
+void test_plan_unbounded_cold_pool_bound_multi_class() {
+    std::vector<PoolClassPlan> planned;
+    size_t slots = 0;
+    size_t bytes = 0;
+
+    // 12 mixed-quant classes (~0.95..1.50 MiB, like Qwen4 GSQ-RCO-IQ3_XXS) with ram_experts_mib=512 (want=128 MiB):
+    // must stay <= 128 MiB (instead of 12*64 = ~890 MiB) while keeping >= 4 shrink-safe slots per class.
+    const std::vector<PoolClassSpec> cls12 = {
+        {970 * 1024, 0},    {1024 * 1024, 0},   {1080 * 1024, 2},   {1120 * 1024, 10},
+        {1160 * 1024, 400}, {1200 * 1024, 500}, {1240 * 1024, 600}, {1280 * 1024, 700},
+        {1340 * 1024, 800}, {1400 * 1024, 900}, {1460 * 1024, 1000},{1520 * 1024, 1100},
+    };
+    plan_unbounded_cold_pool(512, false, cls12, 32, planned, slots, bytes, /*bound_multi_class=*/true);
+    CHECK(bytes > 0 && bytes <= 128 * MiB);
+    CHECK(bytes >= 100 * MiB && slots >= 60);
+    for (const auto& z : planned) {
+        CHECK(z.slots >= 4 && z.prot_max <= z.slots);
+    }
+    CHECK(planned[0].slots == 5 && planned[1].slots == 5);
+
+    // Extreme 32-class model with 128 MiB want steps floor down (>= 1 slot/class) to stay <= want.
+    std::vector<PoolClassSpec> cls32(32, {1500 * 1024, 200});
+    plan_unbounded_cold_pool(512, false, cls32, 32, planned, slots, bytes, /*bound_multi_class=*/true);
+    CHECK(bytes <= 128 * MiB && slots >= 32);
+    for (const auto& z : planned) {
+        CHECK(z.slots >= 1 && z.prot_max <= z.slots);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -431,6 +460,7 @@ int main() {
     test_plan_unbounded_cold_pool_multi_class();
     test_plan_unbounded_cold_pool_edge_cases();
     test_plan_unbounded_cold_pool_near_size_max();
+    test_plan_unbounded_cold_pool_bound_multi_class();
     if (failed) {
         std::fprintf(stderr, "poly_cold_budget_test: %d failed\n", failed);
         return 1;
