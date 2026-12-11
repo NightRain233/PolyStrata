@@ -1777,12 +1777,16 @@ int serve(Session& ss) {
     engine.trim();
     const bool extra_conv_info =
         engine.checkpoint_bf16() || ss.flags.o.park_checkpoints > 0 || !ss.conv_cache_dir.empty();
-    std::printf("INFO context=%d expert_slots=%d expert_cache_mib=%lld pool_workers=%d conversation_cache_mib=%lld "
+    const int total_experts = engine.total_experts();
+    const int cached_experts = engine.cached_experts();
+    std::printf("INFO context=%d expert_slots=%d experts=%d all_cached=%d expert_cache_mib=%lld pool_workers=%d conversation_cache_mib=%lld "
                 "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_elastic=1 "
                 "batch_slots=%d slot_cache=%d co_read=%d sessions=1 vision_shm=1 bin_tok=1 logit_bias=1 pinned_tokens=%lld pinned_slots=%zu "
                 "shared_prefix_mib=%lld prefix_at=%d prefill_cache_bias=%.6g prefill_cache_bias_max=%d prefill_prefetch=%d "
                 "engine=" STRATA_VERSION,
-                engine.max_context(), engine.cached_experts(), (long long) (engine.cached_gib() * 1024.0),
+                engine.max_context(), cached_experts, total_experts,
+                (total_experts > 0 && cached_experts >= total_experts) ? 1 : 0,
+                (long long) (engine.cached_gib() * 1024.0),
                 engine.threads(), (long long) ss.flags.o.park_mib, ss.flags.o.park_slots, ss.flags.min_free_mib,
                 engine.reserve_mib(), (long long) engine.vram_free_mib(), (int) slots.size(),
                 !slots.empty() ? 1 : 0, !slots.empty() && engine.co_reads() ? 1 : 0, (long long) ss.kept.pinned_tokens(),
@@ -2160,9 +2164,12 @@ int serve(Session& ss) {
                                      "(%.2f of %.2f GiB), %lld MiB free now, in %.0f ms\n",
                              engine.reserve_mib(), before, engine.cached_experts(), engine.full_experts(),
                              engine.cached_gib(), engine.full_gib(), free_mib, ms_since(t0));
-                std::printf("VRAM reserve_mib=%d expert_slots=%d expert_slots_full=%d expert_cache_mib=%lld "
+                const int total_exp = engine.total_experts();
+                const int cached_exp = engine.cached_experts();
+                std::printf("VRAM reserve_mib=%d expert_slots=%d expert_slots_full=%d experts=%d all_cached=%d expert_cache_mib=%lld "
                             "expert_cache_full_mib=%lld vram_free_mib=%lld prompt_chunk=%d\n",
-                            engine.reserve_mib(), engine.cached_experts(), engine.full_experts(),
+                            engine.reserve_mib(), cached_exp, engine.full_experts(), total_exp,
+                            (total_exp > 0 && cached_exp >= total_exp) ? 1 : 0,
                             (long long) (engine.cached_gib() * 1024.0), (long long) (engine.full_gib() * 1024.0),
                             free_mib, engine.max_rows());
             } catch (const std::exception& e) {
@@ -2944,6 +2951,10 @@ void usage() {
                  "                         used most lately; the rest stay in the file cache for other programs to take,\n"
                  "                         and are read back when a token needs them (default: all of them when they\n"
                  "                         fit in the RAM that is free, else what is free less 4 GiB; -1: all of them)\n"
+                 "  --pool-uncached        opt-in: read cold experts outside VRAM into the bounded RAM pool bypassing\n"
+                 "                         the OS file cache (F_NOCACHE on macOS, O_DIRECT on Linux) and give 100%% of\n"
+                 "                         --ram-experts-mib to pool_ (0 to kept_ mmap; --no-pool-uncached turns it off;\n"
+                 "                         STRATA_POOL_UNCACHED=1 overrides; pair with --ram-experts-mib N)\n"
                  "  --lock-experts         keep the experts outside VRAM in RAM, so the system cannot give it to other\n"
                  "                         programs: with --ram-experts-mib N, pins up to N MiB (clamped to safe RAM)\n"
                  "                         into --cold-lut / pool; else pins into pinned memory or locked file pages\n"
@@ -3261,6 +3272,8 @@ int main(int argc, char** argv) {
         else if (a == "--expert-swaps") o.expert_swaps = std::atoi(val());
         else if (a == "--swap-adaptive") o.swap_adaptive = true;
         else if (a == "--ram-experts-mib") o.ram_experts_mib = std::atoll(val());
+        else if (a == "--pool-uncached") o.pool_uncached = true;
+        else if (a == "--no-pool-uncached") o.pool_uncached = false;
         else if (a == "--tail-skip") o.tail_skip = std::atoi(val());
         else if (a == "--defer-rank") {
             const std::string v = val();
@@ -3548,10 +3561,24 @@ int main(int argc, char** argv) {
                          strata::quant::tmac_isa_name(strata::quant::tmac_best_isa()), engine.cold_lut_experts(),
                          engine.cold_lut_repack_s(), engine.cold_lut_orig_gib(), engine.cold_lut_gib(), saved_pct);
         }
-        if (engine.ram_experts_mib() >= 0)
-            std::fprintf(stderr, "strata-poly: %lld MiB of RAM for the %.1f GiB of experts outside VRAM; the others "
-                                 "come from the file cache when a token needs them (--ram-experts-mib, -1 for all)\n",
-                         (long long) engine.ram_experts_mib(), engine.outside_gib());
+        if (engine.ram_experts_mib() >= 0) {
+            if (engine.pool_uncached()) {
+                std::fprintf(stderr,
+                             "strata-poly: %lld MiB of RAM for the %.1f GiB of experts outside VRAM "
+                             "(uncached pool=%zu MiB, kept=0 MiB; cold misses bypass OS file cache via %s)\n",
+                             (long long) engine.ram_experts_mib(), engine.outside_gib(), engine.pool_mib(),
+#if defined(__APPLE__)
+                             "F_NOCACHE"
+#else
+                             "O_DIRECT"
+#endif
+                );
+            } else {
+                std::fprintf(stderr, "strata-poly: %lld MiB of RAM for the %.1f GiB of experts outside VRAM; the others "
+                                     "come from the file cache when a token needs them (--ram-experts-mib, -1 for all)\n",
+                             (long long) engine.ram_experts_mib(), engine.outside_gib());
+            }
+        }
         if (o.cache_bias > 0)
             std::fprintf(stderr, "strata-poly: cache bias %.2f: a token that comes a few at a time routes with %.2f "
                                  "added to the score of each expert in VRAM; the weights stay the router's own\n",

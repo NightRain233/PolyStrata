@@ -659,11 +659,15 @@ def prompt_tokens_seen(prompt_tokens: int, last: dict) -> int:
 
 
 def carry_leg(carry: dict, leg: dict) -> None:
-    """#1869: a request that decoded in a batch slot and went back to the solo path ends with the solo path's DONE, which
-    replaces the engine's figures: keep the slot leg's decode time, tokens and prompt figures to add to it."""
+    """#1869: a request that decoded in a batch slot and went back to the solo path (or yielded a decode quantum)
+    ends with a later leg's DONE/BDONE, which replaces the engine's figures: keep the earlier leg's decode time,
+    tokens, draft counts and prompt figures to add to it."""
     for key in ("decode_ms", "generated"):
         previous, value = carry.get(key, 0), leg.get(key)
         carry[key] = previous + value if previous is not None and value is not None else None
+    for key in ("drafts_offered", "drafts_accepted"):
+        if leg.get(key) is not None:
+            carry[key] = int(carry.get(key) or 0) + int(leg[key])
     carry.setdefault("prompt_ms", float(leg.get("prompt_ms") or 0.0))
     if leg.get("prompt_read") is not None:
         carry.setdefault("prompt_read", int(leg["prompt_read"]))
@@ -671,11 +675,14 @@ def carry_leg(carry: dict, leg: dict) -> None:
 
 def add_carry(carry: dict, last: dict) -> dict:
     """The request's totals: the earlier legs' decode time and tokens plus the final one's; the prompt figures of the leg
-    that read the prompt (the solo continuation reads next to nothing)."""
+    that read the prompt (the solo/quantum continuation reads next to nothing)."""
     out = {**last, "prompt_ms": max(float(last.get("prompt_ms") or 0.0), carry.get("prompt_ms", 0.0))}
     for key in ("decode_ms", "generated"):
         previous, value = carry.get(key, 0), last.get(key)
         out[key] = previous + value if previous is not None and value is not None else None
+    for key in ("drafts_offered", "drafts_accepted"):
+        if key in carry:
+            out[key] = int(carry[key]) + int(last.get(key) or 0)
     if "prompt_read" in carry:
         out["prompt_read"] = carry["prompt_read"]
     return out

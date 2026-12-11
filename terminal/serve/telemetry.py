@@ -1686,6 +1686,109 @@ class _CpuRamFallback:
             return None, None
 
 
+_DARWIN_LIBC = None
+
+
+def _darwin_libc():
+    global _DARWIN_LIBC
+    if _DARWIN_LIBC is None:
+        _DARWIN_LIBC = ctypes.CDLL("/usr/lib/libSystem.dylib")
+    return _DARWIN_LIBC
+
+
+def read_swap(ps=None, *, platform=None, meminfo="/proc/meminfo", lib=None) -> tuple[int | None, int | None]:
+    """(swap_used_bytes, swap_total_bytes), or (None, None) when unavailable.
+
+    Uses `psutil.swap_memory()` when `ps` is provided; without `psutil`, falls back to macOS `vm.swapusage`
+    (struct xsw_usage via sysctlbyname) or Linux `/proc/meminfo` (SwapTotal / SwapFree)."""
+    if ps is not None:
+        try:
+            sm = ps.swap_memory()
+            used, total = int(sm.used), int(sm.total)
+            if used < 0 or total < 0:
+                return None, None
+            return used, total
+        except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+            return None, None
+    plat = sys.platform if platform is None else platform
+    if plat == "darwin":
+        try:
+            libc = lib or _darwin_libc()
+            buf = ctypes.create_string_buffer(32)
+            size = ctypes.c_size_t(len(buf))
+            if libc.sysctlbyname(b"vm.swapusage", buf, ctypes.byref(size), None, ctypes.c_size_t(0)) != 0:
+                return None, None
+            if size.value < 24:
+                return None, None
+            if size.value >= 32:
+                total, _avail, used, _pagesize, _encrypted = struct.unpack("<QQQII", buf.raw[:32])
+            else:
+                total, _avail, used = struct.unpack_from("<QQQ", buf.raw, 0)
+            return int(used), int(total)
+        except (OSError, AttributeError, ValueError, TypeError, struct.error):
+            return None, None
+    if plat.startswith("linux"):
+        total_kb = free_kb = None
+        try:
+            with open(meminfo, encoding="ascii", errors="replace") as fh:
+                for line in fh:
+                    k, _, v = line.partition(":")
+                    if k == "SwapTotal":
+                        parts = v.split()
+                        if parts:
+                            total_kb = int(parts[0])
+                    elif k == "SwapFree":
+                        parts = v.split()
+                        if parts:
+                            free_kb = int(parts[0])
+                    if total_kb is not None and free_kb is not None:
+                        break
+        except (OSError, ValueError):
+            return None, None
+        if total_kb is None or free_kb is None or total_kb < 0 or free_kb < 0:
+            return None, None
+        return max(0, total_kb - free_kb) * 1024, total_kb * 1024
+    return None, None
+
+
+def read_memory_pressure(*, platform=None, psi_path="/proc/pressure/memory", lib=None) -> str | None:
+    """OS memory pressure level: "normal", "warn", "critical", or None when unavailable.
+
+    On macOS: `kern.memorystatus_vm_pressure_level` (1 -> normal, 2 -> warn, 4 -> critical).
+    On Linux: `/proc/pressure/memory` (`some avg10`: >= 25.0 -> critical, >= 5.0 -> warn, else normal)."""
+    plat = sys.platform if platform is None else platform
+    if plat == "darwin":
+        try:
+            libc = lib or _darwin_libc()
+            lvl = ctypes.c_uint32(0)
+            size = ctypes.c_size_t(ctypes.sizeof(lvl))
+            if libc.sysctlbyname(b"kern.memorystatus_vm_pressure_level", ctypes.byref(lvl),
+                                 ctypes.byref(size), None, ctypes.c_size_t(0)) != 0:
+                return None
+            if size.value < ctypes.sizeof(lvl):
+                return None
+            return {1: "normal", 2: "warn", 4: "critical"}.get(lvl.value)
+        except (OSError, AttributeError, ValueError, TypeError):
+            return None
+    if plat.startswith("linux"):
+        try:
+            with open(psi_path, encoding="ascii", errors="replace") as fh:
+                for line in fh:
+                    if line.startswith("some "):
+                        m = re.search(r"\bavg10=([0-9]+(?:\.[0-9]+)?)\b", line)
+                        if m:
+                            avg10 = float(m.group(1))
+                            if avg10 >= 25.0:
+                                return "critical"
+                            if avg10 >= 5.0:
+                                return "warn"
+                            return "normal"
+        except (OSError, ValueError):
+            return None
+        return None
+    return None
+
+
 class Cgroup:
     """What a container may use, where that is less than the machine has.  Inside a container /proc and psutil
     describe the host: a pod with 25 CPUs and 120 GB of a 208-thread, 1 TB machine reads 208 and 1 TB, and the CPU
@@ -1880,6 +1983,14 @@ class Telemetry:
             used = cg.ram_used()
             if used is not None:
                 s["ram_used"], s["ram_total"] = used, cg.mem
+        try:
+            s["swap_used"], s["swap_total"] = read_swap(getattr(self, "ps", None))
+        except Exception:  # noqa: BLE001 - swap telemetry must never kill the sampler loop
+            s["swap_used"], s["swap_total"] = None, None
+        try:
+            s["memory_pressure"] = read_memory_pressure()
+        except Exception:  # noqa: BLE001 - memory pressure telemetry must never kill the sampler loop
+            s["memory_pressure"] = None
         s["disk_read_mb"], s["disk_write_mb"] = self._disk()
         if self.extra:
             try:
