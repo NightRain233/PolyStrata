@@ -28,6 +28,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <exception>
 #include <functional>
 #include <map>
 #include <memory>
@@ -1238,6 +1239,33 @@ protected:
                     bool alone, size_t at = 0);
     bool ring_plan(int* half);
     void drop_ring_next();
+    void reset_call_state();
+#if defined(STRATA_GPU_METAL)
+    struct MetalStageJob {
+        const Layer* L = nullptr;
+        int il = -1;
+        unsigned slot = 0;
+        std::vector<int32_t> experts;
+        void* wait_ev = nullptr;
+    };
+    struct MetalStageHalf {
+        int il = -1;
+        std::vector<int32_t> experts;
+        bool matches(int layer_il, const int32_t* ex, int m) const {
+            return il == layer_il && (int) experts.size() == m && std::equal(experts.begin(), experts.end(), ex);
+        }
+        void clear() {
+            il = -1;
+            experts.clear();
+        }
+    };
+    void metal_stage_loop();
+    void metal_stage_launch(const Layer& L, int il, const int32_t* ex, int m, unsigned slot);
+    void metal_stage_wait(unsigned slot);
+    void metal_stage_drain();
+    void metal_stage_clear_halves();
+    void metal_stage_stop();
+#endif
     // The pinned mirror (build_mirror()): the routed experts the card does not hold, in pinned host memory in a
     // card slot's layout.
     void build_mirror();
@@ -1934,6 +1962,22 @@ protected:
     std::vector<int32_t> ring_ahead_;             ///< stage_ring: those experts, in the halves' order
     unsigned ring_held_base_ = 0;                 ///< stage_ring: the half the first of them is in, by parity
     bool metal_stage_ring_ = false;               ///< opt-in Metal UMA ping-pong staging ring (STRATA_METAL_STAGE_RING=1)
+#if defined(STRATA_GPU_METAL)
+    // Metal async double-buffered stage_ worker state (uses stagers_, never workers_).
+    std::mutex mstage_mu_;
+    std::condition_variable mstage_cv_;
+    std::thread mstage_thread_;
+    bool mstage_started_ = false;
+    bool mstage_quit_ = false;
+    std::deque<MetalStageJob> mstage_q_;
+    int mstage_slot_pending_[2] = {0, 0};
+    std::exception_ptr mstage_err_;
+    MetalStageHalf mstage_half_[2];               ///< main thread only: experts resident/in-flight in each half
+    bool mstage_ev_recorded_[2] = {false, false}; ///< main thread only: ev_slot_free_[slot] pending GPU completion
+    bool mstage_need_ev_free_ = false;            ///< main thread only: non-ring moe_rows() used stage_ since last sync
+    int read_next_moe_il_ = -1;                   ///< main thread only: next MoE layer for cross-layer pre-staging on last pack
+    std::vector<StageCopyItem> mstage_order_;     ///< mstage_thread_ only: scratch sort order for metal_stage_copy()
+#endif
     int ring_next_il_ = -1;                       ///< stage_ring: the next layer whose experts are on their way into a
                                                   ///< half (Options::stage_next), or -1
     std::vector<int32_t> ring_next_ahead_;        ///< stage_ring: those experts, in their order

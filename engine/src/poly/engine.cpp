@@ -1198,6 +1198,9 @@ Engine::~Engine() {
     step_way_forget(this);
     next_.reset();
     OnCard here(device_, split_);
+#if defined(STRATA_GPU_METAL)
+    metal_stage_stop();
+#endif
     map_quit_.store(true);
     if (mapper_.joinable()) mapper_.join();
     {
@@ -4299,6 +4302,10 @@ void Engine::resize_card_cache(int mib) {
     std::fill(coming_.begin(), coming_.end(), (uint8_t) 0);
     for (Layer& L : layers_) std::fill(L.slot.begin(), L.slot.end(), nullptr);
     refill_.clear();
+#if defined(STRATA_GPU_METAL)
+    metal_stage_drain();
+    metal_stage_clear_halves();
+#endif
     staged_il_ = -1;
     ring_il_ = -1;
     drop_ring_next();
@@ -4659,6 +4666,10 @@ void Engine::widen_stage(bool two_layers) {
     if (stage_lent_ || wide <= stage_narrow_) return;
     if (up_) ck(cudaStreamSynchronize(cs(up_)), "the expert staging buffer");
     sync_st("the expert staging buffer");
+#if defined(STRATA_GPU_METAL)
+    metal_stage_drain();
+    metal_stage_clear_halves();
+#endif
     drop_ring_next();
     const size_t want = up_to(wide + 256 + kTail, pool_on_ ? pg_ : grain_) - stage_map_.mapped;
     size_t free_b = 0, total_b = 0;
@@ -4714,6 +4725,10 @@ void Engine::narrow_stage() {
     if (stage_lent_) {
         if (up_) ck(cudaStreamSynchronize(cs(up_)), "the expert staging buffer");
         sync_st("the expert staging buffer");
+#if defined(STRATA_GPU_METAL)
+        metal_stage_drain();
+        metal_stage_clear_halves();
+#endif
         drop_ring_next();
         vmm_unmap(stage_map_, stage_narrow_ + 256 + kTail);
         stage_bytes_ = stage_narrow_;
@@ -5406,8 +5421,142 @@ bool Engine::ring_plan(int* half) {
         ring_stride_ = h > 0 ? stride(h) : 0;
     }
     *half = ring_half_;
+#if defined(STRATA_GPU_METAL)
+    return ring_half_ >= 1 && (up_ || metal_stage_ring_ || opt_.stage_ring) && ev_slot_free_[0] && ev_slot_free_[1];
+#else
     return ring_half_ >= 1 && (up_ || metal_stage_ring_) && ev_slot_free_[0] && ev_slot_free_[1];
+#endif
 }
+
+void Engine::reset_call_state() {
+#if defined(STRATA_GPU_METAL)
+    metal_stage_drain();
+    mstage_ev_recorded_[0] = mstage_ev_recorded_[1] = false;
+    mstage_need_ev_free_ = false;
+    read_next_moe_il_ = -1;
+#endif
+    reset_call();
+}
+
+#if defined(STRATA_GPU_METAL)
+void Engine::metal_stage_loop() {
+    lower_background_thread_priority();
+    for (;;) {
+        MetalStageJob job;
+        {
+            std::unique_lock<std::mutex> lk(mstage_mu_);
+            mstage_cv_.wait(lk, [&] { return mstage_quit_ || !mstage_q_.empty(); });
+            if (mstage_q_.empty()) {
+                if (mstage_quit_) return;
+                continue;
+            }
+            job = std::move(mstage_q_.front());
+            mstage_q_.pop_front();
+        }
+        std::exception_ptr err;
+        try {
+            if (job.wait_ev) ck(cudaEventSynchronize((cudaEvent_t) job.wait_ev), "expert staging");
+            const Layer& L = *job.L;
+            const int il = job.il;
+            const int m = (int) job.experts.size();
+            uint8_t* const dst = static_cast<uint8_t*>(gpu::host_view(stage_ + (size_t) job.slot * ring_stride_));
+            metal_stage_copy(L, il, job.experts.data(), m, dst, *stagers_, mstage_order_);
+        } catch (...) {
+            err = std::current_exception();
+        }
+        {
+            std::lock_guard<std::mutex> lk(mstage_mu_);
+            if (err && !mstage_err_) mstage_err_ = err;
+            --mstage_slot_pending_[job.slot];
+        }
+        mstage_cv_.notify_all();
+    }
+}
+
+void Engine::metal_stage_launch(const Layer& L, int il, const int32_t* ex, int m, unsigned slot) {
+    for (Ahead& g : ahead_) {
+        if (g.il < 0) continue;
+        if (g.up) ck(cudaEventSynchronize((cudaEvent_t) g.up), "expert staging");
+        if (g.read) ck(cudaEventSynchronize((cudaEvent_t) g.read), "expert staging");
+        g.il = -1;
+    }
+    if (mstage_need_ev_free_) {
+        if (ev_free_) ck(cudaEventSynchronize((cudaEvent_t) ev_free_), "expert staging");
+        mstage_need_ev_free_ = false;
+        mstage_ev_recorded_[0] = mstage_ev_recorded_[1] = false;
+    }
+    if (!stagers_) stagers_ = std::make_unique<Workers>(metal_stagers_);
+    if (!host_dropped_.empty()) {
+        for (int j = 0; j < m; ++j) clear_host_dropped(il, (size_t) ex[j]);
+    }
+    staged_il_ = -1;
+    ring_il_ = -1;
+    MetalStageJob job;
+    job.L = &L;
+    job.il = il;
+    job.slot = slot;
+    job.experts.assign(ex, ex + m);
+    job.wait_ev = mstage_ev_recorded_[slot] ? ev_slot_free_[slot] : nullptr;
+    mstage_ev_recorded_[slot] = false;
+    mstage_half_[slot].il = il;
+    mstage_half_[slot].experts = job.experts;
+    {
+        std::lock_guard<std::mutex> lk(mstage_mu_);
+        if (!mstage_started_) {
+            mstage_started_ = true;
+            mstage_thread_ = std::thread([this] { metal_stage_loop(); });
+        }
+        ++mstage_slot_pending_[slot];
+        mstage_q_.push_back(std::move(job));
+    }
+    mstage_cv_.notify_one();
+}
+
+void Engine::metal_stage_wait(unsigned slot) {
+    std::exception_ptr err;
+    {
+        std::unique_lock<std::mutex> lk(mstage_mu_);
+        mstage_cv_.wait(lk, [&] { return mstage_slot_pending_[slot] == 0; });
+        err = std::exchange(mstage_err_, nullptr);
+    }
+    std::atomic_thread_fence(std::memory_order_acquire);
+    if (err) std::rethrow_exception(err);
+}
+
+void Engine::metal_stage_drain() {
+    std::exception_ptr err;
+    {
+        std::unique_lock<std::mutex> lk(mstage_mu_);
+        if (mstage_started_) {
+            mstage_cv_.wait(lk, [&] { return mstage_slot_pending_[0] == 0 && mstage_slot_pending_[1] == 0; });
+        }
+        err = std::exchange(mstage_err_, nullptr);
+    }
+    std::atomic_thread_fence(std::memory_order_acquire);
+    if (err && std::uncaught_exceptions() == 0) std::rethrow_exception(err);
+}
+
+void Engine::metal_stage_clear_halves() {
+    mstage_half_[0].clear();
+    mstage_half_[1].clear();
+    mstage_ev_recorded_[0] = mstage_ev_recorded_[1] = false;
+    mstage_need_ev_free_ = false;
+}
+
+void Engine::metal_stage_stop() {
+    std::thread t;
+    {
+        std::lock_guard<std::mutex> lk(mstage_mu_);
+        mstage_quit_ = true;
+        if (mstage_thread_.joinable()) t = std::move(mstage_thread_);
+        mstage_started_ = false;
+    }
+    mstage_cv_.notify_all();
+    if (t.joinable()) t.join();
+    mstage_half_[0].clear();
+    mstage_half_[1].clear();
+}
+#endif
 
 // The follower: an asked-for expert goes from the mapped file to a pinned buffer, and from there to its slot.
 // The file may have to be read for it, which is why this is not the engine's thread.  Two buffers take turns: an
@@ -5534,6 +5683,9 @@ int Engine::adaptive_swap_trade_cap(int base_cap, std::optional<uint64_t> avail_
 // A prompt batch neither counts nor moves anything.  What a prompt routes to says no more about the answer than
 // the profile does, and moving the cache while the prompt was read cost 3% of the reading speed (measured).
 void Engine::follow(int written) {
+#if defined(STRATA_GPU_METAL)
+    metal_stage_drain();
+#endif
     finish_async_loan_return(false);
     {
         std::lock_guard<std::mutex> l(swap_m_);
@@ -11397,6 +11549,10 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
     }
     const size_t step = L.gu_step, down_at = pad((size_t) m * step);
 #if defined(STRATA_GPU_METAL)
+    if (!ring_staging_) {
+        metal_stage_drain();
+        metal_stage_clear_halves();
+    }
     if (ring_staging_ && (ring_stride_ == 0 || (at != 0 && at != ring_stride_)))
         throw std::logic_error("Metal ring staging offset mismatch");
     if (uint8_t* const dst = static_cast<uint8_t*>(gpu::host_view(sb))) {
@@ -11413,6 +11569,7 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
             for (int j = 0; j < m; ++j) clear_host_dropped(il, (size_t) experts[j]);
         if (alone && !stagers_) stagers_ = std::make_unique<Workers>(metal_stagers_);
         metal_stage_copy(L, il, experts, m, dst, alone ? *stagers_ : *workers_, stage_order_);
+        if (!ring_staging_) mstage_need_ev_free_ = (ev_free_ != nullptr);
         return;
     }
 #else
@@ -12365,18 +12522,16 @@ int Engine::select_sme_prefill_experts(const Layer& L, int il, const SmePrefillE
     sme_experts_.clear();
     const int min_rows = sme_env.share >= 0.999f ? 1 : sme_env.min_rows;
     const int target_rows = sme_env.share >= 0.999f ? rr : (int) (sme_env.share * (float) rr);
-    const uint8_t* kept = kept_.empty() ? nullptr : kept_.data() + (size_t) il * n_expert_;
     const auto is_ram_cold = [&](int e) -> bool {
         return !L.slot[(size_t) e] && (pool_has(il, e) != nullptr || mirror(il, e) != nullptr);
     };
     const auto can_read_expert = [&](int e) -> bool {
         if (L.slot[(size_t) e]) return gpu::host_view(L.slot[(size_t) e]) != nullptr;
         if (pool_has(il, e) || mirror(il, e)) return true;
-        if (sme_env.auto_mode) {
-            return L.exp_gate != nullptr && L.exp_up != nullptr && L.exp_down != nullptr;
-        }
-        const bool ram_ok = (!pool_ && opt_.ram_experts_mib < 0 && !bounded_pinned_) || (kept && kept[e]);
-        return ram_ok && L.exp_gate != nullptr && L.exp_up != nullptr && L.exp_down != nullptr;
+        // Under bounded RAM on <= 24 GiB Macs (pool_ active, kept_ sparse), cold experts outside
+        // pool_/kept_ are streamed one expert at a time via read_file() into sme_expert_buf_ after
+        // gpu::metal::submit(), keeping RSS flat without faulting mmap pages.
+        return L.exp_gate != nullptr && L.exp_up != nullptr && L.exp_down != nullptr;
     };
     const bool check_ahead = sme_env.share < 0.999f && n_ahead > 0;
     if (check_ahead) {
@@ -12585,7 +12740,8 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     int ring_n = 0;
 #if defined(STRATA_GPU_METAL)
     const bool split_ok = false;
-    const bool metal_ring = metal_stage_ring_ && ring_plan(&ring_n);
+    const bool metal_ring = (metal_stage_ring_ || opt_.stage_ring) && ring_plan(&ring_n) && stage_ &&
+                            gpu::host_view(stage_) != nullptr;
     const bool ring = metal_ring || (opt_.stage_ring && (ahead || split_ok) && ring_plan(&ring_n));
 #else
     const bool split_ok = Mmq::split_exact((int) L.gu_type, L.mixed() ? n_ff_exp_ : 2 * n_ff_exp_) &&
@@ -12724,11 +12880,42 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         }
     }
     int n_early = 0;   // the ring's rounds copied already
-    if (early && ring) {
 #if defined(STRATA_GPU_METAL)
-        if (metal_ring && !ring_mine)
-            ck(gpu::metal::submit(cs(st_)), "expert staging");
+    if (metal_ring) {
+        // Metal async double-buffered staging: kick off missing L.ahead halves in the background ONLY into
+        // halves that do not already hold another round of this same layer `il` (preserving hot pack-to-pack
+        // resident hits when n_round >= 3).
+        if (n_ahead > 0) {
+            const int m_chunk[2] = {std::min(ring_n, n_ahead), std::max(0, std::min(ring_n, n_ahead - ring_n))};
+            const int32_t* p_chunk[2] = {L.ahead.data(), L.ahead.data() + ring_n};
+            bool chunk_present[2] = {false, false};
+            bool slot_used[2] = {mstage_half_[0].il == il, mstage_half_[1].il == il};
+            for (int c = 0; c < 2; ++c) {
+                if (m_chunk[c] <= 0) continue;
+                for (int s = 0; s < 2; ++s) {
+                    if (mstage_half_[s].matches(il, p_chunk[c], m_chunk[c])) {
+                        chunk_present[c] = true;
+                        slot_used[s] = true;
+                        break;
+                    }
+                }
+            }
+            bool submitted = false;
+            for (int c = 0; c < 2; ++c) {
+                if (m_chunk[c] <= 0 || chunk_present[c]) continue;
+                const int dst_slot = !slot_used[0] ? 0 : (!slot_used[1] ? 1 : -1);
+                if (dst_slot < 0) break;
+                if (!submitted) {
+                    ck(gpu::metal::submit(cs(st_)), "expert staging");
+                    submitted = true;
+                }
+                metal_stage_launch(L, il, p_chunk[c], m_chunk[c], (unsigned) dst_slot);
+                slot_used[dst_slot] = true;
+            }
+        }
+    } else
 #endif
+    if (early && ring) {
         for (int c = 0; c * ring_n < n_ahead; ++c, ++n_early)
             if (!ring_have)
                 ring_copy(L, L.ahead.data() + (size_t) c * ring_n, std::min(ring_n, n_ahead - c * ring_n),
@@ -13181,11 +13368,10 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     const auto card = [&] {
         std::vector<char> ring_sent;
         const auto round_rows = [&](int r) { return round_row_[(size_t) r + 1] - round_row_[(size_t) r]; };
-        if (ring) {
+        if (ring && !metal_ring) {
             ring_sent.assign((size_t) n_round, 0);
             for (int c = 0; c < n_early && c < n_round; ++c) ring_sent[(size_t) c] = 1;
-            if (!metal_ring)
-                for (int c = n_early; c < std::min(2, n_round); ++c)
+            for (int c = n_early; c < std::min(2, n_round); ++c)
                     if (round_rows(c) > 0) {
                         ring_copy(L, group_.data() + round_[(size_t) c], round_[(size_t) c + 1] - round_[(size_t) c],
                                   (ring_base + (unsigned) c) & 1u, n_cpu > 0);
@@ -13278,6 +13464,168 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                           d_cb + (size_t) r.c * cb_row + r.j, d_place, rc, r.most, dx_, n_embd_, st_);
         }
         if (guard && rc > 0) scale_rows(dx_, n_embd_, n_embd_, rc, d_place, hf_, false, st_);
+
+#if defined(STRATA_GPU_METAL)
+        if (metal_ring) {
+            holds = -1;
+            struct RingStep {
+                int r;
+                unsigned slot;
+                bool needs_stage;
+            };
+            int hit_round[2] = {-1, -1};
+            std::vector<int> round_slot((size_t) n_round, -1);
+            for (int s = 0; s < 2; ++s) {
+                if (mstage_half_[s].il != il) continue;
+                for (int r = 0; r < n_round; ++r) {
+                    if (round_slot[(size_t) r] >= 0) continue;
+                    const int g0 = round_[(size_t) r], m = round_[(size_t) r + 1] - g0;
+                    if (mstage_half_[s].matches(il, group_.data() + g0, m)) {
+                        hit_round[s] = r;
+                        round_slot[(size_t) r] = s;
+                        break;
+                    }
+                }
+            }
+            std::vector<RingStep> order;
+            order.reserve((size_t) n_round);
+            // 1. Schedule resident / already-in-flight rounds first (smaller row count first frees its half
+            //    earlier so the longer resident round overlaps async staging of the next cold round).
+            int res_slots[2], n_res = 0;
+            for (int s = 0; s < 2; ++s) {
+                if (hit_round[s] >= 0 && round_rows(hit_round[s]) > 0) res_slots[n_res++] = s;
+            }
+            if (n_res == 2 && round_rows(hit_round[res_slots[1]]) < round_rows(hit_round[res_slots[0]])) {
+                std::swap(res_slots[0], res_slots[1]);
+            }
+            for (int i = 0; i < n_res; ++i) {
+                const int s = res_slots[i];
+                order.push_back({hit_round[s], (unsigned) s, false});
+            }
+            // 2. Schedule remaining non-resident rounds with rows > 0, alternating halves.
+            unsigned next_slot = (n_res == 2) ? (unsigned) res_slots[0]
+                                 : (n_res == 1) ? (unsigned) (1 - res_slots[0])
+                                                : 0u;
+            for (int r = 0; r < n_round; ++r) {
+                if (round_slot[(size_t) r] >= 0 || round_rows(r) <= 0) continue;
+                order.push_back({r, next_slot, true});
+                next_slot ^= 1u;
+            }
+            // 3. Kick off the first non-resident round for each half that has no prior resident round blocking it,
+            //    and submit cached-expert GPU compute immediately so background staging overlaps GPU execution.
+            bool launched_any = false;
+            for (unsigned s = 0; s < 2; ++s) {
+                for (const RingStep& st : order) {
+                    if (st.slot != s) continue;
+                    if (st.needs_stage) {
+                        const int g0 = round_[(size_t) st.r], m = round_[(size_t) st.r + 1] - g0;
+                        if (!launched_any) {
+                            ck(gpu::metal::submit(cs(st_)), "expert staging");
+                            launched_any = true;
+                        }
+                        metal_stage_launch(L, il, group_.data() + g0, m, s);
+                    }
+                    break;
+                }
+            }
+            if (!launched_any && !order.empty() && rc > 0) {
+                ck(gpu::metal::submit(cs(st_)), "expert staging");
+            }
+            // 4. Execute each round in order; right after encoding & submitting round `idx` on `slot`, launch
+            //    async staging for the next round targeting `slot` (waiting on ev_slot_free_[slot]).
+            for (size_t idx = 0; idx < order.size(); ++idx) {
+                const int r = order[idx].r;
+                const unsigned slot = order[idx].slot;
+                const int g0 = round_[(size_t) r], m = round_[(size_t) r + 1] - g0;
+                const size_t down_at = pad((size_t) m * step);
+                const int r0 = round_row_[(size_t) r], rows = round_row_[(size_t) r + 1] - r0;
+                const uint8_t* const sb = stage_ + (size_t) slot * ring_stride_;
+                metal_stage_wait(slot);
+                int most = 0;
+                for (int g = g0; g < g0 + m; ++g) most = std::max(most, rows_of(g));
+                const auto each_class = [&](auto&& launch) {
+                    if (n_tile == 1) return launch(0, most);
+                    for (int k = 0; k < n_tile; ++k) {
+                        int top = 0;
+                        for (int g = g0; g < g0 + m; ++g)
+                            if (tile_of(rows_of(g)) == k) top = std::max(top, rows_of(g));
+                        if (top > 0) launch(k, top);
+                    }
+                };
+                each_class([&](int k, int top) {
+                    const int32_t* b =
+                        n_tile == 1 ? d_bounds + g0 : d_tb + (size_t) k * tile_row + (size_t) (g0 - n_cached + r);
+                    mmq_->mul(sb, gt, gu_rows, n_embd_, step, m, mq_, b, iota_, q_rows, top, gu_, ff2, st_, tok_of);
+                    up_mul(sb, step, m, b, top);
+                });
+                ExpertScales er = es;
+                if (er.ids) er.ids += r0;
+                if (fused) {
+                    swiglu_clamp_i8_rows(gu_ + (size_t) r0 * ff2, mq2_, n_ff_exp_, rows, limit, st_, &er);
+                } else {
+                    bool act_half = false;
+                    if (!guard) {
+                        if (situ_beta_ > 0)
+                            act_half = situ_half_rows(gu_ + (size_t) r0 * ff2, mq2_, n_ff_exp_, rows, situ_beta_,
+                                                      situ_lb_, st_, &er);
+                        else if (gelu_)
+                            act_half = geglu_half_rows(gu_ + (size_t) r0 * ff2, mq2_, n_ff_exp_, rows, st_, &er);
+                        else
+                            act_half = swiglu_clamp_half_rows(gu_ + (size_t) r0 * ff2, mq2_, n_ff_exp_, rows, limit,
+                                                              st_, &er);
+                    }
+                    if (!act_half) {
+                        if (situ_beta_ > 0)
+                            situ_rows(gu_ + (size_t) r0 * ff2, hx_ + (size_t) r0 * ff, n_ff_exp_, rows, situ_beta_,
+                                      situ_lb_, st_, nullptr, &er);
+                        else if (gelu_)
+                            geglu_rows(gu_ + (size_t) r0 * ff2, hx_ + (size_t) r0 * ff, n_ff_exp_, rows, st_, &er);
+                        else
+                            swiglu_clamp_rows(gu_ + (size_t) r0 * ff2, hx_ + (size_t) r0 * ff, n_ff_exp_, rows, limit,
+                                              st_, &er);
+                        if (guard) guard_half_sums(hx_ + (size_t) r0 * ff, ff, n_ff_exp_, rows, hf_ + r0, st_);
+                        Mmq::quantize(hx_ + (size_t) r0 * ff, nullptr, mq2_, dt, ff, ff, rows, st_);
+                    }
+                }
+                each_class([&](int k, int top) {
+                    const int32_t* b = (n_tile == 1 ? d_rel + (g0 - n_cached + r)
+                                                    : d_tb + (size_t) (n_tile + k) * tile_row + (size_t) (g0 - n_cached + r));
+                    mmq_->mul(sb + down_at, dt, n_embd_, ff, L.d_bytes, m, mq2_, b, d_place + r0, rows, top, dx_,
+                              n_embd_, st_);
+                });
+                if (guard) scale_rows(dx_, n_embd_, n_embd_, rows, d_place + r0, hf_ + r0, false, st_);
+                ck(cudaEventRecord((cudaEvent_t) ev_slot_free_[slot], cs(st_)), "expert staging");
+                mstage_ev_recorded_[slot] = true;
+                ck(gpu::metal::submit(cs(st_)), "expert staging");
+                for (size_t nxt = idx + 1; nxt < order.size(); ++nxt) {
+                    if (order[nxt].slot == slot) {
+                        const int nr = order[nxt].r;
+                        const int ng0 = round_[(size_t) nr], nm = round_[(size_t) nr + 1] - ng0;
+                        metal_stage_launch(L, il, group_.data() + ng0, nm, slot);
+                        break;
+                    }
+                }
+            }
+            // 5. Cross-layer pre-staging on the last pack of layer `il`: overlap next MoE layer's Round 0 into the
+            //    inactive half `1 - order.back().slot` while GPU finishes this layer's final round + next layer head.
+#if defined(STRATA_HAS_METAL_SME)
+            const bool skip_cross_layer = sme_active;
+#else
+            const bool skip_cross_layer = false;
+#endif
+            if (read_next_moe_il_ >= 0 && !skip_cross_layer && !order.empty() && ahead) {
+                const unsigned other = order.back().slot ^ 1u;
+                Layer& Lnext = layers_[(size_t) read_next_moe_il_];
+                plan_ahead(Lnext, read_next_moe_il_);
+                const int m0 = std::min(ring_n, (int) Lnext.ahead.size());
+                if (m0 > 0 && !mstage_half_[other].matches(read_next_moe_il_, Lnext.ahead.data(), m0)) {
+                    metal_stage_launch(Lnext, read_next_moe_il_, Lnext.ahead.data(), m0, other);
+                }
+            }
+            ck(cudaEventRecord((cudaEvent_t) ev_free_, cs(st_)), "expert staging");
+            return;
+        }
+#endif
 
         // The round the buffer holds goes first and is not copied.  If it holds none of this call's, the experts
         // that go ahead are copied last, so the next call finds them.  The order does not change a round's launches.
@@ -13934,7 +14282,13 @@ void Engine::run(const int32_t* tokens, int n) {
     sync_st("eval");
     moe_left_ = false;
     moe_left_scale_ = nullptr;
-    reset_call();
+    reset_call_state();
+#if defined(STRATA_GPU_METAL)
+    struct MetalStageRunGuard {
+        Engine& e;
+        ~MetalStageRunGuard() { e.metal_stage_drain(); }
+    } metal_stage_run_guard{*this};
+#endif
     // Greedy answers have to be a function of the request alone: which experts take the GPU path and which the
     // CPU one decides a layer's sums to the last bit (the two paths add in different orders), so the cache's
     // state at the first layer may not depend on whether an upload happened to have finished.  Every expert on
@@ -14772,7 +15126,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     sync_st("step");
     moe_left_ = false;
     moe_left_scale_ = nullptr;
-    reset_call();
+    reset_call_state();
     if (n_swap_ > 0) follow(R);
     tok_ = rtok.data();
     windowed_ = false;
@@ -15856,7 +16210,7 @@ bool Engine::try_eval_full_graph(const int32_t* tokens, bool picks) {
     if (!was_synced) sync_st("eval");
     moe_left_ = false;
     moe_left_scale_ = nullptr;
-    reset_call();
+    reset_call_state();
     lock_settle();
     if (!card_moe(1)) return false;
 
@@ -16350,8 +16704,8 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     sync_st("read");
     struct ResetCallGuard {
         Engine& e;
-        explicit ResetCallGuard(Engine& eng) : e(eng) { e.reset_call(); }
-        ~ResetCallGuard() { e.reset_call(); }
+        explicit ResetCallGuard(Engine& eng) : e(eng) { e.reset_call_state(); }
+        ~ResetCallGuard() { e.reset_call_state(); }
     } reset_call_guard(*this);
     lock_settle();
     settle_swaps();
@@ -16440,6 +16794,18 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             }
             if (k == 0 && il < n_layer_ && cross_layer_prefetch)
                 prefetch_layer_cold_experts(il);
+#if defined(STRATA_GPU_METAL)
+            int layer_next_moe = -1;
+            if (n_co == 0 && il < n_layer_) {
+                const int lim = std::min(hi_, n_layer_);
+                for (int j = il + 1; j < lim; ++j) {
+                    if (layers_[(size_t) j].moe) {
+                        layer_next_moe = j;
+                        break;
+                    }
+                }
+            }
+#endif
             for (int p = 0; p < n_packs; ++p) {
                 const Pack& pk = packs_[(size_t) p];
                 if (host) ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_in_[p % 2], 0), "read");
@@ -16456,7 +16822,13 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                         tok_ = call.tok;
                         if (il < n_layer_) {
                             ring_last_call_ = p == n_packs - 1 && c == pk.first + pk.n - 1;
+#if defined(STRATA_GPU_METAL)
+                            read_next_moe_il_ = ring_last_call_ ? layer_next_moe : -1;
+#endif
                             layer(il, call.m);
+#if defined(STRATA_GPU_METAL)
+                            read_next_moe_il_ = -1;
+#endif
                             ring_last_call_ = false;
                         } else {
                             if (draft_h_from_residual()) {
@@ -16583,7 +16955,7 @@ bool Engine::read_groups(const Mark* marks, int n_marks, const std::function<boo
     g = std::max(g, 1);
     moe_left_ = false;
     moe_left_scale_ = nullptr;
-    reset_call();
+    reset_call_state();
     int visits = 0;
     for (int il = lo_; il < hi_; il = next_layer(il)) ++visits;
     const int groups = (n_calls + g - 1) / g, steps = groups * visits;
@@ -16596,7 +16968,7 @@ bool Engine::read_groups(const Mark* marks, int n_marks, const std::function<boo
         shared_ahead_ = false;
         moe_left_ = false;
         moe_left_scale_ = nullptr;
-        reset_call();
+        reset_call_state();
     };
     try {
         for (int k = 0; k < groups; ++k) {

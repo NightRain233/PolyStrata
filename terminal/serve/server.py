@@ -550,6 +550,96 @@ def configured_pin_dir(cfg: dict) -> str | None:
     return None
 
 
+def _strip_arg_flag(args: list[str], flag: str) -> list[str]:
+    """Remove all occurrences of `flag VALUE` and `flag=VALUE` from an engine argv list."""
+    out: list[str] = []
+    prefix = flag + "="
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == flag:
+            i += 2 if i + 1 < len(args) else 1
+            continue
+        if isinstance(tok, str) and tok.startswith(prefix):
+            i += 1
+            continue
+        out.append(tok)
+        i += 1
+    return out
+
+
+def _arg_flag_value(args: list[str], flag: str) -> tuple[bool, str | None]:
+    """Return `(present, last_value)` for `flag` in an engine argv list; `last_value` is None if dangling."""
+    found = False
+    val: str | None = None
+    prefix = flag + "="
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == flag:
+            found = True
+            if i + 1 < len(args):
+                val = str(args[i + 1])
+                i += 2
+            else:
+                val = None
+                i += 1
+            continue
+        if isinstance(tok, str) and tok.startswith(prefix):
+            found = True
+            val = tok[len(prefix):]
+        i += 1
+    return found, val
+
+
+def _cfg_arg_tokens(cfg: dict, args: list[str] | None) -> list[str]:
+    if args is not None:
+        return list(args)
+    out = list(cfg.get("args") or [])
+    ua = cfg.get("user_args")
+    if isinstance(ua, list):
+        out += ua
+    return out
+
+
+def configured_shared_prefix_dir(cfg: dict, args: list[str] | None = None) -> str | None:
+    """Resolved opt-in persistent shared-prefix cache directory from top-level config or engine args."""
+    if "shared_prefix_dir" in cfg:
+        raw = cfg["shared_prefix_dir"]
+        if raw is None or raw == "":
+            return None
+        if not isinstance(raw, str) or not raw.strip():
+            raise ValueError(f'"shared_prefix_dir" must be a directory path, not {raw!r}')
+        return os.path.abspath(raw.strip())
+    found, raw_arg = _arg_flag_value(_cfg_arg_tokens(cfg, args), "--shared-prefix-dir")
+    if found:
+        if raw_arg is None or not raw_arg.strip():
+            raise ValueError('"--shared-prefix-dir" must be a non-empty directory path')
+        return os.path.abspath(raw_arg.strip())
+    return None
+
+
+def effective_shared_prefix_mib(cfg: dict, args: list[str] | None = None) -> int:
+    """Resolved `--shared-prefix-mib` budget from top-level config key (winning over args) or engine args (0 = off)."""
+    if "shared_prefix_mib" in cfg and cfg["shared_prefix_mib"] is not None:
+        raw = cfg["shared_prefix_mib"]
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+            raise ValueError(f'"shared_prefix_mib" must be a whole number >= 0, not {raw!r}')
+        return raw
+    found, raw_arg = _arg_flag_value(_cfg_arg_tokens(cfg, args), "--shared-prefix-mib")
+    if found:
+        if raw_arg is None:
+            raise ValueError('"--shared-prefix-mib" requires a non-negative integer MiB')
+        try:
+            val = int(raw_arg)
+        except (TypeError, ValueError):
+            raise ValueError(f'"--shared-prefix-mib" must be a whole number >= 0, not {raw_arg!r}') from None
+        if val < 0:
+            raise ValueError(f'"--shared-prefix-mib" must be a whole number >= 0, not {raw_arg!r}')
+        return val
+    return 0
+
+
 _INKLING_Q2_RE = re.compile(r"(?:^|[^a-z0-9])q2(?:[_\-.]|$)", re.IGNORECASE)
 
 
@@ -800,6 +890,13 @@ class ConvCacheLog:
     REASONS = (("gave no memory back", "ram_no_progress"), ("physical RAM admission", "ram_floor"),
                ("RAM floor after capture", "ram_after_capture"), ("exceeds available budget", "budget"),
                ("below the", "short"), ("stage CUDA", "estimate"))
+    SP_CAPTURED = re.compile(r"shared prefix cache: captured (\d+) tokens \((\d+) MiB\); slots=(\d+) bytes=(\d+) MiB")
+    SP_INDEXED = re.compile(r"shared prefix cache: indexed (\d+) persisted prefix")
+    SP_SAVED = re.compile(r"shared prefix cache: saved (\d+) tokens to disk")
+    SP_LOADED = re.compile(r"shared prefix cache: loaded (\d+) tokens from disk")
+    SP_CLEARED = re.compile(
+        r"shared prefix cache: cleared (\d+) entries(?:, dehydrated (\d+) disk-backed entries)? \((\d+) MiB\)")
+    SP_SKIPPED = re.compile(r"shared prefix cache: skipped disk (?:save|reload)")
     READ_MAX = 1 << 20                                  # at most the last MiB of new lines per read
 
     def __init__(self):
@@ -808,8 +905,14 @@ class ConvCacheLog:
         self.reset()
 
     def reset(self):
-        self.state = {"parked": 0, "bytes": 0, "evictions": 0, "parks": 0, "restores": 0, "last_event": None,
-                      "last_tokens": None, "last_at": None, "refused": {}, "refused_total": 0, "last_refused": None}
+        self.state = {
+            "parked": 0, "bytes": 0, "evictions": 0, "parks": 0, "restores": 0, "last_event": None,
+            "last_tokens": None, "last_at": None, "refused": {}, "refused_total": 0, "last_refused": None,
+            "shared_prefix": {
+                "captured": 0, "indexed": 0, "disk_saves": 0, "disk_loads": 0, "disk_skips": 0,
+                "cleared": 0, "dehydrated": 0, "slots": 0, "bytes_mib": 0, "last_event": None, "last_tokens": None,
+            },
+        }
 
     def poll(self, path, start) -> dict:
         """The state after the log's new lines; `start` is where the engine's current run began in it.  One poll at a
@@ -817,6 +920,7 @@ class ConvCacheLog:
         with self.lock:
             st = self._poll(path, start)
             st["refused"] = dict(st["refused"])         # a copy: the caller's view does not move with later polls
+            st["shared_prefix"] = dict(st["shared_prefix"])
             return st
 
     def _refused(self, reason: str) -> None:
@@ -846,6 +950,45 @@ class ConvCacheLog:
         self.pos += end
         now = time.time()
         for line in data[:end].decode("utf-8", "replace").splitlines():
+            if "shared prefix cache:" in line:
+                sp = self.state["shared_prefix"]
+                m = self.SP_CAPTURED.search(line)
+                if m:
+                    sp["captured"] += 1
+                    sp["slots"], sp["bytes_mib"] = int(m.group(3)), int(m.group(4))
+                    sp["last_event"], sp["last_tokens"] = "captured", int(m.group(1))
+                    continue
+                m = self.SP_INDEXED.search(line)
+                if m:
+                    cnt = int(m.group(1))
+                    sp["indexed"] += cnt
+                    sp["slots"] = max(sp["slots"], cnt)
+                    sp["last_event"] = "indexed"
+                    continue
+                m = self.SP_SAVED.search(line)
+                if m:
+                    sp["disk_saves"] += 1
+                    sp["last_event"], sp["last_tokens"] = "saved", int(m.group(1))
+                    continue
+                m = self.SP_LOADED.search(line)
+                if m:
+                    sp["disk_loads"] += 1
+                    sp["last_event"], sp["last_tokens"] = "loaded", int(m.group(1))
+                    continue
+                m = self.SP_CLEARED.search(line)
+                if m:
+                    cleared = int(m.group(1))
+                    dehydrated = int(m.group(2) or 0)
+                    sp["cleared"] += cleared
+                    sp["dehydrated"] += dehydrated
+                    sp["bytes_mib"] = 0
+                    sp["slots"] = max(0, sp["slots"] - cleared)
+                    sp["last_event"] = "dehydrated" if dehydrated else "cleared"
+                    continue
+                if self.SP_SKIPPED.search(line):
+                    sp["disk_skips"] += 1
+                    sp["last_event"] = "skipped"
+                continue
             if "conversation cache:" not in line:
                 if self.CLEARED.fullmatch(line):
                     self.state["parked"] = self.state["bytes"] = 0
@@ -5049,6 +5192,20 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         pin_mib = cfg.get("pin_cache_mib")
         if isinstance(pin_mib, int) and not isinstance(pin_mib, bool) and pin_mib > 0 and "--pin-cache-mib" not in args:
             args += ["--pin-cache-mib", str(pin_mib)]
+        has_cfg_sp_mib = "shared_prefix_mib" in cfg and cfg["shared_prefix_mib"] is not None
+        has_cfg_sp_dir = "shared_prefix_dir" in cfg
+        sp_mib = effective_shared_prefix_mib(cfg, args)
+        sp_dir = configured_shared_prefix_dir(cfg, args)
+        if sp_dir and sp_mib <= 0:
+            raise ValueError("--shared-prefix-dir requires --shared-prefix-mib > 0")
+        if has_cfg_sp_mib:
+            args = _strip_arg_flag(args, "--shared-prefix-mib")
+            if sp_mib > 0:
+                args += ["--shared-prefix-mib", str(sp_mib)]
+        if has_cfg_sp_dir:
+            args = _strip_arg_flag(args, "--shared-prefix-dir")
+            if sp_dir:
+                args += ["--shared-prefix-dir", sp_dir]
         ram_exp = cfg.get("ram_experts_mib")
         if isinstance(ram_exp, int) and not isinstance(ram_exp, bool) and ram_exp >= -1 and "--ram-experts-mib" not in args:
             args += ["--ram-experts-mib", str(ram_exp)]
@@ -6058,6 +6215,8 @@ class Service:
         self.pin_dir: str | None = None                   # opt-in named pin dir (--pin-dir / --cache-dir)
         self.cache_dir: str | None = None
         self.pin_cache_mib: int = 0
+        self.shared_prefix_mib: int = 0
+        self.shared_prefix_dir: str | None = None
         self.pin_preempt = threading.Event()              # set while interactive request is pending or running
         self._pin_lock = threading.Lock()
         self.real_requests_pending = 0
@@ -12431,6 +12590,15 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
     except (TypeError, ValueError):
         timeout = BEFORE_LOAD_TIMEOUT_S
         print(f"[strata] \"before_load_timeout_s\" in the config is not a number; using {timeout:g} s", flush=True)
+    sp_cfg = {**cfg}
+    if "shared_prefix_mib" in over:
+        sp_cfg["shared_prefix_mib"] = over["shared_prefix_mib"]
+    if "shared_prefix_dir" in over:
+        sp_cfg["shared_prefix_dir"] = over["shared_prefix_dir"]
+    sp_mib = effective_shared_prefix_mib(sp_cfg)
+    sp_dir = configured_shared_prefix_dir(sp_cfg)
+    if sp_dir and sp_mib <= 0:
+        raise ValueError('"shared_prefix_dir" requires "shared_prefix_mib" > 0')
     return {
         # on unless the command line or the config turns it off (0.2.17: a max_tokens that does not fit is shortened, not a 400)
         "fit_max_tokens": over["fit_max_tokens"] if "fit_max_tokens" in over else cfg.get("fit_max_tokens") is not False,
@@ -12448,6 +12616,8 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
         "pin_dir": over["pin_dir"] if "pin_dir" in over else cfg.get("pin_dir") or None,
         "cache_dir": over["cache_dir"] if "cache_dir" in over else cfg.get("cache_dir") or None,
         "pin_cache_mib": over["pin_cache_mib"] if "pin_cache_mib" in over else number("pin_cache_mib", int, "a whole number of MiB"),
+        "shared_prefix_mib": sp_mib,
+        "shared_prefix_dir": sp_dir,
         "repeat_stop_tokens": rs,
         "reasoning_budget_configured": budget is not None,
         "reasoning_budget_tokens": budget if budget is not None else 0,
@@ -12838,6 +13008,12 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                     help="opt-in cache directory (<dir>/pins holds persisted prefix pins; also \"cache_dir\" in the config)")
     ap.add_argument("--pin-cache-mib", type=int, default=None, metavar="MIB",
                     help="RAM budget in MiB for named pinned prefixes (default 0 = unlimited)")
+    ap.add_argument("--shared-prefix-mib", type=int, default=None, metavar="MIB",
+                    help="opt-in RAM/spill budget in MiB for automatically captured shared prefixes "
+                         "(also \"shared_prefix_mib\" in the config; default 0 = off)")
+    ap.add_argument("--shared-prefix-dir", default=None, metavar="DIR",
+                    help="opt-in directory for persistent shared-prefix KV cache across restarts "
+                         "(requires --shared-prefix-mib > 0; also \"shared_prefix_dir\" in the config)")
     ap.add_argument("--prefill-cache-bias", type=float, default=None, metavar="F",
                     help="opt-in strata-poly short-increment prefill cache bias in [0, 16] (also "
                          "\"prefill_cache_bias\" in the config; default 0 = off)")
@@ -12970,6 +13146,14 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         if a.pin_cache_mib < 0:
             ap.error("--pin-cache-mib must be 0 or more")
         cfg_overrides["pin_cache_mib"] = a.pin_cache_mib
+    if a.shared_prefix_mib is not None:
+        if a.shared_prefix_mib < 0:
+            ap.error("--shared-prefix-mib must be 0 or more")
+        cfg_overrides["shared_prefix_mib"] = a.shared_prefix_mib
+    if a.shared_prefix_dir is not None:
+        if not a.shared_prefix_dir.strip():
+            ap.error("--shared-prefix-dir must be a non-empty directory path")
+        cfg_overrides["shared_prefix_dir"] = a.shared_prefix_dir
     if a.prefill_cache_bias is not None:
         if not math.isfinite(a.prefill_cache_bias) or not 0.0 <= a.prefill_cache_bias <= 16.0:
             ap.error("--prefill-cache-bias must be a finite number in [0, 16]")
@@ -12989,6 +13173,13 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     # (the file was read above, its saved tuning, --parallel, --batch-groups and --split-serve put on it: read again,
     # it lost them, and a server started with --parallel 16 answered one request at a time)
     cfg = {**cfg, **cfg_overrides} if a.config else dict(cfg_overrides)
+    try:
+        _sp_mib = effective_shared_prefix_mib(cfg)
+        _sp_dir = configured_shared_prefix_dir(cfg)
+        if _sp_dir and _sp_mib <= 0:
+            ap.error("--shared-prefix-dir requires --shared-prefix-mib > 0")
+    except ValueError as e:
+        ap.error(str(e))
     if a.config and not cfg.get("pin_dir") and not cfg.get("cache_dir"):
         default_pins = Path(a.config).with_name(Path(a.config).stem + ".pins")
         if default_pins.is_dir() and any(default_pins.glob("*.bin")):
@@ -13057,6 +13248,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         overrides["cache_dir"] = a.cache_dir
     if a.pin_cache_mib is not None:
         overrides["pin_cache_mib"] = a.pin_cache_mib
+    if a.shared_prefix_mib is not None:
+        overrides["shared_prefix_mib"] = a.shared_prefix_mib
+    if a.shared_prefix_dir is not None:
+        overrides["shared_prefix_dir"] = a.shared_prefix_dir
     if a.reasoning_budget_tokens is not None:
         overrides["reasoning_budget_tokens"] = a.reasoning_budget_tokens
     try:
