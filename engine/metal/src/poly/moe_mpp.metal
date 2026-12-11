@@ -5,7 +5,7 @@
 //  2) Direct-dequant COOP_K4 dense FP16 GEMM (poly_mm_k4_f16): fixes short-prompt n<128 & >64 MiB heads.
 //  3) Direct-dequant COOP_K4 verify/batch Q8_1 GEMM (poly_mm_k4_q8): rows=4..16 single, indexed (row_ids),
 //     and multi-matrix (kind==9), per-SG xa[SG][16*32] with ZERO threadgroup_barrier in K loop.
-// Prepended by moe_mpp.cpp with metal_stdlib + strata-quant-common.h (GGML_COMMON_DECL_METAL / IMPL_METAL).
+// Prepended by moe_mpp.cpp with metal_stdlib + strata-quant-common.h (GGML_COMMON_DECL_METAL / IMPL_METAL) + dequant.metal.
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace mpp::tensor_ops;
 
@@ -849,3 +849,140 @@ PM_TYPE(iq3_s, T_IQ3_S)
 PM_TYPE(iq4_nl, T_IQ4_NL)
 PM_TYPE(iq4_xs, T_IQ4_XS)
 PM_TYPE(nvfp4, T_NVFP4)
+
+// ---- 4. Threadgroup-staged MoE prefill GEMMs (poly_moe_gu_tg / poly_moe_down_tg), after mm.metal's poly_mm ----------
+// One threadgroup takes one plan tile (row0, nsub*16 <= TM rows of expert e) and TN outputs.  Per TK values it decodes
+// the TN x TK weights once with dequant.metal's block decoders into threadgroup memory as fp16 (gate and up both for
+// gu), then matmul2d over execution_simdgroups<SG> multiplies the tile's fp16 rows, read where they lie, by them.  The
+// activation tensor ends at the tile's last row and at K, so the slices read nothing past either.
+template <typename Block, int QK, void Deq(device const Block*, short, thread half4x4&)>
+static inline void moe_tg_decode(threadgroup half* wb, device const uchar* w0, ulong row_bytes, int f0, int no,
+                                 int k0, int K, int TN, int TK, ushort tid, int nth) {
+    for (int it = tid; it < TN * (TK / 16); it += nth) {
+        const int n = it / (TK / 16), kk = (it % (TK / 16)) * 16, k = k0 + kk;
+        half4x4 v = half4x4(0.0h);
+        if (f0 + n < no && k < K)
+            Deq(reinterpret_cast<device const Block*>(w0 + ulong(f0 + n) * row_bytes) + k / QK, short((k % QK) / 16), v);
+        threadgroup half4* dst = reinterpret_cast<threadgroup half4*>(wb + n * TK + kk);
+        dst[0] = v[0]; dst[1] = v[1]; dst[2] = v[2]; dst[3] = v[3];
+    }
+}
+
+// dequant.metal's dequantize_q4_K with d / 16 in fp32: ggml's d / 16.h flushes a small block scale's low bits (a
+// subnormal half), which put the MoE parity cases past 5e-3; W8<T_Q4_K> keeps fp32 too.
+template <typename type4x4>
+void dequantize_q4_K_f32d(device const block_q4_K* xb, short il, thread type4x4& reg) {
+    device const uchar* q = xb->qs;
+    short is = (il / 4) * 2;
+    q = q + (il / 4) * 32 + 16 * (il & 1);
+    il = il & 3;
+    const uchar2 sc = get_scale_min_k4_just2(is, il / 2, xb->scales);
+    const float d = il < 2 ? float(xb->d) : float(xb->d) / 16.0f;
+    const float dl = d * sc[0];
+    const float ml = float(xb->dmin) * sc[1];
+    const ushort mask = il < 2 ? 0x0F : 0xF0;
+    for (int i = 0; i < 16; ++i) reg[i / 4][i % 4] = dl * (q[i] & mask) - ml;
+}
+
+template <typename Block, int QK, void Deq(device const Block*, short, thread half4x4&), int TM, int TN, int TK, int SG>
+kernel void poly_moe_gu_tg(constant MoeMppArgs& a [[buffer(0)]],
+                           uint3 tg [[threadgroup_position_in_grid]],
+                           ushort tid [[thread_index_in_threadgroup]]) {
+    if (tg.y >= static_cast<device const uint*>(a.p[4])[0]) return;
+    threadgroup half wg[TN * TK];
+    threadgroup half wu[TN * TK];
+    const int2 tl = static_cast<device const int2*>(a.p[3])[tg.y];
+    const int e = tl.x & 0xFFFF, row0 = tl.y, rows = min(TM, (tl.x >> 16) * 16);
+    const int f0 = int(tg.x) * TN, K = int(a.n_embd), no = int(a.n_ff);
+    device const uchar* device const* table = static_cast<device const uchar* device const*>(a.p[0]);
+    device const uchar* g_base = table[e];
+    device const uchar* u_base = table[e] + a.up_off;
+
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tX(static_cast<device half*>(a.p[1]) + ulong(row0) * ulong(K),
+                                                                dextents<int32_t, 2>(K, rows));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tG(wg, dextents<int32_t, 2>(TK, TN));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tU(wu, dextents<int32_t, 2>(TK, TN));
+    constexpr auto desc = matmul2d_descriptor(TM, TN, TK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<SG>> op;
+    auto mA0 = tX.slice(0, 0);
+    auto accg = op.template get_destination_cooperative_tensor<__tensor_ops_detail::__remove_addrspace_t<decltype(mA0)>,
+                                                               __tensor_ops_detail::__remove_addrspace_t<decltype(tG)>, float>();
+    auto accu = op.template get_destination_cooperative_tensor<__tensor_ops_detail::__remove_addrspace_t<decltype(mA0)>,
+                                                               __tensor_ops_detail::__remove_addrspace_t<decltype(tG)>, float>();
+    for (uint16_t i = 0; i < accg.get_capacity(); ++i)
+        if (accg.is_valid_element(i)) { accg[i] = 0.0f; accu[i] = 0.0f; }
+    for (int k0 = 0; k0 < K; k0 += TK) {
+        moe_tg_decode<Block, QK, Deq>(wg, g_base, a.gu_row, f0, no, k0, K, TN, TK, tid, SG * 32);
+        moe_tg_decode<Block, QK, Deq>(wu, u_base, a.gu_row, f0, no, k0, K, TN, TK, tid, SG * 32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto mA = tX.slice(k0, 0);
+        op.run(mA, tG, accg);
+        op.run(mA, tU, accu);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    device half* HS = static_cast<device half*>(a.p[2]);
+    const bool do_clamp = (a.clamp_limit > 0.0f && isfinite(a.clamp_limit));
+    for (uint16_t i = 0; i < accg.get_capacity(); ++i)
+        if (accg.is_valid_element(i)) {
+            const auto ix = accg.get_multidimensional_index(i);   // (output, row)
+            const int r = ix[1], f = f0 + ix[0];
+            if (r < rows && f < no) {
+                float g = accg[i], u = accu[i];
+                if (do_clamp) { g = min(g, a.clamp_limit); u = clamp(u, -a.clamp_limit, a.clamp_limit); }
+                HS[ulong(row0 + r) * ulong(no) + ulong(f)] = hsat((g / (1.0f + exp(-g))) * u);
+            }
+        }
+}
+
+template <typename Block, int QK, void Deq(device const Block*, short, thread half4x4&), int TM, int TN, int TK, int SG>
+kernel void poly_moe_down_tg(constant MoeMppArgs& a [[buffer(0)]],
+                             uint3 tg [[threadgroup_position_in_grid]],
+                             ushort tid [[thread_index_in_threadgroup]]) {
+    if (tg.y >= static_cast<device const uint*>(a.p[4])[0]) return;
+    threadgroup half wb[TN * TK];
+    const int2 tl = static_cast<device const int2*>(a.p[3])[tg.y];
+    const int e = tl.x & 0xFFFF, row0 = tl.y, rows = min(TM, (tl.x >> 16) * 16);
+    const int f0 = int(tg.x) * TN, K = int(a.n_ff), no = int(a.n_embd);
+    device const uchar* device const* table = static_cast<device const uchar* device const*>(a.p[0]);
+    device const uchar* w_base = table[e] + a.down_off;
+
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tH(static_cast<device half*>(a.p[1]) + ulong(row0) * ulong(K),
+                                                                dextents<int32_t, 2>(K, rows));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tW(wb, dextents<int32_t, 2>(TK, TN));
+    constexpr auto desc = matmul2d_descriptor(TM, TN, TK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<SG>> op;
+    auto mA0 = tH.slice(0, 0);
+    auto acc = op.template get_destination_cooperative_tensor<__tensor_ops_detail::__remove_addrspace_t<decltype(mA0)>,
+                                                              __tensor_ops_detail::__remove_addrspace_t<decltype(tW)>, float>();
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i)
+        if (acc.is_valid_element(i)) acc[i] = 0.0f;
+    for (int k0 = 0; k0 < K; k0 += TK) {
+        moe_tg_decode<Block, QK, Deq>(wb, w_base, a.d_row, f0, no, k0, K, TN, TK, tid, SG * 32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto mA = tH.slice(k0, 0);
+        op.run(mA, tW, acc);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    device float* dx = static_cast<device float*>(a.p[2]);
+    device const int* srt_ent = static_cast<device const int*>(a.p[5]);
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i)
+        if (acc.is_valid_element(i)) {
+            const auto ix = acc.get_multidimensional_index(i);   // (output, row)
+            const int r = ix[1], f = f0 + ix[0];
+            if (r < rows && f < no) {
+                const int ent = srt_ent[row0 + r];
+                if (ent >= 0) dx[ulong(ent) * ulong(no) + ulong(f)] = acc[i];
+            }
+        }
+}
+
+// poly_moe_{gu,down}_tg_<type>_<TM>_<TN>_<TK>_<SG>: the default tile (64,64,64,4), and a 32-row gu form (32,64,64,4).
+#define PM_TG_GU_(name, QK, TM, TN, TK, SG) template [[host_name("poly_moe_gu_tg_" #name "_" #TM "_" #TN "_" #TK "_" #SG)]] kernel decltype(poly_moe_gu_tg<block_##name, QK, dequantize_##name<half4x4>, TM, TN, TK, SG>) poly_moe_gu_tg<block_##name, QK, dequantize_##name<half4x4>, TM, TN, TK, SG>;
+#define PM_TG_DN_(name, QK, TM, TN, TK, SG) template [[host_name("poly_moe_down_tg_" #name "_" #TM "_" #TN "_" #TK "_" #SG)]] kernel decltype(poly_moe_down_tg<block_##name, QK, dequantize_##name<half4x4>, TM, TN, TK, SG>) poly_moe_down_tg<block_##name, QK, dequantize_##name<half4x4>, TM, TN, TK, SG>;
+#define dequantize_q4_K dequantize_q4_K_f32d
+#define PM_TG(name, QK) PM_TG_GU_(name, QK, 64, 64, 64, 4) PM_TG_GU_(name, QK, 32, 64, 64, 4) PM_TG_DN_(name, QK, 64, 64, 64, 4)
+PM_TG(q4_0, 32) PM_TG(q5_0, 32) PM_TG(q5_1, 32) PM_TG(q8_0, 32) PM_TG(nvfp4, 64)
+PM_TG(q2_K, 256) PM_TG(q3_K, 256) PM_TG(q4_K, 256) PM_TG(q5_K, 256) PM_TG(q6_K, 256)
+PM_TG(iq2_xxs, 256) PM_TG(iq2_xs, 256) PM_TG(iq2_s, 256) PM_TG(iq3_xxs, 256) PM_TG(iq3_s, 256)
+PM_TG(iq4_nl, 32) PM_TG(iq4_xs, 256)
+#undef dequantize_q4_K

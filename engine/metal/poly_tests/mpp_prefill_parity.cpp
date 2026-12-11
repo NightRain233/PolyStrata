@@ -370,6 +370,24 @@ int test_moe_mpp(g::Stream s, std::mt19937& rng) {
                         "poly_moe_mpp Q8_0 odd n_ff=288 clamp=2.0");
     bad += run_moe_case(s, rng, 12 /*Q4_K*/, 12 /*Q4_K*/, 64, 8, 256, 256, 8, inf, true, true, true,
                         "poly_moe_mpp_verify_run Q4_K n=8 graph");
+
+    // 3) The threadgroup-staged prefill tiles (poly_moe_{gu,down}_tg, 64-row plan tiles; the gu6/down6 kernels with
+    //    STRATA_METAL_MOE_MPP_TG=0): ~16 rows an expert, hot experts of several 64-row tiles with a 16-row-padded
+    //    tail, n_ff=288 (K and outputs not a multiple of 64), mixed types, graph replay, and a multi-chunk call.
+    bad += run_moe_case(s, rng, 12 /*Q4_K*/, 12 /*Q4_K*/, 256, 8, 256, 256, 512, inf, false, false, false,
+                        "poly_moe_mpp tg Q4_K n=512 spread");
+    bad += run_moe_case(s, rng, 8 /*Q8_0*/, 14 /*Q6_K*/, 256, 8, 256, 256, 512, 1.5f, true, false, false,
+                        "poly_moe_mpp tg Q8_0+Q6_K n=512 skewed clamp=1.5");
+    bad += run_moe_case(s, rng, 21 /*IQ3_S*/, kNvfp4Type, 256, 8, 256, 256, 1024, inf, true, false, false,
+                        "poly_moe_mpp tg IQ3_S+NVFP4 n=1024 skewed");
+    bad += run_moe_case(s, rng, 8 /*Q8_0*/, 8 /*Q8_0*/, 64, 8, 256, 288, 200, 2.0f, true, false, false,
+                        "poly_moe_mpp tg Q8_0 n_ff=288 clamp=2.0");
+    bad += run_moe_case(s, rng, 12 /*Q4_K*/, 14 /*Q6_K*/, 64, 8, 512, 256, 300, inf, true, false, false,
+                        "poly_moe_mpp tg Q4_K+Q6_K n_embd=512");
+    bad += run_moe_case(s, rng, 12 /*Q4_K*/, 13 /*Q5_K*/, 64, 8, 256, 256, 200, inf, false, false, true,
+                        "poly_moe_mpp tg Q4_K+Q5_K n=200 graph");
+    bad += run_moe_case(s, rng, 8 /*Q8_0*/, 8 /*Q8_0*/, 64, 8, 64, 64, 8200, inf, true, false, false,
+                        "poly_moe_mpp tg Q8_0 n=8200 multi-chunk");
     return bad;
 }
 

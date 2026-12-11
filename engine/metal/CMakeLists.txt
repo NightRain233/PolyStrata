@@ -372,6 +372,10 @@ if(STRATA_METAL_POLY)
     add_test(NAME poly_mpp_prefill_parity COMMAND poly_mpp_prefill_parity)
     set_tests_properties(poly_mpp_prefill_parity PROPERTIES
       LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 240)
+    # the same cases on the gu6/down6 prefill kernels (the STRATA_METAL_MOE_MPP_TG=0 rollback)
+    add_test(NAME poly_mpp_prefill_parity_tg0 COMMAND poly_mpp_prefill_parity)
+    set_tests_properties(poly_mpp_prefill_parity_tg0 PROPERTIES
+      LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 240 ENVIRONMENT "STRATA_METAL_MOE_MPP_TG=0")
   endif()
   add_executable(qwen4_gr_fused_metal_test poly_tests/qwen4_gr_fused_metal_test.cpp)
   target_include_directories(qwen4_gr_fused_metal_test PRIVATE ${S}/poly ${_strata_ggml_root}/ggml/include)

@@ -27,6 +27,18 @@ bool env_flag_default0(const char* name) {
     return v && std::string_view(v) == "1";
 }
 
+// STRATA_METAL_MOE_MPP_TG=0 puts metal_moe_mpp_run back on poly_moe_gu6/down6 (A/B); default 1
+bool moe_mpp_tg_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_METAL_MOE_MPP_TG");
+        return !(v && std::string_view(v) == "0");
+    }();
+    return on;
+}
+
+// The threadgroup-staged prefill tile (moe_mpp.metal's poly_moe_{gu,down}_tg): rows, outputs, values a step, SIMD groups
+constexpr uint32_t kTgTM = 64, kTgTN = 64, kTgTK = 64, kTgSG = 4;
+
 int moe_verify_min_rows() {
     const int ov = g_override_moe_min.load(std::memory_order_relaxed);
     if (ov > 0) return std::clamp(ov, 4, 64);
@@ -67,7 +79,8 @@ const char* mpp_type_name(int t) noexcept {
 const std::string& moe_mpp_source() {
     static const std::string src =
         "#include <metal_stdlib>\nusing namespace metal;\n#define GGML_COMMON_DECL_METAL\n#define GGML_COMMON_IMPL_METAL\n" +
-        read_source(STRATA_POLY_QUANT_COMMON) + read_source(STRATA_POLY_MOE_MPP_SOURCE);
+        read_source(STRATA_POLY_QUANT_COMMON) + read_source(STRATA_POLY_DEQUANT_SOURCE) +
+        read_source(STRATA_POLY_MOE_MPP_SOURCE);
     return src;
 }
 
@@ -253,12 +266,12 @@ static size_t align256(size_t n) { return (n + 255ULL) & ~255ULL; }
 bool run_moe_mpp_chunk(const void* const* table, int gu_type, int d_type,
                        size_t up_off, size_t down_off, int n_expert, int n_used,
                        int n_embd, int n_ff, int n, float clamp_limit,
-                       const float* xn, const int32_t* ids, float* dx, void* stream) {
+                       const float* xn, const int32_t* ids, float* dx, void* stream, bool tg) {
     const int64_t n_ent64 = int64_t(n) * int64_t(n_used);
     if (n_ent64 <= 0 || n_ent64 > 65536) return false;
     const uint32_t n_ent = uint32_t(n_ent64);
     const uint32_t avg_r = n_ent / std::max<uint32_t>(1u, uint32_t(n_expert));
-    const uint32_t ms = (n <= 32 || avg_r <= 4u) ? 1u : ((avg_r <= 24u) ? 2u : 4u);
+    const uint32_t ms = tg ? kTgTM / 16u : ((n <= 32 || avg_r <= 4u) ? 1u : ((avg_r <= 24u) ? 2u : 4u));
     const uint32_t block_th = 256u;
     const uint32_t n_blocks = (n_ent + block_th - 1u) / block_th;
     const uint32_t act_exp_max = std::min<uint32_t>(uint32_t(n_expert), n_ent);
@@ -402,11 +415,15 @@ bool run_moe_mpp_chunk(const void* const* table, int gu_type, int d_type,
         const gpu::metal::Access m[5] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W,
                                          gpu::metal::Access::R, gpu::metal::Access::R};
         const size_t sz[5] = {size_t(n_expert) * sizeof(void*), xs_b, hs_b, tiles_b, meta_b};
-        const std::string kname = std::string("poly_moe_gu6_") + mpp_type_name(gu_type) + "_" +
-                                  std::to_string(ms) + "_" + std::to_string(gu_tn) + "_" + std::to_string(gu_sg);
-        const uint32_t gx = (uint32_t(n_ff) + gu_tn * gu_sg - 1u) / (gu_tn * gu_sg);
+        const std::string kname = tg
+            ? std::string("poly_moe_gu_tg_") + mpp_type_name(gu_type) + "_" + std::to_string(kTgTM) + "_" +
+                  std::to_string(kTgTN) + "_" + std::to_string(kTgTK) + "_" + std::to_string(kTgSG)
+            : std::string("poly_moe_gu6_") + mpp_type_name(gu_type) + "_" +
+                  std::to_string(ms) + "_" + std::to_string(gu_tn) + "_" + std::to_string(gu_sg);
+        const uint32_t gx = tg ? (uint32_t(n_ff) + kTgTN - 1u) / kTgTN
+                               : (uint32_t(n_ff) + gu_tn * gu_sg - 1u) / (gu_tn * gu_sg);
         dispatch("poly_moe_mpp", src, kname.c_str(), ma, stream,
-                 {gx, max_tiles, 1u}, gu_sg * 32u, {ma.p, 5, true, table, m, sz, true});
+                 {gx, max_tiles, 1u}, (tg ? kTgSG : gu_sg) * 32u, {ma.p, 5, true, table, m, sz, true});
     }
 
     // 6. poly_moe_down6 (Down -> valid rows scattered directly into dx_)
@@ -436,11 +453,15 @@ bool run_moe_mpp_chunk(const void* const* table, int gu_type, int d_type,
         const gpu::metal::Access m[6] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W,
                                          gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R};
         const size_t sz[6] = {size_t(n_expert) * sizeof(void*), hs_b, dx_b, tiles_b, meta_b, sent_b};
-        const std::string kname = std::string("poly_moe_down6_") + mpp_type_name(d_type) + "_" +
-                                  std::to_string(ms) + "_" + std::to_string(dn_tn) + "_" + std::to_string(dn_sg);
-        const uint32_t gx = (uint32_t(n_embd) + dn_tn * dn_sg - 1u) / (dn_tn * dn_sg);
+        const std::string kname = tg
+            ? std::string("poly_moe_down_tg_") + mpp_type_name(d_type) + "_" + std::to_string(kTgTM) + "_" +
+                  std::to_string(kTgTN) + "_" + std::to_string(kTgTK) + "_" + std::to_string(kTgSG)
+            : std::string("poly_moe_down6_") + mpp_type_name(d_type) + "_" +
+                  std::to_string(ms) + "_" + std::to_string(dn_tn) + "_" + std::to_string(dn_sg);
+        const uint32_t gx = tg ? (uint32_t(n_embd) + kTgTN - 1u) / kTgTN
+                               : (uint32_t(n_embd) + dn_tn * dn_sg - 1u) / (dn_tn * dn_sg);
         dispatch("poly_moe_mpp", src, kname.c_str(), ma, stream,
-                 {gx, max_tiles, 1u}, dn_sg * 32u, {ma.p, 6, true, table, m, sz, true});
+                 {gx, max_tiles, 1u}, (tg ? kTgSG : dn_sg) * 32u, {ma.p, 6, true, table, m, sz, true});
     }
     return true;
 }
@@ -571,7 +592,8 @@ bool metal_moe_mpp_run(const void* const* table, int gu_type, int d_type,
                                              n_embd, n_ff, m, clamp_limit,
                                              xn + size_t(off) * size_t(n_embd),
                                              ids + size_t(off) * size_t(n_used),
-                                             dx + size_t(off) * size_t(n_used) * size_t(n_embd), stream)) {
+                                             dx + size_t(off) * size_t(n_used) * size_t(n_embd), stream,
+                                             metal_detail::moe_mpp_tg_enabled())) {
             return false;
         }
     }
@@ -592,7 +614,7 @@ bool metal_moe_mpp_verify_run(const void* const* table, int gu_type, int d_type,
     if (!gi || !di || (n_embd % gi->blck) != 0 || (n_ff % di->blck) != 0) return false;
 
     return metal_detail::run_moe_mpp_chunk(table, gu_type, d_type, up_off, down_off, n_expert, n_used,
-                                           n_embd, n_ff, n, clamp_limit, xn, ids, dx, stream);
+                                           n_embd, n_ff, n, clamp_limit, xn, ids, dx, stream, false);
 }
 
 }  // namespace strata::poly
