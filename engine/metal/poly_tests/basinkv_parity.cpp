@@ -3357,6 +3357,645 @@ void test_scoped_dirty_sync_and_batched_readback() {
     gpu::free_device(d_k0);
 }
 
+// ---- [T21] Q8_0 GPU hot slab short-context parity vs dense store_q8 + attend/attend_batch ----
+void test_q8_hot_short_context_parity() {
+    std::printf("[T21] Q8_0 GPU hot slab short-context parity vs dense store_q8 + attend/attend_batch...\n");
+    for (int32_t D : {128, 256}) {
+        BasinKvConfig f16_cfg;
+        f16_cfg.n_layers = 1;
+        f16_cfg.n_head_q = 16;
+        f16_cfg.n_head_kv = 2;
+        f16_cfg.head_dim = D;
+        f16_cfg.rope_dim = 64;
+        f16_cfg.block_size = 16;
+        f16_cfg.sink_blocks = 2;
+        f16_cfg.sparse_blocks = 10;
+        f16_cfg.local_blocks = 4; // 256 resident tokens
+        f16_cfg.max_seq_len = 512;
+        f16_cfg.index_mode = BasinIndexMode::kSphereInt4;
+        f16_cfg.host_quant = BasinHostQuant::kWhtInt4;
+        f16_cfg.hot_quant = BasinHotQuant::kF16;
+
+        BasinKvConfig q8_cfg = f16_cfg;
+        q8_cfg.hot_quant = BasinHotQuant::kQ8_0;
+
+        BasinKvPool pool;
+        pool.init(q8_cfg);
+
+        expect_true(pool.hot_quant() == BasinHotQuant::kQ8_0, "t21 hot_quant() == kQ8_0");
+        expect_true(pool.hot_k(0) == nullptr && pool.hot_v(0) == nullptr, "t21 FP16 hot_k/hot_v null in Q8_0 mode");
+        expect_true(pool.hot_k_q8(0) != nullptr && pool.hot_v_q8(0) != nullptr &&
+                        pool.hot_k_scale(0) != nullptr && pool.hot_v_scale(0) != nullptr,
+                    "t21 Q8_0 hot codes/scales non-null");
+        const BasinKvFootprint fp_f16 = basinkv_estimate_footprint(f16_cfg);
+        const BasinKvFootprint fp_q8  = pool.footprint();
+        expect_true(fp_q8.gpu_hot_kv_bytes * 32ULL == fp_f16.gpu_hot_kv_bytes * 17ULL,
+                    "t21 Q8_0 hot slab VRAM is exact 17/32 (-46.875%) of FP16");
+
+        const int32_t Hq = q8_cfg.n_head_q, Hk = q8_cfg.n_head_kv;
+        const size_t kv_stride = static_cast<size_t>(Hk) * static_cast<size_t>(D);
+        const size_t hq_stride = static_cast<size_t>(Hq) * static_cast<size_t>(D);
+        const size_t sc_stride = kv_stride / 32u;
+        const int32_t n_prefill = 160;
+        const int32_t n_decode = 32;
+        const int32_t total = n_prefill + n_decode; // 192 <= 256 resident
+
+        std::mt19937 rng(2600 + D);
+        std::normal_distribution<float> nd(0.0f, 0.9f);
+        std::vector<float> h_k(static_cast<size_t>(total) * kv_stride);
+        std::vector<float> h_v(static_cast<size_t>(total) * kv_stride);
+        std::vector<float> h_q(static_cast<size_t>(total) * hq_stride);
+        for (float& x : h_k) x = nd(rng);
+        for (float& x : h_v) x = nd(rng);
+        for (float& x : h_q) x = nd(rng);
+
+        float *d_k = nullptr, *d_v = nullptr, *d_q = nullptr;
+        float *d_ob = nullptr, *d_or = nullptr, *d_odb = nullptr, *d_odr = nullptr;
+        int8_t *d_rk = nullptr, *d_rv = nullptr;
+        uint16_t *d_rks = nullptr, *d_rvs = nullptr;
+        check_gpu(gpu::malloc_device(&d_k, h_k.size() * sizeof(float)), "t21 dk");
+        check_gpu(gpu::malloc_device(&d_v, h_v.size() * sizeof(float)), "t21 dv");
+        check_gpu(gpu::malloc_device(&d_q, h_q.size() * sizeof(float)), "t21 dq");
+        check_gpu(gpu::malloc_device(&d_ob, static_cast<size_t>(n_prefill) * hq_stride * sizeof(float)), "t21 ob");
+        check_gpu(gpu::malloc_device(&d_or, static_cast<size_t>(n_prefill) * hq_stride * sizeof(float)), "t21 or");
+        check_gpu(gpu::malloc_device(&d_odb, hq_stride * sizeof(float)), "t21 odb");
+        check_gpu(gpu::malloc_device(&d_odr, hq_stride * sizeof(float)), "t21 odr");
+        check_gpu(gpu::malloc_device(&d_rk, static_cast<size_t>(total) * kv_stride * sizeof(int8_t)), "t21 rk");
+        check_gpu(gpu::malloc_device(&d_rv, static_cast<size_t>(total) * kv_stride * sizeof(int8_t)), "t21 rv");
+        check_gpu(gpu::malloc_device(&d_rks, static_cast<size_t>(total) * sc_stride * sizeof(uint16_t)), "t21 rks");
+        check_gpu(gpu::malloc_device(&d_rvs, static_cast<size_t>(total) * sc_stride * sizeof(uint16_t)), "t21 rvs");
+        check_gpu(gpu::memcpy_sync(d_k, h_k.data(), h_k.size() * sizeof(float), gpu::kHostToDevice), "t21 h2d k");
+        check_gpu(gpu::memcpy_sync(d_v, h_v.data(), h_v.size() * sizeof(float), gpu::kHostToDevice), "t21 h2d v");
+        check_gpu(gpu::memcpy_sync(d_q, h_q.data(), h_q.size() * sizeof(float), gpu::kHostToDevice), "t21 h2d q");
+
+        const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+        const Kvq8 bkv_k{pool.hot_k_q8(0), pool.hot_k_scale(0), kv_stride};
+        const Kvq8 bkv_v{pool.hot_v_q8(0), pool.hot_v_scale(0), kv_stride};
+        const Kvq8 ref_k{d_rk, d_rks, kv_stride};
+        const Kvq8 ref_v{d_rv, d_rvs, kv_stride};
+
+        // 1) Prefill chunk [0..160) + attend_batch(Kvq8)
+        pool.append_prefill_chunk_f32(0, d_k, d_v, 0, n_prefill);
+        store_q8(d_k, d_rk, d_rks, static_cast<int>(kv_stride), 0, n_prefill, nullptr);
+        store_q8(d_v, d_rv, d_rvs, static_cast<int>(kv_stride), 0, n_prefill, nullptr);
+        attend_batch(nullptr, d_q, nullptr, nullptr, 0, n_prefill, nullptr, 0, nullptr, d_ob, D, Hq, Hk, scale,
+                     nullptr, 0, 0, false, bkv_k, bkv_v);
+        attend_batch(nullptr, d_q, nullptr, nullptr, 0, n_prefill, nullptr, 0, nullptr, d_or, D, Hq, Hk, scale,
+                     nullptr, 0, 0, false, ref_k, ref_v);
+
+        // 2) Single-token decode [160..192) + attend(Kvq8)
+        for (int32_t pos = n_prefill; pos < total; ++pos) {
+            const size_t off = static_cast<size_t>(pos) * kv_stride;
+            pool.append_decode_token_f32(0, d_k + off, d_v + off, pos);
+            store_q8(d_k + off, d_rk, d_rks, static_cast<int>(kv_stride), pos, 1, nullptr);
+            store_q8(d_v + off, d_rv, d_rvs, static_cast<int>(kv_stride), pos, 1, nullptr);
+        }
+        const float* dq_last = d_q + static_cast<size_t>(total - 1) * hq_stride;
+        attend(dq_last, nullptr, nullptr, total - 1, 1, nullptr, 1, d_odb, D, Hq, Hk, scale, nullptr,
+               0, 0, false, nullptr, 0, 0, bkv_k, bkv_v);
+        attend(dq_last, nullptr, nullptr, total - 1, 1, nullptr, 1, d_odr, D, Hq, Hk, scale, nullptr,
+               0, 0, false, nullptr, 0, 0, ref_k, ref_v);
+        check_gpu(gpu::device_synchronize(), "t21 sync");
+
+        std::vector<int8_t> bk(static_cast<size_t>(total) * kv_stride), rk(static_cast<size_t>(total) * kv_stride);
+        std::vector<int8_t> bv(static_cast<size_t>(total) * kv_stride), rv(static_cast<size_t>(total) * kv_stride);
+        std::vector<uint16_t> bks(static_cast<size_t>(total) * sc_stride), rks(static_cast<size_t>(total) * sc_stride);
+        std::vector<uint16_t> bvs(static_cast<size_t>(total) * sc_stride), rvs(static_cast<size_t>(total) * sc_stride);
+        check_gpu(gpu::memcpy_sync(bk.data(), pool.hot_k_q8(0), bk.size(), gpu::kDeviceToHost), "t21 d2h bk");
+        check_gpu(gpu::memcpy_sync(rk.data(), d_rk, rk.size(), gpu::kDeviceToHost), "t21 d2h rk");
+        check_gpu(gpu::memcpy_sync(bv.data(), pool.hot_v_q8(0), bv.size(), gpu::kDeviceToHost), "t21 d2h bv");
+        check_gpu(gpu::memcpy_sync(rv.data(), d_rv, rv.size(), gpu::kDeviceToHost), "t21 d2h rv");
+        check_gpu(gpu::memcpy_sync(bks.data(), pool.hot_k_scale(0), bks.size() * sizeof(uint16_t), gpu::kDeviceToHost), "t21 d2h bks");
+        check_gpu(gpu::memcpy_sync(rks.data(), d_rks, rks.size() * sizeof(uint16_t), gpu::kDeviceToHost), "t21 d2h rks");
+        check_gpu(gpu::memcpy_sync(bvs.data(), pool.hot_v_scale(0), bvs.size() * sizeof(uint16_t), gpu::kDeviceToHost), "t21 d2h bvs");
+        check_gpu(gpu::memcpy_sync(rvs.data(), d_rvs, rvs.size() * sizeof(uint16_t), gpu::kDeviceToHost), "t21 d2h rvs");
+        expect_true(bks == rks && bvs == rvs, "t21 Q8_0 hot scales bit-identical to dense store_q8");
+        int max_cd = 0;
+        for (size_t i = 0; i < bk.size(); ++i) {
+            max_cd = std::max(max_cd, std::abs(static_cast<int>(bk[i]) - static_cast<int>(rk[i])));
+            max_cd = std::max(max_cd, std::abs(static_cast<int>(bv[i]) - static_cast<int>(rv[i])));
+        }
+        expect_true(max_cd <= 1, "t21 Q8_0 hot codes match dense store_q8 within <= 1 LSB");
+
+        std::vector<float> ob(static_cast<size_t>(n_prefill) * hq_stride), or_(static_cast<size_t>(n_prefill) * hq_stride);
+        std::vector<float> odb(hq_stride), odr(hq_stride);
+        check_gpu(gpu::memcpy_sync(ob.data(), d_ob, ob.size() * sizeof(float), gpu::kDeviceToHost), "t21 d2h ob");
+        check_gpu(gpu::memcpy_sync(or_.data(), d_or, or_.size() * sizeof(float), gpu::kDeviceToHost), "t21 d2h or");
+        check_gpu(gpu::memcpy_sync(odb.data(), d_odb, odb.size() * sizeof(float), gpu::kDeviceToHost), "t21 d2h odb");
+        check_gpu(gpu::memcpy_sync(odr.data(), d_odr, odr.size() * sizeof(float), gpu::kDeviceToHost), "t21 d2h odr");
+        float max_batch_diff = 0.0f, max_dec_diff = 0.0f;
+        for (size_t i = 0; i < ob.size(); ++i) max_batch_diff = std::max(max_batch_diff, std::fabs(ob[i] - or_[i]));
+        for (size_t i = 0; i < odb.size(); ++i) max_dec_diff = std::max(max_dec_diff, std::fabs(odb[i] - odr[i]));
+        expect_true(max_batch_diff < 5e-3f, "t21 attend_batch(Kvq8) matches dense store_q8");
+        expect_true(max_dec_diff < 5e-3f, "t21 decode attend(Kvq8) matches dense store_q8");
+
+        gpu::free_device(d_rvs);
+        gpu::free_device(d_rks);
+        gpu::free_device(d_rv);
+        gpu::free_device(d_rk);
+        gpu::free_device(d_odr);
+        gpu::free_device(d_odb);
+        gpu::free_device(d_or);
+        gpu::free_device(d_ob);
+        gpu::free_device(d_q);
+        gpu::free_device(d_v);
+        gpu::free_device(d_k);
+    }
+}
+
+// ---- [T22] Q8_0 hot slab long-context, copy_from, pad_zeros_to, truncate, Metal graph replay & FP16<->Q8_0 cross-load ----
+void test_q8_hot_long_graph_copy_and_crossload(BasinIndexMode idx_mode, BasinHostQuant hq_mode, bool force_staged) {
+    std::printf("[T22] Q8_0 hot slab long-context + copy/pad/truncate + Metal graph + FP16<->Q8_0 cross-load (idx=%s, host=%s, staged=%d)...\n",
+                basinkv_index_mode_name(idx_mode), basinkv_host_quant_name(hq_mode), force_staged ? 1 : 0);
+    BasinKvConfig q8_cfg;
+    q8_cfg.n_layers = 2;
+    q8_cfg.n_head_q = 8;
+    q8_cfg.n_head_kv = 2;
+    q8_cfg.head_dim = 256;
+    q8_cfg.rope_dim = 64;
+    q8_cfg.block_size = 16;
+    q8_cfg.sink_blocks = 2;
+    q8_cfg.sparse_blocks = 10;
+    q8_cfg.local_blocks = 4; // 256 resident tokens
+    q8_cfg.max_seq_len = 1024;
+    q8_cfg.transfer_cap = 4;
+    q8_cfg.index_mode = idx_mode;
+    q8_cfg.host_quant = hq_mode;
+    q8_cfg.hot_quant = BasinHotQuant::kQ8_0;
+    q8_cfg.disable_uva = force_staged;
+
+    BasinKvConfig f16_cfg = q8_cfg;
+    f16_cfg.hot_quant = BasinHotQuant::kF16;
+
+    BasinKvPool q8_pool, q8_eager, q8_copy, f16_pool;
+    q8_pool.init(q8_cfg);
+    q8_eager.init(q8_cfg);
+    q8_copy.init(q8_cfg);
+    f16_pool.init(f16_cfg);
+
+    gpu::Stream st = nullptr;
+    check_gpu(gpu::stream_create(&st, gpu::kStreamNonBlocking), "t22 stream");
+
+    const int32_t Hq = q8_cfg.n_head_q, Hk = q8_cfg.n_head_kv, D = q8_cfg.head_dim, B = q8_cfg.block_size;
+    const size_t kv_stride = static_cast<size_t>(Hk) * static_cast<size_t>(D);
+    const size_t hq_stride = static_cast<size_t>(Hq) * static_cast<size_t>(D);
+    const int32_t prefill_len = 400;   // 25 full blocks
+    const int32_t prefill_open = 407;  // 25 full blocks + 7 open tail rows
+    const int32_t dec_steps = 32;
+    const int32_t total_len = prefill_open + dec_steps;
+    const int32_t needle_blk = 6;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+
+    std::mt19937 rng(2707 + static_cast<int>(idx_mode) * 17 + static_cast<int>(hq_mode) * 7 + (force_staged ? 3 : 0));
+    std::normal_distribution<float> nd(0.0f, 0.6f);
+    std::vector<float> h_k[2], h_v[2], h_q[2];
+    for (int32_t l = 0; l < 2; ++l) {
+        h_q[l].resize(static_cast<size_t>(dec_steps + 1) * hq_stride);
+        for (float& x : h_q[l]) x = nd(rng);
+        h_k[l].resize(static_cast<size_t>(total_len) * kv_stride);
+        h_v[l].resize(static_cast<size_t>(total_len) * kv_stride);
+        for (float& x : h_k[l]) x = nd(rng);
+        for (float& x : h_v[l]) x = nd(rng);
+        for (int32_t t = 0; t < B; ++t) {
+            for (int32_t h = 0; h < Hk; ++h) {
+                for (int32_t d = 0; d < D; ++d) {
+                    const size_t idx = (static_cast<size_t>(needle_blk * B + t) * Hk + h) * D + d;
+                    h_k[l][idx] = 4.0f * h_q[l][static_cast<size_t>(h * (Hq / Hk)) * D + d];
+                    h_v[l][idx] = (d % 2 == 0) ? 1.5f : -1.0f;
+                }
+            }
+        }
+    }
+
+    float *d_k[2]{}, *d_v[2]{}, *d_q[2]{};
+    float *d_ck[2]{}, *d_cv[2]{}, *d_cq[2]{};
+    float *d_og[2]{}, *d_oe[2]{}, *d_of16 = nullptr, *d_sc = nullptr;
+    uint16_t *d_mk0 = nullptr, *d_mv0 = nullptr, *d_mk1 = nullptr, *d_mv1 = nullptr;
+    long long* d_pos = nullptr;
+    for (int32_t l = 0; l < 2; ++l) {
+        check_gpu(gpu::malloc_device(&d_q[l], h_q[l].size() * sizeof(float)), "t22 dq");
+        check_gpu(gpu::memcpy_sync(d_q[l], h_q[l].data(), h_q[l].size() * sizeof(float), gpu::kHostToDevice), "t22 h2d q");
+        check_gpu(gpu::malloc_device(&d_cq[l], hq_stride * sizeof(float)), "t22 dcq");
+        check_gpu(gpu::malloc_device(&d_k[l], h_k[l].size() * sizeof(float)), "t22 dk");
+        check_gpu(gpu::malloc_device(&d_v[l], h_v[l].size() * sizeof(float)), "t22 dv");
+        check_gpu(gpu::memcpy_sync(d_k[l], h_k[l].data(), h_k[l].size() * sizeof(float), gpu::kHostToDevice), "t22 h2d k");
+        check_gpu(gpu::memcpy_sync(d_v[l], h_v[l].data(), h_v[l].size() * sizeof(float), gpu::kHostToDevice), "t22 h2d v");
+        check_gpu(gpu::malloc_device(&d_ck[l], kv_stride * sizeof(float)), "t22 dck");
+        check_gpu(gpu::malloc_device(&d_cv[l], kv_stride * sizeof(float)), "t22 dcv");
+        check_gpu(gpu::malloc_device(&d_og[l], hq_stride * sizeof(float)), "t22 dog");
+        check_gpu(gpu::malloc_device(&d_oe[l], hq_stride * sizeof(float)), "t22 doe");
+    }
+    check_gpu(gpu::malloc_device(&d_pos, sizeof(long long)), "t22 dpos");
+    check_gpu(gpu::malloc_device(&d_of16, hq_stride * sizeof(float)), "t22 dof16");
+    check_gpu(gpu::malloc_device(&d_sc, static_cast<size_t>(Hk) * q8_cfg.max_blocks() * sizeof(float)), "t22 dsc");
+    check_gpu(gpu::malloc_device(&d_mk0, static_cast<size_t>(prefill_open) * kv_stride * sizeof(uint16_t)), "t22 mk0");
+    check_gpu(gpu::malloc_device(&d_mv0, static_cast<size_t>(prefill_open) * kv_stride * sizeof(uint16_t)), "t22 mv0");
+    check_gpu(gpu::malloc_device(&d_mk1, static_cast<size_t>(prefill_open) * kv_stride * sizeof(uint16_t)), "t22 mk1");
+    check_gpu(gpu::malloc_device(&d_mv1, static_cast<size_t>(prefill_open) * kv_stride * sizeof(uint16_t)), "t22 mv1");
+
+    // 1) Two-chunk prefill (199 + 208 = 407) across partial-block seal + resident boundary
+    for (int32_t l = 0; l < 2; ++l) {
+        q8_pool.append_prefill_chunk_f32(l, d_k[l], d_v[l], 0, 199, st);
+        q8_pool.append_prefill_chunk_f32(l, d_k[l] + 199 * kv_stride, d_v[l] + 199 * kv_stride, 199, prefill_open - 199, st);
+        q8_eager.append_prefill_chunk_f32(l, d_k[l], d_v[l], 0, 199, st);
+        q8_eager.append_prefill_chunk_f32(l, d_k[l] + 199 * kv_stride, d_v[l] + 199 * kv_stride, 199, prefill_open - 199, st);
+        f16_pool.append_prefill_chunk_f32(l, d_k[l], d_v[l], 0, 199, st);
+        f16_pool.append_prefill_chunk_f32(l, d_k[l] + 199 * kv_stride, d_v[l] + 199 * kv_stride, 199, prefill_open - 199, st);
+    }
+    check_gpu(gpu::stream_synchronize(st), "t22 prefill sync");
+    verify_page_table_invariants(q8_pool, 0, "t22_q8_prefill_l0");
+    verify_page_table_invariants(q8_pool, 1, "t22_q8_prefill_l1");
+
+    q8_pool.score_layer_f32(0, d_q[0], d_sc, st);
+    for (int32_t l = 0; l < 2; ++l) {
+        q8_pool.submit_lookahead_f32(l, d_q[l], st);
+        q8_eager.submit_lookahead_f32(l, d_q[l], st);
+        f16_pool.submit_lookahead_f32(l, d_q[l], st);
+        q8_pool.wait_layer_ready(l, st);
+        q8_eager.wait_layer_ready(l, st);
+        f16_pool.wait_layer_ready(l, st);
+    }
+    check_gpu(gpu::stream_synchronize(st), "t22 prefill+lookahead sync");
+
+    std::vector<float> sc_h(static_cast<size_t>(Hk) * q8_cfg.max_blocks());
+    check_gpu(gpu::memcpy_sync(sc_h.data(), d_sc, sc_h.size() * sizeof(float), gpu::kDeviceToHost), "t22 d2h sc");
+    std::vector<int32_t> g2c, c2g;
+    q8_pool.read_page_tables(0, g2c, c2g, st);
+    const int32_t M = q8_cfg.max_blocks();
+    const int32_t elig_end = ((prefill_open + B - 1) / B) - q8_cfg.local_blocks;
+    for (int32_t h = 0; h < Hk; ++h) {
+        int32_t best_b = -1;
+        float best_s = -std::numeric_limits<float>::infinity();
+        for (int32_t b = q8_cfg.sink_blocks; b < elig_end; ++b) {
+            const float s = sc_h[static_cast<size_t>(h) * M + b];
+            if (s > best_s) { best_s = s; best_b = b; }
+        }
+        expect_true(best_b == needle_blk, "t22 Q8_0 hot slab ranks planted needle block #1");
+        const int32_t s6 = c2g[static_cast<size_t>(h) * M + needle_blk];
+        const int32_t s7 = c2g[static_cast<size_t>(h) * M + needle_blk + 1];
+        expect_true(s6 >= q8_cfg.sink_blocks && s6 < q8_cfg.local_slot_start(), "t22 Q8_0 lookahead admits needle block 6");
+        expect_true(s7 >= q8_cfg.sink_blocks && s7 < q8_cfg.local_slot_start(), "t22 Q8_0 lookahead co-fetches block 7");
+    }
+
+    // Compare long-context sparse attention Q8_0 hot slab vs FP16 hot slab -> cosine similarity > 0.999
+    {
+        const Kvq8 kq{q8_pool.hot_k_q8(0), q8_pool.hot_k_scale(0), kv_stride};
+        const Kvq8 vq{q8_pool.hot_v_q8(0), q8_pool.hot_v_scale(0), kv_stride};
+        const int64_t epos = q8_pool.effective_pos(prefill_open - 1);
+        attend(d_q[0], nullptr, nullptr, epos, 1, nullptr, 1, d_oe[0], D, Hq, Hk, scale, st, 0, 0, false, nullptr, 0, 0, kq, vq);
+        attend(d_q[0], f16_pool.hot_k(0), f16_pool.hot_v(0), epos, 1, nullptr, 1, d_of16, D, Hq, Hk, scale, st);
+        check_gpu(gpu::stream_synchronize(st), "t22 q8 vs f16 attn sync");
+        std::vector<float> oq(hq_stride), of(hq_stride);
+        check_gpu(gpu::memcpy_sync(oq.data(), d_oe[0], oq.size() * sizeof(float), gpu::kDeviceToHost), "t22 d2h oq");
+        check_gpu(gpu::memcpy_sync(of.data(), d_of16, of.size() * sizeof(float), gpu::kDeviceToHost), "t22 d2h of");
+        double dot = 0.0, nq = 0.0, nf = 0.0;
+        for (size_t i = 0; i < oq.size(); ++i) {
+            dot += static_cast<double>(oq[i]) * static_cast<double>(of[i]);
+            nq  += static_cast<double>(oq[i]) * static_cast<double>(oq[i]);
+            nf  += static_cast<double>(of[i]) * static_cast<double>(of[i]);
+        }
+        const double cos_sim = dot / (std::sqrt(nq) * std::sqrt(nf));
+        expect_true(cos_sim > 0.999, "t22 long-context sparse Q8_0 hot attention cosine similarity vs FP16 > 0.999");
+    }
+
+    // 2) copy_from, truncate_all, pad_zeros_to, reset_all
+    q8_copy.copy_from(q8_pool, st);
+    check_gpu(gpu::stream_synchronize(st), "t22 copy sync");
+    expect_true(q8_copy.seq_len(0) == prefill_open && q8_copy.seq_len(1) == prefill_open,
+                "t22 Q8_0 copy_from preserves seq_len across layers");
+    verify_page_table_invariants(q8_copy, 0, "t22_q8_copy_l0");
+    q8_pool.materialize_range_f16(0, 0, prefill_open, d_mk0, d_mv0, st);
+    q8_copy.materialize_range_f16(0, 0, prefill_open, d_mk1, d_mv1, st);
+    check_gpu(gpu::stream_synchronize(st), "t22 copy mat sync");
+    std::vector<uint16_t> mk0(static_cast<size_t>(prefill_open) * kv_stride), mk1(static_cast<size_t>(prefill_open) * kv_stride);
+    std::vector<uint16_t> mv0(static_cast<size_t>(prefill_open) * kv_stride), mv1(static_cast<size_t>(prefill_open) * kv_stride);
+    check_gpu(gpu::memcpy_sync(mk0.data(), d_mk0, mk0.size() * sizeof(uint16_t), gpu::kDeviceToHost), "t22 mk0");
+    check_gpu(gpu::memcpy_sync(mk1.data(), d_mk1, mk1.size() * sizeof(uint16_t), gpu::kDeviceToHost), "t22 mk1");
+    check_gpu(gpu::memcpy_sync(mv0.data(), d_mv0, mv0.size() * sizeof(uint16_t), gpu::kDeviceToHost), "t22 mv0");
+    check_gpu(gpu::memcpy_sync(mv1.data(), d_mv1, mv1.size() * sizeof(uint16_t), gpu::kDeviceToHost), "t22 mv1");
+    expect_true(mk0 == mk1 && mv0 == mv1, "t22 Q8_0 copy_from reproduces bit-identical materialized KV");
+    expect_throws([&] { f16_pool.copy_from(q8_pool, st); }, "t22 copy_from rejects mismatched hot_quant");
+
+    q8_copy.truncate_all(263, st);
+    check_gpu(gpu::stream_synchronize(st), "t22 trunc263 sync");
+    expect_true(q8_copy.seq_len(0) == 263, "t22 Q8_0 truncate_all(263)");
+    verify_page_table_invariants(q8_copy, 0, "t22_q8_trunc263");
+    q8_copy.truncate_all(100, st);
+    check_gpu(gpu::stream_synchronize(st), "t22 trunc100 sync");
+    expect_true(q8_copy.seq_len(0) == 100, "t22 Q8_0 truncate_all(100)");
+    verify_page_table_invariants(q8_copy, 0, "t22_q8_trunc100");
+    q8_copy.pad_zeros_to(0, 280, st);
+    check_gpu(gpu::stream_synchronize(st), "t22 pad280 sync");
+    expect_true(q8_copy.seq_len(0) == 280, "t22 Q8_0 pad_zeros_to(280) across resident + block boundaries");
+    verify_page_table_invariants(q8_copy, 0, "t22_q8_pad280");
+    q8_copy.materialize_range_f16(0, 100, 180, d_mk1, d_mv1, st);
+    check_gpu(gpu::stream_synchronize(st), "t22 pad mat sync");
+    std::vector<uint16_t> pad_k(static_cast<size_t>(180) * kv_stride), pad_v(static_cast<size_t>(180) * kv_stride);
+    check_gpu(gpu::memcpy_sync(pad_k.data(), d_mk1, pad_k.size() * sizeof(uint16_t), gpu::kDeviceToHost), "t22 padk");
+    check_gpu(gpu::memcpy_sync(pad_v.data(), d_mv1, pad_v.size() * sizeof(uint16_t), gpu::kDeviceToHost), "t22 padv");
+    bool pad_zero_ok = true;
+    for (uint16_t h : pad_k) if ((h & 0x7FFFu) != 0u) pad_zero_ok = false;
+    for (uint16_t h : pad_v) if ((h & 0x7FFFu) != 0u) pad_zero_ok = false;
+    expect_true(pad_zero_ok, "t22 Q8_0 pad_zeros_to produces exact zero materialized rows");
+    q8_copy.reset_all(st);
+    expect_true(q8_copy.seq_len(0) == 0 && q8_copy.seq_len(1) == 0, "t22 Q8_0 reset_all clears seq_len");
+
+    // 3) 32-step decode across 2 block boundaries (UVA Metal graph replay vs eager; staged eager vs UVA eager)
+    float max_step_diff = 0.0f;
+    std::vector<float> og(hq_stride), oe(hq_stride);
+    if (!force_staged && q8_pool.is_using_uva()) {
+        gpu::Graph graph = nullptr;
+        gpu::GraphExec exec = nullptr;
+        q8_pool.join_all_pending(st);
+        check_gpu(gpu::begin_capture(st), "t22 begin capture");
+        for (int32_t l = 0; l < 2; ++l) {
+            q8_pool.append_decode_token_graph_f32(l, d_ck[l], d_cv[l], d_pos, st);
+            const Kvq8 kq{q8_pool.hot_k_q8(l), q8_pool.hot_k_scale(l), kv_stride};
+            const Kvq8 vq{q8_pool.hot_v_q8(l), q8_pool.hot_v_scale(l), kv_stride};
+            attend(d_cq[l], nullptr, nullptr, 0, 1, nullptr, 1, d_og[l], D, Hq, Hk, scale, st, 0, 0, false,
+                   q8_pool.d_eff_pos(l), q8_cfg.resident_tokens(), 0, kq, vq);
+            q8_pool.submit_lookahead_graph_f32(l, d_cq[l], st);
+        }
+        q8_pool.join_bg_in_capture(st);
+        check_gpu(gpu::end_capture(st, &graph), "t22 end capture");
+        check_gpu(gpu::graph_instantiate(&exec, graph, 0), "t22 instantiate");
+        gpu::graph_destroy(graph);
+
+        for (int32_t step = 0; step < dec_steps; ++step) {
+            const long long pos = prefill_open + step;
+            const size_t kv_off = static_cast<size_t>(pos) * kv_stride;
+            const size_t q_off = static_cast<size_t>(step + 1) * hq_stride;
+            check_gpu(gpu::memcpy_async(d_pos, &pos, sizeof(long long), gpu::kHostToDevice, st), "t22 pos");
+            for (int32_t l = 0; l < 2; ++l) {
+                check_gpu(gpu::memcpy_async(d_ck[l], d_k[l] + kv_off, kv_stride * sizeof(float), gpu::kDeviceToDevice, st), "t22 ck");
+                check_gpu(gpu::memcpy_async(d_cv[l], d_v[l] + kv_off, kv_stride * sizeof(float), gpu::kDeviceToDevice, st), "t22 cv");
+                check_gpu(gpu::memcpy_async(d_cq[l], d_q[l] + q_off, hq_stride * sizeof(float), gpu::kDeviceToDevice, st), "t22 cq");
+            }
+            q8_pool.mark_device_state_dirty();
+            check_gpu(gpu::graph_launch(exec, st), "t22 graph launch");
+
+            for (int32_t l = 0; l < 2; ++l) {
+                q8_eager.append_decode_token_f32(l, d_k[l] + kv_off, d_v[l] + kv_off, static_cast<int32_t>(pos), st);
+                const Kvq8 kq{q8_eager.hot_k_q8(l), q8_eager.hot_k_scale(l), kv_stride};
+                const Kvq8 vq{q8_eager.hot_v_q8(l), q8_eager.hot_v_scale(l), kv_stride};
+                attend(d_q[l] + q_off, nullptr, nullptr, q8_eager.effective_pos(pos), 1, nullptr, 1, d_oe[l],
+                       D, Hq, Hk, scale, st, 0, 0, false, nullptr, 0, 0, kq, vq);
+                q8_eager.submit_lookahead_f32(l, d_q[l] + q_off, st);
+            }
+            check_gpu(gpu::stream_synchronize(st), "t22 step sync");
+            for (int32_t l = 0; l < 2; ++l) {
+                check_gpu(gpu::memcpy_sync(og.data(), d_og[l], og.size() * sizeof(float), gpu::kDeviceToHost), "t22 d2h og");
+                check_gpu(gpu::memcpy_sync(oe.data(), d_oe[l], oe.size() * sizeof(float), gpu::kDeviceToHost), "t22 d2h oe");
+                for (size_t i = 0; i < og.size(); ++i) max_step_diff = std::max(max_step_diff, std::fabs(og[i] - oe[i]));
+            }
+        }
+        gpu::graph_exec_destroy(exec);
+        q8_pool.sync_host_state(st);
+        expect_true(max_step_diff < 1e-4f, "t22 Q8_0 Metal graph 32-step decode matches eager Q8_0");
+        expect_true(q8_pool.seq_len(0) == total_len && q8_pool.seq_len(1) == total_len,
+                    "t22 Q8_0 Metal graph seq_len synced accurately");
+        verify_page_table_invariants(q8_pool, 0, "t22_q8_graph_final_l0");
+
+        // 3b) Also verify single captured Metal graph crossing resident boundary (pos=240..287)
+        BasinKvPool q8_cross_g, q8_cross_e;
+        q8_cross_g.init(q8_cfg);
+        q8_cross_e.init(q8_cfg);
+        const int32_t pre240 = 240;
+        const int32_t cross_steps = 48;
+        q8_cross_g.append_prefill_chunk_f32(0, d_k[0], d_v[0], 0, pre240, st);
+        q8_cross_e.append_prefill_chunk_f32(0, d_k[0], d_v[0], 0, pre240, st);
+        check_gpu(gpu::stream_synchronize(st), "t22 cross pre240 sync");
+        q8_cross_g.join_all_pending(st);
+        gpu::Graph cg = nullptr;
+        gpu::GraphExec cexec = nullptr;
+        check_gpu(gpu::begin_capture(st), "t22 cross begin");
+        q8_cross_g.append_decode_token_graph_f32(0, d_ck[0], d_cv[0], d_pos, st);
+        const Kvq8 ckq{q8_cross_g.hot_k_q8(0), q8_cross_g.hot_k_scale(0), kv_stride};
+        const Kvq8 cvq{q8_cross_g.hot_v_q8(0), q8_cross_g.hot_v_scale(0), kv_stride};
+        attend(d_cq[0], nullptr, nullptr, 0, 1, nullptr, 1, d_og[0], D, Hq, Hk, scale, st, 0, 0, false,
+               q8_cross_g.d_eff_pos(0), q8_cfg.resident_tokens(), 0, ckq, cvq);
+        q8_cross_g.submit_lookahead_graph_f32(0, d_cq[0], st);
+        q8_cross_g.join_bg_in_capture(st);
+        check_gpu(gpu::end_capture(st, &cg), "t22 cross end");
+        check_gpu(gpu::graph_instantiate(&cexec, cg, 0), "t22 cross inst");
+        gpu::graph_destroy(cg);
+        float max_cross_diff = 0.0f;
+        for (int32_t step = 0; step < cross_steps; ++step) {
+            const long long pos = pre240 + step;
+            const size_t kv_off = static_cast<size_t>(pos) * kv_stride;
+            const size_t q_off = static_cast<size_t>(step % dec_steps) * hq_stride;
+            check_gpu(gpu::memcpy_async(d_pos, &pos, sizeof(long long), gpu::kHostToDevice, st), "t22 cpos");
+            check_gpu(gpu::memcpy_async(d_ck[0], d_k[0] + kv_off, kv_stride * sizeof(float), gpu::kDeviceToDevice, st), "t22 cck");
+            check_gpu(gpu::memcpy_async(d_cv[0], d_v[0] + kv_off, kv_stride * sizeof(float), gpu::kDeviceToDevice, st), "t22 ccv");
+            check_gpu(gpu::memcpy_async(d_cq[0], d_q[0] + q_off, hq_stride * sizeof(float), gpu::kDeviceToDevice, st), "t22 ccq");
+            q8_cross_g.mark_device_state_dirty();
+            check_gpu(gpu::graph_launch(cexec, st), "t22 claunch");
+
+            q8_cross_e.append_decode_token_f32(0, d_k[0] + kv_off, d_v[0] + kv_off, static_cast<int32_t>(pos), st);
+            const Kvq8 ekq{q8_cross_e.hot_k_q8(0), q8_cross_e.hot_k_scale(0), kv_stride};
+            const Kvq8 evq{q8_cross_e.hot_v_q8(0), q8_cross_e.hot_v_scale(0), kv_stride};
+            attend(d_q[0] + q_off, nullptr, nullptr, q8_cross_e.effective_pos(pos), 1, nullptr, 1, d_oe[0],
+                   D, Hq, Hk, scale, st, 0, 0, false, nullptr, 0, 0, ekq, evq);
+            q8_cross_e.submit_lookahead_f32(0, d_q[0] + q_off, st);
+            check_gpu(gpu::stream_synchronize(st), "t22 cross step sync");
+            check_gpu(gpu::memcpy_sync(og.data(), d_og[0], og.size() * sizeof(float), gpu::kDeviceToHost), "t22 d2h cog");
+            check_gpu(gpu::memcpy_sync(oe.data(), d_oe[0], oe.size() * sizeof(float), gpu::kDeviceToHost), "t22 d2h coe");
+            for (size_t i = 0; i < og.size(); ++i) max_cross_diff = std::max(max_cross_diff, std::fabs(og[i] - oe[i]));
+        }
+        gpu::graph_exec_destroy(cexec);
+        q8_cross_g.sync_host_state(st);
+        expect_true(max_cross_diff < 1e-4f, "t22 Q8_0 Metal graph replay across resident (240->288) + block boundaries matches eager");
+        verify_page_table_invariants(q8_cross_g, 0, "t22_q8_cross_final");
+    } else if (force_staged) {
+        expect_true(!q8_pool.is_using_uva(), "t22 force_staged disables UVA");
+        for (int32_t step = 0; step < dec_steps; ++step) {
+            const int64_t pos = prefill_open + step;
+            const size_t kv_off = static_cast<size_t>(pos) * kv_stride;
+            const size_t q_off = static_cast<size_t>(step + 1) * hq_stride;
+            for (int32_t l = 0; l < 2; ++l) {
+                q8_pool.append_decode_token_f32(l, d_k[l] + kv_off, d_v[l] + kv_off, static_cast<int32_t>(pos), st);
+                const Kvq8 kq{q8_pool.hot_k_q8(l), q8_pool.hot_k_scale(l), kv_stride};
+                const Kvq8 vq{q8_pool.hot_v_q8(l), q8_pool.hot_v_scale(l), kv_stride};
+                attend(d_q[l] + q_off, nullptr, nullptr, q8_pool.effective_pos(pos), 1, nullptr, 1, d_og[l],
+                       D, Hq, Hk, scale, st, 0, 0, false, nullptr, 0, 0, kq, vq);
+                q8_pool.submit_lookahead_f32(l, d_q[l] + q_off, st);
+
+                q8_eager.append_decode_token_f32(l, d_k[l] + kv_off, d_v[l] + kv_off, static_cast<int32_t>(pos), st);
+                const Kvq8 ekq{q8_eager.hot_k_q8(l), q8_eager.hot_k_scale(l), kv_stride};
+                const Kvq8 evq{q8_eager.hot_v_q8(l), q8_eager.hot_v_scale(l), kv_stride};
+                attend(d_q[l] + q_off, nullptr, nullptr, q8_eager.effective_pos(pos), 1, nullptr, 1, d_oe[l],
+                       D, Hq, Hk, scale, st, 0, 0, false, nullptr, 0, 0, ekq, evq);
+                q8_eager.submit_lookahead_f32(l, d_q[l] + q_off, st);
+            }
+            check_gpu(gpu::stream_synchronize(st), "t22 staged step sync");
+            for (int32_t l = 0; l < 2; ++l) {
+                check_gpu(gpu::memcpy_sync(og.data(), d_og[l], og.size() * sizeof(float), gpu::kDeviceToHost), "t22 d2h og");
+                check_gpu(gpu::memcpy_sync(oe.data(), d_oe[l], oe.size() * sizeof(float), gpu::kDeviceToHost), "t22 d2h oe");
+                for (size_t i = 0; i < og.size(); ++i) max_step_diff = std::max(max_step_diff, std::fabs(og[i] - oe[i]));
+            }
+        }
+        expect_true(max_step_diff < 1e-4f, "t22 Q8_0 staged-gather 32-step decode matches reference Q8_0");
+    }
+
+    // 4) Cross-load packed compatibility: FP16-hot -> Q8_0-hot and Q8_0-hot -> FP16-hot
+    const size_t row_b = f16_pool.packed_row_bytes();
+    expect_true(q8_pool.packed_row_bytes() == row_b, "t22 packed_row_bytes identical between FP16 and Q8_0 hot slabs");
+    std::vector<uint8_t> f16_packed(static_cast<size_t>(prefill_open) * row_b);
+    std::vector<uint8_t> q8_reexport(static_cast<size_t>(prefill_open) * row_b);
+    f16_pool.export_rows_packed(0, 0, prefill_open, f16_packed.data(), st);
+    q8_copy.import_rows_packed(0, f16_packed.data(), 0, prefill_open, st);
+    q8_copy.export_rows_packed(0, 0, prefill_open, q8_reexport.data(), st);
+    expect_true(std::memcmp(f16_packed.data(), q8_reexport.data(), static_cast<size_t>(prefill_len) * row_b) == 0,
+                "t22 FP16-hot -> Q8_0-hot packed cross-load preserves flushed blocks [0..400) bit-identically");
+    q8_copy.score_layer_f32(0, d_q[0], d_sc, st);
+    check_gpu(gpu::stream_synchronize(st), "t22 crossload score sync");
+    check_gpu(gpu::memcpy_sync(sc_h.data(), d_sc, sc_h.size() * sizeof(float), gpu::kDeviceToHost), "t22 crossload sc");
+    for (int32_t h = 0; h < Hk; ++h) {
+        int32_t best_b = -1;
+        float best_s = -std::numeric_limits<float>::infinity();
+        for (int32_t b = q8_cfg.sink_blocks; b < elig_end; ++b) {
+            const float s = sc_h[static_cast<size_t>(h) * M + b];
+            if (s > best_s) { best_s = s; best_b = b; }
+        }
+        expect_true(best_b == needle_blk, "t22 FP16->Q8_0 cross-loaded pool ranks needle #1");
+    }
+
+    std::vector<uint8_t> q8_src_packed(static_cast<size_t>(prefill_open) * row_b);
+    std::vector<uint8_t> f16_reexport(static_cast<size_t>(prefill_open) * row_b);
+    q8_pool.export_rows_packed(0, 0, prefill_open, q8_src_packed.data(), st);
+    BasinKvPool f16_dst;
+    f16_dst.init(f16_cfg);
+    f16_dst.import_rows_packed(0, q8_src_packed.data(), 0, prefill_open, st);
+    f16_dst.export_rows_packed(0, 0, prefill_open, f16_reexport.data(), st);
+    expect_true(std::memcmp(q8_src_packed.data(), f16_reexport.data(), static_cast<size_t>(prefill_len) * row_b) == 0,
+                "t22 Q8_0-hot -> FP16-hot packed cross-load preserves flushed blocks [0..400) bit-identically");
+
+    gpu::stream_destroy(st);
+    gpu::free_device(d_mv1);
+    gpu::free_device(d_mk1);
+    gpu::free_device(d_mv0);
+    gpu::free_device(d_mk0);
+    gpu::free_device(d_sc);
+    gpu::free_device(d_of16);
+    gpu::free_device(d_pos);
+    for (int32_t l = 0; l < 2; ++l) {
+        gpu::free_device(d_oe[l]);
+        gpu::free_device(d_og[l]);
+        gpu::free_device(d_cv[l]);
+        gpu::free_device(d_ck[l]);
+        gpu::free_device(d_v[l]);
+        gpu::free_device(d_k[l]);
+        gpu::free_device(d_cq[l]);
+        gpu::free_device(d_q[l]);
+    }
+}
+
+// ---- [T23] Q8_0 hot slab with --basinkv-qsa (external_scores + summary_first_layer=1) ----
+void test_q8_hot_qsa_external_scores(BasinIndexMode idx_mode, BasinHostQuant hq_mode) {
+    std::printf("[T23] Q8_0 hot slab + QSA external_scores & summary_first_layer=1 (idx=%s, host=%s)...\n",
+                basinkv_index_mode_name(idx_mode), basinkv_host_quant_name(hq_mode));
+    BasinKvConfig cfg;
+    cfg.n_layers = 2;
+    cfg.n_head_q = 8;
+    cfg.n_head_kv = 2;
+    cfg.head_dim = 256;
+    cfg.rope_dim = 64;
+    cfg.block_size = 16;
+    cfg.sink_blocks = 2;
+    cfg.sparse_blocks = 10;
+    cfg.local_blocks = 4; // 256 resident tokens
+    cfg.max_seq_len = 1024;
+    cfg.transfer_cap = 4;
+    cfg.index_mode = idx_mode;
+    cfg.host_quant = hq_mode;
+    cfg.hot_quant = BasinHotQuant::kQ8_0;
+    cfg.external_scores = true;
+    cfg.summary_first_layer = 1; // layer 0 skips summary index; layer 1 keeps summary index
+
+    BasinKvPool pool;
+    pool.init(cfg);
+    expect_true(pool.external_scores_buffer(0) != nullptr, "t23 external_scores_buffer(0) non-null");
+
+    gpu::Stream st = nullptr;
+    check_gpu(gpu::stream_create(&st, gpu::kStreamNonBlocking), "t23 stream");
+
+    const int32_t Hq = cfg.n_head_q, Hk = cfg.n_head_kv, D = cfg.head_dim;
+    const size_t kv_stride = static_cast<size_t>(Hk) * static_cast<size_t>(D);
+    const size_t hq_stride = static_cast<size_t>(Hq) * static_cast<size_t>(D);
+    const int32_t prefill_n = 395;
+    const int32_t dec_steps = 24;
+    const int32_t total = prefill_n + dec_steps;
+    const int32_t needle_blk = 7;
+
+    std::mt19937 rng(2300 + static_cast<int>(idx_mode) * 11 + static_cast<int>(hq_mode));
+    std::normal_distribution<float> nd(0.0f, 0.7f);
+    std::vector<float> h_k(static_cast<size_t>(total) * kv_stride);
+    std::vector<float> h_v(static_cast<size_t>(total) * kv_stride);
+    std::vector<float> h_q(hq_stride);
+    for (float& x : h_k) x = nd(rng);
+    for (float& x : h_v) x = nd(rng);
+    for (float& x : h_q) x = nd(rng);
+
+    float *d_k = nullptr, *d_v = nullptr, *d_q = nullptr, *d_out = nullptr;
+    check_gpu(gpu::malloc_device(&d_k, h_k.size() * sizeof(float)), "t23 dk");
+    check_gpu(gpu::malloc_device(&d_v, h_v.size() * sizeof(float)), "t23 dv");
+    check_gpu(gpu::malloc_device(&d_q, h_q.size() * sizeof(float)), "t23 dq");
+    check_gpu(gpu::malloc_device(&d_out, hq_stride * sizeof(float)), "t23 out");
+    check_gpu(gpu::memcpy_sync(d_k, h_k.data(), h_k.size() * sizeof(float), gpu::kHostToDevice), "t23 h2d k");
+    check_gpu(gpu::memcpy_sync(d_v, h_v.data(), h_v.size() * sizeof(float), gpu::kHostToDevice), "t23 h2d v");
+    check_gpu(gpu::memcpy_sync(d_q, h_q.data(), h_q.size() * sizeof(float), gpu::kHostToDevice), "t23 h2d q");
+
+    for (int32_t l = 0; l < 2; ++l) pool.append_prefill_chunk_f32(l, d_k, d_v, 0, prefill_n, st);
+
+    const int32_t M = cfg.max_blocks();
+    std::vector<float> h_ext(static_cast<size_t>(Hk) * M, 0.1f);
+    for (int32_t h = 0; h < Hk; ++h) h_ext[static_cast<size_t>(h) * M + needle_blk] = 100.0f;
+    float* ext_buf = pool.external_scores_buffer(0);
+    check_gpu(gpu::memcpy_async(ext_buf, h_ext.data(), h_ext.size() * sizeof(float), gpu::kHostToDevice, st), "t23 ext");
+    pool.submit_select_from_scores(0, ext_buf, st, 4);
+    pool.submit_lookahead_f32(1, d_q, st);
+    pool.wait_layer_ready(0, st);
+    pool.wait_layer_ready(1, st);
+    check_gpu(gpu::stream_synchronize(st), "t23 sync1");
+
+    std::vector<int32_t> g2c, c2g;
+    pool.read_page_tables(0, g2c, c2g, st);
+    for (int32_t h = 0; h < Hk; ++h) {
+        const int32_t s = c2g[static_cast<size_t>(h) * M + needle_blk];
+        expect_true(s >= cfg.sink_blocks && s < cfg.local_slot_start(),
+                    "t23 Q8_0 QSA layer 0 admits externally scored needle block");
+    }
+
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    for (int32_t step = 0; step < dec_steps; ++step) {
+        const int32_t pos = prefill_n + step;
+        const size_t off = static_cast<size_t>(pos) * kv_stride;
+        for (int32_t l = 0; l < 2; ++l) {
+            pool.append_decode_token_f32(l, d_k + off, d_v + off, pos, st);
+            const Kvq8 kq{pool.hot_k_q8(l), pool.hot_k_scale(l), kv_stride};
+            const Kvq8 vq{pool.hot_v_q8(l), pool.hot_v_scale(l), kv_stride};
+            attend(d_q, nullptr, nullptr, pool.effective_pos(pos), 1, nullptr, 1, d_out, D, Hq, Hk, scale, st,
+                   0, 0, false, nullptr, 0, 0, kq, vq);
+            if (l == 0) pool.submit_select_from_scores(0, ext_buf, st, 4);
+            else pool.submit_lookahead_f32(1, d_q, st);
+        }
+    }
+    check_gpu(gpu::stream_synchronize(st), "t23 dec sync");
+    verify_page_table_invariants(pool, 0, "t23_l0_final");
+    verify_page_table_invariants(pool, 1, "t23_l1_final");
+    std::vector<float> out_h(hq_stride);
+    check_gpu(gpu::memcpy_sync(out_h.data(), d_out, out_h.size() * sizeof(float), gpu::kDeviceToHost), "t23 d2h out");
+    bool finite_ok = true;
+    for (float v : out_h) if (!std::isfinite(v)) finite_ok = false;
+    expect_true(finite_ok, "t23 Q8_0 QSA decode attention output finite");
+
+    gpu::stream_destroy(st);
+    gpu::free_device(d_out);
+    gpu::free_device(d_q);
+    gpu::free_device(d_v);
+    gpu::free_device(d_k);
+}
+
 }  // namespace
 
 int main() {
@@ -3416,6 +4055,13 @@ int main() {
     test_multipool_graph_replay_isolation(BasinIndexMode::kQuestInt8, BasinHostQuant::kInt8);
     test_multipool_graph_replay_isolation(BasinIndexMode::kSphereInt4, BasinHostQuant::kWhtInt4);
     test_scoped_dirty_sync_and_batched_readback();
+    test_q8_hot_short_context_parity();
+    test_q8_hot_long_graph_copy_and_crossload(BasinIndexMode::kQuestInt8, BasinHostQuant::kInt8, false);
+    test_q8_hot_long_graph_copy_and_crossload(BasinIndexMode::kSphereInt4, BasinHostQuant::kWhtInt4, false);
+    test_q8_hot_long_graph_copy_and_crossload(BasinIndexMode::kQuestInt8, BasinHostQuant::kInt8, true);
+    test_q8_hot_long_graph_copy_and_crossload(BasinIndexMode::kSphereInt4, BasinHostQuant::kWhtInt4, true);
+    test_q8_hot_qsa_external_scores(BasinIndexMode::kQuestInt8, BasinHostQuant::kInt8);
+    test_q8_hot_qsa_external_scores(BasinIndexMode::kSphereInt4, BasinHostQuant::kWhtInt4);
 
     if (g_failures > 0) {
         std::fprintf(stderr, "poly_basinkv_parity: %d failure(s)\n", g_failures);

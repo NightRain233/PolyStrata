@@ -354,6 +354,132 @@ void test_cpu_quantize_helpers() {
     }
 }
 
+float f16_bits_to_f32_ref(uint16_t h) noexcept {
+    const uint32_t sign = (static_cast<uint32_t>(h) & 0x8000u) << 16;
+    const uint32_t exp  = (static_cast<uint32_t>(h) >> 10) & 0x1Fu;
+    const uint32_t mant = static_cast<uint32_t>(h) & 0x03FFu;
+    uint32_t u = 0;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            u = sign;
+        } else {
+            float v = std::ldexp(static_cast<float>(mant), -24);
+            return sign ? -v : v;
+        }
+    } else if (exp == 31u) {
+        u = sign | 0x7F800000u | (mant << 13);
+    } else {
+        u = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &u, sizeof(out));
+    return out;
+}
+
+void test_q8_hot_slab_host_helpers() {
+    // 1) Parser & name helpers
+    expect_true(basinkv_parse_hot_quant("fp16") == BasinHotQuant::kF16, "parse hot quant fp16");
+    expect_true(basinkv_parse_hot_quant("f16") == BasinHotQuant::kF16, "parse hot quant f16");
+    expect_true(basinkv_parse_hot_quant("q8_0") == BasinHotQuant::kQ8_0, "parse hot quant q8_0");
+    expect_true(basinkv_parse_hot_quant("q8") == BasinHotQuant::kQ8_0, "parse hot quant q8");
+    expect_true(std::string(basinkv_hot_quant_name(BasinHotQuant::kF16)) == "fp16", "hot quant name fp16");
+    expect_true(std::string(basinkv_hot_quant_name(BasinHotQuant::kQ8_0)) == "q8_0", "hot quant name q8_0");
+    expect_throws([] { (void) basinkv_parse_hot_quant("q4_0"); }, "unknown hot quant q4_0 throws");
+    expect_throws([] { (void) basinkv_parse_hot_quant("int8"); }, "unknown hot quant int8 throws");
+    expect_throws([] { (void) basinkv_parse_hot_quant(""); }, "empty hot quant throws");
+
+    // 2) Validation & exact -46.875% (17/32) GPU hot-slab VRAM footprint drop
+    BasinKvConfig f16_cfg;
+    f16_cfg.n_layers = 10;
+    f16_cfg.n_head_q = 16;
+    f16_cfg.n_head_kv = 2;
+    f16_cfg.head_dim = 256;
+    f16_cfg.rope_dim = 64;
+    f16_cfg.block_size = 16;
+    f16_cfg.sink_blocks = 4;
+    f16_cfg.sparse_blocks = 108;
+    f16_cfg.local_blocks = 16;
+    f16_cfg.max_seq_len = 65536;
+    f16_cfg.index_mode = BasinIndexMode::kSphereInt4;
+    f16_cfg.host_quant = BasinHostQuant::kWhtInt4;
+    f16_cfg.hot_quant = BasinHotQuant::kF16;
+    basinkv_validate_config(f16_cfg);
+
+    BasinKvConfig q8_cfg = f16_cfg;
+    q8_cfg.hot_quant = BasinHotQuant::kQ8_0;
+    expect_true(q8_cfg.hot_is_q8(), "hot_is_q8() true for kQ8_0");
+    expect_true(!f16_cfg.hot_is_q8(), "hot_is_q8() false for kF16");
+    basinkv_validate_config(q8_cfg);
+
+    const BasinKvFootprint f16_fp = basinkv_estimate_footprint(f16_cfg);
+    const BasinKvFootprint q8_fp  = basinkv_estimate_footprint(q8_cfg);
+    expect_true(q8_fp.gpu_hot_kv_bytes * 32ULL == f16_fp.gpu_hot_kv_bytes * 17ULL,
+                "Q8_0 hot slab is exact 17/32 (-46.875%) of FP16 hot slab");
+    expect_true(q8_fp.gpu_index_bytes == f16_fp.gpu_index_bytes,
+                "Q8_0 hot slab preserves gpu_index_bytes");
+    expect_true(q8_fp.gpu_meta_bytes == f16_fp.gpu_meta_bytes,
+                "Q8_0 hot slab preserves gpu_meta_bytes");
+    expect_true(q8_fp.host_pinned_bytes == f16_fp.host_pinned_bytes,
+                "Q8_0 hot slab preserves host_pinned_bytes");
+
+    // Non-multiple-of-32 head_dim must be rejected when hot_quant == kQ8_0
+    BasinKvConfig bad_dim = q8_cfg;
+    bad_dim.index_mode = BasinIndexMode::kQuestInt8;
+    bad_dim.host_quant = BasinHostQuant::kInt8;
+    bad_dim.head_dim = 48;
+    bad_dim.rope_dim = 32;
+    expect_throws([&] { basinkv_validate_config(bad_dim); }, "Q8_0 hot slab rejects head_dim % 32 != 0");
+
+    // 3) CPU Q8_0 row quantize & dequantize roundtrip (zero, mixed, small/subnormal)
+    for (int32_t D : {64, 128, 256}) {
+        const int32_t n_rows = 5;
+        const int32_t H = 2;
+        const size_t n_elems = static_cast<size_t>(n_rows) * static_cast<size_t>(H) * static_cast<size_t>(D);
+        const size_t n_groups = n_elems / 32u;
+
+        // Zero rows -> zero codes, zero scales, zero dequant
+        std::vector<uint16_t> z_f16(n_elems, 0u);
+        std::vector<int8_t> z_codes(n_elems, 77);
+        std::vector<uint16_t> z_scales(n_groups, 0x3C00u);
+        std::vector<uint16_t> z_out(n_elems, 0x3C00u);
+        basinkv_quantize_f16_rows_to_q8(z_f16.data(), n_rows, H, D, z_codes.data(), z_scales.data());
+        bool z_ok = true;
+        for (int8_t c : z_codes) if (c != 0) z_ok = false;
+        for (uint16_t sc : z_scales) if (sc != 0u) z_ok = false;
+        expect_true(z_ok, "Q8_0 row quantize of zeros produces zero codes and zero scales");
+        basinkv_dequant_q8_rows_to_f16(z_codes.data(), z_scales.data(), n_rows, H, D, z_out.data());
+        for (uint16_t h : z_out) if (h != 0u) z_ok = false;
+        expect_true(z_ok, "Q8_0 row dequantize of zeros produces exact zero F16");
+
+        // Random + negative + tiny values
+        std::mt19937 rng(98765 + D);
+        std::normal_distribution<float> nd(0.0f, 1.8f);
+        std::vector<uint16_t> src(n_elems), dst(n_elems);
+        for (size_t i = 0; i < n_elems; ++i) {
+            const float v = (i % 32u == 0u) ? 0.0f : ((i % 32u == 1u) ? -2.0e-4f : nd(rng));
+            src[i] = f32_to_f16_bits(v);
+        }
+        std::vector<int8_t> codes(n_elems);
+        std::vector<uint16_t> scales(n_groups);
+        basinkv_quantize_f16_rows_to_q8(src.data(), n_rows, H, D, codes.data(), scales.data());
+        basinkv_dequant_q8_rows_to_f16(codes.data(), scales.data(), n_rows, H, D, dst.data());
+
+        float worst_ratio = 0.0f;
+        for (size_t g = 0; g < n_groups; ++g) {
+            const float sc = f16_bits_to_f32_ref(scales[g]);
+            expect_true(std::isfinite(sc) && sc >= 0.0f, "Q8_0 group scale finite and non-negative");
+            for (size_t j = 0; j < 32u; ++j) {
+                const float orig = f16_bits_to_f32_ref(src[g * 32u + j]);
+                const float rec  = f16_bits_to_f32_ref(dst[g * 32u + j]);
+                const float err  = std::fabs(orig - rec);
+                if (sc > 1e-6f) worst_ratio = std::max(worst_ratio, err / sc);
+                else expect_true(err < 1e-4f, "Q8_0 tiny group reconstruction error < 1e-4");
+            }
+        }
+        expect_true(worst_ratio <= 0.65f, "Q8_0 CPU row roundtrip max error <= 0.65 * scale");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -364,6 +490,7 @@ int main() {
     test_wht_signs();
     test_packed_row_bytes();
     test_cpu_quantize_helpers();
+    test_q8_hot_slab_host_helpers();
     if (g_failures > 0) {
         std::fprintf(stderr, "poly_basinkv_host_test: %d failure(s)\n", g_failures);
         return 1;

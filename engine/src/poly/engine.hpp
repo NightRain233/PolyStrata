@@ -166,6 +166,7 @@ struct Options {
     int basinkv_cap = 8;          ///< BasinKV max cold blocks admitted per KV head per step (1..64; --basinkv-cap N)
     std::string basinkv_index = "quest";    ///< BasinKV GPU block summary index: "quest" or "sphere" (--basinkv-index)
     std::string basinkv_kv_quant = "int8";  ///< BasinKV pinned host KV format: "int8" or "wht_int4" (--basinkv-kv-quant)
+    std::string basinkv_hot_quant = "fp16"; ///< BasinKV GPU hot-slab format: "fp16" (default) or "q8_0" (--basinkv-hot-quant)
     float basinkv_alpha = -1.f;   ///< BasinKV Quest shrunk-box radius weight in [0, 1]; < 0: auto (0.25 if D>=256 else 1.0)
     float basinkv_beta = 0.10f;   ///< BasinKV SphereIndex subspace radius weight beta >= 0 (--basinkv-beta)
     bool basinkv_qsa = false;     ///< BasinKV block selection from the model's own QSA indexer instead of Quest/Sphere

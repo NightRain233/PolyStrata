@@ -3453,8 +3453,8 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
         if (o.kv_resident > 0)
             throw std::runtime_error("--basinkv cannot be combined with --kv-resident");
         if (o.kv_format != KvFmt::kFp16 && o.kv_format != KvFmt::kAuto)
-            throw std::runtime_error("--basinkv uses its own FP16 hot slab + quantized host tier; omit --kv (use "
-                                     "--basinkv-kv-quant int8|wht_int4)");
+            throw std::runtime_error("--basinkv uses its own hot slab + quantized host tier; omit --kv (use "
+                                     "--basinkv-hot-quant fp16|q8_0 and --basinkv-kv-quant int8|wht_int4)");
         if (o.batch < 0)
             throw std::runtime_error("--basinkv requires --batch >= 0");
         if (inkling && !o.draft_model.empty())
@@ -3465,6 +3465,9 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
             throw std::runtime_error("--basinkv-cap must be between 1 and 64");
         (void) basinkv_parse_index_mode(o.basinkv_index);
         (void) basinkv_parse_host_quant(o.basinkv_kv_quant);
+        const BasinHotQuant hot_q = basinkv_parse_hot_quant(o.basinkv_hot_quant);
+        if (inkling && hot_q == BasinHotQuant::kQ8_0)
+            throw std::runtime_error("--basinkv-hot-quant q8_0 is not yet supported on Inkling 2");
         if (!std::isfinite(o.basinkv_alpha) || (o.basinkv_alpha >= 0.f && o.basinkv_alpha > 1.f))
             throw std::runtime_error("--basinkv-alpha must be < 0 (auto) or in [0, 1]");
         if (!std::isfinite(o.basinkv_beta) || o.basinkv_beta < 0.f)
@@ -3474,6 +3477,8 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
                                      name + "' model");
     } else if (o.basinkv_qsa) {
         throw std::runtime_error("--basinkv-qsa requires --basinkv");
+    } else if (o.basinkv_hot_quant != "fp16") {
+        throw std::runtime_error("--basinkv-hot-quant requires --basinkv");
     }
     if (o.kv_format == KvFmt::kFp8 && !inkling)
         throw std::runtime_error("--kv fp8 is Inkling 2's; this is a '" + name + "' model");

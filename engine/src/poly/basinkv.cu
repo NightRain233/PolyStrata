@@ -2145,6 +2145,975 @@ __global__ void f16_to_f32_kernel(const half* src, float* dst, int64_t n) {
     if (i < n) dst[i] = __half2float(src[i]);
 }
 
+// ============================================================================
+// ---- 8. Opt-in Q8_0 GPU Hot Slab Helpers & Kernels (WHI-1372, P2-C) ----
+// ============================================================================
+
+__device__ __forceinline__ float2 load_q8_pair_f32(const int8_t* codes, const half* scales, int32_t d0) {
+    const float sc = __half2float(scales[d0 >> 5]);
+    return make_float2(static_cast<float>(codes[d0]) * sc, static_cast<float>(codes[d0 + 1]) * sc);
+}
+
+__device__ __forceinline__ void quantize_token_int8_from_q8_warp(
+    const int8_t* __restrict__ tk_c, const half* __restrict__ tk_s,
+    const int8_t* __restrict__ tv_c, const half* __restrict__ tv_s,
+    int8_t* __restrict__ dtk, int8_t* __restrict__ dtv,
+    float* __restrict__ out_sk, float* __restrict__ out_sv,
+    int32_t D, int lane
+) {
+    float mk = 0.0f, mv = 0.0f;
+    for (int32_t d = lane; d < D; d += 32) {
+        float fk = fabsf(static_cast<float>(tk_c[d]) * __half2float(tk_s[d >> 5]));
+        float fv = fabsf(static_cast<float>(tv_c[d]) * __half2float(tv_s[d >> 5]));
+        if (fk > mk) mk = fk;
+        if (fv > mv) mv = fv;
+    }
+    mk = warp_max_all_f32(mk);
+    mv = warp_max_all_f32(mv);
+    float sk = fmaxf(__fdiv_rn(mk, 127.0f), 1e-7f);
+    float sv = fmaxf(__fdiv_rn(mv, 127.0f), 1e-7f);
+    float inv_sk = __fdiv_rn(1.0f, sk);
+    float inv_sv = __fdiv_rn(1.0f, sv);
+    if (lane == 0) {
+        *out_sk = sk;
+        *out_sv = sv;
+    }
+    for (int32_t d = lane; d < D; d += 32) {
+        float fk = static_cast<float>(tk_c[d]) * __half2float(tk_s[d >> 5]);
+        float fv = static_cast<float>(tv_c[d]) * __half2float(tv_s[d >> 5]);
+        dtk[d] = static_cast<int8_t>(fminf(fmaxf(rintf(fk * inv_sk), -127.0f), 127.0f));
+        dtv[d] = static_cast<int8_t>(fminf(fmaxf(rintf(fv * inv_sv), -127.0f), 127.0f));
+    }
+}
+
+template <int D_CONST>
+__device__ __forceinline__ void quantize_vec_wht4_from_q8_warp(
+    const int8_t* __restrict__ src_c, const half* __restrict__ src_s,
+    const float* __restrict__ signs,
+    uint8_t* __restrict__ dst_packed, float* __restrict__ out_scale, int lane
+) {
+    constexpr int C = D_CONST / 64;
+    float v[2 * C];
+#pragma unroll
+    for (int c = 0; c < C; ++c) {
+        int d0 = c * 64 + 2 * lane;
+        float2 p = load_q8_pair_f32(src_c, src_s, d0);
+        float2 s = load_pair_f32<float>(signs + d0);
+        v[2 * c]     = p.x * s.x;
+        v[2 * c + 1] = p.y * s.y;
+    }
+    warp_wht_inplace<D_CONST>(v, lane);
+    float lm = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 2 * C; ++i) {
+        float a = fabsf(v[i]);
+        if (isnan(a) || a > lm) lm = a;
+    }
+    float scale = fmaxf(warp_max_all_f32(lm) / 7.0f, 1e-30f);
+    if (lane == 0) *out_scale = scale;
+#pragma unroll
+    for (int c = 0; c < C; ++c) {
+        int q0 = static_cast<int>(fminf(fmaxf(rintf(v[2 * c] / scale), -7.0f), 7.0f));
+        int q1 = static_cast<int>(fminf(fmaxf(rintf(v[2 * c + 1] / scale), -7.0f), 7.0f));
+        dst_packed[c * 32 + lane] = static_cast<uint8_t>(((q0 + 8) & 0xF) | (((q1 + 8) & 0xF) << 4));
+    }
+}
+
+__device__ __forceinline__ void dequantize_token_int8_to_q8_warp(
+    const int8_t* __restrict__ sk_src, const int8_t* __restrict__ sv_src,
+    float ks, float vs,
+    int8_t* __restrict__ dk_c, half* __restrict__ dk_s,
+    int8_t* __restrict__ dv_c, half* __restrict__ dv_s,
+    int32_t D, int lane
+) {
+    const int32_t n_groups = D >> 5;
+    for (int32_t g = 0; g < n_groups; ++g) {
+        const int32_t d = (g << 5) + lane;
+        const float fk = static_cast<float>(sk_src[d]) * ks;
+        const float fv = static_cast<float>(sv_src[d]) * vs;
+        const float dk = warp_max_all_f32(fabsf(fk)) / 127.0f;
+        const float dv = warp_max_all_f32(fabsf(fv)) / 127.0f;
+        const float idk = (dk > 0.0f) ? (1.0f / dk) : 0.0f;
+        const float idv = (dv > 0.0f) ? (1.0f / dv) : 0.0f;
+        dk_c[d] = static_cast<int8_t>(fminf(fmaxf(rintf(fk * idk), -127.0f), 127.0f));
+        dv_c[d] = static_cast<int8_t>(fminf(fmaxf(rintf(fv * idv), -127.0f), 127.0f));
+        if (lane == 0) {
+            dk_s[g] = __float2half(dk);
+            dv_s[g] = __float2half(dv);
+        }
+    }
+}
+
+template <int D_CONST>
+__device__ __forceinline__ void dequantize_vec_wht4_to_q8_warp(
+    const uint8_t* __restrict__ src_packed, float scale, const float* __restrict__ signs,
+    int8_t* __restrict__ dst_c, half* __restrict__ dst_s, int lane
+) {
+    constexpr int C = D_CONST / 64;
+    float v[2 * C];
+#pragma unroll
+    for (int c = 0; c < C; ++c) {
+        uint8_t b = src_packed[c * 32 + lane];
+        v[2 * c]     = static_cast<float>(static_cast<int>(b & 0xFu) - 8) * scale;
+        v[2 * c + 1] = static_cast<float>(static_cast<int>((b >> 4) & 0xFu) - 8) * scale;
+    }
+    warp_wht_inplace<D_CONST>(v, lane);
+#pragma unroll
+    for (int c = 0; c < C; ++c) {
+        const int32_t d0 = c * 64 + 2 * lane;
+        const float2 s = load_pair_f32<float>(signs + d0);
+        const float x0 = v[2 * c] * s.x;
+        const float x1 = v[2 * c + 1] * s.y;
+        float m = fmaxf(fabsf(x0), fabsf(x1));
+#pragma unroll
+        for (int off = 8; off > 0; off >>= 1) {
+            float o = b_shfl_xor_32(m, off);
+            if (isnan(o) || o > m) m = o;
+        }
+        const float d  = m / 127.0f;
+        const float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
+        dst_c[d0]     = static_cast<int8_t>(fminf(fmaxf(rintf(x0 * id), -127.0f), 127.0f));
+        dst_c[d0 + 1] = static_cast<int8_t>(fminf(fmaxf(rintf(x1 * id), -127.0f), 127.0f));
+        if ((lane & 15) == 0) {
+            dst_s[2 * c + (lane >> 4)] = __float2half(d);
+        }
+    }
+}
+
+template <int D_CONST>
+__device__ __forceinline__ void seal_sphere_block_from_q8_warp(
+    const int8_t* __restrict__ k_blk_c, const half* __restrict__ k_blk_s,
+    int64_t tok_stride, int64_t sc_tok_stride,
+    const float* __restrict__ signs, int32_t B, int32_t rope_dim,
+    uint8_t* __restrict__ dst_packed, float* __restrict__ dst_scale, half* __restrict__ dst_radii,
+    int lane
+) {
+    constexpr int C = D_CONST / 64;
+    float mu[2 * C];
+#pragma unroll
+    for (int i = 0; i < 2 * C; ++i) mu[i] = 0.0f;
+
+    for (int32_t t = 0; t < B; ++t) {
+        const int8_t* row_c = k_blk_c + static_cast<int64_t>(t) * tok_stride;
+        const half*   row_s = k_blk_s + static_cast<int64_t>(t) * sc_tok_stride;
+#pragma unroll
+        for (int c = 0; c < C; ++c) {
+            int d0 = c * 64 + 2 * lane;
+            float2 p = load_q8_pair_f32(row_c, row_s, d0);
+            mu[2 * c]     += p.x;
+            mu[2 * c + 1] += p.y;
+        }
+    }
+    const float inv_B = 1.0f / static_cast<float>(B);
+#pragma unroll
+    for (int i = 0; i < 2 * C; ++i) mu[i] *= inv_B;
+
+    float max_sq_rope = 0.0f, max_sq_nope = 0.0f;
+    if (B > 1) {
+        for (int32_t t = 0; t < B; ++t) {
+            const int8_t* row_c = k_blk_c + static_cast<int64_t>(t) * tok_stride;
+            const half*   row_s = k_blk_s + static_cast<int64_t>(t) * sc_tok_stride;
+            float sr = 0.0f, sn = 0.0f;
+#pragma unroll
+            for (int c = 0; c < C; ++c) {
+                int d0 = c * 64 + 2 * lane;
+                float2 p = load_q8_pair_f32(row_c, row_s, d0);
+                float df0 = p.x - mu[2 * c];
+                float df1 = p.y - mu[2 * c + 1];
+                if (d0 < rope_dim) sr = fmaf(df0, df0, sr);
+                else sn = fmaf(df0, df0, sn);
+                if (d0 + 1 < rope_dim) sr = fmaf(df1, df1, sr);
+                else sn = fmaf(df1, df1, sn);
+            }
+            sr = warp_sum_f32(sr);
+            sn = warp_sum_f32(sn);
+            if (lane == 0) {
+                if (isnan(sr) || sr > max_sq_rope) max_sq_rope = sr;
+                if (isnan(sn) || sn > max_sq_nope) max_sq_nope = sn;
+            }
+        }
+    }
+    if (lane == 0) {
+        dst_radii[0] = __float2half(fminf(fmaxf(sqrtf(max_sq_rope), 0.0f), 65504.0f));
+        dst_radii[1] = __float2half(fminf(fmaxf(sqrtf(max_sq_nope), 0.0f), 65504.0f));
+    }
+
+#pragma unroll
+    for (int c = 0; c < C; ++c) {
+        int d0 = c * 64 + 2 * lane;
+        float2 s = load_pair_f32<float>(signs + d0);
+        mu[2 * c]     *= s.x;
+        mu[2 * c + 1] *= s.y;
+    }
+    warp_wht_inplace<D_CONST>(mu, lane);
+    float lm = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 2 * C; ++i) {
+        float a = fabsf(mu[i]);
+        if (isnan(a) || a > lm) lm = a;
+    }
+    float scale = fmaxf(warp_max_all_f32(lm) / 7.0f, 1e-30f);
+    if (lane == 0) *dst_scale = scale;
+#pragma unroll
+    for (int c = 0; c < C; ++c) {
+        int q0 = static_cast<int>(fminf(fmaxf(rintf(mu[2 * c] / scale), -7.0f), 7.0f));
+        int q1 = static_cast<int>(fminf(fmaxf(rintf(mu[2 * c + 1] / scale), -7.0f), 7.0f));
+        dst_packed[c * 32 + lane] = static_cast<uint8_t>(((q0 + 8) & 0xF) | (((q1 + 8) & 0xF) << 4));
+    }
+}
+
+template <typename IN_T>
+__global__ void copy_to_q8_rows_kernel(
+    const IN_T* __restrict__ k_in, const IN_T* __restrict__ v_in,
+    int8_t* __restrict__ hot_k_q8, int8_t* __restrict__ hot_v_q8,
+    half* __restrict__ hot_k_scale, half* __restrict__ hot_v_scale,
+    int64_t in_row0, int64_t dst_row0, int32_t count, int32_t row_elems
+) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int64_t row_groups = static_cast<int64_t>(row_elems >> 5);
+    const int64_t total_groups = static_cast<int64_t>(count) * row_groups;
+    const int64_t g = static_cast<int64_t>(blockIdx.x) * 8 + warp_id;
+    if (g >= total_groups) return;
+
+    const int64_t src_g = in_row0 * row_groups + g;
+    const int64_t dst_g = dst_row0 * row_groups + g;
+    const int64_t src_i = (src_g << 5) + lane;
+    const int64_t dst_i = (dst_g << 5) + lane;
+
+    const float fk = to_f32(k_in[src_i]);
+    const float fv = to_f32(v_in[src_i]);
+    const float dk = warp_max_all_f32(fabsf(fk)) / 127.0f;
+    const float dv = warp_max_all_f32(fabsf(fv)) / 127.0f;
+    const float idk = (dk > 0.0f) ? (1.0f / dk) : 0.0f;
+    const float idv = (dv > 0.0f) ? (1.0f / dv) : 0.0f;
+    hot_k_q8[dst_i] = static_cast<int8_t>(fminf(fmaxf(rintf(fk * idk), -127.0f), 127.0f));
+    hot_v_q8[dst_i] = static_cast<int8_t>(fminf(fmaxf(rintf(fv * idv), -127.0f), 127.0f));
+    if (lane == 0) {
+        hot_k_scale[dst_g] = __float2half(dk);
+        hot_v_scale[dst_g] = __float2half(dv);
+    }
+}
+
+__global__ void dequant_q8_to_f16_rows_kernel(
+    const int8_t* __restrict__ hot_k_q8, const int8_t* __restrict__ hot_v_q8,
+    const half* __restrict__ hot_k_scale, const half* __restrict__ hot_v_scale,
+    half* __restrict__ dst_k, half* __restrict__ dst_v,
+    int64_t src_row0, int64_t dst_row0, int32_t count, int32_t row_elems
+) {
+    const int64_t total = static_cast<int64_t>(count) * row_elems;
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int64_t src_i = src_row0 * row_elems + idx;
+    const int64_t dst_i = dst_row0 * row_elems + idx;
+    const int64_t src_g = src_i >> 5;
+    dst_k[dst_i] = __float2half(static_cast<float>(hot_k_q8[src_i]) * __half2float(hot_k_scale[src_g]));
+    dst_v[dst_i] = __float2half(static_cast<float>(hot_v_q8[src_i]) * __half2float(hot_v_scale[src_g]));
+}
+
+__global__ void zero_q8_rows_kernel(
+    int8_t* hot_k_q8, int8_t* hot_v_q8, half* hot_k_scale, half* hot_v_scale,
+    int64_t dst_row0, int32_t count, int32_t row_elems
+) {
+    const int64_t total = static_cast<int64_t>(count) * row_elems;
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int64_t dst_i = dst_row0 * row_elems + idx;
+    hot_k_q8[dst_i] = 0;
+    hot_v_q8[dst_i] = 0;
+    if ((idx & 31) == 0) {
+        const int64_t dst_g = dst_i >> 5;
+        hot_k_scale[dst_g] = __float2half(0.0f);
+        hot_v_scale[dst_g] = __float2half(0.0f);
+    }
+}
+
+__global__ void recompute_tail_extrema_q8_kernel(
+    const int8_t* __restrict__ hot_k_q8, const half* __restrict__ hot_k_scale,
+    float* __restrict__ tail_k_min, float* __restrict__ tail_k_max,
+    int32_t H_kv, int32_t B, int32_t D, int32_t slot, int32_t valid_toks
+) {
+    const int64_t total = static_cast<int64_t>(H_kv) * D;
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    if (valid_toks <= 0) {
+        tail_k_min[idx] = 0.0f;
+        tail_k_max[idx] = 0.0f;
+        return;
+    }
+    const int32_t h = static_cast<int32_t>(idx / D);
+    const int32_t d = static_cast<int32_t>(idx - static_cast<int64_t>(h) * D);
+    const int32_t nb_head = D >> 5;
+    const int64_t tok_stride = static_cast<int64_t>(H_kv) * D;
+    const int64_t sc_tok_stride = static_cast<int64_t>(H_kv) * nb_head;
+    const int64_t base = static_cast<int64_t>(slot) * B * tok_stride + static_cast<int64_t>(h) * D + d;
+    const int64_t sc_base = static_cast<int64_t>(slot) * B * sc_tok_stride + static_cast<int64_t>(h) * nb_head + (d >> 5);
+    float mn = static_cast<float>(hot_k_q8[base]) * __half2float(hot_k_scale[sc_base]);
+    float mx = mn;
+    for (int32_t t = 1; t < valid_toks; ++t) {
+        float f = static_cast<float>(hot_k_q8[base + static_cast<int64_t>(t) * tok_stride]) *
+                  __half2float(hot_k_scale[sc_base + static_cast<int64_t>(t) * sc_tok_stride]);
+        mn = fminf(mn, f);
+        mx = fmaxf(mx, f);
+    }
+    tail_k_min[idx] = mn;
+    tail_k_max[idx] = mx;
+}
+
+__global__ void append_decode_token_q8_kernel(
+    int8_t* __restrict__ hot_k_q8, int8_t* __restrict__ hot_v_q8,
+    half* __restrict__ hot_k_scale, half* __restrict__ hot_v_scale,
+    float* __restrict__ tail_k_min, float* __restrict__ tail_k_max,
+    int32_t* __restrict__ gpu_to_cpu, int32_t* __restrict__ cpu_to_gpu,
+    int64_t* __restrict__ last_selected_step,
+    const float* __restrict__ k_new, const float* __restrict__ v_new,
+    const long long* __restrict__ d_pos_ptr,
+    int32_t* __restrict__ d_seq_len, const int64_t* __restrict__ d_step_ptr,
+    long long* __restrict__ d_eff_pos,
+    int32_t static_pos, int64_t static_step,
+    int32_t H_kv, int32_t W, int32_t M, int32_t B, int32_t D, int32_t max_seq_len
+) {
+    int32_t pos = static_pos;
+    if (d_pos_ptr != nullptr) pos = static_cast<int32_t>(*d_pos_ptr);
+    else if (static_pos < 0 && d_seq_len != nullptr) pos = *d_seq_len;
+    if (pos < 0 || pos >= max_seq_len) return;
+    int64_t step = (d_step_ptr != nullptr) ? (*d_step_ptr) : static_step;
+
+    const int32_t blk = pos / B;
+    const int32_t off = pos - blk * B;
+    const int32_t dst_slot = (blk < W) ? blk : (W - 1);
+    const int32_t dst_row  = dst_slot * B + off;
+    const int64_t total    = static_cast<int64_t>(H_kv) * D;
+    const int32_t n_groups = static_cast<int32_t>(total >> 5);
+    const int64_t row_off  = static_cast<int64_t>(dst_row) * total;
+    const int64_t sc_off   = static_cast<int64_t>(dst_row) * n_groups;
+
+    const int warp_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int n_warps = blockDim.x >> 5;
+
+    for (int32_t g = warp_id; g < n_groups; g += n_warps) {
+        const int64_t idx = (static_cast<int64_t>(g) << 5) + lane;
+        const float fk = k_new[idx];
+        const float fv = v_new[idx];
+        const float dk = warp_max_all_f32(fabsf(fk)) / 127.0f;
+        const float dv = warp_max_all_f32(fabsf(fv)) / 127.0f;
+        const half  sk = __float2half(dk);
+        const half  sv = __float2half(dv);
+        const float idk = (dk > 0.0f) ? (1.0f / dk) : 0.0f;
+        const float idv = (dv > 0.0f) ? (1.0f / dv) : 0.0f;
+        const int8_t ck = static_cast<int8_t>(fminf(fmaxf(rintf(fk * idk), -127.0f), 127.0f));
+        const int8_t cv = static_cast<int8_t>(fminf(fmaxf(rintf(fv * idv), -127.0f), 127.0f));
+        hot_k_q8[row_off + idx] = ck;
+        hot_v_q8[row_off + idx] = cv;
+        if (lane == 0) {
+            hot_k_scale[sc_off + g] = sk;
+            hot_v_scale[sc_off + g] = sv;
+        }
+        if (tail_k_min != nullptr) {
+            const float f = static_cast<float>(ck) * __half2float(sk);
+            if (off == 0) {
+                tail_k_min[idx] = f;
+                tail_k_max[idx] = f;
+            } else {
+                tail_k_min[idx] = fminf(tail_k_min[idx], f);
+                tail_k_max[idx] = fmaxf(tail_k_max[idx], f);
+            }
+        }
+    }
+    if (off == 0) {
+        for (int32_t h = threadIdx.x; h < H_kv; h += blockDim.x) {
+            rebind_slot(gpu_to_cpu + static_cast<int64_t>(h) * W,
+                        cpu_to_gpu + static_cast<int64_t>(h) * M, W, M, dst_slot, blk);
+            last_selected_step[static_cast<int64_t>(h) * W + dst_slot] = step;
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        if (d_seq_len) *d_seq_len = pos + 1;
+        if (d_eff_pos) *d_eff_pos = static_cast<long long>(dst_row);
+    }
+}
+
+__global__ void uva_gather_int8_q8_kernel(
+    const int8_t* __restrict__ cpu_k, const int8_t* __restrict__ cpu_v,
+    const float* __restrict__ cpu_sk, const float* __restrict__ cpu_sv,
+    int8_t* __restrict__ hot_k_q8, int8_t* __restrict__ hot_v_q8,
+    half* __restrict__ hot_k_scale, half* __restrict__ hot_v_scale,
+    const int32_t* __restrict__ src_blks, const int32_t* __restrict__ dst_slots,
+    const uint8_t* __restrict__ valid,
+    int32_t H_kv, int32_t C, int32_t M, int32_t W, int32_t B, int32_t D
+) {
+    const int32_t task = static_cast<int32_t>(blockIdx.x);
+    if (task >= H_kv * C || !valid[task]) return;
+    const int32_t h = task / C;
+    const int32_t sb = src_blks[task], ds = dst_slots[task];
+    if (h >= H_kv || sb < 0 || sb >= M || ds < 0 || ds >= W) return;
+
+    const int64_t blk_elems = static_cast<int64_t>(B) * D;
+    const int64_t src_idx = static_cast<int64_t>(h) * M + sb;
+    const int8_t* sk_src = cpu_k + src_idx * blk_elems;
+    const int8_t* sv_src = cpu_v + src_idx * blk_elems;
+    const float*  ks_ptr = cpu_sk + src_idx * B;
+    const float*  vs_ptr = cpu_sv + src_idx * B;
+
+    const int32_t nb_head = D >> 5;
+    const int64_t tok_stride = static_cast<int64_t>(H_kv) * D;
+    const int64_t sc_tok_stride = static_cast<int64_t>(H_kv) * nb_head;
+    const int64_t dst_base = static_cast<int64_t>(ds) * B * tok_stride + static_cast<int64_t>(h) * D;
+    const int64_t sc_dst_base = static_cast<int64_t>(ds) * B * sc_tok_stride + static_cast<int64_t>(h) * nb_head;
+    const int warp_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    for (int32_t tok = warp_id; tok < B; tok += 8) {
+        dequantize_token_int8_to_q8_warp(
+            sk_src + static_cast<int64_t>(tok) * D, sv_src + static_cast<int64_t>(tok) * D,
+            ks_ptr[tok], vs_ptr[tok],
+            hot_k_q8 + dst_base + static_cast<int64_t>(tok) * tok_stride,
+            hot_k_scale + sc_dst_base + static_cast<int64_t>(tok) * sc_tok_stride,
+            hot_v_q8 + dst_base + static_cast<int64_t>(tok) * tok_stride,
+            hot_v_scale + sc_dst_base + static_cast<int64_t>(tok) * sc_tok_stride, D, lane);
+    }
+}
+
+template <int D_CONST>
+__global__ void uva_gather_wht4_q8_kernel(
+    const int8_t* __restrict__ cpu_k, const int8_t* __restrict__ cpu_v,
+    const float* __restrict__ cpu_sk, const float* __restrict__ cpu_sv,
+    const float* __restrict__ signs,
+    int8_t* __restrict__ hot_k_q8, int8_t* __restrict__ hot_v_q8,
+    half* __restrict__ hot_k_scale, half* __restrict__ hot_v_scale,
+    const int32_t* __restrict__ src_blks, const int32_t* __restrict__ dst_slots,
+    const uint8_t* __restrict__ valid,
+    int32_t H_kv, int32_t C, int32_t M, int32_t W, int32_t B
+) {
+    const int32_t task = static_cast<int32_t>(blockIdx.x);
+    if (task >= H_kv * C || !valid[task]) return;
+    const int32_t h = task / C;
+    const int32_t sb = src_blks[task], ds = dst_slots[task];
+    if (h >= H_kv || sb < 0 || sb >= M || ds < 0 || ds >= W) return;
+
+    constexpr int32_t D_HALF  = D_CONST / 2;
+    constexpr int32_t NB_HEAD = D_CONST / 32;
+    const int64_t blk_bytes = static_cast<int64_t>(B) * D_HALF;
+    const int64_t src_idx = static_cast<int64_t>(h) * M + sb;
+    const uint8_t* sk_src = reinterpret_cast<const uint8_t*>(cpu_k) + src_idx * blk_bytes;
+    const uint8_t* sv_src = reinterpret_cast<const uint8_t*>(cpu_v) + src_idx * blk_bytes;
+    const float*   ks_ptr = cpu_sk + src_idx * B;
+    const float*   vs_ptr = cpu_sv + src_idx * B;
+
+    const int64_t tok_stride = static_cast<int64_t>(H_kv) * D_CONST;
+    const int64_t sc_tok_stride = static_cast<int64_t>(H_kv) * NB_HEAD;
+    const int64_t dst_base = static_cast<int64_t>(ds) * B * tok_stride + static_cast<int64_t>(h) * D_CONST;
+    const int64_t sc_dst_base = static_cast<int64_t>(ds) * B * sc_tok_stride + static_cast<int64_t>(h) * NB_HEAD;
+    const int warp_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    for (int32_t tok = warp_id; tok < B; tok += 8) {
+        dequantize_vec_wht4_to_q8_warp<D_CONST>(
+            sk_src + static_cast<int64_t>(tok) * D_HALF, ks_ptr[tok], signs,
+            hot_k_q8 + dst_base + static_cast<int64_t>(tok) * tok_stride,
+            hot_k_scale + sc_dst_base + static_cast<int64_t>(tok) * sc_tok_stride, lane);
+        dequantize_vec_wht4_to_q8_warp<D_CONST>(
+            sv_src + static_cast<int64_t>(tok) * D_HALF, vs_ptr[tok], signs,
+            hot_v_q8 + dst_base + static_cast<int64_t>(tok) * tok_stride,
+            hot_v_scale + sc_dst_base + static_cast<int64_t>(tok) * sc_tok_stride, lane);
+    }
+}
+
+__global__ void staged_gather_int8_q8_kernel(
+    const int8_t* __restrict__ st_k, const int8_t* __restrict__ st_v,
+    const float* __restrict__ st_sk, const float* __restrict__ st_sv,
+    const int32_t* __restrict__ th, const int32_t* __restrict__ ts,
+    int8_t* __restrict__ hot_k_q8, int8_t* __restrict__ hot_v_q8,
+    half* __restrict__ hot_k_scale, half* __restrict__ hot_v_scale,
+    int32_t n_valid, int32_t H_kv, int32_t W, int32_t B, int32_t D
+) {
+    const int32_t task = static_cast<int32_t>(blockIdx.x);
+    if (task >= n_valid) return;
+    const int32_t h = th[task], ds = ts[task];
+    if (h < 0 || h >= H_kv || ds < 0 || ds >= W) return;
+
+    const int64_t blk_elems = static_cast<int64_t>(B) * D;
+    const int8_t* sk_src = st_k + static_cast<int64_t>(task) * blk_elems;
+    const int8_t* sv_src = st_v + static_cast<int64_t>(task) * blk_elems;
+    const float*  ks_ptr = st_sk + static_cast<int64_t>(task) * B;
+    const float*  vs_ptr = st_sv + static_cast<int64_t>(task) * B;
+
+    const int32_t nb_head = D >> 5;
+    const int64_t tok_stride = static_cast<int64_t>(H_kv) * D;
+    const int64_t sc_tok_stride = static_cast<int64_t>(H_kv) * nb_head;
+    const int64_t dst_base = static_cast<int64_t>(ds) * B * tok_stride + static_cast<int64_t>(h) * D;
+    const int64_t sc_dst_base = static_cast<int64_t>(ds) * B * sc_tok_stride + static_cast<int64_t>(h) * nb_head;
+    const int warp_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    for (int32_t tok = warp_id; tok < B; tok += 8) {
+        dequantize_token_int8_to_q8_warp(
+            sk_src + static_cast<int64_t>(tok) * D, sv_src + static_cast<int64_t>(tok) * D,
+            ks_ptr[tok], vs_ptr[tok],
+            hot_k_q8 + dst_base + static_cast<int64_t>(tok) * tok_stride,
+            hot_k_scale + sc_dst_base + static_cast<int64_t>(tok) * sc_tok_stride,
+            hot_v_q8 + dst_base + static_cast<int64_t>(tok) * tok_stride,
+            hot_v_scale + sc_dst_base + static_cast<int64_t>(tok) * sc_tok_stride, D, lane);
+    }
+}
+
+template <int D_CONST>
+__global__ void staged_gather_wht4_q8_kernel(
+    const int8_t* __restrict__ st_k, const int8_t* __restrict__ st_v,
+    const float* __restrict__ st_sk, const float* __restrict__ st_sv,
+    const float* __restrict__ signs,
+    const int32_t* __restrict__ th, const int32_t* __restrict__ ts,
+    int8_t* __restrict__ hot_k_q8, int8_t* __restrict__ hot_v_q8,
+    half* __restrict__ hot_k_scale, half* __restrict__ hot_v_scale,
+    int32_t n_valid, int32_t H_kv, int32_t W, int32_t B
+) {
+    const int32_t task = static_cast<int32_t>(blockIdx.x);
+    if (task >= n_valid) return;
+    const int32_t h = th[task], ds = ts[task];
+    if (h < 0 || h >= H_kv || ds < 0 || ds >= W) return;
+
+    constexpr int32_t D_HALF  = D_CONST / 2;
+    constexpr int32_t NB_HEAD = D_CONST / 32;
+    const int64_t blk_bytes = static_cast<int64_t>(B) * D_HALF;
+    const uint8_t* sk_src = reinterpret_cast<const uint8_t*>(st_k) + static_cast<int64_t>(task) * blk_bytes;
+    const uint8_t* sv_src = reinterpret_cast<const uint8_t*>(st_v) + static_cast<int64_t>(task) * blk_bytes;
+    const float*   ks_ptr = st_sk + static_cast<int64_t>(task) * B;
+    const float*   vs_ptr = st_sv + static_cast<int64_t>(task) * B;
+
+    const int64_t tok_stride = static_cast<int64_t>(H_kv) * D_CONST;
+    const int64_t sc_tok_stride = static_cast<int64_t>(H_kv) * NB_HEAD;
+    const int64_t dst_base = static_cast<int64_t>(ds) * B * tok_stride + static_cast<int64_t>(h) * D_CONST;
+    const int64_t sc_dst_base = static_cast<int64_t>(ds) * B * sc_tok_stride + static_cast<int64_t>(h) * NB_HEAD;
+    const int warp_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    for (int32_t tok = warp_id; tok < B; tok += 8) {
+        dequantize_vec_wht4_to_q8_warp<D_CONST>(
+            sk_src + static_cast<int64_t>(tok) * D_HALF, ks_ptr[tok], signs,
+            hot_k_q8 + dst_base + static_cast<int64_t>(tok) * tok_stride,
+            hot_k_scale + sc_dst_base + static_cast<int64_t>(tok) * sc_tok_stride, lane);
+        dequantize_vec_wht4_to_q8_warp<D_CONST>(
+            sv_src + static_cast<int64_t>(tok) * D_HALF, vs_ptr[tok], signs,
+            hot_v_q8 + dst_base + static_cast<int64_t>(tok) * tok_stride,
+            hot_v_scale + sc_dst_base + static_cast<int64_t>(tok) * sc_tok_stride, lane);
+    }
+}
+
+template <int D_CONST, bool SPHERE, bool WHT4>
+__global__ void flush_rotate_seal_q8_kernel(
+    int8_t* __restrict__ hot_k_q8, int8_t* __restrict__ hot_v_q8,
+    half* __restrict__ hot_k_scale, half* __restrict__ hot_v_scale,
+    int8_t* __restrict__ cpu_k, int8_t* __restrict__ cpu_v,
+    float* __restrict__ cpu_sk, float* __restrict__ cpu_sv,
+    int32_t* __restrict__ gpu_to_cpu, int32_t* __restrict__ cpu_to_gpu,
+    int64_t* __restrict__ last_selected_step,
+    const float* __restrict__ tail_k_min, const float* __restrict__ tail_k_max,
+    int8_t* __restrict__ idx_k_min, int8_t* __restrict__ idx_k_max,
+    float* __restrict__ idx_smin, float* __restrict__ idx_smax,
+    const float* __restrict__ wht_signs,
+    uint8_t* __restrict__ sphere_packed, float* __restrict__ sphere_scale, half* __restrict__ sphere_radii,
+    int32_t H_kv, int32_t W, int32_t M, int32_t B, int32_t D_runtime, int32_t rope_dim,
+    int32_t max_seq_len, int32_t local_blocks, int32_t lstart,
+    int32_t cpu_M, int32_t cpu_dst_blk,
+    int32_t static_pos, int64_t step,
+    const long long* __restrict__ d_pos_ptr,
+    const int32_t* __restrict__ d_seq_len_ptr,
+    const int64_t* __restrict__ d_step_ptr
+) {
+    const int32_t h = static_cast<int32_t>(blockIdx.x);
+    if (h >= H_kv) return;
+
+    int32_t pos = static_pos;
+    if (d_pos_ptr != nullptr) pos = static_cast<int32_t>(*d_pos_ptr);
+    else if (d_seq_len_ptr != nullptr) pos = *d_seq_len_ptr;
+    if (pos <= 0 || pos >= max_seq_len) return;
+    const int32_t new_blk = pos / B;
+    if (pos != new_blk * B) return;
+    if (d_step_ptr != nullptr) step = *d_step_ptr;
+
+    const int32_t prev_blk  = new_blk - 1;
+    const int32_t prev_slot = (new_blk < W) ? prev_blk : (W - 1);
+    const int32_t new_slot  = (new_blk < W) ? new_blk  : (W - 1);
+    const int32_t ring_slot = (new_blk < W) ? -1 : canonical_ring_slot(prev_blk, lstart, local_blocks);
+    const int32_t host_blk  = (cpu_dst_blk >= 0) ? cpu_dst_blk : prev_blk;
+
+    const int tid     = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane    = tid & 31;
+    const int32_t D   = (D_CONST > 0) ? D_CONST : D_runtime;
+    const int32_t nb_head     = D >> 5;
+    const int64_t tok_stride  = static_cast<int64_t>(H_kv) * D;
+    const int64_t slot_stride = static_cast<int64_t>(B) * tok_stride;
+    const int64_t head_off    = static_cast<int64_t>(h) * D;
+    const int64_t blk_elems   = static_cast<int64_t>(B) * D;
+    const int64_t sc_tok_stride  = static_cast<int64_t>(H_kv) * nb_head;
+    const int64_t sc_slot_stride = static_cast<int64_t>(B) * sc_tok_stride;
+    const int64_t sc_head_off    = static_cast<int64_t>(h) * nb_head;
+    const int64_t blk_scales     = static_cast<int64_t>(B) * nb_head;
+
+    if (prev_slot >= 0 && prev_slot < W && prev_blk >= 0 && prev_blk < M && host_blk >= 0 && host_blk < cpu_M) {
+        const int64_t dst_blk_idx = static_cast<int64_t>(h) * cpu_M + host_blk;
+        const int64_t src_base    = static_cast<int64_t>(prev_slot) * slot_stride + head_off;
+        const int64_t sc_src_base = static_cast<int64_t>(prev_slot) * sc_slot_stride + sc_head_off;
+        float* sk_ptr = cpu_sk + dst_blk_idx * B;
+        float* sv_ptr = cpu_sv + dst_blk_idx * B;
+        if constexpr (WHT4) {
+            constexpr int32_t DH = D_CONST / 2;
+            uint8_t* dk = reinterpret_cast<uint8_t*>(cpu_k) + dst_blk_idx * (static_cast<int64_t>(B) * DH);
+            uint8_t* dv = reinterpret_cast<uint8_t*>(cpu_v) + dst_blk_idx * (static_cast<int64_t>(B) * DH);
+            for (int32_t t = warp_id; t < B; t += 8) {
+                quantize_vec_wht4_from_q8_warp<D_CONST>(
+                    hot_k_q8 + src_base + static_cast<int64_t>(t) * tok_stride,
+                    hot_k_scale + sc_src_base + static_cast<int64_t>(t) * sc_tok_stride,
+                    wht_signs, dk + static_cast<int64_t>(t) * DH, sk_ptr + t, lane);
+                quantize_vec_wht4_from_q8_warp<D_CONST>(
+                    hot_v_q8 + src_base + static_cast<int64_t>(t) * tok_stride,
+                    hot_v_scale + sc_src_base + static_cast<int64_t>(t) * sc_tok_stride,
+                    wht_signs, dv + static_cast<int64_t>(t) * DH, sv_ptr + t, lane);
+            }
+        } else {
+            int8_t* dk = cpu_k + dst_blk_idx * blk_elems;
+            int8_t* dv = cpu_v + dst_blk_idx * blk_elems;
+            for (int32_t t = warp_id; t < B; t += 8) {
+                quantize_token_int8_from_q8_warp(
+                    hot_k_q8 + src_base + static_cast<int64_t>(t) * tok_stride,
+                    hot_k_scale + sc_src_base + static_cast<int64_t>(t) * sc_tok_stride,
+                    hot_v_q8 + src_base + static_cast<int64_t>(t) * tok_stride,
+                    hot_v_scale + sc_src_base + static_cast<int64_t>(t) * sc_tok_stride,
+                    dk + static_cast<int64_t>(t) * D, dv + static_cast<int64_t>(t) * D,
+                    sk_ptr + t, sv_ptr + t, D, lane);
+            }
+        }
+    }
+
+    if (ring_slot >= 0 && ring_slot < W && ring_slot != prev_slot) {
+        const int64_t src_base    = static_cast<int64_t>(prev_slot) * slot_stride + head_off;
+        const int64_t dst_base    = static_cast<int64_t>(ring_slot) * slot_stride + head_off;
+        const int64_t sc_src_base = static_cast<int64_t>(prev_slot) * sc_slot_stride + sc_head_off;
+        const int64_t sc_dst_base = static_cast<int64_t>(ring_slot) * sc_slot_stride + sc_head_off;
+        for (int64_t idx = tid; idx < blk_elems; idx += 256) {
+            int64_t t = idx / D, d = idx - t * D;
+            int64_t off = t * tok_stride + d;
+            hot_k_q8[dst_base + off] = hot_k_q8[src_base + off];
+            hot_v_q8[dst_base + off] = hot_v_q8[src_base + off];
+        }
+        for (int64_t idx = tid; idx < blk_scales; idx += 256) {
+            int64_t t = idx / nb_head, g = idx - t * nb_head;
+            int64_t off = t * sc_tok_stride + g;
+            hot_k_scale[sc_dst_base + off] = hot_k_scale[sc_src_base + off];
+            hot_v_scale[sc_dst_base + off] = hot_v_scale[sc_src_base + off];
+        }
+    }
+
+    if constexpr (SPHERE) {
+        if (sphere_packed != nullptr && warp_id == 0 && prev_slot >= 0 && prev_blk >= 0 && prev_blk < M) {
+            const int64_t src_base    = static_cast<int64_t>(prev_slot) * slot_stride + head_off;
+            const int64_t sc_src_base = static_cast<int64_t>(prev_slot) * sc_slot_stride + sc_head_off;
+            const int64_t bidx = static_cast<int64_t>(h) * M + prev_blk;
+            seal_sphere_block_from_q8_warp<D_CONST>(
+                hot_k_q8 + src_base, hot_k_scale + sc_src_base, tok_stride, sc_tok_stride,
+                wht_signs, B, rope_dim,
+                sphere_packed + bidx * (D_CONST / 2), sphere_scale + bidx, sphere_radii + bidx * 2, lane);
+        }
+    } else {
+        if (prev_blk >= 0 && prev_blk < M && tail_k_min != nullptr && idx_k_min != nullptr) {
+            const int64_t bidx = static_cast<int64_t>(h) * M + prev_blk;
+            seal_quest_int8_head(
+                tail_k_min + static_cast<int64_t>(h) * D, tail_k_max + static_cast<int64_t>(h) * D,
+                idx_k_min + bidx * D, idx_k_max + bidx * D,
+                idx_smin + bidx, idx_smax + bidx, D, warp_id, lane);
+        }
+    }
+
+    __syncthreads();
+
+    if (new_slot >= 0 && new_slot < W) {
+        const int64_t dst_base    = static_cast<int64_t>(new_slot) * slot_stride + head_off;
+        const int64_t sc_dst_base = static_cast<int64_t>(new_slot) * sc_slot_stride + sc_head_off;
+        for (int64_t idx = tid; idx < blk_elems; idx += 256) {
+            int64_t t = idx / D, d = idx - t * D;
+            int64_t off = t * tok_stride + d;
+            hot_k_q8[dst_base + off] = 0;
+            hot_v_q8[dst_base + off] = 0;
+        }
+        const half zh = __float2half(0.0f);
+        for (int64_t idx = tid; idx < blk_scales; idx += 256) {
+            int64_t t = idx / nb_head, g = idx - t * nb_head;
+            int64_t off = t * sc_tok_stride + g;
+            hot_k_scale[sc_dst_base + off] = zh;
+            hot_v_scale[sc_dst_base + off] = zh;
+        }
+    }
+
+    if (tid == 0) {
+        int32_t* g2c = gpu_to_cpu + static_cast<int64_t>(h) * W;
+        int32_t* c2g = cpu_to_gpu + static_cast<int64_t>(h) * M;
+        int64_t* lrs = last_selected_step + static_cast<int64_t>(h) * W;
+        if (ring_slot >= 0 && ring_slot < W && prev_blk >= 0 && prev_blk < M) {
+            rebind_slot(g2c, c2g, W, M, ring_slot, prev_blk);
+            lrs[ring_slot] = step;
+        }
+        if (new_slot >= 0 && new_slot < W && new_blk >= 0 && new_blk < M) {
+            rebind_slot(g2c, c2g, W, M, new_slot, new_blk);
+            lrs[new_slot] = step;
+        }
+    }
+}
+
+template <int D_CONST, bool SPHERE, bool WHT4>
+__global__ void seal_hot_slot_block_q8_kernel(
+    const int8_t* __restrict__ hot_k_q8, const int8_t* __restrict__ hot_v_q8,
+    const half* __restrict__ hot_k_scale, const half* __restrict__ hot_v_scale,
+    int8_t* __restrict__ cpu_k, int8_t* __restrict__ cpu_v,
+    float* __restrict__ cpu_sk, float* __restrict__ cpu_sv,
+    int8_t* __restrict__ idx_k_min, int8_t* __restrict__ idx_k_max,
+    float* __restrict__ idx_smin, float* __restrict__ idx_smax,
+    const float* __restrict__ wht_signs,
+    uint8_t* __restrict__ sphere_packed, float* __restrict__ sphere_scale, half* __restrict__ sphere_radii,
+    int32_t H_kv, int32_t M, int32_t cpu_M, int32_t B, int32_t D_runtime, int32_t rope_dim,
+    int32_t src_slot, int32_t blk, int32_t host_blk
+) {
+    const int32_t h = static_cast<int32_t>(blockIdx.x);
+    if (h >= H_kv) return;
+    const int tid     = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane    = tid & 31;
+    const int32_t D   = (D_CONST > 0) ? D_CONST : D_runtime;
+    const int32_t nb_head = D >> 5;
+    const int64_t tok_stride = static_cast<int64_t>(H_kv) * D;
+    const int64_t sc_tok_stride = static_cast<int64_t>(H_kv) * nb_head;
+    const int64_t src_base = static_cast<int64_t>(src_slot) * B * tok_stride + static_cast<int64_t>(h) * D;
+    const int64_t sc_src_base = static_cast<int64_t>(src_slot) * B * sc_tok_stride + static_cast<int64_t>(h) * nb_head;
+    const int64_t dst_blk_idx = static_cast<int64_t>(h) * cpu_M + host_blk;
+
+    float* sk_ptr = cpu_sk + dst_blk_idx * B;
+    float* sv_ptr = cpu_sv + dst_blk_idx * B;
+    if constexpr (WHT4) {
+        constexpr int32_t DH = D_CONST / 2;
+        uint8_t* dk = reinterpret_cast<uint8_t*>(cpu_k) + dst_blk_idx * (static_cast<int64_t>(B) * DH);
+        uint8_t* dv = reinterpret_cast<uint8_t*>(cpu_v) + dst_blk_idx * (static_cast<int64_t>(B) * DH);
+        for (int32_t t = warp_id; t < B; t += 8) {
+            quantize_vec_wht4_from_q8_warp<D_CONST>(
+                hot_k_q8 + src_base + static_cast<int64_t>(t) * tok_stride,
+                hot_k_scale + sc_src_base + static_cast<int64_t>(t) * sc_tok_stride,
+                wht_signs, dk + static_cast<int64_t>(t) * DH, sk_ptr + t, lane);
+            quantize_vec_wht4_from_q8_warp<D_CONST>(
+                hot_v_q8 + src_base + static_cast<int64_t>(t) * tok_stride,
+                hot_v_scale + sc_src_base + static_cast<int64_t>(t) * sc_tok_stride,
+                wht_signs, dv + static_cast<int64_t>(t) * DH, sv_ptr + t, lane);
+        }
+    } else {
+        int8_t* dk = cpu_k + dst_blk_idx * (static_cast<int64_t>(B) * D);
+        int8_t* dv = cpu_v + dst_blk_idx * (static_cast<int64_t>(B) * D);
+        for (int32_t t = warp_id; t < B; t += 8) {
+            quantize_token_int8_from_q8_warp(
+                hot_k_q8 + src_base + static_cast<int64_t>(t) * tok_stride,
+                hot_k_scale + sc_src_base + static_cast<int64_t>(t) * sc_tok_stride,
+                hot_v_q8 + src_base + static_cast<int64_t>(t) * tok_stride,
+                hot_v_scale + sc_src_base + static_cast<int64_t>(t) * sc_tok_stride,
+                dk + static_cast<int64_t>(t) * D, dv + static_cast<int64_t>(t) * D,
+                sk_ptr + t, sv_ptr + t, D, lane);
+        }
+    }
+
+    const int64_t idx_blk = static_cast<int64_t>(h) * M + blk;
+    if constexpr (SPHERE) {
+        if (sphere_packed != nullptr && warp_id == 0) {
+            seal_sphere_block_from_q8_warp<D_CONST>(
+                hot_k_q8 + src_base, hot_k_scale + sc_src_base, tok_stride, sc_tok_stride,
+                wht_signs, B, rope_dim,
+                sphere_packed + idx_blk * (D_CONST / 2), sphere_scale + idx_blk, sphere_radii + idx_blk * 2, lane);
+        }
+    } else if (idx_k_min != nullptr) {
+        extern __shared__ float smem_mm[];
+        float* s_min = smem_mm;
+        float* s_max = smem_mm + D;
+        for (int32_t d = tid; d < D; d += 256) {
+            const int32_t g = d >> 5;
+            float mn = static_cast<float>(hot_k_q8[src_base + d]) * __half2float(hot_k_scale[sc_src_base + g]);
+            float mx = mn;
+            for (int32_t t = 1; t < B; ++t) {
+                float f = static_cast<float>(hot_k_q8[src_base + static_cast<int64_t>(t) * tok_stride + d]) *
+                          __half2float(hot_k_scale[sc_src_base + static_cast<int64_t>(t) * sc_tok_stride + g]);
+                mn = fminf(mn, f);
+                mx = fmaxf(mx, f);
+            }
+            s_min[d] = mn;
+            s_max[d] = mx;
+        }
+        __syncthreads();
+        seal_quest_int8_head(s_min, s_max, idx_k_min + idx_blk * D, idx_k_max + idx_blk * D,
+                             idx_smin + idx_blk, idx_smax + idx_blk, D, warp_id, lane);
+    }
+}
+
+__global__ void materialize_range_int8_q8_kernel(
+    const int8_t* __restrict__ cpu_k, const int8_t* __restrict__ cpu_v,
+    const float* __restrict__ cpu_sk, const float* __restrict__ cpu_sv,
+    const int8_t* __restrict__ hot_k_q8, const int8_t* __restrict__ hot_v_q8,
+    const half* __restrict__ hot_k_scale, const half* __restrict__ hot_v_scale,
+    half* __restrict__ dst_k, half* __restrict__ dst_v,
+    int32_t H_kv, int32_t M, int32_t B, int32_t D,
+    int32_t row0, int32_t count, int32_t flushed_rows, int32_t tail_slot
+) {
+    const int32_t r = static_cast<int32_t>(blockIdx.x);
+    const int32_t h = static_cast<int32_t>(blockIdx.y);
+    if (r >= count || h >= H_kv) return;
+    const int32_t log_row = row0 + r;
+    const int64_t dst_off = (static_cast<int64_t>(r) * H_kv + h) * D;
+
+    if (log_row < flushed_rows) {
+        const int32_t blk = log_row / B;
+        const int32_t off = log_row - blk * B;
+        const int64_t bidx = static_cast<int64_t>(h) * M + blk;
+        const int64_t src_base = (bidx * B + off) * D;
+        const float ks = cpu_sk[bidx * B + off];
+        const float vs = cpu_sv[bidx * B + off];
+        for (int32_t d = threadIdx.x; d < D; d += blockDim.x) {
+            dst_k[dst_off + d] = __float2half(static_cast<float>(cpu_k[src_base + d]) * ks);
+            dst_v[dst_off + d] = __float2half(static_cast<float>(cpu_v[src_base + d]) * vs);
+        }
+    } else {
+        const int32_t off = log_row - flushed_rows;
+        const int32_t nb_head = D >> 5;
+        const int64_t hot_row = static_cast<int64_t>(tail_slot) * B + off;
+        const int64_t src_off = (hot_row * H_kv + h) * D;
+        const int64_t sc_off  = (hot_row * H_kv + h) * nb_head;
+        for (int32_t d = threadIdx.x; d < D; d += blockDim.x) {
+            dst_k[dst_off + d] = __float2half(static_cast<float>(hot_k_q8[src_off + d]) * __half2float(hot_k_scale[sc_off + (d >> 5)]));
+            dst_v[dst_off + d] = __float2half(static_cast<float>(hot_v_q8[src_off + d]) * __half2float(hot_v_scale[sc_off + (d >> 5)]));
+        }
+    }
+}
+
+template <int D_CONST>
+__global__ void materialize_range_wht4_q8_kernel(
+    const int8_t* __restrict__ cpu_k, const int8_t* __restrict__ cpu_v,
+    const float* __restrict__ cpu_sk, const float* __restrict__ cpu_sv,
+    const float* __restrict__ signs,
+    const int8_t* __restrict__ hot_k_q8, const int8_t* __restrict__ hot_v_q8,
+    const half* __restrict__ hot_k_scale, const half* __restrict__ hot_v_scale,
+    half* __restrict__ dst_k, half* __restrict__ dst_v,
+    int32_t H_kv, int32_t M, int32_t B,
+    int32_t row0, int32_t count, int32_t flushed_rows, int32_t tail_slot
+) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int32_t item = static_cast<int32_t>(blockIdx.x) * 8 + warp_id;
+    const int32_t total_items = count * H_kv;
+    if (item >= total_items) return;
+    const int32_t r = item / H_kv;
+    const int32_t h = item - r * H_kv;
+    const int32_t log_row = row0 + r;
+    const int64_t dst_off = static_cast<int64_t>(item) * D_CONST;
+
+    if (log_row < flushed_rows) {
+        constexpr int32_t DH = D_CONST / 2;
+        const int32_t blk = log_row / B;
+        const int32_t off = log_row - blk * B;
+        const int64_t bidx = static_cast<int64_t>(h) * M + blk;
+        const int64_t src_base = (bidx * B + off) * DH;
+        const uint8_t* sk = reinterpret_cast<const uint8_t*>(cpu_k) + src_base;
+        const uint8_t* sv = reinterpret_cast<const uint8_t*>(cpu_v) + src_base;
+        dequantize_vec_wht4_to_f16_warp<D_CONST>(sk, cpu_sk[bidx * B + off], signs, dst_k + dst_off, lane);
+        dequantize_vec_wht4_to_f16_warp<D_CONST>(sv, cpu_sv[bidx * B + off], signs, dst_v + dst_off, lane);
+    } else {
+        constexpr int32_t NB_HEAD = D_CONST / 32;
+        const int32_t off = log_row - flushed_rows;
+        const int64_t hot_row = static_cast<int64_t>(tail_slot) * B + off;
+        const int64_t src_off = (hot_row * H_kv + h) * D_CONST;
+        const int64_t sc_off  = (hot_row * H_kv + h) * NB_HEAD;
+        for (int32_t d = lane; d < D_CONST; d += 32) {
+            dst_k[dst_off + d] = __float2half(static_cast<float>(hot_k_q8[src_off + d]) * __half2float(hot_k_scale[sc_off + (d >> 5)]));
+            dst_v[dst_off + d] = __float2half(static_cast<float>(hot_v_q8[src_off + d]) * __half2float(hot_v_scale[sc_off + (d >> 5)]));
+        }
+    }
+}
+
+__global__ void reseed_hot_from_host_int8_q8_kernel(
+    const int8_t* __restrict__ cpu_k, const int8_t* __restrict__ cpu_v,
+    const float* __restrict__ cpu_sk, const float* __restrict__ cpu_sv,
+    const int32_t* __restrict__ gpu_to_cpu, const uint8_t* __restrict__ reseed_dirty,
+    int8_t* __restrict__ hot_k_q8, int8_t* __restrict__ hot_v_q8,
+    half* __restrict__ hot_k_scale, half* __restrict__ hot_v_scale,
+    int32_t H_kv, int32_t M, int32_t W, int32_t B, int32_t D,
+    int32_t flushed_blks
+) {
+    const int32_t slot = static_cast<int32_t>(blockIdx.x);
+    const int32_t h    = static_cast<int32_t>(blockIdx.y);
+    if (slot >= W || h >= H_kv) return;
+    const int64_t hw = static_cast<int64_t>(h) * W + slot;
+    if (reseed_dirty != nullptr && reseed_dirty[hw] == 0u) return;
+    const int32_t blk = gpu_to_cpu[hw];
+    if (blk < 0 || blk >= flushed_blks) return;
+
+    const int64_t blk_elems = static_cast<int64_t>(B) * D;
+    const int64_t bidx = static_cast<int64_t>(h) * M + blk;
+    const int8_t* sk_src = cpu_k + bidx * blk_elems;
+    const int8_t* sv_src = cpu_v + bidx * blk_elems;
+    const float*  ks_ptr = cpu_sk + bidx * B;
+    const float*  vs_ptr = cpu_sv + bidx * B;
+
+    const int32_t nb_head = D >> 5;
+    const int64_t tok_stride = static_cast<int64_t>(H_kv) * D;
+    const int64_t sc_tok_stride = static_cast<int64_t>(H_kv) * nb_head;
+    const int64_t dst_base = static_cast<int64_t>(slot) * B * tok_stride + static_cast<int64_t>(h) * D;
+    const int64_t sc_dst_base = static_cast<int64_t>(slot) * B * sc_tok_stride + static_cast<int64_t>(h) * nb_head;
+    const int warp_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    for (int32_t tok = warp_id; tok < B; tok += 8) {
+        dequantize_token_int8_to_q8_warp(
+            sk_src + static_cast<int64_t>(tok) * D, sv_src + static_cast<int64_t>(tok) * D,
+            ks_ptr[tok], vs_ptr[tok],
+            hot_k_q8 + dst_base + static_cast<int64_t>(tok) * tok_stride,
+            hot_k_scale + sc_dst_base + static_cast<int64_t>(tok) * sc_tok_stride,
+            hot_v_q8 + dst_base + static_cast<int64_t>(tok) * tok_stride,
+            hot_v_scale + sc_dst_base + static_cast<int64_t>(tok) * sc_tok_stride, D, lane);
+    }
+}
+
+template <int D_CONST>
+__global__ void reseed_hot_from_host_wht4_q8_kernel(
+    const int8_t* __restrict__ cpu_k, const int8_t* __restrict__ cpu_v,
+    const float* __restrict__ cpu_sk, const float* __restrict__ cpu_sv,
+    const float* __restrict__ signs, const int32_t* __restrict__ gpu_to_cpu,
+    const uint8_t* __restrict__ reseed_dirty,
+    int8_t* __restrict__ hot_k_q8, int8_t* __restrict__ hot_v_q8,
+    half* __restrict__ hot_k_scale, half* __restrict__ hot_v_scale,
+    int32_t H_kv, int32_t M, int32_t W, int32_t B, int32_t flushed_blks
+) {
+    const int32_t slot = static_cast<int32_t>(blockIdx.x);
+    const int32_t h    = static_cast<int32_t>(blockIdx.y);
+    if (slot >= W || h >= H_kv) return;
+    const int64_t hw = static_cast<int64_t>(h) * W + slot;
+    if (reseed_dirty != nullptr && reseed_dirty[hw] == 0u) return;
+    const int32_t blk = gpu_to_cpu[hw];
+    if (blk < 0 || blk >= flushed_blks) return;
+
+    constexpr int32_t DH      = D_CONST / 2;
+    constexpr int32_t NB_HEAD = D_CONST / 32;
+    const int64_t bidx = static_cast<int64_t>(h) * M + blk;
+    const uint8_t* sk_src = reinterpret_cast<const uint8_t*>(cpu_k) + bidx * (static_cast<int64_t>(B) * DH);
+    const uint8_t* sv_src = reinterpret_cast<const uint8_t*>(cpu_v) + bidx * (static_cast<int64_t>(B) * DH);
+    const float*   ks_ptr = cpu_sk + bidx * B;
+    const float*   vs_ptr = cpu_sv + bidx * B;
+
+    const int64_t tok_stride = static_cast<int64_t>(H_kv) * D_CONST;
+    const int64_t sc_tok_stride = static_cast<int64_t>(H_kv) * NB_HEAD;
+    const int64_t dst_base = static_cast<int64_t>(slot) * B * tok_stride + static_cast<int64_t>(h) * D_CONST;
+    const int64_t sc_dst_base = static_cast<int64_t>(slot) * B * sc_tok_stride + static_cast<int64_t>(h) * NB_HEAD;
+    const int warp_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    for (int32_t tok = warp_id; tok < B; tok += 8) {
+        dequantize_vec_wht4_to_q8_warp<D_CONST>(
+            sk_src + static_cast<int64_t>(tok) * DH, ks_ptr[tok], signs,
+            hot_k_q8 + dst_base + static_cast<int64_t>(tok) * tok_stride,
+            hot_k_scale + sc_dst_base + static_cast<int64_t>(tok) * sc_tok_stride, lane);
+        dequantize_vec_wht4_to_q8_warp<D_CONST>(
+            sv_src + static_cast<int64_t>(tok) * DH, vs_ptr[tok], signs,
+            hot_v_q8 + dst_base + static_cast<int64_t>(tok) * tok_stride,
+            hot_v_scale + sc_dst_base + static_cast<int64_t>(tok) * sc_tok_stride, lane);
+    }
+}
+
 // ---- Template dispatchers ----
 
 #define DISPATCH_WHT_DIM(D_VAR, FN, ...)                         \
@@ -2159,9 +3128,13 @@ __global__ void f16_to_f32_kernel(const half* src, float* dst, int64_t n) {
     }
 
 struct LayerState {
-    // Fixed GPU hot slab (FP16 NHD [W * B, H_kv, D])
-    half* hot_k = nullptr;
-    half* hot_v = nullptr;
+    // Fixed GPU hot slab: either FP16 NHD [W * B, H_kv, D] OR opt-in Q8_0 (codes + FP16 scales)
+    half*   hot_k       = nullptr;
+    half*   hot_v       = nullptr;
+    int8_t* hot_k_q8    = nullptr;
+    int8_t* hot_v_q8    = nullptr;
+    half*   hot_k_scale = nullptr;
+    half*   hot_v_scale = nullptr;
 
     // Pinned host KV tier + UVA mapped device pointers
     int8_t* host_k_i8     = nullptr;
@@ -2356,19 +3329,32 @@ struct BasinKvPool::Impl {
         const unsigned grid = static_cast<unsigned>(cfg.n_head_kv);
         const bool is_sphere = cfg.index_mode == BasinIndexMode::kSphereInt4;
         const bool is_wht4   = cfg.host_quant == BasinHostQuant::kWhtInt4;
+        const bool is_q8_hot = cfg.hot_is_q8();
         auto call = [&](auto tag_d, auto tag_s, auto tag_w) {
             constexpr int DC = decltype(tag_d)::value;
             constexpr bool SP = decltype(tag_s)::value;
             constexpr bool W4 = decltype(tag_w)::value;
-            flush_rotate_seal_kernel<DC, SP, W4><<<grid, 256, 0, stream>>>(
-                st.hot_k, st.hot_v, ck, cv, csk, csv,
-                st.gpu_to_cpu, st.cpu_to_gpu, st.last_selected_step,
-                st.tail_k_min, st.tail_k_max, st.idx_k_min, st.idx_k_max, st.idx_smin, st.idx_smax,
-                d_wht_signs, st.sphere_packed, st.sphere_scale, st.sphere_radii,
-                cfg.n_head_kv, cfg.resident_blocks(), cfg.max_blocks(), cfg.block_size,
-                cfg.head_dim, cfg.effective_rope_dim(), cfg.max_seq_len,
-                cfg.local_blocks, cfg.local_slot_start(),
-                cpu_M, cpu_dst_blk, static_pos, step, d_pos_ptr, d_seq_len_ptr, d_step_ptr);
+            if (is_q8_hot) {
+                flush_rotate_seal_q8_kernel<DC, SP, W4><<<grid, 256, 0, stream>>>(
+                    st.hot_k_q8, st.hot_v_q8, st.hot_k_scale, st.hot_v_scale, ck, cv, csk, csv,
+                    st.gpu_to_cpu, st.cpu_to_gpu, st.last_selected_step,
+                    st.tail_k_min, st.tail_k_max, st.idx_k_min, st.idx_k_max, st.idx_smin, st.idx_smax,
+                    d_wht_signs, st.sphere_packed, st.sphere_scale, st.sphere_radii,
+                    cfg.n_head_kv, cfg.resident_blocks(), cfg.max_blocks(), cfg.block_size,
+                    cfg.head_dim, cfg.effective_rope_dim(), cfg.max_seq_len,
+                    cfg.local_blocks, cfg.local_slot_start(),
+                    cpu_M, cpu_dst_blk, static_pos, step, d_pos_ptr, d_seq_len_ptr, d_step_ptr);
+            } else {
+                flush_rotate_seal_kernel<DC, SP, W4><<<grid, 256, 0, stream>>>(
+                    st.hot_k, st.hot_v, ck, cv, csk, csv,
+                    st.gpu_to_cpu, st.cpu_to_gpu, st.last_selected_step,
+                    st.tail_k_min, st.tail_k_max, st.idx_k_min, st.idx_k_max, st.idx_smin, st.idx_smax,
+                    d_wht_signs, st.sphere_packed, st.sphere_scale, st.sphere_radii,
+                    cfg.n_head_kv, cfg.resident_blocks(), cfg.max_blocks(), cfg.block_size,
+                    cfg.head_dim, cfg.effective_rope_dim(), cfg.max_seq_len,
+                    cfg.local_blocks, cfg.local_slot_start(),
+                    cpu_M, cpu_dst_blk, static_pos, step, d_pos_ptr, d_seq_len_ptr, d_step_ptr);
+            }
         };
         if (!is_sphere && !is_wht4) {
             call(std::integral_constant<int, 0>{}, std::false_type{}, std::false_type{});
@@ -2450,13 +3436,22 @@ struct BasinKvPool::Impl {
 
     void launch_uva_gather(LayerState& st, int32_t eff_cap, cudaStream_t stream) {
         const unsigned grid = static_cast<unsigned>(cfg.n_head_kv * eff_cap);
+        const bool is_q8_hot = cfg.hot_is_q8();
         if (cfg.host_quant == BasinHostQuant::kWhtInt4) {
             auto run = [&](auto td) {
                 constexpr int DC = decltype(td)::value;
-                uva_gather_wht4_kernel<DC><<<grid, 256, 0, stream>>>(
-                    st.dev_host_k_i8, st.dev_host_v_i8, st.dev_host_sk, st.dev_host_sv, d_wht_signs,
-                    st.hot_k, st.hot_v, st.src_cpu_blocks, st.dst_gpu_slots, st.admit_valid,
-                    cfg.n_head_kv, eff_cap, cfg.max_blocks(), cfg.resident_blocks(), cfg.block_size);
+                if (is_q8_hot) {
+                    uva_gather_wht4_q8_kernel<DC><<<grid, 256, 0, stream>>>(
+                        st.dev_host_k_i8, st.dev_host_v_i8, st.dev_host_sk, st.dev_host_sv, d_wht_signs,
+                        st.hot_k_q8, st.hot_v_q8, st.hot_k_scale, st.hot_v_scale,
+                        st.src_cpu_blocks, st.dst_gpu_slots, st.admit_valid,
+                        cfg.n_head_kv, eff_cap, cfg.max_blocks(), cfg.resident_blocks(), cfg.block_size);
+                } else {
+                    uva_gather_wht4_kernel<DC><<<grid, 256, 0, stream>>>(
+                        st.dev_host_k_i8, st.dev_host_v_i8, st.dev_host_sk, st.dev_host_sv, d_wht_signs,
+                        st.hot_k, st.hot_v, st.src_cpu_blocks, st.dst_gpu_slots, st.admit_valid,
+                        cfg.n_head_kv, eff_cap, cfg.max_blocks(), cfg.resident_blocks(), cfg.block_size);
+                }
             };
             switch (cfg.head_dim) {
                 case 64:  run(std::integral_constant<int, 64>{});  break;
@@ -2467,6 +3462,12 @@ struct BasinKvPool::Impl {
                 case 512: run(std::integral_constant<int, 512>{}); break;
                 default: throw std::invalid_argument("BasinKV: unsupported WHT-INT4 head_dim");
             }
+        } else if (is_q8_hot) {
+            uva_gather_int8_q8_kernel<<<grid, 256, 0, stream>>>(
+                st.dev_host_k_i8, st.dev_host_v_i8, st.dev_host_sk, st.dev_host_sv,
+                st.hot_k_q8, st.hot_v_q8, st.hot_k_scale, st.hot_v_scale,
+                st.src_cpu_blocks, st.dst_gpu_slots, st.admit_valid,
+                cfg.n_head_kv, eff_cap, cfg.max_blocks(), cfg.resident_blocks(), cfg.block_size, cfg.head_dim);
         } else {
             uva_gather_int8_kernel<<<grid, 256, 0, stream>>>(
                 st.dev_host_k_i8, st.dev_host_v_i8, st.dev_host_sk, st.dev_host_sv,
@@ -2525,12 +3526,20 @@ struct BasinKvPool::Impl {
             bck(cudaMemcpyAsync(stage_sv_dev, psv.data() + static_cast<size_t>(off) * B, static_cast<size_t>(m) * B * sizeof(float), cudaMemcpyHostToDevice, stream), "non-uva h2d sv");
             bck(cudaMemcpyAsync(stage_h_dev,  ph.data() + off, static_cast<size_t>(m) * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "non-uva h2d h");
             bck(cudaMemcpyAsync(stage_s_dev,  ps.data() + off, static_cast<size_t>(m) * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "non-uva h2d s");
+            const bool is_q8_hot = cfg.hot_is_q8();
             if (cfg.host_quant == BasinHostQuant::kWhtInt4) {
                 auto run = [&](auto td) {
                     constexpr int DC = decltype(td)::value;
-                    staged_gather_wht4_kernel<DC><<<static_cast<unsigned>(m), 256, 0, stream>>>(
-                        stage_k_dev, stage_v_dev, stage_sk_dev, stage_sv_dev, d_wht_signs,
-                        stage_h_dev, stage_s_dev, st.hot_k, st.hot_v, m, cfg.n_head_kv, W, B);
+                    if (is_q8_hot) {
+                        staged_gather_wht4_q8_kernel<DC><<<static_cast<unsigned>(m), 256, 0, stream>>>(
+                            stage_k_dev, stage_v_dev, stage_sk_dev, stage_sv_dev, d_wht_signs,
+                            stage_h_dev, stage_s_dev, st.hot_k_q8, st.hot_v_q8, st.hot_k_scale, st.hot_v_scale,
+                            m, cfg.n_head_kv, W, B);
+                    } else {
+                        staged_gather_wht4_kernel<DC><<<static_cast<unsigned>(m), 256, 0, stream>>>(
+                            stage_k_dev, stage_v_dev, stage_sk_dev, stage_sv_dev, d_wht_signs,
+                            stage_h_dev, stage_s_dev, st.hot_k, st.hot_v, m, cfg.n_head_kv, W, B);
+                    }
                 };
                 switch (cfg.head_dim) {
                     case 64:  run(std::integral_constant<int, 64>{});  break;
@@ -2541,6 +3550,11 @@ struct BasinKvPool::Impl {
                     case 512: run(std::integral_constant<int, 512>{}); break;
                     default: throw std::invalid_argument("BasinKV: unsupported WHT-INT4 head_dim");
                 }
+            } else if (is_q8_hot) {
+                staged_gather_int8_q8_kernel<<<static_cast<unsigned>(m), 256, 0, stream>>>(
+                    stage_k_dev, stage_v_dev, stage_sk_dev, stage_sv_dev,
+                    stage_h_dev, stage_s_dev, st.hot_k_q8, st.hot_v_q8, st.hot_k_scale, st.hot_v_scale,
+                    m, cfg.n_head_kv, W, B, cfg.head_dim);
             } else {
                 staged_gather_int8_kernel<<<static_cast<unsigned>(m), 256, 0, stream>>>(
                     stage_k_dev, stage_v_dev, stage_sk_dev, stage_sv_dev,
@@ -2626,6 +3640,7 @@ struct BasinKvPool::Impl {
     void launch_seal_hot_slot(LayerState& st, int32_t src_slot, int32_t blk, cudaStream_t stream) {
         const bool is_sphere = cfg.index_mode == BasinIndexMode::kSphereInt4;
         const bool is_wht4   = cfg.host_quant == BasinHostQuant::kWhtInt4;
+        const bool is_q8_hot = cfg.hot_is_q8();
         const size_t smem = is_sphere ? 0u : static_cast<size_t>(2 * cfg.head_dim) * sizeof(float);
 
         auto dispatch = [&](int8_t* ck, int8_t* cv, float* csk, float* csv, int32_t cpu_M, int32_t host_blk) {
@@ -2634,12 +3649,21 @@ struct BasinKvPool::Impl {
                 constexpr int DC = decltype(td)::value;
                 constexpr bool SP = decltype(ts)::value;
                 constexpr bool W4 = decltype(tw)::value;
-                seal_hot_slot_block_kernel<DC, SP, W4><<<grid, 256, smem, stream>>>(
-                    st.hot_k, st.hot_v, ck, cv, csk, csv,
-                    st.idx_k_min, st.idx_k_max, st.idx_smin, st.idx_smax,
-                    d_wht_signs, st.sphere_packed, st.sphere_scale, st.sphere_radii,
-                    cfg.n_head_kv, cfg.max_blocks(), cpu_M, cfg.block_size,
-                    cfg.head_dim, cfg.effective_rope_dim(), src_slot, blk, host_blk);
+                if (is_q8_hot) {
+                    seal_hot_slot_block_q8_kernel<DC, SP, W4><<<grid, 256, smem, stream>>>(
+                        st.hot_k_q8, st.hot_v_q8, st.hot_k_scale, st.hot_v_scale, ck, cv, csk, csv,
+                        st.idx_k_min, st.idx_k_max, st.idx_smin, st.idx_smax,
+                        d_wht_signs, st.sphere_packed, st.sphere_scale, st.sphere_radii,
+                        cfg.n_head_kv, cfg.max_blocks(), cpu_M, cfg.block_size,
+                        cfg.head_dim, cfg.effective_rope_dim(), src_slot, blk, host_blk);
+                } else {
+                    seal_hot_slot_block_kernel<DC, SP, W4><<<grid, 256, smem, stream>>>(
+                        st.hot_k, st.hot_v, ck, cv, csk, csv,
+                        st.idx_k_min, st.idx_k_max, st.idx_smin, st.idx_smax,
+                        d_wht_signs, st.sphere_packed, st.sphere_scale, st.sphere_radii,
+                        cfg.n_head_kv, cfg.max_blocks(), cpu_M, cfg.block_size,
+                        cfg.head_dim, cfg.effective_rope_dim(), src_slot, blk, host_blk);
+                }
             };
             if (!is_sphere && !is_wht4) {
                 call(std::integral_constant<int, 0>{}, std::false_type{}, std::false_type{});
@@ -2705,6 +3729,8 @@ struct BasinKvPool::Impl {
         const int32_t n_blks     = (new_seq_len + B - 1) / B;
         const int32_t last_blk   = (new_seq_len > 0) ? ((new_seq_len - 1) / B) : -1;
         const int32_t target_tail_slot = (new_seq_len <= W * B) ? last_blk : tslot;
+        const bool    is_q8_hot  = cfg.hot_is_q8();
+        const int32_t row_scales = row_elems >> 5;
 
         // Fast zero-sync GPU path when UVA is active: zero cudaStreamSynchronize, zero D2H/H2D copies,
         // zero host allocations, and differential reseed skipping unchanged resident [0, lstart) slots.
@@ -2714,8 +3740,18 @@ struct BasinKvPool::Impl {
                 const size_t n_h = static_cast<size_t>(open_valid) * static_cast<size_t>(row_elems);
                 const size_t src_off = static_cast<size_t>(preserve_open_tail_from_slot) * static_cast<size_t>(B) * static_cast<size_t>(row_elems);
                 const size_t dst_off = static_cast<size_t>(target_tail_slot) * static_cast<size_t>(B) * static_cast<size_t>(row_elems);
-                bck(cudaMemcpyAsync(st.hot_k + dst_off, st.hot_k + src_off, n_h * sizeof(half), cudaMemcpyDeviceToDevice, stream), "move open tail k");
-                bck(cudaMemcpyAsync(st.hot_v + dst_off, st.hot_v + src_off, n_h * sizeof(half), cudaMemcpyDeviceToDevice, stream), "move open tail v");
+                if (is_q8_hot) {
+                    const size_t n_s = static_cast<size_t>(open_valid) * static_cast<size_t>(row_scales);
+                    const size_t sc_src_off = static_cast<size_t>(preserve_open_tail_from_slot) * static_cast<size_t>(B) * static_cast<size_t>(row_scales);
+                    const size_t sc_dst_off = static_cast<size_t>(target_tail_slot) * static_cast<size_t>(B) * static_cast<size_t>(row_scales);
+                    bck(cudaMemcpyAsync(st.hot_k_q8 + dst_off, st.hot_k_q8 + src_off, n_h, cudaMemcpyDeviceToDevice, stream), "move open tail k_q8");
+                    bck(cudaMemcpyAsync(st.hot_v_q8 + dst_off, st.hot_v_q8 + src_off, n_h, cudaMemcpyDeviceToDevice, stream), "move open tail v_q8");
+                    bck(cudaMemcpyAsync(st.hot_k_scale + sc_dst_off, st.hot_k_scale + sc_src_off, n_s * sizeof(half), cudaMemcpyDeviceToDevice, stream), "move open tail ks");
+                    bck(cudaMemcpyAsync(st.hot_v_scale + sc_dst_off, st.hot_v_scale + sc_src_off, n_s * sizeof(half), cudaMemcpyDeviceToDevice, stream), "move open tail vs");
+                } else {
+                    bck(cudaMemcpyAsync(st.hot_k + dst_off, st.hot_k + src_off, n_h * sizeof(half), cudaMemcpyDeviceToDevice, stream), "move open tail k");
+                    bck(cudaMemcpyAsync(st.hot_v + dst_off, st.hot_v + src_off, n_h * sizeof(half), cudaMemcpyDeviceToDevice, stream), "move open tail v");
+                }
             }
 
             rebuild_page_table_uva_kernel<<<static_cast<unsigned>(H), 256, 0, stream>>>(
@@ -2731,9 +3767,16 @@ struct BasinKvPool::Impl {
                 if (cfg.host_quant == BasinHostQuant::kWhtInt4) {
                     auto run = [&](auto td) {
                         constexpr int DC = decltype(td)::value;
-                        reseed_hot_from_host_wht4_kernel<DC><<<grid, 256, 0, stream>>>(
-                            st.dev_host_k_i8, st.dev_host_v_i8, st.dev_host_sk, st.dev_host_sv,
-                            d_wht_signs, st.gpu_to_cpu, st.reseed_dirty, st.hot_k, st.hot_v, H, M, W, B, full_blks);
+                        if (is_q8_hot) {
+                            reseed_hot_from_host_wht4_q8_kernel<DC><<<grid, 256, 0, stream>>>(
+                                st.dev_host_k_i8, st.dev_host_v_i8, st.dev_host_sk, st.dev_host_sv,
+                                d_wht_signs, st.gpu_to_cpu, st.reseed_dirty,
+                                st.hot_k_q8, st.hot_v_q8, st.hot_k_scale, st.hot_v_scale, H, M, W, B, full_blks);
+                        } else {
+                            reseed_hot_from_host_wht4_kernel<DC><<<grid, 256, 0, stream>>>(
+                                st.dev_host_k_i8, st.dev_host_v_i8, st.dev_host_sk, st.dev_host_sv,
+                                d_wht_signs, st.gpu_to_cpu, st.reseed_dirty, st.hot_k, st.hot_v, H, M, W, B, full_blks);
+                        }
                     };
                     switch (D) {
                         case 64:  run(std::integral_constant<int, 64>{});  break;
@@ -2744,6 +3787,11 @@ struct BasinKvPool::Impl {
                         case 512: run(std::integral_constant<int, 512>{}); break;
                         default: throw std::invalid_argument("BasinKV: unsupported WHT-INT4 head_dim");
                     }
+                } else if (is_q8_hot) {
+                    reseed_hot_from_host_int8_q8_kernel<<<grid, 256, 0, stream>>>(
+                        st.dev_host_k_i8, st.dev_host_v_i8, st.dev_host_sk, st.dev_host_sv,
+                        st.gpu_to_cpu, st.reseed_dirty,
+                        st.hot_k_q8, st.hot_v_q8, st.hot_k_scale, st.hot_v_scale, H, M, W, B, D, full_blks);
                 } else {
                     reseed_hot_from_host_int8_kernel<<<grid, 256, 0, stream>>>(
                         st.dev_host_k_i8, st.dev_host_v_i8, st.dev_host_sk, st.dev_host_sv,
@@ -2756,9 +3804,16 @@ struct BasinKvPool::Impl {
                 const int32_t rem = B - open_valid;
                 if (rem > 0) {
                     const int64_t ztot = static_cast<int64_t>(rem) * row_elems;
-                    zero_f16_rows_kernel<<<static_cast<unsigned>((ztot + 255) / 256), 256, 0, stream>>>(
-                        st.hot_k, st.hot_v, static_cast<int64_t>(target_tail_slot) * B + open_valid, rem, row_elems);
-                    bck(cudaGetLastError(), "zero_f16_rows_kernel");
+                    if (is_q8_hot) {
+                        zero_q8_rows_kernel<<<static_cast<unsigned>((ztot + 255) / 256), 256, 0, stream>>>(
+                            st.hot_k_q8, st.hot_v_q8, st.hot_k_scale, st.hot_v_scale,
+                            static_cast<int64_t>(target_tail_slot) * B + open_valid, rem, row_elems);
+                        bck(cudaGetLastError(), "zero_q8_rows_kernel");
+                    } else {
+                        zero_f16_rows_kernel<<<static_cast<unsigned>((ztot + 255) / 256), 256, 0, stream>>>(
+                            st.hot_k, st.hot_v, static_cast<int64_t>(target_tail_slot) * B + open_valid, rem, row_elems);
+                        bck(cudaGetLastError(), "zero_f16_rows_kernel");
+                    }
                 }
             }
 
@@ -2766,8 +3821,13 @@ struct BasinKvPool::Impl {
                 const int32_t valid_in_last = (new_seq_len == 0) ? 0 : (open_valid > 0 ? open_valid : B);
                 const int32_t last_slot = (target_tail_slot >= 0) ? target_tail_slot : 0;
                 const int64_t tot = static_cast<int64_t>(H) * D;
-                recompute_tail_extrema_kernel<<<static_cast<unsigned>((tot + 255) / 256), 256, 0, stream>>>(
-                    st.hot_k, st.tail_k_min, st.tail_k_max, H, B, D, last_slot, valid_in_last);
+                if (is_q8_hot) {
+                    recompute_tail_extrema_q8_kernel<<<static_cast<unsigned>((tot + 255) / 256), 256, 0, stream>>>(
+                        st.hot_k_q8, st.hot_k_scale, st.tail_k_min, st.tail_k_max, H, B, D, last_slot, valid_in_last);
+                } else {
+                    recompute_tail_extrema_kernel<<<static_cast<unsigned>((tot + 255) / 256), 256, 0, stream>>>(
+                        st.hot_k, st.tail_k_min, st.tail_k_max, H, B, D, last_slot, valid_in_last);
+                }
                 bck(cudaGetLastError(), "recompute_tail_extrema_kernel");
             }
 
@@ -2793,14 +3853,32 @@ struct BasinKvPool::Impl {
         }
 
         std::vector<uint16_t> saved_tail_k, saved_tail_v;
+        std::vector<int8_t>   saved_tail_k_q8, saved_tail_v_q8;
+        std::vector<uint16_t> saved_tail_ks, saved_tail_vs;
         if (open_valid > 0 && preserve_open_tail_from_slot >= 0) {
-            const size_t n_h = static_cast<size_t>(open_valid) * static_cast<size_t>(row_elems);
-            saved_tail_k.resize(n_h);
-            saved_tail_v.resize(n_h);
-            const size_t src_off = static_cast<size_t>(preserve_open_tail_from_slot) * static_cast<size_t>(B) * static_cast<size_t>(row_elems);
-            bck(cudaMemcpyAsync(saved_tail_k.data(), st.hot_k + src_off, n_h * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream), "save open tail k");
-            bck(cudaMemcpyAsync(saved_tail_v.data(), st.hot_v + src_off, n_h * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream), "save open tail v");
-            bck(cudaStreamSynchronize(stream), "save open tail sync");
+            if (is_q8_hot) {
+                const size_t n_c = static_cast<size_t>(open_valid) * static_cast<size_t>(row_elems);
+                const size_t n_s = static_cast<size_t>(open_valid) * static_cast<size_t>(row_scales);
+                saved_tail_k_q8.resize(n_c);
+                saved_tail_v_q8.resize(n_c);
+                saved_tail_ks.resize(n_s);
+                saved_tail_vs.resize(n_s);
+                const size_t src_off    = static_cast<size_t>(preserve_open_tail_from_slot) * static_cast<size_t>(B) * static_cast<size_t>(row_elems);
+                const size_t sc_src_off = static_cast<size_t>(preserve_open_tail_from_slot) * static_cast<size_t>(B) * static_cast<size_t>(row_scales);
+                bck(cudaMemcpyAsync(saved_tail_k_q8.data(), st.hot_k_q8 + src_off, n_c, cudaMemcpyDeviceToHost, stream), "save open tail k_q8");
+                bck(cudaMemcpyAsync(saved_tail_v_q8.data(), st.hot_v_q8 + src_off, n_c, cudaMemcpyDeviceToHost, stream), "save open tail v_q8");
+                bck(cudaMemcpyAsync(saved_tail_ks.data(), st.hot_k_scale + sc_src_off, n_s * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream), "save open tail ks");
+                bck(cudaMemcpyAsync(saved_tail_vs.data(), st.hot_v_scale + sc_src_off, n_s * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream), "save open tail vs");
+                bck(cudaStreamSynchronize(stream), "save open tail q8 sync");
+            } else {
+                const size_t n_h = static_cast<size_t>(open_valid) * static_cast<size_t>(row_elems);
+                saved_tail_k.resize(n_h);
+                saved_tail_v.resize(n_h);
+                const size_t src_off = static_cast<size_t>(preserve_open_tail_from_slot) * static_cast<size_t>(B) * static_cast<size_t>(row_elems);
+                bck(cudaMemcpyAsync(saved_tail_k.data(), st.hot_k + src_off, n_h * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream), "save open tail k");
+                bck(cudaMemcpyAsync(saved_tail_v.data(), st.hot_v + src_off, n_h * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream), "save open tail v");
+                bck(cudaStreamSynchronize(stream), "save open tail sync");
+            }
         }
 
         std::vector<int32_t> g2c(static_cast<size_t>(H) * static_cast<size_t>(W), -1);
@@ -2875,9 +3953,16 @@ struct BasinKvPool::Impl {
                 if (cfg.host_quant == BasinHostQuant::kWhtInt4) {
                     auto run = [&](auto td) {
                         constexpr int DC = decltype(td)::value;
-                        reseed_hot_from_host_wht4_kernel<DC><<<grid, 256, 0, stream>>>(
-                            st.dev_host_k_i8, st.dev_host_v_i8, st.dev_host_sk, st.dev_host_sv,
-                            d_wht_signs, st.gpu_to_cpu, nullptr, st.hot_k, st.hot_v, H, M, W, B, full_blks);
+                        if (is_q8_hot) {
+                            reseed_hot_from_host_wht4_q8_kernel<DC><<<grid, 256, 0, stream>>>(
+                                st.dev_host_k_i8, st.dev_host_v_i8, st.dev_host_sk, st.dev_host_sv,
+                                d_wht_signs, st.gpu_to_cpu, nullptr,
+                                st.hot_k_q8, st.hot_v_q8, st.hot_k_scale, st.hot_v_scale, H, M, W, B, full_blks);
+                        } else {
+                            reseed_hot_from_host_wht4_kernel<DC><<<grid, 256, 0, stream>>>(
+                                st.dev_host_k_i8, st.dev_host_v_i8, st.dev_host_sk, st.dev_host_sv,
+                                d_wht_signs, st.gpu_to_cpu, nullptr, st.hot_k, st.hot_v, H, M, W, B, full_blks);
+                        }
                     };
                     switch (D) {
                         case 64:  run(std::integral_constant<int, 64>{});  break;
@@ -2888,6 +3973,11 @@ struct BasinKvPool::Impl {
                         case 512: run(std::integral_constant<int, 512>{}); break;
                         default: throw std::invalid_argument("BasinKV: unsupported WHT-INT4 head_dim");
                     }
+                } else if (is_q8_hot) {
+                    reseed_hot_from_host_int8_q8_kernel<<<grid, 256, 0, stream>>>(
+                        st.dev_host_k_i8, st.dev_host_v_i8, st.dev_host_sk, st.dev_host_sv,
+                        st.gpu_to_cpu, nullptr,
+                        st.hot_k_q8, st.hot_v_q8, st.hot_k_scale, st.hot_v_scale, H, M, W, B, D, full_blks);
                 } else {
                     reseed_hot_from_host_int8_kernel<<<grid, 256, 0, stream>>>(
                         st.dev_host_k_i8, st.dev_host_v_i8, st.dev_host_sk, st.dev_host_sv,
@@ -2928,9 +4018,16 @@ struct BasinKvPool::Impl {
                     if (cfg.host_quant == BasinHostQuant::kWhtInt4) {
                         auto run = [&](auto td) {
                             constexpr int DC = decltype(td)::value;
-                            staged_gather_wht4_kernel<DC><<<static_cast<unsigned>(m), 256, 0, stream>>>(
-                                stage_k_dev, stage_v_dev, stage_sk_dev, stage_sv_dev, d_wht_signs,
-                                stage_h_dev, stage_s_dev, st.hot_k, st.hot_v, m, H, W, B);
+                            if (is_q8_hot) {
+                                staged_gather_wht4_q8_kernel<DC><<<static_cast<unsigned>(m), 256, 0, stream>>>(
+                                    stage_k_dev, stage_v_dev, stage_sk_dev, stage_sv_dev, d_wht_signs,
+                                    stage_h_dev, stage_s_dev, st.hot_k_q8, st.hot_v_q8,
+                                    st.hot_k_scale, st.hot_v_scale, m, H, W, B);
+                            } else {
+                                staged_gather_wht4_kernel<DC><<<static_cast<unsigned>(m), 256, 0, stream>>>(
+                                    stage_k_dev, stage_v_dev, stage_sk_dev, stage_sv_dev, d_wht_signs,
+                                    stage_h_dev, stage_s_dev, st.hot_k, st.hot_v, m, H, W, B);
+                            }
                         };
                         switch (D) {
                             case 64:  run(std::integral_constant<int, 64>{});  break;
@@ -2941,6 +4038,11 @@ struct BasinKvPool::Impl {
                             case 512: run(std::integral_constant<int, 512>{}); break;
                             default: throw std::invalid_argument("BasinKV: unsupported WHT-INT4 head_dim");
                         }
+                    } else if (is_q8_hot) {
+                        staged_gather_int8_q8_kernel<<<static_cast<unsigned>(m), 256, 0, stream>>>(
+                            stage_k_dev, stage_v_dev, stage_sk_dev, stage_sv_dev,
+                            stage_h_dev, stage_s_dev, st.hot_k_q8, st.hot_v_q8,
+                            st.hot_k_scale, st.hot_v_scale, m, H, W, B, D);
                     } else {
                         staged_gather_int8_kernel<<<static_cast<unsigned>(m), 256, 0, stream>>>(
                             stage_k_dev, stage_v_dev, stage_sk_dev, stage_sv_dev,
@@ -2954,17 +4056,37 @@ struct BasinKvPool::Impl {
 
         // Restore unsealed open-tail tokens & zero unused remainder of target_tail_slot
         if (open_valid > 0 && target_tail_slot >= 0) {
-            if (!saved_tail_k.empty()) {
-                const size_t dst_off = static_cast<size_t>(target_tail_slot) * static_cast<size_t>(B) * static_cast<size_t>(row_elems);
-                bck(cudaMemcpyAsync(st.hot_k + dst_off, saved_tail_k.data(), saved_tail_k.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, stream), "restore tail k");
-                bck(cudaMemcpyAsync(st.hot_v + dst_off, saved_tail_v.data(), saved_tail_v.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, stream), "restore tail v");
-            }
-            const int32_t rem = B - open_valid;
-            if (rem > 0) {
-                const int64_t ztot = static_cast<int64_t>(rem) * row_elems;
-                zero_f16_rows_kernel<<<static_cast<unsigned>((ztot + 255) / 256), 256, 0, stream>>>(
-                    st.hot_k, st.hot_v, static_cast<int64_t>(target_tail_slot) * B + open_valid, rem, row_elems);
-                bck(cudaGetLastError(), "zero_f16_rows_kernel");
+            if (is_q8_hot) {
+                if (!saved_tail_k_q8.empty()) {
+                    const size_t dst_off    = static_cast<size_t>(target_tail_slot) * static_cast<size_t>(B) * static_cast<size_t>(row_elems);
+                    const size_t sc_dst_off = static_cast<size_t>(target_tail_slot) * static_cast<size_t>(B) * static_cast<size_t>(row_scales);
+                    bck(cudaMemcpyAsync(st.hot_k_q8 + dst_off, saved_tail_k_q8.data(), saved_tail_k_q8.size(), cudaMemcpyHostToDevice, stream), "restore tail k_q8");
+                    bck(cudaMemcpyAsync(st.hot_v_q8 + dst_off, saved_tail_v_q8.data(), saved_tail_v_q8.size(), cudaMemcpyHostToDevice, stream), "restore tail v_q8");
+                    bck(cudaMemcpyAsync(st.hot_k_scale + sc_dst_off, saved_tail_ks.data(), saved_tail_ks.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, stream), "restore tail ks");
+                    bck(cudaMemcpyAsync(st.hot_v_scale + sc_dst_off, saved_tail_vs.data(), saved_tail_vs.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, stream), "restore tail vs");
+                    bck(cudaStreamSynchronize(stream), "restore tail q8 sync");
+                }
+                const int32_t rem = B - open_valid;
+                if (rem > 0) {
+                    const int64_t ztot = static_cast<int64_t>(rem) * row_elems;
+                    zero_q8_rows_kernel<<<static_cast<unsigned>((ztot + 255) / 256), 256, 0, stream>>>(
+                        st.hot_k_q8, st.hot_v_q8, st.hot_k_scale, st.hot_v_scale,
+                        static_cast<int64_t>(target_tail_slot) * B + open_valid, rem, row_elems);
+                    bck(cudaGetLastError(), "zero_q8_rows_kernel");
+                }
+            } else {
+                if (!saved_tail_k.empty()) {
+                    const size_t dst_off = static_cast<size_t>(target_tail_slot) * static_cast<size_t>(B) * static_cast<size_t>(row_elems);
+                    bck(cudaMemcpyAsync(st.hot_k + dst_off, saved_tail_k.data(), saved_tail_k.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, stream), "restore tail k");
+                    bck(cudaMemcpyAsync(st.hot_v + dst_off, saved_tail_v.data(), saved_tail_v.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, stream), "restore tail v");
+                }
+                const int32_t rem = B - open_valid;
+                if (rem > 0) {
+                    const int64_t ztot = static_cast<int64_t>(rem) * row_elems;
+                    zero_f16_rows_kernel<<<static_cast<unsigned>((ztot + 255) / 256), 256, 0, stream>>>(
+                        st.hot_k, st.hot_v, static_cast<int64_t>(target_tail_slot) * B + open_valid, rem, row_elems);
+                    bck(cudaGetLastError(), "zero_f16_rows_kernel");
+                }
             }
         }
 
@@ -2973,8 +4095,13 @@ struct BasinKvPool::Impl {
             const int32_t valid_in_last = (new_seq_len == 0) ? 0 : (open_valid > 0 ? open_valid : B);
             const int32_t last_slot = (target_tail_slot >= 0) ? target_tail_slot : 0;
             const int64_t tot = static_cast<int64_t>(H) * D;
-            recompute_tail_extrema_kernel<<<static_cast<unsigned>((tot + 255) / 256), 256, 0, stream>>>(
-                st.hot_k, st.tail_k_min, st.tail_k_max, H, B, D, last_slot, valid_in_last);
+            if (is_q8_hot) {
+                recompute_tail_extrema_q8_kernel<<<static_cast<unsigned>((tot + 255) / 256), 256, 0, stream>>>(
+                    st.hot_k_q8, st.hot_k_scale, st.tail_k_min, st.tail_k_max, H, B, D, last_slot, valid_in_last);
+            } else {
+                recompute_tail_extrema_kernel<<<static_cast<unsigned>((tot + 255) / 256), 256, 0, stream>>>(
+                    st.hot_k, st.tail_k_min, st.tail_k_max, H, B, D, last_slot, valid_in_last);
+            }
             bck(cudaGetLastError(), "recompute_tail_extrema_kernel");
         }
 
@@ -3024,6 +4151,74 @@ struct BasinKvPool::Impl {
                 H, M_stride, B, D, row0, count, flushed_rows, tail_slot);
         }
         bck(cudaGetLastError(), "materialize_range_kernel");
+    }
+
+    void launch_materialize_raw_q8(const int8_t* ck, const int8_t* cv, const float* csk, const float* csv,
+                                   const int8_t* hot_k_q8, const int8_t* hot_v_q8,
+                                   const half* hot_k_scale, const half* hot_v_scale,
+                                   half* dst_k, half* dst_v,
+                                   int32_t M_stride, int32_t row0, int32_t count,
+                                   int32_t flushed_rows, int32_t tail_slot, cudaStream_t ms) {
+        const int32_t H = cfg.n_head_kv;
+        const int32_t B = cfg.block_size;
+        const int32_t D = cfg.head_dim;
+        if (cfg.host_quant == BasinHostQuant::kWhtInt4) {
+            const int64_t items = static_cast<int64_t>(count) * H;
+            const unsigned grid = static_cast<unsigned>((items + 7) / 8);
+            auto run = [&](auto td) {
+                constexpr int DC = decltype(td)::value;
+                materialize_range_wht4_q8_kernel<DC><<<grid, 256, 0, ms>>>(
+                    ck, cv, csk, csv, d_wht_signs,
+                    hot_k_q8, hot_v_q8, hot_k_scale, hot_v_scale, dst_k, dst_v,
+                    H, M_stride, B, row0, count, flushed_rows, tail_slot);
+            };
+            switch (D) {
+                case 64:  run(std::integral_constant<int, 64>{});  break;
+                case 128: run(std::integral_constant<int, 128>{}); break;
+                case 192: run(std::integral_constant<int, 192>{}); break;
+                case 256: run(std::integral_constant<int, 256>{}); break;
+                case 320: run(std::integral_constant<int, 320>{}); break;
+                case 512: run(std::integral_constant<int, 512>{}); break;
+                default: throw std::invalid_argument("BasinKV: unsupported WHT-INT4 head_dim");
+            }
+        } else {
+            const dim3 grid(static_cast<unsigned>(count), static_cast<unsigned>(H));
+            materialize_range_int8_q8_kernel<<<grid, 128, 0, ms>>>(
+                ck, cv, csk, csv,
+                hot_k_q8, hot_v_q8, hot_k_scale, hot_v_scale, dst_k, dst_v,
+                H, M_stride, B, D, row0, count, flushed_rows, tail_slot);
+        }
+        bck(cudaGetLastError(), "materialize_range_q8_kernel");
+    }
+
+    void materialize_from_host_to_hot_q8(LayerState& st, int32_t row0, int32_t count,
+                                         int64_t dst_hot_row0, cudaStream_t ms) {
+        if (count <= 0) return;
+        const int32_t row_elems = cfg.n_head_kv * cfg.head_dim;
+        const size_t  row_bytes = static_cast<size_t>(row_elems) * sizeof(half);
+        const int32_t chunk_cap = std::min<int32_t>(count, 2048);
+        half *tmp_k = nullptr, *tmp_v = nullptr;
+        try {
+            bck(cudaMalloc(&tmp_k, static_cast<size_t>(chunk_cap) * row_bytes), "mat_host_q8 tmp_k");
+            bck(cudaMalloc(&tmp_v, static_cast<size_t>(chunk_cap) * row_bytes), "mat_host_q8 tmp_v");
+            for (int32_t off = 0; off < count; off += chunk_cap) {
+                const int32_t m = std::min(count - off, chunk_cap);
+                materialize_from_host_f16(st, row0 + off, m, tmp_k, tmp_v, ms);
+                const int64_t total_groups = static_cast<int64_t>(m) * (row_elems >> 5);
+                copy_to_q8_rows_kernel<half><<<static_cast<unsigned>((total_groups + 7) / 8), 256, 0, ms>>>(
+                    tmp_k, tmp_v, st.hot_k_q8, st.hot_v_q8, st.hot_k_scale, st.hot_v_scale,
+                    0, dst_hot_row0 + off, m, row_elems);
+                bck(cudaGetLastError(), "copy_to_q8_rows_kernel<half>");
+                bck(cudaStreamSynchronize(ms), "mat_host_q8 sync");
+            }
+        } catch (...) {
+            (void) cudaStreamSynchronize(ms);
+            if (tmp_v) (void) cudaFree(tmp_v);
+            if (tmp_k) (void) cudaFree(tmp_k);
+            throw;
+        }
+        (void) cudaFree(tmp_v);
+        (void) cudaFree(tmp_k);
     }
 
     // Dequantize [row0, row0 + count) unconditionally from st.host_* (never reads st.hot_*).
@@ -3118,16 +4313,30 @@ void BasinKvPool::init(const BasinKvConfig& cfg) {
         bck(cudaMallocHost(&impl_->h_sync_seq_len, static_cast<size_t>(L) * sizeof(int32_t)), "h_sync_seq_len");
         bck(cudaMallocHost(&impl_->h_sync_step, static_cast<size_t>(L) * sizeof(int64_t)), "h_sync_step");
         impl_->layers.resize(static_cast<size_t>(L));
-        const size_t hot_bytes = static_cast<size_t>(W) * B * Hk * D * sizeof(half);
+        const bool   is_q8_hot    = cfg.hot_is_q8();
+        const size_t hot_bytes    = static_cast<size_t>(W) * B * Hk * D * sizeof(half);
+        const size_t hot_q8_bytes = static_cast<size_t>(W) * B * Hk * D * sizeof(int8_t);
+        const size_t hot_sc_bytes = static_cast<size_t>(W) * B * Hk * (D / 32) * sizeof(half);
         const size_t host_kv_bytes = static_cast<size_t>(Hk) * M * B * static_cast<size_t>(hd);
         const size_t host_sc_bytes = static_cast<size_t>(Hk) * M * B * sizeof(float);
 
         for (int32_t l = 0; l < L; ++l) {
             LayerState& st = impl_->layers[static_cast<size_t>(l)];
-            bck(cudaMalloc(&st.hot_k, hot_bytes), "hot_k");
-            bck(cudaMalloc(&st.hot_v, hot_bytes), "hot_v");
-            bck(cudaMemset(st.hot_k, 0, hot_bytes), "zero hot_k");
-            bck(cudaMemset(st.hot_v, 0, hot_bytes), "zero hot_v");
+            if (is_q8_hot) {
+                bck(cudaMalloc(&st.hot_k_q8, hot_q8_bytes), "hot_k_q8");
+                bck(cudaMalloc(&st.hot_v_q8, hot_q8_bytes), "hot_v_q8");
+                bck(cudaMalloc(&st.hot_k_scale, hot_sc_bytes), "hot_k_scale");
+                bck(cudaMalloc(&st.hot_v_scale, hot_sc_bytes), "hot_v_scale");
+                bck(cudaMemset(st.hot_k_q8, 0, hot_q8_bytes), "zero hot_k_q8");
+                bck(cudaMemset(st.hot_v_q8, 0, hot_q8_bytes), "zero hot_v_q8");
+                bck(cudaMemset(st.hot_k_scale, 0, hot_sc_bytes), "zero hot_k_scale");
+                bck(cudaMemset(st.hot_v_scale, 0, hot_sc_bytes), "zero hot_v_scale");
+            } else {
+                bck(cudaMalloc(&st.hot_k, hot_bytes), "hot_k");
+                bck(cudaMalloc(&st.hot_v, hot_bytes), "hot_v");
+                bck(cudaMemset(st.hot_k, 0, hot_bytes), "zero hot_k");
+                bck(cudaMemset(st.hot_v, 0, hot_bytes), "zero hot_v");
+            }
 
             // Allocate pinned host KV tier; fall back cleanly to non-UVA if mapped host alloc fails
             if (impl_->use_uva) {
@@ -3236,6 +4445,10 @@ void BasinKvPool::destroy() {
     for (auto& st : impl_->layers) {
         if (st.hot_k) cudaFree(st.hot_k);
         if (st.hot_v) cudaFree(st.hot_v);
+        if (st.hot_k_q8) cudaFree(st.hot_k_q8);
+        if (st.hot_v_q8) cudaFree(st.hot_v_q8);
+        if (st.hot_k_scale) cudaFree(st.hot_k_scale);
+        if (st.hot_v_scale) cudaFree(st.hot_v_scale);
         if (st.host_k_i8) cudaFreeHost(st.host_k_i8);
         if (st.host_v_i8) cudaFreeHost(st.host_v_i8);
         if (st.host_k_scale) cudaFreeHost(st.host_k_scale);
@@ -3292,11 +4505,26 @@ bool BasinKvPool::is_using_uva() const noexcept { return impl_ && impl_->use_uva
 const BasinKvConfig& BasinKvPool::config() const noexcept { return impl_->cfg; }
 BasinKvFootprint BasinKvPool::footprint() const noexcept { return basinkv_estimate_footprint(impl_->cfg); }
 
+BasinHotQuant BasinKvPool::hot_quant() const noexcept {
+    return impl_ ? impl_->cfg.hot_quant : BasinHotQuant::kF16;
+}
 uint16_t* BasinKvPool::hot_k(int32_t layer) const noexcept {
     return reinterpret_cast<uint16_t*>(impl_->layers[static_cast<size_t>(layer)].hot_k);
 }
 uint16_t* BasinKvPool::hot_v(int32_t layer) const noexcept {
     return reinterpret_cast<uint16_t*>(impl_->layers[static_cast<size_t>(layer)].hot_v);
+}
+int8_t* BasinKvPool::hot_k_q8(int32_t layer) const noexcept {
+    return impl_->layers[static_cast<size_t>(layer)].hot_k_q8;
+}
+int8_t* BasinKvPool::hot_v_q8(int32_t layer) const noexcept {
+    return impl_->layers[static_cast<size_t>(layer)].hot_v_q8;
+}
+uint16_t* BasinKvPool::hot_k_scale(int32_t layer) const noexcept {
+    return reinterpret_cast<uint16_t*>(impl_->layers[static_cast<size_t>(layer)].hot_k_scale);
+}
+uint16_t* BasinKvPool::hot_v_scale(int32_t layer) const noexcept {
+    return reinterpret_cast<uint16_t*>(impl_->layers[static_cast<size_t>(layer)].hot_v_scale);
 }
 const long long* BasinKvPool::d_eff_pos(int32_t layer) const noexcept {
     return impl_->layers[static_cast<size_t>(layer)].d_eff_pos;
@@ -3391,8 +4619,17 @@ void BasinKvPool::reset_layer(int32_t layer, void* main_stream) {
         bck(cudaMemsetAsync(st.tail_k_min, 0, static_cast<size_t>(H) * D * sizeof(float), ms), "reset tail_min");
         bck(cudaMemsetAsync(st.tail_k_max, 0, static_cast<size_t>(H) * D * sizeof(float), ms), "reset tail_max");
     }
-    bck(cudaMemsetAsync(st.hot_k, 0, static_cast<size_t>(W) * B * H * D * sizeof(half), ms), "reset hot_k");
-    bck(cudaMemsetAsync(st.hot_v, 0, static_cast<size_t>(W) * B * H * D * sizeof(half), ms), "reset hot_v");
+    if (impl_->cfg.hot_is_q8()) {
+        const size_t q8_bytes = static_cast<size_t>(W) * B * H * D;
+        const size_t sc_bytes = static_cast<size_t>(W) * B * H * (D / 32) * sizeof(half);
+        bck(cudaMemsetAsync(st.hot_k_q8, 0, q8_bytes, ms), "reset hot_k_q8");
+        bck(cudaMemsetAsync(st.hot_v_q8, 0, q8_bytes, ms), "reset hot_v_q8");
+        bck(cudaMemsetAsync(st.hot_k_scale, 0, sc_bytes, ms), "reset hot_k_scale");
+        bck(cudaMemsetAsync(st.hot_v_scale, 0, sc_bytes, ms), "reset hot_v_scale");
+    } else {
+        bck(cudaMemsetAsync(st.hot_k, 0, static_cast<size_t>(W) * B * H * D * sizeof(half), ms), "reset hot_k");
+        bck(cudaMemsetAsync(st.hot_v, 0, static_cast<size_t>(W) * B * H * D * sizeof(half), ms), "reset hot_v");
+    }
     set_scalars_kernel<<<1, 1, 0, ms>>>(st.d_seq_len, 0, st.d_step, 0, st.d_eff_pos, 0);
     bck(cudaGetLastError(), "reset_layer kernels");
 
@@ -3435,14 +4672,21 @@ void BasinKvPool::truncate_layer(int32_t layer, int32_t new_seq_len, void* main_
     const int32_t old_full_blks = st.flushed_blks;
 
     // Fast path A: lossless short-context rollback (`st.seq_len <= W * B`).
-    // All rows `[0 .. new_seq_len)` already reside untouched in exact FP16 in `hot_k/hot_v` -- never
-    // overwrite them from quantized host KV, preserving 100% bit-identicality with dense FP16!
+    // All rows `[0 .. new_seq_len)` already reside untouched in the hot slab -- never
+    // overwrite them from quantized host KV, preserving 100% bit-identicality!
+    const bool is_q8_hot = impl_->cfg.hot_is_q8();
     if (st.seq_len <= W * B) {
         if (new_open > 0) {
             const int32_t rem = B - new_open;
             const int64_t ztot = static_cast<int64_t>(rem) * row_elems;
-            zero_f16_rows_kernel<<<static_cast<unsigned>((ztot + 255) / 256), 256, 0, ms>>>(
-                st.hot_k, st.hot_v, static_cast<int64_t>(new_full_blks) * B + new_open, rem, row_elems);
+            if (is_q8_hot) {
+                zero_q8_rows_kernel<<<static_cast<unsigned>((ztot + 255) / 256), 256, 0, ms>>>(
+                    st.hot_k_q8, st.hot_v_q8, st.hot_k_scale, st.hot_v_scale,
+                    static_cast<int64_t>(new_full_blks) * B + new_open, rem, row_elems);
+            } else {
+                zero_f16_rows_kernel<<<static_cast<unsigned>((ztot + 255) / 256), 256, 0, ms>>>(
+                    st.hot_k, st.hot_v, static_cast<int64_t>(new_full_blks) * B + new_open, rem, row_elems);
+            }
             bck(cudaGetLastError(), "truncate(short) zero tail");
         }
         if (impl_->use_uva && st.old_g2c_tmp != nullptr && st.reseed_dirty != nullptr) {
@@ -3472,8 +4716,13 @@ void BasinKvPool::truncate_layer(int32_t layer, int32_t new_seq_len, void* main_
             const int32_t last_blk = (new_seq_len - 1) / B;
             const int32_t valid_in_last = new_open > 0 ? new_open : B;
             const int64_t tot = static_cast<int64_t>(H) * D;
-            recompute_tail_extrema_kernel<<<static_cast<unsigned>((tot + 255) / 256), 256, 0, ms>>>(
-                st.hot_k, st.tail_k_min, st.tail_k_max, H, B, D, last_blk, valid_in_last);
+            if (is_q8_hot) {
+                recompute_tail_extrema_q8_kernel<<<static_cast<unsigned>((tot + 255) / 256), 256, 0, ms>>>(
+                    st.hot_k_q8, st.hot_k_scale, st.tail_k_min, st.tail_k_max, H, B, D, last_blk, valid_in_last);
+            } else {
+                recompute_tail_extrema_kernel<<<static_cast<unsigned>((tot + 255) / 256), 256, 0, ms>>>(
+                    st.hot_k, st.tail_k_min, st.tail_k_max, H, B, D, last_blk, valid_in_last);
+            }
             bck(cudaGetLastError(), "truncate(short) tail extrema");
         }
         st.seq_len = new_seq_len;
@@ -3491,12 +4740,23 @@ void BasinKvPool::truncate_layer(int32_t layer, int32_t new_seq_len, void* main_
         const int32_t tslot = impl_->cfg.tail_slot();
         const int32_t rem = B - new_open;
         const int64_t ztot = static_cast<int64_t>(rem) * row_elems;
-        zero_f16_rows_kernel<<<static_cast<unsigned>((ztot + 255) / 256), 256, 0, ms>>>(
-            st.hot_k, st.hot_v, static_cast<int64_t>(tslot) * B + new_open, rem, row_elems);
+        if (is_q8_hot) {
+            zero_q8_rows_kernel<<<static_cast<unsigned>((ztot + 255) / 256), 256, 0, ms>>>(
+                st.hot_k_q8, st.hot_v_q8, st.hot_k_scale, st.hot_v_scale,
+                static_cast<int64_t>(tslot) * B + new_open, rem, row_elems);
+        } else {
+            zero_f16_rows_kernel<<<static_cast<unsigned>((ztot + 255) / 256), 256, 0, ms>>>(
+                st.hot_k, st.hot_v, static_cast<int64_t>(tslot) * B + new_open, rem, row_elems);
+        }
         if (st.tail_k_min != nullptr) {
             const int64_t tot = static_cast<int64_t>(H) * D;
-            recompute_tail_extrema_kernel<<<static_cast<unsigned>((tot + 255) / 256), 256, 0, ms>>>(
-                st.hot_k, st.tail_k_min, st.tail_k_max, H, B, D, tslot, new_open);
+            if (is_q8_hot) {
+                recompute_tail_extrema_q8_kernel<<<static_cast<unsigned>((tot + 255) / 256), 256, 0, ms>>>(
+                    st.hot_k_q8, st.hot_k_scale, st.tail_k_min, st.tail_k_max, H, B, D, tslot, new_open);
+            } else {
+                recompute_tail_extrema_kernel<<<static_cast<unsigned>((tot + 255) / 256), 256, 0, ms>>>(
+                    st.hot_k, st.tail_k_min, st.tail_k_max, H, B, D, tslot, new_open);
+            }
         }
         st.seq_len = new_seq_len;
         st.host_valid_rows = std::max(new_full_blks * B, std::min(st.host_valid_rows, new_seq_len));
@@ -3517,10 +4777,15 @@ void BasinKvPool::truncate_layer(int32_t layer, int32_t new_seq_len, void* main_
         } else {
             // Reconstruct the truncated partial block `[new_full_blks * B .. new_seq_len)` from host KV into tail_slot
             const int32_t dst_slot = (new_seq_len <= W * B) ? new_full_blks : impl_->cfg.tail_slot();
-            const int64_t dst_off = static_cast<int64_t>(dst_slot) * B * row_elems;
-            materialize_range_f16(layer, new_full_blks * B, new_open,
-                                  reinterpret_cast<uint16_t*>(st.hot_k + dst_off),
-                                  reinterpret_cast<uint16_t*>(st.hot_v + dst_off), main_stream);
+            if (is_q8_hot) {
+                impl_->materialize_from_host_to_hot_q8(st, new_full_blks * B, new_open,
+                                                       static_cast<int64_t>(dst_slot) * B, ms);
+            } else {
+                const int64_t dst_off = static_cast<int64_t>(dst_slot) * B * row_elems;
+                materialize_range_f16(layer, new_full_blks * B, new_open,
+                                      reinterpret_cast<uint16_t*>(st.hot_k + dst_off),
+                                      reinterpret_cast<uint16_t*>(st.hot_v + dst_off), main_stream);
+            }
             tail_from_slot = dst_slot;
         }
     }
@@ -3564,16 +4829,26 @@ void BasinKvPool::append_prefill_chunk_f32(int32_t layer, const float* k_f32, co
     int32_t cur_pos = start_pos;
     int32_t in_off  = 0;
 
-    // 1) If starting mid-block (`cur_pos % B != 0`), finish (or extend) the open tail block in hot_k/hot_v
+    const bool is_q8_hot = impl_->cfg.hot_is_q8();
+
+    // 1) If starting mid-block (`cur_pos % B != 0`), finish (or extend) the open tail block in hot slab
     if (cur_pos % B != 0) {
         const int32_t blk = cur_pos / B;
         const int32_t off = cur_pos - blk * B;
         const int32_t take = std::min(n_tokens, B - off);
         const int32_t slot = (blk < W) ? blk : impl_->cfg.tail_slot();
-        const int64_t tot = static_cast<int64_t>(take) * row_elems;
-        copy_f32_to_f16_rows_kernel<<<static_cast<unsigned>((tot + 255) / 256), 256, 0, ms>>>(
-            k_f32, v_f32, st.hot_k, st.hot_v, in_off, static_cast<int64_t>(slot) * B + off, take, row_elems);
-        bck(cudaGetLastError(), "copy_f32_to_f16_rows(mid-block)");
+        if (is_q8_hot) {
+            const int64_t tg = static_cast<int64_t>(take) * (row_elems >> 5);
+            copy_to_q8_rows_kernel<float><<<static_cast<unsigned>((tg + 7) / 8), 256, 0, ms>>>(
+                k_f32, v_f32, st.hot_k_q8, st.hot_v_q8, st.hot_k_scale, st.hot_v_scale,
+                in_off, static_cast<int64_t>(slot) * B + off, take, row_elems);
+            bck(cudaGetLastError(), "copy_to_q8_rows(mid-block)");
+        } else {
+            const int64_t tot = static_cast<int64_t>(take) * row_elems;
+            copy_f32_to_f16_rows_kernel<<<static_cast<unsigned>((tot + 255) / 256), 256, 0, ms>>>(
+                k_f32, v_f32, st.hot_k, st.hot_v, in_off, static_cast<int64_t>(slot) * B + off, take, row_elems);
+            bck(cudaGetLastError(), "copy_f32_to_f16_rows(mid-block)");
+        }
         cur_pos += take;
         in_off  += take;
         if (cur_pos % B == 0) {
@@ -3589,14 +4864,22 @@ void BasinKvPool::append_prefill_chunk_f32(int32_t layer, const float* k_f32, co
     if (rem_full_blks > 0) {
         const int32_t blk0 = cur_pos / B;
         impl_->launch_seal_prefill_blocks(st, k_f32, v_f32, blk0, rem_full_blks, in_off, ms);
-        // Fast path when still wholly inside short context (`end_pos <= W * B`): copy FP32 -> hot_k/hot_v
-        // DIRECTLY (no INT8 roundtrip!) so short-context hot slab is 100% BIT-IDENTICAL to dense FP16!
+        // Fast path when still wholly inside short context (`end_pos <= W * B`): copy FP32 -> hot slab
+        // DIRECTLY (no host-tier roundtrip!) so short-context hot slab is bit-identical to dense KV!
         if (end_pos <= W * B) {
             const int32_t copy_rows = rem_full_blks * B;
-            const int64_t tot = static_cast<int64_t>(copy_rows) * row_elems;
-            copy_f32_to_f16_rows_kernel<<<static_cast<unsigned>((tot + 255) / 256), 256, 0, ms>>>(
-                k_f32, v_f32, st.hot_k, st.hot_v, in_off, cur_pos, copy_rows, row_elems);
-            bck(cudaGetLastError(), "copy_f32_to_f16_rows(short)");
+            if (is_q8_hot) {
+                const int64_t tg = static_cast<int64_t>(copy_rows) * (row_elems >> 5);
+                copy_to_q8_rows_kernel<float><<<static_cast<unsigned>((tg + 7) / 8), 256, 0, ms>>>(
+                    k_f32, v_f32, st.hot_k_q8, st.hot_v_q8, st.hot_k_scale, st.hot_v_scale,
+                    in_off, cur_pos, copy_rows, row_elems);
+                bck(cudaGetLastError(), "copy_to_q8_rows(short)");
+            } else {
+                const int64_t tot = static_cast<int64_t>(copy_rows) * row_elems;
+                copy_f32_to_f16_rows_kernel<<<static_cast<unsigned>((tot + 255) / 256), 256, 0, ms>>>(
+                    k_f32, v_f32, st.hot_k, st.hot_v, in_off, cur_pos, copy_rows, row_elems);
+                bck(cudaGetLastError(), "copy_f32_to_f16_rows(short)");
+            }
         }
         cur_pos += rem_full_blks * B;
         in_off  += rem_full_blks * B;
@@ -3610,15 +4893,23 @@ void BasinKvPool::append_prefill_chunk_f32(int32_t layer, const float* k_f32, co
     if (tail_rem > 0) {
         const int32_t blk = cur_pos / B;
         open_slot = (end_pos <= W * B) ? blk : impl_->cfg.tail_slot();
-        const int64_t tot = static_cast<int64_t>(tail_rem) * row_elems;
-        copy_f32_to_f16_rows_kernel<<<static_cast<unsigned>((tot + 255) / 256), 256, 0, ms>>>(
-            k_f32, v_f32, st.hot_k, st.hot_v, in_off, static_cast<int64_t>(open_slot) * B, tail_rem, row_elems);
-        bck(cudaGetLastError(), "copy_f32_to_f16_rows(tail)");
+        if (is_q8_hot) {
+            const int64_t tg = static_cast<int64_t>(tail_rem) * (row_elems >> 5);
+            copy_to_q8_rows_kernel<float><<<static_cast<unsigned>((tg + 7) / 8), 256, 0, ms>>>(
+                k_f32, v_f32, st.hot_k_q8, st.hot_v_q8, st.hot_k_scale, st.hot_v_scale,
+                in_off, static_cast<int64_t>(open_slot) * B, tail_rem, row_elems);
+            bck(cudaGetLastError(), "copy_to_q8_rows(tail)");
+        } else {
+            const int64_t tot = static_cast<int64_t>(tail_rem) * row_elems;
+            copy_f32_to_f16_rows_kernel<<<static_cast<unsigned>((tot + 255) / 256), 256, 0, ms>>>(
+                k_f32, v_f32, st.hot_k, st.hot_v, in_off, static_cast<int64_t>(open_slot) * B, tail_rem, row_elems);
+            bck(cudaGetLastError(), "copy_f32_to_f16_rows(tail)");
+        }
     }
 
     // 4) Maintain page tables & hot slab cleanly
     if (end_pos <= W * B) {
-        // Short context: hot_k/hot_v already has EXACT FP16 rows `[0 .. end_pos)` without any lossy roundtrip!
+        // Short context: hot slab already has direct rows `[0 .. end_pos)` without any host-tier roundtrip!
         // Just update page tables, tail extrema, and device scalars.
         const int32_t M = impl_->cfg.max_blocks();
         if (impl_->use_uva && st.old_g2c_tmp != nullptr && st.reseed_dirty != nullptr) {
@@ -3648,8 +4939,13 @@ void BasinKvPool::append_prefill_chunk_f32(int32_t layer, const float* k_f32, co
             const int32_t last_blk = (end_pos - 1) / B;
             const int32_t valid_in_last = (end_pos % B == 0) ? B : (end_pos % B);
             const int64_t tot = static_cast<int64_t>(H) * D;
-            recompute_tail_extrema_kernel<<<static_cast<unsigned>((tot + 255) / 256), 256, 0, ms>>>(
-                st.hot_k, st.tail_k_min, st.tail_k_max, H, B, D, last_blk, valid_in_last);
+            if (is_q8_hot) {
+                recompute_tail_extrema_q8_kernel<<<static_cast<unsigned>((tot + 255) / 256), 256, 0, ms>>>(
+                    st.hot_k_q8, st.hot_k_scale, st.tail_k_min, st.tail_k_max, H, B, D, last_blk, valid_in_last);
+            } else {
+                recompute_tail_extrema_kernel<<<static_cast<unsigned>((tot + 255) / 256), 256, 0, ms>>>(
+                    st.hot_k, st.tail_k_min, st.tail_k_max, H, B, D, last_blk, valid_in_last);
+            }
             bck(cudaGetLastError(), "recompute_tail_extrema(short)");
         }
         st.seq_len = end_pos;
@@ -3687,11 +4983,19 @@ void BasinKvPool::materialize_range_f16(int32_t layer, int32_t row0, int32_t cou
     const int32_t flushed_rows = st.flushed_blks * B;
     const int32_t tail_slot = (st.seq_len <= W * B) ? st.flushed_blks : impl_->cfg.tail_slot();
 
+    const bool is_q8_hot = impl_->cfg.hot_is_q8();
     if (impl_->use_uva) {
-        impl_->launch_materialize_raw(st.dev_host_k_i8, st.dev_host_v_i8, st.dev_host_sk, st.dev_host_sv,
-                                      st.hot_k, st.hot_v, reinterpret_cast<half*>(dst_k_f16),
-                                      reinterpret_cast<half*>(dst_v_f16),
-                                      M, row0, count, flushed_rows, tail_slot, ms);
+        if (is_q8_hot) {
+            impl_->launch_materialize_raw_q8(st.dev_host_k_i8, st.dev_host_v_i8, st.dev_host_sk, st.dev_host_sv,
+                                             st.hot_k_q8, st.hot_v_q8, st.hot_k_scale, st.hot_v_scale,
+                                             reinterpret_cast<half*>(dst_k_f16), reinterpret_cast<half*>(dst_v_f16),
+                                             M, row0, count, flushed_rows, tail_slot, ms);
+        } else {
+            impl_->launch_materialize_raw(st.dev_host_k_i8, st.dev_host_v_i8, st.dev_host_sk, st.dev_host_sv,
+                                          st.hot_k, st.hot_v, reinterpret_cast<half*>(dst_k_f16),
+                                          reinterpret_cast<half*>(dst_v_f16),
+                                          M, row0, count, flushed_rows, tail_slot, ms);
+        }
     } else {
         // Non-UVA fallback: upload needed blocks into staging & dequantize tile-by-tile
         const int32_t row_end = row0 + count;
@@ -3719,22 +5023,33 @@ void BasinKvPool::materialize_range_f16(int32_t layer, int32_t row0, int32_t cou
                 const int64_t dst_row_off = static_cast<int64_t>(tr0 - row0) * H * D;
                 impl_->launch_materialize_raw(impl_->stage_k_dev, impl_->stage_v_dev,
                                               impl_->stage_sk_dev, impl_->stage_sv_dev,
-                                              st.hot_k, st.hot_v,
+                                              nullptr, nullptr,
                                               reinterpret_cast<half*>(dst_k_f16) + dst_row_off,
                                               reinterpret_cast<half*>(dst_v_f16) + dst_row_off,
                                               nb, local_row0, tc, nb * B, tail_slot, ms);
                 bck(cudaStreamSynchronize(ms), "non-uva mat sync");
             }
         }
-        // Any open-tail rows past flushed_rows come directly from hot_k/hot_v
+        // Any open-tail rows past flushed_rows come directly from the hot slab
         if (row_end > flushed_rows) {
             const int32_t tr0 = std::max(row0, flushed_rows);
             const int32_t tc  = row_end - tr0;
-            const size_t row_bytes = static_cast<size_t>(H) * D * sizeof(half);
-            const size_t src_off = (static_cast<size_t>(tail_slot) * B + static_cast<size_t>(tr0 - flushed_rows)) * H * D;
-            const size_t dst_off = static_cast<size_t>(tr0 - row0) * H * D;
-            bck(cudaMemcpyAsync(reinterpret_cast<half*>(dst_k_f16) + dst_off, st.hot_k + src_off, static_cast<size_t>(tc) * row_bytes, cudaMemcpyDeviceToDevice, ms), "mat tail k");
-            bck(cudaMemcpyAsync(reinterpret_cast<half*>(dst_v_f16) + dst_off, st.hot_v + src_off, static_cast<size_t>(tc) * row_bytes, cudaMemcpyDeviceToDevice, ms), "mat tail v");
+            const int64_t src_row0 = static_cast<int64_t>(tail_slot) * B + (tr0 - flushed_rows);
+            const int64_t dst_row0 = static_cast<int64_t>(tr0 - row0);
+            if (is_q8_hot) {
+                const int64_t tot = static_cast<int64_t>(tc) * H * D;
+                dequant_q8_to_f16_rows_kernel<<<static_cast<unsigned>((tot + 255) / 256), 256, 0, ms>>>(
+                    st.hot_k_q8, st.hot_v_q8, st.hot_k_scale, st.hot_v_scale,
+                    reinterpret_cast<half*>(dst_k_f16), reinterpret_cast<half*>(dst_v_f16),
+                    src_row0, dst_row0, tc, H * D);
+                bck(cudaGetLastError(), "dequant_q8_to_f16_rows_kernel");
+            } else {
+                const size_t row_bytes = static_cast<size_t>(H) * D * sizeof(half);
+                const size_t src_off = static_cast<size_t>(src_row0) * H * D;
+                const size_t dst_off = static_cast<size_t>(dst_row0) * H * D;
+                bck(cudaMemcpyAsync(reinterpret_cast<half*>(dst_k_f16) + dst_off, st.hot_k + src_off, static_cast<size_t>(tc) * row_bytes, cudaMemcpyDeviceToDevice, ms), "mat tail k");
+                bck(cudaMemcpyAsync(reinterpret_cast<half*>(dst_v_f16) + dst_off, st.hot_v + src_off, static_cast<size_t>(tc) * row_bytes, cudaMemcpyDeviceToDevice, ms), "mat tail v");
+            }
         }
     }
 }
@@ -3785,12 +5100,21 @@ void BasinKvPool::append_decode_token_f32(int32_t layer, const float* k_f32, con
         st.host_valid_rows = std::max(st.host_valid_rows, st.flushed_blks * B);
     }
 
-    append_decode_token_kernel<<<1, 256, 0, ms>>>(
-        st.hot_k, st.hot_v, st.tail_k_min, st.tail_k_max,
-        st.gpu_to_cpu, st.cpu_to_gpu, st.last_selected_step,
-        k_f32, v_f32, nullptr, st.d_seq_len, nullptr, st.d_eff_pos,
-        pos, st.step, impl_->cfg.n_head_kv, impl_->cfg.resident_blocks(),
-        impl_->cfg.max_blocks(), B, impl_->cfg.head_dim, impl_->cfg.max_seq_len);
+    if (impl_->cfg.hot_is_q8()) {
+        append_decode_token_q8_kernel<<<1, 256, 0, ms>>>(
+            st.hot_k_q8, st.hot_v_q8, st.hot_k_scale, st.hot_v_scale, st.tail_k_min, st.tail_k_max,
+            st.gpu_to_cpu, st.cpu_to_gpu, st.last_selected_step,
+            k_f32, v_f32, nullptr, st.d_seq_len, nullptr, st.d_eff_pos,
+            pos, st.step, impl_->cfg.n_head_kv, impl_->cfg.resident_blocks(),
+            impl_->cfg.max_blocks(), B, impl_->cfg.head_dim, impl_->cfg.max_seq_len);
+    } else {
+        append_decode_token_kernel<<<1, 256, 0, ms>>>(
+            st.hot_k, st.hot_v, st.tail_k_min, st.tail_k_max,
+            st.gpu_to_cpu, st.cpu_to_gpu, st.last_selected_step,
+            k_f32, v_f32, nullptr, st.d_seq_len, nullptr, st.d_eff_pos,
+            pos, st.step, impl_->cfg.n_head_kv, impl_->cfg.resident_blocks(),
+            impl_->cfg.max_blocks(), B, impl_->cfg.head_dim, impl_->cfg.max_seq_len);
+    }
     bck(cudaGetLastError(), "append_decode_token_kernel");
     st.seq_len = pos + 1;
 }
@@ -3963,12 +5287,21 @@ void BasinKvPool::append_decode_token_graph_f32(int32_t layer, const float* k_f3
                                     -1, 0, d_pos_ptr, st.d_seq_len, st.d_step, ms);
 
     // 2) Single-CTA dynamic append + updates *d_seq_len and *d_eff_pos
-    append_decode_token_kernel<<<1, 256, 0, ms>>>(
-        st.hot_k, st.hot_v, st.tail_k_min, st.tail_k_max,
-        st.gpu_to_cpu, st.cpu_to_gpu, st.last_selected_step,
-        k_f32, v_f32, d_pos_ptr, st.d_seq_len, st.d_step, st.d_eff_pos,
-        -1, 0, impl_->cfg.n_head_kv, impl_->cfg.resident_blocks(),
-        impl_->cfg.max_blocks(), impl_->cfg.block_size, impl_->cfg.head_dim, impl_->cfg.max_seq_len);
+    if (impl_->cfg.hot_is_q8()) {
+        append_decode_token_q8_kernel<<<1, 256, 0, ms>>>(
+            st.hot_k_q8, st.hot_v_q8, st.hot_k_scale, st.hot_v_scale, st.tail_k_min, st.tail_k_max,
+            st.gpu_to_cpu, st.cpu_to_gpu, st.last_selected_step,
+            k_f32, v_f32, d_pos_ptr, st.d_seq_len, st.d_step, st.d_eff_pos,
+            -1, 0, impl_->cfg.n_head_kv, impl_->cfg.resident_blocks(),
+            impl_->cfg.max_blocks(), impl_->cfg.block_size, impl_->cfg.head_dim, impl_->cfg.max_seq_len);
+    } else {
+        append_decode_token_kernel<<<1, 256, 0, ms>>>(
+            st.hot_k, st.hot_v, st.tail_k_min, st.tail_k_max,
+            st.gpu_to_cpu, st.cpu_to_gpu, st.last_selected_step,
+            k_f32, v_f32, d_pos_ptr, st.d_seq_len, st.d_step, st.d_eff_pos,
+            -1, 0, impl_->cfg.n_head_kv, impl_->cfg.resident_blocks(),
+            impl_->cfg.max_blocks(), impl_->cfg.block_size, impl_->cfg.head_dim, impl_->cfg.max_seq_len);
+    }
     bck(cudaGetLastError(), "append_decode_token_kernel(graph)");
     st.device_state_dirty = true;
 }
@@ -4111,8 +5444,8 @@ void BasinKvPool::copy_from(const BasinKvPool& src, void* main_stream) {
     if (c.n_layers != sc.n_layers || c.n_head_q != sc.n_head_q || c.n_head_kv != sc.n_head_kv ||
         c.head_dim != sc.head_dim || c.block_size != sc.block_size ||
         c.resident_blocks() != sc.resident_blocks() || c.max_blocks() != sc.max_blocks() ||
-        c.index_mode != sc.index_mode || c.host_quant != sc.host_quant || c.device_id != sc.device_id ||
-        c.summary_first_layer != sc.summary_first_layer) {
+        c.index_mode != sc.index_mode || c.host_quant != sc.host_quant || c.hot_quant != sc.hot_quant ||
+        c.device_id != sc.device_id || c.summary_first_layer != sc.summary_first_layer) {
         throw std::invalid_argument("BasinKV: copy_from geometry/mode mismatch");
     }
 
@@ -4135,7 +5468,9 @@ void BasinKvPool::copy_from(const BasinKvPool& src, void* main_stream) {
     const size_t W  = static_cast<size_t>(c.resident_blocks());
     const size_t M  = static_cast<size_t>(c.max_blocks());
     const size_t hd = static_cast<size_t>(c.host_kv_dim());
-    const size_t hot_bytes = W * B * Hk * D * sizeof(half);
+    const size_t hot_bytes    = W * B * Hk * D * sizeof(half);
+    const size_t hot_q8_bytes = W * B * Hk * D * sizeof(int8_t);
+    const size_t hot_sc_bytes = W * B * Hk * (D / 32) * sizeof(half);
     const size_t hm = Hk * M;
     const size_t be = B * hd;
 
@@ -4146,8 +5481,15 @@ void BasinKvPool::copy_from(const BasinKvPool& src, void* main_stream) {
             reset_layer(l, main_stream);
             continue;
         }
-        bck(cudaMemcpyAsync(d.hot_k, s.hot_k, hot_bytes, cudaMemcpyDeviceToDevice, ms), "copy_from hot_k");
-        bck(cudaMemcpyAsync(d.hot_v, s.hot_v, hot_bytes, cudaMemcpyDeviceToDevice, ms), "copy_from hot_v");
+        if (c.hot_is_q8()) {
+            bck(cudaMemcpyAsync(d.hot_k_q8, s.hot_k_q8, hot_q8_bytes, cudaMemcpyDeviceToDevice, ms), "copy_from hot_k_q8");
+            bck(cudaMemcpyAsync(d.hot_v_q8, s.hot_v_q8, hot_q8_bytes, cudaMemcpyDeviceToDevice, ms), "copy_from hot_v_q8");
+            bck(cudaMemcpyAsync(d.hot_k_scale, s.hot_k_scale, hot_sc_bytes, cudaMemcpyDeviceToDevice, ms), "copy_from hot_k_scale");
+            bck(cudaMemcpyAsync(d.hot_v_scale, s.hot_v_scale, hot_sc_bytes, cudaMemcpyDeviceToDevice, ms), "copy_from hot_v_scale");
+        } else {
+            bck(cudaMemcpyAsync(d.hot_k, s.hot_k, hot_bytes, cudaMemcpyDeviceToDevice, ms), "copy_from hot_k");
+            bck(cudaMemcpyAsync(d.hot_v, s.hot_v, hot_bytes, cudaMemcpyDeviceToDevice, ms), "copy_from hot_v");
+        }
         if (c.layer_has_summary(l)) {
             if (c.index_mode == BasinIndexMode::kSphereInt4) {
                 bck(cudaMemcpyAsync(d.sphere_packed, s.sphere_packed, hm * (D / 2), cudaMemcpyDeviceToDevice, ms),
@@ -4276,11 +5618,25 @@ void BasinKvPool::export_rows_packed(int32_t layer, int32_t first, int32_t count
         const size_t  n_halves   = static_cast<size_t>(tail_cnt) * row_elems;
         std::vector<uint16_t> hk(n_halves);
         std::vector<uint16_t> hv(n_halves);
-        bck(cudaMemcpyAsync(hk.data(), st.hot_k + src_row0 * row_elems, n_halves * sizeof(uint16_t),
-                            cudaMemcpyDeviceToHost, ms), "export_packed tail d2h k");
-        bck(cudaMemcpyAsync(hv.data(), st.hot_v + src_row0 * row_elems, n_halves * sizeof(uint16_t),
-                            cudaMemcpyDeviceToHost, ms), "export_packed tail d2h v");
-        bck(cudaStreamSynchronize(ms), "export_packed tail sync");
+        if (impl_->cfg.hot_is_q8()) {
+            const size_t row_scales = row_elems >> 5;
+            const size_t n_sc = static_cast<size_t>(tail_cnt) * row_scales;
+            std::vector<int8_t>   qk(n_halves), qv(n_halves);
+            std::vector<uint16_t> sk(n_sc), sv(n_sc);
+            bck(cudaMemcpyAsync(qk.data(), st.hot_k_q8 + src_row0 * row_elems, n_halves, cudaMemcpyDeviceToHost, ms), "export_packed tail d2h k_q8");
+            bck(cudaMemcpyAsync(qv.data(), st.hot_v_q8 + src_row0 * row_elems, n_halves, cudaMemcpyDeviceToHost, ms), "export_packed tail d2h v_q8");
+            bck(cudaMemcpyAsync(sk.data(), st.hot_k_scale + src_row0 * row_scales, n_sc * sizeof(uint16_t), cudaMemcpyDeviceToHost, ms), "export_packed tail d2h ks");
+            bck(cudaMemcpyAsync(sv.data(), st.hot_v_scale + src_row0 * row_scales, n_sc * sizeof(uint16_t), cudaMemcpyDeviceToHost, ms), "export_packed tail d2h vs");
+            bck(cudaStreamSynchronize(ms), "export_packed tail q8 sync");
+            basinkv_dequant_q8_rows_to_f16(qk.data(), sk.data(), tail_cnt, H, D, hk.data());
+            basinkv_dequant_q8_rows_to_f16(qv.data(), sv.data(), tail_cnt, H, D, hv.data());
+        } else {
+            bck(cudaMemcpyAsync(hk.data(), st.hot_k + src_row0 * row_elems, n_halves * sizeof(uint16_t),
+                                cudaMemcpyDeviceToHost, ms), "export_packed tail d2h k");
+            bck(cudaMemcpyAsync(hv.data(), st.hot_v + src_row0 * row_elems, n_halves * sizeof(uint16_t),
+                                cudaMemcpyDeviceToHost, ms), "export_packed tail d2h v");
+            bck(cudaStreamSynchronize(ms), "export_packed tail sync");
+        }
 
         for (int32_t t = 0; t < tail_cnt; ++t) {
             const int32_t r = (tail_begin + t) - first;
@@ -4363,11 +5719,25 @@ void BasinKvPool::import_rows_packed(int32_t layer, const uint8_t* src_host,
             const size_t  n_halves = static_cast<size_t>(miss_cnt) * static_cast<size_t>(row_elems);
             std::vector<uint16_t> hk(n_halves);
             std::vector<uint16_t> hv(n_halves);
-            bck(cudaMemcpyAsync(hk.data(), st.hot_k + src_row0 * static_cast<size_t>(row_elems),
-                                n_halves * sizeof(uint16_t), cudaMemcpyDeviceToHost, ms), "import_packed prefix d2h k");
-            bck(cudaMemcpyAsync(hv.data(), st.hot_v + src_row0 * static_cast<size_t>(row_elems),
-                                n_halves * sizeof(uint16_t), cudaMemcpyDeviceToHost, ms), "import_packed prefix d2h v");
-            bck(cudaStreamSynchronize(ms), "import_packed prefix sync");
+            if (impl_->cfg.hot_is_q8()) {
+                const size_t row_scales = static_cast<size_t>(row_elems >> 5);
+                const size_t n_sc = static_cast<size_t>(miss_cnt) * row_scales;
+                std::vector<int8_t>   qk(n_halves), qv(n_halves);
+                std::vector<uint16_t> sk(n_sc), sv(n_sc);
+                bck(cudaMemcpyAsync(qk.data(), st.hot_k_q8 + src_row0 * static_cast<size_t>(row_elems), n_halves, cudaMemcpyDeviceToHost, ms), "import_packed prefix d2h k_q8");
+                bck(cudaMemcpyAsync(qv.data(), st.hot_v_q8 + src_row0 * static_cast<size_t>(row_elems), n_halves, cudaMemcpyDeviceToHost, ms), "import_packed prefix d2h v_q8");
+                bck(cudaMemcpyAsync(sk.data(), st.hot_k_scale + src_row0 * row_scales, n_sc * sizeof(uint16_t), cudaMemcpyDeviceToHost, ms), "import_packed prefix d2h ks");
+                bck(cudaMemcpyAsync(sv.data(), st.hot_v_scale + src_row0 * row_scales, n_sc * sizeof(uint16_t), cudaMemcpyDeviceToHost, ms), "import_packed prefix d2h vs");
+                bck(cudaStreamSynchronize(ms), "import_packed prefix q8 sync");
+                basinkv_dequant_q8_rows_to_f16(qk.data(), sk.data(), miss_cnt, H, D, hk.data());
+                basinkv_dequant_q8_rows_to_f16(qv.data(), sv.data(), miss_cnt, H, D, hv.data());
+            } else {
+                bck(cudaMemcpyAsync(hk.data(), st.hot_k + src_row0 * static_cast<size_t>(row_elems),
+                                    n_halves * sizeof(uint16_t), cudaMemcpyDeviceToHost, ms), "import_packed prefix d2h k");
+                bck(cudaMemcpyAsync(hv.data(), st.hot_v + src_row0 * static_cast<size_t>(row_elems),
+                                    n_halves * sizeof(uint16_t), cudaMemcpyDeviceToHost, ms), "import_packed prefix d2h v");
+                bck(cudaStreamSynchronize(ms), "import_packed prefix sync");
+            }
 
             for (int32_t t = 0; t < miss_cnt; ++t) {
                 const int32_t log_row = miss_begin + t;
@@ -4450,16 +5820,29 @@ void BasinKvPool::import_rows_packed(int32_t layer, const uint8_t* src_host,
     }
 
     // Update GPU hot slab, page tables, tail extrema, and device scalars
+    const bool is_q8_hot = impl_->cfg.hot_is_q8();
     if (end_pos <= W * B) {
         // Case A: short context, 1:1 linear layout (preserve lossless [0 .. first) in hot slab)
-        const size_t dst_off = static_cast<size_t>(first) * static_cast<size_t>(row_elems);
-        impl_->materialize_from_host_f16(st, first, count, st.hot_k + dst_off, st.hot_v + dst_off, ms);
-        if (open_rem > 0) {
-            const int32_t rem  = B - open_rem;
-            const int64_t ztot = static_cast<int64_t>(rem) * row_elems;
-            zero_f16_rows_kernel<<<static_cast<unsigned>((ztot + 255) / 256), 256, 0, ms>>>(
-                st.hot_k, st.hot_v, static_cast<int64_t>(end_pos), rem, row_elems);
-            bck(cudaGetLastError(), "import_packed short zero tail");
+        if (is_q8_hot) {
+            impl_->materialize_from_host_to_hot_q8(st, first, count, first, ms);
+            if (open_rem > 0) {
+                const int32_t rem  = B - open_rem;
+                const int64_t ztot = static_cast<int64_t>(rem) * row_elems;
+                zero_q8_rows_kernel<<<static_cast<unsigned>((ztot + 255) / 256), 256, 0, ms>>>(
+                    st.hot_k_q8, st.hot_v_q8, st.hot_k_scale, st.hot_v_scale,
+                    static_cast<int64_t>(end_pos), rem, row_elems);
+                bck(cudaGetLastError(), "import_packed short zero tail q8");
+            }
+        } else {
+            const size_t dst_off = static_cast<size_t>(first) * static_cast<size_t>(row_elems);
+            impl_->materialize_from_host_f16(st, first, count, st.hot_k + dst_off, st.hot_v + dst_off, ms);
+            if (open_rem > 0) {
+                const int32_t rem  = B - open_rem;
+                const int64_t ztot = static_cast<int64_t>(rem) * row_elems;
+                zero_f16_rows_kernel<<<static_cast<unsigned>((ztot + 255) / 256), 256, 0, ms>>>(
+                    st.hot_k, st.hot_v, static_cast<int64_t>(end_pos), rem, row_elems);
+                bck(cudaGetLastError(), "import_packed short zero tail");
+            }
         }
         const int32_t n_blks = (end_pos + B - 1) / B;
         std::vector<int32_t> g2c(static_cast<size_t>(H) * W, -1);
@@ -4478,8 +5861,13 @@ void BasinKvPool::import_rows_packed(int32_t layer, const uint8_t* src_host,
             const int32_t last_blk = (end_pos - 1) / B;
             const int32_t valid_in_last = (open_rem > 0) ? open_rem : B;
             const int64_t tot = static_cast<int64_t>(H) * D;
-            recompute_tail_extrema_kernel<<<static_cast<unsigned>((tot + 255) / 256), 256, 0, ms>>>(
-                st.hot_k, st.tail_k_min, st.tail_k_max, H, B, D, last_blk, valid_in_last);
+            if (is_q8_hot) {
+                recompute_tail_extrema_q8_kernel<<<static_cast<unsigned>((tot + 255) / 256), 256, 0, ms>>>(
+                    st.hot_k_q8, st.hot_k_scale, st.tail_k_min, st.tail_k_max, H, B, D, last_blk, valid_in_last);
+            } else {
+                recompute_tail_extrema_kernel<<<static_cast<unsigned>((tot + 255) / 256), 256, 0, ms>>>(
+                    st.hot_k, st.tail_k_min, st.tail_k_max, H, B, D, last_blk, valid_in_last);
+            }
             bck(cudaGetLastError(), "import_packed short tail extrema");
         }
         set_scalars_kernel<<<1, 1, 0, ms>>>(st.d_seq_len, end_pos, st.d_step, st.step,
@@ -4492,17 +5880,29 @@ void BasinKvPool::import_rows_packed(int32_t layer, const uint8_t* src_host,
     } else if (st.seq_len > W * B && (first % B) != 0 && start_blk == end_full_blks && open_rem > 0) {
         // Case B: intra-tail sparse extension without completing the open block
         const int32_t tslot = impl_->cfg.tail_slot();
-        const size_t  dst_row0 = static_cast<size_t>(tslot) * static_cast<size_t>(B) + static_cast<size_t>(first % B);
-        const size_t  dst_off  = dst_row0 * static_cast<size_t>(row_elems);
-        impl_->materialize_from_host_f16(st, first, count, st.hot_k + dst_off, st.hot_v + dst_off, ms);
+        const int64_t dst_row0 = static_cast<int64_t>(tslot) * B + (first % B);
         const int32_t rem  = B - open_rem;
         const int64_t ztot = static_cast<int64_t>(rem) * row_elems;
-        zero_f16_rows_kernel<<<static_cast<unsigned>((ztot + 255) / 256), 256, 0, ms>>>(
-            st.hot_k, st.hot_v, static_cast<int64_t>(tslot) * B + open_rem, rem, row_elems);
+        if (is_q8_hot) {
+            impl_->materialize_from_host_to_hot_q8(st, first, count, dst_row0, ms);
+            zero_q8_rows_kernel<<<static_cast<unsigned>((ztot + 255) / 256), 256, 0, ms>>>(
+                st.hot_k_q8, st.hot_v_q8, st.hot_k_scale, st.hot_v_scale,
+                static_cast<int64_t>(tslot) * B + open_rem, rem, row_elems);
+        } else {
+            const size_t dst_off = static_cast<size_t>(dst_row0) * static_cast<size_t>(row_elems);
+            impl_->materialize_from_host_f16(st, first, count, st.hot_k + dst_off, st.hot_v + dst_off, ms);
+            zero_f16_rows_kernel<<<static_cast<unsigned>((ztot + 255) / 256), 256, 0, ms>>>(
+                st.hot_k, st.hot_v, static_cast<int64_t>(tslot) * B + open_rem, rem, row_elems);
+        }
         if (st.tail_k_min != nullptr) {
             const int64_t tot = static_cast<int64_t>(H) * D;
-            recompute_tail_extrema_kernel<<<static_cast<unsigned>((tot + 255) / 256), 256, 0, ms>>>(
-                st.hot_k, st.tail_k_min, st.tail_k_max, H, B, D, tslot, open_rem);
+            if (is_q8_hot) {
+                recompute_tail_extrema_q8_kernel<<<static_cast<unsigned>((tot + 255) / 256), 256, 0, ms>>>(
+                    st.hot_k_q8, st.hot_k_scale, st.tail_k_min, st.tail_k_max, H, B, D, tslot, open_rem);
+            } else {
+                recompute_tail_extrema_kernel<<<static_cast<unsigned>((tot + 255) / 256), 256, 0, ms>>>(
+                    st.hot_k, st.tail_k_min, st.tail_k_max, H, B, D, tslot, open_rem);
+            }
         }
         const long long eff = static_cast<long long>(W - 1) * B + (open_rem - 1);
         set_scalars_kernel<<<1, 1, 0, ms>>>(st.d_seq_len, end_pos, st.d_step, st.step, st.d_eff_pos, eff);
@@ -4514,9 +5914,14 @@ void BasinKvPool::import_rows_packed(int32_t layer, const uint8_t* src_host,
         // Case C: sparse steady state (including crossing W * B or advancing across a block boundary)
         const int32_t tslot = impl_->cfg.tail_slot();
         if (open_rem > 0) {
-            const size_t dst_off = static_cast<size_t>(tslot) * static_cast<size_t>(B) * static_cast<size_t>(row_elems);
-            impl_->materialize_from_host_f16(st, end_full_blks * B, open_rem,
-                                             st.hot_k + dst_off, st.hot_v + dst_off, ms);
+            if (is_q8_hot) {
+                impl_->materialize_from_host_to_hot_q8(st, end_full_blks * B, open_rem,
+                                                       static_cast<int64_t>(tslot) * B, ms);
+            } else {
+                const size_t dst_off = static_cast<size_t>(tslot) * static_cast<size_t>(B) * static_cast<size_t>(row_elems);
+                impl_->materialize_from_host_f16(st, end_full_blks * B, open_rem,
+                                                 st.hot_k + dst_off, st.hot_v + dst_off, ms);
+            }
         }
         impl_->rebuild_hot_slab_for_len(layer, end_pos, /*preserve_sparse=*/true,
                                         (open_rem > 0) ? tslot : -1, ms);

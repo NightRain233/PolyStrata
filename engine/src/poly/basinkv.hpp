@@ -48,6 +48,11 @@ enum class BasinHostQuant : int32_t {
     kWhtInt4 = 1,  ///< Per-token randomized WHT + symmetric INT4 host KV (D/2 bytes + FP32 scale)
 };
 
+enum class BasinHotQuant : int32_t {
+    kF16  = 0,  ///< Native FP16 GPU hot slab (default, byte-identical to baseline)
+    kQ8_0 = 1,  ///< Opt-in Q8_0 GPU hot slab (32-elem symmetric INT8 + FP16 scale, matches Kvq8)
+};
+
 enum class BasinGqaReduce : int32_t {
     kMax  = 0,  ///< Max over G = H_q / H_kv query heads sharing a KV head (default)
     kMean = 1,  ///< Mean over G query heads sharing a KV head
@@ -69,6 +74,7 @@ struct BasinKvConfig {
     float   sphere_beta    = 0.10f;    ///< SphereIndex subspace radius weight beta >= 0
     BasinIndexMode index_mode = BasinIndexMode::kQuestInt8;
     BasinHostQuant host_quant = BasinHostQuant::kInt8;
+    BasinHotQuant  hot_quant  = BasinHotQuant::kF16;
     BasinGqaReduce gqa_reduce = BasinGqaReduce::kMax;
     bool    successor_cofetch = true;  ///< 1-hop successor co-fetch (prevents block-boundary induction splits)
     bool    disable_uva       = false; ///< Force non-UVA staging fallback (for testing or restricted containers)
@@ -80,6 +86,7 @@ struct BasinKvConfig {
     int32_t device_id         = 0;     ///< GPU device index
     uint64_t wht_seed         = 2026ULL;
 
+    bool hot_is_q8() const noexcept { return hot_quant == BasinHotQuant::kQ8_0; }
     int32_t resident_blocks() const noexcept { return sink_blocks + sparse_blocks + local_blocks; }
     int32_t local_slot_start() const noexcept { return sink_blocks + sparse_blocks; }
     int32_t tail_slot() const noexcept { return resident_blocks() - 1; }
@@ -158,8 +165,18 @@ BasinIndexMode basinkv_parse_index_mode(const std::string& name);
 /// Parse host quant mode string ("int8" or "wht_int4"); throws std::invalid_argument on unknown value.
 BasinHostQuant basinkv_parse_host_quant(const std::string& name);
 
+/// Parse GPU hot-slab quant mode string ("fp16" or "q8_0"); throws std::invalid_argument on unknown value.
+BasinHotQuant basinkv_parse_hot_quant(const std::string& name);
+
 const char* basinkv_index_mode_name(BasinIndexMode mode) noexcept;
 const char* basinkv_host_quant_name(BasinHostQuant mode) noexcept;
+const char* basinkv_hot_quant_name(BasinHotQuant mode) noexcept;
+
+/// CPU helpers for converting small open-tail slices between FP16 and Q8_0 (32-elem symmetric INT8 + FP16 scale).
+void basinkv_dequant_q8_rows_to_f16(const int8_t* codes, const uint16_t* scales, int32_t n_rows,
+                                    int32_t n_head_kv, int32_t head_dim, uint16_t* dst_f16) noexcept;
+void basinkv_quantize_f16_rows_to_q8(const uint16_t* src_f16, int32_t n_rows, int32_t n_head_kv,
+                                     int32_t head_dim, int8_t* dst_codes, uint16_t* dst_scales) noexcept;
 
 /// True when this build includes the GPU implementation (CUDA, HIP, or Metal).
 bool basinkv_gpu_available() noexcept;
@@ -192,9 +209,17 @@ public:
     void truncate_all(int32_t new_seq_len, void* main_stream = nullptr);
     void truncate_layer(int32_t layer, int32_t new_seq_len, void* main_stream = nullptr);
 
-    /// FP16 NHD `[W * B, H_kv, D]` GPU hot-slab pointers for `layer`.
+    /// FP16 NHD `[W * B, H_kv, D]` GPU hot-slab pointers for `layer` (nullptr when `hot_quant() == kQ8_0`).
     uint16_t* hot_k(int32_t layer) const noexcept;
     uint16_t* hot_v(int32_t layer) const noexcept;
+
+    /// Q8_0 GPU hot-slab pointers for `layer` matching `Kvq8` (`[W * B, H_kv, D]` INT8 codes +
+    /// `[W * B, H_kv, D / 32]` FP16 scales; nullptr when `hot_quant() == kF16`).
+    BasinHotQuant hot_quant() const noexcept;
+    int8_t*   hot_k_q8(int32_t layer) const noexcept;
+    int8_t*   hot_v_q8(int32_t layer) const noexcept;
+    uint16_t* hot_k_scale(int32_t layer) const noexcept;
+    uint16_t* hot_v_scale(int32_t layer) const noexcept;
 
     /// Device-side effective position for attend()/fdec_f16() inside CUDA Graphs:
     /// `*d_eff_pos = (pos < W * B) ? pos : ((W - 1) * B + (pos % B))`.

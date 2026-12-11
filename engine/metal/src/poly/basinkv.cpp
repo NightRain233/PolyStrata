@@ -28,8 +28,8 @@ struct BasinArgs {
 static_assert(sizeof(BasinArgs) == 256);
 
 struct ResBuilder {
-    const void* ptrs[20]{};
-    gpu::metal::Access modes[20]{};
+    const void* ptrs[24]{};
+    gpu::metal::Access modes[24]{};
     size_t count = 0;
 
     void add(const void* p, gpu::metal::Access m) {
@@ -176,6 +176,90 @@ void dispatch_copy_f32_to_f16_rows(const float* k_in, const float* v_in,
     run_kernel("bkv_copy_f32_to_f16_rows", a, stream, {grid_div(total, 256), 1, 1}, 256, rb);
 }
 
+void dispatch_copy_f32_to_q8_rows(const float* k_in, const float* v_in,
+                                  int8_t* hot_k_q8, int8_t* hot_v_q8,
+                                  uint16_t* hot_k_scale, uint16_t* hot_v_scale,
+                                  int64_t in_row0, int64_t dst_row0,
+                                  int32_t count, int32_t row_elems, gpu::Stream stream) {
+    const int64_t total_groups = static_cast<int64_t>(count) * (row_elems >> 5);
+    if (total_groups <= 0) return;
+    BasinArgs a;
+    a.p[0] = k_in;
+    a.p[1] = v_in;
+    a.p[2] = hot_k_q8;
+    a.p[3] = hot_v_q8;
+    a.p[4] = hot_k_scale;
+    a.p[5] = hot_v_scale;
+    a.i64[0] = in_row0;
+    a.i64[1] = dst_row0;
+    a.i64[2] = total_groups;
+    a.n[0] = row_elems;
+    ResBuilder rb;
+    rb.add(k_in, gpu::metal::Access::R);
+    rb.add(v_in, gpu::metal::Access::R);
+    rb.add(hot_k_q8, gpu::metal::Access::W);
+    rb.add(hot_v_q8, gpu::metal::Access::W);
+    rb.add(hot_k_scale, gpu::metal::Access::W);
+    rb.add(hot_v_scale, gpu::metal::Access::W);
+    run_kernel("bkv_copy_f32_to_q8_rows", a, stream, {grid_div(total_groups, 8), 1, 1}, 256, rb);
+}
+
+void dispatch_copy_f16_to_q8_rows(const uint16_t* k_in, const uint16_t* v_in,
+                                  int8_t* hot_k_q8, int8_t* hot_v_q8,
+                                  uint16_t* hot_k_scale, uint16_t* hot_v_scale,
+                                  int64_t in_row0, int64_t dst_row0,
+                                  int32_t count, int32_t row_elems, gpu::Stream stream) {
+    const int64_t total_groups = static_cast<int64_t>(count) * (row_elems >> 5);
+    if (total_groups <= 0) return;
+    BasinArgs a;
+    a.p[0] = k_in;
+    a.p[1] = v_in;
+    a.p[2] = hot_k_q8;
+    a.p[3] = hot_v_q8;
+    a.p[4] = hot_k_scale;
+    a.p[5] = hot_v_scale;
+    a.i64[0] = in_row0;
+    a.i64[1] = dst_row0;
+    a.i64[2] = total_groups;
+    a.n[0] = row_elems;
+    ResBuilder rb;
+    rb.add(k_in, gpu::metal::Access::R);
+    rb.add(v_in, gpu::metal::Access::R);
+    rb.add(hot_k_q8, gpu::metal::Access::W);
+    rb.add(hot_v_q8, gpu::metal::Access::W);
+    rb.add(hot_k_scale, gpu::metal::Access::W);
+    rb.add(hot_v_scale, gpu::metal::Access::W);
+    run_kernel("bkv_copy_f16_to_q8_rows", a, stream, {grid_div(total_groups, 8), 1, 1}, 256, rb);
+}
+
+void dispatch_dequant_q8_to_f16_rows(const int8_t* hot_k_q8, const int8_t* hot_v_q8,
+                                     const uint16_t* hot_k_scale, const uint16_t* hot_v_scale,
+                                     uint16_t* dst_k_f16, uint16_t* dst_v_f16,
+                                     int64_t src_row0, int64_t dst_row0,
+                                     int32_t count, int32_t row_elems, gpu::Stream stream) {
+    const int64_t total = static_cast<int64_t>(count) * row_elems;
+    if (total <= 0) return;
+    BasinArgs a;
+    a.p[0] = hot_k_q8;
+    a.p[1] = hot_v_q8;
+    a.p[2] = hot_k_scale;
+    a.p[3] = hot_v_scale;
+    a.p[4] = dst_k_f16;
+    a.p[5] = dst_v_f16;
+    a.i64[0] = src_row0;
+    a.i64[1] = dst_row0;
+    a.i64[2] = total;
+    a.n[0] = row_elems;
+    ResBuilder rb;
+    rb.add(hot_k_q8, gpu::metal::Access::R);
+    rb.add(hot_v_q8, gpu::metal::Access::R);
+    rb.add(hot_k_scale, gpu::metal::Access::R);
+    rb.add(hot_v_scale, gpu::metal::Access::R);
+    rb.add(dst_k_f16, gpu::metal::Access::W);
+    rb.add(dst_v_f16, gpu::metal::Access::W);
+    run_kernel("bkv_dequant_q8_to_f16_rows", a, stream, {grid_div(total, 256), 1, 1}, 256, rb);
+}
+
 void dispatch_recompute_tail_extrema(const uint16_t* hot_k, float* tail_k_min, float* tail_k_max,
                                      int32_t H_kv, int32_t B, int32_t D, int32_t slot, int32_t valid_toks,
                                      gpu::Stream stream) {
@@ -197,6 +281,30 @@ void dispatch_recompute_tail_extrema(const uint16_t* hot_k, float* tail_k_min, f
     run_kernel("bkv_recompute_tail_extrema", a, stream, {grid_div(total, 256), 1, 1}, 256, rb);
 }
 
+void dispatch_recompute_tail_extrema_q8(const int8_t* hot_k_q8, const uint16_t* hot_k_scale,
+                                        float* tail_k_min, float* tail_k_max,
+                                        int32_t H_kv, int32_t B, int32_t D, int32_t slot, int32_t valid_toks,
+                                        gpu::Stream stream) {
+    const int64_t total = static_cast<int64_t>(H_kv) * D;
+    if (total <= 0) return;
+    BasinArgs a;
+    a.p[0] = hot_k_q8;
+    a.p[1] = hot_k_scale;
+    a.p[2] = tail_k_min;
+    a.p[3] = tail_k_max;
+    a.n[0] = H_kv;
+    a.n[1] = B;
+    a.n[2] = D;
+    a.n[3] = slot;
+    a.n[4] = valid_toks;
+    ResBuilder rb;
+    rb.add(hot_k_q8, gpu::metal::Access::R);
+    rb.add(hot_k_scale, gpu::metal::Access::R);
+    rb.add(tail_k_min, gpu::metal::Access::W);
+    rb.add(tail_k_max, gpu::metal::Access::W);
+    run_kernel("bkv_recompute_tail_extrema_q8", a, stream, {grid_div(total, 256), 1, 1}, 256, rb);
+}
+
 void dispatch_zero_f16_rows(uint16_t* hot_k, uint16_t* hot_v,
                             int64_t dst_row0, int32_t count, int32_t row_elems, gpu::Stream stream) {
     const int64_t total = static_cast<int64_t>(count) * row_elems;
@@ -213,6 +321,27 @@ void dispatch_zero_f16_rows(uint16_t* hot_k, uint16_t* hot_v,
     run_kernel("bkv_zero_f16_rows", a, stream, {grid_div(total, 256), 1, 1}, 256, rb);
 }
 
+void dispatch_zero_q8_rows(int8_t* hot_k_q8, int8_t* hot_v_q8,
+                           uint16_t* hot_k_scale, uint16_t* hot_v_scale,
+                           int64_t dst_row0, int32_t count, int32_t row_elems, gpu::Stream stream) {
+    const int64_t total = static_cast<int64_t>(count) * row_elems;
+    if (total <= 0) return;
+    BasinArgs a;
+    a.p[0] = hot_k_q8;
+    a.p[1] = hot_v_q8;
+    a.p[2] = hot_k_scale;
+    a.p[3] = hot_v_scale;
+    a.i64[0] = dst_row0;
+    a.i64[1] = total;
+    a.n[0] = row_elems;
+    ResBuilder rb;
+    rb.add(hot_k_q8, gpu::metal::Access::W);
+    rb.add(hot_v_q8, gpu::metal::Access::W);
+    rb.add(hot_k_scale, gpu::metal::Access::W);
+    rb.add(hot_v_scale, gpu::metal::Access::W);
+    run_kernel("bkv_zero_q8_rows", a, stream, {grid_div(total, 256), 1, 1}, 256, rb);
+}
+
 void dispatch_f16_to_f32(const uint16_t* src, float* dst, int64_t n, gpu::Stream stream) {
     if (n <= 0) return;
     BasinArgs a;
@@ -226,9 +355,13 @@ void dispatch_f16_to_f32(const uint16_t* src, float* dst, int64_t n, gpu::Stream
 }
 
 struct LayerState {
-    // Fixed GPU hot slab (FP16 NHD [W * B, H_kv, D])
-    uint16_t* hot_k = nullptr;
-    uint16_t* hot_v = nullptr;
+    // Fixed GPU hot slab: either FP16 NHD [W * B, H_kv, D] OR opt-in Q8_0 (codes + FP16 scales)
+    uint16_t* hot_k       = nullptr;
+    uint16_t* hot_v       = nullptr;
+    int8_t*   hot_k_q8    = nullptr;
+    int8_t*   hot_v_q8    = nullptr;
+    uint16_t* hot_k_scale = nullptr;
+    uint16_t* hot_v_scale = nullptr;
 
     // Shared host KV tier + UMA GPU device pointers
     int8_t* host_k_i8     = nullptr;
@@ -417,9 +550,10 @@ struct BasinKvPool::Impl {
                                   const int64_t* d_step_ptr, gpu::Stream stream) {
         const bool is_sphere = cfg.index_mode == BasinIndexMode::kSphereInt4;
         const bool is_wht4   = cfg.host_quant == BasinHostQuant::kWhtInt4;
+        const bool is_q8_hot = cfg.hot_is_q8();
         BasinArgs a;
-        a.p[0] = st.hot_k;
-        a.p[1] = st.hot_v;
+        a.p[0] = is_q8_hot ? static_cast<const void*>(st.hot_k_q8) : static_cast<const void*>(st.hot_k);
+        a.p[1] = is_q8_hot ? static_cast<const void*>(st.hot_v_q8) : static_cast<const void*>(st.hot_v);
         a.p[2] = ck;
         a.p[3] = cv;
         a.p[4] = csk;
@@ -440,9 +574,16 @@ struct BasinKvPool::Impl {
             a.p[14] = st.idx_smax;
         }
         a.p[15] = d_wht_signs;
-        a.p[16] = d_pos_ptr;
-        a.p[17] = d_seq_len_ptr;
-        a.p[18] = d_step_ptr;
+        if (is_q8_hot) {
+            a.p[16] = st.hot_k_scale;
+            a.p[17] = st.hot_v_scale;
+            a.p[18] = d_pos_ptr ? static_cast<const void*>(d_pos_ptr) : static_cast<const void*>(d_seq_len_ptr);
+            a.p[19] = d_step_ptr;
+        } else {
+            a.p[16] = d_pos_ptr;
+            a.p[17] = d_seq_len_ptr;
+            a.p[18] = d_step_ptr;
+        }
         a.n[0]  = cfg.n_head_kv;
         a.n[1]  = cfg.resident_blocks();
         a.n[2]  = cfg.max_blocks();
@@ -457,11 +598,19 @@ struct BasinKvPool::Impl {
         a.n[11] = static_pos;
         a.n[12] = is_sphere ? 1 : 0;
         a.n[13] = is_wht4 ? 1 : 0;
+        a.n[14] = (is_q8_hot && d_pos_ptr != nullptr) ? 1 : 0;
         a.i64[0] = step;
 
         ResBuilder rb;
-        rb.add(st.hot_k, gpu::metal::Access::RW);
-        rb.add(st.hot_v, gpu::metal::Access::RW);
+        if (is_q8_hot) {
+            rb.add(st.hot_k_q8, gpu::metal::Access::RW);
+            rb.add(st.hot_v_q8, gpu::metal::Access::RW);
+            rb.add(st.hot_k_scale, gpu::metal::Access::RW);
+            rb.add(st.hot_v_scale, gpu::metal::Access::RW);
+        } else {
+            rb.add(st.hot_k, gpu::metal::Access::RW);
+            rb.add(st.hot_v, gpu::metal::Access::RW);
+        }
         rb.add(ck, gpu::metal::Access::W);
         rb.add(cv, gpu::metal::Access::W);
         rb.add(csk, gpu::metal::Access::W);
@@ -482,25 +631,41 @@ struct BasinKvPool::Impl {
             rb.add(st.idx_smax, gpu::metal::Access::W);
         }
         rb.add(d_wht_signs, gpu::metal::Access::R);
-        rb.add(d_pos_ptr, gpu::metal::Access::R);
-        rb.add(d_seq_len_ptr, gpu::metal::Access::R);
+        if (is_q8_hot) {
+            if (d_pos_ptr) rb.add(d_pos_ptr, gpu::metal::Access::R);
+            else rb.add(d_seq_len_ptr, gpu::metal::Access::R);
+        } else {
+            rb.add(d_pos_ptr, gpu::metal::Access::R);
+            rb.add(d_seq_len_ptr, gpu::metal::Access::R);
+        }
         rb.add(d_step_ptr, gpu::metal::Access::R);
 
-        const char* kname = (!is_sphere && !is_wht4)
-            ? "bkv_flush_rotate_seal_quest_i8"
-            : pick_wht_kernel(cfg.head_dim,
-                              "bkv_flush_rotate_seal_wht_64", "bkv_flush_rotate_seal_wht_128",
-                              "bkv_flush_rotate_seal_wht_192", "bkv_flush_rotate_seal_wht_256",
-                              "bkv_flush_rotate_seal_wht_320", "bkv_flush_rotate_seal_wht_512");
+        const char* kname = nullptr;
+        if (is_q8_hot) {
+            kname = (!is_sphere && !is_wht4)
+                ? "bkv_flush_rotate_seal_quest_i8_q8"
+                : pick_wht_kernel(cfg.head_dim,
+                                  "bkv_flush_rotate_seal_wht_q8_64", "bkv_flush_rotate_seal_wht_q8_128",
+                                  "bkv_flush_rotate_seal_wht_q8_192", "bkv_flush_rotate_seal_wht_q8_256",
+                                  "bkv_flush_rotate_seal_wht_q8_320", "bkv_flush_rotate_seal_wht_q8_512");
+        } else {
+            kname = (!is_sphere && !is_wht4)
+                ? "bkv_flush_rotate_seal_quest_i8"
+                : pick_wht_kernel(cfg.head_dim,
+                                  "bkv_flush_rotate_seal_wht_64", "bkv_flush_rotate_seal_wht_128",
+                                  "bkv_flush_rotate_seal_wht_192", "bkv_flush_rotate_seal_wht_256",
+                                  "bkv_flush_rotate_seal_wht_320", "bkv_flush_rotate_seal_wht_512");
+        }
         run_kernel(kname, a, stream, {static_cast<uint32_t>(cfg.n_head_kv), 1, 1}, 256, rb);
     }
 
     void launch_append_decode(LayerState& st, const float* k_f32, const float* v_f32,
                               const long long* d_pos_ptr, const int64_t* d_step_ptr,
                               int32_t static_pos, int64_t static_step, gpu::Stream stream) {
+        const bool is_q8_hot = cfg.hot_is_q8();
         BasinArgs a;
-        a.p[0]  = st.hot_k;
-        a.p[1]  = st.hot_v;
+        a.p[0]  = is_q8_hot ? static_cast<const void*>(st.hot_k_q8) : static_cast<const void*>(st.hot_k);
+        a.p[1]  = is_q8_hot ? static_cast<const void*>(st.hot_v_q8) : static_cast<const void*>(st.hot_v);
         a.p[2]  = st.tail_k_min;
         a.p[3]  = st.tail_k_max;
         a.p[4]  = st.gpu_to_cpu;
@@ -512,6 +677,8 @@ struct BasinKvPool::Impl {
         a.p[10] = st.d_seq_len;
         a.p[11] = d_step_ptr;
         a.p[12] = st.d_eff_pos;
+        a.p[13] = is_q8_hot ? st.hot_k_scale : nullptr;
+        a.p[14] = is_q8_hot ? st.hot_v_scale : nullptr;
         a.n[0]  = static_pos;
         a.n[1]  = cfg.n_head_kv;
         a.n[2]  = cfg.resident_blocks();
@@ -522,8 +689,15 @@ struct BasinKvPool::Impl {
         a.i64[0] = static_step;
 
         ResBuilder rb;
-        rb.add(st.hot_k, gpu::metal::Access::W);
-        rb.add(st.hot_v, gpu::metal::Access::W);
+        if (is_q8_hot) {
+            rb.add(st.hot_k_q8, gpu::metal::Access::W);
+            rb.add(st.hot_v_q8, gpu::metal::Access::W);
+            rb.add(st.hot_k_scale, gpu::metal::Access::W);
+            rb.add(st.hot_v_scale, gpu::metal::Access::W);
+        } else {
+            rb.add(st.hot_k, gpu::metal::Access::W);
+            rb.add(st.hot_v, gpu::metal::Access::W);
+        }
         rb.add(st.tail_k_min, gpu::metal::Access::RW);
         rb.add(st.tail_k_max, gpu::metal::Access::RW);
         rb.add(st.gpu_to_cpu, gpu::metal::Access::RW);
@@ -535,7 +709,8 @@ struct BasinKvPool::Impl {
         rb.add(st.d_seq_len, gpu::metal::Access::RW);
         rb.add(d_step_ptr, gpu::metal::Access::R);
         rb.add(st.d_eff_pos, gpu::metal::Access::W);
-        run_kernel("bkv_append_decode_token", a, stream, {1, 1, 1}, 256, rb);
+        run_kernel(is_q8_hot ? "bkv_append_decode_token_q8" : "bkv_append_decode_token",
+                   a, stream, {1, 1, 1}, 256, rb);
     }
 
     void launch_score(int32_t l, const float* q_dev, float* out_dev,
@@ -622,61 +797,78 @@ struct BasinKvPool::Impl {
 
     void launch_uva_gather(LayerState& st, int32_t eff_cap, gpu::Stream stream) {
         const uint32_t gx = static_cast<uint32_t>(cfg.n_head_kv * eff_cap);
+        const bool is_q8_hot = cfg.hot_is_q8();
         BasinArgs a;
-        a.p[0] = st.dev_host_k_i8;
-        a.p[1] = st.dev_host_v_i8;
-        a.p[2] = st.dev_host_sk;
-        a.p[3] = st.dev_host_sv;
-        a.p[4] = st.hot_k;
-        a.p[5] = st.hot_v;
-        a.p[6] = st.src_cpu_blocks;
-        a.p[7] = st.dst_gpu_slots;
-        a.p[8] = st.admit_valid;
-        a.p[9] = d_wht_signs;
-        a.n[0] = cfg.n_head_kv;
-        a.n[1] = eff_cap;
-        a.n[2] = cfg.max_blocks();
-        a.n[3] = cfg.resident_blocks();
-        a.n[4] = cfg.block_size;
-        a.n[5] = cfg.head_dim;
+        a.p[0]  = st.dev_host_k_i8;
+        a.p[1]  = st.dev_host_v_i8;
+        a.p[2]  = st.dev_host_sk;
+        a.p[3]  = st.dev_host_sv;
+        a.p[4]  = is_q8_hot ? static_cast<const void*>(st.hot_k_q8) : static_cast<const void*>(st.hot_k);
+        a.p[5]  = is_q8_hot ? static_cast<const void*>(st.hot_v_q8) : static_cast<const void*>(st.hot_v);
+        a.p[6]  = st.src_cpu_blocks;
+        a.p[7]  = st.dst_gpu_slots;
+        a.p[8]  = st.admit_valid;
+        a.p[9]  = d_wht_signs;
+        a.p[10] = is_q8_hot ? st.hot_k_scale : nullptr;
+        a.p[11] = is_q8_hot ? st.hot_v_scale : nullptr;
+        a.n[0]  = cfg.n_head_kv;
+        a.n[1]  = eff_cap;
+        a.n[2]  = cfg.max_blocks();
+        a.n[3]  = cfg.resident_blocks();
+        a.n[4]  = cfg.block_size;
+        a.n[5]  = cfg.head_dim;
 
         ResBuilder rb;
         rb.add(st.dev_host_k_i8, gpu::metal::Access::R);
         rb.add(st.dev_host_v_i8, gpu::metal::Access::R);
         rb.add(st.dev_host_sk, gpu::metal::Access::R);
         rb.add(st.dev_host_sv, gpu::metal::Access::R);
-        rb.add(st.hot_k, gpu::metal::Access::W);
-        rb.add(st.hot_v, gpu::metal::Access::W);
+        if (is_q8_hot) {
+            rb.add(st.hot_k_q8, gpu::metal::Access::W);
+            rb.add(st.hot_v_q8, gpu::metal::Access::W);
+            rb.add(st.hot_k_scale, gpu::metal::Access::W);
+            rb.add(st.hot_v_scale, gpu::metal::Access::W);
+        } else {
+            rb.add(st.hot_k, gpu::metal::Access::W);
+            rb.add(st.hot_v, gpu::metal::Access::W);
+        }
         rb.add(st.src_cpu_blocks, gpu::metal::Access::R);
         rb.add(st.dst_gpu_slots, gpu::metal::Access::R);
         rb.add(st.admit_valid, gpu::metal::Access::R);
         if (cfg.host_quant == BasinHostQuant::kWhtInt4) {
             rb.add(d_wht_signs, gpu::metal::Access::R);
-            const char* kname = pick_wht_kernel(cfg.head_dim,
-                "bkv_uva_gather_wht4_64", "bkv_uva_gather_wht4_128", "bkv_uva_gather_wht4_192",
-                "bkv_uva_gather_wht4_256", "bkv_uva_gather_wht4_320", "bkv_uva_gather_wht4_512");
+            const char* kname = is_q8_hot
+                ? pick_wht_kernel(cfg.head_dim,
+                    "bkv_uva_gather_wht4_q8_64", "bkv_uva_gather_wht4_q8_128", "bkv_uva_gather_wht4_q8_192",
+                    "bkv_uva_gather_wht4_q8_256", "bkv_uva_gather_wht4_q8_320", "bkv_uva_gather_wht4_q8_512")
+                : pick_wht_kernel(cfg.head_dim,
+                    "bkv_uva_gather_wht4_64", "bkv_uva_gather_wht4_128", "bkv_uva_gather_wht4_192",
+                    "bkv_uva_gather_wht4_256", "bkv_uva_gather_wht4_320", "bkv_uva_gather_wht4_512");
             run_kernel(kname, a, stream, {gx, 1, 1}, 256, rb);
         } else {
-            run_kernel("bkv_uva_gather_i8", a, stream, {gx, 1, 1}, 256, rb);
+            run_kernel(is_q8_hot ? "bkv_uva_gather_i8_q8" : "bkv_uva_gather_i8", a, stream, {gx, 1, 1}, 256, rb);
         }
     }
 
     void launch_staged_gather(LayerState& st, int32_t m, gpu::Stream stream) {
+        const bool is_q8_hot = cfg.hot_is_q8();
         BasinArgs a;
-        a.p[0] = stage_k_dev;
-        a.p[1] = stage_v_dev;
-        a.p[2] = stage_sk_dev;
-        a.p[3] = stage_sv_dev;
-        a.p[4] = stage_h_dev;
-        a.p[5] = stage_s_dev;
-        a.p[6] = st.hot_k;
-        a.p[7] = st.hot_v;
-        a.p[8] = d_wht_signs;
-        a.n[0] = m;
-        a.n[1] = cfg.n_head_kv;
-        a.n[2] = cfg.resident_blocks();
-        a.n[3] = cfg.block_size;
-        a.n[4] = cfg.head_dim;
+        a.p[0]  = stage_k_dev;
+        a.p[1]  = stage_v_dev;
+        a.p[2]  = stage_sk_dev;
+        a.p[3]  = stage_sv_dev;
+        a.p[4]  = stage_h_dev;
+        a.p[5]  = stage_s_dev;
+        a.p[6]  = is_q8_hot ? static_cast<const void*>(st.hot_k_q8) : static_cast<const void*>(st.hot_k);
+        a.p[7]  = is_q8_hot ? static_cast<const void*>(st.hot_v_q8) : static_cast<const void*>(st.hot_v);
+        a.p[8]  = d_wht_signs;
+        a.p[9]  = is_q8_hot ? st.hot_k_scale : nullptr;
+        a.p[10] = is_q8_hot ? st.hot_v_scale : nullptr;
+        a.n[0]  = m;
+        a.n[1]  = cfg.n_head_kv;
+        a.n[2]  = cfg.resident_blocks();
+        a.n[3]  = cfg.block_size;
+        a.n[4]  = cfg.head_dim;
 
         ResBuilder rb;
         rb.add(stage_k_dev, gpu::metal::Access::R);
@@ -685,16 +877,28 @@ struct BasinKvPool::Impl {
         rb.add(stage_sv_dev, gpu::metal::Access::R);
         rb.add(stage_h_dev, gpu::metal::Access::R);
         rb.add(stage_s_dev, gpu::metal::Access::R);
-        rb.add(st.hot_k, gpu::metal::Access::W);
-        rb.add(st.hot_v, gpu::metal::Access::W);
+        if (is_q8_hot) {
+            rb.add(st.hot_k_q8, gpu::metal::Access::W);
+            rb.add(st.hot_v_q8, gpu::metal::Access::W);
+            rb.add(st.hot_k_scale, gpu::metal::Access::W);
+            rb.add(st.hot_v_scale, gpu::metal::Access::W);
+        } else {
+            rb.add(st.hot_k, gpu::metal::Access::W);
+            rb.add(st.hot_v, gpu::metal::Access::W);
+        }
         if (cfg.host_quant == BasinHostQuant::kWhtInt4) {
             rb.add(d_wht_signs, gpu::metal::Access::R);
-            const char* kname = pick_wht_kernel(cfg.head_dim,
-                "bkv_staged_gather_wht4_64", "bkv_staged_gather_wht4_128", "bkv_staged_gather_wht4_192",
-                "bkv_staged_gather_wht4_256", "bkv_staged_gather_wht4_320", "bkv_staged_gather_wht4_512");
+            const char* kname = is_q8_hot
+                ? pick_wht_kernel(cfg.head_dim,
+                    "bkv_staged_gather_wht4_q8_64", "bkv_staged_gather_wht4_q8_128", "bkv_staged_gather_wht4_q8_192",
+                    "bkv_staged_gather_wht4_q8_256", "bkv_staged_gather_wht4_q8_320", "bkv_staged_gather_wht4_q8_512")
+                : pick_wht_kernel(cfg.head_dim,
+                    "bkv_staged_gather_wht4_64", "bkv_staged_gather_wht4_128", "bkv_staged_gather_wht4_192",
+                    "bkv_staged_gather_wht4_256", "bkv_staged_gather_wht4_320", "bkv_staged_gather_wht4_512");
             run_kernel(kname, a, stream, {static_cast<uint32_t>(m), 1, 1}, 256, rb);
         } else {
-            run_kernel("bkv_staged_gather_i8", a, stream, {static_cast<uint32_t>(m), 1, 1}, 256, rb);
+            run_kernel(is_q8_hot ? "bkv_staged_gather_i8_q8" : "bkv_staged_gather_i8",
+                       a, stream, {static_cast<uint32_t>(m), 1, 1}, 256, rb);
         }
     }
 
@@ -855,11 +1059,12 @@ struct BasinKvPool::Impl {
     void launch_seal_hot_slot(LayerState& st, int32_t src_slot, int32_t blk, gpu::Stream stream) {
         const bool is_sphere = cfg.index_mode == BasinIndexMode::kSphereInt4;
         const bool is_wht4   = cfg.host_quant == BasinHostQuant::kWhtInt4;
+        const bool is_q8_hot = cfg.hot_is_q8();
 
         auto dispatch_one = [&](int8_t* ck, int8_t* cv, float* csk, float* csv, int32_t cpu_M, int32_t host_blk) {
             BasinArgs a;
-            a.p[0] = st.hot_k;
-            a.p[1] = st.hot_v;
+            a.p[0] = is_q8_hot ? static_cast<const void*>(st.hot_k_q8) : static_cast<const void*>(st.hot_k);
+            a.p[1] = is_q8_hot ? static_cast<const void*>(st.hot_v_q8) : static_cast<const void*>(st.hot_v);
             a.p[2] = ck;
             a.p[3] = cv;
             a.p[4] = csk;
@@ -875,6 +1080,8 @@ struct BasinKvPool::Impl {
                 a.p[9] = st.idx_smax;
             }
             a.p[10] = d_wht_signs;
+            a.p[11] = is_q8_hot ? st.hot_k_scale : nullptr;
+            a.p[12] = is_q8_hot ? st.hot_v_scale : nullptr;
             a.n[0]  = cfg.n_head_kv;
             a.n[1]  = cfg.max_blocks();
             a.n[2]  = cpu_M;
@@ -888,8 +1095,15 @@ struct BasinKvPool::Impl {
             a.n[10] = is_wht4 ? 1 : 0;
 
             ResBuilder rb;
-            rb.add(st.hot_k, gpu::metal::Access::R);
-            rb.add(st.hot_v, gpu::metal::Access::R);
+            if (is_q8_hot) {
+                rb.add(st.hot_k_q8, gpu::metal::Access::R);
+                rb.add(st.hot_v_q8, gpu::metal::Access::R);
+                rb.add(st.hot_k_scale, gpu::metal::Access::R);
+                rb.add(st.hot_v_scale, gpu::metal::Access::R);
+            } else {
+                rb.add(st.hot_k, gpu::metal::Access::R);
+                rb.add(st.hot_v, gpu::metal::Access::R);
+            }
             rb.add(ck, gpu::metal::Access::W);
             rb.add(cv, gpu::metal::Access::W);
             rb.add(csk, gpu::metal::Access::W);
@@ -909,11 +1123,16 @@ struct BasinKvPool::Impl {
             const gpu::metal::Grid grid{static_cast<uint32_t>(cfg.n_head_kv), 1, 1};
             if (!is_sphere && !is_wht4) {
                 const size_t smem = static_cast<size_t>(2 * cfg.head_dim) * sizeof(float);
-                run_kernel("bkv_seal_hot_slot_quest_i8", a, stream, grid, 256, rb, smem);
+                run_kernel(is_q8_hot ? "bkv_seal_hot_slot_quest_i8_q8" : "bkv_seal_hot_slot_quest_i8",
+                           a, stream, grid, 256, rb, smem);
             } else {
-                const char* kname = pick_wht_kernel(cfg.head_dim,
-                    "bkv_seal_hot_slot_wht_64", "bkv_seal_hot_slot_wht_128", "bkv_seal_hot_slot_wht_192",
-                    "bkv_seal_hot_slot_wht_256", "bkv_seal_hot_slot_wht_320", "bkv_seal_hot_slot_wht_512");
+                const char* kname = is_q8_hot
+                    ? pick_wht_kernel(cfg.head_dim,
+                        "bkv_seal_hot_slot_wht_q8_64", "bkv_seal_hot_slot_wht_q8_128", "bkv_seal_hot_slot_wht_q8_192",
+                        "bkv_seal_hot_slot_wht_q8_256", "bkv_seal_hot_slot_wht_q8_320", "bkv_seal_hot_slot_wht_q8_512")
+                    : pick_wht_kernel(cfg.head_dim,
+                        "bkv_seal_hot_slot_wht_64", "bkv_seal_hot_slot_wht_128", "bkv_seal_hot_slot_wht_192",
+                        "bkv_seal_hot_slot_wht_256", "bkv_seal_hot_slot_wht_320", "bkv_seal_hot_slot_wht_512");
                 run_kernel(kname, a, stream, grid, 256, rb);
             }
         };
@@ -966,14 +1185,34 @@ struct BasinKvPool::Impl {
         const int32_t target_tail_slot = (new_seq_len <= W * B) ? last_blk : tslot;
 
         std::vector<uint16_t> saved_tail_k, saved_tail_v;
+        std::vector<int8_t>   saved_tail_k_q8, saved_tail_v_q8;
+        std::vector<uint16_t> saved_tail_ks, saved_tail_vs;
+        const bool is_q8_hot = cfg.hot_is_q8();
+        const int32_t row_scales = row_elems >> 5;
         if (open_valid > 0 && preserve_open_tail_from_slot >= 0) {
-            const size_t n_h = static_cast<size_t>(open_valid) * static_cast<size_t>(row_elems);
-            saved_tail_k.resize(n_h);
-            saved_tail_v.resize(n_h);
-            const size_t src_off = static_cast<size_t>(preserve_open_tail_from_slot) * static_cast<size_t>(B) * static_cast<size_t>(row_elems);
-            bck(gpu::memcpy_async(saved_tail_k.data(), st.hot_k + src_off, n_h * sizeof(uint16_t), gpu::kDeviceToHost, stream), "save open tail k");
-            bck(gpu::memcpy_async(saved_tail_v.data(), st.hot_v + src_off, n_h * sizeof(uint16_t), gpu::kDeviceToHost, stream), "save open tail v");
-            bck(gpu::stream_synchronize(stream), "save open tail sync");
+            if (is_q8_hot) {
+                const size_t n_c = static_cast<size_t>(open_valid) * static_cast<size_t>(row_elems);
+                const size_t n_s = static_cast<size_t>(open_valid) * static_cast<size_t>(row_scales);
+                saved_tail_k_q8.resize(n_c);
+                saved_tail_v_q8.resize(n_c);
+                saved_tail_ks.resize(n_s);
+                saved_tail_vs.resize(n_s);
+                const size_t src_off    = static_cast<size_t>(preserve_open_tail_from_slot) * static_cast<size_t>(B) * static_cast<size_t>(row_elems);
+                const size_t sc_src_off = static_cast<size_t>(preserve_open_tail_from_slot) * static_cast<size_t>(B) * static_cast<size_t>(row_scales);
+                bck(gpu::memcpy_async(saved_tail_k_q8.data(), st.hot_k_q8 + src_off, n_c, gpu::kDeviceToHost, stream), "save open tail k_q8");
+                bck(gpu::memcpy_async(saved_tail_v_q8.data(), st.hot_v_q8 + src_off, n_c, gpu::kDeviceToHost, stream), "save open tail v_q8");
+                bck(gpu::memcpy_async(saved_tail_ks.data(), st.hot_k_scale + sc_src_off, n_s * sizeof(uint16_t), gpu::kDeviceToHost, stream), "save open tail ks");
+                bck(gpu::memcpy_async(saved_tail_vs.data(), st.hot_v_scale + sc_src_off, n_s * sizeof(uint16_t), gpu::kDeviceToHost, stream), "save open tail vs");
+                bck(gpu::stream_synchronize(stream), "save open tail q8 sync");
+            } else {
+                const size_t n_h = static_cast<size_t>(open_valid) * static_cast<size_t>(row_elems);
+                saved_tail_k.resize(n_h);
+                saved_tail_v.resize(n_h);
+                const size_t src_off = static_cast<size_t>(preserve_open_tail_from_slot) * static_cast<size_t>(B) * static_cast<size_t>(row_elems);
+                bck(gpu::memcpy_async(saved_tail_k.data(), st.hot_k + src_off, n_h * sizeof(uint16_t), gpu::kDeviceToHost, stream), "save open tail k");
+                bck(gpu::memcpy_async(saved_tail_v.data(), st.hot_v + src_off, n_h * sizeof(uint16_t), gpu::kDeviceToHost, stream), "save open tail v");
+                bck(gpu::stream_synchronize(stream), "save open tail sync");
+            }
         }
 
         std::vector<int32_t> g2c(static_cast<size_t>(H) * static_cast<size_t>(W), -1);
@@ -1041,9 +1280,11 @@ struct BasinKvPool::Impl {
                 a.p[2] = st.dev_host_sk;
                 a.p[3] = st.dev_host_sv;
                 a.p[4] = st.gpu_to_cpu;
-                a.p[5] = st.hot_k;
-                a.p[6] = st.hot_v;
+                a.p[5] = is_q8_hot ? static_cast<const void*>(st.hot_k_q8) : static_cast<const void*>(st.hot_k);
+                a.p[6] = is_q8_hot ? static_cast<const void*>(st.hot_v_q8) : static_cast<const void*>(st.hot_v);
                 a.p[7] = d_wht_signs;
+                a.p[8] = is_q8_hot ? st.hot_k_scale : nullptr;
+                a.p[9] = is_q8_hot ? st.hot_v_scale : nullptr;
                 a.n[0] = H;
                 a.n[1] = M;
                 a.n[2] = W;
@@ -1057,17 +1298,28 @@ struct BasinKvPool::Impl {
                 rb.add(st.dev_host_sk, gpu::metal::Access::R);
                 rb.add(st.dev_host_sv, gpu::metal::Access::R);
                 rb.add(st.gpu_to_cpu, gpu::metal::Access::R);
-                rb.add(st.hot_k, gpu::metal::Access::W);
-                rb.add(st.hot_v, gpu::metal::Access::W);
+                if (is_q8_hot) {
+                    rb.add(st.hot_k_q8, gpu::metal::Access::W);
+                    rb.add(st.hot_v_q8, gpu::metal::Access::W);
+                    rb.add(st.hot_k_scale, gpu::metal::Access::W);
+                    rb.add(st.hot_v_scale, gpu::metal::Access::W);
+                } else {
+                    rb.add(st.hot_k, gpu::metal::Access::W);
+                    rb.add(st.hot_v, gpu::metal::Access::W);
+                }
                 const gpu::metal::Grid grid{static_cast<uint32_t>(W), static_cast<uint32_t>(H), 1};
                 if (cfg.host_quant == BasinHostQuant::kWhtInt4) {
                     rb.add(d_wht_signs, gpu::metal::Access::R);
-                    const char* kname = pick_wht_kernel(D,
-                        "bkv_reseed_wht4_64", "bkv_reseed_wht4_128", "bkv_reseed_wht4_192",
-                        "bkv_reseed_wht4_256", "bkv_reseed_wht4_320", "bkv_reseed_wht4_512");
+                    const char* kname = is_q8_hot
+                        ? pick_wht_kernel(D,
+                            "bkv_reseed_wht4_q8_64", "bkv_reseed_wht4_q8_128", "bkv_reseed_wht4_q8_192",
+                            "bkv_reseed_wht4_q8_256", "bkv_reseed_wht4_q8_320", "bkv_reseed_wht4_q8_512")
+                        : pick_wht_kernel(D,
+                            "bkv_reseed_wht4_64", "bkv_reseed_wht4_128", "bkv_reseed_wht4_192",
+                            "bkv_reseed_wht4_256", "bkv_reseed_wht4_320", "bkv_reseed_wht4_512");
                     run_kernel(kname, a, stream, grid, 256, rb);
                 } else {
-                    run_kernel("bkv_reseed_i8", a, stream, grid, 256, rb);
+                    run_kernel(is_q8_hot ? "bkv_reseed_i8_q8" : "bkv_reseed_i8", a, stream, grid, 256, rb);
                 }
             } else {
                 const size_t hd = static_cast<size_t>(cfg.host_kv_dim());
@@ -1106,24 +1358,48 @@ struct BasinKvPool::Impl {
         }
 
         if (open_valid > 0 && target_tail_slot >= 0) {
-            if (!saved_tail_k.empty()) {
-                const size_t dst_off = static_cast<size_t>(target_tail_slot) * static_cast<size_t>(B) * static_cast<size_t>(row_elems);
-                bck(gpu::memcpy_async(st.hot_k + dst_off, saved_tail_k.data(), saved_tail_k.size() * sizeof(uint16_t), gpu::kHostToDevice, stream), "restore tail k");
-                bck(gpu::memcpy_async(st.hot_v + dst_off, saved_tail_v.data(), saved_tail_v.size() * sizeof(uint16_t), gpu::kHostToDevice, stream), "restore tail v");
-            }
-            const int32_t rem = B - open_valid;
-            if (rem > 0) {
-                dispatch_zero_f16_rows(st.hot_k, st.hot_v,
-                                       static_cast<int64_t>(target_tail_slot) * B + open_valid,
-                                       rem, row_elems, stream);
+            if (is_q8_hot) {
+                if (!saved_tail_k_q8.empty()) {
+                    const size_t dst_off    = static_cast<size_t>(target_tail_slot) * static_cast<size_t>(B) * static_cast<size_t>(row_elems);
+                    const size_t sc_dst_off = static_cast<size_t>(target_tail_slot) * static_cast<size_t>(B) * static_cast<size_t>(row_scales);
+                    bck(gpu::memcpy_async(st.hot_k_q8 + dst_off, saved_tail_k_q8.data(), saved_tail_k_q8.size(), gpu::kHostToDevice, stream), "restore tail k_q8");
+                    bck(gpu::memcpy_async(st.hot_v_q8 + dst_off, saved_tail_v_q8.data(), saved_tail_v_q8.size(), gpu::kHostToDevice, stream), "restore tail v_q8");
+                    bck(gpu::memcpy_async(st.hot_k_scale + sc_dst_off, saved_tail_ks.data(), saved_tail_ks.size() * sizeof(uint16_t), gpu::kHostToDevice, stream), "restore tail ks");
+                    bck(gpu::memcpy_async(st.hot_v_scale + sc_dst_off, saved_tail_vs.data(), saved_tail_vs.size() * sizeof(uint16_t), gpu::kHostToDevice, stream), "restore tail vs");
+                    bck(gpu::stream_synchronize(stream), "restore tail q8 sync");
+                }
+                const int32_t rem = B - open_valid;
+                if (rem > 0) {
+                    dispatch_zero_q8_rows(st.hot_k_q8, st.hot_v_q8, st.hot_k_scale, st.hot_v_scale,
+                                          static_cast<int64_t>(target_tail_slot) * B + open_valid,
+                                          rem, row_elems, stream);
+                }
+            } else {
+                if (!saved_tail_k.empty()) {
+                    const size_t dst_off = static_cast<size_t>(target_tail_slot) * static_cast<size_t>(B) * static_cast<size_t>(row_elems);
+                    bck(gpu::memcpy_async(st.hot_k + dst_off, saved_tail_k.data(), saved_tail_k.size() * sizeof(uint16_t), gpu::kHostToDevice, stream), "restore tail k");
+                    bck(gpu::memcpy_async(st.hot_v + dst_off, saved_tail_v.data(), saved_tail_v.size() * sizeof(uint16_t), gpu::kHostToDevice, stream), "restore tail v");
+                    bck(gpu::stream_synchronize(stream), "restore tail sync");
+                }
+                const int32_t rem = B - open_valid;
+                if (rem > 0) {
+                    dispatch_zero_f16_rows(st.hot_k, st.hot_v,
+                                           static_cast<int64_t>(target_tail_slot) * B + open_valid,
+                                           rem, row_elems, stream);
+                }
             }
         }
 
         if (st.tail_k_min != nullptr) {
             const int32_t valid_in_last = (new_seq_len == 0) ? 0 : (open_valid > 0 ? open_valid : B);
             const int32_t last_slot = (target_tail_slot >= 0) ? target_tail_slot : 0;
-            dispatch_recompute_tail_extrema(st.hot_k, st.tail_k_min, st.tail_k_max,
-                                            H, B, D, last_slot, valid_in_last, stream);
+            if (is_q8_hot) {
+                dispatch_recompute_tail_extrema_q8(st.hot_k_q8, st.hot_k_scale, st.tail_k_min, st.tail_k_max,
+                                                   H, B, D, last_slot, valid_in_last, stream);
+            } else {
+                dispatch_recompute_tail_extrema(st.hot_k, st.tail_k_min, st.tail_k_max,
+                                                H, B, D, last_slot, valid_in_last, stream);
+            }
         }
 
         st.seq_len = new_seq_len;
@@ -1183,6 +1459,89 @@ struct BasinKvPool::Impl {
             run_kernel("bkv_materialize_i8", a, stream,
                        {static_cast<uint32_t>(count), static_cast<uint32_t>(H), 1}, 128, rb);
         }
+    }
+
+    void launch_materialize_q8(const int8_t* ck, const int8_t* cv, const float* csk, const float* csv,
+                               const int8_t* hot_k_q8, const int8_t* hot_v_q8,
+                               const uint16_t* hot_k_scale, const uint16_t* hot_v_scale,
+                               uint16_t* dst_k, uint16_t* dst_v,
+                               int32_t M_stride, int32_t row0, int32_t count,
+                               int32_t flushed_rows, int32_t tail_slot, gpu::Stream stream) {
+        const int32_t H = cfg.n_head_kv;
+        const int32_t B = cfg.block_size;
+        const int32_t D = cfg.head_dim;
+        BasinArgs a;
+        a.p[0]  = ck;
+        a.p[1]  = cv;
+        a.p[2]  = csk;
+        a.p[3]  = csv;
+        a.p[4]  = hot_k_q8;
+        a.p[5]  = hot_v_q8;
+        a.p[6]  = dst_k;
+        a.p[7]  = dst_v;
+        a.p[8]  = d_wht_signs;
+        a.p[9]  = hot_k_scale;
+        a.p[10] = hot_v_scale;
+        a.n[0]  = H;
+        a.n[1]  = M_stride;
+        a.n[2]  = B;
+        a.n[3]  = D;
+        a.n[4]  = row0;
+        a.n[5]  = count;
+        a.n[6]  = flushed_rows;
+        a.n[7]  = tail_slot;
+
+        ResBuilder rb;
+        rb.add(ck, gpu::metal::Access::R);
+        rb.add(cv, gpu::metal::Access::R);
+        rb.add(csk, gpu::metal::Access::R);
+        rb.add(csv, gpu::metal::Access::R);
+        rb.add(hot_k_q8, gpu::metal::Access::R);
+        rb.add(hot_v_q8, gpu::metal::Access::R);
+        rb.add(hot_k_scale, gpu::metal::Access::R);
+        rb.add(hot_v_scale, gpu::metal::Access::R);
+        rb.add(dst_k, gpu::metal::Access::W);
+        rb.add(dst_v, gpu::metal::Access::W);
+        if (cfg.host_quant == BasinHostQuant::kWhtInt4) {
+            rb.add(d_wht_signs, gpu::metal::Access::R);
+            const char* kname = pick_wht_kernel(D,
+                "bkv_materialize_wht4_q8_64", "bkv_materialize_wht4_q8_128", "bkv_materialize_wht4_q8_192",
+                "bkv_materialize_wht4_q8_256", "bkv_materialize_wht4_q8_320", "bkv_materialize_wht4_q8_512");
+            const int64_t items = static_cast<int64_t>(count) * H;
+            run_kernel(kname, a, stream, {grid_div(items, 8), 1, 1}, 256, rb);
+        } else {
+            run_kernel("bkv_materialize_i8_q8", a, stream,
+                       {static_cast<uint32_t>(count), static_cast<uint32_t>(H), 1}, 128, rb);
+        }
+    }
+
+    // Dequantize [row0, row0 + count) from st's cold host KV and quantize into st's Q8_0 hot slab at dst_hot_row0.
+    void materialize_from_host_to_hot_q8(LayerState& st, int32_t row0, int32_t count,
+                                         int64_t dst_hot_row0, gpu::Stream ms) {
+        if (count <= 0) return;
+        const int32_t row_elems = cfg.n_head_kv * cfg.head_dim;
+        const size_t  row_bytes = static_cast<size_t>(row_elems) * sizeof(uint16_t);
+        const int32_t chunk_cap = std::min<int32_t>(count, 2048);
+        uint16_t *tmp_k = nullptr, *tmp_v = nullptr;
+        try {
+            bck(gpu::malloc_device(&tmp_k, static_cast<size_t>(chunk_cap) * row_bytes), "mat_host_q8 tmp_k");
+            bck(gpu::malloc_device(&tmp_v, static_cast<size_t>(chunk_cap) * row_bytes), "mat_host_q8 tmp_v");
+            for (int32_t off = 0; off < count; off += chunk_cap) {
+                const int32_t m = std::min(count - off, chunk_cap);
+                materialize_from_host_f16(st, row0 + off, m, tmp_k, tmp_v, ms);
+                dispatch_copy_f16_to_q8_rows(tmp_k, tmp_v, st.hot_k_q8, st.hot_v_q8,
+                                             st.hot_k_scale, st.hot_v_scale,
+                                             0, dst_hot_row0 + off, m, row_elems, ms);
+                bck(gpu::stream_synchronize(ms), "mat_host_q8 sync");
+            }
+        } catch (...) {
+            (void) gpu::stream_synchronize(ms);
+            if (tmp_v) gpu::free_device(tmp_v);
+            if (tmp_k) gpu::free_device(tmp_k);
+            throw;
+        }
+        gpu::free_device(tmp_v);
+        gpu::free_device(tmp_k);
     }
 
     // Dequantize [row0, row0 + count) unconditionally from st.host_* (never reads st.hot_*).
@@ -1273,16 +1632,30 @@ void BasinKvPool::init(const BasinKvConfig& cfg) {
         }
 
         impl_->layers.resize(static_cast<size_t>(L));
+        const bool   is_q8_hot     = cfg.hot_is_q8();
         const size_t hot_bytes     = static_cast<size_t>(W) * B * Hk * D * sizeof(uint16_t);
+        const size_t hot_q8_bytes  = static_cast<size_t>(W) * B * Hk * D * sizeof(int8_t);
+        const size_t hot_sc_bytes  = static_cast<size_t>(W) * B * Hk * (D / 32) * sizeof(uint16_t);
         const size_t host_kv_bytes = static_cast<size_t>(Hk) * M * B * static_cast<size_t>(hd);
         const size_t host_sc_bytes = static_cast<size_t>(Hk) * M * B * sizeof(float);
 
         for (int32_t l = 0; l < L; ++l) {
             LayerState& st = impl_->layers[static_cast<size_t>(l)];
-            bck(gpu::malloc_device(&st.hot_k, hot_bytes), "hot_k");
-            bck(gpu::malloc_device(&st.hot_v, hot_bytes), "hot_v");
-            bck(gpu::memset_device(st.hot_k, 0, hot_bytes), "zero hot_k");
-            bck(gpu::memset_device(st.hot_v, 0, hot_bytes), "zero hot_v");
+            if (is_q8_hot) {
+                bck(gpu::malloc_device(&st.hot_k_q8, hot_q8_bytes), "hot_k_q8");
+                bck(gpu::malloc_device(&st.hot_v_q8, hot_q8_bytes), "hot_v_q8");
+                bck(gpu::malloc_device(&st.hot_k_scale, hot_sc_bytes), "hot_k_scale");
+                bck(gpu::malloc_device(&st.hot_v_scale, hot_sc_bytes), "hot_v_scale");
+                bck(gpu::memset_device(st.hot_k_q8, 0, hot_q8_bytes), "zero hot_k_q8");
+                bck(gpu::memset_device(st.hot_v_q8, 0, hot_q8_bytes), "zero hot_v_q8");
+                bck(gpu::memset_device(st.hot_k_scale, 0, hot_sc_bytes), "zero hot_k_scale");
+                bck(gpu::memset_device(st.hot_v_scale, 0, hot_sc_bytes), "zero hot_v_scale");
+            } else {
+                bck(gpu::malloc_device(&st.hot_k, hot_bytes), "hot_k");
+                bck(gpu::malloc_device(&st.hot_v, hot_bytes), "hot_v");
+                bck(gpu::memset_device(st.hot_k, 0, hot_bytes), "zero hot_k");
+                bck(gpu::memset_device(st.hot_v, 0, hot_bytes), "zero hot_v");
+            }
 
             if (impl_->use_uva) {
                 const unsigned flags = gpu::kHostAllocMapped | gpu::kHostAllocPortable;
@@ -1382,6 +1755,10 @@ void BasinKvPool::destroy() {
     for (auto& st : impl_->layers) {
         if (st.hot_k) gpu::free_device(st.hot_k);
         if (st.hot_v) gpu::free_device(st.hot_v);
+        if (st.hot_k_q8) gpu::free_device(st.hot_k_q8);
+        if (st.hot_v_q8) gpu::free_device(st.hot_v_q8);
+        if (st.hot_k_scale) gpu::free_device(st.hot_k_scale);
+        if (st.hot_v_scale) gpu::free_device(st.hot_v_scale);
         if (st.host_k_i8) gpu::free_host(st.host_k_i8);
         if (st.host_v_i8) gpu::free_host(st.host_v_i8);
         if (st.host_k_scale) gpu::free_host(st.host_k_scale);
@@ -1427,11 +1804,27 @@ bool BasinKvPool::is_using_uva() const noexcept { return impl_ && impl_->use_uva
 const BasinKvConfig& BasinKvPool::config() const noexcept { return impl_->cfg; }
 BasinKvFootprint BasinKvPool::footprint() const noexcept { return basinkv_estimate_footprint(impl_->cfg); }
 
+BasinHotQuant BasinKvPool::hot_quant() const noexcept {
+    return impl_ ? impl_->cfg.hot_quant : BasinHotQuant::kF16;
+}
+
 uint16_t* BasinKvPool::hot_k(int32_t layer) const noexcept {
     return impl_->layers[static_cast<size_t>(layer)].hot_k;
 }
 uint16_t* BasinKvPool::hot_v(int32_t layer) const noexcept {
     return impl_->layers[static_cast<size_t>(layer)].hot_v;
+}
+int8_t* BasinKvPool::hot_k_q8(int32_t layer) const noexcept {
+    return impl_->layers[static_cast<size_t>(layer)].hot_k_q8;
+}
+int8_t* BasinKvPool::hot_v_q8(int32_t layer) const noexcept {
+    return impl_->layers[static_cast<size_t>(layer)].hot_v_q8;
+}
+uint16_t* BasinKvPool::hot_k_scale(int32_t layer) const noexcept {
+    return impl_->layers[static_cast<size_t>(layer)].hot_k_scale;
+}
+uint16_t* BasinKvPool::hot_v_scale(int32_t layer) const noexcept {
+    return impl_->layers[static_cast<size_t>(layer)].hot_v_scale;
 }
 const long long* BasinKvPool::d_eff_pos(int32_t layer) const noexcept {
     return impl_->layers[static_cast<size_t>(layer)].d_eff_pos;
@@ -1506,8 +1899,17 @@ void BasinKvPool::reset_layer(int32_t layer, void* main_stream) {
         bck(gpu::memset_async(st.tail_k_min, 0, static_cast<size_t>(H) * D * sizeof(float), ms), "reset tail_min");
         bck(gpu::memset_async(st.tail_k_max, 0, static_cast<size_t>(H) * D * sizeof(float), ms), "reset tail_max");
     }
-    bck(gpu::memset_async(st.hot_k, 0, static_cast<size_t>(W) * B * H * D * sizeof(uint16_t), ms), "reset hot_k");
-    bck(gpu::memset_async(st.hot_v, 0, static_cast<size_t>(W) * B * H * D * sizeof(uint16_t), ms), "reset hot_v");
+    if (impl_->cfg.hot_is_q8()) {
+        const size_t q8_bytes = static_cast<size_t>(W) * B * H * D;
+        const size_t sc_bytes = static_cast<size_t>(W) * B * H * (D / 32) * sizeof(uint16_t);
+        bck(gpu::memset_async(st.hot_k_q8, 0, q8_bytes, ms), "reset hot_k_q8");
+        bck(gpu::memset_async(st.hot_v_q8, 0, q8_bytes, ms), "reset hot_v_q8");
+        bck(gpu::memset_async(st.hot_k_scale, 0, sc_bytes, ms), "reset hot_k_scale");
+        bck(gpu::memset_async(st.hot_v_scale, 0, sc_bytes, ms), "reset hot_v_scale");
+    } else {
+        bck(gpu::memset_async(st.hot_k, 0, static_cast<size_t>(W) * B * H * D * sizeof(uint16_t), ms), "reset hot_k");
+        bck(gpu::memset_async(st.hot_v, 0, static_cast<size_t>(W) * B * H * D * sizeof(uint16_t), ms), "reset hot_v");
+    }
     dispatch_set_scalars(st.d_seq_len, 0, st.d_step, 0, st.d_eff_pos, 0, ms);
 
     st.seq_len = 0;
@@ -1547,11 +1949,18 @@ void BasinKvPool::truncate_layer(int32_t layer, int32_t new_seq_len, void* main_
     const int32_t old_full_blks = st.flushed_blks;
 
     // Fast path A: lossless short-context rollback (st.seq_len <= W * B)
+    const bool is_q8_hot = impl_->cfg.hot_is_q8();
     if (st.seq_len <= W * B) {
         if (new_open > 0) {
-            dispatch_zero_f16_rows(st.hot_k, st.hot_v,
-                                   static_cast<int64_t>(new_full_blks) * B + new_open,
-                                   B - new_open, row_elems, ms);
+            if (is_q8_hot) {
+                dispatch_zero_q8_rows(st.hot_k_q8, st.hot_v_q8, st.hot_k_scale, st.hot_v_scale,
+                                      static_cast<int64_t>(new_full_blks) * B + new_open,
+                                      B - new_open, row_elems, ms);
+            } else {
+                dispatch_zero_f16_rows(st.hot_k, st.hot_v,
+                                       static_cast<int64_t>(new_full_blks) * B + new_open,
+                                       B - new_open, row_elems, ms);
+            }
         }
         const int32_t n_blks = (new_seq_len + B - 1) / B;
         std::vector<int32_t> g2c(static_cast<size_t>(H) * W, -1);
@@ -1569,8 +1978,13 @@ void BasinKvPool::truncate_layer(int32_t layer, int32_t new_seq_len, void* main_
         if (st.tail_k_min != nullptr) {
             const int32_t last_blk = (new_seq_len - 1) / B;
             const int32_t valid_in_last = new_open > 0 ? new_open : B;
-            dispatch_recompute_tail_extrema(st.hot_k, st.tail_k_min, st.tail_k_max,
-                                            H, B, D, last_blk, valid_in_last, ms);
+            if (is_q8_hot) {
+                dispatch_recompute_tail_extrema_q8(st.hot_k_q8, st.hot_k_scale, st.tail_k_min, st.tail_k_max,
+                                                   H, B, D, last_blk, valid_in_last, ms);
+            } else {
+                dispatch_recompute_tail_extrema(st.hot_k, st.tail_k_min, st.tail_k_max,
+                                                H, B, D, last_blk, valid_in_last, ms);
+            }
         }
         st.seq_len = new_seq_len;
         st.flushed_blks = new_full_blks;
@@ -1583,12 +1997,23 @@ void BasinKvPool::truncate_layer(int32_t layer, int32_t new_seq_len, void* main_
     // Fast path B: long-context intra-tail rollback (same open block)
     if (new_seq_len > W * B && new_full_blks == old_full_blks && new_open > 0) {
         const int32_t tslot = impl_->cfg.tail_slot();
-        dispatch_zero_f16_rows(st.hot_k, st.hot_v,
-                               static_cast<int64_t>(tslot) * B + new_open,
-                               B - new_open, row_elems, ms);
+        if (is_q8_hot) {
+            dispatch_zero_q8_rows(st.hot_k_q8, st.hot_v_q8, st.hot_k_scale, st.hot_v_scale,
+                                  static_cast<int64_t>(tslot) * B + new_open,
+                                  B - new_open, row_elems, ms);
+        } else {
+            dispatch_zero_f16_rows(st.hot_k, st.hot_v,
+                                   static_cast<int64_t>(tslot) * B + new_open,
+                                   B - new_open, row_elems, ms);
+        }
         if (st.tail_k_min != nullptr) {
-            dispatch_recompute_tail_extrema(st.hot_k, st.tail_k_min, st.tail_k_max,
-                                            H, B, D, tslot, new_open, ms);
+            if (is_q8_hot) {
+                dispatch_recompute_tail_extrema_q8(st.hot_k_q8, st.hot_k_scale, st.tail_k_min, st.tail_k_max,
+                                                   H, B, D, tslot, new_open, ms);
+            } else {
+                dispatch_recompute_tail_extrema(st.hot_k, st.tail_k_min, st.tail_k_max,
+                                                H, B, D, tslot, new_open, ms);
+            }
         }
         st.seq_len = new_seq_len;
         st.host_valid_rows = std::max(new_full_blks * B, std::min(st.host_valid_rows, new_seq_len));
@@ -1603,9 +2028,14 @@ void BasinKvPool::truncate_layer(int32_t layer, int32_t new_seq_len, void* main_
             tail_from_slot = (st.seq_len <= W * B) ? new_full_blks : impl_->cfg.tail_slot();
         } else {
             const int32_t dst_slot = (new_seq_len <= W * B) ? new_full_blks : impl_->cfg.tail_slot();
-            const int64_t dst_off  = static_cast<int64_t>(dst_slot) * B * row_elems;
-            materialize_range_f16(layer, new_full_blks * B, new_open,
-                                  st.hot_k + dst_off, st.hot_v + dst_off, main_stream);
+            if (is_q8_hot) {
+                impl_->materialize_from_host_to_hot_q8(st, new_full_blks * B, new_open,
+                                                       static_cast<int64_t>(dst_slot) * B, ms);
+            } else {
+                const int64_t dst_off = static_cast<int64_t>(dst_slot) * B * row_elems;
+                materialize_range_f16(layer, new_full_blks * B, new_open,
+                                      st.hot_k + dst_off, st.hot_v + dst_off, main_stream);
+            }
             tail_from_slot = dst_slot;
         }
     }
@@ -1648,14 +2078,22 @@ void BasinKvPool::append_prefill_chunk_f32(int32_t layer, const float* k_f32, co
     int32_t cur_pos = start_pos;
     int32_t in_off  = 0;
 
+    const bool is_q8_hot = impl_->cfg.hot_is_q8();
+
     // 1) Mid-block open tail completion / extension
     if (cur_pos % B != 0) {
         const int32_t blk  = cur_pos / B;
         const int32_t off  = cur_pos - blk * B;
         const int32_t take = std::min(n_tokens, B - off);
         const int32_t slot = (blk < W) ? blk : impl_->cfg.tail_slot();
-        dispatch_copy_f32_to_f16_rows(k_f32, v_f32, st.hot_k, st.hot_v,
-                                      in_off, static_cast<int64_t>(slot) * B + off, take, row_elems, ms);
+        if (is_q8_hot) {
+            dispatch_copy_f32_to_q8_rows(k_f32, v_f32, st.hot_k_q8, st.hot_v_q8,
+                                         st.hot_k_scale, st.hot_v_scale,
+                                         in_off, static_cast<int64_t>(slot) * B + off, take, row_elems, ms);
+        } else {
+            dispatch_copy_f32_to_f16_rows(k_f32, v_f32, st.hot_k, st.hot_v,
+                                          in_off, static_cast<int64_t>(slot) * B + off, take, row_elems, ms);
+        }
         cur_pos += take;
         in_off  += take;
         if (cur_pos % B == 0) {
@@ -1671,8 +2109,14 @@ void BasinKvPool::append_prefill_chunk_f32(int32_t layer, const float* k_f32, co
         const int32_t blk0 = cur_pos / B;
         impl_->launch_seal_prefill_blocks(st, k_f32, v_f32, blk0, rem_full_blks, in_off, ms);
         if (end_pos <= W * B) {
-            dispatch_copy_f32_to_f16_rows(k_f32, v_f32, st.hot_k, st.hot_v,
-                                          in_off, cur_pos, rem_full_blks * B, row_elems, ms);
+            if (is_q8_hot) {
+                dispatch_copy_f32_to_q8_rows(k_f32, v_f32, st.hot_k_q8, st.hot_v_q8,
+                                             st.hot_k_scale, st.hot_v_scale,
+                                             in_off, cur_pos, rem_full_blks * B, row_elems, ms);
+            } else {
+                dispatch_copy_f32_to_f16_rows(k_f32, v_f32, st.hot_k, st.hot_v,
+                                              in_off, cur_pos, rem_full_blks * B, row_elems, ms);
+            }
         }
         cur_pos += rem_full_blks * B;
         in_off  += rem_full_blks * B;
@@ -1686,8 +2130,14 @@ void BasinKvPool::append_prefill_chunk_f32(int32_t layer, const float* k_f32, co
     if (tail_rem > 0) {
         const int32_t blk = cur_pos / B;
         open_slot = (end_pos <= W * B) ? blk : impl_->cfg.tail_slot();
-        dispatch_copy_f32_to_f16_rows(k_f32, v_f32, st.hot_k, st.hot_v,
-                                      in_off, static_cast<int64_t>(open_slot) * B, tail_rem, row_elems, ms);
+        if (is_q8_hot) {
+            dispatch_copy_f32_to_q8_rows(k_f32, v_f32, st.hot_k_q8, st.hot_v_q8,
+                                         st.hot_k_scale, st.hot_v_scale,
+                                         in_off, static_cast<int64_t>(open_slot) * B, tail_rem, row_elems, ms);
+        } else {
+            dispatch_copy_f32_to_f16_rows(k_f32, v_f32, st.hot_k, st.hot_v,
+                                          in_off, static_cast<int64_t>(open_slot) * B, tail_rem, row_elems, ms);
+        }
     }
 
     // 4) Update page tables & hot slab
@@ -1709,8 +2159,13 @@ void BasinKvPool::append_prefill_chunk_f32(int32_t layer, const float* k_f32, co
         if (st.tail_k_min != nullptr) {
             const int32_t last_blk = (end_pos - 1) / B;
             const int32_t valid_in_last = (end_pos % B == 0) ? B : (end_pos % B);
-            dispatch_recompute_tail_extrema(st.hot_k, st.tail_k_min, st.tail_k_max,
-                                            H, B, D, last_blk, valid_in_last, ms);
+            if (is_q8_hot) {
+                dispatch_recompute_tail_extrema_q8(st.hot_k_q8, st.hot_k_scale, st.tail_k_min, st.tail_k_max,
+                                                   H, B, D, last_blk, valid_in_last, ms);
+            } else {
+                dispatch_recompute_tail_extrema(st.hot_k, st.tail_k_min, st.tail_k_max,
+                                                H, B, D, last_blk, valid_in_last, ms);
+            }
         }
         st.seq_len = end_pos;
         dispatch_set_scalars(st.d_seq_len, st.seq_len, st.d_step, st.step,
@@ -1744,10 +2199,18 @@ void BasinKvPool::materialize_range_f16(int32_t layer, int32_t row0, int32_t cou
     const int32_t flushed_rows = st.flushed_blks * B;
     const int32_t tail_slot = (st.seq_len <= W * B) ? st.flushed_blks : impl_->cfg.tail_slot();
 
+    const bool is_q8_hot = impl_->cfg.hot_is_q8();
     if (impl_->use_uva) {
-        impl_->launch_materialize(st.dev_host_k_i8, st.dev_host_v_i8, st.dev_host_sk, st.dev_host_sv,
-                                  st.hot_k, st.hot_v, dst_k_f16, dst_v_f16,
-                                  M, row0, count, flushed_rows, tail_slot, ms);
+        if (is_q8_hot) {
+            impl_->launch_materialize_q8(st.dev_host_k_i8, st.dev_host_v_i8, st.dev_host_sk, st.dev_host_sv,
+                                         st.hot_k_q8, st.hot_v_q8, st.hot_k_scale, st.hot_v_scale,
+                                         dst_k_f16, dst_v_f16,
+                                         M, row0, count, flushed_rows, tail_slot, ms);
+        } else {
+            impl_->launch_materialize(st.dev_host_k_i8, st.dev_host_v_i8, st.dev_host_sk, st.dev_host_sv,
+                                      st.hot_k, st.hot_v, dst_k_f16, dst_v_f16,
+                                      M, row0, count, flushed_rows, tail_slot, ms);
+        }
     } else {
         const int32_t row_end  = row0 + count;
         const int32_t host_end = std::min(row_end, flushed_rows);
@@ -1774,7 +2237,7 @@ void BasinKvPool::materialize_range_f16(int32_t layer, int32_t row0, int32_t cou
                 const int64_t dst_row_off = static_cast<int64_t>(tr0 - row0) * H * D;
                 impl_->launch_materialize(impl_->stage_k_dev, impl_->stage_v_dev,
                                           impl_->stage_sk_dev, impl_->stage_sv_dev,
-                                          st.hot_k, st.hot_v,
+                                          nullptr, nullptr,
                                           dst_k_f16 + dst_row_off, dst_v_f16 + dst_row_off,
                                           nb, local_row0, tc, nb * B, tail_slot, ms);
                 bck(gpu::stream_synchronize(ms), "non-uva mat sync");
@@ -1783,11 +2246,18 @@ void BasinKvPool::materialize_range_f16(int32_t layer, int32_t row0, int32_t cou
         if (row_end > flushed_rows) {
             const int32_t tr0 = std::max(row0, flushed_rows);
             const int32_t tc  = row_end - tr0;
-            const size_t row_bytes = static_cast<size_t>(H) * D * sizeof(uint16_t);
-            const size_t src_off   = (static_cast<size_t>(tail_slot) * B + static_cast<size_t>(tr0 - flushed_rows)) * H * D;
-            const size_t dst_off   = static_cast<size_t>(tr0 - row0) * H * D;
-            bck(gpu::memcpy_async(dst_k_f16 + dst_off, st.hot_k + src_off, static_cast<size_t>(tc) * row_bytes, gpu::kDeviceToDevice, ms), "mat tail k");
-            bck(gpu::memcpy_async(dst_v_f16 + dst_off, st.hot_v + src_off, static_cast<size_t>(tc) * row_bytes, gpu::kDeviceToDevice, ms), "mat tail v");
+            const int64_t src_row0 = static_cast<int64_t>(tail_slot) * B + (tr0 - flushed_rows);
+            const int64_t dst_row0 = static_cast<int64_t>(tr0 - row0);
+            if (is_q8_hot) {
+                dispatch_dequant_q8_to_f16_rows(st.hot_k_q8, st.hot_v_q8, st.hot_k_scale, st.hot_v_scale,
+                                                dst_k_f16, dst_v_f16, src_row0, dst_row0, tc, H * D, ms);
+            } else {
+                const size_t row_bytes = static_cast<size_t>(H) * D * sizeof(uint16_t);
+                const size_t src_off   = static_cast<size_t>(src_row0) * H * D;
+                const size_t dst_off   = static_cast<size_t>(dst_row0) * H * D;
+                bck(gpu::memcpy_async(dst_k_f16 + dst_off, st.hot_k + src_off, static_cast<size_t>(tc) * row_bytes, gpu::kDeviceToDevice, ms), "mat tail k");
+                bck(gpu::memcpy_async(dst_v_f16 + dst_off, st.hot_v + src_off, static_cast<size_t>(tc) * row_bytes, gpu::kDeviceToDevice, ms), "mat tail v");
+            }
         }
     }
 }
@@ -2108,8 +2578,8 @@ void BasinKvPool::copy_from(const BasinKvPool& src, void* main_stream) {
     if (c.n_layers != sc.n_layers || c.n_head_q != sc.n_head_q || c.n_head_kv != sc.n_head_kv ||
         c.head_dim != sc.head_dim || c.block_size != sc.block_size ||
         c.resident_blocks() != sc.resident_blocks() || c.max_blocks() != sc.max_blocks() ||
-        c.index_mode != sc.index_mode || c.host_quant != sc.host_quant || c.device_id != sc.device_id ||
-        c.summary_first_layer != sc.summary_first_layer) {
+        c.index_mode != sc.index_mode || c.host_quant != sc.host_quant || c.hot_quant != sc.hot_quant ||
+        c.device_id != sc.device_id || c.summary_first_layer != sc.summary_first_layer) {
         throw std::invalid_argument("BasinKV: copy_from geometry/mode mismatch");
     }
 
@@ -2128,7 +2598,9 @@ void BasinKvPool::copy_from(const BasinKvPool& src, void* main_stream) {
     const size_t W  = static_cast<size_t>(c.resident_blocks());
     const size_t M  = static_cast<size_t>(c.max_blocks());
     const size_t hd = static_cast<size_t>(c.host_kv_dim());
-    const size_t hot_bytes = W * B * Hk * D * sizeof(uint16_t);
+    const size_t hot_bytes    = W * B * Hk * D * sizeof(uint16_t);
+    const size_t hot_q8_bytes = W * B * Hk * D * sizeof(int8_t);
+    const size_t hot_sc_bytes = W * B * Hk * (D / 32) * sizeof(uint16_t);
     const size_t hm = Hk * M;
     const size_t be = B * hd;
 
@@ -2139,8 +2611,15 @@ void BasinKvPool::copy_from(const BasinKvPool& src, void* main_stream) {
             reset_layer(l, main_stream);
             continue;
         }
-        bck(gpu::memcpy_async(d.hot_k, s.hot_k, hot_bytes, gpu::kDeviceToDevice, ms), "copy_from hot_k");
-        bck(gpu::memcpy_async(d.hot_v, s.hot_v, hot_bytes, gpu::kDeviceToDevice, ms), "copy_from hot_v");
+        if (c.hot_is_q8()) {
+            bck(gpu::memcpy_async(d.hot_k_q8, s.hot_k_q8, hot_q8_bytes, gpu::kDeviceToDevice, ms), "copy_from hot_k_q8");
+            bck(gpu::memcpy_async(d.hot_v_q8, s.hot_v_q8, hot_q8_bytes, gpu::kDeviceToDevice, ms), "copy_from hot_v_q8");
+            bck(gpu::memcpy_async(d.hot_k_scale, s.hot_k_scale, hot_sc_bytes, gpu::kDeviceToDevice, ms), "copy_from hot_k_scale");
+            bck(gpu::memcpy_async(d.hot_v_scale, s.hot_v_scale, hot_sc_bytes, gpu::kDeviceToDevice, ms), "copy_from hot_v_scale");
+        } else {
+            bck(gpu::memcpy_async(d.hot_k, s.hot_k, hot_bytes, gpu::kDeviceToDevice, ms), "copy_from hot_k");
+            bck(gpu::memcpy_async(d.hot_v, s.hot_v, hot_bytes, gpu::kDeviceToDevice, ms), "copy_from hot_v");
+        }
         if (c.layer_has_summary(l)) {
             if (c.index_mode == BasinIndexMode::kSphereInt4) {
                 bck(gpu::memcpy_async(d.sphere_packed, s.sphere_packed, hm * (D / 2), gpu::kDeviceToDevice, ms),
@@ -2276,11 +2755,25 @@ void BasinKvPool::export_rows_packed(int32_t layer, int32_t first, int32_t count
         const size_t  n_halves   = static_cast<size_t>(tail_cnt) * row_elems;
         std::vector<uint16_t> hk(n_halves);
         std::vector<uint16_t> hv(n_halves);
-        bck(gpu::memcpy_async(hk.data(), st.hot_k + src_row0 * row_elems, n_halves * sizeof(uint16_t),
-                              gpu::kDeviceToHost, ms), "export_packed tail d2h k");
-        bck(gpu::memcpy_async(hv.data(), st.hot_v + src_row0 * row_elems, n_halves * sizeof(uint16_t),
-                              gpu::kDeviceToHost, ms), "export_packed tail d2h v");
-        bck(gpu::stream_synchronize(ms), "export_packed tail sync");
+        if (impl_->cfg.hot_is_q8()) {
+            const size_t row_scales = row_elems >> 5;
+            const size_t n_sc = static_cast<size_t>(tail_cnt) * row_scales;
+            std::vector<int8_t>   qk(n_halves), qv(n_halves);
+            std::vector<uint16_t> sk(n_sc), sv(n_sc);
+            bck(gpu::memcpy_async(qk.data(), st.hot_k_q8 + src_row0 * row_elems, n_halves, gpu::kDeviceToHost, ms), "export_packed tail d2h k_q8");
+            bck(gpu::memcpy_async(qv.data(), st.hot_v_q8 + src_row0 * row_elems, n_halves, gpu::kDeviceToHost, ms), "export_packed tail d2h v_q8");
+            bck(gpu::memcpy_async(sk.data(), st.hot_k_scale + src_row0 * row_scales, n_sc * sizeof(uint16_t), gpu::kDeviceToHost, ms), "export_packed tail d2h ks");
+            bck(gpu::memcpy_async(sv.data(), st.hot_v_scale + src_row0 * row_scales, n_sc * sizeof(uint16_t), gpu::kDeviceToHost, ms), "export_packed tail d2h vs");
+            bck(gpu::stream_synchronize(ms), "export_packed tail q8 sync");
+            basinkv_dequant_q8_rows_to_f16(qk.data(), sk.data(), tail_cnt, H, D, hk.data());
+            basinkv_dequant_q8_rows_to_f16(qv.data(), sv.data(), tail_cnt, H, D, hv.data());
+        } else {
+            bck(gpu::memcpy_async(hk.data(), st.hot_k + src_row0 * row_elems, n_halves * sizeof(uint16_t),
+                                  gpu::kDeviceToHost, ms), "export_packed tail d2h k");
+            bck(gpu::memcpy_async(hv.data(), st.hot_v + src_row0 * row_elems, n_halves * sizeof(uint16_t),
+                                  gpu::kDeviceToHost, ms), "export_packed tail d2h v");
+            bck(gpu::stream_synchronize(ms), "export_packed tail sync");
+        }
 
         for (int32_t t = 0; t < tail_cnt; ++t) {
             const int32_t r = (tail_begin + t) - first;
@@ -2363,11 +2856,25 @@ void BasinKvPool::import_rows_packed(int32_t layer, const uint8_t* src_host,
             const size_t  n_halves = static_cast<size_t>(miss_cnt) * static_cast<size_t>(row_elems);
             std::vector<uint16_t> hk(n_halves);
             std::vector<uint16_t> hv(n_halves);
-            bck(gpu::memcpy_async(hk.data(), st.hot_k + src_row0 * static_cast<size_t>(row_elems),
-                                  n_halves * sizeof(uint16_t), gpu::kDeviceToHost, ms), "import_packed prefix d2h k");
-            bck(gpu::memcpy_async(hv.data(), st.hot_v + src_row0 * static_cast<size_t>(row_elems),
-                                  n_halves * sizeof(uint16_t), gpu::kDeviceToHost, ms), "import_packed prefix d2h v");
-            bck(gpu::stream_synchronize(ms), "import_packed prefix sync");
+            if (impl_->cfg.hot_is_q8()) {
+                const size_t row_scales = static_cast<size_t>(row_elems >> 5);
+                const size_t n_sc = static_cast<size_t>(miss_cnt) * row_scales;
+                std::vector<int8_t>   qk(n_halves), qv(n_halves);
+                std::vector<uint16_t> sk(n_sc), sv(n_sc);
+                bck(gpu::memcpy_async(qk.data(), st.hot_k_q8 + src_row0 * static_cast<size_t>(row_elems), n_halves, gpu::kDeviceToHost, ms), "import_packed prefix d2h k_q8");
+                bck(gpu::memcpy_async(qv.data(), st.hot_v_q8 + src_row0 * static_cast<size_t>(row_elems), n_halves, gpu::kDeviceToHost, ms), "import_packed prefix d2h v_q8");
+                bck(gpu::memcpy_async(sk.data(), st.hot_k_scale + src_row0 * row_scales, n_sc * sizeof(uint16_t), gpu::kDeviceToHost, ms), "import_packed prefix d2h ks");
+                bck(gpu::memcpy_async(sv.data(), st.hot_v_scale + src_row0 * row_scales, n_sc * sizeof(uint16_t), gpu::kDeviceToHost, ms), "import_packed prefix d2h vs");
+                bck(gpu::stream_synchronize(ms), "import_packed prefix q8 sync");
+                basinkv_dequant_q8_rows_to_f16(qk.data(), sk.data(), miss_cnt, H, D, hk.data());
+                basinkv_dequant_q8_rows_to_f16(qv.data(), sv.data(), miss_cnt, H, D, hv.data());
+            } else {
+                bck(gpu::memcpy_async(hk.data(), st.hot_k + src_row0 * static_cast<size_t>(row_elems),
+                                      n_halves * sizeof(uint16_t), gpu::kDeviceToHost, ms), "import_packed prefix d2h k");
+                bck(gpu::memcpy_async(hv.data(), st.hot_v + src_row0 * static_cast<size_t>(row_elems),
+                                      n_halves * sizeof(uint16_t), gpu::kDeviceToHost, ms), "import_packed prefix d2h v");
+                bck(gpu::stream_synchronize(ms), "import_packed prefix sync");
+            }
 
             for (int32_t t = 0; t < miss_cnt; ++t) {
                 const int32_t log_row = miss_begin + t;
@@ -2448,12 +2955,21 @@ void BasinKvPool::import_rows_packed(int32_t layer, const uint8_t* src_host,
     }
 
     // Update GPU hot slab, page tables, tail extrema, and device scalars
+    const bool is_q8_hot = impl_->cfg.hot_is_q8();
     if (end_pos <= W * B) {
         // Case A: short context, 1:1 linear layout (preserve lossless [0 .. first) in hot slab)
-        const size_t dst_off = static_cast<size_t>(first) * static_cast<size_t>(row_elems);
-        impl_->materialize_from_host_f16(st, first, count, st.hot_k + dst_off, st.hot_v + dst_off, ms);
-        if (open_rem > 0) {
-            dispatch_zero_f16_rows(st.hot_k, st.hot_v, end_pos, B - open_rem, row_elems, ms);
+        if (is_q8_hot) {
+            impl_->materialize_from_host_to_hot_q8(st, first, count, first, ms);
+            if (open_rem > 0) {
+                dispatch_zero_q8_rows(st.hot_k_q8, st.hot_v_q8, st.hot_k_scale, st.hot_v_scale,
+                                      end_pos, B - open_rem, row_elems, ms);
+            }
+        } else {
+            const size_t dst_off = static_cast<size_t>(first) * static_cast<size_t>(row_elems);
+            impl_->materialize_from_host_f16(st, first, count, st.hot_k + dst_off, st.hot_v + dst_off, ms);
+            if (open_rem > 0) {
+                dispatch_zero_f16_rows(st.hot_k, st.hot_v, end_pos, B - open_rem, row_elems, ms);
+            }
         }
         const int32_t n_blks = (end_pos + B - 1) / B;
         std::vector<int32_t> g2c(static_cast<size_t>(H) * W, -1);
@@ -2471,8 +2987,13 @@ void BasinKvPool::import_rows_packed(int32_t layer, const uint8_t* src_host,
         if (st.tail_k_min != nullptr) {
             const int32_t last_blk = (end_pos - 1) / B;
             const int32_t valid_in_last = (open_rem > 0) ? open_rem : B;
-            dispatch_recompute_tail_extrema(st.hot_k, st.tail_k_min, st.tail_k_max,
-                                            H, B, D, last_blk, valid_in_last, ms);
+            if (is_q8_hot) {
+                dispatch_recompute_tail_extrema_q8(st.hot_k_q8, st.hot_k_scale, st.tail_k_min, st.tail_k_max,
+                                                   H, B, D, last_blk, valid_in_last, ms);
+            } else {
+                dispatch_recompute_tail_extrema(st.hot_k, st.tail_k_min, st.tail_k_max,
+                                                H, B, D, last_blk, valid_in_last, ms);
+            }
         }
         dispatch_set_scalars(st.d_seq_len, end_pos, st.d_step, st.step,
                              st.d_eff_pos, static_cast<long long>(end_pos - 1), ms);
@@ -2483,14 +3004,26 @@ void BasinKvPool::import_rows_packed(int32_t layer, const uint8_t* src_host,
     } else if (st.seq_len > W * B && (first % B) != 0 && start_blk == end_full_blks && open_rem > 0) {
         // Case B: intra-tail sparse extension without completing the open block
         const int32_t tslot = impl_->cfg.tail_slot();
-        const size_t  dst_row0 = static_cast<size_t>(tslot) * static_cast<size_t>(B) + static_cast<size_t>(first % B);
-        const size_t  dst_off  = dst_row0 * static_cast<size_t>(row_elems);
-        impl_->materialize_from_host_f16(st, first, count, st.hot_k + dst_off, st.hot_v + dst_off, ms);
-        dispatch_zero_f16_rows(st.hot_k, st.hot_v, static_cast<int64_t>(tslot) * B + open_rem,
-                               B - open_rem, row_elems, ms);
+        const int64_t dst_row0 = static_cast<int64_t>(tslot) * B + (first % B);
+        if (is_q8_hot) {
+            impl_->materialize_from_host_to_hot_q8(st, first, count, dst_row0, ms);
+            dispatch_zero_q8_rows(st.hot_k_q8, st.hot_v_q8, st.hot_k_scale, st.hot_v_scale,
+                                  static_cast<int64_t>(tslot) * B + open_rem,
+                                  B - open_rem, row_elems, ms);
+        } else {
+            const size_t dst_off = static_cast<size_t>(dst_row0) * static_cast<size_t>(row_elems);
+            impl_->materialize_from_host_f16(st, first, count, st.hot_k + dst_off, st.hot_v + dst_off, ms);
+            dispatch_zero_f16_rows(st.hot_k, st.hot_v, static_cast<int64_t>(tslot) * B + open_rem,
+                                   B - open_rem, row_elems, ms);
+        }
         if (st.tail_k_min != nullptr) {
-            dispatch_recompute_tail_extrema(st.hot_k, st.tail_k_min, st.tail_k_max,
-                                            H, B, D, tslot, open_rem, ms);
+            if (is_q8_hot) {
+                dispatch_recompute_tail_extrema_q8(st.hot_k_q8, st.hot_k_scale, st.tail_k_min, st.tail_k_max,
+                                                   H, B, D, tslot, open_rem, ms);
+            } else {
+                dispatch_recompute_tail_extrema(st.hot_k, st.tail_k_min, st.tail_k_max,
+                                                H, B, D, tslot, open_rem, ms);
+            }
         }
         const long long eff = static_cast<long long>(W - 1) * B + (open_rem - 1);
         dispatch_set_scalars(st.d_seq_len, end_pos, st.d_step, st.step, st.d_eff_pos, eff, ms);
@@ -2501,9 +3034,14 @@ void BasinKvPool::import_rows_packed(int32_t layer, const uint8_t* src_host,
         // Case C: sparse steady state (including crossing W * B or advancing across a block boundary)
         const int32_t tslot = impl_->cfg.tail_slot();
         if (open_rem > 0) {
-            const size_t dst_off = static_cast<size_t>(tslot) * static_cast<size_t>(B) * static_cast<size_t>(row_elems);
-            impl_->materialize_from_host_f16(st, end_full_blks * B, open_rem,
-                                             st.hot_k + dst_off, st.hot_v + dst_off, ms);
+            if (is_q8_hot) {
+                impl_->materialize_from_host_to_hot_q8(st, end_full_blks * B, open_rem,
+                                                       static_cast<int64_t>(tslot) * B, ms);
+            } else {
+                const size_t dst_off = static_cast<size_t>(tslot) * static_cast<size_t>(B) * static_cast<size_t>(row_elems);
+                impl_->materialize_from_host_f16(st, end_full_blks * B, open_rem,
+                                                 st.hot_k + dst_off, st.hot_v + dst_off, ms);
+            }
         }
         impl_->rebuild_hot_slab_for_len(layer, end_pos, /*preserve_sparse=*/true,
                                         (open_rem > 0) ? tslot : -1, ms);
