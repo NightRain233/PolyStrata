@@ -339,6 +339,30 @@ if(STRATA_METAL_POLY)
     set_tests_properties(poly_quantized_parity_iq3s_k1 PROPERTIES
       LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120
       ENVIRONMENT "STRATA_METAL_IQ3S_K1=1")
+    add_test(NAME poly_quantized_parity_m5_decode COMMAND poly_quantized_parity)
+    set_tests_properties(poly_quantized_parity_m5_decode PROPERTIES
+      LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 180
+      ENVIRONMENT "STRATA_METAL_Q568_K1=1;STRATA_METAL_DEDUP_256=1;STRATA_METAL_M5_DECODE=1")
+    add_test(NAME poly_quantized_parity_q568_selective COMMAND poly_quantized_parity)
+    set_tests_properties(poly_quantized_parity_q568_selective PROPERTIES
+      LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 180
+      ENVIRONMENT "STRATA_METAL_Q568_K1=2;STRATA_METAL_DEDUP_256=1")
+    add_test(NAME poly_basic_parity_m5_decode COMMAND poly_basic_parity)
+    set_tests_properties(poly_basic_parity_m5_decode PROPERTIES
+      LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120
+      ENVIRONMENT "STRATA_METAL_M5_DECODE=1")
+    add_test(NAME poly_mv_parity_m5_decode COMMAND poly_mv_parity)
+    set_tests_properties(poly_mv_parity_m5_decode PROPERTIES
+      LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120
+      ENVIRONMENT "STRATA_METAL_M5_DECODE=1")
+    add_test(NAME poly_qwen4_parity_m5_decode COMMAND poly_qwen4_parity)
+    set_tests_properties(poly_qwen4_parity_m5_decode PROPERTIES
+      LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120
+      ENVIRONMENT "STRATA_METAL_M5_DECODE=1")
+    add_test(NAME poly_dflash2_metal_test_mma COMMAND poly_dflash2_metal_test)
+    set_tests_properties(poly_dflash2_metal_test_mma PROPERTIES
+      LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 180
+      ENVIRONMENT "STRATA_METAL_DF2_MMA=1")
   endif()
   add_executable(qwen4_gr_fused_metal_test poly_tests/qwen4_gr_fused_metal_test.cpp)
   target_include_directories(qwen4_gr_fused_metal_test PRIVATE ${S}/poly ${_strata_ggml_root}/ggml/include)

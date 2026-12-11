@@ -300,6 +300,36 @@ void to_half(const float* x,void* out_h,int64_t cols,int64_t ld,int64_t rows,voi
     dispatch("poly_quantized",source,"poly_tohalf",a,s,{uint32_t((cols/4+threads-1)/threads),uint32_t(rows),1},threads,
              {a.p,2,true,nullptr,modes,sizes});
 }
+// Opt-in M5 Ultra decode fast paths (default OFF so baseline path stays byte-identical).
+bool metal_m5_decode_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_METAL_M5_DECODE");
+        return v && std::string_view(v) == "1";
+    }();
+    return on;
+}
+// Opt-in 256-slot GPU expert deduplication table (default 64).
+int metal_dedup_max_count() {
+    static const int n = [] {
+        const char* v = std::getenv("STRATA_METAL_DEDUP_256");
+        return (v && std::string_view(v) == "1") ? 256 : 64;
+    }();
+    return n;
+}
+// Opt-in Metal k1/k1g/k1_gu_swiglu_q8 control for Q8_0 (8), Q5_K (13), and Q6_K (14) MoE experts:
+// - unset / "0" (default): OFF (keeps default path byte-identical).
+// - "1": force all three including ungrouped k1.
+// - "2" / "selective": measured-faster selective mode on M5 Ultra — Q5_K/Q6_K/Q8_0 use fused gu_swiglu_q8,
+//   grouped k1g is used for Q5_K/Q8_0 at count>=16 and for Q6_K at count>=32.
+int metal_q568_k1_mode() {
+    static const int mode = [] {
+        const char* v = std::getenv("STRATA_METAL_Q568_K1");
+        if (!v || !*v || std::string_view(v) == "0") return 0;
+        if (std::string_view(v) == "2" || std::string_view(v) == "selective") return 2;
+        return 1;
+    }();
+    return mode;
+}
 uint32_t fast_grid_x(const QArgs& a,uint32_t nr,uint32_t nsg) {
     uint32_t total_sg=0;
     if(a.kind==9) {
@@ -373,7 +403,14 @@ void qrun(const std::string& name,const QArgs& a,void* s,gpu::metal::Grid groups
         }
     }
     uint32_t threads = 32;
-    if(name=="poly_mul_q8_0" && (a.kind==0 || a.kind==9) && a.rows==1 && groups.y==1 && groups.z==1 &&
+    if(metal_m5_decode_enabled() && name=="poly_mul_q8_0" && (a.kind==0 || a.kind==9) && a.rows==1 &&
+       groups.y==1 && groups.z==1 && total_outputs<=2048ULL && a.ni>=1024 && gpu::metal::optimize()) {
+        // 1-SG/row (bit-exact with _fast and _fast4 -> preserves native_mmvq_many bit-exact parity) with 1 row/TG
+        // to saturate all 64 Apple10 cores on small/medium projections (beta_alpha=64, sh_gu=1024, wo=2048) with 0 barriers.
+        kernel = "poly_mul_q8_0_fast1";
+        groups.x = fast_grid_x(a,1u,1u);
+        threads = 32u;
+    } else if(name=="poly_mul_q8_0" && (a.kind==0 || a.kind==9) && a.rows==1 && groups.y==1 && groups.z==1 &&
        nr==1 && a.ni>=2048 && (a.ni%2048)==0 && total_outputs<=1024 && is_apple10() && gpu::metal::optimize()) {
         // On high-core-count Apple10 (64-core M5 Ultra), small Q8_0 matrices (e.g. 2048->256 GR down) underfill with
         // 4-out/TG _fast (64 TGs) vs 1-out/TG _k4 (256 TGs).
@@ -413,6 +450,31 @@ bool use_mma256(int type,int rows,uint32_t total_no,int ni) {
     if(type==8)  return rows>=4;
     return false;
 }
+// Opt-in M5 Ultra MMA256 tile selector (STRATA_METAL_M5_DECODE=1):
+// Returns NT (2 for _mma256 [64 out/TG], 1 for _mma256_32 [32 out/TG], 0 for none).
+int mma256_nt(int type,int rows,uint32_t total_no,int ni) {
+    if((ni%256)!=0 || rows>8) return 0;
+    const bool a10 = is_apple10();
+    if(!a10) {
+        if(total_no<2048u) return 0;
+        if(type==12 || type==13) return rows>=2 ? 2 : 0;
+        if(type==14) return rows>=3 ? 2 : 0;
+        if(type==8)  return rows>=4 ? 2 : 0;
+        return 0;
+    }
+    if(total_no>=8192u) {
+        if(type==12 || type==13 || type==14) return rows>=3 ? 2 : 0;
+        if(type==8) return rows>=4 ? 2 : 0;
+        return 0;
+    }
+    if(total_no>=4096u) {
+        if(type==12 || type==13 || type==14) return rows>=3 ? 1 : 0;
+        if(type==8) return rows>=4 ? 1 : 0;
+        return 0;
+    }
+    if(total_no>=2048u && (type==12 || type==13 || type==14) && rows>=4) return 1;
+    return 0;
+}
 bool use_fast_mulr2(int type,int rows,uint32_t total_no) {
     if(!(type==13 || type==14 || type==12 || type==8) || rows>8) return false;
     // On high-core-count Apple10 (64-core M5 Ultra), small matrices (< 2048 outputs, e.g. 2048->256 GR down)
@@ -428,20 +490,32 @@ void mulr_run(int type,const QArgs& a,void* s,size_t w_bytes) {
                                        gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R};
     const size_t sizes[6]={w_bytes,size_t(a.ni/32)*36ULL*size_t(a.rows),4ULL*size_t(a.no)*size_t(a.rows),0,0,0};
     const bool r2=mulr2_type(type);
-    if(gpu::metal::optimize() && use_mma256(type,a.rows,uint32_t(a.no),a.ni)) {
-        const std::string kname = std::string("poly_mulr2_") + quant_name(type) + "_mma256";
-        dispatch("poly_quantized",source,kname.c_str(),a,s,{fast_grid_x(a,16u,4u),1,1},128u,
-                 {a.p,6,true,nullptr,modes,sizes,true});
-        return;
-    }
-    if(gpu::metal::optimize() && use_fast_mulr2(type,a.rows,uint32_t(a.no))) {
-        const char* rsuf = a.rows==2 ? "_fast_r2" : (a.rows==3 ? "_fast_r3" : (a.rows==4 ? "_fast_r4" : "_fast_r8"));
-        const uint32_t nr_f = (a.rows==2 && (type==14 || type==8)) ? 4u : 2u;
-        const uint32_t nsg_f = 2u;
-        const std::string kname = std::string("poly_mulr2_") + quant_name(type) + rsuf;
-        dispatch("poly_quantized",source,kname.c_str(),a,s,{fast_grid_x(a,nr_f,nsg_f),1,1},nsg_f*32u,
-                 {a.p,6,true,nullptr,modes,sizes,true});
-        return;
+    const bool m5=metal_m5_decode_enabled();
+    if(gpu::metal::optimize()) {
+        const int nt = m5 ? mma256_nt(type,a.rows,uint32_t(a.no),a.ni)
+                          : (use_mma256(type,a.rows,uint32_t(a.no),a.ni) ? 2 : 0);
+        if(nt) {
+            const std::string kname = std::string("poly_mulr2_") + quant_name(type) + (nt==1 ? "_mma256_32" : "_mma256");
+            dispatch("poly_quantized",source,kname.c_str(),a,s,{fast_grid_x(a,uint32_t(nt*8),4u),1,1},128u,
+                     {a.p,6,true,nullptr,modes,sizes,true});
+            return;
+        }
+        if(m5 && type==8 && uint32_t(a.no)<=2048u && a.ni>=1024 && a.rows>=2 && a.rows<=8) {
+            const char* kname = a.rows<=4 ? "poly_mulr2_q8_0_k4r4" : "poly_mulr2_q8_0_k4r8";
+            dispatch("poly_quantized",source,kname,a,s,{uint32_t(a.no),1,1},128u,
+                     {a.p,6,true,nullptr,modes,sizes,true});
+            return;
+        }
+        if(use_fast_mulr2(type,a.rows,uint32_t(a.no))) {
+            const bool r8_4 = m5 && a.rows>4;
+            const char* rsuf = a.rows==2 ? "_fast_r2" : (a.rows==3 ? "_fast_r3" : (a.rows==4 ? "_fast_r4" : (r8_4 ? "_fast_r8_4" : "_fast_r8")));
+            const uint32_t nr_f = r8_4 ? 1u : ((a.rows==2 && (type==14 || type==8)) ? 4u : 2u);
+            const uint32_t nsg_f = r8_4 ? 4u : 2u;
+            const std::string kname = std::string("poly_mulr2_") + quant_name(type) + rsuf;
+            dispatch("poly_quantized",source,kname.c_str(),a,s,{fast_grid_x(a,nr_f,nsg_f),1,1},nsg_f*32u,
+                     {a.p,6,true,nullptr,modes,sizes,true});
+            return;
+        }
     }
     if(type==8 && a.rows<=8) {
         const bool k4 = a.ni>=2048 && (a.ni%2048)==0 && a.no<=1024 && gpu::metal::optimize();
@@ -555,12 +629,12 @@ bool native_mmvq_slots(int t,const MmvqSlots& a,int count,int ni,int no,void* s)
     return true;
 }
 void native_mmvq_ids_group(const int32_t* ids,int count,void* group_buf,void* s) {
-    if(!ids || !group_buf || count<=0 || count>64) return;
+    if(!ids || !group_buf || count<=0 || count>metal_dedup_max_count()) return;
     static const auto source=quant_source();
     QArgs q; q.p[0]=ids; q.p[1]=group_buf; q.rows=count;
     const gpu::metal::Access modes[2]={gpu::metal::Access::R,gpu::metal::Access::W};
     const size_t sizes[2]={4ULL*size_t(count),kMmvqIdsGroupBytes};
-    dispatch("poly_quantized",source,"poly_mmvq_ids_group",q,s,{1,1,1},64,{q.p,2,true,nullptr,modes,sizes});
+    dispatch("poly_quantized",source,"poly_mmvq_ids_group",q,s,{1,1,1},256,{q.p,2,true,nullptr,modes,sizes});
 }
 bool native_mmvq_ids(int t,const MmvqIds& a,int count,int ni,int no,void* s) {
     if(!native_mmvq_supported(t)) return false;
@@ -573,12 +647,15 @@ bool native_mmvq_ids(int t,const MmvqIds& a,int count,int ni,int no,void* s) {
         gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode,b,2ULL*uint64_t(count)*ni*no});
     }
     const auto& k1=k1_config();
-    const bool grouped = a.group_buf && a.group_ready && count>1 && count<=64;
+    const bool grouped = a.group_buf && a.group_ready && count>1 && count<=metal_dedup_max_count();
     const bool k1_force = k1.enabled && (k1.lpr!=8 || ni%128==0);
     const bool nvfp4_l8 = (t==40) && !grouped && !k1.disabled && !is_apple10() &&
                           ni%512!=0 && ni%128==0 && ni<=1536;
     const bool iq3s_k1 = (t==16 || t==21) && metal_iq3s_k1_enabled();
-    if(!k1_force && (t==12 || t==17 || t==18 || t==22 || (t==40 && !nvfp4_l8) || iq3s_k1) &&
+    const int q568_mode = metal_q568_k1_mode();
+    const bool q568_k1 = (q568_mode==1 && (t==8 || t==13 || t==14)) ||
+                         (q568_mode==2 && grouped && ((t==8 || t==13) ? (count>=16) : (t==14 && count>=32)));
+    if(!k1_force && (t==12 || t==17 || t==18 || t==22 || (t==40 && !nvfp4_l8) || iq3s_k1 || q568_k1) &&
        no%4==0 && gpu::metal::optimize() && uint64_t(no)*count>=nr4_min()) {
         static const auto source=quant_source();
         if(grouped) q.p[4]=a.group_buf;
@@ -586,10 +663,13 @@ bool native_mmvq_ids(int t,const MmvqIds& a,int count,int ni,int no,void* s) {
                                            gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R};
         const size_t sizes[6]={0,0,4ULL*((size_t(count-1)*size_t(a.y_stride))+size_t(no)),4ULL*size_t(count),
                                grouped?kMmvqIdsGroupBytes:0,0};
-        const uint32_t nsg_k1 = (t==40) ? 1u : (t==12 ? 4u : 8u);
-        const uint32_t nr_k1 = (t==16 || t==17 || t==18 || t==21 || t==22) ? 8u : 4u;
+        const bool iq_type = (t==16 || t==17 || t==18 || t==21 || t==22);
+        const bool small_ni_iq = metal_m5_decode_enabled() && iq_type && ni<=512;
+        const uint32_t nsg_k1 = (t==40) ? 1u : ((t==12 || t==13 || t==14 || t==8 || small_ni_iq) ? 4u : 8u);
+        const uint32_t nr_k1 = (iq_type && !small_ni_iq) ? 8u : 4u;
         const uint32_t out_per_tg = nsg_k1 * nr_k1;
-        const std::string k=std::string("poly_mul_")+quant_name(t)+(grouped?"_k1g":"_k1");
+        const char* suf = small_ni_iq ? (grouped ? "_k1gs" : "_k1s") : (grouped ? "_k1g" : "_k1");
+        const std::string k=std::string("poly_mul_")+quant_name(t)+suf;
         dispatch("poly_quantized",source,k.c_str(),q,s,
                  {uint32_t((uint32_t(no)+out_per_tg-1u)/out_per_tg),uint32_t(count),1},nsg_k1*32u,
                  {q.p,6,true,q.p[0],modes,sizes,true});
@@ -682,14 +762,23 @@ void native_mmvq_many_rows(int t,const NativeMmvqMany& m,int ni,int rows,void* s
     uint32_t gx=0;
     bool same_x=true;
     for(int j=0;j<m.count;++j) if(m.x_q8_1[j]!=m.x_q8_1[0]) same_x=false;
-    if(gpu::metal::optimize() && same_x && use_mma256(t,rows,total,ni)) {
-        kernel = std::string("poly_mulr2_") + quant_name(t) + "_mma256";
+    const bool m5 = metal_m5_decode_enabled();
+    const int mma_nt = (gpu::metal::optimize() && same_x)
+        ? (m5 ? mma256_nt(t,rows,total,ni) : (use_mma256(t,rows,total,ni) ? 2 : 0))
+        : 0;
+    if(mma_nt) {
+        kernel = std::string("poly_mulr2_") + quant_name(t) + (mma_nt==1 ? "_mma256_32" : "_mma256");
         threads = 128u;
-        gx = fast_grid_x(q,16u,4u);
+        gx = fast_grid_x(q,uint32_t(mma_nt*8),4u);
+    } else if(m5 && gpu::metal::optimize() && t==8 && total<=2048u && ni>=1024 && rows>=2 && rows<=8) {
+        kernel = rows<=4 ? "poly_mulr2_q8_0_k4r4" : "poly_mulr2_q8_0_k4r8";
+        threads = 128u;
+        gx = total;
     } else if(gpu::metal::optimize() && use_fast_mulr2(t,rows,total)) {
-        const char* rsuf = rows==2 ? "_fast_r2" : (rows==3 ? "_fast_r3" : (rows==4 ? "_fast_r4" : "_fast_r8"));
-        const uint32_t nr_f = (rows==2 && (t==14 || t==8)) ? 4u : 2u;
-        const uint32_t nsg_f = 2u;
+        const bool r8_4 = m5 && rows>4;
+        const char* rsuf = rows==2 ? "_fast_r2" : (rows==3 ? "_fast_r3" : (rows==4 ? "_fast_r4" : (r8_4 ? "_fast_r8_4" : "_fast_r8")));
+        const uint32_t nr_f = r8_4 ? 1u : ((rows==2 && (t==14 || t==8)) ? 4u : 2u);
+        const uint32_t nsg_f = r8_4 ? 4u : 2u;
         kernel = std::string("poly_mulr2_") + quant_name(t) + rsuf;
         threads = nsg_f * 32u;
         gx = fast_grid_x(q,nr_f,nsg_f);
@@ -725,6 +814,7 @@ template <typename R>
 concept HasIndirectTable2 = requires(R& r) { r.indirect_table2; };
 bool native_mmvq_ids_gu_swiglu_q8_supported(int t) {
     if((t==16 || t==21) && metal_iq3s_k1_enabled()) return true;
+    if(metal_q568_k1_mode() > 0 && (t==8 || t==13 || t==14)) return true;
     return t==12 || t==17 || t==18 || t==22 || t==40;
 }
 bool native_mmvq_ids_gu_swiglu_q8(int t,const MmvqIdsGuSwiglu& a,int count,int ni,int n_ff,void* s) {
@@ -734,7 +824,7 @@ bool native_mmvq_ids_gu_swiglu_q8(int t,const MmvqIdsGuSwiglu& a,int count,int n
         return false;
     if(!count) return true;
     static const auto source=quant_source();
-    const bool grouped = a.group_buf && a.group_ready && count>1 && count<=64;
+    const bool grouped = a.group_buf && a.group_ready && count>1 && count<=metal_dedup_max_count();
     GuSwigluArgs g;
     g.p[0]=a.table;
     g.p[1]=a.x;
@@ -853,6 +943,28 @@ Mmq::Mmq() {
                            "poly_mul_iq2_xxs_k1g","poly_mul_iq3_s_k1g",
                            "poly_mul_iq2_xxs_k1_gu_swiglu_q8","poly_mul_iq3_s_k1_gu_swiglu_q8",
                            "poly_mul_iq2_xxs_k1g_gu_swiglu_q8","poly_mul_iq3_s_k1g_gu_swiglu_q8"})
+            gpu::metal::pipeline("poly_quantized",source.c_str(),k,error);
+        if(metal_m5_decode_enabled()) {
+            for(const char* k:{"poly_mul_iq2_xxs_k1s","poly_mul_iq3_s_k1s",
+                               "poly_mul_iq2_xxs_k1gs","poly_mul_iq3_s_k1gs"})
+                gpu::metal::pipeline("poly_quantized",source.c_str(),k,error);
+        }
+    }
+    if(metal_q568_k1_mode() > 0) {
+        for(const char* k:{"poly_mul_q5_K_k1","poly_mul_q6_K_k1","poly_mul_q8_0_k1",
+                           "poly_mul_q5_K_k1g","poly_mul_q6_K_k1g","poly_mul_q8_0_k1g",
+                           "poly_mul_q5_K_k1_gu_swiglu_q8","poly_mul_q6_K_k1_gu_swiglu_q8","poly_mul_q8_0_k1_gu_swiglu_q8",
+                           "poly_mul_q5_K_k1g_gu_swiglu_q8","poly_mul_q6_K_k1g_gu_swiglu_q8","poly_mul_q8_0_k1g_gu_swiglu_q8"})
+            gpu::metal::pipeline("poly_quantized",source.c_str(),k,error);
+    }
+    if(metal_m5_decode_enabled()) {
+        for(const char* k:{"poly_mul_q8_0_fast1",
+                           "poly_mulr2_q8_0_mma256_32","poly_mulr2_q4_K_mma256_32",
+                           "poly_mulr2_q5_K_mma256_32","poly_mulr2_q6_K_mma256_32",
+                           "poly_mulr2_q8_0_fast_r8_4","poly_mulr2_q4_K_fast_r8_4",
+                           "poly_mulr2_q5_K_fast_r8_4","poly_mulr2_q6_K_fast_r8_4",
+                           "poly_mul_iq2_s_k1s","poly_mul_iq2_xs_k1s","poly_mul_iq3_xxs_k1s",
+                           "poly_mul_iq2_s_k1gs","poly_mul_iq2_xs_k1gs","poly_mul_iq3_xxs_k1gs"})
             gpu::metal::pipeline("poly_quantized",source.c_str(),k,error);
     }
     if(!is_apple10() && !k1_config().disabled) {

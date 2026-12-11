@@ -765,7 +765,7 @@ struct MmvqIdsGuSwiglu {
     std::size_t x_stride;
     int x_every;
     void* q8_out;
-    void* group_buf = nullptr; ///< optional kMmvqIdsGroupBytes scratch for GPU expert dedup (count <= 64)
+    void* group_buf = nullptr; ///< optional kMmvqIdsGroupBytes scratch for GPU expert dedup (count <= 256 Metal opt-in, <= 64 default/CUDA)
     bool group_ready = false;  ///< true if native_mmvq_ids_group() already filled group_buf for this ids array
 };
 bool native_mmvq_ids_gu_swiglu_q8_supported(int ggml_type);

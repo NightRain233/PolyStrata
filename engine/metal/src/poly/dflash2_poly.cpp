@@ -759,15 +759,35 @@ struct DFlash2Drafter::Impl {
             sizes[10] = size_t(ncols) * size_t(nb) * 4u;
         }
 
+        static const bool df2_mma = [] {
+            const char* v = std::getenv("STRATA_METAL_DF2_MMA");
+            return v != nullptr && std::strcmp(v, "1") == 0;
+        }();
         const char* kname = fmt == WeightQuant::kBF16 ? "df2_gemm_bf16"
                             : (fmt == WeightQuant::kQ4_0 ? "df2_gemm_q4" : "df2_gemm_q8");
+        uint32_t rows_per_tg = 4u;
+        if (df2_mma && fmt == WeightQuant::kQ8_0 && gpu::metal::optimize() && ncols >= 4 && ncols <= 8 &&
+            (n_in & 255) == 0 && total_rows >= 1024) {
+            bool all_mult8 = true;
+            for (int i = 0; i < n_mats; ++i) {
+                if ((mats[i]->n_out & 7) != 0) {
+                    all_mult8 = false;
+                    break;
+                }
+            }
+            if (all_mult8) {
+                const bool use64 = (total_rows >= 8192);
+                kname = use64 ? "df2_gemm_q8_mma64" : "df2_gemm_q8_mma32";
+                rows_per_tg = use64 ? 64u : 32u;
+            }
+        }
         if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
             uint64_t wb = 0;
             for (int i = 0; i < n_mats; ++i) wb += sizes[i * 3 + 0] + sizes[i * 3 + 1];
             gpu::metal::prof_push_hint({gpu::metal::ProfCat::DraftDs, wb,
                                         2ULL * uint64_t(ncols) * uint64_t(total_rows) * uint64_t(n_in)});
         }
-        run_df2(kname, a, st, {grid_div(total_rows, 4), 1, 1}, 128,
+        run_df2(kname, a, st, {grid_div(total_rows, rows_per_tg), 1, 1}, 128,
                 {a.p, fmt == WeightQuant::kBF16 ? 10u : 11u, true, nullptr, modes, sizes});
     }
 

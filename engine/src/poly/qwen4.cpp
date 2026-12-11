@@ -985,17 +985,23 @@ void Qwen4::load_block_drafter() {
                  !draft_vocab_ids_.empty() ? " (file)" : "", d->is_causal() ? 1 : 0,
                  df2_early_commit_ ? ", early_commit=1" : "", (double) d->vram_bytes() / 1048576.0, d->ms_capture);
     df2_ = std::move(d);
-#if !defined(STRATA_GPU_METAL)
     if (opt_.window > kSnapPlaces + 1) {
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
             const size_t extra = (size_t) (opt_.window - 1 - kSnapPlaces) * recurrent_floats() * sizeof(float);
+#if defined(STRATA_GPU_METAL)
+            static const bool allow_fs = [] {
+                const char* fs_env = std::getenv("STRATA_METAL_FULL_SNAPS");
+                return fs_env != nullptr && std::strcmp(fs_env, "1") == 0;
+            }();
+            if (allow_fs && free_b > extra + (size_t(1536) << 20)) full_snaps_ = true;
+#else
             if (free_b > extra + (size_t(1536) << 20)) full_snaps_ = true;
+#endif
         } else {
             (void) cudaGetLastError();
         }
     }
-#endif
 }
 
 size_t Qwen4::recurrent_floats() const {
@@ -1413,7 +1419,7 @@ void Qwen4::alloc_caches() {
         gr_lo_q8_ = dmalloc(8 * kernels::native_q8_1_bytes(hc_lr_), "GR lo Q8_1 scratch");
 #if defined(STRATA_GPU_METAL)
     if (opt_.metal_optimize && q4_metal_gr_fused_enabled()) {
-        const auto sc = q4_gr_fused_scratch_size(n_embd_, hc_, hc_lr_, 4);
+        const auto sc = q4_gr_fused_scratch_size(n_embd_, hc_, hc_lr_, 8);
         if (sc.part_floats > 0 && sc.ssg_floats > 0) {
             gr_fused_part_ = (float*) dmalloc(sc.part_floats * sizeof(float), "GR fused part");
             gr_fused_ssg_ = (float*) dmalloc(sc.ssg_floats * sizeof(float), "GR fused ssg");
@@ -1768,7 +1774,7 @@ bool Qwen4::try_gr_fused(const GrWeights& w, float* r_io, const float* block_out
                          float* out_mixed, void* out_xq, float* out_inj, int n) {
 #if !defined(STRATA_GPU_SYCL)
 #if defined(STRATA_GPU_METAL)
-    if (!opt_.metal_optimize || n < 1 || n > 4 || !gr_fused_part_ || !gr_fused_ssg_) return false;
+    if (!opt_.metal_optimize || n < 1 || n > 8 || !gr_fused_part_ || !gr_fused_ssg_) return false;
 #else
     // Eliminating standalone q4_gr_norm_kernel wins strongly for n=1..2 decode (where stock norm launches only
     // 4-8 blocks across the GPU); for n>=3 stock norm already saturates SMs and avoids redundant per-block norms.
@@ -1803,7 +1809,7 @@ bool Qwen4::try_gr_fused(const GrWeights& w, float* r_io, const float* block_out
 void Qwen4::gr_read(const GrWeights& w, const float* r_in, float* out_mixed, void* out_xq, float* out_inj, int n) {
 #if !defined(STRATA_GPU_SYCL)
 #if defined(STRATA_GPU_METAL)
-    if (opt_.metal_optimize && q4_metal_gr_fused_enabled() && n >= 1 && n <= 4 &&
+    if (opt_.metal_optimize && q4_metal_gr_fused_enabled() && n >= 1 && n <= 8 &&
 #else
     if (n >= 1 && n <= 8 && q4_gr_fused_enabled() &&
 #endif
@@ -1825,7 +1831,7 @@ void Qwen4::gr_read_after_write(const GrWeights& w, float* r_io, const float* bl
                                 float* out_mixed, void* out_xq, float* out_inj, int n) {
 #if !defined(STRATA_GPU_SYCL)
 #if defined(STRATA_GPU_METAL)
-    if (opt_.metal_optimize && q4_metal_gr_fused_enabled() && n >= 1 && n <= 4 &&
+    if (opt_.metal_optimize && q4_metal_gr_fused_enabled() && n >= 1 && n <= 8 &&
 #else
     if (n >= 1 && n <= 8 && q4_gr_fused_enabled() &&
 #endif
@@ -2217,10 +2223,36 @@ void Qwen4::stop_ple_warmer() {
 
 bool Qwen4::lin_mixed(const Dev* const* ws, float* const* ys, int count, int n) {
 #if defined(STRATA_GPU_METAL)
-    (void) ws;
-    (void) ys;
-    (void) count;
-    (void) n;
+    static const bool enabled = [] {
+        const char* v = std::getenv("STRATA_METAL_LIN_MIXED");
+        return v != nullptr && std::strcmp(v, "1") == 0;
+    }();
+    if (!enabled || !opt_.metal_optimize || !xq_ || n < 1 || n > 8 || count < 2 || count > 8) return false;
+    const int n_in = ws[0]->n_in;
+    const int t0 = (int) ws[0]->type;
+    kernels::NativeMmvqMany m{};
+    for (int i = 0; i < count; ++i) {
+        const Dev* w = ws[i];
+        if (!w || !w->p || w->type == kTypeF32 || w->type == kTypeBF16 || w->scale != 1.0f || w->n_in != n_in ||
+            (int) w->type != t0)
+            return false;
+        m.w[i] = w->p;
+        m.x_q8_1[i] = xq_;
+        m.y[i] = ys[i];
+        m.n_out[i] = w->n_out;
+    }
+    m.count = count;
+    if (n == 1) {
+        if (kernels::native_mmvq_many_fits(t0, m, n_in)) {
+            kernels::native_mmvq_many(t0, m, n_in, st_);
+            return true;
+        }
+        return false;
+    }
+    if (kernels::native_mmvq_many_rows_fits(t0, m, n_in, n)) {
+        kernels::native_mmvq_many_rows(t0, m, n_in, n, st_);
+        return true;
+    }
     return false;
 #else
     if (!xq_ || n < 1 || n > 8 || count < 2 || count > 8) return false;
@@ -3400,13 +3432,11 @@ void Qwen4::attn_basinkv(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
         float* ys5[5] = {qg_, kraw_, v_, idx_qraw_, idx_kraw_};
         if (lin_mixed(ws5, ys5, 5, n)) idx_proj_done = qkv_proj_done = true;
     }
-#if !defined(STRATA_GPU_METAL)
     if (!qkv_proj_done) {
         const Dev* ws3[3] = {&B.wq, &B.wk, &B.wv};
         float* ys3[3] = {qg_, kraw_, v_};
         qkv_proj_done = lin_mixed(ws3, ys3, 3, n);
     }
-#endif
     if (!qkv_proj_done) lin(B.wq, xn_, qg_, n, xq_);
     if (use_qsa_sel) {
         if (!idx_proj_done) lin_pair(B.idx_q_proj, B.idx_k_proj, xn_, idx_qraw_, idx_kraw_, n, xq_);
@@ -3549,13 +3579,30 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
     const bool use_qsa = B.idx_block > 0 && (at ? (room(n) > idx_top_k_) : (pos + n > qsa_dense_limit(B.idx_block)));
     // Always update QSA indexer raw ring and pooled keys (even while pos+n <= 2051) so later long context has all pools!
 #if defined(STRATA_GPU_METAL)
+    bool idx_proj_done = false;
+    bool qkv_proj_done = false;
     if (B.idx_block > 0) {
+        if (use_qsa) {
+            const Dev* ws5[5] = {&B.wq, &B.wk, &B.wv, &B.idx_q_proj, &B.idx_k_proj};
+            float* ys5[5] = {qg_, kraw_, v_, idx_qraw_, idx_kraw_};
+            if (lin_mixed(ws5, ys5, 5, n)) idx_proj_done = qkv_proj_done = true;
+        } else {
+            const Dev* ws4[4] = {&B.wq, &B.wk, &B.wv, &B.idx_k_proj};
+            float* ys4[4] = {qg_, kraw_, v_, idx_kraw_};
+            if (lin_mixed(ws4, ys4, 4, n)) idx_proj_done = qkv_proj_done = true;
+        }
+    }
+    if (!qkv_proj_done) {
+        const Dev* ws3[3] = {&B.wq, &B.wk, &B.wv};
+        float* ys3[3] = {qg_, kraw_, v_};
+        qkv_proj_done = lin_mixed(ws3, ys3, 3, n);
+    }
+    if (B.idx_block > 0 && !idx_proj_done) {
         if (use_qsa) lin_pair(B.idx_q_proj, B.idx_k_proj, xn_, idx_qraw_, idx_kraw_, n, nullptr);
         else lin(B.idx_k_proj, xn_, idx_kraw_, n);
     }
-    lin(B.wq, xn_, qg_, n, xq_);
+    if (!qkv_proj_done) lin(B.wq, xn_, qg_, n, xq_);
     if (B.idx_block > 0) idx_store_pool(B, S, pos, n);
-    const bool qkv_proj_done = false;
 #else
     bool idx_proj_done = false;
     bool qkv_proj_done = false;
@@ -3728,7 +3775,6 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
     const bool want_idx = (B.idx_block > 0 && !basinkv_on()) || use_qsa_sel;
     bool idx_proj_done = false;
     bool qkv_proj_done = false;
-#if !defined(STRATA_GPU_METAL)
     if (!store_only) {
         if (want_idx) {
             const Dev* ws5[5] = {&B.wq, &B.wk, &B.wv, &B.idx_q_proj, &B.idx_k_proj};
@@ -3741,7 +3787,6 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
             qkv_proj_done = lin_mixed(ws3, ys3, 3, n);
         }
     }
-#endif
     if (want_idx) {
         if (store_only) lin(B.idx_k_proj, xn_, idx_kraw_, n, xq_);
         else if (!idx_proj_done) lin_pair(B.idx_q_proj, B.idx_k_proj, xn_, idx_qraw_, idx_kraw_, n, xq_);

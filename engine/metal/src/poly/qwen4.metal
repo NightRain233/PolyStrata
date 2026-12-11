@@ -2122,6 +2122,23 @@ kernel void q4_shexp_gate_mul_kernel(constant Q4Args& a [[buffer(0)]],
     for (int i = int(tid); i < n_embd; i += 256) fo[i] *= g;
 }
 
+kernel void q4_shexp_gate_mul_v4_kernel(constant Q4Args& a [[buffer(0)]],
+                                        uint row [[threadgroup_position_in_grid]],
+                                        uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float part[8];
+    const int n_embd = a.n[0];
+    const int n4 = n_embd >> 2;
+    device const packed_float4* wg4 = reinterpret_cast<device const packed_float4*>(a.p[0]);
+    device const packed_float4* xn4 = reinterpret_cast<device const packed_float4*>(
+        static_cast<device const float*>(a.p[1]) + ulong(row) * ulong(n_embd));
+    device packed_float4* fo4 = reinterpret_cast<device packed_float4*>(
+        static_cast<device float*>(a.p[2]) + ulong(row) * ulong(n_embd));
+    float s = 0.0f;
+    for (int i = int(tid); i < n4; i += 256) s += dot(float4(wg4[i]), float4(xn4[i]));
+    const float g = q4_sig(block_sum_256(s, part, tid));
+    for (int i = int(tid); i < n4; i += 256) fo4[i] = packed_float4(float4(fo4[i]) * g);
+}
+
 // ---- 7. Fused GR Up-Projection + Sigmoid Gate + HC-4 Mean + Optional Q8_1 Quantization ----
 // Supports hc == 4, hc_lr == 256, rows in 1..8, n_embd % 32 == 0, w_type in {Q6_K (14), Q4_K (12), Q8_0 (8)}.
 // Supports direct FP32 lo (a.n[4] != 0, eliminating Q8_1 quantization of lo) or legacy Q8_1 lo (a.n[4] == 0).
@@ -3000,14 +3017,14 @@ static inline void q4_f16_dot_block32(device const half* row_p, uint blk,
 }
 
 // Kernel 1: TG-staged stream RMSNorm + 1-warp-per-row down(+inject) partial dots + deterministic ssg_buf on tg.x == 0.
-// Grid: {ceil(n_rows_this / (8 * ROWS_PER_WARP)), 4, 1}, Threads: 256 (8 SIMD groups).
+// Grid: {ceil(n_rows_this / (4 * ROWS_PER_WARP)), 4, 1}, Threads: 128 (4 SIMD groups, 8 outputs/TG -> 132 TGs for 260 rows).
 // Dynamic threadgroup(0): rows * n_embd * sizeof(half) bytes.
 template <int WTYPE, int MAX_T, bool APPLY, int ROWS_PER_WARP>
 kernel void q4_gr_fused_down_kernel(constant Q4Args& a [[buffer(0)]],
                                     threadgroup half4* s_xn4 [[threadgroup(0)]],
                                     uint2 tg [[threadgroup_position_in_grid]],
                                     uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup float s_part[8];
+    threadgroup float s_part[4];
 
     const int n_embd = a.n[0];
     const int hc_lr = a.n[2];
@@ -3041,10 +3058,10 @@ kernel void q4_gr_fused_down_kernel(constant Q4Args& a [[buffer(0)]],
         threadgroup half4* dst4 = s_xn4 + ulong(t) * ulong(n4);
 
         float ss = 0.0f;
-        if (n4 <= 1024u) {
+        if (n4 <= 512u) {
             float4 cached[4];
             uint k = 0u;
-            for (uint i4 = tid; i4 < n4; i4 += 256u, ++k) {
+            for (uint i4 = tid; i4 < n4; i4 += 128u, ++k) {
                 float4 v = float4(*reinterpret_cast<device const packed_float4*>(r_row + i4 * 4u));
                 if (APPLY) {
                     const float4 b = float4(*reinterpret_cast<device const packed_float4*>(bo_row + i4 * 4u));
@@ -3053,16 +3070,16 @@ kernel void q4_gr_fused_down_kernel(constant Q4Args& a [[buffer(0)]],
                 cached[k] = v;
                 ss += dot(v, v);
             }
-            const float total_ss = block_sum_256(ss, s_part, tid);
+            const float total_ss = block_sum_128(ss, s_part, tid);
             if (do_ss && tid == 0u) ssg_buf[ulong(t) * 4ul + ulong(c)] = total_ss;
             const float rs = rsqrt(total_ss / float(n_embd) + eps);
             k = 0u;
-            for (uint i4 = tid; i4 < n4; i4 += 256u, ++k) {
+            for (uint i4 = tid; i4 < n4; i4 += 128u, ++k) {
                 const float4 wn = float4(*reinterpret_cast<device const packed_float4*>(wn_c + i4 * 4u));
                 dst4[i4] = half4(clamp((cached[k] * rs) * wn, float4(-kHalfMax), float4(kHalfMax)));
             }
         } else {
-            for (uint i4 = tid; i4 < n4; i4 += 256u) {
+            for (uint i4 = tid; i4 < n4; i4 += 128u) {
                 float4 v = float4(*reinterpret_cast<device const packed_float4*>(r_row + i4 * 4u));
                 if (APPLY) {
                     const float4 b = float4(*reinterpret_cast<device const packed_float4*>(bo_row + i4 * 4u));
@@ -3070,10 +3087,10 @@ kernel void q4_gr_fused_down_kernel(constant Q4Args& a [[buffer(0)]],
                 }
                 ss += dot(v, v);
             }
-            const float total_ss = block_sum_256(ss, s_part, tid);
+            const float total_ss = block_sum_128(ss, s_part, tid);
             if (do_ss && tid == 0u) ssg_buf[ulong(t) * 4ul + ulong(c)] = total_ss;
             const float rs = rsqrt(total_ss / float(n_embd) + eps);
-            for (uint i4 = tid; i4 < n4; i4 += 256u) {
+            for (uint i4 = tid; i4 < n4; i4 += 128u) {
                 float4 v = float4(*reinterpret_cast<device const packed_float4*>(r_row + i4 * 4u));
                 if (APPLY) {
                     const float4 b = float4(*reinterpret_cast<device const packed_float4*>(bo_row + i4 * 4u));
@@ -3089,10 +3106,10 @@ kernel void q4_gr_fused_down_kernel(constant Q4Args& a [[buffer(0)]],
     // Phase 2: 1 SIMD group per output row (ROWS_PER_WARP rows/warp), reading s_xn4 from TG SRAM.
     const uint warp = tid >> 5u;
     const uint lane = tid & 31u;
-    constexpr int kRowsPerTg = 8 * ROWS_PER_WARP;
+    constexpr int kRowsPerTg = 4 * ROWS_PER_WARP;
 
     for (int ri = 0; ri < ROWS_PER_WARP; ++ri) {
-        const int lr = int(tg.x) * kRowsPerTg + ri * 8 + int(warp);
+        const int lr = int(tg.x) * kRowsPerTg + ri * 4 + int(warp);
         if (lr >= n_rows_this) break;
 
         float acc[MAX_T];
@@ -3308,12 +3325,12 @@ kernel void q4_gr_fused_down_kernel(constant Q4Args& a [[buffer(0)]],
 }
 
 #define Q4_GR_FUSED_DOWN_INST(name, wt) \
-    template [[host_name("q4_gr_fused_down_" #name "_r1_a0")]] kernel decltype(q4_gr_fused_down_kernel<wt, 1, false, 4>) q4_gr_fused_down_kernel<wt, 1, false, 4>; \
-    template [[host_name("q4_gr_fused_down_" #name "_r1_a1")]] kernel decltype(q4_gr_fused_down_kernel<wt, 1, true,  4>) q4_gr_fused_down_kernel<wt, 1, true,  4>; \
-    template [[host_name("q4_gr_fused_down_" #name "_r2_a0")]] kernel decltype(q4_gr_fused_down_kernel<wt, 2, false, 4>) q4_gr_fused_down_kernel<wt, 2, false, 4>; \
-    template [[host_name("q4_gr_fused_down_" #name "_r2_a1")]] kernel decltype(q4_gr_fused_down_kernel<wt, 2, true,  4>) q4_gr_fused_down_kernel<wt, 2, true,  4>; \
-    template [[host_name("q4_gr_fused_down_" #name "_r4_a0")]] kernel decltype(q4_gr_fused_down_kernel<wt, 4, false, 4>) q4_gr_fused_down_kernel<wt, 4, false, 4>; \
-    template [[host_name("q4_gr_fused_down_" #name "_r4_a1")]] kernel decltype(q4_gr_fused_down_kernel<wt, 4, true,  4>) q4_gr_fused_down_kernel<wt, 4, true,  4>;
+    template [[host_name("q4_gr_fused_down_" #name "_r1_a0")]] kernel decltype(q4_gr_fused_down_kernel<wt, 1, false, 2>) q4_gr_fused_down_kernel<wt, 1, false, 2>; \
+    template [[host_name("q4_gr_fused_down_" #name "_r1_a1")]] kernel decltype(q4_gr_fused_down_kernel<wt, 1, true,  2>) q4_gr_fused_down_kernel<wt, 1, true,  2>; \
+    template [[host_name("q4_gr_fused_down_" #name "_r2_a0")]] kernel decltype(q4_gr_fused_down_kernel<wt, 2, false, 2>) q4_gr_fused_down_kernel<wt, 2, false, 2>; \
+    template [[host_name("q4_gr_fused_down_" #name "_r2_a1")]] kernel decltype(q4_gr_fused_down_kernel<wt, 2, true,  2>) q4_gr_fused_down_kernel<wt, 2, true,  2>; \
+    template [[host_name("q4_gr_fused_down_" #name "_r4_a0")]] kernel decltype(q4_gr_fused_down_kernel<wt, 4, false, 2>) q4_gr_fused_down_kernel<wt, 4, false, 2>; \
+    template [[host_name("q4_gr_fused_down_" #name "_r4_a1")]] kernel decltype(q4_gr_fused_down_kernel<wt, 4, true,  2>) q4_gr_fused_down_kernel<wt, 4, true,  2>;
 Q4_GR_FUSED_DOWN_INST(q4_K, 12)
 Q4_GR_FUSED_DOWN_INST(q8_0, 8)
 Q4_GR_FUSED_DOWN_INST(q6_K, 14)
@@ -3321,25 +3338,25 @@ Q4_GR_FUSED_DOWN_INST(bf16, 30)
 Q4_GR_FUSED_DOWN_INST(f16,  1)
 #undef Q4_GR_FUSED_DOWN_INST
 
-// Kernel 2: Sum part_buf across 4 streams -> TG lo[t, 0..255] + optional out_inj (tg == 0),
+// Kernel 2: Sum part_buf across 4 streams -> TG lo[0..255] + optional out_inj (tg.x == 0, per-row t = tg.y),
 // up GEMV across all 4 streams, deferred r_io residual write (if apply), gated mean -> out_mixed + optional Q8_1.
-// Grid: {n_embd / 32, 1, 1}, Threads: 256 (8 SIMD groups = 32 channels x 8 lanes/channel).
-template <int WTYPE, bool QUANT, int MAXR>
+// Grid: {n_embd / 32, rows, 1}, Threads: 256 (8 SIMD groups = 32 channels x 8 lanes/channel, 1 row/TG for high occupancy).
+template <int WTYPE, bool QUANT>
 kernel void q4_gr_fused_up_kernel(constant Q4Args& a [[buffer(0)]],
-                                  uint tg [[threadgroup_position_in_grid]],
+                                  uint2 tg [[threadgroup_position_in_grid]],
                                   uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup float4 slo4[MAXR][64];
-    threadgroup float slo_sum16[WTYPE == 12 ? MAXR : 1][16];
-    threadgroup float out_blk[MAXR][32];
-    threadgroup float4 s_rs[MAXR];
-    threadgroup float4 s_gw[MAXR];
+    threadgroup float4 slo4[1][64];
+    threadgroup float slo_sum16[1][16];
+    threadgroup float out_blk[32];
+    threadgroup float4 s_rs;
+    threadgroup float4 s_gw;
 
     const int n_embd = a.n[0];
     const int hc_lr = a.n[2];
-    const int rows = a.n[3];
     const int n_out = a.n[4];
     const float eps = a.f[0];
-    const int c0 = int(tg) * 32;
+    const int c0 = int(tg.x) * 32;
+    const uint t = tg.y;
 
     device const uchar* w_up = static_cast<device const uchar*>(a.p[0]);
     device const float* part_buf = static_cast<device const float*>(a.p[1]);
@@ -3352,40 +3369,36 @@ kernel void q4_gr_fused_up_kernel(constant Q4Args& a [[buffer(0)]],
     device float* out_inj = static_cast<device float*>(a.p[9]);
     const bool apply = (block_out != nullptr);
 
-    // Step 0: Load ssg_buf -> rs[t] = rsqrt(ssg / n_embd + eps), and optional prev_inj -> gw[t].
-    if (tid < uint(rows)) {
-        const float4 ss4 = float4(*reinterpret_cast<device const packed_float4*>(ssg_buf + ulong(tid) * 4ul));
-        s_rs[tid] = rsqrt(ss4 / float(n_embd) + float4(eps));
+    // Step 0: Load ssg_buf[t] -> rs = rsqrt(ssg / n_embd + eps), and optional prev_inj[t] -> gw.
+    if (tid == 0u) {
+        const float4 ss4 = float4(*reinterpret_cast<device const packed_float4*>(ssg_buf + ulong(t) * 4ul));
+        s_rs = rsqrt(ss4 / float(n_embd) + float4(eps));
         if (apply) {
-            const float4 pi4 = float4(*reinterpret_cast<device const packed_float4*>(prev_inj + ulong(tid) * 4ul));
-            s_gw[tid] = 2.0f * q4_sig4(pi4 * 0.25f);
+            const float4 pi4 = float4(*reinterpret_cast<device const packed_float4*>(prev_inj + ulong(t) * 4ul));
+            s_gw = 2.0f * q4_sig4(pi4 * 0.25f);
         }
     }
 
-    // Step 1: Sum rs-scaled part_buf across 4 streams -> lo[t, 0..255] in TG memory (and out_inj on tg == 0).
-#pragma clang loop unroll(full)
-    for (int t = 0; t < MAXR; ++t) {
-        if (MAXR > 2 && t >= rows) break;
+    // Step 1: Sum rs-scaled part_buf across 4 streams -> lo[0..255] in TG memory (and out_inj on tg.x == 0).
+    {
         const float4 p4 = float4(*reinterpret_cast<device const packed_float4*>(
             part_buf + (ulong(t) * ulong(n_out) + ulong(tid)) * 4ul));
         const float v = ((p4.x + p4.y) + (p4.z + p4.w)) * 0.25f;
         const float y = v * q4_sig(v);
-        reinterpret_cast<threadgroup float*>(slo4[t])[tid] = y;
+        reinterpret_cast<threadgroup float*>(slo4[0])[tid] = y;
         if (WTYPE == 12) {
             float s16 = y;
             s16 += simd_shuffle_xor(s16, 8u);
             s16 += simd_shuffle_xor(s16, 4u);
             s16 += simd_shuffle_xor(s16, 2u);
             s16 += simd_shuffle_xor(s16, 1u);
-            if ((tid & 15u) == 0u) slo_sum16[t][tid >> 4u] = s16;
+            if ((tid & 15u) == 0u) slo_sum16[0][tid >> 4u] = s16;
         }
     }
-    if (tg == 0u && out_inj != nullptr && tid < uint(rows * 4)) {
-        const uint t = tid >> 2u;
-        const uint j = tid & 3u;
+    if (tg.x == 0u && out_inj != nullptr && tid < 4u) {
         const float4 p4 = float4(*reinterpret_cast<device const packed_float4*>(
-            part_buf + (ulong(t) * ulong(n_out) + ulong(hc_lr) + ulong(j)) * 4ul));
-        out_inj[tid] = (p4.x + p4.y) + (p4.z + p4.w);
+            part_buf + (ulong(t) * ulong(n_out) + ulong(hc_lr) + ulong(tid)) * 4ul));
+        out_inj[ulong(t) * 4ul + ulong(tid)] = (p4.x + p4.y) + (p4.z + p4.w);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -3394,89 +3407,70 @@ kernel void q4_gr_fused_up_kernel(constant Q4Args& a [[buffer(0)]],
     const uint lid = tid & 7u;
     const int col = c0 + int(ch);
 
-    float my_gate[MAXR];
-#pragma clang loop unroll(full)
-    for (int t = 0; t < MAXR; ++t) my_gate[t] = 0.0f;
-
+    float my_gate = 0.0f;
     for (uint s = 0u; s < 4u; ++s) {
         const ulong r = ulong(s) * ulong(n_embd) + ulong(col);
-        float part[MAXR];
-#pragma clang loop unroll(full)
-        for (int t = 0; t < MAXR; ++t) part[t] = 0.0f;
+        float part[1] = {0.0f};
 
         if (WTYPE == 14) {
             device const q4_block_q6_K* b = reinterpret_cast<device const q4_block_q6_K*>(w_up) + r;
-            q4_q6k_dot_slice8<MAXR>(b, lid >> 2u, lid & 3u, slo4, rows, part);
+            q4_q6k_dot_slice8<1>(b, lid >> 2u, lid & 3u, slo4, 1, part);
         } else if (WTYPE == 12) {
             device const q4_block_q4_K* b = reinterpret_cast<device const q4_block_q4_K*>(w_up) + r;
             const uint j = lid >> 1u, h = lid & 1u;
             float dl_lo, ml_lo, dl_hi, ml_hi;
             q4_k4_hdr_decode(b, j, dl_lo, ml_lo, dl_hi, ml_hi);
-            q4_q4k_dot_slice16<MAXR>(b, j, h, dl_lo, ml_lo, dl_hi, ml_hi, slo4, slo_sum16, rows, part);
+            q4_q4k_dot_slice16<1>(b, j, h, dl_lo, ml_lo, dl_hi, ml_hi, slo4, slo_sum16, 1, part);
         } else if (WTYPE == 8) {
             device const q4_block_q8_0* br = reinterpret_cast<device const q4_block_q8_0*>(w_up) + r * 8ul;
-            q4_q80_dot_block<MAXR>(br + lid, lid, slo4, rows, part);
+            q4_q80_dot_block<1>(br + lid, lid, slo4, 1, part);
         } else if (WTYPE == 30) {
             device const ushort* br = reinterpret_cast<device const ushort*>(w_up) + r * 256ul;
-            q4_bf16_dot_block32<MAXR>(br, lid, slo4, rows, part);
+            q4_bf16_dot_block32<1>(br, lid, slo4, 1, part);
         } else {  // WTYPE == 1 (F16)
             device const half* br = reinterpret_cast<device const half*>(w_up) + r * 256ul;
-            q4_f16_dot_block32<MAXR>(br, lid, slo4, rows, part);
+            q4_f16_dot_block32<1>(br, lid, slo4, 1, part);
         }
 
-#pragma clang loop unroll(full)
-        for (int t = 0; t < MAXR; ++t) {
-            float p = part[t];
-            p += simd_shuffle_xor(p, 4u);
-            p += simd_shuffle_xor(p, 2u);
-            p += simd_shuffle_xor(p, 1u);
-            if (lid == s) my_gate[t] = p;
-        }
+        float p = part[0];
+        p += simd_shuffle_xor(p, 4u);
+        p += simd_shuffle_xor(p, 2u);
+        p += simd_shuffle_xor(p, 1u);
+        if (lid == s) my_gate = p;
     }
 
     // Step 2b: Parallel 4-lane deferred r_io residual write (if apply), on-the-fly xn, sigmoid(gate), HC-4 mean.
     if (lid < 4u) {
         const float wn_val = w_norm[ulong(lid) * ulong(n_embd) + ulong(col)];
-#pragma clang loop unroll(full)
-        for (int t = 0; t < MAXR; ++t) {
-            if (MAXR <= 2 || t < rows) {
-                const ulong r_idx = (ulong(t) * 4ul + ulong(lid)) * ulong(n_embd) + ulong(col);
-                float rv = r_io[r_idx];
-                if (apply) {
-                    const float bo_v = block_out[ulong(t) * ulong(n_embd) + ulong(col)];
-                    rv = fma(bo_v, s_gw[t][lid], rv);
-                    r_io[r_idx] = rv;
-                }
-                const float xv = rv * s_rs[t][lid] * wn_val;
-                float v = xv * q4_sig(my_gate[t]);
-                v += simd_shuffle_xor(v, 2u);
-                v += simd_shuffle_xor(v, 1u);
-                if (lid == 0u) out_blk[t][ch] = v * 0.25f;
-            }
+        const ulong r_idx = (ulong(t) * 4ul + ulong(lid)) * ulong(n_embd) + ulong(col);
+        float rv = r_io[r_idx];
+        if (apply) {
+            const float bo_v = block_out[ulong(t) * ulong(n_embd) + ulong(col)];
+            rv = fma(bo_v, s_gw[lid], rv);
+            r_io[r_idx] = rv;
         }
+        const float xv = rv * s_rs[lid] * wn_val;
+        float v = xv * q4_sig(my_gate);
+        v += simd_shuffle_xor(v, 2u);
+        v += simd_shuffle_xor(v, 1u);
+        if (lid == 0u) out_blk[ch] = v * 0.25f;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // Step 3: Write out_mixed[t, c0..c0+31] and (if QUANT) quantize directly to Q8_1 with zero atomics/fences.
-    const uint warp = tid >> 5u;
-    const uint lane = tid & 31u;
-    if (int(warp) < rows) {
-        const float v = out_blk[warp][lane];
-        out_mixed[ulong(warp) * ulong(n_embd) + ulong(c0) + ulong(lane)] = v;
+    if (tid < 32u) {
+        const float v = out_blk[tid];
+        out_mixed[ulong(t) * ulong(n_embd) + ulong(c0) + ulong(tid)] = v;
         if (QUANT) {
-            device uchar* q_row = static_cast<device uchar*>(a.p[8]) + ulong(warp) * ulong(n_embd >> 5) * 36ul;
-            q8_put(q_row, c0 + int(lane), v);
+            device uchar* q_row = static_cast<device uchar*>(a.p[8]) + ulong(t) * ulong(n_embd >> 5) * 36ul;
+            q8_put(q_row, c0 + int(tid), v);
         }
     }
 }
 
 #define Q4_GR_FUSED_UP_INST(name, wt) \
-    template [[host_name("q4_gr_fused_up_" #name "_r1_0")]] kernel decltype(q4_gr_fused_up_kernel<wt, false, 1>) q4_gr_fused_up_kernel<wt, false, 1>; \
-    template [[host_name("q4_gr_fused_up_" #name "_r1_1")]] kernel decltype(q4_gr_fused_up_kernel<wt, true,  1>) q4_gr_fused_up_kernel<wt, true,  1>; \
-    template [[host_name("q4_gr_fused_up_" #name "_r2_0")]] kernel decltype(q4_gr_fused_up_kernel<wt, false, 2>) q4_gr_fused_up_kernel<wt, false, 2>; \
-    template [[host_name("q4_gr_fused_up_" #name "_r2_1")]] kernel decltype(q4_gr_fused_up_kernel<wt, true,  2>) q4_gr_fused_up_kernel<wt, true,  2>; \
-    template [[host_name("q4_gr_fused_up_" #name "_r4_0")]] kernel decltype(q4_gr_fused_up_kernel<wt, false, 4>) q4_gr_fused_up_kernel<wt, false, 4>; \
-    template [[host_name("q4_gr_fused_up_" #name "_r4_1")]] kernel decltype(q4_gr_fused_up_kernel<wt, true,  4>) q4_gr_fused_up_kernel<wt, true,  4>;
+    template [[host_name("q4_gr_fused_up_" #name "_r1_0")]] kernel decltype(q4_gr_fused_up_kernel<wt, false>) q4_gr_fused_up_kernel<wt, false>; \
+    template [[host_name("q4_gr_fused_up_" #name "_r1_1")]] kernel decltype(q4_gr_fused_up_kernel<wt, true>)  q4_gr_fused_up_kernel<wt, true>;
 Q4_GR_FUSED_UP_INST(q4_K, 12)
 Q4_GR_FUSED_UP_INST(q8_0, 8)
 Q4_GR_FUSED_UP_INST(q6_K, 14)

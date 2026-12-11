@@ -903,9 +903,16 @@ void q4_shexp_gate_mul(const float* w_gate, const float* xn, float* fo, int n_em
         gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem, w_b + row_b * 3ULL,
                                     3ULL * uint64_t(rows) * uint64_t(n_embd)});
     }
+    static const bool m5_decode = [] {
+        const char* v = std::getenv("STRATA_METAL_M5_DECODE");
+        return v != nullptr && std::strcmp(v, "1") == 0;
+    }();
     const gpu::metal::Access modes[3] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::RW};
     const size_t sizes[3] = {w_b, row_b, row_b};
-    run("q4_shexp_gate_mul_kernel", a, stream, {uint32_t(rows), 1, 1}, 256, {a.p, 3, true, nullptr, modes, sizes});
+    const char* kname = (m5_decode && gpu::metal::optimize() && (n_embd & 3) == 0)
+                            ? "q4_shexp_gate_mul_v4_kernel"
+                            : "q4_shexp_gate_mul_kernel";
+    run(kname, a, stream, {uint32_t(rows), 1, 1}, 256, {a.p, 3, true, nullptr, modes, sizes});
 }
 
 bool q4_gr_up_gate_mean_quant(int w_type, const void* w_up, const void* lo_xq, const float* lo_f32,
@@ -1144,10 +1151,11 @@ bool q4_metal_gr_fused_enabled() noexcept {
 
 Q4GrFusedScratch q4_gr_fused_scratch_size(int n_embd, int hc, int hc_lr, int max_rows) noexcept {
     Q4GrFusedScratch s{};
-    if (n_embd <= 0 || (n_embd % 32) != 0 || hc != 4 || hc_lr != 256 || max_rows < 1 || max_rows > 4)
+    if (n_embd <= 0 || (n_embd % 32) != 0 || hc != 4 || hc_lr != 256 || max_rows < 1 || max_rows > 8)
         return s;
-    s.part_floats = size_t(max_rows) * size_t(hc_lr + hc) * size_t(hc);
-    s.ssg_floats = size_t(max_rows) * size_t(hc);
+    const size_t chunk = size_t(std::min(max_rows, 4));
+    s.part_floats = chunk * size_t(hc_lr + hc) * size_t(hc);
+    s.ssg_floats = chunk * size_t(hc);
     return s;
 }
 
@@ -1166,7 +1174,7 @@ bool q4_gr_fused_read(int w_down_type, const void* w_down,
                       float* ssg_buf,
                       int n_embd, int hc, int hc_lr, int rows, float eps,
                       void* stream) {
-    if (rows < 1 || rows > 4 || hc != 4 || hc_lr != 256 || n_embd <= 0 || (n_embd % 32) != 0)
+    if (rows < 1 || rows > 8 || hc != 4 || hc_lr != 256 || n_embd <= 0 || (n_embd % 32) != 0)
         return false;
     if (!w_down || !w_up || !r_io || !w_norm || !out_mixed || !part_buf || !ssg_buf)
         return false;
@@ -1198,7 +1206,7 @@ bool q4_gr_fused_read(int w_down_type, const void* w_down,
         return false;
 
     // Dynamic threadgroup memory for Kernel 1: chunk_rows * n_embd * sizeof(half) + 64 B s_part <= 32 KiB.
-    // Cap chunk size dynamically so larger n_embd (e.g. 4096 -> max_chunk=3) still succeeds for rows=1..4.
+    // Cap chunk size dynamically so larger n_embd (e.g. 4096 -> max_chunk=3) still succeeds for rows=1..8.
     const size_t row_tg_bytes = size_t(n_embd) * sizeof(uint16_t);
     const int tg_max_rows = int((32768ULL - 64ULL) / row_tg_bytes);
     if (tg_max_rows < 1)
@@ -1267,7 +1275,7 @@ bool q4_gr_fused_read(int w_down_type, const void* w_down,
                 gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::W};
             const size_t sizes[8] = {w0_b, w1_b, r_b, bo_b, apply ? inj_b : 0ULL, wn_b, part_b,
                                      write_ssg ? ssg_b : 0ULL};
-            run(kname.c_str(), a, stream, {grid_div(size_t(n_rows_this), 32u), 4u, 1u}, 256u,
+            run(kname.c_str(), a, stream, {grid_div(size_t(n_rows_this), 8u), 4u, 1u}, 128u,
                 {refs, 8u, true, nullptr, modes, sizes}, down_tg_bytes);
         };
 
@@ -1281,7 +1289,8 @@ bool q4_gr_fused_read(int w_down_type, const void* w_down,
         }
 
         // Kernel 2: fused scale/reduce -> TG lo + out_inj + w_up GEMV + optional r_io write + gated mean + optional Q8_1
-        const std::string kname2 = std::string("q4_gr_fused_up_") + up_name + rsuf + (xq_chunk ? "_1" : "_0");
+        // Dispatched with grid.y = m (1 row/TG) for high occupancy (64*m TGs) and 4x lower register pressure.
+        const std::string kname2 = std::string("q4_gr_fused_up_") + up_name + "_r1" + (xq_chunk ? "_1" : "_0");
         Q4Args a2;
         a2.p[0] = w_up;
         a2.p[1] = part_buf;
@@ -1315,7 +1324,7 @@ bool q4_gr_fused_read(int w_down_type, const void* w_down,
             gpu::metal::Access::W, gpu::metal::Access::W, gpu::metal::Access::W};
         const size_t sizes2[10] = {up_b, part_b, ssg_b, r_b, bo_b, apply ? inj_b : 0ULL, wn_b,
                                    out_b, xq_b, need_inj ? inj_b : 0ULL};
-        run(kname2.c_str(), a2, stream, {uint32_t(n_embd / 32), 1u, 1u}, 256u,
+        run(kname2.c_str(), a2, stream, {uint32_t(n_embd / 32), uint32_t(m), 1u}, 256u,
             {refs2, 10u, true, nullptr, modes2, sizes2});
     }
     return true;
