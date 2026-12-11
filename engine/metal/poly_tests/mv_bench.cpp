@@ -258,8 +258,9 @@ int main(int argc,char** argv){
         // MoE k1 (count=8, [512->2048] down & [2048->512] gate/up)
         std::printf("\n%-10s %-20s %8s %8s %9s %9s %7s\n",
                     "type","moe shape","opt0 us","opt1 us","opt0 GB/s","opt1 GB/s","check");
-        for(int type:{17,22,18,12}){
+        for(int type:{17,22,18,12,21,16}){
             if(!want_type(type)) continue;
+            if((type==21 || type==16) && !strata::poly::native_mmvq_ids_gu_swiglu_q8_supported(type)) continue;
             struct MoeCase{const char* tag;int ni,no,count;};
             const MoeCase mcs[]={
                 {"k1 512->2048 c=8",512,2048,8},
