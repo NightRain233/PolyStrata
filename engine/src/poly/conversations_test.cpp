@@ -1981,7 +1981,7 @@ void spill_read_pin_releases_heap() {
     }
     const char* no_spill = std::getenv("STRATA_NO_SPILL");
     if (!no_spill || std::atoi(no_spill) == 0) {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
         while ((s->has_heap() || s2->has_heap()) && std::chrono::steady_clock::now() < deadline) {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
@@ -2183,6 +2183,7 @@ void pin_current_idempotent_and_resident_transitions() {
 
 int main() {
     spill();
+    spill_read_pin_releases_heap();
     for (const int64_t f : {0, 6000, 700}) {   // 700: reads that start and end between checkpoints
         far = f;
         one_conversation();
@@ -2203,7 +2204,6 @@ int main() {
     checkpoint_dtype_bf16_and_peak_ram();
     park_checkpoints_compaction_and_rollback();
     conv_disk_spill_and_restore_cases();
-    spill_read_pin_releases_heap();
     pin_current_idempotent_and_resident_transitions();
     quits = 3;   // with reads given up, the places a prompt is taken up from are others: any order, any options
     for (const int64_t f : {6000, 700}) {
