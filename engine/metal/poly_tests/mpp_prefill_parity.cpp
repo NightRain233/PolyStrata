@@ -364,8 +364,10 @@ int test_moe_mpp(g::Stream s, std::mt19937& rng) {
                         "poly_moe_mpp Q5_K+Q8_0 n=128 MS=4 wide TN");
     bad += run_moe_case(s, rng, 21 /*IQ3_S*/, 23 /*IQ4_XS*/, 256, 8, 256, 256, 300, inf, false, false, false,
                         "poly_moe_mpp IQ3_S+IQ4_XS n=300 multi-block");
-    bad += run_moe_case(s, rng, 8 /*Q8_0*/, 8 /*Q8_0*/, 64, 4, 256, 272, 24, 2.0f, true, false, false,
-                        "poly_moe_mpp Q8_0 odd n_ff=272 clamp=2.0");
+    // n_ff must stay a multiple of the down type's block (32 for Q8_0): 272 made ggml_quantize_chunk read past
+    // the row and SIGSEGV. 288 = 9 blocks keeps the odd (non-power-of-two, not a multiple of 64) tail tile.
+    bad += run_moe_case(s, rng, 8 /*Q8_0*/, 8 /*Q8_0*/, 64, 4, 256, 288, 24, 2.0f, true, false, false,
+                        "poly_moe_mpp Q8_0 odd n_ff=288 clamp=2.0");
     bad += run_moe_case(s, rng, 12 /*Q4_K*/, 12 /*Q4_K*/, 64, 8, 256, 256, 8, inf, true, true, true,
                         "poly_moe_mpp_verify_run Q4_K n=8 graph");
     return bad;
