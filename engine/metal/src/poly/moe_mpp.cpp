@@ -207,7 +207,9 @@ struct MoeMppScratch {
     // nothing in flight still reads it; and an allocation a recorded graph's dispatch names stays held by that graph
     // (the runtime disposes it only when the graph lets go).  While `stream` is capturing, the old buffers stay in
     // `retired` and are freed at the next call outside a capture.  Growth happens a few times a process.
-    void* ensure(size_t need, void* stream) {
+    // may_sync=false (the verify hook, which can run inside a doorbell step whose encodeWait a synchronize_all would
+    // deadlock against) only retires; a later prompt pass (may_sync) frees them.
+    void* ensure(size_t need, void* stream, bool may_sync) {
         std::lock_guard<std::mutex> lk(mu);
         if (need > bytes) {
             void* next = nullptr;
@@ -216,7 +218,7 @@ struct MoeMppScratch {
             buf = next;
             bytes = need;
         }
-        if (!retired.empty() && !gpu::stream_capturing(static_cast<gpu::Stream>(stream))) {
+        if (may_sync && !retired.empty() && !gpu::stream_capturing(static_cast<gpu::Stream>(stream))) {
             for (void* p : retired) gpu::free_device(p);
             retired.clear();
         }
@@ -277,7 +279,8 @@ static size_t align256(size_t n) { return (n + 255ULL) & ~255ULL; }
 bool run_moe_mpp_chunk(const void* const* table, int gu_type, int d_type,
                        size_t up_off, size_t down_off, int n_expert, int n_used,
                        int n_embd, int n_ff, int n, float clamp_limit,
-                       const float* xn, const int32_t* ids, float* dx, void* stream, bool tg) {
+                       const float* xn, const int32_t* ids, float* dx, void* stream, bool tg,
+                       bool may_sync) {
     const int64_t n_ent64 = int64_t(n) * int64_t(n_used);
     if (n_ent64 <= 0 || n_ent64 > 65536) return false;
     const uint32_t n_ent = uint32_t(n_ent64);
@@ -300,7 +303,7 @@ bool run_moe_mpp_chunk(const void* const* table, int gu_type, int d_type,
     const size_t hs_b = align256(size_t(max_rows) * size_t(n_ff) * sizeof(uint16_t));
     const size_t total_b = bcnt_b + boff_b + eoff_b + tiles_b + meta_b + stok_b + sent_b + xs_b + hs_b;
 
-    uint8_t* base = static_cast<uint8_t*>(moe_mpp_scratch().ensure(total_b, stream));
+    uint8_t* base = static_cast<uint8_t*>(moe_mpp_scratch().ensure(total_b, stream, may_sync));
     if (!base) return false;
     size_t off = 0;
     auto take = [&](size_t sz) -> void* { void* p = base + off; off += sz; return p; };
@@ -614,7 +617,7 @@ bool metal_moe_mpp_run(const void* const* table, int gu_type, int d_type,
                                              xn + size_t(off) * size_t(n_embd),
                                              ids + size_t(off) * size_t(n_used),
                                              dx + size_t(off) * size_t(n_used) * size_t(n_embd), stream,
-                                             metal_detail::moe_mpp_tg_enabled())) {
+                                             metal_detail::moe_mpp_tg_enabled(), /*may_sync=*/true)) {
             return false;
         }
     }
@@ -635,7 +638,8 @@ bool metal_moe_mpp_verify_run(const void* const* table, int gu_type, int d_type,
     if (!gi || !di || (n_embd % gi->blck) != 0 || (n_ff % di->blck) != 0) return false;
 
     return metal_detail::run_moe_mpp_chunk(table, gu_type, d_type, up_off, down_off, n_expert, n_used,
-                                           n_embd, n_ff, n, clamp_limit, xn, ids, dx, stream, false);
+                                           n_embd, n_ff, n, clamp_limit, xn, ids, dx, stream, false,
+                                           /*may_sync=*/false);
 }
 
 }  // namespace strata::poly
