@@ -65,6 +65,14 @@ struct HasRawStateApi<T, std::void_t<
     decltype(std::declval<const T&>().pack_state_take(static_cast<uint8_t*>(nullptr)))
 >> : std::true_type {};
 
+/// Engines that must promise resources before save_rows() (the paged BasinKV pool on Metal).
+template<class T, class = void>
+struct HasPrepareSaveRows : std::false_type {};
+
+template<class T>
+struct HasPrepareSaveRows<T, std::void_t<decltype(std::declval<T&>().prepare_save_rows(int64_t{}))>>
+    : std::true_type {};
+
 /// Engines with BasinKV copy-on-write prefix snapshots (--basinkv-pool-mib / --basinkv-paged on Metal).
 template<class T, class = void>
 struct HasCowPrefixApi : std::false_type {};
@@ -1410,6 +1418,7 @@ private:
                 dehydrate_auto_entry(*it);
                 ++it;
             } else {
+                cow_release(it->cow_id);   // the engine's own records of the snapshot (Qwen4's --basinkv-qsa keys)
                 it->cow_id = 0;
                 it = auto_prefixes_.erase(it);
             }
@@ -1431,8 +1440,9 @@ private:
         const size_t budget = (size_t) o_.auto_prefix_mib << 20;
         const auto& auto_admit = o_.auto_prefix_admit ? o_.auto_prefix_admit : o_.admit;
         if (cow > budget || (auto_admit && !auto_admit(cow)) || !fit_auto_pins(cur_blobs, cow, keep_ptr)) {
+            // No room for the snapshot: the host copy is tried instead (it is measured against the same limits).
             cow_release(cid);
-            return Restored::memory;
+            return Restored::other;
         }
         Slot in;
         in.seq.assign(s.seq.begin(), s.seq.begin() + (std::ptrdiff_t) at);
@@ -2386,6 +2396,13 @@ private:
         if (o_.park_mib < 1 || o_.park_slots < 1 || s.marks.empty() || s.marks.back().pos < o_.park_min) return false;
         const Clock::time_point t0 = Clock::now();
         const int64_t end = s.marks.back().pos, from = saved(s);
+        if constexpr (detail::HasPrepareSaveRows<E>::value) {
+            // The engine cannot save the rows (its paged cold pool is short): not kept, as if evicted.
+            if (from < end && !e_.prepare_save_rows(end)) {
+                say("skipped", end, t0, slots_.size());
+                return false;
+            }
+        }
         cut(s, end);
         std::vector<Checkpoint> saved_marks;
         bool trimmed = false;

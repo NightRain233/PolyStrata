@@ -45,6 +45,19 @@ struct BasinKvPoolExhausted : public std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
+/// A GPU commit found the paged pool empty and dropped a sealed block: the rows of the sequences in
+/// `seqs` (the tags their pools were given with BasinKvPool::set_seq_tag()) are lost and those
+/// sequences must start again empty. Other sequences are intact. `before_change` is true when it was
+/// reported before the operation that saw it changed any state (a reservation).
+struct BasinKvBlockLost : public std::runtime_error {
+    std::vector<int32_t> seqs;
+    bool before_change = false;
+    explicit BasinKvBlockLost(std::vector<int32_t> lost, bool before = false)
+        : std::runtime_error("BasinKV paged cold pool lost a block of a sequence during GPU decode (a reservation "
+                             "was too small); that sequence starts again"),
+          seqs(std::move(lost)), before_change(before) {}
+};
+
 enum class BasinIndexMode : int32_t {
     kQuestInt8  = 0,  ///< Shrunk-Box INT8 Quest index (2*D + 8 B/block)
     kSphereInt4 = 1,  ///< Fused INT4 WHT SphereIndex (D/2 + 8 B/block, D in {64,128,192,256,320,512})
@@ -255,6 +268,9 @@ public:
     /// Drop a CoW snapshot and its block references. No-op for an unknown id.
     void   release_prefix(uint64_t id, void* stream = nullptr);
     bool   evict_lru_prefix(void* stream = nullptr);
+    /// Test hook: the `n`-th eager decode commit from now that needs a fresh block finds the pool empty
+    /// (as an undersized reservation would), so its pool reports BasinKvBlockLost. 0 = off.
+    void   test_fail_commit_after(int32_t n) noexcept;
     /// Refcounts recomputed from every attached pool's block tables and every snapshot.
     Accounting verify(void* stream = nullptr);
 
@@ -287,6 +303,12 @@ public:
     /// layer (exact from host lengths; L * ceil(tokens / B) + L when device lengths are not synced).
     /// 0 when not paged.
     int32_t blocks_needed(int32_t tokens) const noexcept;
+    /// Upper bound of new physical blocks this pool may take for every layer (including one that lags,
+    /// such as an MTP layer padded to the position) to reach `end_len` rows, plus a copy of a shared
+    /// open block per layer. 0 when not paged.
+    int32_t blocks_needed_to(int32_t end_len) const noexcept;
+    /// The tag BasinKvBlockLost reports for this pool (the model's sequence index).
+    void set_seq_tag(int32_t tag) noexcept;
     /// Paged only: snapshot this sequence's state (block references, hot slab, index, page tables)
     /// as a CoW prefix of `prefix_len` tokens. Returns the snapshot id (0 when not paged).
     uint64_t capture_prefix_cow(int32_t prefix_len, void* main_stream = nullptr);
@@ -436,6 +458,8 @@ public:
     uint64_t read_admitted_count(int32_t layer, void* stream = nullptr);
 
 private:
+    // Paged only: snapshot the whole current state, recorded as a prefix of `prefix_len` tokens.
+    uint64_t capture_raw_cow(int32_t prefix_len, void* main_stream);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

@@ -307,19 +307,26 @@ void test_paged_exhaustion_and_eviction() {
     store->reserve(20, nullptr);  // 40 - 32 = 8 free -> evicting s1 (LRU, 20 blocks) is enough
     expect_true(!store->has_prefix(s1) && store->has_prefix(s2), "P4 reserve evicted the LRU snapshot only");
     expect_throws<BasinKvPoolExhausted>([&] { store->reserve(41, nullptr); }, "P4 reserve beyond capacity throws");
-    expect_true(!store->has_prefix(s2), "P4 eviction ran before the throw");
+    expect_true(store->has_prefix(s2), "P4 a reserve that eviction cannot cover evicts nothing");
     prefill(b, d, 0, 300);  // 18 x 2 = 36 blocks
     const auto before = observe(b);
     expect_throws<BasinKvPoolExhausted>([&] { prefill(b, d, 300, 100); }, "P4 prefill past capacity throws");
     b.truncate_all(300, nullptr);
     expect_true(observe(b) == before, "P4 failed prefill left the rows before it intact");
     // Device-side exhaustion (no reservation): b holds 36 of 40 blocks; a crosses 3 block boundaries on
-    // 2 layers in decode (6 blocks). The sticky flag surfaces as BasinKvPoolExhausted at the next sync.
+    // 2 layers in decode (6 blocks). The sticky flag surfaces as BasinKvBlockLost naming a at the next sync.
+    a.set_seq_tag(7);
     a.reset_all(nullptr);
     prefill(a, d, 0, 15);
     decode_eager(a, d, 15, 50);
     expect_true(store->verify().oom_flag, "P4 device-side exhaustion sets the sticky flag");
-    expect_throws<BasinKvPoolExhausted>([&] { store->reserve(1, nullptr); }, "P4 device-side exhaustion is reported");
+    try {
+        store->reserve(1, nullptr);
+        expect_true(false, "P4 device-side exhaustion is reported");
+    } catch (const BasinKvBlockLost& e) {
+        expect_true(e.seqs == std::vector<int32_t>{7} && e.before_change, "P4 BlockLost names a, before any change");
+    }
+    expect_true(!store->verify().oom_flag, "P4 reporting clears the flag");
     a.reset_all(nullptr);
     b.reset_all(nullptr);
     expect_consistent(*store, "P4");
@@ -485,6 +492,147 @@ void test_paged_import_atomic_on_exhaustion() {
     expect_consistent(*store, "P9");
 }
 
+// A commit kernel that loses a block (test hook): only that sequence is reported, through reserve() and
+// through a fence; the other sequence is untouched, and the lost one reads its rows again.
+void test_paged_block_lost() {
+    const BasinKvConfig c = small_cfg(BasinIndexMode::kQuestInt8, BasinHostQuant::kInt8, BasinHotQuant::kF16);
+    std::printf("[P10] block lost\n");
+    Data d(c, 600, 101);
+    auto store = BasinKvBlockStore::create(c, 2, 0, 200);
+    BasinKvPool a, b, rb;
+    a.init(c, store);
+    b.init(c, store);
+    rb.init(c);
+    a.set_seq_tag(3);
+    b.set_seq_tag(4);
+    prefill(b, d, 0, 100);
+    prefill(rb, d, 0, 100);
+    prefill(a, d, 0, 15);
+    store->test_fail_commit_after(1);
+    decode_eager(a, d, 15, 40);
+    expect_true(store->verify().oom_flag, "P10 the hook sets a's flag");
+    try {
+        store->reserve(0, nullptr);
+        expect_true(false, "P10 reserve reports the lost block");
+    } catch (const BasinKvBlockLost& e) {
+        expect_true(e.seqs == std::vector<int32_t>{3} && e.before_change, "P10 reserve names a only");
+    }
+    a.reset_all(nullptr);
+    auto acc = store->verify();
+    expect_true(acc.consistent && !acc.oom_flag, "P10 consistent after a starts again");
+    expect_true(observe(b) == observe(rb), "P10 the other sequence is untouched");
+    BasinKvPool ra;
+    ra.init(c);
+    prefill(a, d, 0, 40);
+    prefill(ra, d, 0, 40);
+    expect_true(observe(a) == observe(ra), "P10 the lost sequence reads its rows again");
+    store->test_fail_commit_after(1);
+    decode_eager(a, d, 40, 70);
+    try {
+        (void) b.capture_prefix_cow(100);
+        expect_true(false, "P10 a fence reports the lost block");
+    } catch (const BasinKvBlockLost& e) {
+        expect_true(e.seqs == std::vector<int32_t>{3}, "P10 the fence names a only");
+    }
+    a.reset_all(nullptr);
+    expect_true(observe(b) == observe(rb), "P10 b untouched by the failed capture");
+    expect_consistent(*store, "P10");
+}
+
+// An MTP-like layer lagging the trunk by several blocks, two sequences, a pool cut to what the promise needs:
+// blocks_needed_to() covers every layer's writes (no device OOM); one block less fails before any change.
+void test_paged_lagging_layer_reserve() {
+    const BasinKvConfig c = small_cfg(BasinIndexMode::kQuestInt8, BasinHostQuant::kInt8, BasinHotQuant::kF16);
+    std::printf("[P11] lagging layer reserve\n");
+    Data d(c, 600, 111);
+    const auto setup = [&](BasinKvPool& p, const std::shared_ptr<BasinKvBlockStore>& st) {
+        p.init(c, st);
+        prefill(p, d, 0, 64, 1);   // trunk at 64
+        prefill(p, d, 0, 16, 2);   // the lagging layer at 16 (3 blocks behind)
+    };
+    const auto writes = [&](BasinKvPool& p) {
+        for (int32_t t = 16; t < 80; ++t) {
+            p.submit_lookahead_f32(1, d.qq(t), nullptr);
+            p.append_decode_token_f32(1, d.k(t), d.v(t), t, nullptr);
+        }
+        for (int32_t t = 64; t < 80; ++t) {
+            p.submit_lookahead_f32(0, d.qq(t), nullptr);
+            p.append_decode_token_f32(0, d.k(t), d.v(t), t, nullptr);
+        }
+    };
+    int32_t need = 0, used = 0;
+    {
+        auto probe = BasinKvBlockStore::create(c, 2, 0, 200);
+        BasinKvPool a, b;
+        setup(a, probe);
+        setup(b, probe);
+        need = a.blocks_needed_to(80) + b.blocks_needed_to(80);
+        used = probe->verify().used_blocks;
+        expect_true(a.blocks_needed_to(80) > a.blocks_needed(16), "P11 the lagging layer raises the need");
+    }
+    {
+        auto store = BasinKvBlockStore::create(c, 2, 0, used + need);
+        BasinKvPool a, b;
+        setup(a, store);
+        setup(b, store);
+        store->reserve(need, nullptr);
+        writes(a);
+        writes(b);
+        auto acc = store->verify();
+        expect_true(!acc.oom_flag && acc.consistent, "P11 the promise covered both sequences' writes");
+    }
+    {
+        auto store = BasinKvBlockStore::create(c, 2, 0, used + need - 1);
+        BasinKvPool a, b;
+        setup(a, store);
+        setup(b, store);
+        const auto before = observe(a);
+        expect_throws<BasinKvPoolExhausted>([&] { store->reserve(need, nullptr); }, "P11 one block short throws");
+        expect_true(observe(a) == before && !store->verify().oom_flag, "P11 the throw changed nothing");
+    }
+}
+
+// A CoW snapshot of a short prefix of a long sequence holds only the prefix: its bytes and block references
+// scale with the prefix, the original is unchanged, and mount + continue == truncate the original + continue.
+void test_paged_cow_compact_prefix() {
+    BasinKvConfig c = small_cfg(BasinIndexMode::kQuestInt8, BasinHostQuant::kInt8, BasinHotQuant::kF16);
+    c.max_seq_len = 2560;
+    std::printf("[P12] compact CoW prefix\n");
+    Data d(c, 2400, 121);
+    auto store = BasinKvBlockStore::create(c, 2, 0, 600);
+    BasinKvPool a, b, ref;
+    a.init(c, store);
+    b.init(c, store);
+    ref.init(c);
+    prefill(a, d, 0, 2000);
+    decode_eager(a, d, 2000, 2010);
+    prefill(ref, d, 0, 2000);
+    decode_eager(ref, d, 2000, 2010);
+    const auto orig = observe(a);
+    const int32_t prefix = 70;   // inside the hot window, with an open block
+    const uint64_t small = a.capture_prefix_cow(prefix);
+    expect_true(small != 0 && observe(a) == orig, "P12 capture leaves the original unchanged");
+    const auto acc = store->verify();
+    expect_true(acc.consistent && acc.prefix_refs <= c.n_layers * ((prefix + c.block_size - 1) / c.block_size),
+                "P12 the snapshot holds only the prefix's blocks (" + std::to_string(acc.prefix_refs) + ")");
+    const uint64_t full = a.capture_prefix_cow(2010);
+    expect_true(store->prefix_bytes(small) * 2 < store->prefix_bytes(full),
+                "P12 snapshot bytes scale with the prefix (" + std::to_string(store->prefix_bytes(small)) + " vs " +
+                    std::to_string(store->prefix_bytes(full)) + ")");
+    expect_true(b.mount_prefix_cow(small, -1), "P12 mount");
+    ref.truncate_all(prefix, nullptr);
+    decode_eager(b, d, prefix, prefix + 300);
+    decode_eager(ref, d, prefix, prefix + 300);
+    expect_true(observe(b) == observe(ref), "P12 mount + continue == truncate the original + continue");
+    decode_eager(a, d, 2010, 2030);
+    store->release_prefix(small);
+    store->release_prefix(full);
+    a.reset_all(nullptr);
+    b.reset_all(nullptr);
+    const auto end = store->verify();
+    expect_true(end.consistent && end.used_blocks == 0, "P12 fully reclaimed");
+}
+
 void test_sizing() {
     std::printf("[P0] sizing\n");
     const BasinKvConfig c = small_cfg(BasinIndexMode::kQuestInt8, BasinHostQuant::kInt8, BasinHotQuant::kF16);
@@ -524,6 +672,9 @@ int main() {
     test_paged_reserve_conservative_no_sync();
     test_paged_store_teardown_and_stale_release();
     test_paged_import_atomic_on_exhaustion();
+    test_paged_block_lost();
+    test_paged_lagging_layer_reserve();
+    test_paged_cow_compact_prefix();
     if (g_failures) {
         std::fprintf(stderr, "basinkv_paged_test: %d FAILURE(S)\n", g_failures);
         return 1;

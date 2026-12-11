@@ -470,31 +470,60 @@ struct BasinKvBlockStore::Impl {
     int32_t* h_free_top   = nullptr;
     int32_t* d_refcount   = nullptr;
     int32_t* h_refcount   = nullptr;
-    int32_t* d_oom        = nullptr;
-    int32_t* h_oom        = nullptr;
 
     bool    dirty        = false;  // a commit kernel was launched since the last sync
     int32_t free_at_sync = 0;      // *h_free_top when the store was last known idle
-    int64_t outstanding  = 0;      // blocks promised by reserve() since its last resync
+    // Promised blocks. Every reserve() starts an operation: `op_left` is what the current one may still
+    // take, `prior` what earlier operations were promised and may still take on the GPU (0 once the store
+    // is idle). Host leases take from op_left first and never eat into another promise.
+    int64_t prior   = 0;
+    int64_t op_left = 0;
+    int32_t test_fail_after = 0;   // test hook (test_fail_commit_after)
 
     std::unordered_map<uint64_t, CowSnapshot> snaps;
     uint64_t next_id   = 0;
     uint64_t lru_clock = 0;
 
-    std::vector<BasinKvPool*> pools;  // attached pools (accounting only)
+    // Attached pools: each has its own sticky "a commit found the pool empty" flag (UMA view), so the
+    // sequence whose block was dropped is known.
+    struct PoolRef {
+        BasinKvPool*   pool = nullptr;
+        int32_t*       h_oom = nullptr;
+        const int32_t* tag = nullptr;
+    };
+    std::vector<PoolRef> pools;
+
+    bool any_lost() const noexcept {
+        for (const PoolRef& r : pools)
+            if (r.h_oom && *r.h_oom != 0) return true;
+        return false;
+    }
+    // Report (and clear) the flags of pools whose blocks were dropped. Call only when the GPU is idle.
+    void throw_if_lost(bool before_change = false) {
+        std::vector<int32_t> lost;
+        for (const PoolRef& r : pools)
+            if (r.h_oom && *r.h_oom != 0) {
+                *r.h_oom = 0;
+                lost.push_back(r.tag ? *r.tag : -1);
+            }
+        if (!lost.empty()) throw BasinKvBlockLost(std::move(lost), before_change);
+    }
+    // The GPU is idle: what it took since the last sync came out of the promises.
+    void settle_after_sync() noexcept {
+        const int64_t consumed = std::max<int64_t>(0, static_cast<int64_t>(free_at_sync) - *h_free_top);
+        op_left = std::max<int64_t>(0, op_left - std::max<int64_t>(0, consumed - prior));
+        prior = 0;
+        dirty = false;
+        free_at_sync = *h_free_top;
+    }
 
     void sync(gpu::Stream stream, bool throw_on_oom = true) {
         if (dirty) {
             if (stream) bck(gpu::stream_synchronize(stream), "paged store sync(stream)");
             else        bck(gpu::device_synchronize(), "paged store sync(device)");
-            dirty = false;
-            free_at_sync = *h_free_top;
         }
-        if (throw_on_oom && *h_oom != 0) {
-            *h_oom = 0;
-            throw BasinKvPoolExhausted("BasinKV paged cold pool ran out of blocks during GPU decode "
-                                       "(a reservation was too small)");
-        }
+        settle_after_sync();
+        if (throw_on_oom) throw_if_lost();
     }
 
     // Wait for every queued GPU op, so no kernel still reads a block table entry or block that the
@@ -502,13 +531,8 @@ struct BasinKvBlockStore::Impl {
     void fence(gpu::Stream stream) {
         if (stream) bck(gpu::stream_synchronize(stream), "paged store fence(stream)");
         else        bck(gpu::device_synchronize(), "paged store fence(device)");
-        dirty = false;
-        free_at_sync = *h_free_top;
-        if (*h_oom != 0) {
-            *h_oom = 0;
-            throw BasinKvPoolExhausted("BasinKV paged cold pool ran out of blocks during GPU decode "
-                                       "(a reservation was too small)");
-        }
+        settle_after_sync();
+        throw_if_lost();
     }
 
     void incref(int32_t phys) {
@@ -556,13 +580,17 @@ struct BasinKvBlockStore::Impl {
         std::vector<int32_t> out;
         if (count <= 0) return out;
         sync(stream);
-        while (*h_free_top < count) {
+        // The current operation's promise covers part of it; the rest must leave every other promise whole.
+        const int64_t from_promise = std::min<int64_t>(count, op_left);
+        while (static_cast<int64_t>(*h_free_top) - count < op_left - from_promise) {
             if (!evict_lru_synced()) {
                 throw BasinKvPoolExhausted("BasinKV paged cold pool exhausted: need " + std::to_string(count) +
                                            " blocks, " + std::to_string(*h_free_top) + " free of " +
-                                           std::to_string(P));
+                                           std::to_string(P) + " (" + std::to_string(op_left - from_promise) +
+                                           " promised to work in flight)");
             }
         }
+        op_left -= from_promise;
         out.reserve(static_cast<size_t>(count));
         for (int32_t i = 0; i < count; ++i) {
             const int32_t phys = h_free_stack[--(*h_free_top)];
@@ -593,13 +621,12 @@ struct BasinKvBlockStore::Impl {
         if (d_free_stack) gpu::free_device(d_free_stack);
         if (d_free_top) gpu::free_device(d_free_top);
         if (d_refcount) gpu::free_device(d_refcount);
-        if (d_oom) gpu::free_device(d_oom);
         if (host_k) gpu::free_host(host_k);
         if (host_v) gpu::free_host(host_v);
         if (host_sk) gpu::free_host(host_sk);
         if (host_sv) gpu::free_host(host_sv);
-        d_free_stack = d_free_top = d_refcount = d_oom = nullptr;
-        h_free_stack = h_free_top = h_refcount = h_oom = nullptr;
+        d_free_stack = d_free_top = d_refcount = nullptr;
+        h_free_stack = h_free_top = h_refcount = nullptr;
         host_k = host_v = nullptr;
         host_sk = host_sv = nullptr;
         dev_k = dev_v = nullptr;
@@ -630,6 +657,9 @@ struct BasinKvPool::Impl {
     // Paged mode: the shared cold-block store (nullptr = static per-layer cold tier, the default).
     std::shared_ptr<BasinKvBlockStore> store;
     BasinKvBlockStore::Impl* S = nullptr;
+    int32_t* d_oom   = nullptr;  // this pool's sticky "a commit found the shared pool empty" flag
+    int32_t* h_oom   = nullptr;
+    int32_t  seq_tag = -1;       // reported in BasinKvBlockLost
 
     // Cold-tier base pointers and block index for host-side access (static or paged layout).
     int8_t* cold_k(const LayerState& st) const noexcept { return S ? S->host_k : st.host_k_i8; }
@@ -734,7 +764,7 @@ struct BasinKvPool::Impl {
         a.p[9]  = S->d_free_stack;
         a.p[10] = S->d_free_top;
         a.p[11] = S->d_refcount;
-        a.p[12] = S->d_oom;
+        a.p[12] = d_oom;
         a.p[13] = d_pos_ptr;
         a.p[14] = d_pos_ptr ? nullptr : d_seq_len_ptr;
         a.n[0]  = static_pos;
@@ -757,9 +787,37 @@ struct BasinKvPool::Impl {
         rb.add(S->d_free_stack, gpu::metal::Access::RW);
         rb.add(S->d_free_top, gpu::metal::Access::RW);
         rb.add(S->d_refcount, gpu::metal::Access::RW);
-        rb.add(S->d_oom, gpu::metal::Access::RW);
+        rb.add(d_oom, gpu::metal::Access::RW);
         rb.add(a.p[13], gpu::metal::Access::R);
         rb.add(a.p[14], gpu::metal::Access::R);
+        // Test hook: this eager commit of an unmapped block sees an empty pool, as a device OOM would.
+        // (A launched step's position is read back from the device; never with captured graphs.)
+        if (S->test_fail_after > 0) {
+            if (stream) bck(gpu::stream_synchronize(stream), "test hook sync");
+            else        bck(gpu::device_synchronize(), "test hook sync");
+            int32_t pos = static_pos;
+            if (d_pos_ptr) {
+                const auto* hp = static_cast<const long long*>(gpu::host_view(const_cast<long long*>(d_pos_ptr)));
+                pos = hp ? static_cast<int32_t>(*hp) : -1;
+            } else if (d_seq_len_ptr) {
+                const auto* hs = static_cast<const int32_t*>(gpu::host_view(const_cast<int32_t*>(d_seq_len_ptr)));
+                pos = hs ? *hs : -1;
+            }
+            const int32_t blk = pos / cfg.block_size - 1;   // the block the commit completes
+            const int32_t old = (pos > 0 && pos % cfg.block_size == 0 && blk < cfg.max_blocks())
+                                    ? st.h_block_table[blk] : -2;
+            const bool takes = old == -1 || (old >= 0 && S->h_refcount[old] > 1);
+            if (takes && --S->test_fail_after == 0) {
+                const int32_t saved = *S->h_free_top;
+                *S->h_free_top = 0;
+                run_kernel("bkv_paged_commit_block", a, stream, {1, 1, 1}, 256, rb);
+                if (stream) bck(gpu::stream_synchronize(stream), "test hook sync");
+                else        bck(gpu::device_synchronize(), "test hook sync");
+                *S->h_free_top = saved;
+                S->dirty = true;
+                return;
+            }
+        }
         run_kernel("bkv_paged_commit_block", a, stream, {1, 1, 1}, 256, rb);
         S->dirty = true;
     }
@@ -1996,7 +2054,11 @@ void BasinKvPool::init(const BasinKvConfig& cfg, std::shared_ptr<BasinKvBlockSto
         if (paged) {
             impl_->store = std::move(store);
             impl_->S = impl_->store->impl();
-            impl_->S->pools.push_back(this);
+            bck(gpu::malloc_device(&impl_->d_oom, sizeof(int32_t)), "paged pool oom");
+            impl_->h_oom = static_cast<int32_t*>(gpu::host_view(impl_->d_oom));
+            if (!impl_->h_oom) throw std::runtime_error("BasinKV: no host view of the paged pool oom flag");
+            *impl_->h_oom = 0;
+            impl_->S->pools.push_back({this, impl_->h_oom, &impl_->seq_tag});
         }
         bck(gpu::malloc_device(&impl_->shared_scores, static_cast<size_t>(Hk) * M * sizeof(float)), "shared_scores");
 
@@ -2140,8 +2202,7 @@ void BasinKvPool::destroy() {
     if (impl_->S) {
         // Return this sequence's block references to the shared store (it outlives the pool).
         BasinKvBlockStore::Impl* S = impl_->S;
-        S->dirty = false;
-        S->free_at_sync = *S->h_free_top;
+        S->settle_after_sync();
         for (auto& st : impl_->layers) {
             if (!st.h_block_table) continue;
             for (int32_t b = 0; b < impl_->cfg.max_blocks(); ++b) {
@@ -2149,8 +2210,13 @@ void BasinKvPool::destroy() {
                 st.h_block_table[b] = -1;
             }
         }
-        S->pools.erase(std::remove(S->pools.begin(), S->pools.end(), this), S->pools.end());
+        S->pools.erase(std::remove_if(S->pools.begin(), S->pools.end(),
+                                      [this](const BasinKvBlockStore::Impl::PoolRef& r) { return r.pool == this; }),
+                       S->pools.end());
     }
+    if (impl_->d_oom) gpu::free_device(impl_->d_oom);
+    impl_->d_oom = nullptr;
+    impl_->h_oom = nullptr;
     for (auto& st : impl_->layers) {
         if (st.d_block_table) gpu::free_device(st.d_block_table);
         if (st.stg_k) gpu::free_device(st.stg_k);
@@ -3618,10 +3684,69 @@ int32_t BasinKvPool::blocks_needed(int32_t tokens) const noexcept {
     return static_cast<int32_t>(std::min<int64_t>(need, INT32_MAX));
 }
 
+int32_t BasinKvPool::blocks_needed_to(int32_t end_len) const noexcept {
+    if (!impl_ || !impl_->initialized || !impl_->S || end_len <= 0) return 0;
+    const int64_t B = impl_->cfg.block_size;
+    const BasinKvBlockStore::Impl* S = impl_->S;
+    int64_t need = 0;
+    for (const LayerState& st : impl_->layers) {
+        // Every block boundary a write up to end_len can cross on this layer (the host seq_len is a lower
+        // bound when the device is ahead, so a lagging layer such as MTP, a pad or a DFlash2/window write
+        // is covered), plus one for a shared (CoW) open block that a write must copy first.
+        const int64_t lo = std::max<int64_t>(st.seq_len, 1);
+        need += std::max<int64_t>(0, static_cast<int64_t>(end_len) / B - (lo - 1) / B);
+        if (st.h_block_table && st.seq_len > 0) {
+            const int32_t last = (st.seq_len - 1) / static_cast<int32_t>(B);
+            const int32_t phys = st.h_block_table[last];
+            if (phys >= 0 && phys < S->P && S->h_refcount[phys] > 1) ++need;
+        }
+    }
+    return static_cast<int32_t>(std::min<int64_t>(need, INT32_MAX));
+}
+
+void BasinKvPool::set_seq_tag(int32_t tag) noexcept {
+    if (impl_) impl_->seq_tag = tag;
+}
+
 uint64_t BasinKvPool::capture_prefix_cow(int32_t prefix_len, void* main_stream) {
     if (!impl_->initialized || !impl_->S) return 0;
     if (prefix_len <= 0 || prefix_len > impl_->cfg.max_seq_len)
         throw std::out_of_range("BasinKV: capture_prefix_cow prefix_len out of range");
+    ScopedDevice dev(impl_->cfg.device_id);
+    gpu::Stream ms = to_stream(main_stream);
+    BasinKvBlockStore::Impl* S = impl_->S;
+    impl_->sync_all_if_dirty(ms);
+    // The tail flush below may take blocks: promise them first (throws before any change when short).
+    int32_t longest = 0;
+    for (const LayerState& st : impl_->layers) longest = std::max(longest, st.seq_len);
+    store()->reserve(blocks_needed_to(longest), main_stream);
+    bool longer = false;
+    for (const LayerState& st : impl_->layers) longer = longer || st.seq_len > prefix_len;
+    if (!longer) return capture_raw_cow(prefix_len, main_stream);
+    // The snapshot holds only [0, prefix_len): park the whole sequence in a temporary snapshot, cut it to
+    // the prefix, capture that, then put the whole sequence back.
+    const uint64_t full = capture_raw_cow(longest, main_stream);
+    uint64_t id = 0;
+    try {
+        truncate_all(prefix_len, main_stream);
+        id = capture_raw_cow(prefix_len, main_stream);
+    } catch (...) {
+        try { mount_prefix_cow(full, -1, main_stream); } catch (...) {}
+        store()->release_prefix(full, main_stream);
+        throw;
+    }
+    try {
+        mount_prefix_cow(full, -1, main_stream);
+    } catch (...) {
+        store()->release_prefix(id, main_stream);
+        store()->release_prefix(full, main_stream);
+        throw;
+    }
+    store()->release_prefix(full, main_stream);
+    return id;
+}
+
+uint64_t BasinKvPool::capture_raw_cow(int32_t prefix_len, void* main_stream) {
     ScopedDevice dev(impl_->cfg.device_id);
     gpu::Stream ms = to_stream(main_stream);
     BasinKvBlockStore::Impl* S = impl_->S;
@@ -3874,19 +3999,16 @@ std::shared_ptr<BasinKvBlockStore> BasinKvBlockStore::create(const BasinKvConfig
     bck(gpu::malloc_device(&S.d_free_stack, static_cast<size_t>(P) * sizeof(int32_t)), "paged free_stack");
     bck(gpu::malloc_device(&S.d_free_top, sizeof(int32_t)), "paged free_top");
     bck(gpu::malloc_device(&S.d_refcount, static_cast<size_t>(P) * sizeof(int32_t)), "paged refcount");
-    bck(gpu::malloc_device(&S.d_oom, sizeof(int32_t)), "paged oom");
     S.h_free_stack = static_cast<int32_t*>(gpu::host_view(S.d_free_stack));
     S.h_free_top   = static_cast<int32_t*>(gpu::host_view(S.d_free_top));
     S.h_refcount   = static_cast<int32_t*>(gpu::host_view(S.d_refcount));
-    S.h_oom        = static_cast<int32_t*>(gpu::host_view(S.d_oom));
-    if (!S.h_free_stack || !S.h_free_top || !S.h_refcount || !S.h_oom)
+    if (!S.h_free_stack || !S.h_free_top || !S.h_refcount)
         throw std::runtime_error("BasinKV: no host view of the paged pool metadata");
     for (int32_t i = 0; i < P; ++i) {
         S.h_free_stack[i] = P - 1 - i;
         S.h_refcount[i] = 0;
     }
     *S.h_free_top = P;
-    *S.h_oom = 0;
     S.free_at_sync = P;
     return store;
 }
@@ -3903,32 +4025,46 @@ size_t BasinKvBlockStore::host_bytes() const noexcept {
 }
 
 void BasinKvBlockStore::reserve(int32_t blocks, void* stream, bool allow_sync) {
-    if (blocks <= 0) return;
     Impl& S = *impl_;
-    if (!S.dirty && *S.h_oom == 0 && static_cast<int64_t>(S.free_at_sync) - S.outstanding >= blocks) {
-        S.outstanding += blocks;
-        return;
-    }
-    if (S.dirty && static_cast<int64_t>(S.free_at_sync) - S.outstanding >= blocks) {
-        S.outstanding += blocks;
+    // A new operation: what the previous one did not take stays promised until the store is idle.
+    S.prior += S.op_left;
+    S.op_left = 0;
+    if (!S.any_lost() && (blocks <= 0 || static_cast<int64_t>(S.free_at_sync) - S.prior >= blocks)) {
+        S.op_left = std::max(0, blocks);
         return;
     }
     if (!allow_sync)
         throw BasinKvPoolExhausted("BasinKV paged cold pool: " + std::to_string(blocks) +
                                    " blocks needed and the free count cannot be refreshed here");
     ScopedDevice dev(S.geom.device_id);
-    S.sync(to_stream(stream));
-    S.outstanding = 0;
-    S.free_at_sync = *S.h_free_top;
-    while (*S.h_free_top < blocks) {
-        if (!S.evict_lru_synced()) {
+    // A dropped block is reported before anything else changes.
+    S.sync(to_stream(stream), /*throw_on_oom=*/false);
+    S.throw_if_lost(/*before_change=*/true);
+    S.prior = 0;
+    S.op_left = 0;
+    if (blocks <= 0) return;
+    if (*S.h_free_top < blocks) {
+        // Evict only if evicting every snapshot would cover the need; then only the LRU ones needed.
+        std::unordered_map<int32_t, int32_t> snap_refs;
+        for (const auto& kv : S.snaps)
+            for (const CowLayerSnap& ls : kv.second.layers)
+                for (int32_t phys : ls.phys) ++snap_refs[phys];
+        int64_t reclaimable = *S.h_free_top;
+        for (const auto& pr : snap_refs)
+            if (pr.first >= 0 && pr.first < S.P && S.h_refcount[pr.first] == pr.second) ++reclaimable;
+        if (reclaimable < blocks)
             throw BasinKvPoolExhausted("BasinKV paged cold pool exhausted: " + std::to_string(blocks) +
                                        " blocks needed, " + std::to_string(*S.h_free_top) + " free of " +
                                        std::to_string(S.P) + " (raise --basinkv-pool-mib)");
-        }
+        while (*S.h_free_top < blocks && S.evict_lru_synced()) {}
+        if (*S.h_free_top < blocks)
+            throw BasinKvPoolExhausted("BasinKV paged cold pool exhausted after evicting saved prefixes");
     }
-    S.outstanding = blocks;
+    S.free_at_sync = *S.h_free_top;
+    S.op_left = blocks;
 }
+
+void BasinKvBlockStore::test_fail_commit_after(int32_t n) noexcept { impl_->test_fail_after = n > 0 ? n : 0; }
 
 bool BasinKvBlockStore::has_prefix(uint64_t id) const noexcept {
     return id != 0 && impl_->snaps.count(id) != 0;
@@ -3960,19 +4096,19 @@ BasinKvBlockStore::Accounting BasinKvBlockStore::verify(void* stream) {
     gpu::Stream ms = to_stream(stream);
     if (ms) bck(gpu::stream_synchronize(ms), "verify sync");
     else    bck(gpu::device_synchronize(), "verify sync");
-    S.dirty = false;
-    S.free_at_sync = *S.h_free_top;
+    S.settle_after_sync();
 
     Accounting acc;
     const int32_t P = S.P;
     acc.capacity = P;
     acc.free_blocks = *S.h_free_top;
-    acc.oom_flag = *S.h_oom != 0;
+    acc.oom_flag = S.any_lost();
     acc.live_prefixes = static_cast<int32_t>(S.snaps.size());
     bool ok = acc.free_blocks >= 0 && acc.free_blocks <= P;
     std::vector<int32_t> expected(static_cast<size_t>(P), 0);
     std::vector<int32_t> table;
-    for (BasinKvPool* pool : S.pools) {
+    for (const Impl::PoolRef& ref : S.pools) {
+        BasinKvPool* pool = ref.pool;
         for (int32_t l = 0; l < pool->config().n_layers; ++l) {
             pool->read_block_table(l, table, stream);
             for (int32_t phys : table) {

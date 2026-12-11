@@ -9,9 +9,13 @@ Reuses basinkv_batch_qsa_test.py's synthetic qwen4exp writer and its run/serve h
   5) an exhausted pool refuses a prompt or ends the step's answers with `length`, and the engine goes on;
   6) the shared-prefix cache: CoW capture, mount, the file in --shared-prefix-dir, restart and hydrate;
   7) --basinkv-qsa with CoW prefixes (two sequences mounting one snapshot);
-  8) a snapshot evicted under pool pressure falls back to its file or to reading the prefix again.
+  8) a snapshot evicted under pool pressure falls back to its file or to reading the prefix again;
+  9) a cold-block commit that loses its block (STRATA_BASINKV_TEST_LOSE_BLOCK, launches only): that request ends with
+     ERR or BDONE ... length, its sequence starts again, and the engine answers the next request as a fresh one;
+ 10) --batch 2 --batch-mtp on with a pool too small for both answers (keep_step included): the engine stays up.
 """
 from pathlib import Path
+import os
 import queue
 import subprocess
 import sys
@@ -245,5 +249,44 @@ with tempfile.TemporaryDirectory() as tmp:
             else:
                 assert 'RESUME 0' in out[-12:], out[-12:]
                 assert got == fresh, f'evicted CoW prefix read again differs: {got} != {fresh}'
+
+    # 9) A commit kernel loses a block (the test hook stands in for a device-side OOM): the sequence starts again and the
+    #    process goes on. Solo: ERR, then the same prompt gives the answer of a fresh engine.
+    LOST = ('--no-draft', '--no-graphs', '--basinkv', *RES, *PAGED)
+    want = gen_tokens(serve(q35, LOST, f'GEN 8 temperature=0 {fmt_ids(LONG)}\n')[0])
+    assert len(want) == 8, want
+    os.environ['STRATA_BASINKV_TEST_LOSE_BLOCK'] = '2'
+    try:
+        rc, out, err = serve_until(q35, LOST, f'GEN 60 temperature=0 {fmt_ids(LONG)}\n', 1,
+                                   f'GEN 8 temperature=0 {fmt_ids(LONG)}\n')
+        assert rc == 0, (rc, err[-2000:])
+        assert any(l.startswith('ERR ') for l in out) and 'lost a block' in err, (out, err[-2000:])
+        tail = out[next(i for i, l in enumerate(out) if l.startswith('ERR ')) + 1:]
+        assert 'RESUME 0' in tail and tail[-1].startswith('DONE 8 '), tail
+        assert gen_tokens(tail) == want, f'after a lost block: {gen_tokens(tail)} != {want}'
+        #    Batch: the slot whose block was lost ends with `length` (or its read with ERR), and the engine answers
+        #    the next request. With --batch-mtp the step's rows are written as a prompt batch (no GPU commit to lose):
+        #    that run only has to stay up.
+        for model, bopts, must_lose in ((q35, ('--no-draft',), True), (q4, ('--window', '2', '--batch-mtp', 'on'), False)):
+            BL = ('--batch', '2', *bopts, '--no-graphs', '--basinkv', *RES, *PAGED)
+            rc, out, err = serve_until(model, BL, f'BGEN 0 60 temperature=0 {fmt_ids(LONG)}\n'
+                                       f'BGEN 1 60 temperature=0 {fmt_ids(SYS + SUF_A)}\n', 2,
+                                       'GEN 3 temperature=0 1,2,3,4,5\n')
+            assert rc == 0 and out[-1].startswith('DONE 3 5 '), (rc, out[-12:], err[-2000:])
+            if must_lose:
+                assert 'lost a block' in err, (out[-12:], err[-2000:])
+                assert any(l.startswith('BDONE ') and l.split()[3] == 'length' and int(l.split()[2]) < 60
+                           for l in out) or any(l.startswith('ERR ') for l in out), out
+    finally:
+        del os.environ['STRATA_BASINKV_TEST_LOSE_BLOCK']
+
+    # 10) --batch 2 --batch-mtp on, 1 MiB pool: two long answers run the pool out inside steps and keep_step; their
+    #     answers end, and the engine takes the next request.
+    EXH4 = ('--batch', '2', '--window', '2', '--batch-mtp', 'on', '--basinkv', *RES, '--max-context', '8192',
+            '--basinkv-pool-mib', '1')
+    rc, out, err = serve_until(q4, EXH4, f'BGEN 0 300 temperature=0 {fmt_ids(P4000)}\nBGEN 1 300 temperature=0 '
+                               f'{fmt_ids(p3500)}\n', 2, NEXT)
+    assert rc == 0, (rc, err[-3000:])
+    assert out[-1].startswith('DONE 3 5 '), out[-10:]
 
 print('basinkv_paged_e2e_test: ALL PASSED')

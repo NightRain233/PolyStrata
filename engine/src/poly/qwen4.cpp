@@ -1321,6 +1321,7 @@ void Qwen4::alloc_caches() {
             basinkvs_[(size_t) s] = std::make_unique<BasinKvPool>();
             if (basin_store_) basinkvs_[(size_t) s]->init(cfg, basin_store_);
             else basinkvs_[(size_t) s]->init(cfg);
+            basinkvs_[(size_t) s]->set_seq_tag(s);
         }
         const BasinKvFootprint fp = basinkvs_[0]->footprint();
         const double mib = 1.0 / double(1024 * 1024);
@@ -6332,6 +6333,9 @@ void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
     if (basinkv_on()) {
         BasinKvPool* pool = basinkv_cur();
         if (!pool) return;
+        // The MTP pad and a tail flush take cold blocks: promise them first, so they cannot use another's.
+        if (!basinkv_prepare_save(basin_store_.get(), pool, first + n, st_))
+            throw KvFull("BasinKV paged cold pool: no blocks to save these rows; existing rows are preserved");
         const size_t row = pool->packed_row_bytes(), bytes = (size_t) n * row;
         for (const CacheSlot& B : slots_) {
             if (B.basin_layer < 0) continue;
@@ -6530,7 +6534,13 @@ void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int6
 
 // --basinkv-pool-mib / --basinkv-paged: cold-pool reservation and CoW prefix snapshots (Metal only)
 void Qwen4::reserve_cold(const int* seqs, const int* tokens, int n) {
-    basinkv_reserve_cold(basin_store_.get(), [this](int s) { return basinkv_of(s); }, seqs, tokens, n, st_);
+    basinkv_reserve_cold(basin_store_.get(), [this](int s) { return basinkv_of(s); },
+                         [this](int s) { return seq_pos(s); }, seqs, tokens, n, st_);
+}
+
+bool Qwen4::prepare_save_rows(int64_t end) {
+    if (!basin_store_) return true;
+    return basinkv_prepare_save(basin_store_.get(), basinkv_cur(), end, st_);
 }
 
 void Qwen4::prune_qsa_cow_orphans() {
@@ -6552,8 +6562,17 @@ uint64_t Qwen4::capture_cow_prefix(int64_t len) {
     int mtp = -1;
     for (const CacheSlot& S : slots_)
         if (S.il == n_layer_ && S.basin_layer >= 0) { mtp = S.basin_layer; break; }
-    if (mtp >= 0) pool->pad_zeros_to(mtp, (int32_t) len, st_);
-    const uint64_t id = pool->capture_prefix_cow((int32_t) len, st_);
+    // A pool too short for the pad or the tail flush: no CoW snapshot (the caller falls back to a host copy).
+    uint64_t id = 0;
+    try {
+        if (!basinkv_prepare_save(basin_store_.get(), pool, len, st_)) return 0;
+        if (mtp >= 0) pool->pad_zeros_to(mtp, (int32_t) len, st_);
+        id = pool->capture_prefix_cow((int32_t) len, st_);
+    } catch (const BasinKvPoolExhausted&) {
+        return 0;
+    } catch (const KvFull&) {
+        return 0;
+    }
     if (id == 0 || !basinkv_qsa_on()) return id;
     // --basinkv-qsa: the pooled block keys the trunk indexer scores live outside BasinKV; the snapshot keeps the
     // complete blocks of [0, len) on the host (the open block's raw rows come back with the checkpoint's state)

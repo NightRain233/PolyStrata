@@ -63,6 +63,7 @@ protected:
     void on_copy_seq(int from, int to) override;
     bool supports_cow_prefix() const override;
     uint64_t capture_cow_prefix(int64_t len) override;
+    bool prepare_save_rows(int64_t end) override;
     bool mount_cow_prefix(uint64_t id, int64_t len) override;
     bool has_cow_prefix(uint64_t id) const override;
     size_t cow_prefix_bytes(uint64_t id) const override;

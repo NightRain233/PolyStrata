@@ -745,6 +745,9 @@ public:
     virtual bool has_cow_prefix(uint64_t id) const { (void) id; return false; }
     virtual size_t cow_prefix_bytes(uint64_t id) const { (void) id; return 0; }
     virtual void release_cow_prefix(uint64_t id) { (void) id; }
+    /// Opt-in paged BasinKV: promise the blocks that saving rows [0, end) of the bound sequence may take (a pad
+    /// of the MTP layer, a tail flush); false when the pool cannot give them. Default: nothing to promise.
+    virtual bool prepare_save_rows(int64_t end) { (void) end; return true; }
 
 protected:
     /// Verifies that the caller's translation unit agrees with engine.cpp on Options/Engine sizes and key offsets.
@@ -840,6 +843,8 @@ protected:
     /// Promise the paged cold pool the blocks that appending tokens[i] tokens to seqs[i] may take, before any
     /// state changes; throws KvFull (rows preserved) when they cannot be had. No-op without a paged pool.
     virtual void reserve_cold(const int* seqs, const int* tokens, int n) { (void) seqs; (void) tokens; (void) n; }
+    /// The position of sequence `s` (the bound one's is pos_).
+    int64_t seq_pos(int s) const { return s == bound_ ? pos_ : seqs_[(size_t) s].pos; }
     /// reserve_cold() on this card and every card after it.
     void reserve_cold_all(const int* seqs, const int* tokens, int n) {
         reserve_cold(seqs, tokens, n);

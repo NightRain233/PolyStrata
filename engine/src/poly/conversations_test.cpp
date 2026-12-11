@@ -86,12 +86,13 @@ int64_t far = 0;
 // Above zero: one such read in so many is given up part way (rewind()), and the request is made again.
 unsigned quits = 0;
 
-struct Chat {
-    Fake e;
-    Conversations<Fake> kept;
+template <class E = Fake>
+struct ChatT {
+    E e;
+    Conversations<E> kept;
     std::mt19937 rng{7};
     std::vector<std::pair<int64_t, uint8_t*>> due;
-    explicit Chat(const CacheOptions& o) : kept(e, o) {}
+    explicit ChatT(const CacheOptions& o) : kept(e, o) {}
 
     // A request as the server makes it: the prompt, where its last turn begins, then `reply` generated tokens.
     // Returns where the prompt was taken up, and leaves the tokens the engine then holds in `ids`.
@@ -144,6 +145,8 @@ struct Chat {
         return from;
     }
 };
+
+using Chat = ChatT<>;
 
 std::vector<int32_t> text(int seed, int n) {
     std::vector<int32_t> v((size_t) n);
@@ -2833,6 +2836,7 @@ struct CowFake : Fake {
     int64_t cow_mount_calls = 0;
     int64_t cow_mount_fail_calls = 0;
     int64_t cow_release_calls = 0;
+    std::vector<uint64_t> released_ids;   // every release_cow_prefix() call, live id or not
 
     bool supports_cow_prefix() const { return cow_enabled; }
     uint64_t capture_cow_prefix(int64_t prefix_len) {
@@ -2872,6 +2876,7 @@ struct CowFake : Fake {
         return it != snaps.end() ? it->second.index_bytes : 0u;
     }
     void release_cow_prefix(uint64_t id) {
+        released_ids.push_back(id);
         if (snaps.erase(id) > 0) ++cow_release_calls;
     }
     void evict_cow_id(uint64_t id) { snaps.erase(id); }
@@ -2949,6 +2954,8 @@ void auto_shared_prefix_cow() {
         e.evict_cow_id(dead_id);
         check(kept.max_reach(p2) == 0, "cow max_reach returns 0 after engine-side snapshot eviction");
         check(run_req(p2, 512, true) == 0, "cow resume falls back cleanly to 0 and re-captures");
+        check(std::find(e.released_ids.begin(), e.released_ids.end(), dead_id) != e.released_ids.end(),
+              "cow prune of a dead RAM-only entry releases its id (the engine drops its own records)");
         check(e.cow_capture_calls == 2 && e.snaps.size() == 1, "cow re-captured after eviction");
 
         // 5. Slot-limit LRU eviction releases old CoW snapshot IDs
@@ -3406,6 +3413,36 @@ void auto_shared_prefix_cow_budget_and_rows() {
     }
 }
 
+// An engine that cannot save a conversation's rows (the paged BasinKV pool is short): it is not parked, as if
+// evicted, nothing is saved, and the new request is read as usual.
+struct SaveGuardFake : Fake {
+    bool can_save = true;
+    int64_t prepare_calls = 0;
+    bool prepare_save_rows(int64_t end) {
+        check(end > 0, "prepare_save_rows gets the rows' end");
+        ++prepare_calls;
+        return can_save;
+    }
+};
+static_assert(strata::poly::detail::HasPrepareSaveRows<SaveGuardFake>::value, "SaveGuardFake has prepare_save_rows");
+static_assert(!strata::poly::detail::HasPrepareSaveRows<Fake>::value, "Fake has no prepare_save_rows");
+
+void park_skipped_when_rows_cannot_be_saved() {
+    ChatT<SaveGuardFake> c(options(64));
+    c.e.can_save = false;
+    std::vector<int32_t> a = text(1, 9000), b = text(2, 3000);
+    c.ask(a);
+    const int64_t saves = c.e.save_rows_calls;
+    check(c.ask(b) == 0, "park-skip: the new conversation is read as usual");
+    check(c.e.prepare_calls > 0 && c.e.save_rows_calls == saves && c.kept.parked() == 0,
+          "park-skip: the old conversation is not parked and nothing is saved");
+    a = a + text(3, 200);
+    check(c.ask(a) == 0, "park-skip: the dropped conversation is read again from its start");
+    c.e.can_save = true;
+    c.ask(b);
+    check(c.kept.parked() == 1, "park-skip: with room again, parking works");
+}
+
 int main() {
     spill();
     spill_read_pin_releases_heap();
@@ -3442,6 +3479,7 @@ int main() {
     }
     quits = 0;
     long_read();
+    park_skipped_when_rows_cannot_be_saved();
     std::printf("conversations_test: %d checks passed\n", checks);
     return 0;
 }
