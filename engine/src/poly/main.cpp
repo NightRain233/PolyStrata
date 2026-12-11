@@ -68,6 +68,7 @@
 
 namespace {
 
+using strata::poly::BatchMtpMode;
 using strata::poly::CacheOptions;
 using strata::poly::Conversations;
 using strata::poly::Engine;
@@ -77,6 +78,24 @@ using strata::poly::Options;
 using strata::poly::CheckpointDtype;
 using strata::poly::SnapDtype;
 using Clock = std::chrono::steady_clock;
+
+bool parse_batch_mtp_mode(const std::string& raw, BatchMtpMode& out) {
+    std::string s = raw;
+    for (char& c : s) c = (char) std::tolower((unsigned char) c);
+    if (s == "on" || s == "1" || s == "true") {
+        out = BatchMtpMode::kOn;
+        return true;
+    }
+    if (s == "off" || s == "0" || s == "false") {
+        out = BatchMtpMode::kOff;
+        return true;
+    }
+    if (s == "auto") {
+        out = BatchMtpMode::kAuto;
+        return true;
+    }
+    return false;
+}
 
 bool parse_snap_dtype(const std::string& raw, SnapDtype& out) {
     std::string s = raw;
@@ -3100,12 +3119,19 @@ void usage() {
                  "  --batch N              N answers written together, each in a sequence of its own with its own\n"
                  "                         state and attention rows (default 0 = one at a time; at most 16);\n"
                  "                         --slots N is the same\n"
-                 "  --batch-mtp            with --batch and a draft block: each answer written together guesses its\n"
+                 "  --batch-mtp [MODE]     with --batch and a draft block: each answer written together guesses its\n"
                  "                         next token and the step checks it, a guess right gives two tokens\n"
-                 "                         (Qwen3.6's family; STRATA_BATCH_MTP=1 does the same)\n"
+                 "                         (MODE: off [default], on [bare --batch-mtp], or auto [hit-rate-gated\n"
+                 "                         partial-cache speculation]; STRATA_BATCH_MTP=0|1|on|off|auto)\n"
+                 "  --batch-mtp-max-seqs N max active sequences speculating in partial-cache --batch-mtp auto\n"
+                 "                         (1..16, default 2; STRATA_BATCH_MTP_MAX_SEQS)\n"
+                 "  --batch-mtp-min-hit F  minimum decode VRAM expert hit rate for partial-cache --batch-mtp auto\n"
+                 "                         (0..1, default 0.60; STRATA_BATCH_MTP_MIN_HIT)\n"
                  "  --snap-dtype FMT       recurrent rollback snapshot dtype for speculative decoding: f32\n"
                  "                         (default, byte-identical), fp16 (half VRAM, auto-switches to bf16 on\n"
                  "                         overflow), or bf16 (half VRAM, full F32 range; STRATA_SNAP_DTYPE)\n"
+                 "  --draft-cache-boost F  VRAM expert cache priority multiplier for the MTP draft layer\n"
+                 "                         (1.0..16.0, default 1.0 = off; STRATA_DRAFT_CACHE_BOOST)\n"
                  "  --check-batch K        with --tokens and --batch K or more: K prompts answered on their own and\n"
                  "                         then together, compared token by token (takes --kv-whole and\n"
                  "                         --cpu-share 0 and freezes the experts' split, so the expert cache stays as\n"
@@ -3260,6 +3286,50 @@ int main(int argc, char** argv) {
     bool want_trace_events = env_flag_truthy("STRATA_TRACE_EVENTS");
     std::string images, pinned, pin_dir;
     std::vector<int32_t> ids, eos, follow;
+    if (const char* v = std::getenv("STRATA_BATCH_MTP"); v && *v) {
+        BatchMtpMode m = BatchMtpMode::kOff;
+        if (!parse_batch_mtp_mode(v, m)) {
+            std::fprintf(stderr, "strata-poly: STRATA_BATCH_MTP=%s: expected off, on, auto, 0, or 1\n", v);
+            return 2;
+        }
+        o.batch_mtp_mode = m;
+        o.batch_mtp = m != BatchMtpMode::kOff;
+    }
+    if (const char* v = std::getenv("STRATA_BATCH_MTP_MAX_SEQS"); v && *v) {
+        char* end = nullptr;
+        const long n = std::strtol(v, &end, 10);
+        if (end == v || *end != '\0' || n < 1 || n > 16) {
+            std::fprintf(stderr, "strata-poly: STRATA_BATCH_MTP_MAX_SEQS=%s: expected integer in 1..16\n", v);
+            return 2;
+        }
+        o.batch_mtp_max_seqs = (int) n;
+    }
+    if (const char* v = std::getenv("STRATA_BATCH_MTP_MIN_HIT"); v && *v) {
+        char* end = nullptr;
+        const float x = std::strtof(v, &end);
+        if (end == v || *end != '\0' || !std::isfinite(x) || x < 0.f || x > 1.f) {
+            std::fprintf(stderr, "strata-poly: STRATA_BATCH_MTP_MIN_HIT=%s: expected finite float in [0, 1]\n", v);
+            return 2;
+        }
+        o.batch_mtp_min_hit = x;
+    }
+    if (const char* v = std::getenv("STRATA_SNAP_DTYPE"); v && *v) {
+        SnapDtype dt = SnapDtype::kF32;
+        if (!parse_snap_dtype(v, dt)) {
+            std::fprintf(stderr, "strata-poly: STRATA_SNAP_DTYPE=%s: expected f32, fp16, or bf16\n", v);
+            return 2;
+        }
+        o.snap_dtype = dt;
+    }
+    if (const char* v = std::getenv("STRATA_DRAFT_CACHE_BOOST"); v && *v) {
+        char* end = nullptr;
+        const float x = std::strtof(v, &end);
+        if (end == v || *end != '\0' || !std::isfinite(x) || x < 1.f || x > 16.f) {
+            std::fprintf(stderr, "strata-poly: STRATA_DRAFT_CACHE_BOOST=%s: expected finite float in [1, 16]\n", v);
+            return 2;
+        }
+        o.draft_cache_boost = x;
+    }
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto val = [&]() -> const char* {
@@ -3479,8 +3549,48 @@ int main(int argc, char** argv) {
         else if (a == "--expert-gpu") o.expert_gpu = std::atoi(val());
         else if (a == "--expert-gpu-reserve-mib") o.expert_gpu_reserve_mib = std::atoi(val());
         else if (a == "--batch" || a == "--slots") o.batch = std::atoi(val());
-        else if (a == "--batch-mtp") o.batch_mtp = true;
-        else if (a == "--snap-dtype") {
+        else if (a == "--batch-mtp") {
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                const char* raw = argv[++i];
+                BatchMtpMode m = BatchMtpMode::kOff;
+                if (!parse_batch_mtp_mode(raw, m)) {
+                    std::fprintf(stderr, "strata-poly: --batch-mtp %s: expected off, on, or auto\n", raw);
+                    return 2;
+                }
+                o.batch_mtp_mode = m;
+                o.batch_mtp = m != BatchMtpMode::kOff;
+            } else {
+                o.batch_mtp_mode = BatchMtpMode::kOn;
+                o.batch_mtp = true;
+            }
+        } else if (a.rfind("--batch-mtp=", 0) == 0) {
+            const std::string raw = a.substr(12);
+            BatchMtpMode m = BatchMtpMode::kOff;
+            if (!parse_batch_mtp_mode(raw, m)) {
+                std::fprintf(stderr, "strata-poly: --batch-mtp=%s: expected off, on, or auto\n", raw.c_str());
+                return 2;
+            }
+            o.batch_mtp_mode = m;
+            o.batch_mtp = m != BatchMtpMode::kOff;
+        } else if (a == "--batch-mtp-max-seqs") {
+            const char* raw = val();
+            char* end = nullptr;
+            const long n = std::strtol(raw, &end, 10);
+            if (end == raw || *end != '\0' || n < 1 || n > 16) {
+                std::fprintf(stderr, "strata-poly: --batch-mtp-max-seqs %s: expected integer in 1..16\n", raw);
+                return 2;
+            }
+            o.batch_mtp_max_seqs = (int) n;
+        } else if (a == "--batch-mtp-min-hit") {
+            const char* raw = val();
+            char* end = nullptr;
+            const float x = std::strtof(raw, &end);
+            if (end == raw || *end != '\0' || !std::isfinite(x) || x < 0.f || x > 1.f) {
+                std::fprintf(stderr, "strata-poly: --batch-mtp-min-hit %s: expected finite float in [0, 1]\n", raw);
+                return 2;
+            }
+            o.batch_mtp_min_hit = x;
+        } else if (a == "--snap-dtype") {
             const char* raw = val();
             SnapDtype dt = SnapDtype::kF32;
             if (!parse_snap_dtype(raw, dt)) {
@@ -3488,6 +3598,15 @@ int main(int argc, char** argv) {
                 return 2;
             }
             o.snap_dtype = dt;
+        } else if (a == "--draft-cache-boost") {
+            const char* raw = val();
+            char* end = nullptr;
+            const float x = std::strtof(raw, &end);
+            if (end == raw || *end != '\0' || !std::isfinite(x) || x < 1.f || x > 16.f) {
+                std::fprintf(stderr, "strata-poly: --draft-cache-boost %s: expected finite float in [1, 16]\n", raw);
+                return 2;
+            }
+            o.draft_cache_boost = x;
         }
         else if (a == "--check-batch") check = std::atoi(val());
         else if (a == "--check-stagger") stagger = true;
@@ -3572,15 +3691,6 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata-poly: --batch takes 0 to 16, and --check-batch at most --batch prompts, each "
                              "with tokens left of --tokens\n");
         return 2;
-    }
-    if (const char* v = std::getenv("STRATA_BATCH_MTP"); v && std::string(v) == "1") o.batch_mtp = true;
-    if (const char* v = std::getenv("STRATA_SNAP_DTYPE"); v && *v) {
-        SnapDtype dt = SnapDtype::kF32;
-        if (!parse_snap_dtype(v, dt)) {
-            std::fprintf(stderr, "strata-poly: STRATA_SNAP_DTYPE=%s: expected f32, fp16, or bf16\n", v);
-            return 2;
-        }
-        o.snap_dtype = dt;
     }
 #if defined(__linux__) && defined(PR_SET_PTRACER) && defined(PR_SET_PTRACER_ANY)
     if (want_trace_events) (void) prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);

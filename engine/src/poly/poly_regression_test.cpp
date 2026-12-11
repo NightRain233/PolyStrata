@@ -3378,6 +3378,181 @@ int main() {
                        (tag + ": both concurrent slots match solo greedy generation bit-for-bit").c_str());
             }
         }
+
+        // Partial-cache --batch-mtp on/auto + --defer-rank 0 + --snap-dtype fp16/bf16 + --draft-cache-boost +
+        // win_/step_seqs_ mutual exclusion.
+        {
+            ScopedEnv partial_gpu("STRATA_GPU_EXPERTS", "2");
+
+            auto run_partial_solo = [&](const std::vector<int32_t>& pr, int defer_rank, float draft_boost) {
+                Options o;
+                o.model = q4_bmtp_path.string();
+                o.max_context = 64;
+                o.prompt_batch = 32;
+                o.graphs = false;
+                o.kv_grow = false;
+                o.freeze_experts = true;
+                o.defer_rank = defer_rank;
+                o.draft_cache_boost = draft_boost;
+                auto eng = Engine::open(o);
+                eng->eval(pr.data(), (int) pr.size(), true);
+                std::vector<int32_t> out;
+                int32_t next = most_likely(eng->logits(), eng->n_vocab());
+                out.push_back(next);
+                for (int i = 1; i < kWant; ++i) {
+                    eng->eval(&next, 1, true);
+                    next = most_likely(eng->logits(), eng->n_vocab());
+                    out.push_back(next);
+                }
+                return out;
+            };
+
+
+            struct Case {
+                const char* name;
+                BatchMtpMode mode;
+                int defer_rank;
+                int max_seqs;
+                float min_hit;
+                SnapDtype snap_dt;
+                float draft_boost;
+                bool graphs;
+                bool expect_draft;
+                bool expect_defer;
+            };
+            const Case cases[] = {
+                {"partial on+defer+fp16+boost eager", BatchMtpMode::kOn, 0, 2, 0.60f, SnapDtype::kFP16, 2.0f, false, true, true},
+                {"partial on+defer+bf16 graphs", BatchMtpMode::kOn, 0, 2, 0.60f, SnapDtype::kBF16, 2.0f, true, true, true},
+                {"partial auto defer=-1 skips", BatchMtpMode::kAuto, -1, 2, 0.05f, SnapDtype::kFP16, 1.0f, false, false, false},
+                {"partial auto max_seqs=1 skips", BatchMtpMode::kAuto, 0, 1, 0.05f, SnapDtype::kFP16, 1.0f, false, false, true},
+                {"partial auto max_seqs=2 drafts", BatchMtpMode::kAuto, 0, 2, 0.05f, SnapDtype::kBF16, 2.0f, true, true, true},
+            };
+
+            for (const Case& c : cases) {
+                Options o;
+                o.model = q4_bmtp_path.string();
+                o.max_context = 64;
+                o.prompt_batch = 32;
+                o.graphs = c.graphs;
+                o.kv_grow = false;
+                o.freeze_experts = true;
+                o.batch = 2;
+                o.batch_mtp_mode = c.mode;
+                o.batch_mtp = c.mode != BatchMtpMode::kOff;
+                o.batch_mtp_max_seqs = c.max_seqs;
+                o.batch_mtp_min_hit = c.min_hit;
+                o.defer_rank = c.defer_rank;
+                o.snap_dtype = c.snap_dt;
+                o.draft_cache_boost = c.draft_boost;
+                auto eng = Engine::open(o);
+                expect(eng->steps_guesses(), (std::string("qwen4 ") + c.name + ": steps_guesses() active").c_str());
+
+                std::vector<int32_t> got_a, got_b;
+                eng->bind(0);
+                eng->eval(prompt_a.data(), (int) prompt_a.size(), true);
+                got_a.push_back(most_likely(eng->logits(), eng->n_vocab()));
+                eng->copy_seq(0, 1);
+
+                eng->bind(0);
+                eng->reset();
+                eng->eval(prompt_b.data(), (int) prompt_b.size(), true);
+                got_b.push_back(most_likely(eng->logits(), eng->n_vocab()));
+                eng->copy_seq(0, 2);
+
+                bool saw_draft = false;
+                bool saw_all_skip = true;
+                const int64_t def0 = eng->stats().deferred_experts;
+                while ((int) got_a.size() < kWant || (int) got_b.size() < kWant) {
+                    const int seqs[2] = {1, 2};
+                    const int32_t feed[2] = {got_a.back(), got_b.back()};
+                    int32_t g[2] = {-1, -1};
+                    eng->draft_many(seqs, feed, 2, g);
+                    if (g[0] >= 0 || g[1] >= 0) {
+                        saw_draft = true;
+                        saw_all_skip = false;
+                    }
+                    if (c.graphs) eng->step_picks();
+                    eng->step(seqs, feed, 2, g);
+                    int kept[2] = {1, 1};
+                    int row = 0;
+                    for (int s = 0; s < 2; ++s) {
+                        std::vector<int32_t>& got = (s == 0) ? got_a : got_b;
+                        const int32_t p0 = eng->picked(row);
+                        if ((int) got.size() < kWant) got.push_back(p0);
+                        if (g[s] >= 0 && p0 == g[s] && (int) got.size() < kWant) {
+                            const int32_t p1 = eng->picked(row + 1);
+                            got.push_back(p1);
+                            kept[s] = 2;
+                        }
+                        row += (g[s] >= 0) ? 2 : 1;
+                    }
+                    eng->keep_step(kept);
+                }
+                got_a.resize(kWant);
+                got_b.resize(kWant);
+                const int64_t def_delta = eng->stats().deferred_experts - def0;
+                if (c.expect_draft) {
+                    expect(saw_draft, (std::string("qwen4 ") + c.name + ": draft_many produced guesses").c_str());
+                } else {
+                    expect(saw_all_skip, (std::string("qwen4 ") + c.name + ": draft_many cleanly skipped").c_str());
+                }
+                if (c.expect_defer) {
+                    expect(def_delta > 0, (std::string("qwen4 ") + c.name + ": deferred CPU misses in step()").c_str());
+                }
+                const auto pref_a = run_partial_solo(prompt_a, c.defer_rank, c.draft_boost);
+                const auto pref_b = run_partial_solo(prompt_b, c.defer_rank, c.draft_boost);
+                expect(got_a == pref_a && got_b == pref_b,
+                       (std::string("qwen4 ") + c.name + ": matches solo partial-cache greedy tokens").c_str());
+            }
+
+            // Mutual exclusion between window() (win_ > 0) and step() with guesses (!step_seqs_.empty()).
+            {
+                Options o;
+                o.model = q4_bmtp_path.string();
+                o.max_context = 64;
+                o.prompt_batch = 32;
+                o.graphs = false;
+                o.kv_grow = false;
+                o.batch = 2;
+                o.window = 2;
+                o.batch_mtp = true;
+                auto eng = Engine::open(o);
+                eng->bind(0);
+                eng->eval(prompt_a.data(), (int) prompt_a.size(), true);
+                eng->copy_seq(0, 1);
+                eng->bind(0);
+                eng->reset();
+                eng->eval(prompt_b.data(), (int) prompt_b.size(), true);
+                eng->copy_seq(0, 2);
+
+                const int seqs[2] = {1, 2};
+                const int32_t feed[2] = {1, 2};
+                const int32_t g[2] = {3, 4};
+                eng->step(seqs, feed, 2, g);
+                bool threw_win = false;
+                try {
+                    const int32_t w[2] = {1, 2};
+                    eng->window(w, 2);
+                } catch (const std::logic_error&) {
+                    threw_win = true;
+                }
+                expect(threw_win, "qwen4 batch-mtp: window() throws while step() with guesses is unsettled");
+                const int kept[2] = {1, 1};
+                eng->keep_step(kept);
+
+                eng->bind(1);
+                const int32_t w[2] = {1, 2};
+                eng->window(w, 2);
+                bool threw_step = false;
+                try {
+                    eng->step(seqs, feed, 2, g);
+                } catch (const std::logic_error&) {
+                    threw_step = true;
+                }
+                expect(threw_step, "qwen4 batch-mtp: step() throws while window() is unsettled");
+                eng->keep(1);
+            }
+        }
     }
 
     // 14. BasinKV multi-sequence (--basinkv --batch > 0): Qwen4, Qwen35 (incl. --batch-mtp), and Inkling 2
@@ -3628,7 +3803,7 @@ int main() {
 
         const fs::path q4_bkv_path = tmp.path / "qwen4_bkv_batch.gguf";
         write_synthetic_qwen4_draft(q4_bkv_path);
-        verify_arch_batch("Qwen4", q4_bkv_path, "wht_int4", true, false);
+        verify_arch_batch("Qwen4", q4_bkv_path, "wht_int4", true, true);
 #if !defined(STRATA_GPU_METAL)
         verify_arch_batch("Qwen4-QSA", tmp.path / "qwen4_basinkv_qsa.gguf", "wht_int4", true, false, true);
 #endif

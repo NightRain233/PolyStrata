@@ -72,6 +72,9 @@ enum class KvFmt { kAuto = -1, kFp16 = 0, kQ8_0 = 1, kInt8 = 2, kInt8K = 3, kQ4_
 /// Recurrent rollback snapshot precision (opt-in via --snap-dtype).
 enum class SnapDtype : uint8_t { kF32 = 0, kFP16 = 1, kBF16 = 2 };
 
+/// Batch speculative decoding policy (opt-in via --batch-mtp [on|off|auto]).
+enum class BatchMtpMode : uint8_t { kOff = 0, kOn = 1, kAuto = 2 };
+
 inline const char* kv_fmt_name(KvFmt fmt) noexcept {
     switch (fmt) {
         case KvFmt::kFp16: return "fp16";
@@ -255,7 +258,11 @@ struct Options {
     int batch = 0;                ///< sequences beside the first, each with a state and caches of its own (bind(),
                                   ///< step()); 0: one sequence
     bool batch_mtp = false;       ///< step() takes a guess beside each sequence's token (steps_guesses())
+    BatchMtpMode batch_mtp_mode = BatchMtpMode::kOff;   ///< --batch-mtp off|on|auto (off: default)
+    int batch_mtp_max_seqs = 2;   ///< max active seqs speculating in partial-cache --batch-mtp auto
+    float batch_mtp_min_hit = 0.60f;    ///< min decode VRAM expert hit EMA for partial-cache --batch-mtp auto
     SnapDtype snap_dtype = SnapDtype::kF32;   ///< rollback snapshot dtype (--snap-dtype f32|fp16|bf16)
+    float draft_cache_boost = 1.0f;     ///< VRAM cache priority multiplier for MTP draft layer (--draft-cache-boost)
     CheckpointDtype checkpoint_dtype = CheckpointDtype::kF32;   ///< host checkpoint state dtype (--checkpoint-dtype f32|bf16; lossy 7-bit mantissa)
     bool all_logits = false;      ///< size wlogits_ / Mmq::work for sliced eval_all_logits()
 };
@@ -1084,6 +1091,15 @@ protected:
     virtual size_t host_extra_bytes() const { return 0; }
     /// Every expert of this engine's layers is in its cache.
     bool all_cached() const { return cached_ == n_moe_ * n_expert_; }
+    BatchMtpMode effective_batch_mtp_mode() const {
+        if (opt_.batch_mtp_mode != BatchMtpMode::kOff) return opt_.batch_mtp_mode;
+        return opt_.batch_mtp ? BatchMtpMode::kOn : BatchMtpMode::kOff;
+    }
+    bool batch_mtp_enabled() const { return effective_batch_mtp_mode() != BatchMtpMode::kOff; }
+    /// Adaptive gate for --batch-mtp auto: returns true when draft_many() should run the draft layer for `active_seqs`.
+    bool should_draft_step(int active_seqs);
+    void record_gate_step_stats(int64_t d_gpu, int64_t d_cpu, double d_cpu_ms, double step_ms);
+    void record_gate_accept(int offered, int accepted);
     size_t snap_elem_bytes() const { return snap_dtype_ == SnapDtype::kF32 ? sizeof(float) : sizeof(uint16_t); }
     void* snap_ptr(void* base, size_t elem_off) const {
         return base ? static_cast<uint8_t*>(base) + elem_off * snap_elem_bytes() : nullptr;
@@ -1598,7 +1614,7 @@ protected:
     size_t step_bytes_ = 0;         ///< what cudaMemGetInfo() lost to them before the first drop (for the log)
     size_t step_made_ = 0, step_dropped_ = 0, step_unrecorded_ = 0, step_logged_ = 0;
     bool in_step_ = false;          ///< inside step(): record() keeps this step's step recordings
-    bool in_step_guesses_ = false;  ///< inside step() with guesses (batch_mtp): --consensus-bias routing is off
+    bool in_step_guesses_ = false;  ///< inside step() with at least one active speculative guess (guesses[i] >= 0); disables --consensus-bias
     /// record()'s recordings: the call (rec_call_) that made each one.  drop_recordings() keeps that call's.
     std::map<void*, uint64_t> rec_made_;
     uint64_t rec_call_ = 0;         ///< run()s and step()s so far
@@ -1613,7 +1629,8 @@ protected:
     // A recorded launch cannot be given the position as an argument: it reads it here when it runs.  eval() writes
     // the token's place in the sequence and its rotary position before it replays the layers.
     long long* at_ = nullptr;     ///< on the card: {pos(), turn(pos())}, and the same for a window's later tokens
-    long long* h_at_ = nullptr;   ///< pinned
+    long long* h_at_ = nullptr;   ///< pinned (two ping-pong halves of h_at_stride_ elements)
+    size_t h_at_stride_ = 0;
     bool recording_ = false;      ///< a layer's launches are being recorded: positions are read from at_
     bool recorded_ = false;       ///< took_record()
 
@@ -1979,7 +1996,20 @@ protected:
     void drop_next_gather() noexcept;
     void free_next_pin() noexcept;
     void next_copy(int il, int j);
-    void* ev_hr_ = nullptr;                       ///< marks the card's last read of h_r_ by draft_input()
+    void* ev_hr_ = nullptr;                       ///< marks the card's last read of h_r_ slot 0 by draft_input()/draft_rows_of()
+    void* ev_hr_alt_ = nullptr;                   ///< marks the card's last read of h_r_ slot 1 by ping-pong draft_rows_of()
+    // Adaptive hit-rate-gated batch speculation state (--batch-mtp auto, updated strictly during decode step()/keep_step()).
+    double hit_ema_ = 1.0;          ///< decode-only VRAM expert hit rate EMA
+    double accept_ema_ = 0.5;       ///< speculative acceptance rate EMA
+    double cpu_ratio_ema_ = 0.0;    ///< decode CPU expert wall time / step wall time EMA
+    bool auto_draft_on_ = true;     ///< current hysteresis gate state for partial-cache --batch-mtp auto
+    int gate_hold_ = 0;             ///< hysteresis cooldown steps remaining before next state flip
+    int gate_off_steps_ = 0;        ///< consecutive skipped steps while off (triggers periodic 1-step re-probe)
+    int gate_samples_ = 0;          ///< decode step() samples recorded into hit_ema_/cpu_ratio_ema_
+    int gate_accept_samples_ = 0;   ///< keep_step() samples with offered > 0 recorded into accept_ema_
+    uint64_t gate_skip_steps_ = 0;  ///< diagnostic counter: draft_many() calls cleanly skipped by gate
+    uint64_t gate_draft_steps_ = 0; ///< diagnostic counter: draft_many() calls that ran drafting
+    int hr_slot_ = 0;                             ///< next ping-pong slot (0 or 1) for draft_rows_of()
     int staged_il_ = -1;                          ///< the layer whose experts the buffer holds for its next call, or -1
     std::vector<int32_t> staged_;                 ///< those experts, in the buffer's order: one round of the layer's
     double ahead_ms_ = 0, route_ms_ = 0;          ///< what that layer's copy ahead took, and the card to its routing

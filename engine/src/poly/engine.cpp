@@ -1285,7 +1285,8 @@ Engine::~Engine() {
     free_next_pin();
     for (void* p : host_allocs_) cudaFreeHost(p);
     for (void* e : {ev_stage_[0], ev_stage_[1], ev_ahead_, ev_free_, ev_slot_free_[0], ev_slot_free_[1], ev_slot_ready_[0],
-                    ev_slot_ready_[1], ev_in_[0], ev_in_[1], ev_out_[0], ev_out_[1], ev_hr_, ev_saved_, ev_bell_})
+                    ev_slot_ready_[1], ev_in_[0], ev_in_[1], ev_out_[0], ev_out_[1], ev_hr_, ev_hr_alt_, ev_saved_,
+                    ev_bell_})
         if (e) cudaEventDestroy((cudaEvent_t) e);
     for (void*& e : next_ev_) {
         if (e) cudaEventDestroy((cudaEvent_t) e);
@@ -3956,9 +3957,14 @@ void Engine::fill_expert_cache() {
         if (std::find(sizes.begin(), sizes.end(), bytes) == sizes.end()) sizes.push_back(bytes);
         L.trade = (int) (std::find(sizes.begin(), sizes.end(), bytes) - sizes.begin());
         slot_max_ = std::max(slot_max_, bytes);
+        const double draft_boost =
+            (draft_ && il == n_layer_ && opt_.draft_cache_boost > 1.0f) ? (double) opt_.draft_cache_boost : 1.0;
         for (int e = 0; e < n_expert_; ++e) {
             const size_t i = (size_t) il * n_expert_ + e;
-            const double used = (double) ((prior_.empty() ? 0 : prior_[i]) + use_[i]);
+            double used = (double) ((prior_.empty() ? 0 : prior_[i]) + use_[i]);
+            if (draft_boost > 1.0) {
+                used = used > 0.0 ? used * draft_boost : (prior_.empty() ? 1e-6 : 0.0);
+            }
             cands.push_back({il, e, bytes, used / (double) bytes});
             all += bytes;
         }
@@ -5719,9 +5725,11 @@ void Engine::follow(int written) {
         if (L.trade < 0) continue;
         Pick* in = in_.data() + (size_t) L.trade * most;
         Pick* out = out_.data() + (size_t) L.trade * most;
+        const float draft_boost =
+            (draft_ && il == n_layer_ && opt_.draft_cache_boost > 1.0f) ? opt_.draft_cache_boost : 1.0f;
         for (int e = 0; e < n_expert_; ++e) {
             const size_t i = (size_t) il * ne + (size_t) e;
-            const float r = recent_[i];
+            const float r = draft_boost > 1.0f ? recent_[i] * draft_boost : recent_[i];
             const int64_t p = prior_.empty() ? 0 : prior_[i];
             if (L.slot[(size_t) e]) put(out, {il, e, r, p}, less);
             else if (r >= kSwapMin && !coming_[i]) put(in, {il, e, r, p}, more);
@@ -6891,9 +6899,20 @@ void Engine::alloc() {
     snap_stride_ = snap_dtype_ == SnapDtype::kF32 ? rec_n_ : ((rec_n_ + 15u) & ~size_t(15u));
     snap_places_ = snaps_spread() ? std::min(opt_.window - 1, kSnapPlaces) : opt_.window - 1;
     // step() with guesses: every sequence's state after its first row
-    const bool use_batch_mtp = opt_.batch_mtp && opt_.batch > 0 && draft_ && block_layer_ && !block_guess_ &&
-                               !own_blocks() && !next_ && !pass_ && batch_heads() && (rec_n_ == 0 || rows_snaps());
-    step_snap_slots_ = (use_batch_mtp && rec_n_ > 0) ? (opt_.batch + 1) : 0;
+    const BatchMtpMode mtp_mode = effective_batch_mtp_mode();
+    const bool use_batch_mtp = mtp_mode != BatchMtpMode::kOff && opt_.batch > 0 && draft_ && block_layer_ &&
+                               !block_guess_ && !own_blocks() && !next_ && !pass_ && batch_heads() &&
+                               (rec_n_ == 0 || rows_snaps());
+    step_snap_slots_ = 0;
+    if (use_batch_mtp && rec_n_ > 0) {
+        int slots = opt_.batch + 1;
+#if defined(STRATA_GPU_METAL)
+        if (mtp_mode == BatchMtpMode::kAuto && metal_small_ram_cap() != SIZE_MAX) {
+            slots = std::min(slots, std::max(1, opt_.batch_mtp_max_seqs));
+        }
+#endif
+        step_snap_slots_ = slots;
+    }
     const size_t win_slots = snap_places_ > 0 ? (size_t) snap_places_ : 0u;
     const size_t step_slots = (size_t) step_snap_slots_;
     const size_t total_snap_slots = std::max(win_slots, step_slots);
@@ -7012,7 +7031,8 @@ void Engine::alloc() {
     h_r_ = (float*) hmalloc(n * streams() * n_embd_ * sizeof(float), "pinned memory");
     const size_t at_rows = (size_t) std::max(opt_.window, most_step);   // window()'s tokens, step()'s
     at_ = (long long*) dmalloc(at_rows * 2 * sizeof(long long), "scratch");
-    h_at_ = (long long*) hmalloc(at_rows * 2 * sizeof(long long), "pinned memory");
+    h_at_stride_ = at_rows * 2;
+    h_at_ = (long long*) hmalloc(2 * h_at_stride_ * sizeof(long long), "pinned memory");
     h_rl_ = (float*) hmalloc(n * n_expert_ * sizeof(float), "pinned memory");
     // the doorbell's input and answer (bells()): the card writes h_x_ and reads h_cpu_ while the host works on them
     h_x_ = (float*) hmalloc(n * n_embd_ * sizeof(float), "pinned memory", bells());
@@ -8312,7 +8332,7 @@ bool Engine::batched(const Layer& L, int n) const { return mmq_ && L.mmq && n >=
 // sequence's token and its guess.  Sized for kSumRows only, a step of more than four sequences was routed on the
 // host and waited for the card at every layer.
 int Engine::card_rows() const {
-    const int step_rows = (opt_.batch_mtp ? 2 : 1) * (opt_.batch + 1);
+    const int step_rows = (batch_mtp_enabled() ? 2 : 1) * (opt_.batch + 1);
 #if defined(STRATA_GPU_METAL)
     const int bell_rr = bells() ? std::min(kMetalBellMaxRows * n_used_, kMetalBellMaxJobs) : 0;
 #else
@@ -14671,7 +14691,7 @@ void Engine::run(const int32_t* tokens, int n) {
 void Engine::step(const int* seqs, const int32_t* tokens, int n) { step(seqs, tokens, n, nullptr); }
 
 bool Engine::steps_guesses() const {
-    return opt_.batch_mtp && draft_ && block_layer_ && step_h_ && !block_guess_ && !own_blocks() && !next_ &&
+    return batch_mtp_enabled() && draft_ && block_layer_ && step_h_ && !block_guess_ && !own_blocks() && !next_ &&
            !pass_ && batch_heads() && (rec_n_ == 0 || (rows_snaps() && step_snap_));
 }
 
@@ -14707,6 +14727,77 @@ void Engine::check_snap_overflow_and_fallback() {
 #endif
 }
 
+void Engine::record_gate_step_stats(int64_t d_gpu, int64_t d_cpu, double d_cpu_ms, double step_ms) {
+    d_gpu = std::max<int64_t>(0, d_gpu);
+    d_cpu = std::max<int64_t>(0, d_cpu);
+    const int64_t total = d_gpu + d_cpu;
+    if (total > 0) {
+        const double hit = std::clamp<double>((double) d_gpu / (double) total, 0.0, 1.0);
+        hit_ema_ = gate_samples_ == 0 ? hit : (0.15 * hit + 0.85 * hit_ema_);
+    }
+    if (step_ms > 0.01) {
+        const double ratio = d_cpu > 0 ? std::clamp<double>(d_cpu_ms / step_ms, 0.0, 1.5) : 0.0;
+        cpu_ratio_ema_ = gate_samples_ == 0 ? ratio : (0.15 * ratio + 0.85 * cpu_ratio_ema_);
+    }
+    ++gate_samples_;
+}
+
+void Engine::record_gate_accept(int offered, int accepted) {
+    if (offered <= 0) return;
+    const double rate = std::clamp<double>((double) accepted / (double) offered, 0.0, 1.0);
+    // Use faster recovery weight when re-probing from the OFF state so one good probe can re-open the gate.
+    const double alpha = gate_accept_samples_ == 0 ? 1.0 : (auto_draft_on_ ? 0.20 : 0.50);
+    accept_ema_ = alpha * rate + (1.0 - alpha) * accept_ema_;
+    ++gate_accept_samples_;
+}
+
+bool Engine::should_draft_step(int active_seqs) {
+    const BatchMtpMode mode = effective_batch_mtp_mode();
+    if (mode == BatchMtpMode::kOff) return false;
+    if (mode == BatchMtpMode::kOn) return true;
+    // kAuto: all experts in VRAM makes batch speculation essentially free.
+    if (all_cached()) return true;
+    // Hard partial-cache preconditions: without defer_rank >= 0 or above max_seqs, skip drafting cleanly
+    // without mutating hysteresis state so dropping back to <= max_seqs resumes immediately.
+    if (opt_.defer_rank < 0 || active_seqs > std::max(1, opt_.batch_mtp_max_seqs)) return false;
+
+    constexpr int kWarmupSamples = 4;
+    constexpr int kGateHoldSteps = 8;
+    constexpr int kReprobeSteps = 64;
+    const double min_hit = std::clamp<double>(opt_.batch_mtp_min_hit, 0.0, 1.0);
+    const double off_hit = min_hit > 0.05 ? (min_hit - 0.05) : (min_hit * 0.5);
+    const bool low_hit = min_hit > 0.0 && hit_ema_ < off_hit;
+    const bool ok_hit = hit_ema_ >= min_hit;
+    const bool low_accept = gate_accept_samples_ >= kWarmupSamples && accept_ema_ < 0.25;
+    const bool ok_accept = gate_accept_samples_ < kWarmupSamples || accept_ema_ >= 0.35;
+    const bool high_cpu = cpu_ratio_ema_ > 0.94;
+    const bool ok_cpu = cpu_ratio_ema_ < 0.88;
+
+    if (gate_hold_ > 0) {
+        --gate_hold_;
+        return auto_draft_on_;
+    }
+    if (gate_samples_ >= kWarmupSamples) {
+        if (auto_draft_on_) {
+            if (low_hit || low_accept || high_cpu) {
+                auto_draft_on_ = false;
+                gate_hold_ = kGateHoldSteps;
+                gate_off_steps_ = 0;
+            }
+        } else {
+            if (ok_hit && ok_accept && ok_cpu) {
+                auto_draft_on_ = true;
+                gate_hold_ = kGateHoldSteps;
+                gate_off_steps_ = 0;
+            } else if (++gate_off_steps_ >= kReprobeSteps) {
+                gate_off_steps_ = 0;
+                return true;   // single-step re-probe
+            }
+        }
+    }
+    return auto_draft_on_;
+}
+
 int Engine::step_rows_alone() const { return std::min(rows_, kStageRows - 1); }
 
 void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* guesses) {
@@ -14717,11 +14808,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     struct InStep {
         bool& on;
         ~InStep() { on = false; }
-    } in_step{in_step_ = true};
-    struct InStepGuesses {   // rows that carry a speculative guess are never routed by --consensus-bias
-        bool& on;
-        ~InStepGuesses() { on = false; }
-    } in_step_guesses{in_step_guesses_ = guesses != nullptr};
+    } in_step{in_step_ = true}, in_step_guesses{in_step_guesses_ = false};
     struct StepLaunchGuard {
         const int*& s;
         int& n;
@@ -14737,6 +14824,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     if (n < 1 || n > std::min(rows_, sequences())) throw std::logic_error("step takes 1 to sequences() tokens");
     if (guesses && !steps_guesses()) throw std::logic_error("step: guesses need --batch-mtp, a draft block and one card");
     if (!step_seqs_.empty()) throw std::logic_error("step: the rows of the step before are not kept yet (keep_step())");
+    if (win_ > 0) throw std::logic_error("step: a window's tokens are not kept yet (keep())");
     OnCard here(device_, split_);
     // Keep prompt_map_/work_map_ mapped when step() runs inside a BYIELD between() callback during a multi-piece
     // prompt read (avoiding synchronous VMM unmap/remap + ~200 MiB PCIe cache re-upload churn every 512-token piece;
@@ -14749,14 +14837,19 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     }
     mind_card_vram(/*allow_grow=*/false);
     // Validate sequence IDs, context bounds, and aggregate multi-seq KV headroom before mutating any state.
+    bool any_guess = false;
     for (int i = 0; i < n; ++i) {
         if (seqs[i] < 0 || seqs[i] >= sequences() || std::count(seqs, seqs + i, seqs[i]))
             throw std::logic_error("step: no such sequence, or one twice");
         const int64_t s_pos = (seqs[i] == bound_) ? pos_ : seqs_[(size_t) seqs[i]].pos;
         const int m = guesses && guesses[i] >= 0 ? 2 : 1;
+        if (m == 2) any_guess = true;
         if (s_pos + m > opt_.max_context)
             throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
     }
+    // Only mark speculative-guess mode when at least one sequence actually carries a draft token.
+    // Preserves Contract S1 for downstream consensus routing (which skips draft-polluted steps via !in_step_guesses_).
+    in_step_guesses_ = any_guess;
     const size_t total_kv_more = projected_step_kv_bytes(seqs, n, guesses);
     if (total_kv_more > 0 && !ensure_vram_for_kv(total_kv_more, /*allow_reclaim=*/true)) {
         end_read();
@@ -14812,6 +14905,10 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     moe_left_scale_ = nullptr;
     reset_call();
     if (n_swap_ > 0) follow(R);
+    const int64_t gate_gpu0 = stats_.gpu_experts;
+    const int64_t gate_cpu0 = stats_.cpu_experts;
+    const double gate_cpu_ms0 = stats_.cpu_ms;
+    const Clock::time_point gate_t0 = Clock::now();
     tok_ = rtok.data();
     windowed_ = false;
     snap_bits_ = 0;
@@ -14834,7 +14931,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     copy2(h_at_, at_, R * 2 * (int) (sizeof(long long) / 4), nullptr, nullptr, 0, st_);
 
     const size_t wn = (size_t) opt_.window, recs = 3 * wn + (size_t) opt_.batch + 1, rec = (size_t) R - 1;
-    const bool replay = opt_.graphs && can_record(guesses ? 2 : 1) && !opt_.dump && !prompt_scratch_;
+    const bool replay = opt_.graphs && can_record(any_guess ? 2 : 1) && !opt_.dump && !prompt_scratch_;
     const auto replayed = [&](std::vector<void*>& made, size_t key, auto&& work) -> bool {
         if (made.size() <= key) made.resize(key + 1, nullptr);
         if (!made[key]) made[key] = record(work);
@@ -14849,7 +14946,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     // the card for it): its misses go to this thread's workers from inside the launches, which bell_serve() answers
     // once they are handed to the card.  Without the ring, moe_card() would read the mirror's table that card_moe()
     // did not fill for it.
-    const bool defer_call = opt_.defer_rank >= 0 && !all_cached() && !guesses && !opt_.dump && !split_ && R < kStageRows;
+    const bool defer_call = opt_.defer_rank >= 0 && !all_cached() && !opt_.dump && !split_ && R < kStageRows;
     finish_async_loan_return(false);
     bell_ = bell_on(R);
     bell_counts_ |= bell_;
@@ -15598,6 +15695,10 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
         if (!(out_done[0] && out_done[1])) logits_rows(0, R);
         sync_st("step");
         if (timed_step_way && !recorded_ && !freeze_experts_) step_way_took(this, R, halved, ms_since(step_way_t0));
+        if (effective_batch_mtp_mode() == BatchMtpMode::kAuto) {
+            record_gate_step_stats(stats_.gpu_experts - gate_gpu0, stats_.cpu_experts - gate_cpu0,
+                                   stats_.cpu_ms - gate_cpu_ms0, ms_since(gate_t0));
+        }
     }
     recorded_ = recorded_ || prev_recorded;
     if (guesses) {   // keep_step() settles the positions
@@ -15666,8 +15767,13 @@ void Engine::keep_step(const int* kept) {
         }
     }
     if (!rows.empty()) draft_rows_of(rows.data(), toks.data(), (int) rows.size(), nullptr);
+    int gate_offered = 0, gate_accepted = 0;
     for (size_t i = 0; i < step_seqs_.size(); ++i) {
         const int k = kept[i], m = step_rows_[i];
+        if (m == 2) {
+            ++gate_offered;
+            if (k == 2) ++gate_accepted;
+        }
         hold(step_seqs_[i]);
         // a guess that was wrong: the state after the sequence's first row, which that row left
         if (k < m && rec_n_ > 0) {
@@ -15686,6 +15792,9 @@ void Engine::keep_step(const int* kept) {
     }
     step_seqs_.clear();
     step_snap_idx_.clear();
+    if (effective_batch_mtp_mode() == BatchMtpMode::kAuto && gate_offered > 0) {
+        record_gate_accept(gate_offered, gate_accepted);
+    }
     check_snap_overflow_and_fallback();
     hold(home);
 }
@@ -15697,26 +15806,30 @@ void Engine::keep_step(const int* kept) {
 void Engine::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out) {
     Layer& L = layers_[(size_t) n_layer_];
     const size_t e = (size_t) n_embd_;
-    for (int i = 0; i < n; ++i) {
-        hold(rows[i].seq);
-        h_at_[2 * i] = rows[i].pos;
-        h_at_[2 * i + 1] = turn(rows[i].pos);
-    }
-    copy2(h_at_, at_, n * 2 * (int) (sizeof(long long) / 4), nullptr, nullptr, 0, st_);
     // draft_input()'s, with each row's own sequence for its embedding (a picture's rows are a sequence's)
-    if (!ev_hr_) {
+    const size_t half_hr_rows = ((size_t) rows_ * (size_t) streams()) / 2;
+    const bool can_pp = half_hr_rows >= (size_t) n && h_at_stride_ >= (size_t) n * 2;
+    const int slot = can_pp ? (hr_slot_ & 1) : 0;
+    if (can_pp) hr_slot_ = slot ^ 1;
+    void*& ev_slot = (slot == 0) ? ev_hr_ : ev_hr_alt_;
+    if (!ev_slot) {
         cudaEvent_t ev = nullptr;
         ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
-        ev_hr_ = ev;
+        ev_slot = ev;
     } else {
-        ck(cudaEventSynchronize((cudaEvent_t) ev_hr_), "embed");
+        ck(cudaEventSynchronize((cudaEvent_t) ev_slot), "embed");
     }
+    if (!can_pp && ev_hr_alt_) ck(cudaEventSynchronize((cudaEvent_t) ev_hr_alt_), "embed");
+    float* hr_dst = h_r_ + (slot ? half_hr_rows * e : 0u);
+    long long* hat_dst = h_at_ + (slot ? h_at_stride_ : 0u);
     for (int i = 0; i < n; ++i) {
         hold(rows[i].seq);
-        input(tokens[i], rows[i].pos, h_r_ + (size_t) i * e);
+        hat_dst[2 * i] = rows[i].pos;
+        hat_dst[2 * i + 1] = turn(rows[i].pos);
+        input(tokens[i], rows[i].pos, hr_dst + (size_t) i * e);
     }
-    copy2(h_r_, cur_, n * n_embd_, nullptr, nullptr, 0, st_);
-    ck(cudaEventRecord((cudaEvent_t) ev_hr_, cs(st_)), "embed");
+    copy2(hat_dst, at_, n * 2 * (int) (sizeof(long long) / 4), hr_dst, cur_, n * n_embd_, st_);
+    ck(cudaEventRecord((cudaEvent_t) ev_slot, cs(st_)), "embed");
     rms_norm(cur_, fp(d_enorm_), r_, n_embd_, n, rms_eps_, st_, 2 * n_embd_);
     rms_norm(step_h_, fp(d_hnorm_), r_ + e, n_embd_, n, rms_eps_, st_, 2 * n_embd_);
     float* x = r_ + 2 * (size_t) n * e;
@@ -15746,13 +15859,19 @@ void Engine::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeli
     head.n_out = draft_rows();
     lin(head, step_h_, wlogits_, n);
     finish_logits(wlogits_, n);
-    for (int r = 0; r < n; ++r) likeliest(wlogits_ + (size_t) r * head.n_out, head.n_out, out + r, st_);
+    likeliest_rows(wlogits_, head.n_out, n, out, st_);
 }
 
 void Engine::draft_many(const int* seqs, const int32_t* tokens, int n, int32_t* guesses) {
     if (!steps_guesses() || !step_h_ || n < 1 || n > opt_.batch + 1)
         throw std::logic_error("draft_many: guesses need --batch-mtp and a draft block");
     if (!step_seqs_.empty()) throw std::logic_error("draft_many: the rows of the step before are not kept yet");
+    for (int i = 0; i < n; ++i) guesses[i] = -1;
+    if (!should_draft_step(n)) {
+        ++gate_skip_steps_;
+        return;
+    }
+    ++gate_draft_steps_;
     OnCard here(device_, split_);
     for (Engine* e = this; e; e = e->next_.get()) {
         OnCard ec(e->device_, e->split_);
@@ -15762,12 +15881,13 @@ void Engine::draft_many(const int* seqs, const int32_t* tokens, int n, int32_t* 
     }
     const int home = bound_;
     const size_t dh = (size_t) draft_h_floats();
+    const int max_spec = (rec_n_ > 0 && step_snap_slots_ > 0) ? step_snap_slots_ : n;
     // a sequence with no room for its token and a guess after it gets no guess
     std::vector<Row> rows;
     std::vector<int32_t> toks;
     std::vector<int> of;
     for (int i = 0; i < n; ++i) {
-        guesses[i] = -1;
+        if ((int) rows.size() >= max_spec) continue;
         hold(seqs[i]);
         if (pos_ + 2 > opt_.max_context || draft_pos_ < pos_) continue;
         cover(pos_ + 1);
@@ -16762,6 +16882,10 @@ void Engine::window(const int32_t* tokens, int t) {
         for (Engine* e = next_.get(); e; e = e->next_.get()) e->eval_picks_ = false;
         throw std::logic_error("a window takes 1 to max_window() tokens");
     }
+    if (!step_seqs_.empty()) {
+        for (Engine* e = next_.get(); e; e = e->next_.get()) e->eval_picks_ = false;
+        throw std::logic_error("window: a step's rows are not kept yet (keep_step())");
+    }
     OnCard here(device_, split_);
     end_read();
     // the two ways are a choice only with experts on the CPU; a call that records launches says nothing of them
@@ -16918,6 +17042,9 @@ float* Engine::draft_input(const int32_t* tokens, int64_t row, const float* h, i
         ev_hr_ = ev;
     } else {
         ck(cudaEventSynchronize((cudaEvent_t) ev_hr_), "embed");
+    }
+    if (ev_hr_alt_ && rows > ((size_t) rows_ * (size_t) streams()) / 2) {
+        ck(cudaEventSynchronize((cudaEvent_t) ev_hr_alt_), "embed");
     }
     // a call's rows on the CPU threads, as embed_rows() makes them: on this thread a prompt's call of 2,048 held the
     // card up between its draft turns

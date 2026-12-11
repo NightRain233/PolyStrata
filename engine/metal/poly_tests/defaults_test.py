@@ -423,10 +423,22 @@ with tempfile.TemporaryDirectory() as tmp:
     _, cb_err = run(q4_path, '--cache-bias', '0.05', env=cb_env)
     assert 'cache bias 0.05' in cb_err, cb_err
 
-    # --snap-dtype CLI/env validation and default-path equivalence
+    # --snap-dtype, --batch-mtp [off|on|auto], --batch-mtp-*, --draft-cache-boost CLI/env validation and default equivalence
+    run(q4_path, '--batch-mtp', 'bogus', error='expected off, on, or auto')
+    run(q4_path, '--batch-mtp=bogus', error='expected off, on, or auto')
+    run(q4_path, '--batch-mtp-max-seqs', '0', error='expected integer in 1..16')
+    run(q4_path, '--batch-mtp-max-seqs', '17', error='expected integer in 1..16')
+    run(q4_path, '--batch-mtp-min-hit', '1.5', error='expected finite float in [0, 1]')
+    run(q4_path, '--batch-mtp-min-hit', '-0.1', error='expected finite float in [0, 1]')
     run(q4_path, '--snap-dtype', 'int8', error='expected f32, fp16, or bf16')
+    run(q4_path, '--draft-cache-boost', '0.5', error='expected finite float in [1, 16]')
+    run(q4_path, '--draft-cache-boost', '20', error='expected finite float in [1, 16]')
+    run(q4_path, env=dict(os.environ, STRATA_BATCH_MTP='bogus'), error='STRATA_BATCH_MTP=bogus')
+    run(q4_path, env=dict(os.environ, STRATA_BATCH_MTP_MAX_SEQS='0'), error='STRATA_BATCH_MTP_MAX_SEQS=0')
+    run(q4_path, env=dict(os.environ, STRATA_BATCH_MTP_MIN_HIT='2.0'), error='STRATA_BATCH_MTP_MIN_HIT=2.0')
     run(q4_path, env=dict(os.environ, STRATA_SNAP_DTYPE='int4'), error='STRATA_SNAP_DTYPE=int4')
-    q4_exp_def, _ = run(q4_path, '--snap-dtype', 'f32')
+    run(q4_path, env=dict(os.environ, STRATA_DRAFT_CACHE_BOOST='0.5'), error='STRATA_DRAFT_CACHE_BOOST=0.5')
+    q4_exp_def, _ = run(q4_path, '--batch-mtp', 'off', '--snap-dtype', 'f32', '--draft-cache-boost', '1.0')
     assert q4_def == q4_exp_def, (q4_def, q4_exp_def)
 
     # End-to-end synthetic qwen4exp WITH draft block: --snap-dtype, partial-cache auto --window 2, and --partial-window
@@ -440,6 +452,47 @@ with tempfile.TemporaryDirectory() as tmp:
         res_w = subprocess.run(solo_base + ['--snap-dtype', sdt], capture_output=True, text=True,
                                timeout=60, env=nobell_env)
         assert res_w.returncode == 0, (sdt, res_w.returncode, res_w.stderr)
+
+    # Partial-cache --batch-mtp on|auto + --defer-rank 0 + --snap-dtype + --draft-cache-boost + --basinkv
+    partial_env = dict(os.environ, STRATA_GPU_EXPERTS='6')
+
+    def run_mtp(*options, env=partial_env):
+        res = subprocess.run([exe, '--model', str(q4_mtp_path), '--tokens', '1,2,3,4,5,6,7,8,9,10,11,12',
+                              '--max-new', '8', '--max-context', '128', '--prompt-batch', '32',
+                              '--threads', '2', '--window', '2', *options],
+                             capture_output=True, text=True, timeout=60, env=env)
+        assert res.returncode == 0, (options, res.returncode, res.stderr)
+        return res.stdout, res.stderr
+
+    # 1) --batch-mtp on + --defer-rank 0 (recorded Metal Doorbell) + --check-batch 2 --check-stagger
+    _, e_on = run_mtp('--batch', '2', '--check-batch', '2', '--check-stagger', '--batch-mtp', 'on', '--defer-rank', '0')
+    assert 'check-batch: --batch-mtp:' in e_on, e_on
+
+    # 2) Bare --batch-mtp (backward compatible == on) + --snap-dtype fp16 + --defer-rank 0
+    _, e_fp16 = run_mtp('--batch', '2', '--check-batch', '2', '--check-stagger', '--batch-mtp', '--defer-rank', '0',
+                        '--snap-dtype', 'fp16')
+    assert 'check-batch: --batch-mtp:' in e_fp16, e_fp16
+
+    # 3) --batch-mtp=auto + --snap-dtype bf16 + --draft-cache-boost 2.0 + --defer-rank 0
+    _, e_auto = run_mtp('--batch', '2', '--check-batch', '2', '--check-stagger', '--batch-mtp=auto',
+                        '--batch-mtp-max-seqs', '2', '--batch-mtp-min-hit', '0.1',
+                        '--defer-rank', '0', '--snap-dtype', 'bf16', '--draft-cache-boost', '2.0')
+    assert 'check-batch: --batch-mtp:' in e_auto, e_auto
+
+    # 4) --batch-mtp auto with high min-hit (trips auto skip cleanly while keeping hn_/KV fresh)
+    _, e_skip = run_mtp('--batch', '2', '--check-batch', '2', '--batch-mtp', 'auto',
+                        '--batch-mtp-min-hit', '0.99', '--defer-rank', '0', '--snap-dtype', 'fp16')
+    assert 'check-batch: --batch-mtp:' in e_skip, e_skip
+
+    # 5) STRATA_METAL_BELL=0 (host moe_defer) parity with --batch-mtp on --defer-rank 0
+    _, e_nb = run_mtp('--batch', '2', '--check-batch', '2', '--check-stagger', '--batch-mtp', 'on',
+                      '--defer-rank', '0', env=nobell_env)
+    assert 'check-batch: --batch-mtp:' in e_nb, e_nb
+
+    # 6) --basinkv + --batch-mtp on + --defer-rank 0 (exercises BasinKV store_only K/V keep_step + defer)
+    _, e_bkv = run_mtp('--batch', '2', '--check-batch', '2', '--batch-mtp', 'on', '--defer-rank', '0',
+                       '--snap-dtype', 'fp16', '--basinkv', '--basinkv-resident', '256')
+    assert 'check-batch: --batch-mtp:' in e_bkv, e_bkv
 
     def run_win(*options, env=None, expect_rc=0):
         res = subprocess.run(

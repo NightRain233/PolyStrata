@@ -760,7 +760,7 @@ void Qwen4::load_drafter() {
                 throw std::runtime_error("qwen4: --draft-head-q4 requires n_embd divisible by " +
                                          std::to_string(align));
             const size_t q4_bytes = q4_draft_head_bytes(n_embd_, n_rows);
-            const int q4_cols = (opt_.batch_mtp && opt_.batch > 0) ? std::min(8, opt_.batch + 1) : 1;
+            const int q4_cols = (batch_mtp_enabled() && opt_.batch > 0) ? std::min(8, opt_.batch + 1) : 1;
             mtp_head_q4_ = dmalloc(q4_bytes, "MTP Q4_0 draft head");
             mtp_head_q4_act_ = dmalloc(q4_draft_head_act_bytes(n_embd_, q4_cols), "MTP Q4_0 draft head scratch");
             q4_draft_head_pack(output_.p, output_.type, n_embd_, n_vocab_, mtp_dvocab_, n_rows, mtp_head_q4_, st_);
@@ -4080,6 +4080,16 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
         if (basinkv_on()) {
             BasinKvPool* pool = basinkv_of(r.seq);
             if (!pool || S.basin_layer < 0) throw std::logic_error("Qwen4 BasinKV: missing sequence pool");
+            if (store_only) {
+                if (pool->seq_len(S.basin_layer) > (int32_t) r.pos)
+                    pool->truncate_layer(S.basin_layer, (int32_t) r.pos, st_);
+                if (S.il == n_layer_) pool->pad_zeros_to(S.basin_layer, (int32_t) r.pos, st_);
+                for (int t = 0; t < m; ++t) {
+                    pool->append_decode_token_f32(S.basin_layer, k_ + (size_t) (i + t) * kv,
+                                                  v_ + (size_t) (i + t) * kv, (int32_t) (r.pos + t), st_);
+                }
+                continue;
+            }
             const int res = pool->resident_tokens();
             const bool q8_hot = pool->hot_quant() == BasinHotQuant::kQ8_0;
             uint16_t* hk = q8_hot ? nullptr : pool->hot_k(S.basin_layer);
@@ -5016,6 +5026,9 @@ void Qwen4::draft_input_q4(const int32_t* tokens, int64_t row, const float* h, i
         } else {
             ck(cudaEventSynchronize((cudaEvent_t) ev_hr_), "embed");
         }
+        if (ev_hr_alt_ && (size_t) n > ((size_t) rows_ * (size_t) streams()) / 2) {
+            ck(cudaEventSynchronize((cudaEvent_t) ev_hr_alt_), "embed");
+        }
         const auto one = [&](int t) { input(tokens[t], row + t, h_r_ + (size_t) t * e); };
         if (n >= 64 && workers_) {
             for (int t = 0; t < n; ++t)
@@ -5208,6 +5221,7 @@ void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likelie
         }
     } restore_bound{*this, home};
 
+    const size_t half_hr_rows = ((size_t) rows_ * (size_t) streams()) / 2;
     for (int at = 0, m = 0; at < n; at += m) {
         m = std::min(step_cap, n - at);
         if (m > 1 && at + m < n && rows[at + m - 1].seq == rows[at + m].seq) --m;
@@ -5215,26 +5229,30 @@ void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likelie
         const int32_t* chunk_toks = tokens + at;
         const float* chunk_h = step_h_ + (size_t) at * dh;
 
-        for (int i = 0; i < m; ++i) {
-            hold(chunk_rows[i].seq);
-            h_at_[2 * i] = chunk_rows[i].pos;
-            h_at_[2 * i + 1] = turn(chunk_rows[i].pos);
-        }
-        copy2(h_at_, at_, m * 2 * (int) (sizeof(long long) / 4), nullptr, nullptr, 0, st_);
-
-        if (!ev_hr_) {
+        // Ping-pong between two disjoint halves of h_r_ and h_at_ so keep_step() -> draft_many() avoids
+        // waiting on ev_hr_ for keep_step()'s K/V work before writing the next embeddings.
+        const bool can_pp = half_hr_rows >= (size_t) m && h_at_stride_ >= (size_t) m * 2;
+        const int slot = can_pp ? (hr_slot_ & 1) : 0;
+        if (can_pp) hr_slot_ = slot ^ 1;
+        void*& ev_slot = (slot == 0) ? ev_hr_ : ev_hr_alt_;
+        if (!ev_slot) {
             cudaEvent_t ev = nullptr;
             ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
-            ev_hr_ = ev;
+            ev_slot = ev;
         } else {
-            ck(cudaEventSynchronize((cudaEvent_t) ev_hr_), "embed");
+            ck(cudaEventSynchronize((cudaEvent_t) ev_slot), "embed");
         }
+        if (!can_pp && ev_hr_alt_) ck(cudaEventSynchronize((cudaEvent_t) ev_hr_alt_), "embed");
+        float* hr_dst = h_r_ + (slot ? half_hr_rows * e : 0u);
+        long long* hat_dst = h_at_ + (slot ? h_at_stride_ : 0u);
         for (int i = 0; i < m; ++i) {
             hold(chunk_rows[i].seq);
-            input(chunk_toks[i], chunk_rows[i].pos, h_r_ + (size_t) i * e);
+            hat_dst[2 * i] = chunk_rows[i].pos;
+            hat_dst[2 * i + 1] = turn(chunk_rows[i].pos);
+            input(chunk_toks[i], chunk_rows[i].pos, hr_dst + (size_t) i * e);
         }
-        copy2(h_r_, cur_, m * n_embd_, nullptr, nullptr, 0, st_);
-        ck(cudaEventRecord((cudaEvent_t) ev_hr_, cs(st_)), "embed");
+        copy2(hat_dst, at_, m * 2 * (int) (sizeof(long long) / 4), hr_dst, cur_, m * n_embd_, st_);
+        ck(cudaEventRecord((cudaEvent_t) ev_slot, cs(st_)), "embed");
 
         q4_mtp_eh_concat(cur_, chunk_h, fp(d_enorm_), fp(d_hnorm_), gr_xn_, n_embd_, hc_, m, rms_eps_, st_);
         const int total_s = m * hc_;
@@ -5256,7 +5274,7 @@ void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likelie
             } clear{rows_of_};
             rows_of_ = chunk_rows;
             n_rows_of_ = m;
-            if (!out && !basinkv_on()) attn_rows(B, S, n_layer_, m, /*store_only=*/true);
+            if (!out) attn_rows(B, S, n_layer_, m, /*store_only=*/true);
             else block_attend(chunk_rows[0].pos, m);
         }
         if (!out) continue;
@@ -5292,10 +5310,13 @@ void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likelie
             q4_draft_head_gemv(mtp_head_q4_, xn_, mtp_head_q4_act_, wlogits_, n_embd_, mtp_head_rows_, m,
                                output_.scale, st_);
             finish_logits(wlogits_, m);
-            for (int r = 0; r < m; ++r) {
-                float* lg = wlogits_ + (size_t) r * (size_t) mtp_head_rows_;
-                if (mtp_dvocab_) q4_likeliest_remap(lg, mtp_head_rows_, mtp_dvocab_, out + at + r, st_);
-                else likeliest(lg, mtp_head_rows_, out + at + r, st_);
+            if (mtp_dvocab_) {
+                for (int r = 0; r < m; ++r) {
+                    float* lg = wlogits_ + (size_t) r * (size_t) mtp_head_rows_;
+                    q4_likeliest_remap(lg, mtp_head_rows_, mtp_dvocab_, out + at + r, st_);
+                }
+            } else {
+                likeliest_rows(wlogits_, mtp_head_rows_, m, out + at, st_);
             }
             continue;
         }
@@ -5316,8 +5337,7 @@ void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likelie
         head.n_out = Engine::draft_rows();
         lin(head, xn_, wlogits_, m, xq_);
         finish_logits(wlogits_, m);
-        for (int r = 0; r < m; ++r)
-            likeliest(wlogits_ + (size_t) r * (size_t) head.n_out, head.n_out, out + at + r, st_);
+        likeliest_rows(wlogits_, head.n_out, m, out + at, st_);
     }
 }
 

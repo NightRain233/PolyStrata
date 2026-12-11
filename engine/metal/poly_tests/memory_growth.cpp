@@ -678,7 +678,8 @@ public:
         d_wts_ = static_cast<float*>(dmalloc(size_t(rows_) * kUsed * sizeof(float), "bell wts"));
         d_slots_ = static_cast<void**>(dmalloc(size_t(kLayers) * kExperts * sizeof(void*), "bell slots"));
         at_ = static_cast<long long*>(dmalloc(size_t(rows_) * 2 * sizeof(long long), "bell at"));
-        h_at_ = static_cast<long long*>(hmalloc(size_t(rows_) * 2 * sizeof(long long), "bell h_at"));
+        h_at_stride_ = size_t(rows_) * 2;
+        h_at_ = static_cast<long long*>(hmalloc(2 * h_at_stride_ * sizeof(long long), "bell h_at"));
         h_r_ = static_cast<float*>(hmalloc(size_t(rows_) * kEmbd * sizeof(float), "bell h_r"));
         h_rl_ = static_cast<float*>(hmalloc(size_t(rows_) * kExperts * sizeof(float), "bell h_rl"));
         h_x_ = static_cast<float*>(hmalloc(size_t(rows_) * kEmbd * sizeof(float), "bell h_x"));
@@ -1011,7 +1012,8 @@ public:
         d_wts_ = static_cast<float*>(dmalloc(size_t(rows_) * kUsed * sizeof(float), "step wts"));
         d_slots_ = static_cast<void**>(dmalloc(size_t(kLayers) * kExperts * sizeof(void*), "step slots"));
         at_ = static_cast<long long*>(dmalloc(size_t(rows_) * 2 * sizeof(long long), "step at"));
-        h_at_ = static_cast<long long*>(hmalloc(size_t(rows_) * 2 * sizeof(long long), "step h_at"));
+        h_at_stride_ = size_t(rows_) * 2;
+        h_at_ = static_cast<long long*>(hmalloc(2 * h_at_stride_ * sizeof(long long), "step h_at"));
         h_r_ = static_cast<float*>(hmalloc(size_t(rows_) * kEmbd * sizeof(float), "step h_r"));
         h_rl_ = static_cast<float*>(hmalloc(size_t(rows_) * kExperts * sizeof(float), "step h_rl"));
         h_x_ = static_cast<float*>(hmalloc(size_t(rows_) * kEmbd * sizeof(float), "step h_x"));
@@ -1266,6 +1268,113 @@ public:
         if (!metal_bell_chunk_slots_.empty()) metal_bell_chunk_slots_.erase(metal_bell_chunk_slots_.begin());
     }
 
+    // Opt-in helper to test --batch-mtp + --defer-rank >= 0 + recorded Metal Doorbell + rollback.
+    void enable_batch_mtp_for_test() {
+        if (guesses_ready_) return;
+        opt_.batch_mtp = true;
+        opt_.batch_mtp_mode = strata::poly::BatchMtpMode::kOn;
+        draft_ = true;
+        block_layer_ = true;
+        rec_n_ = kEmbd;
+        state_n_ = rec_n_ + kEmbd;
+        const size_t state_floats = state_n_ + size_t(rows_) * kEmbd;
+        for (int s = 0; s < kSeqs; ++s) {
+            seqs_[s].state = static_cast<float*>(dmalloc(state_floats * sizeof(float), "step seq state"));
+            std::memset(g::host_view(seqs_[s].state), 0, state_floats * sizeof(float));
+        }
+        state_ = seqs_[0].state;
+        hn_ = state_ + rec_n_;
+        snap_dtype_ = strata::poly::SnapDtype::kF32;
+        snap_stride_ = rec_n_;
+        step_snap_slots_ = kSeqs;
+        step_snap_ = static_cast<float*>(dmalloc(size_t(kSeqs) * snap_stride_ * sizeof(float), "step snap"));
+        snap_ = step_snap_;
+        step_h_ = static_cast<float*>(dmalloc(size_t(2 * kSeqs) * kEmbd * sizeof(float), "step h"));
+        h_guesses_ = static_cast<strata::poly::Likeliest*>(
+            hmalloc(size_t(kSeqs) * sizeof(strata::poly::Likeliest), "step guesses"));
+        guesses_ready_ = true;
+    }
+    std::vector<float> step_guesses_and_read(const std::vector<int>& seqs, const std::vector<int32_t>& toks,
+                                             const std::vector<int32_t>& guesses, int defer_rank,
+                                             const std::vector<int>& kept) {
+        reset_positions();
+        opt_.defer_rank = defer_rank;
+        step(seqs.data(), toks.data(), int(seqs.size()), guesses.data());
+        int total_rows = 0;
+        for (int32_t gtok : guesses) total_rows += (gtok >= 0 ? 2 : 1);
+        std::vector<float> out(size_t(total_rows) * kVocab);
+        for (int r = 0; r < total_rows; ++r)
+            std::memcpy(out.data() + size_t(r) * kVocab, logits_of(r), kVocab * sizeof(float));
+        if (!kept.empty()) {
+            keep_step(kept.data());
+            ck(g::stream_synchronize(static_cast<g::Stream>(st_)));
+        }
+        return out;
+    }
+    std::vector<float> read_seq_state_rec(int seq) {
+        ck(g::stream_synchronize(static_cast<g::Stream>(st_)));
+        std::vector<float> v(kEmbd);
+        const float* p = (seq == bound_) ? state_ : seqs_[size_t(seq)].state;
+        std::memcpy(v.data(), g::host_view(p), size_t(kEmbd) * sizeof(float));
+        return v;
+    }
+    std::vector<float> tok_embed_ref(int32_t tok) const {
+        std::vector<float> v(kEmbd);
+        std::memcpy(v.data(), tok_table_.data() + size_t(tok) * kEmbd, size_t(kEmbd) * sizeof(float));
+        return v;
+    }
+    void set_win_for_test(int w) { win_ = w; }
+    void clear_step_seqs_for_test() { step_seqs_.clear(); step_snap_idx_.clear(); }
+    bool last_in_step_guesses() const { return last_in_step_guesses_; }
+    int last_can_record_n() const { return last_can_record_n_; }
+
+    // Test Engine::run() window() halves branch with 16-bit FP16 snapshots (tight 3 * snap_stride_ * 2B allocation).
+    std::vector<float> test_window_halves_fp16(const std::vector<int32_t>& toks4, int keep_n) {
+        enable_batch_mtp_for_test();
+        metal_invalidate_graphs();
+        bind(0);
+        reset_positions();
+        opt_.defer_rank = -1;
+        opt_.window = 4;
+        snap_places_ = 3;
+        snap_dtype_ = strata::poly::SnapDtype::kFP16;
+        snap_stride_ = (rec_n_ + 15u) & ~size_t(15u);
+        const size_t tight_bytes = size_t(snap_places_) * snap_stride_ * sizeof(uint16_t);
+        snap_ = static_cast<float*>(dmalloc(tight_bytes, "tight fp16 win snap"));
+        step_snap_ = snap_;
+        if (!tok_fp16_dev_) {
+            tok_fp16_dev_ = static_cast<uint16_t*>(
+                dmalloc(size_t(kVocab) * kEmbd * sizeof(uint16_t), "tok fp16 table"));
+            uint16_t* hv = static_cast<uint16_t*>(g::host_view(tok_fp16_dev_));
+            for (size_t i = 0; i < tok_table_.size(); ++i) {
+                const _Float16 h = static_cast<_Float16>(tok_table_[i]);
+                std::memcpy(hv + i, &h, sizeof(uint16_t));
+            }
+        }
+        const bool prev_draft = draft_;
+        draft_ = false;
+        halves_ = true;
+        halves_snap_at_seen_.clear();
+        window(toks4.data(), int(toks4.size()));
+        keep(keep_n);
+        ck(g::stream_synchronize(static_cast<g::Stream>(st_)));
+        halves_ = false;
+        draft_ = prev_draft;
+        snap_dtype_ = strata::poly::SnapDtype::kF32;
+        snap_stride_ = rec_n_;
+        snap_ = static_cast<float*>(dmalloc(size_t(kSeqs) * snap_stride_ * sizeof(float), "step snap restore"));
+        step_snap_ = snap_;
+        return read_seq_state_rec(0);
+    }
+    const std::vector<const void*>& halves_snap_at_seen() const { return halves_snap_at_seen_; }
+    size_t fp16_snap_stride_bytes() const { return ((kEmbd + 15u) & ~size_t(15u)) * sizeof(uint16_t); }
+    std::vector<float> tok_embed_fp16_ref(int32_t tok) const {
+        std::vector<float> v(kEmbd);
+        for (int i = 0; i < kEmbd; ++i)
+            v[i] = static_cast<float>(static_cast<_Float16>(tok_table_[size_t(tok) * kEmbd + i]));
+        return v;
+    }
+
 protected:
     void on_end_capture() override {
         if (fail_after_first_chunk_) {
@@ -1283,8 +1392,14 @@ protected:
     }
     bool bells() const override { return true; }
     bool batch_heads() const override { return true; }
+    bool rows_snaps() const override { return guesses_ready_; }
     bool tail_by_rows() const override { return tail_by_rows_flag; }
     bool metal_bell_defer_ok() const override { return bell_defer_ok_flag; }
+    bool can_record(int n) const override {
+        last_can_record_n_ = n;
+        return true;
+    }
+    void draft_rows_of(const Row*, const int32_t*, int, strata::poly::Likeliest*) override {}
     void slots_moved() override {
         if (!(opt_.cache_bias > 0.f)) return;
         const size_t ne = size_t(n_expert_);
@@ -1303,7 +1418,7 @@ protected:
     void alloc_caches() override {}
     void load_geometry() override {}
     void load_layer(int) override {}
-    size_t recurrent_floats() const override { return 0; }
+    size_t recurrent_floats() const override { return guesses_ready_ ? kEmbd : 0; }
     size_t card_row_bytes() const override { return 0; }
     void save_card_rows(int64_t, int64_t, uint8_t*) override {}
     void load_card_rows(const uint8_t*, int64_t, int64_t, int64_t, int64_t) override {}
@@ -1316,6 +1431,31 @@ protected:
     void save_layer(int, int64_t, uint8_t*) override {}
 
     void layer_head(Layer& L, int il, int n) override {
+        if (il == 0) {
+            last_in_step_guesses_ = in_step_guesses_;
+            if (guesses_ready_ && rows_of_) {
+                for (int r = 0; r < n; ++r) {
+                    float* st_dst = seq_state(rows_of_[r].seq, state_);
+                    strata::poly::copy2(r_ + size_t(r) * kEmbd, st_dst, kEmbd, nullptr, nullptr, 0, st_);
+                    if (rows_of_[r].snap) {
+                        strata::poly::copy2(st_dst, rows_of_[r].snap, kEmbd, nullptr, nullptr, 0, st_);
+                    }
+                }
+            } else if (guesses_ready_ && !rows_of_ && snap_bits_ != 0 && snap_at_ != nullptr &&
+                       snap_dtype_ == strata::poly::SnapDtype::kFP16 && tok_fp16_dev_ && tok_) {
+                halves_snap_at_seen_.push_back(snap_at_);
+                size_t slot = 0;
+                for (int r = 0; r < n; ++r) {
+                    if ((snap_bits_ >> r) & 1u) {
+                        void* dst = snap_ptr(snap_at_, slot * snap_stride_);
+                        ck(g::memcpy_async(dst, tok_fp16_dev_ + size_t(tok_[r]) * kEmbd,
+                                           size_t(kEmbd) * sizeof(uint16_t), g::kDeviceToDevice,
+                                           static_cast<g::Stream>(st_)));
+                        ++slot;
+                    }
+                }
+            }
+        }
         if (!L.moe) {
             for (int r = 0; r < n; ++r)
                 strata::poly::axpy(dense_bias_[il], 1.0f, r_ + size_t(r) * kEmbd, kEmbd, true, st_);
@@ -1369,6 +1509,11 @@ private:
     int throw_on_launch_ = 0;
     int launch_count_ = 0;
     bool saw_bell_pending_on_throw_ = false;
+    bool guesses_ready_ = false;
+    bool last_in_step_guesses_ = false;
+    mutable int last_can_record_n_ = 0;
+    uint16_t* tok_fp16_dev_ = nullptr;
+    std::vector<const void*> halves_snap_at_seen_;
     std::vector<float> tok_table_;
     std::vector<uint8_t> host_exp_;
     std::vector<float*> dense_bias_;
@@ -1380,6 +1525,89 @@ private:
 // with partial VRAM cache (8/16 experts cached, n_used = 8), exercising 0 misses, partial misses, all 8 misses,
 // chained i = 0/1/2 draft steps, il = n_layer_ stats/use/recent bounds, metal_bell_ring_layer failure fallback,
 // and exception-safety bell_unwind() before bell_serve().
+class BatchMtpGateEngine final : public strata::poly::Engine {
+public:
+    struct Config {
+        bool can_batch_mtp = true;
+        bool enable_batch_mtp = true;
+        bool can_snap16 = false;
+        strata::poly::BatchMtpMode batch_mtp_mode = strata::poly::BatchMtpMode::kOff;
+        strata::poly::SnapDtype snap_dtype = strata::poly::SnapDtype::kF32;
+        int batch_mtp_max_seqs = 2;
+        float batch_mtp_min_hit = 0.60f;
+        int defer_rank = -1;
+        int window = 4;
+        int batch = 3;
+    };
+    Config cfg;
+    explicit BatchMtpGateEngine(const Config& c) : cfg(c) {
+        opt_.batch_mtp = cfg.enable_batch_mtp;
+        opt_.batch_mtp_mode = cfg.batch_mtp_mode;
+        opt_.batch_mtp_max_seqs = cfg.batch_mtp_max_seqs;
+        opt_.batch_mtp_min_hit = cfg.batch_mtp_min_hit;
+        opt_.snap_dtype = cfg.snap_dtype;
+        opt_.defer_rank = cfg.defer_rank;
+        opt_.batch = cfg.batch;
+        opt_.window = cfg.window;
+        opt_.max_context = 64;
+        opt_.prompt_batch = 32;
+        opt_.gpu_experts = false;
+        n_embd_ = 64;
+        n_ff_exp_ = 64;
+        n_expert_ = 4;
+        n_used_ = 1;
+        n_vocab_ = 16;
+        n_layer_ = 1;
+        n_moe_ = 1;
+        lo_ = 0;
+        hi_ = 1;
+        draft_ = true;
+        block_layer_ = true;
+        layers_.resize(1);
+        g::Stream stream; ck(g::stream_create(&stream)); st_ = stream;
+        alloc();
+    }
+    bool snap_is_shared() const { return snap_ != nullptr && step_snap_ != nullptr && snap_ == step_snap_; }
+    size_t snap_alloc_bytes() const { return snap_alloc_bytes_; }
+    strata::poly::SnapDtype actual_snap_dtype() const { return snap_dtype_; }
+    uint64_t snap_ovf_fallbacks() const { return snap_ovf_fallbacks_; }
+    bool has_snap_ovf_buf() const { return d_snap_ovf_ != nullptr && h_snap_ovf_ != nullptr; }
+    const void* snap_base_ptr() const { return step_snap_ ? step_snap_ : snap_; }
+    void simulate_snap_ovf_and_check() {
+        if (h_snap_ovf_) *h_snap_ovf_ = 1u;
+        check_snap_overflow_and_fallback();
+    }
+    uint32_t read_snap_ovf() const { return h_snap_ovf_ ? *h_snap_ovf_ : 0u; }
+    void set_all_cached_for_test(bool all) { cached_ = all ? (n_moe_ * n_expert_) : 0; }
+    void set_defer_rank_for_test(int r) { opt_.defer_rank = r; }
+    bool test_should_draft(int active_seqs) { return should_draft_step(active_seqs); }
+    void test_record_step(int64_t d_gpu, int64_t d_cpu, double d_cpu_ms, double step_ms) {
+        record_gate_step_stats(d_gpu, d_cpu, d_cpu_ms, step_ms);
+    }
+    void test_record_accept(int offered, int accepted) { record_gate_accept(offered, accepted); }
+
+protected:
+    bool batch_heads() const override { return true; }
+    bool rows_snaps() const override { return cfg.can_batch_mtp; }
+    bool supports_snap16() const override { return cfg.can_snap16; }
+    size_t recurrent_floats() const override { return 128; }
+    void alloc_caches() override {}
+    void load_geometry() override {}
+    void load_layer(int) override {}
+    size_t card_row_bytes() const override { return 0; }
+    void save_card_rows(int64_t, int64_t, uint8_t*) override {}
+    void load_card_rows(const uint8_t*, int64_t, int64_t, int64_t, int64_t) override {}
+    void assign_scratch() override {}
+    int widest() const override { return n_embd_; }
+    int streams() const override { return 1; }
+    void layer_head(Layer&, int, int) override {}
+    void layer_tail(Layer&, int, int) override {}
+    void output_rows(int, int, float*) override {}
+    void route(int, const float*, int32_t, int*, float*, float*) const override {}
+    void moe_shared(const Layer&, int, int) override {}
+    void save_layer(int, int64_t, uint8_t*) override {}
+};
+
 class DraftBellEngine final : public strata::poly::Engine {
 public:
     static constexpr int kEmbd = 64, kFf = 64, kExperts = 16, kUsed = 8, kTrunkLayers = 2, kDraftLayer = 2, kVocab = 16;
@@ -3287,6 +3515,195 @@ int main() {
             eng.run_trim_step_graphs(0, /*all=*/true);
             require(eng.step_pass_count() == 0 && eng.step_used_count() == 0 && eng.chunk_slot_count() == 0,
                     "trim_step_graphs(0, true) left stale entries in step_passes_/step_used_/metal_bell_chunk_slots_");
+
+            // 6) step() with guesses != nullptr + --defer-rank 0 across recorded Metal Doorbell and STRATA_METAL_BELL=0
+            //    (moe_defer); Contract S1 (in_step_guesses_), rollback accept/reject equivalence, rsnap_slot graph key
+            //    safety, win_/step_seqs_ mutual exclusion, and window() halves FP16 snap_at_ byte stride.
+            eng.tail_by_rows_flag = false;
+            eng.invalidate();
+            eng.enable_batch_mtp_for_test();
+            const std::vector<int32_t> g_both = {7, 9};
+            const std::vector<int32_t> g_skip = {-1, -1};
+            const std::vector<int32_t> g_left = {7, -1};
+            const std::vector<int32_t> g_right = {-1, 9};
+
+            // Host moe_defer reference (STRATA_METAL_BELL=0)
+            setenv("STRATA_METAL_BELL", "0", 1);
+            eng.reset_stats();
+            const auto g_ref = eng.step_guesses_and_read(seqs2, toks2, g_both, /*defer_rank=*/0, {1, 2});
+            require(eng.stats().deferred_experts > 0,
+                    "step(guesses) with --defer-rank 0 and STRATA_METAL_BELL=0 did not defer CPU misses");
+            require(vec_exact(eng.read_seq_state_rec(seqs2[0]), eng.tok_embed_ref(toks2[0])),
+                    "step(guesses) moe_defer reject (k=1) did not restore seq 0 t=0 state");
+            require(vec_exact(eng.read_seq_state_rec(seqs2[1]), eng.tok_embed_ref(g_both[1])),
+                    "step(guesses) moe_defer accept (k=2) did not preserve seq 1 t=1 state");
+
+            // Recorded chunked Metal Doorbell with guesses + --defer-rank 0
+            unsetenv("STRATA_METAL_BELL");
+            setenv("STRATA_METAL_BELL_CHUNK", "4", 1);
+            eng.invalidate();
+            (void) eng.step_guesses_and_read(seqs2, toks2, g_both, /*defer_rank=*/0, {1, 2}); // rediscover L.card = 1
+            eng.reset_stats();
+            const auto g_bell_out = eng.step_guesses_and_read(seqs2, toks2, g_both, /*defer_rank=*/0, {1, 2});
+            require(eng.stats().deferred_experts > 0,
+                    "step(guesses) recorded Metal Doorbell with --defer-rank 0 did not defer CPU misses");
+            require(vec_close(g_bell_out, g_ref, 1e-4f),
+                    "step(guesses) recorded Metal Doorbell diverged from host moe_defer");
+            require(eng.last_in_step_guesses() && eng.last_can_record_n() == 2,
+                    "Contract S1: active guesses did not set in_step_guesses_=true / can_record(2)");
+            require(vec_exact(eng.read_seq_state_rec(seqs2[0]), eng.tok_embed_ref(toks2[0])) &&
+                        vec_exact(eng.read_seq_state_rec(seqs2[1]), eng.tok_embed_ref(g_both[1])),
+                    "step(guesses) recorded Metal Doorbell accept/reject rollback mismatch");
+
+            // Contract S1: all-skipped guesses {-1, -1} must keep in_step_guesses_=false and query can_record(1)
+            (void) eng.step_guesses_and_read(seqs2, toks2, g_skip, /*defer_rank=*/0, {1, 1});
+            require(!eng.last_in_step_guesses() && eng.last_can_record_n() == 1,
+                    "Contract S1: all-skipped guesses={-1,-1} unexpectedly set in_step_guesses_=true or can_record(2)");
+
+            // rsnap_slot graph key safety: alternate {7, -1} and {-1, 9} with replay ON; both must restore cleanly
+            (void) eng.step_guesses_and_read(seqs2, toks2, g_left, /*defer_rank=*/0, {1, 1});
+            require(vec_exact(eng.read_seq_state_rec(seqs2[0]), eng.tok_embed_ref(toks2[0])),
+                    "rsnap_slot graph key: {7,-1} rollback failed for seq 0");
+            (void) eng.step_guesses_and_read(seqs2, toks2, g_right, /*defer_rank=*/0, {1, 1});
+            require(vec_exact(eng.read_seq_state_rec(seqs2[1]), eng.tok_embed_ref(toks2[1])),
+                    "rsnap_slot graph key: {-1,9} rollback failed for seq 1");
+            (void) eng.step_guesses_and_read(seqs2, toks2, g_left, /*defer_rank=*/0, {1, 1});
+            require(vec_exact(eng.read_seq_state_rec(seqs2[0]), eng.tok_embed_ref(toks2[0])),
+                    "rsnap_slot graph key replay: {7,-1} rollback failed after {-1,9}");
+
+            // Mutual exclusion between window() (win_ > 0) and step() with guesses (!step_seqs_.empty())
+            eng.set_win_for_test(2);
+            bool threw_win = false;
+            try {
+                eng.step(seqs2.data(), toks2.data(), 2, g_both.data());
+            } catch (const std::logic_error&) {
+                threw_win = true;
+            }
+            eng.set_win_for_test(0);
+            require(threw_win, "step() did not throw while win_ > 0 (shared snap_ mutual exclusion)");
+
+            (void) eng.step_guesses_and_read(seqs2, toks2, g_both, /*defer_rank=*/0, /*kept=*/{});
+            bool threw_step = false;
+            try {
+                eng.window(toks2.data(), 2);
+            } catch (const std::logic_error&) {
+                threw_step = true;
+            }
+            eng.clear_step_seqs_for_test();
+            require(threw_step, "window() did not throw while !step_seqs_.empty() (shared snap_ mutual exclusion)");
+
+            // Engine::run() halves with --snap-dtype fp16: second half (at=2) must advance snap_at_ by 2 * snap_stride_ * 2B
+            setenv("STRATA_METAL_BELL", "0", 1);
+            const auto halves_restored = eng.test_window_halves_fp16(toks4, /*keep_n=*/3);
+            require(eng.halves_snap_at_seen().size() == 2,
+                    "window() halves test did not execute both halves on layer 0");
+            const ptrdiff_t half_delta = static_cast<const uint8_t*>(eng.halves_snap_at_seen()[1]) -
+                                         static_cast<const uint8_t*>(eng.halves_snap_at_seen()[0]);
+            require(half_delta == ptrdiff_t(2 * eng.fp16_snap_stride_bytes()),
+                    "Engine::run() halves snap_at_ did not use 16-bit snap_ptr/snap_stride_ byte stride");
+            require(vec_exact(halves_restored, eng.tok_embed_fp16_ref(toks4[2])),
+                    "window() halves FP16 keep(3) did not restore exact FP16 slot 2 state");
+            unsetenv("STRATA_METAL_BELL");
+        }
+        {
+            // Unified rollback snapshot, --snap-dtype fp16/bf16 + overflow fallback, and --batch-mtp auto gate hysteresis
+            BatchMtpGateEngine::Config c_f32;
+            c_f32.can_batch_mtp = true;
+            c_f32.enable_batch_mtp = true;
+            c_f32.batch_mtp_mode = strata::poly::BatchMtpMode::kOn;
+            c_f32.can_snap16 = true;
+            c_f32.snap_dtype = strata::poly::SnapDtype::kF32;
+            BatchMtpGateEngine snap_f32(c_f32);
+            require(snap_f32.snap_is_shared(),
+                    "snap_ and step_snap_ did not share one unified rollback snapshot allocation");
+
+            BatchMtpGateEngine::Config c_fp16 = c_f32;
+            c_fp16.snap_dtype = strata::poly::SnapDtype::kFP16;
+            BatchMtpGateEngine snap_fp16(c_fp16);
+            require(snap_fp16.actual_snap_dtype() == strata::poly::SnapDtype::kFP16 &&
+                        snap_fp16.snap_alloc_bytes() * 2 == snap_f32.snap_alloc_bytes() &&
+                        snap_fp16.has_snap_ovf_buf(),
+                    "--snap-dtype fp16 did not halve snapshot allocation or allocate overflow detector");
+            const void* fp16_ptr_before = snap_fp16.snap_base_ptr();
+            snap_fp16.simulate_snap_ovf_and_check();
+            require(snap_fp16.actual_snap_dtype() == strata::poly::SnapDtype::kBF16 &&
+                        snap_fp16.snap_base_ptr() == fp16_ptr_before &&
+                        snap_fp16.snap_ovf_fallbacks() == 1 && snap_fp16.read_snap_ovf() == 0u,
+                    "FP16 overflow did not lazily auto-switch to BF16 with zero reallocation");
+
+            BatchMtpGateEngine::Config c_bf16 = c_f32;
+            c_bf16.snap_dtype = strata::poly::SnapDtype::kBF16;
+            BatchMtpGateEngine snap_bf16(c_bf16);
+            require(snap_bf16.actual_snap_dtype() == strata::poly::SnapDtype::kBF16 &&
+                        snap_bf16.snap_alloc_bytes() * 2 == snap_f32.snap_alloc_bytes() &&
+                        !snap_bf16.has_snap_ovf_buf(),
+                    "--snap-dtype bf16 did not halve snapshot allocation");
+
+            BatchMtpGateEngine::Config c_unsup16 = c_fp16;
+            c_unsup16.can_snap16 = false;
+            BatchMtpGateEngine snap_unsup16(c_unsup16);
+            require(snap_unsup16.actual_snap_dtype() == strata::poly::SnapDtype::kF32 &&
+                        snap_unsup16.snap_alloc_bytes() == snap_f32.snap_alloc_bytes(),
+                    "unsupported architecture did not fall back --snap-dtype fp16 to f32");
+
+            // Adaptive --batch-mtp auto gate: preconditions, hysteresis cooldown, 64-step re-probe, and CPU ratio
+            BatchMtpGateEngine::Config c_auto = c_f32;
+            c_auto.batch_mtp_mode = strata::poly::BatchMtpMode::kAuto;
+            c_auto.batch_mtp_max_seqs = 2;
+            c_auto.batch_mtp_min_hit = 0.60f;
+            c_auto.defer_rank = -1;
+            BatchMtpGateEngine gate(c_auto);
+            gate.set_all_cached_for_test(true);
+            require(gate.test_should_draft(4),
+                    "--batch-mtp auto with all_cached() did not allow drafting regardless of defer_rank/active_seqs");
+
+            gate.set_all_cached_for_test(false);
+            require(!gate.test_should_draft(2),
+                    "--batch-mtp auto partial-cache with defer_rank=-1 unexpectedly allowed drafting");
+            gate.set_defer_rank_for_test(0);
+            require(gate.test_should_draft(2),
+                    "--batch-mtp auto partial-cache with defer_rank=0 and active_seqs=2 should start ON");
+            require(!gate.test_should_draft(3),
+                    "--batch-mtp auto partial-cache with active_seqs=3 > max_seqs=2 did not skip drafting");
+            require(gate.test_should_draft(2),
+                    "transient active_seqs > max_seqs unexpectedly latched gate OFF when returning to active_seqs=2");
+
+            // Low VRAM hit rate trips gate OFF after warmup, holds 8 steps, then recovers when hit_ema >= 0.60
+            for (int i = 0; i < 12; ++i) gate.test_record_step(/*d_gpu=*/30, /*d_cpu=*/70, /*d_cpu_ms=*/20.0, 100.0);
+            require(!gate.test_should_draft(2),
+                    "--batch-mtp auto did not turn OFF on sustained low VRAM hit rate (< 0.55)");
+            for (int i = 0; i < 20; ++i) gate.test_record_step(/*d_gpu=*/90, /*d_cpu=*/10, /*d_cpu_ms=*/5.0, 100.0);
+            for (int h = 0; h < 8; ++h)
+                require(!gate.test_should_draft(2), "--batch-mtp auto did not honor 8-step hysteresis cooldown");
+            require(gate.test_should_draft(2),
+                    "--batch-mtp auto did not recover ON once hit_ema >= min_hit after cooldown");
+            for (int h = 0; h < 8; ++h) require(gate.test_should_draft(2), "ON cooldown unexpectedly flipped OFF");
+
+            // Low acceptance rate trips gate OFF, triggers 1-step re-probe on step 64, and recovers on good probe
+            for (int i = 0; i < 12; ++i) gate.test_record_accept(2, 0);
+            require(!gate.test_should_draft(2),
+                    "--batch-mtp auto did not turn OFF on sustained low acceptance (< 0.25)");
+            for (int h = 0; h < 8; ++h) require(!gate.test_should_draft(2), "OFF cooldown did not hold");
+            for (int s_off = 0; s_off < 63; ++s_off)
+                require(!gate.test_should_draft(2), "re-probe fired too early before 64 skipped steps");
+            require(gate.test_should_draft(2), "--batch-mtp auto did not fire 1-step re-probe on step 64");
+            gate.test_record_accept(2, 2);
+            require(gate.test_should_draft(2), "--batch-mtp auto did not recover ON after successful re-probe");
+            for (int h = 0; h < 8; ++h) require(gate.test_should_draft(2), "ON cooldown after re-probe failed");
+
+            // Healthy high-overlap CPU ratio (~0.88-0.91 under Metal bell_defer_) must NOT false-trip gate OFF.
+            for (int i = 0; i < 25; ++i) gate.test_record_step(/*d_gpu=*/75, /*d_cpu=*/25, /*d_cpu_ms=*/90.0, 100.0);
+            require(gate.test_should_draft(2),
+                    "--batch-mtp auto falsely tripped OFF on healthy 0.90 overlapped CPU ratio");
+
+            // Saturated CPU bottleneck ratio (> 0.94) trips gate OFF even with good hit/accept, recovers below 0.88
+            for (int i = 0; i < 30; ++i) gate.test_record_step(/*d_gpu=*/75, /*d_cpu=*/25, /*d_cpu_ms=*/98.0, 100.0);
+            require(!gate.test_should_draft(2),
+                    "--batch-mtp auto did not turn OFF when cpu_ratio_ema > 0.94");
+            for (int i = 0; i < 30; ++i) gate.test_record_step(/*d_gpu=*/75, /*d_cpu=*/25, /*d_cpu_ms=*/40.0, 100.0);
+            for (int h = 0; h < 8; ++h) require(!gate.test_should_draft(2), "CPU-ratio OFF cooldown failed");
+            require(gate.test_should_draft(2),
+                    "--batch-mtp auto did not recover ON when cpu_ratio_ema dropped below 0.88");
         }
         }
         if constexpr (!strata::poly::metal_bell::kHasNativeBell<g::Stream>) {

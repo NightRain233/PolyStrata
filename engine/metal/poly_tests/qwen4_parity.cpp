@@ -1912,6 +1912,263 @@ int test_mtp_split_and_gdn(g::Stream s) {
     return bad;
 }
 
+inline uint16_t f32_to_bf16_rne_ref(float x) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &x, sizeof(bits));
+    if ((bits & 0x7fffffffu) > 0x7f800000u) return 0x7fc0u;
+    bits += 0x7fffu + ((bits >> 16) & 1u);
+    return static_cast<uint16_t>(bits >> 16);
+}
+
+inline float bf16_to_f32_ref(uint16_t h) {
+    uint32_t bits = uint32_t(h) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+inline float fp16_clamp_round_ref(float x, bool& ovf) {
+    if (!std::isfinite(x) || std::fabs(x) > 65504.0f) {
+        ovf = true;
+        x = std::isnan(x) ? 0.0f : (x > 0.0f ? 65504.0f : -65504.0f);
+    }
+    const _Float16 h = static_cast<_Float16>(x);
+    return static_cast<float>(h);
+}
+
+int test_snap16_parity(g::Stream s) {
+    int bad = 0;
+
+    // 1) q4_gdn_decode_fused_seqs (and q4_gdn_decode_fused window snap_mask) in FP16 and BF16:
+    //    exact round-trip vs CPU-rounded F32 snapshot + zero overflow flag on normal inputs.
+    for (int fmt : {p::kSnapFP16, p::kSnapBF16}) {
+        const char* fn = fmt == p::kSnapFP16 ? "fp16" : "bf16";
+        const int s_dim = 128, v_heads = 4, k_heads = 2;
+        const int conv_dim = (2 * k_heads + v_heads) * s_dim;
+        const int d_inner = v_heads * s_dim;
+        const int n_seqs = 2;
+        const int seq_rows[n_seqs] = {2, 2};
+        const int total_rows = 4;
+        const size_t past_n = size_t(3) * conv_dim;
+        const size_t state_n = size_t(v_heads) * s_dim * s_dim;
+        const size_t stride = (past_n + state_n + 15u) & ~size_t(15u);
+        const size_t qg_row = size_t(conv_dim + d_inner);
+        const size_t ba_row = size_t(2 * v_heads);
+
+        auto qg = values(size_t(total_rows) * qg_row, 0.4f);
+        auto ba = values(size_t(total_rows) * ba_row, 0.3f);
+        auto cw = values(size_t(conv_dim) * 4, 0.25f);
+        auto dt = values(v_heads, 0.1f);
+        auto a_vec = values(v_heads, 0.1f);
+        for (auto& v : a_vec) v = -0.4f - std::abs(v);
+        auto onorm = values(s_dim, 0.1f);
+        for (auto& v : onorm) v += 1.0f;
+
+        std::vector<std::vector<float>> past0(n_seqs), state0(n_seqs);
+        for (int si = 0; si < n_seqs; ++si) {
+            past0[si] = values(past_n, 0.2f * float(si + 1));
+            state0[si] = values(state_n, 0.05f * float(si + 1));
+            // Embed FP16 subnormals and BF16 extreme values into past0/state0 (preserved across shift/decay)
+            past0[si][0] = 1e-6f;
+            past0[si][1] = 1e-7f;
+            if (fmt == p::kSnapBF16) {
+                past0[si][2] = 1e-30f;
+                past0[si][3] = 1e20f;
+            }
+        }
+
+        Buffer dqg(qg), dba(ba), dcw(cw), ddt(dt), da_vec(a_vec), donorm(onorm);
+        Buffer qkv(size_t(total_rows) * conv_dim * 4), alpha(size_t(total_rows) * v_heads * 4),
+            beta(size_t(total_rows) * v_heads * 4), out(size_t(total_rows) * d_inner * 4);
+
+        // Reference F32 snapshot
+        std::deque<Buffer> ref_past, ref_state, ref_snap;
+        p::SeqStates rconv{}, rdelta{};
+        rconv.n = rdelta.n = n_seqs;
+        for (int si = 0; si < n_seqs; ++si) {
+            ref_past.emplace_back(past0[si]);
+            ref_state.emplace_back(state0[si]);
+            ref_snap.emplace_back(stride * 4);
+            ck(g::memset_async(ref_snap.back().ptr, 0, stride * 4, s));
+            rconv.first[si] = rdelta.first[si] = si * 2;
+            rconv.rows[si] = rdelta.rows[si] = seq_rows[si];
+            rconv.state[si] = ref_past[si].as();
+            rdelta.state[si] = ref_state[si].as();
+            rconv.snap[si] = ref_snap[si].as();
+            rdelta.snap[si] = ref_snap[si].as() + past_n;
+        }
+        p::q4_gdn_decode_fused_seqs(dqg.as(), dba.as(), dcw.as(), rconv, qkv.as(), alpha.as(), beta.as(),
+                                    ddt.as(), da_vec.as(), rdelta, donorm.as(), out.as(), nullptr,
+                                    s_dim, v_heads, k_heads, total_rows, 1e-6f, s, stride);
+
+        // 16-bit snapshot + restore
+        std::deque<Buffer> f_past, f_state, f_snap16, f_restored;
+        Buffer ovf_buf(sizeof(uint32_t));
+        ck(g::memset_async(ovf_buf.ptr, 0, sizeof(uint32_t), s));
+        p::SeqStates fconv{}, fdelta{};
+        fconv.n = fdelta.n = n_seqs;
+        fconv.snap_fmt = fdelta.snap_fmt = fmt;
+        fconv.snap_ovf = fdelta.snap_ovf = ovf_buf.as<uint32_t>();
+        for (int si = 0; si < n_seqs; ++si) {
+            f_past.emplace_back(past0[si]);
+            f_state.emplace_back(state0[si]);
+            f_snap16.emplace_back(stride * sizeof(uint16_t));
+            f_restored.emplace_back((past_n + state_n) * sizeof(float));
+            ck(g::memset_async(f_snap16.back().ptr, 0, stride * sizeof(uint16_t), s));
+            fconv.first[si] = fdelta.first[si] = si * 2;
+            fconv.rows[si] = fdelta.rows[si] = seq_rows[si];
+            fconv.state[si] = f_past[si].as();
+            fdelta.state[si] = f_state[si].as();
+            fconv.snap[si] = f_snap16[si].ptr;
+            fdelta.snap[si] = static_cast<uint16_t*>(f_snap16[si].ptr) + past_n;
+        }
+        p::q4_gdn_decode_fused_seqs(dqg.as(), dba.as(), dcw.as(), fconv, qkv.as(), alpha.as(), beta.as(),
+                                    ddt.as(), da_vec.as(), fdelta, donorm.as(), out.as(), nullptr,
+                                    s_dim, v_heads, k_heads, total_rows, 1e-6f, s, stride);
+        for (int si = 0; si < n_seqs; ++si) {
+            if (fmt == p::kSnapFP16) {
+                p::f16_to_f32(static_cast<const uint16_t*>(f_snap16[si].ptr), f_restored[si].as(), past_n + state_n, s);
+            } else {
+                p::bf16_to_f32(static_cast<const uint16_t*>(f_snap16[si].ptr), f_restored[si].as(), past_n + state_n, s);
+            }
+        }
+        ck(g::stream_synchronize(s));
+
+        const uint32_t ovf_val = ovf_buf.read<uint32_t>(1)[0];
+        if (ovf_val != 0u) {
+            std::printf("snap16 gdn_seqs (%s): unexpected overflow flag=%u\n", fn, ovf_val);
+            ++bad;
+        }
+        for (int si = 0; si < n_seqs; ++si) {
+            auto ref_all = ref_snap[si].read(past_n + state_n);
+            std::vector<float> exp_all(past_n + state_n);
+            bool ref_ovf = false;
+            for (size_t i = 0; i < exp_all.size(); ++i) {
+                exp_all[i] = (fmt == p::kSnapFP16) ? fp16_clamp_round_ref(ref_all[i], ref_ovf)
+                                                   : bf16_to_f32_ref(f32_to_bf16_rne_ref(ref_all[i]));
+            }
+            char lbl[96];
+            std::snprintf(lbl, sizeof(lbl), "snap16 gdn_seqs (%s) seq[%d]", fn, si);
+            bad += compare(f_restored[si].read(past_n + state_n), exp_all, lbl, 0.0f);
+        }
+
+        // Also verify single-seq window() snap_mask path (q4_gdn_decode_fused)
+        Buffer w_past(past0[0]), w_state(state0[0]), w_snap(2 * stride * sizeof(uint16_t)),
+            w_restored((past_n + state_n) * sizeof(float));
+        ck(g::memset_async(ovf_buf.ptr, 0, sizeof(uint32_t), s));
+        p::q4_gdn_decode_fused(dqg.as(), dba.as(), dcw.as(), w_past.as(), qkv.as(), alpha.as(), beta.as(),
+                               ddt.as(), da_vec.as(), w_state.as(), donorm.as(), out.as(), nullptr,
+                               s_dim, v_heads, k_heads, 2, 1e-6f, s,
+                               w_snap.ptr, static_cast<uint16_t*>(w_snap.ptr) + past_n, stride, 1u,
+                               fmt, ovf_buf.as<uint32_t>());
+        if (fmt == p::kSnapFP16) {
+            p::f16_to_f32(static_cast<const uint16_t*>(w_snap.ptr), w_restored.as(), past_n + state_n, s);
+        } else {
+            p::bf16_to_f32(static_cast<const uint16_t*>(w_snap.ptr), w_restored.as(), past_n + state_n, s);
+        }
+        ck(g::stream_synchronize(s));
+        auto ref0 = ref_snap[0].read(past_n + state_n);
+        std::vector<float> exp0(past_n + state_n);
+        bool ref_ovf0 = false;
+        for (size_t i = 0; i < exp0.size(); ++i) {
+            exp0[i] = (fmt == p::kSnapFP16) ? fp16_clamp_round_ref(ref0[i], ref_ovf0)
+                                            : bf16_to_f32_ref(f32_to_bf16_rne_ref(ref0[i]));
+        }
+        char lbl[96];
+        std::snprintf(lbl, sizeof(lbl), "snap16 gdn_window (%s)", fn);
+        bad += compare(w_restored.read(past_n + state_n), exp0, lbl, 0.0f);
+    }
+
+    // 2) FP16 finite-clamp + overflow detection & subnormal preservation on q4_ple_conv_res / _seqs
+    //    and unfused conv4_silu + gdn_step_sigmoid
+    {
+        const int channels = 64, conv_k = 4, dil = 1, hlen = 3;
+        const size_t hist_n = size_t(channels) * hlen;
+        std::vector<float> cin(size_t(2) * channels, 0.25f);
+        std::vector<float> gated(size_t(2) * channels, 0.1f);
+        std::vector<float> w(size_t(channels) * conv_k, 0.01f);
+        std::vector<float> hid(size_t(2) * channels, 0.0f);
+        std::vector<float> hist(hist_n, 0.5f);
+        // After t=0 shift: hist[c*3 + 0] gets old hist[c*3 + 1], hist[c*3 + 1] gets old hist[c*3 + 2],
+        // hist[c*3 + 2] gets cin[0*channels + c]. Put special values in cin[0..5] so they land directly in snap!
+        cin[0] = 70000.0f;                                      // +overflow -> +65504.0f
+        cin[1] = -90000.0f;                                     // -overflow -> -65504.0f
+        cin[2] = std::numeric_limits<float>::infinity();        // +Inf -> +65504.0f
+        cin[3] = std::numeric_limits<float>::quiet_NaN();       // NaN -> 0.0f
+        cin[4] = 1e-6f;                                         // FP16 subnormal -> preserved non-zero
+        cin[5] = 1e-7f;                                         // FP16 tiny subnormal -> preserved non-zero
+
+        Buffer dcin(cin), dg(gated), dw(w), dhid(hid), dhist(hist);
+        Buffer snap16(hist_n * sizeof(uint16_t)), restored(hist_n * sizeof(float)), ovf(sizeof(uint32_t));
+        ck(g::memset_async(ovf.ptr, 0, sizeof(uint32_t), s));
+        p::SeqStates ss{};
+        ss.n = 1;
+        ss.first[0] = 0;
+        ss.rows[0] = 2;
+        ss.state[0] = dhist.as();
+        ss.snap[0] = snap16.ptr;
+        ss.snap_fmt = p::kSnapFP16;
+        ss.snap_ovf = ovf.as<uint32_t>();
+        p::q4_ple_conv_res_seqs(dcin.as(), dg.as(), dw.as(), ss, dhid.as(), channels, conv_k, dil, s);
+        p::f16_to_f32(static_cast<const uint16_t*>(snap16.ptr), restored.as(), hist_n, s);
+        ck(g::stream_synchronize(s));
+
+        const uint32_t ovf_flag = ovf.read<uint32_t>(1)[0];
+        auto got = restored.read(hist_n);
+        if (ovf_flag == 0u) {
+            std::printf("snap16 ple_seqs FP16 overflow: expected ovf != 0, got 0\n");
+            ++bad;
+        }
+        bool ok = got[0 * hlen + 2] == 65504.0f && got[1 * hlen + 2] == -65504.0f &&
+                  got[2 * hlen + 2] == 65504.0f && got[3 * hlen + 2] == 0.0f &&
+                  got[4 * hlen + 2] > 0.0f && std::fabs(got[4 * hlen + 2] - float(_Float16(1e-6f))) == 0.0f &&
+                  got[5 * hlen + 2] > 0.0f && std::fabs(got[5 * hlen + 2] - float(_Float16(1e-7f))) == 0.0f;
+        if (!ok) {
+            std::printf("snap16 ple_seqs FP16 clamp/subnormal mismatch: got=[%g,%g,%g,%g,%g,%g]\n",
+                        got[0 * hlen + 2], got[1 * hlen + 2], got[2 * hlen + 2], got[3 * hlen + 2],
+                        got[4 * hlen + 2], got[5 * hlen + 2]);
+            ++bad;
+        } else {
+            std::printf("snap16 ple_seqs FP16 overflow clamp + subnormals: OK (ovf=%u)\n", ovf_flag);
+        }
+
+        // Unfused conv4_silu + gdn_step_sigmoid BF16 & FP16 overflow check
+        const int cd = 64;
+        std::vector<float> cx(size_t(2) * cd, 0.25f), cpast(size_t(3) * cd, 0.1f), cw4(size_t(cd) * 4, 0.1f);
+        cx[0] = 80000.0f;
+        cx[1] = 1e-30f;
+        cx[2] = 1e20f;
+        Buffer dcx(cx), dcp_fp16(cpast), dcp_bf16(cpast), dcw4(cw4), dcy(size_t(2) * cd * 4);
+        Buffer csnap_fp16(size_t(3) * cd * sizeof(uint16_t)), csnap_bf16(size_t(3) * cd * sizeof(uint16_t));
+        Buffer crest_fp16(size_t(3) * cd * sizeof(float)), crest_bf16(size_t(3) * cd * sizeof(float));
+        Buffer covf_fp16(sizeof(uint32_t)), covf_bf16(sizeof(uint32_t));
+        ck(g::memset_async(covf_fp16.ptr, 0, sizeof(uint32_t), s));
+        ck(g::memset_async(covf_bf16.ptr, 0, sizeof(uint32_t), s));
+        p::conv4_silu(dcx.as(), dcp_fp16.as(), dcw4.as(), dcy.as(), cd, 2, s, csnap_fp16.ptr,
+                      size_t(3) * cd, 1u, p::kSnapFP16, covf_fp16.as<uint32_t>());
+        p::conv4_silu(dcx.as(), dcp_bf16.as(), dcw4.as(), dcy.as(), cd, 2, s, csnap_bf16.ptr,
+                      size_t(3) * cd, 1u, p::kSnapBF16, covf_bf16.as<uint32_t>());
+        p::f16_to_f32(static_cast<const uint16_t*>(csnap_fp16.ptr), crest_fp16.as(), size_t(3) * cd, s);
+        p::bf16_to_f32(static_cast<const uint16_t*>(csnap_bf16.ptr), crest_bf16.as(), size_t(3) * cd, s);
+        ck(g::stream_synchronize(s));
+        auto rf = crest_fp16.read(size_t(3) * cd);
+        auto rb = crest_bf16.read(size_t(3) * cd);
+        const bool conv_ok = covf_fp16.read<uint32_t>(1)[0] != 0u && covf_bf16.read<uint32_t>(1)[0] == 0u &&
+                             rf[0 * 3 + 2] == 65504.0f &&
+                             rb[0 * 3 + 2] == bf16_to_f32_ref(f32_to_bf16_rne_ref(80000.0f)) &&
+                             rb[1 * 3 + 2] == bf16_to_f32_ref(f32_to_bf16_rne_ref(1e-30f)) &&
+                             rb[2 * 3 + 2] == bf16_to_f32_ref(f32_to_bf16_rne_ref(1e20f));
+        if (!conv_ok) {
+            std::printf("snap16 conv4_silu FP16/BF16 mismatch\n");
+            ++bad;
+        } else {
+            std::printf("snap16 conv4_silu FP16 overflow + BF16 extremes: OK\n");
+        }
+    }
+
+    return bad;
+}
+
 }  // namespace
 
 int main() {
@@ -1923,6 +2180,7 @@ int main() {
     bad += test_ple(s);
     bad += test_qsa(s);
     bad += test_mtp_split_and_gdn(s);
+    bad += test_snap16_parity(s);
     ck(g::stream_destroy(s));
     if (bad) std::printf("FAIL: %d total mismatches\n", bad);
     else std::printf("PASS: all Qwen4 Metal parity checks\n");
