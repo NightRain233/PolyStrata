@@ -559,11 +559,14 @@ with tempfile.TemporaryDirectory() as tmp:
     assert 'unified-memory default --conversation-cache-min-free-mib' not in info_0_err, info_0_err
 
     # 6) --ram-experts-mib -1 conflict warning guard on tight unified memory (partial cache vs all-cached/auto)
-    _, e_ram_warn = run_win('--ram-experts-mib', '-1', '--conversation-cache-min-free-mib', '20000', env=part2_env)
+    # The floor must exceed available host memory on any machine (the engine warns when outside_bytes + floor
+    # does not fit), so derive it from physical RAM: 20000 MiB only did that on hosts with <= 16 GiB.
+    tight_floor = str(max(20000, total_mib + 1024))
+    _, e_ram_warn = run_win('--ram-experts-mib', '-1', '--conversation-cache-min-free-mib', tight_floor, env=part2_env)
     assert 'warning: --ram-experts-mib -1 maps' in e_ram_warn, e_ram_warn
-    _, e_ram_auto = run_win('--conversation-cache-min-free-mib', '20000', env=part2_env)
+    _, e_ram_auto = run_win('--conversation-cache-min-free-mib', tight_floor, env=part2_env)
     assert 'warning: --ram-experts-mib -1 maps' not in e_ram_auto, e_ram_auto
-    _, e_ram_all = run_win('--ram-experts-mib', '-1', '--conversation-cache-min-free-mib', '20000')
+    _, e_ram_all = run_win('--ram-experts-mib', '-1', '--conversation-cache-min-free-mib', tight_floor)
     assert 'warning: --ram-experts-mib -1 maps' not in e_ram_all, e_ram_all
 
 print('Metal defaults: effective settings, explicit equivalence, opt-outs, qwen4exp dense-requant, cache-bias, tail-renorm, batch-mtp, consensus routing, Phase F combo and WHI-1413 Layer 1 auto-config')
