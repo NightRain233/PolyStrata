@@ -32,10 +32,13 @@ int main(){
         bad+=compare(dq.read(qkv.size()),qkv,"GDN normalized Q/K");bad+=compare(da.read(alpha.size()),alpha,"GDN decay");
     }
     // WY/UT chunked GDN (dim=128, snap=nullptr, snaps=0): exercises full chunks, partial tail chunks (40, 57, 300),
-    // super_rows boundary (300 > 256), SiLU + sigmoid output gates, and near-zero decay stability.
+    // super_rows boundary (300 > 256), SiLU + sigmoid output gates, and near-zero decay stability.  1100 crosses two
+    // super-chunk boundaries with a ragged tail where super_rows is 512 (> 32 GB machines; 4 of 256 elsewhere), so the
+    // state carried from one super chunk into the next is checked.  The chunked path runs under
+    // STRATA_METAL_GDN_CHUNK=1 on Apple10 (poly_recurrent_parity_chunk); elsewhere these rows check poly_gdn_scan.
     const bool prev_opt = g::metal::optimize();
     g::metal::set_optimize(true);
-    for (int rows : {32, 40, 57, 64, 128, 300}) {
+    for (int rows : {32, 40, 57, 64, 128, 300, 1100}) {
         for (bool use_sigmoid : {false, true}) {
             const int dim = 128, heads = 4, keys = 2;
             const size_t row_n = size_t(2 * keys + heads) * dim, state_n = size_t(heads) * dim * dim;

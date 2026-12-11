@@ -346,6 +346,19 @@ int test_moe_mpp(g::Stream s, std::mt19937& rng) {
     int bad = 0;
     const float inf = std::numeric_limits<float>::infinity();
 
+    // 0) The process-wide scratch growing (first, while it is small): n=64, a capture that grows it (n=512, the old
+    //    buffer kept while capturing), n=4096 (the retired buffers freed), then n=64 again on the grown buffer.  Their
+    //    own generator, so the cases below keep their inputs.
+    std::mt19937 grow_rng(1473);
+    bad += run_moe_case(s, grow_rng, 8 /*Q8_0*/, 8 /*Q8_0*/, 64, 8, 64, 64, 64, inf, true, false, false,
+                        "poly_moe_mpp scratch grow n=64");
+    bad += run_moe_case(s, grow_rng, 8 /*Q8_0*/, 8 /*Q8_0*/, 64, 8, 64, 64, 512, inf, true, false, true,
+                        "poly_moe_mpp scratch grow n=512 graph");
+    bad += run_moe_case(s, grow_rng, 8 /*Q8_0*/, 8 /*Q8_0*/, 64, 8, 64, 64, 4096, inf, true, false, false,
+                        "poly_moe_mpp scratch grow n=4096");
+    bad += run_moe_case(s, grow_rng, 8 /*Q8_0*/, 8 /*Q8_0*/, 64, 8, 64, 64, 64, inf, true, false, false,
+                        "poly_moe_mpp scratch after growth n=64");
+
     // 1) All 17 quant types (n=19 -> MS=1, n_expert=32, n_used=4, skewed + empty experts).
     const int all_types[17] = {2, 6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 20, 21, 22, 23, kNvfp4Type};
     for (int type : all_types) {

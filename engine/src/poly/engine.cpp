@@ -11087,6 +11087,9 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             }
             moe_shared(L, il, n);
             shared_done = true;
+            // The MPP path routes on the card without a host sync, so it skips the host use_ / prompt_use_ /
+            // prompt_rows_ counts the paths below keep.  It needs all_cached(): no eviction decisions this run read
+            // them; only a later --profile save sees fewer prompt picks.
             if (metal_moe_mpp_run(d_slots_ + (size_t) il * n_expert_, (int) L.gu_type, (int) L.d_type,
                                   L.gu_bytes, L.gu2(), n_expert_, n_used_, n_embd_, n_ff_exp_, n,
                                   clamp_exp_[(size_t) il], xn_, d_ids_, dx_, st_)) {

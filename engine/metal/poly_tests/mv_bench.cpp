@@ -280,9 +280,9 @@ int main(int argc,char** argv){
     }
     // rows16: 4 to 16 tokens on Qwen4's dense shapes, as lin_raw launched them before (native_mmvq per chunk of at most
     // 8 tokens, "chunk8") and now (chunks of native_mmvq_max_rows(), "r16": one call of up to 16 rows where Apple10's
-    // 16-row kernels take the matrix, column "max" 16; else the same launches as chunk8).  By default those are only
-    // the large matrices they measured faster on; STRATA_METAL_MULR16=all runs them on every shape they have a kernel
-    // for.  MV_ROWS16_SHAPES="2048x65536,..." measures those shapes, every type.  Best of the rounds, each column in turn.
+    // 16-row kernels take the matrix, column "max" 16; else the same launches as chunk8).  They are opt-in:
+    // STRATA_METAL_MULR16=1 takes the large matrices they measured faster on, =all every shape they have a kernel
+    // for; unset, both columns are the same launches.  MV_ROWS16_SHAPES="2048x65536,..." measures those shapes, every type.  Best of the rounds, each column in turn.
     if(only=="rows16"){
         auto want_type=[&](int t){
             return argc<=2 || !argv[2][0] || std::find(types.begin(),types.end(),t)!=types.end();

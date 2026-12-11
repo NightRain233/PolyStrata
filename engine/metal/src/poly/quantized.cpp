@@ -36,6 +36,7 @@ bool mm_ready() {
     }();
     return ready;
 }
+}   // (out of the anonymous namespace: quantized.hpp declares it for the other poly sources)
 bool is_apple10() {
     static const bool a10=[] {
         gpu::DeviceProp p{};
@@ -43,6 +44,7 @@ bool is_apple10() {
     }();
     return a10;
 }
+namespace {
 struct MmTile { int tm=64,tn=64,tk=64,sg=4; };   // mm.metal's tile: rows, outputs, values a step, SIMD groups
 struct MArgs {   // mm.metal's MmArgs
     const void* p[7]{};
@@ -426,20 +428,21 @@ void mulr_run(int type,const QArgs& a,void* s,size_t w_bytes) {
              {a.p,6,true,nullptr,modes,sizes,true},0,fm);
 }
 // Apple10 16-row tiles (mulr16): the _mma256 / k4 kernels with a second 8-row B tile, the weights read once for
-// rows 9..16 instead of once per 8-row chunk.  STRATA_METAL_MULR16=0 turns it off; unset or 1 takes it where it
-// measured faster; "all" takes it on every shape a kernel exists for (the parity tests' and tuning's).  Apple9 and
-// the unoptimized path never take it.  0: off, 1: measured shapes, 2: all.
+// rows 9..16 instead of once per 8-row chunk.  Opt-in (the default path stays the last release's, bit for bit):
+// unset or 0 off; 1 takes it where it measured faster; "all" on every shape a kernel exists for (the parity tests'
+// and tuning's).  Apple9 and the unoptimized path never take it.  0: off, 1: measured shapes, 2: all.
 int mulr16_mode() {
     static const int mode=[] {
         const char* v=std::getenv("STRATA_METAL_MULR16");
-        if(!is_apple10() || (v && std::string_view(v)=="0")) return 0;
-        return v && std::string_view(v)=="all" ? 2 : 1;
+        if(!is_apple10() || !v) return 0;
+        const std::string_view s(v);
+        return s=="1" ? 1 : (s=="all" ? 2 : 0);
     }();
     return gpu::metal::optimize() ? mode : 0;
 }
 // The r16 kernel for a dense 9..16-row product, by the shape thresholds mulr_run() uses at 8 rows; nullptr for none
 // (other types, ni % 256 != 0, Q8_0 below the k4 / mma256 shapes).  nt: outputs per SIMD group / 8 (0 for k4r16).
-// In mode 1 only where the matrix is too large for the second 8-row launch to find it in the cache: measured on M5
+// With 1 only where the matrix is too large for the second 8-row launch to find it in the cache: measured on M5
 // Ultra (poly_mv_bench rows16), one 16-row launch was slower than two 8-row ones (0.58x..0.94x) on every Qwen4 dense
 // shape up to 2048x12288, and faster at every row count 9..16 from Q8_0 2048x65536 (136 MiB, 1.23x..1.45x) and
 // Q6_K 2048x131072 (210 MiB, 1.06x..1.23x; the 2048x248320 LM head 1.07x..1.25x).  Q8_0 2048x32768 (68 MiB) and
@@ -969,6 +972,8 @@ void Mmq::mul(const void* w,int type,int64_t nr,int64_t nc,size_t stride,int n,c
         }
     }
     if(mm_rows(nc)) {   // TM rows of one matrix and TN outputs a threadgroup, the rows past a matrix's bounds idle
+        // STRATA_METAL_MPP_VERIFY=1 (off by default) also sends the dense prompt products here, so it changes dense
+        // prefill's numerics too, not only verify's.  It measured slower on an M5 Ultra batch (B8 262 -> 167 tok/s).
         if(!bounds && !from && n==1 && mpp_dense_mul_f16(w,type,nr,nc,x,ids,total,y,ld,s)) return;
         mm_mul_launch(w,nullptr,type,nr,nc,stride,n,x,bounds,ids,total,max_rows,y,ld,s,from);
         return;

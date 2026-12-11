@@ -1,5 +1,6 @@
 #include "strata/poly/kernels.hpp"
 #include "launch.hpp"
+#include "quantized.hpp"
 #include <algorithm>
 #include <cstdlib>
 #include <mutex>
@@ -38,7 +39,12 @@ struct GdnChunkScratch {
             for (void* p : retired) gpu::free_device(p);
         }
     }
-    void* ensure(size_t need) {
+    // A grown scratch's old buffer is freed before the caller encodes anything with the new one.  free_device()
+    // first flushes every stream's pending command buffer and waits for all submitted work (synchronize_all), so
+    // nothing in flight still reads it; and an allocation a recorded graph's dispatch names stays held by that graph
+    // (the runtime disposes it only when the graph lets go).  While `stream` is capturing, the old buffers stay in
+    // `retired` and are freed at the next call outside a capture.  Growth happens a few times a process.
+    void* ensure(size_t need, void* stream) {
         std::lock_guard<std::mutex> lk(mu);
         if (need > bytes) {
             void* next = nullptr;
@@ -46,6 +52,10 @@ struct GdnChunkScratch {
             if (buf) retired.push_back(buf);
             buf = next;
             bytes = need;
+        }
+        if (!retired.empty() && !gpu::stream_capturing(static_cast<gpu::Stream>(stream))) {
+            for (void* p : retired) gpu::free_device(p);
+            retired.clear();
         }
         return buf;
     }
@@ -61,7 +71,8 @@ struct GdnChunkArgs {
 static_assert(sizeof(GdnChunkArgs) == 88);
 bool try_gdn_chunk(const std::string& source, float* qkv, float* alpha, float* beta, float* state, float* out,
                    int dim, int heads, int keys, int rows, void* s, void* snap, unsigned snaps) {
-    if (!gdn_chunk_enabled() || !gpu::metal::optimize() || dim != 128 || rows < 32 || (snap && snaps)) return false;
+    // Apple10 only: the chunked scan is measured on M5 Ultra alone; elsewhere STRATA_METAL_GDN_CHUNK=1 keeps poly_gdn_scan.
+    if (!gdn_chunk_enabled() || !metal_detail::is_apple10() || !gpu::metal::optimize() || dim != 128 || rows < 32 || (snap && snaps)) return false;
     const int super_rows = gdn_chunk_super_rows();
     const int max_chunk = std::min(rows, super_rows);
     const size_t max_nc = size_t((max_chunk + 31) / 32);
@@ -69,7 +80,7 @@ bool try_gdn_chunk(const std::string& source, float* qkv, float* alpha, float* b
     const size_t lgo_bytes = ((4ULL * size_t(heads) * max_nc * 32ULL) + 255ULL) & ~255ULL;
     const size_t mo_bytes = 4ULL * size_t(heads) * max_nc * 32ULL * 32ULL;
     const size_t total_bytes = uw_bytes * 2ULL + lgo_bytes + mo_bytes;
-    uint8_t* base = static_cast<uint8_t*>(gdn_chunk_scratch().ensure(total_bytes));
+    uint8_t* base = static_cast<uint8_t*>(gdn_chunk_scratch().ensure(total_bytes, s));
     if (!base) return false;
     float* u_buf = reinterpret_cast<float*>(base);
     float* w_buf = reinterpret_cast<float*>(base + uw_bytes);

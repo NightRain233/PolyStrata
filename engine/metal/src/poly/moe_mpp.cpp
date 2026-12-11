@@ -202,7 +202,12 @@ struct MoeMppScratch {
             for (void* p : retired) gpu::free_device(p);
         }
     }
-    void* ensure(size_t need) {
+    // A grown scratch's old buffer is freed before the caller encodes anything with the new one.  free_device()
+    // first flushes every stream's pending command buffer and waits for all submitted work (synchronize_all), so
+    // nothing in flight still reads it; and an allocation a recorded graph's dispatch names stays held by that graph
+    // (the runtime disposes it only when the graph lets go).  While `stream` is capturing, the old buffers stay in
+    // `retired` and are freed at the next call outside a capture.  Growth happens a few times a process.
+    void* ensure(size_t need, void* stream) {
         std::lock_guard<std::mutex> lk(mu);
         if (need > bytes) {
             void* next = nullptr;
@@ -210,6 +215,10 @@ struct MoeMppScratch {
             if (buf) retired.push_back(buf);
             buf = next;
             bytes = need;
+        }
+        if (!retired.empty() && !gpu::stream_capturing(static_cast<gpu::Stream>(stream))) {
+            for (void* p : retired) gpu::free_device(p);
+            retired.clear();
         }
         return buf;
     }
@@ -291,7 +300,7 @@ bool run_moe_mpp_chunk(const void* const* table, int gu_type, int d_type,
     const size_t hs_b = align256(size_t(max_rows) * size_t(n_ff) * sizeof(uint16_t));
     const size_t total_b = bcnt_b + boff_b + eoff_b + tiles_b + meta_b + stok_b + sent_b + xs_b + hs_b;
 
-    uint8_t* base = static_cast<uint8_t*>(moe_mpp_scratch().ensure(total_b));
+    uint8_t* base = static_cast<uint8_t*>(moe_mpp_scratch().ensure(total_b, stream));
     if (!base) return false;
     size_t off = 0;
     auto take = [&](size_t sz) -> void* { void* p = base + off; off += sz; return p; };

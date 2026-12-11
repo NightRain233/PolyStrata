@@ -1558,6 +1558,11 @@ Error end_capture(Stream st, Graph* g) {
     s->rec = nullptr;
     return kSuccess;
 }
+bool stream_capturing(Stream st) {
+    StreamImpl* s = S(st);
+    std::lock_guard<std::recursive_mutex> stream_lock(s->mu);
+    return s->rec != nullptr;
+}
 Error graph_node_count(Graph g, size_t* n) { *n = g ? g->ops.size() : 0; return kSuccess; }
 namespace {
 bool icb_enabled() {

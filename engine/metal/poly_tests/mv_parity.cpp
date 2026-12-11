@@ -110,15 +110,20 @@ int main(int argc,char** argv){
     // 9 to 16 rows in one native_mmvq() call (Apple10's mulr16 kernels where native_mmvq_max_rows() says 16; else one
     // launch a row) against lin_raw's old chunks of 8: the same sums to float rounding, and where the r16 kernel and
     // both 8-row chunks take the same kernel family (mma256 / k4), the same bits.  The rows-9 remainder (1 row) takes
-    // the one-row kernels, so it is compared to rounding only.  These shapes are below the sizes mulr16 takes by
-    // default (none of them, max 8); the poly_mv_parity_mulr16_all entry (STRATA_METAL_MULR16=all) runs the kernels
-    // on all of them, and its Apple10 run must find max 16 on every one but the K-quants' 2048 x 512.
+    // the one-row kernels, so it is compared to rounding only.  mulr16 is opt-in: unset, max 8 everywhere (the
+    // default path as before).  STRATA_METAL_MULR16=1 (poly_mv_parity_mulr16_on) takes only the large Q8_0 / Q6_K
+    // matrices, none of these shapes (max 8) but the LM-head size asked below; =all (poly_mv_parity_mulr16_all) runs
+    // the kernels on these shapes, and its Apple10 run must find max 16 on every one but the K-quants' 2048 x 512.
     {
         g::metal::set_optimize(true);
-        const char* off_env=std::getenv("STRATA_METAL_MULR16");
-        const bool off=off_env && std::string(off_env)=="0";
-        const bool all=off_env && std::string(off_env)=="all";
+        const char* env=std::getenv("STRATA_METAL_MULR16");
+        const bool on=env && std::string(env)=="1";
+        const bool all=env && std::string(env)=="all";
         g::DeviceProp prop{};const bool a10=g::get_device_properties(&prop,0)==g::kSuccess && std::string(prop.gcnArchName)=="apple10";
+        for(int type:{8,14}){   // the shape gate alone (no launch): a 2048 x 248320 LM head
+            const int got=k::native_mmvq_max_rows(type,2048,248320),expect=((on || all) && a10)?16:8;
+            if(got!=expect){std::printf("%s 2048 x 248320: native_mmvq_max_rows %d, expected %d\n",ggml_type_name(ggml_type(type)),got,expect);++bad;}
+        }
         struct Shape{int ni,no;};
         for(int type:{8,12,13,14}){
             if(argc>1 && type!=std::atoi(argv[1]))continue;
