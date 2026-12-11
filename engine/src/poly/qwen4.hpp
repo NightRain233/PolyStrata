@@ -124,7 +124,10 @@ protected:
     int streams() const override { return hc_; }
     void reset_call() override;
     void begin_step(const int32_t* tokens, int n) override;
-#if !defined(STRATA_GPU_METAL)
+#if defined(STRATA_GPU_METAL)
+    bool pick_guess(Likeliest* out) override;   // --draft-vocab-file: the curated rows' result mapped back to its token
+    void draft_head_indexed(int m, float* logits);   // m rows of xn_ through output_'s curated rows (mtp_dvocab_)
+#else
     bool pick_guess(Likeliest* out) override;   // the 2-bit draft head (STRATA_QWEN4_DRAFT_HEAD2=1); not on Metal
     void prepare_lm_head() override;            // opt-in STRATA_POLY_LM_HEAD_SM120=1 bit-plane LM head
     bool try_bitplane_picks(const float* h, int rows, Likeliest* out) override;

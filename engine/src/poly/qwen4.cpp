@@ -783,10 +783,11 @@ void Qwen4::validate_draft_head_options() {
 #if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
     if (draft_head_q4_)
         throw std::runtime_error("qwen4: --draft-head-q4 / STRATA_QWEN4_DRAFT_HEAD_Q4=1 is supported on CUDA and HIP only");
+#endif
+#if defined(STRATA_GPU_SYCL)
     if (!draft_vocab_file_.empty() && (opt_.draft_model.empty() || dg_ != nullptr))
         throw std::runtime_error(
-            "qwen4: --draft-vocab-file / STRATA_QWEN4_DRAFT_VOCAB_FILE with MTP is supported on CUDA and HIP only "
-            "(use --dflash2 on Metal)");
+            "qwen4: --draft-vocab-file / STRATA_QWEN4_DRAFT_VOCAB_FILE with MTP is supported on CUDA, HIP and Metal only");
 #endif
 
     if (!draft_vocab_file_.empty()) {
@@ -858,6 +859,24 @@ void Qwen4::load_drafter() {
         return;
     }
 #endif
+#if defined(STRATA_GPU_METAL)
+    // --draft-vocab-file: the MTP head reads output_'s rows in place through an index (no copy of the rows).
+    const bool mtp_on = opt_.draft && opt_.window != 1 && (opt_.draft_model.empty() || dg_ != nullptr);
+    if (mtp_on && output_.p && !draft_vocab_ids_.empty()) {
+        if (output_.type == kTypeF32 || output_.type == kTypeF16 || output_.type == kTypeBF16 ||
+            !kernels::native_mmvq_supported((int) output_.type))
+            throw std::runtime_error("qwen4: --draft-vocab-file on Metal does not support output.weight GGUF type " +
+                                     std::to_string(output_.type));
+        const size_t dv_bytes = draft_vocab_ids_.size() * sizeof(int32_t);
+        mtp_dvocab_ = (int32_t*) dmalloc(dv_bytes, "MTP curated draft vocab");
+        h2d(mtp_dvocab_, draft_vocab_ids_.data(), dv_bytes);
+        mtp_head_rows_ = (int) draft_vocab_ids_.size();
+        std::fprintf(stderr,
+                     "strata-poly: qwen4: MTP curated draft vocab (%d/%d rows, read in place, %.2f MiB index; "
+                     "target output.weight untouched)\n",
+                     mtp_head_rows_, n_vocab_, (double) dv_bytes / 1048576.0);
+    }
+#endif
 #if !defined(STRATA_GPU_METAL)
     // STRATA_QWEN4_DRAFT_HEAD2=1 (opt-in): the block's guesses from a 2-bit copy of the whole output matrix
     // (pick_guess()), every token of the vocabulary where the head's own product takes the first 131,072
@@ -880,7 +899,14 @@ void Qwen4::load_drafter() {
 #endif
 }
 
-#if !defined(STRATA_GPU_METAL)
+#if defined(STRATA_GPU_METAL)
+bool Qwen4::pick_guess(Likeliest* out) {
+    if (!mtp_dvocab_) return false;
+    likeliest(logits_, mtp_head_rows_, out, st_);
+    likeliest_remap_ids(out, 1, mtp_dvocab_, mtp_head_rows_, st_);
+    return true;
+}
+#else
 bool Qwen4::pick_guess(Likeliest* out) {
     if (head2_) {
         q4_head2_pick(head2_, output_.p, xn_, head2_rows_, head2_scratch_, out, st_);
@@ -5716,11 +5742,29 @@ void Qwen4::draft_step(int32_t token, int i) {
         return;
     }
 #endif
+#if defined(STRATA_GPU_METAL)
+    if (mtp_dvocab_) {   // pick_guess() maps the result back to tokens
+        draft_head_indexed(1, logits_);
+        return;
+    }
+#endif
     Dev head = output_;
     head.n_out = Engine::draft_rows();
     lin(head, xn_, logits_, 1, xq_);
     finish_logits(logits_, 1);
 }
+
+#if defined(STRATA_GPU_METAL)
+void Qwen4::draft_head_indexed(int m, float* logits) {
+    // xq_ holds xn_'s q8_1 rows from gr_read(); output_'s rows picked by mtp_dvocab_, 8 rows a launch
+    const size_t token = kernels::native_q8_1_bytes(output_.n_in);
+    for (int at = 0; at < m; at += 8)
+        mmvq_rows_indexed((int) output_.type, output_.p, mtp_dvocab_, (const uint8_t*) xq_ + (size_t) at * token,
+                          logits + (size_t) at * mtp_head_rows_, output_.n_in, mtp_head_rows_, std::min(8, m - at), st_);
+    if (output_.scale != 1.0f) axpy(logits, output_.scale, logits, m * mtp_head_rows_, false, st_);
+    finish_logits(logits, m);
+}
+#endif
 
 bool Qwen4::try_mtp_chain_draft(int32_t token, int i, float* prob, int32_t* out_tok) {
 #if !defined(STRATA_GPU_METAL)
@@ -6126,6 +6170,14 @@ void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likelie
                 float* lg = wlogits_ + (size_t) r * (size_t) mtp_head_rows_;
                 q4_likeliest_remap(lg, mtp_head_rows_, mtp_dvocab_, out + at + r, st_);
             }
+            continue;
+        }
+#endif
+#if defined(STRATA_GPU_METAL)
+        if (mtp_dvocab_) {
+            draft_head_indexed(m, wlogits_);
+            likeliest_rows(wlogits_, mtp_head_rows_, m, out + at, st_);
+            likeliest_remap_ids(out + at, m, mtp_dvocab_, mtp_head_rows_, st_);
             continue;
         }
 #endif

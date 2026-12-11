@@ -1,5 +1,6 @@
 // strata-poly's basic forward-pass operations on the native Metal stream runtime.
 #include "strata/poly/kernels.hpp"
+#include "draft_head_q4.hpp"
 #include "strata/gpu/metal.hpp"
 #include "quantized.hpp"
 #include "launch.hpp"
@@ -481,6 +482,14 @@ void likeliest(const float* logits,int n,Likeliest* out,void* s) {
     launch(kname,a,s,{1,1,1},uint32_t(std::clamp((n+31)/32*32,32,1024)),{a.p,2,true,nullptr,modes,sizes});
 }
 // a batch step's or window's few rows in one launch (one TG per row)
+void likeliest_remap_ids(Likeliest* out,int rows,const int32_t* vocab_dev,int n,void* s) {
+    if(rows<=0) return;
+    if(rows>256) throw std::invalid_argument("likeliest_remap_ids: too many rows");
+    BasicArgs a{{out,vocab_dev}}; a.count=uint64_t(rows); a.n=n;
+    const gpu::metal::Access modes[2] = {gpu::metal::Access::RW, gpu::metal::Access::R};
+    const size_t sizes[2] = {8ULL*size_t(rows), 4ULL*size_t(n)};
+    launch("poly_likeliest_remap",a,s,{1,1,1},uint32_t(std::clamp((rows+31)/32*32,32,256)),{a.p,2,true,nullptr,modes,sizes});
+}
 void likeliest_rows(const float* logits,int n,int rows,Likeliest* out,void* s) {
     if(rows<=0) return;
     static const bool m5_decode = [] {

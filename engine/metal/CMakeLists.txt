@@ -527,6 +527,10 @@ if(STRATA_METAL_POLY AND BUILD_TESTING)
     $<TARGET_FILE:strata-poly> ${CMAKE_CURRENT_BINARY_DIR}/tiny-qwen4exp.gguf)
   set_tests_properties(poly_tiny_qwen4_ple_mode PROPERTIES LABELS "metal;gpu;poly;synthetic"
     RESOURCE_LOCK metal_gpu TIMEOUT 300 FIXTURES_REQUIRED tiny_qwen4exp)
+  add_test(NAME poly_tiny_qwen4_draft_vocab COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/poly_tests/draft_vocab_test.py
+    $<TARGET_FILE:strata-poly> ${CMAKE_CURRENT_BINARY_DIR}/tiny-qwen4exp.gguf)
+  set_tests_properties(poly_tiny_qwen4_draft_vocab PROPERTIES LABELS "metal;gpu;poly;synthetic"
+    RESOURCE_LOCK metal_gpu TIMEOUT 300 FIXTURES_REQUIRED tiny_qwen4exp)
   add_test(NAME poly_tiny_qwen4_q8_batch_mtp COMMAND strata-poly --model ${CMAKE_CURRENT_BINARY_DIR}/tiny-qwen4exp.gguf
     --tokens 1,2,3,4,5,6,7,8,9,10,11 --max-new 8 --max-context 128 --prompt-batch 32 --threads 2 --window 2 --batch 2
     --check-batch 2 --batch-mtp --kv q8_0)

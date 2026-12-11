@@ -46,7 +46,8 @@ Useful options:
     little-endian `int32` token-ID list such as `terminal/data/draft_vocab.bin` (106,299 frequency-ranked EN+CJK tokens
     covering all 55,328 Han tokens in Qwen4's 99K–151K+ range plus control tokens `>= 248000`) and remaps draft hits
     back to full token IDs. Works on CUDA and HIP for both embedded/standalone MTP (solo and `--batch-mtp`) and DFlash2,
-    and on Metal for DFlash2. Cannot be combined with `--draft-vocab`, `STRATA_POLY_DF2_VOCAB`, or
+    and on Metal for DFlash2 and MTP (solo and `--batch-mtp`). On Metal the MTP head reads the listed rows of
+    `output.weight` in place (no copy); a quantized `output.weight` is needed there. Cannot be combined with `--draft-vocab`, `STRATA_POLY_DF2_VOCAB`, or
     `STRATA_QWEN4_DRAFT_HEAD2=1`.
   - **4-bit (`Q4_0`) draft LM head (`--draft-head-q4` or `STRATA_QWEN4_DRAFT_HEAD_Q4=1`, CUDA and HIP):** packs the
     selected draft rows (curated file or prefix) directly into planar `Q4_0` (`116.8 MiB` for 106,299 rows vs `170.3 MiB`

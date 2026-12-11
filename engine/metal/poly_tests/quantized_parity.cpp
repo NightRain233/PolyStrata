@@ -2,6 +2,7 @@
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/kernels.hpp"
 #include "mmq.hpp"
+#include "draft_head_q4.hpp"
 #include "../src/poly/quantized.hpp"
 #include "ggml.h"
 #include "strata/gpu/metal.hpp"
@@ -43,6 +44,14 @@ int main(){
         auto reference=[&](const std::vector<int>& experts,const std::vector<int>& inputs,const std::vector<int>& outputs){return product(xq,false,experts,inputs,outputs);};
         k::native_mmvq(type,dw.ptr,q.ptr,y.as(),ni,no,rows,stream);ck(g::stream_synchronize(stream));
         bad+=compare(y.read(rows*no),reference({0,0,0},{0,1,2},{0,1,2}),ggml_type_name(t),1e-4f);
+        {   // --draft-vocab-file's head: matrix 1's rows {4,0,2} read in place for every input row
+            const std::vector<int32_t> pick={no+4,no,no+2};const int np=int(pick.size());
+            Buffer dp(pick.size()*4),yi(rows*np*4);dp.put(pick.data(),pick.size()*4);
+            p::mmvq_rows_indexed(type,dw.ptr,dp.as<int32_t>(),q.ptr,yi.as(),ni,np,rows,stream);ck(g::stream_synchronize(stream));
+            std::vector<float> ref(rows*np);
+            for(int r=0;r<rows;++r)for(int o=0;o<np;++o){double sum=0;for(int i=0;i<ni;++i)sum+=double(dwf[pick[o]*ni+i])*xq[r*ni+i];ref[r*np+o]=sum;}
+            bad+=compare(yi.read(rows*np),ref,"indexed rows",1e-4f);
+        }
         std::vector<const void*> table={dw.ptr,static_cast<unsigned char*>(dw.ptr)+size};std::vector<int32_t> ids={1,0,1};
         Buffer tab(table.size()*sizeof(void*)),di(ids.size()*4);tab.put(table.data(),table.size()*sizeof(void*));di.put(ids.data(),ids.size()*4);
         k::MmvqIds selected{tab.as<const void*>(),di.as<int32_t>(),0,q.ptr,k::native_q8_1_bytes(ni),1,y.as(),no};
@@ -1646,6 +1655,18 @@ int main(){
         }
     }
 
+    {   // likeliest_remap_ids(): a curated row's index back to its token; an index out of range gives 0
+        const std::vector<int32_t> vocab={7,3,250,11};
+        const std::vector<p::Likeliest> in={{2,.5f},{0,.25f},{3,1.f},{9,.1f}};
+        Buffer dv(vocab.size()*4),dl(in.size()*sizeof(p::Likeliest));
+        dv.put(vocab.data(),vocab.size()*4);dl.put(in.data(),in.size()*sizeof(p::Likeliest));
+        p::likeliest_remap_ids(dl.as<p::Likeliest>(),int(in.size()),dv.as<int32_t>(),int(vocab.size()),stream);
+        ck(g::stream_synchronize(stream));
+        auto got=dl.read<p::Likeliest>(in.size());
+        const int want[4]={250,7,11,0};
+        for(size_t r=0;r<in.size();++r)
+            if(got[r].token!=want[r] || got[r].prob!=in[r].prob){std::printf("likeliest_remap_ids row %zu: %d\n",r,got[r].token);++bad;}
+    }
     p::metal_detail::allow_mm_rows(true);
     ck(g::stream_synchronize(stream));ck(g::stream_destroy(stream));ggml_quantize_free();return bad?1:0;
 }

@@ -153,4 +153,13 @@ void q4_likeliest_remap(const float* logits, int n, const int32_t* vocab_dev, Li
 
 #endif  // !STRATA_GPU_METAL && !STRATA_GPU_SYCL
 
+#if defined(STRATA_GPU_METAL)
+/// Metal curated MTP draft head, zero-copy: y[t][o] = weights[row_ids[o]] . x[t] for `rows` (1..8) q8_1 input rows,
+/// reading the target head in place (a native_mmvq GGUF type).
+void mmvq_rows_indexed(int ggml_type, const void* weights, const int32_t* row_ids, const void* x_q8_1, float* y,
+                       int n_in, int n_out, int rows, void* stream);
+/// out[r].token = vocab_dev[out[r].token] for `rows` results of likeliest() / likeliest_rows() over remapped rows.
+void likeliest_remap_ids(Likeliest* out, int rows, const int32_t* vocab_dev, int n, void* stream);
+#endif
+
 }  // namespace strata::poly

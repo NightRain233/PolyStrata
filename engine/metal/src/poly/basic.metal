@@ -850,6 +850,13 @@ kernel void poly_likeliest(constant BasicArgs& a [[buffer(0)]], uint row [[threa
     out[1] = (sum > 0.0f && isfinite(sum)) ? (1.0f / sum) : 0.0f;
 }
 
+// --draft-vocab-file: a result's index into the curated rows back to its token (likeliest_remap_ids())
+kernel void poly_likeliest_remap(constant BasicArgs& a [[buffer(0)]], uint row [[thread_position_in_grid]]) {
+    if (row >= a.count) return;
+    device int* out = reinterpret_cast<device int*>(a.p[0]) + ulong(row) * 2;
+    const int at = out[0];
+    out[0] = at >= 0 && at < a.n ? reinterpret_cast<device const int*>(a.p[1])[at] : 0;
+}
 kernel void poly_likeliest_v4(constant BasicArgs& a [[buffer(0)]], uint row [[threadgroup_position_in_grid]],
                               uint tid [[thread_index_in_threadgroup]],
                               uint nt [[threads_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
