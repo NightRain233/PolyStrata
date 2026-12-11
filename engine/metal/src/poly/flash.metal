@@ -591,3 +591,206 @@ kernel void poly_flash_256_mma(constant Args& a [[buffer(0)]],
 
 template [[host_name("poly_flash_256_mma_0")]] kernel decltype(poly_flash_256_mma<false>) poly_flash_256_mma<false>;
 template [[host_name("poly_flash_256_mma_1")]] kernel decltype(poly_flash_256_mma<true>) poly_flash_256_mma<true>;
+
+// Apple10 Metal 4 MPP dense batch attention for dim == 256, 1 <= per <= 16.
+// 128 threads = 4 simdgroups; packs QB = 16 query rows (qt = 16 / per tokens/TG -> 2x KV reuse on per=8);
+// grid = (kv, (rows + qt - 1) / qt, 1); KC_MPP = 32 keys/chunk.
+// Phase 1 (S = Q K^T): 100%-coalesced uint2 (Q8) / uint4 (FP16) K loads into skv[32][256] + 4-SG cooperative
+//   MPP matmul2d(16, 32, dynamic, false, true, false) directly into sp[16][32] (zero scattered loads, zero sp reduction).
+// Phase 2: all-4-SG FP32 online softmax (1 key/lane). Phase 3: coalesced V reusing skv[32][256] + per-SG FP32 acc.
+template <bool IS_Q8>
+kernel void poly_flash_256_mpp(constant Args& a [[buffer(0)]],
+                               uint2 tg [[threadgroup_position_in_grid]],
+                               ushort tid [[thread_index_in_threadgroup]],
+                               ushort sg [[simdgroup_index_in_threadgroup]],
+                               ushort lane [[thread_index_in_simdgroup]]) {
+    constexpr int KC_MPP = 32;
+    threadgroup half sq[16 * 256];              //  8,192 B
+    threadgroup half skv[KC_MPP * 256];         // 16,384 B (reused for K then V)
+    threadgroup float sp[16 * KC_MPP];          //  2,048 B
+    threadgroup half p[16 * KC_MPP];            //  1,024 B
+    threadgroup float mrun[16], lsum[16], fac[16]; // 192 B
+
+    const int per = a.heads / a.kv;
+    const int qt = 16 / per;
+    const int kvh = int(tg.x);
+    const int t0 = int(tg.y) * qt;
+    const int n_tok = min(qt, a.rows - t0);
+    const int active_rows = n_tok * per;
+    const int d0 = int(sg) * 64;
+
+    device const float* q = static_cast<device const float*>(a.p[0]);
+    for (int m = 0; m < 16; ++m) {
+        if (m < active_rows) {
+            const int dt = m / per;
+            const int h_loc = m % per;
+            device const float* q_row = q + (ulong(t0 + dt) * ulong(a.heads) + ulong(kvh * per + h_loc)) * 256ul;
+            sq[m * 256 + int(tid)] = half(q_row[tid]);
+            sq[m * 256 + int(tid) + 128] = half(q_row[tid + 128u]);
+        } else {
+            sq[m * 256 + int(tid)] = half(0.0h);
+            sq[m * 256 + int(tid) + 128] = half(0.0h);
+        }
+    }
+    if (tid < 16u) {
+        mrun[tid] = -INFINITY;
+        lsum[tid] = 0.0f;
+        fac[tid] = 1.0f;
+    }
+
+    device const half* k_f16 = static_cast<device const half*>(a.p[1]);
+    device const half* v_f16 = static_cast<device const half*>(a.p[2]);
+    device const char* k_codes = static_cast<device const char*>(a.p[5]);
+    device const half* k_scales = static_cast<device const half*>(a.p[6]);
+    device const char* v_codes = static_cast<device const char*>(a.p[7]);
+    device const half* v_scales = static_cast<device const half*>(a.p[8]);
+    const ulong f16_rs = ulong(a.kv) * 256ul;
+    const ulong q8_cs = ulong(a.kv) * 256ul;
+    const ulong q8_ss = ulong(a.kv) * 8ul;
+    const ulong col = ulong(kvh) * 256ul + ulong(lane) * 8ul;
+    const ulong sc_col = ulong(kvh) * 8ul + ulong(lane >> 2u);
+
+    constexpr auto dS = matmul2d_descriptor(16, KC_MPP, 256, false, true, false);
+    constexpr auto dO = matmul2d_descriptor(16, 64, KC_MPP, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<dS, execution_simdgroups<4>> opS;
+    matmul2d<dO, execution_simdgroup> opO;
+
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tQ(sq, dextents<int32_t, 2>(256, 16));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tKV(skv, dextents<int32_t, 2>(256, KC_MPP));
+    tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tS(sp, dextents<int32_t, 2>(KC_MPP, 16));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tP(p, dextents<int32_t, 2>(KC_MPP, 16));
+
+    auto tPh = tP.template slice<KC_MPP, 16>(0, 0);
+    auto tVsg = tKV.template slice<64, KC_MPP>(d0, 0);
+    using PType = __tensor_ops_detail::__remove_addrspace_t<decltype(tPh)>;
+    using VType = __tensor_ops_detail::__remove_addrspace_t<decltype(tVsg)>;
+    auto tot = opO.template get_destination_cooperative_tensor<PType, VType, float>();
+    auto acc = opO.template get_destination_cooperative_tensor<PType, VType, float>();
+    for (uint16_t i = 0; i < tot.get_capacity(); ++i)
+        if (tot.is_valid_element(i)) tot[i] = 0.0f;
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const long first_tg = a.window > 0 ? max(0L, a.pos + long(t0) - long(a.window) + 1L) : 0L;
+    const long last_tg = a.whole ? (a.pos + long(a.rows) - 1L) : (a.pos + long(t0 + n_tok) - 1L);
+
+    for (long c0 = first_tg; c0 <= last_tg; c0 += long(KC_MPP)) {
+        const int n_here = int(min(long(KC_MPP), last_tg - c0 + 1L));
+
+        // Phase 1: Coalesced K load into skv[32][256] + 4-SG cooperative MPP S = Q * K^T -> sp[16][32].
+#pragma clang loop unroll(full)
+        for (int r = 0; r < 8; ++r) {
+            const int c_loc = int(sg) * 8 + r;
+            const long cell = flash_key_cell(c0, c_loc, n_here, a.ring);
+            threadgroup half* dst = skv + c_loc * 256 + int(lane) * 8;
+            if (cell >= 0L) {
+                if (IS_Q8) {
+                    const uint2 q8 = *reinterpret_cast<device const uint2*>(k_codes + ulong(cell) * q8_cs + col);
+                    const float sc = float(k_scales[ulong(cell) * q8_ss + sc_col]);
+                    *reinterpret_cast<threadgroup half4*>(dst) = half4(float4(as_type<char4>(q8.x)) * sc);
+                    *reinterpret_cast<threadgroup half4*>(dst + 4) = half4(float4(as_type<char4>(q8.y)) * sc);
+                } else {
+                    *reinterpret_cast<threadgroup uint4*>(dst) =
+                        *reinterpret_cast<device const uint4*>(k_f16 + ulong(cell) * f16_rs + col);
+                }
+            } else {
+                *reinterpret_cast<threadgroup uint4*>(dst) = uint4(0u);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        opS.run(tQ, tKV, tS);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Phase 2: All-4-SG FP32 online softmax (1 key per lane) with causal/window/whole mask.
+        for (int hh = 0; hh < 4; ++hh) {
+            const int m = int(sg) + hh * 4;
+            if (m < active_rows) {
+                const int dt = m / per;
+                const long own = a.pos + long(t0 + dt);
+                const long lo_m = a.window > 0 ? max(0L, own - long(a.window) + 1L) : 0L;
+                const long hi_m = a.whole ? (a.pos + long(a.rows) - 1L) : own;
+                const long k0_pos = c0 + long(lane);
+                const bool v0 = (int(lane) < n_here) && (k0_pos >= lo_m) && (k0_pos <= hi_m);
+                const int q0 = m * KC_MPP + int(lane);
+                const float s0 = v0 ? (sp[q0] * a.scale) : -INFINITY;
+                const float m_chunk = simd_max(s0);
+                float alpha = 1.0f, w0 = 0.0f;
+                if (m_chunk != -INFINITY) {
+                    const float m_old = mrun[m];
+                    const float m_new = max(m_old, m_chunk);
+                    alpha = (m_old == -INFINITY) ? 0.0f : exp(m_old - m_new);
+                    w0 = v0 ? exp(s0 - m_new) : 0.0f;
+                    const float l_chunk = simd_sum(w0);
+                    if (lane == 0u) {
+                        mrun[m] = m_new;
+                        lsum[m] = fma(lsum[m], alpha, l_chunk);
+                    }
+                }
+                p[q0] = half(w0);
+                if (lane == 0u) fac[m] = alpha;
+            } else {
+                p[m * KC_MPP + int(lane)] = half(0.0h);
+                if (lane == 0u) fac[m] = 1.0f;
+            }
+        }
+
+        // Phase 3: Coalesced V load reusing skv[32][256] (already free after Phase 1 barrier), then O = fac * O + P * V.
+#pragma clang loop unroll(full)
+        for (int r = 0; r < 8; ++r) {
+            const int c_loc = int(sg) * 8 + r;
+            const long cell = flash_key_cell(c0, c_loc, n_here, a.ring);
+            threadgroup half* dst = skv + c_loc * 256 + int(lane) * 8;
+            if (cell >= 0L) {
+                if (IS_Q8) {
+                    const uint2 q8 = *reinterpret_cast<device const uint2*>(v_codes + ulong(cell) * q8_cs + col);
+                    const float sc = float(v_scales[ulong(cell) * q8_ss + sc_col]);
+                    *reinterpret_cast<threadgroup half4*>(dst) = half4(float4(as_type<char4>(q8.x)) * sc);
+                    *reinterpret_cast<threadgroup half4*>(dst + 4) = half4(float4(as_type<char4>(q8.y)) * sc);
+                } else {
+                    *reinterpret_cast<threadgroup uint4*>(dst) =
+                        *reinterpret_cast<device const uint4*>(v_f16 + ulong(cell) * f16_rs + col);
+                }
+            } else {
+                *reinterpret_cast<threadgroup uint4*>(dst) = uint4(0u);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i)
+            if (acc.is_valid_element(i)) acc[i] = 0.0f;
+        opO.run(tPh, tVsg, acc);
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i)
+            if (acc.is_valid_element(i))
+                tot[i] = fma(tot[i], fac[acc.get_multidimensional_index(i)[1]], acc[i]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Phase 4: FP32 normalize, store output and optional ml_out.
+    device float* out = static_cast<device float*>(a.p[3]);
+    for (uint16_t i = 0; i < tot.get_capacity(); ++i) {
+        if (tot.is_valid_element(i)) {
+            const auto ix = tot.get_multidimensional_index(i);
+            const int m = ix[1], d = d0 + ix[0];
+            if (m < active_rows) {
+                const int dt = m / per;
+                const int h_loc = m % per;
+                const float ls = lsum[m];
+                out[(ulong(t0 + dt) * ulong(a.heads) + ulong(kvh * per + h_loc)) * 256ul + ulong(d)] =
+                    ls > 0.0f ? (tot[i] / ls) : 0.0f;
+            }
+        }
+    }
+    if (a.p[10] && int(tid) < active_rows) {
+        const int m = int(tid);
+        const int dt = m / per;
+        const int h_loc = m % per;
+        const float ls = lsum[m];
+        device float* ml = static_cast<device float*>(a.p[10]) +
+                           2ul * (ulong(t0 + dt) * ulong(a.heads) + ulong(kvh * per + h_loc));
+        ml[0] = ls > 0.0f ? mrun[m] : -INFINITY;
+        ml[1] = ls;
+    }
+}
+
+template [[host_name("poly_flash_256_mpp_0")]] kernel decltype(poly_flash_256_mpp<false>) poly_flash_256_mpp<false>;
+template [[host_name("poly_flash_256_mpp_1")]] kernel decltype(poly_flash_256_mpp<true>) poly_flash_256_mpp<true>;

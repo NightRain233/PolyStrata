@@ -1,4 +1,5 @@
 #include "test_utils.hpp"
+#include "strata/gpu/metal.hpp"
 #include "strata/poly/kernels.hpp"
 namespace p=strata::poly;
 int main(){
@@ -30,6 +31,85 @@ int main(){
         bad+=compare(out.read(ref.size()),ref,"GDN output",2e-4f);bad+=compare(dstate.read(state.size()),state,"GDN state");bad+=compare(snap.read(snapref.size()),snapref,"GDN snapshots");
         bad+=compare(dq.read(qkv.size()),qkv,"GDN normalized Q/K");bad+=compare(da.read(alpha.size()),alpha,"GDN decay");
     }
+    // WY/UT chunked GDN (dim=128, snap=nullptr, snaps=0): exercises full chunks, partial tail chunks (40, 57, 300),
+    // super_rows boundary (300 > 256), SiLU + sigmoid output gates, and near-zero decay stability.
+    const bool prev_opt = g::metal::optimize();
+    g::metal::set_optimize(true);
+    for (int rows : {32, 40, 57, 64, 128, 300}) {
+        for (bool use_sigmoid : {false, true}) {
+            const int dim = 128, heads = 4, keys = 2;
+            const size_t row_n = size_t(2 * keys + heads) * dim, state_n = size_t(heads) * dim * dim;
+            auto qkv = values(rows * row_n, .5f);
+            auto alpha = values(rows * heads, .4f);
+            auto beta = values(rows * heads, .2f);
+            auto dt = values(heads, .1f);
+            auto decay = values(heads, .1f);
+            auto state = values(state_n, .02f);
+            auto z = values(rows * heads * dim, .6f);
+            auto norm = values(dim, .1f);
+            for (auto& v : decay) v = -.4f - std::abs(v);
+            for (auto& v : norm) v += 1.0f;
+            // Inject extreme negative decay (near-zero exp) on a few tokens to verify log clamp stability.
+            if (rows == 57) {
+                for (int h = 0; h < heads; ++h) alpha[17 * heads + h] = 120.0f;
+            }
+            Buffer dq(qkv), da(alpha), db(beta), dd(dt), ddec(decay), dstate(state), dz(z), dn(norm), out(rows * heads * dim * 4);
+            std::vector<float> ref(rows * heads * dim);
+            for (int r = 0; r < rows; ++r) {
+                float* x = qkv.data() + size_t(r) * row_n;
+                for (int h = 0; h < keys; ++h) {
+                    double qs = 0, ks = 0;
+                    for (int i = 0; i < dim; ++i) {
+                        qs += double(x[h * dim + i]) * x[h * dim + i];
+                        ks += double(x[(keys + h) * dim + i]) * x[(keys + h) * dim + i];
+                    }
+                    for (int i = 0; i < dim; ++i) {
+                        x[h * dim + i] /= std::sqrt(qs + 1e-5) * std::sqrt(double(dim));
+                        x[(keys + h) * dim + i] /= std::sqrt(ks + 1e-5);
+                    }
+                }
+                for (int h = 0; h < heads; ++h) {
+                    double g = alpha[r * heads + h] + dt[h];
+                    double sp = g > 20.0 ? g : std::log1p(std::exp(g));
+                    alpha[r * heads + h] = float(std::exp(sp * decay[h]));
+                    beta[r * heads + h] = float(1.0 / (1.0 + std::exp(-double(beta[r * heads + h]))));
+                    for (int j = 0; j < dim; ++j) {
+                        float* col = state.data() + (h * dim + j) * dim;
+                        double sk = 0;
+                        for (int i = 0; i < dim; ++i) sk += double(col[i]) * alpha[r * heads + h] * x[(keys + h % keys) * dim + i];
+                        double d = (x[(2 * keys + h) * dim + j] - sk) * beta[r * heads + h], o = 0;
+                        for (int i = 0; i < dim; ++i) {
+                            col[i] = float(double(col[i]) * alpha[r * heads + h] + double(x[(keys + h % keys) * dim + i]) * d);
+                            o += double(col[i]) * x[(h % keys) * dim + i];
+                        }
+                        ref[(r * heads + h) * dim + j] = float(o);
+                    }
+                    double ss = 0;
+                    for (int j = 0; j < dim; ++j) { double v = ref[(r * heads + h) * dim + j]; ss += v * v; }
+                    for (int j = 0; j < dim; ++j) {
+                        size_t at = (r * heads + h) * dim + j;
+                        double gv = use_sigmoid ? (1.0 / (1.0 + std::exp(-double(z[at]))))
+                                                : (double(z[at]) / (1.0 + std::exp(-double(z[at]))));
+                        ref[at] = float(double(ref[at]) * norm[j] / std::sqrt(ss / dim + 1e-5) * gv);
+                    }
+                }
+            }
+            if (use_sigmoid) {
+                p::gdn_step_sigmoid(dq.as(), da.as(), db.as(), dd.as(), ddec.as(), dstate.as(), dz.as(), dn.as(),
+                                    out.as(), dim, heads, keys, rows, 1e-5f, stream);
+            } else {
+                p::gdn_step(dq.as(), da.as(), db.as(), dd.as(), ddec.as(), dstate.as(), dz.as(), dn.as(),
+                            out.as(), dim, heads, keys, rows, 1e-5f, stream);
+            }
+            ck(g::stream_synchronize(stream));
+            char lbl[64];
+            std::snprintf(lbl, sizeof(lbl), "GDN chunk rows=%d %s out", rows, use_sigmoid ? "sig" : "silu");
+            bad += compare(out.read(ref.size()), ref, lbl, 5e-4f);
+            std::snprintf(lbl, sizeof(lbl), "GDN chunk rows=%d %s state", rows, use_sigmoid ? "sig" : "silu");
+            bad += compare(dstate.read(state.size()), state, lbl, 5e-4f);
+        }
+    }
+    g::metal::set_optimize(prev_opt);
     // The fourth convolution tap and sparse snapshots, used by Qwen's GDN.
     int channels=37,rows=7;auto x=values(channels*rows),w=values(channels*4,.3f),state=values(channels*3,.1f);auto ref=values(x.size(),0),snapref=values(channels*3*3,0);
     Buffer dx(x),dw(w),ds(state),out(x.size()*4),snap(snapref.size()*4);unsigned mask=0x49;int saved=0;

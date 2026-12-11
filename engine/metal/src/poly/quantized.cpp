@@ -6,6 +6,7 @@
 #include "launch.hpp"
 #include "quantized.hpp"
 #include "repack.hpp"
+#include "moe_mpp.hpp"
 #include "mmq.hpp"
 #include <algorithm>
 #include <cstdio>
@@ -192,7 +193,16 @@ bool mm_gemm_ex(const void* a,const void* b,float* y,int m,int n,int k,GemmPrec 
     } else if(n<=128) {
         tm=16;tn=64;sg=2;
     } else if(m>=128 && n>=128 && !use_gemm_64()) {
-        tm=128;tn=64;sg=4;
+        const bool opt_64core = (moe_mpp_enabled() || mpp_verify_enabled()) && coop_k4();
+        if(!opt_64core) {
+            tm=128;tn=64;sg=4;
+        } else {
+            const int64_t tgs_128_64 = int64_t((m + 127) / 128) * int64_t((n + 63) / 64);
+            const int64_t tgs_64_64  = int64_t((m + 63) / 64)   * int64_t((n + 63) / 64);
+            if(tgs_128_64 >= 256) { tm=128;tn=64;sg=4; }
+            else if(tgs_64_64 < 128) { tm=64;tn=32;sg=4; }
+            else { tm=64;tn=64;sg=4; }
+        }
     }
     const char* pfx=prec==GemmPrec::F32?"poly_gemm_float_":
                     prec==GemmPrec::F16?"poly_gemm_half_half_":
@@ -896,6 +906,7 @@ void Mmq::mul(const void* w,int type,int64_t nr,int64_t nc,size_t stride,int n,c
         }
     }
     if(mm_rows(nc)) {   // TM rows of one matrix and TN outputs a threadgroup, the rows past a matrix's bounds idle
+        if(!bounds && !from && n==1 && mpp_dense_mul_f16(w,type,nr,nc,x,ids,total,y,ld,s)) return;
         mm_mul_launch(w,nullptr,type,nr,nc,stride,n,x,bounds,ids,total,max_rows,y,ld,s,from);
         return;
     }

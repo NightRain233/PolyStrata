@@ -9485,6 +9485,16 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
 #endif
     const size_t xq_row = kernels::native_q8_1_bytes(n_embd_), ff = (size_t) n_ff_exp_;
 #if defined(STRATA_GPU_METAL)
+    if (!rings_metal && all_cached() && !L.mixed() && !gelu_ && situ_beta_ <= 0.f &&
+        L.h_s_gate.empty() && L.h_s_up.empty() && L.h_s_down.empty() &&
+        metal_moe_mpp_verify_run(table, (int) L.gu_type, (int) L.d_type, L.gu_bytes, L.gu2(),
+                                 n_expert_, n_used_, n_embd_, n_ff_exp_, n,
+                                 clamp_exp_[(size_t) il], xn_, mmvq_ids, d_, st_)) {
+        moe_left_scale_ = nullptr;
+        if (moe_sum_later(n)) moe_left_ = true;
+        else moe_sum(d_, d_wts_, fo_, n_embd_, n_used_, n, st_);
+        return true;
+    }
     // On Metal with 256-expert MoE, n<=2 has <3% duplicate experts (not worth the extra group pass + barrier).
     void* const grp = (n > 2 && rr <= 256 && d_grp_) ? d_grp_ : nullptr;
 #else
@@ -11031,6 +11041,56 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     // Routed on the card, a batch hands the host its picks: the host took longer to route a batch of 1,024 tokens
     // than the card took for its experts.
     const bool on_card = route_card(il, n, d_ids_, d_wts_);
+#if defined(STRATA_GPU_METAL)
+    bool shared_done = false;
+    if (all_cached() && on_card && d_slots_ && !opt_.dump && !L.mixed() && !gelu_ && situ_beta_ <= 0.f &&
+        L.h_s_gate.empty() && L.h_s_up.empty() && L.h_s_down.empty() &&
+        metal_moe_mpp_ready_for((int) L.gu_type, (int) L.d_type, n_expert_, n_embd_, n_ff_exp_)) {
+        const bool include_draft =
+            draft_ && (size_t) n_layer_ < layers_.size() && layers_[(size_t) n_layer_].moe;
+        const size_t slot_layers = include_draft ? layers_.size() : (size_t) n_layer_;
+        bool layer_nonnull = il >= 0 && (size_t) il < slot_layers && (int) L.slot.size() == n_expert_;
+        for (int e = 0; e < n_expert_ && layer_nonnull; ++e) layer_nonnull = L.slot[(size_t) e] != nullptr;
+        if (layer_nonnull) {
+            bool slots_ok = h_slots_.size() == slot_layers * (size_t) n_expert_;
+            for (int jl = lo_; jl < hi_ && slots_ok; ++jl) {
+                const Layer& LL = layers_[(size_t) jl];
+                for (int e = 0; e < n_expert_ && slots_ok && LL.moe; ++e)
+                    slots_ok = h_slots_[(size_t) jl * n_expert_ + (size_t) e] == LL.slot[(size_t) e];
+            }
+            if (include_draft && slots_ok) {
+                const Layer& LL = layers_[(size_t) n_layer_];
+                for (int e = 0; e < n_expert_ && slots_ok; ++e)
+                    slots_ok = h_slots_[(size_t) n_layer_ * n_expert_ + (size_t) e] == LL.slot[(size_t) e];
+            }
+            if (!slots_ok) {
+                h_slots_.assign(slot_layers * (size_t) n_expert_, nullptr);
+                for (int jl = lo_; jl < hi_; ++jl) {
+                    if (!layers_[(size_t) jl].moe) continue;
+                    std::copy(layers_[(size_t) jl].slot.begin(), layers_[(size_t) jl].slot.end(),
+                              h_slots_.begin() + (ptrdiff_t) jl * n_expert_);
+                }
+                if (include_draft) {
+                    const Layer& LL = layers_[(size_t) n_layer_];
+                    std::copy(LL.slot.begin(), LL.slot.end(), h_slots_.begin() + (ptrdiff_t) n_layer_ * n_expert_);
+                }
+                h2d(d_slots_, h_slots_.data(), h_slots_.size() * sizeof(void*));
+                ck(cudaStreamSynchronize(cs(st_)), "expert slots");
+                slots_moved();
+                ck(gpu::metal::register_indirect(d_slots_, h_slots_.data(), h_slots_.size()), "expert dependencies");
+            }
+            moe_shared(L, il, n);
+            shared_done = true;
+            if (metal_moe_mpp_run(d_slots_ + (size_t) il * n_expert_, (int) L.gu_type, (int) L.d_type,
+                                  L.gu_bytes, L.gu2(), n_expert_, n_used_, n_embd_, n_ff_exp_, n,
+                                  clamp_exp_[(size_t) il], xn_, d_ids_, dx_, st_)) {
+                stats_.batch_cached += rr;
+                moe_sum(dx_, d_wts_, fo_, n_embd_, n_used_, n, st_);
+                return;
+            }
+        }
+    }
+#endif
     if (on_card) {
         copy2(d_ids_, h_ids_, rr, d_wts_, w, rr, st_);
         if (spare) copy2(xn_, h_x_, n * n_embd_, nullptr, nullptr, 0, st_);
@@ -11042,7 +11102,11 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     }
     ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
 
+#if defined(STRATA_GPU_METAL)
+    if (!shared_done) moe_shared(L, il, n);
+#else
     moe_shared(L, il, n);
+#endif
 
     // read() takes a layer's calls one after the other, so the buffer may hold this layer's experts from the
     // call before (staged_).  The ones copied ahead do not depend on the routing and are this call's too.  A
