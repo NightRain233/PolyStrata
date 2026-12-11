@@ -1,5 +1,6 @@
 import io
 import os
+import collections
 import queue
 import sys
 import threading
@@ -66,6 +67,9 @@ class PhaseWatchdogTests(unittest.TestCase):
         eng.slot_busy = [False] * batch
         eng.slot_held = [[] for _ in range(batch)]
         eng.slot_used = [0.0] * batch
+        eng.active_decode_slots = set()
+        eng.slot_paused = set()
+        eng.decode_waiters = collections.deque()
         eng.slot_live = [None] * batch
         eng._orphan_seen = {}
         eng.slot_cv = threading.Condition()
