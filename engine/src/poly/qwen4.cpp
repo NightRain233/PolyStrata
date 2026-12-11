@@ -3300,11 +3300,16 @@ void Qwen4::on_end_capture() {
 }
 
 void Qwen4::on_graph_launch() {
-    for (auto& p : basinkvs_) {
-        if (p) {
-            p->join_all_pending(st_);
-            p->mark_device_state_dirty();
+    if (step_launch_seqs_ && step_launch_n_ > 0) {
+        for (int i = 0; i < step_launch_n_; ++i) {
+            if (BasinKvPool* p = basinkv_of(step_launch_seqs_[i])) {
+                p->join_all_pending(st_);
+                p->mark_device_state_dirty();
+            }
         }
+    } else if (BasinKvPool* p = basinkv_cur()) {
+        p->join_all_pending(st_);
+        p->mark_device_state_dirty();
     }
 }
 

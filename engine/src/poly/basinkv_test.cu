@@ -2580,6 +2580,419 @@ void test_packed_after_dirty_graph_decode(BasinIndexMode idx_mode, BasinHostQuan
     cudaFree(d_k);
 }
 
+// ---- Test 19: Interleaved multi-pool CUDA graph replay isolation + batched dirty sync ----
+void test_multipool_graph_replay_isolation(BasinIndexMode idx_mode, BasinHostQuant hq_mode) {
+    std::printf("Test 19: Multi-pool graph replay isolation & batched dirty sync (idx=%s, host=%s)...\n",
+                basinkv_index_mode_name(idx_mode), basinkv_host_quant_name(hq_mode));
+    BasinKvConfig cfg;
+    cfg.n_layers = 3;
+    cfg.n_head_q = 8;
+    cfg.n_head_kv = 2;
+    cfg.head_dim = 64;
+    cfg.rope_dim = 64;
+    cfg.block_size = 16;
+    cfg.sink_blocks = 2;
+    cfg.sparse_blocks = 4;
+    cfg.local_blocks = 4; // W = 10 -> 160 resident tokens
+    cfg.max_seq_len = 512;
+    cfg.transfer_cap = 2;
+    cfg.index_mode = idx_mode;
+    cfg.host_quant = hq_mode;
+
+    BasinKvPool pool0, pool1, pool2, ref0, ref1;
+    pool0.init(cfg);
+    pool1.init(cfg);
+    pool2.init(cfg);
+    ref0.init(cfg);
+    ref1.init(cfg);
+    expect_true(pool0.is_using_uva() && pool1.is_using_uva(), "t19 pools use UVA");
+
+    const int32_t L = cfg.n_layers;
+    const int32_t Hq = cfg.n_head_q, Hk = cfg.n_head_kv, D = cfg.head_dim;
+    const int32_t kv_stride = Hk * D;
+    const int32_t q_stride = Hq * D;
+    const int32_t prefill0 = 170; // already in sparse steady state (> 160)
+    const int32_t prefill1 = 152; // crosses 160 resident boundary during graph replay
+    const int32_t steps = 20;
+    const int32_t total0 = prefill0 + steps + 1; // +1 eager decode token on layer 0
+    const int32_t total1 = prefill1 + steps;
+
+    std::mt19937 rng0(19001 + static_cast<int>(idx_mode) * 17 + static_cast<int>(hq_mode) * 7);
+    std::mt19937 rng1(29003 + static_cast<int>(idx_mode) * 19 + static_cast<int>(hq_mode) * 11);
+    std::normal_distribution<float> nd(0.0f, 0.8f);
+
+    std::vector<float> h_k0(static_cast<size_t>(L) * total0 * kv_stride);
+    std::vector<float> h_v0(static_cast<size_t>(L) * total0 * kv_stride);
+    std::vector<float> h_q0(static_cast<size_t>(L) * q_stride);
+    std::vector<float> h_k1(static_cast<size_t>(L) * total1 * kv_stride);
+    std::vector<float> h_v1(static_cast<size_t>(L) * total1 * kv_stride);
+    std::vector<float> h_q1(static_cast<size_t>(L) * q_stride);
+    for (float& x : h_k0) x = nd(rng0);
+    for (float& x : h_v0) x = nd(rng0);
+    for (float& x : h_q0) x = nd(rng0);
+    for (float& x : h_k1) x = nd(rng1);
+    for (float& x : h_v1) x = nd(rng1);
+    for (float& x : h_q1) x = nd(rng1);
+
+    cudaStream_t st = nullptr;
+    check_cuda(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), "t19 stream");
+
+    float *d_k0 = nullptr, *d_v0 = nullptr, *d_q0 = nullptr, *d_ck0 = nullptr, *d_cv0 = nullptr;
+    float *d_k1 = nullptr, *d_v1 = nullptr, *d_q1 = nullptr, *d_ck1 = nullptr, *d_cv1 = nullptr;
+    long long *d_pos0 = nullptr, *d_pos1 = nullptr;
+    check_cuda(cudaMalloc(&d_k0, h_k0.size() * sizeof(float)), "t19 dk0");
+    check_cuda(cudaMalloc(&d_v0, h_v0.size() * sizeof(float)), "t19 dv0");
+    check_cuda(cudaMalloc(&d_q0, h_q0.size() * sizeof(float)), "t19 dq0");
+    check_cuda(cudaMalloc(&d_ck0, static_cast<size_t>(L) * kv_stride * sizeof(float)), "t19 dck0");
+    check_cuda(cudaMalloc(&d_cv0, static_cast<size_t>(L) * kv_stride * sizeof(float)), "t19 dcv0");
+    check_cuda(cudaMalloc(&d_k1, h_k1.size() * sizeof(float)), "t19 dk1");
+    check_cuda(cudaMalloc(&d_v1, h_v1.size() * sizeof(float)), "t19 dv1");
+    check_cuda(cudaMalloc(&d_q1, h_q1.size() * sizeof(float)), "t19 dq1");
+    check_cuda(cudaMalloc(&d_ck1, static_cast<size_t>(L) * kv_stride * sizeof(float)), "t19 dck1");
+    check_cuda(cudaMalloc(&d_cv1, static_cast<size_t>(L) * kv_stride * sizeof(float)), "t19 dcv1");
+    check_cuda(cudaMalloc(&d_pos0, sizeof(long long)), "t19 dpos0");
+    check_cuda(cudaMalloc(&d_pos1, sizeof(long long)), "t19 dpos1");
+    check_cuda(cudaMemcpy(d_k0, h_k0.data(), h_k0.size() * sizeof(float), cudaMemcpyHostToDevice), "t19 h2d k0");
+    check_cuda(cudaMemcpy(d_v0, h_v0.data(), h_v0.size() * sizeof(float), cudaMemcpyHostToDevice), "t19 h2d v0");
+    check_cuda(cudaMemcpy(d_q0, h_q0.data(), h_q0.size() * sizeof(float), cudaMemcpyHostToDevice), "t19 h2d q0");
+    check_cuda(cudaMemcpy(d_k1, h_k1.data(), h_k1.size() * sizeof(float), cudaMemcpyHostToDevice), "t19 h2d k1");
+    check_cuda(cudaMemcpy(d_v1, h_v1.data(), h_v1.size() * sizeof(float), cudaMemcpyHostToDevice), "t19 h2d v1");
+    check_cuda(cudaMemcpy(d_q1, h_q1.data(), h_q1.size() * sizeof(float), cudaMemcpyHostToDevice), "t19 h2d q1");
+
+    for (int32_t l = 0; l < L; ++l) {
+        const size_t base0 = static_cast<size_t>(l) * total0 * kv_stride;
+        const size_t base1 = static_cast<size_t>(l) * total1 * kv_stride;
+        pool0.append_prefill_chunk_f32(l, d_k0 + base0, d_v0 + base0, 0, prefill0, st);
+        ref0.append_prefill_chunk_f32(l, d_k0 + base0, d_v0 + base0, 0, prefill0, st);
+        pool1.append_prefill_chunk_f32(l, d_k1 + base1, d_v1 + base1, 0, prefill1, st);
+        ref1.append_prefill_chunk_f32(l, d_k1 + base1, d_v1 + base1, 0, prefill1, st);
+    }
+    check_cuda(cudaStreamSynchronize(st), "t19 prefill sync");
+
+    // Capture one combined multi-pool graph interleaved across all layers (mirrors batched Engine::step())
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    pool0.join_all_pending(st);
+    pool1.join_all_pending(st);
+    check_cuda(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "t19 begin capture");
+    for (int32_t l = 0; l < L; ++l) {
+        const size_t c_off = static_cast<size_t>(l) * kv_stride;
+        const size_t q_off = static_cast<size_t>(l) * q_stride;
+        pool0.append_decode_token_graph_f32(l, d_ck0 + c_off, d_cv0 + c_off, d_pos0, st);
+        pool0.submit_lookahead_graph_f32(l, d_q0 + q_off, st);
+        pool1.append_decode_token_graph_f32(l, d_ck1 + c_off, d_cv1 + c_off, d_pos1, st);
+        pool1.submit_lookahead_graph_f32(l, d_q1 + q_off, st);
+    }
+    pool0.join_bg_in_capture(st);
+    pool1.join_bg_in_capture(st);
+    check_cuda(cudaStreamEndCapture(st, &graph), "t19 end capture");
+    check_cuda(cudaGraphInstantiateWithFlags(&exec, graph, 0), "t19 instantiate");
+    cudaGraphDestroy(graph);
+
+    for (int32_t s = 0; s < steps; ++s) {
+        const long long pos0 = prefill0 + s;
+        const long long pos1 = prefill1 + s;
+        for (int32_t l = 0; l < L; ++l) {
+            const size_t off0 = (static_cast<size_t>(l) * total0 + static_cast<size_t>(pos0)) * kv_stride;
+            const size_t off1 = (static_cast<size_t>(l) * total1 + static_cast<size_t>(pos1)) * kv_stride;
+            const size_t c_off = static_cast<size_t>(l) * kv_stride;
+            const size_t q_off = static_cast<size_t>(l) * q_stride;
+            ref0.append_decode_token_f32(l, d_k0 + off0, d_v0 + off0, static_cast<int32_t>(pos0), st);
+            ref0.submit_lookahead_f32(l, d_q0 + q_off, st);
+            ref1.append_decode_token_f32(l, d_k1 + off1, d_v1 + off1, static_cast<int32_t>(pos1), st);
+            ref1.submit_lookahead_f32(l, d_q1 + q_off, st);
+            check_cuda(cudaMemcpyAsync(d_ck0 + c_off, d_k0 + off0, static_cast<size_t>(kv_stride) * sizeof(float),
+                                       cudaMemcpyDeviceToDevice, st), "t19 ck0");
+            check_cuda(cudaMemcpyAsync(d_cv0 + c_off, d_v0 + off0, static_cast<size_t>(kv_stride) * sizeof(float),
+                                       cudaMemcpyDeviceToDevice, st), "t19 cv0");
+            check_cuda(cudaMemcpyAsync(d_ck1 + c_off, d_k1 + off1, static_cast<size_t>(kv_stride) * sizeof(float),
+                                       cudaMemcpyDeviceToDevice, st), "t19 ck1");
+            check_cuda(cudaMemcpyAsync(d_cv1 + c_off, d_v1 + off1, static_cast<size_t>(kv_stride) * sizeof(float),
+                                       cudaMemcpyDeviceToDevice, st), "t19 cv1");
+        }
+        check_cuda(cudaMemcpyAsync(d_pos0, &pos0, sizeof(long long), cudaMemcpyHostToDevice, st), "t19 pos0");
+        check_cuda(cudaMemcpyAsync(d_pos1, &pos1, sizeof(long long), cudaMemcpyHostToDevice, st), "t19 pos1");
+        pool0.join_all_pending(st);
+        pool1.join_all_pending(st);
+        pool0.mark_device_state_dirty();
+        pool1.mark_device_state_dirty();
+        check_cuda(cudaGraphLaunch(exec, st), "t19 launch");
+    }
+
+    // Eager append on layer 0 of pool0 triggers batched dirty sync across ALL 3 layers in one shot!
+    const int32_t extra_pos0 = prefill0 + steps;
+    const size_t extra_off0 = static_cast<size_t>(extra_pos0) * kv_stride;
+    pool0.append_decode_token_f32(0, d_k0 + extra_off0, d_v0 + extra_off0, extra_pos0, st);
+    ref0.append_decode_token_f32(0, d_k0 + extra_off0, d_v0 + extra_off0, extra_pos0, st);
+    expect_true(pool0.seq_len(0) == extra_pos0 + 1, "t19 pool0 layer 0 seq_len updated");
+    expect_true(pool0.seq_len(1) == prefill0 + steps && pool0.seq_len(2) == prefill0 + steps,
+                "t19 batched sync on layer 0 synced dirty layers 1..2 immediately");
+
+    // copy_from while pool1 is STILL dirty (no manual sync_host_state!) uses single batched pre-sync
+    pool2.copy_from(pool1, st);
+    for (int32_t l = 0; l < L; ++l) {
+        expect_true(pool1.seq_len(l) == total1, "t19 pool1 dirty copy_from synced seq_len");
+        expect_true(pool2.seq_len(l) == total1, "t19 pool2 copied seq_len from dirty pool1");
+    }
+
+    pool0.join_all_pending(st);
+    pool1.join_all_pending(st);
+    pool2.join_all_pending(st);
+    ref0.join_all_pending(st);
+    ref1.join_all_pending(st);
+    check_cuda(cudaStreamSynchronize(st), "t19 final sync");
+
+    const size_t hot_elems = static_cast<size_t>(cfg.resident_tokens()) * Hk * D;
+    const size_t row_b = pool0.packed_row_bytes();
+    for (int32_t l = 0; l < L; ++l) {
+        verify_page_table_invariants(pool0, l, "t19_pool0");
+        verify_page_table_invariants(pool1, l, "t19_pool1");
+        verify_page_table_invariants(pool2, l, "t19_pool2");
+
+        std::vector<uint16_t> hk0(hot_elems), hrk0(hot_elems), hv0(hot_elems), hrv0(hot_elems);
+        std::vector<uint16_t> hk1(hot_elems), hk2(hot_elems), hrk1(hot_elems);
+        check_cuda(cudaMemcpy(hk0.data(), pool0.hot_k(l), hot_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost), "t19 d2h hk0");
+        check_cuda(cudaMemcpy(hrk0.data(), ref0.hot_k(l), hot_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost), "t19 d2h hrk0");
+        check_cuda(cudaMemcpy(hv0.data(), pool0.hot_v(l), hot_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost), "t19 d2h hv0");
+        check_cuda(cudaMemcpy(hrv0.data(), ref0.hot_v(l), hot_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost), "t19 d2h hrv0");
+        check_cuda(cudaMemcpy(hk1.data(), pool1.hot_k(l), hot_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost), "t19 d2h hk1");
+        check_cuda(cudaMemcpy(hk2.data(), pool2.hot_k(l), hot_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost), "t19 d2h hk2");
+        check_cuda(cudaMemcpy(hrk1.data(), ref1.hot_k(l), hot_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost), "t19 d2h hrk1");
+        expect_true(hk0 == hrk0 && hv0 == hrv0, "t19 pool0 hot slab matches eager ref0 bit-identically");
+        expect_true(hk1 == hrk1 && hk2 == hrk1, "t19 pool1 and pool2 hot slabs match eager ref1 bit-identically");
+        expect_true(hk0 != hk1, "t19 pool0 and pool1 remain isolated");
+
+        const int32_t len0 = pool0.seq_len(l);
+        std::vector<uint8_t> p0(static_cast<size_t>(len0) * row_b), pr0(static_cast<size_t>(len0) * row_b);
+        pool0.export_rows_packed(l, 0, len0, p0.data(), st);
+        ref0.export_rows_packed(l, 0, len0, pr0.data(), st);
+        expect_true(p0 == pr0, "t19 pool0 packed rows match ref0 bit-identically");
+
+        std::vector<uint8_t> p1(static_cast<size_t>(total1) * row_b), p2(static_cast<size_t>(total1) * row_b),
+            pr1(static_cast<size_t>(total1) * row_b);
+        pool1.export_rows_packed(l, 0, total1, p1.data(), st);
+        pool2.export_rows_packed(l, 0, total1, p2.data(), st);
+        ref1.export_rows_packed(l, 0, total1, pr1.data(), st);
+        expect_true(p1 == pr1 && p2 == pr1, "t19 pool1 and pool2 packed rows match ref1 bit-identically");
+    }
+
+    cudaGraphExecDestroy(exec);
+    cudaStreamDestroy(st);
+    cudaFree(d_pos1);
+    cudaFree(d_pos0);
+    cudaFree(d_cv1);
+    cudaFree(d_ck1);
+    cudaFree(d_q1);
+    cudaFree(d_v1);
+    cudaFree(d_k1);
+    cudaFree(d_cv0);
+    cudaFree(d_ck0);
+    cudaFree(d_q0);
+    cudaFree(d_v0);
+    cudaFree(d_k0);
+}
+
+// ---- Test 20: Scoped dirty marking & batched multi-layer readback + open-tail preservation ----
+void test_scoped_dirty_sync_and_batched_readback() {
+    std::printf("Test 20: Scoped dirty sync, batched multi-layer readback & open-tail preservation...\n");
+    BasinKvConfig cfg;
+    cfg.n_layers = 4;
+    cfg.n_head_q = 8;
+    cfg.n_head_kv = 2;
+    cfg.head_dim = 64;
+    cfg.rope_dim = 64;
+    cfg.block_size = 16;
+    cfg.sink_blocks = 2;
+    cfg.sparse_blocks = 4;
+    cfg.local_blocks = 4; // W = 10 -> 160 resident tokens
+    cfg.max_seq_len = 512;
+    cfg.transfer_cap = 2;
+    cfg.index_mode = BasinIndexMode::kSphereInt4;
+    cfg.host_quant = BasinHostQuant::kWhtInt4;
+
+    BasinKvPool pool0, pool1, pool2, pool3, ref0;
+    pool0.init(cfg);
+    pool1.init(cfg);
+    pool2.init(cfg);
+    pool3.init(cfg);
+    ref0.init(cfg);
+
+    const int32_t L = cfg.n_layers;
+    const int32_t Hq = cfg.n_head_q, Hk = cfg.n_head_kv, D = cfg.head_dim;
+    const int32_t kv_stride = Hk * D;
+    const int32_t q_stride = Hq * D;
+    const int32_t pre0 = 170, pre1 = 165, pre2 = 185; // pre2 has 9-row unaligned open tail
+    const int32_t steps = 12;
+    const int32_t max_tok = 200;
+
+    std::mt19937 rng(20261211);
+    std::normal_distribution<float> nd(0.0f, 0.75f);
+    std::vector<float> h_k0(static_cast<size_t>(L) * max_tok * kv_stride);
+    std::vector<float> h_v0(static_cast<size_t>(L) * max_tok * kv_stride);
+    std::vector<float> h_k1(static_cast<size_t>(L) * max_tok * kv_stride);
+    std::vector<float> h_v1(static_cast<size_t>(L) * max_tok * kv_stride);
+    std::vector<float> h_k2(static_cast<size_t>(L) * pre2 * kv_stride);
+    std::vector<float> h_v2(static_cast<size_t>(L) * pre2 * kv_stride);
+    std::vector<float> h_q(static_cast<size_t>(L) * q_stride);
+    for (float& x : h_k0) x = nd(rng);
+    for (float& x : h_v0) x = nd(rng);
+    for (float& x : h_k1) x = nd(rng);
+    for (float& x : h_v1) x = nd(rng);
+    for (float& x : h_k2) x = nd(rng);
+    for (float& x : h_v2) x = nd(rng);
+    for (float& x : h_q) x = nd(rng);
+
+    cudaStream_t st = nullptr;
+    check_cuda(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), "t20b stream");
+
+    float *d_k0 = nullptr, *d_v0 = nullptr, *d_k1 = nullptr, *d_v1 = nullptr, *d_k2 = nullptr, *d_v2 = nullptr;
+    float *d_q = nullptr, *d_ck0 = nullptr, *d_cv0 = nullptr, *d_ck1 = nullptr, *d_cv1 = nullptr;
+    long long *d_pos0 = nullptr, *d_pos1 = nullptr;
+    check_cuda(cudaMalloc(&d_k0, h_k0.size() * sizeof(float)), "t20b dk0");
+    check_cuda(cudaMalloc(&d_v0, h_v0.size() * sizeof(float)), "t20b dv0");
+    check_cuda(cudaMalloc(&d_k1, h_k1.size() * sizeof(float)), "t20b dk1");
+    check_cuda(cudaMalloc(&d_v1, h_v1.size() * sizeof(float)), "t20b dv1");
+    check_cuda(cudaMalloc(&d_k2, h_k2.size() * sizeof(float)), "t20b dk2");
+    check_cuda(cudaMalloc(&d_v2, h_v2.size() * sizeof(float)), "t20b dv2");
+    check_cuda(cudaMalloc(&d_q, h_q.size() * sizeof(float)), "t20b dq");
+    check_cuda(cudaMalloc(&d_ck0, static_cast<size_t>(L) * kv_stride * sizeof(float)), "t20b dck0");
+    check_cuda(cudaMalloc(&d_cv0, static_cast<size_t>(L) * kv_stride * sizeof(float)), "t20b dcv0");
+    check_cuda(cudaMalloc(&d_ck1, static_cast<size_t>(L) * kv_stride * sizeof(float)), "t20b dck1");
+    check_cuda(cudaMalloc(&d_cv1, static_cast<size_t>(L) * kv_stride * sizeof(float)), "t20b dcv1");
+    check_cuda(cudaMalloc(&d_pos0, sizeof(long long)), "t20b dpos0");
+    check_cuda(cudaMalloc(&d_pos1, sizeof(long long)), "t20b dpos1");
+    check_cuda(cudaMemcpy(d_k0, h_k0.data(), h_k0.size() * sizeof(float), cudaMemcpyHostToDevice), "t20b h2d k0");
+    check_cuda(cudaMemcpy(d_v0, h_v0.data(), h_v0.size() * sizeof(float), cudaMemcpyHostToDevice), "t20b h2d v0");
+    check_cuda(cudaMemcpy(d_k1, h_k1.data(), h_k1.size() * sizeof(float), cudaMemcpyHostToDevice), "t20b h2d k1");
+    check_cuda(cudaMemcpy(d_v1, h_v1.data(), h_v1.size() * sizeof(float), cudaMemcpyHostToDevice), "t20b h2d v1");
+    check_cuda(cudaMemcpy(d_k2, h_k2.data(), h_k2.size() * sizeof(float), cudaMemcpyHostToDevice), "t20b h2d k2");
+    check_cuda(cudaMemcpy(d_v2, h_v2.data(), h_v2.size() * sizeof(float), cudaMemcpyHostToDevice), "t20b h2d v2");
+    check_cuda(cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice), "t20b h2d q");
+
+    for (int32_t l = 0; l < L; ++l) {
+        const size_t base01 = static_cast<size_t>(l) * max_tok * kv_stride;
+        const size_t base2 = static_cast<size_t>(l) * pre2 * kv_stride;
+        pool0.append_prefill_chunk_f32(l, d_k0 + base01, d_v0 + base01, 0, pre0, st);
+        ref0.append_prefill_chunk_f32(l, d_k0 + base01, d_v0 + base01, 0, pre0, st);
+        pool1.append_prefill_chunk_f32(l, d_k1 + base01, d_v1 + base01, 0, pre1, st);
+        pool2.append_prefill_chunk_f32(l, d_k2 + base2, d_v2 + base2, 0, pre2, st);
+    }
+    check_cuda(cudaStreamSynchronize(st), "t20b prefill sync");
+
+    // Snapshot pool2 packed rows before graph replays (and import into pool3 to test unaligned open-tail preservation)
+    const size_t row_b = pool2.packed_row_bytes();
+    std::vector<std::vector<uint8_t>> snap2(static_cast<size_t>(L));
+    for (int32_t l = 0; l < L; ++l) {
+        snap2[static_cast<size_t>(l)].resize(static_cast<size_t>(pre2) * row_b);
+        pool2.export_rows_packed(l, 0, pre2, snap2[static_cast<size_t>(l)].data(), st);
+        pool3.import_rows_packed(l, snap2[static_cast<size_t>(l)].data(), 0, pre2, st);
+    }
+
+    // Capture a graph touching ONLY active pools {pool0, pool1} (pool2 is idle)
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    pool0.join_all_pending(st);
+    pool1.join_all_pending(st);
+    check_cuda(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "t20b begin capture");
+    for (int32_t l = 0; l < L; ++l) {
+        const size_t c_off = static_cast<size_t>(l) * kv_stride;
+        const size_t q_off = static_cast<size_t>(l) * q_stride;
+        pool0.append_decode_token_graph_f32(l, d_ck0 + c_off, d_cv0 + c_off, d_pos0, st);
+        pool0.submit_lookahead_graph_f32(l, d_q + q_off, st);
+        pool1.append_decode_token_graph_f32(l, d_ck1 + c_off, d_cv1 + c_off, d_pos1, st);
+        pool1.submit_lookahead_graph_f32(l, d_q + q_off, st);
+    }
+    pool0.join_bg_in_capture(st);
+    pool1.join_bg_in_capture(st);
+    check_cuda(cudaStreamEndCapture(st, &graph), "t20b end capture");
+    check_cuda(cudaGraphInstantiateWithFlags(&exec, graph, 0), "t20b instantiate");
+    cudaGraphDestroy(graph);
+
+    for (int32_t s = 0; s < steps; ++s) {
+        const long long pos0 = pre0 + s;
+        const long long pos1 = pre1 + s;
+        for (int32_t l = 0; l < L; ++l) {
+            const size_t off0 = (static_cast<size_t>(l) * max_tok + static_cast<size_t>(pos0)) * kv_stride;
+            const size_t off1 = (static_cast<size_t>(l) * max_tok + static_cast<size_t>(pos1)) * kv_stride;
+            const size_t c_off = static_cast<size_t>(l) * kv_stride;
+            const size_t q_off = static_cast<size_t>(l) * q_stride;
+            ref0.append_decode_token_f32(l, d_k0 + off0, d_v0 + off0, static_cast<int32_t>(pos0), st);
+            ref0.submit_lookahead_f32(l, d_q + q_off, st);
+            check_cuda(cudaMemcpyAsync(d_ck0 + c_off, d_k0 + off0, static_cast<size_t>(kv_stride) * sizeof(float),
+                                       cudaMemcpyDeviceToDevice, st), "t20b ck0");
+            check_cuda(cudaMemcpyAsync(d_cv0 + c_off, d_v0 + off0, static_cast<size_t>(kv_stride) * sizeof(float),
+                                       cudaMemcpyDeviceToDevice, st), "t20b cv0");
+            check_cuda(cudaMemcpyAsync(d_ck1 + c_off, d_k1 + off1, static_cast<size_t>(kv_stride) * sizeof(float),
+                                       cudaMemcpyDeviceToDevice, st), "t20b ck1");
+            check_cuda(cudaMemcpyAsync(d_cv1 + c_off, d_v1 + off1, static_cast<size_t>(kv_stride) * sizeof(float),
+                                       cudaMemcpyDeviceToDevice, st), "t20b cv1");
+        }
+        check_cuda(cudaMemcpyAsync(d_pos0, &pos0, sizeof(long long), cudaMemcpyHostToDevice, st), "t20b pos0");
+        check_cuda(cudaMemcpyAsync(d_pos1, &pos1, sizeof(long long), cudaMemcpyHostToDevice, st), "t20b pos1");
+        // Scoped dirty marking: only active step pools {pool0, pool1} are marked dirty, NOT idle pool2
+        pool0.join_all_pending(st);
+        pool1.join_all_pending(st);
+        pool0.mark_device_state_dirty();
+        pool1.mark_device_state_dirty();
+        check_cuda(cudaGraphLaunch(exec, st), "t20b launch");
+    }
+
+    // Idle pool2 remains clean with exact seq_len while pool0/pool1 still have pre-sync host mirrors
+    for (int32_t l = 0; l < L; ++l) {
+        expect_true(pool2.seq_len(l) == pre2, "t20b idle pool2 untouched and clean");
+        expect_true(pool0.seq_len(l) == pre0, "t20b pool0 host mirror stale until batched sync");
+        expect_true(pool1.seq_len(l) == pre1, "t20b pool1 host mirror stale until batched sync");
+    }
+
+    // 1. Batched sync_host_state on pool0 updates ALL 4 layers at once
+    pool0.sync_host_state(st);
+    for (int32_t l = 0; l < L; ++l) {
+        expect_true(pool0.seq_len(l) == pre0 + steps, "t20b pool0 batched sync_host_state updated all layers");
+        std::vector<uint8_t> g(static_cast<size_t>(pre0 + steps) * row_b),
+            r(static_cast<size_t>(pre0 + steps) * row_b);
+        pool0.export_rows_packed(l, 0, pre0 + steps, g.data(), st);
+        ref0.export_rows_packed(l, 0, pre0 + steps, r.data(), st);
+        expect_true(g == r, "t20b pool0 matches ref0 bit-identically across all layers");
+    }
+
+    // 2. Single-layer truncate on dirty pool1 auto-syncs ALL 4 layers in one batched readback
+    pool1.truncate_layer(0, 170, st);
+    expect_true(pool1.seq_len(0) == 170, "t20b pool1 layer 0 truncated to 170");
+    for (int32_t l = 1; l < L; ++l) {
+        expect_true(pool1.seq_len(l) == pre1 + steps, "t20b pool1 layers 1..3 auto-synced via batched readback");
+        verify_page_table_invariants(pool1, l, "t20b_pool1_after_batched_sync");
+    }
+    verify_page_table_invariants(pool1, 0, "t20b_pool1_l0_truncated");
+
+    // 3. Unaligned open-tail host_valid_rows is preserved across a dirty sync when seq_len did not change
+    pool3.mark_device_state_dirty();
+    pool3.sync_host_state(st);
+    for (int32_t l = 0; l < L; ++l) {
+        expect_true(pool3.seq_len(l) == pre2, "t20b pool3 seq_len preserved across dirty sync");
+        std::vector<uint8_t> out2(static_cast<size_t>(pre2) * row_b), out3(static_cast<size_t>(pre2) * row_b);
+        pool2.export_rows_packed(l, 0, pre2, out2.data(), st);
+        pool3.export_rows_packed(l, 0, pre2, out3.data(), st);
+        expect_true(out2 == snap2[static_cast<size_t>(l)], "t20b idle pool2 bit-identical after active pool replays");
+        expect_true(out3 == snap2[static_cast<size_t>(l)], "t20b pool3 open-tail bit-identical after no-op dirty sync");
+    }
+
+    cudaGraphExecDestroy(exec);
+    cudaStreamDestroy(st);
+    cudaFree(d_pos1);
+    cudaFree(d_pos0);
+    cudaFree(d_cv1);
+    cudaFree(d_ck1);
+    cudaFree(d_cv0);
+    cudaFree(d_ck0);
+    cudaFree(d_q);
+    cudaFree(d_v2);
+    cudaFree(d_k2);
+    cudaFree(d_v1);
+    cudaFree(d_k1);
+    cudaFree(d_v0);
+    cudaFree(d_k0);
+}
+
 }  // namespace
 
 int main() {
@@ -2626,6 +3039,9 @@ int main() {
     test_packed_copy_from_after_import(BasinIndexMode::kSphereInt4, BasinHostQuant::kWhtInt4, true);
     test_packed_after_dirty_graph_decode(BasinIndexMode::kQuestInt8, BasinHostQuant::kInt8);
     test_packed_after_dirty_graph_decode(BasinIndexMode::kSphereInt4, BasinHostQuant::kWhtInt4);
+    test_multipool_graph_replay_isolation(BasinIndexMode::kQuestInt8, BasinHostQuant::kInt8);
+    test_multipool_graph_replay_isolation(BasinIndexMode::kSphereInt4, BasinHostQuant::kWhtInt4);
+    test_scoped_dirty_sync_and_batched_readback();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "poly_basinkv_test: %d failure(s)\n", g_failures);

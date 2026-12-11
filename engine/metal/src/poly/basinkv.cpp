@@ -303,21 +303,56 @@ struct BasinKvPool::Impl {
         if (l < 0 || l >= cfg.n_layers) throw std::out_of_range("BasinKV: layer index out of range");
     }
 
-    void sync_layer_if_dirty(int32_t l, gpu::Stream stream) {
-        LayerState& st = layers[static_cast<size_t>(l)];
-        if (!st.device_state_dirty) return;
-        if (stream) bck(gpu::stream_synchronize(stream), "sync_layer_if_dirty(stream)");
-        else        bck(gpu::device_synchronize(), "sync_layer_if_dirty(device)");
-        bck(gpu::memcpy_sync(&st.seq_len, st.d_seq_len, sizeof(int32_t), gpu::kDeviceToHost), "sync d_seq_len");
-        bck(gpu::memcpy_sync(&st.step, st.d_step, sizeof(int64_t), gpu::kDeviceToHost), "sync d_step");
+    bool any_dirty_layers() const noexcept {
+        for (const LayerState& st : layers) {
+            if (st.device_state_dirty) return true;
+        }
+        return false;
+    }
+
+    void commit_synced_scalars(LayerState& st, int32_t new_seq_len, int64_t new_step) const noexcept {
+        const int32_t prev_seq_len = st.seq_len;
+        st.seq_len = new_seq_len;
+        st.step = new_step;
         if (st.seq_len <= 0) {
             st.flushed_blks = 0;
+            st.host_valid_rows = 0;
         } else {
             const int32_t lazy_flushed = (st.seq_len - 1) / cfg.block_size;
             st.flushed_blks = std::min(st.seq_len / cfg.block_size, std::max(st.flushed_blks, lazy_flushed));
+            const int32_t min_valid = st.flushed_blks * cfg.block_size;
+            // Preserve imported open-tail host_valid_rows when a layer's seq_len did not change during graph replay.
+            st.host_valid_rows = (st.seq_len == prev_seq_len)
+                                     ? std::min(st.seq_len, std::max(st.host_valid_rows, min_valid))
+                                     : min_valid;
         }
-        st.host_valid_rows = st.flushed_blks * cfg.block_size;
         st.device_state_dirty = false;
+    }
+
+    void read_dirty_scalars_after_sync(gpu::Stream stream) {
+        for (int32_t l = 0; l < cfg.n_layers; ++l) {
+            LayerState& st = layers[static_cast<size_t>(l)];
+            if (!st.device_state_dirty) continue;
+            int32_t new_seq_len = 0;
+            int64_t new_step = 0;
+            bck(gpu::memcpy_async(&new_seq_len, st.d_seq_len, sizeof(int32_t), gpu::kDeviceToHost, stream),
+                "sync d_seq_len");
+            bck(gpu::memcpy_async(&new_step, st.d_step, sizeof(int64_t), gpu::kDeviceToHost, stream),
+                "sync d_step");
+            commit_synced_scalars(st, new_seq_len, new_step);
+        }
+    }
+
+    void sync_all_if_dirty(gpu::Stream stream) {
+        if (!any_dirty_layers()) return;
+        if (stream) bck(gpu::stream_synchronize(stream), "sync_all_if_dirty(stream)");
+        else        bck(gpu::device_synchronize(), "sync_all_if_dirty(device)");
+        read_dirty_scalars_after_sync(stream);
+    }
+
+    void sync_layer_if_dirty(int32_t l, gpu::Stream stream) {
+        if (!layers[static_cast<size_t>(l)].device_state_dirty) return;
+        sync_all_if_dirty(stream);
     }
 
     void ensure_completed_tail_flushed(LayerState& st, gpu::Stream stream) {
@@ -1440,7 +1475,7 @@ void BasinKvPool::mark_device_state_dirty() noexcept {
 void BasinKvPool::sync_host_state(void* main_stream) {
     if (!impl_->initialized) return;
     ScopedDevice dev(impl_->cfg.device_id);
-    for (int32_t l = 0; l < impl_->cfg.n_layers; ++l) impl_->sync_layer_if_dirty(l, to_stream(main_stream));
+    impl_->sync_all_if_dirty(to_stream(main_stream));
 }
 
 void BasinKvPool::sync_background() {
@@ -2082,9 +2117,9 @@ void BasinKvPool::copy_from(const BasinKvPool& src, void* main_stream) {
     gpu::Stream ms = to_stream(main_stream);
     const_cast<BasinKvPool&>(src).join_all_pending(main_stream);
     join_all_pending(main_stream);
-    const_cast<BasinKvPool&>(src).sync_host_state(main_stream);
-    sync_host_state(main_stream);
-    bck(gpu::stream_synchronize(ms), "copy_from pre-sync main");
+    if (ms) bck(gpu::stream_synchronize(ms), "copy_from pre-sync main");
+    else    bck(gpu::device_synchronize(), "copy_from pre-sync device");
+    src.impl_->read_dirty_scalars_after_sync(ms);
 
     const size_t Hq = static_cast<size_t>(c.n_head_q);
     const size_t Hk = static_cast<size_t>(c.n_head_kv);

@@ -2239,6 +2239,10 @@ struct BasinKvPool::Impl {
     int32_t* stage_s_dev  = nullptr;
     int32_t  stage_cap_blks = 0;
 
+    // Pinned host staging for batched dirty scalar D2H readback ([n_layers]).
+    int32_t* h_sync_seq_len   = nullptr;
+    int64_t* h_sync_step      = nullptr;
+
     // Lazy reusable scratch buffer for export_rows_f16 / import_rows_f16 / pad_zeros_to
     // (eliminates per-layer WDDM cudaMalloc/cudaFree synchronizations during conv-cache park/restore).
     void*    io_scratch_dev   = nullptr;
@@ -2264,25 +2268,69 @@ struct BasinKvPool::Impl {
         if (l < 0 || l >= cfg.n_layers) throw std::out_of_range("BasinKV: layer index out of range");
     }
 
-    void sync_layer_if_dirty(int32_t l, cudaStream_t stream) {
-        LayerState& st = layers[static_cast<size_t>(l)];
-        if (!st.device_state_dirty) return;
-        if (stream) bck(cudaStreamSynchronize(stream), "sync_layer_if_dirty(main)");
-        if (bg_stream) bck(cudaStreamSynchronize(bg_stream), "sync_layer_if_dirty(bg)");
-        bck(cudaMemcpy(&st.seq_len, st.d_seq_len, sizeof(int32_t), cudaMemcpyDeviceToHost), "sync d_seq_len");
-        bck(cudaMemcpy(&st.step, st.d_step, sizeof(int64_t), cudaMemcpyDeviceToHost), "sync d_step");
+    bool any_dirty_layers() const noexcept {
+        for (const LayerState& st : layers) {
+            if (st.device_state_dirty) return true;
+        }
+        return false;
+    }
+
+    void commit_synced_scalars(LayerState& st, int32_t new_seq_len, int64_t new_step) const noexcept {
+        const int32_t prev_seq_len = st.seq_len;
+        st.seq_len = new_seq_len;
+        st.step = new_step;
         if (st.seq_len <= 0) {
             st.flushed_blks = 0;
+            st.host_valid_rows = 0;
         } else {
             // Decode flushes block b-1 lazily when token b*B arrives, so after graph decode at seq_len,
             // blocks [0 .. (seq_len - 1) / B) are guaranteed flushed (while prefill may already have
             // flushed up to seq_len / B).
             const int32_t lazy_flushed = (st.seq_len - 1) / cfg.block_size;
             st.flushed_blks = std::min(st.seq_len / cfg.block_size, std::max(st.flushed_blks, lazy_flushed));
+            const int32_t min_valid = st.flushed_blks * cfg.block_size;
+            // Preserve imported open-tail host_valid_rows when a layer's seq_len did not change during graph replay.
+            st.host_valid_rows = (st.seq_len == prev_seq_len)
+                                     ? std::min(st.seq_len, std::max(st.host_valid_rows, min_valid))
+                                     : min_valid;
         }
-        st.host_valid_rows = st.flushed_blks * cfg.block_size;
         st.lookahead_pending = false;
         st.device_state_dirty = false;
+    }
+
+    void enqueue_dirty_scalar_copies(cudaStream_t stream) {
+        for (int32_t l = 0; l < cfg.n_layers; ++l) {
+            LayerState& st = layers[static_cast<size_t>(l)];
+            if (!st.device_state_dirty) continue;
+            if (st.lookahead_pending && st.ready_event) {
+                bck(cudaStreamWaitEvent(stream, st.ready_event, 0), "sync_all_if_dirty wait ready");
+            }
+            bck(cudaMemcpyAsync(&h_sync_seq_len[l], st.d_seq_len, sizeof(int32_t), cudaMemcpyDeviceToHost, stream),
+                "sync_all_if_dirty d_seq_len");
+            bck(cudaMemcpyAsync(&h_sync_step[l], st.d_step, sizeof(int64_t), cudaMemcpyDeviceToHost, stream),
+                "sync_all_if_dirty d_step");
+        }
+    }
+
+    void finish_dirty_scalar_copies() noexcept {
+        for (int32_t l = 0; l < cfg.n_layers; ++l) {
+            LayerState& st = layers[static_cast<size_t>(l)];
+            if (!st.device_state_dirty) continue;
+            commit_synced_scalars(st, h_sync_seq_len[l], h_sync_step[l]);
+        }
+    }
+
+    void sync_all_if_dirty(cudaStream_t stream) {
+        if (!any_dirty_layers()) return;
+        enqueue_dirty_scalar_copies(stream);
+        bck(cudaStreamSynchronize(stream), "sync_all_if_dirty(main)");
+        if (bg_stream) bck(cudaStreamSynchronize(bg_stream), "sync_all_if_dirty(bg)");
+        finish_dirty_scalar_copies();
+    }
+
+    void sync_layer_if_dirty(int32_t l, cudaStream_t stream) {
+        if (!layers[static_cast<size_t>(l)].device_state_dirty) return;
+        sync_all_if_dirty(stream);
     }
 
     // If single-token decode left a completed block at `seq_len % B == 0` unflushed in the hot slab,
@@ -3067,6 +3115,8 @@ void BasinKvPool::init(const BasinKvConfig& cfg) {
                            cudaMemcpyHostToDevice), "upload d_wht_signs");
         }
 
+        bck(cudaMallocHost(&impl_->h_sync_seq_len, static_cast<size_t>(L) * sizeof(int32_t)), "h_sync_seq_len");
+        bck(cudaMallocHost(&impl_->h_sync_step, static_cast<size_t>(L) * sizeof(int64_t)), "h_sync_step");
         impl_->layers.resize(static_cast<size_t>(L));
         const size_t hot_bytes = static_cast<size_t>(W) * B * Hk * D * sizeof(half);
         const size_t host_kv_bytes = static_cast<size_t>(Hk) * M * B * static_cast<size_t>(hd);
@@ -3223,6 +3273,8 @@ void BasinKvPool::destroy() {
     if (impl_->stage_sv_dev) { cudaFree(impl_->stage_sv_dev); impl_->stage_sv_dev = nullptr; }
     if (impl_->stage_h_dev) { cudaFree(impl_->stage_h_dev); impl_->stage_h_dev = nullptr; }
     if (impl_->stage_s_dev) { cudaFree(impl_->stage_s_dev); impl_->stage_s_dev = nullptr; }
+    if (impl_->h_sync_seq_len) { cudaFreeHost(impl_->h_sync_seq_len); impl_->h_sync_seq_len = nullptr; }
+    if (impl_->h_sync_step) { cudaFreeHost(impl_->h_sync_step); impl_->h_sync_step = nullptr; }
     if (impl_->io_scratch_dev) { cudaFree(impl_->io_scratch_dev); impl_->io_scratch_dev = nullptr; }
     impl_->io_scratch_bytes = 0;
     if (impl_->shared_scores) { cudaFree(impl_->shared_scores); impl_->shared_scores = nullptr; }
@@ -3306,7 +3358,7 @@ void BasinKvPool::mark_device_state_dirty() noexcept {
 void BasinKvPool::sync_host_state(void* main_stream) {
     if (!impl_->initialized) return;
     ScopedDevice dev(impl_->cfg.device_id);
-    for (int32_t l = 0; l < impl_->cfg.n_layers; ++l) impl_->sync_layer_if_dirty(l, to_stream(main_stream));
+    impl_->sync_all_if_dirty(to_stream(main_stream));
 }
 
 void BasinKvPool::sync_background() {
@@ -4068,11 +4120,13 @@ void BasinKvPool::copy_from(const BasinKvPool& src, void* main_stream) {
     cudaStream_t ms = to_stream(main_stream);
     const_cast<BasinKvPool&>(src).join_all_pending(main_stream);
     join_all_pending(main_stream);
-    const_cast<BasinKvPool&>(src).sync_host_state(main_stream);
-    sync_host_state(main_stream);
+    const bool src_dirty = src.impl_->any_dirty_layers();
+    if (src_dirty) src.impl_->enqueue_dirty_scalar_copies(ms);
     bck(cudaStreamSynchronize(ms), "copy_from pre-sync main");
     if (src.impl_->bg_stream) bck(cudaStreamSynchronize(src.impl_->bg_stream), "copy_from pre-sync src bg");
     if (impl_->bg_stream) bck(cudaStreamSynchronize(impl_->bg_stream), "copy_from pre-sync dst bg");
+    if (src_dirty) src.impl_->finish_dirty_scalar_copies();
+    for (LayerState& d : impl_->layers) d.lookahead_pending = false;
 
     const size_t Hq = static_cast<size_t>(c.n_head_q);
     const size_t Hk = static_cast<size_t>(c.n_head_kv);
