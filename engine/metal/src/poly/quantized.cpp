@@ -425,6 +425,64 @@ void mulr_run(int type,const QArgs& a,void* s,size_t w_bytes) {
     dispatch("poly_quantized",source,kernel.c_str(),a,s,{uint32_t((a.no+nr-1)/nr),1,1},32,
              {a.p,6,true,nullptr,modes,sizes,true},0,fm);
 }
+// Apple10 16-row tiles (mulr16): the _mma256 / k4 kernels with a second 8-row B tile, the weights read once for
+// rows 9..16 instead of once per 8-row chunk.  STRATA_METAL_MULR16=0 turns it off; unset or 1 takes it where it
+// measured faster; "all" takes it on every shape a kernel exists for (the parity tests' and tuning's).  Apple9 and
+// the unoptimized path never take it.  0: off, 1: measured shapes, 2: all.
+int mulr16_mode() {
+    static const int mode=[] {
+        const char* v=std::getenv("STRATA_METAL_MULR16");
+        if(!is_apple10() || (v && std::string_view(v)=="0")) return 0;
+        return v && std::string_view(v)=="all" ? 2 : 1;
+    }();
+    return gpu::metal::optimize() ? mode : 0;
+}
+// The r16 kernel for a dense 9..16-row product, by the shape thresholds mulr_run() uses at 8 rows; nullptr for none
+// (other types, ni % 256 != 0, Q8_0 below the k4 / mma256 shapes).  nt: outputs per SIMD group / 8 (0 for k4r16).
+// In mode 1 only where the matrix is too large for the second 8-row launch to find it in the cache: measured on M5
+// Ultra (poly_mv_bench rows16), one 16-row launch was slower than two 8-row ones (0.58x..0.94x) on every Qwen4 dense
+// shape up to 2048x12288, and faster at every row count 9..16 from Q8_0 2048x65536 (136 MiB, 1.23x..1.45x) and
+// Q6_K 2048x131072 (210 MiB, 1.06x..1.23x; the 2048x248320 LM head 1.07x..1.25x).  Q8_0 2048x32768 (68 MiB) and
+// Q6_K 4096x49152 (158 MiB) were still slower at 9 rows; Q4_K and Q5_K were slower or even at 9 rows on every shape
+// measured, up to 2048x248320, so they stay off.
+const char* mulr16_kernel(int type,int ni,int no,int mode,int& nt) {
+    nt=0;
+    if(!mode) return nullptr;
+    if(mode==1) {
+        if((type!=8 && type!=14) || (ni%256)!=0) return nullptr;
+        const uint64_t bytes=uint64_t(quant::row_bytes(type,ni))*uint64_t(no);
+        if(!((type==8 && bytes>=(128ULL<<20)) || (type==14 && bytes>=(192ULL<<20)))) return nullptr;
+    }
+    nt=mma256_nt(type,8,uint32_t(no),ni);
+    if(nt) {
+        switch(type) {
+        case 8:  return nt==1 ? "poly_mulr2_q8_0_mma256_32_r16" : "poly_mulr2_q8_0_mma256_r16";
+        case 12: return nt==1 ? "poly_mulr2_q4_K_mma256_32_r16" : "poly_mulr2_q4_K_mma256_r16";
+        case 13: return nt==1 ? "poly_mulr2_q5_K_mma256_32_r16" : "poly_mulr2_q5_K_mma256_r16";
+        case 14: return nt==1 ? "poly_mulr2_q6_K_mma256_32_r16" : "poly_mulr2_q6_K_mma256_r16";
+        default: nt=0; return nullptr;
+        }
+    }
+    if(type==8 && uint32_t(no)<=2048u && ni>=1024) return "poly_mulr2_q8_0_k4r16";
+    return nullptr;
+}
+// native_mmvq() of 9 to 16 rows on a plain dense matrix; false (nothing dispatched) when no r16 kernel applies.
+bool mulr16_run(int type,const QArgs& a,void* s,size_t w_bytes) {
+    if(a.kind!=0 || a.p[3]!=nullptr || a.rows<9 || a.rows>16) return false;
+    int nt=0;
+    const char* kname=mulr16_kernel(type,a.ni,a.no,mulr16_mode(),nt);
+    if(!kname) return false;
+    static const auto source=quant_source();
+    const gpu::metal::Access modes[6]={gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::W,
+                                       gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R};
+    const size_t sizes[6]={w_bytes,size_t(a.ni/32)*36ULL*size_t(a.rows),4ULL*size_t(a.no)*size_t(a.rows),0,0,0};
+    const bool fm=poly::metal_fast_math_enabled();
+    if(nt) dispatch("poly_quantized",source,kname,a,s,{fast_grid_x(a,uint32_t(nt*8),4u),1,1},128u,
+                    {a.p,6,true,nullptr,modes,sizes,true},0,fm);
+    else dispatch("poly_quantized",source,kname,a,s,{uint32_t(a.no),1,1},128u,
+                  {a.p,6,true,nullptr,modes,sizes,true},0,fm);
+    return true;
+}
 const char* quant_name(int t) {
     switch(t) {
 #define Q(id,name) case id:return #name;
@@ -462,6 +520,10 @@ int metal_q568_k1_mode() {
 namespace strata::kernels {
 using namespace poly::metal_detail;
 bool native_mmvq_supported(int t) noexcept { return quant_name(t); }
+int native_mmvq_max_rows(int type,int ni,int no) {
+    int nt=0;
+    return native_mmvq_supported(type) && ni>0 && no>0 && mulr16_kernel(type,ni,no,mulr16_mode(),nt) ? 16 : 8;
+}
 bool native_mmvq_ids_supported(int t) { return native_mmvq_supported(t); }
 size_t native_q8_1_bytes(int n,int rows) {
     if(n<=0 || n%32 || rows<=0) throw std::invalid_argument("Q8_1 shape");
@@ -511,6 +573,7 @@ void native_mmvq(int type,const void* w,const void* x,float* y,int ni,int no,int
         mulr_run(type,a,s,w_b);
         return;
     }
+    if(rows>=9 && rows<=16 && mulr16_run(type,a,s,w_b)) return;   // Apple10: the weights read once for 16 rows
     qrun(std::string("poly_mul_")+quant_name(type),a,s,{uint32_t(no),uint32_t(rows),1},w_b);
 }
 bool native_mmvq_slots(int t,const MmvqSlots& a,int count,int ni,int no,void* s) {

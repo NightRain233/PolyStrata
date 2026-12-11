@@ -223,6 +223,13 @@ bool native_mmvq_supported(int ggml_type) noexcept;
 std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out);
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream);
+#if defined(STRATA_GPU_METAL)
+/// The most columns one native_mmvq() call reads the weights once for: 16 where Apple10's 16-row kernels take the
+/// type and shape (STRATA_METAL_MULR16: on by default for the large Q8_0 and Q6_K matrices they measured faster on,
+/// =0 off, =all every shape they have a kernel for), 8 otherwise.  A call of more columns than this still
+/// gives the right result, launched once per column.
+int native_mmvq_max_rows(int ggml_type, int n_in, int n_out);
+#endif
 /// S26 STRATA_LFUSE: native_mmvq(w1 -> y1) and native_mmvq(w2 -> y2), same type / input, in ONE launch, bitwise
 /// the two calls; w2 has n_out2 rows (0: n_out). Returns false (nothing launched) where that is not the case (Q8_0,
 /// 2-8 columns only).

@@ -9,7 +9,9 @@
 #include "ggml.h"
 #include "strata/gpu/metal.hpp"
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
+#include <string>
 #include <memory>
 #include <random>
 namespace k=strata::kernels;
@@ -104,6 +106,55 @@ int main(int argc,char** argv){
         std::printf("%s many, %d wide, %d outputs: %d of %zu outputs differ in their bits from native_mmvq's\n",
                     ggml_type_name(ggml_type(type)),ni,total_out,differ,n);
         bad+=differ;
+    }
+    // 9 to 16 rows in one native_mmvq() call (Apple10's mulr16 kernels where native_mmvq_max_rows() says 16; else one
+    // launch a row) against lin_raw's old chunks of 8: the same sums to float rounding, and where the r16 kernel and
+    // both 8-row chunks take the same kernel family (mma256 / k4), the same bits.  The rows-9 remainder (1 row) takes
+    // the one-row kernels, so it is compared to rounding only.  These shapes are below the sizes mulr16 takes by
+    // default (none of them, max 8); the poly_mv_parity_mulr16_all entry (STRATA_METAL_MULR16=all) runs the kernels
+    // on all of them, and its Apple10 run must find max 16 on every one but the K-quants' 2048 x 512.
+    {
+        g::metal::set_optimize(true);
+        const char* off_env=std::getenv("STRATA_METAL_MULR16");
+        const bool off=off_env && std::string(off_env)=="0";
+        const bool all=off_env && std::string(off_env)=="all";
+        g::DeviceProp prop{};const bool a10=g::get_device_properties(&prop,0)==g::kSuccess && std::string(prop.gcnArchName)=="apple10";
+        struct Shape{int ni,no;};
+        for(int type:{8,12,13,14}){
+            if(argc>1 && type!=std::atoi(argv[1]))continue;
+            const char* name=ggml_type_name(ggml_type(type));
+            for(Shape sh:{Shape{2048,12288},Shape{2048,8192},Shape{4096,2048},Shape{2048,2048},Shape{256,8192},Shape{2048,512}}){
+                const int ni=sh.ni,no=sh.no,maxr=16;
+                const int max_rows=k::native_mmvq_max_rows(type,ni,no);
+                const int expect=(all && a10 && !(type!=8 && no<2048))?16:8;   // (K-quants have no r16 kernel below 2048 outputs)
+                if(max_rows!=expect){std::printf("%s %d x %d: native_mmvq_max_rows %d, expected %d\n",name,ni,no,max_rows,expect);++bad;}
+                const size_t size=k::native_mmvq_weight_bytes(type,ni,no);std::vector<unsigned char> w(size);
+                {auto t=ggml_type(type);ggml_quantize_init(t);auto src=values(size_t(no)*ni,.5f);std::vector<float> imp(ni,1);
+                 ggml_quantize_chunk(t,src.data(),w.data(),0,no,ni,imp.data());}
+                Buffer dw(size);dw.put(w.data(),size);
+                auto x=values(size_t(maxr)*ni,.8f);Buffer dx(x),qx(k::native_q8_1_bytes(ni,maxr)),y(size_t(maxr)*no*4),ref(size_t(maxr)*no*4);
+                k::native_quantize_q8_1(dx.as(),qx.ptr,ni,maxr,stream);
+                const size_t token=k::native_q8_1_bytes(ni);
+                for(int rows:{9,12,15,16}){
+                    k::native_mmvq(type,dw.ptr,qx.ptr,y.as(),ni,no,rows,stream);
+                    k::native_mmvq(type,dw.ptr,qx.ptr,ref.as(),ni,no,8,stream);
+                    k::native_mmvq(type,dw.ptr,static_cast<unsigned char*>(qx.ptr)+8*token,ref.as()+size_t(8)*no,ni,no,rows-8,stream);
+                    ck(g::stream_synchronize(stream));
+                    auto got=y.read(size_t(rows)*no),want=ref.read(size_t(rows)*no);
+                    char label[128];
+                    std::snprintf(label,sizeof label,"%s %d x %d, %d rows (max %d): one call vs chunks of 8",name,ni,no,rows,max_rows);
+                    float most=0;for(float v:want)most=std::max(most,std::abs(v));
+                    int b=compare(got,want,label,1e-3f*(1+most));
+                    // the bits: the 8-row chunk and the remainder (rows - 8 >= 4) take the same family as the r16 kernel
+                    if(max_rows==16 && rows-8>=4){
+                        int differ=0;for(size_t i=0;i<got.size();++i)differ+=std::memcmp(&got[i],&want[i],4)!=0;
+                        std::printf("%s: %d of %zu outputs differ in their bits\n",label,differ,got.size());
+                        b+=differ;
+                    }
+                    bad+=b;
+                }
+            }
+        }
     }
     p::metal_detail::allow_mm_rows(true);
     ck(g::stream_destroy(stream));ggml_quantize_free();return bad?1:0;

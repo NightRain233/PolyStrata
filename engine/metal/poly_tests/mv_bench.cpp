@@ -1,6 +1,6 @@
 // metal/poly_tests/mv_bench.cpp - one token's quantized products (poly_mul) on the shapes of a decode step: the experts
 // of a token (8 of them, by expert ids) and a dense projection, for every type poly_mul has.  Not a test: run by hand.
-//   poly_mv_bench [reps (at least; enough for 20 ms a column), default 200 [types "8,22,19,..." [shapes inkling|qwen|qwen4|sweep|dense|prompt|many,
+//   poly_mv_bench [reps (at least; enough for 20 ms a column), default 200 [types "8,22,19,..." [shapes inkling|qwen|qwen4|rows16|sweep|dense|prompt|many,
 //                 default inkling and qwen [rounds, default 5]]]]
 // inkling: Inkling 2 Mini (2,304 wide, experts of 2,304 x 1,152 with their gate and up in one call, downs of 1,152);
 // qwen: Qwen3.6-35B-A3B (2,048 wide, experts of 2,048 x 512).  Each call reads other experts or another copy of the
@@ -28,6 +28,24 @@
 namespace k=strata::kernels;
 namespace p=strata::poly;
 namespace md=strata::poly::metal_detail;
+static std::vector<unsigned char> make_quant_rows(int type,int ni,int no){   // the first 512 rows repeated
+    const size_t rb=k::native_mmvq_weight_bytes(type,ni,1);
+    const int sample=std::min(no,512);
+    std::vector<unsigned char> head(rb*sample);
+    if(type==40){
+        std::mt19937 rng(40);
+        for(size_t i=0;i<head.size();++i) head[i]=uint8_t(i%36<4?0x30+rng()%8:rng());
+    }else{
+        auto gt=ggml_type(type);ggml_quantize_init(gt);
+        std::vector<float> wf(size_t(sample)*ni);
+        for(size_t i=0;i<wf.size();++i) wf[i]=0.4f*std::sin(float(i)*0.37f+0.13f);
+        std::vector<float> imp(ni,1.0f);
+        ggml_quantize_chunk(gt,wf.data(),head.data(),0,sample,ni,imp.data());
+    }
+    std::vector<unsigned char> out(rb*no);
+    for(int r=0;r<no;++r) std::memcpy(out.data()+size_t(r)*rb,head.data()+size_t(r%sample)*rb,rb);
+    return out;
+}
 int main(int argc,char** argv){
     const int reps0=argc>1?std::atoi(argv[1]):200;
     constexpr int kMaxReps=5000;
@@ -260,25 +278,83 @@ int main(int argc,char** argv){
         }
         ck(g::stream_destroy(s));ggml_quantize_free();return 0;
     }
-    if(only=="qwen4"){
-        auto make_quant_rows=[](int type,int ni,int no){
-            const size_t rb=k::native_mmvq_weight_bytes(type,ni,1);
-            const int sample=std::min(no,512);
-            std::vector<unsigned char> head(rb*sample);
-            if(type==40){
-                std::mt19937 rng(40);
-                for(size_t i=0;i<head.size();++i) head[i]=uint8_t(i%36<4?0x30+rng()%8:rng());
-            }else{
-                auto gt=ggml_type(type);ggml_quantize_init(gt);
-                std::vector<float> wf(size_t(sample)*ni);
-                for(size_t i=0;i<wf.size();++i) wf[i]=0.4f*std::sin(float(i)*0.37f+0.13f);
-                std::vector<float> imp(ni,1.0f);
-                ggml_quantize_chunk(gt,wf.data(),head.data(),0,sample,ni,imp.data());
-            }
-            std::vector<unsigned char> out(rb*no);
-            for(int r=0;r<no;++r) std::memcpy(out.data()+size_t(r)*rb,head.data()+size_t(r%sample)*rb,rb);
-            return out;
+    // rows16: 4 to 16 tokens on Qwen4's dense shapes, as lin_raw launched them before (native_mmvq per chunk of at most
+    // 8 tokens, "chunk8") and now (chunks of native_mmvq_max_rows(), "r16": one call of up to 16 rows where Apple10's
+    // 16-row kernels take the matrix, column "max" 16; else the same launches as chunk8).  By default those are only
+    // the large matrices they measured faster on; STRATA_METAL_MULR16=all runs them on every shape they have a kernel
+    // for.  MV_ROWS16_SHAPES="2048x65536,..." measures those shapes, every type.  Best of the rounds, each column in turn.
+    if(only=="rows16"){
+        auto want_type=[&](int t){
+            return argc<=2 || !argv[2][0] || std::find(types.begin(),types.end(),t)!=types.end();
         };
+        struct Sh{int ni,no;};
+        std::vector<Sh> shapes={{2048,12288},{2048,8192},{4096,2048},{2048,512},{512,2048},{256,8192},{2048,248320}};
+        if(const char* e=std::getenv("MV_ROWS16_SHAPES")){   // "2048x65536,4096x32768": these instead, every type
+            shapes.clear();std::stringstream ss(e);std::string t;
+            while(std::getline(ss,t,','))if(t.find('x')!=std::string::npos)shapes.push_back({std::stoi(t),std::stoi(t.substr(t.find('x')+1))});
+        }
+        const bool custom=std::getenv("MV_ROWS16_SHAPES")!=nullptr;
+        std::printf("%-8s %-16s %4s %4s %9s %9s %10s %10s %7s %6s\n",
+                    "type","shape","rows","max","chunk8 us","r16 us","chunk8GB/s","r16 GB/s","speedup","check");
+        for(int type:{8,12,13,14,23}){
+            if(!want_type(type)) continue;
+            for(const Sh& sh:shapes){
+                if(!custom && sh.no==248320 && type!=14) continue;   // the LM head: Q6_K only
+                if(sh.ni%int(ggml_blck_size(ggml_type(type)))) continue;
+                const size_t per=k::native_mmvq_weight_bytes(type,sh.ni,sh.no);
+                const int copies=per>(64ull<<20)?1:std::clamp<int>(int((40ull<<20)/std::max<size_t>(per,1)),2,16);
+                auto one=make_quant_rows(type,sh.ni,sh.no);
+                Buffer dw(per*copies);
+                for(int e=0;e<copies;++e) ck(g::memcpy_sync(static_cast<unsigned char*>(dw.ptr)+per*e,one.data(),per,g::kHostToDevice));
+                const int maxr=16;
+                Buffer dx(values(size_t(maxr)*sh.ni)),q(k::native_q8_1_bytes(sh.ni,maxr)),
+                       y0(size_t(maxr)*sh.no*4),y1(size_t(maxr)*sh.no*4);
+                k::native_quantize_q8_1(dx.as(),q.ptr,sh.ni,maxr,s);
+                ck(g::stream_synchronize(s));
+                const size_t token=k::native_q8_1_bytes(sh.ni);
+                const int max_rows=k::native_mmvq_max_rows(type,sh.ni,sh.no);
+                for(int rows:{4,8,9,12,16}){
+                    auto run_one=[&](int v,int i){
+                        const void* w=static_cast<unsigned char*>(dw.ptr)+per*(i%copies);
+                        const int step=v==1?max_rows:8;
+                        float* y=v==1?y1.as():y0.as();
+                        for(int at=0;at<rows;at+=step)
+                            k::native_mmvq(type,w,static_cast<unsigned char*>(q.ptr)+size_t(at)*token,y+size_t(at)*sh.no,
+                                           sh.ni,sh.no,std::min(step,rows-at),s);
+                    };
+                    run_one(0,0);run_one(1,0);ck(g::stream_synchronize(s));
+                    auto ref=y0.read(size_t(rows)*sh.no),got=y1.read(size_t(rows)*sh.no);
+                    float top=0,mdiff=0;
+                    for(size_t i=0;i<ref.size();++i){top=std::max(top,std::fabs(ref[i]));mdiff=std::max(mdiff,std::fabs(got[i]-ref[i]));}
+                    const bool ok=std::isfinite(mdiff) && mdiff<=1e-3f*(1.0f+top);
+                    int reps=std::max(10,std::min(reps0,200));
+                    const auto t0=std::chrono::steady_clock::now();
+                    for(int i=0;i<reps;++i) run_one(0,i);
+                    ck(g::stream_synchronize(s));
+                    const double us0=std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-t0).count();
+                    if(us0<25000) reps=std::min(kMaxReps,int(reps*25000.0/std::max(us0,1.0))+1);
+                    else if(us0>100000) reps=std::max(8,int(reps*40000.0/us0));
+                    double best[2]={1e30,1e30};
+                    for(int r=0;r<rounds;++r) for(int v=0;v<2;++v){
+                        run_one(v,0);ck(g::stream_synchronize(s));
+                        const auto a0=std::chrono::steady_clock::now();
+                        for(int i=1;i<=reps;++i) run_one(v,i);
+                        ck(g::stream_synchronize(s));
+                        best[v]=std::min(best[v],std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-a0).count()/reps);
+                    }
+                    // the bytes one read of the weights moves (the useful traffic, whatever each column re-reads)
+                    const double bytes=double(per)+double(k::native_q8_1_bytes(sh.ni,rows))+4.0*double(sh.no)*rows;
+                    char shs[32];std::snprintf(shs,sizeof shs,"%d->%d",sh.ni,sh.no);
+                    std::printf("%-8s %-16s %4d %4d %9.1f %9.1f %10.2f %10.2f %6.2fx %6s\n",
+                                ggml_type_name(ggml_type(type)),shs,rows,max_rows,best[0],best[1],
+                                bytes/best[0]/1e3,bytes/best[1]/1e3,best[0]/best[1],ok?"OK":"FAIL");
+                    std::fflush(stdout);
+                }
+            }
+        }
+        ck(g::stream_destroy(s));ggml_quantize_free();return 0;
+    }
+    if(only=="qwen4"){
         auto want_type=[&](int t){
             return argc<=2 || !argv[2][0] || std::find(types.begin(),types.end(),t)!=types.end();
         };

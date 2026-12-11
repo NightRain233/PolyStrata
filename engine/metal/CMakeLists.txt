@@ -352,6 +352,16 @@ if(STRATA_METAL_POLY)
     set_tests_properties(poly_quantized_parity_iq3s_k1 PROPERTIES
       LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120
       ENVIRONMENT "STRATA_METAL_IQ3S_K1=1")
+    # the 9..16-row products with Apple10's 16-row kernels off (the STRATA_METAL_MULR16=0 rollback)
+    add_test(NAME poly_mv_parity_mulr16_off COMMAND poly_mv_parity)
+    set_tests_properties(poly_mv_parity_mulr16_off PROPERTIES
+      LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120
+      ENVIRONMENT "STRATA_METAL_MULR16=0")
+    # and with them on every shape they have a kernel for, not only the large matrices they measured faster on
+    add_test(NAME poly_mv_parity_mulr16_all COMMAND poly_mv_parity)
+    set_tests_properties(poly_mv_parity_mulr16_all PROPERTIES
+      LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120
+      ENVIRONMENT "STRATA_METAL_MULR16=all")
     add_test(NAME poly_recurrent_parity_chunk COMMAND poly_recurrent_parity)
     set_tests_properties(poly_recurrent_parity_chunk PROPERTIES
       LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120

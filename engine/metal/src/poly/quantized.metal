@@ -1674,6 +1674,7 @@ kernel void poly_mulr2_q8_0_k4_t(constant QArgs& a [[buffer(0)]],uint3 group [[t
 }
 template [[host_name("poly_mulr2_q8_0_k4r4")]] kernel decltype(poly_mulr2_q8_0_k4_t<4>) poly_mulr2_q8_0_k4_t<4>;
 template [[host_name("poly_mulr2_q8_0_k4r8")]] kernel decltype(poly_mulr2_q8_0_k4_t<8>) poly_mulr2_q8_0_k4_t<8>;
+template [[host_name("poly_mulr2_q8_0_k4r16")]] kernel decltype(poly_mulr2_q8_0_k4_t<16>) poly_mulr2_q8_0_k4_t<16>;
 
 // Bit-exact 64-K tiled simdgroup_half8x8 -> simdgroup_float8x8 hardware MMA for Q5_K (rows=5..8, n_out>=2048):
 // Q5_K weight integers (0..31) and Q8_1 input integers (-127..127) are 100% exact in FP16; MMA accumulates in FP32.
@@ -1833,12 +1834,12 @@ static inline void set_sg_h2(thread simdgroup_half8x8& m, half2 h) {
 // 256-K superblock-tiled lossless simdgroup_half8x8 -> simdgroup_float8x8 MMA for Q4_K (rows=2..8).
 // Uses char4 -> half2 bit-permuted sx fill (16 sub-blocks/iter across 4 SGs!) and NT output tiles of 8 rows/SG
 // so B loads, sdx/ssx loads, and barriers are amortized across NT*8*NSG output rows!
-template<int NSG, int NT>
+template<int NSG, int NT, int RT = 1>
 kernel void poly_mulr2_q4_K_mma256_t(constant QArgs& a [[buffer(0)]], uint3 group [[threadgroup_position_in_grid]],
                                      uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup half  sx[8][264];
-    threadgroup float sdx[8][8];
-    threadgroup float ssx[8][8];
+    threadgroup half  sx[8 * RT][264];
+    threadgroup float sdx[8][8 * RT];
+    threadgroup float ssx[8][8 * RT];
 
     const uint sg = tid >> 5u, lane = tid & 31u;
     const uint qid = lane >> 2u;
@@ -1868,14 +1869,16 @@ kernel void poly_mulr2_q4_K_mma256_t(constant QArgs& a [[buffer(0)]], uint3 grou
         w_row[nt] = valid_sg ? (reinterpret_cast<device const block_q4_K*>(w0) + indexed_row(a, r_safe) * ulong(nb)) : nullptr;
     }
 
-    for (uint t = uint(rows); t < 8u; ++t) {
+    for (uint t = uint(rows); t < uint(8 * RT); ++t) {
         for (uint k = tid; k < 256u; k += uint(NSG * 32)) sx[t][k] = half(0);
         if (tid < 8u) { sdx[tid][t] = 0.0f; ssx[tid][t] = 0.0f; }
     }
 
-    float acc0[NT], acc1[NT];
+    float acc0[NT][RT], acc1[NT][RT];
 #pragma clang loop unroll(full)
-    for (int nt = 0; nt < NT; ++nt) { acc0[nt] = 0.0f; acc1[nt] = 0.0f; }
+    for (int nt = 0; nt < NT; ++nt)
+#pragma clang loop unroll(full)
+        for (int rt = 0; rt < RT; ++rt) { acc0[nt][rt] = 0.0f; acc1[nt][rt] = 0.0f; }
 
     const uint total_blks = uint(rows) * 8u;
     const uint blks_per_iter = uint(NSG * 4);
@@ -1920,13 +1923,17 @@ kernel void poly_mulr2_q4_K_mma256_t(constant QArgs& a [[buffer(0)]], uint3 grou
                 {
                     const uint sub = uint(2 * g);
                     const uint kbase = uint(g * 64);
-                    simdgroup_half8x8 B0, B1, B2, B3;
-                    simdgroup_load(B0, &sx[0][kbase + 0u],  264, ulong2(0, 0), true);
-                    simdgroup_load(B1, &sx[0][kbase + 8u],  264, ulong2(0, 0), true);
-                    simdgroup_load(B2, &sx[0][kbase + 16u], 264, ulong2(0, 0), true);
-                    simdgroup_load(B3, &sx[0][kbase + 24u], 264, ulong2(0, 0), true);
-                    const float dx0 = sdx[sub][fn], dx1 = sdx[sub][fn + 1u];
-                    const float sx0 = ssx[sub][fn], sx1 = ssx[sub][fn + 1u];
+                    simdgroup_half8x8 B0[RT], B1[RT], B2[RT], B3[RT];
+                    float dx0[RT], dx1[RT], sx0[RT], sx1[RT];
+#pragma clang loop unroll(full)
+                    for (int rt = 0; rt < RT; ++rt) {
+                        simdgroup_load(B0[rt], &sx[rt * 8][kbase + 0u],  264, ulong2(0, 0), true);
+                        simdgroup_load(B1[rt], &sx[rt * 8][kbase + 8u],  264, ulong2(0, 0), true);
+                        simdgroup_load(B2[rt], &sx[rt * 8][kbase + 16u], 264, ulong2(0, 0), true);
+                        simdgroup_load(B3[rt], &sx[rt * 8][kbase + 24u], 264, ulong2(0, 0), true);
+                        dx0[rt] = sdx[sub][rt * 8 + fn]; dx1[rt] = sdx[sub][rt * 8 + fn + 1u];
+                        sx0[rt] = ssx[sub][rt * 8 + fn]; sx1[rt] = ssx[sub][rt * 8 + fn + 1u];
+                    }
 #pragma clang loop unroll(full)
                     for (int nt = 0; nt < NT; ++nt) {
                         uint sl, ml_u;
@@ -1939,26 +1946,33 @@ kernel void poly_mulr2_q4_K_mma256_t(constant QArgs& a [[buffer(0)]], uint3 grou
                         simdgroup_half8x8 A0, A1, A2, A3;
                         set_sg_h2(A0, h0.xy); set_sg_h2(A1, h0.zw);
                         set_sg_h2(A2, h1.xy); set_sg_h2(A3, h1.zw);
-                        simdgroup_float8x8 C;
-                        simdgroup_multiply(C, A0, B0);
-                        simdgroup_multiply_accumulate(C, A1, B1, C);
-                        simdgroup_multiply_accumulate(C, A2, B2, C);
-                        simdgroup_multiply_accumulate(C, A3, B3, C);
                         const float dl = d_v[nt] * float(sl), ml = dm_v[nt] * float(ml_u);
-                        acc0[nt] = fma(dl, dx0 * C.thread_elements()[0], fma(ml, sx0, acc0[nt]));
-                        acc1[nt] = fma(dl, dx1 * C.thread_elements()[1], fma(ml, sx1, acc1[nt]));
+#pragma clang loop unroll(full)
+                        for (int rt = 0; rt < RT; ++rt) {
+                            simdgroup_float8x8 C;
+                            simdgroup_multiply(C, A0, B0[rt]);
+                            simdgroup_multiply_accumulate(C, A1, B1[rt], C);
+                            simdgroup_multiply_accumulate(C, A2, B2[rt], C);
+                            simdgroup_multiply_accumulate(C, A3, B3[rt], C);
+                            acc0[nt][rt] = fma(dl, dx0[rt] * C.thread_elements()[0], fma(ml, sx0[rt], acc0[nt][rt]));
+                            acc1[nt][rt] = fma(dl, dx1[rt] * C.thread_elements()[1], fma(ml, sx1[rt], acc1[nt][rt]));
+                        }
                     }
                 }
                 {
                     const uint sub = uint(2 * g + 1);
                     const uint kbase = uint(g * 64 + 32);
-                    simdgroup_half8x8 B0, B1, B2, B3;
-                    simdgroup_load(B0, &sx[0][kbase + 0u],  264, ulong2(0, 0), true);
-                    simdgroup_load(B1, &sx[0][kbase + 8u],  264, ulong2(0, 0), true);
-                    simdgroup_load(B2, &sx[0][kbase + 16u], 264, ulong2(0, 0), true);
-                    simdgroup_load(B3, &sx[0][kbase + 24u], 264, ulong2(0, 0), true);
-                    const float dx0 = sdx[sub][fn], dx1 = sdx[sub][fn + 1u];
-                    const float sx0 = ssx[sub][fn], sx1 = ssx[sub][fn + 1u];
+                    simdgroup_half8x8 B0[RT], B1[RT], B2[RT], B3[RT];
+                    float dx0[RT], dx1[RT], sx0[RT], sx1[RT];
+#pragma clang loop unroll(full)
+                    for (int rt = 0; rt < RT; ++rt) {
+                        simdgroup_load(B0[rt], &sx[rt * 8][kbase + 0u],  264, ulong2(0, 0), true);
+                        simdgroup_load(B1[rt], &sx[rt * 8][kbase + 8u],  264, ulong2(0, 0), true);
+                        simdgroup_load(B2[rt], &sx[rt * 8][kbase + 16u], 264, ulong2(0, 0), true);
+                        simdgroup_load(B3[rt], &sx[rt * 8][kbase + 24u], 264, ulong2(0, 0), true);
+                        dx0[rt] = sdx[sub][rt * 8 + fn]; dx1[rt] = sdx[sub][rt * 8 + fn + 1u];
+                        sx0[rt] = ssx[sub][rt * 8 + fn]; sx1[rt] = ssx[sub][rt * 8 + fn + 1u];
+                    }
 #pragma clang loop unroll(full)
                     for (int nt = 0; nt < NT; ++nt) {
                         uint sh, mh_u;
@@ -1971,14 +1985,17 @@ kernel void poly_mulr2_q4_K_mma256_t(constant QArgs& a [[buffer(0)]], uint3 grou
                         simdgroup_half8x8 A0, A1, A2, A3;
                         set_sg_h2(A0, h0.xy); set_sg_h2(A1, h0.zw);
                         set_sg_h2(A2, h1.xy); set_sg_h2(A3, h1.zw);
-                        simdgroup_float8x8 C;
-                        simdgroup_multiply(C, A0, B0);
-                        simdgroup_multiply_accumulate(C, A1, B1, C);
-                        simdgroup_multiply_accumulate(C, A2, B2, C);
-                        simdgroup_multiply_accumulate(C, A3, B3, C);
                         const float dl = d_v[nt] * float(sh), ml = dm_v[nt] * float(mh_u);
-                        acc0[nt] = fma(dl, dx0 * C.thread_elements()[0], fma(ml, sx0, acc0[nt]));
-                        acc1[nt] = fma(dl, dx1 * C.thread_elements()[1], fma(ml, sx1, acc1[nt]));
+#pragma clang loop unroll(full)
+                        for (int rt = 0; rt < RT; ++rt) {
+                            simdgroup_float8x8 C;
+                            simdgroup_multiply(C, A0, B0[rt]);
+                            simdgroup_multiply_accumulate(C, A1, B1[rt], C);
+                            simdgroup_multiply_accumulate(C, A2, B2[rt], C);
+                            simdgroup_multiply_accumulate(C, A3, B3[rt], C);
+                            acc0[nt][rt] = fma(dl, dx0[rt] * C.thread_elements()[0], fma(ml, sx0[rt], acc0[nt][rt]));
+                            acc1[nt][rt] = fma(dl, dx1[rt] * C.thread_elements()[1], fma(ml, sx1[rt], acc1[nt][rt]));
+                        }
                     }
                 }
             }
@@ -1994,23 +2011,29 @@ kernel void poly_mulr2_q4_K_mma256_t(constant QArgs& a [[buffer(0)]], uint3 grou
         for (int nt = 0; nt < NT; ++nt) {
             const int row = o0 + nt * 8 + int(fm);
             if (row < no) {
-                if (int(fn) < rows)      out_y[ulong(fn) * ystride + row] = acc0[nt];
-                if (int(fn + 1u) < rows) out_y[ulong(fn + 1u) * ystride + row] = acc1[nt];
+#pragma clang loop unroll(full)
+                for (int rt = 0; rt < RT; ++rt) {
+                    const uint fr = uint(rt * 8) + fn;
+                    if (int(fr) < rows)      out_y[ulong(fr) * ystride + row] = acc0[nt][rt];
+                    if (int(fr + 1u) < rows) out_y[ulong(fr + 1u) * ystride + row] = acc1[nt][rt];
+                }
             }
         }
     }
 }
 template [[host_name("poly_mulr2_q4_K_mma256")]]    kernel decltype(poly_mulr2_q4_K_mma256_t<4, 2>) poly_mulr2_q4_K_mma256_t<4, 2>;
 template [[host_name("poly_mulr2_q4_K_mma256_32")]] kernel decltype(poly_mulr2_q4_K_mma256_t<4, 1>) poly_mulr2_q4_K_mma256_t<4, 1>;
+template [[host_name("poly_mulr2_q4_K_mma256_r16")]]    kernel decltype(poly_mulr2_q4_K_mma256_t<4, 2, 2>) poly_mulr2_q4_K_mma256_t<4, 2, 2>;
+template [[host_name("poly_mulr2_q4_K_mma256_32_r16")]] kernel decltype(poly_mulr2_q4_K_mma256_t<4, 1, 2>) poly_mulr2_q4_K_mma256_t<4, 1, 2>;
 
 // 256-K superblock-tiled lossless simdgroup_half8x8 -> simdgroup_float8x8 MMA for Q5_K (rows=2..8).
 // Reads blk->qh/scales ONCE per superblock and blk->qs ONCE per 64-elem group via contiguous uint2 loads.
-template<int NSG, int NT>
+template<int NSG, int NT, int RT = 1>
 kernel void poly_mulr2_q5_K_mma256_t(constant QArgs& a [[buffer(0)]], uint3 group [[threadgroup_position_in_grid]],
                                      uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup half  sx[8][264];
-    threadgroup float sdx[8][8];
-    threadgroup float ssx[8][8];
+    threadgroup half  sx[8 * RT][264];
+    threadgroup float sdx[8][8 * RT];
+    threadgroup float ssx[8][8 * RT];
 
     const uint sg = tid >> 5u, lane = tid & 31u;
     const uint qid = lane >> 2u;
@@ -2040,14 +2063,16 @@ kernel void poly_mulr2_q5_K_mma256_t(constant QArgs& a [[buffer(0)]], uint3 grou
         w_row[nt] = valid_sg ? (reinterpret_cast<device const block_q5_K*>(w0) + indexed_row(a, r_safe) * ulong(nb)) : nullptr;
     }
 
-    for (uint t = uint(rows); t < 8u; ++t) {
+    for (uint t = uint(rows); t < uint(8 * RT); ++t) {
         for (uint k = tid; k < 256u; k += uint(NSG * 32)) sx[t][k] = half(0);
         if (tid < 8u) { sdx[tid][t] = 0.0f; ssx[tid][t] = 0.0f; }
     }
 
-    float acc0[NT], acc1[NT];
+    float acc0[NT][RT], acc1[NT][RT];
 #pragma clang loop unroll(full)
-    for (int nt = 0; nt < NT; ++nt) { acc0[nt] = 0.0f; acc1[nt] = 0.0f; }
+    for (int nt = 0; nt < NT; ++nt)
+#pragma clang loop unroll(full)
+        for (int rt = 0; rt < RT; ++rt) { acc0[nt][rt] = 0.0f; acc1[nt][rt] = 0.0f; }
 
     const uint total_blks = uint(rows) * 8u;
     const uint blks_per_iter = uint(NSG * 4);
@@ -2093,13 +2118,17 @@ kernel void poly_mulr2_q5_K_mma256_t(constant QArgs& a [[buffer(0)]], uint3 grou
                 {
                     const uint sub = uint(2 * g);
                     const uint kbase = uint(g * 64);
-                    simdgroup_half8x8 B0, B1, B2, B3;
-                    simdgroup_load(B0, &sx[0][kbase + 0u],  264, ulong2(0, 0), true);
-                    simdgroup_load(B1, &sx[0][kbase + 8u],  264, ulong2(0, 0), true);
-                    simdgroup_load(B2, &sx[0][kbase + 16u], 264, ulong2(0, 0), true);
-                    simdgroup_load(B3, &sx[0][kbase + 24u], 264, ulong2(0, 0), true);
-                    const float dx0 = sdx[sub][fn], dx1 = sdx[sub][fn + 1u];
-                    const float sx0 = ssx[sub][fn], sx1 = ssx[sub][fn + 1u];
+                    simdgroup_half8x8 B0[RT], B1[RT], B2[RT], B3[RT];
+                    float dx0[RT], dx1[RT], sx0[RT], sx1[RT];
+#pragma clang loop unroll(full)
+                    for (int rt = 0; rt < RT; ++rt) {
+                        simdgroup_load(B0[rt], &sx[rt * 8][kbase + 0u],  264, ulong2(0, 0), true);
+                        simdgroup_load(B1[rt], &sx[rt * 8][kbase + 8u],  264, ulong2(0, 0), true);
+                        simdgroup_load(B2[rt], &sx[rt * 8][kbase + 16u], 264, ulong2(0, 0), true);
+                        simdgroup_load(B3[rt], &sx[rt * 8][kbase + 24u], 264, ulong2(0, 0), true);
+                        dx0[rt] = sdx[sub][rt * 8 + fn]; dx1[rt] = sdx[sub][rt * 8 + fn + 1u];
+                        sx0[rt] = ssx[sub][rt * 8 + fn]; sx1[rt] = ssx[sub][rt * 8 + fn + 1u];
+                    }
 #pragma clang loop unroll(full)
                     for (int nt = 0; nt < NT; ++nt) {
                         uint sl, ml_u;
@@ -2113,26 +2142,33 @@ kernel void poly_mulr2_q5_K_mma256_t(constant QArgs& a [[buffer(0)]], uint3 grou
                         simdgroup_half8x8 A0, A1, A2, A3;
                         set_sg_h2(A0, h0.xy); set_sg_h2(A1, h0.zw);
                         set_sg_h2(A2, h1.xy); set_sg_h2(A3, h1.zw);
-                        simdgroup_float8x8 C;
-                        simdgroup_multiply(C, A0, B0);
-                        simdgroup_multiply_accumulate(C, A1, B1, C);
-                        simdgroup_multiply_accumulate(C, A2, B2, C);
-                        simdgroup_multiply_accumulate(C, A3, B3, C);
                         const float dl = d_v[nt] * float(sl), ml = dm_v[nt] * float(ml_u);
-                        acc0[nt] = fma(dl, dx0 * C.thread_elements()[0], fma(ml, sx0, acc0[nt]));
-                        acc1[nt] = fma(dl, dx1 * C.thread_elements()[1], fma(ml, sx1, acc1[nt]));
+#pragma clang loop unroll(full)
+                        for (int rt = 0; rt < RT; ++rt) {
+                            simdgroup_float8x8 C;
+                            simdgroup_multiply(C, A0, B0[rt]);
+                            simdgroup_multiply_accumulate(C, A1, B1[rt], C);
+                            simdgroup_multiply_accumulate(C, A2, B2[rt], C);
+                            simdgroup_multiply_accumulate(C, A3, B3[rt], C);
+                            acc0[nt][rt] = fma(dl, dx0[rt] * C.thread_elements()[0], fma(ml, sx0[rt], acc0[nt][rt]));
+                            acc1[nt][rt] = fma(dl, dx1[rt] * C.thread_elements()[1], fma(ml, sx1[rt], acc1[nt][rt]));
+                        }
                     }
                 }
                 {
                     const uint sub = uint(2 * g + 1);
                     const uint kbase = uint(g * 64 + 32);
-                    simdgroup_half8x8 B0, B1, B2, B3;
-                    simdgroup_load(B0, &sx[0][kbase + 0u],  264, ulong2(0, 0), true);
-                    simdgroup_load(B1, &sx[0][kbase + 8u],  264, ulong2(0, 0), true);
-                    simdgroup_load(B2, &sx[0][kbase + 16u], 264, ulong2(0, 0), true);
-                    simdgroup_load(B3, &sx[0][kbase + 24u], 264, ulong2(0, 0), true);
-                    const float dx0 = sdx[sub][fn], dx1 = sdx[sub][fn + 1u];
-                    const float sx0 = ssx[sub][fn], sx1 = ssx[sub][fn + 1u];
+                    simdgroup_half8x8 B0[RT], B1[RT], B2[RT], B3[RT];
+                    float dx0[RT], dx1[RT], sx0[RT], sx1[RT];
+#pragma clang loop unroll(full)
+                    for (int rt = 0; rt < RT; ++rt) {
+                        simdgroup_load(B0[rt], &sx[rt * 8][kbase + 0u],  264, ulong2(0, 0), true);
+                        simdgroup_load(B1[rt], &sx[rt * 8][kbase + 8u],  264, ulong2(0, 0), true);
+                        simdgroup_load(B2[rt], &sx[rt * 8][kbase + 16u], 264, ulong2(0, 0), true);
+                        simdgroup_load(B3[rt], &sx[rt * 8][kbase + 24u], 264, ulong2(0, 0), true);
+                        dx0[rt] = sdx[sub][rt * 8 + fn]; dx1[rt] = sdx[sub][rt * 8 + fn + 1u];
+                        sx0[rt] = ssx[sub][rt * 8 + fn]; sx1[rt] = ssx[sub][rt * 8 + fn + 1u];
+                    }
 #pragma clang loop unroll(full)
                     for (int nt = 0; nt < NT; ++nt) {
                         uint sh, mh_u;
@@ -2146,14 +2182,17 @@ kernel void poly_mulr2_q5_K_mma256_t(constant QArgs& a [[buffer(0)]], uint3 grou
                         simdgroup_half8x8 A0, A1, A2, A3;
                         set_sg_h2(A0, h0.xy); set_sg_h2(A1, h0.zw);
                         set_sg_h2(A2, h1.xy); set_sg_h2(A3, h1.zw);
-                        simdgroup_float8x8 C;
-                        simdgroup_multiply(C, A0, B0);
-                        simdgroup_multiply_accumulate(C, A1, B1, C);
-                        simdgroup_multiply_accumulate(C, A2, B2, C);
-                        simdgroup_multiply_accumulate(C, A3, B3, C);
                         const float dl = d_v[nt] * float(sh), ml = dm_v[nt] * float(mh_u);
-                        acc0[nt] = fma(dl, dx0 * C.thread_elements()[0], fma(ml, sx0, acc0[nt]));
-                        acc1[nt] = fma(dl, dx1 * C.thread_elements()[1], fma(ml, sx1, acc1[nt]));
+#pragma clang loop unroll(full)
+                        for (int rt = 0; rt < RT; ++rt) {
+                            simdgroup_float8x8 C;
+                            simdgroup_multiply(C, A0, B0[rt]);
+                            simdgroup_multiply_accumulate(C, A1, B1[rt], C);
+                            simdgroup_multiply_accumulate(C, A2, B2[rt], C);
+                            simdgroup_multiply_accumulate(C, A3, B3[rt], C);
+                            acc0[nt][rt] = fma(dl, dx0[rt] * C.thread_elements()[0], fma(ml, sx0[rt], acc0[nt][rt]));
+                            acc1[nt][rt] = fma(dl, dx1[rt] * C.thread_elements()[1], fma(ml, sx1[rt], acc1[nt][rt]));
+                        }
                     }
                 }
             }
@@ -2166,22 +2205,28 @@ kernel void poly_mulr2_q5_K_mma256_t(constant QArgs& a [[buffer(0)]], uint3 grou
         for (int nt = 0; nt < NT; ++nt) {
             const int row = o0 + nt * 8 + int(fm);
             if (row < no) {
-                if (int(fn) < rows)      out_y[ulong(fn) * ystride + row] = acc0[nt];
-                if (int(fn + 1u) < rows) out_y[ulong(fn + 1u) * ystride + row] = acc1[nt];
+#pragma clang loop unroll(full)
+                for (int rt = 0; rt < RT; ++rt) {
+                    const uint fr = uint(rt * 8) + fn;
+                    if (int(fr) < rows)      out_y[ulong(fr) * ystride + row] = acc0[nt][rt];
+                    if (int(fr + 1u) < rows) out_y[ulong(fr + 1u) * ystride + row] = acc1[nt][rt];
+                }
             }
         }
     }
 }
 template [[host_name("poly_mulr2_q5_K_mma256")]]    kernel decltype(poly_mulr2_q5_K_mma256_t<4, 2>) poly_mulr2_q5_K_mma256_t<4, 2>;
 template [[host_name("poly_mulr2_q5_K_mma256_32")]] kernel decltype(poly_mulr2_q5_K_mma256_t<4, 1>) poly_mulr2_q5_K_mma256_t<4, 1>;
+template [[host_name("poly_mulr2_q5_K_mma256_r16")]]    kernel decltype(poly_mulr2_q5_K_mma256_t<4, 2, 2>) poly_mulr2_q5_K_mma256_t<4, 2, 2>;
+template [[host_name("poly_mulr2_q5_K_mma256_32_r16")]] kernel decltype(poly_mulr2_q5_K_mma256_t<4, 1, 2>) poly_mulr2_q5_K_mma256_t<4, 1, 2>;
 
 // 256-K superblock-tiled lossless simdgroup_half8x8 -> simdgroup_float8x8 MMA for Q6_K (rows=3..8).
 // Uses 16-element-permuted sx so each 16-elem Q6_K scale sub-block stays exact across 2 MMAs (zero scale mixing!).
-template<int NSG, int NT>
+template<int NSG, int NT, int RT = 1>
 kernel void poly_mulr2_q6_K_mma256_t(constant QArgs& a [[buffer(0)]], uint3 group [[threadgroup_position_in_grid]],
                                      uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup half  sx[8][264];
-    threadgroup float sdx[8][8];
+    threadgroup half  sx[8 * RT][264];
+    threadgroup float sdx[8][8 * RT];
 
     const uint sg = tid >> 5u, lane = tid & 31u;
     const uint qid = lane >> 2u;
@@ -2211,14 +2256,16 @@ kernel void poly_mulr2_q6_K_mma256_t(constant QArgs& a [[buffer(0)]], uint3 grou
         w_row[nt] = valid_sg ? (reinterpret_cast<device const block_q6_K*>(w0) + indexed_row(a, r_safe) * ulong(nb)) : nullptr;
     }
 
-    for (uint t = uint(rows); t < 8u; ++t) {
+    for (uint t = uint(rows); t < uint(8 * RT); ++t) {
         for (uint k = tid; k < 256u; k += uint(NSG * 32)) sx[t][k] = half(0);
         if (tid < 8u) sdx[tid][t] = 0.0f;
     }
 
-    float acc0[NT], acc1[NT];
+    float acc0[NT][RT], acc1[NT][RT];
 #pragma clang loop unroll(full)
-    for (int nt = 0; nt < NT; ++nt) { acc0[nt] = 0.0f; acc1[nt] = 0.0f; }
+    for (int nt = 0; nt < NT; ++nt)
+#pragma clang loop unroll(full)
+        for (int rt = 0; rt < RT; ++rt) { acc0[nt][rt] = 0.0f; acc1[nt][rt] = 0.0f; }
 
     const uint total_blks = uint(rows) * 8u;
     const uint blks_per_iter = uint(NSG * 4);
@@ -2255,10 +2302,14 @@ kernel void poly_mulr2_q6_K_mma256_t(constant QArgs& a [[buffer(0)]], uint3 grou
                     for (int q = 0; q < 4; ++q) {
                         const uint sub = uint(p * 4 + q);
                         const uint kbase = sub * 32u + uint(h16) * 16u;
-                        simdgroup_half8x8 B0, B1;
-                        simdgroup_load(B0, &sx[0][kbase + 0u], 264, ulong2(0, 0), true);
-                        simdgroup_load(B1, &sx[0][kbase + 8u], 264, ulong2(0, 0), true);
-                        const float dx0 = sdx[sub][fn], dx1 = sdx[sub][fn + 1u];
+                        simdgroup_half8x8 B0[RT], B1[RT];
+                        float dx0[RT], dx1[RT];
+#pragma clang loop unroll(full)
+                        for (int rt = 0; rt < RT; ++rt) {
+                            simdgroup_load(B0[rt], &sx[rt * 8][kbase + 0u], 264, ulong2(0, 0), true);
+                            simdgroup_load(B1[rt], &sx[rt * 8][kbase + 8u], 264, ulong2(0, 0), true);
+                            dx0[rt] = sdx[sub][rt * 8 + fn]; dx1[rt] = sdx[sub][rt * 8 + fn + 1u];
+                        }
                         const uint sc_idx = uint(p * 8 + q * 2 + h16);
 #pragma clang loop unroll(full)
                         for (int nt = 0; nt < NT; ++nt) {
@@ -2271,12 +2322,15 @@ kernel void poly_mulr2_q6_K_mma256_t(constant QArgs& a [[buffer(0)]], uint3 grou
                             const half4 hv = half4(as_type<char4>(wu) - char4(32));
                             simdgroup_half8x8 A0, A1;
                             set_sg_h2(A0, hv.xy); set_sg_h2(A1, hv.zw);
-                            simdgroup_float8x8 C;
-                            simdgroup_multiply(C, A0, B0);
-                            simdgroup_multiply_accumulate(C, A1, B1, C);
                             const float ds = d_v[nt] * float(blk->scales[sc_idx]);
-                            acc0[nt] = fma(ds * dx0, C.thread_elements()[0], acc0[nt]);
-                            acc1[nt] = fma(ds * dx1, C.thread_elements()[1], acc1[nt]);
+#pragma clang loop unroll(full)
+                            for (int rt = 0; rt < RT; ++rt) {
+                                simdgroup_float8x8 C;
+                                simdgroup_multiply(C, A0, B0[rt]);
+                                simdgroup_multiply_accumulate(C, A1, B1[rt], C);
+                                acc0[nt][rt] = fma(ds * dx0[rt], C.thread_elements()[0], acc0[nt][rt]);
+                                acc1[nt][rt] = fma(ds * dx1[rt], C.thread_elements()[1], acc1[nt][rt]);
+                            }
                         }
                     }
                 }
@@ -2290,21 +2344,27 @@ kernel void poly_mulr2_q6_K_mma256_t(constant QArgs& a [[buffer(0)]], uint3 grou
         for (int nt = 0; nt < NT; ++nt) {
             const int row = o0 + nt * 8 + int(fm);
             if (row < no) {
-                if (int(fn) < rows)      out_y[ulong(fn) * ystride + row] = acc0[nt];
-                if (int(fn + 1u) < rows) out_y[ulong(fn + 1u) * ystride + row] = acc1[nt];
+#pragma clang loop unroll(full)
+                for (int rt = 0; rt < RT; ++rt) {
+                    const uint fr = uint(rt * 8) + fn;
+                    if (int(fr) < rows)      out_y[ulong(fr) * ystride + row] = acc0[nt][rt];
+                    if (int(fr + 1u) < rows) out_y[ulong(fr + 1u) * ystride + row] = acc1[nt][rt];
+                }
             }
         }
     }
 }
 template [[host_name("poly_mulr2_q6_K_mma256")]]    kernel decltype(poly_mulr2_q6_K_mma256_t<4, 2>) poly_mulr2_q6_K_mma256_t<4, 2>;
 template [[host_name("poly_mulr2_q6_K_mma256_32")]] kernel decltype(poly_mulr2_q6_K_mma256_t<4, 1>) poly_mulr2_q6_K_mma256_t<4, 1>;
+template [[host_name("poly_mulr2_q6_K_mma256_r16")]]    kernel decltype(poly_mulr2_q6_K_mma256_t<4, 2, 2>) poly_mulr2_q6_K_mma256_t<4, 2, 2>;
+template [[host_name("poly_mulr2_q6_K_mma256_32_r16")]] kernel decltype(poly_mulr2_q6_K_mma256_t<4, 1, 2>) poly_mulr2_q6_K_mma256_t<4, 1, 2>;
 
 // 256-K tiled lossless simdgroup_half8x8 -> simdgroup_float8x8 MMA for Q8_0 (rows=4..8, ni % 256 == 0).
-template<int NSG, int NT>
+template<int NSG, int NT, int RT = 1>
 kernel void poly_mulr2_q8_0_mma256_t(constant QArgs& a [[buffer(0)]], uint3 group [[threadgroup_position_in_grid]],
                                      uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup half  sx[8][264];
-    threadgroup float sdx[8][8];
+    threadgroup half  sx[8 * RT][264];
+    threadgroup float sdx[8][8 * RT];
 
     const uint sg = tid >> 5u, lane = tid & 31u;
     const uint qid = lane >> 2u;
@@ -2335,14 +2395,16 @@ kernel void poly_mulr2_q8_0_mma256_t(constant QArgs& a [[buffer(0)]], uint3 grou
         w_row[nt] = valid_sg ? (reinterpret_cast<device const block_q8_0*>(w0) + indexed_row(a, r_safe) * ulong(nb32)) : nullptr;
     }
 
-    for (uint t = uint(rows); t < 8u; ++t) {
+    for (uint t = uint(rows); t < uint(8 * RT); ++t) {
         for (uint k = tid; k < 256u; k += uint(NSG * 32)) sx[t][k] = half(0);
         if (tid < 8u) sdx[tid][t] = 0.0f;
     }
 
-    float acc0[NT], acc1[NT];
+    float acc0[NT][RT], acc1[NT][RT];
 #pragma clang loop unroll(full)
-    for (int nt = 0; nt < NT; ++nt) { acc0[nt] = 0.0f; acc1[nt] = 0.0f; }
+    for (int nt = 0; nt < NT; ++nt)
+#pragma clang loop unroll(full)
+        for (int rt = 0; rt < RT; ++rt) { acc0[nt][rt] = 0.0f; acc1[nt][rt] = 0.0f; }
 
     const uint total_blks = uint(rows) * 8u;
     const uint blks_per_iter = uint(NSG * 4);
@@ -2363,12 +2425,16 @@ kernel void poly_mulr2_q8_0_mma256_t(constant QArgs& a [[buffer(0)]], uint3 grou
 #pragma clang loop unroll(full)
             for (int sub = 0; sub < 8; ++sub) {
                 const uint kbase = uint(sub * 32);
-                simdgroup_half8x8 B0, B1, B2, B3;
-                simdgroup_load(B0, &sx[0][kbase + 0u],  264, ulong2(0, 0), true);
-                simdgroup_load(B1, &sx[0][kbase + 8u],  264, ulong2(0, 0), true);
-                simdgroup_load(B2, &sx[0][kbase + 16u], 264, ulong2(0, 0), true);
-                simdgroup_load(B3, &sx[0][kbase + 24u], 264, ulong2(0, 0), true);
-                const float dx0 = sdx[sub][fn], dx1 = sdx[sub][fn + 1u];
+                simdgroup_half8x8 B0[RT], B1[RT], B2[RT], B3[RT];
+                float dx0[RT], dx1[RT];
+#pragma clang loop unroll(full)
+                for (int rt = 0; rt < RT; ++rt) {
+                    simdgroup_load(B0[rt], &sx[rt * 8][kbase + 0u],  264, ulong2(0, 0), true);
+                    simdgroup_load(B1[rt], &sx[rt * 8][kbase + 8u],  264, ulong2(0, 0), true);
+                    simdgroup_load(B2[rt], &sx[rt * 8][kbase + 16u], 264, ulong2(0, 0), true);
+                    simdgroup_load(B3[rt], &sx[rt * 8][kbase + 24u], 264, ulong2(0, 0), true);
+                    dx0[rt] = sdx[sub][rt * 8 + fn]; dx1[rt] = sdx[sub][rt * 8 + fn + 1u];
+                }
 #pragma clang loop unroll(full)
                 for (int nt = 0; nt < NT; ++nt) {
                     device const block_q8_0* blk = w_row[nt] + ib * 8 + sub;
@@ -2377,14 +2443,17 @@ kernel void poly_mulr2_q8_0_mma256_t(constant QArgs& a [[buffer(0)]], uint3 grou
                     simdgroup_half8x8 A0, A1, A2, A3;
                     set_sg_h2(A0, h0.xy); set_sg_h2(A1, h0.zw);
                     set_sg_h2(A2, h1.xy); set_sg_h2(A3, h1.zw);
-                    simdgroup_float8x8 C;
-                    simdgroup_multiply(C, A0, B0);
-                    simdgroup_multiply_accumulate(C, A1, B1, C);
-                    simdgroup_multiply_accumulate(C, A2, B2, C);
-                    simdgroup_multiply_accumulate(C, A3, B3, C);
                     const float dw = float(blk->d);
-                    acc0[nt] = fma(dw * dx0, C.thread_elements()[0], acc0[nt]);
-                    acc1[nt] = fma(dw * dx1, C.thread_elements()[1], acc1[nt]);
+#pragma clang loop unroll(full)
+                    for (int rt = 0; rt < RT; ++rt) {
+                        simdgroup_float8x8 C;
+                        simdgroup_multiply(C, A0, B0[rt]);
+                        simdgroup_multiply_accumulate(C, A1, B1[rt], C);
+                        simdgroup_multiply_accumulate(C, A2, B2[rt], C);
+                        simdgroup_multiply_accumulate(C, A3, B3[rt], C);
+                        acc0[nt][rt] = fma(dw * dx0[rt], C.thread_elements()[0], acc0[nt][rt]);
+                        acc1[nt][rt] = fma(dw * dx1[rt], C.thread_elements()[1], acc1[nt][rt]);
+                    }
                 }
             }
         }
@@ -2396,14 +2465,20 @@ kernel void poly_mulr2_q8_0_mma256_t(constant QArgs& a [[buffer(0)]], uint3 grou
         for (int nt = 0; nt < NT; ++nt) {
             const int row = o0 + nt * 8 + int(fm);
             if (row < no) {
-                if (int(fn) < rows)      out_y[ulong(fn) * ystride + row] = acc0[nt];
-                if (int(fn + 1u) < rows) out_y[ulong(fn + 1u) * ystride + row] = acc1[nt];
+#pragma clang loop unroll(full)
+                for (int rt = 0; rt < RT; ++rt) {
+                    const uint fr = uint(rt * 8) + fn;
+                    if (int(fr) < rows)      out_y[ulong(fr) * ystride + row] = acc0[nt][rt];
+                    if (int(fr + 1u) < rows) out_y[ulong(fr + 1u) * ystride + row] = acc1[nt][rt];
+                }
             }
         }
     }
 }
 template [[host_name("poly_mulr2_q8_0_mma256")]]    kernel decltype(poly_mulr2_q8_0_mma256_t<4, 2>) poly_mulr2_q8_0_mma256_t<4, 2>;
 template [[host_name("poly_mulr2_q8_0_mma256_32")]] kernel decltype(poly_mulr2_q8_0_mma256_t<4, 1>) poly_mulr2_q8_0_mma256_t<4, 1>;
+template [[host_name("poly_mulr2_q8_0_mma256_r16")]]    kernel decltype(poly_mulr2_q8_0_mma256_t<4, 2, 2>) poly_mulr2_q8_0_mma256_t<4, 2, 2>;
+template [[host_name("poly_mulr2_q8_0_mma256_32_r16")]] kernel decltype(poly_mulr2_q8_0_mma256_t<4, 1, 2>) poly_mulr2_q8_0_mma256_t<4, 1, 2>;
 
 // Fast uint4-load split for Q5_K fallback.
 struct split_q5_K_fast {
