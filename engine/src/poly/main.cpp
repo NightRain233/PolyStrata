@@ -14,6 +14,9 @@
 #include "shared_prefix_writer.hpp"
 #include "wide_cap.hpp"
 #include "strata/core/conversation_file.hpp"
+#if defined(STRATA_GPU_METAL)
+#include "strata/gpu/metal.hpp"
+#endif
 #include "strata/core/conversation_memory.hpp"
 #include "strata/quant/tmac.hpp"
 #include "strata/spec/draft_policy.hpp"
@@ -3735,6 +3738,12 @@ int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long lon
         read_ms += ms_since(t0);
     };
     join(0);
+#if defined(STRATA_GPU_METAL)
+    // STRATA_METAL_PROF_BATCH_ONLY=1: drop the counts of the solo reference runs and prompt reads above, so
+    // STRATA_METAL_PROF reports the batched steps alone (diagnostic, off by default).
+    if (const char* v = std::getenv("STRATA_METAL_PROF_BATCH_ONLY"); v && v[0] == '1' && strata::gpu::metal::prof_level() > 0)
+        strata::gpu::metal::prof_reset();
+#endif
     const Clock::time_point t1 = Clock::now();
     // --batch-mtp: each sequence guesses the token after its next one, a step checks the guesses, and a sequence
     // that has its max_new tokens leaves the steps
