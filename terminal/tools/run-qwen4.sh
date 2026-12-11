@@ -537,6 +537,21 @@ if [ "$USE_TRACE_EVENTS" = "1" ]; then
   ARGS+=("--trace-events")
 fi
 
+# The paged BasinKV cold-block pool (--basinkv-pool-mib) is newer than some strata-poly builds. An engine that
+# does not list it in --help would stop at "unknown option", so drop the flag and run the static cold-block pool.
+if [ -x "$EXE_PATH" ]; then
+  for i in "${!ARGS[@]}"; do
+    if [ "${ARGS[$i]}" = "--basinkv-pool-mib" ]; then
+      ENGINE_HELP="$("$EXE_PATH" --help 2>&1 || true)"  # --help exits 2; pipefail must not see that
+      if ! grep -q -- "--basinkv-pool-mib" <<<"$ENGINE_HELP"; then
+        echo "注意: 这个 strata-poly 不支持 --basinkv-pool-mib，改用 BasinKV 静态冷块池（内存占用更高）" >&2
+        ARGS=("${ARGS[@]:0:$i}" "${ARGS[@]:$((i + 2))}")
+      fi
+      break
+    fi
+  done
+fi
+
 # Enable shared-prefix persistence across ALL modes (multi, linger, linger-batch2, single, single-lossless)
 if [ "$SHARED_PREFIX_MIB" -gt 0 ]; then
   ARGS+=(
