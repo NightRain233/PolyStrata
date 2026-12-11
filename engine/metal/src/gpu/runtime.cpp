@@ -45,6 +45,7 @@ struct Completion {
     std::mutex mu;
     std::condition_variable cv;
     uint64_t completed = 0;
+    std::atomic<uint64_t> done_value{0};   // lock-free mirror of completed, stored after failed
     std::atomic<uint64_t> pending_host_funcs{0};
     bool failed = false;
     ~Completion() { if (timeline) timeline->release(); }
@@ -686,6 +687,7 @@ void flush(StreamImpl* s, FlushReason reason = FlushReason::Other) {
                     injected_failure ? "injected test failure" : cb->error() ? cb->error()->localizedDescription()->utf8String() : "unknown error");
             }
             completion->completed = std::max(completion->completed, value);
+            completion->done_value.store(completion->completed, std::memory_order_release);
         }
         completion->cv.notify_all();
     });
@@ -746,8 +748,18 @@ Error wait_value(const std::shared_ptr<Completion>& state, uint64_t v, bool hand
             }
         }
         if (done && state->pending_host_funcs.load(std::memory_order_acquire) == 0) {
-            std::lock_guard<std::mutex> lock(state->mu);
-            return state->failed || r.failed.load() ? fail(kErrorLaunchFailure) : kSuccess;
+            // the event can signal before the completed handler sets failed; give the handler ~50 us, then sleep below
+            const auto t0 = std::chrono::steady_clock::now();
+            for (;;) {
+                if (state->done_value.load(std::memory_order_acquire) >= v) {
+                    std::lock_guard<std::mutex> lock(state->mu);
+                    return state->failed || r.failed.load() ? fail(kErrorLaunchFailure) : kSuccess;
+                }
+                if (r.failed.load() || std::chrono::steady_clock::now() - t0 >= std::chrono::microseconds(50)) break;
+#if defined(__aarch64__)
+                __asm__ __volatile__("yield");
+#endif
+            }
         }
     }
     const uint64_t ts0 = prof ? now_ns() : 0;
