@@ -854,7 +854,8 @@ PM_TYPE(nvfp4, T_NVFP4)
 // One threadgroup takes one plan tile (row0, nsub*16 <= TM rows of expert e) and TN outputs.  Per TK values it decodes
 // the TN x TK weights once with dequant.metal's block decoders into threadgroup memory as fp16 (gate and up both for
 // gu), then matmul2d over execution_simdgroups<SG> multiplies the tile's fp16 rows, read where they lie, by them.  The
-// activation tensor ends at the tile's last row and at K, so the slices read nothing past either.
+// activation tensor ends at the tile's last row and at K, so the slices read nothing past either.  A tile of at most
+// TM/2 rows (an expert's short last tile) runs a TM/2-row matmul2d instead.
 template <typename Block, int QK, void Deq(device const Block*, short, thread half4x4&)>
 static inline void moe_tg_decode(threadgroup half* wb, device const uchar* w0, ulong row_bytes, int f0, int no,
                                  int k0, int K, int TN, int TK, ushort tid, int nth) {
@@ -884,16 +885,11 @@ void dequantize_q4_K_f32d(device const block_q4_K* xb, short il, thread type4x4&
     for (int i = 0; i < 16; ++i) reg[i / 4][i % 4] = dl * (q[i] & mask) - ml;
 }
 
+// The tile's rows run in a TM-row matmul2d, or a TM/2-row one when they fit (an expert's last, short tile).
 template <typename Block, int QK, void Deq(device const Block*, short, thread half4x4&), int TM, int TN, int TK, int SG>
-kernel void poly_moe_gu_tg(constant MoeMppArgs& a [[buffer(0)]],
-                           uint3 tg [[threadgroup_position_in_grid]],
-                           ushort tid [[thread_index_in_threadgroup]]) {
-    if (tg.y >= static_cast<device const uint*>(a.p[4])[0]) return;
-    threadgroup half wg[TN * TK];
-    threadgroup half wu[TN * TK];
-    const int2 tl = static_cast<device const int2*>(a.p[3])[tg.y];
-    const int e = tl.x & 0xFFFF, row0 = tl.y, rows = min(TM, (tl.x >> 16) * 16);
-    const int f0 = int(tg.x) * TN, K = int(a.n_embd), no = int(a.n_ff);
+static inline void moe_gu_tg_body(constant MoeMppArgs& a, threadgroup half* wg, threadgroup half* wu, int e, int row0,
+                                  int rows, int f0, ushort tid) {
+    const int K = int(a.n_embd), no = int(a.n_ff);
     device const uchar* device const* table = static_cast<device const uchar* device const*>(a.p[0]);
     device const uchar* g_base = table[e];
     device const uchar* u_base = table[e] + a.up_off;
@@ -935,14 +931,22 @@ kernel void poly_moe_gu_tg(constant MoeMppArgs& a [[buffer(0)]],
 }
 
 template <typename Block, int QK, void Deq(device const Block*, short, thread half4x4&), int TM, int TN, int TK, int SG>
-kernel void poly_moe_down_tg(constant MoeMppArgs& a [[buffer(0)]],
-                             uint3 tg [[threadgroup_position_in_grid]],
-                             ushort tid [[thread_index_in_threadgroup]]) {
+kernel void poly_moe_gu_tg(constant MoeMppArgs& a [[buffer(0)]],
+                           uint3 tg [[threadgroup_position_in_grid]],
+                           ushort tid [[thread_index_in_threadgroup]]) {
     if (tg.y >= static_cast<device const uint*>(a.p[4])[0]) return;
-    threadgroup half wb[TN * TK];
+    threadgroup half wg[TN * TK];
+    threadgroup half wu[TN * TK];
     const int2 tl = static_cast<device const int2*>(a.p[3])[tg.y];
-    const int e = tl.x & 0xFFFF, row0 = tl.y, rows = min(TM, (tl.x >> 16) * 16);
-    const int f0 = int(tg.x) * TN, K = int(a.n_ff), no = int(a.n_embd);
+    const int e = tl.x & 0xFFFF, row0 = tl.y, rows = min(TM, (tl.x >> 16) * 16), f0 = int(tg.x) * TN;
+    if (TM >= 64 && rows <= TM / 2) moe_gu_tg_body<Block, QK, Deq, TM / 2, TN, TK, SG>(a, wg, wu, e, row0, rows, f0, tid);
+    else moe_gu_tg_body<Block, QK, Deq, TM, TN, TK, SG>(a, wg, wu, e, row0, rows, f0, tid);
+}
+
+template <typename Block, int QK, void Deq(device const Block*, short, thread half4x4&), int TM, int TN, int TK, int SG>
+static inline void moe_down_tg_body(constant MoeMppArgs& a, threadgroup half* wb, int e, int row0, int rows, int f0,
+                                    ushort tid) {
+    const int K = int(a.n_ff), no = int(a.n_embd);
     device const uchar* device const* table = static_cast<device const uchar* device const*>(a.p[0]);
     device const uchar* w_base = table[e] + a.down_off;
 
@@ -976,11 +980,23 @@ kernel void poly_moe_down_tg(constant MoeMppArgs& a [[buffer(0)]],
         }
 }
 
-// poly_moe_{gu,down}_tg_<type>_<TM>_<TN>_<TK>_<SG>: the default tile (64,64,64,4), and a 32-row gu form (32,64,64,4).
+template <typename Block, int QK, void Deq(device const Block*, short, thread half4x4&), int TM, int TN, int TK, int SG>
+kernel void poly_moe_down_tg(constant MoeMppArgs& a [[buffer(0)]],
+                             uint3 tg [[threadgroup_position_in_grid]],
+                             ushort tid [[thread_index_in_threadgroup]]) {
+    if (tg.y >= static_cast<device const uint*>(a.p[4])[0]) return;
+    threadgroup half wb[TN * TK];
+    const int2 tl = static_cast<device const int2*>(a.p[3])[tg.y];
+    const int e = tl.x & 0xFFFF, row0 = tl.y, rows = min(TM, (tl.x >> 16) * 16), f0 = int(tg.x) * TN;
+    if (TM >= 64 && rows <= TM / 2) moe_down_tg_body<Block, QK, Deq, TM / 2, TN, TK, SG>(a, wb, e, row0, rows, f0, tid);
+    else moe_down_tg_body<Block, QK, Deq, TM, TN, TK, SG>(a, wb, e, row0, rows, f0, tid);
+}
+
+// poly_moe_{gu,down}_tg_<type>_<TM>_<TN>_<TK>_<SG>: gu (64,32,64,4), down (64,64,64,4) (moe_mpp.cpp's kTg* tiles).
 #define PM_TG_GU_(name, QK, TM, TN, TK, SG) template [[host_name("poly_moe_gu_tg_" #name "_" #TM "_" #TN "_" #TK "_" #SG)]] kernel decltype(poly_moe_gu_tg<block_##name, QK, dequantize_##name<half4x4>, TM, TN, TK, SG>) poly_moe_gu_tg<block_##name, QK, dequantize_##name<half4x4>, TM, TN, TK, SG>;
 #define PM_TG_DN_(name, QK, TM, TN, TK, SG) template [[host_name("poly_moe_down_tg_" #name "_" #TM "_" #TN "_" #TK "_" #SG)]] kernel decltype(poly_moe_down_tg<block_##name, QK, dequantize_##name<half4x4>, TM, TN, TK, SG>) poly_moe_down_tg<block_##name, QK, dequantize_##name<half4x4>, TM, TN, TK, SG>;
 #define dequantize_q4_K dequantize_q4_K_f32d
-#define PM_TG(name, QK) PM_TG_GU_(name, QK, 64, 64, 64, 4) PM_TG_GU_(name, QK, 32, 64, 64, 4) PM_TG_DN_(name, QK, 64, 64, 64, 4)
+#define PM_TG(name, QK) PM_TG_GU_(name, QK, 64, 32, 64, 4) PM_TG_DN_(name, QK, 64, 64, 64, 4)
 PM_TG(q4_0, 32) PM_TG(q5_0, 32) PM_TG(q5_1, 32) PM_TG(q8_0, 32) PM_TG(nvfp4, 64)
 PM_TG(q2_K, 256) PM_TG(q3_K, 256) PM_TG(q4_K, 256) PM_TG(q5_K, 256) PM_TG(q6_K, 256)
 PM_TG(iq2_xxs, 256) PM_TG(iq2_xs, 256) PM_TG(iq2_s, 256) PM_TG(iq3_xxs, 256) PM_TG(iq3_s, 256)

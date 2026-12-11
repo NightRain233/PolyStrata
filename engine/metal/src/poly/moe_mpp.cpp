@@ -37,7 +37,9 @@ bool moe_mpp_tg_enabled() {
 }
 
 // The threadgroup-staged prefill tile (moe_mpp.metal's poly_moe_{gu,down}_tg): rows, outputs, values a step, SIMD groups
-constexpr uint32_t kTgTM = 64, kTgTN = 64, kTgTK = 64, kTgSG = 4;
+// gu: gate and up tiles of 32 outputs each (16 KB of fp16 weights a step, as 64 outputs of poly_mm); down: 64 outputs.
+// Measured on the M5 Ultra (Qwen4-35B-A3B UD-Q4_K_XL, 4K prefill): gu 64 outputs, TK=32, TM=128 and SG=2 were slower.
+constexpr uint32_t kTgTM = 64, kTgTK = 64, kTgSG = 4, kTgGuTN = 32, kTgDnTN = 64;
 
 int moe_verify_min_rows() {
     const int ov = g_override_moe_min.load(std::memory_order_relaxed);
@@ -417,10 +419,10 @@ bool run_moe_mpp_chunk(const void* const* table, int gu_type, int d_type,
         const size_t sz[5] = {size_t(n_expert) * sizeof(void*), xs_b, hs_b, tiles_b, meta_b};
         const std::string kname = tg
             ? std::string("poly_moe_gu_tg_") + mpp_type_name(gu_type) + "_" + std::to_string(kTgTM) + "_" +
-                  std::to_string(kTgTN) + "_" + std::to_string(kTgTK) + "_" + std::to_string(kTgSG)
+                  std::to_string(kTgGuTN) + "_" + std::to_string(kTgTK) + "_" + std::to_string(kTgSG)
             : std::string("poly_moe_gu6_") + mpp_type_name(gu_type) + "_" +
                   std::to_string(ms) + "_" + std::to_string(gu_tn) + "_" + std::to_string(gu_sg);
-        const uint32_t gx = tg ? (uint32_t(n_ff) + kTgTN - 1u) / kTgTN
+        const uint32_t gx = tg ? (uint32_t(n_ff) + kTgGuTN - 1u) / kTgGuTN
                                : (uint32_t(n_ff) + gu_tn * gu_sg - 1u) / (gu_tn * gu_sg);
         dispatch("poly_moe_mpp", src, kname.c_str(), ma, stream,
                  {gx, max_tiles, 1u}, (tg ? kTgSG : gu_sg) * 32u, {ma.p, 5, true, table, m, sz, true});
@@ -455,10 +457,10 @@ bool run_moe_mpp_chunk(const void* const* table, int gu_type, int d_type,
         const size_t sz[6] = {size_t(n_expert) * sizeof(void*), hs_b, dx_b, tiles_b, meta_b, sent_b};
         const std::string kname = tg
             ? std::string("poly_moe_down_tg_") + mpp_type_name(d_type) + "_" + std::to_string(kTgTM) + "_" +
-                  std::to_string(kTgTN) + "_" + std::to_string(kTgTK) + "_" + std::to_string(kTgSG)
+                  std::to_string(kTgDnTN) + "_" + std::to_string(kTgTK) + "_" + std::to_string(kTgSG)
             : std::string("poly_moe_down6_") + mpp_type_name(d_type) + "_" +
                   std::to_string(ms) + "_" + std::to_string(dn_tn) + "_" + std::to_string(dn_sg);
-        const uint32_t gx = tg ? (uint32_t(n_embd) + kTgTN - 1u) / kTgTN
+        const uint32_t gx = tg ? (uint32_t(n_embd) + kTgDnTN - 1u) / kTgDnTN
                                : (uint32_t(n_embd) + dn_tn * dn_sg - 1u) / (dn_tn * dn_sg);
         dispatch("poly_moe_mpp", src, kname.c_str(), ma, stream,
                  {gx, max_tiles, 1u}, (tg ? kTgSG : dn_sg) * 32u, {ma.p, 6, true, table, m, sz, true});
