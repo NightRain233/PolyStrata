@@ -41,7 +41,7 @@ WINDOW_OVERRIDE=""
 DFLASH2_INPUT=""
 MMPROJ_INPUT=""
 SAVE_PROFILE=""
-USE_DRAFT_VOCAB="1"
+USE_DRAFT_VOCAB="0"
 USE_QSA="1"
 USE_PROFILE="1"
 USE_SWAP_ADAPTIVE="1"
@@ -93,7 +93,8 @@ usage() {
   --save-profile <PATH>      指定并持续记录热点专家统计文件（透传给 strata-poly --expert-profile，如 expert-profile-linger.txt）
   --effort-position <POS>    覆盖 server JSON effort_position：end（默认，保持 KV 前缀对齐）或 start
   --reasoning-budget <N>     覆盖未指定预算时的默认思考上限 reasoning_budget_tokens（默认 0，交由 server answer_room 动态为回答预留 25% max_tokens；可显式指定正整数硬上限如 2048）
-  --no-draft-vocab           关闭零拷贝 106K 中英草稿词表（默认开启，仅占 0.41 MB）
+  --draft-vocab              启用零拷贝 106K 中英草稿词表（--draft-vocab-file，MTP/DFlash2 草稿只在其中猜词；默认关闭，仅占 0.41 MB）
+  --no-draft-vocab           关闭草稿词表（默认即关闭）
   --no-qsa                   关闭 --basinkv-qsa（默认在 BasinKV 模式下开启）
   --no-swap-adaptive         关闭 <=24 GB Linger 模式自动开启的 --swap-adaptive 内存水位限流
   --trace                    开启轻量 TTRACE 事件采集（透传 --trace-events，可在 Monitor http://127.0.0.1:<PORT>/#ttrace 查看）
@@ -146,6 +147,7 @@ while [ $# -gt 0 ]; do
     --save-profile) need_val "$@"; SAVE_PROFILE="$2"; shift 2;;
     --effort-position) need_val "$@"; EFFORT_POSITION="$2"; shift 2;;
     --reasoning-budget) need_val "$@"; REASONING_BUDGET_OVERRIDE="$2"; shift 2;;
+    --draft-vocab) USE_DRAFT_VOCAB="1"; shift;;
     --no-draft-vocab) USE_DRAFT_VOCAB="0"; shift;;
     --no-qsa) USE_QSA="0"; shift;;
     --no-swap-adaptive) USE_SWAP_ADAPTIVE="0"; shift;;

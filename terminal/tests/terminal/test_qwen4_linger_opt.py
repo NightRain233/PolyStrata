@@ -489,7 +489,7 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             (Path(td) / "mm.gguf").write_bytes(b"GGUF")
             seen = set()
             extras = ((), ("--batch", "1"), ("--lossless",), ("--force-fast",), ("--basinkv",), ("--trace",),
-                      ("--dflash2", str(Path(td) / "df2")), ("--ple-mmap", "--window", "4"))
+                      ("--dflash2", str(Path(td) / "df2")), ("--ple-mmap", "--window", "4"), ("--draft-vocab",))
             for ram_gb in (16, 24, 32, 48, 96):
                 for mode in ("multi", "linger", "linger-batch2", "single", "single-lossless"):
                     for extra in extras:
@@ -706,6 +706,17 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             self.assertIn("--basinkv", cfg_m_bkv["args"])
             self.assertEqual(P.flag_value(cfg_m_bkv["args"], "--snap-dtype"), "fp16")
             self.assertNotIn("--kv-whole", cfg_m_bkv["args"])
+
+            # --draft-vocab-file is opt-in: off by default, on with --draft-vocab, and --no-draft-vocab wins after it
+            vocab_bin = str((RUN_QWEN4_SH.parent.parent / "data" / "draft_vocab.bin").resolve())
+            for ram_gb in (16, 48):
+                for mode in ("linger", "multi", "single"):
+                    self.assertNotIn("--draft-vocab-file", dry_run(ram_gb, "--mode", mode)["args"], (ram_gb, mode))
+                    on = dry_run(ram_gb, "--mode", mode, "--draft-vocab")["args"]
+                    self.assertEqual(str(Path(P.flag_value(on, "--draft-vocab-file")).resolve()), vocab_bin)
+                    self.assertEqual(on.count("--draft-vocab-file"), 1)
+                    self.assertNotIn("--draft-vocab-file",
+                                     dry_run(ram_gb, "--mode", mode, "--draft-vocab", "--no-draft-vocab")["args"])
 
             # --dflash2 and --mmproj support
             dflash_dir = Path(td) / "qwen4-dflash2"
