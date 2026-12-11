@@ -23,6 +23,7 @@
 #include "strata/poly/kernels.hpp"
 #include "strata/poly/vram_budget.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -745,6 +746,20 @@ public:
     virtual bool has_cow_prefix(uint64_t id) const { (void) id; return false; }
     virtual size_t cow_prefix_bytes(uint64_t id) const { (void) id; return 0; }
     virtual void release_cow_prefix(uint64_t id) { (void) id; }
+    /// After a failed step()/keep_step()/window()/keep() whose sequences are about to be reset: forget the step's
+    /// rows that keep_step() would settle (step_seqs_, step_rows_, step_snap_idx_) and the window keep() would settle
+    /// (win_), on every card. Nothing else; the caller resets those sequences next.
+    void abandon_pending();
+    /// Opt-in paged BasinKV: the sequences whose cold blocks were lost and not yet reported (no sync). Default none.
+    virtual std::vector<int32_t> take_lost_blocks() { return {}; }
+    /// take_lost_blocks() of this card and every card after it, each sequence once.
+    std::vector<int32_t> take_lost_all() {
+        std::vector<int32_t> out = take_lost_blocks();
+        if (next_)
+            for (int32_t q : next_->take_lost_all())
+                if (std::find(out.begin(), out.end(), q) == out.end()) out.push_back(q);
+        return out;
+    }
     /// Opt-in paged BasinKV: promise the blocks that saving rows [0, end) of the bound sequence may take (a pad
     /// of the MTP layer, a tail flush); false when the pool cannot give them. Default: nothing to promise.
     virtual bool prepare_save_rows(int64_t end) { (void) end; return true; }

@@ -6538,6 +6538,10 @@ void Qwen4::reserve_cold(const int* seqs, const int* tokens, int n) {
                          [this](int s) { return seq_pos(s); }, seqs, tokens, n, st_);
 }
 
+std::vector<int32_t> Qwen4::take_lost_blocks() {
+    return basin_store_ ? basin_store_->take_lost() : std::vector<int32_t>{};
+}
+
 bool Qwen4::prepare_save_rows(int64_t end) {
     if (!basin_store_) return true;
     return basinkv_prepare_save(basin_store_.get(), basinkv_cur(), end, st_);

@@ -3443,6 +3443,25 @@ void park_skipped_when_rows_cannot_be_saved() {
     check(c.kept.parked() == 1, "park-skip: with room again, parking works");
 }
 
+// An auto shared-prefix capture whose rows the engine cannot save now is skipped; the request goes on.
+void auto_prefix_skipped_when_rows_cannot_be_saved() {
+    CacheOptions o = options(0, 0);
+    o.auto_prefix_mib = 16;
+    o.auto_prefix_slots = 2;
+    o.auto_prefix_min = 256;
+    o.every = 256;
+    ChatT<SaveGuardFake> c(o);
+    c.e.can_save = false;
+    std::vector<int32_t> p = text(970, 600);
+    check(c.ask(p, 3, -1, 512) == 0, "auto-prefix skip: first prompt");
+    const int64_t saves = c.e.save_rows_calls;
+    check(c.kept.pin_auto_prefix(512) == Restored::memory && c.e.save_rows_calls == saves &&
+              c.kept.auto_prefix_bytes() == 0,
+          "auto-prefix skip: no capture, nothing saved");
+    c.e.can_save = true;
+    check(c.kept.pin_auto_prefix(512) == Restored::ok, "auto-prefix skip: with room again, the capture works");
+}
+
 int main() {
     spill();
     spill_read_pin_releases_heap();
@@ -3480,6 +3499,7 @@ int main() {
     quits = 0;
     long_read();
     park_skipped_when_rows_cannot_be_saved();
+    auto_prefix_skipped_when_rows_cannot_be_saved();
     std::printf("conversations_test: %d checks passed\n", checks);
     return 0;
 }

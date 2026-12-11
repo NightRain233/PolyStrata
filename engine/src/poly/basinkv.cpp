@@ -460,6 +460,7 @@ const std::shared_ptr<BasinKvBlockStore>& BasinKvPool::store() const noexcept {
 int32_t BasinKvPool::blocks_needed(int32_t) const noexcept { return 0; }
 int32_t BasinKvPool::blocks_needed_to(int32_t) const noexcept { return 0; }
 void BasinKvPool::set_seq_tag(int32_t) noexcept {}
+int32_t BasinKvPool::seq_tag() const noexcept { return -1; }
 uint64_t BasinKvPool::capture_prefix_cow(int32_t, void*) { return 0; }
 bool BasinKvPool::mount_prefix_cow(uint64_t, int32_t, void*) { return false; }
 void BasinKvPool::read_block_table(int32_t, std::vector<int32_t>& table, void*) { table.clear(); }
@@ -478,7 +479,9 @@ bool BasinKvBlockStore::has_prefix(uint64_t) const noexcept { return false; }
 size_t BasinKvBlockStore::prefix_bytes(uint64_t) const noexcept { return 0; }
 void BasinKvBlockStore::release_prefix(uint64_t, void*) {}
 bool BasinKvBlockStore::evict_lru_prefix(void*) { return false; }
-void BasinKvBlockStore::test_fail_commit_after(int32_t) noexcept {}
+void BasinKvBlockStore::test_fail_commit_after(int32_t, int32_t) noexcept {}
+std::vector<int32_t> BasinKvBlockStore::take_lost() noexcept { return {}; }
+void BasinKvBlockStore::defer_lost(const std::vector<int32_t>&) {}
 BasinKvBlockStore::Accounting BasinKvBlockStore::verify(void*) { return {}; }
 bool BasinKvPool::is_initialized() const noexcept { return false; }
 bool BasinKvPool::is_using_uva() const noexcept { return false; }

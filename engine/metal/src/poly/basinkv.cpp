@@ -8,6 +8,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -479,6 +480,9 @@ struct BasinKvBlockStore::Impl {
     int64_t prior   = 0;
     int64_t op_left = 0;
     int32_t test_fail_after = 0;   // test hook (test_fail_commit_after)
+    int32_t test_fail_tag = -1;    // only that pool's commits / leases count (-1: any)
+    int32_t test_lease_fail_after = 0;   // test hook: the Nth host lease throws BasinKvPoolExhausted
+    std::vector<int32_t> deferred_lost;   // defer_lost()
 
     std::unordered_map<uint64_t, CowSnapshot> snaps;
     uint64_t next_id   = 0;
@@ -576,9 +580,11 @@ struct BasinKvBlockStore::Impl {
     }
 
     // Pop `count` fresh blocks (refcount 1), evicting LRU snapshots first when short. All or nothing.
-    std::vector<int32_t> lease(int32_t count, gpu::Stream stream) {
+    std::vector<int32_t> lease(int32_t count, gpu::Stream stream, int32_t tag = -1) {
         std::vector<int32_t> out;
         if (count <= 0) return out;
+        if (test_lease_fail_after > 0 && (test_fail_tag < 0 || test_fail_tag == tag) && --test_lease_fail_after == 0)
+            throw BasinKvPoolExhausted("BasinKV paged cold pool exhausted (test hook)");
         sync(stream);
         // The current operation's promise covers part of it; the rest must leave every other promise whole.
         const int64_t from_promise = std::min<int64_t>(count, op_left);
@@ -694,7 +700,7 @@ struct BasinKvPool::Impl {
         const int32_t old = st.h_block_table[blk];
         if (old >= 0 && S->h_refcount[old] == 1) return old;
         if (old >= 0) S->fence(stream);  // readers of the shared mapping must finish first
-        std::vector<int32_t> fresh = S->lease(1, stream);
+        std::vector<int32_t> fresh = S->lease(1, stream, seq_tag);
         const int32_t np = fresh[0];
         if (old >= 0) S->copy_block_rows(old, np, preserve_rows);
         st.h_block_table[blk] = np;
@@ -718,7 +724,7 @@ struct BasinKvPool::Impl {
         }
         if (need == 0) return;
         if (any_shared) S->fence(stream);
-        std::vector<int32_t> fresh = S->lease(need, stream);
+        std::vector<int32_t> fresh = S->lease(need, stream, seq_tag);
         size_t li = 0;
         const int32_t B = cfg.block_size;
         for (int32_t b = b0; b < b1; ++b) {
@@ -792,7 +798,7 @@ struct BasinKvPool::Impl {
         rb.add(a.p[14], gpu::metal::Access::R);
         // Test hook: this eager commit of an unmapped block sees an empty pool, as a device OOM would.
         // (A launched step's position is read back from the device; never with captured graphs.)
-        if (S->test_fail_after > 0) {
+        if (S->test_fail_after > 0 && (S->test_fail_tag < 0 || S->test_fail_tag == seq_tag)) {
             if (stream) bck(gpu::stream_synchronize(stream), "test hook sync");
             else        bck(gpu::device_synchronize(), "test hook sync");
             int32_t pos = static_pos;
@@ -3704,6 +3710,8 @@ int32_t BasinKvPool::blocks_needed_to(int32_t end_len) const noexcept {
     return static_cast<int32_t>(std::min<int64_t>(need, INT32_MAX));
 }
 
+int32_t BasinKvPool::seq_tag() const noexcept { return impl_ ? impl_->seq_tag : -1; }
+
 void BasinKvPool::set_seq_tag(int32_t tag) noexcept {
     if (impl_) impl_->seq_tag = tag;
 }
@@ -4010,6 +4018,18 @@ std::shared_ptr<BasinKvBlockStore> BasinKvBlockStore::create(const BasinKvConfig
     }
     *S.h_free_top = P;
     S.free_at_sync = P;
+    // Tests only: STRATA_BASINKV_TEST_LOSE_BLOCK=N[:seq] makes the Nth cold-block commit that needs a fresh block
+    // (of sequence `seq` only, when given) lose it, as a device-side OOM would.
+    // STRATA_BASINKV_TEST_LOSE_BLOCK=LN[:seq] instead makes the Nth host lease throw BasinKvPoolExhausted.
+    if (const char* lose = std::getenv("STRATA_BASINKV_TEST_LOSE_BLOCK"); lose && *lose) {
+        const bool lease = *lose == 'L';
+        const int32_t n = std::atoi(lose + (lease ? 1 : 0));
+        const char* colon = std::strchr(lose, ':');
+        if (n > 0) {
+            store->test_fail_commit_after(lease ? 0 : n, colon ? std::atoi(colon + 1) : -1);
+            if (lease) S.test_lease_fail_after = n;
+        }
+    }
     return store;
 }
 
@@ -4064,7 +4084,29 @@ void BasinKvBlockStore::reserve(int32_t blocks, void* stream, bool allow_sync) {
     S.op_left = blocks;
 }
 
-void BasinKvBlockStore::test_fail_commit_after(int32_t n) noexcept { impl_->test_fail_after = n > 0 ? n : 0; }
+void BasinKvBlockStore::test_fail_commit_after(int32_t n, int32_t only_tag) noexcept {
+    impl_->test_fail_after = n > 0 ? n : 0;
+    impl_->test_fail_tag = only_tag;
+}
+
+std::vector<int32_t> BasinKvBlockStore::take_lost() noexcept {
+    Impl& S = *impl_;
+    std::vector<int32_t> out;
+    out.swap(S.deferred_lost);
+    for (const Impl::PoolRef& r : S.pools)
+        if (r.h_oom && *r.h_oom != 0) {
+            *r.h_oom = 0;
+            const int32_t tag = r.tag ? *r.tag : -1;
+            if (std::find(out.begin(), out.end(), tag) == out.end()) out.push_back(tag);
+        }
+    return out;
+}
+
+void BasinKvBlockStore::defer_lost(const std::vector<int32_t>& seqs) {
+    for (int32_t q : seqs)
+        if (std::find(impl_->deferred_lost.begin(), impl_->deferred_lost.end(), q) == impl_->deferred_lost.end())
+            impl_->deferred_lost.push_back(q);
+}
 
 bool BasinKvBlockStore::has_prefix(uint64_t id) const noexcept {
     return id != 0 && impl_->snaps.count(id) != 0;

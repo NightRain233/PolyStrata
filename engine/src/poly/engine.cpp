@@ -2977,6 +2977,14 @@ void Engine::hold(int s) {
     take_bound(s);
 }
 
+void Engine::abandon_pending() {
+    step_seqs_.clear();
+    step_rows_.clear();
+    step_snap_idx_.clear();
+    win_ = 0;
+    if (next_) next_->abandon_pending();
+}
+
 void Engine::bind(int s) {
     if (s < 0 || s >= (int) seqs_.size()) throw std::logic_error("bind: no such sequence");
     if (win_ > 0) throw std::logic_error("bind: a window's tokens are not kept yet");
@@ -16540,6 +16548,15 @@ void Engine::draft_many(const int* seqs, const int32_t* tokens, int n, int32_t* 
         if (e->two_scratch_ && e->prompt_scratch_) e->use_scratch(false);
     }
     const int home = bound_;
+    struct RestoreBound {   // a throw leaves the sequence that was bound bound again
+        Engine& e;
+        int home;
+        ~RestoreBound() {
+            if (e.bound_ != home) {
+                try { e.hold(home); } catch (...) {}
+            }
+        }
+    } restore_bound{*this, home};
     const size_t dh = (size_t) draft_h_floats();
     const int max_spec = (rec_n_ > 0 && step_snap_slots_ > 0) ? step_snap_slots_ : n;
     // a sequence with no room for its token and a guess after it gets no guess

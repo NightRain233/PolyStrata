@@ -988,6 +988,10 @@ public:
         size_t* keep_ptr = lazy_idx < auto_prefixes_.size() ? &lazy_idx : nullptr;
         if (!fit_auto_pins(cur_blobs, tail_bytes, keep_ptr)) return Restored::memory;
 
+        if constexpr (detail::HasPrepareSaveRows<E>::value) {
+            // the engine cannot save the rows now (its paged cold pool is short): no capture this time
+            if (saved_from < at && !e_.prepare_save_rows(at)) return Restored::memory;
+        }
         const BlobPtr tail = saved_from < at ? blob(tail_bytes) : nullptr;
         if (saved_from < at && !tail) return Restored::memory;
 

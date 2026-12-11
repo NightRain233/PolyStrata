@@ -270,7 +270,13 @@ public:
     bool   evict_lru_prefix(void* stream = nullptr);
     /// Test hook: the `n`-th eager decode commit from now that needs a fresh block finds the pool empty
     /// (as an undersized reservation would), so its pool reports BasinKvBlockLost. 0 = off.
-    void   test_fail_commit_after(int32_t n) noexcept;
+    void   test_fail_commit_after(int32_t n, int32_t only_tag = -1) noexcept;
+    /// The sequences (tags) whose blocks were lost and not yet reported: the pools' flags as they stand
+    /// (no sync; a commit still in flight is reported later) plus those put aside with defer_lost().
+    /// Clears both.
+    std::vector<int32_t> take_lost() noexcept;
+    /// Put lost sequences aside for take_lost() (a BasinKvBlockLost that did not concern its caller).
+    void   defer_lost(const std::vector<int32_t>& seqs);
     /// Refcounts recomputed from every attached pool's block tables and every snapshot.
     Accounting verify(void* stream = nullptr);
 
@@ -309,6 +315,7 @@ public:
     int32_t blocks_needed_to(int32_t end_len) const noexcept;
     /// The tag BasinKvBlockLost reports for this pool (the model's sequence index).
     void set_seq_tag(int32_t tag) noexcept;
+    int32_t seq_tag() const noexcept;
     /// Paged only: snapshot this sequence's state (block references, hot slab, index, page tables)
     /// as a CoW prefix of `prefix_len` tokens. Returns the snapshot id (0 when not paged).
     uint64_t capture_prefix_cow(int32_t prefix_len, void* main_stream = nullptr);

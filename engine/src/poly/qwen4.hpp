@@ -134,6 +134,7 @@ protected:
     bool supports_cow_prefix() const override;
     uint64_t capture_cow_prefix(int64_t len) override;
     bool prepare_save_rows(int64_t end) override;
+    std::vector<int32_t> take_lost_blocks() override;
     bool mount_cow_prefix(uint64_t id, int64_t len) override;
     bool has_cow_prefix(uint64_t id) const override;
     size_t cow_prefix_bytes(uint64_t id) const override;

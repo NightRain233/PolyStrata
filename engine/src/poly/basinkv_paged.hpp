@@ -7,7 +7,6 @@
 
 #include <algorithm>
 #include <cstdio>
-#include <cstdlib>
 #include <memory>
 #include <string>
 #include <vector>
@@ -29,10 +28,25 @@ inline std::shared_ptr<BasinKvBlockStore> basinkv_make_store(const BasinKvConfig
                      "strata-poly: warning: the BasinKV paged pool (%d blocks) is below %d sequences x %d blocks; "
                      "long answers on several sequences at once may end early (raise --basinkv-pool-mib)\n",
                      store->capacity_blocks(), n_seqs, one_seq_floor);
-    // Tests only: the Nth eager cold-block commit loses its block, as a device-side OOM would (--no-graphs).
-    if (const char* lose = std::getenv("STRATA_BASINKV_TEST_LOSE_BLOCK"); lose && std::atoi(lose) > 0)
-        store->test_fail_commit_after(std::atoi(lose));
     return store;
+}
+
+/// store->reserve() for work on the sequences `mine`. Blocks lost by other sequences, found before anything changed,
+/// are not this work's failure: they are put aside for the server (BasinKvBlockStore::take_lost()) and the reserve
+/// is tried again once.
+inline void basinkv_reserve_for(BasinKvBlockStore* store, const std::vector<int32_t>& mine, int32_t blocks,
+                                void* stream) {
+    for (int attempt = 0;; ++attempt) {
+        try {
+            store->reserve(blocks, stream);
+            return;
+        } catch (const BasinKvBlockLost& e) {
+            bool ours = false;
+            for (int32_t q : e.seqs) ours = ours || std::find(mine.begin(), mine.end(), q) != mine.end();
+            if (ours || !e.before_change || attempt > 0) throw;
+            store->defer_lost(e.seqs);
+        }
+    }
 }
 
 /// Engine::reserve_cold() for a model whose per-sequence pools share `store`. pos_of(s) is the sequence's
@@ -47,9 +61,10 @@ void basinkv_reserve_cold(BasinKvBlockStore* store, PoolOf&& pool_of, PosOf&& po
             const int64_t end = std::min<int64_t>((int64_t) pos_of(seqs[i]) + std::max(0, tokens[i]), INT32_MAX);
             need += p->blocks_needed_to((int32_t) end);
         }
+    std::vector<int32_t> mine(seqs, seqs + n);
     try {
         // Called even when nothing is needed: it starts a new operation and reports a dropped block.
-        store->reserve((int32_t) std::min<int64_t>(need, INT32_MAX), stream);
+        basinkv_reserve_for(store, mine, (int32_t) std::min<int64_t>(need, INT32_MAX), stream);
     } catch (const BasinKvPoolExhausted& e) {
         throw KvFull(std::string(e.what()) + "; existing rows are preserved");
     }
@@ -59,7 +74,8 @@ void basinkv_reserve_cold(BasinKvBlockStore* store, PoolOf&& pool_of, PosOf&& po
 inline bool basinkv_prepare_save(BasinKvBlockStore* store, const BasinKvPool* pool, int64_t end, void* stream) {
     if (!store || !pool || end <= 0) return true;
     try {
-        store->reserve(pool->blocks_needed_to((int32_t) std::min<int64_t>(end, INT32_MAX)), stream);
+        basinkv_reserve_for(store, {pool->seq_tag()}, pool->blocks_needed_to((int32_t) std::min<int64_t>(end, INT32_MAX)),
+                            stream);
         return true;
     } catch (const BasinKvPoolExhausted&) {
         return false;

@@ -12,7 +12,10 @@ Reuses basinkv_batch_qsa_test.py's synthetic qwen4exp writer and its run/serve h
   8) a snapshot evicted under pool pressure falls back to its file or to reading the prefix again;
   9) a cold-block commit that loses its block (STRATA_BASINKV_TEST_LOSE_BLOCK, launches only): that request ends with
      ERR or BDONE ... length, its sequence starts again, and the engine answers the next request as a fresh one;
- 10) --batch 2 --batch-mtp on with a pool too small for both answers (keep_step included): the engine stays up.
+ 10) --batch 2 --batch-mtp on with a pool too small for both answers (keep_step included): the engine stays up;
+ 11) a host lease of a slot fails (STRATA_BASINKV_TEST_LOSE_BLOCK=L<n>:1) at each point of --batch-mtp steps, keep_step
+     included: the engine stays up and answers the next request;
+ 12) a slot loses a block while sequence 0 reads a prompt: sequence 0's answer completes, the slot ends with `length`.
 """
 from pathlib import Path
 import os
@@ -288,5 +291,38 @@ with tempfile.TemporaryDirectory() as tmp:
                                f'{fmt_ids(p3500)}\n', 2, NEXT)
     assert rc == 0, (rc, err[-3000:])
     assert out[-1].startswith('DONE 3 5 '), out[-10:]
+
+    # 11) A failed host lease of slot 0's sequence at each point of a --batch-mtp run: never an exit, and the next
+    #     request is answered. One of the points is inside keep_step().
+    BMTP = ('--batch', '2', '--window', '2', '--batch-mtp', 'on', '--basinkv', *RES, *PAGED)
+    keep_step_hit = False
+    for n_fail in range(1, 9):
+        os.environ['STRATA_BASINKV_TEST_LOSE_BLOCK'] = f'L{n_fail}:1'
+        try:
+            rc, out, err = serve_until(q4, BMTP, f'BGEN 0 60 temperature=0 {fmt_ids(LONG)}\n'
+                                       f'BGEN 1 60 temperature=0 {fmt_ids(SYS + SUF_A)}\n', 2,
+                                       'GEN 3 temperature=0 1,2,3,4,5\n')
+        finally:
+            del os.environ['STRATA_BASINKV_TEST_LOSE_BLOCK']
+        assert rc == 0 and out[-1].startswith('DONE 3 5 '), (n_fail, rc, out[-12:], err[-2000:])
+        keep_step_hit = keep_step_hit or 'sequences start again' in err
+    assert keep_step_hit, 'no failed lease landed in keep_step'
+
+    # 12) Slot 0's sequence (1) loses a block in a decode burst while sequence 0 reads a long prompt (between()):
+    #     sequence 0's answer is not failed, the slot ends with `length`, and the engine goes on.
+    LONG2 = [((i * 23 + 9) % 240) + 1 for i in range(2000)]
+    BL = ('--batch', '2', '--no-draft', '--no-graphs', '--basinkv', *RES, *PAGED, '--max-context', '4096')
+    os.environ['STRATA_BASINKV_TEST_LOSE_BLOCK'] = '1:1'
+    try:
+        rc, out, err = serve_until(q35, BL, f'BGEN 0 200 temperature=0 {fmt_ids(LONG)}\n'
+                                   f'GEN 8 temperature=0 {fmt_ids(LONG2)}\n', 1, 'GEN 3 temperature=0 1,2,3,4,5\n')
+    finally:
+        del os.environ['STRATA_BASINKV_TEST_LOSE_BLOCK']
+    assert rc == 0 and 'lost a block' in err, (rc, out[-12:], err[-2000:])
+    assert not any(l.startswith('ERR') for l in out), out
+    ends = [l.split() for l in out if l.startswith('BDONE 0 ')]
+    assert len(ends) == 1 and ends[0][3] == 'length' and int(ends[0][2]) < 200, out
+    dones = [l for l in out if l.startswith('DONE ')]
+    assert len(dones) == 3 and dones[1].startswith('DONE 8 2000 ') and dones[2].startswith('DONE 3 5 '), dones
 
 print('basinkv_paged_e2e_test: ALL PASSED')
