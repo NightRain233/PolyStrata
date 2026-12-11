@@ -783,20 +783,37 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                         }
                     }
                 } else {
+                    const int run_len = i1 - i0;
                     for (int r = r0; r < r1;) {
                         const int nr = td.x4 && r + 4 <= r1 ? 4 : 1;
                         const uint8_t* down = e.down + (size_t) r * d_row;
-                        for (int i = i0; i < i1; ++i) {
-                            const int j = byp[i];
-                            const uint8_t* hj = hqp + (size_t) j * h_bytes;
-                            if (nr == 4) {
-                                float o[4];
-                                td.x4(n_ff, o, down, d_row, hj);
-                                for (int q = 0; q < 4; ++q) tile_one[(size_t) (r - r0 + q) * n + j] = o[q];
-                            } else {
-                                float o1 = 0.f;
-                                td.dot(n_ff, &o1, down, hj);
-                                tile_one[(size_t) (r - r0) * n + j] = o1;
+                        if (multirow_down && rows > 1 && td.dots && run_len > 1) {
+                            for (int q = 0; q < nr; ++q) {
+                                const uint8_t* drow = down + (size_t) q * d_row;
+                                float* dst = tile_one.data() + (size_t) (r - r0 + q) * n;
+                                for (int i = i0; i < i1;) {
+                                    const int m = std::min(kUses, i1 - i);
+                                    const void* a[kUses];
+                                    float o[kUses];
+                                    for (int k = 0; k < m; ++k) a[k] = hqp + (size_t) byp[i + k] * h_bytes;
+                                    td.dots(n_ff, m, o, drow, a);
+                                    for (int k = 0; k < m; ++k) dst[(size_t) byp[i + k]] = o[k];
+                                    i += m;
+                                }
+                            }
+                        } else {
+                            for (int i = i0; i < i1; ++i) {
+                                const int j = byp[i];
+                                const uint8_t* hj = hqp + (size_t) j * h_bytes;
+                                if (nr == 4) {
+                                    float o[4];
+                                    td.x4(n_ff, o, down, d_row, hj);
+                                    for (int q = 0; q < 4; ++q) tile_one[(size_t) (r - r0 + q) * n + j] = o[q];
+                                } else {
+                                    float o1 = 0.f;
+                                    td.dot(n_ff, &o1, down, hj);
+                                    tile_one[(size_t) (r - r0) * n + j] = o1;
+                                }
                             }
                         }
                         r += nr;
@@ -842,15 +859,19 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                     r += nr;
                     continue;
                 }
-                if (multirow_down && rows > 1 && nr == 1 && td.dots && i1 - i0 > 1) {
-                    for (int i = i0; i < i1;) {
-                        const int m = std::min(kUses, i1 - i);
-                        const void* a[kUses];
-                        float o[kUses];
-                        for (int k = 0; k < m; ++k) a[k] = hqp + (size_t) byp[i + k] * h_bytes;
-                        td.dots(n_ff, m, o, down, a);
-                        for (int k = 0; k < m; ++k) one[(size_t) q0 * n + (size_t) byp[i + k]] = o[k];
-                        i += m;
+                if (multirow_down && rows > 1 && td.dots && i1 - i0 > 1) {
+                    for (int q = 0; q < nr; ++q) {
+                        const uint8_t* drow = down + (size_t) q * d_row;
+                        float* dst = one.data() + (size_t) (q0 + q) * n;
+                        for (int i = i0; i < i1;) {
+                            const int m = std::min(kUses, i1 - i);
+                            const void* a[kUses];
+                            float o[kUses];
+                            for (int k = 0; k < m; ++k) a[k] = hqp + (size_t) byp[i + k] * h_bytes;
+                            td.dots(n_ff, m, o, drow, a);
+                            for (int k = 0; k < m; ++k) dst[(size_t) byp[i + k]] = o[k];
+                            i += m;
+                        }
                     }
                     r += nr;
                     continue;

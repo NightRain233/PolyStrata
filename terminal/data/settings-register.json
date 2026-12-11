@@ -27645,6 +27645,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_NEON_DOT_ROWS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/quant/arm/dot_neon.cpp",
+     "line": 705,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/M4_QUICK_BENCH.md:46"
+   ],
+   "status": "opt-in",
+   "owner": "quant",
+   "note": "1 enables bit-exact ARM64 NEON dotprod multi-row IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S dot_rows kernels in dot_neon.cpp; off by default",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_NIB_GU_PROTO",
    "backends": [
     "cuda-hip"
@@ -44691,7 +44721,7 @@
    "reads": [
     {
      "file": "engine/src/quant/dispatch.cpp",
-     "line": 91,
+     "line": 94,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
