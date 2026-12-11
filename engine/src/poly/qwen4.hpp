@@ -71,6 +71,7 @@ protected:
     void on_keep_truncate(int64_t new_pos, int kept, int win) override;
     void on_after_keep(int64_t new_pos) override;
     bool can_record(int n) const override;
+    bool can_direct_bell(int n) const override;
     void on_before_capture() override;
     void on_end_capture() override;
     void on_graph_launch() override;

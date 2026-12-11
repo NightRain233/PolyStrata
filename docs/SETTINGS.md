@@ -182,6 +182,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_MEMORY_LIMIT_MIB` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_METAL_ARENA_GB` | number | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_BELL_CHUNK` | number | Mac | - |
+| `STRATA_METAL_BELL_DIRECT` | on / off | Mac | - |
 | `STRATA_METAL_BELL_FORCE` | on / off | Mac | - |
 | `STRATA_METAL_CONTIG` | number | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_EXP_CACHE_GB` | number | NVIDIA and AMD | - |

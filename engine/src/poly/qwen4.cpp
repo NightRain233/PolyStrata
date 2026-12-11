@@ -3741,6 +3741,16 @@ void Qwen4::on_after_keep(int64_t new_pos) {
     if (bl >= 0) pool->truncate_layer(bl, (int32_t) new_pos, st_);
 }
 
+bool Qwen4::can_direct_bell(int n) const {
+    // not with BasinKV (its appends may wait for the card inside the pass), a KV ring, or a picture's rows (a QSA
+    // layer's index block looks back up to idx_block - 1 rows)
+    if (basinkv_on() || kv_ring() > 0) return false;
+    int lookback = 0;
+    for (int il = lo_; il < hi_; ++il) lookback = std::max(lookback, blocks_[(size_t) il].idx_block - 1);
+    return std::none_of(images_.begin(), images_.end(),
+                        [&](const Image& im) { return im.at < pos_ + n && im.at + im.n > pos_ - lookback; });
+}
+
 bool Qwen4::can_record(int n) const {
     if (!basinkv_on()) return true;
     // --basinkv-qsa scores blocks with the resident indexer right after each append, which cannot be captured

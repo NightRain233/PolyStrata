@@ -8775,7 +8775,7 @@ void Engine::moe_router(const Layer& L, int n) {
 #endif
     router_scores(L, n);
 #if defined(STRATA_GPU_METAL)
-    if (whole_rec_ && bell_) return;
+    if ((whole_rec_ || direct_bell_pass_) && bell_) return;
 #endif
     if (!ahead && !router_rows_to_host(n)) return;
     copy2(rl_, h_rl_, n * n_expert_, xn_, h_x_, n * n_embd_, st_);
@@ -11052,6 +11052,83 @@ int Engine::metal_bell_chunk_size() const {
     if (end == v || *end != '\0' || parsed < 0) return def_chunk;
     if (parsed == 0) return 0;
     return (int) std::clamp<long long>(parsed, 1, 64);
+}
+
+bool Engine::metal_bell_direct(int n, const std::function<void(Layer&, int)>& head,
+                               const std::function<void(Layer&, int)>& tail, const std::function<void()>& last) {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_METAL_BELL_DIRECT");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    if (!on || !bell_ || !bell_defer_ || next_ || !can_direct_bell(n)) return false;
+    int n_bell_layers = 0;
+    for (int il = lo_; il < hi_; il = next_layer(il)) {
+        const Layer& L = layers_[(size_t) il];
+        if (!L.fixed || (L.moe && (!picks_like_alone(L) || batched(L, n)))) return false;
+        if (L.moe) ++n_bell_layers;
+    }
+    if (n_bell_layers == 0 || n_bell_layers > metal_bell_slots_) return false;
+    struct Pass {
+        Engine& e;
+        ~Pass() { e.direct_bell_pass_ = false; }   // (a throw leaves the slots to the caller's bell_unwind())
+    } pass{*this};
+    static bool told = false;
+    if (!std::exchange(told, true))
+        std::fprintf(stderr, "strata-poly: STRATA_METAL_BELL_DIRECT=1: unrecorded calls ring the doorbell in chunks\n");
+    direct_bell_pass_ = true;
+    metal_bell_base_ = metal_bell::begin_pass(static_cast<gpu::Stream>(st_), (uint64_t) n_bell_layers);
+    metal_bell_active_slots_ = n_bell_layers;
+    const int cfg = metal_bell_chunk_size();
+    const int chunk = cfg > 0 ? cfg : n_bell_layers;
+    int il = lo_, slot = 0, prev_il = -1, prev_pass = 0;
+    // a chunk's layers from il on, submitted; the slots it rang
+    const auto encode = [&]() -> std::pair<int, int> {
+        const int s0 = slot;
+        for (int moe_done = 0; il < hi_;) {
+            Layer& L = layers_[(size_t) il];
+            head(L, il);
+            if (!L.moe) {
+                il = next_layer(il);
+                continue;
+            }
+            const int cur = slot++;
+            const bool defer_cur = can_defer_step(il);
+            if (!metal_bell_ring_layer(L, il, n, cur, defer_cur))
+                throw std::logic_error("metal doorbell: direct layer routing failed");
+            metal_bell_slot_ = cur;
+            metal_bell_prev_slot_ = cur > 0 ? cur - 1 : -1;
+            moe_shared(L, il, n);
+            moe_card(L, il, n, true, prev_il, prev_pass, defer_cur);
+            metal_bell_slot_ = -1;
+            metal_bell_prev_slot_ = -1;
+            prev_il = il;
+            prev_pass = current_pass();
+            tail(L, il);
+            il = next_layer(il);
+            if (++moe_done >= chunk && slot < n_bell_layers) break;
+        }
+        if (il >= hi_) last();
+        bell_pending_ = true;
+        ck(gpu::metal::submit(static_cast<gpu::Stream>(st_)), "metal bell direct chunk submit");
+        return {s0, slot};
+    };
+    // as the recorded chunks: the host answers chunk c's slots while the card runs chunk c + 1
+    std::pair<int, int> cur = encode();
+    while (cur.second < n_bell_layers) {
+        if (cur.second - cur.first >= 2) {
+            metal_bell_serve_range(cur.first, cur.second - 1);
+            const std::pair<int, int> next = encode();
+            metal_bell_serve_range(cur.second - 1, cur.second);
+            cur = next;
+        } else {
+            metal_bell_serve_range(cur.first, cur.second);
+            cur = encode();
+        }
+    }
+    metal_bell_serve_range(cur.first, cur.second);
+    metal_bell_active_slots_ = 0;
+    bell_pending_ = false;
+    return true;
 }
 #endif
 
@@ -15225,6 +15302,12 @@ void Engine::run(const int32_t* tokens, int n) {
 #endif
         return;
     }
+#if defined(STRATA_GPU_METAL)
+    if (card && !prompt_scratch_ &&
+        metal_bell_direct(n, [&](Layer& L, int il) { layer_head(L, il, n); },
+                          [&](Layer& L, int il) { layer_tail(L, il, n); }, [] {}))
+        return;
+#endif
     DeferState pending;
     struct DeferGuard {
         Engine& e;
@@ -16064,6 +16147,21 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
         if (bell_) bell_serve();
 #endif
     }
+    bool direct_bell = false;
+#if defined(STRATA_GPU_METAL)
+    if (!whole && card && batch_heads() && !tail_by_rows()) {
+        direct_bell = metal_bell_direct(
+            R,
+            [&](Layer& L, int il) {
+                rows_of_ = rows.data();
+                n_rows_of_ = R;
+                layer_head(L, il, R);
+                rows_of_ = nullptr;
+            },
+            [&](Layer& L, int il) { layer_tail(L, il, R); }, [&] { logits_rows(0, R); });
+        if (direct_bell) out_done[0] = out_done[1] = true;
+    }
+#endif
     // With experts on the CPU, the rows go through the layers in two halves, a sequence's rows in one, as a window's
     // tokens do (run()): this thread routes a half and computes its CPU experts, and meanwhile the thread that hands
     // the card its cached experts hands it first the other half's sum, the rest of its layer and the next layer up to
@@ -16080,7 +16178,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     while (mid < R && mid > 0 && rseq[(size_t) mid] == rseq[(size_t) mid - 1]) ++mid;
     // (not where the tails take the rows: a half's tail is recorded by its place in the buffers, not by sequence;
     //  nor when --consensus-bias is active on real decode rows, so all R rows share one C_forced set as on GPU)
-    const bool can_halve = !whole && !defer_call && halves_mode != 0 && !card && batch_heads() && !tail_by_rows() &&
+    const bool can_halve = !whole && !direct_bell && !defer_call && halves_mode != 0 && !card && batch_heads() && !tail_by_rows() &&
                            !all_cached() && !(opt_.consensus_bias > 0.f && !in_step_guesses_) && mid > 0 && mid < R && !batched(layers_[(size_t) first_moe_layer()], R);
     const bool timed_step_way = can_halve && halves_mode < 0 && R >= 2 && R < 4 && !next_;
     const bool prev_recorded = std::exchange(recorded_, false);
@@ -16208,7 +16306,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
         }
     } step_defer_guard{*this, step_pending};
     int step_prev_il = -1, step_prev_pass = 0;
-    for (int il = lo_; il < hi_ && !halved && !whole; il = next_layer(il)) {
+    for (int il = lo_; il < hi_ && !halved && !whole && !direct_bell; il = next_layer(il)) {
         Layer& L = layers_[(size_t) il];
         if (batch_heads()) {
             const int64_t keep = pos_;

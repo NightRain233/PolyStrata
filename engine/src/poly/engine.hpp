@@ -873,6 +873,8 @@ protected:
     virtual void on_keep_truncate(int64_t new_pos, int kept, int win) { (void) new_pos, (void) kept, (void) win; }
     virtual void on_after_keep(int64_t new_pos) { (void) new_pos; }
     virtual bool can_record(int n) const { (void) n; return true; }
+    /// Whether a call of n rows may take metal_bell_direct() (no BasinKV, KV ring or image rows there).
+    virtual bool can_direct_bell(int n) const { (void) n; return false; }
     virtual void on_before_capture() {}
     virtual void on_end_capture() {}
     virtual void on_graph_launch() {}
@@ -2082,6 +2084,13 @@ protected:
     int metal_bell_chunk_size() const;
     bool metal_bell_ring_layer(Layer& L, int il, int n, int slot_idx, bool defer_cur = false);
     void metal_bell_serve_range(int start_slot, int end_slot);
+    /// STRATA_METAL_BELL_DIRECT=1 (opt-in): a call that is not recorded whole (--no-graphs, its first tokens) with
+    /// the doorbell and --defer-rank: its MoE layers go to the card in chunks of metal_bell_chunk_size() through the
+    /// slots, as a recorded pass's, and not one submit and wait a layer.  False with nothing queued where it does
+    /// not apply.  head(il) and tail(il) run a layer's head and tail, last() after the last layer.
+    bool metal_bell_direct(int n, const std::function<void(Layer&, int)>& head,
+                           const std::function<void(Layer&, int)>& tail, const std::function<void()>& last);
+    bool direct_bell_pass_ = false;               ///< metal_bell_direct() is encoding: moe_router() leaves the host copy
 #endif
     uint8_t* stage_ = nullptr;                    ///< experts that are not cached, on their way through VRAM
     uint8_t* h_stage_[2] = {};                    ///< pinned; filled in turn
