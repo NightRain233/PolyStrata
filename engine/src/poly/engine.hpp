@@ -178,9 +178,10 @@ struct Options {
                                   ///< (--basinkv-qsa, qwen4exp); keeps the learned indexer resident and scores blocks with it
     int64_t basinkv_pool_mib = 0; ///< BasinKV paged shared cold-block pool: 0 = off (static per-sequence cold tier),
                                   ///< -1 = auto, > 0 = MiB cap (--basinkv-pool-mib, --basinkv-paged = auto). Metal only.
-    bool ple_direct = false;      ///< --ple-direct (opt-in): a qwen4exp PLE n-gram table read row by row from
+    int ple_direct = 0;           ///< 1 = --ple-direct (opt-in): a qwen4exp PLE n-gram table read row by row from
                                   ///< disk through the Direct row reader (the Flash Next engine's own, F_NOCACHE
-                                  ///< on macOS); by default the table is mapped on host, as before
+                                  ///< on macOS); 0 (default, --ple-mmap) = the table is mapped on host, as before;
+                                  ///< -1 = auto (STRATA_PLE_DIRECT=auto): direct when host RAM < table + 8 GiB
     std::string ple_gguf;         ///< --ple-gguf PATH (opt-in, qwen4exp): take per_layer_token_embd.weight from this
                                   ///< GGUF instead of the model's shards (format and width read from the file)
     bool freeze_experts = false;  ///< the experts' split held still for the whole run, as STRATA_FREEZE_EXPERTS=1
@@ -691,6 +692,9 @@ public:
     /// Runtime host RAM floor enforcement: updates minimum free host RAM target (recursively across split cards)
     /// and proactively shrinks releasable host buffers (h_marks_, h_res_, unlocked kept_ / cold mmap pages, images).
     void set_host_min_free_bytes(uint64_t bytes);
+    /// Metal: a warning on stderr when --ram-experts-mib -1 maps more cold experts than tight unified memory holds
+    /// beside the host RAM floor.  Only a warning; nothing changes.
+    void warn_host_ram_config() const;
     void note_host_ram_ok();
     size_t shrink_host_ram(size_t target_bytes = SIZE_MAX);
     static int metal_auto_window(int default_window, bool has_recurrent, bool partial_cache, bool auto_enabled) {
@@ -876,6 +880,8 @@ protected:
     virtual void on_loaded() {}
     /// Available physical host RAM in bytes (cgroup-aware on Linux; 0 if unavailable).
     size_t host_ram_available() const;
+    /// Total physical host RAM in bytes (0 if unavailable).
+    uint64_t host_ram_total() const;
     /// Estimated bytes of cold routed experts still to be faulted into RAM after load() (summed across split cards).
     size_t pending_cold_expert_ram_bytes() const;
     /// A layer from its input to its router's copy (a layer without routed experts: to its end).
@@ -2273,6 +2279,7 @@ protected:
     };
     std::vector<PoolSize> pool_sizes_;
     std::vector<uint8_t> pool_size_of_;   ///< per layer: its experts' place in pool_sizes_
+    bool ram_experts_all_asked_ = false;  ///< --ram-experts-mib -1 given, not settled by the automatic pool
     size_t pool_bytes_ = 0;               ///< of Options::ram_experts_mib, what the slots take; kept_ has the rest
     bool pool_uncached_ = false;          ///< cgroup limit or opt-in --pool-uncached: read_file() bypasses OS file cache
     uint8_t* pool_at(size_t v) const;

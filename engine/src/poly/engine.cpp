@@ -6833,6 +6833,7 @@ void Engine::load(const Options& o) {
         for (int pct : {70, 75, 80, 85, 90, 93, 95, 96, 97, 98, 99})
             std::fprintf(stderr, "strata-poly: STRATA_COVER_DUMP: %d%% of the use outside VRAM in %zu MiB, of %zu MiB "
                                  "outside\n", pct, covering(pct) >> 20, outside_bytes_ >> 20);
+    ram_experts_all_asked_ = opt_.ram_experts_mib == -1;   // asked for, not settled below
     if (opt_.ram_experts_mib < -1) {
         const size_t kRamHeadroom = prefill_fast_enabled() ? (size_t(2) << 30) : (size_t(4) << 30);
         size_t avail = ram_available();
@@ -8108,6 +8109,25 @@ size_t Engine::cached_file_bytes() const {
 }
 
 size_t Engine::host_ram_available() const { return ram_available(); }
+
+uint64_t Engine::host_ram_total() const { return strata::platform::total_physical_memory(); }
+
+void Engine::warn_host_ram_config() const {
+#if defined(STRATA_GPU_METAL)
+    if (!ram_experts_all_asked_ || all_cached() || outside_bytes_ == 0) return;
+    const uint64_t total_ram = metal_host_total_bytes();
+    const auto avail = metal_host_available();
+    const uint64_t need = strata::core::saturating_add_u64(uint64_t(outside_bytes_), host_min_free_bytes_);
+    const bool tight_total = total_ram > 0 && total_ram <= (uint64_t(32) << 30) && need > total_ram / 2;
+    const bool tight_avail = avail && need > *avail;
+    if (tight_total || tight_avail)
+        std::fprintf(stderr,
+                     "strata-poly: warning: --ram-experts-mib -1 maps %.1f GiB of cold experts outside VRAM beside a "
+                     "%llu MiB host RAM floor; on tight unified memory this can swap (leave out --ram-experts-mib "
+                     "for the bounded automatic pool)\n",
+                     (double) outside_bytes_ / double(1 << 30), (unsigned long long) (host_min_free_bytes_ >> 20));
+#endif
+}
 
 size_t Engine::pending_cold_expert_ram_bytes() const {
     size_t pending = 0;

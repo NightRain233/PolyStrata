@@ -5111,7 +5111,9 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
             args = [x for x in args if x != "--no-draft"]
             decision = drafting.Decision(asked, "mtp")
         else:
-            decision = drafting.Decision(asked, "dflash2" if asked == "dflash2" and "--draft-model" in args else "mtp")
+            decision = drafting.Decision(
+                asked, "dflash2" if asked == "dflash2" and ("--draft-model" in args or "--dflash2" in args) else "mtp"
+            )
     else:
         shaped = {**cfg, "args": args, **({"user_args": mine} if mine else {})}
         decision = drafting.apply(shaped, klass=drafting.card_class(archs) if archs else drafting_card_class(), data_dir=drafting.data_dir_of(args), backend=backend, archs=archs,
@@ -6391,24 +6393,49 @@ class Service:
         before the first non-system turn).  Returns None when the prompt has no leading system/developer turn."""
         if getattr(self.tok, "pre", "") == "laguna":
             return None
-        opens = [i for i, t in enumerate(ids) if t in self.turn_ids]
-        if not opens:
+        turn_ids = self.turn_ids
+        if not turn_ids:
+            return None
+        n_ids = len(ids)
+        if len(turn_ids) == 1 and isinstance(ids, (list, tuple)):
+            only_tid = next(iter(turn_ids))
+
+            def next_open(start: int, stop: int | None = None) -> int | None:
+                if start >= n_ids:
+                    return None
+                try:
+                    return ids.index(only_tid, start) if stop is None else ids.index(only_tid, start, stop)
+                except ValueError:
+                    return None
+        else:
+            def next_open(start: int, stop: int | None = None) -> int | None:
+                end = n_ids if stop is None else min(stop, n_ids)
+                for i in range(start, end):
+                    if ids[i] in turn_ids:
+                        return i
+                return None
+
+        first = next_open(0)
+        if first is None:
             return None
         if self.call_format == "inkling":
             sys_id = self.tok.encode("<|message_system|>", parse_special=True)
             sys_tok = sys_id[0] if len(sys_id) == 1 else None
-            if sys_tok is not None and ids[opens[0]] != sys_tok:
+            if sys_tok is not None and ids[first] != sys_tok:
                 return None
-            for idx, p in enumerate(opens):
+            p = first
+            while p is not None:
                 if sys_tok is not None and ids[p] != sys_tok:
                     return p
-                nxt = opens[idx + 1] if idx + 1 < len(opens) else len(ids)
-                head = self.tok.decode(ids[p:min(nxt, p + 64)])
+                limit = min(n_ids, p + 64)
+                nxt_head = next_open(p + 1, limit)
+                head = self.tok.decode(ids[p:nxt_head if nxt_head is not None else limit])
                 if "Thinking effort level:" in head:
                     return p
+                p = nxt_head if nxt_head is not None else next_open(limit)
             return None
         if self.call_format == "dsml":
-            p = opens[0]
+            p = first
             if p <= 0:
                 return None
             special = getattr(self.tok, "special_ids", None) or {}
@@ -6424,24 +6451,32 @@ class Service:
             # Qwen4 emits `<|im_start|>system\nReasoning effort is set to ...` (+ tools) as its first turn, followed
             # by separate `<|im_start|>system\n...` turns for leading system/developer messages before the first
             # non-system turn.
-            def _is_qwen4_system(pos: int, nxt: int) -> bool:
-                role_head = self.tok.decode(ids[pos + 1:min(nxt, pos + 16)])
-                return role_head.startswith("system\n")
-            if len(opens) < 2 or not _is_qwen4_system(opens[0], opens[1]):
+            second = next_open(first + 1)
+            if second is None:
                 return None
-            for idx in range(1, len(opens)):
-                p = opens[idx]
-                nxt = opens[idx + 1] if idx + 1 < len(opens) else len(ids)
-                if not _is_qwen4_system(p, nxt):
+
+            def _is_qwen4_system(pos: int, end_head: int) -> bool:
+                role_head = self.tok.decode(ids[pos + 1:end_head])
+                return role_head.startswith("system\n")
+
+            if not _is_qwen4_system(first, min(second, first + 16)):
+                return None
+            p = second
+            while p is not None:
+                limit = min(n_ids, p + 16)
+                nxt_head = next_open(p + 1, limit)
+                if not _is_qwen4_system(p, nxt_head if nxt_head is not None else limit):
                     return p
+                p = nxt_head if nxt_head is not None else next_open(limit)
             return None
-        if len(opens) < 2:
+        second = next_open(first + 1)
+        if second is None:
             return None
-        head = self.tok.decode(ids[opens[0]:min(opens[1], opens[0] + 16)])
+        head = self.tok.decode(ids[first:min(second, first + 16)])
         header_line = head.split("\n", 1)[0].lower()
         if "system" not in header_line and "developer" not in header_line:
             return None
-        return opens[1]
+        return second
 
     def keep_start(self, ids, seed: bool = False) -> None:
         """"warm_start": keep the prompt's static system/tools prefix for start_warm(), when it is long and not the one
@@ -6880,7 +6915,7 @@ class Service:
         if self.call_format == "inkling":
             return ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
         if self.qwen4:
-            return ["none", "low", "high", "xhigh"]
+            return ["none", "low", "medium", "high", "xhigh"]   # (medium is written as high: _render)
         return None
 
     def v1_models(self) -> list[dict]:

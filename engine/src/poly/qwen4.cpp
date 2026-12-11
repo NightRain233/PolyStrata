@@ -441,7 +441,16 @@ void Qwen4::load_geometry() {
         for (int i = 0; i < ple_n_heads_; ++i)
             need(ple_offsets_[(size_t) i] + ple_vocab_sizes_[(size_t) i] <= ple_table_rows_,
                  "ple head offset + vocab_size exceeds per_layer_token_embd rows");
-        if (opt_.ple_direct) {
+        // STRATA_PLE_DIRECT=auto: the direct reader when the table plus 8 GiB would not fit in this host's RAM
+        const uint64_t ple_ram = opt_.ple_direct < 0 ? host_ram_total() : 0;
+        const bool want_direct = opt_.ple_direct > 0 ||
+                                 (opt_.ple_direct < 0 && ple_ram > 0 && ple_ram - std::min<uint64_t>(ple_ram, payload) <
+                                                                             (uint64_t(8) << 30));
+        if (opt_.ple_direct < 0)
+            std::fprintf(stderr, "strata-poly: qwen4: STRATA_PLE_DIRECT=auto: %s (PLE table %.2f GiB, host RAM %.1f GiB)\n",
+                         want_direct ? "direct reader" : "mapped", (double) payload / 1073741824.0,
+                         (double) ple_ram / 1073741824.0);
+        if (want_direct) {
             std::string ple_path;
             uint64_t ple_off = 0;
             bool have_loc = false;
@@ -476,6 +485,7 @@ void Qwen4::load_geometry() {
                                       (uint32_t) ple_row_bytes_)) {
                     ple_reader_->set_keepalive(100.0, 60.0);   // the Flash Next serve's own defaults
                     ple_direct_ = true;
+                    std::fprintf(stderr, "strata-poly: qwen4: PLE table read through the direct row reader\n");
                     drop_ple_mmap_pages(table_bytes, payload);
                     const char* ahead = std::getenv("STRATA_QWEN4_PLE_AHEAD");
 #ifdef _WIN32
@@ -1310,6 +1320,18 @@ void Qwen4::alloc_caches() {
         cfg.host_quant   = basinkv_parse_host_quant(opt_.basinkv_kv_quant);
         cfg.hot_quant    = basinkv_parse_hot_quant(opt_.basinkv_hot_quant);
         cfg.external_scores = basinkv_qsa_on() && idx_dim_ > 0 && n_qsa_ > 0;
+        // The QSA scores of a layer's index blocks are summed onto BasinKV's blocks, block_size / idx_block of them
+        // to a block (basin_qsa_select()): an index block that does not divide a BasinKV block would map wrongly.
+        if (cfg.external_scores)
+            for (int il = 0; il < n_layer_; ++il) {
+                const int r = blocks_[(size_t) il].idx_block;
+                if (r > 0 && cfg.block_size % r != 0)
+                    throw std::runtime_error("--basinkv-qsa: this model's QSA index block (idx_block " +
+                                             std::to_string(r) + ", layer " + std::to_string(il) +
+                                             ") does not divide the BasinKV block size " +
+                                             std::to_string(cfg.block_size) +
+                                             "; load it without --basinkv-qsa");
+            }
         // Layers [0, n_basin_qsa) are scored by the model's own indexer and never read the Quest/Sphere
         // block summary; keeping one for them cost ~16 MiB per layer at 256K context for nothing.
         cfg.summary_first_layer = (cfg.external_scores && n_basin_qsa > 0 && basin_qsa_prefix) ? n_basin_qsa : 0;

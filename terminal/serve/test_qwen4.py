@@ -635,7 +635,7 @@ class Qwen4ThreeAPIsE2E(unittest.TestCase):
         st, raw = self.get("/v1/models")
         self.assertEqual(st, 200, raw)
         data = json.loads(raw)["data"]
-        self.assertEqual(data[0]["supported_reasoning_efforts"], ["none", "low", "high", "xhigh"])
+        self.assertEqual(data[0]["supported_reasoning_efforts"], ["none", "low", "medium", "high", "xhigh"])
 
         # Aliases inherit the advertised efforts cleanly
         prev_aliases = list(self.svc.aliases)
@@ -645,9 +645,29 @@ class Qwen4ThreeAPIsE2E(unittest.TestCase):
             self.assertEqual(st_a, 200, raw_a)
             entries = json.loads(raw_a)["data"]
             self.assertEqual([e["supported_reasoning_efforts"] for e in entries],
-                             [["none", "low", "high", "xhigh"], ["none", "low", "high", "xhigh"]])
+                             [["none", "low", "medium", "high", "xhigh"],
+                              ["none", "low", "medium", "high", "xhigh"]])
         finally:
             self.svc.set_aliases(prev_aliases)
+
+        # Advertised "medium" effort works end-to-end across effort_end=False and effort_end=True on all 3 APIs
+        prev_end = self.svc.effort_end
+        try:
+            for effort_end in (False, True):
+                self.svc.effort_end = effort_end
+                for path, body in (
+                    ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "medium"}),
+                    ("/v1/responses", {"input": "hi", "reasoning": {"effort": "medium"}}),
+                    ("/v1/messages", {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 64,
+                                      "output_config": {"effort": "medium"}}),
+                ):
+                    with self.subTest(effort_end=effort_end, path=path):
+                        self.set_reply("plan</think>Final answer.")
+                        st_m, raw_m = self.post(path, body)
+                        self.assertEqual(st_m, 200, raw_m)
+                        self.assertIn("Reasoning effort is set to high.", self.last_prompt_text())
+        finally:
+            self.svc.effort_end = prev_end
 
         # Family helper consistency across Inkling, Hy4, and generic templates
         try:
@@ -1132,6 +1152,93 @@ class Qwen4RedTeamSecurityAndPolyWiring(unittest.TestCase):
         self.assertNotEqual(end1, end2)
         self.assertEqual(s1.get(PREFIX_AT_KEY), end1)
         self.assertEqual(s2.get(PREFIX_AT_KEY), end2)
+
+    def test_system_turn_end_stops_at_first_non_system_turn_on_128k_prompt(self):
+        """_system_turn_end() scans only up to the first non-system turn (+16-token role header) instead of
+        walking a 128K token list."""
+        svc = self._make_qwen4_svc()
+        sys_msgs = [{"role": "system", "content": "Policy " * 30}, {"role": "user", "content": "Hello"}]
+        base_ids = svc.encode_prompt(sys_msgs, None, {"reasoning_effort": "high"})
+        want_end = svc._system_turn_end(base_ids)
+        self.assertIsNotNone(want_end)
+        # Append 128K plain user body tokens after the user turn opener (no further turn tokens needed)
+        huge_plain = base_ids[:want_end + 32] + ([ord("a")] * 131072) + base_ids[want_end + 32:]
+        self.assertEqual(svc._system_turn_end(huge_plain), want_end)
+
+        # Custom sequence verifies no element past want_end + 32 is ever touched (even without list.index C path)
+        class BoundedSeq:
+            def __init__(self, data, limit):
+                self._data = data
+                self._limit = limit
+                self.max_idx = -1
+
+            def __len__(self):
+                return len(self._data)
+
+            def __getitem__(self, key):
+                if isinstance(key, slice):
+                    stop = key.stop if key.stop is not None else len(self._data)
+                    if stop > self._limit:
+                        raise AssertionError(f"scanned past limit {self._limit}: slice {key}")
+                    self.max_idx = max(self.max_idx, stop - 1)
+                    return self._data[key]
+                if key >= self._limit:
+                    raise AssertionError(f"scanned past limit {self._limit}: index {key}")
+                self.max_idx = max(self.max_idx, key)
+                return self._data[key]
+
+        seq = BoundedSeq(huge_plain, limit=want_end + 32)
+        self.assertEqual(svc._system_turn_end(seq), want_end)
+        self.assertLess(seq.max_idx, want_end + 32)
+
+    def test_system_turn_end_same_splits_as_the_full_scan(self):
+        """The early-stopping _system_turn_end() gives exactly the split the former full scan of every turn opener
+        gave: Qwen4 and generic paths, one turn id (list.index) and several (the loop), lists and tuples."""
+
+        def full_scan(svc, ids):   # the former implementation (origin/main before the early stop), minus inkling
+            opens = [i for i, t in enumerate(ids) if t in svc.turn_ids]
+            if not opens:
+                return None
+            if svc.qwen4:
+                def is_sys(pos, nxt):
+                    return svc.tok.decode(ids[pos + 1:min(nxt, pos + 16)]).startswith("system\n")
+                if len(opens) < 2 or not is_sys(opens[0], opens[1]):
+                    return None
+                for idx in range(1, len(opens)):
+                    p = opens[idx]
+                    nxt = opens[idx + 1] if idx + 1 < len(opens) else len(ids)
+                    if not is_sys(p, nxt):
+                        return p
+                return None
+            if len(opens) < 2:
+                return None
+            head = svc.tok.decode(ids[opens[0]:min(opens[1], opens[0] + 16)])
+            line = head.split("\n", 1)[0].lower()
+            if "system" not in line and "developer" not in line:
+                return None
+            return opens[1]
+
+        svc = self._make_qwen4_svc()
+        tid = next(iter(svc.turn_ids))
+        convs = [
+            [{"role": "user", "content": "Hello"}],
+            [{"role": "system", "content": "Policy"}, {"role": "user", "content": "Hello"}],
+            [{"role": "system", "content": "A"}, {"role": "developer", "content": "B"},
+             {"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}, {"role": "user", "content": "q2"}],
+            [{"role": "system", "content": "x" * 40}, {"role": "system", "content": "y"}],
+        ]
+        prompts = [svc.encode_prompt(m, None, {"reasoning_effort": e}) for m in convs for e in ("high", "none")]
+        base = prompts[1]
+        prompts += [[], [tid], [tid, tid], base[:5], base + [tid], [tid] + base, base[:3] + [tid] * 3 + base[3:],
+                    [ord("a")] * 40 + [tid] + [ord("b")] * 3]
+        other = ord("\n")   # a second "turn id" that occurs often: the generic multi-id loop
+        for qwen4 in (True, False):
+            for turn_ids in (frozenset({tid}), frozenset({tid, other})):
+                with mock.patch.object(svc, "qwen4", qwen4), mock.patch.object(svc, "turn_ids", turn_ids):
+                    for ids in prompts:
+                        for seq in (list(ids), tuple(ids)):
+                            with self.subTest(qwen4=qwen4, n_turn_ids=len(turn_ids), n=len(ids), kind=type(seq)):
+                                self.assertEqual(svc._system_turn_end(seq), full_scan(svc, seq))
 
 
 if __name__ == "__main__":

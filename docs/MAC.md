@@ -155,6 +155,51 @@ both old and replacement buffers. If that cannot fit, the request reports an all
 does not silently shorten the selected context. Explicit `--kv-whole` still allocates the full KV
 capacity. A frozen expert split is never resized to make room for KV growth.
 
+### Qwen4-35B-A3B and `run-qwen4.sh`
+
+`terminal/tools/run-qwen4.sh` starts `Qwen4-35B-A3B` on a Mac with one command, for chat and agent apps such as Linger.
+It reads how much unified memory the Mac has and picks the settings for it:
+
+```sh
+./terminal/tools/run-qwen4.sh --model ~/models/qwen4-gsq-rco-iq3_xxs --mode linger
+```
+
+`--dry-run` prints the chosen tier, the server's config and the engine's options, and writes and starts nothing.
+`--help` lists every option. The launcher is opt-in: setup does not use it.
+
+What `--mode linger` picks:
+
+| Unified memory | Context | Slots | Attention cache | Speed-ups that change answers |
+| --- | --- | --- | --- | --- |
+| 18 GB or less | 24,576 | 2 | BasinKV with QSA (pool 256 MiB), fp16 snapshots | on |
+| 19 to 47 GB | 32,768 | 2 | BasinKV with QSA (pool 512 MiB at 24 GB or less, else 768), fp16 snapshots | on |
+| 48 to 95 GB | 65,536 | 4 | whole Q8_0 cache in memory (`--kv-whole --kv q8_0`) | off |
+| 96 GB or more | 131,072 | 8 | whole Q8_0 cache in memory (`--kv-whole --kv q8_0`) | off |
+
+Below 32 GB the launcher also reads the PLE table straight from disk (`--ple-direct`), reads prompts 256 tokens at a
+time and passes `--defer-rank 0`; it passes `--partial-window 4` at 24 GB or less with the speed-ups on, and
+`--window 2` otherwise. From 32 GB it maps the PLE table
+(`--ple-mmap`), reads 1,024 prompt tokens at a time and leaves the window to the engine. The tiers of 24 GB and more
+were sized from the memory rules, not measured on those Macs.
+
+Options that change the choice: `--batch N` (0 or 1: one slot), `--context N`, `--prompt-batch N`, `--window N`,
+`--ple-direct` / `--ple-mmap`, `--basinkv` (BasinKV on any Mac), `--lossless` (no speed-ups that change answers),
+`--force-fast` (the speed-ups on 48 GB and more too), `--dflash2 PATH` (the DFlash2 drafter; one slot unless `--batch`
+is given), `--mmproj PATH` (pictures, with `strata-vision` next to `strata-poly` or `POLYSTRATA_VISION_BIN`),
+`--snap-dtype`, `--conv-cache-mib`, `--shared-prefix-mib`, `--reasoning-budget` and `--trace` (TTRACE events for
+`GET /v1/trace`). `--mode multi`, `linger-batch2`, `single` and `single-lossless` are fixed presets; `--help` says
+what each one passes.
+
+The launcher sets `STRATA_METAL_IQ3S_K1=1`, `STRATA_NEON_DOT_ROWS=1` and `STRATA_METAL_GR_FUSED=1` in every mode, and
+`STRATA_METAL_STAGE_SORT=1` and `STRATA_METAL_STAGERS=8` in the two Linger modes. Set any of them to `0` before
+starting to turn it off. Before it starts the server, it builds the optional `_fast_stream` extension when the Mac has
+a C compiler (`terminal/serve/build_fast_stream.py`); without one, the server streams through plain Python as before.
+A `strata-poly` that does not know `--basinkv-pool-mib` gets the BasinKV options without it.
+
+The engine's PLE table switches: `--ple-direct` reads the table's rows from disk, `--ple-mmap` maps the table (the
+default). `STRATA_PLE_DIRECT=1`, `0` or `auto` sets the same when no flag is given; `auto` reads from disk when the
+Mac's memory is less than the table plus 8 GiB.
+
 ### Additional Qwen and ready-pack choices
 
 `qwen`, `swift`, `coder`, `unsloth` and `nvfp4` use the original `strata` Metal engine. This includes

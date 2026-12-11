@@ -15,7 +15,7 @@ BASINKV_FAMILIES = frozenset({"qwen4", "qwen36", "ornith", "ornith122", "tiel", 
 GDN_FAMILIES = frozenset({"qwen4", "qwen36", "ornith", "ornith122", "tiel"})
 POLY_PROFILES = ("lossless", "fast", "off")
 _BOOL_FLAGS = frozenset({
-    "--ple-direct", "--ple-mmap", "--basinkv", "--kv-sparse",
+    "--ple-direct", "--ple-mmap", "--basinkv", "--kv-sparse", "--kv-whole",
     "--tail-renorm", "--no-tail-renorm", "--basinkv-paged", "--prefill-prefetch",
 })
 _SETUP_CHOICE_FLAGS = frozenset({
@@ -384,26 +384,48 @@ def default_min_free_mib(ram_gb: float) -> int | None:
 def recommend_linger_tier(ram_gb: float) -> dict:
     """Auto-tiered Qwen4 Linger preset by Apple Silicon unified memory (mirrors terminal/tools/run-qwen4.sh).
 
-    All tiers default to 2-slot concurrency so foreground chat never blocks behind background model_invoke:
+    All tiers default to multi-slot concurrency so foreground chat never blocks behind background model_invoke:
     - <= 18 GiB (16 / 18 GB Macs): 24K compact 2-slot BasinKV QSA (pool 256 MiB, conv cache 512 MiB, fp16 snapshots)
     - 19..47 GiB (24 / 32 / 36 GB Macs): 32K 2-slot BasinKV QSA (pool 512/768 MiB, conv cache 1024 MiB, fp16 snapshots)
-    - >= 48 GiB (48 / 64 / 128 GB Macs): 32K 2-slot 100% lossless Q8_0 KV + FP32 snapshots + 1024 MiB shared prefix
+    - 48..95 GiB (48 / 64 GB Macs): 64K 4-slot 100% lossless Q8_0 KV (--kv-whole) + 2048 MiB conv/shared-prefix caches
+    - >= 96 GiB (96 / 128 / 256 GB Macs): 128K 8-slot flagship lossless Q8_0 KV (--kv-whole) + 8192 MiB caches + unlimited thinking
     """
     ram = float(ram_gb or 0.0)
-    if ram >= 48.0:
+    if ram >= 96.0:
         return {
-            "tier": ">=48GB",
-            "mode": "linger-lossless-batch2",
-            "context": 32768,
-            "parallel": 2,
-            "max_active_decode": 2,
-            "decode_quantum": 8,
+            "tier": ">=96GB",
+            "mode": "linger-flagship-batch8",
+            "context": 131072,
+            "parallel": 8,
+            "max_active_decode": 8,
+            "decode_quantum": 16,
             "kv": "q8_0",
+            "kv_whole": True,
             "basinkv_pool_mib": None,
             "lossless": True,
             "snap_dtype": None,
-            "shared_prefix_mib": 1024,
-            "conversation_cache_mib": 1024,
+            "shared_prefix_mib": 8192,
+            "conversation_cache_mib": 8192,
+            "min_free_mib": 2560,
+            "swap_adaptive": False,
+            "effort_position": "end",
+            "reasoning_budget_tokens": 0,
+        }
+    if ram >= 48.0:
+        return {
+            "tier": "48-95GB",
+            "mode": "linger-lossless-batch4",
+            "context": 65536,
+            "parallel": 4,
+            "max_active_decode": 4,
+            "decode_quantum": 8,
+            "kv": "q8_0",
+            "kv_whole": True,
+            "basinkv_pool_mib": None,
+            "lossless": True,
+            "snap_dtype": None,
+            "shared_prefix_mib": 2048,
+            "conversation_cache_mib": 2048,
             "min_free_mib": 2560,
             "swap_adaptive": False,
             "effort_position": "end",
@@ -418,6 +440,7 @@ def recommend_linger_tier(ram_gb: float) -> dict:
             "max_active_decode": 2,
             "decode_quantum": 8,
             "kv": "basinkv",
+            "kv_whole": False,
             "basinkv_pool_mib": 512 if ram <= 24.0 else 768,
             "lossless": False,
             "snap_dtype": "fp16",
@@ -436,6 +459,7 @@ def recommend_linger_tier(ram_gb: float) -> dict:
         "max_active_decode": 2,
         "decode_quantum": 8,
         "kv": "basinkv",
+        "kv_whole": False,
         "basinkv_pool_mib": 256,
         "lossless": False,
         "snap_dtype": "fp16",
@@ -536,6 +560,13 @@ def recommend_poly_args(info, *, family, model="", model_spec=None, context=8192
         cfg_updates["effort_position"] = "end"
         reasons.append("effort_position=end preserves KV prefix across reasoning_effort changes; "
                        "server answer_room handles dynamic thinking room unless an explicit budget is set")
+    elif regime == "all_cached" and ram_gb >= 48.0:
+        conv_mib = 8192 if ram_gb >= 96.0 else 2048
+        args += ["--conversation-cache-mib", str(conv_mib)]
+        reasons.append(f"all_cached >=48 GB: conversation KV cache ({conv_mib} MiB) keeps multi-turn sessions hot")
+        if family == "qwen4":
+            cfg_updates["effort_position"] = "end"
+            reasons.append("effort_position=end preserves KV prefix across reasoning_effort changes")
 
     if has_ple and ((0.0 < ram_gb <= 32.0) or (ram_gb > 0.0 and active_weights_gb + ple_gb + 6.0 > ram_gb)):
         args.append("--ple-direct")
@@ -563,6 +594,10 @@ def recommend_poly_args(info, *, family, model="", model_spec=None, context=8192
     elif family in Q8_FAMILIES and (regime in ("partial_cache", "tight_fit") or context >= 32768 or parallel >= 2):
         args += ["--kv", "q8_0"]
         reasons.append("Q8_0 KV cache halves attention memory footprint")
+
+    if regime == "all_cached" and ram_gb >= 48.0 and not use_basinkv:
+        args.append("--kv-whole")
+        reasons.append("all_cached >=48 GB: --kv-whole pre-allocates KV in VRAM to preserve Metal ICB graph capture")
 
     if parallel <= 1 and draft and regime == "partial_cache" and family in GDN_FAMILIES:
         args += ["--window", "2"]
@@ -705,6 +740,7 @@ def apply_auto_profile(cfg, a, old, *, info, family, model="", model_spec=None,
         or _has_flag(user_preserved, "--basinkv") or _has_flag(user_preserved, "--kv-sparse")
         or old_basinkv_cfg
     )
+    has_user_kv_resident = _has_flag(existing, "--kv-resident") or _has_flag(user_preserved, "--kv-resident")
     has_user_ple = (
         _has_flag(existing, "--ple-direct") or _has_flag(existing, "--ple-mmap")
         or _has_flag(user_preserved, "--ple-direct") or _has_flag(user_preserved, "--ple-mmap")
@@ -739,6 +775,8 @@ def apply_auto_profile(cfg, a, old, *, info, family, model="", model_spec=None,
         if has_user_kv and (flag == "--kv" or flag.startswith("--basinkv")):
             continue
         if has_user_basinkv and (flag == "--kv" or flag == "--basinkv"):
+            continue
+        if (has_user_basinkv or has_user_kv_resident) and flag == "--kv-whole":
             continue
         if old_basinkv_cfg and flag.startswith("--basinkv-"):
             cfg_key = "basinkv_" + flag[len("--basinkv-"):].replace("-", "_")
@@ -840,6 +878,8 @@ def reconcile_carried_config(done: dict, plan: dict | None, previous: dict | Non
         done["poly_auto_kv"] = False
     if "--basinkv" in applied_flags and has_kv:
         drop.update(f for f in applied_flags if f.startswith("--basinkv"))
+    if "--kv-whole" in applied_flags and (has_basinkv or "--kv-resident" in final_flags):
+        drop.add("--kv-whole")
     if "--ple-direct" in applied_flags and "--ple-mmap" in final_flags:
         drop.add("--ple-direct")
     if "--tail-renorm" in applied_flags and "--no-tail-renorm" in final_flags:

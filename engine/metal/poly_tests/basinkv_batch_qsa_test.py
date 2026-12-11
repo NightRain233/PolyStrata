@@ -311,6 +311,15 @@ with tempfile.TemporaryDirectory() as tmp:
     run_cli(q35, [1, 2, 3, 4], '--no-draft', '--basinkv', *RES, '--basinkv-qsa',
             expect_err='--basinkv-qsa is supported only for Qwen4 (qwen4exp) models')
 
+    # 1b) A QSA index block that does not divide BasinKV's 16-token block is refused at load (with --basinkv-qsa
+    #     only); the same models still load without it
+    for bad_block in (6, 24):
+        bad = tmp_dir / f'tiny-qwen4exp-qsa-{bad_block}.gguf'
+        write_tiny_qwen4exp_qsa(bad, idx_block=bad_block)
+        run_cli(bad, LONG, '--no-draft', '--basinkv', '--basinkv-qsa', *RES,
+                expect_err=f'idx_block {bad_block}, layer 1) does not divide the BasinKV block size 16')
+        run_cli(bad, LONG, '--no-draft', '--basinkv', *RES)
+
     # 2) --basinkv alone does not turn QSA on
     _, err = run_cli(q4, LONG, '--no-draft', '--basinkv', *RES)
     assert 'BasinKV-QSA' not in err, err

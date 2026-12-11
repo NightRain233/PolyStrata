@@ -450,7 +450,16 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
         measured = fam.get("mac_measured") or ()
         fits = lambda m: sizes[m]["download_gb"] + OVERHEAD_GB <= info["ram_gb"] * GIB_GB   # noqa: E731
         smallest = min(sizes, key=lambda m: sizes[m]["download_gb"])
-        model = a.model or next((m for m in measured if m in sizes and fits(m)), smallest)
+        # Qwen4 on 32 GB and more: a larger quant by RAM.  Below that, the measured list as for the others.
+        ram_gb = float(info.get("ram_gb") or 0.0)
+        if a.model:
+            model = a.model
+        elif a.family == "qwen4" and ram_gb >= 48.0 and "UD-Q4_K_XL" in sizes:
+            model = "UD-Q4_K_XL"
+        elif a.family == "qwen4" and ram_gb >= 32.0 and "UD-Q3_K_XL" in sizes:
+            model = "UD-Q3_K_XL"
+        else:
+            model = next((m for m in measured if m in sizes and fits(m)), smallest)
         if not a.model and not a.yes:
             names = list(sizes)
             for i, m in enumerate(names, 1):
@@ -467,7 +476,13 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
         S.warn("the model plus working memory may exceed this Mac's unified memory")
     custom_base = S.custom_gguf_tag(custom_shards, model) if custom_shards else None
     tag = fam["tag"] + (custom_base or model)
-    ctx = a.context or 8192
+    if a.context:
+        ctx = a.context
+    elif a.family == "qwen4":
+        ram_gb = float(info.get("ram_gb") or 0.0)
+        ctx = 131072 if ram_gb >= 96.0 else 32768 if ram_gb >= 32.0 else 8192
+    else:
+        ctx = 8192
     if ctx <= 0:
         S.fail("--context must be positive")
     vision = a.vision in ("yes", "gpu", "cpu")

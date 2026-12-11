@@ -909,7 +909,8 @@ struct Session {
                     int64_t max_new, const Sampling& s, const std::atomic<bool>& stop, OnToken on_token,
                     OnProgress on_progress, const std::function<bool(int64_t)>* between = nullptr,
                     bool prefill_only = false, int64_t prefix_at = -1, int64_t min_prefill_scope = 0,
-                    const std::function<void()>* on_prefill_done = nullptr) {
+                    const std::function<void()>* on_prefill_done = nullptr,
+                    const std::function<void()>* on_flush = nullptr) {
         Result r;
         const int64_t n = (int64_t) ids.size();
         Clock::time_point t0 = Clock::now(), shown = t0;   // bringing a parked conversation back is prompt time
@@ -1066,9 +1067,14 @@ struct Session {
             if (follow && r.produced < (int64_t) follow->size()) return (*follow)[(size_t) r.produced];
             return (int32_t) sampler.pick(logits, engine.n_vocab(), s, history, rng);
         };
-        // Shows a token.  False when the answer ends with it.
-        const auto show = [&](int32_t t) {
+        const auto flush_tokens = [&]() {
+            if (on_flush && *on_flush) (*on_flush)();
+        };
+        // Shows a token.  False when the answer ends with it.  The tokens a verify step accepts pass flush=false
+        // and are flushed once right after that step's last one, before anything else can end the answer.
+        const auto show = [&](int32_t t, bool flush = true) {
             on_token(t);
+            if (flush) flush_tokens();
             ++r.produced;
             flush_decode_window(false);
             history.push_back(t);
@@ -1217,8 +1223,9 @@ struct Session {
                 int right = 0;
                 bool more = true;
                 t = card_picks ? engine.picked(0) : pick(engine.logits_of(0));
-                while (right < use.t - 1 && t == w[right + 1] && (more = show(t)))
+                while (right < use.t - 1 && t == w[right + 1] && (more = show(t, /*flush=*/false)))
                     t = card_picks ? engine.picked(++right) : pick(engine.logits_of(++right));
+                flush_tokens();
                 engine.keep(right + 1);
                 kept.read(w, right + 1);
                 r.guessed += use.t - 1;
@@ -2392,6 +2399,36 @@ int serve(Session& ss) {
         std::vector<int32_t> l = engine.take_lost_all();
         if (!l.empty()) lost(strata::poly::BasinKvBlockLost(std::move(l)), seq0_busy);
     };
+    // --trace-events: the batch steps' decode_window TTRACE lines ("batch":true), at most one each 250 ms and one when
+    // the steps stop (no slot writes, a command line comes, a prompt read goes on, or a step fails).  Off: nothing.
+    bool bdec_open = false;
+    Clock::time_point bdec_t0;
+    strata::poly::Stats bdec_st0;
+    int64_t bdec_tokens = 0, bdec_steps = 0, bdec_drafts_off = 0, bdec_drafts_acc = 0;
+    int bdec_slots_max = 0;
+    const auto flush_batch_decode_window = [&](bool force) {
+        if (!ss.trace_events || !bdec_open) return;
+        const double wms = ms_since(bdec_t0);
+        if (!force && wms < 250.0) return;
+        const strata::poly::Stats cur = engine.stats();
+        if (bdec_tokens > 0) {
+            char extra[256];
+            std::snprintf(extra, sizeof(extra),
+                          "\"tokens\":%lld,\"batch\":true,\"active_slots\":%d,\"steps\":%lld,"
+                          "\"drafts_offered\":%lld,\"drafts_accepted\":%lld",
+                          (long long) bdec_tokens, bdec_slots_max, (long long) bdec_steps,
+                          (long long) bdec_drafts_off, (long long) bdec_drafts_acc);
+            emit_ttrace_stats("decode_window", unix_ms_now(), wms, cur, bdec_st0, extra);
+            std::fflush(stdout);
+        }
+        bdec_tokens = bdec_steps = bdec_drafts_off = bdec_drafts_acc = 0;
+        bdec_slots_max = 0;
+        bdec_open = !force;
+        if (bdec_open) {
+            bdec_t0 = Clock::now();
+            bdec_st0 = cur;
+        }
+    };
     const auto step = [&](bool seq0_busy = false) -> bool {
         drain_lost(seq0_busy);
         seqs.clear();
@@ -2620,6 +2657,11 @@ int serve(Session& ss) {
             }
         }
         solo_df2.prefetched = false;
+        if (ss.trace_events && !bdec_open) {
+            bdec_open = true;
+            bdec_t0 = Clock::now();
+            bdec_st0 = engine.stats();
+        }
         // --basinkv-pool-mib: a step the shared cold pool cannot take first gives it the blocks that finished slots
         // still hold for a later request (once), then ends the step's answers as below
         bool reclaimed = false;
@@ -2676,6 +2718,7 @@ int serve(Session& ss) {
             // The attention caches could not grow for the step, and what they hold is as it was: the step's answers
             // end here, as at the end of the context, and the engine takes the next requests.
             std::fprintf(stderr, "strata-poly: batch: %s; the step's %zu answers end here\n", e.what(), which.size());
+            flush_batch_decode_window(true);
             for (size_t b : which) {
                 Slot& sl = slots[b];
                 std::printf("BDONE %zu %lld length %.1f%s\n", b, sl.produced, ms_since(sl.t0),
@@ -2695,6 +2738,7 @@ int serve(Session& ss) {
             return true;
         } catch (const std::exception& e) {
             if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
+            flush_batch_decode_window(true);
             std::fprintf(stderr, "strata-poly: batch: %s\n", e.what());
             std::printf("ERR %s\n", e.what());
             std::fflush(stdout);
@@ -2760,11 +2804,23 @@ int serve(Session& ss) {
             }
             sl.next = t;
         }
+        if (ss.trace_events) {
+            ++bdec_steps;
+            bdec_slots_max = std::max(bdec_slots_max, (int) which.size());
+            for (size_t i = 0; i < which.size(); ++i) {
+                bdec_tokens += kept[i];   // one BT, and a second when the slot's guess let it go on
+                if (guessing && guess[i] >= 0) {
+                    ++bdec_drafts_off;
+                    bdec_drafts_acc += guess[i] == picked[2 * i];   // (a match counts when it ends the answer)
+                }
+            }
+        }
         if (guessing) {
             try {
                 engine.keep_step(kept.data());
             } catch (const std::exception& e) {
                 if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
+                flush_batch_decode_window(true);
                 if (paged_error(e)) {
                     // The step's tokens are out; its sequences are in no known state: they start again.
                     std::fprintf(stderr, "strata-poly: batch: %s; the step's %zu sequences start again\n", e.what(),
@@ -2782,6 +2838,7 @@ int serve(Session& ss) {
             }
         }
         drain_lost(seq0_busy);   // the step's own commits that lost a block (its readback finished them)
+        if (ss.trace_events) flush_batch_decode_window(!writing());
         std::fflush(stdout);
         return true;
     };
@@ -2874,13 +2931,17 @@ int serve(Session& ss) {
         const int tot = engine.total_experts();
         return tot > 0 && engine.cached_experts() >= tot;
     };
+    // The BSTOPs waiting: one for an active slot stops it.  One for the slot being admitted stays queued, and is
+    // applied once its admission ends (after BADM): it stops the request if it goes on in the slot.  The rest (a
+    // bad index, an idle slot whose request is over) are dropped, so a late BSTOP never stops the next request
+    // admitted into that slot.
     const auto drain_bstop_active = [&]() {
         for (const std::string& l : lines.take_if("BSTOP ", [&](const std::string& s) {
                  const int b = std::atoi(s.c_str() + 6);
-                 return b >= 0 && b < (int) slots.size() && b != admit && slots[(size_t) b].active;
+                 return !(b >= 0 && b < (int) slots.size() && b == admit);
              })) {
             const int b = std::atoi(l.c_str() + 6);
-            slots[(size_t) b].stop = true;
+            if (b >= 0 && b < (int) slots.size() && slots[(size_t) b].active) slots[(size_t) b].stop = true;
         }
     };
     const auto trace_prefill_chunk = [&](int64_t at, int64_t total) {
@@ -2951,6 +3012,7 @@ int serve(Session& ss) {
         ss.piece_calls = writing() ? 1 : kPiece;
         ss.piece_max_tokens = ss.prefill_slice.next_chunk(engine.max_rows(), writing(), all_cached_now());
         if (traced_between) {
+            flush_batch_decode_window(true);
             // The next prompt segment starts after the decode burst, with fresh counters and time.
             pp_prev_st = engine.stats();
             pp_chunk_t0 = Clock::now();
@@ -2972,14 +3034,16 @@ int serve(Session& ss) {
             ss.maybe_shrink_host_ram(false);
             continue;
         }
+        // a command can read a prompt or wait: the batch steps' trace window ends before it
+        if (ss.trace_events && !line.empty()) flush_batch_decode_window(true);
         std::vector<int32_t> bin_ids = lines.take_last_ids();
         if (line == "QUIT") break;
         if (line.empty()) continue;
         // BSTOP <slot>: the slot ends with its next token.  BYIELD: a long read gives way to a shorter one in the
         // other engine only; this one reads it to its end.
-        if (line.rfind("BSTOP ", 0) == 0) {
+        if (line.rfind("BSTOP ", 0) == 0) {   // (for an idle slot: dropped; its admission starts it afresh)
             const int b = std::atoi(line.c_str() + 6);
-            if (b >= 0 && b < (int) slots.size()) slots[(size_t) b].stop = true;
+            if (b >= 0 && b < (int) slots.size() && slots[(size_t) b].active) slots[(size_t) b].stop = true;
             continue;
         }
         if (line.rfind("BYIELD", 0) == 0) continue;
@@ -3431,12 +3495,14 @@ int serve(Session& ss) {
                       }
                     };
                 }
+                // the answer's tokens: generate() flushes after each one it shows on its own and once after the
+                // tokens a verify step accepts, before the answer can end
+                const std::function<void()> flush_stdout = []() { std::fflush(stdout); };
                 r = ss.generate(
                     ids, pictures, pad, turn_at, max_new, s, lines.stop,
                     [&](int32_t t) {
                         first = t;
                         std::printf("T %d\n", (int) t);
-                        std::fflush(stdout);
                     },
                     [&](int64_t at, int64_t total, double ms, bool first) {
                         if (first) {
@@ -3456,7 +3522,7 @@ int serve(Session& ss) {
                         std::fflush(stdout);
                     },
                     (slots.empty() || req_prefill_only) ? nullptr : &between, req_prefill_only, prefix_at,
-                    resumed_yielded_unread, capture_prefix ? &capture_prefix : nullptr);
+                    resumed_yielded_unread, capture_prefix ? &capture_prefix : nullptr, &flush_stdout);
                 co_ok = ss.co_done;
                 ss.co_read.clear();
                 pictures.release_views();
@@ -3559,6 +3625,8 @@ int serve(Session& ss) {
             }
             std::printf("BADM %d %d\n", admit, goes_on ? 1 : 0);
             std::fflush(stdout);
+            admit = -1;
+            drain_bstop_active();   // a BSTOP that came while it was admitted stops it now (or is dropped)
         }
         // The BCO prompts read with this one: their last tokens in one step, so that each slot holds its whole prompt
         // and the logits of its first token (Slot::first).  Each on its own in its BGEN took 14 ms of Qwen3.6 at
@@ -3899,7 +3967,10 @@ void usage() {
                  "  --ple-direct           opt-in: read a qwen4exp PLE n-gram table's rows straight from disk through the\n"
                  "                         Direct n-gram row reader the Flash Next engine uses (unbuffered reads / F_NOCACHE\n"
                  "                         on macOS, a ~100 MB row cache sized by STRATA_PLE_CACHE_ROWS, SSD keep-alive) in\n"
-                 "                         place of a host map of its file\n"
+                 "                         place of a host map of its file (also STRATA_PLE_DIRECT=1)\n"
+                 "  --ple-mmap             map the qwen4exp PLE table on host (the default; also STRATA_PLE_DIRECT=0).\n"
+                 "                         STRATA_PLE_DIRECT=auto: the direct reader when host RAM is under the\n"
+                 "                         table plus 8 GiB, else the map.  A flag overrides the variable\n"
                  "  --ple-gguf PATH        opt-in: take a qwen4exp PLE n-gram table (per_layer_token_embd.weight) from\n"
                  "                         this GGUF instead of the model shards (format and width read from the file)\n"
                  "  --kv fmt               the K and V attention caches' format, opt-in: fp16 (default,\n"
@@ -4168,6 +4239,14 @@ int main(int argc, char** argv) {
         o.batch_mtp_mode = m;
         o.batch_mtp = m != BatchMtpMode::kOff;
     }
+    if (const char* v = std::getenv("STRATA_PLE_DIRECT"); v && *v) {   // --ple-direct / --ple-mmap override it
+        std::string m(v);
+        for (char& c : m) c = (char) std::tolower((unsigned char) c);
+        if (m == "1" || m == "on" || m == "true") o.ple_direct = 1;
+        else if (m == "0" || m == "off" || m == "false") o.ple_direct = 0;
+        else if (m == "auto") o.ple_direct = -1;
+        else std::fprintf(stderr, "strata-poly: STRATA_PLE_DIRECT=%s: expected 0, 1 or auto; the table is mapped\n", v);
+    }
     if (const char* v = std::getenv("STRATA_BATCH_MTP_MAX_SEQS"); v && *v) {
         char* end = nullptr;
         const long n = std::strtol(v, &end, 10);
@@ -4293,7 +4372,8 @@ int main(int argc, char** argv) {
             }
             o.basinkv_beta = x;
         }
-        else if (a == "--ple-direct") o.ple_direct = true;
+        else if (a == "--ple-direct") o.ple_direct = 1;
+        else if (a == "--ple-mmap") o.ple_direct = 0;
         else if (a == "--ple-gguf") o.ple_gguf = val();
         else if (a == "--kv") {
             const std::string fmt = val();
@@ -4756,6 +4836,7 @@ int main(int argc, char** argv) {
         }
         Session ss(engine, eos, cache, lookup);
         engine.set_host_min_free_bytes(ss.ram_policy ? ss.ram_policy->soft_floor_bytes() : 0);
+        engine.warn_host_ram_config();
         ss.pinned = pinned;
         ss.pin_dir = pin_dir;
         ss.trace_events = want_trace_events;

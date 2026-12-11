@@ -621,4 +621,16 @@ with tempfile.TemporaryDirectory() as tmp:
     _, cons_err = run(q4_path, '--cache-bias', '0.5', '--cache-bias-from-rank', '1', '--consensus-bias', '0.5', env=cb_env)
     assert 'batch-consensus routing 0.50 (from rank 1)' in cons_err, cons_err
 
-print('Metal defaults: effective settings, explicit equivalence, STRATA_METAL_WHOLE_CHUNK, opt-outs, qwen4exp dense-requant, cache-bias, snap-dtype, auto-window, partial-window, tail-renorm, cache-bias-from-rank and consensus routing')
+    # --ram-experts-mib -1 on tight unified memory: a warning only (partial cache), none when every expert is cached
+    # or without the flag
+    ram_env = dict(os.environ, STRATA_GPU_EXPERTS='2')
+    ram_warn = 'warning: --ram-experts-mib -1 maps'
+    out_ram, e_ram = run(q4_path, '--ram-experts-mib', '-1', '--conversation-cache-min-free-mib', '2000000', env=ram_env)
+    assert ram_warn in e_ram, e_ram
+    out_ram_auto, e_ram_auto = run(q4_path, '--conversation-cache-min-free-mib', '2000000', env=ram_env)
+    assert ram_warn not in e_ram_auto, e_ram_auto
+    assert out_ram == out_ram_auto
+    _, e_ram_all = run(q4_path, '--ram-experts-mib', '-1', '--conversation-cache-min-free-mib', '2000000')
+    assert ram_warn not in e_ram_all, e_ram_all
+
+print('Metal defaults: effective settings, explicit equivalence, STRATA_METAL_WHOLE_CHUNK, opt-outs, qwen4exp dense-requant, cache-bias, snap-dtype, auto-window, partial-window, tail-renorm, cache-bias-from-rank, consensus routing and the --ram-experts-mib -1 warning')

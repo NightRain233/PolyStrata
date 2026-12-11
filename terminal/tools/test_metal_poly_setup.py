@@ -1090,12 +1090,14 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
 
         p48_q4 = self._plan('Apple M4 Max', 48, 'qwen4', 'UD-Q4_K_XL', context=8192, parallel=1, profile='fast')
         self.assertEqual(p48_q4['regime'], 'all_cached')
+        self.assertIn('--kv-whole', p48_q4['args'])
+        self.assertEqual(P.flag_value(p48_q4['args'], '--conversation-cache-mib'), '2048')
+        self.assertEqual(p48_q4['cfg_updates'].get('effort_position'), 'end')
         for absent in ('--ple-direct', '--defer-rank', '--basinkv', '--dense-requant', '--cache-bias',
-                       '--prefill-cache-bias', '--prefill-cache-bias-max', '--conversation-cache-mib',
+                       '--prefill-cache-bias', '--prefill-cache-bias-max',
                        '--snap-dtype', '--window'):
             self.assertNotIn(absent, p48_q4['args'])
         self.assertNotIn('reasoning_budget_tokens', p48_q4['cfg_updates'])
-        self.assertNotIn('effort_position', p48_q4['cfg_updates'])
 
     def test_64gb_to_256gb_high_ram_macs_stay_clean_even_in_fast_mode(self):
         cases = [
@@ -1108,15 +1110,22 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
         ]
         for chip, ram, model, expect_ple in cases:
             with self.subTest(chip=chip, ram=ram, model=model):
+                exp_conv = '8192' if ram >= 96 else '2048'
                 p_single = self._plan(chip, ram, 'qwen4', model, context=32768, parallel=1, profile='fast')
                 self.assertEqual(p_single['regime'], 'all_cached')
                 self.assertEqual('--ple-direct' in p_single['args'], expect_ple)
+                self.assertIn('--kv-whole', p_single['args'])
+                self.assertEqual(P.flag_value(p_single['args'], '--conversation-cache-mib'), exp_conv)
+                self.assertEqual(p_single['cfg_updates'].get('effort_position'), 'end')
                 for absent in ('--basinkv', '--defer-rank', '--window', '--cache-bias', '--dense-requant',
                                '--conversation-cache-min-free-mib'):
                     self.assertNotIn(absent, p_single['args'])
 
                 p_batch = self._plan(chip, ram, 'qwen4', model, context=32768, parallel=4, profile='fast')
                 self.assertEqual(p_batch['regime'], 'all_cached')
+                self.assertIn('--kv-whole', p_batch['args'])
+                self.assertEqual(P.flag_value(p_batch['args'], '--conversation-cache-mib'), exp_conv)
+                self.assertEqual(p_batch['cfg_updates'].get('effort_position'), 'end')
                 self.assertEqual(P.flag_value(p_batch['args'], '--batch-mtp'), 'auto')
                 self.assertEqual(P.flag_value(p_batch['args'], '--shared-prefix-mib'), '4096')
                 self.assertNotIn('--snap-dtype', p_batch['args'])
@@ -1304,11 +1313,74 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
         self.assertEqual((t32['tier'], t32['basinkv_pool_mib'], t32['min_free_mib'], t32['swap_adaptive']),
                          ('24-36GB', 768, 2560, False))
 
-        for ram in (48, 64, 128):
+        for ram in (48, 64):
             t = P.recommend_linger_tier(ram)
-            self.assertEqual((t['tier'], t['mode'], t['context'], t['parallel'], t['kv'], t['lossless'],
-                              t['snap_dtype'], t['shared_prefix_mib'], t['min_free_mib'], t['swap_adaptive']),
-                             ('>=48GB', 'linger-lossless-batch2', 32768, 2, 'q8_0', True, None, 1024, 2560, False))
+            self.assertEqual((t['tier'], t['mode'], t['context'], t['parallel'], t['max_active_decode'],
+                              t['decode_quantum'], t['kv'], t['kv_whole'], t['lossless'], t['snap_dtype'],
+                              t['conversation_cache_mib'], t['shared_prefix_mib'], t['min_free_mib'],
+                              t['swap_adaptive'], t['reasoning_budget_tokens']),
+                             ('48-95GB', 'linger-lossless-batch4', 65536, 4, 4, 8, 'q8_0', True, True, None,
+                              2048, 2048, 2560, False, 0))
+
+        for ram in (96, 128, 256):
+            t = P.recommend_linger_tier(ram)
+            self.assertEqual((t['tier'], t['mode'], t['context'], t['parallel'], t['max_active_decode'],
+                              t['decode_quantum'], t['kv'], t['kv_whole'], t['lossless'], t['snap_dtype'],
+                              t['conversation_cache_mib'], t['shared_prefix_mib'], t['min_free_mib'],
+                              t['swap_adaptive'], t['effort_position'], t['reasoning_budget_tokens']),
+                             ('>=96GB', 'linger-flagship-batch8', 131072, 8, 8, 16, 'q8_0', True, True, None,
+                              8192, 8192, 2560, False, 'end', 0))
+
+    def test_setup_mac_qwen4_default_model_and_context_by_ram(self):
+        from contextlib import ExitStack
+        fam = M.S.QWEN4_FAMILIES['qwen4']
+        cases = [
+            (16.0, 'Apple M4', 'UD-IQ2_XS', 8192),
+            (24.0, 'Apple M4', 'UD-IQ2_XS', 8192),
+            (32.0, 'Apple M4 Pro', 'UD-Q3_K_XL', 32768),
+            (48.0, 'Apple M4 Max', 'UD-Q4_K_XL', 32768),
+            (64.0, 'Apple M4 Max', 'UD-Q4_K_XL', 32768),
+            (96.0, 'Apple M5 Max', 'UD-Q4_K_XL', 131072),
+            (256.0, 'Apple M5 Ultra', 'UD-Q4_K_XL', 131072),
+        ]
+        for ram_gb, chip, want_model, want_ctx in cases:
+            with self.subTest(ram_gb=ram_gb), tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+                root = Path(tmp)
+                for i in range(1, M.S.model_shards(fam, want_model) + 1):
+                    (root / M.S.model_file(fam, want_model, i)).write_bytes(b'fixture')
+                def patch(obj, name, **kw):
+                    return stack.enter_context(mock.patch.object(obj, name, **kw))
+                patch(M, 'ROOT', new=root)
+                patch(M.S, '_CONTROL_HOME', new=root)
+                patch(M.S, 'feed_models_setup')
+                patch(M, 'mac_configs', return_value=[])
+                patch(M, 'mac_info', return_value={'chip': chip, 'ram_gb': ram_gb, 'macos': '26.0',
+                                                   'arm64': True, 'clt': '/tools', 'perf_cores': 12, 'eff_cores': 4})
+                patch(M.S, 'data_folder', return_value=(root, []))
+                patch(M.S, 'free_gb', return_value=500.0)
+                patch(M.S, 'pip_install')
+                patch(M.S, 'llama_override', return_value=root / 'llama')
+                patch(M, 'build_engine', return_value=root / 'strata-poly')
+                patch(M.S, 'download', side_effect=AssertionError('download'))
+                patch(M.S, 'done', return_value=True)
+                patch(M.S, 'verify_sha256')
+                patch(M.S, 'check_shards')
+                patch(M.S, 'run')
+                patch(M.S, 'find_in', return_value=None)
+                patch(M.shutil, 'copyfile')
+                patch(M.S, 'write_run_script', return_value=root / 'run.sh')
+                patch(M, 'start', side_effect=AssertionError('start'))
+                patch(P, 'read_headers', return_value=([qwen4_header(draft=True, has_ple=True)], None))
+                for fn in ('say', 'ok', 'step', 'warn'):
+                    patch(M.S, fn)
+
+                rc = M.main(['--family', 'qwen4', '--gguf-dir', str(root), '--yes', '--no-start',
+                             '--no-download-models', '--vision', 'no'])
+                self.assertEqual(rc, 0)
+                cfg_file = root / f'strata-{fam["tag"]}{want_model.lower()}.json'
+                self.assertTrue(cfg_file.is_file(), f'expected {cfg_file.name}')
+                cfg = json.loads(cfg_file.read_text(encoding='utf-8'))
+                self.assertEqual(P.flag_value(cfg['args'], '--max-context'), str(want_ctx))
 
         for ram in (16, 18, 24, 32, 48, 64, 128):
             with self.subTest(ram_gb=ram):
