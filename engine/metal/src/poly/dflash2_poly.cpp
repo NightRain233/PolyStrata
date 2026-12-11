@@ -6,6 +6,7 @@
 //   - Zero-copy reuse of target output.weight LM head via strata::kernels::native_mmvq.
 //   - Full single-stream Metal ICB graph capture for n_new = 0..8.
 #include "dflash2_poly.hpp"
+#include "qwen4_ple_mtp.hpp"
 
 #include "launch.hpp"
 #include "strata/gpu/metal.hpp"
@@ -443,22 +444,34 @@ struct DFlash2Drafter::Impl {
     uint8_t* dhead = nullptr;
 
     cudaStream_t cs = nullptr;
+    cudaStream_t commit_cs = nullptr;
+    cudaEvent_t ev_commit_done = nullptr;
     cudaEvent_t ev_a = nullptr;
     cudaEvent_t ev_b = nullptr;
     bool timing = false;
     bool ctx_pending = false;
+    bool early_inflight = false;
     bool launched = false;
     Clock::time_point launch_t0{};
 
     cudaGraphExec_t exec[kMaxRows + 1] = {};
     const float* graph_taps = nullptr;
+    cudaGraphExec_t commit_exec[kMaxRows + 1] = {};
+    const float* commit_taps = nullptr;
+    cudaGraphExec_t fused_exec[kMaxRows + 1] = {};
+    const float* fused_taps = nullptr;
 
     int32_t* d_meta = nullptr;
     int32_t* h_meta = nullptr;
     int32_t* m_meta = nullptr;
+    int32_t* d_cmeta = nullptr;
+    int32_t* h_cmeta = nullptr;
+    int32_t* m_cmeta = nullptr;
     int32_t* h_out = nullptr;
     int32_t* out_tok = nullptr;
     float* out_prob = nullptr;
+    int32_t* h_acc = nullptr;
+    int32_t* d_acc = nullptr;
 
     float* landing = nullptr;
     float* kring[8] = {};
@@ -496,6 +509,20 @@ struct DFlash2Drafter::Impl {
             }
         }
         graph_taps = nullptr;
+        for (auto& e : commit_exec) {
+            if (e) {
+                cudaGraphExecDestroy(e);
+                e = nullptr;
+            }
+        }
+        commit_taps = nullptr;
+        for (auto& e : fused_exec) {
+            if (e) {
+                cudaGraphExecDestroy(e);
+                e = nullptr;
+            }
+        }
+        fused_taps = nullptr;
     }
 
     void free_ctx_batch() {
@@ -516,6 +543,8 @@ struct DFlash2Drafter::Impl {
 
     void release_all() {
         if (device < 0) return;
+        if (commit_cs) cudaStreamSynchronize(commit_cs);
+        early_inflight = false;
         if (cs) cudaStreamSynchronize(cs);
         drop_graphs();
         free_ctx_batch();
@@ -527,7 +556,10 @@ struct DFlash2Drafter::Impl {
         fr(dhead); dhead = nullptr;
         fr(d_meta); d_meta = nullptr;
         if (h_meta) { cudaFreeHost(h_meta); h_meta = nullptr; m_meta = nullptr; }
+        fr(d_cmeta); d_cmeta = nullptr;
+        if (h_cmeta) { cudaFreeHost(h_cmeta); h_cmeta = nullptr; m_cmeta = nullptr; }
         if (h_out) { cudaFreeHost(h_out); h_out = nullptr; out_tok = nullptr; out_prob = nullptr; }
+        if (h_acc) { cudaFreeHost(h_acc); h_acc = nullptr; d_acc = nullptr; }
         fr(landing); landing = nullptr;
         for (int l = 0; l < 8; ++l) {
             fr(kring[l]); kring[l] = nullptr;
@@ -552,6 +584,8 @@ struct DFlash2Drafter::Impl {
             logits = topval = hsel = nullptr;
         toptok = nullptr;
         topscratch = nullptr;
+        if (commit_cs) { cudaStreamDestroy(commit_cs); commit_cs = nullptr; }
+        if (ev_commit_done) { cudaEventDestroy(ev_commit_done); ev_commit_done = nullptr; }
         if (cs) { cudaStreamDestroy(cs); cs = nullptr; }
         if (ev_a) { cudaEventDestroy(ev_a); ev_a = nullptr; }
         if (ev_b) { cudaEventDestroy(ev_b); ev_b = nullptr; }
@@ -564,15 +598,18 @@ struct DFlash2Drafter::Impl {
 
     ~Impl() { release_all(); }
 
-    void launch_copy_meta(cudaStream_t st) {
+    void launch_copy_meta_pair(int32_t* dst, const int32_t* src, cudaStream_t st) {
         Df2Args a;
-        a.p[0] = d_meta;
-        a.p[1] = m_meta;
+        a.p[0] = dst;
+        a.p[1] = src;
         a.n[0] = 32;
         const gpu::metal::Access modes[2] = {gpu::metal::Access::W, gpu::metal::Access::R};
         const size_t sizes[2] = {128, 128};
         run_df2("df2_copy_i32", a, st, {1, 1, 1}, 32, {a.p, 2, true, nullptr, modes, sizes});
     }
+
+    void launch_copy_meta(cudaStream_t st) { launch_copy_meta_pair(d_meta, m_meta, st); }
+    void launch_copy_cmeta(cudaStream_t st) { launch_copy_meta_pair(d_cmeta, m_cmeta, st); }
 
     void launch_rope_table(const int32_t* pos_dev, int rows, float* table_dev, cudaStream_t st) {
         Df2Args a;
@@ -857,8 +894,10 @@ struct DFlash2Drafter::Impl {
     }
 
     bool record_context_kv(int n, const float* h_in, const uint8_t* xq_in, const float* xd_in, const int32_t* pos,
-                           const float* rt, float* kc_buf, float* vc_buf, cudaStream_t st, std::string& err) {
+                           const float* rt, float* kc_buf, float* vc_buf, cudaStream_t st, std::string& err,
+                           const int32_t* epoch_dev = nullptr) {
         try {
+            const int32_t* ep = epoch_dev ? epoch_dev : (d_meta + 18);
             const size_t kv_ring_b = size_t(kRing) * size_t(cfg.num_kv_heads) * size_t(kHd) * 4u;
             const size_t kv_b = size_t(n) * size_t(cfg.num_kv_heads) * size_t(kHd) * 4u;
             for (int l = 0; l < cfg.num_layers; ++l) {
@@ -876,7 +915,7 @@ struct DFlash2Drafter::Impl {
                 a.p[5] = kring[l];
                 a.p[6] = vring[l];
                 a.p[7] = (l == 0) ? tag : nullptr;
-                a.p[8] = d_meta + 18;
+                a.p[8] = ep;
                 a.n[0] = kRing;
                 a.n[1] = cfg.num_kv_heads;
                 a.f[0] = cfg.rms_norm_eps;
@@ -897,22 +936,27 @@ struct DFlash2Drafter::Impl {
         return true;
     }
 
-    bool record_context(const float* taps, int n, cudaStream_t st, std::string& err, bool do_rope) {
+    bool record_context_with_meta(const float* taps, int n, const int32_t* meta_dev, cudaStream_t st, std::string& err,
+                                  bool do_rope) {
         try {
             const int tap_n = (int) cfg.tap_layers.size() * cfg.hidden_size;
             const bool bf16 = (wquant == WeightQuant::kBF16);
-            if (do_rope) launch_rope_table(d_meta + 0, n, rt_ctx, st);
+            if (do_rope) launch_rope_table(meta_dev + 0, n, rt_ctx, st);
             if (!bf16) launch_quant_rows(taps, tap_n, xqc, xdc, n, st);
             const MatSlot* fcm[1] = {&fc_w};
             float* fco[1] = {fcy};
             launch_gemm(fcm, fco, 1, taps, xqc, xdc, n, st);
             launch_rms_quant(fcy, hidden_norm, bf16 ? hctx : nullptr, cfg.hidden_size, cfg.rms_norm_eps,
                              bf16 ? nullptr : xqc, bf16 ? nullptr : xdc, n, st);
-            return record_context_kv(n, hctx, xqc, xdc, d_meta + 0, rt_ctx, kc, vc, st, err);
+            return record_context_kv(n, hctx, xqc, xdc, meta_dev + 0, rt_ctx, kc, vc, st, err, meta_dev + 18);
         } catch (const std::exception& e) {
             err = e.what();
             return false;
         }
+    }
+
+    bool record_context(const float* taps, int n, cudaStream_t st, std::string& err, bool do_rope) {
+        return record_context_with_meta(taps, n, d_meta, st, err, do_rope);
     }
 
     bool record_block(cudaStream_t st, std::string& err, bool do_rope) {
@@ -1151,6 +1195,76 @@ struct DFlash2Drafter::Impl {
         }
         cudaGraphDestroy(graph);
         cudaGraphUpload(exec[n_new], cs);
+        cudaStreamSynchronize(cs);
+        return true;
+    }
+
+    bool capture_commit_graph(int n, const float* taps, std::string& err) {
+        if (n < 1 || n > kMaxRows) return false;
+        if (commit_exec[n] && commit_taps == taps) return true;
+        if (commit_taps != taps) {
+            for (auto& e : commit_exec) {
+                if (e) {
+                    cudaGraphExecDestroy(e);
+                    e = nullptr;
+                }
+            }
+            commit_taps = taps;
+        }
+        if (cudaStreamBeginCapture(commit_cs, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+            err = "dflash2_poly: commit cudaStreamBeginCapture failed";
+            return false;
+        }
+        launch_copy_cmeta(commit_cs);
+        const bool ok = record_context_with_meta(taps, n, d_cmeta, commit_cs, err, true);
+        cudaGraph_t graph = nullptr;
+        const cudaError_t ce = cudaStreamEndCapture(commit_cs, &graph);
+        if (!ok) {
+            if (graph) cudaGraphDestroy(graph);
+            return false;
+        }
+        if (ce != cudaSuccess || cudaGraphInstantiate(&commit_exec[n], graph, 0) != cudaSuccess) {
+            if (graph) cudaGraphDestroy(graph);
+            err = std::string("dflash2_poly: commit graph capture failed: ") + cudaGetErrorString(ce);
+            return false;
+        }
+        cudaGraphDestroy(graph);
+        cudaGraphUpload(commit_exec[n], commit_cs);
+        cudaStreamSynchronize(commit_cs);
+        return true;
+    }
+
+    bool capture_fused_graph(int t, const float* taps, std::string& err) {
+        if (t < 1 || t > kMaxRows) return false;
+        if (fused_exec[t] && fused_taps == taps) return true;
+        if (fused_taps != taps) {
+            for (auto& e : fused_exec) {
+                if (e) {
+                    cudaGraphExecDestroy(e);
+                    e = nullptr;
+                }
+            }
+            fused_taps = taps;
+        }
+        if (cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+            err = "dflash2_poly: fused cudaStreamBeginCapture failed";
+            return false;
+        }
+        launch_rope_table(d_meta, 2 * kMaxRows, rt_ctx, cs);
+        const bool ok = record_context_with_meta(taps, t, d_meta, cs, err, false) && record_block(cs, err, false);
+        cudaGraph_t graph = nullptr;
+        const cudaError_t ce = cudaStreamEndCapture(cs, &graph);
+        if (!ok) {
+            if (graph) cudaGraphDestroy(graph);
+            return false;
+        }
+        if (ce != cudaSuccess || cudaGraphInstantiate(&fused_exec[t], graph, 0) != cudaSuccess) {
+            if (graph) cudaGraphDestroy(graph);
+            err = std::string("dflash2_poly: fused graph capture failed: ") + cudaGetErrorString(ce);
+            return false;
+        }
+        cudaGraphDestroy(graph);
+        cudaGraphUpload(fused_exec[t], cs);
         cudaStreamSynchronize(cs);
         return true;
     }
@@ -1424,8 +1538,9 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
     blob_bytes = align256(blob_bytes);
 
     impl_->device = device;
-    if (cudaStreamCreate(&impl_->cs) != cudaSuccess) {
-        err = "dflash2_poly: failed creating Metal stream";
+    if (cudaStreamCreate(&impl_->cs) != cudaSuccess || cudaStreamCreate(&impl_->commit_cs) != cudaSuccess ||
+        cudaEventCreateWithFlags(&impl_->ev_commit_done, cudaEventDisableTiming) != cudaSuccess) {
+        err = "dflash2_poly: failed creating Metal streams/events";
         impl_->release_all();
         return false;
     }
@@ -1621,6 +1736,7 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
     const int n_tiles = C.num_kv_heads * ((C.num_heads / C.num_kv_heads) / 4);
 
     bool ok = dev_alloc(&impl_->d_meta, 32) &&
+              dev_alloc(&impl_->d_cmeta, 32) &&
               dev_alloc(&impl_->xq_head, kernels::native_q8_1_bytes(N, kMaxRows) + 4096) &&
               dev_alloc(&impl_->xqp, B * max_k_act + 4096) &&
               dev_alloc(&impl_->xdp, B * (max_k_act / 32) + 64) &&
@@ -1674,6 +1790,13 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
     }
     impl_->h_meta = static_cast<int32_t*>(hd);
     impl_->m_meta = static_cast<int32_t*>(dd);
+    if (!alloc_mapped(32 * sizeof(int32_t), &hd, &dd)) {
+        err = "dflash2_poly: mapped commit meta allocation failed";
+        impl_->release_all();
+        return false;
+    }
+    impl_->h_cmeta = static_cast<int32_t*>(hd);
+    impl_->m_cmeta = static_cast<int32_t*>(dd);
     if (!alloc_mapped(64 * sizeof(int32_t), &hd, &dd)) {
         err = "dflash2_poly: mapped output allocation failed";
         impl_->release_all();
@@ -1682,6 +1805,13 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
     impl_->h_out = static_cast<int32_t*>(hd);
     impl_->out_tok = static_cast<int32_t*>(dd);
     impl_->out_prob = reinterpret_cast<float*>(dd) + 16;
+    if (!alloc_mapped(4 * sizeof(int32_t), &hd, &dd)) {
+        err = "dflash2_poly: mapped accept allocation failed";
+        impl_->release_all();
+        return false;
+    }
+    impl_->h_acc = static_cast<int32_t*>(hd);
+    impl_->d_acc = static_cast<int32_t*>(dd);
 
     impl_->rt_blk = impl_->rt_ctx + B * 128;
     impl_->ndraft = C.block_size - 1;
@@ -1885,6 +2015,10 @@ bool DFlash2Drafter::bind_head(const void* head_w_dev, uint32_t head_type, int64
 
 void DFlash2Drafter::reset() {
     if (!impl_->loaded) return;
+    if (impl_->early_inflight) {
+        (void) cudaStreamSynchronize(impl_->commit_cs);
+        impl_->early_inflight = false;
+    }
     if (impl_->ctx_pending) {
         (void) cudaStreamSynchronize(impl_->cs);
         impl_->ctx_pending = false;
@@ -1895,6 +2029,143 @@ void DFlash2Drafter::reset() {
         cudaStreamSynchronize(impl_->cs);
         impl_->epoch = 1;
     }
+}
+
+bool DFlash2Drafter::early_commit_sync(std::string& err) {
+    if (!impl_->early_inflight) return true;
+    if (cudaStreamSynchronize(impl_->commit_cs) != cudaSuccess) {
+        err = std::string("dflash2_poly: early_commit_sync: ") + cudaGetErrorString(cudaGetLastError());
+        impl_->early_inflight = false;
+        return false;
+    }
+    impl_->early_inflight = false;
+    return true;
+}
+
+void DFlash2Drafter::wait_early_commit(void* stream) {
+    if (!impl_->early_inflight || !impl_->ev_commit_done) return;
+    (void) cudaStreamWaitEvent(static_cast<cudaStream_t>(stream), impl_->ev_commit_done, 0);
+}
+
+bool DFlash2Drafter::warm_commit(std::string& err) {
+    if (!impl_->loaded || !impl_->commit_cs || !impl_->landing) {
+        err = "dflash2_poly: warm_commit requires loaded drafter";
+        return false;
+    }
+    if (!early_commit_sync(err) || !context_wait(err)) return false;
+    for (int i = 0; i < kMaxRows; ++i) impl_->h_cmeta[i] = i;
+    impl_->h_cmeta[18] = impl_->epoch;
+    if (impl_->graphs_on) {
+        for (int n = 1; n <= kMaxRows; ++n) {
+            if (!impl_->capture_commit_graph(n, impl_->landing, err)) return false;
+        }
+    }
+    reset();
+    return true;
+}
+
+bool DFlash2Drafter::commit_after(void* ev_after, const float* taps_dev, int n, int64_t pos0, std::string& err) {
+    if (!impl_->loaded || !impl_->commit_cs) {
+        err = "dflash2_poly: commit_after requires loaded drafter";
+        return false;
+    }
+    if (n < 1 || n > kMaxRows || !taps_dev || pos0 < 0) {
+        err = "dflash2_poly: invalid commit_after arguments";
+        return false;
+    }
+    if (!impl_->cfg.use_sliding_window && pos0 + n > kRing) {
+        err = "dflash2_poly: context length exceeds ring capacity";
+        return false;
+    }
+    if (!early_commit_sync(err)) return false;
+    if (!context_wait(err)) return false;
+    if (ev_after) {
+        const cudaError_t we = cudaStreamWaitEvent(impl_->commit_cs, static_cast<cudaEvent_t>(ev_after), 0);
+        if (we != cudaSuccess) {
+            err = std::string("dflash2_poly: commit_after wait: ") + cudaGetErrorString(we);
+            return false;
+        }
+    }
+    for (int i = 0; i < kMaxRows; ++i) impl_->h_cmeta[i] = (i < n) ? (int32_t) (pos0 + i) : -1;
+    impl_->h_cmeta[18] = impl_->epoch;
+    if (impl_->graphs_on && impl_->commit_exec[n] && impl_->commit_taps == taps_dev) {
+        const cudaError_t le = cudaGraphLaunch(impl_->commit_exec[n], impl_->commit_cs);
+        if (le != cudaSuccess) {
+            err = std::string("dflash2_poly: commit graph launch: ") + cudaGetErrorString(le);
+            return false;
+        }
+    } else {
+        impl_->launch_copy_cmeta(impl_->commit_cs);
+        if (!impl_->record_context_with_meta(taps_dev, n, impl_->d_cmeta, impl_->commit_cs, err, true)) return false;
+    }
+    const cudaError_t re = cudaEventRecord(impl_->ev_commit_done, impl_->commit_cs);
+    if (re != cudaSuccess) {
+        err = std::string("dflash2_poly: commit event record: ") + cudaGetErrorString(re);
+        return false;
+    }
+    impl_->early_inflight = true;
+    return true;
+}
+
+bool DFlash2Drafter::has_device_embed() const {
+    return impl_->bound_embed && impl_->embed_kind != Impl::EmbedKind::kHostFn;
+}
+
+bool DFlash2Drafter::draft_fused_after_window(const float* taps_dev, int t, const void* d_picks,
+                                              const int32_t* d_win_tok, int64_t pos0, void* target_stream,
+                                              std::string& err) {
+    if (!loaded() || !bound() || !has_device_embed()) {
+        err = "dflash2_poly: fused draft requires device-side token embedding";
+        return false;
+    }
+    if (t < 1 || t > kMaxRows || !taps_dev || !d_picks || !d_win_tok || pos0 < 0 || !target_stream) {
+        err = "dflash2_poly: invalid fused draft arguments";
+        return false;
+    }
+    if (!impl_->cfg.use_sliding_window && pos0 + t > kRing) {
+        err = "dflash2_poly: fused context exceeds ring capacity";
+        return false;
+    }
+    if (!context_wait(err)) return false;
+    wait_early_commit(target_stream);
+    if (impl_->graphs_on && (!impl_->fused_exec[t] || impl_->fused_taps != taps_dev)) {
+        // Pre-capture on idle drafter stream cs before queuing on target_stream.
+        if (!early_commit_sync(err)) return false;
+        if (!impl_->capture_fused_graph(t, taps_dev, err)) return false;
+    }
+    q4_df2_eval_accept(static_cast<const Likeliest*>(d_picks), d_win_tok, impl_->d_meta, impl_->d_acc, t, pos0,
+                       impl_->epoch, impl_->cfg.mask_token_id, target_stream);
+    cudaStream_t tst = static_cast<cudaStream_t>(target_stream);
+    if (impl_->graphs_on && impl_->fused_exec[t] && impl_->fused_taps == taps_dev) {
+        const cudaError_t le = cudaGraphLaunch(impl_->fused_exec[t], tst);
+        if (le != cudaSuccess) {
+            err = std::string("dflash2_poly: fused graph launch: ") + cudaGetErrorString(le);
+            return false;
+        }
+    } else {
+        impl_->launch_rope_table(impl_->d_meta, 2 * kMaxRows, impl_->rt_ctx, tst);
+        if (!impl_->record_context_with_meta(taps_dev, t, impl_->d_meta, tst, err, false)) return false;
+        if (!impl_->record_block(tst, err, false)) return false;
+    }
+    ++rounds;
+    return true;
+}
+
+void DFlash2Drafter::read_fused_draft(int32_t* drafts, float* probs, int* right_out, int32_t* anchor_out) {
+    impl_->early_inflight = false;
+    const float* hp = reinterpret_cast<const float*>(impl_->h_out) + 16;
+    const int k_max = impl_->cfg.block_size - 1;
+    for (int i = 0; i < k_max; ++i) {
+        if (i < impl_->ndraft) {
+            if (drafts) drafts[i] = impl_->h_out[i];
+            if (probs) probs[i] = hp[i];
+        } else {
+            if (drafts) drafts[i] = 0;
+            if (probs) probs[i] = 0.0f;
+        }
+    }
+    if (right_out && impl_->h_acc) *right_out = impl_->h_acc[0];
+    if (anchor_out && impl_->h_acc) *anchor_out = impl_->h_acc[1];
 }
 
 bool DFlash2Drafter::context_wait(std::string& err) {
@@ -1920,6 +2191,7 @@ bool DFlash2Drafter::context_async(const float* taps_dev, int64_t n, int64_t pos
         err = "dflash2_poly: context_async supports at most 8 rows";
         return false;
     }
+    if (!early_commit_sync(err)) return false;
     if (!context_wait(err)) return false;
     for (int i = 0; i < (int) n; ++i) impl_->h_meta[i] = (int32_t) (pos0 + i);
     impl_->h_meta[18] = impl_->epoch;
@@ -1937,6 +2209,7 @@ bool DFlash2Drafter::context(const float* taps_dev, int64_t n, int64_t pos0, std
         err = "dflash2_poly: context length exceeds ring capacity with use_sliding_window=false";
         return false;
     }
+    if (!early_commit_sync(err)) return false;
     if (!context_wait(err)) return false;
     const Clock::time_point t0 = Clock::now();
     const int N = impl_->cfg.hidden_size;
@@ -2039,6 +2312,7 @@ bool DFlash2Drafter::draft_launch(const float* taps_dev, int n_new, int64_t pos0
         return false;
     }
     if (!context_wait(err)) return false;
+    wait_early_commit(impl_->cs);
 
     impl_->launch_t0 = Clock::now();
     const int64_t s = pos0 + n_new;
@@ -2104,6 +2378,7 @@ bool DFlash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& er
         err = std::string("dflash2_poly: draft sync: ") + cudaGetErrorString(se);
         return false;
     }
+    impl_->early_inflight = false;
     const float* hp = reinterpret_cast<const float*>(impl_->h_out) + 16;
     const int k_max = impl_->cfg.block_size - 1;
     for (int i = 0; i < k_max; ++i) {
@@ -2129,20 +2404,6 @@ bool DFlash2Drafter::draft(const float* taps_dev, int n_new, int64_t pos0, int32
                            float* probs, std::string& err) {
     return draft_launch(taps_dev, n_new, pos0, anchor, err) && draft_finish(drafts, probs, err);
 }
-
-bool DFlash2Drafter::warm_commit(std::string& err) {
-    err = "dflash2_poly: early commit is CUDA/HIP-only";
-    return false;
-}
-
-bool DFlash2Drafter::commit_after(void*, const float*, int, int64_t, std::string& err) {
-    err = "dflash2_poly: early commit is CUDA/HIP-only";
-    return false;
-}
-
-void DFlash2Drafter::wait_early_commit(void*) {}
-
-bool DFlash2Drafter::early_commit_sync(std::string&) { return true; }
 
 void DFlash2Drafter::set_max_drafts(int n) {
     const int lim = impl_->loaded ? (impl_->cfg.block_size - 1) : kMaxDrafts;

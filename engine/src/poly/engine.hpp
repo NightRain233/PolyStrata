@@ -562,6 +562,10 @@ public:
     bool guesses_at_once() const { return next_ ? next_->guesses_at_once() : block_guess_; }
     /// True when the active model family supplies its own block drafter (e.g. DFlash2), independent of all_cached().
     bool has_own_blocks() const { return next_ ? next_->has_own_blocks() : own_blocks(); }
+    /// Opt-in Hybrid DFlash2 (active=1 DFlash2 / active>=2 --batch-mtp) via STRATA_POLY_HYBRID_DF2=1.
+    bool hybrid_df2_active() const { return !next_ && !split_ && hybrid_df2_enabled() && own_blocks(); }
+    /// True when the bound sequence's external block drafter needs a 1-token eval() seed before block drafting.
+    virtual bool df2_needs_seed() const { return false; }
     /// Ask the next greedy window() (with eval_picks()) to fuse GPU accept + draft block before its single sync.
     void fuse_draft_next() { fuse_draft_ = true; }
     virtual bool can_fuse_draft() const { return false; }
@@ -751,6 +755,8 @@ protected:
     virtual void on_keep(int64_t pos0, int n) { (void) pos0; (void) n; }
     virtual void on_keep_replay(bool active) { (void) active; }
     virtual void on_reset() {}
+    virtual void on_before_step(const int* seqs, int n) { (void) seqs; (void) n; }
+    virtual void on_drop_recordings() {}
     /// Whether the model has a top-level output_norm.weight tensor (false for Qwen4, which uses output_hc_*).
     virtual bool has_output_norm() const { return true; }
     /// Width in floats of one row stored in hn_ for the draft block (n_embd_ by default; hc * n_embd_ for Qwen4).
@@ -955,10 +961,17 @@ protected:
     }
     bool moe_left_ = false;
     const float* moe_left_scale_ = nullptr;
-    /// Opt-in single whole-model CUDA graph for full-VRAM decode (STRATA_POLY_FULL_GRAPH=1, default OFF).
+    /// Opt-in single whole-model graph for full-VRAM decode/window (STRATA_POLY_FULL_GRAPH=1, default OFF on Metal/HIP/SYCL).
     static bool full_graph_enabled() noexcept;
     /// Opt-in prefill speedup & Windows pinned-mirror fast path (STRATA_POLY_PREFILL_FAST=1, default OFF).
     static bool prefill_fast_enabled() noexcept;
+    /// Opt-in Hybrid DFlash2 (active=1 DFlash2 / active>=2 --batch-mtp, STRATA_POLY_HYBRID_DF2=1, default OFF).
+    static bool hybrid_df2_enabled() noexcept;
+#if defined(STRATA_GPU_METAL)
+    /// Opt-in zero-copy GPU token_embd gather on >=32 GiB Metal Macs (STRATA_METAL_GPU_EMBED=1, default OFF).
+    static bool metal_gpu_embed_enabled() noexcept;
+    bool metal_zero_blit_picks() const noexcept;
+#endif
     /// True: route_card() always succeeds for this architecture, so full-VRAM passes may pre-arm Layer::card=1
     /// before token 0 instead of recording throwaway per-layer graphs.
     virtual bool card_route_supported() const { return false; }
@@ -974,6 +987,8 @@ protected:
         (void) extra_words;
         return false;
     }
+    /// Architecture readiness guard for try_window_full_graph() (e.g. Qwen4 asserts df2_row_off_ == 0).
+    virtual bool window_full_graph_ready() const { return true; }
     /// False: nothing on the host reads this call's router scores and experts' input (h_rl_, h_x_), so moe_router()
     /// leaves them on the card.
     virtual bool router_rows_to_host(int n) const {
@@ -1185,6 +1200,16 @@ protected:
         (void) t;
         return false;
     }
+    /// Called immediately after window() synchronizes st_ when fuse_draft_after_window() returned true.
+    virtual void on_fused_draft_synced() {}
+    /// Opt-in GPU-chained MTP hook invoked from draft(token, i, &prob) when draft_ && !block_guess_.
+    virtual bool try_mtp_chain_draft(int32_t token, int i, float* prob, int32_t* out_tok) {
+        (void) token;
+        (void) i;
+        (void) prob;
+        (void) out_tok;
+        return false;
+    }
     const Image* image_at(int64_t row) const;
     bool input(int32_t token, int64_t row, float* dst) const;
     void embed_rows(const int32_t* tokens, int64_t pos, int n, float* rows) const;
@@ -1205,6 +1230,7 @@ protected:
     void plan_ahead(Layer& L, int il);
     void run(const int32_t* tokens, int n);
     bool try_eval_full_graph(const int32_t* tokens, bool picks);
+    bool try_window_full_graph(const int32_t* tokens, int t, bool picks, bool want_fuse);
     bool pick_way(int t);
     void took_way(int t, double ms);
     void layer(int il, int n);
@@ -1498,6 +1524,27 @@ protected:
     bool metal_stage_sort_ = false;
     int metal_stagers_ = 4;
     mutable std::vector<StageCopyItem> stage_order_;
+#if defined(STRATA_GPU_METAL)
+    struct MetalNoCopyConsumer {
+        const void** out_ptr = nullptr;
+        const uint8_t* host_ptr = nullptr;
+    };
+    struct MetalNoCopySpan {
+        const uint8_t* shard_base = nullptr;
+        size_t shard_size = 0;
+        void* reg_base = nullptr;
+        size_t reg_len = 0;
+        uintptr_t dev_base = 0;
+        std::vector<MetalNoCopyConsumer> consumers;
+    };
+    std::vector<MetalNoCopySpan> metal_nocopy_spans_;
+    bool metal_register_nocopy(const void** out_ptr, const uint8_t* ptr, size_t payload_bytes, size_t min_free_bytes,
+                               const char* what);
+    void metal_unregister_all_nocopy();
+    const void* d_tok_embd_ = nullptr;   ///< zero-copy GPU view of token_embd.weight (STRATA_METAL_GPU_EMBED=1)
+    int32_t* d_tok_ids_ = nullptr;       ///< device token IDs for GPU gather / fused window accept
+    int32_t* h_tok_ids_ = nullptr;       ///< pinned token IDs staging buffer
+#endif
 #if defined(STRATA_GPU_METAL) && defined(STRATA_HAS_METAL_SME)
     struct SmePrefillEnv {
         bool enabled = false;
@@ -1629,8 +1676,9 @@ protected:
     size_t pass_graph_cap_ = 0;                        ///< 0: unbounded; >0: bounded GraphLru cap on passes_
     void evict_pass_graphs(size_t max_keep);
     double probe_h2d_gbps();
-    std::map<std::vector<int>, void*> full_eval_passes_;  ///< STRATA_POLY_FULL_GRAPH=1: H2D + layers + output + logits
-    bool full_graph_synced_ = false;                      ///< true only immediately after full_eval_passes_ sync_st()
+    std::map<std::vector<int>, void*> full_eval_passes_;     ///< STRATA_POLY_FULL_GRAPH=1: single-graph eval(1)
+    std::map<std::vector<int>, void*> full_window_passes_;   ///< STRATA_POLY_FULL_GRAPH=1: single-graph window(t)
+    bool full_graph_synced_ = false;                         ///< true only immediately after full_*_passes_ sync
     /// step()'s layers and logits recorded as one: by its rows, each row's sequence, guess and head_key()s
     std::map<std::vector<int>, void*> step_passes_;
     /// step_replay()'s recordings: the step that last launched each one (step_no_)
@@ -1775,6 +1823,7 @@ protected:
         std::map<std::vector<int>, void*> passes;
         std::map<std::vector<int>, uint64_t> pass_used;
         std::map<std::vector<int>, void*> full_eval_passes;
+        std::map<std::vector<int>, void*> full_window_passes;
         void* tail = nullptr;
         void* tail_picks = nullptr;
         // A sequence's own fp16 twin of its int8 caches (Gemma 4's --kv int8), and the halves of it that have
@@ -1858,6 +1907,8 @@ protected:
     size_t h_mark_bytes_ = 0;         ///< the size of each of them
     size_t marks_wanted_ = 0;         ///< the most checkpoints after the first that a read has had
     bool in_read_ = false;            ///< true while Engine::read() / read_groups() holds staged mark pointers
+    bool in_co_read_ = false;         ///< true while Engine::read() runs multi-sequence co-reads (n_co > 0)
+    bool slots_table_dirty_ = true;   ///< true whenever L.slot changed since last d_slots_ upload in card_moe()
     bool host_pages_dropped_ = false; ///< latch preventing repeated drop_pages() spam when kept_ is empty
     std::vector<uint8_t> host_dropped_; ///< per (layer, expert): pages dropped by gradual shrink_host_ram()
     void clear_host_dropped(int il, size_t e) {
