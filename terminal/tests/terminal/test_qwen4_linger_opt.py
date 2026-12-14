@@ -481,8 +481,13 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             model_file.write_bytes(b"GGUF")
             cache_dir = Path(td) / "cache"
 
-            def dry_run_full(ram_gb: int, *extra: str) -> tuple[str, dict]:
-                env = {**os.environ, "POLYSTRATA_TEST_RAM_GB": str(ram_gb)}
+            def dry_run_full(
+                ram_gb: int,
+                *extra: str,
+                chip: str = "Apple M4",
+                extra_env: dict[str, str] | None = None,
+            ) -> tuple[str, dict]:
+                env = {**os.environ, "POLYSTRATA_TEST_RAM_GB": str(ram_gb), "POLYSTRATA_TEST_CHIP": chip}
                 for k in (
                     "STRATA_METAL_IQ3S_K1",
                     "STRATA_NEON_DOT_ROWS",
@@ -497,6 +502,8 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                     "STRATA_METAL_MOE_DQ_MIN_ROWS",
                 ):
                     env.pop(k, None)
+                if extra_env:
+                    env.update(extra_env)
                 proc = subprocess.run(
                     ["bash", str(RUN_QWEN4_SH), "--model", str(model_file), "--cache-dir", str(cache_dir),
                      "--dry-run", *extra],
@@ -682,6 +689,30 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             idx = proc_gr0.stdout.index(marker)
             cfg_tr = json.loads(proc_gr0.stdout[proc_gr0.stdout.index("\n", idx) + 1:].strip())
             self.assertIn("--trace-events", cfg_tr["args"])
+
+            # Chip-gated STRATA_METAL_MOE_DQ_MIN_ROWS=640: auto-exported ONLY on Apple M5 Ultra with --moe-agg,
+            # honoring explicit env overrides (including 0) and staying unset on M4 / non-Ultra M5 or --no-moe-agg.
+            out_m5u, cfg_m5u = dry_run_full(256, "--mode", "linger", chip="Apple M5 Ultra")
+            self.assertIn("STRATA_METAL_MOE_DQ_MIN_ROWS=640", out_m5u)
+            self.assertIn("--moe-agg", cfg_m5u["args"])
+
+            out_m5u_noagg, cfg_m5u_noagg = dry_run_full(
+                256, "--mode", "linger", "--no-moe-agg", chip="Apple M5 Ultra"
+            )
+            self.assertNotIn("STRATA_METAL_MOE_DQ_MIN_ROWS", out_m5u_noagg)
+            self.assertNotIn("--moe-agg", cfg_m5u_noagg["args"])
+
+            for ovr_val in ("0", "512"):
+                out_m5u_ovr, _ = dry_run_full(
+                    256, "--mode", "linger", chip="Apple M5 Ultra",
+                    extra_env={"STRATA_METAL_MOE_DQ_MIN_ROWS": ovr_val},
+                )
+                self.assertIn(f"STRATA_METAL_MOE_DQ_MIN_ROWS={ovr_val}", out_m5u_ovr)
+                self.assertNotIn("STRATA_METAL_MOE_DQ_MIN_ROWS=640", out_m5u_ovr)
+
+            for other_chip in ("Apple M4", "Apple M5"):
+                out_other, _ = dry_run_full(256, "--mode", "linger", chip=other_chip)
+                self.assertNotIn("STRATA_METAL_MOE_DQ_MIN_ROWS", out_other, other_chip)
 
             # --stage-mib replaces default --stage-fit; explicit --no-* opt-outs and --radix-prefix opt-in work cleanly
             cfg_smib = dry_run(16, "--mode", "multi", "--stage-mib", "384")

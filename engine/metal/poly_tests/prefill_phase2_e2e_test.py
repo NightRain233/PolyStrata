@@ -684,6 +684,190 @@ def main() -> int:
             base_grw, f16_grw, err_q4_512_base, err_q4_512_f16,
         )
 
+        # (3c) all_cached=1 (100% VRAM experts, default --stage-ahead 1024 > 512 tokens) + --moe-agg
+        #      + STRATA_METAL_DQ_CACHE=1 + STRATA_METAL_Q4_PREFILL_F16=1 + STRATA_METAL_MOE_DQ_MIN_ROWS=128:
+        #      verifies both --metal-memory balanced (stage_ == nullptr) and --metal-memory legacy (stage_ != nullptr),
+        #      draft enabled (--window 4), and --serve multi-turn checkpoint/RESUME parity against --no-moe-agg.
+        all_cached_env = dict(base_env)
+        all_cached_env.pop("STRATA_GPU_EXPERTS", None)
+        all_cached_env.pop("STRATA_FREEZE_EXPERTS", None)
+        ac_opt_env = {
+            "STRATA_METAL_DQ_CACHE": "1",
+            "STRATA_METAL_Q4_PREFILL_F16": "1",
+            "STRATA_METAL_MOE_DQ_MIN_ROWS": "128",
+            "STRATA_METAL_PROF": "1",
+            "STRATA_METAL_PROFILE": "1",
+        }
+
+        def run_ac_cli(model: str, extra: list[str], extra_env: dict[str, str] | None = None,
+                       with_draft: bool = False, tokens: str = toks_512,
+                       prof_label: str | None = None) -> tuple[list[str], str, dict[str, int]]:
+            env = dict(all_cached_env)
+            if extra_env:
+                env.update(extra_env)
+            prof_json = Path(td) / f"prof_cli_{prof_label}.json" if prof_label else None
+            if prof_json is not None:
+                env["STRATA_METAL_PROF"] = "1"
+                env["STRATA_METAL_PROF_JSON"] = str(prof_json)
+            cmd = [
+                exe, "--model", model, "--tokens", tokens, "--max-new", "4", "--max-context", "1024",
+                "--prompt-batch", "128", "--threads", "2", "--top-probs", "3",
+                *(["--window", "4"] if with_draft else ["--no-draft"]),
+                *extra,
+            ]
+            r = subprocess.run(cmd, text=True, capture_output=True, env=env, timeout=60)
+            assert r.returncode == 0, f"cmd={cmd}\nenv_delta={extra_env}\nstderr={r.stderr}"
+            tops = [l for l in r.stderr.splitlines() if l.startswith("top ")]
+            prof_k: dict[str, int] = {}
+            if prof_json is not None:
+                prof_data = json.loads(prof_json.read_text(encoding="utf-8"))
+                prof_k = {k["name"]: int(k["dispatches"]) for k in prof_data.get("kernels", [])}
+            return tops, r.stdout.strip(), prof_k
+
+        t_ac_base, o_ac_base, prof_ac_base = run_ac_cli(
+            q4_gguf, ["--metal-memory", "balanced", "--no-moe-agg"], prof_label="ac512_base"
+        )
+        assert prof_ac_base.get("poly_moe_gather_add_v4", 0) == 0, (
+            "baseline --no-moe-agg unexpectedly executed poly_moe_gather_add_v4", prof_ac_base
+        )
+
+        for mem_mode in ("balanced", "legacy"):
+            t_ac_agg, o_ac_agg, prof_ac_agg = run_ac_cli(
+                q4_gguf, ["--metal-memory", mem_mode, "--moe-agg"], ac_opt_env, prof_label=f"ac512_{mem_mode}"
+            )
+            assert prof_ac_agg.get("poly_moe_gather_add_v4", 0) > 0, (
+                f"all_cached=1 ({mem_mode}) --moe-agg did not execute poly_moe_gather_add_v4", prof_ac_agg
+            )
+            assert prof_ac_agg.get("poly_gather_half_v8", 0) > 0, (
+                f"all_cached=1 ({mem_mode}) --moe-agg did not execute poly_gather_half_v8", prof_ac_agg
+            )
+            assert o_ac_agg == o_ac_base, (mem_mode, o_ac_agg, o_ac_base)
+            assert_top1_close(t_ac_agg, t_ac_base, f"qwen4_512_all_cached_{mem_mode}_agg", tol=2e-3)
+
+        # Verify MoE-specific poly_dq_q8_0 under all_cached=1 at --prompt-batch 64 (dense rows=64 < 128 -> 0 dense dq)
+        t_ac64_base, o_ac64_base, _ = run_ac_cli(
+            q4_gguf, ["--metal-memory", "balanced", "--prompt-batch", "64", "--no-moe-agg"]
+        )
+        _, _, prof_ac64_dq0 = run_ac_cli(
+            q4_gguf, ["--metal-memory", "balanced", "--prompt-batch", "64", "--moe-agg"],
+            {**ac_opt_env, "STRATA_METAL_MOE_DQ_MIN_ROWS": "0"}, prof_label="ac512_b64_dq0",
+        )
+        t_ac64_dq128, o_ac64_dq128, prof_ac64_dq128 = run_ac_cli(
+            q4_gguf, ["--metal-memory", "balanced", "--prompt-batch", "64", "--moe-agg"],
+            ac_opt_env, prof_label="ac512_b64_dq128",
+        )
+        assert prof_ac64_dq0.get("poly_moe_gather_add_v4", 0) > 0, prof_ac64_dq0
+        assert prof_ac64_dq0.get("poly_dq_q8_0", 0) == 0, (
+            "all_cached=1 b=64 MOE_DQ_MIN_ROWS=0 unexpectedly ran poly_dq_q8_0", prof_ac64_dq0
+        )
+        assert prof_ac64_dq128.get("poly_moe_gather_add_v4", 0) > 0, prof_ac64_dq128
+        assert prof_ac64_dq128.get("poly_dq_q8_0", 0) > 0, (
+            "all_cached=1 b=64 MOE_DQ_MIN_ROWS=128 did not trigger MoE poly_dq_q8_0", prof_ac64_dq128
+        )
+        assert o_ac64_dq128 == o_ac64_base, (o_ac64_dq128, o_ac64_base)
+        assert_top1_close(t_ac64_dq128, t_ac64_base, "qwen4_512_b64_all_cached_moe_dq", tol=2e-3)
+
+        # (a) all_cached=1 with n_packs == 2 (host == false) and tail pack < kStageRows: 144 tokens (read 143 = 128 + 15)
+        toks_144 = ",".join(str((i * 7 + 3) % 240 + 1) for i in range(144))
+        t_ac144_base, o_ac144_base, _ = run_ac_cli(
+            q4_gguf, ["--metal-memory", "balanced", "--no-moe-agg"], tokens=toks_144
+        )
+        t_ac144_agg, o_ac144_agg, prof_144_k = run_ac_cli(
+            q4_gguf, ["--metal-memory", "balanced", "--moe-agg"], ac_opt_env,
+            tokens=toks_144, prof_label="ac144",
+        )
+        assert prof_144_k.get("poly_moe_gather_add_v4", 0) > 0, (
+            "all_cached=1 2-pack tail<kStageRows did not execute poly_moe_gather_add_v4", prof_144_k
+        )
+        assert o_ac144_agg == o_ac144_base, (o_ac144_agg, o_ac144_base)
+        assert_top1_close(t_ac144_agg, t_ac144_base, "qwen4_144_all_cached_2pack_tail", tol=2e-3)
+
+        # (b) Partial-cache (!all_cached, STRATA_GPU_EXPERTS=1) with 512 tokens < default --stage-ahead 1024:
+        #     --moe-agg must NOT bypass the all < opt_.stage_ahead early-return gate on partial-cache hosts.
+        t_pc512_agg, o_pc512_agg, prof_pc512_k = run_ac_cli(
+            q4_gguf, ["--metal-memory", "balanced", "--moe-agg"],
+            {**ac_opt_env, "STRATA_GPU_EXPERTS": "1", "STRATA_FREEZE_EXPERTS": "1"},
+            prof_label="pc512",
+        )
+        assert prof_pc512_k.get("poly_moe_gather_add_v4", 0) == 0, (
+            "partial-cache (!all_cached) below default --stage-ahead 1024 unexpectedly ran moe_rows_agg",
+            prof_pc512_k,
+        )
+        assert len(t_pc512_agg) >= 4 and o_pc512_agg, (t_pc512_agg, o_pc512_agg)
+
+        # Draft-enabled (--window 4) all_cached=1 check on tiny-qwen35moe (b=32, 16 packs, default stage_ahead=1024)
+        t_ac_dbase, o_ac_dbase, _ = run_ac_cli(
+            qwen, ["--metal-memory", "balanced", "--prompt-batch", "32", "--no-moe-agg"], with_draft=True
+        )
+        t_ac_dagg, o_ac_dagg, prof_ac_dagg = run_ac_cli(
+            qwen, ["--metal-memory", "balanced", "--prompt-batch", "32", "--moe-agg"], ac_opt_env,
+            with_draft=True, prof_label="ac512_draft",
+        )
+        assert prof_ac_dagg.get("poly_moe_gather_add_v4", 0) > 0, (
+            "all_cached=1 draft --moe-agg did not execute poly_moe_gather_add_v4", prof_ac_dagg
+        )
+        assert o_ac_dagg == o_ac_dbase, (o_ac_dagg, o_ac_dbase)
+        assert_top1_close(t_ac_dagg, t_ac_dbase, "qwen35_512_all_cached_draft_agg", tol=1e-4)
+
+        # --serve multi-turn checkpoint/resume with all_cached=1 (default --stage-ahead 1024, turn_at=256)
+        ac_prefix_256 = [(i * 9 + 5) % 240 + 1 for i in range(256)]
+        ac_prompt_a = ",".join(map(str, ac_prefix_256 + [(i * 3 + 17) % 240 + 1 for i in range(128)]))
+        ac_prompt_b = ",".join(map(str, ac_prefix_256 + [(i * 13 + 29) % 240 + 1 for i in range(32)]))
+
+        def run_q4_ac_serve(label: str, extra: list[str], extra_env: dict[str, str] | None = None):
+            prof_json = Path(td) / f"prof_serve_{label}.json"
+            env = dict(all_cached_env)
+            if extra_env:
+                env.update(extra_env)
+            env["STRATA_METAL_PROF_JSON"] = str(prof_json)
+            cmd = [
+                exe, "--model", q4_gguf, "--serve", "--metal-memory", "balanced", "--max-context", "1024",
+                "--prompt-batch", "128", "--threads", "2", "--no-draft",
+                "--conversation-cache-mib", "64", "--conversation-cache-min-tokens", "1",
+                "--conversation-cache-min-free-mib", "0", *extra,
+            ]
+            script = (
+                f"GEN 4 temperature=0 turn_at=256 {ac_prompt_a}\n"
+                f"GEN 4 temperature=0 {ac_prompt_b}\n"
+                "QUIT\n"
+            )
+            r = subprocess.run(cmd, input=script, text=True, capture_output=True, env=env, timeout=60)
+            assert r.returncode == 0, (cmd, extra_env, r.stderr)
+            lines = r.stdout.splitlines()
+            info = [l for l in lines if l.startswith("INFO ")]
+            assert info, lines
+            resumes = [l for l in lines if l.startswith("RESUME ")]
+            reqs: list[list[str]] = [[]]
+            for l in lines:
+                if l.startswith("T "):
+                    reqs[-1].append(l)
+                elif l.startswith("DONE "):
+                    reqs.append([])
+            assert len(reqs) >= 2 and len(reqs[0]) == 4 and len(reqs[1]) == 4, (reqs, lines)
+            prof_data = json.loads(prof_json.read_text(encoding="utf-8"))
+            prof_kernels = {k["name"]: int(k["dispatches"]) for k in prof_data.get("kernels", [])}
+            return info[0], resumes, reqs[0], reqs[1], prof_kernels
+
+        info_ac_base, res_ac_base, g1_ac_base, g2_ac_base, prof_srv_base = run_q4_ac_serve(
+            "base", ["--no-moe-agg"], {"STRATA_METAL_PROF": "1", "STRATA_METAL_PROFILE": "1"}
+        )
+        info_ac_agg, res_ac_agg, g1_ac_agg, g2_ac_agg, prof_srv_agg = run_q4_ac_serve(
+            "agg", ["--moe-agg"], ac_opt_env
+        )
+        for label, info_s, want_agg in (("base", info_ac_base, "moe_agg=0"), ("agg", info_ac_agg, "moe_agg=1")):
+            assert "all_cached=1" in info_s, (label, info_s)
+            assert want_agg in info_s, (label, want_agg, info_s)
+            m_exp = re.search(r"\bexpert_slots=(\d+)\s+experts=(\d+)\b", info_s)
+            assert m_exp and int(m_exp.group(2)) > 0 and int(m_exp.group(1)) == int(m_exp.group(2)), (label, info_s)
+        assert prof_srv_base.get("poly_moe_gather_add_v4", 0) == 0, prof_srv_base
+        assert prof_srv_agg.get("poly_moe_gather_add_v4", 0) > 0, (
+            "all_cached=1 --serve --moe-agg did not execute poly_moe_gather_add_v4", prof_srv_agg
+        )
+        assert prof_srv_agg.get("poly_gather_half_v8", 0) > 0, prof_srv_agg
+        assert res_ac_base == res_ac_agg and "RESUME 256" in res_ac_agg, (res_ac_base, res_ac_agg)
+        assert g1_ac_agg == g1_ac_base, (g1_ac_agg, g1_ac_base)
+        assert g2_ac_agg == g2_ac_base, (g2_ac_agg, g2_ac_base)
+
     print("prefill_phase2_e2e_test: OK")
     return 0
 

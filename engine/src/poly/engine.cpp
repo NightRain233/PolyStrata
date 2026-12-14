@@ -13397,15 +13397,15 @@ void Engine::moe_rows_agg(Layer& L, int il, int n, int next_moe_il) {
         }
         if (!next_layer_launched && next_moe_il >= 0 && ahead) {
             const unsigned target_slot = order.empty() ? 0u : (order.back().slot ^ 1u);
-            if (order.empty() && rc_all > 0) {
-                ck(gpu::metal::submit(cs(st_)), "expert staging");
-            }
             Layer& Lnext = layers_[(size_t) next_moe_il];
             plan_ahead(Lnext, next_moe_il);
             int ring_n_next = 0;
             if (ring_plan_for(Lnext, &ring_n_next)) {
                 const int m0 = std::min(ring_n_next, (int) Lnext.ahead.size());
                 if (m0 > 0 && !mstage_half_[target_slot].matches(next_moe_il, Lnext.ahead.data(), m0)) {
+                    if (order.empty() && rc_all > 0) {
+                        ck(gpu::metal::submit(cs(st_)), "expert staging");
+                    }
                     metal_stage_launch(Lnext, next_moe_il, Lnext.ahead.data(), m0, target_slot);
                 }
             }
@@ -16510,8 +16510,29 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     // a call's carried rows reach a later card through eval(), which the card before takes such calls through below
     if (pass_ && carry_rows() > 0) throw std::logic_error("read: a later card's carried rows come through eval()");
     // co-reads go through the layers in packs whatever the experts: one by one their calls would wait as long
+#if defined(STRATA_GPU_METAL)
+    bool moe_mpp_prefill = false;
+    if (all_cached() && d_slots_ && !opt_.dump && !gelu_ && situ_beta_ <= 0.f) {
+        for (int il = lo_; il < hi_; ++il) {
+            const Layer& L = layers_[(size_t) il];
+            if (!L.moe || !L.mmq || L.mixed() || !L.h_s_gate.empty() || !L.h_s_up.empty() || !L.h_s_down.empty())
+                continue;
+            if (metal_moe_mpp_ready_for((int) L.gu_type, (int) L.d_type, n_expert_, n_embd_, n_ff_exp_)) {
+                moe_mpp_prefill = true;
+                break;
+            }
+        }
+    }
+    const bool allow_agg_all_cached =
+        all_cached() && opt_.moe_agg && !moe_mpp_prefill && supports_moe_agg() && reads_by_layer() && !groups &&
+        !opt_.dump && !split_ && !block_pass_ && mmq_ && mq_ != nullptr && n_calls >= 2 && all >= kStageRows &&
+        read_rows_ > rows_ && mm_rows_active(n_embd_) && mm_rows_active(n_ff_exp_) && (n_embd_ % 64 == 0);
+#else
+    constexpr bool allow_agg_all_cached = false;
+#endif
     if (n_co == 0 &&
-        (n_calls == 1 || !mmq_ || all_cached() || all < opt_.stage_ahead || !(reads_by_layer() || groups))) {
+        (n_calls == 1 || !mmq_ || (all_cached() && !allow_agg_all_cached) ||
+         (!allow_agg_all_cached && all < opt_.stage_ahead) || !(reads_by_layer() || groups))) {
         turn = share_to(n_layer_);   // eval() takes the calls through the cards after this one
         // On several cards the next one takes a call on a thread of its own, while this one runs the call after
         // it.  Each card runs the calls as eval() does, in the same order.
