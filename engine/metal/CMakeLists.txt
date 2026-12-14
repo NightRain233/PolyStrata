@@ -350,6 +350,14 @@ if(STRATA_METAL_POLY)
     set_tests_properties(poly_quantized_parity_iq3s_k1 PROPERTIES
       LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120
       ENVIRONMENT "STRATA_METAL_IQ3S_K1=1")
+    add_test(NAME poly_recurrent_parity_chunk COMMAND poly_recurrent_parity)
+    set_tests_properties(poly_recurrent_parity_chunk PROPERTIES
+      LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120
+      ENVIRONMENT "STRATA_METAL_GDN_CHUNK=1")
+    add_test(NAME poly_recurrent_parity_chunk_jt16 COMMAND poly_recurrent_parity)
+    set_tests_properties(poly_recurrent_parity_chunk_jt16 PROPERTIES
+      LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120
+      ENVIRONMENT "STRATA_METAL_GDN_CHUNK=1;STRATA_METAL_GDN_CHUNK_JT=16")
   endif()
   add_executable(qwen4_gr_fused_metal_test poly_tests/qwen4_gr_fused_metal_test.cpp)
   target_include_directories(qwen4_gr_fused_metal_test PRIVATE ${S}/poly ${_strata_ggml_root}/ggml/include)
@@ -612,11 +620,26 @@ if(STRATA_METAL_POLY AND BUILD_TESTING)
   target_link_libraries(poly_prefill_ttft_test PRIVATE poly_engine_test_host)
   add_test(NAME poly_prefill_ttft_test COMMAND poly_prefill_ttft_test)
   set_tests_properties(poly_prefill_ttft_test PROPERTIES RESOURCE_LOCK metal_gpu TIMEOUT 60 LABELS "metal;gpu;poly")
+  add_executable(poly_stage_fit_test poly_tests/stage_fit_test.cpp)
+  target_link_libraries(poly_stage_fit_test PRIVATE poly_engine_test_host)
+  add_test(NAME poly_stage_fit_test COMMAND poly_stage_fit_test)
+  set_tests_properties(poly_stage_fit_test PROPERTIES LABELS "metal;poly;cpu")
   add_test(NAME poly_tiny_qwen_prefill_ttft COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_CURRENT_SOURCE_DIR}/poly_tests/prefill_ttft_e2e_test.py
     $<TARGET_FILE:strata-poly> ${CMAKE_CURRENT_BINARY_DIR}/tiny-qwen35moe.gguf
     ${CMAKE_CURRENT_BINARY_DIR}/tiny-lfm.gguf)
   set_tests_properties(poly_tiny_qwen_prefill_ttft PROPERTIES RESOURCE_LOCK metal_gpu TIMEOUT 120
+    LABELS "metal;gpu;poly;synthetic" FIXTURES_REQUIRED "tiny_qwen35moe;tiny_lfm")
+  add_test(NAME poly_tiny_qwen_prefill_phase1 COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/poly_tests/prefill_phase1_e2e_test.py
+    $<TARGET_FILE:strata-poly> ${CMAKE_CURRENT_BINARY_DIR}/tiny-qwen35moe.gguf)
+  set_tests_properties(poly_tiny_qwen_prefill_phase1 PROPERTIES RESOURCE_LOCK metal_gpu TIMEOUT 120
+    LABELS "metal;gpu;poly;synthetic" FIXTURES_REQUIRED "tiny_qwen35moe")
+  add_test(NAME poly_tiny_qwen_prefill_phase2 COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/poly_tests/prefill_phase2_e2e_test.py
+    $<TARGET_FILE:strata-poly> ${CMAKE_CURRENT_BINARY_DIR}/tiny-qwen35moe.gguf
+    ${CMAKE_CURRENT_BINARY_DIR}/tiny-lfm.gguf)
+  set_tests_properties(poly_tiny_qwen_prefill_phase2 PROPERTIES RESOURCE_LOCK metal_gpu TIMEOUT 120
     LABELS "metal;gpu;poly;synthetic" FIXTURES_REQUIRED "tiny_qwen35moe;tiny_lfm")
   foreach(arch qwen35moe gemma4 glm5-next deepseek4)
     add_test(NAME poly_balanced_${arch}_protocol COMMAND ${Python3_EXECUTABLE}

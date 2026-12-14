@@ -652,6 +652,99 @@ int test_expert_e2e_parity() {
                 }
             }
         }
+
+        // Sub-test 2f: run_experts_f16() parity (both FP16 BNNS and force_fp32=true) vs run_experts() & FP32 ref
+        // on Qwen4 IQ shapes at M=37 and M=540.
+        std::vector<__fp16> xn_q4_f16(xn_q4.size());
+        std::vector<float> xn_q4_from_f16(xn_q4.size());
+        for (size_t i = 0; i < xn_q4.size(); ++i) {
+            xn_q4_f16[i] = static_cast<__fp16>(xn_q4[i]);
+            xn_q4_from_f16[i] = static_cast<float>(xn_q4_f16[i]);
+        }
+        const Q4Case f16_cases[] = {
+            {"f16 Qwen4 IQ2_XS/IQ2_S",  (int) q::Type::IQ2_XS, (int) q::Type::IQ2_XS, (int) q::Type::IQ2_S},
+            {"f16 Qwen4 IQ2_S/IQ3_XXS", (int) q::Type::IQ2_S,  (int) q::Type::IQ2_S,  (int) q::Type::IQ3_XXS},
+        };
+        for (const Q4Case& tc : f16_cases) {
+            auto wg = quantize_or_synthesize(tc.gu_t, q4_ff, q4_embd, rng);
+            auto wu = quantize_or_synthesize(tc.u_t,  q4_ff, q4_embd, rng);
+            auto wd = quantize_or_synthesize(tc.d_t,  q4_embd, q4_ff, rng);
+            auto wg_f = dequant_matrix_f32(tc.gu_t, wg, q4_ff, q4_embd);
+            auto wu_f = dequant_matrix_f32(tc.u_t,  wu, q4_ff, q4_embd);
+            auto wd_f = dequant_matrix_f32(tc.d_t,  wd, q4_embd, q4_ff);
+            for (int m_e : {37, 540}) {
+                std::vector<int32_t> tr((size_t) m_e);
+                std::vector<float> tw((size_t) m_e);
+                for (int r = 0; r < m_e; ++r) {
+                    tr[(size_t) r] = (r * 13 + 7) % q4_tok;
+                    tw[(size_t) r] = 0.14f + 0.012f * (float) (r % 17);
+                }
+                p::SmeExpertJob job{};
+                job.expert_id = 19;
+                job.w_gate = wg.data();
+                job.w_up = wu.data();
+                job.w_down = wd.data();
+                job.gu_type = tc.gu_t;
+                job.u_type = tc.u_t;
+                job.d_type = tc.d_t;
+                job.gu_row_bytes = q::row_bytes(tc.gu_t, q4_embd);
+                job.u_row_bytes = q::row_bytes(tc.u_t, q4_embd);
+                job.d_row_bytes = q::row_bytes(tc.d_t, q4_ff);
+                job.tok_rows = tr.data();
+                job.tok_weights = tw.data();
+                job.m_rows = m_e;
+                job.gate_scale = 1.0f;
+                job.up_scale = 1.0f;
+                job.down_scale = 1.0f;
+
+                std::vector<float> out_f16_bnns((size_t) q4_tok * q4_embd, 0.0f);
+                std::vector<float> out_f32_bnns((size_t) q4_tok * q4_embd, 0.0f);
+                std::vector<float> out_f16_fp32((size_t) q4_tok * q4_embd, 0.0f);
+                std::vector<float> out_ref_f16((size_t) q4_tok * q4_embd, 0.0f);
+
+                runner.run_experts_f16(&job, 1, xn_q4_f16.data(), q4_tok, q4_embd, q4_ff,
+                                       INFINITY, false, 0.0f, 0.0f, out_f16_bnns.data(), false);
+                runner.run_experts(&job, 1, xn_q4.data(), q4_tok, q4_embd, q4_ff,
+                                   INFINITY, false, 0.0f, 0.0f, out_f32_bnns.data(), false);
+                runner.run_experts_f16(&job, 1, xn_q4_f16.data(), q4_tok, q4_embd, q4_ff,
+                                       INFINITY, false, 0.0f, 0.0f, out_f16_fp32.data(), true);
+                ref_expert_fp32(wg_f, wu_f, wd_f, xn_q4_from_f16, tr, tw, q4_embd, q4_ff,
+                                1.0f, 1.0f, 1.0f, INFINITY, false, 0.0f, 0.0f, out_ref_f16);
+
+                char label[96];
+                std::snprintf(label, sizeof label, "%s M=%d BNNS vs run_experts", tc.name, m_e);
+                failures += check_rel_l2(out_f16_bnns, out_f32_bnns, 1e-5, label);
+                std::snprintf(label, sizeof label, "%s M=%d force_fp32 vs FP32 ref", tc.name, m_e);
+                failures += check_rel_l2(out_f16_fp32, out_ref_f16, 1e-4, label);
+            }
+        }
+
+        // Odd n_embd=70 (64+4+2) check to cover NEON 8-half, 4-half, and scalar tail paths in f16_to_f32_row().
+        {
+            const int oe = 70, off = 32, ot = 20, om = 13;
+            std::vector<__fp16> ox_h((size_t) ot * oe);
+            std::vector<float> ox_f((size_t) ot * oe);
+            for (size_t i = 0; i < ox_h.size(); ++i) {
+                ox_h[i] = static_cast<__fp16>(xd(rng));
+                ox_f[i] = static_cast<float>(ox_h[i]);
+            }
+            std::vector<float> wg_o((size_t) off * oe), wu_o((size_t) off * oe), wd_o((size_t) oe * off);
+            for (float& v : wg_o) v = xd(rng) * 0.25f;
+            for (float& v : wu_o) v = xd(rng) * 0.25f;
+            for (float& v : wd_o) v = xd(rng) * 0.25f;
+            std::vector<int32_t> otr((size_t) om);
+            std::vector<float> otw((size_t) om, 0.3f);
+            for (int r = 0; r < om; ++r) otr[(size_t) r] = (r * 3 + 1) % ot;
+            p::SmeExpertJob ojob{};
+            ojob.w_gate = wg_o.data(); ojob.w_up = wu_o.data(); ojob.w_down = wd_o.data();
+            ojob.gu_type = (int) q::Type::F32; ojob.u_type = (int) q::Type::F32; ojob.d_type = (int) q::Type::F32;
+            ojob.gu_row_bytes = (size_t) oe * 4; ojob.u_row_bytes = (size_t) oe * 4; ojob.d_row_bytes = (size_t) off * 4;
+            ojob.tok_rows = otr.data(); ojob.tok_weights = otw.data(); ojob.m_rows = om;
+            std::vector<float> out_o((size_t) ot * oe, 0.0f), ref_o((size_t) ot * oe, 0.0f);
+            runner.run_experts_f16(&ojob, 1, ox_h.data(), ot, oe, off, INFINITY, false, 0.0f, 0.0f, out_o.data(), true);
+            ref_expert_fp32(wg_o, wu_o, wd_o, ox_f, otr, otw, oe, off, 1.0f, 1.0f, 1.0f, INFINITY, false, 0.0f, 0.0f, ref_o);
+            failures += check_rel_l2(out_o, ref_o, 1e-4, "f16 odd n_embd=70 force_fp32 tail vs FP32 ref");
+        }
     }
     return failures;
 }

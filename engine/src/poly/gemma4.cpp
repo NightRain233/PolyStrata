@@ -828,7 +828,7 @@ void Gemma4::layer_head(Layer& L, int il, int n) {
 }
 
 // The router reads the residual, normed and scaled a value at a time (rin_).
-void Gemma4::router_scores(const Layer& L, int n) { lin(L.gate_inp, rin_, rl_, n); }
+void Gemma4::router_scores(const Layer& L, int n, const void*) { lin(L.gate_inp, rin_, rl_, n); }
 
 // The dense MLP of the layer's normed residual, into `out`.
 void Gemma4::mlp(const Layer& L, int il, int n, float* out) {

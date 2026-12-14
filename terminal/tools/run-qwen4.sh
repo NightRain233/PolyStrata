@@ -37,6 +37,9 @@ REASONING_BUDGET_OVERRIDE=""
 SNAP_DTYPE_OVERRIDE=""
 PLE_MODE_OVERRIDE=""
 PROMPT_BATCH_OVERRIDE=""
+STAGE_MIB_OVERRIDE=""
+USE_STAGE_FIT="0"
+USE_MOE_AGG="0"
 WINDOW_OVERRIDE=""
 DFLASH2_INPUT=""
 MMPROJ_INPUT=""
@@ -81,11 +84,14 @@ usage() {
   --prefix-dir <DIR>         覆盖共享前缀持久化目录（默认 <CACHE_DIR>/shared-prefix）
   --conv-cache-mib <N>       覆盖 --conversation-cache-mib（<=18 GB 轻量 2 路默认 512，48–95 GB linger 默认 2048，>=96 GB linger 默认 8192，其余默认 1024；0 关闭）
   --shared-prefix-mib <N>    覆盖 --shared-prefix-mib（48–95 GB linger 默认 2048，>=96 GB linger 默认 8192，>=48 GB linger-batch2 默认 1024，其余默认 512；0 关闭）
-  --prefill-bias-max <N>     覆盖 --prefill-cache-bias-max（32..4096，默认 2048，避免 256 token 断崖）
+  --prefill-bias-max <N>     覆盖 --prefill-cache-bias-max（0 不限，或 32..1048576；默认 2048，避免 256 token 断崖）
   --snap-dtype <FMT>         覆盖 --snap-dtype（f32 | fp16 | bf16；<=24 GB 开启缓存或 <48 GB 多路默认 fp16；>=48 GB 无损默认 f32）
   --ple-direct               显式启用 --ple-direct（<32 GB 默认开启，>=32 GB 默认使用 --ple-mmap）
   --ple-mmap                 显式启用 --ple-mmap（>=32 GB 默认开启）
   --prompt-batch <N>         覆盖 --prompt-batch（<32 GB 默认 256，>=32 GB 默认 1024）
+  --stage-mib <N>            覆盖 --stage-mib（正整数 MiB，不可与 --stage-fit 同时使用）
+  --stage-fit                显式启用 Metal 整层冷专家 staging 自适应扩容（透传 --stage-fit，不可与 --stage-mib 同时使用）
+  --moe-agg                  显式启用 Metal 整层跨包聚合流式 MoE（透传 --moe-agg，默认关闭）
   --window <N>               覆盖 --window（<32 GB 默认 2，>=32 GB 默认省略以使用引擎默认 8）
   --basinkv                  即使在 >=48 GB Mac 上也显式启用 BasinKV 稀疏 KV 卸载
   --dflash2 <PATH>           启用 DFlash2 草稿模型（透传 --dflash2 <PATH>；未显式指定 --batch 或 --batch 0 时自动切为单路以释放 7-draft 窗口）
@@ -104,7 +110,7 @@ usage() {
   -h, --help                 显示帮助
 
 说明:
-  * 脚本在所有模式下默认开启 Apple Silicon 加速内核环境变量：STRATA_METAL_IQ3S_K1=1、STRATA_NEON_DOT_ROWS=1、STRATA_METAL_GR_FUSED=1（均可通过外部环境变量覆盖为 0）。
+  * 脚本在所有模式下默认开启 Apple Silicon 加速内核与预填充 staging 环境变量：STRATA_METAL_IQ3S_K1=1、STRATA_NEON_DOT_ROWS=1、STRATA_METAL_GR_FUSED=1、STRATA_METAL_STAGE_SORT=1、STRATA_METAL_STAGERS=8（均可通过外部环境变量覆盖）。
   * >=32 GB Mac 自动解除小内存限制：启用 --ple-mmap、--prompt-batch 1024，并省略 --defer-rank 0 与 --window 2（释放默认 8 窗口供 3-draft MTP / 7-draft DFlash2 使用）。
   * 引擎内置 Metal 自动优化保持默认生效：双缓冲异步 staging（STRATA_POLY_STAGE_RING，Metal 默认开启）与 M4+ 自动 SME2 短提示加速（STRATA_METAL_SME_PREFILL=auto，M1–M3 自动关闭）。
   * 所有模式默认开启 effort_position="end"、reasoning_budget_tokens=0（交由 server answer_room 动态为回答预留 25% max_tokens，仍支持 --reasoning-budget <N> 显式设限）与 3-bit 退化工具调用循环保护（STRATA_DEGENERATE_LOOP_GUARD=1）；客户端显式传参始终优先。
@@ -139,6 +145,9 @@ while [ $# -gt 0 ]; do
     --ple-direct) PLE_MODE_OVERRIDE="direct"; shift;;
     --ple-mmap) PLE_MODE_OVERRIDE="mmap"; shift;;
     --prompt-batch) need_val "$@"; PROMPT_BATCH_OVERRIDE="$2"; shift 2;;
+    --stage-mib) need_val "$@"; STAGE_MIB_OVERRIDE="$2"; shift 2;;
+    --stage-fit) USE_STAGE_FIT="1"; shift;;
+    --moe-agg) USE_MOE_AGG="1"; shift;;
     --window) need_val "$@"; WINDOW_OVERRIDE="$2"; shift 2;;
     --basinkv) FORCE_BASINKV="1"; shift;;
     --dflash2) need_val "$@"; DFLASH2_INPUT="$2"; shift 2;;
@@ -179,6 +188,22 @@ if [ -n "$PROMPT_BATCH_OVERRIDE" ]; then
   esac
 fi
 
+if [ -n "$STAGE_MIB_OVERRIDE" ]; then
+  case "$STAGE_MIB_OVERRIDE" in
+    *[!0-9]*) echo "错误: --stage-mib 必须是正整数，收到 '$STAGE_MIB_OVERRIDE'" >&2; exit 2;;
+    *)
+      if [ "$STAGE_MIB_OVERRIDE" -le 0 ]; then
+        echo "错误: --stage-mib 必须是正整数，收到 '$STAGE_MIB_OVERRIDE'" >&2; exit 2
+      fi
+      ;;
+  esac
+fi
+
+if [ -n "$STAGE_MIB_OVERRIDE" ] && [ "$USE_STAGE_FIT" = "1" ]; then
+  echo "错误: --stage-mib 与 --stage-fit 互斥，不能同时指定" >&2
+  exit 2
+fi
+
 if [ -n "$WINDOW_OVERRIDE" ]; then
   case "$WINDOW_OVERRIDE" in
     *[!0-9]*|0) echo "错误: --window 必须是正整数，收到 '$WINDOW_OVERRIDE'" >&2; exit 2;;
@@ -198,10 +223,10 @@ case "$EFFORT_POSITION" in
 esac
 
 case "$PREFILL_BIAS_MAX" in
-  ''|*[!0-9]*) echo "错误: --prefill-bias-max 必须是 32..4096 的整数，收到 '$PREFILL_BIAS_MAX'" >&2; exit 2;;
+  ''|*[!0-9]*) echo "错误: --prefill-bias-max 必须是 0（不限）或 32..1048576 的整数，收到 '$PREFILL_BIAS_MAX'" >&2; exit 2;;
   *)
-    if [ "$PREFILL_BIAS_MAX" -lt 32 ] || [ "$PREFILL_BIAS_MAX" -gt 4096 ]; then
-      echo "错误: --prefill-bias-max 必须在 32..4096 之间，收到 '$PREFILL_BIAS_MAX'" >&2; exit 2
+    if [ "$PREFILL_BIAS_MAX" -ne 0 ] && { [ "$PREFILL_BIAS_MAX" -lt 32 ] || [ "$PREFILL_BIAS_MAX" -gt 1048576 ]; }; then
+      echo "错误: --prefill-bias-max 必须是 0（不限）或 32..1048576 之间的整数，收到 '$PREFILL_BIAS_MAX'" >&2; exit 2
     fi
     ;;
 esac
@@ -668,6 +693,16 @@ if [ "$USE_SWAP_ADAPTIVE" = "1" ] && [ "$RAM_GB" -le 24 ] && { [ "$MODE" = "ling
   ARGS+=("--swap-adaptive")
 fi
 
+# Opt-in Metal staging buffer sizing overrides
+if [ -n "$STAGE_MIB_OVERRIDE" ]; then
+  ARGS+=("--stage-mib" "$STAGE_MIB_OVERRIDE")
+elif [ "$USE_STAGE_FIT" = "1" ]; then
+  ARGS+=("--stage-fit")
+fi
+if [ "$USE_MOE_AGG" = "1" ]; then
+  ARGS+=("--moe-agg")
+fi
+
 # Opt-in lightweight TTRACE control lines for GET /v1/trace and Monitor #ttrace
 if [ "$USE_TRACE_EVENTS" = "1" ]; then
   ARGS+=("--trace-events")
@@ -737,10 +772,8 @@ PY
 export STRATA_METAL_IQ3S_K1="${STRATA_METAL_IQ3S_K1:-1}"
 export STRATA_NEON_DOT_ROWS="${STRATA_NEON_DOT_ROWS:-1}"
 export STRATA_METAL_GR_FUSED="${STRATA_METAL_GR_FUSED:-1}"
-if [ "$MODE" = "linger" ] || [ "$MODE" = "linger-batch2" ]; then
-  export STRATA_METAL_STAGE_SORT="${STRATA_METAL_STAGE_SORT:-1}"
-  export STRATA_METAL_STAGERS="${STRATA_METAL_STAGERS:-8}"
-fi
+export STRATA_METAL_STAGE_SORT="${STRATA_METAL_STAGE_SORT:-1}"
+export STRATA_METAL_STAGERS="${STRATA_METAL_STAGERS:-8}"
 
 if [ "$DRY_RUN" = "1" ]; then
   echo "=== DRY RUN ==="

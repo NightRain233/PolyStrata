@@ -332,9 +332,11 @@ metal::ProfCat classify_kernel(const char* fn) {
     if (sw("poly_quantize") || sw("poly_tohalf") || sw("poly_dq_") || sw("ink_norm_q8")) return metal::ProfCat::Quantize;
     if (sw("poly_flash_kv") || sw("ink_flash_kv") || sw("poly_store")) return metal::ProfCat::KvCopy;
     if (sw("poly_flash_") || sw("poly_attention") || sw("ink_flash_128") || sw("ink_attn_") ||
-        sw("poly_dsa_attend") || sw("poly_dsv4_attend"))
+        sw("poly_dsa_attend") || sw("poly_dsv4_attend") || sw("q4_qsa_attend"))
         return metal::ProfCat::Attention;
-    if (sw("poly_gdn_scan") || sw("poly_gdn_state") || sw("poly_kda_step")) return metal::ProfCat::GdnScan;
+    if (sw("poly_gdn_scan") || sw("poly_gdn_state") || sw("poly_gdn_cprep") || sw("poly_gdn_cstate") ||
+        sw("poly_kda_step"))
+        return metal::ProfCat::GdnScan;
     if (sw("poly_gdn_norm") || sw("poly_gdn_gates") || sw("poly_gdn_out") || sw("poly_kda_conv"))
         return metal::ProfCat::GdnOther;
     if (sw("poly_conv") || sw("ink_conv") || sw("ink_moe_conv") || sw("ink_mix") || sw("ink_defer_add") ||
@@ -1557,6 +1559,11 @@ Error end_capture(Stream st, Graph* g) {
     *g = s->rec;
     s->rec = nullptr;
     return kSuccess;
+}
+bool stream_capturing(Stream st) {
+    StreamImpl* s = S(st);
+    std::lock_guard<std::recursive_mutex> stream_lock(s->mu);
+    return s->rec != nullptr;
 }
 Error graph_node_count(Graph g, size_t* n) { *n = g ? g->ops.size() : 0; return kSuccess; }
 namespace {

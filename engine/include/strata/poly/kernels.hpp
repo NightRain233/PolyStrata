@@ -264,6 +264,7 @@ void swiglu_clamp_q8_rows(const float* gate_up, void* q8, int n, int rows, float
 #if defined(STRATA_GPU_METAL)
 bool situ_half_rows(const float* gate_up, void* out_h, int n, int rows, float beta, float lb, void* stream,
                     const ExpertScales* scales = nullptr);
+bool swiglu_clamp_half(const float* gate, const float* up, void* out_h, int n, float limit, void* stream);
 bool swiglu_clamp_half_rows(const float* gate_up, void* out_h, int n, int rows, float limit, void* stream,
                             const ExpertScales* scales = nullptr);
 bool geglu_half_rows(const float* gate_up, void* out_h, int n, int rows, void* stream,
@@ -271,10 +272,27 @@ bool geglu_half_rows(const float* gate_up, void* out_h, int n, int rows, void* s
 /// Fused unclamped SwiGLU + Q8_1 quantization over interleaved [rows, 2*n] gate|up rows (n a multiple of 32),
 /// writing contiguous Q8_1 blocks into `q` (identical to swiglu_clamp_rows(..., 0) + native_quantize_q8_1).
 void swiglu_rows_quantize_q8_1(const float* gate_up, void* q, int n, int rows, void* stream);
+/// Opt-in layer-local bounded FP16 dense dequant cache (STRATA_METAL_DQ_CACHE=1, STRATA_METAL_DQ_CACHE_MIB).
+void dq_cache_validate_env();
+void dq_cache_begin_layer(void* stream);
+void dq_cache_pause(void* stream);
+void dq_cache_resume(void* stream);
+void dq_cache_end_read(void* stream);
+void dq_cache_free(void* stream = nullptr);
+/// Opt-in WY/UT chunked GDN env validation (STRATA_METAL_GDN_CHUNK, STRATA_METAL_GDN_CHUNK_JT).
+void gdn_chunk_validate_env();
 #else
 inline bool situ_half_rows(const float*, void*, int, int, float, float, void*, const ExpertScales* = nullptr) { return false; }
+inline bool swiglu_clamp_half(const float*, const float*, void*, int, float, void*) { return false; }
 inline bool swiglu_clamp_half_rows(const float*, void*, int, int, float, void*, const ExpertScales* = nullptr) { return false; }
 inline bool geglu_half_rows(const float*, void*, int, int, void*, const ExpertScales* = nullptr) { return false; }
+inline void dq_cache_validate_env() {}
+inline void dq_cache_begin_layer(void*) {}
+inline void dq_cache_pause(void*) {}
+inline void dq_cache_resume(void*) {}
+inline void dq_cache_end_read(void*) {}
+inline void dq_cache_free(void* = nullptr) {}
+inline void gdn_chunk_validate_env() {}
 #endif
 /// Inkling 2's activation (SiTU) for the same rows: out = beta * tanh(gate / beta) * sigmoid(gate) * lb * tanh(up /
 /// lb), each row's gate and up values times its expert's scales first.  Declared here because the experts' shared
@@ -320,6 +338,17 @@ void route_rows_consensus(const float* logits, const void* const* slots, int n_e
 /// acc[t] += sum over k < n_used of w[t * n_used + k] * x[t * n_used + k], for rows of n values: a token's
 /// weighted experts added to its row.
 void moe_sum(const float* x, const float* w, float* acc, int n, int n_used, int rows, void* stream);
+#if defined(STRATA_GPU_METAL)
+/// Race-free gather-accumulate across unique token rows `tok_ids[0..n_tok)`:
+///   acc[tok_ids[i]][c] += sum_{p = tok_off[i]}^{tok_off[i+1]-1} row_w[p] * dx[row_idx[p]][c]
+/// Every `tok_ids[i]` must be unique in `[0, acc_rows)`, eliminating atomics and write races.
+void moe_gather_add(const float* dx, const int32_t* tok_ids, const int32_t* tok_off,
+                    const int32_t* row_idx, const float* row_w, float* acc,
+                    int n_embd, int n_tok, int n_rows, int acc_rows, void* stream);
+/// Gathers `n_rows` FP16 rows of length `n_embd` from `src_f16[row_ids[r]]` into contiguous `dst_f16[r]`.
+void gather_half(const void* src_f16, const int32_t* row_ids, void* dst_f16,
+                 int n_embd, int n_rows, int src_rows, void* stream);
+#endif
 /// acc = x * a, or acc += x * a when `add`.
 void axpy(const float* x, float a, float* acc, int n, bool add, void* stream);
 /// y = x for two runs of 4-byte words, n0 and n1 of them, in one launch.  Pinned host memory is the card's to read

@@ -48,6 +48,7 @@ protected:
 #endif
     int widest() const override;
     int streams() const override { return 1; }
+    bool supports_moe_agg() const override { return true; }
     void layer_head(Layer& L, int il, int n) override;
     void layer_tail(Layer& L, int il, int n) override;
     void prefetch_layer(int il, int n) override;
@@ -57,6 +58,7 @@ protected:
     bool card_cache_bias() const override { return true; }
     bool route_card(int il, int n, int32_t* ids, float* w) override;
     void moe_shared(const Layer& L, int il, int n) override;
+    void moe_shared_half(const Layer& L, int il, int n, const void* x_half) override;
     void block_attend(int64_t pos, int n) override;
     void block_rows(int64_t pos, int n) override;
     int head_key(int il, int n) const override;

@@ -5,6 +5,7 @@
 #include "q35_scratch_arena.hpp"
 
 #include "fattn.hpp"
+#include "mmq.hpp"
 
 #include "runtime.hpp"
 #include "strata/poly/kernels.hpp"
@@ -2157,6 +2158,34 @@ void Qwen35::moe_shared(const Layer& L, int il, int n) {
     lin(L.sh_down, h_, fo_, n);
     lin(blocks_[(size_t) il].sh_gate_inp, xn_, sg_, n);
     mul_sigmoid(fo_, sg_, n_embd_, n, 1, true, st_);
+}
+
+void Qwen35::moe_shared_half(const Layer& L, int il, int n, const void* x_half) {
+#if defined(STRATA_GPU_METAL)
+    if (x_half && q4_prefill_f16_ && n >= kStageRows) {
+        lin_half(L.sh_gate, xn_, g_, n, x_half);
+        lin_half(L.sh_up, xn_, u_, n, x_half);
+        const bool guard = half_sum_guard_ && Mmq::half_sums((int) L.sh_down.type);
+        const bool down_f16 =
+            !guard && mqx_ != nullptr && !prompt_lent_ && !work_lent_ &&
+            (size_t) n * (size_t) n_ff_shexp_ * 2 <= mqx_bytes_ && mm_rows_active(n_ff_shexp_) &&
+            L.sh_down.p != nullptr && L.sh_down.n_out > 0 &&
+            (L.sh_down.type == kTypeBF16 ||
+             (mmq_ && L.sh_down.type != kTypeF32 && Mmq::fits((int) L.sh_down.type, L.sh_down.n_out, L.sh_down.n_in)));
+        if (down_f16 && swiglu_clamp_half(g_, u_, mqx_, n * n_ff_shexp_, clamp_shexp_[(size_t) il], st_)) {
+            lin_half(L.sh_down, h_, fo_, n, mqx_);
+        } else {
+            swiglu_clamp(g_, u_, h_, n * n_ff_shexp_, clamp_shexp_[(size_t) il], st_);
+            lin(L.sh_down, h_, fo_, n);
+        }
+        lin_half(blocks_[(size_t) il].sh_gate_inp, xn_, sg_, n, x_half);
+        mul_sigmoid(fo_, sg_, n_embd_, n, 1, true, st_);
+        return;
+    }
+#else
+    (void) x_half;
+#endif
+    moe_shared(L, il, n);
 }
 
 // The draft block is one more attention layer.

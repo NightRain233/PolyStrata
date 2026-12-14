@@ -234,6 +234,82 @@ kernel void poly_moe_sum_v4(constant BasicArgs& a [[buffer(0)]], uint i [[thread
     acc4[i] += sum;
 }
 
+// Mirrors GatherAddArgs in basic.cpp; unique tok_ids[i] guarantees zero write races and zero atomics.
+struct GatherAddArgs {
+    device const float* dx;
+    device const int* tok_ids;
+    device const int* tok_off;
+    device const int* row_idx;
+    device const float* row_w;
+    device float* acc;
+    int n;
+    int n_tok;
+    ulong count;
+};
+
+kernel void poly_moe_gather_add_v4(constant GatherAddArgs& a [[buffer(0)]], uint gid [[thread_position_in_grid]]) {
+    if (ulong(gid) >= a.count) return;
+    const ulong n4 = ulong(a.n);
+    const ulong i = ulong(gid) / n4;
+    const ulong c4 = ulong(gid) - i * n4;
+    const int p0 = a.tok_off[i];
+    const int p1 = a.tok_off[i + 1];
+    if (p0 >= p1) return;
+    const ulong t = ulong(a.tok_ids[i]);
+    device const float4* dx4 = reinterpret_cast<device const float4*>(a.dx);
+    device float4* acc4 = reinterpret_cast<device float4*>(a.acc);
+    float4 sum = float4(0.0f);
+    for (int p = p0; p < p1; ++p) {
+        sum = fma(float4(a.row_w[p]), dx4[ulong(a.row_idx[p]) * n4 + c4], sum);
+    }
+    acc4[t * n4 + c4] += sum;
+}
+
+kernel void poly_moe_gather_add_f32(constant GatherAddArgs& a [[buffer(0)]], uint gid [[thread_position_in_grid]]) {
+    if (ulong(gid) >= a.count) return;
+    const ulong n = ulong(a.n);
+    const ulong i = ulong(gid) / n;
+    const ulong c = ulong(gid) - i * n;
+    const int p0 = a.tok_off[i];
+    const int p1 = a.tok_off[i + 1];
+    if (p0 >= p1) return;
+    const ulong t = ulong(a.tok_ids[i]);
+    float sum = 0.0f;
+    for (int p = p0; p < p1; ++p) {
+        sum = fma(a.row_w[p], a.dx[ulong(a.row_idx[p]) * n + c], sum);
+    }
+    a.acc[t * n + c] += sum;
+}
+
+struct GatherHalfArgs {
+    device const half* src;
+    device const int* row_ids;
+    device half* dst;
+    int n;
+    int n_rows;
+    ulong count;
+};
+
+kernel void poly_gather_half_v8(constant GatherHalfArgs& a [[buffer(0)]], uint gid [[thread_position_in_grid]]) {
+    if (ulong(gid) >= a.count) return;
+    const ulong n8 = ulong(a.n);
+    const ulong r = ulong(gid) / n8;
+    const ulong c8 = ulong(gid) - r * n8;
+    const ulong src_row = ulong(a.row_ids[r]);
+    device const uint4* src8 = reinterpret_cast<device const uint4*>(a.src);
+    device uint4* dst8 = reinterpret_cast<device uint4*>(a.dst);
+    dst8[r * n8 + c8] = src8[src_row * n8 + c8];
+}
+
+kernel void poly_gather_half_f16(constant GatherHalfArgs& a [[buffer(0)]], uint gid [[thread_position_in_grid]]) {
+    if (ulong(gid) >= a.count) return;
+    const ulong n = ulong(a.n);
+    const ulong r = ulong(gid) / n;
+    const ulong c = ulong(gid) - r * n;
+    const ulong src_row = ulong(a.row_ids[r]);
+    a.dst[r * n + c] = a.src[src_row * n + c];
+}
+
 kernel void poly_elementwise(constant BasicArgs& a [[buffer(0)]], uint i [[thread_position_in_grid]]) {
     if (i >= a.count) return;
     if (a.kind == 0) a.p[1][i] = as_type<float>(uint(reinterpret_cast<device ushort*>(a.p[0])[i]) << 16);

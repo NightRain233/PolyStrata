@@ -8,12 +8,19 @@
 #include "repack.hpp"
 #include "mmq.hpp"
 #include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
 #include <mutex>
+#include <stdexcept>
 #include <string_view>
 #include <vector>
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
 namespace strata::poly::metal_detail {
 namespace {
 // The block structs and tables (the quant header in its Metal mode) and the block decoders, ahead of a kernel file
@@ -90,6 +97,190 @@ struct DqStore {
 DqStore& dq_store() {
     static DqStore s;
     return s;
+}
+struct DqCacheCfg {
+    bool enabled = false;
+    size_t cap_bytes = 0;
+};
+uint64_t dq_host_ram_bytes() {
+#if defined(__APPLE__)
+    uint64_t mem = 0;
+    size_t len = sizeof(mem);
+    if (sysctlbyname("hw.memsize", &mem, &len, nullptr, 0) == 0 && mem > 0) return mem;
+#endif
+    gpu::DeviceProp prop{};
+    if (gpu::get_device_properties(&prop, 0) == gpu::kSuccess) return uint64_t(prop.totalGlobalMem);
+    return 0;
+}
+DqCacheCfg parse_dq_cache_env() {
+    DqCacheCfg cfg{};
+    if (const char* raw = std::getenv("STRATA_METAL_DQ_CACHE"); raw && *raw) {
+        std::string s(raw);
+        for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        if (s == "1" || s == "true" || s == "on" || s == "yes") cfg.enabled = true;
+        else if (s == "0" || s == "false" || s == "off" || s == "no") cfg.enabled = false;
+        else throw std::runtime_error(std::string("invalid STRATA_METAL_DQ_CACHE (expected 0/1/false/true/off/on): ") + raw);
+    }
+    const uint64_t ram = dq_host_ram_bytes();
+    size_t mib = (ram > 0 && ram <= (uint64_t(24) << 30)) ? 96u : 128u;
+    if (const char* raw = std::getenv("STRATA_METAL_DQ_CACHE_MIB"); raw && *raw) {
+        char* end = nullptr;
+        errno = 0;
+        const long v = std::strtol(raw, &end, 10);
+        if (errno != 0 || end == raw || *end != '\0' || v < 0 || v > 4096)
+            throw std::runtime_error(std::string("invalid STRATA_METAL_DQ_CACHE_MIB (expected integer in 0..4096): ") + raw);
+        mib = static_cast<size_t>(v);
+    }
+    cfg.cap_bytes = mib << 20;
+    return cfg;
+}
+// Opt-in bounded layer-local dense FP16 dequant cache (STRATA_METAL_DQ_CACHE=1): reuses a single Metal arena across
+// layers so multi-pack prefill dequantizes each dense weight once per layer instead of once per pack. Metal's
+// per-range hazard tracker orders the next layer's poly_dq writes after the prior layer's mm_gemm reads without sync.
+struct LayerDqCache {
+    struct Key {
+        const void* w = nullptr;
+        int type = 0;
+        int64_t nr = 0;
+        int64_t nc = 0;
+        bool operator==(const Key& o) const { return w == o.w && type == o.type && nr == o.nr && nc == o.nc; }
+    };
+    struct Entry {
+        Key key;
+        void* ptr = nullptr;
+        size_t bytes = 0;
+    };
+    std::atomic<void*> active_stream{nullptr};
+    std::mutex mu;
+    void* owner_stream = nullptr;
+    void* arena = nullptr;
+    size_t arena_cap = 0;
+    size_t cursor = 0;
+    bool layer_enabled = false;
+    std::vector<Entry> entries;
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+
+    ~LayerDqCache() {
+        if (arena) {
+            gpu::device_synchronize();
+            gpu::free_device(arena);
+            arena = nullptr;
+        }
+    }
+    bool is_active_for(void* s) const noexcept {
+        return s != nullptr && active_stream.load(std::memory_order_acquire) == s;
+    }
+    void begin_layer(void* s) {
+        const DqCacheCfg cfg = parse_dq_cache_env();
+        std::lock_guard<std::mutex> lk(mu);
+        if (!s) return;
+        // Never steal an active arena owned by another stream (concurrent Engines fall back cleanly to dq_store).
+        if (owner_stream != nullptr && owner_stream != s &&
+            active_stream.load(std::memory_order_relaxed) != nullptr) {
+            return;
+        }
+        if (owner_stream != nullptr && owner_stream != s) {
+            gpu::stream_synchronize(static_cast<gpu::Stream>(owner_stream));
+            owner_stream = nullptr;
+        }
+        entries.clear();
+        cursor = 0;
+        layer_enabled = false;
+        if (!cfg.enabled || cfg.cap_bytes == 0) {
+            active_stream.store(nullptr, std::memory_order_release);
+            owner_stream = nullptr;
+            return;
+        }
+        if (!arena || arena_cap != cfg.cap_bytes) {
+            if (arena) {
+                gpu::free_device(arena);
+                arena = nullptr;
+                arena_cap = 0;
+            }
+            void* next = nullptr;
+            if (gpu::malloc_device_raw(&next, cfg.cap_bytes) != gpu::kSuccess || !next) {
+                active_stream.store(nullptr, std::memory_order_release);
+                owner_stream = nullptr;
+                return;
+            }
+            arena = next;
+            arena_cap = cfg.cap_bytes;
+        }
+        owner_stream = s;
+        layer_enabled = true;
+        active_stream.store(s, std::memory_order_release);
+    }
+    void pause(void* s) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (s != nullptr && owner_stream == s) {
+            active_stream.store(nullptr, std::memory_order_release);
+        }
+    }
+    void resume(void* s) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (s != nullptr && owner_stream == s && layer_enabled && arena && arena_cap > 0) {
+            active_stream.store(s, std::memory_order_release);
+        }
+    }
+    void end_read(void* s) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (s != nullptr && owner_stream != s) return;
+        layer_enabled = false;
+        active_stream.store(nullptr, std::memory_order_release);
+        owner_stream = nullptr;
+        entries.clear();
+        cursor = 0;
+    }
+    void free_arena(void* s) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (s != nullptr && owner_stream != nullptr && owner_stream != s &&
+            active_stream.load(std::memory_order_relaxed) != nullptr) {
+            return;
+        }
+        layer_enabled = false;
+        active_stream.store(nullptr, std::memory_order_release);
+        owner_stream = nullptr;
+        entries.clear();
+        cursor = 0;
+        if (arena) {
+            gpu::free_device(arena);
+            arena = nullptr;
+            arena_cap = 0;
+        }
+    }
+    void* lookup_or_alloc(void* s, const Key& k, size_t half_bytes, bool& hit) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (!s || owner_stream != s || active_stream.load(std::memory_order_relaxed) != s || !arena) return nullptr;
+        for (const Entry& e : entries) {
+            if (e.key == k) {
+                hit = true;
+                ++hits;
+                return e.ptr;
+            }
+        }
+        const size_t off = (cursor + 255u) & ~size_t(255u);
+        if (off > arena_cap || half_bytes > arena_cap - off) return nullptr;
+        void* ptr = static_cast<uint8_t*>(arena) + off;
+        cursor = off + half_bytes;
+        entries.push_back({k, ptr, half_bytes});
+        hit = false;
+        ++misses;
+        return ptr;
+    }
+    DqCacheStats stats() {
+        std::lock_guard<std::mutex> lk(mu);
+        return {hits, misses, arena_cap, cursor, active_stream.load(std::memory_order_relaxed) != nullptr};
+    }
+    void reset_stats() {
+        std::lock_guard<std::mutex> lk(mu);
+        hits = 0;
+        misses = 0;
+    }
+};
+LayerDqCache& layer_dq_cache() {
+    static LayerDqCache c;
+    return c;
 }
 struct MoEProfStats { uint64_t act_exp,act_rows; };
 MoEProfStats moe_prof_stats(const int32_t* bounds,int n,int64_t total,int64_t max_rows,bool has_from,void* s) {
@@ -770,6 +961,7 @@ Mmq::Mmq() {
                            "poly_mul_iq2_xxs_k1g_gu_swiglu_q8","poly_mul_iq3_s_k1g_gu_swiglu_q8"})
             gpu::metal::pipeline("poly_quantized",source.c_str(),k,error);
     }
+    warm_gdn_chunk_pipelines();
 }
 Mmq::~Mmq() = default;
 bool Mmq::fits(int t,int64_t rows,int64_t cols) {
@@ -803,23 +995,33 @@ bool Mmq::reads_by_index(int,int64_t cols) {
 }
 bool Mmq::int8(int,int64_t) { return false; }   // rows in q8_1 or fp16 here, never gemm_iq_i8_quantize's
 namespace {
+bool is_apple9_iq_sg2_type(int type) {
+    return type == 16 || type == 17 || type == 18 || type == 19 ||
+           type == 21 || type == 22 || type == 23 || type == 29;
+}
 void mm_mul_launch(const void* w,const int64_t* at,int type,int64_t nr,int64_t nc,size_t stride,int n,const void* x,
                    const int32_t* bounds,const int32_t* ids,int64_t total,int64_t max_rows,float* y,int64_t ld,void* s,
                    const int32_t* from) {
     MArgs m;m.p[0]=w;m.p[1]=x;m.p[2]=y;m.p[3]=ids;m.p[4]=bounds;m.p[5]=from;m.p[6]=at;
     m.stride=stride;m.row_bytes=quant::row_bytes(type,nc);m.ld=uint64_t(ld);m.ni=int(nc);m.no=int(nr);m.total=int(total);
     const int64_t rows=bounds?max_rows:total;
-    // On Apple9 (!is_apple10), matrices of 16 rows or fewer take the 16x64x64x2 tile; 17..32 rows take 32x64x64x2
-    // for iq2_xs/iq3_xxs/iq2_s (half the register pressure of sg=4) and 32x64x64x4 otherwise.  Apple10 keeps its
-    // original 32x64x64x4 / 64x64x64x4 behavior unchanged.  The products are the same to the bit whatever the tile.
+    // On Apple9 (!is_apple10), matrices of 16 rows or fewer take the 16x64x64x2 tile; 17..32 rows (and batched
+    // MoE calls with bounds != nullptr and > 16 rows) take 32x64x64x2 for Apple9 IQ types (half the register
+    // pressure of sg=4) and 32x64x64x4 otherwise.  Apple10 keeps its original 32x64x64x4 / 64x64x64x4 behavior
+    // unchanged.  The products are the same to the bit whatever the tile.
     MmTile t=mm_tile;
     if(from) {
-        // Only (64,64,64,4) and (32,64,64,4) are instantiated for poly_mm_idx.
-        t=MmTile{rows<=32?32:64,64,64,4};
-        if(mm_tile_forced && (mm_tile.tm==32 || mm_tile.tm==64) && mm_tile.tn==64 && mm_tile.tk==64 && mm_tile.sg==4)
+        // (64,64,64,4), (32,64,64,4), (32,64,64,2), and (16,64,64,2) are instantiated for poly_mm_idx.
+        if(!is_apple10() && is_apple9_iq_sg2_type(type))
+            t=rows<=16?MmTile{16,64,64,2}:MmTile{32,64,64,2};
+        else
+            t=MmTile{rows<=16?16:rows<=32?32:64,64,64,rows<=16?2:4};
+        if(mm_tile_forced && mm_tile.tn==64 && mm_tile.tk==64 &&
+           ((mm_tile.tm==16 && mm_tile.sg==2) || (mm_tile.tm==32 && (mm_tile.sg==2 || mm_tile.sg==4)) ||
+            (mm_tile.tm==64 && mm_tile.sg==4)))
             t=mm_tile;
     } else if(!mm_tile_forced) {
-        const bool default_tile=(t.tm==64 && t.tn==64 && t.tk==64 && t.sg==4);
+        const bool default_tile=!env_mm_tile().set && (t.tm==64 && t.tn==64 && t.tk==64 && t.sg==4);
         if(rows<=16) {
             const auto& e16=env_mm_tile_16();
             if(e16.set && nc%e16.tile.tk==0) t=e16.tile;
@@ -828,9 +1030,10 @@ void mm_mul_launch(const void* w,const int64_t* at,int type,int64_t nr,int64_t n
             const auto& e32=env_mm_tile_32();
             if(e32.set && nc%e32.tile.tk==0) t=e32.tile;
             else if(default_tile) {
-                const bool q4_iq=(type==17 || type==18 || type==22); // iq2_xs, iq3_xxs, iq2_s
-                t=(!is_apple10() && q4_iq)?MmTile{32,64,64,2}:MmTile{32,64,64,4};
+                t=(!is_apple10() && is_apple9_iq_sg2_type(type))?MmTile{32,64,64,2}:MmTile{32,64,64,4};
             }
+        } else if(default_tile && bounds!=nullptr && !is_apple10() && is_apple9_iq_sg2_type(type)) {
+            t=MmTile{32,64,64,2};
         }
     }
     const std::string name=std::string(from?"poly_mm_idx_":"poly_mm_")+quant_name(type)+"_"+std::to_string(t.tm)+"_"+std::to_string(t.tn)+"_"+
@@ -882,15 +1085,23 @@ void Mmq::mul(const void* w,int type,int64_t nr,int64_t nc,size_t stride,int n,c
         return;
     }
     if(mm_rows(nc) && !bounds && !ids && ld==nr && total>=kDqRows && half_bytes<=kDqMax) {
-        if(void* cur_dq=dq_store().ensure(half_bytes)) {
-            MArgs m;m.p[0]=w;m.p[1]=cur_dq;m.row_bytes=quant::row_bytes(type,nc);m.ni=int(nc);m.no=int(nr);
-            const uint64_t threads=uint64_t(nr)*uint64_t(nc/16);
-            if(__builtin_expect(gpu::metal::prof_level()>0,0))
-                gpu::metal::prof_push_hint({gpu::metal::ProfCat::Quantize,uint64_t(m.row_bytes)*nr+2ULL*uint64_t(nr)*nc,0});
-            const gpu::metal::Access modes[2]={gpu::metal::Access::R,gpu::metal::Access::W};
-            const size_t sizes[2]={size_t(m.row_bytes)*size_t(nr),2ULL*size_t(nr)*size_t(nc)};
-            dispatch("poly_mm",mm_source(),(std::string("poly_dq_")+quant_name(type)).c_str(),m,s,
-                     {uint32_t((threads+255)/256),1,1},256,{m.p,2,true,nullptr,modes,sizes});
+        void* cur_dq=nullptr;
+        bool dq_hit=false;
+        if(__builtin_expect(layer_dq_cache().is_active_for(s),0) && !gpu::stream_capturing(static_cast<gpu::Stream>(s))) {
+            cur_dq=layer_dq_cache().lookup_or_alloc(s,LayerDqCache::Key{w,type,nr,nc},half_bytes,dq_hit);
+        }
+        if(!cur_dq) cur_dq=dq_store().ensure(half_bytes);
+        if(cur_dq) {
+            if(!dq_hit) {
+                MArgs m;m.p[0]=w;m.p[1]=cur_dq;m.row_bytes=quant::row_bytes(type,nc);m.ni=int(nc);m.no=int(nr);
+                const uint64_t threads=uint64_t(nr)*uint64_t(nc/16);
+                if(__builtin_expect(gpu::metal::prof_level()>0,0))
+                    gpu::metal::prof_push_hint({gpu::metal::ProfCat::Quantize,uint64_t(m.row_bytes)*nr+2ULL*uint64_t(nr)*nc,0});
+                const gpu::metal::Access modes[2]={gpu::metal::Access::R,gpu::metal::Access::W};
+                const size_t sizes[2]={size_t(m.row_bytes)*size_t(nr),2ULL*size_t(nr)*size_t(nc)};
+                dispatch("poly_mm",mm_source(),(std::string("poly_dq_")+quant_name(type)).c_str(),m,s,
+                         {uint32_t((threads+255)/256),1,1},256,{m.p,2,true,nullptr,modes,sizes});
+            }
             mm_gemm(x,cur_dq,y,int(total),int(nr),int(nc),false,s);
             return;
         }
@@ -919,7 +1130,17 @@ void Mmq::mul_at(const void* w,const int64_t* at,int type,int64_t nr,int64_t nc,
     mm_mul_launch(w,at,type,nr,nc,0,n,x,bounds,ids,total,max_rows,y,ld,s,from);
 }
 }
+namespace strata::poly::metal_detail {
+DqCacheStats dq_cache_stats() { return layer_dq_cache().stats(); }
+void dq_cache_reset_stats() { layer_dq_cache().reset_stats(); }
+}
 namespace strata::poly {
+void dq_cache_validate_env() { (void) metal_detail::parse_dq_cache_env(); }
+void dq_cache_begin_layer(void* s) { metal_detail::layer_dq_cache().begin_layer(s); }
+void dq_cache_pause(void* s) { metal_detail::layer_dq_cache().pause(s); }
+void dq_cache_resume(void* s) { metal_detail::layer_dq_cache().resume(s); }
+void dq_cache_end_read(void* s) { metal_detail::layer_dq_cache().end_read(s); }
+void dq_cache_free(void* s) { metal_detail::layer_dq_cache().free_arena(s); }
 bool mm_rows_active(int64_t cols) { return metal_detail::mm_rows(cols); }
 void mmvq_indexed(int ggml_type, const void* weights, const int32_t* row_ids, const void* x_q8_1, float* y,
                   int n_in, int n_out, int rows, void* stream) {

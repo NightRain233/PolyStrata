@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <numeric>
 #include <stdexcept>
 #include <vector>
@@ -599,6 +600,239 @@ static int test_route_parallel_parity(g::Stream stream) {
     return fails;
 }
 
+static int test_moe_gather_add(g::Stream stream) {
+    int fails = 0;
+    auto near_1e5 = [](float a, double b) {
+        return std::isfinite(a) && std::abs(double(a) - b) <= 1e-5 * (1.0 + std::abs(b));
+    };
+
+    // 1. Vectorized v4 (n_embd = 256, 2048) AND scalar fallback (n_embd = 259, plus optimize=false):
+    //    Includes multi-expert collisions on same token, an empty token (tok_off[i] == tok_off[i+1]),
+    //    non-contiguous permuted tok_ids, untouched tokens in acc, and 3 sequential sub-batches onto pre-populated acc.
+    const int acc_rows = 37;
+    for (bool opt : {false, true}) {
+        g::metal::set_optimize(opt);
+        for (int n_embd : {256, 259, 2048}) {
+            std::vector<float> acc_init(size_t(acc_rows) * size_t(n_embd));
+            std::vector<double> ref(acc_init.size());
+            for (size_t i = 0; i < acc_init.size(); ++i) {
+                acc_init[i] = float(0.4 * std::cos(double(i) * 0.11 + n_embd));
+                ref[i] = double(acc_init[i]);
+            }
+            Dev d_acc(acc_init.size() * sizeof(float));
+            d_acc.put(acc_init.data(), acc_init.size() * sizeof(float));
+
+            // Simulate moe_shared (pre-populated acc) + 3 sequential sub-batches with overlapping & non-contiguous tok_ids.
+            // Keep sub-batch device buffers alive until stream_synchronize so all 3 launches execute back-to-back in-flight.
+            std::vector<std::unique_ptr<Dev>> live_bufs;
+            live_bufs.reserve(15);
+            for (int sb = 0; sb < 3; ++sb) {
+                // Non-contiguous permuted unique token IDs; slot 2 is an explicit empty token (tok_off[2] == tok_off[3])
+                const std::vector<int32_t> tok_ids = (sb == 0)
+                    ? std::vector<int32_t>{31, 4, 19, 0, 27, 11}
+                    : (sb == 1)
+                    ? std::vector<int32_t>{11, 35, 2, 31, 14}
+                    : std::vector<int32_t>{0, 36, 19, 4, 22, 31, 8};
+                const int n_tok = (int) tok_ids.size();
+                std::vector<int32_t> tok_off(size_t(n_tok + 1), 0);
+                std::vector<int32_t> row_idx;
+                std::vector<float> row_w;
+                // Deterministic multiplicity: 1..5 expert collisions per token, and 0 for i == 2 (empty token)
+                const int n_rows_total = 28 + sb * 5;
+                int cursor = 0;
+                for (int i = 0; i < n_tok; ++i) {
+                    tok_off[size_t(i)] = cursor;
+                    const int deg = (i == 2) ? 0 : (1 + ((i * 3 + sb * 2) % 5));
+                    for (int k = 0; k < deg; ++k) {
+                        // Permuted row indices inside [0, n_rows_total)
+                        const int r = (cursor * 7 + k * 3 + sb * 5) % n_rows_total;
+                        row_idx.push_back(r);
+                        row_w.push_back(0.08f + 0.13f * float((i + k + sb) % 7) - 0.04f * float(k & 1));
+                        ++cursor;
+                    }
+                }
+                tok_off[size_t(n_tok)] = cursor;
+                const int n_rows = std::max(n_rows_total, cursor);
+
+                std::vector<float> dx(size_t(n_rows) * size_t(n_embd));
+                for (size_t i = 0; i < dx.size(); ++i)
+                    dx[i] = float(std::sin(double(i) * 0.19 + sb * 1.7 + n_embd * 0.01));
+
+                auto& d_dx = *live_bufs.emplace_back(std::make_unique<Dev>(dx.size() * sizeof(float)));
+                auto& d_tok_ids = *live_bufs.emplace_back(std::make_unique<Dev>(tok_ids.size() * sizeof(int32_t)));
+                auto& d_tok_off = *live_bufs.emplace_back(std::make_unique<Dev>(tok_off.size() * sizeof(int32_t)));
+                auto& d_row_idx = *live_bufs.emplace_back(std::make_unique<Dev>(std::max<size_t>(1, row_idx.size()) * sizeof(int32_t)));
+                auto& d_row_w = *live_bufs.emplace_back(std::make_unique<Dev>(std::max<size_t>(1, row_w.size()) * sizeof(float)));
+                d_dx.put(dx.data(), dx.size() * sizeof(float));
+                d_tok_ids.put(tok_ids.data(), tok_ids.size() * sizeof(int32_t));
+                d_tok_off.put(tok_off.data(), tok_off.size() * sizeof(int32_t));
+                d_row_idx.put(row_idx.data(), row_idx.size() * sizeof(int32_t));
+                d_row_w.put(row_w.data(), row_w.size() * sizeof(float));
+
+                p::moe_gather_add(d_dx.f(), d_tok_ids.i32(), d_tok_off.i32(), d_row_idx.i32(), d_row_w.f(),
+                                  d_acc.f(), n_embd, n_tok, n_rows, acc_rows, stream);
+
+                for (int i = 0; i < n_tok; ++i) {
+                    const int t = tok_ids[size_t(i)];
+                    for (int p_idx = tok_off[size_t(i)]; p_idx < tok_off[size_t(i + 1)]; ++p_idx) {
+                        const int r = row_idx[size_t(p_idx)];
+                        const double w = double(row_w[size_t(p_idx)]);
+                        for (int c = 0; c < n_embd; ++c) {
+                            ref[size_t(t) * size_t(n_embd) + size_t(c)] +=
+                                w * double(dx[size_t(r) * size_t(n_embd) + size_t(c)]);
+                        }
+                    }
+                }
+            }
+            ck(g::stream_synchronize(stream));
+            live_bufs.clear();
+            const auto got = d_acc.read(acc_init.size());
+            int local_bad = 0;
+            for (size_t i = 0; i < ref.size(); ++i) {
+                if (!near_1e5(got[i], ref[i])) {
+                    if (local_bad < 4) {
+                        std::fprintf(stderr, "moe_gather_add mismatch (opt=%d n_embd=%d idx=%zu): got=%.8g ref=%.8g\n",
+                                     int(opt), n_embd, i, got[i], ref[i]);
+                    }
+                    ++local_bad;
+                }
+            }
+            fails += local_bad;
+        }
+    }
+    // 2. Unaligned sub-pointer fallback check (n_embd = 256, acc shifted by +1 float -> must take scalar kernel cleanly)
+    g::metal::set_optimize(true);
+    {
+        const int n_embd = 256, n_tok = 3, n_rows = 5, acc_r = 6;
+        std::vector<float> acc_raw(size_t(acc_r) * n_embd + 4, 0.25f);
+        std::vector<float> dx_raw(size_t(n_rows) * n_embd + 4);
+        for (size_t i = 0; i < dx_raw.size(); ++i) dx_raw[i] = float(std::sin(double(i) * 0.29));
+        const std::vector<int32_t> tok_ids = {5, 1, 3};
+        const std::vector<int32_t> tok_off = {0, 2, 2, 5};
+        const std::vector<int32_t> row_idx = {4, 0, 2, 1, 3};
+        const std::vector<float> row_w = {0.3f, 0.7f, 0.2f, 0.5f, 0.1f};
+        Dev d_dx(dx_raw.size() * 4), d_acc(acc_raw.size() * 4);
+        Dev d_ids(tok_ids.size() * 4), d_off(tok_off.size() * 4), d_ri(row_idx.size() * 4), d_rw(row_w.size() * 4);
+        d_dx.put(dx_raw.data(), dx_raw.size() * 4);
+        d_acc.put(acc_raw.data(), acc_raw.size() * 4);
+        d_ids.put(tok_ids.data(), tok_ids.size() * 4);
+        d_off.put(tok_off.data(), tok_off.size() * 4);
+        d_ri.put(row_idx.data(), row_idx.size() * 4);
+        d_rw.put(row_w.data(), row_w.size() * 4);
+        p::moe_gather_add(d_dx.f() + 1, d_ids.i32(), d_off.i32(), d_ri.i32(), d_rw.f(),
+                          d_acc.f() + 1, n_embd, n_tok, n_rows, acc_r, stream);
+        // Zero-work early returns must be no-ops
+        p::moe_gather_add(d_dx.f(), d_ids.i32(), d_off.i32(), d_ri.i32(), d_rw.f(), d_acc.f(), n_embd, 0, n_rows, acc_r, stream);
+        p::moe_gather_add(d_dx.f(), d_ids.i32(), d_off.i32(), d_ri.i32(), d_rw.f(), d_acc.f(), n_embd, n_tok, 0, acc_r, stream);
+        ck(g::stream_synchronize(stream));
+        const auto got = d_acc.read(acc_raw.size());
+        std::vector<double> ref(acc_raw.begin(), acc_raw.end());
+        for (int i = 0; i < n_tok; ++i) {
+            const int t = tok_ids[size_t(i)];
+            for (int p_idx = tok_off[size_t(i)]; p_idx < tok_off[size_t(i + 1)]; ++p_idx) {
+                const int r = row_idx[size_t(p_idx)];
+                for (int c = 0; c < n_embd; ++c)
+                    ref[1 + size_t(t) * n_embd + c] += double(row_w[size_t(p_idx)]) * double(dx_raw[1 + size_t(r) * n_embd + c]);
+            }
+        }
+        for (size_t i = 0; i < ref.size(); ++i) fails += !near_1e5(got[i], ref[i]);
+    }
+    return fails;
+}
+
+static int test_gather_half(g::Stream stream) {
+    int fails = 0;
+    // 1. Vectorized v8 (n_embd=256, 2048, opt=true) and scalar f16 (n_embd=259 or opt=false), permuted + duplicate row_ids.
+    for (bool opt : {false, true}) {
+        g::metal::set_optimize(opt);
+        for (int n_embd : {256, 259, 2048}) {
+            const int src_rows = 31;
+            const int n_rows = 45;
+            std::vector<uint16_t> src(size_t(src_rows) * size_t(n_embd));
+            for (size_t i = 0; i < src.size(); ++i) {
+                src[i] = static_cast<uint16_t>((i * 131u + uint32_t(n_embd) * 17u + (opt ? 7u : 3u)) & 0xFFFFu);
+            }
+            std::vector<int32_t> row_ids(static_cast<size_t>(n_rows));
+            for (int r = 0; r < n_rows; ++r) {
+                row_ids[size_t(r)] = (r * 13 + (r / 5) * 3) % src_rows; // permuted + duplicate indices
+            }
+            row_ids[0] = src_rows - 1;
+            row_ids[1] = 0;
+            row_ids[2] = src_rows - 1; // explicit duplicate
+            row_ids[3] = 0;            // explicit duplicate
+
+            const size_t kPad = 16;
+            const uint16_t kGuard = 0xA55Au;
+            std::vector<uint16_t> dst_init(size_t(n_rows) * size_t(n_embd) + kPad, kGuard);
+            Dev d_src(src.size() * 2), d_ids(row_ids.size() * 4), d_dst(dst_init.size() * 2);
+            d_src.put(src.data(), src.size() * 2);
+            d_ids.put(row_ids.data(), row_ids.size() * 4);
+            d_dst.put(dst_init.data(), dst_init.size() * 2);
+
+            p::gather_half(d_src.ptr, d_ids.i32(), d_dst.ptr, n_embd, n_rows, src_rows, stream);
+            ck(g::stream_synchronize(stream));
+
+            std::vector<uint16_t> got(dst_init.size());
+            ck(g::memcpy_sync(got.data(), d_dst.ptr, got.size() * 2, g::kDeviceToHost));
+            for (int r = 0; r < n_rows; ++r) {
+                const int sr = row_ids[size_t(r)];
+                const size_t doff = size_t(r) * size_t(n_embd);
+                const size_t soff = size_t(sr) * size_t(n_embd);
+                if (std::memcmp(got.data() + doff, src.data() + soff, size_t(n_embd) * 2) != 0) ++fails;
+            }
+            for (size_t k = 0; k < kPad; ++k) {
+                if (got[size_t(n_rows) * size_t(n_embd) + k] != kGuard) ++fails;
+            }
+        }
+    }
+
+    // 2. Unaligned +1 half sub-pointer scalar fallback (with optimize=true and n_embd%8==0) + zero-work early returns.
+    {
+        g::metal::set_optimize(true);
+        const int n_embd = 64, src_rows = 9, n_rows = 11;
+        const uint16_t kGuard = 0x5AA5u;
+        std::vector<uint16_t> src_raw(size_t(src_rows) * size_t(n_embd) + 2, kGuard);
+        for (size_t i = 0; i < size_t(src_rows) * size_t(n_embd); ++i) {
+            src_raw[1 + i] = static_cast<uint16_t>((i * 257u + 19u) & 0xFFFFu);
+        }
+        std::vector<int32_t> row_ids = {8, 0, 5, 5, 2, 7, 1, 8, 3, 4, 6};
+        std::vector<uint16_t> dst_raw(size_t(n_rows) * size_t(n_embd) + 2, kGuard);
+        Dev d_src(src_raw.size() * 2), d_ids(row_ids.size() * 4), d_dst(dst_raw.size() * 2);
+        d_src.put(src_raw.data(), src_raw.size() * 2);
+        d_ids.put(row_ids.data(), row_ids.size() * 4);
+        d_dst.put(dst_raw.data(), dst_raw.size() * 2);
+
+        const uint16_t* src_u1 = static_cast<const uint16_t*>(d_src.ptr) + 1;
+        uint16_t* dst_u1 = static_cast<uint16_t*>(d_dst.ptr) + 1;
+        p::gather_half(src_u1, d_ids.i32(), dst_u1, n_embd, n_rows, src_rows, stream);
+        // Zero-work early returns must be no-ops (even with null pointers / zero src_rows).
+        p::gather_half(nullptr, nullptr, nullptr, n_embd, 0, 0, stream);
+        p::gather_half(nullptr, nullptr, nullptr, 0, n_rows, 0, stream);
+        p::gather_half(d_src.ptr, d_ids.i32(), d_dst.ptr, n_embd, 0, src_rows, stream);
+        p::gather_half(d_src.ptr, d_ids.i32(), d_dst.ptr, 0, n_rows, src_rows, stream);
+        ck(g::stream_synchronize(stream));
+
+        std::vector<uint16_t> got(dst_raw.size());
+        ck(g::memcpy_sync(got.data(), d_dst.ptr, got.size() * 2, g::kDeviceToHost));
+        if (got.front() != kGuard || got.back() != kGuard) ++fails;
+        for (int r = 0; r < n_rows; ++r) {
+            const int sr = row_ids[size_t(r)];
+            if (std::memcmp(got.data() + 1 + size_t(r) * size_t(n_embd),
+                            src_raw.data() + 1 + size_t(sr) * size_t(n_embd), size_t(n_embd) * 2) != 0)
+                ++fails;
+        }
+
+        // Invalid args must throw std::invalid_argument.
+        bool threw_src = false, threw_null = false;
+        try { p::gather_half(d_src.ptr, d_ids.i32(), d_dst.ptr, n_embd, 1, 0, stream); }
+        catch (const std::invalid_argument&) { threw_src = true; }
+        try { p::gather_half(nullptr, d_ids.i32(), d_dst.ptr, n_embd, 1, src_rows, stream); }
+        catch (const std::invalid_argument&) { threw_null = true; }
+        if (!threw_src || !threw_null) ++fails;
+    }
+    return fails;
+}
+
 int main() {
     int fails = 0;
     g::Stream stream; ck(g::stream_create(&stream));
@@ -716,6 +950,8 @@ int main() {
     }
     fails += test_route_rank_gated_and_consensus(stream);
     fails += test_route_parallel_parity(stream);
+    fails += test_moe_gather_add(stream);
+    fails += test_gather_half(stream);
     // Indexed-row GEMV (gemv_f32_indexed / gemv_bf16_indexed) and likeliest_remap / likeliest_rows_remap parity
     {
         const int total_rows = 1024, no = 257, kPad = 32;
@@ -884,6 +1120,31 @@ int main() {
                     if (row[i] > mx - 20.0f) s += std::exp(double(row[i] - mx));
                 fails += (bo[size_t(r)].token != exp_big[r]);
                 fails += !near(bo[size_t(r)].prob, 1.0 / s);
+            }
+        }
+    }
+    // swiglu_clamp_half parity (separate gate & up buffers -> FP16 output, both finite clamp and +inf)
+    {
+        const int sn = 1024;
+        std::vector<float> sg(sn), su(sn);
+        for (int i = 0; i < sn; ++i) {
+            sg[size_t(i)] = std::sin(0.17f * float(i)) * 4.5f;
+            su[size_t(i)] = std::cos(0.23f * float(i)) * 4.5f;
+        }
+        Dev dg(sn * 4), du(sn * 4), d_ref(sn * 4), d_h(sn * 2), d_h_f32(sn * 4);
+        dg.put(sg.data(), sn * 4);
+        du.put(su.data(), sn * 4);
+        for (float lim : {3.0f, std::numeric_limits<float>::infinity()}) {
+            p::swiglu_clamp(dg.f(), du.f(), d_ref.f(), sn, lim, stream);
+            const bool ok = p::swiglu_clamp_half(dg.f(), du.f(), d_h.ptr, sn, lim, stream);
+            p::f16_to_f32(static_cast<const uint16_t*>(d_h.ptr), d_h_f32.f(), size_t(sn), stream);
+            ck(g::stream_synchronize(stream));
+            if (!ok) ++fails;
+            const auto ref = d_ref.read(size_t(sn));
+            const auto got = d_h_f32.read(size_t(sn));
+            for (int i = 0; i < sn; ++i) {
+                const float tol = 2e-3f + 2e-3f * std::fabs(ref[size_t(i)]);
+                if (!(std::fabs(got[size_t(i)] - ref[size_t(i)]) <= tol)) ++fails;
             }
         }
     }

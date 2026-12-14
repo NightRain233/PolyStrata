@@ -252,6 +252,99 @@ void q4_gr_gate_mean_quant(const float* xn, const float* gate, float* mixed, voi
     run(name, a, stream, {uint32_t(rows), 1, 1}, 256, {a.p, mixed_xq ? 4u : 3u, true, nullptr, modes, sizes});
 }
 
+void q4_gr_norm_half(const float* r, const float* w_norm, void* gr_xn_h,
+                     int n_embd, int hc, int rows, float eps, void* stream) {
+    if (rows <= 0 || n_embd <= 0) return;
+    if ((n_embd & 3) != 0 || ((uintptr_t(r) | uintptr_t(w_norm)) & 15u) != 0u || (uintptr_t(gr_xn_h) & 7u) != 0u)
+        throw std::invalid_argument("q4_gr_norm_half: requires n_embd % 4 == 0 and aligned buffers");
+    Q4Args a;
+    a.p[0] = r;
+    a.p[3] = w_norm;
+    a.p[4] = gr_xn_h;
+    a.n[0] = n_embd;
+    a.n[1] = hc;
+    a.f[0] = eps;
+
+    const void* refs[3] = {r, w_norm, gr_xn_h};
+    const gpu::metal::Access modes[3] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W};
+    const size_t hc_rows = size_t(rows) * size_t(hc);
+    const size_t sizes[3] = {4ULL * hc_rows * size_t(n_embd),
+                             4ULL * size_t(hc) * size_t(n_embd),
+                             2ULL * hc_rows * size_t(n_embd)};
+    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+        const uint64_t b = sizes[0] + sizes[1] + sizes[2];
+        gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem, b, 4ULL * hc_rows * uint64_t(n_embd)});
+    }
+    run("q4_gr_norm_vec4_half_0", a, stream, {uint32_t(rows * hc), 1, 1}, 256,
+        {refs, 3u, true, nullptr, modes, sizes});
+}
+
+void q4_gr_write_norm_half(float* r, const float* block_out, const float* prev_inject,
+                           const float* w_norm, void* gr_xn_h,
+                           int n_embd, int hc, int rows, float eps, void* stream) {
+    if (rows <= 0 || n_embd <= 0) return;
+    if ((n_embd & 3) != 0 || ((uintptr_t(r) | uintptr_t(block_out) | uintptr_t(w_norm)) & 15u) != 0u ||
+        (uintptr_t(gr_xn_h) & 7u) != 0u)
+        throw std::invalid_argument("q4_gr_write_norm_half: requires n_embd % 4 == 0 and aligned buffers");
+    Q4Args a;
+    a.p[0] = r;
+    a.p[1] = block_out;
+    a.p[2] = prev_inject;
+    a.p[3] = w_norm;
+    a.p[4] = gr_xn_h;
+    a.n[0] = n_embd;
+    a.n[1] = hc;
+    a.f[0] = eps;
+
+    const gpu::metal::Access modes[5] = {gpu::metal::Access::RW, gpu::metal::Access::R, gpu::metal::Access::R,
+                                         gpu::metal::Access::R, gpu::metal::Access::W};
+    const size_t hc_rows = size_t(rows) * size_t(hc);
+    const size_t sizes[5] = {4ULL * hc_rows * size_t(n_embd),
+                             4ULL * size_t(rows) * size_t(n_embd),
+                             4ULL * hc_rows,
+                             4ULL * size_t(hc) * size_t(n_embd),
+                             2ULL * hc_rows * size_t(n_embd)};
+    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+        const uint64_t b = 8ULL * hc_rows * uint64_t(n_embd) + sizes[1] + sizes[2] + sizes[3] + sizes[4];
+        gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem, b, 6ULL * hc_rows * uint64_t(n_embd)});
+    }
+    run("q4_gr_norm_vec4_half_1", a, stream, {uint32_t(rows * hc), 1, 1}, 256,
+        {a.p, 5u, true, nullptr, modes, sizes});
+}
+
+void q4_gr_gate_mean_f16in(const void* gr_xn_h, const float* gate, float* mixed, void* mixed_h,
+                           int n_embd, int hc, int rows, void* stream) {
+    if (rows <= 0 || n_embd <= 0) return;
+    if ((n_embd & 3) != 0 || ((uintptr_t(gate) | uintptr_t(mixed)) & 15u) != 0u ||
+        (uintptr_t(gr_xn_h) & 7u) != 0u || (mixed_h && (uintptr_t(mixed_h) & 7u) != 0u))
+        throw std::invalid_argument("q4_gr_gate_mean_f16in: requires n_embd % 4 == 0 and aligned buffers");
+    Q4Args a;
+    a.p[0] = gr_xn_h;
+    a.p[1] = gate;
+    a.p[2] = mixed;
+    a.p[3] = mixed_h;
+    a.n[0] = n_embd;
+    a.n[1] = hc;
+
+    const gpu::metal::Access modes[4] = {gpu::metal::Access::R, gpu::metal::Access::R,
+                                         gpu::metal::Access::W, gpu::metal::Access::W};
+    const size_t sizes[4] = {2ULL * size_t(rows) * size_t(hc) * size_t(n_embd),
+                             4ULL * size_t(rows) * size_t(hc) * size_t(n_embd),
+                             4ULL * size_t(rows) * size_t(n_embd),
+                             mixed_h ? 2ULL * size_t(rows) * size_t(n_embd) : 0ULL};
+    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+        const uint64_t b = sizes[0] + sizes[1] + sizes[2] + sizes[3];
+        const uint64_t fl = (3ULL * uint64_t(hc) + 1ULL) * uint64_t(rows) * uint64_t(n_embd);
+        gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem, b, fl});
+    }
+    const uint32_t n_embd4 = uint32_t(n_embd >> 2);
+    const uint32_t threads = (n_embd4 <= 64u) ? 64u : ((n_embd4 <= 128u) ? 128u : 256u);
+    const char* name = mixed_h ? (hc == 4 ? "q4_gr_gate_mean_vec4_f16in_1_4" : "q4_gr_gate_mean_vec4_f16in_1_0")
+                               : (hc == 4 ? "q4_gr_gate_mean_vec4_f16in_0_4" : "q4_gr_gate_mean_vec4_f16in_0_0");
+    run(name, a, stream, {grid_div(size_t(n_embd4), threads), uint32_t(rows), 1}, threads,
+        {a.p, mixed_h ? 4u : 3u, true, nullptr, modes, sizes});
+}
+
 // ---- 2. PLE N-gram Engram (blk.1) ----
 
 void q4_ple_gate_norm(const float* ple_k, const float* ple_v, const float* hidden,

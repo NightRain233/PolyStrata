@@ -43,7 +43,7 @@ protected:
     const float* expert_route_scale(int il) const override;
     const float* expert_route_scale_dev(int il) const override;
     void moe_shared(const Layer& L, int il, int n) override;
-    void router_scores(const Layer& L, int n) override;
+    void router_scores(const Layer& L, int n, const void* x_half = nullptr) override;
     bool plain_router() const override { return false; }
     void finish_logits(float* logits, int rows) override;
     float embed_scale() const override;

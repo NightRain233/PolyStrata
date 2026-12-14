@@ -92,6 +92,10 @@ struct Options {
     int stage_mib = 0;            ///< the buffer the experts that are not cached pass through, never more than a
                                   ///< layer's experts take; 0: 128 where a read can widen it (stage_read_mib) on
                                   ///< CUDA, else 2048, about what a layer of Q2_K experts leaves out of the cache
+    bool stage_fit = false;       ///< opt-in Metal whole-layer stage auto-fit (--stage-fit / STRATA_METAL_STAGE_FIT=1;
+                                  ///< explicit --stage-mib N always overrides)
+    bool moe_agg = false;         ///< opt-in Metal whole-layer token-aggregated streaming MoE (--moe-agg /
+                                  ///< STRATA_METAL_MOE_AGG=1; default off)
     int stage_read_mib = -1;      ///< a read of several calls: the staging buffer grows to this, at most what a
                                   ///< layer's experts take, with VRAM the expert cache lends it until the read is
                                   ///< done (end_read()), so that each layer's experts are copied once a read, not
@@ -427,6 +431,27 @@ public:
     int prefill_cache_bias_max() const { return opt_.prefill_cache_bias_max; }
     float prefill_skip_weight() const { return opt_.prefill_skip_weight; }
     bool prefill_prefetch() const { return opt_.prefill_prefetch; }
+    bool stage_fit() const {
+#if defined(STRATA_GPU_METAL)
+        return opt_.metal_balanced && opt_.stage_fit && opt_.stage_mib <= 0;
+#else
+        return false;
+#endif
+    }
+    bool moe_agg() const {
+#if defined(STRATA_GPU_METAL)
+        return opt_.moe_agg;
+#else
+        return false;
+#endif
+    }
+    static size_t metal_stage_fit_bytes(size_t step_max, size_t down_max, int target_cold, bool ring,
+                                        size_t min_bytes, size_t cap_bytes) noexcept;
+    static size_t metal_ring_half_bytes(size_t stage_bytes) noexcept;
+    static int metal_ring_half_for_layer(size_t half_bytes, size_t step, size_t down) noexcept;
+#if defined(STRATA_GPU_METAL)
+    static bool parse_metal_bool_env(const char* raw, const char* name);
+#endif
 
     /// Request-level unread prompt token scope for opt-in short-increment prefill cache bias (propagates to next_).
     void set_prefill_scope(int total_tokens) {
@@ -788,6 +813,21 @@ protected:
     /// Whether read() may take a prompt's calls through a layer together before the next layer.  Not where a call's
     /// layers keep rows of their own between them, or do not run in order.
     virtual bool reads_by_layer() const { return true; }
+    /// Whether this architecture supports whole-layer token-aggregated streaming MoE prefill (--moe-agg).
+    virtual bool supports_moe_agg() const { return false; }
+    /// Per-token scratch floats preserved from layer_head() to layer_tail() across Phase B (e.g. Qwen4 gr_inj_ffn_).
+    virtual int agg_tail_state_floats() const { return 0; }
+    virtual float* agg_tail_state_ptr() { return nullptr; }
+    /// Opt-in cross-layer deferred tail write in --moe-agg (Qwen4 STRATA_METAL_Q4_PREFILL_F16=1).
+    virtual bool can_defer_agg_tail_write(int il, int next_il) const {
+        (void) il;
+        (void) next_il;
+        return false;
+    }
+    virtual void set_agg_deferred_write(bool on) { (void) on; }
+    /// Opt-in direct FP16 destination for hc_ffn mixed output into agg_d_xq_ (eliminates Phase A poly_tohalf).
+    virtual void set_agg_ffn_xh_dst(void* dst) { (void) dst; }
+    virtual bool agg_ffn_xh_written() const { return false; }
     /// Where the staging buffer cannot be lent (ROCm on Linux), whether load() may size it to what the filled cache
     /// leaves out of a layer (trim_stage()) in place of a whole layer.
     virtual bool trims_stage() const { return false; }
@@ -847,6 +887,11 @@ protected:
     virtual const float* expert_route_scale_dev(int il) const { (void) il; return nullptr; }
     /// The shared expert, into fo_.  It runs on the GPU while the host routes.
     virtual void moe_shared(const Layer& L, int il, int n) = 0;
+    /// Optional FP16-input variant of moe_shared() reusing pre-converted FP16 xn_ (default delegates to moe_shared()).
+    virtual void moe_shared_half(const Layer& L, int il, int n, const void* x_half) {
+        (void) x_half;
+        moe_shared(L, il, n);
+    }
     /// False: run() launches moe_shared() as it is where it replays a layer's other launches (Layer::shared stays
     /// empty), for a family whose shared expert is a launch or two that a graph launch costs the host more than.
     virtual bool shared_recorded() const { return true; }
@@ -891,6 +936,7 @@ protected:
     }
     bool whole_rec_ = false;   ///< a call's whole pass is being recorded (head, experts and tail of every layer)
     bool chunk_end_ = false;   ///< true on the last layer of a chunked whole-pass recording (disables cross-layer defer)
+    bool q4_prefill_f16_ = false;   ///< opt-in STRATA_METAL_Q4_PREFILL_F16=1 (default OFF)
 #if defined(STRATA_GPU_METAL)
     bool planar_q8_ok_ = false;
     int planar_repack_tensors_ = 0;
@@ -908,8 +954,8 @@ protected:
     }
 #endif
     /// The scores of a layer's router for n tokens, into rl_.  The engine's own: the router's matrix times the
-    /// experts' input (xn_).
-    virtual void router_scores(const Layer& L, int n);
+    /// experts' input (xn_).  When x_half is non-null, reuses pre-converted FP16 xn_.
+    virtual void router_scores(const Layer& L, int n, const void* x_half = nullptr);
     /// router_scores() is lin(gate_inp) on xn_ with xq_: moe_router() may run it beside the next layer's
     virtual bool plain_router() const { return true; }
     /// The router (ffn_gate_inp) goes to VRAM as BF16 when its F32 values are all BF16 ones (upload()'s kExactBF16):
@@ -1205,6 +1251,7 @@ protected:
                     bool alone, size_t at = 0);
     bool stage_ring_enabled() const noexcept;
     bool ring_plan(int* half);
+    bool ring_plan_for(const Layer& L, int* half);
     void reset_call_state();
 #if defined(STRATA_GPU_METAL)
     struct StageCopyItem {
@@ -1213,6 +1260,8 @@ protected:
     };
     static bool parse_metal_stage_sort_env(const char* raw);
     static int parse_metal_stagers_env(const char* raw);
+    static int parse_metal_moe_dq_min_rows_env(const char* raw);
+    void fit_metal_stage();
     void metal_stage_copy(const Layer& L, int il, const int32_t* experts, int m, uint8_t* dst, Workers& pool,
                           std::vector<StageCopyItem>& scratch_order) const;
     struct MetalStageJob {
@@ -1239,6 +1288,12 @@ protected:
     void metal_stage_drain();
     void metal_stage_clear_halves();
     void metal_stage_stop();
+    static constexpr int kMaxAggWindow = 8192;
+    void ensure_agg_buffers(int win_rows, int tail_floats);
+    void ensure_agg_cpu_buffer(int win_rows);
+    void free_agg_buffers() noexcept;
+    size_t agg_buffers_bytes() const noexcept;
+    void moe_rows_agg(Layer& L, int il, int n, int next_moe_il);
 #endif
     // The pinned mirror (build_mirror()): the routed experts the card does not hold, in pinned host memory in a
     // card slot's layout.
@@ -1919,9 +1974,43 @@ protected:
     bool mstage_need_ev_free_ = false;            ///< main thread only: non-ring moe_rows() used stage_ since last sync
     int read_next_moe_il_ = -1;                   ///< main thread only: next MoE layer for cross-layer pre-staging on last pack
     int metal_stagers_ = 4;                       ///< opt-in STRATA_METAL_STAGERS (1..16, default 4)
+    int metal_moe_dq_min_rows_ = 0;               ///< opt-in STRATA_METAL_MOE_DQ_MIN_ROWS (>= 0, default 0 = off)
     bool metal_stage_sort_ = false;               ///< opt-in STRATA_METAL_STAGE_SORT=1 (sorted tensor-phase staging)
+    size_t metal_stage_fit_cap_ = 0;              ///< balanced Metal arena/4 cap computed in fill_expert_cache() for --stage-fit
+    bool metal_zero_copy_res_ = false;            ///< opt-in STRATA_METAL_ZERO_COPY_RES=1 (zero-copy UMA residuals in read())
     std::vector<StageCopyItem> mstage_order_;     ///< mstage_thread_ only: reusable sorted staging order buffer
     std::vector<StageCopyItem> stage_order_;      ///< stage() caller only: reusable sorted staging order buffer
+    // Whole-layer token-aggregated streaming MoE buffers (--moe-agg / STRATA_METAL_MOE_AGG=1), lazily allocated.
+    int agg_rows_ = 0;
+    size_t agg_tab_bytes_ = 0;
+    int agg_tail_floats_ = 0;
+    uint8_t* agg_h_xq_ = nullptr;
+    uint8_t* agg_d_xq_ = nullptr;
+    float* agg_fo_ = nullptr;
+    float* agg_tail_ = nullptr;
+    float* agg_h_rl_ = nullptr;
+    float* agg_d_rl_ = nullptr;
+    uint8_t* agg_h_tab_ = nullptr;
+    uint8_t* agg_d_tab_ = nullptr;
+    int agg_cpu_rows_ = 0;
+    float* agg_h_cpu_ = nullptr;
+    float* agg_d_cpu_ = nullptr;
+    std::vector<int32_t> agg_ids_;
+    std::vector<float> agg_wts_;
+    std::vector<uint32_t> agg_tok_mark_;
+    std::vector<int32_t> agg_tok_pos_;
+    uint32_t agg_tok_epoch_ = 0;
+    std::vector<int32_t> agg_row_tok_;
+    std::vector<float> agg_row_w_;
+    std::vector<int32_t> agg_exp_off_;
+    std::vector<int32_t> agg_exp_cnt_;
+    std::vector<int32_t> agg_csr_tok_;
+    std::vector<int32_t> agg_csr_cnt_;
+    std::vector<int32_t> agg_csr_cur_;
+    std::vector<int32_t> agg_sub_ex_;
+    std::vector<int32_t> agg_sub_off_;
+    std::vector<int32_t> agg_sub_len_;
+    std::vector<int64_t> agg_sub_at_;
 #endif
     void* ev_hr_ = nullptr;                       ///< marks the card's last read of h_r_ slot 0 by draft_input()/draft_rows_of()
     void* ev_hr_alt_ = nullptr;                   ///< marks the card's last read of h_r_ slot 1 by ping-pong draft_rows_of()

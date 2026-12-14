@@ -82,6 +82,22 @@ protected:
     bool draft_h_from_residual() const override { return true; }
     bool supports_batch_mtp() const override { return true; }
     bool supports_snap16() const override { return true; }
+    bool supports_moe_agg() const override { return true; }
+    int agg_tail_state_floats() const override { return hc_; }
+    float* agg_tail_state_ptr() override { return gr_inj_ffn_; }
+    bool can_defer_agg_tail_write(int il, int next_il) const override {
+        return q4_prefill_f16_ && il >= 0 && next_il == il + 1 && next_il < hi_ &&
+               next_il < (int) blocks_.size() && !blocks_[(size_t) next_il].has_ple && !df2_ && !opt_.dump;
+    }
+    void set_agg_deferred_write(bool on) override {
+        gr_deferred_write_ = on;
+        gr_deferred_moe_combine_ = false;
+    }
+    void set_agg_ffn_xh_dst(void* dst) override {
+        agg_ffn_xh_dst_ = dst;
+        if (dst != nullptr) agg_ffn_xh_written_ = false;
+    }
+    bool agg_ffn_xh_written() const override { return agg_ffn_xh_written_; }
     void draft_rows(const int32_t* tokens, int first, int n) override;
     void draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out) override;
     void draft_step(int32_t token, int i) override;
@@ -104,7 +120,7 @@ protected:
     }
     bool router_bf16() const override { return true; }
     bool plain_router() const override { return ahead_slots_ > 0; }
-    void router_scores(const Layer& L, int n) override;
+    void router_scores(const Layer& L, int n, const void* x_half = nullptr) override;
     int guess_vocab() const override { return 131072; }
     size_t extra_bytes() const override;
     size_t host_extra_bytes() const override;
@@ -146,6 +162,7 @@ protected:
     bool moe_parallel_wave(Layer& L, int il, int n) override;
 #endif
     void moe_shared(const Layer& L, int il, int n) override;
+    void moe_shared_half(const Layer& L, int il, int n, const void* x_half) override;
     void block_attend(int64_t pos, int n) override;
     void block_rows(int64_t pos, int n) override;
     void block_rows_of(int n);
@@ -251,10 +268,13 @@ private:
 
     GrWeights load_gr(int il, const char* prefix, bool need_inject);
     Dev load_hc_norm(const TensorInfo* t, const std::string& name);
-    void gr_read(const GrWeights& w, const float* r_in, float* out_mixed, void* out_xq, float* out_inj, int n);
-    void gr_read_after_write(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
+    const void* q8_xq() const { return gr_xq_stale_ ? nullptr : xq_; }
+    bool gr_can_f16(const GrWeights& w, const float* out_inj, int n) const;
+    bool gr_read(const GrWeights& w, const float* r_in, float* out_mixed, void* out_xq, float* out_inj, int n,
+                 void* out_xh = nullptr);
+    bool gr_read_after_write(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
                              float* out_mixed, void* out_xq, float* out_inj, int n,
-                             const Q4GrMoeCombine* moe_combine = nullptr);
+                             const Q4GrMoeCombine* moe_combine = nullptr, void* out_xh = nullptr);
     bool try_gr_fused(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
                       float* out_mixed, void* out_xq, float* out_inj, int n,
                       const Q4GrMoeCombine* moe_combine = nullptr);
@@ -264,7 +284,8 @@ private:
     bool can_moe_parallel_wave(const Layer& L, int il, int n) const;
     bool launch_sh_gu_swiglu_q8(const Layer& L, int il, int n);
 #endif
-    void gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* out_xq, float* out_inj, int n);
+    void gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* out_xq, float* out_inj, int n,
+                   bool xn_is_half = false, void* out_xh = nullptr);
 
     struct PlePrefetchSlot {
         bool active = false;
@@ -406,6 +427,10 @@ private:
     bool ple_wait_needed_ = false;
     bool gr_deferred_write_ = false;
     bool gr_deferred_moe_combine_ = false;
+    bool gr_xq_stale_ = false;
+    const void* gr_attn_xh_ = nullptr;
+    void* agg_ffn_xh_dst_ = nullptr;
+    bool agg_ffn_xh_written_ = false;
     int sh_gu_mode_ = 0;               // 0=none, 1=sh_q8_ ready (fused ids_gu_swiglu), 2=g_/u_ ready (lin_pair)
     bool all_layers_moe_combine_ok_ = false;
     std::atomic<bool> ple_warm_stop_{false};

@@ -231,6 +231,58 @@ int test_gr(g::Stream s) {
         }
         bad += compare(dmix.read(ref_mix.size()), ref_mix, "q4_gr_gate_mean scalar fallback ne=66");
     }
+    // 4b) FP16 GR prefill kernels: q4_gr_norm_half, q4_gr_write_norm_half, q4_gr_gate_mean_f16in
+    //     Tests WRITE_PREV={false,true}, WRITE_HALF={false,true}, HC_FIXED={4,0 (hc=3)}, ne={256, 2048, 4608}.
+    for (int hcv : {4, 3}) {
+        for (int ne : {256, 2048, 4608}) {
+            if (hcv == 3 && ne > 256) continue;
+            const int rcnt = (ne >= 2048) ? 2 : 4;
+            auto rv = values(size_t(rcnt) * hcv * ne, 0.9f);
+            auto bov = values(size_t(rcnt) * ne, 0.5f);
+            auto injv = values(size_t(rcnt) * hcv, 0.7f);
+            auto wnv = values(size_t(hcv) * ne, 0.2f);
+            for (auto& v : wnv) v += 1.0f;
+            auto gate = values(size_t(rcnt) * hcv * ne, 1.2f);
+
+            for (bool write_prev : {false, true}) {
+                Buffer dr_ref(rv), dr_h(rv), dbo(bov), dinj(injv), dwn(wnv), dgate(gate);
+                Buffer dxn_ref(rv.size() * 4), dxn_h(rv.size() * 2), dxn_h_f32(rv.size() * 4);
+                Buffer dmix_ref(size_t(rcnt) * ne * 4), dmix_0(size_t(rcnt) * ne * 4), dmix_1(size_t(rcnt) * ne * 4);
+                Buffer dmix_h(size_t(rcnt) * ne * 2), dmix_h_f32(size_t(rcnt) * ne * 4);
+
+                if (write_prev) {
+                    p::q4_gr_write_norm_quant(dr_ref.as(), dbo.as(), dinj.as(), dwn.as(), dxn_ref.as(), nullptr,
+                                              ne, hcv, rcnt, eps, s);
+                    p::q4_gr_write_norm_half(dr_h.as(), dbo.as(), dinj.as(), dwn.as(), dxn_h.ptr,
+                                             ne, hcv, rcnt, eps, s);
+                } else {
+                    p::q4_gr_norm_quant(dr_ref.as(), dwn.as(), dxn_ref.as(), nullptr, ne, hcv, rcnt, eps, s);
+                    p::q4_gr_norm_half(dr_h.as(), dwn.as(), dxn_h.ptr, ne, hcv, rcnt, eps, s);
+                }
+                p::f16_to_f32(static_cast<const uint16_t*>(dxn_h.ptr), dxn_h_f32.as(), rv.size(), s);
+                p::q4_gr_gate_mean_quant(dxn_ref.as(), dgate.as(), dmix_ref.as(), nullptr, ne, hcv, rcnt, s);
+                p::q4_gr_gate_mean_f16in(dxn_h.ptr, dgate.as(), dmix_0.as(), nullptr, ne, hcv, rcnt, s);
+                p::q4_gr_gate_mean_f16in(dxn_h.ptr, dgate.as(), dmix_1.as(), dmix_h.ptr, ne, hcv, rcnt, s);
+                p::f16_to_f32(static_cast<const uint16_t*>(dmix_h.ptr), dmix_h_f32.as(), size_t(rcnt) * ne, s);
+                ck(g::stream_synchronize(s));
+
+                char lbl[128];
+                if (write_prev) {
+                    std::snprintf(lbl, sizeof(lbl), "q4_gr_norm_half wp=1 hc=%d ne=%d r", hcv, ne);
+                    bad += compare(dr_h.read(rv.size()), dr_ref.read(rv.size()), lbl, 1e-6f);
+                }
+                std::snprintf(lbl, sizeof(lbl), "q4_gr_norm_half wp=%d hc=%d ne=%d xn", int(write_prev), hcv, ne);
+                bad += compare(dxn_h_f32.read(rv.size()), dxn_ref.read(rv.size()), lbl, 2e-3f);
+                const auto ref_mix = dmix_ref.read(size_t(rcnt) * ne);
+                std::snprintf(lbl, sizeof(lbl), "q4_gr_gate_mean_f16in wh=0 wp=%d hc=%d ne=%d", int(write_prev), hcv, ne);
+                bad += compare(dmix_0.read(ref_mix.size()), ref_mix, lbl, 2e-3f);
+                std::snprintf(lbl, sizeof(lbl), "q4_gr_gate_mean_f16in wh=1 f32 wp=%d hc=%d ne=%d", int(write_prev), hcv, ne);
+                bad += compare(dmix_1.read(ref_mix.size()), ref_mix, lbl, 2e-3f);
+                std::snprintf(lbl, sizeof(lbl), "q4_gr_gate_mean_f16in wh=1 f16 wp=%d hc=%d ne=%d", int(write_prev), hcv, ne);
+                bad += compare(dmix_h_f32.read(ref_mix.size()), ref_mix, lbl, 2e-3f);
+            }
+        }
+    }
     // Prefill microbenchmark for vectorized q4_gr_gate_mean_quant (512 x 2048 x hc=4 + Q8_1)
     {
         const int ne = 2048, hcv = 4, rcnt = 512;

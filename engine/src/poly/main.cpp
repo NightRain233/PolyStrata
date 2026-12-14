@@ -2302,7 +2302,7 @@ int serve(Session& ss) {
                 "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_elastic=1 "
                 "batch_slots=%d co_read=%d sessions=1 vision_shm=1 bin_tok=1 pinned_tokens=%lld pinned_slots=%zu "
                 "shared_prefix_mib=%lld prefix_at=%d shared_prefix_persist=%d prefill_cache_bias=%.2f "
-                "prefill_cache_bias_max=%d prefill_prefetch=%d engine=" STRATA_VERSION,
+                "prefill_cache_bias_max=%d prefill_prefetch=%d stage_fit=%d moe_agg=%d engine=" STRATA_VERSION,
                 engine.max_context(), cached_experts, total_experts,
                 (total_experts > 0 && cached_experts >= total_experts) ? 1 : 0,
                 (long long) (engine.cached_gib() * 1024.0),
@@ -2311,7 +2311,7 @@ int serve(Session& ss) {
                 !slots.empty() && engine.co_reads() ? 1 : 0, (long long) ss.kept.pinned_tokens(), ss.kept.pinned_count(),
                 (long long) ss.flags.o.auto_prefix_mib, ss.flags.o.auto_prefix_mib > 0 ? 1 : 0,
                 !ss.shared_prefix_dir.empty() ? 1 : 0, engine.prefill_cache_bias(), engine.prefill_cache_bias_max(),
-                engine.prefill_prefetch() ? 1 : 0);
+                engine.prefill_prefetch() ? 1 : 0, engine.stage_fit() ? 1 : 0, engine.moe_agg() ? 1 : 0);
     if (extra_conv_info) {
         std::printf(" checkpoint_dtype=%s park_checkpoints=%d conversation_cache_disk_mib=%lld",
                     strata::poly::checkpoint_dtype_name(engine.checkpoint_dtype()), ss.flags.o.park_checkpoints,
@@ -3926,6 +3926,11 @@ void usage() {
                  "                         128 on an NVIDIA card where a longer read widens it, else 2048; never more\n"
                  "                         than a layer's experts take); with less, more of them are copied after the\n"
                  "                         layer has routed\n"
+                 "  --stage-fit            opt-in (Metal balanced): size the staging buffer to fit a full layer's cold\n"
+                 "                         experts for whole-layer multi-pack prefill reuse (--no-stage-fit turns it off;\n"
+                 "                         STRATA_METAL_STAGE_FIT=0|1; explicit --stage-mib N always overrides)\n"
+                 "  --moe-agg              opt-in (Metal): whole-layer token-aggregated streaming MoE across multi-pack\n"
+                 "                         prefill (--no-moe-agg turns it off; STRATA_METAL_MOE_AGG=0|1)\n"
                  "  --stage-ahead N        from N tokens, a batch copies those experts before it routes (default 1024,\n"
                  "                         0 = never)\n"
                  "  --stage-ring 0|1       a batch's staged experts go through the staging buffer's two halves in turn,\n"
@@ -4440,6 +4445,10 @@ int main(int argc, char** argv) {
         else if (a == "--draft-vocab-file") o.draft_vocab_file = val();
         else if (a == "--prompt-batch") o.prompt_batch = std::atoi(val());
         else if (a == "--stage-mib") o.stage_mib = std::atoi(val());
+        else if (a == "--stage-fit") o.stage_fit = true;
+        else if (a == "--no-stage-fit") o.stage_fit = false;
+        else if (a == "--moe-agg") o.moe_agg = true;
+        else if (a == "--no-moe-agg") o.moe_agg = false;
         else if (a == "--stage-ahead") o.stage_ahead = std::atoi(val());
         else if (a == "--stage-ring") o.stage_ring = std::atoi(val()) != 0 ? 1 : 0;
         else if (a == "--stage-read-mib") o.stage_read_mib = std::atoi(val());

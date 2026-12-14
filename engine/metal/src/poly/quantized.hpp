@@ -27,4 +27,16 @@ void to_half(const float* x,void* out_h,int64_t cols,int64_t ld,int64_t rows,voi
 void allow_mm_rows(bool on);
 /// mm.metal's tile as "rows,outputs,values,simdgroups" (an instance mm.metal has); null: the default.  For benchmarks.
 void set_mm_tile(const char* tile);
+/// Pre-warm opt-in WY/UT chunked GDN pipelines when STRATA_METAL_GDN_CHUNK=1.
+void warm_gdn_chunk_pipelines();
+/// Diagnostics for layer-local dense FP16 dequant cache tests.
+struct DqCacheStats {
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+    size_t arena_bytes = 0;
+    size_t used_bytes = 0;
+    bool active = false;
+};
+DqCacheStats dq_cache_stats();
+void dq_cache_reset_stats();
 }

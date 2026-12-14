@@ -313,6 +313,77 @@ template [[host_name("q4_gr_norm_vec4_0_1")]] kernel decltype(q4_gr_norm_vec4_ke
 template [[host_name("q4_gr_norm_vec4_1_0")]] kernel decltype(q4_gr_norm_vec4_kernel<true, false>)  q4_gr_norm_vec4_kernel<true, false>;
 template [[host_name("q4_gr_norm_vec4_1_1")]] kernel decltype(q4_gr_norm_vec4_kernel<true, true>)   q4_gr_norm_vec4_kernel<true, true>;
 
+// Vectorized float4 GR RMSNorm (+ optional fused residual write) emitting FP16 xn directly for Metal 4 matmul2d.
+// Requires n_embd % 4 == 0, 16-byte aligned float buffers, 8-byte aligned half4 gr_xn_h.
+// Grid: {rows * hc, 1, 1}, Threads: 256 (8 SIMD groups).
+template <bool WRITE_PREV>
+kernel void q4_gr_norm_vec4_half_kernel(constant Q4Args& a [[buffer(0)]],
+                                        uint b [[threadgroup_position_in_grid]],
+                                        uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float part[8];
+    const int n_embd = a.n[0];
+    const uint n4 = uint(n_embd) >> 2u;
+    const int hc = a.n[1];
+    const float eps = a.f[0];
+    const int t = int(b) / hc;
+    const int c = int(b) - t * hc;
+    const ulong row_off4 = (ulong(t) * ulong(hc) + ulong(c)) * ulong(n4);
+    const ulong w_off4 = ulong(c) * ulong(n4);
+
+    device float4* r4 = static_cast<device float4*>(a.p[0]) + row_off4;
+    device const float4* wn4 = static_cast<device const float4*>(a.p[3]) + w_off4;
+    device half4* xn4 = static_cast<device half4*>(a.p[4]) + row_off4;
+
+    float gw = 0.0f;
+    device const float4* bo4 = nullptr;
+    if (WRITE_PREV) {
+        device const float* prev_inject = static_cast<device const float*>(a.p[2]);
+        gw = 2.0f * q4_sig(prev_inject[ulong(t) * ulong(hc) + ulong(c)] / float(hc));
+        bo4 = static_cast<device const float4*>(a.p[1]) + ulong(t) * ulong(n4);
+    }
+
+    float4 ss4 = float4(0.0f);
+    if (n4 <= 1024u) {
+        float4 cached[4];
+        uint k = 0u;
+        for (uint i4 = tid; i4 < n4; i4 += 256u, ++k) {
+            float4 v = r4[i4];
+            if (WRITE_PREV) {
+                v = fma(bo4[i4], gw, v);
+                r4[i4] = v;
+            }
+            cached[k] = v;
+            ss4 = fma(v, v, ss4);
+        }
+        const float total_ss = q4_gr_reduce_tg<8u>(ss4, part, tid);
+        const float inv = rsqrt(total_ss / float(n_embd) + eps);
+        k = 0u;
+        for (uint i4 = tid; i4 < n4; i4 += 256u, ++k) {
+            const float4 xi = (cached[k] * inv) * wn4[i4];
+            xn4[i4] = half4(xi);
+        }
+        return;
+    }
+
+    for (uint i4 = tid; i4 < n4; i4 += 256u) {
+        float4 v = r4[i4];
+        if (WRITE_PREV) {
+            v = fma(bo4[i4], gw, v);
+            r4[i4] = v;
+        }
+        ss4 = fma(v, v, ss4);
+    }
+    const float total_ss = q4_gr_reduce_tg<8u>(ss4, part, tid);
+    const float inv = rsqrt(total_ss / float(n_embd) + eps);
+    for (uint i4 = tid; i4 < n4; i4 += 256u) {
+        const float4 xi = (r4[i4] * inv) * wn4[i4];
+        xn4[i4] = half4(xi);
+    }
+}
+
+template [[host_name("q4_gr_norm_vec4_half_0")]] kernel decltype(q4_gr_norm_vec4_half_kernel<false>) q4_gr_norm_vec4_half_kernel<false>;
+template [[host_name("q4_gr_norm_vec4_half_1")]] kernel decltype(q4_gr_norm_vec4_half_kernel<true>)  q4_gr_norm_vec4_half_kernel<true>;
+
 kernel void q4_gr_write_kernel(constant Q4Args& a [[buffer(0)]],
                                uint b [[threadgroup_position_in_grid]],
                                uint tid [[thread_index_in_threadgroup]]) {
@@ -450,6 +521,59 @@ template [[host_name("q4_gr_gate_mean_vec4_0_4")]] kernel decltype(q4_gr_gate_me
 template [[host_name("q4_gr_gate_mean_vec4_1_4")]] kernel decltype(q4_gr_gate_mean_vec4_kernel<true, 4>) q4_gr_gate_mean_vec4_kernel<true, 4>;
 template [[host_name("q4_gr_gate_mean_vec4_0_0")]] kernel decltype(q4_gr_gate_mean_vec4_kernel<false, 0>) q4_gr_gate_mean_vec4_kernel<false, 0>;
 template [[host_name("q4_gr_gate_mean_vec4_1_0")]] kernel decltype(q4_gr_gate_mean_vec4_kernel<true, 0>) q4_gr_gate_mean_vec4_kernel<true, 0>;
+
+// Vectorized GR gate-mean reading FP16 xn directly and writing FP32 mixed (+ optional FP16 mixed).
+// Requires n_embd % 4 == 0, 16-byte aligned float buffers, 8-byte aligned half4 buffers.
+// Grid: {ceil((n_embd / 4) / threads), rows, 1}, Threads: 64 / 128 / 256 (multiple of 32).
+template <bool WRITE_HALF, int HC_FIXED>
+kernel void q4_gr_gate_mean_vec4_f16in_kernel(constant Q4Args& a [[buffer(0)]],
+                                              uint2 gid [[thread_position_in_grid]]) {
+    const uint n_embd4 = uint(a.n[0]) >> 2u;
+    const uint c4 = gid.x;
+    if (c4 >= n_embd4) return;
+    const ulong t = ulong(gid.y);
+    const int H = HC_FIXED > 0 ? HC_FIXED : a.n[1];
+    const float inv_hc = 1.0f / float(H);
+    const ulong s_stride = ulong(n_embd4);
+    const ulong base = t * ulong(H) * s_stride + ulong(c4);
+
+    device const half4* xn4 = static_cast<device const half4*>(a.p[0]);
+    device const float4* gate4 = static_cast<device const float4*>(a.p[1]);
+    device float4* out4 = static_cast<device float4*>(a.p[2]) + t * s_stride;
+
+    float4 acc;
+    if (HC_FIXED == 4) {
+        const float4 g0 = gate4[base + 0ul * s_stride];
+        const float4 x0 = float4(xn4[base + 0ul * s_stride]);
+        const float4 g1 = gate4[base + 1ul * s_stride];
+        const float4 x1 = float4(xn4[base + 1ul * s_stride]);
+        acc = fma(x0, q4_sig4(g0), float4(0.0f));
+        const float4 g2 = gate4[base + 2ul * s_stride];
+        const float4 x2 = float4(xn4[base + 2ul * s_stride]);
+        acc = fma(x1, q4_sig4(g1), acc);
+        const float4 g3 = gate4[base + 3ul * s_stride];
+        const float4 x3 = float4(xn4[base + 3ul * s_stride]);
+        acc = fma(x2, q4_sig4(g2), acc);
+        acc = fma(x3, q4_sig4(g3), acc);
+    } else {
+        acc = float4(0.0f);
+        for (int c = 0; c < H; ++c) {
+            const ulong idx = base + ulong(c) * s_stride;
+            acc = fma(float4(xn4[idx]), q4_sig4(gate4[idx]), acc);
+        }
+    }
+    const float4 y = acc * inv_hc;
+    out4[c4] = y;
+    if (WRITE_HALF) {
+        device half4* out_h4 = static_cast<device half4*>(a.p[3]) + t * s_stride;
+        out_h4[c4] = half4(y);
+    }
+}
+
+template [[host_name("q4_gr_gate_mean_vec4_f16in_0_4")]] kernel decltype(q4_gr_gate_mean_vec4_f16in_kernel<false, 4>) q4_gr_gate_mean_vec4_f16in_kernel<false, 4>;
+template [[host_name("q4_gr_gate_mean_vec4_f16in_1_4")]] kernel decltype(q4_gr_gate_mean_vec4_f16in_kernel<true, 4>)  q4_gr_gate_mean_vec4_f16in_kernel<true, 4>;
+template [[host_name("q4_gr_gate_mean_vec4_f16in_0_0")]] kernel decltype(q4_gr_gate_mean_vec4_f16in_kernel<false, 0>) q4_gr_gate_mean_vec4_f16in_kernel<false, 0>;
+template [[host_name("q4_gr_gate_mean_vec4_f16in_1_0")]] kernel decltype(q4_gr_gate_mean_vec4_f16in_kernel<true, 0>)  q4_gr_gate_mean_vec4_f16in_kernel<true, 0>;
 
 // ---- 2. PLE N-gram Engram Kernels ----
 

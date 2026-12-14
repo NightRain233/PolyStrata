@@ -503,6 +503,19 @@ void f32_to_f16_row(const float* __restrict__ src, __fp16* __restrict__ dst, int
     for (; j < cols; ++j) dst[j] = static_cast<__fp16>(src[j]);
 }
 
+void f16_to_f32_row(const __fp16* __restrict__ src, float* __restrict__ dst, int cols) {
+    int j = 0;
+    for (; j + 8 <= cols; j += 8) {
+        const float16x8_t h = vld1q_f16(src + j);
+        vst1q_f32(dst + j + 0, vcvt_f32_f16(vget_low_f16(h)));
+        vst1q_f32(dst + j + 4, vcvt_f32_f16(vget_high_f16(h)));
+    }
+    for (; j + 4 <= cols; j += 4) {
+        vst1q_f32(dst + j, vcvt_f32_f16(vld1_f16(src + j)));
+    }
+    for (; j < cols; ++j) dst[j] = static_cast<float>(src[j]);
+}
+
 void bf16_to_f16_row(const uint8_t* __restrict__ src, __fp16* __restrict__ dst, int cols) {
     const uint16_t* s = reinterpret_cast<const uint16_t*>(src);
     int j = 0;
@@ -858,7 +871,7 @@ struct SmePrefillRunner::Impl {
     }
 #pragma clang diagnostic pop
 
-    void run_job_fp32(const SmeExpertJob& job, const float* xn_host,
+    void run_job_fp32(const SmeExpertJob& job, const float* xn_f32, const __fp16* xn_f16,
                       int n_embd, int n_ff,
                       float limit, bool gelu, float situ_beta, float situ_lb,
                       float* out_cpu, SmeTimings* timings) {
@@ -875,10 +888,17 @@ struct SmePrefillRunner::Impl {
 
         Clock::time_point t0;
         if (timings) t0 = Clock::now();
-        for (int r = 0; r < m; ++r) {
-            std::memcpy(X + static_cast<size_t>(r) * embd,
-                        xn_host + static_cast<size_t>(job.tok_rows[r]) * embd,
-                        embd * sizeof(float));
+        if (xn_f16) {
+            for (int r = 0; r < m; ++r) {
+                f16_to_f32_row(xn_f16 + static_cast<size_t>(job.tok_rows[r]) * embd,
+                               X + static_cast<size_t>(r) * embd, n_embd);
+            }
+        } else {
+            for (int r = 0; r < m; ++r) {
+                std::memcpy(X + static_cast<size_t>(r) * embd,
+                            xn_f32 + static_cast<size_t>(job.tok_rows[r]) * embd,
+                            embd * sizeof(float));
+            }
         }
         if (timings) { timings->gather_ms += ms_since(t0); t0 = Clock::now(); }
 
@@ -920,7 +940,7 @@ struct SmePrefillRunner::Impl {
         if (timings) timings->scatter_ms += ms_since(t0);
     }
 
-    void run_job_fp16(const SmeExpertJob& job, const float* xn_host,
+    void run_job_fp16(const SmeExpertJob& job, const float* xn_f32, const __fp16* xn_f16,
                       int n_embd, int n_ff,
                       float limit, bool gelu, float situ_beta, float situ_lb,
                       float* out_cpu, SmeTimings* timings) {
@@ -937,7 +957,7 @@ struct SmePrefillRunner::Impl {
             const int mc = std::min(kMaxBucket, m_total - c * kMaxBucket);
             const int mb = pick_m_bucket(mc);
             if (!get_filter(mb, 2 * n_ff, n_embd) || !get_filter(mb, n_embd, n_ff)) {
-                run_job_fp32(job, xn_host, n_embd, n_ff, limit, gelu, situ_beta, situ_lb, out_cpu, timings);
+                run_job_fp32(job, xn_f32, xn_f16, n_embd, n_ff, limit, gelu, situ_beta, situ_lb, out_cpu, timings);
                 return;
             }
             max_chunk_bucket = std::max(max_chunk_bucket, mb);
@@ -966,9 +986,17 @@ struct SmePrefillRunner::Impl {
             const int mb = pick_m_bucket(mc);
 
             if (timings) t0 = Clock::now();
-            for (int r = 0; r < mc; ++r) {
-                f32_to_f16_row(xn_host + static_cast<size_t>(job.tok_rows[off + r]) * embd,
-                               X + static_cast<size_t>(r) * embd, n_embd);
+            if (xn_f16) {
+                for (int r = 0; r < mc; ++r) {
+                    std::memcpy(X + static_cast<size_t>(r) * embd,
+                                xn_f16 + static_cast<size_t>(job.tok_rows[off + r]) * embd,
+                                embd * sizeof(__fp16));
+                }
+            } else {
+                for (int r = 0; r < mc; ++r) {
+                    f32_to_f16_row(xn_f32 + static_cast<size_t>(job.tok_rows[off + r]) * embd,
+                                   X + static_cast<size_t>(r) * embd, n_embd);
+                }
             }
             if (mb > mc) {
                 std::memset(X + static_cast<size_t>(mc) * embd, 0,
@@ -977,7 +1005,7 @@ struct SmePrefillRunner::Impl {
             if (timings) { timings->gather_ms += ms_since(t0); t0 = Clock::now(); }
 
             if (!matmul_f16(X, W, GU, mb, 2 * n_ff, n_embd)) {
-                run_job_fp32(job, xn_host, n_embd, n_ff, limit, gelu, situ_beta, situ_lb, out_cpu, timings);
+                run_job_fp32(job, xn_f32, xn_f16, n_embd, n_ff, limit, gelu, situ_beta, situ_lb, out_cpu, timings);
                 return;
             }
             if (timings) { timings->matmul_ms += ms_since(t0); t0 = Clock::now(); }
@@ -1055,9 +1083,29 @@ void SmePrefillRunner::run_experts(const SmeExpertJob* jobs, int n_jobs,
         const SmeExpertJob& job = jobs[i];
         if (job.m_rows <= 0) continue;
         if (force_fp32) {
-            impl_->run_job_fp32(job, xn_host, n_embd, n_ff, limit, gelu, situ_beta, situ_lb, out_cpu, timings);
+            impl_->run_job_fp32(job, xn_host, nullptr, n_embd, n_ff, limit, gelu, situ_beta, situ_lb, out_cpu, timings);
         } else {
-            impl_->run_job_fp16(job, xn_host, n_embd, n_ff, limit, gelu, situ_beta, situ_lb, out_cpu, timings);
+            impl_->run_job_fp16(job, xn_host, nullptr, n_embd, n_ff, limit, gelu, situ_beta, situ_lb, out_cpu, timings);
+        }
+    }
+}
+
+void SmePrefillRunner::run_experts_f16(const SmeExpertJob* jobs, int n_jobs,
+                                       const __fp16* xn_host_f16, int n_tokens,
+                                       int n_embd, int n_ff,
+                                       float limit, bool gelu, float situ_beta, float situ_lb,
+                                       float* out_cpu,
+                                       bool force_fp32,
+                                       SmeTimings* timings) {
+    (void) n_tokens;
+    if (!jobs || n_jobs <= 0 || !xn_host_f16 || !out_cpu || n_embd <= 0 || n_ff <= 0) return;
+    for (int i = 0; i < n_jobs; ++i) {
+        const SmeExpertJob& job = jobs[i];
+        if (job.m_rows <= 0) continue;
+        if (force_fp32) {
+            impl_->run_job_fp32(job, nullptr, xn_host_f16, n_embd, n_ff, limit, gelu, situ_beta, situ_lb, out_cpu, timings);
+        } else {
+            impl_->run_job_fp16(job, nullptr, xn_host_f16, n_embd, n_ff, limit, gelu, situ_beta, situ_lb, out_cpu, timings);
         }
     }
 }

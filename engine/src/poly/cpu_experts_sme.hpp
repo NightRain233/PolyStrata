@@ -63,6 +63,16 @@ public:
                      bool force_fp32 = false,
                      SmeTimings* timings = nullptr);
 
+    /// Same as run_experts(), reading pre-quantized FP16 activations `xn_host_f16[tok * n_embd]` directly
+    /// (zero FP32->FP16 conversion on the FP16 BNNS path; NEON FP16->FP32 conversion on the FP32 fallback path).
+    void run_experts_f16(const SmeExpertJob* jobs, int n_jobs,
+                         const __fp16* xn_host_f16, int n_tokens,
+                         int n_embd, int n_ff,
+                         float limit, bool gelu, float situ_beta, float situ_lb,
+                         float* out_cpu,
+                         bool force_fp32 = false,
+                         SmeTimings* timings = nullptr);
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

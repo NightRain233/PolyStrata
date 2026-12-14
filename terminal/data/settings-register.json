@@ -21867,6 +21867,62 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_DQ_CACHE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/quantized.cpp",
+     "line": 117,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in layer-local bounded FP16 dense weight dequantization cache for multi-pack Metal prefill in strata-poly. Default off.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_DQ_CACHE_MIB",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/quantized.cpp",
+     "line": 126,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "96 (<=24 GiB) / 128",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Arena size in MiB (0..4096, default 96 on <=24 GiB Macs else 128) for opt-in STRATA_METAL_DQ_CACHE=1 in strata-poly.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_DRAFT_VOCAB",
    "backends": [
     "metal"
@@ -22062,6 +22118,74 @@
    "status": "default",
    "owner": "metal/engine",
    "note": "[reviewed] \"=0 turns off two decode fusions (same tokens, slower)\"; fusion is on. [docs/MAC.md:261]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_GDN_CHUNK",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/recurrent.cpp",
+     "line": 42,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/poly/recurrent.cpp",
+     "line": 273,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Metal WY/UT chunked GDN recurrence (dim==128, rows>=32, no snapshots) on Apple9 & Apple10 in strata-poly. Default off.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_GDN_CHUNK_JT",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/recurrent.cpp",
+     "line": 46,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/poly/recurrent.cpp",
+     "line": 274,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "16 (Apple9) / 32 (Apple10)",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Value-column tile width (16 or 32; default 16 on Apple9, 32 on Apple10) for opt-in STRATA_METAL_GDN_CHUNK=1 in strata-poly.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -22856,6 +22980,62 @@
    "status": "opt-in",
    "owner": "",
    "note": "Metal strata-poly: set 1 to enable indexed row reads in prompt MMQ.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_MOE_AGG",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 5219,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in (--moe-agg) Metal whole-layer token-aggregated streaming MoE across multi-pack prefill in strata-poly. Default off.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_MOE_DQ_MIN_ROWS",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 5235,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in minimum per-expert row threshold (>= 0, default 0 = off; non-zero values clamp to effective minimum 128 matching kDqRows) in moe_rows_agg() to dispatch packed sub-batch experts via Mmq::mul single-dequant (poly_dq + poly_gemm). Default off.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -23693,6 +23873,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_Q4_PREFILL_F16",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 5237,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in FP16 prefill fast path in strata-poly: zero-redundant poly_tohalf reuse, fused FP16 Qwen4 GR norm/gate-mean, and deferred cross-layer q4_gr_write under --moe-agg. Default off.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_READ_SPLIT",
    "backends": [
     "metal"
@@ -23955,6 +24163,34 @@
    "status": "opt-in",
    "owner": "metal/poly",
    "note": "Opt-in worker thread count (1..16, default 4) for Metal cold-expert staging I/O in strata-poly.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_STAGE_FIT",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 5145,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in (--stage-fit) Metal whole-layer cold-expert stage buffer auto-fit in strata-poly (explicit --stage-mib N always overrides). Default off.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -24442,6 +24678,34 @@
    "status": "research",
    "owner": "metal/mtl_rt",
    "note": "[auto] not documented for users; code default not readable from the call",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_ZERO_COPY_RES",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 5148,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in zero-copy unified-memory residual buffer in Engine::read() on Metal (eliminates multi-pack H2D/D2H residual copies). Default off.",
    "retire_after": "",
    "retired_in": ""
   },

@@ -45,6 +45,21 @@ void q4_gr_silu_quant(float* lo, void* lo_xq, int hc_lr, int hc, int rows, void*
 void q4_gr_gate_mean_quant(const float* xn, const float* gate, float* mixed, void* mixed_xq,
                            int n_embd, int hc, int rows, void* stream);
 
+#if defined(STRATA_GPU_METAL)
+/// Metal-only FP16 GR RMSNorm emitting half [rows, hc, n_embd] directly (requires n_embd % 4 == 0).
+void q4_gr_norm_half(const float* r, const float* w_norm, void* gr_xn_h,
+                     int n_embd, int hc, int rows, float eps, void* stream);
+
+/// Metal-only fused residual write + FP16 GR RMSNorm emitting half [rows, hc, n_embd] directly (n_embd % 4 == 0).
+void q4_gr_write_norm_half(float* r, const float* block_out, const float* prev_inject,
+                           const float* w_norm, void* gr_xn_h,
+                           int n_embd, int hc, int rows, float eps, void* stream);
+
+/// Metal-only GR gate-mean reading FP16 xn [rows, hc, n_embd], writing FP32 mixed (+ optional FP16 mixed_h).
+void q4_gr_gate_mean_f16in(const void* gr_xn_h, const float* gate, float* mixed, void* mixed_h,
+                           int n_embd, int hc, int rows, void* stream);
+#endif
+
 // ---- 2. PLE N-gram Engram (blk.1) ----
 
 /// Fused PLE gating and pre-conv normalization over [rows, hc, n_embd]:

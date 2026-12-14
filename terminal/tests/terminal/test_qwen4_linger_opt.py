@@ -603,12 +603,17 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             self.assertNotIn("--swap-adaptive", dry_run(16, "--mode", "multi")["args"])
             self.assertNotIn("--swap-adaptive", dry_run(16, "--mode", "single")["args"])
 
-            # STRATA_METAL_GR_FUSED=1 defaults ON across ALL modes (overridable to 0),
-            # and --trace / --trace-events opt-in forwards --trace-events cleanly
+            # STRATA_METAL_GR_FUSED=1, STRATA_METAL_STAGE_SORT=1, and STRATA_METAL_STAGERS=8 default ON across ALL modes
+            # (all overridable via external env), and --trace / --trace-events opt-in forwards --trace-events cleanly
             for m in ("linger", "linger-batch2", "multi", "single", "single-lossless"):
                 out_m, cfg_m = dry_run_full(16, "--mode", m)
                 self.assertIn("STRATA_METAL_GR_FUSED=1", out_m, m)
+                self.assertIn("STRATA_METAL_STAGE_SORT=1", out_m, m)
+                self.assertIn("STRATA_METAL_STAGERS=8", out_m, m)
                 self.assertNotIn("--trace-events", cfg_m["args"], m)
+                self.assertNotIn("--stage-mib", cfg_m["args"], m)
+                self.assertNotIn("--stage-fit", cfg_m["args"], m)
+                self.assertNotIn("--moe-agg", cfg_m["args"], m)
 
             out_linger, cfg_linger_def = dry_run_full(16, "--mode", "linger")
             self.assertIn("STRATA_METAL_STAGE_SORT=1", out_linger)
@@ -621,17 +626,66 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             self.assertEqual(P.flag_value(cfg_linger_def["args"], "--conversation-cache-disk-mib"), "512")
             self.assertTrue(P.flag_value(cfg_linger_def["args"], "--conversation-cache-dir").endswith("/conv-disk"))
 
-            env_gr0 = {**os.environ, "POLYSTRATA_TEST_RAM_GB": "16", "STRATA_METAL_GR_FUSED": "0"}
+            env_gr0 = {
+                **os.environ,
+                "POLYSTRATA_TEST_RAM_GB": "16",
+                "STRATA_METAL_GR_FUSED": "0",
+                "STRATA_METAL_STAGE_SORT": "0",
+                "STRATA_METAL_STAGERS": "4",
+            }
             proc_gr0 = subprocess.run(
                 ["bash", str(RUN_QWEN4_SH), "--model", str(model_file), "--cache-dir", str(cache_dir),
                  "--dry-run", "--mode", "linger", "--trace"],
                 capture_output=True, text=True, check=True, env=env_gr0,
             )
             self.assertIn("STRATA_METAL_GR_FUSED=0", proc_gr0.stdout)
+            self.assertIn("STRATA_METAL_STAGE_SORT=0", proc_gr0.stdout)
+            self.assertIn("STRATA_METAL_STAGERS=4", proc_gr0.stdout)
             marker = "Config JSON ("
             idx = proc_gr0.stdout.index(marker)
             cfg_tr = json.loads(proc_gr0.stdout[proc_gr0.stdout.index("\n", idx) + 1:].strip())
             self.assertIn("--trace-events", cfg_tr["args"])
+
+            # --stage-mib, --stage-fit, mutual exclusion, and --prefill-bias-max (0 or 32..1048576)
+            cfg_smib = dry_run(16, "--mode", "multi", "--stage-mib", "384")
+            self.assertEqual(P.flag_value(cfg_smib["args"], "--stage-mib"), "384")
+            self.assertNotIn("--stage-fit", cfg_smib["args"])
+
+            cfg_sfit = dry_run(16, "--mode", "linger", "--stage-fit")
+            self.assertIn("--stage-fit", cfg_sfit["args"])
+            self.assertNotIn("--stage-mib", cfg_sfit["args"])
+            self.assertNotIn("--moe-agg", cfg_sfit["args"])
+
+            cfg_agg = dry_run(16, "--mode", "linger", "--stage-fit", "--moe-agg")
+            self.assertIn("--stage-fit", cfg_agg["args"])
+            self.assertIn("--moe-agg", cfg_agg["args"])
+
+            cfg_agg_only = dry_run(16, "--mode", "single", "--moe-agg")
+            self.assertIn("--moe-agg", cfg_agg_only["args"])
+            self.assertNotIn("--stage-fit", cfg_agg_only["args"])
+
+            cfg_pbm0 = dry_run(16, "--mode", "linger", "--prefill-bias-max", "0")
+            self.assertEqual(P.flag_value(cfg_pbm0["args"], "--prefill-cache-bias-max"), "0")
+
+            cfg_pbm8k = dry_run(16, "--mode", "linger", "--prefill-bias-max", "8192")
+            self.assertEqual(P.flag_value(cfg_pbm8k["args"], "--prefill-cache-bias-max"), "8192")
+
+            env16 = {**os.environ, "POLYSTRATA_TEST_RAM_GB": "16"}
+            for bad_args, err_substr in (
+                (["--stage-mib", "0"], "--stage-mib"),
+                (["--stage-mib", "-8"], "--stage-mib"),
+                (["--stage-mib", "abc"], "--stage-mib"),
+                (["--stage-mib", "256", "--stage-fit"], "--stage-fit"),
+                (["--prefill-bias-max", "16"], "--prefill-bias-max"),
+                (["--prefill-bias-max", "1048577"], "--prefill-bias-max"),
+            ):
+                proc_bad = subprocess.run(
+                    ["bash", str(RUN_QWEN4_SH), "--model", str(model_file), "--cache-dir", str(cache_dir),
+                     "--dry-run", "--mode", "linger", *bad_args],
+                    capture_output=True, text=True, env=env16,
+                )
+                self.assertEqual(proc_bad.returncode, 2, (bad_args, proc_bad.stdout, proc_bad.stderr))
+                self.assertIn(err_substr, proc_bad.stderr, (bad_args, proc_bad.stderr))
 
             # Explicit --mode linger --batch 1 escape hatch on 16 / 18 / 24 / 48 / 96 GB switches cleanly to 1-slot Q8_0 KV
             for ram_gb, exp_ctx, exp_conv, exp_sp, exp_snap, exp_budget in (
