@@ -149,7 +149,7 @@ static void gemv(const void* w, const float* x, float* y, int ni, int no, int gr
         (wide_r || wide_sg)) {
         for (int off = 0; off < rows; off += 16) {
             const int chunk = std::min(16, rows - off);
-            if (off > 0 && __builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+            if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
                 const uint64_t b = (kind ? 2ULL : 4ULL) * uint64_t(ni) * no +
                                    4ULL * uint64_t(ni) * chunk + 4ULL * uint64_t(no) * chunk;
                 gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode, b, 2ULL * uint64_t(chunk) * ni * no});
