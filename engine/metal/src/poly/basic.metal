@@ -134,7 +134,6 @@ kernel void poly_gemv_v4_r_t(constant BasicArgs& a [[buffer(0)]], uint o [[threa
 template [[host_name("poly_gemv_v4_r2")]] kernel decltype(poly_gemv_v4_r_t<2>) poly_gemv_v4_r_t<2>;
 template [[host_name("poly_gemv_v4_r4")]] kernel decltype(poly_gemv_v4_r_t<4>) poly_gemv_v4_r_t<4>;
 template [[host_name("poly_gemv_v4_r8")]] kernel decltype(poly_gemv_v4_r_t<8>) poly_gemv_v4_r_t<8>;
-template [[host_name("poly_gemv_v4_r16")]] kernel decltype(poly_gemv_v4_r_t<16>) poly_gemv_v4_r_t<16>;
 
 // Barrier-free 4-SG multi-row BF16/F32 GEMV (1 SG = 32 lanes per output row, 4 outputs/TG, zero TG memory).
 kernel void poly_gemv_v4_sg_1(constant BasicArgs& a [[buffer(0)]], uint grp [[threadgroup_position_in_grid]],
@@ -203,7 +202,6 @@ kernel void poly_gemv_v4_sg_r_t(constant BasicArgs& a [[buffer(0)]], uint grp [[
 template [[host_name("poly_gemv_v4_sg_r2")]] kernel decltype(poly_gemv_v4_sg_r_t<2>) poly_gemv_v4_sg_r_t<2>;
 template [[host_name("poly_gemv_v4_sg_r4")]] kernel decltype(poly_gemv_v4_sg_r_t<4>) poly_gemv_v4_sg_r_t<4>;
 template [[host_name("poly_gemv_v4_sg_r8")]] kernel decltype(poly_gemv_v4_sg_r_t<8>) poly_gemv_v4_sg_r_t<8>;
-template [[host_name("poly_gemv_v4_sg_r16")]] kernel decltype(poly_gemv_v4_sg_r_t<16>) poly_gemv_v4_sg_r_t<16>;
 
 kernel void poly_moe_sum_v4(constant BasicArgs& a [[buffer(0)]], uint i [[thread_position_in_grid]]) {
     if (i >= a.count) return;

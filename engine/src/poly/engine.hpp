@@ -2211,6 +2211,7 @@ protected:
     int64_t held_cols_ = 0;
     int held_n_ = 0, held_type_ = -1;
     size_t mqx_bytes_ = 0;
+    size_t q8_bytes_ = 0;
     int32_t *tab_ = nullptr, *h_tab_ = nullptr;   ///< a layer's row tables, in VRAM and pinned
     int32_t* iota_ = nullptr;                     ///< 0, 1, 2, ...
     int32_t *d_ex_ = nullptr, *h_ex_ = nullptr;   ///< a prompt batch's rows' experts (ExpertScales), in VRAM and pinned

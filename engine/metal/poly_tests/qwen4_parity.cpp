@@ -2721,8 +2721,8 @@ int test_stage_c_parity(g::Stream s) {
                     const void* wd_ptr = sep_diff ? dwd_d.ptr : dwd_m.ptr;
                     const int wi_type = sep_diff ? wt_inj_sep : 0;
                     const void* wi_ptr = sep_diff ? dwi_s.ptr : nullptr;
-                    const std::vector<int> row_cases = sep_diff ? std::vector<int>{9, 16, 25}
-                                                                : std::vector<int>{9, 12, 16, 17, 25, 32};
+                    const std::vector<int> row_cases = sep_diff ? std::vector<int>{4, 9, 16, 25}
+                                                                : std::vector<int>{4, 9, 12, 16, 17, 25, 32};
                     for (int n : row_cases) {
                         auto rv = values(size_t(n) * hc_dim, 0.7f);
                         auto bov = values(size_t(n) * ne, 0.4f);
@@ -2804,8 +2804,9 @@ int test_stage_c_parity(g::Stream s) {
                                 auto inj_r8_v = dinj_r8.read(size_t(n) * hc);
                                 auto inj_r1_v = dinj_r1.read(size_t(n) * hc);
                                 char lbl[160];
-                                // When chunk8 tail is also >=5 (e.g. n=16, 32), r16 and chunk8 both run MMA and should be near-exact!
-                                const float r8_tol = ((n % 8) == 0) ? 1e-5f : ((wt_u == int(GGML_TYPE_Q4_K)) ? 3e-3f : 1e-3f);
+                                // When chunk8 tail is also >=4 (e.g. n=4, 12, 16, 32), r16 and chunk8 both run MMA and should be near-exact!
+                                const bool both_mma = ((n % 8) == 0) || ((n % 8) >= 4);
+                                const float r8_tol = both_mma ? 1e-5f : ((wt_u == int(GGML_TYPE_Q4_K)) ? 3e-3f : 1e-3f);
                                 const float r1_tol = (wt_u == int(GGML_TYPE_Q4_K)) ? 3e-3f : 1e-3f;
                                 std::snprintf(lbl, sizeof(lbl), "gr_r16 %s sep=%d n=%d a=%d q=%d out vs r8",
                                               up_names[ti], int(sep_diff), n, int(apply), int(want_xq));
@@ -2832,7 +2833,7 @@ int test_stage_c_parity(g::Stream s) {
                                         return v;
                                     };
                                     auto xq_fus_v = deq(dxq_fus);
-                                    if ((n % 8) == 0) {
+                                    if (both_mma) {
                                         std::snprintf(lbl, sizeof(lbl), "gr_r16 %s sep=%d n=%d a=%d q=1 deq_xq vs r8",
                                                       up_names[ti], int(sep_diff), n, int(apply));
                                         bad += compare(xq_fus_v, deq(dxq_r8), lbl, 1e-5f);

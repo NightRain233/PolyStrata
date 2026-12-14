@@ -1239,8 +1239,8 @@ int main() {
             fails += !near(bo[size_t(r)].prob, 1.0 / s);
         }
     }
-    // Stage C5a: wide multi-row F32/BF16 GEMV parity (STRATA_METAL_GEMV_WIDE=1: poly_gemv_v4_r16 & poly_gemv_v4_sg_r16,
-    // chunking rows=1..32, covering 2048->256 router, 2048->32 small-no, 2048->512, 2048->2048, and 256->256 sg fallback).
+    // Stage C5a/C+: wide multi-row F32/BF16 GEMV parity (STRATA_METAL_GEMV_WIDE=1: barrier-free poly_gemv_v4_sg_r{1..8}
+    // for no>=256 and poly_gemv_v4_r{1..8} for no<256, chunking rows=1..32 by 8, covering 2048->256 router & 2048->32).
     {
         struct WideCase { int ni, no; };
         for (WideCase wc : {WideCase{2048, 256}, WideCase{2048, 32}, WideCase{2048, 512},

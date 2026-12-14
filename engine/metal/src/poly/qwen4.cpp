@@ -1384,11 +1384,12 @@ bool q4_gr_fused_read(int w_down_type, const void* w_down,
         return false;
     }
 
-    // Single-pass decoupled norm + multi-row (rows=5..8, or opt-in Apple10 rows=9..16) MMA fast path:
+    const int min_mma_rows = metal_gr_r16_enabled() ? 4 : 5;
+    // Single-pass decoupled norm + multi-row (rows=5..8, or opt-in Apple10 rows=4..16) MMA fast path:
     // - Kernel 1A (q4_gr_norm_stage_h): reads r_io + bo + wn ONCE into SLC-hot xn_h + ssg_r.
     // - Kernel 1B (q4_gr_fused_down_q8_0_r{8,16}_mma_staged): 4 warps/TG reads w_down ONCE + xn_h from SLC.
     // - Kernel 2 (q4_gr_fused_up_<wtype>_r{8,16}_mma): 8 warps/TG reads w_up ONCE across all rows.
-    if (((rows >= 5 && rows <= 8) || want_r16) && !do_combine && (n_embd % 256) == 0 && w_down_type == 8 &&
+    if (((rows >= min_mma_rows && rows <= 8) || want_r16) && !do_combine && (n_embd % 256) == 0 && w_down_type == 8 &&
         (w_up_type == 8 || w_up_type == 12 || w_up_type == 14) && gpu::metal::optimize()) {
         const size_t xn_bytes = size_t(rows) * size_t(hc) * size_t(n_embd) * sizeof(uint16_t);
         const size_t part_b = 4ULL * size_t(rows) * size_t(n_out) * size_t(hc);
