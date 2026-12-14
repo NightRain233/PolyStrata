@@ -204,10 +204,10 @@ def fmt_ids(ids):
     return ','.join(str(x) for x in ids)
 
 
-def run_cli(model, tokens, *options, expect_err=None):
+def run_cli(model, tokens, *options, max_new=12, expect_err=None):
     cmd = [
         exe, '--model', str(model), '--tokens', fmt_ids(tokens),
-        '--max-new', '12', '--max-context', '512', '--prompt-batch', '64',
+        '--max-new', str(max_new), '--max-context', '512', '--prompt-batch', '64',
         '--threads', '2', '--vram-reserve-mib', '0', *options,
     ]
     res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
@@ -347,6 +347,29 @@ with tempfile.TemporaryDirectory() as tmp:
     ):
         _, err = run_cli(model, LONG, '--batch', '2', '--check-batch', '2', '--check-stagger', *opts)
         assert_check_batch(err, 12)
+
+    # 4b) --batch-mtp with BasinKV graph capture (default, without --basinkv-qsa) at 16-token block boundaries
+    #     (plen % 16 == 15): anchor selection must run before appending the speculative guess so graph capture and
+    #     eager (--no-graphs) emit identical tokens across both sequences and match their solo runs.
+    for plen, max_new, extra in (
+        (303, 12, ('--basinkv-kv-quant', 'int8')),
+        (287, 30, ('--basinkv-index', 'sphere', '--basinkv-kv-quant', 'wht_int4', '--basinkv-cap', '2')),
+        (287, 30, ('--basinkv-kv-quant', 'wht_int4', '--basinkv-cap', '2')),
+    ):
+        p0 = [((i * 19 + 7) % 240) + 1 for i in range(plen)]
+        p1 = [((i * 17 + 3) % 240) + 1 for i in range(plen)]
+        mtp_opts = ('--window', '2', '--batch-mtp', 'on', '--defer-rank', '0', '--basinkv', *RES, *extra)
+        for g_opt in ((), ('--no-graphs',)):
+            _, err = run_cli(q4, p0, '--batch', '2', '--check-batch', '2', '--check-stagger', *mtp_opts, *g_opt,
+                             max_new=max_new)
+            assert_check_batch(err, max_new)
+        cmds = f'BGEN 0 {max_new} temperature=0 {fmt_ids(p0)}\nBGEN 1 {max_new} temperature=0 {fmt_ids(p1)}\n'
+        g_toks = batch_tokens(serve(q4, ('--batch', '2', *mtp_opts), cmds, 2)[0])
+        ng_toks = batch_tokens(serve(q4, ('--batch', '2', *mtp_opts, '--no-graphs'), cmds, 2)[0])
+        assert len(g_toks.get(0, [])) == max_new and len(g_toks.get(1, [])) == max_new, (plen, g_toks)
+        assert g_toks == ng_toks, (
+            f'BasinKV batch-MTP graph vs --no-graphs mismatch (plen={plen}, {extra}):\n'
+            f'graphs:    {g_toks}\nno-graphs: {ng_toks}')
 
     # 5) Served batch (BGEN prefill in the scratch sequence, then copy_seq into the slot): two concurrent long
     #    requests give exactly their solo answers
