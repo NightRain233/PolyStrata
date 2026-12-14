@@ -1,6 +1,7 @@
 // metal/src/poly/qwen4.cpp - Native Metal host launchers for Qwen4 (qwen4_kernels.hpp, qwen4.metal).
 #include "qwen4_kernels.hpp"
 #include "launch.hpp"
+#include "qsa_mpp_v2.hpp"
 #include "repack.hpp"
 
 #include <algorithm>
@@ -526,12 +527,18 @@ void q4_qsa_score(const float* idx_q, const float* idx_pool, float* score, int s
                              0ULL,
                              4ULL * size_t(rows) * size_t(score_stride),
                              at ? 8ULL : 0ULL};
+    const bool aligned16 = ((uintptr_t(idx_q) | uintptr_t(idx_pool)) & 15u) == 0u;
+    if (gpu::metal::optimize() && at == nullptr && rows >= 16 && idx_dim == 128 &&
+        idx_heads >= 1 && idx_heads <= 16 && idx_block > 0 && aligned16 &&
+        q4_qsa_score_mpp_try(idx_q, idx_pool, score, score_stride, max_blocks,
+                             idx_heads, idx_dim, idx_block, pos, rows, stream, at)) {
+        return;
+    }
     if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
         const uint64_t b = sizes[0] + 4ULL * uint64_t(max_blocks) * uint64_t(idx_dim) + sizes[2];
         const uint64_t fl = 2ULL * uint64_t(rows) * uint64_t(max_blocks) * uint64_t(idx_heads) * uint64_t(idx_dim);
         gpu::metal::prof_push_hint({gpu::metal::ProfCat::Attention, b, fl});
     }
-    const bool aligned16 = ((uintptr_t(idx_q) | uintptr_t(idx_pool)) & 15u) == 0u;
     if (gpu::metal::optimize() && at == nullptr && rows >= 4 && idx_dim == 128 &&
         idx_heads >= 1 && idx_heads <= 16 && idx_block > 0 && aligned16) {
         run("q4_qsa_score_batch_mma", a, stream,
