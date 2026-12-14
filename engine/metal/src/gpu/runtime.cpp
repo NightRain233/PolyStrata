@@ -45,8 +45,12 @@ struct Completion {
     std::mutex mu;
     std::condition_variable cv;
     uint64_t completed = 0;
+    // status_value is published (release) at the start of addCompletedHandler after failed/rt().failed are stored
+    // and before holds.clear()/icb_holds.clear(), so wait_value(..., handler=false) avoids teardown work and
+    // mutex contention; completed stays under mu after teardown for wait_value(..., handler=true).
+    std::atomic<uint64_t> status_value{0};
     std::atomic<uint64_t> pending_host_funcs{0};
-    bool failed = false;
+    std::atomic<bool> failed{false};
     ~Completion() { if (timeline) timeline->release(); }
 };
 struct EventState {
@@ -648,6 +652,13 @@ void flush(StreamImpl* s, FlushReason reason = FlushReason::Other) {
 #endif
     s->cb->addCompletedHandler([completion, value, holds, icb_holds, host_fns, injected_failure, prof_lvl, prof_meta, prof_cat, is_blit](MTL::CommandBuffer* cb) mutable {
         const bool ok = !injected_failure && cb->status() != MTL::CommandBufferStatusError;
+        if (!ok) {
+            completion->failed.store(true, std::memory_order_release);
+            rt().failed.store(true, std::memory_order_release);
+        }
+        uint64_t prev = completion->status_value.load(std::memory_order_relaxed);
+        while (prev < value && !completion->status_value.compare_exchange_weak(
+                   prev, value, std::memory_order_release, std::memory_order_relaxed)) {}
         if (__builtin_expect(prof_lvl > 0, 0) && ok) {
             const double gs = cb->GPUStartTime();
             const double ge = cb->GPUEndTime();
@@ -680,8 +691,6 @@ void flush(StreamImpl* s, FlushReason reason = FlushReason::Other) {
         {
             std::lock_guard<std::mutex> lock(completion->mu);
             if (!ok) {
-                completion->failed = true;
-                rt().failed.store(true);
                 std::fprintf(stderr, "strata metal: command buffer failed: %s\n",
                     injected_failure ? "injected test failure" : cb->error() ? cb->error()->localizedDescription()->utf8String() : "unknown error");
             }
@@ -746,18 +755,47 @@ Error wait_value(const std::shared_ptr<Completion>& state, uint64_t v, bool hand
             }
         }
         if (done && state->pending_host_funcs.load(std::memory_order_acquire) == 0) {
-            std::lock_guard<std::mutex> lock(state->mu);
-            return state->failed || r.failed.load() ? fail(kErrorLaunchFailure) : kSuccess;
+            if (state->status_value.load(std::memory_order_acquire) >= v) {
+                return state->failed.load(std::memory_order_acquire) || r.failed.load(std::memory_order_acquire)
+                           ? fail(kErrorLaunchFailure) : kSuccess;
+            }
+            // the event can signal before the completed handler sets failed; give the handler ~50 us, then sleep below
+            const auto t0 = std::chrono::steady_clock::now();
+            bool status_ready = false;
+            for (;;) {
+                if (state->status_value.load(std::memory_order_acquire) >= v) {
+                    status_ready = true;
+                    break;
+                }
+                if (r.failed.load(std::memory_order_acquire) ||
+                    std::chrono::steady_clock::now() - t0 >= std::chrono::microseconds(50)) {
+                    break;
+                }
+#if defined(__aarch64__)
+                __asm__ __volatile__("yield");
+#endif
+            }
+            if (prof) {
+                const uint64_t dns = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+                r.prof.wait_value_spin_ns.fetch_add(dns, std::memory_order_relaxed);
+            }
+            if (status_ready) {
+                return state->failed.load(std::memory_order_acquire) || r.failed.load(std::memory_order_acquire)
+                           ? fail(kErrorLaunchFailure) : kSuccess;
+            }
         }
     }
     const uint64_t ts0 = prof ? now_ns() : 0;
     std::unique_lock<std::mutex> lock(state->mu);
     // Notification handles normal completion. Poll only to notice a failure on a
     // different queue whose event this queue may be waiting for.
-    while ((state->completed < v || state->pending_host_funcs.load(std::memory_order_acquire) > 0) && !r.failed.load())
+    while ((state->completed < v || state->pending_host_funcs.load(std::memory_order_acquire) > 0) &&
+           !r.failed.load(std::memory_order_acquire))
         state->cv.wait_for(lock, std::chrono::milliseconds(10));
     if (prof) r.prof.wait_value_sleep_ns.fetch_add(now_ns() - ts0, std::memory_order_relaxed);
-    return state->failed || r.failed.load() ? fail(kErrorLaunchFailure) : kSuccess;
+    return state->failed.load(std::memory_order_acquire) || r.failed.load(std::memory_order_acquire)
+               ? fail(kErrorLaunchFailure) : kSuccess;
 }
 
 void check_purged(const Alloc* a, const char* what) {
@@ -803,8 +841,10 @@ Error encode_copy(StreamImpl* s, void* dst, const void* src, size_t n, bool* did
     // ordinary host memory on one side: on UMA, if stream is already idle, direct std::memcpy without stall/flush
     const bool stream_idle = !s->cb &&
                              (!s->completion->timeline || s->completion->timeline->signaledValue() >= s->submitted) &&
+                             s->completion->status_value.load(std::memory_order_acquire) >= s->submitted &&
                              s->completion->pending_host_funcs.load(std::memory_order_acquire) == 0 &&
-                             !r.failed.load();
+                             !s->completion->failed.load(std::memory_order_acquire) &&
+                             !r.failed.load(std::memory_order_acquire);
     if (!stream_idle) {
         if (__builtin_expect(r.prof.level > 0, 0)) {
             r.prof.memcpy_h2d_d2h_sync_stalls.fetch_add(1, std::memory_order_relaxed);
@@ -1462,8 +1502,10 @@ Error stream_query(Stream st) {
     StreamImpl* s = S(st);
     std::lock_guard<std::recursive_mutex> stream_lock(s->mu);
     flush(s, FlushReason::Sync);
-    if (rt().failed.load()) return fail(kErrorLaunchFailure);
+    if (rt().failed.load(std::memory_order_acquire)) return fail(kErrorLaunchFailure);
     std::lock_guard<std::mutex> lock(s->completion->mu);
+    if (s->completion->failed.load(std::memory_order_acquire) || rt().failed.load(std::memory_order_acquire))
+        return fail(kErrorLaunchFailure);
     return s->completion->completed >= s->submitted &&
            s->completion->pending_host_funcs.load(std::memory_order_acquire) == 0
                ? kSuccess : kNotReady;
@@ -1522,12 +1564,14 @@ Error event_record(Event e, Stream st) {
     return record_event(e->state, s);
 }
 Error event_query(Event e) {
-    if (rt().failed.load()) return fail(kErrorLaunchFailure);
+    if (rt().failed.load(std::memory_order_acquire)) return fail(kErrorLaunchFailure);
     flush_event_owner(e->state);
     std::lock_guard<std::mutex> event_lock(e->state->mu);
     auto c = e->state->completion;
-    if (!c) return kSuccess;
+    if (!c) return rt().failed.load(std::memory_order_acquire) ? fail(kErrorLaunchFailure) : kSuccess;
     std::lock_guard<std::mutex> lock(c->mu);
+    if (c->failed.load(std::memory_order_acquire) || rt().failed.load(std::memory_order_acquire))
+        return fail(kErrorLaunchFailure);
     return c->completed >= e->state->value ? kSuccess : kNotReady;
 }
 Error event_synchronize(Event e) {
