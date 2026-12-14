@@ -3846,7 +3846,13 @@ bool Qwen4::lin_mixed(const Dev* const* ws, float* const* ys, int count, int n) 
         if (v != nullptr && *v) return std::strcmp(v, "1") == 0;
         return metal_is_apple10_q4();
     }();
-    if (!enabled || !opt_.metal_optimize || !xq_ || n < 1 || n > 8 || count < 2 || count > 8) return false;
+    static const bool wide_enabled = [] {
+        const char* v = std::getenv("STRATA_METAL_MULR16");
+        return metal_is_apple10_q4() && v != nullptr &&
+               (std::strcmp(v, "1") == 0 || std::strcmp(v, "all") == 0);
+    }();
+    const int max_rows = wide_enabled ? 64 : 8;
+    if (!enabled || !opt_.metal_optimize || !xq_ || n < 1 || n > max_rows || count < 2 || count > 8) return false;
     const int n_in = ws[0]->n_in;
     const int t0 = (int) ws[0]->type;
     kernels::NativeMmvqMany m{};
@@ -3868,9 +3874,25 @@ bool Qwen4::lin_mixed(const Dev* const* ws, float* const* ys, int count, int n) 
         }
         return false;
     }
-    if (kernels::native_mmvq_many_rows_fits(t0, m, n_in, n)) {
+    if (n <= 16 && kernels::native_mmvq_many_rows_fits(t0, m, n_in, n)) {
         kernels::native_mmvq_many_rows(t0, m, n_in, n, st_);
         return true;
+    }
+    if (n > 8) {
+        const int step = kernels::native_mmvq_many_rows_fits(t0, m, n_in, 16) ? 16 : 8;
+        if (kernels::native_mmvq_many_rows_fits(t0, m, n_in, step)) {
+            const size_t token_b = kernels::native_q8_1_bytes(n_in);
+            for (int off = 0; off < n; off += step) {
+                const int chunk = std::min(step, n - off);
+                kernels::NativeMmvqMany mc = m;
+                for (int i = 0; i < count; ++i) {
+                    mc.x_q8_1[i] = static_cast<const uint8_t*>(xq_) + (size_t) off * token_b;
+                    mc.y[i] = ys[i] + (size_t) off * (size_t) ws[i]->n_out;
+                }
+                kernels::native_mmvq_many_rows(t0, mc, n_in, chunk, st_);
+            }
+            return true;
+        }
     }
     return false;
 #else

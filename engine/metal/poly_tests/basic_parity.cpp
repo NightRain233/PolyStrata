@@ -1239,6 +1239,49 @@ int main() {
             fails += !near(bo[size_t(r)].prob, 1.0 / s);
         }
     }
+    // Stage C5a: wide multi-row F32/BF16 GEMV parity (STRATA_METAL_GEMV_WIDE=1: poly_gemv_v4_r16 & poly_gemv_v4_sg_r16,
+    // chunking rows=1..32, covering 2048->256 router, 2048->32 small-no, 2048->512, 2048->2048, and 256->256 sg fallback).
+    {
+        struct WideCase { int ni, no; };
+        for (WideCase wc : {WideCase{2048, 256}, WideCase{2048, 32}, WideCase{2048, 512},
+                            WideCase{2048, 2048}, WideCase{256, 256}}) {
+            std::vector<float> w(size_t(wc.no) * wc.ni);
+            for (size_t i = 0; i < w.size(); ++i) w[i] = std::cos(double(i) * 0.19 + wc.no * 0.01) * 0.025;
+            std::vector<float> w_bf(w.size());
+            std::vector<uint16_t> w_bits(w.size());
+            for (size_t i = 0; i < w.size(); ++i) {
+                uint32_t v; std::memcpy(&v, &w[i], 4);
+                w_bits[i] = uint16_t(v >> 16);
+                v &= 0xffff0000u;
+                std::memcpy(&w_bf[i], &v, 4);
+            }
+            Dev dw_f32(w.size() * 4), dw_bf16(w_bits.size() * 2);
+            dw_f32.put(w.data(), w.size() * 4);
+            dw_bf16.put(w_bits.data(), w_bits.size() * 2);
+            const int maxr = 32;
+            std::vector<float> x(size_t(maxr) * wc.ni);
+            for (size_t i = 0; i < x.size(); ++i) x[i] = std::sin(double(i) * 0.31 + 0.17);
+            Dev dx(x.size() * 4), dy(size_t(maxr) * wc.no * 4);
+            dx.put(x.data(), x.size() * 4);
+            for (int rows : {1, 4, 8, 9, 16, 25, 32}) {
+                for (int bf = 0; bf < 2; ++bf) {
+                    if (bf) p::gemv_bf16(static_cast<uint16_t*>(dw_bf16.ptr), dx.f(), dy.f(), wc.ni, wc.no, wc.no, rows, stream);
+                    else    p::gemv_f32(dw_f32.f(), dx.f(), dy.f(), wc.ni, wc.no, wc.no, rows, stream);
+                    ck(g::stream_synchronize(stream));
+                    auto y = dy.read(size_t(rows) * wc.no);
+                    const auto& wr = bf ? w_bf : w;
+                    for (int r = 0; r < rows; ++r) {
+                        for (int o = 0; o < wc.no; ++o) {
+                            double sum = 0.0;
+                            for (int i = 0; i < wc.ni; ++i)
+                                sum += double(wr[size_t(o) * wc.ni + i]) * x[size_t(r) * wc.ni + i];
+                            fails += !near(y[size_t(r) * wc.no + o], sum);
+                        }
+                    }
+                }
+            }
+        }
+    }
     ck(g::stream_destroy(stream));
     std::printf("poly basic CPU-reference mismatches: %d\n",fails);
     return fails ? 1 : 0;

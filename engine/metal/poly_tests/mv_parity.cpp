@@ -511,6 +511,171 @@ int main(int argc,char** argv){
             }
         }
     }
+    // Stage C1/C3/C4 parity: Q8_0 ks4 & ks4_r16 (dense, indexed, kind==9 many_rows), k4r16 many_rows (same_x & distinct x),
+    // and fixed mma256_r16 many_rows across all 6 types (q8_0, q4_K, q5_K, q6_K, iq3_xxs, iq3_s).
+    {
+        const char* ks4_env=std::getenv("STRATA_METAL_Q8_KS4");
+        const char* r16_env=std::getenv("STRATA_METAL_MULR16");
+        const char* iq3_env=std::getenv("STRATA_METAL_IQ3_MMA");
+        const bool ks4_on=ks4_env && std::string(ks4_env)=="1";
+        const bool r16_all=r16_env && std::string(r16_env)=="all";
+        const bool iq3_on=iq3_env && std::string(iq3_env)=="1";
+        g::DeviceProp prop{};const bool a10=g::get_device_properties(&prop,0)==g::kSuccess && std::string(prop.gcnArchName)=="apple10";
+        auto make_quant=[](int type,int ni,int no,uint32_t seed){
+            const size_t rb=k::native_mmvq_weight_bytes(type,ni,1);
+            const int sample=std::min(no,64);
+            std::vector<unsigned char> pat(size_t(sample)*rb);
+            auto t=ggml_type(type);ggml_quantize_init(t);
+            auto src=values(size_t(sample)*ni,0.45f+0.03f*float(seed%7));
+            for(size_t i=0;i<src.size();++i) src[i]=src[i]*std::cos(float(i+seed)*0.13f);
+            std::vector<float> imp(ni,1.f);
+            ggml_quantize_chunk(t,src.data(),pat.data(),0,sample,ni,imp.data());
+            std::vector<unsigned char> full(size_t(no)*rb);
+            for(int r=0;r<no;++r) std::memcpy(full.data()+size_t(r)*rb,pat.data()+size_t(r%sample)*rb,rb);
+            return full;
+        };
+        if(argc<=1 || std::atoi(argv[1])==8){
+            // 1) Q8_0 ks4 dense + indexed parity (no == 2048)
+            for(int ni:{2048,4096}){
+                const int no=2048, maxr=16;
+                auto w=make_quant(8,ni,no,uint32_t(ni+17));
+                Buffer dw(w.size());dw.put(w.data(),w.size());
+                auto x=values(size_t(maxr)*ni,0.8f);
+                Buffer dx(x),qx(k::native_q8_1_bytes(ni,maxr)),y_opt(size_t(maxr)*no*4),y_ref(size_t(maxr)*no*4);
+                k::native_quantize_q8_1(dx.as(),qx.ptr,ni,maxr,stream);
+                for(int rows:{4,5,8,9,12,16}){
+                    g::metal::set_optimize(false);
+                    k::native_mmvq(8,dw.ptr,qx.ptr,y_ref.as(),ni,no,rows,stream);
+                    g::metal::set_optimize(true);
+                    k::native_mmvq(8,dw.ptr,qx.ptr,y_opt.as(),ni,no,rows,stream);
+                    ck(g::stream_synchronize(stream));
+                    char label[128];
+                    std::snprintf(label,sizeof label,"q8_ks4_dense %dx%d r=%d (ks4=%d)",ni,no,rows,int(ks4_on));
+                    bad+=compare(y_opt.read(size_t(rows)*no),y_ref.read(size_t(rows)*no),label,1e-4f);
+                }
+            }
+            // 2) Q8_0 ks4 indexed-row parity (no == 2048, non-contiguous row_ids)
+            {
+                const int ni=2048, n_full=2203, no=2048, maxr=8;
+                auto w=make_quant(8,ni,n_full,91u);
+                Buffer dw(w.size());dw.put(w.data(),w.size());
+                std::vector<int32_t> row_ids(static_cast<size_t>(no));
+                for(int o=0;o<no;++o) row_ids[size_t(o)]=(o*17+11)%n_full;
+                Buffer dids(size_t(no)*4);dids.put(row_ids.data(),size_t(no)*4);
+                Buffer dx(values(size_t(maxr)*ni,0.8f)),qx(k::native_q8_1_bytes(ni,maxr));
+                k::native_quantize_q8_1(dx.as(),qx.ptr,ni,maxr,stream);
+                Buffer y_full(size_t(maxr)*n_full*4),y_idx(size_t(maxr)*no*4);
+                for(int rows:{5,8}){
+                    g::metal::set_optimize(false);
+                    k::native_mmvq(8,dw.ptr,qx.ptr,y_full.as(),ni,n_full,rows,stream);
+                    g::metal::set_optimize(true);
+                    p::mmvq_rows_indexed(8,dw.ptr,dids.as<int32_t>(),qx.ptr,y_idx.as(),ni,no,rows,stream);
+                    ck(g::stream_synchronize(stream));
+                    auto full=y_full.read(size_t(rows)*n_full);
+                    std::vector<float> want(size_t(rows)*no);
+                    for(int r=0;r<rows;++r)
+                        for(int o=0;o<no;++o)
+                            want[size_t(r)*no+size_t(o)]=full[size_t(r)*n_full+size_t(row_ids[size_t(o)])];
+                    char label[128];
+                    std::snprintf(label,sizeof label,"q8_ks4_idx %dx%d(full=%d) r=%d",ni,no,n_full,rows);
+                    bad+=compare(y_idx.read(size_t(rows)*no),want,label,1e-4f);
+                }
+            }
+            // 3) Q8_0 native_mmvq_many_rows (kind==9): ks4 (total=2048), ragged (total=2048), mma256 (total=8256), k4r16 (total=1024 same_x & diff_x)
+            struct ManyCase{const char* tag; int ni; std::vector<int> outs; bool distinct_x;};
+            const std::vector<ManyCase> q8_cases={
+                {"ks4_5way",2048,{1024,256,256,256,256},false},
+                {"ks4_ragged",2048,{1000,700,348},false},
+                {"mma_2way",2048,{8192,64},false},
+                {"k4_2way_same",2048,{512,512},false},
+                {"k4_2way_diff",2048,{512,512},true},
+            };
+            for(const ManyCase& mc:q8_cases){
+                const int cnt=int(mc.outs.size()), maxr=16;
+                std::vector<std::unique_ptr<Buffer>> ws, ys, yrefs, qxs;
+                for(int j=0;j<cnt;++j){
+                    auto w=make_quant(8,mc.ni,mc.outs[size_t(j)],uint32_t(31+j*13+mc.outs[size_t(j)]));
+                    ws.push_back(std::make_unique<Buffer>(w.size()));
+                    ws.back()->put(w.data(),w.size());
+                    ys.push_back(std::make_unique<Buffer>(size_t(maxr)*size_t(mc.outs[size_t(j)])*4));
+                    yrefs.push_back(std::make_unique<Buffer>(size_t(maxr)*size_t(mc.outs[size_t(j)])*4));
+                    if(j==0 || mc.distinct_x){
+                        auto xv=values(size_t(maxr)*size_t(mc.ni),0.75f+0.07f*float(j));
+                        Buffer dx(xv);
+                        qxs.push_back(std::make_unique<Buffer>(k::native_q8_1_bytes(mc.ni,maxr)));
+                        k::native_quantize_q8_1(dx.as(),qxs.back()->ptr,mc.ni,maxr,stream);
+                    }
+                }
+                k::NativeMmvqMany m{};m.count=cnt;
+                for(int j=0;j<cnt;++j){
+                    m.w[j]=ws[size_t(j)]->ptr;
+                    m.x_q8_1[j]=mc.distinct_x ? qxs[size_t(j)]->ptr : qxs[0]->ptr;
+                    m.y[j]=ys[size_t(j)]->as();
+                    m.n_out[j]=mc.outs[size_t(j)];
+                }
+                for(int rows:{5,8,9,12,16}){
+                    g::metal::set_optimize(true);
+                    const bool fits=k::native_mmvq_many_rows_fits(8,m,mc.ni,rows);
+                    if(rows>=9 && r16_all && a10 && !fits){
+                        std::printf("FAIL: q8 many_rows %s r=%d expected fits=true\n",mc.tag,rows);++bad;
+                    }
+                    if(!fits) continue;
+                    g::metal::set_optimize(false);
+                    for(int j=0;j<cnt;++j) k::native_mmvq(8,m.w[j],m.x_q8_1[j],yrefs[size_t(j)]->as(),mc.ni,m.n_out[j],rows,stream);
+                    g::metal::set_optimize(true);
+                    k::native_mmvq_many_rows(8,m,mc.ni,rows,stream);
+                    ck(g::stream_synchronize(stream));
+                    for(int j=0;j<cnt;++j){
+                        char label[128];
+                        std::snprintf(label,sizeof label,"q8_many_%s j=%d no=%d r=%d",mc.tag,j,m.n_out[j],rows);
+                        bad+=compare(ys[size_t(j)]->read(size_t(rows)*size_t(m.n_out[j])),
+                                     yrefs[size_t(j)]->read(size_t(rows)*size_t(m.n_out[j])),label,1e-4f);
+                    }
+                }
+            }
+        }
+        // 4) K-quants & IQ3 native_mmvq_many_rows r16 parity (q4_K, q5_K, q6_K, iq3_xxs, iq3_s)
+        for(int type:{12,13,14,18,21}){
+            if(argc>1 && type!=std::atoi(argv[1])) continue;
+            if((type==18 || type==21) && !iq3_on) continue;
+            const char* name=ggml_type_name(ggml_type(type));
+            const int ni=512, maxr=16;
+            for(const std::vector<int>& outs:{std::vector<int>{2048,1024,1024},std::vector<int>{8192,64}}){
+                const int cnt=int(outs.size());
+                std::vector<std::unique_ptr<Buffer>> ws, ys, yrefs;
+                for(int j=0;j<cnt;++j){
+                    auto w=make_quant(type,ni,outs[size_t(j)],uint32_t(type*41+j*19+outs[size_t(j)]));
+                    ws.push_back(std::make_unique<Buffer>(w.size()));
+                    ws.back()->put(w.data(),w.size());
+                    ys.push_back(std::make_unique<Buffer>(size_t(maxr)*size_t(outs[size_t(j)])*4));
+                    yrefs.push_back(std::make_unique<Buffer>(size_t(maxr)*size_t(outs[size_t(j)])*4));
+                }
+                Buffer dx(values(size_t(maxr)*ni,0.75f)), qx(k::native_q8_1_bytes(ni,maxr));
+                k::native_quantize_q8_1(dx.as(),qx.ptr,ni,maxr,stream);
+                k::NativeMmvqMany m{};m.count=cnt;
+                for(int j=0;j<cnt;++j){ m.w[j]=ws[size_t(j)]->ptr; m.x_q8_1[j]=qx.ptr; m.y[j]=ys[size_t(j)]->as(); m.n_out[j]=outs[size_t(j)]; }
+                for(int rows:{9,12,16}){
+                    g::metal::set_optimize(true);
+                    const bool fits=k::native_mmvq_many_rows_fits(type,m,ni,rows);
+                    if(r16_all && a10 && !fits){
+                        std::printf("FAIL: %s many_rows cnt=%d r=%d expected fits=true\n",name,cnt,rows);++bad;
+                    }
+                    if(!fits) continue;
+                    g::metal::set_optimize(false);
+                    for(int j=0;j<cnt;++j) k::native_mmvq(type,m.w[j],m.x_q8_1[j],yrefs[size_t(j)]->as(),ni,m.n_out[j],rows,stream);
+                    g::metal::set_optimize(true);
+                    k::native_mmvq_many_rows(type,m,ni,rows,stream);
+                    ck(g::stream_synchronize(stream));
+                    for(int j=0;j<cnt;++j){
+                        char label[128];
+                        std::snprintf(label,sizeof label,"many_r16 %s cnt=%d j=%d no=%d r=%d",name,cnt,j,m.n_out[j],rows);
+                        bad+=compare(ys[size_t(j)]->read(size_t(rows)*size_t(m.n_out[j])),
+                                     yrefs[size_t(j)]->read(size_t(rows)*size_t(m.n_out[j])),label,1e-4f);
+                    }
+                }
+            }
+        }
+    }
     p::metal_detail::allow_mm_rows(true);
     ck(g::stream_destroy(stream));ggml_quantize_free();return bad?1:0;
 }

@@ -330,6 +330,14 @@ bool metal_iq3_mma_enabled() {
     }();
     return on;
 }
+// Opt-in Apple10 4-warp K-split 256-K lossless MMA for Q8_0 (8 outputs/TG, 128 threads/TG).
+bool metal_q8_ks4_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_METAL_Q8_KS4");
+        return is_apple10() && v && std::string_view(v) == "1";
+    }();
+    return on && gpu::metal::optimize();
+}
 // GPU expert deduplication table size: default 256 on Apple10 (supports batch=8/T=16 MoE grouping), 64 elsewhere.
 int metal_dedup_max_count() {
     static const int n = [] {
@@ -556,8 +564,13 @@ void mulr_run(int type,const QArgs& a,void* s,size_t w_bytes) {
             return;
         }
         if(m5 && type==8 && uint32_t(a.no)==2048u && (a.ni%256)==0 && a.rows>=5 && a.rows<=8) {
-            dispatch("poly_quantized",source,"poly_mulr2_q8_0_mma256_16",a,s,{fast_grid_x(a,8u,2u),1,1},64u,
-                     {a.p,6,true,nullptr,modes,sizes,true},0,fm);
+            if(metal_q8_ks4_enabled()) {
+                dispatch("poly_quantized",source,"poly_mulr2_q8_0_mma256_ks4",a,s,{fast_grid_x(a,8u,1u),1,1},128u,
+                         {a.p,6,true,nullptr,modes,sizes,true},0,fm);
+            } else {
+                dispatch("poly_quantized",source,"poly_mulr2_q8_0_mma256_16",a,s,{fast_grid_x(a,8u,2u),1,1},64u,
+                         {a.p,6,true,nullptr,modes,sizes,true},0,fm);
+            }
             return;
         }
         if(m5 && type==8 && uint32_t(a.no)<=2048u && a.ni>=1024 && a.rows>=2 && a.rows<=8) {
@@ -617,44 +630,53 @@ int mulr16_mode() {
 // Q6_K 2048x131072 (210 MiB, 1.06x..1.23x; the 2048x248320 LM head 1.07x..1.25x).  Q8_0 2048x32768 (68 MiB) and
 // Q6_K 4096x49152 (158 MiB) were still slower at 9 rows; Q4_K and Q5_K were slower or even at 9 rows on every shape
 // measured, up to 2048x248320, so they stay off.
-const char* mulr16_kernel(int type,int ni,int no,int mode,int& nt) {
-    nt=0;
-    if(!mode) return nullptr;
+struct Mulr16Plan {
+    const char* name = nullptr;
+    uint32_t nr = 0;
+    uint32_t nsg = 0;
+    bool needs_same_x = false;
+};
+Mulr16Plan mulr16_plan(int type,int ni,int no,int mode) {
+    if(!mode) return {};
     if(mode==1) {
-        if((type!=8 && type!=14) || (ni%256)!=0) return nullptr;
+        if((type!=8 && type!=14) || (ni%256)!=0) return {};
         const uint64_t bytes=uint64_t(quant::row_bytes(type,ni))*uint64_t(no);
-        if(!((type==8 && bytes>=(128ULL<<20)) || (type==14 && bytes>=(192ULL<<20)))) return nullptr;
+        if(!((type==8 && bytes>=(128ULL<<20)) || (type==14 && bytes>=(192ULL<<20)))) return {};
     }
-    nt=mma256_nt(type,8,uint32_t(no),ni);
+    const int nt=mma256_nt(type,8,uint32_t(no),ni);
     if(nt) {
+        const uint32_t nr = uint32_t(nt * 8);
         switch(type) {
-        case 8:  return nt==1 ? "poly_mulr2_q8_0_mma256_32_r16" : "poly_mulr2_q8_0_mma256_r16";
-        case 12: return nt==1 ? "poly_mulr2_q4_K_mma256_32_r16" : "poly_mulr2_q4_K_mma256_r16";
-        case 13: return nt==1 ? "poly_mulr2_q5_K_mma256_32_r16" : "poly_mulr2_q5_K_mma256_r16";
-        case 14: return nt==1 ? "poly_mulr2_q6_K_mma256_32_r16" : "poly_mulr2_q6_K_mma256_r16";
-        case 18: return nt==1 ? "poly_mulr2_iq3_xxs_mma256_32_r16" : "poly_mulr2_iq3_xxs_mma256_r16";
-        case 21: return nt==1 ? "poly_mulr2_iq3_s_mma256_32_r16" : "poly_mulr2_iq3_s_mma256_r16";
-        default: nt=0; return nullptr;
+        case 8:  return {nt==1 ? "poly_mulr2_q8_0_mma256_32_r16" : "poly_mulr2_q8_0_mma256_r16", nr, 4u, true};
+        case 12: return {nt==1 ? "poly_mulr2_q4_K_mma256_32_r16" : "poly_mulr2_q4_K_mma256_r16", nr, 4u, true};
+        case 13: return {nt==1 ? "poly_mulr2_q5_K_mma256_32_r16" : "poly_mulr2_q5_K_mma256_r16", nr, 4u, true};
+        // Q6_K NT=1 (_32_r16) halves register pressure and measured faster across all shapes (LM head 1.25x vs 1.21x).
+        case 14: return {"poly_mulr2_q6_K_mma256_32_r16", 8u, 4u, true};
+        case 18: return {nt==1 ? "poly_mulr2_iq3_xxs_mma256_32_r16" : "poly_mulr2_iq3_xxs_mma256_r16", nr, 4u, true};
+        case 21: return {nt==1 ? "poly_mulr2_iq3_s_mma256_32_r16" : "poly_mulr2_iq3_s_mma256_r16", nr, 4u, true};
+        default: return {};
         }
     }
-    if(type==8 && uint32_t(no)<=2048u && ni>=1024) return "poly_mulr2_q8_0_k4r16";
-    return nullptr;
+    // For Q8_0 no==2048, concurrent 2x ks4 (38.5 us) beats single-launch ks4_r16 (60.6 us) in mode==1;
+    // mode==2 ("all") still exposes ks4_r16 for parity testing and tuning.
+    if(type==8 && (ni%256)==0 && uint32_t(no)==2048u && metal_q8_ks4_enabled()) {
+        return {"poly_mulr2_q8_0_mma256_ks4_r16", 8u, 1u, false};
+    }
+    if(type==8 && uint32_t(no)<=2048u && ni>=1024) return {"poly_mulr2_q8_0_k4r16", 1u, 1u, false};
+    return {};
 }
 // native_mmvq() of 9 to 16 rows on a plain dense matrix; false (nothing dispatched) when no r16 kernel applies.
 bool mulr16_run(int type,const QArgs& a,void* s,size_t w_bytes) {
     if(a.kind!=0 || a.p[3]!=nullptr || a.rows<9 || a.rows>16) return false;
-    int nt=0;
-    const char* kname=mulr16_kernel(type,a.ni,a.no,mulr16_mode(),nt);
-    if(!kname) return false;
+    const Mulr16Plan plan=mulr16_plan(type,a.ni,a.no,mulr16_mode());
+    if(!plan.name) return false;
     static const auto source=quant_source();
     const gpu::metal::Access modes[6]={gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::W,
                                        gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R};
     const size_t sizes[6]={w_bytes,size_t(a.ni/32)*36ULL*size_t(a.rows),4ULL*size_t(a.no)*size_t(a.rows),0,0,0};
     const bool fm=poly::metal_fast_math_enabled();
-    if(nt) dispatch("poly_quantized",source,kname,a,s,{fast_grid_x(a,uint32_t(nt*8),4u),1,1},128u,
-                    {a.p,6,true,nullptr,modes,sizes,true},0,fm);
-    else dispatch("poly_quantized",source,kname,a,s,{uint32_t(a.no),1,1},128u,
-                  {a.p,6,true,nullptr,modes,sizes,true},0,fm);
+    dispatch("poly_quantized",source,plan.name,a,s,{fast_grid_x(a,plan.nr,plan.nsg),1,1},128u,
+             {a.p,6,true,nullptr,modes,sizes,true},0,fm);
     return true;
 }
 const char* quant_name(int t) {
@@ -681,8 +703,7 @@ namespace strata::kernels {
 using namespace poly::metal_detail;
 bool native_mmvq_supported(int t) noexcept { return quant_name(t); }
 int native_mmvq_max_rows(int type,int ni,int no) {
-    int nt=0;
-    return native_mmvq_supported(type) && ni>0 && no>0 && mulr16_kernel(type,ni,no,mulr16_mode(),nt) ? 16 : 8;
+    return native_mmvq_supported(type) && ni>0 && no>0 && mulr16_plan(type,ni,no,mulr16_mode()).name ? 16 : 8;
 }
 bool native_mmvq_ids_supported(int t) { return native_mmvq_supported(t); }
 size_t native_q8_1_bytes(int n,int rows) {
@@ -939,7 +960,20 @@ void native_mmvq_many(int t,const NativeMmvqMany& m,int ni,void* s) {
 }
 bool native_mmvq_many_rows_fits(int t,const NativeMmvqMany& m,int ni,int rows) {
     if(rows==1) return native_mmvq_many_fits(t,m,ni);
-    return rows>=2 && rows<=8 && mulr2_type(t) && gpu::metal::optimize() && native_mmvq_many_fits(t,m,ni);
+    if(!mulr2_type(t) || !gpu::metal::optimize() || !native_mmvq_many_fits(t,m,ni)) return false;
+    if(rows>=2 && rows<=8) return true;
+    if(rows>=9 && rows<=16 && mulr16_mode()>0) {
+        uint64_t total=0;
+        bool same_x=true;
+        for(int j=0;j<m.count;++j) {
+            total+=uint64_t(m.n_out[j]);
+            if(m.x_q8_1[j]!=m.x_q8_1[0]) same_x=false;
+        }
+        if(total>uint64_t(INT32_MAX)) return false;
+        const Mulr16Plan plan=mulr16_plan(t,ni,int(total),mulr16_mode());
+        return plan.name!=nullptr && (!plan.needs_same_x || same_x);
+    }
+    return false;
 }
 void native_mmvq_many_rows(int t,const NativeMmvqMany& m,int ni,int rows,void* s) {
     if(rows==1) { native_mmvq_many(t,m,ni,s); return; }
@@ -948,7 +982,16 @@ void native_mmvq_many_rows(int t,const NativeMmvqMany& m,int ni,int rows,void* s
         int n_planar=0;
         for(int j=0;j<m.count;++j) if(poly::metal_planar_q8_is_registered(m.w[j])) ++n_planar;
         if(n_planar==m.count) {
-            poly::planar_q8_mmvq_many(m,ni,rows,s,poly::metal_fast_math_enabled());
+            const size_t x_row=native_q8_1_bytes(ni);
+            for(int at=0; at<rows; at+=8) {
+                const int chunk=std::min(8,rows-at);
+                NativeMmvqMany mc=m;
+                for(int j=0;j<m.count;++j) {
+                    mc.x_q8_1[j]=static_cast<const uint8_t*>(m.x_q8_1[j])+size_t(at)*x_row;
+                    mc.y[j]=m.y[j]+size_t(at)*size_t(m.n_out[j]);
+                }
+                poly::planar_q8_mmvq_many(mc,ni,chunk,s,poly::metal_fast_math_enabled());
+            }
             return;
         }
         if(n_planar>0) {
@@ -973,40 +1016,53 @@ void native_mmvq_many_rows(int t,const NativeMmvqMany& m,int ni,int rows,void* s
     bool same_x=true;
     for(int j=0;j<m.count;++j) if(m.x_q8_1[j]!=m.x_q8_1[0]) same_x=false;
     const bool m5 = metal_m5_decode_enabled();
-    const int mma_nt = (gpu::metal::optimize() && same_x)
-        ? ((m5 || (metal_iq3_mma_enabled() && (t==18 || t==21))) ? mma256_nt(t,rows,total,ni) : (use_mma256(t,rows,total,ni) ? 2 : 0))
-        : 0;
-    if(mma_nt) {
-        kernel = std::string("poly_mulr2_") + quant_name(t) + (mma_nt==1 ? "_mma256_32" : "_mma256");
+    if(rows>=9 && rows<=16) {
+        const Mulr16Plan plan=mulr16_plan(t,ni,int(total),mulr16_mode());
+        kernel = plan.name;
         threads = 128u;
-        gx = fast_grid_x(q,uint32_t(mma_nt*8),4u);
-    } else if(m5 && gpu::metal::optimize() && same_x && t==8 && total==2048u && (ni%256)==0 && rows>=5 && rows<=8) {
-        kernel = "poly_mulr2_q8_0_mma256_16";
-        threads = 64u;
-        gx = fast_grid_x(q,8u,2u);
-    } else if(m5 && gpu::metal::optimize() && t==8 && total<=2048u && ni>=1024 && rows>=2 && rows<=8) {
-        kernel = rows<=4 ? "poly_mulr2_q8_0_k4r4" : "poly_mulr2_q8_0_k4r8";
-        threads = 128u;
-        gx = total;
-    } else if(gpu::metal::optimize() && use_fast_mulr2(t,rows,total)) {
-        const bool r8_4 = m5 && rows>4;
-        const char* rsuf = rows==2 ? "_fast_r2" : (rows==3 ? "_fast_r3" : (rows==4 ? "_fast_r4" : (r8_4 ? "_fast_r8_4" : "_fast_r8")));
-        const uint32_t nr_f = r8_4 ? 1u : ((rows==2 && (t==14 || t==8)) ? 4u : 2u);
-        const uint32_t nsg_f = r8_4 ? 4u : 2u;
-        kernel = std::string("poly_mulr2_") + quant_name(t) + rsuf;
-        threads = nsg_f * 32u;
-        gx = fast_grid_x(q,nr_f,nsg_f);
-    } else if(t==8 && rows<=8) {
-        if(ni>=2048 && (ni%2048)==0 && total<=1024 && gpu::metal::optimize()) {
-            kernel = rows<=4 ? "poly_mulr2_q8_0_k4r4" : "poly_mulr2_q8_0_k4r8";
-            threads = 128;
-        } else if(rows<=4) {
-            kernel="poly_mulr2_q8_0_1r4";
-        }
-        for(int j=0;j<m.count;++j) gx+=(uint32_t(m.n_out[j])+nr-1)/nr;
+        gx = fast_grid_x(q,plan.nr,plan.nsg);
     } else {
-        if((t==12 || t==13 || t==14) && rows<=4) kernel=std::string("poly_mulr2_")+quant_name(t)+"_1r4";
-        for(int j=0;j<m.count;++j) gx+=(uint32_t(m.n_out[j])+nr-1)/nr;
+        const int mma_nt = (gpu::metal::optimize() && same_x)
+            ? ((m5 || (metal_iq3_mma_enabled() && (t==18 || t==21))) ? mma256_nt(t,rows,total,ni) : (use_mma256(t,rows,total,ni) ? 2 : 0))
+            : 0;
+        if(mma_nt) {
+            kernel = std::string("poly_mulr2_") + quant_name(t) + (mma_nt==1 ? "_mma256_32" : "_mma256");
+            threads = 128u;
+            gx = fast_grid_x(q,uint32_t(mma_nt*8),4u);
+        } else if(m5 && gpu::metal::optimize() && same_x && t==8 && total==2048u && (ni%256)==0 && rows>=5 && rows<=8) {
+            if(metal_q8_ks4_enabled()) {
+                kernel = "poly_mulr2_q8_0_mma256_ks4";
+                threads = 128u;
+                gx = fast_grid_x(q,8u,1u);
+            } else {
+                kernel = "poly_mulr2_q8_0_mma256_16";
+                threads = 64u;
+                gx = fast_grid_x(q,8u,2u);
+            }
+        } else if(m5 && gpu::metal::optimize() && t==8 && total<=2048u && ni>=1024 && rows>=2 && rows<=8) {
+            kernel = rows<=4 ? "poly_mulr2_q8_0_k4r4" : "poly_mulr2_q8_0_k4r8";
+            threads = 128u;
+            gx = total;
+        } else if(gpu::metal::optimize() && use_fast_mulr2(t,rows,total)) {
+            const bool r8_4 = m5 && rows>4;
+            const char* rsuf = rows==2 ? "_fast_r2" : (rows==3 ? "_fast_r3" : (rows==4 ? "_fast_r4" : (r8_4 ? "_fast_r8_4" : "_fast_r8")));
+            const uint32_t nr_f = r8_4 ? 1u : ((rows==2 && (t==14 || t==8)) ? 4u : 2u);
+            const uint32_t nsg_f = r8_4 ? 4u : 2u;
+            kernel = std::string("poly_mulr2_") + quant_name(t) + rsuf;
+            threads = nsg_f * 32u;
+            gx = fast_grid_x(q,nr_f,nsg_f);
+        } else if(t==8 && rows<=8) {
+            if(ni>=2048 && (ni%2048)==0 && total<=1024 && gpu::metal::optimize()) {
+                kernel = rows<=4 ? "poly_mulr2_q8_0_k4r4" : "poly_mulr2_q8_0_k4r8";
+                threads = 128;
+            } else if(rows<=4) {
+                kernel="poly_mulr2_q8_0_1r4";
+            }
+            for(int j=0;j<m.count;++j) gx+=(uint32_t(m.n_out[j])+nr-1)/nr;
+        } else {
+            if((t==12 || t==13 || t==14) && rows<=4) kernel=std::string("poly_mulr2_")+quant_name(t)+"_1r4";
+            for(int j=0;j<m.count;++j) gx+=(uint32_t(m.n_out[j])+nr-1)/nr;
+        }
     }
     if(__builtin_expect(gpu::metal::prof_level()>0,0)) {
         const uint64_t b=uint64_t(quant::row_bytes(t,ni))*total+native_q8_1_bytes(ni,rows)*uint64_t(m.count)+4ULL*uint64_t(total)*rows;
@@ -1215,6 +1271,11 @@ Mmq::Mmq() {
                            "poly_mulr2_iq3_xxs_mma256","poly_mulr2_iq3_xxs_mma256_32",
                            "poly_mulr2_iq3_s_mma256","poly_mulr2_iq3_s_mma256_32"})
             gpu::metal::pipeline("poly_quantized",source.c_str(),k,error);
+    }
+    if(metal_q8_ks4_enabled()) {
+        gpu::metal::pipeline("poly_quantized",source.c_str(),"poly_mulr2_q8_0_mma256_ks4",error);
+        if(mulr16_mode() > 0)
+            gpu::metal::pipeline("poly_quantized",source.c_str(),"poly_mulr2_q8_0_mma256_ks4_r16",error);
     }
     if(mulr16_mode() > 0) {
         for(const char* k:{"poly_mulr2_q8_0_mma256_r16","poly_mulr2_q8_0_mma256_32_r16","poly_mulr2_q8_0_k4r16",
