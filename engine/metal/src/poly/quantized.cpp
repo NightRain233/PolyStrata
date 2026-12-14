@@ -6,6 +6,7 @@
 #include "launch.hpp"
 #include "quantized.hpp"
 #include "repack.hpp"
+#include "moe_mpp.hpp"
 #include "mmq.hpp"
 #include <algorithm>
 #include <atomic>
@@ -42,6 +43,7 @@ bool mm_ready() {
     }();
     return ready;
 }
+}   // (out of the anonymous namespace: quantized.hpp declares it for the other poly sources)
 bool is_apple10() {
     static const bool a10=[] {
         gpu::DeviceProp p{};
@@ -49,6 +51,7 @@ bool is_apple10() {
     }();
     return a10;
 }
+namespace {
 struct MmTile { int tm=64,tn=64,tk=64,sg=4; };   // mm.metal's tile: rows, outputs, values a step, SIMD groups
 struct MArgs {   // mm.metal's MmArgs
     const void* p[7]{};
@@ -478,6 +481,14 @@ bool mm_gemm_ex(const void* a,const void* b,float* y,int m,int n,int k,GemmPrec 
         tm=16;tn=32;sg=1;
     } else if(n<=128) {
         tm=16;tn=64;sg=2;
+    } else if(!use_gemm_64() && gemm64_enabled() && coop_k4()) {
+        if(n<=512 && m<=1024) {
+            tm=64;tn=32;sg=4;
+        } else if(m<=1024 || n<=2048) {
+            tm=64;tn=64;sg=4;
+        } else {
+            tm=128;tn=64;sg=4;
+        }
     } else if(m>=128 && n>=128 && !use_gemm_64()) {
         tm=128;tn=64;sg=4;
     }
@@ -1070,6 +1081,12 @@ Mmq::Mmq() {
         }
     }
     warm_gdn_chunk_pipelines();
+    warm_moe_mpp_pipelines();
+    if(gemm64_enabled() && coop_k4() && mm_ready()) {
+        const auto& mmsrc=mm_source();
+        for(const char* k:{"poly_gemm_half_half_64_32_4","poly_gemm_half_half_64_64_4","poly_gemm_half_half_128_64_4"})
+            gpu::metal::pipeline("poly_mm",mmsrc.c_str(),k,error);
+    }
 }
 Mmq::~Mmq() = default;
 bool Mmq::fits(int t,int64_t rows,int64_t cols) {
@@ -1372,6 +1389,9 @@ void Mmq::mul(const void* w,int type,int64_t nr,int64_t nc,size_t stride,int n,c
         }
     }
     if(mm_rows(nc)) {   // TM rows of one matrix and TN outputs a threadgroup, the rows past a matrix's bounds idle
+        // STRATA_METAL_MPP_VERIFY=1 (off by default) also sends the dense prompt products here, so it changes dense
+        // prefill's numerics too, not only verify's.  It measured slower on an M5 Ultra batch (B8 262 -> 167 tok/s).
+        if(!bounds && !from && n==1 && mpp_dense_mul_f16(w,type,nr,nc,x,ids,total,y,ld,s)) return;
         mm_mul_launch(w,nullptr,type,nr,nc,stride,n,x,bounds,ids,total,max_rows,y,ld,s,from);
         return;
     }

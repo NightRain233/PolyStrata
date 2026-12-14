@@ -271,7 +271,7 @@ target_link_libraries(mtl4_barrier_probe PRIVATE strata_gpu_metal)
 # The smaller-family engine keeps the shared line protocol, expert cache, CPU
 # experts, batching, conversations and speculative decoding.
 if(STRATA_METAL_POLY)
-  target_sources(strata_poly_metal_kernels PRIVATE src/poly/repack.cpp src/poly/quantized.cpp src/poly/inkling.cpp src/poly/qwen4.cpp src/poly/qsa_mpp_v2.cpp src/poly/qwen4_ple_mtp.cpp src/poly/dflash2_poly.cpp src/poly/basinkv.cpp src/poly/unported.cpp)
+  target_sources(strata_poly_metal_kernels PRIVATE src/poly/repack.cpp src/poly/quantized.cpp src/poly/inkling.cpp src/poly/qwen4.cpp src/poly/qsa_mpp_v2.cpp src/poly/qwen4_ple_mtp.cpp src/poly/dflash2_poly.cpp src/poly/basinkv.cpp src/poly/unported.cpp src/poly/moe_mpp.cpp)
   if(NOT TARGET strata_quant)
     message(FATAL_ERROR "strata-poly on Metal needs the Strata quant layer (STRATA_OWN_CPU_QUANT=ON)")
   endif()
@@ -289,7 +289,8 @@ if(STRATA_METAL_POLY)
     STRATA_POLY_QSA_MPP_V2_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/qsa_mpp_v2.metal"
     STRATA_POLY_QWEN4_PLE_MTP_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/qwen4_ple_mtp.metal"
     STRATA_POLY_DFLASH2_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/dflash2.metal"
-    STRATA_POLY_BASINKV_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/basinkv.metal")
+    STRATA_POLY_BASINKV_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/basinkv.metal"
+    STRATA_POLY_MOE_MPP_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/moe_mpp.metal")
   target_link_libraries(strata_poly_metal_kernels PUBLIC strata_quant)
   add_executable(strata-poly ${S}/poly/main.cpp ${S}/poly/engine.cpp ${S}/poly/basinkv.cpp ${S}/poly/qwen35.cpp ${S}/poly/qwen4.cpp
     ${S}/poly/gemma4.cpp ${S}/poly/lfm2moe.cpp ${S}/poly/glm5next.cpp ${S}/poly/deepseek4.cpp ${S}/poly/flint.cpp
@@ -366,6 +367,24 @@ if(STRATA_METAL_POLY)
     set_tests_properties(poly_recurrent_parity_chunk_jt16 PROPERTIES
       LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120
       ENVIRONMENT "STRATA_METAL_GDN_CHUNK=1;STRATA_METAL_GDN_CHUNK_JT=16")
+  endif()
+  add_executable(poly_mpp_prefill_parity poly_tests/mpp_prefill_parity.cpp)
+  target_include_directories(poly_mpp_prefill_parity PRIVATE ${S}/poly ${_strata_ggml_root}/ggml/include)
+  target_link_libraries(poly_mpp_prefill_parity PRIVATE strata_poly_metal_kernels ggml-base)
+  if(BUILD_TESTING)
+    add_test(NAME poly_mpp_prefill_parity COMMAND poly_mpp_prefill_parity)
+    set_tests_properties(poly_mpp_prefill_parity PROPERTIES
+      LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 240)
+    # the same cases on the gu6/down6 prefill kernels (the STRATA_METAL_MOE_MPP_TG=0 rollback)
+    add_test(NAME poly_mpp_prefill_parity_tg0 COMMAND poly_mpp_prefill_parity)
+    set_tests_properties(poly_mpp_prefill_parity_tg0 PROPERTIES
+      LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 240
+      ENVIRONMENT "STRATA_METAL_MOE_MPP_TG=0")
+    # and with coalesced YE + poly_moe_combine turned off (STRATA_METAL_MOE_MPP_COMBINE=0 rollback)
+    add_test(NAME poly_mpp_prefill_parity_combine0 COMMAND poly_mpp_prefill_parity)
+    set_tests_properties(poly_mpp_prefill_parity_combine0 PROPERTIES
+      LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 240
+      ENVIRONMENT "STRATA_METAL_MOE_MPP_COMBINE=0")
   endif()
   add_executable(qwen4_gr_fused_metal_test poly_tests/qwen4_gr_fused_metal_test.cpp)
   target_include_directories(qwen4_gr_fused_metal_test PRIVATE ${S}/poly ${_strata_ggml_root}/ggml/include)

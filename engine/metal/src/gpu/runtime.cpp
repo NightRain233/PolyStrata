@@ -326,7 +326,7 @@ const char* prof_cat_name(metal::ProfCat c) {
 metal::ProfCat classify_kernel(const char* fn) {
     if (!fn) return metal::ProfCat::Other;
     auto sw = [fn](const char* p) { return std::strncmp(fn, p, std::strlen(p)) == 0; };
-    if (sw("poly_mm_") || sw("poly_gemm_")) return metal::ProfCat::GemmPrefill;
+    if (sw("poly_mm_") || sw("poly_gemm_") || sw("poly_moe_gu") || sw("poly_moe_down")) return metal::ProfCat::GemmPrefill;
     if (sw("poly_mul_") || sw("poly_mulr_") || sw("poly_mulr2_") || sw("poly_gemv") || sw("ink_gemv_set"))
         return metal::ProfCat::GemvDecode;
     if (sw("poly_quantize") || sw("poly_tohalf") || sw("poly_dq_") || sw("ink_norm_q8")) return metal::ProfCat::Quantize;
@@ -344,7 +344,8 @@ metal::ProfCat classify_kernel(const char* fn) {
         return metal::ProfCat::ConvMix;
     if (sw("poly_norm") || sw("poly_elementwise") || sw("poly_rope") || sw("poly_route") || sw("poly_expert_rows") ||
         sw("poly_likeliest") || sw("poly_scaled") || sw("poly_hc_") || sw("poly_idx_") || sw("poly_select") ||
-        sw("poly_dsv4_") || sw("poly_permute") || sw("poly_metal_bell_") || sw("ink_elem") || sw("ink_cat_norm") ||
+        sw("poly_dsv4_") || sw("poly_permute") || sw("poly_metal_bell_") || sw("poly_moe_combine") || sw("ink_elem") ||
+        sw("ink_cat_norm") ||
         sw("ink_gate") || sw("ink_qkv") || sw("ink_clips") || sw("ink_ctrl_down") || sw("ink_control3_gate") ||
         sw("ink_moe_sum"))
         return metal::ProfCat::NormElem;
