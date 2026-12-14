@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <climits>
 #include <cmath>
@@ -55,7 +56,6 @@
 #include <windows.h>
 #undef far   // a word of this file's
 #else
-#include <cerrno>
 #include <fcntl.h>
 #include <signal.h>
 #if defined(__linux__)
@@ -129,6 +129,20 @@ bool parse_checkpoint_dtype(const std::string& raw, CheckpointDtype& out) {
     }
     if (s == "bf16") {
         out = CheckpointDtype::kBF16;
+        return true;
+    }
+    return false;
+}
+
+bool parse_bool_flag(const std::string& raw, bool& out) {
+    std::string s = raw;
+    for (char& c : s) c = (char) std::tolower((unsigned char) c);
+    if (s == "1" || s == "true" || s == "on" || s == "yes") {
+        out = true;
+        return true;
+    }
+    if (s == "0" || s == "false" || s == "off" || s == "no") {
+        out = false;
         return true;
     }
     return false;
@@ -965,7 +979,8 @@ struct Session {
                     OnProgress on_progress, const std::function<bool(int64_t)>* between = nullptr,
                     bool prefill_only = false, int64_t prefix_at = -1, int64_t min_prefill_scope = 0,
                     const std::function<void()>* on_prefill_done = nullptr,
-                    const std::function<void()>* on_flush = nullptr) {
+                    const std::function<void()>* on_flush = nullptr,
+                    const std::vector<int64_t>* extra_marks = nullptr) {
         Result r;
         const int64_t n = (int64_t) ids.size();
         Clock::time_point t0 = Clock::now(), shown = t0;   // bringing a parked conversation back is prompt time
@@ -988,6 +1003,13 @@ struct Session {
         }
         kept.turn_at(turn_at);
         if (flags.o.auto_prefix_mib > 0 && prefix_at > 0 && prefix_at < n) kept.prefix_at(prefix_at);
+        if (flags.o.radix_prefix && extra_marks && !extra_marks->empty()) {
+            std::vector<int64_t> filtered;
+            filtered.reserve(extra_marks->size());
+            for (int64_t p : *extra_marks)
+                if (p > 0 && p < n - 1) filtered.push_back(p);
+            if (!filtered.empty()) kept.extra_marks(filtered);
+        }
         asked += n;
         reused += r.resume;
         on_progress(r.resume, n, 0.0, true);
@@ -1309,12 +1331,37 @@ bool parse_img_keys(const char* v, std::vector<uint64_t>& out) {
     return !out.empty();
 }
 
+bool parse_extra_marks(const char* v, std::vector<int64_t>& out) {
+    out.clear();
+    if (!v || !*v) return false;
+    const char* s = v;
+    while (*s != '\0') {
+        if (out.size() >= 4) return false;
+        if (*s < '0' || *s > '9') return false;
+        char* end = nullptr;
+        errno = 0;
+        const long long val = std::strtoll(s, &end, 10);
+        if (errno != 0 || end == s || val <= 0) return false;
+        out.push_back((int64_t) val);
+        s = end;
+        if (*s == ',') {
+            ++s;
+            if (*s == '\0') return false;
+        } else if (*s != '\0') {
+            return false;
+        }
+    }
+    return !out.empty();
+}
+
 bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t& pad, int64_t& turn_at,
                int64_t& prefix_at, std::string& pictures, std::vector<int32_t>& ids, bool& prefill_only,
-               std::vector<uint64_t>& img_keys, const std::vector<int32_t>* bin_ids = nullptr) {
+               std::vector<uint64_t>& img_keys, std::vector<int64_t>& extra_marks,
+               const std::vector<int32_t>* bin_ids = nullptr) {
     const bool geni = line.rfind("GENI ", 0) == 0;
     prefill_only = false;
     img_keys.clear();
+    extra_marks.clear();
     char* p = nullptr;
     max_new = std::strtoll(line.c_str() + (geni ? 5 : 4), &p, 10);
     pad = -1;
@@ -1348,6 +1395,9 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
             const long long pos = std::strtoll(v, &end, 10);
             if (end == v || *end != '\0' || pos < 0) return false;
             prefix_at = pos;
+        }
+        else if (key == "extra_marks") {
+            if (!parse_extra_marks(v, extra_marks)) return false;
         }
         else if (key == "prefill") prefill_only = std::atoi(v) != 0;
         else if (key == "img_keys") {
@@ -2301,7 +2351,7 @@ int serve(Session& ss) {
     std::printf("INFO context=%d expert_slots=%d experts=%d all_cached=%d expert_cache_mib=%lld pool_workers=%d conversation_cache_mib=%lld "
                 "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_elastic=1 "
                 "batch_slots=%d co_read=%d sessions=1 vision_shm=1 bin_tok=1 pinned_tokens=%lld pinned_slots=%zu "
-                "shared_prefix_mib=%lld prefix_at=%d shared_prefix_persist=%d prefill_cache_bias=%.2f "
+                "shared_prefix_mib=%lld prefix_at=%d shared_prefix_persist=%d radix_prefix=%d prefill_cache_bias=%.2f "
                 "prefill_cache_bias_max=%d prefill_prefetch=%d stage_fit=%d moe_agg=%d engine=" STRATA_VERSION,
                 engine.max_context(), cached_experts, total_experts,
                 (total_experts > 0 && cached_experts >= total_experts) ? 1 : 0,
@@ -2310,8 +2360,9 @@ int serve(Session& ss) {
                 engine.reserve_mib(), (long long) engine.vram_free_mib(), (int) slots.size(),
                 !slots.empty() && engine.co_reads() ? 1 : 0, (long long) ss.kept.pinned_tokens(), ss.kept.pinned_count(),
                 (long long) ss.flags.o.auto_prefix_mib, ss.flags.o.auto_prefix_mib > 0 ? 1 : 0,
-                !ss.shared_prefix_dir.empty() ? 1 : 0, engine.prefill_cache_bias(), engine.prefill_cache_bias_max(),
-                engine.prefill_prefetch() ? 1 : 0, engine.stage_fit() ? 1 : 0, engine.moe_agg() ? 1 : 0);
+                !ss.shared_prefix_dir.empty() ? 1 : 0, ss.flags.o.radix_prefix ? 1 : 0, engine.prefill_cache_bias(),
+                engine.prefill_cache_bias_max(), engine.prefill_prefetch() ? 1 : 0, engine.stage_fit() ? 1 : 0,
+                engine.moe_agg() ? 1 : 0);
     if (extra_conv_info) {
         std::printf(" checkpoint_dtype=%s park_checkpoints=%d conversation_cache_disk_mib=%lld",
                     strata::poly::checkpoint_dtype_name(engine.checkpoint_dtype()), ss.flags.o.park_checkpoints,
@@ -3281,7 +3332,9 @@ int serve(Session& ss) {
         }
         bool req_prefill_only = false;
         std::vector<uint64_t> img_keys;
-        if (!parse_gen(line, max_new, s, pad, turn_at, prefix_at, file, ids, req_prefill_only, img_keys, &bin_ids)) {
+        std::vector<int64_t> extra_marks;
+        if (!parse_gen(line, max_new, s, pad, turn_at, prefix_at, file, ids, req_prefill_only, img_keys, extra_marks,
+                       &bin_ids)) {
             std::printf("ERR bad request\n");
             std::fflush(stdout);
             continue;
@@ -3375,21 +3428,42 @@ int serve(Session& ss) {
                 }
                 ss.maybe_shrink_host_ram(false);
                 std::function<void()> capture_prefix;
-                if (ss.flags.o.auto_prefix_mib > 0 && pictures.at.empty() && prefix_at > 0 && prefix_at < n) {
+                if (ss.flags.o.auto_prefix_mib > 0 && pictures.at.empty() &&
+                    ((prefix_at > 0 && prefix_at < n) || ss.flags.o.radix_prefix)) {
                     capture_prefix = [&]() {
                         ss.drain_completed_prefix_saves();
-                        bool captured_new = false;
-                        bool explicit_pin_hit = false;
-                        std::string existing_disk;
-                        if (ss.kept.pin_auto_prefix(prefix_at, &captured_new, &existing_disk, &explicit_pin_hit) ==
-                                Conversations<Engine>::Restored::ok &&
-                            !explicit_pin_hit && !ss.shared_prefix_dir.empty()) {
-                            if (captured_new || existing_disk.empty()) {
-                                save_shared_prefix_file(ss, prefix_at, ids);
-                            } else {
-                                std::error_code tec;
-                                std::filesystem::last_write_time(session_path(existing_disk),
-                                                                 std::filesystem::file_time_type::clock::now(), tec);
+                        auto try_auto_pin = [&](int64_t at) -> bool {
+                            bool captured_new = false;
+                            bool explicit_pin_hit = false;
+                            std::string existing_disk;
+                            if (ss.kept.pin_auto_prefix(at, &captured_new, &existing_disk, &explicit_pin_hit) !=
+                                Conversations<Engine>::Restored::ok) {
+                                return false;
+                            }
+                            if (!explicit_pin_hit && !ss.shared_prefix_dir.empty()) {
+                                if (captured_new || existing_disk.empty()) {
+                                    save_shared_prefix_file(ss, at, ids);
+                                } else {
+                                    std::error_code tec;
+                                    std::filesystem::last_write_time(session_path(existing_disk),
+                                                                     std::filesystem::file_time_type::clock::now(),
+                                                                     tec);
+                                }
+                            }
+                            return true;
+                        };
+                        int64_t pinned_deep = -1;
+                        if (prefix_at > 0 && prefix_at < n && try_auto_pin(prefix_at)) pinned_deep = prefix_at;
+                        if (ss.flags.o.radix_prefix) {
+                            const int64_t fork_pos = ss.kept.active_fork_pos();
+                            if (fork_pos >= ss.flags.o.auto_prefix_min && fork_pos < n && fork_pos != prefix_at &&
+                                try_auto_pin(fork_pos)) {
+                                pinned_deep = std::max(pinned_deep, fork_pos);
+                            }
+                            const int64_t branch_pos = ss.kept.reused_branch_pos();
+                            if (branch_pos >= ss.flags.o.auto_prefix_min && branch_pos < n &&
+                                branch_pos > pinned_deep) {
+                                (void) try_auto_pin(branch_pos);
                             }
                         }
                     };
@@ -3419,7 +3493,8 @@ int serve(Session& ss) {
                         std::fflush(stdout);
                     },
                     (slots.empty() || req_prefill_only) ? nullptr : &between, req_prefill_only, prefix_at,
-                    resumed_yielded_unread, capture_prefix ? &capture_prefix : nullptr, &flush_stdout);
+                    resumed_yielded_unread, capture_prefix ? &capture_prefix : nullptr, &flush_stdout,
+                    extra_marks.empty() ? nullptr : &extra_marks);
                 co_ok = ss.co_done;
                 ss.co_read.clear();
                 pictures.release_views();
@@ -3973,6 +4048,11 @@ void usage() {
                  "                         across single-seq and --batch requests (default 0 = off)\n"
                  "  --shared-prefix-dir DIR --serve: persistent disk cache directory for auto-captured shared prefixes\n"
                  "                         (requires --shared-prefix-mib > 0; lazy reload on restart; default off)\n"
+                 "  --radix-prefix         --serve: opt-in dynamic Radix fork-point checkpointing, hot-node shared-prefix\n"
+                 "                         promotion, and multi-breakpoint extra_marks honoring (--no-radix-prefix turns\n"
+                 "                         it off; default off; STRATA_RADIX_PREFIX=0|1)\n"
+                 "  --radix-fork-min N     --serve: minimum additional matched tokens beyond resumed_at to arm a dynamic\n"
+                 "                         Radix fork-point checkpoint (>= 1, default 128)\n"
                  "  --batch N              N answers written together, each in a sequence of its own with its own\n"
                  "                         state and attention rows (default 0 = one at a time; at most 16);\n"
                  "                         --slots N is the same\n"
@@ -4189,6 +4269,15 @@ int main(int argc, char** argv) {
         }
         o.draft_cache_boost = x;
     }
+    if (const char* v = std::getenv("STRATA_RADIX_PREFIX"); v && *v) {
+        bool on = false;
+        if (!parse_bool_flag(v, on)) {
+            std::fprintf(stderr, "strata-poly: STRATA_RADIX_PREFIX=%s: expected 0, 1, false, true, off, on, no, or yes\n",
+                         v);
+            return 2;
+        }
+        cache.o.radix_prefix = on;
+    }
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto val = [&]() -> const char* {
@@ -4231,6 +4320,19 @@ int main(int argc, char** argv) {
             cache.o.auto_prefix_mib = x;
         }
         else if (a == "--shared-prefix-dir") cache.shared_prefix_dir = val();
+        else if (a == "--radix-prefix") cache.o.radix_prefix = true;
+        else if (a == "--no-radix-prefix") cache.o.radix_prefix = false;
+        else if (a == "--radix-fork-min") {
+            const char* raw = val();
+            char* end = nullptr;
+            errno = 0;
+            const long long x = std::strtoll(raw, &end, 10);
+            if (errno != 0 || end == raw || *end != '\0' || x < 1 || x > (1LL << 24)) {
+                std::fprintf(stderr, "strata-poly: --radix-fork-min %s: expected a positive integer >= 1\n", raw);
+                return 2;
+            }
+            cache.o.radix_fork_min = x;
+        }
         else if (a == "--no-gpu-experts") o.gpu_experts = false;
         else if (a == "--any-node") o.stay_near = false;
         else if (a == "--lock-experts") o.lock_experts = true;
@@ -4558,6 +4660,7 @@ int main(int argc, char** argv) {
     const long long most = 1LL << 24;   // MiB: 16 TiB
     if (cache.o.checkpoints < 0 || cache.o.every < 0 || cache.o.park_mib < 0 || cache.o.park_mib > most ||
         cache.o.pin_mib < 0 || cache.o.pin_mib > most || cache.o.auto_prefix_mib < 0 || cache.o.auto_prefix_mib > most ||
+        cache.o.radix_fork_min < 1 || cache.o.radix_fork_min > most ||
         cache.o.park_slots < 0 || cache.o.park_slots > 1024 || cache.o.park_min < 0 || cache.min_free_mib < 0 ||
         cache.min_free_mib > most) {
         std::fprintf(stderr, "strata-poly: a cache option is negative or too large\n");

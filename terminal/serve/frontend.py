@@ -1120,6 +1120,290 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
     return _answers_in_call_order(_env_to_user(_late_system_to_user(messages))), tools, kwargs
 
 
+def _is_ephemeral_cache_control(obj) -> bool:
+    return isinstance(obj, dict) and obj.get("type") == "ephemeral"
+
+
+def anthropic_cache_breakpoints(req: dict, messages: list[dict], has_tools: bool = True) -> list[dict]:
+    """Scan an Anthropic /v1/messages request for explicit `cache_control: {"type": "ephemeral", ...}` markers
+    and map them onto the converted `messages` list produced by `anthropic_to_messages(req)`.
+
+    Returns a deduplicated order-preserving list of breakpoint specs:
+      * `{"kind": "tools_end"}` - end of leading tool definitions (before dynamic system text)
+      * `{"kind": "system_end"}` - end of leading system/tools turn
+      * `{"kind": "messages", "messages": k}` - end of converted `messages[:k]`
+      * `{"kind": "message_chars", "message": idx, "chars": char_end}` - mid-message text boundary in `messages[idx]`
+    Malformed/non-dict fields and image messages are skipped cleanly without raising.
+    """
+    if not isinstance(req, dict) or not isinstance(messages, list):
+        return []
+    out: list[dict] = []
+    seen: set[tuple] = set()
+
+    def emit(bp: dict) -> None:
+        key = tuple(sorted(bp.items()))
+        if key not in seen:
+            seen.add(key)
+            out.append(bp)
+
+    def maybe_list(val):
+        if isinstance(val, str):
+            try:
+                val = json.loads(val)
+            except ValueError:
+                return None
+        return val if isinstance(val, list) else None
+
+    # 1. Top-level tools (ignore deferred tools, which are not rendered in the leading tool list;
+    # skip emitting tools_end when tools were suppressed e.g. tool_choice={"type": "none"}).
+    raw_tools = maybe_list(req.get("tools")) or []
+    shown: set[str] = set()
+    callable_defs: dict[str, dict] = {}
+    for t in raw_tools:
+        if not isinstance(t, dict):
+            continue
+        name = t.get("name")
+        if isinstance(name, str) and name:
+            callable_defs.setdefault(name, t)
+            if not t.get("defer_loading"):
+                shown.add(name)
+        if has_tools and not t.get("defer_loading") and _is_ephemeral_cache_control(t.get("cache_control")):
+            emit({"kind": "tools_end"})
+
+    # 2. Top-level system blocks (matching _text_of + pin_billing_stamp; handles _env_to_user shift if enabled)
+    system = req.get("system")
+    has_sys_msg = bool(system)
+    if isinstance(system, list):
+        sys_blocks: list[tuple[str, bool]] = []
+        for part in system:
+            if not isinstance(part, dict):
+                continue
+            kind = part.get("type")
+            if kind in TEXT_PARTS:
+                txt = part.get("text", "")
+                if not isinstance(txt, str):
+                    continue
+            elif kind == "refusal":
+                txt = part.get("refusal") or ""
+                if not isinstance(txt, str):
+                    continue
+            else:
+                continue
+            sys_blocks.append((txt, _is_ephemeral_cache_control(part.get("cache_control"))))
+        raw_sys = "".join(t for t, _ in sys_blocks)
+        total_sys = len(raw_sys)
+        conv_sys = (messages[0].get("content")
+                    if (messages and isinstance(messages[0], dict) and messages[0].get("role") == "system"
+                        and isinstance(messages[0].get("content"), str))
+                    else None)
+        env_span: tuple[int, int] | None = None
+        if conv_sys is not None and len(conv_sys) != total_sys:
+            pinned = pin_billing_stamp(raw_sys)
+            m_env = _ENV_BLOCK.search(pinned)
+            if m_env is not None and pinned[:m_env.start()] + pinned[m_env.end():] == conv_sys:
+                env_span = (m_env.start(), m_env.end())
+        offset = 0
+        for txt, has_cc in sys_blocks:
+            offset += len(txt)
+            if not has_cc or offset <= 0:
+                continue
+            if offset == total_sys:
+                emit({"kind": "system_end"})
+            elif conv_sys is not None:
+                if len(conv_sys) == total_sys:
+                    emit({"kind": "message_chars", "message": 0, "chars": offset})
+                elif env_span is not None:
+                    rs, re_ = env_span
+                    adj = offset if offset <= rs else (offset - (re_ - rs) if offset >= re_ else rs)
+                    if adj == len(conv_sys) and adj > 0:
+                        emit({"kind": "system_end"})
+                    elif 0 < adj < len(conv_sys):
+                        emit({"kind": "message_chars", "message": 0, "chars": adj})
+
+    # 3. Messages: trace anthropic_to_messages conversion onto converted `messages`
+    raw_messages = maybe_list(req.get("messages"))
+    if raw_messages is None:
+        return out
+    conv_idx = 1 if has_sys_msg else 0
+    if has_sys_msg and (not messages or not isinstance(messages[0], dict) or messages[0].get("role") != "system"):
+        return out
+    for m in raw_messages:
+        if not isinstance(m, dict) or m.get("role") != "system":
+            continue
+        c = m.get("content")
+        for b in c if isinstance(c, list) else ():
+            if isinstance(b, dict) and b.get("type") == "tool_addition":
+                d = _tool_addition(b)
+                if d is not None:
+                    callable_defs.setdefault(d["name"], d)
+
+    for m in raw_messages:
+        if not isinstance(m, dict):
+            break
+        role = m.get("role")
+        raw_content = m.get("content")
+        if isinstance(raw_content, str):
+            if conv_idx >= len(messages) or not isinstance(messages[conv_idx], dict):
+                break
+            expected_role = "user" if role == "system" and conv_idx > 0 else role
+            if messages[conv_idx].get("role") != expected_role:
+                break
+            conv_idx += 1
+            continue
+        if raw_content is None:
+            continue
+        if not isinstance(raw_content, list):
+            break
+        if role == "user" and _has_image(raw_content) and not any(
+                isinstance(b, dict) and b.get("type") == "tool_result" for b in raw_content):
+            if (conv_idx >= len(messages) or not isinstance(messages[conv_idx], dict)
+                    or messages[conv_idx].get("role") != "user"):
+                break
+            conv_idx += 1
+            continue
+
+        tool_results: list[tuple[dict, bool]] = []
+        trailing_events: list[tuple[str, int, bool]] = []
+        text_segments: list[str] = []
+        has_calls = False
+        has_reasoning = False
+        has_img_parts = False
+        has_parts = False
+        for block in raw_content:
+            if not isinstance(block, dict):
+                continue
+            kind = block.get("type")
+            has_cc = _is_ephemeral_cache_control(block.get("cache_control"))
+            if kind == "text":
+                t = block.get("text", "")
+                if isinstance(t, str):
+                    text_segments.append(t)
+                    has_parts = True
+                    trailing_events.append(("text", len(t), has_cc))
+            elif kind == "refusal":
+                t = block.get("refusal") or ""
+                if isinstance(t, str):
+                    text_segments.append(t)
+                    has_parts = True
+                    trailing_events.append(("text", len(t), has_cc))
+            elif kind in IMAGE_PARTS:
+                has_img_parts = True
+                has_parts = True
+            elif kind == "thinking":
+                if isinstance(block.get("thinking", ""), str):
+                    has_reasoning = True
+                    trailing_events.append(("thinking", 0, has_cc))
+            elif kind == "tool_addition":
+                d = _tool_addition(block)
+                if d is not None and role == "system" and d["name"] not in shown:
+                    shown.add(d["name"])
+                    added = ("<tools>\n" + json.dumps(_anthropic_tool(callable_defs.get(d["name"], d)),
+                                                      ensure_ascii=False) + "\n</tools>")
+                    text_segments.append(added)
+                    has_parts = True
+                    trailing_events.append(("text", len(added), has_cc))
+            elif kind == "tool_use":
+                has_calls = True
+                trailing_events.append(("tool_use", 0, has_cc))
+            elif kind == "tool_result":
+                tool_results.append((block, has_cc))
+
+        n_tr = len(tool_results)
+        has_trailing = bool(text_segments or has_calls or has_reasoning or has_parts)
+        n_prod = n_tr + (1 if has_trailing else 0)
+        if conv_idx + n_prod > len(messages):
+            break
+        tool_start = conv_idx
+        tool_end = conv_idx + n_tr
+        if any(not isinstance(messages[k], dict) or messages[k].get("role") != "tool"
+               for k in range(tool_start, tool_end)):
+            break
+        trailing_idx = tool_end
+        if has_trailing:
+            expected_role = "user" if role == "system" and trailing_idx > 0 else role
+            if not isinstance(messages[trailing_idx], dict) or messages[trailing_idx].get("role") != expected_role:
+                break
+
+        # Emit breakpoints for tool_result blocks
+        for tr_i, (tr_blk, tr_cc) in enumerate(tool_results):
+            if tr_cc:
+                if tr_i == n_tr - 1:
+                    pos = tool_end - 1
+                else:
+                    uid = tr_blk.get("tool_use_id")
+                    matches = ([k for k in range(tool_start, tool_end)
+                                if uid and messages[k].get("tool_call_id") == uid]
+                               if isinstance(uid, str) and uid else [])
+                    pos = matches[0] if len(matches) == 1 else (tool_start + tr_i)
+                if not isinstance(messages[pos].get("content"), list):
+                    emit({"kind": "messages", "messages": pos + 1})
+            elif isinstance(tr_blk.get("content"), list):
+                # Support cache_control on a sub-block inside tool_result.content
+                uid = tr_blk.get("tool_use_id")
+                matches = ([k for k in range(tool_start, tool_end)
+                            if uid and messages[k].get("tool_call_id") == uid]
+                           if isinstance(uid, str) and uid else [])
+                pos = matches[0] if len(matches) == 1 else (tool_start + tr_i)
+                conv_tr = messages[pos].get("content")
+                if isinstance(conv_tr, str):
+                    sub_blocks = []
+                    for sb in tr_blk["content"]:
+                        if not isinstance(sb, dict):
+                            continue
+                        sk = sb.get("type")
+                        if sk in TEXT_PARTS and isinstance(sb.get("text", ""), str):
+                            sub_blocks.append((sb.get("text", ""), _is_ephemeral_cache_control(sb.get("cache_control"))))
+                        elif sk == "refusal" and isinstance(sb.get("refusal") or "", str):
+                            sub_blocks.append((sb.get("refusal") or "", _is_ephemeral_cache_control(sb.get("cache_control"))))
+                    raw_sub = "".join(t for t, _ in sub_blocks)
+                    sub_off = 0
+                    for t, s_cc in sub_blocks:
+                        sub_off += len(t)
+                        if not s_cc or sub_off <= 0:
+                            continue
+                        if sub_off == len(raw_sub) and raw_sub == conv_tr:
+                            emit({"kind": "messages", "messages": pos + 1})
+                        elif raw_sub == conv_tr and 0 < sub_off < len(conv_tr):
+                            emit({"kind": "message_chars", "message": pos, "chars": sub_off})
+
+        # Emit breakpoints for the trailing message
+        if has_trailing and not has_img_parts and not isinstance(messages[trailing_idx].get("content"), list):
+            raw_text = "".join(text_segments)
+            total_text = len(raw_text)
+            conv_text = messages[trailing_idx].get("content")
+            text_shift: int | None = None
+            if isinstance(conv_text, str):
+                if conv_text == raw_text:
+                    text_shift = 0
+                elif raw_text and conv_text.endswith(raw_text):
+                    text_shift = len(conv_text) - len(raw_text)
+            total_calls = sum(1 for k, _, _ in trailing_events if k == "tool_use")
+            cum_chars = 0
+            seen_calls = 0
+            for ev_kind, ev_len, ev_cc in trailing_events:
+                if ev_kind == "text":
+                    cum_chars += ev_len
+                    if not ev_cc:
+                        continue
+                    if cum_chars == total_text and not has_calls:
+                        emit({"kind": "messages", "messages": trailing_idx + 1})
+                    elif cum_chars > 0 and text_shift is not None and isinstance(conv_text, str):
+                        char_end = text_shift + cum_chars
+                        if 0 < char_end <= len(conv_text):
+                            emit({"kind": "message_chars", "message": trailing_idx, "chars": char_end})
+                elif ev_kind == "tool_use":
+                    seen_calls += 1
+                    if ev_cc and seen_calls == total_calls:
+                        emit({"kind": "messages", "messages": trailing_idx + 1})
+                elif ev_kind == "thinking":
+                    if ev_cc and not has_calls and total_text == 0:
+                        emit({"kind": "messages", "messages": trailing_idx + 1})
+
+        conv_idx += n_prod
+
+    return out
+
+
 # ------------------------------------------------------------------------------------------------ output parser
 @dataclass
 class ToolCall:

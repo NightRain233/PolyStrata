@@ -42955,6 +42955,35 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_RADIX_PREFIX",
+   "backends": [
+    "cuda-hip",
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 4272,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in (--radix-prefix) dynamic Radix fork-point checkpointing, hot-node auto-prefix promotion, and multi-breakpoint extra_marks honoring in strata-poly (0/1/false/true/off/on/no/yes; CLI overrides env; default off).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_RAM_ADAPT",
    "backends": [
     "cuda-hip"

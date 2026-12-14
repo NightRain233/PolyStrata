@@ -40,6 +40,7 @@ PROMPT_BATCH_OVERRIDE=""
 STAGE_MIB_OVERRIDE=""
 USE_STAGE_FIT="0"
 USE_MOE_AGG="0"
+USE_RADIX_PREFIX="0"
 WINDOW_OVERRIDE=""
 DFLASH2_INPUT=""
 MMPROJ_INPUT=""
@@ -92,6 +93,7 @@ usage() {
   --stage-mib <N>            覆盖 --stage-mib（正整数 MiB，不可与 --stage-fit 同时使用）
   --stage-fit                显式启用 Metal 整层冷专家 staging 自适应扩容（透传 --stage-fit，不可与 --stage-mib 同时使用）
   --moe-agg                  显式启用 Metal 整层跨包聚合流式 MoE（透传 --moe-agg，默认关闭）
+  --radix-prefix             显式启用跨轮次动态 Radix 前缀分叉点检查点与多断点复用（透传 --radix-prefix，默认关闭）
   --window <N>               覆盖 --window（<32 GB 默认 2，>=32 GB 默认省略以使用引擎默认 8）
   --basinkv                  即使在 >=48 GB Mac 上也显式启用 BasinKV 稀疏 KV 卸载
   --dflash2 <PATH>           启用 DFlash2 草稿模型（透传 --dflash2 <PATH>；未显式指定 --batch 或 --batch 0 时自动切为单路以释放 7-draft 窗口）
@@ -148,6 +150,7 @@ while [ $# -gt 0 ]; do
     --stage-mib) need_val "$@"; STAGE_MIB_OVERRIDE="$2"; shift 2;;
     --stage-fit) USE_STAGE_FIT="1"; shift;;
     --moe-agg) USE_MOE_AGG="1"; shift;;
+    --radix-prefix) USE_RADIX_PREFIX="1"; shift;;
     --window) need_val "$@"; WINDOW_OVERRIDE="$2"; shift 2;;
     --basinkv) FORCE_BASINKV="1"; shift;;
     --dflash2) need_val "$@"; DFLASH2_INPUT="$2"; shift 2;;
@@ -701,6 +704,9 @@ elif [ "$USE_STAGE_FIT" = "1" ]; then
 fi
 if [ "$USE_MOE_AGG" = "1" ]; then
   ARGS+=("--moe-agg")
+fi
+if [ "$USE_RADIX_PREFIX" = "1" ]; then
+  ARGS+=("--radix-prefix")
 fi
 
 # Opt-in lightweight TTRACE control lines for GET /v1/trace and Monitor #ttrace

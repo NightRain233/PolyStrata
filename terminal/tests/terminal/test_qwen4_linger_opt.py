@@ -614,6 +614,7 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                 self.assertNotIn("--stage-mib", cfg_m["args"], m)
                 self.assertNotIn("--stage-fit", cfg_m["args"], m)
                 self.assertNotIn("--moe-agg", cfg_m["args"], m)
+                self.assertNotIn("--radix-prefix", cfg_m["args"], m)
 
             out_linger, cfg_linger_def = dry_run_full(16, "--mode", "linger")
             self.assertIn("STRATA_METAL_STAGE_SORT=1", out_linger)
@@ -663,6 +664,11 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             cfg_agg_only = dry_run(16, "--mode", "single", "--moe-agg")
             self.assertIn("--moe-agg", cfg_agg_only["args"])
             self.assertNotIn("--stage-fit", cfg_agg_only["args"])
+            self.assertNotIn("--radix-prefix", cfg_agg_only["args"])
+
+            cfg_radix = dry_run(16, "--mode", "linger", "--radix-prefix")
+            self.assertIn("--radix-prefix", cfg_radix["args"])
+            self.assertNotIn("--moe-agg", cfg_radix["args"])
 
             cfg_pbm0 = dry_run(16, "--mode", "linger", "--prefill-bias-max", "0")
             self.assertEqual(P.flag_value(cfg_pbm0["args"], "--prefill-cache-bias-max"), "0")

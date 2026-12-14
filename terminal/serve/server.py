@@ -87,6 +87,7 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     EFFORT_TEXT,
     EFFORT_TURN,
     ENGINE_SILENCE_S,
+    EXTRA_MARKS_KEY,
     FIT_MIN_ROOM,
     HIGH_EFFORT,
     HOLD_KEY,
@@ -329,7 +330,7 @@ from serve.server_parts.openai_api import (  # noqa: F401  (moved unchanged, fil
 )
 from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_END, ChatTemplate, Event, OutputParser,  # noqa: E402
                             InklingOutputParser, INK_END, INK_MSG, INK_TEXT_OPEN, inkling_forced_call,
-                            parser_for_template, anthropic_to_messages, anthropic_tools, _filter_empty_turns, _text_of,
+                            parser_for_template, anthropic_cache_breakpoints, anthropic_to_messages, anthropic_tools, _filter_empty_turns, _text_of,
                             forced_call, gemma_model_turn, images_of, literal_tags, mark_think_literals, openai_to_messages, require_messages,
                             tool_choice_of, unmark_think_literals)
 try:
@@ -636,6 +637,22 @@ def effective_shared_prefix_mib(cfg: dict, args: list[str] | None = None) -> int
             raise ValueError(f'"--shared-prefix-mib" must be a whole number >= 0, not {raw_arg!r}')
         return val
     return 0
+
+
+def effective_radix_prefix(cfg: dict, args: list[str] | None = None) -> bool:
+    """Resolved `--radix-prefix` flag from top-level config key (winning over args) or engine args (default False)."""
+    if "radix_prefix" in cfg and cfg["radix_prefix"] is not None:
+        raw = cfg["radix_prefix"]
+        if not isinstance(raw, bool):
+            raise ValueError(f'"radix_prefix" must be true or false, not {raw!r}')
+        return raw
+    val = False
+    for tok in _cfg_arg_tokens(cfg, args):
+        if tok == "--radix-prefix":
+            val = True
+        elif tok == "--no-radix-prefix":
+            val = False
+    return val
 
 
 _INKLING_Q2_RE = re.compile(r"(?:^|[^a-z0-9])q2(?:[_\-.]|$)", re.IGNORECASE)
@@ -1986,6 +2003,26 @@ class StrataEngine:
             return ""
         return f" prefix_at={at}"
 
+    def extra_marks_key(self, sampling, ids=None) -> str:
+        """`extra_marks=p1,p2,...`: explicit client cache breakpoints (up to 4).  Emitted only when the engine
+        advertised `radix_prefix=1` in INFO, and never to Hy4."""
+        info = getattr(self, "info", None)
+        if (getattr(self, "hy4_engine", False) or not isinstance(info, dict)
+                or info.get("radix_prefix") != 1):
+            return ""
+        raw = (sampling or {}).get(EXTRA_MARKS_KEY)
+        if not isinstance(raw, (list, tuple)):
+            return ""
+        limit = len(ids) - 1 if ids is not None else None
+        valid = sorted({
+            p for p in raw
+            if isinstance(p, int) and not isinstance(p, bool) and p >= 1
+            and (limit is None or p < limit)
+        })[-4:]
+        if not valid:
+            return ""
+        return " extra_marks=" + ",".join(str(p) for p in valid)
+
     def _send(self, text: str, proc0=None):
         btrace("send>", text[:60])
         wlock = getattr(self, "wlock", None)
@@ -2758,13 +2795,14 @@ class StrataEngine:
         born = self.gen                                 # the engine process this request is sent to
         hold = (sampling or {}).get(HOLD_KEY)           # the thinking budget's hold (P2b): the reasoning tokens left when this pass starts, and </think>'s id
         keys0 = self.sampling_keys(
-            {k: v for k, v in (sampling or {}).items() if k not in (HOLD_KEY, PREFIX_AT_KEY)},
+            {k: v for k, v in (sampling or {}).items() if k not in (HOLD_KEY, PREFIX_AT_KEY, EXTRA_MARKS_KEY)},
             hy4=getattr(self, "hy4_engine", False),
         )   # (the hold's key goes on per leg: leg_keys below)
         # turn_at as the one-request path sends it: the engine reads a prompt in calls that stop at that checkpoint,
         # and Inkling 2's greedy answer depends on how a prompt's rows are grouped into calls
         keys0 += "" if getattr(self, "hy4_engine", False) else self.turn_key(ids)
         keys0 += "" if embeddings else self.prefix_key(sampling, ids)
+        keys0 += "" if embeddings else self.extra_marks_key(sampling, ids)
         # logprobs: only an admission's token can have an LP line here (the slot's "BT" lines carry none), so the
         # server refuses these requests unless max_tokens is 1.  The lines go to the request itself, through its
         # cancel Event: several requests read control lines at once, and the engine's lp_lines is one attribute.
@@ -3579,9 +3617,12 @@ class StrataEngine:
         carry = NO_LINE                  # a line read for a token's LP line, held until it is used
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
         hy4 = getattr(self, 'hy4_engine', False)
-        keys = (self.sampling_keys(sampling or {}, hy4=hy4)
+        keys = (self.sampling_keys(
+                    {k: v for k, v in (sampling or {}).items() if k not in (PREFIX_AT_KEY, EXTRA_MARKS_KEY)},
+                    hy4=hy4)
                 + ("" if hy4 else self.turn_key(ids))
-                + ("" if embeddings else self.prefix_key(sampling, ids)))
+                + ("" if embeddings else self.prefix_key(sampling, ids))
+                + ("" if embeddings else self.extra_marks_key(sampling, ids)))
         if prefill_only:                                 # split serving (serve/split.py): read the prompt, make no token
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
@@ -5113,6 +5154,20 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
             args = _strip_arg_flag(args, "--shared-prefix-dir")
             if sp_dir:
                 args += ["--shared-prefix-dir", sp_dir]
+        has_cfg_radix = "radix_prefix" in cfg and cfg["radix_prefix"] is not None
+        radix_on = effective_radix_prefix(cfg, args)
+        if has_cfg_radix:
+            args = [tok for tok in args if tok not in ("--radix-prefix", "--no-radix-prefix")]
+            if radix_on:
+                args.append("--radix-prefix")
+            else:
+                cfg_env = cfg.get("env") if isinstance(cfg.get("env"), dict) else {}
+                env_radix = (cfg_env.get("STRATA_RADIX_PREFIX") if "STRATA_RADIX_PREFIX" in cfg_env
+                             else os.environ.get("STRATA_RADIX_PREFIX"))
+                bin_path = exe or cfg.get("exe")
+                if (env_radix is not None and str(env_radix).strip()
+                        and (not bin_path or engine_has_text(bin_path, b"--no-radix-prefix") is not False)):
+                    args.append("--no-radix-prefix")
         ram_exp = cfg.get("ram_experts_mib")
         if isinstance(ram_exp, int) and not isinstance(ram_exp, bool) and ram_exp >= -1 and "--ram-experts-mib" not in args:
             args += ["--ram-experts-mib", str(ram_exp)]
@@ -8132,7 +8187,8 @@ class Service:
             self.prompts.forget(ids)
 
 
-    def prepare(self, messages, tools, kwargs, max_new=None, force=None, req=None, cancel=None):
+    def prepare(self, messages, tools, kwargs, max_new=None, force=None, req=None, cancel=None,
+                anthropic_req=None, cache_marks_out=None):
         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
         the rest of the context.  `force` (forced_call): without thinking the reply starts with it, so it ends the
         prompt; with thinking, Service.run writes it once the thinking is over."""
@@ -8157,12 +8213,25 @@ class Service:
                     else:
                         part["source"] = str(image)
         fetched = self._note_unreadable_tool_images(messages, cancel)
+        eng_info = getattr(self.engine, "info", None)
+        want_anthropic_marks = (
+            anthropic_req is not None
+            and cache_marks_out is not None
+            and isinstance(eng_info, dict)
+            and eng_info.get("radix_prefix") == 1
+            and getattr(self.engine, "hy4_engine", False) is not True
+        )
+        raw_bps = (anthropic_cache_breakpoints(anthropic_req, messages, has_tools=bool(tools))
+                   if want_anthropic_marks else [])
         if self.preserve_thinking and kwargs.get("preserve_thinking") is not False:
             messages = self.restore_reasoning(messages)
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
         if self.drop_oldest:
+            pre_drop_messages = messages
             messages, ids = self.drop_oldest_turns(messages, tools, kwargs, ids, max_new)
             encoded_ids = ids
+            if raw_bps and len(messages) < len(pre_drop_messages):
+                raw_bps = self._shift_breakpoints_after_drop(raw_bps, pre_drop_messages, messages)
         thinking_on = (kwargs.get("enable_thinking", True) is not False
                        and str(kwargs.get("reasoning_effort") or "").strip().lower() not in ("off", "none"))
         if force and not thinking_on:
@@ -8171,8 +8240,12 @@ class Service:
                 ids = ids[:-len(self.text_open_ids)]
             ids = ids + self.tok.encode(force, parse_special=True)
         images = images_of(messages)
+        has_any_images = bool(images)
+        truncated = False
         if self.truncate_middle and not images:
+            prev_len = len(ids)
             ids = self.truncate_prompt_middle(ids, max_new)
+            truncated = len(ids) != prev_len
         self.embeddings.path = None
         self.embeddings.keys = None
         self.embeddings.hy4 = self._drop_hy4_images(getattr(self.embeddings, "hy4", None))      # an earlier pass of this request left its files: gone first
@@ -8326,6 +8399,15 @@ class Service:
                     write_temporary(combined, [p for p, _ in encoded])
         if req is not None and req.get("strata_prefix") is not None:
             req["strata_prefix"] = self.resolve_prefix(req["strata_prefix"], messages, tools, kwargs, ids, bool(images))
+        if cache_marks_out is not None:
+            cache_marks_out.clear()
+            if raw_bps and not has_any_images and not truncated:
+                cache_marks_out.extend(
+                    self.resolve_anthropic_cache_marks(
+                        anthropic_req, messages, tools, kwargs, ids,
+                        has_images=False, breakpoints=raw_bps,
+                    )
+                )
         return ids, thinking_on, max_new
 
     PREFIX_END = "\u0001strata-prefix-end\u0001"          # marks where a message's shared part ends in the rendered prompt
@@ -8437,6 +8519,198 @@ class Service:
                   f"(common start {n})", flush=True)
             return {}
         return {"tokens": n}
+
+    @staticmethod
+    def _shift_breakpoints_after_drop(bps: list[dict], before_msgs: list[dict], after_msgs: list[dict]) -> list[dict]:
+        """Adjust Anthropic breakpoint specs after `drop_oldest_turns()` drops contiguous non-system messages."""
+        n_dropped = len(before_msgs) - len(after_msgs)
+        if n_dropped <= 0:
+            return bps
+        sys_end = next((i for i, m in enumerate(before_msgs) if m.get("role") not in ("system", "developer")),
+                       len(before_msgs))
+        contiguous_drop = (
+            len(after_msgs) >= sys_end
+            and all(before_msgs[i] == after_msgs[i] for i in range(sys_end))
+            and all(before_msgs[i + n_dropped] == after_msgs[i] for i in range(sys_end, len(after_msgs)))
+        )
+        out: list[dict] = []
+        seen: set[tuple] = set()
+        for bp in bps:
+            kind = bp.get("kind")
+            nbp: dict | None = None
+            if kind in ("tools_end", "system_end"):
+                nbp = bp
+            elif kind == "message_chars":
+                idx = bp.get("message")
+                if isinstance(idx, int) and not isinstance(idx, bool):
+                    if idx < sys_end:
+                        nbp = bp
+                    elif contiguous_drop and idx >= sys_end + n_dropped:
+                        new_idx = idx - n_dropped
+                        if 0 <= new_idx < len(after_msgs):
+                            nbp = {**bp, "message": new_idx}
+            elif kind == "messages":
+                k = bp.get("messages")
+                if isinstance(k, int) and not isinstance(k, bool):
+                    if k <= sys_end:
+                        nbp = bp
+                    elif contiguous_drop and k > sys_end + n_dropped:
+                        new_k = k - n_dropped
+                        if 1 <= new_k <= len(after_msgs):
+                            nbp = {**bp, "messages": new_k}
+            if nbp is not None:
+                key = tuple(sorted(nbp.items()))
+                if key not in seen:
+                    seen.add(key)
+                    out.append(nbp)
+        return out
+
+    def resolve_anthropic_cache_marks(self, req, messages, tools, kwargs, ids, has_images=False,
+                                      breakpoints: list[dict] | None = None) -> list[int]:
+        """Resolve explicit Anthropic `cache_control: {"type": "ephemeral", ...}` breakpoints to sorted token
+        positions in `ids` (`1 <= pos < len(ids) - 1`, up to 4 deepest positions).  Never fails a request on
+        template refusals."""
+        if has_images or not isinstance(req, dict) or not ids or len(ids) < 3:
+            return []
+        bps = (breakpoints if breakpoints is not None
+               else anthropic_cache_breakpoints(req, messages, has_tools=bool(tools)))
+        if not bps:
+            return []
+        n_ids = len(ids)
+        sys_end = next((i for i, m in enumerate(messages) if m.get("role") not in ("system", "developer")), len(messages))
+        has_sys_mid_bp = any(
+            bp.get("kind") == "message_chars" and isinstance(bp.get("message"), int) and bp["message"] < sys_end
+            for bp in bps
+        )
+
+        def _is_query_user(m: dict) -> bool:
+            if m.get("role") != "user":
+                return False
+            c = m.get("content")
+            if isinstance(c, str):
+                s = c.strip()
+                if s.startswith("<tool_response>") and s.endswith("</tool_response>"):
+                    return False
+            return True
+
+        full_last_user = max((idx for idx, m in enumerate(messages) if _is_query_user(m)), default=-1)
+        eff_preserve = (
+            (kwargs.get("preserve_thinking") is not False)
+            if self.qwen4
+            else (kwargs.get("preserve_thinking") is True
+                  or (self.preserve_thinking and kwargs.get("preserve_thinking") is not False))
+        )
+
+        def _strip_past_reasoning(msgs):
+            if eff_preserve or full_last_user < 0:
+                return msgs
+            stripped = []
+            for idx, m in enumerate(msgs):
+                if (idx < full_last_user and isinstance(m, dict) and m.get("role") == "assistant"
+                        and ("reasoning_content" in m or "reasoning" in m)):
+                    stripped.append({k: v for k, v in m.items() if k not in ("reasoning_content", "reasoning")})
+                else:
+                    stripped.append(m)
+            return stripped
+
+        def _resolve_system_end() -> int | None:
+            head = None
+            if self.template is not None and (sys_end > 0 or tools):
+                try:
+                    head = self._head_prefix_ids(messages[:sys_end], tools, kwargs, strip_inkling_effort=True)
+                except ValueError:
+                    head = None
+            p = self._lcp_len(head, ids) if head else None
+            if not p or p < 1 or p >= n_ids - 1:
+                p = self._system_turn_end(ids)
+            return p
+
+        def _probe_tools_head(probe_tools):
+            probe_msgs = [{"role": "system", "content": self.PREFIX_END}]
+            try:
+                return self._head_prefix_ids(probe_msgs, probe_tools, kwargs, strip_inkling_effort=True)
+            except ValueError:
+                if sys_end < len(messages):
+                    try:
+                        return self._head_prefix_ids(probe_msgs + messages[sys_end:], probe_tools, kwargs,
+                                                     strip_inkling_effort=True)
+                    except ValueError:
+                        return None
+                return None
+
+        marks: list[int] = []
+        for bp in bps:
+            kind = bp.get("kind")
+            pos: int | None = None
+            if kind == "tools_end":
+                if tools and self.template is not None:
+                    head_with = _probe_tools_head(tools)
+                    head_without = _probe_tools_head(None)
+                    if head_with:
+                        cand = self._lcp_len(head_with, ids)
+                        if cand > len(head_without or ()):
+                            pos = cand
+                    if pos is None and not has_sys_mid_bp:
+                        pos = _resolve_system_end()
+            elif kind == "system_end":
+                pos = _resolve_system_end()
+            elif kind == "messages":
+                k = bp.get("messages")
+                if (self.template is not None and isinstance(k, int) and not isinstance(k, bool)
+                        and 1 <= k <= len(messages)):
+                    head = None
+                    # Anchor trailing user turn when k <= full_last_user so preserve_thinking=False templates
+                    # (both qwen4_template.jinja last_user and chat_template.jinja last_query_index) drop
+                    # earlier assistant reasoning identically to the full prompt.
+                    if k <= full_last_user and self.turn_ids:
+                        try:
+                            anchored = self._head_prefix_ids(
+                                messages[:k] + [{"role": "user", "content": self.PREFIX_END}],
+                                tools, kwargs,
+                            )
+                            op = next((idx for idx in range(len(anchored) - 1, -1, -1)
+                                       if anchored[idx] in self.turn_ids), -1)
+                            if op > 0:
+                                head = anchored[:op]
+                        except ValueError:
+                            head = None
+                    if head is None:
+                        try:
+                            head = self._head_prefix_ids(_strip_past_reasoning(messages[:k]), tools, kwargs)
+                        except ValueError:
+                            if k == sys_end:
+                                pos = self._system_turn_end(ids)
+                    if head:
+                        pos = self._lcp_len(head, ids)
+            elif kind == "message_chars":
+                i = bp.get("message")
+                chars = bp.get("chars")
+                if (self.template is not None and isinstance(i, int) and not isinstance(i, bool)
+                        and 0 <= i < len(messages) and isinstance(chars, int) and not isinstance(chars, bool)
+                        and chars >= 1):
+                    text = messages[i].get("content")
+                    if isinstance(text, str) and chars <= len(text):
+                        cut = messages[:i] + [{**messages[i], "content": text[:chars] + self.PREFIX_END}]
+                        head = None
+                        if i + 1 < len(messages):
+                            try:
+                                head = self._head_prefix_ids(cut + messages[i + 1:], tools, kwargs,
+                                                             strip_inkling_effort=(i < sys_end))
+                            except ValueError:
+                                head = None
+                        if head is None:
+                            try:
+                                head = self._head_prefix_ids(_strip_past_reasoning(cut), tools, kwargs,
+                                                             strip_inkling_effort=(i < sys_end))
+                            except ValueError:
+                                head = None
+                        if head:
+                            pos = self._lcp_len(head, ids)
+            if isinstance(pos, int) and 1 <= pos < n_ids - 1:
+                marks.append(pos)
+        if not marks:
+            return []
+        return sorted(set(marks))[-4:]
 
     def resolve_pin_prefix(self, messages, tools, kwargs, ids, anchor: str | None = None,
                            has_images: bool = False) -> list[int]:
@@ -8666,17 +8940,19 @@ class Service:
         return now
 
     def run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
-            declared_only=False, deferred=False) -> Iterator[tuple[str, object]]:
+            declared_only=False, deferred=False, cache_marks=None) -> Iterator[tuple[str, object]]:
         """The request's events (see _run); with "prevent_sleep" in the config, the PC stays awake while it runs or waits."""
         ka = self.keep_awake
         if ka is not None:
             ka.acquire()
         try:
             if not self.preserve_thinking:
-                yield from self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred)
+                yield from self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred,
+                                     cache_marks=cache_marks)
                 return
             reasoning, text = [], []
-            for kind, payload in self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred):
+            for kind, payload in self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only,
+                                           deferred, cache_marks=cache_marks):
                 if kind == "event" and payload.kind in ("reasoning", "content"):
                     (reasoning if payload.kind == "reasoning" else text).append(payload.text or "")
                 yield kind, payload
@@ -8709,7 +8985,7 @@ class Service:
         return out
 
     def _run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
-             declared_only=False, deferred=False) -> Iterator[tuple[str, object]]:
+             declared_only=False, deferred=False, cache_marks=None) -> Iterator[tuple[str, object]]:
         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..}).
         `force` (forced_call): the opening of the call the reply must make - see prepare()."""
         # the model card's sampling for this thinking state, then the config's block, then the settings shared with
@@ -8950,23 +9226,37 @@ class Service:
                         segment_before = getattr(self.engine, "last", None)
                         segments_before = len(segments)     # (#879: a pass sent again leaves no segment)
                         prefix_at = None
+                        extra_marks: list[int] = []
                         eng_info = getattr(self.engine, "info", None)
                         if (not emb and isinstance(eng_info, dict)
-                                and eng_info.get("prefix_at") == 1
-                                and int(eng_info.get("shared_prefix_mib") or 0) > 0
                                 and getattr(self.engine, "hy4_engine", False) is not True):
-                            end = self._system_turn_end(prompt)
-                            if end is not None and 256 <= end < len(prompt) - 1:
-                                prefix_at = end
+                            want_prefix = (eng_info.get("prefix_at") == 1
+                                           and int(eng_info.get("shared_prefix_mib") or 0) > 0)
+                            want_radix = eng_info.get("radix_prefix") == 1
+                            if want_prefix:
+                                end = self._system_turn_end(prompt)
+                                if end is not None and 256 <= end < len(prompt) - 1:
+                                    prefix_at = end
+                            if prompt is ids and want_radix and cache_marks:
+                                marks = [p for p in cache_marks
+                                         if isinstance(p, int) and not isinstance(p, bool) and 1 <= p < len(prompt) - 1]
+                                extra_marks = sorted({p for p in marks if p != prefix_at})[-4:]
                         held = hold_end is not None and budget is not None
-                        if held or prefix_at is not None or (sampling and (HOLD_KEY in sampling or PREFIX_AT_KEY in sampling)):
-                            pass_sampling = {k: v for k, v in (sampling or {}).items() if k not in (HOLD_KEY, PREFIX_AT_KEY)}
+                        if (held or prefix_at is not None or extra_marks
+                                or (sampling and (HOLD_KEY in sampling or PREFIX_AT_KEY in sampling
+                                                  or EXTRA_MARKS_KEY in sampling))):
+                            pass_sampling = {
+                                k: v for k, v in (sampling or {}).items()
+                                if k not in (HOLD_KEY, PREFIX_AT_KEY, EXTRA_MARKS_KEY)
+                            }
                             if held:
                                 pass_sampling[HOLD_KEY] = (max(1, int(budget) - thought), int(hold_end))
                             if prefix_at is not None:
                                 pass_sampling[PREFIX_AT_KEY] = int(prefix_at)
+                            if extra_marks:
+                                pass_sampling[EXTRA_MARKS_KEY] = tuple(extra_marks)
                         else:
-                            pass_sampling = sampling   # no hold/prefix_at: the engine gets the caller's own sampler object, as before P2
+                            pass_sampling = sampling   # no hold/prefix_at/extra_marks: caller's own sampler object, as before P2
                         sse_fast = getattr(cancel, "_strata_sse_fast", None)
                         if sse_fast is not None:
                             cancel._strata_yield_batches = True
@@ -9942,7 +10232,8 @@ def structured_chunks(chunks, validator):
 
 
 # ------------------------------------------------------------------------------------------------ Anthropic
-def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, force=None, deferred=False, note=None):
+def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, force=None, deferred=False,
+                     note=None, cache_marks=None):
     mid = "msg_" + uuid.uuid4().hex[:24]
     yield "message_start", {"type": "message_start", "message": {
         "id": mid, "type": "message", "role": "assistant", "model": svc.model_for(req), "content": [],
@@ -9953,8 +10244,9 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
         return ("content_block_stop", {"type": "content_block_stop", "index": index})
 
     streamed, finished = set(), set()              # calls sent piece by piece; those whose final tool_call came (#211)
+    run_kw = {"cache_marks": cache_marks} if cache_marks else {}
     for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force=force, declared_only=True,
-                           deferred=deferred):
+                           deferred=deferred, **run_kw):
         if kind == "ping":
             yield None
             continue
@@ -11893,8 +12185,12 @@ def make_handler(svc: Service):
             stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
             check_request_sampling(req)                       # ... and a sampling field of the wrong type
             cancel = self.cancel                             # watched since _post() (#430 #431 #1999)
+            cache_marks: list[int] = []
             try:
-                ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
+                ids, thinking, max_new = svc.prepare(
+                    messages, tools, kw, max_new, force=force, req=req, cancel=cancel,
+                    anthropic_req=req, cache_marks_out=cache_marks,
+                )
             except ContextOverflow as e:
                 raise ValueError(e.anthropic_text()) from None       # #4838: Anthropic's own wording first, PolyStrata's sentence after it
             # #6460: Claude Code's auto-compaction summary omits `thinking` and runs near the context limit. Under the
@@ -11909,13 +12205,17 @@ def make_handler(svc: Service):
             near_limit = bool(ctx_limit >= 32768 and len(ids) >= int(ctx_limit * 0.85))
             if thinking and not asked_thinking and near_limit and kw.get("enable_thinking") is not False:
                 kw_no_think = {**kw, "enable_thinking": False}
+                cache_marks.clear()
                 try:
-                    ids, thinking, max_new = svc.prepare(messages, tools, kw_no_think, req_max, force=force, req=req, cancel=cancel)
+                    ids, thinking, max_new = svc.prepare(
+                        messages, tools, kw_no_think, req_max, force=force, req=req, cancel=cancel,
+                        anthropic_req=req, cache_marks_out=cache_marks,
+                    )
                 except ContextOverflow as e:
                     raise ValueError(e.anthropic_text()) from None
             _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
             events = anthropic_events(svc, req, ids, thinking, callable_tools, max_new, cancel, force=force,
-                                      deferred=deferred, note=self._note)
+                                      deferred=deferred, note=self._note, cache_marks=cache_marks)
             events = self._capture(events, "anthropic")
             if not req.get("stream"):
                 return self._json(200, anthropic_collect(events))
@@ -12322,8 +12622,11 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
         sp_cfg["shared_prefix_mib"] = over["shared_prefix_mib"]
     if "shared_prefix_dir" in over:
         sp_cfg["shared_prefix_dir"] = over["shared_prefix_dir"]
+    if "radix_prefix" in over:
+        sp_cfg["radix_prefix"] = over["radix_prefix"]
     sp_mib = effective_shared_prefix_mib(sp_cfg)
     sp_dir = configured_shared_prefix_dir(sp_cfg)
+    radix_on = effective_radix_prefix(sp_cfg)
     if sp_dir and sp_mib <= 0:
         raise ValueError('"shared_prefix_dir" requires "shared_prefix_mib" > 0')
     return {
@@ -12345,6 +12648,7 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
         "pin_cache_mib": over["pin_cache_mib"] if "pin_cache_mib" in over else number("pin_cache_mib", int, "a whole number of MiB"),
         "shared_prefix_mib": sp_mib,
         "shared_prefix_dir": sp_dir,
+        "radix_prefix": radix_on,
         "repeat_stop_tokens": rs,
         "reasoning_budget_configured": budget is not None,
         "reasoning_budget_tokens": budget if budget is not None else 0,
@@ -12741,6 +13045,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     ap.add_argument("--shared-prefix-dir", default=None, metavar="DIR",
                     help="opt-in directory for persistent shared-prefix KV cache across restarts "
                          "(requires --shared-prefix-mib > 0; also \"shared_prefix_dir\" in the config)")
+    ap.add_argument("--radix-prefix", action="store_true", default=False,
+                    help="opt-in strata-poly dynamic Radix fork-point checkpointing, hot-node prefix promotion, "
+                         "and multi-breakpoint extra_marks (also \"radix_prefix\": true in the config; default off)")
     ap.add_argument("--prefill-cache-bias", type=float, default=None, metavar="F",
                     help="opt-in strata-poly short-increment prefill cache bias in [0, 16] (also "
                          "\"prefill_cache_bias\" in the config; default 0 = off)")
@@ -12881,6 +13188,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         if not a.shared_prefix_dir.strip():
             ap.error("--shared-prefix-dir must be a non-empty directory path")
         cfg_overrides["shared_prefix_dir"] = a.shared_prefix_dir
+    if a.radix_prefix:
+        cfg_overrides["radix_prefix"] = True
     if a.prefill_cache_bias is not None:
         if not math.isfinite(a.prefill_cache_bias) or not 0.0 <= a.prefill_cache_bias <= 16.0:
             ap.error("--prefill-cache-bias must be a finite number in [0, 16]")
@@ -12903,6 +13212,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     try:
         _sp_mib = effective_shared_prefix_mib(cfg)
         _sp_dir = configured_shared_prefix_dir(cfg)
+        _ = effective_radix_prefix(cfg)
         if _sp_dir and _sp_mib <= 0:
             ap.error("--shared-prefix-dir requires --shared-prefix-mib > 0")
     except ValueError as e:
@@ -12979,6 +13289,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         overrides["shared_prefix_mib"] = a.shared_prefix_mib
     if a.shared_prefix_dir is not None:
         overrides["shared_prefix_dir"] = a.shared_prefix_dir
+    if a.radix_prefix:
+        overrides["radix_prefix"] = True
     if a.reasoning_budget_tokens is not None:
         overrides["reasoning_budget_tokens"] = a.reasoning_budget_tokens
     try:

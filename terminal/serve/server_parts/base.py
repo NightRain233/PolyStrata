@@ -129,6 +129,10 @@ HOLD_KEY = "_strata_hold"
 # and `shared_prefix_mib > 0` in INFO.  The server's own key in `sampling`, never a client's.
 PREFIX_AT_KEY = "_strata_prefix_at"
 
+# Extra explicit KV cache breakpoint positions (`GEN` / `BGEN` `extra_marks=p1,p2,...`) for engines that advertise
+# `radix_prefix=1` in INFO.  The server's own key in `sampling`, never a client's.
+EXTRA_MARKS_KEY = "_strata_extra_marks"
+
 
 # #728: opt-in handling of reasoning that repeats whole passages (which the single-token guard above cannot see).
 # "reasoning_loop_recovery": "stop" ends the reply there; "recover" (or true) goes on from the same output with the
