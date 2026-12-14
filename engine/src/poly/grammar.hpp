@@ -52,6 +52,10 @@ public:
     /// Advances the thinking gate and/or XGrammar matcher by one emitted token.
     bool accept(int32_t token_id);
 
+    /// Optimistically checks whether `token_id` is grammar-allowed and, if so, advances state identically
+    /// to `accept(token_id)` without computing a full bitmask. Returns false with zero state mutation if disallowed.
+    bool try_accept_greedy(int32_t token_id);
+
     /// Dry-runs speculative draft tokens against the active grammar and rolls back cleanly.
     /// Returns the number of leading drafts that are grammar-valid.
     int prune_drafts(const int32_t* drafts, int n_drafts);

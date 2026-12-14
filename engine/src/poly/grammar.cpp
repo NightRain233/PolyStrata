@@ -23,6 +23,10 @@ inline void clear_bit(std::vector<int32_t>& mask, int32_t id, int n_vocab) noexc
     mask[wi] = static_cast<int32_t>(static_cast<uint32_t>(mask[wi]) & ~(1u << (id & 31)));
 }
 
+inline bool bit_is_set(const std::vector<int32_t>& mask, int32_t id) noexcept {
+    return ((static_cast<uint32_t>(mask[static_cast<size_t>(id >> 5)]) >> (id & 31)) & 1u) != 0u;
+}
+
 }  // namespace
 
 // ---- PolyGrammarState ----------------------------------------------------------------------------------------------
@@ -137,6 +141,37 @@ bool PolyGrammarState::accept(int32_t token_id) {
     }
     if (matcher_.IsTerminated()) return false;
     if (token_id < 0 || token_id >= n_vocab_ || is_special_non_stop(token_id)) return false;
+    return matcher_.AcceptToken(token_id);
+}
+
+bool PolyGrammarState::try_accept_greedy(int32_t token_id) {
+    if (token_id < 0 || token_id >= n_vocab_) return false;
+    if (phase_ == Phase::kInThinking) {
+        if (!ban_mask_.empty() && !bit_is_set(ban_mask_, token_id)) return false;
+        if (token_id == trig_.end_id) {
+            phase_ = Phase::kActive;
+        }
+        return true;
+    }
+    if (phase_ == Phase::kMaybeThinking) {
+        if (matcher_.IsTerminated()) {
+            if (!bit_is_set(stop_only_mask_, token_id)) return false;
+            phase_ = (token_id == trig_.open_id) ? Phase::kInThinking : Phase::kActive;
+            return true;
+        }
+        if (!ban_mask_.empty() && !bit_is_set(ban_mask_, token_id)) return false;
+        if (token_id == trig_.open_id) {
+            phase_ = Phase::kInThinking;
+            return true;
+        }
+        if (is_special_non_stop(token_id)) return false;
+        if (!matcher_.AcceptToken(token_id)) return false;
+        phase_ = Phase::kActive;
+        return true;
+    }
+    // Phase::kActive
+    if (matcher_.IsTerminated()) return bit_is_set(stop_only_mask_, token_id);
+    if (is_special_non_stop(token_id)) return false;
     return matcher_.AcceptToken(token_id);
 }
 

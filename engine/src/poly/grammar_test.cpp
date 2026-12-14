@@ -683,7 +683,7 @@ void test_concurrent_slots() {
 
 // ---- Test 8: Fused word-skipping Sampler::pick parity vs naive -INFINITY copy ----
 void test_sampler_parity() {
-    auto run_for_vocab = [](int n_vocab) {
+    auto run_for_vocab = [](int n_vocab, int trials_per_mode) {
         const int n_words = (n_vocab + 31) >> 5;
         std::mt19937_64 gen(424242ull + static_cast<uint64_t>(n_vocab));
         std::uniform_real_distribution<float> udist(-10.0f, 10.0f);
@@ -691,39 +691,87 @@ void test_sampler_parity() {
         std::vector<float> logits(static_cast<size_t>(n_vocab));
         std::vector<float> naive(static_cast<size_t>(n_vocab));
         std::vector<int32_t> mask(static_cast<size_t>(n_words), 0);
-        std::vector<int32_t> history = {3, 7, 7, 42, n_vocab - 1, 100};
+        std::vector<int32_t> history = {3, 7, 7, std::min(42, n_vocab - 1), n_vocab - 1, std::min(100, n_vocab - 1)};
 
         Sampler sp_fast, sp_ref;
 
-        for (int mode = 0; mode < 4; ++mode) {
-            // Mode 0: sparse (~1% allowed); Mode 1: mixed (some 0, some 0xFFFFFFFF, some sparse);
-            // Mode 2: single allowed token in tail word; Mode 3: dense all-allowed
+        for (int mode = 0; mode < 6; ++mode) {
+            // Mode 0: sparse (~1% allowed, 0-1 bits/word)
+            // Mode 1: mixed (all-0, all-1, 4-bit sparse boundary, 5-bit medium boundary, 25-31 bit partial dense)
+            // Mode 2: single allowed token in tail word
+            // Mode 3: dense all-allowed (0xFFFFFFFF)
+            // Mode 4: JSON-string-like dense partial words (25-31 bits set per word, never 0xFFFFFFFF)
+            // Mode 5: alternating boundary 4-bit (scalar) and 5-bit (8-wide) words
             std::fill(mask.begin(), mask.end(), 0);
             if (mode == 0) {
                 for (int i = 0; i < n_vocab; i += 97) {
                     mask[static_cast<size_t>(i >> 5)] |= static_cast<int32_t>(1u << (i & 31));
                 }
             } else if (mode == 1) {
+                static constexpr uint32_t kPartialDense[4] = {0xFFFFFFFEu, 0xF7FFDFBFu, 0xDF7DF7DFu, 0x7EFFFFFFu};
                 for (int wi = 0; wi < n_words; ++wi) {
-                    if (wi % 3 == 0) mask[static_cast<size_t>(wi)] = 0;
-                    else if (wi % 3 == 1) mask[static_cast<size_t>(wi)] = static_cast<int32_t>(0xFFFFFFFFu);
-                    else mask[static_cast<size_t>(wi)] = static_cast<int32_t>(0x10410011u);
+                    const int r = wi % 5;
+                    if (r == 0) mask[static_cast<size_t>(wi)] = 0;
+                    else if (r == 1) mask[static_cast<size_t>(wi)] = static_cast<int32_t>(0xFFFFFFFFu);
+                    else if (r == 2) mask[static_cast<size_t>(wi)] = static_cast<int32_t>(0x10400011u);  // popcount=4
+                    else if (r == 3) mask[static_cast<size_t>(wi)] = static_cast<int32_t>(0x10410011u);  // popcount=5
+                    else mask[static_cast<size_t>(wi)] = static_cast<int32_t>(kPartialDense[wi & 3]);     // 25-31 bits
                 }
             } else if (mode == 2) {
                 const int tid = n_vocab - 1;
                 mask[static_cast<size_t>(tid >> 5)] = static_cast<int32_t>(1u << (tid & 31));
-            } else {
+            } else if (mode == 3) {
                 std::fill(mask.begin(), mask.end(), static_cast<int32_t>(0xFFFFFFFFu));
+            } else if (mode == 4) {
+                for (int wi = 0; wi < n_words; ++wi) {
+                    // Clear 1..7 deterministic bits per word -> popcount in [25, 31]
+                    const int n_clear = 1 + (wi % 7);
+                    uint32_t w = 0xFFFFFFFFu;
+                    for (int c = 0; c < n_clear; ++c) {
+                        w &= ~(1u << ((wi * 5 + c * 7) & 31));
+                    }
+                    mask[static_cast<size_t>(wi)] = static_cast<int32_t>(w);
+                }
+            } else {
+                for (int wi = 0; wi < n_words; ++wi) {
+                    // Alternate popcount=4 (0x81000402) and popcount=5 (0x81000403)
+                    mask[static_cast<size_t>(wi)] = static_cast<int32_t>((wi & 1) ? 0x81000403u : 0x81000402u);
+                }
             }
             // Deliberately leave junk high bits beyond n_vocab in last word to verify tail masking!
             if ((n_vocab & 31) != 0) {
                 mask.back() |= static_cast<int32_t>(~((1u << (n_vocab & 31)) - 1u));
             }
 
-            for (int trial = 0; trial < 25; ++trial) {
+            // Locate a few allowed and disallowed IDs for targeted tie/NaN/inf stress
+            int first_ok = -1, second_ok = -1, last_ok = -1, first_bad = -1;
+            for (int i = 0; i < n_vocab; ++i) {
+                if (bit_allowed(mask.data(), i)) {
+                    if (first_ok < 0) first_ok = i;
+                    else if (second_ok < 0) second_ok = i;
+                    last_ok = i;
+                } else if (first_bad < 0) {
+                    first_bad = i;
+                }
+            }
+
+            for (int trial = 0; trial < trials_per_mode; ++trial) {
                 for (int i = 0; i < n_vocab; ++i) logits[static_cast<size_t>(i)] = udist(gen);
-                // Inject deliberate exact ties
-                if (n_vocab > 200) logits[100] = logits[200] = 9.5f;
+
+                // Inject deliberate exact ties (lowest id must win) and adversarial disallowed spikes/NaNs
+                if (first_ok >= 0 && second_ok >= 0) {
+                    logits[static_cast<size_t>(first_ok)] = 9.5f;
+                    logits[static_cast<size_t>(second_ok)] = 9.5f;
+                }
+                if (last_ok >= 0 && first_ok >= 0 && trial % 3 == 0) {
+                    logits[static_cast<size_t>(last_ok)] = 9.5f;
+                }
+                if (first_bad >= 0) {
+                    // Adversarial disallowed token with huge logit or +INFINITY or NaN (forces 8-wide `any!=0` path)
+                    if (trial % 3 == 0) logits[static_cast<size_t>(first_bad)] = 1000.0f;
+                    else if (trial % 3 == 1) logits[static_cast<size_t>(first_bad)] = INFINITY;
+                    else logits[static_cast<size_t>(first_bad)] = std::numeric_limits<float>::quiet_NaN();
+                }
 
                 for (int i = 0; i < n_vocab; ++i) {
                     const bool ok = bit_allowed(mask.data(), i);
@@ -749,26 +797,27 @@ void test_sampler_parity() {
                     s.penalty_repeat = 1.15f;
                     s.penalty_freq = 0.2f;
                     s.penalty_present = 0.3f;
-                    s.logit_bias = {{7, 2.5f}, {100, -100.0f}};
+                    s.logit_bias = {{7, 2.5f}, {std::min(100, n_vocab - 1), -100.0f}};
                     std::mt19937_64 r1(2), r2(2);
                     const int g_fast = sp_fast.pick(logits.data(), n_vocab, s, history, r1, mask.data());
                     const int g_ref = sp_ref.pick(naive.data(), n_vocab, s, history, r2, nullptr);
                     CHECK(bit_allowed(mask.data(), g_fast));
-                    // Only compare with g_ref if not all allowed tokens became -INFINITY
                     if (std::isfinite(naive[static_cast<size_t>(g_ref)])) CHECK(g_fast == g_ref);
                 }
 
-                // Stochastic top_k=20, top_p=0.9, min_p=0.05 + penalties + logit_bias
-                for (int tk : {0, 20}) {
+                // Stochastic top_k = 1, 20, 50 (plus 0 on smaller vocabs) at T=0.6 with fixed seed
+                const std::vector<int> ks = (n_vocab <= 4096) ? std::vector<int>{0, 1, 20, 50}
+                                                              : std::vector<int>{1, 20, 50};
+                for (int tk : ks) {
                     Sampling s;
-                    s.temperature = 0.7f;
+                    s.temperature = 0.6f;
                     s.top_k = tk;
                     s.top_p = 0.9f;
                     s.min_p = 0.05f;
                     s.penalty_last_n = 64;
                     s.penalty_repeat = 1.1f;
                     s.logit_bias = {{3, 1.5f}};
-                    const uint64_t seed = 7777ull + static_cast<uint64_t>(trial * 13 + tk);
+                    const uint64_t seed = 7777ull + static_cast<uint64_t>(trial * 31 + tk * 7 + mode);
                     std::mt19937_64 r1(seed), r2(seed);
                     const int t_fast = sp_fast.pick(logits.data(), n_vocab, s, history, r1, mask.data());
                     const int t_ref = sp_ref.pick(naive.data(), n_vocab, s, history, r2, nullptr);
@@ -778,11 +827,60 @@ void test_sampler_parity() {
             }
         }
 
+        // IEEE-754 edge cases on dense partial words: NaN, -INFINITY, +INFINITY ties, and all-disallowed fallback
+        {
+            const float qnan = std::numeric_limits<float>::quiet_NaN();
+            for (int wi = 0; wi < n_words; ++wi) {
+                mask[static_cast<size_t>(wi)] = static_cast<int32_t>(0xFFFEFFFDu);  // 30 bits set (bits 1 and 16 off)
+            }
+            if ((n_vocab & 31) != 0) {
+                mask.back() |= static_cast<int32_t>(~((1u << (n_vocab & 31)) - 1u));
+            }
+            // NaN at allowed positions (including index 0) + finite winner in later dense partial word
+            std::fill(logits.begin(), logits.end(), -INFINITY);
+            logits[0] = qnan;
+            logits[1] = 999.0f;  // disallowed
+            if (n_vocab > 40) {
+                logits[32] = qnan;
+                logits[34] = 3.25f;
+                logits[35] = 3.25f;  // exact tie -> 34 must win
+                logits[16] = INFINITY;  // disallowed +INF
+            }
+            Sampling sg;
+            sg.temperature = 0.f;
+            std::mt19937_64 r(11);
+            CHECK(sp_fast.pick(logits.data(), n_vocab, sg, history, r, mask.data()) == 34);
+
+            // +INFINITY exact tie among allowed tokens -> lowest id wins
+            if (n_vocab > 60) {
+                logits[36] = INFINITY;
+                logits[50] = INFINITY;
+                CHECK(sp_fast.pick(logits.data(), n_vocab, sg, history, r, mask.data()) == 36);
+            }
+
+            // All allowed tokens are NaN or -INFINITY (disallowed tokens finite) -> first_allowed (0) wins
+            std::fill(logits.begin(), logits.end(), qnan);
+            logits[1] = 100.0f;  // disallowed
+            if (n_vocab > 16) logits[16] = 200.0f;  // disallowed
+            CHECK(sp_fast.pick(logits.data(), n_vocab, sg, history, r, mask.data()) == 0);
+
+            // All-disallowed bitmask -> safe fallback to 0 for both greedy and stochastic
+            std::fill(mask.begin(), mask.end(), 0);
+            std::fill(logits.begin(), logits.end(), 5.0f);
+            CHECK(sp_fast.pick(logits.data(), n_vocab, sg, history, r, mask.data()) == 0);
+            for (int tk : {0, 1, 20, 50}) {
+                Sampling ss;
+                ss.temperature = 0.6f;
+                ss.top_k = tk;
+                CHECK(sp_fast.pick(logits.data(), n_vocab, ss, history, r, mask.data()) == 0);
+            }
+        }
+
         // Degenerate case: user logit_bias bans EVERY grammar-allowed token!
         // Must NEVER pick a grammar-forbidden token (greedy -> lowest-id allowed; stochastic -> allowed).
         {
             std::fill(mask.begin(), mask.end(), 0);
-            const std::vector<int32_t> allowed = {37, 129, n_vocab - 2};
+            const std::vector<int32_t> allowed = {std::min(37, n_vocab - 3), std::min(73, n_vocab - 2), n_vocab - 1};
             for (int32_t id : allowed) mask[static_cast<size_t>(id >> 5)] |= static_cast<int32_t>(1u << (id & 31));
             std::fill(logits.begin(), logits.end(), 5.0f);
 
@@ -791,7 +889,7 @@ void test_sampler_parity() {
             for (int32_t id : allowed) sg.logit_bias.push_back({id, -100.0f});
             std::mt19937_64 rg(99);
             const int g_tok = sp_fast.pick(logits.data(), n_vocab, sg, history, rg, mask.data());
-            CHECK(g_tok == 37);
+            CHECK(g_tok == allowed.front());
 
             Sampling ss = sg;
             ss.temperature = 0.8f;
@@ -803,9 +901,235 @@ void test_sampler_parity() {
         }
     };
 
-    run_for_vocab(1003);   // non-multiple of 32
-    run_for_vocab(4096);   // exact multiple of 32
-    std::printf("[PASS] test_sampler_parity (1003 & 4096 vocab, greedy+stochastic+degenerate)\n");
+    run_for_vocab(100, 15);      // small non-multiple of 32
+    run_for_vocab(1000, 15);     // medium non-multiple of 32
+    run_for_vocab(1003, 15);     // non-multiple of 32
+    run_for_vocab(4096, 10);     // exact multiple of 32
+    run_for_vocab(248320, 3);    // full 248K vocab
+    std::printf("[PASS] test_sampler_parity (100/1000/1003/4096/248320 vocab, partial-dense+IEEE754+top_k)\n");
+}
+
+// ---- Test 8b: PolyGrammarState::try_accept_greedy across all 3 phases + end-to-end equivalence ----
+void test_try_accept_greedy() {
+    const TestVocab tv = make_test_vocab();
+    PolyGrammarEngine eng(tv.data, tv.n_vocab, {tv.id_eos}, 2);
+    const std::string schema = R"json({
+        "type": "object",
+        "properties": {
+            "speech": { "type": "string" },
+            "ok": { "type": "boolean" }
+        },
+        "required": ["speech", "ok"],
+        "additionalProperties": false
+    })json";
+    double cms = 0.0;
+    std::string err;
+    CHECK(eng.compile("opt_sch", "json_schema", true, schema, cms, err));
+    const int32_t bsz = xgrammar::GetBitmaskSize(tv.n_vocab);
+
+    // 1. Phase::kInThinking (no ban)
+    {
+        GrammarTrigger trig;
+        trig.end_id = tv.id_end_think;
+        auto st = eng.create_state("opt_sch", trig);
+        CHECK(st->in_thinking());
+        CHECK(!st->try_accept_greedy(-1));
+        CHECK(!st->try_accept_greedy(tv.n_vocab));
+        CHECK(st->in_thinking());
+        CHECK(st->try_accept_greedy(static_cast<int32_t>('a')));
+        CHECK(st->try_accept_greedy(tv.id_tool_call));
+        CHECK(st->in_thinking());
+        CHECK(st->try_accept_greedy(tv.id_end_think));
+        CHECK(st->active());
+    }
+
+    // 2. Phase::kInThinking (with ban_while_thinking, including rejection leaving phase kInThinking)
+    {
+        GrammarTrigger trig;
+        trig.end_id = tv.id_end_think;
+        trig.ban_while_thinking = {tv.id_tool_call, tv.id_end_tool_call};
+        auto st = eng.create_state("opt_sch", trig);
+        CHECK(st->in_thinking());
+        CHECK(!st->try_accept_greedy(tv.id_tool_call));
+        CHECK(!st->try_accept_greedy(tv.id_end_tool_call));
+        CHECK(st->in_thinking());
+        CHECK(st->try_accept_greedy(static_cast<int32_t>('z')));
+        CHECK(st->in_thinking());
+        CHECK(st->try_accept_greedy(tv.id_end_think));
+        CHECK(st->active());
+    }
+
+    // 3. Phase::kMaybeThinking: open_id transitions to kInThinking; illegal & special_non_stop leave kMaybeThinking
+    {
+        GrammarTrigger trig;
+        trig.open_id = tv.id_think;
+        trig.end_id = tv.id_end_think;
+        trig.ban_while_thinking = {tv.id_tool_call};
+        auto st = eng.create_state("opt_sch", trig);
+        CHECK(st->phase() == PolyGrammarState::Phase::kMaybeThinking);
+        CHECK(!st->try_accept_greedy(-1));
+        CHECK(!st->try_accept_greedy(tv.n_vocab));
+        CHECK(!st->try_accept_greedy(static_cast<int32_t>('x')));
+        CHECK(st->phase() == PolyGrammarState::Phase::kMaybeThinking);
+        CHECK(!st->try_accept_greedy(tv.id_tool_call));
+        CHECK(st->phase() == PolyGrammarState::Phase::kMaybeThinking);
+        CHECK(!st->try_accept_greedy(tv.id_unused));
+        CHECK(st->phase() == PolyGrammarState::Phase::kMaybeThinking);
+        CHECK(st->try_accept_greedy(tv.id_think));
+        CHECK(st->in_thinking());
+    }
+
+    // 4. Phase::kMaybeThinking: ban overrides open_id (matching next_bitmask clear_bit after set_bit)
+    {
+        GrammarTrigger trig;
+        trig.open_id = tv.id_think;
+        trig.end_id = tv.id_end_think;
+        trig.ban_while_thinking = {tv.id_think, tv.id_tool_call};
+        auto st = eng.create_state("opt_sch", trig);
+        CHECK(st->phase() == PolyGrammarState::Phase::kMaybeThinking);
+        CHECK(!bit_allowed(st->next_bitmask(), tv.id_think));
+        CHECK(!st->try_accept_greedy(tv.id_think));
+        CHECK(st->phase() == PolyGrammarState::Phase::kMaybeThinking);
+        // Legal '{' still transitions cleanly to kActive
+        CHECK(st->try_accept_greedy(static_cast<int32_t>('{')));
+        CHECK(st->active());
+    }
+
+    // 5. Phase::kActive: hit, miss leaves matcher unmutated, special_non_stop, premature EOS, termination, post-term
+    {
+        auto st = eng.create_state("opt_sch", GrammarTrigger{});
+        CHECK(st->active());
+        const int32_t* m0 = st->next_bitmask();
+        std::vector<int32_t> snap0(m0, m0 + bsz);
+
+        CHECK(!st->try_accept_greedy(-5));
+        CHECK(!st->try_accept_greedy(tv.n_vocab));
+        CHECK(!st->try_accept_greedy(tv.id_tool_call));
+        CHECK(!st->try_accept_greedy(tv.id_unused));
+        CHECK(!st->try_accept_greedy(tv.n_vocab - 1));  // padded id
+        CHECK(!st->try_accept_greedy(tv.id_eos));       // premature EOS
+        CHECK(!st->try_accept_greedy(static_cast<int32_t>('x')));
+        // Bitmask must be identical after all rejections
+        CHECK(std::memcmp(snap0.data(), st->next_bitmask(), static_cast<size_t>(bsz) * sizeof(int32_t)) == 0);
+
+        // Legal hit via try_accept_greedy
+        CHECK(st->try_accept_greedy(static_cast<int32_t>('{')));
+        const int32_t* m1 = st->next_bitmask();
+        std::vector<int32_t> snap1(m1, m1 + bsz);
+        // Illegal miss after '{' must leave matcher state identical so fallback accept succeeds
+        CHECK(!st->try_accept_greedy(static_cast<int32_t>('z')));
+        CHECK(!st->try_accept_greedy(tv.id_eos));
+        CHECK(std::memcmp(snap1.data(), st->next_bitmask(), static_cast<size_t>(bsz) * sizeof(int32_t)) == 0);
+
+        // Finish valid JSON via mix of try_accept_greedy and fallback
+        for (int32_t id : tv.encode_bytes(R"("speech":"hi","ok":true})")) {
+            CHECK(st->try_accept_greedy(id));
+        }
+        CHECK(!st->is_terminated());
+        CHECK(!st->try_accept_greedy(tv.id_tool_call));
+        CHECK(!st->try_accept_greedy(static_cast<int32_t>('a')));
+        CHECK(st->try_accept_greedy(tv.id_eos));
+        CHECK(st->is_terminated());
+
+        // Post-termination: stop token accepted, non-stop rejected
+        CHECK(st->try_accept_greedy(tv.id_eos));
+        CHECK(!st->try_accept_greedy(static_cast<int32_t>('{')));
+        CHECK(!st->try_accept_greedy(tv.id_tool_call));
+        CHECK(!st->try_accept_greedy(-1));
+        CHECK(st->is_terminated());
+    }
+
+    // 6. End-to-end greedy token-for-token equivalence (thinking + violations + JSON + EOS, and no-think branch)
+    auto run_e2e_trace = [&](const std::vector<std::pair<int32_t, int32_t>>& step_top2, int& hits_out,
+                             int& misses_out) {
+        GrammarTrigger trig;
+        trig.open_id = tv.id_think;
+        trig.end_id = tv.id_end_think;
+        trig.ban_while_thinking = {tv.id_tool_call};
+
+        auto st_opt = eng.create_state("opt_sch", trig);
+        auto st_ref = eng.create_state("opt_sch", trig);
+        Sampler sp_opt, sp_ref;
+        Sampling s;
+        s.temperature = 0.f;
+        std::vector<int32_t> hist;
+        std::mt19937_64 r1(1), r2(1);
+        std::vector<float> logits(static_cast<size_t>(tv.n_vocab), -5.0f);
+
+        std::vector<int32_t> out_opt, out_ref;
+        hits_out = 0;
+        misses_out = 0;
+        for (const auto& [top1, top2] : step_top2) {
+            std::fill(logits.begin(), logits.end(), -5.0f);
+            logits[static_cast<size_t>(top1)] = 10.0f;
+            logits[static_cast<size_t>(top2)] = 8.0f;
+
+            // Path A: Optimistic GPU-pick (most_likely -> try_accept_greedy -> fallback next_bitmask + pick + accept)
+            int32_t g_opt = most_likely(logits.data(), tv.n_vocab);
+            if (st_opt->try_accept_greedy(g_opt)) {
+                ++hits_out;
+            } else {
+                ++misses_out;
+                const int32_t* m = st_opt->next_bitmask();
+                g_opt = static_cast<int32_t>(sp_opt.pick(logits.data(), tv.n_vocab, s, hist, r1, m));
+                st_opt->accept(g_opt);
+            }
+
+            // Path B: Classic (next_bitmask + pick + accept)
+            const int32_t* m_ref = st_ref->next_bitmask();
+            const int32_t g_ref = static_cast<int32_t>(sp_ref.pick(logits.data(), tv.n_vocab, s, hist, r2, m_ref));
+            st_ref->accept(g_ref);
+
+            CHECK(g_opt == g_ref);
+            CHECK(st_opt->phase() == st_ref->phase());
+            CHECK(st_opt->is_terminated() == st_ref->is_terminated());
+            out_opt.push_back(g_opt);
+            out_ref.push_back(g_ref);
+            if (g_opt == tv.id_eos) break;
+        }
+        CHECK(out_opt == out_ref);
+        CHECK(st_opt->is_terminated());
+        CHECK(st_ref->is_terminated());
+    };
+
+    // Trace A: <think> -> thinking with banned <tool_call> violation -> </think> -> JSON with violations -> EOS
+    {
+        std::vector<std::pair<int32_t, int32_t>> trace;
+        trace.push_back({tv.id_think, static_cast<int32_t>('{')});                 // kMaybeThinking hit -> kInThinking
+        trace.push_back({tv.id_tool_call, static_cast<int32_t>('p')});             // banned in thinking -> fallback 'p'
+        trace.push_back({static_cast<int32_t>('l'), static_cast<int32_t>('a')});   // hit in thinking
+        trace.push_back({tv.id_end_think, static_cast<int32_t>('n')});             // </think> -> kActive
+        trace.push_back({tv.id_tool_call, static_cast<int32_t>('{')});             // illegal <tool_call> -> fallback '{'
+        trace.push_back({static_cast<int32_t>('z'), static_cast<int32_t>('"')});   // bare text 'z' -> fallback '"'
+        for (unsigned char c : std::string("speech\":\"ok")) {
+            trace.push_back({static_cast<int32_t>(c), static_cast<int32_t>(' ')});
+        }
+        trace.push_back({tv.id_bad_escape, static_cast<int32_t>('"')});            // illegal \q -> fallback '"'
+        for (unsigned char c : std::string(",\"ok\":")) {
+            trace.push_back({static_cast<int32_t>(c), static_cast<int32_t>(' ')});
+        }
+        trace.push_back({tv.id_eos, tv.tok_id.at("true")});                        // premature EOS -> fallback "true"
+        trace.push_back({static_cast<int32_t>('}'), static_cast<int32_t>(' ')});
+        trace.push_back({tv.id_tool_call, tv.id_eos});                             // illegal after '}' -> fallback EOS
+        int hits = 0, misses = 0;
+        run_e2e_trace(trace, hits, misses);
+        CHECK(hits > 10 && misses == 6);
+    }
+
+    // Trace B: kMaybeThinking skips <think> after an initial greedy violation -> JSON -> EOS
+    {
+        std::vector<std::pair<int32_t, int32_t>> trace;
+        trace.push_back({static_cast<int32_t>('x'), static_cast<int32_t>('{')});   // illegal in kMaybeThinking -> '{'
+        for (unsigned char c : std::string(R"("speech":"go","ok":false})")) {
+            trace.push_back({static_cast<int32_t>(c), static_cast<int32_t>(' ')});
+        }
+        trace.push_back({tv.id_eos, static_cast<int32_t>(' ')});
+        int hits = 0, misses = 0;
+        run_e2e_trace(trace, hits, misses);
+        CHECK(hits > 20 && misses == 1);
+    }
+
+    std::printf("[PASS] test_try_accept_greedy (all 3 phases + e2e equivalence)\n");
 }
 
 // ---- Test 9: gguf_vocab.hpp synthetic GGUF v3 parsing ----
@@ -1096,6 +1420,30 @@ void test_latency_benchmark_248k() {
                 init_ms, cold_ms, warm_ms);
     run_bench(s_greedy, "greedy");
     run_bench(s_stoch, "stoch_k20");
+
+    // Optimistic GPU-pick greedy fast path: try_accept_greedy() hit latency (no bitmask fill, no logit scan)
+    {
+        auto st = eng.create_state("bench_linger", GrammarTrigger{});
+        CHECK(st != nullptr);
+        std::vector<double> step_us;
+        step_us.reserve(sample_json.size() + 1);
+        for (unsigned char c : sample_json) {
+            const auto t0 = std::chrono::steady_clock::now();
+            const bool ok = st->try_accept_greedy(static_cast<int32_t>(c));
+            const auto t1 = std::chrono::steady_clock::now();
+            CHECK(ok);
+            step_us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+        }
+        std::sort(step_us.begin(), step_us.end());
+        const double mean_ms =
+            (std::accumulate(step_us.begin(), step_us.end(), 0.0) / static_cast<double>(step_us.size())) / 1000.0;
+        const double p50_ms = step_us[step_us.size() / 2] / 1000.0;
+        const double p99_ms = step_us[(step_us.size() * 99) / 100] / 1000.0;
+        std::printf("[BENCH 248K optimistic_greedy] steps=%zu mean=%.4f ms/tok p50=%.4f ms/tok p99=%.4f ms/tok\n",
+                    step_us.size(), mean_ms, p50_ms, p99_ms);
+        CHECK(mean_ms < 1.0);
+    }
+
     std::printf("[PASS] test_latency_benchmark_248k\n");
 }
 
@@ -1110,6 +1458,7 @@ int main() {
     test_speculative_prune_rollback_leviathan();
     test_concurrent_slots();
     test_sampler_parity();
+    test_try_accept_greedy();
     test_gguf_vocab_parser();
     test_latency_benchmark_248k();
     std::printf("ALL poly_grammar_test CHECKS PASSED!\n");

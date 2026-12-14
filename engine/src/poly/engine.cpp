@@ -2875,10 +2875,10 @@ void Engine::metal_invalidate_graphs() {
     step_used_.clear();   // (destroyed with graphs_ above)
     rec_made_.clear();
     metal_bell_chunk_slots_.clear();
-    tail_ = tail_picks_ = nullptr;
+    tail_ = tail_picks_ = tail_picks_logits_ = nullptr;
     for (Seq& q : seqs_) {
         q.heads.clear(); q.passes.clear(); q.pass_used.clear(); q.full_eval_passes.clear();
-        q.full_window_passes.clear(); q.tail = q.tail_picks = nullptr;
+        q.full_window_passes.clear(); q.tail = q.tail_picks = q.tail_picks_logits = nullptr;
     }
     recorded_ = false;
     // Force the next GPU-routed call to upload fresh expert addresses, including indirect dependencies.
@@ -3383,6 +3383,7 @@ void Engine::park_bound() {
     full_graph_synced_ = false;
     q.tail = std::exchange(tail_, nullptr);
     q.tail_picks = std::exchange(tail_picks_, nullptr);
+    q.tail_picks_logits = std::exchange(tail_picks_logits_, nullptr);
     // The fp16 twin of the int8 caches is the sequence's too (Gemma 4's --kv int8).
     q.twin_k = std::exchange(twin_k_, {});
     q.twin_v = std::exchange(twin_v_, {});
@@ -3413,6 +3414,7 @@ void Engine::take_bound(int s) {
     full_graph_synced_ = false;
     tail_ = std::exchange(q.tail, nullptr);
     tail_picks_ = std::exchange(q.tail_picks, nullptr);
+    tail_picks_logits_ = std::exchange(q.tail_picks_logits, nullptr);
     // The fp16 twin of the int8 caches (Gemma 4's --kv int8) comes back with the sequence it belongs to.
     twin_k_ = std::exchange(q.twin_k, {});
     twin_v_ = std::exchange(q.twin_v, {});
@@ -3666,9 +3668,10 @@ void Engine::drop_all_recordings() {
     step_passes_.clear();
     step_used_.clear();   // (destroyed with graphs_ above)
     rec_made_.clear();
-    tail_ = tail_picks_ = nullptr;
+    tail_ = tail_picks_ = tail_picks_logits_ = nullptr;
     for (Seq& q : seqs_) {
-        q.heads.clear(); q.passes.clear(); q.pass_used.clear(); q.full_eval_passes.clear(); q.tail = q.tail_picks = nullptr;
+        q.heads.clear(); q.passes.clear(); q.pass_used.clear(); q.full_eval_passes.clear();
+        q.tail = q.tail_picks = q.tail_picks_logits = nullptr;
     }
     recorded_ = false;
     full_graph_synced_ = false;
@@ -9592,6 +9595,12 @@ void Engine::alloc() {
     wlogits_rows_ = (int) logit_rows;
     wlogits_ = (float*) dmalloc(logit_rows * n_vocab_ * sizeof(float), "scratch");
     h_wlogits_ = (float*) hmalloc(logit_rows * n_vocab_ * sizeof(float), "pinned memory");
+    wlogits_host_ = h_wlogits_;
+#if defined(STRATA_GPU_METAL)
+    if (const auto* hv = static_cast<const float*>(gpu::host_view(wlogits_))) {
+        wlogits_host_ = hv;
+    }
+#endif
     d_picks_ = (Likeliest*) dmalloc(logit_rows * sizeof(Likeliest), "scratch");   // step_picks(), eval_picks()
     h_picks_ = (Likeliest*) hmalloc(logit_rows * sizeof(Likeliest), "pinned memory");
     alloc_caches();
@@ -9691,6 +9700,12 @@ void Engine::alloc() {
         }
     }
     h_logits_ = (float*) hmalloc((size_t) n_vocab_ * sizeof(float), "pinned memory");
+    logits_host_ = h_logits_;
+#if defined(STRATA_GPU_METAL)
+    if (const auto* hv = static_cast<const float*>(gpu::host_view(logits_))) {
+        logits_host_ = hv;
+    }
+#endif
 
     if (mmq_) {
         const size_t rr = n * n_used_,
@@ -18811,6 +18826,7 @@ size_t Engine::drop_recordings() {
     drop_map(step_passes_);
     drop(tail_);
     drop(tail_picks_);
+    drop(tail_picks_logits_);
     for (Seq& q : seqs_) {
         for (std::vector<void*>& h : q.heads) drop_all(h);
         drop_map(q.passes);
@@ -18819,6 +18835,7 @@ size_t Engine::drop_recordings() {
         drop_map(q.full_window_passes);
         drop(q.tail);
         drop(q.tail_picks);
+        drop(q.tail_picks_logits);
     }
     on_drop_recordings();
     graphs_.erase(std::remove_if(graphs_.begin(), graphs_.end(), [&](void* g) { return gone.count(g) > 0; }),
@@ -19951,6 +19968,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     full_graph_synced_ = false;
     // step_picks() asks this step only: taken first, so a step that throws (KvFull below) leaves no ask for the next
     const bool picks = std::exchange(step_picks_, false) && d_picks_;
+    const bool keep_logits = std::exchange(step_picks_keep_logits_, false) && picks;
     ++step_no_;   // (step_replay()'s clock)
     struct InStep {
         bool& on;
@@ -20075,6 +20093,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     const int R = (int) rseq.size();
     if (R > rows_) throw std::logic_error("step: more rows than a call takes");
     picks_ = picks;
+    picks_has_logits_ = picks && keep_logits;
     graph_room();
 
     sync_st("step");
@@ -20218,7 +20237,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     const auto logits_rows = [&](int r0, int m) {
         float* lg = wlogits_ + (size_t) r0 * n_vocab_;
         output_rows(0, m, xn_);
-        if (picks && try_bitplane_picks(xn_, m, d_picks_ + r0)) {
+        if (picks && !keep_logits && try_bitplane_picks(xn_, m, d_picks_ + r0)) {
             ck(cudaMemcpyAsync(h_picks_ + r0, d_picks_ + r0, (size_t) m * sizeof(Likeliest), cudaMemcpyDeviceToHost,
                                cs(st_)),
                "logits");
@@ -20230,7 +20249,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
                 ck(cudaMemcpyAsync(h_picks_ + r0, d_picks_ + r0, (size_t) m * sizeof(Likeliest), cudaMemcpyDeviceToHost,
                                    cs(st_)),
                    "logits");
-            } else {
+            } else if (wlogits_host_ == h_wlogits_) {
                 ck(cudaMemcpyAsync(h_wlogits_ + (size_t) r0 * n_vocab_, lg, (size_t) m * n_vocab_ * sizeof(float),
                                    cudaMemcpyDeviceToHost, cs(st_)),
                    "logits");
@@ -20261,7 +20280,8 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     }
     if (whole) {
         const int64_t keep = pos_;
-        std::vector<int> wkey{R, picks ? 1 : 0, bell_ ? (bell_defer_ ? 2 : (bell_chunk_rows_ > 0 ? 3 : 1)) : 0};
+        std::vector<int> wkey{R, picks ? (keep_logits ? 2 : 1) : 0,
+                              bell_ ? (bell_defer_ ? 2 : (bell_chunk_rows_ > 0 ? 3 : 1)) : 0};
 #if defined(STRATA_GPU_METAL)
         const int bell_chunk = bell_ ? metal_bell_chunk_size() : 0;
         if (bell_) wkey.push_back(bell_chunk);
@@ -20957,6 +20977,35 @@ int32_t Engine::picked(int i) const {
     return picks_ ? h_picks_[i].token : most_likely(logits_of(i), n_vocab_);
 }
 
+const float* Engine::logits_of_picked(int i) const {
+    if (next_) return next_->logits_of_picked(i);
+    if (!picks_) return logits_of(i);
+    if (!picks_has_logits_) throw std::logic_error("logits_of_picked requires eval_picks(true)/step_picks(true)");
+    if (i < 0 || i >= wlogits_rows_) throw std::out_of_range("logits_of_picked: row out of range");
+    if (wlogits_host_ && wlogits_host_ != h_wlogits_) return wlogits_host_ + (size_t) i * n_vocab_;
+    std::lock_guard<std::mutex> lk(fallback_logits_mu_);
+    OnCard here(device_, /*split=*/true);
+    float* dst = h_wlogits_ + (size_t) i * n_vocab_;
+    ck(cudaMemcpyAsync(dst, wlogits_ + (size_t) i * n_vocab_, (size_t) n_vocab_ * sizeof(float),
+                       cudaMemcpyDeviceToHost, cs(st_)),
+       "logits");
+    ck(cudaStreamSynchronize(cs(st_)), "logits");
+    return dst;
+}
+
+const float* Engine::logits_picked() const {
+    if (next_) return next_->logits_picked();
+    if (!picks_) return logits();
+    if (!picks_has_logits_) throw std::logic_error("logits_picked requires eval_picks(true)");
+    if (logits_host_ && logits_host_ != h_logits_) return logits_host_;
+    std::lock_guard<std::mutex> lk(fallback_logits_mu_);
+    OnCard here(device_, /*split=*/true);
+    ck(cudaMemcpyAsync(h_logits_, logits_, (size_t) n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
+       "logits");
+    ck(cudaStreamSynchronize(cs(st_)), "logits");
+    return h_logits_;
+}
+
 void Engine::keep_step(const int* kept) {
     if (step_seqs_.empty()) throw std::logic_error("keep_step: no step with guesses to keep");
     OnCard here(device_, split_);
@@ -21304,10 +21353,11 @@ bool Engine::metal_zero_blit_picks() const noexcept {
 }
 #endif
 
-bool Engine::try_eval_full_graph(const int32_t* tokens, bool picks) {
+bool Engine::try_eval_full_graph(const int32_t* tokens, bool picks, bool keep_logits) {
 #if defined(STRATA_GPU_SYCL)
     (void) tokens;
     (void) picks;
+    (void) keep_logits;
     return false;
 #else
     const bool was_synced = std::exchange(full_graph_synced_, false);
@@ -21375,7 +21425,7 @@ bool Engine::try_eval_full_graph(const int32_t* tokens, bool picks) {
     }
 
     const bool has_extra = h_extra && d_extra && extra_words > 0;
-    std::vector<int> key{picks ? 1 : 0, use_gpu_emb ? 1 : 0, has_extra ? 1 : 0, at_hv ? 1 : 0,
+    std::vector<int> key{picks ? (keep_logits ? 2 : 1) : 0, use_gpu_emb ? 1 : 0, has_extra ? 1 : 0, at_hv ? 1 : 0,
                          (use_gpu_emb ? (tid_hv ? 1 : 0) : (r_hv ? 1 : 0))};
     for (int il = lo_; il < hi_; ++il) key.push_back(head_key(il, 1));
 
@@ -21413,7 +21463,7 @@ bool Engine::try_eval_full_graph(const int32_t* tokens, bool picks) {
                 layer_tail(L, il, 1);
             }
             const void* out_xq = output_rows_q8(0, 1, xn_, xq_);
-            if (picks && try_bitplane_picks(xn_, 1, d_picks_)) {
+            if (picks && !keep_logits && try_bitplane_picks(xn_, 1, d_picks_)) {
                 if (!picks_uma) {
                     ck(cudaMemcpyAsync(h_picks_, d_picks_, sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)),
                        "logits");
@@ -21442,6 +21492,7 @@ bool Engine::try_eval_full_graph(const int32_t* tokens, bool picks) {
         ck(cudaGraphLaunch((cudaGraphExec_t) g, cs(st_)), "full eval graph");
     }
     picks_ = picks;
+    picks_has_logits_ = picks && keep_logits;
     sync_st("eval");
     if (picks_uma) {
         h_picks_[0] = *static_cast<const Likeliest*>(gpu::host_view(d_picks_));
@@ -21453,7 +21504,7 @@ bool Engine::try_eval_full_graph(const int32_t* tokens, bool picks) {
     h_at_[0] = pos_;
     h_at_[1] = turn(pos_);
 
-    std::vector<int> key{picks ? 1 : 0};
+    std::vector<int> key{picks ? (keep_logits ? 2 : 1) : 0};
     for (int il = lo_; il < hi_; ++il) key.push_back(head_key(il, 1));
 
     auto it = full_eval_passes_.find(key);
@@ -21484,7 +21535,7 @@ bool Engine::try_eval_full_graph(const int32_t* tokens, bool picks) {
                 layer_tail(L, il, 1);
             }
             output_rows(0, 1, xn_);
-            if (picks && try_bitplane_picks(xn_, 1, d_picks_)) {
+            if (picks && !keep_logits && try_bitplane_picks(xn_, 1, d_picks_)) {
                 ck(cudaMemcpyAsync(h_picks_, d_picks_, sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)), "logits");
             } else {
                 lin(output_, xn_, logits_, 1);
@@ -21507,6 +21558,7 @@ bool Engine::try_eval_full_graph(const int32_t* tokens, bool picks) {
         ck(cudaGraphLaunch((cudaGraphExec_t) g, cs(st_)), "full eval graph");
     }
     picks_ = picks;
+    picks_has_logits_ = picks && keep_logits;
     sync_st("eval");
 #endif
     for (int il = lo_; il < hi_; il = next_layer(il))
@@ -21521,13 +21573,14 @@ bool Engine::try_eval_full_graph(const int32_t* tokens, bool picks) {
 }
 
 bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, bool want_fuse,
-                                   const PolyTreeSpec* tree) {
+                                   const PolyTreeSpec* tree, bool keep_logits) {
 #if !defined(STRATA_GPU_METAL)
     (void) tokens;
     (void) t;
     (void) picks;
     (void) want_fuse;
     (void) tree;
+    (void) keep_logits;
     return false;
 #else
     const bool was_synced = std::exchange(full_graph_synced_, false);
@@ -21600,7 +21653,8 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
     auto* r_hv = static_cast<float*>(gpu::host_view(r_));
     auto* tid_hv = stage_tok_ids ? static_cast<int32_t*>(gpu::host_view(d_tok_ids_)) : nullptr;
     const bool picks_uma = picks && gpu::host_view(d_picks_) != nullptr;
-    const bool logits_uma = !picks && gpu::host_view(wlogits_) != nullptr;
+    const bool direct_wlogits = !picks && wlogits_host_ != h_wlogits_;
+    const bool logits_uma = !picks && !direct_wlogits && gpu::host_view(wlogits_) != nullptr;
 
     for (int i = 0; i < t; ++i) {
         if (at_hv) {
@@ -21677,7 +21731,7 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
                                        cs(st_)),
                        "logits");
                 }
-            } else if (!logits_uma) {
+            } else if (!direct_wlogits && !logits_uma) {
                 ck(cudaMemcpyAsync(h_wlogits_, wlogits_, (size_t) t * n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost,
                                    cs(st_)),
                    "logits");
@@ -21695,6 +21749,7 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
     win_tree_verify_ = false;
     if (!(picks && want_fuse && can_fuse_draft())) on_trunk_done(pos_, t);
     picks_ = picks;
+    picks_has_logits_ = picks && keep_logits;
     if (picks && want_fuse) fused_draft_ready_ = fuse_draft_after_window(tokens, t);
     sync_st("window");
     if (fused_draft_ready_) on_fused_draft_synced();
@@ -21713,6 +21768,7 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
 
 void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
     const bool picks = !next_ && std::exchange(eval_picks_, false) && want_logits && n == 1 && d_picks_;
+    const bool keep_logits = !next_ && std::exchange(eval_picks_keep_logits_, false) && picks;
     OnCard here(device_, split_);
     struct WantsLogits {
         bool& flag;
@@ -21720,14 +21776,17 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
         ~WantsLogits() { flag = prev; }
     } wants_logits{eval_wants_logits_, eval_wants_logits_};
     eval_wants_logits_ = want_logits;
-    if (n == 1 && want_logits && try_eval_full_graph(tokens, picks)) return;
+    if (n == 1 && want_logits && try_eval_full_graph(tokens, picks, keep_logits)) return;
     if (opt_.prefill_cache_bias > 0.f && n >= moe_stage_min_rows()) sync_prefill_bias();
     full_graph_synced_ = false;
     try {
         if (!pass_ && next_ && split_elastic_) cover_all(pos_ + n);
         run(tokens, n);
     } catch (...) {
-        for (Engine* e = next_.get(); e; e = e->next_.get()) e->eval_picks_ = false;
+        for (Engine* e = next_.get(); e; e = e->next_.get()) {
+            e->eval_picks_ = false;
+            e->eval_picks_keep_logits_ = false;
+        }
         throw;
     }
     if (next_) {
@@ -21741,6 +21800,7 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
     }
     // The model's output: the last token's for the logits, and every token's for the draft block.
     picks_ = picks;
+    picks_has_logits_ = picks && keep_logits;
     if (want_logits || draft_) {
         const bool replay = opt_.graphs && n == 1 && want_logits && !opt_.dump && !prompt_scratch_;
         const bool raw_h = draft_ && draft_h_from_residual();
@@ -21770,7 +21830,7 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
             else output_rows(n - m, m, h);
             dbg("out_norm", n_layer_, h, n_embd_);
             if (!want_logits) return;
-            if (picks && try_bitplane_picks(h + (size_t) (m - 1) * n_embd_, 1, d_picks_)) {
+            if (picks && !keep_logits && try_bitplane_picks(h + (size_t) (m - 1) * n_embd_, 1, d_picks_)) {
                 if (!uma_picks)
                     ck(cudaMemcpyAsync(h_picks_, d_picks_, sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)), "logits");
                 return;
@@ -21788,7 +21848,7 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
                "logits");
         };
         if (replay) {
-            void*& graph = picks ? tail_picks_ : tail_;
+            void*& graph = picks ? (keep_logits ? tail_picks_logits_ : tail_picks_) : tail_;
             if (!graph) graph = record(tail);
             if (graph) ck(cudaGraphLaunch((cudaGraphExec_t) graph, cs(st_)), "logits graph");
         } else {
@@ -22886,19 +22946,26 @@ unsigned Engine::snap_tokens(int t) const {
 void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree) {
     full_graph_synced_ = false;
     const bool picks = !next_ && std::exchange(eval_picks_, false) && d_picks_;
+    const bool keep_logits = !next_ && std::exchange(eval_picks_keep_logits_, false) && picks;
     const bool want_fuse = !next_ && std::exchange(fuse_draft_, false);
     fused_draft_ready_ = false;
     if (t < 1 || t > opt_.window) {
-        for (Engine* e = next_.get(); e; e = e->next_.get()) e->eval_picks_ = false;
+        for (Engine* e = next_.get(); e; e = e->next_.get()) {
+            e->eval_picks_ = false;
+            e->eval_picks_keep_logits_ = false;
+        }
         throw std::logic_error("a window takes 1 to max_window() tokens");
     }
     if (!step_seqs_.empty()) {
-        for (Engine* e = next_.get(); e; e = e->next_.get()) e->eval_picks_ = false;
+        for (Engine* e = next_.get(); e; e = e->next_.get()) {
+            e->eval_picks_ = false;
+            e->eval_picks_keep_logits_ = false;
+        }
         throw std::logic_error("window: a step's rows are not kept yet (keep_step())");
     }
     OnCard here(device_, split_);
     end_read();
-    if (try_window_full_graph(tokens, t, picks, want_fuse, tree)) return;
+    if (try_window_full_graph(tokens, t, picks, want_fuse, tree, keep_logits)) return;
     full_graph_synced_ = false;
     // the two ways are a choice only with experts on the CPU; a call that records launches says nothing of them
     const bool timed = t > 1 && !card_routes() && !bell_on(t);
@@ -22934,7 +23001,10 @@ void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree) {
         if (!pass_ && next_ && split_elastic_) cover_all(pos_ + t);
         run(tokens, t);
     } catch (...) {
-        for (Engine* e = next_.get(); e; e = e->next_.get()) e->eval_picks_ = false;
+        for (Engine* e = next_.get(); e; e = e->next_.get()) {
+            e->eval_picks_ = false;
+            e->eval_picks_keep_logits_ = false;
+        }
         windowed_ = false;
         ro_verify_ = false;
         tree_verify_ = false;
@@ -22960,6 +23030,7 @@ void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree) {
     }
     if (!(picks && want_fuse && can_fuse_draft())) on_trunk_done(pos_, t);
     picks_ = picks;
+    picks_has_logits_ = picks && keep_logits;
     const bool raw_h = draft_ && draft_h_from_residual();
     if (raw_h) {
         const size_t dh = (size_t) draft_h_floats();
@@ -22969,7 +23040,7 @@ void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree) {
     }
     float* h = draft_ && !raw_h ? hn_ + n_embd_ : xn_;
     output_rows(0, t, h);
-    if (picks && try_bitplane_picks(h, t, d_picks_)) {
+    if (picks && !keep_logits && try_bitplane_picks(h, t, d_picks_)) {
 #if defined(STRATA_GPU_METAL)
         if (!(metal_zero_blit_picks() && gpu::host_view(d_picks_)))
 #endif
@@ -22987,7 +23058,7 @@ void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree) {
                 ck(cudaMemcpyAsync(h_picks_, d_picks_, (size_t) t * sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)),
                    "logits");
             if (want_fuse) fused_draft_ready_ = fuse_draft_after_window(tokens, t);
-        } else {
+        } else if (wlogits_host_ == h_wlogits_) {
             ck(cudaMemcpyAsync(h_wlogits_, wlogits_, (size_t) t * n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
                "logits");
         }
@@ -23125,7 +23196,7 @@ int Engine::max_burst_window() const {
 }
 
 void Engine::burst_window(const int32_t* tokens, int t, bool picks,
-                          const std::function<bool(int off, int count)>& on_slice) {
+                          const std::function<bool(int off, int count)>& on_slice, bool keep_logits) {
     full_graph_synced_ = false;
     clear_fused_draft();
     const int cap = max_burst_window();
@@ -23180,7 +23251,7 @@ void Engine::burst_window(const int32_t* tokens, int t, bool picks,
     const bool use_picks = picks && d_picks_ != nullptr;
     for (int off = 0; off < t; off += slice_cap) {
         const int m = std::min(slice_cap, t - off);
-        if (use_picks && try_bitplane_picks(h + (size_t) off * (size_t) n_embd_, m, d_picks_)) {
+        if (use_picks && !keep_logits && try_bitplane_picks(h + (size_t) off * (size_t) n_embd_, m, d_picks_)) {
             ck(cudaMemcpyAsync(h_picks_, d_picks_, (size_t) m * sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)),
                "burst logits");
         } else {
@@ -23190,13 +23261,14 @@ void Engine::burst_window(const int32_t* tokens, int t, bool picks,
                 likeliest_rows(wlogits_, n_vocab_, m, d_picks_, st_);
                 ck(cudaMemcpyAsync(h_picks_, d_picks_, (size_t) m * sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)),
                    "burst logits");
-            } else {
+            } else if (wlogits_host_ == h_wlogits_) {
                 ck(cudaMemcpyAsync(h_wlogits_, wlogits_, (size_t) m * (size_t) n_vocab_ * sizeof(float),
                                    cudaMemcpyDeviceToHost, cs(st_)),
                    "burst logits");
             }
         }
         picks_ = use_picks;
+        picks_has_logits_ = use_picks && keep_logits;
         sync_st("burst slice");
         if (on_slice && !on_slice(off, m)) break;
     }

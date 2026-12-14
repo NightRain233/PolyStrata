@@ -103,6 +103,13 @@ using strata::poly::CheckpointDtype;
 using strata::poly::SnapDtype;
 using Clock = std::chrono::steady_clock;
 
+bool contains_id(const int32_t* toks, int nt, int32_t target) {
+    if (target < 0 || !toks || nt <= 0) return false;
+    for (int i = 0; i < nt; ++i)
+        if (toks[i] == target) return true;
+    return false;
+}
+
 bool parse_batch_mtp_mode(const std::string& raw, BatchMtpMode& out) {
     std::string s = raw;
     for (char& c : s) c = (char) std::tolower((unsigned char) c);
@@ -1298,9 +1305,26 @@ struct Session {
         if (omni_tree_on && most > 1) sam.feed(history.data(), (int) history.size());
         const auto pick = [&](const float* logits) {
             picked_from = logits;
-            if (follow && r.produced < (int64_t) follow->size()) return (*follow)[(size_t) r.produced];
-            const int32_t* gmask = grammar ? grammar->next_bitmask() : nullptr;
-            return (int32_t) sampler.pick(logits, engine.n_vocab(), s, history, rng, gmask);
+            int32_t tok = 0;
+            if (follow && r.produced < (int64_t) follow->size()) {
+                tok = (*follow)[(size_t) r.produced];
+            } else {
+                const int32_t* gmask = grammar ? grammar->next_bitmask() : nullptr;
+                tok = (int32_t) sampler.pick(logits, engine.n_vocab(), s, history, rng, gmask);
+            }
+            if (grammar) grammar->accept(tok);
+            return tok;
+        };
+        const auto pick_picked_eval = [&]() -> int32_t {
+            const int32_t g = engine.picked(0);
+            if (!grammar || grammar->try_accept_greedy(g)) return g;
+            return pick(engine.logits_picked());
+        };
+        const auto pick_picked_row = [&](int row, bool& overridden) -> int32_t {
+            const int32_t g = engine.picked(row);
+            if (!grammar || grammar->try_accept_greedy(g)) return g;
+            overridden = true;
+            return pick(engine.logits_of_picked(row));
         };
         const auto flush_tokens = [&]() {
             if (on_flush && *on_flush) (*on_flush)();
@@ -1308,7 +1332,6 @@ struct Session {
         // Shows a token.  False when the answer ends with it.  The tokens a verify step accepts pass flush=false
         // and are flushed once right after that step's last one, before anything else can end the answer.
         const auto show = [&](int32_t t, bool flush = true) {
-            if (grammar) grammar->accept(t);
             on_token(t);
             if (flush) flush_tokens();
             ++r.produced;
@@ -1323,19 +1346,10 @@ struct Session {
         };
         // a greedy pick that nothing else reads the logits for: a token at a time the card picks it.  Not with a
         // draft block that guesses a token at a time: Qwen3.6 with its MTP block wrote 0.4% slower after a short
-        // prompt (RTX 5090, UD-Q3_K_M).
+        // prompt (RTX 5090, UD-Q3_K_M).  With grammar active, optimistic try_accept_greedy() keeps GPU argmax on
+        // the fast path and falls back to on-demand logits only on grammar violations.
         const bool base_card_picks =
             Sampler::greedy(s) && !follow && !reads_logits && (!engine.drafts() || engine.guesses_at_once());
-        const auto contains_id = [](const int32_t* toks, int nt, int32_t target) {
-            if (target < 0 || !toks || nt <= 0) return false;
-            for (int i = 0; i < nt; ++i)
-                if (toks[i] == target) return true;
-            return false;
-        };
-        const auto want_card_picks = [&](const int32_t* toks, int nt) {
-            return base_card_picks &&
-                   (!grammar || (!grammar->needs_mask() && !contains_id(toks, nt, grammar->trigger_end_id())));
-        };
         wide.start();
         if (max_new > 0) {
             const int burst_max = engine.max_burst_window();
@@ -1389,49 +1403,56 @@ struct Session {
                         if (b_off >= most && b_match >= kCopyMatch) {
                             const int bt = 1 + b_off;
                             w[0] = t;
-                            const bool burst_card_picks = want_card_picks(w, bt);
+                            const bool burst_card_picks = base_card_picks;
                             prefetched_draft = false;
                             engine.clear_fused_draft();
                             strata::poly::dflash2_draw_context().clear();
                             int right = 0;
                             bool more = true;
+                            bool burst_ov = false;
                             int32_t next_t = t;
-                            engine.burst_window(w, bt, burst_card_picks, [&](int off, int m) -> bool {
-                                for (int j = 0; j < m; ++j) {
-                                    const int idx = off + j;
-                                    if (idx < bt - 1) {
-                                        if (use_leviathan) {
-                                            const float* lg = engine.logits_of(j);
-                                            picked_from = lg;
-                                            const int32_t* gmask = grammar ? grammar->next_bitmask() : nullptr;
-                                            int32_t tok_out = 0;
-                                            const bool acc = sampler.verify_leviathan(
-                                                lg, engine.n_vocab(), s, history, rng, w[idx + 1], nullptr, nullptr, 0,
-                                                tok_out, gmask);
-                                            next_t = tok_out;
-                                            if (acc) {
-                                                more = show(next_t);
-                                                if (!more) return false;
-                                                ++right;
+                            engine.burst_window(
+                                w, bt, burst_card_picks,
+                                [&](int off, int m) -> bool {
+                                    for (int j = 0; j < m; ++j) {
+                                        const int idx = off + j;
+                                        if (idx < bt - 1) {
+                                            if (use_leviathan) {
+                                                const float* lg = engine.logits_of(j);
+                                                picked_from = lg;
+                                                const int32_t* gmask = grammar ? grammar->next_bitmask() : nullptr;
+                                                int32_t tok_out = 0;
+                                                const bool acc = sampler.verify_leviathan(
+                                                    lg, engine.n_vocab(), s, history, rng, w[idx + 1], nullptr, nullptr, 0,
+                                                    tok_out, gmask);
+                                                next_t = tok_out;
+                                                if (grammar) grammar->accept(next_t);
+                                                if (acc) {
+                                                    more = show(next_t);
+                                                    if (!more) return false;
+                                                    ++right;
+                                                } else {
+                                                    return false;
+                                                }
                                             } else {
-                                                return false;
+                                                next_t = burst_card_picks ? pick_picked_row(j, burst_ov)
+                                                                          : pick(engine.logits_of(j));
+                                                if (next_t == w[idx + 1]) {
+                                                    more = show(next_t);
+                                                    if (!more) return false;
+                                                    ++right;
+                                                } else {
+                                                    return false;
+                                                }
                                             }
                                         } else {
-                                            next_t = burst_card_picks ? engine.picked(j) : pick(engine.logits_of(j));
-                                            if (next_t == w[idx + 1]) {
-                                                more = show(next_t);
-                                                if (!more) return false;
-                                                ++right;
-                                            } else {
-                                                return false;
-                                            }
+                                            next_t = burst_card_picks ? pick_picked_row(j, burst_ov)
+                                                                      : pick(engine.logits_of(j));
                                         }
-                                    } else {
-                                        next_t = burst_card_picks ? engine.picked(j) : pick(engine.logits_of(j));
                                     }
-                                }
-                                return true;
-                            });
+                                    return true;
+                                },
+                                /*keep_logits=*/grammar != nullptr);
                             t = next_t;
                             engine.burst_keep(right + 1);
                             kept.read(w, right + 1);
@@ -1472,49 +1493,56 @@ struct Session {
                                                ? (1 + grammar->prune_drafts(w + 1, burst_want - 1))
                                                : burst_want;
                             if (bt > most) {
-                                const bool burst_card_picks = want_card_picks(w, bt);
+                                const bool burst_card_picks = base_card_picks;
                                 prefetched_draft = false;
                                 engine.clear_fused_draft();
                                 strata::poly::dflash2_draw_context().clear();
                                 int right = 0;
                                 bool more = true;
+                                bool burst_ov = false;
                                 int32_t next_t = t;
-                                engine.burst_window(w, bt, burst_card_picks, [&](int off, int m) -> bool {
-                                    for (int j = 0; j < m; ++j) {
-                                        const int idx = off + j;
-                                        if (idx < bt - 1) {
-                                            if (use_leviathan) {
-                                                const float* lg = engine.logits_of(j);
-                                                picked_from = lg;
-                                                const int32_t* gmask = grammar ? grammar->next_bitmask() : nullptr;
-                                                int32_t tok_out = 0;
-                                                const bool acc = sampler.verify_leviathan(
-                                                    lg, engine.n_vocab(), s, history, rng, w[idx + 1], nullptr, nullptr, 0,
-                                                    tok_out, gmask);
-                                                next_t = tok_out;
-                                                if (acc) {
-                                                    more = show(next_t);
-                                                    if (!more) return false;
-                                                    ++right;
+                                engine.burst_window(
+                                    w, bt, burst_card_picks,
+                                    [&](int off, int m) -> bool {
+                                        for (int j = 0; j < m; ++j) {
+                                            const int idx = off + j;
+                                            if (idx < bt - 1) {
+                                                if (use_leviathan) {
+                                                    const float* lg = engine.logits_of(j);
+                                                    picked_from = lg;
+                                                    const int32_t* gmask = grammar ? grammar->next_bitmask() : nullptr;
+                                                    int32_t tok_out = 0;
+                                                    const bool acc = sampler.verify_leviathan(
+                                                        lg, engine.n_vocab(), s, history, rng, w[idx + 1], nullptr,
+                                                        nullptr, 0, tok_out, gmask);
+                                                    next_t = tok_out;
+                                                    if (grammar) grammar->accept(next_t);
+                                                    if (acc) {
+                                                        more = show(next_t);
+                                                        if (!more) return false;
+                                                        ++right;
+                                                    } else {
+                                                        return false;
+                                                    }
                                                 } else {
-                                                    return false;
+                                                    next_t = burst_card_picks ? pick_picked_row(j, burst_ov)
+                                                                              : pick(engine.logits_of(j));
+                                                    if (next_t == w[idx + 1]) {
+                                                        more = show(next_t);
+                                                        if (!more) return false;
+                                                        ++right;
+                                                    } else {
+                                                        return false;
+                                                    }
                                                 }
                                             } else {
-                                                next_t = burst_card_picks ? engine.picked(j) : pick(engine.logits_of(j));
-                                                if (next_t == w[idx + 1]) {
-                                                    more = show(next_t);
-                                                    if (!more) return false;
-                                                    ++right;
-                                                } else {
-                                                    return false;
-                                                }
+                                                next_t = burst_card_picks ? pick_picked_row(j, burst_ov)
+                                                                          : pick(engine.logits_of(j));
                                             }
-                                        } else {
-                                            next_t = burst_card_picks ? engine.picked(j) : pick(engine.logits_of(j));
                                         }
-                                    }
-                                    return true;
-                                });
+                                        return true;
+                                    },
+                                    /*keep_logits=*/grammar != nullptr);
                                 t = next_t;
                                 engine.burst_keep(right + 1);
                                 kept.read(w, right + 1);
@@ -1823,22 +1851,22 @@ struct Session {
                     }
                 }
                 if (use.t == 1) {
-                    const bool eval_card_picks = want_card_picks(nullptr, 0);
                     engine.clear_fused_draft();
-                    if (eval_card_picks) engine.eval_picks();
+                    if (base_card_picks) engine.eval_picks(grammar != nullptr);
                     engine.eval(&t, 1, true);
                     kept.read(&t, 1);
-                    t = eval_card_picks ? engine.picked(0) : pick(engine.logits());
+                    t = base_card_picks ? pick_picked_eval() : pick(engine.logits());
                     policy.observe(false, 1, 0, 0, count(1, 1));
                     if (lookup_aimd) aimd_win = most;
                     if (wide.active()) wide.saw(false, 1, 0, 0, 0.0, 1);
                     continue;
                 }
-                bool step_card_picks = want_card_picks(w, use.t);
-                if (step_card_picks) {
-                    engine.eval_picks();
-                    if (engine.can_fuse_draft() && active_tree == nullptr && !use.lookup && match < 6 &&
-                        engine.pos() + use.t + engine.draft_block_cap() <= engine.max_context() &&
+                if (base_card_picks) {
+                    engine.eval_picks(grammar != nullptr);
+                    const bool can_fuse_grammar =
+                        !grammar || (!grammar->needs_mask() && !contains_id(w, use.t, grammar->trigger_end_id()));
+                    if (can_fuse_grammar && engine.can_fuse_draft() && active_tree == nullptr && !use.lookup &&
+                        match < 6 && engine.pos() + use.t + engine.draft_block_cap() <= engine.max_context() &&
                         r.produced + use.t < max_new)
                         engine.fuse_draft_next();
                 }
@@ -1865,18 +1893,16 @@ struct Session {
                                      "windows are %d tokens at most from here\n",
                                      use.t + 1, use.t);
                         if (use.t == 1) {
-                            const bool eval_card_picks = want_card_picks(nullptr, 0);
                             engine.clear_fused_draft();
-                            if (eval_card_picks) engine.eval_picks();
+                            if (base_card_picks) engine.eval_picks(grammar != nullptr);
                             engine.eval(&t, 1, true);
                             kept.read(&t, 1);
-                            t = eval_card_picks ? engine.picked(0) : pick(engine.logits());
+                            t = base_card_picks ? pick_picked_eval() : pick(engine.logits());
                             policy.observe(false, 1, 0, 0, count(1, 1));
                             fell_back_to_eval = true;
                             break;
                         }
-                        step_card_picks = want_card_picks(w, use.t);
-                        if (step_card_picks) engine.eval_picks();
+                        if (base_card_picks) engine.eval_picks(grammar != nullptr);
                     }
                 }
                 if (fell_back_to_eval) continue;
@@ -1901,6 +1927,7 @@ struct Session {
                         const bool acc = sampler.verify_leviathan(lg, engine.n_vocab(), s, history, rng, draft_tok,
                                                                   q_ids, q_p, q_n, tok_out, gmask);
                         t = tok_out;
+                        if (grammar) grammar->accept(t);
                         if (acc) {
                             more = show(t, /*flush=*/false);
                             if (!more) {
@@ -1921,7 +1948,8 @@ struct Session {
                     int n_acc = 1;
                     int32_t acc_toks[8] = {};
                     acc_toks[0] = w[0];
-                    t = step_card_picks ? engine.picked(0) : pick(engine.logits_of(0));
+                    bool any_override = false;
+                    t = base_card_picks ? pick_picked_row(0, any_override) : pick(engine.logits_of(0));
                     while (more) {
                         int matched = -1;
                         for (int b = cur + 1; b < use.t; ++b) {
@@ -1937,16 +1965,18 @@ struct Session {
                         acc_toks[n_acc] = w[matched];
                         ++n_acc;
                         cur = matched;
-                        t = step_card_picks ? engine.picked(cur) : pick(engine.logits_of(cur));
+                        t = base_card_picks ? pick_picked_row(cur, any_override) : pick(engine.logits_of(cur));
                     }
                     right = n_acc - 1;
                     engine.keep(n_acc, &cpath);
                     kept.read(acc_toks, n_acc);
                 } else {
-                    t = step_card_picks ? engine.picked(0) : pick(engine.logits_of(0));
+                    bool any_override = false;
+                    t = base_card_picks ? pick_picked_row(0, any_override) : pick(engine.logits_of(0));
                     while (right < use.t - 1 && t == w[right + 1] && (more = show(t, /*flush=*/false)))
-                        t = step_card_picks ? engine.picked(++right) : pick(engine.logits_of(++right));
+                        t = base_card_picks ? pick_picked_row(++right, any_override) : pick(engine.logits_of(++right));
                     engine.keep(right + 1);
+                    if (any_override) engine.clear_fused_draft();
                     kept.read(w, right + 1);
                 }
                 if (use_leviathan) {
@@ -3234,11 +3264,12 @@ int serve(Session& ss) {
             }
         // --batch-mtp: each slot's draft block guesses the token after its next one, and the step checks it
         const bool guessing = engine.steps_guesses();
-        // every slot greedy with no penalty, logit_bias, or grammar: the card picks, Sampler::pick()'s most_likely() to the token
+        // every slot greedy with no penalty or logit_bias: the card picks, Sampler::pick()'s most_likely() to the token;
+        // slots with grammar optimistically try_accept_greedy(picked) and fall back to on-demand logits on miss.
         const bool any_grammar =
             std::any_of(which.begin(), which.end(), [&](size_t b) { return slots[b].grammar != nullptr; });
         const bool on_card =
-            !any_grammar && std::all_of(which.begin(), which.end(), [&](size_t b) { return Sampler::greedy(slots[b].s); });
+            std::all_of(which.begin(), which.end(), [&](size_t b) { return Sampler::greedy(slots[b].s); });
         // Opt-in Hybrid DFlash2 (STRATA_POLY_HYBRID_DF2=1): when exactly one batch slot is active,
         // seq 0 is idle, and no new stdin command is queued, run that lone slot through DFlash2
         // block verify (preserving blk.40 KV/hn_ for instant lossless handoff to --batch-mtp on active>=2).
@@ -3265,7 +3296,6 @@ int serve(Session& ss) {
                 Sampler& sp = samplers[b];
                 const char* fin = nullptr;
                 auto emit_tok = [&](int32_t tok) -> bool {
-                    if (sl.grammar) sl.grammar->accept(tok);
                     ++sl.produced;
                     std::printf("BT %zu %d\n", b, (int) tok);
                     fin = ss.is_eos(tok) ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
@@ -3276,18 +3306,48 @@ int serve(Session& ss) {
                     }
                     return fin == nullptr;
                 };
+                auto pick_eval = [&]() -> int32_t {
+                    if (on_card) {
+                        const int32_t g = engine.picked(0);
+                        if (!sl.grammar || sl.grammar->try_accept_greedy(g)) return g;
+                        const int32_t* gmask = sl.grammar->next_bitmask();
+                        const int32_t tok =
+                            (int32_t) sp.pick(engine.logits_picked(), engine.n_vocab(), sl.s, sl.held, sl.rng, gmask);
+                        sl.grammar->accept(tok);
+                        return tok;
+                    }
+                    const int32_t* gmask = sl.grammar ? sl.grammar->next_bitmask() : nullptr;
+                    const int32_t tok =
+                        (int32_t) sp.pick(engine.logits(), engine.n_vocab(), sl.s, sl.held, sl.rng, gmask);
+                    if (sl.grammar) sl.grammar->accept(tok);
+                    return tok;
+                };
+                auto pick_row = [&](int row, bool& overridden) -> int32_t {
+                    if (on_card) {
+                        const int32_t g = engine.picked(row);
+                        if (!sl.grammar || sl.grammar->try_accept_greedy(g)) return g;
+                        overridden = true;
+                        const int32_t* gmask = sl.grammar->next_bitmask();
+                        const int32_t tok = (int32_t) sp.pick(engine.logits_of_picked(row), engine.n_vocab(), sl.s,
+                                                              sl.held, sl.rng, gmask);
+                        sl.grammar->accept(tok);
+                        return tok;
+                    }
+                    const int32_t* gmask = sl.grammar ? sl.grammar->next_bitmask() : nullptr;
+                    const int32_t tok =
+                        (int32_t) sp.pick(engine.logits_of(row), engine.n_vocab(), sl.s, sl.held, sl.rng, gmask);
+                    if (sl.grammar) sl.grammar->accept(tok);
+                    return tok;
+                };
 
                 try {
                     if (engine.df2_needs_seed()) {
                         solo_df2.prefetched = false;
                         engine.clear_fused_draft();
-                        if (on_card) engine.eval_picks();
+                        if (on_card) engine.eval_picks(sl.grammar != nullptr);
                         engine.eval(&sl.next, 1, true);
                         sl.held.push_back(sl.next);
-                        const int32_t* gmask = sl.grammar ? sl.grammar->next_bitmask() : nullptr;
-                        const int32_t t =
-                            on_card ? engine.picked(0)
-                                    : (int32_t) sp.pick(engine.logits(), engine.n_vocab(), sl.s, sl.held, sl.rng, gmask);
+                        const int32_t t = pick_eval();
                         emit_tok(t);
                         sl.next = t;
                         if (fin)
@@ -3361,13 +3421,10 @@ int serve(Session& ss) {
 
                     if (use.t == 1) {
                         engine.clear_fused_draft();
-                        if (on_card) engine.eval_picks();
+                        if (on_card) engine.eval_picks(sl.grammar != nullptr);
                         engine.eval(&sl.next, 1, true);
                         sl.held.push_back(sl.next);
-                        const int32_t* gmask = sl.grammar ? sl.grammar->next_bitmask() : nullptr;
-                        const int32_t t =
-                            on_card ? engine.picked(0)
-                                    : (int32_t) sp.pick(engine.logits(), engine.n_vocab(), sl.s, sl.held, sl.rng, gmask);
+                        const int32_t t = pick_eval();
                         emit_tok(t);
                         sl.next = t;
                         solo_df2.policy.observe(false, 1, 0, 0, count(1, 1));
@@ -3381,34 +3438,33 @@ int serve(Session& ss) {
                     w[0] = sl.next;
                     std::copy(d, d + use.t - 1, w + 1);
                     if (on_card) {
-                        engine.eval_picks();
-                        if (engine.can_fuse_draft() &&
+                        engine.eval_picks(sl.grammar != nullptr);
+                        const bool can_fuse_grammar =
+                            !sl.grammar ||
+                            (!sl.grammar->needs_mask() && !contains_id(w, use.t, sl.grammar->trigger_end_id()));
+                        if (can_fuse_grammar && engine.can_fuse_draft() &&
                             engine.pos() + use.t + engine.draft_block_cap() <= engine.max_context() &&
                             sl.produced + use.t < sl.max_new) {
                             engine.fuse_draft_next();
                         }
                     }
                     engine.window(w, use.t);
-                    auto pick_row = [&](int row) -> int32_t {
-                        const int32_t* gmask = sl.grammar ? sl.grammar->next_bitmask() : nullptr;
-                        return on_card ? engine.picked(row)
-                                       : (int32_t) sp.pick(engine.logits_of(row), engine.n_vocab(), sl.s, sl.held,
-                                                           sl.rng, gmask);
-                    };
                     sl.held.push_back(w[0]);
                     int kept_n = 1;
                     int right = 0;
-                    int32_t t = pick_row(0);
+                    bool any_override = false;
+                    int32_t t = pick_row(0, any_override);
                     bool more = emit_tok(t);
                     while (more && kept_n < use.t && t == w[kept_n]) {
                         sl.held.push_back(t);
-                        t = pick_row(kept_n);
+                        t = pick_row(kept_n, any_override);
                         ++right;
                         ++kept_n;
                         more = emit_tok(t);
                     }
                     sl.next = t;
                     engine.keep(kept_n);
+                    if (any_override) engine.clear_fused_draft();
 
                     sl.drafts_off += use.t - 1;
                     sl.drafts_acc += right + (more ? 0 : (kept_n < use.t && t == w[kept_n] ? 1 : 0));
@@ -3511,10 +3567,10 @@ int serve(Session& ss) {
                         guess[i] = -1;
                     }
                 }
-                if (on_card) engine.step_picks();
+                if (on_card) engine.step_picks(any_grammar);
                 engine.step(seqs.data(), feed.data(), (int) seqs.size(), guess.data());
             } else {
-                if (on_card) engine.step_picks();
+                if (on_card) engine.step_picks(any_grammar);
                 engine.step(seqs.data(), feed.data(), (int) seqs.size());
             }
         } catch (const strata::poly::BasinKvBlockLost& e) {
@@ -3602,35 +3658,68 @@ int serve(Session& ss) {
         // the CPU's threads take a slot each, where one thread took 1.1 ms of a 16-slot step.  A guess that is what
         // was picked has been through the model already, so the token after it is picked too, unless the answer ends
         // with the first; the token an answer ends with is shown and never fed, as without guesses.
+        std::exception_ptr pick_err;
+        std::mutex pick_err_mu;
         engine.on_threads((int) which.size(), [&](int i) {
-            Slot& sl = slots[which[(size_t) i]];
-            Sampler& sp = samplers[which[(size_t) i]];
-            const auto pick_with = [&](int row, const int32_t* gmask) {
-                return on_card ? engine.picked(row)
-                               : (int32_t) sp.pick(engine.logits_of(row), engine.n_vocab(), sl.s, sl.held, sl.rng, gmask);
-            };
-            const bool lev = ss.leviathan && !on_card && sl.s.temperature > 0.f && guessing && guess[(size_t) i] >= 0;
-            const int32_t* mask1 = sl.grammar ? sl.grammar->next_bitmask() : nullptr;
-            int32_t t = 0;
-            bool accepted = false;
-            if (lev) {
-                accepted = sp.verify_leviathan(engine.logits_of(row_of[(size_t) i]), engine.n_vocab(), sl.s, sl.held,
-                                               sl.rng, guess[(size_t) i], nullptr, nullptr, 0, t, mask1);
-            } else {
-                t = pick_with(row_of[(size_t) i], mask1);
-                accepted = guessing && guess[(size_t) i] == t;
+            try {
+                Slot& sl = slots[which[(size_t) i]];
+                Sampler& sp = samplers[which[(size_t) i]];
+                const auto pick_and_accept = [&](int row) -> int32_t {
+                    if (on_card) {
+                        const int32_t g = engine.picked(row);
+                        if (!sl.grammar || sl.grammar->try_accept_greedy(g)) return g;
+                        const int32_t* m = sl.grammar->next_bitmask();
+                        const int32_t tok = (int32_t) sp.pick(engine.logits_of_picked(row), engine.n_vocab(), sl.s,
+                                                              sl.held, sl.rng, m);
+                        sl.grammar->accept(tok);
+                        return tok;
+                    }
+                    const int32_t* m = sl.grammar ? sl.grammar->next_bitmask() : nullptr;
+                    const int32_t tok =
+                        (int32_t) sp.pick(engine.logits_of(row), engine.n_vocab(), sl.s, sl.held, sl.rng, m);
+                    if (sl.grammar) sl.grammar->accept(tok);
+                    return tok;
+                };
+                const bool lev =
+                    ss.leviathan && !on_card && sl.s.temperature > 0.f && guessing && guess[(size_t) i] >= 0;
+                int32_t t = 0;
+                bool accepted = false;
+                if (lev) {
+                    const int32_t* mask1 = sl.grammar ? sl.grammar->next_bitmask() : nullptr;
+                    accepted = sp.verify_leviathan(engine.logits_of(row_of[(size_t) i]), engine.n_vocab(), sl.s,
+                                                   sl.held, sl.rng, guess[(size_t) i], nullptr, nullptr, 0, t, mask1);
+                    if (sl.grammar) sl.grammar->accept(t);
+                } else {
+                    t = pick_and_accept(row_of[(size_t) i]);
+                    accepted = guessing && guess[(size_t) i] == t;
+                }
+                picked[2 * (size_t) i] = t;
+                picked[2 * (size_t) i + 1] = -1;
+                if (!accepted || ends(sl, t)) return;
+                sl.held.push_back(t);
+                const int32_t t2 = pick_and_accept(row_of[(size_t) i] + 1);
+                picked[2 * (size_t) i + 1] = t2;
+                sl.held.pop_back();
+            } catch (...) {
+                std::lock_guard<std::mutex> lk(pick_err_mu);
+                if (!pick_err) pick_err = std::current_exception();
             }
-            if (sl.grammar) sl.grammar->accept(t);
-            picked[2 * (size_t) i] = t;
-            picked[2 * (size_t) i + 1] = -1;
-            if (!accepted || ends(sl, t)) return;
-            sl.held.push_back(t);
-            const int32_t* mask2 = sl.grammar ? sl.grammar->next_bitmask() : nullptr;
-            const int32_t t2 = pick_with(row_of[(size_t) i] + 1, mask2);
-            if (sl.grammar) sl.grammar->accept(t2);
-            picked[2 * (size_t) i + 1] = t2;
-            sl.held.pop_back();
         });
+        if (pick_err) {
+            flush_batch_decode_window(true);
+            try {
+                std::rethrow_exception(pick_err);
+            } catch (const std::exception& e) {
+                if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
+                std::fprintf(stderr, "strata-poly: batch: %s\n", e.what());
+                std::printf("ERR %s\n", e.what());
+            } catch (...) {
+                std::fprintf(stderr, "strata-poly: batch: unknown error during token pick\n");
+                std::printf("ERR unknown error during token pick\n");
+            }
+            std::fflush(stdout);
+            return false;
+        }
         for (size_t i = 0; i < which.size(); ++i) {
             Slot& sl = slots[which[i]];
             if (guessing && guess[i] >= 0) {

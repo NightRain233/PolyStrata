@@ -277,6 +277,16 @@ private:
 #endif
     }
 
+    static inline int popcount32(uint32_t w) noexcept {
+#if defined(__aarch64__) || defined(__POPCNT__)
+        return __builtin_popcount(w);
+#else
+        w = w - ((w >> 1) & 0x55555555u);
+        w = (w & 0x33333333u) + ((w >> 2) & 0x33333333u);
+        return (int) ((((w + (w >> 4)) & 0x0F0F0F0Fu) * 0x01010101u) >> 24);
+#endif
+    }
+
     /// Builds filtered target distribution in `cand_` / `p_`.
     /// Returns false when `s.temperature <= 0.f` (writing greedy argmax into `greedy_tok`).
     bool build_target_dist(const float* logits, int n_vocab, const Sampling& s, const std::vector<int32_t>& history,
@@ -351,7 +361,7 @@ private:
                     if (w == 0u) continue;
                     const int base = wi << 5;
                     if (first_allowed < 0) first_allowed = base + ctz32(w);
-                    if (w == 0xFFFFFFFFu) {
+                    if (base + 32 <= n_vocab && popcount32(w) > 4) {
                         const float* p = logits + base;
                         for (int g = 0; g < 32; g += 8) {
                             const float* q = p + g;
@@ -359,11 +369,24 @@ private:
                                             (int) (q[3] > best_v) | (int) (q[4] > best_v) | (int) (q[5] > best_v) |
                                             (int) (q[6] > best_v) | (int) (q[7] > best_v);
                             if (!any) continue;
-                            for (int b = 0; b < 8; ++b) {
-                                const float v = q[b];
-                                if (v > best_v) {
-                                    best_v = v;
-                                    best_id = base + g + b;
+                            if (w == 0xFFFFFFFFu) {
+                                for (int b = 0; b < 8; ++b) {
+                                    const float v = q[b];
+                                    if (v > best_v) {
+                                        best_v = v;
+                                        best_id = base + g + b;
+                                    }
+                                }
+                            } else {
+                                uint32_t sub = (w >> g) & 0xFFu;
+                                while (sub != 0u) {
+                                    const int b = ctz32(sub);
+                                    sub &= sub - 1u;
+                                    const float v = q[b];
+                                    if (v > best_v) {
+                                        best_v = v;
+                                        best_id = base + g + b;
+                                    }
                                 }
                             }
                         }
@@ -431,15 +454,15 @@ private:
                     if (wi == n_words - 1) w &= tail_mask;
                     if (w == 0u) continue;
                     const int base = wi << 5;
-                    if (w == 0xFFFFFFFFu) {
+                    if (heap_ready && base + 32 <= n_vocab && popcount32(w) > 4) {
                         const float* p = logits + base;
-                        if (heap_ready) {
-                            for (int g = 0; g < 32; g += 8) {
-                                const float* q = p + g;
-                                const int any = (int) (q[0] > worst) | (int) (q[1] > worst) | (int) (q[2] > worst) |
-                                                (int) (q[3] > worst) | (int) (q[4] > worst) | (int) (q[5] > worst) |
-                                                (int) (q[6] > worst) | (int) (q[7] > worst);
-                                if (!any) continue;
+                        for (int g = 0; g < 32; g += 8) {
+                            const float* q = p + g;
+                            const int any = (int) (q[0] > worst) | (int) (q[1] > worst) | (int) (q[2] > worst) |
+                                            (int) (q[3] > worst) | (int) (q[4] > worst) | (int) (q[5] > worst) |
+                                            (int) (q[6] > worst) | (int) (q[7] > worst);
+                            if (!any) continue;
+                            if (w == 0xFFFFFFFFu) {
                                 for (int b = 0; b < 8; ++b) {
                                     const float v = q[b];
                                     if (v > worst) {
@@ -449,10 +472,24 @@ private:
                                         worst = cand_.front().logit;
                                     }
                                 }
+                            } else {
+                                uint32_t sub = (w >> g) & 0xFFu;
+                                while (sub != 0u) {
+                                    const int b = ctz32(sub);
+                                    sub &= sub - 1u;
+                                    const float v = q[b];
+                                    if (v > worst) {
+                                        std::pop_heap(cand_.begin(), cand_.end(), by_logit);
+                                        cand_.back() = {v, base + g + b};
+                                        std::push_heap(cand_.begin(), cand_.end(), by_logit);
+                                        worst = cand_.front().logit;
+                                    }
+                                }
                             }
-                        } else {
-                            for (int b = 0; b < 32; ++b) consider(p[b], base + b);
                         }
+                    } else if (w == 0xFFFFFFFFu) {
+                        const float* p = logits + base;
+                        for (int b = 0; b < 32; ++b) consider(p[b], base + b);
                     } else {
                         while (w != 0u) {
                             const int b = ctz32(w);
