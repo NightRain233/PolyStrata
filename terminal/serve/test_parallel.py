@@ -1490,6 +1490,80 @@ class StrataPinWithBatch(FakeEngineCase):
         self.assertGreaterEqual(body["strata_pin"]["preempted"], 1)
         self.assertEqual(body["strata_pin"]["status"], "pinned")
 
+    def test_strata_pin_cache_mode_under_batch_no_pin_cur_and_preempt_skips(self):
+        self.start(2, more=("--pins", "--slow-prefill"))
+        room_sys = "Ephemeral room cache warmup prefix for batch engine. " * 6
+
+        # 1) Preempted mid-prefill under --batch: skips immediately without retrying or calling PIN_CUR
+        out = {}
+
+        def run_warm():
+            out["warm"] = self.post({
+                "model": "x", "max_tokens": 1,
+                "messages": [{"role": "system", "content": room_sys},
+                             {"role": "user", "content": "warmup"}],
+                "strata_pin": {"name": "room-cache-preempt", "resident": "cache", "prefill_only": True},
+            })
+
+        t = threading.Thread(target=run_warm, daemon=True)
+        t.start()
+        deadline = time.monotonic() + 10.0
+        while self.engine.progress is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertIsNotNone(self.engine.progress, "prefill warmup did not start emitting PP progress")
+        real = self.chat("urgent interactive query", max_tokens=16)
+        self.assertEqual(real["choices"][0]["message"]["content"], "ok, done.")
+        t.join(30)
+        self.assertIn("warm", out)
+        st, body = out["warm"]
+        self.assertEqual(st, 200, body)
+        self.assertEqual(body["strata_pin"]["resident"], "cache")
+        self.assertIs(body["strata_pin"]["skipped"], True)
+        self.assertEqual(body["strata_pin"]["reason"], "preempted")
+        self.assertEqual(body["strata_pin"]["preempted"], 1)
+        self.assertEqual(body["usage"]["prompt_tokens"], 0)
+        self.assertEqual(body["usage"]["total_tokens"], 0)
+
+        # 2) Idle warm completes without PIN_CUR
+        st_ok, body_ok = self.post({
+            "model": "x", "max_tokens": 16,
+            "messages": [{"role": "system", "content": "Short idle cache warm."},
+                         {"role": "user", "content": "warmup"}],
+            "strata_pin": {"name": "room-cache-ok", "resident": "cache"},
+        })
+        self.assertEqual(st_ok, 200, body_ok)
+        self.assertIs(body_ok["strata_pin"]["skipped"], False)
+        self.assertEqual(body_ok["strata_pin"]["pin_ms"], 0.0)
+        self.assertGreater(body_ok["strata_pin"]["tokens"], 0)
+        self.assertEqual(body_ok["usage"]["prompt_tokens"], body_ok["strata_pin"]["tokens"])
+
+        lines = self.log.read_text().splitlines()
+        self.assertFalse(any(l.startswith("PIN_CUR") for l in lines), lines)
+        # 3 GEN lines total: 1 preempted warm (no retry) + 1 interactive chat + 1 idle warm
+        gen_lines = [l for l in lines if l.startswith("GEN ")]
+        self.assertEqual(len(gen_lines), 3, lines)
+        self.assertEqual(sum(1 for l in gen_lines if l == gen_lines[0]), 1, lines)
+
+        # 3) While a batch decode slot is active, resident="cache" fails fast with skipped=True, reason="busy"
+        busy_out = {}
+        t_busy = threading.Thread(target=lambda: busy_out.__setitem__("chat", self.chat("LONGREPLY busy", max_tokens=64)))
+        t_busy.start()
+        deadline = time.monotonic() + 10.0
+        while not any(self.engine.slot_busy) and self.svc.real_requests_pending == 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        st_busy, body_busy = self.post({
+            "model": "x", "max_tokens": 1,
+            "messages": [{"role": "system", "content": "Short busy cache warm."},
+                         {"role": "user", "content": "warmup"}],
+            "strata_pin": {"name": "room-cache-busy", "resident": "cache"},
+        })
+        t_busy.join(30)
+        self.assertEqual(st_busy, 200, body_busy)
+        self.assertIs(body_busy["strata_pin"]["skipped"], True)
+        self.assertEqual(body_busy["strata_pin"]["reason"], "busy")
+        self.assertEqual(body_busy["usage"]["prompt_tokens"], 0)
+        self.assertIn("done.", busy_out["chat"]["choices"][0]["message"]["content"])
+
     def test_load_saved_pins_reloads_and_busy_slot_refuses_direct_pin(self):
         self.start(2, more=("--pins",))
         pins_dir = Path(self.tmp.name) / "cfg.pins"

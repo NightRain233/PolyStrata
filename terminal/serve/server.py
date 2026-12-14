@@ -527,8 +527,13 @@ def parse_strata_pin(req: dict) -> dict | None:
     resident = spec.get("resident", "ram")
     if resident == "disk":
         resident = "spill"
-    if resident not in ("ram", "spill"):
-        raise ValueError('strata_pin.resident must be "ram" or "spill"')
+    if resident not in ("ram", "spill", "cache"):
+        raise ValueError('strata_pin.resident must be "ram", "spill", or "cache"')
+    if resident == "cache":
+        if prefill_only is False:
+            raise ValueError('strata_pin.resident="cache" requires prefill_only=true')
+        if prefill_only is None:
+            prefill_only = True
     anchor = spec.get("anchor")
     if anchor is not None and not isinstance(anchor, str):
         raise ValueError("strata_pin.anchor must be a string or null")
@@ -8328,7 +8333,11 @@ class Service:
             limit_new = token_limit(req.get("max_completion_tokens"), "max_completion_tokens")
             limit_old = token_limit(req.get("max_tokens"), "max_tokens")
             explicit_zero = (limit_new == 0) or (limit_new is None and limit_old == 0)
-            pin_prefill_only = (pin_spec["prefill_only"] is True) or (pin_spec["prefill_only"] is None and explicit_zero)
+            pin_prefill_only = (
+                (pin_spec["resident"] == "cache")
+                or (pin_spec["prefill_only"] is True)
+                or (pin_spec["prefill_only"] is None and explicit_zero)
+            )
             prefix_ids = self.resolve_pin_prefix(messages, tools, kwargs, ids, anchor=pin_spec["anchor"],
                                                  has_images=bool(images))
             req["_strata_pin_resolved"] = {**pin_spec, "prefill_only": pin_prefill_only, "prefix_ids": prefix_ids}
@@ -8754,8 +8763,17 @@ class Service:
         if head is None:
             if sys_end == 0 and not tools:
                 raise ValueError("strata_pin requires a system prompt or tools prefix")
-            head = self._head_prefix_ids(messages[:sys_end], tools, kwargs, strip_inkling_effort=True)
-        n = self._lcp_len(head, ids)
+            try:
+                head = self._head_prefix_ids(messages[:sys_end], tools, kwargs, strip_inkling_effort=True)
+            except ValueError:
+                head = None
+            n = self._lcp_len(head, ids) if head else 0
+            if n < 1:
+                end = self._system_turn_end(ids)
+                if end and 1 <= end < len(ids):
+                    n = end
+        else:
+            n = self._lcp_len(head, ids)
         if n < 1:
             raise ValueError("strata_pin produced an empty static prefix")
         return list(ids[:n])
@@ -8780,16 +8798,124 @@ class Service:
         raise ValueError("this engine does not support named prefix pinning (PIN_CUR)")
 
     def pin_prefix(self, name: str, prefix_ids: list[int], resident: str = "ram", cancel=None) -> dict:
-        """Prefill `prefix_ids` and capture into named Host-RAM slot `name` (preemptible by interactive requests)."""
+        """Prefill `prefix_ids` and capture into named Host-RAM slot `name` (preemptible by interactive requests).
+
+        With `resident="cache"`, runs a single-shot fail-fast ephemeral `prefill_only` warm-up without calling
+        `PIN_CUR`: returns immediately with `skipped=True` if busy or preempted, and leaves the prefilled KV in the
+        engine's live/evictable conversation cache on completion.
+        """
 
         class _CombinedCancel:
             _fast_poll = True
 
             def __init__(self, primary, preempt):
                 self._primary, self._preempt = primary, preempt
+                self.preempted = False
 
             def is_set(self) -> bool:
-                return (self._primary is not None and self._primary.is_set()) or self._preempt.is_set()
+                if self._primary is not None and self._primary.is_set():
+                    return True
+                if self._preempt.is_set():
+                    self.preempted = True
+                    return True
+                return False
+
+        if resident == "cache":
+            if cancel is not None and cancel.is_set():
+                raise QueueCancelled("the client disconnected while waiting to warm prefix")
+
+            def _skipped(reason: str) -> dict:
+                return {
+                    "name": name,
+                    "tokens": 0,
+                    "bytes": 0,
+                    "resident": "cache",
+                    "cached_tokens": 0,
+                    "prompt_tokens": len(prefix_ids),
+                    "prompt_ms": 0.0,
+                    "pin_ms": 0.0,
+                    "preempted": 1 if reason == "preempted" else 0,
+                    "skipped": True,
+                    "reason": reason,
+                }
+
+            with contextlib.ExitStack() as stack:
+                if not self._pin_lock.acquire(blocking=False):
+                    return _skipped("busy")
+                stack.callback(self._pin_lock.release)
+
+                with self.status_lock:
+                    if self.real_requests_pending > 0 or self.pin_preempt.is_set():
+                        return _skipped("busy")
+
+                if not self.fifo.acquire(blocking=False):
+                    return _skipped("busy")
+                stack.callback(self.fifo.release)
+
+                if cancel is not None and cancel.is_set():
+                    raise QueueCancelled("the client disconnected while waiting to warm prefix")
+                if self.pin_preempt.is_set():
+                    return _skipped("preempted")
+                if getattr(self.engine, "starting", False):
+                    return _skipped("busy")
+                if not self.loaded():
+                    return _skipped("unloaded")
+
+                is_batch = bool(getattr(self.engine, "batch", 0))
+                ctl = getattr(self.engine, "ctl", None) if is_batch else None
+                if ctl is not None:
+                    if not ctl.acquire(blocking=False):
+                        return _skipped("busy")
+                    stack.callback(ctl.release)
+                    self.engine._ctl_held = True
+                    def _release_ctl_held(eng=self.engine):
+                        eng._ctl_held = False
+                    stack.callback(_release_ctl_held)
+
+                    if cancel is not None and cancel.is_set():
+                        raise QueueCancelled("the client disconnected while waiting to warm prefix")
+                    if self.pin_preempt.is_set():
+                        return _skipped("preempted")
+                if is_batch:
+                    slot_cv = getattr(self.engine, "slot_cv", None)
+                    if slot_cv is not None:
+                        with slot_cv:
+                            slot_busy = any(getattr(self.engine, "slot_busy", ()))
+                    else:
+                        slot_busy = any(getattr(self.engine, "slot_busy", ()))
+                    if slot_busy:
+                        return _skipped("busy")
+
+                t0 = time.perf_counter()
+                warm_cancel = _CombinedCancel(cancel, self.pin_preempt)
+                gen = self.engine.generate(prefix_ids, 0, {}, warm_cancel, prefill_only=True)
+                try:
+                    for _ in gen:
+                        if self.pin_preempt.is_set() or (cancel is not None and cancel.is_set()):
+                            break
+                finally:
+                    gen.close()
+                if (self.pin_preempt.is_set() or warm_cancel.preempted) and not (cancel is not None and cancel.is_set()):
+                    print(f"[strata] strata_pin '{name}' (cache): preempted by interactive request; skipping retry",
+                          flush=True)
+                    return _skipped("preempted")
+                if cancel is not None and cancel.is_set():
+                    raise QueueCancelled("the client disconnected during prefix prefill")
+                last = dict(getattr(self.engine, "last", None) or {})
+                reused = int(last.get("reused") or 0)
+                prompt_ms = float(last.get("prompt_ms") or ((time.perf_counter() - t0) * 1000.0))
+                return {
+                    "name": name,
+                    "tokens": len(prefix_ids),
+                    "bytes": 0,
+                    "resident": "cache",
+                    "cached_tokens": reused,
+                    "prompt_tokens": len(prefix_ids),
+                    "prompt_ms": round(prompt_ms, 1),
+                    "pin_ms": 0.0,
+                    "preempted": 0,
+                    "skipped": False,
+                }
 
         with self._pin_lock:
             preempted = 0
@@ -11706,61 +11832,25 @@ def make_handler(svc: Service):
             messages, validator = prepare_format(req.get("response_format"), messages, with_tools=bool(tools))
             if validator is not None and req.get("strata_mcp"):
                 raise ValueError("structured response_format with MCP is not supported")
-            svc.load()
-            limit_new = token_limit(req.get("max_completion_tokens"), "max_completion_tokens")
-            limit_old = token_limit(req.get("max_tokens"), "max_tokens")      # (both checked, whichever is used)
-            max_req = max_new = limit_new or limit_old or 0                   # 0/-1: the rest
-            # No cap of our own on the reply's length when logprobs are asked for: the reply is already bounded by
-            # max_tokens (by the rest of the context when it is not sent), which is the only bound OpenAI and vLLM
-            # put on it either.  A reply that is not streamed does hold every entry (its token, bytes and up to 20
-            # alternatives) until it ends, so a long one holds a lot: streaming hands each entry out with its chunk.
-            refuse_for_split(svc.engine, req)                 # (before the batch-slot rule below: its message would say to run without --parallel)
-            if top_logprobs(req) is not None and batch_slots_on(svc.engine) and max_req != 1:
-                # --parallel/--batch: a slot's "BT <slot> <id>" lines carry no LP line, and the batched loop never
-                # calls emit_lp_line (src/program/generate.cpp); an admission -- a max_tokens 1 request -- is read
-                # as GEN 1, which does write them.  Past that one token a reply would hold entries for a prefix
-                # only, which a client cannot tell from the model's own answer, so the longer one is refused.
-                raise ValueError('logprobs is available with "parallel" (batch slots) only for max_tokens 1; '
-                                 'run the server without "--parallel" for longer replies')
-            n_vocab = len(getattr(svc.tok, "tokens", ())) or None
-            if top_logprobs(req) is not None and n_vocab:
-                # emit_lp_line indexes the logits row with each named id as given, so an id past the vocabulary
-                # would read out of bounds: refused here, before anything is sent
-                bad = [i for i in allowed_ids(req) if i >= n_vocab]
-                if bad:
-                    raise ValueError(f"allowed_token_ids: {bad[0]} is outside the vocabulary "
-                                     f"(0..{n_vocab - 1})")
-            bias_api.validate_request(req, svc.engine, len(getattr(svc.tok, "tokens", ())) or None)
-            use_mcp = req.get("strata_mcp") is True and svc.mcp is not None      # the request's opt-in (serve/mcp.py)
-            own = {t.get("name") for t in tools or [] if isinstance(t, dict)}   # #592: a second line of defence
-            if use_mcp:
-                if not self._own_page("MCP tools can be used"):   # tools run with the user's rights on this PC
-                    return
-                svc.mcp.wait(10)                                  # servers still starting (only right after start)
-                extra = svc.mcp.template_tools(exclude=own)       # the request's own tools win a name clash
-                use_mcp = bool(extra)
-                tools = (tools or []) + extra or None
-            if force and use_mcp:
-                raise ValueError("a forced tool_choice with MCP tools is not supported")
-            svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
-            stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
-            check_request_sampling(req)                       # ... and a sampling field of the wrong type
-            cancel = self.cancel                             # watched since _post() (#430 #431 #1999)
-            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
-            pin_resolved = req.pop("_strata_pin_resolved", None)
-            _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
-            if pin_resolved is not None and pin_resolved["prefill_only"]:
-                pin_info = svc.pin_prefix(pin_resolved["name"], pin_resolved["prefix_ids"],
-                                          resident=pin_resolved["resident"], cancel=cancel)
+
+            def _pin_prefill_chunks(pin_info):
                 cid = "chatcmpl-" + uuid.uuid4().hex[:24]
                 created = int(time.time())
                 model = svc.model_for(req)
-                usage = {
-                    "prompt_tokens": pin_info["prompt_tokens"],
-                    "completion_tokens": 0,
-                    "total_tokens": pin_info["prompt_tokens"],
-                    "prompt_tokens_details": {"cached_tokens": pin_info["cached_tokens"]},
-                }
+                if pin_info.get("skipped"):
+                    usage = {
+                        "prompt_tokens": 0,
+                        "completion_tokens": 0,
+                        "total_tokens": 0,
+                        "prompt_tokens_details": {"cached_tokens": 0},
+                    }
+                else:
+                    usage = {
+                        "prompt_tokens": pin_info["prompt_tokens"],
+                        "completion_tokens": 0,
+                        "total_tokens": pin_info["prompt_tokens"],
+                        "prompt_tokens_details": {"cached_tokens": pin_info["cached_tokens"]},
+                    }
 
                 def pin_chunks():
                     yield {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
@@ -11770,26 +11860,100 @@ def make_handler(svc: Service):
                            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
                            "usage": usage, "strata_pin": pin_info}
 
-                chunks = self._capture(pin_chunks(), "openai")
+                return self._capture(pin_chunks(), "openai")
+
+            cancel = self.cancel                             # watched since _post() (#430 #431 #1999)
+            use_mcp = False
+            chunks = None
+            if pin_spec is not None and pin_spec["resident"] == "cache":
+                skip_reason = None
+                if getattr(svc.engine, "starting", False):
+                    skip_reason = "busy"
+                elif not svc.loaded():
+                    skip_reason = "unloaded"
+                elif getattr(svc.engine, "max_context", 0) <= 0 and getattr(svc.engine, "known_ctx", 0) <= 0:
+                    skip_reason = "busy"
+                if skip_reason is not None:
+                    chunks = _pin_prefill_chunks({
+                        "name": pin_spec["name"],
+                        "tokens": 0,
+                        "bytes": 0,
+                        "resident": "cache",
+                        "cached_tokens": 0,
+                        "prompt_tokens": 0,
+                        "prompt_ms": 0.0,
+                        "pin_ms": 0.0,
+                        "preempted": 0,
+                        "skipped": True,
+                        "reason": skip_reason,
+                    })
             else:
-                pin_info = None
-                if pin_resolved is not None:
+                svc.load()
+            if chunks is None:
+                limit_new = token_limit(req.get("max_completion_tokens"), "max_completion_tokens")
+                limit_old = token_limit(req.get("max_tokens"), "max_tokens")      # (both checked, whichever is used)
+                max_req = max_new = limit_new or limit_old or 0                   # 0/-1: the rest
+                # No cap of our own on the reply's length when logprobs are asked for: the reply is already bounded by
+                # max_tokens (by the rest of the context when it is not sent), which is the only bound OpenAI and vLLM
+                # put on it either.  A reply that is not streamed does hold every entry (its token, bytes and up to 20
+                # alternatives) until it ends, so a long one holds a lot: streaming hands each entry out with its chunk.
+                refuse_for_split(svc.engine, req)                 # (before the batch-slot rule below: its message would say to run without --parallel)
+                if top_logprobs(req) is not None and batch_slots_on(svc.engine) and max_req != 1:
+                    # --parallel/--batch: a slot's "BT <slot> <id>" lines carry no LP line, and the batched loop never
+                    # calls emit_lp_line (src/program/generate.cpp); an admission -- a max_tokens 1 request -- is read
+                    # as GEN 1, which does write them.  Past that one token a reply would hold entries for a prefix
+                    # only, which a client cannot tell from the model's own answer, so the longer one is refused.
+                    raise ValueError('logprobs is available with "parallel" (batch slots) only for max_tokens 1; '
+                                     'run the server without "--parallel" for longer replies')
+                n_vocab = len(getattr(svc.tok, "tokens", ())) or None
+                if top_logprobs(req) is not None and n_vocab:
+                    # emit_lp_line indexes the logits row with each named id as given, so an id past the vocabulary
+                    # would read out of bounds: refused here, before anything is sent
+                    bad = [i for i in allowed_ids(req) if i >= n_vocab]
+                    if bad:
+                        raise ValueError(f"allowed_token_ids: {bad[0]} is outside the vocabulary "
+                                         f"(0..{n_vocab - 1})")
+                bias_api.validate_request(req, svc.engine, len(getattr(svc.tok, "tokens", ())) or None)
+                use_mcp = req.get("strata_mcp") is True and svc.mcp is not None      # the request's opt-in (serve/mcp.py)
+                own = {t.get("name") for t in tools or [] if isinstance(t, dict)}   # #592: a second line of defence
+                if use_mcp:
+                    if not self._own_page("MCP tools can be used"):   # tools run with the user's rights on this PC
+                        return
+                    svc.mcp.wait(10)                                  # servers still starting (only right after start)
+                    extra = svc.mcp.template_tools(exclude=own)       # the request's own tools win a name clash
+                    use_mcp = bool(extra)
+                    tools = (tools or []) + extra or None
+                if force and use_mcp:
+                    raise ValueError("a forced tool_choice with MCP tools is not supported")
+                svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
+                stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
+                check_request_sampling(req)                       # ... and a sampling field of the wrong type
+                ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
+                pin_resolved = req.pop("_strata_pin_resolved", None)
+                _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
+                if pin_resolved is not None and pin_resolved["prefill_only"]:
                     pin_info = svc.pin_prefix(pin_resolved["name"], pin_resolved["prefix_ids"],
                                               resident=pin_resolved["resident"], cancel=cancel)
-                run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
-                                   {t["name"] for t in extra}) if use_mcp else None
-                base_chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run, force=force)
-                if pin_info is not None:
-                    def with_pin(src):
-                        for c in src:
-                            if isinstance(c, dict) and c.get("usage") is not None:
-                                c = {**c, "strata_pin": pin_info}
-                            yield c
-                    base_chunks = with_pin(base_chunks)
-                chunks = base_chunks
-                if validator is not None:
-                    chunks = structured_chunks(chunks, validator)
-                chunks = self._capture(chunks, "openai")
+                    chunks = _pin_prefill_chunks(pin_info)
+                else:
+                    pin_info = None
+                    if pin_resolved is not None:
+                        pin_info = svc.pin_prefix(pin_resolved["name"], pin_resolved["prefix_ids"],
+                                                  resident=pin_resolved["resident"], cancel=cancel)
+                    run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
+                                       {t["name"] for t in extra}) if use_mcp else None
+                    base_chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run, force=force)
+                    if pin_info is not None:
+                        def with_pin(src):
+                            for c in src:
+                                if isinstance(c, dict) and c.get("usage") is not None:
+                                    c = {**c, "strata_pin": pin_info}
+                                yield c
+                        base_chunks = with_pin(base_chunks)
+                    chunks = base_chunks
+                    if validator is not None:
+                        chunks = structured_chunks(chunks, validator)
+                    chunks = self._capture(chunks, "openai")
             if not req.get("stream"):
                 return self._json(200, openai_collect(chunks))
             self._sse()
