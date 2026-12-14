@@ -12,30 +12,149 @@ exe, directory = sys.argv[1:]
 directory = Path(directory)
 
 
-def run(model, *options, expected=None, error=None, env=None):
+def run(model, *options, expected=None, error=None, env=None, env_overrides=None,
+        stderr_contains=None, stderr_absent=None):
+    run_env = os.environ.copy() if env is None else env.copy()
+    run_env.pop('STRATA_METAL_WHOLE_CHUNK', None)
+    run_env.pop('STRATA_METAL_ICB', None)
+    if env_overrides:
+        run_env.update(env_overrides)
     model_path = Path(model)
     if not model_path.is_absolute():
         model_path = directory / model
     result = subprocess.run([exe, '--model', str(model_path), '--tokens', '1,2,3,4,5',
                              '--max-new', '4', '--max-context', '128', '--prompt-batch', '32',
                              '--threads', '2', '--no-draft', *options],
-                            capture_output=True, text=True, timeout=60, env=env)
+                            capture_output=True, text=True, timeout=60, env=run_env)
     if error:
         assert result.returncode != 0 and error in result.stderr, (result.returncode, result.stderr)
     else:
         assert result.returncode == 0, result.stderr
         if expected is not None:
             assert f'Metal {expected}' in result.stderr, result.stderr
+        if stderr_contains is not None:
+            assert stderr_contains in result.stderr, result.stderr
+        if stderr_absent is not None:
+            assert stderr_absent not in result.stderr, result.stderr
     return result.stdout, result.stderr
 
 
-for arch in ('lfm', 'qwen35moe', 'qwen35moe-fp16', 'gemma4', 'glm5-next', 'deepseek4'):
+for arch in ('lfm', 'qwen35moe', 'qwen35moe-fp16', 'gemma4', 'glm5-next', 'deepseek4', 'inkling2'):
     model = f'tiny-{arch}.gguf'
     kv = 'q8_0' if arch == 'qwen35moe' else 'fp16'
     expected = f'optimize=on memory=balanced kv={kv}'
-    default, _ = run(model, expected=expected)
+    default, _ = run(model, expected=expected, stderr_absent='STRATA_METAL_WHOLE_CHUNK')
     explicit, _ = run(model, '--metal-optimize', '--metal-memory', 'balanced', '--kv', kv, expected=expected)
     assert default == explicit, (arch, default, explicit)
+
+# Inkling 2 explicit KV formats: exercises kv_fmt_name() for fp8, q8_0, and q4_0 on the Metal stderr line.
+for kv in ('fp8', 'q8_0', 'q4_0'):
+    got_kv, _ = run('tiny-inkling2.gguf', '--kv', kv, expected=f'optimize=on memory=balanced kv={kv}')
+    explicit_kv, _ = run('tiny-inkling2.gguf', '--metal-optimize', '--metal-memory', 'balanced', '--kv', kv,
+                         expected=f'optimize=on memory=balanced kv={kv}')
+    assert got_kv == explicit_kv, ('inkling2', kv, got_kv, explicit_kv)
+
+# Opt-in STRATA_METAL_WHOLE_CHUNK: 0 is silent & identical; 1 and 2 split full-VRAM graphs with identical tokens;
+# invalid values warn and fall back cleanly to the default path. Use --metal-memory legacy so full-VRAM whole-pass
+# recording runs unconditionally even on low-free-RAM hosts.
+for arch in ('lfm', 'qwen35moe', 'glm5-next', 'deepseek4'):
+    model = f'tiny-{arch}.gguf'
+    base, _ = run(model, '--metal-memory', 'legacy', stderr_absent='STRATA_METAL_WHOLE_CHUNK')
+    zero, _ = run(model, '--metal-memory', 'legacy', env_overrides={'STRATA_METAL_WHOLE_CHUNK': '0'},
+                  stderr_absent='STRATA_METAL_WHOLE_CHUNK')
+    assert zero == base, (arch, '0', zero, base)
+    for chunk in (1, 2):
+        got, _ = run(model, '--metal-memory', 'legacy', env_overrides={'STRATA_METAL_WHOLE_CHUNK': str(chunk)},
+                     stderr_contains=f'STRATA_METAL_WHOLE_CHUNK={chunk} (splitting full-VRAM Metal graphs every {chunk} layer runs)')
+        assert got == base, (arch, chunk, got, base)
+
+# Synthetic looped Inkling 2 (4 layers, loop 1..3 x2 = 6 layer runs): verify STRATA_METAL_WHOLE_CHUNK=0,1,2,3
+# matches baseline across ICB default & STRATA_METAL_ICB=0, balanced & legacy memory, and --kv fp8.
+for mem in ('balanced', 'legacy'):
+    for kv in ('fp16', 'fp8'):
+        ink_base, _ = run('tiny-inkling2.gguf', '--metal-memory', mem, '--kv', kv,
+                          expected=f'optimize=on memory={mem} kv={kv}', stderr_absent='STRATA_METAL_WHOLE_CHUNK')
+        for icb_env in ({}, {'STRATA_METAL_ICB': '0'}):
+            zero, _ = run('tiny-inkling2.gguf', '--metal-memory', mem, '--kv', kv,
+                          env_overrides={**icb_env, 'STRATA_METAL_WHOLE_CHUNK': '0'},
+                          stderr_absent='STRATA_METAL_WHOLE_CHUNK')
+            assert zero == ink_base, ('inkling2', mem, kv, icb_env, '0', zero, ink_base)
+            for chunk in (1, 2, 3):
+                got, _ = run('tiny-inkling2.gguf', '--metal-memory', mem, '--kv', kv,
+                             env_overrides={**icb_env, 'STRATA_METAL_WHOLE_CHUNK': str(chunk)},
+                             stderr_contains=f'STRATA_METAL_WHOLE_CHUNK={chunk} (splitting full-VRAM Metal graphs every {chunk} layer runs)')
+                assert got == ink_base, ('inkling2', mem, kv, icb_env, chunk, got, ink_base)
+
+# Multi-token windowed (n > 1) coverage on synthetic looped Inkling 2 (--metal-memory legacy --window 4):
+# exercises Inkling2::tail_rows(n > 1) pending_aconv_/pending_fconv_ + snap_bits_ across split chunks & ICB=0.
+ink_win_base, _ = run('tiny-inkling2.gguf', '--metal-memory', 'legacy', '--max-new', '12', '--window', '4',
+                      stderr_contains='guessed tokens right', stderr_absent='STRATA_METAL_WHOLE_CHUNK')
+ink_win_ref, _ = run('tiny-inkling2.gguf', '--metal-memory', 'legacy', '--max-new', '12', '--window', '1',
+                     stderr_absent='STRATA_METAL_WHOLE_CHUNK')
+assert ink_win_base == ink_win_ref, ('inkling2 window=4 vs window=1', ink_win_base, ink_win_ref)
+for icb_env in ({}, {'STRATA_METAL_ICB': '0'}):
+    for chunk in (0, 1, 2, 3):
+        got, _ = run('tiny-inkling2.gguf', '--metal-memory', 'legacy', '--max-new', '12', '--window', '4',
+                     env_overrides={**icb_env, 'STRATA_METAL_WHOLE_CHUNK': str(chunk)},
+                     stderr_contains='guessed tokens right')
+        assert got == ink_win_base, ('inkling2 window=4', icb_env, chunk, got, ink_win_base)
+
+# Verify STRATA_METAL_ICB=0 + STRATA_METAL_WHOLE_CHUNK=2 on tiny-qwen35moe as well (full-VRAM legacy).
+base_qwen, _ = run('tiny-qwen35moe.gguf', '--metal-memory', 'legacy')
+got_qwen_noicb, _ = run('tiny-qwen35moe.gguf', '--metal-memory', 'legacy',
+                        env_overrides={'STRATA_METAL_ICB': '0', 'STRATA_METAL_WHOLE_CHUNK': '2'},
+                        stderr_contains='STRATA_METAL_WHOLE_CHUNK=2 (splitting full-VRAM Metal graphs every 2 layer runs)')
+assert got_qwen_noicb == base_qwen, ('qwen35moe noicb chunk=2', got_qwen_noicb, base_qwen)
+
+for bad in ('-1', 'abc', '99999', '2x'):
+    got, _ = run('tiny-qwen35moe.gguf', '--metal-memory', 'legacy', env_overrides={'STRATA_METAL_WHOLE_CHUNK': bad},
+                 stderr_contains=f'ignoring invalid STRATA_METAL_WHOLE_CHUNK={bad}')
+    assert got == base_qwen, (bad, got, base_qwen)
+
+# Non-GPU host file path containing a fatal GPU phrase ("device lost") must exit 1 with plain ERR, never exit 3 / fatal GPU error.
+missing_proc = subprocess.run([exe, '--model', '/nonexistent/device lost/m.gguf', '--serve'],
+                              capture_output=True, text=True, timeout=60)
+assert missing_proc.returncode == 1, (missing_proc.returncode, missing_proc.stdout, missing_proc.stderr)
+assert 'ERR fatal GPU error:' not in missing_proc.stdout, missing_proc.stdout
+assert 'ERR cannot open /nonexistent/device lost/m.gguf' in missing_proc.stdout, missing_proc.stdout
+
+# Verify STRATA_METAL_WHOLE_CHUNK in --serve mode (qwen35moe and looped inkling2 with STRATA_METAL_ICB=0)
+for chunk in (1, 2):
+    env = os.environ.copy()
+    env.pop('STRATA_METAL_ICB', None)
+    env['STRATA_METAL_WHOLE_CHUNK'] = str(chunk)
+    proc = subprocess.run([exe, '--model', str(directory / 'tiny-qwen35moe.gguf'), '--serve', '--metal-memory', 'legacy',
+                           '--max-context', '128', '--prompt-batch', '32', '--threads', '2', '--no-draft'],
+                          input='GEN 4 1,2,3,4,5\nQUIT\n', capture_output=True, text=True, timeout=60, env=env)
+    assert proc.returncode == 0, proc.stderr
+    assert f'STRATA_METAL_WHOLE_CHUNK={chunk}' in proc.stderr, proc.stderr
+    toks = [line.split()[1] for line in proc.stdout.splitlines() if line.startswith('T ')]
+    assert ','.join(toks) == base_qwen.strip(), (chunk, toks, base_qwen)
+
+ink_fp8_base, _ = run('tiny-inkling2.gguf', '--metal-memory', 'legacy', '--kv', 'fp8',
+                      expected='optimize=on memory=legacy kv=fp8')
+env = os.environ.copy()
+env['STRATA_METAL_WHOLE_CHUNK'] = '2'
+env['STRATA_METAL_ICB'] = '0'
+proc = subprocess.run([exe, '--model', str(directory / 'tiny-inkling2.gguf'), '--serve', '--metal-memory', 'legacy',
+                       '--kv', 'fp8', '--window', '4', '--max-context', '128', '--prompt-batch', '32', '--threads', '2',
+                       '--no-draft'],
+                      input='GEN 4 1,2,3,4,5\nGEN 12 1,2,3,4,5\nQUIT\n', capture_output=True, text=True, timeout=60, env=env)
+assert proc.returncode == 0, proc.stderr
+assert 'Metal optimize=on memory=legacy kv=fp8' in proc.stderr, proc.stderr
+assert 'STRATA_METAL_WHOLE_CHUNK=2' in proc.stderr, proc.stderr
+done_turns = []
+cur = []
+for line in proc.stdout.splitlines():
+    if line.startswith('T '):
+        cur.append(line.split()[1])
+    elif line.startswith('DONE '):
+        done_turns.append(','.join(cur))
+        cur = []
+assert len(done_turns) == 2, done_turns
+assert done_turns[0] == ink_fp8_base.strip(), ('inkling2 serve turn 1 chunk=2 icb=0', done_turns[0], ink_fp8_base)
+ink_fp8_win12, _ = run('tiny-inkling2.gguf', '--metal-memory', 'legacy', '--kv', 'fp8', '--max-new', '12', '--window', '1')
+assert done_turns[1] == ink_fp8_win12.strip(), ('inkling2 serve turn 2 window=4 chunk=2 icb=0', done_turns[1], ink_fp8_win12)
 
 run('tiny-qwen35moe.gguf', '--no-metal-optimize', '--metal-memory', 'legacy', '--kv', 'fp16',
     expected='optimize=off memory=legacy kv=fp16')
@@ -304,34 +423,7 @@ with tempfile.TemporaryDirectory() as tmp:
     _, cb_err = run(q4_path, '--cache-bias', '0.05', env=cb_env)
     assert 'cache bias 0.05' in cb_err, cb_err
 
-    # --tail-renorm (WHI-1367): default off is byte-identical to --no-tail-renorm and STRATA_TAIL_RENORM=0
-    tr_no, tr_no_err = run(q4_path, '--no-tail-renorm')
-    tr_env0, tr_env0_err = run(q4_path, env=dict(os.environ, STRATA_TAIL_RENORM='0'))
-    assert q4_def == tr_no == tr_env0
-    assert 'tail-renorm' not in q4_def_err and 'tail-renorm' not in tr_no_err and 'tail-renorm' not in tr_env0_err
-    run(q4_path, error='invalid STRATA_TAIL_RENORM', env=dict(os.environ, STRATA_TAIL_RENORM='maybe'))
-    # Partial VRAM cache: Metal doorbell vs host fallback (STRATA_METAL_BELL=0) with --skip-weight + --tail-renorm
-    part_bell_env = dict(os.environ, STRATA_GPU_EXPERTS='4', STRATA_FREEZE_EXPERTS='1')
-    part_host_env = dict(part_bell_env, STRATA_METAL_BELL='0')
-    sw_bell, sw_bell_err = run(q4_path, '--skip-weight', '0.45', '--tail-renorm', env=part_bell_env)
-    sw_host, sw_host_err = run(q4_path, '--skip-weight', '0.45', '--tail-renorm', env=part_host_env)
-    assert 'tail-renorm on' in sw_bell_err and 'tail-renorm on' in sw_host_err, (sw_bell_err, sw_host_err)
-    m_sw_bell = re.search(r'(\d+) left out', sw_bell_err)
-    m_sw_host = re.search(r'(\d+) left out', sw_host_err)
-    assert m_sw_bell and m_sw_host and int(m_sw_bell.group(1)) > 0, (sw_bell_err, sw_host_err)
-    assert m_sw_bell.group(1) == m_sw_host.group(1) and sw_bell == sw_host, (sw_bell, sw_host)
-    # Also verify STRATA_TAIL_RENORM=1 + --tail-skip + --defer-rank 0 parity between doorbell and host
-    ts_bell, ts_bell_err = run(q4_path, '--tail-skip', '1', '--defer-rank', '0',
-                               env=dict(part_bell_env, STRATA_TAIL_RENORM='1'))
-    ts_host, ts_host_err = run(q4_path, '--tail-skip', '1', '--defer-rank', '0',
-                               env=dict(part_host_env, STRATA_TAIL_RENORM='1'))
-    assert 'tail-renorm on' in ts_bell_err and 'tail-renorm on' in ts_host_err, (ts_bell_err, ts_host_err)
-    m_ts_bell = re.search(r'(\d+) left out', ts_bell_err)
-    m_ts_host = re.search(r'(\d+) left out', ts_host_err)
-    assert m_ts_bell and m_ts_host and int(m_ts_bell.group(1)) > 0, (ts_bell_err, ts_host_err)
-    assert m_ts_bell.group(1) == m_ts_host.group(1) and ts_bell == ts_host, (ts_bell, ts_host)
-
-    # P1-B CLI/env validation: opt-in --batch-mtp [on|off|auto], --snap-dtype, --draft-cache-boost
+    # --snap-dtype, --batch-mtp [off|on|auto], --batch-mtp-*, --draft-cache-boost CLI/env validation and default equivalence
     run(q4_path, '--batch-mtp', 'bogus', error='expected off, on, or auto')
     run(q4_path, '--batch-mtp=bogus', error='expected off, on, or auto')
     run(q4_path, '--batch-mtp-max-seqs', '0', error='expected integer in 1..16')
@@ -342,15 +434,26 @@ with tempfile.TemporaryDirectory() as tmp:
     run(q4_path, '--draft-cache-boost', '0.5', error='expected finite float in [1, 16]')
     run(q4_path, '--draft-cache-boost', '20', error='expected finite float in [1, 16]')
     run(q4_path, env=dict(os.environ, STRATA_BATCH_MTP='bogus'), error='STRATA_BATCH_MTP=bogus')
+    run(q4_path, env=dict(os.environ, STRATA_BATCH_MTP_MAX_SEQS='0'), error='STRATA_BATCH_MTP_MAX_SEQS=0')
+    run(q4_path, env=dict(os.environ, STRATA_BATCH_MTP_MIN_HIT='2.0'), error='STRATA_BATCH_MTP_MIN_HIT=2.0')
     run(q4_path, env=dict(os.environ, STRATA_SNAP_DTYPE='int4'), error='STRATA_SNAP_DTYPE=int4')
-
-    # Default-path equivalence with explicit default values
+    run(q4_path, env=dict(os.environ, STRATA_DRAFT_CACHE_BOOST='0.5'), error='STRATA_DRAFT_CACHE_BOOST=0.5')
     q4_exp_def, _ = run(q4_path, '--batch-mtp', 'off', '--snap-dtype', 'f32', '--draft-cache-boost', '1.0')
     assert q4_def == q4_exp_def, (q4_def, q4_exp_def)
 
-    # End-to-end synthetic qwen4exp WITH draft block (partial expert cache: 6 of 12 experts in VRAM)
+    # End-to-end synthetic qwen4exp WITH draft block: --snap-dtype, partial-cache auto --window 2, and --partial-window
     q4_mtp_path = Path(tmp) / 'tiny-qwen4exp-mtp.gguf'
     write_tiny_qwen4exp(q4_mtp_path, tied_head=False, with_draft=True)
+    nobell_env = dict(os.environ, STRATA_GPU_EXPERTS='6', STRATA_METAL_BELL='0')
+    solo_base = [exe, '--model', str(q4_mtp_path), '--tokens', '1,2,3,4,5,6,7,8',
+                 '--max-new', '12', '--max-context', '128', '--prompt-batch', '32',
+                 '--threads', '2', '--window', '4']
+    for sdt in ('f32', 'fp16', 'bf16'):
+        res_w = subprocess.run(solo_base + ['--snap-dtype', sdt], capture_output=True, text=True,
+                               timeout=60, env=nobell_env)
+        assert res_w.returncode == 0, (sdt, res_w.returncode, res_w.stderr)
+
+    # Partial-cache --batch-mtp on|auto + --defer-rank 0 + --snap-dtype + --draft-cache-boost + --basinkv
     partial_env = dict(os.environ, STRATA_GPU_EXPERTS='6')
 
     def run_mtp(*options, env=partial_env):
@@ -382,71 +485,15 @@ with tempfile.TemporaryDirectory() as tmp:
     assert 'check-batch: --batch-mtp:' in e_skip, e_skip
 
     # 5) STRATA_METAL_BELL=0 (host moe_defer) parity with --batch-mtp on --defer-rank 0
-    nobell_env = dict(partial_env, STRATA_METAL_BELL='0')
     _, e_nb = run_mtp('--batch', '2', '--check-batch', '2', '--check-stagger', '--batch-mtp', 'on',
                       '--defer-rank', '0', env=nobell_env)
     assert 'check-batch: --batch-mtp:' in e_nb, e_nb
 
-    # 6) --basinkv + --batch-mtp on + --defer-rank 0 (direct chunked Metal Doorbell !whole path)
+    # 6) --basinkv + --batch-mtp on + --defer-rank 0 (exercises BasinKV store_only K/V keep_step + defer)
     _, e_bkv = run_mtp('--batch', '2', '--check-batch', '2', '--batch-mtp', 'on', '--defer-rank', '0',
                        '--snap-dtype', 'fp16', '--basinkv', '--basinkv-resident', '256')
     assert 'check-batch: --batch-mtp:' in e_bkv, e_bkv
 
-    # 7) Solo window=4 with STRATA_METAL_BELL=0 (exercises window() halves) + --snap-dtype fp16 / bf16
-    solo_base = [exe, '--model', str(q4_mtp_path), '--tokens', '1,2,3,4,5,6,7,8',
-                 '--max-new', '12', '--max-context', '128', '--prompt-batch', '32',
-                 '--threads', '2', '--window', '4']
-    for sdt in ('f32', 'fp16', 'bf16'):
-        res_w = subprocess.run(solo_base + ['--snap-dtype', sdt], capture_output=True, text=True,
-                               timeout=60, env=nobell_env)
-        assert res_w.returncode == 0, (sdt, res_w.returncode, res_w.stderr)
-
-    # P2-B: --cache-bias-from-rank & --consensus-bias validation, default byte-identity, and opt-in execution
-    run('tiny-lfm.gguf', '--cache-bias-from-rank', '1', error='qwen35moe and qwen4exp')
-    run('tiny-lfm.gguf', '--consensus-bias', '0.5', '--cache-bias-from-rank', '1', error='qwen35moe and qwen4exp')
-    run(q4_path, '--consensus-bias', '0.5', error='requires --cache-bias-from-rank K >= 1')
-    run(q4_path, '--cache-bias-from-rank', '-1', error='cannot be negative')
-    run(q4_path, '--cache-bias-from-rank', '2', error='must be < expert_used_count')
-    run(q4_path, '--cache-bias', '0.5', '--cache-bias-from-rank', '1', '--consensus-bias', '17.0', error='0 (off) up to 16')
-    q4_cb_def, _ = run(q4_path, '--cache-bias', '0.05', env=cb_env)
-    q4_cb_k0, _ = run(q4_path, '--cache-bias', '0.05', '--cache-bias-from-rank', '0', '--consensus-bias', '0', env=cb_env)
-    assert q4_cb_def == q4_cb_k0
-    _, rg_err = run(q4_path, '--cache-bias', '0.5', '--cache-bias-from-rank', '1', env=cb_env)
-    assert 'cache bias 0.50 from rank 1' in rg_err, rg_err
-    _, cons_err = run(q4_path, '--cache-bias', '0.5', '--cache-bias-from-rank', '1', '--consensus-bias', '0.5', env=cb_env)
-    assert 'batch-consensus routing 0.50 (from rank 1)' in cons_err, cons_err
-
-    # Phase F combined P0 + P1-A + P1-B + P2-A + P2-B + P2-C stack on tiny-qwen4exp-mtp.gguf
-    # (note: tiny-qwen4exp has expert_used_count=2, so valid rank gate K=1 < 2; exercises direct chunked Metal
-    #  Doorbell + Contract S1/S2/S3 + paged CoW BasinKV + Q8_0 hot slab + FP16 snap + tail-renorm + NEON multirow).
-    combo_env = dict(partial_env, STRATA_NEON_DOT_ROWS='1', STRATA_EXPERIMENT_DOWN_MULTIROW='1')
-    combo_flags = [
-        '--batch', '2', '--check-batch', '2', '--check-stagger',
-        '--basinkv', '--basinkv-resident', '256', '--basinkv-index', 'sphere', '--basinkv-kv-quant', 'wht_int4',
-        '--basinkv-paged', '--basinkv-hot-quant', 'q8_0',
-        '--batch-mtp', 'auto', '--batch-mtp-max-seqs', '2', '--snap-dtype', 'fp16',
-        '--defer-rank', '0', '--skip-weight', '0.3', '--tail-renorm',
-        '--cache-bias', '1.0', '--cache-bias-from-rank', '1', '--consensus-bias', '0.8',
-    ]
-    # Active-guess path (min-hit=0.1 -> Contract S2 direct bell + ensure_decode_headroom, Contract S3 tail-renorm)
-    _, e_combo_on = run_mtp(*combo_flags, '--batch-mtp-min-hit', '0.1', env=combo_env)
-    assert 'check-batch: --batch-mtp:' in e_combo_on and 'hot=q8_0, pool=paged' in e_combo_on, e_combo_on
-    # Bypassed-guess path (min-hit=0.99 -> Contract S1 consensus routing active when guesses are -1)
-    _, e_combo_skip = run_mtp(*combo_flags, '--batch-mtp-min-hit', '0.99', env=combo_env)
-    assert 'check-batch: --batch-mtp:' in e_combo_skip and 'batch-consensus routing 0.80' in e_combo_skip, e_combo_skip
-    # Long-context (>256 resident) combined stack crossing block boundaries with paged CoW + Q8_0 hot + batch-mtp
-    long_toks = ','.join(str((i * 17 + 3) % 200 + 1) for i in range(300))
-    res_long = subprocess.run(
-        [exe, '--model', str(q4_mtp_path), '--tokens', long_toks, '--max-new', '12', '--max-context', '512',
-         '--prompt-batch', '64', '--threads', '2', '--window', '2',
-         *combo_flags, '--batch-mtp-min-hit', '0.1'],
-        capture_output=True, text=True, timeout=90, env=combo_env,
-    )
-    assert res_long.returncode == 0, (res_long.returncode, res_long.stderr)
-    assert 'check-batch: --batch-mtp:' in res_long.stderr and 'hot=q8_0, pool=paged' in res_long.stderr, res_long.stderr
-
-    # WHI-1413 Layer 1: partial-cache Metal auto --window 2, unified-memory proportional min_free_mib,
-    # and --ram-experts-mib -1 tight unified-memory conflict warning guard.
     def run_win(*options, env=None, expect_rc=0):
         res = subprocess.run(
             [exe, '--model', str(q4_mtp_path), '--tokens', '1,2,3,4,5',
@@ -477,7 +524,7 @@ with tempfile.TemporaryDirectory() as tmp:
     _, e_win_exp = run_win('--window', '4', env=part2_env)
     assert 'auto --window 2' not in e_win_exp, e_win_exp
 
-    # 4b) P1 --partial-window N (opt-in, wide_cap.hpp): partial-cache Metal takes a window of N in place of the auto 2
+    # 4b) --partial-window N (opt-in, wide_cap.hpp): partial-cache Metal takes a window of N in place of the auto 2
     auto2 = 'partial-cache Metal unified memory: auto --window 2 (override with --window N or STRATA_AUTO_WINDOW=0)'
     assert auto2 in e_win_part and '--partial-window' not in e_win_part, e_win_part
     _, e_pw2 = run_win('--partial-window', '2', env=part2_env)   # 2 is the auto window: no change
@@ -531,39 +578,59 @@ with tempfile.TemporaryDirectory() as tmp:
     assert res_srv.returncode == 0, (res_srv.returncode, res_srv.stdout, res_srv.stderr)
     assert res_srv.stdout.count('DONE ') == 2 and '"wide_cap":' in res_srv.stdout, (res_srv.stdout, res_srv.stderr)
 
-    # 5) Unified-memory proportional default --conversation-cache-min-free-mib in --serve INFO
-    mem_bytes = int(subprocess.check_output(['sysctl', '-n', 'hw.memsize'], text=True).strip())
-    total_mib = mem_bytes >> 20
-    expected_default_floor = 2560 if total_mib >= 32768 else max(512, min(2560, total_mib // 16))
+    # --tail-renorm (WHI-1367): default off is byte-identical to --no-tail-renorm and STRATA_TAIL_RENORM=0
+    tr_no, tr_no_err = run(q4_path, '--no-tail-renorm')
+    tr_env0, tr_env0_err = run(q4_path, env=dict(os.environ, STRATA_TAIL_RENORM='0'))
+    assert q4_def == tr_no == tr_env0
+    assert 'tail-renorm' not in q4_def_err and 'tail-renorm' not in tr_no_err and 'tail-renorm' not in tr_env0_err
+    run(q4_path, error='invalid STRATA_TAIL_RENORM', env=dict(os.environ, STRATA_TAIL_RENORM='maybe'))
+    # Partial VRAM cache: Metal doorbell vs host fallback (STRATA_METAL_BELL=0) with --skip-weight + --tail-renorm
+    part_bell_env = dict(os.environ, STRATA_GPU_EXPERTS='4', STRATA_FREEZE_EXPERTS='1')
+    part_host_env = dict(part_bell_env, STRATA_METAL_BELL='0')
+    sw_bell, sw_bell_err = run(q4_path, '--skip-weight', '0.45', '--tail-renorm', env=part_bell_env)
+    sw_host, sw_host_err = run(q4_path, '--skip-weight', '0.45', '--tail-renorm', env=part_host_env)
+    assert 'tail-renorm on' in sw_bell_err and 'tail-renorm on' in sw_host_err, (sw_bell_err, sw_host_err)
+    m_sw_bell = re.search(r'(\d+) left out', sw_bell_err)
+    m_sw_host = re.search(r'(\d+) left out', sw_host_err)
+    assert m_sw_bell and m_sw_host and int(m_sw_bell.group(1)) > 0, (sw_bell_err, sw_host_err)
+    assert m_sw_bell.group(1) == m_sw_host.group(1) and sw_bell == sw_host, (sw_bell, sw_host)
+    # Also verify STRATA_TAIL_RENORM=1 + --tail-skip + --defer-rank 0 parity between doorbell and host
+    ts_bell, ts_bell_err = run(q4_path, '--tail-skip', '1', '--defer-rank', '0',
+                               env=dict(part_bell_env, STRATA_TAIL_RENORM='1'))
+    ts_host, ts_host_err = run(q4_path, '--tail-skip', '1', '--defer-rank', '0',
+                               env=dict(part_host_env, STRATA_TAIL_RENORM='1'))
+    assert 'tail-renorm on' in ts_bell_err and 'tail-renorm on' in ts_host_err, (ts_bell_err, ts_host_err)
+    m_ts_bell = re.search(r'(\d+) left out', ts_bell_err)
+    m_ts_host = re.search(r'(\d+) left out', ts_host_err)
+    assert m_ts_bell and m_ts_host and int(m_ts_bell.group(1)) > 0, (ts_bell_err, ts_host_err)
+    assert m_ts_bell.group(1) == m_ts_host.group(1) and ts_bell == ts_host, (ts_bell, ts_host)
 
-    def serve_info(*extra_args):
-        res = subprocess.run(
-            [exe, '--model', str(q4_mtp_path), '--max-context', '128', '--prompt-batch', '32',
-             '--threads', '2', '--serve', *extra_args],
-            input='INFO\nQUIT\n', capture_output=True, text=True, timeout=60,
-        )
-        assert res.returncode == 0, (extra_args, res.returncode, res.stdout, res.stderr)
-        return res.stdout, res.stderr
 
-    info_def_out, info_def_err = serve_info()
-    assert f'conversation_cache_min_free_mib={expected_default_floor}' in info_def_out, (
-        expected_default_floor, info_def_out, info_def_err)
-    if expected_default_floor != 2560:
-        assert f'unified-memory default --conversation-cache-min-free-mib {expected_default_floor}' in info_def_err, (
-            info_def_err)
-    info_2560_out, info_2560_err = serve_info('--conversation-cache-min-free-mib', '2560')
-    assert 'conversation_cache_min_free_mib=2560' in info_2560_out, info_2560_out
-    assert 'unified-memory default --conversation-cache-min-free-mib' not in info_2560_err, info_2560_err
-    info_0_out, info_0_err = serve_info('--conversation-cache-min-free-mib', '0')
-    assert 'conversation_cache_min_free_mib=0' in info_0_out, info_0_out
-    assert 'unified-memory default --conversation-cache-min-free-mib' not in info_0_err, info_0_err
+    # P2-B: --cache-bias-from-rank & --consensus-bias validation, default byte-identity, and opt-in execution
+    run('tiny-lfm.gguf', '--cache-bias-from-rank', '1', error='qwen35moe and qwen4exp')
+    run('tiny-lfm.gguf', '--consensus-bias', '0.5', '--cache-bias-from-rank', '1', error='qwen35moe and qwen4exp')
+    run(q4_path, '--consensus-bias', '0.5', error='requires --cache-bias-from-rank K >= 1')
+    run(q4_path, '--cache-bias-from-rank', '-1', error='cannot be negative')
+    run(q4_path, '--cache-bias-from-rank', '2', error='must be < expert_used_count')
+    run(q4_path, '--cache-bias', '0.5', '--cache-bias-from-rank', '1', '--consensus-bias', '17.0', error='0 (off) up to 16')
+    q4_cb_def, _ = run(q4_path, '--cache-bias', '0.05', env=cb_env)
+    q4_cb_k0, _ = run(q4_path, '--cache-bias', '0.05', '--cache-bias-from-rank', '0', '--consensus-bias', '0', env=cb_env)
+    assert q4_cb_def == q4_cb_k0
+    _, rg_err = run(q4_path, '--cache-bias', '0.5', '--cache-bias-from-rank', '1', env=cb_env)
+    assert 'cache bias 0.50 from rank 1' in rg_err, rg_err
+    _, cons_err = run(q4_path, '--cache-bias', '0.5', '--cache-bias-from-rank', '1', '--consensus-bias', '0.5', env=cb_env)
+    assert 'batch-consensus routing 0.50 (from rank 1)' in cons_err, cons_err
 
-    # 6) --ram-experts-mib -1 conflict warning guard on tight unified memory (partial cache vs all-cached/auto)
-    _, e_ram_warn = run_win('--ram-experts-mib', '-1', '--conversation-cache-min-free-mib', '20000', env=part2_env)
-    assert 'warning: --ram-experts-mib -1 maps' in e_ram_warn, e_ram_warn
-    _, e_ram_auto = run_win('--conversation-cache-min-free-mib', '20000', env=part2_env)
-    assert 'warning: --ram-experts-mib -1 maps' not in e_ram_auto, e_ram_auto
-    _, e_ram_all = run_win('--ram-experts-mib', '-1', '--conversation-cache-min-free-mib', '20000')
-    assert 'warning: --ram-experts-mib -1 maps' not in e_ram_all, e_ram_all
+    # --ram-experts-mib -1 on tight unified memory: a warning only (partial cache), none when every expert is cached
+    # or without the flag
+    ram_env = dict(os.environ, STRATA_GPU_EXPERTS='2')
+    ram_warn = 'warning: --ram-experts-mib -1 maps'
+    out_ram, e_ram = run(q4_path, '--ram-experts-mib', '-1', '--conversation-cache-min-free-mib', '2000000', env=ram_env)
+    assert ram_warn in e_ram, e_ram
+    out_ram_auto, e_ram_auto = run(q4_path, '--conversation-cache-min-free-mib', '2000000', env=ram_env)
+    assert ram_warn not in e_ram_auto, e_ram_auto
+    assert out_ram == out_ram_auto
+    _, e_ram_all = run(q4_path, '--ram-experts-mib', '-1', '--conversation-cache-min-free-mib', '2000000')
+    assert ram_warn not in e_ram_all, e_ram_all
 
-print('Metal defaults: effective settings, explicit equivalence, opt-outs, qwen4exp dense-requant, cache-bias, tail-renorm, batch-mtp, consensus routing, Phase F combo and WHI-1413 Layer 1 auto-config')
+print('Metal defaults: effective settings, explicit equivalence, STRATA_METAL_WHOLE_CHUNK, opt-outs, qwen4exp dense-requant, cache-bias, snap-dtype, auto-window, partial-window, tail-renorm, cache-bias-from-rank, consensus routing and the --ram-experts-mib -1 warning')

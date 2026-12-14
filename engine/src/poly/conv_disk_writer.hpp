@@ -45,7 +45,16 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
+#ifdef far
+#undef far
+#endif
+#ifdef near
+#undef near
+#endif
 #else
 #include <fcntl.h>
 #include <sys/file.h>
@@ -1026,6 +1035,12 @@ public:
     void flush() {
         std::unique_lock<std::mutex> lk(mu_);
         drain_cv_.wait(lk, [&] { return queue_.empty() && active_ == 0; });
+    }
+
+    bool flush_for(std::chrono::milliseconds timeout) {
+        std::unique_lock<std::mutex> lk(mu_);
+        if (timeout.count() <= 0) return queue_.empty() && active_ == 0;
+        return drain_cv_.wait_for(lk, timeout, [&] { return queue_.empty() && active_ == 0; });
     }
 
     void stop_and_join() {

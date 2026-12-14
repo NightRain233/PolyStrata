@@ -21,6 +21,8 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
 
 namespace strata::poly {
 
@@ -35,6 +37,26 @@ inline int partial_window(int default_w, int auto_w, bool spread, int asked, int
     int w = std::min(default_w, asked);
     if (!spread) w = std::min(w, snap_places + 1);
     return std::max(w, auto_w);
+}
+
+/// Maximum AIMD / Omni-Tree burst verification window for a single-card Engine.
+/// Non-RO burst_window() / burst_keep() copies `rec_n` FP32 recurrent-state floats into `snap_`, so it requires
+/// `snap_available && snap_alloc_bytes >= rec_n * sizeof(float)`.  Under `--snap-dtype fp16` / `bf16` with one
+/// snapshot slot, `snap_alloc_bytes` is only ~`rec_n * 2`, so non-RO burst must stay disabled; when read-only
+/// verify is active without a draft block (`!has_draft && ro_max_rows >= 2`), RO burst may still run up to
+/// `min(base_cap, ro_max_rows, stage_rows - 1)` (strictly `< stage_rows`, matching `use_ro_burst`).
+inline int burst_window_cap(int opt_window, int rows, bool all_cached, size_t rec_n, bool snap_available,
+                            size_t snap_alloc_bytes, bool has_draft, int ro_max_rows, int stage_rows = 32) {
+    // Keep partial-VRAM cards at <= 15 so burst verify never triggers staged MoE or cache eviction.
+    const int base_cap = std::min(all_cached ? 64 : 15, rows);
+    const bool snap_fits_f32 =
+        rec_n == 0 || (snap_available && rec_n <= SIZE_MAX / sizeof(float) && snap_alloc_bytes >= rec_n * sizeof(float));
+    if (snap_fits_f32) return std::max(opt_window, base_cap);
+    if (!has_draft && ro_max_rows >= 2 && stage_rows > 1) {
+        const int ro_lim = std::min({base_cap, ro_max_rows, stage_rows - 1});
+        return std::max(opt_window, ro_lim);
+    }
+    return opt_window;
 }
 
 class WideCap {

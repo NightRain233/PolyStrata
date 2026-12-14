@@ -1191,6 +1191,55 @@ class Qwen4RedTeamSecurityAndPolyWiring(unittest.TestCase):
         self.assertEqual(svc._system_turn_end(seq), want_end)
         self.assertLess(seq.max_idx, want_end + 32)
 
+    def test_system_turn_end_same_splits_as_the_full_scan(self):
+        """The early-stopping _system_turn_end() gives exactly the split the former full scan of every turn opener
+        gave: Qwen4 and generic paths, one turn id (list.index) and several (the loop), lists and tuples."""
+
+        def full_scan(svc, ids):   # the former implementation (origin/main before the early stop), minus inkling
+            opens = [i for i, t in enumerate(ids) if t in svc.turn_ids]
+            if not opens:
+                return None
+            if svc.qwen4:
+                def is_sys(pos, nxt):
+                    return svc.tok.decode(ids[pos + 1:min(nxt, pos + 16)]).startswith("system\n")
+                if len(opens) < 2 or not is_sys(opens[0], opens[1]):
+                    return None
+                for idx in range(1, len(opens)):
+                    p = opens[idx]
+                    nxt = opens[idx + 1] if idx + 1 < len(opens) else len(ids)
+                    if not is_sys(p, nxt):
+                        return p
+                return None
+            if len(opens) < 2:
+                return None
+            head = svc.tok.decode(ids[opens[0]:min(opens[1], opens[0] + 16)])
+            line = head.split("\n", 1)[0].lower()
+            if "system" not in line and "developer" not in line:
+                return None
+            return opens[1]
+
+        svc = self._make_qwen4_svc()
+        tid = next(iter(svc.turn_ids))
+        convs = [
+            [{"role": "user", "content": "Hello"}],
+            [{"role": "system", "content": "Policy"}, {"role": "user", "content": "Hello"}],
+            [{"role": "system", "content": "A"}, {"role": "developer", "content": "B"},
+             {"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}, {"role": "user", "content": "q2"}],
+            [{"role": "system", "content": "x" * 40}, {"role": "system", "content": "y"}],
+        ]
+        prompts = [svc.encode_prompt(m, None, {"reasoning_effort": e}) for m in convs for e in ("high", "none")]
+        base = prompts[1]
+        prompts += [[], [tid], [tid, tid], base[:5], base + [tid], [tid] + base, base[:3] + [tid] * 3 + base[3:],
+                    [ord("a")] * 40 + [tid] + [ord("b")] * 3]
+        other = ord("\n")   # a second "turn id" that occurs often: the generic multi-id loop
+        for qwen4 in (True, False):
+            for turn_ids in (frozenset({tid}), frozenset({tid, other})):
+                with mock.patch.object(svc, "qwen4", qwen4), mock.patch.object(svc, "turn_ids", turn_ids):
+                    for ids in prompts:
+                        for seq in (list(ids), tuple(ids)):
+                            with self.subTest(qwen4=qwen4, n_turn_ids=len(turn_ids), n=len(ids), kind=type(seq)):
+                                self.assertEqual(svc._system_turn_end(seq), full_scan(svc, seq))
+
 
 if __name__ == "__main__":
     unittest.main()

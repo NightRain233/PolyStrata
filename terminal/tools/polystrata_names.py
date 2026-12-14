@@ -20,7 +20,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-SKIP = ("engine/src/", "engine/include/", "engine/tests/", "engine/cmake/", "engine/third_party/", "engine/bench/",
+SKIP = (".agents/", "engine/src/", "engine/include/", "engine/tests/", "engine/cmake/", "engine/third_party/", "engine/bench/",
         "engine/sycl/src/", "engine/sycl/tools/", "terminal/tools/vision/", "terminal/tools/polystrata_names.py",
         "terminal/strata_cli/", "terminal/strata_control/", "terminal/tests/", "terminal/tools/gen_quant_header.py",
         "tools/packaging/", "tools/research/", "tools/nix/", "tools/layout/", "tools/check/",

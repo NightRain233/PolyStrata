@@ -74,6 +74,7 @@ void DeepSeek4::output_rows(int first, int rows, float* h) {
 }
 
 void DeepSeek4::load_geometry() {
+    check_tu_abi("deepseek4");
     load_shape();
     auto find = [&](const char* key) { return meta_in(*gg_, key); };
     auto need = [](bool ok, const char* what) {
@@ -446,7 +447,7 @@ void DeepSeek4::route(int il, const float* logits, int32_t token, int* ids, floa
 bool DeepSeek4::route_card(int il, int n, int32_t* ids, float* w) {
     const Block& B = blocks_[(size_t) il];
     if (!B.by_token.empty()) return false;
-    route_rows(rl_, n_expert_, n_used_, n, 2, 1.f, fp(B.probs_b_dev), nullptr, w_norm_, w_scale_, ids, w, st_);
+    route_rows_card(n, 2, 1.f, fp(B.probs_b_dev), nullptr, w_norm_, w_scale_, ids, w);
     return true;
 }
 
@@ -573,10 +574,9 @@ void DeepSeek4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
             const size_t key = (size_t) width * sizeof(uint16_t);
             std::memset(dst, 0, (size_t) n * key);
             if (b1 > b0)
-                ck(cudaMemcpy2D(dst + (size_t) (b0 * r + r - 1 - first) * key, (size_t) r * key,
-                                (const uint8_t*) cache + (size_t) b0 * key, key, key, (size_t) (b1 - b0),
-                                cudaMemcpyDeviceToHost),
-                   "save rows");
+                copy_rows_2d(dst + (size_t) (b0 * r + r - 1 - first) * key, (size_t) r * key,
+                             (const uint8_t*) cache + (size_t) b0 * key, key, key, (size_t) (b1 - b0),
+                             cudaMemcpyDeviceToHost, "save rows");
             dst += (size_t) n * key;
         }
     }
@@ -594,9 +594,8 @@ void DeepSeek4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, 
             if (!cache) continue;
             const size_t key = (size_t) width * sizeof(uint16_t);
             if (b1 > b0)
-                ck(cudaMemcpy2D((uint8_t*) cache + (size_t) b0 * key, key, src + (size_t) (b0 * r + r - 1 - from) * key,
-                                (size_t) r * key, key, (size_t) (b1 - b0), cudaMemcpyHostToDevice),
-                   "load rows");
+                copy_rows_2d((uint8_t*) cache + (size_t) b0 * key, key, src + (size_t) (b0 * r + r - 1 - from) * key,
+                             (size_t) r * key, key, (size_t) (b1 - b0), cudaMemcpyHostToDevice, "load rows");
             src += (size_t) count * key;
         }
     }

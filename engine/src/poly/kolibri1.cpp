@@ -42,6 +42,7 @@ void Kolibri1::begin_pass() {
 }
 
 void Kolibri1::load_geometry() {
+    check_tu_abi("kolibri1");
     load_shape();
     auto find = [&](const char* key) { return meta_in(*gg_, key); };
     auto need = [](bool ok, const char* what) {
@@ -554,8 +555,8 @@ void Kolibri1::route(int il, const float* logits, int32_t, int* ids, float* w, f
 
 bool Kolibri1::route_card(int il, int n, int32_t* ids, float* w) {
     const Block& B = blocks_[(size_t) il];
-    route_rows(rl_, n_expert_, n_used_, n, kGateSigmoidLogitAdd, 1.f, fp(B.probs_b_dev), nullptr,
-               /*norm*/ false, /*w_scale*/ 0.f, ids, w, st_);
+    route_rows_card(n, kGateSigmoidLogitAdd, 1.f, fp(B.probs_b_dev), nullptr,
+                    /*norm*/ false, /*w_scale*/ 0.f, ids, w);
     return true;
 }
 

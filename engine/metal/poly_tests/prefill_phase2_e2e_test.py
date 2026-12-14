@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """End-to-end Metal regression tests for Phase 2 (Track 2A + Track 2B):
 Whole-Layer Token-Aggregated Streaming MoE (--moe-agg / STRATA_METAL_MOE_AGG=1) + contiguous FP16 gather_half
-+ non-indexed poly_mm + concurrent GPU + CPU SME2 (STRATA_METAL_SME_LONG=1 / STRATA_METAL_SME_PREFILL):
++ non-indexed poly_mm + concurrent GPU + CPU SME2 (STRATA_METAL_SME_LONG=1 / STRATA_POLY_SME_PREFILL):
   1. tiny-qwen35moe.gguf (4 experts, n_used=2, STRATA_GPU_EXPERTS=1, STRATA_FREEZE_EXPERTS=1):
      - Multi-pack & single-expert overflow stress (256 tokens, --prompt-batch 32 -> 8 packs, rr_cap=64,
        avg 128 rows/expert > rr_cap): --moe-agg and STRATA_METAL_MOE_AGG=1 match default greedy tokens and
        top-1 probs (max_abs_diff < 1e-4), BOTH with --no-draft AND with --window 4 draft enabled,
        and profiler confirms poly_gather_half_v8 + poly_moe_gather_add_v4 execute with NO poly_mm_idx_.
      - Combined --stage-fit --moe-agg AND --moe-agg --stage-ring 0 (non-ring fallback): both match default.
-     - Mixed GPU + CPU SME2 (--stage-fit --moe-agg + STRATA_METAL_SME_LONG=1 STRATA_METAL_SME_MIN_ROWS=1),
-       both FP16 BNNS (tol=5e-3) and STRATA_METAL_SME_FP32=1 (tol=1e-4), plus 100% CPU SME2
-       (STRATA_METAL_SME_PREFILL=1.0 STRATA_METAL_SME_MIN_ROWS=1 STRATA_METAL_SME_FP32=1, tol=1e-4).
+     - Mixed GPU + CPU SME2 (--stage-fit --moe-agg + STRATA_METAL_SME_LONG=1 STRATA_POLY_SME_MIN_ROWS=1),
+       both FP16 BNNS (tol=5e-3) and STRATA_POLY_SME_FP32=1 (tol=1e-4), plus 100% CPU SME2
+       (STRATA_POLY_SME_PREFILL=1 STRATA_POLY_SME_SHARE=1.0 STRATA_POLY_SME_MIN_ROWS=1 STRATA_POLY_SME_FP32=1, tol=1e-4).
      - Tiny tail pack (133 tokens, --prompt-batch 32 -> 4 packs of 32 + 1 pack of 5 < moe_stage_min_rows()):
        --moe-agg matches default greedy tokens and top-1 probs.
      - Checkpoint / prefix reuse in --serve mode (marks at turn_at=160 saved in Phase A, then resumed!)
@@ -70,10 +70,10 @@ def main() -> int:
         "STRATA_POLY_STAGE_RING",
         "STRATA_METAL_STAGE_RING",
         "STRATA_METAL_SME_LONG",
-        "STRATA_METAL_SME_PREFILL",
-        "STRATA_METAL_SME_SHARE",
-        "STRATA_METAL_SME_MIN_ROWS",
-        "STRATA_METAL_SME_FP32",
+        "STRATA_POLY_SME_PREFILL",
+        "STRATA_POLY_SME_SHARE",
+        "STRATA_POLY_SME_MIN_ROWS",
+        "STRATA_POLY_SME_FP32",
         "STRATA_METAL_MOE_DQ_MIN_ROWS",
         "STRATA_METAL_GDN_CHUNK",
         "STRATA_METAL_GDN_CHUNK_JT",
@@ -162,8 +162,10 @@ def main() -> int:
     assert o_denv == o_ddef, (o_denv, o_ddef)
     assert_top1_close(t_denv, t_ddef, "qwen_256_env_draft")
 
-    # 1b. Combined --stage-fit --moe-agg AND --moe-agg --stage-ring 0 (non-ring fallback)
-    _, t_sfit_agg, o_sfit_agg, err_sfit_agg = run_cli(qwen, toks_256, ["--stage-fit", "--moe-agg"], with_draft=False)
+    # 1b. Combined --stage-fit --moe-agg --stage-ring 1 AND --moe-agg --stage-ring 0 (non-ring fallback)
+    _, t_sfit_agg, o_sfit_agg, err_sfit_agg = run_cli(
+        qwen, toks_256, ["--stage-fit", "--moe-agg", "--stage-ring", "1"], with_draft=False
+    )
     assert "--stage-fit: Metal stage buffer" in err_sfit_agg, err_sfit_agg
     assert o_sfit_agg == o_def, (o_sfit_agg, o_def)
     assert_top1_close(t_sfit_agg, t_def, "qwen_256_stage_fit_agg")
@@ -172,12 +174,12 @@ def main() -> int:
     assert o_noring == o_def, (o_noring, o_def)
     assert_top1_close(t_noring, t_def, "qwen_256_agg_stage_ring_0")
 
-    # 1b2. Concurrent GPU + CPU SME2 inside moe_rows_agg (--stage-fit --moe-agg, 256 tokens, b=32)
+    # 1b2. Concurrent GPU + CPU SME2 inside moe_rows_agg (--stage-fit --moe-agg --stage-ring 1, 256 tokens, b=32)
     _, t_sme_f16, o_sme_f16, err_sme_f16 = run_cli(
-        qwen, toks_256, ["--stage-fit", "--moe-agg"],
+        qwen, toks_256, ["--stage-fit", "--moe-agg", "--stage-ring", "1"],
         {
             "STRATA_METAL_SME_LONG": "1",
-            "STRATA_METAL_SME_MIN_ROWS": "1",
+            "STRATA_POLY_SME_MIN_ROWS": "1",
             "STRATA_METAL_PROF": "1",
             "STRATA_METAL_PROFILE": "1",
         },
@@ -189,20 +191,21 @@ def main() -> int:
     assert_top1_close(t_sme_f16, t_def, "qwen_256_agg_sme_mixed_f16", tol=5e-3)
 
     _, t_sme_f32, o_sme_f32, _ = run_cli(
-        qwen, toks_256, ["--stage-fit", "--moe-agg"],
-        {"STRATA_METAL_SME_LONG": "1", "STRATA_METAL_SME_MIN_ROWS": "1", "STRATA_METAL_SME_FP32": "1"},
+        qwen, toks_256, ["--stage-fit", "--moe-agg", "--stage-ring", "1"],
+        {"STRATA_METAL_SME_LONG": "1", "STRATA_POLY_SME_MIN_ROWS": "1", "STRATA_POLY_SME_FP32": "1"},
         with_draft=False,
     )
     assert o_sme_f32 == o_def, (o_sme_f32, o_def)
     assert_top1_close(t_sme_f32, t_def, "qwen_256_agg_sme_mixed_f32", tol=1e-4)
 
-    # 100% CPU SME2 (STRATA_METAL_SME_PREFILL=1.0, STRATA_METAL_SME_MIN_ROWS=1, STRATA_METAL_SME_FP32=1)
+    # 100% CPU SME2 (STRATA_POLY_SME_SHARE=1.0, STRATA_POLY_SME_MIN_ROWS=1, STRATA_POLY_SME_FP32=1)
     _, t_sme_all, o_sme_all, err_sme_all = run_cli(
-        qwen, toks_256, ["--stage-fit", "--moe-agg"],
+        qwen, toks_256, ["--stage-fit", "--moe-agg", "--stage-ring", "1"],
         {
-            "STRATA_METAL_SME_PREFILL": "1.0",
-            "STRATA_METAL_SME_MIN_ROWS": "1",
-            "STRATA_METAL_SME_FP32": "1",
+            "STRATA_POLY_SME_PREFILL": "1",
+            "STRATA_POLY_SME_SHARE": "1.0",
+            "STRATA_POLY_SME_MIN_ROWS": "1",
+            "STRATA_POLY_SME_FP32": "1",
             "STRATA_METAL_PROF": "1",
             "STRATA_METAL_PROFILE": "1",
         },
@@ -301,8 +304,8 @@ def main() -> int:
 
     res_rdef, greqs_def, _ = run_serve_sme_resize([])
     res_rsme, greqs_sme, traces_sme = run_serve_sme_resize(
-        ["--stage-fit", "--moe-agg"],
-        {"STRATA_METAL_SME_LONG": "1", "STRATA_METAL_SME_MIN_ROWS": "1", "STRATA_METAL_SME_FP32": "1"},
+        ["--stage-fit", "--moe-agg", "--stage-ring", "1"],
+        {"STRATA_METAL_SME_LONG": "1", "STRATA_POLY_SME_MIN_ROWS": "1", "STRATA_POLY_SME_FP32": "1"},
     )
     assert res_rdef == res_rsme and "RESUME 160" in res_rsme, (res_rdef, res_rsme)
     assert greqs_sme == greqs_def, (greqs_sme, greqs_def)
@@ -317,8 +320,8 @@ def main() -> int:
 
     # Also verify FP16 BNNS mode in --serve multi-request resize + RESUME 160 completes cleanly with cpu_experts > 0.
     res_rsme_f16, greqs_sme_f16, traces_sme_f16 = run_serve_sme_resize(
-        ["--stage-fit", "--moe-agg"],
-        {"STRATA_METAL_SME_LONG": "1", "STRATA_METAL_SME_MIN_ROWS": "1"},
+        ["--stage-fit", "--moe-agg", "--stage-ring", "1"],
+        {"STRATA_METAL_SME_LONG": "1", "STRATA_POLY_SME_MIN_ROWS": "1"},
     )
     assert "RESUME 160" in res_rsme_f16, res_rsme_f16
     assert greqs_sme_f16[0] == greqs_def[0] and greqs_sme_f16[2] == greqs_def[2], (greqs_sme_f16, greqs_def)
@@ -331,8 +334,13 @@ def main() -> int:
 
     # 100% CPU SME2 in --serve: batch_cached and batch_staged must BOTH be 0 (no CPU rows double-counted).
     res_rsme_100, greqs_sme_100, traces_sme_100 = run_serve_sme_resize(
-        ["--stage-fit", "--moe-agg"],
-        {"STRATA_METAL_SME_PREFILL": "1.0", "STRATA_METAL_SME_MIN_ROWS": "1", "STRATA_METAL_SME_FP32": "1"},
+        ["--stage-fit", "--moe-agg", "--stage-ring", "1"],
+        {
+            "STRATA_POLY_SME_PREFILL": "1",
+            "STRATA_POLY_SME_SHARE": "1.0",
+            "STRATA_POLY_SME_MIN_ROWS": "1",
+            "STRATA_POLY_SME_FP32": "1",
+        },
     )
     assert "RESUME 160" in res_rsme_100 and greqs_sme_100 == greqs_def, (res_rsme_100, greqs_sme_100, greqs_def)
     prefill_traces_100 = [ev for ev in traces_sme_100 if ev.get("kind") == "prefill_chunk"]

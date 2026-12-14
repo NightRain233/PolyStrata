@@ -153,7 +153,13 @@ LOW_EFFORT = EFFORT_TEXT["low"]
 LOOP_CHECK_EVERY = 512           # output tokens between two looks at the reasoning (at a clean parser boundary)
 
 
+LOOP_WRAP_CHECK_EVERY = 128      # faster cadence in opt-in "wrap" mode so short hesitation loops wrap early
+
+
 LOOP_COVERAGE = 0.25             # the share of the last 2,000 words inside 12-word passages seen three times
+
+
+LOOP_HESITATION_THRESHOLD = 0.65 # hesitation score threshold for short-line action-stub loops in <think>
 
 
 LOOP_HISTORY_WORDS = 30000       # how far back the passages are counted (bounds the cost of a look)
@@ -335,6 +341,45 @@ class DegenerateLoopGuard:
                         return f"repeating_tool_loop(period={p},tokens={span})"
                     break
         return None
+
+
+_HESITATION_NON_PROSE_RE = re.compile(r"[\{\}\[\]=<>\|;:/\\`]|^\d+[\.\)]|^[-*]\s")
+
+
+def reasoning_hesitation_score(text):
+    """Detect short-line hesitation / action-stub loops inside <think> (e.g., repeating
+    'Let me run. / Let me write it. / OK. / Executing. / Let me do it.').
+
+    Returns a score in [0.0, 1.0]; >= LOOP_HESITATION_THRESHOLD indicates a stuck hesitation loop.
+    Ignores code, structured JSON/markdown lists, and normal multi-sentence prose.
+    """
+    lines = [re.sub(r"\s+", " ", ln).strip().lower() for ln in text.splitlines() if ln.strip()]
+    win = 16
+    if len(lines) < win:
+        return 0.0
+    tail = lines[-win:]
+    short = [ln for ln in tail if len(ln) <= 56 and len(ln.split()) <= 9]
+    if len(short) < win - 1:
+        return 0.0
+    non_prose = sum(1 for ln in tail if _HESITATION_NON_PROSE_RE.search(ln))
+    if non_prose >= 4:
+        return 0.0
+    norm = [re.sub(r"[^a-z0-9'\s]", "", ln).strip() for ln in tail]
+    norm = [ln for ln in norm if ln]
+    if len(norm) < win - 1:
+        return 0.0
+    hist = set(re.sub(r"[^a-z0-9'\s]", "", ln).strip() for ln in lines[max(0, len(lines) - 64):-win])
+    counts = collections.Counter(norm)
+    seen = sum(1 for ln in norm if ln in hist or counts[ln] >= 2) / len(norm)
+    words = re.findall(r"[a-z0-9_]+", " ".join(norm))
+    if len(words) < 20:
+        return 0.0
+    vocab_ratio = len(set(words)) / len(words)
+    if seen >= 0.75 and vocab_ratio <= 0.42:
+        return seen
+    if seen >= 0.50 and vocab_ratio <= 0.35:
+        return round(1.0 - vocab_ratio, 3)
+    return 0.0
 
 
 def reasoning_repeat_coverage(text):

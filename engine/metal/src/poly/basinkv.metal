@@ -25,14 +25,6 @@ struct BasinArgs {
     float f[2];
 };
 
-// Packed 24-byte per-(seq, layer) device scalars (offsetof(eff_pos) == 8 for interior d_eff_pos_seq).
-struct BasinDevScalars {
-    long step;
-    long eff_pos;
-    int  seq_len;
-    int  flush_dst_phys;
-};
-
 // ---- 32-lane SIMD-group primitives ----
 
 inline float warp_sum_f32(float v) {
@@ -445,122 +437,24 @@ inline int canonical_ring_slot(int blk, int lstart, int local_blocks) {
 
 // ---- Tiny stream-ordered scalar / q-staging / copy / zero kernels ----
 
+// Cold-tier block index. Static layout [H_kv, M] when the args carry no block table (p[19] == nullptr,
+// the default path). Paged layout: block-major [P, H_kv] through block_table[blk] (n[15] = P);
+// -1 when the logical block is not mapped.
+inline long bkv_cold_idx(constant BasinArgs& a, int h, int blk, int H_kv, int M) {
+    device const int* bt = static_cast<device const int*>(a.p[19]);
+    if (bt == nullptr) return long(h) * long(M) + long(blk);
+    const int phys = bt[blk];
+    if (phys < 0 || phys >= a.n[15]) return -1L;
+    return long(phys) * long(H_kv) + long(h);
+}
+
 kernel void bkv_set_scalars(constant BasinArgs& a [[buffer(0)]],
                             uint tid [[thread_position_in_grid]]) {
-    if (tid == 0u && a.p[0]) {
-        device BasinDevScalars* s = static_cast<device BasinDevScalars*>(a.p[0]);
-        s->seq_len = a.n[0];
-        s->step = a.i64[0];
-        s->eff_pos = a.i64[1];
-        s->flush_dst_phys = -1;
+    if (tid == 0u) {
+        if (a.p[0]) *static_cast<device int*>(a.p[0])  = a.n[0];
+        if (a.p[1]) *static_cast<device long*>(a.p[1]) = a.i64[0];
+        if (a.p[2]) *static_cast<device long*>(a.p[2]) = a.i64[1];
     }
-}
-
-// 1-thread step-only writer for externally scored selection (--basinkv-qsa).
-// Writes ONLY d_scalars->step so packed seq_len / eff_pos / flush_dst_phys remain untouched.
-kernel void bkv_set_step(constant BasinArgs& a [[buffer(0)]],
-                         uint tid [[thread_position_in_grid]]) {
-    if (tid == 0u && a.p[0]) {
-        device BasinDevScalars* s = static_cast<device BasinDevScalars*>(a.p[0]);
-        s->step = a.i64[0];
-    }
-}
-
-// QSA index-block scores -> BasinKV block scores, broadcast over KV heads.
-// Computes NaN-safe max over qsa_scores[b*ratio .. min((b+1)*ratio, n_qsa_blocks)),
-// pads tail blocks (b*ratio >= n_qsa_blocks or all-NaN) with -INFINITY, and broadcasts across n_kv.
-kernel void bkv_qsa_reduce_blocks(constant BasinArgs& a [[buffer(0)]],
-                                  uint gid [[thread_position_in_grid]]) {
-    const int n_qsa_blocks = a.n[0];
-    const int n_out_blocks = a.n[1];
-    const int out_stride   = a.n[2];
-    const int ratio        = a.n[3];
-    const int n_kv         = a.n[4];
-    const int b = int(gid);
-    if (b >= n_out_blocks) return;
-
-    device const float* qsa = static_cast<device const float*>(a.p[0]);
-    device float*       out = static_cast<device float*>(a.p[1]);
-
-    const long lo = long(b) * long(ratio);
-    long hi = lo + long(ratio);
-    if (hi > long(n_qsa_blocks)) hi = long(n_qsa_blocks);
-    float m = -INFINITY;
-    for (long i = lo; i < hi; ++i) {
-        const float v = qsa[i];
-        if (!isnan(v) && v > m) m = v;
-    }
-    for (int h = 0; h < n_kv; ++h) {
-        out[long(h) * long(out_stride) + long(b)] = m;
-    }
-}
-
-// 1-thread stream-ordered paged cold-block allocator / CoW fault handler on block boundaries.
-// Early-exits in 1 cycle on non-boundary steps; preserves shared blocks & sets *pool_oom on exhaustion.
-kernel void bkv_alloc_phys_blk_if_boundary(constant BasinArgs& a [[buffer(0)]],
-                                           uint tid [[thread_position_in_grid]]) {
-    if (tid != 0u) return;
-    device int*             block_table = static_cast<device int*>(a.p[0]);
-    device int*             free_stack  = static_cast<device int*>(a.p[1]);
-    device atomic_int*      free_top    = static_cast<device atomic_int*>(a.p[2]);
-    device atomic_int*      refcount    = static_cast<device atomic_int*>(a.p[3]);
-    device atomic_int*      pool_oom    = static_cast<device atomic_int*>(a.p[4]);
-    device BasinDevScalars* scalars     = static_cast<device BasinDevScalars*>(a.p[5]);
-    device const long*      d_pos_ptr   = static_cast<device const long*>(a.p[6]);
-
-    const int M           = a.n[0];
-    const int B           = a.n[1];
-    const int max_seq_len = a.n[2];
-    const int static_pos  = a.n[3];
-    const int P_cap       = a.n[4];
-
-    int pos = static_pos;
-    if (d_pos_ptr != nullptr) pos = int(*d_pos_ptr);
-    else if (static_pos < 0 && scalars != nullptr) pos = scalars->seq_len;
-
-    if (pos <= 0 || pos >= max_seq_len) {
-        if (scalars) scalars->flush_dst_phys = -1;
-        return;
-    }
-    const int new_blk = pos / B;
-    if (pos != new_blk * B) {
-        if (scalars) scalars->flush_dst_phys = -1;
-        return;
-    }
-    const int prev_blk = new_blk - 1;
-    if (prev_blk < 0 || prev_blk >= M) {
-        if (scalars) scalars->flush_dst_phys = -1;
-        return;
-    }
-
-    const int old_phys = block_table[prev_blk];
-    if (old_phys >= 0 && old_phys < P_cap) {
-        if (atomic_load_explicit(&refcount[old_phys], memory_order_relaxed) == 1) {
-            if (scalars) scalars->flush_dst_phys = old_phys;
-            return;
-        }
-    }
-
-    const int top = atomic_fetch_sub_explicit(free_top, 1, memory_order_relaxed) - 1;
-    if (top < 0) {
-        atomic_fetch_add_explicit(free_top, 1, memory_order_relaxed);
-        atomic_store_explicit(pool_oom, 1, memory_order_relaxed);
-        if (scalars) scalars->flush_dst_phys = -1;
-        return;
-    }
-
-    const int new_phys = free_stack[top];
-    atomic_store_explicit(&refcount[new_phys], 1, memory_order_relaxed);
-    block_table[prev_blk] = new_phys;
-
-    if (old_phys >= 0 && old_phys < P_cap) {
-        const int prev_rc = atomic_fetch_sub_explicit(&refcount[old_phys], 1, memory_order_relaxed);
-        if (prev_rc == 1) {
-            const int push_idx = atomic_fetch_add_explicit(free_top, 1, memory_order_relaxed);
-            free_stack[push_idx] = old_phys;
-        }
-    }
-    if (scalars) scalars->flush_dst_phys = new_phys;
 }
 
 kernel void bkv_stage_q_inc_step(constant BasinArgs& a [[buffer(0)]],
@@ -644,6 +538,31 @@ kernel void bkv_f16_to_f32(constant BasinArgs& a [[buffer(0)]],
     if (i < a.i64[0]) {
         static_cast<device float*>(a.p[1])[i] = float(static_cast<device const half*>(a.p[0])[i]);
     }
+}
+
+// QSA index-block scores -> this pool's block scores, broadcast over the KV heads. The QSA indexer already
+// sums its query heads into one scalar per idx_block tokens, so a block only needs the max of the `ratio`
+// index blocks that tile it (16 / 4 = 4 for Qwen4).
+kernel void bkv_qsa_to_basin_blocks(constant BasinArgs& a [[buffer(0)]],
+                                    uint gid [[thread_position_in_grid]]) {
+    const int b = int(gid);
+    const int n_out_blocks = a.n[0];
+    if (b >= n_out_blocks) return;
+    const int n_qsa_blocks = a.n[1];
+    const int out_stride   = a.n[2];
+    const int ratio        = a.n[3];
+    const int n_kv         = a.n[4];
+    device const float* qsa = static_cast<device const float*>(a.p[0]);
+    device float* out       = static_cast<device float*>(a.p[1]);
+    const long lo = long(b) * long(ratio);
+    long hi = lo + long(ratio);
+    if (hi > long(n_qsa_blocks)) hi = long(n_qsa_blocks);
+    float m = -INFINITY;
+    for (long i = lo; i < hi; ++i) {
+        const float v = qsa[i];
+        if (v > m) m = v;
+    }
+    for (int h = 0; h < n_kv; ++h) out[long(h) * long(out_stride) + long(b)] = m;
 }
 
 // ---- 1. Shrunk-Box Quest INT8 Scorer (Fast Path D in {128, 256} + General Fallback) ----
@@ -1520,15 +1439,8 @@ kernel void bkv_uva_gather_i8(
     if (h >= H_kv || sb < 0 || sb >= M || ds < 0 || ds >= W) return;
 
     const long blk_elems = long(B) * long(D);
-    device const int* block_table = static_cast<device const int*>(a.p[10]);
-    long src_idx;
-    if (block_table != nullptr) {
-        const int phys = block_table[sb];
-        if (phys < 0 || phys >= a.n[6]) return;
-        src_idx = long(phys) * long(H_kv) + long(h);
-    } else {
-        src_idx = long(h) * long(M) + long(sb);
-    }
+    const long src_idx = bkv_cold_idx(a, h, sb, H_kv, M);
+    if (src_idx < 0) return;
     device const char* sk_src = static_cast<device const char*>(a.p[0]) + src_idx * blk_elems;
     device const char* sv_src = static_cast<device const char*>(a.p[1]) + src_idx * blk_elems;
     device const float* ks_ptr = static_cast<device const float*>(a.p[2]) + src_idx * long(B);
@@ -1583,15 +1495,8 @@ kernel void bkv_uva_gather_wht4_t(
 
     constexpr int D_HALF = D_CONST / 2;
     const long blk_bytes = long(B) * long(D_HALF);
-    device const int* block_table = static_cast<device const int*>(a.p[10]);
-    long src_idx;
-    if (block_table != nullptr) {
-        const int phys = block_table[sb];
-        if (phys < 0 || phys >= a.n[6]) return;
-        src_idx = long(phys) * long(H_kv) + long(h);
-    } else {
-        src_idx = long(h) * long(M) + long(sb);
-    }
+    const long src_idx = bkv_cold_idx(a, h, sb, H_kv, M);
+    if (src_idx < 0) return;
     device const uchar* sk_src = static_cast<device const uchar*>(a.p[0]) + src_idx * blk_bytes;
     device const uchar* sv_src = static_cast<device const uchar*>(a.p[1]) + src_idx * blk_bytes;
     device const float* ks_ptr = static_cast<device const float*>(a.p[2]) + src_idx * long(B);
@@ -1708,32 +1613,28 @@ kernel void bkv_flush_rotate_seal_quest_i8(
     const int H_kv = a.n[0], W = a.n[1], M = a.n[2], B = a.n[3], D = a.n[4];
     const int max_seq_len = a.n[6], local_blocks = a.n[7], lstart = a.n[8];
     const int cpu_M = a.n[9], cpu_dst_blk = a.n[10], static_pos = a.n[11];
-    const int flags = a.n[14];
-    const bool use_dev_scalars = (flags & 1) != 0;
-    const bool is_paged_bm     = (flags & 2) != 0;
     long step = a.i64[0];
 
     const int h = int(h_u);
     if (h >= H_kv) return;
 
-    device const long*            d_pos_ptr = static_cast<device const long*>(a.p[16]);
-    device const BasinDevScalars* d_scalars = static_cast<device const BasinDevScalars*>(a.p[17]);
+    device const long* d_pos_ptr     = static_cast<device const long*>(a.p[16]);
+    device const int*  d_seq_len_ptr = static_cast<device const int*>(a.p[17]);
+    device const long* d_step_ptr    = static_cast<device const long*>(a.p[18]);
 
     int pos = static_pos;
     if (d_pos_ptr != nullptr) pos = int(*d_pos_ptr);
-    else if (use_dev_scalars && d_scalars != nullptr) pos = d_scalars->seq_len;
+    else if (d_seq_len_ptr != nullptr) pos = *d_seq_len_ptr;
     if (pos <= 0 || pos >= max_seq_len) return;
     const int new_blk = pos / B;
     if (pos != new_blk * B) return;
-    if (use_dev_scalars && d_scalars != nullptr) step = d_scalars->step;
+    if (d_step_ptr != nullptr) step = *d_step_ptr;
 
     const int prev_blk  = new_blk - 1;
     const int prev_slot = (new_blk < W) ? prev_blk : (W - 1);
     const int new_slot  = (new_blk < W) ? new_blk  : (W - 1);
     const int ring_slot = (new_blk < W) ? -1 : canonical_ring_slot(prev_blk, lstart, local_blocks);
-    const int host_blk  = is_paged_bm
-        ? ((cpu_dst_blk >= 0) ? cpu_dst_blk : (d_scalars != nullptr ? d_scalars->flush_dst_phys : -1))
-        : ((cpu_dst_blk >= 0) ? cpu_dst_blk : prev_blk);
+    const int host_blk  = (cpu_dst_blk >= 0) ? cpu_dst_blk : prev_blk;
 
     const uint warp_id = tid >> 5u;
     const uint lane = tid & 31u;
@@ -1748,9 +1649,7 @@ kernel void bkv_flush_rotate_seal_quest_i8(
     // 1) Quantize & flush prev_slot -> pinned host (or non-UVA staging)
     if (prev_slot >= 0 && prev_slot < W && prev_blk >= 0 && prev_blk < M && host_blk >= 0 && host_blk < cpu_M) {
         const long src_base = long(prev_slot) * slot_stride + head_off;
-        const long dst_blk_idx = is_paged_bm
-            ? (long(host_blk) * long(H_kv) + long(h))
-            : (long(h) * long(cpu_M) + long(host_blk));
+        const long dst_blk_idx = long(h) * long(cpu_M) + long(host_blk);
         device float* sk_ptr = static_cast<device float*>(a.p[4]) + dst_blk_idx * long(B);
         device float* sv_ptr = static_cast<device float*>(a.p[5]) + dst_blk_idx * long(B);
         device char* dk = static_cast<device char*>(a.p[2]) + dst_blk_idx * blk_elems;
@@ -1831,32 +1730,28 @@ kernel void bkv_flush_rotate_seal_wht_t(
     const int cpu_M = a.n[9], cpu_dst_blk = a.n[10], static_pos = a.n[11];
     const bool is_sphere = (a.n[12] != 0);
     const bool is_wht4   = (a.n[13] != 0);
-    const int flags = a.n[14];
-    const bool use_dev_scalars = (flags & 1) != 0;
-    const bool is_paged_bm     = (flags & 2) != 0;
     long step = a.i64[0];
 
     const int h = int(h_u);
     if (h >= H_kv) return;
 
-    device const long*            d_pos_ptr = static_cast<device const long*>(a.p[16]);
-    device const BasinDevScalars* d_scalars = static_cast<device const BasinDevScalars*>(a.p[17]);
+    device const long* d_pos_ptr     = static_cast<device const long*>(a.p[16]);
+    device const int*  d_seq_len_ptr = static_cast<device const int*>(a.p[17]);
+    device const long* d_step_ptr    = static_cast<device const long*>(a.p[18]);
 
     int pos = static_pos;
     if (d_pos_ptr != nullptr) pos = int(*d_pos_ptr);
-    else if (use_dev_scalars && d_scalars != nullptr) pos = d_scalars->seq_len;
+    else if (d_seq_len_ptr != nullptr) pos = *d_seq_len_ptr;
     if (pos <= 0 || pos >= max_seq_len) return;
     const int new_blk = pos / B;
     if (pos != new_blk * B) return;
-    if (use_dev_scalars && d_scalars != nullptr) step = d_scalars->step;
+    if (d_step_ptr != nullptr) step = *d_step_ptr;
 
     const int prev_blk  = new_blk - 1;
     const int prev_slot = (new_blk < W) ? prev_blk : (W - 1);
     const int new_slot  = (new_blk < W) ? new_blk  : (W - 1);
     const int ring_slot = (new_blk < W) ? -1 : canonical_ring_slot(prev_blk, lstart, local_blocks);
-    const int host_blk  = is_paged_bm
-        ? ((cpu_dst_blk >= 0) ? cpu_dst_blk : (d_scalars != nullptr ? d_scalars->flush_dst_phys : -1))
-        : ((cpu_dst_blk >= 0) ? cpu_dst_blk : prev_blk);
+    const int host_blk  = (cpu_dst_blk >= 0) ? cpu_dst_blk : prev_blk;
 
     const uint warp_id = tid >> 5u;
     const uint lane = tid & 31u;
@@ -1872,9 +1767,7 @@ kernel void bkv_flush_rotate_seal_wht_t(
     // 1) Quantize & flush prev_slot -> host KV
     if (prev_slot >= 0 && prev_slot < W && prev_blk >= 0 && prev_blk < M && host_blk >= 0 && host_blk < cpu_M) {
         const long src_base = long(prev_slot) * slot_stride + head_off;
-        const long dst_blk_idx = is_paged_bm
-            ? (long(host_blk) * long(H_kv) + long(h))
-            : (long(h) * long(cpu_M) + long(host_blk));
+        const long dst_blk_idx = long(h) * long(cpu_M) + long(host_blk);
         device float* sk_ptr = static_cast<device float*>(a.p[4]) + dst_blk_idx * long(B);
         device float* sv_ptr = static_cast<device float*>(a.p[5]) + dst_blk_idx * long(B);
         if (is_wht4) {
@@ -1914,7 +1807,6 @@ kernel void bkv_flush_rotate_seal_wht_t(
     // 3) Seal completed block into GPU index (BEFORE zeroing new_slot!)
     if (is_sphere) {
         device uchar* sp_packed = static_cast<device uchar*>(a.p[9]);
-        // Externally scored layer (--basinkv-qsa trunk): no sphere index to seal.
         if (sp_packed != nullptr && warp_id == 0u && prev_slot >= 0 && prev_blk >= 0 && prev_blk < M) {
             const long src_base = long(prev_slot) * slot_stride + head_off;
             const long bidx = long(h) * long(M) + long(prev_blk);
@@ -2079,32 +1971,24 @@ kernel void bkv_prefill_seal_quest_i8(
 
     device const float* k_in = static_cast<device const float*>(a.p[0]);
     if (write_host) {
-        device const int* block_table = static_cast<device const int*>(a.p[11]);
-        long dst_blk_idx = -1L;
-        if (block_table != nullptr) {
-            const int phys = block_table[blk];
-            if (phys >= 0 && phys < a.n[13]) dst_blk_idx = long(phys) * long(H_kv) + long(h);
-        } else {
-            const int cpu_blk = cpu_blk0 + bi;
-            dst_blk_idx = long(h) * long(cpu_M) + long(cpu_blk);
-        }
-        if (dst_blk_idx >= 0L) {
-            device const float* v_in = static_cast<device const float*>(a.p[1]);
-            device char*  dk = static_cast<device char*>(a.p[2]) + dst_blk_idx * (long(B) * long(D));
-            device char*  dv = static_cast<device char*>(a.p[3]) + dst_blk_idx * (long(B) * long(D));
-            device float* sk_ptr = static_cast<device float*>(a.p[4]) + dst_blk_idx * long(B);
-            device float* sv_ptr = static_cast<device float*>(a.p[5]) + dst_blk_idx * long(B);
+        const long dst_blk_idx = (a.p[19] != nullptr) ? bkv_cold_idx(a, h, blk, H_kv, cpu_M)
+                                                       : long(h) * long(cpu_M) + long(cpu_blk0 + bi);
+        if (dst_blk_idx < 0) return;
+        device const float* v_in = static_cast<device const float*>(a.p[1]);
+        device char*  dk = static_cast<device char*>(a.p[2]) + dst_blk_idx * (long(B) * long(D));
+        device char*  dv = static_cast<device char*>(a.p[3]) + dst_blk_idx * (long(B) * long(D));
+        device float* sk_ptr = static_cast<device float*>(a.p[4]) + dst_blk_idx * long(B);
+        device float* sv_ptr = static_cast<device float*>(a.p[5]) + dst_blk_idx * long(B);
 
-            for (int t = int(warp_id); t < B; t += 8) {
-                device const float* tk = k_in + in_blk_base + long(t) * in_tok_stride;
-                device const float* tv = v_in + in_blk_base + long(t) * in_tok_stride;
-                quantize_token_int8_warp<float>(tk, tv, dk + long(t) * long(D), dv + long(t) * long(D),
-                                                sk_ptr + t, sv_ptr + t, D, lane);
-            }
+        for (int t = int(warp_id); t < B; t += 8) {
+            device const float* tk = k_in + in_blk_base + long(t) * in_tok_stride;
+            device const float* tv = v_in + in_blk_base + long(t) * in_tok_stride;
+            quantize_token_int8_warp<float>(tk, tv, dk + long(t) * long(D), dv + long(t) * long(D),
+                                            sk_ptr + t, sv_ptr + t, D, lane);
         }
     }
 
-    device char* idx_k_min = static_cast<device char*>(a.p[6]);
+    device char*  idx_k_min = static_cast<device char*>(a.p[6]);
     if (idx_k_min != nullptr) {
         threadgroup float* s_min = smem_mm;
         threadgroup float* s_max = smem_mm + D;
@@ -2156,38 +2040,30 @@ kernel void bkv_prefill_seal_wht_t(
     device const float* wht_signs = static_cast<device const float*>(a.p[10]);
 
     if (write_host) {
-        device const int* block_table = static_cast<device const int*>(a.p[11]);
-        long dst_blk_idx = -1L;
-        if (block_table != nullptr) {
-            const int phys = block_table[blk];
-            if (phys >= 0 && phys < a.n[13]) dst_blk_idx = long(phys) * long(H_kv) + long(h);
+        const long dst_blk_idx = (a.p[19] != nullptr) ? bkv_cold_idx(a, h, blk, H_kv, cpu_M)
+                                                       : long(h) * long(cpu_M) + long(cpu_blk0 + bi);
+        if (dst_blk_idx < 0) return;
+        device const float* v_in = static_cast<device const float*>(a.p[1]);
+        device float* sk_ptr = static_cast<device float*>(a.p[4]) + dst_blk_idx * long(B);
+        device float* sv_ptr = static_cast<device float*>(a.p[5]) + dst_blk_idx * long(B);
+        if (is_wht4) {
+            constexpr int DH = D_CONST / 2;
+            device uchar* dk = static_cast<device uchar*>(a.p[2]) + dst_blk_idx * (long(B) * long(DH));
+            device uchar* dv = static_cast<device uchar*>(a.p[3]) + dst_blk_idx * (long(B) * long(DH));
+            for (int t = int(warp_id); t < B; t += 8) {
+                device const float* tk = k_in + in_blk_base + long(t) * in_tok_stride;
+                device const float* tv = v_in + in_blk_base + long(t) * in_tok_stride;
+                quantize_vec_wht4_warp<float, D_CONST>(tk, wht_signs, dk + long(t) * long(DH), sk_ptr + t, lane);
+                quantize_vec_wht4_warp<float, D_CONST>(tv, wht_signs, dv + long(t) * long(DH), sv_ptr + t, lane);
+            }
         } else {
-            const int cpu_blk = cpu_blk0 + bi;
-            dst_blk_idx = long(h) * long(cpu_M) + long(cpu_blk);
-        }
-        if (dst_blk_idx >= 0L) {
-            device const float* v_in = static_cast<device const float*>(a.p[1]);
-            device float* sk_ptr = static_cast<device float*>(a.p[4]) + dst_blk_idx * long(B);
-            device float* sv_ptr = static_cast<device float*>(a.p[5]) + dst_blk_idx * long(B);
-            if (is_wht4) {
-                constexpr int DH = D_CONST / 2;
-                device uchar* dk = static_cast<device uchar*>(a.p[2]) + dst_blk_idx * (long(B) * long(DH));
-                device uchar* dv = static_cast<device uchar*>(a.p[3]) + dst_blk_idx * (long(B) * long(DH));
-                for (int t = int(warp_id); t < B; t += 8) {
-                    device const float* tk = k_in + in_blk_base + long(t) * in_tok_stride;
-                    device const float* tv = v_in + in_blk_base + long(t) * in_tok_stride;
-                    quantize_vec_wht4_warp<float, D_CONST>(tk, wht_signs, dk + long(t) * long(DH), sk_ptr + t, lane);
-                    quantize_vec_wht4_warp<float, D_CONST>(tv, wht_signs, dv + long(t) * long(DH), sv_ptr + t, lane);
-                }
-            } else {
-                device char* dk = static_cast<device char*>(a.p[2]) + dst_blk_idx * (long(B) * long(D_CONST));
-                device char* dv = static_cast<device char*>(a.p[3]) + dst_blk_idx * (long(B) * long(D_CONST));
-                for (int t = int(warp_id); t < B; t += 8) {
-                    device const float* tk = k_in + in_blk_base + long(t) * in_tok_stride;
-                    device const float* tv = v_in + in_blk_base + long(t) * in_tok_stride;
-                    quantize_token_int8_warp<float>(tk, tv, dk + long(t) * long(D_CONST), dv + long(t) * long(D_CONST),
-                                                    sk_ptr + t, sv_ptr + t, D_CONST, lane);
-                }
+            device char* dk = static_cast<device char*>(a.p[2]) + dst_blk_idx * (long(B) * long(D_CONST));
+            device char* dv = static_cast<device char*>(a.p[3]) + dst_blk_idx * (long(B) * long(D_CONST));
+            for (int t = int(warp_id); t < B; t += 8) {
+                device const float* tk = k_in + in_blk_base + long(t) * in_tok_stride;
+                device const float* tv = v_in + in_blk_base + long(t) * in_tok_stride;
+                quantize_token_int8_warp<float>(tk, tv, dk + long(t) * long(D_CONST), dv + long(t) * long(D_CONST),
+                                                sk_ptr + t, sv_ptr + t, D_CONST, lane);
             }
         }
     }
@@ -2195,7 +2071,6 @@ kernel void bkv_prefill_seal_wht_t(
     const long idx_blk = long(h) * long(M) + long(blk);
     if (is_sphere) {
         device uchar* sp_packed = static_cast<device uchar*>(a.p[6]);
-        // Externally scored layer (--basinkv-qsa trunk): no sphere index to seal.
         if (sp_packed != nullptr && warp_id == 0u) {
             device float* sp_scale  = static_cast<device float*>(a.p[7]);
             device half*  sp_radii  = static_cast<device half*>(a.p[8]);
@@ -2203,29 +2078,27 @@ kernel void bkv_prefill_seal_wht_t(
                 k_in + in_blk_base, in_tok_stride, wht_signs, B, rope_dim,
                 sp_packed + idx_blk * long(D_CONST / 2), sp_scale + idx_blk, sp_radii + idx_blk * 2L, lane);
         }
-    } else {
-        device char* idx_k_min = static_cast<device char*>(a.p[6]);
-        if (idx_k_min != nullptr) {
-            threadgroup float* s_min = smem_mm;
-            threadgroup float* s_max = smem_mm + D_CONST;
-            for (int d = int(tid); d < D_CONST; d += 256) {
-                float mn = float(half(k_in[in_blk_base + d]));
-                float mx = mn;
-                for (int t = 1; t < B; ++t) {
-                    float f = float(half(k_in[in_blk_base + long(t) * in_tok_stride + d]));
-                    mn = fmin(mn, f);
-                    mx = fmax(mx, f);
-                }
-                s_min[d] = mn;
-                s_max[d] = mx;
+    } else if (a.p[6] != nullptr) {
+        threadgroup float* s_min = smem_mm;
+        threadgroup float* s_max = smem_mm + D_CONST;
+        for (int d = int(tid); d < D_CONST; d += 256) {
+            float mn = float(half(k_in[in_blk_base + d]));
+            float mx = mn;
+            for (int t = 1; t < B; ++t) {
+                float f = float(half(k_in[in_blk_base + long(t) * in_tok_stride + d]));
+                mn = fmin(mn, f);
+                mx = fmax(mx, f);
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            device char*  idx_k_max = static_cast<device char*>(a.p[7]);
-            device float* idx_smin  = static_cast<device float*>(a.p[8]);
-            device float* idx_smax  = static_cast<device float*>(a.p[9]);
-            seal_quest_int8_head_tg(s_min, s_max, idx_k_min + idx_blk * long(D_CONST), idx_k_max + idx_blk * long(D_CONST),
-                                    idx_smin + idx_blk, idx_smax + idx_blk, D_CONST, warp_id, lane);
+            s_min[d] = mn;
+            s_max[d] = mx;
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        device char*  idx_k_min = static_cast<device char*>(a.p[6]);
+        device char*  idx_k_max = static_cast<device char*>(a.p[7]);
+        device float* idx_smin  = static_cast<device float*>(a.p[8]);
+        device float* idx_smax  = static_cast<device float*>(a.p[9]);
+        seal_quest_int8_head_tg(s_min, s_max, idx_k_min + idx_blk * long(D_CONST), idx_k_max + idx_blk * long(D_CONST),
+                                idx_smin + idx_blk, idx_smax + idx_blk, D_CONST, warp_id, lane);
     }
 }
 
@@ -2248,7 +2121,6 @@ kernel void bkv_seal_hot_slot_quest_i8(
 ) {
     const int H_kv = a.n[0], M = a.n[1], cpu_M = a.n[2], B = a.n[3], D = a.n[4];
     const int src_slot = a.n[6], blk = a.n[7], host_blk = a.n[8];
-    const bool is_paged_bm = (a.n[11] != 0);
     const int h = int(h_u);
     if (h >= H_kv) return;
 
@@ -2256,27 +2128,23 @@ kernel void bkv_seal_hot_slot_quest_i8(
     const uint lane    = tid & 31u;
     const long tok_stride = long(H_kv) * long(D);
     const long src_base   = long(src_slot) * long(B) * tok_stride + long(h) * long(D);
-    const long dst_blk_idx = is_paged_bm
-        ? (long(host_blk) * long(H_kv) + long(h))
-        : (long(h) * long(cpu_M) + long(host_blk));
+    const long dst_blk_idx = long(h) * long(cpu_M) + long(host_blk);
 
     device const half* hot_k = static_cast<device const half*>(a.p[0]);
     device const half* hot_v = static_cast<device const half*>(a.p[1]);
-    if (host_blk >= 0 && host_blk < cpu_M) {
-        device char*  dk = static_cast<device char*>(a.p[2]) + dst_blk_idx * (long(B) * long(D));
-        device char*  dv = static_cast<device char*>(a.p[3]) + dst_blk_idx * (long(B) * long(D));
-        device float* sk_ptr = static_cast<device float*>(a.p[4]) + dst_blk_idx * long(B);
-        device float* sv_ptr = static_cast<device float*>(a.p[5]) + dst_blk_idx * long(B);
+    device char*  dk = static_cast<device char*>(a.p[2]) + dst_blk_idx * (long(B) * long(D));
+    device char*  dv = static_cast<device char*>(a.p[3]) + dst_blk_idx * (long(B) * long(D));
+    device float* sk_ptr = static_cast<device float*>(a.p[4]) + dst_blk_idx * long(B);
+    device float* sv_ptr = static_cast<device float*>(a.p[5]) + dst_blk_idx * long(B);
 
-        for (int t = int(warp_id); t < B; t += 8) {
-            device const half* tk = hot_k + src_base + long(t) * tok_stride;
-            device const half* tv = hot_v + src_base + long(t) * tok_stride;
-            quantize_token_int8_warp<half>(tk, tv, dk + long(t) * long(D), dv + long(t) * long(D),
-                                           sk_ptr + t, sv_ptr + t, D, lane);
-        }
+    for (int t = int(warp_id); t < B; t += 8) {
+        device const half* tk = hot_k + src_base + long(t) * tok_stride;
+        device const half* tv = hot_v + src_base + long(t) * tok_stride;
+        quantize_token_int8_warp<half>(tk, tv, dk + long(t) * long(D), dv + long(t) * long(D),
+                                       sk_ptr + t, sv_ptr + t, D, lane);
     }
 
-    device char* idx_k_min = static_cast<device char*>(a.p[6]);
+    device char*  idx_k_min = static_cast<device char*>(a.p[6]);
     if (idx_k_min != nullptr) {
         threadgroup float* s_min = smem_mm;
         threadgroup float* s_max = smem_mm + D;
@@ -2311,9 +2179,8 @@ kernel void bkv_seal_hot_slot_wht_t(
     threadgroup float smem_mm[2 * D_CONST];
     const int H_kv = a.n[0], M = a.n[1], cpu_M = a.n[2], B = a.n[3], rope_dim = a.n[5];
     const int src_slot = a.n[6], blk = a.n[7], host_blk = a.n[8];
-    const bool is_sphere   = (a.n[9] != 0);
-    const bool is_wht4     = (a.n[10] != 0);
-    const bool is_paged_bm = (a.n[11] != 0);
+    const bool is_sphere = (a.n[9] != 0);
+    const bool is_wht4   = (a.n[10] != 0);
     const int h = int(h_u);
     if (h >= H_kv) return;
 
@@ -2321,43 +2188,38 @@ kernel void bkv_seal_hot_slot_wht_t(
     const uint lane    = tid & 31u;
     const long tok_stride  = long(H_kv) * long(D_CONST);
     const long src_base    = long(src_slot) * long(B) * tok_stride + long(h) * long(D_CONST);
-    const long dst_blk_idx = is_paged_bm
-        ? (long(host_blk) * long(H_kv) + long(h))
-        : (long(h) * long(cpu_M) + long(host_blk));
+    const long dst_blk_idx = long(h) * long(cpu_M) + long(host_blk);
 
     device const half* hot_k = static_cast<device const half*>(a.p[0]);
     device const half* hot_v = static_cast<device const half*>(a.p[1]);
+    device float* sk_ptr = static_cast<device float*>(a.p[4]) + dst_blk_idx * long(B);
+    device float* sv_ptr = static_cast<device float*>(a.p[5]) + dst_blk_idx * long(B);
     device const float* wht_signs = static_cast<device const float*>(a.p[10]);
 
-    if (host_blk >= 0 && host_blk < cpu_M) {
-        device float* sk_ptr = static_cast<device float*>(a.p[4]) + dst_blk_idx * long(B);
-        device float* sv_ptr = static_cast<device float*>(a.p[5]) + dst_blk_idx * long(B);
-        if (is_wht4) {
-            constexpr int DH = D_CONST / 2;
-            device uchar* dk = static_cast<device uchar*>(a.p[2]) + dst_blk_idx * (long(B) * long(DH));
-            device uchar* dv = static_cast<device uchar*>(a.p[3]) + dst_blk_idx * (long(B) * long(DH));
-            for (int t = int(warp_id); t < B; t += 8) {
-                device const half* tk = hot_k + src_base + long(t) * tok_stride;
-                device const half* tv = hot_v + src_base + long(t) * tok_stride;
-                quantize_vec_wht4_warp<half, D_CONST>(tk, wht_signs, dk + long(t) * long(DH), sk_ptr + t, lane);
-                quantize_vec_wht4_warp<half, D_CONST>(tv, wht_signs, dv + long(t) * long(DH), sv_ptr + t, lane);
-            }
-        } else {
-            device char* dk = static_cast<device char*>(a.p[2]) + dst_blk_idx * (long(B) * long(D_CONST));
-            device char* dv = static_cast<device char*>(a.p[3]) + dst_blk_idx * (long(B) * long(D_CONST));
-            for (int t = int(warp_id); t < B; t += 8) {
-                device const half* tk = hot_k + src_base + long(t) * tok_stride;
-                device const half* tv = hot_v + src_base + long(t) * tok_stride;
-                quantize_token_int8_warp<half>(tk, tv, dk + long(t) * long(D_CONST), dv + long(t) * long(D_CONST),
-                                               sk_ptr + t, sv_ptr + t, D_CONST, lane);
-            }
+    if (is_wht4) {
+        constexpr int DH = D_CONST / 2;
+        device uchar* dk = static_cast<device uchar*>(a.p[2]) + dst_blk_idx * (long(B) * long(DH));
+        device uchar* dv = static_cast<device uchar*>(a.p[3]) + dst_blk_idx * (long(B) * long(DH));
+        for (int t = int(warp_id); t < B; t += 8) {
+            device const half* tk = hot_k + src_base + long(t) * tok_stride;
+            device const half* tv = hot_v + src_base + long(t) * tok_stride;
+            quantize_vec_wht4_warp<half, D_CONST>(tk, wht_signs, dk + long(t) * long(DH), sk_ptr + t, lane);
+            quantize_vec_wht4_warp<half, D_CONST>(tv, wht_signs, dv + long(t) * long(DH), sv_ptr + t, lane);
+        }
+    } else {
+        device char* dk = static_cast<device char*>(a.p[2]) + dst_blk_idx * (long(B) * long(D_CONST));
+        device char* dv = static_cast<device char*>(a.p[3]) + dst_blk_idx * (long(B) * long(D_CONST));
+        for (int t = int(warp_id); t < B; t += 8) {
+            device const half* tk = hot_k + src_base + long(t) * tok_stride;
+            device const half* tv = hot_v + src_base + long(t) * tok_stride;
+            quantize_token_int8_warp<half>(tk, tv, dk + long(t) * long(D_CONST), dv + long(t) * long(D_CONST),
+                                           sk_ptr + t, sv_ptr + t, D_CONST, lane);
         }
     }
 
     const long idx_blk = long(h) * long(M) + long(blk);
     if (is_sphere) {
         device uchar* sp_packed = static_cast<device uchar*>(a.p[6]);
-        // Externally scored layer (--basinkv-qsa trunk): no sphere index to seal.
         if (sp_packed != nullptr && warp_id == 0u) {
             device float* sp_scale  = static_cast<device float*>(a.p[7]);
             device half*  sp_radii  = static_cast<device half*>(a.p[8]);
@@ -2365,29 +2227,27 @@ kernel void bkv_seal_hot_slot_wht_t(
                 hot_k + src_base, tok_stride, wht_signs, B, rope_dim,
                 sp_packed + idx_blk * long(D_CONST / 2), sp_scale + idx_blk, sp_radii + idx_blk * 2L, lane);
         }
-    } else {
-        device char* idx_k_min = static_cast<device char*>(a.p[6]);
-        if (idx_k_min != nullptr) {
-            threadgroup float* s_min = smem_mm;
-            threadgroup float* s_max = smem_mm + D_CONST;
-            for (int d = int(tid); d < D_CONST; d += 256) {
-                float mn = float(hot_k[src_base + d]);
-                float mx = mn;
-                for (int t = 1; t < B; ++t) {
-                    float f = float(hot_k[src_base + long(t) * tok_stride + d]);
-                    mn = fmin(mn, f);
-                    mx = fmax(mx, f);
-                }
-                s_min[d] = mn;
-                s_max[d] = mx;
+    } else if (a.p[6] != nullptr) {
+        threadgroup float* s_min = smem_mm;
+        threadgroup float* s_max = smem_mm + D_CONST;
+        for (int d = int(tid); d < D_CONST; d += 256) {
+            float mn = float(hot_k[src_base + d]);
+            float mx = mn;
+            for (int t = 1; t < B; ++t) {
+                float f = float(hot_k[src_base + long(t) * tok_stride + d]);
+                mn = fmin(mn, f);
+                mx = fmax(mx, f);
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            device char*  idx_k_max = static_cast<device char*>(a.p[7]);
-            device float* idx_smin  = static_cast<device float*>(a.p[8]);
-            device float* idx_smax  = static_cast<device float*>(a.p[9]);
-            seal_quest_int8_head_tg(s_min, s_max, idx_k_min + idx_blk * long(D_CONST), idx_k_max + idx_blk * long(D_CONST),
-                                    idx_smin + idx_blk, idx_smax + idx_blk, D_CONST, warp_id, lane);
+            s_min[d] = mn;
+            s_max[d] = mx;
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        device char*  idx_k_min = static_cast<device char*>(a.p[6]);
+        device char*  idx_k_max = static_cast<device char*>(a.p[7]);
+        device float* idx_smin  = static_cast<device float*>(a.p[8]);
+        device float* idx_smax  = static_cast<device float*>(a.p[9]);
+        seal_quest_int8_head_tg(s_min, s_max, idx_k_min + idx_blk * long(D_CONST), idx_k_max + idx_blk * long(D_CONST),
+                                idx_smin + idx_blk, idx_smax + idx_blk, D_CONST, warp_id, lane);
     }
 }
 
@@ -2423,15 +2283,8 @@ kernel void bkv_materialize_i8(
     if (log_row < flushed_rows) {
         const int blk = log_row / B;
         const int off = log_row - blk * B;
-        device const int* block_table = static_cast<device const int*>(a.p[9]);
-        long bidx;
-        if (block_table != nullptr) {
-            const int phys = block_table[blk];
-            if (phys < 0 || phys >= a.n[8]) return;
-            bidx = long(phys) * long(H_kv) + long(h);
-        } else {
-            bidx = long(h) * long(M) + long(blk);
-        }
+        const long bidx = bkv_cold_idx(a, h, blk, H_kv, M);
+        if (bidx < 0) return;
         const long src_base = (bidx * long(B) + long(off)) * long(D);
         device const char*  cpu_k  = static_cast<device const char*>(a.p[0]);
         device const char*  cpu_v  = static_cast<device const char*>(a.p[1]);
@@ -2481,15 +2334,8 @@ kernel void bkv_materialize_wht4_t(
         constexpr int DH = D_CONST / 2;
         const int blk = log_row / B;
         const int off = log_row - blk * B;
-        device const int* block_table = static_cast<device const int*>(a.p[9]);
-        long bidx;
-        if (block_table != nullptr) {
-            const int phys = block_table[blk];
-            if (phys < 0 || phys >= a.n[8]) return;
-            bidx = long(phys) * long(H_kv) + long(h);
-        } else {
-            bidx = long(h) * long(M) + long(blk);
-        }
+        const long bidx = bkv_cold_idx(a, h, blk, H_kv, M);
+        if (bidx < 0) return;
         const long src_base = (bidx * long(B) + long(off)) * long(DH);
         device const uchar* sk    = static_cast<device const uchar*>(a.p[0]) + src_base;
         device const uchar* sv    = static_cast<device const uchar*>(a.p[1]) + src_base;
@@ -2538,15 +2384,8 @@ kernel void bkv_reseed_i8(
     if (blk < 0 || blk >= flushed_blks) return;
 
     const long blk_elems = long(B) * long(D);
-    device const int* block_table = static_cast<device const int*>(a.p[8]);
-    long bidx;
-    if (block_table != nullptr) {
-        const int phys = block_table[blk];
-        if (phys < 0 || phys >= a.n[6]) return;
-        bidx = long(phys) * long(H_kv) + long(h);
-    } else {
-        bidx = long(h) * long(M) + long(blk);
-    }
+    const long bidx = bkv_cold_idx(a, h, blk, H_kv, M);
+    if (bidx < 0) return;
     device const char*  sk_src = static_cast<device const char*>(a.p[0])  + bidx * blk_elems;
     device const char*  sv_src = static_cast<device const char*>(a.p[1])  + bidx * blk_elems;
     device const float* ks_ptr = static_cast<device const float*>(a.p[2]) + bidx * long(B);
@@ -2579,15 +2418,8 @@ kernel void bkv_reseed_wht4_t(
     if (blk < 0 || blk >= flushed_blks) return;
 
     constexpr int DH = D_CONST / 2;
-    device const int* block_table = static_cast<device const int*>(a.p[8]);
-    long bidx;
-    if (block_table != nullptr) {
-        const int phys = block_table[blk];
-        if (phys < 0 || phys >= a.n[6]) return;
-        bidx = long(phys) * long(H_kv) + long(h);
-    } else {
-        bidx = long(h) * long(M) + long(blk);
-    }
+    const long bidx = bkv_cold_idx(a, h, blk, H_kv, M);
+    if (bidx < 0) return;
     device const uchar* sk_src = static_cast<device const uchar*>(a.p[0]) + bidx * (long(B) * long(DH));
     device const uchar* sv_src = static_cast<device const uchar*>(a.p[1]) + bidx * (long(B) * long(DH));
     device const float* ks_ptr = static_cast<device const float*>(a.p[2]) + bidx * long(B);
@@ -3067,15 +2899,8 @@ kernel void bkv_uva_gather_i8_q8(
     if (h >= H_kv || sb < 0 || sb >= M || ds < 0 || ds >= W) return;
 
     const long blk_elems = long(B) * long(D);
-    device const int* block_table = static_cast<device const int*>(a.p[10]);
-    long src_idx;
-    if (block_table != nullptr) {
-        const int phys = block_table[sb];
-        if (phys < 0 || phys >= a.n[6]) return;
-        src_idx = long(phys) * long(H_kv) + long(h);
-    } else {
-        src_idx = long(h) * long(M) + long(sb);
-    }
+    const long src_idx = bkv_cold_idx(a, h, sb, H_kv, M);
+    if (src_idx < 0) return;
     device const char*  sk_src = static_cast<device const char*>(a.p[0])  + src_idx * blk_elems;
     device const char*  sv_src = static_cast<device const char*>(a.p[1])  + src_idx * blk_elems;
     device const float* ks_ptr = static_cast<device const float*>(a.p[2]) + src_idx * long(B);
@@ -3088,8 +2913,8 @@ kernel void bkv_uva_gather_i8_q8(
     const long sc_dst_base   = long(ds) * long(B) * sc_tok_stride + long(h) * long(nb_head);
     device char* dk_c = static_cast<device char*>(a.p[4])  + dst_base;
     device char* dv_c = static_cast<device char*>(a.p[5])  + dst_base;
-    device half* dk_s = static_cast<device half*>(a.p[11]) + sc_dst_base;
-    device half* dv_s = static_cast<device half*>(a.p[12]) + sc_dst_base;
+    device half* dk_s = static_cast<device half*>(a.p[10]) + sc_dst_base;
+    device half* dv_s = static_cast<device half*>(a.p[11]) + sc_dst_base;
 
     const uint warp_id = tid >> 5u;
     const uint lane    = tid & 31u;
@@ -3122,15 +2947,8 @@ kernel void bkv_uva_gather_wht4_q8_t(
     constexpr int D_HALF  = D_CONST / 2;
     constexpr int NB_HEAD = D_CONST / 32;
     const long blk_bytes = long(B) * long(D_HALF);
-    device const int* block_table = static_cast<device const int*>(a.p[10]);
-    long src_idx;
-    if (block_table != nullptr) {
-        const int phys = block_table[sb];
-        if (phys < 0 || phys >= a.n[6]) return;
-        src_idx = long(phys) * long(H_kv) + long(h);
-    } else {
-        src_idx = long(h) * long(M) + long(sb);
-    }
+    const long src_idx = bkv_cold_idx(a, h, sb, H_kv, M);
+    if (src_idx < 0) return;
     device const uchar* sk_src = static_cast<device const uchar*>(a.p[0]) + src_idx * blk_bytes;
     device const uchar* sv_src = static_cast<device const uchar*>(a.p[1]) + src_idx * blk_bytes;
     device const float* ks_ptr = static_cast<device const float*>(a.p[2]) + src_idx * long(B);
@@ -3143,8 +2961,8 @@ kernel void bkv_uva_gather_wht4_q8_t(
     const long sc_dst_base   = long(ds) * long(B) * sc_tok_stride + long(h) * long(NB_HEAD);
     device char* dk_c = static_cast<device char*>(a.p[4])  + dst_base;
     device char* dv_c = static_cast<device char*>(a.p[5])  + dst_base;
-    device half* dk_s = static_cast<device half*>(a.p[11]) + sc_dst_base;
-    device half* dv_s = static_cast<device half*>(a.p[12]) + sc_dst_base;
+    device half* dk_s = static_cast<device half*>(a.p[10]) + sc_dst_base;
+    device half* dv_s = static_cast<device half*>(a.p[11]) + sc_dst_base;
 
     const uint warp_id = tid >> 5u;
     const uint lane    = tid & 31u;
@@ -3256,6 +3074,8 @@ INST_STAGED_GATHER_WHT4_Q8(320)
 INST_STAGED_GATHER_WHT4_Q8(512)
 
 // ---- 9d. Q8_0 1-Launch Block-Boundary Flush + Ring Rotate + Seal + Zero + Rebind ----
+// Note: a.p[16]=hot_k_scale, a.p[17]=hot_v_scale, a.p[18]=(d_pos_ptr if a.n[14]!=0 else d_seq_len_ptr),
+// a.p[19]=d_step_ptr so all pointers fit inside the 20-pointer BasinArgs budget.
 
 kernel void bkv_flush_rotate_seal_quest_i8_q8(
     constant BasinArgs& a [[buffer(0)]],
@@ -3265,57 +3085,52 @@ kernel void bkv_flush_rotate_seal_quest_i8_q8(
     const int H_kv = a.n[0], W = a.n[1], M = a.n[2], B = a.n[3], D = a.n[4];
     const int max_seq_len = a.n[6], local_blocks = a.n[7], lstart = a.n[8];
     const int cpu_M = a.n[9], cpu_dst_blk = a.n[10], static_pos = a.n[11];
-    const int flags = a.n[14];
-    const bool use_dev_scalars = (flags & 1) != 0;
-    const bool is_paged_bm     = (flags & 2) != 0;
+    const bool pos_is_i64 = (a.n[14] != 0);
     long step = a.i64[0];
 
     const int h = int(h_u);
     if (h >= H_kv) return;
 
-    device const long*            d_pos_ptr = static_cast<device const long*>(a.p[16]);
-    device const BasinDevScalars* d_scalars = static_cast<device const BasinDevScalars*>(a.p[17]);
+    device const long* d_step_ptr = static_cast<device const long*>(a.p[19]);
 
     int pos = static_pos;
-    if (d_pos_ptr != nullptr) pos = int(*d_pos_ptr);
-    else if (use_dev_scalars && d_scalars != nullptr) pos = d_scalars->seq_len;
+    if (a.p[18] != nullptr) {
+        pos = pos_is_i64 ? int(*static_cast<device const long*>(a.p[18]))
+                         : (*static_cast<device const int*>(a.p[18]));
+    }
     if (pos <= 0 || pos >= max_seq_len) return;
     const int new_blk = pos / B;
     if (pos != new_blk * B) return;
-    if (use_dev_scalars && d_scalars != nullptr) step = d_scalars->step;
+    if (d_step_ptr != nullptr) step = *d_step_ptr;
 
     const int prev_blk  = new_blk - 1;
     const int prev_slot = (new_blk < W) ? prev_blk : (W - 1);
     const int new_slot  = (new_blk < W) ? new_blk  : (W - 1);
     const int ring_slot = (new_blk < W) ? -1 : canonical_ring_slot(prev_blk, lstart, local_blocks);
-    const int host_blk  = is_paged_bm
-        ? ((cpu_dst_blk >= 0) ? cpu_dst_blk : (d_scalars != nullptr ? d_scalars->flush_dst_phys : -1))
-        : ((cpu_dst_blk >= 0) ? cpu_dst_blk : prev_blk);
+    const int host_blk  = (cpu_dst_blk >= 0) ? cpu_dst_blk : prev_blk;
 
-    const uint warp_id       = tid >> 5u;
-    const uint lane          = tid & 31u;
-    const int  nb_head       = D >> 5;
-    const long tok_stride    = long(H_kv) * long(D);
-    const long slot_stride   = long(B) * tok_stride;
-    const long head_off      = long(h) * long(D);
-    const long blk_elems     = long(B) * long(D);
-    const long sc_tok_stride = long(H_kv) * long(nb_head);
+    const uint warp_id        = tid >> 5u;
+    const uint lane           = tid & 31u;
+    const int  nb_head        = D >> 5;
+    const long tok_stride     = long(H_kv) * long(D);
+    const long slot_stride    = long(B) * tok_stride;
+    const long head_off       = long(h) * long(D);
+    const long blk_elems      = long(B) * long(D);
+    const long sc_tok_stride  = long(H_kv) * long(nb_head);
     const long sc_slot_stride = long(B) * sc_tok_stride;
-    const long sc_head_off   = long(h) * long(nb_head);
-    const long blk_scales    = long(B) * long(nb_head);
+    const long sc_head_off    = long(h) * long(nb_head);
+    const long blk_scales     = long(B) * long(nb_head);
 
     device char* hot_k_q8    = static_cast<device char*>(a.p[0]);
     device char* hot_v_q8    = static_cast<device char*>(a.p[1]);
-    device half* hot_k_scale = static_cast<device half*>(a.p[18]);
-    device half* hot_v_scale = static_cast<device half*>(a.p[19]);
+    device half* hot_k_scale = static_cast<device half*>(a.p[16]);
+    device half* hot_v_scale = static_cast<device half*>(a.p[17]);
 
     // 1) Quantize & flush prev_slot -> host KV
     if (prev_slot >= 0 && prev_slot < W && prev_blk >= 0 && prev_blk < M && host_blk >= 0 && host_blk < cpu_M) {
         const long src_base    = long(prev_slot) * slot_stride + head_off;
         const long sc_src_base = long(prev_slot) * sc_slot_stride + sc_head_off;
-        const long dst_blk_idx = is_paged_bm
-            ? (long(host_blk) * long(H_kv) + long(h))
-            : (long(h) * long(cpu_M) + long(host_blk));
+        const long dst_blk_idx = long(h) * long(cpu_M) + long(host_blk);
         device float* sk_ptr = static_cast<device float*>(a.p[4]) + dst_blk_idx * long(B);
         device float* sv_ptr = static_cast<device float*>(a.p[5]) + dst_blk_idx * long(B);
         device char* dk = static_cast<device char*>(a.p[2]) + dst_blk_idx * blk_elems;
@@ -3410,34 +3225,31 @@ kernel void bkv_flush_rotate_seal_wht_q8_t(
     const int H_kv = a.n[0], W = a.n[1], M = a.n[2], B = a.n[3], rope_dim = a.n[5];
     const int max_seq_len = a.n[6], local_blocks = a.n[7], lstart = a.n[8];
     const int cpu_M = a.n[9], cpu_dst_blk = a.n[10], static_pos = a.n[11];
-    const bool is_sphere = (a.n[12] != 0);
-    const bool is_wht4   = (a.n[13] != 0);
-    const int flags = a.n[14];
-    const bool use_dev_scalars = (flags & 1) != 0;
-    const bool is_paged_bm     = (flags & 2) != 0;
+    const bool is_sphere  = (a.n[12] != 0);
+    const bool is_wht4    = (a.n[13] != 0);
+    const bool pos_is_i64 = (a.n[14] != 0);
     long step = a.i64[0];
 
     const int h = int(h_u);
     if (h >= H_kv) return;
 
-    device const long*            d_pos_ptr = static_cast<device const long*>(a.p[16]);
-    device const BasinDevScalars* d_scalars = static_cast<device const BasinDevScalars*>(a.p[17]);
+    device const long* d_step_ptr = static_cast<device const long*>(a.p[19]);
 
     int pos = static_pos;
-    if (d_pos_ptr != nullptr) pos = int(*d_pos_ptr);
-    else if (use_dev_scalars && d_scalars != nullptr) pos = d_scalars->seq_len;
+    if (a.p[18] != nullptr) {
+        pos = pos_is_i64 ? int(*static_cast<device const long*>(a.p[18]))
+                         : (*static_cast<device const int*>(a.p[18]));
+    }
     if (pos <= 0 || pos >= max_seq_len) return;
     const int new_blk = pos / B;
     if (pos != new_blk * B) return;
-    if (use_dev_scalars && d_scalars != nullptr) step = d_scalars->step;
+    if (d_step_ptr != nullptr) step = *d_step_ptr;
 
     const int prev_blk  = new_blk - 1;
     const int prev_slot = (new_blk < W) ? prev_blk : (W - 1);
     const int new_slot  = (new_blk < W) ? new_blk  : (W - 1);
     const int ring_slot = (new_blk < W) ? -1 : canonical_ring_slot(prev_blk, lstart, local_blocks);
-    const int host_blk  = is_paged_bm
-        ? ((cpu_dst_blk >= 0) ? cpu_dst_blk : (d_scalars != nullptr ? d_scalars->flush_dst_phys : -1))
-        : ((cpu_dst_blk >= 0) ? cpu_dst_blk : prev_blk);
+    const int host_blk  = (cpu_dst_blk >= 0) ? cpu_dst_blk : prev_blk;
 
     constexpr int NB_HEAD = D_CONST / 32;
     const uint warp_id        = tid >> 5u;
@@ -3453,17 +3265,15 @@ kernel void bkv_flush_rotate_seal_wht_q8_t(
 
     device char* hot_k_q8         = static_cast<device char*>(a.p[0]);
     device char* hot_v_q8         = static_cast<device char*>(a.p[1]);
-    device half* hot_k_scale      = static_cast<device half*>(a.p[18]);
-    device half* hot_v_scale      = static_cast<device half*>(a.p[19]);
+    device half* hot_k_scale      = static_cast<device half*>(a.p[16]);
+    device half* hot_v_scale      = static_cast<device half*>(a.p[17]);
     device const float* wht_signs = static_cast<device const float*>(a.p[15]);
 
     // 1) Quantize & flush prev_slot -> host KV
     if (prev_slot >= 0 && prev_slot < W && prev_blk >= 0 && prev_blk < M && host_blk >= 0 && host_blk < cpu_M) {
         const long src_base    = long(prev_slot) * slot_stride + head_off;
         const long sc_src_base = long(prev_slot) * sc_slot_stride + sc_head_off;
-        const long dst_blk_idx = is_paged_bm
-            ? (long(host_blk) * long(H_kv) + long(h))
-            : (long(h) * long(cpu_M) + long(host_blk));
+        const long dst_blk_idx = long(h) * long(cpu_M) + long(host_blk);
         device float* sk_ptr = static_cast<device float*>(a.p[4]) + dst_blk_idx * long(B);
         device float* sv_ptr = static_cast<device float*>(a.p[5]) + dst_blk_idx * long(B);
         if (is_wht4) {
@@ -3514,7 +3324,6 @@ kernel void bkv_flush_rotate_seal_wht_q8_t(
     // 3) Seal completed block into GPU index (BEFORE zeroing new_slot!)
     if (is_sphere) {
         device uchar* sp_packed = static_cast<device uchar*>(a.p[9]);
-        // Externally scored layer (--basinkv-qsa trunk): no sphere index to seal.
         if (sp_packed != nullptr && warp_id == 0u && prev_slot >= 0 && prev_blk >= 0 && prev_blk < M) {
             const long src_base    = long(prev_slot) * slot_stride + head_off;
             const long sc_src_base = long(prev_slot) * sc_slot_stride + sc_head_off;
@@ -3598,7 +3407,6 @@ kernel void bkv_seal_hot_slot_quest_i8_q8(
 ) {
     const int H_kv = a.n[0], M = a.n[1], cpu_M = a.n[2], B = a.n[3], D = a.n[4];
     const int src_slot = a.n[6], blk = a.n[7], host_blk = a.n[8];
-    const bool is_paged_bm = (a.n[11] != 0);
     const int h = int(h_u);
     if (h >= H_kv) return;
 
@@ -3609,28 +3417,24 @@ kernel void bkv_seal_hot_slot_quest_i8_q8(
     const long sc_tok_stride = long(H_kv) * long(nb_head);
     const long src_base      = long(src_slot) * long(B) * tok_stride + long(h) * long(D);
     const long sc_src_base   = long(src_slot) * long(B) * sc_tok_stride + long(h) * long(nb_head);
-    const long dst_blk_idx   = is_paged_bm
-        ? (long(host_blk) * long(H_kv) + long(h))
-        : (long(h) * long(cpu_M) + long(host_blk));
+    const long dst_blk_idx   = long(h) * long(cpu_M) + long(host_blk);
 
     device const char* hot_k_q8    = static_cast<device const char*>(a.p[0]);
     device const char* hot_v_q8    = static_cast<device const char*>(a.p[1]);
     device const half* hot_k_scale = static_cast<device const half*>(a.p[11]);
     device const half* hot_v_scale = static_cast<device const half*>(a.p[12]);
 
-    if (host_blk >= 0 && host_blk < cpu_M) {
-        device char*  dk = static_cast<device char*>(a.p[2]) + dst_blk_idx * (long(B) * long(D));
-        device char*  dv = static_cast<device char*>(a.p[3]) + dst_blk_idx * (long(B) * long(D));
-        device float* sk_ptr = static_cast<device float*>(a.p[4]) + dst_blk_idx * long(B);
-        device float* sv_ptr = static_cast<device float*>(a.p[5]) + dst_blk_idx * long(B);
+    device char*  dk = static_cast<device char*>(a.p[2]) + dst_blk_idx * (long(B) * long(D));
+    device char*  dv = static_cast<device char*>(a.p[3]) + dst_blk_idx * (long(B) * long(D));
+    device float* sk_ptr = static_cast<device float*>(a.p[4]) + dst_blk_idx * long(B);
+    device float* sv_ptr = static_cast<device float*>(a.p[5]) + dst_blk_idx * long(B);
 
-        for (int t = int(warp_id); t < B; t += 8) {
-            quantize_token_int8_from_q8_warp(
-                hot_k_q8 + src_base + long(t) * tok_stride, hot_k_scale + sc_src_base + long(t) * sc_tok_stride,
-                hot_v_q8 + src_base + long(t) * tok_stride, hot_v_scale + sc_src_base + long(t) * sc_tok_stride,
-                dk + long(t) * long(D), dv + long(t) * long(D),
-                sk_ptr + t, sv_ptr + t, D, lane);
-        }
+    for (int t = int(warp_id); t < B; t += 8) {
+        quantize_token_int8_from_q8_warp(
+            hot_k_q8 + src_base + long(t) * tok_stride, hot_k_scale + sc_src_base + long(t) * sc_tok_stride,
+            hot_v_q8 + src_base + long(t) * tok_stride, hot_v_scale + sc_src_base + long(t) * sc_tok_stride,
+            dk + long(t) * long(D), dv + long(t) * long(D),
+            sk_ptr + t, sv_ptr + t, D, lane);
     }
 
     device char* idx_k_min = static_cast<device char*>(a.p[6]);
@@ -3670,9 +3474,8 @@ kernel void bkv_seal_hot_slot_wht_q8_t(
     threadgroup float smem_mm[2 * D_CONST];
     const int H_kv = a.n[0], M = a.n[1], cpu_M = a.n[2], B = a.n[3], rope_dim = a.n[5];
     const int src_slot = a.n[6], blk = a.n[7], host_blk = a.n[8];
-    const bool is_sphere   = (a.n[9] != 0);
-    const bool is_wht4     = (a.n[10] != 0);
-    const bool is_paged_bm = (a.n[11] != 0);
+    const bool is_sphere = (a.n[9] != 0);
+    const bool is_wht4   = (a.n[10] != 0);
     const int h = int(h_u);
     if (h >= H_kv) return;
 
@@ -3683,9 +3486,7 @@ kernel void bkv_seal_hot_slot_wht_q8_t(
     const long sc_tok_stride = long(H_kv) * long(NB_HEAD);
     const long src_base      = long(src_slot) * long(B) * tok_stride + long(h) * long(D_CONST);
     const long sc_src_base   = long(src_slot) * long(B) * sc_tok_stride + long(h) * long(NB_HEAD);
-    const long dst_blk_idx   = is_paged_bm
-        ? (long(host_blk) * long(H_kv) + long(h))
-        : (long(h) * long(cpu_M) + long(host_blk));
+    const long dst_blk_idx   = long(h) * long(cpu_M) + long(host_blk);
 
     device const char* hot_k_q8    = static_cast<device const char*>(a.p[0]);
     device const char* hot_v_q8    = static_cast<device const char*>(a.p[1]);
@@ -3693,38 +3494,35 @@ kernel void bkv_seal_hot_slot_wht_q8_t(
     device const half* hot_v_scale = static_cast<device const half*>(a.p[12]);
     device const float* wht_signs  = static_cast<device const float*>(a.p[10]);
 
-    if (host_blk >= 0 && host_blk < cpu_M) {
-        device float* sk_ptr = static_cast<device float*>(a.p[4]) + dst_blk_idx * long(B);
-        device float* sv_ptr = static_cast<device float*>(a.p[5]) + dst_blk_idx * long(B);
-        if (is_wht4) {
-            constexpr int DH = D_CONST / 2;
-            device uchar* dk = static_cast<device uchar*>(a.p[2]) + dst_blk_idx * (long(B) * long(DH));
-            device uchar* dv = static_cast<device uchar*>(a.p[3]) + dst_blk_idx * (long(B) * long(DH));
-            for (int t = int(warp_id); t < B; t += 8) {
-                quantize_vec_wht4_from_q8_warp<D_CONST>(
-                    hot_k_q8 + src_base + long(t) * tok_stride, hot_k_scale + sc_src_base + long(t) * sc_tok_stride,
-                    wht_signs, dk + long(t) * long(DH), sk_ptr + t, lane);
-                quantize_vec_wht4_from_q8_warp<D_CONST>(
-                    hot_v_q8 + src_base + long(t) * tok_stride, hot_v_scale + sc_src_base + long(t) * sc_tok_stride,
-                    wht_signs, dv + long(t) * long(DH), sv_ptr + t, lane);
-            }
-        } else {
-            device char* dk = static_cast<device char*>(a.p[2]) + dst_blk_idx * (long(B) * long(D_CONST));
-            device char* dv = static_cast<device char*>(a.p[3]) + dst_blk_idx * (long(B) * long(D_CONST));
-            for (int t = int(warp_id); t < B; t += 8) {
-                quantize_token_int8_from_q8_warp(
-                    hot_k_q8 + src_base + long(t) * tok_stride, hot_k_scale + sc_src_base + long(t) * sc_tok_stride,
-                    hot_v_q8 + src_base + long(t) * tok_stride, hot_v_scale + sc_src_base + long(t) * sc_tok_stride,
-                    dk + long(t) * long(D_CONST), dv + long(t) * long(D_CONST),
-                    sk_ptr + t, sv_ptr + t, D_CONST, lane);
-            }
+    device float* sk_ptr = static_cast<device float*>(a.p[4]) + dst_blk_idx * long(B);
+    device float* sv_ptr = static_cast<device float*>(a.p[5]) + dst_blk_idx * long(B);
+    if (is_wht4) {
+        constexpr int DH = D_CONST / 2;
+        device uchar* dk = static_cast<device uchar*>(a.p[2]) + dst_blk_idx * (long(B) * long(DH));
+        device uchar* dv = static_cast<device uchar*>(a.p[3]) + dst_blk_idx * (long(B) * long(DH));
+        for (int t = int(warp_id); t < B; t += 8) {
+            quantize_vec_wht4_from_q8_warp<D_CONST>(
+                hot_k_q8 + src_base + long(t) * tok_stride, hot_k_scale + sc_src_base + long(t) * sc_tok_stride,
+                wht_signs, dk + long(t) * long(DH), sk_ptr + t, lane);
+            quantize_vec_wht4_from_q8_warp<D_CONST>(
+                hot_v_q8 + src_base + long(t) * tok_stride, hot_v_scale + sc_src_base + long(t) * sc_tok_stride,
+                wht_signs, dv + long(t) * long(DH), sv_ptr + t, lane);
+        }
+    } else {
+        device char* dk = static_cast<device char*>(a.p[2]) + dst_blk_idx * (long(B) * long(D_CONST));
+        device char* dv = static_cast<device char*>(a.p[3]) + dst_blk_idx * (long(B) * long(D_CONST));
+        for (int t = int(warp_id); t < B; t += 8) {
+            quantize_token_int8_from_q8_warp(
+                hot_k_q8 + src_base + long(t) * tok_stride, hot_k_scale + sc_src_base + long(t) * sc_tok_stride,
+                hot_v_q8 + src_base + long(t) * tok_stride, hot_v_scale + sc_src_base + long(t) * sc_tok_stride,
+                dk + long(t) * long(D_CONST), dv + long(t) * long(D_CONST),
+                sk_ptr + t, sv_ptr + t, D_CONST, lane);
         }
     }
 
     const long idx_blk = long(h) * long(M) + long(blk);
     if (is_sphere) {
         device uchar* sp_packed = static_cast<device uchar*>(a.p[6]);
-        // Externally scored layer (--basinkv-qsa trunk): no sphere index to seal.
         if (sp_packed != nullptr && warp_id == 0u) {
             device float* sp_scale  = static_cast<device float*>(a.p[7]);
             device half*  sp_radii  = static_cast<device half*>(a.p[8]);
@@ -3733,31 +3531,29 @@ kernel void bkv_seal_hot_slot_wht_q8_t(
                 wht_signs, B, rope_dim,
                 sp_packed + idx_blk * long(D_CONST / 2), sp_scale + idx_blk, sp_radii + idx_blk * 2L, lane);
         }
-    } else {
-        device char* idx_k_min = static_cast<device char*>(a.p[6]);
-        if (idx_k_min != nullptr) {
-            threadgroup float* s_min = smem_mm;
-            threadgroup float* s_max = smem_mm + D_CONST;
-            for (int d = int(tid); d < D_CONST; d += 256) {
-                const long g = long(d >> 5);
-                float mn = float(hot_k_q8[src_base + d]) * float(hot_k_scale[sc_src_base + g]);
-                float mx = mn;
-                for (int t = 1; t < B; ++t) {
-                    float f = float(hot_k_q8[src_base + long(t) * tok_stride + d]) *
-                              float(hot_k_scale[sc_src_base + long(t) * sc_tok_stride + g]);
-                    mn = fmin(mn, f);
-                    mx = fmax(mx, f);
-                }
-                s_min[d] = mn;
-                s_max[d] = mx;
+    } else if (a.p[6] != nullptr) {
+        threadgroup float* s_min = smem_mm;
+        threadgroup float* s_max = smem_mm + D_CONST;
+        for (int d = int(tid); d < D_CONST; d += 256) {
+            const long g = long(d >> 5);
+            float mn = float(hot_k_q8[src_base + d]) * float(hot_k_scale[sc_src_base + g]);
+            float mx = mn;
+            for (int t = 1; t < B; ++t) {
+                float f = float(hot_k_q8[src_base + long(t) * tok_stride + d]) *
+                          float(hot_k_scale[sc_src_base + long(t) * sc_tok_stride + g]);
+                mn = fmin(mn, f);
+                mx = fmax(mx, f);
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            device char*  idx_k_max = static_cast<device char*>(a.p[7]);
-            device float* idx_smin  = static_cast<device float*>(a.p[8]);
-            device float* idx_smax  = static_cast<device float*>(a.p[9]);
-            seal_quest_int8_head_tg(s_min, s_max, idx_k_min + idx_blk * long(D_CONST), idx_k_max + idx_blk * long(D_CONST),
-                                    idx_smin + idx_blk, idx_smax + idx_blk, D_CONST, warp_id, lane);
+            s_min[d] = mn;
+            s_max[d] = mx;
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        device char*  idx_k_min = static_cast<device char*>(a.p[6]);
+        device char*  idx_k_max = static_cast<device char*>(a.p[7]);
+        device float* idx_smin  = static_cast<device float*>(a.p[8]);
+        device float* idx_smax  = static_cast<device float*>(a.p[9]);
+        seal_quest_int8_head_tg(s_min, s_max, idx_k_min + idx_blk * long(D_CONST), idx_k_max + idx_blk * long(D_CONST),
+                                idx_smin + idx_blk, idx_smax + idx_blk, D_CONST, warp_id, lane);
     }
 }
 
@@ -3793,15 +3589,8 @@ kernel void bkv_materialize_i8_q8(
     if (log_row < flushed_rows) {
         const int blk = log_row / B;
         const int off = log_row - blk * B;
-        device const int* block_table = static_cast<device const int*>(a.p[9]);
-        long bidx;
-        if (block_table != nullptr) {
-            const int phys = block_table[blk];
-            if (phys < 0 || phys >= a.n[8]) return;
-            bidx = long(phys) * long(H_kv) + long(h);
-        } else {
-            bidx = long(h) * long(M) + long(blk);
-        }
+        const long bidx = bkv_cold_idx(a, h, blk, H_kv, M);
+        if (bidx < 0) return;
         const long src_base = (bidx * long(B) + long(off)) * long(D);
         device const char*  cpu_k  = static_cast<device const char*>(a.p[0]);
         device const char*  cpu_v  = static_cast<device const char*>(a.p[1]);
@@ -3821,8 +3610,8 @@ kernel void bkv_materialize_i8_q8(
         const long sc_off  = (hot_row * long(H_kv) + long(h)) * long(nb_head);
         device const char* hot_k_q8    = static_cast<device const char*>(a.p[4]);
         device const char* hot_v_q8    = static_cast<device const char*>(a.p[5]);
-        device const half* hot_k_scale = static_cast<device const half*>(a.p[10]);
-        device const half* hot_v_scale = static_cast<device const half*>(a.p[11]);
+        device const half* hot_k_scale = static_cast<device const half*>(a.p[9]);
+        device const half* hot_v_scale = static_cast<device const half*>(a.p[10]);
         for (int d = int(tid); d < D; d += int(nt)) {
             dst_k[dst_off + d] = half(float(hot_k_q8[src_off + d]) * float(hot_k_scale[sc_off + long(d >> 5)]));
             dst_v[dst_off + d] = half(float(hot_v_q8[src_off + d]) * float(hot_v_scale[sc_off + long(d >> 5)]));
@@ -3855,18 +3644,11 @@ kernel void bkv_materialize_wht4_q8_t(
         constexpr int DH = D_CONST / 2;
         const int blk = log_row / B;
         const int off = log_row - blk * B;
-        device const int* block_table = static_cast<device const int*>(a.p[9]);
-        long bidx;
-        if (block_table != nullptr) {
-            const int phys = block_table[blk];
-            if (phys < 0 || phys >= a.n[8]) return;
-            bidx = long(phys) * long(H_kv) + long(h);
-        } else {
-            bidx = long(h) * long(M) + long(blk);
-        }
+        const long bidx = bkv_cold_idx(a, h, blk, H_kv, M);
+        if (bidx < 0) return;
         const long src_base = (bidx * long(B) + long(off)) * long(DH);
-        device const uchar* sk    = static_cast<device const uchar*>(a.p[0]) + src_base;
-        device const uchar* sv    = static_cast<device const uchar*>(a.p[1]) + src_base;
+        device const uchar* sk     = static_cast<device const uchar*>(a.p[0]) + src_base;
+        device const uchar* sv     = static_cast<device const uchar*>(a.p[1]) + src_base;
         device const float* cpu_sk = static_cast<device const float*>(a.p[2]);
         device const float* cpu_sv = static_cast<device const float*>(a.p[3]);
         device const float* signs  = static_cast<device const float*>(a.p[8]);
@@ -3880,8 +3662,8 @@ kernel void bkv_materialize_wht4_q8_t(
         const long sc_off  = (hot_row * long(H_kv) + long(h)) * long(NB_HEAD);
         device const char* hot_k_q8    = static_cast<device const char*>(a.p[4]);
         device const char* hot_v_q8    = static_cast<device const char*>(a.p[5]);
-        device const half* hot_k_scale = static_cast<device const half*>(a.p[10]);
-        device const half* hot_v_scale = static_cast<device const half*>(a.p[11]);
+        device const half* hot_k_scale = static_cast<device const half*>(a.p[9]);
+        device const half* hot_v_scale = static_cast<device const half*>(a.p[10]);
         for (int d = int(lane); d < D_CONST; d += 32) {
             dst_k[dst_off + d] = half(float(hot_k_q8[src_off + d]) * float(hot_k_scale[sc_off + long(d >> 5)]));
             dst_v[dst_off + d] = half(float(hot_v_q8[src_off + d]) * float(hot_v_scale[sc_off + long(d >> 5)]));
@@ -3914,15 +3696,8 @@ kernel void bkv_reseed_i8_q8(
     if (blk < 0 || blk >= flushed_blks) return;
 
     const long blk_elems = long(B) * long(D);
-    device const int* block_table = static_cast<device const int*>(a.p[8]);
-    long bidx;
-    if (block_table != nullptr) {
-        const int phys = block_table[blk];
-        if (phys < 0 || phys >= a.n[6]) return;
-        bidx = long(phys) * long(H_kv) + long(h);
-    } else {
-        bidx = long(h) * long(M) + long(blk);
-    }
+    const long bidx = bkv_cold_idx(a, h, blk, H_kv, M);
+    if (bidx < 0) return;
     device const char*  sk_src = static_cast<device const char*>(a.p[0])  + bidx * blk_elems;
     device const char*  sv_src = static_cast<device const char*>(a.p[1])  + bidx * blk_elems;
     device const float* ks_ptr = static_cast<device const float*>(a.p[2]) + bidx * long(B);
@@ -3933,10 +3708,10 @@ kernel void bkv_reseed_i8_q8(
     const long sc_tok_stride = long(H_kv) * long(nb_head);
     const long dst_base      = long(slot) * long(B) * tok_stride + long(h) * long(D);
     const long sc_dst_base   = long(slot) * long(B) * sc_tok_stride + long(h) * long(nb_head);
-    device char* dk_c = static_cast<device char*>(a.p[5])  + dst_base;
-    device char* dv_c = static_cast<device char*>(a.p[6])  + dst_base;
-    device half* dk_s = static_cast<device half*>(a.p[9])  + sc_dst_base;
-    device half* dv_s = static_cast<device half*>(a.p[10]) + sc_dst_base;
+    device char* dk_c = static_cast<device char*>(a.p[5]) + dst_base;
+    device char* dv_c = static_cast<device char*>(a.p[6]) + dst_base;
+    device half* dk_s = static_cast<device half*>(a.p[8]) + sc_dst_base;
+    device half* dv_s = static_cast<device half*>(a.p[9]) + sc_dst_base;
 
     const uint warp_id = tid >> 5u;
     const uint lane    = tid & 31u;
@@ -3966,15 +3741,8 @@ kernel void bkv_reseed_wht4_q8_t(
 
     constexpr int DH      = D_CONST / 2;
     constexpr int NB_HEAD = D_CONST / 32;
-    device const int* block_table = static_cast<device const int*>(a.p[8]);
-    long bidx;
-    if (block_table != nullptr) {
-        const int phys = block_table[blk];
-        if (phys < 0 || phys >= a.n[6]) return;
-        bidx = long(phys) * long(H_kv) + long(h);
-    } else {
-        bidx = long(h) * long(M) + long(blk);
-    }
+    const long bidx = bkv_cold_idx(a, h, blk, H_kv, M);
+    if (bidx < 0) return;
     device const uchar* sk_src = static_cast<device const uchar*>(a.p[0]) + bidx * (long(B) * long(DH));
     device const uchar* sv_src = static_cast<device const uchar*>(a.p[1]) + bidx * (long(B) * long(DH));
     device const float* ks_ptr = static_cast<device const float*>(a.p[2]) + bidx * long(B);
@@ -3985,10 +3753,10 @@ kernel void bkv_reseed_wht4_q8_t(
     const long sc_tok_stride = long(H_kv) * long(NB_HEAD);
     const long dst_base      = long(slot) * long(B) * tok_stride + long(h) * long(D_CONST);
     const long sc_dst_base   = long(slot) * long(B) * sc_tok_stride + long(h) * long(NB_HEAD);
-    device char* dk_c = static_cast<device char*>(a.p[5])  + dst_base;
-    device char* dv_c = static_cast<device char*>(a.p[6])  + dst_base;
-    device half* dk_s = static_cast<device half*>(a.p[9])  + sc_dst_base;
-    device half* dv_s = static_cast<device half*>(a.p[10]) + sc_dst_base;
+    device char* dk_c = static_cast<device char*>(a.p[5]) + dst_base;
+    device char* dv_c = static_cast<device char*>(a.p[6]) + dst_base;
+    device half* dk_s = static_cast<device half*>(a.p[8]) + sc_dst_base;
+    device half* dv_s = static_cast<device half*>(a.p[9]) + sc_dst_base;
 
     const uint warp_id = tid >> 5u;
     const uint lane    = tid & 31u;
@@ -4008,3 +3776,82 @@ INST_RESEED_WHT4_Q8(192)
 INST_RESEED_WHT4_Q8(256)
 INST_RESEED_WHT4_Q8(320)
 INST_RESEED_WHT4_Q8(512)
+
+// ---- Paged shared cold-block pool: commit one flushed block ----
+// Runs right after a flush_rotate_seal kernel that wrote the sealed block into this layer's
+// one-block staging area ([H_kv, B, hd] codes + [H_kv, B] scales, the static layout with cpu_M = 1).
+// On a block boundary it makes block_table[prev_blk] an exclusively owned physical block (reusing
+// it when its refcount is 1, else popping the free stack and dropping one reference to the shared
+// one) and copies the staging block into it. Early-exits on non-boundary steps. On an empty free
+// stack it leaves the table unchanged and sets the sticky *pool_oom flag (host throws at next sync).
+//   p[0..3] staging k, v, sk, sv   p[4..7] pool k, v, sk, sv   p[8] block_table   p[9] free_stack
+//   p[10] free_top   p[11] refcount   p[12] pool_oom   p[13] d_pos (long) or nullptr
+//   p[14] d_seq_len (int) or nullptr
+//   n[0] static_pos  n[1] B  n[2] M  n[3] max_seq_len  n[4] P  n[5] block code bytes  n[6] block scales
+kernel void bkv_paged_commit_block(constant BasinArgs& a [[buffer(0)]],
+                                   uint tid [[thread_index_in_threadgroup]],
+                                   uint nt  [[threads_per_threadgroup]]) {
+    threadgroup int s_dst;
+    int pos = a.n[0];
+    if (a.p[13] != nullptr) pos = int(*static_cast<device const long*>(a.p[13]));
+    else if (a.p[14] != nullptr) pos = *static_cast<device const int*>(a.p[14]);
+    const int B = a.n[1], M = a.n[2], max_seq_len = a.n[3], P = a.n[4];
+    if (pos <= 0 || pos >= max_seq_len || (pos % B) != 0) return;
+    const int prev_blk = pos / B - 1;
+    if (prev_blk < 0 || prev_blk >= M) return;
+
+    device int*        block_table = static_cast<device int*>(a.p[8]);
+    device int*        free_stack  = static_cast<device int*>(a.p[9]);
+    device atomic_int* free_top    = static_cast<device atomic_int*>(a.p[10]);
+    device atomic_int* refcount    = static_cast<device atomic_int*>(a.p[11]);
+    device atomic_int* pool_oom    = static_cast<device atomic_int*>(a.p[12]);
+
+    if (tid == 0u) {
+        const int old_phys = block_table[prev_blk];
+        const bool old_ok = old_phys >= 0 && old_phys < P;
+        int dst = -1;
+        if (old_ok && atomic_load_explicit(&refcount[old_phys], memory_order_relaxed) == 1) {
+            dst = old_phys;
+        } else {
+            const int top = atomic_fetch_sub_explicit(free_top, 1, memory_order_relaxed) - 1;
+            if (top < 0) {
+                atomic_fetch_add_explicit(free_top, 1, memory_order_relaxed);
+                atomic_store_explicit(pool_oom, 1, memory_order_relaxed);
+            } else {
+                dst = free_stack[top];
+                atomic_store_explicit(&refcount[dst], 1, memory_order_relaxed);
+                block_table[prev_blk] = dst;
+                if (old_ok) {
+                    const int prev_rc = atomic_fetch_sub_explicit(&refcount[old_phys], 1, memory_order_relaxed);
+                    if (prev_rc == 1) {
+                        const int push = atomic_fetch_add_explicit(free_top, 1, memory_order_relaxed);
+                        free_stack[push] = old_phys;
+                    }
+                }
+            }
+        }
+        s_dst = dst;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int dst = s_dst;
+    if (dst < 0) return;
+
+    const long code_words  = long(a.n[5]) >> 2;   // block code bytes are a multiple of 4
+    const long scale_elems = long(a.n[6]);
+    device const uint* sk = static_cast<device const uint*>(a.p[0]);
+    device const uint* sv = static_cast<device const uint*>(a.p[1]);
+    device uint* pk = static_cast<device uint*>(a.p[4]) + long(dst) * code_words;
+    device uint* pv = static_cast<device uint*>(a.p[5]) + long(dst) * code_words;
+    for (long i = long(tid); i < code_words; i += long(nt)) {
+        pk[i] = sk[i];
+        pv[i] = sv[i];
+    }
+    device const float* ssk = static_cast<device const float*>(a.p[2]);
+    device const float* ssv = static_cast<device const float*>(a.p[3]);
+    device float* psk = static_cast<device float*>(a.p[6]) + long(dst) * scale_elems;
+    device float* psv = static_cast<device float*>(a.p[7]) + long(dst) * scale_elems;
+    for (long i = long(tid); i < scale_elems; i += long(nt)) {
+        psk[i] = ssk[i];
+        psv[i] = ssv[i];
+    }
+}

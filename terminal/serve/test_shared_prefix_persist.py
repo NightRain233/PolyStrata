@@ -238,6 +238,7 @@ class SharedPrefixPersistTests(unittest.TestCase):
             self.assertEqual(m["conversation_cache"]["shared_prefix"]["disk_saves"], 1)
             self.assertEqual(m["conversation_cache"]["shared_prefix"]["disk_loads"], 1)
 
+
     def test_conv_cache_log_parses_both_spill_and_cow_captured_lines(self):
         with tempfile.TemporaryDirectory() as d:
             log = Path(d) / "strata_cow.log"

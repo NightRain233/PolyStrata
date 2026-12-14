@@ -968,11 +968,27 @@ int main() {
                   std::fabs(full.cost_ms(8) - 1.56) < 1e-9 && std::fabs(full.cost_ms(16) - 2.36) < 1e-9,
               "set_all_cached(true): uses flatter kShapeAllCached prior");
 
+        // Toggling back off reverts unmeasured prior cleanly to kShape.
+        full.set_all_cached(false);
+        check(!full.all_cached(), "set_all_cached(false): getter reflects disabled state after toggle");
+        check(std::fabs(full.cost_ms(2) - 1.35) < 1e-9 && std::fabs(full.cost_ms(8) - 3.6) < 1e-9 &&
+                  std::fabs(full.cost_ms(16) - 6.8) < 1e-9,
+              "set_all_cached(false): toggling back restores partial-cache kShape prior");
+        full.set_all_cached(true);
+
         // After observing T1 = 10 ms, unmeasured T8 scales to 15.6 ms (full VRAM) vs 36.0 ms (partial cache).
         partial.observe(false, 1, 0, 0, 10.0);
         full.observe(false, 1, 0, 0, 10.0);
         check(std::fabs(partial.cost_ms(8) - 36.0) < 1e-6, "partial-cache scales T8 from T1 using kShape");
         check(std::fabs(full.cost_ms(8) - 15.6) < 1e-6, "all_cached scales T8 from T1 using kShapeAllCached");
+
+        // Toggling off after measuring T1 reverts scaled unmeasured T8 cleanly to kShape.
+        full.set_all_cached(false);
+        check(std::fabs(full.cost_ms(8) - 36.0) < 1e-6,
+              "set_all_cached(false): scaled T8 from T1 reverts cleanly to kShape");
+        full.set_all_cached(true);
+        check(std::fabs(full.cost_ms(8) - 15.6) < 1e-6,
+              "set_all_cached(true): re-enabling restores scaled kShapeAllCached prior");
 
         // Measured cost overrides the prior identically on both paths.
         full.observe(false, 8, 5, 0, 14.0);

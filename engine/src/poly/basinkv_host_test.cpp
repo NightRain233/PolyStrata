@@ -3,6 +3,7 @@
 #include "basinkv.hpp"
 
 #include <cmath>
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -69,14 +70,6 @@ void test_parsers() {
     expect_true(std::string(basinkv_index_mode_name(BasinIndexMode::kSphereInt4)) == "sphere", "sphere name");
     expect_true(std::string(basinkv_host_quant_name(BasinHostQuant::kInt8)) == "int8", "int8 name");
     expect_true(std::string(basinkv_host_quant_name(BasinHostQuant::kWhtInt4)) == "wht_int4", "wht_int4 name");
-
-    expect_true(basinkv_parse_pool_mib("0") == 0, "parse pool_mib 0");
-    expect_true(basinkv_parse_pool_mib("off") == 0, "parse pool_mib off");
-    expect_true(basinkv_parse_pool_mib("auto") == -1, "parse pool_mib auto");
-    expect_true(basinkv_parse_pool_mib("512") == 512, "parse pool_mib 512");
-    expect_throws([] { (void) basinkv_parse_pool_mib("-1"); }, "negative pool_mib string throws");
-    expect_throws([] { (void) basinkv_parse_pool_mib("bogus"); }, "bogus pool_mib throws");
-    expect_throws([] { (void) basinkv_parse_pool_mib("128mb"); }, "trailing suffix pool_mib throws");
 }
 
 void test_validate_and_alpha() {
@@ -100,19 +93,7 @@ void test_validate_and_alpha() {
     expect_true(std::fabs(c128.effective_alpha() - 1.0f) < 1e-6f, "auto alpha for D=128 is 1.0");
     expect_true(c128.effective_rope_dim() == 128, "default rope_dim=head_dim");
 
-    BasinKvConfig multi = cfg;
-    multi.n_seqs = 5;
-    basinkv_validate_config(multi);
-
     BasinKvConfig bad = cfg;
-    bad.n_seqs = 0;
-    expect_throws([&] { basinkv_validate_config(bad); }, "n_seqs=0 throws");
-
-    bad = cfg;
-    bad.n_seqs = -3;
-    expect_throws([&] { basinkv_validate_config(bad); }, "n_seqs<0 throws");
-
-    bad = cfg;
     bad.n_head_q = 15;
     expect_throws([&] { basinkv_validate_config(bad); }, "n_head_q not divisible by n_head_kv throws");
 
@@ -132,25 +113,6 @@ void test_validate_and_alpha() {
     bad = cfg;
     bad.sphere_beta = -0.1f;
     expect_throws([&] { basinkv_validate_config(bad); }, "sphere_beta < 0 throws");
-
-    bad = cfg;
-    bad.summary_first_layer = -1;
-    expect_throws([&] { basinkv_validate_config(bad); }, "summary_first_layer < 0 throws");
-
-    BasinKvConfig skip_ok = cfg;
-    skip_ok.summary_first_layer = 0;
-    basinkv_validate_config(skip_ok);
-    expect_true(skip_ok.layer_has_summary(0) && skip_ok.layer_has_summary(10), "summary_first_layer=0 keeps all");
-    skip_ok.summary_first_layer = 10;
-    basinkv_validate_config(skip_ok);
-    expect_true(!skip_ok.layer_has_summary(0) && !skip_ok.layer_has_summary(9) && skip_ok.layer_has_summary(10),
-                "summary_first_layer=10 skips [0..9] and keeps layer 10");
-    skip_ok.summary_first_layer = cfg.n_layers;
-    basinkv_validate_config(skip_ok);
-    expect_true(!skip_ok.layer_has_summary(cfg.n_layers - 1), "summary_first_layer==n_layers skips all layers");
-    skip_ok.summary_first_layer = cfg.n_layers + 4;
-    basinkv_validate_config(skip_ok);
-    expect_true(!skip_ok.layer_has_summary(cfg.n_layers - 1), "summary_first_layer>n_layers accepted and skips all");
 
     expect_true(basinkv_wht_dim_supported(64) && basinkv_wht_dim_supported(128) &&
                     basinkv_wht_dim_supported(192) && basinkv_wht_dim_supported(256) &&
@@ -192,127 +154,16 @@ void test_footprint() {
     expect_true(qfp.gpu_total_bytes < 140ULL * 1024ULL * 1024ULL, "Quest GPU total < 140 MiB at 128K");
     expect_true(sfp.gpu_total_bytes < 70ULL * 1024ULL * 1024ULL, "Sphere GPU total < 70 MiB at 128K");
 
-    // Multi-sequence footprint scaling: per-(seq, layer) scales by n_seqs, while shared_scores & d_wht_signs stay 1x.
-    BasinKvConfig zero_s = q_cfg;
-    zero_s.n_seqs = 0;
-    const BasinKvFootprint zfp = basinkv_estimate_footprint(zero_s);
-    expect_true(zfp.gpu_total_bytes == 0 && zfp.host_pinned_bytes == 0, "n_seqs=0 footprint returns zero");
-
-    BasinKvConfig neg_s = q_cfg;
-    neg_s.n_seqs = -2;
-    const BasinKvFootprint nfp = basinkv_estimate_footprint(neg_s);
-    expect_true(nfp.gpu_total_bytes == 0 && nfp.host_pinned_bytes == 0, "n_seqs<0 footprint returns zero");
-
-    BasinKvConfig q_cfg5 = q_cfg;
-    q_cfg5.n_seqs = 5;
-    BasinKvConfig s_cfg5 = s_cfg;
-    s_cfg5.n_seqs = 5;
-    const BasinKvFootprint qfp5 = basinkv_estimate_footprint(q_cfg5);
-    const BasinKvFootprint sfp5 = basinkv_estimate_footprint(s_cfg5);
-
-    const size_t shared_scores_bytes = static_cast<size_t>(q_cfg.n_head_kv) *
-                                       static_cast<size_t>(q_cfg.max_blocks()) * sizeof(float);
-    const size_t wht_signs_bytes = static_cast<size_t>(q_cfg.head_dim) * sizeof(float);
-
-    expect_true(qfp5.gpu_hot_kv_bytes == 5ULL * qfp.gpu_hot_kv_bytes, "Quest hot_kv scales 5x with n_seqs=5");
-    expect_true(sfp5.gpu_hot_kv_bytes == 5ULL * sfp.gpu_hot_kv_bytes, "Sphere hot_kv scales 5x with n_seqs=5");
-    expect_true(qfp5.host_pinned_bytes == 5ULL * qfp.host_pinned_bytes, "INT8 host_pinned scales 5x with n_seqs=5");
-    expect_true(sfp5.host_pinned_bytes == 5ULL * sfp.host_pinned_bytes, "WHT-INT4 host_pinned scales 5x with n_seqs=5");
-    expect_true(qfp5.gpu_index_bytes == 5ULL * qfp.gpu_index_bytes, "Quest gpu_index scales 5x with n_seqs=5");
-    expect_true(sfp5.gpu_index_bytes - wht_signs_bytes == 5ULL * (sfp.gpu_index_bytes - wht_signs_bytes),
-                "Sphere gpu_index scales 5x with d_wht_signs counted once");
-    expect_true(qfp5.gpu_meta_bytes - shared_scores_bytes == 5ULL * (qfp.gpu_meta_bytes - shared_scores_bytes),
-                "Quest gpu_meta scales 5x with shared_scores counted once");
-    expect_true(sfp5.gpu_meta_bytes - shared_scores_bytes == 5ULL * (sfp.gpu_meta_bytes - shared_scores_bytes),
-                "Sphere gpu_meta scales 5x with shared_scores counted once");
-
-    // Transfer plan uses plan_cap = max(transfer_cap, 64), so transfer_cap=8 and transfer_cap=64 match
-    BasinKvConfig cap64 = q_cfg;
-    cap64.transfer_cap = 64;
-    expect_true(basinkv_estimate_footprint(cap64).gpu_meta_bytes == qfp.gpu_meta_bytes,
-                "transfer_cap=8 and transfer_cap=64 report identical plan_cap meta footprint");
-}
-
-void test_paged_pool_sizing_and_footprint() {
-    // Qwen4 35B-A3B shape: 11 BasinKV layers (10 main + 1 draft), H_kv=2, D=256, B=16, 64K ctx, n_seqs=5 (batch=4+seq0)
-    BasinKvConfig cfg;
-    cfg.n_seqs = 5;
-    cfg.n_layers = 11;
-    cfg.n_head_q = 16;
-    cfg.n_head_kv = 2;
-    cfg.head_dim = 256;
-    cfg.rope_dim = 64;
-    cfg.block_size = 16;
-    cfg.max_seq_len = 65536;
-    cfg.index_mode = BasinIndexMode::kSphereInt4;
-    cfg.host_quant = BasinHostQuant::kWhtInt4;
-
-    const BasinKvFootprint static_fp = basinkv_estimate_footprint(cfg);
-    // Static: 5 * 11 * 4096 = 225,280 blocks * 8448 B/block = 1,815 MiB
-    expect_true(cfg.phys_block_bytes() == 8448u, "WHT-INT4 H=2 D=256 B=16 phys_block_bytes == 8448 B");
-    expect_true(!cfg.is_paged(), "default pool_mib=0 is static (not paged)");
-    expect_true(basinkv_resolve_pool_blocks(cfg) == 0, "static resolve_pool_blocks == 0");
-
-    // Auto pool sizing: clamps to [256, 512] MiB (25% of 1,815 MiB -> ~453.75 MiB -> ~56,320 blocks)
-    BasinKvConfig auto_cfg = cfg;
-    auto_cfg.pool_mib = -1;
-    expect_true(auto_cfg.is_paged(), "pool_mib=-1 is paged");
-    basinkv_validate_config(auto_cfg);
-    const int32_t auto_blks = basinkv_resolve_pool_blocks(auto_cfg);
-    const BasinKvFootprint auto_fp = basinkv_estimate_footprint(auto_cfg);
-    expect_true(auto_blks > 40000 && auto_blks < 70000, "auto pool_blocks for 64K x 5 is ~56K blocks");
-    expect_true(auto_fp.host_pinned_bytes >= 256ULL * 1024ULL * 1024ULL &&
-                    auto_fp.host_pinned_bytes <= 512ULL * 1024ULL * 1024ULL,
-                "auto paged host_pinned_bytes is in [256, 512] MiB");
-    expect_true(auto_fp.host_pinned_bytes * 3ULL < static_fp.host_pinned_bytes,
-                "auto paged cuts 64K x 5 pinned cold RAM by >3x");
-    expect_true(auto_fp.gpu_hot_kv_bytes == static_fp.gpu_hot_kv_bytes,
-                "paged pool keeps hot slab bytes unchanged");
-    expect_true(auto_fp.gpu_meta_bytes > static_fp.gpu_meta_bytes,
-                "paged pool accounts for block_table + allocator metadata");
-
-    // Explicit 512 MiB pool
-    BasinKvConfig exp_cfg = cfg;
-    exp_cfg.pool_mib = 512;
-    basinkv_validate_config(exp_cfg);
-    const BasinKvFootprint exp_fp = basinkv_estimate_footprint(exp_cfg);
-    expect_true(exp_fp.host_pinned_bytes <= 512ULL * 1024ULL * 1024ULL &&
-                    exp_fp.host_pinned_bytes >= 511ULL * 1024ULL * 1024ULL,
-                "explicit 512 MiB paged pool matches budget");
-
-    // Tiny model auto-sizing: never allocates MORE than static total blocks
-    BasinKvConfig tiny = cfg;
-    tiny.n_seqs = 2;
-    tiny.n_layers = 2;
-    tiny.max_seq_len = 256;
-    tiny.sink_blocks = 2;
-    tiny.sparse_blocks = 10;
-    tiny.local_blocks = 4;
-    tiny.pool_mib = -1;
-    basinkv_validate_config(tiny);
-    const int32_t tiny_static_blks = tiny.n_seqs * tiny.n_layers * tiny.max_blocks();
-    expect_true(basinkv_resolve_pool_blocks(tiny) == tiny_static_blks,
-                "tiny auto pool caps to static total blocks");
-
-    // Direct pool_blocks override (used by unit tests) & minimum floor validation
-    BasinKvConfig small = tiny;
-    small.pool_mib = 0;
-    small.pool_blocks = 16;
-    expect_true(small.is_paged(), "pool_blocks > 0 activates paged mode");
-    basinkv_validate_config(small);
-    expect_true(basinkv_resolve_pool_blocks(small) == 16, "pool_blocks override returns exact count");
-
-    BasinKvConfig bad = cfg;
-    bad.pool_mib = -2;
-    expect_throws([&] { basinkv_validate_config(bad); }, "pool_mib < -1 throws");
-
-    bad = cfg;
-    bad.pool_blocks = -1;
-    expect_throws([&] { basinkv_validate_config(bad); }, "pool_blocks < 0 throws");
-
-    bad = cfg;
-    bad.pool_blocks = 1; // < 2 * n_layers
-    expect_throws([&] { basinkv_validate_config(bad); }, "pool_blocks below 2*n_layers floor throws");
+    // external_scores adds exact L * H_kv * max_blocks * sizeof(float) to gpu_meta_bytes
+    BasinKvConfig ext_cfg = q_cfg;
+    ext_cfg.external_scores = true;
+    const BasinKvFootprint efp = basinkv_estimate_footprint(ext_cfg);
+    const size_t ext_delta = static_cast<size_t>(ext_cfg.n_layers) * static_cast<size_t>(ext_cfg.n_head_kv) *
+                             static_cast<size_t>(ext_cfg.max_blocks()) * sizeof(float);
+    expect_true(efp.gpu_meta_bytes == qfp.gpu_meta_bytes + ext_delta,
+                "external_scores adds exact per-layer score plane bytes to meta footprint");
+    expect_true(efp.gpu_hot_kv_bytes == qfp.gpu_hot_kv_bytes && efp.gpu_index_bytes == qfp.gpu_index_bytes,
+                "external_scores leaves hot KV and index footprints unchanged");
 }
 
 void test_wht_signs() {
@@ -540,7 +391,6 @@ void test_q8_hot_slab_host_helpers() {
 
     // 2) Validation & exact -46.875% (17/32) GPU hot-slab VRAM footprint drop
     BasinKvConfig f16_cfg;
-    f16_cfg.n_seqs = 5;
     f16_cfg.n_layers = 10;
     f16_cfg.n_head_q = 16;
     f16_cfg.n_head_kv = 2;
@@ -631,69 +481,49 @@ void test_q8_hot_slab_host_helpers() {
     }
 }
 
-void test_external_scores_and_summary_skip_footprint() {
-    for (int32_t n_seqs : {1, 2}) {
-        for (BasinIndexMode idx_mode : {BasinIndexMode::kQuestInt8, BasinIndexMode::kSphereInt4}) {
-            BasinKvConfig base;
-            base.n_seqs = n_seqs;
-            base.n_layers = 11;
-            base.n_head_q = 16;
-            base.n_head_kv = 2;
-            base.head_dim = 256;
-            base.rope_dim = 64;
-            base.block_size = 16;
-            base.max_seq_len = 262144;
-            base.index_mode = idx_mode;
-            base.host_quant = (idx_mode == BasinIndexMode::kSphereInt4) ? BasinHostQuant::kWhtInt4 : BasinHostQuant::kInt8;
-
-            const size_t S = static_cast<size_t>(base.n_seqs);
-            const size_t L = static_cast<size_t>(base.n_layers);
-            const size_t Hk = static_cast<size_t>(base.n_head_kv);
-            const size_t D = static_cast<size_t>(base.head_dim);
-            const size_t M = static_cast<size_t>(base.max_blocks());
-
-            const size_t per_layer_summary = (idx_mode == BasinIndexMode::kSphereInt4)
-                ? (Hk * M * (D / 2u + sizeof(float) + 2u * sizeof(uint16_t)))
-                : (Hk * M * (2u * D + 2u * sizeof(float)) + 2u * Hk * D * sizeof(float));
-            const size_t shared_idx_bytes = (idx_mode == BasinIndexMode::kSphereInt4) ? (D * sizeof(float)) : 0u;
-            const size_t ext_scores_delta = S * L * Hk * M * sizeof(float);
-
-            const BasinKvFootprint fp_base = basinkv_estimate_footprint(base);
-            expect_true(fp_base.gpu_index_bytes == S * L * per_layer_summary + shared_idx_bytes,
-                        "summary_first_layer=0 charges S*L summaries + shared idx bytes");
-
-            for (bool ext : {false, true}) {
-                for (int32_t sfl : {0, 1, 10, 11, 15}) {
-                    BasinKvConfig cfg = base;
-                    cfg.external_scores = ext;
-                    cfg.summary_first_layer = sfl;
-                    basinkv_validate_config(cfg);
-                    const BasinKvFootprint fp = basinkv_estimate_footprint(cfg);
-                    const size_t Ls = static_cast<size_t>(base.n_layers - std::min(base.n_layers, sfl));
-
-                    expect_true(fp.gpu_hot_kv_bytes == fp_base.gpu_hot_kv_bytes,
-                                "summary_first_layer & external_scores leave gpu_hot_kv_bytes unchanged");
-                    expect_true(fp.host_pinned_bytes == fp_base.host_pinned_bytes,
-                                "summary_first_layer & external_scores leave host_pinned_bytes unchanged");
-                    expect_true(fp.gpu_index_bytes == S * Ls * per_layer_summary + shared_idx_bytes,
-                                "gpu_index_bytes scales strictly by S * Ls (+ shared d_wht_signs in Sphere mode)");
-                    expect_true(fp.gpu_meta_bytes == fp_base.gpu_meta_bytes + (ext ? ext_scores_delta : 0u),
-                                "external_scores adds exact S * L * Hk * M * sizeof(float) to gpu_meta_bytes");
-                }
-            }
-        }
-    }
-}
-
 }  // namespace
 
+void test_paged_pool_sizing_and_footprint() {
+    expect_true(basinkv_parse_pool_mib("auto") == -1, "pool_mib auto");
+    expect_true(basinkv_parse_pool_mib("0") == 0 && basinkv_parse_pool_mib("off") == 0, "pool_mib off");
+    expect_true(basinkv_parse_pool_mib("320") == 320, "pool_mib 320");
+    expect_throws([] { basinkv_parse_pool_mib("-5"); }, "pool_mib negative rejected");
+    expect_throws([] { basinkv_parse_pool_mib("12x"); }, "pool_mib garbage rejected");
+    expect_throws([] { basinkv_parse_pool_mib(""); }, "pool_mib empty rejected");
+
+    BasinKvConfig c;
+    c.n_layers = 4; c.n_head_q = 16; c.n_head_kv = 2; c.head_dim = 256; c.block_size = 16;
+    c.sink_blocks = 4; c.sparse_blocks = 112; c.local_blocks = 12; c.max_seq_len = 32768;
+    const size_t blk = c.phys_block_bytes();
+    expect_true(blk == 2u * 2u * 16u * (256u + 4u), "phys_block_bytes");
+    const int32_t M = c.max_blocks(), W = c.resident_blocks();
+    const int32_t floor_blks = 4 * std::min(M, W + 4);
+    expect_true(basinkv_resolve_pool_blocks(c, 2, 0, 100) == 100, "explicit pool_blocks");
+    expect_throws([&] { basinkv_resolve_pool_blocks(c, 2, 0, 3); }, "pool_blocks below floor");
+    expect_throws([&] { basinkv_resolve_pool_blocks(c, 2, 1, 0); }, "1 MiB too small");
+    bool msg_ok = false;
+    try { basinkv_resolve_pool_blocks(c, 2, 1, 0); } catch (const std::invalid_argument& e) {
+        msg_ok = std::string(e.what()).find("is too small for this geometry (need at least") != std::string::npos;
+    }
+    expect_true(msg_ok, "too-small message");
+    const int32_t p320 = basinkv_resolve_pool_blocks(c, 2, 320, 0);
+    expect_true(p320 == std::min<int32_t>(static_cast<int32_t>((320ull << 20) / blk), 2 * 4 * M) && p320 >= floor_blks, "320 MiB blocks");
+    const int32_t pa = basinkv_resolve_pool_blocks(c, 2, -1, 0);
+    expect_true(static_cast<uint64_t>(pa) * blk <= (512ull << 20) && static_cast<uint64_t>(pa) * blk >= (255ull << 20),
+                "auto within [256, 512] MiB");
+    const BasinKvFootprint st = basinkv_estimate_footprint(c);
+    const BasinKvFootprint pg = basinkv_estimate_footprint(c, true);
+    expect_true(pg.host_pinned_bytes == 0 && st.host_pinned_bytes > 0, "paged pool has no own cold tier");
+    expect_true(pg.gpu_meta_bytes > st.gpu_meta_bytes, "paged adds block tables and staging");
+    expect_true(basinkv_estimate_footprint(c, false).gpu_total_bytes == st.gpu_total_bytes, "static overload unchanged");
+}
+
 int main() {
+    test_paged_pool_sizing_and_footprint();
     test_partition_window();
     test_parsers();
     test_validate_and_alpha();
     test_footprint();
-    test_external_scores_and_summary_skip_footprint();
-    test_paged_pool_sizing_and_footprint();
     test_wht_signs();
     test_packed_row_bytes();
     test_cpu_quantize_helpers();

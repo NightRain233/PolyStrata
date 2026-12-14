@@ -40,6 +40,7 @@ float yarn_corr_dim(int n_dims, float n_ctx_orig, float n_rot, float base) {
 void Laguna::begin_pass() { blocks_.assign(layers_.size(), Block{}); }
 
 void Laguna::load_geometry() {
+    check_tu_abi("laguna");
     load_shape();
     auto find = [&](const char* key) { return meta_in(*gg_, key); };
     auto need = [](bool ok, const char* what) {
@@ -603,7 +604,7 @@ void Laguna::route(int il, const float* logits, int32_t, int* ids, float* w, flo
 
 bool Laguna::route_card(int il, int n, int32_t* ids, float* w) {
     const Block& B = blocks_[(size_t) il];
-    route_rows(rl_, n_expert_, n_used_, n, 1, 1.f, fp(B.probs_b_dev), nullptr, w_norm_, w_scale_, ids, w, st_);
+    route_rows_card(n, 1, 1.f, fp(B.probs_b_dev), nullptr, w_norm_, w_scale_, ids, w);
     return true;
 }
 

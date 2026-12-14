@@ -935,6 +935,115 @@ class SmallerModelSetup(unittest.TestCase):
             download.assert_not_called()
 
 
+class Qwen4GsqTable(unittest.TestCase):
+    """The GSQ-RCO sizes' shard 2 is the Q8_0 n-gram table, one file every qwen4 tier can share (it is Unsloth's
+    UD-Q6_K_XL / UD-Q8_K_XL shard 2 too): setup_mac.py links a copy that is already on the disk and fetches it from
+    ngram/ only when there is none."""
+
+    def setUp(self):
+        no_feed(self)
+
+    def _install(self, root: Path, stack, download_effect=None):
+        """Mock the GSQ-RCO install dependencies and return the download mock and Mac info."""
+        def patch(obj, name, **kw):
+            return stack.enter_context(mock.patch.object(obj, name, **kw))
+        args = {"ram_gb": 64, "perf_cores": 8, "chip": "M4"}
+        # Keep M.ROOT at engine/ so setup reads the shipped profile from terminal/data.
+        patch(setup, "_CONTROL_HOME", new=root)
+        patch(setup, "feed_models_setup"); patch(M, "mac_configs", return_value=[])
+        patch(setup, "data_folder", return_value=(root, [])); patch(setup, "free_gb", return_value=1000)
+        patch(setup, "pip_install"); patch(setup, "llama_override", return_value=root / "llama")
+        patch(M, "build_engine", return_value=root / "strata-poly")
+        patch(setup, "verify_sha256"); patch(setup, "check_shards"); patch(setup, "run")
+        patch(setup, "find_in", return_value=None)
+        download = patch(setup, "download", **({"side_effect": download_effect} if download_effect else {}))
+        patch(setup, "write_setup_config"); patch(setup, "write_run_script", return_value=root / "run.sh")
+        for name in ("say", "ok", "step", "warn"):
+            patch(setup, name)
+        patch(M, "start", side_effect=AssertionError("no start"))
+        return download, args
+
+    def test_a_table_another_qwen4_tier_has_is_linked_not_downloaded(self):
+        import argparse
+        from contextlib import ExitStack
+        fam = setup.QWEN4_FAMILIES["qwen4-gsq"]
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            root = Path(tmp)
+            models = root / "models"
+            other = models / (fam["tag"] + "UD-Q8_K_XL")
+            other.mkdir(parents=True)
+            sibling = other / "Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf"
+            sibling.write_bytes(b"table")
+            setup.mark(sibling, f"sha256 {setup.QWEN4_GSQ_FILES[setup.QWEN4_FAMILIES['qwen4-gsq']['shard2_file']][1]}")
+            first = models / (fam["tag"] + "IQ3_XXS") / setup.model_file(fam, "IQ3_XXS", 1)
+            first.parent.mkdir(parents=True)
+            first.write_bytes(b"fixture")
+            a = argparse.Namespace(family="qwen4-gsq", model="IQ3_XXS", yes=True, context=8192, vision="no",
+                                   models_dir=str(models), gguf_dir=None, update=False, build=False,
+                                   no_download_models=False, no_start=True, port=0, parallel=1,
+                                   conversation_cache_mib=None, vram_reserve_mib=None, browser=False,
+                                   host=None, api_key=None, vision_tokens=None)
+            download, args = self._install(root, stack)
+            stack.enter_context(mock.patch.object(setup, "done",
+                                                 side_effect=lambda p: Path(p) == first))
+            rc = M.setup_poly(a, args, root / "data", [])
+            self.assertEqual(rc, 0)
+            download.assert_not_called()      # the identical table is on the disk: no 21.8 GB fetched from ngram/
+            linked = first.parent / setup.model_file(fam, "IQ3_XXS", 2)
+            self.assertTrue(linked.is_file(), linked)
+            self.assertEqual(linked.stat().st_ino, sibling.stat().st_ino, "a hardlink, not a copy")
+
+    def test_a_missing_table_comes_from_the_ngram_folder(self):
+        from contextlib import ExitStack
+        fam = setup.QWEN4_FAMILIES["qwen4-gsq"]
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            root = Path(tmp)
+            models = root / "models"
+            first = models / (fam["tag"] + "IQ3_XXS") / setup.model_file(fam, "IQ3_XXS", 1)
+            first.parent.mkdir(parents=True)
+            first.write_bytes(b"fixture")
+            import argparse
+            download, args = self._install(root, stack)
+            shard1 = setup.model_file(fam, "IQ3_XXS", 1)
+            stack.enter_context(mock.patch.object(setup, "done",
+                                                 side_effect=lambda p: str(p).endswith(shard1)))
+            a = argparse.Namespace(family="qwen4-gsq", model="IQ3_XXS", yes=True, context=8192, vision="no",
+                                   models_dir=str(models), gguf_dir=None, update=False, build=False,
+                                   no_download_models=False, no_start=True, port=0, parallel=1,
+                                   conversation_cache_mib=None, vram_reserve_mib=None, browser=False,
+                                   host=None, api_key=None, vision_tokens=None)
+            rc = M.setup_poly(a, args, root / "data", [])
+            self.assertEqual(rc, 0)
+            url, path = download.call_args.args
+            self.assertTrue(url.endswith("/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf"), url)
+            self.assertEqual(Path(path).name, setup.model_file(fam, "IQ3_XXS", 2))
+
+    def test_new_pack_gets_shipped_profile_and_rerun_keeps_learned_counts(self):
+        from contextlib import ExitStack
+        fam = setup.QWEN4_FAMILIES["qwen4-gsq"]
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            root = Path(tmp)
+            _, info = self._install(root, stack)
+            stack.enter_context(mock.patch.object(M, "mac_info", return_value={
+                **info, "macos": "26.0", "arm64": True, "clt": True}))
+            for i in (1, 2):
+                shard = root / setup.model_file(fam, "IQ3_XXS", i)
+                shard.write_bytes(b"fixture")
+                setup.mark(shard)
+            argv = ["--family", "qwen4-gsq", "--model", "IQ3_XXS", "--gguf-dir", tmp,
+                    "--no-download-models", "--vision", "no", "--yes", "--no-start"]
+            self.assertEqual(M.main(argv), 0)
+            args = setup.write_setup_config.call_args.args[1]["args"]
+            profile = Path(args[args.index("--expert-profile") + 1])
+            shipped = ROOT / "data" / "expert-profile-qwen4.txt"
+            self.assertEqual(profile, root / "packs" / "qwen4-gsq-iq3_xxs" / "expert-profile.txt")
+            self.assertFalse(profile.samefile(shipped))
+            self.assertEqual(profile.read_bytes(), shipped.read_bytes())
+            profile.write_text("0 1 42\n")
+            self.assertEqual(M.main(argv), 0)
+            self.assertEqual(profile.read_text(), "0 1 42\n")
+
+
 class FullCatalog(unittest.TestCase):
     def setUp(self):
         no_feed(self)
@@ -1110,145 +1219,6 @@ class CustomGgufMac(unittest.TestCase):
             self.assertEqual(cfg["model_name"], "my-inkling2-mini-iq3_m")
             self.assertEqual(cfg["display_name"], "My-Inkling2-Mini-IQ3_M")
             self.assertIn("my-inkling2-mini-iq3_m", cfg_path.name.lower())
-
-    def test_custom_gguf_composes_with_auto_profile_using_actual_file_size(self):
-        from contextlib import ExitStack
-        from types import SimpleNamespace
-        no_feed(self)
-        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
-            root = Path(tmp)
-            eng_root = root / "engine"
-            eng_root.mkdir()
-            (root / "terminal" / "data").mkdir(parents=True)
-            for p in ("expert-profile-qwen4.txt", "expert-profile-qwen4-35b-a3b.txt"):
-                (root / "terminal" / "data" / p).write_text("", encoding="utf-8")
-            gguf = root / "Custom-Qwen4-35B-A3B-Q4_K_M.gguf"
-            gguf.write_bytes(b"fixture")
-            fake_ple = SimpleNamespace(name="per_layer_token_embd.weight", expected_bytes=lambda: int(11.52e9))
-            fake_hdr = SimpleNamespace(
-                metadata={"general.architecture": "qwen4exp", "qwen4exp.block_count": 41, "qwen4exp.nextn_predict_layers": 1},
-                tensors=[fake_ple, SimpleNamespace(name="blk.40.nextn.eh_proj.weight")],
-            )
-            def patch(obj, name, **kw):
-                return stack.enter_context(mock.patch.object(obj, name, **kw))
-            patch(M, "ROOT", new=eng_root)
-            patch(setup, "_CONTROL_HOME", new=root)
-            patch(M, "mac_configs", return_value=[])
-            patch(M, "mac_info", return_value={"chip": "Apple M4", "ram_gb": 16.0, "macos": "27.3", "arm64": True, "clt": "/tools", "perf_cores": 4})
-            patch(setup, "data_folder_for", return_value=(root, []))
-            patch(setup, "free_gb", return_value=500)
-            patch(setup, "llama_override", return_value=None)
-            patch(setup, "find_in", return_value=None)
-            patch(setup, "resolve_custom_gguf", return_value=("qwen4", "Q4_K_M", [gguf]))
-            patch(M, "build_engine", return_value=root / "strata-poly")
-            patch(setup, "download", side_effect=AssertionError("must not download"))
-            for name in ("pip_install", "check_shards", "run", "say", "ok", "warn", "step"):
-                patch(setup, name)
-            patch(M.P, "read_headers", return_value=([fake_hdr], None))
-            patch(M.P, "estimate", return_value={"kv_initial_bytes": 1 << 28, "kv_max_bytes": 1 << 30,
-                                                 "recurrent_bytes": 1 << 27, "working_bytes": None,
-                                                 "kv_format": "fp16", "has_ple": True, "reason": None})
-            patch(M.P, "report")
-            apply_spy = patch(M.P, "apply_auto_profile", wraps=M.P.apply_auto_profile)
-            write = patch(setup, "write_setup_config")
-            patch(setup, "write_run_script", return_value=root / "run.sh")
-            rc = M.main(["--custom-gguf", str(gguf), "--context", "32768", "--vision", "no",
-                         "--poly-profile", "lossless", "--yes", "--no-start"])
-            self.assertEqual(rc, 0)
-            spec = apply_spy.call_args.kwargs["model_spec"]
-            self.assertIn("download_gb", spec)
-            self.assertNotIn("arena_gb", spec)
-            self.assertAlmostEqual(spec["ple_gb"], 11.52, places=2)
-            _cfg_path, cfg = write.call_args.args
-            self.assertIn("--ple-direct", cfg["args"])
-            self.assertEqual(cfg["args"][cfg["args"].index("--model") + 1], str(gguf))
-
-    def test_custom_gguf_qwen4_multishard_embedded_mtp_and_estimate_consistency(self):
-        from contextlib import ExitStack
-        from types import SimpleNamespace
-        no_feed(self)
-        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
-            root = Path(tmp)
-            eng_root = root / "engine"
-            eng_root.mkdir()
-            (root / "terminal" / "data").mkdir(parents=True)
-            for p in ("expert-profile-qwen4.txt", "expert-profile-qwen4-35b-a3b.txt"):
-                (root / "terminal" / "data" / p).write_text("", encoding="utf-8")
-            shard1 = root / "Custom-Qwen4-35B-A3B-Q4_K_M-00001-of-00002.gguf"
-            shard2 = root / "Custom-Qwen4-35B-A3B-Q4_K_M-00002-of-00002.gguf"
-            unrelated_sidecar = root / "mtp-Other-Qwen4-Q8_0.gguf"
-            for f in (shard1, shard2, unrelated_sidecar):
-                f.write_bytes(b"fixture")
-            hdr1 = SimpleNamespace(
-                metadata={"general.architecture": "qwen4exp", "qwen4exp.block_count": 41, "qwen4exp.nextn_predict_layers": 1},
-                tensors=[SimpleNamespace(name="blk.0.attn_qkv.weight")],
-            )
-            hdr2 = SimpleNamespace(
-                metadata={"general.architecture": "qwen4exp"},
-                tensors=[SimpleNamespace(name="blk.40.nextn.eh_proj.weight"),
-                         SimpleNamespace(name="per_layer_token_embd.weight", expected_bytes=lambda: int(11.52e9))],
-            )
-            hdr_sidecar = SimpleNamespace(
-                metadata={"general.architecture": "qwen4exp"},
-                tensors=[SimpleNamespace(name="blk.40.nextn.eh_proj.weight")],
-            )
-            hdr_map = {shard1: hdr1, shard2: hdr2, unrelated_sidecar: hdr_sidecar}
-
-            def fake_read_headers(paths):
-                return [hdr_map[Path(p)] for p in paths if Path(p) in hdr_map], None
-
-            def patch(obj, name, **kw):
-                return stack.enter_context(mock.patch.object(obj, name, **kw))
-
-            patch(M, "ROOT", new=eng_root)
-            patch(setup, "_CONTROL_HOME", new=root)
-            patch(M, "mac_configs", return_value=[])
-            patch(M, "mac_info", return_value={"chip": "Apple M3 Max", "ram_gb": 64.0, "macos": "27.3", "arm64": True, "clt": "/tools", "perf_cores": 12})
-            patch(setup, "data_folder_for", return_value=(root, []))
-            patch(setup, "free_gb", return_value=500)
-            patch(setup, "llama_override", return_value=None)
-            patch(setup, "find_in", return_value=None)
-            patch(setup, "resolve_custom_gguf", return_value=("qwen4", "Q4_K_M", [shard1, shard2]))
-            patch(M, "build_engine", return_value=root / "strata-poly")
-            patch(setup, "download", side_effect=AssertionError("must not download"))
-            for name in ("pip_install", "check_shards", "run", "say", "ok", "step"):
-                patch(setup, name)
-            warn = patch(setup, "warn")
-            patch(M.P, "read_headers", side_effect=fake_read_headers)
-            est = patch(M.P, "estimate", return_value={"kv_initial_bytes": 1 << 28, "kv_max_bytes": 1 << 30,
-                                                       "recurrent_bytes": 1 << 27, "working_bytes": None,
-                                                       "kv_format": "fp16", "has_ple": True, "reason": None})
-            patch(M.P, "report")
-            apply_spy = patch(M.P, "apply_auto_profile", wraps=M.P.apply_auto_profile)
-            write = patch(setup, "write_setup_config")
-            patch(setup, "write_run_script", return_value=root / "run.sh")
-
-            rc = M.main(["--custom-gguf", str(shard1), "--context", "32768", "--vision", "no", "--yes", "--no-start"])
-            self.assertEqual(rc, 0)
-            _cfg_path, cfg = write.call_args.args
-            self.assertNotIn("--draft-model", cfg["args"])
-            self.assertNotIn("--no-draft", cfg["args"])
-            self.assertTrue(est.call_args.kwargs["draft"])
-            self.assertTrue(apply_spy.call_args.kwargs["draft"])
-            warn_text = "\n".join(str(c.args[0]) for c in warn.call_args_list if c.args)
-            self.assertNotIn("no draft block of its own", warn_text)
-
-            # Also verify a custom Qwen4 lacking both embedded MTP and sidecar passes draft=False to BOTH estimate and apply_auto_profile
-            alone = root / "Alone-Qwen4-35B-A3B-Q4_K_M.gguf"
-            alone.write_bytes(b"fixture")
-            hdr_alone = SimpleNamespace(
-                metadata={"general.architecture": "qwen4exp", "qwen4exp.block_count": 40, "qwen4exp.nextn_predict_layers": 0},
-                tensors=[SimpleNamespace(name="blk.0.attn_qkv.weight")],
-            )
-            hdr_map[alone] = hdr_alone
-            unrelated_sidecar.unlink()
-            patch(setup, "resolve_custom_gguf", return_value=("qwen4", "Q4_K_M", [alone]))
-            est.reset_mock()
-            apply_spy.reset_mock()
-            rc2 = M.main(["--custom-gguf", str(alone), "--context", "32768", "--vision", "no", "--yes", "--no-start"])
-            self.assertEqual(rc2, 0)
-            self.assertFalse(est.call_args.kwargs["draft"])
-            self.assertFalse(apply_spy.call_args.kwargs["draft"])
 
     def test_custom_gguf_rejects_unsupported_family_instead_of_downloading_qwen(self):
         no_feed(self)

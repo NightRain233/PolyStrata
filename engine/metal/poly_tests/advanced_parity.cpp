@@ -1,5 +1,6 @@
 #include "test_utils.hpp"
 #include "strata/gpu/metal.hpp"
+#include "../src/poly/bell_compat.hpp"
 #include "strata/poly/kernels.hpp"
 #include <algorithm>
 #include <atomic>
@@ -78,6 +79,10 @@ int latent_attention(){
  return compare(O.read(q.size()),ref,"GLM dense/sparse latent attention");
 }
 int metal_doorbell() {
+    if constexpr (!strata::poly::metal_bell::kHasNativeBell<g::Stream>) {
+        std::printf("metal_doorbell: SKIP (native Metal bell API not available)\n");
+        return 0;
+    }
     int bad = 0;
     g::Stream stream = nullptr;
     ck(g::stream_create(&stream));
@@ -118,15 +123,15 @@ int metal_doorbell() {
     metal_bell_ring(d_tab.as<const void*>(), d_ids0.as<int32_t>(), d_wts0.as(), d_xn.as(),
                     d_bell_ids.as<int32_t>(), static_cast<MetalBellSlot*>(d_slots.ptr) + 0, d_bell_x.as(),
                     /*il=*/3, n, n_used, n_embd, /*tail_skip=*/0, /*skip_weight=*/0.10f, /*route_top=*/0, stream);
-    ck(g::metal::bell_record_signal(stream, 1));
-    ck(g::metal::bell_record_wait(stream, 2));
+    ck(strata::poly::metal_bell::record_signal(stream, 1));
+    ck(strata::poly::metal_bell::record_wait(stream, 2));
     metal_bell_add(static_cast<MetalBellSlot*>(d_slots.ptr) + 0, d_bell_cpu.as(), d_fo.as(), n * n_embd, stream);
 
     metal_bell_ring(d_tab.as<const void*>(), d_ids1.as<int32_t>(), d_wts1.as(), d_xn.as(),
                     d_bell_ids.as<int32_t>(), static_cast<MetalBellSlot*>(d_slots.ptr) + 1, d_bell_x.as(),
                     /*il=*/4, n, n_used, n_embd, /*tail_skip=*/0, /*skip_weight=*/0.10f, /*route_top=*/0, stream);
-    ck(g::metal::bell_record_signal(stream, 3));
-    ck(g::metal::bell_record_wait(stream, 4));
+    ck(strata::poly::metal_bell::record_signal(stream, 3));
+    ck(strata::poly::metal_bell::record_wait(stream, 4));
     metal_bell_add(static_cast<MetalBellSlot*>(d_slots.ptr) + 1, d_bell_cpu.as(), d_fo.as(), n * n_embd, stream);
     g::Graph gr = nullptr;
     ck(g::end_capture(stream, &gr));
@@ -136,11 +141,11 @@ int metal_doorbell() {
 
     for (int rep = 0; rep < 2; ++rep) {
         d_fo.put(fo_init.data(), fo_init.size() * 4);
-        const uint64_t base = g::metal::bell_begin_pass(stream, 2);
+        const uint64_t base = strata::poly::metal_bell::begin_pass(stream, 2);
         ck(g::graph_launch(ex, stream));
         ck(g::metal::submit(stream));
 
-        if (!g::metal::bell_wait_host(stream, base + 1, 5000)) { ++bad; break; }
+        if (!strata::poly::metal_bell::wait_host(stream, base + 1, 5000)) { ++bad; break; }
         const MetalBellSlot& s0 = h_slots[0];
         if (s0.il != 3 || s0.n != n || s0.n_used != n_used || s0.n_jobs != 3 || s0.tail_skipped != 2) ++bad;
         // Expected kept jobs: (row=0, e=1), (row=1, e=4), (row=1, e=1)
@@ -152,14 +157,14 @@ int metal_doorbell() {
             h_bcpu[i] = float(rep + 1) * 0.25f * float(i % 7);
         }
         h_slots[0].has_cpu = 1;
-        g::metal::bell_signal_host(stream, base + 2);
+        strata::poly::metal_bell::signal_host(stream, base + 2);
 
-        if (!g::metal::bell_wait_host(stream, base + 3, 5000)) { ++bad; break; }
+        if (!strata::poly::metal_bell::wait_host(stream, base + 3, 5000)) { ++bad; break; }
         if (h_slots[1].il != 4 || h_slots[1].n_jobs != 0 || h_slots[1].tail_skipped != 0) ++bad;
         // Poison bell_cpu, set has_cpu = 0 -> bell_add must NOT touch fo!
         for (int i = 0; i < n * n_embd; ++i) h_bcpu[i] = 12345.0f;
         h_slots[1].has_cpu = 0;
-        g::metal::bell_signal_host(stream, base + 4);
+        strata::poly::metal_bell::signal_host(stream, base + 4);
 
         ck(g::stream_synchronize(stream));
         std::vector<float> ref(n * n_embd);
@@ -168,9 +173,9 @@ int metal_doorbell() {
     }
 
     // Verify bell_unwind_host unblocks cleanly and subsequent bell_begin_pass remains monotonic.
-    const uint64_t ubase = g::metal::bell_begin_pass(stream, 2);
-    g::metal::bell_unwind_host(stream, ubase + 4);
-    const uint64_t next_base = g::metal::bell_begin_pass(stream, 1);
+    const uint64_t ubase = strata::poly::metal_bell::begin_pass(stream, 2);
+    strata::poly::metal_bell::unwind_host(stream, ubase + 4);
+    const uint64_t next_base = strata::poly::metal_bell::begin_pass(stream, 1);
     if (next_base < ubase + 4) ++bad;
 
     // Verify route_rows() maps host_alloc (pinned) destination buffers identically to device buffers.
@@ -331,11 +336,6 @@ int metal_doorbell_defer() {
     for (int e = 0; e < n_exp; e += 2) tab[e] = dummy_w.ptr;
 
     // 1. Multi-row n=4, n_used=8 with defer_from = 0, 4, 8.
-    //    Expert 11 appears at (row 0, k=2) and (row 1, k=6) -> min_k=2 -> MUST NOT be deferred at defer_from=4!
-    //    Expert 13 appears at (row 0, k=5) and (row 2, k=7) -> min_k=5 -> deferred at defer_from=4.
-    //    Expert 15 appears at (row 3, k=4) -> min_k=4 -> deferred at defer_from=4 (boundary).
-    //    Expert 17 appears at (row 2, k=3) -> min_k=3 -> immediate at defer_from=4 (boundary).
-    //    Expert 19 appears at (row 1, k=4) and (row 3, k=6) -> min_k=4 -> deferred at defer_from=4.
     {
         constexpr int n = 4, n_used = 8, n_embd = 64;
         std::vector<int32_t> ids = {
@@ -345,12 +345,10 @@ int metal_doorbell_defer() {
             0,  2,  4,  6, 15,  8, 19, 10,  // row 3: misses (k=4,e=15), (k=6,e=19)
         };
         std::vector<float> wts(n * n_used, 0.125f);
-        // Total misses = 8: imm at defer_from=4 are {11(r0,k2), 11(r1,k6), 17(r2,k3)} = 3; def = 5.
         run_ring_check("n=4 defer_from=0", n, n_used, n_embd, tab, ids, wts, 0, 0.0f, 0, 0, 0, 8, 0);
         run_ring_check("n=4 defer_from=4", n, n_used, n_embd, tab, ids, wts, 0, 0.0f, 0, 4, 3, 5, 0);
         run_ring_check("n=4 defer_from=8", n, n_used, n_embd, tab, ids, wts, 0, 0.0f, 0, 8, 8, 0, 0);
 
-        // All hits -> bell_x untouched.
         std::vector<int32_t> all_hits(n * n_used, 0);
         run_ring_check("n=4 all hits", n, n_used, n_embd, tab, all_hits, wts, 0, 0.0f, 0, 0, 0, 0, 0);
     }
@@ -361,19 +359,15 @@ int metal_doorbell_defer() {
         std::vector<int32_t> ids(n * n_used, 0);
         std::vector<float> wts(n * n_used, 0.125f);
         for (int row = 0; row < n; ++row) {
-            for (int k = 0; k < n_used; ++k) ids[row * n_used + k] = (2 * (k % 8)) % n_exp;  // cached hits
+            for (int k = 0; k < n_used; ++k) ids[row * n_used + k] = (2 * (k % 8)) % n_exp;
         }
-        // Expert 21 missed at (row 0, k=2), (row 1, k=6), (row 15, k=7) -> min_k=2 -> ALL 3 immediate at defer_from=4!
         ids[0 * n_used + 2] = 21;
         ids[1 * n_used + 6] = 21;
         ids[15 * n_used + 7] = 21;
-        // Expert 23 missed at (row 3, k=5), (row 10, k=4), (row 14, k=7) -> min_k=4 -> ALL 3 deferred at defer_from=4!
         ids[3 * n_used + 5] = 23;
         ids[10 * n_used + 4] = 23;
         ids[14 * n_used + 7] = 23;
-        // Expert 25 missed at (row 7, k=0) -> min_k=0 -> immediate at defer_from=4!
         ids[7 * n_used + 0] = 25;
-        // Expert 27 missed at (row 15, k=5) -> min_k=5 -> deferred at defer_from=4!
         ids[15 * n_used + 5] = 27;
 
         run_ring_check("n=16 defer_from=0", n, n_used, n_embd, tab, ids, wts, 0, 0.0f, 0, 0, 0, 8, 0);
@@ -384,13 +378,6 @@ int metal_doorbell_defer() {
     // 3. Combined skip_weight + defer_from, tail_skip + defer_from, and route_top + defer_from.
     {
         constexpr int n = 2, n_used = 8, n_embd = 64;
-        // Row 0 misses: (k=2, e=1, rel=0.04), (k=3, e=3, rel=0.04), (k=4, e=5, rel=0.20), (k=6, e=7, rel=0.02)
-        // Row 1 misses: (k=4, e=1, rel=0.03), (k=5, e=3, rel=0.25), (k=6, e=5, rel=0.02), (k=7, e=7, rel=0.03)
-        // With skip_weight=0.10 + defer_from=4:
-        //   e=1: max rel=0.04 < 0.10 -> skipped (2)
-        //   e=3: max rel=0.25 >= 0.10 -> kept; min_k=3 < 4 -> immediate (2)
-        //   e=5: max rel=0.20 >= 0.10 -> kept; min_k=4 >= 4 -> deferred (2)
-        //   e=7: max rel=0.03 < 0.10 -> skipped (2)
         std::vector<int32_t> ids = {
             0, 2, 1, 3, 5, 4, 7, 6,
             0, 2, 4, 6, 1, 3, 5, 7,
@@ -401,19 +388,8 @@ int metal_doorbell_defer() {
         };
         run_ring_check("skip_weight+defer", n, n_used, n_embd, tab, ids, wts,
                        /*tail_skip=*/0, /*skip_weight=*/0.10f, /*route_top=*/0, /*defer_from=*/4, 2, 2, 4);
-
-        // With tail_skip=6 + defer_from=4 on same picks:
-        //   e=1: min_k=2 < 6 -> kept, min_k=2 < 4 -> immediate (2)
-        //   e=3: min_k=3 < 6 -> kept, min_k=3 < 4 -> immediate (2)
-        //   e=5: min_k=4 < 6 -> kept, min_k=4 >= 4 -> deferred (2)
-        //   e=7: min_k=6 >= 6 -> skipped (2)
         run_ring_check("tail_skip+defer", n, n_used, n_embd, tab, ids, wts,
                        /*tail_skip=*/6, /*skip_weight=*/0.0f, /*route_top=*/0, /*defer_from=*/4, 4, 2, 2);
-
-        // With route_top=6 + defer_from=4 on same picks:
-        //   k=6,7 skipped up front on both rows -> 4 skipped (row0: e=7,6; row1: e=5,7)
-        //   Remaining misses: row0 e=1(k=2), e=3(k=3), e=5(k=4); row1 e=1(k=4), e=3(k=5)
-        //   e=1 imm (2), e=3 imm (2), e=5 def (1) -> n_jobs=4, defer_n_jobs=1, tail_skipped=4.
         run_ring_check("route_top+defer", n, n_used, n_embd, tab, ids, wts,
                        /*tail_skip=*/0, /*skip_weight=*/0.0f, /*route_top=*/6, /*defer_from=*/4, 4, 1, 4);
     }
@@ -449,7 +425,6 @@ int metal_doorbell_defer() {
                 }
                 bad += compare(d_fo.read(total), ref, "Metal bell_add (cur,def)", 1e-6f);
             }
-            // prev_slot == nullptr path
             std::memset(h_slots, 0, 2 * sizeof(MetalBellSlot));
             h_slots[1].has_cpu = has_cpu;
             h_slots[0].has_def_cpu = 1;
@@ -464,13 +439,13 @@ int metal_doorbell_defer() {
     }
 
     // 5. Captured 3-slot ping-pong deferred Metal graph replay.
+    if constexpr (!strata::poly::metal_bell::kHasNativeBell<g::Stream>) {
+        std::printf("metal_doorbell_defer graph replay: SKIP (native Metal bell API not available)\n");
+    } else {
     {
         constexpr int n = 2, n_used = 8, n_embd = 64, total = n * n_embd;
-        // Slot 0 (defer_from=4): row 0 misses e=1(k=1, imm) and e=3(k=5, def); row 1 all hits.
         std::vector<int32_t> ids0 = {0, 1, 2, 4, 6, 3, 8, 10, 0, 2, 4, 6, 8, 10, 12, 14};
-        // Slot 1 (defer_from=0): row 0 misses e=5(k=0, def), row 1 misses e=7(k=3, def) -> n_jobs=0, defer_n_jobs=2.
         std::vector<int32_t> ids1 = {5, 0, 2, 4, 6, 8, 10, 12, 0, 2, 4, 7, 6, 8, 10, 12};
-        // Slot 2 (last layer, defer_from=8): row 1 misses e=9(k=6, imm) -> n_jobs=1, defer_n_jobs=0.
         std::vector<int32_t> ids2 = {0, 2, 4, 6, 8, 10, 12, 14, 0, 2, 4, 6, 8, 10, 9, 12};
         std::vector<float> wts(n * n_used, 0.125f);
 
@@ -496,23 +471,22 @@ int metal_doorbell_defer() {
         float* d_bdef[2] = {d_bdef0.as(), d_bdef1.as()};
 
         ck(g::begin_capture(stream));
-        // Slot 0
         metal_bell_ring(d_tab.as<const void*>(), d_ids0.as<int32_t>(), d_wts.as(), d_xn0.as(),
                         d_bell_ids.as<int32_t>(), dev_slots + 0, d_bx[0], 0, n, n_used, n_embd, 0, 0.0f, 0, stream, 4);
-        ck(g::metal::bell_record_signal(stream, 1));
-        ck(g::metal::bell_record_wait(stream, 2));
+        ck(strata::poly::metal_bell::record_signal(stream, 1));
+        ck(strata::poly::metal_bell::record_wait(stream, 2));
         metal_bell_add(dev_slots + 0, d_bcpu.as(), d_fo.as(), total, stream, nullptr, nullptr);
-        // Slot 1
+
         metal_bell_ring(d_tab.as<const void*>(), d_ids1.as<int32_t>(), d_wts.as(), d_xn1.as(),
                         d_bell_ids.as<int32_t>(), dev_slots + 1, d_bx[1], 1, n, n_used, n_embd, 0, 0.0f, 0, stream, 0);
-        ck(g::metal::bell_record_signal(stream, 3));
-        ck(g::metal::bell_record_wait(stream, 4));
+        ck(strata::poly::metal_bell::record_signal(stream, 3));
+        ck(strata::poly::metal_bell::record_wait(stream, 4));
         metal_bell_add(dev_slots + 1, d_bcpu.as(), d_fo.as(), total, stream, dev_slots + 0, d_bdef[0]);
-        // Slot 2
+
         metal_bell_ring(d_tab.as<const void*>(), d_ids2.as<int32_t>(), d_wts.as(), d_xn2.as(),
                         d_bell_ids.as<int32_t>(), dev_slots + 2, d_bx[0], 2, n, n_used, n_embd, 0, 0.0f, 0, stream, 8);
-        ck(g::metal::bell_record_signal(stream, 5));
-        ck(g::metal::bell_record_wait(stream, 6));
+        ck(strata::poly::metal_bell::record_signal(stream, 5));
+        ck(strata::poly::metal_bell::record_wait(stream, 6));
         metal_bell_add(dev_slots + 2, d_bcpu.as(), d_fo.as(), total, stream, dev_slots + 1, d_bdef[1]);
 
         g::Graph gr = nullptr;
@@ -524,44 +498,40 @@ int metal_doorbell_defer() {
         for (int rep = 0; rep < 2; ++rep) {
             const float scale = float(rep + 1);
             d_fo.put(fo_init.data(), total * 4);
-            const uint64_t base = g::metal::bell_begin_pass(stream, 3);
+            const uint64_t base = strata::poly::metal_bell::begin_pass(stream, 3);
             ck(g::graph_launch(ex, stream));
             ck(g::metal::submit(stream));
 
-            // Slot 0: imm=1 (e=1), def=1 (e=3)
-            if (!g::metal::bell_wait_host(stream, base + 1, 5000)) { ++bad; break; }
+            if (!strata::poly::metal_bell::wait_host(stream, base + 1, 5000)) { ++bad; break; }
             if (h_slots[0].n_jobs != 1 || h_slots[0].defer_n_jobs != 1) ++bad;
             for (int i = 0; i < total; ++i) {
                 if (h_bx[0][i] != xn0[i]) { ++bad; break; }
                 h_bcpu[i] = scale * 0.10f * float(i % 5);
             }
             h_slots[0].has_cpu = 1;
-            g::metal::bell_signal_host(stream, base + 2);
-            // Deferred for slot 0 computed AFTER signaling slot 0 done!
+            strata::poly::metal_bell::signal_host(stream, base + 2);
             for (int i = 0; i < total; ++i) h_bdef[0][i] = scale * 0.20f * float(i % 7);
             h_slots[0].has_def_cpu = 1;
 
-            // Slot 1: imm=0, def=2 (e=5,7)
-            if (!g::metal::bell_wait_host(stream, base + 3, 5000)) { ++bad; break; }
+            if (!strata::poly::metal_bell::wait_host(stream, base + 3, 5000)) { ++bad; break; }
             if (h_slots[1].n_jobs != 0 || h_slots[1].defer_n_jobs != 2) ++bad;
             for (int i = 0; i < total; ++i) {
                 if (h_bx[1][i] != xn1[i]) { ++bad; break; }
-                h_bcpu[i] = 99999.0f;  // poison immediate buffer (has_cpu=0)
+                h_bcpu[i] = 99999.0f;
             }
             h_slots[1].has_cpu = 0;
-            g::metal::bell_signal_host(stream, base + 4);
+            strata::poly::metal_bell::signal_host(stream, base + 4);
             for (int i = 0; i < total; ++i) h_bdef[1][i] = scale * 0.30f * float(i % 11);
             h_slots[1].has_def_cpu = 1;
 
-            // Slot 2: imm=1 (e=9), def=0
-            if (!g::metal::bell_wait_host(stream, base + 5, 5000)) { ++bad; break; }
+            if (!strata::poly::metal_bell::wait_host(stream, base + 5, 5000)) { ++bad; break; }
             if (h_slots[2].n_jobs != 1 || h_slots[2].defer_n_jobs != 0) ++bad;
             for (int i = 0; i < total; ++i) {
                 if (h_bx[0][i] != xn2[i]) { ++bad; break; }
                 h_bcpu[i] = scale * 0.40f * float(i % 13);
             }
             h_slots[2].has_cpu = 1;
-            g::metal::bell_signal_host(stream, base + 6);
+            strata::poly::metal_bell::signal_host(stream, base + 6);
             h_slots[2].has_def_cpu = 0;
 
             ck(g::stream_synchronize(stream));
@@ -603,7 +573,6 @@ int metal_doorbell_defer() {
         std::vector<std::vector<float>> xns;
         xns.reserve(kSlots);
         for (int s = 0; s < kSlots; ++s) {
-            // Every slot misses rank-1 (imm at defer_from=4) and rank-5 (def at defer_from=4, except last slot).
             std::vector<int32_t> ids(n * n_used, 0);
             for (int r = 0; r < n; ++r)
                 for (int k = 0; k < n_used; ++k) ids[r * n_used + k] = (2 * k) % n_exp;
@@ -615,7 +584,6 @@ int metal_doorbell_defer() {
             d_xns.emplace_back(xns.back());
         }
 
-        // Record 3 separate chunk graphs sharing a single monotonic slot timeline [0, 10).
         g::GraphExec chunk_ex[3] = {};
         for (int c = 0; c < 3; ++c) {
             ck(g::begin_capture(stream));
@@ -624,8 +592,8 @@ int metal_doorbell_defer() {
                 metal_bell_ring(d_tab.as<const void*>(), d_ids[s].as<int32_t>(), d_wts.as(), d_xns[s].as(),
                                 d_bell_ids.as<int32_t>(), dev_slots + s, d_bx[s & 1], s, n, n_used, n_embd,
                                 0, 0.0f, 0, stream, defer_from);
-                ck(g::metal::bell_record_signal(stream, uint64_t(2 * s + 1)));
-                ck(g::metal::bell_record_wait(stream, uint64_t(2 * s + 2)));
+                ck(strata::poly::metal_bell::record_signal(stream, uint64_t(2 * s + 1)));
+                ck(strata::poly::metal_bell::record_wait(stream, uint64_t(2 * s + 2)));
                 const MetalBellSlot* prev_slot = s > 0 ? dev_slots + (s - 1) : nullptr;
                 const float* prev_def = s > 0 ? d_bdef[(s - 1) & 1] : nullptr;
                 metal_bell_add(dev_slots + s, d_bcpu.as(), d_fo.as(), total, stream, prev_slot, prev_def);
@@ -638,13 +606,13 @@ int metal_doorbell_defer() {
 
         auto run_chunked_pass = [&](float scale) {
             d_fo.put(fo_init.data(), total * 4);
-            const uint64_t base = g::metal::bell_begin_pass(stream, kSlots);
+            const uint64_t base = strata::poly::metal_bell::begin_pass(stream, kSlots);
             for (int c = 0; c < 3; ++c) {
                 ck(g::graph_launch(chunk_ex[c], stream));
                 ck(g::metal::submit(stream));
                 for (int s = chunks[c].first; s < chunks[c].second; ++s) {
-                    if (!g::metal::bell_wait_host(stream, base + uint64_t(2 * s + 1), 5000)) {
-                        g::metal::bell_unwind_host(stream, base + uint64_t(2 * kSlots));
+                    if (!strata::poly::metal_bell::wait_host(stream, base + uint64_t(2 * s + 1), 5000)) {
+                        strata::poly::metal_bell::unwind_host(stream, base + uint64_t(2 * kSlots));
                         ++bad;
                         return;
                     }
@@ -656,7 +624,7 @@ int metal_doorbell_defer() {
                         h_bcpu[i] = scale * 0.05f * float(s + 1) * float((i % 7) + 1);
                     }
                     h_slots[s].has_cpu = 1;
-                    g::metal::bell_signal_host(stream, base + uint64_t(2 * s + 2));
+                    strata::poly::metal_bell::signal_host(stream, base + uint64_t(2 * s + 2));
                     if (want_def > 0) {
                         for (int i = 0; i < total; ++i)
                             h_bdef[s & 1][i] = scale * 0.03f * float(s + 1) * float((i % 5) + 1);
@@ -681,20 +649,20 @@ int metal_doorbell_defer() {
         run_chunked_pass(1.0f);
         run_chunked_pass(2.0f);
 
-        // Mid-pass abort after chunk 0: unwind must unblock chunk 0 cleanly and leave the stream reusable.
         {
-            const uint64_t abase = g::metal::bell_begin_pass(stream, kSlots);
+            const uint64_t abase = strata::poly::metal_bell::begin_pass(stream, kSlots);
             ck(g::graph_launch(chunk_ex[0], stream));
             ck(g::metal::submit(stream));
-            if (!g::metal::bell_wait_host(stream, abase + 1, 5000)) ++bad;
+            if (!strata::poly::metal_bell::wait_host(stream, abase + 1, 5000)) ++bad;
             h_slots[0].has_cpu = 0;
-            g::metal::bell_unwind_host(stream, abase + uint64_t(2 * kSlots));
+            strata::poly::metal_bell::unwind_host(stream, abase + uint64_t(2 * kSlots));
             ck(g::stream_synchronize(stream));
-            // Subsequent full pass must still pass cleanly after mid-pass unwind.
             run_chunked_pass(3.0f);
         }
 
         for (int c = 0; c < 3; ++c) ck(g::graph_exec_destroy(chunk_ex[c]));
+    }
+
     }
 
     ck(g::stream_destroy(stream));

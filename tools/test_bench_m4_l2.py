@@ -185,9 +185,11 @@ class TestAtomicEnvGuard(unittest.TestCase):
             with l2.AtomicEnvGuard(env_path) as guard:
                 guard.apply_updates({"USER_SIM_API_KEY": "agy-local", "NEW_KEY": "val"})
                 self.assertIn("agy-local", env_path.read_text(encoding="utf-8"))
-                self.assertEqual(stat.S_IMODE(env_path.stat().st_mode), 0o600)
+                if os.name != "nt":
+                    self.assertEqual(stat.S_IMODE(env_path.stat().st_mode), 0o600)
             self.assertEqual(env_path.read_bytes(), orig_bytes)
-            self.assertEqual(stat.S_IMODE(env_path.stat().st_mode), 0o600)
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(env_path.stat().st_mode), 0o600)
 
             # Exception during run
             with self.assertRaises(RuntimeError):
@@ -195,7 +197,8 @@ class TestAtomicEnvGuard(unittest.TestCase):
                     guard.apply_updates({"USER_SIM_MODEL": "mutated"})
                     raise RuntimeError("boom")
             self.assertEqual(env_path.read_bytes(), orig_bytes)
-            self.assertEqual(stat.S_IMODE(env_path.stat().st_mode), 0o600)
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(env_path.stat().st_mode), 0o600)
 
             # KeyboardInterrupt (SIGINT/SIGTERM)
             with self.assertRaises(KeyboardInterrupt):

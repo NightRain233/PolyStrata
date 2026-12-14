@@ -2,7 +2,8 @@
 import threading
 import unittest
 from serve.server import (Service, ByteTokenizer, MockEngine, HIGH_EFFORT,
-                          reasoning_repeat_coverage, focused_recovery_prompt)
+                          reasoning_repeat_coverage, reasoning_hesitation_score,
+                          focused_recovery_prompt)
 
 
 class Tokenizer(ByteTokenizer):
@@ -219,6 +220,55 @@ class ReasoningLoopRecovery(unittest.TestCase):
         self.assertEqual(retained, self.tok.encode(self.loop)[:len(retained)])
         self.assertEqual(engine.calls[1][1], 40000 - len(retained))
         self.assertNotIn('</think>', self.tok.decode(engine.calls[1][0]))
+
+    def test_hesitation_score_catches_action_stubs_and_ignores_code_and_prose(self):
+        hesitation = (
+            "I found the bug in the filtered product parser.\n\n"
+            + "\n\n".join([
+                "Let me run.", "Let me write it.", "Executing now.", "Let me do it.",
+                "I'll run the debug command.", "Let me write it.", "OK.", "Let me execute.",
+                "Let me do it.", "I'll run.", "Writing the command.", "Let me execute.",
+                "OK.", "Let me do it.", "I'll run the debug.", "Let me write it.",
+                "Executing.", "Let me do it.", "OK.", "Let me run the command.",
+            ])
+        )
+        self.assertGreaterEqual(reasoning_hesitation_score(hesitation), 0.65)
+        numbered = "\n".join(f"{i}. Check item {i}: ok" for i in range(1, 25))
+        self.assertEqual(reasoning_hesitation_score(numbered), 0.0)
+        code = "\n".join(f"x_{i} = compute(val[{i}])" for i in range(25))
+        self.assertEqual(reasoning_hesitation_score(code), 0.0)
+
+    def test_wrap_mode_closes_think_on_hesitation_loop_without_high_effort_prompt(self):
+        hesitation = (
+            "Let me inspect the parser output carefully first.\n\n"
+            + "\n\n".join([
+                "Let me run.", "Let me write it.", "Executing now.", "Let me do it.",
+                "I'll run the debug command.", "Let me write it.", "OK.", "Let me execute.",
+                "Let me do it.", "I'll run.", "Writing the command.", "Let me execute.",
+                "OK.", "Let me do it.", "I'll run the debug.", "Let me write it.",
+                "Executing.", "Let me do it.", "OK.", "Let me run the command.",
+            ] * 3)
+        )
+        engine = RecordingEngine(self.tok, [hesitation, 'Final answer after wrap.'])
+        service = Service(engine, self.tok, None)
+        service.answer_room = False
+        service.reasoning_loop_recovery = "wrap"
+        # Qwen4-style prompt without Qwen3.8 HIGH_EFFORT system string
+        ids = self.tok.encode(
+            '<|im_start|>user\nDebug the parser<|im_end|>\n<|im_start|>assistant\n<think>\n',
+            parse_special=True,
+        )
+        sampler = {'temperature': 0.6, 'presence_penalty': 0.0}
+        events = list(service.run(ids, True, [], 40000, sampler, threading.Event()))
+        self.assertEqual(len(engine.calls), 2)
+        self.assertEqual(events[-1][1]['reasoning_recoveries'], 1)
+        self.assertEqual(events[-1][1]['finish'], 'stop')
+        # Sampling is NOT mutated; </think> is closed cleanly and second pass answers directly
+        self.assertEqual(engine.sampling_calls[0], sampler)
+        self.assertEqual(engine.sampling_calls[1], sampler)
+        self.assertIn('</think>', self.tok.decode(engine.calls[1][0]))
+        content = ''.join(e.text or '' for kind, e in events if kind == 'event' and e.kind == 'content')
+        self.assertEqual(content, 'Final answer after wrap.')
 
 
 if __name__ == '__main__':

@@ -2,6 +2,7 @@
 #include "gemma4.hpp"
 
 #include "runtime.hpp"
+#include "vram_physical.hpp"
 #include "strata/poly/kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 
@@ -31,6 +32,7 @@ void Gemma4::begin_pass() {
 }
 
 void Gemma4::load_geometry() {
+    check_tu_abi("gemma4");
     // --draft-model is a model of its own here, not a file of this one with a block in it, which is what
     // load_shape() would look for
     std::unique_ptr<Shards> other = std::move(dg_);
@@ -395,6 +397,7 @@ void Gemma4::twin_cover(size_t halves) {
     const size_t more = (halves - twin_mapped_) * sizeof(uint16_t);
     size_t free_b = 0, total_b = 0;
     ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+    if (vram_physical_) free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
     size_t quarter = (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
     if (pool_on_) {   // --vram-pool: the pool is the VRAM there is to give, and both twins' maps come out of it
         free_b = vpool_bytes();
@@ -403,9 +406,17 @@ void Gemma4::twin_cover(size_t halves) {
     const size_t need = pool_on_ ? (twin_v_.base ? 2 * more : more) + 2 * pg_ : more;   // (a handle of rounding a side)
     size_t cut = free_b < need + quarter ? need + quarter - free_b : 0;
     if (cut) shrink_cache(cut);
+    const size_t before_k = twin_k_.mapped;
+    const size_t before_v = twin_v_.mapped;
     vmm_map(twin_k_, halves * sizeof(uint16_t), SIZE_MAX, "the fp16 twin of the attention caches");
     if (twin_v_.base)   // --kv int8k leaves the values in the fp16 cache: no twin of their own
         vmm_map(twin_v_, halves * sizeof(uint16_t), SIZE_MAX, "the fp16 twin of the attention caches");
+    if (!pool_on_ || !pool_claimed_) {
+        const size_t added =
+            (twin_k_.mapped > before_k ? twin_k_.mapped - before_k : 0) +
+            (twin_v_.mapped > before_v ? twin_v_.mapped - before_v : 0);
+        dxgi_reclaim_.note_alloc(added);
+    }
     twin_mapped_ = twin_k_.mapped / sizeof(uint16_t);
 }
 
@@ -931,8 +942,7 @@ float Gemma4::embed_scale() const { return std::sqrt((float) n_embd_); }
 
 bool Gemma4::route_card(int il, int n, int32_t* ids, float* w) {
     const Block& B = blocks_[(size_t) il];
-    route_rows(rl_, n_expert_, n_used_, n, 0, 1.f / std::sqrt((float) n_embd_), nullptr, fp(B.escale_dev), true, 0.f,
-               ids, w, st_);
+    route_rows_card(n, 0, 1.f / std::sqrt((float) n_embd_), nullptr, fp(B.escale_dev), true, 0.f, ids, w);
     return true;
 }
 

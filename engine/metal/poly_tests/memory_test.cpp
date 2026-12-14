@@ -1,5 +1,5 @@
 #include "strata/core/conversation_memory.hpp"
-#include "strata/quant/act.hpp"
+#include "q4k_quant.hpp"
 #include "strata/quant/dequant.hpp"
 #include "strata/quant/types.hpp"
 #include "ggml-quants.h"
@@ -49,7 +49,7 @@ int test_q4_k_roundtrip() {
     }
 
     std::vector<uint8_t> q_strata(qbytes, 0xA5), q_ggml(qbytes, 0x5A);
-    quantize_q4_K_ref(src.data(), q_strata.data(), kN);
+    strata::poly::quantize_q4_K_ref(src.data(), q_strata.data(), kN);
     quantize_row_q4_K_ref(src.data(), reinterpret_cast<block_q4_K*>(q_ggml.data()), kN);
 
     std::vector<float> d_ggml((size_t) kN), d_strata((size_t) kN), d_ref((size_t) kN);
@@ -109,7 +109,7 @@ int test_q4_k_roundtrip() {
         }
         std::vector<uint8_t> qe(row_bytes((int) Type::Q4_K, kE), 0xCC);
         std::vector<uint8_t> qe_ref(row_bytes((int) Type::Q4_K, kE), 0x33);
-        quantize_q4_K_ref(edge.data(), qe.data(), kE);
+        strata::poly::quantize_q4_K_ref(edge.data(), qe.data(), kE);
         quantize_row_q4_K_ref(edge.data(), reinterpret_cast<block_q4_K*>(qe_ref.data()), kE);
 
         std::vector<float> de((size_t) kE), de_ref((size_t) kE);

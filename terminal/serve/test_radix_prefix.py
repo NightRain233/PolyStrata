@@ -968,7 +968,7 @@ class LiveStrataPolyRadixProtocolTest(unittest.TestCase):
             "--radix-prefix", "--radix-fork-min", "16",
             "--shared-prefix-mib", "64", "--park-checkpoints", "2",
             "--conversation-cache-mib", "64", "--conversation-cache-slots", "1",
-            "--conversation-cache-min-tokens", "64",
+            "--conversation-cache-min-tokens", "64", "--conversation-cache-min-free-mib", "0",
         ]
         proc = subprocess.run(cmd, input=stdin_payload, text=True, capture_output=True, env=base_env, timeout=120)
         self.assertEqual(proc.returncode, 0, proc.stderr)

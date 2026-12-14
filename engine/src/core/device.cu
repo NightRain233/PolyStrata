@@ -131,9 +131,10 @@ bool device_summary(int ordinal, std::string& name, std::string& detail) {
 // of 16,304 MiB while the desktop's programs held 2.5 GB, the expert cache filled the budget, and prompts were read at
 // a third of their speed (an 8K prompt at 317 tokens/s, 1,040 with this).  So the figure is also lowered by what the
 // other processes hold on the card - the adapter's dedicated usage (the "GPU Adapter Memory" performance counter,
-// pdh.dll, loaded at run time) minus this process's own (DXGI's CurrentUsage) - and a margin for a first request's
-// working buffers, whichever of the two takes more, for each card on its own.  STRATA_WDDM_OTHERS=0 leaves that out
-// (STRATA_WDDM_BUDGET=0 turns off only the budget's share); STRATA_WDDM_MARGIN_MIB=N sets the margin (default 1024).
+// pdh.dll, loaded at run time) minus this process's own ("GPU Process Memory", read with it) - and a margin for a
+// first request's working buffers, whichever of the two takes more, for each card on its own.  STRATA_WDDM_OTHERS=0
+// leaves that out (STRATA_WDDM_BUDGET=0 turns off only the budget's share); STRATA_WDDM_MARGIN_MIB=N sets the margin
+// (default 1024).
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -180,11 +181,12 @@ IDXGIAdapter3* budget_adapter(int device) {
 }
 }  // namespace
 
-// The dedicated VRAM every process holds on the card with this LUID, from the "GPU Adapter Memory" counter; false when
-// pdh.dll or the counter is not there.  One query holds a counter per card, each added the first time its card is
-// asked for, and a card's figure is read again at most once a second (the engine asks for free VRAM from the prompt
-// path and the conversation cache too).
-bool adapter_dedicated_usage(const LUID& luid, uint64_t& bytes) {
+// The dedicated VRAM every process holds on the card with this LUID, from the "GPU Adapter Memory" counter, and this
+// process's share of it (`own`, from "GPU Process Memory" in the same reading; `have_own` false when that counter is
+// not there); false when pdh.dll or the card's counter is not there.  One query holds a counter per card, each added
+// the first time its card is asked for, and a card's figure is read again at most once a second (the engine asks for
+// free VRAM from the prompt path and the conversation cache too).
+bool adapter_dedicated_usage(const LUID& luid, uint64_t& bytes, uint64_t& own, bool& have_own) {
     using OpenQuery = PDH_STATUS(WINAPI*)(LPCWSTR, DWORD_PTR, PDH_HQUERY*);
     using AddCounter = PDH_STATUS(WINAPI*)(PDH_HQUERY, LPCWSTR, DWORD_PTR, PDH_HCOUNTER*);
     using Collect = PDH_STATUS(WINAPI*)(PDH_HQUERY);
@@ -192,7 +194,9 @@ bool adapter_dedicated_usage(const LUID& luid, uint64_t& bytes) {
     struct Card {
         LUID luid{};
         PDH_HCOUNTER counter = nullptr;   // nullptr: the counter could not be added for this card
-        uint64_t bytes = 0;
+        PDH_HCOUNTER own_counter = nullptr;   // this process's on the card ("GPU Process Memory"); nullptr: none
+        uint64_t bytes = 0, own = 0;
+        bool have_own = false;
         ULONGLONG read_ms = 0;            // GetTickCount64() of the last reading; 0: none yet
     };
     constexpr int kMaxCards = 16;
@@ -226,6 +230,9 @@ bool adapter_dedicated_usage(const LUID& luid, uint64_t& bytes) {
         std::swprintf(path, 128, L"\\GPU Adapter Memory(luid_0x%08X_0x%08X_phys_0)\\Dedicated Usage",
                       (unsigned) luid.HighPart, (unsigned) luid.LowPart);
         if (add(query, path, 0, &card->counter) != ERROR_SUCCESS) card->counter = nullptr;
+        std::swprintf(path, 128, L"\\GPU Process Memory(pid_%lu_luid_0x%08X_0x%08X_phys_0)\\Dedicated Usage",
+                      (unsigned long) GetCurrentProcessId(), (unsigned) luid.HighPart, (unsigned) luid.LowPart);
+        if (add(query, path, 0, &card->own_counter) != ERROR_SUCCESS) card->own_counter = nullptr;
     }
     if (card->counter == nullptr) return false;
     const ULONGLONG now = GetTickCount64();
@@ -235,9 +242,15 @@ bool adapter_dedicated_usage(const LUID& luid, uint64_t& bytes) {
             v.largeValue < 0)
             return false;
         card->bytes = (uint64_t) v.largeValue;
+        PDH_FMT_COUNTERVALUE o{};
+        card->have_own = card->own_counter != nullptr &&
+                         value(card->own_counter, PDH_FMT_LARGE, nullptr, &o) == ERROR_SUCCESS && o.largeValue >= 0;
+        card->own = card->have_own ? (uint64_t) o.largeValue : 0;
         card->read_ms = now;
     }
     bytes = card->bytes;
+    own = card->own;
+    have_own = card->have_own;
     return true;
 }
 
@@ -300,9 +313,18 @@ hipError_t mem_get_info(size_t* free_bytes, size_t* total_bytes) {
     }
     // what the other processes hold on this card, and the margin: STRATA_WDDM_BUDGET=0 does not turn this off
     DXGI_ADAPTER_DESC desc{};
-    uint64_t all = 0;
-    if (!others_off && SUCCEEDED(adapter->GetDesc(&desc)) && adapter_dedicated_usage(desc.AdapterLuid, all)) {
-        const size_t others = all > local.CurrentUsage ? (size_t) (all - local.CurrentUsage) : 0;
+    uint64_t all = 0, own = 0;
+    bool have_own = false;
+    if (!others_off && SUCCEEDED(adapter->GetDesc(&desc)) &&
+        adapter_dedicated_usage(desc.AdapterLuid, all, own, have_own)) {
+        // This process's own from the same reading as the card's.  The counters are updated now and then, DXGI's
+        // CurrentUsage at once, so the card's counter less CurrentUsage counted memory this process had just given
+        // back as the other programs' (RX 5700 XT, Windows 11: 504 MiB became 1,243 MiB after the engine gave back
+        // 1.2 GiB, the free figure did not rise, and --vram-pool's pressure guard gave back the whole expert cache),
+        // and memory it had just taken as theirs being gone (0 MiB while the pool was claimed).  Read together, the
+        // two counters gave 504 MiB throughout.  Where the process counter cannot be read, CurrentUsage stands.
+        const uint64_t mine = have_own ? own : (uint64_t) local.CurrentUsage;
+        const size_t others = all > mine ? (size_t) (all - mine) : 0;
         if (logged_card && !said_others[device].exchange(true)) {
             std::fprintf(stderr, "strata: other programs hold %llu MiB of card %d; free VRAM is counted without it and "
                                  "a %llu MiB margin (STRATA_WDDM_OTHERS=0: off, STRATA_WDDM_MARGIN_MIB=N)\n",

@@ -644,7 +644,9 @@ int test_graph_capture(std::mt19937& rng, g::Stream s) {
 
 // High-dynamic-range outlier activation parity tests (|xn| ~ 600..2500) for Q6_K and F16,
 // plus extreme |xn| > 70000 clamp finiteness tests (verifying zero NaN/Inf).
-int test_outliers(std::mt19937& rng, g::Stream s) {
+int test_outliers(std::mt19937& /*rng*/, g::Stream s) {
+    // Use a dedicated seed so adding/reordering earlier test cases does not perturb outlier draws.
+    std::mt19937 rng(42u);
     int bad = 0;
     const int n_embd = 512, hc = 4, hc_lr = 256, hc_dim = hc * n_embd, n_out = hc_lr + hc, rows = 2;
     const float eps = 1e-6f;
@@ -934,9 +936,12 @@ int main(int argc, char** argv) {
     std::mt19937 rng(42);
     int bad = 0;
 
-    // 0) Verify env helper matches process environment (opt-in via STRATA_METAL_GR_FUSED=1)
+    // 0) Verify env helper matches process environment (Apple10 defaults ON when unset)
     const char* env = std::getenv("STRATA_METAL_GR_FUSED");
-    const bool expect_en = (env != nullptr && std::strcmp(env, "1") == 0);
+    g::DeviceProp prop{};
+    const bool is_apple10 =
+        (g::get_device_properties(&prop, 0) == g::kSuccess && std::string_view(prop.gcnArchName) == "apple10");
+    const bool expect_en = (env != nullptr && *env) ? (std::strcmp(env, "1") == 0) : is_apple10;
     if (p::q4_metal_gr_fused_enabled() != expect_en) {
         std::printf("FAIL q4_metal_gr_fused_enabled()=%d expected %d\n",
                     int(p::q4_metal_gr_fused_enabled()), int(expect_en));
@@ -993,8 +998,9 @@ int main(int argc, char** argv) {
         {int(GGML_TYPE_Q8_0), 0, int(GGML_TYPE_Q8_0), false, true, true, true,  true,  288, 2},
         {int(GGML_TYPE_BF16), 0, int(GGML_TYPE_BF16), false, true, true, false, true,  288, 4},
         {int(GGML_TYPE_F16),  0, int(GGML_TYPE_F16),  false, true, true, true,  false, 288, 1},
-        // Large n_embd = 4096 (r=2 & r=5, uncached n4 > 512 Phase 1) and 4608 (r=1)
+        // Large n_embd = 4096 (r=2, r=4, r=5, uncached n4 > 512 Phase 1) and 4608 (r=1)
         {int(GGML_TYPE_Q4_K), 0, int(GGML_TYPE_Q4_K), false, true, true, true,  true,  4096, 2},
+        {int(GGML_TYPE_Q4_K), 0, int(GGML_TYPE_Q4_K), false, true, true, true,  true,  4096, 4},
         {int(GGML_TYPE_Q8_0), 0, int(GGML_TYPE_Q6_K), false, true, true, true,  true,  4608, 1},
         // Multi-chunk rows = 5..8 at real Qwen4 dimensions (n_embd = 2048 & 4096, mixed types, separate inj, !has_inject)
         {int(GGML_TYPE_Q8_0), 0, int(GGML_TYPE_Q6_K), false, true, true, true,  true,  2048, 5},

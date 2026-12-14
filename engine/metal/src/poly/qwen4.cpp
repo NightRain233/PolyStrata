@@ -1098,9 +1098,18 @@ void q4_shexp_gate_mul(const float* w_gate, const float* xn, float* fo, int n_em
         gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem, w_b + row_b * 3ULL,
                                     3ULL * uint64_t(rows) * uint64_t(n_embd)});
     }
+    static const bool m5_decode = [] {
+        const char* v = std::getenv("STRATA_METAL_M5_DECODE");
+        if (v != nullptr && *v) return std::strcmp(v, "1") == 0;
+        gpu::DeviceProp p{};
+        return gpu::get_device_properties(&p, 0) == gpu::kSuccess && std::string_view(p.gcnArchName) == "apple10";
+    }();
     const gpu::metal::Access modes[3] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::RW};
     const size_t sizes[3] = {w_b, row_b, row_b};
-    run("q4_shexp_gate_mul_kernel", a, stream, {uint32_t(rows), 1, 1}, 256, {a.p, 3, true, nullptr, modes, sizes});
+    const char* kname = (m5_decode && gpu::metal::optimize() && (n_embd & 3) == 0)
+                            ? "q4_shexp_gate_mul_v4_kernel"
+                            : "q4_shexp_gate_mul_kernel";
+    run(kname, a, stream, {uint32_t(rows), 1, 1}, 256, {a.p, 3, true, nullptr, modes, sizes});
 }
 
 bool q4_gr_up_gate_mean_quant(int w_type, const void* w_up, const void* lo_xq, const float* lo_f32,
@@ -1331,10 +1340,19 @@ bool fused_up_type_info(int w_type, int hc_lr, const char*& name, size_t& row_by
 
 }  // namespace
 
+static bool q4_is_apple10() noexcept {
+    static const bool a10 = [] {
+        gpu::DeviceProp p{};
+        return gpu::get_device_properties(&p, 0) == gpu::kSuccess && std::string_view(p.gcnArchName) == "apple10";
+    }();
+    return a10;
+}
+
 bool q4_metal_gr_fused_enabled() noexcept {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_METAL_GR_FUSED");
-        return v != nullptr && std::strcmp(v, "1") == 0;
+        if (v != nullptr && *v) return std::strcmp(v, "1") == 0;
+        return q4_is_apple10();
     }();
     return on;
 }
@@ -1342,7 +1360,8 @@ bool q4_metal_gr_fused_enabled() noexcept {
 bool q4_metal_parallel_waves_enabled() noexcept {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_METAL_PARALLEL_WAVES");
-        return v != nullptr && std::strcmp(v, "1") == 0;
+        if (v != nullptr && *v) return std::strcmp(v, "1") == 0;
+        return q4_is_apple10();
     }();
     return on;
 }
@@ -1350,7 +1369,8 @@ bool q4_metal_parallel_waves_enabled() noexcept {
 bool q4_metal_fused_epilogue_enabled() noexcept {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_METAL_FUSED_EPILOGUE");
-        return v != nullptr && std::strcmp(v, "1") == 0;
+        if (v != nullptr && *v) return std::strcmp(v, "1") == 0;
+        return q4_is_apple10();
     }();
     return on;
 }
@@ -1611,9 +1631,7 @@ bool q4_gr_fused_read(int w_down_type, const void* w_down,
     }
     if (want_r16) return false;
 
-    const std::string kname2 = std::string("q4_gr_fused_up_") + up_name + "_r1" + (out_xq ? "_1" : "_0");
-
-    // Process rows in chunks of up to max_chunk (<= 4) so rows=5..8 and wide n_embd reuse the 4-row scratch cleanly.
+    // Process rows in chunks of up to max_chunk (<= 4) so wide n_embd reuses the 4-row TG/scratch layout cleanly.
     for (int r0 = 0; r0 < rows; r0 += max_chunk) {
         const int m = std::min(max_chunk, rows - r0);
         float* r_chunk = r_io + size_t(r0) * size_t(hc) * size_t(n_embd);
@@ -1713,6 +1731,7 @@ bool q4_gr_fused_read(int w_down_type, const void* w_down,
 
         // Kernel 2: fused scale/reduce -> TG lo + out_inj + w_up GEMV + optional r_io write + gated mean + optional Q8_1
         // Dispatched with grid.y = m (1 row/TG) for high occupancy (64*m TGs) and 4x lower register pressure.
+        const std::string kname2 = std::string("q4_gr_fused_up_") + up_name + "_r1" + (xq_chunk ? "_1" : "_0");
         Q4Args a2;
         a2.p[0] = w_up;
         a2.p[1] = part_buf;
@@ -2014,5 +2033,432 @@ bool q4_attend_seqs_256_metal(const float* q, const Q4MetalKvSeqs& seqs, const l
         {refs2, 3u, true, nullptr, modes2, sizes2});
     return true;
 }
+
+void q4_ple_conv_res_ro(const float* conv_in, const float* gated, const float* w_conv,
+                        const float* hist, float* ro_in, float* hidden,
+                        int channels, int conv_k, int dil, int rows, void* stream) {
+    if (rows <= 0 || channels <= 0) return;
+    const int hlen = (conv_k - 1) * dil;
+    if (hlen <= 0 || hlen > 16) throw std::invalid_argument("q4_ple_conv_res_ro: hist_len must be 1..16");
+    Q4Args a;
+    a.p[0] = conv_in;
+    a.p[1] = gated;
+    a.p[2] = w_conv;
+    a.p[3] = hist;
+    a.p[4] = ro_in;
+    a.p[5] = hidden;
+    a.n[0] = channels;
+    a.n[1] = conv_k;
+    a.n[2] = dil;
+    a.n[3] = rows;
+    const size_t row_b = 4ULL * size_t(rows) * size_t(channels);
+    const void* refs[6] = {conv_in, gated, w_conv, hist, ro_in, hidden};
+    const gpu::metal::Access modes[6] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+                                         gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::RW};
+    const size_t sizes[6] = {row_b, row_b, 4ULL * size_t(channels) * size_t(conv_k),
+                             4ULL * size_t(channels) * size_t(hlen), row_b, row_b};
+    run("q4_ple_conv_res_ro_kernel", a, stream, {grid_div(size_t(channels), 256u), 1u, 1u}, 256u,
+        {refs, 6u, true, nullptr, modes, sizes});
+}
+
+void q4_ple_hist_commit(const float* ro_in, float* hist, int channels, int conv_k, int dil,
+                        int n_keep, const Q4CommitPath* path, void* stream) {
+    if (n_keep <= 0 || channels <= 0) return;
+    const int hlen = (conv_k - 1) * dil;
+    if (hlen <= 0 || hlen > 16) throw std::invalid_argument("q4_ple_hist_commit: hist_len must be 1..16");
+    uint64_t path_bits = 0;
+    if (path) {
+        for (int i = 0; i < std::min(n_keep, 8); ++i) {
+            path_bits |= (uint64_t(uint8_t(path->idx[i])) << uint(i * 8));
+        }
+    }
+    Q4Args a;
+    a.p[0] = ro_in;
+    a.p[1] = hist;
+    a.pos = static_cast<int64_t>(path_bits);
+    a.n[0] = channels;
+    a.n[1] = hlen;
+    a.n[2] = n_keep;
+    a.n[3] = path ? 1 : 0;
+    const void* refs[2] = {ro_in, hist};
+    const gpu::metal::Access modes[2] = {gpu::metal::Access::R, gpu::metal::Access::RW};
+    const size_t sizes[2] = {0ULL, 4ULL * size_t(channels) * size_t(hlen)};
+    run("q4_ple_hist_commit_kernel", a, stream, {grid_div(size_t(channels), 256u), 1u, 1u}, 256u,
+        {refs, 2u, true, nullptr, modes, sizes});
+}
+
+void q4_gdn_decode_fused_ro(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
+                            const float* past, float* ro_raw_qkv, float* ro_qkv, float* ro_alpha, float* ro_beta,
+                            const float* dt, const float* a_vec, const float* state, const float* o_norm,
+                            float* out, void* out_xq, int s_dim, int v_heads, int k_heads, int rows,
+                            float eps, void* stream) {
+    if (rows <= 0) return;
+    if (s_dim != 128) throw std::invalid_argument("q4_gdn_decode_fused_ro: requires s_dim == 128");
+    const int conv_heads = 2 * k_heads + v_heads;
+    const int conv_dim = conv_heads * s_dim;
+    const int d_inner = v_heads * s_dim;
+
+    Q4Args a;
+    a.p[0] = qkv_gate;
+    a.p[1] = beta_alpha;
+    a.p[2] = conv_w;
+    a.p[3] = past;
+    a.p[4] = ro_raw_qkv;
+    a.p[5] = ro_qkv;
+    a.p[6] = ro_alpha;
+    a.p[7] = ro_beta;
+    a.p[8] = dt;
+    a.p[9] = a_vec;
+    a.p[10] = state;
+    a.p[11] = out;
+    a.p[12] = o_norm;
+    a.p[13] = out_xq;
+    a.n[0] = s_dim;
+    a.n[1] = v_heads;
+    a.n[2] = k_heads;
+    a.n[3] = rows;
+    a.n[4] = conv_dim;
+    a.f[0] = eps;
+
+    const size_t qg_b = 4ULL * size_t(rows) * size_t(conv_dim + d_inner);
+    const size_t ba_b = 4ULL * size_t(rows) * size_t(2 * v_heads);
+    const size_t cw_b = 4ULL * size_t(conv_dim) * 4ULL;
+    const size_t past_b = 4ULL * size_t(conv_dim) * 3ULL;
+    const size_t qkv_b = 4ULL * size_t(rows) * size_t(conv_dim);
+    const size_t ab_b = 4ULL * size_t(rows) * size_t(v_heads);
+    const size_t vh_b = 4ULL * size_t(v_heads);
+    const size_t st_b = 4ULL * size_t(v_heads) * size_t(s_dim) * size_t(s_dim);
+    const size_t out_b = 4ULL * size_t(rows) * size_t(d_inner);
+    const size_t on_b = 4ULL * size_t(s_dim);
+    const size_t xq_b = out_xq ? q8_bytes(d_inner, rows) : 0ULL;
+
+    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GdnOther,
+                                    qg_b + ba_b + cw_b + past_b + 2ULL * qkv_b + 2ULL * ab_b,
+                                    10ULL * uint64_t(rows) * uint64_t(conv_dim)});
+    }
+    const void* refs1[10] = {qkv_gate, beta_alpha, conv_w, past, ro_raw_qkv, ro_qkv, ro_alpha, ro_beta, dt, a_vec};
+    const gpu::metal::Access modes1[10] = {
+        gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+        gpu::metal::Access::W, gpu::metal::Access::W, gpu::metal::Access::W, gpu::metal::Access::W,
+        gpu::metal::Access::R, gpu::metal::Access::R};
+    const size_t sizes1[10] = {qg_b, ba_b, cw_b, past_b, qkv_b, qkv_b, ab_b, ab_b, vh_b, vh_b};
+    run("q4_gdn_conv_l2_gates_ro_kernel", a, stream, {uint32_t(conv_heads + 1), 1u, 1u}, uint32_t(s_dim),
+        {refs1, 10u, true, nullptr, modes1, sizes1});
+
+    const uint32_t blocks = uint32_t(v_heads * (s_dim / 4));
+    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GdnScan, st_b + qkv_b + 2ULL * ab_b + out_b,
+                                    6ULL * uint64_t(rows) * uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim)});
+    }
+    const void* refs2[5] = {ro_qkv, ro_alpha, ro_beta, state, out};
+    const gpu::metal::Access modes2[5] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+                                          gpu::metal::Access::R, gpu::metal::Access::W};
+    const size_t sizes2[5] = {qkv_b, ab_b, ab_b, st_b, out_b};
+    run("q4_gdn_state_reg_ro_128_kernel", a, stream, {blocks, 1u, 1u}, 128u,
+        {refs2, 5u, true, nullptr, modes2, sizes2});
+
+    // Reuse existing q4_gdn_out_sigmoid_quant_kernel (expects o_norm at p[10], out at p[11], out_xq at p[12]).
+    Q4Args a3;
+    a3.p[0] = qkv_gate;
+    a3.p[10] = o_norm;
+    a3.p[11] = out;
+    a3.p[12] = out_xq;
+    a3.n[0] = s_dim;
+    a3.n[1] = v_heads;
+    a3.n[4] = conv_dim;
+    a3.f[0] = eps;
+    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GdnOther, qg_b + out_b + on_b + (out_xq ? xq_b : out_b),
+                                    4ULL * uint64_t(rows) * uint64_t(d_inner)});
+    }
+    const void* refs3[4] = {qkv_gate, o_norm, out, out_xq};
+    const gpu::metal::Access modes3[4] = {gpu::metal::Access::R, gpu::metal::Access::R,
+                                          out_xq ? gpu::metal::Access::R : gpu::metal::Access::RW,
+                                          gpu::metal::Access::W};
+    const size_t sizes3[4] = {qg_b, on_b, out_b, xq_b};
+    run(out_xq ? "q4_gdn_out_sigmoid_quant_1" : "q4_gdn_out_sigmoid_quant_0", a3, stream,
+        {uint32_t(rows * v_heads), 1u, 1u}, uint32_t(s_dim),
+        {refs3, out_xq ? 4u : 3u, true, nullptr, modes3, sizes3});
+}
+
+void q4_gdn_commit_all_layers(const Q4GdnRoLayer* d_layers, int n_layers,
+                              int s_dim, int v_heads, int k_heads, int n_keep,
+                              const Q4CommitPath* path, void* stream) {
+    if (n_layers <= 0 || n_keep <= 0) return;
+    if (s_dim != 128) throw std::invalid_argument("q4_gdn_commit_all_layers: requires s_dim == 128");
+    const auto* h_layers = static_cast<const Q4GdnRoLayer*>(gpu::host_view(d_layers));
+    if (!h_layers) throw std::runtime_error("q4_gdn_commit_all_layers: d_layers has no Metal host_view");
+
+    struct MappedRoCache {
+        const Q4GdnRoLayer* src = nullptr;
+        int n = 0;
+        const float* past0 = nullptr;
+        const float* raw0 = nullptr;
+        void* dev_tbl = nullptr;
+        size_t cap = 0;
+        std::vector<const void*> res;
+        std::vector<gpu::metal::Access> modes;
+    };
+    static MappedRoCache cache;
+    if (cache.src != d_layers || cache.n != n_layers ||
+        cache.past0 != h_layers[0].past || cache.raw0 != h_layers[0].raw_qkv || !cache.dev_tbl) {
+        const size_t need = size_t(n_layers) * sizeof(Q4GdnRoLayer);
+        if (!cache.dev_tbl || cache.cap < need) {
+            void* p = nullptr;
+            const size_t alloc_b = std::max<size_t>(need, 64ULL * sizeof(Q4GdnRoLayer));
+            if (gpu::malloc_device_raw(&p, alloc_b) != gpu::kSuccess)
+                throw std::runtime_error("q4_gdn_commit_all_layers: Metal table alloc failed");
+            cache.dev_tbl = p;
+            cache.cap = alloc_b;
+        }
+        auto map_f = [](float* ptr) -> float* {
+            void* m = nullptr;
+            auto rc = gpu::host_device_pointer_raw(&m, ptr);
+            if (rc != gpu::kSuccess) throw std::runtime_error(gpu::error_string(rc));
+            return static_cast<float*>(m);
+        };
+        auto* dst = static_cast<Q4GdnRoLayer*>(gpu::host_view(cache.dev_tbl));
+        cache.res.clear();
+        cache.modes.clear();
+        cache.res.push_back(cache.dev_tbl);
+        cache.modes.push_back(gpu::metal::Access::R);
+        for (int i = 0; i < n_layers; ++i) {
+            dst[i].past    = map_f(h_layers[i].past);
+            dst[i].state   = map_f(h_layers[i].state);
+            dst[i].raw_qkv = map_f(h_layers[i].raw_qkv);
+            dst[i].qkv     = map_f(h_layers[i].qkv);
+            dst[i].alpha   = map_f(h_layers[i].alpha);
+            dst[i].beta    = map_f(h_layers[i].beta);
+            cache.res.push_back(h_layers[i].past);    cache.modes.push_back(gpu::metal::Access::RW);
+            cache.res.push_back(h_layers[i].state);   cache.modes.push_back(gpu::metal::Access::RW);
+            cache.res.push_back(h_layers[i].raw_qkv); cache.modes.push_back(gpu::metal::Access::R);
+            cache.res.push_back(h_layers[i].qkv);     cache.modes.push_back(gpu::metal::Access::R);
+            cache.res.push_back(h_layers[i].alpha);   cache.modes.push_back(gpu::metal::Access::R);
+            cache.res.push_back(h_layers[i].beta);    cache.modes.push_back(gpu::metal::Access::R);
+        }
+        cache.src = d_layers;
+        cache.n = n_layers;
+        cache.past0 = h_layers[0].past;
+        cache.raw0 = h_layers[0].raw_qkv;
+    }
+
+    uint64_t path_bits = 0;
+    if (path) {
+        for (int i = 0; i < std::min(n_keep, 8); ++i) {
+            path_bits |= (uint64_t(uint8_t(path->idx[i])) << uint(i * 8));
+        }
+    }
+    const int state_blocks = v_heads * (s_dim / 4);
+    const int conv_heads = 2 * k_heads + v_heads;
+    Q4Args a;
+    a.p[0] = cache.dev_tbl;
+    a.pos = static_cast<int64_t>(path_bits);
+    a.n[0] = s_dim;
+    a.n[1] = v_heads;
+    a.n[2] = k_heads;
+    a.n[3] = n_keep;
+    a.n[4] = state_blocks;
+    a.n[5] = path ? 1 : 0;
+
+    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+        const uint64_t st_b = 4ULL * uint64_t(n_layers) * uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim);
+        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GdnScan, 2ULL * st_b,
+                                    4ULL * uint64_t(n_layers) * uint64_t(n_keep) * uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim)});
+    }
+    run("q4_gdn_commit_all_layers_kernel", a, stream,
+        {uint32_t(state_blocks + conv_heads), uint32_t(n_layers), 1u}, 128u,
+        {cache.res.data(), cache.res.size(), true, nullptr, cache.modes.data(), nullptr});
+}
+
+
+// ---- Lattice-DDTree (B <= 8) Native Metal Launchers (unified with Track 2) ----
+
+static void pack_commit_path(const Q4CommitPath* path, uint64_t& lo, uint64_t& hi) {
+    lo = 0;
+    hi = 0;
+    if (!path) return;
+    for (int i = 0; i < 8; ++i) lo |= uint64_t(uint8_t(path->idx[i])) << (i * 8);
+    for (int i = 0; i < 8; ++i) hi |= uint64_t(uint8_t(path->idx[8 + i])) << (i * 8);
+}
+
+
+void q4_ple_conv_res_ro_tree(const float* conv_in, const float* gated, const float* w_conv,
+                             const float* hist, float* ro_in, float* hidden,
+                             const PolyTreeSpec* d_tree, int channels, int conv_k, int dil, int rows, void* stream) {
+    if (rows <= 0 || channels <= 0) return;
+    const int hlen = (conv_k - 1) * dil;
+    if (hlen <= 0 || hlen > 16 || rows > 8) throw std::invalid_argument("q4_ple_conv_res_ro_tree: invalid shape");
+    Q4Args a;
+    a.p[0] = conv_in; a.p[1] = gated; a.p[2] = w_conv;
+    a.p[3] = hist; a.p[4] = ro_in; a.p[5] = hidden; a.p[6] = d_tree;
+    a.n[0] = channels; a.n[1] = conv_k; a.n[2] = dil; a.n[3] = rows;
+    const size_t rc_b = 4ULL * size_t(rows) * size_t(channels);
+    const gpu::metal::Access modes[7] = {
+        gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+        gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::RW, gpu::metal::Access::R};
+    const size_t sizes[7] = {rc_b, rc_b, 4ULL * size_t(channels) * size_t(conv_k),
+                             4ULL * size_t(channels) * size_t(hlen), rc_b, rc_b, sizeof(PolyTreeSpec)};
+    run("q4_ple_conv_res_ro_tree_kernel", a, stream, {grid_div(size_t(channels), 256u), 1u, 1u}, 256u,
+        {a.p, 7u, true, nullptr, modes, sizes});
+}
+
+
+void q4_tree_build_dense_sel(const PolyTreeSpec* d_tree, int32_t* sel_ids, int sel_cap, int32_t* sel_count,
+                             int64_t pos, int rows, void* stream, const long long* at) {
+    if (rows <= 0 || sel_cap <= 0) return;
+    Q4Args a;
+    a.p[0] = d_tree; a.p[1] = sel_ids; a.p[2] = sel_count; a.p[3] = at;
+    a.pos = pos;
+    a.n[0] = sel_cap;
+    const gpu::metal::Access modes[4] = {
+        gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::W, gpu::metal::Access::R};
+    const size_t sizes[4] = {sizeof(PolyTreeSpec), 4ULL * size_t(rows) * size_t(sel_cap),
+                             4ULL * size_t(rows), at ? 16ULL * size_t(rows) : 0ULL};
+    run("q4_tree_build_dense_sel_kernel", a, stream, {uint32_t(rows), 1u, 1u}, 256u,
+        {a.p, at ? 4u : 3u, true, nullptr, modes, sizes});
+}
+
+
+void q4_kv_compact_all_layers(const Q4KvCompactLayer* d_layers, int n_layers, int kv_mode,
+                              int n_kv, int head_dim, size_t q8_rs, int64_t pos0, int n_keep,
+                              Q4CommitPath path, void* stream) {
+    if (n_layers <= 0 || n_keep <= 1) return;
+    const auto* hl = static_cast<const Q4KvCompactLayer*>(gpu::host_view(d_layers));
+    if (!hl) throw std::runtime_error("q4_kv_compact_all_layers: d_layers has no Metal host_view");
+    struct MappedKvCache {
+        const Q4KvCompactLayer* src = nullptr;
+        int n = 0;
+        const void* k0 = nullptr;
+        void* dev_tbl = nullptr;
+        size_t cap = 0;
+        std::vector<const void*> refs;
+        std::vector<gpu::metal::Access> modes;
+    };
+    static MappedKvCache cache;
+    if (cache.src != d_layers || cache.n != n_layers || cache.k0 != hl[0].k_primary || !cache.dev_tbl) {
+        const size_t need = size_t(n_layers) * sizeof(Q4KvCompactLayer);
+        if (!cache.dev_tbl || cache.cap < need) {
+            void* p = nullptr;
+            const size_t alloc_b = std::max<size_t>(need, 64ULL * sizeof(Q4KvCompactLayer));
+            if (gpu::malloc_device_raw(&p, alloc_b) != gpu::kSuccess)
+                throw std::runtime_error("q4_kv_compact_all_layers: Metal table alloc failed");
+            cache.dev_tbl = p;
+            cache.cap = alloc_b;
+        }
+        auto map_p = [](void* ptr) -> void* {
+            if (!ptr) return nullptr;
+            void* m = nullptr;
+            auto rc = gpu::host_device_pointer_raw(&m, ptr);
+            if (rc != gpu::kSuccess) throw std::runtime_error(gpu::error_string(rc));
+            return m;
+        };
+        auto* dst = static_cast<Q4KvCompactLayer*>(gpu::host_view(cache.dev_tbl));
+        cache.refs.clear();
+        cache.modes.clear();
+        cache.refs.push_back(cache.dev_tbl);
+        cache.modes.push_back(gpu::metal::Access::R);
+        for (int i = 0; i < n_layers; ++i) {
+            dst[i].k_primary = map_p(hl[i].k_primary);
+            dst[i].v_primary = map_p(hl[i].v_primary);
+            dst[i].k_aux     = map_p(hl[i].k_aux);
+            dst[i].v_aux     = map_p(hl[i].v_aux);
+            dst[i].k_q4      = map_p(hl[i].k_q4);
+            dst[i].v_q4      = map_p(hl[i].v_q4);
+            for (void* raw : {hl[i].k_primary, hl[i].v_primary, hl[i].k_aux, hl[i].v_aux, hl[i].k_q4, hl[i].v_q4}) {
+                if (raw) { cache.refs.push_back(raw); cache.modes.push_back(gpu::metal::Access::RW); }
+            }
+        }
+        cache.src = d_layers;
+        cache.n = n_layers;
+        cache.k0 = hl[0].k_primary;
+    }
+    const size_t elems = size_t(n_kv) * size_t(head_dim);
+    Q4Args a;
+    a.p[0] = cache.dev_tbl;
+    a.pos = pos0;
+    pack_commit_path(&path, a.stride, a.kv_rs);
+    a.v_rs = uint64_t(q8_rs);
+    a.n[0] = kv_mode; a.n[1] = n_kv; a.n[2] = head_dim; a.n[3] = n_keep;
+    run("q4_kv_compact_all_layers_kernel", a, stream, {grid_div(elems, 256u), uint32_t(n_layers), 1u}, 256u,
+        {cache.refs.data(), cache.refs.size(), true, nullptr, cache.modes.data(), nullptr});
+}
+
+void q4_compact_rows_f32(float* buf, size_t row_floats, int n_keep, Q4CommitPath path, void* stream) {
+    if (!buf || row_floats == 0 || n_keep <= 1) return;
+    Q4Args a;
+    a.p[0] = buf;
+    pack_commit_path(&path, a.stride, a.kv_rs);
+    a.v_rs = uint64_t(row_floats);
+    a.n[0] = n_keep;
+    const gpu::metal::Access modes[1] = {gpu::metal::Access::RW};
+    const size_t sizes[1] = {0ULL};
+    run("q4_compact_rows_f32_kernel", a, stream, {grid_div(row_floats, 256u), 1u, 1u}, 256u,
+        {a.p, 1u, true, nullptr, modes, sizes});
+}
+
+
+void q4_gdn_decode_fused_ro_tree(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
+                                 const float* past, float* ro_raw_qkv, float* ro_qkv, float* ro_alpha, float* ro_beta,
+                                 const float* dt, const float* a_vec, const float* state, const float* o_norm,
+                                 float* out, void* out_xq, const PolyTreeSpec* d_tree,
+                                 int s_dim, int v_heads, int k_heads, int rows, float eps, void* stream) {
+    if (rows <= 0) return;
+    if (s_dim != 128 || rows > 8) throw std::invalid_argument("q4_gdn_decode_fused_ro_tree: requires s_dim==128 and rows<=8");
+    const int conv_heads = 2 * k_heads + v_heads;
+    const int conv_dim = conv_heads * s_dim;
+    const int d_inner = v_heads * s_dim;
+    const size_t qg_b = 4ULL * size_t(rows) * size_t(conv_dim + d_inner);
+    const size_t ba_b = 4ULL * size_t(rows) * size_t(2 * v_heads);
+    const size_t cw_b = 4ULL * size_t(conv_dim) * 4ULL;
+    const size_t past_b = 4ULL * size_t(conv_dim) * 3ULL;
+    const size_t qkv_b = 4ULL * size_t(rows) * size_t(conv_dim);
+    const size_t gate_b = 4ULL * size_t(rows) * size_t(v_heads);
+    const size_t head_b = 4ULL * size_t(v_heads);
+    const size_t state_b = 4ULL * size_t(v_heads) * size_t(s_dim) * size_t(s_dim);
+    const size_t out_b = 4ULL * size_t(rows) * size_t(d_inner);
+    const size_t xq_b = out_xq ? q8_bytes(d_inner, rows) : 0ULL;
+
+    {
+        Q4Args a;
+        a.p[0] = qkv_gate; a.p[1] = beta_alpha; a.p[2] = conv_w; a.p[3] = past;
+        a.p[4] = ro_raw_qkv; a.p[5] = ro_qkv; a.p[6] = ro_alpha; a.p[7] = ro_beta;
+        a.p[8] = dt; a.p[9] = a_vec; a.p[10] = d_tree;
+        a.n[0] = s_dim; a.n[1] = k_heads; a.n[2] = v_heads; a.n[3] = rows;
+        a.f[0] = eps;
+        const gpu::metal::Access m1[11] = {
+            gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+            gpu::metal::Access::W, gpu::metal::Access::W, gpu::metal::Access::W, gpu::metal::Access::W,
+            gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R};
+        const size_t s1[11] = {qg_b, ba_b, cw_b, past_b, qkv_b, qkv_b, gate_b, gate_b, head_b, head_b, sizeof(PolyTreeSpec)};
+        run("q4_gdn_conv_l2_gates_ro_tree_kernel", a, stream, {uint32_t(conv_heads + 1), 1u, 1u}, 128u,
+            {a.p, 11u, true, nullptr, m1, s1});
+    }
+    {
+        Q4Args a;
+        a.p[0] = ro_qkv; a.p[1] = ro_alpha; a.p[2] = ro_beta; a.p[3] = state; a.p[4] = out; a.p[5] = d_tree;
+        a.n[0] = s_dim; a.n[1] = v_heads; a.n[2] = k_heads; a.n[3] = rows;
+        const gpu::metal::Access m2[6] = {
+            gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+            gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::R};
+        const size_t s2[6] = {qkv_b, gate_b, gate_b, state_b, out_b, sizeof(PolyTreeSpec)};
+        const int blocks = v_heads * (s_dim / 4);
+        run("q4_gdn_state_reg_ro_tree_128_kernel", a, stream, {uint32_t(blocks), 1u, 1u}, 128u,
+            {a.p, 6u, true, nullptr, m2, s2});
+    }
+    {
+        Q4Args a;
+        a.p[0] = qkv_gate; a.p[10] = o_norm; a.p[11] = out; a.p[12] = out_xq;
+        a.n[0] = s_dim; a.n[1] = v_heads; a.n[4] = conv_dim;
+        a.f[0] = eps;
+        const void* r3[4] = {qkv_gate, o_norm, out, out_xq};
+        const gpu::metal::Access m3[4] = {
+            gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::RW, gpu::metal::Access::W};
+        const size_t s3[4] = {qg_b, 4ULL * size_t(s_dim), out_b, xq_b};
+        run(out_xq ? "q4_gdn_out_sigmoid_quant_1" : "q4_gdn_out_sigmoid_quant_0", a, stream,
+            {uint32_t(rows * v_heads), 1u, 1u}, 128u, {r3, out_xq ? 4u : 3u, true, nullptr, m3, s3});
+    }
+}
+
 
 }  // namespace strata::poly

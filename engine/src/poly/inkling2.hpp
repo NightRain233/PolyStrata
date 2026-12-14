@@ -14,6 +14,7 @@
 // Most layers attend a window of the last tokens, a few all of them.
 #pragma once
 
+#include "basinkv.hpp"
 #include "engine.hpp"
 #include "inkling2_kernels.hpp"
 
@@ -32,6 +33,8 @@ public:
     int64_t whole(int64_t at, int64_t m) const override;
     bool can_fuse_draft() const override;
     int draft_block_cap() const override;
+    bool card_cache_bias() const override { return true; }
+    bool bell_on(int n) const override;
 
 protected:
     void load_geometry() override;
@@ -54,6 +57,13 @@ protected:
     int widest() const override;
     int streams() const override { return 1; }
     void reset_call() override;
+    void on_reset() override;
+    void on_copy_seq(int from, int to) override;
+    void on_keep_truncate(int64_t new_pos, int kept, int win) override;
+    bool can_record(int n) const override;
+    void on_before_capture() override;
+    void on_end_capture() override;
+    void on_graph_launch() override;
     void clear_arch_graphs() override;
     void layer_head(Layer& L, int il, int n) override;
     void layer_tail(Layer& L, int il, int n) override;
@@ -95,12 +105,12 @@ protected:
     float* carried(int i) override;
     void save_run(int il, int64_t pos, uint8_t* dst) override;
     void output_rows(int first, int rows, float* h) override;
+    const void* output_rows_q8(int first, int rows, float* h, void* xq_out) override;
     void finish_logits(float* logits, int rows) override;
     void route(int il, const float* logits, int32_t token, int* ids, float* w, float* tmp) const override;
     void route_cached(const Layer& L, int il, const float* logits, int32_t token, int* ids, float* w,
                       float* tmp) override;
     void slots_moved() override;
-    bool card_cache_bias() const override { return true; }
     bool route_card(int il, int n, int32_t* ids, float* w) override;
     void moe_shared(const Layer& L, int il, int n) override;
 
@@ -194,8 +204,8 @@ private:
     // more than the memset: with experts on the CPU and no doorbell a token's layers are launched one by one
     bool shared_recorded() const override { return false; }
 #endif
-    // routed on the card in that recording: the host reads neither
-    bool router_rows_to_host(int) const override { return !whole_rec_; }
+    // routed on the card in that recording (or via the doorbell): the host reads neither
+    bool router_rows_to_host(int) const override { return !whole_rec_ && !bell_; }
     // Both GGUFs' routers are F32 of BF16 values: as BF16 a token reads half of their bytes, the same scores
     // (gemv_bf16() is gemv_f32()'s sums, a prompt batch's gemm_f32() takes them widened).  Idea: merbanan's Strata
     // branch inkling2-turing.
@@ -361,7 +371,20 @@ private:
     enum class DeferScope { kSamePass = 0, kBlock = 1, kPost = 2, kNoLoop = 3, kAll = 4 };
     DeferScope defer_scope_ = DeferScope::kSamePass;
     bool defer_inject_fo_ = false;
+    bool inkling_bell_multi_ = false;
     float* defer_target(int cur_il, int cur_pass) const;
+    // Opt-in BasinKV per-sequence sparse KV-cache offload & lookahead prefetch (--basinkv) for global full-attention slots
+    bool basinkv_on() const noexcept { return opt_.basinkv; }
+    std::vector<std::unique_ptr<BasinKvPool>> basinkvs_;
+    BasinKvPool* basinkv_of(int seq) const noexcept {
+        return (seq >= 0 && (size_t) seq < basinkvs_.size()) ? basinkvs_[(size_t) seq].get() : nullptr;
+    }
+    BasinKvPool* basinkv_cur() const noexcept { return basinkv_of(bound()); }
+    std::vector<int32_t> basin_layer_of_;   ///< slots_ index -> BasinKvPool layer index (-1 for SWA slots)
+    uint16_t* basin_stage_k_ = nullptr;     ///< fixed-size F16 NHD chunk stage for BasinKV long prefill
+    uint16_t* basin_stage_v_ = nullptr;
+    float* basin_ml_ = nullptr;             ///< [rows_ * n_head_ * 2] online-softmax (m, l) scratch
+    int32_t basin_stage_rows_ = 0;
 };
 
 }  // namespace strata::poly

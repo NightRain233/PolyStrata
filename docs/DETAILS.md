@@ -260,6 +260,53 @@ Every object has `"schema_version": 1` and an `"event"`:
 
 New fields may be added to an event; a reader should ignore fields it does not know.
 
+### All of the card's VRAM on a card without a display (`--vram-physical`)
+
+On Windows the system gives each program a budget of graphics memory, and the free figure CUDA reports is what is left
+of that budget, not what the card has. On a laptop whose screen runs on the processor's graphics, the NVIDIA card
+drives no display, yet the budget still leaves part of it unused: on an RTX 4060 Laptop 8 GB the budget was 7,188 of
+8,188 MiB, and the engine filled the card to about 7.1 GB where llama.cpp reached about 7.7 GB
+([#579](https://github.com/simplexai-labs/PolyStrata/issues/579)). A 6 GB RTX 4050 Laptop showed that the memory past
+the budget is real VRAM: written at full speed (160 to 190 GB/s) for two minutes, and none of it moved to system RAM.
+
+`--vram-physical` (strata-poly, Windows, NVIDIA; `STRATA_VRAM_PHYSICAL=1`) reads the card's own free VRAM from the
+NVIDIA driver (NVML, the figure `nvidia-smi` shows) and sizes the expert cache from it, with `--kv-whole` or with
+`--vram-pool`. The runtime check that gives experts back when VRAM runs short reads the same figure, so the cache is
+not shrunk back to the budget later. `--vram-reserve-mib` (256 MiB at least) stays free on the card, as without the
+switch. `--vram-pool-physical` and `STRATA_VRAM_POOL_PHYSICAL=1`, the earlier names, do the same.
+
+Measured on that RTX 4060 Laptop 8 GB (display on the processor's graphics) with Qwen4-35B-A3B UD-IQ4_XS, 128K context,
+q8_0 attention cache, `--vram-reserve-mib 256`, a 3,618-token prompt and 150 tokens written:
+
+| | Without | With `--vram-physical` |
+|---|---|---|
+| `--kv-whole`: experts in VRAM | 1,278 (2.0 GiB) | 1,612 (2.6 GiB) |
+| `--kv-whole`: most VRAM used (`nvidia-smi`) | 7,127 MiB | 7,773 MiB |
+| `--vram-pool`: experts in VRAM | 2,262 (3.6 GiB) | 2,733 (4.3 GiB) |
+| `--vram-pool`: most VRAM used (`nvidia-smi`) | 6,989 MiB | 7,755 to 7,763 MiB |
+| `--vram-pool`: prompt read, three runs | 613, 641, 674 tokens/s | 658, 672, 670 tokens/s |
+| `--vram-pool`: writing, three runs | 47.8, 48.3, 46.1 tokens/s | 48.1, 50.3, 49.8 tokens/s |
+
+Writing speed moves from run to run with how many guessed tokens come out right, so read it as no slower, not as a
+fixed gain.
+
+With `--vram-pool`, Windows would not map the last 186 MiB of the VRAM the engine had set aside at the start, once
+the engine was past its budget. The card had that memory: the same amount set aside again at that moment was
+written at full speed (241 GB/s). So the engine sets those pieces aside again, once, and says so in the log:
+
+```
+strata-poly: --vram-physical: Windows would not map 186 MiB of the pool's handles for the expert cache; 186 MiB made again
+```
+
+Use it only on a card that drives no display. A card with a screen on it needs the budget: past it, Windows moves
+memory to system RAM and the answers slow down. If NVML does not answer, the engine says so and keeps CUDA's figure.
+On an AMD card under Windows the switch ignores the budget as before, but the free figure stays the driver's own.
+The start log says which figures it read:
+
+```
+strata-poly: --vram-physical: the card's free VRAM is read from NVML: ... of 8188 MiB free now (CUDA's figure, capped by the Windows budget: ... MiB)
+```
+
 ## Memory modes
 
 ### KV cache
@@ -561,13 +608,13 @@ key, MCP and program keys are not editable there.
 | Key | Default | Effect |
 | --- | --- | --- |
 | `reasoning_effort` | model default (high) | Level for requests that name none. The engine has no such option; `--reasoning-effort` in `"args"` is moved here with a note. A request's level and the shared settings (`POST /settings`) win. |
-| `reasoning_budget_tokens` | `0` (no budget, including Apple Silicon Qwen4 presets & `run-qwen4.sh`) | Caps the thinking at N tokens: the server ends it with a short wrap-up line and `</think>` and the model answers from there. The wrap-up counts as output tokens. Also configurable via `--reasoning-budget-tokens N` on `serve.server` or opt-in `--reasoning-budget N` on `run-qwen4.sh`. At the default `0`, `answer_room` reserves 25% of `max_tokens` for the answer instead of hard-capping `medium`/`high` thinking at 1,024 tokens; explicit client `reasoning_effort: "none"` still skips thinking cleanly. A request may send the budget as `reasoning_budget_tokens`, or under the name another provider uses: `thinking_token_budget` (vLLM), `thinking_budget` (Qwen) or `thinking_budget_tokens` (llama.cpp), which is what pi's `thinkingTokenBudgetField` sends. `reasoning_budget_tokens` wins over them, and of the others the first in that order does; a request's own value wins over the config's. |
+| `reasoning_budget_tokens` | `0` (no budget) | Caps the thinking at N tokens: the server ends it with a short wrap-up line and `</think>` and the model answers from there. The wrap-up counts as output tokens. A request may send the budget as `reasoning_budget_tokens`, or under the name another provider uses: `thinking_token_budget` (vLLM), `thinking_budget` (Qwen) or `thinking_budget_tokens` (llama.cpp), which is what pi's `thinkingTokenBudgetField` sends. `reasoning_budget_tokens` wins over them, and of the others the first in that order does; a request's own value wins over the config's. |
 | `answer_room` | on | A request with thinking on, no budget and `max_tokens` of 1,024 or more gets one: thinking is wrapped up when a quarter of the cap (at least 512 tokens) is left. Requests without `max_tokens` get three quarters of the context. `false` turns it off. Clients should not cap the reply far below what the context allows. |
 | `reasoning_close_retry` | off | Closes the thinking once and continues when a reply ended inside its thinking with no answer and no tool call (#1053). |
 | `reasoning_loop_recovery` | off | `"stop"` ends, `"recover"` (or `true`) restarts once, a reply whose reasoning repeats whole passages. Checked every 512 output tokens. It can mistake repeated useful code for a loop, so keep the answer quality alongside the completion rate when testing it (#728). |
 | `repeat_stop_tokens` | `256` | A reply that repeats one token this many times in a row ends as `"length"`. `0` turns it off. |
-| `degenerate_loop_guard` | on | Conservative circuit breaker for 3-bit malformed tool-call and orphan structural-tag loops during answering and tool-call output (never during `<think>` reasoning). Stops cleanly as `"length"` (OpenAI `finish_reason: "length"` + SSE `[DONE]`, Responses `incomplete`/`max_output_tokens`, Anthropic `stop_reason: "max_tokens"`), logs `[strata] degenerate loop guard triggered (...)`, and increments `/metrics` `totals.degenerate_loop_aborts` and Prometheus `strata:degenerate_loop_aborts_total`. Triggers only on: (a) 8+ consecutive orphan/malformed structural tags (`</think>`, `</reasoning>`, `<tool_call>`, `</tool_call>`, `<tool_call>bash>`, `</function>`, `</parameter>`, `</invoke>`), (b) exact verbatim repeating token cycles (`period 1..128`, `span = max(128, 3 x period)`) carrying structural/tool tags or following malformed `<tool_call>` markup, or (c) 4+ nested `</reasoning>`/`</think>` and `<tool_call>` tags inside an unclosed tool call after malformed markup. Replaying a captured 3,250-token 3-bit `Qwen4-35B-A3B GSQ-RCO-IQ3_XXS` malformed tool-call loop stopped at token 310/3,250 (with `<tool_call>bash>`) and 763/3,213 (without it), with 0 false positives on valid code, JSON arrays, markdown tables, `write` tool calls and live runs. `"degenerate_loop_guard": false` or `STRATA_DEGENERATE_LOOP_GUARD=0` turns it off. |
-| `effort_position` | `"end"` for `qwen4exp` (or cached ChatML with `--shared-prefix-mib`/`--conversation-cache-mib`); `"start"` otherwise | `"end"` puts the reasoning-effort instruction at the end of the prompt instead of the start of the system turn, so interleaved requests with different `reasoning_effort` levels (such as `"none"` chat and `"low"` helper calls) reuse the exact same KV system prefix. An explicit `"effort_position": "start"` in the config is always honored. How well every model follows a level in that place is not broadly measured. |
+| `degenerate_loop_guard` | on | Ends a reply as `"length"` when, while it answers or writes a tool call (never while it thinks), the model repeats broken tool-call or structural tags in a loop: 8 or more such tags in a row, an exact repeating run of tokens that carries such tags or follows broken `<tool_call>` markup, or 4 or more closing thinking tags and nested `<tool_call>` tags inside one unclosed call. The log says `degenerate loop guard`. `false`, or `STRATA_DEGENERATE_LOOP_GUARD=0`, turns it off. |
+| `effort_position` | `"start"` | `"end"` puts a `low` or `medium` effort in a short system turn right before the answer, so a request that only changes the effort reuses the conversation cache. How well the model follows a level in that place is not measured. |
 | `anthropic_thinking` | as the template | `"on_request"` renders a `/v1/messages` request that asks for no thinking without thinking, as Anthropic does. Claude Code's short helper calls need it. |
 | `tool_call_recovery` | on (since 0.2.8; off in 0.2.7 and before) | Also reads a declared tool's call written as `<parameter=NAME>`, as JSON inside `<tool_call>`, as a `<function=NAME>` block without `<tool_call>`, or as a second call inside one `<tool_call>`. On 1,462 agent turns 98.3% read as intended with it and 92.9% without; the 49 specimens of the test corpus read the same with it on or off. Only a declared tool's call is ever recovered; anything else stays text. `"tool_call_recovery": false` turns it off. |
 | `undeclared_tool_calls` | `"text"` | A well-formed call of a tool the request did not declare stays the text the model wrote, with `strata_rejected_tool_calls` beside it (the default, as since 0.2.2). `"call"` returns it as a tool call instead, for a client with its own policy for unknown names: it can answer the model with the tool names it has and ask again, which a call kept as text never lets it do. The environment variable `STRATA_UNDECLARED_TOOL_CALLS` sets the same; the config wins. Only a call the parser reads as a whole call is returned; prose and quoted examples stay text (#4622). |
@@ -953,8 +1000,7 @@ system prompt with a billing header that changes on every request; the server pi
 | `--conversation-cache-park-gain N` (opt-in) | Park a conversation again only after it advanced N tokens past the copy it would replace. |
 | `--conversation-cache-rewind-keep N` (opt-in) | When a request continues this conversation and at most N of the engine's newest tokens lie past the point where it resumes (for example, the reasoning that a client strips and does not send back), the conversation is not parked. The follow-up then reads only its new tokens instead of first copying the conversation's whole K/V cache. Those N tokens are read again only if that earlier branch is used again. A request that shares only a small part of the conversation (for example only the system prompt) is parked as before. Default `0` parks as before. |
 | `--conversation-spill-persist` (opt-in) | Keep the SSD tier of the conversation cache across engine restarts and reboots. The tier then lives in `<data>/conversation-spill/fp-<model fingerprint>/`; at start the entries written by the same model and settings are adopted and found by token prefix like spills of the current run (a resumed session reads its tokens back from the SSD instead of prefilling them), and the folders of other models are removed. A second engine of the same model uses its own per-process folder. Entries have no time limit: one goes only when the size cap needs room (least recently used, read or written, first) or when a longer spill of the same conversation replaces it. Reading an entry leaves it on disk. Default off: a per-process folder removed when the engine ends. |
-| `--conversation-cache-min-free-mib N` | RAM floor, default 2560 (Apple Silicon `<= 24 GiB` presets scale proportionally: 1024 MiB on 16 GB, 1152 on 18 GB, 1536 on 24 GB). Parking and session files are skipped when less than the snapshot plus the floor is available. |
-| `--shared-prefix-mib N`, `--shared-prefix-dir DIR` | `strata-poly`: keep shared system-prompt KV prefixes in RAM (budget `N` MiB) and persist them to `DIR` across restarts (config keys `shared_prefix_mib`, `shared_prefix_dir`). Disk writes run on a single background thread with `(binds, hash)` deduplication and atomic `part -> fsync -> rename`, and repeated `pin_current()` pins of the same prefix are idempotent. Measured on 16 GB Apple M4 (`Qwen4-35B-A3B GSQ-RCO-IQ3_XXS`): request-thread save overhead dropped from 787–1,546 ms (synchronous) to **0.04–1.62 ms** (24K 1-slot; 260–271 MiB written in 3.1–5.7 s) and **12.48–13.78 ms** (32K BasinKV CoW copy; 233–240 MiB); restart reload of a 4,904-token prefix took **342 ms disk + 77 ms restore (~0.42 s)**. |
+| `--conversation-cache-min-free-mib N` | RAM floor, default 2560. Parking and session files are skipped when less than the snapshot plus the floor is available. |
 | `--memory-limit-mib N` (or `STRATA_MEMORY_LIMIT_MIB`) | Total RAM this engine's container may use, for when a container cannot see its own limit. Config `args`: `"--memory-limit-mib", "102400"`. `0` = none. |
 
 The RAM figure the floor is checked against is the smallest of `MemAvailable`, the room under each cgroup limit visible to
@@ -1130,9 +1176,14 @@ Tests: `serve/test_web_*.py` and `serve/test_web_i18n.js` (Node), and a browser 
 
 ### API request monitor
 
-The Monitor tab's **Recent requests** header also shows a token-weighted average decode speed badge (`Avg N.N tok/s`, with a hover breakdown of total output tokens, decode time and prefill average).
+The Monitor's list of recent requests shows the average writing speed of those requests (`Avg N.N tok/s`): all their
+written tokens over all their writing time. Its tooltip adds the prompt-reading speed.
 
-- **`GET /v1/trace` & Monitor `#ttrace` (`STRATA_TRACE_EVENTS=1` / `--trace-events`, opt-in):** Returns a bounded ring buffer (`polystrata.trace/v1`) of structured engine `TTRACE` events (`pin_restore`, `prefill_chunk`, `decode_window`, `request_done`), filterable by `?since_ms=` and `?until_ms=`, for external profilers, `tools/bench_m4_quick.py`, and the collapsible **TTRACE Bottlenecks** panel inside PolyStrata Monitor (`http://127.0.0.1:<PORT>/#ttrace`, showing stall KPIs, prefill/decode stacked time-budget bars, and slowest chunks/windows/requests with 0 polling overhead when collapsed). When binary `TTRACE` is off, `/v1/trace` falls back to completed request history (`source: "history_fallback"`). Uses the same telemetry auth rules as `/v1/telemetry` (never exposed unauthenticated when `--api-key` or `--telemetry-key` is set).
+`GET /v1/trace` returns the engine's last trace events (`polystrata.trace/v1`) for profilers and
+`tools/bench_m4_quick.py`: `pin_restore`, `prefill_chunk`, `decode_window` (with `"batch": true` for the steps of a
+`--batch` engine) and `request_done`. `?since_ms=` and `?until_ms=` narrow it. The engine writes the events only with
+`--trace-events` or `STRATA_TRACE_EVENTS=1`; without them the endpoint builds `request_done` events from the request
+history (`"source": "history_fallback"`). It takes the same key as `/v1/telemetry`.
 
 Off by default, because it keeps prompts and answers in memory. Turn it on with `"api_monitor": true` or
 `terminal/serve/server.py --api-monitor`; otherwise the two endpoints answer 404. Open `/api-monitor`, or the web page's
@@ -1353,10 +1404,6 @@ bits of the answer: a switch that changes rounding can change a greedy answer at
 | `STRATA_ADAPT_SIGNAL` | CUDA | `host` / `copy` | The overlap's per-layer "landed" signal is a stream-ordered copy into pinned memory on Linux and a host function on Windows. |
 | `--ple-io direct` | all | `--ple-io ram` or `mmap` | The n-gram table is read unbuffered from the SSD. A startup probe warns when direct reads are slow (under 15K rows/s) but never switches by itself. `STRATA_PLE_AUTO_MMAP=1` brings back the automatic switch to `mmap`. On a rotational disk setup adds `--ple-io ram` when the RAM holds the table. |
 | `STRATA_STAGER_SSD` | Linux | `STRATA_STAGER_SSD=1`/`0` forces a profile | A GGUF read in place copies experts with 4 threads when its pages are in the page cache (checked with `mincore` at the first prompt) and with 32 threads and a 128-deep ring when they are on an SSD. `STRATA_STAGER_THREADS` wins. |
-| `--stage-ring 0\|1` (`STRATA_POLY_STAGE_RING`) | `strata-poly`, Metal with `--metal-optimize` (off by default on CUDA/HIP/SYCL) | `--stage-ring 0` or `STRATA_POLY_STAGE_RING=0` | Double-buffers the existing 128 MiB prompt staging buffer on a background thread and prefetches `blk.1` PLE asynchronously so expert staging overlaps Metal GPU compute. 16 GB Apple M4, `Qwen4-35B-A3B GSQ-RCO-IQ3_XXS`, cold 4,262-token prompt: **29.16 s (146.2 tok/s)** on vs 68.15 s (62.5 tok/s) off (**2.34x**; **+20.7%** over single-buffered 34.8 s). See [MAC.md](MAC.md#qwen4-35b-a3b-and-run-qwen4sh). |
-| `STRATA_METAL_SME_PREFILL` (`auto`) | `strata-poly`, Apple M4 and newer (`hw.optional.arm.FEAT_SME == 1`; auto-off on M1–M3) | `STRATA_METAL_SME_PREFILL=0` | Uses Apple Accelerate BNNS (zero `sme` opcodes in our binary) with `share=0.15` on `--prefill-cache-bias` incremental reads of 24 to 1,024 tokens when read-ahead is off, allocating host scratch lazily (zero VRAM expert loss). 16 GB Apple M4, `Qwen4-35B-A3B GSQ-RCO-IQ3_XXS`: 406-token incremental prompt **2.61 s (155.3 tok/s)** vs 3.19 s (127.4 tok/s) (**+22%**); gated off above 1,024 tokens so cold 4.2K prompts avoid SSD contention. `=1` or a fraction forces it on all prompts. |
-| `--snap-dtype fp16`, `--prefill-cache-bias-max 2048`, `--expert-profile FILE` | `strata-poly`, Apple Silicon Qwen4 presets & `run-qwen4.sh` | `--snap-dtype f32`, `--prefill-cache-bias-max N`, `--no-profile` | `--snap-dtype fp16` (default on `<= 24 GiB` Macs with caches enabled, or `< 48 GiB` 2-slot batch) halves speculative GDN rollback snapshot VRAM (+29 VRAM experts on 16 GB M4; auto-promotes to `bf16` above 65,504). `--prefill-cache-bias-max 2048` (32..4096) prevents the 256-token prefill cliff (383-token turn 14.2 tok/s -> 406-token turn 127.4–155.3 tok/s). `--expert-profile FILE` (wired by `run-qwen4.sh --save-profile FILE`) loads and atomically updates workload hot-expert counts (95.20% generic hit rate on 16 GB M4; +0.4–1.1% on tool calls with a Linger profile). See [MAC.md](MAC.md#qwen4-35b-a3b-and-run-qwen4sh) for the automatic 2-slot `--mode linger` tier table (`<= 18 GB` compact 24K BasinKV, `19–47 GB` 32K BasinKV, `>= 48 GB` 32K lossless, with `--batch 1` 1-slot override). |
-| macOS anti-swap Metal budget & `pool_reseed` pressure skip | `strata-poly`, macOS (`--metal-memory balanced`) | `--metal-memory legacy` | Reads macOS compressed memory (`compressor_page_count`) and active swap (`vm.swapusage`): pauses expert-cache growth when `wired + compressor > 50%` or `swap >= 2 GiB`, lowers the cap smoothly on `<= 24 GiB` Macs when `swap >= 4 GiB`, applies 512 MiB shrink hysteresis to stop multi-gigabyte SSD cache ping-pong, and skips synchronous `pool_reseed()` SSD reads when host RAM is below `--conversation-cache-min-free-mib`. Clean Macs (`swap < 2 GiB`) keep the full VRAM expert cache unchanged. Pair with `--swap-adaptive` (`STRATA_METAL_SWAP_ADAPTIVE=1`, auto-on for `<= 24 GB` in `run-qwen4.sh --mode linger`) to also throttle `follow()` swaps under memory pressure (live 16 GB M4 A/B `V6-0` vs `V6-1`: -66% total stall time, concurrent stalls 6 -> 1, pressure 3 -> 0). |
 
 `STRATA_STAGER_SLEEP=1` makes the prompt-staging threads sleep while they wait on Windows too (they sleep on Linux and spin on
 Windows by default, which is a little faster). Use it when sharing the machine matters more than speed. `=0` forces spinning on Linux.
@@ -1417,6 +1464,9 @@ them on your own card.
 | `STRATA_VNNI_TIER=1` | Native packs on CPUs with AVX-512 F/DQ/BW/VL and VNNI, without VBMI (e.g. Cascade Lake) | Enables the 512-bit VNNI Q2_0, supported i-quant and Q5_0 rows, and activation quantizer. Set it in the engine's environment before starting. `STRATA_FORCE_AVX2=1` and `STRATA_FORCE_ISA=avx2\|avx\|sse` still cap dispatch. NVFP4 and trellis rows, and the canonical Q2_0 pack, still require VBMI. | Off by default: these rows round differently from the AVX-2 rows. No speed gain is assumed. |
 | `STRATA_PREFILL_EQUAL=1` | CUDA | A prompt segment is read in chunks of equal size, not full chunks and a short last one. Changes rounding. | |
 | `STRATA_OWNED_PRICE=exact` | CUDA | The cache sizing prices the prompt path's own buffers by their real allocation. | |
+| `--stage-ring 1` (`STRATA_POLY_STAGE_RING=1`) | `strata-poly` | A prompt batch's staged experts go through the staging buffer's two halves in turn, each half copied while the other is multiplied. No more VRAM; needs `--stage-ahead`. | |
+| `STRATA_POLY_SME_PREFILL=auto` (or `1`, `0`) | `strata-poly`, Macs whose CPU has SME (M4 and newer) | `auto` lets the CPU's SME units take a share (0.15) of the experts of short prompt reads (24 to 1,024 tokens) with `--prefill-cache-bias` when read-ahead is off; on an older Mac it stays off. `1` takes a share (0.25, `STRATA_POLY_SME_SHARE`) of every read of 64 rows or more. | Not measured here. |
+| `--swap-adaptive` (`STRATA_METAL_SWAP_ADAPTIVE=1`) | `strata-poly`, Metal | Throttles bursts of expert-cache swaps by how much host RAM is available, to avoid swap stalls on unified memory. `run-qwen4.sh` passes it on Macs of 24 GB or less in the Linger modes. | |
 | `--lookup-max-t N` (up to 16), `--lookup-sizes A,B` | CUDA, one conversation on one GPU (a layer split, batch and pipelined windows stay at 8) | Prompt-lookup windows up to N tokens while the MTP keeps `--spec`. A window past 8 tokens runs as two groups of 8; each size is a CUDA graph of its own (about 20-35 MiB), a size that finds no VRAM is dropped. Same answers on file rewrites. On by default at 12 in the serve engine of the 8-row CUDA build on one GPU (no batch, DFlash2 or layer split); `--lookup-max-t 0` or `STRATA_LOOKUP_MAX_T=0` turns it off. | File rewrites and the edit turns of an agent loop decode +11 to +14% (RTX A6000 IQ3_S, greedy and sampled), +13 to +18% on a Tesla P100 IQ3_XXS; ordinary prose and code are within 1% at 12. 16 gains 1-3 points more on rewrites and costs 3-4% on some prose. A wide-window build (`-DSTRATA_WINDOW_MAX_T=12` or 16) gains less (+7 to +9%) and is not needed. |
 | `STRATA_PF_GROUP_SCRATCH=1`, `STRATA_PF_HC_REGION=1` | CUDA, prompt path on MMQ (not the fused int8 experts) | The prompt path's gate/up output, SwiGLU and q8_1 copy hold one expert group's rows, and the hyper-connection read's scratch shares the attention/MoE region. Same bits at an equal chunk. A line at start says when they took effect or why GROUP_SCRATCH is ignored. | Frees 0.3-0.5 GiB of borrowed cache slots so `--prefill auto` can pick a bigger chunk; the speed gain showed only with `STRATA_PREFILL_CPU_SHARE=0` (+7 to +11% on an emulated 8 GB card), because the bigger chunk leaves the CPU-share range. |
 | `STRATA_PW_WITH_BATCH=1` | CUDA/HIP layer split with `--pipeline-windows 2` and `--batch` slots | A request that is alone keeps the pipelined windows beside the batch slots; batch windows run without them. | 2x RTX A6000 IQ3_S: lone request +14% on code, +9% on a file rewrite, +3% on a long decode; two requests at once not slower. The second verifier takes about 270 MiB of the first card. |
@@ -1427,7 +1477,6 @@ them on your own card.
 | `--pool-affinity measure` | Hybrid CPUs, native packs | Times the `all` and `p-cores` layouts at start (about a second) and takes the faster. The measurement is taken once; where the E-cores' speed changes while the engine runs, `--pool-affinity p-cores` is the steady choice. | |
 | `STRATA_KEEP_EMPTY_TURNS=1`, `STRATA_TOPK_STREAM=0` | | See [TROUBLESHOOTING.md](TROUBLESHOOTING.md). | |
 | HIP `STRATA_DENSE_MMQ=1`, `STRATA_HIP_ADAPT_KERNEL_COPY=1` | HIP | See [AMD_HIP.md](AMD_HIP.md#model-and-serving-configuration). | |
-| Metal `STRATA_METAL_SWAP_ADAPTIVE=1` (`--swap-adaptive`), `STRATA_METAL_MUL_AT=1`, `STRATA_METAL_GR_FUSED=1` | `strata-poly`, Apple Silicon | Adaptive `follow()` swap throttling (`--swap-adaptive`, auto-on for `<= 24 GB` in `run-qwen4.sh --mode linger`), opt-in `Mmq::mul_at()` prompt kernel, and fused Qwen4 Gated Residual kernel (`STRATA_METAL_GR_FUSED=1`, enabled by default in `run-qwen4.sh --mode linger` / `linger-batch2`). | `--swap-adaptive` measured -66% stall time (`V6-0` vs `V6-1`) and `STRATA_METAL_GR_FUSED=1` measured +28.7% concurrent `win_tps` p50 (`12.2 -> 15.7 tok/s`, `V6-4`) on 16 GB M4; `MUL_AT` remains opt-in off (slower on 16 GB `V6-3`). See [MAC.md](MAC.md#switches). |
 
 ### CUDA opt-in kernels (sm_80 and newer)
 

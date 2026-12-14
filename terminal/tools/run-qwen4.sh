@@ -45,7 +45,7 @@ WINDOW_OVERRIDE=""
 DFLASH2_INPUT=""
 MMPROJ_INPUT=""
 SAVE_PROFILE=""
-USE_DRAFT_VOCAB="1"
+USE_DRAFT_VOCAB="0"
 USE_QSA="1"
 USE_PROFILE="1"
 USE_SWAP_ADAPTIVE="1"
@@ -104,7 +104,8 @@ usage() {
   --save-profile <PATH>      指定并持续记录热点专家统计文件（透传给 strata-poly --expert-profile，如 expert-profile-linger.txt）
   --effort-position <POS>    覆盖 server JSON effort_position：end（默认，保持 KV 前缀对齐）或 start
   --reasoning-budget <N>     覆盖未指定预算时的默认思考上限 reasoning_budget_tokens（默认 0，交由 server answer_room 动态为回答预留 25% max_tokens；可显式指定正整数硬上限如 2048）
-  --no-draft-vocab           关闭零拷贝 106K 中英草稿词表（默认开启，仅占 0.41 MB）
+  --draft-vocab              启用零拷贝 106K 中英草稿词表（--draft-vocab-file，MTP/DFlash2 草稿只在其中猜词；默认关闭，仅占 0.41 MB）
+  --no-draft-vocab           关闭草稿词表（默认即关闭）
   --no-qsa                   关闭 --basinkv-qsa（默认在 BasinKV 模式下开启）
   --no-swap-adaptive         关闭 <=24 GB Linger 模式自动开启的 --swap-adaptive 内存水位限流
   --trace                    开启轻量 TTRACE 事件采集（透传 --trace-events，可在 Monitor http://127.0.0.1:<PORT>/#ttrace 查看）
@@ -117,7 +118,7 @@ usage() {
 说明:
   * 脚本在所有模式下默认开启经实测验证的 Apple Silicon 纯 GPU 预填充加速（--stage-fit、--moe-agg 及环境变量 STRATA_METAL_IQ3S_K1=1、STRATA_NEON_DOT_ROWS=1、STRATA_METAL_GR_FUSED=1、STRATA_METAL_STAGE_SORT=1、STRATA_METAL_STAGERS=8、STRATA_METAL_MUL_AT=1、STRATA_METAL_ZERO_COPY_RES=1、STRATA_METAL_GDN_CHUNK=1、STRATA_METAL_DQ_CACHE=1、STRATA_METAL_Q4_PREFILL_F16=1），均支持 --no-* 或外部环境变量覆盖；Apple M5 Ultra 上在启用 --moe-agg 且未显式设置时自动导出 STRATA_METAL_MOE_DQ_MIN_ROWS=640（可用外部环境变量如 STRATA_METAL_MOE_DQ_MIN_ROWS=0 覆盖，其他芯片不自动设置）；linger / linger-batch2 / multi 模式同时默认开启 --radix-prefix（可用 --no-radix-prefix 关闭）。
   * >=32 GB Mac 自动解除小内存限制：启用 --ple-mmap、--prompt-batch 1024，并省略 --defer-rank 0 与 --window 2（释放默认 8 窗口供 3-draft MTP / 7-draft DFlash2 使用）。
-  * 引擎内置 Metal 自动优化保持默认生效：双缓冲异步 staging（STRATA_POLY_STAGE_RING，Metal 默认开启）与 M4+ 自动 SME2 短提示加速（STRATA_METAL_SME_PREFILL=auto，M1–M3 自动关闭）。
+  * 本脚本不设置 STRATA_POLY_STAGE_RING（--stage-ring）与 STRATA_POLY_SME_PREFILL（M4 及更新芯片的 SME2 短提示路径，设为 auto 开启），二者按引擎自身默认，需要时在启动前自行设置。
   * 所有模式默认开启 effort_position="end"、reasoning_budget_tokens=0（交由 server answer_room 动态为回答预留 25% max_tokens，仍支持 --reasoning-budget <N> 显式设限）与 3-bit 退化工具调用循环保护（STRATA_DEGENERATE_LOOP_GUARD=1）；客户端显式传参始终优先。
   * 启动前若本机存在 C 编译器将自动增量编译 terminal/serve/_fast_stream 加速扩展（缺失编译器时自动无缝回退纯 Python）。
   * 启动后 OpenAI/Anthropic API 地址：http://127.0.0.1:<PORT>/v1 ，Monitor 实时监控面板：http://127.0.0.1:<PORT> （瓶颈分析：/#ttrace）
@@ -164,6 +165,7 @@ while [ $# -gt 0 ]; do
     --save-profile) need_val "$@"; SAVE_PROFILE="$2"; shift 2;;
     --effort-position) need_val "$@"; EFFORT_POSITION="$2"; shift 2;;
     --reasoning-budget) need_val "$@"; REASONING_BUDGET_OVERRIDE="$2"; shift 2;;
+    --draft-vocab) USE_DRAFT_VOCAB="1"; shift;;
     --no-draft-vocab) USE_DRAFT_VOCAB="0"; shift;;
     --no-qsa) USE_QSA="0"; shift;;
     --no-swap-adaptive) USE_SWAP_ADAPTIVE="0"; shift;;
@@ -737,6 +739,21 @@ fi
 # Opt-in lightweight TTRACE control lines for GET /v1/trace and Monitor #ttrace
 if [ "$USE_TRACE_EVENTS" = "1" ]; then
   ARGS+=("--trace-events")
+fi
+
+# The paged BasinKV cold-block pool (--basinkv-pool-mib) is newer than some strata-poly builds. An engine that
+# does not list it in --help would stop at "unknown option", so drop the flag and run the static cold-block pool.
+if [ -x "$EXE_PATH" ]; then
+  for i in "${!ARGS[@]}"; do
+    if [ "${ARGS[$i]}" = "--basinkv-pool-mib" ]; then
+      ENGINE_HELP="$("$EXE_PATH" --help 2>&1 || true)"  # --help exits 2; pipefail must not see that
+      if ! grep -q -- "--basinkv-pool-mib" <<<"$ENGINE_HELP"; then
+        echo "注意: 这个 strata-poly 不支持 --basinkv-pool-mib，改用 BasinKV 静态冷块池（内存占用更高）" >&2
+        ARGS=("${ARGS[@]:0:$i}" "${ARGS[@]:$((i + 2))}")
+      fi
+      break
+    fi
+  done
 fi
 
 # Enable shared-prefix persistence across ALL modes (multi, linger, linger-batch2, single, single-lossless)

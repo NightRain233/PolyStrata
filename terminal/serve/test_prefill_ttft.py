@@ -22,6 +22,15 @@ from serve import server as S  # noqa: E402
 
 
 class TestPrefillTtftForwarding(unittest.TestCase):
+    def setUp(self):
+        # Isolate prefill-TTFT flag forwarding from host-specific Windows Qwen4 WDDM/RAM reserve rules (#8413).
+        p1 = mock.patch.object(S, "qwen4_with_windows_vram_rule", side_effect=lambda cfg, args, **kw: list(args))
+        p2 = mock.patch.object(S, "qwen4_ram_floor_args", side_effect=lambda cfg, args, **kw: list(args))
+        p1.start()
+        p2.start()
+        self.addCleanup(p1.stop)
+        self.addCleanup(p2.stop)
+
     def _poly_cfg(self, **extra) -> dict:
         cfg = {
             "exe": "engine-poly/strata-poly",

@@ -287,7 +287,8 @@ bool nvfp4_w4a8() {
 }
 
 #ifdef STRATA_MMQ_OWN_HIP
-// The int8 kernel on RDNA3's and RDNA4's matrix cores (i8_mma.cuh's i8m_wmma) and RDNA2's dot4, for the types and
+// The int8 kernel on RDNA3's and RDNA4's matrix cores (i8_mma.cuh's i8m_wmma) and RDNA2's dot4 (gfx1010's too:
+// i8m_gfx1010()), for the types and
 // rows it takes, in place of the FP16 tiles and the per-expert dequantize + rocBLAS loop.  On by default;
 // --no-prompt-int8 (Inkling 2) or STRATA_PF_I8MMA=0 (every model) turns it off: the FP16 tiles and the BLAS loop, 0.2.20-poly.4's path.  The
 // activations are int8 a 32 values there where the halves keep 11 bits, as on CUDA's Ampere and newer by default (the
@@ -368,6 +369,11 @@ void Mmq::mul_at(const void* w, const int64_t* at, int ggml_type, int64_t w_rows
                  const int32_t* bounds, const int32_t* ids, int64_t total_rows, int64_t max_rows, float* dst,
                  int64_t ld_dst, void* stream, const int32_t* from) {
     if (n <= 0 || total_rows <= 0) return;
+#if STRATA_POLY_X2
+    if (x2_rows(ggml_type, w_cols))
+        return nvfp4_x2_mul_at(w, at, w_rows, w_cols, n, xq, bounds, ids, total_rows, max_rows, dst, ld_dst, stream,
+                               from);
+#endif
     if (!int8_rows(ggml_type, w_cols) ||
         !kernels::gemm_iq_i8_grouped(ggml_type, w, 0, (int) w_rows, (int) w_cols, xq, total_rows, bounds, n, (int) max_rows,
                                      ids, dst, ld_dst, stream, from, at))
@@ -420,6 +426,16 @@ bool Mmq::reads_by_index(int ggml_type, int64_t w_cols) {
 }
 
 bool Mmq::int8(int ggml_type, int64_t w_cols) { return int8_rows(ggml_type, w_cols); }
+
+bool Mmq::nvfp4(int ggml_type, int64_t w_cols) { return x2_rows(ggml_type, w_cols); }
+
+bool Mmq::nvfp4_fast() {
+#if STRATA_POLY_X2
+    return nvfp4_x2_fast_enabled();
+#else
+    return false;
+#endif
+}
 
 void Mmq::quantize(const float* x, const int32_t* ids, void* xq, int ggml_type, int64_t cols, int64_t ld, int64_t rows,
                    void* stream) {
@@ -496,6 +512,13 @@ void Mmq::mul(const void* w, int ggml_type, int64_t w_rows, int64_t w_cols, size
         }
         if (cublasSetStream(c.blas, s) != CUBLAS_STATUS_SUCCESS)
             throw std::runtime_error("strata-poly prompt product: the BLAS library took no stream");
+#if !defined(STRATA_MMQ_OWN_HIP)
+        // cublasSetStream resets a handle to the default workspace pool: re-attach our explicit workspace after it.
+        if (blas_ws_ && blas_ws_bytes_ > 0) {
+            if (cublasSetWorkspace(c.blas, blas_ws_, blas_ws_bytes_) != CUBLAS_STATUS_SUCCESS)
+                throw std::runtime_error("strata-poly prompt product: cublasSetWorkspace failed");
+        }
+#endif
         const int64_t values = w_rows * w_cols;
         grow(c.dq, c.dq_halves, c.own_dq, (size_t) values, s, "memory for a matrix's halves");
         const __half* x = (const __half*) xq;

@@ -36,14 +36,6 @@ bool mm_rows_active(int64_t cols);
 bool gemm_bf16(const uint16_t* w, const float* x, const void* x_h, void* scratch_h, size_t scratch_bytes,
                float* y, int n_in, int n_out, int rows_per_x, int rows, void* stream);
 void to_half(const float* x, void* out_h, int64_t cols, int64_t ld, int64_t rows, void* stream);
-/// Zero-copy indexed-row GEMV over device weights `weights[row_ids[o]]` (`o` in `[0, n_out)`), leaving the full
-/// weight matrix untouched. When `row_ids` is null, equivalent to contiguous `[0, n_out)`.
-void mmvq_indexed(int ggml_type, const void* weights, const int32_t* row_ids, const void* x_q8_1, float* y,
-                  int n_in, int n_out, int rows, void* stream);
-void gemv_f32_indexed(const float* w, const int32_t* row_ids, const float* x, float* y, int n_in, int n_out,
-                      int rows, void* stream);
-void gemv_bf16_indexed(const uint16_t* w, const int32_t* row_ids, const float* x, float* y, int n_in, int n_out,
-                       int rows, void* stream);
 bool metal_moe_mpp_ready_for(int gu_type, int d_type, int n_expert, int n_embd, int n_ff) noexcept;
 bool metal_moe_mpp_run(const void* const* table, int gu_type, int d_type,
                        size_t up_off, size_t down_off, int n_expert, int n_used,
@@ -333,9 +325,14 @@ void expert_weights(float* w, const float* scale, const int32_t* ids, int rows, 
 /// descending by unbiased scaled logit (ties: lower index).
 /// Throws std::invalid_argument past 512 experts.
 inline constexpr int kGateSoftmaxLogitAdd = 4;
+/// Opt-in GPU-native pruning (Metal): when gpu_route_top > 0 or gpu_skip_weight > 0, pruned slots receive
+/// ids[k] = -1 and w[k] = 0.0f (keeping at least gpu_skip_min experts when gpu_skip_weight > 0); with tail_renorm,
+/// kept weights are renormalized to preserve routing energy.  When skip_cnt is non-null (two uint32_t device
+/// counters), atomically adds [n_skipped, n_used] per row.  Default arguments take the bit-identical path.
 void route_rows(const float* logits, int n_expert, int n_used, int rows, int gate, float in_scale, const float* bias,
                 const float* escale, bool norm, float w_scale, int32_t* ids, float* w, void* stream,
-                int bias_from_rank = 0);
+                int gpu_route_top = 0, float gpu_skip_weight = 0.0f, int gpu_skip_min = 2,
+                bool tail_renorm = false, uint32_t* skip_cnt = nullptr, int bias_from_rank = 0);
 /// Two-pass batch-consensus softmax routing for decode rows (chunked in blocks of up to 16 rows):
 /// Pass 1 picks each row's unbiased Top-`bias_from_rank` experts and unions all cold misses (`slots[e] == nullptr`)
 /// into `C_forced`. Pass 2 picks each row's remaining tail slots `[bias_from_rank, n_used)` using
@@ -348,6 +345,10 @@ void route_rows_consensus(const float* logits, const void* const* slots, int n_e
 /// acc[t] += sum over k < n_used of w[t * n_used + k] * x[t * n_used + k], for rows of n values: a token's
 /// weighted experts added to its row.
 void moe_sum(const float* x, const float* w, float* acc, int n, int n_used, int rows, void* stream);
+#if defined(STRATA_GPU_SYCL)
+/// moe_sum() of x as halves (Mmq::mul_half()'s rows), the same order of sums
+void moe_sum_half(const void* x, const float* w, float* acc, int n, int n_used, int rows, void* stream);
+#endif
 #if defined(STRATA_GPU_METAL)
 /// Race-free gather-accumulate across unique token rows `tok_ids[0..n_tok)`:
 ///   acc[tok_ids[i]][c] += sum_{p = tok_off[i]}^{tok_off[i+1]-1} row_w[p] * dx[row_idx[p]][c]
@@ -407,23 +408,25 @@ struct ExpertBell {
     uint32_t pad3[15];
     BellDeferSlot dslot[2];    ///< ping-pong job descriptions indexed by (ring_seq & 1)
 };
-/// Picks ids[0..rows*n_used) with weights w at layer `layer`: the ones whose slots[] entry is null, at a place
-/// under skip_from, go into the bell, x (rows*n floats) into hx, and the bell rings (seq[0] counts the rings;
-/// seq[1] is this one, or 0 when there is none).  When tail_renorm is true and any cold miss is skipped by skip_from,
-/// surviving GPU hits in w[] and surviving CPU jobs in bell->w[] are renormalized per row to preserve original
-/// pre-scale routing weight sum (escale: optional per-expert post-routing scale such as Gemma 4).  One block.  CUDA and HIP.
-void bell_ring(const void* const* slots, const int32_t* ids, float* w, int n_used, int skip_from, int layer,
-               const float* x, float* hx, int n, ExpertBell* bell, uint32_t* seq, void* stream, int rows = 1,
-               bool tail_renorm = false, const float* escale = nullptr);
+/// Picks ids[0..rows*n_used) with weights w at layer `layer`: the ones in [0, n_expert) whose slots[] entry is null,
+/// at a place under skip_from, go into the bell, x (rows*n floats) into hx, and the bell rings (seq[0] counts the
+/// rings; seq[1] is this one, or 0 when there is none).  When tail_renorm is true and any cold miss is skipped by
+/// skip_from, surviving GPU hits in w[] and surviving CPU jobs in bell->w[] are renormalized per row to preserve the
+/// original pre-scale routing weight sum (escale: optional per-expert post-routing scale such as Gemma 4; the scale
+/// is divided out to get the pre-scale weight).  One block.  CUDA and HIP.
+void bell_ring(const void* const* slots, const int32_t* ids, float* w, int n_expert, int n_used, int skip_from,
+               int layer, const float* x, float* hx, int n, ExpertBell* bell, uint32_t* seq, void* stream,
+               int rows = 1, bool tail_renorm = false, const float* escale = nullptr);
 /// Where seq[1] is a ring: wait until the bell's ack is that ring (or abort is set), then acc += hy (n floats).
 void bell_add(const ExpertBell* bell, const uint32_t* seq, const float* hy, float* acc, int n, void* stream);
-/// Doorbell ring with Expert Deferral: misses whose min rank across the call's rows is >= defer_from go into the
-/// deferred share (seq[3]), the rest into the immediate share (seq[1]); seq[2] (previous layer's pending deferred ring)
-/// is preserved for bell_add_defer().  Pass defer_from >= n_used on layers that must not defer (e.g. the last MoE layer).
-/// When tail_renorm is true, surviving GPU hits in w[] and both immediate and deferred CPU jobs are renormalized per row.
-void bell_ring_defer(const void* const* slots, const int32_t* ids, float* w, int n_used, int skip_from,
-                     int defer_from, int layer, const float* x, float* hx0, float* hx1, int n, ExpertBell* bell,
-                     uint32_t* seq, void* stream, int rows = 1, bool tail_renorm = false,
+/// Doorbell ring with Expert Deferral: misses in [0, n_expert) whose min rank across the call's rows is >= defer_from
+/// go into the deferred share (seq[3]), the rest into the immediate share (seq[1]); seq[2] (previous layer's pending
+/// deferred ring) is preserved for bell_add_defer().  Pass defer_from >= n_used on layers that must not defer (e.g.
+/// the last MoE layer).  When tail_renorm is true, surviving GPU hits in w[] and both immediate and deferred CPU jobs
+/// are renormalized per row.
+void bell_ring_defer(const void* const* slots, const int32_t* ids, float* w, int n_expert, int n_used,
+                     int skip_from, int defer_from, int layer, const float* x, float* hx0, float* hx1, int n,
+                     ExpertBell* bell, uint32_t* seq, void* stream, int rows = 1, bool tail_renorm = false,
                      const float* escale = nullptr);
 /// Doorbell merge with Expert Deferral: waits for seq[2] (previous layer's deferred share in hy_def0/1, added onto
 /// def_acc) and seq[1] (current layer's immediate share in hy_imm, added onto imm_acc), then advances seq[2] = seq[3],
@@ -663,11 +666,6 @@ struct Likeliest {
 void likeliest(const float* logits, int n, Likeliest* out, void* stream);
 /// likeliest() for `rows` rows of n scores back to back, out[r] row r's.
 void likeliest_rows(const float* logits, int n, int rows, Likeliest* out, void* stream);
-#if defined(STRATA_GPU_METAL)
-/// likeliest() / likeliest_rows() with optional token-ID remapping (`vocab_dev ? vocab_dev[at] : at`).
-void likeliest_remap(const float* logits, int n, const int32_t* vocab_dev, Likeliest* out, void* stream);
-void likeliest_rows_remap(const float* logits, int n, int rows, const int32_t* vocab_dev, Likeliest* out, void* stream);
-#endif
 /// acc[r][i] *= sigmoid(g[r][i]) for `rows` groups of n values; group r's gates start r * g_stride floats into g.
 /// With one_gate a group has one gate for all its values.
 void mul_sigmoid(float* acc, const float* g, int n, int rows, int g_stride, bool one_gate, void* stream);
@@ -799,5 +797,50 @@ void dsv4_attend(const float* q, const uint16_t* raw, int ring, int window, cons
                  float scale, int64_t pos, int rows, void* stream, const long long* at = nullptr, int room = 0);
 /// y[g][t] = x[t][g] for `rows` tokens of `groups` groups of n values; with back, y[t][g] = x[g][t].
 void permute_groups(const float* x, float* y, int n, int groups, int rows, bool back, void* stream);
+
+#if defined(STRATA_GPU_METAL)
+struct MmvqIdsGuSwiglu {
+    const void* const* table;
+    const int32_t* ids;
+    std::size_t gate_offset;
+    std::size_t up_offset;
+    const void* x;
+    std::size_t x_stride;
+    int x_every;
+    void* q8_out;
+    void* group_buf = nullptr; ///< optional kMmvqIdsGroupBytes scratch for GPU expert dedup (count <= 256 Metal opt-in, <= 64 default/CUDA)
+    bool group_ready = false;  ///< true if native_mmvq_ids_group() already filled group_buf for this ids array
+};
+bool native_mmvq_ids_gu_swiglu_q8_supported(int ggml_type);
+bool native_mmvq_ids_gu_swiglu_q8(int ggml_type, const MmvqIdsGuSwiglu& ids, int count, int n_in, int n_ff,
+                                  void* stream);
+#endif
+
+/// Fused MoE gate_up + SiTU + Q8_1 quantization (Metal on-chip SRAM super-operator): reads x once for both gate and up
+/// (supporting either fused gate_up with table_u == table_g & offset_u == gu_bytes, or split gate/up tables of the same
+/// type), applies optional per-expert gate_s/up_s scales and SiTU(beta, lb), and writes Q8_1 blocks directly to q8_out.
+/// Rows with ids[r] < 0 are skipped cleanly (composable with GPU tail-skip).
+struct MmvqIdsGuSitu {
+    const void* const* table_g = nullptr;
+    const void* const* table_u = nullptr;
+    const int32_t* ids = nullptr;
+    std::size_t offset_g = 0;
+    std::size_t offset_u = 0;
+    const void* x = nullptr;
+    std::size_t x_stride = 0;
+    int x_every = 1;
+    void* q8_out = nullptr;
+    const float* gate_s = nullptr;
+    const float* up_s = nullptr;
+    float beta = 0.0f;
+    float lb = 0.0f;
+};
+#if defined(STRATA_GPU_METAL)
+bool native_mmvq_ids_gu_situ_q8_supported(int ggml_type);
+bool native_mmvq_ids_gu_situ_q8(int ggml_type, const MmvqIdsGuSitu& a, int count, int n_in, int n_ff, void* stream);
+#else
+inline bool native_mmvq_ids_gu_situ_q8_supported(int) { return false; }
+inline bool native_mmvq_ids_gu_situ_q8(int, const MmvqIdsGuSitu&, int, int, int, void*) { return false; }
+#endif
 
 }  // namespace strata::poly

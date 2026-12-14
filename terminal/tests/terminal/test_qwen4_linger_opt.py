@@ -394,7 +394,7 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
         )
         args_16 = cfg_16["args"]
         self.assertEqual(P.flag_value(args_16, "--shared-prefix-mib"), "512")
-        self.assertEqual(P.flag_value(args_16, "--shared-prefix-dir"), "/tmp/qwen4-pack/shared-prefix")
+        self.assertEqual(Path(P.flag_value(args_16, "--shared-prefix-dir")), Path("/tmp/qwen4-pack/shared-prefix"))
         self.assertEqual(P.flag_value(args_16, "--conversation-cache-mib"), "1024")
         self.assertEqual(P.flag_value(args_16, "--conversation-cache-min-free-mib"), "1024")
         self.assertEqual(P.flag_value(args_16, "--prefill-cache-bias"), "1.0")
@@ -474,6 +474,37 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                 self.assertNotIn(forbidden, plan_hi["args"])
             self.assertNotIn("reasoning_budget_tokens", plan_hi["cfg_updates"])
 
+    @unittest.skipIf(sys.platform == "win32", "run-qwen4.sh is a macOS Apple Silicon bash launcher")
+    def test_run_qwen4_launcher_flags_are_all_parsed_by_strata_poly(self):
+        """Every engine flag the launcher passes, in every mode and RAM tier, is one strata-poly's main.cpp parses.
+        --basinkv-pool-mib is the one exception: the launcher drops it when the engine's --help does not list it."""
+        import re
+        main_cpp = (TERMINAL.parent / "engine" / "src" / "poly" / "main.cpp").read_text(encoding="utf-8")
+        parsed = set(re.findall(r'a == "(--[a-z0-9-]+)"', main_cpp))
+        self.assertIn("--ple-direct", parsed)
+        with tempfile.TemporaryDirectory() as td:
+            model_file = Path(td) / "Qwen4-35B-A3B-00001-of-00002.gguf"
+            model_file.write_bytes(b"GGUF")
+            (Path(td) / "df2").mkdir()
+            (Path(td) / "mm.gguf").write_bytes(b"GGUF")
+            seen = set()
+            extras = ((), ("--batch", "1"), ("--lossless",), ("--force-fast",), ("--basinkv",), ("--trace",),
+                      ("--dflash2", str(Path(td) / "df2")), ("--ple-mmap", "--window", "4"), ("--draft-vocab",))
+            for ram_gb in (16, 24, 32, 48, 96):
+                for mode in ("multi", "linger", "linger-batch2", "single", "single-lossless"):
+                    for extra in extras:
+                        env = {**os.environ, "POLYSTRATA_TEST_RAM_GB": str(ram_gb),
+                               "POLYSTRATA_BIN": str(Path(td) / "no-engine")}
+                        out = subprocess.run(
+                            ["bash", str(RUN_QWEN4_SH), "--model", str(model_file), "--cache-dir",
+                             str(Path(td) / "cache"), "--dry-run", "--mode", mode, *extra],
+                            capture_output=True, text=True, check=True, env=env).stdout
+                        cfg = json.loads(out[out.index("\n", out.index("Config JSON (")) + 1:])
+                        seen.update(a for a in cfg["args"] if a.startswith("--"))
+        self.assertIn("--ple-mmap", seen)
+        self.assertEqual(sorted(seen - parsed - {"--basinkv-pool-mib"}), [])
+
+    @unittest.skipIf(sys.platform == "win32", "run-qwen4.sh is a macOS Apple Silicon bash launcher")
     def test_run_qwen4_launcher_dry_run_modes_and_ram_scaling(self):
         self.assertTrue(RUN_QWEN4_SH.is_file(), f"missing launcher: {RUN_QWEN4_SH}")
         with tempfile.TemporaryDirectory() as td:
@@ -812,6 +843,17 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             self.assertIn("--basinkv", cfg_m_bkv["args"])
             self.assertEqual(P.flag_value(cfg_m_bkv["args"], "--snap-dtype"), "fp16")
             self.assertNotIn("--kv-whole", cfg_m_bkv["args"])
+
+            # --draft-vocab-file is opt-in: off by default, on with --draft-vocab, and --no-draft-vocab wins after it
+            vocab_bin = str((RUN_QWEN4_SH.parent.parent / "data" / "draft_vocab.bin").resolve())
+            for ram_gb in (16, 48):
+                for mode in ("linger", "multi", "single"):
+                    self.assertNotIn("--draft-vocab-file", dry_run(ram_gb, "--mode", mode)["args"], (ram_gb, mode))
+                    on = dry_run(ram_gb, "--mode", mode, "--draft-vocab")["args"]
+                    self.assertEqual(str(Path(P.flag_value(on, "--draft-vocab-file")).resolve()), vocab_bin)
+                    self.assertEqual(on.count("--draft-vocab-file"), 1)
+                    self.assertNotIn("--draft-vocab-file",
+                                     dry_run(ram_gb, "--mode", mode, "--draft-vocab", "--no-draft-vocab")["args"])
 
             # --dflash2 and --mmproj support
             dflash_dir = Path(td) / "qwen4-dflash2"

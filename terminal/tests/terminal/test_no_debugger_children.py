@@ -170,6 +170,7 @@ STRATA_PROGRAMS = {
                                           # strata-poly's loader check (poly_will_not_start, #181: os.environ plus LD_LIBRARY_PATH)
 }
 OTHER_PROGRAMS = {
+    "serve/build_fast_stream.py": 1,     # the C compiler for the optional _fast_stream extension
     "serve/oomd_pacer.py": 1,            # systemctl (read-only: is systemd-oomd active, its limit)
     "serve/mcp.py": 2,                 # the person's MCP servers and taskkill
     "serve/telemetry.py": 3,           # sysctl, a Metal tool, PowerShell's Get-PnpDevice (the Windows AMD PCIe link, #4884)

@@ -45,8 +45,12 @@ struct Completion {
     std::mutex mu;
     std::condition_variable cv;
     uint64_t completed = 0;
+    // status_value is published (release) at the start of addCompletedHandler after failed/rt().failed are stored
+    // and before holds.clear()/icb_holds.clear(), so wait_value(..., handler=false) avoids teardown work and
+    // mutex contention; completed stays under mu after teardown for wait_value(..., handler=true).
+    std::atomic<uint64_t> status_value{0};
     std::atomic<uint64_t> pending_host_funcs{0};
-    bool failed = false;
+    std::atomic<bool> failed{false};
     ~Completion() { if (timeline) timeline->release(); }
 };
 struct EventState {
@@ -136,6 +140,8 @@ struct Op {
     bool complete_resources = false;
     const void* indirect_table = nullptr;
     uint64_t indirect_table_key = 0;
+    const void* indirect_table2 = nullptr;
+    uint64_t indirect_table2_key = 0;
     bool indirect_readonly = true;
     OpAccess inline_access[kInlineAccess]{};
     uint16_t n_inline_access = 0;
@@ -649,6 +655,13 @@ void flush(StreamImpl* s, FlushReason reason = FlushReason::Other) {
 #endif
     s->cb->addCompletedHandler([completion, value, holds, icb_holds, host_fns, injected_failure, prof_lvl, prof_meta, prof_cat, is_blit](MTL::CommandBuffer* cb) mutable {
         const bool ok = !injected_failure && cb->status() != MTL::CommandBufferStatusError;
+        if (!ok) {
+            completion->failed.store(true, std::memory_order_release);
+            rt().failed.store(true, std::memory_order_release);
+        }
+        uint64_t prev = completion->status_value.load(std::memory_order_relaxed);
+        while (prev < value && !completion->status_value.compare_exchange_weak(
+                   prev, value, std::memory_order_release, std::memory_order_relaxed)) {}
         if (__builtin_expect(prof_lvl > 0, 0) && ok) {
             const double gs = cb->GPUStartTime();
             const double ge = cb->GPUEndTime();
@@ -681,8 +694,6 @@ void flush(StreamImpl* s, FlushReason reason = FlushReason::Other) {
         {
             std::lock_guard<std::mutex> lock(completion->mu);
             if (!ok) {
-                completion->failed = true;
-                rt().failed.store(true);
                 std::fprintf(stderr, "strata metal: command buffer failed: %s\n",
                     injected_failure ? "injected test failure" : cb->error() ? cb->error()->localizedDescription()->utf8String() : "unknown error");
             }
@@ -747,18 +758,47 @@ Error wait_value(const std::shared_ptr<Completion>& state, uint64_t v, bool hand
             }
         }
         if (done && state->pending_host_funcs.load(std::memory_order_acquire) == 0) {
-            std::lock_guard<std::mutex> lock(state->mu);
-            return state->failed || r.failed.load() ? fail(kErrorLaunchFailure) : kSuccess;
+            if (state->status_value.load(std::memory_order_acquire) >= v) {
+                return state->failed.load(std::memory_order_acquire) || r.failed.load(std::memory_order_acquire)
+                           ? fail(kErrorLaunchFailure) : kSuccess;
+            }
+            // the event can signal before the completed handler sets failed; give the handler ~50 us, then sleep below
+            const auto t0 = std::chrono::steady_clock::now();
+            bool status_ready = false;
+            for (;;) {
+                if (state->status_value.load(std::memory_order_acquire) >= v) {
+                    status_ready = true;
+                    break;
+                }
+                if (r.failed.load(std::memory_order_acquire) ||
+                    std::chrono::steady_clock::now() - t0 >= std::chrono::microseconds(50)) {
+                    break;
+                }
+#if defined(__aarch64__)
+                __asm__ __volatile__("yield");
+#endif
+            }
+            if (prof) {
+                const uint64_t dns = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+                r.prof.wait_value_spin_ns.fetch_add(dns, std::memory_order_relaxed);
+            }
+            if (status_ready) {
+                return state->failed.load(std::memory_order_acquire) || r.failed.load(std::memory_order_acquire)
+                           ? fail(kErrorLaunchFailure) : kSuccess;
+            }
         }
     }
     const uint64_t ts0 = prof ? now_ns() : 0;
     std::unique_lock<std::mutex> lock(state->mu);
     // Notification handles normal completion. Poll only to notice a failure on a
     // different queue whose event this queue may be waiting for.
-    while ((state->completed < v || state->pending_host_funcs.load(std::memory_order_acquire) > 0) && !r.failed.load())
+    while ((state->completed < v || state->pending_host_funcs.load(std::memory_order_acquire) > 0) &&
+           !r.failed.load(std::memory_order_acquire))
         state->cv.wait_for(lock, std::chrono::milliseconds(10));
     if (prof) r.prof.wait_value_sleep_ns.fetch_add(now_ns() - ts0, std::memory_order_relaxed);
-    return state->failed || r.failed.load() ? fail(kErrorLaunchFailure) : kSuccess;
+    return state->failed.load(std::memory_order_acquire) || r.failed.load(std::memory_order_acquire)
+               ? fail(kErrorLaunchFailure) : kSuccess;
 }
 
 void check_purged(const Alloc* a, const char* what) {
@@ -773,7 +813,6 @@ void check_purged(const Alloc* a, const char* what) {
 
 Error encode_copy(StreamImpl* s, void* dst, const void* src, size_t n, bool* did_blit = nullptr) {
     if (did_blit) *did_blit = false;
-    if (n == 0) return kSuccess;
     size_t od = 0, os = 0;
     const Alloc* ad = find(dst, &od);
     const Alloc* as = find(src, &os);
@@ -805,8 +844,10 @@ Error encode_copy(StreamImpl* s, void* dst, const void* src, size_t n, bool* did
     // ordinary host memory on one side: on UMA, if stream is already idle, direct std::memcpy without stall/flush
     const bool stream_idle = !s->cb &&
                              (!s->completion->timeline || s->completion->timeline->signaledValue() >= s->submitted) &&
+                             s->completion->status_value.load(std::memory_order_acquire) >= s->submitted &&
                              s->completion->pending_host_funcs.load(std::memory_order_acquire) == 0 &&
-                             !r.failed.load();
+                             !s->completion->failed.load(std::memory_order_acquire) &&
+                             !r.failed.load(std::memory_order_acquire);
     if (!stream_idle) {
         if (__builtin_expect(r.prof.level > 0, 0)) {
             r.prof.memcpy_h2d_d2h_sync_stalls.fetch_add(1, std::memory_order_relaxed);
@@ -821,7 +862,6 @@ Error encode_copy(StreamImpl* s, void* dst, const void* src, size_t n, bool* did
 }
 
 Error encode_fill(StreamImpl* s, void* p, int value, size_t n) {
-    if (n == 0) return kSuccess;
     size_t off = 0;
     const Alloc* a = find(p, &off);
     if (!a) return fail(kErrorInvalidValue);
@@ -869,12 +909,14 @@ bool step_wave_hazards(WaveHazardState& hs,
                        int enc_dispatches,
                        const Op& o,
                        const std::shared_ptr<ResourceHold>& indirect_hold,
-                       bool* skipped_by_parallel = nullptr) {
+                       bool* skipped_by_parallel = nullptr,
+                       const std::shared_ptr<ResourceHold>& indirect_hold2 = nullptr) {
     if (skipped_by_parallel) *skipped_by_parallel = false;
     bool want_barrier = false;
     const OpAccess* acc = o.access_data();
     const size_t n_acc = o.access_size();
-    const bool known_indirect = !o.indirect_table || (o.indirect_readonly && indirect_hold != nullptr);
+    const bool known_indirect = (!o.indirect_table || (o.indirect_readonly && indirect_hold != nullptr)) &&
+                                (!o.indirect_table2 || (o.indirect_readonly && indirect_hold2 != nullptr));
     const bool op_known = o.complete_resources && known_indirect;
 
     if (enc_dispatches > 0) {
@@ -903,6 +945,14 @@ bool step_wave_hazards(WaveHazardState& hs,
             }
             if (!want_barrier && indirect_hold) {
                 for (const auto& item : indirect_hold->items) {
+                    for (const auto& w : hs.wave_writes) {
+                        if (intervals_overlap(w, item.key, 0, item.bytes)) { want_barrier = true; break; }
+                    }
+                    if (want_barrier) break;
+                }
+            }
+            if (!want_barrier && indirect_hold2) {
+                for (const auto& item : indirect_hold2->items) {
                     for (const auto& w : hs.wave_writes) {
                         if (intervals_overlap(w, item.key, 0, item.bytes)) { want_barrier = true; break; }
                     }
@@ -958,18 +1008,21 @@ bool step_wave_hazards(WaveHazardState& hs,
                 else dst_unknown = true;
             }
         }
-        if (indirect_hold && o.indirect_table_key) {
+        auto record_indirect = [&](uint64_t tkey, const std::shared_ptr<ResourceHold>& hold) {
+            if (!hold || !tkey) return;
             bool found = false;
             for (const auto& ind : dst_indirect) {
-                if (ind.first == o.indirect_table_key) { found = true; break; }
+                if (ind.first == tkey) { found = true; break; }
             }
             if (!found) {
                 if (dst_indirect.size() < kMaxWaveIndirect)
-                    dst_indirect.emplace_back(o.indirect_table_key, indirect_hold);
+                    dst_indirect.emplace_back(tkey, hold);
                 else
                     dst_unknown = true;
             }
-        }
+        };
+        record_indirect(o.indirect_table_key, indirect_hold);
+        record_indirect(o.indirect_table2_key, indirect_hold2);
     }
     return want_barrier;
 }
@@ -982,18 +1035,21 @@ Error encode_dispatch(StreamImpl* s, const Op& o, bool skip_direct_use_hold = fa
         s->cb_prof_meta = o.prof_meta;
         s->cb_prof_cat = o.prof_cat;
     }
-    std::shared_ptr<ResourceHold> indirect_hold;
-    if (o.indirect_table) {
-        uint64_t tkey = o.indirect_table_key;
+    std::shared_ptr<ResourceHold> indirect_hold, indirect_hold2;
+    auto resolve_op_indirect = [&](const void* tbl, uint64_t tkey) -> std::shared_ptr<ResourceHold> {
+        if (!tbl) return {};
         if (!tkey) {
             std::lock_guard<std::mutex> lock(r.mu);
             size_t offset = 0;
-            const auto* table = find_unlocked(r, o.indirect_table, &offset);
+            const auto* table = find_unlocked(r, tbl, &offset);
             if (table) tkey = table->gpu;
         }
-        indirect_hold = resolve_indirect_hold(tkey);
-        if (!indirect_hold) s->fallback_residency = true;
-    }
+        auto hold = resolve_indirect_hold(tkey);
+        if (!hold) s->fallback_residency = true;
+        return hold;
+    };
+    indirect_hold = resolve_op_indirect(o.indirect_table, o.indirect_table_key);
+    indirect_hold2 = resolve_op_indirect(o.indirect_table2, o.indirect_table2_key);
     if (!o.complete_resources) s->fallback_residency = true;
     MTL::ComputeCommandEncoder* e = encoder(s);
     if (o.resources) {
@@ -1003,10 +1059,11 @@ Error encode_dispatch(StreamImpl* s, const Op& o, bool skip_direct_use_hold = fa
         for (const auto& item : o.resources->items) use_buf(s, e, item.key, item.buf);
     }
     use_hold(s, e, indirect_hold);
+    use_hold(s, e, indirect_hold2);
     e->setComputePipelineState(o.pipe);
     bool skipped_parallel = false;
     const bool want_barrier = step_wave_hazards(
-        s->hs, s->enc_dispatches, o, indirect_hold, &skipped_parallel);
+        s->hs, s->enc_dispatches, o, indirect_hold, &skipped_parallel, indirect_hold2);
     if (want_barrier) {
         if (__builtin_expect(prof_lvl > 0, 0)) {
             const uint64_t tb0 = now_ns();
@@ -1352,7 +1409,6 @@ Error host_device_pointer_raw(void** dev, void* host) {
     return kSuccess;
 }
 Error memset_device(void* p, int value, size_t bytes) {
-    if (bytes == 0) return kSuccess;
     StreamImpl* s = S(nullptr);
     std::lock_guard<std::recursive_mutex> stream_lock(s->mu);
     const Error e = encode_fill(s, p, value, bytes);
@@ -1361,7 +1417,6 @@ Error memset_device(void* p, int value, size_t bytes) {
     return e == kSuccess ? done : e;
 }
 Error memset_async(void* p, int value, size_t bytes, Stream st) {
-    if (bytes == 0) return kSuccess;
     StreamImpl* s = S(st);
     std::lock_guard<std::recursive_mutex> stream_lock(s->mu);
     if (s->rec) {
@@ -1398,7 +1453,6 @@ Error memcpy_peer_async(void* dst, int dst_dev, const void* src, int src_dev, si
     return memcpy_async(dst, src, bytes, kDeviceToDevice, st);
 }
 Error memcpy_async(void* dst, const void* src, size_t bytes, CopyKind, Stream st) {
-    if (bytes == 0) return kSuccess;
     StreamImpl* s = S(st);
     std::lock_guard<std::recursive_mutex> stream_lock(s->mu);
     if (s->rec) {
@@ -1451,8 +1505,10 @@ Error stream_query(Stream st) {
     StreamImpl* s = S(st);
     std::lock_guard<std::recursive_mutex> stream_lock(s->mu);
     flush(s, FlushReason::Sync);
-    if (rt().failed.load()) return fail(kErrorLaunchFailure);
+    if (rt().failed.load(std::memory_order_acquire)) return fail(kErrorLaunchFailure);
     std::lock_guard<std::mutex> lock(s->completion->mu);
+    if (s->completion->failed.load(std::memory_order_acquire) || rt().failed.load(std::memory_order_acquire))
+        return fail(kErrorLaunchFailure);
     return s->completion->completed >= s->submitted &&
            s->completion->pending_host_funcs.load(std::memory_order_acquire) == 0
                ? kSuccess : kNotReady;
@@ -1511,12 +1567,14 @@ Error event_record(Event e, Stream st) {
     return record_event(e->state, s);
 }
 Error event_query(Event e) {
-    if (rt().failed.load()) return fail(kErrorLaunchFailure);
+    if (rt().failed.load(std::memory_order_acquire)) return fail(kErrorLaunchFailure);
     flush_event_owner(e->state);
     std::lock_guard<std::mutex> event_lock(e->state->mu);
     auto c = e->state->completion;
-    if (!c) return kSuccess;
+    if (!c) return rt().failed.load(std::memory_order_acquire) ? fail(kErrorLaunchFailure) : kSuccess;
     std::lock_guard<std::mutex> lock(c->mu);
+    if (c->failed.load(std::memory_order_acquire) || rt().failed.load(std::memory_order_acquire))
+        return fail(kErrorLaunchFailure);
     return c->completed >= e->state->value ? kSuccess : kNotReady;
 }
 Error event_synchronize(Event e) {
@@ -1674,7 +1732,7 @@ bool build_icb_segment(GraphExecImpl& gx, size_t begin, size_t end, GraphExecSeg
             hs.parallel_end(kMaxWaveIntervals, kMaxWaveIndirect);
             continue;
         }
-        std::shared_ptr<ResourceHold> ind_hold;
+        std::shared_ptr<ResourceHold> ind_hold, ind_hold2;
         if (o.indirect_table) {
             ind_hold = resolve_indirect_hold(o.indirect_table_key);
             if (o.indirect_table_key &&
@@ -1682,8 +1740,15 @@ bool build_icb_segment(GraphExecImpl& gx, size_t begin, size_t end, GraphExecSeg
                 seg.indirect_tables.push_back(o.indirect_table_key);
             }
         }
+        if (o.indirect_table2) {
+            ind_hold2 = resolve_indirect_hold(o.indirect_table2_key);
+            if (o.indirect_table2_key &&
+                std::find(seg.indirect_tables.begin(), seg.indirect_tables.end(), o.indirect_table2_key) == seg.indirect_tables.end()) {
+                seg.indirect_tables.push_back(o.indirect_table2_key);
+            }
+        }
         bool skipped_par = false;
-        const bool want_barrier = step_wave_hazards(hs, enc_dispatches, o, ind_hold, &skipped_par);
+        const bool want_barrier = step_wave_hazards(hs, enc_dispatches, o, ind_hold, &skipped_par, ind_hold2);
         if (want_barrier) {
             saw_internal_barrier = true;
             ++seg.barrier_count;
@@ -1691,7 +1756,8 @@ bool build_icb_segment(GraphExecImpl& gx, size_t begin, size_t end, GraphExecSeg
             ++seg.parallel_skipped_count;
         }
         if (!saw_internal_barrier) {
-            const bool known_ind = !o.indirect_table || (o.indirect_readonly && ind_hold != nullptr);
+            const bool known_ind = (!o.indirect_table || (o.indirect_readonly && ind_hold != nullptr)) &&
+                                   (!o.indirect_table2 || (o.indirect_readonly && ind_hold2 != nullptr));
             if (!o.complete_resources || !known_ind) seg.entry_unknown = true;
             const OpAccess* acc = o.access_data();
             const size_t n_acc = o.access_size();
@@ -1699,6 +1765,10 @@ bool build_icb_segment(GraphExecImpl& gx, size_t begin, size_t end, GraphExecSeg
             if (ind_hold && o.indirect_table_key &&
                 std::find(seg.entry_indirect_tables.begin(), seg.entry_indirect_tables.end(), o.indirect_table_key) == seg.entry_indirect_tables.end()) {
                 seg.entry_indirect_tables.push_back(o.indirect_table_key);
+            }
+            if (ind_hold2 && o.indirect_table2_key &&
+                std::find(seg.entry_indirect_tables.begin(), seg.entry_indirect_tables.end(), o.indirect_table2_key) == seg.entry_indirect_tables.end()) {
+                seg.entry_indirect_tables.push_back(o.indirect_table2_key);
             }
         }
         ++enc_dispatches;
@@ -2224,6 +2294,7 @@ Error dispatch(Stream st, MTL::ComputePipelineState* p, const void* args, size_t
     o.kind = Op::Dispatch;
     bool complete = resources.complete;
     o.indirect_table = resources.indirect_table;
+    o.indirect_table2 = resources.indirect_table2;
     o.indirect_readonly = resources.indirect_readonly;
     {
         Runtime& r = rt();
@@ -2232,6 +2303,13 @@ Error dispatch(Stream st, MTL::ComputePipelineState* p, const void* args, size_t
             size_t off = 0;
             const auto* allocation = find_unlocked(r, resources.indirect_table, &off);
             if (allocation) o.indirect_table_key = allocation->gpu;
+            auto it = allocation ? r.indirect.find(allocation->gpu) : r.indirect.end();
+            if (it == r.indirect.end()) complete = false;
+        }
+        if (resources.indirect_table2) {
+            size_t off = 0;
+            const auto* allocation = find_unlocked(r, resources.indirect_table2, &off);
+            if (allocation) o.indirect_table2_key = allocation->gpu;
             auto it = allocation ? r.indirect.find(allocation->gpu) : r.indirect.end();
             if (it == r.indirect.end()) complete = false;
         }

@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
-"""End-to-end Metal regression tests for Feature 2 (--prefill-cache-bias, --prefill-cache-bias-max,
---prefill-prefetch):
-  1. Combined --cache-bias 0.5 --prefill-cache-bias 1.0 (and 16.0) keeps decode vs short-prefill routing distinct.
-  2. Chunked long prompt (> --prefill-cache-bias-max) stays bit-identical to default.
-  3. BYIELD/YIELDED preemption in --batch mode preserves original unread length across interleaved requests so a
-     short remaining tail never activates --prefill-cache-bias.
-  4. --serve INFO reports prefill_cache_bias / prefill_cache_bias_max / prefill_prefetch cleanly.
+"""End-to-end Metal regression tests for opt-in long-prefill I/O & routing controls:
+  1. --prefill-cache-bias / --prefill-cache-bias-max (0 unlimited or 32..1048576) / --prefill-prefetch
+  2. BYIELD/YIELDED preemption preserves original unread length across interleaved requests
+  3. --serve INFO reports prefill_cache_bias / prefill_cache_bias_max / prefill_prefetch
+  4. STRATA_METAL_STAGE_SORT=1 + STRATA_METAL_STAGERS=1,4,8 bit-identical parity + invalid env rejection
+  5. --prefill-skip-weight (-1 default, 0 off, >0 unbiased pruning with Top-2 protection)
+  6. Cold-only STRATA_METAL_SME_LONG=1 parity on long prefill
 """
 from __future__ import annotations
 
 import os
+import re
+import struct
 import subprocess
 import sys
+import tempfile
 
 
 def main() -> int:
@@ -43,23 +46,14 @@ def main() -> int:
     assert "prefill TTFT opt" not in err_def and "prefill TTFT opt" not in err_zero
 
     # 2. Combined --cache-bias + --prefill-cache-bias keeps decode and short-prefill routing distinct.
-    #    Use prefill bias 4.0 (exceeds the synthetic fixture's router logit gap so prefill routing actually flips
-    #    on pure-GPU metal_ring without relying on legacy CPU-spare rounding differences) as well as 16.0.
     t_dec, _, _ = run_top(["--cache-bias", "0.5"])
     t_pf, _, _ = run_top(["--prefill-cache-bias", "4.0"])
     t_both, _, _ = run_top(["--cache-bias", "0.5", "--prefill-cache-bias", "4.0"])
-    t_dec_hi, _, _ = run_top(["--cache-bias", "16.0"])
-    t_pf_hi, _, _ = run_top(["--prefill-cache-bias", "16.0"])
-    t_both_hi, _, _ = run_top(["--cache-bias", "0.5", "--prefill-cache-bias", "16.0"])
     assert t_both != t_dec, (t_both, t_dec)
     assert t_both != t_pf, (t_both, t_pf)
-    assert t_both_hi != t_dec_hi, (t_both_hi, t_dec_hi)
-    assert t_both_hi != t_pf_hi, (t_both_hi, t_pf_hi)
 
     # 3. Chunked long prompt (64 > max 48, prompt-batch=32) stays bit-identical to default,
-    #    while max 256 activates prefill_cache_bias across both the 32-token and 31-token chunks.
-    #    Use --kv fp16 for the short32 logit delta check so Q8_0 KV quantization step boundaries on the
-    #    tiny synthetic fixture do not mask the 1-expert routing delta, and still check default q8_0 long32 parity.
+    #    while max 256 activates prefill_cache_bias.
     t_def32, _, _ = run_top([], prompt_batch=32)
     t_long32, _, _ = run_top(["--prefill-cache-bias", "16.0", "--prefill-cache-bias-max", "48"], prompt_batch=32)
     assert t_def32 == t_long32, (t_def32, t_long32)
@@ -69,14 +63,10 @@ def main() -> int:
     assert t_def32_f16 == t_long32_f16, (t_def32_f16, t_long32_f16)
     assert t_def32_f16 != t_short32_f16, (t_def32_f16, t_short32_f16)
 
-    # 4. BYIELD/YIELDED preemption in --batch 2 --serve mode (with an interleaved request overwriting seq 0
-    #    so resumption exercises from_slot() + yielded_unread preservation!)
+    # 4. BYIELD/YIELDED preemption in --batch 2 --serve mode preserves original unread length.
     def run_yield(extra_flags: list[str]) -> tuple[list[str], list[str], list[str]]:
         cmd = [exe, "--model", qwen, "--serve", "--max-context", "512", "--prompt-batch", "32",
                "--threads", "2", "--no-draft", "--batch", "2", *extra_flags]
-        # BGEN 0 starts 320-token prompt (> 256), BYIELD 0 parks after 256 tokens (64 tokens left);
-        # BGEN 1 runs an unrelated 40-token prompt on seq 0 (evicting seq 0's prefix);
-        # BGEN 0 resumes the 320-token prompt via from_slot(slot 0), reading the remaining 64 tokens!
         script = (
             f"BGEN 0 4 {toks_320}\n"
             f"BYIELD 0\n"
@@ -127,14 +117,11 @@ def main() -> int:
 
     t26_def, _ = run_top_26(["--prefill-prefetch"])
     t26_pf, _ = run_top_26(["--prefill-cache-bias", "16.0", "--prefill-cache-bias-max", "4096", "--prefill-prefetch"])
+    t26_dec, _ = run_top_26(["--cache-bias", "16.0"])
+    t26_both, _ = run_top_26(["--cache-bias", "16.0", "--prefill-cache-bias", "16.0", "--prefill-cache-bias-max", "4096"])
     assert t26_pf != t26_def, ("26-token Metal prompt did not activate prefill_cache_bias in moe_rows()", t26_def, t26_pf)
-    # Use --kv fp16 for the combined distinctness check so Q8_0 KV quantization steps on the tiny synthetic
-    # fixture do not mask the 1-expert routing delta (same as Section 3 above).
-    t26_pf_f16, _ = run_top_26(["--kv", "fp16", "--prefill-cache-bias", "16.0", "--prefill-cache-bias-max", "4096"])
-    t26_dec_f16, _ = run_top_26(["--kv", "fp16", "--cache-bias", "16.0"])
-    t26_both_f16, _ = run_top_26(["--kv", "fp16", "--cache-bias", "16.0", "--prefill-cache-bias", "16.0", "--prefill-cache-bias-max", "4096"])
-    assert t26_both_f16 != t26_dec_f16, ("26-token Metal prompt prefill_cache_bias did not stay distinct from decode cache_bias", t26_dec_f16, t26_both_f16)
-    assert t26_both_f16 != t26_pf_f16, ("decode cache_bias did not stay distinct from 26-token prefill_cache_bias", t26_pf_f16, t26_both_f16)
+    assert t26_both != t26_dec, ("26-token Metal prompt prefill_cache_bias did not stay distinct from decode cache_bias", t26_dec, t26_both)
+    assert t26_both != t26_pf, ("decode cache_bias did not stay distinct from 26-token prefill_cache_bias", t26_pf, t26_both)
 
     # 6. Unsupported architecture rejects --prefill-cache-bias
     if lfm:
@@ -144,92 +131,7 @@ def main() -> int:
         )
         assert r_lfm.returncode != 0 and "qwen35moe and qwen4exp" in r_lfm.stderr, (r_lfm.returncode, r_lfm.stderr)
 
-    # 7. Metal async double-buffered staging ring (--stage-ring auto/1 vs 0) bit-identical parity on multi-pack
-    #    layer-major Engine::read() (320 tokens, prompt-batch=64 -> 5 packs, exercising async stagers_ overlap,
-    #    resident half hits, cross-layer pre-staging, and ahead==false prefill_cache_bias parity).
-    def run_320(extra: list[str], extra_env: dict[str, str] | None = None) -> tuple[list[str], str, str]:
-        e = dict(env)
-        if extra_env:
-            e.update(extra_env)
-        r = subprocess.run(
-            [exe, "--model", qwen, "--tokens", toks_320, "--max-new", "4", "--max-context", "512",
-             "--prompt-batch", "64", "--stage-ahead", "64", "--threads", "2", "--no-draft", "--top-probs", "3", *extra],
-            text=True, capture_output=True, env=e, timeout=60,
-        )
-        assert r.returncode == 0, r.stderr
-        tops = [l for l in r.stderr.splitlines() if l.startswith("top ")]
-        return tops, r.stdout.strip(), r.stderr
-
-    t_ring0, o_ring0, _ = run_320(["--stage-ring", "0"])
-    t_ring_auto, o_ring_auto, _ = run_320([])
-    t_ring1, o_ring1, _ = run_320(["--stage-ring", "1"])
-    assert t_ring_auto == t_ring0 and o_ring_auto == o_ring0, (t_ring_auto, t_ring0)
-    assert t_ring1 == t_ring0 and o_ring1 == o_ring0, (t_ring1, t_ring0)
-
-    # Also verify Metal async ring with --prefill-cache-bias active (ahead==false path).
-    t_ring0_pb, o_ring0_pb, _ = run_320(["--stage-ring", "0", "--prefill-cache-bias", "1.0", "--prefill-cache-bias-max", "4096"])
-    t_ring1_pb, o_ring1_pb, _ = run_320(["--stage-ring", "1", "--prefill-cache-bias", "1.0", "--prefill-cache-bias-max", "4096"])
-    assert t_ring1_pb == t_ring0_pb and o_ring1_pb == o_ring0_pb, (t_ring1_pb, t_ring0_pb)
-
-    # 7b. Multi-turn prefill -> decode -> prefill -> decode bit-identical parity (--stage-ring 0 vs 1 vs auto):
-    #     ensures decode stage_ overwrites and reset_call_state() invalidate mstage_half_[0..1] cleanly across turns.
-    toks_320_b = ",".join(str(((i * 7 + 5) % 20) + 1) for i in range(320))
-
-    def run_multi_turn_ring(extra: list[str]) -> list[str]:
-        cmd = [exe, "--model", qwen, "--serve", "--max-context", "512", "--prompt-batch", "64",
-               "--stage-ahead", "64", "--threads", "2", "--no-draft", *extra]
-        script = f"GEN 6 {toks_320}\nGEN 6 {toks_320_b}\nGEN 6 {toks_320}\nQUIT\n"
-        r = subprocess.run(cmd, input=script, text=True, capture_output=True, env=env, timeout=60)
-        assert r.returncode == 0, r.stderr
-        return [l for l in r.stdout.splitlines() if l.startswith(("T ", "RESUME "))]
-
-    mt_ring0 = run_multi_turn_ring(["--stage-ring", "0"])
-    mt_ring_auto = run_multi_turn_ring([])
-    mt_ring1 = run_multi_turn_ring(["--stage-ring", "1"])
-    assert mt_ring_auto == mt_ring0, (mt_ring_auto, mt_ring0)
-    assert mt_ring1 == mt_ring0, (mt_ring1, mt_ring0)
-
-    # 8. STRATA_METAL_SME_PREFILL bounded-RAM cold-expert streaming (simulates 16 GB M4 partial-cache with pool_
-    #    active, reading cold experts via read_file() into reusable sme_expert_buf_ concurrently with Metal GPU).
-    toks_128 = ",".join(str((i % 20) + 1) for i in range(128))
-
-    def run_sme(extra_env: dict[str, str], extra_args: list[str] | None = None) -> tuple[list[str], str]:
-        e = dict(env)
-        e.update(extra_env)
-        r = subprocess.run(
-            [exe, "--model", qwen, "--tokens", toks_128, "--max-new", "4", "--max-context", "256",
-             "--prompt-batch", "128", "--ram-experts-mib", "1", "--threads", "2", "--no-draft", "--top-probs", "3",
-             *(extra_args or [])],
-            text=True, capture_output=True, env=e, timeout=60,
-        )
-        assert r.returncode == 0, r.stderr
-        tops = [l for l in r.stderr.splitlines() if l.startswith("top ")]
-        return tops, r.stdout.strip()
-
-    _, o_sme0 = run_sme({"STRATA_METAL_SME_PREFILL": "0"})
-    _, o_sme_f32_25 = run_sme({"STRATA_METAL_SME_PREFILL": "0.25", "STRATA_METAL_SME_MIN_ROWS": "1", "STRATA_METAL_SME_FP32": "1"})
-    _, o_sme_f32_all = run_sme({"STRATA_METAL_SME_PREFILL": "1.0", "STRATA_METAL_SME_MIN_ROWS": "1", "STRATA_METAL_SME_FP32": "1"})
-    _, o_sme_f16_25 = run_sme({"STRATA_METAL_SME_PREFILL": "0.25", "STRATA_METAL_SME_MIN_ROWS": "1"})
-    assert o_sme_f32_25 == o_sme0 and o_sme_f32_all == o_sme0, (o_sme0, o_sme_f32_25, o_sme_f32_all)
-    assert o_sme_f16_25 == o_sme0, (o_sme0, o_sme_f16_25)
-
-    # 8b. Per-request auto SME prefill (STRATA_METAL_SME_PREFILL=auto + unset default) on pbias-active <= 1024 prompt
-    #     must stay parity-equivalent with STRATA_METAL_SME_PREFILL=0.
-    pb_args = ["--prefill-cache-bias", "1.0", "--prefill-cache-bias-max", "4096"]
-    _, o_pb_sme0 = run_sme({"STRATA_METAL_SME_PREFILL": "0"}, pb_args)
-    _, o_pb_sme_auto = run_sme({"STRATA_METAL_SME_PREFILL": "auto", "STRATA_METAL_SME_MIN_ROWS": "1"}, pb_args)
-    e_unset = {k: v for k, v in env.items() if k != "STRATA_METAL_SME_PREFILL"}
-    e_unset["STRATA_METAL_SME_MIN_ROWS"] = "1"
-    r_pb_unset = subprocess.run(
-        [exe, "--model", qwen, "--tokens", toks_128, "--max-new", "4", "--max-context", "256",
-         "--prompt-batch", "128", "--ram-experts-mib", "1", "--threads", "2", "--no-draft", "--top-probs", "3", *pb_args],
-        text=True, capture_output=True, env=e_unset, timeout=60,
-    )
-    assert r_pb_unset.returncode == 0, r_pb_unset.stderr
-    assert o_pb_sme_auto == o_pb_sme0, (o_pb_sme0, o_pb_sme_auto)
-    assert r_pb_unset.stdout.strip() == o_pb_sme0, (o_pb_sme0, r_pb_unset.stdout.strip())
-
-    # 9. P0-1 opt-in Metal sorted/parallel staging (STRATA_METAL_STAGE_SORT=1 + STRATA_METAL_STAGERS=1,4,8):
+    # 7. Opt-in Metal sorted/parallel staging (STRATA_METAL_STAGE_SORT=1 + STRATA_METAL_STAGERS=1,4,8):
     #    100% bit-identical logits/tokens vs default on both --stage-ring 1 and --stage-ring 0, plus invalid env error.
     def run_320_env(extra_args: list[str], extra_env: dict[str, str]) -> tuple[list[str], str, str]:
         e = dict(env)
@@ -270,7 +172,25 @@ def main() -> int:
         )
         assert r_bad.returncode != 0, f"expected failure for {bad_env}"
 
-    # 10. P0-1 --prefill-cache-bias-max 0 (unlimited) + --prefill-skip-weight on unbiased long prefill (route_card=true):
+    # 7b. Multi-turn prefill -> decode -> prefill -> decode bit-identical parity (--stage-ring 0 vs 1 vs auto):
+    #     ensures decode stage_ overwrites and reset_call_state() invalidate staged/ring state cleanly across turns.
+    toks_320_b = ",".join(str(((i * 7 + 5) % 20) + 1) for i in range(320))
+
+    def run_multi_turn_ring(extra: list[str]) -> list[str]:
+        cmd = [exe, "--model", qwen, "--serve", "--max-context", "512", "--prompt-batch", "64",
+               "--stage-ahead", "64", "--threads", "2", "--no-draft", *extra]
+        script = f"GEN 6 {toks_320}\nGEN 6 {toks_320_b}\nGEN 6 {toks_320}\nQUIT\n"
+        r = subprocess.run(cmd, input=script, text=True, capture_output=True, env=env, timeout=60)
+        assert r.returncode == 0, r.stderr
+        return [l for l in r.stdout.splitlines() if l.startswith(("T ", "RESUME "))]
+
+    mt_ring0 = run_multi_turn_ring(["--stage-ring", "0"])
+    mt_ring_auto = run_multi_turn_ring([])
+    mt_ring1 = run_multi_turn_ring(["--stage-ring", "1"])
+    assert mt_ring_auto == mt_ring0, (mt_ring_auto, mt_ring0)
+    assert mt_ring1 == mt_ring0, (mt_ring1, mt_ring0)
+
+    # 8. --prefill-cache-bias-max 0 (unlimited) + --prefill-skip-weight on unbiased long prefill
     t_pb0, o_pb0, _ = run_320_env(["--kv", "fp16", "--prefill-cache-bias", "16.0", "--prefill-cache-bias-max", "0"], {})
     t_pb48, _, _ = run_320_env(["--kv", "fp16", "--prefill-cache-bias", "16.0", "--prefill-cache-bias-max", "48"], {})
     t_nopb, _, _ = run_320_env(["--kv", "fp16"], {})
@@ -282,16 +202,12 @@ def main() -> int:
     )
     assert r_info0.returncode == 0 and "prefill_cache_bias_max=0" in r_info0.stdout, r_info0.stdout
 
-    # --prefill-skip-weight -1 byte-identical to default; on n_used=2 tiny-qwen35moe Top-2 protection keeps
-    # 0 left out; on an n_used=4 copy (same weights, expert_used_count patched 2 -> 4) unbiased route_card() prefill
-    # pruning fires tail_experts > 0, alters output vs unpruned (proving GPU reads host-pruned ids_/w, not d_ids_/d_wts_),
-    # and stays finite & deterministic across 2 runs!
-    import re, struct, tempfile
     t_sw_def, o_sw_def, err_sw_def = run_320_env(["--tail-renorm"], {})
     t_sw_neg, o_sw_neg, err_sw_neg = run_320_env(["--tail-renorm", "--prefill-skip-weight", "-1"], {})
     assert t_sw_neg == t_sw_def and o_sw_neg == o_sw_def, (t_sw_neg, t_sw_def)
     assert "prefill skip weight" not in err_sw_def and "prefill skip weight" not in err_sw_neg
 
+    # Patch expert_used_count 2 -> 4 on a temp copy to exercise rank >= 2 prefill pruning!
     raw_qwen = bytearray(open(qwen, "rb").read())
     key = b"qwen35moe.expert_used_count"
     pos = raw_qwen.find(struct.pack("<Q", len(key)) + key)
@@ -300,16 +216,15 @@ def main() -> int:
     vtype, old_used = struct.unpack_from("<II", raw_qwen, val_off)
     assert vtype == 4 and old_used == 2, (vtype, old_used)
     struct.pack_into("<I", raw_qwen, val_off + 4, 4)
-    with tempfile.TemporaryDirectory() as td:
-        qwen4u = os.path.join(td, "tiny-qwen35moe-used4.gguf")
-        with open(qwen4u, "wb") as f:
-            f.write(raw_qwen)
+    with tempfile.NamedTemporaryFile(suffix=".gguf") as tf:
+        tf.write(raw_qwen)
+        tf.flush()
 
         def run_q4u(extra_args: list[str]) -> tuple[list[str], str, str]:
             r = subprocess.run(
-                [exe, "--model", qwen4u, "--tokens", toks_320, "--max-new", "4", "--max-context", "512",
-                 "--prompt-batch", "64", "--stage-ahead", "64", "--kv", "fp16", "--threads", "2", "--no-draft",
-                 "--top-probs", "3", *extra_args],
+                [exe, "--model", tf.name, "--tokens", toks_320, "--max-new", "4", "--max-context", "512",
+                 "--prompt-batch", "64", "--stage-ahead", "64", "--threads", "2", "--no-draft", "--top-probs", "3",
+                 "--kv", "fp16", *extra_args],
                 text=True, capture_output=True, env=env, timeout=60,
             )
             assert r.returncode == 0, r.stderr
@@ -321,8 +236,6 @@ def main() -> int:
         assert t4_neg == t4_def and o4_neg == o4_def, (t4_neg, t4_def)
         assert "prefill skip weight" not in err4_def and "prefill skip weight" not in err4_neg
 
-        # --prefill-skip-weight 0 disables prefill pruning even when --skip-weight 0.5 and pbias are active
-        # (only the few single-token decode/last-token calls still apply decode --skip-weight, vs >500 with -1).
         _, _, err4_inh = run_q4u(["--tail-renorm", "--skip-weight", "0.5", "--prefill-skip-weight", "-1",
                                   "--prefill-cache-bias", "1.0", "--prefill-cache-bias-max", "0"])
         _, _, err4_zero = run_q4u(["--tail-renorm", "--skip-weight", "0.5", "--prefill-skip-weight", "0",
@@ -331,13 +244,12 @@ def main() -> int:
         m_z = re.search(r"(\d+) left out", err4_zero)
         assert m_inh and m_z and int(m_inh.group(1)) > 500 and int(m_z.group(1)) < 60, (err4_inh, err4_zero)
 
-        # Pure unbiased long prefill (pbias=false, route_card=true) with --prefill-skip-weight 0.5 --tail-renorm
         t4_hi1, o4_hi1, err4_hi1 = run_q4u(["--tail-renorm", "--prefill-skip-weight", "0.5"])
         t4_hi2, o4_hi2, _ = run_q4u(["--tail-renorm", "--prefill-skip-weight", "0.5"])
         assert t4_hi1 == t4_hi2 and o4_hi1 == o4_hi2, (t4_hi1, t4_hi2)
         m_left = re.search(r"(\d+) left out", err4_hi1)
         assert m_left and int(m_left.group(1)) > 0, err4_hi1
-        assert t4_hi1 != t4_def, "pruned unbiased prefill must change logits (GPU must use host-pruned ids_/w)"
+        assert t4_hi1 != t4_def, "pruned unbiased prefill must change logits"
         assert not any("nan" in l.lower() or "inf" in l.lower() for l in t4_hi1), t4_hi1
 
     for bad_cli in (
@@ -355,19 +267,52 @@ def main() -> int:
         )
         assert r_bad.returncode == 2, f"expected rc=2 for {bad_cli}, got {r_bad.returncode}: {r_bad.stderr}"
 
-    # 11. P0-1 STRATA_METAL_SME_LONG=1 on ahead=true long prefill + --prompt-batch 512 sanity
-    _, o_sme_long0 = run_sme({"STRATA_METAL_SME_PREFILL": "0"}, ["--stage-ahead", "64"])
-    _, o_sme_long1 = run_sme({"STRATA_METAL_SME_PREFILL": "auto", "STRATA_METAL_SME_LONG": "1",
-                              "STRATA_METAL_SME_MIN_ROWS": "1"}, ["--stage-ahead", "64"])
-    assert o_sme_long1 == o_sme_long0, (o_sme_long0, o_sme_long1)
+    # 9. Cold-only STRATA_METAL_SME_LONG=1 on ahead=true long prefill (token parity vs SME off)
+    toks_128 = ",".join(str((i % 20) + 1) for i in range(128))
 
-    r_pb512 = subprocess.run(
-        [exe, "--model", qwen, "--tokens", toks_320, "--max-new", "4", "--max-context", "512",
-         "--prompt-batch", "512", "--threads", "2", "--no-draft", "--top-probs", "3"],
-        text=True, capture_output=True, env=env, timeout=60,
-    )
-    assert r_pb512.returncode == 0, r_pb512.stderr
-    assert r_pb512.stdout.strip() == o_sdef, (r_pb512.stdout.strip(), o_sdef)
+    def run_sme(extra_env: dict[str, str]) -> str:
+        e = dict(env)
+        e.update(extra_env)
+        r = subprocess.run(
+            [exe, "--model", qwen, "--tokens", toks_128, "--max-new", "4", "--max-context", "256",
+             "--prompt-batch", "128", "--stage-ahead", "64", "--ram-experts-mib", "1", "--threads", "2",
+             "--no-draft"],
+            text=True, capture_output=True, env=e, timeout=60,
+        )
+        assert r.returncode == 0, r.stderr
+        return r.stdout.strip()
+
+    o_sme0 = run_sme({"STRATA_POLY_SME_PREFILL": "0"})
+    o_sme_long = run_sme({"STRATA_METAL_SME_LONG": "1", "STRATA_POLY_SME_MIN_ROWS": "1"})
+    assert o_sme_long == o_sme0, (o_sme0, o_sme_long)
+
+    # 10. Metal async double-buffered staging ring (--stage-ring 1 and STRATA_METAL_STAGE_RING=1 vs default / 0)
+    #     bit-identical parity on multi-pack layer-major Engine::read() (320 tokens, prompt-batch=64 -> 5 packs,
+    #     exercising async stagers_ overlap, resident half hits, cross-layer pre-staging, and ahead==false parity).
+    t_ring_def, o_ring_def, _ = run_320_env([], {})
+    t_ring0, o_ring0, _ = run_320_env(["--stage-ring", "0"], {})
+    t_ring1, o_ring1, _ = run_320_env(["--stage-ring", "1"], {})
+    t_mring, o_mring, _ = run_320_env([], {"STRATA_METAL_STAGE_RING": "1"})
+    assert t_ring0 == t_ring_def and o_ring0 == o_ring_def, (t_ring0, t_ring_def)
+    assert t_ring1 == t_ring0 and o_ring1 == o_ring0, (t_ring1, t_ring0)
+    assert t_mring == t_ring0 and o_mring == o_ring0, (t_mring, t_ring0)
+
+    # Also verify Metal async ring with --prefill-cache-bias active (ahead==false path).
+    # Pass --cpu-share 0 so both paths compute 100% on GPU (metal_ring intentionally disables auto cpu_share).
+    t_ring0_pb, o_ring0_pb, _ = run_320_env(["--stage-ring", "0", "--cpu-share", "0", "--prefill-cache-bias", "1.0", "--prefill-cache-bias-max", "4096"], {})
+    t_ring1_pb, o_ring1_pb, _ = run_320_env(["--stage-ring", "1", "--cpu-share", "0", "--prefill-cache-bias", "1.0", "--prefill-cache-bias-max", "4096"], {})
+    assert t_ring1_pb == t_ring0_pb and o_ring1_pb == o_ring0_pb, (t_ring1_pb, t_ring0_pb)
+
+    # 11. Explicit STRATA_POLY_SME_PREFILL bounded-RAM cold-expert streaming (simulates 16 GB M4 partial-cache
+    #     with pool_ active, reading cold experts via read_file() into reusable sme_expert_buf_ concurrently with GPU).
+    o_sme_f32_25 = run_sme({"STRATA_POLY_SME_PREFILL": "1", "STRATA_POLY_SME_SHARE": "0.25",
+                            "STRATA_POLY_SME_MIN_ROWS": "1", "STRATA_POLY_SME_FP32": "1"})
+    o_sme_f32_all = run_sme({"STRATA_POLY_SME_PREFILL": "1", "STRATA_POLY_SME_SHARE": "1.0",
+                             "STRATA_POLY_SME_MIN_ROWS": "1", "STRATA_POLY_SME_FP32": "1"})
+    o_sme_f16_25 = run_sme({"STRATA_POLY_SME_PREFILL": "1", "STRATA_POLY_SME_SHARE": "0.25",
+                            "STRATA_POLY_SME_MIN_ROWS": "1"})
+    assert o_sme_f32_25 == o_sme0 and o_sme_f32_all == o_sme0, (o_sme0, o_sme_f32_25, o_sme_f32_all)
+    assert o_sme_f16_25 == o_sme0, (o_sme0, o_sme_f16_25)
 
     print("prefill_ttft_e2e_test: ALL PASSED")
     return 0

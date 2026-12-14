@@ -24,6 +24,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -87,7 +88,7 @@ struct JsonVal {
     int64_t i64 = 0;
     std::string str;
     std::vector<JsonVal> arr;
-    std::unordered_map<std::string, JsonVal> obj;
+    std::map<std::string, JsonVal> obj;
 
     const JsonVal* get(const std::string& k) const {
         if (type != kObj) return nullptr;
@@ -413,7 +414,6 @@ struct DFlash2Drafter::Impl {
     bool graphs_on = true;
     int device = -1;
     uint64_t vram = 0;
-    uint64_t head_vram = 0;
     int ndraft = 7;
 
     uint8_t* blob = nullptr;
@@ -441,6 +441,7 @@ struct DFlash2Drafter::Impl {
     int64_t n_dvocab = 0;
     float head_scale = 1.0f;
     int32_t* dvocab = nullptr;
+    uint8_t* dhead = nullptr;
 
     cudaStream_t cs = nullptr;
     cudaStream_t commit_cs = nullptr;
@@ -471,6 +472,12 @@ struct DFlash2Drafter::Impl {
     float* out_prob = nullptr;
     int32_t* h_acc = nullptr;
     int32_t* d_acc = nullptr;
+    bool tree_on = false;
+    float tree_temp = 1.0f;
+    float tree_decay = 0.96f;
+    int tree_max_width = 4;
+    PolyTreeSpec* h_tree = nullptr;
+    PolyTreeSpec* d_tree = nullptr;
 
     float* landing = nullptr;
     float* kring[8] = {};
@@ -552,12 +559,14 @@ struct DFlash2Drafter::Impl {
         fr(mask_emb_dev); mask_emb_dev = nullptr;
         if (h_anchor_emb) { cudaFreeHost(h_anchor_emb); h_anchor_emb = nullptr; m_anchor_emb = nullptr; }
         fr(dvocab); dvocab = nullptr;
+        fr(dhead); dhead = nullptr;
         fr(d_meta); d_meta = nullptr;
         if (h_meta) { cudaFreeHost(h_meta); h_meta = nullptr; m_meta = nullptr; }
         fr(d_cmeta); d_cmeta = nullptr;
         if (h_cmeta) { cudaFreeHost(h_cmeta); h_cmeta = nullptr; m_cmeta = nullptr; }
         if (h_out) { cudaFreeHost(h_out); h_out = nullptr; out_tok = nullptr; out_prob = nullptr; }
         if (h_acc) { cudaFreeHost(h_acc); h_acc = nullptr; d_acc = nullptr; }
+        if (h_tree) { cudaFreeHost(h_tree); h_tree = nullptr; d_tree = nullptr; }
         fr(landing); landing = nullptr;
         for (int l = 0; l < 8; ++l) {
             fr(kring[l]); kring[l] = nullptr;
@@ -592,7 +601,6 @@ struct DFlash2Drafter::Impl {
         bound_head = false;
         device = -1;
         vram = 0;
-        head_vram = 0;
     }
 
     ~Impl() { release_all(); }
@@ -795,10 +803,16 @@ struct DFlash2Drafter::Impl {
             sizes[10] = size_t(ncols) * size_t(nb) * 4u;
         }
 
+        static const bool df2_mma = [] {
+            const char* v = std::getenv("STRATA_METAL_DF2_MMA");
+            if (v != nullptr && *v) return std::strcmp(v, "1") == 0;
+            gpu::DeviceProp p{};
+            return gpu::get_device_properties(&p, 0) == gpu::kSuccess && std::string_view(p.gcnArchName) == "apple10";
+        }();
         const char* kname = fmt == WeightQuant::kBF16 ? "df2_gemm_bf16"
                             : (fmt == WeightQuant::kQ4_0 ? "df2_gemm_q4" : "df2_gemm_q8");
         uint32_t rows_per_tg = 4u;
-        if (fmt == WeightQuant::kQ8_0 && gpu::metal::optimize() && ncols >= 4 && ncols <= 8 &&
+        if (df2_mma && fmt == WeightQuant::kQ8_0 && gpu::metal::optimize() && ncols >= 4 && ncols <= 8 &&
             (n_in & 255) == 0 && total_rows >= 1024) {
             bool all_mult8 = true;
             for (int i = 0; i < n_mats; ++i) {
@@ -1083,28 +1097,14 @@ struct DFlash2Drafter::Impl {
             }
 
             if (head_type == 0u) {
-                if (dvocab) {
-                    gemv_f32_indexed(static_cast<const float*>(head_w), dvocab, mask_rows, logits, N, (int) n_dvocab,
-                                     ndraft, st);
-                } else {
-                    gemv_f32(static_cast<const float*>(head_w), mask_rows, logits, N, (int) n_dvocab, (int) n_dvocab,
-                             ndraft, st);
-                }
+                gemv_f32(static_cast<const float*>(head_w), mask_rows, logits, N, (int) n_dvocab, (int) n_dvocab,
+                         ndraft, st);
             } else if (head_type == 30u) {
-                if (dvocab) {
-                    gemv_bf16_indexed(static_cast<const uint16_t*>(head_w), dvocab, mask_rows, logits, N,
-                                      (int) n_dvocab, ndraft, st);
-                } else {
-                    gemv_bf16(static_cast<const uint16_t*>(head_w), mask_rows, logits, N, (int) n_dvocab,
-                              (int) n_dvocab, ndraft, st);
-                }
+                gemv_bf16(static_cast<const uint16_t*>(head_w), mask_rows, logits, N, (int) n_dvocab, (int) n_dvocab,
+                          ndraft, st);
             } else {
                 kernels::native_quantize_q8_1(mask_rows, xq_head, N, ndraft, st);
-                if (dvocab) {
-                    mmvq_indexed((int) head_type, head_w, dvocab, xq_head, logits, N, (int) n_dvocab, ndraft, st);
-                } else {
-                    kernels::native_mmvq((int) head_type, head_w, xq_head, logits, N, (int) n_dvocab, ndraft, st);
-                }
+                kernels::native_mmvq((int) head_type, head_w, xq_head, logits, N, (int) n_dvocab, ndraft, st);
             }
             if (head_scale != 1.0f) axpy(logits, head_scale, logits, (int) (ndraft * n_dvocab), false, st);
 
@@ -1153,17 +1153,35 @@ struct DFlash2Drafter::Impl {
                 a.f[1] = cfg.logit_softcap;
                 const size_t cb_b = cb_q4 ? size_t(cfg.vocab_size) * size_t(cfg.selector_rank >> 5) * 18u
                                           : size_t(cfg.vocab_size) * size_t(cfg.selector_rank) * 2u;
-                const gpu::metal::Access modes[8] = {
-                    gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
-                    gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
-                    gpu::metal::Access::W, gpu::metal::Access::W};
-                const size_t sizes[8] = {
-                    size_t(ndraft) * size_t(cfg.selector_rank) * 4u,
-                    size_t(ndraft) * size_t(kTopK) * 4u,
-                    size_t(ndraft) * size_t(kTopK) * 4u,
-                    cb_b, cb_b, 4u, 64u, 64u};
-                run_df2(cb_q4 ? "df2_select_q4" : "df2_select_bf16", a, st, {1, 1, 1}, 256,
-                        {a.p, 8, true, nullptr, modes, sizes});
+                if (tree_on && d_tree) {
+                    a.p[8] = d_tree;
+                    a.n[2] = tree_max_width;
+                    a.f[2] = tree_temp;
+                    a.f[3] = tree_decay;
+                    const gpu::metal::Access modes[9] = {
+                        gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+                        gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+                        gpu::metal::Access::W, gpu::metal::Access::W, gpu::metal::Access::W};
+                    const size_t sizes[9] = {
+                        size_t(ndraft) * size_t(cfg.selector_rank) * 4u,
+                        size_t(ndraft) * size_t(kTopK) * 4u,
+                        size_t(ndraft) * size_t(kTopK) * 4u,
+                        cb_b, cb_b, 4u, 64u, 64u, sizeof(PolyTreeSpec)};
+                    run_df2(cb_q4 ? "df2_select_tree_q4" : "df2_select_tree_bf16", a, st, {1, 1, 1}, 256,
+                            {a.p, 9, true, nullptr, modes, sizes});
+                } else {
+                    const gpu::metal::Access modes[8] = {
+                        gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+                        gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+                        gpu::metal::Access::W, gpu::metal::Access::W};
+                    const size_t sizes[8] = {
+                        size_t(ndraft) * size_t(cfg.selector_rank) * 4u,
+                        size_t(ndraft) * size_t(kTopK) * 4u,
+                        size_t(ndraft) * size_t(kTopK) * 4u,
+                        cb_b, cb_b, 4u, 64u, 64u};
+                    run_df2(cb_q4 ? "df2_select_q4" : "df2_select_bf16", a, st, {1, 1, 1}, 256,
+                            {a.p, 8, true, nullptr, modes, sizes});
+                }
             }
         } catch (const std::exception& e) {
             err = e.what();
@@ -1821,6 +1839,14 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
     }
     impl_->h_acc = static_cast<int32_t*>(hd);
     impl_->d_acc = static_cast<int32_t*>(dd);
+    if (!alloc_mapped(sizeof(PolyTreeSpec), &hd, &dd)) {
+        err = "dflash2_poly: mapped tree allocation failed";
+        impl_->release_all();
+        return false;
+    }
+    impl_->h_tree = static_cast<PolyTreeSpec*>(hd);
+    impl_->d_tree = static_cast<PolyTreeSpec*>(dd);
+    fill_linear_poly_tree(*impl_->h_tree, C.block_size);
 
     impl_->rt_blk = impl_->rt_ctx + B * 128;
     impl_->ndraft = C.block_size - 1;
@@ -1954,52 +1980,67 @@ bool DFlash2Drafter::bind_head(const void* head_w_dev, uint32_t head_type, int64
         return false;
     }
 
+    impl_->drop_graphs();
+    if (impl_->dvocab) { cudaFree(impl_->dvocab); impl_->dvocab = nullptr; }
+    if (impl_->dhead) { cudaFree(impl_->dhead); impl_->dhead = nullptr; }
+    if (impl_->logits) { cudaFree(impl_->logits); impl_->logits = nullptr; }
+
+    const int N = impl_->cfg.hidden_size;
+    const void* active_head = head_w_dev;
+    int64_t active_rows = head_rows;
+
     if (!draft_vocab.empty()) {
+        const size_t row_bytes = (head_type == 0u)    ? ((size_t) N * 4u)
+                                 : (head_type == 30u) ? ((size_t) N * 2u)
+                                                      : kernels::native_mmvq_weight_bytes((int) head_type, N, 1);
         for (int32_t id : draft_vocab) {
             if (id < 0 || id >= head_rows) {
                 err = "dflash2_poly: draft_vocab id out of range";
                 return false;
             }
         }
+        const size_t dv_bytes = draft_vocab.size() * sizeof(int32_t);
+        const size_t dh_bytes = draft_vocab.size() * row_bytes;
+        if (cudaMalloc((void**) &impl_->dvocab, dv_bytes) != cudaSuccess ||
+            cudaMalloc((void**) &impl_->dhead, dh_bytes) != cudaSuccess) {
+            if (impl_->dvocab) { cudaFree(impl_->dvocab); impl_->dvocab = nullptr; }
+            if (impl_->dhead) { cudaFree(impl_->dhead); impl_->dhead = nullptr; }
+            err = "dflash2_poly: draft head subset does not fit in VRAM";
+            return false;
+        }
+        cudaMemcpy(impl_->dvocab, draft_vocab.data(), dv_bytes, cudaMemcpyHostToDevice);
+        try {
+            Df2Args a;
+            a.p[0] = head_w_dev;
+            a.p[1] = impl_->dvocab;
+            a.p[2] = impl_->dhead;
+            a.i64[0] = (int64_t) row_bytes;
+            a.i64[1] = (int64_t) draft_vocab.size();
+            const gpu::metal::Access m[3] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W};
+            const size_t sz[3] = {0u, dv_bytes, dh_bytes};
+            run_df2("df2_gather_rows", a, impl_->cs, {uint32_t(draft_vocab.size()), 1, 1}, 256,
+                    {a.p, 3, true, nullptr, m, sz});
+            cudaStreamSynchronize(impl_->cs);
+        } catch (const std::exception& ex) {
+            err = std::string("dflash2_poly: draft head gather failed: ") + ex.what();
+            return false;
+        }
+        impl_->vram += dv_bytes + dh_bytes;
+        active_head = impl_->dhead;
+        active_rows = (int64_t) draft_vocab.size();
     }
-    const int64_t active_rows = !draft_vocab.empty() ? (int64_t) draft_vocab.size() : head_rows;
+
     if ((active_rows + kTopBlocks - 1) / kTopBlocks > kTopChunkMax) {
         err = "dflash2_poly: head_rows exceeds top-k capacity";
         return false;
     }
-
-    impl_->drop_graphs();
-    impl_->bound_head = false;
-    impl_->vram -= impl_->head_vram;
-    impl_->head_vram = 0;
-    if (impl_->dvocab) { cudaFree(impl_->dvocab); impl_->dvocab = nullptr; }
-    if (impl_->logits) { cudaFree(impl_->logits); impl_->logits = nullptr; }
-
-    size_t dv_bytes = 0;
-    if (!draft_vocab.empty()) {
-        dv_bytes = draft_vocab.size() * sizeof(int32_t);
-        if (cudaMalloc((void**) &impl_->dvocab, dv_bytes) != cudaSuccess) {
-            impl_->dvocab = nullptr;
-            err = "dflash2_poly: draft vocab index table does not fit in VRAM";
-            return false;
-        }
-        if (cudaMemcpy(impl_->dvocab, draft_vocab.data(), dv_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
-            cudaFree(impl_->dvocab);
-            impl_->dvocab = nullptr;
-            err = "dflash2_poly: failed uploading draft vocab index table";
-            return false;
-        }
-    }
-
     const size_t logits_bytes = (size_t) kMaxDrafts * (size_t) active_rows * sizeof(float);
     if (cudaMalloc((void**) &impl_->logits, logits_bytes) != cudaSuccess) {
-        if (impl_->dvocab) { cudaFree(impl_->dvocab); impl_->dvocab = nullptr; }
         err = "dflash2_poly: failed allocating draft logits buffer";
         return false;
     }
-    impl_->head_vram = dv_bytes + logits_bytes;
-    impl_->vram += impl_->head_vram;
-    impl_->head_w = head_w_dev;
+    impl_->vram += logits_bytes;
+    impl_->head_w = active_head;
     impl_->head_type = head_type;
     impl_->n_dvocab = active_rows;
     impl_->head_scale = head_scale;
@@ -2411,6 +2452,29 @@ void DFlash2Drafter::set_max_drafts(int n) {
 }
 
 int DFlash2Drafter::max_drafts() const { return impl_->ndraft; }
+
+void DFlash2Drafter::set_tree_mode(bool on, float temp, float depth_decay, int max_width) {
+    temp = std::clamp(temp, 0.05f, 4.0f);
+    depth_decay = std::clamp(depth_decay, 0.50f, 1.0f);
+    max_width = std::clamp(max_width, 1, 7);
+    if (impl_->tree_on == on && impl_->tree_temp == temp && impl_->tree_decay == depth_decay &&
+        impl_->tree_max_width == max_width)
+        return;
+    if (impl_->device >= 0) {
+        if (impl_->cs) cudaStreamSynchronize(impl_->cs);
+        impl_->drop_graphs();
+    }
+    impl_->tree_on = on;
+    impl_->tree_temp = temp;
+    impl_->tree_decay = depth_decay;
+    impl_->tree_max_width = max_width;
+}
+
+bool DFlash2Drafter::tree_mode() const { return impl_->tree_on; }
+
+const PolyTreeSpec* DFlash2Drafter::last_tree() const {
+    return (impl_->tree_on && impl_->h_tree) ? impl_->h_tree : nullptr;
+}
 
 void DFlash2Drafter::set_graphs_enabled(bool on) {
     if (impl_->graphs_on == on) return;

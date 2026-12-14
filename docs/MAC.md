@@ -3,7 +3,7 @@
 This page is for people with an Apple Silicon Mac (M1 or newer). PolyStrata runs there on its own Metal engine: the NVIDIA kernels
 are replaced by Metal ones (`engine/metal/`), and the host code and the server are the PC's. Intel Macs cannot run it.
 
-> **On this page:** [What you need](#what-you-need) · [Qwen4 & Linger](#qwen4-35b-a3b-and-run-qwen4sh) · [Install](#install) · [Defaults](#defaults-and-options) ·
+> **On this page:** [What you need](#what-you-need) · [Install](#install) · [Defaults](#defaults-and-options) ·
 > [Gyro](#gyro-s-and-gyro-m-agentionais-trellis-experts) · [Measured](#measured-m5-max-128-gb) · [Limits](#limits-this-version) ·
 > [Switches](#switches) · [How it works](#how-it-works) · [History](#history--older-measurements)
 
@@ -124,19 +124,12 @@ Compatible Qwen35MoE models automatically use Q8 KV caching. No optimization fla
   `--no-metal-optimize` disables it.
 - `--metal-memory balanced` (the default) grows KV buffers in 4,096-token steps, with 1,024 tokens ahead,
   up to the selected context, and budgets expert copies against available unified memory.
-  It keeps 4 GiB of host-memory headroom in addition to the GPU reserve. On macOS, the budget also reads
-  compressed memory (`compressor_page_count`) and active swap (`vm.swapusage`): when `wired + compressor`
-  passes 55% of RAM or swap reaches 2 GiB, availability falls back to conservative file-backed free memory;
-  when `wired + compressor` passes 50% or swap reaches 2 GiB, expert-cache growth pauses so the cache does
-  not grow into swap. On 24 GiB and smaller Macs, active swap of 4 GiB or more smoothly lowers the
-  working-set cap to keep Metal buffers resident. Shrinking uses 512 MiB hysteresis so small memory dips
-  do not trigger multi-gigabyte SSD cache reload cycles between turns. Under host RAM pressure (below
-  `--conversation-cache-min-free-mib`, high swap, or right after a host-RAM shrink), `pool_reseed()` skips
-  synchronous SSD expert reseeding so the first token does not stall. On a clean Mac (swap under 2 GiB),
-  the full VRAM expert budget is unchanged. Expert-cache growth waits for two request-boundary observations
-  with at least 512 MiB extra headroom after the 256 MiB refill cushion. Warming prioritizes uncached experts
-  and stops under pressure. Audited kernels declare the buffers each submission needs; unaudited paths retain
-  conservative residency. `--metal-memory legacy` selects the original allocation policy.
+  It keeps 4 GiB of host-memory headroom in addition to the GPU reserve. Expert-cache growth waits
+  for two request-boundary observations with at least 512 MiB extra headroom after the
+  256 MiB refill cushion. Warming prioritizes
+  uncached experts and stops under pressure. Audited kernels declare the buffers each submission
+  needs; unaudited paths retain conservative residency.
+  `--metal-memory legacy` selects the original allocation policy.
 - Automatic KV selection uses Q8 when the model is Qwen35MoE with compatible head geometry,
   otherwise FP16. `--poly-kv q8_0` explicitly selects Q8; `--poly-kv fp16` selects FP16.
   Direct engine launches use `--kv` for these overrides.
@@ -164,118 +157,48 @@ capacity. A frozen expert split is never resized to make room for KV growth.
 
 ### Qwen4-35B-A3B and `run-qwen4.sh`
 
-For agent and chat apps such as Linger, `terminal/tools/run-qwen4.sh` launches `Qwen4-35B-A3B` on Apple
-Silicon with one command and chooses the memory tier from your Mac's unified memory automatically:
+`terminal/tools/run-qwen4.sh` starts `Qwen4-35B-A3B` on a Mac with one command, for chat and agent apps such as Linger.
+It reads how much unified memory the Mac has and picks the settings for it:
 
 ```sh
 ./terminal/tools/run-qwen4.sh --model ~/models/qwen4-gsq-rco-iq3_xxs --mode linger
 ```
 
-Add `--dry-run` to print the detected RAM tier and generated server config without writing files or
-starting the server. Every automatic setting can be overridden with explicit flags (`--batch`, `--context`,
-`--mode linger-batch2`, `--lossless`, `--force-fast`, `--snap-dtype`, `--shared-prefix-mib`, `--save-profile`).
+`--dry-run` prints the chosen tier, the server's config and the engine's options, and writes and starts nothing.
+`--help` lists every option. The launcher is opt-in: setup does not use it.
 
-| Unified memory (`--mode linger`) | Effective mode | Context | Slots | KV cache & snapshots | Approximations & caches |
-| --- | --- | --- | --- | --- | --- |
-| `<= 18 GB` (16 / 18 GB Mac) | `linger-compact-batch2` | 24,576 | 2 | BasinKV QSA (`wht_int4` / `q8_0` / `sphere`, pool 256 MiB), `--snap-dtype fp16` | Fast partial-cache flags (`--prefill-cache-bias-max 2048`, `--consensus-bias 0.8`, `--batch-mtp auto`, `--swap-adaptive`), 512 MiB conv cache, 512 MiB shared prefix, `parallel: 2`, `max_active_decode: 2`, `decode_quantum: 8`, `effort_position: "end"`, `reasoning_budget_tokens: 0` (uses `answer_room`; `--reasoning-budget <N>` opt-in) |
-| `19–47 GB` (24 / 32 / 36 GB Mac) | `linger-batch2` | 32,768 | 2 | BasinKV QSA (`wht_int4` / `q8_0` / `sphere`, pool 512 MiB at 24 GB, 768 MiB at 32–36 GB), `--snap-dtype fp16` | Same + 1,024 MiB conv cache, 512 MiB shared prefix (`--swap-adaptive` auto-on at `<= 24 GB`) |
-| `>= 48 GB` (48 / 64 / 128 GB Mac) | `linger-lossless-batch2` | 32,768 | 2 | `--kv q8_0` (lossless), FP32 snapshots | **100% lossless** (no requant, skip or cache-bias), `--batch-mtp auto`, 1,024 MiB conv cache, 1,024 MiB shared prefix, `effort_position: "end"`, `reasoning_budget_tokens: 0` (uses `answer_room`; `--reasoning-budget <N>` opt-in) |
+What `--mode linger` picks:
 
-Every unified-memory tier defaults to real 2-slot concurrency so foreground chat does not wait behind a
-background `model_invoke` or second agent decode. On 16–18 GB Macs, the default uses compact 24K BasinKV
-(`pool 256 MiB`, well above the 12 MiB minimum floor) and trims the conversation cache to 512 MiB to keep
-macOS swap headroom comfortable. Pass `--mode linger --batch 1` on any Mac to switch to 1-slot `--kv q8_0`
-(24K + 1,024 MiB conversation cache on `<= 18 GB`, no BasinKV flags) for maximum single-stream speed, or
-`--mode linger-batch2` for full 32K BasinKV (`pool 320 MiB` on `<= 18 GB`). The 24–36 GB and 48+ GB tiers
-are sized from the 16 GB measurements and unified-memory headroom rules and have not been benchmarked
-separately on 24–128 GB hardware yet.
+| Unified memory | Context | Slots | Attention cache | Speed-ups that change answers |
+| --- | --- | --- | --- | --- |
+| 18 GB or less | 24,576 | 2 | BasinKV with QSA (pool 256 MiB), fp16 snapshots | on |
+| 19 to 47 GB | 32,768 | 2 | BasinKV with QSA (pool 512 MiB at 24 GB or less, else 768), fp16 snapshots | on |
+| 48 to 95 GB | 65,536 | 4 | whole Q8_0 cache in memory (`--kv-whole --kv q8_0`) | off |
+| 96 GB or more | 131,072 | 8 | whole Q8_0 cache in memory (`--kv-whole --kv q8_0`) | off |
 
-**Measured on:** 16 GB Apple M4, `Qwen4-35B-A3B GSQ-RCO-IQ3_XXS`, Metal `strata-poly` (portable arm64
-Release build, 0 `i8mm`/`sme` binary opcodes):
+Below 32 GB the launcher also reads the PLE table straight from disk (`--ple-direct`), reads prompts 256 tokens at a
+time and passes `--defer-rank 0`; it passes `--partial-window 4` at 24 GB or less with the speed-ups on, and
+`--window 2` otherwise. From 32 GB it maps the PLE table
+(`--ple-mmap`), reads 1,024 prompt tokens at a time and leaves the window to the engine. The tiers of 24 GB and more
+were sized from the memory rules, not measured on those Macs.
 
-| Workload | Earlier single-buffered (`19ac538` 24K) | 24K 1-slot (`--mode linger --batch 1`) | 32K 2-slot BasinKV (`--mode linger-batch2`, pool 320) |
-| --- | --- | --- | --- |
-| Routed experts in VRAM | 4,926–4,927 / 10,496 (5.3 GiB) | **4,955–4,957 / 10,496 (5.4 GiB)** | 4,393 / 10,496 (4.7 GiB) |
-| Process footprint (`top`) | 7.35–7.78 GiB | **7.01–7.39 GiB** | 6.66–6.96 GiB |
-| `shared_prefix` disk save (request thread) | 787–1,546 ms (synchronous) | **0.04–1.62 ms** (async write 3.1–5.7 s, 260–271 MiB) | 12.48–13.78 ms (CoW copy; async 1.2–8.1 s, 233–240 MiB) |
-| Restart prefix reload (4,904 tok) | — | **342 ms disk + 77 ms restore (~0.42 s)** | — |
-| Cold 4,262-tok prompt | 34.8 s (121.1 tok/s, 4,217 tok) | **29.16 s (146.2 tok/s)** (`STAGE_RING=1` auto) vs 68.15 s (62.5 tok/s) (`=0`) | 57.85 s (73.7 tok/s) |
-| Incremental ~406-tok prompt (`pbias`) | 3.79 s (107.1 tok/s) | **3.19 s (127.4 tok/s)** (`SME=0`); **2.61 s (155.3 tok/s)** (`SME=0.15`) | 2.86 s (152.5 tok/s, 436 tok) |
-| Short 29–30-tok probe | 0.59 s warm / 2.05 s cold | **0.55–0.97 s** | 0.69 s warm / 3.80 s cold |
-| Single-stream decode (128 tok, zh) | ~20–29 tok/s | **20.2 tok/s** (29.8 tok/s after disk-prefix restore) | 18.6 tok/s (22.9 tok/s on Linger Turn 2) |
-| Concurrent BG + FG decode | serialized (1 slot) | serialized (1 slot) | FG finished **+28.91 s** ahead of BG (prefill stays non-preemptive) |
+Options that change the choice: `--batch N` (0 or 1: one slot), `--context N`, `--prompt-batch N`, `--window N`,
+`--ple-direct` / `--ple-mmap`, `--basinkv` (BasinKV on any Mac), `--lossless` (no speed-ups that change answers),
+`--force-fast` (the speed-ups on 48 GB and more too), `--dflash2 PATH` (the DFlash2 drafter; one slot unless `--batch`
+is given), `--mmproj PATH` (pictures, with `strata-vision` next to `strata-poly` or `POLYSTRATA_VISION_BIN`),
+`--snap-dtype`, `--conv-cache-mib`, `--shared-prefix-mib`, `--reasoning-budget` and `--trace` (TTRACE events for
+`GET /v1/trace`). `--mode multi`, `linger-batch2`, `single` and `single-lossless` are fixed presets; `--help` says
+what each one passes.
 
-Key Apple Silicon `strata-poly` and server controls behind these numbers:
+The launcher sets `STRATA_METAL_IQ3S_K1=1`, `STRATA_NEON_DOT_ROWS=1` and `STRATA_METAL_GR_FUSED=1` in every mode, and
+`STRATA_METAL_STAGE_SORT=1` and `STRATA_METAL_STAGERS=8` in the two Linger modes. Set any of them to `0` before
+starting to turn it off. Before it starts the server, it builds the optional `_fast_stream` extension when the Mac has
+a C compiler (`terminal/serve/build_fast_stream.py`); without one, the server streams through plain Python as before.
+A `strata-poly` that does not know `--basinkv-pool-mib` gets the BasinKV options without it.
 
-- **Async double-buffered prompt staging (`--stage-ring 0|1`, `STRATA_POLY_STAGE_RING`):** Automatic (on by
-  default on Metal with `--metal-optimize`; off on CUDA, HIP and SYCL). Splits the existing 128 MiB staging
-  buffer into two halves so a background thread stages the next layer's experts while the GPU runs, paired
-  with async `blk.1` PLE prefetch. On the 16 GB M4 above, cold 4,262-token prompt reading is **2.34x faster**
-  than `--stage-ring 0` (29.16 s vs 68.15 s) with zero VRAM expert loss.
-- **Automatic M4+ SME2 short-prompt boost (`STRATA_METAL_SME_PREFILL=auto|0|1|<share>`):** Default `auto`
-  checks `hw.optional.arm.FEAT_SME` at runtime (M4 and newer enable it via Apple Accelerate BNNS; M1–M3
-  leave it off; the binary contains zero `sme` instructions). In `auto` mode (`share=0.15`), SME2 runs only
-  on `--prefill-cache-bias` incremental reads of 24 to 1,024 tokens when read-ahead is off, allocating its
-  small host scratch lazily so VRAM expert count stays intact. On the 16 GB M4, `0.15` sped up a 406-token
-  incremental read by **+22%** (3.19 s to 2.61 s), while forcing it on a cold 4,262-token read slowed that
-  prompt to 48.71 s because CPU file reads competed with async staging. Set `=0` to disable or a fraction
-  like `=0.25` to force it on every prompt.
-- **Adaptive wider window on partial-cache Macs (`--partial-window N`, `0` = off, `3..8`):** Opt-in. On
-  partial-cache Metal unified memory, `--window` defaults to `2` to keep snapshot memory and CPU misses low.
-  `--partial-window N` widens the verify window to `N` (clamped to `4` on non-spread recurrent models) so
-  conversation repeats (`--lookup`, on by default) can speculate up to `N` tokens while MTP drafting starts
-  at `2` per answer, widens toward `min(N, 4)` after consecutive full accepts, and backs off to `2` if
-  acceptance drops or CPU cold-expert misses spike. On Qwen4-35B-A3B, widening from 1 to 3 snapshots uses
-  ~126 MiB more unified memory in `f32` (~63 MiB with `--snap-dtype fp16`, which is recommended alongside
-  `--partial-window`) out of the expert cache budget.
-- **FP16 rollback snapshots (`--snap-dtype f32|fp16|bf16`):** Enabled as `fp16` by default in `<= 24 GiB`
-  Qwen4 presets (and `< 48 GiB` 2-slot batch modes) whenever `--shared-prefix-mib` or
-  `--conversation-cache-mib` is active. Cuts speculative GDN rollback snapshot VRAM by ~31 MiB (+29 VRAM
-  experts on 16 GB M4) and promotes automatically to `bf16` if recurrent values exceed 65,504. Disk
-  `shared_prefix` files stay FP32 (~260–271 MiB) for lossless checkpoint resume.
-- **Prefill cache-bias cap (`--prefill-cache-bias-max N`, 32–4096):** Default `2048` in 16–24 GB Qwen4 fast
-  presets and `run-qwen4.sh`. Avoids the 256-token drop-off where a 383-token turn previously fell to
-  14.2 tok/s on 16 GB M4.
-- **Async shared-prefix persistence (`--shared-prefix-mib`, `--shared-prefix-dir`, `--conversation-cache-mib`):**
-  Shared prefixes write on a single background thread with deduplication and atomic rename, dropping
-  request-thread save time on 16 GB M4 from 787–1,546 ms to 0.04–1.62 ms (24K). Repeated `pin_current()`
-  pins of an unchanged prefix are idempotent and skip redundant work. Proportional host-RAM floor
-  `--conversation-cache-min-free-mib` scales to 1,024 MiB (16 GB), 1,152 MiB (18 GB), 1,536 MiB (24 GB) and
-  2,560 MiB (32 GB+).
-- **Adaptive swap throttling (`--swap-adaptive`, `STRATA_METAL_SWAP_ADAPTIVE`):** Opt-in at the engine CLI,
-  enabled automatically on `<= 24 GB` Macs in `run-qwen4.sh --mode linger` / `linger-batch2` (turn off with
-  `--no-swap-adaptive`). Throttles background expert-cache swaps in `follow()` using the same
-  compressor-and-swap availability budget (from 64 down to 4 below 2 GiB free, and 0 below
-  `--conversation-cache-min-free-mib`). In a live 16 GB Apple M4 A/B (`V6-0` vs `V6-1`), `--swap-adaptive`
-  cut total stall time by **-66%**, reduced concurrent stalls from **6 to 1**, and reduced memory-pressure
-  events from **3 to 0**.
-- **Lightweight trace events (`--trace-events`, `STRATA_TRACE_EVENTS=1`, `GET /v1/trace`, Monitor `#ttrace`):** Opt-in
-  structured `TTRACE` timing lines (`pin_restore`, `prefill_chunk`, `decode_window`, `request_done`) served
-  through `GET /v1/trace` (`polystrata.trace/v1`) for external profilers, `tools/bench_m4_quick.py`, and the
-  collapsible **TTRACE Bottlenecks** viewer in PolyStrata Monitor (`http://127.0.0.1:<PORT>/#ttrace`). Pass
-  `--trace` to `run-qwen4.sh` to enable it. See [API request monitor](DETAILS.md#api-request-monitor).
-- **Fused Qwen4 Gated Residual kernel (`STRATA_METAL_GR_FUSED=1`):** Opt-in on the engine CLI, enabled by
-  default in `run-qwen4.sh --mode linger` / `linger-batch2` (override with `STRATA_METAL_GR_FUSED=0`). In a
-  16 GB Apple M4 A/B (`V6-4` vs `V6-0`), it boosted concurrent `win_tps` p50 by **+28.7%** (`12.2 -> 15.7
-  tok/s`) and aggregate decode by **+17.8%** (`6.29 -> 7.41 tok/s`), with 0 errors across 19 live Linger turns.
-- **Hot-expert profiling (`--save-profile PATH` / `--expert-profile PATH`):** `strata-poly --expert-profile`
-  loads expert hit counts at startup and updates the file atomically while serving; `run-qwen4.sh
-  --save-profile PATH` wires that flag and creates the parent directory on launch. On 16 GB M4, the generic
-  `expert-profile.txt` averaged 95.20% VRAM hits (`zh 95.5%`, `en 95.7%`, `tool_zh 94.5%`, `tool_code 95.1%`);
-  a fresh Linger tool-call profile lifted tool hits (`tool_zh 94.9%`, `tool_code 96.2%`). Copy the generic
-  profile as a starting seed (`cp expert-profile.txt expert-profile-linger.txt`) to keep prose hits high
-  while warming tool experts. To extract only what a Linger run added and blend it with a chosen weight into
-  the base profile, use `python terminal/tools/blend_poly_profile.py delta ...` and `blend ...` (write to a
-  new file while the server is stopped).
-- **Server guards for 3-bit agent turns (`effort_position`, `reasoning_budget_tokens`, `degenerate_loop_guard`):**
-  See [Config keys](DETAILS.md#config-keys) in `docs/DETAILS.md`. `qwen4exp` defaults `effort_position` to
-  `"end"` so mixed `none`/`low` calls keep the cached KV prefix. Apple Silicon Qwen4 presets and `run-qwen4.sh`
-  default `reasoning_budget_tokens` to `0`, relying on `answer_room` to reserve 25% of `max_tokens` for the
-  answer instead of hard-capping `medium`/`high` thinking at 1,024 tokens (`--reasoning-budget <N>` remains
-  opt-in). `degenerate_loop_guard` (on by default; `STRATA_DEGENERATE_LOOP_GUARD=0` disables it) breaks rare
-  3-bit malformed tool-call/tag loops cleanly as `"length"` (stopped a captured 3,250-token IQ3_XXS loop at
-  token 310 with initial `<tool_call>bash>` and token 763 without it, with 0 false positives on valid `write`
-  tool calls and live runs).
+The engine's PLE table switches: `--ple-direct` reads the table's rows from disk, `--ple-mmap` maps the table (the
+default). `STRATA_PLE_DIRECT=1`, `0` or `auto` sets the same when no flag is given; `auto` reads from disk when the
+Mac's memory is less than the table plus 8 GiB.
 
 ### Additional Qwen and ready-pack choices
 
@@ -584,13 +507,6 @@ For testing. All are off unless set; the defaults are described above.
 | `STRATA_METAL_KEEP_HOST_WEIGHTS=1` | Streaming: keep the host code's own copies of the weights (2 to 3 GB) |
 | `STRATA_METAL_F16=1` / `=0` | Decode windows of a resident model: the GEMVs of Q2_0, Q3_K-Q6_K and IQ4_XS and the Q2_0 routed experts in fp16. On in the config setup writes for a resident IQ3_S or Q2_0 pack (M5 Max: decode +9 to +15%, top-1 96-97% and mean KL 0.009-0.016 against fp32; the 61-task quality suite passes the same tasks as with it off); `=0` in the config's `env` turns it off. Other sets: off unless set. M1 Max: a 2-token window's GPU time 56-60 -> 40-41 ms, mean KL 0.009 against fp32 |
 | `STRATA_METAL_TRACE=1`, `STRATA_METAL_PROFILE=1`, `STRATA_METAL_KPROF=T` | Per-window traces, a time breakdown, per-kernel GPU times |
-| `STRATA_POLY_STAGE_RING=0\|1` | `strata-poly`: turn off (`0`) or force on (`1`) the Metal async double-buffered prompt staging ring (`--stage-ring 0\|1`). Automatic: on by default on Metal with `--metal-optimize`, off on CUDA/HIP/SYCL |
-| `STRATA_METAL_SME_PREFILL=auto\|0\|1\|<share>` | `strata-poly`: Apple M4+ SME2 prefill assist via Accelerate BNNS. Default `auto` (`0.15` on `FEAT_SME` Macs for `--prefill-cache-bias` reads of 24–1,024 tokens with read-ahead off; auto-off on M1–M3). `0` turns it off; `1` or a fraction forces it on every prompt |
-| `STRATA_METAL_SWAP_ADAPTIVE=1` | `strata-poly`: enable `--swap-adaptive` memory-waterline throttling in `follow()` (off by default on the engine CLI; enabled automatically for `<= 24 GB` Macs in `run-qwen4.sh --mode linger` / `linger-batch2`) |
-| `STRATA_METAL_MUL_AT=1` | `strata-poly` (opt-in): Metal `Mmq::mul_at()` prompt projection kernel. Off by default pending A/B evaluation |
-| `STRATA_METAL_GR_FUSED=1\|0` | `strata-poly`: Metal fused Qwen4 Gated Residual kernel (opt-in on engine CLI; enabled by default in `run-qwen4.sh --mode linger` / `linger-batch2`, override with `=0`; +28.7% concurrent `win_tps` p50 on 16 GB M4 `V6-4`) |
-| `STRATA_TRACE_EVENTS=1` | `strata-poly` (opt-in): pass `--trace-events` (or `run-qwen4.sh --trace`) to emit structured `TTRACE` control lines for `GET /v1/trace` and Monitor `#ttrace` |
-| `STRATA_METAL_IQ3S_K1=1\|0`, `STRATA_NEON_DOT_ROWS=1\|0` | `strata-poly` Apple Silicon kernel toggles set to `1` by `run-qwen4.sh` (override to `0` in the environment to turn off) |
 | `STRATA_MACOS_SENSORS=1` | The Monitor's GPU temperature and power without root (see below) |
 
 ### Temperature and power in the Monitor
@@ -713,3 +629,19 @@ and ALU, not by memory. The prompt kernels run 68 ms a layer against 62 ms for I
 | CUDA GPU experts -> CUDA CPU experts (noise floor) | 95.80% | 0.0186 | 0.195 | 4.462 / 4.477 |
 | CUDA GPU experts -> Mac | 95.46% | 0.0207 | 0.241 | 4.486 / 4.477 |
 | CUDA CPU experts -> Mac | 95.38% | 0.0187 | 0.272 | 4.486 / 4.462 |
+
+### Partial-cache `strata-poly` decode controls
+
+- **Adaptive wider window on partial-cache Macs (`--partial-window N`, `0` = off, `3..8`):** Opt-in. On
+  partial-cache Metal unified memory, `--window` defaults to `2` to keep snapshot memory and CPU misses low
+  (override with `--window N` or `STRATA_AUTO_WINDOW=0`). `--partial-window N` widens the verify window to
+  `N` (clamped to `4` on non-spread recurrent models) so conversation repeats (`--lookup`, on by default) can
+  speculate up to `N` tokens while MTP drafting starts at `2` per answer, widens toward `min(N, 4)` after
+  consecutive full accepts, and backs off to `2` if acceptance drops or CPU cold-expert misses spike.
+- **16-bit rollback snapshots (`--snap-dtype f32|fp16|bf16`):** Opt-in (default `f32`, byte-identical).
+  Halves speculative GDN rollback snapshot VRAM; `fp16` auto-switches permanently to `bf16` on overflow with
+  zero reallocation. Recommended alongside `--partial-window`.
+- **Expert profile blending (`terminal/tools/blend_poly_profile.py`):** To extract what a workload run added
+  to a base `--expert-profile` file and blend it with a chosen weight, use
+  `python terminal/tools/blend_poly_profile.py delta ...` and `blend ...` (write to a new file while the
+  server is stopped).

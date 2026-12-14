@@ -28,11 +28,11 @@ bool fattn_f16(const float*, const uint16_t*, const uint16_t*, int64_t, int, flo
     return false;
 }
 bool fdec_q8(const float*, Kvq8, Kvq8, int64_t, int, const long long*, int, float*, int, int, int, float, float*,
-             size_t, void*, bool, float*) {
+             size_t, void*, bool, float*, const uint16_t*) {
     return false;
 }
 bool fdec_f16(const float*, const uint16_t*, const uint16_t*, int64_t, int, const long long*, int, float*, int, int,
-              int, float, float*, size_t, void*, bool, float*) {
+              int, float, float*, size_t, void*, bool, float*, const uint16_t*) {
     return false;
 }
 

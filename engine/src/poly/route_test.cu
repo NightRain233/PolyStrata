@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <limits>
 #include <random>
+#include <stdexcept>
 #include <vector>
 
 namespace {
@@ -111,17 +112,71 @@ int check(int gate, int n_expert, int n_used, float in_scale, bool with_bias, bo
     return ok ? 0 : 1;
 }
 
+// #418 / #483: degenerate logit rows (all NaN, all -inf, or fewer than n_used finite entries) must never emit
+// the sentinel expert id n_expert (or negative ids) and must never read escale[n_expert] out of bounds.
+int check_degenerate(int gate, int n_expert, int n_used, float in_scale, bool with_bias, bool with_escale, bool norm,
+                     float w_scale) {
+    constexpr int rows = 4;
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    std::vector<float> lg((size_t) rows * n_expert, 0.f);
+    // row 0: all NaN; row 1: all -inf; row 2: only 2 finite logits, rest NaN; row 3: only 1 finite logit, rest -inf
+    for (int e = 0; e < n_expert; ++e) {
+        lg[(size_t) 0 * n_expert + e] = qnan;
+        lg[(size_t) 1 * n_expert + e] = -INFINITY;
+        lg[(size_t) 2 * n_expert + e] = (e == 3 || e == 11) ? 1.5f : qnan;
+        lg[(size_t) 3 * n_expert + e] = (e == 7) ? 2.0f : -INFINITY;
+    }
+    std::vector<float> bias((size_t) n_expert, 0.05f), escale((size_t) n_expert, 1.25f);
+    float *d_lg = nullptr, *d_bias = nullptr, *d_escale = nullptr, *d_w = nullptr;
+    int32_t* d_ids = nullptr;
+    cudaMalloc(&d_lg, lg.size() * sizeof(float));
+    cudaMalloc(&d_bias, bias.size() * sizeof(float));
+    cudaMalloc(&d_escale, escale.size() * sizeof(float));
+    cudaMalloc(&d_w, (size_t) rows * n_used * sizeof(float));
+    cudaMalloc(&d_ids, (size_t) rows * n_used * sizeof(int32_t));
+    cudaMemcpy(d_lg, lg.data(), lg.size() * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_bias, bias.data(), bias.size() * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_escale, escale.data(), escale.size() * sizeof(float), cudaMemcpyHostToDevice);
+    route_rows(d_lg, n_expert, n_used, rows, gate, in_scale, with_bias ? d_bias : nullptr,
+               with_escale ? d_escale : nullptr, norm, w_scale, d_ids, d_w, nullptr);
+    std::vector<int32_t> ids((size_t) rows * n_used, -1);
+    std::vector<float> w((size_t) rows * n_used, -1.f);
+    cudaMemcpy(ids.data(), d_ids, ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost);
+    cudaMemcpy(w.data(), d_w, w.size() * sizeof(float), cudaMemcpyDeviceToHost);
+    cudaFree(d_lg), cudaFree(d_bias), cudaFree(d_escale), cudaFree(d_w), cudaFree(d_ids);
+
+    int bad = 0;
+    for (int t = 0; t < rows; ++t) {
+        for (int k = 0; k < n_used; ++k) {
+            const size_t i = (size_t) t * n_used + k;
+            if (ids[i] < 0 || ids[i] >= n_expert) ++bad;
+            // All-NaN row (0): every pick has valid distinct in-range id and zero weight.
+            // All -inf row (1): gate 0 (softmax) and gate 3 (pick = -inf) also have zero weight;
+            // gate 1 (sigmoid(-inf) == 0.0f) and gate 2 (sqrt(log(1+0)) == 0.0f) produce finite 0.0f picks, valid in range.
+            if (t == 0 && w[i] != 0.0f) ++bad;
+            if (t == 1 && (gate == 0 || gate == 3) && w[i] != 0.0f) ++bad;
+            if (t == 2 && gate != 0 && k >= 2 && w[i] != 0.0f) ++bad;
+            if (!std::isfinite(w[i])) ++bad;
+        }
+    }
+    const bool ok = bad == 0;
+    std::printf("degenerate gate %d, %d experts, %d used: %d invalid picks/weights: %s\n", gate, n_expert, n_used, bad,
+                ok ? "ok" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 int check_rank_gated_consensus(int n_expert, int n_used, int rows, int k0, float vram_bias, float cons_bias,
-                               std::mt19937& rng) {
+                               std::mt19937& rng, int vram_mode = 0) {   // vram_mode: 0 mixed, 1 all cached, 2 none cached
     std::normal_distribution<float> nd(0.f, 2.f);
     std::vector<float> lg((size_t) rows * n_expert);
     for (float& x : lg) x = nd(rng);
-    for (int t = 0; t < rows; t += 3) lg[(size_t) t * n_expert + 5] = lg[(size_t) t * n_expert + 9] = 9.f;
+    for (int t = 0; t < rows; t += 3)
+        if (n_expert > 9) lg[(size_t) t * n_expert + 5] = lg[(size_t) t * n_expert + 9] = 9.f;
     std::vector<uint8_t> in_vram((size_t) n_expert, 0);
     std::vector<const void*> slots_h((size_t) n_expert, nullptr);
     std::vector<float> bias_h((size_t) n_expert, 0.f);
     for (int e = 0; e < n_expert; ++e) {
-        if ((e * 7 + 3) % 10 < 3) {
+        if (vram_mode == 1 || (vram_mode == 0 && (e * 7 + 3) % 10 < 3)) {
             in_vram[(size_t) e] = 1;
             slots_h[(size_t) e] = reinterpret_cast<const void*>(uintptr_t(0x100000 + e * 64));
             bias_h[(size_t) e] = vram_bias;
@@ -144,7 +199,7 @@ int check_rank_gated_consensus(int n_expert, int n_used, int rows, int k0, float
                              d_ids, d_w, nullptr);
     } else {
         route_rows(d_lg, n_expert, n_used, rows, kGateSoftmaxLogitAdd, 1.f, d_bias, nullptr, true, 0.f,
-                   d_ids, d_w, nullptr, k0);
+                   d_ids, d_w, nullptr, 0, 0.f, 2, false, nullptr, k0);
     }
     std::vector<int32_t> ids((size_t) rows * n_used);
     std::vector<float> w((size_t) rows * n_used);
@@ -245,7 +300,7 @@ int check_nan_safety() {
     } cases[] = {{0, 0}, {1, 0}, {2, 0}, {3, 0}, {kGateSoftmaxLogitAdd, 0}, {kGateSoftmaxLogitAdd, 2}};
     for (const auto& tc : cases) {
         route_rows(d_logits, n_expert, n_used, rows, tc.gate, 1.0f, nullptr, nullptr, true, 0.0f, d_ids, d_w,
-                   nullptr, tc.k0);
+                   nullptr, 0, 0.0f, 2, false, nullptr, tc.k0);
         std::vector<int32_t> h_ids((size_t) rows * n_used);
         std::vector<float> h_w((size_t) rows * n_used);
         cudaMemcpy(h_ids.data(), d_ids, h_ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost);
@@ -366,9 +421,56 @@ int main() {
     bad += check(2, 256, 6, 1.f, true, false, true, 1.5f, rng);                    // DeepSeek V4
     bad += check(1, 64, 4, 1.f, true, false, true, 0.f, rng);                      // LFM2.5-24B-A2B
     bad += check(3, 384, 6, 1.f, true, false, false, 0.f, rng);                    // Kolibri 1
+    bad += check_degenerate(0, 128, 8, 1.f / std::sqrt(2816.f), false, true, true, 0.f);
+    bad += check_degenerate(1, 128, 8, 1.f, true, false, true, 8.0f);              // Inkling 2 Mini
+    bad += check_degenerate(2, 256, 6, 1.f, true, false, true, 1.5f);
+    bad += check_degenerate(3, 384, 6, 1.f, true, false, false, 0.f);
+#if defined(STRATA_GPU_SYCL)
+    // SYCL has no rank-gated (--cache-bias-from-rank) or consensus routing yet: route_rows() refuses the first and
+    // route_rows_consensus() has no SYCL code.
+    (void) &check_rank_gated_consensus;
+    std::printf("rank-gated and consensus routing: no SYCL code yet, skipped\n");
+#else
     bad += check_rank_gated_consensus(256, 8, 16, 2, 1.0f, 0.0f, rng);             // Qwen4 rank-gated
     bad += check_rank_gated_consensus(256, 8, 4, 2, 1.0f, 1.0f, rng);              // Qwen4 consensus (R=4)
     bad += check_rank_gated_consensus(256, 8, 16, 2, 0.0f, 1.2f, rng);             // Qwen4 pure consensus (R=16)
+    // Edges: rows spanning two 16-row chunks, one row, k0 = 1 and k0 = n_used (nothing biased), no experts to spare
+    // (n_expert == n_used), every expert cached, none cached, cache-bias 0 with consensus on.
+    bad += check_rank_gated_consensus(256, 8, 33, 2, 1.0f, 1.0f, rng);
+    bad += check_rank_gated_consensus(256, 8, 1, 2, 1.0f, 1.0f, rng);
+    bad += check_rank_gated_consensus(256, 8, 16, 1, 1.0f, 1.0f, rng);
+    bad += check_rank_gated_consensus(256, 8, 16, 8, 1.0f, 1.0f, rng);
+    bad += check_rank_gated_consensus(8, 8, 4, 2, 1.0f, 1.0f, rng);
+    bad += check_rank_gated_consensus(8, 8, 4, 2, 1.0f, 0.0f, rng);
+    bad += check_rank_gated_consensus(256, 8, 16, 2, 1.0f, 1.0f, rng, 1);          // all cached
+    bad += check_rank_gated_consensus(256, 8, 16, 2, 1.0f, 1.0f, rng, 2);          // none cached
+    bad += check_rank_gated_consensus(256, 8, 16, 2, 1.0f, 0.0f, rng, 1);
+    bad += check_rank_gated_consensus(256, 8, 16, 2, 1.0f, 0.0f, rng, 2);
+    bad += check_rank_gated_consensus(256, 8, 16, 2, 0.0f, 0.0f, rng);             // cache-bias 0: plain Top-K
+    bad += check_rank_gated_consensus(64, 6, 16, 3, 0.5f, 0.5f, rng);              // 64 experts: PER = 2
+    // More experts requested than exist, or a bad rank, is refused.
+    {
+        float *d_lg = nullptr, *d_w = nullptr;
+        int32_t* d_ids = nullptr;
+        cudaMalloc(&d_lg, 4 * 4 * sizeof(float));
+        cudaMalloc(&d_w, 8 * sizeof(float));
+        cudaMalloc(&d_ids, 8 * sizeof(int32_t));
+        const auto throws = [&](auto fn) {
+            try {
+                fn();
+            } catch (const std::invalid_argument&) {
+                return true;
+            }
+            return false;
+        };
+        const bool a = throws([&] { route_rows_consensus(d_lg, nullptr, 4, 8, 1, 1.f, 1.f, 1.f, 2, true, 0.f, d_ids, d_w, nullptr); });
+        const bool b = throws([&] { route_rows_consensus(d_lg, nullptr, 4, 2, 1, 1.f, 1.f, 1.f, 3, true, 0.f, d_ids, d_w, nullptr); });
+        const bool c = throws([&] { route_rows(d_lg, 4, 2, 1, kGateSoftmaxLogitAdd, 1.f, nullptr, nullptr, true, 0.f, d_ids, d_w, nullptr, 0, 0.f, 2, false, nullptr, -1); });
+        cudaFree(d_lg), cudaFree(d_w), cudaFree(d_ids);
+        std::printf("invalid shapes refused (n_used > n_expert, rank > n_used, negative rank): %s\n", a && b && c ? "ok" : "FAIL");
+        bad += a && b && c ? 0 : 1;
+    }
+#endif
     bad += check_nan_safety();
     if (cudaGetLastError() != cudaSuccess) {
         std::printf("CUDA error\n");

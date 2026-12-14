@@ -530,7 +530,7 @@ int main(int argc,char** argv){
             tab_dn.put(tab_dn_h.data(),size_t(n_exp)*sizeof(void*));
             Buffer dgrp(k::kMmvqIdsGroupBytes);
 
-            const bool can_gu=k::native_mmvq_ids_gu_swiglu_q8_supported(type);
+            const bool can_gu=p::native_mmvq_ids_gu_swiglu_q8_supported(type);
             for(int count:{64,128,256}){
                 const int n_tok=count/n_used;
                 std::vector<int32_t> all_ids(size_t(n_sets)*size_t(count));
@@ -556,10 +556,10 @@ int main(int argc,char** argv){
                     auto run_gu=[&](bool grp,int i){
                         const int32_t* idp=di.as<int32_t>()+size_t(i%n_sets)*size_t(count);
                         if(grp) k::native_mmvq_ids_group(idp,count,dgrp.ptr,s);
-                        k::MmvqIdsGuSwiglu gu{tab_gu.as<const void*>(),idp,0,gu_half,qx.ptr,
+                        p::MmvqIdsGuSwiglu gu{tab_gu.as<const void*>(),idp,0,gu_half,qx.ptr,
                                               k::native_q8_1_bytes(ni_gu),n_used,
                                               grp?qout1.ptr:qout0.ptr,grp?dgrp.ptr:nullptr,grp};
-                        k::native_mmvq_ids_gu_swiglu_q8(type,gu,count,ni_gu,n_ff,s);
+                        p::native_mmvq_ids_gu_swiglu_q8(type,gu,count,ni_gu,n_ff,s);
                     };
                     run_gu(false,0); run_gu(true,0); ck(g::stream_synchronize(s));
                     auto b0=qout0.read<unsigned char>(qout_b), b1=qout1.read<unsigned char>(qout_b);
@@ -698,24 +698,21 @@ int main(int argc,char** argv){
                         bytes/best[0]/1e3,bytes/best[1]/1e3,ok?"OK":"FAIL");
             std::fflush(stdout);
         }
-        // MoE k1 (count=8, [512->2048] down & [2048->512] unfused gate/up) and fused k1_gu_swiglu_q8 ([2048->512])
+        // MoE k1 (count=8, [512->2048] down & [2048->512] gate/up)
         std::printf("\n%-10s %-20s %8s %8s %9s %9s %7s\n",
                     "type","moe shape","opt0 us","opt1 us","opt0 GB/s","opt1 GB/s","check");
         for(int type:{17,22,18,12,21,16}){
             if(!want_type(type)) continue;
-            if((type==21 || type==16) && !k::native_mmvq_ids_gu_swiglu_q8_supported(type)) continue;
-            struct MoeCase{const char* tag;int ni,no,count;bool fused;};
+            if((type==21 || type==16) && !strata::poly::native_mmvq_ids_gu_swiglu_q8_supported(type)) continue;
+            struct MoeCase{const char* tag;int ni,no,count;};
             const MoeCase mcs[]={
-                {"k1 512->2048 c=8",512,2048,8,false},
-                {"k1 2048->512 c=8",2048,512,8,false},
-                {"gu_q8 2048->512 c=8",2048,512,8,true},
+                {"k1 512->2048 c=8",512,2048,8},
+                {"k1 2048->512 c=8",2048,512,8},
             };
             for(const MoeCase& mc:mcs){
-                const int rows_w=mc.fused?2*mc.no:mc.no;
-                const size_t per=k::native_mmvq_weight_bytes(type,mc.ni,rows_w);
-                const size_t half_b=k::native_mmvq_weight_bytes(type,mc.ni,mc.no);
+                const size_t per=k::native_mmvq_weight_bytes(type,mc.ni,mc.no);
                 const int copies=std::clamp<int>(int((40ull<<20)/std::max<size_t>(per,1)),16,128);
-                auto one=make_quant_rows(type,mc.ni,rows_w);
+                auto one=make_quant_rows(type,mc.ni,mc.no);
                 Buffer dw(per*copies);
                 for(int e=0;e<copies;++e) ck(g::memcpy_sync(static_cast<unsigned char*>(dw.ptr)+per*e,one.data(),per,g::kHostToDevice));
                 std::vector<const void*> table(copies);
@@ -725,41 +722,23 @@ int main(int argc,char** argv){
                 std::vector<int32_t> ids(size_t(kMaxReps+2)*mc.count);
                 for(size_t i=0;i<ids.size();++i) ids[i]=int((i*13+(i/mc.count)*7)%copies);
                 di.put(ids.data(),ids.size()*4);
-                const int x_rows=mc.fused?1:mc.count;
-                const int x_every=mc.fused?mc.count:1;
-                Buffer dx(values(size_t(x_rows)*mc.ni)),q(k::native_q8_1_bytes(mc.ni,x_rows));
-                k::native_quantize_q8_1(dx.as(),q.ptr,mc.ni,x_rows,s);
-                Buffer y(size_t(mc.count)*rows_w*4),qout(k::native_q8_1_bytes(mc.no,mc.count));
+                Buffer dx(values(size_t(mc.count)*mc.ni)),q(k::native_q8_1_bytes(mc.ni,mc.count));
+                k::native_quantize_q8_1(dx.as(),q.ptr,mc.ni,mc.count,s);
+                Buffer y(size_t(mc.count)*mc.no*4);
                 ck(g::stream_synchronize(s));
                 auto run_moe=[&](bool opt,int i){
                     g::metal::set_optimize(opt);
-                    if(!mc.fused){
-                        k::MmvqIds a{tab.as<const void*>(),di.as<int32_t>()+size_t(i)*mc.count,0,q.ptr,
-                                     k::native_q8_1_bytes(mc.ni),x_every,y.as(),size_t(mc.no)};
-                        k::native_mmvq_ids(type,a,mc.count,mc.ni,mc.no,s);
-                    }else if(opt){
-                        k::MmvqIdsGuSwiglu a{tab.as<const void*>(),di.as<int32_t>()+size_t(i)*mc.count,0,half_b,
-                                             q.ptr,k::native_q8_1_bytes(mc.ni),x_every,qout.ptr};
-                        k::native_mmvq_ids_gu_swiglu_q8(type,a,mc.count,mc.ni,mc.no,s);
-                    }else{
-                        k::MmvqIds a{tab.as<const void*>(),di.as<int32_t>()+size_t(i)*mc.count,0,q.ptr,
-                                     k::native_q8_1_bytes(mc.ni),x_every,y.as(),size_t(2*mc.no)};
-                        k::native_mmvq_ids(type,a,mc.count,mc.ni,2*mc.no,s);
-                        p::swiglu_rows_quantize_q8_1(y.as(),qout.ptr,mc.no,mc.count,s);
-                    }
+                    k::MmvqIds a{tab.as<const void*>(),di.as<int32_t>()+size_t(i)*mc.count,0,q.ptr,
+                                 k::native_q8_1_bytes(mc.ni),1,y.as(),size_t(mc.no)};
+                    k::native_mmvq_ids(type,a,mc.count,mc.ni,mc.no,s);
                 };
-                bool ok=true;
-                if(!mc.fused){
-                    run_moe(false,0);ck(g::stream_synchronize(s));
-                    auto ref=y.read(size_t(mc.count)*mc.no);
-                    run_moe(true,0);ck(g::stream_synchronize(s));
-                    auto got=y.read(size_t(mc.count)*mc.no);
-                    float top=0,mdiff=0;
-                    for(size_t i=0;i<ref.size();++i){top=std::max(top,std::fabs(ref[i]));mdiff=std::max(mdiff,std::fabs(got[i]-ref[i]));}
-                    ok=std::isfinite(mdiff) && mdiff<=1e-3f*(1.0f+top);
-                }else{
-                    run_moe(true,0);ck(g::stream_synchronize(s));
-                }
+                run_moe(false,0);ck(g::stream_synchronize(s));
+                auto ref=y.read(size_t(mc.count)*mc.no);
+                run_moe(true,0);ck(g::stream_synchronize(s));
+                auto got=y.read(size_t(mc.count)*mc.no);
+                float top=0,mdiff=0;
+                for(size_t i=0;i<ref.size();++i){top=std::max(top,std::fabs(ref[i]));mdiff=std::max(mdiff,std::fabs(got[i]-ref[i]));}
+                const bool ok=std::isfinite(mdiff) && mdiff<=1e-3f*(1.0f+top);
                 int reps=std::max(50,reps0);
                 const auto t0=std::chrono::steady_clock::now();
                 for(int i=0;i<reps;++i) run_moe(true,i);
@@ -774,8 +753,7 @@ int main(int argc,char** argv){
                     ck(g::stream_synchronize(s));
                     best[v]=std::min(best[v],std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-a0).count()/reps);
                 }
-                const double bytes=double(per)*mc.count+double(k::native_q8_1_bytes(mc.ni,x_rows))
-                                  +(mc.fused?double(k::native_q8_1_bytes(mc.no,mc.count)):4.0*double(mc.no)*mc.count);
+                const double bytes=double(per)*mc.count+double(k::native_q8_1_bytes(mc.ni,mc.count))+4.0*double(mc.no)*mc.count;
                 std::printf("%-10s %-20s %8.1f %8.1f %9.2f %9.2f %7s\n",
                             ggml_type_name(ggml_type(type)),mc.tag,best[0],best[1],
                             bytes/best[0]/1e3,bytes/best[1]/1e3,ok?"OK":"FAIL");

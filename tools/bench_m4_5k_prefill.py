@@ -270,7 +270,7 @@ CASES: Tuple[BenchCase, ...] = (
         stage_mib=None,
         stage_fit=True,
         bias_max=2048,
-        env_delta={**_P1_SFIT_BASE_ENV, "STRATA_METAL_SME_LONG": "1", "STRATA_METAL_SME_SHARE": "0.35"},
+        env_delta={**_P1_SFIT_BASE_ENV, "STRATA_METAL_SME_LONG": "1", "STRATA_POLY_SME_SHARE": "0.35"},
         description="Candidate binary, b=512, --stage-fit --moe-agg + ZERO_COPY_RES + STRATA_METAL_SME_LONG=1 (35% CPU SME2)",
         moe_agg=True,
     ),

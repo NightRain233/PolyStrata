@@ -48,7 +48,11 @@ void dispatch(const char* library, const std::string& source, const char* name, 
     std::string error;
     auto* p = gpu::metal::pipeline(library, source.c_str(), name, error, fast_math);
     if (!p) throw std::runtime_error(error);
-    if (!resources.complete && !resources.indirect_table) {
+    auto has_indirect_table2 = [](const auto& r) -> bool {
+        if constexpr (requires { r.indirect_table2; }) return r.indirect_table2 != nullptr;
+        else return false;
+    };
+    if (!resources.complete && !resources.indirect_table && !has_indirect_table2(resources)) {
         if constexpr (requires { args.p; }) resources = {args.p, std::size(args.p), true};
     }
     auto rc = gpu::metal::dispatch(static_cast<gpu::Stream>(stream), p, &args, sizeof(args), groups, {threads,1,1},

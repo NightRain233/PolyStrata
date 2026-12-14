@@ -125,8 +125,20 @@ static long long dot_rows_bits() {
             for (auto& b : w) b = (uint8_t) rng();
             std::uniform_real_distribution<float> sc(-3e-2f, 3e-2f);
             for (size_t o = 0; o + ti->bytes <= w.size(); o += ti->bytes) {
-                const uint16_t h = sq::fp32_to_fp16(sc(rng));
-                std::memcpy(&w[o], &h, 2);
+                auto put_h = [&](size_t at) {
+                    const uint16_t h = sq::fp32_to_fp16(sc(rng));
+                    std::memcpy(&w[o + at], &h, 2);
+                };
+                switch (ti->type) {
+                case sq::Type::Q2_K: put_h(80); put_h(82); break;
+                case sq::Type::Q3_K: put_h(108); break;
+                case sq::Type::Q4_K: case sq::Type::Q5_K: case sq::Type::Q4_1: case sq::Type::Q5_1:
+                    put_h(0); put_h(2); break;
+                case sq::Type::Q6_K: put_h(208); break;
+                case sq::Type::MXFP4: w[o] = (uint8_t) (118 + rng() % 18); break;
+                case sq::Type::NVFP4: break;
+                default: put_h(0); break;
+                }
             }
             constexpr int kMaxR = 8;
             std::vector<uint8_t> acts((size_t) kMaxR * ab);
@@ -148,7 +160,16 @@ static long long dot_rows_bits() {
                     const sq::TypeInfo* ai = sq::type_info(ti->act);
                     for (size_t o = 0; o + ai->bytes <= ab; o += ai->bytes) {
                         const float d = 0.01f * (float) ((r & 1) ? -1 : 1);
-                        std::memcpy(dst + o, &d, 4);
+                        if (ti->act == sq::Type::Q8_0) {
+                            const uint16_t h = sq::fp32_to_fp16(d);
+                            std::memcpy(dst + o, &h, 2);
+                        } else if (ti->act == sq::Type::Q8_1) {
+                            const uint16_t h = sq::fp32_to_fp16(d);
+                            std::memcpy(dst + o, &h, 2);
+                            std::memcpy(dst + o + 2, &h, 2);
+                        } else {
+                            std::memcpy(dst + o, &d, 4);
+                        }
                     }
                 }
                 const sq::TypeInfo* ai = sq::type_info(ti->act);

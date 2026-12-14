@@ -20,6 +20,53 @@ int failed = 0;
 constexpr size_t MiB = size_t(1) << 20;
 constexpr size_t GiB = size_t(1) << 30;
 
+void test_windows_soft_mmap() {
+    CHECK(use_windows_soft_mmap(0, false, false, false, false));
+    CHECK(use_windows_soft_mmap(1, false, false, false, false));
+    // Windows cannot enable direct I/O here. The request alone must select the cached pool.
+    CHECK(!use_windows_soft_mmap(1, false, true, false, false));
+    CHECK(!use_windows_soft_mmap(1, true, false, false, false));
+    CHECK(!use_windows_soft_mmap(1, false, false, true, false));
+    CHECK(!use_windows_soft_mmap(1, false, false, false, true));
+    CHECK(!use_windows_soft_mmap(-1, false, false, false, false));
+}
+
+void test_warm_pin_budget() {
+    const size_t budget = 512 * MiB, pool = 64 * MiB, preferred = 256 * MiB;
+    // A mapped LUT only reserves its preferred pages. The heap also reserves its alignment padding.
+    const size_t heap = preferred + kColdLutAlignBytes;
+    CHECK(warm_pin_budget(GiB, budget, pool, preferred) == 192 * MiB);
+    CHECK(warm_pin_budget(GiB, budget, pool, heap) == 192 * MiB - kColdLutAlignBytes);
+    CHECK(warm_pin_budget(64 * MiB, budget, 0, preferred) == 64 * MiB);
+    CHECK(warm_pin_budget(0, budget, pool, preferred) == 0);
+    CHECK(warm_pin_budget(GiB, budget, pool, budget - pool) == 0);
+    CHECK(warm_pin_budget(GiB, budget, pool, budget - pool + 1) == 0);
+    CHECK(warm_pin_budget(GiB, budget, SIZE_MAX, SIZE_MAX) == 0);
+    CHECK(warm_pin_budget(GiB, 0, 0, 0) == 0);
+    CHECK(warm_pin_budget(GiB, budget, pool, 0) == budget - pool);
+
+    // ram_keep() charges only the copies actually pinned. Lazy pool activation must leave them intact.
+    const size_t pinned = 128 * MiB;
+    CHECK(remaining_expert_ram(budget, pool, preferred, pinned) == 64 * MiB);
+    CHECK(remaining_expert_ram(budget, pool, preferred, SIZE_MAX) == 0);
+    const size_t room = remaining_expert_ram(budget, 0, preferred, pinned);
+    std::vector<PoolClassPlan> planned;
+    size_t slots = 0, bytes = 0;
+    plan_unbounded_cold_pool(room >> 20, false, {{3 * MiB, 100}}, 32, planned, slots, bytes, false, room);
+    CHECK(slots == 42 && bytes == slots * 3 * MiB);
+    CHECK(bytes + preferred + pinned <= budget);
+    plan_unbounded_cold_pool(0, false, {{3 * MiB, 100}}, 32, planned, slots, bytes, false, 0);
+    CHECK(slots == 0 && bytes == 0);
+
+    // The Windows cached fallback must still get readers on a small budget, without allocating 64 slots.
+    const size_t raw = 104448;  // Q8_0 gate, up and down matrices, 256 by 128 each
+    plan_unbounded_cold_pool(1, false, {{raw, 28}}, 32, planned, slots, bytes, false, MiB);
+    CHECK(slots == 10 && bytes == slots * raw && bytes <= MiB);
+    CHECK(planned[0].prot_max == 0);
+    plan_unbounded_cold_pool(0, false, {{raw, 28}}, 32, planned, slots, bytes, false, raw - 1);
+    CHECK(slots == 0 && bytes == 0);
+}
+
 void test_bounded_pinned_coexistence_no_quarter_split() {
     // 20 GiB free on Windows with 0 cached_file_bytes -> safe_avail = 17 GiB; asked 4096 MiB -> 4096 MiB budget.
     const PinnedRamBudget rb = compute_pinned_ram_budget(4096 * MiB, 20 * GiB, 0, true);
@@ -217,9 +264,239 @@ void test_should_warm_ple_table() {
     CHECK(!should_warm_ple_table(std::numeric_limits<size_t>::max(), ple, std::numeric_limits<size_t>::max() - 1024));
 }
 
+void test_plan_unbounded_cold_pool_zero_outside() {
+    // All experts fit in VRAM (outside_count == 0): must allocate zero slots and zero bytes (no 64-slot floor).
+    const std::vector<PoolClassSpec> classes = {
+        {2 * MiB, 0},
+        {1 * MiB, 0},
+    };
+    std::vector<PoolClassPlan> planned = {{999, 99, 50, 10, 4096}};
+    size_t slots = 123;
+    size_t bytes = 456;
+
+    plan_unbounded_cold_pool(4096, false, classes, 32, planned, slots, bytes);
+    CHECK(slots == 0);
+    CHECK(bytes == 0);
+    CHECK(planned.size() == 2);
+    CHECK(planned[0].slot_bytes == 2 * MiB);
+    CHECK(planned[0].slots == 0);
+    CHECK(planned[0].prot_max == 0);
+    CHECK(planned[0].first_slot == 0);
+    CHECK(planned[0].byte_offset == 0);
+    CHECK(planned[1].slot_bytes == 1 * MiB);
+    CHECK(planned[1].slots == 0);
+    CHECK(planned[1].prot_max == 0);
+    CHECK(planned[1].first_slot == 0);
+    CHECK(planned[1].byte_offset == 0);
+
+    // Same under pool_uncached == true.
+    slots = 7;
+    bytes = 8;
+    plan_unbounded_cold_pool(4096, true, classes, 32, planned, slots, bytes);
+    CHECK(slots == 0);
+    CHECK(bytes == 0);
+    CHECK(planned.size() == 2);
+    CHECK(planned[0].slots == 0);
+    CHECK(planned[1].slots == 0);
+}
+
+void test_plan_unbounded_cold_pool_single_class() {
+    const std::vector<PoolClassSpec> classes = {{2 * MiB, 500}};
+    std::vector<PoolClassPlan> planned;
+    size_t slots = 0;
+    size_t bytes = 0;
+
+    // pool_uncached == false -> uses 1/4 of 4096 MiB = 1024 MiB -> 512 slots of 2 MiB.
+    plan_unbounded_cold_pool(4096, false, classes, 32, planned, slots, bytes);
+    CHECK(planned.size() == 1);
+    CHECK(slots == 512);
+    CHECK(bytes == 1024 * MiB);
+    CHECK(planned[0].slot_bytes == 2 * MiB);
+    CHECK(planned[0].slots == 512);
+    CHECK(planned[0].prot_max == 512 - 128);   // max(32, 512 / 4) = 128
+    CHECK(planned[0].first_slot == 0);
+    CHECK(planned[0].byte_offset == 0);
+
+    // pool_uncached == true -> uses full 4096 MiB -> 2048 slots of 2 MiB.
+    plan_unbounded_cold_pool(4096, true, classes, 32, planned, slots, bytes);
+    CHECK(planned.size() == 1);
+    CHECK(slots == 2048);
+    CHECK(bytes == 4096 * MiB);
+    CHECK(planned[0].slot_bytes == 2 * MiB);
+    CHECK(planned[0].slots == 2048);
+    CHECK(planned[0].prot_max == 2048 - 512);   // max(32, 2048 / 4) = 512
+    CHECK(planned[0].first_slot == 0);
+    CHECK(planned[0].byte_offset == 0);
+
+    // Larger turn_cap > slots / 4 governs prot_max.
+    plan_unbounded_cold_pool(4096, false, classes, 256, planned, slots, bytes);
+    CHECK(planned[0].slots == 512);
+    CHECK(planned[0].prot_max == 256);   // 512 - max(256, 128)
+}
+
+void test_plan_unbounded_cold_pool_multi_class() {
+    // Class 0: 990 * 2 MiB = 1980 MiB (99%), Class 1: 20 * 1 MiB = 20 MiB (1%).
+    // want = 4096 / 4 = 1024 MiB.
+    // Class 0 gets floor(1024 MiB * 0.99) / 2 MiB = 506 slots.
+    // Class 1 gets floor(1024 MiB * 0.01) / 1 MiB = 10 -> hits 64-slot floor.
+    const std::vector<PoolClassSpec> classes = {
+        {2 * MiB, 990},
+        {1 * MiB, 20},
+    };
+    std::vector<PoolClassPlan> planned;
+    size_t slots = 0;
+    size_t bytes = 0;
+
+    plan_unbounded_cold_pool(4096, false, classes, 32, planned, slots, bytes);
+    CHECK(planned.size() == 2);
+    CHECK(planned[0].slot_bytes == 2 * MiB);
+    CHECK(planned[0].slots == 506);
+    CHECK(planned[0].prot_max == 506 - (506 / 4));
+    CHECK(planned[0].first_slot == 0);
+    CHECK(planned[0].byte_offset == 0);
+
+    CHECK(planned[1].slot_bytes == 1 * MiB);
+    CHECK(planned[1].slots == 64);
+    CHECK(planned[1].prot_max == 64 - 32);   // max(32, 64 / 4) = 32
+    CHECK(planned[1].first_slot == 506);
+    CHECK(planned[1].byte_offset == 506 * 2 * MiB);
+
+    CHECK(slots == 570);
+    CHECK(bytes == (506 * 2 + 64) * MiB);
+
+    // Mixed outside_count where one class has 0 outside experts while another has > 0:
+    // preserves the original 64-slot floor for the 0-outside class so pool_victim() always has slots.
+    const std::vector<PoolClassSpec> mixed_zero = {
+        {2 * MiB, 100},
+        {1 * MiB, 0},
+    };
+    plan_unbounded_cold_pool(4096, false, mixed_zero, 32, planned, slots, bytes);
+    CHECK(planned.size() == 2);
+    CHECK(planned[0].slots == 512);
+    CHECK(planned[1].slots == 64);
+    CHECK(planned[1].first_slot == 512);
+    CHECK(planned[1].byte_offset == 1024 * MiB);
+    CHECK(slots == 576);
+    CHECK(bytes == 1088 * MiB);
+}
+
+void test_plan_unbounded_cold_pool_edge_cases() {
+    std::vector<PoolClassPlan> planned = {{2 * MiB, 10, 5, 0, 0}};
+    size_t slots = 99;
+    size_t bytes = 99;
+
+    // Empty classes -> zero slots and bytes.
+    plan_unbounded_cold_pool(4096, false, {}, 32, planned, slots, bytes);
+    CHECK(planned.empty());
+    CHECK(slots == 0);
+    CHECK(bytes == 0);
+
+    // ram_experts_mib == 0 with outside_count > 0 -> hits 64-slot floor cleanly without division by zero.
+    const std::vector<PoolClassSpec> one = {{2 * MiB, 10}};
+    plan_unbounded_cold_pool(0, false, one, 32, planned, slots, bytes);
+    CHECK(planned.size() == 1);
+    CHECK(planned[0].slots == 64);
+    CHECK(planned[0].prot_max == 32);
+    CHECK(planned[0].first_slot == 0);
+    CHECK(planned[0].byte_offset == 0);
+    CHECK(slots == 64);
+    CHECK(bytes == 128 * MiB);
+
+    // turn_cap > 64 clamps to slots without underflow.
+    plan_unbounded_cold_pool(0, true, one, 512, planned, slots, bytes);
+    CHECK(planned[0].slots == 64);
+    CHECK(planned[0].prot_max == 0);
+    CHECK(slots == 64);
+    CHECK(bytes == 128 * MiB);
+
+    // Zero slot_bytes class alongside a valid outside class skips sb == 0 cleanly without division by zero.
+    const std::vector<PoolClassSpec> with_zero_sb = {{0, 10}, {2 * MiB, 10}};
+    plan_unbounded_cold_pool(0, false, with_zero_sb, 32, planned, slots, bytes);
+    CHECK(planned.size() == 2);
+    CHECK(planned[0].slot_bytes == 0);
+    CHECK(planned[0].slots == 0);
+    CHECK(planned[1].slot_bytes == 2 * MiB);
+    CHECK(planned[1].slots == 64);
+    CHECK(planned[1].first_slot == 0);
+    CHECK(planned[1].byte_offset == 0);
+    CHECK(slots == 64);
+    CHECK(bytes == 128 * MiB);
+}
+
+void test_plan_unbounded_cold_pool_near_size_max() {
+    constexpr size_t kMax = std::numeric_limits<size_t>::max();
+    std::vector<PoolClassPlan> planned;
+    size_t slots = 0;
+    size_t bytes = 0;
+
+    // ram_experts_mib = SIZE_MAX (saturates want to SIZE_MAX) with single class: exact integer mul_div_sz, no float-to-size_t UB.
+    const std::vector<PoolClassSpec> one = {{2 * MiB, 10}};
+    plan_unbounded_cold_pool(kMax, true, one, 32, planned, slots, bytes);
+    const size_t expected_single = kMax / (2 * MiB);
+    CHECK(planned.size() == 1);
+    CHECK(planned[0].slots == expected_single);
+    CHECK(planned[0].prot_max == expected_single - (expected_single / 4));
+    CHECK(slots == expected_single);
+    CHECK(bytes == expected_single * (2 * MiB));
+
+    // Near-SIZE_MAX ram_experts_mib with two equal classes: splits cleanly in half without overflow or UB.
+    const std::vector<PoolClassSpec> two = {{2 * MiB, 10}, {2 * MiB, 10}};
+    plan_unbounded_cold_pool(kMax >> 20, true, two, 32, planned, slots, bytes);
+    const size_t want_near_max = (kMax >> 20) << 20;
+    const size_t expected_half = (want_near_max / 2) / (2 * MiB);
+    CHECK(planned.size() == 2);
+    CHECK(planned[0].slots == expected_half);
+    CHECK(planned[1].slots == expected_half);
+    CHECK(planned[1].first_slot == expected_half);
+    CHECK(planned[1].byte_offset == expected_half * (2 * MiB));
+    CHECK(slots == 2 * expected_half);
+    CHECK(bytes == 2 * expected_half * (2 * MiB));
+
+    // Overflowing slot_bytes * outside_count > SIZE_MAX with huge budget: saturates cleanly without UB.
+    const size_t sb50 = size_t(1) << 50;
+    const size_t oc50 = (size_t(1) << 14) + 10;
+    plan_unbounded_cold_pool(kMax, true, {{sb50, oc50}, {sb50, oc50}}, 32, planned, slots, bytes);
+    CHECK(planned.size() == 2);
+    CHECK(planned[0].slots == kMax / sb50);
+    CHECK(planned[1].slots == kMax / sb50);
+    CHECK(slots == 2 * (kMax / sb50));
+    CHECK(bytes == kMax);
+}
+
+void test_plan_unbounded_cold_pool_bound_multi_class() {
+    std::vector<PoolClassPlan> planned;
+    size_t slots = 0;
+    size_t bytes = 0;
+
+    // 12 mixed-quant classes (~0.95..1.50 MiB, like Qwen4 GSQ-RCO-IQ3_XXS) with ram_experts_mib=512 (want=128 MiB):
+    // must stay <= 128 MiB (instead of 12*64 = ~890 MiB) while keeping >= 4 shrink-safe slots per class.
+    const std::vector<PoolClassSpec> cls12 = {
+        {970 * 1024, 0},    {1024 * 1024, 0},   {1080 * 1024, 2},   {1120 * 1024, 10},
+        {1160 * 1024, 400}, {1200 * 1024, 500}, {1240 * 1024, 600}, {1280 * 1024, 700},
+        {1340 * 1024, 800}, {1400 * 1024, 900}, {1460 * 1024, 1000},{1520 * 1024, 1100},
+    };
+    plan_unbounded_cold_pool(512, false, cls12, 32, planned, slots, bytes, /*bound_multi_class=*/true);
+    CHECK(bytes > 0 && bytes <= 128 * MiB);
+    CHECK(bytes >= 100 * MiB && slots >= 60);
+    for (const auto& z : planned) {
+        CHECK(z.slots >= 4 && z.prot_max <= z.slots);
+    }
+    CHECK(planned[0].slots == 5 && planned[1].slots == 5);
+
+    // Extreme 32-class model with 128 MiB want steps floor down (>= 1 slot/class) to stay <= want.
+    std::vector<PoolClassSpec> cls32(32, {1500 * 1024, 200});
+    plan_unbounded_cold_pool(512, false, cls32, 32, planned, slots, bytes, /*bound_multi_class=*/true);
+    CHECK(bytes <= 128 * MiB && slots >= 32);
+    for (const auto& z : planned) {
+        CHECK(z.slots >= 1 && z.prot_max <= z.slots);
+    }
+}
+
 }  // namespace
 
 int main() {
+    test_windows_soft_mmap();
+    test_warm_pin_budget();
     test_bounded_pinned_coexistence_no_quarter_split();
     test_clamping_against_tighter_safe_avail_phys();
     test_cold_lut_full_fit_skips_pool();
@@ -227,6 +504,12 @@ int main() {
     test_saturating_arithmetic_near_size_max();
     test_plan_pool_classes_no_wrap_or_hang();
     test_should_warm_ple_table();
+    test_plan_unbounded_cold_pool_zero_outside();
+    test_plan_unbounded_cold_pool_single_class();
+    test_plan_unbounded_cold_pool_multi_class();
+    test_plan_unbounded_cold_pool_edge_cases();
+    test_plan_unbounded_cold_pool_near_size_max();
+    test_plan_unbounded_cold_pool_bound_multi_class();
     if (failed) {
         std::fprintf(stderr, "poly_cold_budget_test: %d failed\n", failed);
         return 1;

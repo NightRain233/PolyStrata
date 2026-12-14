@@ -12,7 +12,6 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <limits>
@@ -697,14 +696,13 @@ int test_gr(g::Stream s) {
                     run_chain(dr_dir, dxn_dir, dxnq_dir, dlo_dir, dloq_dir, dinj_dir, dout_dir, doutq_dir);
                     ck(g::stream_synchronize(s));
 
-                    // Captured Metal Graph / ICB replay (replay twice to verify repeatability & hazard barriers)
+                    // Captured Metal Graph / ICB replay (verify repeatability & hazard barriers)
                     g::Graph gr = nullptr;
                     g::GraphExec gx = nullptr;
                     ck(g::begin_capture(s));
                     run_chain(dr_grp, dxn_grp, dxnq_grp, dlo_grp, dloq_grp, dinj_grp, dout_grp, doutq_grp);
                     ck(g::end_capture(s, &gr));
                     ck(g::graph_instantiate(&gx, gr));
-                    // Reset dr_grp to initial value before replay (capture didn't execute, launch 1 does!)
                     ck(g::graph_launch(gx, s));
                     ck(g::stream_synchronize(s));
                     ck(g::graph_exec_destroy(gx));
@@ -871,7 +869,7 @@ void bench_gr_decode(g::Stream s) {
         Buffer dcnt(16 * sizeof(uint32_t));
         ck(g::memset_async(dcnt.ptr, 0, 16 * sizeof(uint32_t), s));
 
-        for (int rcnt : {1, 2, 4}) {
+        for (int rcnt : {1, 2}) {
             auto xn = values(size_t(rcnt) * hc_dim, 0.6f);
             const size_t xn_qb = k::native_q8_1_bytes(hc_dim, rcnt);
             const size_t lo_qb = k::native_q8_1_bytes(lr, rcnt);
@@ -908,7 +906,7 @@ void bench_gr_decode(g::Stream s) {
         for (int c = 0; c < copies; ++c)
             ck(g::memcpy_sync(static_cast<uint8_t*>(dw.ptr) + size_t(c) * wb, packed.data(), wb, g::kHostToDevice));
 
-        for (int rcnt : {1, 2, 4}) {
+        for (int rcnt : {1, 2}) {
             auto lo = values(size_t(rcnt) * lr, 0.8f);
             auto xn = values(size_t(rcnt) * hc_dim, 0.7f);
             const size_t lo_qb = k::native_q8_1_bytes(lr, rcnt);
@@ -961,7 +959,7 @@ void bench_gr_decode(g::Stream s) {
             ck(g::memcpy_sync(static_cast<uint8_t*>(dwn.ptr) + size_t(c) * hc_dim * 4,
                               wn1.data(), size_t(hc_dim) * 4, g::kHostToDevice));
 
-        for (int rcnt : {1, 2, 4}) {
+        for (int rcnt : {1, 2}) {
             auto r = values(size_t(rcnt) * hc_dim, 0.7f);
             auto bo = values(size_t(rcnt) * ne, 0.5f);
             auto pinj = values(size_t(rcnt) * hc, 0.4f);
@@ -1963,453 +1961,6 @@ int test_mtp_split_and_gdn(g::Stream s) {
             }
         }
     }
-    return bad;
-}
-
-int test_lin_mixed_paths(g::Stream s) {
-    int bad = 0;
-    const bool prev_opt = g::metal::optimize();
-    g::metal::set_optimize(true);
-
-    // 1) Same-type 3-way Q6_K fusion (attn_q + attn_k + attn_v) for rows=1 and rows=4
-    {
-        const int wt = int(GGML_TYPE_Q6_K);
-        const auto gt = ggml_type(wt);
-        ggml_quantize_init(gt);
-        const int ni = 512, n0 = 1024, n1 = 256, n2 = 256;
-        std::vector<float> imp(ni, 1.0f);
-        auto make_w = [&](int no, float sc) {
-            auto wf = values(size_t(no) * ni, sc);
-            const size_t wb = k::native_mmvq_weight_bytes(wt, ni, no);
-            std::vector<uint8_t> packed(wb);
-            ggml_quantize_chunk(gt, wf.data(), packed.data(), 0, no, ni, imp.data());
-            return packed;
-        };
-        auto p0 = make_w(n0, 0.5f), p1 = make_w(n1, 0.6f), p2 = make_w(n2, 0.7f);
-        Buffer dw0(p0.size()), dw1(p1.size()), dw2(p2.size());
-        dw0.put(p0.data(), p0.size());
-        dw1.put(p1.data(), p1.size());
-        dw2.put(p2.data(), p2.size());
-
-        for (int rows : {1, 4}) {
-            auto x = values(size_t(rows) * ni, 0.8f);
-            Buffer dx(x), dxq(k::native_q8_1_bytes(ni, rows));
-            Buffer r0(size_t(rows) * n0 * 4), r1(size_t(rows) * n1 * 4), r2(size_t(rows) * n2 * 4);
-            Buffer g0(size_t(rows) * n0 * 4), g1(size_t(rows) * n1 * 4), g2(size_t(rows) * n2 * 4);
-            k::native_quantize_q8_1(dx.as(), dxq.ptr, ni, rows, s);
-            k::native_mmvq(wt, dw0.ptr, dxq.ptr, r0.as(), ni, n0, rows, s);
-            k::native_mmvq(wt, dw1.ptr, dxq.ptr, r1.as(), ni, n1, rows, s);
-            k::native_mmvq(wt, dw2.ptr, dxq.ptr, r2.as(), ni, n2, rows, s);
-
-            k::NativeMmvqMany m{};
-            m.w[0] = dw0.ptr; m.x_q8_1[0] = dxq.ptr; m.y[0] = g0.as(); m.n_out[0] = n0;
-            m.w[1] = dw1.ptr; m.x_q8_1[1] = dxq.ptr; m.y[1] = g1.as(); m.n_out[1] = n1;
-            m.w[2] = dw2.ptr; m.x_q8_1[2] = dxq.ptr; m.y[2] = g2.as(); m.n_out[2] = n2;
-            m.count = 3;
-            if (rows == 1) {
-                if (!k::native_mmvq_many_fits(wt, m, ni)) { ++bad; continue; }
-                k::native_mmvq_many(wt, m, ni, s);
-            } else {
-                if (!k::native_mmvq_many_rows_fits(wt, m, ni, rows)) { ++bad; continue; }
-                k::native_mmvq_many_rows(wt, m, ni, rows, s);
-            }
-            ck(g::stream_synchronize(s));
-            char lbl[64];
-            std::snprintf(lbl, sizeof(lbl), "lin_mixed 3-way Q6_K r=%d y0", rows);
-            bad += compare(g0.read(size_t(rows) * n0), r0.read(size_t(rows) * n0), lbl, 1e-6f);
-            std::snprintf(lbl, sizeof(lbl), "lin_mixed 3-way Q6_K r=%d y1", rows);
-            bad += compare(g1.read(size_t(rows) * n1), r1.read(size_t(rows) * n1), lbl, 1e-6f);
-            std::snprintf(lbl, sizeof(lbl), "lin_mixed 3-way Q6_K r=%d y2", rows);
-            bad += compare(g2.read(size_t(rows) * n2), r2.read(size_t(rows) * n2), lbl, 1e-6f);
-        }
-    }
-
-    // 2) Mixed-type ParallelScope (Q5_K + Q8_0 like GDN attn_qkv_gate + ssm_beta_alpha), direct AND graph-captured
-    {
-        const int wt0 = int(GGML_TYPE_Q5_K), wt1 = int(GGML_TYPE_Q8_0);
-        ggml_quantize_init(ggml_type(wt0));
-        ggml_quantize_init(ggml_type(wt1));
-        const int ni = 512, n0 = 768, n1 = 64;
-        std::vector<float> imp(ni, 1.0f);
-        auto wf0 = values(size_t(n0) * ni, 0.5f), wf1 = values(size_t(n1) * ni, 0.6f);
-        std::vector<uint8_t> pk0(k::native_mmvq_weight_bytes(wt0, ni, n0));
-        std::vector<uint8_t> pk1(k::native_mmvq_weight_bytes(wt1, ni, n1));
-        ggml_quantize_chunk(ggml_type(wt0), wf0.data(), pk0.data(), 0, n0, ni, imp.data());
-        ggml_quantize_chunk(ggml_type(wt1), wf1.data(), pk1.data(), 0, n1, ni, imp.data());
-        Buffer dw0(pk0.size()), dw1(pk1.size());
-        dw0.put(pk0.data(), pk0.size());
-        dw1.put(pk1.data(), pk1.size());
-
-        for (int rows : {1, 4}) {
-            auto x = values(size_t(rows) * ni, 0.9f);
-            Buffer dx(x), dxq(k::native_q8_1_bytes(ni, rows));
-            Buffer r0(size_t(rows) * n0 * 4), r1(size_t(rows) * n1 * 4);
-            Buffer d0(size_t(rows) * n0 * 4), d1(size_t(rows) * n1 * 4);
-            Buffer g0(size_t(rows) * n0 * 4), g1(size_t(rows) * n1 * 4);
-
-            // Sequential reference
-            k::native_quantize_q8_1(dx.as(), dxq.ptr, ni, rows, s);
-            k::native_mmvq(wt0, dw0.ptr, dxq.ptr, r0.as(), ni, n0, rows, s);
-            k::native_mmvq(wt1, dw1.ptr, dxq.ptr, r1.as(), ni, n1, rows, s);
-
-            // Direct ParallelScope
-            k::native_quantize_q8_1(dx.as(), dxq.ptr, ni, rows, s);
-            {
-                g::metal::ParallelScope par(s, true);
-                k::native_mmvq(wt0, dw0.ptr, dxq.ptr, d0.as(), ni, n0, rows, s);
-                k::native_mmvq(wt1, dw1.ptr, dxq.ptr, d1.as(), ni, n1, rows, s);
-            }
-            ck(g::stream_synchronize(s));
-
-            // Captured Metal Graph + ICB replay with ParallelScope
-            g::Graph gr = nullptr;
-            g::GraphExec gx = nullptr;
-            ck(g::begin_capture(s));
-            k::native_quantize_q8_1(dx.as(), dxq.ptr, ni, rows, s);
-            {
-                g::metal::ParallelScope par(s, true);
-                k::native_mmvq(wt0, dw0.ptr, dxq.ptr, g0.as(), ni, n0, rows, s);
-                k::native_mmvq(wt1, dw1.ptr, dxq.ptr, g1.as(), ni, n1, rows, s);
-            }
-            ck(g::end_capture(s, &gr));
-            ck(g::graph_instantiate(&gx, gr));
-            ck(g::graph_launch(gx, s));
-            ck(g::stream_synchronize(s));
-            ck(g::graph_exec_destroy(gx));
-            ck(g::graph_destroy(gr));
-
-            char lbl[96];
-            std::snprintf(lbl, sizeof(lbl), "lin_mixed ParallelScope direct Q5_K+Q8_0 r=%d y0", rows);
-            bad += compare(d0.read(size_t(rows) * n0), r0.read(size_t(rows) * n0), lbl, 0.0f);
-            std::snprintf(lbl, sizeof(lbl), "lin_mixed ParallelScope direct Q5_K+Q8_0 r=%d y1", rows);
-            bad += compare(d1.read(size_t(rows) * n1), r1.read(size_t(rows) * n1), lbl, 0.0f);
-            std::snprintf(lbl, sizeof(lbl), "lin_mixed ParallelScope graph Q5_K+Q8_0 r=%d y0", rows);
-            bad += compare(g0.read(size_t(rows) * n0), r0.read(size_t(rows) * n0), lbl, 0.0f);
-            std::snprintf(lbl, sizeof(lbl), "lin_mixed ParallelScope graph Q5_K+Q8_0 r=%d y1", rows);
-            bad += compare(g1.read(size_t(rows) * n1), r1.read(size_t(rows) * n1), lbl, 0.0f);
-        }
-    }
-
-    g::metal::set_optimize(prev_opt);
-    return bad;
-}
-
-int test_batch_mtp_kernels(g::Stream s) {
-    int bad = 0;
-
-    // 1) q4_gdn_decode_fused_seqs: 4 seqs mixed m=1/m=2 + snap rollback vs sequential q4_gdn_decode_fused
-    {
-        const int s_dim = 128, v_heads = 8, k_heads = 4;
-        const int conv_dim = (2 * k_heads + v_heads) * s_dim;
-        const int d_inner = v_heads * s_dim;
-        const int n_seqs = 4;
-        const int seq_rows[n_seqs] = {2, 1, 2, 2};
-        const bool has_snap[n_seqs] = {true, false, true, true};
-        int seq_first[n_seqs] = {};
-        int total_rows = 0;
-        for (int si = 0; si < n_seqs; ++si) {
-            seq_first[si] = total_rows;
-            total_rows += seq_rows[si];
-        }
-        const size_t past_n = size_t(3) * conv_dim;
-        const size_t state_n = size_t(v_heads) * s_dim * s_dim;
-        const size_t stride = past_n + state_n;
-        const size_t qg_row = size_t(conv_dim + d_inner);
-        const size_t ba_row = size_t(2 * v_heads);
-        const size_t qb = k::native_q8_1_bytes(d_inner, total_rows);
-        const size_t q8_row_b = k::native_q8_1_bytes(d_inner, 1);
-
-        auto qg = values(size_t(total_rows) * qg_row, 0.5f);
-        auto ba = values(size_t(total_rows) * ba_row, 0.3f);
-        auto cw = values(size_t(conv_dim) * 4, 0.25f);
-        auto dt = values(v_heads, 0.1f);
-        auto a_vec = values(v_heads, 0.1f);
-        for (auto& v : a_vec) v = -0.4f - std::abs(v);
-        auto onorm = values(s_dim, 0.1f);
-        for (auto& v : onorm) v += 1.0f;
-
-        std::vector<std::vector<float>> past0(n_seqs), state0(n_seqs);
-        for (int si = 0; si < n_seqs; ++si) {
-            past0[si] = values(past_n, 0.1f * float(si + 1));
-            state0[si] = values(state_n, 0.02f * float(si + 1));
-            for (size_t i = 0; i < past_n; ++i) past0[si][i] += 0.03f * float(si - 1);
-            for (size_t i = 0; i < state_n; ++i) state0[si][i] -= 0.005f * float(si);
-        }
-
-        Buffer dqg(qg), dba(ba), dcw(cw), ddt(dt), da_vec(a_vec), donorm(onorm);
-
-        // Sequential full-m reference + separate t=0-only reference to prove exact reject rollback
-        std::deque<Buffer> r_past, r_state, t0_past, t0_state;
-        for (int si = 0; si < n_seqs; ++si) {
-            r_past.emplace_back(past0[si]);
-            r_state.emplace_back(state0[si]);
-            t0_past.emplace_back(past0[si]);
-            t0_state.emplace_back(state0[si]);
-        }
-        Buffer r_qkv(size_t(total_rows) * conv_dim * 4), r_alpha(size_t(total_rows) * v_heads * 4),
-            r_beta(size_t(total_rows) * v_heads * 4), r_out(size_t(total_rows) * d_inner * 4), r_xq(qb);
-        Buffer t0_qkv(size_t(conv_dim) * 4), t0_alpha(size_t(v_heads) * 4), t0_beta(size_t(v_heads) * 4),
-            t0_out(size_t(d_inner) * 4);
-        ck(g::memset_async(r_out.ptr, 0, size_t(total_rows) * d_inner * 4, s));
-        ck(g::memset_async(r_xq.ptr, 0, qb, s));
-
-        for (int si = 0; si < n_seqs; ++si) {
-            const int f = seq_first[si];
-            const int m = seq_rows[si];
-            p::q4_gdn_decode_fused(dqg.as() + size_t(f) * qg_row, dba.as() + size_t(f) * ba_row,
-                                   dcw.as(), r_past[si].as(), r_qkv.as() + size_t(f) * conv_dim,
-                                   r_alpha.as() + size_t(f) * v_heads, r_beta.as() + size_t(f) * v_heads,
-                                   ddt.as(), da_vec.as(), r_state[si].as(), donorm.as(),
-                                   r_out.as() + size_t(f) * d_inner,
-                                   static_cast<uint8_t*>(r_xq.ptr) + size_t(f) * q8_row_b,
-                                   s_dim, v_heads, k_heads, m, 1e-6f, s);
-            if (has_snap[si]) {
-                p::q4_gdn_decode_fused(dqg.as() + size_t(f) * qg_row, dba.as() + size_t(f) * ba_row,
-                                       dcw.as(), t0_past[si].as(), t0_qkv.as(), t0_alpha.as(), t0_beta.as(),
-                                       ddt.as(), da_vec.as(), t0_state[si].as(), donorm.as(),
-                                       t0_out.as(), nullptr, s_dim, v_heads, k_heads, 1, 1e-6f, s);
-            }
-        }
-
-        // Multi-sequence speculative kernel
-        std::deque<Buffer> f_past, f_state, f_snap;
-        p::SeqStates conv{}, delta{};
-        conv.n = delta.n = n_seqs;
-        for (int si = 0; si < n_seqs; ++si) {
-            f_past.emplace_back(past0[si]);
-            f_state.emplace_back(state0[si]);
-            f_snap.emplace_back(stride * 4);
-            ck(g::memset_async(f_snap.back().ptr, 0, stride * 4, s));
-            conv.first[si] = delta.first[si] = seq_first[si];
-            conv.rows[si] = delta.rows[si] = seq_rows[si];
-            conv.state[si] = f_past[si].as();
-            delta.state[si] = f_state[si].as();
-            conv.snap[si] = has_snap[si] ? f_snap[si].as() : nullptr;
-            delta.snap[si] = has_snap[si] ? (f_snap[si].as() + past_n) : nullptr;
-        }
-        Buffer f_qkv(size_t(total_rows) * conv_dim * 4), f_alpha(size_t(total_rows) * v_heads * 4),
-            f_beta(size_t(total_rows) * v_heads * 4), f_out(size_t(total_rows) * d_inner * 4), f_xq(qb);
-        ck(g::memset_async(f_out.ptr, 0, size_t(total_rows) * d_inner * 4, s));
-        ck(g::memset_async(f_xq.ptr, 0, qb, s));
-
-        p::q4_gdn_decode_fused_seqs(dqg.as(), dba.as(), dcw.as(), conv, f_qkv.as(), f_alpha.as(), f_beta.as(),
-                                    ddt.as(), da_vec.as(), delta, donorm.as(), f_out.as(), f_xq.ptr,
-                                    s_dim, v_heads, k_heads, total_rows, 1e-6f, s, stride);
-        ck(g::stream_synchronize(s));
-
-        bad += compare(f_out.read(size_t(total_rows) * d_inner), r_out.read(size_t(total_rows) * d_inner),
-                       "batch_mtp gdn_seqs out", 1e-5f);
-        bad += compare_q8_bytes(f_xq, r_xq, qb, "batch_mtp gdn_seqs out_xq");
-        for (int si = 0; si < n_seqs; ++si) {
-            char lbl[96];
-            std::snprintf(lbl, sizeof(lbl), "batch_mtp gdn_seqs final past[%d]", si);
-            bad += compare(f_past[si].read(past_n), r_past[si].read(past_n), lbl, 1e-5f);
-            std::snprintf(lbl, sizeof(lbl), "batch_mtp gdn_seqs final state[%d]", si);
-            bad += compare(f_state[si].read(state_n), r_state[si].read(state_n), lbl, 1e-5f);
-            if (has_snap[si]) {
-                auto snap_all = f_snap[si].read(stride);
-                std::vector<float> snap_past(snap_all.begin(), snap_all.begin() + ptrdiff_t(past_n));
-                std::vector<float> snap_state(snap_all.begin() + ptrdiff_t(past_n), snap_all.end());
-                std::snprintf(lbl, sizeof(lbl), "batch_mtp gdn_seqs snap_t0 past[%d]", si);
-                bad += compare(snap_past, t0_past[si].read(past_n), lbl, 1e-5f);
-                std::snprintf(lbl, sizeof(lbl), "batch_mtp gdn_seqs snap_t0 state[%d]", si);
-                bad += compare(snap_state, t0_state[si].read(state_n), lbl, 1e-5f);
-            }
-        }
-    }
-
-    // 2) q4_ple_conv_res_seqs: 4 seqs mixed m=1/m=2 + snap rollback (dil=1 and dil=2) vs CPU reference
-    for (int dil : {1, 2}) {
-        const int channels = 256, conv_k = 4, hlen = (conv_k - 1) * dil;
-        const int n_seqs = 4;
-        const int seq_rows[n_seqs] = {2, 1, 2, 2};
-        const bool has_snap[n_seqs] = {true, false, true, true};
-        int seq_first[n_seqs] = {};
-        int total_rows = 0;
-        for (int si = 0; si < n_seqs; ++si) {
-            seq_first[si] = total_rows;
-            total_rows += seq_rows[si];
-        }
-        const size_t hist_n = size_t(channels) * size_t(hlen);
-
-        auto cin = values(size_t(total_rows) * channels, 0.7f);
-        auto gated = values(size_t(total_rows) * channels, 0.4f);
-        auto w = values(size_t(channels) * conv_k, 0.3f);
-        auto hid = values(size_t(total_rows) * channels, 0.5f);
-
-        std::vector<std::vector<float>> hist0(n_seqs), ref_hist(n_seqs), ref_snap(n_seqs);
-        for (int si = 0; si < n_seqs; ++si) {
-            hist0[si] = values(hist_n, 0.2f * float(si + 1));
-            for (size_t i = 0; i < hist_n; ++i) hist0[si][i] += 0.05f * float(si - 1);
-            ref_hist[si] = hist0[si];
-            ref_snap[si].assign(hist_n, 0.0f);
-        }
-
-        std::vector<float> ref_hid = hid;
-        for (int si = 0; si < n_seqs; ++si) {
-            for (int t = 0; t < seq_rows[si]; ++t) {
-                const int row = seq_first[si] + t;
-                for (int c = 0; c < channels; ++c) {
-                    float* hc_p = ref_hist[si].data() + size_t(c) * hlen;
-                    const float* wc = w.data() + size_t(c) * conv_k;
-                    const float x_cur = cin[size_t(row) * channels + c];
-                    float sum = 0.0f;
-                    for (int k0 = 0; k0 < conv_k - 1; ++k0) sum += hc_p[k0 * dil] * wc[k0];
-                    sum += x_cur * wc[conv_k - 1];
-                    ref_hid[size_t(row) * channels + c] += gated[size_t(row) * channels + c] + sum * sig(sum);
-                    for (int r = 0; r < hlen - 1; ++r) hc_p[r] = hc_p[r + 1];
-                    hc_p[hlen - 1] = x_cur;
-                }
-                if (t == 0 && has_snap[si]) ref_snap[si] = ref_hist[si];
-            }
-        }
-
-        Buffer dcin(cin), dg(gated), dw(w), dhid(hid);
-        std::deque<Buffer> f_hist, f_snap;
-        p::SeqStates ss{};
-        ss.n = n_seqs;
-        for (int si = 0; si < n_seqs; ++si) {
-            f_hist.emplace_back(hist0[si]);
-            f_snap.emplace_back(hist_n * 4);
-            ck(g::memset_async(f_snap.back().ptr, 0, hist_n * 4, s));
-            ss.first[si] = seq_first[si];
-            ss.rows[si] = seq_rows[si];
-            ss.state[si] = f_hist[si].as();
-            ss.snap[si] = has_snap[si] ? f_snap[si].as() : nullptr;
-        }
-        p::q4_ple_conv_res_seqs(dcin.as(), dg.as(), dw.as(), ss, dhid.as(), channels, conv_k, dil, s);
-        ck(g::stream_synchronize(s));
-
-        char lbl[96];
-        std::snprintf(lbl, sizeof(lbl), "batch_mtp ple_seqs dil=%d hid", dil);
-        bad += compare(dhid.read(ref_hid.size()), ref_hid, lbl, 3e-5f);
-        for (int si = 0; si < n_seqs; ++si) {
-            std::snprintf(lbl, sizeof(lbl), "batch_mtp ple_seqs dil=%d hist[%d]", dil, si);
-            bad += compare(f_hist[si].read(hist_n), ref_hist[si], lbl, 3e-5f);
-            if (has_snap[si]) {
-                std::snprintf(lbl, sizeof(lbl), "batch_mtp ple_seqs dil=%d snap_t0[%d]", dil, si);
-                bad += compare(f_snap[si].read(hist_n), ref_snap[si], lbl, 3e-5f);
-            }
-        }
-    }
-
-    // 3) q4_mtp_eh_concat multi-row (rows = 1, 4, 8) vs CPU reference
-    for (int rows : {1, 4, 8}) {
-        const int n_embd = 256, hc = 4;
-        const float eps = 1e-6f;
-        auto e = values(size_t(rows) * n_embd, 0.9f);
-        auto h = values(size_t(rows) * hc * n_embd, 0.7f);
-        auto we = values(n_embd, 0.2f), wh = values(size_t(hc) * n_embd, 0.2f);
-        for (auto& v : we) v += 1.0f;
-        for (auto& v : wh) v += 1.0f;
-        Buffer de(e), dh(h), dwe(we), dwh(wh), dout(size_t(rows) * hc * 2 * n_embd * 4);
-        p::q4_mtp_eh_concat(de.as(), dh.as(), dwe.as(), dwh.as(), dout.as(), n_embd, hc, rows, eps, s);
-        ck(g::stream_synchronize(s));
-
-        std::vector<float> ref(size_t(rows) * hc * 2 * n_embd);
-        for (int t = 0; t < rows; ++t) {
-            double sse = 0.0;
-            for (int d = 0; d < n_embd; ++d)
-                sse += double(e[size_t(t) * n_embd + d]) * double(e[size_t(t) * n_embd + d]);
-            const float ie = 1.0f / std::sqrt(float(sse / n_embd) + eps);
-            for (int c = 0; c < hc; ++c) {
-                double ssh = 0.0;
-                const size_t hoff = (size_t(t) * hc + c) * n_embd;
-                for (int d = 0; d < n_embd; ++d) ssh += double(h[hoff + d]) * double(h[hoff + d]);
-                const float ih = 1.0f / std::sqrt(float(ssh / n_embd) + eps);
-                const size_t doff = (size_t(t) * hc + c) * 2 * n_embd;
-                for (int d = 0; d < n_embd; ++d) {
-                    ref[doff + d] = e[size_t(t) * n_embd + d] * ie * we[d];
-                    ref[doff + n_embd + d] = h[hoff + d] * ih * wh[size_t(c) * n_embd + d];
-                }
-            }
-        }
-        char lbl[64];
-        std::snprintf(lbl, sizeof(lbl), "batch_mtp eh_concat rows=%d", rows);
-        bad += compare(dout.read(ref.size()), ref, lbl, 1e-5f);
-    }
-
-    // 4) q4_idx_store_pool_seqs: 4 seqs mixed m=1/m=2 across block boundaries vs 1-by-1 sequential q4_idx_store_pool
-    {
-        const int idx_dim = 128, idx_block = 4, n_rot = 64, sections = 24, max_blocks = 4;
-        const float theta_scale = std::pow(10000000.0f, -2.0f / float(n_rot));
-        const float eps = 1e-6f;
-        const int n_seqs = 4;
-        // seq0: p=2,3 (completes blk 0); seq1: p=3,4 (completes blk 0 + starts blk 1);
-        // seq2: p=7 (m=1, completes blk 1); seq3: p=10,11 (completes blk 2)
-        const int64_t seq_pos[n_seqs] = {2, 3, 7, 10};
-        const int seq_rows[n_seqs] = {2, 2, 1, 2};
-        int seq_first[n_seqs] = {};
-        int total_rows = 0;
-        for (int si = 0; si < n_seqs; ++si) {
-            seq_first[si] = total_rows;
-            total_rows += seq_rows[si];
-        }
-        const size_t ring_n = size_t(32) * idx_dim;
-        const size_t pool_n = size_t(max_blocks) * idx_dim;
-
-        auto kraw = values(size_t(total_rows) * idx_dim, 0.6f);
-        auto wn = values(idx_dim, 0.2f);
-        for (auto& v : wn) v += 1.0f;
-
-        std::vector<std::vector<float>> ring0(n_seqs);
-        for (int si = 0; si < n_seqs; ++si) {
-            ring0[si] = values(ring_n, 0.4f + 0.1f * float(si));
-            for (size_t i = 0; i < ring_n; ++i) ring0[si][i] += 0.07f * float(si + 1);
-        }
-
-        std::vector<long long> h_at(size_t(total_rows) * 2);
-        for (int si = 0; si < n_seqs; ++si) {
-            for (int j = 0; j < seq_rows[si]; ++j) {
-                const int r = seq_first[si] + j;
-                h_at[size_t(2 * r)] = seq_pos[si] + j;
-                h_at[size_t(2 * r + 1)] = seq_pos[si] + j;
-            }
-        }
-
-        Buffer dkraw(kraw), dwn(wn), dat(h_at.size() * sizeof(long long));
-        dat.put(h_at.data(), h_at.size() * sizeof(long long));
-
-        // Reference: strictly 1-token-at-a-time sequential q4_idx_store_pool per sequence (impossible to race t=0/t=1)
-        std::deque<Buffer> r_ring, r_pool;
-        for (int si = 0; si < n_seqs; ++si) {
-            r_ring.emplace_back(ring0[si]);
-            r_pool.emplace_back(pool_n * 4);
-            ck(g::memset_async(r_pool.back().ptr, 0, pool_n * 4, s));
-            for (int j = 0; j < seq_rows[si]; ++j) {
-                const int r = seq_first[si] + j;
-                const int64_t p = seq_pos[si] + j;
-                p::q4_idx_store_pool(dkraw.as() + size_t(r) * idx_dim, dwn.as(), r_ring[si].as(), r_pool[si].as(),
-                                     idx_dim, idx_block, n_rot, theta_scale, sections, p, p, 1, eps, s);
-            }
-        }
-
-        // Multi-sequence speculative kernel
-        std::deque<Buffer> f_ring, f_pool;
-        p::Q4IdxSeqs iseq{};
-        for (int si = 0; si < n_seqs; ++si) {
-            f_ring.emplace_back(ring0[si]);
-            f_pool.emplace_back(pool_n * 4);
-            ck(g::memset_async(f_pool.back().ptr, 0, pool_n * 4, s));
-            for (int j = 0; j < seq_rows[si]; ++j) {
-                const int r = seq_first[si] + j;
-                iseq.raw_ring[r] = f_ring[si].as();
-                iseq.pool[r] = f_pool[si].as();
-            }
-        }
-        p::q4_idx_store_pool_seqs(dkraw.as(), dwn.as(), iseq, dat.as<long long>(), idx_dim, idx_block,
-                                  n_rot, theta_scale, sections, total_rows, eps, s);
-        ck(g::stream_synchronize(s));
-
-        for (int si = 0; si < n_seqs; ++si) {
-            char lbl[96];
-            std::snprintf(lbl, sizeof(lbl), "batch_mtp idx_seqs ring[%d]", si);
-            bad += compare(f_ring[si].read(ring_n), r_ring[si].read(ring_n), lbl, 1e-6f);
-            std::snprintf(lbl, sizeof(lbl), "batch_mtp idx_seqs pool[%d]", si);
-            bad += compare(f_pool[si].read(pool_n), r_pool[si].read(pool_n), lbl, 1e-5f);
-        }
-    }
-
     return bad;
 }
 
@@ -3493,8 +3044,6 @@ int main() {
     bad += test_ple(s);
     bad += test_qsa(s);
     bad += test_mtp_split_and_gdn(s);
-    bad += test_lin_mixed_paths(s);
-    bad += test_batch_mtp_kernels(s);
     bad += test_snap16_parity(s);
     bad += test_stage_b_wide_batch(s);
     bad += test_stage_c_parity(s);

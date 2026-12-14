@@ -1,6 +1,7 @@
 // src/poly/qwen35.cpp - the layers of Qwen3.5 and Qwen3.6 with routed experts.  The reference for the math is
 // llama.cpp's qwen35moe graph.
 #include "qwen35.hpp"
+#include "basinkv_paged.hpp"
 
 #include "q35_scratch_arena.hpp"
 
@@ -37,16 +38,6 @@ constexpr size_t kScoreFloats = size_t(16) << 20;  // the attention's scores of 
 // about 16/3 * head_dim rows, well under this, so real prompts take the same products the fp16 path takes.
 constexpr size_t kQ8WorkRows = 2048;
 
-// n rows of `width` bytes, dpitch apart at dst and spitch apart at src (the Metal shim has no cudaMemcpy2D, and
-// there the rows of a cache are always back to back)
-void copy_rows(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t n, cudaMemcpyKind kind,
-               const char* what) {
-#if !defined(STRATA_GPU_METAL)
-    if (dpitch != width || spitch != width) return ck(cudaMemcpy2D(dst, dpitch, src, spitch, width, n, kind), what);
-#endif
-    ck(cudaMemcpy(dst, src, n * width, kind), what);
-}
-
 }  // namespace
 
 void Qwen35::begin_pass() {
@@ -55,7 +46,9 @@ void Qwen35::begin_pass() {
 }
 
 Qwen35::~Qwen35() {
-    if (basinkv_) basinkv_->destroy();
+    for (auto& p : basinkvs_) if (p) p->destroy();
+    basinkvs_.clear();
+    basin_store_.reset();
     if (kv_stream_) cudaStreamSynchronize(cs(kv_stream_));
     for (int i = 0; i < 2; ++i) {
         if (kv_ev_[i]) cudaEventDestroy((cudaEvent_t) kv_ev_[i]);
@@ -72,6 +65,7 @@ void Qwen35::check_draft_block() {
 }
 
 void Qwen35::load_geometry() {
+    check_tu_abi("qwen35");
     gdn_mma_.capture_request();
     load_shape();
     auto find = [&](const char* key) { return meta_in(*gg_, key); };
@@ -230,6 +224,7 @@ void Qwen35::alloc_caches() {
     for (int il = 0; il < (int) blocks_.size(); ++il) {
         Block& B = blocks_[(size_t) il];
         if (!runs(il)) continue;
+        DraftAllocGuard draft_guard(alloc_for_draft_, il == n_layer_);
         if (B.gdn) {
             B.past = st;
             st += past_n;
@@ -285,9 +280,8 @@ void Qwen35::alloc_caches() {
     const size_t fewest = mask_ >= 0 ? std::min(opt_.window, rows_) : 1;
     chunk_ = (int) std::clamp<size_t>(kScoreFloats / ((size_t) n_head_ * opt_.max_context), fewest, (size_t) rows_);
     if (axes_) return;   // bind(): a call's scratch is every sequence's
-    if (basinkv_on() && basin_idx > 0) {
+    if (basinkv_on() && basin_idx > 0 && basinkvs_.empty()) {
         BasinKvConfig cfg;
-        cfg.n_seqs       = opt_.batch + 1;
         cfg.n_layers     = basin_idx;
         cfg.n_head_q     = n_head_;
         cfg.n_head_kv    = n_kv_;
@@ -304,58 +298,67 @@ void Qwen35::alloc_caches() {
         cfg.host_quant   = basinkv_parse_host_quant(opt_.basinkv_kv_quant);
         cfg.hot_quant    = basinkv_parse_hot_quant(opt_.basinkv_hot_quant);
         cfg.device_id    = device_;
-        cfg.pool_mib     = opt_.basinkv_pool_mib;
-        basinkv_ = std::make_unique<BasinKvPool>();
-        basinkv_->init(cfg);
-        const BasinKvFootprint fp = basinkv_->footprint();
+        const int n_seqs = std::max(1, opt_.batch + 1);
+        basin_store_ = basinkv_make_store(cfg, n_seqs, opt_.basinkv_pool_mib, "Qwen35");
+        basinkvs_.resize((size_t) n_seqs);
+        for (int s = 0; s < n_seqs; ++s) {
+            basinkvs_[(size_t) s] = std::make_unique<BasinKvPool>();
+            if (basin_store_) basinkvs_[(size_t) s]->init(cfg, basin_store_);
+            else basinkvs_[(size_t) s]->init(cfg);
+            basinkvs_[(size_t) s]->set_seq_tag(s);
+        }
+        const BasinKvFootprint fp = basinkvs_[0]->footprint();
         const double mib = 1.0 / double(1024 * 1024);
-        if (cfg.is_paged()) {
-            std::fprintf(stderr,
-                         "strata-poly: BasinKV: %d seqs x %d attn layers, resident %d tok (%d sink + %d sparse + %d local, B=%d), "
-                         "cap=%d, index=%s (alpha=%.2f, beta=%.2f), host=%s, hot=%s, pool=paged(%d blks), UVA=%s | "
-                         "GPU %.1f MiB (hot %.1f + idx %.1f + meta %.1f), pinned RAM %.1f MiB\n",
-                         cfg.n_seqs, cfg.n_layers, cfg.resident_tokens(), cfg.sink_blocks, cfg.sparse_blocks, cfg.local_blocks,
-                         cfg.block_size, cfg.transfer_cap, basinkv_index_mode_name(cfg.index_mode),
-                         cfg.effective_alpha(), cfg.sphere_beta, basinkv_host_quant_name(cfg.host_quant),
-                         basinkv_hot_quant_name(cfg.hot_quant),
-                         basinkv_->pool_capacity_blocks(),
-                         basinkv_->is_using_uva() ? "on" : "off (staged fallback)",
-                         fp.gpu_total_bytes * mib, fp.gpu_hot_kv_bytes * mib, fp.gpu_index_bytes * mib,
-                         fp.gpu_meta_bytes * mib, fp.host_pinned_bytes * mib);
-        } else if (cfg.hot_is_q8()) {
-            std::fprintf(stderr,
-                         "strata-poly: BasinKV: %d seqs x %d attn layers, resident %d tok (%d sink + %d sparse + %d local, B=%d), "
-                         "cap=%d, index=%s (alpha=%.2f, beta=%.2f), host=%s, hot=%s, UVA=%s | "
-                         "GPU %.1f MiB (hot %.1f + idx %.1f + meta %.1f), pinned RAM %.1f MiB\n",
-                         cfg.n_seqs, cfg.n_layers, cfg.resident_tokens(), cfg.sink_blocks, cfg.sparse_blocks, cfg.local_blocks,
-                         cfg.block_size, cfg.transfer_cap, basinkv_index_mode_name(cfg.index_mode),
-                         cfg.effective_alpha(), cfg.sphere_beta, basinkv_host_quant_name(cfg.host_quant),
-                         basinkv_hot_quant_name(cfg.hot_quant),
-                         basinkv_->is_using_uva() ? "on" : "off (staged fallback)",
-                         fp.gpu_total_bytes * mib, fp.gpu_hot_kv_bytes * mib, fp.gpu_index_bytes * mib,
-                         fp.gpu_meta_bytes * mib, fp.host_pinned_bytes * mib);
-        } else if (cfg.n_seqs > 1) {
-            std::fprintf(stderr,
-                         "strata-poly: BasinKV: %d seqs x %d attn layers, resident %d tok (%d sink + %d sparse + %d local, B=%d), "
-                         "cap=%d, index=%s (alpha=%.2f, beta=%.2f), host=%s, UVA=%s | "
-                         "GPU %.1f MiB (hot %.1f + idx %.1f + meta %.1f), pinned RAM %.1f MiB\n",
-                         cfg.n_seqs, cfg.n_layers, cfg.resident_tokens(), cfg.sink_blocks, cfg.sparse_blocks, cfg.local_blocks,
-                         cfg.block_size, cfg.transfer_cap, basinkv_index_mode_name(cfg.index_mode),
-                         cfg.effective_alpha(), cfg.sphere_beta, basinkv_host_quant_name(cfg.host_quant),
-                         basinkv_->is_using_uva() ? "on" : "off (staged fallback)",
-                         fp.gpu_total_bytes * mib, fp.gpu_hot_kv_bytes * mib, fp.gpu_index_bytes * mib,
-                         fp.gpu_meta_bytes * mib, fp.host_pinned_bytes * mib);
+        if (n_seqs == 1) {
+            if (cfg.hot_is_q8()) {
+                std::fprintf(stderr,
+                             "strata-poly: BasinKV: %d attn layers, resident %d tok (%d sink + %d sparse + %d local, B=%d), "
+                             "cap=%d, index=%s (alpha=%.2f, beta=%.2f), host=%s, hot=%s, UVA=%s | "
+                             "GPU %.1f MiB (hot %.1f + idx %.1f + meta %.1f), pinned RAM %.1f MiB\n",
+                             cfg.n_layers, cfg.resident_tokens(), cfg.sink_blocks, cfg.sparse_blocks, cfg.local_blocks,
+                             cfg.block_size, cfg.transfer_cap, basinkv_index_mode_name(cfg.index_mode),
+                             cfg.effective_alpha(), cfg.sphere_beta, basinkv_host_quant_name(cfg.host_quant),
+                             basinkv_hot_quant_name(cfg.hot_quant),
+                             basinkvs_[0]->is_using_uva() ? "on" : "off (staged fallback)",
+                             fp.gpu_total_bytes * mib, fp.gpu_hot_kv_bytes * mib, fp.gpu_index_bytes * mib,
+                             fp.gpu_meta_bytes * mib, fp.host_pinned_bytes * mib);
+            } else {
+                std::fprintf(stderr,
+                             "strata-poly: BasinKV: %d attn layers, resident %d tok (%d sink + %d sparse + %d local, B=%d), "
+                             "cap=%d, index=%s (alpha=%.2f, beta=%.2f), host=%s, UVA=%s | "
+                             "GPU %.1f MiB (hot %.1f + idx %.1f + meta %.1f), pinned RAM %.1f MiB\n",
+                             cfg.n_layers, cfg.resident_tokens(), cfg.sink_blocks, cfg.sparse_blocks, cfg.local_blocks,
+                             cfg.block_size, cfg.transfer_cap, basinkv_index_mode_name(cfg.index_mode),
+                             cfg.effective_alpha(), cfg.sphere_beta, basinkv_host_quant_name(cfg.host_quant),
+                             basinkvs_[0]->is_using_uva() ? "on" : "off (staged fallback)",
+                             fp.gpu_total_bytes * mib, fp.gpu_hot_kv_bytes * mib, fp.gpu_index_bytes * mib,
+                             fp.gpu_meta_bytes * mib, fp.host_pinned_bytes * mib);
+            }
         } else {
-            std::fprintf(stderr,
-                         "strata-poly: BasinKV: %d attn layers, resident %d tok (%d sink + %d sparse + %d local, B=%d), "
-                         "cap=%d, index=%s (alpha=%.2f, beta=%.2f), host=%s, UVA=%s | "
-                         "GPU %.1f MiB (hot %.1f + idx %.1f + meta %.1f), pinned RAM %.1f MiB\n",
-                         cfg.n_layers, cfg.resident_tokens(), cfg.sink_blocks, cfg.sparse_blocks, cfg.local_blocks,
-                         cfg.block_size, cfg.transfer_cap, basinkv_index_mode_name(cfg.index_mode),
-                         cfg.effective_alpha(), cfg.sphere_beta, basinkv_host_quant_name(cfg.host_quant),
-                         basinkv_->is_using_uva() ? "on" : "off (staged fallback)",
-                         fp.gpu_total_bytes * mib, fp.gpu_hot_kv_bytes * mib, fp.gpu_index_bytes * mib,
-                         fp.gpu_meta_bytes * mib, fp.host_pinned_bytes * mib);
+            if (cfg.hot_is_q8()) {
+                std::fprintf(stderr,
+                             "strata-poly: BasinKV (%d sequences): %d attn layers, resident %d tok (%d sink + %d sparse + %d local, B=%d), "
+                             "cap=%d, index=%s (alpha=%.2f, beta=%.2f), host=%s, hot=%s, UVA=%s | "
+                             "GPU %.1f MiB/seq (%.1f MiB total), pinned RAM %.1f MiB/seq (%.1f MiB total)\n",
+                             n_seqs, cfg.n_layers, cfg.resident_tokens(), cfg.sink_blocks, cfg.sparse_blocks, cfg.local_blocks,
+                             cfg.block_size, cfg.transfer_cap, basinkv_index_mode_name(cfg.index_mode),
+                             cfg.effective_alpha(), cfg.sphere_beta, basinkv_host_quant_name(cfg.host_quant),
+                             basinkv_hot_quant_name(cfg.hot_quant),
+                             basinkvs_[0]->is_using_uva() ? "on" : "off (staged fallback)",
+                             fp.gpu_total_bytes * mib, fp.gpu_total_bytes * mib * n_seqs,
+                             fp.host_pinned_bytes * mib, fp.host_pinned_bytes * mib * n_seqs);
+            } else {
+                std::fprintf(stderr,
+                             "strata-poly: BasinKV (%d sequences): %d attn layers, resident %d tok (%d sink + %d sparse + %d local, B=%d), "
+                             "cap=%d, index=%s (alpha=%.2f, beta=%.2f), host=%s, UVA=%s | "
+                             "GPU %.1f MiB/seq (%.1f MiB total), pinned RAM %.1f MiB/seq (%.1f MiB total)\n",
+                             n_seqs, cfg.n_layers, cfg.resident_tokens(), cfg.sink_blocks, cfg.sparse_blocks, cfg.local_blocks,
+                             cfg.block_size, cfg.transfer_cap, basinkv_index_mode_name(cfg.index_mode),
+                             cfg.effective_alpha(), cfg.sphere_beta, basinkv_host_quant_name(cfg.host_quant),
+                             basinkvs_[0]->is_using_uva() ? "on" : "off (staged fallback)",
+                             fp.gpu_total_bytes * mib, fp.gpu_total_bytes * mib * n_seqs,
+                             fp.host_pinned_bytes * mib, fp.host_pinned_bytes * mib * n_seqs);
+            }
         }
         basin_stage_rows_ = std::min(opt_.max_context, std::max(4096, rows_));
         basin_stage_k_ = (uint16_t*) dmalloc((size_t) basin_stage_rows_ * row, "BasinKV prefill stage K");
@@ -532,7 +535,7 @@ void Qwen35::assign_scratch() {
     const char* fd = std::getenv("STRATA_FDEC");
     if (!(fd && std::atoi(fd) == 0) && !fdec_) {
         fdec_ = fdec_fits(head_dim_, n_head_, n_kv_, (int) opt_.max_context, (size_t) chunk_ * n_head_ * opt_.max_context);
-        fdec_from_ = fd && std::atoi(fd) == 1 ? 0 : 4096;
+        fdec_from_ = ((fd && std::atoi(fd) == 1) || fdec_xor_enabled()) ? 0 : 4096;
         if (fdec_ || (fd && std::atoi(fd) == 1))
             std::fprintf(stderr, "strata-poly: STRATA_FDEC: decode attention %s\n",
                          !fdec_ ? "unchanged (no kernel for it on this card)"
@@ -567,47 +570,16 @@ void Qwen35::save_layer(int il, int64_t, uint8_t* dst) {
 
 std::string Qwen35::row_format_tag() const {
     if (!basinkv_on()) return {};
-    const BasinHostQuant hq = basinkv_ ? basinkv_->config().host_quant : basinkv_parse_host_quant(opt_.basinkv_kv_quant);
-    const uint64_t seed = basinkv_ ? basinkv_->config().wht_seed : BasinKvConfig{}.wht_seed;
+    const BasinKvPool* pool = basinkv_of(0);
+    const BasinHostQuant hq = pool ? pool->config().host_quant : basinkv_parse_host_quant(opt_.basinkv_kv_quant);
+    const uint64_t seed = pool ? pool->config().wht_seed : BasinKvConfig{}.wht_seed;
     return "basinkv:packed:v1:" + std::string(basinkv_host_quant_name(hq)) + ":seed=" + std::to_string(seed);
-}
-
-bool Qwen35::supports_cow_prefix() const {
-    return !next_ && basinkv_on() && basinkv_ && basinkv_->is_paged();
-}
-
-uint64_t Qwen35::capture_cow_prefix(int64_t prefix_len) {
-    if (!supports_cow_prefix() || prefix_len <= 0) return 0;
-    return basinkv_->capture_prefix_cow(bound_, (int32_t) prefix_len, st_);
-}
-
-bool Qwen35::mount_cow_prefix(uint64_t snapshot_id, int64_t target_len) {
-    if (!supports_cow_prefix() || snapshot_id == 0) return false;
-    return basinkv_->mount_prefix_cow(snapshot_id, bound_, (int32_t) target_len, st_);
-}
-
-bool Qwen35::has_cow_prefix(uint64_t snapshot_id) const {
-    return supports_cow_prefix() && basinkv_->has_prefix_cow(snapshot_id);
-}
-
-size_t Qwen35::cow_prefix_bytes(uint64_t snapshot_id) const {
-    return supports_cow_prefix() ? basinkv_->prefix_cow_index_bytes(snapshot_id) : 0u;
-}
-
-void Qwen35::release_cow_prefix(uint64_t snapshot_id) {
-    if (basinkv_ && basinkv_->is_paged() && snapshot_id != 0) basinkv_->release_prefix_cow(snapshot_id, st_);
-}
-
-void Qwen35::ensure_step_headroom(const int* seqs, int n_seqs, int tokens_per_seq) {
-    if (basinkv_ && basinkv_->is_paged()) {
-        basinkv_->ensure_decode_headroom(seqs, n_seqs, tokens_per_seq, st_, /*allow_sync=*/true);
-    }
-    if (next_) next_->ensure_step_headroom(seqs, n_seqs, tokens_per_seq);
 }
 
 size_t Qwen35::card_row_bytes() const {
     if (basinkv_on()) {
-        const BasinHostQuant hq = basinkv_ ? basinkv_->config().host_quant : basinkv_parse_host_quant(opt_.basinkv_kv_quant);
+        const BasinKvPool* pool = basinkv_of(0);
+        const BasinHostQuant hq = pool ? pool->config().host_quant : basinkv_parse_host_quant(opt_.basinkv_kv_quant);
         return (size_t) n_attn_ * basinkv_packed_row_bytes(n_kv_, head_dim_, hq);
     }
     if (opt_.kv_format == KvFmt::kQ4_0) return (size_t) n_attn_ * 2 * (size_t) n_kv_ * (head_dim_ / 32) * sizeof(block_q4_0);
@@ -623,13 +595,17 @@ void Qwen35::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
     ck(cudaStreamSynchronize(cs(st_)), "save rows");
     if (kv_stream_) ck(cudaStreamSynchronize(cs(kv_stream_)), "save rows kv_stream");
     if (basinkv_on()) {
-        if (!basinkv_ || n == 0) return;
-        const size_t row = basinkv_->packed_row_bytes(), bytes = (size_t) n * row;
-        for (int il = 0; il < (int) blocks_.size(); ++il) {
-            const Block& B = blocks_[(size_t) il];
+        BasinKvPool* pool = basinkv_cur();
+        if (!pool || n == 0) return;
+        // The MTP pad and a tail flush take cold blocks: promise them first, so they cannot use another's.
+        if (!basinkv_prepare_save(basin_store_.get(), pool, first + n, st_))
+            throw KvFull("BasinKV paged cold pool: no blocks to save these rows; existing rows are preserved");
+        const size_t row = pool->packed_row_bytes(), bytes = (size_t) n * row;
+        for (size_t bi = 0; bi < blocks_.size(); ++bi) {
+            const Block& B = blocks_[bi];
             if (B.basin_layer < 0) continue;
-            if (il == n_layer_) basinkv_->pad_zeros_seq(bound_, B.basin_layer, (int32_t) (first + n), st_);
-            basinkv_->export_rows_seq_packed(bound_, B.basin_layer, (int32_t) first, (int32_t) n, dst, st_);
+            if ((int) bi == n_layer_) pool->pad_zeros_to(B.basin_layer, (int32_t) (first + n), st_);
+            pool->export_rows_packed(B.basin_layer, (int32_t) first, (int32_t) n, dst, st_);
             dst += bytes;
         }
         return;
@@ -667,8 +643,8 @@ void Qwen35::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
             if (host) {
                 std::memcpy(dst, (const uint8_t*) cache + at, (size_t) n * width);
             } else {
-                copy_rows(dst, width, (const uint8_t*) cache + at, pitch, width, (size_t) n, cudaMemcpyDeviceToHost,
-                          "save rows");
+                copy_rows_2d(dst, width, (const uint8_t*) cache + at, pitch, width, (size_t) n, cudaMemcpyDeviceToHost,
+                             "save rows");
             }
             dst += (size_t) n * width;
         };
@@ -771,8 +747,8 @@ void Qwen35::sync_hot_ring(int64_t pos) {
 
 // The engine's state for a position is brought back: the ring or BasinKV follows it.
 void Qwen35::load_extra(const uint8_t*, int64_t pos) {
-    if (basinkv_) {
-        basinkv_->truncate_seq(bound_, (int32_t) pos, st_);
+    if (BasinKvPool* pool = basinkv_cur()) {
+        pool->truncate_all((int32_t) pos, st_);
         return;
     }
     sync_hot_ring(pos);
@@ -786,14 +762,15 @@ void Qwen35::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int
     if (kv_stream_) ck(cudaStreamSynchronize(cs(kv_stream_)), "load rows kv_stream");
     prefetched_il_ = -1;
     if (basinkv_on()) {
-        if (!basinkv_ || n == 0) return;
-        const size_t row = basinkv_->packed_row_bytes();
+        BasinKvPool* pool = basinkv_cur();
+        if (!pool || n == 0) return;
+        const size_t row = pool->packed_row_bytes();
         const size_t skip = (size_t) (first - from) * row, all = (size_t) count * row;
-        for (int il = 0; il < (int) blocks_.size(); ++il) {
-            const Block& B = blocks_[(size_t) il];
+        for (size_t bi = 0; bi < blocks_.size(); ++bi) {
+            const Block& B = blocks_[bi];
             if (B.basin_layer < 0) continue;
-            if (il == n_layer_) basinkv_->pad_zeros_seq(bound_, B.basin_layer, (int32_t) first, st_);
-            basinkv_->import_rows_seq_packed(bound_, B.basin_layer, src + skip, (int32_t) first, (int32_t) n, st_);
+            if ((int) bi == n_layer_) pool->pad_zeros_to(B.basin_layer, (int32_t) first, st_);
+            pool->import_rows_packed(B.basin_layer, src + skip, (int32_t) first, (int32_t) n, st_);
             src += all;
         }
         return;
@@ -832,8 +809,8 @@ void Qwen35::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int
             if (host) {
                 std::memcpy((uint8_t*) cache + at, src + (size_t) (first - from) * width, (size_t) n * width);
             } else {
-                copy_rows((uint8_t*) cache + at, pitch, src + (size_t) (first - from) * width, width, width, (size_t) n,
-                          cudaMemcpyHostToDevice, "load rows");
+                copy_rows_2d((uint8_t*) cache + at, pitch, src + (size_t) (first - from) * width, width, width, (size_t) n,
+                             cudaMemcpyHostToDevice, "load rows");
             }
             src += (size_t) count * width;
         };
@@ -991,13 +968,17 @@ void Qwen35::attn_store(Block& B, int64_t pos, int n) {
     head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, first, n, rms_eps_, st_,
                    nullptr, axes, sections_, at ? at + 1 : nullptr);
     if (basinkv_on()) {
+        BasinKvPool* pool = basinkv_cur();
+        if (!pool) throw std::logic_error("Qwen35 BasinKV: missing current sequence pool");
+        if (!(recording_ && !direct_) && (size_t) n_layer_ < blocks_.size() && &B == &blocks_[(size_t) n_layer_])
+            pool->pad_zeros_to(B.basin_layer, (int32_t) pos, st_);
         if (recording_ && !direct_) {
             if (n != 1) throw std::logic_error("BasinKV graph capture supports single-token decode only");
-            basinkv_->append_decode_token_graph_seq_f32(bound_, B.basin_layer, k_, v_, at, st_);
+            pool->append_decode_token_graph_f32(B.basin_layer, k_, v_, at, st_);
         } else if (n == 1) {
-            basinkv_->append_decode_token_seq_f32(bound_, B.basin_layer, k_, v_, (int32_t) pos, st_);
+            pool->append_decode_token_f32(B.basin_layer, k_, v_, (int32_t) pos, st_);
         } else {
-            basinkv_->append_prefill_chunk_seq_f32(bound_, B.basin_layer, k_, v_, (int32_t) pos, n, st_);
+            pool->append_prefill_chunk_f32(B.basin_layer, k_, v_, (int32_t) pos, n, st_);
         }
         return;
     }
@@ -1390,113 +1371,72 @@ void Qwen35::prefetch_layer(int il, int n) {
 // Under BasinKV, once pos >= resident_tokens() the hot slab has fixed size W*B, so one bucket suffices.
 int Qwen35::head_key(int il, int n) const {
     if (blocks_[(size_t) il].gdn) return 0;
-    if (basinkv_on() && basinkv_) {
-        return pos_ < basinkv_->resident_tokens() ? room_key(n) : 30;
+    if (basinkv_on()) {
+        const BasinKvPool* pool = basinkv_cur();
+        if (pool) return pos_ < pool->resident_tokens() ? room_key(n) : 30;
     }
     return room_key(n);
 }
 
 void Qwen35::on_reset() {
-    if (basinkv_) basinkv_->reset_seq(bound_, st_);
-}
-
-void Qwen35::on_eval_done(int64_t, int) {
-    if (basinkv_ && basinkv_->is_paged() && metal_bell_active_slots_ == 0) {
-        const int32_t s = bound_;
-        basinkv_->ensure_decode_headroom(&s, 1, 1, st_, /*allow_sync=*/true);
-    }
+    if (BasinKvPool* pool = basinkv_cur()) pool->reset_all(st_);
 }
 
 void Qwen35::on_copy_seq(int from, int to) {
-    if (basinkv_) basinkv_->copy_seq(from, to, st_);
+    if (from == to) return;
+    BasinKvPool* src = basinkv_of(from);
+    BasinKvPool* dst = basinkv_of(to);
+    if (src && dst) dst->copy_from(*src, st_);
 }
 
 void Qwen35::on_keep_truncate(int64_t new_pos, int, int) {
-    if (!basinkv_) return;
+    BasinKvPool* pool = basinkv_cur();
+    if (!pool) return;
     for (int il = 0; il < n_layer_; ++il) {
         if (runs(il) && blocks_[(size_t) il].basin_layer >= 0)
-            basinkv_->truncate_layer_seq(bound_, blocks_[(size_t) il].basin_layer, (int32_t) new_pos, st_);
+            pool->truncate_layer(blocks_[(size_t) il].basin_layer, (int32_t) new_pos, st_);
     }
 }
 
 void Qwen35::on_after_keep(int64_t new_pos) {
-    if (!basinkv_) return;
-    if (basinkv_->is_paged() && !metal_bell_in_pass()) {
-        const int32_t s = bound_;
-        basinkv_->ensure_decode_headroom(&s, 1, 1, st_, /*allow_sync=*/true);
-    }
-    if (!draft_ || (int) blocks_.size() <= n_layer_) return;
+    BasinKvPool* pool = basinkv_cur();
+    if (!pool || !draft_ || (int) blocks_.size() <= n_layer_) return;
     const int bl = blocks_[(size_t) n_layer_].basin_layer;
-    if (bl >= 0) basinkv_->truncate_layer_seq(bound_, bl, (int32_t) new_pos, st_);
+    if (bl >= 0) pool->truncate_layer(bl, (int32_t) new_pos, st_);
 }
 
 bool Qwen35::can_record(int n) const {
     if (!basinkv_on()) return true;
-    return n == 1 && !block_pass_ && basinkv_ && basinkv_->is_using_uva();
-}
-
-bool Qwen35::can_direct_bell(int n) const {
-    if (kv_ring() > 0) return false;
-    if (!in_step_ && !images_.empty()) {
-        const bool hits_image = std::any_of(images_.begin(), images_.end(), [&](const Image& im) {
-            return im.at < pos_ + n && im.at + im.n > pos_;
-        });
-        if (hits_image) return false;
-    }
-    if (!basinkv_on()) return true;
-    if (!basinkv_ || !basinkv_->is_using_uva()) return false;
-    if (!in_step_ && (block_pass_ || n >= kStageRows)) return false;
-    return true;
-}
-
-void Qwen35::on_before_direct_bell(const int* seqs, int n, int tokens_per_seq) {
-    if (!basinkv_) return;
-    basinkv_->join_all_pending(st_);
-    basinkv_->sync_host_state(st_);
-    for (int i = 0; i < n; ++i) {
-        const int s = seqs[i];
-        const int64_t s_pos = (s == bound_) ? pos_ : seqs_[(size_t) s].pos;
-        for (int il = lo_; il < hi_; ++il) {
-            const int bl = blocks_[(size_t) il].basin_layer;
-            if (bl >= 0 && basinkv_->seq_len_seq(s, bl) > (int32_t) s_pos)
-                basinkv_->truncate_layer_seq(s, bl, (int32_t) s_pos, st_);
-        }
-    }
-    basinkv_->ensure_decode_headroom(seqs, n, std::max(1, tokens_per_seq), st_);
+    const BasinKvPool* pool = basinkv_of(0);
+    return n == 1 && !block_pass_ && pool && pool->is_using_uva();
 }
 
 void Qwen35::on_before_capture() {
-    if (!basinkv_) return;
-    basinkv_->join_all_pending(st_);
-    if (basinkv_->is_paged()) {
-        const int32_t s = bound_;
-        basinkv_->ensure_decode_headroom(&s, 1, 1, st_, /*allow_sync=*/true);
-    }
+    for (auto& p : basinkvs_) if (p) p->join_all_pending(st_);
 }
 
 void Qwen35::on_end_capture() {
-    if (basinkv_) basinkv_->join_bg_in_capture(st_);
+    for (auto& p : basinkvs_) if (p) p->join_bg_in_capture(st_);
 }
 
 void Qwen35::on_graph_launch() {
-    if (!basinkv_) return;
-    basinkv_->join_all_pending(st_);
-    const bool allow_sync = (metal_bell_active_slots_ == 0);
     if (step_launch_seqs_ && step_launch_n_ > 0) {
-        if (basinkv_->is_paged())
-            basinkv_->ensure_decode_headroom(step_launch_seqs_, step_launch_n_, 1, st_, allow_sync);
-        for (int i = 0; i < step_launch_n_; ++i) basinkv_->mark_seq_dirty(step_launch_seqs_[i]);
-    } else {
-        if (basinkv_->is_paged()) {
-            const int32_t s = bound_;
-            basinkv_->ensure_decode_headroom(&s, 1, 1, st_, allow_sync);
+        for (int i = 0; i < step_launch_n_; ++i) {
+            if (BasinKvPool* p = basinkv_of(step_launch_seqs_[i])) {
+                p->join_all_pending(st_);
+                p->mark_device_state_dirty();
+            }
         }
-        basinkv_->mark_seq_dirty(bound_);
+    } else if (BasinKvPool* p = basinkv_cur()) {
+        p->join_all_pending(st_);
+        p->mark_device_state_dirty();
     }
 }
 
 // Exact chunked attention over logical history [0, pos + n) via BasinKV's host KV materialization + online softmax.
 void Qwen35::attn_basinkv_exact(Block& B, int64_t pos, int n, bool whole, const float* q, float* out) {
+    BasinKvPool* pool = basinkv_cur();
+    if (!pool) throw std::logic_error("Qwen35 BasinKV: missing current sequence pool");
     const int64_t total = pos + n;
     const size_t hq = (size_t) n_head_ * head_dim_;
     const bool fd = fdec_ && pos >= fdec_from_;
@@ -1507,7 +1447,7 @@ void Qwen35::attn_basinkv_exact(Block& B, int64_t pos, int n, bool whole, const 
     for (int64_t r0 = 0; r0 < total; r0 += basin_stage_rows_) {
         const int m = (int) std::min<int64_t>(total - r0, basin_stage_rows_);
         const bool first_piece = (r0 == 0);
-        basinkv_->materialize_range_seq_f16(bound_, B.basin_layer, (int32_t) r0, m, basin_stage_k_, basin_stage_v_, st_);
+        pool->materialize_range_f16(B.basin_layer, (int32_t) r0, m, basin_stage_k_, basin_stage_v_, st_);
 
         const int t0 = whole ? 0 : (int) std::clamp<int64_t>(r0 - pos, 0, n);
         const int t1 = whole ? 0 : (int) std::clamp<int64_t>(r0 + m - pos, 0, n);
@@ -1550,24 +1490,24 @@ void Qwen35::attn_basinkv(Block& B, int, int64_t pos, int n, bool whole) {
     head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first, n, rms_eps_,
                    st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
 
+    BasinKvPool* pool = basinkv_cur();
+    if (!pool) throw std::logic_error("Qwen35 BasinKV: missing current sequence pool");
+    if (!graph_cap && (size_t) n_layer_ < blocks_.size() && &B == &blocks_[(size_t) n_layer_])
+        pool->pad_zeros_to(B.basin_layer, (int32_t) pos, st_);
     const float scale = 1.f / std::sqrt((float) head_dim_);
     const size_t score_floats = (size_t) chunk_ * n_head_ * opt_.max_context;
-    const int res = basinkv_->resident_tokens();
-    const bool q8_hot = basinkv_->hot_quant() == BasinHotQuant::kQ8_0;
+    const int res = pool->resident_tokens();
+    const bool q8_hot = pool->hot_quant() == BasinHotQuant::kQ8_0;
     const size_t kv_rs = (size_t) n_kv_ * (size_t) head_dim_;
-    uint16_t* hk = q8_hot ? nullptr : basinkv_->hot_k_seq(bound_, B.basin_layer);
-    uint16_t* hv = q8_hot ? nullptr : basinkv_->hot_v_seq(bound_, B.basin_layer);
-    const Kvq8 kq8 = q8_hot ? Kvq8{basinkv_->hot_k_q8_seq(bound_, B.basin_layer),
-                                   basinkv_->hot_k_scale_seq(bound_, B.basin_layer), kv_rs}
-                            : Kvq8{};
-    const Kvq8 vq8 = q8_hot ? Kvq8{basinkv_->hot_v_q8_seq(bound_, B.basin_layer),
-                                   basinkv_->hot_v_scale_seq(bound_, B.basin_layer), kv_rs}
-                            : Kvq8{};
+    uint16_t* hk = q8_hot ? nullptr : pool->hot_k(B.basin_layer);
+    uint16_t* hv = q8_hot ? nullptr : pool->hot_v(B.basin_layer);
+    const Kvq8 kq8 = q8_hot ? Kvq8{pool->hot_k_q8(B.basin_layer), pool->hot_k_scale(B.basin_layer), kv_rs} : Kvq8{};
+    const Kvq8 vq8 = q8_hot ? Kvq8{pool->hot_v_q8(B.basin_layer), pool->hot_v_scale(B.basin_layer), kv_rs} : Kvq8{};
 
     if (graph_cap) {
         if (n != 1 || whole) throw std::logic_error("BasinKV graph capture supports single-token decode only");
         attn_store(B, pos, 1);
-        const long long* d_epos = basinkv_->d_eff_pos_seq(bound_, B.basin_layer);
+        const long long* d_epos = pool->d_eff_pos(B.basin_layer);
         const int eff_room = pos < res ? std::min({room(1), res, opt_.max_context}) : std::min(res, opt_.max_context);
         const int64_t bucket_pos = pos < res ? pos : (int64_t) res - 1;
         if (!(fdec_ && bucket_pos >= fdec_from_ &&
@@ -1577,10 +1517,10 @@ void Qwen35::attn_basinkv(Block& B, int, int64_t pos, int n, bool whole) {
                                  score_floats, st_))))
             attend(q_, hk, hv, pos, 1, score_, chunk_, att_, head_dim_, n_head_, n_kv_, scale, st_, 0, 0, false,
                    d_epos, eff_room, 0, kq8, vq8, nullptr, score_floats);
-        basinkv_->submit_lookahead_graph_seq_f32(bound_, B.basin_layer, q_, st_);
+        pool->submit_lookahead_graph_f32(B.basin_layer, q_, st_);
     } else if (n == 1 && !whole) {
         attn_store(B, pos, 1);
-        const int64_t epos = basinkv_->effective_pos(pos);
+        const int64_t epos = pool->effective_pos(pos);
         if (!(fdec_ && epos >= fdec_from_ &&
               (q8_hot ? fdec_q8(q_, kq8, vq8, epos, 1, nullptr, 0, att_, head_dim_, n_head_, n_kv_, scale, score_,
                                 score_floats, st_)
@@ -1588,11 +1528,8 @@ void Qwen35::attn_basinkv(Block& B, int, int64_t pos, int n, bool whole) {
                                  score_floats, st_))))
             attend(q_, hk, hv, epos, 1, score_, chunk_, att_, head_dim_, n_head_, n_kv_, scale, st_, 0, 0, false,
                    nullptr, 0, 0, kq8, vq8, nullptr, score_floats);
-        basinkv_->submit_lookahead_seq_f32(bound_, B.basin_layer, q_, st_);
-    } else if (pos + n <= res && !metal_bell_in_pass()) {
-        // Outside an active Metal chunked doorbell pass, append_prefill_chunk_seq_f32() stays byte-identical.
-        // Inside an active pass it could synchronize the stream and deadlock, so fall through to the
-        // zero-sync segmented append_decode_token_seq_f32() loop below (Contract S2).
+        pool->submit_lookahead_f32(B.basin_layer, q_, st_);
+    } else if (pos + n <= res) {
         attn_store(B, pos, n);
         if (whole) {
             attend(q_, hk, hv, pos, n, score_, chunk_, att_, head_dim_, n_head_, n_kv_, scale, st_, 0, 0, true,
@@ -1620,7 +1557,7 @@ void Qwen35::attn_basinkv(Block& B, int, int64_t pos, int n, bool whole) {
         lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
         head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, first, n, rms_eps_,
                        st_, nullptr, axes, sections_, nullptr);
-        const int blk_sz = basinkv_->config().block_size;
+        const int blk_sz = pool->config().block_size;
         const size_t kv_stride = (size_t) n_kv_ * head_dim_;
         const size_t hq_stride = (size_t) n_head_ * head_dim_;
         for (int off = 0; off < n;) {
@@ -1629,10 +1566,10 @@ void Qwen35::attn_basinkv(Block& B, int, int64_t pos, int n, bool whole) {
             const int seg_n = std::min(n - off, rem_in_blk);
             for (int t = 0; t < seg_n; ++t) {
                 const size_t row_off = (size_t) (off + t) * kv_stride;
-                basinkv_->append_decode_token_seq_f32(bound_, B.basin_layer, k_ + row_off, v_ + row_off,
-                                                      (int32_t) (cur_pos + t), st_);
+                pool->append_decode_token_f32(B.basin_layer, k_ + row_off, v_ + row_off, (int32_t) (cur_pos + t),
+                                              st_);
             }
-            const int64_t epos = basinkv_->effective_pos(cur_pos);
+            const int64_t epos = pool->effective_pos(cur_pos);
             const float* q_seg = q_ + (size_t) off * hq_stride;
             float* out_seg = att_ + (size_t) off * hq_stride;
             if (!(fdec_ && epos >= fdec_from_ &&
@@ -1645,15 +1582,15 @@ void Qwen35::attn_basinkv(Block& B, int, int64_t pos, int n, bool whole) {
             off += seg_n;
         }
         const float* q_last = q_ + (size_t) (n - 1) * hq_stride;
-        basinkv_->submit_lookahead_seq_f32(bound_, B.basin_layer, q_last, st_);
+        pool->submit_lookahead_f32(B.basin_layer, q_last, st_);
     } else {
         // Long-context prefill chunk (or block_pass): exact attention via materialized host KV + prime sparse working set
         attn_store(B, pos, n);
         attn_basinkv_exact(B, pos, n, whole, q_, att_);
         if (!whole) {
             const float* q_last = q_ + (size_t) (n - 1) * n_head_ * head_dim_;
-            const int prime_cap = std::min(64, basinkv_->config().sparse_blocks);
-            if (prime_cap > 0) basinkv_->submit_lookahead_seq_f32(bound_, B.basin_layer, q_last, st_, prime_cap);
+            const int prime_cap = std::min(64, pool->config().sparse_blocks);
+            if (prime_cap > 0) pool->submit_lookahead_f32(B.basin_layer, q_last, st_, prime_cap);
         }
     }
 
@@ -1737,91 +1674,11 @@ void Qwen35::attn_rows(Block& B, int il, int n) {
     lin(B.wq, xn_, qg_, n, xq_);
     lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
     const float scale = 1.f / std::sqrt((float) head_dim_);
-    const size_t kv = (size_t) n_kv_ * head_dim_, hq = (size_t) n_head_ * head_dim_;
-    if (basinkv_on()) {
-        const bool graph_cap = recording_ && !direct_;
-        const bool q8_hot = basinkv_->hot_quant() == BasinHotQuant::kQ8_0;
-        const int res = basinkv_->resident_tokens();
-        const int bl = B.basin_layer;
-        const size_t sf = (size_t) chunk_ * n_head_ * opt_.max_context;
-        for (int i = 0, m; i < n; i += m) {
-            const Row& r = rows_of_[i];
-            const long long* ai = at + 2 * i;
-            m = i + 1 < n && rows_of_[i + 1].seq == r.seq ? 2 : 1;
-            head_norm_rope(qg_ + 2 * (size_t) i * hq, 2 * head_dim_, fp(B.q_norm), q_ + (size_t) i * hq, head_dim_,
-                           n_head_, n_rot_, theta_scale_, 0, m, rms_eps_, st_, nullptr, nullptr, sections_, ai + 1);
-            head_norm_rope(kraw_ + (size_t) i * kv, head_dim_, fp(B.k_norm), k_ + (size_t) i * kv, head_dim_,
-                           n_kv_, n_rot_, theta_scale_, 0, m, rms_eps_, st_, nullptr, nullptr, sections_, ai + 1);
-            uint16_t* hk = q8_hot ? nullptr : basinkv_->hot_k_seq(r.seq, bl);
-            uint16_t* hv = q8_hot ? nullptr : basinkv_->hot_v_seq(r.seq, bl);
-            const Kvq8 kq8 = q8_hot ? Kvq8{basinkv_->hot_k_q8_seq(r.seq, bl), basinkv_->hot_k_scale_seq(r.seq, bl), kv}
-                                    : Kvq8{};
-            const Kvq8 vq8 = q8_hot ? Kvq8{basinkv_->hot_v_q8_seq(r.seq, bl), basinkv_->hot_v_scale_seq(r.seq, bl), kv}
-                                    : Kvq8{};
-            if (graph_cap) {
-                if (m != 1) throw std::logic_error("BasinKV graph capture supports single-token decode per sequence only");
-                basinkv_->append_decode_token_graph_seq_f32(r.seq, bl, k_ + (size_t) i * kv, v_ + (size_t) i * kv, ai, st_);
-                const long long* d_epos = basinkv_->d_eff_pos_seq(r.seq, bl);
-                const int64_t keep = pos_;
-                pos_ = r.pos;
-                const int sized = room(1);
-                pos_ = keep;
-                const int eff_room = r.pos < res ? std::min({sized, res, opt_.max_context}) : std::min(res, opt_.max_context);
-                const int64_t bucket_pos = r.pos < res ? r.pos : (int64_t) res - 1;
-                if (!(fdec_ && bucket_pos >= fdec_from_ &&
-                      (q8_hot ? fdec_q8(q_ + (size_t) i * hq, kq8, vq8, r.pos, 1, d_epos, eff_room,
-                                        att_ + (size_t) i * hq, head_dim_, n_head_, n_kv_, scale, score_, sf, st_)
-                              : fdec_f16(q_ + (size_t) i * hq, hk, hv, r.pos, 1, d_epos, eff_room,
-                                         att_ + (size_t) i * hq, head_dim_, n_head_, n_kv_, scale, score_, sf, st_))))
-                    attend(q_ + (size_t) i * hq, hk, hv, r.pos, 1, score_, chunk_, att_ + (size_t) i * hq, head_dim_,
-                           n_head_, n_kv_, scale, st_, 0, 0, false, d_epos, eff_room, 0, kq8, vq8, nullptr, sf);
-                basinkv_->submit_lookahead_graph_seq_f32(r.seq, bl, q_ + (size_t) i * hq, st_);
-            } else if (m == 1) {
-                basinkv_->append_decode_token_seq_f32(r.seq, bl, k_ + (size_t) i * kv, v_ + (size_t) i * kv,
-                                                      (int32_t) r.pos, st_);
-                const int64_t epos = basinkv_->effective_pos(r.pos);
-                if (!(fdec_ && epos >= fdec_from_ &&
-                      (q8_hot ? fdec_q8(q_ + (size_t) i * hq, kq8, vq8, epos, 1, nullptr, 0, att_ + (size_t) i * hq,
-                                        head_dim_, n_head_, n_kv_, scale, score_, sf, st_)
-                              : fdec_f16(q_ + (size_t) i * hq, hk, hv, epos, 1, nullptr, 0, att_ + (size_t) i * hq,
-                                         head_dim_, n_head_, n_kv_, scale, score_, sf, st_))))
-                    attend(q_ + (size_t) i * hq, hk, hv, epos, 1, score_, chunk_, att_ + (size_t) i * hq, head_dim_,
-                           n_head_, n_kv_, scale, st_, 0, 0, false, nullptr, 0, 0, kq8, vq8, nullptr, sf);
-                basinkv_->submit_lookahead_seq_f32(r.seq, bl, q_ + (size_t) i * hq, st_);
-            } else {
-                const int blk_sz = basinkv_->config().block_size;
-                for (int off = 0; off < m;) {
-                    const int64_t cur_pos = r.pos + off;
-                    const int rem_in_blk = blk_sz - (int) (cur_pos % blk_sz);
-                    const int seg_n = std::min(m - off, rem_in_blk);
-                    for (int t = 0; t < seg_n; ++t) {
-                        const size_t row_off = (size_t) (i + off + t) * kv;
-                        basinkv_->append_decode_token_seq_f32(r.seq, bl, k_ + row_off, v_ + row_off,
-                                                              (int32_t) (cur_pos + t), st_);
-                    }
-                    const int64_t epos = basinkv_->effective_pos(cur_pos);
-                    const float* q_seg = q_ + (size_t) (i + off) * hq;
-                    float* out_seg = att_ + (size_t) (i + off) * hq;
-                    if (!(fdec_ && epos >= fdec_from_ &&
-                          (q8_hot ? fdec_q8(q_seg, kq8, vq8, epos, seg_n, nullptr, 0, out_seg, head_dim_, n_head_,
-                                            n_kv_, scale, score_, sf, st_)
-                                  : fdec_f16(q_seg, hk, hv, epos, seg_n, nullptr, 0, out_seg, head_dim_, n_head_, n_kv_,
-                                             scale, score_, sf, st_))))
-                        attend(q_seg, hk, hv, epos, seg_n, score_, chunk_, out_seg, head_dim_, n_head_, n_kv_, scale,
-                               st_, 0, 0, false, nullptr, 0, 0, kq8, vq8, nullptr, sf);
-                    off += seg_n;
-                }
-                basinkv_->submit_lookahead_seq_f32(r.seq, bl, q_ + (size_t) (i + m - 1) * hq, st_);
-            }
-        }
-        mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_);
-        lin(B.wo, att_, ao_, n);
-        return;
-    }
     const bool q8 = opt_.kv_format == KvFmt::kQ8_0;
     const bool q4 = opt_.kv_format == KvFmt::kQ4_0;
     const bool codes = q8 || q4;   // the attention reads Q8_0 codes (q4_0's are dequantized into them)
     const int ring = kv_ring();
+    const size_t kv = (size_t) n_kv_ * head_dim_, hq = (size_t) n_head_ * head_dim_;
 #if !defined(STRATA_GPU_METAL)
     // Under a q8_0 cache the turns and the stores are a row's alone: every row of every sequence in one launch
     // each, a row's own turn and cache from at_ and seq_buf().  Then the attention, a sequence at a time.  Not for a
@@ -1894,7 +1751,7 @@ void Qwen35::attn_rows(Block& B, int il, int n) {
     }
     // The same for an fp16 cache, when attend_seqs() has the launches attend() would run for every sequence.
     // Otherwise the loop below, a sequence at a time.
-    if (!codes && ring == 0 && n <= RowHalves::kMax) {
+    if (!basinkv_on() && !codes && ring == 0 && n <= RowHalves::kMax) {
         RowHalves keys, vals;
         for (int r = 0; r < n; ++r) {
             keys.rows[r] = (uint16_t*) seq_buf(rows_of_[r].seq, B.keys);
@@ -1951,6 +1808,62 @@ void Qwen35::attn_rows(Block& B, int il, int n) {
                        theta_scale_, 0, m, rms_eps_, st_, nullptr, nullptr, sections_, ai + 1);
         head_norm_rope(kraw_ + i * kv, head_dim_, fp(B.k_norm), k_ + i * kv, head_dim_, n_kv_, n_rot_, theta_scale_, 0, m,
                        rms_eps_, st_, nullptr, nullptr, sections_, ai + 1);
+        if (basinkv_on()) {
+            BasinKvPool* pool = basinkv_of(r.seq);
+            if (!pool || B.basin_layer < 0) throw std::logic_error("Qwen35 BasinKV: missing sequence pool");
+            const int res = pool->resident_tokens();
+            const bool q8_hot = pool->hot_quant() == BasinHotQuant::kQ8_0;
+            uint16_t* hk = q8_hot ? nullptr : pool->hot_k(B.basin_layer);
+            uint16_t* hv = q8_hot ? nullptr : pool->hot_v(B.basin_layer);
+            const Kvq8 kq8 = q8_hot ? Kvq8{pool->hot_k_q8(B.basin_layer), pool->hot_k_scale(B.basin_layer), kv} : Kvq8{};
+            const Kvq8 vq8 = q8_hot ? Kvq8{pool->hot_v_q8(B.basin_layer), pool->hot_v_scale(B.basin_layer), kv} : Kvq8{};
+            const size_t sf = (size_t) chunk_ * n_head_ * opt_.max_context;
+            const bool graph_cap = recording_ && !direct_;
+            if (!graph_cap && il == n_layer_) pool->pad_zeros_to(B.basin_layer, (int32_t) r.pos, st_);
+            if (graph_cap) {
+                if (m != 1) throw std::logic_error("BasinKV graph capture supports single-token decode only");
+                pool->append_decode_token_graph_f32(B.basin_layer, k_ + i * kv, v_ + i * kv, ai, st_);
+                const long long* d_epos = pool->d_eff_pos(B.basin_layer);
+                const int64_t keep = pos_;
+                pos_ = r.pos;
+                const int r_room = room(1);
+                pos_ = keep;
+                const int eff_room = r.pos < res ? std::min({r_room, res, opt_.max_context}) : std::min(res, opt_.max_context);
+                const int64_t bucket_pos = r.pos < res ? r.pos : (int64_t) res - 1;
+                if (!(fdec_ && bucket_pos >= fdec_from_ &&
+                      (q8_hot ? fdec_q8(q_ + i * hq, kq8, vq8, r.pos, 1, d_epos, eff_room, att_ + i * hq, head_dim_,
+                                        n_head_, n_kv_, scale, score_, sf, st_)
+                              : fdec_f16(q_ + i * hq, hk, hv, r.pos, 1, d_epos, eff_room, att_ + i * hq, head_dim_,
+                                         n_head_, n_kv_, scale, score_, sf, st_))))
+                    attend(q_ + i * hq, hk, hv, r.pos, 1, score_, chunk_, att_ + i * hq, head_dim_, n_head_, n_kv_,
+                           scale, st_, 0, 0, false, d_epos, eff_room, 0, kq8, vq8, nullptr, sf);
+                pool->submit_lookahead_graph_f32(B.basin_layer, q_ + i * hq, st_);
+            } else {
+                const int blk_sz = pool->config().block_size;
+                for (int off = 0; off < m;) {
+                    const int64_t cur_pos = r.pos + off;
+                    const int rem_in_blk = blk_sz - (int) (cur_pos % blk_sz);
+                    const int seg_n = std::min(m - off, rem_in_blk);
+                    for (int t = 0; t < seg_n; ++t) {
+                        pool->append_decode_token_f32(B.basin_layer, k_ + (size_t) (i + off + t) * kv,
+                                                      v_ + (size_t) (i + off + t) * kv, (int32_t) (cur_pos + t), st_);
+                    }
+                    const int64_t epos = pool->effective_pos(cur_pos);
+                    const float* q_seg = q_ + (size_t) (i + off) * hq;
+                    float* out_seg = att_ + (size_t) (i + off) * hq;
+                    if (!(fdec_ && epos >= fdec_from_ &&
+                          (q8_hot ? fdec_q8(q_seg, kq8, vq8, epos, seg_n, nullptr, 0, out_seg, head_dim_, n_head_,
+                                            n_kv_, scale, score_, sf, st_)
+                                  : fdec_f16(q_seg, hk, hv, epos, seg_n, nullptr, 0, out_seg, head_dim_, n_head_, n_kv_,
+                                             scale, score_, sf, st_))))
+                        attend(q_seg, hk, hv, epos, seg_n, score_, chunk_, out_seg, head_dim_, n_head_, n_kv_, scale,
+                               st_, 0, 0, false, nullptr, 0, 0, kq8, vq8, nullptr, sf);
+                    off += seg_n;
+                }
+                pool->submit_lookahead_f32(B.basin_layer, q_ + (size_t) (i + m - 1) * hq, st_);
+            }
+            continue;
+        }
         if (ring > 0) {
             // a streamed layer: the rows go to the ring and the host copy, and attend from there (attn_stream())
             store_ring(B, r.pos, m, k_ + i * kv, v_ + i * kv);
@@ -2099,10 +2012,11 @@ void Qwen35::slots_moved() {
     const bool want_pf = opt_.prefill_cache_bias > 0.f;
     if (!want_dec && !want_pf) return;
     const size_t ne = (size_t) n_expert_;
-    // Keep separate host buffers live until cudaStreamSynchronize() completes so async H2D copies never race.
+    const size_t total = layers_.size() * ne;
+    if (total == 0) return;
     std::vector<float> b_dec, b_pf;
     if (want_dec) {
-        b_dec.assign(layers_.size() * ne, 0.f);
+        b_dec.assign(total, 0.f);
         for (size_t il = 0; il < layers_.size(); ++il) {
             const Layer& L = layers_[il];
             if (!L.moe) continue;
@@ -2114,7 +2028,7 @@ void Qwen35::slots_moved() {
         h2d(cache_b_, b_dec.data(), b_dec.size() * sizeof(float));
     }
     if (want_pf) {
-        b_pf.assign(layers_.size() * ne, 0.f);
+        b_pf.assign(total, 0.f);
         for (size_t il = 0; il < layers_.size(); ++il) {
             const Layer& L = layers_[il];
             if (!L.moe) continue;
@@ -2125,29 +2039,28 @@ void Qwen35::slots_moved() {
         if (!prefill_cache_b_) prefill_cache_b_ = (float*) dmalloc(b_pf.size() * sizeof(float), "scratch");
         h2d(prefill_cache_b_, b_pf.data(), b_pf.size() * sizeof(float));
     }
-    ck(cudaStreamSynchronize(cs(st_)), "cache bias");
+    sync_st("cache bias");
 }
 
 bool Qwen35::route_card(int il, int n, int32_t* ids, float* w) {
     if (block_pass_ && coreset_ > 0.f) coreset_mask(rl_, n_expert_, n_used_, n, coreset_, st_);   // route_block()'s
-    if (consensus_routing_active(il, n) && d_slots_ && !h_slots_.empty()) {
+    const bool is_batched = il >= 0 && (size_t) il < layers_.size() && batched(layers_[(size_t) il], n);
+    if (!is_batched && consensus_routing_active(il, n) && d_slots_ && !h_slots_.empty()) {
         route_rows_consensus(rl_, d_slots_ + (size_t) il * n_expert_, n_expert_, n_used_, n, 1.f,
                              opt_.cache_bias, opt_.consensus_bias, opt_.cache_bias_from_rank, true, 0.f, ids, w, st_);
         return true;
     }
-    const bool is_batched = il >= 0 && (size_t) il < layers_.size() && batched(layers_[(size_t) il], n);
     if (opt_.cache_bias > 0.f && cache_b_ && !all_cached() && !is_batched && n < kStageRows && !block_pass_) {
-        route_rows(rl_, n_expert_, n_used_, n, kGateSoftmaxLogitAdd, 1.f, cache_b_ + (size_t) il * n_expert_, nullptr,
-                   true, 0.f, ids, w, st_, opt_.cache_bias_from_rank);
+        route_rows_card(n, kGateSoftmaxLogitAdd, 1.f, cache_b_ + (size_t) il * n_expert_, nullptr, true, 0.f, ids, w,
+                        opt_.cache_bias_from_rank);
         return true;
     }
     if (is_batched && prefill_bias_active(n) && prefill_cache_b_) {
-        route_rows(rl_, n_expert_, n_used_, n, kGateSoftmaxLogitAdd, 1.f,
-                   prefill_cache_b_ + (size_t) il * n_expert_, nullptr, true, 0.f, ids, w, st_,
-                   opt_.cache_bias_from_rank);
+        route_rows_card(n, kGateSoftmaxLogitAdd, 1.f, prefill_cache_b_ + (size_t) il * n_expert_, nullptr, true, 0.f,
+                        ids, w);
         return true;
     }
-    route_rows(rl_, n_expert_, n_used_, n, 0, 1.f, nullptr, nullptr, true, 0.f, ids, w, st_);
+    route_rows_card(n, 0, 1.f, nullptr, nullptr, true, 0.f, ids, w);
     return true;
 }
 
@@ -2189,26 +2102,88 @@ void Qwen35::moe_shared_half(const Layer& L, int il, int n, const void* x_half) 
 }
 
 // The draft block is one more attention layer.
-void Qwen35::block_attend(int64_t pos, int n) {
-    Block& B = blocks_[(size_t) n_layer_];
-    if (basinkv_on() && basinkv_ && B.basin_layer >= 0) {
-        if (rows_of_) {
-            for (int i = 0, m; i < n; i += m) {
-                m = 1;
-                while (i + m < n && rows_of_[i + m].seq == rows_of_[i].seq) ++m;
-                basinkv_->pad_zeros_seq(rows_of_[i].seq, B.basin_layer, (int32_t) rows_of_[i].pos, st_);
-            }
-        } else {
-            basinkv_->pad_zeros_seq(bound_, B.basin_layer, (int32_t) pos, st_);
-        }
+void Qwen35::block_attend(int64_t pos, int n) { attn(blocks_[(size_t) n_layer_], n_layer_, pos, n); }
+void Qwen35::block_rows(int64_t pos, int n) { attn_store(blocks_[(size_t) n_layer_], pos, n); }
+
+void Qwen35::on_zero_draft_gap(int64_t from, int64_t to) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    if (!kv_rs_ || !draft_ || (int) blocks_.size() <= n_layer_ || !runs(n_layer_)) return;
+    const Block& B = blocks_[(size_t) n_layer_];
+    if (B.gdn || !B.k_codes || !B.k_scales) return;
+    const size_t width = (size_t) n_kv_ * head_dim_;
+    const size_t c_bytes = 2 * width;
+    const size_t s_pitch = kv_rs_ / 32 * sizeof(uint16_t);
+    const size_t s_bytes = 2 * (width / 32) * sizeof(uint16_t);
+#if defined(STRATA_GPU_SYCL)
+    for (int64_t p = from; p < to; ++p) {
+        zero_vram(B.k_codes + (size_t) p * kv_rs_, c_bytes);
+        zero_vram((uint8_t*) B.k_scales + (size_t) p * s_pitch, s_bytes);
     }
-    attn(B, n_layer_, pos, n);
+#else
+    const size_t rows = (size_t) (to - from);
+    ck(cudaMemset2DAsync(B.k_codes + (size_t) from * kv_rs_, kv_rs_, 0, c_bytes, rows, cs(st_)), "zero draft gap");
+    ck(cudaMemset2DAsync((uint8_t*) B.k_scales + (size_t) from * s_pitch, s_pitch, 0, s_bytes, rows, cs(st_)),
+       "zero draft gap");
+#endif
+#else
+    (void) from;
+    (void) to;
+#endif
 }
-void Qwen35::block_rows(int64_t pos, int n) {
-    Block& B = blocks_[(size_t) n_layer_];
-    if (basinkv_on() && basinkv_ && B.basin_layer >= 0)
-        basinkv_->pad_zeros_seq(bound_, B.basin_layer, (int32_t) pos, st_);
-    attn_store(B, pos, n);
+
+// --basinkv-pool-mib / --basinkv-paged: cold-pool reservation and CoW prefix snapshots (Metal only)
+void Qwen35::reserve_cold(const int* seqs, const int* tokens, int n) {
+    basinkv_reserve_cold(basin_store_.get(), [this](int s) { return basinkv_of(s); },
+                         [this](int s) { return seq_pos(s); }, seqs, tokens, n, st_);
+}
+
+std::vector<int32_t> Qwen35::take_lost_blocks() {
+    return basin_store_ ? basin_store_->take_lost() : std::vector<int32_t>{};
+}
+
+bool Qwen35::prepare_save_rows(int64_t end) {
+    if (!basin_store_) return true;
+    return basinkv_prepare_save(basin_store_.get(), basinkv_cur(), end, st_);
+}
+
+bool Qwen35::supports_cow_prefix() const {
+    return basin_store_ && !next_;
+}
+
+uint64_t Qwen35::capture_cow_prefix(int64_t len) {
+    BasinKvPool* pool = basinkv_cur();
+    if (!supports_cow_prefix() || !pool || len <= 0 || len > pos_) return 0;
+    // The MTP layer's rows lag the trunk by one; pad it so the snapshot holds len rows on every layer.
+    const int mtp = (size_t) n_layer_ < blocks_.size() ? blocks_[(size_t) n_layer_].basin_layer : -1;
+    // A pool too short for the pad or the tail flush: no CoW snapshot (the caller falls back to a host copy).
+    try {
+        if (!basinkv_prepare_save(basin_store_.get(), pool, len, st_)) return 0;
+        if (mtp >= 0) pool->pad_zeros_to(mtp, (int32_t) len, st_);
+        return pool->capture_prefix_cow((int32_t) len, st_);
+    } catch (const BasinKvPoolExhausted&) {
+        return 0;
+    } catch (const KvFull&) {
+        return 0;
+    }
+}
+
+bool Qwen35::mount_cow_prefix(uint64_t id, int64_t len) {
+    BasinKvPool* pool = basinkv_cur();
+    if (!supports_cow_prefix() || !pool || id == 0 || !basin_store_->has_prefix(id)) return false;
+    if (len > 0) cover_pages(len);   // the attention caches' pages, as load_rows() maps them
+    return pool->mount_prefix_cow(id, (int32_t) len, st_);
+}
+
+bool Qwen35::has_cow_prefix(uint64_t id) const {
+    return basin_store_ && id != 0 && basin_store_->has_prefix(id);
+}
+
+size_t Qwen35::cow_prefix_bytes(uint64_t id) const {
+    return basin_store_ && id != 0 ? basin_store_->prefix_bytes(id) : 0;
+}
+
+void Qwen35::release_cow_prefix(uint64_t id) {
+    if (basin_store_ && id != 0) basin_store_->release_prefix(id);
 }
 
 }  // namespace strata::poly

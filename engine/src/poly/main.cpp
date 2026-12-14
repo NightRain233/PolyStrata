@@ -5,13 +5,16 @@
 //
 // The protocol is the one `strata --serve` speaks (src/program/generate.cpp): GEN, GENI for a prompt with pictures,
 // STOP and QUIT in, and RESUME, PP, T, DONE and ERR out.
-#include "basinkv.hpp"
 #include "conversations.hpp"
+#include "basinkv.hpp"
+#include "dflash2_poly.hpp"
 #include "engine.hpp"
+#include "runtime.hpp"
 #include "gguf_vocab.hpp"
 #include "grammar.hpp"
 #include "sampler.hpp"
 #include "guesses.hpp"
+#include "suffix_tree.hpp"
 #include "conv_disk_writer.hpp"
 #include "prefill_slice.hpp"
 #include "shared_prefix_writer.hpp"
@@ -22,6 +25,8 @@
 #include "strata/gpu/metal.hpp"
 #endif
 #include "strata/core/conversation_memory.hpp"
+#include "strata/poly/cpu_topology.hpp"
+#include "strata/program/bdone_drafts.hpp"
 #include "strata/quant/tmac.hpp"
 #include "strata/spec/draft_policy.hpp"
 #include "strata/spec/suffix_drafter.hpp"
@@ -50,6 +55,10 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <sstream>
+#include "strata/artifact/gguf_reader.hpp"
+#include "strata/kernels/cvec.hpp"
+
 #include <vector>
 
 #ifdef _WIN32
@@ -66,11 +75,11 @@
 #else
 #include <fcntl.h>
 #include <signal.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #if defined(__linux__)
 #include <sys/prctl.h>
 #endif
-#include <sys/stat.h>
-#include <unistd.h>
 #endif
 
 #include "strata/core/vision_shm.hpp"
@@ -85,6 +94,8 @@ using strata::poly::BatchMtpMode;
 using strata::poly::CacheOptions;
 using strata::poly::Conversations;
 using strata::poly::Engine;
+// the shared-prefix cache reaches the paged BasinKV pool's CoW snapshots through these (--basinkv-pool-mib)
+static_assert(strata::poly::detail::HasCowPrefixApi<Engine>::value, "Engine must expose the CoW prefix hooks");
 using strata::poly::Guesses;
 using strata::poly::KvFmt;
 using strata::poly::Options;
@@ -158,6 +169,24 @@ bool parse_bool_flag(const std::string& raw, bool& out) {
 
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 
+bool is_fatal_gpu_exception(const std::exception& e) noexcept {
+    return dynamic_cast<const strata::poly::FatalGpuError*>(&e) != nullptr ||
+           strata::poly::is_fatal_gpu_error_message(e.what());
+}
+
+[[noreturn]] void exit_poly_fatal_gpu(const char* what) {
+    std::string clean = (what && *what) ? what : "unknown error";
+    for (char& c : clean) {
+        if (c == '\r' || c == '\n') c = ' ';
+    }
+    std::fprintf(stderr, "strata serve: fatal GPU error (%s): the engine ends so that the server can start it again\n",
+                 clean.c_str());
+    std::fflush(stderr);
+    std::printf("ERR fatal GPU error: %s\n", clean.c_str());
+    std::fflush(stdout);
+    std::_Exit(3);
+}
+
 int64_t unix_ms_now() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
                std::chrono::system_clock::now().time_since_epoch())
@@ -185,6 +214,9 @@ void emit_ttrace_stats(const char* kind, int64_t ts_ms, double dur_ms, const str
     const int64_t htod_b = std::max<int64_t>(0, cur.htod_bytes - prev.htod_bytes);
     const int64_t htod_n = std::max<int64_t>(0, cur.htod_count - prev.htod_count);
     const double cpu_ms = std::max(0.0, cur.cpu_ms - prev.cpu_ms);
+    char warm[64] = {};
+    if (cur.warm_pin_swaps != prev.warm_pin_swaps)
+        std::snprintf(warm, sizeof(warm), ",\"warm_pin_swaps\":%lld", (long long) (cur.warm_pin_swaps - prev.warm_pin_swaps));
     const double rw_ms = std::max(0.0, cur.route_wait_ms - prev.route_wait_ms);
     const double sw_ms = std::max(0.0, cur.stage_wait_ms - prev.stage_wait_ms);
     std::printf(
@@ -192,10 +224,10 @@ void emit_ttrace_stats(const char* kind, int64_t ts_ms, double dur_ms, const str
         "\"gpu_experts\":%lld,\"cpu_experts\":%lld,\"tmac_cpu_experts\":%lld,"
         "\"batch_cached\":%lld,\"batch_staged\":%lld,\"swapped_experts\":%lld,"
         "\"ahead_sent\":%lld,\"ahead_used\":%lld,\"htod_bytes\":%lld,\"htod_count\":%lld,"
-        "\"cpu_ms\":%.2f,\"route_wait_ms\":%.2f,\"stage_wait_ms\":%.2f%s%s}\n",
+        "\"cpu_ms\":%.2f,\"route_wait_ms\":%.2f,\"stage_wait_ms\":%.2f%s%s%s}\n",
         kind, (long long) ts_ms, dur_ms, (long long) gpu_exp, (long long) cpu_exp, (long long) tmac_exp,
         (long long) b_cached, (long long) b_staged, (long long) swapped, (long long) a_sent, (long long) a_used,
-        (long long) htod_b, (long long) htod_n, cpu_ms, rw_ms, sw_ms,
+        (long long) htod_b, (long long) htod_n, cpu_ms, rw_ms, sw_ms, warm,
         (extra_fields && *extra_fields) ? "," : "", extra_fields ? extra_fields : "");
 }
 
@@ -208,6 +240,9 @@ constexpr double kProfileSaveMs = 10000.0;
 // from the one before.  A repeat of the conversation may fill a longer window (Options::window), and so may a
 // model whose guesses come together (Engine::guesses_at_once()).
 constexpr int kBlockWindow = 4;
+constexpr int kDefaultBlockCache = 4096;   // --kv-block-cache without a size: blocks a layer
+constexpr int kDefaultStageAbove = 1024;   // --kv-block-cache: cut the cache when a prompt ends at this many tokens or more
+constexpr int kBlockRing = 4096;           // the block cache's own ring, rows
 
 // A window longer than that is for a copy: a repeat of the conversation whose match is this many tokens or more.
 // A repeat of a few tokens is in any text, and what followed it there is seldom what follows here for long.
@@ -233,6 +268,7 @@ constexpr uint64_t kSessionFrame = sizeof kSessionMagic + 8 + 8;   // around the
                                                                    // what the file is bound to, the hash
 
 using strata::poly::GrammarTrigger;
+using strata::poly::parse_logit_bias;
 using strata::poly::PolyGrammarEngine;
 using strata::poly::PolyGrammarState;
 using strata::poly::Sampler;
@@ -506,6 +542,22 @@ public:
         return out;
     }
 
+    /// Clear a stale STOP only when `line` is not a GEN / GENI (whose STOP was cleared in order as it was queued)
+    /// and no GEN / GENI already waits behind `line` in `q_` (Strata #8275: SAVE, GEN, STOP in one write).
+    void clear_stale_stop(const std::string& line) {
+        std::lock_guard<std::mutex> l(m_);
+        bool gen_waits = false;
+        for (const Item& it : q_) {
+            if (it.line.rfind("GEN ", 0) == 0 || it.line.rfind("GENI ", 0) == 0) {
+                gen_waits = true;
+                break;
+            }
+        }
+        if (!gen_waits && line.rfind("GEN ", 0) != 0 && line.rfind("GENI ", 0) != 0) {
+            stop.store(false);
+        }
+    }
+
     std::atomic<bool> stop{false};
     std::atomic<uint64_t> stop_seq{0};
 
@@ -540,6 +592,7 @@ private:
         while (read_line(l)) {
             quit = quit || l == "QUIT";
             if (l == "STOP") {
+                std::lock_guard<std::mutex> lk(m_);
                 stop.store(true);
                 stop_seq.fetch_add(1);
                 continue;
@@ -644,7 +697,15 @@ private:
         push(Item{"QUIT", {}, {}});
     }
     void push(Item it) {
-        { std::lock_guard<std::mutex> l(m_); q_.push_back(std::move(it)); }
+        {
+            std::lock_guard<std::mutex> l(m_);
+            // A STOP read before this GEN / GENI line is stale; one read after it is for this request (#8275).
+            // BGEN / BGENI are not cleared here: in --batch they can be queued while another slot is stopping.
+            if (it.line.rfind("GEN ", 0) == 0 || it.line.rfind("GENI ", 0) == 0) {
+                stop.store(false);
+            }
+            q_.push_back(std::move(it));
+        }
         cv_.notify_one();
     }
 
@@ -667,19 +728,25 @@ struct CacheFlags {
     CacheOptions o;
     long long min_free_mib = 2560;   // parking leaves this much physical RAM free
     bool park_auto = false;          // --conversation-cache-mib auto: park_mib from the RAM free once loaded
-    std::string shared_prefix_dir;   // --shared-prefix-dir: persistent disk cache for auto-captured shared prefixes
     std::string conv_cache_dir;      // --conversation-cache-dir: optional disk spill tier for parked conversations
     long long conv_cache_disk_mib = -1;   // --conversation-cache-disk-mib: -1 unset (defaults to 2048 when dir set)
+    std::string shared_prefix_dir;   // --shared-prefix-dir: persistent disk cache for auto-captured shared prefixes
 };
 
 struct Session {
+    // PrefaultPool calls admit() on its worker while the session polls the same pressure policy.
+    struct RamPolicy : strata::core::HostRamPressurePolicy {
+        using HostRamPressurePolicy::HostRamPressurePolicy;
+        std::mutex mu;
+    };
+
     Engine& engine;
     std::vector<int32_t> eos;
     CacheFlags flags;
-    std::shared_ptr<strata::core::HostRamPressurePolicy> ram_policy;
+    std::shared_ptr<RamPolicy> ram_policy;
     using ConvWriter = strata::poly::ConvDiskWriterT<strata::core::SessionHasher>;
-    uint64_t shared_prefix_binds = 0;
     uint64_t conv_disk_binds = 0;
+    uint64_t shared_prefix_binds = 0;
     strata::poly::ConvDirLock conv_dir_lock;          // destroyed LAST: holds dir lock until writer has joined
     std::shared_ptr<ConvWriter> conv_disk_writer;     // created BEFORE kept so callbacks never dangle
     Conversations<Engine> kept;   // the conversation in the engine, and the parked ones
@@ -710,20 +777,29 @@ struct Session {
     bool has_mild_shrink_ = false;
     std::string pinned;                   // --pinned-session: the file serve() pins before its first request
     std::string pin_dir;                  // --pin-dir: folder of persisted <name>.bin named prefix pins
-    std::string shared_prefix_dir;        // --shared-prefix-dir: folder of persisted prefix-<hash>.bin auto prefixes
     std::string conv_cache_dir;           // --conversation-cache-dir: folder of spilled conv-<hash>.bin rooms
     long long conv_cache_disk_mib = 0;    // effective requested disk quota in MiB (0 = off)
+    std::string shared_prefix_dir;        // --shared-prefix-dir: folder of persisted prefix-<hash>.bin auto prefixes
     std::vector<Engine::CoRead> co_read;  // BCO: prompts for generate()'s first read() to take along
     bool co_done = false;                 // and that read took them
     bool trace_events = false;            // --trace-events / STRATA_TRACE_EVENTS=1: opt-in TTRACE control lines
-    // Declared strictly AFTER `kept` so ~Session() drains and joins BOTH async disk writers BEFORE `kept` is destroyed.
-    strata::poly::SharedPrefixDiskWriterT<strata::core::SessionHasher> shared_prefix_writer;
+    int mtp_window = kBlockWindow;        // --mtp-window / STRATA_POLY_MTP_WINDOW (default 8 on Qwen4 when window>=8, else 4)
+    bool leviathan = false;               // --leviathan / STRATA_POLY_LEVIATHAN=1: exact lossless rejection sampling
+    bool stochastic_mtp = true;           // --stochastic-mtp / STRATA_POLY_STOCHASTIC_MTP (default ON under --leviathan)
+    float draw_temp_scale = 0.4f;         // --draw-temp / STRATA_POLY_DRAW_TEMP: DFlash2/DMTP draw temperature scale
+    float mtp_draw_temp_scale = 0.4f;     // STRATA_POLY_MTP_DRAW_TEMP: MTP draw temperature scale (default = draw_temp_scale)
+    bool lookup_aimd = false;             // STRATA_POLY_LOOKUP_AIMD=1: opt-in adaptive AIMD burst lookup window (up to 64)
+    int batch_mtp_cap = 0;                // --batch-mtp-cap / STRATA_POLY_BATCH_MTP_CAP (0 = auto row budget cap)
+    uint64_t draw_round_ctr = 0;          // monotonic counter for DFlash2/DMTP/MTP Philox stream
+
+    // Declared strictly AFTER `kept` so ~Session() drains and joins the async disk writers BEFORE `kept` is destroyed.
     struct ConvDiskStopper {
         std::shared_ptr<ConvWriter> w;
         ~ConvDiskStopper() {
             if (w) w->stop_and_join();
         }
     } conv_disk_stopper;
+    strata::poly::SharedPrefixDiskWriterT<strata::core::SessionHasher> shared_prefix_writer;
 
     void drain_completed_prefix_saves() {
         for (const auto& done : shared_prefix_writer.take_completed()) {
@@ -731,9 +807,38 @@ struct Session {
         }
     }
 
+    void configure_spec(int req_mtp_window, bool lev, bool stoch_mtp, float draw_scale, float mtp_draw_scale,
+                        bool aimd_lookup, int bm_cap) {
+        const bool is_qwen4 = engine.meta_u("qwen4exp.hyper_connection.count", 0) > 0;
+        if (req_mtp_window > 0) {
+            mtp_window = std::clamp(req_mtp_window, 1, most);
+        } else {
+            mtp_window = std::min(most, (is_qwen4 && most >= 8) ? 8 : kBlockWindow);
+        }
+        leviathan = lev;
+        stochastic_mtp = stoch_mtp;
+        draw_temp_scale = (std::isfinite(draw_scale) && draw_scale >= 0.f) ? draw_scale : 0.4f;
+        mtp_draw_temp_scale =
+            (std::isfinite(mtp_draw_scale) && mtp_draw_scale >= 0.f) ? mtp_draw_scale : draw_temp_scale;
+        lookup_aimd = aimd_lookup;
+        batch_mtp_cap = std::max(0, bm_cap);
+        float cpu_scale = 1.0f;
+        if (engine.total_experts() > 0 && engine.outside_gib() > 0.01) {
+            const float spill = 1.0f - (float) engine.cached_experts() / (float) engine.total_experts();
+            const float frac = std::clamp((spill - 0.15f) / 0.65f, 0.0f, 1.0f);
+            cpu_scale = 1.0f + 0.5f * frac;
+        }
+        guesses.set_mtp_cpu_scale(cpu_scale);
+    }
+
     static uint64_t min_free_mib_to_bytes(int64_t mib) {
         const uint64_t clamped = (uint64_t) std::max<int64_t>(mib, 0);
         return clamped > (UINT64_MAX >> 20) ? UINT64_MAX : (clamped << 20);
+    }
+
+    void sync_policy_all_cached() {
+        const int tot = engine.total_experts();
+        policy.set_all_cached(tot > 0 && engine.cached_experts() >= tot);
     }
 
     void init_grammar(const std::string& model_path, bool enable) {
@@ -767,33 +872,34 @@ struct Session {
     }
     Session(Engine& e, std::vector<int32_t> eos_ids, const CacheFlags& f, int lookup)
         : engine(e), eos(std::move(eos_ids)), flags(f),
-          ram_policy(std::make_shared<strata::core::HostRamPressurePolicy>(min_free_mib_to_bytes(f.min_free_mib))),
-          shared_prefix_binds(f.shared_prefix_dir.empty() ? 0 : session_binds(e)),
+          ram_policy(std::make_shared<RamPolicy>(min_free_mib_to_bytes(f.min_free_mib))),
           conv_disk_binds(f.conv_cache_dir.empty() ? 0 : session_binds(e)),
+          shared_prefix_binds(f.shared_prefix_dir.empty() ? 0 : session_binds(e)),
           conv_disk_writer(f.conv_cache_dir.empty() ? nullptr : std::make_shared<ConvWriter>(2, stderr)),
-          kept(e, with_floor(e, f, shared_prefix_binds, conv_disk_binds, conv_disk_writer, ram_policy)),
+          kept(e, with_floor(e, f, conv_disk_binds, shared_prefix_binds, conv_disk_writer, ram_policy)),
           most(lookup > 0 || e.drafts() ? std::min<int>(e.max_window(), strata::spec::DraftPolicy::kMaxT) : 1),
           look(lookup > 0 && most > 1),
           repeats(std::max(lookup, 3), 64, (size_t) e.max_context() + 4096), policy(most),
           wide(e.partial_window_on() && e.drafts() ? std::min(most, e.guesses_at_once() ? most : kBlockWindow) : 0),
-          shared_prefix_dir(f.shared_prefix_dir),
           conv_cache_dir(f.conv_cache_dir),
           conv_cache_disk_mib(f.conv_cache_dir.empty() ? 0
                               : (f.conv_cache_disk_mib > 0 ? f.conv_cache_disk_mib
                                                            : (long long) strata::poly::kConvDefaultDiskMib)),
+          shared_prefix_dir(f.shared_prefix_dir),
           conv_disk_stopper{conv_disk_writer} {
-        policy.set_all_cached(engine.cached_experts() >= engine.total_experts());
+        sync_policy_all_cached();
     }
 
-    static CacheOptions with_floor(Engine& e, const CacheFlags& f, uint64_t sp_binds, uint64_t cd_binds,
+    static CacheOptions with_floor(Engine& e, const CacheFlags& f, uint64_t cd_binds, uint64_t sp_binds,
                                    const std::shared_ptr<ConvWriter>& cd_writer,
-                                   const std::shared_ptr<strata::core::HostRamPressurePolicy>& policy) {
+                                   const std::shared_ptr<RamPolicy>& policy) {
         CacheOptions o = f.o;
         o.log = stderr;
         o.available = []() { return strata::core::available_host_bytes(); };
         o.admit = [floor = min_free_mib_to_bytes(f.min_free_mib), policy](size_t bytes) {
             const auto avail = strata::core::available_host_bytes();
             if (policy && floor > 0) {
+                std::lock_guard<std::mutex> lk(policy->mu);
                 const auto d = policy->evaluate(Clock::now(), avail, true);
                 if (d.active) return false;
             }
@@ -946,10 +1052,12 @@ struct Session {
 
     void maybe_shrink_host_ram(bool force = false) {
         if (!ram_policy || ram_policy->soft_floor_bytes() == 0) return;
+        std::unique_lock<std::mutex> lk(ram_policy->mu);
         const Clock::time_point now = Clock::now();
         if (!ram_policy->should_poll(now, force)) return;
         const auto avail = strata::core::available_host_bytes();
         const auto decision = ram_policy->evaluate(now, avail, force);
+        lk.unlock();
         if (!decision.under_pressure) {
             has_mild_shrink_ = false;
             engine.note_host_ram_ok();
@@ -958,7 +1066,10 @@ struct Session {
         const uint64_t avail_b = avail.value_or(0);
         const uint64_t soft_b = ram_policy->soft_floor_bytes();
         const bool severe = avail_b < ram_policy->floor_bytes() / 2;
-        if (avail && *avail < ram_policy->floor_bytes() / 2) kept.clear_auto_prefixes();
+        const bool trim_mapped = engine.uses_mapped_cold_experts();
+        const bool mapped_pressure = severe && engine.cold_lut_file_backed();
+        if (!trim_mapped && !mapped_pressure && avail && severe) kept.clear_auto_prefixes();
+        std::optional<uint64_t> after;
         size_t eng_freed = 0;
         if (severe || force || !has_mild_shrink_ || ms_since(last_mild_shrink_) >= 5000.0) {
             const size_t target =
@@ -966,13 +1077,24 @@ struct Session {
                        : (size_t) std::min<uint64_t>(
                              (avail_b < soft_b ? (soft_b - avail_b) : 0) + (uint64_t(256) << 20), SIZE_MAX);
             eng_freed = engine.shrink_host_ram(target);
+            if (trim_mapped || (mapped_pressure && eng_freed > 0)) after = strata::core::available_host_bytes();
             if (eng_freed > 0) {
                 last_mild_shrink_ = now;
                 has_mild_shrink_ = true;
             }
         }
-        const size_t evicted = kept.evict_to_ram_budget(soft_b);
-        if (eng_freed > 0 && evicted == 0) {
+        const bool recovered = trim_mapped && after && *after >= soft_b;
+        if (trim_mapped && !recovered && avail && severe) kept.clear_auto_prefixes();
+        if (!trim_mapped && avail && mapped_pressure) {
+            const auto free_now = eng_freed ? after : avail;
+            if (free_now.value_or(avail_b) < ram_policy->floor_bytes() / 2) kept.clear_auto_prefixes();
+        }
+        const size_t evicted = recovered ? 0 : kept.evict_to_ram_budget(soft_b);
+        if (recovered && avail && *avail < soft_b) {
+            std::fprintf(stderr, "strata-poly: host RAM recovered after engine trim: %llu -> %llu MiB (floor %llu MiB)\n",
+                         (unsigned long long) (*avail >> 20), (unsigned long long) (*after >> 20),
+                         (unsigned long long) (soft_b >> 20));
+        } else if (eng_freed > 0 && evicted == 0) {
             std::fprintf(stderr,
                          "strata-poly: host RAM pressure (avail=%llu MiB < soft_floor=%llu MiB): "
                          "released %zu MiB of engine host buffers\n",
@@ -1011,8 +1133,10 @@ struct Session {
         engine.images(pictures.at.data(), (int) pictures.at.size());
         drain_completed_prefix_saves();
         r.resume = kept.resume(ids);
+        // a long prompt read on a cut cache goes through the slow cold path: map the whole cache again first
+        if (engine.kv_demoted() && n - r.resume > 256) engine.promote_kv();
+        const double resume_ms = ms_since(t0);
         if (trace_events && r.resume > 0) {
-            const double resume_ms = ms_since(t0);
             std::printf("TTRACE {\"kind\":\"pin_restore\",\"ts_ms\":%lld,\"dur_ms\":%.2f,"
                         "\"reused\":%lld,\"prompt_tokens\":%lld}\n",
                         (long long) unix_ms_now(), resume_ms, (long long) r.resume, (long long) n);
@@ -1021,6 +1145,7 @@ struct Session {
         if (const size_t freed = engine.trim_kv(n)) {
             const int had = engine.cached_experts();
             engine.mind_vram();
+            sync_policy_all_cached();
             std::fprintf(stderr, "strata-poly: the attention caches gave back %.2f GiB that this request and the one "
                                  "before do not reach; the expert cache %d -> %d experts\n",
                          double(freed) / double(1ull << 30), had, engine.cached_experts());
@@ -1047,102 +1172,101 @@ struct Session {
         const bool pictures_any = !pictures.at.empty();
         std::vector<std::pair<int64_t, uint8_t*>> due;
         std::vector<Engine::Mark> marks;
-        {
-            int64_t prefill_total = std::max<int64_t>(min_prefill_scope, std::max<int64_t>(0, n - r.resume));
-            for (const auto& c : co_read) prefill_total += c.n;
-            const int prefill_scope_n = (int) std::min<int64_t>(prefill_total, INT_MAX);
-            Engine::PrefillScope prefill_scope(engine, prefill_scope_n);
-            for (int64_t i = r.resume; i < n;) {
-                if (stop.load()) {
-                    r.finish = "cancel";
-                    break;
-                }
-                const bool last = i == n - 1;
-                const int64_t most =
-                    between ? (piece_max_tokens > 0 ? piece_max_tokens : (int64_t) piece_calls * engine.max_rows())
-                            : INT64_MAX;
-                // How far the text from i runs: to the next picture's first row, or to the last token, which goes in
-                // alone.  read() takes no row of a picture, so only a run of text can go through it.  A run shorter
-                // than a call keeps to eval(): its pieces are the calls it would take anyway.
-                int64_t picture_at = n;
-                bool in_picture = false;
-                for (const auto& im : pictures.at) {
-                    if (i >= im.at && i < im.at + im.n) in_picture = true;
-                    else if (im.at > i && im.at < picture_at) picture_at = im.at;
-                }
-                const int64_t text_run = in_picture ? 0 : std::min<int64_t>(picture_at, n - 1) - i;
-                const bool text = !pictures_any || text_run >= engine.max_rows();
-                const int64_t room = std::min<int64_t>({text ? text_run : n - 1 - i,
-                                                        text ? engine.max_read() : engine.max_rows(), most});
-                const int64_t m = last ? 1 : text ? room : engine.whole(i, kept.until_checkpoint(i, room));
-                kept.before(i, last);
-                if (text && !last) {
-                    kept.inside(i, m, due);
-                    marks.clear();
-                    for (const auto& d : due) marks.push_back({(int) d.first, d.second});
-                    // A long prompt is one read.  Between its layers the read says how far it is, and a request that
-                    // was stopped gives it up there: the conversation is then at its last checkpoint.
-                    const std::function<bool(int, int)> turn = [&](int done, int of) {
-                        if (stop.load()) return false;
-                        if (ms_since(shown) >= 500.0) {
-                            on_progress(i + m * done / of, n, ms_since(t0), false);
-                            shown = Clock::now();
-                        }
-                        return true;
-                    };
-                    // the prompts co_read holds go in the same pass as this request's first read (Strata's BCO)
-                    const bool with_co = !co_read.empty();
-                    if (!engine.read(ids.data() + i, (int) m, marks.data(), (int) marks.size(), &turn,
-                                     with_co ? co_read.data() : nullptr, (int) co_read.size())) {
-                        co_read.clear();
-                        kept.rewind();
-                        r.finish = "cancel";
-                        break;
-                    }
-                    co_done = with_co;
-                    co_read.clear();
-                } else {
-                    // A request with nothing to read but its last token (the server's: one that wrote alone and goes on
-                    // in a slot, its prompt in the conversation) reads the BCO prompts on their own first.
-                    if (last && !co_read.empty()) {
-                        co_done = engine.read(ids.data() + i, 0, nullptr, 0, nullptr, co_read.data(), (int) co_read.size());
-                        co_read.clear();
-                    }
-                    if (last) engine.end_read();   // the last token, as the answer's, with the whole expert cache
-                    engine.eval(ids.data() + i, (int) m, last && !prefill_only);
-                }
-                kept.read(ids.data() + i, m);
-                i += m;
-                r.read += m;
-                if (ms_since(shown) >= 500.0 || last) {
-                    on_progress(i, n, ms_since(t0), false);
-                    shown = Clock::now();
-                }
-                maybe_shrink_host_ram(false);
-                if (between && i < n - 1 && !(*between)(i)) {
-                    r.gave_way = i;
-                    r.finish = "cancel";
-                    break;
-                }
+        int64_t prefill_total = std::max<int64_t>(min_prefill_scope, std::max<int64_t>(0, n - r.resume));
+        for (const auto& c : co_read) prefill_total += c.n;
+        const int prefill_scope_n = (int) std::min<int64_t>(prefill_total, INT_MAX);
+        Engine::PrefillScope prefill_scope(engine, prefill_scope_n);
+        for (int64_t i = r.resume; i < n;) {
+            if (stop.load()) {
+                r.finish = "cancel";
+                break;
             }
-            engine.end_read();
+            const bool last = i == n - 1;
+            const int64_t most =
+                between ? (piece_max_tokens > 0 ? piece_max_tokens : (int64_t) piece_calls * engine.max_rows())
+                        : INT64_MAX;
+            // How far the text from i runs: to the next picture's first row, or to the last token, which goes in
+            // alone.  read() takes no row of a picture, so only a run of text can go through it.  A run shorter
+            // than a call keeps to eval(): its pieces are the calls it would take anyway.
+            int64_t picture_at = n;
+            bool in_picture = false;
+            for (const auto& im : pictures.at) {
+                if (i >= im.at && i < im.at + im.n) in_picture = true;
+                else if (im.at > i && im.at < picture_at) picture_at = im.at;
+            }
+            const int64_t text_run = in_picture ? 0 : std::min<int64_t>(picture_at, n - 1) - i;
+            const bool text = !pictures_any || text_run >= engine.max_rows();
+            const int64_t room = std::min<int64_t>({text ? text_run : n - 1 - i,
+                                                    text ? engine.max_read() : engine.max_rows(), most});
+            const int64_t m = last ? 1 : text ? room : engine.whole(i, kept.until_checkpoint(i, room));
+            kept.before(i, last);
+            if (text && !last) {
+                kept.inside(i, m, due);
+                marks.clear();
+                for (const auto& d : due) marks.push_back({(int) d.first, d.second});
+                // A long prompt is one read.  Between its layers the read says how far it is, and a request that
+                // was stopped gives it up there: the conversation is then at its last checkpoint.
+                const std::function<bool(int, int)> turn = [&](int done, int of) {
+                    if (stop.load()) return false;
+                    if (ms_since(shown) >= 500.0) {
+                        on_progress(i + m * done / of, n, ms_since(t0), false);
+                        shown = Clock::now();
+                    }
+                    return true;
+                };
+                // the prompts co_read holds go in the same pass as this request's first read (Strata's BCO)
+                const bool with_co = !co_read.empty();
+                if (!engine.read(ids.data() + i, (int) m, marks.data(), (int) marks.size(), &turn,
+                                 with_co ? co_read.data() : nullptr, (int) co_read.size())) {
+                    co_read.clear();
+                    kept.rewind();
+                    r.finish = "cancel";
+                    break;
+                }
+                co_done = with_co;
+                co_read.clear();
+            } else {
+                // A request with nothing to read but its last token (the server's: one that wrote alone and goes on
+                // in a slot, its prompt in the conversation) reads the BCO prompts on their own first.
+                if (last && !co_read.empty()) {
+                    co_done = engine.read(ids.data() + i, 0, nullptr, 0, nullptr, co_read.data(), (int) co_read.size());
+                    co_read.clear();
+                }
+                if (last) engine.end_read();   // the last token, as the answer's, with the whole expert cache
+                engine.eval(ids.data() + i, (int) m, last && !prefill_only);
+            }
+            kept.read(ids.data() + i, m);
+            i += m;
+            r.read += m;
+            if (ms_since(shown) >= 500.0 || last) {
+                on_progress(i, n, ms_since(t0), false);
+                shown = Clock::now();
+            }
+            maybe_shrink_host_ram(false);
+            if (between && i < n - 1 && !(*between)(i)) {
+                r.gave_way = i;
+                r.finish = "cancel";
+                break;
+            }
         }
+        engine.end_read();
         kept.prompt_was(n);
         r.prompt_ms = ms_since(t0);
         if (std::strcmp(r.finish, "cancel") == 0) return r;
+        // the prefix snapshot reads the attention rows: take it while the cache is still whole in VRAM (--kv-block-stage-above)
         if (on_prefill_done && *on_prefill_done) (*on_prefill_done)();
+        engine.demote_kv();   // --kv-block-stage-above: the prompt is read, decoding runs on the ring and the block cache
         if (prefill_only) {
             r.finish = "stop";
             return r;
         }
 
         t0 = Clock::now();
-        bool dec_win_started = false;
         Clock::time_point dec_win_t0 = t0;
-        strata::poly::Stats dec_win_st{};
-        int64_t dec_win_tok0 = 1;
+        strata::poly::Stats dec_win_st = trace_events ? engine.stats() : strata::poly::Stats{};
+        int64_t dec_win_tok0 = 0;
         const auto flush_decode_window = [&](bool force) {
-            if (!trace_events || !dec_win_started) return;
+            if (!trace_events) return;
             const double wms = ms_since(dec_win_t0);
             const int64_t dtok = r.produced - dec_win_tok0;
             if (!force && wms < 250.0) return;
@@ -1162,10 +1286,16 @@ struct Session {
         };
         std::vector<int32_t> history = kept.seq();
         std::replace_if(history.begin(), history.end(), [](int32_t t) { return t < 0; }, pad);
+        static const bool omni_tree_on = [] {
+            const char* v = std::getenv("STRATA_POLY_OMNI_TREE");
+            return !(v != nullptr && v[0] == '0');
+        }();
+        strata::poly::ContextSuffixAutomaton sam;
         if (look) {
             repeats.reset();
             repeats.append(history.data(), history.size());
         }
+        if (omni_tree_on && most > 1) sam.feed(history.data(), (int) history.size());
         const auto pick = [&](const float* logits) {
             picked_from = logits;
             if (follow && r.produced < (int64_t) follow->size()) return (*follow)[(size_t) r.produced];
@@ -1175,8 +1305,8 @@ struct Session {
         const auto flush_tokens = [&]() {
             if (on_flush && *on_flush) (*on_flush)();
         };
-        // Shows a token.  False when the answer ends with it.  Speculative accept bursts pass flush=false and
-        // flush once at the end of the verify step (avoiding per-token pipe write syscalls under MTP/DFlash2).
+        // Shows a token.  False when the answer ends with it.  The tokens a verify step accepts pass flush=false
+        // and are flushed once right after that step's last one, before anything else can end the answer.
         const auto show = [&](int32_t t, bool flush = true) {
             if (grammar) grammar->accept(t);
             on_token(t);
@@ -1185,6 +1315,7 @@ struct Session {
             flush_decode_window(false);
             history.push_back(t);
             if (look) repeats.append(t);
+            if (omni_tree_on && most > 1) sam.push(t);
             if (is_eos(t)) r.finish = "stop";
             else if (stop.load()) r.finish = "cancel";
             else return r.produced < max_new;
@@ -1207,27 +1338,212 @@ struct Session {
         };
         wide.start();
         if (max_new > 0) {
-            int32_t w[strata::spec::DraftPolicy::kMaxT], d[strata::spec::DraftPolicy::kMaxT];
+            const int burst_max = engine.max_burst_window();
+            const bool burst_allowed = engine.can_burst_window() && burst_max > engine.max_window();
+            const int sam_burst_cap = (omni_tree_on && most > 1 && burst_allowed) ? std::min(48, burst_max) : most;
+            int aimd_cap = (lookup_aimd && look && burst_allowed) ? std::min(64, burst_max) : sam_burst_cap;
+            int aimd_win = most;
+            int sam_streak = 0;
+            std::vector<int32_t> w_buf(
+                (size_t) std::max({most, aimd_cap, (int) strata::spec::DraftPolicy::kMaxT}));
+            std::vector<int32_t> sam_buf((size_t) std::max({most, aimd_cap, 48}));
+            int32_t sam2_buf[8] = {};
+            int32_t* const w = w_buf.data();
+            int32_t d[strata::spec::DraftPolicy::kMaxT];
             float dp[strata::spec::DraftPolicy::kMaxT];
-            const int block_window = engine.guesses_at_once() ? most : kBlockWindow;
-            const bool use_dcut = engine.guesses_at_once() && Guesses::dcut_enabled();
+            strata::poly::PolyTreeSpec pruned_tree{};
+            strata::poly::PolyTreeSpec omni_tree{};
+            const int block_window = engine.guesses_at_once() ? most : mtp_window;
+            const bool use_leviathan = leviathan && s.temperature > 0.f && !follow;
+            const bool use_dcut = engine.guesses_at_once() && !use_leviathan && Guesses::dcut_enabled();
+            const int mtp_cum_env = Guesses::mtp_cum_env();
+            const bool use_mtp_cum =
+                !engine.guesses_at_once() && (mtp_cum_env >= 0 ? (mtp_cum_env != 0) : (block_window > kBlockWindow));
+            const uint64_t lev_seed = use_leviathan ? (s.seed != 0 ? (uint64_t) s.seed : rng()) : 0ull;
+            struct DrawCtxGuard {
+                ~DrawCtxGuard() { strata::poly::dflash2_draw_context().clear(); }
+            } draw_ctx_guard;
+            strata::poly::dflash2_draw_context().clear();
+            guesses.reset_mtp_request();
             bool prefetched_draft = false;
             int32_t prefetched_anchor = -1;
             int64_t prefetched_pos = -1;
             int32_t t = pick(engine.logits());   // picked, and not shown yet
             while (show(t)) {
-                if (trace_events && !dec_win_started) {
-                    dec_win_started = true;
-                    dec_win_t0 = Clock::now();
-                    dec_win_st = engine.stats();
-                    dec_win_tok0 = r.produced;
-                }
                 maybe_shrink_host_ram(false);
                 // t goes into the model now, and with it guesses at what follows when there are any that pay
                 const Clock::time_point round = Clock::now();
-                const bool room = engine.pos() + most <= engine.max_context();
-                const int offered = look && room ? repeats.propose(most - 1, w + 1) : 0;
-                const int match = repeats.last_match();
+                const int64_t draft_pos = engine.pos();
+                // Opt-in STRATA_POLY_LOOKUP_AIMD=1: adaptive burst lookup verification up to min(64, max_burst_window())
+                // on 100% exact lookup streaks; byte-identical default path when lookup_aimd == false.
+                if (lookup_aimd && look && aimd_win > most && engine.can_burst_window()) {
+                    const int64_t ctx_room = engine.max_context() - draft_pos;
+                    const int64_t tok_room = std::max<int64_t>(most, (max_new - r.produced) + 1);
+                    const int burst_want = (int) std::min<int64_t>({(int64_t) aimd_win, ctx_room, tok_room});
+                    if (burst_want > most) {
+                        const int b_off_raw = repeats.propose(burst_want - 1, w + 1);
+                        const int b_off = (grammar && grammar->active() && b_off_raw > 0)
+                                              ? grammar->prune_drafts(w + 1, b_off_raw)
+                                              : b_off_raw;
+                        const int b_match = repeats.last_match();
+                        if (b_off >= most && b_match >= kCopyMatch) {
+                            const int bt = 1 + b_off;
+                            w[0] = t;
+                            const bool burst_card_picks = want_card_picks(w, bt);
+                            prefetched_draft = false;
+                            engine.clear_fused_draft();
+                            strata::poly::dflash2_draw_context().clear();
+                            int right = 0;
+                            bool more = true;
+                            int32_t next_t = t;
+                            engine.burst_window(w, bt, burst_card_picks, [&](int off, int m) -> bool {
+                                for (int j = 0; j < m; ++j) {
+                                    const int idx = off + j;
+                                    if (idx < bt - 1) {
+                                        if (use_leviathan) {
+                                            const float* lg = engine.logits_of(j);
+                                            picked_from = lg;
+                                            const int32_t* gmask = grammar ? grammar->next_bitmask() : nullptr;
+                                            int32_t tok_out = 0;
+                                            const bool acc = sampler.verify_leviathan(
+                                                lg, engine.n_vocab(), s, history, rng, w[idx + 1], nullptr, nullptr, 0,
+                                                tok_out, gmask);
+                                            next_t = tok_out;
+                                            if (acc) {
+                                                more = show(next_t);
+                                                if (!more) return false;
+                                                ++right;
+                                            } else {
+                                                return false;
+                                            }
+                                        } else {
+                                            next_t = burst_card_picks ? engine.picked(j) : pick(engine.logits_of(j));
+                                            if (next_t == w[idx + 1]) {
+                                                more = show(next_t);
+                                                if (!more) return false;
+                                                ++right;
+                                            } else {
+                                                return false;
+                                            }
+                                        }
+                                    } else {
+                                        next_t = burst_card_picks ? engine.picked(j) : pick(engine.logits_of(j));
+                                    }
+                                }
+                                return true;
+                            });
+                            t = next_t;
+                            engine.burst_keep(right + 1);
+                            kept.read(w, right + 1);
+                            r.guessed += bt - 1;
+                            r.guessed_right += right + (more ? 0 : 1);
+                            if (right == bt - 1 && more) {
+                                aimd_win = std::min(aimd_cap, aimd_win < 32 ? aimd_win * 2 : aimd_win + 16);
+                            } else {
+                                aimd_win = std::max(most, aimd_win / 2);
+                            }
+                            if (!more) break;
+                            continue;
+                        }
+                    }
+                }
+                const bool room = draft_pos + most <= engine.max_context();
+                int offered = look && room ? repeats.propose(most - 1, w + 1) : 0;
+                int match = repeats.last_match();
+                int sam_k = 0;
+                int sam_match = 0;
+                int sam2_k = 0;
+                int sam2_match = 0;
+                if (omni_tree_on && most > 1 && room) {
+                    const int max_sam = std::max(most - 1, aimd_cap - 1);
+                    sam_k = sam.propose_two(max_sam, sam_buf.data(), sam_match, 6, sam2_buf, sam2_k, sam2_match);
+                    // Omni-Tree v2: high-confidence SAM exact-copy burst (code edit / JSON / multi-turn repetition).
+                    // Require >=2 full-window streaks when MEGA_GRAPH is active so short coincidental copies stay
+                    // inside captured CUDA Graphs, then ramp 15 (zero-replay RO) -> 32 -> 48 on real copy blocks.
+                    const int min_burst_streak = engine.can_fuse_draft() ? 2 : 1;
+                    if (sam_match >= 6 && sam_streak >= min_burst_streak && aimd_win > most && engine.can_burst_window()) {
+                        const int64_t ctx_room = engine.max_context() - draft_pos;
+                        const int64_t tok_room = std::max<int64_t>(most, (max_new - r.produced) + 1);
+                        const int burst_want = (int) std::min<int64_t>({(int64_t) aimd_win, (int64_t) (sam_k + 1), ctx_room, tok_room});
+                        if (burst_want > most) {
+                            w[0] = t;
+                            std::copy(sam_buf.data(), sam_buf.data() + (burst_want - 1), w + 1);
+                            const int bt = (grammar && grammar->active())
+                                               ? (1 + grammar->prune_drafts(w + 1, burst_want - 1))
+                                               : burst_want;
+                            if (bt > most) {
+                                const bool burst_card_picks = want_card_picks(w, bt);
+                                prefetched_draft = false;
+                                engine.clear_fused_draft();
+                                strata::poly::dflash2_draw_context().clear();
+                                int right = 0;
+                                bool more = true;
+                                int32_t next_t = t;
+                                engine.burst_window(w, bt, burst_card_picks, [&](int off, int m) -> bool {
+                                    for (int j = 0; j < m; ++j) {
+                                        const int idx = off + j;
+                                        if (idx < bt - 1) {
+                                            if (use_leviathan) {
+                                                const float* lg = engine.logits_of(j);
+                                                picked_from = lg;
+                                                const int32_t* gmask = grammar ? grammar->next_bitmask() : nullptr;
+                                                int32_t tok_out = 0;
+                                                const bool acc = sampler.verify_leviathan(
+                                                    lg, engine.n_vocab(), s, history, rng, w[idx + 1], nullptr, nullptr, 0,
+                                                    tok_out, gmask);
+                                                next_t = tok_out;
+                                                if (acc) {
+                                                    more = show(next_t);
+                                                    if (!more) return false;
+                                                    ++right;
+                                                } else {
+                                                    return false;
+                                                }
+                                            } else {
+                                                next_t = burst_card_picks ? engine.picked(j) : pick(engine.logits_of(j));
+                                                if (next_t == w[idx + 1]) {
+                                                    more = show(next_t);
+                                                    if (!more) return false;
+                                                    ++right;
+                                                } else {
+                                                    return false;
+                                                }
+                                            }
+                                        } else {
+                                            next_t = burst_card_picks ? engine.picked(j) : pick(engine.logits_of(j));
+                                        }
+                                    }
+                                    return true;
+                                });
+                                t = next_t;
+                                engine.burst_keep(right + 1);
+                                kept.read(w, right + 1);
+                                r.guessed += bt - 1;
+                                r.guessed_right += right + (more ? 0 : 1);
+                                if (right == bt - 1 && more) {
+                                    ++sam_streak;
+                                    aimd_win = std::min(aimd_cap, aimd_win < 32 ? std::max(bt, aimd_win) * 2 : aimd_win + 16);
+                                } else if (right >= most) {
+                                    // Partial RO burst still accepted > most tokens: keep streak alive at modest cap
+                                    aimd_win = std::max(std::min(15, aimd_cap), std::min(aimd_win, right + 4));
+                                } else {
+                                    sam_streak = 0;
+                                    aimd_win = std::max(most, aimd_win / 2);
+                                }
+                                if (!more) break;
+                                continue;
+                            }
+                        }
+                    }
+                    const int sam_min_override = engine.drafts() ? 8 : 6;
+                    if (sam_k > 0 && (look > 0 || sam_match >= sam_min_override) &&
+                        (sam_match > match || (sam_match == match && sam_k > offered))) {
+                        const int take_k = std::min(sam_k, most - 1);
+                        std::copy(sam_buf.data(), sam_buf.data() + take_k, w + 1);
+                        offered = take_k;
+                        match = sam_match;
+                    }
+                }
                 const int repeat_widest = match >= kCopyMatch ? most : std::min(most, kBlockWindow);
                 const int widest = match >= kCopyMatch ? most : std::min(most, block_window);   // this round's window
                 const int k = std::min(offered, repeat_widest - 1);
@@ -1240,20 +1556,49 @@ struct Session {
                 const auto count = [&](int in, int n, bool fused = false) {
                     return guesses.end(in, n, ms_since(round), engine.took_record(), fused);
                 };
-                const bool have_prefetched =
-                    prefetched_draft && prefetched_anchor == t && prefetched_pos == engine.pos() && engine.fused_draft_ready();
+                const bool have_prefetched = ask && prefetched_draft && prefetched_anchor == t &&
+                                             prefetched_pos == draft_pos && engine.fused_draft_ready();
+                const bool use_prefetched = have_prefetched && guesses.has_ask_ms();
                 prefetched_draft = false;
+                if (!use_prefetched && engine.fused_draft_ready()) engine.clear_fused_draft();
                 strata::spec::DraftPolicy::Pick use = policy.choose(1, k, match);
+                const strata::poly::PolyTreeSpec* active_tree = nullptr;
                 int dcut_sent = 0;
                 const int64_t cold0 = wide.active() ? engine.stats().cpu_experts : 0;   // --partial-window only
                 int drafts_called = 0;
                 if (ask) {
                     const int max_d = std::min(wide.active() ? std::min(most, wide.cap()) : most, block_window) - 1;
                     int n_d = 0;
+                    if (engine.guesses_at_once()) {
+                        auto& dctx = strata::poly::dflash2_draw_context();
+                        if (use_leviathan && draw_temp_scale > 0.f) {
+                            dctx.temperature = s.temperature * draw_temp_scale;
+                            dctx.seed = lev_seed;
+                            dctx.counter = ((uint64_t) draft_pos << 4) + (draw_round_ctr++ << 3);
+                            dctx.valid = false;
+                        } else {
+                            dctx.clear();
+                        }
+                    } else {
+                        auto& dctx = strata::poly::dflash2_draw_context();
+                        if (use_leviathan && stochastic_mtp && mtp_draw_temp_scale > 0.f) {
+                            dctx.temperature = s.temperature * mtp_draw_temp_scale;
+                            dctx.seed = lev_seed;
+                            dctx.counter = ((uint64_t) draft_pos << 4) + (draw_round_ctr++ << 3);
+                            dctx.pos = draft_pos;
+                            dctx.anchor = t;
+                            dctx.n_drafts = 0;
+                            dctx.top_k = 16;
+                            dctx.valid = false;
+                        } else {
+                            dctx.clear();
+                        }
+                    }
                     if (use_dcut && max_d > 0) {
                         double ask_ms = 0.0;
                         int avail = 0;
-                        if (have_prefetched && guesses.has_ask_ms()) {
+                        if (use_prefetched) {
+                            engine.finish_fused_draft();
                             avail = std::min(max_d, engine.block_drafts());
                             for (int i = 0; i < avail; ++i) {
                                 d[i] = engine.block_token(i);
@@ -1272,12 +1617,23 @@ struct Session {
                         }
                         n_d = guesses.choose_block(dp, avail, ask_ms);
                         dcut_sent = n_d;
-                    } else if (have_prefetched && guesses.has_ask_ms()) {
+                    } else if (use_prefetched) {
+                        engine.finish_fused_draft();
                         const int avail = std::min(max_d, engine.block_drafts());
                         for (int i = 0; i < avail && guesses.wants(n_d); ++i) {
                             d[n_d] = engine.block_token(i);
                             if (!guesses.takes(n_d, engine.block_prob(i), 0.0)) break;
                             ++n_d;
+                        }
+                    } else if (use_mtp_cum) {
+                        // Separate MTP cumulative confidence bins (Basalt c30aefe1) + measured cost-aware rate gate:
+                        // extends up to window 8 on high-confidence chains while trimming tail drafts that fail either
+                        // the adaptive cumulative threshold or marginal verify cost-rate.
+                        for (int32_t from = t; n_d < max_d && guesses.mtp_wants(n_d); from = d[n_d++]) {
+                            float p = 0.f;
+                            const Clock::time_point asked_at = Clock::now();
+                            d[n_d] = engine.draft(from, n_d, &p);
+                            if (!guesses.mtp_takes(n_d, p, ms_since(asked_at))) break;
                         }
                     } else {
                         for (int32_t from = t; n_d < max_d && guesses.wants(n_d); from = d[n_d++]) {
@@ -1289,6 +1645,175 @@ struct Session {
                         }
                     }
                     use = policy.choose(1 + n_d, k, match);
+                    if (!use_leviathan && s.temperature <= 0.0f && engine.guesses_at_once() &&
+                        !(grammar && grammar->active())) {
+                        const strata::poly::PolyTreeSpec* bt = engine.block_tree();
+                        if (bt && !bt->is_linear && bt->n >= 3 && bt->n <= most &&
+                            bt->n - 1 <= engine.block_drafts() && !use.lookup) {
+                            // Pillar 1: MoE-Coherent Dynamic Tree D-Cut pruning.
+                            // Select the connected best-first subtree K in [2..bt->n] maximizing expected accepted
+                            // tokens / (estimated verify latency * (1 + 0.08 * forks)). If optimal K has 0 forks,
+                            // collapse to pure linear (unlocking MEGA_GRAPH zero-host-sync).
+                            const int tn = (int) bt->n;
+                            int32_t bt_tok[8] = {};
+                            float bt_prob[8] = {};
+                            bt_tok[0] = t;
+                            bt_prob[0] = 1.0f;
+                            for (int b = 1; b < tn; ++b) {
+                                bt_tok[b] = engine.block_token(b - 1);
+                                bt_prob[b] = engine.block_prob(b - 1);
+                            }
+                            bool in_sub[8] = {};
+                            in_sub[0] = true;
+                            int sel_order[8] = {};
+                            sel_order[0] = 0;
+                            int nch_sub[8] = {};
+                            int forks_at[9] = {};
+                            double exp_at[9] = {};
+                            exp_at[1] = 1.0;
+                            int cur_forks = 0;
+                            for (int sz = 2; sz <= tn; ++sz) {
+                                int best_b = -1;
+                                double best_val = -1.0;
+                                for (int b = 1; b < tn; ++b) {
+                                    if (in_sub[b]) continue;
+                                    const int par = (int) bt->parent[b];
+                                    if (par < 0 || !in_sub[par]) continue;
+                                    const double cal_p =
+                                        std::clamp((double) bt_prob[b] * guesses.depth_cal((int) bt->depth[b] - 1),
+                                                   0.0, 0.995);
+                                    const double v = (nch_sub[par] > 0) ? (cal_p * 0.85) : cal_p;
+                                    if (v > best_val) {
+                                        best_val = v;
+                                        best_b = b;
+                                    }
+                                }
+                                if (best_b < 0) break;
+                                in_sub[best_b] = true;
+                                sel_order[sz - 1] = best_b;
+                                const int par = (int) bt->parent[best_b];
+                                if (nch_sub[par] > 0) ++cur_forks;
+                                ++nch_sub[par];
+                                const double cal_p =
+                                    std::clamp((double) bt_prob[best_b] * guesses.depth_cal((int) bt->depth[best_b] - 1),
+                                               0.0, 0.995);
+                                exp_at[sz] = exp_at[sz - 1] + cal_p;
+                                forks_at[sz] = cur_forks;
+                            }
+                            int best_k = 1;
+                            double best_rate = 1.0 / std::max(1e-6, guesses.estimate_window_ms(1));
+                            for (int sz = 2; sz <= tn; ++sz) {
+                                if (exp_at[sz] <= 0.0) break;
+                                const double cost =
+                                    guesses.estimate_window_ms(sz) * (1.0 + 0.08 * (double) forks_at[sz]);
+                                const double rate = exp_at[sz] / std::max(1e-6, cost);
+                                if (rate > best_rate) {
+                                    best_rate = rate;
+                                    best_k = sz;
+                                }
+                            }
+                            if (best_k >= 2) {
+                                int map_old_to_new[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+                                int8_t r_par[8] = {};
+                                int32_t r_tok[8] = {};
+                                float r_prob[8] = {};
+                                for (int idx = 0; idx < best_k; ++idx) {
+                                    const int ob = sel_order[idx];
+                                    map_old_to_new[ob] = idx;
+                                    r_tok[idx] = bt_tok[ob];
+                                    r_prob[idx] = bt_prob[ob];
+                                    r_par[idx] = (idx == 0) ? (int8_t) -1 : (int8_t) map_old_to_new[(int) bt->parent[ob]];
+                                }
+                                strata::poly::rebuild_poly_tree_dfs(best_k, r_par, r_tok, r_prob, pruned_tree, d, dp);
+                                use.lookup = false;
+                                use.t = (int) pruned_tree.n;
+                                if (!pruned_tree.is_linear) {
+                                    active_tree = &pruned_tree;
+                                    dcut_sent = 0;
+                                } else {
+                                    active_tree = nullptr;
+                                    dcut_sent = use.t - 1;
+                                }
+                            }
+                        }
+                    }
+                    // Pillar 2 (Omni-Tree v2): Hybrid Multi-Branch SAM1 + SAM2 + Neural Verification (100% lossless).
+                    // When ContextSuffixAutomaton has a strong match (sam_match >= 3) alongside a neural draft:
+                    // - If SAM1 agrees with the neural prefix and extends further, extend the linear chain for free.
+                    // - If SAM1 diverges from the neural chain, graft SAM1 (and optional distinct SAM2) into a single
+                    //   B<=8 Omni-Tree so ONE lossless target pass verifies up to 3 competing hypotheses.
+                    // When MEGA_GRAPH / full graphs are active, tree_verify runs uncaptured and disables MEGA_GRAPH,
+                    // so require a strong sam_match >= 5 before grafting a tree; partial-VRAM cards benefit from >= 3.
+                    const int min_graft_match = engine.can_fuse_draft() ? 5 : 3;
+                    if (omni_tree_on && most > 1 && !use_leviathan && s.temperature <= 0.0f && !use.lookup &&
+                        !(grammar && grammar->active()) && active_tree == nullptr && sam_match >= min_graft_match &&
+                        sam_k >= 2 && use.t >= 2) {
+                        const int n_neu = use.t - 1;
+                        int div = 0;
+                        while (div < n_neu && div < sam_k && d[div] == sam_buf[(size_t) div]) ++div;
+                        if (div == n_neu && sam_k > n_neu && use.t < most) {
+                            const int ext = std::min(most - 1, sam_k);
+                            for (int i = n_neu; i < ext; ++i) d[i] = sam_buf[(size_t) i];
+                            use.t = ext + 1;
+                        } else if (div < n_neu && div < sam_k && most >= 4 && engine.can_tree_verify(std::min(8, most))) {
+                            const int cap = std::min(8, most);
+                            const int rem_slots = cap - 1 - div;
+                            if (rem_slots >= 2) {
+                                // Check if distinct 2nd historical continuation (SAM2) can also be grafted at root (div==0)
+                                const bool can_sam2 = (div == 0 && sam2_match >= 3 && sam2_k >= 2 && rem_slots >= 5 &&
+                                                       sam2_buf[0] != d[0] && sam2_buf[0] != sam_buf[0]);
+                                const int take_sam2 = can_sam2 ? std::min(2, sam2_k) : 0;
+                                const int rem_for_2 = rem_slots - take_sam2;
+                                // Give SAM1 branch 2..4 slots (more when match length is longer), rest to neural branch
+                                const int want_sam = std::min({sam_k - div, sam_match >= 5 ? 4 : 3, rem_for_2 - 1});
+                                const int take_neu = std::min(n_neu - div, rem_for_2 - want_sam);
+                                const int take_sam = std::min(sam_k - div, rem_for_2 - take_neu);
+                                if (take_neu >= 1 && take_sam >= 1) {
+                                    int8_t r_par[8] = {};
+                                    int32_t r_tok[8] = {};
+                                    float r_prob[8] = {};
+                                    int cnt = 0;
+                                    r_par[cnt] = -1; r_tok[cnt] = t; r_prob[cnt] = 1.0f; ++cnt;
+                                    for (int i = 0; i < div; ++i) {
+                                        r_par[cnt] = (int8_t) (cnt - 1);
+                                        r_tok[cnt] = d[i];
+                                        r_prob[cnt] = 0.99f;
+                                        ++cnt;
+                                    }
+                                    const int fork_node = cnt - 1;
+                                    int prev_n = fork_node;
+                                    for (int i = 0; i < take_neu; ++i) {
+                                        r_par[cnt] = (int8_t) prev_n;
+                                        r_tok[cnt] = d[div + i];
+                                        r_prob[cnt] = 0.70f - 0.05f * (float) i;
+                                        prev_n = cnt++;
+                                    }
+                                    int prev_s = fork_node;
+                                    for (int i = 0; i < take_sam; ++i) {
+                                        r_par[cnt] = (int8_t) prev_s;
+                                        r_tok[cnt] = sam_buf[(size_t) (div + i)];
+                                        r_prob[cnt] = (sam_match >= 5 ? 0.85f : 0.65f) - 0.04f * (float) i;
+                                        prev_s = cnt++;
+                                    }
+                                    int prev_s2 = fork_node;
+                                    for (int i = 0; i < take_sam2; ++i) {
+                                        r_par[cnt] = (int8_t) prev_s2;
+                                        r_tok[cnt] = sam2_buf[i];
+                                        r_prob[cnt] = 0.55f - 0.05f * (float) i;
+                                        prev_s2 = cnt++;
+                                    }
+                                    strata::poly::rebuild_poly_tree_dfs(cnt, r_par, r_tok, r_prob, omni_tree, d, dp);
+                                    if (!omni_tree.is_linear && engine.can_tree_verify((int) omni_tree.n)) {
+                                        active_tree = &omni_tree;
+                                        use.t = (int) omni_tree.n;
+                                        dcut_sent = 0;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    strata::poly::dflash2_draw_context().clear();
                 }
                 if (use.t > 1) {
                     w[0] = t;
@@ -1305,38 +1830,163 @@ struct Session {
                     kept.read(&t, 1);
                     t = eval_card_picks ? engine.picked(0) : pick(engine.logits());
                     policy.observe(false, 1, 0, 0, count(1, 1));
+                    if (lookup_aimd) aimd_win = most;
                     if (wide.active()) wide.saw(false, 1, 0, 0, 0.0, 1);
                     continue;
                 }
-                const bool step_card_picks = want_card_picks(w, use.t);
+                bool step_card_picks = want_card_picks(w, use.t);
                 if (step_card_picks) {
                     engine.eval_picks();
-                    if (engine.can_fuse_draft() && !use.lookup && k == 0 &&
+                    if (engine.can_fuse_draft() && active_tree == nullptr && !use.lookup && match < 6 &&
                         engine.pos() + use.t + engine.draft_block_cap() <= engine.max_context() &&
                         r.produced + use.t < max_new)
                         engine.fuse_draft_next();
                 }
-                engine.window(w, use.t);
+                bool fell_back_to_eval = false;
+                while (true) {
+                    try {
+                        engine.window(w, use.t, active_tree);
+                        break;
+                    } catch (const std::exception& e) {
+                        const std::string msg = e.what();
+                        const bool is_oom = msg.find("out of memory") != std::string::npos ||
+                                            msg.find("Out of memory") != std::string::npos ||
+                                            msg.find("no VRAM") != std::string::npos;
+                        if (!engine.has_own_blocks() || !is_oom || use.t <= 1) throw;
+                        active_tree = nullptr;
+                        --use.t;
+                        most = std::min(most, use.t);
+                        if (!burst_allowed) {
+                            aimd_cap = std::min(aimd_cap, most);
+                            aimd_win = std::min(aimd_win, most);
+                        }
+                        std::fprintf(stderr,
+                                     "strata-poly: not enough VRAM left for a %d-token verify window: "
+                                     "windows are %d tokens at most from here\n",
+                                     use.t + 1, use.t);
+                        if (use.t == 1) {
+                            const bool eval_card_picks = want_card_picks(nullptr, 0);
+                            engine.clear_fused_draft();
+                            if (eval_card_picks) engine.eval_picks();
+                            engine.eval(&t, 1, true);
+                            kept.read(&t, 1);
+                            t = eval_card_picks ? engine.picked(0) : pick(engine.logits());
+                            policy.observe(false, 1, 0, 0, count(1, 1));
+                            fell_back_to_eval = true;
+                            break;
+                        }
+                        step_card_picks = want_card_picks(w, use.t);
+                        if (step_card_picks) engine.eval_picks();
+                    }
+                }
+                if (fell_back_to_eval) continue;
                 // logits_of(i) is what follows w[i].  A guess that is what was picked has been through the model
                 // already; the token an answer ends with is shown and never fed, as without guesses.
                 int right = 0;
                 bool more = true;
-                t = step_card_picks ? engine.picked(0) : pick(engine.logits_of(0));
-                while (right < use.t - 1 && t == w[right + 1] && (more = show(t, /*flush=*/false)))
-                    t = step_card_picks ? engine.picked(++right) : pick(engine.logits_of(++right));
-                engine.keep(right + 1);
-                kept.read(w, right + 1);
+                if (use_leviathan) {
+                    const auto& dctx = strata::poly::dflash2_draw_context();
+                    const bool have_df2_q = !use.lookup && dctx.valid &&
+                                            dctx.pos == draft_pos && dctx.anchor == w[0] && dctx.n_drafts >= use.t - 1;
+                    bool accepted_all = true;
+                    for (int j = 0; j < use.t - 1; ++j) {
+                        const int32_t draft_tok = w[j + 1];
+                        const float* lg = engine.logits_of(j);
+                        picked_from = lg;
+                        const int32_t* q_ids = have_df2_q ? (dctx.q_ids + j * dctx.top_k) : nullptr;
+                        const float* q_p = have_df2_q ? (dctx.q_p + j * dctx.top_k) : nullptr;
+                        const int q_n = have_df2_q ? dctx.top_k : 0;
+                        const int32_t* gmask = grammar ? grammar->next_bitmask() : nullptr;
+                        int32_t tok_out = 0;
+                        const bool acc = sampler.verify_leviathan(lg, engine.n_vocab(), s, history, rng, draft_tok,
+                                                                  q_ids, q_p, q_n, tok_out, gmask);
+                        t = tok_out;
+                        if (acc) {
+                            more = show(t, /*flush=*/false);
+                            if (!more) {
+                                accepted_all = false;
+                                break;
+                            }
+                            ++right;
+                        } else {
+                            accepted_all = false;
+                            break;
+                        }
+                    }
+                    if (accepted_all) t = pick(engine.logits_of(right));
+                } else if (active_tree != nullptr) {
+                    strata::poly::PolyCommitPath cpath{};
+                    cpath.idx[0] = 0;
+                    int cur = 0;
+                    int n_acc = 1;
+                    int32_t acc_toks[8] = {};
+                    acc_toks[0] = w[0];
+                    t = step_card_picks ? engine.picked(0) : pick(engine.logits_of(0));
+                    while (more) {
+                        int matched = -1;
+                        for (int b = cur + 1; b < use.t; ++b) {
+                            if ((int) active_tree->parent[b] == cur && w[b] == t) {
+                                matched = b;
+                                break;
+                            }
+                        }
+                        if (matched < 0) break;
+                        more = show(t);
+                        if (!more) break;
+                        cpath.idx[n_acc] = (int8_t) matched;
+                        acc_toks[n_acc] = w[matched];
+                        ++n_acc;
+                        cur = matched;
+                        t = step_card_picks ? engine.picked(cur) : pick(engine.logits_of(cur));
+                    }
+                    right = n_acc - 1;
+                    engine.keep(n_acc, &cpath);
+                    kept.read(acc_toks, n_acc);
+                } else {
+                    t = step_card_picks ? engine.picked(0) : pick(engine.logits_of(0));
+                    while (right < use.t - 1 && t == w[right + 1] && (more = show(t, /*flush=*/false)))
+                        t = step_card_picks ? engine.picked(++right) : pick(engine.logits_of(++right));
+                    engine.keep(right + 1);
+                    kept.read(w, right + 1);
+                }
+                if (use_leviathan) {
+                    engine.keep(right + 1);
+                    kept.read(w, right + 1);
+                }
                 flush_tokens();
                 r.guessed += use.t - 1;
                 r.guessed_right += right + (more ? 0 : 1);
                 if (use_dcut && !use.lookup && dcut_sent > 0) guesses.observe_block(use.t - 1, right);
+                if (use_mtp_cum && !use.lookup && ask) guesses.observe_mtp(use.t - 1, right);
                 policy.observe(use.lookup, use.t, right, match,
                                count(use.t, right + 1, engine.fused_draft_ready()));
+                if (omni_tree_on && most > 1 && aimd_cap > most) {
+                    if (sam_match >= 6 && right >= most - 1 && more) {
+                        ++sam_streak;
+                        aimd_win = (aimd_win <= most)
+                                       ? std::min(15, aimd_cap)
+                                       : std::min(aimd_cap, aimd_win < 32 ? 32 : aimd_win + 16);
+                    } else if (sam_match >= 6 && right < most - 1) {
+                        sam_streak = 0;
+                        aimd_win = std::max(most, aimd_win / 2);
+                    } else if (sam_match < 6) {
+                        sam_streak = 0;
+                    }
+                }
+                if (lookup_aimd && look && aimd_cap > most) {
+                    if (use.lookup && use.t == most && right == use.t - 1 && more) {
+                        aimd_win = std::min(aimd_cap, aimd_win < 32 ? aimd_win * 2 : aimd_win + 16);
+                    } else if (use.lookup && right < use.t - 1) {
+                        aimd_win = std::max(most, aimd_win / 2);
+                    } else if (!use.lookup && !(omni_tree_on && sam_match >= 6)) {
+                        aimd_win = most;
+                    }
+                }
                 if (more && wide.active())   // an answer's last window is cut by its end, not by a wrong guess
                     wide.saw(use.lookup, use.t, use.lookup ? 0 : use.t - 1, right,
                              (double) (engine.stats().cpu_experts - cold0), drafts_called + use.t);
                 if (!more) {
-                    flush_tokens();
+                    engine.clear_fused_draft();
                     break;
                 }
                 if (engine.fused_draft_ready()) {
@@ -1400,11 +2050,13 @@ bool parse_extra_marks(const char* v, std::vector<int64_t>& out) {
 
 bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t& pad, int64_t& turn_at,
                int64_t& prefix_at, std::string& pictures, std::vector<int32_t>& ids, bool& prefill_only,
-               std::vector<uint64_t>& img_keys, std::vector<int64_t>& extra_marks, GenGrammarReq& gram,
+               std::vector<uint64_t>& img_keys, int& req_cvec, std::vector<int64_t>& extra_marks, GenGrammarReq& gram,
                const std::vector<int32_t>* bin_ids = nullptr) {
+    req_cvec = 1;   // a loaded control vector is on unless a request says cvec=0
     const bool geni = line.rfind("GENI ", 0) == 0;
     prefill_only = false;
     img_keys.clear();
+    s.logit_bias.clear();
     extra_marks.clear();
     gram = GenGrammarReq{};
     char* p = nullptr;
@@ -1445,8 +2097,11 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
             if (!parse_extra_marks(v, extra_marks)) return false;
         }
         else if (key == "prefill") prefill_only = std::atoi(v) != 0;
+        else if (key == "cvec") req_cvec = std::atoi(v) != 0 ? 1 : 0;
         else if (key == "img_keys") {
             if (!parse_img_keys(v, img_keys)) img_keys.clear();
+        } else if (key == "logit_bias") {
+            if (!parse_logit_bias(v, s.logit_bias)) return false;
         } else if (key == "grammar") {
             if (*v == '\0') return false;
             gram.gid = v;
@@ -1489,11 +2144,12 @@ struct Slot {
     bool active = false, stop = false;
     int32_t next = 0;               // picked and not fed yet
     long long produced = 0, max_new = 0;
+    long long drafts_off = 0, drafts_acc = 0;
     Sampling s;
     std::mt19937_64 rng{std::random_device{}()};
     std::vector<int32_t> held;      // what its sequence has read: the prompt and the tokens fed since
     std::vector<float> first;       // a prompt read ahead (BCO), all of it: the logits its first token is picked from
-    int64_t yielded_unread = 0;     // original unread prefill length if parked via BYIELD (0 when not yielded)
+    int64_t yielded_unread = 0;     // original unread length before BYIELD preemption (preserves prefill bias gate)
     std::unique_ptr<PolyGrammarState> grammar;
     Clock::time_point t0;
 };
@@ -1658,6 +2314,7 @@ bool save_pin_file(Session& ss, const std::filesystem::path& path,
     try {
         if (ok && !ss.kept.save(kSessionPiece, put)) ok = false, no_memory = out.good();
     } catch (const std::exception& e) {
+        if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
         ok = false;
         why = e.what();
     }
@@ -1710,6 +2367,129 @@ void load_pin_dir(Session& ss) {
             std::fprintf(stderr, "strata-poly: --pin-dir %s: %s; skipped\n", p_utf8.c_str(), why.c_str());
         }
     }
+}
+
+void load_conv_cache_dir(Session& ss) {
+    namespace fs = std::filesystem;
+    if (ss.conv_cache_dir.empty() || !ss.conv_disk_writer) return;
+    if (ss.conv_cache_disk_mib <= 0 || ss.flags.o.park_mib <= 0 || ss.flags.o.park_slots <= 0 ||
+        ss.flags.o.checkpoints <= 0) {
+        ss.conv_disk_writer->configure(0);
+        std::fprintf(stderr, "strata-poly: conversation disk cache: disabled (conversation parking is off)\n");
+        return;
+    }
+    const fs::path dir = session_path(ss.conv_cache_dir);
+    bool already_locked = false;
+    std::string lock_err;
+    if (!ss.conv_dir_lock.acquire(dir, &already_locked, &lock_err)) {
+        ss.conv_disk_writer->configure(0);
+        if (already_locked) {
+            std::fprintf(stderr,
+                         "strata-poly: conversation disk cache: %s is already locked by another process; "
+                         "disabling disk cache\n",
+                         ss.conv_cache_dir.c_str());
+        } else {
+            std::fprintf(stderr, "strata-poly: conversation disk cache: cannot lock %s: %s; disabling disk cache\n",
+                         ss.conv_cache_dir.c_str(), lock_err.c_str());
+        }
+        return;
+    }
+    const uint64_t binds = ss.conv_disk_binds ? ss.conv_disk_binds : session_binds(ss.engine);
+    (void) strata::poly::cleanup_stale_conv_parts(dir, binds);
+
+    std::error_code ec;
+    struct FileItem {
+        fs::file_time_type mtime;
+        fs::path path;
+    };
+    std::vector<FileItem> bins;
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code eec;
+        if (!it->is_regular_file(eec) || eec) continue;
+        const fs::path p = it->path();
+        if (!strata::poly::is_conv_bin_name(path_utf8(p.filename()))) continue;
+        const fs::file_time_type mt = it->last_write_time(eec);
+        if (!eec) bins.push_back({mt, p});
+    }
+    std::sort(bins.begin(), bins.end(), [](const FileItem& a, const FileItem& b) {
+        if (a.mtime != b.mtime) return a.mtime > b.mtime;
+        return a.path < b.path;
+    });
+
+    struct Candidate {
+        uint64_t key = 0;
+        uint64_t file_size = 0;
+        std::vector<int32_t> tokens;
+        int64_t prompt = 0;
+        std::vector<int64_t> mark_positions;
+        std::string path;
+    };
+    std::vector<Candidate> valid;
+    uint64_t existing_own_bytes = 0;
+    for (const FileItem& item : bins) {
+        strata::poly::ConvFileInspect hdr;
+        if (!strata::poly::inspect_conv_file(item.path, binds, ss.engine.row_bytes(), ss.engine.state_bytes(),
+                                             ss.engine.max_context(), ss.engine.n_vocab(), /*read_tokens=*/true, hdr)) {
+            if (hdr.foreign_binds) continue;
+            std::fprintf(stderr, "strata-poly: conversation disk cache: ignoring corrupt file %s\n",
+                         path_utf8(item.path).c_str());
+            continue;
+        }
+        existing_own_bytes += hdr.file_size;
+        if ((int64_t) hdr.tokens.size() < ss.flags.o.park_min) continue;
+        const uint64_t key = strata::poly::conv_file_key<strata::core::SessionHasher>(
+            binds, hdr.tokens.data(), (int64_t) hdr.tokens.size());
+        valid.push_back({key, hdr.file_size, std::move(hdr.tokens), (int64_t) hdr.head.prompt,
+                         std::move(hdr.mark_positions), path_utf8(item.path)});
+    }
+
+    const uint64_t requested = (uint64_t) ss.conv_cache_disk_mib << 20;
+    const uint64_t floor_b = strata::poly::kConvDefaultFreeFloorMib << 20;
+    const fs::space_info room = fs::space(dir, ec);
+    const uint64_t free_above_floor = (!ec && room.available > floor_b) ? (room.available - floor_b) : 0;
+    const uint64_t max_usable = (existing_own_bytes > UINT64_MAX - free_above_floor)
+                                    ? UINT64_MAX
+                                    : (existing_own_bytes + free_above_floor);
+    const uint64_t effective = std::min(requested, max_usable);
+    if (effective < requested) {
+        std::fprintf(stderr,
+                     "strata-poly: conversation disk cache: clamped quota %llu MiB -> %llu MiB "
+                     "(free=%llu MiB, floor=%llu MiB)\n",
+                     (unsigned long long) (requested >> 20), (unsigned long long) (effective >> 20),
+                     (unsigned long long) (ec ? 0ULL : (room.available >> 20)),
+                     (unsigned long long) (floor_b >> 20));
+    }
+    ss.conv_cache_disk_mib = (long long) (effective >> 20);
+    ss.conv_disk_writer->configure(effective, floor_b);
+    if (effective == 0) {
+        ss.conv_dir_lock.release();
+        std::fprintf(stderr,
+                     "strata-poly: conversation disk cache: disabled (free disk below %llu MiB swap-safety floor)\n",
+                     (unsigned long long) (floor_b >> 20));
+        return;
+    }
+
+    const auto pruned = ss.conv_disk_writer->prune_dir_to_budget(dir, binds, effective, 0, {});
+    const auto was_pruned = [&](const std::string& p_utf8) {
+        for (const std::string& pf : pruned)
+            if (p_utf8.size() >= pf.size() && p_utf8.compare(p_utf8.size() - pf.size(), pf.size(), pf) == 0)
+                return true;
+        return false;
+    };
+    // Register oldest-of-kept first -> newest last so newest gets the highest LRU stamp.
+    int indexed = 0;
+    for (auto it = valid.rbegin(); it != valid.rend(); ++it) {
+        if (was_pruned(it->path)) continue;
+        if (ss.kept.register_disk_conv(it->key, std::move(it->tokens), it->prompt, std::move(it->mark_positions),
+                                       std::move(it->path))) {
+            ss.conv_disk_writer->mark_existing(binds, it->key);
+            ++indexed;
+        }
+    }
+    std::fprintf(stderr,
+                 "strata-poly: conversation disk cache: ready (%s, quota=%llu MiB, floor=%llu MiB, indexed=%d)\n",
+                 ss.conv_cache_dir.c_str(), (unsigned long long) (effective >> 20),
+                 (unsigned long long) (floor_b >> 20), indexed);
 }
 
 uint64_t prefix_file_key(uint64_t binds, const int32_t* tokens, int64_t at) {
@@ -2115,129 +2895,6 @@ void load_shared_prefix_dir(Session& ss) {
     }
 }
 
-void load_conv_cache_dir(Session& ss) {
-    namespace fs = std::filesystem;
-    if (ss.conv_cache_dir.empty() || !ss.conv_disk_writer) return;
-    if (ss.conv_cache_disk_mib <= 0 || ss.flags.o.park_mib <= 0 || ss.flags.o.park_slots <= 0 ||
-        ss.flags.o.checkpoints <= 0) {
-        ss.conv_disk_writer->configure(0);
-        std::fprintf(stderr, "strata-poly: conversation disk cache: disabled (conversation parking is off)\n");
-        return;
-    }
-    const fs::path dir = session_path(ss.conv_cache_dir);
-    bool already_locked = false;
-    std::string lock_err;
-    if (!ss.conv_dir_lock.acquire(dir, &already_locked, &lock_err)) {
-        ss.conv_disk_writer->configure(0);
-        if (already_locked) {
-            std::fprintf(stderr,
-                         "strata-poly: conversation disk cache: %s is already locked by another process; "
-                         "disabling disk cache\n",
-                         ss.conv_cache_dir.c_str());
-        } else {
-            std::fprintf(stderr, "strata-poly: conversation disk cache: cannot lock %s: %s; disabling disk cache\n",
-                         ss.conv_cache_dir.c_str(), lock_err.c_str());
-        }
-        return;
-    }
-    const uint64_t binds = ss.conv_disk_binds ? ss.conv_disk_binds : session_binds(ss.engine);
-    (void) strata::poly::cleanup_stale_conv_parts(dir, binds);
-
-    std::error_code ec;
-    struct FileItem {
-        fs::file_time_type mtime;
-        fs::path path;
-    };
-    std::vector<FileItem> bins;
-    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
-        std::error_code eec;
-        if (!it->is_regular_file(eec) || eec) continue;
-        const fs::path p = it->path();
-        if (!strata::poly::is_conv_bin_name(path_utf8(p.filename()))) continue;
-        const fs::file_time_type mt = it->last_write_time(eec);
-        if (!eec) bins.push_back({mt, p});
-    }
-    std::sort(bins.begin(), bins.end(), [](const FileItem& a, const FileItem& b) {
-        if (a.mtime != b.mtime) return a.mtime > b.mtime;
-        return a.path < b.path;
-    });
-
-    struct Candidate {
-        uint64_t key = 0;
-        uint64_t file_size = 0;
-        std::vector<int32_t> tokens;
-        int64_t prompt = 0;
-        std::vector<int64_t> mark_positions;
-        std::string path;
-    };
-    std::vector<Candidate> valid;
-    uint64_t existing_own_bytes = 0;
-    for (const FileItem& item : bins) {
-        strata::poly::ConvFileInspect hdr;
-        if (!strata::poly::inspect_conv_file(item.path, binds, ss.engine.row_bytes(), ss.engine.state_bytes(),
-                                             ss.engine.max_context(), ss.engine.n_vocab(), /*read_tokens=*/true, hdr)) {
-            if (hdr.foreign_binds) continue;
-            std::fprintf(stderr, "strata-poly: conversation disk cache: ignoring corrupt file %s\n",
-                         path_utf8(item.path).c_str());
-            continue;
-        }
-        existing_own_bytes += hdr.file_size;
-        if ((int64_t) hdr.tokens.size() < ss.flags.o.park_min) continue;
-        const uint64_t key = strata::poly::conv_file_key<strata::core::SessionHasher>(
-            binds, hdr.tokens.data(), (int64_t) hdr.tokens.size());
-        valid.push_back({key, hdr.file_size, std::move(hdr.tokens), (int64_t) hdr.head.prompt,
-                         std::move(hdr.mark_positions), path_utf8(item.path)});
-    }
-
-    const uint64_t requested = (uint64_t) ss.conv_cache_disk_mib << 20;
-    const uint64_t floor_b = strata::poly::kConvDefaultFreeFloorMib << 20;
-    const fs::space_info room = fs::space(dir, ec);
-    const uint64_t free_above_floor = (!ec && room.available > floor_b) ? (room.available - floor_b) : 0;
-    const uint64_t max_usable = (existing_own_bytes > UINT64_MAX - free_above_floor)
-                                    ? UINT64_MAX
-                                    : (existing_own_bytes + free_above_floor);
-    const uint64_t effective = std::min(requested, max_usable);
-    if (effective < requested) {
-        std::fprintf(stderr,
-                     "strata-poly: conversation disk cache: clamped quota %llu MiB -> %llu MiB "
-                     "(free=%llu MiB, floor=%llu MiB)\n",
-                     (unsigned long long) (requested >> 20), (unsigned long long) (effective >> 20),
-                     (unsigned long long) (ec ? 0ULL : (room.available >> 20)),
-                     (unsigned long long) (floor_b >> 20));
-    }
-    ss.conv_cache_disk_mib = (long long) (effective >> 20);
-    ss.conv_disk_writer->configure(effective, floor_b);
-    if (effective == 0) {
-        ss.conv_dir_lock.release();
-        std::fprintf(stderr,
-                     "strata-poly: conversation disk cache: disabled (free disk below %llu MiB swap-safety floor)\n",
-                     (unsigned long long) (floor_b >> 20));
-        return;
-    }
-
-    const auto pruned = ss.conv_disk_writer->prune_dir_to_budget(dir, binds, effective, 0, {});
-    const auto was_pruned = [&](const std::string& p_utf8) {
-        for (const std::string& pf : pruned)
-            if (p_utf8.size() >= pf.size() && p_utf8.compare(p_utf8.size() - pf.size(), pf.size(), pf) == 0)
-                return true;
-        return false;
-    };
-    // Register oldest-of-kept first -> newest last so newest gets the highest LRU stamp.
-    int indexed = 0;
-    for (auto it = valid.rbegin(); it != valid.rend(); ++it) {
-        if (was_pruned(it->path)) continue;
-        if (ss.kept.register_disk_conv(it->key, std::move(it->tokens), it->prompt, std::move(it->mark_positions),
-                                       std::move(it->path))) {
-            ss.conv_disk_writer->mark_existing(binds, it->key);
-            ++indexed;
-        }
-    }
-    std::fprintf(stderr,
-                 "strata-poly: conversation disk cache: ready (%s, quota=%llu MiB, floor=%llu MiB, indexed=%d)\n",
-                 ss.conv_cache_dir.c_str(), (unsigned long long) (effective >> 20),
-                 (unsigned long long) (floor_b >> 20), indexed);
-}
-
 // SAVE <path> | RESTORE <path> between requests, answered as the Strata project's engine answers them
 // (docs/DETAILS.md, Session files): SAVED / RESTORED <tokens> <bytes> <ms>, SESSION <done> <total> on the way, and
 // SERR <invalid|storage|memory|io> 0 <reason> for a file that is refused or fails, after which the engine goes on.
@@ -2301,6 +2958,7 @@ bool session_file(Session& ss, bool save, const std::string& name, bool batch) {
         try {
             if (ok && !ss.kept.save(kSessionPiece, put)) ok = false, no_memory = out.good();
         } catch (const std::exception& e) {
+            if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
             ok = false;
             why = e.what();
         }
@@ -2357,11 +3015,13 @@ bool session_file(Session& ss, bool save, const std::string& name, bool batch) {
             }
         }
     } catch (const std::exception& e) {
+        if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
         // the engine's state is unknown now, as after a request that failed
         ss.kept.drop();
         try {
             engine.reset();
         } catch (const std::exception& again) {
+            if (is_fatal_gpu_exception(again)) exit_poly_fatal_gpu(again.what());
             std::printf("FATAL %s\n", again.what());
             std::fflush(stdout);
             return false;
@@ -2394,29 +3054,28 @@ int serve(Session& ss) {
                          ss.pinned.c_str(), why.c_str());
     }
     if (!ss.pin_dir.empty()) load_pin_dir(ss);
-    if (!ss.shared_prefix_dir.empty()) load_shared_prefix_dir(ss);
     if (!ss.conv_cache_dir.empty()) load_conv_cache_dir(ss);
+    if (!ss.shared_prefix_dir.empty()) load_shared_prefix_dir(ss);
     engine.trim();
-    const int total_experts = engine.total_experts();
-    const int cached_experts = engine.cached_experts();
     const bool extra_conv_info =
         engine.checkpoint_bf16() || ss.flags.o.park_checkpoints > 0 || !ss.conv_cache_dir.empty();
+    const int total_experts = engine.total_experts();
+    const int cached_experts = engine.cached_experts();
     std::printf("INFO context=%d expert_slots=%d experts=%d all_cached=%d expert_cache_mib=%lld pool_workers=%d conversation_cache_mib=%lld "
                 "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_elastic=1 "
-                "batch_slots=%d co_read=%d sessions=1 vision_shm=1 bin_tok=1 grammar=%d pinned_tokens=%lld pinned_slots=%zu "
-                "shared_prefix_mib=%lld prefix_at=%d shared_prefix_persist=%d radix_prefix=%d prefill_cache_bias=%.2f "
-                "prefill_cache_bias_max=%d prefill_prefetch=%d stage_fit=%d moe_agg=%d engine=" STRATA_VERSION,
+                "batch_slots=%d slot_cache=%d co_read=%d sessions=1 cache_flush=1 vision_shm=1 bin_tok=1 logit_bias=1 grammar=%d pinned_tokens=%lld pinned_slots=%zu "
+                "shared_prefix_mib=%lld prefix_at=%d shared_prefix_persist=%d radix_prefix=%d prefill_cache_bias=%.6g prefill_cache_bias_max=%d prefill_prefetch=%d "
+                "stage_fit=%d moe_agg=%d engine=" STRATA_VERSION,
                 engine.max_context(), cached_experts, total_experts,
                 (total_experts > 0 && cached_experts >= total_experts) ? 1 : 0,
                 (long long) (engine.cached_gib() * 1024.0),
                 engine.threads(), (long long) ss.flags.o.park_mib, ss.flags.o.park_slots, ss.flags.min_free_mib,
                 engine.reserve_mib(), (long long) engine.vram_free_mib(), (int) slots.size(),
-                !slots.empty() && engine.co_reads() ? 1 : 0, ss.grammar_engine ? 1 : 0,
-                (long long) ss.kept.pinned_tokens(), ss.kept.pinned_count(),
-                (long long) ss.flags.o.auto_prefix_mib, ss.flags.o.auto_prefix_mib > 0 ? 1 : 0,
-                !ss.shared_prefix_dir.empty() ? 1 : 0, ss.flags.o.radix_prefix ? 1 : 0, engine.prefill_cache_bias(),
-                engine.prefill_cache_bias_max(), engine.prefill_prefetch() ? 1 : 0, engine.stage_fit() ? 1 : 0,
-                engine.moe_agg() ? 1 : 0);
+                !slots.empty() ? 1 : 0, !slots.empty() && engine.co_reads() ? 1 : 0, ss.grammar_engine ? 1 : 0,
+                (long long) ss.kept.pinned_tokens(), ss.kept.pinned_count(), (long long) ss.flags.o.auto_prefix_mib,
+                ss.flags.o.auto_prefix_mib > 0 ? 1 : 0, !ss.shared_prefix_dir.empty() ? 1 : 0,
+                ss.flags.o.radix_prefix ? 1 : 0, engine.prefill_cache_bias(), engine.prefill_cache_bias_max(),
+                engine.prefill_prefetch() ? 1 : 0, engine.stage_fit() ? 1 : 0, engine.moe_agg() ? 1 : 0);
     if (extra_conv_info) {
         std::printf(" checkpoint_dtype=%s park_checkpoints=%d conversation_cache_disk_mib=%lld",
                     strata::poly::checkpoint_dtype_name(engine.checkpoint_dtype()), ss.flags.o.park_checkpoints,
@@ -2471,9 +3130,10 @@ int serve(Session& ss) {
     // A token for every slot that writes: BT <slot> <token> each, and BDONE <slot> <produced> <finish> <ms> for a
     // slot that ends with it.  False when the engine failed, which leaves it in no known state.
     std::vector<Sampler> samplers(slots.size());
-    std::vector<int> seqs, kept, row_of;
-    std::vector<int32_t> feed, guess, picked;
-    std::vector<size_t> which;
+    std::vector<int> seqs, kept, row_of, draft_seqs;
+    std::vector<int32_t> feed, guess, picked, draft_feed, draft_out;
+    std::vector<size_t> which, draft_idx;
+    size_t batch_mtp_rr = 0;
     struct SoloDf2State {
         int slot = -1;
         Guesses guesses;
@@ -2490,7 +3150,78 @@ int serve(Session& ss) {
             prefetched_pos = -1;
         }
     } solo_df2;
+    // --basinkv-pool-mib: the shared cold pool fails a slot's sequence, not the engine.  end_slot(): its answer
+    // ends (BDONE ... length) and its sequence starts again empty.  lost(): the sequences whose blocks the pool
+    // dropped start again; sequence 0's while a prompt read (between()) holds it is flagged for that read to fail.
+    bool seq0_lost = false;
+    bool paged_capture_skip_logged = false;
+    const auto paged_error = [&](const std::exception& e) {
+        return engine.basinkv_paged() &&
+               (dynamic_cast<const strata::poly::KvFull*>(&e) != nullptr ||
+                dynamic_cast<const strata::poly::BasinKvPoolExhausted*>(&e) != nullptr ||
+                dynamic_cast<const strata::poly::BasinKvBlockLost*>(&e) != nullptr);
+    };
+    // Back to sequence 0 after a failure: never throws (a window or step left half done is dropped first).
+    const auto bind0 = [&]() {
+        try {
+            engine.bind(0);
+        } catch (const std::exception& e) {
+            if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
+            std::fprintf(stderr, "strata-poly: batch: %s; dropping the unkept rows\n", e.what());
+            engine.abandon_pending();
+            try { engine.bind(0); } catch (const std::exception& e2) {
+                if (is_fatal_gpu_exception(e2)) exit_poly_fatal_gpu(e2.what());
+                std::fprintf(stderr, "strata-poly: batch: %s\n", e2.what());
+            }
+        }
+    };
+    const auto end_slot = [&](size_t b) {
+        Slot& sl = slots[b];
+        if (sl.active)
+            std::printf("BDONE %zu %lld length %.1f%s\n", b, sl.produced, ms_since(sl.t0),
+                        strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
+        sl = Slot{};
+        if (solo_df2.slot == (int) b) solo_df2.prefetched = false;
+        try {
+            engine.bind((int) b + 1);
+            engine.reset();
+        } catch (const std::exception& e) {
+            if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
+            std::fprintf(stderr, "strata-poly: batch: slot %zu: %s\n", b, e.what());
+        }
+        bind0();
+    };
+    const auto lost = [&](const strata::poly::BasinKvBlockLost& e, bool seq0_busy) {
+        std::fprintf(stderr, "strata-poly: %s\n", e.what());
+        for (int32_t q : e.seqs) {
+            if (q <= 0) {
+                seq0_lost = true;
+            } else if ((size_t) q <= slots.size()) {
+                end_slot((size_t) q - 1);
+            }
+        }
+        if (seq0_lost && !seq0_busy) {
+            seq0_lost = false;
+            ss.kept.drop();
+            try {
+                engine.bind(0);
+                engine.reset();
+            } catch (const std::exception& ce) {
+                if (is_fatal_gpu_exception(ce)) exit_poly_fatal_gpu(ce.what());
+            }
+        }
+        bind0();
+        std::fflush(stdout);
+    };
+    // Blocks the pool lost since the last look (a finished step's commits; or put aside by a reserve that was not
+    // theirs): those sequences start again here, never in another sequence's request.
+    const auto drain_lost = [&](bool seq0_busy) {
+        if (!engine.basinkv_paged()) return;
+        std::vector<int32_t> l = engine.take_lost_all();
+        if (!l.empty()) lost(strata::poly::BasinKvBlockLost(std::move(l)), seq0_busy);
+    };
     const auto step = [&](bool seq0_busy = false) -> bool {
+        drain_lost(seq0_busy);
         seqs.clear();
         feed.clear();
         which.clear();
@@ -2503,36 +3234,11 @@ int serve(Session& ss) {
             }
         // --batch-mtp: each slot's draft block guesses the token after its next one, and the step checks it
         const bool guessing = engine.steps_guesses();
-        // every slot greedy with no penalty or grammar: the card picks, Sampler::pick()'s most_likely() to the token
+        // every slot greedy with no penalty, logit_bias, or grammar: the card picks, Sampler::pick()'s most_likely() to the token
         const bool any_grammar =
             std::any_of(which.begin(), which.end(), [&](size_t b) { return slots[b].grammar != nullptr; });
         const bool on_card =
             !any_grammar && std::all_of(which.begin(), which.end(), [&](size_t b) { return Sampler::greedy(slots[b].s); });
-        const auto reclaim_idle_for_step = [&]() -> bool {
-            // Tier 2: reclaim idle seq 0 (never while seq 0 is mid-prefill inside between()).
-            if (!seq0_busy && !ss.kept.seq().empty()) {
-                ss.kept.drop();
-                engine.bind(0);
-                engine.reset();
-                return true;
-            }
-            // Tier 3: reclaim finished inactive batch slots.
-            for (size_t b = 0; b < slots.size(); ++b) {
-                if (!slots[b].active && !slots[b].held.empty()) {
-                    engine.bind((int) b + 1);
-                    engine.reset();
-                    slots[b] = Slot{};
-                    engine.bind(0);
-                    return true;
-                }
-            }
-            return false;
-        };
-        if (ss.trace_events && !bdec_open) {
-            bdec_open = true;
-            bdec_t0 = Clock::now();
-            bdec_st0 = engine.stats();
-        }
         // Opt-in Hybrid DFlash2 (STRATA_POLY_HYBRID_DF2=1): when exactly one batch slot is active,
         // seq 0 is idle, and no new stdin command is queued, run that lone slot through DFlash2
         // block verify (preserving blk.40 KV/hn_ for instant lossless handoff to --batch-mtp on active>=2).
@@ -2544,6 +3250,8 @@ int serve(Session& ss) {
             const int most = std::min(engine.max_window(), (int) strata::spec::DraftPolicy::kMaxT);
             if (!sl.stop && (sl.max_new - sl.produced) >= 2 &&
                 (long long) sl.held.size() + most + 1 <= engine.max_context()) {
+                // The remaining slot now decodes outside the batch step.
+                flush_batch_decode_window(true);
                 if (solo_df2.slot != (int) b) solo_df2.reset((int) b, most);
                 struct RestoreBound {
                     strata::poly::Engine& e;
@@ -2573,16 +3281,6 @@ int serve(Session& ss) {
                     if (engine.df2_needs_seed()) {
                         solo_df2.prefetched = false;
                         engine.clear_fused_draft();
-                        for (;;) {
-                            try {
-                                engine.ensure_step_headroom(&seq, 1, 1);
-                                break;
-                            } catch (const strata::poly::BasinKvPoolExhausted&) {
-                                engine.bind(0);
-                                if (!reclaim_idle_for_step()) throw;
-                                engine.bind(seq);
-                            }
-                        }
                         if (on_card) engine.eval_picks();
                         engine.eval(&sl.next, 1, true);
                         sl.held.push_back(sl.next);
@@ -2592,26 +3290,11 @@ int serve(Session& ss) {
                                     : (int32_t) sp.pick(engine.logits(), engine.n_vocab(), sl.s, sl.held, sl.rng, gmask);
                         emit_tok(t);
                         sl.next = t;
-                        if (ss.trace_events) {
-                            ++bdec_steps;
-                            bdec_slots_max = std::max(bdec_slots_max, 1);
-                            bdec_tokens += 1;
-                            flush_batch_decode_window(!writing());
-                        }
-                        if (fin) std::printf("BDONE %zu %lld %s %.1f\n", b, sl.produced, fin, ms_since(sl.t0));
+                        if (fin)
+                            std::printf("BDONE %zu %lld %s %.1f%s\n", b, sl.produced, fin, ms_since(sl.t0),
+                                        strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
                         std::fflush(stdout);
                         return true;
-                    }
-
-                    for (;;) {
-                        try {
-                            engine.ensure_step_headroom(&seq, 1, most);
-                            break;
-                        } catch (const strata::poly::BasinKvPoolExhausted&) {
-                            engine.bind(0);
-                            if (!reclaim_idle_for_step()) throw;
-                            engine.bind(seq);
-                        }
                     }
 
                     int32_t w[strata::spec::DraftPolicy::kMaxT], d[strata::spec::DraftPolicy::kMaxT];
@@ -2688,13 +3371,9 @@ int serve(Session& ss) {
                         emit_tok(t);
                         sl.next = t;
                         solo_df2.policy.observe(false, 1, 0, 0, count(1, 1));
-                        if (ss.trace_events) {
-                            ++bdec_steps;
-                            bdec_slots_max = std::max(bdec_slots_max, 1);
-                            bdec_tokens += 1;
-                            flush_batch_decode_window(!writing());
-                        }
-                        if (fin) std::printf("BDONE %zu %lld %s %.1f\n", b, sl.produced, fin, ms_since(sl.t0));
+                        if (fin)
+                            std::printf("BDONE %zu %lld %s %.1f%s\n", b, sl.produced, fin, ms_since(sl.t0),
+                                        strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
                         std::fflush(stdout);
                         return true;
                     }
@@ -2731,6 +3410,8 @@ int serve(Session& ss) {
                     sl.next = t;
                     engine.keep(kept_n);
 
+                    sl.drafts_off += use.t - 1;
+                    sl.drafts_acc += right + (more ? 0 : (kept_n < use.t && t == w[kept_n] ? 1 : 0));
                     if (use_dcut && dcut_sent > 0) solo_df2.guesses.observe_block(use.t - 1, right);
                     solo_df2.policy.observe(false, use.t, right, 0,
                                             count(use.t, kept_n, engine.fused_draft_ready()));
@@ -2739,37 +3420,43 @@ int serve(Session& ss) {
                         solo_df2.prefetched_anchor = t;
                         solo_df2.prefetched_pos = engine.pos();
                     }
-                    if (ss.trace_events) {
-                        ++bdec_steps;
-                        bdec_slots_max = std::max(bdec_slots_max, 1);
-                        bdec_tokens += kept_n;
-                        bdec_drafts_off += use.t - 1;
-                        bdec_drafts_acc += right + (more ? 0 : (kept_n < use.t && t == w[kept_n] ? 1 : 0));
-                        flush_batch_decode_window(!writing());
-                    }
-                    if (fin) std::printf("BDONE %zu %lld %s %.1f\n", b, sl.produced, fin, ms_since(sl.t0));
+                    if (fin)
+                        std::printf("BDONE %zu %lld %s %.1f%s\n", b, sl.produced, fin, ms_since(sl.t0),
+                                    strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
+                    std::fflush(stdout);
+                    return true;
+                } catch (const strata::poly::BasinKvBlockLost& e) {
+                    engine.abandon_pending();   // a window keep() did not settle: the slot starts again
+                    lost(e, seq0_busy);
+                    if (slots[b].active || !slots[b].held.empty()) end_slot(b);   // in no known state
                     std::fflush(stdout);
                     return true;
                 } catch (const strata::poly::BasinKvPoolExhausted& e) {
-                    std::fprintf(stderr, "strata-poly: batch-df2: %s; ending slot %zu\n", e.what(), b);
-                    flush_batch_decode_window(true);
-                    std::printf("BDONE %zu %lld length %.1f\n", b, sl.produced, ms_since(sl.t0));
-                    sl.active = false;
-                    sl.grammar.reset();
+                    std::fprintf(stderr, "strata-poly: batch-df2: %s; slot %zu starts again\n", e.what(), b);
+                    engine.abandon_pending();
+                    end_slot(b);
                     solo_df2.prefetched = false;
                     std::fflush(stdout);
                     return true;
                 } catch (const strata::poly::KvFull& e) {
+                    if (engine.basinkv_paged()) {
+                        // (paged: keep() may have failed half way) the slot starts again
+                        std::fprintf(stderr, "strata-poly: batch-df2: %s; slot %zu starts again\n", e.what(), b);
+                        engine.abandon_pending();
+                        end_slot(b);
+                        std::fflush(stdout);
+                        return true;
+                    }
                     std::fprintf(stderr, "strata-poly: batch-df2: %s; ending slot %zu\n", e.what(), b);
-                    flush_batch_decode_window(true);
-                    std::printf("BDONE %zu %lld length %.1f\n", b, sl.produced, ms_since(sl.t0));
+                    std::printf("BDONE %zu %lld length %.1f%s\n", b, sl.produced, ms_since(sl.t0),
+                                strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
                     sl.active = false;
                     sl.grammar.reset();
                     solo_df2.prefetched = false;
                     std::fflush(stdout);
                     return true;
                 } catch (const std::exception& e) {
-                    flush_batch_decode_window(true);
+                    if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
                     std::fprintf(stderr, "strata-poly: batch-df2: %s\n", e.what());
                     std::printf("ERR %s\n", e.what());
                     std::fflush(stdout);
@@ -2778,22 +3465,45 @@ int serve(Session& ss) {
             }
         }
         solo_df2.prefetched = false;
+        if (ss.trace_events && !bdec_open) {
+            bdec_open = true;
+            bdec_t0 = Clock::now();
+            bdec_st0 = engine.stats();
+        }
+        // --basinkv-pool-mib: a step the shared cold pool cannot take first gives it the blocks that finished slots
+        // still hold for a later request (once), then ends the step's answers as below
+        bool reclaimed = false;
+    retry_step:
         try {
-            for (;;) {
-                try {
-                    engine.ensure_step_headroom(seqs.data(), (int) seqs.size(), guessing ? 2 : 1);
-                    break;
-                } catch (const strata::poly::BasinKvPoolExhausted&) {
-                    if (!reclaim_idle_for_step()) throw;
-                }
-            }
             if (guessing) {
-                guess.resize(seqs.size());
-                engine.draft_many(seqs.data(), feed.data(), (int) seqs.size(), guess.data());
-                // a step of more rows reads them as a prompt batch, whose kernels round otherwise: the slots past
-                // that many check no guess this step
-                for (size_t i = 0, rows = seqs.size(); i < guess.size(); ++i)
-                    if (guess[i] >= 0 && (int) ++rows > engine.step_rows_alone()) guess[i] = -1;
+                // #2005 batch MTP chain cap: only draft up to the slots the verify step can carry (and skip slots
+                // already finishing on feed[i]), rotating fairly across active slots.
+                guess.assign(seqs.size(), -1);
+                const int row_budget = std::max(0, engine.step_rows_alone() - (int) seqs.size());
+                const int cap = ss.batch_mtp_cap > 0 ? std::min(row_budget, ss.batch_mtp_cap) : row_budget;
+                if (cap > 0 && !seqs.empty()) {
+                    draft_seqs.clear();
+                    draft_feed.clear();
+                    draft_idx.clear();
+                    const size_t n_act = seqs.size();
+                    const size_t start = batch_mtp_rr % n_act;
+                    for (size_t k = 0; k < n_act && (int) draft_seqs.size() < cap; ++k) {
+                        const size_t idx = (start + k) % n_act;
+                        const Slot& sl = slots[which[idx]];
+                        if (sl.stop || sl.produced + 1 >= sl.max_new ||
+                            (long long) sl.held.size() + 3 > engine.max_context())
+                            continue;
+                        draft_seqs.push_back(seqs[idx]);
+                        draft_feed.push_back(feed[idx]);
+                        draft_idx.push_back(idx);
+                    }
+                    if (!draft_seqs.empty()) {
+                        draft_out.resize(draft_seqs.size());
+                        engine.draft_many(draft_seqs.data(), draft_feed.data(), (int) draft_seqs.size(), draft_out.data());
+                        for (size_t j = 0; j < draft_idx.size(); ++j) guess[draft_idx[j]] = draft_out[j];
+                        batch_mtp_rr = (start + 1) % n_act;
+                    }
+                }
                 for (size_t i = 0; i < which.size(); ++i) {
                     Slot& sl = slots[which[i]];
                     if (sl.grammar && sl.grammar->active() && guess[i] >= 0 &&
@@ -2807,33 +3517,68 @@ int serve(Session& ss) {
                 if (on_card) engine.step_picks();
                 engine.step(seqs.data(), feed.data(), (int) seqs.size());
             }
-        } catch (const strata::poly::BasinKvPoolExhausted& e) {
-            std::fprintf(stderr, "strata-poly: batch: %s; the step's %zu answers end here\n", e.what(), which.size());
+        } catch (const strata::poly::BasinKvBlockLost& e) {
             flush_batch_decode_window(true);
+            if (!e.before_change) engine.abandon_pending();
+            lost(e, seq0_busy);
+            // Found before the step changed anything: the other slots keep their rows and their answers end
+            // here (as for KvFull below).  Found inside the step: their sequences are in no known state.
             for (size_t b : which) {
-                Slot& sl = slots[b];
-                std::printf("BDONE %zu %lld length %.1f\n", b, sl.produced, ms_since(sl.t0));
-                sl.active = false;
-                sl.grammar.reset();
+                if (!e.before_change) {
+                    end_slot(b);
+                } else if (slots[b].active) {
+                    Slot& sl = slots[b];
+                    std::printf("BDONE %zu %lld length %.1f%s\n", b, sl.produced, ms_since(sl.t0),
+                                strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
+                    sl.active = false;
+                    sl.grammar.reset();
+                }
             }
-            engine.bind(0);
             std::fflush(stdout);
             return true;
         } catch (const strata::poly::KvFull& e) {
+            if (engine.basinkv_paged() && !reclaimed) {
+                reclaimed = true;
+                size_t freed = 0;
+                for (size_t b = 0; b < slots.size(); ++b)
+                    if (!slots[b].active && !slots[b].held.empty()) {
+                        slots[b] = Slot{};
+                        engine.bind((int) b + 1);
+                        engine.reset();
+                        ++freed;
+                    }
+                engine.bind(0);
+                if (freed > 0) {
+                    std::fprintf(stderr, "strata-poly: batch: %s; freed %zu finished slot(s) and tries the step again\n",
+                                 e.what(), freed);
+                    goto retry_step;
+                }
+            }
             // The attention caches could not grow for the step, and what they hold is as it was: the step's answers
             // end here, as at the end of the context, and the engine takes the next requests.
             std::fprintf(stderr, "strata-poly: batch: %s; the step's %zu answers end here\n", e.what(), which.size());
             flush_batch_decode_window(true);
             for (size_t b : which) {
                 Slot& sl = slots[b];
-                std::printf("BDONE %zu %lld length %.1f\n", b, sl.produced, ms_since(sl.t0));
+                std::printf("BDONE %zu %lld length %.1f%s\n", b, sl.produced, ms_since(sl.t0),
+                            strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
                 sl.active = false;
                 sl.grammar.reset();
             }
-            engine.bind(0);
+            if (engine.basinkv_paged()) bind0();   // (a throw may have left a slot's sequence bound)
+            std::fflush(stdout);
+            return true;
+        } catch (const strata::poly::BasinKvPoolExhausted& e) {
+            // The shared cold pool ran out inside the step (past its reservation): the step's sequences are in no
+            // known state, so they start again empty and their answers end here.
+            flush_batch_decode_window(true);
+            std::fprintf(stderr, "strata-poly: batch: %s; the step's %zu answers end here\n", e.what(), which.size());
+            engine.abandon_pending();
+            for (size_t b : which) end_slot(b);
             std::fflush(stdout);
             return true;
         } catch (const std::exception& e) {
+            if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
             flush_batch_decode_window(true);
             std::fprintf(stderr, "strata-poly: batch: %s\n", e.what());
             std::printf("ERR %s\n", e.what());
@@ -2864,12 +3609,21 @@ int serve(Session& ss) {
                 return on_card ? engine.picked(row)
                                : (int32_t) sp.pick(engine.logits_of(row), engine.n_vocab(), sl.s, sl.held, sl.rng, gmask);
             };
+            const bool lev = ss.leviathan && !on_card && sl.s.temperature > 0.f && guessing && guess[(size_t) i] >= 0;
             const int32_t* mask1 = sl.grammar ? sl.grammar->next_bitmask() : nullptr;
-            const int32_t t = pick_with(row_of[(size_t) i], mask1);
+            int32_t t = 0;
+            bool accepted = false;
+            if (lev) {
+                accepted = sp.verify_leviathan(engine.logits_of(row_of[(size_t) i]), engine.n_vocab(), sl.s, sl.held,
+                                               sl.rng, guess[(size_t) i], nullptr, nullptr, 0, t, mask1);
+            } else {
+                t = pick_with(row_of[(size_t) i], mask1);
+                accepted = guessing && guess[(size_t) i] == t;
+            }
             if (sl.grammar) sl.grammar->accept(t);
             picked[2 * (size_t) i] = t;
             picked[2 * (size_t) i + 1] = -1;
-            if (!guessing || guess[(size_t) i] != t || ends(sl, t)) return;
+            if (!accepted || ends(sl, t)) return;
             sl.held.push_back(t);
             const int32_t* mask2 = sl.grammar ? sl.grammar->next_bitmask() : nullptr;
             const int32_t t2 = pick_with(row_of[(size_t) i] + 1, mask2);
@@ -2877,15 +3631,12 @@ int serve(Session& ss) {
             picked[2 * (size_t) i + 1] = t2;
             sl.held.pop_back();
         });
-        struct DoneLine {
-            size_t slot;
-            long long produced;
-            const char* fin;
-            double ms;
-        };
-        std::vector<DoneLine> done_lines;
         for (size_t i = 0; i < which.size(); ++i) {
             Slot& sl = slots[which[i]];
+            if (guessing && guess[i] >= 0) {
+                ++sl.drafts_off;
+                if (!ends(sl, picked[2 * i]) && picked[2 * i + 1] >= 0) ++sl.drafts_acc;
+            }
             // a token for the slot: false when its answer ends with it
             const auto emit = [&](int32_t t) {
                 ++sl.produced;
@@ -2893,7 +3644,8 @@ int serve(Session& ss) {
                 const char* fin = ss.is_eos(t) ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
                                 : (long long) sl.held.size() + 2 > engine.max_context() ? "length" : nullptr;
                 if (fin) {
-                    done_lines.push_back({which[i], sl.produced, fin, ms_since(sl.t0)});
+                    std::printf("BDONE %zu %lld %s %.1f%s\n", which[i], sl.produced, fin, ms_since(sl.t0),
+                                strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
                     sl.active = false;
                     sl.grammar.reset();
                 }
@@ -2912,11 +3664,10 @@ int serve(Session& ss) {
             ++bdec_steps;
             bdec_slots_max = std::max(bdec_slots_max, (int) which.size());
             for (size_t i = 0; i < which.size(); ++i) {
-                bdec_tokens += kept[i];   // one BT, plus the second BT if a draft let the slot continue
+                bdec_tokens += kept[i];   // one BT, and a second when the slot's guess let it go on
                 if (guessing && guess[i] >= 0) {
                     ++bdec_drafts_off;
-                    // A match counts even when the matched token ends the slot's answer.
-                    bdec_drafts_acc += guess[i] == picked[2 * i];
+                    bdec_drafts_acc += guess[i] == picked[2 * i];   // (a match counts when it ends the answer)
                 }
             }
         }
@@ -2924,58 +3675,93 @@ int serve(Session& ss) {
             try {
                 engine.keep_step(kept.data());
             } catch (const std::exception& e) {
+                if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
                 flush_batch_decode_window(true);
-                for (const DoneLine& d : done_lines)
-                    std::printf("BDONE %zu %lld %s %.1f\n", d.slot, d.produced, d.fin, d.ms);
+                if (paged_error(e)) {
+                    // The step's tokens are out; its sequences are in no known state: they start again.
+                    std::fprintf(stderr, "strata-poly: batch: %s; the step's %zu sequences start again\n", e.what(),
+                                 which.size());
+                    engine.abandon_pending();   // keep_step() did not settle the step's rows
+                    if (const auto* bl = dynamic_cast<const strata::poly::BasinKvBlockLost*>(&e)) lost(*bl, seq0_busy);
+                    for (size_t b : which) end_slot(b);
+                    std::fflush(stdout);
+                    return true;
+                }
                 std::fprintf(stderr, "strata-poly: batch: %s\n", e.what());
                 std::printf("ERR %s\n", e.what());
                 std::fflush(stdout);
                 return false;
             }
         }
+        drain_lost(seq0_busy);   // the step's own commits that lost a block (its readback finished them)
         if (ss.trace_events) flush_batch_decode_window(!writing());
-        for (const DoneLine& d : done_lines)
-            std::printf("BDONE %zu %lld %s %.1f\n", d.slot, d.produced, d.fin, d.ms);
         std::fflush(stdout);
         return true;
     };
     // A prompt that goes on from what a slot's sequence holds, further than from what sequence 0 holds, starts
     // from a copy of that: a request that left its slot to write alone again (with guesses), or the next turn of
     // a conversation a slot answered.
-    const auto from_slot = [&](const std::vector<int32_t>& ids, size_t* yielded_slot = nullptr) -> int64_t {
+    const auto from_slot = [&](const std::vector<int32_t>& ids, int64_t* yielded_unread_out = nullptr,
+                               size_t* yielded_slot_out = nullptr) {
         const auto common = [&](const std::vector<int32_t>& a) {
             size_t n = 0;
             while (n < a.size() && n < ids.size() && a[n] == ids[n]) ++n;
             return n;
         };
         ss.drain_completed_prefix_saves();
-        size_t best = slots.size(), most = std::max(common(ss.kept.seq()), (size_t) ss.kept.max_reach(ids));
+        size_t best = slots.size(), most = (size_t) std::max<int64_t>(0, ss.kept.max_reach(ids));
         for (size_t b = 0; b < slots.size(); ++b) {
             const std::vector<int32_t>& h = slots[b].held;
             if (!h.empty() && h.size() < ids.size() && common(h) == h.size() && h.size() > most) best = b, most = h.size();
         }
-        int64_t resumed_yielded = 0;
-        size_t yslot = slots.size();
-        for (size_t b = 0; b < slots.size(); ++b) {
-            const std::vector<int32_t>& h = slots[b].held;
-            if (!slots[b].active && slots[b].yielded_unread > 0 && !h.empty() && h.size() < ids.size() &&
-                common(h) == h.size() && h.size() >= most && slots[b].yielded_unread > resumed_yielded) {
-                resumed_yielded = slots[b].yielded_unread;
-                yslot = b;
-            }
-        }
-        if (yielded_slot) *yielded_slot = yslot;
-        if (best == slots.size()) return resumed_yielded;
+        if (best == slots.size()) return;
+        if (yielded_unread_out) *yielded_unread_out = slots[best].yielded_unread;
+        if (yielded_slot_out) *yielded_slot_out = best;
         engine.bind(0);
         ss.kept.leave();
-        engine.copy_seq((int) best + 1, 0);
+        const auto reclaim_slot = [&](size_t b) -> size_t {
+            slots[b] = Slot{};
+            engine.bind((int) b + 1);
+            engine.reset();
+            try {
+                return engine.release_kv();
+            } catch (const std::exception&) {
+                return 0;
+            }
+        };
+        try {
+            engine.copy_seq((int) best + 1, 0);
+        } catch (const strata::poly::KvFull&) {
+            size_t freed = 0;
+            for (size_t b = 0; b < slots.size(); ++b) {
+                if (b != best && !slots[b].active) freed += reclaim_slot(b);
+            }
+            engine.bind(0);
+            bool copied = false;
+            if (freed > 0) {
+                try {
+                    engine.copy_seq((int) best + 1, 0);
+                    copied = true;
+                } catch (const strata::poly::KvFull&) {
+                }
+            }
+            if (!copied) {
+                engine.bind(0);
+                ss.kept.drop();
+                engine.reset();
+                try {
+                    engine.release_kv();
+                } catch (const std::exception&) {
+                }
+                if (!slots[best].active) {
+                    reclaim_slot(best);
+                    engine.bind(0);
+                }
+                return;
+            }
+        }
         ss.kept.adopt(slots[best].held);
-        return resumed_yielded;
     };
-    // Between two pieces of a prompt read (Session::generate()): BSTOPs that came meanwhile, a BYIELD <slot> that
-    // stops the read there to wait in that slot (YIELDED <slot> <tokens read>), and the slots' tokens for half the
-    // time the piece took.  A read gives way only to a slot that does not write, with text alone, and with more than
-    // a piece left: the rest is read the same way after it.
     int admit = -1, gives_to = -1;
     // BCO <slot> <id,id,...> (Strata's protocol; STRATA_COALESCE_PREFILL on the server): a waiting request's prompt,
     // read into that idle slot's sequence in the same pass as the next BGEN's.  All but its last token: its own BGEN
@@ -2997,13 +3783,17 @@ int serve(Session& ss) {
         const int tot = engine.total_experts();
         return tot > 0 && engine.cached_experts() >= tot;
     };
+    // The BSTOPs waiting: one for an active slot stops it.  One for the slot being admitted stays queued, and is
+    // applied once its admission ends (after BADM): it stops the request if it goes on in the slot.  The rest (a
+    // bad index, an idle slot whose request is over) are dropped, so a late BSTOP never stops the next request
+    // admitted into that slot.
     const auto drain_bstop_active = [&]() {
         for (const std::string& l : lines.take_if("BSTOP ", [&](const std::string& s) {
                  const int b = std::atoi(s.c_str() + 6);
-                 return b >= 0 && b < (int) slots.size() && b != admit && slots[(size_t) b].active;
+                 return !(b >= 0 && b < (int) slots.size() && b == admit);
              })) {
             const int b = std::atoi(l.c_str() + 6);
-            slots[(size_t) b].stop = true;
+            if (b >= 0 && b < (int) slots.size() && slots[(size_t) b].active) slots[(size_t) b].stop = true;
         }
     };
     const auto trace_prefill_chunk = [&](int64_t at, int64_t total) {
@@ -3063,6 +3853,11 @@ int serve(Session& ss) {
                 failed = true;
                 throw std::runtime_error("a batch step failed");
             }
+            if (seq0_lost) {   // the paged cold pool lost a block of the read's own sequence: the read fails
+                flush_batch_decode_window(true);
+                seq0_lost = false;
+                throw std::runtime_error("the BasinKV paged cold pool lost a block of this prompt's sequence");
+            }
             ++burst_steps;
             ss.maybe_shrink_host_ram(false);
         }
@@ -3079,6 +3874,8 @@ int serve(Session& ss) {
         piece_t0 = Clock::now();
         return true;
     };
+    bool cvec_cached = true;   // the cvec state the conversation in the engine was computed with
+
     for (;;) {
         std::string line;
         if (!writing()) {
@@ -3092,7 +3889,7 @@ int serve(Session& ss) {
             ss.maybe_shrink_host_ram(false);
             continue;
         }
-        // Command handling can prefill or wait, including the final prompt-token step for BCO below.
+        // a command can read a prompt or wait: the batch steps' trace window ends before it
         if (ss.trace_events && !line.empty()) flush_batch_decode_window(true);
         std::vector<int32_t> bin_ids = lines.take_last_ids();
         std::string bin_payload = lines.take_last_payload();
@@ -3175,9 +3972,9 @@ int serve(Session& ss) {
         }
         // BSTOP <slot>: the slot ends with its next token.  BYIELD: a long read gives way to a shorter one in the
         // other engine only; this one reads it to its end.
-        if (line.rfind("BSTOP ", 0) == 0) {
+        if (line.rfind("BSTOP ", 0) == 0) {   // (for an idle slot: dropped; its admission starts it afresh)
             const int b = std::atoi(line.c_str() + 6);
-            if (b >= 0 && b < (int) slots.size()) slots[(size_t) b].stop = true;
+            if (b >= 0 && b < (int) slots.size() && slots[(size_t) b].active) slots[(size_t) b].stop = true;
             continue;
         }
         if (line.rfind("BYIELD", 0) == 0) continue;
@@ -3208,7 +4005,7 @@ int serve(Session& ss) {
             if (cr.slot >= 0 && cr.slot < (int) slots.size() && cr.ids.size() >= 3) co_pending.push_back(std::move(cr));
             continue;
         }
-        lines.stop.store(false);   // a STOP that came between requests is stale
+        lines.clear_stale_stop(line);   // a STOP that came between requests is stale unless for a queued GEN (#8275)
         // BGEN <slot> <max_new> ... reads the prompt and picks its first token as GEN 1 does, then the request goes
         // on in that slot (BADM <slot> 1), or ends there (BADM <slot> 0)
         admit = -1;
@@ -3262,7 +4059,7 @@ int serve(Session& ss) {
                 engine.unfreeze_experts();
                 engine.resize_cache((int) reserve);
                 engine.refreeze_experts();
-                ss.policy.set_all_cached(engine.cached_experts() >= engine.total_experts());
+                ss.sync_policy_all_cached();
                 const long long free_mib = (long long) engine.vram_free_mib();
                 std::fprintf(stderr, "strata-poly: VRAM %d MiB kept free: the expert cache %d -> %d of %d experts "
                                      "(%.2f of %.2f GiB), %lld MiB free now, in %.0f ms\n",
@@ -3277,6 +4074,7 @@ int serve(Session& ss) {
                             (long long) (engine.cached_gib() * 1024.0), (long long) (engine.full_gib() * 1024.0),
                             free_mib, engine.max_rows());
             } catch (const std::exception& e) {
+                if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
                 std::printf("ERR VRAM: %s\n", e.what());
             }
             std::fflush(stdout);
@@ -3364,7 +4162,16 @@ int serve(Session& ss) {
             }
             bool pin_reused = false;
             Conversations<Engine>::PinDiskInfo existing_disk;
-            const auto r = ss.kept.pin_current(slot_name, resident, &pin_reused, &existing_disk);
+            Conversations<Engine>::Restored r = Conversations<Engine>::Restored::other;
+            try {
+                r = ss.kept.pin_current(slot_name, resident, &pin_reused, &existing_disk);
+            } catch (const std::exception& e) {
+                if (!paged_error(e)) throw;
+                // --basinkv-pool-mib: the cold pool cannot save the rows; the conversation stays as it is
+                if (const auto* bl = dynamic_cast<const strata::poly::BasinKvBlockLost*>(&e)) lost(*bl, false);
+                refuse(strata::core::SessionError::memory, e.what());
+                continue;
+            }
             if (r == Conversations<Engine>::Restored::memory) {
                 refuse(strata::core::SessionError::memory, "no memory for pinned prefix");
                 continue;
@@ -3469,6 +4276,109 @@ int serve(Session& ss) {
             std::fflush(stdout);
             continue;
         }
+        // FLUSH_CACHE [timeout_ms=N] (or alias FLUSH_CONV): persist all completed conversations resident in VRAM
+        // (`cur_` and idle `--batch` slots) and RAM (`parked`) to the active conversation disk tier (`.bcs`
+        // DiskConversationStore and/or legacy `POLYCNV1`), and drain async disk writers.
+        // Never touches actively decoding `--batch` slots (skips them).
+        if (line == "FLUSH_CACHE" || line.rfind("FLUSH_CACHE ", 0) == 0 ||
+            line == "FLUSH_CONV" || line.rfind("FLUSH_CONV ", 0) == 0) {
+            const Clock::time_point t0 = Clock::now();
+            int64_t timeout_ms = 2500;
+            const size_t sp = line.find(' ');
+            if (sp != std::string::npos) {
+                const std::string opt = line.substr(sp + 1);
+                if (opt.rfind("timeout_ms=", 0) == 0) {
+                    const int64_t parsed = std::clamp<int64_t>(std::atoll(opt.c_str() + 11), 0, 30000);
+                    timeout_ms = parsed > 0 ? parsed : 2500;
+                }
+            }
+            const Clock::time_point deadline = t0 + std::chrono::milliseconds(timeout_ms);
+            const auto remaining_ms = [&]() -> int64_t {
+                const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
+                return left > 0 ? left : 0;
+            };
+            size_t total_flushed = 0, total_skipped = 0;
+            bool timed_out = false;
+            bool has_disk_store = false;
+#if STRATA_POLY_HAVE_DISK_STORE
+            has_disk_store = ss.kept.disk_enabled();
+#endif
+            const bool has_conv_disk = !ss.conv_cache_dir.empty() || has_disk_store;
+            int64_t batch_min_tok = std::max<int64_t>(ss.flags.o.park_min, 1);
+            if (has_disk_store) {
+                const int64_t disk_min = std::max<int64_t>(ss.flags.o.disk_min_tokens, 1);
+                batch_min_tok = ss.conv_cache_dir.empty() ? disk_min : std::min(batch_min_tok, disk_min);
+            }
+            bool skip_cur = false;
+            // 1. Flush completed, idle `--batch` VRAM slots (1..batch); never touch active slots.
+            if (!slots.empty() && has_conv_disk) {
+                for (size_t b = 0; b < slots.size(); ++b) {
+                    const Slot& sl = slots[b];
+                    if (sl.active) {
+                        ++total_skipped;
+                        continue;
+                    }
+                    if (sl.held.empty() || sl.yielded_unread > 0 || (int64_t) sl.held.size() < batch_min_tok) continue;
+                    if (remaining_ms() <= 0) {
+                        timed_out = true;
+                        ++total_skipped;
+                        continue;
+                    }
+                    bool ok = false;
+                    try {
+                        engine.bind((int) b + 1);
+                        ok = ss.kept.flush_bound_sequence_to_disk(sl.held);
+                    } catch (const std::exception& e) {
+                        if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
+                        if (const auto* bl = dynamic_cast<const strata::poly::BasinKvBlockLost*>(&e)) lost(*bl, false);
+                        ok = false;
+                    }
+                    bind0();
+                    if (ok) {
+                        ++total_flushed;
+                        if (!skip_cur && ss.kept.current_is_prefix_of(sl.held)) skip_cur = true;
+                    } else {
+                        ++total_skipped;
+                    }
+                }
+            }
+            // 2. Flush VRAM `seq 0` (`cur_`, unless already covered as a prefix of a flushed batch slot)
+            //    and RAM `parked` conversations in `ss.kept`.
+            if (has_conv_disk) {
+                if (!slots.empty()) bind0();
+                try {
+                    const int64_t rem = remaining_ms();
+                    if (rem <= 0) {
+                        timed_out = true;
+                    } else {
+                        const auto fr = ss.kept.flush_to_disk(rem, skip_cur, /*drain_disk_tier=*/false);
+                        total_flushed += fr.flushed;
+                        total_skipped += fr.skipped;
+                        timed_out = timed_out || fr.timed_out;
+                    }
+                } catch (const std::exception& e) {
+                    if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
+                    if (const auto* bl = dynamic_cast<const strata::poly::BasinKvBlockLost*>(&e)) lost(*bl, false);
+                    ++total_skipped;
+                }
+            }
+            // 3. Drain in-flight async conversation and shared-prefix disk writers within remaining budget.
+            if (ss.conv_disk_writer) {
+                if (!ss.conv_disk_writer->flush_for(std::chrono::milliseconds(remaining_ms()))) timed_out = true;
+            }
+            if (!ss.shared_prefix_dir.empty()) {
+                if (!ss.shared_prefix_writer.flush_for(std::chrono::milliseconds(remaining_ms()))) timed_out = true;
+                ss.drain_completed_prefix_saves();
+            }
+#if STRATA_POLY_HAVE_DISK_STORE
+            if (ss.kept.disk_enabled()) {
+                if (!ss.kept.flush_disk_for(std::chrono::milliseconds(remaining_ms()))) timed_out = true;
+            }
+#endif
+            std::printf("FLUSHED %zu %zu %d %.1f\n", total_flushed, total_skipped, timed_out ? 1 : 0, ms_since(t0));
+            std::fflush(stdout);
+            continue;
+        }
         if (line == "PINS") {
             const auto items = ss.kept.pinned_info();
             for (const auto& item : items) {
@@ -3487,10 +4397,11 @@ int serve(Session& ss) {
         }
         bool req_prefill_only = false;
         std::vector<uint64_t> img_keys;
+        int req_cvec = 1;
         std::vector<int64_t> extra_marks;
         GenGrammarReq gen_gram;
-        if (!parse_gen(line, max_new, s, pad, turn_at, prefix_at, file, ids, req_prefill_only, img_keys, extra_marks,
-                       gen_gram, &bin_ids)) {
+        if (!parse_gen(line, max_new, s, pad, turn_at, prefix_at, file, ids, req_prefill_only, img_keys, req_cvec,
+                       extra_marks, gen_gram, &bin_ids)) {
             std::printf("ERR bad request\n");
             std::fflush(stdout);
             continue;
@@ -3546,6 +4457,27 @@ int serve(Session& ss) {
             continue;
         }
 
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        // Per-request cvec switch: a loaded vector follows cvec=0|1; drop the held conversation when it flips,
+        // so no residual computed with the other setting is reused.  cvec_set_enabled syncs all devices, so only
+        // call it on a change (between requests, never inside a graph).
+        const bool want_cvec = strata::kernels::cvec().loaded() ? (req_cvec != 0) : true;
+        if (want_cvec != cvec_cached) {
+            // A cvec switch makes every held KV/GDN state stale, not just the current conversation: parked,
+            // pinned and batch slots may all hold a prefix computed with the other setting. Drop them all and
+            // reset every GPU sequence before changing the device flag, so no steered residual is ever restored.
+            ss.kept.drop_all();
+            for (auto& bslot : slots) bslot = Slot{};
+            const int bound_before = engine.bound();
+            for (int b = 0; b < engine.sequences(); ++b) { engine.bind(b); engine.reset(); }
+            engine.bind(bound_before);
+            cvec_cached = want_cvec;
+            if (strata::kernels::cvec().loaded()) strata::kernels::cvec_set_enabled(want_cvec);
+        }
+#else
+        (void) req_cvec;
+        (void) cvec_cached;
+#endif
         const strata::poly::Stats before = engine.stats();
         resume = 0;
         Session::Result r;
@@ -3573,7 +4505,13 @@ int serve(Session& ss) {
                 r.finish = ss.is_eos(first) ? "stop" : lines.stop.load() ? "cancel" : "length";
             } else {
                 engine.bind(0);
-                resumed_yielded_unread = from_slot(ids, &yielded_slot);
+                from_slot(ids, &resumed_yielded_unread, &yielded_slot);
+                if (resumed_yielded_unread == 0 && admit >= 0 && (size_t) admit < slots.size() &&
+                    slots[(size_t) admit].yielded_unread > 0 && slots[(size_t) admit].held.size() < ids.size() &&
+                    std::equal(slots[(size_t) admit].held.begin(), slots[(size_t) admit].held.end(), ids.begin())) {
+                    resumed_yielded_unread = slots[(size_t) admit].yielded_unread;
+                    yielded_slot = (size_t) admit;
+                }
                 // The BCO prompts of idle slots go with this read when it is text and they all fit in the read with
                 // it.  A slot's sequence starts again for its prompt: what it held is gone (the server gave the slot
                 // to them).
@@ -3603,16 +4541,20 @@ int serve(Session& ss) {
                 piece_t0 = Clock::now();
                 const int had = engine.cached_experts();
                 if (engine.mind_vram()) {
-                    ss.policy.set_all_cached(engine.cached_experts() >= engine.total_experts());
+                    ss.sync_policy_all_cached();
                     std::fprintf(stderr, "strata-poly: the expert cache %d -> %d experts (%.2f GiB) for the VRAM free "
                                          "now, %lld MiB left\n",
                                  had, engine.cached_experts(), engine.cached_gib(), (long long) engine.vram_free_mib());
                 }
                 ss.maybe_shrink_host_ram(false);
+                pp_prev_st = ss.trace_events ? engine.stats() : strata::poly::Stats{};
+                pp_chunk_t0 = Clock::now();
+                pp_prev_at = 0;
                 std::function<void()> capture_prefix;
                 if (ss.flags.o.auto_prefix_mib > 0 && pictures.at.empty() &&
                     ((prefix_at > 0 && prefix_at < n) || ss.flags.o.radix_prefix)) {
                     capture_prefix = [&]() {
+                      try {
                         ss.drain_completed_prefix_saves();
                         auto try_auto_pin = [&](int64_t at) -> bool {
                             bool captured_new = false;
@@ -3648,8 +4590,22 @@ int serve(Session& ss) {
                                 (void) try_auto_pin(branch_pos);
                             }
                         }
+                      } catch (const std::exception& e) {
+                        // --basinkv-pool-mib: no blocks for the capture's rows: no shared prefix this time, the
+                        // request goes on (a lost block of this sequence still fails it)
+                        if (!engine.basinkv_paged() || dynamic_cast<const strata::poly::BasinKvBlockLost*>(&e) ||
+                            !paged_error(e))
+                            throw;
+                        if (!paged_capture_skip_logged) {
+                            std::fprintf(stderr, "strata-poly: shared prefix cache: capture skipped (%s); logged once\n",
+                                         e.what());
+                            paged_capture_skip_logged = true;
+                        }
+                      }
                     };
                 }
+                // the answer's tokens: generate() flushes after each one it shows on its own and once after the
+                // tokens a verify step accepts, before the answer can end
                 const std::function<void()> flush_stdout = []() { std::fflush(stdout); };
                 r = ss.generate(
                     ids, pictures, pad, turn_at, max_new, s, lines.stop,
@@ -3660,6 +4616,7 @@ int serve(Session& ss) {
                     [&](int64_t at, int64_t total, double ms, bool first) {
                         if (first) {
                             resume = at;
+                            pp_prev_at = at;
                             piece_start_at = at;
                             if (ss.trace_events) {
                                 pp_prev_at = at;
@@ -3679,10 +4636,15 @@ int serve(Session& ss) {
                     extra_marks.empty() ? nullptr : &extra_marks, req_grammar.get());
                 co_ok = ss.co_done;
                 ss.co_read.clear();
+                if (ss.flags.o.auto_prefix_mib > 0 && r.gave_way < 0 && std::strcmp(r.finish, "cancel") != 0 &&
+                    pictures.at.empty() && prefix_at > 0 && prefix_at < n) {
+                    (void) ss.kept.pin_auto_prefix(prefix_at);
+                }
                 pictures.release_views();
             }
             if (r.gave_way >= 0) {
-                const int64_t orig_unread = std::max<int64_t>(resumed_yielded_unread, std::max<int64_t>(0, n - r.resume));
+                const int64_t orig_unread =
+                    std::max<int64_t>(resumed_yielded_unread, std::max<int64_t>(0, n - r.resume));
                 engine.copy_seq(0, gives_to + 1);
                 slots[(size_t) gives_to] = Slot{};
                 slots[(size_t) gives_to].held = ss.kept.seq();
@@ -3691,34 +4653,21 @@ int serve(Session& ss) {
             } else if (yielded_slot < slots.size()) {
                 slots[yielded_slot].yielded_unread = 0;
             }
-        } catch (const strata::poly::BasinKvPoolExhausted& e) {
-            pictures.release_views();
-            if (failed) return 1;
-            ss.kept.drop();
-            try { engine.end_read(); } catch (const std::exception&) {}
-            try { engine.bind(0); engine.reset(); } catch (const std::exception&) {}
-            // Tier 3 cleanup: release inactive finished batch slots and any partially co-read slots.
-            for (const CoReq* c : co_used) {
-                try { engine.bind(c->slot + 1); engine.reset(); } catch (const std::exception&) {}
-                slots[(size_t) c->slot] = Slot{};
-            }
-            for (size_t b = 0; b < slots.size(); ++b) {
-                if (!slots[b].active && !slots[b].held.empty()) {
-                    try { engine.bind((int) b + 1); engine.reset(); } catch (const std::exception&) {}
-                    slots[b] = Slot{};
-                }
-            }
-            try { engine.bind(0); } catch (const std::exception&) {}
-            std::printf("ERR %s\n", e.what());
-            std::fflush(stdout);
-            continue;
         } catch (const std::exception& e) {
+            if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
             pictures.release_views();
             if (failed) return 1;   // step() said ERR: the slots' sequences are in no known state
+            // --basinkv-pool-mib: other sequences the pool lost blocks of start again too (sequence 0 below)
+            if (const auto* bl = dynamic_cast<const strata::poly::BasinKvBlockLost*>(&e)) lost(*bl, true);
+            seq0_lost = false;
             // the engine's state is unknown now: the conversation it was reading is lost
             ss.kept.drop();
-            try { engine.end_read(); } catch (const std::exception&) {}
-            try { engine.reset(); } catch (const std::exception&) {}
+            try { engine.end_read(); } catch (const std::exception& ce) {
+                if (is_fatal_gpu_exception(ce)) exit_poly_fatal_gpu(ce.what());
+            }
+            try { engine.reset(); } catch (const std::exception& ce) {
+                if (is_fatal_gpu_exception(ce)) exit_poly_fatal_gpu(ce.what());
+            }
             std::printf("ERR %s\n", e.what());
             std::fflush(stdout);
             continue;
@@ -3757,23 +4706,34 @@ int serve(Session& ss) {
         ss.kept.release();
         if (admit >= 0) {
             Slot& sl = slots[(size_t) admit];
-            const bool goes_on = std::strcmp(r.finish, "length") == 0 && first >= 0 && admit_max > 1 &&
+            bool goes_on = std::strcmp(r.finish, "length") == 0 && first >= 0 && admit_max > 1 &&
                                  n + 2 <= engine.max_context();
             sl = Slot{};
             try {
                 if (!ahead) engine.copy_seq(0, admit + 1);   // (one read ahead is in its slot's sequence already)
                 sl.held = ahead ? ids : ss.kept.seq();
             } catch (const std::exception& e) {
-                std::fprintf(stderr, "strata-poly: batch: %s\n", e.what());
-                std::printf("ERR %s\n", e.what());
-                std::fflush(stdout);
-                return 1;
+                if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
+                if (paged_error(e)) {
+                    // The answer is done (DONE above); the slot cannot hold its sequence for a next turn: it starts
+                    // again empty and the answer does not go on in it (BADM <slot> 0).
+                    std::fprintf(stderr, "strata-poly: batch: %s; slot %d starts again\n", e.what(), admit);
+                    if (const auto* bl = dynamic_cast<const strata::poly::BasinKvBlockLost*>(&e)) lost(*bl, false);
+                    end_slot((size_t) admit);
+                    goes_on = false;
+                } else {
+                    std::fprintf(stderr, "strata-poly: batch: %s\n", e.what());
+                    std::printf("ERR %s\n", e.what());
+                    std::fflush(stdout);
+                    return 1;
+                }
             }
             if (goes_on) {
                 sl.active = true;
                 sl.next = first;
                 sl.produced = 1;
                 sl.max_new = admit_max;
+                sl.drafts_off = sl.drafts_acc = 0;
                 sl.s = s;
                 if (s.seed != 0) sl.rng.seed(s.seed + 1);
                 sl.grammar = std::move(req_grammar);
@@ -3781,97 +4741,64 @@ int serve(Session& ss) {
             }
             std::printf("BADM %d %d\n", admit, goes_on ? 1 : 0);
             std::fflush(stdout);
+            admit = -1;
+            drain_bstop_active();   // a BSTOP that came while it was admitted stops it now (or is dropped)
         }
         // The BCO prompts read with this one: their last tokens in one step, so that each slot holds its whole prompt
         // and the logits of its first token (Slot::first).  Each on its own in its BGEN took 14 ms of Qwen3.6 at
         // 12 GB, and the slots waited for all of them.
         if (co_ok && !co_used.empty()) {
-            std::vector<int> co_seqs;
+            std::vector<int> seqs;
             std::vector<int32_t> last;
             for (const CoReq* c : co_used) {
-                co_seqs.push_back(c->slot + 1);
+                seqs.push_back(c->slot + 1);
                 last.push_back(c->ids.back());
             }
-            const auto reclaim_idle_for_co = [&]() -> bool {
-                // Tier 2: seq 0 is idle here (primary BGEN already copied out to its slot).
-                if (!ss.kept.seq().empty()) {
-                    ss.kept.drop();
-                    engine.bind(0);
-                    engine.reset();
-                    return true;
-                }
-                // Tier 3: reclaim finished inactive batch slots, excluding any slot in co_used.
-                for (size_t b = 0; b < slots.size(); ++b) {
-                    if (slots[b].active || slots[b].held.empty()) continue;
-                    const bool in_co = std::any_of(co_used.begin(), co_used.end(),
-                                                   [&](const CoReq* c) { return c->slot == (int) b; });
-                    if (in_co) continue;
-                    engine.bind((int) b + 1);
-                    engine.reset();
-                    slots[b] = Slot{};
-                    engine.bind(0);
-                    return true;
-                }
-                return false;
-            };
-            const auto skip_co_tail = [&](const char* why) {
-                std::fprintf(stderr,
-                             "strata-poly: batch: BCO tail skipped (%s); waiting requests fall back to BGEN\n", why);
-                for (const CoReq* c : co_used) {
-                    engine.bind(c->slot + 1);
-                    engine.reset();
-                    slots[(size_t) c->slot] = Slot{};
-                }
-                engine.bind(0);
-            };
-            bool co_stepped = false;
+            const bool guessing = engine.steps_guesses();
             std::vector<std::vector<float>> first_logits(co_used.size());
             try {
-                for (;;) {
-                    try {
-                        engine.ensure_step_headroom(co_seqs.data(), (int) co_seqs.size(), 1);
-                        break;
-                    } catch (const strata::poly::BasinKvPoolExhausted&) {
-                        if (!reclaim_idle_for_co()) throw;
-                    }
-                }
-                if (engine.steps_guesses()) {
-                    std::vector<int32_t> no_guess(co_seqs.size(), -1);
-                    std::vector<int> ones(co_seqs.size(), 1);
-                    engine.step(co_seqs.data(), last.data(), (int) co_seqs.size(), no_guess.data());
+                if (guessing) {
+                    std::vector<int32_t> no_guess(seqs.size(), -1);
+                    std::vector<int> ones(seqs.size(), 1);
+                    engine.step(seqs.data(), last.data(), (int) seqs.size(), no_guess.data());
                     for (size_t i = 0; i < co_used.size(); ++i) {
                         const float* lg = engine.logits_of((int) i);
                         first_logits[i].assign(lg, lg + engine.n_vocab());
                     }
                     engine.keep_step(ones.data());
                 } else {
-                    engine.step(co_seqs.data(), last.data(), (int) co_seqs.size());
+                    engine.step(seqs.data(), last.data(), (int) seqs.size());
                     for (size_t i = 0; i < co_used.size(); ++i) {
                         const float* lg = engine.logits_of((int) i);
                         first_logits[i].assign(lg, lg + engine.n_vocab());
                     }
                 }
-                co_stepped = true;
-            } catch (const strata::poly::BasinKvPoolExhausted& e) {
-                skip_co_tail(e.what());
-            } catch (const strata::poly::KvFull& e) {
-                skip_co_tail(e.what());
             } catch (const std::exception& e) {
-                std::fprintf(stderr, "strata-poly: batch: %s\n", e.what());
-                std::printf("ERR %s\n", e.what());
-                std::fflush(stdout);
-                return 1;
-            }
-            if (co_stepped) {
-                for (size_t i = 0; i < co_used.size(); ++i) {
-                    Slot& sl = slots[(size_t) co_used[i]->slot];
-                    sl.held = co_used[i]->ids;
-                    sl.first = std::move(first_logits[i]);
-                    std::printf("BCOK %d %zu\n", co_used[i]->slot, sl.held.size());
+                if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
+                if (paged_error(e)) {
+                    // The co-read slots are in no known state: they start again empty and get no BCOK, so their
+                    // BGENs read their prompts alone.
+                    std::fprintf(stderr, "strata-poly: batch: %s; the co-read slots start again\n", e.what());
+                    engine.abandon_pending();   // the step's rows were not kept
+                    if (const auto* bl = dynamic_cast<const strata::poly::BasinKvBlockLost*>(&e)) lost(*bl, false);
+                    for (const CoReq* c : co_used) end_slot((size_t) c->slot);
+                    std::fflush(stdout);
+                    co_used.clear();
+                } else {
+                    std::fprintf(stderr, "strata-poly: batch: %s\n", e.what());
+                    std::printf("ERR %s\n", e.what());
+                    std::fflush(stdout);
+                    return 1;
                 }
-                std::fflush(stdout);
-                co_due = co_used.size();
             }
+            for (size_t i = 0; i < co_used.size(); ++i) {
+                Slot& sl = slots[(size_t) co_used[i]->slot];
+                sl.held = co_used[i]->ids;
+                sl.first = std::move(first_logits[i]);
+                std::printf("BCOK %d %zu\n", co_used[i]->slot, sl.held.size());
+            }
+            std::fflush(stdout);
+            co_due = co_used.size();
         }
         if (ms_since(saved) >= kProfileSaveMs) {
             try {
@@ -3944,10 +4871,10 @@ int once(Session& ss, const std::vector<int32_t>& ids, const Pictures& pictures,
 // sequences differ in all but the model: sequence j's prompt is the first n >> 3 (K - 1 - j) tokens of --tokens' n
 // (at least 16), it is read once the others have taken j * max_new / (2K) steps, and it writes max_new - j * max_new
 // / K tokens, so that the last steps are the first sequence's alone.  Returns 1 when a token differs.
-int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long long max_new, bool stagger) {
+int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long long max_new, bool stagger,
+                int batch_mtp_cap = 0) {
     const auto read = [&](const std::vector<int32_t>& p) {
         engine.reset();
-        Engine::PrefillScope prefill_scope(engine, (int) std::min<size_t>(p.size(), (size_t) INT_MAX));
         for (size_t i = 0; i < p.size(); i += (size_t) engine.max_rows()) {
             const int m = (int) std::min(p.size() - i, (size_t) engine.max_rows());
             engine.eval(p.data() + i, m, i + (size_t) m == p.size());
@@ -4004,8 +4931,10 @@ int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long lon
     // that has its max_new tokens leaves the steps
     const bool guessing = engine.steps_guesses();
     long long steps = 0, offered = 0, right = 0;
-    std::vector<int> live, kept;
-    std::vector<int32_t> feed, guess;
+    std::vector<int> live, kept, draft_live;
+    std::vector<int32_t> feed, guess, draft_feed, draft_out;
+    std::vector<size_t> draft_idx;
+    size_t rr = 0;
     long long tokens = 0;
     while (true) {
         if (stagger) join(steps);
@@ -4020,13 +4949,32 @@ int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long lon
             }
         if (live.empty()) break;
         if (guessing) {
-            guess.resize(live.size());
-            engine.draft_many(live.data(), feed.data(), (int) live.size(), guess.data());
-            for (size_t i = 0, rows = live.size(); i < live.size(); ++i) {
-                if ((long long) got[(size_t) live[i] - 1].size() >= wants[(size_t) live[i] - 1])
-                    guess[i] = -1;   // no token wanted after
-                if (guess[i] >= 0 && (int) ++rows > engine.step_rows_alone()) guess[i] = -1;   // as the batch loop
-                offered += guess[i] >= 0;
+            // #2005 batch MTP chain cap: pre-filter slots that still want another token and fit in step_rows_alone()
+            guess.assign(live.size(), -1);
+            const int row_budget = std::max(0, engine.step_rows_alone() - (int) live.size());
+            const int cap = batch_mtp_cap > 0 ? std::min(row_budget, batch_mtp_cap) : row_budget;
+            if (cap > 0 && !live.empty()) {
+                draft_live.clear();
+                draft_feed.clear();
+                draft_idx.clear();
+                const size_t n_live = live.size();
+                const size_t start = rr % n_live;
+                for (size_t m = 0; m < n_live && (int) draft_live.size() < cap; ++m) {
+                    const size_t idx = (start + m) % n_live;
+                    if ((long long) got[(size_t) live[idx] - 1].size() >= wants[(size_t) live[idx] - 1]) continue;
+                    draft_live.push_back(live[idx]);
+                    draft_feed.push_back(feed[idx]);
+                    draft_idx.push_back(idx);
+                }
+                if (!draft_live.empty()) {
+                    draft_out.resize(draft_live.size());
+                    engine.draft_many(draft_live.data(), draft_feed.data(), (int) draft_live.size(), draft_out.data());
+                    for (size_t m = 0; m < draft_idx.size(); ++m) {
+                        guess[draft_idx[m]] = draft_out[m];
+                        offered += draft_out[m] >= 0;
+                    }
+                    rr = (start + 1) % n_live;
+                }
             }
             engine.step_picks();
             engine.step(live.data(), feed.data(), (int) live.size(), guess.data());
@@ -4082,6 +5030,9 @@ void usage() {
 #endif
     std::fprintf(stderr,
                  "usage: strata-poly --model FILE.gguf (--serve | --tokens ID,ID,... [--max-new N])\n"
+                 "  --shard PATH           further GGUF file of the model, repeatable: a renamed or\n"
+                 "                         metadata-stripped split the loader cannot derive from the\n"
+                 "                         split metadata (each named file is opened as a shard)\n"
                  "  --max-context N        tokens the attention caches hold (default 8192)\n"
                  "  --threads N            CPU threads for the experts that are not in VRAM (default: 70%% of the usable\n"
                  "                         CPUs; all of them in a container with a CPU quota)\n"
@@ -4093,6 +5044,11 @@ void usage() {
                  "                         which is then the margin left outside), keep it for the whole run and move\n"
                  "                         it between the expert cache and the attention caches as the context grows\n"
                  "                         and shrinks, in 2 MiB pieces; nothing is given back to the card (needs VMM)\n"
+                 "  --vram-physical        opt-in: size the expert cache (and --vram-pool) and the runtime pressure\n"
+                 "                         guard from the card's physical free VRAM (NVML on Windows NVIDIA) rather\n"
+                 "                         than the Windows DXGI budget, which keeps about 1 GB of an 8 GB card unused\n"
+                 "                         (also STRATA_VRAM_PHYSICAL=1; --vram-pool-physical is the same); only for a\n"
+                 "                         GPU that drives no display (default off)\n"
                  "  --layer-split S        the model's layers across the CUDA devices this process sees, in their\n"
                  "                         order: S is auto (by each card's free VRAM) or the first layer of each\n"
                  "                         later card, as 20 or 20,30 (default: the first card alone)\n"
@@ -4105,6 +5061,9 @@ void usage() {
                  "  --no-gpu-experts       keep every routed expert on the CPU\n"
                  "  --any-node             on a PC with several NUMA nodes, let the CPU threads run on any of them\n"
                  "                         (default: on the node whose memory holds most of the experts)\n"
+                 "  --pin-workers MODE     Linux: keep each CPU thread on one CPU.  auto: one thread a performance\n"
+                 "                         core but the first, then the efficiency cores; or a list such as 2,4,6-9\n"
+                 "                         (default off: the system places them; also STRATA_POLY_PIN_WORKERS)\n"
                  "  --window N             the most tokens that go through the model at once while an answer is\n"
                  "                         written: the one that is known and guesses at the ones after it, which\n"
                  "                         count when they turn out right (1 = no guesses; default 8, of which\n"
@@ -4121,38 +5080,83 @@ void usage() {
                  "  --draft-model PATH     external draft block (.gguf), Gemma 4 assistant (.gguf), or Qwen4 DFlash2\n"
                  "                         drafter (directory with config.json + model.safetensors, or .safetensors)\n"
                  "  --dflash2 PATH         alias for --draft-model PATH (Qwen4 DFlash2 speculative drafter)\n"
+                 "  --dmtp DIR             opt-in Qwen4 DMTP cascade drafter directory (config.json + model.safetensors;\n"
+                 "                         co-loads with native MTP; also STRATA_POLY_DMTP_DIR; strictly opt-in)\n"
+                 "  --dmtp-weights FMT     DMTP projection weight format: auto (default: nvfp4 on sm_120+, q8 on sm_80/89\n"
+                 "                         and HIP), nvfp4, q8, or bf16 (also STRATA_POLY_DMTP_WEIGHTS)\n"
+                 "  --dmtp-full-window N   DMTP layer-4 full-attention window cap: auto (default), 0 (uncapped), or N >= 1\n"
+                 "                         (also STRATA_POLY_DMTP_FULL_WINDOW)\n"
+                 "  --dmtp-conf-cut F      DMTP cumulative confidence cutoff base in [0, 1] (default auto = 0.35 with 0.65x\n"
+                 "                         adaptive scale; 0 or off = disabled; also STRATA_POLY_DMTP_CONF_CUT)\n"
                  "  --draft-vocab N        the block guesses among the vocabulary's first N tokens (default:\n"
                  "                         131072 for Qwen3.6, Ornith and Tiel, all of it for the others; 0 = all)\n"
                  "  --draft-vocab-file PATH  opt-in curated draft vocabulary file of raw int32 token ids (e.g.\n"
-                 "                         terminal/data/draft_vocab.bin, 106K EN+CJK; qwen4exp MTP/DFlash2;\n"
-                 "                         also STRATA_QWEN4_DRAFT_VOCAB_FILE; zero-copy on Metal, target head untouched)\n"
+                 "                         terminal/data/draft_vocab.bin, 106K EN+CJK; qwen4exp DFlash2/MTP;\n"
+                 "                         also STRATA_QWEN4_DRAFT_VOCAB_FILE; target head untouched)\n"
+                 "  --draft-head-q4        opt-in 4-bit (Q4_0) draft LM head copy for qwen4exp DFlash2/MTP\n"
+                 "                         (CUDA/HIP; also STRATA_QWEN4_DRAFT_HEAD_Q4=1; target head untouched)\n"
+                 "  --hc-fp8               opt-in Qwen4 row-scaled FP8 E4M3 Hyper-Connection rows on CUDA SM89+\n"
+                 "                         (quantizes eligible HC weights at load before expert cache; also\n"
+                 "                         STRATA_POLY_HC_FP8=1; default off)\n"
+                 "  --draft-screen         opt-in universal 2-bit shortlist + exact rescoring draft head\n"
+                 "                         (CUDA/HIP; DFlash2, DMTP & MTP; also STRATA_POLY_DRAFT_SCREEN=1;\n"
+                 "                         full 248K vocab, target head untouched)\n"
+                 "  --mtp-window N         MTP draft block window size (1..--window; default: 8 on Qwen4 when --window>=8,\n"
+                 "                         else 4; also STRATA_POLY_MTP_WINDOW; 4 = legacy rollback)\n"
+                 "  --leviathan            opt-in exact Leviathan lossless rejection sampling for temperature > 0\n"
+                 "                         speculative decode (DFlash2, DMTP & MTP; also STRATA_POLY_LEVIATHAN=1)\n"
+                 "  --stochastic-mtp       enable stochastic top-16 MTP drafting under --leviathan (implies --leviathan;\n"
+                 "                         --no-stochastic-mtp or STRATA_POLY_STOCHASTIC_MTP=0 rolls back to one-hot MTP)\n"
+                 "  --draw-temp F          draft draw temperature scale under --leviathan (default 0.4;\n"
+                 "                         also STRATA_POLY_DRAW_TEMP; STRATA_POLY_MTP_DRAW_TEMP overrides MTP)\n"
+                 "  --batch-mtp-cap N      cap drafted slots per --batch-mtp step (0 = auto row budget; also\n"
+                 "                         STRATA_POLY_BATCH_MTP_CAP)\n"
                  "  --no-graphs            launch a token's kernels one by one (default: a layer's are recorded once\n"
                  "                         as a CUDA graph and replayed)\n"
                  "  --kv-whole             give the attention caches VRAM for the whole context at load (default: as\n"
                  "                         the conversation grows, the expert cache having the rest until then)\n"
                  "  --kv-resident N        attention-cache cells kept resident in VRAM, streaming the rest from host\n"
                  "                         RAM (default: 0 = all of them in VRAM; with --kv-whole, fully resident)\n"
-                 "  --basinkv              opt-in BasinKV sparse KV offload + lookahead prefetch (qwen35moe / clover_moe / qwen4exp,\n"
-                 "                         CUDA/HIP/Metal; alias: --kv-sparse). Keeps a fixed FP16 hot slab in VRAM and\n"
+                 "  --kv-block-cache [N]   Qwen4, --kv fp16, q8_0, q4_0 or nvfp4, CUDA or HIP: keep the attention cache in pinned RAM behind a VRAM cache of\n"
+                 "                         N 4-cell blocks a layer (a multiple of 32, default 4096; the ring is 4096 rows). A\n"
+                 "                         prompt is read with the whole cache in VRAM and the cache is cut when it ends, so decode\n"
+                 "                         leaves VRAM to the experts: the same bits as the same --kv format without it\n"
+                 "                         (with the default-on fused kernels rolled back; see docs). Not with --kv-resident or --basinkv\n"
+                 "  --kv-block-stage-above N  with --kv-block-cache: cut the cache only when a prompt ends at N tokens or more\n"
+                 "                         (default 1024; 0 = never stage: the block cache is used from the start)\n"
+                 "  --basinkv              opt-in BasinKV sparse KV offload + lookahead prefetch (qwen35moe / clover_moe / qwen4exp /\n"
+                 "                         inkling2, CUDA/HIP/Metal; alias: --kv-sparse). Keeps a fixed FP16 hot slab in VRAM and\n"
                  "                         offloads full history to pinned RAM with GPU block summary index\n"
                  "  --basinkv-resident N   BasinKV hot-slab tokens per layer, multiple of 256 >= 256 (default 2048)\n"
                  "  --basinkv-cap N        BasinKV max cold blocks admitted per KV head per step, 1..64 (default 8)\n"
                  "  --basinkv-index M      BasinKV GPU block index: quest (INT8 shrunk-box, default) or sphere (INT4 WHT)\n"
                  "  --basinkv-kv-quant Q   BasinKV host KV storage format: int8 (default) or wht_int4\n"
+                 "  --basinkv-hot-quant Q  opt-in BasinKV GPU hot-slab format: fp16 (default) or q8_0 (~47%% less hot VRAM)\n"
+                 "  --basinkv-qsa          pick BasinKV's blocks with the model's own QSA indexer instead of the quest /\n"
+                 "                         sphere index (qwen4exp; keeps trunk indexers resident; eager decode, no CUDA graph)\n"
+                 "  --basinkv-pool-mib X   opt-in, Metal only: one shared pool of BasinKV cold blocks for all sequences,\n"
+                 "                         X MiB, auto, or 0/off (default off: each sequence keeps its own full cold area)\n"
+                 "  --basinkv-paged        the same as --basinkv-pool-mib auto\n"
                  "  --basinkv-alpha F      BasinKV Quest shrunk-box radius weight in [0, 1] (default -1 = auto:\n"
                  "                         0.25 for head_dim >= 256, 1.0 below)\n"
                  "  --basinkv-beta F       BasinKV SphereIndex subspace radius weight >= 0 (default 0.10)\n"
-                 "  --basinkv-pool-mib M   opt-in BasinKV paged shared cold-block pool cap in MiB: 0 = legacy static\n"
-                 "                         per-sequence preallocation (default), auto = automatic sizing, or positive MiB\n"
-                 "  --basinkv-paged        alias for --basinkv-pool-mib auto (enables CoW sharing & direct prefix mount)\n"
-                 "  --basinkv-hot-quant Q  opt-in BasinKV GPU hot-slab format: fp16 (default) or q8_0 (~47%% less hot VRAM)\n"
-                 "  --basinkv-qsa          pick BasinKV's blocks with the model's own QSA indexer instead of the quest /\n"
-                 "                         sphere index (qwen4exp; keeps trunk indexers resident; eager decode, no graph)\n"
+                 "  --ple-direct           opt-in: read a qwen4exp PLE n-gram table's rows straight from disk through the\n"
+                 "                         Direct n-gram row reader the Flash Next engine uses (unbuffered reads / F_NOCACHE\n"
+                 "                         on macOS, a ~100 MB row cache sized by STRATA_PLE_CACHE_ROWS, SSD keep-alive) in\n"
+                 "                         place of a host map of its file (also STRATA_PLE_DIRECT=1)\n"
+                 "  --ple-mmap             map the qwen4exp PLE table on host (the default, except on SYCL, where\n"
+                 "                         --ple-direct is; also STRATA_PLE_DIRECT=0).\n"
+                 "                         STRATA_PLE_DIRECT=auto: the direct reader when host RAM is under the\n"
+                 "                         table plus 8 GiB, else the map.  A flag overrides the variable\n"
+                 "  --ple-gguf PATH        opt-in: take a qwen4exp PLE n-gram table (per_layer_token_embd.weight) from\n"
+                 "                         this GGUF instead of the model shards (format and width read from the file)\n"
                  "  --kv fmt               the K and V attention caches' format, opt-in: fp16 (default,\n"
                  "                         unchanged); q8_0 (ggml Q8_0 blocks: half the KV VRAM, slightly\n"
                  "                         different answers; qwen35moe's, kolibri1's, Flint's and Inkling 2's,\n"
                  "                         which takes it on CUDA and HIP, not Metal); q4_0 (ggml Q4_0\n"
                  "                         blocks: 4-bit KV cache, 47%% smaller Host/PCIe footprint with --kv-resident);\n"
+                 "                         nvfp4 (alias fp4, Qwen4 on CUDA SM80+: native unrotated E2M1 + UE4M3 per\n"
+                 "                         16 values, 576 B/cell, ~47%% smaller KV VRAM than q8_0);\n"
                  "                         int8 / int8k (Gemma 4's:\n"
                  "                         the same Q8_0 rule with the codes and their deltas in two arrays, so a\n"
                  "                         reader takes four codes to a load; int8k keeps the keys' side\n"
@@ -4171,20 +5175,17 @@ void usage() {
                  "                         and are read back when a token needs them (default: all of them when they\n"
                  "                         fit in the RAM that is free, else what is free less 4 GiB; -1: all of them)\n"
                  "  --pool-uncached        opt-in: read cold experts outside VRAM into the bounded RAM pool bypassing\n"
-                 "                         the OS file cache (F_NOCACHE on macOS, O_DIRECT on Linux) and give 100%% of\n"
-                 "                         --ram-experts-mib to pool_ (0 to kept_ mmap; --no-pool-uncached turns it off;\n"
-                 "                         STRATA_POOL_UNCACHED=1 overrides; pair with --ram-experts-mib N)\n"
+                 "                         the OS file cache (F_NOCACHE on macOS, O_DIRECT on Linux). The pool uses\n"
+                 "                         the RAM budget left after any cold LUT reservation. Pair with\n"
+                 "                         --ram-experts-mib N. --no-pool-uncached turns the opt-in off;\n"
+                 "                         STRATA_POOL_UNCACHED overrides both flags\n"
                  "  --lock-experts         keep the experts outside VRAM in RAM, so the system cannot give it to other\n"
                  "                         programs: with --ram-experts-mib N, pins up to N MiB (clamped to safe RAM)\n"
                  "                         into --cold-lut / pool; else pins into pinned memory or locked file pages\n"
-                 "  --cold-lut             repack RAM-resident cold experts into T-MAC bit-plane LUT format at load\n"
-                 "  --cold-q2-lut          quantize and repack RAM-resident cold experts into 2-bit T-MAC LUT format\n"
-                 "  --trace-events         opt-in: emit structured TTRACE control lines for GET /v1/trace\n"
-                 "                         (default off; STRATA_TRACE_EVENTS=1)\n"
-                 "  --ple-direct           Qwen4: read the PLE n-gram table with unbuffered direct I/O + bounded row cache\n"
-                 "                         (STRATA_PLE_DIRECT=1; default: auto when host RAM < table + 8 GiB;\n"
-                 "                         STRATA_PLE_CACHE_ROWS sets row cache size, default 1048576, 0 disables)\n"
-                 "  --ple-mmap             Qwen4: force memory-mapped PLE table I/O (STRATA_PLE_DIRECT=0)\n"
+                 "  --cold-lut-cache MODE  auto caches beside the GGUF (default), off uses heap, PATH selects a cache file\n"
+                 "                         STRATA_COLD_LUT_CACHE sets the default for both cold LUT modes\n"
+                 "  --cold-lut             use native-tier T-MAC bit-plane weights for CPU experts\n"
+                 "  --cold-q2-lut          use 2-bit T-MAC weights for CPU experts\n"
                  "  --prompt-batch N       prompt tokens read at a time (default 1024); about 1.4 MiB of VRAM each\n"
                  "  --stage-mib N          VRAM the experts outside the cache pass through in a prompt batch (default\n"
                  "                         128 on an NVIDIA card where a longer read widens it, else 2048; never more\n"
@@ -4198,11 +5199,18 @@ void usage() {
                  "  --stage-ahead N        from N tokens, a batch copies those experts before it routes (default 1024,\n"
                  "                         0 = never)\n"
                  "  --stage-ring 0|1       a batch's staged experts go through the staging buffer's two halves in turn,\n"
-                 "                         each round copied while the one before it is multiplied (default: 1 on Metal,\n"
-                 "                         0 elsewhere; also STRATA_POLY_STAGE_RING=0|1); no more VRAM\n"
+                 "                         each round copied while the one before it is multiplied (default 0; also\n"
+                 "                         STRATA_POLY_STAGE_RING=1); no more VRAM, needs --stage-ahead\n"
+                 "  --stage-next 0|1       with --stage-ring 1, a read of one or two batches widens the staging buffer\n"
+                 "                         to two layers' experts, and the next layer's are copied while a layer is\n"
+                 "                         multiplied; without it, a read's layer copies the next layer's experts\n"
+                 "                         behind its last batch, gathered meanwhile into pinned memory where there is\n"
+                 "                         no pinned copy of them (about 2x the staging buffer of RAM) (default 0;\n"
+                 "                         also STRATA_POLY_STAGE_NEXT=1)\n"
                  "  --stage-read-mib N     a prompt read of several batches grows the staging buffer to N MiB (at\n"
-                 "                         most a layer's experts) with VRAM the expert cache lends it until the\n"
-                 "                         answer starts (default 2048 with the 128 MiB --stage-mib default; 0 = never)\n"
+                 "                         most a layer's experts, two with --stage-next 1) with VRAM the expert cache\n"
+                 "                         lends it until the answer starts (default 2048 with the 128 MiB --stage-mib\n"
+                 "                         default; 0 = never)\n"
                  "  --cpu-share F          under that, the share of those experts the CPU computes meanwhile, the\n"
                  "                         ones the fewest tokens chose (default: as the times say; 0 = none)\n"
                  "  --prompt-cache N       checkpoints kept of a conversation, about 150 MB of RAM each (default 6;\n"
@@ -4215,18 +5223,27 @@ void usage() {
                  "  --conversation-cache-slots N        parked conversations at most (default 4)\n"
                  "  --conversation-cache-min-tokens N   a conversation shorter than this is not parked (default 1024)\n"
                  "  --conversation-cache-min-free-mib N park only while this much physical RAM stays free (default\n"
-                 "                         2560; scales down proportionally on <= 24 GiB unified memory)\n"
+                 "                         2560)\n"
+                 "  --conversation-cache-disk-dir DIR   opt-in directory for non-blocking async 4096-cell disk-tier\n"
+                 "                         conversation parking (default off; also STRATA_POLY_CONV_DISK_DIR)\n"
+                 "  --conversation-cache-dir DIR --serve: disk spill directory for evicted parked conversations\n"
+                 "                         (default off; writes conversation token IDs and KV/checkpoint state to\n"
+                 "                         0600 files in a 0700 single-owner locked directory, cleared by LRU or\n"
+                 "                         manual deletion; requires --conversation-cache-mib > 0)\n"
+                 "  --conversation-cache-disk-mib N     on-disk conversation cache budget in MiB (also\n"
+                 "                         STRATA_POLY_CONV_DISK_MIB; default 16384 for --conversation-cache-disk-dir,\n"
+                 "                         2048 for --conversation-cache-dir)\n"
+                 "  --conversation-cache-disk-queue-mib N max RAM in MiB held by in-flight async disk writes (default 4096;\n"
+                 "                         also STRATA_POLY_CONV_DISK_QUEUE_MIB)\n"
+                 "  --conversation-cache-disk-min-tokens N minimum tokens before parking to disk (default 1024;\n"
+                 "                         also STRATA_POLY_CONV_DISK_MIN_TOKENS)\n"
+                 "  --conversation-cache-prefault-mib N opt-in prefaulted host buffer pool in MiB for async disk parking\n"
+                 "                         (default 0 = off; also STRATA_POLY_CONV_PREFAULT_MIB)\n"
                  "  --checkpoint-dtype FMT host checkpoint recurrent-state dtype: f32 (default, byte-identical) or\n"
                  "                         bf16 (halves checkpoint RAM; lossy 7-bit mantissa for recurrent state,\n"
                  "                         extra state bytes preserved verbatim)\n"
                  "  --park-checkpoints N   non-shared checkpoints kept per parked conversation (default 0 = keep all;\n"
                  "                         valid 0 or 2..64; always preserves tip, last turn, and shared prefixes)\n"
-                 "  --conversation-cache-dir DIR --serve: disk spill directory for evicted parked conversations\n"
-                 "                         (default off; writes conversation token IDs and KV/checkpoint state to\n"
-                 "                         0600 files in a 0700 single-owner locked directory, cleared by LRU or\n"
-                 "                         manual deletion; requires --conversation-cache-mib > 0)\n"
-                 "  --conversation-cache-disk-mib N  max disk space in MiB for --conversation-cache-dir (default\n"
-                 "                         2048 when dir is set; clamped to leave >= 3 GiB free for OS swap)\n"
                  "  --pinned-session FILE  --serve: a session file (SAVE) whose conversation stays for the whole run,\n"
                  "                         a system prompt read once: a prompt that starts with it goes on from\n"
                  "                         its end, whatever took the engine since; it is never pushed out\n"
@@ -4281,9 +5298,9 @@ void usage() {
                  "                         or later among its experts is left out: faster, and the answers move a\n"
                  "                         little (default 0 = none is; setup gives Qwen3.6 6)\n"
                  "  --defer-rank N         opt-in Expert Deferral: a CPU-missed expert whose min rank in a decode /\n"
-                 "                         verify call is >= N is computed asynchronously while the card runs the\n"
-                 "                         next layer and merged there (-1 = off, byte-identical; 0 = defer all\n"
-                 "                         CPU misses; last MoE layer never defers; STRATA_DEFER_RANK=N overrides)\n"
+                 "                         verify call is >= N overlaps asynchronously with the next layer (-1 = off,\n"
+                 "                         byte-identical; >= 0 is approximate overlap: N = 0 defers all CPU misses and at\n"
+                 "                         low VRAM may alter strict JSON/tool formatting; STRATA_DEFER_RANK=N overrides)\n"
                  "  --route-top N          a token's experts from place N+1 on are left out, in VRAM or not, where\n"
                  "                         the host routes (default 0 = none is)\n"
                  "  --attn-requant TYPE    Inkling 2: its attention's matrices quantized again to TYPE (q5_k, q6_k,\n"
@@ -4296,11 +5313,15 @@ void usage() {
                  "                         smaller tensors; default: off; off or none disables it)\n"
                  "  --loop-bf16            Inkling 2: its loop controllers' matrices in BF16, not F32;\n"
                  "                         --no-loop-bf16 says the default (F32; the last one counts)\n"
-                 "  --loopcd-hidden F      Inkling 2: optional LoopCD-Hidden extrapolation weight at loop exit (0 to 1,\n"
-                 "                         default 0 = off; STRATA_INK_LOOPCD_HIDDEN=F overrides it)\n"
-                 "  --prompt-int8          Inkling 2 on an RTX 20 (Turing): its prompt products on the int8 tensor\n"
-                 "                         cores as on RTX 30 and newer, not as halves and cuBLAS (the default on\n"
-                 "                         Turing): faster prompts, and the answers move more, activations int8 a\n"
+                 "  --loopcd-hidden F      Inkling 2 & Looped Qwen4: optional LoopCD-Hidden extrapolation weight at loop exit\n"
+                 "                         (0 to 1, default 0 = off; Inkling 2: STRATA_INK_LOOPCD_HIDDEN=F overrides it)\n"
+                 "  --loop-adapter PATH    Qwen4 (opt-in): Looped Qwen4 pure-recurrence sidecar (dir with\n"
+                 "                         loop_adapter_mlx.json + loop_adapter_mlx.safetensors, or .safetensors)\n"
+                 "  --loop-passes N        Qwen4: override loop pass count T (alias --loop-depth N; 1 = stock T=1 control)\n"
+                 "  --loopcd-ref MODE      Qwen4: LoopCD-Hidden reference state ('first' = s_0 or 'prev' = s_{T-2})\n"
+                 "  --prompt-int8          Inkling 2, Gemma 4, or Qwen4 on an RTX 20 (Turing): prompt products on the\n"
+                 "                         int8 tensor cores as on RTX 30 and newer, not as halves and cuBLAS (default\n"
+                 "                         OFF on Turing): faster prompts, activations int8 per 32 values;\n"
                  "                         32 values; --no-prompt-int8 says the default (on an AMD RDNA3 / RDNA4\n"
                  "                         card the int8 kernel is the default and --no-prompt-int8 turns it off);\n"
                  "                         STRATA_PF_I8MMA=0 turns the int8 kernel off on every card; on\n"
@@ -4309,12 +5330,18 @@ void usage() {
                  "                         (STRATA_POLY_EXPERT_TILES=0: a launch a run of slots again)\n"
                  "  --skip-weight F        in place of --tail-skip: an expert outside VRAM that every token of a\n"
                  "                         window weighs under F of its experts' weight is left out (default 0 = off)\n"
-                 "  --prefill-skip-weight F  opt-in prefill tail cold-expert pruning threshold in [0, 1) (default -1:\n"
+                 "  --prefill-skip-weight F opt-in prefill tail-cold pruning threshold in [0, 1) (default -1:\n"
                  "                         inherit --skip-weight only while --prefill-cache-bias is active; 0: off;\n"
-                 "                         >0: prune cold rank >= max(2, cache-bias-from-rank) on all batched prefills)\n"
-                 "  --tail-renorm          opt-in: renormalize surviving experts' weights after --skip-weight /\n"
-                 "                         --tail-skip / --route-top pruning to preserve original routing weight sum\n"
-                 "                         (--no-tail-renorm turns it off; STRATA_TAIL_RENORM=1 overrides)\n"
+                 "                         >0: prune cold rank >= 2 on all batched prefills)\n"
+                 "  --gpu-skip-weight F    opt-in GPU-native pruning: drop experts whose normalized routing weight\n"
+                 "                         is under F (subject to --gpu-skip-min; range [0, 1), default 0 = off;\n"
+                 "                         STRATA_GPU_SKIP_WEIGHT=F overrides)\n"
+                 "  --gpu-route-top N      opt-in GPU-native pruning: cap kept experts to top N in GPU routing\n"
+                 "                         (0 = off; STRATA_GPU_ROUTE_TOP=N overrides)\n"
+                 "  --gpu-skip-min K       minimum experts kept per token when --gpu-skip-weight > 0 (default 2;\n"
+                 "                         >= 1; STRATA_GPU_SKIP_MIN=K overrides)\n"
+                 "  --tail-renorm          renormalize remaining kept experts' weights after pruning to preserve\n"
+                 "                         original routing energy (--no-tail-renorm turns it off; STRATA_TAIL_RENORM=1)\n"
                  "  --cache-bias F         qwen35moe, qwen4exp and Inkling 2: a token's router scores (Inkling 2: its gate\n"
                  "                         plus bias) get F added for each expert in VRAM before it picks, as it\n"
                  "                         comes a few at a time; the weights stay the router's own: fewer\n"
@@ -4326,8 +5353,8 @@ void usage() {
                  "  --prefill-prefetch     opt-in async page prefetch advisory (macOS F_RDADVISE / POSIX madvise) for\n"
                  "                         the first upcoming cold-expert staging round in prefill (default off)\n"
                  "  --cache-bias-from-rank K  qwen35moe and qwen4exp: keep the top K expert slots (0..K-1) completely\n"
-                 "                         unbiased and apply --cache-bias / --prefill-cache-bias / --consensus-bias\n"
-                 "                         only to tail slots k >= K (recommended: 2; default 0 = legacy flat bias)\n"
+                 "                         unbiased and apply --cache-bias / --consensus-bias only to tail slots k >= K\n"
+                 "                         (recommended: 2; default 0 = legacy flat --cache-bias on all slots)\n"
                  "  --consensus-bias F     qwen35moe and qwen4exp: opt-in two-pass batch-consensus routing in multi-row\n"
                  "                         step() (R >= 2, non-speculative): tail slots k >= K bias VRAM by --cache-bias\n"
                  "                         and cold experts forced by any row's unbiased Top-K (C_forced) by F;\n"
@@ -4371,6 +5398,96 @@ void on_terminate() {
     std::abort();
 }
 
+// Load llama.cpp-compatible control vectors (--control-vector*) and upload them to the kernel tables.
+// Called after the model is opened, before any CUDA graph is captured.
+static bool poly_load_control_vectors(const Options& o, std::string& err) {
+    if (o.cvec_files.empty()) return true;
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+    err = "--control-vector is supported on CUDA and HIP builds only";
+    return false;
+#else
+    int64_t L = 0, N = 0, hc = 4;
+    try {
+        strata::GgufFile mg(o.model);
+        const strata::MetaValue* nb = mg.get("qwen4exp.block_count");
+        const strata::MetaValue* ne = mg.get("qwen4exp.embedding_length");
+        const strata::MetaValue* nh = mg.get("qwen4exp.hyper_connection.count");
+        if (!nb || !ne) { err = "cannot read qwen4exp.block_count / embedding_length from the model GGUF"; return false; }
+        L = (int64_t) nb->u;
+        N = (int64_t) ne->u;
+        if (nh) hc = (int64_t) nh->u;
+    } catch (const std::exception& e) { err = e.what(); return false; }
+    if (L <= 1 || N <= 0) { err = "bad qwen4exp geometry (layers/embedding)"; return false; }
+
+    std::vector<float> data((size_t) (L * N), 0.0f);
+    std::vector<bool> have((size_t) L, false);
+    for (const auto& [path, scale] : o.cvec_files) {
+        try {
+            strata::GgufFile f(path);
+            const strata::MetaValue* arch = f.get("general.architecture");
+            if (!arch || arch->s != "controlvector") {
+                err = path + ": general.architecture is not 'controlvector'"; return false;
+            }
+            const strata::MetaValue* hint = f.get("controlvector.model_hint");
+            if (hint && hint->s != "qwen4exp")
+                std::fprintf(stderr, "strata-poly: %s was made for '%s', not qwen4exp\n", path.c_str(), hint->s.c_str());
+            int found = 0;
+            for (const strata::TensorInfo& t : f.tensors()) {
+                if (t.name.rfind("direction.", 0) != 0) continue;
+                const long l = std::strtol(t.name.c_str() + 10, nullptr, 10);
+                if (l < 1 || l >= L) continue;   // layer 0 has no vector; past the model is ignored
+                if (t.type != 0 || t.elements() != (uint64_t) N) {
+                    err = path + ": " + t.name + " must be " + std::to_string((long long) N) + " f32"; return false;
+                }
+                const uint64_t need = (uint64_t) N * sizeof(float);
+                const uint64_t payload = f.file_size() >= f.data_start() ? f.file_size() - f.data_start() : 0;
+                if (t.offset > payload || need > payload - t.offset) {
+                    err = path + ": " + t.name + " is truncated"; return false;
+                }
+                const float* src = reinterpret_cast<const float*>(f.tensor_data(t));
+                for (int64_t j = 0; j < N; ++j) data[(size_t) (l * N + j)] += scale * src[j];
+                have[(size_t) l] = true;
+                ++found;
+            }
+            if (!found) { err = path + ": no direction.<layer> tensors"; return false; }
+        } catch (const std::exception& e) { err = e.what(); return false; }
+    }
+    const int first = o.cvec_first <= 0 ? 1 : o.cvec_first;
+    const int last = (o.cvec_last <= 0 || o.cvec_last >= L) ? (int) L - 1 : o.cvec_last;
+    const int single = o.cvec_mode == 0 ? o.cvec_single : -1;
+    if (single >= 0 && (single >= L || !have[(size_t) single])) {
+        err = "--cvec-dir single:" + std::to_string(single) + ": no direction for that layer"; return false;
+    }
+    std::vector<float> dir((size_t) (L * N), 0.0f), s((size_t) L, 0.0f);
+    int steered = 0;
+    for (int64_t l = first; l <= last; ++l) {
+        const int64_t src = single >= 0 ? single : l;
+        if (!have[(size_t) src]) continue;
+        const float* d = data.data() + (size_t) (src * N);
+        if (o.cvec_mode == 0) {
+            double nrm = 0.0;
+            for (int64_t j = 0; j < N; ++j) nrm += (double) d[j] * d[j];
+            nrm = std::sqrt(nrm);
+            if (nrm <= 0.0) continue;
+            s[(size_t) l] = (float) nrm;
+            for (int64_t j = 0; j < N; ++j) dir[(size_t) (l * N + j)] = (float) (d[j] / nrm);
+        } else {
+            s[(size_t) l] = 1.0f;
+            std::copy(d, d + N, dir.begin() + (size_t) (l * N));
+        }
+        ++steered;
+    }
+    if (!steered) { err = "no direction in layers " + std::to_string(first) + ".." + std::to_string(last); return false; }
+    if (!strata::kernels::cvec_upload(dir, s, o.cvec_mode, first, last, N, hc, err)) return false;
+    if (!strata::kernels::cvec_replicate(err)) return false;
+    std::fprintf(stderr, "strata-poly: control vector mode = %s, dir = %s, layers %d..%d (%d steered)\n",
+                 o.cvec_mode == 0 ? "project" : "add", single >= 0 ? "single" : "per-layer",
+                 first, last, steered);
+    return true;
+#endif
+}
+
+
 int main(int argc, char** argv) {
     std::set_terminate(on_terminate);
     no_power_throttling();
@@ -4385,12 +5502,19 @@ int main(int argc, char** argv) {
         setenv("STRATA_SLOTS_WARP", "1", 0);
 #endif
     }
+    // STRATA_POLY_TRIM_STACK (default ON on CUDA; set =0 to roll back): shrink cuBLAS default workspace pool before
+    // any handle is created (every strata-poly cuBLAS handle attaches an explicit workspace after cublasSetStream).
+    if (const char* ts = std::getenv("STRATA_POLY_TRIM_STACK");
+        !(ts && ts[0] == '0') && !std::getenv("CUBLAS_WORKSPACE_CONFIG")) {
+#ifdef _WIN32
+        _putenv_s("CUBLAS_WORKSPACE_CONFIG", ":16:8");
+#else
+        setenv("CUBLAS_WORKSPACE_CONFIG", ":16:8", 0);
+#endif
+    }
 #endif
     Options o;
     CacheFlags cache;
-#if defined(STRATA_GPU_METAL)
-    bool min_free_mib_explicit = false;
-#endif
     Sampling s;
     bool want_serve = false;
     bool want_grammar = true;
@@ -4406,27 +5530,31 @@ int main(int argc, char** argv) {
     int top_probs = 0, lookup = 3, image_pad = -1, check = 0;
     bool stagger = false;   // --check-stagger
     bool want_trace_events = env_flag_truthy("STRATA_TRACE_EVENTS");
+    bool want_draft_screen = env_flag_truthy("STRATA_POLY_DRAFT_SCREEN");
+    bool want_leviathan = env_flag_truthy("STRATA_POLY_LEVIATHAN");
+    bool want_stochastic_mtp = true;
+    if (const char* v = std::getenv("STRATA_POLY_STOCHASTIC_MTP"); v && *v) {
+        want_stochastic_mtp = !(v[0] == '0' && v[1] == '\0') && std::strcmp(v, "false") != 0 &&
+                              std::strcmp(v, "off") != 0;
+        if (want_stochastic_mtp) want_leviathan = true;
+    }
+    int req_mtp_window = -1;   // -1 = auto (8 for Qwen4 when --window>=8, else 4)
+    if (const char* v = std::getenv("STRATA_POLY_MTP_WINDOW"); v && *v) req_mtp_window = std::atoi(v);
+    float draw_temp_scale = 0.4f;
+    if (const char* v = std::getenv("STRATA_POLY_DRAW_TEMP"); v && *v) {
+        const float x = std::strtof(v, nullptr);
+        if (std::isfinite(x) && x >= 0.f) draw_temp_scale = x;
+    }
+    float mtp_draw_temp_scale = -1.f;
+    if (const char* v = std::getenv("STRATA_POLY_MTP_DRAW_TEMP"); v && *v) {
+        const float x = std::strtof(v, nullptr);
+        if (std::isfinite(x) && x >= 0.f) mtp_draw_temp_scale = x;
+    }
+    const bool want_lookup_aimd = env_flag_truthy("STRATA_POLY_LOOKUP_AIMD");
+    int batch_mtp_cap = 0;
+    if (const char* v = std::getenv("STRATA_POLY_BATCH_MTP_CAP"); v && *v) batch_mtp_cap = std::max(0, std::atoi(v));
     std::string images, pinned, pin_dir;
     std::vector<int32_t> ids, eos, follow;
-    if (const char* v = std::getenv("STRATA_PLE_DIRECT"); v && *v) {
-        std::string s(v);
-        for (char& c : s) c = (char) std::tolower((unsigned char) c);
-        if (s == "1" || s == "on" || s == "true") o.ple_direct = 1;
-        else if (s == "0" || s == "off" || s == "false") o.ple_direct = 0;
-        else if (s == "auto") o.ple_direct = -1;
-        else std::fprintf(stderr, "strata-poly: unknown STRATA_PLE_DIRECT=%s (expected 0, 1 or auto); using auto\n", v);
-    }
-    if (const char* v = std::getenv("STRATA_PLE_CACHE_ROWS"); v && *v) {
-        char* end = nullptr;
-        const unsigned long long n = v[0] == '-' ? 0ULL : std::strtoull(v, &end, 10);
-        if (v[0] == '-' || end == v || *end != '\0' || n > (1ULL << 26)) {
-            std::fprintf(stderr,
-                         "strata-poly: bad STRATA_PLE_CACHE_ROWS=%s (expected 0..67108864); using default %llu\n",
-                         v, (unsigned long long) o.ple_cache_rows);
-        } else {
-            o.ple_cache_rows = (uint64_t) n;
-        }
-    }
     if (const char* v = std::getenv("STRATA_BATCH_MTP"); v && *v) {
         BatchMtpMode m = BatchMtpMode::kOff;
         if (!parse_batch_mtp_mode(v, m)) {
@@ -4435,6 +5563,14 @@ int main(int argc, char** argv) {
         }
         o.batch_mtp_mode = m;
         o.batch_mtp = m != BatchMtpMode::kOff;
+    }
+    if (const char* v = std::getenv("STRATA_PLE_DIRECT"); v && *v) {   // --ple-direct / --ple-mmap override it
+        std::string m(v);
+        for (char& c : m) c = (char) std::tolower((unsigned char) c);
+        if (m == "1" || m == "on" || m == "true") o.ple_direct = 1;
+        else if (m == "0" || m == "off" || m == "false") o.ple_direct = 0;
+        else if (m == "auto") o.ple_direct = -1;
+        else std::fprintf(stderr, "strata-poly: STRATA_PLE_DIRECT=%s: expected 0, 1 or auto; the table is mapped\n", v);
     }
     if (const char* v = std::getenv("STRATA_BATCH_MTP_MAX_SEQS"); v && *v) {
         char* end = nullptr;
@@ -4471,6 +5607,7 @@ int main(int argc, char** argv) {
         }
         o.draft_cache_boost = x;
     }
+    int kv_block_stage_arg = -1;   // --kv-block-stage-above N; -1 = not given (then the cache is cut when a prompt ends)
     if (const char* v = std::getenv("STRATA_RADIX_PREFIX"); v && *v) {
         bool on = false;
         if (!parse_bool_flag(v, on)) {
@@ -4489,7 +5626,42 @@ int main(int argc, char** argv) {
             }
             return argv[++i];
         };
+        bool cli_handled = true;
         if (a == "--model") o.model = val();
+        else if (a == "--shard") o.shards.push_back(val());
+        else if (a == "--control-vector") o.cvec_files.push_back({val(), 1.0f});
+        else if (a == "--control-vector-scaled") {
+            std::stringstream list(val());
+            std::string item;
+            while (std::getline(list, item, ',')) {
+                const size_t colon = item.rfind(':');
+                char* end = nullptr;
+                const float sc = colon == std::string::npos ? 0.0f
+                                 : std::strtof(item.c_str() + colon + 1, &end);
+                if (colon == std::string::npos || colon == 0 ||
+                    end == item.c_str() + colon + 1 || *end != '\0') {
+                    std::fprintf(stderr, "strata-poly: --control-vector-scaled: expected FILE:SCALE, got '%s'\n", item.c_str());
+                    return 2;
+                }
+                o.cvec_files.push_back({item.substr(0, colon), sc});
+            }
+        }
+        else if (a == "--control-vector-layer-range") {
+            o.cvec_first = std::atoi(val());
+            o.cvec_last = std::atoi(val());
+        }
+        else if (a == "--cvec-mode") {
+            const std::string m = val();
+            if (m == "project") o.cvec_mode = 0;
+            else if (m == "add") o.cvec_mode = 1;
+            else { std::fprintf(stderr, "strata-poly: --cvec-mode: add or project\n"); return 2; }
+        }
+        else if (a == "--cvec-dir") {
+            const std::string d = val();
+            if (d == "per-layer") o.cvec_single = -1;
+            else if (d.rfind("single:", 0) == 0) o.cvec_single = std::atoi(d.c_str() + 7);
+            else { std::fprintf(stderr, "strata-poly: --cvec-dir: per-layer or single:L\n"); return 2; }
+        }
         else if (a == "--serve") want_serve = true;
 #if defined(STRATA_GPU_METAL)
         else if (a == "--metal-optimize") o.metal_optimize = true;
@@ -4507,6 +5679,7 @@ int main(int argc, char** argv) {
         else if (a == "--threads") o.threads = std::atoi(val());
         else if (a == "--vram-reserve-mib") o.vram_reserve_mib = std::atoi(val());
         else if (a == "--vram-pool") o.vram_pool = true;
+        else if (a == "--vram-physical" || a == "--vram-pool-physical") o.vram_physical = true;
         else if (a == "--expert-profile") o.profile = val();
         else if (a == "--pinned-session") pinned = val();
         else if (a == "--pin-dir") pin_dir = val();
@@ -4537,20 +5710,45 @@ int main(int argc, char** argv) {
         }
         else if (a == "--no-gpu-experts") o.gpu_experts = false;
         else if (a == "--any-node") o.stay_near = false;
+        else if (a == "--pin-workers") o.pin_workers = val();
         else if (a == "--lock-experts") o.lock_experts = true;
         else if (a == "--cold-lut") o.cold_lut = true;
+        else if (a == "--cold-lut-cache") o.cold_lut_cache = val();
         else if (a == "--cold-q2-lut") o.cold_q2_lut = true;
         else if (a == "--trace-events") want_trace_events = true;
-        else if (a == "--ple-direct") o.ple_direct = 1;
-        else if (a == "--ple-mmap") o.ple_direct = 0;
         else if (a == "--no-graphs") o.graphs = false;
         else if (a == "--kv-whole") o.kv_grow = false;
         else if (a == "--kv-resident") o.kv_resident = std::atoi(val());
+        else if (a == "--kv-block-cache") {   // a switch; the size is optional: --kv-block-cache or --kv-block-cache 8192
+            o.kv_block_cache = kDefaultBlockCache;
+            if (i + 1 < argc && argv[i + 1][0] >= '0' && argv[i + 1][0] <= '9') o.kv_block_cache = std::atoi(argv[++i]);
+        }
+        else if (a == "--kv-block-stage-above") {
+            const char* v = val();
+            char* end = nullptr;
+            const long n = std::strtol(v, &end, 10);
+            if (end == v || *end != 0 || n < 0 || n > 0x7fffffff) {
+                std::fprintf(stderr, "strata-poly: --kv-block-stage-above N needs N >= 0 (tokens), got '%s'\n", v);
+                return 2;
+            }
+            kv_block_stage_arg = (int) n;
+        }
         else if (a == "--basinkv" || a == "--kv-sparse") o.basinkv = true;
         else if (a == "--basinkv-resident") o.basinkv_resident = std::atoi(val());
         else if (a == "--basinkv-cap") o.basinkv_cap = std::atoi(val());
         else if (a == "--basinkv-index") o.basinkv_index = val();
         else if (a == "--basinkv-kv-quant") o.basinkv_kv_quant = val();
+        else if (a == "--basinkv-hot-quant") o.basinkv_hot_quant = val();
+        else if (a == "--basinkv-qsa") o.basinkv_qsa = true;
+        else if (a == "--basinkv-paged") o.basinkv_pool_mib = -1;
+        else if (a == "--basinkv-pool-mib") {
+            try {
+                o.basinkv_pool_mib = strata::poly::basinkv_parse_pool_mib(val());
+            } catch (const std::invalid_argument& e) {
+                std::fprintf(stderr, "strata-poly: %s\n", e.what());
+                return 2;
+            }
+        }
         else if (a == "--basinkv-alpha") {
             const char* raw = val();
             char* end = nullptr;
@@ -4571,17 +5769,9 @@ int main(int argc, char** argv) {
             }
             o.basinkv_beta = x;
         }
-        else if (a == "--basinkv-pool-mib") {
-            try {
-                o.basinkv_pool_mib = strata::poly::basinkv_parse_pool_mib(val());
-            } catch (const std::exception& e) {
-                std::fprintf(stderr, "strata-poly: %s\n", e.what());
-                return 2;
-            }
-        }
-        else if (a == "--basinkv-paged") o.basinkv_pool_mib = -1;
-        else if (a == "--basinkv-hot-quant") o.basinkv_hot_quant = val();
-        else if (a == "--basinkv-qsa") o.basinkv_qsa = true;
+        else if (a == "--ple-direct") o.ple_direct = 1;
+        else if (a == "--ple-mmap") o.ple_direct = 0;
+        else if (a == "--ple-gguf") o.ple_gguf = val();
         else if (a == "--kv") {
             const std::string fmt = val();
             if (fmt == "fp16") o.kv_format = KvFmt::kFp16;
@@ -4590,8 +5780,9 @@ int main(int argc, char** argv) {
             else if (fmt == "int8") o.kv_format = KvFmt::kInt8;
             else if (fmt == "int8k") o.kv_format = KvFmt::kInt8K;
             else if (fmt == "fp8") o.kv_format = KvFmt::kFp8;
+            else if (fmt == "nvfp4" || fmt == "fp4") o.kv_format = KvFmt::kNvfp4;
             else {
-                std::fprintf(stderr, "strata-poly: --kv %s: unknown format (use fp16, q8_0, q4_0, int8, int8k or fp8)\n",
+                std::fprintf(stderr, "strata-poly: --kv %s: unknown format (use fp16, q8_0, q4_0, nvfp4, int8, int8k or fp8)\n",
                              fmt.c_str());
                 std::exit(2);
             }
@@ -4601,6 +5792,47 @@ int main(int argc, char** argv) {
         else if (a == "--partial-window") o.partial_window = std::atoi(val());
         else if (a == "--no-draft") o.draft = false;
         else if (a == "--draft-model" || a == "--dflash2") o.draft_model = val();
+        else if (a == "--dmtp") o.dmtp_dir = val();
+        else if (a == "--dmtp-weights") {
+            std::string wf = val();
+            for (char& c : wf) c = (char) std::tolower((unsigned char) c);
+            if (wf != "auto" && wf != "nvfp4" && wf != "q8" && wf != "bf16") {
+                std::fprintf(stderr, "strata-poly: --dmtp-weights %s: expected auto, nvfp4, q8, or bf16\n", wf.c_str());
+                return 2;
+            }
+            o.dmtp_weights = wf;
+        }
+        else if (a == "--dmtp-full-window") {
+            const char* raw = val();
+            if (std::strcmp(raw, "auto") == 0) {
+                o.dmtp_full_window = -1;
+            } else {
+                char* end = nullptr;
+                const long n = std::strtol(raw, &end, 10);
+                if (end == raw || *end != '\0' || n < 0 || n > (1L << 24)) {
+                    std::fprintf(stderr, "strata-poly: --dmtp-full-window %s: expected auto or an integer >= 0\n", raw);
+                    return 2;
+                }
+                o.dmtp_full_window = (int) n;
+            }
+        }
+        else if (a == "--dmtp-conf-cut") {
+            const char* raw = val();
+            if (std::strcmp(raw, "auto") == 0) {
+                o.dmtp_conf_cut = -1.f;
+            } else if (std::strcmp(raw, "off") == 0 || std::strcmp(raw, "none") == 0) {
+                o.dmtp_conf_cut = 0.f;
+            } else {
+                char* end = nullptr;
+                const float x = std::strtof(raw, &end);
+                if (end == raw || *end != '\0' || !std::isfinite(x) || x < 0.f || x > 1.f) {
+                    std::fprintf(stderr, "strata-poly: --dmtp-conf-cut %s: expected auto, off, or a float in [0, 1]\n",
+                                 raw);
+                    return 2;
+                }
+                o.dmtp_conf_cut = x;
+            }
+        }
         else if (a == "--expert-swaps") o.expert_swaps = std::atoi(val());
         else if (a == "--swap-adaptive") o.swap_adaptive = true;
         else if (a == "--ram-experts-mib") o.ram_experts_mib = std::atoll(val());
@@ -4634,7 +5866,11 @@ int main(int argc, char** argv) {
                 std::exit(2);
             }
             o.loopcd_hidden = x;
+            o.loopcd_set = true;
         }
+        else if (a == "--loop-adapter") o.loop_adapter = val();
+        else if (a == "--loop-passes" || a == "--loop-depth") o.loop_passes = std::atoi(val());
+        else if (a == "--loopcd-ref") o.loopcd_ref = val();
         else if (a == "--prompt-int8") o.prompt_int8 = 1;
         else if (a == "--no-prompt-int8") o.prompt_int8 = 0;
         else if (a == "--skip-weight") o.skip_weight = (float) std::atof(val());
@@ -4651,9 +5887,41 @@ int main(int argc, char** argv) {
             }
             o.prefill_skip_weight = x;
         }
+        else if (a == "--gpu-skip-weight") {
+            const char* raw = val();
+            char* end = nullptr;
+            const float x = std::strtof(raw, &end);
+            if (end == raw || *end != '\0' || !std::isfinite(x) || x < 0.f || x >= 1.f) {
+                std::fprintf(stderr, "strata-poly: --gpu-skip-weight %s: expected a number in [0, 1)\n", raw);
+                std::exit(2);
+            }
+            o.gpu_skip_weight = x;
+        }
+        else if (a == "--gpu-route-top") {
+            const char* raw = val();
+            char* end = nullptr;
+            const long x = std::strtol(raw, &end, 10);
+            if (end == raw || *end != '\0' || x < 0 || x > INT_MAX) {
+                std::fprintf(stderr, "strata-poly: --gpu-route-top %s: expected a non-negative integer\n", raw);
+                std::exit(2);
+            }
+            o.gpu_route_top = (int) x;
+        }
+        else if (a == "--gpu-skip-min") {
+            const char* raw = val();
+            char* end = nullptr;
+            const long x = std::strtol(raw, &end, 10);
+            if (end == raw || *end != '\0' || x < 1 || x > INT_MAX) {
+                std::fprintf(stderr, "strata-poly: --gpu-skip-min %s: expected an integer >= 1\n", raw);
+                std::exit(2);
+            }
+            o.gpu_skip_min = (int) x;
+        }
         else if (a == "--tail-renorm") o.tail_renorm = true;
         else if (a == "--no-tail-renorm") o.tail_renorm = false;
         else if (a == "--cache-bias") o.cache_bias = (float) std::atof(val());
+        else if (a == "--cache-bias-from-rank") o.cache_bias_from_rank = std::atoi(val());
+        else if (a == "--consensus-bias") o.consensus_bias = (float) std::atof(val());
         else if (a == "--prefill-cache-bias") {
             const char* raw = val();
             char* end = nullptr;
@@ -4678,8 +5946,6 @@ int main(int argc, char** argv) {
             o.prefill_cache_bias_max = (int) x;
         }
         else if (a == "--prefill-prefetch") o.prefill_prefetch = true;
-        else if (a == "--cache-bias-from-rank") o.cache_bias_from_rank = std::atoi(val());
-        else if (a == "--consensus-bias") o.consensus_bias = (float) std::atof(val());
         else if (a == "--layer-split") o.layer_split = val();
         else if (a == "--expert-gpu") o.expert_gpu = std::atoi(val());
         else if (a == "--expert-gpu-reserve-mib") o.expert_gpu_reserve_mib = std::atoi(val());
@@ -4742,11 +6008,36 @@ int main(int argc, char** argv) {
                 return 2;
             }
             o.draft_cache_boost = x;
+        } else {
+            cli_handled = false;
         }
-        else if (a == "--check-batch") check = std::atoi(val());
+        if (cli_handled) continue;
+        if (a == "--check-batch") check = std::atoi(val());
         else if (a == "--check-stagger") stagger = true;
         else if (a == "--draft-vocab") o.draft_vocab = std::atoi(val());
         else if (a == "--draft-vocab-file") o.draft_vocab_file = val();
+        else if (a == "--draft-head-q4") o.draft_head_q4 = true;
+        else if (a == "--hc-fp8") o.hc_fp8 = true;
+        else if (a == "--no-hc-fp8") o.hc_fp8 = false;
+        else if (a == "--draft-screen") want_draft_screen = true;
+        else if (a == "--mtp-window") req_mtp_window = std::atoi(val());
+        else if (a == "--leviathan") want_leviathan = true;
+        else if (a == "--stochastic-mtp") {
+            want_stochastic_mtp = true;
+            want_leviathan = true;
+        }
+        else if (a == "--no-stochastic-mtp") want_stochastic_mtp = false;
+        else if (a == "--draw-temp") {
+            const char* raw = val();
+            char* end = nullptr;
+            const float x = std::strtof(raw, &end);
+            if (end == raw || *end != '\0' || !std::isfinite(x) || x < 0.f) {
+                std::fprintf(stderr, "strata-poly: --draw-temp %s: expected a finite number >= 0\n", raw);
+                return 2;
+            }
+            draw_temp_scale = x;
+        }
+        else if (a == "--batch-mtp-cap") batch_mtp_cap = std::max(0, std::atoi(val()));
         else if (a == "--prompt-batch") o.prompt_batch = std::atoi(val());
         else if (a == "--stage-mib") o.stage_mib = std::atoi(val());
         else if (a == "--stage-fit") o.stage_fit = true;
@@ -4754,7 +6045,8 @@ int main(int argc, char** argv) {
         else if (a == "--moe-agg") o.moe_agg = true;
         else if (a == "--no-moe-agg") o.moe_agg = false;
         else if (a == "--stage-ahead") o.stage_ahead = std::atoi(val());
-        else if (a == "--stage-ring") o.stage_ring = std::atoi(val()) != 0 ? 1 : 0;
+        else if (a == "--stage-ring") o.stage_ring = std::atoi(val()) != 0;
+        else if (a == "--stage-next") o.stage_next = std::atoi(val()) != 0;
         else if (a == "--stage-read-mib") o.stage_read_mib = std::atoi(val());
         else if (a == "--cpu-share") o.cpu_share = (float) std::atof(val());
         else if (a == "--prompt-cache") cache.o.checkpoints = std::atoi(val());
@@ -4766,12 +6058,16 @@ int main(int argc, char** argv) {
         }
         else if (a == "--conversation-cache-slots") cache.o.park_slots = std::atoi(val());
         else if (a == "--conversation-cache-min-tokens") cache.o.park_min = std::atoll(val());
-        else if (a == "--conversation-cache-min-free-mib") {
-            cache.min_free_mib = std::atoll(val());
-#if defined(STRATA_GPU_METAL)
-            min_free_mib_explicit = true;
-#endif
+        else if (a == "--conversation-cache-min-free-mib") cache.min_free_mib = std::atoll(val());
+        else if (a == "--conversation-cache-disk-dir") cache.o.disk_dir = val();
+        else if (a == "--conversation-cache-disk-mib") {
+            const int64_t m = std::atoll(val());
+            cache.o.disk_mib = m;
+            cache.conv_cache_disk_mib = m;
         }
+        else if (a == "--conversation-cache-disk-queue-mib") cache.o.disk_queue_mib = std::atoll(val());
+        else if (a == "--conversation-cache-disk-min-tokens") cache.o.disk_min_tokens = std::atoll(val());
+        else if (a == "--conversation-cache-prefault-mib") cache.o.prefault_mib = std::atoll(val());
         else if (a == "--checkpoint-dtype") {
             const char* raw = val();
             CheckpointDtype dt = CheckpointDtype::kF32;
@@ -4783,7 +6079,6 @@ int main(int argc, char** argv) {
         }
         else if (a == "--park-checkpoints") cache.o.park_checkpoints = std::atoi(val());
         else if (a == "--conversation-cache-dir") cache.conv_cache_dir = val();
-        else if (a == "--conversation-cache-disk-mib") cache.conv_cache_disk_mib = std::atoll(val());
         else if (a == "--dump-layers") o.dump = true;
         else if (a == "--images") images = val();
         else if (a == "--image-pad") image_pad = std::atoi(val());
@@ -4847,6 +6142,28 @@ int main(int argc, char** argv) {
                              "with tokens left of --tokens\n", max_batch);
         return 2;
     }
+    if (want_draft_screen) {
+#ifdef _WIN32
+        _putenv_s("STRATA_POLY_DRAFT_SCREEN", "1");
+#else
+        setenv("STRATA_POLY_DRAFT_SCREEN", "1", 1);
+#endif
+        // Under the universal 2-bit shortlist head, bind the full target vocab (248K) automatically for DFlash2
+        // unless the user explicitly passed --draft-vocab / --draft-vocab-file / --draft-head-q4.
+        auto ends_gguf = [](const std::string& p) {
+            if (p.size() < 5) return false;
+            std::string tail = p.substr(p.size() - 5);
+            for (char& c : tail) c = (char) std::tolower((unsigned char) c);
+            return tail == ".gguf";
+        };
+        if (!o.draft_model.empty() && o.dmtp_dir.empty() && !ends_gguf(o.draft_model) && !o.draft_head_q4 &&
+            o.draft_vocab < 0 && o.draft_vocab_file.empty()) {
+            o.draft_vocab = 0;
+        }
+    }
+#if defined(__linux__) && defined(PR_SET_PTRACER) && defined(PR_SET_PTRACER_ANY)
+    if (want_trace_events) (void) prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+#endif
     // --check-batch: K sequences growing together would take VRAM from the expert cache that the single runs had,
     // and an expert moved to the CPU rounds differently (issue 55).  Their attention rows get VRAM at load instead.
     // The cache moves between prompts too, --expert-swaps 0 or not: it takes a prompt's buffers between reads
@@ -4857,6 +6174,42 @@ int main(int argc, char** argv) {
         o.kv_grow = false;
         o.freeze_experts = true;
         o.cpu_share = 0;
+    }
+    if (o.kv_block_cache > 0 || kv_block_stage_arg >= 0) {
+        // The block cache has its own ring, like --basinkv has its own hot slab: --kv-resident keeps its meaning, so the two
+        // are not combined.
+        if (o.kv_resident > 0) {
+            std::fprintf(stderr, "strata-poly: --kv-block-cache and --kv-block-stage-above cannot be combined with --kv-resident "
+                                 "(the block cache has its own ring)\n");
+            return 2;
+        }
+        if (o.basinkv) {
+            std::fprintf(stderr, "strata-poly: --kv-block-cache and --kv-block-stage-above cannot be combined with --basinkv "
+                                 "(both manage the attention cache)\n");
+            return 2;
+        }
+        if (o.kv_block_cache <= 0) {
+            std::fprintf(stderr, "strata-poly: --kv-block-stage-above N needs --kv-block-cache\n");
+            return 2;
+        }
+        if (o.kv_format != KvFmt::kQ8_0 && o.kv_format != KvFmt::kQ4_0 && o.kv_format != KvFmt::kFp16 && o.kv_format != KvFmt::kNvfp4) {
+            std::fprintf(stderr, "strata-poly: --kv-block-cache needs --kv fp16, q8_0, q4_0 or nvfp4 (the other KV formats are not supported)\n");
+            return 2;
+        }
+        if (o.kv_block_cache < 1024 || o.kv_block_cache % 32 != 0 || o.kv_block_cache > (1 << 20)) {
+            std::fprintf(stderr, "strata-poly: --kv-block-cache N needs N to be a multiple of 32, at least 1,024 and at most 1,048,576 (default %d)\n",
+                         kDefaultBlockCache);
+            return 2;
+        }
+        o.kv_stage_above = kv_block_stage_arg >= 0 ? kv_block_stage_arg : kDefaultStageAbove;
+        if (!o.kv_grow || o.batch > 0) {
+            std::fprintf(stderr, "strata-poly: %s takes precedence over --kv-block-cache (caches fully resident in VRAM); "
+                                 "--kv-block-cache and --kv-block-stage-above are off\n", !o.kv_grow ? "--kv-whole" : "--batch");
+            o.kv_block_cache = o.kv_stage_above = 0;
+        } else {
+            // kv_resident counts every row the attention arrays hold in VRAM: the ring, then the cache and its bypass
+            o.kv_resident = kBlockRing + 4 * (o.kv_block_cache + o.kv_block_bypass);
+        }
     }
     if (!o.kv_grow && o.kv_resident > 0) {
         std::fprintf(stderr, "strata-poly: --kv-whole takes precedence over --kv-resident (caches fully resident in VRAM)\n");
@@ -4877,20 +6230,24 @@ int main(int argc, char** argv) {
         cache.o.pin_mib < 0 || cache.o.pin_mib > most || cache.o.auto_prefix_mib < 0 || cache.o.auto_prefix_mib > most ||
         cache.o.radix_fork_min < 1 || cache.o.radix_fork_min > most ||
         cache.o.park_slots < 0 || cache.o.park_slots > 1024 || cache.o.park_min < 0 || cache.min_free_mib < 0 ||
-        cache.min_free_mib > most) {
+        cache.min_free_mib > most || cache.o.disk_mib < 0 || cache.o.disk_mib > most ||
+        cache.o.disk_queue_mib < 0 || cache.o.disk_queue_mib > most || cache.o.disk_min_tokens < 0 ||
+        cache.o.prefault_mib < 0 || cache.o.prefault_mib > most) {
         std::fprintf(stderr, "strata-poly: a cache option is negative or too large\n");
-        return 2;
-    }
-    if (!cache.shared_prefix_dir.empty() && cache.o.auto_prefix_mib <= 0) {
-        std::fprintf(stderr, "strata-poly: --shared-prefix-dir requires --shared-prefix-mib > 0\n");
         return 2;
     }
     if (cache.o.park_checkpoints < 0 || cache.o.park_checkpoints == 1 || cache.o.park_checkpoints > 64) {
         std::fprintf(stderr, "strata-poly: --park-checkpoints must be 0 (keep all) or 2..64\n");
         return 2;
     }
-    if (cache.conv_cache_dir.empty() && cache.conv_cache_disk_mib > 0) {
-        std::fprintf(stderr, "strata-poly: --conversation-cache-disk-mib requires --conversation-cache-dir\n");
+    if (!cache.shared_prefix_dir.empty() && cache.o.auto_prefix_mib <= 0) {
+        std::fprintf(stderr, "strata-poly: --shared-prefix-dir requires --shared-prefix-mib > 0\n");
+        return 2;
+    }
+    if (cache.conv_cache_dir.empty() && cache.o.disk_dir.empty() && cache.conv_cache_disk_mib > 0) {
+        std::fprintf(stderr,
+                     "strata-poly: --conversation-cache-disk-mib requires --conversation-cache-dir or "
+                     "--conversation-cache-disk-dir\n");
         return 2;
     }
     if (cache.conv_cache_disk_mib < -1 || cache.conv_cache_disk_mib > most ||
@@ -4902,34 +6259,28 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata-poly: --conversation-cache-dir requires --conversation-cache-mib > 0 (or auto)\n");
         return 2;
     }
-#if defined(__linux__) && defined(PR_SET_PTRACER) && defined(PR_SET_PTRACER_ANY)
-    if (want_trace_events) (void) prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
-#endif
 
     std::unique_ptr<Engine> loaded;
     try {
+        check_options_abi(o, "main");
+        // Upload control vectors before Engine::open() captures any CUDA graph.
+        std::string cvec_err;
+        if (!poly_load_control_vectors(o, cvec_err)) {
+            std::fprintf(stderr, "strata-poly: control vector: %s\n", cvec_err.c_str());
+            return 2;
+        }
+
         const Clock::time_point t0 = Clock::now();
         loaded = Engine::open(o);
         Engine& engine = *loaded;
         std::fprintf(stderr, "strata-poly: loaded in %.1f s; %d of %d routed experts in VRAM (%.1f GiB), %d CPU threads\n",
                      ms_since(t0) / 1000.0, engine.cached_experts(), engine.total_experts(), engine.cached_gib(),
                      engine.threads());
-        if (engine.cold_lut_active()) {
-            const double saved_pct = engine.cold_lut_orig_gib() > 0.0
-                                         ? 100.0 * (1.0 - engine.cold_lut_gib() / engine.cold_lut_orig_gib())
-                                         : 0.0;
-            std::fprintf(stderr,
-                         "strata-poly: cold T-MAC LUT (%s, %s): repacked %d cold experts in %.2f s "
-                         "(%.2f GiB -> %.2f GiB, %.1f%% RAM saved)\n",
-                         engine.cold_lut_q2() ? "q2" : "native",
-                         strata::quant::tmac_isa_name(strata::quant::tmac_best_isa()), engine.cold_lut_experts(),
-                         engine.cold_lut_repack_s(), engine.cold_lut_orig_gib(), engine.cold_lut_gib(), saved_pct);
-        }
         if (engine.ram_experts_mib() >= 0) {
             if (engine.pool_uncached()) {
                 std::fprintf(stderr,
                              "strata-poly: %lld MiB of RAM for the %.1f GiB of experts outside VRAM "
-                             "(uncached pool=%zu MiB, kept=0 MiB; cold misses bypass OS file cache via %s)\n",
+                             "(uncached pool=%zu MiB, kept=0 MiB; GGUF pool reads use %s when available)\n",
                              (long long) engine.ram_experts_mib(), engine.outside_gib(), engine.pool_mib(),
 #if defined(__APPLE__)
                              "F_NOCACHE"
@@ -4958,67 +6309,62 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata-poly: batch-consensus routing %.2f (from rank %d): in multi-row step() "
                                  "(R >= 2, non-speculative), tail slots k >= %d bias C_forced cold experts by %.2f\n",
                          o.consensus_bias, o.cache_bias_from_rank, o.cache_bias_from_rank, o.consensus_bias);
-            if (o.cache_bias > 0.f && o.consensus_bias > o.cache_bias)
-                std::fprintf(stderr, "strata-poly: warning: --consensus-bias (%.2f) > --cache-bias (%.2f): cold "
-                                     "C_forced experts will outrank VRAM experts at equal router score\n",
-                             o.consensus_bias, o.cache_bias);
         }
         if (o.skip_weight > 0)
             std::fprintf(stderr, "strata-poly: skip weight %.3f: an expert outside VRAM that every token of a window "
                                  "weighs under %.1f%% of its experts' weight is left out (in place of --tail-skip)%s\n",
                          o.skip_weight, 100.0 * o.skip_weight, engine.tail_renorm() ? "; tail-renorm on" : "");
-        else if (o.tail_skip > 0)
+        if (o.prefill_skip_weight >= 0.f) {
+            if (o.prefill_skip_weight > 0.f)
+                std::fprintf(stderr,
+                             "strata-poly: prefill skip weight %.3f: cold experts at rank >= 2 under %.1f%% weight "
+                             "pruned on all batched prefills%s\n",
+                             o.prefill_skip_weight, 100.0 * o.prefill_skip_weight,
+                             o.tail_renorm ? "; tail-renorm on" : "");
+            else
+                std::fprintf(stderr, "strata-poly: prefill skip weight 0: prefill tail cold pruning disabled\n");
+        }
+        if (o.tail_skip > 0)
             std::fprintf(stderr, "strata-poly: tail skip %d: an expert outside VRAM that every token of a window ranks "
                                  "at place %d or later among its experts is left out; STRATA_ROUTE_TAIL_SKIP=0 turns "
                                  "it off%s\n",
                          o.tail_skip, o.tail_skip + 1, engine.tail_renorm() ? "; tail-renorm on" : "");
         else if (engine.tail_renorm() && o.route_top > 0)
             std::fprintf(stderr, "strata-poly: route top %d with tail-renorm on\n", o.route_top);
-        if (o.prefill_skip_weight >= 0.f) {
-            if (o.prefill_skip_weight > 0.f)
-                std::fprintf(stderr,
-                             "strata-poly: prefill skip weight %.3f: cold experts at rank >= %d under %.1f%% weight "
-                             "pruned on all batched prefills%s\n",
-                             o.prefill_skip_weight, std::max(2, o.cache_bias_from_rank),
-                             100.0 * o.prefill_skip_weight, engine.tail_renorm() ? "; tail-renorm on" : "");
-            else
-                std::fprintf(stderr, "strata-poly: prefill skip weight 0: prefill tail cold pruning disabled\n");
-        }
-        if (o.defer_rank >= 0)
+        if (o.defer_rank >= 0) {
             std::fprintf(stderr, "strata-poly: expert deferral rank %d: CPU-missed experts ranked >= %d in decode/"
                                  "verify overlap asynchronously with the next layer (STRATA_DEFER_RANK=-1 turns it off)\n",
                          o.defer_rank, o.defer_rank);
+            if (o.defer_rank == 0 && engine.cached_experts() < engine.total_experts())
+                std::fprintf(stderr, "strata-poly: note: --defer-rank 0 omits rank-0 CPU expert output until the "
+                                     "next layer; at low VRAM coverage this can alter strict tool/JSON formatting "
+                                     "(prefer --defer-rank 1 for exact rank-0 routing)\n");
+        }
         // Pages on another node than the threads are read at about two thirds of the speed.  The file cache puts a
         // page on the node of whatever read it first, so a file read back by something else lands on any.
         const bool far = engine.numa_share() > 0.0 && engine.numa_share() < 0.95;
-        if (engine.numa_node() >= 0)
+        if (engine.numa_node() >= 0 && engine.numa_reason() == strata::poly::LinuxNumaReason::kGpuNode) {
+            if (far)
+                std::fprintf(stderr, "strata-poly: the CPU threads stay on NUMA node %d (the GPU's node; the experts' "
+                                     "pages are spread across nodes, %.0f%% on the fullest)\n",
+                             engine.numa_node(), 100.0 * engine.numa_share());
+            else
+                std::fprintf(stderr, "strata-poly: the CPU threads stay on NUMA node %d (the GPU's node)\n",
+                             engine.numa_node());
+        } else if (engine.numa_node() >= 0 && engine.numa_reason() == strata::poly::LinuxNumaReason::kPageCache) {
             std::fprintf(stderr, "strata-poly: the CPU threads stay on NUMA node %d, which has %.0f%% of the experts' "
                                  "pages%s\n", engine.numa_node(), 100.0 * engine.numa_share(),
                          far ? "; the rest is read from another node, more slowly" : "");
-        else if (far)
+        } else if (far) {
             std::fprintf(stderr, "strata-poly: the experts' pages are on several NUMA nodes, %.0f%% on the fullest; "
                                  "the CPU reads the ones far from it more slowly\n", 100.0 * engine.numa_share());
+        }
         if (eos.empty())
             for (const char* key : {"tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id",
                                     "tokenizer.ggml.eom_token_id"}) {
                 const int64_t id = engine.meta_u(key, -1);
                 if (id >= 0 && std::find(eos.begin(), eos.end(), (int32_t) id) == eos.end()) eos.push_back((int32_t) id);
             }
-#if defined(STRATA_GPU_METAL)
-        if (!min_free_mib_explicit) {
-            const uint64_t total_ram = Engine::metal_system_ram_bytes();
-            const int64_t scaled = strata::core::default_conversation_min_free_mib(total_ram, true);
-            if (scaled != cache.min_free_mib) {
-                cache.min_free_mib = scaled;
-                const uint64_t soft_mib = strata::core::host_ram_soft_floor(uint64_t(scaled) << 20) >> 20;
-                std::fprintf(stderr,
-                             "strata-poly: unified-memory default --conversation-cache-min-free-mib %lld "
-                             "(soft_floor=%llu MiB for %llu GiB RAM; override with --conversation-cache-min-free-mib N)\n",
-                             (long long) cache.min_free_mib, (unsigned long long) soft_mib,
-                             (unsigned long long) (total_ram >> 30));
-            }
-        }
-#endif
         // A fixed 8 GiB on a PC whose RAM the model's file already fills pushed that file out of the file cache.
         // Sized as Strata's engine sizes it (#3493); admit() still keeps min_free_mib free at every park.
         if (cache.park_auto && want_serve && cache.o.checkpoints > 0 && cache.o.park_slots > 0) {
@@ -5037,12 +6383,25 @@ int main(int argc, char** argv) {
                                      "(--conversation-cache-mib N asks for one anyway)\n");
         }
         Session ss(engine, eos, cache, lookup);
+        ss.configure_spec(req_mtp_window, want_leviathan, want_stochastic_mtp, draw_temp_scale, mtp_draw_temp_scale,
+                          want_lookup_aimd, batch_mtp_cap);
         ss.init_grammar(o.model, want_grammar);
         engine.set_host_min_free_bytes(ss.ram_policy ? ss.ram_policy->soft_floor_bytes() : 0);
         engine.warn_host_ram_config();
         ss.pinned = pinned;
         ss.pin_dir = pin_dir;
         ss.trace_events = want_trace_events;
+        if (engine.drafts() && !engine.guesses_at_once() && ss.mtp_window != kBlockWindow)
+            std::fprintf(stderr, "strata-poly: MTP window %d (cumulative confidence threshold %.2f)\n",
+                         ss.mtp_window, ss.guesses.mtp_threshold());
+        if (want_leviathan)
+            std::fprintf(stderr,
+                         "strata-poly: Leviathan exact rejection sampling enabled (draw_temp_scale=%.2f, "
+                         "stochastic_mtp=%s, mtp_draw_temp_scale=%.2f)\n",
+                         ss.draw_temp_scale, ss.stochastic_mtp ? "on" : "off", ss.mtp_draw_temp_scale);
+        if (want_lookup_aimd && ss.look && engine.can_burst_window() && engine.max_burst_window() > engine.max_window())
+            std::fprintf(stderr, "strata-poly: AIMD burst lookup window enabled (max_burst=%d)\n",
+                         std::min(64, engine.max_burst_window()));
         int rc = 0;
         if (want_serve) {
             rc = serve(ss);
@@ -5054,7 +6413,7 @@ int main(int argc, char** argv) {
                          engine.sequences() - 1);
             rc = 2;
         } else if (check > 0) {
-            rc = check_batch(engine, ids, check, max_new, stagger);
+            rc = check_batch(engine, ids, check, max_new, stagger, batch_mtp_cap);
         } else {
             Pictures pictures;
             if (!images.empty()) {
@@ -5106,6 +6465,7 @@ int main(int argc, char** argv) {
         if (want_serve) std::fprintf(stderr, "strata-poly: the engine ends (exit code %d)\n", rc);
         return rc;
     } catch (const std::exception& e) {
+        if (want_serve && is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
         std::fprintf(stderr, "strata-poly: %s\n", e.what());
         if (want_serve) {
             std::printf("ERR %s\n", e.what());

@@ -1,14 +1,18 @@
 // strata-poly's basic forward-pass operations on the native Metal stream runtime.
 #include "strata/poly/kernels.hpp"
+#include "draft_head_q4.hpp"
 #include "strata/gpu/metal.hpp"
 #include "quantized.hpp"
 #include "launch.hpp"
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <fstream>
 #include <iterator>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <vector>
 
@@ -118,57 +122,65 @@ void layer_norm(const float* x, const float* w, const float* b, float* y, int n,
     const size_t sizes[4] = {4ULL * size_t(n) * size_t(rows), 4ULL * size_t(n), 4ULL * size_t(n) * size_t(rows), 4ULL * size_t(n)};
     launch("poly_norm", a, stream, {uint32_t(rows), 1, 1}, sum_threads(n), {a.p, 4, true, nullptr, modes, sizes});
 }
-static void gemv(const void* w, const int32_t* row_ids, const float* x, float* y, int ni, int no, int group, int rows,
-                 int kind, void* stream) {
+static void gemv(const void* w, const float* x, float* y, int ni, int no, int group, int rows, int kind, void* stream) {
     if (ni <= 0 || no <= 0 || rows <= 0 || group <= 0 || no % group) throw std::invalid_argument("invalid Metal GEMV shape");
-    BasicArgs a{{w, x, y, row_ids}};
+    BasicArgs a{{w, x, y, nullptr}};
     a.n = ni; a.rows = no; a.stride = group; a.kind = kind;
     if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-        const uint64_t b = (kind ? 2ULL : 4ULL) * uint64_t(ni) * no + (row_ids ? 4ULL * uint64_t(no) : 0ULL) +
-                           4ULL * uint64_t(ni) * rows + 4ULL * uint64_t(no) * rows;
+        const uint64_t b = (kind ? 2ULL : 4ULL) * uint64_t(ni) * no + 4ULL * uint64_t(ni) * rows + 4ULL * uint64_t(no) * rows;
         gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode, b, 2ULL * uint64_t(rows) * ni * no});
     }
-    const gpu::metal::Access modes[4] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W,
-                                         gpu::metal::Access::R};
-    const size_t sizes[4] = {row_ids ? 0ULL : (kind ? 2ULL : 4ULL) * size_t(ni) * size_t(no),
-                             4ULL * size_t(ni) * size_t(rows) * size_t(no / group), 4ULL * size_t(no) * size_t(rows),
-                             row_ids ? 4ULL * size_t(no) : 0ULL};
-    const size_t nptrs = row_ids ? 4u : 3u;
-    if (group == no && (ni & 3) == 0 && rows <= 8 && gpu::metal::optimize()) {
+    const gpu::metal::Access modes[3] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W};
+    const size_t sizes[3] = {(kind ? 2ULL : 4ULL) * size_t(ni) * size_t(no),
+                             4ULL * size_t(ni) * size_t(rows) * size_t(no / group), 4ULL * size_t(no) * size_t(rows)};
+    const uintptr_t w_mask = kind ? 7u : 15u;
+    const bool aligned = (reinterpret_cast<uintptr_t>(w) & w_mask) == 0 && (reinterpret_cast<uintptr_t>(x) & 15u) == 0;
+    static const bool is_a10 = [] {
+        gpu::DeviceProp p{};
+        return gpu::get_device_properties(&p, 0) == gpu::kSuccess && std::string_view(p.gcnArchName) == "apple10";
+    }();
+    static const bool m5_decode = [] {
+        const char* v = std::getenv("STRATA_METAL_M5_DECODE");
+        if (v && *v) return std::string_view(v) == "1";
+        return is_a10;
+    }();
+    if (m5_decode && group == no && (ni & 3) == 0 && rows <= 8 && gpu::metal::optimize() &&
+        ((ni >= 128 && no >= 512) || (ni >= 128 && ni < 512 && no >= 256))) {
         a.count = uint64_t(rows);
-        if ((ni >= 128 && no >= 512) || (ni >= 128 && ni < 512 && no >= 256)) {
-            const char* kname = rows == 1 ? "poly_gemv_v4_sg_1" :
-                                (rows == 2 ? "poly_gemv_v4_sg_r2" :
-                                (rows <= 4 ? "poly_gemv_v4_sg_r4" : "poly_gemv_v4_sg_r8"));
-            launch(kname, a, stream, {(uint32_t(no) + 3u) / 4u, 1, 1}, 128,
-                   {a.p, nptrs, true, nullptr, modes, sizes});
-            return;
-        }
-        if (ni >= 512) {
-            const char* kname = rows == 1 ? "poly_gemv_v4_1" :
-                                (rows == 2 ? "poly_gemv_v4_r2" :
-                                (rows <= 4 ? "poly_gemv_v4_r4" : "poly_gemv_v4_r8"));
-            launch(kname, a, stream, {uint32_t(no), 1, 1}, 128,
-                   {a.p, nptrs, true, nullptr, modes, sizes});
-            return;
-        }
+        const char* kname = rows == 1 ? "poly_gemv_v4_sg_1" :
+                            (rows == 2 ? "poly_gemv_v4_sg_r2" :
+                            (rows <= 4 ? "poly_gemv_v4_sg_r4" : "poly_gemv_v4_sg_r8"));
+        launch(kname, a, stream, {(uint32_t(no) + 3u) / 4u, 1, 1}, 128,
+               {a.p, 3, true, nullptr, modes, sizes});
+        return;
+    }
+    if (group == no && (ni & 3) == 0 && ni >= 512 && rows <= 8 && aligned && gpu::metal::optimize() &&
+        (rows > 1 || no < 8 || is_a10)) {
+        a.count = uint64_t(rows);
+        const char* kname = rows == 1 ? "poly_gemv_v4_1" :
+                            (rows == 2 ? "poly_gemv_v4_r2" :
+                            (rows <= 4 ? "poly_gemv_v4_r4" : "poly_gemv_v4_r8"));
+        launch(kname, a, stream, {uint32_t(no), 1, 1}, 128,
+               {a.p, 3, true, nullptr, modes, sizes});
+        return;
+    }
+    static const bool fast_gemv = [] {
+        const char* v = std::getenv("STRATA_METAL_FAST_GEMV");
+        return !(v && std::string_view(v) == "0");
+    }();
+    if (fast_gemv && (ni % 4) == 0 && ni >= 256 && aligned) {
+        launch("poly_gemv_v4", a, stream, {uint32_t((no + 3) / 4), uint32_t(rows), 1}, 128,
+               {a.p, 3, true, nullptr, modes, sizes});
+        return;
     }
     launch("poly_gemv", a, stream, {uint32_t(no), uint32_t(rows), 1}, ni < 128 ? 32 : sum_threads(ni),
-           {a.p, nptrs, true, nullptr, modes, sizes});
+           {a.p, 3, true, nullptr, modes, sizes});
 }
 void gemv_f32(const float* w, const float* x, float* y, int ni, int no, int group, int rows, void* stream) {
-    gemv(w, nullptr, x, y, ni, no, group, rows, 0, stream);
+    gemv(w, x, y, ni, no, group, rows, 0, stream);
 }
 void gemv_bf16(const uint16_t* w, const float* x, float* y, int ni, int no, int group, int rows, void* stream) {
-    gemv(w, nullptr, x, y, ni, no, group, rows, 1, stream);
-}
-void gemv_f32_indexed(const float* w, const int32_t* row_ids, const float* x, float* y, int ni, int no, int rows,
-                      void* stream) {
-    gemv(w, row_ids, x, y, ni, no, no, rows, 0, stream);
-}
-void gemv_bf16_indexed(const uint16_t* w, const int32_t* row_ids, const float* x, float* y, int ni, int no, int rows,
-                       void* stream) {
-    gemv(w, row_ids, x, y, ni, no, no, rows, 1, stream);
+    gemv(w, x, y, ni, no, group, rows, 1, stream);
 }
 void bf16_to_f32(const uint16_t* w, float* y, size_t n, void* stream) {
     BasicArgs a{{w, y}}; a.count = n; element(a, stream);
@@ -227,12 +239,15 @@ void conv4_silu(const float* x, float* state, const float* w, float* out, int ch
     convolution(x,state,w,out,channels,rows,stream,snap,stride,snaps,1,snap_fmt,snap_ovf);
 }
 void route_rows(const float* logits, int experts, int used, int rows, int gate, float in_scale,
-                const float* bias, const float* escale, bool norm, float w_scale, int32_t* ids, float* weights,
-                void* stream, int bias_from_rank) {
+                const float* bias, const float* escale, bool norm, float w_scale, int32_t* ids, float* weights, void* stream,
+                int gpu_route_top, float gpu_skip_weight, int gpu_skip_min, bool tail_renorm, uint32_t* skip_cnt, int bias_from_rank) {
     if (rows <= 0) return;
-    if (experts < 1 || experts > 512 || used < 1 || used > 32 || used > experts || gate < 0 || gate > 4 ||
+    if (experts < 1 || experts > 512 || used < 1 || used > 32 || used > experts || gate < 0 || gate > 5 ||
         bias_from_rank < 0 || bias_from_rank > used)
         throw std::invalid_argument("invalid Metal expert routing shape");
+    if (gpu_route_top < 0 || !(std::isfinite(gpu_skip_weight) && gpu_skip_weight >= 0.0f && gpu_skip_weight < 1.0f) ||
+        gpu_skip_min < 1)
+        throw std::invalid_argument("invalid Metal expert pruning parameters");
     auto map_ptr = [](const void* ptr) -> const void* {
         if (!ptr) return nullptr;
         void* mapped = nullptr;
@@ -241,25 +256,41 @@ void route_rows(const float* logits, int experts, int used, int rows, int gate, 
         return mapped;
     };
     struct Args {
-        const void* logits; const void* bias; const void* escale; void* ids; void* weights;
+        const void* logits; const void* bias; const void* escale; void* ids; void* weights; void* skip_cnt;
         int experts, used, rows, gate;
         float in_scale, w_scale;
-        int norm;
-        int bias_from_rank;
+        int norm, route_top;
+        float skip_weight;
+        int skip_min, tail_renorm, bias_from_rank;
     } a{map_ptr(logits), map_ptr(bias), map_ptr(escale),
-        const_cast<void*>(map_ptr(ids)), const_cast<void*>(map_ptr(weights)),
-        experts, used, rows, gate, in_scale, w_scale, norm, bias_from_rank};
-    static_assert(sizeof(Args) == 72);
-    const void* refs[] = {a.logits, a.bias, a.escale, a.ids, a.weights};
-    const gpu::metal::Access modes[5] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
-                                          gpu::metal::Access::W, gpu::metal::Access::W};
-    const size_t sizes[5] = {4ULL * size_t(experts) * size_t(rows), 4ULL * size_t(experts), 4ULL * size_t(experts),
-                             4ULL * size_t(used) * size_t(rows), 4ULL * size_t(used) * size_t(rows)};
-    if (experts >= 64 && experts <= 512 && used <= 32 && gpu::metal::optimize()) {
-        const char* kname = experts <= 256 ? "poly_route_256_1" : "poly_route_256_2";
-        launch(kname, a, stream, {uint32_t(rows), 1, 1}, 256, {refs, 5, true, nullptr, modes, sizes});
+        const_cast<void*>(map_ptr(ids)), const_cast<void*>(map_ptr(weights)), const_cast<void*>(map_ptr(skip_cnt)),
+        experts, used, rows, gate, in_scale, w_scale,
+        norm ? 1 : 0, gpu_route_top, gpu_skip_weight, gpu_skip_min, tail_renorm ? 1 : 0, bias_from_rank};
+    static_assert(sizeof(Args) == 96);
+    const void* refs[6] = {a.logits, a.bias, a.escale, a.ids, a.weights, a.skip_cnt};
+    const gpu::metal::Access modes[6] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+                                         gpu::metal::Access::W, gpu::metal::Access::W, gpu::metal::Access::RW};
+    const size_t sizes[6] = {4ULL * size_t(experts) * size_t(rows), 4ULL * size_t(experts), 4ULL * size_t(experts),
+                             4ULL * size_t(used) * size_t(rows), 4ULL * size_t(used) * size_t(rows), 8ULL};
+    static const bool m5_decode = [] {
+        const char* v = std::getenv("STRATA_METAL_M5_DECODE");
+        if (v && *v) return std::string_view(v) == "1";
+        gpu::DeviceProp p{};
+        return gpu::get_device_properties(&p, 0) == gpu::kSuccess && std::string_view(p.gcnArchName) == "apple10";
+    }();
+    if (m5_decode && gate != 5 && gpu_route_top <= 0 && gpu_skip_weight <= 0.0f &&
+        !tail_renorm && bias_from_rank == 0 &&
+        experts >= 64 && experts <= 512 && used <= 32 && gpu::metal::optimize()) {
+        if (experts <= 256) {
+            launch("poly_route_32_8", a, stream, {uint32_t(rows), 1, 1}, 32,
+                   {refs, a.skip_cnt ? 6u : 5u, true, nullptr, modes, sizes});
+        } else {
+            launch("poly_route_256_2", a, stream, {uint32_t(rows), 1, 1}, 256,
+                   {refs, a.skip_cnt ? 6u : 5u, true, nullptr, modes, sizes});
+        }
     } else {
-        launch("poly_route",a,stream,{uint32_t(rows),1,1},32,{refs,5,true,nullptr,modes,sizes});
+        launch("poly_route", a, stream, {uint32_t(rows), 1, 1}, 32,
+               {refs, a.skip_cnt ? 6u : 5u, true, nullptr, modes, sizes});
     }
 }
 void route_rows_consensus(const float* logits, const void* const* slots, int experts, int used, int rows,
@@ -372,25 +403,25 @@ void scale_expert_rows(const float* gu, float* out, int n, int rows, const Exper
     if (scaled(sc) || out != gu) expert_rows(gu, out, n, rows, scaled(sc) ? *sc : ExpertScales{}, 0, 0, s);
 }
 void swiglu_clamp_rows(const float* gu,float* o,int n,int rows,float limit,void* s,const ExpertScales* sc) {
-    if (scaled(sc)) expert_rows(gu,o,n,rows,*sc,5,limit,s);
+    if (scaled(sc) || (sc && sc->ids)) expert_rows(gu,o,n,rows,*sc,5,limit,s);
     else activation(gu,nullptr,o,n,rows,limit,5,s);
 }
 bool swiglu_clamp_half_rows(const float* gu,void* out_h,int n,int rows,float limit,void* s,const ExpertScales* sc) {
     if (!metal_detail::mm_rows(n)) return false;
     if (rows <= 0) return true;
-    if (scaled(sc)) expert_rows(gu,static_cast<float*>(out_h),n,rows,*sc,15,limit,s);
+    if (scaled(sc) || (sc && sc->ids)) expert_rows(gu,static_cast<float*>(out_h),n,rows,*sc,15,limit,s);
     else activation(gu,nullptr,static_cast<float*>(out_h),n,rows,limit,15,s);
     return true;
 }
 void geglu(const float* g,const float* u,float* o,int n,void* s) { activation(g,u,o,n,1,0,6,s); }
 void geglu_rows(const float* gu,float* o,int n,int rows,void* s,const ExpertScales* sc) {
-    if (scaled(sc)) expert_rows(gu,o,n,rows,*sc,6,0,s);
+    if (scaled(sc) || (sc && sc->ids)) expert_rows(gu,o,n,rows,*sc,6,0,s);
     else activation(gu,nullptr,o,n,rows,0,6,s);
 }
 bool geglu_half_rows(const float* gu,void* out_h,int n,int rows,void* s,const ExpertScales* sc) {
     if (!metal_detail::mm_rows(n)) return false;
     if (rows <= 0) return true;
-    if (scaled(sc)) expert_rows(gu,static_cast<float*>(out_h),n,rows,*sc,16,0,s);
+    if (scaled(sc) || (sc && sc->ids)) expert_rows(gu,static_cast<float*>(out_h),n,rows,*sc,16,0,s);
     else activation(gu,nullptr,static_cast<float*>(out_h),n,rows,0,16,s);
     return true;
 }
@@ -565,27 +596,41 @@ void add_scaled(const ScaledRows& rows,int count,int n,void* s) {
     }
     launch("poly_scaled",a,s,{uint32_t((n+255)/256),1,1},256,{refs.data(),refs.size(),true,nullptr,modes.data(),sizes.data()});
 }
-void likeliest_remap(const float* logits, int n, const int32_t* vocab_dev, Likeliest* out, void* s) {
-    BasicArgs a{{logits, out, vocab_dev}}; a.n = n;
-    const gpu::metal::Access modes[3] = {gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::R};
-    const size_t sizes[3] = {4ULL * size_t(n), 8ULL, vocab_dev ? 4ULL * size_t(n) : 0ULL};
-    launch("poly_likeliest", a, s, {1, 1, 1}, uint32_t(std::clamp((n + 31) / 32 * 32, 32, 1024)),
-           {a.p, vocab_dev ? 3u : 2u, true, nullptr, modes, sizes});
+void likeliest(const float* logits,int n,Likeliest* out,void* s) {
+    static const bool m5_decode = [] {
+        const char* v = std::getenv("STRATA_METAL_M5_DECODE");
+        if (v && *v) return std::string_view(v) == "1";
+        gpu::DeviceProp p{};
+        return gpu::get_device_properties(&p, 0) == gpu::kSuccess && std::string_view(p.gcnArchName) == "apple10";
+    }();
+    BasicArgs a{{logits,out}}; a.n=n;
+    const gpu::metal::Access modes[2] = {gpu::metal::Access::R, gpu::metal::Access::W};
+    const size_t sizes[2] = {4ULL*size_t(n), 8ULL};
+    const char* kname = (m5_decode && gpu::metal::optimize()) ? "poly_likeliest_v4" : "poly_likeliest";
+    launch(kname,a,s,{1,1,1},uint32_t(std::clamp((n+31)/32*32,32,1024)),{a.p,2,true,nullptr,modes,sizes});
 }
 // a batch step's or window's few rows in one launch (one TG per row)
-void likeliest_rows_remap(const float* logits, int n, int rows, const int32_t* vocab_dev, Likeliest* out, void* s) {
-    if (rows <= 0) return;
-    BasicArgs a{{logits, out, vocab_dev}}; a.n = n;
-    const gpu::metal::Access modes[3] = {gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::R};
-    const size_t sizes[3] = {4ULL * size_t(n) * size_t(rows), 8ULL * size_t(rows),
-                             vocab_dev ? 4ULL * size_t(n) : 0ULL};
-    launch("poly_likeliest", a, s, {uint32_t(rows), 1, 1}, uint32_t(std::clamp((n + 31) / 32 * 32, 32, 1024)),
-           {a.p, vocab_dev ? 3u : 2u, true, nullptr, modes, sizes});
+void likeliest_remap_ids(Likeliest* out,int rows,const int32_t* vocab_dev,int n,void* s) {
+    if(rows<=0) return;
+    if(rows>256) throw std::invalid_argument("likeliest_remap_ids: too many rows");
+    BasicArgs a{{out,vocab_dev}}; a.count=uint64_t(rows); a.n=n;
+    const gpu::metal::Access modes[2] = {gpu::metal::Access::RW, gpu::metal::Access::R};
+    const size_t sizes[2] = {8ULL*size_t(rows), 4ULL*size_t(n)};
+    launch("poly_likeliest_remap",a,s,{1,1,1},uint32_t(std::clamp((rows+31)/32*32,32,256)),{a.p,2,true,nullptr,modes,sizes});
 }
-void likeliest(const float* logits, int n, Likeliest* out, void* s) {
-    likeliest_remap(logits, n, nullptr, out, s);
-}
-void likeliest_rows(const float* logits, int n, int rows, Likeliest* out, void* s) {
-    likeliest_rows_remap(logits, n, rows, nullptr, out, s);
+void likeliest_rows(const float* logits,int n,int rows,Likeliest* out,void* s) {
+    if(rows<=0) return;
+    static const bool m5_decode = [] {
+        const char* v = std::getenv("STRATA_METAL_M5_DECODE");
+        if (v && *v) return std::string_view(v) == "1";
+        gpu::DeviceProp p{};
+        return gpu::get_device_properties(&p, 0) == gpu::kSuccess && std::string_view(p.gcnArchName) == "apple10";
+    }();
+    BasicArgs a{{logits,out}}; a.n=n;
+    const gpu::metal::Access modes[2] = {gpu::metal::Access::R, gpu::metal::Access::W};
+    const size_t sizes[2] = {4ULL*size_t(n)*size_t(rows), 8ULL*size_t(rows)};
+    const char* kname = (m5_decode && gpu::metal::optimize()) ? "poly_likeliest_v4" : "poly_likeliest";
+    launch(kname,a,s,{uint32_t(rows),1,1},uint32_t(std::clamp((n+31)/32*32,32,1024)),
+           {a.p,2,true,nullptr,modes,sizes});
 }
 } // namespace strata::poly

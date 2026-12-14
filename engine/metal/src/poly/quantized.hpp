@@ -1,6 +1,11 @@
 #pragma once
 #include "strata/gpu/metal.hpp"
 #include <string>
+namespace strata::kernels {
+struct MmvqIds;
+// Run all picks, but choose the K1 reduction width for one independent sequence.
+bool native_mmvq_ids(int type, const MmvqIds& a, int count, int ni, int no, void* stream, int picks_per_seq);
+}
 namespace strata::poly::metal_detail {
 struct QArgs {
     const void* p[24]{};

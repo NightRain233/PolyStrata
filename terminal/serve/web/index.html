@@ -37,6 +37,9 @@
   <span class="st-header__spacer"></span>
   <select class="model-select" id="model-select" title="The model that answers. One is in memory at a time."
           aria-label="Model" hidden></select>
+  <button class="st-btn st-btn--secondary" id="cvec-btn" type="button" hidden
+          title="Control vector on / off for all requests" aria-label="Toggle control vector">cvec</button>
+
   <span class="st-pill" id="pill" data-state="idle" role="status" aria-live="polite">
     <span class="st-pill__dot"></span><span id="pill-text" data-i18n="pill.connecting">Connecting&hellip;</span></span>
   <button class="st-btn st-btn--secondary" id="unload-btn" type="button" title="Waiting for the server" disabled>&hellip;</button>

@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <stdexcept>
@@ -18,13 +19,15 @@ struct Dev {
     ~Dev() { g::free_device(ptr); }
     float* f() { return static_cast<float*>(ptr); }
     int32_t* i32() { return static_cast<int32_t*>(ptr); }
+    uint32_t* u32() { return static_cast<uint32_t*>(ptr); }
     void put(const void* x,size_t n) { ck(g::memcpy_sync(ptr,x,n,g::kHostToDevice)); }
     std::vector<float> read(size_t n) { std::vector<float> v(n); ck(g::memcpy_sync(v.data(),ptr,n*4,g::kDeviceToHost)); return v; }
     std::vector<int32_t> read_i32(size_t n) { std::vector<int32_t> v(n); ck(g::memcpy_sync(v.data(),ptr,n*4,g::kDeviceToHost)); return v; }
+    std::vector<uint32_t> read_u32(size_t n) { std::vector<uint32_t> v(n); ck(g::memcpy_sync(v.data(),ptr,n*4,g::kDeviceToHost)); return v; }
 };
 bool near(float a, double b) { return std::isfinite(a) && std::abs(a-b) <= 3e-5 * (1+std::abs(b)); }
 
-// Exact CPU reference matching Engine::route_cached() (engine.cpp:6470-6477) for gate == 4 (kGateSoftmaxLogitAdd):
+// Exact CPU reference matching Engine::route_cached() for gate == 4 (kGateSoftmaxLogitAdd):
 // Top-K selected by `logits * in_scale + bias` (lower expert index wins ties), final weights are softmax over ONLY
 // the chosen `n_used` unbiased scaled logits `exp(raw[id_k] - mx_chosen) / sum`, then optional norm / escale / w_scale.
 static void cpu_route_gate4(const float* logits, int n_expert, int n_used, int rows, float in_scale,
@@ -227,10 +230,45 @@ static int test_route_gate4(g::Stream stream) {
                                         0.5f, &bias, &escale, true, 2.5f);
     }
 
-    // 5. Invalid gate validation: gate < 0 and gate > 4 must still throw std::invalid_argument.
+    // 5. Degenerate rows (all-NaN, all--inf, sparse finite) must never emit OOB ids or NaN weights.
+    {
+        const int ne = 64, n_used = 8, rows = 3;
+        std::vector<float> logits(size_t(rows) * size_t(ne), -INFINITY);
+        std::vector<float> bias(size_t(ne), 1.0f);
+        for (int e = 0; e < ne; ++e) logits[size_t(e)] = NAN;
+        // Row 2: only 3 finite logits, all negative -> their softmax weights must sum to 1 without pollution from empty slots.
+        logits[2 * size_t(ne) + 5] = -10.0f;
+        logits[2 * size_t(ne) + 17] = -11.0f;
+        logits[2 * size_t(ne) + 42] = -10.0f;
+        Dev d_lg(logits.size() * sizeof(float)), d_bias(bias.size() * sizeof(float));
+        Dev d_ids(size_t(rows) * size_t(n_used) * sizeof(int32_t)), d_w(size_t(rows) * size_t(n_used) * sizeof(float));
+        d_lg.put(logits.data(), logits.size() * sizeof(float));
+        d_bias.put(bias.data(), bias.size() * sizeof(float));
+        p::route_rows(d_lg.f(), ne, n_used, rows, p::kGateSoftmaxLogitAdd, 1.0f, d_bias.f(), nullptr, true, 0.0f,
+                      d_ids.i32(), d_w.f(), stream);
+        ck(g::stream_synchronize(stream));
+        const auto ids = d_ids.read_i32(size_t(rows) * size_t(n_used));
+        const auto w = d_w.read(size_t(rows) * size_t(n_used));
+        for (size_t i = 0; i < ids.size(); ++i) {
+            if (ids[i] < 0 || ids[i] >= ne || !std::isfinite(w[i])) ++fails;
+        }
+        double sum2 = 0.0;
+        for (int k = 0; k < n_used; ++k) sum2 += w[2 * size_t(n_used) + size_t(k)];
+        if (!near(float(sum2), 1.0)) ++fails;
+    }
+
+    // 6. Inkling 2's sigmoid sum can be as small as its 1e-20 normalizer.
     {
         Dev d_lg(64 * 4), d_ids(8 * 4), d_w(8 * 4);
-        for (int bad_gate : {-1, 5}) {
+        const std::vector<float> logits(64, -48.f);
+        d_lg.put(logits.data(), logits.size() * sizeof(float));
+        p::route_rows(d_lg.f(), 64, 8, 1, 5, 1.f, nullptr, nullptr, true, 0.f, d_ids.i32(), d_w.f(), stream);
+        ck(g::stream_synchronize(stream));
+        const float prob = 1.f / (1.f + std::exp(48.f));
+        for (float w : d_w.read(8))
+            if (!near(w, prob / (8.f * prob + 1e-20f))) ++fails;
+
+        for (int bad_gate : {-1, 6}) {
             bool threw = false;
             try {
                 p::route_rows(d_lg.f(), 64, 8, 1, bad_gate, 1.0f, nullptr, nullptr, true, 0.0f,
@@ -240,6 +278,378 @@ static int test_route_gate4(g::Stream stream) {
             }
             if (!threw) ++fails;
         }
+    }
+    return fails;
+}
+
+int test_route_pruning(g::Stream stream) {
+    int fails = 0;
+    const int n_expert = 64, n_used = 8, rows = 4;
+    const float w_scale = 8.0f;
+
+    // Test 1: Default byte-identical across gates 0..4
+    for (int gate : {0, 1, 2, 3, 4}) {
+        std::vector<float> logits((size_t) rows * n_expert), bias(n_expert), escale(n_expert);
+        for (size_t i = 0; i < logits.size(); ++i) logits[i] = std::sin(float(i) * 0.43f + float(gate)) * 2.5f;
+        for (int e = 0; e < n_expert; ++e) {
+            bias[e] = 0.05f * std::cos(float(e) * 0.31f);
+            escale[e] = 0.8f + 0.01f * (e % 11);
+        }
+        Dev dl(logits.size() * 4), db(bias.size() * 4), de(escale.size() * 4);
+        Dev di0((size_t) rows * n_used * 4), dw0((size_t) rows * n_used * 4);
+        Dev di1((size_t) rows * n_used * 4), dw1((size_t) rows * n_used * 4);
+        dl.put(logits.data(), logits.size() * 4);
+        db.put(bias.data(), bias.size() * 4);
+        de.put(escale.data(), escale.size() * 4);
+        const float* pb = gate == 0 ? nullptr : db.f();
+        const float* pe = gate == 0 ? de.f() : nullptr;
+        const bool norm = gate != 3;
+        const float ws = gate == 1 ? w_scale : 0.0f;
+        p::route_rows(dl.f(), n_expert, n_used, rows, gate, 1.0f, pb, pe, norm, ws, di0.i32(), dw0.f(), stream);
+        p::route_rows(dl.f(), n_expert, n_used, rows, gate, 1.0f, pb, pe, norm, ws, di1.i32(), dw1.f(), stream,
+                      0, 0.0f, 2, false, nullptr);
+        ck(g::stream_synchronize(stream));
+        auto id0 = di0.read_i32((size_t) rows * n_used), id1 = di1.read_i32((size_t) rows * n_used);
+        auto wt0 = dw0.read((size_t) rows * n_used), wt1 = dw1.read((size_t) rows * n_used);
+        for (size_t i = 0; i < id0.size(); ++i) {
+            if (id0[i] != id1[i] || std::memcmp(&wt0[i], &wt1[i], 4) != 0) ++fails;
+        }
+    }
+
+    // Test 2A: Skewed logits with gpu_skip_weight = 0.10, gpu_skip_min = 2, tail_renorm = true/false + telemetry
+    {
+        // Construct 2 rows with clearly skewed sigmoid weights:
+        // top 3 experts have large positive logits -> sigmoid ~0.95..0.99; remaining experts have logits ~ -4 -> sigmoid ~0.018
+        // Sum of top 8 ~ 2.95 + 5*0.018 = 3.04 -> rel_0..2 ~ 0.32 >= 0.10, rel_3..7 ~ 0.006 < 0.10
+        const int r2 = 2;
+        std::vector<float> logits((size_t) r2 * n_expert, -4.0f);
+        logits[3] = 4.5f;  logits[17] = 3.5f; logits[41] = 2.8f;
+        logits[n_expert + 5] = 4.2f; logits[n_expert + 22] = 3.1f; logits[n_expert + 60] = 2.6f;
+        Dev dl(logits.size() * 4), di_base(r2 * n_used * 4), dw_base(r2 * n_used * 4);
+        Dev di_pr(r2 * n_used * 4), dw_pr(r2 * n_used * 4), di_rn(r2 * n_used * 4), dw_rn(r2 * n_used * 4);
+        Dev dcnt(8);
+        uint32_t zero2[2] = {0, 0};
+        dl.put(logits.data(), logits.size() * 4);
+        dcnt.put(zero2, sizeof(zero2));
+        p::route_rows(dl.f(), n_expert, n_used, r2, 1, 1.0f, nullptr, nullptr, true, w_scale,
+                      di_base.i32(), dw_base.f(), stream);
+        p::route_rows(dl.f(), n_expert, n_used, r2, 1, 1.0f, nullptr, nullptr, true, w_scale,
+                      di_pr.i32(), dw_pr.f(), stream, 0, 0.10f, 2, false, nullptr);
+        p::route_rows(dl.f(), n_expert, n_used, r2, 1, 1.0f, nullptr, nullptr, true, w_scale,
+                      di_rn.i32(), dw_rn.f(), stream, 0, 0.10f, 2, true, dcnt.u32());
+        ck(g::stream_synchronize(stream));
+        auto id_b = di_base.read_i32(r2 * n_used), id_p = di_pr.read_i32(r2 * n_used), id_r = di_rn.read_i32(r2 * n_used);
+        auto wt_b = dw_base.read(r2 * n_used), wt_p = dw_pr.read(r2 * n_used), wt_r = dw_rn.read(r2 * n_used);
+        auto cnt = dcnt.read_u32(2);
+        for (int r = 0; r < r2; ++r) {
+            float sum_rn = 0.0f;
+            for (int k = 0; k < n_used; ++k) {
+                const int idx = r * n_used + k;
+                if (k < 3) {
+                    if (id_p[idx] != id_b[idx] || id_r[idx] != id_b[idx]) ++fails;
+                    if (std::abs(wt_p[idx] - wt_b[idx]) > 1e-5f) ++fails;
+                    sum_rn += wt_r[idx];
+                } else {
+                    if (id_p[idx] != -1 || wt_p[idx] != 0.0f) ++fails;
+                    if (id_r[idx] != -1 || wt_r[idx] != 0.0f) ++fails;
+                }
+            }
+            if (std::abs(sum_rn - w_scale) > 1e-5f) ++fails;
+        }
+        // 5 weak experts dropped per row across 2 rows => 10 skipped of 16 total
+        if (cnt[0] != 10u || cnt[1] != 16u) ++fails;
+    }
+
+    // Test 2B: Flat logits (all equal -> rel = 1/8 = 0.125) with gpu_skip_weight = 0.50, gpu_skip_min = 2 -> MUST keep 2
+    {
+        std::vector<float> logits(n_expert, 0.0f);
+        Dev dl(logits.size() * 4), di(n_used * 4), dw(n_used * 4), dcnt(8);
+        uint32_t zero2[2] = {0, 0};
+        dl.put(logits.data(), logits.size() * 4);
+        dcnt.put(zero2, sizeof(zero2));
+        p::route_rows(dl.f(), n_expert, n_used, 1, 0, 1.0f, nullptr, nullptr, true, w_scale,
+                      di.i32(), dw.f(), stream, 0, 0.50f, 2, true, dcnt.u32());
+        ck(g::stream_synchronize(stream));
+        auto ids = di.read_i32(n_used);
+        auto wts = dw.read(n_used);
+        auto cnt = dcnt.read_u32(2);
+        int kept = 0;
+        float sum_w = 0.0f;
+        for (int k = 0; k < n_used; ++k) {
+            if (ids[k] >= 0) {
+                ++kept;
+                sum_w += wts[k];
+            } else if (ids[k] != -1 || wts[k] != 0.0f) {
+                ++fails;
+            }
+        }
+        if (kept != 2) ++fails;
+        if (std::abs(sum_w - w_scale) > 1e-5f) ++fails;
+        if (cnt[0] != 6u || cnt[1] != 8u) ++fails;
+    }
+
+    // Test 2C: gpu_route_top = 4 -> keeps top 4, marks 4..7 with ids = -1, wts = 0.0f
+    {
+        std::vector<float> logits(n_expert);
+        for (int e = 0; e < n_expert; ++e) logits[e] = std::sin(float(e) * 0.71f) * 2.0f;
+        Dev dl(logits.size() * 4), di_b(n_used * 4), dw_b(n_used * 4), di_t(n_used * 4), dw_t(n_used * 4), dcnt(8);
+        uint32_t zero2[2] = {0, 0};
+        dl.put(logits.data(), logits.size() * 4);
+        dcnt.put(zero2, sizeof(zero2));
+        p::route_rows(dl.f(), n_expert, n_used, 1, 1, 1.0f, nullptr, nullptr, true, w_scale,
+                      di_b.i32(), dw_b.f(), stream);
+        p::route_rows(dl.f(), n_expert, n_used, 1, 1, 1.0f, nullptr, nullptr, true, w_scale,
+                      di_t.i32(), dw_t.f(), stream, 4, 0.0f, 2, true, dcnt.u32());
+        ck(g::stream_synchronize(stream));
+        auto id_b = di_b.read_i32(n_used), id_t = di_t.read_i32(n_used);
+        auto wt_t = dw_t.read(n_used);
+        auto cnt = dcnt.read_u32(2);
+        float sum_w = 0.0f;
+        for (int k = 0; k < n_used; ++k) {
+            if (k < 4) {
+                if (id_t[k] != id_b[k]) ++fails;
+                sum_w += wt_t[k];
+            } else {
+                if (id_t[k] != -1 || wt_t[k] != 0.0f) ++fails;
+            }
+        }
+        if (std::abs(sum_w - w_scale) > 1e-5f) ++fails;
+        if (cnt[0] != 4u || cnt[1] != 8u) ++fails;
+    }
+
+    // Test 2D: moe_sum + expert_weights + swiglu_clamp_rows + geglu_rows hostile NaN & OOB safety
+    {
+        const int n = 256, n_exp = 8;
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        const int32_t ids[n_exp] = {3, -1, 7, -1, 1, -1, -1, -1};
+        const float wts_init[n_exp] = {0.5f, 0.0f, 0.3f, 0.0f, 0.2f, 0.0f, 0.0f, 0.0f};
+        std::vector<float> scale(n_exp), x(n_exp * n, qnan), acc_in(n), gu(n_exp * 2 * n, qnan);
+        for (int e = 0; e < n_exp; ++e) scale[e] = 1.1f + 0.1f * float(e);
+        for (int i = 0; i < n; ++i) acc_in[i] = 0.25f * std::sin(float(i));
+        for (int k : {0, 2, 4}) {
+            for (int i = 0; i < n; ++i) {
+                x[k * n + i] = std::cos(float(k * n + i) * 0.13f);
+                gu[k * 2 * n + i] = 0.5f * std::sin(float(k * n + i) * 0.07f);
+                gu[k * 2 * n + n + i] = 0.7f * std::cos(float(k * n + i) * 0.11f);
+            }
+        }
+        Dev dx(x.size() * 4), dw(n_exp * 4), ds(n_exp * 4), di(n_exp * 4), dacc(n * 4);
+        Dev dgu(gu.size() * 4), dsw(n_exp * n * 4), dge(n_exp * n * 4);
+        dx.put(x.data(), x.size() * 4);
+        dw.put(wts_init, sizeof(wts_init));
+        ds.put(scale.data(), scale.size() * 4);
+        di.put(ids, sizeof(ids));
+        dacc.put(acc_in.data(), acc_in.size() * 4);
+        dgu.put(gu.data(), gu.size() * 4);
+
+        // expert_weights must zero pruned slots without reading scale[-1]
+        p::expert_weights(dw.f(), ds.f(), di.i32(), n_exp, stream);
+        // moe_sum must skip w == 0.0f slots without reading NaN rows in dx
+        p::moe_sum(dx.f(), dw.f(), dacc.f(), n, n_exp, 1, stream);
+        // swiglu_clamp_rows & geglu_rows with ExpertScales::ids must skip ids[row] < 0 without reading scale[-1]
+        p::ExpertScales es;
+        es.gate = ds.f();
+        es.up = ds.f();
+        es.ids = di.i32();
+        p::swiglu_clamp_rows(dgu.f(), dsw.f(), n, n_exp, 7.0f, stream, &es);
+        p::geglu_rows(dgu.f(), dge.f(), n, n_exp, stream, &es);
+        ck(g::stream_synchronize(stream));
+
+        auto got_w = dw.read(n_exp);
+        for (int k = 0; k < n_exp; ++k) {
+            if (ids[k] < 0) {
+                if (got_w[k] != 0.0f) ++fails;
+            } else {
+                if (!near(got_w[k], double(wts_init[k]) * scale[ids[k]])) ++fails;
+            }
+        }
+        auto got_acc = dacc.read(n);
+        for (int i = 0; i < n; ++i) {
+            double ref = acc_in[i];
+            for (int k : {0, 2, 4}) ref += double(wts_init[k] * scale[ids[k]]) * double(x[k * n + i]);
+            if (!std::isfinite(got_acc[i]) || !near(got_acc[i], ref)) ++fails;
+        }
+        auto got_sw = dsw.read(n_exp * n), got_ge = dge.read(n_exp * n);
+        for (int k : {0, 2, 4}) {
+            const float sc = scale[ids[k]];
+            for (int i = 0; i < n; ++i) {
+                const float gv = gu[k * 2 * n + i] * sc, uv = gu[k * 2 * n + n + i] * sc;
+                const double sw_ref = (double(std::min(gv, 7.0f)) / (1.0 + std::exp(-double(std::min(gv, 7.0f))))) *
+                                      double(std::clamp(uv, -7.0f, 7.0f));
+                const double ge_ref = 0.5 * gv * (1.0 + std::tanh(0.7978845608028654 * gv * (1.0 + 0.044715 * gv * gv))) * uv;
+                if (!near(got_sw[k * n + i], sw_ref)) ++fails;
+                if (!near(got_ge[k * n + i], ge_ref)) ++fails;
+            }
+        }
+    }
+
+    // Test 2E: Non-uniform escale (Gemma 4 ordering) with skip_weight > 0 + tail_renorm = true/false.
+    // Verifies pre-scale rel & sum_kept followed by post-scale escale[id], and parity with host raw_prob recovery.
+    {
+        const int r2 = 2;
+        const float in_scale = 1.0f / std::sqrt(256.0f);
+        const float skip_w = 0.10f;
+        const int skip_min = 2;
+        std::vector<float> logits((size_t) r2 * n_expert, -16.0f);
+        // Row 0: 3 strong experts (4, 19, 45) -> pre-scale rel ~0.40, 0.31, 0.24; weak experts rel ~0.007 < 0.10
+        logits[4] = 48.0f;  logits[19] = 44.0f; logits[45] = 40.0f;
+        // Row 1: 4 strong experts (7, 23, 38, 52) -> pre-scale rel ~0.31, 0.28, 0.22, 0.17; weak experts rel ~0.006 < 0.10
+        logits[n_expert + 7] = 48.0f;  logits[n_expert + 23] = 46.0f;
+        logits[n_expert + 38] = 42.0f; logits[n_expert + 52] = 38.0f;
+
+        std::vector<float> escale(n_expert);
+        for (int e = 0; e < n_expert; ++e) escale[e] = 0.7f + 0.05f * float(e % 9);
+        // Wildly non-uniform scales: huge scales on weak experts (must still be pruned!),
+        // tiny and negative scales on kept experts (must NOT be pruned, and must preserve sign/scale after renorm!).
+        escale[0] = 100.0f;  escale[1] = 80.0f;  escale[2] = -50.0f;
+        escale[4] = 3.7f;    escale[19] = -2.5f; escale[45] = 0.05f;
+        escale[7] = 0.04f;   escale[23] = -1.8f; escale[38] = 4.2f;   escale[52] = 0.02f;
+
+        Dev dl(logits.size() * 4), de(escale.size() * 4);
+        Dev di_base(r2 * n_used * 4), dw_base(r2 * n_used * 4);
+        Dev di_pr(r2 * n_used * 4), dw_pr(r2 * n_used * 4);
+        Dev di_rn(r2 * n_used * 4), dw_rn(r2 * n_used * 4);
+        Dev dcnt(8);
+        uint32_t zero2[2] = {0, 0};
+        dl.put(logits.data(), logits.size() * 4);
+        de.put(escale.data(), escale.size() * 4);
+        dcnt.put(zero2, sizeof(zero2));
+
+        p::route_rows(dl.f(), n_expert, n_used, r2, 0, in_scale, nullptr, de.f(), true, 0.0f,
+                      di_base.i32(), dw_base.f(), stream);
+        p::route_rows(dl.f(), n_expert, n_used, r2, 0, in_scale, nullptr, de.f(), true, 0.0f,
+                      di_pr.i32(), dw_pr.f(), stream, 0, skip_w, skip_min, false, nullptr);
+        p::route_rows(dl.f(), n_expert, n_used, r2, 0, in_scale, nullptr, de.f(), true, 0.0f,
+                      di_rn.i32(), dw_rn.f(), stream, 0, skip_w, skip_min, true, dcnt.u32());
+        ck(g::stream_synchronize(stream));
+
+        auto id_b = di_base.read_i32(r2 * n_used), id_p = di_pr.read_i32(r2 * n_used), id_r = di_rn.read_i32(r2 * n_used);
+        auto wt_b = dw_base.read(r2 * n_used), wt_p = dw_pr.read(r2 * n_used), wt_r = dw_rn.read(r2 * n_used);
+        auto cnt = dcnt.read_u32(2);
+
+        const int expect_kept[2] = {3, 4};
+        for (int r = 0; r < r2; ++r) {
+            // Direct CPU pre-scale softmax reference matching Gemma4::route + poly_route
+            std::vector<float> probs(n_expert);
+            float mx = logits[r * n_expert] * in_scale;
+            for (int e = 1; e < n_expert; ++e) mx = std::max(mx, logits[r * n_expert + e] * in_scale);
+            double all = 0.0;
+            for (int e = 0; e < n_expert; ++e) all += probs[e] = std::exp(logits[r * n_expert + e] * in_scale - mx);
+            const float inv = float(1.0 / all);
+            std::vector<int> ref_ids(n_used);
+            std::vector<float> ref_p(n_used);
+            float sum_all = 0.0f;
+            for (int k = 0; k < n_used; ++k) {
+                int best = 0;
+                for (int e = 1; e < n_expert; ++e) if (probs[e] > probs[best]) best = e;
+                ref_ids[k] = best;
+                ref_p[k] = probs[best] * inv;
+                sum_all += ref_p[k];
+                probs[best] = -1.0f;
+            }
+            const float denom_all = std::max(sum_all, 6.103515625e-5f);
+            float sum_kept = 0.0f;
+            std::vector<bool> keep(n_used, true);
+            int n_kept = 0;
+            for (int k = 0; k < n_used; ++k) {
+                const float rel = ref_p[k] / denom_all;
+                if (k >= skip_min && rel < skip_w) keep[k] = false;
+                else { sum_kept += ref_p[k]; ++n_kept; }
+            }
+            if (n_kept != expect_kept[r]) ++fails;
+
+            // Host moe()/moe_defer() recovery from post-escale baseline weights wt_b
+            const auto raw_prob = [&](int id, float wk) -> float {
+                if (id >= 0 && id < n_expert) {
+                    const float s = escale[(size_t) id];
+                    return s != 0.0f ? (wk / s) : 0.0f;
+                }
+                return wk;
+            };
+            float h_all = 0.0f, h_kept = 0.0f;
+            bool h_pruned = false;
+            for (int k = 0; k < n_used; ++k) h_all += raw_prob(id_b[r * n_used + k], wt_b[r * n_used + k]);
+            std::vector<bool> h_keep(n_used, true);
+            for (int k = 0; k < n_used; ++k) {
+                const int idx = r * n_used + k;
+                const float rk = raw_prob(id_b[idx], wt_b[idx]);
+                const float rel = h_all > 0.0f ? rk / h_all : 1.0f;
+                if (k >= skip_min && rel < skip_w) { h_keep[k] = false; h_pruned = true; }
+                else { h_kept += rk; }
+            }
+            const float h_scale = (h_pruned && h_kept > 0.0f && h_all > 0.0f) ? (h_all / h_kept) : 1.0f;
+
+            for (int k = 0; k < n_used; ++k) {
+                const int idx = r * n_used + k;
+                if (keep[k] != h_keep[k]) ++fails;
+                if (keep[k]) {
+                    const double want_pr = (double(ref_p[k]) / double(denom_all)) * double(escale[ref_ids[k]]);
+                    const double want_rn = (double(ref_p[k]) / double(std::max(sum_kept, 6.103515625e-5f))) * double(escale[ref_ids[k]]);
+                    const double want_host = double(wt_b[idx]) * double(h_scale);
+                    if (id_p[idx] != ref_ids[k] || id_r[idx] != ref_ids[k]) ++fails;
+                    if (!near(wt_p[idx], want_pr)) ++fails;
+                    if (!near(wt_r[idx], want_rn)) ++fails;
+                    if (!near(wt_r[idx], want_host)) ++fails;
+                } else {
+                    if (id_p[idx] != -1 || wt_p[idx] != 0.0f) ++fails;
+                    if (id_r[idx] != -1 || wt_r[idx] != 0.0f) ++fails;
+                }
+            }
+        }
+        // Row 0 drops 5, Row 1 drops 4 => 9 skipped of 16 total
+        if (cnt[0] != 9u || cnt[1] != 16u) ++fails;
+
+        // Zero escale edge case: must stay finite (0.0f) without NaN/Inf on GPU or host raw_prob
+        escale[45] = 0.0f;
+        de.put(escale.data(), escale.size() * 4);
+        p::route_rows(dl.f(), n_expert, n_used, 1, 0, in_scale, nullptr, de.f(), true, 0.0f,
+                      di_rn.i32(), dw_rn.f(), stream, 0, skip_w, skip_min, true, nullptr);
+        ck(g::stream_synchronize(stream));
+        auto id_z = di_rn.read_i32(n_used), id_zb = di_base.read_i32(n_used);
+        auto wt_z = dw_rn.read(n_used);
+        for (int k = 0; k < n_used; ++k) {
+            if (!std::isfinite(wt_z[k])) ++fails;
+            if (k < 3 && id_z[k] != id_zb[k]) ++fails;
+            if (k < 3 && id_z[k] == 45 && wt_z[k] != 0.0f) ++fails;
+            if (k >= 3 && (id_z[k] != -1 || wt_z[k] != 0.0f)) ++fails;
+        }
+    }
+
+    // Test: gate == 4 (kGateSoftmaxLogitAdd / --cache-bias) composes cleanly with GPU dynamic pruning + tail_renorm
+    {
+        std::vector<float> logits(size_t(n_expert), -3.0f), bias(size_t(n_expert), 0.0f);
+        logits[5] = 4.0f;  logits[19] = 3.2f; logits[33] = 2.8f;
+        logits[12] = 0.0f; bias[12] = 1.5f;   // boosted into top-8 by cache_bias, but low unbiased softmax share
+        Dev dl(logits.size() * 4), db(bias.size() * 4), di_base(n_used * 4), dw_base(n_used * 4);
+        Dev di_pr(n_used * 4), dw_pr(n_used * 4), di_rn(n_used * 4), dw_rn(n_used * 4), dcnt(8);
+        uint32_t zero2[2] = {0, 0};
+        dl.put(logits.data(), logits.size() * 4);
+        db.put(bias.data(), bias.size() * 4);
+        dcnt.put(zero2, sizeof(zero2));
+        p::route_rows(dl.f(), n_expert, n_used, 1, p::kGateSoftmaxLogitAdd, 1.0f, db.f(), nullptr, true, 0.0f,
+                      di_base.i32(), dw_base.f(), stream);
+        p::route_rows(dl.f(), n_expert, n_used, 1, p::kGateSoftmaxLogitAdd, 1.0f, db.f(), nullptr, true, 0.0f,
+                      di_pr.i32(), dw_pr.f(), stream, 0, 0.10f, 2, false, nullptr);
+        p::route_rows(dl.f(), n_expert, n_used, 1, p::kGateSoftmaxLogitAdd, 1.0f, db.f(), nullptr, true, 0.0f,
+                      di_rn.i32(), dw_rn.f(), stream, 0, 0.10f, 2, true, dcnt.u32());
+        ck(g::stream_synchronize(stream));
+        auto id_b = di_base.read_i32(n_used), id_p = di_pr.read_i32(n_used), id_r = di_rn.read_i32(n_used);
+        auto wt_b = dw_base.read(n_used), wt_p = dw_pr.read(n_used), wt_r = dw_rn.read(n_used);
+        auto cnt = dcnt.read_u32(2);
+        // Expert 5, 19, 33 dominate unbiased softmax (~0.59, 0.27, 0.18 -> ~0.58, 0.26, 0.17 > 0.10);
+        // boosted expert 12 and 4 others have unbiased softmax << 0.10 and get pruned.
+        float sum_rn = 0.0f;
+        for (int k = 0; k < n_used; ++k) {
+            if (k < 3) {
+                if (id_p[k] != id_b[k] || id_r[k] != id_b[k]) ++fails;
+                if (std::abs(wt_p[k] - wt_b[k]) > 1e-5f) ++fails;
+                sum_rn += wt_r[k];
+            } else {
+                if (id_p[k] != -1 || wt_p[k] != 0.0f) ++fails;
+                if (id_r[k] != -1 || wt_r[k] != 0.0f) ++fails;
+            }
+        }
+        if (std::abs(sum_rn - 1.0f) > 1e-5f || cnt[0] != 5u || cnt[1] != 8u) ++fails;
     }
     return fails;
 }
@@ -379,7 +789,7 @@ static int test_route_rank_gated_and_consensus(g::Stream stream) {
                 d_bias.put(bias.data(), bias.size() * 4);
                 for (int k0 : {0, 1, 2, 4, 8}) {
                     p::route_rows(d_lg.f(), ne, n_used, rows, p::kGateSoftmaxLogitAdd, 1.0f, d_bias.f(), nullptr,
-                                  true, 0.0f, d_ids.i32(), d_w.f(), stream, k0);
+                                  true, 0.0f, d_ids.i32(), d_w.f(), stream, 0, 0.0f, 2, false, nullptr, k0);
                     ck(g::stream_synchronize(stream));
                     const auto gpu_ids = d_ids.read_i32(size_t(rows) * n_used);
                     const auto gpu_w = d_w.read(size_t(rows) * n_used);
@@ -497,7 +907,7 @@ static int test_route_rank_gated_and_consensus(g::Stream stream) {
             bool t1 = false, t2 = false;
             try {
                 p::route_rows(d_lg.f(), 64, 8, 1, p::kGateSoftmaxLogitAdd, 1.0f, nullptr, nullptr, true, 0.0f,
-                              d_ids.i32(), d_w.f(), stream, bad_k);
+                              d_ids.i32(), d_w.f(), stream, 0, 0.0f, 2, false, nullptr, bad_k);
             } catch (const std::invalid_argument&) { t1 = true; }
             try {
                 p::route_rows_consensus(d_lg.f(), nullptr, 64, 8, 2, 1.0f, 0.5f, 0.5f, bad_k, true, 0.0f,
@@ -509,14 +919,14 @@ static int test_route_rank_gated_and_consensus(g::Stream stream) {
     return fails;
 }
 
-// Parallel 256-thread poly_route_256_{1,2} (optimize=true) vs 32-thread poly_route (optimize=false) parity:
+// Parallel 256-thread poly_route_256_{1,2} (optimize=true when STRATA_METAL_M5_DECODE=1) vs 32-thread poly_route (optimize=false) parity:
 // Covers experts in {64, 128, 256, 257, 384, 512}, gate in {0, 1, 2, 3, 4}, norm in {false, true},
-// bias/escale/in_scale/w_scale, bias_from_rank, cross-SG & PER=2 ties, and non-finite logits (-inf, +inf, NaN).
+// bias/escale/in_scale/w_scale, cross-SG & PER=2 ties, and non-finite logits (-inf, +inf, NaN).
 static int test_route_parallel_parity(g::Stream stream) {
     int fails = 0;
     auto check_pair = [&](const char* label, const std::vector<float>& logits, int ne, int n_used, int rows,
                           int gate, float in_scale, const std::vector<float>* bias,
-                          const std::vector<float>* escale, bool norm, float w_scale, int bias_from_rank = 0) {
+                          const std::vector<float>* escale, bool norm, float w_scale) {
         Dev d_lg(logits.size() * 4);
         d_lg.put(logits.data(), logits.size() * 4);
         Dev d_bias(std::max<size_t>(1, bias ? bias->size() : 1) * 4);
@@ -528,17 +938,18 @@ static int test_route_parallel_parity(g::Stream stream) {
 
         g::metal::set_optimize(false);
         p::route_rows(d_lg.f(), ne, n_used, rows, gate, in_scale, bias ? d_bias.f() : nullptr,
-                      escale ? d_es.f() : nullptr, norm, w_scale, id_ref.i32(), w_ref.f(), stream, bias_from_rank);
+                      escale ? d_es.f() : nullptr, norm, w_scale, id_ref.i32(), w_ref.f(), stream);
         g::metal::set_optimize(true);
         p::route_rows(d_lg.f(), ne, n_used, rows, gate, in_scale, bias ? d_bias.f() : nullptr,
-                      escale ? d_es.f() : nullptr, norm, w_scale, id_par.i32(), w_par.f(), stream, bias_from_rank);
+                      escale ? d_es.f() : nullptr, norm, w_scale, id_par.i32(), w_par.f(), stream);
         ck(g::stream_synchronize(stream));
 
         const auto ir = id_ref.read_i32(out_n), ip = id_par.read_i32(out_n);
         const auto wr = w_ref.read(out_n), wp = w_par.read(out_n);
         int local_bad = 0;
         for (size_t i = 0; i < out_n; ++i) {
-            if (ir[i] != ip[i] || !near(wp[i], wr[i])) {
+            const bool w_ok = std::isfinite(wp[i]) && std::isfinite(wr[i]) && ((wp[i] == wr[i]) || near(wp[i], wr[i]));
+            if (ir[i] != ip[i] || !w_ok) {
                 if (local_bad < 4) {
                     std::fprintf(stderr, "route_256 mismatch [%s] idx=%zu: par=(%d, %.8g) ref=(%d, %.8g)\n",
                                  label, i, ip[i], wp[i], ir[i], wr[i]);
@@ -546,11 +957,51 @@ static int test_route_parallel_parity(g::Stream stream) {
                 ++local_bad;
             }
         }
+        for (int r = 0; r < rows; ++r) {
+            std::vector<uint8_t> seen(static_cast<size_t>(ne), 0);
+            for (int k = 0; k < n_used; ++k) {
+                const int32_t id = ip[size_t(r) * size_t(n_used) + size_t(k)];
+                if (id < 0 || id >= ne || seen[static_cast<size_t>(id)]) {
+                    if (local_bad < 4) {
+                        std::fprintf(stderr, "route_256 invalid/dup id [%s] row=%d k=%d: id=%d\n", label, r, k, id);
+                    }
+                    ++local_bad;
+                } else {
+                    seen[static_cast<size_t>(id)] = 1;
+                }
+            }
+        }
+        if (gate == p::kGateSoftmaxLogitAdd && !bias && !escale && norm && w_scale == 0.0f && rows >= 8) {
+            // Row 4 (all-NaN) & Row 5 (all--inf): distinct fallback IDs 0..n_used-1 with 0 weight.
+            for (int r : {4, 5}) {
+                for (int k = 0; k < n_used; ++k) {
+                    const size_t idx = size_t(r) * size_t(n_used) + size_t(k);
+                    if (ip[idx] != k || wp[idx] != 0.0f) ++local_bad;
+                }
+            }
+            // Row 6 (3 finite + rest NaN): finite experts (42, ne-2, 7) beat NaN fallbacks and sum to 1.
+            const size_t r6 = size_t(6) * size_t(n_used);
+            if (ip[r6 + 0] != 42 || ip[r6 + 1] != ne - 2 || ip[r6 + 2] != 7) ++local_bad;
+            double sum6 = 0.0;
+            for (int k = 0; k < n_used; ++k) {
+                sum6 += wp[r6 + size_t(k)];
+                if (k >= 3 && wp[r6 + size_t(k)] != 0.0f) ++local_bad;
+            }
+            if (!near(float(sum6), 1.0)) ++local_bad;
+            // Row 7 (two +inf at 13 and ne-1 + finite ramp): tie-break lower ID first, equal 0.5 weights.
+            const size_t r7 = size_t(7) * size_t(n_used);
+            if (ip[r7 + 0] != 13 || ip[r7 + 1] != ne - 1 || !near(wp[r7 + 0], 0.5) || !near(wp[r7 + 1], 0.5)) {
+                ++local_bad;
+            }
+            for (int k = 2; k < n_used; ++k) {
+                if (wp[r7 + size_t(k)] != 0.0f) ++local_bad;
+            }
+        }
         fails += local_bad;
     };
 
     for (int ne : {64, 128, 256, 257, 384, 512}) {
-        const int n_used = 8, rows = 4;
+        const int n_used = 8, rows = 8;
         std::vector<float> logits(size_t(rows) * size_t(ne));
         std::vector<float> bias(static_cast<size_t>(ne)), escale(static_cast<size_t>(ne));
         for (int r = 0; r < rows; ++r) {
@@ -578,6 +1029,19 @@ static int test_route_parallel_parity(g::Stream stream) {
         logits[size_t(3) * size_t(ne) + 17] = 2.0f;
         logits[size_t(3) * size_t(ne) + (ne - 1)] = 3.5f;
         logits[size_t(3) * size_t(ne) + (ne / 2)] = INFINITY;
+        // Row 4: all-NaN
+        for (int e = 0; e < ne; ++e) logits[size_t(4) * size_t(ne) + size_t(e)] = NAN;
+        // Row 5: all--inf
+        for (int e = 0; e < ne; ++e) logits[size_t(5) * size_t(ne) + size_t(e)] = -INFINITY;
+        // Row 6: sparse finite (including negative) + NaN
+        for (int e = 0; e < ne; ++e) logits[size_t(6) * size_t(ne) + size_t(e)] = NAN;
+        logits[size_t(6) * size_t(ne) + 7] = -2.0f;
+        logits[size_t(6) * size_t(ne) + 42] = 5.0f;
+        logits[size_t(6) * size_t(ne) + (ne - 2)] = 3.0f;
+        // Row 7: two +inf (cross-SG / PER=2 boundary) + finite ramp
+        for (int e = 0; e < ne; ++e) logits[size_t(7) * size_t(ne) + size_t(e)] = float(e) * 0.01f;
+        logits[size_t(7) * size_t(ne) + 13] = INFINITY;
+        logits[size_t(7) * size_t(ne) + (ne - 1)] = INFINITY;
 
         for (int gate : {0, 1, 2, 3, 4}) {
             for (bool norm : {false, true}) {
@@ -586,13 +1050,6 @@ static int test_route_parallel_parity(g::Stream stream) {
                 check_pair(lbl, logits, ne, n_used, rows, gate, 1.0f, nullptr, nullptr, norm, 0.0f);
                 std::snprintf(lbl, sizeof(lbl), "ne=%d gate=%d norm=%d scaled", ne, gate, int(norm));
                 check_pair(lbl, logits, ne, n_used, rows, gate, 0.75f, &bias, &escale, norm, 1.8f);
-            }
-            if (gate == 4) {
-                for (int k0 : {1, 2, 4}) {
-                    char lbl[96];
-                    std::snprintf(lbl, sizeof(lbl), "ne=%d gate=4 k0=%d", ne, k0);
-                    check_pair(lbl, logits, ne, n_used, rows, gate, 1.0f, &bias, nullptr, true, 0.0f, k0);
-                }
             }
         }
     }
@@ -873,7 +1330,6 @@ int main() {
         ck(g::stream_synchronize(stream)); auto y=dy.read(n);
         for(int i=0;i<n;++i) fails+=!near(y[i],2*std::tanh((.75*x[i]+bias[i])/2));
     }
-    fails += test_route_gate4(stream);
     // Extended parity: poly_gemv_v4_{1,r2,r4,r8} (split-K, no=257) and poly_gemv_v4_sg_{1,r2,r4,r8}
     // (barrier-free multi-row, no=513 at ni=256 and ni=2048) with NaN-initialized output
     for (auto [ni, no] : {std::pair{2048, 257}, std::pair{256, 513}, std::pair{2048, 513}}) {
@@ -949,178 +1405,75 @@ int main() {
         }
     }
     fails += test_route_rank_gated_and_consensus(stream);
+    g::metal::set_optimize(true);
+    fails += test_route_gate4(stream);
+    fails += test_route_pruning(stream);
     fails += test_route_parallel_parity(stream);
     fails += test_moe_gather_add(stream);
     fails += test_gather_half(stream);
-    // Indexed-row GEMV (gemv_f32_indexed / gemv_bf16_indexed) and likeliest_remap / likeliest_rows_remap parity
-    {
-        const int total_rows = 1024, no = 257, kPad = 32;
-        const float kGuard = -54321.5f;
-        std::vector<int32_t> rids(static_cast<size_t>(no));
-        for (int o = 0; o < no; ++o)
-            rids[size_t(o)] = int((uint64_t(o) * 733ULL + 1023ULL) % uint64_t(total_rows));
-        Dev d_rids(size_t(no) * sizeof(int32_t));
-        d_rids.put(rids.data(), size_t(no) * sizeof(int32_t));
-
-        for (int ni : {256, 512}) {
-            std::vector<float> wf(size_t(total_rows) * ni);
-            for (size_t i = 0; i < wf.size(); ++i) wf[i] = std::cos(double(i) * 0.13 + ni) * 0.03f;
-            std::vector<uint16_t> wbf(wf.size());
-            std::vector<float> wf_bf(wf.size());
-            for (size_t i = 0; i < wf.size(); ++i) {
-                uint32_t u; std::memcpy(&u, &wf[i], 4);
-                wbf[i] = uint16_t(u >> 16);
-                u &= 0xffff0000u;
-                std::memcpy(&wf_bf[i], &u, 4);
-            }
-            std::vector<float> wf_gath(size_t(no) * ni);
-            std::vector<uint16_t> wbf_gath(size_t(no) * ni);
-            for (int o = 0; o < no; ++o) {
-                const int src = rids[size_t(o)];
-                std::memcpy(wf_gath.data() + size_t(o) * ni, wf.data() + size_t(src) * ni, size_t(ni) * 4);
-                std::memcpy(wbf_gath.data() + size_t(o) * ni, wbf.data() + size_t(src) * ni, size_t(ni) * 2);
-            }
-            Dev dwf(wf.size() * 4), dwbf(wbf.size() * 2);
-            Dev dwf_g(wf_gath.size() * 4), dwbf_g(wbf_gath.size() * 2);
-            dwf.put(wf.data(), wf.size() * 4);
-            dwbf.put(wbf.data(), wbf.size() * 2);
-            dwf_g.put(wf_gath.data(), wf_gath.size() * 4);
-            dwbf_g.put(wbf_gath.data(), wbf_gath.size() * 2);
-
-            for (bool opt : {false, true}) {
-                g::metal::set_optimize(opt);
-                for (int rows : {1, 2, 4, 8, 9}) {
-                    std::vector<float> x(size_t(rows) * ni);
-                    for (size_t i = 0; i < x.size(); ++i) x[i] = std::sin(double(i) * 0.27 + rows + ni);
-                    const size_t out_n = size_t(rows) * size_t(no);
-                    std::vector<float> init(out_n + kPad, NAN);
-                    for (int k = 0; k < kPad; ++k) init[out_n + size_t(k)] = kGuard;
-                    Dev dx(x.size() * 4), dy_idx(init.size() * 4), dy_ref(out_n * 4);
-                    dx.put(x.data(), x.size() * 4);
-                    for (int bf = 0; bf < 2; ++bf) {
-                        dy_idx.put(init.data(), init.size() * 4);
-                        dy_ref.put(init.data(), out_n * 4);
-                        if (bf) {
-                            p::gemv_bf16_indexed(static_cast<uint16_t*>(dwbf.ptr), d_rids.i32(), dx.f(), dy_idx.f(),
-                                                 ni, no, rows, stream);
-                            p::gemv_bf16(static_cast<uint16_t*>(dwbf_g.ptr), dx.f(), dy_ref.f(), ni, no, no, rows,
-                                         stream);
-                        } else {
-                            p::gemv_f32_indexed(dwf.f(), d_rids.i32(), dx.f(), dy_idx.f(), ni, no, rows, stream);
-                            p::gemv_f32(dwf_g.f(), dx.f(), dy_ref.f(), ni, no, no, rows, stream);
-                        }
-                        ck(g::stream_synchronize(stream));
-                        auto got = dy_idx.read(init.size());
-                        auto ref = dy_ref.read(out_n);
-                        for (int k = 0; k < kPad; ++k) fails += (got[out_n + size_t(k)] != kGuard);
-                        if (std::memcmp(got.data(), ref.data(), out_n * sizeof(float)) != 0) ++fails;
-                        const auto& wr = bf ? wf_bf : wf;
-                        for (int r = 0; r < rows; ++r) {
-                            for (int o = 0; o < no; ++o) {
-                                double sum = 0.0;
-                                const int src = rids[size_t(o)];
-                                for (int i = 0; i < ni; ++i)
-                                    sum += double(wr[size_t(src) * ni + i]) * x[size_t(r) * ni + i];
-                                fails += !near(got[size_t(r) * no + o], sum);
-                            }
-                        }
-                    }
+    // Vectorized poly_gemv_v4 shapes (Inkling router 2304->128, sink 2304->24, k_dyn/v_dyn 2304->32, odd no=13)
+    struct GemvCase { int ni, no, group, rows; };
+    for (GemvCase c : {GemvCase{2304, 128, 128, 1}, GemvCase{2304, 24, 24, 1}, GemvCase{2304, 32, 32, 1},
+                       GemvCase{2304, 13, 13, 1}, GemvCase{2304, 128, 32, 3}, GemvCase{2304, 24, 8, 3}}) {
+        const int ng = c.no / c.group;
+        std::vector<float> x(size_t(c.rows) * ng * c.ni), w(size_t(c.no) * c.ni);
+        for (size_t i = 0; i < x.size(); ++i) x[i] = std::sin(double(i) * .37);
+        for (size_t i = 0; i < w.size(); ++i) w[i] = std::cos(double(i) * .21) * .03;
+        Dev dx(x.size() * 4), dw(w.size() * 4), dy(size_t(c.rows) * c.no * 4);
+        dx.put(x.data(), x.size() * 4);
+        for (int bf = 0; bf < 2; ++bf) {
+            std::vector<float> weights = w;
+            if (bf) {
+                std::vector<uint16_t> bits(w.size());
+                for (size_t i = 0; i < w.size(); ++i) {
+                    uint32_t v; std::memcpy(&v, &w[i], 4);
+                    bits[i] = uint16_t(v >> 16);
+                    v &= 0xffff0000u;
+                    std::memcpy(&weights[i], &v, 4);
                 }
+                dw.put(bits.data(), bits.size() * 2);
+                p::gemv_bf16(static_cast<uint16_t*>(dw.ptr), dx.f(), dy.f(), c.ni, c.no, c.group, c.rows, stream);
+            } else {
+                dw.put(w.data(), w.size() * 4);
+                p::gemv_f32(dw.f(), dx.f(), dy.f(), c.ni, c.no, c.group, c.rows, stream);
             }
-        }
-        g::metal::set_optimize(true);
-
-        // likeliest_remap & likeliest_rows_remap: high-ID remap, unsorted vocab tie-breaking preservation, null remap
-        const int n_log = 1029, n_rows = 5;
-        std::vector<int32_t> vocab(static_cast<size_t>(n_log));
-        for (int i = 0; i < n_log; ++i) vocab[size_t(i)] = 248000 - i * 17;  // strictly descending high IDs!
-        vocab[3] = 248044;
-        vocab[517] = 7;
-        Dev d_vocab(size_t(n_log) * sizeof(int32_t));
-        d_vocab.put(vocab.data(), size_t(n_log) * sizeof(int32_t));
-
-        std::vector<float> logits(size_t(n_rows) * n_log, -5.0f);
-        // Row 0: tie between draft index 3 (vocab[3]=248044) and draft index 517 (vocab[517]=7); must pick draft index 3!
-        logits[3] = 9.25f;
-        logits[517] = 9.25f;
-        // Row 1: distinct winner at last index n_log - 1
-        logits[size_t(1) * n_log + (n_log - 1)] = 11.5f;
-        // Row 2: distinct winner at index 0
-        logits[size_t(2) * n_log + 0] = 8.0f;
-        // Row 3: multi-way tie across SIMD groups (indices 41, 319, 999); must pick index 41!
-        logits[size_t(3) * n_log + 41] = 6.5f;
-        logits[size_t(3) * n_log + 319] = 6.5f;
-        logits[size_t(3) * n_log + 999] = 6.5f;
-        // Row 4: all negative, winner at index 700
-        logits[size_t(4) * n_log + 700] = -0.25f;
-
-        const int expected_idx[n_rows] = {3, n_log - 1, 0, 41, 700};
-        Dev d_logits(logits.size() * 4);
-        d_logits.put(logits.data(), logits.size() * 4);
-        Dev d_out1(sizeof(p::Likeliest)), d_outm(size_t(n_rows) * sizeof(p::Likeliest));
-        Dev d_out1_null(sizeof(p::Likeliest)), d_outm_null(size_t(n_rows) * sizeof(p::Likeliest));
-
-        p::likeliest_remap(d_logits.f(), n_log, d_vocab.i32(), static_cast<p::Likeliest*>(d_out1.ptr), stream);
-        p::likeliest_rows_remap(d_logits.f(), n_log, n_rows, d_vocab.i32(), static_cast<p::Likeliest*>(d_outm.ptr),
-                                stream);
-        p::likeliest_remap(d_logits.f(), n_log, nullptr, static_cast<p::Likeliest*>(d_out1_null.ptr), stream);
-        p::likeliest_rows_remap(d_logits.f(), n_log, n_rows, nullptr, static_cast<p::Likeliest*>(d_outm_null.ptr),
-                                stream);
-        ck(g::stream_synchronize(stream));
-
-        p::Likeliest out1{}, out1_null{};
-        std::vector<p::Likeliest> outm(static_cast<size_t>(n_rows)), outm_null(static_cast<size_t>(n_rows));
-        ck(g::memcpy_sync(&out1, d_out1.ptr, sizeof(p::Likeliest), g::kDeviceToHost));
-        ck(g::memcpy_sync(&out1_null, d_out1_null.ptr, sizeof(p::Likeliest), g::kDeviceToHost));
-        ck(g::memcpy_sync(outm.data(), d_outm.ptr, size_t(n_rows) * sizeof(p::Likeliest), g::kDeviceToHost));
-        ck(g::memcpy_sync(outm_null.data(), d_outm_null.ptr, size_t(n_rows) * sizeof(p::Likeliest), g::kDeviceToHost));
-
-        auto cpu_prob = [&](int r, int best) {
-            const float* row = logits.data() + size_t(r) * n_log;
-            const float mx = row[best];
-            double s = 0.0;
-            for (int i = 0; i < n_log; ++i)
-                if (row[i] > mx - 20.0f) s += std::exp(double(row[i] - mx));
-            return 1.0 / s;
-        };
-        fails += (out1.token != vocab[size_t(expected_idx[0])]);
-        fails += !near(out1.prob, cpu_prob(0, expected_idx[0]));
-        fails += (out1_null.token != expected_idx[0]);
-        fails += !near(out1_null.prob, cpu_prob(0, expected_idx[0]));
-        for (int r = 0; r < n_rows; ++r) {
-            fails += (outm[size_t(r)].token != vocab[size_t(expected_idx[r])]);
-            fails += !near(outm[size_t(r)].prob, cpu_prob(r, expected_idx[r]));
-            fails += (outm_null[size_t(r)].token != expected_idx[r]);
-            fails += !near(outm_null[size_t(r)].prob, cpu_prob(r, expected_idx[r]));
-        }
-
-        // Large-n odd-stride vectorized poly_likeliest check (n=16387 -> multiple packed_float4 iters + scalar tail,
-        // rows 1 & 3 start on odd float offsets verifying 4-byte packed_float4 alignment safety).
-        {
-            const int big_n = 16387, big_rows = 4;
-            std::vector<float> bl(size_t(big_rows) * big_n, -6.0f);
-            const int exp_big[big_rows] = {16386, 4099, 0, 8193};
-            bl[size_t(0) * big_n + 16386] = 10.25f;
-            bl[size_t(1) * big_n + 4099] = 9.0f;
-            bl[size_t(1) * big_n + 12345] = 9.0f;  // tie across float4 chunks -> must pick 4099
-            bl[size_t(2) * big_n + 0] = 7.5f;
-            bl[size_t(2) * big_n + 16384] = 7.5f;  // tie with tail -> must pick 0
-            bl[size_t(3) * big_n + 8193] = 11.0f;
-            Dev d_bl(bl.size() * 4), d_bo(size_t(big_rows) * sizeof(p::Likeliest));
-            d_bl.put(bl.data(), bl.size() * 4);
-            p::likeliest_rows_remap(d_bl.f(), big_n, big_rows, nullptr, static_cast<p::Likeliest*>(d_bo.ptr), stream);
             ck(g::stream_synchronize(stream));
-            std::vector<p::Likeliest> bo(static_cast<size_t>(big_rows));
-            ck(g::memcpy_sync(bo.data(), d_bo.ptr, size_t(big_rows) * sizeof(p::Likeliest), g::kDeviceToHost));
-            for (int r = 0; r < big_rows; ++r) {
-                const float* row = bl.data() + size_t(r) * big_n;
-                const float mx = row[exp_big[r]];
-                double s = 0.0;
-                for (int i = 0; i < big_n; ++i)
-                    if (row[i] > mx - 20.0f) s += std::exp(double(row[i] - mx));
-                fails += (bo[size_t(r)].token != exp_big[r]);
-                fails += !near(bo[size_t(r)].prob, 1.0 / s);
-            }
+            auto y = dy.read(size_t(c.rows) * c.no);
+            for (int r = 0; r < c.rows; ++r)
+                for (int o = 0; o < c.no; ++o) {
+                    double sum = 0;
+                    for (int i = 0; i < c.ni; ++i)
+                        sum += double(weights[size_t(o) * c.ni + i]) * x[(size_t(r) * ng + o / c.group) * c.ni + i];
+                    fails += !near(y[size_t(r) * c.no + o], sum);
+                }
+        }
+    }
+    // Large-n odd-stride vectorized poly_likeliest check (n=16387 -> multiple packed_float4 iters + scalar tail,
+    // rows 1 & 3 start on odd float offsets verifying 4-byte packed_float4 alignment safety).
+    {
+        const int big_n = 16387, big_rows = 4;
+        std::vector<float> bl(size_t(big_rows) * big_n, -6.0f);
+        const int exp_big[big_rows] = {16386, 4099, 0, 8193};
+        bl[size_t(0) * big_n + 16386] = 10.25f;
+        bl[size_t(1) * big_n + 4099] = 9.0f;
+        bl[size_t(1) * big_n + 12345] = 9.0f;  // tie across float4 chunks -> must pick 4099
+        bl[size_t(2) * big_n + 0] = 7.5f;
+        bl[size_t(2) * big_n + 16384] = 7.5f;  // tie with tail -> must pick 0
+        bl[size_t(3) * big_n + 8193] = 11.0f;
+        Dev d_bl(bl.size() * 4), d_bo(size_t(big_rows) * sizeof(p::Likeliest));
+        d_bl.put(bl.data(), bl.size() * 4);
+        p::likeliest_rows(d_bl.f(), big_n, big_rows, static_cast<p::Likeliest*>(d_bo.ptr), stream);
+        ck(g::stream_synchronize(stream));
+        std::vector<p::Likeliest> bo(static_cast<size_t>(big_rows));
+        ck(g::memcpy_sync(bo.data(), d_bo.ptr, size_t(big_rows) * sizeof(p::Likeliest), g::kDeviceToHost));
+        for (int r = 0; r < big_rows; ++r) {
+            const float* row = bl.data() + size_t(r) * big_n;
+            const float mx = row[exp_big[r]];
+            double s = 0.0;
+            for (int i = 0; i < big_n; ++i)
+                if (row[i] > mx - 20.0f) s += std::exp(double(row[i] - mx));
+            fails += (bo[size_t(r)].token != exp_big[r]);
+            fails += !near(bo[size_t(r)].prob, 1.0 / s);
         }
     }
     // swiglu_clamp_half parity (separate gate & up buffers -> FP16 output, both finite clamp and +inf)

@@ -65,6 +65,26 @@ function setTheme(t, save) {
 const flipTheme = () => setTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark", true);
 $("theme-btn").onclick = flipTheme;
 $("dark-toggle").onclick = flipTheme;
+
+$("cvec-btn").onclick = async () => {
+  const on = !(health.cvec && health.cvec.enabled);
+  try {
+    const r = await fetch("api/cvec", {method: "POST", headers: headers(true), body: JSON.stringify({on})});
+    const b = await r.json().catch(() => ({}));
+    if (r.ok) {
+      health.cvec = b;
+      $("cvec-btn").textContent = on ? "cvec: on" : "cvec: off";
+      $("cvec-btn").title = on ? "Control vector on — click to turn off for all requests"
+                               : "Control vector off — click to turn on";
+      toast("success", on ? "Control vector on" : "Control vector off", "Applies to all requests until changed.");
+    } else {
+      toast("error", "Control vector toggle failed", (b.error && b.error.message) || `HTTP ${r.status}`);
+    }
+  } catch (e) {
+    toast("error", "Control vector toggle failed", "The server did not answer.");
+  }
+};
+
 setTheme(document.documentElement.dataset.theme || "light", false);
 matchMedia("(prefers-color-scheme: dark)").addEventListener("change", (e) => {
   let saved = null;
@@ -132,6 +152,15 @@ let health = {model: "strata", images: false, max_context: 0};
 async function loadHealth() {
   try {
     health = await (await fetch("health")).json();
+    const cvBtn = $("cvec-btn");
+    if (cvBtn) {
+      const cv = health.cvec || {};
+      cvBtn.hidden = !cv.loaded;                       // no vector loaded: no switch at all
+      cvBtn.textContent = cv.enabled ? "cvec: on" : "cvec: off";
+      cvBtn.title = cv.enabled ? "Control vector on — click to turn off for all requests"
+                               : "Control vector off — click to turn on";
+    }
+
     $("tab-btn-images").hidden = !health.image_generation;
     if (location.hash === "#images" && health.image_generation) showTab("images");
     if (tab === "requests") showRequests();

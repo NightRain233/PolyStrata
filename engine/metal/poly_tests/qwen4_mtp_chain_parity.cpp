@@ -69,12 +69,13 @@ int test_mtp_pick_parity(g::Stream s) {
 
         p::q4_mtp_pick(d_logits.as<float>(), nv, d_vmap.as<int32_t>(), d_tok.as<int32_t>(),
                        d_blk.as<p::Likeliest>(), s);
-        p::likeliest_remap(d_logits.as<float>(), nv, d_vmap.as<int32_t>(), d_ref.as<p::Likeliest>(), s);
+        p::likeliest(d_logits.as<float>(), nv, d_ref.as<p::Likeliest>(), s);
         ck(g::stream_synchronize(s));
 
         const int32_t got_tok = d_tok.read<int32_t>(1)[0];
         const p::Likeliest got_blk = d_blk.read<p::Likeliest>(1)[0];
-        const p::Likeliest ref_blk = d_ref.read<p::Likeliest>(1)[0];
+        p::Likeliest ref_blk = d_ref.read<p::Likeliest>(1)[0];
+        ref_blk.token = vmap[(size_t) ref_blk.token];
         const int32_t expect_tok = vmap[4096];
         if (got_tok != expect_tok || got_blk.token != ref_blk.token ||
             std::abs(got_blk.prob - ref_blk.prob) > 1e-6f) {
