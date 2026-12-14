@@ -139,42 +139,6 @@ static void gemv(const void* w, const float* x, float* y, int ni, int no, int gr
         gpu::DeviceProp p{};
         return gpu::get_device_properties(&p, 0) == gpu::kSuccess && std::string_view(p.gcnArchName) == "apple10";
     }();
-    static const bool gemv_wide = [] {
-        const char* v = std::getenv("STRATA_METAL_GEMV_WIDE");
-        return is_a10 && v && std::string_view(v) == "1";
-    }();
-    const bool wide_sg = (no >= 256);
-    const bool wide_r = !wide_sg && (ni >= 512 && aligned);
-    if (gemv_wide && group == no && (ni & 3) == 0 && ni >= 128 && no >= 32 && gpu::metal::optimize() &&
-        (wide_sg || wide_r)) {
-        for (int off = 0; off < rows; off += 8) {
-            const int chunk = std::min(8, rows - off);
-            if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
-                const uint64_t b = (kind ? 2ULL : 4ULL) * uint64_t(ni) * no +
-                                   4ULL * uint64_t(ni) * chunk + 4ULL * uint64_t(no) * chunk;
-                gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode, b, 2ULL * uint64_t(chunk) * ni * no});
-            }
-            BasicArgs ca = a;
-            ca.p[1] = x + size_t(off) * size_t(ni);
-            ca.p[2] = y + size_t(off) * size_t(no);
-            ca.count = uint64_t(chunk);
-            const size_t csizes[3] = {sizes[0], 4ULL * size_t(ni) * size_t(chunk), 4ULL * size_t(no) * size_t(chunk)};
-            if (wide_sg) {
-                const char* kname = chunk == 1 ? "poly_gemv_v4_sg_1" :
-                                    (chunk == 2 ? "poly_gemv_v4_sg_r2" :
-                                    (chunk <= 4 ? "poly_gemv_v4_sg_r4" : "poly_gemv_v4_sg_r8"));
-                launch(kname, ca, stream, {(uint32_t(no) + 3u) / 4u, 1, 1}, 128,
-                       {ca.p, 3, true, nullptr, modes, csizes});
-            } else {
-                const char* kname = chunk == 1 ? "poly_gemv_v4_1" :
-                                    (chunk == 2 ? "poly_gemv_v4_r2" :
-                                    (chunk <= 4 ? "poly_gemv_v4_r4" : "poly_gemv_v4_r8"));
-                launch(kname, ca, stream, {uint32_t(no), 1, 1}, 128,
-                       {ca.p, 3, true, nullptr, modes, csizes});
-            }
-        }
-        return;
-    }
     static const bool m5_decode = [] {
         const char* v = std::getenv("STRATA_METAL_M5_DECODE");
         if (v && *v) return std::string_view(v) == "1";

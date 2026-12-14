@@ -380,10 +380,6 @@ if(STRATA_METAL_POLY)
     set_tests_properties(poly_basic_parity_m5_decode PROPERTIES
       LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120
       ENVIRONMENT "STRATA_METAL_M5_DECODE=1")
-    add_test(NAME poly_basic_parity_gemv_wide COMMAND poly_basic_parity)
-    set_tests_properties(poly_basic_parity_gemv_wide PROPERTIES
-      LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120
-      ENVIRONMENT "STRATA_METAL_GEMV_WIDE=1")
     add_test(NAME poly_mv_parity_m5_decode COMMAND poly_mv_parity)
     set_tests_properties(poly_mv_parity_m5_decode PROPERTIES
       LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120
