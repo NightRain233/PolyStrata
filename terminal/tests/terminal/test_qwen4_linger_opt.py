@@ -483,6 +483,20 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
 
             def dry_run_full(ram_gb: int, *extra: str) -> tuple[str, dict]:
                 env = {**os.environ, "POLYSTRATA_TEST_RAM_GB": str(ram_gb)}
+                for k in (
+                    "STRATA_METAL_IQ3S_K1",
+                    "STRATA_NEON_DOT_ROWS",
+                    "STRATA_METAL_GR_FUSED",
+                    "STRATA_METAL_STAGE_SORT",
+                    "STRATA_METAL_STAGERS",
+                    "STRATA_METAL_MUL_AT",
+                    "STRATA_METAL_ZERO_COPY_RES",
+                    "STRATA_METAL_GDN_CHUNK",
+                    "STRATA_METAL_DQ_CACHE",
+                    "STRATA_METAL_Q4_PREFILL_F16",
+                    "STRATA_METAL_MOE_DQ_MIN_ROWS",
+                ):
+                    env.pop(k, None)
                 proc = subprocess.run(
                     ["bash", str(RUN_QWEN4_SH), "--model", str(model_file), "--cache-dir", str(cache_dir),
                      "--dry-run", *extra],
@@ -603,18 +617,30 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             self.assertNotIn("--swap-adaptive", dry_run(16, "--mode", "multi")["args"])
             self.assertNotIn("--swap-adaptive", dry_run(16, "--mode", "single")["args"])
 
-            # STRATA_METAL_GR_FUSED=1, STRATA_METAL_STAGE_SORT=1, and STRATA_METAL_STAGERS=8 default ON across ALL modes
-            # (all overridable via external env), and --trace / --trace-events opt-in forwards --trace-events cleanly
+            # Verified pure-GPU Metal prefill optimizations (--stage-fit, --moe-agg, and Metal env vars) default ON
+            # across ALL 5 modes (overridable via --no-* or external env); --radix-prefix + config "radix_prefix": true
+            # default ON in agent/coding multi-turn modes (linger, linger-batch2, multi) and OFF in single modes.
             for m in ("linger", "linger-batch2", "multi", "single", "single-lossless"):
                 out_m, cfg_m = dry_run_full(16, "--mode", m)
                 self.assertIn("STRATA_METAL_GR_FUSED=1", out_m, m)
                 self.assertIn("STRATA_METAL_STAGE_SORT=1", out_m, m)
                 self.assertIn("STRATA_METAL_STAGERS=8", out_m, m)
+                self.assertIn("STRATA_METAL_MUL_AT=1", out_m, m)
+                self.assertIn("STRATA_METAL_ZERO_COPY_RES=1", out_m, m)
+                self.assertIn("STRATA_METAL_GDN_CHUNK=1", out_m, m)
+                self.assertIn("STRATA_METAL_DQ_CACHE=1", out_m, m)
+                self.assertIn("STRATA_METAL_Q4_PREFILL_F16=1", out_m, m)
+                self.assertNotIn("STRATA_METAL_MOE_DQ_MIN_ROWS", out_m, m)
                 self.assertNotIn("--trace-events", cfg_m["args"], m)
                 self.assertNotIn("--stage-mib", cfg_m["args"], m)
-                self.assertNotIn("--stage-fit", cfg_m["args"], m)
-                self.assertNotIn("--moe-agg", cfg_m["args"], m)
-                self.assertNotIn("--radix-prefix", cfg_m["args"], m)
+                self.assertIn("--stage-fit", cfg_m["args"], m)
+                self.assertIn("--moe-agg", cfg_m["args"], m)
+                if m in ("linger", "linger-batch2", "multi"):
+                    self.assertIn("--radix-prefix", cfg_m["args"], m)
+                    self.assertIs(cfg_m.get("radix_prefix"), True, m)
+                else:
+                    self.assertNotIn("--radix-prefix", cfg_m["args"], m)
+                    self.assertNotIn("radix_prefix", cfg_m, m)
 
             out_linger, cfg_linger_def = dry_run_full(16, "--mode", "linger")
             self.assertIn("STRATA_METAL_STAGE_SORT=1", out_linger)
@@ -633,6 +659,11 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                 "STRATA_METAL_GR_FUSED": "0",
                 "STRATA_METAL_STAGE_SORT": "0",
                 "STRATA_METAL_STAGERS": "4",
+                "STRATA_METAL_MUL_AT": "0",
+                "STRATA_METAL_ZERO_COPY_RES": "0",
+                "STRATA_METAL_GDN_CHUNK": "0",
+                "STRATA_METAL_DQ_CACHE": "0",
+                "STRATA_METAL_Q4_PREFILL_F16": "0",
             }
             proc_gr0 = subprocess.run(
                 ["bash", str(RUN_QWEN4_SH), "--model", str(model_file), "--cache-dir", str(cache_dir),
@@ -642,33 +673,48 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             self.assertIn("STRATA_METAL_GR_FUSED=0", proc_gr0.stdout)
             self.assertIn("STRATA_METAL_STAGE_SORT=0", proc_gr0.stdout)
             self.assertIn("STRATA_METAL_STAGERS=4", proc_gr0.stdout)
+            self.assertIn("STRATA_METAL_MUL_AT=0", proc_gr0.stdout)
+            self.assertIn("STRATA_METAL_ZERO_COPY_RES=0", proc_gr0.stdout)
+            self.assertIn("STRATA_METAL_GDN_CHUNK=0", proc_gr0.stdout)
+            self.assertIn("STRATA_METAL_DQ_CACHE=0", proc_gr0.stdout)
+            self.assertIn("STRATA_METAL_Q4_PREFILL_F16=0", proc_gr0.stdout)
             marker = "Config JSON ("
             idx = proc_gr0.stdout.index(marker)
             cfg_tr = json.loads(proc_gr0.stdout[proc_gr0.stdout.index("\n", idx) + 1:].strip())
             self.assertIn("--trace-events", cfg_tr["args"])
 
-            # --stage-mib, --stage-fit, mutual exclusion, and --prefill-bias-max (0 or 32..1048576)
+            # --stage-mib replaces default --stage-fit; explicit --no-* opt-outs and --radix-prefix opt-in work cleanly
             cfg_smib = dry_run(16, "--mode", "multi", "--stage-mib", "384")
             self.assertEqual(P.flag_value(cfg_smib["args"], "--stage-mib"), "384")
             self.assertNotIn("--stage-fit", cfg_smib["args"])
+            self.assertIn("--moe-agg", cfg_smib["args"])
+            self.assertIn("--radix-prefix", cfg_smib["args"])
+            self.assertIs(cfg_smib.get("radix_prefix"), True)
 
-            cfg_sfit = dry_run(16, "--mode", "linger", "--stage-fit")
-            self.assertIn("--stage-fit", cfg_sfit["args"])
-            self.assertNotIn("--stage-mib", cfg_sfit["args"])
-            self.assertNotIn("--moe-agg", cfg_sfit["args"])
+            cfg_no_all = dry_run(16, "--mode", "linger", "--no-stage-fit", "--no-moe-agg", "--no-radix-prefix")
+            self.assertNotIn("--stage-fit", cfg_no_all["args"])
+            self.assertNotIn("--stage-mib", cfg_no_all["args"])
+            self.assertNotIn("--moe-agg", cfg_no_all["args"])
+            self.assertNotIn("--radix-prefix", cfg_no_all["args"])
+            self.assertNotIn("radix_prefix", cfg_no_all)
 
-            cfg_agg = dry_run(16, "--mode", "linger", "--stage-fit", "--moe-agg")
-            self.assertIn("--stage-fit", cfg_agg["args"])
-            self.assertIn("--moe-agg", cfg_agg["args"])
+            cfg_multi_no_radix = dry_run(16, "--mode", "multi", "--no-radix-prefix")
+            self.assertNotIn("--radix-prefix", cfg_multi_no_radix["args"])
+            self.assertNotIn("radix_prefix", cfg_multi_no_radix)
+            self.assertIn("--stage-fit", cfg_multi_no_radix["args"])
+            self.assertIn("--moe-agg", cfg_multi_no_radix["args"])
 
-            cfg_agg_only = dry_run(16, "--mode", "single", "--moe-agg")
-            self.assertIn("--moe-agg", cfg_agg_only["args"])
-            self.assertNotIn("--stage-fit", cfg_agg_only["args"])
-            self.assertNotIn("--radix-prefix", cfg_agg_only["args"])
+            cfg_sfit_only = dry_run(16, "--mode", "linger", "--stage-fit", "--no-moe-agg")
+            self.assertIn("--stage-fit", cfg_sfit_only["args"])
+            self.assertNotIn("--stage-mib", cfg_sfit_only["args"])
+            self.assertNotIn("--moe-agg", cfg_sfit_only["args"])
 
-            cfg_radix = dry_run(16, "--mode", "linger", "--radix-prefix")
-            self.assertIn("--radix-prefix", cfg_radix["args"])
-            self.assertNotIn("--moe-agg", cfg_radix["args"])
+            for single_mode in ("single", "single-lossless"):
+                cfg_s_radix = dry_run(16, "--mode", single_mode, "--radix-prefix")
+                self.assertIn("--radix-prefix", cfg_s_radix["args"], single_mode)
+                self.assertIs(cfg_s_radix.get("radix_prefix"), True, single_mode)
+                self.assertIn("--stage-fit", cfg_s_radix["args"], single_mode)
+                self.assertIn("--moe-agg", cfg_s_radix["args"], single_mode)
 
             cfg_pbm0 = dry_run(16, "--mode", "linger", "--prefill-bias-max", "0")
             self.assertEqual(P.flag_value(cfg_pbm0["args"], "--prefill-cache-bias-max"), "0")

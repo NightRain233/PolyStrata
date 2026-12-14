@@ -38,9 +38,9 @@ SNAP_DTYPE_OVERRIDE=""
 PLE_MODE_OVERRIDE=""
 PROMPT_BATCH_OVERRIDE=""
 STAGE_MIB_OVERRIDE=""
-USE_STAGE_FIT="0"
-USE_MOE_AGG="0"
-USE_RADIX_PREFIX="0"
+USE_STAGE_FIT=""
+USE_MOE_AGG="1"
+USE_RADIX_PREFIX=""
 WINDOW_OVERRIDE=""
 DFLASH2_INPUT=""
 MMPROJ_INPUT=""
@@ -90,10 +90,13 @@ usage() {
   --ple-direct               显式启用 --ple-direct（<32 GB 默认开启，>=32 GB 默认使用 --ple-mmap）
   --ple-mmap                 显式启用 --ple-mmap（>=32 GB 默认开启）
   --prompt-batch <N>         覆盖 --prompt-batch（<32 GB 默认 256，>=32 GB 默认 1024）
-  --stage-mib <N>            覆盖 --stage-mib（正整数 MiB，不可与 --stage-fit 同时使用）
-  --stage-fit                显式启用 Metal 整层冷专家 staging 自适应扩容（透传 --stage-fit，不可与 --stage-mib 同时使用）
-  --moe-agg                  显式启用 Metal 整层跨包聚合流式 MoE（透传 --moe-agg，默认关闭）
-  --radix-prefix             显式启用跨轮次动态 Radix 前缀分叉点检查点与多断点复用（透传 --radix-prefix，默认关闭）
+  --stage-mib <N>            覆盖 --stage-mib（正整数 MiB，自动替代默认 --stage-fit；不可与显式 --stage-fit 同时使用）
+  --stage-fit                显式启用 Metal 整层冷专家 staging 自适应扩容（默认开启；可用 --no-stage-fit 关闭）
+  --no-stage-fit             关闭默认开启的 --stage-fit
+  --moe-agg                  显式启用 Metal 整层跨包聚合流式 MoE（默认开启；可用 --no-moe-agg 关闭）
+  --no-moe-agg               关闭默认开启的 --moe-agg
+  --radix-prefix             显式启用跨轮次动态 Radix 前缀分叉点检查点与多断点复用（linger/linger-batch2/multi 默认开启，single/single-lossless 默认关闭）
+  --no-radix-prefix          关闭 --radix-prefix（在所有模式下生效）
   --window <N>               覆盖 --window（<32 GB 默认 2，>=32 GB 默认省略以使用引擎默认 8）
   --basinkv                  即使在 >=48 GB Mac 上也显式启用 BasinKV 稀疏 KV 卸载
   --dflash2 <PATH>           启用 DFlash2 草稿模型（透传 --dflash2 <PATH>；未显式指定 --batch 或 --batch 0 时自动切为单路以释放 7-draft 窗口）
@@ -112,7 +115,7 @@ usage() {
   -h, --help                 显示帮助
 
 说明:
-  * 脚本在所有模式下默认开启 Apple Silicon 加速内核与预填充 staging 环境变量：STRATA_METAL_IQ3S_K1=1、STRATA_NEON_DOT_ROWS=1、STRATA_METAL_GR_FUSED=1、STRATA_METAL_STAGE_SORT=1、STRATA_METAL_STAGERS=8（均可通过外部环境变量覆盖）。
+  * 脚本在所有模式下默认开启经实测验证的 Apple Silicon 纯 GPU 预填充加速（--stage-fit、--moe-agg 及环境变量 STRATA_METAL_IQ3S_K1=1、STRATA_NEON_DOT_ROWS=1、STRATA_METAL_GR_FUSED=1、STRATA_METAL_STAGE_SORT=1、STRATA_METAL_STAGERS=8、STRATA_METAL_MUL_AT=1、STRATA_METAL_ZERO_COPY_RES=1、STRATA_METAL_GDN_CHUNK=1、STRATA_METAL_DQ_CACHE=1、STRATA_METAL_Q4_PREFILL_F16=1），均支持 --no-* 或外部环境变量覆盖；linger / linger-batch2 / multi 模式同时默认开启 --radix-prefix（可用 --no-radix-prefix 关闭）。
   * >=32 GB Mac 自动解除小内存限制：启用 --ple-mmap、--prompt-batch 1024，并省略 --defer-rank 0 与 --window 2（释放默认 8 窗口供 3-draft MTP / 7-draft DFlash2 使用）。
   * 引擎内置 Metal 自动优化保持默认生效：双缓冲异步 staging（STRATA_POLY_STAGE_RING，Metal 默认开启）与 M4+ 自动 SME2 短提示加速（STRATA_METAL_SME_PREFILL=auto，M1–M3 自动关闭）。
   * 所有模式默认开启 effort_position="end"、reasoning_budget_tokens=0（交由 server answer_room 动态为回答预留 25% max_tokens，仍支持 --reasoning-budget <N> 显式设限）与 3-bit 退化工具调用循环保护（STRATA_DEGENERATE_LOOP_GUARD=1）；客户端显式传参始终优先。
@@ -149,8 +152,11 @@ while [ $# -gt 0 ]; do
     --prompt-batch) need_val "$@"; PROMPT_BATCH_OVERRIDE="$2"; shift 2;;
     --stage-mib) need_val "$@"; STAGE_MIB_OVERRIDE="$2"; shift 2;;
     --stage-fit) USE_STAGE_FIT="1"; shift;;
+    --no-stage-fit) USE_STAGE_FIT="0"; shift;;
     --moe-agg) USE_MOE_AGG="1"; shift;;
+    --no-moe-agg) USE_MOE_AGG="0"; shift;;
     --radix-prefix) USE_RADIX_PREFIX="1"; shift;;
+    --no-radix-prefix) USE_RADIX_PREFIX="0"; shift;;
     --window) need_val "$@"; WINDOW_OVERRIDE="$2"; shift 2;;
     --basinkv) FORCE_BASINKV="1"; shift;;
     --dflash2) need_val "$@"; DFLASH2_INPUT="$2"; shift 2;;
@@ -696,16 +702,30 @@ if [ "$USE_SWAP_ADAPTIVE" = "1" ] && [ "$RAM_GB" -le 24 ] && { [ "$MODE" = "ling
   ARGS+=("--swap-adaptive")
 fi
 
-# Opt-in Metal staging buffer sizing overrides
+# Verified Metal prefill optimizations: --stage-fit and --moe-agg default ON across all modes
+# (engine CLI stays opt-in; --stage-mib replaces default --stage-fit, and --no-* cleanly opts out).
 if [ -n "$STAGE_MIB_OVERRIDE" ]; then
   ARGS+=("--stage-mib" "$STAGE_MIB_OVERRIDE")
-elif [ "$USE_STAGE_FIT" = "1" ]; then
+elif [ "$USE_STAGE_FIT" != "0" ]; then
   ARGS+=("--stage-fit")
 fi
 if [ "$USE_MOE_AGG" = "1" ]; then
   ARGS+=("--moe-agg")
 fi
+
+# Dynamic Radix prefix reuse defaults ON for agent/coding multi-turn modes (linger, linger-batch2, multi)
+# and OFF for single / single-lossless, with explicit --radix-prefix / --no-radix-prefix overrides.
 if [ "$USE_RADIX_PREFIX" = "1" ]; then
+  EFFECTIVE_RADIX_PREFIX="1"
+elif [ "$USE_RADIX_PREFIX" = "0" ]; then
+  EFFECTIVE_RADIX_PREFIX="0"
+else
+  case "$MODE" in
+    linger|linger-batch2|multi) EFFECTIVE_RADIX_PREFIX="1" ;;
+    *) EFFECTIVE_RADIX_PREFIX="0" ;;
+  esac
+fi
+if [ "$EFFECTIVE_RADIX_PREFIX" = "1" ]; then
   ARGS+=("--radix-prefix")
 fi
 
@@ -731,12 +751,13 @@ LOG_FILE="$CACHE_DIR/engine-${EFFECTIVE_MODE}-${PORT}.log"
 
 render_config_json() {
   python3 - "$EXE_PATH" "$TERMINAL_DIR" "$TOKENIZER_DIR" "$MODEL_NAME" "$EFFECTIVE_MODE" "$RAM_GB" "$PORT" \
-    "$PARALLEL" "$DECODE_QUANTUM" "$SHARED_PREFIX_MIB" "$PREFIX_DIR" "$LOG_FILE" "$EFFORT_POSITION" \
+    "$PARALLEL" "$DECODE_QUANTUM" "$SHARED_PREFIX_MIB" "$PREFIX_DIR" "$EFFECTIVE_RADIX_PREFIX" \
+    "$LOG_FILE" "$EFFORT_POSITION" \
     "$REASONING_BUDGET" "$DFLASH2_PATH" "$MMPROJ_PATH" "$VISION_EXE" "$MODEL_FILE" \
     "${ARGS[@]}" <<'PY'
 import json, sys
 (exe_path, term_dir, tok_dir, model_name, mode, ram_gb, port,
- parallel, decode_quantum, sp_mib, sp_dir, log_file, effort_pos,
+ parallel, decode_quantum, sp_mib, sp_dir, radix_prefix, log_file, effort_pos,
  budget_toks, dflash2_path, mmproj_path, vision_exe, model_file, *args) = sys.argv[1:]
 cfg = {
     "exe": exe_path,
@@ -761,6 +782,8 @@ if int(parallel) > 0:
 if int(sp_mib) > 0:
     cfg["shared_prefix_mib"] = int(sp_mib)
     cfg["shared_prefix_dir"] = sp_dir
+if int(radix_prefix) > 0:
+    cfg["radix_prefix"] = True
 if dflash2_path:
     cfg["drafting"] = "dflash2"
 if mmproj_path:
@@ -780,11 +803,16 @@ export STRATA_NEON_DOT_ROWS="${STRATA_NEON_DOT_ROWS:-1}"
 export STRATA_METAL_GR_FUSED="${STRATA_METAL_GR_FUSED:-1}"
 export STRATA_METAL_STAGE_SORT="${STRATA_METAL_STAGE_SORT:-1}"
 export STRATA_METAL_STAGERS="${STRATA_METAL_STAGERS:-8}"
+export STRATA_METAL_MUL_AT="${STRATA_METAL_MUL_AT:-1}"
+export STRATA_METAL_ZERO_COPY_RES="${STRATA_METAL_ZERO_COPY_RES:-1}"
+export STRATA_METAL_GDN_CHUNK="${STRATA_METAL_GDN_CHUNK:-1}"
+export STRATA_METAL_DQ_CACHE="${STRATA_METAL_DQ_CACHE:-1}"
+export STRATA_METAL_Q4_PREFILL_F16="${STRATA_METAL_Q4_PREFILL_F16:-1}"
 
 if [ "$DRY_RUN" = "1" ]; then
   echo "=== DRY RUN ==="
   echo "Detected RAM: ${RAM_GB} GiB | Mode: ${EFFECTIVE_MODE}${LINGER_TIER:+ | Tier: ${LINGER_TIER}} | Partial-Cache Opts: ${USE_PARTIAL_OPT}${DFLASH2_PATH:+ | DFlash2: ${DFLASH2_PATH}}${MMPROJ_PATH:+ | MMProj: ${MMPROJ_PATH}}"
-  echo "ENV: STRATA_METAL_IQ3S_K1=$STRATA_METAL_IQ3S_K1 STRATA_NEON_DOT_ROWS=$STRATA_NEON_DOT_ROWS STRATA_METAL_GR_FUSED=$STRATA_METAL_GR_FUSED${STRATA_METAL_STAGE_SORT:+ STRATA_METAL_STAGE_SORT=$STRATA_METAL_STAGE_SORT}${STRATA_METAL_STAGERS:+ STRATA_METAL_STAGERS=$STRATA_METAL_STAGERS}"
+  echo "ENV: STRATA_METAL_IQ3S_K1=$STRATA_METAL_IQ3S_K1 STRATA_NEON_DOT_ROWS=$STRATA_NEON_DOT_ROWS STRATA_METAL_GR_FUSED=$STRATA_METAL_GR_FUSED${STRATA_METAL_STAGE_SORT:+ STRATA_METAL_STAGE_SORT=$STRATA_METAL_STAGE_SORT}${STRATA_METAL_STAGERS:+ STRATA_METAL_STAGERS=$STRATA_METAL_STAGERS} STRATA_METAL_MUL_AT=$STRATA_METAL_MUL_AT STRATA_METAL_ZERO_COPY_RES=$STRATA_METAL_ZERO_COPY_RES STRATA_METAL_GDN_CHUNK=$STRATA_METAL_GDN_CHUNK STRATA_METAL_DQ_CACHE=$STRATA_METAL_DQ_CACHE STRATA_METAL_Q4_PREFILL_F16=$STRATA_METAL_Q4_PREFILL_F16"
   echo "Config JSON ($CFG_FILE):"
   render_config_json
   exit 0
