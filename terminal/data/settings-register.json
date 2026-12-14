@@ -22605,6 +22605,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_DENSE_I8_XCACHE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/quantized.cpp",
+     "line": 302,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "metal/poly",
+   "note": "Alias-safe epoch-guarded X_i8 activation cache inside dq_store() for STRATA_METAL_DENSE_I8 (default on when STRATA_METAL_DENSE_I8 is active; 0/false/off/no disables).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_DF2_FUSE_NEXT",
    "backends": [
     "metal"
@@ -23185,6 +23213,12 @@
    ],
    "reads": [
     {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 4190,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/metal/src/engine/window.cpp",
      "line": 112,
      "backend": "metal",
@@ -23206,8 +23240,8 @@
    "last_commit": "4058aa782b",
    "last_date": "2026-11-17",
    "status": "research",
-   "owner": "metal/engine",
-   "note": "[auto] not documented for users; code default not readable from the call",
+   "owner": "metal/engine, metal/poly",
+   "note": "Metal GDN fusion toggle: =0 disables upstream Metal window.cpp GDN fusion; in poly Qwen4 prefill, 1/on/true/yes enables strided conv4_silu + gates + direct-FP16 gdn_out fusion (inherits STRATA_METAL_PREFILL_FUSE; explicit 0/1 overrides).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -23264,6 +23298,68 @@
    "status": "research",
    "owner": "metal/poly",
    "note": "1: bypasses the Apple10 device gate for STRATA_METAL_GDN_MPP (testing/benchmarking only).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_GDN_MPP_FUSE_NORM",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/recurrent.cpp",
+     "line": 83,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/poly/recurrent.cpp",
+     "line": 85,
+     "backend": "metal",
+     "fn": "env_truthy"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "metal/poly",
+   "note": "Fused Q/K L2 normalization inside poly_gdn_cprep_qk_64 when STRATA_METAL_GDN_MPP=1 (default on; 0 disables for ablation).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_GDN_MPP_STRIP",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/recurrent.cpp",
+     "line": 65,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "metal/poly",
+   "note": "Strip row cap (64..2048, multiple of 64) for STRATA_METAL_GDN_MPP chunked prefill (default 1024 on >=32 GiB Macs, 512 on <=24 GiB Macs).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -23330,6 +23426,34 @@
    "status": "research",
    "owner": "metal/poly",
    "note": "Use 64-K tiled Metal poly_mm GEMM path on Apple9/Apple10 (=0 disables, =1 forces on).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_GEMM_AUTO_TILE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/quantized.cpp",
+     "line": 335,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Apple10 Metal 4 auto tile selection (64x32 / 64x64 / 128x64) in mm_gemm_ex (inherits STRATA_METAL_PREFILL_FUSE; explicit 0/1 overrides).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -24422,6 +24546,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_MM_16X32",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/quantized.cpp",
+     "line": 352,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Metal 16x32x64x2 tile for <=16-row poly_mm launches (inherits STRATA_METAL_PREFILL_FUSE; explicit 0/1 overrides).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_MM_INDEXED",
    "backends": [
     "metal"
@@ -25198,6 +25350,52 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_PREFILL_FUSE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 4192,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 10855,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/poly/quantized.cpp",
+     "line": 330,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/poly/qwen4.cpp",
+     "line": 1463,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Metal Wave 2 prefill fusion bundle (1/on/true/yes enables DEFER_GR, GR_HALF, GR_NO_XN, SAMEX_F16, GDN_FUSE, GEMM_AUTO_TILE, and MM_16X32 unless individually overridden; off by default).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_PROF",
    "backends": [
     "metal"
@@ -25630,6 +25828,90 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_Q4_DEFER_GR",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/qwen4.cpp",
+     "line": 1469,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Metal Qwen4 prefill fusion: defer FFN q4_gr_write into next layer hc_attn gr_read_after_write (inherits STRATA_METAL_PREFILL_FUSE; explicit 0/1 overrides).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_Q4_GR_HALF",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/qwen4.cpp",
+     "line": 1474,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Metal Qwen4 prefill fusion: write FP16 mqx_ directly from GR norm/silu/gate_mean (inherits STRATA_METAL_PREFILL_FUSE; explicit 0/1 overrides).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_Q4_GR_NO_XN",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/qwen4.cpp",
+     "line": 1479,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Metal Qwen4 prefill fusion: skip gr_xn_ FP32 write when STRATA_METAL_Q4_GR_HALF is active (inherits STRATA_METAL_PREFILL_FUSE; explicit 0/1 overrides).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_Q568_K1",
    "backends": [
     "metal"
@@ -25791,6 +26073,34 @@
    "note": "Retired in 0.2.13 (cleanup 4.5, batch A): code removed, the setting is no longer read. Evidence: [checked] Fused router_route dispatch: no faster (T2 GPU 13.035 vs 13.027 ms) and 0.3-0.5% slower end to end on the M5 Max (metal/src/engine/window.cpp:462-465 comment); docs/MAC.md:262 lists it as 'measured no faster' and wrong on an M1 Max (stale routing logits). Not set by launch code.",
    "retire_after": "",
    "retired_in": "0.2.13"
+  },
+  {
+   "name": "STRATA_METAL_SAMEX_F16",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 10854,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Metal prefill quantize_once() FP16 activation reuse across SameX projections (inherits STRATA_METAL_PREFILL_FUSE; explicit 0/1 overrides).",
+   "retire_after": "",
+   "retired_in": ""
   },
   {
    "name": "STRATA_METAL_SAMPLE_STATS",

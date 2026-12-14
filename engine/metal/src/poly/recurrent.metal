@@ -159,3 +159,98 @@ kernel void poly_gdn_out_sigmoid(constant Args& a [[buffer(0)]],uint head [[thre
     float inv=rsqrt(warp_sum(ss)/a.dim+a.eps);
     for(int i=lane;i<a.dim;i+=32) {float z=a.p[6][base+i];a.p[8][base+i]*=inv*a.p[7][i]*(1.0f/(1.0f+exp(-z)));}
 }
+
+struct GdnGatesStridedArgs {
+    device const float* ba_raw;
+    device const float* dt;
+    device const float* a;
+    device float* alpha_out;
+    device float* beta_out;
+    int ba_stride, heads, rows, pad;
+};
+// Reads strided merged [beta | alpha] directly (beta FIRST [0..heads-1], alpha SECOND [heads..2*heads-1]),
+// applying the exact softplus+exp decay and sigmoid gate transform into contiguous alpha_out / beta_out.
+kernel void poly_gdn_gates_strided(constant GdnGatesStridedArgs& a [[buffer(0)]],
+                                   uint i [[thread_position_in_grid]]) {
+    const uint total = uint(a.rows) * uint(a.heads);
+    if (i >= total) return;
+    const uint row = i / uint(a.heads);
+    const uint h = i - row * uint(a.heads);
+    const ulong base = ulong(row) * ulong(a.ba_stride);
+    const float b_raw = a.ba_raw[base + ulong(h)];
+    const float a_raw = a.ba_raw[base + ulong(a.heads) + ulong(h)];
+    const float g = a_raw + a.dt[h];
+    a.alpha_out[i] = exp((g > 20.0f ? g : log(1.0f + exp(g))) * a.a[h]);
+    a.beta_out[i] = 1.0f / (1.0f + exp(-b_raw));
+}
+
+struct GdnOutStridedArgs {
+    device const float* z;
+    device const float* norm;
+    device float* out_f32;
+    device half* out_f16;
+    int z_stride, dim, heads, rows;
+    float eps;
+    int write_f32;
+};
+// Vectorized float4/half4 strided sigmoid-gated RMSNorm output (dim <= 256, dim % 4 == 0, z_stride % 4 == 0):
+// loads out_f32 once into registers, emits FP16 directly to out_f16 (and skips FP32 writeback when write_f32 == 0).
+kernel void poly_gdn_out_sigmoid_strided_vec4(constant GdnOutStridedArgs& a [[buffer(0)]],
+                                              uint tg [[threadgroup_position_in_grid]],
+                                              uint nt [[threads_per_threadgroup]],
+                                              uint sg [[simdgroup_index_in_threadgroup]],
+                                              uint lane [[thread_index_in_simdgroup]]) {
+    const uint head = tg * (nt >> 5) + sg;
+    if (head >= uint(a.rows) * uint(a.heads)) return;
+    const uint row = head / uint(a.heads);
+    const uint h = head - row * uint(a.heads);
+    const ulong base4 = (ulong(head) * ulong(a.dim)) >> 2;
+    const ulong z_base4 = (ulong(row) * ulong(a.z_stride) + ulong(h) * ulong(a.dim)) >> 2;
+    const int dim4 = a.dim >> 2;
+    device float4* out4 = reinterpret_cast<device float4*>(a.out_f32) + base4;
+    device const float4* z4 = reinterpret_cast<device const float4*>(a.z) + z_base4;
+    device const float4* n4 = reinterpret_cast<device const float4*>(a.norm);
+    device half4* out_h4 = a.out_f16 ? (reinterpret_cast<device half4*>(a.out_f16) + base4) : nullptr;
+
+    float4 v_reg[2];
+    float ss = 0.0f;
+    int cnt = 0;
+    for (int i4 = int(lane); i4 < dim4; i4 += 32) {
+        const float4 v = out4[i4];
+        v_reg[cnt++] = v;
+        ss += dot(v, v);
+    }
+    const float inv = rsqrt(warp_sum(ss) / float(a.dim) + a.eps);
+    cnt = 0;
+    for (int i4 = int(lane); i4 < dim4; i4 += 32) {
+        const float4 zv = z4[i4];
+        const float4 val = v_reg[cnt++] * (inv * n4[i4] * (1.0f / (1.0f + exp(-zv))));
+        if (out_h4) out_h4[i4] = half4(val);
+        if (a.write_f32) out4[i4] = val;
+    }
+}
+// Scalar fallback when z_stride % 4 != 0 or pointers are not 16B/8B aligned.
+kernel void poly_gdn_out_sigmoid_strided(constant GdnOutStridedArgs& a [[buffer(0)]],
+                                         uint tg [[threadgroup_position_in_grid]],
+                                         uint nt [[threads_per_threadgroup]],
+                                         uint sg [[simdgroup_index_in_threadgroup]],
+                                         uint lane [[thread_index_in_simdgroup]]) {
+    const uint head = tg * (nt >> 5) + sg;
+    if (head >= uint(a.rows) * uint(a.heads)) return;
+    const uint row = head / uint(a.heads);
+    const uint h = head - row * uint(a.heads);
+    const ulong base = ulong(head) * ulong(a.dim);
+    const ulong z_base = ulong(row) * ulong(a.z_stride) + ulong(h) * ulong(a.dim);
+    float ss = 0.0f;
+    for (int i = int(lane); i < a.dim; i += 32) {
+        const float v = a.out_f32[base + ulong(i)];
+        ss += v * v;
+    }
+    const float inv = rsqrt(warp_sum(ss) / float(a.dim) + a.eps);
+    for (int i = int(lane); i < a.dim; i += 32) {
+        const float zv = a.z[z_base + ulong(i)];
+        const float val = a.out_f32[base + ulong(i)] * (inv * a.norm[i] * (1.0f / (1.0f + exp(-zv))));
+        if (a.out_f16) a.out_f16[base + ulong(i)] = half(val);
+        if (a.write_f32) a.out_f32[base + ulong(i)] = val;
+    }
+}

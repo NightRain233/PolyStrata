@@ -110,6 +110,96 @@ void q4_gr_norm_quant(const float* r, const float* w_norm, float* xn, void* xq,
         {refs, xq ? 4u : 3u, true, nullptr, modes, sizes});
 }
 
+void q4_gr_norm_half(const float* r, const float* w_norm, float* xn, void* mq,
+                     int n_embd, int hc, int rows, float eps, void* stream, float* inv) {
+    if (rows <= 0 || n_embd <= 0) return;
+    if (!mq || (!inv && !xn))
+        throw std::invalid_argument("q4_gr_norm_half: mq (and xn when inv==nullptr) must be non-null");
+    Q4Args a;
+    a.p[0] = r;
+    a.p[3] = w_norm;
+    a.p[4] = xn;
+    a.p[5] = mq;
+    a.p[6] = inv;
+    a.n[0] = n_embd;
+    a.n[1] = hc;
+    a.f[0] = eps;
+
+    const size_t hc_rows = size_t(rows) * size_t(hc);
+    const void* refs[4] = {r, w_norm, inv ? mq : static_cast<const void*>(xn), inv ? static_cast<const void*>(inv) : mq};
+    const gpu::metal::Access modes[4] = {gpu::metal::Access::R, gpu::metal::Access::R,
+                                         gpu::metal::Access::W, gpu::metal::Access::W};
+    const size_t sizes[4] = {
+        4ULL * hc_rows * size_t(n_embd),
+        4ULL * size_t(hc) * size_t(n_embd),
+        inv ? (2ULL * hc_rows * size_t(n_embd)) : (4ULL * hc_rows * size_t(n_embd)),
+        inv ? (4ULL * hc_rows) : (2ULL * hc_rows * size_t(n_embd)),
+    };
+    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+        const uint64_t b = sizes[0] + sizes[1] + sizes[2] + sizes[3];
+        gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem, b, 4ULL * hc_rows * uint64_t(n_embd)});
+    }
+    const bool aligned16 = ((uintptr_t(r) | uintptr_t(w_norm) | (inv ? 0u : uintptr_t(xn))) & 15u) == 0u;
+    const bool aligned_h = (uintptr_t(mq) & 7u) == 0u;
+    if ((n_embd & 3) == 0 && aligned16 && aligned_h) {
+        run(inv ? "q4_gr_norm_half_vec4_0_1" : "q4_gr_norm_half_vec4_0_0", a, stream, {uint32_t(rows * hc), 1, 1}, 256,
+            {refs, 4u, true, nullptr, modes, sizes});
+        return;
+    }
+    run(inv ? "q4_gr_norm_half_0_1" : "q4_gr_norm_half_0_0", a, stream, {uint32_t(rows * hc), 1, 1}, 256,
+        {refs, 4u, true, nullptr, modes, sizes});
+}
+
+void q4_gr_write_norm_half(float* r, const float* block_out, const float* prev_inject,
+                           const float* w_norm, float* xn, void* mq,
+                           int n_embd, int hc, int rows, float eps, void* stream, float* inv) {
+    if (rows <= 0 || n_embd <= 0) return;
+    if (!mq || (!inv && !xn))
+        throw std::invalid_argument("q4_gr_write_norm_half: mq (and xn when inv==nullptr) must be non-null");
+    Q4Args a;
+    a.p[0] = r;
+    a.p[1] = block_out;
+    a.p[2] = prev_inject;
+    a.p[3] = w_norm;
+    a.p[4] = xn;
+    a.p[5] = mq;
+    a.p[6] = inv;
+    a.n[0] = n_embd;
+    a.n[1] = hc;
+    a.f[0] = eps;
+
+    const size_t hc_rows = size_t(rows) * size_t(hc);
+    const void* refs[6] = {
+        r, block_out, prev_inject, w_norm,
+        inv ? mq : static_cast<const void*>(xn),
+        inv ? static_cast<const void*>(inv) : mq,
+    };
+    const gpu::metal::Access modes[6] = {gpu::metal::Access::RW, gpu::metal::Access::R, gpu::metal::Access::R,
+                                         gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::W};
+    const size_t sizes[6] = {
+        4ULL * hc_rows * size_t(n_embd),
+        4ULL * size_t(rows) * size_t(n_embd),
+        4ULL * hc_rows,
+        4ULL * size_t(hc) * size_t(n_embd),
+        inv ? (2ULL * hc_rows * size_t(n_embd)) : (4ULL * hc_rows * size_t(n_embd)),
+        inv ? (4ULL * hc_rows) : (2ULL * hc_rows * size_t(n_embd)),
+    };
+    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+        const uint64_t b = 2ULL * sizes[0] + sizes[1] + sizes[2] + sizes[3] + sizes[4] + sizes[5];
+        gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem, b, 6ULL * hc_rows * uint64_t(n_embd)});
+    }
+    const bool aligned16 =
+        ((uintptr_t(r) | uintptr_t(block_out) | uintptr_t(w_norm) | (inv ? 0u : uintptr_t(xn))) & 15u) == 0u;
+    const bool aligned_h = (uintptr_t(mq) & 7u) == 0u;
+    if ((n_embd & 3) == 0 && aligned16 && aligned_h) {
+        run(inv ? "q4_gr_norm_half_vec4_1_1" : "q4_gr_norm_half_vec4_1_0", a, stream, {uint32_t(rows * hc), 1, 1}, 256,
+            {refs, 6u, true, nullptr, modes, sizes});
+        return;
+    }
+    run(inv ? "q4_gr_norm_half_1_1" : "q4_gr_norm_half_1_0", a, stream, {uint32_t(rows * hc), 1, 1}, 256,
+        {refs, 6u, true, nullptr, modes, sizes});
+}
+
 void q4_gr_write(float* r, const float* block_out, const float* inject,
                  int n_embd, int hc, int rows, void* stream) {
     if (rows <= 0) return;
@@ -214,6 +304,62 @@ void q4_gr_silu_quant(float* lo, void* lo_xq, int hc_lr, int hc, int rows, void*
         {refs, lo_xq ? 2u : 1u, true, nullptr, modes, sizes});
 }
 
+void q4_gr_split_silu_half(const float* lo_inj, float* lo, void* lo_half, float* inject,
+                           int hc_lr, int hc, int rows, void* stream) {
+    if (rows <= 0) return;
+    if (!lo_half) {
+        q4_gr_split_silu_quant(lo_inj, lo, nullptr, inject, hc_lr, hc, rows, stream);
+        return;
+    }
+    Q4Args a;
+    a.p[0] = lo_inj;
+    a.p[1] = lo;
+    a.p[3] = inject;
+    a.p[4] = lo_half;
+    a.n[0] = hc_lr;
+    a.n[1] = hc;
+
+    if (inject) {
+        const void* refs[4] = {lo_inj, lo, inject, lo_half};
+        const gpu::metal::Access modes[4] = {gpu::metal::Access::R, gpu::metal::Access::W,
+                                             gpu::metal::Access::W, gpu::metal::Access::W};
+        const size_t sizes[4] = {4ULL * size_t(rows) * size_t(hc_lr + hc),
+                                 4ULL * size_t(rows) * size_t(hc_lr),
+                                 4ULL * size_t(rows) * size_t(hc),
+                                 2ULL * size_t(rows) * size_t(hc_lr)};
+        run("q4_gr_silu_1_0_h", a, stream, {uint32_t(rows), 1, 1}, 256,
+            {refs, 4u, true, nullptr, modes, sizes});
+    } else {
+        const void* refs[3] = {lo_inj, lo, lo_half};
+        const gpu::metal::Access modes[3] = {gpu::metal::Access::R, gpu::metal::Access::W,
+                                             gpu::metal::Access::W};
+        const size_t sizes[3] = {4ULL * size_t(rows) * size_t(hc_lr + hc),
+                                 4ULL * size_t(rows) * size_t(hc_lr),
+                                 2ULL * size_t(rows) * size_t(hc_lr)};
+        run("q4_gr_silu_1_0_h", a, stream, {uint32_t(rows), 1, 1}, 256,
+            {refs, 3u, true, nullptr, modes, sizes});
+    }
+}
+
+void q4_gr_silu_half(float* lo, void* lo_half, int hc_lr, int hc, int rows, void* stream) {
+    if (rows <= 0) return;
+    if (!lo_half) {
+        q4_gr_silu_quant(lo, nullptr, hc_lr, hc, rows, stream);
+        return;
+    }
+    Q4Args a;
+    a.p[1] = lo;
+    a.p[4] = lo_half;
+    a.n[0] = hc_lr;
+    a.n[1] = hc;
+
+    const void* refs[2] = {lo, lo_half};
+    const gpu::metal::Access modes[2] = {gpu::metal::Access::RW, gpu::metal::Access::W};
+    const size_t sizes[2] = {4ULL * size_t(rows) * size_t(hc_lr), 2ULL * size_t(rows) * size_t(hc_lr)};
+    run("q4_gr_silu_0_0_h", a, stream, {uint32_t(rows), 1, 1}, 256,
+        {refs, 2u, true, nullptr, modes, sizes});
+}
+
 void q4_gr_gate_mean_quant(const float* xn, const float* gate, float* mixed, void* mixed_xq,
                            int n_embd, int hc, int rows, void* stream) {
     if (rows <= 0 || n_embd <= 0) return;
@@ -252,6 +398,114 @@ void q4_gr_gate_mean_quant(const float* xn, const float* gate, float* mixed, voi
     const char* name = mixed_xq ? (hc == 4 ? "q4_gr_gate_mean_1_4" : "q4_gr_gate_mean_1_0")
                                 : (hc == 4 ? "q4_gr_gate_mean_0_4" : "q4_gr_gate_mean_0_0");
     run(name, a, stream, {uint32_t(rows), 1, 1}, 256, {a.p, mixed_xq ? 4u : 3u, true, nullptr, modes, sizes});
+}
+
+void q4_gr_gate_mean_half(const float* xn, const float* gate, float* mixed, void* mixed_half,
+                          int n_embd, int hc, int rows, void* stream) {
+    if (rows <= 0 || n_embd <= 0) return;
+    if (!mixed_half) {
+        q4_gr_gate_mean_quant(xn, gate, mixed, nullptr, n_embd, hc, rows, stream);
+        return;
+    }
+    Q4Args a;
+    a.p[0] = xn;
+    a.p[1] = gate;
+    a.p[2] = mixed;
+    a.p[3] = mixed_half;
+    a.n[0] = n_embd;
+    a.n[1] = hc;
+
+    const gpu::metal::Access modes[4] = {gpu::metal::Access::R, gpu::metal::Access::R,
+                                         gpu::metal::Access::W, gpu::metal::Access::W};
+    const size_t sizes[4] = {4ULL * size_t(rows) * size_t(hc) * size_t(n_embd),
+                             4ULL * size_t(rows) * size_t(hc) * size_t(n_embd),
+                             4ULL * size_t(rows) * size_t(n_embd),
+                             2ULL * size_t(rows) * size_t(n_embd)};
+    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+        const uint64_t b = sizes[0] + sizes[1] + sizes[2] + sizes[3];
+        const uint64_t fl = (3ULL * uint64_t(hc) + 1ULL) * uint64_t(rows) * uint64_t(n_embd);
+        gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem, b, fl});
+    }
+    const bool aligned16 = ((uintptr_t(xn) | uintptr_t(gate) | uintptr_t(mixed)) & 15u) == 0u;
+    const bool aligned_h = (uintptr_t(mixed_half) & 7u) == 0u;
+    if ((n_embd & 3) == 0 && aligned16 && aligned_h) {
+        const uint32_t n_embd4 = uint32_t(n_embd >> 2);
+        const uint32_t threads = (n_embd4 <= 64u) ? 64u : ((n_embd4 <= 128u) ? 128u : 256u);
+        const char* name = (hc == 4) ? "q4_gr_gate_mean_vec4_half_4" : "q4_gr_gate_mean_vec4_half_0";
+        run(name, a, stream, {grid_div(size_t(n_embd4), threads), uint32_t(rows), 1}, threads,
+            {a.p, 4u, true, nullptr, modes, sizes});
+        return;
+    }
+    const char* name = (hc == 4) ? "q4_gr_gate_mean_half_4" : "q4_gr_gate_mean_half_0";
+    run(name, a, stream, {uint32_t(rows), 1, 1}, 256, {a.p, 4u, true, nullptr, modes, sizes});
+}
+
+namespace {
+void launch_gr_gate_mean_r(const float* r, const float* inv, const float* w_norm, const float* gate,
+                           float* mixed, void* mixed_xq, void* mixed_half,
+                           int n_embd, int hc, int rows, void* stream) {
+    if (rows <= 0 || n_embd <= 0) return;
+    if (hc != 4) throw std::invalid_argument("q4_gr_gate_mean_r: requires hc == 4");
+    if (mixed_xq && mixed_half)
+        throw std::invalid_argument("q4_gr_gate_mean_r: mixed_xq and mixed_half cannot both be non-null");
+    if (mixed_xq && (n_embd % 32 != 0))
+        throw std::invalid_argument("q4_gr_gate_mean_r: quantized path requires n_embd % 32 == 0");
+
+    Q4Args a;
+    a.p[0] = r;
+    a.p[1] = inv;
+    a.p[2] = w_norm;
+    a.p[3] = gate;
+    a.p[4] = mixed;
+    a.p[5] = mixed_xq;
+    a.p[6] = mixed_half;
+    a.n[0] = n_embd;
+    a.n[1] = hc;
+
+    const void* extra = mixed_half ? mixed_half : mixed_xq;
+    const void* refs[6] = {r, inv, w_norm, gate, mixed, extra};
+    const gpu::metal::Access modes[6] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+                                         gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::W};
+    const size_t extra_b = mixed_half ? (2ULL * size_t(rows) * size_t(n_embd))
+                                      : (mixed_xq ? q8_bytes(n_embd, rows) : 0ULL);
+    const size_t sizes[6] = {4ULL * size_t(rows) * 4ULL * size_t(n_embd),
+                             4ULL * size_t(rows) * 4ULL,
+                             4ULL * 4ULL * size_t(n_embd),
+                             4ULL * size_t(rows) * 4ULL * size_t(n_embd),
+                             4ULL * size_t(rows) * size_t(n_embd),
+                             extra_b};
+    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+        const uint64_t b = sizes[0] + sizes[1] + sizes[2] + sizes[3] + sizes[4] + sizes[5];
+        const uint64_t fl = (5ULL * 4ULL + 1ULL) * uint64_t(rows) * uint64_t(n_embd);
+        gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem, b, fl});
+    }
+    const uint32_t nref = extra ? 6u : 5u;
+    const bool aligned16 = ((uintptr_t(r) | uintptr_t(w_norm) | uintptr_t(gate) | uintptr_t(mixed)) & 15u) == 0u;
+    const bool aligned_q = !mixed_xq || ((uintptr_t(mixed_xq) & 3u) == 0u);
+    const bool aligned_h = !mixed_half || ((uintptr_t(mixed_half) & 7u) == 0u);
+    if ((n_embd & 3) == 0 && aligned16 && aligned_q && aligned_h) {
+        const uint32_t n_embd4 = uint32_t(n_embd >> 2);
+        const uint32_t threads = (n_embd4 <= 64u) ? 64u : ((n_embd4 <= 128u) ? 128u : 256u);
+        const char* name = mixed_half ? "q4_gr_gate_mean_r_vec4_0_1"
+                                      : (mixed_xq ? "q4_gr_gate_mean_r_vec4_1_0" : "q4_gr_gate_mean_r_vec4_0_0");
+        run(name, a, stream, {grid_div(size_t(n_embd4), threads), uint32_t(rows), 1}, threads,
+            {refs, nref, true, nullptr, modes, sizes});
+        return;
+    }
+    const char* name = mixed_half ? "q4_gr_gate_mean_r_0_1"
+                                  : (mixed_xq ? "q4_gr_gate_mean_r_1_0" : "q4_gr_gate_mean_r_0_0");
+    run(name, a, stream, {uint32_t(rows), 1, 1}, 256, {refs, nref, true, nullptr, modes, sizes});
+}
+}  // namespace
+
+void q4_gr_gate_mean_r(const float* r, const float* inv, const float* w_norm, const float* gate, float* mixed,
+                       void* mixed_xq, int n_embd, int hc, int rows, void* stream) {
+    launch_gr_gate_mean_r(r, inv, w_norm, gate, mixed, mixed_xq, nullptr, n_embd, hc, rows, stream);
+}
+
+void q4_gr_gate_mean_r_half(const float* r, const float* inv, const float* w_norm, const float* gate, float* mixed,
+                            void* mixed_half, int n_embd, int hc, int rows, void* stream) {
+    launch_gr_gate_mean_r(r, inv, w_norm, gate, mixed, nullptr, mixed_half, n_embd, hc, rows, stream);
 }
 
 // ---- 2. PLE N-gram Engram (blk.1) ----
@@ -1186,6 +1440,43 @@ bool q4_metal_fused_epilogue_enabled() noexcept {
         if (v != nullptr && *v) return std::strcmp(v, "1") == 0;
         return q4_is_apple10();
     }();
+    return on;
+}
+
+namespace {
+bool q4_env_truthy(const char* v) noexcept {
+    if (!v || !*v) return false;
+    auto eq = [&](const char* lit) {
+        for (size_t i = 0;; ++i) {
+            unsigned char a = static_cast<unsigned char>(v[i]);
+            unsigned char b = static_cast<unsigned char>(lit[i]);
+            if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+            if (a != b) return false;
+            if (b == 0) return true;
+        }
+    };
+    return eq("1") || eq("on") || eq("true") || eq("yes");
+}
+
+bool q4_prefill_fuse_val(const char* v) noexcept {
+    if (v && *v) return q4_env_truthy(v);
+    static const bool master = q4_env_truthy(std::getenv("STRATA_METAL_PREFILL_FUSE"));
+    return master;
+}
+}  // namespace
+
+bool q4_metal_defer_gr_enabled() noexcept {
+    static const bool on = q4_prefill_fuse_val(std::getenv("STRATA_METAL_Q4_DEFER_GR"));
+    return on;
+}
+
+bool q4_metal_gr_half_enabled() noexcept {
+    static const bool on = q4_prefill_fuse_val(std::getenv("STRATA_METAL_Q4_GR_HALF"));
+    return on;
+}
+
+bool q4_metal_gr_no_xn_enabled() noexcept {
+    static const bool on = q4_prefill_fuse_val(std::getenv("STRATA_METAL_Q4_GR_NO_XN"));
     return on;
 }
 

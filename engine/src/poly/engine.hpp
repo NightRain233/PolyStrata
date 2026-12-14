@@ -1419,22 +1419,41 @@ protected:
     /// STRATA_SYCL_QUANTIZE_ONCE=0: each product quantizes x, as before.
     struct SameX {
         Engine& e;
-        explicit SameX(Engine& en) : e(en) {
-            if (e.same_x_++ == 0) e.held_x_ = nullptr;
+        explicit SameX(Engine& en, bool keep_handoff = false) : e(en) {
+            if (e.same_x_++ == 0) {
+                if (!(keep_handoff && e.held_handoff_)) e.drop_held_x();
+                e.held_handoff_ = false;
+            }
         }
         ~SameX() {
-            if (--e.same_x_ == 0) e.held_x_ = nullptr;
+            if (--e.same_x_ == 0) e.drop_held_x();
         }
         SameX(const SameX&) = delete;
         SameX& operator=(const SameX&) = delete;
     };
     static bool quantize_once();
+    static uint64_t bump_held_x_epoch() noexcept;
+    void invalidate_held_x_epoch() noexcept;
     /// In a SameX scope: mqx_ holds x's n rows of cols as Mmq::quantize() writes them for a product of type.
     void hold_x(const float* x, int64_t cols, int n, int type) {
         if (same_x_ == 0) return;
-        held_x_ = x, held_cols_ = cols, held_n_ = n, held_type_ = type;
+        invalidate_held_x_epoch();
+        held_x_ = x, held_cols_ = cols, held_n_ = n, held_type_ = type, held_handoff_ = false;
+        held_x_epoch_ = bump_held_x_epoch();
     }
-    const void* prepare_half_x(const float* x, int64_t cols, int n, bool require_mm_rows = true) const;
+    /// One-shot handoff of mqx_ into the next SameX(*this, /*keep_handoff=*/true) scope (e.g. hc_ffn -> moe_rows).
+    void hold_x_handoff(const float* x, int64_t cols, int n, int type) {
+        invalidate_held_x_epoch();
+        held_x_ = x, held_cols_ = cols, held_n_ = n, held_type_ = type, held_handoff_ = true;
+        held_x_epoch_ = bump_held_x_epoch();
+    }
+    /// Invalidates any held mqx_ entry (must be called whenever mqx_ is overwritten outside lin_raw()).
+    void drop_held_x() {
+        held_x_ = nullptr;
+        held_handoff_ = false;
+        invalidate_held_x_epoch();
+    }
+    const void* prepare_half_x(const float* x, int64_t cols, int n, bool require_mm_rows = true);
     /// The layer's ExpertScales for rows of the experts ids[r] (on the card), or none.
     ExpertScales expert_scales(const Layer& L, const int32_t* ids = nullptr) const;
     void fill_expert_cache();
@@ -2210,6 +2229,8 @@ protected:
     const float* held_x_ = nullptr;                         ///< in a SameX scope: the x mqx_ holds, its shape and type
     int64_t held_cols_ = 0;
     int held_n_ = 0, held_type_ = -1;
+    bool held_handoff_ = false;                             ///< one-shot mqx_ handoff for SameX(..., true)
+    uint64_t held_x_epoch_ = 0;                             ///< alias-safe epoch for reusing X_i8 inside dq_store()
     size_t mqx_bytes_ = 0;
     int32_t *tab_ = nullptr, *h_tab_ = nullptr;   ///< a layer's row tables, in VRAM and pinned
     int32_t* iota_ = nullptr;                     ///< 0, 1, 2, ...

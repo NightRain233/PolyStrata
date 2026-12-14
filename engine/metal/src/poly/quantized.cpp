@@ -280,6 +280,86 @@ DenseI8Config dense_i8_active_config() {
     return cfg;
 }
 inline size_t align256(size_t n) { return (n + 255u) & ~size_t(255u); }
+bool env_eq_ci(const char* v, const char* lit) {
+    for (size_t i = 0;; ++i) {
+        unsigned char a = static_cast<unsigned char>(v[i]);
+        unsigned char b = static_cast<unsigned char>(lit[i]);
+        if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+        if (a != b) return false;
+        if (b == 0) return true;
+    }
+}
+bool env_truthy_str(const char* v) {
+    if (!v || !*v) return false;
+    return env_eq_ci(v, "1") || env_eq_ci(v, "on") || env_eq_ci(v, "true") || env_eq_ci(v, "yes");
+}
+bool env_falsy_str(const char* v) {
+    if (!v || !*v) return false;
+    return env_eq_ci(v, "0") || env_eq_ci(v, "false") || env_eq_ci(v, "off") || env_eq_ci(v, "no");
+}
+bool dense_i8_xcache_env() {
+    static const bool on = [] {
+        if (const char* v = std::getenv("STRATA_METAL_DENSE_I8_XCACHE"); v && *v) {
+            return !env_falsy_str(v);
+        }
+        return true;
+    }();
+    return on;
+}
+thread_local uint64_t g_dense_i8_x_epoch = 0;
+struct DenseI8XCache {
+    std::mutex mu;
+    int enabled_override = -1;  // -1 = env default, 0 = off, 1 = on
+    uint64_t gen = 0;
+    uint64_t epoch = 0;
+    const void* x = nullptr;
+    int64_t m = 0;
+    int64_t k = 0;
+    DenseI8Mode mode = DenseI8Mode::Off;
+    void* stream = nullptr;
+    void* base = nullptr;
+    size_t x_part = 0;
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+};
+DenseI8XCache& dense_i8_x_cache() {
+    static DenseI8XCache c;
+    return c;
+}
+bool metal_prefill_fuse_enabled() {
+    static const bool on = env_truthy_str(std::getenv("STRATA_METAL_PREFILL_FUSE"));
+    return on;
+}
+bool metal_gemm_auto_tile_env() {
+    static const bool on = [] {
+        if (const char* v = std::getenv("STRATA_METAL_GEMM_AUTO_TILE"); v && *v)
+            return env_truthy_str(v);
+        return metal_prefill_fuse_enabled();
+    }();
+    return on;
+}
+std::atomic<int> gemm_auto_tile_override_mode{-1};
+std::atomic<bool> gemm_auto_tile_override_force{false};
+bool metal_gemm_auto_tile_active() {
+    const int ov = gemm_auto_tile_override_mode.load(std::memory_order_relaxed);
+    if (ov == 0) return false;
+    const bool on = (ov > 0) ? true : metal_gemm_auto_tile_env();
+    const bool force = (ov > 0) && gemm_auto_tile_override_force.load(std::memory_order_relaxed);
+    return on && (is_apple10() || force);
+}
+bool metal_mm_16x32_env() {
+    static const bool on = [] {
+        if (const char* v = std::getenv("STRATA_METAL_MM_16X32"); v && *v)
+            return env_truthy_str(v);
+        return metal_prefill_fuse_enabled();
+    }();
+    return on;
+}
+std::atomic<int> mm_16x32_override{-1};
+bool metal_mm_16x32_enabled() {
+    const int ov = mm_16x32_override.load(std::memory_order_relaxed);
+    return (ov >= 0) ? (ov != 0) : metal_mm_16x32_env();
+}
 }
 namespace {
 bool use_gemm_64() {
@@ -296,14 +376,16 @@ bool is_valid_mm_tile(const MmTile& t) {
            (t.tm==64 && t.tn==64 && t.tk==32 && t.sg==4) ||
            (t.tm==32 && t.tn==64 && t.tk==32 && t.sg==2) ||
            (t.tm==16 && t.tn==64 && t.tk==64 && t.sg==2) ||
+           (t.tm==16 && t.tn==32 && t.tk==64 && t.sg==2) ||
            (t.tm==16 && t.tn==64 && t.tk==32 && t.sg==2);
 }
 bool parse_mm_tile(const char* s,MmTile& out) {
     if(!s || !*s) return false;
     MmTile t{};
     char extra=0;
-    if(std::sscanf(s,"%d,%d,%d,%d %c",&t.tm,&t.tn,&t.tk,&t.sg,&extra)!=4) return false;
-    if(!is_valid_mm_tile(t)) return false;
+    const bool ok=(std::sscanf(s,"%d,%d,%d,%d %c",&t.tm,&t.tn,&t.tk,&t.sg,&extra)==4) ||
+                  (std::sscanf(s,"%dx%dx%dx%d %c",&t.tm,&t.tn,&t.tk,&t.sg,&extra)==4);
+    if(!ok || !is_valid_mm_tile(t)) return false;
     out=t;
     return true;
 }
@@ -337,7 +419,8 @@ void allow_mm_rows(bool on) { mm_allowed=on; }
 void set_mm_tile(const char* tile) {
     if(tile) {
         mm_tile=MmTile{};
-        std::sscanf(tile,"%d,%d,%d,%d",&mm_tile.tm,&mm_tile.tn,&mm_tile.tk,&mm_tile.sg);
+        if(std::sscanf(tile,"%d,%d,%d,%d",&mm_tile.tm,&mm_tile.tn,&mm_tile.tk,&mm_tile.sg)!=4)
+            std::sscanf(tile,"%dx%dx%dx%d",&mm_tile.tm,&mm_tile.tn,&mm_tile.tk,&mm_tile.sg);
         mm_tile_forced=true;
     } else {
         mm_tile=default_mm_tile();
@@ -351,20 +434,59 @@ void set_dense_i8_mode(int mode, bool force_non_a10, int min_n, int min_k, int m
     dense_i8_override_max_k.store(max_k, std::memory_order_relaxed);
     dense_i8_override_mode.store(mode, std::memory_order_relaxed);
 }
+void set_gemm_auto_tile_mode(int mode, bool force_non_a10) {
+    gemm_auto_tile_override_force.store(force_non_a10, std::memory_order_relaxed);
+    gemm_auto_tile_override_mode.store(mode, std::memory_order_relaxed);
+}
+void set_mm_16x32_mode(int mode) {
+    mm_16x32_override.store(mode, std::memory_order_relaxed);
+}
+bool parse_mm_tile_str(const char* s, int& tm, int& tn, int& tk, int& sg) {
+    MmTile t{};
+    if (!parse_mm_tile(s, t)) return false;
+    tm = t.tm; tn = t.tn; tk = t.tk; sg = t.sg;
+    return true;
+}
+uint64_t dense_i8_x_cache_hits() noexcept {
+    auto& xc = dense_i8_x_cache();
+    std::lock_guard<std::mutex> lk(xc.mu);
+    return xc.hits;
+}
+uint64_t dense_i8_x_cache_misses() noexcept {
+    auto& xc = dense_i8_x_cache();
+    std::lock_guard<std::mutex> lk(xc.mu);
+    return xc.misses;
+}
 bool mm_rows(int64_t cols) { return mm_allowed && cols>0 && mm_tile.tk>0 && cols%mm_tile.tk==0 && gpu::metal::optimize() && mm_ready(); }
 bool mm_gemm_ready() { return mm_allowed && gpu::metal::optimize() && mm_ready(); }
 bool mm_gemm_ex(const void* a,const void* b,float* y,int m,int n,int k,GemmPrec prec,void* s) {
     if(!mm_allowed || m<=0 || n<=0 || k<=0 || !gpu::metal::optimize() || !mm_ready()) return false;
     GArgs g;g.p[0]=a;g.p[1]=b;g.p[2]=y;g.m=m;g.n=n;g.k=k;
     int tm=64,tn=64,sg=4;
+    const bool force_auto_tile = gemm_auto_tile_override_mode.load(std::memory_order_relaxed) > 0 &&
+                                 gemm_auto_tile_override_force.load(std::memory_order_relaxed);
     if(prec==GemmPrec::F32) {
         tn=n<=32?32:64;
     } else if(n<=32) {
         tm=16;tn=32;sg=1;
     } else if(n<=128) {
         tm=16;tn=64;sg=2;
-    } else if(m>=128 && n>=128 && !use_gemm_64()) {
-        tm=128;tn=64;sg=4;
+    } else if(m>=128 && n>=128 && (!use_gemm_64() || force_auto_tile)) {
+        if(metal_gemm_auto_tile_active()) {
+            const uint64_t tgs_128_64=((uint64_t(m)+127ULL)/128ULL)*((uint64_t(n)+63ULL)/64ULL);
+            if(tgs_128_64<128ULL) {
+                const uint64_t tgs_64_32=((uint64_t(m)+63ULL)/64ULL)*((uint64_t(n)+31ULL)/32ULL);
+                if(n<=512 && tgs_64_32>=128ULL) {
+                    tm=64;tn=32;sg=4;
+                } else {
+                    tm=64;tn=64;sg=4;
+                }
+            } else {
+                tm=128;tn=64;sg=4;
+            }
+        } else {
+            tm=128;tn=64;sg=4;
+        }
     }
     const char* pfx=prec==GemmPrec::F32?"poly_gemm_float_":
                     prec==GemmPrec::F16?"poly_gemm_half_half_":
@@ -1274,7 +1396,8 @@ void mm_mul_launch(const void* w,const int64_t* at,int type,int64_t nr,int64_t n
         if(rows<=16) {
             const auto& e16=env_mm_tile_16();
             if(e16.set && nc%e16.tile.tk==0) t=e16.tile;
-            else if(t.tm==64 && t.tn==64 && t.tk==64 && t.sg==4 && nc%64==0) t=MmTile{16,64,64,2};
+            else if(t.tm==64 && t.tn==64 && t.tk==64 && t.sg==4 && nc%64==0)
+                t=metal_mm_16x32_enabled()?MmTile{16,32,64,2}:MmTile{16,64,64,2};
         } else if(rows<=32) {
             const auto& e32=env_mm_tile_32();
             if(e32.set && nc%e32.tile.tk==0) t=e32.tile;
@@ -1302,7 +1425,7 @@ void mm_mul_launch(const void* w,const int64_t* at,int type,int64_t nr,int64_t n
 }
 bool try_dense_i8_mul(const DenseI8Config& cfg, const void* w, int type, int64_t nr, int64_t nc,
                       const void* x, int64_t total, float* y, void* s) {
-    if (cfg.mode == DenseI8Mode::Off || total < kDqRows || nr <= 0 || nc < 512) return false;
+    if (cfg.mode == DenseI8Mode::Off || total < kDqRows || nr <= 0 || nc <= 0) return false;
     if (nr < int64_t(cfg.min_n) || nc < int64_t(cfg.min_k)) return false;
     if (cfg.max_k > 0 && nc > int64_t(cfg.max_k)) return false;
     const bool is_k256 = (cfg.mode == DenseI8Mode::K256);
@@ -1324,27 +1447,47 @@ bool try_dense_i8_mul(const DenseI8Config& cfg, const void* w, int type, int64_t
     if (!mul_le_max(u_nr, n_scales, nr_sc) || !mul_le_max(nr_sc, sizeof(float), ws_raw)) return false;
     if (!mul_le_max(u_tot, u_nc, x_i8_raw)) return false;
     if (!mul_le_max(u_tot, n_scales, tot_sc) || !mul_le_max(tot_sc, sizeof(float), xs_raw)) return false;
-    const size_t w_i8_b = align256(w_i8_raw);
-    const size_t ws_b = align256(ws_raw);
     const size_t x_i8_b = align256(x_i8_raw);
     const size_t xs_b = align256(xs_raw);
-    if (w_i8_b > kDqMax || ws_b > kDqMax - w_i8_b) return false;
-    const size_t w_part = w_i8_b + ws_b;
-    if (x_i8_b > kDqMax - w_part || xs_b > kDqMax - w_part - x_i8_b) return false;
-    const size_t need = w_part + x_i8_b + xs_b;
+    const size_t w_i8_b = align256(w_i8_raw);
+    const size_t ws_b = align256(ws_raw);
+    if (x_i8_b > kDqMax || xs_b > kDqMax - x_i8_b) return false;
+    const size_t x_part = x_i8_b + xs_b;
+    if (w_i8_b > kDqMax - x_part || ws_b > kDqMax - x_part - w_i8_b) return false;
+    const size_t need = x_part + w_i8_b + ws_b;
 
     void* base = dq_store().ensure(need);
     if (!base) return false;
 
     uint8_t* p_base = static_cast<uint8_t*>(base);
-    void* w_i8 = p_base;
-    void* ws   = p_base + w_i8_b;
-    void* x_i8 = p_base + w_i8_b + ws_b;
-    void* xs   = p_base + w_i8_b + ws_b + x_i8_b;
+    void* x_i8 = p_base;
+    void* xs   = p_base + x_i8_b;
+    void* w_i8 = p_base + x_part;
+    void* ws   = p_base + x_part + w_i8_b;
+
+    const uint64_t cur_epoch = g_dense_i8_x_epoch;
+    bool x_hit = false;
+    bool xcache_on = false;
+    uint64_t captured_gen = 0;
+    {
+        auto& xc = dense_i8_x_cache();
+        std::lock_guard<std::mutex> lk(xc.mu);
+        xcache_on = (xc.enabled_override >= 0) ? (xc.enabled_override != 0) : dense_i8_xcache_env();
+        x_hit = xcache_on && cur_epoch != 0 && cur_epoch == xc.epoch &&
+                x == xc.x && total == xc.m && nc == xc.k && cfg.mode == xc.mode &&
+                s == xc.stream && base == xc.base && x_part == xc.x_part;
+        if (x_hit) {
+            ++xc.hits;
+        } else {
+            ++xc.misses;
+            xc.epoch = 0;
+            captured_gen = ++xc.gen;
+        }
+    }
 
     const uint64_t row_bytes = quant::row_bytes(type, nc);
 
-    // 1. Dequantize W -> W_i8 + Ws
+    // 1. Dequantize W -> W_i8 + Ws (strictly at offset >= x_part so cached X_i8 + Xs at [0, x_part) stay intact)
     {
         DqI8Args da;
         da.p[0] = w;
@@ -1369,8 +1512,8 @@ bool try_dense_i8_mul(const DenseI8Config& cfg, const void* w, int type, int64_t
                  {da.p, 3, true, nullptr, modes, sizes});
     }
 
-    // 2. Quantize X (fp16) -> X_i8 + Xs
-    {
+    // 2. Quantize X (fp16) -> X_i8 + Xs (skipped on alias-safe epoch cache HIT)
+    if (!x_hit) {
         HalfToI8Args ha;
         ha.p[0] = x;
         ha.p[1] = x_i8;
@@ -1391,6 +1534,20 @@ bool try_dense_i8_mul(const DenseI8Config& cfg, const void* w, int type, int64_t
         const size_t sizes[3] = {2ULL * u_tot * u_nc, x_i8_raw, xs_raw};
         dispatch("poly_mm", mm_source(), kname, ha, s, {gx, 1, 1}, 256u,
                  {ha.p, 3, true, nullptr, modes, sizes});
+        if (xcache_on && cur_epoch != 0) {
+            auto& xc = dense_i8_x_cache();
+            std::lock_guard<std::mutex> lk(xc.mu);
+            if (xc.gen == captured_gen) {
+                xc.epoch = cur_epoch;
+                xc.x = x;
+                xc.m = total;
+                xc.k = nc;
+                xc.mode = cfg.mode;
+                xc.stream = s;
+                xc.base = base;
+                xc.x_part = x_part;
+            }
+        }
     }
 
     // 3. INT8 GEMM: Y = (X_i8 * Xs) @ (W_i8 * Ws)^T
@@ -1468,6 +1625,7 @@ void Mmq::mul(const void* w,int type,int64_t nr,int64_t nc,size_t stride,int n,c
             if(half_bytes>kDqMax) poly::metal_planar_q8_abort_unsupported("Mmq::mul(half_bytes>kDqMax)",w);
             void* cur_dq=dq_store().ensure(half_bytes);
             if(!cur_dq) poly::metal_planar_q8_abort_unsupported("Mmq::mul(dq_store OOM)",w);
+            invalidate_dense_i8_x_cache();
             poly::planar_q8_dq_to_f16(w,cur_dq,nr,nc,s);
             mm_gemm(x,cur_dq,y,int(total),int(nr),int(nc),false,s);
             return;
@@ -1488,6 +1646,7 @@ void Mmq::mul(const void* w,int type,int64_t nr,int64_t nc,size_t stride,int n,c
     }
     if(mm_rows(nc) && !bounds && !ids && ld==nr && total>=kDqRows && half_bytes<=kDqMax) {
         if(void* cur_dq=dq_store().ensure(half_bytes)) {
+            invalidate_dense_i8_x_cache();
             MArgs m;m.p[0]=w;m.p[1]=cur_dq;m.row_bytes=quant::row_bytes(type,nc);m.ni=int(nc);m.no=int(nr);
             const uint64_t threads=uint64_t(nr)*uint64_t(nc/16);
             if(__builtin_expect(gpu::metal::prof_level()>0,0))
@@ -1525,6 +1684,36 @@ void Mmq::mul_at(const void* w,const int64_t* at,int type,int64_t nr,int64_t nc,
 }
 }
 namespace strata::poly {
+uint64_t dense_i8_x_epoch() noexcept {
+    return metal_detail::g_dense_i8_x_epoch;
+}
+void set_dense_i8_x_epoch(uint64_t epoch) noexcept {
+    metal_detail::g_dense_i8_x_epoch = epoch;
+}
+void invalidate_dense_i8_x_cache() noexcept {
+    auto& xc = metal_detail::dense_i8_x_cache();
+    std::lock_guard<std::mutex> lk(xc.mu);
+    xc.epoch = 0;
+    ++xc.gen;
+}
+void invalidate_dense_i8_x_cache_if(uint64_t epoch) noexcept {
+    if (epoch == 0) return;
+    auto& xc = metal_detail::dense_i8_x_cache();
+    std::lock_guard<std::mutex> lk(xc.mu);
+    if (xc.epoch == epoch) {
+        xc.epoch = 0;
+        ++xc.gen;
+    }
+}
+void set_dense_i8_x_cache_enabled(bool on) noexcept {
+    auto& xc = metal_detail::dense_i8_x_cache();
+    std::lock_guard<std::mutex> lk(xc.mu);
+    xc.enabled_override = on ? 1 : 0;
+    if (!on) {
+        xc.epoch = 0;
+        ++xc.gen;
+    }
+}
 bool mm_rows_active(int64_t cols) { return metal_detail::mm_rows(cols); }
 void mmvq_rows_indexed(int ggml_type, const void* weights, const int32_t* row_ids, const void* x_q8_1, float* y,
                        int n_in, int n_out, int rows, void* stream) {

@@ -2169,6 +2169,290 @@ int test_snap16_parity(g::Stream s) {
     return bad;
 }
 
+int compare_f16_bits(const Buffer& got_h, const Buffer& ref_h, size_t n, const char* label, int max_ulp = 0) {
+    auto gv = got_h.read<uint16_t>(n);
+    auto rv = ref_h.read<uint16_t>(n);
+    int bad = 0;
+    int worst_ulp = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (gv[i] == rv[i]) continue;
+        // Handle +0 / -0 equality
+        if (((gv[i] & 0x7FFFu) == 0u) && ((rv[i] & 0x7FFFu) == 0u)) continue;
+        const bool same_sign = ((gv[i] ^ rv[i]) & 0x8000u) == 0u;
+        const int ulp = same_sign ? std::abs(int(gv[i] & 0x7FFFu) - int(rv[i] & 0x7FFFu)) : 0x7FFF;
+        if (ulp > worst_ulp) worst_ulp = ulp;
+        if (ulp > max_ulp) ++bad;
+    }
+    std::printf("%s: %d mismatches (worst_ulp=%d, tol=%d) out of %zu\n", label, bad, worst_ulp, max_ulp, n);
+    return bad;
+}
+
+int test_gr_prefill_half(g::Stream s) {
+    int bad = 0;
+    const float eps = 1e-6f;
+    const int hc = 4;
+
+    // 1) q4_gr_norm_half, q4_gr_write_norm_half (inv==nullptr & inv!=nullptr),
+    //    q4_gr_gate_mean_half, q4_gr_gate_mean_r (xq==nullptr & xq!=nullptr),
+    //    q4_gr_gate_mean_r_half (mixed_half!=nullptr & mixed_half==nullptr).
+    for (int ne : {256, 2048, 4096}) {
+        for (int rcnt : {1, 7, 33, 128, 512}) {
+            const size_t full = size_t(rcnt) * hc * ne;
+            const size_t row_e = size_t(rcnt) * ne;
+            auto rv = values(full, 0.9f);
+            auto bov = values(row_e, 0.5f);
+            auto injv = values(size_t(rcnt) * hc, 0.7f);
+            auto wnv = values(size_t(hc) * ne, 0.2f);
+            for (auto& v : wnv) v += 1.0f;
+            auto gatev = values(full, 1.1f);
+
+            // 1a) q4_gr_norm_half vs q4_gr_norm_quant + to_half
+            {
+                Buffer dr(rv), dwn(wnv);
+                Buffer dxn_ref(full * 4), dmq_ref(full * 2);
+                Buffer dxn_h(full * 4), dmq_h(full * 2);
+                Buffer dxn_sent(std::vector<float>(full, -12345.0f));
+                Buffer dmq_no_xn(full * 2), dinv(size_t(rcnt) * hc * 4);
+
+                p::q4_gr_norm_quant(dr.as(), dwn.as(), dxn_ref.as(), nullptr, ne, hc, rcnt, eps, s);
+                p::to_half(dxn_ref.as(), dmq_ref.ptr, int64_t(hc) * ne, int64_t(hc) * ne, rcnt, s);
+
+                p::q4_gr_norm_half(dr.as(), dwn.as(), dxn_h.as(), dmq_h.ptr, ne, hc, rcnt, eps, s, nullptr);
+                p::q4_gr_norm_half(dr.as(), dwn.as(), dxn_sent.as(), dmq_no_xn.ptr, ne, hc, rcnt, eps, s, dinv.as());
+                ck(g::stream_synchronize(s));
+
+                char lbl[128];
+                auto ref_xn = dxn_ref.read(full);
+                std::snprintf(lbl, sizeof(lbl), "gr_norm_half inv=0 r=%d ne=%d xn", rcnt, ne);
+                bad += compare(dxn_h.read(full), ref_xn, lbl, 1e-6f);
+                std::snprintf(lbl, sizeof(lbl), "gr_norm_half inv=0 r=%d ne=%d mq", rcnt, ne);
+                bad += compare_f16_bits(dmq_h, dmq_ref, full, lbl, 0);
+                std::snprintf(lbl, sizeof(lbl), "gr_norm_half inv=1 r=%d ne=%d mq", rcnt, ne);
+                bad += compare_f16_bits(dmq_no_xn, dmq_ref, full, lbl, 0);
+
+                // Verify inv != nullptr skipped writing xn completely
+                auto sent = dxn_sent.read(full);
+                int sent_bad = 0;
+                for (float v : sent) sent_bad += (v != -12345.0f);
+                if (sent_bad) {
+                    std::printf("gr_norm_half inv=1 r=%d ne=%d overwrote xn (%d elems)\n", rcnt, ne, sent_bad);
+                    bad += sent_bad;
+                }
+
+                // 1b) q4_gr_gate_mean_half, q4_gr_gate_mean_r (xq=0/1), q4_gr_gate_mean_r_half (h=0/1)
+                const size_t qb = k::native_q8_1_bytes(ne, rcnt);
+                Buffer dgate(gatev);
+                Buffer dmix_ref(row_e * 4), dmix_h_ref(row_e * 2), dq_ref(qb);
+                Buffer dmix_h_out(row_e * 4), dmix_h_got(row_e * 2);
+                Buffer dmix_r0(row_e * 4), dmix_rq(row_e * 4), dq_r(qb);
+                Buffer dmix_rh(row_e * 4), dmix_rh_got(row_e * 2), dmix_rh_null(row_e * 4);
+
+                p::q4_gr_gate_mean_quant(dxn_ref.as(), dgate.as(), dmix_ref.as(), dq_ref.ptr, ne, hc, rcnt, s);
+                p::to_half(dmix_ref.as(), dmix_h_ref.ptr, ne, ne, rcnt, s);
+
+                p::q4_gr_gate_mean_half(dxn_ref.as(), dgate.as(), dmix_h_out.as(), dmix_h_got.ptr, ne, hc, rcnt, s);
+                p::q4_gr_gate_mean_r(dr.as(), dinv.as(), dwn.as(), dgate.as(), dmix_r0.as(), nullptr, ne, hc, rcnt, s);
+                p::q4_gr_gate_mean_r(dr.as(), dinv.as(), dwn.as(), dgate.as(), dmix_rq.as(), dq_r.ptr, ne, hc, rcnt, s);
+                p::q4_gr_gate_mean_r_half(dr.as(), dinv.as(), dwn.as(), dgate.as(), dmix_rh.as(), dmix_rh_got.ptr, ne, hc,
+                                          rcnt, s);
+                p::q4_gr_gate_mean_r_half(dr.as(), dinv.as(), dwn.as(), dgate.as(), dmix_rh_null.as(), nullptr, ne, hc,
+                                          rcnt, s);
+                ck(g::stream_synchronize(s));
+
+                auto ref_mix = dmix_ref.read(row_e);
+                std::snprintf(lbl, sizeof(lbl), "gr_gate_mean_half r=%d ne=%d f32", rcnt, ne);
+                bad += compare(dmix_h_out.read(row_e), ref_mix, lbl, 1e-4f);
+                std::snprintf(lbl, sizeof(lbl), "gr_gate_mean_half r=%d ne=%d f16", rcnt, ne);
+                bad += compare_f16_bits(dmix_h_got, dmix_h_ref, row_e, lbl, 1);
+
+                std::snprintf(lbl, sizeof(lbl), "gr_gate_mean_r noq r=%d ne=%d f32", rcnt, ne);
+                bad += compare(dmix_r0.read(row_e), ref_mix, lbl, 1e-4f);
+                std::snprintf(lbl, sizeof(lbl), "gr_gate_mean_r q8 r=%d ne=%d f32", rcnt, ne);
+                bad += compare(dmix_rq.read(row_e), ref_mix, lbl, 1e-4f);
+                std::snprintf(lbl, sizeof(lbl), "gr_gate_mean_r q8 r=%d ne=%d xq", rcnt, ne);
+                bad += compare_q8_bytes(dq_r, dq_ref, qb, lbl);
+
+                std::snprintf(lbl, sizeof(lbl), "gr_gate_mean_r_half r=%d ne=%d f32", rcnt, ne);
+                bad += compare(dmix_rh.read(row_e), ref_mix, lbl, 1e-4f);
+                std::snprintf(lbl, sizeof(lbl), "gr_gate_mean_r_half r=%d ne=%d f16", rcnt, ne);
+                bad += compare_f16_bits(dmix_rh_got, dmix_h_ref, row_e, lbl, 1);
+                std::snprintf(lbl, sizeof(lbl), "gr_gate_mean_r_half null r=%d ne=%d f32", rcnt, ne);
+                bad += compare(dmix_rh_null.read(row_e), ref_mix, lbl, 1e-4f);
+            }
+
+            // 1c) q4_gr_write_norm_half (inv=0/1) vs q4_gr_write_norm_quant + to_half
+            {
+                Buffer dr_ref(rv), dr_h(rv), dr_no_xn(rv), dbo(bov), dinj(injv), dwn(wnv);
+                Buffer dxn_ref(full * 4), dmq_ref(full * 2);
+                Buffer dxn_h(full * 4), dmq_h(full * 2);
+                Buffer dmq_no_xn(full * 2), dinv(size_t(rcnt) * hc * 4);
+                Buffer dgate(gatev), dmix_ref(row_e * 4), dmix_h_ref(row_e * 2);
+                Buffer dmix_rh(row_e * 4), dmix_rh_got(row_e * 2);
+
+                p::q4_gr_write_norm_quant(dr_ref.as(), dbo.as(), dinj.as(), dwn.as(), dxn_ref.as(), nullptr, ne, hc,
+                                          rcnt, eps, s);
+                p::to_half(dxn_ref.as(), dmq_ref.ptr, int64_t(hc) * ne, int64_t(hc) * ne, rcnt, s);
+                p::q4_gr_gate_mean_quant(dxn_ref.as(), dgate.as(), dmix_ref.as(), nullptr, ne, hc, rcnt, s);
+                p::to_half(dmix_ref.as(), dmix_h_ref.ptr, ne, ne, rcnt, s);
+
+                p::q4_gr_write_norm_half(dr_h.as(), dbo.as(), dinj.as(), dwn.as(), dxn_h.as(), dmq_h.ptr, ne, hc, rcnt,
+                                         eps, s, nullptr);
+                // Pass xn = nullptr when inv != nullptr to prove xn is never dereferenced
+                p::q4_gr_write_norm_half(dr_no_xn.as(), dbo.as(), dinj.as(), dwn.as(), nullptr, dmq_no_xn.ptr, ne, hc,
+                                         rcnt, eps, s, dinv.as());
+                p::q4_gr_gate_mean_r_half(dr_no_xn.as(), dinv.as(), dwn.as(), dgate.as(), dmix_rh.as(),
+                                          dmix_rh_got.ptr, ne, hc, rcnt, s);
+                ck(g::stream_synchronize(s));
+
+                char lbl[128];
+                auto ref_r = dr_ref.read(full);
+                auto ref_xn = dxn_ref.read(full);
+                auto ref_mix = dmix_ref.read(row_e);
+                std::snprintf(lbl, sizeof(lbl), "gr_write_norm_half inv=0 r=%d ne=%d r", rcnt, ne);
+                bad += compare(dr_h.read(full), ref_r, lbl, 1e-6f);
+                std::snprintf(lbl, sizeof(lbl), "gr_write_norm_half inv=0 r=%d ne=%d xn", rcnt, ne);
+                bad += compare(dxn_h.read(full), ref_xn, lbl, 1e-6f);
+                std::snprintf(lbl, sizeof(lbl), "gr_write_norm_half inv=0 r=%d ne=%d mq", rcnt, ne);
+                bad += compare_f16_bits(dmq_h, dmq_ref, full, lbl, 0);
+                std::snprintf(lbl, sizeof(lbl), "gr_write_norm_half inv=1 r=%d ne=%d r", rcnt, ne);
+                bad += compare(dr_no_xn.read(full), ref_r, lbl, 1e-6f);
+                std::snprintf(lbl, sizeof(lbl), "gr_write_norm_half inv=1 r=%d ne=%d mq", rcnt, ne);
+                bad += compare_f16_bits(dmq_no_xn, dmq_ref, full, lbl, 0);
+                std::snprintf(lbl, sizeof(lbl), "gr_write_norm_half+gate_mean_r_half r=%d ne=%d f32", rcnt, ne);
+                bad += compare(dmix_rh.read(row_e), ref_mix, lbl, 1e-4f);
+                std::snprintf(lbl, sizeof(lbl), "gr_write_norm_half+gate_mean_r_half r=%d ne=%d f16", rcnt, ne);
+                bad += compare_f16_bits(dmix_rh_got, dmix_h_ref, row_e, lbl, 1);
+            }
+        }
+    }
+
+    // 2) Edge cases: uncached vec4 (ne=4608 > 4096), scalar fallback (ne=66), and non-4 hc (hc=3)
+    for (int ne : {66, 4608}) {
+        const int rcnt = 7;
+        const size_t full = size_t(rcnt) * hc * ne;
+        const size_t row_e = size_t(rcnt) * ne;
+        auto rv = values(full, 0.85f);
+        auto bov = values(row_e, 0.45f);
+        auto injv = values(size_t(rcnt) * hc, 0.65f);
+        auto wnv = values(size_t(hc) * ne, 0.25f);
+        for (auto& v : wnv) v += 1.0f;
+        auto gatev = values(full, 1.05f);
+
+        Buffer dr_ref(rv), dr_h(rv), dbo(bov), dinj(injv), dwn(wnv), dgate(gatev);
+        Buffer dxn_ref(full * 4), dmq_got(full * 2), dinv(size_t(rcnt) * hc * 4);
+        Buffer dmix_ref(row_e * 4), dmix_rh(row_e * 4), dmix_rh_h(row_e * 2);
+        Buffer dmix_gh(row_e * 4), dmix_gh_h(row_e * 2);
+
+        p::q4_gr_write_norm_quant(dr_ref.as(), dbo.as(), dinj.as(), dwn.as(), dxn_ref.as(), nullptr, ne, hc, rcnt, eps, s);
+        p::q4_gr_gate_mean_quant(dxn_ref.as(), dgate.as(), dmix_ref.as(), nullptr, ne, hc, rcnt, s);
+        p::q4_gr_write_norm_half(dr_h.as(), dbo.as(), dinj.as(), dwn.as(), nullptr, dmq_got.ptr, ne, hc, rcnt, eps, s,
+                                 dinv.as());
+        p::q4_gr_gate_mean_r_half(dr_h.as(), dinv.as(), dwn.as(), dgate.as(), dmix_rh.as(), dmix_rh_h.ptr, ne, hc, rcnt,
+                                  s);
+        p::q4_gr_gate_mean_half(dxn_ref.as(), dgate.as(), dmix_gh.as(), dmix_gh_h.ptr, ne, hc, rcnt, s);
+        ck(g::stream_synchronize(s));
+
+        auto ref_xn = dxn_ref.read(full);
+        auto ref_mix = dmix_ref.read(row_e);
+        auto got_mq = dmq_got.read<uint16_t>(full);
+        auto got_rh_h = dmix_rh_h.read<uint16_t>(row_e);
+        auto got_gh_h = dmix_gh_h.read<uint16_t>(row_e);
+        int mq_bad = 0, rh_h_bad = 0, gh_h_bad = 0;
+        for (size_t i = 0; i < full; ++i) {
+            uint16_t exp_u = 0;
+            _Float16 h = static_cast<_Float16>(ref_xn[i]);
+            std::memcpy(&exp_u, &h, 2);
+            if (got_mq[i] != exp_u) ++mq_bad;
+        }
+        for (size_t i = 0; i < row_e; ++i) {
+            uint16_t exp_u = 0;
+            _Float16 h = static_cast<_Float16>(ref_mix[i]);
+            std::memcpy(&exp_u, &h, 2);
+            if (got_rh_h[i] != exp_u) ++rh_h_bad;
+            if (got_gh_h[i] != exp_u) ++gh_h_bad;
+        }
+        char lbl[128];
+        std::snprintf(lbl, sizeof(lbl), "gr_edge ne=%d r_half f32", ne);
+        bad += compare(dmix_rh.read(row_e), ref_mix, lbl, 1e-4f);
+        std::snprintf(lbl, sizeof(lbl), "gr_edge ne=%d g_half f32", ne);
+        bad += compare(dmix_gh.read(row_e), ref_mix, lbl, 1e-4f);
+        std::printf("gr_edge ne=%d f16 mismatches: mq=%d rh=%d gh=%d\n", ne, mq_bad, rh_h_bad, gh_h_bad);
+        bad += mq_bad + rh_h_bad + gh_h_bad;
+    }
+
+    // hc=3 non-fixed stream count for q4_gr_gate_mean_half + q4_gr_norm_half
+    {
+        const int ne = 256, hcv = 3, rcnt = 33;
+        const size_t full = size_t(rcnt) * hcv * ne;
+        const size_t row_e = size_t(rcnt) * ne;
+        auto rv = values(full, 0.8f);
+        auto wnv = values(size_t(hcv) * ne, 0.2f);
+        for (auto& v : wnv) v += 1.0f;
+        auto gatev = values(full, 1.1f);
+        Buffer dr(rv), dwn(wnv), dgate(gatev);
+        Buffer dxn_ref(full * 4), dmq_ref(full * 2), dxn_got(full * 4), dmq_got(full * 2);
+        Buffer dmix_ref(row_e * 4), dmix_h_ref(row_e * 2), dmix_got(row_e * 4), dmix_h_got(row_e * 2);
+        p::q4_gr_norm_quant(dr.as(), dwn.as(), dxn_ref.as(), nullptr, ne, hcv, rcnt, eps, s);
+        p::to_half(dxn_ref.as(), dmq_ref.ptr, int64_t(hcv) * ne, int64_t(hcv) * ne, rcnt, s);
+        p::q4_gr_norm_half(dr.as(), dwn.as(), dxn_got.as(), dmq_got.ptr, ne, hcv, rcnt, eps, s, nullptr);
+        p::q4_gr_gate_mean_quant(dxn_ref.as(), dgate.as(), dmix_ref.as(), nullptr, ne, hcv, rcnt, s);
+        p::to_half(dmix_ref.as(), dmix_h_ref.ptr, ne, ne, rcnt, s);
+        p::q4_gr_gate_mean_half(dxn_got.as(), dgate.as(), dmix_got.as(), dmix_h_got.ptr, ne, hcv, rcnt, s);
+        ck(g::stream_synchronize(s));
+        bad += compare_f16_bits(dmq_got, dmq_ref, full, "gr_norm_half hc=3 mq", 0);
+        bad += compare(dmix_got.read(row_e), dmix_ref.read(row_e), "gr_gate_mean_half hc=3 f32", 1e-4f);
+        bad += compare_f16_bits(dmix_h_got, dmix_h_ref, row_e, "gr_gate_mean_half hc=3 f16", 0);
+    }
+
+    // 3) q4_gr_split_silu_half & q4_gr_silu_half vs q4_gr_split_silu_quant / q4_gr_silu_quant + to_half
+    for (int hc_lr : {128, 256, 512}) {
+        for (int rcnt : {1, 7, 33, 128, 512}) {
+            auto lo_inj = values(size_t(rcnt) * (hc_lr + hc), 1.3f);
+            const size_t lo_n = size_t(rcnt) * hc_lr;
+            const size_t inj_n = size_t(rcnt) * hc;
+
+            Buffer dli(lo_inj);
+            Buffer dlo_ref(lo_n * 4), dinj_ref(inj_n * 4), dh_ref(lo_n * 2);
+            Buffer dlo_got(lo_n * 4), dinj_got(inj_n * 4), dh_got(lo_n * 2);
+            Buffer dlo_noinj(lo_n * 4), dh_noinj(lo_n * 2);
+
+            p::q4_gr_split_silu_quant(dli.as(), dlo_ref.as(), nullptr, dinj_ref.as(), hc_lr, hc, rcnt, s);
+            p::to_half(dlo_ref.as(), dh_ref.ptr, hc_lr, hc_lr, rcnt, s);
+
+            p::q4_gr_split_silu_half(dli.as(), dlo_got.as(), dh_got.ptr, dinj_got.as(), hc_lr, hc, rcnt, s);
+            p::q4_gr_split_silu_half(dli.as(), dlo_noinj.as(), dh_noinj.ptr, nullptr, hc_lr, hc, rcnt, s);
+
+            // In-place q4_gr_silu_half vs q4_gr_silu_quant + to_half
+            auto lo_in = values(lo_n, 1.1f);
+            Buffer dlo2_ref(lo_in), dh2_ref(lo_n * 2);
+            Buffer dlo2_got(lo_in), dh2_got(lo_n * 2);
+            p::q4_gr_silu_quant(dlo2_ref.as(), nullptr, hc_lr, hc, rcnt, s);
+            p::to_half(dlo2_ref.as(), dh2_ref.ptr, hc_lr, hc_lr, rcnt, s);
+            p::q4_gr_silu_half(dlo2_got.as(), dh2_got.ptr, hc_lr, hc, rcnt, s);
+            ck(g::stream_synchronize(s));
+
+            char lbl[128];
+            auto ref_lo = dlo_ref.read(lo_n);
+            auto ref_inj = dinj_ref.read(inj_n);
+            std::snprintf(lbl, sizeof(lbl), "gr_split_silu_half r=%d lr=%d lo", rcnt, hc_lr);
+            bad += compare(dlo_got.read(lo_n), ref_lo, lbl, 1e-6f);
+            std::snprintf(lbl, sizeof(lbl), "gr_split_silu_half r=%d lr=%d inj", rcnt, hc_lr);
+            bad += compare(dinj_got.read(inj_n), ref_inj, lbl, 1e-6f);
+            std::snprintf(lbl, sizeof(lbl), "gr_split_silu_half r=%d lr=%d f16", rcnt, hc_lr);
+            bad += compare_f16_bits(dh_got, dh_ref, lo_n, lbl, 0);
+            std::snprintf(lbl, sizeof(lbl), "gr_split_silu_half noinj r=%d lr=%d f16", rcnt, hc_lr);
+            bad += compare_f16_bits(dh_noinj, dh_ref, lo_n, lbl, 0);
+
+            std::snprintf(lbl, sizeof(lbl), "gr_silu_half r=%d lr=%d lo", rcnt, hc_lr);
+            bad += compare(dlo2_got.read(lo_n), dlo2_ref.read(lo_n), lbl, 1e-6f);
+            std::snprintf(lbl, sizeof(lbl), "gr_silu_half r=%d lr=%d f16", rcnt, hc_lr);
+            bad += compare_f16_bits(dh2_got, dh2_ref, lo_n, lbl, 0);
+        }
+    }
+
+    return bad;
+}
+
 }  // namespace
 
 int main() {
@@ -2176,6 +2460,7 @@ int main() {
     ck(g::stream_create(&s));
     int bad = 0;
     bad += test_gr(s);
+    bad += test_gr_prefill_half(s);
     bench_gr_decode(s);
     bad += test_ple(s);
     bad += test_qsa(s);

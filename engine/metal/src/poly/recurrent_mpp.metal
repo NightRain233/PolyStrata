@@ -2,9 +2,10 @@
 // Kept in a separate MSL file from recurrent.metal so macOS 15 / Apple7-9 never compile
 // <MetalPerformancePrimitives/MetalPerformancePrimitives.h>.
 //
-// Three kernels execute per strip of up to 512 rows (1 <= nc <= 8 chunks of 64 rows):
+// Three kernels execute per strip of up to 1024 rows (512 on <=24 GB Macs, configurable via STRATA_METAL_GDN_MPP_STRIP):
 //   1. poly_gdn_cprep_qk_64   (grid: keys x nc, 128 thr, 0 B TGSM)
-//      Packs Q*sqrt(128) and K into FP16 [64, 128] and computes FP32 KK = K K^T, QK = Q K^T.
+//      Optionally fuses Q/K L2 norm (flags & 1, cancelling rsqrt(128)*sqrt(128) cleanly in registers),
+//      packs Q*sqrt(128) and K into FP16 [64, 128], and computes FP32 KK = K K^T, QK = Q K^T.
 //   2. poly_gdn_cprep_wu_64   (grid: heads x nc, 128 thr, 16384 B TGSM)
 //      Builds cumulative log-decay lg, strictly lower-triangular A, lower-triangular Mh,
 //      inverts T = (I + A)^-1 in FP32 via 16x16 -> 32x32 -> 64x64 block inversion, and computes
@@ -31,7 +32,9 @@ struct GdnMppArgs {
     device void* p[14]; // 0:qkv, 1:alpha, 2:beta, 3:state, 4:out,
                         // 5:Qh, 6:Kh, 7:KK, 8:QK, 9:Uh, 10:Wh, 11:Mh, 12:lgo, 13:uscale
     int heads, keys, strip_rows, row_off;
-    int nc, pad0, pad1, pad2;
+    int nc, flags;      // flags bit 0: fuse Q/K L2 norm in poly_gdn_cprep_qk_64 (skip standalone poly_gdn_norm)
+    float eps;
+    int pad2;
 };
 
 // Power-of-2 scale via IEEE-754 exponent bits: keeps FP16 operands in [32, 64)
@@ -50,7 +53,9 @@ inline void pow2_scale(float mx, thread float& sc, thread float& inv_sc) {
 
 kernel void poly_gdn_cprep_qk_64(constant GdnMppArgs& a [[buffer(0)]],
                                  uint2 tg [[threadgroup_position_in_grid]],
-                                 ushort tid [[thread_index_in_threadgroup]]) {
+                                 ushort tid [[thread_index_in_threadgroup]],
+                                 ushort sg [[simdgroup_index_in_threadgroup]],
+                                 ushort lane [[thread_index_in_simdgroup]]) {
     const int hk = int(tg.x);
     const int c = int(tg.y);
     const int t0 = c * kGdnGC;
@@ -66,18 +71,45 @@ kernel void poly_gdn_cprep_qk_64(constant GdnMppArgs& a [[buffer(0)]],
 
     device half4* qh4 = reinterpret_cast<device half4*>(qh_c);
     device half4* kh4 = reinterpret_cast<device half4*>(kh_c);
-    for (int idx = int(tid); idx < kGdnGC * 32; idx += 128) {
-        const int t = idx >> 5;
-        const int w = idx & 31;
-        if (t < nb) {
-            const ulong base = ulong(a.row_off + t0 + t) * row_n;
-            const float4 qv = *reinterpret_cast<device const float4*>(qkv + base + ulong(hk) * kGdnDim + ulong(w) * 4);
-            const float4 kv = *reinterpret_cast<device const float4*>(qkv + base + ulong(a.keys + hk) * kGdnDim + ulong(w) * 4);
-            qh4[idx] = half4(qv * kSqrt128);
-            kh4[idx] = half4(kv);
-        } else {
-            qh4[idx] = half4(0.0h);
-            kh4[idx] = half4(0.0h);
+    if ((a.flags & 1) != 0) {
+        // Fused Q/K L2 norm + FP16 pack: 4 warps x 32 lanes, each warp owns full 128-dim head for 16 rows.
+        // Exact mathematical cancellation: (q * rsqrt(qs + eps) * rsqrt(128)) * sqrt(128) == q * rsqrt(qs + eps).
+        // Zero TGSM and zero threadgroup barriers needed during normalization; leaves qkv un-mutated.
+        for (int t = int(sg); t < kGdnGC; t += 4) {
+            const int idx = (t << 5) + int(lane);
+            if (t < nb) {
+                const ulong base = ulong(a.row_off + t0 + t) * row_n;
+                const float4 qv = *reinterpret_cast<device const float4*>(
+                    qkv + base + ulong(hk) * kGdnDim + ulong(lane) * 4);
+                const float4 kv = *reinterpret_cast<device const float4*>(
+                    qkv + base + ulong(a.keys + hk) * kGdnDim + ulong(lane) * 4);
+                const float qs = simd_sum(dot(qv, qv));
+                const float ks = simd_sum(dot(kv, kv));
+                const float qi = rsqrt(qs + a.eps);
+                const float ki = rsqrt(ks + a.eps);
+                qh4[idx] = half4(qv * qi);
+                kh4[idx] = half4(kv * ki);
+            } else {
+                qh4[idx] = half4(0.0h);
+                kh4[idx] = half4(0.0h);
+            }
+        }
+    } else {
+        for (int idx = int(tid); idx < kGdnGC * 32; idx += 128) {
+            const int t = idx >> 5;
+            const int w = idx & 31;
+            if (t < nb) {
+                const ulong base = ulong(a.row_off + t0 + t) * row_n;
+                const float4 qv = *reinterpret_cast<device const float4*>(
+                    qkv + base + ulong(hk) * kGdnDim + ulong(w) * 4);
+                const float4 kv = *reinterpret_cast<device const float4*>(
+                    qkv + base + ulong(a.keys + hk) * kGdnDim + ulong(w) * 4);
+                qh4[idx] = half4(qv * kSqrt128);
+                kh4[idx] = half4(kv);
+            } else {
+                qh4[idx] = half4(0.0h);
+                kh4[idx] = half4(0.0h);
+            }
         }
     }
     threadgroup_barrier(mem_flags::mem_device);
@@ -388,17 +420,28 @@ kernel void poly_gdn_cprep_wu_64(constant GdnMppArgs& a [[buffer(0)]],
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // Dynamic scale u_scale for Uh = T * (diag(beta) * V / u_scale), vectorized float4 scan.
+    // Dynamic scale u_scale + single-pass V load for Uh = T * (diag(beta) * V / u_scale).
+    float4 bv0[8], bv1[8];
     float vmax = 0.0f;
-    for (int idx = int(tid); idx < nb * 32; idx += 128) {
-        const int t = idx >> 5;
-        const int w = idx & 31;
-        const ulong row = ulong(a.row_off + t0 + t);
-        const float b = beta[row * ulong(a.heads) + ulong(h)];
-        const float4 vv = *reinterpret_cast<device const float4*>(
-            qkv + row * row_n + ulong(2 * a.keys + h) * kGdnDim + ulong(w) * 4);
-        const float4 ab = fabs(vv * b);
-        vmax = max(vmax, max(max(ab.x, ab.y), max(ab.z, ab.w)));
+#pragma clang loop unroll(full)
+    for (int k = 0; k < 8; ++k) {
+        const int idx = int(tid) + k * 128;
+        const int t = idx >> 4;
+        const int d4 = idx & 15;
+        if (t < nb) {
+            const ulong row = ulong(a.row_off + t0 + t);
+            const float b = beta[row * ulong(a.heads) + ulong(h)];
+            device const float* v_row = qkv + row * row_n + ulong(2 * a.keys + h) * kGdnDim;
+            const float4 v0 = *reinterpret_cast<device const float4*>(v_row + ulong(d4 * 4)) * b;
+            const float4 v1 = *reinterpret_cast<device const float4*>(v_row + ulong(kGdnGC + d4 * 4)) * b;
+            bv0[k] = v0;
+            bv1[k] = v1;
+            const float4 ab = max(fabs(v0), fabs(v1));
+            vmax = max(vmax, max(max(ab.x, ab.y), max(ab.z, ab.w)));
+        } else {
+            bv0[k] = float4(0.0f);
+            bv1[k] = float4(0.0f);
+        }
     }
     vmax = simd_max(vmax);
     threadgroup float* red4 = reinterpret_cast<threadgroup float*>(tg.h.Bh);
@@ -411,25 +454,22 @@ kernel void poly_gdn_cprep_wu_64(constant GdnMppArgs& a [[buffer(0)]],
     pow2_scale(vmax, u_scale, inv_u_scale);
     if (tid == 0) uw_scale[hc_idx] = float2(u_scale, w_scale);
 
-    for (int d0 = 0; d0 < kGdnDim; d0 += kGdnGC) {
-        for (int idx = int(tid); idx < kGdnGC * 16; idx += 128) {
-            const int t = idx >> 4;
-            const int d4 = idx & 15;
-            if (t < nb) {
-                const ulong row = ulong(a.row_off + t0 + t);
-                const float scale_t = beta[row * ulong(a.heads) + ulong(h)] * inv_u_scale;
-                const float4 vv = *reinterpret_cast<device const float4*>(
-                    qkv + row * row_n + ulong(2 * a.keys + h) * kGdnDim + ulong(d0 + d4 * 4));
-                bh4[idx] = half4(vv * scale_t);
-            } else {
-                bh4[idx] = half4(0.0h);
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        auto mUh = tUh.slice(d0, 0);
-        op64.run(tTh, tBh, mUh);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(full)
+    for (int k = 0; k < 8; ++k) {
+        bh4[int(tid) + k * 128] = half4(bv0[k] * inv_u_scale);
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    auto mUh0 = tUh.slice(0, 0);
+    op64.run(tTh, tBh, mUh0);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+#pragma clang loop unroll(full)
+    for (int k = 0; k < 8; ++k) {
+        bh4[int(tid) + k * 128] = half4(bv1[k] * inv_u_scale);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    auto mUh1 = tUh.slice(kGdnGC, 0);
+    op64.run(tTh, tBh, mUh1);
 }
 
 kernel void poly_gdn_cstate_mpp_64(constant GdnMppArgs& a [[buffer(0)]],

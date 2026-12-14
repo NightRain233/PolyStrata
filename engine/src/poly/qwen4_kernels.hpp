@@ -22,6 +22,8 @@ void q4_gr_norm_quant(const float* r, const float* w_norm, float* xn, void* xq,
 #if defined(STRATA_GPU_SYCL)
 /// The byte offset of the halves Mmq::quantize() writes in its buffer for rows x cols.
 size_t mmq_halves_at(int64_t rows, int64_t cols);
+#endif
+#if defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_METAL)
 /// q4_gr_norm_quant() without Q8_1, xn also written as Mmq::quantize(xn, ...) of rows x (hc * n_embd) writes it into mq
 /// (the same halves), for the prompt's product of xn.  With inv: xn's floats are not written, each row's 1 / rms goes to
 /// inv[row * hc + stream] for q4_gr_gate_mean_r().
@@ -34,6 +36,23 @@ void q4_gr_write_norm_half(float* r, const float* block_out, const float* prev_i
 /// the same values as from the xn q4_gr_norm_half() would have written.  4 streams.
 void q4_gr_gate_mean_r(const float* r, const float* inv, const float* w_norm, const float* gate, float* mixed,
                        void* mixed_xq, int n_embd, int hc, int rows, void* stream);
+#endif
+#if defined(STRATA_GPU_METAL)
+/// Metal prefill variant of q4_gr_gate_mean_quant(): writes FP32 mixed and (when mixed_half != nullptr) FP16 halves
+/// directly into mixed_half [rows, n_embd] (matching poly_tohalf), skipping Q8_1 quantization.
+void q4_gr_gate_mean_half(const float* xn, const float* gate, float* mixed, void* mixed_half,
+                          int n_embd, int hc, int rows, void* stream);
+/// Metal prefill variant of q4_gr_gate_mean_r(): reconstructs xn from r, inv, w_norm (4 streams), writes FP32 mixed
+/// and (when mixed_half != nullptr) FP16 halves directly into mixed_half [rows, n_embd], skipping Q8_1 quantization.
+void q4_gr_gate_mean_r_half(const float* r, const float* inv, const float* w_norm, const float* gate, float* mixed,
+                            void* mixed_half, int n_embd, int hc, int rows, void* stream);
+/// Metal prefill variant of q4_gr_split_silu_quant(): writes FP32 lo, inject, and (when lo_half != nullptr) FP16 halves
+/// directly into lo_half [rows, hc_lr] (matching poly_tohalf), skipping Q8_1 quantization.
+void q4_gr_split_silu_half(const float* lo_inj, float* lo, void* lo_half, float* inject,
+                           int hc_lr, int hc, int rows, void* stream);
+/// Metal prefill variant of q4_gr_silu_quant(): in-place silu(lo / hc) and (when lo_half != nullptr) FP16 halves
+/// directly into lo_half [rows, hc_lr] (matching poly_tohalf), skipping Q8_1 quantization.
+void q4_gr_silu_half(float* lo, void* lo_half, int hc_lr, int hc, int rows, void* stream);
 #endif
 
 /// Residual scatter write in place on r [rows, hc * n_embd]:
@@ -376,6 +395,14 @@ bool q4_metal_parallel_waves_enabled() noexcept;
 /// Returns true iff STRATA_METAL_FUSED_EPILOGUE=1 is set (default 0, opt-in).
 bool q4_metal_fused_epilogue_enabled() noexcept;
 
+/// Opt-in Metal prefill fusion ablation flags (default OFF when unset; inherit STRATA_METAL_PREFILL_FUSE):
+/// - STRATA_METAL_Q4_DEFER_GR: defer FFN q4_gr_write into next layer's hc_attn gr_read_after_write during prefill.
+/// - STRATA_METAL_Q4_GR_HALF: direct FP16 mqx_ output from GR norm/silu/gate_mean (skip Q8_1 quant during prefill).
+/// - STRATA_METAL_Q4_GR_NO_XN: skip gr_xn_ FP32 write (save inv + q4_gr_gate_mean_r), active only with GR_HALF.
+bool q4_metal_defer_gr_enabled() noexcept;
+bool q4_metal_gr_half_enabled() noexcept;
+bool q4_metal_gr_no_xn_enabled() noexcept;
+
 /// Workspace sizes (in floats) required for `part_buf` and `ssg_buf` in `q4_gr_fused_read`
 /// for up to `max_rows` (<= 8; chunks of up to 4 reuse the same scratch).
 struct Q4GrFusedScratch {
@@ -412,6 +439,24 @@ bool q4_gr_fused_read(int w_down_type, const void* w_down,
 void q4_router_plus_shgate(const void* w_gate, bool gate_is_bf16, const float* w_sh_gate,
                            const float* xn, float* rl_out, float* sg_out,
                            int n_embd, int n_expert, int rows, void* stream);
+
+/// Strided sliding-window 4-tap causal depthwise conv1d + SiLU on Metal (no snapshots):
+/// reads x[r * x_stride + c], updates state[c * 3 + 0..2], writes contiguous out[r * channels + c].
+void q4_conv4_silu_strided(const float* x, int x_stride, float* state, const float* w, float* out,
+                           int channels, int rows, void* stream);
+
+/// Strided GDN sigmoid step on Metal (no snapshots):
+/// - If beta_alpha_raw != nullptr: reads raw beta at [row * ba_stride + h] and raw alpha at
+///   [row * ba_stride + heads + h], writing transformed decay -> alpha and sigmoid -> beta.
+/// - Reads z at [row * z_stride + h * dim + i].
+/// - If out_f16 != nullptr: writes gated RMSNorm output directly as FP16 to out_f16 [rows, heads * dim]
+///   (skipping the FP32 writeback to out_f32, while still using out_f32 as the scan output buffer).
+void q4_gdn_step_sigmoid_strided(float* qkv, float* alpha, float* beta,
+                                 const float* beta_alpha_raw, int ba_stride,
+                                 const float* dt, const float* a, float* state,
+                                 const float* z, int z_stride,
+                                 const float* norm, float* out_f32, void* out_f16,
+                                 int dim, int heads, int keys, int rows, float eps, void* stream);
 #else
 /// Multi-sequence variant of q4_gdn_decode_fused for Engine::step() (replaces 2x q4_split_2d + conv4_silu_seqs +
 /// gdn_step_seqs_sigmoid + B.wo Q8_1 quant: 8 launches -> 3 launches across all sequences in one pass).

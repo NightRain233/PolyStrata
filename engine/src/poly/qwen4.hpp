@@ -431,10 +431,11 @@ private:
 
     GrWeights load_gr(int il, const char* prefix, bool need_inject);
     Dev load_hc_norm(const TensorInfo* t, const std::string& name);
-    void gr_read(const GrWeights& w, const float* r_in, float* out_mixed, void* out_xq, float* out_inj, int n);
+    void gr_read(const GrWeights& w, const float* r_in, float* out_mixed, void* out_xq, float* out_inj, int n,
+                 void* out_half = nullptr);
     void gr_read_after_write(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
                              float* out_mixed, void* out_xq, float* out_inj, int n,
-                             const Q4GrMoeCombine* moe_combine = nullptr);
+                             const Q4GrMoeCombine* moe_combine = nullptr, void* out_half = nullptr);
     bool try_gr_fused(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
                       float* out_mixed, void* out_xq, float* out_inj, int n,
                       const Q4GrMoeCombine* moe_combine = nullptr);
@@ -445,13 +446,16 @@ private:
     bool can_sh_lin_pair_wave(const Layer& L, int il, int n) const;
     bool can_moe_parallel_wave(const Layer& L, int il, int n) const;
     bool launch_sh_gu_swiglu_q8(const Layer& L, int il, int n);
+    bool metal_gr_half_mat_ok(const Dev& w, int n, int expected_n_in) const;
 #endif
-    // r_xn (SYCL): xn is not in memory; the gate mean makes it again from r_xn, gr_inv_ and w.norm
+    // r_xn (SYCL/Metal): xn is not in memory; the gate mean makes it again from r_xn, gr_inv_ and w.norm
     void gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* out_xq, float* out_inj, int n,
-                   const float* r_xn = nullptr);
+                   const float* r_xn = nullptr, bool first_half_in_mqx = false, void* out_half = nullptr);
 #if defined(STRATA_GPU_SYCL)
     int gr_half_type(const Dev& w, int n) const;
     bool gr_no_xn(const GrWeights& w) const;
+#endif
+#if defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_METAL)
     float* gr_inv_ = nullptr;   ///< the GR norm's 1 / rms a row and stream, when xn is not written (gr_no_xn())
 #endif
 

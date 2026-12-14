@@ -2379,7 +2379,7 @@ void Qwen4::assign_scratch() {
     // GR buffers (kept outside recurrent/attention union; gr_xn_ >= 2*hc_dim_ for MTP eh_concat even at buf_rows_==1)
     gr_xn_ = fbuf(std::max<size_t>(n, 2) * (size_t) hc_dim_);
     gr_gate_ = fbuf(n * (size_t) hc_dim_);
-#if defined(STRATA_GPU_SYCL)
+#if defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_METAL)
     gr_inv_ = fbuf(n * (size_t) hc_);
 #endif
     gr_lo_inj_ = fbuf(n * (size_t) (hc_lr_ + hc_));
@@ -2748,7 +2748,7 @@ bool Qwen4::prepare_step_host_only(const int32_t* tokens, int n, const void** h_
 // ---- Fused Gated Residual ----
 
 void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* out_xq, float* out_inj, int n,
-                      const float* r_xn) {
+                      const float* r_xn, bool first_half_in_mqx, void* out_half) {
     auto needs_q8 = [&](const Dev& d) {
 #if !defined(STRATA_GPU_METAL)
         return mat_uses_q8_1(d, n);
@@ -2758,12 +2758,15 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
 #endif
     };
 #if defined(STRATA_GPU_METAL)
+    const bool up_half = q4_metal_gr_half_enabled() && metal_gr_half_mat_ok(w.up, n, hc_lr_);
     const bool metal_up_f32 =
         opt_.metal_optimize && n >= 1 && n <= 8 && hc_ == 4 && hc_lr_ == 256 &&
         n_embd_ > 0 && (n_embd_ % 32 == 0) && w.up.p && w.up.scale == 1.0f &&
         (w.up.type == 14u || w.up.type == 8u || w.up.type == 12u);
-    const bool q_up = !metal_up_f32 && needs_q8(w.up) && (hc_lr_ % 32 == 0);
+    const bool q_up = !up_half && !metal_up_f32 && needs_q8(w.up) && (hc_lr_ % 32 == 0);
 #else
+    (void) first_half_in_mqx;
+    (void) out_half;
     const bool q_up = needs_q8(w.up) && (hc_lr_ % 32 == 0);
 #endif
     void* lo_xq_buf = q_up ? q8_ : nullptr;
@@ -2793,13 +2796,41 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
     }
     if (!down_done) {
         if (w.down_inject.p) {
+#if defined(STRATA_GPU_METAL)
+            if (first_half_in_mqx) lin_half(w.down_inject, gr_xn_, gr_lo_inj_, n, mqx_);
+            else lin(w.down_inject, gr_xn_, gr_lo_inj_, n, q_first ? q8_ : nullptr);
+            if (up_half) {
+                drop_held_x();
+                q4_gr_split_silu_half(gr_lo_inj_, gr_lo_, mqx_, out_inj, hc_lr_, hc_, n, st_);
+            } else {
+                q4_gr_split_silu_quant(gr_lo_inj_, gr_lo_, lo_xq_buf, out_inj, hc_lr_, hc_, n, st_);
+            }
+#else
             lin(w.down_inject, gr_xn_, gr_lo_inj_, n, q_first ? q8_ : nullptr);
             q4_gr_split_silu_quant(gr_lo_inj_, gr_lo_, lo_xq_buf, out_inj, hc_lr_, hc_, n, st_);
+#endif
         } else {
+#if defined(STRATA_GPU_METAL)
+            if (first_half_in_mqx) lin_half(w.down, gr_xn_, gr_lo_, n, mqx_);
+            else lin(w.down, gr_xn_, gr_lo_, n, q_first ? q8_ : nullptr);
+            if (w.inject.p && out_inj) {
+                if (first_half_in_mqx && metal_gr_half_mat_ok(w.inject, n, hc_dim_))
+                    lin_half(w.inject, gr_xn_, out_inj, n, mqx_);
+                else
+                    lin(w.inject, gr_xn_, out_inj, n, (q_first && needs_q8(w.inject)) ? q8_ : nullptr);
+            }
+            if (up_half) {
+                drop_held_x();
+                q4_gr_silu_half(gr_lo_, mqx_, hc_lr_, hc_, n, st_);
+            } else {
+                q4_gr_silu_quant(gr_lo_, lo_xq_buf, hc_lr_, hc_, n, st_);
+            }
+#else
             lin(w.down, gr_xn_, gr_lo_, n, q_first ? q8_ : nullptr);
             if (w.inject.p && out_inj)
                 lin(w.inject, gr_xn_, out_inj, n, (q_first && needs_q8(w.inject)) ? q8_ : nullptr);
             q4_gr_silu_quant(gr_lo_, lo_xq_buf, hc_lr_, hc_, n, st_);
+#endif
         }
     }
 
@@ -2816,6 +2847,20 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
         return;
     }
 #endif
+#if defined(STRATA_GPU_METAL)
+    if (up_half) lin_half(w.up, gr_lo_, gr_gate_, n, mqx_);
+    else lin(w.up, gr_lo_, gr_gate_, n, lo_xq_buf);
+    if (out_half) {
+        drop_held_x();
+        if (r_xn) q4_gr_gate_mean_r_half(r_xn, gr_inv_, fp(w.norm), gr_gate_, out_mixed, out_half, n_embd_, hc_, n, st_);
+        else q4_gr_gate_mean_half(gr_xn_, gr_gate_, out_mixed, out_half, n_embd_, hc_, n, st_);
+        return;
+    }
+    if (r_xn) {
+        q4_gr_gate_mean_r(r_xn, gr_inv_, fp(w.norm), gr_gate_, out_mixed, out_xq, n_embd_, hc_, n, st_);
+        return;
+    }
+#else
     lin(w.up, gr_lo_, gr_gate_, n, lo_xq_buf);
 #if defined(STRATA_GPU_SYCL)
     if (r_xn) {
@@ -2824,6 +2869,7 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
     }
 #else
     (void) r_xn;
+#endif
 #endif
     q4_gr_gate_mean_quant(gr_xn_, gr_gate_, out_mixed, out_xq, n_embd_, hc_, n, st_);
 }
@@ -2929,11 +2975,13 @@ bool Qwen4::try_gr_hc_fp8(const GrWeights& w, float* r_io, const float* block_ou
 #endif
 }
 
-void Qwen4::gr_read(const GrWeights& w, const float* r_in, float* out_mixed, void* out_xq, float* out_inj, int n) {
+void Qwen4::gr_read(const GrWeights& w, const float* r_in, float* out_mixed, void* out_xq, float* out_inj, int n,
+                    void* out_half) {
 #if !defined(STRATA_GPU_SYCL)
 #if defined(STRATA_GPU_METAL)
     if (opt_.metal_optimize && q4_metal_gr_fused_enabled() && n >= 1 && n <= 8 &&
 #else
+    (void) out_half;
     if (hc_fp8_active() &&
         try_gr_hc_fp8(w, const_cast<float*>(r_in), nullptr, nullptr, out_mixed, out_xq, out_inj, n)) {
         return;
@@ -2943,6 +2991,8 @@ void Qwen4::gr_read(const GrWeights& w, const float* r_in, float* out_mixed, voi
         try_gr_fused(w, const_cast<float*>(r_in), nullptr, nullptr, out_mixed, out_xq, out_inj, n)) {
         return;
     }
+#else
+    (void) out_half;
 #endif
     auto needs_q8 = [&](const Dev& d) {
 #if !defined(STRATA_GPU_METAL)
@@ -2963,14 +3013,23 @@ void Qwen4::gr_read(const GrWeights& w, const float* r_in, float* out_mixed, voi
         gr_finish(w, false, out_mixed, out_xq, out_inj, n, no_xn ? r_in : nullptr);
         return;
     }
+#elif defined(STRATA_GPU_METAL)
+    if (q4_metal_gr_half_enabled() && metal_gr_half_mat_ok(w_first, n, hc_dim_)) {
+        const bool no_xn = q4_metal_gr_no_xn_enabled() && !w.inject.p && hc_ == 4 && gr_inv_ != nullptr;
+        drop_held_x();
+        q4_gr_norm_half(r_in, fp(w.norm), gr_xn_, mqx_, n_embd_, hc_, n, rms_eps_, st_, no_xn ? gr_inv_ : nullptr);
+        gr_finish(w, false, out_mixed, out_xq, out_inj, n, no_xn ? r_in : nullptr, /*first_half_in_mqx=*/true,
+                  out_half);
+        return;
+    }
 #endif
     q4_gr_norm_quant(r_in, fp(w.norm), gr_xn_, q_first ? q8_ : nullptr, n_embd_, hc_, n, rms_eps_, st_);
-    gr_finish(w, q_first, out_mixed, out_xq, out_inj, n);
+    gr_finish(w, q_first, out_mixed, out_xq, out_inj, n, nullptr, false, out_half);
 }
 
 void Qwen4::gr_read_after_write(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
                                 float* out_mixed, void* out_xq, float* out_inj, int n,
-                                const Q4GrMoeCombine* moe_combine) {
+                                const Q4GrMoeCombine* moe_combine, void* out_half) {
 #if !defined(STRATA_GPU_SYCL)
 #if defined(STRATA_GPU_METAL)
     if (opt_.metal_optimize && q4_metal_gr_fused_enabled() && n >= 1 && n <= 8 &&
@@ -2980,11 +3039,12 @@ void Qwen4::gr_read_after_write(const GrWeights& w, float* r_io, const float* bl
     if (moe_combine) {
         q4_moe_combine_gr_write(r_io, moe_combine->sh_fo, moe_combine->sg, moe_combine->moe_d, moe_combine->moe_w,
                                 nullptr, nullptr, prev_inj, nullptr, 0, n_embd_, moe_combine->n_used, hc_, n, st_);
-        gr_read(w, r_io, out_mixed, out_xq, out_inj, n);
+        gr_read(w, r_io, out_mixed, out_xq, out_inj, n, out_half);
         return;
     }
 #else
     (void) moe_combine;
+    (void) out_half;
     if (hc_fp8_active() &&
         try_gr_hc_fp8(w, r_io, block_out, prev_inj, out_mixed, out_xq, out_inj, n)) {
         return;
@@ -2996,6 +3056,7 @@ void Qwen4::gr_read_after_write(const GrWeights& w, float* r_io, const float* bl
 #endif
 #else
     (void) moe_combine;
+    (void) out_half;
 #endif
     auto needs_q8 = [&](const Dev& d) {
 #if !defined(STRATA_GPU_METAL)
@@ -3017,11 +3078,32 @@ void Qwen4::gr_read_after_write(const GrWeights& w, float* r_io, const float* bl
         gr_finish(w, false, out_mixed, out_xq, out_inj, n, no_xn ? r_io : nullptr);
         return;
     }
+#elif defined(STRATA_GPU_METAL)
+    if (q4_metal_gr_half_enabled() && metal_gr_half_mat_ok(w_first, n, hc_dim_)) {
+        const bool no_xn = q4_metal_gr_no_xn_enabled() && !w.inject.p && hc_ == 4 && gr_inv_ != nullptr;
+        drop_held_x();
+        q4_gr_write_norm_half(r_io, block_out, prev_inj, fp(w.norm), gr_xn_, mqx_, n_embd_, hc_, n, rms_eps_, st_,
+                              no_xn ? gr_inv_ : nullptr);
+        gr_finish(w, false, out_mixed, out_xq, out_inj, n, no_xn ? r_io : nullptr, /*first_half_in_mqx=*/true,
+                  out_half);
+        return;
+    }
 #endif
     q4_gr_write_norm_quant(r_io, block_out, prev_inj, fp(w.norm), gr_xn_, q_first ? q8_ : nullptr,
                            n_embd_, hc_, n, rms_eps_, st_);
-    gr_finish(w, q_first, out_mixed, out_xq, out_inj, n);
+    gr_finish(w, q_first, out_mixed, out_xq, out_inj, n, nullptr, false, out_half);
 }
+
+#if defined(STRATA_GPU_METAL)
+bool Qwen4::metal_gr_half_mat_ok(const Dev& w, int n, int expected_n_in) const {
+    if (!mmq_ || !mqx_ || prompt_lent_ || work_lent_ || n < kStageRows) return false;
+    if (!w.p || w.type == kTypeF32 || w.n_in != expected_n_in || w.n_out <= 0) return false;
+    if (expected_n_in <= 0 || (expected_n_in % 4) != 0 || !mm_rows_active(expected_n_in)) return false;
+    if ((size_t) n * (size_t) expected_n_in * 2 > mqx_bytes_) return false;
+    if (w.type == kTypeBF16) return true;
+    return Mmq::fits((int) w.type, w.n_out, w.n_in) && !(half_sum_guard_ && Mmq::half_sums((int) w.type));
+}
+#endif
 
 #if defined(STRATA_GPU_SYCL)
 // The type of a prompt's first GR product when lin() would quantize xn whole into mqx_ for it (Mmq, no guard), the
@@ -4090,6 +4172,52 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
             lin(B.wo, gated_, ao_, n);
             return;
         }
+    }
+#elif defined(STRATA_GPU_METAL)
+    // Opt-in Metal GDN prefill fusion (STRATA_METAL_GDN_FUSE=1, or inherits STRATA_METAL_PREFILL_FUSE=1 unless
+    // STRATA_METAL_GDN_FUSE=0): skips both q4_split_2d launches, runs strided sliding-window vec4 conv4_silu,
+    // strided beta_alpha gates, and strided direct-FP16 gdn_out_sigmoid into mqx_ for B.wo.
+    static const bool metal_gdn_fuse = [] {
+        auto is_truthy = [](const char* v) -> bool {
+            if (!v || !*v) return false;
+            std::string s;
+            for (const char* p = v; *p; ++p) {
+                const char c = *p;
+                s.push_back((c >= 'A' && c <= 'Z') ? char(c - 'A' + 'a') : c);
+            }
+            return s == "1" || s == "on" || s == "true" || s == "yes";
+        };
+        const char* v = std::getenv("STRATA_METAL_GDN_FUSE");
+        if (v && *v) return is_truthy(v);
+        return is_truthy(std::getenv("STRATA_METAL_PREFILL_FUSE"));
+    }();
+    if (metal_gdn_fuse && !rows_of_ && !recording_ && !snap_bits_ && n >= kStageRows) {
+        same.reset();
+        drop_held_x();
+        const float* qkv_src = B.wqkv_gate.p ? qkv_gate_ : proj_;
+        const int qkv_stride = B.wqkv_gate.p ? (conv_dim_ + d_inner_) : conv_dim_;
+        q4_conv4_silu_strided(qkv_src, qkv_stride, S.past, fp(B.conv), qkv_, conv_dim_, n, st_);
+        const float* z_src = B.wqkv_gate.p ? (qkv_gate_ + conv_dim_) : z_;
+        const int z_stride = B.wqkv_gate.p ? (conv_dim_ + d_inner_) : d_inner_;
+        // CRITICAL: ssm_beta_alpha.weight stores beta FIRST [0..v_heads-1], alpha SECOND [v_heads..2*v_heads-1]!
+        const float* ba_raw = B.beta_alpha.p ? beta_alpha_ : nullptr;
+        const int ba_stride = B.beta_alpha.p ? (2 * v_heads_) : 0;
+        const bool wo_half = mmq_ && mqx_ && !prompt_lent_ && !work_lent_ && mm_rows_active(d_inner_) &&
+                             (size_t) n * (size_t) d_inner_ * 2 <= mqx_bytes_ &&
+                             B.wo.p && B.wo.n_in == d_inner_ && B.wo.type != kTypeF32 &&
+                             (B.wo.type == kTypeBF16 ||
+                              (Mmq::fits((int) B.wo.type, B.wo.n_out, B.wo.n_in) &&
+                               !(half_sum_guard_ && Mmq::half_sums((int) B.wo.type))));
+        q4_gdn_step_sigmoid_strided(qkv_, alpha_, beta_, ba_raw, ba_stride,
+                                    fp(B.dt), fp(B.a), S.s, z_src, z_stride,
+                                    fp(B.o_norm), gated_, wo_half ? mqx_ : nullptr,
+                                    s_dim_, v_heads_, k_heads_, n, rms_eps_, st_);
+        if (wo_half) {
+            lin_half(B.wo, gated_, ao_, n, mqx_);
+        } else {
+            lin(B.wo, gated_, ao_, n);
+        }
+        return;
     }
 #endif
 
@@ -6342,20 +6470,34 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
             }
         }
     }
+#if defined(STRATA_GPU_METAL)
+    const bool metal_gr_half = q4_metal_gr_half_enabled() && mmq_ && n >= kStageRows && mm_rows_active(n_embd_);
+    const bool metal_samex = quantize_once() && n >= kStageRows;
+    void* const attn_xq = metal_gr_half ? nullptr : xq_;
+    void* const attn_half =
+        (metal_gr_half && metal_samex && !recording_ && !rows_of_ && mqx_ && !prompt_lent_ && !work_lent_ &&
+         (size_t) n * (size_t) n_embd_ * 2 <= mqx_bytes_)
+            ? mqx_
+            : nullptr;
+#endif
     if (deferred) {
 #if defined(STRATA_GPU_METAL)
         if (deferred_mc) {
             const Q4GrMoeCombine mc{sh_fo_, sg_, d_, d_wts_, n_used_};
-            gr_read_after_write(B.hc_attn, r_, fo_, gr_inj_ffn_, xn_, xq_, gr_inj_attn_, n, &mc);
+            gr_read_after_write(B.hc_attn, r_, fo_, gr_inj_ffn_, xn_, attn_xq, gr_inj_attn_, n, &mc, attn_half);
         } else {
-            gr_read_after_write(B.hc_attn, r_, fo_, gr_inj_ffn_, xn_, xq_, gr_inj_attn_, n);
+            gr_read_after_write(B.hc_attn, r_, fo_, gr_inj_ffn_, xn_, attn_xq, gr_inj_attn_, n, nullptr, attn_half);
         }
 #else
         (void) deferred_mc;
         gr_read_after_write(B.hc_attn, r_, fo_, gr_inj_ffn_, xn_, xq_, gr_inj_attn_, n);
 #endif
     } else {
+#if defined(STRATA_GPU_METAL)
+        gr_read(B.hc_attn, r_, xn_, attn_xq, gr_inj_attn_, n, attn_half);
+#else
         gr_read(B.hc_attn, r_, xn_, xq_, gr_inj_attn_, n);
+#endif
     }
     dbg("attn_in", il, xn_, n_embd_);
     if (df2_ && df2_tap_block_input_ && !rows_of_ && !in_step_ && il < (int) df2_tap_slot_.size()) {
@@ -6410,10 +6552,31 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
             }
         }
     }
-    if (B.gdn) gdn(B, S, n);
-    else attn(B, S, il, pos_, n);
+    {
+#if defined(STRATA_GPU_METAL)
+        std::optional<SameX> attn_same;
+        if (metal_samex) {
+            attn_same.emplace(*this);
+            if (attn_half) hold_x(xn_, n_embd_, n, -1);
+        }
+#endif
+        if (B.gdn) gdn(B, S, n);
+        else attn(B, S, il, pos_, n);
+    }
     dbg("attn", il, ao_, n_embd_);
+#if defined(STRATA_GPU_METAL)
+    const bool ffn_batched = !L.moe || batched(L, n);
+    void* const ffn_xq = (metal_gr_half && ffn_batched) ? nullptr : xq_;
+    void* const ffn_half =
+        (metal_gr_half && metal_samex && !recording_ && !rows_of_ && L.moe && batched(L, n) && !in_co_read_ && mqx_ &&
+         !prompt_lent_ && !work_lent_ && (size_t) n * (size_t) n_embd_ * 2 <= mqx_bytes_)
+            ? mqx_
+            : nullptr;
+    gr_read_after_write(B.hc_ffn, r_, ao_, gr_inj_attn_, xn_, ffn_xq, gr_inj_ffn_, n, nullptr, ffn_half);
+    if (ffn_half) hold_x_handoff(xn_, n_embd_, n, -1);
+#else
     gr_read_after_write(B.hc_ffn, r_, ao_, gr_inj_attn_, xn_, xq_, gr_inj_ffn_, n);
+#endif
     dbg("ffn_in", il, xn_, n_embd_);
     if (!batched(L, n)) {
 #if defined(STRATA_GPU_METAL)
@@ -6470,8 +6633,13 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
     } else {
         // Inside a whole-pass recording, defer the FFN residual write into the next layer's hc_attn
         // gr_read_after_write (eliminating 1 kernel dispatch, 1 memory barrier, and 1 full r_ round-trip per layer).
-        const bool can_defer = !loop_on() && whole_rec_ && !whole_chunk_end_ && !opt_.dump && il + 1 < hi_ &&
-                               !blocks_[(size_t) (il + 1)].has_ple &&
+        // When STRATA_METAL_Q4_DEFER_GR (or STRATA_METAL_PREFILL_FUSE) is enabled, also defer during sequential
+        // prompt prefill (n >= kStageRows) where layers run in order on the same r_/fo_/gr_inj_ffn_.
+        const bool defer_prefill =
+            q4_metal_defer_gr_enabled() && n >= kStageRows && !recording_ && !in_step_ && !rows_of_ && !halves_ &&
+            !shared_ahead_ && !in_co_read_;
+        const bool can_defer = !loop_on() && (whole_rec_ || defer_prefill) && !whole_chunk_end_ && !opt_.dump &&
+                               il + 1 < hi_ && !blocks_[(size_t) (il + 1)].has_ple &&
                                !(df2_ && !df2_tap_block_input_ && !rows_of_ && !in_step_ &&
                                  il < (int) df2_tap_slot_.size() && df2_tap_slot_[(size_t) il] >= 0);
         if (can_defer) {

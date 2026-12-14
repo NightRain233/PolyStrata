@@ -1,10 +1,34 @@
 #pragma once
 #include "strata/gpu/metal.hpp"
+#include <cstdint>
 #include <string>
 namespace strata::kernels {
 struct MmvqIds;
 // Run all picks, but choose the K1 reduction width for one independent sequence.
 bool native_mmvq_ids(int type, const MmvqIds& a, int count, int ni, int no, void* stream, int picks_per_seq);
+}
+namespace strata::poly {
+/// Alias-safe epoch guard for reusing X_i8 + Xs inside dq_store across SameX dense INT8 prefill calls.
+/// Epoch 0 disables caching / never reuses. Active epoch is thread_local so concurrent threads never clobber
+/// each other and restoring epoch 0 never wipes a cached entry until invalidated or overwritten.
+uint64_t dense_i8_x_epoch() noexcept;
+void set_dense_i8_x_epoch(uint64_t epoch) noexcept;
+void invalidate_dense_i8_x_cache() noexcept;
+void invalidate_dense_i8_x_cache_if(uint64_t epoch) noexcept;
+/// Runtime ablation toggle for STRATA_METAL_DENSE_I8_XCACHE (default on when STRATA_METAL_DENSE_I8 is active).
+void set_dense_i8_x_cache_enabled(bool on) noexcept;
+/// RAII guard that sets the calling thread's dense INT8 X_i8 cache epoch and restores the previous epoch on exit.
+struct DenseI8EpochScope {
+    uint64_t prev = 0;
+    explicit DenseI8EpochScope(uint64_t ep) noexcept : prev(dense_i8_x_epoch()) {
+        set_dense_i8_x_epoch(ep);
+    }
+    ~DenseI8EpochScope() {
+        set_dense_i8_x_epoch(prev);
+    }
+    DenseI8EpochScope(const DenseI8EpochScope&) = delete;
+    DenseI8EpochScope& operator=(const DenseI8EpochScope&) = delete;
+};
 }
 namespace strata::poly::metal_detail {
 struct QArgs {
@@ -35,4 +59,13 @@ void set_mm_tile(const char* tile);
 /// Test hook: mode -1 = env default, 0 = off, 1 = k256, 2 = row; force_non_a10 bypasses is_apple10() guard;
 /// min_n / min_k / max_k >= 0 override the shape gates (-1 keeps env default; max_k = 0 means unlimited).
 void set_dense_i8_mode(int mode, bool force_non_a10 = false, int min_n = -1, int min_k = -1, int max_k = -1);
+/// Test hook: mode -1 = env default, 0 = off, 1 = on; force_non_a10 bypasses is_apple10() / use_gemm_64() guard.
+void set_gemm_auto_tile_mode(int mode, bool force_non_a10 = false);
+/// Test hook: mode -1 = env default, 0 = off, 1 = on.
+void set_mm_16x32_mode(int mode);
+/// Test hook: parse an MM tile string ("TM,TN,TK,SG" or "TMxTNxTKxSG") using the same validator as STRATA_METAL_MM_TILE*.
+bool parse_mm_tile_str(const char* s, int& tm, int& tn, int& tk, int& sg);
+/// Test counters for dense INT8 X_i8 cache verification.
+uint64_t dense_i8_x_cache_hits() noexcept;
+uint64_t dense_i8_x_cache_misses() noexcept;
 }

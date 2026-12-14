@@ -1548,6 +1548,7 @@ Engine::~Engine() {
     defer_aside_.reset();
     aside_.reset();
     workers_.reset();
+    drop_held_x();
     mmq_.reset();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     dense_tc_.reset();
@@ -10732,11 +10733,12 @@ void Engine::lin_half(const Dev& w, const float* x, float* y, int n, const void*
     if (w.scale != 1.0f) axpy(y, w.scale, y, n * w.n_out, false, st_);
 }
 
-const void* Engine::prepare_half_x(const float* x, int64_t cols, int n, bool require_mm_rows) const {
+const void* Engine::prepare_half_x(const float* x, int64_t cols, int n, bool require_mm_rows) {
 #if defined(STRATA_GPU_METAL)
     if (!mmq_ || !mqx_ || n < kStageRows || cols <= 0 || (cols % 4) != 0) return nullptr;
     if ((size_t) n * (size_t) cols * 2 > mqx_bytes_) return nullptr;
     if (require_mm_rows ? !mm_rows_active(cols) : !opt_.metal_optimize) return nullptr;
+    drop_held_x();
     to_half(x, mqx_, cols, cols, n, st_);
     return mqx_;
 #else
@@ -10786,7 +10788,7 @@ void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, f
     if (pair && kernels::native_mmvq_pair((int) w1.type, w1.p, w2.p, xq, y1, y2, w1.n_in, w1.n_out, n, st_, w2.n_out))
         return;
 #else
-    if (n >= kStageRows && w1.n_in == w2.n_in) {
+    if (n >= kStageRows && w1.n_in == w2.n_in && !quantize_once()) {
         const bool bf16_pair = (w1.type == kTypeBF16 && w2.type == kTypeBF16);
         if (const void* xh = prepare_half_x(x, w1.n_in, n, !bf16_pair)) {
             lin_half(w1, x, y1, n, xh);
@@ -10834,9 +10836,44 @@ bool Engine::quantize_once() {
         return !(v && v[0] == '0');
     }();
     return on;
+#elif defined(STRATA_GPU_METAL)
+    static const bool on = [] {
+        auto truthy = [](const char* v) {
+            if (!v || !*v) return false;
+            auto eq = [&](const char* lit) {
+                for (size_t i = 0;; ++i) {
+                    unsigned char a = (unsigned char) v[i];
+                    unsigned char b = (unsigned char) lit[i];
+                    if (a >= 'A' && a <= 'Z') a = (unsigned char) (a - 'A' + 'a');
+                    if (a != b) return false;
+                    if (b == 0) return true;
+                }
+            };
+            return eq("1") || eq("on") || eq("true") || eq("yes");
+        };
+        if (const char* v = std::getenv("STRATA_METAL_SAMEX_F16"); v && *v) return truthy(v);
+        return truthy(std::getenv("STRATA_METAL_PREFILL_FUSE"));
+    }();
+    return on;
 #else
     return false;
 #endif
+}
+
+uint64_t Engine::bump_held_x_epoch() noexcept {
+    static std::atomic<uint64_t> g_next_x_epoch{1};
+    uint64_t ep = g_next_x_epoch.fetch_add(1, std::memory_order_relaxed);
+    while (ep == 0) ep = g_next_x_epoch.fetch_add(1, std::memory_order_relaxed);
+    return ep;
+}
+
+void Engine::invalidate_held_x_epoch() noexcept {
+    if (held_x_epoch_ != 0) {
+#if defined(STRATA_GPU_METAL)
+        poly::invalidate_dense_i8_x_cache_if(held_x_epoch_);
+#endif
+        held_x_epoch_ = 0;
+    }
 }
 
 void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* xq, int rows_per_x, bool xq_is_half) {
@@ -10864,10 +10901,23 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
         // A prompt batch: one matrix product.  The kernel below has a block for every output of every token,
         // and GLM 5.3 Flash's per-head projections are 32,768 outputs a token.
 #if defined(STRATA_GPU_METAL)
-        if (n >= kStageRows && w.type == kTypeBF16 &&
-            gemm_bf16((const uint16_t*) w.p, x, xq_is_half ? xq : nullptr, mqx_, mqx_bytes_, y, w.n_in, w.n_out, per, n,
-                      st_))
-            return;
+        if (n >= kStageRows && w.type == kTypeBF16) {
+            const bool keep = quantize_once() && same_x_ > 0;
+            const bool held = keep && !xq_is_half && held_x_ == x && held_cols_ == w.n_in && held_n_ == n &&
+                              held_type_ == -1;
+            const void* const xh = xq_is_half ? xq : (held ? mqx_ : nullptr);
+            if (gemm_bf16((const uint16_t*) w.p, x, xh, mqx_, mqx_bytes_, y, w.n_in, w.n_out, per, n, st_)) {
+                if (!xq_is_half && !held) {
+                    invalidate_held_x_epoch();
+                    held_x_ = keep ? x : nullptr;
+                    held_cols_ = w.n_in, held_n_ = n, held_type_ = -1;
+                    held_handoff_ = false;
+                    held_x_epoch_ = keep ? bump_held_x_epoch() : 0;
+                }
+                return;
+            }
+            if (!xq_is_half && !held) drop_held_x();
+        }
 #endif
         if (n >= kStageRows && (w.type == kTypeF32 || (wf_ && count <= bf16_max_))) {
             const float* wf = fp(w);
@@ -10888,20 +10938,36 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
         // left as it was for whatever reads it next (both exact): its product comes out divided by the same.
         const bool guard = half_sum_guard_ && Mmq::half_sums((int) w.type);
         if (!guard && xq_is_half && xq && mm_rows_active(w.n_in)) {
+#if defined(STRATA_GPU_METAL)
+            poly::DenseI8EpochScope i8_ep(0);
+#endif
             mmq_->mul(w.p, (int) w.type, w.n_out, w.n_in, 0, 1, xq, nullptr, nullptr, n, n, y, w.n_out, st_);
             return;
         }
+#if defined(STRATA_GPU_METAL)
+        const int want_type = mm_rows_active(w.n_in) ? -1 : (int) w.type;
+#else
+        const int want_type = (int) w.type;
+#endif
         const bool keep = quantize_once() && same_x_ > 0 && !guard;
-        const bool held = keep && held_x_ == x && held_cols_ == w.n_in && held_n_ == n && held_type_ == (int) w.type;
+        const bool held = keep && held_x_ == x && held_cols_ == w.n_in && held_n_ == n && held_type_ == want_type;
         if (!held) {
+            invalidate_held_x_epoch();
             float* xs = const_cast<float*>(x);
             if (guard) guard_half_sums(xs, w.n_in, w.n_in, n, hf_, st_);
             Mmq::quantize(x, nullptr, mqx_, (int) w.type, w.n_in, w.n_in, n, st_);
             if (guard) scale_rows(xs, w.n_in, w.n_in, n, nullptr, hf_, false, st_);
+            held_x_epoch_ = keep ? bump_held_x_epoch() : 0;
         }
         held_x_ = keep ? x : nullptr;
-        held_cols_ = w.n_in, held_n_ = n, held_type_ = (int) w.type;
-        mmq_->mul(w.p, (int) w.type, w.n_out, w.n_in, 0, 1, mqx_, nullptr, nullptr, n, n, y, w.n_out, st_);
+        held_cols_ = w.n_in, held_n_ = n, held_type_ = want_type;
+        held_handoff_ = false;
+        {
+#if defined(STRATA_GPU_METAL)
+            poly::DenseI8EpochScope i8_ep((keep && !recording_) ? held_x_epoch_ : 0);
+#endif
+            mmq_->mul(w.p, (int) w.type, w.n_out, w.n_in, 0, 1, mqx_, nullptr, nullptr, n, n, y, w.n_out, st_);
+        }
         if (guard) scale_rows(y, w.n_out, w.n_out, n, nullptr, hf_, false, st_);
         return;
     }
@@ -15931,6 +15997,10 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     // STRATA_POLY_STAGED_TILES: per size class and round, the staged experts' first rows (tb), and the same counted
     // from the round's first row (tb + n_tile * tile_row)
     int32_t* tb = cb + kClasses * ((size_t) n_expert_ + 1);
+#if defined(STRATA_GPU_METAL)
+    std::optional<SameX> moe_same;
+    if (quantize_once()) moe_same.emplace(*this, /*keep_handoff=*/true);
+#endif
     router_scores(L, n);
     // Routed on the card, a batch hands the host its picks: the host took longer to route a batch of 1,024 tokens
     // than the card took for its experts.
@@ -15947,6 +16017,9 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
 
     moe_shared(L, il, n);
+#if defined(STRATA_GPU_METAL)
+    moe_same.reset();
+#endif
 
     // read() takes a layer's calls one after the other, so the buffer may hold this layer's experts from the
     // call before (staged_).  The ones copied ahead do not depend on the routing and are this call's too.  A

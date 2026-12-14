@@ -4,6 +4,7 @@
 #include "test_utils.hpp"
 #include "strata/gpu/metal.hpp"
 #include "strata/poly/kernels.hpp"
+#include "../../src/poly/qwen4_kernels.hpp"
 #include "../src/poly/launch.hpp"
 
 #include <Metal/Metal.hpp>
@@ -21,6 +22,10 @@
 
 namespace strata::poly::metal_detail {
 void set_gdn_mpp_mode(int mode, bool force);
+void set_gdn_mpp_strip(int strip_rows);
+void set_gdn_mpp_fuse_norm(int mode);
+int get_gdn_mpp_strip();
+bool get_gdn_mpp_fuse_norm();
 }
 
 namespace p = strata::poly;
@@ -259,7 +264,11 @@ int main() {
     g::DeviceProp prop{};
     ck(g::get_device_properties(&prop, 0));
     const bool is_apple10 = (std::strcmp(prop.gcnArchName, "apple10") == 0);
-    std::printf("device: %s (arch=%s, apple10=%d)\n", prop.name, prop.gcnArchName, int(is_apple10));
+    std::printf("device: %s (arch=%s, apple10=%d, working_set=%.1f GiB, mpp_strip=%d, fuse_norm=%d)\n",
+                prop.name, prop.gcnArchName, int(is_apple10),
+                double(prop.totalGlobalMem) / double(1ULL << 30),
+                p::metal_detail::get_gdn_mpp_strip(),
+                int(p::metal_detail::get_gdn_mpp_fuse_norm()));
 
     g::Stream stream{};
     ck(g::stream_create(&stream));
@@ -429,8 +438,12 @@ int main() {
                 run_gpu_gdn(qkv, alpha, beta, dt, a_decay, state, z, norm, tc.heads, tc.keys, tc.rows, sig, stream,
                             o_on, s_on, &qkv_on, &a_on, &b_on);
 
+                const bool fn_on = p::metal_detail::get_gdn_mpp_fuse_norm();
+                const bool qkv_ok = fn_on
+                    ? (std::memcmp(qkv_on.data(), qkv.data(), qkv_on.size() * 4) == 0)
+                    : (std::memcmp(qkv_on.data(), qkv_off.data(), qkv_on.size() * 4) == 0);
                 const bool inplace_eq =
-                    (std::memcmp(qkv_on.data(), qkv_off.data(), qkv_on.size() * 4) == 0) &&
+                    qkv_ok &&
                     (std::memcmp(a_on.data(), a_off.data(), a_on.size() * 4) == 0) &&
                     (std::memcmp(b_on.data(), b_off.data(), b_on.size() * 4) == 0);
                 const ErrStats eo = compute_err(o_on.data(), o_off.data(), o_on.size());
@@ -467,6 +480,130 @@ int main() {
                 fails += !ok;
             }
         }
+    }
+
+    // 4b. Wave2-B matrix: strip in {512, 1024} x fuse_norm in {0, 1} across single/multi-strip shapes.
+    {
+        struct MatrixCase { int rows, heads, keys; };
+        const MatrixCase mcases[] = {
+            { 128,  8,  4},
+            { 513,  8,  4},
+            {1024, 32, 16},
+            {1537,  8,  4},
+        };
+        Rng rng(345);
+        for (const auto& tc : mcases) {
+            std::vector<float> qkv, alpha, beta, dt, a_decay, state, z, norm;
+            fill_case(rng, tc.heads, tc.keys, tc.rows, 0.9f, 0.08f, qkv, alpha, beta, dt, a_decay, state, z, norm, true);
+
+            p::metal_detail::set_gdn_mpp_mode(0, false);
+            std::vector<float> o_off, s_off, qkv_off, a_off, b_off;
+            run_gpu_gdn(qkv, alpha, beta, dt, a_decay, state, z, norm, tc.heads, tc.keys, tc.rows, true, stream,
+                        o_off, s_off, &qkv_off, &a_off, &b_off);
+
+            for (int strip : {512, 1024}) {
+                for (int fn : {0, 1}) {
+                    p::metal_detail::set_gdn_mpp_strip(strip);
+                    p::metal_detail::set_gdn_mpp_fuse_norm(fn);
+                    p::metal_detail::set_gdn_mpp_mode(1, true);
+                    std::vector<float> o_on, s_on, qkv_on, a_on, b_on;
+                    run_gpu_gdn(qkv, alpha, beta, dt, a_decay, state, z, norm, tc.heads, tc.keys, tc.rows, true, stream,
+                                o_on, s_on, &qkv_on, &a_on, &b_on);
+
+                    const bool qkv_ok = fn
+                        ? (std::memcmp(qkv_on.data(), qkv.data(), qkv.size() * 4) == 0)
+                        : (std::memcmp(qkv_on.data(), qkv_off.data(), qkv_off.size() * 4) == 0);
+                    const bool gates_ok = (std::memcmp(a_on.data(), a_off.data(), a_off.size() * 4) == 0) &&
+                                          (std::memcmp(b_on.data(), b_off.data(), b_off.size() * 4) == 0);
+                    const ErrStats eo = compute_err(o_on.data(), o_off.data(), o_on.size());
+                    const ErrStats es = compute_err(s_on.data(), s_off.data(), s_on.size());
+                    const bool ok = qkv_ok && gates_ok && eo.nonfinite == 0 && es.nonfinite == 0 &&
+                                    eo.rel_l2 < 3e-3 && es.rel_l2 < 3e-3;
+                    std::printf("[w2b-matrix] rows=%4d h=%2d strip=%4d fn=%d | out(rel=%.2e) st(rel=%.2e) qkv_ok=%d  %s\n",
+                                tc.rows, tc.heads, strip, fn, eo.rel_l2, es.rel_l2, int(qkv_ok), ok ? "PASS" : "FAIL");
+                    fails += !ok;
+                }
+            }
+        }
+        p::metal_detail::set_gdn_mpp_strip(0);
+        p::metal_detail::set_gdn_mpp_fuse_norm(-1);
+    }
+
+    // 4c. Wave2-B strided GDN + direct-FP16 output under MPP (strip in {512, 1024} x fuse_norm in {0, 1}).
+    {
+        struct StridedCase { int rows, heads, keys; };
+        const StridedCase scases[] = {
+            { 197,  8,  4},
+            {1024, 32, 16},
+        };
+        Rng rng(379);
+        for (const auto& tc : scases) {
+            const int conv_dim = (2 * tc.keys + tc.heads) * kDim;
+            const int d_inner = tc.heads * kDim;
+            const int z_stride = conv_dim + d_inner;
+            const int ba_stride = 2 * tc.heads;
+            const size_t out_n = size_t(tc.rows) * size_t(d_inner);
+            const size_t state_n = size_t(tc.heads) * kDim * kDim;
+
+            std::vector<float> qkv, alpha, beta, dt, a_decay, state, z, norm;
+            fill_case(rng, tc.heads, tc.keys, tc.rows, 0.9f, 0.08f, qkv, alpha, beta, dt, a_decay, state, z, norm, true);
+
+            // Pack strided qkv_gate [rows, conv_dim + d_inner] (z sits at +conv_dim) and
+            // strided beta_alpha [rows, 2*heads] (beta FIRST [0..heads-1], alpha SECOND [heads..2*heads-1]).
+            std::vector<float> qg_buf(size_t(tc.rows) * size_t(z_stride), 0.25f);
+            std::vector<float> ba_buf(size_t(tc.rows) * size_t(ba_stride));
+            for (int r = 0; r < tc.rows; ++r) {
+                std::memcpy(&qg_buf[size_t(r) * size_t(z_stride) + size_t(conv_dim)],
+                            &z[size_t(r) * size_t(d_inner)], size_t(d_inner) * 4);
+                std::memcpy(&ba_buf[size_t(r) * size_t(ba_stride)],
+                            &beta[size_t(r) * size_t(tc.heads)], size_t(tc.heads) * 4);
+                std::memcpy(&ba_buf[size_t(r) * size_t(ba_stride) + size_t(tc.heads)],
+                            &alpha[size_t(r) * size_t(tc.heads)], size_t(tc.heads) * 4);
+            }
+
+            // Reference: baseline scan gdn_step_sigmoid + to_half
+            p::metal_detail::set_gdn_mpp_mode(0, false);
+            Buffer dq_ref(qkv), da_ref(alpha), db_ref(beta), ddt(dt), dad(a_decay), ds_ref(state), dz_ref(z), dn(norm);
+            Buffer dout_ref(out_n * 4), dout_h_ref(out_n * 2), dout_h_ref_f32(out_n * 4);
+            p::gdn_step_sigmoid(dq_ref.as(), da_ref.as(), db_ref.as(), ddt.as(), dad.as(), ds_ref.as(),
+                                dz_ref.as(), dn.as(), dout_ref.as(), kDim, tc.heads, tc.keys, tc.rows, kEps, stream);
+            p::to_half(dout_ref.as(), dout_h_ref.ptr, d_inner, d_inner, tc.rows, stream);
+            p::f16_to_f32(dout_h_ref.as<uint16_t>(), dout_h_ref_f32.as(), out_n, stream);
+            ck(g::stream_synchronize(stream));
+            auto ref_o = dout_h_ref_f32.read(out_n);
+            auto ref_s = ds_ref.read(state_n);
+
+            Buffer dqg(qg_buf), dba(ba_buf);
+            for (int strip : {512, 1024}) {
+                for (int fn : {0, 1}) {
+                    p::metal_detail::set_gdn_mpp_strip(strip);
+                    p::metal_detail::set_gdn_mpp_fuse_norm(fn);
+                    p::metal_detail::set_gdn_mpp_mode(1, true);
+                    Buffer dq(qkv), da(alpha.size() * 4), db(beta.size() * 4), ds(state);
+                    Buffer dout_f32(out_n * 4), dout_f16(out_n * 2), dout_f16_f32(out_n * 4);
+                    p::q4_gdn_step_sigmoid_strided(dq.as(), da.as(), db.as(), dba.as(), ba_stride,
+                                                   ddt.as(), dad.as(), ds.as(),
+                                                   dqg.as() + conv_dim, z_stride,
+                                                   dn.as(), dout_f32.as(), dout_f16.ptr,
+                                                   kDim, tc.heads, tc.keys, tc.rows, kEps, stream);
+                    p::f16_to_f32(dout_f16.as<uint16_t>(), dout_f16_f32.as(), out_n, stream);
+                    ck(g::stream_synchronize(stream));
+                    auto got_o = dout_f16_f32.read(out_n);
+                    auto got_s = ds.read(state_n);
+                    auto got_q = dq.read(qkv.size());
+                    const bool qkv_ok = fn ? (std::memcmp(got_q.data(), qkv.data(), qkv.size() * 4) == 0) : true;
+                    const ErrStats eo = compute_err(got_o.data(), ref_o.data(), out_n);
+                    const ErrStats es = compute_err(got_s.data(), ref_s.data(), state_n);
+                    const bool ok = qkv_ok && eo.nonfinite == 0 && es.nonfinite == 0 &&
+                                    eo.rel_l2 < 5e-3 && es.rel_l2 < 3e-3;
+                    std::printf("[w2b-strided-f16] rows=%4d h=%2d strip=%4d fn=%d | out_f16(rel=%.2e) st(rel=%.2e) qkv_ok=%d  %s\n",
+                                tc.rows, tc.heads, strip, fn, eo.rel_l2, es.rel_l2, int(qkv_ok), ok ? "PASS" : "FAIL");
+                    fails += !ok;
+                }
+            }
+        }
+        p::metal_detail::set_gdn_mpp_strip(0);
+        p::metal_detail::set_gdn_mpp_fuse_norm(-1);
     }
 
     // 5. Long-sequence recurrence drift test: 4K (4 x 1024), 16K (16 x 1024), and 64K (64 x 1024)
@@ -728,6 +865,8 @@ int main() {
                     rows, heads, keys, t_off, t_on, t_off / std::max(t_on, 1e-6));
     }
 
+    p::metal_detail::set_gdn_mpp_strip(0);
+    p::metal_detail::set_gdn_mpp_fuse_norm(-1);
     p::metal_detail::set_gdn_mpp_mode(-1, false);
     ck(g::stream_destroy(stream));
     std::printf("poly_gdn_mpp_parity: %s (%d failures)\n", fails ? "FAIL" : "ALL PASS", fails);
