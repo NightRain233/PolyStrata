@@ -466,6 +466,7 @@ private:
     bool can_sh_lin_pair_wave(const Layer& L, int il, int n) const;
     bool can_moe_parallel_wave(const Layer& L, int il, int n) const;
     bool launch_sh_gu_swiglu_q8(const Layer& L, int il, int n);
+    bool metal_gr_half_mat_ok(const Dev& w, int n, int expected_n_in) const;
 #endif
     // r_xn (SYCL): xn is not in memory; the gate mean makes it again from r_xn, gr_inv_ and w.norm
     void gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* out_xq, float* out_inj, int n,

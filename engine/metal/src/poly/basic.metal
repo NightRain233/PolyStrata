@@ -458,6 +458,106 @@ kernel void poly_conv_state(constant ConvArgs& a [[buffer(0)]], uint c [[thread_
     for (int i = 0; i < past; ++i) a.state[ulong(c) * past + i] = conv_in(a, c, a.rows - past + i, past);
 }
 
+struct ConvStridedArgs {
+    device const float* x;
+    device float* state;
+    device const float* w;
+    device float* out;
+    int x_stride, channels, rows, pad;
+};
+// Sliding-window strided 4-tap causal depthwise conv1d + SiLU (vec4 channels x 16-row tile):
+// loads w[0..3] once and primes s0..s2 once per 16-row tile, reducing x reads from 4x to ~1.19x.
+kernel void poly_conv4_silu_strided_vec4(constant ConvStridedArgs& a [[buffer(0)]],
+                                         uint2 tg [[threadgroup_position_in_grid]],
+                                         uint tid [[thread_index_in_threadgroup]],
+                                         uint2 shape [[threads_per_threadgroup]]) {
+    constexpr int kRowTile = 16;
+    const uint c4 = tg.x * shape.x + tid;
+    if (c4 >= uint(a.channels >> 2)) return;
+    const uint c0 = c4 << 2;
+    const int row0 = int(tg.y) * kRowTile;
+    const int row_end = min(row0 + kRowTile, a.rows);
+    if (row0 >= row_end) return;
+
+    device const float4* w4 = reinterpret_cast<device const float4*>(a.w + ulong(c0) * 4);
+    const float4 wc0 = w4[0], wc1 = w4[1], wc2 = w4[2], wc3 = w4[3];
+    const float4 w0 = float4(wc0.x, wc1.x, wc2.x, wc3.x);
+    const float4 w1 = float4(wc0.y, wc1.y, wc2.y, wc3.y);
+    const float4 w2 = float4(wc0.z, wc1.z, wc2.z, wc3.z);
+    const float4 w3 = float4(wc0.w, wc1.w, wc2.w, wc3.w);
+
+    float4 s0, s1, s2;
+    if (row0 == 0) {
+        device const float* st = a.state + ulong(c0) * 3;
+        s0 = float4(st[0], st[3], st[6], st[9]);
+        s1 = float4(st[1], st[4], st[7], st[10]);
+        s2 = float4(st[2], st[5], st[8], st[11]);
+    } else {
+        s0 = *reinterpret_cast<device const float4*>(a.x + ulong(row0 - 3) * ulong(a.x_stride) + ulong(c0));
+        s1 = *reinterpret_cast<device const float4*>(a.x + ulong(row0 - 2) * ulong(a.x_stride) + ulong(c0));
+        s2 = *reinterpret_cast<device const float4*>(a.x + ulong(row0 - 1) * ulong(a.x_stride) + ulong(c0));
+    }
+
+    for (int r = row0; r < row_end; ++r) {
+        const float4 v = *reinterpret_cast<device const float4*>(a.x + ulong(r) * ulong(a.x_stride) + ulong(c0));
+        float4 y = s0 * w0 + s1 * w1 + s2 * w2 + v * w3;
+        y = y / (1.0f + exp(-y));
+        *reinterpret_cast<device float4*>(a.out + ulong(r) * ulong(a.channels) + ulong(c0)) = y;
+        s0 = s1;
+        s1 = s2;
+        s2 = v;
+    }
+}
+// Scalar sliding-window fallback when channels or x_stride is not a multiple of 4 (or pointers unaligned).
+kernel void poly_conv4_silu_strided(constant ConvStridedArgs& a [[buffer(0)]],
+                                    uint2 tg [[threadgroup_position_in_grid]],
+                                    uint tid [[thread_index_in_threadgroup]],
+                                    uint2 shape [[threads_per_threadgroup]]) {
+    constexpr int kRowTile = 16;
+    const uint c = tg.x * shape.x + tid;
+    if (c >= uint(a.channels)) return;
+    const int row0 = int(tg.y) * kRowTile;
+    const int row_end = min(row0 + kRowTile, a.rows);
+    if (row0 >= row_end) return;
+
+    device const float* w = a.w + ulong(c) * 4;
+    const float w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
+    float s0, s1, s2;
+    if (row0 == 0) {
+        device const float* st = a.state + ulong(c) * 3;
+        s0 = st[0];
+        s1 = st[1];
+        s2 = st[2];
+    } else {
+        s0 = a.x[ulong(row0 - 3) * ulong(a.x_stride) + ulong(c)];
+        s1 = a.x[ulong(row0 - 2) * ulong(a.x_stride) + ulong(c)];
+        s2 = a.x[ulong(row0 - 1) * ulong(a.x_stride) + ulong(c)];
+    }
+
+    for (int r = row0; r < row_end; ++r) {
+        const float v = a.x[ulong(r) * ulong(a.x_stride) + ulong(c)];
+        float y = s0 * w0 + s1 * w1 + s2 * w2 + v * w3;
+        y = y / (1.0f + exp(-y));
+        a.out[ulong(r) * ulong(a.channels) + ulong(c)] = y;
+        s0 = s1;
+        s1 = s2;
+        s2 = v;
+    }
+}
+kernel void poly_conv4_state_strided(constant ConvStridedArgs& a [[buffer(0)]], uint c [[thread_position_in_grid]]) {
+    if (c >= uint(a.channels)) return;
+    device float* st = a.state + ulong(c) * 3;
+    float ns[3];
+#pragma clang loop unroll(full)
+    for (int i = 0; i < 3; ++i) {
+        const int src_r = a.rows - 3 + i;
+        ns[i] = (src_r < 0) ? st[3 + src_r] : a.x[ulong(src_r) * ulong(a.x_stride) + ulong(c)];
+    }
+    st[0] = ns[0];
+    st[1] = ns[1];
+    st[2] = ns[2];
+}
+
 struct RouteArgs {
     device const float* logits;
     device const float* bias;

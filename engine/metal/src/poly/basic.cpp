@@ -1,6 +1,7 @@
 // strata-poly's basic forward-pass operations on the native Metal stream runtime.
 #include "strata/poly/kernels.hpp"
 #include "draft_head_q4.hpp"
+#include "../../../src/poly/qwen4_kernels.hpp"
 #include "strata/gpu/metal.hpp"
 #include "quantized.hpp"
 #include "launch.hpp"
@@ -237,6 +238,62 @@ void shortconv(const float* x, float* state, const float* w, float* out, int cha
 void conv4_silu(const float* x, float* state, const float* w, float* out, int channels, int rows,
                void* stream, void* snap, size_t stride, unsigned snaps, int snap_fmt, uint32_t* snap_ovf) {
     convolution(x,state,w,out,channels,rows,stream,snap,stride,snaps,1,snap_fmt,snap_ovf);
+}
+void q4_conv4_silu_strided(const float* x, int x_stride, float* state, const float* w, float* out,
+                           int channels, int rows, void* stream) {
+    if (rows <= 0 || channels <= 0) return;
+    if (x_stride < channels) throw std::invalid_argument("q4_conv4_silu_strided: x_stride < channels");
+    struct ConvStridedArgs {
+        const void* x;
+        void* state;
+        const void* w;
+        void* out;
+        int x_stride, channels, rows, pad;
+    };
+    static_assert(sizeof(ConvStridedArgs) == 48);
+    constexpr int kRowTile = 16;
+    const uint32_t row_tiles = uint32_t((rows + kRowTile - 1) / kRowTile);
+    const ConvStridedArgs a{x, state, w, out, x_stride, channels, rows, 0};
+    const void* refs[4] = {x, state, w, out};
+    const size_t x_b = (rows > 1)
+        ? 4ULL * (size_t(rows - 1) * size_t(x_stride) + size_t(channels))
+        : 4ULL * size_t(channels);
+    const size_t s_b = 4ULL * size_t(channels) * 3ULL;
+    const size_t w_b = 4ULL * size_t(channels) * 4ULL;
+    const size_t o_b = 4ULL * size_t(channels) * size_t(rows);
+    const gpu::metal::Access modes[4] = {gpu::metal::Access::R, gpu::metal::Access::R,
+                                         gpu::metal::Access::R, gpu::metal::Access::W};
+    const size_t sizes[4] = {x_b, s_b, w_b, o_b};
+    const bool prof = __builtin_expect(gpu::metal::prof_level() > 0, 0);
+    if (prof) {
+        const uint64_t x_read = 4ULL * uint64_t(channels) * (uint64_t(rows) + 3ULL * uint64_t(row_tiles - 1u));
+        const uint64_t bytes = x_read + s_b + w_b + o_b;
+        const uint64_t flops = 10ULL * uint64_t(channels) * uint64_t(rows);
+        gpu::metal::prof_push_hint({gpu::metal::ProfCat::ConvMix, bytes, flops});
+    }
+    const bool aligned = ((reinterpret_cast<uintptr_t>(x) |
+                           reinterpret_cast<uintptr_t>(w) |
+                           reinterpret_cast<uintptr_t>(out)) & 15u) == 0;
+    if ((channels & 3) == 0 && (x_stride & 3) == 0 && aligned) {
+        const int n4 = channels >> 2;
+        const uint32_t threads = uint32_t(std::min<int>(256, ((n4 + 31) / 32) * 32));
+        launch("poly_conv4_silu_strided_vec4", a, stream,
+               {uint32_t((n4 + int(threads) - 1) / int(threads)), row_tiles, 1}, threads,
+               {refs, 4, true, nullptr, modes, sizes});
+    } else {
+        const uint32_t threads = uint32_t(std::min<int>(256, ((channels + 31) / 32) * 32));
+        launch("poly_conv4_silu_strided", a, stream,
+               {uint32_t((channels + int(threads) - 1) / int(threads)), row_tiles, 1}, threads,
+               {refs, 4, true, nullptr, modes, sizes});
+    }
+    if (prof) {
+        gpu::metal::prof_push_hint({gpu::metal::ProfCat::ConvMix, 2ULL * s_b, 0});
+    }
+    const void* refs_st[2] = {x, state};
+    const gpu::metal::Access m_st[2] = {gpu::metal::Access::R, gpu::metal::Access::RW};
+    const size_t s_st[2] = {x_b, s_b};
+    launch("poly_conv4_state_strided", a, stream, {uint32_t((channels + 255) / 256), 1, 1}, 256,
+           {refs_st, 2, true, nullptr, m_st, s_st});
 }
 void route_rows(const float* logits, int experts, int used, int rows, int gate, float in_scale,
                 const float* bias, const float* escale, bool norm, float w_scale, int32_t* ids, float* weights, void* stream,

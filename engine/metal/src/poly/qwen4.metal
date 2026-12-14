@@ -400,7 +400,7 @@ kernel void q4_gr_write_kernel(constant Q4Args& a [[buffer(0)]],
     }
 }
 
-template <bool SPLIT, bool QUANT>
+template <bool SPLIT, bool QUANT, bool HALF>
 kernel void q4_gr_silu_kernel(constant Q4Args& a [[buffer(0)]],
                               uint t [[threadgroup_position_in_grid]],
                               uint tid [[thread_index_in_threadgroup]]) {
@@ -413,6 +413,9 @@ kernel void q4_gr_silu_kernel(constant Q4Args& a [[buffer(0)]],
         : static_cast<device const float*>(dst);
     device uchar* q_dst = QUANT
         ? (static_cast<device uchar*>(a.p[2]) + ulong(t) * ulong(hc_lr >> 5) * 36ul)
+        : nullptr;
+    device half* h_dst = HALF
+        ? (static_cast<device half*>(a.p[4]) + ulong(t) * ulong(hc_lr))
         : nullptr;
 
     if (SPLIT) {
@@ -427,14 +430,17 @@ kernel void q4_gr_silu_kernel(constant Q4Args& a [[buffer(0)]],
             const float y = v * q4_sig(v);
             dst[k] = y;
             if (QUANT) q8_put(q_dst, k, y);
+            if (HALF) h_dst[k] = half(y);
         }
     }
 }
 
-template [[host_name("q4_gr_silu_0_0")]] kernel decltype(q4_gr_silu_kernel<false, false>) q4_gr_silu_kernel<false, false>;
-template [[host_name("q4_gr_silu_0_1")]] kernel decltype(q4_gr_silu_kernel<false, true>) q4_gr_silu_kernel<false, true>;
-template [[host_name("q4_gr_silu_1_0")]] kernel decltype(q4_gr_silu_kernel<true, false>) q4_gr_silu_kernel<true, false>;
-template [[host_name("q4_gr_silu_1_1")]] kernel decltype(q4_gr_silu_kernel<true, true>) q4_gr_silu_kernel<true, true>;
+template [[host_name("q4_gr_silu_0_0")]]   kernel decltype(q4_gr_silu_kernel<false, false, false>) q4_gr_silu_kernel<false, false, false>;
+template [[host_name("q4_gr_silu_0_1")]]   kernel decltype(q4_gr_silu_kernel<false, true, false>)  q4_gr_silu_kernel<false, true, false>;
+template [[host_name("q4_gr_silu_1_0")]]   kernel decltype(q4_gr_silu_kernel<true, false, false>)  q4_gr_silu_kernel<true, false, false>;
+template [[host_name("q4_gr_silu_1_1")]]   kernel decltype(q4_gr_silu_kernel<true, true, false>)   q4_gr_silu_kernel<true, true, false>;
+template [[host_name("q4_gr_silu_0_0_h")]] kernel decltype(q4_gr_silu_kernel<false, false, true>)  q4_gr_silu_kernel<false, false, true>;
+template [[host_name("q4_gr_silu_1_0_h")]] kernel decltype(q4_gr_silu_kernel<true, false, true>)   q4_gr_silu_kernel<true, false, true>;
 
 template <bool QUANT, int HC_FIXED>
 kernel void q4_gr_gate_mean_kernel(constant Q4Args& a [[buffer(0)]],

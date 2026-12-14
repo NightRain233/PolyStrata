@@ -1465,26 +1465,45 @@ protected:
     void lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, float* y2, int n, const void* xq);
     void lin_raw(const Dev& w, const float* x, float* y, int n, const void* xq, int rows_per_x, bool xq_is_half = false);
     /// Products of one x, nothing writing x between them: in the scope a prompt's lin() quantizes x once for the
-    /// products of one type (SYCL: Mmq::quantize() writes the same halves each time, so the same bits).  Scopes nest.
-    /// STRATA_SYCL_QUANTIZE_ONCE=0: each product quantizes x, as before.
+    /// products of one type (SYCL: STRATA_SYCL_QUANTIZE_ONCE=0 disables; Metal: gated by STRATA_METAL_SAMEX_F16 /
+    /// STRATA_METAL_PREFILL_FUSE, sharing FP16 rows across quantized/BF16 projections).  Scopes nest.
     struct SameX {
         Engine& e;
-        explicit SameX(Engine& en) : e(en) {
-            if (e.same_x_++ == 0) e.held_x_ = nullptr;
+        explicit SameX(Engine& en, bool keep_handoff = false) : e(en) {
+            if (e.same_x_++ == 0) {
+                if (!(keep_handoff && e.held_handoff_)) e.drop_held_x();
+                e.held_handoff_ = false;
+            }
         }
         ~SameX() {
-            if (--e.same_x_ == 0) e.held_x_ = nullptr;
+            if (--e.same_x_ == 0) e.drop_held_x();
         }
         SameX(const SameX&) = delete;
         SameX& operator=(const SameX&) = delete;
     };
     static bool quantize_once();
+    static uint64_t bump_held_x_epoch() noexcept;
+    void invalidate_held_x_epoch() noexcept;
     /// In a SameX scope: mqx_ holds x's n rows of cols as Mmq::quantize() writes them for a product of type.
     void hold_x(const float* x, int64_t cols, int n, int type) {
         if (same_x_ == 0) return;
-        held_x_ = x, held_cols_ = cols, held_n_ = n, held_type_ = type;
+        invalidate_held_x_epoch();
+        held_x_ = x, held_cols_ = cols, held_n_ = n, held_type_ = type, held_handoff_ = false;
+        held_x_epoch_ = bump_held_x_epoch();
     }
-    const void* prepare_half_x(const float* x, int64_t cols, int n, bool require_mm_rows = true) const;
+    /// One-shot handoff of mqx_ into the next SameX(*this, /*keep_handoff=*/true) scope (e.g. hc_ffn -> moe_rows).
+    void hold_x_handoff(const float* x, int64_t cols, int n, int type) {
+        invalidate_held_x_epoch();
+        held_x_ = x, held_cols_ = cols, held_n_ = n, held_type_ = type, held_handoff_ = true;
+        held_x_epoch_ = bump_held_x_epoch();
+    }
+    /// Invalidates any held mqx_ entry (must be called whenever mqx_ is overwritten outside lin_raw()).
+    void drop_held_x() {
+        held_x_ = nullptr;
+        held_handoff_ = false;
+        invalidate_held_x_epoch();
+    }
+    const void* prepare_half_x(const float* x, int64_t cols, int n, bool require_mm_rows = true);
     /// The layer's ExpertScales for rows of the experts ids[r] (on the card), or none.
     ExpertScales expert_scales(const Layer& L, const int32_t* ids = nullptr) const;
     void fill_expert_cache();
@@ -2223,6 +2242,7 @@ protected:
     size_t marks_wanted_ = 0;         ///< the most checkpoints after the first that a read has had
     bool in_read_ = false;            ///< true while Engine::read() / read_groups() holds staged mark pointers
     bool in_co_read_ = false;         ///< true while Engine::read() runs multi-sequence co-reads (n_co > 0)
+    bool layer_major_read_ = false;   ///< true while Engine::read() / read_groups() runs layer-major packs (incl. --moe-agg)
     bool slots_table_dirty_ = true;   ///< true whenever L.slot changed since last d_slots_ upload in card_moe()
     bool host_pages_dropped_ = false; ///< latch preventing repeated drop_pages() spam when kept_ is empty
     std::vector<uint8_t> host_dropped_; ///< per (layer, expert): pages dropped by gradual shrink_host_ram()
@@ -2266,10 +2286,12 @@ protected:
     void *mq_ = nullptr, *mq2_ = nullptr;                   ///< the rows quantized for the two products
     void* mqu_ = nullptr;   ///< the rows quantized for up's product, in a layer whose up is not gate's type
     void* mqx_ = nullptr;                                   ///< lin()'s tokens quantized for a product
-    int same_x_ = 0;                                        ///< SameX scopes open
+    int same_x_ = 0;                                        ///< open SameX scopes
     const float* held_x_ = nullptr;                         ///< in a SameX scope: the x mqx_ holds, its shape and type
     int64_t held_cols_ = 0;
     int held_n_ = 0, held_type_ = -1;
+    bool held_handoff_ = false;                             ///< one-shot mqx_ handoff for SameX(..., true)
+    uint64_t held_x_epoch_ = 0;                             ///< alias-safe epoch for reusing X_i8 inside dq_store()
     size_t mqx_bytes_ = 0;
     size_t q8_bytes_ = 0;
     int32_t *tab_ = nullptr, *h_tab_ = nullptr;   ///< a layer's row tables, in VRAM and pinned

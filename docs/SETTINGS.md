@@ -11,7 +11,7 @@ A number or a word is set like any environment variable, for example `STRATA_KVA
 (`terminal/strata-<model>.json`), which the server passes to the engine. The Strata project's Terminal writes it there with
 `strata launch --set NAME=value`.
 
-## Switches you can turn on (494)
+## Switches you can turn on (500)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -205,6 +205,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_METAL_GDN_CHUNK_JT` | text | Mac | - |
 | `STRATA_METAL_GDN_MPP` | text | Mac | - |
 | `STRATA_METAL_GEMM64` | on / off | Mac | - |
+| `STRATA_METAL_GEMM_AUTO_TILE` | on / off | Mac | - |
 | `STRATA_METAL_GPU_EMBED` | on / off | Mac | - |
 | `STRATA_METAL_GR_R16` | on / off | Mac | - |
 | `STRATA_METAL_GYRO_TILES` | on / off | Mac | [MAC.md](MAC.md) |
@@ -217,6 +218,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_METAL_LEAVE_SHARE` | number | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_LIN_MIXED` | on / off | Mac | - |
 | `STRATA_METAL_M5_DECODE` | on / off | Mac | - |
+| `STRATA_METAL_MM_16X32` | on / off | Mac | - |
 | `STRATA_METAL_MM_INDEXED` | on / off | Mac | - |
 | `STRATA_METAL_MOE_AGG` | on / off | Mac | - |
 | `STRATA_METAL_MOE_DQ_MIN_ROWS` | text | Mac | - |
@@ -230,15 +232,19 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_METAL_PARALLEL_WAVES` | on / off | Mac | - |
 | `STRATA_METAL_PLANAR_Q8` | text | Mac | - |
 | `STRATA_METAL_POLY_GDN_TB` | number | Mac | - |
+| `STRATA_METAL_PREFILL_FUSE` | text | Mac | - |
 | `STRATA_METAL_PROF` | number | Mac | - |
 | `STRATA_METAL_PROF_BATCH_ONLY` | on / off | Mac | - |
 | `STRATA_METAL_PROF_JSON` | text | Mac | - |
 | `STRATA_METAL_PROMPT` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_PROMPT_CHUNK` | text | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_PROMPT_EXPERTS` | on / off | Mac | [MAC.md](MAC.md) |
+| `STRATA_METAL_Q4_DEFER_GR` | text | Mac | - |
+| `STRATA_METAL_Q4_GR_HALF` | text | Mac | - |
 | `STRATA_METAL_Q4_PREFILL_F16` | on / off | Mac | - |
 | `STRATA_METAL_Q8_KS4` | on / off | Mac | - |
 | `STRATA_METAL_QSA_SCORE_MPP` | text | Mac | - |
+| `STRATA_METAL_SAMEX_F16` | on / off | Mac | - |
 | `STRATA_METAL_SMALL_N_MMVQ` | on / off | Mac | - |
 | `STRATA_METAL_SME_LONG` | text | Mac | - |
 | `STRATA_METAL_STAGERS` | on / off | Mac | [MAC.md](MAC.md) |

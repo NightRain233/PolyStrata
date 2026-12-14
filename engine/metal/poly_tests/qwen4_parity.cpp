@@ -3033,6 +3033,88 @@ int test_stage_c_parity(g::Stream s) {
     return bad;
 }
 
+int compare_f16_bits(const Buffer& got_h, const Buffer& ref_h, size_t n, const char* label, int max_ulp = 0) {
+    auto gv = got_h.read<uint16_t>(n);
+    auto rv = ref_h.read<uint16_t>(n);
+    int bad = 0;
+    int worst_ulp = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (gv[i] == rv[i]) continue;
+        // Handle +0 / -0 equality
+        if (((gv[i] & 0x7FFFu) == 0u) && ((rv[i] & 0x7FFFu) == 0u)) continue;
+        const bool same_sign = ((gv[i] ^ rv[i]) & 0x8000u) == 0u;
+        const int ulp = same_sign ? std::abs(int(gv[i] & 0x7FFFu) - int(rv[i] & 0x7FFFu)) : 0x7FFF;
+        if (ulp > worst_ulp) worst_ulp = ulp;
+        if (ulp > max_ulp) ++bad;
+    }
+    std::printf("%s: %d mismatches (worst_ulp=%d, tol=%d) out of %zu\n", label, bad, worst_ulp, max_ulp, n);
+    return bad;
+}
+
+int test_gr_prefill_silu_half(g::Stream s) {
+    int bad = 0;
+    const int hc = 4;
+
+    // q4_gr_split_silu_half & q4_gr_silu_half vs q4_gr_split_silu_quant / q4_gr_silu_quant + to_half
+    for (int hc_lr : {128, 256, 512}) {
+        for (int rcnt : {1, 7, 33, 128, 512}) {
+            auto lo_inj = values(size_t(rcnt) * (hc_lr + hc), 1.3f);
+            const size_t lo_n = size_t(rcnt) * hc_lr;
+            const size_t inj_n = size_t(rcnt) * hc;
+
+            Buffer dli(lo_inj);
+            Buffer dlo_ref(lo_n * 4), dinj_ref(inj_n * 4), dh_ref(lo_n * 2);
+            Buffer dlo_got(lo_n * 4), dinj_got(inj_n * 4), dh_got(lo_n * 2);
+            Buffer dlo_noinj(lo_n * 4), dh_noinj(lo_n * 2);
+            Buffer dlo_null(lo_n * 4), dinj_null(inj_n * 4);
+
+            p::q4_gr_split_silu_quant(dli.as(), dlo_ref.as(), nullptr, dinj_ref.as(), hc_lr, hc, rcnt, s);
+            p::to_half(dlo_ref.as(), dh_ref.ptr, hc_lr, hc_lr, rcnt, s);
+
+            p::q4_gr_split_silu_half(dli.as(), dlo_got.as(), dh_got.ptr, dinj_got.as(), hc_lr, hc, rcnt, s);
+            p::q4_gr_split_silu_half(dli.as(), dlo_noinj.as(), dh_noinj.ptr, nullptr, hc_lr, hc, rcnt, s);
+            p::q4_gr_split_silu_half(dli.as(), dlo_null.as(), nullptr, dinj_null.as(), hc_lr, hc, rcnt, s);
+
+            // In-place q4_gr_silu_half vs q4_gr_silu_quant + to_half
+            auto lo_in = values(lo_n, 1.1f);
+            Buffer dlo2_ref(lo_in), dh2_ref(lo_n * 2);
+            Buffer dlo2_got(lo_in), dh2_got(lo_n * 2);
+            Buffer dlo2_null(lo_in);
+            p::q4_gr_silu_quant(dlo2_ref.as(), nullptr, hc_lr, hc, rcnt, s);
+            p::to_half(dlo2_ref.as(), dh2_ref.ptr, hc_lr, hc_lr, rcnt, s);
+            p::q4_gr_silu_half(dlo2_got.as(), dh2_got.ptr, hc_lr, hc, rcnt, s);
+            p::q4_gr_silu_half(dlo2_null.as(), nullptr, hc_lr, hc, rcnt, s);
+            ck(g::stream_synchronize(s));
+
+            char lbl[128];
+            auto ref_lo = dlo_ref.read(lo_n);
+            auto ref_inj = dinj_ref.read(inj_n);
+            std::snprintf(lbl, sizeof(lbl), "gr_split_silu_half r=%d lr=%d lo", rcnt, hc_lr);
+            bad += compare(dlo_got.read(lo_n), ref_lo, lbl, 1e-6f);
+            std::snprintf(lbl, sizeof(lbl), "gr_split_silu_half r=%d lr=%d inj", rcnt, hc_lr);
+            bad += compare(dinj_got.read(inj_n), ref_inj, lbl, 1e-6f);
+            std::snprintf(lbl, sizeof(lbl), "gr_split_silu_half r=%d lr=%d f16", rcnt, hc_lr);
+            bad += compare_f16_bits(dh_got, dh_ref, lo_n, lbl, 0);
+            std::snprintf(lbl, sizeof(lbl), "gr_split_silu_half noinj r=%d lr=%d f16", rcnt, hc_lr);
+            bad += compare_f16_bits(dh_noinj, dh_ref, lo_n, lbl, 0);
+            std::snprintf(lbl, sizeof(lbl), "gr_split_silu_half null r=%d lr=%d lo", rcnt, hc_lr);
+            bad += compare(dlo_null.read(lo_n), ref_lo, lbl, 1e-6f);
+            std::snprintf(lbl, sizeof(lbl), "gr_split_silu_half null r=%d lr=%d inj", rcnt, hc_lr);
+            bad += compare(dinj_null.read(inj_n), ref_inj, lbl, 1e-6f);
+
+            auto ref_lo2 = dlo2_ref.read(lo_n);
+            std::snprintf(lbl, sizeof(lbl), "gr_silu_half r=%d lr=%d lo", rcnt, hc_lr);
+            bad += compare(dlo2_got.read(lo_n), ref_lo2, lbl, 1e-6f);
+            std::snprintf(lbl, sizeof(lbl), "gr_silu_half r=%d lr=%d f16", rcnt, hc_lr);
+            bad += compare_f16_bits(dh2_got, dh2_ref, lo_n, lbl, 0);
+            std::snprintf(lbl, sizeof(lbl), "gr_silu_half null r=%d lr=%d lo", rcnt, hc_lr);
+            bad += compare(dlo2_null.read(lo_n), ref_lo2, lbl, 1e-6f);
+        }
+    }
+
+    return bad;
+}
+
 }  // namespace
 
 int main() {
@@ -3040,6 +3122,7 @@ int main() {
     ck(g::stream_create(&s));
     int bad = 0;
     bad += test_gr(s);
+    bad += test_gr_prefill_silu_half(s);
     bench_gr_decode(s);
     bad += test_ple(s);
     bad += test_qsa(s);

@@ -628,6 +628,623 @@ int main() {
         bad += check_accuracy(second_b, ref1b, lbl);
     }
 
+    // 8. Fast native 1-pass poly_dq_i8_row_q8_0 (K<=8192) & 2-pass (K>8192) + 1-pass poly_half_to_i8_row (K<=8192)
+    //    across K={64,512,2048,4096,8192,12288}, N={260,512,1024}, M={128,257,1024}, plus adversarial Q8_0 edge cases.
+    {
+        const std::vector<Shape> q8_shapes = {
+            {128,  260,  64,    "128x260x64(1pass-K64)"},
+            {257,  512,  512,   "257x512x512(1pass-K512)"},
+            {128,  1024, 2048,  "128x1024x2048(1pass-K2048)"},
+            {257,  260,  4096,  "257x260x4096(1pass-K4096)"},
+            {1024, 260,  8192,  "1024x260x8192(1pass-K8192-GR)"},
+            {128,  512,  8192,  "128x512x8192(1pass-K8192)"},
+            {128,  1024, 8192,  "128x1024x8192(1pass-K8192-N1024)"},
+            {128,  260,  12288, "128x260x12288(2pass-K12288)"},
+            {257,  512,  12288, "257x512x12288(2pass-K12288)"},
+        };
+        for (const auto& sh : q8_shapes) {
+            const auto x = rand_values(size_t(sh.m) * size_t(sh.k), 0.7f, 0xD100ULL + uint64_t(sh.m * 13 + sh.n * 7 + sh.k));
+            const auto wf = rand_values(size_t(sh.n) * size_t(sh.k), 0.5f, 0xD200ULL + uint64_t(sh.m * 5 + sh.n * 11 + sh.k));
+            auto qm = make_quant_matrix(8, sh.n, sh.k, wf);
+            // Reference via FP16 OFF path for huge shapes (still validated against exact CPU ref on sampled rows below)
+            auto got_row = run_mmq(mmq, qm, x, sh.m, 2, true, stream, 1, 64, 0);
+            auto y_fp16 = run_mmq(mmq, qm, x, sh.m, 0, false, stream, 1, 64, 0);
+            char lbl[128];
+            std::snprintf(lbl, sizeof(lbl), "native-q8_0 row vs FP16 %s", sh.tag);
+            bad += check_accuracy(got_row, y_fp16, lbl, 0.998, 0.025);
+
+            // Also verify exact CPU FP64 reference on up to 16 strided rows (always includes row 0 and M-1).
+            std::vector<int> sample_rows;
+            const int n_samp = std::min(sh.m, 16);
+            for (int i = 0; i < n_samp; ++i) {
+                const int r = (i == n_samp - 1) ? (sh.m - 1) : int((int64_t(i) * (sh.m - 1)) / std::max(1, n_samp - 1));
+                sample_rows.push_back(r);
+            }
+            std::vector<float> sub_got(size_t(n_samp) * size_t(sh.n));
+            std::vector<float> sub_ref(size_t(n_samp) * size_t(sh.n));
+            for (int si = 0; si < n_samp; ++si) {
+                const int r = sample_rows[si];
+                const float* xr = x.data() + size_t(r) * size_t(sh.k);
+                for (int o = 0; o < sh.n; ++o) {
+                    const float* wo = qm.dwf.data() + size_t(o) * size_t(sh.k);
+                    double sum = 0.0;
+                    for (int i = 0; i < sh.k; ++i) sum += double(wo[i]) * double(float(_Float16(xr[i])));
+                    sub_ref[size_t(si) * size_t(sh.n) + size_t(o)] = float(sum);
+                    sub_got[size_t(si) * size_t(sh.n) + size_t(o)] = got_row[size_t(r) * size_t(sh.n) + size_t(o)];
+                }
+            }
+            std::snprintf(lbl, sizeof(lbl), "native-q8_0 row vs CPU-ref %s", sh.tag);
+            bad += check_accuracy(sub_got, sub_ref, lbl, 0.998, 0.025);
+        }
+
+        // 8b. Adversarial raw block_q8_0 edge cases:
+        //     -128 int8 values (in both halves [0..15] and [16..31]), negative d, -0.0 d, zero qs,
+        //     NaN/+Inf/-Inf d (whole row and mixed row), and non-finite X in both chunk 0 (<4096)
+        //     and chunk 1 (>=4096) for K={64, 512, 2048, 4096, 8192, 12288}.
+        for (int kk : {64, 512, 2048, 4096, 8192, 12288}) {
+            const int m = 128, n = 64;
+            const int nb = kk / 32;
+            const size_t row_bytes = size_t(nb) * 34u;
+            std::vector<uint8_t> raw_w(size_t(n) * row_bytes, 0);
+            std::vector<float> dwf_sanitized(size_t(n) * size_t(kk), 0.0f);
+            auto put_blk = [&](int row, int b, _Float16 d, const int8_t qs[32]) {
+                uint8_t* dst = raw_w.data() + size_t(row) * row_bytes + size_t(b) * 34u;
+                std::memcpy(dst, &d, 2);
+                std::memcpy(dst + 2, qs, 32);
+                const float df = float(d);
+                const float safe_d = std::isfinite(df) ? df : 0.0f;
+                for (int j = 0; j < 32; ++j)
+                    dwf_sanitized[size_t(row) * size_t(kk) + size_t(b) * 32u + size_t(j)] = safe_d * float(qs[j]);
+            };
+
+            const _Float16 h_nan = _Float16(std::numeric_limits<float>::quiet_NaN());
+            const _Float16 h_pinf = _Float16(std::numeric_limits<float>::infinity());
+            const _Float16 h_ninf = _Float16(-std::numeric_limits<float>::infinity());
+            uint64_t st = 0xE800ULL + uint64_t(kk);
+            for (int r = 0; r < n; ++r) {
+                for (int b = 0; b < nb; ++b) {
+                    int8_t qs[32];
+                    for (int j = 0; j < 32; ++j) qs[j] = int8_t(int(splitmix64(st) % 256ULL) - 128);
+                    if (r == 0) {
+                        // Explicit -128 extreme with positive d
+                        qs[0] = int8_t(-128);
+                        qs[1] = int8_t(127);
+                        put_blk(r, b, _Float16(1.25f), qs);
+                    } else if (r == 1) {
+                        // Negative d with -128 extreme in both half 0 and half 1 (tests fabs(d) for amax and signed d * inv)
+                        qs[0] = int8_t(-128);
+                        qs[15] = int8_t(127);
+                        qs[16] = int8_t(-128);
+                        put_blk(r, b, _Float16(-1.5f), qs);
+                    } else if (r == 2) {
+                        // Negative zero / positive zero d with nonzero qs -> exact 0
+                        put_blk(r, b, (b & 1) ? _Float16(-0.0f) : _Float16(0.0f), qs);
+                    } else if (r == 3) {
+                        // All-zero qs with nonzero d -> exact 0
+                        int8_t zq[32] = {};
+                        put_blk(r, b, _Float16(2.0f), zq);
+                    } else if (r == 4) {
+                        // All-NaN d -> sanitized to exact 0
+                        qs[0] = int8_t(-128);
+                        put_blk(r, b, h_nan, qs);
+                    } else if (r == 5) {
+                        // All +/-Inf d -> sanitized to exact 0
+                        qs[0] = int8_t(-128);
+                        put_blk(r, b, (b & 1) ? h_pinf : h_ninf, qs);
+                    } else if (r == 6) {
+                        // Mixed NaN/+Inf/-Inf blocks alongside valid negative/positive blocks with -128
+                        if (b == 0) put_blk(r, b, h_nan, qs);
+                        else if (b == 1 && nb > 2) put_blk(r, b, h_pinf, qs);
+                        else if (b == nb - 1 && nb > 3) put_blk(r, b, h_ninf, qs);
+                        else {
+                            qs[7] = int8_t(-128);
+                            put_blk(r, b, (b & 1) ? _Float16(-0.75f) : _Float16(0.5f), qs);
+                        }
+                    } else {
+                        const float df = ((r + b) & 1) ? -0.25f : 0.375f;
+                        if (b == 0) qs[31] = int8_t(-128);
+                        put_blk(r, b, _Float16(df), qs);
+                    }
+                }
+            }
+
+            auto xf = rand_values(size_t(m) * size_t(kk), 0.7f, 0xE900ULL + uint64_t(kk));
+            std::vector<_Float16> xh(size_t(m) * size_t(kk));
+            std::vector<float> x_sanitized(size_t(m) * size_t(kk));
+            for (size_t i = 0; i < xf.size(); ++i) {
+                xh[i] = _Float16(xf[i]);
+                x_sanitized[i] = float(xh[i]);
+            }
+            // Inject non-finite X in chunk 0 (<4096) and chunk 1 (>=4096) + zero X row (row 5)
+            std::fill(xh.begin() + 5 * size_t(kk), xh.begin() + 6 * size_t(kk), _Float16(0.0f));
+            std::fill(x_sanitized.begin() + 5 * size_t(kk), x_sanitized.begin() + 6 * size_t(kk), 0.0f);
+            xh[0] = h_nan; x_sanitized[0] = 0.0f;
+            xh[3 * size_t(kk) + size_t(kk - 1)] = h_pinf; x_sanitized[3 * size_t(kk) + size_t(kk - 1)] = 0.0f;
+            if (kk > 4096) {
+                xh[7 * size_t(kk) + 4100] = h_ninf; x_sanitized[7 * size_t(kk) + 4100] = 0.0f;
+                xh[9 * size_t(kk) + 4096] = h_nan;  x_sanitized[9 * size_t(kk) + 4096] = 0.0f;
+            }
+
+            Buffer dw(raw_w.size());
+            dw.put(raw_w.data(), raw_w.size());
+            Buffer qx(xh.size() * sizeof(_Float16));
+            qx.put(xh.data(), xh.size() * sizeof(_Float16));
+            Buffer out(size_t(m) * size_t(n) * sizeof(float));
+
+            p::metal_detail::set_dense_i8_mode(2, true, 1, 64, 0);
+            mmq.mul(dw.ptr, 8, n, kk, 0, 1, qx.ptr, nullptr, nullptr, m, m, out.as(), n, stream);
+            ck(g::stream_synchronize(stream));
+            auto got = out.read(size_t(m) * size_t(n));
+
+            size_t nf = 0, zero_err = 0;
+            for (int r = 0; r < m; ++r) {
+                for (int o = 0; o < n; ++o) {
+                    const float v = got[size_t(r) * size_t(n) + size_t(o)];
+                    if (!std::isfinite(v)) ++nf;
+                    if ((r == 5 || o == 2 || o == 3 || o == 4 || o == 5) && v != 0.0f) ++zero_err;
+                }
+            }
+            // Check exact CPU reference on key rows (including rows with injected non-finite X and normal rows)
+            const std::vector<int> check_rows = {0, 1, 3, 5, 7, 9, 63, 127};
+            std::vector<float> sub_got, sub_ref;
+            for (int r : check_rows) {
+                for (int o = 0; o < n; ++o) {
+                    double sum = 0.0;
+                    for (int i = 0; i < kk; ++i)
+                        sum += double(dwf_sanitized[size_t(o) * size_t(kk) + size_t(i)]) *
+                               double(x_sanitized[size_t(r) * size_t(kk) + size_t(i)]);
+                    sub_ref.push_back(float(sum));
+                    sub_got.push_back(got[size_t(r) * size_t(n) + size_t(o)]);
+                }
+            }
+            char lbl[128];
+            std::snprintf(lbl, sizeof(lbl), "native-q8_0 adversarial(-128/neg-d/zero/NaN/Inf) K=%d", kk);
+            if (nf != 0 || zero_err != 0) {
+                std::printf("FAIL %s: non_finite=%zu zero_row_err=%zu\n", lbl, nf, zero_err);
+                ++bad;
+            } else {
+                bad += check_accuracy(sub_got, sub_ref, lbl, 0.998, 0.025);
+            }
+            // Also verify rows 0 (-128), 1 (neg-d + -128), and 6 (mixed NaN/Inf + finite) specifically!
+            for (int special_o : {0, 1, 6}) {
+                std::vector<float> cg, cr;
+                for (int r : check_rows) {
+                    if (r == 5) continue;  // all-zero X row
+                    double sum = 0.0;
+                    for (int i = 0; i < kk; ++i)
+                        sum += double(dwf_sanitized[size_t(special_o) * size_t(kk) + size_t(i)]) *
+                               double(x_sanitized[size_t(r) * size_t(kk) + size_t(i)]);
+                    cr.push_back(float(sum));
+                    cg.push_back(got[size_t(r) * size_t(n) + size_t(special_o)]);
+                }
+                std::snprintf(lbl, sizeof(lbl), "native-q8_0 special-row=%d K=%d", special_o, kk);
+                bad += check_accuracy(cg, cr, lbl, 0.998, 0.025);
+            }
+        }
+    }
+
+    // 9. Alias-safe epoch-guarded X_i8 caching inside dq_store() (both k256 and row modes):
+    //    (1) Same nonzero epoch + two different W with same X -> HIT & bit-exact with uncached.
+    //    (2) Epoch 0 + mutated X at same GPU pointer -> MISS & recomputes new X.
+    //    (3) Changed nonzero epoch + mutated X at same GPU pointer -> MISS & recomputes new X.
+    //    (4) Interleaved poly_dq (FP16 dense path overwriting dq_store()) -> invalidates cache & MISS.
+    //    (5) set_dense_i8_x_cache_enabled(false) -> MISS & bit-exact with uncached.
+    for (int mode : {1, 2}) {
+        const char* mtag = (mode == 1) ? "k256" : "row";
+        const int m = 256, kk = 1024, n1 = 512, n2 = 768;
+        auto x1 = rand_values(size_t(m) * size_t(kk), 0.7f, 0xF100ULL + uint64_t(mode));
+        auto x2 = rand_values(size_t(m) * size_t(kk), 0.8f, 0xF200ULL + uint64_t(mode));
+        for (float& v : x2) v = -v * 1.3f + 0.15f;
+        auto qm1 = make_quant_matrix(12, n1, kk, rand_values(size_t(n1) * size_t(kk), 0.5f, 0xF300ULL + uint64_t(mode)));
+        auto qm2 = make_quant_matrix(8,  n2, kk, rand_values(size_t(n2) * size_t(kk), 0.5f, 0xF400ULL + uint64_t(mode)));
+
+        Buffer dw1(qm1.packed.size()), dw2(qm2.packed.size());
+        dw1.put(qm1.packed.data(), qm1.packed.size());
+        dw2.put(qm2.packed.data(), qm2.packed.size());
+        Buffer dx1(x1), dx2(x2);
+        Buffer qx(p::Mmq::q8_bytes(m, kk));
+        Buffer y1(size_t(m) * size_t(n1) * sizeof(float));
+        Buffer y2(size_t(m) * size_t(n2) * sizeof(float));
+
+        p::set_dense_i8_x_cache_enabled(true);
+        p::set_dense_i8_x_epoch(0);
+        p::metal_detail::set_dense_i8_mode(mode, true, 1, 512, 0);
+
+        // Uncached baselines
+        p::Mmq::quantize(dx1.as(), nullptr, qx.ptr, 8, kk, kk, m, stream);
+        mmq.mul(dw1.ptr, 12, n1, kk, 0, 1, qx.ptr, nullptr, nullptr, m, m, y1.as(), n1, stream);
+        mmq.mul(dw2.ptr, 8,  n2, kk, 0, 1, qx.ptr, nullptr, nullptr, m, m, y2.as(), n2, stream);
+        ck(g::stream_synchronize(stream));
+        auto ref_x1_w1 = y1.read(size_t(m) * size_t(n1));
+        auto ref_x1_w2 = y2.read(size_t(m) * size_t(n2));
+
+        p::Mmq::quantize(dx2.as(), nullptr, qx.ptr, 8, kk, kk, m, stream);
+        mmq.mul(dw1.ptr, 12, n1, kk, 0, 1, qx.ptr, nullptr, nullptr, m, m, y1.as(), n1, stream);
+        ck(g::stream_synchronize(stream));
+        auto ref_x2_w1 = y1.read(size_t(m) * size_t(n1));
+
+        char lbl[160];
+
+        // (1) Same nonzero epoch + two different W (W2 then W1 so dq_store doesn't grow between them) -> HIT!
+        p::Mmq::quantize(dx1.as(), nullptr, qx.ptr, 8, kk, kk, m, stream);
+        ck(g::stream_synchronize(stream));
+        const uint64_t h_before1 = p::metal_detail::dense_i8_x_cache_hits();
+        const uint64_t m_before1 = p::metal_detail::dense_i8_x_cache_misses();
+        p::set_dense_i8_x_epoch(100 + uint64_t(mode));
+        mmq.mul(dw2.ptr, 8,  n2, kk, 0, 1, qx.ptr, nullptr, nullptr, m, m, y2.as(), n2, stream);
+        mmq.mul(dw1.ptr, 12, n1, kk, 0, 1, qx.ptr, nullptr, nullptr, m, m, y1.as(), n1, stream);
+        ck(g::stream_synchronize(stream));
+        const uint64_t h_after1 = p::metal_detail::dense_i8_x_cache_hits();
+        const uint64_t m_after1 = p::metal_detail::dense_i8_x_cache_misses();
+        if (h_after1 != h_before1 + 1 || m_after1 != m_before1 + 1) {
+            std::printf("FAIL xcache(%s) case-1 hit/miss count: d_hits=%llu d_misses=%llu (expected 1/1)\n",
+                        mtag, (unsigned long long)(h_after1 - h_before1), (unsigned long long)(m_after1 - m_before1));
+            ++bad;
+        }
+        std::snprintf(lbl, sizeof(lbl), "xcache(%s) case-1 same-epoch W2 bit-exact", mtag);
+        bad += check_bit_exact(y2.read(size_t(m) * size_t(n2)), ref_x1_w2, lbl);
+        std::snprintf(lbl, sizeof(lbl), "xcache(%s) case-1 same-epoch W1(HIT) bit-exact", mtag);
+        bad += check_bit_exact(y1.read(size_t(m) * size_t(n1)), ref_x1_w1, lbl);
+
+        // (2) Epoch 0 + mutated X at same GPU pointer qx.ptr -> MUST NOT return stale result!
+        p::set_dense_i8_x_epoch(0);
+        p::Mmq::quantize(dx1.as(), nullptr, qx.ptr, 8, kk, kk, m, stream);
+        mmq.mul(dw1.ptr, 12, n1, kk, 0, 1, qx.ptr, nullptr, nullptr, m, m, y1.as(), n1, stream);
+        const uint64_t h_before2 = p::metal_detail::dense_i8_x_cache_hits();
+        p::Mmq::quantize(dx2.as(), nullptr, qx.ptr, 8, kk, kk, m, stream);
+        mmq.mul(dw1.ptr, 12, n1, kk, 0, 1, qx.ptr, nullptr, nullptr, m, m, y1.as(), n1, stream);
+        ck(g::stream_synchronize(stream));
+        const uint64_t h_after2 = p::metal_detail::dense_i8_x_cache_hits();
+        if (h_after2 != h_before2) {
+            std::printf("FAIL xcache(%s) case-2 epoch=0 unexpected hit (+%llu)\n",
+                        mtag, (unsigned long long)(h_after2 - h_before2));
+            ++bad;
+        }
+        std::snprintf(lbl, sizeof(lbl), "xcache(%s) case-2 epoch=0 mutated-X bit-exact new-X", mtag);
+        bad += check_bit_exact(y1.read(size_t(m) * size_t(n1)), ref_x2_w1, lbl);
+
+        // (3) Changed nonzero epoch + mutated X at same GPU pointer -> MUST recompute and match new X!
+        p::Mmq::quantize(dx1.as(), nullptr, qx.ptr, 8, kk, kk, m, stream);
+        p::set_dense_i8_x_epoch(200 + uint64_t(mode));
+        mmq.mul(dw1.ptr, 12, n1, kk, 0, 1, qx.ptr, nullptr, nullptr, m, m, y1.as(), n1, stream);
+        const uint64_t h_before3 = p::metal_detail::dense_i8_x_cache_hits();
+        p::Mmq::quantize(dx2.as(), nullptr, qx.ptr, 8, kk, kk, m, stream);
+        p::set_dense_i8_x_epoch(300 + uint64_t(mode));
+        mmq.mul(dw1.ptr, 12, n1, kk, 0, 1, qx.ptr, nullptr, nullptr, m, m, y1.as(), n1, stream);
+        ck(g::stream_synchronize(stream));
+        const uint64_t h_after3 = p::metal_detail::dense_i8_x_cache_hits();
+        if (h_after3 != h_before3) {
+            std::printf("FAIL xcache(%s) case-3 epoch-bump unexpected hit (+%llu)\n",
+                        mtag, (unsigned long long)(h_after3 - h_before3));
+            ++bad;
+        }
+        std::snprintf(lbl, sizeof(lbl), "xcache(%s) case-3 changed-epoch mutated-X bit-exact new-X", mtag);
+        bad += check_bit_exact(y1.read(size_t(m) * size_t(n1)), ref_x2_w1, lbl);
+
+        // (4) Interleaved poly_dq (FP16 dense path overwriting dq_store()) -> invalidates cache!
+        p::Mmq::quantize(dx1.as(), nullptr, qx.ptr, 8, kk, kk, m, stream);
+        p::set_dense_i8_x_epoch(400 + uint64_t(mode));
+        mmq.mul(dw2.ptr, 8, n2, kk, 0, 1, qx.ptr, nullptr, nullptr, m, m, y2.as(), n2, stream);
+        // Interleaved FP16 dense call (mode=0 forces poly_dq -> overwrites dq_store() from offset 0)
+        p::metal_detail::set_dense_i8_mode(0, false, -1, -1, -1);
+        mmq.mul(dw2.ptr, 8, n2, kk, 0, 1, qx.ptr, nullptr, nullptr, m, m, y2.as(), n2, stream);
+        // Back to INT8 with SAME epoch 400+mode -> must MISS (recompute X_i8) and match uncached bit-exact!
+        p::metal_detail::set_dense_i8_mode(mode, true, 1, 512, 0);
+        const uint64_t h_before4 = p::metal_detail::dense_i8_x_cache_hits();
+        mmq.mul(dw1.ptr, 12, n1, kk, 0, 1, qx.ptr, nullptr, nullptr, m, m, y1.as(), n1, stream);
+        ck(g::stream_synchronize(stream));
+        const uint64_t h_after4 = p::metal_detail::dense_i8_x_cache_hits();
+        if (h_after4 != h_before4) {
+            std::printf("FAIL xcache(%s) case-4 post-poly_dq unexpected hit (+%llu)\n",
+                        mtag, (unsigned long long)(h_after4 - h_before4));
+            ++bad;
+        }
+        std::snprintf(lbl, sizeof(lbl), "xcache(%s) case-4 post-poly_dq invalidation bit-exact", mtag);
+        bad += check_bit_exact(y1.read(size_t(m) * size_t(n1)), ref_x1_w1, lbl);
+
+        // (5) Runtime ablation toggle set_dense_i8_x_cache_enabled(false) disables hits.
+        p::set_dense_i8_x_cache_enabled(false);
+        p::set_dense_i8_x_epoch(500 + uint64_t(mode));
+        const uint64_t h_before5 = p::metal_detail::dense_i8_x_cache_hits();
+        mmq.mul(dw2.ptr, 8,  n2, kk, 0, 1, qx.ptr, nullptr, nullptr, m, m, y2.as(), n2, stream);
+        mmq.mul(dw1.ptr, 12, n1, kk, 0, 1, qx.ptr, nullptr, nullptr, m, m, y1.as(), n1, stream);
+        ck(g::stream_synchronize(stream));
+        const uint64_t h_after5 = p::metal_detail::dense_i8_x_cache_hits();
+        if (h_after5 != h_before5) {
+            std::printf("FAIL xcache(%s) case-5 disabled toggle unexpected hit (+%llu)\n",
+                        mtag, (unsigned long long)(h_after5 - h_before5));
+            ++bad;
+        }
+        std::snprintf(lbl, sizeof(lbl), "xcache(%s) case-5 disabled-toggle W1 bit-exact", mtag);
+        bad += check_bit_exact(y1.read(size_t(m) * size_t(n1)), ref_x1_w1, lbl);
+
+        // (6) RAII DenseI8EpochScope: HIT on second call inside scope, restore epoch=0 on exit,
+        //     then unguarded Mmq::mul on mutated X at same pointer MUST MISS, match new X, and wipe cached entry.
+        p::set_dense_i8_x_cache_enabled(true);
+        p::set_dense_i8_x_epoch(0);
+        p::Mmq::quantize(dx1.as(), nullptr, qx.ptr, 8, kk, kk, m, stream);
+        ck(g::stream_synchronize(stream));
+        const uint64_t ep6 = 600 + uint64_t(mode);
+        const uint64_t h_before6 = p::metal_detail::dense_i8_x_cache_hits();
+        const uint64_t m_before6 = p::metal_detail::dense_i8_x_cache_misses();
+        {
+            p::DenseI8EpochScope sc(ep6);
+            if (p::dense_i8_x_epoch() != ep6) {
+                std::printf("FAIL xcache(%s) case-6 scope epoch=%llu (expected %llu)\n",
+                            mtag, (unsigned long long)p::dense_i8_x_epoch(), (unsigned long long)ep6);
+                ++bad;
+            }
+            mmq.mul(dw2.ptr, 8,  n2, kk, 0, 1, qx.ptr, nullptr, nullptr, m, m, y2.as(), n2, stream);
+            mmq.mul(dw1.ptr, 12, n1, kk, 0, 1, qx.ptr, nullptr, nullptr, m, m, y1.as(), n1, stream);
+            ck(g::stream_synchronize(stream));
+        }
+        const uint64_t h_mid6 = p::metal_detail::dense_i8_x_cache_hits();
+        const uint64_t m_mid6 = p::metal_detail::dense_i8_x_cache_misses();
+        if (p::dense_i8_x_epoch() != 0 || h_mid6 != h_before6 + 1 || m_mid6 != m_before6 + 1) {
+            std::printf("FAIL xcache(%s) case-6 scope exit/counts: ep=%llu d_hits=%llu d_misses=%llu\n",
+                        mtag, (unsigned long long)p::dense_i8_x_epoch(),
+                        (unsigned long long)(h_mid6 - h_before6), (unsigned long long)(m_mid6 - m_before6));
+            ++bad;
+        }
+        std::snprintf(lbl, sizeof(lbl), "xcache(%s) case-6 scope HIT bit-exact", mtag);
+        bad += check_bit_exact(y1.read(size_t(m) * size_t(n1)), ref_x1_w1, lbl);
+
+        // Mutate qx in-place and run unguarded Mmq::mul -> MUST MISS and match dx2.
+        p::Mmq::quantize(dx2.as(), nullptr, qx.ptr, 8, kk, kk, m, stream);
+        mmq.mul(dw1.ptr, 12, n1, kk, 0, 1, qx.ptr, nullptr, nullptr, m, m, y1.as(), n1, stream);
+        ck(g::stream_synchronize(stream));
+        const uint64_t h_after6 = p::metal_detail::dense_i8_x_cache_hits();
+        const uint64_t m_after6 = p::metal_detail::dense_i8_x_cache_misses();
+        if (h_after6 != h_mid6 || m_after6 != m_mid6 + 1) {
+            std::printf("FAIL xcache(%s) case-6 unguarded post-scope hit/miss: d_hits=%llu d_misses=%llu\n",
+                        mtag, (unsigned long long)(h_after6 - h_mid6), (unsigned long long)(m_after6 - m_mid6));
+            ++bad;
+        }
+        std::snprintf(lbl, sizeof(lbl), "xcache(%s) case-6 unguarded mutated-X bit-exact new-X", mtag);
+        bad += check_bit_exact(y1.read(size_t(m) * size_t(n1)), ref_x2_w1, lbl);
+
+        // Re-entering old ep6 after unguarded call MUST MISS (unguarded call cleared xc.epoch = 0).
+        {
+            p::DenseI8EpochScope sc(ep6);
+            mmq.mul(dw1.ptr, 12, n1, kk, 0, 1, qx.ptr, nullptr, nullptr, m, m, y1.as(), n1, stream);
+            ck(g::stream_synchronize(stream));
+        }
+        if (p::metal_detail::dense_i8_x_cache_hits() != h_after6) {
+            std::printf("FAIL xcache(%s) case-6 stale ep6 hit after unguarded overwrite\n", mtag);
+            ++bad;
+        }
+        std::snprintf(lbl, sizeof(lbl), "xcache(%s) case-6 re-enter ep6 post-unguarded bit-exact new-X", mtag);
+        bad += check_bit_exact(y1.read(size_t(m) * size_t(n1)), ref_x2_w1, lbl);
+
+        // (7) Distinct epochs (ep1, ep2) + nested scope restoration + invalidate_dense_i8_x_cache_if(ep).
+        const uint64_t ep7a = 700 + uint64_t(mode);
+        const uint64_t ep7b = 800 + uint64_t(mode);
+        {
+            p::DenseI8EpochScope outer(ep7a);
+            {
+                p::DenseI8EpochScope inner(ep7b);
+                if (p::dense_i8_x_epoch() != ep7b) ++bad;
+            }
+            if (p::dense_i8_x_epoch() != ep7a) ++bad;
+        }
+        if (p::dense_i8_x_epoch() != 0) ++bad;
+
+        p::Mmq::quantize(dx1.as(), nullptr, qx.ptr, 8, kk, kk, m, stream);
+        ck(g::stream_synchronize(stream));
+        {
+            p::DenseI8EpochScope sc1(ep7a);
+            mmq.mul(dw2.ptr, 8, n2, kk, 0, 1, qx.ptr, nullptr, nullptr, m, m, y2.as(), n2, stream);
+            ck(g::stream_synchronize(stream));
+        }
+        // Non-matching invalidate_if(ep7b) must NOT evict ep7a -> next ep7a call HITS!
+        p::invalidate_dense_i8_x_cache_if(ep7b);
+        const uint64_t h_before7a = p::metal_detail::dense_i8_x_cache_hits();
+        {
+            p::DenseI8EpochScope sc1(ep7a);
+            mmq.mul(dw1.ptr, 12, n1, kk, 0, 1, qx.ptr, nullptr, nullptr, m, m, y1.as(), n1, stream);
+            ck(g::stream_synchronize(stream));
+        }
+        if (p::metal_detail::dense_i8_x_cache_hits() != h_before7a + 1) {
+            std::printf("FAIL xcache(%s) case-7 invalidate_if(other) evicted active ep7a\n", mtag);
+            ++bad;
+        }
+        std::snprintf(lbl, sizeof(lbl), "xcache(%s) case-7 survive invalidate_if(ep7b) bit-exact", mtag);
+        bad += check_bit_exact(y1.read(size_t(m) * size_t(n1)), ref_x1_w1, lbl);
+
+        // Matching invalidate_if(ep7a) MUST evict ep7a -> next ep7a call MISSES!
+        p::invalidate_dense_i8_x_cache_if(ep7a);
+        const uint64_t h_before7b = p::metal_detail::dense_i8_x_cache_hits();
+        const uint64_t m_before7b = p::metal_detail::dense_i8_x_cache_misses();
+        {
+            p::DenseI8EpochScope sc1(ep7a);
+            mmq.mul(dw1.ptr, 12, n1, kk, 0, 1, qx.ptr, nullptr, nullptr, m, m, y1.as(), n1, stream);
+            ck(g::stream_synchronize(stream));
+        }
+        if (p::metal_detail::dense_i8_x_cache_hits() != h_before7b ||
+            p::metal_detail::dense_i8_x_cache_misses() != m_before7b + 1) {
+            std::printf("FAIL xcache(%s) case-7 invalidate_if(ep7a) did not evict\n", mtag);
+            ++bad;
+        }
+        std::snprintf(lbl, sizeof(lbl), "xcache(%s) case-7 post invalidate_if(ep7a) bit-exact", mtag);
+        bad += check_bit_exact(y1.read(size_t(m) * size_t(n1)), ref_x1_w1, lbl);
+
+        // Distinct scope ep7b on mutated qx MUST MISS and match dx2.
+        p::Mmq::quantize(dx2.as(), nullptr, qx.ptr, 8, kk, kk, m, stream);
+        const uint64_t h_before7c = p::metal_detail::dense_i8_x_cache_hits();
+        {
+            p::DenseI8EpochScope sc2(ep7b);
+            mmq.mul(dw1.ptr, 12, n1, kk, 0, 1, qx.ptr, nullptr, nullptr, m, m, y1.as(), n1, stream);
+            ck(g::stream_synchronize(stream));
+        }
+        if (p::metal_detail::dense_i8_x_cache_hits() != h_before7c) {
+            std::printf("FAIL xcache(%s) case-7 distinct scope ep7b unexpected hit\n", mtag);
+            ++bad;
+        }
+        std::snprintf(lbl, sizeof(lbl), "xcache(%s) case-7 distinct scope ep7b mutated-X bit-exact", mtag);
+        bad += check_bit_exact(y1.read(size_t(m) * size_t(n1)), ref_x2_w1, lbl);
+
+        p::set_dense_i8_x_epoch(0);
+        p::set_dense_i8_x_cache_enabled(true);
+    }
+
+    // 10. STRATA_METAL_MM_16X32=1 (poly_mm_*_16_32_64_2, 4 KB TGSM) parity & STRATA_METAL_MM_TILE_16=16x32x64x2 parser
+    {
+        int ptm = 0, ptn = 0, ptk = 0, psg = 0;
+        const bool ok_x = p::metal_detail::parse_mm_tile_str("16x32x64x2", ptm, ptn, ptk, psg) &&
+                          ptm == 16 && ptn == 32 && ptk == 64 && psg == 2;
+        const bool ok_c = p::metal_detail::parse_mm_tile_str("16,32,64,2", ptm, ptn, ptk, psg) &&
+                          ptm == 16 && ptn == 32 && ptk == 64 && psg == 2;
+        const bool rej_bad = !p::metal_detail::parse_mm_tile_str("16x32x64x2z", ptm, ptn, ptk, psg) &&
+                             !p::metal_detail::parse_mm_tile_str("16x99x64x2", ptm, ptn, ptk, psg);
+        if (!ok_x || !ok_c || !rej_bad) {
+            std::printf("FAIL parse_mm_tile_str(16x32x64x2): ok_x=%d ok_c=%d rej_bad=%d\n",
+                        ok_x ? 1 : 0, ok_c ? 1 : 0, rej_bad ? 1 : 0);
+            ++bad;
+        } else {
+            std::printf("PASS parse_mm_tile_str(16x32x64x2 & 16,32,64,2)\n");
+        }
+
+        p::metal_detail::set_dense_i8_mode(0, false, -1, -1, -1);
+        const std::vector<int> mm16_types = {12, 13, 14, 8, 18, 21};  // Q4_K, Q5_K, Q6_K, Q8_0, IQ3_XXS, IQ3_S
+        const int kk = 512;
+        for (int nn : {260, 512}) {
+            const auto wf = rand_values(size_t(nn) * size_t(kk), 0.5f, 0xAA00ULL + uint64_t(nn));
+            for (int type : mm16_types) {
+                auto qm = make_quant_matrix(type, nn, kk, wf);
+                Buffer dw(qm.packed.size());
+                dw.put(qm.packed.data(), qm.packed.size());
+                // poly_mm dequantizes weights to half before matmul2d
+                std::vector<float> dwf_h(qm.dwf.size());
+                for (size_t i = 0; i < qm.dwf.size(); ++i) dwf_h[i] = float(_Float16(qm.dwf[i]));
+                for (int m : {1, 7, 16}) {
+                    const auto x = rand_values(size_t(m) * size_t(kk), 0.7f, 0xAB00ULL + uint64_t(m * 31 + nn));
+                    auto ref = cpu_ref(dwf_h, x, m, nn, kk);
+                    Buffer dx(x);
+                    Buffer qx(p::Mmq::q8_bytes(m, kk));
+                    Buffer out16x32(size_t(m) * size_t(nn) * sizeof(float));
+                    Buffer out16x64(size_t(m) * size_t(nn) * sizeof(float));
+                    p::Mmq::quantize(dx.as(), nullptr, qx.ptr, type, kk, kk, m, stream);
+
+                    p::metal_detail::set_mm_16x32_mode(0);
+                    mmq.mul(dw.ptr, type, nn, kk, 0, 1, qx.ptr, nullptr, nullptr, m, m, out16x64.as(), nn, stream);
+                    p::metal_detail::set_mm_16x32_mode(1);
+                    mmq.mul(dw.ptr, type, nn, kk, 0, 1, qx.ptr, nullptr, nullptr, m, m, out16x32.as(), nn, stream);
+                    ck(g::stream_synchronize(stream));
+
+                    auto got32 = out16x32.read(size_t(m) * size_t(nn));
+                    auto got64 = out16x64.read(size_t(m) * size_t(nn));
+                    char lbl[128];
+                    std::snprintf(lbl, sizeof(lbl), "mm_16x32 %s %dx%dx%d vs CPU-ref",
+                                  ggml_type_name(ggml_type(type)), m, nn, kk);
+                    bad += check_accuracy(got32, ref, lbl, 0.9999, 0.005);
+                    std::snprintf(lbl, sizeof(lbl), "mm_16x32 %s %dx%dx%d vs 16x64",
+                                  ggml_type_name(ggml_type(type)), m, nn, kk);
+                    bad += check_accuracy(got32, got64, lbl, 0.99999, 1e-4);
+                }
+            }
+        }
+        // Also test multi-expert MoE (bounds + scatter ids, max_rows=16, non-multiple-of-32 N=260)
+        {
+            const int n_exp = 2, nn = 260, m_tot = 23, max_r = 16;  // expert 0: 7 rows, expert 1: 16 rows
+            auto wf = rand_values(size_t(n_exp) * size_t(nn) * size_t(kk), 0.5f, 0xAC00ULL);
+            auto x = rand_values(size_t(m_tot) * size_t(kk), 0.7f, 0xAD00ULL);
+            auto qm = make_quant_matrix(12, n_exp * nn, kk, wf);
+            const size_t e_stride = k::native_mmvq_weight_bytes(12, kk, nn);
+            std::vector<int32_t> bounds = {0, 7, 23};
+            std::vector<int32_t> ids(m_tot);
+            for (int r = 0; r < m_tot; ++r) ids[r] = (r * 13) % m_tot;
+            Buffer dw(qm.packed.size()), dx(x), qx(p::Mmq::q8_bytes(m_tot, kk));
+            Buffer db(bounds.size() * 4), di(ids.size() * 4);
+            Buffer out32(size_t(m_tot) * size_t(nn) * 4), out64(size_t(m_tot) * size_t(nn) * 4);
+            dw.put(qm.packed.data(), qm.packed.size());
+            db.put(bounds.data(), bounds.size() * 4);
+            di.put(ids.data(), ids.size() * 4);
+            p::Mmq::quantize(dx.as(), nullptr, qx.ptr, 12, kk, kk, m_tot, stream);
+            p::metal_detail::set_mm_16x32_mode(0);
+            mmq.mul(dw.ptr, 12, nn, kk, e_stride, n_exp, qx.ptr, db.as<int32_t>(), di.as<int32_t>(),
+                    m_tot, max_r, out64.as(), nn, stream);
+            p::metal_detail::set_mm_16x32_mode(1);
+            mmq.mul(dw.ptr, 12, nn, kk, e_stride, n_exp, qx.ptr, db.as<int32_t>(), di.as<int32_t>(),
+                    m_tot, max_r, out32.as(), nn, stream);
+            ck(g::stream_synchronize(stream));
+            bad += check_accuracy(out32.read(size_t(m_tot) * size_t(nn)),
+                                  out64.read(size_t(m_tot) * size_t(nn)),
+                                  "mm_16x32 MoE Q4_K N=260 max_rows=16 vs 16x64", 0.99999, 1e-4);
+        }
+        p::metal_detail::set_mm_tile(nullptr);
+        p::metal_detail::set_mm_16x32_mode(-1);
+    }
+
+    // 11. STRATA_METAL_GEMM_AUTO_TILE=1 (mm_gemm_ex) across N={260,512,1024}, M={128,1024}, K={256,2048,8192}
+    {
+        const std::vector<Shape> auto_shapes = {
+            {128,  260,  256,  "128x260x256(64_64)"},
+            {1024, 260,  2048, "1024x260x2048(64_32)"},
+            {1024, 512,  8192, "1024x512x8192(64_32)"},
+            {1024, 1024, 256,  "1024x1024x256(128_64)"},
+            {128,  1024, 2048, "128x1024x2048(64_64)"},
+            {1024, 260,  8192, "1024x260x8192(64_32)"},
+        };
+        for (const auto& sh : auto_shapes) {
+            auto af = rand_values(size_t(sh.m) * size_t(sh.k), 0.6f, 0xB800ULL + uint64_t(sh.m + sh.n + sh.k));
+            auto bf = rand_values(size_t(sh.n) * size_t(sh.k), 0.5f, 0xB900ULL + uint64_t(sh.m + sh.n + sh.k));
+            std::vector<_Float16> ah(af.size()), bh(bf.size());
+            for (size_t i = 0; i < af.size(); ++i) ah[i] = _Float16(af[i]);
+            for (size_t i = 0; i < bf.size(); ++i) bh[i] = _Float16(bf[i]);
+            Buffer da(ah.size() * sizeof(_Float16)), db(bh.size() * sizeof(_Float16));
+            da.put(ah.data(), ah.size() * sizeof(_Float16));
+            db.put(bh.data(), bh.size() * sizeof(_Float16));
+            Buffer y_off(size_t(sh.m) * size_t(sh.n) * sizeof(float));
+            Buffer y_noforce(size_t(sh.m) * size_t(sh.n) * sizeof(float));
+            Buffer y_force(size_t(sh.m) * size_t(sh.n) * sizeof(float));
+
+            p::metal_detail::set_gemm_auto_tile_mode(0, false);
+            if (!p::metal_detail::mm_gemm_ex(da.ptr, db.ptr, y_off.as(), sh.m, sh.n, sh.k,
+                                             p::metal_detail::GemmPrec::F16, stream)) {
+                std::printf("FAIL mm_gemm_ex OFF returned false on %s\n", sh.tag);
+                ++bad;
+                continue;
+            }
+            p::metal_detail::set_gemm_auto_tile_mode(1, false);
+            p::metal_detail::mm_gemm_ex(da.ptr, db.ptr, y_noforce.as(), sh.m, sh.n, sh.k,
+                                        p::metal_detail::GemmPrec::F16, stream);
+            p::metal_detail::set_gemm_auto_tile_mode(1, true);
+            p::metal_detail::mm_gemm_ex(da.ptr, db.ptr, y_force.as(), sh.m, sh.n, sh.k,
+                                        p::metal_detail::GemmPrec::F16, stream);
+            ck(g::stream_synchronize(stream));
+
+            auto v_off = y_off.read(size_t(sh.m) * size_t(sh.n));
+            auto v_nf = y_noforce.read(size_t(sh.m) * size_t(sh.n));
+            auto v_f = y_force.read(size_t(sh.m) * size_t(sh.n));
+            char lbl[128];
+            if (!is_a10) {
+                std::snprintf(lbl, sizeof(lbl), "gemm_auto_tile non-A10 untouched %s", sh.tag);
+                bad += check_bit_exact(v_nf, v_off, lbl);
+            }
+            std::snprintf(lbl, sizeof(lbl), "gemm_auto_tile forced %s vs OFF", sh.tag);
+            bad += check_accuracy(v_f, v_off, lbl, 0.99999, 1e-4);
+
+            // Sampled CPU reference check (8 strided rows)
+            std::vector<float> sg, sr;
+            const int n_samp = 8;
+            for (int si = 0; si < n_samp; ++si) {
+                const int r = (si == n_samp - 1) ? (sh.m - 1) : int((int64_t(si) * (sh.m - 1)) / (n_samp - 1));
+                for (int o = 0; o < sh.n; ++o) {
+                    double sum = 0.0;
+                    for (int i = 0; i < sh.k; ++i)
+                        sum += double(float(ah[size_t(r) * size_t(sh.k) + size_t(i)])) *
+                               double(float(bh[size_t(o) * size_t(sh.k) + size_t(i)]));
+                    sr.push_back(float(sum));
+                    sg.push_back(v_f[size_t(r) * size_t(sh.n) + size_t(o)]);
+                }
+            }
+            std::snprintf(lbl, sizeof(lbl), "gemm_auto_tile forced %s vs CPU-ref", sh.tag);
+            bad += check_accuracy(sg, sr, lbl, 0.9999, 0.005);
+        }
+        p::metal_detail::set_gemm_auto_tile_mode(-1, false);
+    }
+
+    p::set_dense_i8_x_epoch(0);
     p::metal_detail::set_dense_i8_mode(-1, false, -1, -1, -1);
     g::stream_destroy(stream);
     std::printf(bad ? "FAILED (%d failures)\n" : "ALL PASSED\n", bad);

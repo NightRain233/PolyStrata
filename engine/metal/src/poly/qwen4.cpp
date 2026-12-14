@@ -256,6 +256,62 @@ void q4_gr_silu_quant(float* lo, void* lo_xq, int hc_lr, int hc, int rows, void*
         {refs, lo_xq ? 2u : 1u, true, nullptr, modes, sizes});
 }
 
+void q4_gr_split_silu_half(const float* lo_inj, float* lo, void* lo_half, float* inject,
+                           int hc_lr, int hc, int rows, void* stream) {
+    if (rows <= 0) return;
+    if (!lo_half) {
+        q4_gr_split_silu_quant(lo_inj, lo, nullptr, inject, hc_lr, hc, rows, stream);
+        return;
+    }
+    Q4Args a;
+    a.p[0] = lo_inj;
+    a.p[1] = lo;
+    a.p[3] = inject;
+    a.p[4] = lo_half;
+    a.n[0] = hc_lr;
+    a.n[1] = hc;
+
+    if (inject) {
+        const void* refs[4] = {lo_inj, lo, inject, lo_half};
+        const gpu::metal::Access modes[4] = {gpu::metal::Access::R, gpu::metal::Access::W,
+                                             gpu::metal::Access::W, gpu::metal::Access::W};
+        const size_t sizes[4] = {4ULL * size_t(rows) * size_t(hc_lr + hc),
+                                 4ULL * size_t(rows) * size_t(hc_lr),
+                                 4ULL * size_t(rows) * size_t(hc),
+                                 2ULL * size_t(rows) * size_t(hc_lr)};
+        run("q4_gr_silu_1_0_h", a, stream, {uint32_t(rows), 1, 1}, 256,
+            {refs, 4u, true, nullptr, modes, sizes});
+    } else {
+        const void* refs[3] = {lo_inj, lo, lo_half};
+        const gpu::metal::Access modes[3] = {gpu::metal::Access::R, gpu::metal::Access::W,
+                                             gpu::metal::Access::W};
+        const size_t sizes[3] = {4ULL * size_t(rows) * size_t(hc_lr + hc),
+                                 4ULL * size_t(rows) * size_t(hc_lr),
+                                 2ULL * size_t(rows) * size_t(hc_lr)};
+        run("q4_gr_silu_1_0_h", a, stream, {uint32_t(rows), 1, 1}, 256,
+            {refs, 3u, true, nullptr, modes, sizes});
+    }
+}
+
+void q4_gr_silu_half(float* lo, void* lo_half, int hc_lr, int hc, int rows, void* stream) {
+    if (rows <= 0) return;
+    if (!lo_half) {
+        q4_gr_silu_quant(lo, nullptr, hc_lr, hc, rows, stream);
+        return;
+    }
+    Q4Args a;
+    a.p[1] = lo;
+    a.p[4] = lo_half;
+    a.n[0] = hc_lr;
+    a.n[1] = hc;
+
+    const void* refs[2] = {lo, lo_half};
+    const gpu::metal::Access modes[2] = {gpu::metal::Access::RW, gpu::metal::Access::W};
+    const size_t sizes[2] = {4ULL * size_t(rows) * size_t(hc_lr), 2ULL * size_t(rows) * size_t(hc_lr)};
+    run("q4_gr_silu_0_0_h", a, stream, {uint32_t(rows), 1, 1}, 256,
+        {refs, 2u, true, nullptr, modes, sizes});
+}
+
 void q4_gr_gate_mean_quant(const float* xn, const float* gate, float* mixed, void* mixed_xq,
                            int n_embd, int hc, int rows, void* stream) {
     if (rows <= 0 || n_embd <= 0) return;
@@ -1372,6 +1428,38 @@ bool q4_metal_fused_epilogue_enabled() noexcept {
         if (v != nullptr && *v) return std::strcmp(v, "1") == 0;
         return q4_is_apple10();
     }();
+    return on;
+}
+
+namespace {
+bool q4_env_truthy(const char* v) noexcept {
+    if (!v || !*v) return false;
+    auto eq = [&](const char* lit) {
+        for (size_t i = 0;; ++i) {
+            unsigned char a = static_cast<unsigned char>(v[i]);
+            unsigned char b = static_cast<unsigned char>(lit[i]);
+            if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+            if (a != b) return false;
+            if (b == 0) return true;
+        }
+    };
+    return eq("1") || eq("on") || eq("true") || eq("yes");
+}
+
+bool q4_prefill_fuse_val(const char* v) noexcept {
+    if (v && *v) return q4_env_truthy(v);
+    static const bool master = q4_env_truthy(std::getenv("STRATA_METAL_PREFILL_FUSE"));
+    return master;
+}
+}  // namespace
+
+bool q4_metal_defer_gr_enabled() noexcept {
+    static const bool on = q4_prefill_fuse_val(std::getenv("STRATA_METAL_Q4_DEFER_GR"));
+    return on;
+}
+
+bool q4_metal_gr_half_enabled() noexcept {
+    static const bool on = q4_prefill_fuse_val(std::getenv("STRATA_METAL_Q4_GR_HALF"));
     return on;
 }
 

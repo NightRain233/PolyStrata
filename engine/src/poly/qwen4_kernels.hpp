@@ -85,6 +85,15 @@ void q4_gr_write_norm_half(float* r, const float* block_out, const float* prev_i
 /// Metal-only GR gate-mean reading FP16 xn [rows, hc, n_embd], writing FP32 mixed (+ optional FP16 mixed_h).
 void q4_gr_gate_mean_f16in(const void* gr_xn_h, const float* gate, float* mixed, void* mixed_h,
                            int n_embd, int hc, int rows, void* stream);
+
+/// Metal prefill variant of q4_gr_split_silu_quant(): writes FP32 lo, inject, and (when lo_half != nullptr) FP16 halves
+/// directly into lo_half [rows, hc_lr] (matching poly_tohalf), skipping Q8_1 quantization.
+void q4_gr_split_silu_half(const float* lo_inj, float* lo, void* lo_half, float* inject,
+                           int hc_lr, int hc, int rows, void* stream);
+
+/// Metal prefill variant of q4_gr_silu_quant(): in-place silu(lo / hc) and (when lo_half != nullptr) FP16 halves
+/// directly into lo_half [rows, hc_lr] (matching poly_tohalf), skipping Q8_1 quantization.
+void q4_gr_silu_half(float* lo, void* lo_half, int hc_lr, int hc, int rows, void* stream);
 #endif
 
 // ---- 2. PLE N-gram Engram (blk.1) ----
@@ -390,6 +399,12 @@ bool q4_metal_parallel_waves_enabled() noexcept;
 
 /// Returns true iff STRATA_METAL_FUSED_EPILOGUE=1 is set (default 0, opt-in).
 bool q4_metal_fused_epilogue_enabled() noexcept;
+
+/// Opt-in Metal prefill fusion ablation flags (default OFF when unset; inherit STRATA_METAL_PREFILL_FUSE):
+/// - STRATA_METAL_Q4_DEFER_GR: defer FFN q4_gr_write into next layer's hc_attn gr_read_after_write during prefill.
+/// - STRATA_METAL_Q4_GR_HALF: direct FP16 mqx_ output from GR silu for w.up (skip poly_tohalf during prefill).
+bool q4_metal_defer_gr_enabled() noexcept;
+bool q4_metal_gr_half_enabled() noexcept;
 
 /// Workspace sizes (in floats) required for `part_buf` and `ssg_buf` in `q4_gr_fused_read`
 /// for up to `max_rows` (<= 8; chunks of up to 4 reuse the same scratch).
@@ -781,6 +796,23 @@ void q4_kv_store_seqs_metal(const float* k, const float* v, const Q4MetalKvSeqs&
 bool q4_attend_seqs_256_metal(const float* q, const Q4MetalKvSeqs& seqs, const long long* at, int max_room,
                               float* out, const float* qg, void* q8_out, int n_head, int n_kv, float scale,
                               void* stream);
+/// Strided sliding-window 4-tap causal depthwise conv1d + SiLU on Metal (no snapshots):
+/// reads x[r * x_stride + c], updates state[c * 3 + 0..2], writes contiguous out[r * channels + c].
+void q4_conv4_silu_strided(const float* x, int x_stride, float* state, const float* w, float* out,
+                           int channels, int rows, void* stream);
+
+/// Strided GDN sigmoid step on Metal (no snapshots):
+/// - If beta_alpha_raw != nullptr: reads raw beta at [row * ba_stride + h] and raw alpha at
+///   [row * ba_stride + heads + h], writing transformed decay -> alpha and sigmoid -> beta.
+/// - Reads z at [row * z_stride + h * dim + i].
+/// - If out_f16 != nullptr: writes gated RMSNorm output directly as FP16 to out_f16 [rows, heads * dim]
+///   (skipping the FP32 writeback to out_f32, while still using out_f32 as the scan output buffer).
+void q4_gdn_step_sigmoid_strided(float* qkv, float* alpha, float* beta,
+                                 const float* beta_alpha_raw, int ba_stride,
+                                 const float* dt, const float* a, float* state,
+                                 const float* z, int z_stride,
+                                 const float* norm, float* out_f32, void* out_f16,
+                                 int dim, int heads, int keys, int rows, float eps, void* stream);
 #endif
 
 // ---- 10. Opt-in host-resident attention K/V with a VRAM block cache (--kv-block-cache N; qwen4_hostkv.cu, CUDA only) ----
