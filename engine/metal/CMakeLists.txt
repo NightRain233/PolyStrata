@@ -412,6 +412,10 @@ if(STRATA_METAL_POLY)
     set_tests_properties(poly_qwen4_parity_m5_decode PROPERTIES
       LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120
       ENVIRONMENT "STRATA_METAL_M5_DECODE=1")
+    add_test(NAME poly_qwen4_parity_stagec COMMAND poly_qwen4_parity)
+    set_tests_properties(poly_qwen4_parity_stagec PROPERTIES
+      LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 180
+      ENVIRONMENT "STRATA_METAL_GR_R16=1;STRATA_METAL_BATCH_IDX_SEQS=1")
     add_test(NAME poly_dflash2_metal_test_mma COMMAND poly_dflash2_metal_test)
     set_tests_properties(poly_dflash2_metal_test_mma PROPERTIES
       LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 180

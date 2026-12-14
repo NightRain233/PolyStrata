@@ -44,6 +44,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 #if defined(__APPLE__)
 #include <sys/mman.h>
@@ -86,6 +87,24 @@ bool q4_metal_batch_attn_wide_enabled() noexcept {
 bool q4_metal_batch_gr_chunk_enabled() noexcept {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_METAL_BATCH_GR_CHUNK");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    return on;
+}
+
+bool q4_metal_gr_r16_enabled() noexcept {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_METAL_GR_R16");
+        if (!(v && std::strcmp(v, "1") == 0)) return false;
+        gpu::DeviceProp p{};
+        return gpu::get_device_properties(&p, 0) == gpu::kSuccess && std::string_view(p.gcnArchName) == "apple10";
+    }();
+    return on;
+}
+
+bool q4_metal_batch_idx_seqs_enabled() noexcept {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_METAL_BATCH_IDX_SEQS");
         return v && std::strcmp(v, "1") == 0;
     }();
     return on;
@@ -2859,7 +2878,8 @@ bool Qwen4::try_gr_fused(const GrWeights& w, float* r_io, const float* block_out
                          const Q4GrMoeCombine* moe_combine) {
 #if !defined(STRATA_GPU_SYCL)
 #if defined(STRATA_GPU_METAL)
-    const int max_rows = (!moe_combine && q4_metal_batch_gr_chunk_enabled()) ? 32 : 8;
+    const bool wide_gr = q4_metal_batch_gr_chunk_enabled() || q4_metal_gr_r16_enabled();
+    const int max_rows = (!moe_combine && wide_gr) ? 64 : 8;
     if (!opt_.metal_optimize || n < 1 || n > max_rows || !gr_fused_part_ || !gr_fused_ssg_) return false;
 #else
     (void) moe_combine;
@@ -2876,24 +2896,34 @@ bool Qwen4::try_gr_fused(const GrWeights& w, float* r_io, const float* block_out
 #if defined(STRATA_GPU_METAL)
     if (n > 8) {
         const size_t xq_row = out_xq ? kernels::native_q8_1_bytes(n_embd_) : 0u;
-        for (int off = 0; off < n; off += 8) {
-            const int m = std::min(8, n - off);
-            const bool ok = q4_gr_fused_read(
+        auto run_slice = [&](int s_off, int s_m) -> bool {
+            return q4_gr_fused_read(
                 (int) wd.type, wd.p,
                 (!has_merged && w.inject.p) ? (int) w.inject.type : 0,
                 (!has_merged && w.inject.p) ? w.inject.p : nullptr,
                 has_inj,
                 (int) w.up.type, w.up.p,
-                r_io + (size_t) off * (size_t) hc_ * (size_t) n_embd_,
-                block_out ? (block_out + (size_t) off * (size_t) n_embd_) : nullptr,
-                prev_inj ? (prev_inj + (size_t) off * (size_t) hc_) : nullptr,
+                r_io + (size_t) s_off * (size_t) hc_ * (size_t) n_embd_,
+                block_out ? (block_out + (size_t) s_off * (size_t) n_embd_) : nullptr,
+                prev_inj ? (prev_inj + (size_t) s_off * (size_t) hc_) : nullptr,
                 fp(w.norm),
-                out_mixed + (size_t) off * (size_t) n_embd_,
-                out_xq ? (static_cast<uint8_t*>(out_xq) + (size_t) off * xq_row) : nullptr,
-                out_inj ? (out_inj + (size_t) off * (size_t) hc_) : nullptr,
+                out_mixed + (size_t) s_off * (size_t) n_embd_,
+                out_xq ? (static_cast<uint8_t*>(out_xq) + (size_t) s_off * xq_row) : nullptr,
+                out_inj ? (out_inj + (size_t) s_off * (size_t) hc_) : nullptr,
                 gr_fused_part_, gr_fused_ssg_,
-                n_embd_, hc_, hc_lr_, m, rms_eps_, st_, nullptr);
-            if (!ok) return false;
+                n_embd_, hc_, hc_lr_, s_m, rms_eps_, st_, nullptr);
+        };
+        const int step = q4_metal_gr_r16_enabled() ? 16 : 8;
+        for (int off = 0; off < n; off += step) {
+            const int m = std::min(step, n - off);
+            if (m > 8) {
+                if (run_slice(off, m)) continue;
+                for (int sub = 0; sub < m; sub += 8) {
+                    if (!run_slice(off + sub, std::min(8, m - sub))) return false;
+                }
+                continue;
+            }
+            if (!run_slice(off, m)) return false;
         }
         return true;
     }
@@ -2989,7 +3019,7 @@ bool Qwen4::try_gr_hc_fp8(const GrWeights& w, float* r_io, const float* block_ou
 void Qwen4::gr_read(const GrWeights& w, const float* r_in, float* out_mixed, void* out_xq, float* out_inj, int n) {
 #if !defined(STRATA_GPU_SYCL)
 #if defined(STRATA_GPU_METAL)
-    const int max_gr_fused = q4_metal_batch_gr_chunk_enabled() ? 32 : 8;
+    const int max_gr_fused = (q4_metal_batch_gr_chunk_enabled() || q4_metal_gr_r16_enabled()) ? 64 : 8;
     if (opt_.metal_optimize && q4_metal_gr_fused_enabled() && n >= 1 && n <= max_gr_fused &&
 #else
     if (hc_fp8_active() &&
@@ -3031,7 +3061,7 @@ void Qwen4::gr_read_after_write(const GrWeights& w, float* r_io, const float* bl
                                 const Q4GrMoeCombine* moe_combine) {
 #if !defined(STRATA_GPU_SYCL)
 #if defined(STRATA_GPU_METAL)
-    const int max_gr_fused = (!moe_combine && q4_metal_batch_gr_chunk_enabled()) ? 32 : 8;
+    const int max_gr_fused = (!moe_combine && (q4_metal_batch_gr_chunk_enabled() || q4_metal_gr_r16_enabled())) ? 64 : 8;
     if (opt_.metal_optimize && q4_metal_gr_fused_enabled() && n >= 1 && n <= max_gr_fused &&
         try_gr_fused(w, r_io, block_out, prev_inj, out_mixed, out_xq, out_inj, n, moe_combine)) {
         return;
@@ -4101,33 +4131,20 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
         }
     }
 #elif defined(STRATA_GPU_METAL)
-    // Opt-in wide multi-sequence fused GDN decode (STRATA_METAL_BATCH_GDN_WIDE=1): covers batch=8..16 --batch-mtp
-    // (n = 16..64 rows, up to 32 sequences, m <= 2 rows/seq) in 3 launches instead of 2*n_seqs per-sequence launches.
+    // Opt-in wide multi-sequence fused GDN decode (STRATA_METAL_BATCH_GDN_WIDE=1): covers batch=8..32 --batch-mtp
+    // (n = 16..64 rows, chunking by <= 32 sequences without splitting any same-sequence MTP pair).
     if (rows_of_ && opt_.metal_optimize && q4_metal_batch_gdn_wide_enabled() && B.wqkv_gate.p && B.beta_alpha.p &&
         s_dim_ == 128 && n >= 16 && n <= 64) {
-        SeqStates conv, delta;
-        conv.snap_fmt = delta.snap_fmt = (int) snap_dtype_;
-        conv.snap_ovf = delta.snap_ovf = d_snap_ovf_;
         bool fits = true;
-        int i = 0;
-        for (int m; i < n; i += m) {
+        for (int i = 0, m; i < n; i += m) {
             const int s = rows_of_[i].seq;
             m = i + 1 < n && rows_of_[i + 1].seq == s ? 2 : 1;
-            if (conv.n >= SeqStates::kMax || (i + m < n && rows_of_[i + m].seq == s)) {
+            if (i + m < n && rows_of_[i + m].seq == s) {
                 fits = false;
                 break;
             }
-            void* snap = rows_of_[i].snap;
-            for (SeqStates* q : {&conv, &delta}) {
-                q->first[q->n] = i;
-                q->rows[q->n] = m;
-            }
-            conv.state[conv.n] = seq_state(s, S.past);
-            conv.snap[conv.n++] = snap ? snap_ptr(snap, (size_t) (S.past - state_)) : nullptr;
-            delta.state[delta.n] = seq_state(s, S.s);
-            delta.snap[delta.n++] = snap ? snap_ptr(snap, (size_t) (S.s - state_)) : nullptr;
         }
-        if (fits && i == n && conv.n >= 1 && conv.n <= SeqStates::kMax) {
+        if (fits) {
             const Dev* ws[2] = {&B.wqkv_gate, &B.beta_alpha};
             float* ys[2] = {qkv_gate_, beta_alpha_};
             if (!lin_mixed(ws, ys, 2, n)) {
@@ -4138,9 +4155,40 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
                 lin(B.beta_alpha, xn_, beta_alpha_, n, xq_);
             }
             const bool q_wo = mat_uses_q8_1(B.wo, n) && (d_inner_ % 32 == 0);
-            q4_gdn_decode_fused_seqs(qkv_gate_, beta_alpha_, fp(B.conv), conv, qkv_, alpha_, beta_,
-                                     fp(B.dt), fp(B.a), delta, fp(B.o_norm), gated_, q_wo ? q8_ : nullptr,
-                                     s_dim_, v_heads_, k_heads_, n, rms_eps_, st_, snap_stride_);
+            const size_t q8_row_b = q_wo ? kernels::native_q8_1_bytes(d_inner_) : 0u;
+            for (int off = 0; off < n; ) {
+                SeqStates conv, delta;
+                conv.snap_fmt = delta.snap_fmt = (int) snap_dtype_;
+                conv.snap_ovf = delta.snap_ovf = d_snap_ovf_;
+                int end = off;
+                while (end < n && conv.n < SeqStates::kMax) {
+                    const int s = rows_of_[end].seq;
+                    const int m = (end + 1 < n && rows_of_[end + 1].seq == s) ? 2 : 1;
+                    void* snap = rows_of_[end].snap;
+                    for (SeqStates* q : {&conv, &delta}) {
+                        q->first[q->n] = end - off;
+                        q->rows[q->n] = m;
+                    }
+                    conv.state[conv.n] = seq_state(s, S.past);
+                    conv.snap[conv.n++] = snap ? snap_ptr(snap, (size_t) (S.past - state_)) : nullptr;
+                    delta.state[delta.n] = seq_state(s, S.s);
+                    delta.snap[delta.n++] = snap ? snap_ptr(snap, (size_t) (S.s - state_)) : nullptr;
+                    end += m;
+                }
+                const int cnt = end - off;
+                q4_gdn_decode_fused_seqs(
+                    qkv_gate_ + (size_t) off * (size_t) (conv_dim_ + d_inner_),
+                    beta_alpha_ + (size_t) off * (size_t) (2 * v_heads_),
+                    fp(B.conv), conv,
+                    qkv_ + (size_t) off * (size_t) conv_dim_,
+                    alpha_ + (size_t) off * (size_t) v_heads_,
+                    beta_ + (size_t) off * (size_t) v_heads_,
+                    fp(B.dt), fp(B.a), delta, fp(B.o_norm),
+                    gated_ + (size_t) off * (size_t) d_inner_,
+                    q_wo ? (static_cast<uint8_t*>(q8_) + (size_t) off * q8_row_b) : nullptr,
+                    s_dim_, v_heads_, k_heads_, cnt, rms_eps_, st_, snap_stride_);
+                off = end;
+            }
             lin(B.wo, gated_, ao_, n, q_wo ? q8_ : nullptr);
             return;
         }
@@ -6048,6 +6096,29 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
             }
             q4_idx_store_pool_seqs(idx_kraw_, fp(B.idx_k_norm), iseq, at, idx_dim_, B.idx_block, n_rot_,
                                    theta_scale_, sections_, n, rms_eps_, st_);
+#if defined(STRATA_GPU_METAL)
+        } else if (n <= 64 && opt_.metal_optimize &&
+                   (q4_metal_batch_attn_wide_enabled() || q4_metal_batch_idx_seqs_enabled())) {
+            for (int off = 0; off < n; ) {
+                int end = off;
+                while (end < n) {
+                    const int m = (end + 1 < n && rows_of_[end + 1].seq == rows_of_[end].seq) ? 2 : 1;
+                    if (end - off + m > Q4IdxSeqs::kMax) break;
+                    end += m;
+                }
+                if (end == off) end = std::min(n, off + Q4IdxSeqs::kMax);
+                const int cnt = end - off;
+                Q4IdxSeqs iseq;
+                for (int r = 0; r < cnt; ++r) {
+                    iseq.raw_ring[r] = (float*) seq_buf(rows_of_[off + r].seq, S.idx_raw_ring);
+                    iseq.pool[r] = (float*) seq_buf(rows_of_[off + r].seq, S.idx_pool);
+                }
+                q4_idx_store_pool_seqs(idx_kraw_ + (size_t) off * (size_t) idx_dim_, fp(B.idx_k_norm), iseq,
+                                       at + 2 * off, idx_dim_, B.idx_block, n_rot_, theta_scale_, sections_, cnt,
+                                       rms_eps_, st_);
+                off = end;
+            }
+#endif
         } else {
             for (int i = 0, m; i < n; i += m) {
                 const Row& r = rows_of_[i];
@@ -6121,35 +6192,58 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
     }
 #else
     const bool batch_kv_f16 = false;
-    const int max_kv_rows = q4_metal_batch_attn_wide_enabled() ? Q4MetalKvSeqs::kMax : 16;
+    const int max_kv_rows = q4_metal_batch_attn_wide_enabled() ? 64 : 16;
     if (!basinkv_on() && !any_sparse && !nv4 && !q4 && ring == 0 && head_dim_ == 256 &&
         n >= 1 && n <= max_kv_rows && opt_.metal_optimize) {
-        Q4MetalKvSeqs kv_seqs{};
-        kv_seqs.n_rows = n;
-        kv_seqs.is_q8 = q8 ? 1 : 0;
-        int max_room = 1;
-        for (int r = 0; r < n; ++r) {
-            const int seq = rows_of_[r].seq;
-            if (q8) {
-                kv_seqs.k_data[r] = seq_buf(seq, S.k_codes);
-                kv_seqs.k_scales[r] = seq_buf(seq, S.k_scales);
-                kv_seqs.v_data[r] = seq_buf(seq, S.v_codes);
-                kv_seqs.v_scales[r] = seq_buf(seq, S.v_scales);
-            } else {
-                kv_seqs.k_data[r] = seq_buf(seq, S.keys);
-                kv_seqs.v_data[r] = seq_buf(seq, S.vals);
+        const bool q_wo = !store_only && mat_uses_q8_1(B.wo, n) && ((n_head_ * head_dim_) % 32 == 0);
+        const size_t q8_row_b = q_wo ? kernels::native_q8_1_bytes(n_head_ * head_dim_) : 0u;
+        bool all_attended = true;
+        for (int off = 0; off < n; ) {
+            int end = off;
+            while (end < n) {
+                const int m = (end + 1 < n && rows_of_[end + 1].seq == rows_of_[end].seq) ? 2 : 1;
+                if (end - off + m > Q4MetalKvSeqs::kMax) break;
+                end += m;
             }
-            const int64_t keep = pos_;
-            pos_ = rows_of_[r].pos;
-            const int rm = room(1);
-            pos_ = keep;
-            if (rm > max_room) max_room = rm;
+            if (end == off) end = std::min(n, off + Q4MetalKvSeqs::kMax);
+            const int cnt = end - off;
+            Q4MetalKvSeqs kv_seqs{};
+            kv_seqs.n_rows = cnt;
+            kv_seqs.is_q8 = q8 ? 1 : 0;
+            int max_room = 1;
+            for (int r = 0; r < cnt; ++r) {
+                const int seq = rows_of_[off + r].seq;
+                if (q8) {
+                    kv_seqs.k_data[r] = seq_buf(seq, S.k_codes);
+                    kv_seqs.k_scales[r] = seq_buf(seq, S.k_scales);
+                    kv_seqs.v_data[r] = seq_buf(seq, S.v_codes);
+                    kv_seqs.v_scales[r] = seq_buf(seq, S.v_scales);
+                } else {
+                    kv_seqs.k_data[r] = seq_buf(seq, S.keys);
+                    kv_seqs.v_data[r] = seq_buf(seq, S.vals);
+                }
+                const int64_t keep = pos_;
+                pos_ = rows_of_[off + r].pos;
+                const int rm = room(1);
+                pos_ = keep;
+                if (rm > max_room) max_room = rm;
+            }
+            q4_kv_store_seqs_metal(k_ + (size_t) off * kv, v_ + (size_t) off * kv, kv_seqs, at + 2 * off, (int) kv,
+                                   st_);
+            if (!store_only && all_attended) {
+                if (!q4_attend_seqs_256_metal(
+                        q_ + (size_t) off * hq, kv_seqs, at + 2 * off, max_room,
+                        q_wo ? nullptr : (att_ + (size_t) off * hq),
+                        qg_ + (size_t) off * (size_t) (2 * hq),
+                        q_wo ? (static_cast<uint8_t*>(q8_) + (size_t) off * q8_row_b) : nullptr,
+                        n_head_, n_kv_, attn_scale_, st_)) {
+                    all_attended = false;
+                }
+            }
+            off = end;
         }
-        q4_kv_store_seqs_metal(k_, v_, kv_seqs, at, (int) kv, st_);
         if (store_only) return;
-        const bool q_wo = mat_uses_q8_1(B.wo, n) && ((n_head_ * head_dim_) % 32 == 0);
-        if (q4_attend_seqs_256_metal(q_, kv_seqs, at, max_room, q_wo ? nullptr : att_, qg_, q_wo ? q8_ : nullptr,
-                                     n_head_, n_kv_, attn_scale_, st_)) {
+        if (all_attended) {
             lin(B.wo, att_, ao_, n, q_wo ? q8_ : nullptr);
             return;
         }

@@ -18486,7 +18486,37 @@ bool Engine::should_draft_step(int active_seqs) {
     return auto_draft_on_;
 }
 
-int Engine::step_rows_alone() const { return std::min(rows_, kStageRows - 1); }
+int Engine::step_rows_alone() const {
+#if defined(STRATA_GPU_METAL)
+    static const bool mpp_on = [] {
+        const char* v = std::getenv("STRATA_METAL_MOE_MPP");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    if (mpp_on && all_cached() && mmq_ && d_slots_ && !opt_.dump && !gelu_ && situ_beta_ <= 0.f && buf_rows_ >= 64) {
+        bool all_mpp = true;
+        bool has_moe = false;
+        for (int il = lo_; il < hi_; ++il) {
+            const Layer& L = layers_[(size_t) il];
+            if (!L.moe) continue;
+            has_moe = true;
+            if (!L.mmq || L.mixed() || !L.h_s_gate.empty() || !L.h_s_up.empty() || !L.h_s_down.empty() ||
+                !metal_moe_mpp_ready_for((int) L.gu_type, (int) L.d_type, n_expert_, n_embd_, n_ff_exp_)) {
+                all_mpp = false;
+                break;
+            }
+        }
+        if (has_moe && all_mpp) return std::min(rows_, 64);
+    }
+    static const bool step_moe_card = [] {
+        const char* v = std::getenv("STRATA_METAL_STEP_MOE_CARD");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    if (step_moe_card && all_cached() && n_used_ <= 8 && n_used_ * 32 <= card_rows() && buf_rows_ >= 32) {
+        return std::min(rows_, 32);
+    }
+#endif
+    return std::min(rows_, kStageRows - 1);
+}
 
 void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* guesses) {
     full_graph_synced_ = false;

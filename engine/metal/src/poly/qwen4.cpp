@@ -9,6 +9,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace strata::poly {
@@ -49,6 +50,46 @@ struct Q4GdnSeqsArgs {
     int snap_fmt = 0;
 };
 static_assert(sizeof(Q4GdnSeqsArgs) == 888);
+
+struct Q4IdxSeqsArgs {
+    const void* p[3]{};       // [0]: idx_kraw, [1]: w_k_norm, [2]: at
+    void* raw_ring[32]{};
+    void* pool[32]{};
+    uint8_t seq_base[32]{};
+    int idx_dim = 0;
+    int idx_block = 0;
+    int n_rot = 0;
+    int sections = 0;
+    int rows = 0;
+    float theta_scale = 0.0f;
+    float eps = 0.0f;
+    int pad = 0;
+};
+static_assert(sizeof(Q4IdxSeqsArgs) == 600);
+
+bool metal_is_apple10_q4() noexcept {
+    static const bool on = [] {
+        gpu::DeviceProp p{};
+        return gpu::get_device_properties(&p, 0) == gpu::kSuccess && std::string_view(p.gcnArchName) == "apple10";
+    }();
+    return on;
+}
+
+bool metal_gr_r16_enabled() noexcept {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_METAL_GR_R16");
+        return v && std::strcmp(v, "1") == 0 && metal_is_apple10_q4();
+    }();
+    return on;
+}
+
+bool q4_metal_batch_idx_seqs_enabled() noexcept {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_METAL_BATCH_IDX_SEQS");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    return on;
+}
 
 inline uint32_t grid_div(size_t n, uint32_t per) {
     return uint32_t((n + size_t(per) - 1) / size_t(per));
@@ -405,6 +446,57 @@ void q4_idx_store_pool_seqs(const float* idx_kraw, const float* w_k_norm, const 
     if (rows > Q4IdxSeqs::kMax) throw std::invalid_argument("q4_idx_store_pool_seqs: too many rows");
     if (idx_dim <= 0 || idx_dim > 256 || (idx_dim % kWarp) != 0)
         throw std::invalid_argument("q4_idx_store_pool_seqs: bad idx_dim");
+    if (q4_metal_batch_idx_seqs_enabled() && gpu::metal::optimize() && at &&
+        idx_block >= 1 && idx_block <= kIdxRawRing - 2) {
+        Q4IdxSeqsArgs a;
+        a.p[0] = idx_kraw;
+        a.p[1] = w_k_norm;
+        a.p[2] = at;
+        a.idx_dim = idx_dim;
+        a.idx_block = idx_block;
+        a.n_rot = n_rot;
+        a.sections = sections;
+        a.rows = rows;
+        a.theta_scale = theta_scale;
+        a.eps = eps;
+
+        const void* refs[3 + 64]{};
+        gpu::metal::Access modes[3 + 64]{};
+        size_t sizes[3 + 64]{};
+        size_t nr = 0;
+        refs[nr] = idx_kraw; modes[nr] = gpu::metal::Access::R; sizes[nr++] = 4ULL * size_t(rows) * size_t(idx_dim);
+        refs[nr] = w_k_norm; modes[nr] = gpu::metal::Access::R; sizes[nr++] = 4ULL * size_t(idx_dim);
+        refs[nr] = at;       modes[nr] = gpu::metal::Access::R; sizes[nr++] = 16ULL * size_t(rows);
+
+        const size_t ring_b = 4ULL * size_t(kIdxRawRing) * size_t(idx_dim);
+        bool can_batch = true;
+        for (int i = 0, m = 0; i < rows; i += m) {
+            m = (i + 1 < rows && seqs.raw_ring[i + 1] == seqs.raw_ring[i] && seqs.pool[i + 1] == seqs.pool[i]) ? 2 : 1;
+            if (!seqs.raw_ring[i] || !seqs.pool[i]) {
+                can_batch = false;
+                break;
+            }
+            for (size_t k = 3; k < nr; ++k) {
+                if (refs[k] == seqs.raw_ring[i] || refs[k] == seqs.pool[i]) {
+                    can_batch = false;
+                    break;
+                }
+            }
+            if (!can_batch) break;
+            refs[nr] = seqs.raw_ring[i]; modes[nr] = gpu::metal::Access::RW; sizes[nr++] = ring_b;
+            refs[nr] = seqs.pool[i];     modes[nr] = gpu::metal::Access::W;  sizes[nr++] = 0ULL;
+            for (int j = 0; j < m; ++j) {
+                a.raw_ring[i + j] = seqs.raw_ring[i + j];
+                a.pool[i + j] = seqs.pool[i + j];
+                a.seq_base[i + j] = uint8_t(i);
+            }
+        }
+        if (can_batch) {
+            run("q4_idx_store_pool_seqs_kernel", a, stream, {uint32_t(rows), 1u, 1u}, uint32_t(idx_dim),
+                {refs, nr, true, nullptr, modes, sizes});
+            return;
+        }
+    }
     for (int i = 0, m = 0; i < rows; i += m) {
         m = (i + 1 < rows && seqs.raw_ring[i + 1] == seqs.raw_ring[i]) ? 2 : 1;
         q4_idx_store_pool(idx_kraw + size_t(i) * size_t(idx_dim), w_k_norm, seqs.raw_ring[i], seqs.pool[i],
@@ -1213,7 +1305,8 @@ bool q4_gr_fused_read(int w_down_type, const void* w_down,
     if (w_inj) metal_planar_q8_guard("q4_gr_fused_read(w_inj)", w_inj_type, w_inj);
     metal_planar_q8_guard("q4_gr_fused_read(w_up)", w_up_type, w_up);
 
-    if (rows < 1 || rows > 8 || hc != 4 || hc_lr != 256 || n_embd <= 0 || (n_embd % 32) != 0)
+    const int max_rows = (metal_gr_r16_enabled() && gpu::metal::optimize()) ? 16 : 8;
+    if (rows < 1 || rows > max_rows || hc != 4 || hc_lr != 256 || n_embd <= 0 || (n_embd % 32) != 0)
         return false;
     if (!w_down || !w_up || !r_io || !w_norm || !out_mixed || !part_buf || !ssg_buf)
         return false;
@@ -1264,30 +1357,38 @@ bool q4_gr_fused_read(int w_down_type, const void* w_down,
     const char* asuf = do_combine ? "_a1_mc" : (apply ? "_a1" : "_a0");
     const bool sep_diff_type = (eff_w_inj != nullptr && w_inj_type != w_down_type);
 
-    // Persistent Metal GR staging scratch (160 KiB for n_embd<=2048, up to 288 KiB for n_embd=4096):
-    // holds pre-normalized FP16 xn_h[8][4][n_embd] + 8-row part_r8 + ssg_r8 at a fixed device address
-    // (graph-capture-safe, never overflows caller's 4-row part_buf/ssg_buf).
+    // Persistent Metal GR staging scratch (160 KiB for n_embd<=2048 r8, ~330 KiB for r16, ~590 KiB for 4096 r16):
+    // holds pre-normalized FP16 xn_h[rows][4][n_embd] + part_r + ssg_r at a fixed device address
+    // (graph-capture-safe, never overflows caller's 4-row/8-row part_buf/ssg_buf).
     struct GrStageScratch {
+        std::mutex mu;
         void* base = nullptr;
         size_t cap = 0;
-        bool ensure(size_t need) {
-            if (base && cap >= need) return true;
+        void* ensure(size_t need) {
+            std::lock_guard<std::mutex> lock(mu);
+            if (base && cap >= need) return base;
             const size_t alloc_b = std::max<size_t>(need, 512ULL * 1024ULL);
             void* p = nullptr;
-            if (gpu::malloc_device_raw(&p, alloc_b) != gpu::kSuccess) return false;
+            if (gpu::malloc_device_raw(&p, alloc_b) != gpu::kSuccess) return nullptr;
             // Intentionally keep old pointer if ever grown to avoid invalidating any prior graph.
             base = p;
             cap = alloc_b;
-            return true;
+            return base;
         }
     };
     static GrStageScratch g_gr_stage;
 
-    // Single-pass decoupled norm + multi-row (rows=5..8) MMA fast path on Apple10+:
-    // - Kernel 1A (q4_gr_norm_stage_h): reads r_io + bo + wn ONCE into SLC-hot xn_h + ssg_r8.
-    // - Kernel 1B (q4_gr_fused_down_q8_0_r8_mma_staged): 4 warps/TG reads w_down ONCE + xn_h from SLC.
-    // - Kernel 2 (q4_gr_fused_up_<wtype>_r8_mma): 8 warps/TG reads w_up ONCE across all rows=5..8.
-    if (rows >= 5 && rows <= 8 && !do_combine && (n_embd % 256) == 0 && w_down_type == 8 &&
+    const bool want_r16 = (rows >= 9 && rows <= 16);
+    if (want_r16 && (!metal_gr_r16_enabled() || do_combine || (n_embd % 256) != 0 || w_down_type != 8 ||
+                     !(w_up_type == 8 || w_up_type == 12 || w_up_type == 14) || !gpu::metal::optimize())) {
+        return false;
+    }
+
+    // Single-pass decoupled norm + multi-row (rows=5..8, or opt-in Apple10 rows=9..16) MMA fast path:
+    // - Kernel 1A (q4_gr_norm_stage_h): reads r_io + bo + wn ONCE into SLC-hot xn_h + ssg_r.
+    // - Kernel 1B (q4_gr_fused_down_q8_0_r{8,16}_mma_staged): 4 warps/TG reads w_down ONCE + xn_h from SLC.
+    // - Kernel 2 (q4_gr_fused_up_<wtype>_r{8,16}_mma): 8 warps/TG reads w_up ONCE across all rows.
+    if (((rows >= 5 && rows <= 8) || want_r16) && !do_combine && (n_embd % 256) == 0 && w_down_type == 8 &&
         (w_up_type == 8 || w_up_type == 12 || w_up_type == 14) && gpu::metal::optimize()) {
         const size_t xn_bytes = size_t(rows) * size_t(hc) * size_t(n_embd) * sizeof(uint16_t);
         const size_t part_b = 4ULL * size_t(rows) * size_t(n_out) * size_t(hc);
@@ -1295,10 +1396,10 @@ bool q4_gr_fused_read(int w_down_type, const void* w_down,
         const size_t xn_off = 0;
         const size_t part_off = (xn_bytes + 255u) & ~size_t(255u);
         const size_t ssg_off = (part_off + part_b + 255u) & ~size_t(255u);
-        if (g_gr_stage.ensure(ssg_off + ssg_b + 256u)) {
-            void* xn_h = static_cast<uint8_t*>(g_gr_stage.base) + xn_off;
-            float* part_r8 = reinterpret_cast<float*>(static_cast<uint8_t*>(g_gr_stage.base) + part_off);
-            float* ssg_r8 = reinterpret_cast<float*>(static_cast<uint8_t*>(g_gr_stage.base) + ssg_off);
+        if (void* stage_base = g_gr_stage.ensure(ssg_off + ssg_b + 256u)) {
+            void* xn_h = static_cast<uint8_t*>(stage_base) + xn_off;
+            float* part_r8 = reinterpret_cast<float*>(static_cast<uint8_t*>(stage_base) + part_off);
+            float* ssg_r8 = reinterpret_cast<float*>(static_cast<uint8_t*>(stage_base) + ssg_off);
 
             const size_t r_b = 4ULL * size_t(rows) * size_t(hc) * size_t(n_embd);
             const size_t bo_b = apply ? (4ULL * size_t(rows) * size_t(n_embd)) : 0ULL;
@@ -1351,7 +1452,8 @@ bool q4_gr_fused_read(int w_down_type, const void* w_down,
                 gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
                 gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W};
             const size_t sizes[7] = {w0_b, w1_b, xn_bytes, 0ULL, 0ULL, 0ULL, part_b};
-            run("q4_gr_fused_down_q8_0_r8_mma_staged", a, stream, {grid_div(size_t(n_rows_down), 8u), 4u, 1u}, 128u,
+            run(want_r16 ? "q4_gr_fused_down_q8_0_r16_mma_staged" : "q4_gr_fused_down_q8_0_r8_mma_staged",
+                a, stream, {grid_div(size_t(n_rows_down), 8u), 4u, 1u}, 128u,
                 {refs, 7u, true, nullptr, modes, sizes});
 
             if (sep_diff_type) {
@@ -1385,7 +1487,8 @@ bool q4_gr_fused_read(int w_down_type, const void* w_down,
                 }
             }
 
-            const std::string kname2 = std::string("q4_gr_fused_up_") + up_name + "_r8_mma" + (out_xq ? "_1" : "_0");
+            const std::string kname2 = std::string("q4_gr_fused_up_") + up_name +
+                                       (want_r16 ? "_r16_mma" : "_r8_mma") + (out_xq ? "_1" : "_0");
             Q4Args a2;
             a2.p[0] = w_up;
             a2.p[1] = part_r8;
@@ -1423,7 +1526,9 @@ bool q4_gr_fused_read(int w_down_type, const void* w_down,
                 {refs2, 10u, true, nullptr, modes2, sizes2});
             return true;
         }
+        if (want_r16) return false;
     }
+    if (want_r16) return false;
 
     // Process rows in chunks of up to max_chunk (<= 4) so wide n_embd reuses the 4-row TG/scratch layout cleanly.
     for (int r0 = 0; r0 < rows; r0 += max_chunk) {
