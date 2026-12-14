@@ -352,6 +352,7 @@ class ReplicaEngine:
         d["heal_at"] = [0.0] * len(engines)
         d["routed"] = [0] * len(engines)
         d["gen_seen"] = [getattr(e, "gen", 0) for e in engines]
+        d["_grammar_stop_ids"] = ()
 
     # ---- attribute plumbing
     @property
@@ -415,9 +416,14 @@ class ReplicaEngine:
 
     @property
     def info(self) -> dict:
-        i = dict(self.engines[0].info)
+        alive = [e for e in self.engines if e.alive()]
+        base = alive[0] if alive else self.engines[0]
+        i = dict(base.info)
+        if alive and any((getattr(e, "info", None) or {}).get("grammar") != 1 for e in alive):
+            if "grammar" in i:
+                i["grammar"] = 0
         i["replicas"] = len(self.engines)
-        i["replicas_alive"] = sum(1 for e in self.engines if e.alive())
+        i["replicas_alive"] = len(alive)
         return i
 
     @info.setter
@@ -565,9 +571,114 @@ class ReplicaEngine:
                     self.healing[k] = False
             threading.Thread(target=run, daemon=True).start()
 
+    _compile_accepts_cancel = True
+    _compile_accepts_deadline = True
+
+    @staticmethod
+    def _call_child_compile(eng, gid, kind, strict, schema_json, *, stop_ids=None, cancel=None, deadline=None):
+        kw = {"stop_ids": stop_ids}
+        if getattr(eng, "_compile_accepts_cancel", False):
+            kw["cancel"] = cancel
+        if getattr(eng, "_compile_accepts_deadline", False):
+            kw["deadline"] = deadline
+        return eng.compile_grammar(gid, kind, strict, schema_json, **kw)
+
+    def _on_replica(self, k: int, fn, cancel=None, deadline=None):
+        e = self.engines[k]
+        if cancel is not None or deadline is not None:
+            from serve.server import ClientGone, QueueWaitExpired
+            if cancel is not None and cancel.is_set():
+                raise ClientGone()
+            if deadline is not None and time.monotonic() >= deadline:
+                raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+        if not int(getattr(e, "batch", 0) or 0):
+            lock = self.run_locks[k]
+            if cancel is None and deadline is None:
+                with lock:
+                    return fn(e)
+            while True:
+                if cancel is not None and cancel.is_set():
+                    raise ClientGone()
+                if deadline is not None:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                    wait = min(0.25, left)
+                else:
+                    wait = 0.25
+                if lock.acquire(timeout=wait):
+                    if cancel is not None and cancel.is_set():
+                        lock.release()
+                        raise ClientGone()
+                    if deadline is not None and time.monotonic() >= deadline:
+                        lock.release()
+                        raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                    break
+            try:
+                return fn(e)
+            finally:
+                lock.release()
+        return fn(e)
+
+    def sync_grammar_stops(self, stop_ids) -> bool:
+        if stop_ids:
+            self._grammar_stop_ids = tuple(sorted({int(i) for i in stop_ids}))
+        stops = self._grammar_stop_ids
+        if not stops:
+            return False
+        ok = True
+        for k, e in enumerate(self.engines):
+            if e.alive() and hasattr(e, "sync_grammar_stops"):
+                if not self._on_replica(k, lambda eng: eng.sync_grammar_stops(stops)):
+                    ok = False
+        return ok
+
+    def compile_grammar(self, gid: str, kind: str, strict: bool | int, schema_json: str,
+                        stop_ids=None, cancel=None, deadline=None):
+        if stop_ids:
+            self._grammar_stop_ids = tuple(sorted({int(i) for i in stop_ids}))
+        stops = stop_ids if stop_ids else (self._grammar_stop_ids or None)
+        # 1) Lock-free warm cache hit across any alive replica: never stall behind a busy replica 0
+        alive_idxs = [idx for idx, e in enumerate(self.engines) if e.alive()]
+        for idx in alive_idxs:
+            e = self.engines[idx]
+            cached_fn = getattr(e, "is_grammar_compiled", None)
+            if cached_fn is not None and cached_fn(gid, stops):
+                touch_fn = getattr(e, "touch_compiled_grammar", None)
+                if touch_fn is not None:
+                    touch_fn(gid)
+                return True, None, 0.0
+        # 2) Cold compile: prefer a batched or idle alive replica, else least-loaded alive replica
+        if alive_idxs:
+            with self.lock:
+                loads = {idx: self.inflight[idx] for idx in alive_idxs}
+
+            def _pick_key(idx: int):
+                e = self.engines[idx]
+                is_batch = int(getattr(e, "batch", 0) or 0) > 0
+                is_idle = loads[idx] == 0 and (is_batch or not self.run_locks[idx].locked())
+                return (0 if is_batch else (1 if is_idle else 2), loads[idx], idx)
+
+            k = min(alive_idxs, key=_pick_key)
+        else:
+            k = 0
+        e = self.engines[k]
+        if not hasattr(e, "compile_grammar"):
+            return False, "replica does not support grammar compilation", 0.0
+        return self._on_replica(
+            k,
+            lambda eng: self._call_child_compile(
+                eng, gid, kind, strict, schema_json,
+                stop_ids=stops, cancel=cancel, deadline=deadline,
+            ),
+            cancel=cancel,
+            deadline=deadline,
+        )
+
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
         # imported here: serve.server imports this module
-        from serve.server import EngineDied, EngineNonFinite
+        from serve.server import ClientGone, EngineDied, EngineNonFinite
+        from serve.server_parts.base import GRAMMAR_SPEC_KEY
         k = self.route(ids)
         if k < 0:
             raise EngineDied("no replica is running; this request was not sent")
@@ -590,6 +701,21 @@ class ReplicaEngine:
                     if cancel is not None and cancel.is_set():
                         return
                 held = True
+            grammar_spec = (sampling or {}).get(GRAMMAR_SPEC_KEY)
+            if isinstance(grammar_spec, tuple) and len(grammar_spec) == 4:
+                if not hasattr(e, "compile_grammar") or (getattr(e, "info", None) or {}).get("grammar") != 1:
+                    raise EngineDied(f"replica {k} does not support constrained decoding")
+                try:
+                    ok, reason, _ = self._call_child_compile(
+                        e, *grammar_spec,
+                        stop_ids=self._grammar_stop_ids or None,
+                        cancel=cancel,
+                        deadline=getattr(cancel, "_strata_queue_deadline", None),
+                    )
+                except ClientGone:
+                    return
+                if not ok:
+                    raise EngineDied(f"grammar compile failed on replica {k}: {reason}")
             native_before = e.last
             if embeddings is not None:
                 gen = e.generate(ids, max_new, sampling, cancel, embeddings=embeddings)

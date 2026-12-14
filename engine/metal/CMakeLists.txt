@@ -271,6 +271,9 @@ target_link_libraries(mtl4_barrier_probe PRIVATE strata_gpu_metal)
 # The smaller-family engine keeps the shared line protocol, expert cache, CPU
 # experts, batching, conversations and speculative decoding.
 if(STRATA_METAL_POLY)
+  if(NOT TARGET strata_poly_xgrammar)
+    add_subdirectory(${STRATA_ROOT}/third_party/xgrammar ${CMAKE_CURRENT_BINARY_DIR}/xgrammar EXCLUDE_FROM_ALL)
+  endif()
   target_sources(strata_poly_metal_kernels PRIVATE src/poly/repack.cpp src/poly/quantized.cpp src/poly/inkling.cpp src/poly/qwen4.cpp src/poly/qsa_mpp_v2.cpp src/poly/qwen4_ple_mtp.cpp src/poly/dflash2_poly.cpp src/poly/basinkv.cpp src/poly/unported.cpp src/poly/moe_mpp.cpp)
   if(NOT TARGET strata_quant)
     message(FATAL_ERROR "strata-poly on Metal needs the Strata quant layer (STRATA_OWN_CPU_QUANT=ON)")
@@ -292,14 +295,14 @@ if(STRATA_METAL_POLY)
     STRATA_POLY_BASINKV_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/basinkv.metal"
     STRATA_POLY_MOE_MPP_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/moe_mpp.metal")
   target_link_libraries(strata_poly_metal_kernels PUBLIC strata_quant)
-  add_executable(strata-poly ${S}/poly/main.cpp ${S}/poly/engine.cpp ${S}/poly/basinkv.cpp ${S}/poly/qwen35.cpp ${S}/poly/qwen4.cpp
+  add_executable(strata-poly ${S}/poly/main.cpp ${S}/poly/grammar.cpp ${S}/poly/engine.cpp ${S}/poly/basinkv.cpp ${S}/poly/qwen35.cpp ${S}/poly/qwen4.cpp
     ${S}/poly/gemma4.cpp ${S}/poly/lfm2moe.cpp ${S}/poly/glm5next.cpp ${S}/poly/deepseek4.cpp ${S}/poly/flint.cpp
     ${S}/poly/kolibri1.cpp ${S}/poly/inkling2.cpp ${S}/poly/inkling2_pictures.cpp ${S}/poly/cpu_experts.cpp ${S}/poly/spill.cpp ${S}/platform/memory.cpp
     ${S}/ngram/ple_reader.cpp ${S}/platform/direct_file.cpp ${S}/platform/io_priority.cpp
     ${S}/core/conversation_memory.cpp ${S}/core/conversation_file.cpp ${S}/spec/draft_policy.cpp
     ${S}/spec/suffix_drafter.cpp)
   # the CPU experts' rows and the tensor types read on the host are the Strata quant layer's: no ggml
-  target_link_libraries(strata-poly PRIVATE strata_poly_metal_kernels strata_quant)
+  target_link_libraries(strata-poly PRIVATE strata_poly_metal_kernels strata_poly_xgrammar strata_quant)
   target_compile_definitions(strata-poly PRIVATE STRATA_VERSION="0.1.63-metal-poly")
   if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
     target_sources(strata-poly PRIVATE ${S}/poly/cpu_experts_sme.cpp)
@@ -319,6 +322,10 @@ if(STRATA_METAL_POLY)
   add_executable(basinkv_metal_test poly_tests/basinkv_metal_test.cpp ${S}/poly/basinkv.cpp)
   target_include_directories(basinkv_metal_test PRIVATE ${S}/poly)
   target_link_libraries(basinkv_metal_test PRIVATE strata_poly_metal_kernels)
+  find_package(Threads REQUIRED)
+  add_executable(poly_grammar_test ${S}/poly/grammar_test.cpp ${S}/poly/grammar.cpp)
+  target_include_directories(poly_grammar_test PRIVATE ${S}/poly)
+  target_link_libraries(poly_grammar_test PRIVATE strata_poly_xgrammar Threads::Threads)
   if(BUILD_TESTING)
     add_test(NAME poly_basinkv_host_test COMMAND poly_basinkv_host_test)
     set_tests_properties(poly_basinkv_host_test PROPERTIES LABELS "metal;cpu;poly" TIMEOUT 60)
@@ -328,6 +335,8 @@ if(STRATA_METAL_POLY)
     set_tests_properties(poly_dflash2_metal_test PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 180)
     add_test(NAME basinkv_metal_test COMMAND basinkv_metal_test)
     set_tests_properties(basinkv_metal_test PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 180)
+    add_test(NAME poly_grammar_test COMMAND poly_grammar_test)
+    set_tests_properties(poly_grammar_test PROPERTIES LABELS "metal;poly;cpu")
   endif()
 endif()
 
@@ -664,7 +673,7 @@ endif()
 
 if(STRATA_METAL_POLY AND BUILD_TESTING)
   get_target_property(poly_engine_test_sources strata-poly SOURCES)
-  list(REMOVE_ITEM poly_engine_test_sources ${S}/poly/main.cpp)
+  list(REMOVE_ITEM poly_engine_test_sources ${S}/poly/main.cpp ${S}/poly/grammar.cpp)
   add_library(poly_engine_test_host STATIC ${poly_engine_test_sources})
   target_include_directories(poly_engine_test_host PUBLIC ${S}/poly ${_strata_ggml_root}/ggml/include ${_strata_ggml_root}/ggml/src)
   target_link_libraries(poly_engine_test_host PUBLIC strata_poly_metal_kernels ggml-cpu ggml-base)

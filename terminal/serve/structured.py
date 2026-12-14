@@ -1,12 +1,14 @@
-"""JSON response formats at the HTTP boundary: prompt once, validate before delivery.
+"""JSON response formats at the HTTP boundary: constrained decoding when the engine supports it,
+otherwise prompt once and validate before delivery.
 
-The native engine has no grammar decoder. Failed generations are errors, never
-silently retried or returned as successful structured output.
+Failed generations on the prompt-and-validate path are errors, never silently retried or returned as
+successful structured output.
 
 `jsonschema` is optional (no new hard dependency of the server): json_object needs only the standard library, and
 json_schema is checked against its schema when the package is installed - without it, only that the answer is one
 JSON object, and the server says so once.
 """
+import hashlib
 import json
 import threading
 
@@ -28,6 +30,30 @@ class _ObjectError:
     message = "the answer is not a JSON object"
 
 
+class _FormatValidator:
+    """Thin wrapper carrying constrained-decoding grammar metadata alongside any inner validator
+    (_ObjectOnly, jsonschema validator, or _Repairing) without monkey-patching third-party instances."""
+
+    def __init__(self, inner, *, grammar_kind: str, grammar_schema: dict,
+                 grammar_schema_json: str, grammar_strict: bool, grammar_gid: str):
+        self.inner = inner
+        self.grammar_kind = grammar_kind
+        self.grammar_schema = grammar_schema
+        self.grammar_schema_json = grammar_schema_json
+        self.grammar_strict = grammar_strict
+        self.grammar_gid = grammar_gid
+
+    @property
+    def repair_escapes(self) -> bool:
+        return bool(getattr(self.inner, "repair_escapes", False))
+
+    def iter_errors(self, value):
+        return self.inner.iter_errors(value)
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+
 class _Repairing:
     """A validator that also tells validated_json to retry once, after a strict parse failed, with the backslashes that
     are not valid JSON escapes doubled (response_format "repair_latex_escapes": true, #2893)."""
@@ -38,6 +64,9 @@ class _Repairing:
 
     def iter_errors(self, value):
         return self.inner.iter_errors(value)
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
 
 
 _HEX = "0123456789abcdefABCDEF"
@@ -130,6 +159,7 @@ def prepare_format(response_format, messages, with_tools=False):
         return messages, None
     if kind == "json_object":
         schema = {"type": "object"}
+        strict = False
         modules = None                 # the standard library is enough for "one JSON object"
     elif kind == "json_schema":
         spec = response_format.get("json_schema")
@@ -140,6 +170,7 @@ def prepare_format(response_format, messages, with_tools=False):
         if "strict" in spec and not isinstance(spec["strict"], bool):
             raise ValueError("response_format.json_schema.strict must be boolean")
         schema = spec["schema"]
+        strict = bool(spec.get("strict", False))
         if not _only_objects(schema, schema):
             raise ValueError("response_format schema must accept only JSON objects at its root "
                              "(type object, or anyOf/oneOf of object schemas)")
@@ -171,11 +202,21 @@ def prepare_format(response_format, messages, with_tools=False):
             validator = cls(schema, registry=Registry(retrieve=no_remote))
         except SchemaError as exc:
             raise ValueError(f"invalid response_format schema: {exc.message}") from exc
+    schema_json = json.dumps(schema, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    grammar_gid = hashlib.sha256(f"{kind}:{int(strict)}:{schema_json}".encode("utf-8")).hexdigest()[:16]
+    validator = _FormatValidator(
+        validator,
+        grammar_kind=kind,
+        grammar_schema=schema,
+        grammar_schema_json=schema_json,
+        grammar_strict=strict,
+        grammar_gid=grammar_gid,
+    )
     directive = ("OUTPUT FORMAT REQUIREMENT: Return exactly one JSON object matching the JSON Schema below. "
                  "No Markdown, headings, code fences, commentary, or text outside the JSON. "
                  "Use every required field, correct types, and only allowed fields. "
                  "Put all requested writing inside the appropriate JSON string fields.\nJSON Schema:\n" +
-                 json.dumps(schema, ensure_ascii=False, allow_nan=False, separators=(",", ":")))
+                 schema_json)
     if with_tools:
         # /v1/responses (#782): the schema is for the final answer; a turn that calls a tool is not an answer
         directive += ("\nThis applies only to your final answer. To use a tool, call it as usual; the JSON object is "

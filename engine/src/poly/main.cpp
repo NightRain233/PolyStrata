@@ -8,11 +8,15 @@
 #include "basinkv.hpp"
 #include "conversations.hpp"
 #include "engine.hpp"
+#include "gguf_vocab.hpp"
+#include "grammar.hpp"
+#include "sampler.hpp"
 #include "guesses.hpp"
 #include "conv_disk_writer.hpp"
 #include "prefill_slice.hpp"
 #include "shared_prefix_writer.hpp"
 #include "wide_cap.hpp"
+#include "strata/artifact/gguf_split.hpp"
 #include "strata/core/conversation_file.hpp"
 #if defined(STRATA_GPU_METAL)
 #include "strata/gpu/metal.hpp"
@@ -41,6 +45,7 @@
 #include <iostream>
 #include <mutex>
 #include <random>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -227,111 +232,47 @@ constexpr uint64_t kAutoPrefixFreeMib = 2048;
 constexpr uint64_t kSessionFrame = sizeof kSessionMagic + 8 + 8;   // around the conversation's bytes: the magic,
                                                                    // what the file is bound to, the hash
 
-struct Sampling {
-    float temperature = 0.f;   // 0: the most likely token
-    float top_p = 1.f, min_p = 0.f;
-    int top_k = 20;            // 0: no limit
-    int penalty_last_n = 0;
-    float penalty_repeat = 1.f, penalty_freq = 0.f, penalty_present = 0.f;
-    unsigned long long seed = 0;
+using strata::poly::GrammarTrigger;
+using strata::poly::PolyGrammarEngine;
+using strata::poly::PolyGrammarState;
+using strata::poly::Sampler;
+using strata::poly::Sampling;
+
+struct GenGrammarReq {
+    std::string gid;
+    GrammarTrigger trig;
+    bool enabled() const { return !gid.empty(); }
 };
 
-// llama.cpp's sampler chain in its default order: penalties, top-k, top-p, min-p, temperature, then the draw.
-class Sampler {
-public:
-    /// pick() is most_likely() of the logits as they are: no temperature and no penalty.
-    static bool greedy(const Sampling& s) { return s.temperature <= 0.f && !penalizes(s); }
-
-    int pick(const float* logits, int n_vocab, const Sampling& s, const std::vector<int32_t>& history,
-             std::mt19937_64& rng) {
-        if (penalizes(s)) {
-            pen_.assign(logits, logits + n_vocab);
-            penalize(s, history);
-            logits = pen_.data();
-        }
-        if (s.temperature <= 0.f) return strata::poly::most_likely(logits, n_vocab);
-
-        // The k best, the best first and of equals the lower id.  A token is a candidate only when it beats the
-        // worst of the k so far, which is the heap's first; most of a vocabulary never does.
-        auto by_logit = [](const Cand& a, const Cand& b) { return a.logit != b.logit ? a.logit > b.logit : a.id < b.id; };
-        const size_t k = s.top_k > 0 ? std::min((size_t) s.top_k, (size_t) n_vocab) : (size_t) n_vocab;
-        cand_.clear();
-        for (int i = 0; i < n_vocab; ++i) {
-            if (cand_.size() == k) {
-                if (!(logits[i] > cand_.front().logit)) continue;   // an equal with a higher id is no better
-                std::pop_heap(cand_.begin(), cand_.end(), by_logit);
-                cand_.back() = {logits[i], i};
-            } else {
-                cand_.push_back({logits[i], i});
-            }
-            std::push_heap(cand_.begin(), cand_.end(), by_logit);
-        }
-        std::sort_heap(cand_.begin(), cand_.end(), by_logit);
-
-        if (s.top_p < 1.f) {
-            softmax();
-            double cum = 0.0;
-            size_t keep = cand_.size();
-            for (size_t i = 0; i < cand_.size(); ++i) {
-                cum += p_[i];
-                if (cum >= s.top_p) {
-                    keep = i + 1;
-                    break;
-                }
-            }
-            cand_.resize(keep);
-        }
-        if (s.min_p > 0.f) {
-            const float floor = cand_[0].logit + std::log(s.min_p);
-            size_t keep = 1;
-            while (keep < cand_.size() && cand_[keep].logit >= floor) ++keep;
-            cand_.resize(keep);
-        }
-        for (Cand& c : cand_) c.logit /= s.temperature;
-        softmax();
-        return cand_[std::discrete_distribution<size_t>(p_.begin(), p_.end())(rng)].id;
+bool parse_gtrig(const char* s, int32_t& open_id, int32_t& end_id) {
+    open_id = -1;
+    end_id = -1;
+    if (!s || *s == '\0') return false;
+    char* end = nullptr;
+    const long long a = std::strtoll(s, &end, 10);
+    if (end == s || a < 0 || a > INT32_MAX) return false;
+    if (*end == '\0') {
+        end_id = (int32_t) a;
+        return true;
     }
-
-private:
-    struct Cand {
-        float logit;
-        int id;
-    };
-
-    static bool penalizes(const Sampling& s) {
-        return s.penalty_last_n != 0 &&
-               (s.penalty_repeat != 1.f || s.penalty_freq != 0.f || s.penalty_present != 0.f);
+    if (*end == ':') {
+        const char* p2 = end + 1;
+        char* end2 = nullptr;
+        const long long b = std::strtoll(p2, &end2, 10);
+        if (end2 == p2 || *end2 != '\0' || b < 0 || b > INT32_MAX) return false;
+        open_id = (int32_t) a;
+        end_id = (int32_t) b;
+        return true;
     }
+    return false;
+}
 
-    // on pen_, the logits' copy
-    void penalize(const Sampling& s, const std::vector<int32_t>& history) {
-        const size_t n = s.penalty_last_n < 0 ? history.size() : std::min(history.size(), (size_t) s.penalty_last_n);
-        seen_.clear();
-        for (size_t i = history.size() - n; i < history.size(); ++i) {
-            const int32_t id = history[i];
-            if (id >= 0 && (size_t) id < pen_.size()) ++seen_[id];
-        }
-        for (const auto& [id, count] : seen_) {
-            float& l = pen_[(size_t) id];
-            l = l <= 0.f ? l * s.penalty_repeat : l / s.penalty_repeat;
-            l -= (float) count * s.penalty_freq + s.penalty_present;
-        }
+std::string sanitize_proto_err(std::string msg) {
+    for (char& c : msg) {
+        if (c == '\r' || c == '\n') c = ' ';
     }
-
-    void softmax() {
-        p_.resize(cand_.size());
-        float mx = cand_[0].logit;
-        for (const Cand& c : cand_) mx = std::max(mx, c.logit);
-        double sum = 0.0;
-        for (size_t i = 0; i < cand_.size(); ++i) sum += p_[i] = std::exp((double) (cand_[i].logit - mx));
-        for (double& p : p_) p /= sum;
-    }
-
-    std::vector<Cand> cand_;
-    std::vector<float> pen_;
-    std::vector<double> p_;
-    std::unordered_map<int32_t, int> seen_;
-};
+    return msg.empty() ? std::string("error") : msg;
+}
 
 bool parse_ids(const char* s, std::vector<int32_t>& out) {
     out.clear();
@@ -493,6 +434,7 @@ public:
     struct Item {
         std::string line;
         std::vector<int32_t> ids;
+        std::string payload;
     };
 
     Lines() : th_([this] { read(); }) { th_.detach(); }
@@ -503,6 +445,7 @@ public:
         Item it = std::move(q_.front());
         q_.pop_front();
         last_ids_ = std::move(it.ids);
+        last_payload_ = std::move(it.payload);
         return std::move(it.line);
     }
     /// True when at least one command line is already queued from stdin (non-blocking).
@@ -517,6 +460,7 @@ public:
         Item it = std::move(q_.front());
         q_.pop_front();
         last_ids_ = std::move(it.ids);
+        last_payload_ = std::move(it.payload);
         line = std::move(it.line);
         return true;
     }
@@ -528,12 +472,18 @@ public:
         Item it = std::move(q_.front());
         q_.pop_front();
         last_ids_ = std::move(it.ids);
+        last_payload_ = std::move(it.payload);
         line = std::move(it.line);
         return true;
     }
     std::vector<int32_t> take_last_ids() {
         std::vector<int32_t> out = std::move(last_ids_);
         last_ids_.clear();
+        return out;
+    }
+    std::string take_last_payload() {
+        std::string out = std::move(last_payload_);
+        last_payload_.clear();
         return out;
     }
     /// The lines waiting that start with `head`, out of the queue, the others left in their order.
@@ -595,7 +545,46 @@ private:
                 continue;
             }
             std::vector<int32_t> ids;
-            if (is_bin_cmd(l)) {
+            std::string payload;
+            if (l.rfind("GCOMP ", 0) == 0) {
+                // GCOMP <gid> <kind> <strict> <byte_len> followed immediately by <byte_len> raw bytes.
+                std::istringstream iss(l.substr(6));
+                std::string gid, kind, strict_s, len_s, extra;
+                if (iss >> gid >> kind >> strict_s >> len_s && !(iss >> extra)) {
+                    bool digits = !len_s.empty();
+                    for (char c : len_s) {
+                        if (!std::isdigit((unsigned char) c)) {
+                            digits = false;
+                            break;
+                        }
+                    }
+                    if (digits) {
+                        char* end = nullptr;
+                        const unsigned long long byte_len = std::strtoull(len_s.c_str(), &end, 10);
+                        if (end != len_s.c_str() && *end == '\0') {
+                            if (byte_len > (4ULL << 20)) {
+                                std::fprintf(stderr, "strata-poly: GCOMP payload too large (%llu); closing\n", byte_len);
+                                break;
+                            }
+                            if (byte_len > 0) {
+                                payload.resize((size_t) byte_len);
+                                size_t got_total = 0;
+                                while (got_total < (size_t) byte_len) {
+                                    const size_t chunk = std::min<size_t>((size_t) byte_len - got_total, 65536u);
+                                    const size_t got = std::fread(payload.data() + got_total, 1, chunk, stdin);
+                                    if (got == 0) break;
+                                    got_total += got;
+                                }
+                                if (got_total != (size_t) byte_len) {
+                                    std::fprintf(stderr, "strata-poly: short GCOMP payload (%zu of %llu bytes)\n",
+                                                 got_total, byte_len);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (is_bin_cmd(l)) {
                 const size_t sp = l.rfind(' ');
                 if (sp != std::string::npos && l.compare(sp + 1, 4, "bin=") == 0 && sp + 5 < l.size()) {
                     bool digits = true;
@@ -645,14 +634,14 @@ private:
                     }
                 }
             }
-            push(Item{std::move(l), std::move(ids)});
+            push(Item{std::move(l), std::move(ids), std::move(payload)});
         }
         // The server closes the input after its QUIT; without one, the server is gone (#195: the engine then
         // ended with nothing in its log)
         if (!quit)
             std::fprintf(stderr, "strata-poly: the engine's input closed without a QUIT (the server ended, or was "
                                  "ended); the engine ends\n");
-        push(Item{"QUIT", {}});
+        push(Item{"QUIT", {}, {}});
     }
     void push(Item it) {
         { std::lock_guard<std::mutex> l(m_); q_.push_back(std::move(it)); }
@@ -663,6 +652,7 @@ private:
     std::condition_variable cv_;
     std::deque<Item> q_;
     std::vector<int32_t> last_ids_;
+    std::string last_payload_;
     std::thread th_;
 };
 
@@ -694,6 +684,7 @@ struct Session {
     std::shared_ptr<ConvWriter> conv_disk_writer;     // created BEFORE kept so callbacks never dangle
     Conversations<Engine> kept;   // the conversation in the engine, and the parked ones
     Sampler sampler;
+    std::unique_ptr<PolyGrammarEngine> grammar_engine;
     std::mt19937_64 rng{std::random_device{}()};
     const std::vector<int32_t>* follow = nullptr;   // --follow: the answer's tokens, taken in place of the picks
     const float* picked_from = nullptr;             // the logits of the last token picked
@@ -745,6 +736,35 @@ struct Session {
         return clamped > (UINT64_MAX >> 20) ? UINT64_MAX : (clamped << 20);
     }
 
+    void init_grammar(const std::string& model_path, bool enable) {
+        grammar_engine.reset();
+        if (!enable) return;
+        strata::poly::PolyVocabData vocab;
+        std::string verr;
+        bool ok = false;
+        const auto views = engine.model_views();
+        if (!views.empty() && views[0].first != nullptr && views[0].second > 0) {
+            ok = strata::poly::read_gguf_vocab(views[0].first, views[0].second, vocab, &verr);
+        } else if (!model_path.empty()) {
+            std::string first_path = model_path;
+            try {
+                const auto splits = strata::gguf_split_paths(model_path);
+                if (!splits.empty()) first_path = splits[0];
+            } catch (...) {
+            }
+            ok = strata::poly::read_gguf_vocab_file(first_path, vocab, &verr);
+        }
+        if (!ok || !vocab.valid()) return;
+        try {
+            const int gthreads = std::clamp(engine.threads() > 0 ? engine.threads() : 4, 1, 4);
+            grammar_engine = std::make_unique<PolyGrammarEngine>(std::move(vocab), engine.n_vocab(), eos, gthreads);
+            std::fprintf(stderr, "strata-poly: XGrammar constrained decoding ready (vocab=%d, stop_ids=%zu)\n",
+                         grammar_engine->n_vocab(), eos.size());
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "strata-poly: grammar engine disabled (%s)\n", e.what());
+            grammar_engine.reset();
+        }
+    }
     Session(Engine& e, std::vector<int32_t> eos_ids, const CacheFlags& f, int lookup)
         : engine(e), eos(std::move(eos_ids)), flags(f),
           ram_policy(std::make_shared<strata::core::HostRamPressurePolicy>(min_free_mib_to_bytes(f.min_free_mib))),
@@ -983,7 +1003,8 @@ struct Session {
                     bool prefill_only = false, int64_t prefix_at = -1, int64_t min_prefill_scope = 0,
                     const std::function<void()>* on_prefill_done = nullptr,
                     const std::function<void()>* on_flush = nullptr,
-                    const std::vector<int64_t>* extra_marks = nullptr) {
+                    const std::vector<int64_t>* extra_marks = nullptr,
+                    PolyGrammarState* grammar = nullptr) {
         Result r;
         const int64_t n = (int64_t) ids.size();
         Clock::time_point t0 = Clock::now(), shown = t0;   // bringing a parked conversation back is prompt time
@@ -1148,7 +1169,8 @@ struct Session {
         const auto pick = [&](const float* logits) {
             picked_from = logits;
             if (follow && r.produced < (int64_t) follow->size()) return (*follow)[(size_t) r.produced];
-            return (int32_t) sampler.pick(logits, engine.n_vocab(), s, history, rng);
+            const int32_t* gmask = grammar ? grammar->next_bitmask() : nullptr;
+            return (int32_t) sampler.pick(logits, engine.n_vocab(), s, history, rng, gmask);
         };
         const auto flush_tokens = [&]() {
             if (on_flush && *on_flush) (*on_flush)();
@@ -1156,6 +1178,7 @@ struct Session {
         // Shows a token.  False when the answer ends with it.  Speculative accept bursts pass flush=false and
         // flush once at the end of the verify step (avoiding per-token pipe write syscalls under MTP/DFlash2).
         const auto show = [&](int32_t t, bool flush = true) {
+            if (grammar) grammar->accept(t);
             on_token(t);
             if (flush) flush_tokens();
             ++r.produced;
@@ -1170,8 +1193,18 @@ struct Session {
         // a greedy pick that nothing else reads the logits for: a token at a time the card picks it.  Not with a
         // draft block that guesses a token at a time: Qwen3.6 with its MTP block wrote 0.4% slower after a short
         // prompt (RTX 5090, UD-Q3_K_M).
-        const bool card_picks =
+        const bool base_card_picks =
             Sampler::greedy(s) && !follow && !reads_logits && (!engine.drafts() || engine.guesses_at_once());
+        const auto contains_id = [](const int32_t* toks, int nt, int32_t target) {
+            if (target < 0 || !toks || nt <= 0) return false;
+            for (int i = 0; i < nt; ++i)
+                if (toks[i] == target) return true;
+            return false;
+        };
+        const auto want_card_picks = [&](const int32_t* toks, int nt) {
+            return base_card_picks &&
+                   (!grammar || (!grammar->needs_mask() && !contains_id(toks, nt, grammar->trigger_end_id())));
+        };
         wide.start();
         if (max_new > 0) {
             int32_t w[strata::spec::DraftPolicy::kMaxT], d[strata::spec::DraftPolicy::kMaxT];
@@ -1257,19 +1290,26 @@ struct Session {
                     }
                     use = policy.choose(1 + n_d, k, match);
                 }
+                if (use.t > 1) {
+                    w[0] = t;
+                    if (!use.lookup) std::copy(d, d + use.t - 1, w + 1);
+                    if (grammar && grammar->active()) {
+                        use.t = 1 + grammar->prune_drafts(w + 1, use.t - 1);
+                    }
+                }
                 if (use.t == 1) {
+                    const bool eval_card_picks = want_card_picks(nullptr, 0);
                     engine.clear_fused_draft();
-                    if (card_picks) engine.eval_picks();
+                    if (eval_card_picks) engine.eval_picks();
                     engine.eval(&t, 1, true);
                     kept.read(&t, 1);
-                    t = card_picks ? engine.picked(0) : pick(engine.logits());
+                    t = eval_card_picks ? engine.picked(0) : pick(engine.logits());
                     policy.observe(false, 1, 0, 0, count(1, 1));
                     if (wide.active()) wide.saw(false, 1, 0, 0, 0.0, 1);
                     continue;
                 }
-                w[0] = t;
-                if (!use.lookup) std::copy(d, d + use.t - 1, w + 1);
-                if (card_picks) {
+                const bool step_card_picks = want_card_picks(w, use.t);
+                if (step_card_picks) {
                     engine.eval_picks();
                     if (engine.can_fuse_draft() && !use.lookup && k == 0 &&
                         engine.pos() + use.t + engine.draft_block_cap() <= engine.max_context() &&
@@ -1281,11 +1321,12 @@ struct Session {
                 // already; the token an answer ends with is shown and never fed, as without guesses.
                 int right = 0;
                 bool more = true;
-                t = card_picks ? engine.picked(0) : pick(engine.logits_of(0));
+                t = step_card_picks ? engine.picked(0) : pick(engine.logits_of(0));
                 while (right < use.t - 1 && t == w[right + 1] && (more = show(t, /*flush=*/false)))
-                    t = card_picks ? engine.picked(++right) : pick(engine.logits_of(++right));
+                    t = step_card_picks ? engine.picked(++right) : pick(engine.logits_of(++right));
                 engine.keep(right + 1);
                 kept.read(w, right + 1);
+                flush_tokens();
                 r.guessed += use.t - 1;
                 r.guessed_right += right + (more ? 0 : 1);
                 if (use_dcut && !use.lookup && dcut_sent > 0) guesses.observe_block(use.t - 1, right);
@@ -1359,12 +1400,13 @@ bool parse_extra_marks(const char* v, std::vector<int64_t>& out) {
 
 bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t& pad, int64_t& turn_at,
                int64_t& prefix_at, std::string& pictures, std::vector<int32_t>& ids, bool& prefill_only,
-               std::vector<uint64_t>& img_keys, std::vector<int64_t>& extra_marks,
+               std::vector<uint64_t>& img_keys, std::vector<int64_t>& extra_marks, GenGrammarReq& gram,
                const std::vector<int32_t>* bin_ids = nullptr) {
     const bool geni = line.rfind("GENI ", 0) == 0;
     prefill_only = false;
     img_keys.clear();
     extra_marks.clear();
+    gram = GenGrammarReq{};
     char* p = nullptr;
     max_new = std::strtoll(line.c_str() + (geni ? 5 : 4), &p, 10);
     pad = -1;
@@ -1405,6 +1447,13 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
         else if (key == "prefill") prefill_only = std::atoi(v) != 0;
         else if (key == "img_keys") {
             if (!parse_img_keys(v, img_keys)) img_keys.clear();
+        } else if (key == "grammar") {
+            if (*v == '\0') return false;
+            gram.gid = v;
+        } else if (key == "gtrig") {
+            if (!parse_gtrig(v, gram.trig.open_id, gram.trig.end_id)) return false;
+        } else if (key == "gban") {
+            if (!parse_ids(v, gram.trig.ban_while_thinking)) return false;
         }
         // other keys belong to the other engine and are skipped
     }
@@ -1445,6 +1494,7 @@ struct Slot {
     std::vector<int32_t> held;      // what its sequence has read: the prompt and the tokens fed since
     std::vector<float> first;       // a prompt read ahead (BCO), all of it: the logits its first token is picked from
     int64_t yielded_unread = 0;     // original unread prefill length if parked via BYIELD (0 when not yielded)
+    std::unique_ptr<PolyGrammarState> grammar;
     Clock::time_point t0;
 };
 
@@ -2353,7 +2403,7 @@ int serve(Session& ss) {
         engine.checkpoint_bf16() || ss.flags.o.park_checkpoints > 0 || !ss.conv_cache_dir.empty();
     std::printf("INFO context=%d expert_slots=%d experts=%d all_cached=%d expert_cache_mib=%lld pool_workers=%d conversation_cache_mib=%lld "
                 "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_elastic=1 "
-                "batch_slots=%d co_read=%d sessions=1 vision_shm=1 bin_tok=1 pinned_tokens=%lld pinned_slots=%zu "
+                "batch_slots=%d co_read=%d sessions=1 vision_shm=1 bin_tok=1 grammar=%d pinned_tokens=%lld pinned_slots=%zu "
                 "shared_prefix_mib=%lld prefix_at=%d shared_prefix_persist=%d radix_prefix=%d prefill_cache_bias=%.2f "
                 "prefill_cache_bias_max=%d prefill_prefetch=%d stage_fit=%d moe_agg=%d engine=" STRATA_VERSION,
                 engine.max_context(), cached_experts, total_experts,
@@ -2361,7 +2411,8 @@ int serve(Session& ss) {
                 (long long) (engine.cached_gib() * 1024.0),
                 engine.threads(), (long long) ss.flags.o.park_mib, ss.flags.o.park_slots, ss.flags.min_free_mib,
                 engine.reserve_mib(), (long long) engine.vram_free_mib(), (int) slots.size(),
-                !slots.empty() && engine.co_reads() ? 1 : 0, (long long) ss.kept.pinned_tokens(), ss.kept.pinned_count(),
+                !slots.empty() && engine.co_reads() ? 1 : 0, ss.grammar_engine ? 1 : 0,
+                (long long) ss.kept.pinned_tokens(), ss.kept.pinned_count(),
                 (long long) ss.flags.o.auto_prefix_mib, ss.flags.o.auto_prefix_mib > 0 ? 1 : 0,
                 !ss.shared_prefix_dir.empty() ? 1 : 0, ss.flags.o.radix_prefix ? 1 : 0, engine.prefill_cache_bias(),
                 engine.prefill_cache_bias_max(), engine.prefill_prefetch() ? 1 : 0, engine.stage_fit() ? 1 : 0,
@@ -2452,13 +2503,11 @@ int serve(Session& ss) {
             }
         // --batch-mtp: each slot's draft block guesses the token after its next one, and the step checks it
         const bool guessing = engine.steps_guesses();
-        // every slot greedy with no penalty: the card picks, Sampler::pick()'s most_likely() to the token
-        const bool on_card = std::all_of(which.begin(), which.end(), [&](size_t b) {
-            const Sampling& s = slots[b].s;
-            return s.temperature <= 0.f &&
-                   (s.penalty_last_n == 0 ||
-                    (s.penalty_repeat == 1.f && s.penalty_freq == 0.f && s.penalty_present == 0.f));
-        });
+        // every slot greedy with no penalty or grammar: the card picks, Sampler::pick()'s most_likely() to the token
+        const bool any_grammar =
+            std::any_of(which.begin(), which.end(), [&](size_t b) { return slots[b].grammar != nullptr; });
+        const bool on_card =
+            !any_grammar && std::all_of(which.begin(), which.end(), [&](size_t b) { return Sampler::greedy(slots[b].s); });
         const auto reclaim_idle_for_step = [&]() -> bool {
             // Tier 2: reclaim idle seq 0 (never while seq 0 is mid-prefill inside between()).
             if (!seq0_busy && !ss.kept.seq().empty()) {
@@ -2508,11 +2557,15 @@ int serve(Session& ss) {
                 Sampler& sp = samplers[b];
                 const char* fin = nullptr;
                 auto emit_tok = [&](int32_t tok) -> bool {
+                    if (sl.grammar) sl.grammar->accept(tok);
                     ++sl.produced;
                     std::printf("BT %zu %d\n", b, (int) tok);
                     fin = ss.is_eos(tok) ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
                         : (long long) sl.held.size() + 2 > engine.max_context() ? "length" : nullptr;
-                    if (fin) sl.active = false;
+                    if (fin) {
+                        sl.active = false;
+                        sl.grammar.reset();
+                    }
                     return fin == nullptr;
                 };
 
@@ -2533,9 +2586,10 @@ int serve(Session& ss) {
                         if (on_card) engine.eval_picks();
                         engine.eval(&sl.next, 1, true);
                         sl.held.push_back(sl.next);
+                        const int32_t* gmask = sl.grammar ? sl.grammar->next_bitmask() : nullptr;
                         const int32_t t =
                             on_card ? engine.picked(0)
-                                    : (int32_t) sp.pick(engine.logits(), engine.n_vocab(), sl.s, sl.held, sl.rng);
+                                    : (int32_t) sp.pick(engine.logits(), engine.n_vocab(), sl.s, sl.held, sl.rng, gmask);
                         emit_tok(t);
                         sl.next = t;
                         if (ss.trace_events) {
@@ -2618,15 +2672,19 @@ int serve(Session& ss) {
                         {(int64_t) use.t, sl.max_new - sl.produced,
                          (int64_t) engine.max_context() - (int64_t) sl.held.size() - 1});
                     use.t = std::max(1, max_t);
+                    if (sl.grammar && sl.grammar->active() && use.t > 1) {
+                        use.t = 1 + sl.grammar->prune_drafts(d, use.t - 1);
+                    }
 
                     if (use.t == 1) {
                         engine.clear_fused_draft();
                         if (on_card) engine.eval_picks();
                         engine.eval(&sl.next, 1, true);
                         sl.held.push_back(sl.next);
+                        const int32_t* gmask = sl.grammar ? sl.grammar->next_bitmask() : nullptr;
                         const int32_t t =
                             on_card ? engine.picked(0)
-                                    : (int32_t) sp.pick(engine.logits(), engine.n_vocab(), sl.s, sl.held, sl.rng);
+                                    : (int32_t) sp.pick(engine.logits(), engine.n_vocab(), sl.s, sl.held, sl.rng, gmask);
                         emit_tok(t);
                         sl.next = t;
                         solo_df2.policy.observe(false, 1, 0, 0, count(1, 1));
@@ -2653,9 +2711,10 @@ int serve(Session& ss) {
                     }
                     engine.window(w, use.t);
                     auto pick_row = [&](int row) -> int32_t {
+                        const int32_t* gmask = sl.grammar ? sl.grammar->next_bitmask() : nullptr;
                         return on_card ? engine.picked(row)
                                        : (int32_t) sp.pick(engine.logits_of(row), engine.n_vocab(), sl.s, sl.held,
-                                                           sl.rng);
+                                                           sl.rng, gmask);
                     };
                     sl.held.push_back(w[0]);
                     int kept_n = 1;
@@ -2696,6 +2755,7 @@ int serve(Session& ss) {
                     flush_batch_decode_window(true);
                     std::printf("BDONE %zu %lld length %.1f\n", b, sl.produced, ms_since(sl.t0));
                     sl.active = false;
+                    sl.grammar.reset();
                     solo_df2.prefetched = false;
                     std::fflush(stdout);
                     return true;
@@ -2704,6 +2764,7 @@ int serve(Session& ss) {
                     flush_batch_decode_window(true);
                     std::printf("BDONE %zu %lld length %.1f\n", b, sl.produced, ms_since(sl.t0));
                     sl.active = false;
+                    sl.grammar.reset();
                     solo_df2.prefetched = false;
                     std::fflush(stdout);
                     return true;
@@ -2733,6 +2794,13 @@ int serve(Session& ss) {
                 // that many check no guess this step
                 for (size_t i = 0, rows = seqs.size(); i < guess.size(); ++i)
                     if (guess[i] >= 0 && (int) ++rows > engine.step_rows_alone()) guess[i] = -1;
+                for (size_t i = 0; i < which.size(); ++i) {
+                    Slot& sl = slots[which[i]];
+                    if (sl.grammar && sl.grammar->active() && guess[i] >= 0 &&
+                        sl.grammar->prune_drafts(&guess[i], 1) == 0) {
+                        guess[i] = -1;
+                    }
+                }
                 if (on_card) engine.step_picks();
                 engine.step(seqs.data(), feed.data(), (int) seqs.size(), guess.data());
             } else {
@@ -2746,6 +2814,7 @@ int serve(Session& ss) {
                 Slot& sl = slots[b];
                 std::printf("BDONE %zu %lld length %.1f\n", b, sl.produced, ms_since(sl.t0));
                 sl.active = false;
+                sl.grammar.reset();
             }
             engine.bind(0);
             std::fflush(stdout);
@@ -2759,6 +2828,7 @@ int serve(Session& ss) {
                 Slot& sl = slots[b];
                 std::printf("BDONE %zu %lld length %.1f\n", b, sl.produced, ms_since(sl.t0));
                 sl.active = false;
+                sl.grammar.reset();
             }
             engine.bind(0);
             std::fflush(stdout);
@@ -2790,16 +2860,21 @@ int serve(Session& ss) {
         engine.on_threads((int) which.size(), [&](int i) {
             Slot& sl = slots[which[(size_t) i]];
             Sampler& sp = samplers[which[(size_t) i]];
-            const auto pick = [&](int row) {
+            const auto pick_with = [&](int row, const int32_t* gmask) {
                 return on_card ? engine.picked(row)
-                               : (int32_t) sp.pick(engine.logits_of(row), engine.n_vocab(), sl.s, sl.held, sl.rng);
+                               : (int32_t) sp.pick(engine.logits_of(row), engine.n_vocab(), sl.s, sl.held, sl.rng, gmask);
             };
-            const int32_t t = pick(row_of[(size_t) i]);
+            const int32_t* mask1 = sl.grammar ? sl.grammar->next_bitmask() : nullptr;
+            const int32_t t = pick_with(row_of[(size_t) i], mask1);
+            if (sl.grammar) sl.grammar->accept(t);
             picked[2 * (size_t) i] = t;
             picked[2 * (size_t) i + 1] = -1;
             if (!guessing || guess[(size_t) i] != t || ends(sl, t)) return;
             sl.held.push_back(t);
-            picked[2 * (size_t) i + 1] = pick(row_of[(size_t) i] + 1);
+            const int32_t* mask2 = sl.grammar ? sl.grammar->next_bitmask() : nullptr;
+            const int32_t t2 = pick_with(row_of[(size_t) i] + 1, mask2);
+            if (sl.grammar) sl.grammar->accept(t2);
+            picked[2 * (size_t) i + 1] = t2;
             sl.held.pop_back();
         });
         struct DoneLine {
@@ -2820,6 +2895,7 @@ int serve(Session& ss) {
                 if (fin) {
                     done_lines.push_back({which[i], sl.produced, fin, ms_since(sl.t0)});
                     sl.active = false;
+                    sl.grammar.reset();
                 }
                 return fin == nullptr;
             };
@@ -3019,8 +3095,84 @@ int serve(Session& ss) {
         // Command handling can prefill or wait, including the final prompt-token step for BCO below.
         if (ss.trace_events && !line.empty()) flush_batch_decode_window(true);
         std::vector<int32_t> bin_ids = lines.take_last_ids();
+        std::string bin_payload = lines.take_last_payload();
         if (line == "QUIT") break;
         if (line.empty()) continue;
+        // GSTOP <id1>,<id2>,... : configure stop token IDs for the grammar compiler.
+        if (line == "GSTOP" || line.rfind("GSTOP ", 0) == 0) {
+            if (!ss.grammar_engine) {
+                std::printf("GSTOP_ERR grammar is disabled\n");
+                std::fflush(stdout);
+                continue;
+            }
+            std::vector<int32_t> sids;
+            const char* arg = line.size() > 6 ? line.c_str() + 6 : "";
+            if (!parse_ids(arg, sids)) {
+                std::printf("GSTOP_ERR expected: GSTOP <id1>,<id2>,...\n");
+                std::fflush(stdout);
+                continue;
+            }
+            std::string gerr;
+            if (!ss.grammar_engine->set_stop_tokens(sids, gerr)) {
+                std::printf("GSTOP_ERR %s\n", sanitize_proto_err(gerr).c_str());
+            } else {
+                std::printf("GSTOP_OK\n");
+            }
+            std::fflush(stdout);
+            continue;
+        }
+        // GCOMP <gid> <kind> <strict> <byte_len> + raw payload bytes : compile and cache a grammar.
+        if (line == "GCOMP" || line.rfind("GCOMP ", 0) == 0) {
+            std::string gid, kind, strict_s, len_s, extra;
+            int strict_int = -1;
+            unsigned long long byte_len = 0;
+            bool ok_hdr = false;
+            {
+                std::istringstream iss(line.size() > 6 ? line.substr(6) : std::string());
+                if (iss >> gid >> kind >> strict_s >> len_s && !(iss >> extra)) {
+                    if (strict_s == "0") strict_int = 0;
+                    else if (strict_s == "1") strict_int = 1;
+                    bool digits = !len_s.empty();
+                    for (char c : len_s) {
+                        if (!std::isdigit((unsigned char) c)) {
+                            digits = false;
+                            break;
+                        }
+                    }
+                    if (strict_int >= 0 && digits) {
+                        char* end = nullptr;
+                        byte_len = std::strtoull(len_s.c_str(), &end, 10);
+                        if (end != len_s.c_str() && *end == '\0' && byte_len <= (4ULL << 20)) ok_hdr = true;
+                    }
+                }
+            }
+            if (!ok_hdr) {
+                std::printf("GCOMP_ERR %s expected: GCOMP <gid> <kind> <0|1> <byte_len>\n",
+                            gid.empty() ? "-" : gid.c_str());
+                std::fflush(stdout);
+                continue;
+            }
+            if (!ss.grammar_engine) {
+                std::printf("GCOMP_ERR %s grammar is disabled\n", gid.c_str());
+                std::fflush(stdout);
+                continue;
+            }
+            if (bin_payload.size() != (size_t) byte_len) {
+                std::printf("GCOMP_ERR %s payload size mismatch (got %zu, expected %llu)\n",
+                            gid.c_str(), bin_payload.size(), byte_len);
+                std::fflush(stdout);
+                continue;
+            }
+            double compile_ms = 0.0;
+            std::string gerr;
+            if (!ss.grammar_engine->compile(gid, kind, strict_int != 0, bin_payload, compile_ms, gerr)) {
+                std::printf("GCOMP_ERR %s %s\n", gid.c_str(), sanitize_proto_err(gerr).c_str());
+            } else {
+                std::printf("GCOMP_OK %s %.2f\n", gid.c_str(), compile_ms);
+            }
+            std::fflush(stdout);
+            continue;
+        }
         // BSTOP <slot>: the slot ends with its next token.  BYIELD: a long read gives way to a shorter one in the
         // other engine only; this one reads it to its end.
         if (line.rfind("BSTOP ", 0) == 0) {
@@ -3336,8 +3488,9 @@ int serve(Session& ss) {
         bool req_prefill_only = false;
         std::vector<uint64_t> img_keys;
         std::vector<int64_t> extra_marks;
+        GenGrammarReq gen_gram;
         if (!parse_gen(line, max_new, s, pad, turn_at, prefix_at, file, ids, req_prefill_only, img_keys, extra_marks,
-                       &bin_ids)) {
+                       gen_gram, &bin_ids)) {
             std::printf("ERR bad request\n");
             std::fflush(stdout);
             continue;
@@ -3358,6 +3511,29 @@ int serve(Session& ss) {
             std::printf("ERR a token id is outside the vocabulary\n");
             std::fflush(stdout);
             continue;
+        }
+        std::unique_ptr<PolyGrammarState> req_grammar;
+        if (gen_gram.enabled()) {
+            if (!ss.grammar_engine) {
+                std::printf("ERR grammar is disabled\n");
+                std::fflush(stdout);
+                continue;
+            }
+            const bool bad_trig = gen_gram.trig.open_id >= engine.n_vocab() || gen_gram.trig.end_id >= engine.n_vocab();
+            const bool bad_ban = std::any_of(gen_gram.trig.ban_while_thinking.begin(),
+                                             gen_gram.trig.ban_while_thinking.end(),
+                                             [&](int32_t t) { return t < 0 || t >= engine.n_vocab(); });
+            if (bad_trig || bad_ban) {
+                std::printf("ERR grammar trigger or ban token id is outside the vocabulary\n");
+                std::fflush(stdout);
+                continue;
+            }
+            req_grammar = ss.grammar_engine->create_state(gen_gram.gid, gen_gram.trig);
+            if (!req_grammar) {
+                std::printf("ERR grammar_miss %s\n", gen_gram.gid.c_str());
+                std::fflush(stdout);
+                continue;
+            }
         }
         std::string wrong;
         if (file.empty()) pictures = Pictures{};
@@ -3387,7 +3563,10 @@ int serve(Session& ss) {
                 r.resume = n;
                 std::printf("RESUME %lld\n", n);
                 if (s.seed != 0) ss.rng.seed(s.seed);
-                first = (int32_t) ss.sampler.pick(slots[(size_t) admit].first.data(), engine.n_vocab(), s, ids, ss.rng);
+                const int32_t* gmask = req_grammar ? req_grammar->next_bitmask() : nullptr;
+                first = (int32_t) ss.sampler.pick(slots[(size_t) admit].first.data(), engine.n_vocab(), s, ids, ss.rng,
+                                                  gmask);
+                if (req_grammar) req_grammar->accept(first);
                 std::printf("T %d\n", (int) first);
                 std::fflush(stdout);
                 r.produced = 1;
@@ -3497,7 +3676,7 @@ int serve(Session& ss) {
                     },
                     (slots.empty() || req_prefill_only) ? nullptr : &between, req_prefill_only, prefix_at,
                     resumed_yielded_unread, capture_prefix ? &capture_prefix : nullptr, &flush_stdout,
-                    extra_marks.empty() ? nullptr : &extra_marks);
+                    extra_marks.empty() ? nullptr : &extra_marks, req_grammar.get());
                 co_ok = ss.co_done;
                 ss.co_read.clear();
                 pictures.release_views();
@@ -3597,6 +3776,7 @@ int serve(Session& ss) {
                 sl.max_new = admit_max;
                 sl.s = s;
                 if (s.seed != 0) sl.rng.seed(s.seed + 1);
+                sl.grammar = std::move(req_grammar);
                 sl.t0 = Clock::now();
             }
             std::printf("BADM %d %d\n", admit, goes_on ? 1 : 0);
@@ -3726,7 +3906,7 @@ void print_top(const float* logits, int n_vocab, int n) {
 }
 
 int once(Session& ss, const std::vector<int32_t>& ids, const Pictures& pictures, int32_t pad, long long max_new,
-         const Sampling& s, int top_probs) {
+         const Sampling& s, int top_probs, PolyGrammarState* grammar = nullptr) {
     std::atomic<bool> stop{false};
     std::string out;
     ss.reads_logits = top_probs > 0;
@@ -3736,7 +3916,7 @@ int once(Session& ss, const std::vector<int32_t>& ids, const Pictures& pictures,
             if (top_probs > 0) print_top(ss.picked_from, ss.engine.n_vocab(), top_probs);
             out += (out.empty() ? "" : ",") + std::to_string(t);
         },
-        [](int64_t, int64_t, double, bool) {});
+        [](int64_t, int64_t, double, bool) {}, nullptr, false, -1, 0, nullptr, nullptr, nullptr, grammar);
     std::printf("%s\n", out.c_str());
     const strata::poly::Stats& st = ss.engine.stats();
     const double experts = (double) std::max<int64_t>(st.gpu_experts + st.cpu_experts, 1);
@@ -4085,6 +4265,10 @@ void usage() {
                  "  --check-stagger        with --check-batch: prompts of different lengths (the first n >> 3 (K-1-j)\n"
                  "                         tokens), read while the others write, and answers of different lengths\n"
                  "  --eos-ids ID,ID,...    tokens that end a reply (default: the GGUF's eos, eot and eom)\n"
+                 "  --no-grammar           disable XGrammar constrained decoding (also STRATA_POLY_GRAMMAR=0)\n"
+                 "  --json-schema S|@FILE  with --tokens: constrain generation to a JSON Schema (inline JSON or @FILE)\n"
+                 "  --json-object          with --tokens: constrain generation to any valid JSON object\n"
+                 "  --grammar-trigger ID   with --json-schema/--json-object: thinking gate <end_id> or <open_id>:<end_id>\n"
                  "  --temperature F --top-k N --top-p F --min-p F --seed N   sampling for --tokens (default greedy)\n"
                  "  --images FILE          with --tokens: the prompt's pictures, as strata-vision writes them\n"
                  "  --image-pad ID         the token whose runs in --tokens are the pictures' places, a token a row\n"
@@ -4209,6 +4393,15 @@ int main(int argc, char** argv) {
 #endif
     Sampling s;
     bool want_serve = false;
+    bool want_grammar = true;
+    if (const char* v = std::getenv("STRATA_POLY_GRAMMAR"); v && *v) {
+        std::string g(v);
+        for (char& c : g) c = (char) std::tolower((unsigned char) c);
+        if (g == "0" || g == "false" || g == "off" || g == "no") want_grammar = false;
+    }
+    std::string cli_json_schema;
+    bool cli_json_object = false;
+    std::string cli_grammar_trigger;
     long long max_new = 32;
     int top_probs = 0, lookup = 3, image_pad = -1, check = 0;
     bool stagger = false;   // --check-stagger
@@ -4596,6 +4789,10 @@ int main(int argc, char** argv) {
         else if (a == "--image-pad") image_pad = std::atoi(val());
         else if (a == "--top-probs") top_probs = std::atoi(val());
         else if (a == "--max-new") max_new = std::atoll(val());
+        else if (a == "--no-grammar") want_grammar = false;
+        else if (a == "--json-schema") cli_json_schema = val();
+        else if (a == "--json-object") cli_json_object = true;
+        else if (a == "--grammar-trigger") cli_grammar_trigger = val();
         else if (a == "--temperature") s.temperature = std::strtof(val(), nullptr);
         else if (a == "--top-k") s.top_k = std::atoi(val());
         else if (a == "--top-p") s.top_p = std::strtof(val(), nullptr);
@@ -4840,6 +5037,7 @@ int main(int argc, char** argv) {
                                      "(--conversation-cache-mib N asks for one anyway)\n");
         }
         Session ss(engine, eos, cache, lookup);
+        ss.init_grammar(o.model, want_grammar);
         engine.set_host_min_free_bytes(ss.ram_policy ? ss.ram_policy->soft_floor_bytes() : 0);
         engine.warn_host_ram_config();
         ss.pinned = pinned;
@@ -4866,7 +5064,41 @@ int main(int argc, char** argv) {
                 if (!wrong.empty()) throw std::runtime_error(wrong);
             }
             if (!follow.empty()) ss.follow = &follow;
-            rc = once(ss, ids, pictures, image_pad, max_new, s, top_probs);
+            std::unique_ptr<PolyGrammarState> cli_grammar;
+            if (cli_json_object || !cli_json_schema.empty()) {
+                if (!ss.grammar_engine) {
+                    std::fprintf(stderr, "strata-poly: --json-schema/--json-object requires tokenizer vocabulary in the GGUF (and grammar enabled)\n");
+                    return 2;
+                }
+                std::string schema_str = cli_json_schema;
+                if (!cli_json_object && schema_str.size() > 1 && schema_str[0] == '@') {
+                    std::ifstream sf(schema_str.substr(1), std::ios::binary);
+                    if (!sf.is_open()) {
+                        std::fprintf(stderr, "strata-poly: cannot open schema file %s\n", schema_str.c_str() + 1);
+                        return 2;
+                    }
+                    schema_str.assign(std::istreambuf_iterator<char>(sf), std::istreambuf_iterator<char>());
+                }
+                GrammarTrigger cli_trig;
+                if (!cli_grammar_trigger.empty()) {
+                    if (!parse_gtrig(cli_grammar_trigger.c_str(), cli_trig.open_id, cli_trig.end_id) ||
+                        cli_trig.open_id >= engine.n_vocab() || cli_trig.end_id >= engine.n_vocab()) {
+                        std::fprintf(stderr, "strata-poly: --grammar-trigger expects <end_id> or <open_id>:<end_id> within vocab [0, %d)\n",
+                                     engine.n_vocab());
+                        return 2;
+                    }
+                }
+                double compile_ms = 0.0;
+                std::string gerr;
+                const std::string kind = cli_json_object ? "json_object" : "json_schema";
+                if (!ss.grammar_engine->compile("__cli__", kind, /*strict=*/true, schema_str, compile_ms, gerr)) {
+                    std::fprintf(stderr, "strata-poly: grammar compile failed: %s\n", gerr.c_str());
+                    return 2;
+                }
+                std::fprintf(stderr, "strata-poly: compiled %s grammar in %.2f ms\n", kind.c_str(), compile_ms);
+                cli_grammar = ss.grammar_engine->create_state("__cli__", cli_trig);
+            }
+            rc = once(ss, ids, pictures, image_pad, max_new, s, top_probs, cli_grammar.get());
         }
         engine.save_profile();
         // with the catch below and on_terminate(), every way out the engine takes itself leaves a last line: a log

@@ -2526,8 +2526,10 @@ class OutputParser:
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
                  recover: bool = False, declared_only: bool = False, deferred: bool = False,
-                 call_format: str = "function", opened: bool = False, compact_think: bool = False):
+                 call_format: str = "function", opened: bool = False, compact_think: bool = False,
+                 plain_content: bool = False):
         # GLM's <arg_key>/<arg_value> calls and Gemma's call:NAME{...} instead of <function=...>: such a call is
+        self.plain_content = bool(plain_content)
         # announced when its name is complete and its arguments follow whole.  (its name, its end, its parser)
         # What tells a <function=...> call from a quoted one, or recovers one written beside the template's form
         # (a call inside the reasoning, `recover`), reads that form only and is not applied to these.
@@ -2552,7 +2554,7 @@ class OutputParser:
         # answers follow their end tag at once ('say "Paris."</think>Paris', '"yes"</think>"yes"'), so there every
         # end tag ends the reasoning (Qwen4 also emits </think> as a control token).
         self.compact_think = compact_think
-        self.quotes_end = call_format == "function" and not compact_think
+        self.quotes_end = call_format == "function" and not compact_think and not plain_content
         # the reply may still start with think_open.  Asked not to think, Gemma can still open with a thought
         # (an empty one, after a tool's answer): it is read either way
         self.opening = bool(self.think_open) and not opened
@@ -3384,6 +3386,8 @@ class OutputParser:
         if field == "reasoning_content":
             return self.state == "reasoning" and not self._think_lead
         if field == "content":
+            if self.plain_content:
+                return self.state == "content" and not self.opening and not self.lead and not self.buf
             return (
                 self.state == "content"
                 and not self.opening
@@ -3398,7 +3402,9 @@ class OutputParser:
             self._track(text)
 
     def feed(self, delta: str) -> list[Event]:
-        if not self._held and not self.buf and delta and "<" not in delta:
+        if not self._held and not self.buf and delta and (
+            "<" not in delta or (self.plain_content and self.state == "content" and not self.opening)
+        ):
             st = self.state
             if st == "reasoning" and not self.pending:
                 self._think_lead = False
@@ -3410,15 +3416,19 @@ class OutputParser:
                         return []
                     self.lead = False
                     delta = stripped
-                if not delta.endswith("\n") and (
-                    not (self.recover and self.schemas)
-                    or ("\n" not in delta and (self._has_line() or bool(delta.strip(" \t"))))
+                if self.plain_content or (
+                    not delta.endswith("\n") and (
+                        not (self.recover and self.schemas)
+                        or ("\n" not in delta and (self._has_line() or bool(delta.strip(" \t"))))
+                    )
                 ):
                     return [Event("content", self._track(delta))]
         if self._held:
             delta, self._held = self._held + delta, ""
         self.buf += delta
-        if self.schemas and delta and ("<" in self.buf[max(0, len(self.buf) - len(delta) - _PREFIX_LOOKBACK):]):
+        if not (self.plain_content and self.state == "content") and self.schemas and delta and (
+            "<" in self.buf[max(0, len(self.buf) - len(delta) - _PREFIX_LOOKBACK):]
+        ):
             self._held = self._prefixed(len(delta))
         return self._feed()
 
@@ -3567,7 +3577,7 @@ class OutputParser:
                     if self.think_open.startswith(self.buf):
                         return out
                     self.opening = False
-                if self.noise:
+                if self.noise and not self.plain_content:
                     cut = self.buf.find(self.call_start)
                     head = self.buf[:cut] if cut >= 0 else self.buf
                     for tag in self.noise:
@@ -3579,6 +3589,11 @@ class OutputParser:
                         self.buf = ""
                         return out
                     self.buf, self.lead = stripped, False
+                if self.plain_content:
+                    if self.buf:
+                        out.append(Event("content", self._track(self.buf)))
+                        self.buf = ""
+                    return out
                 i = self.buf.find(self.call_start)
                 # (a quoted </think> is Qwen's form's: Gemma and GLM end their reasoning with a tag of their own)
                 stray = self._stray_think_at() if self.after_think and self.quotes_end else -1
@@ -3998,10 +4013,11 @@ class JsonOutputParser(OutputParser):
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
                  recover: bool = False, declared_only: bool = False, deferred: bool = False,
-                 call_format: str = "function", opened: bool = False, compact_think: bool = False):
+                 call_format: str = "function", opened: bool = False, compact_think: bool = False,
+                 plain_content: bool = False):
         super().__init__(thinking=thinking, tools=tools, stream_tools=stream_tools, recover=True,
                          declared_only=declared_only, deferred=deferred, call_format=call_format, opened=opened,
-                         compact_think=compact_think)
+                         compact_think=compact_think, plain_content=plain_content)
 
 
 INK_MSG, INK_END, INK_STOP = "<|message_model|>", "<|end_message|>", "<|content_model_end_sampling|>"
@@ -4076,9 +4092,11 @@ class InklingOutputParser(OutputParser):
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
                  recover: bool = False, declared_only: bool = False, deferred: bool = False,
-                 call_format: str = "inkling", opened: bool = False, compact_think: bool = False):
+                 call_format: str = "inkling", opened: bool = False, compact_think: bool = False,
+                 plain_content: bool = False):
         super().__init__(thinking=thinking, tools=tools, stream_tools=stream_tools, recover=False,
-                         declared_only=declared_only, deferred=deferred, call_format="function", opened=False)
+                         declared_only=declared_only, deferred=deferred, call_format="function", opened=False,
+                         plain_content=plain_content)
         self.ink = ""            # the text not read yet
         # between | header | reasoning | content | call.  `opened`: the prompt ended on INK_TEXT_OPEN (a reply that
         # must not think), so the reply starts inside its text block
@@ -4103,6 +4121,10 @@ class InklingOutputParser(OutputParser):
         return not self.ink
 
     def feed(self, delta: str) -> list[Event]:
+        if self.plain_content and self.mode == "content":
+            if self.ink:
+                delta, self.ink = self.ink + delta, ""
+            return [Event("content", delta)] if delta else []
         if not self.ink and delta and self.mode in ("reasoning", "content") and "<" not in delta:
             return [Event(self.mode, delta)]
         self.ink += delta
@@ -4185,6 +4207,11 @@ class InklingOutputParser(OutputParser):
                         self.scall = ToolCall(name, {})
                         out.append(Event("tool_start", call=self.scall))
                 continue
+            if self.plain_content and self.mode == "content":
+                if s:
+                    out.append(Event("content", s))
+                    self.ink = ""
+                return out
             # inside a block: its text up to <|end_message|> (or the next message's start, where the end was left out)
             ends = [(i, len(t)) for i, t in ((s.find(INK_END), INK_END), (s.find(INK_MSG), "")) if i >= 0]
             end = min(ends) if ends else None
@@ -4220,11 +4247,12 @@ class Hy4OutputParser(OutputParser):
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
                  recover: bool = False, declared_only: bool = False, deferred: bool = False,
-                 call_format: str = "function", opened: bool = False, compact_think: bool = False):
+                 call_format: str = "function", opened: bool = False, compact_think: bool = False,
+                 plain_content: bool = False):
         # (PolyStrata's server names every parser's call form and an opened reasoning block; the dialect turns Hy4's
         # tags into the function form, so this one always reads that form, as the Strata project's does)
         super().__init__(thinking=thinking, tools=tools, stream_tools=stream_tools, recover=recover,
-                         declared_only=declared_only, deferred=deferred)
+                         declared_only=declared_only, deferred=deferred, plain_content=plain_content)
         from serve import hy4_dialect
         self._dialect = hy4_dialect.Hy4Dialect()
 

@@ -624,17 +624,24 @@ key, MCP and program keys are not editable there.
   reference is left out, as before (a tool whose MCP server is gone must not fail the session). A request with a deferred tool holds back more tools than
   it declares (Claude Code declares ToolSearch and a `DeferredToolPlaceholder` and names its MCP tools in the conversation), so
   there a call for an undeclared name is returned as a `tool_use`: Claude Code runs it, where text ended the turn.
-- JSON output: `response_format: {"type":"json_object"}` or `{"type":"json_schema", ...}` on `/v1/chat/completions`. The schema
-  must accept only JSON objects at its root (`"type":"object"`, or `anyOf`/`oneOf` of object schemas). Local `#` references
-  work and remote ones are refused. This is schema prompting followed by server validation, not grammar-constrained
-  decoding, with one generation per request. `jsonschema` is used when installed (`python -m pip install "jsonschema>=4.23,<5"`);
-  without it the answer is only checked to be one JSON object. Malformed output returns **502** with
-  `error.code: structured_output_failed`, an invalid schema **400**. JSON formats combined with tools or MCP are refused.
-  Streaming buffers the answer and emits content only after validation. Math answers often hold LaTeX such as `\alpha`, which is
-  not a valid JSON escape. Add `"repair_latex_escapes": true` to the `response_format` (or to `text.format` on `/v1/responses`) and,
-  only after the strict parse failed, the server doubles the backslashes that are not valid escapes and checks the answer again.
-  Valid output is never touched. `\b`, `\f`, `\n`, `\r`, `\t` and `\uXXXX` are valid JSON, so they stay: a `\beta` beside a `\alpha`
-  comes back with a backspace. Off by default.
+- JSON output: `response_format: {"type":"json_object"}` or `{"type":"json_schema", ...}` on `/v1/chat/completions` (and
+  `text.format` on `/v1/responses`). The schema must accept only JSON objects at its root (`"type":"object"`, or
+  `anyOf`/`oneOf` of object schemas). Local `#` references work and remote ones are refused; an invalid schema returns
+  **400**. When the running engine supports grammar-constrained decoding (`strata-poly`, advertised in `GET /v1/status`
+  as `structured_output: {"method": "constrained_decoding", "constrained_decoding": true, "stream_buffered": false}`),
+  the engine enforces the JSON schema token by token and streams `delta.content` (or `response.output_text.delta`)
+  incrementally without buffering; hitting `max_tokens` ends cleanly with `finish_reason: "length"`. Requests that
+  combine `tools` with a JSON format (unless `tool_choice: "none"`), engines without grammar support, or schemas the
+  grammar compiler rejects fall back to schema prompting followed by server validation (`method: "prompt_and_validate"`,
+  `stream_buffered: true`): streaming buffers until validation passes, malformed output returns **502** with
+  `error.code: structured_output_failed`, and JSON formats with MCP are refused. `jsonschema` is used for that
+  validation when installed (`python -m pip install "jsonschema>=4.23,<5"`); without it the answer is only checked to
+  be one JSON object. Set `STRATA_CONSTRAINED_DECODING=0` on the server or pass `--no-grammar` to `strata-poly` to
+  force the older prompt-and-validate path. On the prompt-and-validate path, math answers often hold LaTeX such as
+  `\alpha`, which is not a valid JSON escape. Add `"repair_latex_escapes": true` to the `response_format` (or to
+  `text.format` on `/v1/responses`) and, only after the strict parse failed, the server doubles the backslashes that
+  are not valid escapes and checks the answer again. Valid output is never touched. `\b`, `\f`, `\n`, `\r`, `\t` and
+  `\uXXXX` are valid JSON, so they stay: a `\beta` beside a `\alpha` comes back with a backspace. Off by default.
 - `logit_bias` and token/bias pair lists work on CUDA, HIP and Metal engines, also with continuous batching (`--batch` / `--parallel`: each slot keeps its own bias) ([LOGIT_BIAS.md](LOGIT_BIAS.md)).
 - Stop strings (`stop`, `stop_sequences`), `temperature`, `top_p`, `top_k`, `min_p` and `seed` are honored per request.
   `top_k` keeps at most 64 candidates. Penalties (`presence_penalty`, `frequency_penalty`, `repetition_penalty`,
