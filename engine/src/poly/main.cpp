@@ -1161,10 +1161,10 @@ struct Session {
             Sampler::greedy(s) && !follow && !reads_logits && (!engine.drafts() || engine.guesses_at_once());
         wide.start();
         if (max_new > 0) {
-            const int sam_burst_cap =
-                (omni_tree_on && most > 1 && engine.can_burst_window()) ? std::min(48, engine.max_burst_window()) : most;
-            const int aimd_cap =
-                (lookup_aimd && look && engine.can_burst_window()) ? std::min(64, engine.max_burst_window()) : sam_burst_cap;
+            const int burst_max = engine.max_burst_window();
+            const bool burst_allowed = engine.can_burst_window() && burst_max > engine.max_window();
+            const int sam_burst_cap = (omni_tree_on && most > 1 && burst_allowed) ? std::min(48, burst_max) : most;
+            int aimd_cap = (lookup_aimd && look && burst_allowed) ? std::min(64, burst_max) : sam_burst_cap;
             int aimd_win = most;
             int sam_streak = 0;
             std::vector<int32_t> w_buf(
@@ -1659,6 +1659,10 @@ struct Session {
                         active_tree = nullptr;
                         --use.t;
                         most = std::min(most, use.t);
+                        if (!burst_allowed) {
+                            aimd_cap = std::min(aimd_cap, most);
+                            aimd_win = std::min(aimd_win, most);
+                        }
                         std::fprintf(stderr,
                                      "strata-poly: not enough VRAM left for a %d-token verify window: "
                                      "windows are %d tokens at most from here\n",
@@ -5819,7 +5823,7 @@ int main(int argc, char** argv) {
                          "strata-poly: Leviathan exact rejection sampling enabled (draw_temp_scale=%.2f, "
                          "stochastic_mtp=%s, mtp_draw_temp_scale=%.2f)\n",
                          ss.draw_temp_scale, ss.stochastic_mtp ? "on" : "off", ss.mtp_draw_temp_scale);
-        if (want_lookup_aimd && ss.look && engine.can_burst_window())
+        if (want_lookup_aimd && ss.look && engine.can_burst_window() && engine.max_burst_window() > engine.max_window())
             std::fprintf(stderr, "strata-poly: AIMD burst lookup window enabled (max_burst=%d)\n",
                          std::min(64, engine.max_burst_window()));
         int rc = 0;

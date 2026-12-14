@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 
+using strata::poly::burst_window_cap;
 using strata::poly::partial_window;
 using strata::poly::WideCap;
 
@@ -168,10 +169,58 @@ void test_answer_start() {
     CHECK(w.cap() == 3);
 }
 
+void test_burst_window_cap() {
+    constexpr size_t kRec = 16u * 1024u * 1024u;   // ~64 MiB f32 recurrent state
+    constexpr int kStage = 32;
+
+    // 1. rec_n == 0 (pure attention model, no recurrent state): 15 (partial) / 64 (all_cached)
+    CHECK(burst_window_cap(/*opt_window=*/2, /*rows=*/64, /*all_cached=*/false, /*rec_n=*/0,
+                           /*snap_available=*/false, /*snap_alloc_bytes=*/0, /*has_draft=*/false,
+                           /*ro_max_rows=*/0, kStage) == 15);
+    CHECK(burst_window_cap(2, 64, true, 0, false, 0, false, 0, kStage) == 64);
+    CHECK(burst_window_cap(8, 64, false, 0, false, 0, true, 0, kStage) == 15);
+    CHECK(burst_window_cap(8, 64, true, 0, false, 0, true, 0, kStage) == 64);
+
+    // 2. rec_n > 0 with snap_alloc_bytes >= rec_n * 4 (f32 1 slot, or fp16/bf16 >= 2 slots): 15 / 64
+    CHECK(burst_window_cap(2, 64, false, kRec, true, kRec * 4, false, 0, kStage) == 15);
+    CHECK(burst_window_cap(2, 64, true, kRec, true, kRec * 4, false, 0, kStage) == 64);
+    CHECK(burst_window_cap(4, 64, false, kRec, true, kRec * 6, true, 0, kStage) == 15);   // fp16 3 slots
+    CHECK(burst_window_cap(4, 64, true, kRec, true, kRec * 6, true, 0, kStage) == 64);
+
+    // 3. rec_n > 0 with snap_alloc_bytes == rec_n * 2 (fp16/bf16 1 slot), RO verify inactive -> opt_window
+    CHECK(burst_window_cap(2, 64, false, kRec, true, kRec * 2, false, 0, kStage) == 2);
+    CHECK(burst_window_cap(2, 64, true, kRec, true, kRec * 2, false, 0, kStage) == 2);
+    CHECK(burst_window_cap(8, 64, true, kRec, true, kRec * 2, false, 0, kStage) == 8);
+    CHECK(burst_window_cap(4, 64, true, kRec, true, kRec * 4 - 1, false, 0, kStage) == 4);   // 1 byte short
+
+    // 4. rec_n > 0 with snap_alloc_bytes == rec_n * 2, RO verify active (ro_max_rows == 15), !has_draft
+    //    -> capped at 15 (strictly < kStageRows), even when all_cached == true
+    CHECK(burst_window_cap(2, 64, false, kRec, true, kRec * 2, false, 15, kStage) == 15);
+    CHECK(burst_window_cap(2, 64, true, kRec, true, kRec * 2, false, 15, kStage) == 15);
+    CHECK(burst_window_cap(8, 64, true, kRec, true, kRec * 2, false, 15, kStage) == 15);
+    // Even if ro_max_rows >= kStageRows, RO burst cap stays strictly < kStageRows (31) and <= 15 on partial cache
+    CHECK(burst_window_cap(2, 64, true, kRec, true, kRec * 2, false, 64, kStage) == kStage - 1);
+    CHECK(burst_window_cap(2, 64, false, kRec, true, kRec * 2, false, 64, kStage) == 15);
+
+    // 5. rec_n > 0 with snap_alloc_bytes == rec_n * 2, RO verify active, has_draft == true -> opt_window
+    CHECK(burst_window_cap(2, 64, false, kRec, true, kRec * 2, true, 15, kStage) == 2);
+    CHECK(burst_window_cap(2, 64, true, kRec, true, kRec * 2, true, 15, kStage) == 2);
+    CHECK(burst_window_cap(8, 64, true, kRec, true, kRec * 2, true, 15, kStage) == 8);
+
+    // Edge cases: snap_ unavailable despite non-zero shared step_snap_ bytes, small rows, ro_max_rows < opt_window,
+    // and rec_n overflow guard.
+    CHECK(burst_window_cap(2, 64, true, kRec, false, kRec * 8, false, 0, kStage) == 2);
+    CHECK(burst_window_cap(2, 10, true, kRec, true, kRec * 2, false, 15, kStage) == 10);
+    CHECK(burst_window_cap(8, 64, true, kRec, true, kRec * 2, false, 4, kStage) == 8);
+    CHECK(burst_window_cap(2, 64, true, kRec, true, kRec * 2, false, 1, kStage) == 2);
+    CHECK(burst_window_cap(2, 64, true, SIZE_MAX, true, kRec * 4, false, 0, kStage) == 2);
+}
+
 }  // namespace
 
 int main() {
     test_partial_window();
+    test_burst_window_cap();
     test_inactive();
     test_rise_and_ceiling();
     test_streak_rules();

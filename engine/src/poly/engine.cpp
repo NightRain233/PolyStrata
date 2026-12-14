@@ -21237,10 +21237,16 @@ void Engine::keep(int n, const PolyCommitPath* path) {
 int Engine::max_burst_window() const {
     if (next_ || split_ || opt_.dump || !h_wlogits_ || wlogits_rows_ < 1 || !can_burst_window())
         return opt_.window;
-    if (rec_n_ > 0 && (!snap_ || snap_places_ < 1)) return opt_.window;
-    // Keep partial-VRAM cards below kStageRows (16) so burst verify never triggers moe_rows() staging or cache eviction.
-    if (!all_cached()) return std::max(opt_.window, std::min(15, rows_));
-    return std::max(opt_.window, std::min(64, rows_));
+    const bool snap_available = snap_ != nullptr && snap_places_ >= 1;
+    const bool snap_fits_f32 =
+        rec_n_ == 0 || (snap_available && rec_n_ <= SIZE_MAX / sizeof(float) && snap_alloc_bytes_ >= rec_n_ * sizeof(float));
+    int ro_max_rows = 0;
+    if (!snap_fits_f32 && !draft_) {
+        const int hi = std::min(kStageRows - 1, rows_);
+        for (int lim = 2; lim <= hi && ro_verify_active(lim); ++lim) ro_max_rows = lim;
+    }
+    return burst_window_cap(opt_.window, rows_, all_cached(), rec_n_, snap_available, snap_alloc_bytes_, draft_,
+                            ro_max_rows, kStageRows);
 }
 
 void Engine::burst_window(const int32_t* tokens, int t, bool picks,
@@ -21253,10 +21259,13 @@ void Engine::burst_window(const int32_t* tokens, int t, bool picks,
     OnCard here(device_, split_);
     if (t < kStageRows) end_read();
 
-    burst_tok_.assign(tokens, tokens + t);
-    burst_n_ = t;
     // Zero-replay read-only GDN burst verify when t < kStageRows and ro_verify_active(t) (no snap_ copy or full re-run!).
     const bool use_ro_burst = !draft_ && t >= 2 && t < kStageRows && ro_verify_active(t);
+    if (!use_ro_burst && rec_n_ > 0 && (!snap_ || snap_alloc_bytes_ < rec_n_ * sizeof(float))) {
+        throw std::logic_error("burst_window: snap_ buffer too small for FP32 recurrent state backup");
+    }
+    burst_tok_.assign(tokens, tokens + t);
+    burst_n_ = t;
     burst_ro_verify_ = use_ro_burst;
     if (use_ro_burst) {
         burst_extra_.clear();
@@ -21274,6 +21283,7 @@ void Engine::burst_window(const int32_t* tokens, int t, bool picks,
         }
     }
 
+    snap_bits_ = 0;
     try {
         run(tokens, t);
     } catch (...) {
@@ -21327,6 +21337,9 @@ void Engine::burst_keep(int n) {
         if (n < burst_n_) on_keep_truncate(pos_ + n, n, burst_n_);
     } else if (n < burst_n_) {
         if (rec_n_ > 0) {
+            if (!snap_ || snap_alloc_bytes_ < rec_n_ * sizeof(float)) {
+                throw std::logic_error("burst_keep: snap_ buffer too small for FP32 recurrent state restore");
+            }
             ck(cudaMemcpyAsync(state_, snap_, rec_n_ * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
                "burst restore");
         }
