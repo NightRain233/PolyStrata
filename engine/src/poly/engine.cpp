@@ -13612,7 +13612,7 @@ bool Engine::bell_on(int n) const {
            (opt_.defer_rank < 0 || metal_bell_defer_ok()) &&
            d_metal_bell_ != nullptr && d_slots_ != nullptr &&
            !all_cached() && !rows_of_ && !split_ && !block_pass_ && !opt_.dump &&
-           opt_.cache_bias <= 0.f && opt_.consensus_bias <= 0.f &&
+           ((opt_.cache_bias <= 0.f && opt_.consensus_bias <= 0.f) || card_cache_bias()) &&
            n >= 1 && n <= kMetalBellMaxRows && n < kStageRows &&
            n * n_used_ <= kMetalBellMaxJobs && n * n_used_ <= card_rows() && n * n_used_ <= buf_rows_;
 #elif defined(STRATA_GPU_SYCL)
