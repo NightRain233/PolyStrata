@@ -404,6 +404,10 @@ void qrun(const std::string& name,const QArgs& a,void* s,gpu::metal::Grid groups
         } else if(a.kind==0) {
             sizes[1]=size_t(a.ni/32)*36ULL*size_t(a.rows);
             sizes[2]=4ULL*size_t(a.no)*size_t(a.rows);
+            if(mul && a.p[3]) {
+                sizes[0]=0ULL;
+                sizes[3]=4ULL*size_t(a.no);
+            }
         } else if(a.kind==1 || a.kind==2 || a.kind==6 || a.kind==7) {
             sizes[2]=(a.kind!=1 && a.p[3])?0ULL:4ULL*((size_t(std::max(a.rows,1)-1)*size_t(a.ystride))+size_t(a.no));
         }
@@ -508,9 +512,11 @@ bool use_fast_mulr2(int type,int rows,uint32_t total_no) {
 // kernels (_fast_r2/r3/r4/r8) for small matrices or rows=2..3 where SIMD already saturates DRAM bandwidth.
 void mulr_run(int type,const QArgs& a,void* s,size_t w_bytes) {
     static const auto source=quant_source();
+    const bool indexed = a.kind==0 && a.p[3]!=nullptr;
     const gpu::metal::Access modes[6]={gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::W,
                                        gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R};
-    const size_t sizes[6]={w_bytes,size_t(a.ni/32)*36ULL*size_t(a.rows),4ULL*size_t(a.no)*size_t(a.rows),0,0,0};
+    const size_t sizes[6]={indexed?0ULL:w_bytes,size_t(a.ni/32)*36ULL*size_t(a.rows),4ULL*size_t(a.no)*size_t(a.rows),
+                           indexed?4ULL*size_t(a.no):0ULL,0,0};
     const bool r2=mulr2_type(type);
     const bool m5=metal_m5_decode_enabled();
     const bool fm=poly::metal_fast_math_enabled();
@@ -1254,20 +1260,34 @@ bool mm_rows_active(int64_t cols) { return metal_detail::mm_rows(cols); }
 void mmvq_rows_indexed(int ggml_type, const void* weights, const int32_t* row_ids, const void* x_q8_1, float* y,
                        int n_in, int n_out, int rows, void* stream) {
     const char* type_name = metal_detail::quant_name(ggml_type);
-    if (!type_name || !row_ids || n_out <= 0 || rows <= 0 || rows > 8 || n_in <= 0)
+    if (!type_name || !weights || !row_ids || !x_q8_1 || !y || n_out <= 0 || rows <= 0 || rows > 8 || n_in <= 0)
         throw std::invalid_argument("mmvq_rows_indexed: unsupported type or shape");
-    static const auto source = metal_detail::quant_source();
+    metal_planar_q8_guard("mmvq_rows_indexed", ggml_type, weights);
+    const size_t w_b = kernels::native_mmvq_weight_bytes(ggml_type, n_in, n_out);
+    const size_t x_row_b = kernels::native_q8_1_bytes(n_in);
     metal_detail::QArgs a;
-    a.p[0] = weights; a.p[1] = x_q8_1; a.p[2] = y; a.p[3] = row_ids;
-    a.ni = n_in; a.no = n_out; a.rows = rows;
-    a.xstride = kernels::native_q8_1_bytes(n_in); a.ystride = uint64_t(n_out);
-    // the head is read in place at rows the index picks: its whole buffer is the dependency
-    const gpu::metal::Access modes[4] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W,
-                                         gpu::metal::Access::R};
-    const size_t sizes[4] = {0, a.xstride * size_t(rows), 4ULL * size_t(n_out) * size_t(rows), 4ULL * size_t(n_out)};
-    const std::string kernel = std::string("poly_mul_idx_") + type_name;
-    dispatch("poly_quantized", source, kernel.c_str(), a, stream, {uint32_t(n_out), uint32_t(rows), 1}, 32,
-             {a.p, 4, true, nullptr, modes, sizes, true});
+    a.p[0] = weights;
+    a.p[1] = x_q8_1;
+    a.p[2] = y;
+    a.p[3] = row_ids;
+    a.ni = n_in;
+    a.no = n_out;
+    a.rows = rows;
+    a.xstride = x_row_b;
+    a.ystride = uint64_t(n_out);
+    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+        const uint64_t b = uint64_t(quant::row_bytes(ggml_type, n_in)) * uint64_t(n_out) +
+                           4ULL * uint64_t(n_out) +
+                           kernels::native_q8_1_bytes(n_in, rows) + 4ULL * uint64_t(n_out) * uint64_t(rows);
+        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode, b,
+                                    2ULL * uint64_t(rows) * uint64_t(n_in) * uint64_t(n_out)});
+    }
+    if (rows >= 2 && rows <= 8 && gpu::metal::optimize()) {
+        metal_detail::mulr_run(ggml_type, a, stream, w_b);
+        return;
+    }
+    metal_detail::qrun(std::string("poly_mul_") + type_name, a, stream,
+                       {uint32_t(n_out), uint32_t(rows), 1}, w_b);
 }
 void swiglu_rows_quantize_q8_1(const float* gate_up, void* q, int n, int rows, void* s) {
     if (rows <= 0 || n <= 0) return;

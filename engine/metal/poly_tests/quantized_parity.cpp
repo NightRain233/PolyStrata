@@ -1657,6 +1657,153 @@ int main(){
         }
     }
 
+    // Fast indexed GEMV (mmvq_rows_indexed via qrun / mulr_run) parity vs dense native_mmvq reference:
+    // covers Q6_K, Q8_0, Q4_K, Q5_K, generic mulr2 (IQ4_XS, Q4_0), and non-mulr2 (Q2_0), across rows=1,2,4,8,
+    // non-contiguous/reversed/duplicate row_ids, unaligned tails (103, 1537, 2051, 4099, 8195), small/medium/large
+    // n_out & n_in to exercise _fast1, _fast2, _fast, _fast4, _fast4_a10, _k4, _k4r4/_k4r8, _fast_r2/r4/r8/r8_4,
+    // _mma256/_mma256_32/_mma256_16, poly_mul/poly_mulr/poly_mulr2 fallbacks, and Metal graph capture.
+    {
+        g::metal::set_optimize(true);
+        p::metal_detail::allow_mm_rows(false);
+
+        auto make_row_ids = [](int n_out, int n_vocab) {
+            std::vector<int32_t> ids(static_cast<size_t>(n_out));
+            for (int o = 0; o < n_out; ++o) {
+                if (o == 0) ids[size_t(o)] = n_vocab - 1;
+                else if (o == 1) ids[size_t(o)] = 0;
+                else if (o == 2) ids[size_t(o)] = n_vocab - 1;
+                else if ((o % 17) == 5) ids[size_t(o)] = ids[size_t(o - 1)];
+                else ids[size_t(o)] = n_vocab - 1 - int((int64_t(o) * 131 + 7) % n_vocab);
+            }
+            return ids;
+        };
+
+        auto run_indexed_suite = [&](int n_in, int n_vocab, const std::vector<int>& types,
+                                     const std::vector<int>& no_list, const std::vector<int>& row_list,
+                                     bool test_unopt, const char* tag) {
+            auto ix = values(size_t(8) * n_in, 0.65f);
+            Buffer dix(ix), iqx(k::native_q8_1_bytes(n_in, 8));
+            k::native_quantize_q8_1(dix.as(), iqx.ptr, n_in, 8, stream);
+            ck(g::stream_synchronize(stream));
+            auto iwf = values(size_t(n_vocab) * n_in, 0.35f);
+            std::vector<float> iimp(size_t(n_in), 1.0f);
+
+            for (int type : types) {
+                auto gt = ggml_type(type);
+                ggml_quantize_init(gt);
+                const size_t wb = k::native_mmvq_weight_bytes(type, n_in, n_vocab);
+                std::vector<uint8_t> packed(wb);
+                ggml_quantize_chunk(gt, iwf.data(), packed.data(), 0, n_vocab, n_in, iimp.data());
+                Buffer dw(wb);
+                dw.put(packed.data(), wb);
+
+                for (int rows : row_list) {
+                    Buffer dy_dense(size_t(rows) * n_vocab * 4);
+                    g::metal::set_optimize(true);
+                    k::native_mmvq(type, dw.ptr, iqx.ptr, dy_dense.as(), n_in, n_vocab, rows, stream);
+                    ck(g::stream_synchronize(stream));
+                    auto dense = dy_dense.read(size_t(rows) * n_vocab);
+
+                    for (int n_out : no_list) {
+                        auto row_ids = make_row_ids(n_out, n_vocab);
+                        Buffer dids(size_t(n_out) * 4);
+                        dids.put(row_ids.data(), size_t(n_out) * 4);
+
+                        std::vector<float> ref(size_t(rows) * n_out);
+                        for (int r = 0; r < rows; ++r)
+                            for (int o = 0; o < n_out; ++o)
+                                ref[size_t(r) * n_out + o] = dense[size_t(r) * n_vocab + row_ids[size_t(o)]];
+
+                        std::vector<float> nan_init(size_t(rows) * n_out, NAN);
+                        Buffer dy_idx(nan_init.size() * 4);
+
+                        dy_idx.put(nan_init.data(), nan_init.size() * 4);
+                        p::mmvq_rows_indexed(type, dw.ptr, dids.as<int32_t>(), iqx.ptr, dy_idx.as(),
+                                             n_in, n_out, rows, stream);
+                        ck(g::stream_synchronize(stream));
+                        char lbl[128];
+                        std::snprintf(lbl, sizeof(lbl), "mmvq_rows_indexed %s %s %dx%d r=%d",
+                                      tag, ggml_type_name(gt), n_out, n_in, rows);
+                        bad += compare(dy_idx.read(ref.size()), ref, lbl, 1e-3f);
+
+                        if (test_unopt && (n_out == 103 || n_out == 2051) && (rows == 1 || rows == 4)) {
+                            g::metal::set_optimize(false);
+                            dy_idx.put(nan_init.data(), nan_init.size() * 4);
+                            p::mmvq_rows_indexed(type, dw.ptr, dids.as<int32_t>(), iqx.ptr, dy_idx.as(),
+                                                 n_in, n_out, rows, stream);
+                            ck(g::stream_synchronize(stream));
+                            g::metal::set_optimize(true);
+                            std::snprintf(lbl, sizeof(lbl), "mmvq_rows_indexed %s unopt %s %dx%d r=%d",
+                                          tag, ggml_type_name(gt), n_out, n_in, rows);
+                            bad += compare(dy_idx.read(ref.size()), ref, lbl, 1e-3f);
+                        }
+                    }
+                }
+            }
+        };
+
+        // Main sweep: Q6_K, Q8_0, Q4_K, Q5_K, IQ4_XS, Q4_0 across small/medium/unaligned n_out and rows=1,2,4,8
+        run_indexed_suite(512, 4200, {14, 8, 12, 13, 23, 2}, {103, 1024, 1537, 2048, 2051, 4099},
+                          {1, 2, 4, 8}, true, "main");
+        // Large n_in=2048 sweep: exercises q8_0 _k4/_k4r4/_k4r8/_fast1/_fast2/_mma256_16 and q6_K _fast1
+        run_indexed_suite(2048, 2200, {8, 14}, {103, 1024, 2048, 2051}, {1, 2, 4, 8}, false, "ni2048");
+        // Large n_out=8195 sweep: exercises >=8192 thresholds (_fast4/_fast4_a10/_mma256/NR=4) & non-mulr2 Q2_0
+        run_indexed_suite(256, 8256, {14, 8, 12, 13, 42}, {8195}, {1, 2, 4, 8}, false, "no8195");
+        // Non-256-multiple n_in=288 for Q8_0: bypasses _mma256 to exercise _fast_r2/r4/r8/r8_4 at n_out>=2048
+        run_indexed_suite(288, 2100, {8}, {2051}, {1, 2, 4, 8}, false, "ni288");
+
+        // Graph-capture RAW/WAR hazard verification for mmvq_rows_indexed (rows=1 via qrun, rows=4 via mulr_run)
+        {
+            const int gni = 512, gvoc = 256, gno = 103;
+            auto gt = GGML_TYPE_Q6_K;
+            ggml_quantize_init(gt);
+            auto gwf = values(size_t(gvoc) * gni, 0.4f);
+            std::vector<float> gimp(size_t(gni), 1.0f);
+            const size_t gwb = k::native_mmvq_weight_bytes(gt, gni, gvoc);
+            std::vector<uint8_t> gpacked(gwb);
+            ggml_quantize_chunk(gt, gwf.data(), gpacked.data(), 0, gvoc, gni, gimp.data());
+            Buffer dgw(gwb);
+            dgw.put(gpacked.data(), gwb);
+            auto row_ids = make_row_ids(gno, gvoc);
+            Buffer dids(size_t(gno) * 4);
+            dids.put(row_ids.data(), size_t(gno) * 4);
+
+            for (int rows : {1, 4}) {
+                auto gx = values(size_t(rows) * gni, 0.7f);
+                Buffer dgx(gx), gqx(k::native_q8_1_bytes(gni, rows));
+                Buffer dy_dense(size_t(rows) * gvoc * 4);
+                k::native_quantize_q8_1(dgx.as(), gqx.ptr, gni, rows, stream);
+                k::native_mmvq(gt, dgw.ptr, gqx.ptr, dy_dense.as(), gni, gvoc, rows, stream);
+                ck(g::stream_synchronize(stream));
+                auto dense = dy_dense.read(size_t(rows) * gvoc);
+                std::vector<float> ref(size_t(rows) * gno);
+                for (int r = 0; r < rows; ++r)
+                    for (int o = 0; o < gno; ++o)
+                        ref[size_t(r) * gno + o] = dense[size_t(r) * gvoc + row_ids[size_t(o)]];
+
+                Buffer dy(size_t(rows) * gno * 4), out_chk(size_t(rows) * gno * 4);
+                std::vector<float> zeros(size_t(rows) * gno, 0.0f);
+                dy.put(zeros.data(), zeros.size() * 4);
+                out_chk.put(zeros.data(), zeros.size() * 4);
+                ck(g::begin_capture(stream));
+                k::native_quantize_q8_1(dgx.as(), gqx.ptr, gni, rows, stream);
+                p::mmvq_rows_indexed(gt, dgw.ptr, dids.as<int32_t>(), gqx.ptr, dy.as(), gni, gno, rows, stream);
+                p::axpy(dy.as(), 1.0f, out_chk.as(), int64_t(rows) * gno, false, stream);
+                g::Graph gr = nullptr;
+                ck(g::end_capture(stream, &gr));
+                g::GraphExec ex = nullptr;
+                ck(g::graph_instantiate(&ex, gr));
+                g::graph_destroy(gr);
+                ck(g::graph_launch(ex, stream));
+                ck(g::stream_synchronize(stream));
+                ck(g::graph_exec_destroy(ex));
+                char lbl[96];
+                std::snprintf(lbl, sizeof(lbl), "mmvq_rows_indexed graph q6_K r=%d", rows);
+                bad += compare(out_chk.read(ref.size()), ref, lbl, 1e-3f);
+            }
+        }
+    }
+
     {   // likeliest_remap_ids(): a curated row's index back to its token; an index out of range gives 0
         const std::vector<int32_t> vocab={7,3,250,11};
         const std::vector<p::Likeliest> in={{2,.5f},{0,.25f},{3,1.f},{9,.1f}};
