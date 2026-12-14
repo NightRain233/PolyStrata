@@ -1,9 +1,265 @@
 #include "strata/poly/kernels.hpp"
 #include "launch.hpp"
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <mutex>
 #include <string>
+#include <unordered_map>
+#include <vector>
 namespace strata::poly {
 namespace {
+std::atomic<int> g_gdn_mpp_mode{-1}; // -1 = read env, 0 = off, 1 = on
+std::atomic<bool> g_gdn_mpp_force{false};
+
+bool env_truthy(const char* name) {
+    const char* v = std::getenv(name);
+    if (!v || !*v) return false;
+    std::string s;
+    for (const char* p = v; *p; ++p) s.push_back(char(std::tolower(static_cast<unsigned char>(*p))));
+    return s == "1" || s == "on" || s == "true" || s == "yes";
+}
+
+bool is_apple10_device() {
+    static const bool a10 = [] {
+        gpu::DeviceProp prop{};
+        return gpu::get_device_properties(&prop, 0) == gpu::kSuccess &&
+               std::strcmp(prop.gcnArchName, "apple10") == 0;
+    }();
+    return a10;
+}
+
+bool gdn_mpp_enabled() {
+    const int mode = g_gdn_mpp_mode.load(std::memory_order_acquire);
+    bool want = false;
+    bool force = false;
+    if (mode >= 0) {
+        want = (mode != 0);
+        force = g_gdn_mpp_force.load(std::memory_order_acquire);
+    } else {
+        static const bool env_on = env_truthy("STRATA_METAL_GDN_MPP");
+        static const bool env_force = env_truthy("STRATA_METAL_GDN_MPP_FORCE");
+        want = env_on;
+        force = env_force;
+    }
+    return want && (is_apple10_device() || force);
+}
+
+constexpr int kGdnMppMaxStripRows = 512;
+constexpr int kGdnMppGC = 64;
+constexpr int kGdnMppMaxNC = kGdnMppMaxStripRows / kGdnMppGC;
+
+struct GdnMppArgs {
+    const void* p[14];
+    int heads, keys, strip_rows, row_off;
+    int nc, pad0, pad1, pad2;
+};
+static_assert(sizeof(GdnMppArgs) == 144);
+
+struct GdnMppScratchLayout {
+    size_t off_qh, off_kh, off_kk, off_qk, off_uh, off_wh, off_mh, off_lgo, off_uscale;
+    size_t total;
+};
+
+GdnMppScratchLayout gdn_mpp_layout(int heads, int keys, int max_nc) {
+    auto align256 = [](size_t n) -> size_t { return (n + 255ULL) & ~size_t(255ULL); };
+    const size_t kc = size_t(keys) * size_t(max_nc);
+    const size_t hc = size_t(heads) * size_t(max_nc);
+    GdnMppScratchLayout l{};
+    size_t cur = 0;
+    l.off_qh = cur; cur = align256(cur + kc * 64ULL * 128ULL * 2ULL);
+    l.off_kh = cur; cur = align256(cur + kc * 64ULL * 128ULL * 2ULL);
+    l.off_kk = cur; cur = align256(cur + kc * 64ULL * 64ULL * 4ULL);
+    l.off_qk = cur; cur = align256(cur + kc * 64ULL * 64ULL * 4ULL);
+    l.off_uh = cur; cur = align256(cur + hc * 64ULL * 128ULL * 2ULL);
+    l.off_wh = cur; cur = align256(cur + hc * 64ULL * 128ULL * 2ULL);
+    l.off_mh = cur; cur = align256(cur + hc * 64ULL * 64ULL * 2ULL);
+    l.off_lgo = cur; cur = align256(cur + hc * 64ULL * 8ULL);
+    l.off_uscale = cur; cur = align256(cur + hc * 8ULL);
+    l.total = cur;
+    return l;
+}
+
+struct GdnMppPipelines {
+    std::once_flag once;
+    std::string source;
+    bool ready = false;
+};
+
+GdnMppPipelines& gdn_mpp_pipelines() {
+    static GdnMppPipelines p;
+    return p;
+}
+
+// Per-stream monotonic process-lifetime scratch buffers (never freed mid-graph so captured graphs keep valid pointers).
+struct GdnMppScratch {
+    struct StreamScratch {
+        void* base = nullptr;
+        size_t cap = 0;
+        std::vector<void*> retired;
+    };
+    std::mutex mu;
+    std::unordered_map<void*, StreamScratch> by_stream;
+
+    void* acquire(void* stream, size_t need) {
+        auto align256 = [](size_t n) -> size_t { return (n + 255ULL) & ~size_t(255ULL); };
+        const size_t aligned = align256(need);
+        std::lock_guard<std::mutex> lk(mu);
+        StreamScratch& ss = by_stream[stream];
+        if (aligned <= ss.cap && ss.base) return ss.base;
+        const size_t grow = std::max(aligned, std::max(ss.cap * size_t(2), size_t(1) << 20));
+        void* nb = nullptr;
+        if (gpu::malloc_device_raw(&nb, grow) != gpu::kSuccess || !nb) {
+            (void)gpu::get_last_error();
+            nb = nullptr;
+            if (grow == aligned || gpu::malloc_device_raw(&nb, aligned) != gpu::kSuccess || !nb) {
+                (void)gpu::get_last_error();
+                return nullptr;
+            }
+            if (ss.base) ss.retired.push_back(ss.base);
+            ss.base = nb;
+            ss.cap = aligned;
+            return ss.base;
+        }
+        if (ss.base) ss.retired.push_back(ss.base);
+        ss.base = nb;
+        ss.cap = grow;
+        return ss.base;
+    }
+};
+
+GdnMppScratch& gdn_mpp_scratch() {
+    static GdnMppScratch s;
+    return s;
+}
+
+bool try_gdn_mpp_scan(const float* qkv, const float* alpha, const float* beta, float* state, float* out,
+                      int heads, int keys, int rows, void* s) {
+    auto& mp = gdn_mpp_pipelines();
+    std::call_once(mp.once, [&] {
+        try {
+            mp.source = metal_detail::read_source(STRATA_POLY_RECURRENT_MPP_SOURCE);
+            std::string err;
+            auto* p1 = gpu::metal::pipeline("poly_recurrent_mpp", mp.source.c_str(), "poly_gdn_cprep_qk_64", err);
+            auto* p2 = p1 ? gpu::metal::pipeline("poly_recurrent_mpp", mp.source.c_str(), "poly_gdn_cprep_wu_64", err) : nullptr;
+            auto* p3 = p2 ? gpu::metal::pipeline("poly_recurrent_mpp", mp.source.c_str(), "poly_gdn_cstate_mpp_64", err) : nullptr;
+            if (!p1 || !p2 || !p3) {
+                std::fprintf(stderr, "strata metal: GDN MPP unavailable, falling back to scan: %s\n", err.c_str());
+                return;
+            }
+            if (gpu::metal::max_threads(p1) < 128 || gpu::metal::max_threads(p2) < 128 ||
+                gpu::metal::max_threads(p3) < 128) {
+                std::fprintf(stderr, "strata metal: GDN MPP pipeline max_threads < 128, falling back to scan\n");
+                return;
+            }
+            mp.ready = true;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "strata metal: GDN MPP init failed, falling back to scan: %s\n", e.what());
+        } catch (...) {
+            std::fprintf(stderr, "strata metal: GDN MPP init failed, falling back to scan\n");
+        }
+    });
+    if (!mp.ready) return false;
+
+    const GdnMppScratchLayout lay = gdn_mpp_layout(heads, keys, kGdnMppMaxNC);
+    void* scr = gdn_mpp_scratch().acquire(s, lay.total);
+    if (!scr) return false;
+
+    const uint8_t* sb = static_cast<const uint8_t*>(scr);
+    const void* p_qh = sb + lay.off_qh;
+    const void* p_kh = sb + lay.off_kh;
+    const void* p_kk = sb + lay.off_kk;
+    const void* p_qk = sb + lay.off_qk;
+    const void* p_uh = sb + lay.off_uh;
+    const void* p_wh = sb + lay.off_wh;
+    const void* p_mh = sb + lay.off_mh;
+    const void* p_lgo = sb + lay.off_lgo;
+    const void* p_uscale = sb + lay.off_uscale;
+
+    const size_t row_n = size_t(2 * keys + heads) * 128ULL;
+    const size_t state_b = 4ULL * size_t(heads) * 128ULL * 128ULL;
+    const bool prof = __builtin_expect(gpu::metal::prof_level() > 0, 0);
+
+    for (int row_off = 0; row_off < rows; row_off += kGdnMppMaxStripRows) {
+        const int strip_rows = std::min(kGdnMppMaxStripRows, rows - row_off);
+        const int nc = (strip_rows + kGdnMppGC - 1) / kGdnMppGC;
+
+        GdnMppArgs ma{
+            {qkv, alpha, beta, state, out, p_qh, p_kh, p_kk, p_qk, p_uh, p_wh, p_mh, p_lgo, p_uscale},
+            heads, keys, strip_rows, row_off, nc, 0, 0, 0};
+
+        const void* qkv_strip = qkv + size_t(row_off) * row_n;
+        const void* alpha_strip = alpha + size_t(row_off) * size_t(heads);
+        const void* beta_strip = beta + size_t(row_off) * size_t(heads);
+        const void* out_strip = out + size_t(row_off) * size_t(heads) * 128ULL;
+
+        const size_t qkv_strip_b = 4ULL * size_t(strip_rows) * row_n;
+        const size_t gate_strip_b = 4ULL * size_t(strip_rows) * size_t(heads);
+        const size_t out_strip_b = 4ULL * size_t(strip_rows) * size_t(heads) * 128ULL;
+        const size_t qh_b = 2ULL * size_t(keys) * size_t(nc) * 64ULL * 128ULL;
+        const size_t kh_b = qh_b;
+        const size_t kk_b = 4ULL * size_t(keys) * size_t(nc) * 64ULL * 64ULL;
+        const size_t qk_b = kk_b;
+        const size_t uh_b = 2ULL * size_t(heads) * size_t(nc) * 64ULL * 128ULL;
+        const size_t wh_b = uh_b;
+        const size_t mh_b = 2ULL * size_t(heads) * size_t(nc) * 64ULL * 64ULL;
+        const size_t lgo_b = 8ULL * size_t(heads) * size_t(nc) * 64ULL;
+        const size_t uscale_b = 8ULL * size_t(heads) * size_t(nc);
+
+        if (prof) {
+            const uint64_t bytes = 4ULL * uint64_t(strip_rows) * uint64_t(2 * keys) * 128ULL + qh_b + kh_b + kk_b + qk_b;
+            const uint64_t flops = 4ULL * uint64_t(keys) * uint64_t(nc) * 64ULL * 64ULL * 128ULL;
+            gpu::metal::prof_push_hint({gpu::metal::ProfCat::GdnScan, bytes, flops});
+        }
+        {
+            const void* r[5] = {qkv_strip, p_qh, p_kh, p_kk, p_qk};
+            const gpu::metal::Access m[5] = {gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::W,
+                                             gpu::metal::Access::W, gpu::metal::Access::W};
+            const size_t sz[5] = {qkv_strip_b, qh_b, kh_b, kk_b, qk_b};
+            metal_detail::dispatch("poly_recurrent_mpp", mp.source, "poly_gdn_cprep_qk_64", ma, s,
+                                   {uint32_t(keys), uint32_t(nc), 1}, 128, {r, 5, true, nullptr, m, sz});
+        }
+
+        if (prof) {
+            const uint64_t bytes = 4ULL * uint64_t(strip_rows) * uint64_t(heads) * 128ULL + 2ULL * gate_strip_b +
+                                   kh_b + kk_b + qk_b + uh_b + wh_b + mh_b + lgo_b + uscale_b;
+            const uint64_t flops = uint64_t(heads) * uint64_t(nc) * (170000ULL + 4ULL * 64ULL * 128ULL * 64ULL);
+            gpu::metal::prof_push_hint({gpu::metal::ProfCat::GdnScan, bytes, flops});
+        }
+        {
+            const void* r[11] = {qkv_strip, alpha_strip, beta_strip, p_kh, p_kk, p_qk, p_uh, p_wh, p_mh, p_lgo, p_uscale};
+            const gpu::metal::Access m[11] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+                                              gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+                                              gpu::metal::Access::W, gpu::metal::Access::W, gpu::metal::Access::W,
+                                              gpu::metal::Access::W, gpu::metal::Access::W};
+            const size_t sz[11] = {qkv_strip_b, gate_strip_b, gate_strip_b, kh_b, kk_b, qk_b,
+                                   uh_b, wh_b, mh_b, lgo_b, uscale_b};
+            metal_detail::dispatch("poly_recurrent_mpp", mp.source, "poly_gdn_cprep_wu_64", ma, s,
+                                   {uint32_t(heads), uint32_t(nc), 1}, 128, {r, 11, true, nullptr, m, sz});
+        }
+
+        if (prof) {
+            const uint64_t bytes = 2ULL * state_b + out_strip_b + qh_b + kh_b + uh_b + wh_b + mh_b + lgo_b + uscale_b;
+            const uint64_t flops = uint64_t(heads) * uint64_t(nc) * (2ULL * 64ULL * 128ULL * (128ULL + 128ULL + 64ULL + 128ULL));
+            gpu::metal::prof_push_hint({gpu::metal::ProfCat::GdnScan, bytes, flops});
+        }
+        {
+            const void* r[9] = {state, out_strip, p_qh, p_kh, p_uh, p_wh, p_mh, p_lgo, p_uscale};
+            const gpu::metal::Access m[9] = {gpu::metal::Access::RW, gpu::metal::Access::W,
+                                             gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+                                             gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+                                             gpu::metal::Access::R};
+            const size_t sz[9] = {state_b, out_strip_b, qh_b, kh_b, uh_b, wh_b, mh_b, lgo_b, uscale_b};
+            metal_detail::dispatch("poly_recurrent_mpp", mp.source, "poly_gdn_cstate_mpp_64", ma, s,
+                                   {uint32_t(heads * 4), 1, 1}, 128, {r, 9, true, nullptr, m, sz});
+        }
+    }
+    return true;
+}
+
 void gdn_step_impl(float* qkv,float* alpha,float* beta,const float* dt,const float* a,float* state,const float* z,
                    const float* norm,float* out,int dim,int heads,int keys,int rows,float eps,void* s,
                    void* snap,size_t stride,unsigned snaps,bool sigmoid_gate,int snap_fmt,uint32_t* snap_ovf) {
@@ -54,22 +310,25 @@ void gdn_step_impl(float* qkv,float* alpha,float* beta,const float* dt,const flo
         run("poly_gdn_gates",(rows*heads+31)/32,32,{r,4,true,nullptr,m,sz});
     }
     // a prompt batch: a lane to each state column and SIMD groups to its rows (poly_gdn_scan); a few rows: a SIMD
-    // group to each column
-    if(prof) {
-        const uint64_t b=4ULL*(uint64_t(heads)*dim*dim*2ULL+uint64_t(rows)*(2ULL*keys*dim+2ULL*heads*dim));
-        const uint64_t fl=6ULL*uint64_t(rows)*heads*dim*dim;
-        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GdnScan,b,fl});
-    }
-    {
-        const void* r[7]={qkv,alpha,beta,state,out,snap,ovf};
-        const gpu::metal::Access m[7]={gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R,
-                                       gpu::metal::Access::RW,gpu::metal::Access::W,gpu::metal::Access::W,
-                                       gpu::metal::Access::RW};
-        const size_t sz[7]={qkv_b,gate_b,gate_b,state_b,out_b,0,ovf?4ULL:0ULL};
-        const gpu::metal::Resources scan_res{r,ovf?7u:(snap?6u:5u),true,nullptr,m,sz};
-        if(rows>=8 && dim==128) run(scan_128,heads*dim/32,128,scan_res);
-        else if(rows>=8 && dim==64) run("poly_gdn_scan_64",heads*dim/32,64,scan_res);
-        else run("poly_gdn_state",heads*dim,32,scan_res);
+    // group to each column; opt-in Apple10 Metal 4 tensor-core chunked prefill (GC=64) for dim==128, rows>=128, no snaps.
+    const bool use_mpp = (dim == 128 && rows >= 128 && (!snap || snaps == 0) && gdn_mpp_enabled());
+    if (!use_mpp || !try_gdn_mpp_scan(qkv, alpha, beta, state, out, heads, keys, rows, s)) {
+        if(prof) {
+            const uint64_t b=4ULL*(uint64_t(heads)*dim*dim*2ULL+uint64_t(rows)*(2ULL*keys*dim+2ULL*heads*dim));
+            const uint64_t fl=6ULL*uint64_t(rows)*heads*dim*dim;
+            gpu::metal::prof_push_hint({gpu::metal::ProfCat::GdnScan,b,fl});
+        }
+        {
+            const void* r[7]={qkv,alpha,beta,state,out,snap,ovf};
+            const gpu::metal::Access m[7]={gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R,
+                                           gpu::metal::Access::RW,gpu::metal::Access::W,gpu::metal::Access::W,
+                                           gpu::metal::Access::RW};
+            const size_t sz[7]={qkv_b,gate_b,gate_b,state_b,out_b,0,ovf?4ULL:0ULL};
+            const gpu::metal::Resources scan_res{r,ovf?7u:(snap?6u:5u),true,nullptr,m,sz};
+            if(rows>=8 && dim==128) run(scan_128,heads*dim/32,128,scan_res);
+            else if(rows>=8 && dim==64) run("poly_gdn_scan_64",heads*dim/32,64,scan_res);
+            else run("poly_gdn_state",heads*dim,32,scan_res);
+        }
     }
     if(prof) gpu::metal::prof_push_hint({gpu::metal::ProfCat::GdnOther,12ULL*uint64_t(rows)*heads*dim,4ULL*uint64_t(rows)*heads*dim});
     {
@@ -78,6 +337,12 @@ void gdn_step_impl(float* qkv,float* alpha,float* beta,const float* dt,const flo
         const size_t sz[3]={out_b,norm_b,out_b};
         run(sigmoid_gate?"poly_gdn_out_sigmoid":"poly_gdn_out",rows*heads,32,{r,3,true,nullptr,m,sz});
     }
+}
+}
+namespace metal_detail {
+void set_gdn_mpp_mode(int mode, bool force) {
+    g_gdn_mpp_force.store(force, std::memory_order_release);
+    g_gdn_mpp_mode.store(mode, std::memory_order_release);
 }
 }
 void gdn_step(float* qkv,float* alpha,float* beta,const float* dt,const float* a,float* state,const float* z,
