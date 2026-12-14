@@ -6111,6 +6111,7 @@ void Engine::alloc() {
         n_ff_exp_ > 0 ? (size_t) card_rows() * kernels::native_q8_1_bytes((n_ff_exp_ + 31) / 32 * 32) : 0;
     const size_t q8_bytes = std::max(n * kernels::native_q8_1_bytes((q_max + 255) / 256 * 256), card_q8_bytes);
     q8_ = dmalloc(q8_bytes, "scratch");
+    q8_bytes_ = q8_bytes;
 
     h_r_ = (float*) hmalloc(n * streams() * n_embd_ * sizeof(float), "pinned memory");
     const size_t at_rows =
@@ -7342,6 +7343,23 @@ ExpertScales Engine::expert_scales(const Layer& L, const int32_t* ids) const {
     return s;
 }
 
+#if defined(STRATA_GPU_METAL)
+static int metal_small_n_mmvq_max_no() noexcept {
+    static const int max_no = [] {
+        const char* v = std::getenv("STRATA_METAL_SMALL_N_MMVQ");
+        if (!v || !*v || std::strcmp(v, "0") == 0) return 0;
+        gpu::DeviceProp p{};
+        if (gpu::get_device_properties(&p, 0) != gpu::kSuccess || std::string_view(p.gcnArchName) != "apple10") {
+            return 0;
+        }
+        if (std::strcmp(v, "1") == 0) return 4096;
+        const int parsed = std::atoi(v);
+        return parsed > 0 ? std::clamp(parsed, 256, 16384) : 0;
+    }();
+    return max_no;
+}
+#endif
+
 void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* xq, int rows_per_x, bool xq_is_half) {
     if (w.type == kTypeF32 || w.type == kTypeBF16) {
         const int per = rows_per_x ? rows_per_x : w.n_out;
@@ -7349,12 +7367,18 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
         // A prompt batch: one matrix product.  The kernel below has a block for every output of every token,
         // and GLM 5.3 Flash's per-head projections are 32,768 outputs a token.
 #if defined(STRATA_GPU_METAL)
-        if (n >= kStageRows && w.type == kTypeBF16 &&
+        const int max_no = metal_small_n_mmvq_max_no();
+        const bool skip_bf16_gemm =
+            max_no > 0 && w.type == kTypeBF16 && in_step_ && n <= 64 && per == w.n_out &&
+            w.n_out <= std::min(max_no, 1024) && (w.n_in & 3) == 0;
+        if (!skip_bf16_gemm && n >= kStageRows && w.type == kTypeBF16 &&
             gemm_bf16((const uint16_t*) w.p, x, xq_is_half ? xq : nullptr, mqx_, mqx_bytes_, y, w.n_in, w.n_out, per, n,
                       st_))
             return;
-#endif
+        if (!skip_bf16_gemm && n >= kStageRows && (w.type == kTypeF32 || (wf_ && count <= bf16_max_))) {
+#else
         if (n >= kStageRows && (w.type == kTypeF32 || (wf_ && count <= bf16_max_))) {
+#endif
             const float* wf = fp(w);
             if (w.type == kTypeBF16) {
                 bf16_to_f32((const uint16_t*) w.p, wf_, count, st_);
@@ -7365,8 +7389,17 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
         if (w.type == kTypeF32) return gemv_f32(fp(w), x, y, w.n_in, w.n_out, per, n, st_);
         return gemv_bf16((const uint16_t*) w.p, x, y, w.n_in, w.n_out, per, n, st_);
     }
+#if defined(STRATA_GPU_METAL)
+    const int max_no = metal_small_n_mmvq_max_no();
+    const bool skip_mmq =
+        max_no > 0 && in_step_ && n >= kStageRows && n <= 64 && n <= rows_ && w.n_out <= max_no &&
+        w.n_in > 0 && (w.n_in % 32) == 0 && kernels::native_mmvq_supported((int) w.type) &&
+        ((xq && !xq_is_half) || (q8_ && (size_t) n * kernels::native_q8_1_bytes(w.n_in) <= q8_bytes_));
+#else
+    constexpr bool skip_mmq = false;
+#endif
     // a prompt batch: llama.cpp's matrix-matrix kernels read the weights once for all the tokens
-    if (mmq_ && n >= kStageRows && Mmq::fits((int) w.type, w.n_out, w.n_in)) {
+    if (!skip_mmq && mmq_ && n >= kStageRows && Mmq::fits((int) w.type, w.n_out, w.n_in)) {
         if (prompt_lent_ || work_lent_)
             throw std::logic_error("a prompt's product with its buffers lent to the expert cache");
         // A row too large for the halves its blocks keep their sums in goes in divided by a power of two, and x is
@@ -7389,11 +7422,17 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
         kernels::native_quantize_q8_1(x, q8_, w.n_in * n, 1, st_);
         xq = q8_;
     }
-    // a launch takes up to 8 tokens, and each comes out as it would alone
+    // a launch takes up to 8 tokens (16 where Apple10's 16-row kernels take the matrix), and each comes out as it
+    // would alone
     const size_t token = kernels::native_q8_1_bytes(w.n_in);
-    for (int at = 0; at < n; at += 8)
+#if defined(STRATA_GPU_METAL)
+    const int step = kernels::native_mmvq_max_rows((int) w.type, w.n_in, w.n_out);
+#else
+    const int step = 8;
+#endif
+    for (int at = 0; at < n; at += step)
         kernels::native_mmvq((int) w.type, w.p, (const uint8_t*) xq + (size_t) at * token,
-                             y + (size_t) at * w.n_out, w.n_in, w.n_out, std::min(8, n - at), st_);
+                             y + (size_t) at * w.n_out, w.n_in, w.n_out, std::min(step, n - at), st_);
 }
 
 void Engine::router_scores(const Layer& L, int n, const void* x_half) {
@@ -7403,6 +7442,16 @@ void Engine::router_scores(const Layer& L, int n, const void* x_half) {
 
 int Engine::moe_stage_min_rows() const {
 #if defined(STRATA_GPU_METAL)
+    // Opt-in zero-sync moe_card() for concurrent batch steps up to n=32 (e.g. batch=16 --batch-mtp): keeps
+    // 32*8 <= 256 routed expert slots on GPU (d_grp_ + k1g_mma) instead of host-synced moe_rows().
+    static const bool step_moe_card = [] {
+        const char* v = std::getenv("STRATA_METAL_STEP_MOE_CARD");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    if (step_moe_card && in_step_ && all_cached() && n_used_ <= 8 &&
+        n_used_ * 32 <= card_rows() && buf_rows_ >= 32) {
+        return 33;
+    }
     // Partial-cache Metal prompts of 17..31 tokens are above kMetalBellMaxRows (16) and below kStageRows (32),
     // which otherwise bypasses both the GPU doorbell and batched moe_rows() into pure CPU Engine::moe().
     // Keep kStageRows when all_cached() (already 100% GPU with zero CPU cliff, preserving moe_card parity)
@@ -14587,6 +14636,13 @@ int Engine::step_rows_alone() const {
         }
         if (has_moe && all_mpp) return std::min(rows_, 64);
     }
+    static const bool step_moe_card = [] {
+        const char* v = std::getenv("STRATA_METAL_STEP_MOE_CARD");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    if (step_moe_card && all_cached() && n_used_ <= 8 && n_used_ * 32 <= card_rows() && buf_rows_ >= 32) {
+        return std::min(rows_, 32);
+    }
 #endif
     return std::min(rows_, kStageRows - 1);
 }
@@ -14787,7 +14843,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
         pool_reseed();
     }
 #endif
-    const bool card = R < kStageRows && card_moe(R);
+    const bool card = R < moe_stage_min_rows() && card_moe(R);
     // a token alone is routed on the card (the doorbell, bell_on()), so the rows the host takes are too (below)
     const bool like_alone = R > 1 && R < kStageRows && !guesses && picks_like_alone();
     if (!card && like_alone && (opt_.cache_bias > 0.f || opt_.consensus_bias > 0.f)) (void) card_moe(1);

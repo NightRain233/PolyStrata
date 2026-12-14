@@ -4636,9 +4636,18 @@ int main(int argc, char** argv) {
         }
         return 2;
     }
-    if (o.batch < 0 || o.batch > 16 || check < 0 || check > o.batch || (check > 0 && (int) ids.size() <= check)) {
-        std::fprintf(stderr, "strata-poly: --batch takes 0 to 16, and --check-batch at most --batch prompts, each "
-                             "with tokens left of --tokens\n");
+#if defined(STRATA_GPU_METAL)
+    const int max_batch = [] {
+        const char* mpp = std::getenv("STRATA_METAL_MOE_MPP");
+        const char* card = std::getenv("STRATA_METAL_STEP_MOE_CARD");
+        return ((mpp && std::strcmp(mpp, "1") == 0) || (card && std::strcmp(card, "1") == 0)) ? 32 : 16;
+    }();
+#else
+    const int max_batch = 16;
+#endif
+    if (o.batch < 0 || o.batch > max_batch || check < 0 || check > o.batch || (check > 0 && (int) ids.size() <= check)) {
+        std::fprintf(stderr, "strata-poly: --batch takes 0 to %d, and --check-batch at most --batch prompts, each "
+                             "with tokens left of --tokens\n", max_batch);
         return 2;
     }
     // --check-batch: K sequences growing together would take VRAM from the expert cache that the single runs had,

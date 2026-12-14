@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <limits>
@@ -2669,6 +2670,818 @@ int test_snap16_parity(g::Stream s) {
     return bad;
 }
 
+int test_stage_b_wide_batch(g::Stream s) {
+    int bad = 0;
+
+    // 1) Wide q4_gdn_decode_fused_seqs parity: n_seqs = 16 (32 rows, m=2) and n_seqs = 32 (64 rows, m=2),
+    //    out_xq null & non-null, with & without snapshots across F32 / FP16 / BF16.
+    for (int n_seqs : {16, 32}) {
+        const int s_dim = 128, v_heads = 4, k_heads = 2;
+        const int conv_dim = (2 * k_heads + v_heads) * s_dim;
+        const int d_inner = v_heads * s_dim;
+        const int total_rows = n_seqs * 2;
+        const size_t past_n = size_t(3) * conv_dim;
+        const size_t state_n = size_t(v_heads) * s_dim * s_dim;
+        const size_t stride = (past_n + state_n + 15u) & ~size_t(15u);
+        const size_t qg_row = size_t(conv_dim + d_inner);
+        const size_t ba_row = size_t(2 * v_heads);
+        const size_t qb = k::native_q8_1_bytes(d_inner, total_rows);
+        const size_t q8_row_b = k::native_q8_1_bytes(d_inner, 1);
+
+        auto qg = values(size_t(total_rows) * qg_row, 0.4f);
+        auto ba = values(size_t(total_rows) * ba_row, 0.3f);
+        auto cw = values(size_t(conv_dim) * 4, 0.2f);
+        auto dt = values(v_heads, 0.1f);
+        auto a_vec = values(v_heads, 0.1f);
+        for (auto& v : a_vec) v = -0.4f - std::abs(v);
+        auto onorm = values(s_dim, 0.1f);
+        for (auto& v : onorm) v += 1.0f;
+
+        std::vector<std::vector<float>> past0((size_t) n_seqs), state0((size_t) n_seqs);
+        for (int si = 0; si < n_seqs; ++si) {
+            past0[si] = values(past_n, 0.08f + 0.005f * float(si));
+            state0[si] = values(state_n, 0.015f + 0.001f * float(si));
+            for (size_t i = 0; i < past_n; ++i) past0[si][i] += 0.01f * float((si % 5) - 2);
+        }
+        Buffer dqg(qg), dba(ba), dcw(cw), ddt(dt), da_vec(a_vec), donorm(onorm);
+
+        struct GdnCfg { bool want_xq; bool use_snap; int snap_fmt; const char* tag; };
+        const GdnCfg cfgs[] = {
+            {false, false, p::kSnapF32,  "no_xq_nosnap"},
+            {true,  true,  p::kSnapF32,  "xq_f32snap"},
+            {false, true,  p::kSnapFP16, "no_xq_fp16snap"},
+            {true,  true,  p::kSnapBF16, "xq_bf16snap"},
+        };
+        for (const auto& cfg : cfgs) {
+            const size_t snap_eb = cfg.snap_fmt == p::kSnapF32 ? 4u : 2u;
+            std::deque<Buffer> r_past, r_state, r_snap, f_past, f_state, f_snap;
+            Buffer r_ovf(sizeof(uint32_t)), f_ovf(sizeof(uint32_t));
+            ck(g::memset_async(r_ovf.ptr, 0, sizeof(uint32_t), s));
+            ck(g::memset_async(f_ovf.ptr, 0, sizeof(uint32_t), s));
+            p::SeqStates conv{}, delta{};
+            conv.n = delta.n = n_seqs;
+            conv.snap_fmt = delta.snap_fmt = cfg.snap_fmt;
+            conv.snap_ovf = delta.snap_ovf = f_ovf.as<uint32_t>();
+
+            for (int si = 0; si < n_seqs; ++si) {
+                const bool take_snap = cfg.use_snap && ((si % 3) != 1); // mix snapped & unsnapped seqs
+                r_past.emplace_back(past0[si]);
+                r_state.emplace_back(state0[si]);
+                r_snap.emplace_back(stride * snap_eb);
+                ck(g::memset_async(r_snap.back().ptr, 0, stride * snap_eb, s));
+                f_past.emplace_back(past0[si]);
+                f_state.emplace_back(state0[si]);
+                f_snap.emplace_back(stride * snap_eb);
+                ck(g::memset_async(f_snap.back().ptr, 0, stride * snap_eb, s));
+
+                conv.first[si] = delta.first[si] = si * 2;
+                conv.rows[si] = delta.rows[si] = 2;
+                conv.state[si] = f_past[si].as();
+                delta.state[si] = f_state[si].as();
+                conv.snap[si] = take_snap ? f_snap[si].ptr : nullptr;
+                delta.snap[si] = take_snap ? (static_cast<uint8_t*>(f_snap[si].ptr) + past_n * snap_eb) : nullptr;
+            }
+            Buffer r_qkv(size_t(total_rows) * conv_dim * 4), r_alpha(size_t(total_rows) * v_heads * 4),
+                r_beta(size_t(total_rows) * v_heads * 4), r_out(size_t(total_rows) * d_inner * 4), r_xq(qb);
+            Buffer f_qkv(size_t(total_rows) * conv_dim * 4), f_alpha(size_t(total_rows) * v_heads * 4),
+                f_beta(size_t(total_rows) * v_heads * 4), f_out(size_t(total_rows) * d_inner * 4), f_xq(qb);
+            ck(g::memset_async(r_out.ptr, 0, size_t(total_rows) * d_inner * 4, s));
+            ck(g::memset_async(f_out.ptr, 0, size_t(total_rows) * d_inner * 4, s));
+            ck(g::memset_async(r_xq.ptr, 0, qb, s));
+            ck(g::memset_async(f_xq.ptr, 0, qb, s));
+
+            for (int si = 0; si < n_seqs; ++si) {
+                const bool take_snap = cfg.use_snap && ((si % 3) != 1);
+                const int f = si * 2;
+                p::q4_gdn_decode_fused(dqg.as() + size_t(f) * qg_row, dba.as() + size_t(f) * ba_row, dcw.as(),
+                                       r_past[si].as(), r_qkv.as() + size_t(f) * conv_dim,
+                                       r_alpha.as() + size_t(f) * v_heads, r_beta.as() + size_t(f) * v_heads,
+                                       ddt.as(), da_vec.as(), r_state[si].as(), donorm.as(),
+                                       r_out.as() + size_t(f) * d_inner,
+                                       cfg.want_xq ? (static_cast<uint8_t*>(r_xq.ptr) + size_t(f) * q8_row_b) : nullptr,
+                                       s_dim, v_heads, k_heads, 2, 1e-6f, s,
+                                       take_snap ? r_snap[si].ptr : nullptr,
+                                       take_snap ? (static_cast<uint8_t*>(r_snap[si].ptr) + past_n * snap_eb) : nullptr,
+                                       stride, take_snap ? 1u : 0u, cfg.snap_fmt, r_ovf.as<uint32_t>());
+            }
+            p::q4_gdn_decode_fused_seqs(dqg.as(), dba.as(), dcw.as(), conv, f_qkv.as(), f_alpha.as(), f_beta.as(),
+                                        ddt.as(), da_vec.as(), delta, donorm.as(), f_out.as(),
+                                        cfg.want_xq ? f_xq.ptr : nullptr,
+                                        s_dim, v_heads, k_heads, total_rows, 1e-6f, s, stride);
+            ck(g::stream_synchronize(s));
+
+            char lbl[128];
+            std::snprintf(lbl, sizeof(lbl), "gdn_seqs_wide n=%d[%s] out", n_seqs, cfg.tag);
+            bad += compare(f_out.read(size_t(total_rows) * d_inner), r_out.read(size_t(total_rows) * d_inner), lbl, 1e-5f);
+            int seq_bad = 0;
+            for (int si = 0; si < n_seqs; ++si) {
+                auto fp = f_past[si].read(past_n), rp = r_past[si].read(past_n);
+                auto fs = f_state[si].read(state_n), rs = r_state[si].read(state_n);
+                for (size_t i = 0; i < past_n; ++i)
+                    if (std::fabs(fp[i] - rp[i]) > 1e-5f * (1.0f + std::fabs(rp[i]))) ++seq_bad;
+                for (size_t i = 0; i < state_n; ++i)
+                    if (std::fabs(fs[i] - rs[i]) > 1e-5f * (1.0f + std::fabs(rs[i]))) ++seq_bad;
+                auto fsn = f_snap[si].read<uint8_t>(stride * snap_eb);
+                auto rsn = r_snap[si].read<uint8_t>(stride * snap_eb);
+                if (std::memcmp(fsn.data(), rsn.data(), stride * snap_eb) != 0) ++seq_bad;
+            }
+            if (seq_bad) {
+                std::printf("gdn_seqs_wide n=%d[%s] state/past/snap: %d mismatches\n", n_seqs, cfg.tag, seq_bad);
+                bad += seq_bad;
+            } else {
+                std::printf("gdn_seqs_wide n=%d[%s] state/past/snap (%d seqs): OK\n", n_seqs, cfg.tag, n_seqs);
+            }
+            if (cfg.want_xq) {
+                std::snprintf(lbl, sizeof(lbl), "gdn_seqs_wide n=%d[%s] out_xq", n_seqs, cfg.tag);
+                bad += compare_q8_bytes(f_xq, r_xq, qb, lbl);
+            }
+        }
+    }
+
+    // 2) Wide q4_kv_store_seqs_metal + q4_attend_seqs_256_metal parity: n_rows = 32 (16 seqs x m=2),
+    //    both is_q8 = 0 (FP16) and is_q8 = 1 (Q8_0), both q8_out != nullptr and q8_out == nullptr.
+    {
+        const int n_seqs = 16, n_rows = 32;
+        const int head_dim = 256, n_head = 16, n_kv = 4;
+        const int hq = n_head * head_dim, kv = n_kv * head_dim;
+        const float scale = 1.0f / std::sqrt(float(head_dim));
+        const int max_ctx = 176;
+
+        int pos_base[n_seqs];
+        int max_room = 1;
+        std::vector<long long> h_at(size_t(n_rows) * 2, 0);
+        for (int si = 0; si < n_seqs; ++si) {
+            pos_base[si] = 10 + si * 10; // spans 10..160 -> mixes short single-split and multi-split-K
+            const int r0 = si * 2;
+            h_at[size_t(r0) * 2 + 0] = pos_base[si];
+            h_at[size_t(r0) * 2 + 1] = pos_base[si];
+            h_at[size_t(r0 + 1) * 2 + 0] = pos_base[si] + 1;
+            h_at[size_t(r0 + 1) * 2 + 1] = pos_base[si] + 1;
+            max_room = std::max(max_room, pos_base[si] + 2);
+        }
+        Buffer dat(h_at.size() * sizeof(long long));
+        dat.put(h_at.data(), h_at.size() * sizeof(long long));
+
+        auto q_h = values(size_t(n_rows) * hq, 0.35f);
+        auto qg_h = values(size_t(n_rows) * 2 * hq, 0.6f);
+        auto k_new = values(size_t(n_rows) * kv, 0.4f);
+        auto v_new = values(size_t(n_rows) * kv, 0.4f);
+        for (size_t i = 0; i < v_new.size(); ++i) v_new[i] *= std::cos(float(i) * 0.13f);
+        Buffer dq(q_h), dqg(qg_h), dk_new(k_new), dv_new(v_new);
+        const size_t score_floats = p::attend_split_floats(2, n_head, max_ctx, head_dim) + size_t(2) * n_head * max_ctx;
+        Buffer dscore(std::max<size_t>(score_floats, size_t(1) << 18) * 4);
+
+        for (int is_q8 : {0, 1}) {
+            std::deque<Buffer> rk_d, rk_s, rv_d, rv_s, fk_d, fk_s, fv_d, fv_s;
+            p::Q4MetalKvSeqs kv_seqs{};
+            kv_seqs.n_rows = n_rows;
+            kv_seqs.is_q8 = is_q8;
+
+            const size_t f16_bytes = size_t(max_ctx) * kv * sizeof(uint16_t);
+            const size_t q8c_bytes = size_t(max_ctx) * kv;
+            const size_t q8s_bytes = size_t(max_ctx) * (kv / 32) * sizeof(uint16_t);
+
+            for (int si = 0; si < n_seqs; ++si) {
+                const int pre = pos_base[si];
+                auto pk = values(size_t(pre) * kv, 0.3f + 0.01f * float(si));
+                auto pv = values(size_t(pre) * kv, 0.25f + 0.01f * float(si));
+                for (size_t i = 0; i < pv.size(); ++i) pv[i] *= std::sin(float(i + si) * 0.19f);
+                Buffer dpk(pk), dpv(pv);
+                std::vector<long long> pre_at(size_t(pre) * 2, 0);
+                for (int t = 0; t < pre; ++t) { pre_at[size_t(t) * 2] = t; pre_at[size_t(t) * 2 + 1] = t; }
+                Buffer dpre_at(pre_at.size() * sizeof(long long));
+                dpre_at.put(pre_at.data(), pre_at.size() * sizeof(long long));
+
+                if (is_q8) {
+                    rk_d.emplace_back(q8c_bytes); rk_s.emplace_back(q8s_bytes);
+                    rv_d.emplace_back(q8c_bytes); rv_s.emplace_back(q8s_bytes);
+                    fk_d.emplace_back(q8c_bytes); fk_s.emplace_back(q8s_bytes);
+                    fv_d.emplace_back(q8c_bytes); fv_s.emplace_back(q8s_bytes);
+                    p::store_q8_at(dpk.as(), rk_d[si].as<int8_t>(), rk_s[si].as<uint16_t>(), kv, dpre_at.as<long long>(), pre, 0, s);
+                    p::store_q8_at(dpv.as(), rv_d[si].as<int8_t>(), rv_s[si].as<uint16_t>(), kv, dpre_at.as<long long>(), pre, 0, s);
+                    p::store_q8_at(dpk.as(), fk_d[si].as<int8_t>(), fk_s[si].as<uint16_t>(), kv, dpre_at.as<long long>(), pre, 0, s);
+                    p::store_q8_at(dpv.as(), fv_d[si].as<int8_t>(), fv_s[si].as<uint16_t>(), kv, dpre_at.as<long long>(), pre, 0, s);
+                    for (int j = 0; j < 2; ++j) {
+                        const int r = si * 2 + j;
+                        kv_seqs.k_data[r] = fk_d[si].ptr;
+                        kv_seqs.k_scales[r] = fk_s[si].ptr;
+                        kv_seqs.v_data[r] = fv_d[si].ptr;
+                        kv_seqs.v_scales[r] = fv_s[si].ptr;
+                    }
+                } else {
+                    rk_d.emplace_back(f16_bytes); rv_d.emplace_back(f16_bytes);
+                    fk_d.emplace_back(f16_bytes); fv_d.emplace_back(f16_bytes);
+                    p::store_f16_at(dpk.as(), rk_d[si].as<uint16_t>(), kv, dpre_at.as<long long>(), pre, 0, s);
+                    p::store_f16_at(dpv.as(), rv_d[si].as<uint16_t>(), kv, dpre_at.as<long long>(), pre, 0, s);
+                    p::store_f16_at(dpk.as(), fk_d[si].as<uint16_t>(), kv, dpre_at.as<long long>(), pre, 0, s);
+                    p::store_f16_at(dpv.as(), fv_d[si].as<uint16_t>(), kv, dpre_at.as<long long>(), pre, 0, s);
+                    for (int j = 0; j < 2; ++j) {
+                        const int r = si * 2 + j;
+                        kv_seqs.k_data[r] = fk_d[si].ptr;
+                        kv_seqs.v_data[r] = fv_d[si].ptr;
+                    }
+                }
+                // Synchronize before destroying per-sequence staging buffers (dpk, dpv, dpre_at).
+                ck(g::stream_synchronize(s));
+            }
+
+            // Store new K/V: batched vs per-seq reference
+            p::q4_kv_store_seqs_metal(dk_new.as(), dv_new.as(), kv_seqs, dat.as<long long>(), kv, s);
+            for (int si = 0; si < n_seqs; ++si) {
+                const int r0 = si * 2;
+                const long long* ai = dat.as<long long>() + size_t(r0) * 2;
+                if (is_q8) {
+                    p::store_q8_at(dk_new.as() + size_t(r0) * kv, rk_d[si].as<int8_t>(), rk_s[si].as<uint16_t>(), kv, ai, 2, 0, s);
+                    p::store_q8_at(dv_new.as() + size_t(r0) * kv, rv_d[si].as<int8_t>(), rv_s[si].as<uint16_t>(), kv, ai, 2, 0, s);
+                } else {
+                    p::store_f16_at(dk_new.as() + size_t(r0) * kv, rk_d[si].as<uint16_t>(), kv, ai, 2, 0, s);
+                    p::store_f16_at(dv_new.as() + size_t(r0) * kv, rv_d[si].as<uint16_t>(), kv, ai, 2, 0, s);
+                }
+            }
+
+            // Reference attention per sequence + sigmoid gate
+            Buffer att_ref(size_t(n_rows) * hq * 4);
+            for (int si = 0; si < n_seqs; ++si) {
+                const int r0 = si * 2;
+                const p::Kvq8 kq = is_q8 ? p::Kvq8{rk_d[si].as<int8_t>(), rk_s[si].as<uint16_t>(), 0} : p::Kvq8{};
+                const p::Kvq8 vq = is_q8 ? p::Kvq8{rv_d[si].as<int8_t>(), rv_s[si].as<uint16_t>(), 0} : p::Kvq8{};
+                p::attend(dq.as() + size_t(r0) * hq,
+                          is_q8 ? nullptr : rk_d[si].as<uint16_t>(),
+                          is_q8 ? nullptr : rv_d[si].as<uint16_t>(),
+                          pos_base[si], 2, dscore.as(), 2, att_ref.as() + size_t(r0) * hq,
+                          head_dim, n_head, n_kv, scale, s, 0, 0, false, nullptr, 0, 0, kq, vq);
+            }
+            p::mul_sigmoid(att_ref.as(), dqg.as() + head_dim, head_dim, n_rows * n_head, 2 * head_dim, false, s);
+            const size_t qb = k::native_q8_1_bytes(hq, n_rows);
+            Buffer q8_ref(qb), q8_got(qb), att_got(size_t(n_rows) * hq * 4);
+            k::native_quantize_q8_1(att_ref.as(), q8_ref.ptr, hq, n_rows, s);
+
+            // Batched attend: q8_out == nullptr (FP32 output) AND q8_out != nullptr (Q8_1 output)
+            for (bool want_q8 : {false, true}) {
+                const bool ok = p::q4_attend_seqs_256_metal(
+                    dq.as(), kv_seqs, dat.as<long long>(), max_room,
+                    want_q8 ? nullptr : att_got.as(), dqg.as(), want_q8 ? q8_got.ptr : nullptr,
+                    n_head, n_kv, scale, s);
+                ck(g::stream_synchronize(s));
+                if (!ok) {
+                    std::printf("FAIL: q4_attend_seqs_256_metal(n=32, is_q8=%d, want_q8=%d) returned false\n",
+                                is_q8, int(want_q8));
+                    ++bad;
+                    continue;
+                }
+                char lbl[128];
+                if (!want_q8) {
+                    std::snprintf(lbl, sizeof(lbl), "attend_seqs_256 n=32 is_q8=%d f32_out", is_q8);
+                    bad += compare(att_got.read(size_t(n_rows) * hq), att_ref.read(size_t(n_rows) * hq), lbl, 2e-4f);
+                } else {
+                    // Compare directly against quantizing att_got (same split-K floats) AND against per-seq q8_ref.
+                    Buffer q8_from_att(qb);
+                    k::native_quantize_q8_1(att_got.as(), q8_from_att.ptr, hq, n_rows, s);
+                    ck(g::stream_synchronize(s));
+                    std::snprintf(lbl, sizeof(lbl), "attend_seqs_256 n=32 is_q8=%d q8_vs_f32", is_q8);
+                    bad += compare_q8_bytes(q8_got, q8_from_att, qb, lbl);
+                    auto gv = q8_got.read<uint8_t>(qb);
+                    auto rv = q8_ref.read<uint8_t>(qb);
+                    int qmism = 0;
+                    for (size_t b = 0; b < qb / 36; ++b) {
+                        const uint8_t* gb = gv.data() + b * 36;
+                        const uint8_t* rb = rv.data() + b * 36;
+                        _Float16 gd, gs, rd, rs;
+                        std::memcpy(&gd, gb, 2); std::memcpy(&gs, gb + 2, 2);
+                        std::memcpy(&rd, rb, 2); std::memcpy(&rs, rb + 2, 2);
+                        if (std::abs(float(gd) - float(rd)) > 1e-4f + 2e-3f * std::abs(float(rd))) ++qmism;
+                        if (std::abs(float(gs) - float(rs)) > 1e-3f + 2e-3f * std::abs(float(rs))) ++qmism;
+                        for (int j = 0; j < 32; ++j) {
+                            const float vg = float(gd) * float(int8_t(gb[4 + j]));
+                            const float vr = float(rd) * float(int8_t(rb[4 + j]));
+                            if (std::abs(vg - vr) > std::max(2e-3f, 2.0f * std::abs(float(rd)))) ++qmism;
+                        }
+                    }
+                    std::printf("attend_seqs_256 n=32 is_q8=%d q8_vs_ref: %d mismatches\n", is_q8, qmism);
+                    bad += qmism;
+                }
+            }
+        }
+    }
+
+    // 3) Chunked q4_gr_fused_read parity (n = 13, 16, 19, 32; apply = false/true; out_xq = null/non-null)
+    {
+        g::metal::set_optimize(true);
+        const int ne = 512, hc = 4, hc_dim = ne * hc, lr = 256, n_out = lr + hc;
+        const int wt_d = int(GGML_TYPE_Q8_0), wt_u = int(GGML_TYPE_Q6_K);
+        ggml_quantize_init(ggml_type(wt_d));
+        ggml_quantize_init(ggml_type(wt_u));
+        const size_t wdb = k::native_mmvq_weight_bytes(wt_d, hc_dim, n_out);
+        const size_t wub = k::native_mmvq_weight_bytes(wt_u, lr, hc_dim);
+        auto wdf = values(size_t(n_out) * hc_dim, 0.08f);
+        auto wuf = values(size_t(hc_dim) * lr, 0.08f);
+        std::vector<float> imp_d(hc_dim, 1.0f), imp_u(lr, 1.0f);
+        std::vector<uint8_t> pkd(wdb), pku(wub);
+        ggml_quantize_chunk(ggml_type(wt_d), wdf.data(), pkd.data(), 0, n_out, hc_dim, imp_d.data());
+        ggml_quantize_chunk(ggml_type(wt_u), wuf.data(), pku.data(), 0, hc_dim, lr, imp_u.data());
+        Buffer dwd(wdb), dwu(wub);
+        dwd.put(pkd.data(), wdb);
+        dwu.put(pku.data(), wub);
+
+        auto wn = values(hc_dim, 0.2f);
+        for (auto& v : wn) v += 1.0f;
+        Buffer dwn(wn);
+        const p::Q4GrFusedScratch sc = p::q4_gr_fused_scratch_size(ne, hc, lr, 8);
+        Buffer dpart(sc.part_floats * 4), dssg(sc.ssg_floats * 4);
+
+        for (int n : {13, 16, 19, 32}) {
+            auto rv = values(size_t(n) * hc_dim, 0.7f);
+            auto bov = values(size_t(n) * ne, 0.4f);
+            auto pinj = values(size_t(n) * hc, 0.5f);
+            const size_t xn_qb = k::native_q8_1_bytes(hc_dim, n);
+            const size_t lo_qb = k::native_q8_1_bytes(lr, n);
+            const size_t out_qb = k::native_q8_1_bytes(ne, n);
+            const size_t xq_row = k::native_q8_1_bytes(ne, 1);
+
+            for (bool apply : {false, true}) {
+                for (bool want_xq : {false, true}) {
+                    Buffer dr_ref(rv), dr_r1(rv), dr_fus(rv), dbo(bov), dpinj(pinj);
+                    Buffer dxn(size_t(n) * hc_dim * 4), dxnq(xn_qb);
+                    Buffer dli(size_t(n) * n_out * 4), dlo(size_t(n) * lr * 4), dloq(lo_qb), dgate(size_t(n) * hc_dim * 4);
+                    Buffer dout_ref(size_t(n) * ne * 4), dout_r1(size_t(n) * ne * 4), dout_fus(size_t(n) * ne * 4);
+                    Buffer dinj_ref(size_t(n) * hc * 4), dinj_r1(size_t(n) * hc * 4), dinj_fus(size_t(n) * hc * 4);
+                    Buffer dxq_ref(out_qb), dxq_r1(out_qb), dxq_fus(out_qb);
+                    ck(g::memset_async(dxq_ref.ptr, 0, out_qb, s));
+                    ck(g::memset_async(dxq_r1.ptr, 0, out_qb, s));
+                    ck(g::memset_async(dxq_fus.ptr, 0, out_qb, s));
+
+                    // Unfused stock Metal reference
+                    if (apply) {
+                        p::q4_gr_write_norm_quant(dr_ref.as(), dbo.as(), dpinj.as(), dwn.as(), dxn.as(), dxnq.ptr,
+                                                  ne, hc, n, 1e-6f, s);
+                    } else {
+                        p::q4_gr_norm_quant(dr_ref.as(), dwn.as(), dxn.as(), dxnq.ptr, ne, hc, n, 1e-6f, s);
+                    }
+                    const size_t xn_row_b = k::native_q8_1_bytes(hc_dim, 1);
+                    const size_t lo_row_b = k::native_q8_1_bytes(lr, 1);
+                    for (int off = 0; off < n; off += 8) {
+                        const int m = std::min(8, n - off);
+                        k::native_mmvq(wt_d, dwd.ptr, static_cast<uint8_t*>(dxnq.ptr) + size_t(off) * xn_row_b,
+                                       dli.as() + size_t(off) * n_out, hc_dim, n_out, m, s);
+                    }
+                    p::q4_gr_split_silu_quant(dli.as(), dlo.as(), dloq.ptr, dinj_ref.as(), lr, hc, n, s);
+                    for (int off = 0; off < n; off += 8) {
+                        const int m = std::min(8, n - off);
+                        k::native_mmvq(wt_u, dwu.ptr, static_cast<uint8_t*>(dloq.ptr) + size_t(off) * lo_row_b,
+                                       dgate.as() + size_t(off) * hc_dim, lr, hc_dim, m, s);
+                    }
+                    p::q4_gr_gate_mean_quant(dxn.as(), dgate.as(), dout_ref.as(), want_xq ? dxq_ref.ptr : nullptr,
+                                             ne, hc, n, s);
+
+                    // Per-row (m = 1) q4_gr_fused_read tight reference
+                    bool r1_ok = true;
+                    for (int row = 0; row < n; ++row) {
+                        const bool ok = p::q4_gr_fused_read(
+                            wt_d, dwd.ptr, 0, nullptr, true, wt_u, dwu.ptr,
+                            dr_r1.as() + size_t(row) * hc_dim,
+                            apply ? (dbo.as() + size_t(row) * ne) : nullptr,
+                            apply ? (dpinj.as() + size_t(row) * hc) : nullptr,
+                            dwn.as(),
+                            dout_r1.as() + size_t(row) * ne,
+                            want_xq ? (static_cast<uint8_t*>(dxq_r1.ptr) + size_t(row) * xq_row) : nullptr,
+                            dinj_r1.as() + size_t(row) * hc,
+                            dpart.as(), dssg.as(),
+                            ne, hc, lr, 1, 1e-6f, s, nullptr);
+                        if (!ok) { r1_ok = false; break; }
+                    }
+
+                    // Chunked (off += 8) q4_gr_fused_read (matching Qwen4::try_gr_fused)
+                    bool all_ok = true;
+                    for (int off = 0; off < n; off += 8) {
+                        const int m = std::min(8, n - off);
+                        const bool ok = p::q4_gr_fused_read(
+                            wt_d, dwd.ptr, 0, nullptr, true, wt_u, dwu.ptr,
+                            dr_fus.as() + size_t(off) * hc_dim,
+                            apply ? (dbo.as() + size_t(off) * ne) : nullptr,
+                            apply ? (dpinj.as() + size_t(off) * hc) : nullptr,
+                            dwn.as(),
+                            dout_fus.as() + size_t(off) * ne,
+                            want_xq ? (static_cast<uint8_t*>(dxq_fus.ptr) + size_t(off) * xq_row) : nullptr,
+                            dinj_fus.as() + size_t(off) * hc,
+                            dpart.as(), dssg.as(),
+                            ne, hc, lr, m, 1e-6f, s, nullptr);
+                        if (!ok) { all_ok = false; break; }
+                    }
+                    ck(g::stream_synchronize(s));
+                    if (!r1_ok || !all_ok) {
+                        std::printf("FAIL: gr_fused_chunk n=%d apply=%d xq=%d returned false (r1=%d chunk=%d)\n",
+                                    n, int(apply), int(want_xq), int(r1_ok), int(all_ok));
+                        ++bad;
+                        continue;
+                    }
+                    auto out_fus = dout_fus.read(size_t(n) * ne);
+                    auto out_r1 = dout_r1.read(size_t(n) * ne);
+                    auto out_ref = dout_ref.read(size_t(n) * ne);
+                    auto inj_fus = dinj_fus.read(size_t(n) * hc);
+                    auto inj_r1 = dinj_r1.read(size_t(n) * hc);
+                    auto inj_ref = dinj_ref.read(size_t(n) * hc);
+                    char lbl[128];
+                    // Tight check against per-row (m=1) q4_gr_fused_read
+                    std::snprintf(lbl, sizeof(lbl), "gr_fused_chunk n=%d apply=%d xq=%d out vs r1", n, int(apply), int(want_xq));
+                    bad += compare(out_fus, out_r1, lbl, 1e-3f);
+                    std::snprintf(lbl, sizeof(lbl), "gr_fused_chunk n=%d apply=%d xq=%d inj vs r1", n, int(apply), int(want_xq));
+                    bad += compare(inj_fus, inj_r1, lbl, 2e-3f);
+                    // Cross-check against unfused stock Metal path
+                    std::snprintf(lbl, sizeof(lbl), "gr_fused_chunk n=%d apply=%d xq=%d out vs stock", n, int(apply), int(want_xq));
+                    bad += compare(out_fus, out_ref, lbl, 1.5e-2f);
+                    std::snprintf(lbl, sizeof(lbl), "gr_fused_chunk n=%d apply=%d xq=%d inj vs stock", n, int(apply), int(want_xq));
+                    bad += compare(inj_fus, inj_ref, lbl, 3e-2f);
+                    if (apply) {
+                        auto r_fus = dr_fus.read(size_t(n) * hc_dim);
+                        std::snprintf(lbl, sizeof(lbl), "gr_fused_chunk n=%d apply=1 xq=%d r_io vs r1", n, int(want_xq));
+                        bad += compare(r_fus, dr_r1.read(size_t(n) * hc_dim), lbl, 1e-5f);
+                        std::snprintf(lbl, sizeof(lbl), "gr_fused_chunk n=%d apply=1 xq=%d r_io vs stock", n, int(want_xq));
+                        bad += compare(r_fus, dr_ref.read(size_t(n) * hc_dim), lbl, 1e-5f);
+                    }
+                    if (want_xq) {
+                        auto deq = [&](const Buffer& b) {
+                            auto raw = b.read<uint8_t>(out_qb);
+                            std::vector<float> v(size_t(n) * ne);
+                            for (size_t i = 0; i < v.size(); ++i) {
+                                _Float16 d; std::memcpy(&d, raw.data() + (i / 32) * 36, 2);
+                                v[i] = float(d) * reinterpret_cast<int8_t*>(raw.data())[(i / 32) * 36 + 4 + i % 32];
+                            }
+                            return v;
+                        };
+                        auto xq_fus = deq(dxq_fus);
+                        std::snprintf(lbl, sizeof(lbl), "gr_fused_chunk n=%d apply=%d xq=1 deq_xq vs r1", n, int(apply));
+                        bad += compare(xq_fus, deq(dxq_r1), lbl, 5e-3f);
+                        std::snprintf(lbl, sizeof(lbl), "gr_fused_chunk n=%d apply=%d xq=1 deq_xq vs stock", n, int(apply));
+                        bad += compare(xq_fus, deq(dxq_ref), lbl, 2e-2f);
+                    }
+                }
+            }
+        }
+    }
+
+    return bad;
+}
+
+int test_stage_c_parity(g::Stream s) {
+    int bad = 0;
+    g::metal::set_optimize(true);
+
+    g::DeviceProp dp{};
+    const bool is_apple10 =
+        g::get_device_properties(&dp, 0) == g::kSuccess && std::strcmp(dp.gcnArchName, "apple10") == 0;
+    const char* gr16_env = std::getenv("STRATA_METAL_GR_R16");
+    const bool gr16_on = (gr16_env && std::strcmp(gr16_env, "1") == 0 && is_apple10);
+
+    // 1) Stage C2: native r16 GR fused pair parity + clean fallback check
+    {
+        const int ne = 512, hc = 4, hc_dim = ne * hc, lr = 256, n_out = lr + hc;
+        const int wt_d = int(GGML_TYPE_Q8_0);
+        const int wt_inj_sep = int(GGML_TYPE_Q6_K);
+        ggml_quantize_init(ggml_type(wt_d));
+        ggml_quantize_init(ggml_type(GGML_TYPE_Q4_K));
+        ggml_quantize_init(ggml_type(GGML_TYPE_Q6_K));
+
+        const size_t wdb_merged = k::native_mmvq_weight_bytes(wt_d, hc_dim, n_out);
+        const size_t wdb_down = k::native_mmvq_weight_bytes(wt_d, hc_dim, lr);
+        const size_t wib_sep = k::native_mmvq_weight_bytes(wt_inj_sep, hc_dim, hc);
+        const size_t wd_q6_b = k::native_mmvq_weight_bytes(int(GGML_TYPE_Q6_K), hc_dim, n_out);
+
+        auto wdf_merged = values(size_t(n_out) * hc_dim, 0.08f);
+        auto wdf_down = values(size_t(lr) * hc_dim, 0.07f);
+        auto wif_sep = values(size_t(hc) * hc_dim, 0.09f);
+        std::vector<float> imp_d(hc_dim, 1.0f), imp_u(lr, 1.0f);
+        std::vector<uint8_t> pkd_m(wdb_merged), pkd_d(wdb_down), pki_s(wib_sep), pkd_q6(wd_q6_b);
+        ggml_quantize_chunk(ggml_type(wt_d), wdf_merged.data(), pkd_m.data(), 0, n_out, hc_dim, imp_d.data());
+        ggml_quantize_chunk(ggml_type(wt_d), wdf_down.data(), pkd_d.data(), 0, lr, hc_dim, imp_d.data());
+        ggml_quantize_chunk(ggml_type(wt_inj_sep), wif_sep.data(), pki_s.data(), 0, hc, hc_dim, imp_d.data());
+        ggml_quantize_chunk(ggml_type(GGML_TYPE_Q6_K), wdf_merged.data(), pkd_q6.data(), 0, n_out, hc_dim, imp_d.data());
+        Buffer dwd_m(wdb_merged), dwd_d(wdb_down), dwi_s(wib_sep), dwd_q6(wd_q6_b);
+        dwd_m.put(pkd_m.data(), wdb_merged);
+        dwd_d.put(pkd_d.data(), wdb_down);
+        dwi_s.put(pki_s.data(), wib_sep);
+        dwd_q6.put(pkd_q6.data(), wd_q6_b);
+
+        auto wn = values(hc_dim, 0.2f);
+        for (auto& v : wn) v += 1.0f;
+        Buffer dwn(wn);
+        const p::Q4GrFusedScratch sc = p::q4_gr_fused_scratch_size(ne, hc, lr, 8);
+        Buffer dpart(sc.part_floats * 4), dssg(sc.ssg_floats * 4);
+
+        // Verify clean false return (no r_io mutation) on unsupported w_down type for rows=12 (or when GR_R16=0)
+        {
+            const int n_chk = 12;
+            const size_t wub_q8 = k::native_mmvq_weight_bytes(int(GGML_TYPE_Q8_0), lr, hc_dim);
+            auto wuf = values(size_t(hc_dim) * lr, 0.08f);
+            std::vector<uint8_t> pku(wub_q8);
+            ggml_quantize_chunk(GGML_TYPE_Q8_0, wuf.data(), pku.data(), 0, hc_dim, lr, imp_u.data());
+            Buffer dwu(wub_q8);
+            dwu.put(pku.data(), wub_q8);
+
+            auto rv = values(size_t(n_chk) * hc_dim, 0.7f);
+            auto bov = values(size_t(n_chk) * ne, 0.4f);
+            auto pinj = values(size_t(n_chk) * hc, 0.5f);
+            Buffer dr(rv), dbo(bov), dpinj(pinj), dout(size_t(n_chk) * ne * 4), dinj(size_t(n_chk) * hc * 4);
+            const bool ok_q6 = p::q4_gr_fused_read(
+                int(GGML_TYPE_Q6_K), dwd_q6.ptr, 0, nullptr, true, int(GGML_TYPE_Q8_0), dwu.ptr,
+                dr.as(), dbo.as(), dpinj.as(), dwn.as(), dout.as(), nullptr, dinj.as(),
+                dpart.as(), dssg.as(), ne, hc, lr, n_chk, 1e-6f, s, nullptr);
+            ck(g::stream_synchronize(s));
+            if (ok_q6) {
+                std::printf("FAIL: gr_r16 unsupported w_down=Q6_K returned true\n");
+                ++bad;
+            }
+            bad += compare(dr.read(rv.size()), rv, "gr_r16 unsupported w_down r_io untouched", 0.0f);
+
+            if (!gr16_on) {
+                const bool ok_off = p::q4_gr_fused_read(
+                    wt_d, dwd_m.ptr, 0, nullptr, true, int(GGML_TYPE_Q8_0), dwu.ptr,
+                    dr.as(), dbo.as(), dpinj.as(), dwn.as(), dout.as(), nullptr, dinj.as(),
+                    dpart.as(), dssg.as(), ne, hc, lr, n_chk, 1e-6f, s, nullptr);
+                ck(g::stream_synchronize(s));
+                if (ok_off) {
+                    std::printf("FAIL: gr_r16=0 unexpectedly accepted rows=%d\n", n_chk);
+                    ++bad;
+                }
+                bad += compare(dr.read(rv.size()), rv, "gr_r16=0 r_io untouched", 0.0f);
+            }
+        }
+
+        if (gr16_on) {
+            const int up_types[3] = {int(GGML_TYPE_Q8_0), int(GGML_TYPE_Q4_K), int(GGML_TYPE_Q6_K)};
+            const char* up_names[3] = {"q8_0", "q4_K", "q6_K"};
+            for (int ti = 0; ti < 3; ++ti) {
+                const int wt_u = up_types[ti];
+                const size_t wub = k::native_mmvq_weight_bytes(wt_u, lr, hc_dim);
+                auto wuf = values(size_t(hc_dim) * lr, 0.08f);
+                std::vector<uint8_t> pku(wub);
+                ggml_quantize_chunk(ggml_type(wt_u), wuf.data(), pku.data(), 0, hc_dim, lr, imp_u.data());
+                Buffer dwu(wub);
+                dwu.put(pku.data(), wub);
+
+                for (bool sep_diff : {false, true}) {
+                    const void* wd_ptr = sep_diff ? dwd_d.ptr : dwd_m.ptr;
+                    const int wi_type = sep_diff ? wt_inj_sep : 0;
+                    const void* wi_ptr = sep_diff ? dwi_s.ptr : nullptr;
+                    const std::vector<int> row_cases = sep_diff ? std::vector<int>{4, 9, 16, 25}
+                                                                : std::vector<int>{4, 9, 12, 16, 17, 25, 32};
+                    for (int n : row_cases) {
+                        auto rv = values(size_t(n) * hc_dim, 0.7f);
+                        auto bov = values(size_t(n) * ne, 0.4f);
+                        auto pinj = values(size_t(n) * hc, 0.5f);
+                        const size_t out_qb = k::native_q8_1_bytes(ne, n);
+                        const size_t xq_row = k::native_q8_1_bytes(ne, 1);
+
+                        for (bool apply : {false, true}) {
+                            for (bool want_xq : {false, true}) {
+                                Buffer dr_r1(rv), dr_r8(rv), dr_fus(rv), dbo(bov), dpinj(pinj);
+                                Buffer dout_r1(size_t(n) * ne * 4), dout_r8(size_t(n) * ne * 4), dout_fus(size_t(n) * ne * 4);
+                                Buffer dinj_r1(size_t(n) * hc * 4), dinj_r8(size_t(n) * hc * 4), dinj_fus(size_t(n) * hc * 4);
+                                Buffer dxq_r1(out_qb), dxq_r8(out_qb), dxq_fus(out_qb);
+                                ck(g::memset_async(dxq_r1.ptr, 0, out_qb, s));
+                                ck(g::memset_async(dxq_r8.ptr, 0, out_qb, s));
+                                ck(g::memset_async(dxq_fus.ptr, 0, out_qb, s));
+
+                                bool r1_ok = true;
+                                for (int row = 0; row < n; ++row) {
+                                    const bool ok = p::q4_gr_fused_read(
+                                        wt_d, wd_ptr, wi_type, wi_ptr, true, wt_u, dwu.ptr,
+                                        dr_r1.as() + size_t(row) * hc_dim,
+                                        apply ? (dbo.as() + size_t(row) * ne) : nullptr,
+                                        apply ? (dpinj.as() + size_t(row) * hc) : nullptr,
+                                        dwn.as(),
+                                        dout_r1.as() + size_t(row) * ne,
+                                        want_xq ? (static_cast<uint8_t*>(dxq_r1.ptr) + size_t(row) * xq_row) : nullptr,
+                                        dinj_r1.as() + size_t(row) * hc,
+                                        dpart.as(), dssg.as(),
+                                        ne, hc, lr, 1, 1e-6f, s, nullptr);
+                                    if (!ok) { r1_ok = false; break; }
+                                }
+
+                                bool r8_ok = true;
+                                for (int off = 0; off < n; off += 8) {
+                                    const int m = std::min(8, n - off);
+                                    const bool ok = p::q4_gr_fused_read(
+                                        wt_d, wd_ptr, wi_type, wi_ptr, true, wt_u, dwu.ptr,
+                                        dr_r8.as() + size_t(off) * hc_dim,
+                                        apply ? (dbo.as() + size_t(off) * ne) : nullptr,
+                                        apply ? (dpinj.as() + size_t(off) * hc) : nullptr,
+                                        dwn.as(),
+                                        dout_r8.as() + size_t(off) * ne,
+                                        want_xq ? (static_cast<uint8_t*>(dxq_r8.ptr) + size_t(off) * xq_row) : nullptr,
+                                        dinj_r8.as() + size_t(off) * hc,
+                                        dpart.as(), dssg.as(),
+                                        ne, hc, lr, m, 1e-6f, s, nullptr);
+                                    if (!ok) { r8_ok = false; break; }
+                                }
+
+                                bool r16_ok = true;
+                                for (int off = 0; off < n; off += 16) {
+                                    const int m = std::min(16, n - off);
+                                    const bool ok = p::q4_gr_fused_read(
+                                        wt_d, wd_ptr, wi_type, wi_ptr, true, wt_u, dwu.ptr,
+                                        dr_fus.as() + size_t(off) * hc_dim,
+                                        apply ? (dbo.as() + size_t(off) * ne) : nullptr,
+                                        apply ? (dpinj.as() + size_t(off) * hc) : nullptr,
+                                        dwn.as(),
+                                        dout_fus.as() + size_t(off) * ne,
+                                        want_xq ? (static_cast<uint8_t*>(dxq_fus.ptr) + size_t(off) * xq_row) : nullptr,
+                                        dinj_fus.as() + size_t(off) * hc,
+                                        dpart.as(), dssg.as(),
+                                        ne, hc, lr, m, 1e-6f, s, nullptr);
+                                    if (!ok) { r16_ok = false; break; }
+                                }
+                                ck(g::stream_synchronize(s));
+                                if (!r1_ok || !r8_ok || !r16_ok) {
+                                    std::printf("FAIL: gr_r16 up=%s sep=%d n=%d apply=%d xq=%d returned false (r1=%d r8=%d r16=%d)\n",
+                                                up_names[ti], int(sep_diff), n, int(apply), int(want_xq),
+                                                int(r1_ok), int(r8_ok), int(r16_ok));
+                                    ++bad;
+                                    continue;
+                                }
+                                auto out_fus_v = dout_fus.read(size_t(n) * ne);
+                                auto out_r8_v = dout_r8.read(size_t(n) * ne);
+                                auto out_r1_v = dout_r1.read(size_t(n) * ne);
+                                auto inj_fus_v = dinj_fus.read(size_t(n) * hc);
+                                auto inj_r8_v = dinj_r8.read(size_t(n) * hc);
+                                auto inj_r1_v = dinj_r1.read(size_t(n) * hc);
+                                char lbl[160];
+                                // When chunk8 tail is also >=4 (e.g. n=4, 12, 16, 32), r16 and chunk8 both run MMA and should be near-exact!
+                                const bool both_mma = ((n % 8) == 0) || ((n % 8) >= 4);
+                                const float r8_tol = both_mma ? 1e-5f : ((wt_u == int(GGML_TYPE_Q4_K)) ? 3e-3f : 1e-3f);
+                                const float r1_tol = (wt_u == int(GGML_TYPE_Q4_K)) ? 3e-3f : 1e-3f;
+                                std::snprintf(lbl, sizeof(lbl), "gr_r16 %s sep=%d n=%d a=%d q=%d out vs r8",
+                                              up_names[ti], int(sep_diff), n, int(apply), int(want_xq));
+                                bad += compare(out_fus_v, out_r8_v, lbl, r8_tol);
+                                std::snprintf(lbl, sizeof(lbl), "gr_r16 %s sep=%d n=%d a=%d q=%d out vs r1",
+                                              up_names[ti], int(sep_diff), n, int(apply), int(want_xq));
+                                bad += compare(out_fus_v, out_r1_v, lbl, r1_tol);
+                                std::snprintf(lbl, sizeof(lbl), "gr_r16 %s sep=%d n=%d a=%d q=%d inj vs r1",
+                                              up_names[ti], int(sep_diff), n, int(apply), int(want_xq));
+                                bad += compare(inj_fus_v, inj_r1_v, lbl, 2e-3f);
+                                if (apply) {
+                                    std::snprintf(lbl, sizeof(lbl), "gr_r16 %s sep=%d n=%d a=1 q=%d r_io",
+                                                  up_names[ti], int(sep_diff), n, int(want_xq));
+                                    bad += compare(dr_fus.read(size_t(n) * hc_dim), dr_r1.read(size_t(n) * hc_dim), lbl, 1e-5f);
+                                }
+                                if (want_xq) {
+                                    auto deq = [&](const Buffer& b) {
+                                        auto raw = b.read<uint8_t>(out_qb);
+                                        std::vector<float> v(size_t(n) * ne);
+                                        for (size_t i = 0; i < v.size(); ++i) {
+                                            _Float16 d; std::memcpy(&d, raw.data() + (i / 32) * 36, 2);
+                                            v[i] = float(d) * reinterpret_cast<int8_t*>(raw.data())[(i / 32) * 36 + 4 + i % 32];
+                                        }
+                                        return v;
+                                    };
+                                    auto xq_fus_v = deq(dxq_fus);
+                                    if (both_mma) {
+                                        std::snprintf(lbl, sizeof(lbl), "gr_r16 %s sep=%d n=%d a=%d q=1 deq_xq vs r8",
+                                                      up_names[ti], int(sep_diff), n, int(apply));
+                                        bad += compare(xq_fus_v, deq(dxq_r8), lbl, 1e-5f);
+                                    }
+                                    const float xq_tol = (wt_u == int(GGML_TYPE_Q4_K)) ? 8e-3f : 5e-3f;
+                                    std::snprintf(lbl, sizeof(lbl), "gr_r16 %s sep=%d n=%d a=%d q=1 deq_xq vs r1",
+                                                  up_names[ti], int(sep_diff), n, int(apply));
+                                    bad += compare(xq_fus_v, deq(dxq_r1), lbl, xq_tol);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2) Stage C5b: single-launch batched q4_idx_store_pool_seqs parity vs per-sequence q4_idx_store_pool
+    {
+        const int idx_block = 4, n_rot = 64, sections = 16;
+        const float theta_scale = 0.85f, eps = 1e-6f;
+        const int ring_slots = 32;
+        const int max_blocks = 16;
+
+        for (int idx_dim : {64, 128}) {
+            auto wn = values(size_t(idx_dim), 0.3f);
+            for (auto& v : wn) v += 1.0f;
+            Buffer dwn(wn);
+
+            for (int n_rows : {1, 7, 16, 32}) {
+                // Build mixed solo (m=1) and batch-MTP pair (m=2) layout covering all mod-4 phases & ring wrap.
+                std::vector<int> row_seq(static_cast<size_t>(n_rows));
+                std::vector<int> seq_first, seq_m;
+                int cur_seq = 0;
+                for (int r = 0; r < n_rows; ) {
+                    const bool pair = (r + 1 < n_rows) && ((cur_seq % 3) != 1);
+                    const int m = pair ? 2 : 1;
+                    seq_first.push_back(r);
+                    seq_m.push_back(m);
+                    for (int j = 0; j < m; ++j) row_seq[size_t(r + j)] = cur_seq;
+                    ++cur_seq;
+                    r += m;
+                }
+                const int n_seqs = cur_seq;
+
+                auto kraw = values(size_t(n_rows) * size_t(idx_dim), 0.8f);
+                Buffer dkraw(kraw);
+
+                // Per-sequence device ring & pool buffers (batched under test vs per-sequence reference)
+                std::deque<Buffer> ring_bat, pool_bat, ring_ref, pool_ref;
+                std::vector<long long> h_at(size_t(n_rows) * 2, 0);
+                for (int si = 0; si < n_seqs; ++si) {
+                    // Exercise non-boundary (0,1), t_in_seq==1 trigger (2 -> 3), t_in_seq==0 trigger (3), and ring wrap (31 -> 32).
+                    static const long long kBasePos[6] = {3, 2, 7, 30, 31, 10};
+                    const long long p0 = kBasePos[si % 6] + static_cast<long long>((si / 6) * 4);
+                    const long long t0 = p0 + 13;
+                    const int i0 = seq_first[size_t(si)];
+                    const int m = seq_m[size_t(si)];
+                    for (int j = 0; j < m; ++j) {
+                        h_at[size_t(2 * (i0 + j))] = p0 + j;
+                        h_at[size_t(2 * (i0 + j) + 1)] = t0 + j;
+                    }
+                    auto init_ring = values(size_t(ring_slots) * size_t(idx_dim), 0.6f + 0.03f * float(si));
+                    auto init_pool = values(size_t(max_blocks) * size_t(idx_dim), 0.1f);
+                    ring_bat.emplace_back(init_ring);
+                    pool_bat.emplace_back(init_pool);
+                    ring_ref.emplace_back(init_ring);
+                    pool_ref.emplace_back(init_pool);
+                }
+                Buffer dat(h_at.size() * sizeof(long long));
+                dat.put(h_at.data(), h_at.size() * sizeof(long long));
+
+                p::Q4IdxSeqs seqs{};
+                for (int r = 0; r < n_rows; ++r) {
+                    const int si = row_seq[size_t(r)];
+                    seqs.raw_ring[r] = ring_bat[size_t(si)].as();
+                    seqs.pool[r] = pool_bat[size_t(si)].as();
+                }
+
+                // Batched call
+                p::q4_idx_store_pool_seqs(dkraw.as(), dwn.as(), seqs, static_cast<const long long*>(dat.ptr),
+                                          idx_dim, idx_block, n_rot, theta_scale, sections, n_rows, eps, s);
+
+                // Per-sequence reference
+                for (int si = 0; si < n_seqs; ++si) {
+                    const int i0 = seq_first[size_t(si)];
+                    const int m = seq_m[size_t(si)];
+                    p::q4_idx_store_pool(dkraw.as() + size_t(i0) * size_t(idx_dim), dwn.as(),
+                                         ring_ref[size_t(si)].as(), pool_ref[size_t(si)].as(),
+                                         idx_dim, idx_block, n_rot, theta_scale, sections, 0, 0, m, eps, s,
+                                         static_cast<const long long*>(dat.ptr) + 2 * i0, nullptr);
+                }
+                ck(g::stream_synchronize(s));
+
+                for (int si = 0; si < n_seqs; ++si) {
+                    char lbl[128];
+                    std::snprintf(lbl, sizeof(lbl), "idx_store_seqs dim=%d n=%d seq=%d ring", idx_dim, n_rows, si);
+                    bad += compare(ring_bat[size_t(si)].read(size_t(ring_slots) * idx_dim),
+                                   ring_ref[size_t(si)].read(size_t(ring_slots) * idx_dim), lbl, 1e-6f);
+                    std::snprintf(lbl, sizeof(lbl), "idx_store_seqs dim=%d n=%d seq=%d pool", idx_dim, n_rows, si);
+                    bad += compare(pool_bat[size_t(si)].read(size_t(max_blocks) * idx_dim),
+                                   pool_ref[size_t(si)].read(size_t(max_blocks) * idx_dim), lbl, 1e-5f);
+                }
+            }
+
+            // Aliasing fallback check: non-adjacent rows (0 and 2) sharing the same ring/pool must fall back safely.
+            {
+                const int n_rows = 3;
+                auto kraw = values(size_t(n_rows) * size_t(idx_dim), 0.7f);
+                Buffer dkraw(kraw);
+                auto init_r0 = values(size_t(ring_slots) * size_t(idx_dim), 0.5f);
+                auto init_r1 = values(size_t(ring_slots) * size_t(idx_dim), 0.4f);
+                auto init_p = values(size_t(max_blocks) * size_t(idx_dim), 0.1f);
+                Buffer rb0(init_r0), pb0(init_p), rb1(init_r1), pb1(init_p);
+                Buffer rr0(init_r0), pr0(init_p), rr1(init_r1), pr1(init_p);
+                const long long h_at[6] = {2, 12, 3, 13, 3, 13};
+                Buffer dat(sizeof(h_at));
+                dat.put(h_at, sizeof(h_at));
+
+                p::Q4IdxSeqs seqs{};
+                seqs.raw_ring[0] = rb0.as(); seqs.pool[0] = pb0.as();
+                seqs.raw_ring[1] = rb1.as(); seqs.pool[1] = pb1.as();
+                seqs.raw_ring[2] = rb0.as(); seqs.pool[2] = pb0.as();
+                p::q4_idx_store_pool_seqs(dkraw.as(), dwn.as(), seqs, static_cast<const long long*>(dat.ptr),
+                                          idx_dim, idx_block, n_rot, theta_scale, sections, n_rows, eps, s);
+                p::q4_idx_store_pool(dkraw.as() + 0 * idx_dim, dwn.as(), rr0.as(), pr0.as(),
+                                     idx_dim, idx_block, n_rot, theta_scale, sections, 0, 0, 1, eps, s,
+                                     static_cast<const long long*>(dat.ptr) + 0, nullptr);
+                p::q4_idx_store_pool(dkraw.as() + 1 * idx_dim, dwn.as(), rr1.as(), pr1.as(),
+                                     idx_dim, idx_block, n_rot, theta_scale, sections, 0, 0, 1, eps, s,
+                                     static_cast<const long long*>(dat.ptr) + 2, nullptr);
+                p::q4_idx_store_pool(dkraw.as() + 2 * idx_dim, dwn.as(), rr0.as(), pr0.as(),
+                                     idx_dim, idx_block, n_rot, theta_scale, sections, 0, 0, 1, eps, s,
+                                     static_cast<const long long*>(dat.ptr) + 4, nullptr);
+                ck(g::stream_synchronize(s));
+                char lbl[128];
+                std::snprintf(lbl, sizeof(lbl), "idx_store_seqs alias fallback dim=%d ring0", idx_dim);
+                bad += compare(rb0.read(size_t(ring_slots) * idx_dim), rr0.read(size_t(ring_slots) * idx_dim), lbl, 1e-6f);
+                std::snprintf(lbl, sizeof(lbl), "idx_store_seqs alias fallback dim=%d pool0", idx_dim);
+                bad += compare(pb0.read(size_t(max_blocks) * idx_dim), pr0.read(size_t(max_blocks) * idx_dim), lbl, 1e-5f);
+            }
+        }
+    }
+
+    return bad;
+}
+
 }  // namespace
 
 int main() {
@@ -2683,6 +3496,8 @@ int main() {
     bad += test_lin_mixed_paths(s);
     bad += test_batch_mtp_kernels(s);
     bad += test_snap16_parity(s);
+    bad += test_stage_b_wide_batch(s);
+    bad += test_stage_c_parity(s);
     ck(g::stream_destroy(s));
     if (bad) std::printf("FAIL: %d total mismatches\n", bad);
     else std::printf("PASS: all Qwen4 Metal parity checks\n");

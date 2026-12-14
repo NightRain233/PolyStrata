@@ -189,7 +189,7 @@ struct Q4GrMoeCombine {
 };
 
 #if defined(STRATA_GPU_METAL)
-/// Multi-sequence fused Qwen4 GDN decode path for Engine::step() (1..16 sequences, s_dim == 128):
+/// Multi-sequence fused Qwen4 GDN decode path for Engine::step() (1..32 sequences, s_dim == 128):
 /// replaces 2x q4_split_2d + per-sequence conv4_silu/gdn_step_sigmoid + separate Q8_1 quantization (3 launches total).
 /// When out_xq != nullptr (requires v_heads * s_dim % 32 == 0), writes Q8_1 blocks of `out` into out_xq for B.wo.
 void q4_gdn_decode_fused_seqs(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
@@ -253,6 +253,25 @@ bool q4_gr_fused_read(int w_down_type, const void* w_down,
 void q4_router_plus_shgate(const void* w_gate, bool gate_is_bf16, const float* w_sh_gate,
                            const float* xn, float* rl_out, float* sg_out,
                            int n_embd, int n_expert, int rows, void* stream);
+
+struct Q4MetalKvSeqs {
+    static constexpr int kMax = 32;
+    int n_rows = 0;
+    int is_q8 = 0;
+    void* k_data[kMax] = {};
+    void* k_scales[kMax] = {};
+    void* v_data[kMax] = {};
+    void* v_scales[kMax] = {};
+};
+
+/// Single-launch multi-sequence K+V scatter store on Metal (Q8_0 or FP16, up to 32 rows).
+void q4_kv_store_seqs_metal(const float* k, const float* v, const Q4MetalKvSeqs& seqs, const long long* at,
+                            int kv_elems, void* stream);
+
+/// Single-launch multi-sequence vectorized GQA-4 split-K attention (head_dim == 256) + fused sigmoid gate & Q8_1 quant.
+bool q4_attend_seqs_256_metal(const float* q, const Q4MetalKvSeqs& seqs, const long long* at, int max_room,
+                              float* out, const float* qg, void* q8_out, int n_head, int n_kv, float scale,
+                              void* stream);
 #else
 // ---- 6. CUDA/HIP Fused MoE & GR Acceleration Kernels ----
 

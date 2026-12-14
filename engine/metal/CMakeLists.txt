@@ -367,6 +367,30 @@ if(STRATA_METAL_POLY)
     set_tests_properties(poly_recurrent_parity_chunk_jt16 PROPERTIES
       LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120
       ENVIRONMENT "STRATA_METAL_GDN_CHUNK=1;STRATA_METAL_GDN_CHUNK_JT=16")
+    add_test(NAME poly_mv_parity_mulr16_off COMMAND poly_mv_parity)
+    set_tests_properties(poly_mv_parity_mulr16_off PROPERTIES
+      LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120
+      ENVIRONMENT "STRATA_METAL_MULR16=0")
+    add_test(NAME poly_mv_parity_mulr16_on COMMAND poly_mv_parity)
+    set_tests_properties(poly_mv_parity_mulr16_on PROPERTIES
+      LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120
+      ENVIRONMENT "STRATA_METAL_MULR16=1")
+    add_test(NAME poly_mv_parity_mulr16_all COMMAND poly_mv_parity)
+    set_tests_properties(poly_mv_parity_mulr16_all PROPERTIES
+      LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120
+      ENVIRONMENT "STRATA_METAL_MULR16=all")
+    add_test(NAME poly_mv_parity_iq3_mma COMMAND poly_mv_parity)
+    set_tests_properties(poly_mv_parity_iq3_mma PROPERTIES
+      LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 180
+      ENVIRONMENT "STRATA_METAL_IQ3_MMA=1;STRATA_METAL_MULR16=all")
+    add_test(NAME poly_mv_parity_q8_ks4 COMMAND poly_mv_parity)
+    set_tests_properties(poly_mv_parity_q8_ks4 PROPERTIES
+      LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 180
+      ENVIRONMENT "STRATA_METAL_Q8_KS4=1;STRATA_METAL_MULR16=all;STRATA_METAL_IQ3_MMA=1")
+    add_test(NAME poly_qwen4_parity_stagec COMMAND poly_qwen4_parity)
+    set_tests_properties(poly_qwen4_parity_stagec PROPERTIES
+      LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 180
+      ENVIRONMENT "STRATA_METAL_GR_R16=1;STRATA_METAL_BATCH_IDX_SEQS=1")
   endif()
   add_executable(poly_mpp_prefill_parity poly_tests/mpp_prefill_parity.cpp)
   target_include_directories(poly_mpp_prefill_parity PRIVATE ${S}/poly ${_strata_ggml_root}/ggml/include)
