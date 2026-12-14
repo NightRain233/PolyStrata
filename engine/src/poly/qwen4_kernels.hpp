@@ -749,7 +749,7 @@ void q4_gdn_decode_fused_seqs(const float* qkv_gate, const float* beta_alpha, co
                               float eps, void* stream);
 #else
 struct Q4MetalKvSeqs {
-    static constexpr int kMax = 16;
+    static constexpr int kMax = 32;
     int n_rows = 0;
     int is_q8 = 0;
     void* k_data[kMax] = {};
@@ -758,7 +758,7 @@ struct Q4MetalKvSeqs {
     void* v_scales[kMax] = {};
 };
 
-/// Single-launch multi-sequence K+V scatter store on Metal (Q8_0 or FP16, up to 16 rows).
+/// Single-launch multi-sequence K+V scatter store on Metal (Q8_0 or FP16, up to 32 rows).
 void q4_kv_store_seqs_metal(const float* k, const float* v, const Q4MetalKvSeqs& seqs, const long long* at,
                             int kv_elems, void* stream);
 

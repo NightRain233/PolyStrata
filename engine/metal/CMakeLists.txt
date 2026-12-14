@@ -384,6 +384,22 @@ if(STRATA_METAL_POLY)
     set_tests_properties(poly_mv_parity_m5_decode PROPERTIES
       LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120
       ENVIRONMENT "STRATA_METAL_M5_DECODE=1")
+    add_test(NAME poly_mv_parity_mulr16_off COMMAND poly_mv_parity)
+    set_tests_properties(poly_mv_parity_mulr16_off PROPERTIES
+      LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120
+      ENVIRONMENT "STRATA_METAL_MULR16=0")
+    add_test(NAME poly_mv_parity_mulr16_on COMMAND poly_mv_parity)
+    set_tests_properties(poly_mv_parity_mulr16_on PROPERTIES
+      LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120
+      ENVIRONMENT "STRATA_METAL_MULR16=1")
+    add_test(NAME poly_mv_parity_mulr16_all COMMAND poly_mv_parity)
+    set_tests_properties(poly_mv_parity_mulr16_all PROPERTIES
+      LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120
+      ENVIRONMENT "STRATA_METAL_MULR16=all")
+    add_test(NAME poly_mv_parity_iq3_mma COMMAND poly_mv_parity)
+    set_tests_properties(poly_mv_parity_iq3_mma PROPERTIES
+      LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 180
+      ENVIRONMENT "STRATA_METAL_IQ3_MMA=1;STRATA_METAL_MULR16=all")
     add_test(NAME poly_qwen4_parity_m5_decode COMMAND poly_qwen4_parity)
     set_tests_properties(poly_qwen4_parity_m5_decode PROPERTIES
       LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120

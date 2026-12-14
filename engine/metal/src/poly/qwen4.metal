@@ -19,11 +19,11 @@ static_assert(sizeof(Q4Args) == 232, "Q4Args size mismatch");
 
 struct Q4GdnSeqsArgs {
     device void* p[10];
-    device void* state[16];
-    device void* snap[16];
+    device void* state[32];
+    device void* snap[32];
     ulong stride;
-    int first[16];
-    int rows[16];
+    int first[32];
+    int rows[32];
     int s_dim;
     int v_heads;
     int k_heads;
@@ -33,7 +33,7 @@ struct Q4GdnSeqsArgs {
     float eps;
     int snap_fmt;
 };
-static_assert(sizeof(Q4GdnSeqsArgs) == 504, "Q4GdnSeqsArgs size mismatch");
+static_assert(sizeof(Q4GdnSeqsArgs) == 888, "Q4GdnSeqsArgs size mismatch");
 
 constant int kIdxRawRing = 32;
 constant int kQsaChunk = 64;
@@ -1925,7 +1925,7 @@ kernel void q4_gdn_out_sigmoid_quant_kernel(constant Q4Args& a [[buffer(0)]],
 template [[host_name("q4_gdn_out_sigmoid_quant_0")]] kernel decltype(q4_gdn_out_sigmoid_quant_kernel<false>) q4_gdn_out_sigmoid_quant_kernel<false>;
 template [[host_name("q4_gdn_out_sigmoid_quant_1")]] kernel decltype(q4_gdn_out_sigmoid_quant_kernel<true>) q4_gdn_out_sigmoid_quant_kernel<true>;
 
-// Multi-sequence fused GDN decode kernels (Engine::step(), up to 16 sequences, s_dim == 128).
+// Multi-sequence fused GDN decode kernels (Engine::step(), up to 32 sequences, s_dim == 128).
 // Kernel 1: Conv4+SiLU + Q/K L2 norm per sequence + alpha/beta gates across all total_rows.
 // Grid: {conv_heads + 1, n_seqs, 1}, Threads: 128.
 kernel void q4_gdn_conv_l2_gates_seqs_kernel(constant Q4GdnSeqsArgs& a [[buffer(0)]],
@@ -2025,7 +2025,7 @@ kernel void q4_gdn_conv_l2_gates_seqs_kernel(constant Q4GdnSeqsArgs& a [[buffer(
     st[2] = s2;
 }
 
-// Kernel 2: Register-resident state update for up to 16 sequences (4 columns = 128 threads per TG).
+// Kernel 2: Register-resident state update for up to 32 sequences (4 columns = 128 threads per TG).
 // Grid: {v_heads * 32, n_seqs, 1}, Threads: 128.
 kernel void q4_gdn_state_reg_128_seqs_kernel(constant Q4GdnSeqsArgs& a [[buffer(0)]],
                                              uint2 group [[threadgroup_position_in_grid]],
@@ -4237,13 +4237,14 @@ Q4_GR_FUSED_UP_MMA_INST(q4_K, 12)
 
 struct Q4KvSeqsArgs {
     device void* p[6];        // [0]: k/q, [1]: v/qg, [2]: at, [3]: scratch, [4]: out, [5]: q8_out
-    device void* k_data[16];
-    device void* k_scales[16];
-    device void* v_data[16];
-    device void* v_scales[16];
+    device void* k_data[32];
+    device void* k_scales[32];
+    device void* v_data[32];
+    device void* v_scales[32];
     int n_rows, kv_elems, n_head, n_kv, splits, is_q8;
     float scale, pad;
 };
+static_assert(sizeof(Q4KvSeqsArgs) == 1104, "Q4KvSeqsArgs size mismatch");
 
 // Grid: {kv_elems / 32, n_rows, 2} (z=0: K, z=1: V), Threads: 32.
 kernel void q4_kv_store_seqs_kernel(constant Q4KvSeqsArgs& a [[buffer(0)]],

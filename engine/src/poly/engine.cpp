@@ -10914,17 +10914,33 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
     if (wide_mmvq::enabled() && wide_mmvq::run((int) w.type, w.p, xq, y, w.n_in, w.n_out, n, st_))
         return;
 #endif
-    // a launch takes up to 8 tokens, and each comes out as it would alone
+    // a launch takes up to 8 tokens (16 where Apple10's 16-row kernels take the matrix), and each comes out as it
+    // would alone
     const size_t token = kernels::native_q8_1_bytes(w.n_in);
-    for (int at = 0; at < n; at += 8)
+#if defined(STRATA_GPU_METAL)
+    const int step = kernels::native_mmvq_max_rows((int) w.type, w.n_in, w.n_out);
+#else
+    const int step = 8;
+#endif
+    for (int at = 0; at < n; at += step)
         kernels::native_mmvq((int) w.type, w.p, (const uint8_t*) xq + (size_t) at * token,
-                             y + (size_t) at * w.n_out, w.n_in, w.n_out, std::min(8, n - at), st_);
+                             y + (size_t) at * w.n_out, w.n_in, w.n_out, std::min(step, n - at), st_);
 }
 
 void Engine::router_scores(const Layer& L, int n) { lin(L.gate_inp, xn_, rl_, n, xq_); }
 
 int Engine::moe_stage_min_rows() const {
 #if defined(STRATA_GPU_METAL)
+    // Opt-in zero-sync moe_card() for concurrent batch steps up to n=32 (e.g. batch=16 --batch-mtp): keeps
+    // 32*8 <= 256 routed expert slots on GPU (STRATA_METAL_DEDUP_256 + k1g_mma) instead of host-synced moe_rows().
+    static const bool step_moe_card = [] {
+        const char* v = std::getenv("STRATA_METAL_STEP_MOE_CARD");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    if (step_moe_card && in_step_ && all_cached() && n_used_ <= 8 &&
+        n_used_ * 32 <= card_rows() && buf_rows_ >= 32) {
+        return 33;
+    }
     // Partial-cache Metal prompts of 17..31 tokens are above kMetalBellMaxRows (16) and below kStageRows (32),
     // which otherwise bypasses both the GPU doorbell and batched moe_rows() into pure CPU Engine::moe().
     // Keep kStageRows when all_cached() (already 100% GPU with zero CPU cliff, preserving moe_card parity)
@@ -18720,7 +18736,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
         pool_reseed();
     }
 #endif
-    const bool card = R < kStageRows && card_moe(R);
+    const bool card = R < moe_stage_min_rows() && card_moe(R);
     // a token alone is routed on the card (the doorbell, bell_on()), so the rows the host takes are too (below)
     const bool like_alone = R > 1 && R < kStageRows && !guesses && picks_like_alone();
     if (!card && like_alone && (opt_.cache_bias > 0.f || opt_.consensus_bias > 0.f)) (void) card_moe(1);

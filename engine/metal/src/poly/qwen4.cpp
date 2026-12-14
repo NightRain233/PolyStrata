@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -33,11 +34,11 @@ static_assert(sizeof(Q4Args) == 232);
 
 struct Q4GdnSeqsArgs {
     const void* p[10]{};
-    const void* state[16]{};
-    const void* snap[16]{};
+    const void* state[32]{};
+    const void* snap[32]{};
     uint64_t stride = 0;
-    int first[16]{};
-    int rows[16]{};
+    int first[32]{};
+    int rows[32]{};
     int s_dim = 0;
     int v_heads = 0;
     int k_heads = 0;
@@ -47,7 +48,7 @@ struct Q4GdnSeqsArgs {
     float eps = 0.0f;
     int snap_fmt = 0;
 };
-static_assert(sizeof(Q4GdnSeqsArgs) == 504);
+static_assert(sizeof(Q4GdnSeqsArgs) == 888);
 
 inline uint32_t grid_div(size_t n, uint32_t per) {
     return uint32_t((n + size_t(per) - 1) / size_t(per));
@@ -734,8 +735,8 @@ void q4_gdn_decode_fused_seqs(const float* qkv_gate, const float* beta_alpha, co
     if (s_dim != 128)
         throw std::invalid_argument("q4_gdn_decode_fused_seqs: requires s_dim == 128");
     const int n_seqs = conv.n;
-    if (n_seqs < 1 || n_seqs > 16 || delta.n != n_seqs)
-        throw std::invalid_argument("q4_gdn_decode_fused_seqs: requires 1..16 sequences with matching conv/delta counts");
+    if (n_seqs < 1 || n_seqs > 32 || delta.n != n_seqs)
+        throw std::invalid_argument("q4_gdn_decode_fused_seqs: requires 1..32 sequences with matching conv/delta counts");
     const int conv_heads = 2 * k_heads + v_heads;
     const int conv_dim = conv_heads * s_dim;
     const int d_inner = v_heads * s_dim;
@@ -799,9 +800,9 @@ void q4_gdn_decode_fused_seqs(const float* qkv_gate, const float* beta_alpha, co
                                     10ULL * uint64_t(total_rows) * uint64_t(conv_dim)});
     }
     {
-        const void* r1[42]{};
-        gpu::metal::Access m1[42]{};
-        size_t s1[42]{};
+        const void* r1[80]{};
+        gpu::metal::Access m1[80]{};
+        size_t s1[80]{};
         size_t cnt = 0;
         const auto add = [&](const void* ptr, gpu::metal::Access acc, size_t sz) {
             r1[cnt] = ptr;
@@ -843,9 +844,9 @@ void q4_gdn_decode_fused_seqs(const float* qkv_gate, const float* beta_alpha, co
                                     6ULL * uint64_t(total_rows) * uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim)});
     }
     {
-        const void* r2[38]{};
-        gpu::metal::Access m2[38]{};
-        size_t s2[38]{};
+        const void* r2[80]{};
+        gpu::metal::Access m2[80]{};
+        size_t s2[80]{};
         size_t cnt = 0;
         const auto add = [&](const void* ptr, gpu::metal::Access acc, size_t sz) {
             r2[cnt] = ptr;
@@ -1667,14 +1668,14 @@ namespace {
 
 struct Q4KvSeqsArgs {
     const void* p[6]{};
-    void* k_data[16]{};
-    void* k_scales[16]{};
-    void* v_data[16]{};
-    void* v_scales[16]{};
+    void* k_data[32]{};
+    void* k_scales[32]{};
+    void* v_data[32]{};
+    void* v_scales[32]{};
     int n_rows = 0, kv_elems = 0, n_head = 0, n_kv = 0, splits = 1, is_q8 = 0;
     float scale = 0.0f, pad = 0.0f;
 };
-static_assert(sizeof(Q4KvSeqsArgs) == 592);
+static_assert(sizeof(Q4KvSeqsArgs) == 1104);
 
 }  // namespace
 
@@ -1690,9 +1691,9 @@ void q4_kv_store_seqs_metal(const float* k, const float* v, const Q4MetalKvSeqs&
     a.kv_elems = kv_elems;
     a.is_q8 = seqs.is_q8;
 
-    const void* refs[68]{};
-    gpu::metal::Access modes[68]{};
-    size_t sizes[68]{};
+    const void* refs[140]{};
+    gpu::metal::Access modes[140]{};
+    size_t sizes[140]{};
     size_t nr = 0;
     const size_t in_b = 4ULL * size_t(seqs.n_rows) * size_t(kv_elems);
     refs[nr] = k; modes[nr] = gpu::metal::Access::R; sizes[nr++] = in_b;
@@ -1726,14 +1727,30 @@ bool q4_attend_seqs_256_metal(const float* q, const Q4MetalKvSeqs& seqs, const l
     if (seqs.n_rows <= 0 || seqs.n_rows > Q4MetalKvSeqs::kMax || n_kv <= 0 || (n_head % n_kv) != 0) return false;
     if (!q || !at || (!out && !q8_out)) return false;
 
-    static void* scratch = nullptr;
-    static bool tried = false;
+    struct Q4AttendSeqsScratch {
+        std::mutex mu;
+        void* buf = nullptr;
+        bool tried = false;
+        ~Q4AttendSeqsScratch() {
+            if (buf) {
+                gpu::device_synchronize();
+                gpu::free_device(buf);
+            }
+        }
+        void* get(size_t bytes) {
+            std::lock_guard<std::mutex> lk(mu);
+            if (!tried) {
+                tried = true;
+                if (gpu::malloc_device_raw(&buf, bytes) != gpu::kSuccess) buf = nullptr;
+            }
+            return buf;
+        }
+    };
+    static Q4AttendSeqsScratch scratch_store;
     constexpr size_t kSplitFloats = size_t(4) << 20;
-    if (!tried) {
-        tried = true;
-        if (gpu::malloc_device_raw(&scratch, kSplitFloats * 4ULL) != gpu::kSuccess) scratch = nullptr;
-    }
+    void* scratch = scratch_store.get(kSplitFloats * 4ULL);
     if (!scratch) return false;
+    if (size_t(seqs.n_rows) * size_t(n_head) * 258ULL > kSplitFloats) return false;
 
     const int64_t keys = std::max<int64_t>(max_room / 2, 1);
     int splits = 1;
@@ -1764,9 +1781,9 @@ bool q4_attend_seqs_256_metal(const float* q, const Q4MetalKvSeqs& seqs, const l
     a.is_q8 = seqs.is_q8;
     a.scale = scale;
 
-    const void* refs1[70]{};
-    gpu::metal::Access modes1[70]{};
-    size_t sizes1[70]{};
+    const void* refs1[140]{};
+    gpu::metal::Access modes1[140]{};
+    size_t sizes1[140]{};
     size_t nr1 = 0;
     const size_t q_b = 4ULL * size_t(seqs.n_rows) * size_t(n_head) * 256ULL;
     const size_t at_b = 16ULL * size_t(seqs.n_rows);
