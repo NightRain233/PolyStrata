@@ -22878,6 +22878,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_DQ_CACHE_I8",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/quantized.cpp",
+     "line": 240,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Cache INT8 dequantized dense weights (W_i8 + scales) inside LayerDqCache when STRATA_METAL_DQ_CACHE=1 and STRATA_METAL_DENSE_I8 is active (0/1/false/true/off/on, default 1; fail-fast validated).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_DQ_CACHE_MIB",
    "backends": [
     "metal"
@@ -25072,6 +25100,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_MOE_AGG_WINDOW",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 8495,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Maximum token aggregation window per layer for --moe-agg in strata-poly (default 8192; auto picks 16384 on >=64 GiB RAM else 8192, or explicit multiple of 1024 in 4096..32768; fail-fast validated).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_MOE_DQ_MIN_ROWS",
    "backends": [
     "metal"
@@ -25096,6 +25152,90 @@
    "status": "opt-in",
    "owner": "metal/poly",
    "note": "Opt-in minimum per-expert row threshold (>= 0, default 0 = off; non-zero values clamp to effective minimum 128 matching kDqRows) in moe_rows_agg() to dispatch packed sub-batch experts via Mmq::mul single-dequant (poly_dq + poly_gemm). Default off.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_MOE_I8",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/moe_i8.cpp",
+     "line": 35,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in batched multi-expert INT8 MoE path for --moe-agg on Apple10 Metal 4 Neural Accelerators (0/off/false/no=off [default], 1/on/true/row=per-row INT8 gu+down, gu=per-row INT8 gu only, k256=per-row gu + K=256-block down; fail-fast validated).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_MOE_I8_FORCE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/moe_i8.cpp",
+     "line": 65,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "metal/poly",
+   "note": "1/on/true/yes: bypasses the Apple10 device gate for STRATA_METAL_MOE_I8 on non-Apple10 Metal 4 GPUs (testing/benchmarking only; default 0; fail-fast validated).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_MOE_I8_MIN_ROWS",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/moe_i8.cpp",
+     "line": 51,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Minimum per-expert row threshold (>= 0, default 128; non-zero clamped >= 64, 0 disables Pass-2 hot-expert splitting) for opt-in STRATA_METAL_MOE_I8 in moe_rows_agg() (fail-fast validated).",
    "retire_after": "",
    "retired_in": ""
   },

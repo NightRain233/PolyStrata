@@ -1898,7 +1898,7 @@ int main(){
                 if (had) setenv(name, prev.c_str(), 1);
                 else unsetenv(name);
             }
-        } r_en("STRATA_METAL_DQ_CACHE"), r_mib("STRATA_METAL_DQ_CACHE_MIB");
+        } r_en("STRATA_METAL_DQ_CACHE"), r_mib("STRATA_METAL_DQ_CACHE_MIB"), r_i8("STRATA_METAL_DQ_CACHE_I8");
 
         g::metal::set_optimize(true);
         p::metal_detail::allow_mm_rows(true);
@@ -1913,6 +1913,12 @@ int main(){
         threw = false;
         try { p::dq_cache_validate_env(); } catch (const std::exception&) { threw = true; }
         if (!threw) { std::printf("FAIL: invalid STRATA_METAL_DQ_CACHE_MIB did not throw\n"); ++bad; }
+        setenv("STRATA_METAL_DQ_CACHE_MIB", "16", 1);
+        setenv("STRATA_METAL_DQ_CACHE_I8", "maybe", 1);
+        threw = false;
+        try { p::dq_cache_validate_env(); } catch (const std::exception&) { threw = true; }
+        if (!threw) { std::printf("FAIL: invalid STRATA_METAL_DQ_CACHE_I8 did not throw\n"); ++bad; }
+        unsetenv("STRATA_METAL_DQ_CACHE_I8");
 
         setenv("STRATA_METAL_DQ_CACHE", "1", 1);
         setenv("STRATA_METAL_DQ_CACHE_MIB", "16", 1);

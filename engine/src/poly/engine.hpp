@@ -608,6 +608,8 @@ public:
     static int metal_ring_half_for_layer(size_t half_bytes, size_t step, size_t down) noexcept;
 #if defined(STRATA_GPU_METAL)
     static bool parse_metal_bool_env(const char* raw, const char* name);
+    static int parse_metal_moe_agg_window_env(const char* raw, uint64_t total_ram_bytes);
+    static int parse_metal_moe_agg_window_env(const char* raw);
 #endif
 
     /// Whether the architecture reads pictures.
@@ -1630,6 +1632,7 @@ protected:
     void metal_stage_clear_halves();
     void metal_stage_stop();
     static constexpr int kMaxAggWindow = 8192;
+    int agg_max_window() const noexcept { return metal_moe_agg_window_; }
     void ensure_agg_buffers(int win_rows, int tail_floats);
     void ensure_agg_cpu_buffer(int win_rows);
     void free_agg_buffers() noexcept;
@@ -2446,6 +2449,7 @@ protected:
     bool mstage_need_ev_free_ = false;            ///< main thread only: non-ring moe_rows() used stage_ since last sync
     int read_next_moe_il_ = -1;                   ///< main thread only: next MoE layer for cross-layer pre-staging on last pack
     int metal_moe_dq_min_rows_ = 0;               ///< opt-in STRATA_METAL_MOE_DQ_MIN_ROWS (>= 0, default 0 = off)
+    int metal_moe_agg_window_ = kMaxAggWindow;    ///< opt-in STRATA_METAL_MOE_AGG_WINDOW (default 8192; auto or 4096..32768 step 1024)
     size_t metal_stage_fit_cap_ = 0;              ///< balanced Metal arena/4 cap computed in fill_expert_cache() for --stage-fit
     bool metal_zero_copy_res_ = false;            ///< opt-in STRATA_METAL_ZERO_COPY_RES=1 (zero-copy UMA residuals in read())
     std::vector<StageCopyItem> mstage_order_;     ///< mstage_thread_ only: scratch sort order for metal_stage_copy()

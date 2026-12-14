@@ -190,6 +190,38 @@ void test_parse_metal_bool_env() {
         CHECK(threw);
     }
 }
+
+void test_parse_metal_moe_agg_window_env() {
+    constexpr uint64_t kGiB = uint64_t(1) << 30;
+    CHECK(Engine::parse_metal_moe_agg_window_env(nullptr, 16 * kGiB) == 8192);
+    CHECK(Engine::parse_metal_moe_agg_window_env("", 256 * kGiB) == 8192);
+    // auto: 8192 on < 64 GiB (or unknown 0), 16384 on >= 64 GiB
+    for (const char* auto_s : {"auto", "AUTO", "Auto"}) {
+        CHECK(Engine::parse_metal_moe_agg_window_env(auto_s, 0) == 8192);
+        CHECK(Engine::parse_metal_moe_agg_window_env(auto_s, 16 * kGiB) == 8192);
+        CHECK(Engine::parse_metal_moe_agg_window_env(auto_s, 32 * kGiB) == 8192);
+        CHECK(Engine::parse_metal_moe_agg_window_env(auto_s, 64 * kGiB - 1) == 8192);
+        CHECK(Engine::parse_metal_moe_agg_window_env(auto_s, 64 * kGiB) == 16384);
+        CHECK(Engine::parse_metal_moe_agg_window_env(auto_s, 256 * kGiB) == 16384);
+    }
+    // Valid explicit multiples of 1024 in [4096, 32768]
+    for (const auto& [s, want] : {std::pair{"4096", 4096}, std::pair{"5120", 5120}, std::pair{"8192", 8192},
+                                  std::pair{"16384", 16384}, std::pair{"32768", 32768}}) {
+        CHECK(Engine::parse_metal_moe_agg_window_env(s, 16 * kGiB) == want);
+        CHECK(Engine::parse_metal_moe_agg_window_env(s, 256 * kGiB) == want);
+    }
+    // Invalid values must fail fast
+    for (const char* bad : {"0", "-8192", "1024", "3072", "4095", "4097", "8000", "33792", "65536",
+                            "99999999999999999999", "maybe", " 8192", "8192 ", "+8192", "8192x"}) {
+        bool threw = false;
+        try {
+            (void) Engine::parse_metal_moe_agg_window_env(bad, 64 * kGiB);
+        } catch (const std::runtime_error& e) {
+            threw = std::string(e.what()).find("STRATA_METAL_MOE_AGG_WINDOW") != std::string::npos;
+        }
+        CHECK(threw);
+    }
+}
 #endif
 
 }   // namespace
@@ -200,6 +232,7 @@ int main() {
     test_per_layer_ring_plan();
 #if defined(STRATA_GPU_METAL)
     test_parse_metal_bool_env();
+    test_parse_metal_moe_agg_window_env();
 #endif
     if (g_fail != 0) {
         std::fprintf(stderr, "stage_fit_test: %d checks failed\n", g_fail);

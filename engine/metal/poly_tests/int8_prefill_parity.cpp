@@ -1244,7 +1244,279 @@ int main() {
         p::metal_detail::set_gemm_auto_tile_mode(-1, false);
     }
 
+    // 12. INT8 LayerDqCache (STRATA_METAL_DQ_CACHE=1 + STRATA_METAL_DQ_CACHE_I8):
+    //     HIT/MISS/pause/resume/begin_layer WAR reuse, simultaneous W_i8 + X_i8 HIT coexistence,
+    //     fmt separation vs FP16 entry on same W, ablation toggle & env override, and dq_store_ensure helper.
+    {
+        struct EnvRestore {
+            const char* name;
+            std::string prev;
+            bool had;
+            explicit EnvRestore(const char* n) : name(n), had(std::getenv(n) != nullptr) {
+                if (had) prev = std::getenv(n);
+            }
+            ~EnvRestore() {
+                if (had) setenv(name, prev.c_str(), 1);
+                else unsetenv(name);
+            }
+        } r_en("STRATA_METAL_DQ_CACHE"), r_mib("STRATA_METAL_DQ_CACHE_MIB"), r_i8("STRATA_METAL_DQ_CACHE_I8");
+
+        // Shared dq_store_ensure / dq_store_max_bytes helper checks
+        const size_t max_dq = p::metal_detail::dq_store_max_bytes();
+        if (max_dq != (size_t(64) << 20) ||
+            p::metal_detail::dq_store_ensure(0) != nullptr ||
+            p::metal_detail::dq_store_ensure(max_dq + 1) != nullptr ||
+            p::metal_detail::dq_store_ensure(4096) == nullptr) {
+            std::printf("FAIL dq_store_ensure / dq_store_max_bytes check (max=%zu)\n", max_dq);
+            ++bad;
+        } else {
+            std::printf("PASS dq_store_ensure / dq_store_max_bytes (%zu MiB)\n", max_dq >> 20);
+        }
+
+        // Fail-fast on invalid STRATA_METAL_DQ_CACHE_I8
+        setenv("STRATA_METAL_DQ_CACHE", "1", 1);
+        setenv("STRATA_METAL_DQ_CACHE_MIB", "16", 1);
+        setenv("STRATA_METAL_DQ_CACHE_I8", "maybe", 1);
+        bool threw = false;
+        try { p::dq_cache_validate_env(); } catch (const std::exception&) { threw = true; }
+        if (!threw) {
+            std::printf("FAIL: invalid STRATA_METAL_DQ_CACHE_I8 did not throw\n");
+            ++bad;
+        } else {
+            std::printf("PASS invalid STRATA_METAL_DQ_CACHE_I8 fail-fast\n");
+        }
+        unsetenv("STRATA_METAL_DQ_CACHE_I8");
+        p::dq_cache_validate_env();
+
+        const int cm = 128, cn = 512, ck_dim = 1024;
+        auto x1 = rand_values(size_t(cm) * size_t(ck_dim), 0.7f, 0x1201ULL);
+        auto x2 = rand_values(size_t(cm) * size_t(ck_dim), 0.8f, 0x1202ULL);
+        for (float& v : x2) v = -v * 1.15f + 0.1f;
+        auto qm1 = make_quant_matrix(12, cn, ck_dim, rand_values(size_t(cn) * size_t(ck_dim), 0.5f, 0x1203ULL));
+        auto qm2 = make_quant_matrix(8,  cn, ck_dim, rand_values(size_t(cn) * size_t(ck_dim), 0.5f, 0x1204ULL));
+
+        Buffer dw1(qm1.packed.size()), dw2(qm2.packed.size());
+        dw1.put(qm1.packed.data(), qm1.packed.size());
+        dw2.put(qm2.packed.data(), qm2.packed.size());
+        Buffer dx1(x1), dx2(x2);
+        Buffer qx1(p::Mmq::q8_bytes(cm, ck_dim)), qx2(p::Mmq::q8_bytes(cm, ck_dim));
+        p::Mmq::quantize(dx1.as(), nullptr, qx1.ptr, 12, ck_dim, ck_dim, cm, stream);
+        p::Mmq::quantize(dx2.as(), nullptr, qx2.ptr, 12, ck_dim, ck_dim, cm, stream);
+        ck(g::stream_synchronize(stream));
+
+        // FP16 uncached reference for fmt separation check
+        Buffer y_tmp(size_t(cm) * size_t(cn) * sizeof(float));
+        p::dq_cache_end_read(stream);
+        p::dq_cache_free(stream);
+        p::metal_detail::set_dense_i8_mode(0, false, -1, -1, -1);
+        mmq.mul(dw1.ptr, 12, cn, ck_dim, 0, 1, qx1.ptr, nullptr, nullptr, cm, cm, y_tmp.as(), cn, stream);
+        ck(g::stream_synchronize(stream));
+        auto ref_fp16_w1_x1 = y_tmp.read(size_t(cm) * size_t(cn));
+
+        for (int mode : {2, 1}) {  // row (fmt=1), then k256 (fmt=2)
+            const char* mtag = (mode == 2) ? "row" : "k256";
+            p::set_dense_i8_x_cache_enabled(true);
+            p::set_dense_i8_x_epoch(0);
+            p::metal_detail::set_dq_cache_i8_enabled_for_test(-1);
+            p::metal_detail::set_dense_i8_mode(mode, true, 1, 512, 0);
+
+            // Uncached INT8 baselines
+            mmq.mul(dw1.ptr, 12, cn, ck_dim, 0, 1, qx1.ptr, nullptr, nullptr, cm, cm, y_tmp.as(), cn, stream);
+            ck(g::stream_synchronize(stream));
+            auto ref_w1_x1 = y_tmp.read(size_t(cm) * size_t(cn));
+
+            mmq.mul(dw1.ptr, 12, cn, ck_dim, 0, 1, qx2.ptr, nullptr, nullptr, cm, cm, y_tmp.as(), cn, stream);
+            ck(g::stream_synchronize(stream));
+            auto ref_w1_x2 = y_tmp.read(size_t(cm) * size_t(cn));
+
+            mmq.mul(dw2.ptr, 8, cn, ck_dim, 0, 1, qx1.ptr, nullptr, nullptr, cm, cm, y_tmp.as(), cn, stream);
+            ck(g::stream_synchronize(stream));
+            auto ref_w2_x1 = y_tmp.read(size_t(cm) * size_t(cn));
+
+            mmq.mul(dw2.ptr, 8, cn, ck_dim, 0, 1, qx2.ptr, nullptr, nullptr, cm, cm, y_tmp.as(), cn, stream);
+            ck(g::stream_synchronize(stream));
+            auto ref_w2_x2 = y_tmp.read(size_t(cm) * size_t(cn));
+
+            unsetenv("STRATA_METAL_DQ_CACHE_I8");
+            p::metal_detail::dq_cache_reset_stats();
+            p::dq_cache_begin_layer(stream);
+
+            Buffer y1(size_t(cm) * size_t(cn) * sizeof(float));
+            Buffer y2(size_t(cm) * size_t(cn) * sizeof(float));
+            Buffer y3(size_t(cm) * size_t(cn) * sizeof(float));
+            Buffer y4(size_t(cm) * size_t(cn) * sizeof(float));
+            Buffer y_fp16_a(size_t(cm) * size_t(cn) * sizeof(float));
+            Buffer y_fp16_b(size_t(cm) * size_t(cn) * sizeof(float));
+            Buffer y_back_i8(size_t(cm) * size_t(cn) * sizeof(float));
+            Buffer y_pause(size_t(cm) * size_t(cn) * sizeof(float));
+            Buffer y_resume(size_t(cm) * size_t(cn) * sizeof(float));
+            Buffer y_layer1(size_t(cm) * size_t(cn) * sizeof(float));
+            Buffer y_ablate_hook(size_t(cm) * size_t(cn) * sizeof(float));
+            Buffer y_ablate_env(size_t(cm) * size_t(cn) * sizeof(float));
+
+            // (a) Pack 0 (MISS) + Pack 1 (HIT) on dw1
+            mmq.mul(dw1.ptr, 12, cn, ck_dim, 0, 1, qx1.ptr, nullptr, nullptr, cm, cm, y1.as(), cn, stream);
+            mmq.mul(dw1.ptr, 12, cn, ck_dim, 0, 1, qx2.ptr, nullptr, nullptr, cm, cm, y2.as(), cn, stream);
+            auto st_a = p::metal_detail::dq_cache_stats();
+            if (st_a.misses != 1 || st_a.hits != 1) {
+                std::printf("FAIL dq_cache_i8(%s) pack0/1 expected misses=1 hits=1, got %llu/%llu\n",
+                            mtag, (unsigned long long) st_a.misses, (unsigned long long) st_a.hits);
+                ++bad;
+            }
+
+            // (b) Coexistence with DenseI8XCache: BOTH W_i8 (LayerDqCache) AND X_i8 (dq_store) HIT simultaneously!
+            const uint64_t xh0 = p::metal_detail::dense_i8_x_cache_hits();
+            const uint64_t xm0 = p::metal_detail::dense_i8_x_cache_misses();
+            {
+                p::DenseI8EpochScope sc(900 + uint64_t(mode));
+                mmq.mul(dw2.ptr, 8,  cn, ck_dim, 0, 1, qx1.ptr, nullptr, nullptr, cm, cm, y3.as(), cn, stream);
+                mmq.mul(dw1.ptr, 12, cn, ck_dim, 0, 1, qx1.ptr, nullptr, nullptr, cm, cm, y4.as(), cn, stream);
+            }
+            auto st_b = p::metal_detail::dq_cache_stats();
+            const uint64_t xh1 = p::metal_detail::dense_i8_x_cache_hits();
+            const uint64_t xm1 = p::metal_detail::dense_i8_x_cache_misses();
+            if (st_b.misses != 2 || st_b.hits != 2 || xh1 != xh0 + 1 || xm1 != xm0 + 1) {
+                std::printf("FAIL dq_cache_i8(%s) + xcache coexistence: dq=%llu/%llu (exp 2/2) x=%llu/%llu (exp +1/+1)\n",
+                            mtag, (unsigned long long) st_b.misses, (unsigned long long) st_b.hits,
+                            (unsigned long long) (xh1 - xh0), (unsigned long long) (xm1 - xm0));
+                ++bad;
+            }
+
+            // (c) fmt separation vs FP16 entry on SAME weight pointer dw1
+            p::metal_detail::set_dense_i8_mode(0, false, -1, -1, -1);
+            mmq.mul(dw1.ptr, 12, cn, ck_dim, 0, 1, qx1.ptr, nullptr, nullptr, cm, cm, y_fp16_a.as(), cn, stream);
+            mmq.mul(dw1.ptr, 12, cn, ck_dim, 0, 1, qx1.ptr, nullptr, nullptr, cm, cm, y_fp16_b.as(), cn, stream);
+            auto st_c1 = p::metal_detail::dq_cache_stats();
+            if (st_c1.misses != 3 || st_c1.hits != 3) {
+                std::printf("FAIL dq_cache_i8(%s) fmt=0 separation expected misses=3 hits=3, got %llu/%llu\n",
+                            mtag, (unsigned long long) st_c1.misses, (unsigned long long) st_c1.hits);
+                ++bad;
+            }
+            p::metal_detail::set_dense_i8_mode(mode, true, 1, 512, 0);
+            mmq.mul(dw1.ptr, 12, cn, ck_dim, 0, 1, qx2.ptr, nullptr, nullptr, cm, cm, y_back_i8.as(), cn, stream);
+            auto st_c2 = p::metal_detail::dq_cache_stats();
+            if (st_c2.misses != 3 || st_c2.hits != 4) {
+                std::printf("FAIL dq_cache_i8(%s) return-to-i8 HIT expected misses=3 hits=4, got %llu/%llu\n",
+                            mtag, (unsigned long long) st_c2.misses, (unsigned long long) st_c2.hits);
+                ++bad;
+            }
+
+            // (d) Pause / Resume / Next-layer WAR reuse without stream sync
+            p::dq_cache_pause(stream);
+            mmq.mul(dw1.ptr, 12, cn, ck_dim, 0, 1, qx1.ptr, nullptr, nullptr, cm, cm, y_pause.as(), cn, stream);
+            auto st_d1 = p::metal_detail::dq_cache_stats();
+            if (st_d1.misses != 3 || st_d1.hits != 4 || st_d1.active) {
+                std::printf("FAIL dq_cache_i8(%s) pause expected misses=3 hits=4 active=0, got %llu/%llu active=%d\n",
+                            mtag, (unsigned long long) st_d1.misses, (unsigned long long) st_d1.hits, int(st_d1.active));
+                ++bad;
+            }
+            p::dq_cache_resume(stream);
+            mmq.mul(dw1.ptr, 12, cn, ck_dim, 0, 1, qx2.ptr, nullptr, nullptr, cm, cm, y_resume.as(), cn, stream);
+            auto st_d2 = p::metal_detail::dq_cache_stats();
+            if (st_d2.misses != 3 || st_d2.hits != 5 || !st_d2.active) {
+                std::printf("FAIL dq_cache_i8(%s) resume expected misses=3 hits=5 active=1, got %llu/%llu active=%d\n",
+                            mtag, (unsigned long long) st_d2.misses, (unsigned long long) st_d2.hits, int(st_d2.active));
+                ++bad;
+            }
+            p::dq_cache_begin_layer(stream);
+            mmq.mul(dw2.ptr, 8, cn, ck_dim, 0, 1, qx2.ptr, nullptr, nullptr, cm, cm, y_layer1.as(), cn, stream);
+            auto st_d3 = p::metal_detail::dq_cache_stats();
+            if (st_d3.misses != 4 || st_d3.hits != 5) {
+                std::printf("FAIL dq_cache_i8(%s) layer1 expected misses=4 hits=5, got %llu/%llu\n",
+                            mtag, (unsigned long long) st_d3.misses, (unsigned long long) st_d3.hits);
+                ++bad;
+            }
+
+            // (e) Ablation toggle (test hook = 0 and STRATA_METAL_DQ_CACHE_I8=off)
+            p::metal_detail::set_dq_cache_i8_enabled_for_test(0);
+            mmq.mul(dw2.ptr, 8, cn, ck_dim, 0, 1, qx2.ptr, nullptr, nullptr, cm, cm, y_ablate_hook.as(), cn, stream);
+            auto st_e1 = p::metal_detail::dq_cache_stats();
+            if (st_e1.misses != 4 || st_e1.hits != 5) {
+                std::printf("FAIL dq_cache_i8(%s) test-hook=0 touched cache: %llu/%llu\n",
+                            mtag, (unsigned long long) st_e1.misses, (unsigned long long) st_e1.hits);
+                ++bad;
+            }
+            p::metal_detail::set_dq_cache_i8_enabled_for_test(-1);
+
+            setenv("STRATA_METAL_DQ_CACHE_I8", "off", 1);
+            p::dq_cache_begin_layer(stream);
+            mmq.mul(dw2.ptr, 8, cn, ck_dim, 0, 1, qx2.ptr, nullptr, nullptr, cm, cm, y_ablate_env.as(), cn, stream);
+            auto st_e2 = p::metal_detail::dq_cache_stats();
+            if (st_e2.misses != 4 || st_e2.hits != 5) {
+                std::printf("FAIL dq_cache_i8(%s) env=off touched cache: %llu/%llu\n",
+                            mtag, (unsigned long long) st_e2.misses, (unsigned long long) st_e2.hits);
+                ++bad;
+            }
+            unsetenv("STRATA_METAL_DQ_CACHE_I8");
+
+            ck(g::stream_synchronize(stream));
+
+            char lbl[160];
+            std::snprintf(lbl, sizeof(lbl), "dq_cache_i8(%s) pack0 MISS bit-exact", mtag);
+            bad += check_bit_exact(y1.read(size_t(cm) * size_t(cn)), ref_w1_x1, lbl);
+            std::snprintf(lbl, sizeof(lbl), "dq_cache_i8(%s) pack1 HIT bit-exact", mtag);
+            bad += check_bit_exact(y2.read(size_t(cm) * size_t(cn)), ref_w1_x2, lbl);
+            std::snprintf(lbl, sizeof(lbl), "dq_cache_i8(%s) xcache dw2 bit-exact", mtag);
+            bad += check_bit_exact(y3.read(size_t(cm) * size_t(cn)), ref_w2_x1, lbl);
+            std::snprintf(lbl, sizeof(lbl), "dq_cache_i8(%s) dual W_i8+X_i8 HIT bit-exact", mtag);
+            bad += check_bit_exact(y4.read(size_t(cm) * size_t(cn)), ref_w1_x1, lbl);
+            std::snprintf(lbl, sizeof(lbl), "dq_cache_i8(%s) fmt=0 FP16 MISS bit-exact", mtag);
+            bad += check_bit_exact(y_fp16_a.read(size_t(cm) * size_t(cn)), ref_fp16_w1_x1, lbl);
+            std::snprintf(lbl, sizeof(lbl), "dq_cache_i8(%s) fmt=0 FP16 HIT bit-exact", mtag);
+            bad += check_bit_exact(y_fp16_b.read(size_t(cm) * size_t(cn)), ref_fp16_w1_x1, lbl);
+            std::snprintf(lbl, sizeof(lbl), "dq_cache_i8(%s) post-FP16 INT8 HIT bit-exact", mtag);
+            bad += check_bit_exact(y_back_i8.read(size_t(cm) * size_t(cn)), ref_w1_x2, lbl);
+            std::snprintf(lbl, sizeof(lbl), "dq_cache_i8(%s) paused bit-exact", mtag);
+            bad += check_bit_exact(y_pause.read(size_t(cm) * size_t(cn)), ref_w1_x1, lbl);
+            std::snprintf(lbl, sizeof(lbl), "dq_cache_i8(%s) resumed HIT bit-exact", mtag);
+            bad += check_bit_exact(y_resume.read(size_t(cm) * size_t(cn)), ref_w1_x2, lbl);
+            std::snprintf(lbl, sizeof(lbl), "dq_cache_i8(%s) layer1 WAR reuse bit-exact", mtag);
+            bad += check_bit_exact(y_layer1.read(size_t(cm) * size_t(cn)), ref_w2_x2, lbl);
+            std::snprintf(lbl, sizeof(lbl), "dq_cache_i8(%s) ablate hook=0 bit-exact", mtag);
+            bad += check_bit_exact(y_ablate_hook.read(size_t(cm) * size_t(cn)), ref_w2_x2, lbl);
+            std::snprintf(lbl, sizeof(lbl), "dq_cache_i8(%s) ablate env=off bit-exact", mtag);
+            bad += check_bit_exact(y_ablate_env.read(size_t(cm) * size_t(cn)), ref_w2_x2, lbl);
+
+            p::dq_cache_end_read(stream);
+            p::dq_cache_free(stream);
+        }
+        p::metal_detail::set_dq_cache_i8_enabled_for_test(-1);
+    }
+
+    // 13. K=256 INT8 dense support (M=256, N=1024, K=256, Q8_0 & Q4_K) with min_k=256 vs CPU reference,
+    //     while default min_k=1024 keeps K=256 bit-exact on the FP16 path.
+    {
+        const int m = 256, n = 1024, kk = 256;
+        auto x = rand_values(size_t(m) * size_t(kk), 0.7f, 0x1301ULL);
+        auto wf = rand_values(size_t(n) * size_t(kk), 0.5f, 0x1302ULL);
+        for (int type : {8, 12}) {
+            auto qm = make_quant_matrix(type, n, kk, wf);
+            auto ref = cpu_ref(qm.dwf, x, m, n, kk);
+            auto y_fp16 = run_mmq(mmq, qm, x, m, 0, false, stream, 1, 256, 0);
+            for (int mode : {1, 2}) {
+                const char* mtag = (mode == 1) ? "k256" : "row";
+                auto y_def = run_mmq(mmq, qm, x, m, mode, true, stream, 1024, 1024, 0);
+                char lbl[128];
+                std::snprintf(lbl, sizeof(lbl), "K=256 %s %s default min_k=1024 bit-exact FP16",
+                              mtag, ggml_type_name(ggml_type(type)));
+                bad += check_bit_exact(y_def, y_fp16, lbl);
+
+                auto y_i8 = run_mmq(mmq, qm, x, m, mode, true, stream, 1, 256, 0);
+                std::snprintf(lbl, sizeof(lbl), "K=256 %s %s min_k=256 vs CPU-ref",
+                              mtag, ggml_type_name(ggml_type(type)));
+                bad += check_accuracy(y_i8, ref, lbl);
+                const size_t diffs = count_bit_diffs(y_i8, y_fp16);
+                if (diffs == 0) {
+                    std::printf("FAIL K=256 %s %s unexpectedly fell back to FP16 (0 diffs)\n",
+                                mtag, ggml_type_name(ggml_type(type)));
+                    ++bad;
+                }
+            }
+        }
+    }
+
     p::set_dense_i8_x_epoch(0);
+    p::metal_detail::set_dq_cache_i8_enabled_for_test(-1);
     p::metal_detail::set_dense_i8_mode(-1, false, -1, -1, -1);
     g::stream_destroy(stream);
     std::printf(bad ? "FAILED (%d failures)\n" : "ALL PASSED\n", bad);

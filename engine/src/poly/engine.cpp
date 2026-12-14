@@ -59,6 +59,7 @@ inline constexpr size_t kPolyMaxKernelStackBytes = 0;
 #include "strata/gpu/metal.hpp"
 #include "strata/poly/metal_repack.hpp"
 #include "../../metal/src/poly/bell_compat.hpp"
+#include "../../metal/src/poly/moe_i8.hpp"
 #include "../../metal/src/poly/quantized.hpp"
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
@@ -7600,6 +7601,29 @@ int Engine::parse_metal_moe_dq_min_rows_env(const char* raw) {
         throw std::runtime_error(std::string("invalid STRATA_METAL_MOE_DQ_MIN_ROWS (expected integer >= 0): ") + raw);
     return (int) v;
 }
+int Engine::parse_metal_moe_agg_window_env(const char* raw, uint64_t total_ram_bytes) {
+    if (!raw || !*raw) return kMaxAggWindow;
+    std::string s(raw);
+    for (char& c : s) c = (char) std::tolower((unsigned char) c);
+    if (s == "auto") {
+        return total_ram_bytes >= (uint64_t(64) << 30) ? 16384 : kMaxAggWindow;
+    }
+    if (!std::isdigit((unsigned char) raw[0]))
+        throw std::runtime_error(
+            std::string("invalid STRATA_METAL_MOE_AGG_WINDOW (expected auto or multiple of 1024 in 4096..32768): ") +
+            raw);
+    char* end = nullptr;
+    errno = 0;
+    const long v = std::strtol(raw, &end, 10);
+    if (errno != 0 || end == raw || *end != '\0' || v < 4096 || v > 32768 || (v % 1024) != 0)
+        throw std::runtime_error(
+            std::string("invalid STRATA_METAL_MOE_AGG_WINDOW (expected auto or multiple of 1024 in 4096..32768): ") +
+            raw);
+    return (int) v;
+}
+int Engine::parse_metal_moe_agg_window_env(const char* raw) {
+    return parse_metal_moe_agg_window_env(raw, metal_system_ram_bytes());
+}
 void Engine::metal_stage_loop() {
     lower_background_thread_priority();
     for (;;) {
@@ -8467,10 +8491,13 @@ void Engine::load(const Options& o) {
     metal_zero_copy_res_ =
         parse_metal_bool_env(std::getenv("STRATA_METAL_ZERO_COPY_RES"), "STRATA_METAL_ZERO_COPY_RES");
     metal_moe_dq_min_rows_ = parse_metal_moe_dq_min_rows_env(std::getenv("STRATA_METAL_MOE_DQ_MIN_ROWS"));
+    metal_moe_agg_window_ =
+        parse_metal_moe_agg_window_env(std::getenv("STRATA_METAL_MOE_AGG_WINDOW"), metal_host_total_bytes());
     q4_prefill_f16_ =
         parse_metal_bool_env(std::getenv("STRATA_METAL_Q4_PREFILL_F16"), "STRATA_METAL_Q4_PREFILL_F16");
     dq_cache_validate_env();
     gdn_chunk_validate_env();
+    metal_detail::moe_i8_validate_env();
     if (metal_stage_sort_ || metal_stagers_ != 4) {
         std::fprintf(stderr, "strata-poly: Metal staging opt: stage_sort=%s stagers=%d\n",
                      metal_stage_sort_ ? "on" : "off", metal_stagers_);
@@ -17606,8 +17633,8 @@ void Engine::free_agg_buffers() noexcept {
 }
 
 void Engine::ensure_agg_buffers(int win_rows, int tail_floats) {
-    const int want_rows = std::min(kMaxAggWindow, std::max(1024, ((win_rows + 1023) / 1024) * 1024));
-    const size_t rr_cap = (size_t) std::max(1, rows_ * n_used_);
+    const int want_rows = std::min(agg_max_window(), std::max(1024, ((win_rows + 1023) / 1024) * 1024));
+    const size_t rr_cap = std::max<size_t>(1, (size_t) rows_ * (size_t) std::max(1, n_used_));
     const size_t rr_all = (size_t) want_rows * (size_t) std::max(1, n_used_);
     const size_t max_sb = std::max<size_t>(1, 2 * ((rr_all + rr_cap - 1) / rr_cap) + (size_t) n_expert_ + 16);
     const size_t want_tab_bytes =
@@ -17615,6 +17642,7 @@ void Engine::ensure_agg_buffers(int win_rows, int tail_floats) {
         (rr_all + max_sb) * sizeof(int32_t) +
         ((size_t) n_expert_ + max_sb * 2) * sizeof(int32_t) +
         ((size_t) n_expert_ + max_sb) * sizeof(int64_t) +
+        ((size_t) n_expert_ + max_sb) * 2 * sizeof(uint64_t) +
         max_sb * 2048;
     const int want_tail = std::max(0, tail_floats);
     if (agg_rows_ >= want_rows && agg_tab_bytes_ >= want_tab_bytes && agg_tail_floats_ >= want_tail &&
@@ -17656,7 +17684,7 @@ void Engine::ensure_agg_buffers(int win_rows, int tail_floats) {
 void Engine::ensure_agg_cpu_buffer(int win_rows) {
     const uint64_t total_ram = metal_host_total_bytes();
     const int gran = (opt_.metal_balanced && total_ram > 0 && total_ram <= kMetalSmallRamBytes) ? 1024 : 2048;
-    const int want_rows = std::min(kMaxAggWindow, std::max(gran, ((win_rows + gran - 1) / gran) * gran));
+    const int want_rows = std::min(agg_max_window(), std::max(gran, ((win_rows + gran - 1) / gran) * gran));
     if (agg_cpu_rows_ >= want_rows && agg_h_cpu_ && agg_d_cpu_) return;
     if (agg_cpu_rows_ > 0 && st_) ck(cudaStreamSynchronize(cs(st_)), "moe_agg cpu realloc");
     const auto free_cpu_host = [&]() noexcept {
@@ -17789,6 +17817,10 @@ void Engine::moe_rows_agg(Layer& L, int il, int n, int next_moe_il) {
         (!L.mixed() && metal_moe_dq_min_rows_ > 0 && mm_rows_active(n_embd_) && mm_rows_active(ff))
             ? std::max(metal_moe_dq_min_rows_, 128)
             : 0;
+    const bool moe_i8_on =
+        !L.mixed() && !guard && mm_rows_active(n_embd_) && mm_rows_active(ff) &&
+        metal_detail::metal_moe_i8_can_run(gt, dt, gu_rows, n_embd_, ff, L.mixed());
+    const int hot_min_rows = moe_i8_on ? metal_detail::metal_moe_i8_min_rows() : moe_dq_min_rows;
 
     size_t tab_pos = 0;
     const auto alloc_tab = [&]<typename T>(size_t cnt) -> std::pair<T*, T*> {
@@ -17808,13 +17840,18 @@ void Engine::moe_rows_agg(Layer& L, int il, int n, int next_moe_il) {
                                   const uint8_t* const* sub_w_gu = nullptr,
                                   const uint8_t* const* sub_w_down = nullptr) {
         if (m_sub <= 0 || sub_rows <= 0) return;
-        const bool dq = use_dq && moe_dq_min_rows > 0 && !L.mixed();
-        const bool need_d_at = use_by_at && !dq;
+        int max_slice_len = 0;
+        for (int j = 0; j < m_sub; ++j) max_slice_len = std::max(max_slice_len, slice_len[j]);
+        const bool moe_i8_try = use_dq && moe_i8_on && !L.mixed() && !guard;
+        const bool dq = use_dq && moe_dq_min_rows > 0 && max_slice_len >= moe_dq_min_rows && !L.mixed();
+        const bool need_d_at = use_by_at && (!dq || moe_i8_try);
+        const bool need_d_ptrs = moe_i8_try && sub_w_gu != nullptr;
         const size_t need_bytes =
             (size_t) sub_rows * (need_ex ? 5u : 4u) * sizeof(int32_t) +
             (size_t) (sub_rows + 1) * sizeof(int32_t) +
             (size_t) (m_sub + 1) * sizeof(int32_t) +
             (need_d_at ? (size_t) m_sub * sizeof(int64_t) : 0u) +
+            (need_d_ptrs ? (size_t) m_sub * 2u * sizeof(uint64_t) : 0u) +
             256u;
         if (tab_pos + need_bytes > agg_tab_bytes_) {
             ck(cudaStreamSynchronize(cs(st_)), "moe_agg tab flush");
@@ -17836,6 +17873,20 @@ void Engine::moe_rows_agg(Layer& L, int il, int n, int next_moe_il) {
             h_sub_at = p.first;
             d_sub_at = p.second;
         }
+        uint64_t* h_sub_w_gu = nullptr;
+        uint64_t* d_sub_w_gu = nullptr;
+        uint64_t* h_sub_w_down = nullptr;
+        uint64_t* d_sub_w_down = nullptr;
+        if (need_d_ptrs) {
+            auto pg = alloc_tab.template operator()<uint64_t>((size_t) m_sub);
+            h_sub_w_gu = pg.first;
+            d_sub_w_gu = pg.second;
+            if (sub_w_down) {
+                auto pd = alloc_tab.template operator()<uint64_t>((size_t) m_sub);
+                h_sub_w_down = pd.first;
+                d_sub_w_down = pd.second;
+            }
+        }
 
         ++agg_tok_epoch_;
         if (agg_tok_epoch_ == 0u) {
@@ -17852,6 +17903,10 @@ void Engine::moe_rows_agg(Layer& L, int il, int n, int next_moe_il) {
         for (int j = 0; j < m_sub; ++j) {
             h_sub_bounds[j] = row;
             if (need_d_at) h_sub_at[j] = sub_at_off[j];
+            if (need_d_ptrs) {
+                h_sub_w_gu[j] = reinterpret_cast<uint64_t>(sub_w_gu[j]);
+                if (h_sub_w_down) h_sub_w_down[j] = reinterpret_cast<uint64_t>(sub_w_down[j]);
+            }
             const int off = slice_off[j];
             const int len = slice_len[j];
             most_sub = std::max(most_sub, len);
@@ -17903,72 +17958,148 @@ void Engine::moe_rows_agg(Layer& L, int il, int n, int next_moe_il) {
 
         std::atomic_thread_fence(std::memory_order_release);
 
-        gather_half(agg_d_xq_, d_sub_tok, mq_, n_embd_, sub_rows, n, st_);
+        bool gu_i8_done = false;
+        if (moe_i8_try) {
+            metal_detail::MoeI8GuParams gp{};
+            gp.w_base = w_gu;
+            gp.d_at = use_by_at ? d_sub_at : nullptr;
+            gp.d_ptrs = need_d_ptrs ? d_sub_w_gu : nullptr;
+            gp.h_ptrs = need_d_ptrs ? sub_w_gu : nullptr;
+            gp.w_stride = w_gu_stride;
+            gp.type = gt;
+            gp.nr = gu_rows;
+            gp.nc = n_embd_;
+            gp.src_x_f16 = agg_d_xq_;
+            gp.d_tok_ids = d_sub_tok;
+            gp.n_tok = n;
+            gp.d_bounds = d_sub_bounds;
+            gp.h_slice_len = slice_len;
+            gp.m_sub = m_sub;
+            gp.sub_rows = sub_rows;
+            gp.y = gu_;
+            gp.ld = ff2;
+            gp.stream = st_;
+            gu_i8_done = metal_detail::metal_moe_i8_gu(gp);
+        }
+        if (!gu_i8_done) {
+            gather_half(agg_d_xq_, d_sub_tok, mq_, n_embd_, sub_rows, n, st_);
 
-        if (dq) {
-            for (int j = 0; j < m_sub; ++j) {
-                const int len = slice_len[j];
-                if (len <= 0) continue;
-                const int row_j = h_sub_bounds[j];
-                const uint8_t* w_j =
-                    sub_w_gu ? sub_w_gu[j]
-                             : (use_by_at ? (w_gu + sub_at_off[j]) : (w_gu + (size_t) j * w_gu_stride));
-                mmq_->mul(w_j, gt, gu_rows, n_embd_, 0, 1,
-                          static_cast<const uint8_t*>(mq_) + (size_t) row_j * (size_t) n_embd_ * 2,
-                          nullptr, nullptr, len, len, gu_ + (size_t) row_j * (size_t) ff2, ff2, st_, nullptr);
-            }
-        } else if (use_by_at) {
-            mmq_->mul_at(w_gu, d_sub_at, gt, gu_rows, n_embd_, m_sub, mq_, d_sub_bounds, iota_, sub_rows, most_sub,
-                         gu_, ff2, st_, nullptr);
-        } else {
-            mmq_->mul(w_gu, gt, gu_rows, n_embd_, w_gu_stride, m_sub, mq_, d_sub_bounds, iota_, sub_rows, most_sub,
-                      gu_, ff2, st_, nullptr);
-            if (L.mixed()) {
-                mmq_->mul(w_gu + L.gu_bytes, ut, ff, n_embd_, w_gu_stride, m_sub, mq_, d_sub_bounds, iota_, sub_rows,
-                          most_sub, gu_ + ff, ff2, st_, nullptr);
+            if (dq || sub_w_gu != nullptr) {
+                for (int j = 0; j < m_sub; ++j) {
+                    const int len = slice_len[j];
+                    if (len <= 0) continue;
+                    const int row_j = h_sub_bounds[j];
+                    const uint8_t* w_j =
+                        sub_w_gu ? sub_w_gu[j]
+                                 : (use_by_at ? (w_gu + sub_at_off[j]) : (w_gu + (size_t) j * w_gu_stride));
+                    mmq_->mul(w_j, gt, gu_rows, n_embd_, 0, 1,
+                              static_cast<const uint8_t*>(mq_) + (size_t) row_j * (size_t) n_embd_ * 2,
+                              nullptr, nullptr, len, len, gu_ + (size_t) row_j * (size_t) ff2, ff2, st_, nullptr);
+                }
+            } else if (use_by_at) {
+                mmq_->mul_at(w_gu, d_sub_at, gt, gu_rows, n_embd_, m_sub, mq_, d_sub_bounds, iota_, sub_rows, most_sub,
+                             gu_, ff2, st_, nullptr);
+            } else {
+                mmq_->mul(w_gu, gt, gu_rows, n_embd_, w_gu_stride, m_sub, mq_, d_sub_bounds, iota_, sub_rows, most_sub,
+                          gu_, ff2, st_, nullptr);
+                if (L.mixed()) {
+                    mmq_->mul(w_gu + L.gu_bytes, ut, ff, n_embd_, w_gu_stride, m_sub, mq_, d_sub_bounds, iota_, sub_rows,
+                              most_sub, gu_ + ff, ff2, st_, nullptr);
+                }
             }
         }
 
-        ExpertScales er = es;
-        er.ids = need_ex ? d_sub_ex : nullptr;
-        bool act_half = false;
-        if (!guard) {
-            if (situ_beta_ > 0)
-                act_half = situ_half_rows(gu_, mq2_, n_ff_exp_, sub_rows, situ_beta_, situ_lb_, st_, &er);
-            else if (gelu_)
-                act_half = geglu_half_rows(gu_, mq2_, n_ff_exp_, sub_rows, st_, &er);
-            else
-                act_half = swiglu_clamp_half_rows(gu_, mq2_, n_ff_exp_, sub_rows, limit, st_, &er);
+        const bool fused_swiglu_down_ok = moe_i8_try && !need_ex && !gelu_ && situ_beta_ <= 0;
+        bool down_i8_done = false;
+        if (fused_swiglu_down_ok) {
+            metal_detail::MoeI8DownParams dp{};
+            dp.w_base = w_down;
+            dp.d_at = use_by_at ? d_sub_at : nullptr;
+            dp.d_ptrs = need_d_ptrs ? d_sub_w_down : nullptr;
+            dp.h_ptrs = need_d_ptrs ? sub_w_down : nullptr;
+            dp.w_stride = w_down_stride;
+            dp.type = dt;
+            dp.nr = n_embd_;
+            dp.nc = ff;
+            dp.gu_f32 = gu_;
+            dp.clamp_limit = limit;
+            dp.src_f16 = nullptr;
+            dp.d_bounds = d_sub_bounds;
+            dp.h_slice_len = slice_len;
+            dp.m_sub = m_sub;
+            dp.sub_rows = sub_rows;
+            dp.y = dx_;
+            dp.ld = n_embd_;
+            dp.stream = st_;
+            down_i8_done = metal_detail::metal_moe_i8_down(dp);
         }
-        if (!act_half) {
-            if (situ_beta_ > 0)
-                situ_rows(gu_, hx_, n_ff_exp_, sub_rows, situ_beta_, situ_lb_, st_, nullptr, &er);
-            else if (gelu_)
-                geglu_rows(gu_, hx_, n_ff_exp_, sub_rows, st_, &er);
-            else
-                swiglu_clamp_rows(gu_, hx_, n_ff_exp_, sub_rows, limit, st_, &er);
-            if (guard) guard_half_sums(hx_, ff, n_ff_exp_, sub_rows, hf_, st_);
-            Mmq::quantize(hx_, nullptr, mq2_, dt, ff, ff, sub_rows, st_);
-        }
-
-        if (dq) {
-            for (int j = 0; j < m_sub; ++j) {
-                const int len = slice_len[j];
-                if (len <= 0) continue;
-                const int row_j = h_sub_bounds[j];
-                const uint8_t* wd_j =
-                    sub_w_down ? sub_w_down[j]
-                               : (use_by_at ? (w_down + sub_at_off[j]) : (w_down + (size_t) j * w_down_stride));
-                mmq_->mul(wd_j, dt, n_embd_, ff, 0, 1,
-                          static_cast<const uint8_t*>(mq2_) + (size_t) row_j * (size_t) ff * 2,
-                          nullptr, nullptr, len, len, dx_ + (size_t) row_j * (size_t) n_embd_, n_embd_, st_, nullptr);
+        if (!down_i8_done) {
+            metal_detail::ScopedSuppressDenseI8 suppress_i8(
+                moe_i8_try && metal_detail::metal_moe_i8_mode() == metal_detail::MoeI8Mode::GuOnly);
+            ExpertScales er = es;
+            er.ids = need_ex ? d_sub_ex : nullptr;
+            bool act_half = false;
+            if (!guard) {
+                if (situ_beta_ > 0)
+                    act_half = situ_half_rows(gu_, mq2_, n_ff_exp_, sub_rows, situ_beta_, situ_lb_, st_, &er);
+                else if (gelu_)
+                    act_half = geglu_half_rows(gu_, mq2_, n_ff_exp_, sub_rows, st_, &er);
+                else
+                    act_half = swiglu_clamp_half_rows(gu_, mq2_, n_ff_exp_, sub_rows, limit, st_, &er);
             }
-        } else if (use_by_at) {
-            mmq_->mul_at(w_down, d_sub_at, dt, n_embd_, ff, m_sub, mq2_, d_sub_bounds, iota_, sub_rows, most_sub,
-                         dx_, n_embd_, st_, nullptr);
-        } else {
-            mmq_->mul(w_down, dt, n_embd_, ff, w_down_stride, m_sub, mq2_, d_sub_bounds, iota_, sub_rows, most_sub,
-                      dx_, n_embd_, st_, nullptr);
+            if (!act_half) {
+                if (situ_beta_ > 0)
+                    situ_rows(gu_, hx_, n_ff_exp_, sub_rows, situ_beta_, situ_lb_, st_, nullptr, &er);
+                else if (gelu_)
+                    geglu_rows(gu_, hx_, n_ff_exp_, sub_rows, st_, &er);
+                else
+                    swiglu_clamp_rows(gu_, hx_, n_ff_exp_, sub_rows, limit, st_, &er);
+                if (guard) guard_half_sums(hx_, ff, n_ff_exp_, sub_rows, hf_, st_);
+                Mmq::quantize(hx_, nullptr, mq2_, dt, ff, ff, sub_rows, st_);
+            }
+            if (moe_i8_try && !fused_swiglu_down_ok && act_half) {
+                metal_detail::MoeI8DownParams dp{};
+                dp.w_base = w_down;
+                dp.d_at = use_by_at ? d_sub_at : nullptr;
+                dp.d_ptrs = need_d_ptrs ? d_sub_w_down : nullptr;
+                dp.h_ptrs = need_d_ptrs ? sub_w_down : nullptr;
+                dp.w_stride = w_down_stride;
+                dp.type = dt;
+                dp.nr = n_embd_;
+                dp.nc = ff;
+                dp.gu_f32 = nullptr;
+                dp.clamp_limit = 0.0f;
+                dp.src_f16 = mq2_;
+                dp.d_bounds = d_sub_bounds;
+                dp.h_slice_len = slice_len;
+                dp.m_sub = m_sub;
+                dp.sub_rows = sub_rows;
+                dp.y = dx_;
+                dp.ld = n_embd_;
+                dp.stream = st_;
+                down_i8_done = metal_detail::metal_moe_i8_down(dp);
+            }
+            if (!down_i8_done) {
+                if (dq || sub_w_down != nullptr) {
+                    for (int j = 0; j < m_sub; ++j) {
+                        const int len = slice_len[j];
+                        if (len <= 0) continue;
+                        const int row_j = h_sub_bounds[j];
+                        const uint8_t* wd_j =
+                            sub_w_down ? sub_w_down[j]
+                                       : (use_by_at ? (w_down + sub_at_off[j]) : (w_down + (size_t) j * w_down_stride));
+                        mmq_->mul(wd_j, dt, n_embd_, ff, 0, 1,
+                                  static_cast<const uint8_t*>(mq2_) + (size_t) row_j * (size_t) ff * 2,
+                                  nullptr, nullptr, len, len, dx_ + (size_t) row_j * (size_t) n_embd_, n_embd_, st_, nullptr);
+                    }
+                } else if (use_by_at) {
+                    mmq_->mul_at(w_down, d_sub_at, dt, n_embd_, ff, m_sub, mq2_, d_sub_bounds, iota_, sub_rows, most_sub,
+                                 dx_, n_embd_, st_, nullptr);
+                } else {
+                    mmq_->mul(w_down, dt, n_embd_, ff, w_down_stride, m_sub, mq2_, d_sub_bounds, iota_, sub_rows, most_sub,
+                              dx_, n_embd_, st_, nullptr);
+                }
+            }
         }
         if (guard) scale_rows(dx_, n_embd_, n_embd_, sub_rows, iota_, hf_, false, st_);
 
@@ -17986,7 +18117,7 @@ void Engine::moe_rows_agg(Layer& L, int il, int n, int next_moe_il) {
             const int off1[1] = {base_off + done};
             const int len1[1] = {chunk};
             run_subbatch(w_gu, w_down, w_gu_stride, w_down_stride, false, ex1, off1, len1, nullptr, 1, chunk,
-                         use_dq && chunk >= moe_dq_min_rows);
+                         use_dq && hot_min_rows > 0 && chunk >= hot_min_rows);
             done += chunk;
         }
     };
@@ -18143,7 +18274,7 @@ void Engine::moe_rows_agg(Layer& L, int il, int n, int next_moe_il) {
                 return ca != cb ? ca < cb : a < b;
             });
             const auto row_bucket = [&](int c) {
-                if (moe_dq_min_rows > 0 && c >= moe_dq_min_rows) return 3;
+                if (hot_min_rows > 0 && c >= hot_min_rows) return 3;
                 return c <= 16 ? 0 : (c <= 32 ? 1 : 2);
             };
             const int n_chan = (int) chan_.size();
@@ -18153,7 +18284,7 @@ void Engine::moe_rows_agg(Layer& L, int il, int n, int next_moe_il) {
                 if (c0 > rr_cap) {
                     const uint8_t* p = L.slot[(size_t) e0];
                     run_chunked_single(p, p + gu2, L.slot_bytes, L.slot_bytes, e0,
-                                       moe_dq_min_rows > 0 && c0 >= moe_dq_min_rows);
+                                       hot_min_rows > 0 && c0 >= hot_min_rows);
                     ++i;
                     continue;
                 }
@@ -18188,7 +18319,7 @@ void Engine::moe_rows_agg(Layer& L, int il, int n, int next_moe_il) {
             const int n_chan = (int) chan_.size();
             const auto small_cached_cnt = [&](int32_t e) {
                 const int c = count_[(size_t) e];
-                return (moe_dq_min_rows > 0 && c >= moe_dq_min_rows) ? 0 : c;
+                return (hot_min_rows > 0 && c >= hot_min_rows) ? 0 : c;
             };
             for (int j0 = 0; j0 < n_chan;) {
                 int j1 = j0 + 1;
@@ -18238,7 +18369,18 @@ void Engine::moe_rows_agg(Layer& L, int il, int n, int next_moe_il) {
                 }
                 j0 = j1;
             }
-            if (moe_dq_min_rows > 0) {
+            if (hot_min_rows > 0) {
+                std::vector<int32_t> hot_ex;
+                for (int i = 0; i < n_chan; ++i) {
+                    const int32_t ek = chan_[(size_t) i];
+                    if (count_[(size_t) ek] >= hot_min_rows) hot_ex.push_back(ek);
+                }
+                if (moe_i8_on && hot_ex.size() > 1) {
+                    std::sort(hot_ex.begin(), hot_ex.end(), [&](int32_t a, int32_t b) {
+                        const int ca = count_[(size_t) a], cb = count_[(size_t) b];
+                        return ca != cb ? ca > cb : a < b;
+                    });
+                }
                 std::vector<const uint8_t*> dq_w_gu;
                 std::vector<const uint8_t*> dq_w_down;
                 agg_sub_ex_.clear();
@@ -18257,10 +18399,8 @@ void Engine::moe_rows_agg(Layer& L, int il, int n, int next_moe_il) {
                     dq_w_down.clear();
                     sub_rows = 0;
                 };
-                for (int i = 0; i < n_chan; ++i) {
-                    const int32_t ek = chan_[(size_t) i];
+                for (const int32_t ek : hot_ex) {
                     const int ck = count_[(size_t) ek];
-                    if (ck < moe_dq_min_rows) continue;
                     const uint8_t* p = L.slot[(size_t) ek];
                     if (ck > rr_cap) {
                         flush_dq();
@@ -18285,9 +18425,9 @@ void Engine::moe_rows_agg(Layer& L, int il, int n, int next_moe_il) {
         const size_t down_at = pad((size_t) m * step);
         const auto small_cold_cnt = [&](int32_t e) {
             const int c = eff_cnt(e);
-            return (moe_dq_min_rows > 0 && c >= moe_dq_min_rows) ? 0 : c;
+            return (hot_min_rows > 0 && c >= hot_min_rows) ? 0 : c;
         };
-        // Pass 1: pack all < moe_dq_min_rows experts contiguously without fragmentation.
+        // Pass 1: pack all < hot_min_rows experts contiguously without fragmentation.
         for (int j = 0; j < m;) {
             const int32_t e0 = group_[(size_t) (g0 + j)];
             const int c0 = small_cold_cnt(e0);
@@ -18328,8 +18468,24 @@ void Engine::moe_rows_agg(Layer& L, int il, int n, int next_moe_il) {
                          nullptr, m_sub, sub_rows);
             j = last_nz + 1;
         }
-        // Pass 2: pack all >= moe_dq_min_rows experts into rr_cap-sized use_dq sub-batches.
-        if (moe_dq_min_rows > 0) {
+        // Pass 2: pack all >= hot_min_rows experts into rr_cap-sized use_dq sub-batches.
+        if (hot_min_rows > 0) {
+            struct HotCold {
+                int32_t e;
+                int cnt;
+                int j;
+            };
+            std::vector<HotCold> hot_cold;
+            for (int j = 0; j < m; ++j) {
+                const int32_t ek = group_[(size_t) (g0 + j)];
+                const int ck = eff_cnt(ek);
+                if (ck >= hot_min_rows) hot_cold.push_back({ek, ck, j});
+            }
+            if (moe_i8_on && hot_cold.size() > 1) {
+                std::sort(hot_cold.begin(), hot_cold.end(), [](const HotCold& a, const HotCold& b) {
+                    return a.cnt != b.cnt ? a.cnt > b.cnt : a.e < b.e;
+                });
+            }
             std::vector<const uint8_t*> dq_w_gu;
             std::vector<const uint8_t*> dq_w_down;
             agg_sub_ex_.clear();
@@ -18348,12 +18504,11 @@ void Engine::moe_rows_agg(Layer& L, int il, int n, int next_moe_il) {
                 dq_w_down.clear();
                 sub_rows = 0;
             };
-            for (int j = 0; j < m; ++j) {
-                const int32_t ek = group_[(size_t) (g0 + j)];
-                const int ck = eff_cnt(ek);
-                if (ck < moe_dq_min_rows) continue;
-                const uint8_t* w_gu_j = sb + (size_t) j * step;
-                const uint8_t* w_down_j = sb + down_at + (size_t) j * L.d_bytes;
+            for (const HotCold& hc : hot_cold) {
+                const int32_t ek = hc.e;
+                const int ck = hc.cnt;
+                const uint8_t* w_gu_j = sb + (size_t) hc.j * step;
+                const uint8_t* w_down_j = sb + down_at + (size_t) hc.j * L.d_bytes;
                 if (ck > rr_cap) {
                     flush_dq();
                     run_chunked_single(w_gu_j, w_down_j, step, L.d_bytes, ek, true);
@@ -22416,7 +22571,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                     int w_p1 = w_p0;
                     int win_tokens = 0;
                     while (w_p1 < n_packs &&
-                           (w_p1 == w_p0 || win_tokens + packs_[(size_t) w_p1].m <= kMaxAggWindow)) {
+                           (w_p1 == w_p0 || win_tokens + packs_[(size_t) w_p1].m <= agg_max_window())) {
                         win_tokens += packs_[(size_t) w_p1].m;
                         ++w_p1;
                     }

@@ -65,6 +65,24 @@ void set_dense_i8_mode(int mode, bool force_non_a10 = false, int min_n = -1, int
 void set_gemm_auto_tile_mode(int mode, bool force_non_a10 = false);
 /// Test hook: mode -1 = env default, 0 = off, 1 = on.
 void set_mm_16x32_mode(int mode);
+/// Test hook: mode -1 = env default, 0 = off, 1 = on for STRATA_METAL_DQ_CACHE_I8.
+void set_dq_cache_i8_enabled_for_test(int mode);
+/// Shared bounded scratch (<= 64 MiB) for Metal dequant / INT8 prefill paths.
+/// Calls strata::poly::invalidate_dense_i8_x_cache() whenever non-null memory is returned.
+void* dq_store_ensure(size_t bytes);
+size_t dq_store_max_bytes() noexcept;
+/// Read-only diagnostics for DqStore geometric power-of-2 capacity and retired-slab bytes.
+size_t dq_store_cap_bytes() noexcept;
+size_t dq_store_retired_bytes() noexcept;
+/// Thread-local RAII guard to keep Mmq::mul() on FP16 even when STRATA_METAL_DENSE_I8 is active
+/// (e.g., STRATA_METAL_MOE_I8=gu down-projection fallback for non-by_at / cold experts).
+struct ScopedSuppressDenseI8 {
+    bool prev = false;
+    explicit ScopedSuppressDenseI8(bool suppress = true) noexcept;
+    ~ScopedSuppressDenseI8() noexcept;
+    ScopedSuppressDenseI8(const ScopedSuppressDenseI8&) = delete;
+    ScopedSuppressDenseI8& operator=(const ScopedSuppressDenseI8&) = delete;
+};
 /// Test hook: parse an MM tile string ("TM,TN,TK,SG" or "TMxTNxTKxSG") using the same validator as STRATA_METAL_MM_TILE*.
 bool parse_mm_tile_str(const char* s, int& tm, int& tn, int& tk, int& sg);
 /// Test counters for dense INT8 X_i8 cache verification.
@@ -72,7 +90,7 @@ uint64_t dense_i8_x_cache_hits() noexcept;
 uint64_t dense_i8_x_cache_misses() noexcept;
 /// Pre-warm opt-in WY/UT chunked GDN pipelines when STRATA_METAL_GDN_CHUNK=1.
 void warm_gdn_chunk_pipelines();
-/// Diagnostics for layer-local dense FP16 dequant cache tests.
+/// Diagnostics for layer-local dense FP16 / INT8 dequant cache tests.
 struct DqCacheStats {
     uint64_t hits = 0;
     uint64_t misses = 0;

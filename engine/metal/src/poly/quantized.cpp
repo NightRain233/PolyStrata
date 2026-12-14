@@ -8,6 +8,7 @@
 #include "quantized.hpp"
 #include "repack.hpp"
 #include "moe_mpp.hpp"
+#include "moe_i8.hpp"
 #include "mmq.hpp"
 #include <algorithm>
 #include <atomic>
@@ -162,13 +163,18 @@ struct GuSwigluArgs {   // quantized.metal's GuSwigluArgs
     int ni=0,n_ff=0,count=0,every=1;
 };
 static_assert(sizeof(GuSwigluArgs)==80);
-// The fp16 copy of a dense matrix (poly_dq) that poly_gemm reads: grown to the largest one, kept; older slabs
-// remain valid in retired until process exit so live GraphExec ICB args_buf pointers never dangle.  Larger matrices
+// The fp16 copy of a dense matrix (poly_dq) that poly_gemm reads: grown in geometric power-of-2 buckets
+// (1, 2, 4, 8, 16, 32, 64 MiB) up to kDqMax so retired slabs (kept until process exit so live GraphExec ICB
+// args_buf pointers never dangle) stay strictly bounded (< kDqMax, <= 63 MiB worst case).  Larger matrices
 // than kDqMax bytes of halves (an output head) and calls of fewer than kDqRows rows stay with poly_mm.
+constexpr size_t kDqMax=size_t(64)<<20;
 struct DqStore {
     std::mutex mu;
     void* buf=nullptr;
-    size_t bytes=0;
+    size_t cap=0;
+    size_t retired_bytes=0;
+    std::atomic<size_t> cap_atomic{0};
+    std::atomic<size_t> retired_atomic{0};
     std::vector<void*> retired;
     ~DqStore() {
         if(buf || !retired.empty()) {
@@ -176,16 +182,30 @@ struct DqStore {
             if(buf) gpu::free_device(buf);
             for(void* p:retired) gpu::free_device(p);
         }
+        buf=nullptr;
+        cap=0;
+        retired_bytes=0;
+        cap_atomic.store(0, std::memory_order_relaxed);
+        retired_atomic.store(0, std::memory_order_relaxed);
+        retired.clear();
     }
     void* ensure(size_t need) {
+        if(need==0 || need>kDqMax) return nullptr;
         std::lock_guard<std::mutex> lk(mu);
-        if(need>bytes) {
-            void* next=nullptr;
-            if(gpu::malloc_device_raw(&next,need)!=gpu::kSuccess) return nullptr;
-            if(buf) retired.push_back(buf);
-            buf=next;
-            bytes=need;
+        if(buf && cap>=need) return buf;
+        size_t alloc_bytes=size_t(1u)<<20;
+        while(alloc_bytes<need && alloc_bytes<kDqMax) alloc_bytes<<=1;
+        if(alloc_bytes>kDqMax) alloc_bytes=kDqMax;
+        void* next=nullptr;
+        if(gpu::malloc_device_raw(&next,alloc_bytes)!=gpu::kSuccess) return nullptr;
+        if(buf) {
+            retired.push_back(buf);
+            retired_bytes+=cap;
+            retired_atomic.store(retired_bytes, std::memory_order_release);
         }
+        buf=next;
+        cap=alloc_bytes;
+        cap_atomic.store(cap, std::memory_order_release);
         return buf;
     }
 };
@@ -195,6 +215,7 @@ DqStore& dq_store() {
 }
 struct DqCacheCfg {
     bool enabled = false;
+    bool i8_enabled = true;
     size_t cap_bytes = 0;
 };
 uint64_t dq_host_ram_bytes() {
@@ -216,6 +237,13 @@ DqCacheCfg parse_dq_cache_env() {
         else if (s == "0" || s == "false" || s == "off" || s == "no") cfg.enabled = false;
         else throw std::runtime_error(std::string("invalid STRATA_METAL_DQ_CACHE (expected 0/1/false/true/off/on): ") + raw);
     }
+    if (const char* raw = std::getenv("STRATA_METAL_DQ_CACHE_I8"); raw && *raw) {
+        std::string s(raw);
+        for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        if (s == "1" || s == "true" || s == "on" || s == "yes") cfg.i8_enabled = true;
+        else if (s == "0" || s == "false" || s == "off" || s == "no") cfg.i8_enabled = false;
+        else throw std::runtime_error(std::string("invalid STRATA_METAL_DQ_CACHE_I8 (expected 0/1/false/true/off/on): ") + raw);
+    }
     const uint64_t ram = dq_host_ram_bytes();
     size_t mib = (ram > 0 && ram <= (uint64_t(24) << 30)) ? 96u : 128u;
     if (const char* raw = std::getenv("STRATA_METAL_DQ_CACHE_MIB"); raw && *raw) {
@@ -229,16 +257,19 @@ DqCacheCfg parse_dq_cache_env() {
     cfg.cap_bytes = mib << 20;
     return cfg;
 }
-// Opt-in bounded layer-local dense FP16 dequant cache (STRATA_METAL_DQ_CACHE=1): reuses a single Metal arena across
+// Opt-in bounded layer-local dense FP16/INT8 dequant cache (STRATA_METAL_DQ_CACHE=1): reuses a single Metal arena across
 // layers so multi-pack prefill dequantizes each dense weight once per layer instead of once per pack. Metal's
-// per-range hazard tracker orders the next layer's poly_dq writes after the prior layer's mm_gemm reads without sync.
+// per-range hazard tracker orders the next layer's poly_dq writes after the prior layer's GEMM reads without sync.
 struct LayerDqCache {
     struct Key {
         const void* w = nullptr;
         int type = 0;
         int64_t nr = 0;
         int64_t nc = 0;
-        bool operator==(const Key& o) const { return w == o.w && type == o.type && nr == o.nr && nc == o.nc; }
+        int fmt = 0;  // 0 = FP16, 1 = INT8_ROW, 2 = INT8_K256
+        bool operator==(const Key& o) const {
+            return w == o.w && type == o.type && nr == o.nr && nc == o.nc && fmt == o.fmt;
+        }
     };
     struct Entry {
         Key key;
@@ -246,6 +277,7 @@ struct LayerDqCache {
         size_t bytes = 0;
     };
     std::atomic<void*> active_stream{nullptr};
+    std::atomic<bool> i8_enabled{true};
     std::mutex mu;
     void* owner_stream = nullptr;
     void* arena = nullptr;
@@ -282,6 +314,7 @@ struct LayerDqCache {
         entries.clear();
         cursor = 0;
         layer_enabled = false;
+        i8_enabled.store(cfg.i8_enabled, std::memory_order_release);
         if (!cfg.enabled || cfg.cap_bytes == 0) {
             active_stream.store(nullptr, std::memory_order_release);
             owner_stream = nullptr;
@@ -344,7 +377,7 @@ struct LayerDqCache {
             arena_cap = 0;
         }
     }
-    void* lookup_or_alloc(void* s, const Key& k, size_t half_bytes, bool& hit) {
+    void* lookup_or_alloc(void* s, const Key& k, size_t bytes, bool& hit) {
         std::lock_guard<std::mutex> lk(mu);
         if (!s || owner_stream != s || active_stream.load(std::memory_order_relaxed) != s || !arena) return nullptr;
         for (const Entry& e : entries) {
@@ -355,13 +388,27 @@ struct LayerDqCache {
             }
         }
         const size_t off = (cursor + 255u) & ~size_t(255u);
-        if (off > arena_cap || half_bytes > arena_cap - off) return nullptr;
+        if (off > arena_cap || bytes > arena_cap - off) return nullptr;
         void* ptr = static_cast<uint8_t*>(arena) + off;
-        cursor = off + half_bytes;
-        entries.push_back({k, ptr, half_bytes});
+        cursor = off + bytes;
+        entries.push_back({k, ptr, bytes});
         hit = false;
         ++misses;
         return ptr;
+    }
+    void rollback_alloc(void* s, const Key& k, void* ptr) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (!s || owner_stream != s || !arena) return;
+        for (size_t i = entries.size(); i > 0; --i) {
+            if (entries[i - 1].key == k && entries[i - 1].ptr == ptr) {
+                if (i == entries.size()) {
+                    cursor = static_cast<size_t>(static_cast<uint8_t*>(ptr) - static_cast<uint8_t*>(arena));
+                }
+                entries.erase(entries.begin() + ptrdiff_t(i - 1));
+                if (misses > 0) --misses;
+                return;
+            }
+        }
     }
     DqCacheStats stats() {
         std::lock_guard<std::mutex> lk(mu);
@@ -376,6 +423,12 @@ struct LayerDqCache {
 LayerDqCache& layer_dq_cache() {
     static LayerDqCache c;
     return c;
+}
+std::atomic<int> dq_cache_i8_override{-1};
+bool dq_cache_i8_enabled() noexcept {
+    const int ov = dq_cache_i8_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    return layer_dq_cache().i8_enabled.load(std::memory_order_acquire);
 }
 struct MoEProfStats { uint64_t act_exp,act_rows; };
 MoEProfStats moe_prof_stats(const int32_t* bounds,int n,int64_t total,int64_t max_rows,bool has_from,void* s) {
@@ -398,8 +451,8 @@ MoEProfStats moe_prof_stats(const int32_t* bounds,int n,int64_t total,int64_t ma
                               :std::min<uint64_t>(uint64_t(total),uint64_t(n)*uint64_t(max_rows));
     return {ae,ar};
 }
-constexpr size_t kDqMax=size_t(64)<<20;
 constexpr int64_t kDqRows=128;
+thread_local bool g_suppress_dense_i8 = false;
 enum class DenseI8Mode : int { Off = 0, K256 = 1, Row = 2 };
 struct DenseI8Env {
     DenseI8Mode mode = DenseI8Mode::Off;
@@ -633,6 +686,28 @@ void set_gemm_auto_tile_mode(int mode, bool force_non_a10) {
 }
 void set_mm_16x32_mode(int mode) {
     mm_16x32_override.store(mode, std::memory_order_relaxed);
+}
+void set_dq_cache_i8_enabled_for_test(int mode) {
+    dq_cache_i8_override.store(mode, std::memory_order_relaxed);
+}
+void* dq_store_ensure(size_t bytes) {
+    if (bytes == 0 || bytes > kDqMax) return nullptr;
+    void* p = dq_store().ensure(bytes);
+    if (p) invalidate_dense_i8_x_cache();
+    return p;
+}
+size_t dq_store_max_bytes() noexcept { return kDqMax; }
+size_t dq_store_cap_bytes() noexcept {
+    return dq_store().cap_atomic.load(std::memory_order_acquire);
+}
+size_t dq_store_retired_bytes() noexcept {
+    return dq_store().retired_atomic.load(std::memory_order_acquire);
+}
+ScopedSuppressDenseI8::ScopedSuppressDenseI8(bool suppress) noexcept : prev(g_suppress_dense_i8) {
+    if (suppress) g_suppress_dense_i8 = true;
+}
+ScopedSuppressDenseI8::~ScopedSuppressDenseI8() noexcept {
+    g_suppress_dense_i8 = prev;
 }
 bool parse_mm_tile_str(const char* s, int& tm, int& tn, int& tk, int& sg) {
     MmTile t{};
@@ -1729,6 +1804,7 @@ Mmq::Mmq() {
         }
     }
     warm_moe_mpp_pipelines();
+    warm_moe_i8_pipelines();
     if(gemm64_enabled() && coop_k4() && mm_ready()) {
         const auto& mmsrc=mm_source();
         for(const char* k:{"poly_gemm_half_half_64_32_4","poly_gemm_half_half_64_64_4","poly_gemm_half_half_128_64_4"})
@@ -1833,6 +1909,7 @@ void mm_mul_launch(const void* w,const int64_t* at,int type,int64_t nr,int64_t n
 }
 bool try_dense_i8_mul(const DenseI8Config& cfg, const void* w, int type, int64_t nr, int64_t nc,
                       const void* x, int64_t total, float* y, void* s) {
+    if (g_suppress_dense_i8) return false;
     if (cfg.mode == DenseI8Mode::Off || total < kDqRows || nr <= 0 || nc <= 0) return false;
     if (nr < int64_t(cfg.min_n) || nc < int64_t(cfg.min_k)) return false;
     if (cfg.max_k > 0 && nc > int64_t(cfg.max_k)) return false;
@@ -1861,17 +1938,44 @@ bool try_dense_i8_mul(const DenseI8Config& cfg, const void* w, int type, int64_t
     const size_t ws_b = align256(ws_raw);
     if (x_i8_b > kDqMax || xs_b > kDqMax - x_i8_b) return false;
     const size_t x_part = x_i8_b + xs_b;
-    if (w_i8_b > kDqMax - x_part || ws_b > kDqMax - x_part - w_i8_b) return false;
-    const size_t need = x_part + w_i8_b + ws_b;
+    if (w_i8_b > kDqMax || ws_b > kDqMax - w_i8_b) return false;
+    const size_t w_part = w_i8_b + ws_b;
 
-    void* base = dq_store().ensure(need);
-    if (!base) return false;
+    const bool use_w_cache = dq_cache_i8_enabled() && layer_dq_cache().is_active_for(s) &&
+                             !gpu::stream_capturing(static_cast<gpu::Stream>(s));
+    bool w_hit = false;
+    const LayerDqCache::Key w_key{w, type, nr, nc, is_k256 ? 2 : 1};
+    void* w_buf = use_w_cache ? layer_dq_cache().lookup_or_alloc(s, w_key, w_part, w_hit) : nullptr;
 
-    uint8_t* p_base = static_cast<uint8_t*>(base);
-    void* x_i8 = p_base;
-    void* xs   = p_base + x_i8_b;
-    void* w_i8 = p_base + x_part;
-    void* ws   = p_base + x_part + w_i8_b;
+    void* base = nullptr;
+    void* x_i8 = nullptr;
+    void* xs   = nullptr;
+    void* w_i8 = nullptr;
+    void* ws   = nullptr;
+    if (w_buf != nullptr) {
+        // Case A: W_i8 + Ws live in LayerDqCache arena; allocate ONLY X_i8 + Xs in dq_store().
+        base = dq_store().ensure(x_part);
+        if (!base) {
+            if (!w_hit) layer_dq_cache().rollback_alloc(s, w_key, w_buf);
+            return false;
+        }
+        uint8_t* p_base = static_cast<uint8_t*>(base);
+        x_i8 = p_base;
+        xs   = p_base + x_i8_b;
+        w_i8 = w_buf;
+        ws   = static_cast<uint8_t*>(w_buf) + w_i8_b;
+    } else {
+        // Case B: DqCache inactive, capturing, or arena full -> fall back to dq_store().
+        if (w_part > kDqMax - x_part) return false;
+        base = dq_store().ensure(x_part + w_part);
+        if (!base) return false;
+        uint8_t* p_base = static_cast<uint8_t*>(base);
+        x_i8 = p_base;
+        xs   = p_base + x_i8_b;
+        w_i8 = p_base + x_part;
+        ws   = p_base + x_part + w_i8_b;
+        w_hit = false;
+    }
 
     const uint64_t cur_epoch = g_dense_i8_x_epoch;
     bool x_hit = false;
@@ -1895,8 +1999,8 @@ bool try_dense_i8_mul(const DenseI8Config& cfg, const void* w, int type, int64_t
 
     const uint64_t row_bytes = quant::row_bytes(type, nc);
 
-    // 1. Dequantize W -> W_i8 + Ws (strictly at offset >= x_part so cached X_i8 + Xs at [0, x_part) stay intact)
-    {
+    // 1. Dequantize W -> W_i8 + Ws (skipped on LayerDqCache HIT; Case B writes strictly at offset >= x_part)
+    if (!w_hit) {
         DqI8Args da;
         da.p[0] = w;
         da.p[1] = w_i8;
@@ -2057,7 +2161,7 @@ void Mmq::mul(const void* w,int type,int64_t nr,int64_t nc,size_t stride,int n,c
         bool dq_hit=false;
         bool from_dq_store=false;
         if(__builtin_expect(layer_dq_cache().is_active_for(s),0) && !gpu::stream_capturing(static_cast<gpu::Stream>(s))) {
-            cur_dq=layer_dq_cache().lookup_or_alloc(s,LayerDqCache::Key{w,type,nr,nc},half_bytes,dq_hit);
+            cur_dq=layer_dq_cache().lookup_or_alloc(s,LayerDqCache::Key{w,type,nr,nc,0},half_bytes,dq_hit);
         }
         if(!cur_dq) {
             cur_dq=dq_store().ensure(half_bytes);
