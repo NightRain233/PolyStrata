@@ -153,7 +153,8 @@ protected:
     bool prepare_step_host_only(const int32_t* tokens, int n, const void** h_extra, void** d_extra,
                                 int* extra_words) override;
     bool window_full_graph_ready() const override {
-        return df2_row_off_ == 0 && (!df2_ || !df2_ring_dirty_);
+        return df2_row_off_ == 0 && (!df2_ || !df2_ring_dirty_) &&
+               dmtp_row_off_ == 0 && (!dmtp_ || !dmtp_ring_dirty_);
     }
     bool router_bf16() const override { return true; }
     bool plain_router() const override { return ahead_slots_ > 0; }
@@ -532,6 +533,8 @@ private:
     static bool metal_mtp_chain_enabled() noexcept;
     static int metal_mtp_chain_k() noexcept;
     static bool metal_df2_fuse_next_enabled() noexcept;
+    static bool metal_dmtp_fast_enabled() noexcept;
+    static bool metal_dmtp_zero_blit_enabled() noexcept;
     void drop_qwen4_metal_graphs();
 #endif
 
@@ -815,6 +818,14 @@ private:
     bool dmtp_in_replay_ = false;
     bool dmtp_ring_dirty_ = false;
     bool dmtp_in_window_out_ = false;
+    bool dmtp_graph_l39_tapped_ = false;
+#if defined(STRATA_GPU_METAL)
+    uint16_t* h_dmtp_ring_uma_ = nullptr;
+    uint16_t* d_dmtp_ring_ = nullptr;
+    size_t dmtp_ring_uma_elems_ = 0;
+    int32_t* d_dmtp_tok_one_ = nullptr;
+    bool metal_draft_async_ = false;
+#endif
     int dmtp_conf_cut_mode_ = 1;            ///< STRATA_POLY_DMTP_CONF_CUT=0|1|auto (default 1: 0.65x cutoff)
     DmtpConfAdapt dmtp_conf_adapt_;
     int32_t dmtp_last_anchor_ = -1;

@@ -189,6 +189,20 @@ kernel void dmtp_tap_copy_rows(constant DmtpArgs& a [[buffer(0)]], uint2 tg [[th
     out[ulong(r) * ulong(out_stride) + ulong(i)] = src[ulong(r) * ulong(src_stride) + ulong(i)];
 }
 
+kernel void dmtp_tap_copy_rows_bf16(constant DmtpArgs& a [[buffer(0)]], uint2 tg [[threadgroup_position_in_grid]],
+                                    uint tid [[thread_index_in_threadgroup]]) {
+    const int n = a.n[0];
+    const long src_stride = a.i64[0], out_stride = a.i64[1];
+    const int i = int(tg.x) * 256 + int(tid);
+    const int r = int(tg.y);
+    if (i >= n) return;
+    device const float* src = static_cast<device const float*>(a.p[0]);
+    device ushort* out = static_cast<device ushort*>(a.p[1]);
+    const uint u = as_type<uint>(src[ulong(r) * ulong(src_stride) + ulong(i)]);
+    const uint rnd = u + 0x7FFFu + ((u >> 16u) & 1u);
+    out[ulong(r) * ulong(out_stride) + ulong(i)] = ushort(rnd >> 16u);
+}
+
 inline void dmtp_k4_scale_min(int j, device const uchar* q, thread uchar& d, thread uchar& m) {
     if (j < 4) {
         d = q[j] & 63u;
@@ -752,6 +766,7 @@ template <bool KV_Q8>
 kernel void dmtp_attn_part_kernel(constant DmtpArgs& a [[buffer(0)]], uint2 tg [[threadgroup_position_in_grid]],
                                   uint tid [[thread_index_in_threadgroup]]) {
     const int n_tokens = a.n[0], n_head = a.n[1], n_kv = a.n[2], q_tiles = a.n[3];
+    const int max_chunks = (a.n[4] > 0) ? a.n[4] : kMaxAttnChunks;
     const float scale = a.f[0];
     const long cap = a.i64[0], window = a.i64[1], min_pos = a.i64[2];
     device const int* pos_dev = static_cast<device const int*>(a.p[5]);
@@ -774,7 +789,7 @@ kernel void dmtp_attn_part_kernel(constant DmtpArgs& a [[buffer(0)]], uint2 tg [
     device float* pbase =
         static_cast<device float*>(a.p[6]) + ((ulong(chunk) * ulong(n_tokens) + ulong(tok)) * ulong(n_head) + ulong(qh)) * 258ul;
 
-    const long stride = max(1L, (nkeys + long(kMaxAttnChunks) - 1L) / long(kMaxAttnChunks));
+    const long stride = max(1L, (nkeys + long(max_chunks) - 1L) / long(max_chunks));
     const long k_begin = lo + long(chunk) * stride;
     if (k_begin >= hi || nkeys <= 0L) {
         if (lane == 0u) {
@@ -845,13 +860,14 @@ kernel decltype(dmtp_attn_part_kernel<true>) dmtp_attn_part_kernel<true>;
 kernel void dmtp_attn_merge_gate(constant DmtpArgs& a [[buffer(0)]], uint2 tg [[threadgroup_position_in_grid]],
                                  uint d [[thread_index_in_threadgroup]]) {
     const int n_tokens = a.n[0], n_head = a.n[1];
+    const int max_chunks = (a.n[2] > 0) ? a.n[2] : kMaxAttnChunks;
     const long window = a.i64[0], min_pos = a.i64[1];
     device const int* pos_dev = static_cast<device const int*>(a.p[1]);
     const long p0 = pos_dev ? long(*pos_dev) : a.i64[2];
     const long lo = (window > 0L) ? max(min_pos, p0 - window + 1L) : min_pos;
     const long nkeys = (p0 + long(n_tokens)) - lo;
-    const long stride = max(1L, (nkeys + long(kMaxAttnChunks) - 1L) / long(kMaxAttnChunks));
-    const int active_chunks = (nkeys <= 0L) ? 0 : int(min(long(kMaxAttnChunks), (nkeys + stride - 1L) / stride));
+    const long stride = max(1L, (nkeys + long(max_chunks) - 1L) / long(max_chunks));
+    const int active_chunks = (nkeys <= 0L) ? 0 : int(min(long(max_chunks), (nkeys + stride - 1L) / stride));
 
     const int h = int(tg.x);
     const int tok = int(tg.y);
@@ -900,6 +916,11 @@ inline int dmtp_pick_seg(constant DmtpArgs& a, int row_g) {
     return s;
 }
 
+inline void dmtp_set_sg_h2(thread simdgroup_half8x8& m, half2 h) {
+    m.thread_elements()[0] = h.x;
+    m.thread_elements()[1] = h.y;
+}
+
 kernel void dmtp_gemm_q8(constant DmtpArgs& a [[buffer(0)]], uint grp [[threadgroup_position_in_grid]],
                          uint tid [[thread_index_in_threadgroup]]) {
     const uint sg = tid >> 5u, lane = tid & 31u;
@@ -922,14 +943,18 @@ kernel void dmtp_gemm_q8(constant DmtpArgs& a [[buffer(0)]], uint grp [[threadgr
     for (int start = int(lane) * 16; start < n_in; start += 512) {
         const int blk = start >> 5;
         const float dw = float(wd[blk]);
-        device const char4* w4 = reinterpret_cast<device const char4*>(wq + start);
-        const float4 wf0 = float4(w4[0]), wf1 = float4(w4[1]), wf2 = float4(w4[2]), wf3 = float4(w4[3]);
+        const uint4 wu = *reinterpret_cast<device const uint4*>(wq + start);
+        const short4 w0 = short4(as_type<char4>(wu.x)), w1 = short4(as_type<char4>(wu.y));
+        const short4 w2 = short4(as_type<char4>(wu.z)), w3 = short4(as_type<char4>(wu.w));
         for (int c = 0; c < 8; ++c) {
             if (c >= ncols) break;
             const float dx = xd[ulong(c) * ulong(nb) + ulong(blk)];
-            device const char4* x4 = reinterpret_cast<device const char4*>(xq + ulong(c) * ulong(n_in) + ulong(start));
-            const float s = dot(wf0, float4(x4[0])) + dot(wf1, float4(x4[1])) +
-                            dot(wf2, float4(x4[2])) + dot(wf3, float4(x4[3]));
+            const uint4 xu = *reinterpret_cast<device const uint4*>(xq + ulong(c) * ulong(n_in) + ulong(start));
+            const int4 p = int4(w0 * short4(as_type<char4>(xu.x)))
+                         + int4(w1 * short4(as_type<char4>(xu.y)))
+                         + int4(w2 * short4(as_type<char4>(xu.z)))
+                         + int4(w3 * short4(as_type<char4>(xu.w)));
+            const float s = float((p.x + p.y) + (p.z + p.w));
             acc[c] = fma(dw * dx, s, acc[c]);
         }
     }
@@ -939,6 +964,134 @@ kernel void dmtp_gemm_q8(constant DmtpArgs& a [[buffer(0)]], uint grp [[threadgr
         if (lane == 0u) y[ulong(c) * ulong(n_out) + ulong(local_row)] = sum;
     }
 }
+
+// 256-K tiled lossless simdgroup_half8x8 -> simdgroup_float8x8 MMA for planar Q8_0
+// (1..3 fused segments, 4..8 cols, n_in % 256 == 0, every segment n_out % 8 == 0).
+template<int NSG, int NT>
+kernel void dmtp_gemm_q8_mma_t(constant DmtpArgs& a [[buffer(0)]], uint grp [[threadgroup_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup half  sx[8][264];
+    threadgroup float sdx[8][8];
+
+    const uint sg = tid >> 5u, lane = tid & 31u;
+    const uint qid = lane >> 2u;
+    const uint fm = (qid & 4u) + ((lane >> 1u) & 3u);
+    const uint fn = (qid & 2u) * 2u + (lane & 1u) * 2u;
+    const uint q_lane_off = fn * 4u;
+    const uint sub_in_sg = lane >> 3u;
+    const uint k4 = lane & 7u;
+    const uint perm_base = ((k4 & 1u) << 4u) | (k4 & 6u);
+
+    const int total_rows = a.n[7];
+    const int n_in = a.n[8], ncols = a.n[9];
+    const int nb32 = n_in >> 5;
+    const int nb256 = n_in >> 8;
+
+    device const char* xq = static_cast<device const char*>(a.p[9]);
+    device const float* xd = static_cast<device const float*>(a.p[10]);
+
+    bool valid_nt[NT];
+    bool any_valid = false;
+    device const char* wq_row[NT];
+    device const half* wd_row[NT];
+    device float* y_out[NT];
+    int n_out_nt[NT];
+    int local_row0[NT];
+
+#pragma clang loop unroll(full)
+    for (int nt = 0; nt < NT; ++nt) {
+        const int tile_row_g = (int(grp) * NSG * NT + int(sg) * NT + nt) * 8;
+        valid_nt[nt] = (tile_row_g < total_rows);
+        if (valid_nt[nt]) {
+            any_valid = true;
+            const int seg = dmtp_pick_seg(a, tile_row_g);
+            n_out_nt[nt] = a.n[seg * 2];
+            local_row0[nt] = tile_row_g - a.n[seg * 2 + 1];
+            const int lrow = local_row0[nt] + int(fm);
+            wq_row[nt] = static_cast<device const char*>(a.p[seg * 3 + 0]) + ulong(lrow) * ulong(n_in);
+            wd_row[nt] = static_cast<device const half*>(a.p[seg * 3 + 1]) + ulong(lrow) * ulong(nb32);
+            y_out[nt] = static_cast<device float*>(a.p[seg * 3 + 2]);
+        } else {
+            n_out_nt[nt] = 0;
+            local_row0[nt] = 0;
+            wq_row[nt] = nullptr;
+            wd_row[nt] = nullptr;
+            y_out[nt] = nullptr;
+        }
+    }
+
+    for (uint t = uint(ncols); t < 8u; ++t) {
+        for (uint k = tid; k < 256u; k += uint(NSG * 32)) sx[t][k] = half(0);
+        if (tid < 8u) sdx[tid][t] = 0.0f;
+    }
+
+    float acc0[NT], acc1[NT];
+#pragma clang loop unroll(full)
+    for (int nt = 0; nt < NT; ++nt) { acc0[nt] = 0.0f; acc1[nt] = 0.0f; }
+
+    const uint total_blks = uint(ncols) * 8u;
+    const uint blks_per_iter = uint(NSG * 4);
+
+    for (int ib = 0; ib < nb256; ++ib) {
+        for (uint idx = sg * 4u + sub_in_sg; idx < total_blks; idx += blks_per_iter) {
+            const uint t = idx >> 3u, sub = idx & 7u;
+            const int blk = ib * 8 + int(sub);
+            const char4 q4 = *reinterpret_cast<device const char4*>(
+                xq + ulong(t) * ulong(n_in) + ulong(blk) * 32ul + ulong(k4) * 4ul);
+            const uint sb = sub * 32u + perm_base;
+            *reinterpret_cast<threadgroup half2*>(&sx[t][sb])      = half2(half(q4.x), half(q4.y));
+            *reinterpret_cast<threadgroup half2*>(&sx[t][sb + 8u]) = half2(half(q4.z), half(q4.w));
+            if (k4 == 0u) sdx[sub][t] = xd[ulong(t) * ulong(nb32) + ulong(blk)];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (any_valid) {
+#pragma clang loop unroll(full)
+            for (int sub = 0; sub < 8; ++sub) {
+                const uint kbase = uint(sub * 32);
+                simdgroup_half8x8 B0, B1, B2, B3;
+                simdgroup_load(B0, &sx[0][kbase + 0u],  264, ulong2(0, 0), true);
+                simdgroup_load(B1, &sx[0][kbase + 8u],  264, ulong2(0, 0), true);
+                simdgroup_load(B2, &sx[0][kbase + 16u], 264, ulong2(0, 0), true);
+                simdgroup_load(B3, &sx[0][kbase + 24u], 264, ulong2(0, 0), true);
+                const float dx0 = sdx[sub][fn], dx1 = sdx[sub][fn + 1u];
+                const int blk = ib * 8 + sub;
+#pragma clang loop unroll(full)
+                for (int nt = 0; nt < NT; ++nt) {
+                    if (!valid_nt[nt]) continue;
+                    const uint2 wu = *reinterpret_cast<device const uint2*>(
+                        wq_row[nt] + ulong(blk) * 32ul + ulong(q_lane_off));
+                    const half4 h0 = half4(as_type<char4>(wu.x)), h1 = half4(as_type<char4>(wu.y));
+                    simdgroup_half8x8 A0, A1, A2, A3;
+                    dmtp_set_sg_h2(A0, h0.xy); dmtp_set_sg_h2(A1, h0.zw);
+                    dmtp_set_sg_h2(A2, h1.xy); dmtp_set_sg_h2(A3, h1.zw);
+                    simdgroup_float8x8 C;
+                    simdgroup_multiply(C, A0, B0);
+                    simdgroup_multiply_accumulate(C, A1, B1, C);
+                    simdgroup_multiply_accumulate(C, A2, B2, C);
+                    simdgroup_multiply_accumulate(C, A3, B3, C);
+                    const float dw = float(wd_row[nt][blk]);
+                    acc0[nt] = fma(dw * dx0, C.thread_elements()[0], acc0[nt]);
+                    acc1[nt] = fma(dw * dx1, C.thread_elements()[1], acc1[nt]);
+                }
+            }
+        }
+        if (ib + 1 < nb256) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+#pragma clang loop unroll(full)
+    for (int nt = 0; nt < NT; ++nt) {
+        if (valid_nt[nt]) {
+            const int lrow = local_row0[nt] + int(fm);
+            if (lrow < n_out_nt[nt]) {
+                if (int(fn) < ncols)      y_out[nt][ulong(fn) * ulong(n_out_nt[nt]) + ulong(lrow)] = acc0[nt];
+                if (int(fn + 1u) < ncols) y_out[nt][ulong(fn + 1u) * ulong(n_out_nt[nt]) + ulong(lrow)] = acc1[nt];
+            }
+        }
+    }
+}
+template [[host_name("dmtp_gemm_q8_mma32")]] kernel decltype(dmtp_gemm_q8_mma_t<4, 1>) dmtp_gemm_q8_mma_t<4, 1>;
+template [[host_name("dmtp_gemm_q8_mma64")]] kernel decltype(dmtp_gemm_q8_mma_t<4, 2>) dmtp_gemm_q8_mma_t<4, 2>;
 
 kernel void dmtp_gemm_bf16(constant DmtpArgs& a [[buffer(0)]], uint grp [[threadgroup_position_in_grid]],
                            uint tid [[thread_index_in_threadgroup]]) {
