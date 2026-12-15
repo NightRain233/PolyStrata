@@ -577,6 +577,16 @@ kernel void poly_flash_256_mma(constant Args& a [[buffer(0)]],
             o_row1[ulong(d_base + j * 8u)] = o_tmp[j * 64u + lane + 32u] * inv_l1;
         }
     }
+    if (a.p[10] && warp == 0u && int(lane) < active_rows) {
+        const int m = int(lane);
+        const int dt = m / per;
+        const int h_loc = m % per;
+        const float ls = s_l[m];
+        device float* ml = static_cast<device float*>(a.p[10]) +
+                           2ul * (ulong(t0 + dt) * ulong(a.heads) + ulong(kvh * per + h_loc));
+        ml[0] = (ls > 0.0f) ? s_m[m] : -INFINITY;
+        ml[1] = ls;
+    }
 }
 
 template [[host_name("poly_flash_256_mma_0")]] kernel decltype(poly_flash_256_mma<false>) poly_flash_256_mma<false>;

@@ -1965,6 +1965,53 @@ struct BasinKvPool::Impl {
         }
     }
 
+    void launch_materialize_blocks(const int8_t* ck, const int8_t* cv, const float* csk, const float* csv,
+                                   const int32_t* block_ids_dev, uint16_t* dst_k, uint16_t* dst_v,
+                                   int32_t M_stride, int32_t n_blocks, int32_t flushed_blks,
+                                   gpu::Stream stream, const int32_t* blk_tbl = nullptr) {
+        const int32_t H = cfg.n_head_kv;
+        const int32_t B = cfg.block_size;
+        const int32_t D = cfg.head_dim;
+        BasinArgs a;
+        a.p[19] = blk_tbl;
+        a.n[15] = blk_tbl ? bt_cap() : 0;
+        a.p[0] = ck;
+        a.p[1] = cv;
+        a.p[2] = csk;
+        a.p[3] = csv;
+        a.p[4] = block_ids_dev;
+        a.p[6] = dst_k;
+        a.p[7] = dst_v;
+        a.p[8] = d_wht_signs;
+        a.n[0] = H;
+        a.n[1] = M_stride;
+        a.n[2] = B;
+        a.n[3] = D;
+        a.n[4] = n_blocks;
+        a.n[5] = flushed_blks;
+
+        ResBuilder rb;
+        rb.add(ck, gpu::metal::Access::R);
+        rb.add(cv, gpu::metal::Access::R);
+        rb.add(csk, gpu::metal::Access::R);
+        rb.add(csv, gpu::metal::Access::R);
+        rb.add(block_ids_dev, gpu::metal::Access::R);
+        rb.add(dst_k, gpu::metal::Access::W);
+        rb.add(dst_v, gpu::metal::Access::W);
+        rb.add(blk_tbl, gpu::metal::Access::R);
+        if (cfg.host_quant == BasinHostQuant::kWhtInt4) {
+            rb.add(d_wht_signs, gpu::metal::Access::R);
+            const char* kname = pick_wht_kernel(D,
+                "bkv_materialize_blocks_wht4_64", "bkv_materialize_blocks_wht4_128", "bkv_materialize_blocks_wht4_192",
+                "bkv_materialize_blocks_wht4_256", "bkv_materialize_blocks_wht4_320", "bkv_materialize_blocks_wht4_512");
+            const int64_t items = static_cast<int64_t>(n_blocks) * B * H;
+            run_kernel(kname, a, stream, {grid_div(items, 8), 1, 1}, 256, rb);
+        } else {
+            run_kernel("bkv_materialize_blocks_i8", a, stream,
+                       {static_cast<uint32_t>(n_blocks * B), static_cast<uint32_t>(H), 1}, 128, rb);
+        }
+    }
+
     // Dequantize [row0, row0 + count) from st's cold host KV and quantize into st's Q8_0 hot slab at dst_hot_row0.
     void materialize_from_host_to_hot_q8(LayerState& st, int32_t row0, int32_t count,
                                          int64_t dst_hot_row0, gpu::Stream ms) {
@@ -2830,6 +2877,66 @@ void BasinKvPool::materialize_range_f16(int32_t layer, int32_t row0, int32_t cou
                 bck(gpu::memcpy_async(dst_k_f16 + dst_off, st.hot_k + src_off, static_cast<size_t>(tc) * row_bytes, gpu::kDeviceToDevice, ms), "mat tail k");
                 bck(gpu::memcpy_async(dst_v_f16 + dst_off, st.hot_v + src_off, static_cast<size_t>(tc) * row_bytes, gpu::kDeviceToDevice, ms), "mat tail v");
             }
+        }
+    }
+}
+
+void BasinKvPool::materialize_blocks_f16(int32_t layer, const int32_t* block_ids_dev, int32_t n_blocks,
+                                         uint16_t* dst_k_f16, uint16_t* dst_v_f16, void* main_stream) {
+    impl_->validate_layer(layer);
+    if (n_blocks <= 0) return;
+    if (!block_ids_dev || !dst_k_f16 || !dst_v_f16)
+        throw std::invalid_argument("BasinKV: null materialize_blocks_f16 argument");
+
+    ScopedDevice dev(impl_->cfg.device_id);
+    gpu::Stream ms = to_stream(main_stream);
+    impl_->sync_layer_if_dirty(layer, ms);
+
+    LayerState& st = impl_->layers[static_cast<size_t>(layer)];
+    impl_->ensure_completed_tail_flushed(st, ms);
+
+    const int32_t H = impl_->cfg.n_head_kv;
+    const int32_t M = impl_->cfg.max_blocks();
+    const int32_t B = impl_->cfg.block_size;
+    const int32_t D = impl_->cfg.head_dim;
+
+    if (impl_->use_uva) {
+        impl_->launch_materialize_blocks(impl_->cold_dk(st), impl_->cold_dv(st),
+                                         impl_->cold_dsk(st), impl_->cold_dsv(st),
+                                         block_ids_dev, dst_k_f16, dst_v_f16,
+                                         M, n_blocks, st.flushed_blks, ms, impl_->bt_arg(st));
+    } else {
+        std::vector<int32_t> h_ids(static_cast<size_t>(n_blocks));
+        bck(gpu::memcpy_async(h_ids.data(), block_ids_dev, static_cast<size_t>(n_blocks) * sizeof(int32_t),
+                              gpu::kDeviceToHost, ms), "non-uva mat_blocks ids");
+        bck(gpu::stream_synchronize(ms), "non-uva mat_blocks sync");
+        const size_t hd = static_cast<size_t>(impl_->cfg.host_kv_dim());
+        const size_t be = static_cast<size_t>(B) * hd;
+        const int32_t max_tile = std::max<int32_t>(1, impl_->stage_cap_blks / H);
+        const int32_t W = impl_->cfg.resident_blocks();
+        const int32_t tail_slot = (st.seq_len <= W * B) ? st.flushed_blks : impl_->cfg.tail_slot();
+        for (int32_t b_off = 0; b_off < n_blocks; b_off += max_tile) {
+            const int32_t nb = std::min(n_blocks - b_off, max_tile);
+            for (int32_t j = 0; j < nb; ++j) {
+                const int32_t blk = h_ids[static_cast<size_t>(b_off + j)];
+                if (blk < 0 || blk >= st.flushed_blks)
+                    throw std::out_of_range("BasinKV: materialize_blocks_f16 block ID out of flushed bounds");
+                for (int32_t h = 0; h < H; ++h) {
+                    const size_t src_off = static_cast<size_t>(h) * M + static_cast<size_t>(blk);
+                    const size_t dst_off = static_cast<size_t>(h) * nb + static_cast<size_t>(j);
+                    bck(gpu::memcpy_async(impl_->stage_k_dev + dst_off * be, st.host_k_i8 + src_off * be, be, gpu::kHostToDevice, ms), "non-uva mat_blks k");
+                    bck(gpu::memcpy_async(impl_->stage_v_dev + dst_off * be, st.host_v_i8 + src_off * be, be, gpu::kHostToDevice, ms), "non-uva mat_blks v");
+                    bck(gpu::memcpy_async(impl_->stage_sk_dev + dst_off * B, st.host_k_scale + src_off * B, static_cast<size_t>(B) * sizeof(float), gpu::kHostToDevice, ms), "non-uva mat_blks sk");
+                    bck(gpu::memcpy_async(impl_->stage_sv_dev + dst_off * B, st.host_v_scale + src_off * B, static_cast<size_t>(B) * sizeof(float), gpu::kHostToDevice, ms), "non-uva mat_blks sv");
+                }
+            }
+            const int64_t dst_row_off = static_cast<int64_t>(b_off) * B * H * D;
+            impl_->launch_materialize(impl_->stage_k_dev, impl_->stage_v_dev,
+                                      impl_->stage_sk_dev, impl_->stage_sv_dev,
+                                      nullptr, nullptr,
+                                      dst_k_f16 + dst_row_off, dst_v_f16 + dst_row_off,
+                                      nb, 0, nb * B, nb * B, tail_slot, ms);
+            bck(gpu::stream_synchronize(ms), "non-uva mat_blks tile sync");
         }
     }
 }

@@ -2230,10 +2230,23 @@ void Qwen4::alloc_caches() {
             if (min_idx_block > 0) {
                 const int max_qsa_blocks = (opt_.max_context + min_idx_block - 1) / min_idx_block;
                 basin_bscore_blocks_ = cfg.max_blocks();
+                basin_qsa_max_blocks_ = max_qsa_blocks;
                 basin_qsa_buf_ = (float*) dmalloc((size_t) max_qsa_blocks * sizeof(float), "BasinKV QSA block scores");
-                std::fprintf(stderr, "strata-poly: Qwen4 BasinKV-QSA: trunk indexer resident (%d blocks x %d dim, ratio %d)\n",
+                const char* qsa_pf_env = std::getenv("STRATA_METAL_BASINKV_QSA_PREFILL");
+                const bool qsa_pf_on = qsa_pf_env && std::strcmp(qsa_pf_env, "1") == 0;
+                if (qsa_pf_on && cfg.block_size > 0 && idx_heads_ > 0 && idx_dim_ > 0) {
+                    basin_qsa_probe_q_ = (float*) dmalloc(8u * (size_t) idx_heads_ * (size_t) idx_dim_ * sizeof(float),
+                                                          "BasinKV QSA prefill probe Q");
+                    basin_qsa_probe_scores_ = (float*) dmalloc(8u * (size_t) max_qsa_blocks * sizeof(float),
+                                                               "BasinKV QSA prefill probe scores");
+                    const int max_sel_blks = std::max(1, basin_stage_rows_ / cfg.block_size);
+                    basin_qsa_sel_blks_ = (int32_t*) dmalloc((size_t) max_sel_blks * sizeof(int32_t),
+                                                             "BasinKV QSA prefill selected blocks");
+                }
+                std::fprintf(stderr, "strata-poly: Qwen4 BasinKV-QSA: trunk indexer resident (%d blocks x %d dim, ratio %d%s)\n",
                              max_qsa_blocks, idx_dim_,
-                             std::max(1, cfg.block_size / min_idx_block));
+                             std::max(1, cfg.block_size / min_idx_block),
+                             basin_qsa_sel_blks_ ? ", QSA-sparse prefill ON" : "");
             }
         }
     }
@@ -5654,7 +5667,7 @@ void Qwen4::on_whole_window_graph_launch() {
 // --basinkv-qsa: score every complete index block of the history with the model's own QSA indexer and hand the
 // reduction onto BasinKV's 16-token blocks straight to its selector (into this layer's private score plane so
 // background selection across layers never aliases).
-void Qwen4::basin_qsa_select(Block& B, CacheSlot& S, int64_t pos, int n, int cap) {
+void Qwen4::basin_qsa_select(Block& B, CacheSlot& S, int64_t pos, int n, int cap, bool idx_q_ready) {
     BasinKvPool* pool = basinkv_cur();
     if (!basinkv_qsa_on() || !pool || S.basin_layer < 0 || B.idx_block <= 0 || !basin_qsa_buf_ || !S.idx_pool) return;
     float* dst = pool->external_scores_buffer(S.basin_layer);
@@ -5668,10 +5681,12 @@ void Qwen4::basin_qsa_select(Block& B, CacheSlot& S, int64_t pos, int n, int cap
         pool->submit_select_from_scores(S.basin_layer, dst, st_, eff_cap);
         return;
     }
-    int64_t first;
-    const int32_t* axes = turns(pos, n, &first);
-    head_norm_rope(idx_qraw_, idx_dim_, fp(B.idx_q_norm), idx_q_, idx_dim_, idx_heads_, n_rot_, theta_scale_,
-                   first, n, rms_eps_, st_, nullptr, axes, sections_, nullptr);
+    if (!idx_q_ready) {
+        int64_t first;
+        const int32_t* axes = turns(pos, n, &first);
+        head_norm_rope(idx_qraw_, idx_dim_, fp(B.idx_q_norm), idx_q_, idx_dim_, idx_heads_, n_rot_, theta_scale_,
+                       first, n, rms_eps_, st_, nullptr, axes, sections_, nullptr);
+    }
     const size_t iq = (size_t) idx_heads_ * (size_t) idx_dim_;
     const float* q1 = idx_q_ + (size_t) (n - 1) * iq;
     // Wait for any previous background select on THIS layer before writing its private score buffer on st_.
@@ -5726,6 +5741,99 @@ void Qwen4::attn_basinkv_exact(CacheSlot& S, int64_t pos, int n, const float* q,
                                  n_full, n_head_, head_dim_, st_);
         }
     }
+}
+
+bool Qwen4::attn_basinkv_qsa_prefill(Block& B, CacheSlot& S, int64_t pos, int n, const float* q, float* out) {
+    BasinKvPool* pool = basinkv_cur();
+    if (!pool || metal_bell_in_pass() || S.basin_layer < 0 || B.idx_block <= 0 || !S.idx_pool ||
+        !basin_qsa_probe_q_ || !basin_qsa_probe_scores_ || !basin_qsa_sel_blks_) {
+        return false;
+    }
+    const int blk_sz = pool->config().block_size;
+    if (blk_sz <= 0 || (blk_sz % B.idx_block) != 0) return false;
+    const int ratio = blk_sz / B.idx_block;
+    const int past_blks = (int) (pos / blk_sz);
+    const int64_t pack_start = (int64_t) past_blks * blk_sz;
+    const int pack_rows = (int) ((pos + n) - pack_start);
+    if (pack_rows <= 0 || pack_rows >= basin_stage_rows_) return false;
+    const int k_past = (basin_stage_rows_ - pack_rows) / blk_sz;
+    if (past_blks <= k_past || k_past * blk_sz < n) return false;
+    const int sink_blks = std::min(pool->config().sink_blocks, past_blks);
+    const int local_blks = std::min(pool->config().local_blocks, std::max(0, past_blks - sink_blks));
+    const int k_sel = k_past - sink_blks - local_blks;
+    if (k_sel <= 0) return false;
+    const int elig_lo = sink_blks;
+    const int elig_hi = past_blks - local_blks;
+    const int nb4 = past_blks * ratio;
+    if (nb4 <= 0 || nb4 > basin_qsa_max_blocks_) return false;
+
+    int64_t first;
+    const int32_t* axes = turns(pos, n, &first);
+    head_norm_rope(idx_qraw_, idx_dim_, fp(B.idx_q_norm), idx_q_, idx_dim_, idx_heads_, n_rot_, theta_scale_,
+                   first, n, rms_eps_, st_, nullptr, axes, sections_, nullptr);
+
+    const int n_probe = std::min(8, n);
+    const size_t iq = (size_t) idx_heads_ * (size_t) idx_dim_;
+    for (int p = 0; p < n_probe; ++p) {
+        const int qi = (n_probe == 1) ? (n - 1) : (int) ((int64_t) p * (n - 1) / (n_probe - 1));
+        ck(cudaMemcpyAsync(basin_qsa_probe_q_ + (size_t) p * iq, idx_q_ + (size_t) qi * iq,
+                           iq * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
+           "BasinKV QSA prefill gather probe q");
+    }
+    q4_qsa_score(basin_qsa_probe_q_, S.idx_pool, basin_qsa_probe_scores_, nb4, nb4,
+                 idx_heads_, idx_dim_, B.idx_block, pack_start - 1, n_probe, st_, nullptr);
+
+    std::vector<float> h_scores((size_t) n_probe * (size_t) nb4);
+    ck(cudaMemcpyAsync(h_scores.data(), basin_qsa_probe_scores_,
+                       h_scores.size() * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
+       "BasinKV QSA prefill scores d2h");
+    ck(cudaStreamSynchronize(cs(st_)), "BasinKV QSA prefill scores sync");
+
+    std::vector<std::pair<float, int32_t>> cand;
+    cand.reserve((size_t) (elig_hi - elig_lo));
+    for (int b = elig_lo; b < elig_hi; ++b) {
+        float best = -std::numeric_limits<float>::infinity();
+        const int b4_0 = b * ratio;
+        for (int p = 0; p < n_probe; ++p) {
+            const float* row_s = h_scores.data() + (size_t) p * (size_t) nb4 + b4_0;
+            for (int r = 0; r < ratio; ++r) {
+                if (row_s[r] > best) best = row_s[r];
+            }
+        }
+        cand.emplace_back(best, (int32_t) b);
+    }
+    auto cmp_desc = [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
+        return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+    };
+    std::nth_element(cand.begin(), cand.begin() + k_sel, cand.end(), cmp_desc);
+
+    std::vector<int32_t> sel_blks;
+    sel_blks.reserve((size_t) k_past);
+    for (int b = 0; b < sink_blks; ++b) sel_blks.push_back((int32_t) b);
+    const size_t mid_start = sel_blks.size();
+    for (int i = 0; i < k_sel; ++i) sel_blks.push_back(cand[(size_t) i].second);
+    std::sort(sel_blks.begin() + (ptrdiff_t) mid_start, sel_blks.end());
+    for (int b = elig_hi; b < past_blks; ++b) sel_blks.push_back((int32_t) b);
+
+    ck(cudaMemcpyAsync(basin_qsa_sel_blks_, sel_blks.data(), sel_blks.size() * sizeof(int32_t),
+                       cudaMemcpyHostToDevice, cs(st_)),
+       "BasinKV QSA prefill sel_blks h2d");
+
+    const bool fd = fdec_ && pos >= fdec_from_;
+    float* acc_ml = part_ml_;
+    float* piece_ml = part_ml_ + 2 * (size_t) n * n_head_;
+    const Kvq8 empty_q8{};
+    const int m_past = k_past * blk_sz;
+
+    // Piece 1: Selected past blocks (sink + QSA top-K + local), whole=true.
+    pool->materialize_blocks_f16(S.basin_layer, basin_qsa_sel_blks_, k_past, basin_stage_k_, basin_stage_v_, st_);
+    attn_piece(q, basin_stage_k_, basin_stage_v_, empty_q8, empty_q8, (int64_t) m_past - n, n, true, out, acc_ml, fd);
+
+    // Piece 2: Current pack [pack_start, pos + n) with exact causal mask + online softmax merge.
+    pool->materialize_range_f16(S.basin_layer, (int32_t) pack_start, pack_rows, basin_stage_k_, basin_stage_v_, st_);
+    attn_piece(q, basin_stage_k_, basin_stage_v_, empty_q8, empty_q8, pos - pack_start, n, false, part_out_, piece_ml, fd);
+    merge_attn_piece(out, acc_ml, part_out_, piece_ml, n, n_head_, head_dim_, st_);
+    return true;
 }
 
 void Qwen4::attn_basinkv(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
@@ -5870,12 +5978,18 @@ void Qwen4::attn_basinkv(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
         // Long-context prefill chunk (including prompt tail 1 < n < kStageRows): exact chunked online softmax
         // over materialized host KV + prime sparse working set with the final prompt query for decode token 0.
         attn_store(B, S, pos, n, qkv_proj_done);
-        attn_basinkv_exact(S, pos, n, q_, att_);
+        bool idx_q_ready = false;
+        if (use_qsa_sel && pos >= basin_stage_rows_ && basin_qsa_sel_blks_ != nullptr) {
+            idx_q_ready = attn_basinkv_qsa_prefill(B, S, pos, n, q_, att_);
+        }
+        if (!idx_q_ready) {
+            attn_basinkv_exact(S, pos, n, q_, att_);
+        }
         if (!prefill_more_packs_) {
             const float* q_last = q_ + (size_t) (n - 1) * (size_t) n_head_ * (size_t) head_dim_;
             const int prime_cap = std::min(64, pool->config().sparse_blocks);
             if (prime_cap > 0) {
-                if (use_qsa_sel) basin_qsa_select(B, S, pos, n, prime_cap);
+                if (use_qsa_sel) basin_qsa_select(B, S, pos, n, prime_cap, idx_q_ready);
                 else pool->submit_lookahead_f32(S.basin_layer, q_last, st_, prime_cap);
             }
         }

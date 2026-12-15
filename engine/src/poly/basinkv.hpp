@@ -403,6 +403,12 @@ public:
     void materialize_range_f16(int32_t layer, int32_t row0, int32_t count,
                                uint16_t* dst_k_f16, uint16_t* dst_v_f16, void* main_stream = nullptr);
 
+    /// Reconstruct selected flushed logical blocks `block_ids_dev[0 .. n_blocks)` (device memory,
+    /// each block ID in `[0, seq_len / block_size)`) into contiguous FP16 NHD GPU buffers
+    /// `dst_k_f16` / `dst_v_f16` (`[n_blocks * block_size, H_kv, D]`).
+    void materialize_blocks_f16(int32_t layer, const int32_t* block_ids_dev, int32_t n_blocks,
+                                uint16_t* dst_k_f16, uint16_t* dst_v_f16, void* main_stream = nullptr);
+
     /// Eager single-token decode append from FP32 `[H_kv, D]`. Auto-truncates if `pos < seq_len`.
     void append_decode_token_f32(int32_t layer, const float* k_f32, const float* v_f32,
                                  int32_t pos, void* main_stream = nullptr);

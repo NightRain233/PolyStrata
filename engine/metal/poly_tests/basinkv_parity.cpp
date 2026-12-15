@@ -4780,6 +4780,103 @@ void test_wave1_defer_hot_rebuild_and_trunc0(BasinHostQuant hq, BasinHotQuant ho
     gpu::stream_destroy(st);
 }
 
+void test_wave2_materialize_blocks_f16(BasinHostQuant hq, bool paged, bool disable_uva) {
+    std::printf("[test] wave2 materialize_blocks_f16 (hq=%s paged=%d non_uva=%d)\n",
+                basinkv_host_quant_name(hq), int(paged), int(disable_uva));
+    BasinKvConfig cfg;
+    cfg.n_layers = 1;
+    cfg.n_head_q = 16;
+    cfg.n_head_kv = 2;
+    cfg.head_dim = 256;
+    cfg.rope_dim = 64;
+    cfg.block_size = 16;
+    cfg.sink_blocks = 2;
+    cfg.sparse_blocks = 8;
+    cfg.local_blocks = 4;
+    cfg.max_seq_len = 512;
+    cfg.host_quant = hq;
+    cfg.hot_quant = BasinHotQuant::kQ8_0;
+    cfg.disable_uva = disable_uva;
+
+    gpu::Stream st = nullptr;
+    check_gpu(gpu::stream_create(&st), "w2mb stream");
+
+    const int32_t B = cfg.block_size;
+    const int32_t total_n = 22 * B + 5;  // 357 tokens: 22 flushed blocks + 5 open-tail rows
+    const size_t kv_stride = static_cast<size_t>(cfg.n_head_kv) * cfg.head_dim;
+    std::mt19937 rng(20261215u + static_cast<uint32_t>(hq) * 17u + (paged ? 3u : 0u));
+    std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+    std::vector<float> h_k(static_cast<size_t>(total_n) * kv_stride);
+    std::vector<float> h_v(static_cast<size_t>(total_n) * kv_stride);
+    for (auto& x : h_k) x = dist(rng);
+    for (auto& x : h_v) x = dist(rng);
+
+    float *d_k = nullptr, *d_v = nullptr;
+    check_gpu(gpu::malloc_device(&d_k, h_k.size() * sizeof(float)), "w2mb d_k");
+    check_gpu(gpu::malloc_device(&d_v, h_v.size() * sizeof(float)), "w2mb d_v");
+    check_gpu(gpu::memcpy_async(d_k, h_k.data(), h_k.size() * sizeof(float), gpu::kHostToDevice, st), "w2mb h2d k");
+    check_gpu(gpu::memcpy_async(d_v, h_v.data(), h_v.size() * sizeof(float), gpu::kHostToDevice, st), "w2mb h2d v");
+
+    std::shared_ptr<BasinKvBlockStore> store;
+    BasinKvPool pool;
+    if (paged) {
+        store = BasinKvBlockStore::create(cfg, 1, 0, 64);
+        pool.init(cfg, store);
+    } else {
+        pool.init(cfg);
+    }
+    pool.append_prefill_chunk_f32(0, d_k, d_v, 0, total_n, st);
+
+    // Reference: materialize all 22 flushed blocks via materialize_range_f16
+    const int32_t flushed_rows = 22 * B;
+    uint16_t *dk_ref = nullptr, *dv_ref = nullptr;
+    check_gpu(gpu::malloc_device(&dk_ref, static_cast<size_t>(flushed_rows) * kv_stride * sizeof(uint16_t)), "w2mb dkr");
+    check_gpu(gpu::malloc_device(&dv_ref, static_cast<size_t>(flushed_rows) * kv_stride * sizeof(uint16_t)), "w2mb dvr");
+    pool.materialize_range_f16(0, 0, flushed_rows, dk_ref, dv_ref, st);
+
+    // Non-contiguous sorted subset of flushed blocks (sink + scattered middle + local)
+    const std::vector<int32_t> sel_blks = {0, 1, 3, 7, 10, 14, 15, 19, 21};
+    const int32_t n_sel = static_cast<int32_t>(sel_blks.size());
+    int32_t* d_sel = nullptr;
+    uint16_t *dk_sel = nullptr, *dv_sel = nullptr;
+    check_gpu(gpu::malloc_device(&d_sel, sel_blks.size() * sizeof(int32_t)), "w2mb d_sel");
+    check_gpu(gpu::memcpy_async(d_sel, sel_blks.data(), sel_blks.size() * sizeof(int32_t), gpu::kHostToDevice, st), "w2mb h2d sel");
+    check_gpu(gpu::malloc_device(&dk_sel, static_cast<size_t>(n_sel * B) * kv_stride * sizeof(uint16_t)), "w2mb dks");
+    check_gpu(gpu::malloc_device(&dv_sel, static_cast<size_t>(n_sel * B) * kv_stride * sizeof(uint16_t)), "w2mb dvs");
+    pool.materialize_blocks_f16(0, d_sel, n_sel, dk_sel, dv_sel, st);
+
+    std::vector<uint16_t> kr(static_cast<size_t>(flushed_rows) * kv_stride);
+    std::vector<uint16_t> vr(static_cast<size_t>(flushed_rows) * kv_stride);
+    std::vector<uint16_t> ks(static_cast<size_t>(n_sel * B) * kv_stride);
+    std::vector<uint16_t> vs(static_cast<size_t>(n_sel * B) * kv_stride);
+    check_gpu(gpu::memcpy_async(kr.data(), dk_ref, kr.size() * sizeof(uint16_t), gpu::kDeviceToHost, st), "w2mb kr");
+    check_gpu(gpu::memcpy_async(vr.data(), dv_ref, vr.size() * sizeof(uint16_t), gpu::kDeviceToHost, st), "w2mb vr");
+    check_gpu(gpu::memcpy_async(ks.data(), dk_sel, ks.size() * sizeof(uint16_t), gpu::kDeviceToHost, st), "w2mb ks");
+    check_gpu(gpu::memcpy_async(vs.data(), dv_sel, vs.size() * sizeof(uint16_t), gpu::kDeviceToHost, st), "w2mb vs");
+    check_gpu(gpu::stream_synchronize(st), "w2mb sync");
+
+    const size_t blk_elems = static_cast<size_t>(B) * kv_stride;
+    bool exact = true;
+    for (int32_t i = 0; i < n_sel && exact; ++i) {
+        const size_t ref_off = static_cast<size_t>(sel_blks[static_cast<size_t>(i)]) * blk_elems;
+        const size_t sel_off = static_cast<size_t>(i) * blk_elems;
+        if (std::memcmp(kr.data() + ref_off, ks.data() + sel_off, blk_elems * sizeof(uint16_t)) != 0 ||
+            std::memcmp(vr.data() + ref_off, vs.data() + sel_off, blk_elems * sizeof(uint16_t)) != 0) {
+            exact = false;
+        }
+    }
+    expect_true(exact, "materialize_blocks_f16 must match materialize_range_f16 bit-for-bit");
+
+    gpu::free_device(d_k);
+    gpu::free_device(d_v);
+    gpu::free_device(dk_ref);
+    gpu::free_device(dv_ref);
+    gpu::free_device(d_sel);
+    gpu::free_device(dk_sel);
+    gpu::free_device(dv_sel);
+    gpu::stream_destroy(st);
+}
+
 }  // namespace
 
 int main() {
@@ -4861,6 +4958,12 @@ int main() {
     test_wave1_defer_hot_rebuild_and_trunc0(BasinHostQuant::kWhtInt4, BasinHotQuant::kF16);
     test_wave1_defer_hot_rebuild_and_trunc0(BasinHostQuant::kInt8, BasinHotQuant::kQ8_0);
     test_wave1_defer_hot_rebuild_and_trunc0(BasinHostQuant::kWhtInt4, BasinHotQuant::kQ8_0);
+    test_wave2_materialize_blocks_f16(BasinHostQuant::kInt8, false, false);
+    test_wave2_materialize_blocks_f16(BasinHostQuant::kWhtInt4, false, false);
+    test_wave2_materialize_blocks_f16(BasinHostQuant::kInt8, true, false);
+    test_wave2_materialize_blocks_f16(BasinHostQuant::kWhtInt4, true, false);
+    test_wave2_materialize_blocks_f16(BasinHostQuant::kInt8, false, true);
+    test_wave2_materialize_blocks_f16(BasinHostQuant::kWhtInt4, false, true);
 
     if (g_failures > 0) {
         std::fprintf(stderr, "poly_basinkv_parity: %d failure(s)\n", g_failures);

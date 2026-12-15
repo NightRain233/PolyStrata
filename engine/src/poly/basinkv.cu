@@ -5057,6 +5057,44 @@ void BasinKvPool::materialize_range_f16(int32_t layer, int32_t row0, int32_t cou
     }
 }
 
+void BasinKvPool::materialize_blocks_f16(int32_t layer, const int32_t* block_ids_dev, int32_t n_blocks,
+                                         uint16_t* dst_k_f16, uint16_t* dst_v_f16, void* main_stream) {
+    impl_->validate_layer(layer);
+    if (n_blocks <= 0) return;
+    if (!block_ids_dev || !dst_k_f16 || !dst_v_f16)
+        throw std::invalid_argument("BasinKV: null materialize_blocks_f16 argument");
+
+    ScopedDevice dev(impl_->cfg.device_id);
+    cudaStream_t ms = to_stream(main_stream);
+    wait_layer_ready(layer, main_stream);
+    impl_->sync_layer_if_dirty(layer, ms);
+
+    LayerState& st = impl_->layers[static_cast<size_t>(layer)];
+    impl_->ensure_completed_tail_flushed(st, ms);
+
+    std::vector<int32_t> h_ids(static_cast<size_t>(n_blocks));
+    bck(cudaMemcpyAsync(h_ids.data(), block_ids_dev, static_cast<size_t>(n_blocks) * sizeof(int32_t),
+                        cudaMemcpyDeviceToHost, ms), "mat_blocks ids d2h");
+    bck(cudaStreamSynchronize(ms), "mat_blocks ids sync");
+
+    const int32_t B = impl_->cfg.block_size;
+    const size_t blk_elems = static_cast<size_t>(B) * static_cast<size_t>(impl_->cfg.n_head_kv) *
+                             static_cast<size_t>(impl_->cfg.head_dim);
+    for (int32_t i = 0; i < n_blocks; ) {
+        const int32_t b0 = h_ids[static_cast<size_t>(i)];
+        if (b0 < 0 || b0 >= st.flushed_blks)
+            throw std::out_of_range("BasinKV: materialize_blocks_f16 block ID out of flushed bounds");
+        int32_t run = 1;
+        while (i + run < n_blocks && h_ids[static_cast<size_t>(i + run)] == b0 + run &&
+               b0 + run < st.flushed_blks) {
+            ++run;
+        }
+        const size_t off = static_cast<size_t>(i) * blk_elems;
+        materialize_range_f16(layer, b0 * B, run * B, dst_k_f16 + off, dst_v_f16 + off, main_stream);
+        i += run;
+    }
+}
+
 void BasinKvPool::append_decode_token_f32(int32_t layer, const float* k_f32, const float* v_f32,
                                           int32_t pos, void* main_stream) {
     impl_->validate_layer(layer);

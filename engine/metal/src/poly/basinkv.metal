@@ -2374,6 +2374,97 @@ INST_MATERIALIZE_WHT4(256)
 INST_MATERIALIZE_WHT4(320)
 INST_MATERIALIZE_WHT4(512)
 
+// ---- 7b. Materialize Selected Flushed Logical Blocks block_ids[0..n_blocks) -> Contiguous NHD FP16 ----
+
+kernel void bkv_materialize_blocks_i8(
+    constant BasinArgs& a [[buffer(0)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 shape [[threads_per_threadgroup]]
+) {
+    const uint nt = shape.x;
+    const int H_kv = a.n[0], M = a.n[1], B = a.n[2], D = a.n[3];
+    const int n_blocks = a.n[4], flushed_blks = a.n[5];
+    const int r = int(group.x);
+    const int h = int(group.y);
+    const int count = n_blocks * B;
+    if (r >= count || h >= H_kv) return;
+
+    const int out_blk = r / B;
+    const int off = r - out_blk * B;
+    device const int* block_ids = static_cast<device const int*>(a.p[4]);
+    const int blk = block_ids[out_blk];
+    if (blk < 0 || blk >= flushed_blks) return;
+
+    const long bidx = bkv_cold_idx(a, h, blk, H_kv, M);
+    if (bidx < 0) return;
+
+    const long dst_off = (long(r) * long(H_kv) + long(h)) * long(D);
+    device half* dst_k = static_cast<device half*>(a.p[6]);
+    device half* dst_v = static_cast<device half*>(a.p[7]);
+
+    const long src_base = (bidx * long(B) + long(off)) * long(D);
+    device const char*  cpu_k  = static_cast<device const char*>(a.p[0]);
+    device const char*  cpu_v  = static_cast<device const char*>(a.p[1]);
+    device const float* cpu_sk = static_cast<device const float*>(a.p[2]);
+    device const float* cpu_sv = static_cast<device const float*>(a.p[3]);
+    const float ks = cpu_sk[bidx * long(B) + long(off)];
+    const float vs = cpu_sv[bidx * long(B) + long(off)];
+    for (int d = int(tid); d < D; d += int(nt)) {
+        dst_k[dst_off + d] = half(float(cpu_k[src_base + d]) * ks);
+        dst_v[dst_off + d] = half(float(cpu_v[src_base + d]) * vs);
+    }
+}
+
+template <int D_CONST>
+kernel void bkv_materialize_blocks_wht4_t(
+    constant BasinArgs& a [[buffer(0)]],
+    uint gx [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    const int H_kv = a.n[0], M = a.n[1], B = a.n[2];
+    const int n_blocks = a.n[4], flushed_blks = a.n[5];
+    const uint warp_id = tid >> 5u;
+    const uint lane    = tid & 31u;
+    const int item = int(gx) * 8 + int(warp_id);
+    const int total_items = n_blocks * B * H_kv;
+    if (item >= total_items) return;
+
+    const int r = item / H_kv;
+    const int h = item - r * H_kv;
+    const int out_blk = r / B;
+    const int off = r - out_blk * B;
+    device const int* block_ids = static_cast<device const int*>(a.p[4]);
+    const int blk = block_ids[out_blk];
+    if (blk < 0 || blk >= flushed_blks) return;
+
+    const long bidx = bkv_cold_idx(a, h, blk, H_kv, M);
+    if (bidx < 0) return;
+
+    const long dst_off = long(item) * long(D_CONST);
+    device half* dst_k = static_cast<device half*>(a.p[6]);
+    device half* dst_v = static_cast<device half*>(a.p[7]);
+
+    constexpr int DH = D_CONST / 2;
+    const long src_base = (bidx * long(B) + long(off)) * long(DH);
+    device const uchar* sk     = static_cast<device const uchar*>(a.p[0]) + src_base;
+    device const uchar* sv     = static_cast<device const uchar*>(a.p[1]) + src_base;
+    device const float* cpu_sk = static_cast<device const float*>(a.p[2]);
+    device const float* cpu_sv = static_cast<device const float*>(a.p[3]);
+    device const float* signs  = static_cast<device const float*>(a.p[8]);
+    dequantize_vec_wht4_to_f16_warp<D_CONST>(sk, cpu_sk[bidx * long(B) + long(off)], signs, dst_k + dst_off, lane);
+    dequantize_vec_wht4_to_f16_warp<D_CONST>(sv, cpu_sv[bidx * long(B) + long(off)], signs, dst_v + dst_off, lane);
+}
+
+#define INST_MATERIALIZE_BLOCKS_WHT4(D) \
+    template [[host_name("bkv_materialize_blocks_wht4_" #D)]] kernel decltype(bkv_materialize_blocks_wht4_t<D>) bkv_materialize_blocks_wht4_t<D>;
+INST_MATERIALIZE_BLOCKS_WHT4(64)
+INST_MATERIALIZE_BLOCKS_WHT4(128)
+INST_MATERIALIZE_BLOCKS_WHT4(192)
+INST_MATERIALIZE_BLOCKS_WHT4(256)
+INST_MATERIALIZE_BLOCKS_WHT4(320)
+INST_MATERIALIZE_BLOCKS_WHT4(512)
+
 // ---- 8. Re-seed Hot Slab from Host KV According to `gpu_to_cpu[H_kv, W]` ----
 
 kernel void bkv_reseed_i8(

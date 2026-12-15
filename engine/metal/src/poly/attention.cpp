@@ -213,7 +213,7 @@ void attend_batch(void*,const float* q,const uint16_t* k,const uint16_t* v,int64
         return !(e && std::string(e)=="0");
     }();
     const int per=heads/kv;
-    const bool use_256_mma=(dim==256 && per>=1 && per<=8 && !ml_out && flash256_mma);
+    const bool use_256_mma=(dim==256 && per>=1 && per<=8 && flash256_mma);
     const bool is_q8=kq.codes!=nullptr;
     Args a;a.p[0]=q;a.p[1]=k;a.p[2]=v;a.p[3]=out;
     a.p[5]=kq.codes;a.p[6]=kq.scales;a.p[7]=vq.codes;a.p[8]=vq.scales;a.p[10]=ml_out;
@@ -235,7 +235,7 @@ void attend_batch(void*,const float* q,const uint16_t* k,const uint16_t* v,int64
         const int qt=8/per;
         const char* name=is_q8?"poly_flash_256_mma_1":"poly_flash_256_mma_0";
         metal_detail::dispatch("poly_flash",source,name,a,s,{uint32_t(kv),uint32_t((rows+qt-1)/qt),1},
-                               128u,{a.p,9,true,nullptr,mf,sf});
+                               128u,{a.p,11,true,nullptr,mf,sf});
         return;
     }
     const int g_tile=(dim==256)?1:std::min(per,4),n_gqa=(per+g_tile-1)/g_tile;

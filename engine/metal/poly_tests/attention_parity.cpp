@@ -91,6 +91,127 @@ int main(){
         attention(256,quant,window,window?96:0,whole,per*2,2,37,160,false,0,true);
         attention(256,quant,window?7:0,window?11:0,whole,per*2,2,37,37,false,0,true);
     }
+    // D=256 attend_batch with non-null ml_out (poly_flash_256_mma vs CPU ref) + multi-chunk merge_attn_piece
+    {
+        auto test_ml=[&](int heads,int kv,int rows,int total,bool quant,bool whole){
+            const int dim=256,pos=total-rows,n=kv*dim;
+            auto keys=values(size_t(total)*n),vals=values(size_t(total)*n,.63f),query=values(size_t(rows)*heads*dim,.42f);
+            Buffer dk(keys),dv(vals),dq(query),kcache(size_t(total)*n*2),vcache(size_t(total)*n*2),
+                   kscale(size_t(total)*n/32*2),vscale(size_t(total)*n/32*2),
+                   out(size_t(rows)*heads*dim*4),ml(size_t(rows)*heads*8),at(8);
+            long long z=0;at.put(&z,8);
+            if(quant){p::store_q8_at(dk.as(),kcache.as<int8_t>(),kscale.as<uint16_t>(),n,at.as<long long>(),total,0,s);
+                      p::store_q8_at(dv.as(),vcache.as<int8_t>(),vscale.as<uint16_t>(),n,at.as<long long>(),total,0,s);}
+            else {p::store_f16(dk.as(),kcache.as<uint16_t>(),n,0,total,s);
+                  p::store_f16(dv.as(),vcache.as<uint16_t>(),n,0,total,s);}
+            ck(g::stream_synchronize(s));
+            auto decode=[&](Buffer& c,Buffer& sc){
+                auto hf=c.read<_Float16>(size_t(total)*n);auto cd=c.read<int8_t>(size_t(total)*n);auto sl=sc.read<_Float16>(size_t(total)*n/32);
+                std::vector<float> r(size_t(total)*n);
+                for(int i=0;i<total*n;++i) r[i]=quant?float(_Float16(cd[i]*float(sl[i/32]))):float(hf[i]);
+                return r;
+            };
+            auto k=decode(kcache,kscale),v=decode(vcache,vscale),qr=query;
+            for(auto& x:qr) x=float(_Float16(x));
+            std::vector<float> ref_out(size_t(rows)*heads*dim),ref_ml(size_t(rows)*heads*2);
+            for(int t=0;t<rows;++t)for(int h=0;h<heads;++h){
+                int hi=whole?total-1:pos+t;
+                std::vector<double> sc;double mx=-1e100;
+                for(int j=0;j<=hi;++j){
+                    int off=(j*kv+h/(heads/kv))*dim;double dot=0;
+                    for(int d=0;d<dim;++d) dot+=double(qr[(t*heads+h)*dim+d])*k[off+d];
+                    sc.push_back(dot*.125);mx=std::max(mx,dot*.125);
+                }
+                double denom=0;for(auto& a:sc){a=std::exp(a-mx);denom+=a;}
+                ref_ml[2*(t*heads+h)]=float(mx);ref_ml[2*(t*heads+h)+1]=float(denom);
+                for(int d=0;d<dim;++d){
+                    double sum=0;for(int j=0;j<=hi;++j) sum+=sc[j]*v[(j*kv+h/(heads/kv))*dim+d];
+                    ref_out[(t*heads+h)*dim+d]=float(sum/denom);
+                }
+            }
+            p::Kvq8 kq{quant?kcache.as<int8_t>():nullptr,kscale.as<uint16_t>()},
+                    vq{quant?vcache.as<int8_t>():nullptr,vscale.as<uint16_t>()};
+            g::metal::set_optimize(true);
+            p::attend_batch(nullptr,dq.as(),kcache.as<uint16_t>(),vcache.as<uint16_t>(),pos,rows,nullptr,0,nullptr,
+                            out.as(),dim,heads,kv,.125f,s,0,0,whole,kq,vq,nullptr,nullptr,0,nullptr,ml.as());
+            ck(g::stream_synchronize(s));
+            g::metal::set_optimize(false);
+            char lbl[128];
+            std::snprintf(lbl,sizeof lbl,"flash256_ml per=%d%s%s rows=%d total=%d",heads/kv,quant?" q8":"",whole?" whole":"",rows,total);
+            bad+=compare(out.read(ref_out.size()),ref_out,lbl,2e-3f);
+            auto got_ml=ml.read(ref_ml.size());
+            float max_m=0,max_l_rel=0;
+            for(size_t i=0;i<size_t(rows)*heads;++i){
+                max_m=std::max(max_m,std::abs(got_ml[2*i]-ref_ml[2*i]));
+                max_l_rel=std::max(max_l_rel,std::abs(got_ml[2*i+1]-ref_ml[2*i+1])/std::max(1e-6f,std::abs(ref_ml[2*i+1])));
+            }
+            if(max_m>5e-3f||max_l_rel>5e-3f){
+                std::fprintf(stderr,"FAIL %s ml: max_m=%.6g max_l_rel=%.6g\n",lbl,max_m,max_l_rel);
+                ++bad;
+            }
+        };
+        for(int per:{3,8})for(bool quant:{false,true})for(bool whole:{false,true}){
+            test_ml(per*2,2,37,160,quant,whole);
+            test_ml(per*2,2,37,37,quant,whole);
+        }
+        // Multi-chunk online softmax (simulating attn_basinkv_exact): 3 chunks [0,128), [128,256), [256,317)
+        for(bool quant:{false,true}){
+            const int dim=256,heads=16,kv=2,rows=37,total=317,pos=total-rows,n=kv*dim;
+            auto keys=values(size_t(total)*n),vals=values(size_t(total)*n,.63f),query=values(size_t(rows)*heads*dim,.42f);
+            Buffer dq(query),acc_out(size_t(rows)*heads*dim*4),acc_ml(size_t(rows)*heads*8),
+                   part_out(size_t(rows)*heads*dim*4),piece_ml(size_t(rows)*heads*8);
+            // Build full decoded reference
+            Buffer dk_all(keys),dv_all(vals),kc_all(size_t(total)*n*2),vc_all(size_t(total)*n*2),
+                   ks_all(size_t(total)*n/32*2),vs_all(size_t(total)*n/32*2),at(8);
+            long long z=0;at.put(&z,8);
+            if(quant){p::store_q8_at(dk_all.as(),kc_all.as<int8_t>(),ks_all.as<uint16_t>(),n,at.as<long long>(),total,0,s);
+                      p::store_q8_at(dv_all.as(),vc_all.as<int8_t>(),vs_all.as<uint16_t>(),n,at.as<long long>(),total,0,s);}
+            else {p::store_f16(dk_all.as(),kc_all.as<uint16_t>(),n,0,total,s);
+                  p::store_f16(dv_all.as(),vc_all.as<uint16_t>(),n,0,total,s);}
+            ck(g::stream_synchronize(s));
+            auto decode=[&](Buffer& c,Buffer& sc){
+                auto hf=c.read<_Float16>(size_t(total)*n);auto cd=c.read<int8_t>(size_t(total)*n);auto sl=sc.read<_Float16>(size_t(total)*n/32);
+                std::vector<float> r(size_t(total)*n);
+                for(int i=0;i<total*n;++i) r[i]=quant?float(_Float16(cd[i]*float(sl[i/32]))):float(hf[i]);
+                return r;
+            };
+            auto k=decode(kc_all,ks_all),v=decode(vc_all,vs_all),qr=query;
+            for(auto& x:qr) x=float(_Float16(x));
+            std::vector<float> ref(size_t(rows)*heads*dim);
+            for(int t=0;t<rows;++t)for(int h=0;h<heads;++h){
+                int hi=pos+t;std::vector<double> sc;double mx=-1e100;
+                for(int j=0;j<=hi;++j){
+                    int off=(j*kv+h/(heads/kv))*dim;double dot=0;
+                    for(int d=0;d<dim;++d) dot+=double(qr[(t*heads+h)*dim+d])*k[off+d];
+                    sc.push_back(dot*.125);mx=std::max(mx,dot*.125);
+                }
+                double denom=0;for(auto& a:sc){a=std::exp(a-mx);denom+=a;}
+                for(int d=0;d<dim;++d){
+                    double sum=0;for(int j=0;j<=hi;++j) sum+=sc[j]*v[(j*kv+h/(heads/kv))*dim+d];
+                    ref[(t*heads+h)*dim+d]=float(sum/denom);
+                }
+            }
+            const int chunks[3][2]={{0,128},{128,128},{256,61}};
+            g::metal::set_optimize(true);
+            for(int ci=0;ci<3;++ci){
+                const int r0=chunks[ci][0],m=chunks[ci][1];
+                const bool is_whole=(r0+m<=pos);
+                const int64_t p_arg=is_whole?(int64_t(m)-rows):(pos-r0);
+                p::Kvq8 kq{quant?(kc_all.as<int8_t>()+size_t(r0)*n):nullptr,ks_all.as<uint16_t>()+size_t(r0)*(n/32)},
+                        vq{quant?(vc_all.as<int8_t>()+size_t(r0)*n):nullptr,vs_all.as<uint16_t>()+size_t(r0)*(n/32)};
+                const uint16_t* kp=kc_all.as<uint16_t>()+size_t(r0)*n;
+                const uint16_t* vp=vc_all.as<uint16_t>()+size_t(r0)*n;
+                float* dst_o=(ci==0)?acc_out.as():part_out.as();
+                float* dst_m=(ci==0)?acc_ml.as():piece_ml.as();
+                p::attend_batch(nullptr,dq.as(),kp,vp,p_arg,rows,nullptr,0,nullptr,dst_o,dim,heads,kv,.125f,s,
+                                0,0,is_whole,kq,vq,nullptr,nullptr,0,nullptr,dst_m);
+                if(ci>0) p::merge_attn_piece(acc_out.as(),acc_ml.as(),part_out.as(),piece_ml.as(),rows,heads,dim,s);
+            }
+            ck(g::stream_synchronize(s));
+            g::metal::set_optimize(false);
+            bad+=compare(acc_out.read(ref.size()),ref,quant?"flash256_multichunk_q8":"flash256_multichunk_f16",2e-3f);
+        }
+    }
     // store_q4, store_q4_at, dequant_q4_to_q8, merge_attn_piece parity
     {
         const int n=128,rows=4,ring=6,nb=n/32;

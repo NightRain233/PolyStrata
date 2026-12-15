@@ -22175,6 +22175,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_BASINKV_QSA_PREFILL",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 2235,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in QSA-sparse BasinKV prefill for Qwen4 (default off; =1 selects top-K past blocks + sink/local + exact causal current pack).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_BATCH_ATTN_WIDE",
    "backends": [
     "metal"

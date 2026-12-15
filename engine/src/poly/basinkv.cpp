@@ -516,6 +516,9 @@ void BasinKvPool::append_prefill_chunk_f32(int32_t, const float*, const float*, 
 void BasinKvPool::materialize_range_f16(int32_t, int32_t, int32_t, uint16_t*, uint16_t*, void*) {
     throw std::runtime_error("BasinKV is not supported on this backend");
 }
+void BasinKvPool::materialize_blocks_f16(int32_t, const int32_t*, int32_t, uint16_t*, uint16_t*, void*) {
+    throw std::runtime_error("BasinKV is not supported on this backend");
+}
 void BasinKvPool::append_decode_token_f32(int32_t, const float*, const float*, int32_t, void*) {
     throw std::runtime_error("BasinKV is not supported on this backend");
 }
