@@ -759,7 +759,8 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             (Path(td) / "mm.gguf").write_bytes(b"GGUF")
             seen = set()
             extras = ((), ("--batch", "1"), ("--lossless",), ("--force-fast",), ("--basinkv",), ("--trace",),
-                      ("--dflash2", str(Path(td) / "df2")), ("--ple-mmap", "--window", "4"), ("--draft-vocab",))
+                      ("--dflash2", str(Path(td) / "df2")), ("--ple-mmap", "--window", "4", "--mtp-window", "6"),
+                      ("--draft-vocab",))
             for ram_gb in (16, 24, 32, 48, 96):
                 for mode in ("multi", "linger", "linger-batch2", "single", "single-lossless"):
                     for extra in extras:
@@ -802,6 +803,17 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                     "STRATA_METAL_Q4_PREFILL_F16",
                     "STRATA_METAL_PREFILL_FUSE",
                     "STRATA_METAL_MOE_DQ_MIN_ROWS",
+                    "STRATA_METAL_DQ_CACHE_I8",
+                    "STRATA_METAL_DENSE_I8",
+                    "STRATA_METAL_DENSE_I8_MIN_N",
+                    "STRATA_METAL_DENSE_I8_MIN_K",
+                    "STRATA_METAL_GDN_MPP",
+                    "STRATA_METAL_QSA_SCORE_MPP",
+                    "STRATA_METAL_QSA_DECODE_FAST",
+                    "STRATA_METAL_MOE_I8",
+                    "STRATA_METAL_MOE_I8_MIN_ROWS",
+                    "STRATA_METAL_MOE_AGG_WINDOW",
+                    "STRATA_POLY_MTP_WINDOW",
                 ):
                     env.pop(k, None)
                 if extra_env:
@@ -990,6 +1002,7 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             self.assertIn("STRATA_METAL_DQ_CACHE=0", proc_gr0.stdout)
             self.assertIn("STRATA_METAL_Q4_PREFILL_F16=0", proc_gr0.stdout)
             self.assertIn("STRATA_METAL_PREFILL_FUSE=0", proc_gr0.stdout)
+            self.assertEqual(proc_gr0.stdout.count("STRATA_METAL_PREFILL_FUSE="), 1)
             marker = "Config JSON ("
             idx = proc_gr0.stdout.index(marker)
             cfg_tr = json.loads(proc_gr0.stdout[proc_gr0.stdout.index("\n", idx) + 1:].strip())
@@ -1018,6 +1031,134 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             for other_chip in ("Apple M4", "Apple M5"):
                 out_other, _ = dry_run_full(256, "--mode", "linger", chip=other_chip)
                 self.assertNotIn("STRATA_METAL_MOE_DQ_MIN_ROWS", out_other, other_chip)
+
+            # Apple M5 family auto-preset: Wave 1-3 + moe_i8 + RAM-tiered MOE_AGG_WINDOW & --prompt-batch + MTP_WINDOW=4;
+            # strictly M5 family only (M1-M4 untouched), and explicit external env / CLI overrides strictly win.
+            m5_common_env = (
+                "STRATA_METAL_DQ_CACHE_I8=1",
+                "STRATA_METAL_DENSE_I8=row",
+                "STRATA_METAL_DENSE_I8_MIN_N=256",
+                "STRATA_METAL_DENSE_I8_MIN_K=512",
+                "STRATA_METAL_GDN_MPP=1",
+                "STRATA_METAL_QSA_SCORE_MPP=1",
+                "STRATA_METAL_QSA_DECODE_FAST=1",
+                "STRATA_METAL_PREFILL_FUSE=1",
+                "STRATA_METAL_MOE_I8=row",
+                "STRATA_METAL_MOE_I8_MIN_ROWS=128",
+                "STRATA_POLY_MTP_WINDOW=4",
+            )
+            m5_only_keys = (
+                "STRATA_METAL_DQ_CACHE_I8",
+                "STRATA_METAL_DENSE_I8",
+                "STRATA_METAL_DENSE_I8_MIN_N",
+                "STRATA_METAL_DENSE_I8_MIN_K",
+                "STRATA_METAL_GDN_MPP",
+                "STRATA_METAL_QSA_SCORE_MPP",
+                "STRATA_METAL_QSA_DECODE_FAST",
+                "STRATA_METAL_MOE_I8",
+                "STRATA_METAL_MOE_I8_MIN_ROWS",
+                "STRATA_METAL_MOE_AGG_WINDOW",
+                "STRATA_POLY_MTP_WINDOW",
+                "STRATA_METAL_MOE_DQ_MIN_ROWS",
+            )
+
+            # 1) Apple M5 16/24/32/48 GB (<64 GB): Wave 1-3 + MOE_I8=row + MTP_WINDOW=4, NO MOE_AGG_WINDOW bump (+0 RSS)
+            for chip_m5, ram_gb, exp_pb in (
+                ("Apple M5", 16, "256"),
+                ("Apple M5", 24, "256"),
+                ("Apple M5 Pro", 32, "1024"),
+                ("Apple M5 Pro", 48, "1024"),
+            ):
+                with self.subTest(m5_small=(chip_m5, ram_gb)):
+                    out_s, cfg_s = dry_run_full(ram_gb, "--mode", "linger", chip=chip_m5)
+                    for kv in m5_common_env:
+                        self.assertIn(kv, out_s, (chip_m5, ram_gb, kv))
+                    self.assertEqual(out_s.count("STRATA_METAL_PREFILL_FUSE="), 1, (chip_m5, ram_gb))
+                    self.assertNotIn("STRATA_METAL_MOE_AGG_WINDOW", out_s)
+                    self.assertNotIn("STRATA_METAL_MOE_DQ_MIN_ROWS", out_s)
+                    self.assertEqual(P.flag_value(cfg_s["args"], "--prompt-batch"), exp_pb)
+
+            # 2) Apple M5 Max 64/96 GB (64..127 GB): MOE_AGG_WINDOW=16384 + --prompt-batch 2048
+            for ram_gb in (64, 96):
+                with self.subTest(m5_mid=ram_gb):
+                    out_mid, cfg_mid = dry_run_full(ram_gb, "--mode", "linger", chip="Apple M5 Max")
+                    for kv in m5_common_env:
+                        self.assertIn(kv, out_mid, (ram_gb, kv))
+                    self.assertEqual(out_mid.count("STRATA_METAL_PREFILL_FUSE="), 1, ram_gb)
+                    self.assertIn("STRATA_METAL_MOE_AGG_WINDOW=16384", out_mid)
+                    self.assertNotIn("STRATA_METAL_MOE_DQ_MIN_ROWS", out_mid)
+                    self.assertEqual(P.flag_value(cfg_mid["args"], "--prompt-batch"), "2048")
+
+            # 3) Apple M5 Ultra 128/256 GB (>=128 GB): MOE_AGG_WINDOW=32768 + MOE_DQ_MIN_ROWS=640 + --prompt-batch 2048
+            for ram_gb in (128, 256):
+                with self.subTest(m5_ultra=ram_gb):
+                    out_hi, cfg_hi = dry_run_full(ram_gb, "--mode", "linger", chip="Apple M5 Ultra")
+                    for kv in m5_common_env:
+                        self.assertIn(kv, out_hi, (ram_gb, kv))
+                    self.assertEqual(out_hi.count("STRATA_METAL_PREFILL_FUSE="), 1, ram_gb)
+                    self.assertIn("STRATA_METAL_MOE_AGG_WINDOW=32768", out_hi)
+                    self.assertIn("STRATA_METAL_MOE_DQ_MIN_ROWS=640", out_hi)
+                    self.assertEqual(P.flag_value(cfg_hi["args"], "--prompt-batch"), "2048")
+
+            # --no-moe-agg on M5 Ultra suppresses moe-agg-only env vars while keeping dense/GDN/QSA/MTP/pb preset
+            self.assertNotIn("STRATA_METAL_MOE_I8", out_m5u_noagg)
+            self.assertNotIn("STRATA_METAL_MOE_I8_MIN_ROWS", out_m5u_noagg)
+            self.assertNotIn("STRATA_METAL_MOE_AGG_WINDOW", out_m5u_noagg)
+            self.assertIn("STRATA_METAL_DENSE_I8=row", out_m5u_noagg)
+            self.assertIn("STRATA_METAL_QSA_DECODE_FAST=1", out_m5u_noagg)
+            self.assertIn("STRATA_POLY_MTP_WINDOW=4", out_m5u_noagg)
+            self.assertEqual(P.flag_value(cfg_m5u_noagg["args"], "--prompt-batch"), "2048")
+
+            # Explicit CLI --prompt-batch and --mtp-window overrides win on Apple M5 Ultra
+            out_m5u_cli, cfg_m5u_cli = dry_run_full(
+                256, "--mode", "linger", "--prompt-batch", "1024", "--mtp-window", "8", chip="Apple M5 Ultra"
+            )
+            self.assertEqual(P.flag_value(cfg_m5u_cli["args"], "--prompt-batch"), "1024")
+            self.assertEqual(P.flag_value(cfg_m5u_cli["args"], "--mtp-window"), "8")
+            self.assertNotIn("STRATA_POLY_MTP_WINDOW", out_m5u_cli)
+
+            # 4) Apple M1-M4 (16 GB M4, 64 GB M4 Max, 256 GB M3 Ultra): STRATA_METAL_PREFILL_FUSE=1 once,
+            #    ZERO M5-only env vars, existing --prompt-batch unchanged
+            for old_chip, ram_gb, exp_pb in (
+                ("Apple M4", 16, "256"),
+                ("Apple M4 Max", 64, "1024"),
+                ("Apple M3 Ultra", 256, "1024"),
+                ("Apple M1 Max", 64, "1024"),
+                ("Apple M50", 64, "1024"),
+            ):
+                with self.subTest(non_m5=(old_chip, ram_gb)):
+                    out_old, cfg_old = dry_run_full(ram_gb, "--mode", "linger", chip=old_chip)
+                    self.assertIn("STRATA_METAL_PREFILL_FUSE=1", out_old, (old_chip, ram_gb))
+                    self.assertEqual(out_old.count("STRATA_METAL_PREFILL_FUSE="), 1, (old_chip, ram_gb))
+                    for key in m5_only_keys:
+                        self.assertNotIn(key, out_old, (old_chip, ram_gb, key))
+                    self.assertEqual(P.flag_value(cfg_old["args"], "--prompt-batch"), exp_pb)
+
+            # 5) Explicit external env overrides on Apple M5 Ultra strictly win (including =0)
+            m5_overrides = {
+                "STRATA_METAL_DQ_CACHE_I8": "0",
+                "STRATA_METAL_DENSE_I8": "0",
+                "STRATA_METAL_DENSE_I8_MIN_N": "1024",
+                "STRATA_METAL_DENSE_I8_MIN_K": "1024",
+                "STRATA_METAL_GDN_MPP": "0",
+                "STRATA_METAL_QSA_SCORE_MPP": "0",
+                "STRATA_METAL_QSA_DECODE_FAST": "0",
+                "STRATA_METAL_PREFILL_FUSE": "0",
+                "STRATA_METAL_MOE_I8": "0",
+                "STRATA_METAL_MOE_I8_MIN_ROWS": "0",
+                "STRATA_METAL_MOE_AGG_WINDOW": "8192",
+                "STRATA_POLY_MTP_WINDOW": "8",
+            }
+            out_m5_ovr, _ = dry_run_full(
+                256, "--mode", "linger", chip="Apple M5 Ultra", extra_env=m5_overrides
+            )
+            for k_ovr, v_ovr in m5_overrides.items():
+                self.assertIn(f"{k_ovr}={v_ovr}", out_m5_ovr, (k_ovr, v_ovr))
+            self.assertEqual(out_m5_ovr.count("STRATA_METAL_PREFILL_FUSE="), 1)
+            self.assertNotIn("STRATA_METAL_QSA_DECODE_FAST=1", out_m5_ovr)
+            self.assertNotIn("STRATA_METAL_MOE_I8=row", out_m5_ovr)
+            self.assertNotIn("STRATA_METAL_MOE_AGG_WINDOW=32768", out_m5_ovr)
+            self.assertNotIn("STRATA_POLY_MTP_WINDOW=4", out_m5_ovr)
 
             # --stage-mib replaces default --stage-fit; explicit --no-* opt-outs and --radix-prefix opt-in work cleanly
             cfg_smib = dry_run(16, "--mode", "multi", "--stage-mib", "384")
@@ -1066,6 +1207,9 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                 (["--stage-mib", "256", "--stage-fit"], "--stage-fit"),
                 (["--prefill-bias-max", "16"], "--prefill-bias-max"),
                 (["--prefill-bias-max", "1048577"], "--prefill-bias-max"),
+                (["--mtp-window", "0"], "--mtp-window"),
+                (["--mtp-window", "-2"], "--mtp-window"),
+                (["--mtp-window", "abc"], "--mtp-window"),
             ):
                 proc_bad = subprocess.run(
                     ["bash", str(RUN_QWEN4_SH), "--model", str(model_file), "--cache-dir", str(cache_dir),

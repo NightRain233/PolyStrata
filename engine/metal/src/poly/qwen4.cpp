@@ -1,6 +1,7 @@
 // metal/src/poly/qwen4.cpp - Native Metal host launchers for Qwen4 (qwen4_kernels.hpp, qwen4.metal).
 #include "qwen4_kernels.hpp"
 #include "launch.hpp"
+#include "qsa_decode.hpp"
 #include "qsa_mpp_v2.hpp"
 #include "repack.hpp"
 
@@ -684,6 +685,10 @@ void q4_qsa_score(const float* idx_q, const float* idx_pool, float* score, int s
                              idx_heads, idx_dim, idx_block, pos, rows, stream, at)) {
         return;
     }
+    if (q4_qsa_score_fast_try(idx_q, idx_pool, score, score_stride, max_blocks,
+                              idx_heads, idx_dim, idx_block, pos, rows, stream, at)) {
+        return;
+    }
     if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
         const uint64_t b = sizes[0] + 4ULL * uint64_t(max_blocks) * uint64_t(idx_dim) + sizes[2];
         const uint64_t fl = 2ULL * uint64_t(rows) * uint64_t(max_blocks) * uint64_t(idx_heads) * uint64_t(idx_dim);
@@ -703,6 +708,10 @@ void q4_qsa_score(const float* idx_q, const float* idx_pool, float* score, int s
 void q4_qsa_topk(const float* score, int score_stride, int32_t* sel_ids, int sel_cap, int32_t* sel_count,
                  int top_blocks, int idx_block, int64_t pos, int rows, void* stream, const long long* at) {
     if (rows <= 0) return;
+    if (q4_qsa_topk_fast_try(score, score_stride, sel_ids, sel_cap, sel_count,
+                             top_blocks, idx_block, pos, rows, stream, at)) {
+        return;
+    }
     Q4Args a;
     a.p[0] = score;
     a.p[1] = sel_ids;
@@ -766,6 +775,31 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
                                     : (4ULL * uint64_t(sel_cap) * uint64_t(n_kv) * uint64_t(dim));
         gpu::metal::prof_push_hint({gpu::metal::ProfCat::Attention, 2ULL * q_b + kv_b,
                                     4ULL * uint64_t(rows) * uint64_t(n_head) * uint64_t(sel_cap) * uint64_t(dim)});
+    }
+
+    int fast_chunks = 0;
+    if (rows <= 16 && dim == 256 && is_q8 && G >= 1 && G <= 8 && part_buf != nullptr &&
+        q4_qsa_attend_split_fast_try(q, kq8, vq8, sel_ids, sel_cap, sel_count,
+                                     part_buf, part_floats, dim, n_head, n_kv, rows, scale, ring,
+                                     stream, &fast_chunks)) {
+        const size_t acc_f = size_t(rows) * size_t(n_head) * size_t(fast_chunks) * size_t(dim);
+        const size_t ml_f = size_t(rows) * size_t(n_head) * size_t(fast_chunks);
+        float* part_acc = part_buf;
+        float* part_m = part_buf + acc_f;
+        float* part_l = part_m + ml_f;
+        a.n[1] = fast_chunks;
+        a.p[9] = part_acc;
+        a.p[10] = part_m;
+        a.p[11] = part_l;
+        a.p[12] = out;
+
+        const void* r2[4] = {part_acc, part_m, part_l, out};
+        const gpu::metal::Access m2[4] = {gpu::metal::Access::R, gpu::metal::Access::R,
+                                          gpu::metal::Access::R, gpu::metal::Access::W};
+        const size_t s2[4] = {4ULL * acc_f, 4ULL * ml_f, 4ULL * ml_f, q_b};
+        run("q4_qsa_merge_kernel", a, stream, {uint32_t(n_head), uint32_t(rows), 1}, 256,
+            {r2, 4, true, nullptr, m2, s2});
+        return;
     }
 
     if (rows <= 16 && part_buf != nullptr && part_floats >= need_floats) {

@@ -726,6 +726,9 @@ MOE_DQ_BOTH(q6_K, 256)
 MOE_DQ_K256(q8_0, 32)
 MOE_DQ_BOTH(iq3_xxs, 256)
 MOE_DQ_BOTH(iq3_s, 256)
+MOE_DQ_BOTH(iq2_xxs, 256)
+MOE_DQ_BOTH(iq2_xs, 256)
+MOE_DQ_BOTH(iq2_s, 256)
 
 // ---- Kernel 4: Fused SwiGLU + Clamp -> INT8 + Scales (row & k256; zero mq2_ FP16 round-trip) ------------------------
 struct SwigluI8Args {

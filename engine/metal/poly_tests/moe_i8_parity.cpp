@@ -4,7 +4,7 @@
 //     token IDs, repeated token IDs, zero rows, and NaN/+Inf/-Inf clamping vs CPU reference.
 //  3) poly_swiglu_clamp_i8_{row,k256} vs Metal swiglu_clamp_rows + CPU reference for limit=0 (unclamped),
 //     limit=INF (unclamped), and limit=7.0f (clamped), including ff=512 and ff=4608 (2-pass), plus NaN/Inf.
-//  4) All 6 community quant types (Q4_K, Q5_K, Q6_K, Q8_0, IQ3_XXS, IQ3_S) on gu (N=1024, K=2048) and
+//  4) All 9 community quant types (Q4_K, Q5_K, Q6_K, Q8_0, IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS, IQ2_S) on gu (N=1024, K=2048) and
 //     down (N=2048, K=512, both row & k256, fused SwiGLU & src_f16 fallback), with cosine >= 0.999 and tight rel_l2.
 //  5) Variable bounds (len=0 empty expert, len=17 tail, len=128, len=311, len=512) and multi-chunk m_sub=24
 //     (16 + 8 experts with non-zero bounds[e0]).
@@ -329,9 +329,9 @@ int test_swiglu_clamp_i8(g::Stream s) {
     return bad;
 }
 
-int test_all_six_types_gu_and_down(g::Stream s) {
+int test_all_nine_types_gu_and_down(g::Stream s) {
     int bad = 0;
-    const int types[6] = {12, 13, 14, 8, 18, 21};  // Q4_K, Q5_K, Q6_K, Q8_0, IQ3_XXS, IQ3_S
+    const int types[9] = {12, 13, 14, 8, 18, 21, 16, 17, 22};  // Q4_K, Q5_K, Q6_K, Q8_0, IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS, IQ2_S
     // Variable bounds including len=0 (empty), len=17 (tail), len=128, len=311, len=512.
     const std::vector<int> lens = {0, 17, 128, 311, 512, 0, 145};
     const int m_sub = int(lens.size());
@@ -1189,7 +1189,7 @@ int main() {
 
     bad += test_gather_i8_row(s);
     bad += test_swiglu_clamp_i8(s);
-    bad += test_all_six_types_gu_and_down(s);
+    bad += test_all_nine_types_gu_and_down(s);
     bad += test_multichunk_and_addressing(s);
     bad += test_mode_gating_and_budget_fallback(s);
     bad += test_dq_store_bounded_growth();

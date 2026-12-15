@@ -60,6 +60,7 @@ inline constexpr size_t kPolyMaxKernelStackBytes = 0;
 #include "strata/poly/metal_repack.hpp"
 #include "../../metal/src/poly/bell_compat.hpp"
 #include "../../metal/src/poly/moe_i8.hpp"
+#include "../../metal/src/poly/qsa_decode.hpp"
 #include "../../metal/src/poly/quantized.hpp"
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
@@ -8498,6 +8499,7 @@ void Engine::load(const Options& o) {
     dq_cache_validate_env();
     gdn_chunk_validate_env();
     metal_detail::moe_i8_validate_env();
+    qsa_decode_validate_env();
     if (metal_stage_sort_ || metal_stagers_ != 4) {
         std::fprintf(stderr, "strata-poly: Metal staging opt: stage_sort=%s stagers=%d\n",
                      metal_stage_sort_ ? "on" : "off", metal_stagers_);

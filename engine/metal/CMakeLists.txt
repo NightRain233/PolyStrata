@@ -274,7 +274,7 @@ if(STRATA_METAL_POLY)
   if(NOT TARGET strata_poly_xgrammar)
     add_subdirectory(${STRATA_ROOT}/third_party/xgrammar ${CMAKE_CURRENT_BINARY_DIR}/xgrammar EXCLUDE_FROM_ALL)
   endif()
-  target_sources(strata_poly_metal_kernels PRIVATE src/poly/repack.cpp src/poly/quantized.cpp src/poly/inkling.cpp src/poly/qwen4.cpp src/poly/qsa_mpp_v2.cpp src/poly/qwen4_ple_mtp.cpp src/poly/dflash2_poly.cpp src/poly/dmtp_poly.cpp src/poly/basinkv.cpp src/poly/unported.cpp src/poly/moe_mpp.cpp src/poly/moe_i8.cpp)
+  target_sources(strata_poly_metal_kernels PRIVATE src/poly/repack.cpp src/poly/quantized.cpp src/poly/inkling.cpp src/poly/qwen4.cpp src/poly/qsa_decode.cpp src/poly/qsa_mpp_v2.cpp src/poly/qwen4_ple_mtp.cpp src/poly/dflash2_poly.cpp src/poly/dmtp_poly.cpp src/poly/basinkv.cpp src/poly/unported.cpp src/poly/moe_mpp.cpp src/poly/moe_i8.cpp)
   if(NOT TARGET strata_quant)
     message(FATAL_ERROR "strata-poly on Metal needs the Strata quant layer (STRATA_OWN_CPU_QUANT=ON)")
   endif()
@@ -289,6 +289,7 @@ if(STRATA_METAL_POLY)
     STRATA_POLY_INKLING_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/inkling.metal"
     STRATA_POLY_INKLING_FLASH_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/inkling_flash.metal"
     STRATA_POLY_QWEN4_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/qwen4.metal"
+    STRATA_POLY_QSA_DECODE_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/qsa_decode.metal"
     STRATA_POLY_QSA_MPP_V2_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/qsa_mpp_v2.metal"
     STRATA_POLY_QWEN4_PLE_MTP_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/qwen4_ple_mtp.metal"
     STRATA_POLY_DFLASH2_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/dflash2.metal"
@@ -493,6 +494,9 @@ if(STRATA_METAL_POLY)
   add_executable(poly_qsa_mpp_v2_parity poly_tests/qsa_mpp_v2_parity.cpp)
   target_include_directories(poly_qsa_mpp_v2_parity PRIVATE ${S}/poly ${CMAKE_CURRENT_SOURCE_DIR}/src/poly ${_strata_ggml_root}/ggml/include)
   target_link_libraries(poly_qsa_mpp_v2_parity PRIVATE strata_poly_metal_kernels ggml-base)
+  add_executable(poly_qsa_decode_parity poly_tests/qsa_decode_parity.cpp)
+  target_include_directories(poly_qsa_decode_parity PRIVATE ${S}/poly ${CMAKE_CURRENT_SOURCE_DIR}/src/poly ${_strata_ggml_root}/ggml/include)
+  target_link_libraries(poly_qsa_decode_parity PRIVATE strata_poly_metal_kernels ggml-base)
   add_executable(poly_hybrid_df2_state_test poly_tests/hybrid_df2_state_test.cpp)
   if(BUILD_TESTING)
     add_test(NAME poly_repack_parity COMMAND poly_repack_parity)
@@ -519,6 +523,8 @@ if(STRATA_METAL_POLY)
     set_tests_properties(poly_qwen4_mtp_chain_parity PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120)
     add_test(NAME poly_qsa_mpp_v2_parity COMMAND poly_qsa_mpp_v2_parity)
     set_tests_properties(poly_qsa_mpp_v2_parity PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 180)
+    add_test(NAME poly_qsa_decode_parity COMMAND poly_qsa_decode_parity)
+    set_tests_properties(poly_qsa_decode_parity PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 180)
     add_test(NAME poly_hybrid_df2_state_test COMMAND poly_hybrid_df2_state_test)
     set_tests_properties(poly_hybrid_df2_state_test PROPERTIES LABELS "metal;cpu;poly" TIMEOUT 60)
   endif()

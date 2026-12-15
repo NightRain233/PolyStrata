@@ -42,6 +42,7 @@ USE_STAGE_FIT=""
 USE_MOE_AGG="1"
 USE_RADIX_PREFIX=""
 WINDOW_OVERRIDE=""
+MTP_WINDOW_OVERRIDE=""
 DFLASH2_INPUT=""
 MMPROJ_INPUT=""
 SAVE_PROFILE=""
@@ -89,7 +90,7 @@ usage() {
   --snap-dtype <FMT>         覆盖 --snap-dtype（f32 | fp16 | bf16；<=24 GB 开启缓存或 <48 GB 多路默认 fp16；>=48 GB 无损默认 f32）
   --ple-direct               显式启用 --ple-direct（<32 GB 默认开启，>=32 GB 默认使用 --ple-mmap）
   --ple-mmap                 显式启用 --ple-mmap（>=32 GB 默认开启）
-  --prompt-batch <N>         覆盖 --prompt-batch（<32 GB 默认 256，>=32 GB 默认 1024）
+  --prompt-batch <N>         覆盖 --prompt-batch（<32 GB 默认 256，>=32 GB 默认 1024，Apple M5 >=64 GB 默认 2048）
   --stage-mib <N>            覆盖 --stage-mib（正整数 MiB，自动替代默认 --stage-fit；不可与显式 --stage-fit 同时使用）
   --stage-fit                显式启用 Metal 整层冷专家 staging 自适应扩容（默认开启；可用 --no-stage-fit 关闭）
   --no-stage-fit             关闭默认开启的 --stage-fit
@@ -98,6 +99,7 @@ usage() {
   --radix-prefix             显式启用跨轮次动态 Radix 前缀分叉点检查点与多断点复用（linger/linger-batch2/multi 默认开启，single/single-lossless 默认关闭）
   --no-radix-prefix          关闭 --radix-prefix（在所有模式下生效）
   --window <N>               覆盖 --window（<32 GB 默认 2，>=32 GB 默认省略以使用引擎默认 8）
+  --mtp-window <N>           覆盖 --mtp-window（MTP 草稿窗口大小；Apple M5 系列未设置时默认导出 STRATA_POLY_MTP_WINDOW=4）
   --basinkv                  即使在 >=48 GB Mac 上也显式启用 BasinKV 稀疏 KV 卸载
   --dflash2 <PATH>           启用 DFlash2 草稿模型（透传 --dflash2 <PATH>；未显式指定 --batch 或 --batch 0 时自动切为单路以释放 7-draft 窗口）
   --mmproj <PATH>            启用视觉编码器（写入 server.py vision 配置；默认自动查找同目录 strata-vision，可用 POLYSTRATA_VISION_BIN 覆盖）
@@ -116,7 +118,7 @@ usage() {
   -h, --help                 显示帮助
 
 说明:
-  * 脚本在所有模式下默认开启经实测验证的 Apple Silicon 纯 GPU 预填充加速（--stage-fit、--moe-agg 及环境变量 STRATA_METAL_IQ3S_K1=1、STRATA_NEON_DOT_ROWS=1、STRATA_METAL_GR_FUSED=1、STRATA_METAL_STAGE_SORT=1、STRATA_METAL_STAGERS=8、STRATA_METAL_MUL_AT=1、STRATA_METAL_ZERO_COPY_RES=1、STRATA_METAL_GDN_CHUNK=1、STRATA_METAL_DQ_CACHE=1、STRATA_METAL_Q4_PREFILL_F16=1、STRATA_METAL_PREFILL_FUSE=1），均支持 --no-* 或外部环境变量覆盖；Apple M5 Ultra 上在启用 --moe-agg 且未显式设置时自动导出 STRATA_METAL_MOE_DQ_MIN_ROWS=640（可用外部环境变量如 STRATA_METAL_MOE_DQ_MIN_ROWS=0 覆盖，其他芯片不自动设置）；linger / linger-batch2 / multi 模式同时默认开启 --radix-prefix（可用 --no-radix-prefix 关闭）。
+  * 脚本在所有模式下默认开启经实测验证的 Apple Silicon 纯 GPU 预填充加速（--stage-fit、--moe-agg 及环境变量 STRATA_METAL_IQ3S_K1=1、STRATA_NEON_DOT_ROWS=1、STRATA_METAL_GR_FUSED=1、STRATA_METAL_STAGE_SORT=1、STRATA_METAL_STAGERS=8、STRATA_METAL_MUL_AT=1、STRATA_METAL_ZERO_COPY_RES=1、STRATA_METAL_GDN_CHUNK=1、STRATA_METAL_DQ_CACHE=1、STRATA_METAL_Q4_PREFILL_F16=1、STRATA_METAL_PREFILL_FUSE=1），均支持 --no-* 或外部环境变量覆盖；Apple M5 系列（M5 / M5 Pro / M5 Max / M5 Ultra，不含 M1–M4）在未显式设置时额外自动导出 STRATA_METAL_DQ_CACHE_I8=1、STRATA_METAL_DENSE_I8=row、STRATA_METAL_DENSE_I8_MIN_N=256、STRATA_METAL_DENSE_I8_MIN_K=512、STRATA_METAL_GDN_MPP=1、STRATA_METAL_QSA_SCORE_MPP=1、STRATA_METAL_QSA_DECODE_FAST=1、STRATA_POLY_MTP_WINDOW=4（且启用 --moe-agg 时导出 STRATA_METAL_MOE_I8=row、STRATA_METAL_MOE_I8_MIN_ROWS=128，64–127 GB 导出 STRATA_METAL_MOE_AGG_WINDOW=16384，>=128 GB 导出 STRATA_METAL_MOE_AGG_WINDOW=32768；>=64 GB 默认 --prompt-batch 2048；Apple M5 Ultra 上额外导出 STRATA_METAL_MOE_DQ_MIN_ROWS=640），外部同名环境变量（含 =0）始终优先；linger / linger-batch2 / multi 模式同时默认开启 --radix-prefix（可用 --no-radix-prefix 关闭）。
   * >=32 GB Mac 自动解除小内存限制：启用 --ple-mmap、--prompt-batch 1024，并省略 --defer-rank 0 与 --window 2（释放默认 8 窗口供 3-draft MTP / 7-draft DFlash2 使用）。
   * 本脚本不设置 STRATA_POLY_STAGE_RING（--stage-ring）与 STRATA_POLY_SME_PREFILL（M4 及更新芯片的 SME2 短提示路径，设为 auto 开启），二者按引擎自身默认，需要时在启动前自行设置。
   * 所有模式默认开启 effort_position="end"、reasoning_budget_tokens=0（交由 server answer_room 动态为回答预留 25% max_tokens，仍支持 --reasoning-budget <N> 显式设限）与 3-bit 退化工具调用循环保护（STRATA_DEGENERATE_LOOP_GUARD=1）；客户端显式传参始终优先。
@@ -159,6 +161,7 @@ while [ $# -gt 0 ]; do
     --radix-prefix) USE_RADIX_PREFIX="1"; shift;;
     --no-radix-prefix) USE_RADIX_PREFIX="0"; shift;;
     --window) need_val "$@"; WINDOW_OVERRIDE="$2"; shift 2;;
+    --mtp-window) need_val "$@"; MTP_WINDOW_OVERRIDE="$2"; shift 2;;
     --basinkv) FORCE_BASINKV="1"; shift;;
     --dflash2) need_val "$@"; DFLASH2_INPUT="$2"; shift 2;;
     --mmproj) need_val "$@"; MMPROJ_INPUT="$2"; shift 2;;
@@ -218,6 +221,17 @@ fi
 if [ -n "$WINDOW_OVERRIDE" ]; then
   case "$WINDOW_OVERRIDE" in
     *[!0-9]*|0) echo "错误: --window 必须是正整数，收到 '$WINDOW_OVERRIDE'" >&2; exit 2;;
+  esac
+fi
+
+if [ -n "$MTP_WINDOW_OVERRIDE" ]; then
+  case "$MTP_WINDOW_OVERRIDE" in
+    *[!0-9]*) echo "错误: --mtp-window 必须是正整数，收到 '$MTP_WINDOW_OVERRIDE'" >&2; exit 2;;
+    *)
+      if [ "$MTP_WINDOW_OVERRIDE" -le 0 ]; then
+        echo "错误: --mtp-window 必须是正整数，收到 '$MTP_WINDOW_OVERRIDE'" >&2; exit 2
+      fi
+      ;;
   esac
 fi
 
@@ -332,6 +346,10 @@ if [ -n "${POLYSTRATA_TEST_CHIP:-}" ]; then
 else
   CHIP_BRAND="$(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo "")"
 fi
+IS_APPLE_M5="0"
+case "$CHIP_BRAND" in
+  "Apple M5"|"Apple M5 "*) IS_APPLE_M5="1" ;;
+esac
 
 USE_PARTIAL_OPT="1"
 if [ "$MODE" = "single-lossless" ] || [ "$FORCE_LOSSLESS" = "1" ]; then
@@ -354,6 +372,8 @@ fi
 # Remove <=24 GB small-Mac crutches on >=32 GB Macs while keeping <=24 GB protections intact
 if [ -n "$PROMPT_BATCH_OVERRIDE" ]; then
   PROMPT_BATCH="$PROMPT_BATCH_OVERRIDE"
+elif [ "$IS_APPLE_M5" = "1" ] && [ "$RAM_GB" -ge 64 ]; then
+  PROMPT_BATCH="2048"
 elif [ "$RAM_GB" -ge 32 ]; then
   PROMPT_BATCH="1024"
 else
@@ -390,6 +410,9 @@ elif [ "$USE_PARTIAL_OPT" = "1" ] && [ "$RAM_GB" -le 24 ] && { [ "$MODE" = "ling
   ARGS+=("--partial-window" "4")
 elif [ "$RAM_GB" -lt 32 ]; then
   ARGS+=("--window" "2")
+fi
+if [ -n "$MTP_WINDOW_OVERRIDE" ]; then
+  ARGS+=("--mtp-window" "$MTP_WINDOW_OVERRIDE")
 fi
 if [ -n "$PROFILE_FILE" ]; then
   ARGS+=("--expert-profile" "$PROFILE_FILE")
@@ -836,15 +859,47 @@ if [ -n "${STRATA_METAL_MOE_DQ_MIN_ROWS+x}" ]; then
 elif [ "$USE_MOE_AGG" = "1" ] && [ "$CHIP_BRAND" = "Apple M5 Ultra" ]; then
   export STRATA_METAL_MOE_DQ_MIN_ROWS="640"
 fi
+if [ "$IS_APPLE_M5" = "1" ]; then
+  if [ -z "${STRATA_METAL_DQ_CACHE_I8+x}" ]; then export STRATA_METAL_DQ_CACHE_I8="1"; fi
+  if [ -z "${STRATA_METAL_DENSE_I8+x}" ]; then export STRATA_METAL_DENSE_I8="row"; fi
+  if [ -z "${STRATA_METAL_DENSE_I8_MIN_N+x}" ]; then export STRATA_METAL_DENSE_I8_MIN_N="256"; fi
+  if [ -z "${STRATA_METAL_DENSE_I8_MIN_K+x}" ]; then export STRATA_METAL_DENSE_I8_MIN_K="512"; fi
+  if [ -z "${STRATA_METAL_GDN_MPP+x}" ]; then export STRATA_METAL_GDN_MPP="1"; fi
+  if [ -z "${STRATA_METAL_QSA_SCORE_MPP+x}" ]; then export STRATA_METAL_QSA_SCORE_MPP="1"; fi
+  if [ -z "${STRATA_METAL_QSA_DECODE_FAST+x}" ]; then export STRATA_METAL_QSA_DECODE_FAST="1"; fi
+  if [ "$USE_MOE_AGG" = "1" ]; then
+    if [ -z "${STRATA_METAL_MOE_I8+x}" ]; then export STRATA_METAL_MOE_I8="row"; fi
+    if [ -z "${STRATA_METAL_MOE_I8_MIN_ROWS+x}" ]; then export STRATA_METAL_MOE_I8_MIN_ROWS="128"; fi
+    if [ -z "${STRATA_METAL_MOE_AGG_WINDOW+x}" ]; then
+      if [ "$RAM_GB" -ge 128 ]; then
+        export STRATA_METAL_MOE_AGG_WINDOW="32768"
+      elif [ "$RAM_GB" -ge 64 ]; then
+        export STRATA_METAL_MOE_AGG_WINDOW="16384"
+      fi
+    fi
+  fi
+  if [ -z "$MTP_WINDOW_OVERRIDE" ] && [ -z "${STRATA_POLY_MTP_WINDOW+x}" ]; then
+    export STRATA_POLY_MTP_WINDOW="4"
+  fi
+fi
 
 if [ "$DRY_RUN" = "1" ]; then
   echo "=== DRY RUN ==="
   echo "Detected RAM: ${RAM_GB} GiB | Mode: ${EFFECTIVE_MODE}${LINGER_TIER:+ | Tier: ${LINGER_TIER}} | Partial-Cache Opts: ${USE_PARTIAL_OPT}${DFLASH2_PATH:+ | DFlash2: ${DFLASH2_PATH}}${MMPROJ_PATH:+ | MMProj: ${MMPROJ_PATH}}"
-  ENV_MOE_DQ=""
-  if [ -n "${STRATA_METAL_MOE_DQ_MIN_ROWS+x}" ]; then
-    ENV_MOE_DQ=" STRATA_METAL_MOE_DQ_MIN_ROWS=$STRATA_METAL_MOE_DQ_MIN_ROWS"
-  fi
-  echo "ENV: STRATA_METAL_IQ3S_K1=$STRATA_METAL_IQ3S_K1 STRATA_NEON_DOT_ROWS=$STRATA_NEON_DOT_ROWS STRATA_METAL_GR_FUSED=$STRATA_METAL_GR_FUSED${STRATA_METAL_STAGE_SORT:+ STRATA_METAL_STAGE_SORT=$STRATA_METAL_STAGE_SORT}${STRATA_METAL_STAGERS:+ STRATA_METAL_STAGERS=$STRATA_METAL_STAGERS} STRATA_METAL_MUL_AT=$STRATA_METAL_MUL_AT STRATA_METAL_ZERO_COPY_RES=$STRATA_METAL_ZERO_COPY_RES STRATA_METAL_GDN_CHUNK=$STRATA_METAL_GDN_CHUNK STRATA_METAL_DQ_CACHE=$STRATA_METAL_DQ_CACHE STRATA_METAL_Q4_PREFILL_F16=$STRATA_METAL_Q4_PREFILL_F16 STRATA_METAL_PREFILL_FUSE=$STRATA_METAL_PREFILL_FUSE${ENV_MOE_DQ}"
+  ENV_EXTRA=""
+  if [ -n "${STRATA_METAL_MOE_DQ_MIN_ROWS+x}" ]; then ENV_EXTRA="$ENV_EXTRA STRATA_METAL_MOE_DQ_MIN_ROWS=$STRATA_METAL_MOE_DQ_MIN_ROWS"; fi
+  if [ -n "${STRATA_METAL_DQ_CACHE_I8+x}" ]; then ENV_EXTRA="$ENV_EXTRA STRATA_METAL_DQ_CACHE_I8=$STRATA_METAL_DQ_CACHE_I8"; fi
+  if [ -n "${STRATA_METAL_DENSE_I8+x}" ]; then ENV_EXTRA="$ENV_EXTRA STRATA_METAL_DENSE_I8=$STRATA_METAL_DENSE_I8"; fi
+  if [ -n "${STRATA_METAL_DENSE_I8_MIN_N+x}" ]; then ENV_EXTRA="$ENV_EXTRA STRATA_METAL_DENSE_I8_MIN_N=$STRATA_METAL_DENSE_I8_MIN_N"; fi
+  if [ -n "${STRATA_METAL_DENSE_I8_MIN_K+x}" ]; then ENV_EXTRA="$ENV_EXTRA STRATA_METAL_DENSE_I8_MIN_K=$STRATA_METAL_DENSE_I8_MIN_K"; fi
+  if [ -n "${STRATA_METAL_GDN_MPP+x}" ]; then ENV_EXTRA="$ENV_EXTRA STRATA_METAL_GDN_MPP=$STRATA_METAL_GDN_MPP"; fi
+  if [ -n "${STRATA_METAL_QSA_SCORE_MPP+x}" ]; then ENV_EXTRA="$ENV_EXTRA STRATA_METAL_QSA_SCORE_MPP=$STRATA_METAL_QSA_SCORE_MPP"; fi
+  if [ -n "${STRATA_METAL_QSA_DECODE_FAST+x}" ]; then ENV_EXTRA="$ENV_EXTRA STRATA_METAL_QSA_DECODE_FAST=$STRATA_METAL_QSA_DECODE_FAST"; fi
+  if [ -n "${STRATA_METAL_MOE_I8+x}" ]; then ENV_EXTRA="$ENV_EXTRA STRATA_METAL_MOE_I8=$STRATA_METAL_MOE_I8"; fi
+  if [ -n "${STRATA_METAL_MOE_I8_MIN_ROWS+x}" ]; then ENV_EXTRA="$ENV_EXTRA STRATA_METAL_MOE_I8_MIN_ROWS=$STRATA_METAL_MOE_I8_MIN_ROWS"; fi
+  if [ -n "${STRATA_METAL_MOE_AGG_WINDOW+x}" ]; then ENV_EXTRA="$ENV_EXTRA STRATA_METAL_MOE_AGG_WINDOW=$STRATA_METAL_MOE_AGG_WINDOW"; fi
+  if [ -n "${STRATA_POLY_MTP_WINDOW+x}" ]; then ENV_EXTRA="$ENV_EXTRA STRATA_POLY_MTP_WINDOW=$STRATA_POLY_MTP_WINDOW"; fi
+  echo "ENV: STRATA_METAL_IQ3S_K1=$STRATA_METAL_IQ3S_K1 STRATA_NEON_DOT_ROWS=$STRATA_NEON_DOT_ROWS STRATA_METAL_GR_FUSED=$STRATA_METAL_GR_FUSED${STRATA_METAL_STAGE_SORT:+ STRATA_METAL_STAGE_SORT=$STRATA_METAL_STAGE_SORT}${STRATA_METAL_STAGERS:+ STRATA_METAL_STAGERS=$STRATA_METAL_STAGERS} STRATA_METAL_MUL_AT=$STRATA_METAL_MUL_AT STRATA_METAL_ZERO_COPY_RES=$STRATA_METAL_ZERO_COPY_RES STRATA_METAL_GDN_CHUNK=$STRATA_METAL_GDN_CHUNK STRATA_METAL_DQ_CACHE=$STRATA_METAL_DQ_CACHE STRATA_METAL_Q4_PREFILL_F16=$STRATA_METAL_Q4_PREFILL_F16 STRATA_METAL_PREFILL_FUSE=$STRATA_METAL_PREFILL_FUSE${ENV_EXTRA}"
   echo "Config JSON ($CFG_FILE):"
   render_config_json
   exit 0

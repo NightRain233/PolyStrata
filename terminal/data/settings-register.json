@@ -26671,6 +26671,62 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_QSA_ATTEND_FAST",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/qsa_decode.cpp",
+     "line": 115,
+     "backend": "metal",
+     "fn": "parse_bool_env_opt"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in higher-occupancy chunk=32 vectorized Q8_0 split-K QSA decode attend fast path (inherits STRATA_METAL_QSA_DECODE_FAST when unset; explicit 0/off/false/no or 1/on/true/yes overrides; fail-fast validated).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_QSA_DECODE_FAST",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/qsa_decode.cpp",
+     "line": 110,
+     "backend": "metal",
+     "fn": "parse_bool_env_opt"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Master opt-in switch enabling all 3 long-context QSA decode fast paths: topk, score, attend (default off; strict 0/off/false/no or 1/on/true/yes; fail-fast validated).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_QSA_MPP_FORCE",
    "backends": [
     "metal"
@@ -26699,6 +26755,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_QSA_SCORE_FAST",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/qsa_decode.cpp",
+     "line": 114,
+     "backend": "metal",
+     "fn": "parse_bool_env_opt"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in 4-block ILP/MLP FP32 QSA indexer scoring fast path for rows<=4, idx_dim=128 (inherits STRATA_METAL_QSA_DECODE_FAST when unset; explicit 0/off/false/no or 1/on/true/yes overrides; fail-fast validated).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_QSA_SCORE_MPP",
    "backends": [
     "metal"
@@ -26723,6 +26807,34 @@
    "status": "opt-in",
    "owner": "metal/poly",
    "note": "Opt-in Apple10 (M5+) Metal 4 direct device FP16 matmul2d QSA indexer scoring (0/unset=off, 1=on; Apple7-9 stay on baseline indexer).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_QSA_TOPK_FAST",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/qsa_decode.cpp",
+     "line": 113,
+     "backend": "metal",
+     "fn": "parse_bool_env_opt"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in multi-TG 12-bit radix Top-K fast path for long-context QSA decode (bit-exact, bounded 704.5 KiB/stream scratch; inherits STRATA_METAL_QSA_DECODE_FAST when unset; explicit 0/off/false/no or 1/on/true/yes overrides; fail-fast validated).",
    "retire_after": "",
    "retired_in": ""
   },

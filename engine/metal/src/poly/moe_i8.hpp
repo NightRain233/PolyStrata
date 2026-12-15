@@ -25,7 +25,7 @@ bool metal_moe_i8_active() noexcept;
 /// Effective Pass-2 row threshold (default 128; 0 disables Pass-2 splitting; env > 0 clamped to >= 64).
 int metal_moe_i8_min_rows() noexcept;
 
-/// Whether ggml_type has batched MoE INT8 dequant kernels (q8_0, q4_K, q5_K, q6_K, iq3_xxs, iq3_s).
+/// Whether ggml_type has batched MoE INT8 dequant kernels (q8_0, q4_K, q5_K, q6_K, iq3_xxs, iq3_s, iq2_xxs, iq2_xs, iq2_s).
 bool metal_moe_i8_type_supported(int ggml_type) noexcept;
 
 /// Fast eligibility check for Engine::moe_rows_agg() Pass-2 partitioning.

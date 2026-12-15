@@ -108,8 +108,11 @@ const char* moe_i8_type_name(int t) noexcept {
     case 12: return "q4_K";
     case 13: return "q5_K";
     case 14: return "q6_K";
+    case 16: return "iq2_xxs";
+    case 17: return "iq2_xs";
     case 18: return "iq3_xxs";
     case 21: return "iq3_s";
+    case 22: return "iq2_s";
     default: return nullptr;
     }
 }
@@ -409,7 +412,7 @@ void warm_moe_i8_pipelines() {
             gpu::metal::pipeline("poly_moe_i8", src.c_str(), k, err);
         }
     }
-    for (const char* t : {"q4_K", "q5_K", "q6_K", "q8_0", "iq3_xxs", "iq3_s"}) {
+    for (const char* t : {"q4_K", "q5_K", "q6_K", "q8_0", "iq3_xxs", "iq3_s", "iq2_xxs", "iq2_xs", "iq2_s"}) {
         const std::string r = std::string("poly_dq_i8_row_moe_") + t;
         gpu::metal::pipeline("poly_moe_i8", src.c_str(), r.c_str(), err);
         if (mode == MoeI8Mode::K256Down) {

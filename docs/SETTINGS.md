@@ -11,7 +11,7 @@ A number or a word is set like any environment variable, for example `STRATA_KVA
 (`terminal/strata-<model>.json`), which the server passes to the engine. The Strata project's Terminal writes it there with
 `strata launch --set NAME=value`.
 
-## Switches you can turn on (504)
+## Switches you can turn on (508)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -247,7 +247,11 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_METAL_Q4_GR_HALF` | text | Mac | - |
 | `STRATA_METAL_Q4_PREFILL_F16` | on / off | Mac | - |
 | `STRATA_METAL_Q8_KS4` | on / off | Mac | - |
+| `STRATA_METAL_QSA_ATTEND_FAST` | on / off | Mac | - |
+| `STRATA_METAL_QSA_DECODE_FAST` | on / off | Mac | - |
+| `STRATA_METAL_QSA_SCORE_FAST` | on / off | Mac | - |
 | `STRATA_METAL_QSA_SCORE_MPP` | text | Mac | - |
+| `STRATA_METAL_QSA_TOPK_FAST` | on / off | Mac | - |
 | `STRATA_METAL_SAMEX_F16` | on / off | Mac | - |
 | `STRATA_METAL_SMALL_N_MMVQ` | on / off | Mac | - |
 | `STRATA_METAL_SME_LONG` | text | Mac | - |
