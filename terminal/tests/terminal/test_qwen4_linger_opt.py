@@ -530,6 +530,7 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                     "STRATA_METAL_GDN_CHUNK",
                     "STRATA_METAL_DQ_CACHE",
                     "STRATA_METAL_Q4_PREFILL_F16",
+                    "STRATA_METAL_PREFILL_FUSE",
                     "STRATA_METAL_MOE_DQ_MIN_ROWS",
                 ):
                     env.pop(k, None)
@@ -668,6 +669,7 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                 self.assertIn("STRATA_METAL_GDN_CHUNK=1", out_m, m)
                 self.assertIn("STRATA_METAL_DQ_CACHE=1", out_m, m)
                 self.assertIn("STRATA_METAL_Q4_PREFILL_F16=1", out_m, m)
+                self.assertIn("STRATA_METAL_PREFILL_FUSE=1", out_m, m)
                 self.assertNotIn("STRATA_METAL_MOE_DQ_MIN_ROWS", out_m, m)
                 self.assertNotIn("--trace-events", cfg_m["args"], m)
                 self.assertNotIn("--stage-mib", cfg_m["args"], m)
@@ -702,6 +704,7 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                 "STRATA_METAL_GDN_CHUNK": "0",
                 "STRATA_METAL_DQ_CACHE": "0",
                 "STRATA_METAL_Q4_PREFILL_F16": "0",
+                "STRATA_METAL_PREFILL_FUSE": "0",
             }
             proc_gr0 = subprocess.run(
                 ["bash", str(RUN_QWEN4_SH), "--model", str(model_file), "--cache-dir", str(cache_dir),
@@ -716,6 +719,7 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             self.assertIn("STRATA_METAL_GDN_CHUNK=0", proc_gr0.stdout)
             self.assertIn("STRATA_METAL_DQ_CACHE=0", proc_gr0.stdout)
             self.assertIn("STRATA_METAL_Q4_PREFILL_F16=0", proc_gr0.stdout)
+            self.assertIn("STRATA_METAL_PREFILL_FUSE=0", proc_gr0.stdout)
             marker = "Config JSON ("
             idx = proc_gr0.stdout.index(marker)
             cfg_tr = json.loads(proc_gr0.stdout[proc_gr0.stdout.index("\n", idx) + 1:].strip())
