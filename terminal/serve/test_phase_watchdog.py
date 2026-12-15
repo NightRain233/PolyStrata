@@ -53,7 +53,7 @@ class PhaseWatchdogTests(unittest.TestCase):
         eng.gpu_busy = None
         eng.gen = 1
         eng._last_output_at = time.monotonic()
-        eng.sampling_keys = lambda s, hy4=False: ""
+        eng.sampling_keys = lambda s, hy4=False, split=False: ""
         eng.turn_key = lambda ids: ""
         eng.pen_from_key = lambda a, b: ""
         eng.eos_ids = []

@@ -5,6 +5,7 @@
 #include "test_utils.hpp"
 #include "mmq.hpp"
 #include "qwen4_kernels.hpp"
+#include "../src/poly/moe_mpp.hpp"
 #include "../src/poly/quantized.hpp"
 #include "../src/poly/repack.hpp"
 #include "strata/gpu/metal.hpp"
@@ -289,7 +290,7 @@ int test_mutual_exclusion() {
         ++bad;
     }
     const bool mpp = (std::getenv("STRATA_METAL_MPP_VERIFY") && std::strcmp(std::getenv("STRATA_METAL_MPP_VERIFY"), "1") == 0) ||
-                     (std::getenv("STRATA_METAL_MOE_MPP") && std::strcmp(std::getenv("STRATA_METAL_MOE_MPP"), "1") == 0);
+                     p::metal_detail::moe_mpp_enabled();
     const bool got = p::metal_planar_q8_allowed(/*metal_optimize=*/true, /*has_dense_requant=*/false, /*warn=*/false);
     const bool want = en && !mpp;
     if (got != want) {
@@ -298,6 +299,14 @@ int test_mutual_exclusion() {
     } else {
         std::printf("PASS mutual_exclusion (en=%d mpp=%d -> allowed=%d)\n", int(en), int(mpp), int(got));
     }
+    // Also verify runtime moe_mpp override disables planar Q8 mutual exclusion cleanly
+    p::metal_detail::set_mpp_overrides_for_test(/*moe_mpp=*/1, /*mpp_verify=*/-1);
+    if (p::metal_detail::moe_mpp_enabled() &&
+        p::metal_planar_q8_allowed(/*metal_optimize=*/true, /*has_dense_requant=*/false, /*warn=*/false)) {
+        std::printf("FAIL mutual_exclusion: allowed when moe_mpp_enabled()=true\n");
+        ++bad;
+    }
+    p::metal_detail::set_mpp_overrides_for_test(-1, -1);
     return bad;
 }
 

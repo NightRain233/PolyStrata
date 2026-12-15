@@ -47,7 +47,7 @@ def _touch_fake_bins(build_dir: Path) -> None:
     build_dir.mkdir(parents=True, exist_ok=True)
     for name in (
         "poly_qwen4_parity",
-        "basinkv_metal_test",
+        "poly_basinkv_parity",
         "poly_memory_growth",
         "poly_advanced_parity",
         "poly_quantized_parity",

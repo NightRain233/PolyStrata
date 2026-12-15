@@ -7118,6 +7118,15 @@ def alias_list(aliases) -> list[str]:
     return [x.strip() for x in aliases if x.strip()]
 
 
+_REASONING_BUDGET_KEYS = (
+    "reasoning_budget_tokens",
+    "reasoning_budget",
+    "thinking_token_budget",
+    "thinking_budget",
+    "thinking_budget_tokens",
+)
+
+
 def budget_tokens(value) -> int | None:
     """#123: a reasoning_budget_tokens value as the most tokens to think, or None for no budget (0 or less).
     ValueError (a 400) for anything that is not a whole number."""
@@ -7826,6 +7835,15 @@ class Service:
             return
         if int(info.get("pinned_slots") or 0) > 0:
             return
+        eng_args = getattr(self.engine, "args", None)
+        if eng_args is None:
+            spawn = getattr(self.engine, "spawn", None)
+            if isinstance(spawn, (list, tuple)) and len(spawn) > 1 and isinstance(spawn[1], (list, tuple)):
+                eng_args = spawn[1]
+        if isinstance(eng_args, (list, tuple)) and any(
+            a == "--pin-dir" or (isinstance(a, str) and a.startswith("--pin-dir=")) for a in eng_args
+        ):
+            return
         d = self.default_pin_dir()
         if d is None or not d.is_dir():
             return
@@ -8452,14 +8470,15 @@ class Service:
         return bool(self.hy4 and (getattr(self.engine, "info", None) or {}).get("images") == 1)
 
     def reasoning_budget(self, req) -> int | None:
-        """#123: the most tokens this request may think, or None: the request's `reasoning_budget_tokens` (or, as
-        llama.cpp reads it, `thinking_budget_tokens`; or vLLM's `thinking_token_budget`, or Qwen's `thinking_budget`: the
-        three names pi's thinkingTokenBudgetField can send), else the config's.  The request's own `reasoning_budget_tokens`
-        wins; of the other names the first in that order does.  0 (or less) means no budget, so a request can
-        turn a configured one off.  ValueError (a 400) for anything that is not a whole number."""
+        """#123: the most tokens this request may think, or None: the request's `reasoning_budget_tokens` (or its
+        short alias `reasoning_budget`; or, as llama.cpp reads it, `thinking_budget_tokens`; or vLLM's
+        `thinking_token_budget`, or Qwen's `thinking_budget`: the three names pi's thinkingTokenBudgetField can
+        send), else the config's.  The request's own `reasoning_budget_tokens` wins, then `reasoning_budget`, then
+        the other names in that order.  0 (or less) means no budget, so a request can turn a configured one off.
+        ValueError (a 400) for anything that is not a whole number."""
         req = req if isinstance(req, dict) else {}
-        value = req.get("reasoning_budget_tokens")
-        for alias in ("thinking_token_budget", "thinking_budget", "thinking_budget_tokens"):
+        value = None
+        for alias in _REASONING_BUDGET_KEYS:
             if value is None:                            # a null does not hide the other names
                 value = req.get(alias)
         return budget_tokens(self.reasoning_budget_tokens if value is None else value)
@@ -9512,6 +9531,28 @@ class Service:
                                 compact_think=self.compact_think, plain_content=True)
         return self._compute_grammar_trigger(probe, thinking=thinking) != "UNSUPPORTED"
 
+    @contextlib.contextmanager
+    def _interactive_preempt(self):
+        """Mark an interactive request active so background `pin_prefix` warm-ups yield immediately."""
+        lock = self.__dict__.get("status_lock")
+        ev = self.__dict__.get("pin_preempt")
+        if lock is None or ev is None:
+            yield
+            return
+        with lock:
+            self.real_requests_pending = getattr(self, "real_requests_pending", 0) + 1
+            ev.set()
+        try:
+            yield
+        finally:
+            with lock:
+                self.real_requests_pending = max(0, getattr(self, "real_requests_pending", 1) - 1)
+                if self.real_requests_pending == 0:
+                    ev.clear()
+                    cond = self.__dict__.get("pin_idle_cond")
+                    if cond is not None:
+                        cond.notify_all()
+
     def _compile_grammar_spec(self, gid: str, kind: str, strict: bool, schema_json: str, *,
                               cancel=None, check_support=None) -> tuple[bool, str | None, float]:
         compile_fn = getattr(self.engine, "compile_grammar", None)
@@ -9537,39 +9578,43 @@ class Service:
             if touch_fn is not None:
                 touch_fn(gid)
             return True, None, 0.0
+        if cancel is not None and cancel.is_set():
+            raise ClientGone()
         if need_fifo:
-            while True:
-                if cancel is not None and cancel.is_set():
-                    raise ClientGone()
-                if deadline is not None:
-                    left = deadline - time.monotonic()
-                    if left <= 0:
-                        with self.status_lock:
-                            self.queue_timeouts += 1
-                        raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
-                    wait = min(0.25, left)
-                else:
-                    wait = 0.25 if cancel is not None else -1
-                got = self.fifo.acquire() if wait < 0 else self.fifo.acquire(timeout=wait)
-                if got:
+            with self._interactive_preempt():
+                while True:
                     if cancel is not None and cancel.is_set():
-                        self.fifo.release()
                         raise ClientGone()
-                    if deadline is not None and time.monotonic() >= deadline:
-                        self.fifo.release()
-                        with self.status_lock:
-                            self.queue_timeouts += 1
-                        raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
-                    break
-            try:
-                self.ensure_loaded()
-                if check_support is not None and not check_support():
-                    return False, "constrained decoding no longer supported", 0.0
-                return _call_compile()
-            finally:
-                self.fifo.release()
+                    if deadline is not None:
+                        left = deadline - time.monotonic()
+                        if left <= 0:
+                            with self.status_lock:
+                                self.queue_timeouts += 1
+                            raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                        wait = min(0.25, left)
+                    else:
+                        wait = 0.25 if cancel is not None else -1
+                    got = self.fifo.acquire() if wait < 0 else self.fifo.acquire(timeout=wait)
+                    if got:
+                        if cancel is not None and cancel.is_set():
+                            self.fifo.release()
+                            raise ClientGone()
+                        if deadline is not None and time.monotonic() >= deadline:
+                            self.fifo.release()
+                            with self.status_lock:
+                                self.queue_timeouts += 1
+                            raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                        break
+                try:
+                    self.ensure_loaded()
+                    if check_support is not None and not check_support():
+                        return False, "constrained decoding no longer supported", 0.0
+                    return _call_compile()
+                finally:
+                    self.fifo.release()
         try:
-            return _call_compile()
+            with self._interactive_preempt():
+                return _call_compile()
         except QueueWaitExpired:
             with self.status_lock:
                 self.queue_timeouts += 1
@@ -10849,7 +10894,7 @@ class Service:
                                         break
                             finally:
                                 gen.close()
-                            if self.pin_preempt.is_set() and not (cancel is not None and cancel.is_set()):
+                            if (self.pin_preempt.is_set() or warm_cancel.preempted) and not (cancel is not None and cancel.is_set()):
                                 preempted += 1
                                 print(f"[strata] strata_pin '{name}': preempted by interactive request; retrying when idle",
                                       flush=True)
@@ -11024,6 +11069,8 @@ class Service:
         defaults = {**card, **self.sampling_defaults, **self.shared}
         if defaults:                   # the request's own fields win (explicit 0 stays greedy)
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
+            if any(k in req_values for k in _REASONING_BUDGET_KEYS):
+                defaults = {k: v for k, v in defaults.items() if k not in _REASONING_BUDGET_KEYS}
             sampling = {**defaults, **req_values}
         # #123: read after the merge, so a budget shared through POST /settings is seen like the other keys
         budget = self.reasoning_budget(sampling) if thinking else None
@@ -13971,179 +14018,182 @@ def make_handler(svc: Service):
                     })
             else:
                 svc.load()
-            if chunks is None:
-                limit_new = token_limit(req.get("max_completion_tokens"), "max_completion_tokens")
-                limit_old = token_limit(req.get("max_tokens"), "max_tokens")      # (both checked, whichever is used)
-                max_req = max_new = limit_new or limit_old or 0                   # 0/-1: the rest
-                # No cap of our own on the reply's length when logprobs are asked for: the reply is already bounded by
-                # max_tokens (by the rest of the context when it is not sent), which is the only bound OpenAI and vLLM
-                # put on it either.  A reply that is not streamed does hold every entry (its token, bytes and up to 20
-                # alternatives) until it ends, so a long one holds a lot: streaming hands each entry out with its chunk.
-                refuse_for_split(svc.engine, req)                 # (before the batch-slot rule below: its message would say to run without --parallel)
-                if top_logprobs(req) is not None and batch_slots_on(svc.engine) and max_req != 1:
-                    # --parallel/--batch: a slot's "BT <slot> <id>" lines carry no LP line, and the batched loop never
-                    # calls emit_lp_line (src/program/generate.cpp); an admission -- a max_tokens 1 request -- is read
-                    # as GEN 1, which does write them.  Past that one token a reply would hold entries for a prefix
-                    # only, which a client cannot tell from the model's own answer, so the longer one is refused.
-                    raise ValueError('logprobs is available with "parallel" (batch slots) only for max_tokens 1; '
-                                     'run the server without "--parallel" for longer replies')
-                n_vocab = len(getattr(svc.tok, "tokens", ())) or None
-                if top_logprobs(req) is not None and n_vocab:
-                    # emit_lp_line indexes the logits row with each named id as given, so an id past the vocabulary
-                    # would read out of bounds: refused here, before anything is sent
-                    bad = [i for i in allowed_ids(req) if i >= n_vocab]
-                    if bad:
-                        raise ValueError(f"allowed_token_ids: {bad[0]} is outside the vocabulary "
-                                         f"(0..{n_vocab - 1})")
-                bias_api.validate_request(req, svc.engine, len(getattr(svc.tok, "tokens", ())) or None)
-                use_mcp = req.get("strata_mcp") is True and svc.mcp is not None      # the request's opt-in (serve/mcp.py)
-                own = {t.get("name") for t in tools or [] if isinstance(t, dict)}   # #592: a second line of defence
-                if use_mcp:
-                    if not self._own_page("MCP tools can be used"):   # tools run with the user's rights on this PC
-                        return
-                    svc.mcp.wait(10)                                  # servers still starting (only right after start)
-                    extra = svc.mcp.template_tools(exclude=own)       # the request's own tools win a name clash
-                    use_mcp = bool(extra)
-                    tools = (tools or []) + extra or None
-                if force and use_mcp:
-                    raise ValueError("a forced tool_choice with MCP tools is not supported")
-                svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
-                validate_script_filter(req.get("script_filter"))
-                validate_thinking_max_codeblocks(req.get("thinking_max_codeblocks"))
-                stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
-                check_request_sampling(req)                       # ... and a sampling field of the wrong type
-                ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
-                pin_resolved = req.pop("_strata_pin_resolved", None)
-                _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
-                if pin_resolved is not None and pin_resolved["prefill_only"]:
-                    pin_info = svc.pin_prefix(pin_resolved["name"], pin_resolved["prefix_ids"],
-                                              resident=pin_resolved["resident"], cancel=cancel)
-                    chunks = _pin_prefill_chunks(pin_info)
-                else:
-                    pin_info = None
-                    if pin_resolved is not None:
+            with contextlib.ExitStack() as preempt_stack:
+                if chunks is None:
+                    limit_new = token_limit(req.get("max_completion_tokens"), "max_completion_tokens")
+                    limit_old = token_limit(req.get("max_tokens"), "max_tokens")      # (both checked, whichever is used)
+                    max_req = max_new = limit_new or limit_old or 0                   # 0/-1: the rest
+                    # No cap of our own on the reply's length when logprobs are asked for: the reply is already bounded by
+                    # max_tokens (by the rest of the context when it is not sent), which is the only bound OpenAI and vLLM
+                    # put on it either.  A reply that is not streamed does hold every entry (its token, bytes and up to 20
+                    # alternatives) until it ends, so a long one holds a lot: streaming hands each entry out with its chunk.
+                    refuse_for_split(svc.engine, req)                 # (before the batch-slot rule below: its message would say to run without --parallel)
+                    if top_logprobs(req) is not None and batch_slots_on(svc.engine) and max_req != 1:
+                        # --parallel/--batch: a slot's "BT <slot> <id>" lines carry no LP line, and the batched loop never
+                        # calls emit_lp_line (src/program/generate.cpp); an admission -- a max_tokens 1 request -- is read
+                        # as GEN 1, which does write them.  Past that one token a reply would hold entries for a prefix
+                        # only, which a client cannot tell from the model's own answer, so the longer one is refused.
+                        raise ValueError('logprobs is available with "parallel" (batch slots) only for max_tokens 1; '
+                                         'run the server without "--parallel" for longer replies')
+                    n_vocab = len(getattr(svc.tok, "tokens", ())) or None
+                    if top_logprobs(req) is not None and n_vocab:
+                        # emit_lp_line indexes the logits row with each named id as given, so an id past the vocabulary
+                        # would read out of bounds: refused here, before anything is sent
+                        bad = [i for i in allowed_ids(req) if i >= n_vocab]
+                        if bad:
+                            raise ValueError(f"allowed_token_ids: {bad[0]} is outside the vocabulary "
+                                             f"(0..{n_vocab - 1})")
+                    bias_api.validate_request(req, svc.engine, len(getattr(svc.tok, "tokens", ())) or None)
+                    use_mcp = req.get("strata_mcp") is True and svc.mcp is not None      # the request's opt-in (serve/mcp.py)
+                    own = {t.get("name") for t in tools or [] if isinstance(t, dict)}   # #592: a second line of defence
+                    if use_mcp:
+                        if not self._own_page("MCP tools can be used"):   # tools run with the user's rights on this PC
+                            return
+                        svc.mcp.wait(10)                                  # servers still starting (only right after start)
+                        extra = svc.mcp.template_tools(exclude=own)       # the request's own tools win a name clash
+                        use_mcp = bool(extra)
+                        tools = (tools or []) + extra or None
+                    if force and use_mcp:
+                        raise ValueError("a forced tool_choice with MCP tools is not supported")
+                    svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
+                    validate_script_filter(req.get("script_filter"))
+                    validate_thinking_max_codeblocks(req.get("thinking_max_codeblocks"))
+                    stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
+                    check_request_sampling(req)                       # ... and a sampling field of the wrong type
+                    ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
+                    pin_resolved = req.pop("_strata_pin_resolved", None)
+                    _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
+                    if pin_resolved is not None and pin_resolved["prefill_only"]:
                         pin_info = svc.pin_prefix(pin_resolved["name"], pin_resolved["prefix_ids"],
                                                   resident=pin_resolved["resident"], cancel=cancel)
-                    tool_grammar_spec = None
-                    if validator is not None and not tools and not use_mcp:
-                        constrained_spec = svc.prepare_constrained_grammar(validator, ids=ids, thinking=thinking, cancel=cancel)
-                    elif validator is None and tools and not use_mcp:
-                        tool_grammar_spec = svc.prepare_tool_call_grammar(tools, ids=ids, thinking=thinking, cancel=cancel, req=req)
-                    if constrained_spec is not None:
-                        run_req = {**req, GRAMMAR_SPEC_KEY: constrained_spec}
-                    elif tool_grammar_spec is not None:
-                        tids = svc._tool_call_token_ids()
-                        run_req = (
-                            {**req, GRAMMAR_SPEC_KEY: tool_grammar_spec, GRAMMAR_TOOL_KEY: f"{tids[0]}:{tids[1]}"}
-                            if tids is not None else req
-                        )
+                        chunks = _pin_prefill_chunks(pin_info)
                     else:
-                        run_req = req
-                    run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, run_req, cancel,
-                                       {t["name"] for t in extra}) if use_mcp else None
-                    base_chunks = openai_chunks(svc, run_req, ids, thinking, tools, max_new, cancel, run=run, force=force)
-                    if pin_info is not None:
-                        def with_pin(src):
-                            for c in src:
-                                if isinstance(c, dict) and c.get("usage") is not None:
-                                    c = {**c, "strata_pin": pin_info}
-                                yield c
-                        base_chunks = with_pin(base_chunks)
-                    chunks = base_chunks
-                    if validator is not None and constrained_spec is None:
-                        chunks = structured_chunks(chunks, validator)
-                    chunks = self._capture(chunks, "openai")
-            if not req.get("stream"):
-                return self._json(200, openai_collect(chunks))
-            self._sse()
-            # OpenAI's streaming contract: with "stream_options": {"include_usage": true} the usage rides in its own
-            # last chunk, "choices": []. Clients and gateways read it there (LiteLLM ignores a usage that sits on the
-            # finish_reason chunk and recounts the tokens itself, too low). Without the option the chunk is unchanged.
-            # A value that is not an object is ignored (the spec allows an object or null): an exception here, after the
-            # headers are out, would end the stream with an empty 200.
-            stream_options = req.get("stream_options")
-            split_usage = isinstance(stream_options, dict) and bool(stream_options.get("include_usage"))
-            fast_ext = _fast_stream()
-            plain_meta = None
-            if (
-                fast_ext is not None
-                and _fast_sse_batch_enabled()
-                and (validator is None or constrained_spec is not None)
-                and not use_mcp
-                and top_logprobs(req) is None
-            ):
-                cancel._strata_sse_fast = {"ext": fast_ext, "opened": False, "prefixes": None, "suffix": None}
-            try:
-                for c in chunks:
-                    if c is None:
-                        self._sse_write(b": keep-alive\n\n")      # an SSE comment: clients ignore it
-                    elif isinstance(c, tuple) and len(c) == 4 and c[0] is _RAW_SSE_BATCH:
-                        self._sse_write(c[2])
-                    elif split_usage and c.get("usage") is not None:
-                        head = {k: v for k, v in c.items() if k != "usage"}
-                        tail = {"id": c["id"], "object": c["object"], "created": c["created"], "model": c["model"],
-                                "choices": [], "usage": c["usage"]}
-                        for part in (head, tail):
-                            self._sse_write(b"data: " + json.dumps(part, ensure_ascii=False).encode() + b"\n\n")
-                    elif (
-                        not split_usage and len(c) == 5 and "choices" in c
-                        and len(c["choices"]) == 1 and len(c["choices"][0]) == 3
-                        and c["choices"][0].get("index") == 0
-                        and c["choices"][0].get("finish_reason") is None
-                        and len(c["choices"][0]["delta"]) == 1
-                    ):
-                        delta = c["choices"][0]["delta"]
-                        key = "content" if "content" in delta else ("reasoning_content" if "reasoning_content" in delta else None)
-                        if key is not None and isinstance(delta[key], str):
-                            if plain_meta is None:
-                                meta_head = (
-                                    b'data: {"id": ' + json.dumps(c["id"], ensure_ascii=False).encode()
-                                    + b', "object": ' + json.dumps(c["object"], ensure_ascii=False).encode()
-                                    + b', "created": ' + str(c["created"]).encode("ascii")
-                                    + b', "model": ' + json.dumps(c["model"], ensure_ascii=False).encode()
-                                    + b', "choices": [{"index": 0, "delta": {'
-                                )
-                                plain_meta = (
-                                    meta_head + b'"content": ',
-                                    meta_head + b'"reasoning_content": ',
-                                    b'}, "finish_reason": null}]}\n\n',
-                                )
-                            pfx = plain_meta[0] if key == "content" else plain_meta[1]
-                            sfx = plain_meta[2]
-                            frame = fast_ext.sse_delta_frame(pfx, delta[key], sfx) if fast_ext is not None else None
-                            if frame is None:
-                                frame = pfx + json.dumps(delta[key], ensure_ascii=False).encode() + sfx
-                            self._sse_write(frame)
+                        pin_info = None
+                        if pin_resolved is not None:
+                            pin_info = svc.pin_prefix(pin_resolved["name"], pin_resolved["prefix_ids"],
+                                                      resident=pin_resolved["resident"], cancel=cancel)
+                        if not cancel.is_set():
+                            preempt_stack.enter_context(svc._interactive_preempt())
+                        tool_grammar_spec = None
+                        if validator is not None and not tools and not use_mcp:
+                            constrained_spec = svc.prepare_constrained_grammar(validator, ids=ids, thinking=thinking, cancel=cancel)
+                        elif validator is None and tools and not use_mcp:
+                            tool_grammar_spec = svc.prepare_tool_call_grammar(tools, ids=ids, thinking=thinking, cancel=cancel, req=req)
+                        if constrained_spec is not None:
+                            run_req = {**req, GRAMMAR_SPEC_KEY: constrained_spec}
+                        elif tool_grammar_spec is not None:
+                            tids = svc._tool_call_token_ids()
+                            run_req = (
+                                {**req, GRAMMAR_SPEC_KEY: tool_grammar_spec, GRAMMAR_TOOL_KEY: f"{tids[0]}:{tids[1]}"}
+                                if tids is not None else req
+                            )
+                        else:
+                            run_req = req
+                        run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, run_req, cancel,
+                                           {t["name"] for t in extra}) if use_mcp else None
+                        base_chunks = openai_chunks(svc, run_req, ids, thinking, tools, max_new, cancel, run=run, force=force)
+                        if pin_info is not None:
+                            def with_pin(src):
+                                for c in src:
+                                    if isinstance(c, dict) and c.get("usage") is not None:
+                                        c = {**c, "strata_pin": pin_info}
+                                    yield c
+                            base_chunks = with_pin(base_chunks)
+                        chunks = base_chunks
+                        if validator is not None and constrained_spec is None:
+                            chunks = structured_chunks(chunks, validator)
+                        chunks = self._capture(chunks, "openai")
+                if not req.get("stream"):
+                    return self._json(200, openai_collect(chunks))
+                self._sse()
+                # OpenAI's streaming contract: with "stream_options": {"include_usage": true} the usage rides in its own
+                # last chunk, "choices": []. Clients and gateways read it there (LiteLLM ignores a usage that sits on the
+                # finish_reason chunk and recounts the tokens itself, too low). Without the option the chunk is unchanged.
+                # A value that is not an object is ignored (the spec allows an object or null): an exception here, after the
+                # headers are out, would end the stream with an empty 200.
+                stream_options = req.get("stream_options")
+                split_usage = isinstance(stream_options, dict) and bool(stream_options.get("include_usage"))
+                fast_ext = _fast_stream()
+                plain_meta = None
+                if (
+                    fast_ext is not None
+                    and _fast_sse_batch_enabled()
+                    and (validator is None or constrained_spec is not None)
+                    and not use_mcp
+                    and top_logprobs(req) is None
+                ):
+                    cancel._strata_sse_fast = {"ext": fast_ext, "opened": False, "prefixes": None, "suffix": None}
+                try:
+                    for c in chunks:
+                        if c is None:
+                            self._sse_write(b": keep-alive\n\n")      # an SSE comment: clients ignore it
+                        elif isinstance(c, tuple) and len(c) == 4 and c[0] is _RAW_SSE_BATCH:
+                            self._sse_write(c[2])
+                        elif split_usage and c.get("usage") is not None:
+                            head = {k: v for k, v in c.items() if k != "usage"}
+                            tail = {"id": c["id"], "object": c["object"], "created": c["created"], "model": c["model"],
+                                    "choices": [], "usage": c["usage"]}
+                            for part in (head, tail):
+                                self._sse_write(b"data: " + json.dumps(part, ensure_ascii=False).encode() + b"\n\n")
+                        elif (
+                            not split_usage and len(c) == 5 and "choices" in c
+                            and len(c["choices"]) == 1 and len(c["choices"][0]) == 3
+                            and c["choices"][0].get("index") == 0
+                            and c["choices"][0].get("finish_reason") is None
+                            and len(c["choices"][0]["delta"]) == 1
+                        ):
+                            delta = c["choices"][0]["delta"]
+                            key = "content" if "content" in delta else ("reasoning_content" if "reasoning_content" in delta else None)
+                            if key is not None and isinstance(delta[key], str):
+                                if plain_meta is None:
+                                    meta_head = (
+                                        b'data: {"id": ' + json.dumps(c["id"], ensure_ascii=False).encode()
+                                        + b', "object": ' + json.dumps(c["object"], ensure_ascii=False).encode()
+                                        + b', "created": ' + str(c["created"]).encode("ascii")
+                                        + b', "model": ' + json.dumps(c["model"], ensure_ascii=False).encode()
+                                        + b', "choices": [{"index": 0, "delta": {'
+                                    )
+                                    plain_meta = (
+                                        meta_head + b'"content": ',
+                                        meta_head + b'"reasoning_content": ',
+                                        b'}, "finish_reason": null}]}\n\n',
+                                    )
+                                pfx = plain_meta[0] if key == "content" else plain_meta[1]
+                                sfx = plain_meta[2]
+                                frame = fast_ext.sse_delta_frame(pfx, delta[key], sfx) if fast_ext is not None else None
+                                if frame is None:
+                                    frame = pfx + json.dumps(delta[key], ensure_ascii=False).encode() + sfx
+                                self._sse_write(frame)
+                            else:
+                                self._sse_write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
                         else:
                             self._sse_write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
-                    else:
-                        self._sse_write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
-                    self.wfile.flush()
-                self._sse_write(b"data: [DONE]\n\n")
-                self._sse_end()
-            except OSError:
-                self.close_connection = True
-                self._note(outcome="disconnected")
-                svc.note_client_disconnect(cancel)           # client went away: stop the engine
-                chunks.close()
-            except EngineDied as e:                          # mid-stream: say so, then end the stream properly
-                self._chat_failed(died_note(e))
-            except QueueWaitExpired as e:
-                self._chat_failed(str(e), "rate_limit_error", "queue_wait_timeout")
-            except StructuredOutputError as e:
-                self._chat_failed(str(e), "structured_output_failed", "structured_output_failed")
-            except ValueError as e:                          # the engine's ERR after the stream started: the
-                self._chat_failed(str(e))   # headers are sent, so no 400 now
-            except (GpuBusy, EngineStarting, EngineStuck, ModelBusy) as e:
-                self._chat_failed(str(e))   # _post's handler would write HTTP into the stream's body
-            except ClientGone:
-                self.close_connection = True
-                raise
-            except Exception:                                # no silent end: the client would take it for a whole answer
-                self._chat_failed(self._stream_crashed())
-            finally:
-                cancel._strata_sse_fast = None
-                cancel._strata_yield_batches = False
+                        self.wfile.flush()
+                    self._sse_write(b"data: [DONE]\n\n")
+                    self._sse_end()
+                except OSError:
+                    self.close_connection = True
+                    self._note(outcome="disconnected")
+                    svc.note_client_disconnect(cancel)           # client went away: stop the engine
+                    chunks.close()
+                except EngineDied as e:                          # mid-stream: say so, then end the stream properly
+                    self._chat_failed(died_note(e))
+                except QueueWaitExpired as e:
+                    self._chat_failed(str(e), "rate_limit_error", "queue_wait_timeout")
+                except StructuredOutputError as e:
+                    self._chat_failed(str(e), "structured_output_failed", "structured_output_failed")
+                except ValueError as e:                          # the engine's ERR after the stream started: the
+                    self._chat_failed(str(e))   # headers are sent, so no 400 now
+                except (GpuBusy, EngineStarting, EngineStuck, ModelBusy) as e:
+                    self._chat_failed(str(e))   # _post's handler would write HTTP into the stream's body
+                except ClientGone:
+                    self.close_connection = True
+                    raise
+                except Exception:                                # no silent end: the client would take it for a whole answer
+                    self._chat_failed(self._stream_crashed())
+                finally:
+                    cancel._strata_sse_fast = None
+                    cancel._strata_yield_batches = False
 
         def _stream_crashed(self):
             """An unexpected error in a started stream: the traceback for the log, a plain sentence for the client."""
@@ -14193,111 +14243,114 @@ def make_handler(svc: Service):
             if title is not None:
                 return self._responses_ready(req, title)
             cancel = self.cancel                             # watched since _post() (#430 #431 #1999)
-            try:
-                ids, thinking, tools, max_new, asm, validator, req, force = self._responses_prepare(req, cancel)
-            except ClientGone:
-                self._note(outcome="disconnected")
-                return
-            except ResponsesError as e:
-                return self._json(e.status, e.body())
-            except ModelBusy as e:
-                return self._json(409, responses_error_body(str(e), "server_error", code="model_busy"))
-            except QueueWaitExpired as e:
-                return self._json(429, responses_error_body(str(e), "server_error", code="queue_wait_timeout"),
-                                  retry_after=1)
-            except (GpuBusy, EngineStarting, EngineStuck, EngineDied) as e:
-                ra = getattr(e, "retry_after", None)         # #1997: as chat and messages (only GpuBusy carries one)
-                return self._json(503, responses_error_body(str(e), "server_error", code="server_error"),
-                                  headers={"Retry-After": int(ra)} if ra else None)
-
-            def check(text, finish):
-                return validated_json(text, validator, finish)
-
-            def events():
-                yield from asm.start()
-                done = None
-                for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force):
-                    if kind == "ping":
-                        yield None
-                    elif kind == "event":
-                        yield from asm.feed(x)
-                    elif kind == "done":
-                        done = x
-                        if x.get("timings"):
-                            self._note(timings=x["timings"])    # the monitor's speed, as for Anthropic
-                if done is not None and done["finish"] != "cancel" and not cancel.is_set():
-                    yield from asm.finish(done, check)
-                elif cancel.is_set() or (done or {}).get("finish") == "cancel":
-                    # no final event exists: collect() must not read the last delta as the answer, a stream must not
-                    # end without response.failed.  Cancelled by cancel_owned_requests, or by a client that left
-                    if svc.draining:
-                        raise ServerStopping("this instance is draining; retry against the next instance")
-                    raise ClientGone()
-            items = self._capture(events(), "responses")
-            if not req.get("stream"):
+            with contextlib.ExitStack() as preempt_stack:
                 try:
-                    result = responses_api.collect(items)
-                except StructuredOutputError as e:
-                    return self._json(502, responses_error_body(str(e), "server_error",
-                                                                code="structured_output_failed"))
+                    ids, thinking, tools, max_new, asm, validator, req, force = self._responses_prepare(
+                        req, cancel, preempt_stack=preempt_stack,
+                    )
+                except ClientGone:
+                    self._note(outcome="disconnected")
+                    return
+                except ResponsesError as e:
+                    return self._json(e.status, e.body())
+                except ModelBusy as e:
+                    return self._json(409, responses_error_body(str(e), "server_error", code="model_busy"))
                 except QueueWaitExpired as e:
-                    return self._json(429, responses_error_body(str(e), "server_error",
-                                                                code="queue_wait_timeout"), retry_after=1)
-                except ServerStopping as e:                  # as a request refused while draining
-                    return self._json(503, responses_error_body(str(e), "server_error", code="server_draining"),
+                    return self._json(429, responses_error_body(str(e), "server_error", code="queue_wait_timeout"),
                                       retry_after=1)
-                except EngineDied as e:
-                    return self._json(503, responses_error_body(died_note(e), "server_error",
-                                                                code="server_error"))
-                except EngineNonFinite as e:                 # #879, twice: not the request's fault
-                    return self._json(503, responses_error_body(str(e), "server_error", code="server_error"))
-                except ValueError as e:                      # the engine's ERR line
-                    return self._json(500, responses_error_body(str(e), "server_error", code="server_error"))
-                return self._json(200, result)
-            self._sse()
-            last = time.monotonic()
+                except (GpuBusy, EngineStarting, EngineStuck, EngineDied) as e:
+                    ra = getattr(e, "retry_after", None)         # #1997: as chat and messages (only GpuBusy carries one)
+                    return self._json(503, responses_error_body(str(e), "server_error", code="server_error"),
+                                      headers={"Retry-After": int(ra)} if ra else None)
 
-            def send(e):
-                self._sse_write(f"event: {e['type']}\n".encode() + b"data: " +
-                                json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
+                def check(text, finish):
+                    return validated_json(text, validator, finish)
 
-            try:
-                for e in items:
-                    if e is None:
-                        # Codex's idle timeout (5 minutes by default) counts events, not SSE comments: while a long
-                        # prompt is read, a response.in_progress every 15 s tells it the server is still working
-                        if time.monotonic() - last >= 15:
-                            send(asm.in_progress())
-                            last = time.monotonic()
+                def events():
+                    yield from asm.start()
+                    done = None
+                    for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force):
+                        if kind == "ping":
+                            yield None
+                        elif kind == "event":
+                            yield from asm.feed(x)
+                        elif kind == "done":
+                            done = x
+                            if x.get("timings"):
+                                self._note(timings=x["timings"])    # the monitor's speed, as for Anthropic
+                    if done is not None and done["finish"] != "cancel" and not cancel.is_set():
+                        yield from asm.finish(done, check)
+                    elif cancel.is_set() or (done or {}).get("finish") == "cancel":
+                        # no final event exists: collect() must not read the last delta as the answer, a stream must not
+                        # end without response.failed.  Cancelled by cancel_owned_requests, or by a client that left
+                        if svc.draining:
+                            raise ServerStopping("this instance is draining; retry against the next instance")
+                        raise ClientGone()
+                items = self._capture(events(), "responses")
+                if not req.get("stream"):
+                    try:
+                        result = responses_api.collect(items)
+                    except StructuredOutputError as e:
+                        return self._json(502, responses_error_body(str(e), "server_error",
+                                                                    code="structured_output_failed"))
+                    except QueueWaitExpired as e:
+                        return self._json(429, responses_error_body(str(e), "server_error",
+                                                                    code="queue_wait_timeout"), retry_after=1)
+                    except ServerStopping as e:                  # as a request refused while draining
+                        return self._json(503, responses_error_body(str(e), "server_error", code="server_draining"),
+                                          retry_after=1)
+                    except EngineDied as e:
+                        return self._json(503, responses_error_body(died_note(e), "server_error",
+                                                                    code="server_error"))
+                    except EngineNonFinite as e:                 # #879, twice: not the request's fault
+                        return self._json(503, responses_error_body(str(e), "server_error", code="server_error"))
+                    except ValueError as e:                      # the engine's ERR line
+                        return self._json(500, responses_error_body(str(e), "server_error", code="server_error"))
+                    return self._json(200, result)
+                self._sse()
+                last = time.monotonic()
+
+                def send(e):
+                    self._sse_write(f"event: {e['type']}\n".encode() + b"data: " +
+                                    json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
+
+                try:
+                    for e in items:
+                        if e is None:
+                            # Codex's idle timeout (5 minutes by default) counts events, not SSE comments: while a long
+                            # prompt is read, a response.in_progress every 15 s tells it the server is still working
+                            if time.monotonic() - last >= 15:
+                                send(asm.in_progress())
+                                last = time.monotonic()
+                            else:
+                                self._sse_write(b": keep-alive\n\n")
                         else:
-                            self._sse_write(b": keep-alive\n\n")
-                    else:
-                        send(e)
-                        last = time.monotonic()
-                    self.wfile.flush()
-                self._sse_end()
-            except OSError:
-                self.close_connection = True
-                self._note(outcome="disconnected")
-                svc.note_client_disconnect(cancel)           # client went away: stop the engine
-                items.close()
-            except EngineDied as e:                          # mid-stream: response.failed, then the stream ends
-                self._responses_failed(asm, died_note(e), "server_error", send)
-            except ServerStopping as e:                      # server_error: ResponseErrorCode is a closed list
-                self._responses_failed(asm, str(e), "server_error", send)
-            except QueueWaitExpired as e:
-                self._responses_failed(asm, str(e), "queue_wait_timeout", send)
-            except StructuredOutputError as e:
-                self._responses_failed(asm, str(e), "structured_output_failed", send)
-            except ValueError as e:                          # the engine's ERR after the stream started
-                self._responses_failed(asm, str(e), "server_error", send)
-            except (GpuBusy, EngineStarting, EngineStuck, ModelBusy) as e:   # _post would write HTTP into the stream's body
-                self._responses_failed(asm, str(e), "server_error", send)
-            except ClientGone:
-                self.close_connection = True
-                raise
-            except Exception:                                # no silent end: the client would take it for a whole answer
-                self._responses_failed(asm, self._stream_crashed(), "server_error", send)
+                            send(e)
+                            last = time.monotonic()
+                        self.wfile.flush()
+                    self._sse_end()
+                except OSError:
+                    self.close_connection = True
+                    self._note(outcome="disconnected")
+                    svc.note_client_disconnect(cancel)           # client went away: stop the engine
+                    items.close()
+                except EngineDied as e:                          # mid-stream: response.failed, then the stream ends
+                    self._responses_failed(asm, died_note(e), "server_error", send)
+                except ServerStopping as e:                      # server_error: ResponseErrorCode is a closed list
+                    self._responses_failed(asm, str(e), "server_error", send)
+                except QueueWaitExpired as e:
+                    self._responses_failed(asm, str(e), "queue_wait_timeout", send)
+                except StructuredOutputError as e:
+                    self._responses_failed(asm, str(e), "structured_output_failed", send)
+                except ValueError as e:                          # the engine's ERR after the stream started
+                    self._responses_failed(asm, str(e), "server_error", send)
+                except (GpuBusy, EngineStarting, EngineStuck, ModelBusy) as e:   # _post would write HTTP into the stream's body
+                    self._responses_failed(asm, str(e), "server_error", send)
+                except ClientGone:
+                    self.close_connection = True
+                    raise
+                except Exception:                                # no silent end: the client would take it for a whole answer
+                    self._responses_failed(asm, self._stream_crashed(), "server_error", send)
 
         def _responses_failed(self, asm, message, code, send):
             e = asm.failed(message, code)
@@ -14309,7 +14362,7 @@ def make_handler(svc: Service):
             except OSError:
                 self.close_connection = True
 
-        def _responses_prepare(self, req, cancel=None):
+        def _responses_prepare(self, req, cancel=None, preempt_stack=None):
             responses_api.check_request(req)
             if isinstance(req, dict) and any(k in req for k in (
                 "_strata_effort_defaulted", GRAMMAR_KEY, GRAMMAR_TRIG_KEY, GRAMMAR_BAN_KEY,
@@ -14381,6 +14434,8 @@ def make_handler(svc: Service):
             if tools is not None and found:
                 tools = tools + [t for t in found if t["name"] not in names]
                 names = {**found_names, **names}
+            if preempt_stack is not None and (cancel is None or not cancel.is_set()):
+                preempt_stack.enter_context(svc._interactive_preempt())
             constrained_spec = None
             tool_grammar_spec = None
             if validator is not None and not tools:
@@ -14446,7 +14501,7 @@ def make_handler(svc: Service):
             # request did not ask for thinking/effort/budget and the prompt is near the context ceiling.
             req_effort = (req.get("output_config") or {}).get("effort") if isinstance(req.get("output_config"), dict) else None
             asked_thinking = (req.get("thinking") is not None or bool(req_effort)
-                              or req.get("reasoning_budget_tokens") is not None)
+                              or any(req.get(k) is not None for k in _REASONING_BUDGET_KEYS))
             ctx_limit = int(getattr(svc.engine, "max_context", 0) or 0)
             req_max = token_limit(req.get("max_tokens"), "max_tokens") or 0
             near_limit = bool(ctx_limit >= 32768 and len(ids) >= int(ctx_limit * 0.85))
@@ -14461,49 +14516,52 @@ def make_handler(svc: Service):
                 except ContextOverflow as e:
                     raise ValueError(e.anthropic_text()) from None
             _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
-            run_req = req
-            if callable_tools and not deferred:
-                tool_grammar_spec = svc.prepare_tool_call_grammar(
-                    callable_tools, ids=ids, thinking=thinking, cancel=cancel, deferred=deferred, req=req,
-                )
-                if tool_grammar_spec is not None:
-                    tids = svc._tool_call_token_ids()
-                    if tids is not None:
-                        run_req = {**req, GRAMMAR_SPEC_KEY: tool_grammar_spec, GRAMMAR_TOOL_KEY: f"{tids[0]}:{tids[1]}"}
-            events = anthropic_events(svc, run_req, ids, thinking, callable_tools, max_new, cancel, force=force,
-                                      deferred=deferred, note=self._note, cache_marks=cache_marks)
-            events = self._capture(events, "anthropic")
-            if not req.get("stream"):
-                return self._json(200, anthropic_collect(events))
-            self._sse()
-            try:
-                for item in events:
-                    if item is None:
-                        self._sse_write(b": keep-alive\n\n")
-                    else:
-                        name, e = item
-                        self._sse_write(f"event: {name}\n".encode() + b"data: " +
-                                        json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
-                    self.wfile.flush()
-                self._sse_end()
-            except OSError:
-                self.close_connection = True
-                self._note(outcome="disconnected")
-                svc.note_client_disconnect(cancel)
-                events.close()
-            except EngineDied as e:                          # mid-stream: Anthropic's error event
-                self._anthropic_failed(died_note(e), "api_error")
-            except QueueWaitExpired as e:
-                self._anthropic_failed(str(e), "rate_limit_error", code="queue_wait_timeout")
-            except ValueError as e:                          # the engine's ERR after the stream started
-                self._anthropic_failed(str(e), "api_error")
-            except (GpuBusy, EngineStarting, EngineStuck, ModelBusy) as e:   # _post would write HTTP into the stream's body
-                self._anthropic_failed(str(e), "overloaded_error" if isinstance(e, GpuBusy) else "api_error")
-            except ClientGone:
-                self.close_connection = True
-                raise
-            except Exception:                                # no silent end: the client would take it for a whole answer
-                self._anthropic_failed(self._stream_crashed(), "api_error")
+            if cancel.is_set():
+                raise ClientGone()
+            with svc._interactive_preempt():
+                run_req = req
+                if callable_tools and not deferred:
+                    tool_grammar_spec = svc.prepare_tool_call_grammar(
+                        callable_tools, ids=ids, thinking=thinking, cancel=cancel, deferred=deferred, req=req,
+                    )
+                    if tool_grammar_spec is not None:
+                        tids = svc._tool_call_token_ids()
+                        if tids is not None:
+                            run_req = {**req, GRAMMAR_SPEC_KEY: tool_grammar_spec, GRAMMAR_TOOL_KEY: f"{tids[0]}:{tids[1]}"}
+                events = anthropic_events(svc, run_req, ids, thinking, callable_tools, max_new, cancel, force=force,
+                                          deferred=deferred, note=self._note, cache_marks=cache_marks)
+                events = self._capture(events, "anthropic")
+                if not req.get("stream"):
+                    return self._json(200, anthropic_collect(events))
+                self._sse()
+                try:
+                    for item in events:
+                        if item is None:
+                            self._sse_write(b": keep-alive\n\n")
+                        else:
+                            name, e = item
+                            self._sse_write(f"event: {name}\n".encode() + b"data: " +
+                                            json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
+                        self.wfile.flush()
+                    self._sse_end()
+                except OSError:
+                    self.close_connection = True
+                    self._note(outcome="disconnected")
+                    svc.note_client_disconnect(cancel)
+                    events.close()
+                except EngineDied as e:                          # mid-stream: Anthropic's error event
+                    self._anthropic_failed(died_note(e), "api_error")
+                except QueueWaitExpired as e:
+                    self._anthropic_failed(str(e), "rate_limit_error", code="queue_wait_timeout")
+                except ValueError as e:                          # the engine's ERR after the stream started
+                    self._anthropic_failed(str(e), "api_error")
+                except (GpuBusy, EngineStarting, EngineStuck, ModelBusy) as e:   # _post would write HTTP into the stream's body
+                    self._anthropic_failed(str(e), "overloaded_error" if isinstance(e, GpuBusy) else "api_error")
+                except ClientGone:
+                    self.close_connection = True
+                    raise
+                except Exception:                                # no silent end: the client would take it for a whole answer
+                    self._anthropic_failed(self._stream_crashed(), "api_error")
 
         def _anthropic_failed(self, message, kind, code=None):
             error = {"type": kind, **({"code": code} if code else {}), "message": message}

@@ -22140,6 +22140,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_AUTOTUNE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/hw_topo.cpp",
+     "line": 212,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": "1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "rollback",
+   "owner": "metal/poly",
+   "note": "Master rollback switch for Apple Silicon automatic Metal capability promotion, topology/RAM scaling, and in-situ EMA bandits (default on; =0 returns to conservative baseline).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_BATCH_ATTN_WIDE",
    "backends": [
     "metal"
@@ -25191,7 +25226,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8495,
+     "line": 8529,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -25204,10 +25239,12 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/MAC.md"
+   ],
    "status": "opt-in",
    "owner": "metal/poly",
-   "note": "Maximum token aggregation window per layer for --moe-agg in strata-poly (default 8192; auto picks 16384 on >=64 GiB RAM else 8192, or explicit multiple of 1024 in 4096..32768; fail-fast validated).",
+   "note": "Maximum token aggregation window per layer for --moe-agg in strata-poly (default 8192; opt-in auto picks 16384 on >=64 GiB RAM else 8192, or explicit multiple of 1024 in 4096..32768; fail-fast validated).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -27658,6 +27695,39 @@
    "status": "opt-in",
    "owner": "metal/poly",
    "note": "Opt-in adaptive follow() expert swap burst throttling by available host RAM (--swap-adaptive). Default off.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_TEST_GPU_CORES",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/hw_topo.cpp",
+     "line": 160,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "research",
+   "owner": "metal/poly",
+   "note": "Test-only override for Metal physical GPU core count (1..512) bypassing IOKit AGXAccelerator probe.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -42257,6 +42327,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_PREFILL_COLD_MIN_WEIGHT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 8489,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "eaf680be34",
+   "first_date": "2026-12-15",
+   "since": null,
+   "last_commit": "eaf680be34",
+   "last_date": "2026-12-15",
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in (default 0 = off) batch-aggregate cold-expert pruning threshold in [0, 16] for short prefills while --prefill-cache-bias is active (fallback for --prefill-cold-min-weight).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_PREFILL_FAST",
    "backends": [
     "cuda-hip"
@@ -42665,6 +42768,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_SME_DISK_CAP",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 16228,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "16",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "eaf680be34",
+   "first_date": "2026-12-15",
+   "since": null,
+   "last_commit": "eaf680be34",
+   "last_date": "2026-12-15",
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in cap on per-layer disk-backed cold experts offloaded to CPU SME2 in auto mode (default 16; <=0 disables disk-expert SME offload).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_SME_FP32",
    "backends": [
     "metal"
@@ -42694,6 +42830,39 @@
    "status": "research",
    "owner": "metal/poly",
    "note": "Force FP32 cblas_sgemm fallback instead of Accelerate BNNS FP16->FP32 SME2 matmul during opt-in SME prefill.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_SME_MAX_REQ",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 16228,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "1024",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "eaf680be34",
+   "first_date": "2026-12-15",
+   "since": null,
+   "last_commit": "eaf680be34",
+   "last_date": "2026-12-15",
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in max request token length eligible for short-prefill CPU SME2 auto offload (default 1024; 0 = unlimited; non-zero clamps to >= 64).",
    "retire_after": "",
    "retired_in": ""
   },

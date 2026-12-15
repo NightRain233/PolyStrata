@@ -27,6 +27,8 @@
 #include "qwen4_ple_mtp.hpp"
 #include "strata/gpu/metal.hpp"
 #include "../../metal/src/poly/bell_compat.hpp"
+#include "../../metal/src/poly/hw_topo.hpp"
+#include "../../metal/src/poly/quantized.hpp"
 #include "strata/gpu/runtime.hpp"
 #include "strata/poly/metal_repack.hpp"
 #endif
@@ -93,13 +95,9 @@ bool q4_metal_batch_gr_chunk_enabled() noexcept {
 }
 
 bool q4_metal_gr_r16_enabled() noexcept {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_METAL_GR_R16");
-        if (!(v && std::strcmp(v, "1") == 0)) return false;
-        gpu::DeviceProp p{};
-        return gpu::get_device_properties(&p, 0) == gpu::kSuccess && std::string_view(p.gcnArchName) == "apple10";
-    }();
-    return on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_GR_R16");
+    const bool want = (env >= 0) ? (env != 0) : metal_detail::metal_autotune_enabled();
+    return want && metal_detail::hw_topo().is_apple10;
 }
 
 bool q4_metal_batch_idx_seqs_enabled() noexcept {
@@ -1844,11 +1842,12 @@ void Qwen4::load_block_drafter() {
             if (vram_physical_) free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
             const size_t extra = (size_t) (opt_.window - 1 - kSnapPlaces) * recurrent_floats() * sizeof(float);
 #if defined(STRATA_GPU_METAL)
-            static const bool allow_fs = [] {
-                const char* fs_env = std::getenv("STRATA_METAL_FULL_SNAPS");
-                if (fs_env != nullptr && *fs_env) return std::strcmp(fs_env, "1") == 0;
-                return metal_is_apple10_q4();
-            }();
+            static const int fs_env = metal_detail::parse_optional_bool_env("STRATA_METAL_FULL_SNAPS");
+            const bool allow_fs = (fs_env >= 0)
+                                      ? (fs_env != 0)
+                                      : (metal_detail::metal_autotune_enabled()
+                                             ? (metal_detail::hw_topo().host_ram_bytes >= (uint64_t(48) << 30))
+                                             : metal_is_apple10_q4());
             if (allow_fs && free_b > extra + (size_t(1536) << 20)) full_snaps_ = true;
 #else
             if (free_b > extra + (size_t(1536) << 20)) full_snaps_ = true;
@@ -4085,11 +4084,7 @@ bool Qwen4::lin_mixed(const Dev* const* ws, float* const* ys, int count, int n) 
         if (v != nullptr && *v) return std::strcmp(v, "1") == 0;
         return metal_is_apple10_q4();
     }();
-    static const bool wide_enabled = [] {
-        const char* v = std::getenv("STRATA_METAL_MULR16");
-        return metal_is_apple10_q4() && v != nullptr &&
-               (std::strcmp(v, "1") == 0 || std::strcmp(v, "all") == 0);
-    }();
+    const bool wide_enabled = metal_detail::metal_mulr16_mode() > 0;
     const int max_rows = wide_enabled ? 64 : 8;
     const void* const xq = q8_xq();
     if (!enabled || !opt_.metal_optimize || !xq || n < 1 || n > max_rows || count < 2 || count > 8) return false;
@@ -4412,20 +4407,8 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
     // Opt-in Metal GDN prefill fusion (STRATA_METAL_GDN_FUSE=1, or inherits STRATA_METAL_PREFILL_FUSE=1 unless
     // STRATA_METAL_GDN_FUSE=0): skips both q4_split_2d launches, runs strided sliding-window vec4 conv4_silu,
     // strided beta_alpha gates, and strided direct-FP16 gdn_out_sigmoid into mqx_ for B.wo.
-    static const bool metal_gdn_fuse = [] {
-        auto is_truthy = [](const char* v) -> bool {
-            if (!v || !*v) return false;
-            std::string s;
-            for (const char* p = v; *p; ++p) {
-                const char c = *p;
-                s.push_back((c >= 'A' && c <= 'Z') ? char(c - 'A' + 'a') : c);
-            }
-            return s == "1" || s == "on" || s == "true" || s == "yes";
-        };
-        const char* v = std::getenv("STRATA_METAL_GDN_FUSE");
-        if (v && *v) return is_truthy(v);
-        return is_truthy(std::getenv("STRATA_METAL_PREFILL_FUSE"));
-    }();
+    static const int gdn_fuse_env = metal_detail::parse_optional_bool_env("STRATA_METAL_GDN_FUSE");
+    const bool metal_gdn_fuse = (gdn_fuse_env >= 0) ? (gdn_fuse_env != 0) : metal_detail::metal_prefill_fuse_enabled();
     const bool do_gdn_fuse =
         metal_gdn_fuse && !rows_of_ && !recording_ && !snap_bits_ && !ro_verify_ && !tree_verify_ && n >= kStageRows;
     if (q4_prefill_f16_ && !half_sum_guard_ && n >= kStageRows && !rows_of_ && mm_rows_active(n_embd_)) {
@@ -8572,11 +8555,7 @@ bool Qwen4::moe_parallel_wave(Layer& L, int il, int n) {
         }
     }
 
-    static const int max_grp = [] {
-        const char* v = std::getenv("STRATA_METAL_DEDUP_256");
-        if (v && *v) return std::string_view(v) == "1" ? 256 : 64;
-        return metal_is_apple10_q4() ? 256 : 64;
-    }();
+    const int max_grp = metal_detail::metal_dedup_max_count();
     void* const grp = (n > 2 && rr <= max_grp && d_grp_) ? d_grp_ : nullptr;
     bool sh_gate_done = defer_sum;   // defer_sum: sg_ already computed by q4_router_plus_shgate; multiply deferred
     if (grp) {
@@ -9763,7 +9742,9 @@ std::string Qwen4::row_format_tag() const {
     const BasinKvPool* pool = basinkv_of(0);
     const BasinHostQuant hq = pool ? pool->config().host_quant : basinkv_parse_host_quant(opt_.basinkv_kv_quant);
     const uint64_t seed = pool ? pool->config().wht_seed : BasinKvConfig{}.wht_seed;
-    return "basinkv:packed:v1:" + std::string(basinkv_host_quant_name(hq)) + ":seed=" + std::to_string(seed);
+    std::string tag = "basinkv:packed:v1:" + std::string(basinkv_host_quant_name(hq)) + ":seed=" + std::to_string(seed);
+    if (basinkv_qsa_on() && idx_dim_ > 0 && (idx_dim_ % 32 == 0)) tag += ":idxq8";
+    return tag;
 }
 
 size_t Qwen4::card_row_bytes() const {
@@ -9771,7 +9752,10 @@ size_t Qwen4::card_row_bytes() const {
         const BasinKvPool* pool = basinkv_of(0);
         const BasinHostQuant hq = pool ? pool->config().host_quant : basinkv_parse_host_quant(opt_.basinkv_kv_quant);
         const size_t kv_b = (size_t) n_attn_slots_ * basinkv_packed_row_bytes(n_kv_, head_dim_, hq);
-        const size_t idx_b = basinkv_qsa_on() ? (size_t) n_qsa_slots_ * (size_t) idx_dim_ * sizeof(float) : 0;
+        const size_t idx_key_b = (idx_dim_ > 0 && (idx_dim_ % 32 == 0))
+                                     ? checkpoint_state_data_bytes((size_t) idx_dim_, CheckpointDtype::kQ8_0)
+                                     : (size_t) idx_dim_ * sizeof(float);
+        const size_t idx_b = basinkv_qsa_on() ? (size_t) n_qsa_slots_ * idx_key_b : 0;
         return kv_b + idx_b;
     }
     size_t kv_b = 0;
@@ -9870,7 +9854,10 @@ void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
     }
 
     // Save QSA pooled indexer keys at the row index that completes each block.
-    const size_t key_b = (size_t) idx_dim_ * sizeof(float);
+    const bool idx_q8 = basinkv_on() && basinkv_qsa_on() && idx_dim_ > 0 && (idx_dim_ % 32 == 0);
+    const size_t f32_key_b = (size_t) idx_dim_ * sizeof(float);
+    const size_t key_b = idx_q8 ? checkpoint_state_data_bytes((size_t) idx_dim_, CheckpointDtype::kQ8_0) : f32_key_b;
+    std::vector<float> idx_stage;
     for (const CacheSlot& S : slots_) {
         const Block& B = blocks_[(size_t) S.il];
         if (!S.idx_pool || B.idx_block <= 0) continue;
@@ -9879,9 +9866,22 @@ void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
         const int64_t b1 = (first + n) / r;
         std::memset(dst, 0, (size_t) n * key_b);
         if (b1 > b0) {
-            copy_rows_2d(dst + (size_t) (b0 * r + r - 1 - first) * key_b, (size_t) r * key_b,
-                         (const uint8_t*) S.idx_pool + (size_t) b0 * key_b, key_b, key_b, (size_t) (b1 - b0),
-                         cudaMemcpyDeviceToHost, "save idx_pool");
+            if (idx_q8) {
+                const size_t nb = (size_t) (b1 - b0);
+                idx_stage.resize(nb * (size_t) idx_dim_);
+                ck(cudaMemcpy(idx_stage.data(), (const uint8_t*) S.idx_pool + (size_t) b0 * f32_key_b,
+                              nb * f32_key_b, cudaMemcpyDeviceToHost),
+                   "save idx_pool");
+                for (size_t bi = 0; bi < nb; ++bi) {
+                    const size_t row_idx = (size_t) ((b0 + (int64_t) bi) * r + r - 1 - first);
+                    pack_q8_0_bf16_floats(idx_stage.data() + bi * (size_t) idx_dim_, dst + row_idx * key_b,
+                                          (size_t) idx_dim_);
+                }
+            } else {
+                copy_rows_2d(dst + (size_t) (b0 * r + r - 1 - first) * key_b, (size_t) r * key_b,
+                             (const uint8_t*) S.idx_pool + (size_t) b0 * key_b, key_b, key_b, (size_t) (b1 - b0),
+                             cudaMemcpyDeviceToHost, "save idx_pool");
+            }
         }
         dst += (size_t) n * key_b;
     }
@@ -9983,7 +9983,10 @@ void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int6
         }
     }
 
-    const size_t key_b = (size_t) idx_dim_ * sizeof(float);
+    const bool idx_q8 = basinkv_on() && basinkv_qsa_on() && idx_dim_ > 0 && (idx_dim_ % 32 == 0);
+    const size_t f32_key_b = (size_t) idx_dim_ * sizeof(float);
+    const size_t key_b = idx_q8 ? checkpoint_state_data_bytes((size_t) idx_dim_, CheckpointDtype::kQ8_0) : f32_key_b;
+    std::vector<float> idx_stage;
     for (const CacheSlot& S : slots_) {
         const Block& B = blocks_[(size_t) S.il];
         if (!S.idx_pool || B.idx_block <= 0) continue;
@@ -9991,9 +9994,22 @@ void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int6
         const int64_t b0 = (first + r) / r - 1;
         const int64_t b1 = (first + n) / r;
         if (b1 > b0) {
-            copy_rows_2d((uint8_t*) S.idx_pool + (size_t) b0 * key_b, key_b,
-                         src + (size_t) (b0 * r + r - 1 - from) * key_b, (size_t) r * key_b,
-                         key_b, (size_t) (b1 - b0), cudaMemcpyHostToDevice, "load idx_pool");
+            if (idx_q8) {
+                const size_t nb = (size_t) (b1 - b0);
+                idx_stage.resize(nb * (size_t) idx_dim_);
+                for (size_t bi = 0; bi < nb; ++bi) {
+                    const size_t row_idx = (size_t) ((b0 + (int64_t) bi) * r + r - 1 - from);
+                    unpack_q8_0_bf16_floats(src + row_idx * key_b, idx_stage.data() + bi * (size_t) idx_dim_,
+                                            (size_t) idx_dim_);
+                }
+                ck(cudaMemcpy((uint8_t*) S.idx_pool + (size_t) b0 * f32_key_b, idx_stage.data(), nb * f32_key_b,
+                              cudaMemcpyHostToDevice),
+                   "load idx_pool");
+            } else {
+                copy_rows_2d((uint8_t*) S.idx_pool + (size_t) b0 * key_b, key_b,
+                             src + (size_t) (b0 * r + r - 1 - from) * key_b, (size_t) r * key_b,
+                             key_b, (size_t) (b1 - b0), cudaMemcpyHostToDevice, "load idx_pool");
+            }
         }
         src += (size_t) count * key_b;
     }

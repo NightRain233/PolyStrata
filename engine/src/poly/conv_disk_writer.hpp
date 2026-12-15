@@ -684,23 +684,38 @@ inline DiskConvLoad load_conv_file_mmap(const std::filesystem::path& path, uint6
 }
 
 /// Immutable payload snapshot for async/sync conversation disk spill.
+/// Holds shared_ptr<const Spill> references; Spill::ReadPin is constructed per-element on the writer thread
+/// so cold blobs are never faulted back into RAM on the main thread.
 struct ConvDiskPayload {
     ConvSavedHeader head{};
     uint64_t body_bytes = 0;
+    size_t heap_bytes = 0;
     std::vector<int32_t> tokens;
     struct MarkSlice {
         int64_t pos = 0;
-        Spill::ReadPin pin;
+        std::shared_ptr<const Spill> blob;
     };
     struct RowSegSlice {
         ConvRowSegDesc desc{};
-        Spill::ReadPin pin;
+        std::shared_ptr<const Spill> blob;
         size_t byte_len = 0;
     };
     std::vector<MarkSlice> marks;
     std::vector<RowSegSlice> row_segs;
 
-    bool valid() const noexcept { return body_bytes > 0 && head.tokens > 0 && !marks.empty(); }
+    bool valid() const noexcept {
+        if (body_bytes == 0 || head.tokens == 0 || marks.empty() || marks.size() != head.marks ||
+            row_segs.size() != head.row_segs || tokens.size() != head.tokens)
+            return false;
+        const size_t state_b = static_cast<size_t>(head.state_bytes);
+        for (const auto& m : marks) {
+            if (!m.blob || m.blob->bytes() < state_b) return false;
+        }
+        for (const auto& rs : row_segs) {
+            if (rs.byte_len > 0 && (!rs.blob || rs.blob->bytes() < rs.byte_len)) return false;
+        }
+        return true;
+    }
     void release_buffers() noexcept {
         marks.clear();
         row_segs.clear();
@@ -728,6 +743,7 @@ public:
         std::filesystem::path final_path;
         std::string final_utf8;
         size_t pinned_bytes = 0;
+        size_t heap_bytes = 0;
         std::vector<std::filesystem::path> protected_paths;
         ConvDiskPayload payload;
         std::function<void()> before_write_hook;   ///< test hook executed inside worker before writing
@@ -821,6 +837,11 @@ public:
     size_t pending_bytes() const {
         std::lock_guard<std::mutex> lk(mu_);
         return pending_bytes_;
+    }
+
+    size_t pending_heap_bytes() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return pending_heap_bytes_;
     }
 
     void mark_existing(uint64_t binds, uint64_t hash) {
@@ -928,6 +949,7 @@ public:
             }
             in_flight_keys_.insert(job.key);
             pending_bytes_ += job.pinned_bytes;
+            pending_heap_bytes_ += job.heap_bytes;
             queue_.push_back(std::move(job));
             ++stats_.queued;
         }
@@ -1225,6 +1247,46 @@ private:
         const unsigned long pid = static_cast<unsigned long>(::getpid());
 #endif
         const fs::path part = dir / (fname + "." + std::to_string(pid) + ".part");
+        struct PartFileGuard {
+            const fs::path& path;
+#ifndef _WIN32
+            int fd = -1;
+#else
+            HANDLE h = INVALID_HANDLE_VALUE;
+#endif
+            bool created = false;
+            bool committed = false;
+
+            explicit PartFileGuard(const fs::path& p) noexcept : path(p) {}
+            PartFileGuard(const PartFileGuard&) = delete;
+            PartFileGuard& operator=(const PartFileGuard&) = delete;
+
+#ifndef _WIN32
+            int close() noexcept {
+                if (fd < 0) return 0;
+                const int f = fd;
+                fd = -1;
+                return ::close(f);
+            }
+#else
+            BOOL close() noexcept {
+                if (h == INVALID_HANDLE_VALUE) return TRUE;
+                const HANDLE handle = h;
+                h = INVALID_HANDLE_VALUE;
+                return CloseHandle(handle);
+            }
+#endif
+            void commit() noexcept { committed = true; }
+
+            ~PartFileGuard() noexcept {
+                (void) close();
+                if (created && !committed) {
+                    std::error_code rm_ec;
+                    fs::remove(path, rm_ec);
+                }
+            }
+        };
+
         Hasher hash;
         std::string why;
         bool ok = false;
@@ -1236,11 +1298,14 @@ private:
             return false;
         }
 
+        PartFileGuard part_guard(part);
 #ifndef _WIN32
         const int fd = ::open(part.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
         if (fd < 0) {
             why = std::strerror(errno);
         } else {
+            part_guard.fd = fd;
+            part_guard.created = true;
             (void) ::fchmod(fd, 0600);
 #ifdef F_NOCACHE
             (void) ::fcntl(fd, F_NOCACHE, 1);
@@ -1301,7 +1366,7 @@ private:
                 ok = false;
                 why = std::strerror(errno);
             }
-            if (::close(fd) != 0 && ok) {
+            if (part_guard.close() != 0 && ok) {
                 ok = false;
                 why = std::strerror(errno);
             }
@@ -1313,6 +1378,8 @@ private:
             if (h == INVALID_HANDLE_VALUE) {
                 why = "CreateFileW failed (" + std::to_string(static_cast<unsigned long>(GetLastError())) + ")";
             } else {
+                part_guard.h = h;
+                part_guard.created = true;
                 const auto write_raw = [&](const void* p, size_t n) -> bool {
                     const uint8_t* src = static_cast<const uint8_t*>(p);
                     size_t left = n;
@@ -1358,7 +1425,7 @@ private:
                     ok = false;
                     why = "FlushFileBuffers failed (" + std::to_string(static_cast<unsigned long>(GetLastError())) + ")";
                 }
-                if (!CloseHandle(h) && ok) {
+                if (!part_guard.close() && ok) {
                     ok = false;
                     why = "CloseHandle failed (" + std::to_string(static_cast<unsigned long>(GetLastError())) + ")";
                 }
@@ -1375,6 +1442,8 @@ private:
             if (ec) {
                 ok = false;
                 why = ec.message();
+            } else {
+                part_guard.commit();
             }
         }
         if (!ok) {
@@ -1430,16 +1499,18 @@ private:
                     if (!put(job.payload.tokens.data(), job.payload.tokens.size() * sizeof(int32_t))) return false;
                     const size_t state_b = static_cast<size_t>(job.payload.head.state_bytes);
                     for (const auto& m : job.payload.marks) {
-                        if (!m.pin || m.pin.bytes() < state_b) return false;
-                        if (!put(&m.pos, sizeof(m.pos)) || !put(m.pin.data(), state_b)) return false;
+                        Spill::ReadPin pin(m.blob);
+                        if (!pin || pin.bytes() < state_b) return false;
+                        if (!put(&m.pos, sizeof(m.pos)) || !put(pin.data(), state_b)) return false;
                     }
                     for (const auto& rs : job.payload.row_segs) {
                         if (!put(&rs.desc, sizeof(rs.desc))) return false;
                     }
                     for (const auto& rs : job.payload.row_segs) {
                         if (rs.byte_len > 0) {
-                            if (!rs.pin || rs.pin.bytes() < rs.byte_len) return false;
-                            if (!put(rs.pin.data(), rs.byte_len)) return false;
+                            Spill::ReadPin pin(rs.blob);
+                            if (!pin || pin.bytes() < rs.byte_len) return false;
+                            if (!put(pin.data(), rs.byte_len)) return false;
                         }
                     }
                     return true;
@@ -1460,12 +1531,13 @@ private:
                 }
             }
 
-            // Release all Spill::ReadPin holders BEFORE signaling completion so RAM/mappings drop promptly.
+            // Release all Spill references BEFORE signaling completion so RAM/mappings drop promptly.
             job.payload.release_buffers();
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 in_flight_keys_.erase(job.key);
                 pending_bytes_ = pending_bytes_ > job.pinned_bytes ? (pending_bytes_ - job.pinned_bytes) : 0;
+                pending_heap_bytes_ = pending_heap_bytes_ > job.heap_bytes ? (pending_heap_bytes_ - job.heap_bytes) : 0;
                 if (saved_ok) {
                     saved_keys_.insert(job.key);
                     ++stats_.written_async;
@@ -1497,6 +1569,7 @@ private:
     uint64_t disk_budget_bytes_ = 0;
     uint64_t free_floor_bytes_ = kConvDefaultFreeFloorMib << 20;
     size_t pending_bytes_ = 0;
+    size_t pending_heap_bytes_ = 0;
     std::thread worker_;
     bool started_ = false;
     bool stopping_ = false;

@@ -1,7 +1,9 @@
 // metal/src/poly/qsa_mpp_v2.cpp - Host launcher, per-stream geometric scratch, and opt-in gate
 // for Metal 4 direct device FP16 matmul2d QSA indexer (Part 3A).
 #include "qsa_mpp_v2.hpp"
+#include "hw_topo.hpp"
 #include "launch.hpp"
+#include "moe_mpp.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -56,19 +58,6 @@ bool parse_bool_env(const char* name) noexcept {
     const char* v = std::getenv(name);
     if (!v || !*v) return false;
     return eq_ci(v, "1") || eq_ci(v, "on") || eq_ci(v, "true");
-}
-
-int parse_score_env() noexcept {
-    return parse_bool_env("STRATA_METAL_QSA_SCORE_MPP") ? 1 : 0;
-}
-
-bool is_apple10() noexcept {
-    static const bool a10 = [] {
-        gpu::DeviceProp p{};
-        return gpu::get_device_properties(&p, 0) == gpu::kSuccess &&
-               std::strcmp(p.gcnArchName, "apple10") == 0;
-    }();
-    return a10;
 }
 
 bool env_force() noexcept {
@@ -195,12 +184,19 @@ int qsa_score_mpp_active_mode() noexcept {
     if (ov >= 0) {
         mode = (ov > 0) ? 1 : 0;
     } else {
-        static const int env_mode = parse_score_env();
-        mode = env_mode;
+        static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_SCORE_MPP");
+        if (env >= 0) {
+            mode = env;
+        } else {
+            mode = (metal_detail::metal_autotune_enabled() && metal_detail::hw_topo().is_apple10 &&
+                    metal_detail::coop_k4())
+                       ? 1
+                       : 0;
+        }
     }
     if (mode == 0) return 0;
     const bool forced = env_force() || g_score_force.load(std::memory_order_acquire);
-    if (!forced && !is_apple10()) return 0;
+    if (!forced && !metal_detail::hw_topo().is_apple10) return 0;
     return 1;
 }
 

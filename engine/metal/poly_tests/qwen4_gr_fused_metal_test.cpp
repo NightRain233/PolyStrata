@@ -1,6 +1,7 @@
 // metal/poly_tests/qwen4_gr_fused_metal_test.cpp - Comprehensive Metal parity, guard, and graph capture tests
 // for opt-in fused 2-kernel HC/GR read (q4_gr_fused_read, STRATA_METAL_GR_FUSED=1).
 #include "test_utils.hpp"
+#include "../src/poly/hw_topo.hpp"
 #include "qwen4_kernels.hpp"
 #include "strata/gpu/metal.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -936,12 +937,9 @@ int main(int argc, char** argv) {
     std::mt19937 rng(42);
     int bad = 0;
 
-    // 0) Verify env helper matches process environment (Apple10 defaults ON when unset)
-    const char* env = std::getenv("STRATA_METAL_GR_FUSED");
-    g::DeviceProp prop{};
-    const bool is_apple10 =
-        (g::get_device_properties(&prop, 0) == g::kSuccess && std::string_view(prop.gcnArchName) == "apple10");
-    const bool expect_en = (env != nullptr && *env) ? (std::strcmp(env, "1") == 0) : is_apple10;
+    // 0) Verify env helper matches process environment (Apple10 default ON, Apple7-9 default OFF; explicit 0/1 overrides)
+    const int gr_env = p::metal_detail::parse_optional_bool_env("STRATA_METAL_GR_FUSED");
+    const bool expect_en = (gr_env >= 0) ? (gr_env != 0) : p::metal_detail::hw_topo().is_apple10;
     if (p::q4_metal_gr_fused_enabled() != expect_en) {
         std::printf("FAIL q4_metal_gr_fused_enabled()=%d expected %d\n",
                     int(p::q4_metal_gr_fused_enabled()), int(expect_en));

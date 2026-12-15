@@ -3,6 +3,7 @@
 #include "strata/poly/kernels.hpp"
 #include "mmq.hpp"
 #include "draft_head_q4.hpp"
+#include "../src/poly/hw_topo.hpp"
 #include "../src/poly/quantized.hpp"
 #include "ggml.h"
 #include "strata/gpu/metal.hpp"
@@ -1001,15 +1002,21 @@ int main(){
             return mism;
         };
 
-        const char* iq3s_env = std::getenv("STRATA_METAL_IQ3S_K1");
-        const bool want_iq3s = iq3s_env && std::string(iq3s_env) == "1";
-        if (p::native_mmvq_ids_gu_swiglu_q8_supported(21) != want_iq3s ||
-            p::native_mmvq_ids_gu_swiglu_q8_supported(16) != want_iq3s) {
-            std::printf("FAIL: STRATA_METAL_IQ3S_K1 opt-in gate mismatch (want=%d)\n", want_iq3s);
-            ++bad;
-        }
         g::DeviceProp dp{};
         const bool is_a10 = g::get_device_properties(&dp, 0) == g::kSuccess && std::string(dp.gcnArchName) == "apple10";
+        const bool autotune = p::metal_detail::metal_autotune_enabled();
+        const int iq3s_env = p::metal_detail::parse_optional_bool_env("STRATA_METAL_IQ3S_K1");
+        const bool want_iq3s_k1 = (iq3s_env >= 0) ? (iq3s_env != 0) : autotune;
+        const int iq3_mma_env = p::metal_detail::parse_optional_bool_env("STRATA_METAL_IQ3_MMA");
+        const bool want_iq3_mma = is_a10 && ((iq3_mma_env >= 0) ? (iq3_mma_env != 0) : autotune);
+        const bool want_t21 = want_iq3_mma || want_iq3s_k1;
+        const bool want_t16 = want_iq3s_k1;
+        if (p::native_mmvq_ids_gu_swiglu_q8_supported(21) != want_t21 ||
+            p::native_mmvq_ids_gu_swiglu_q8_supported(16) != want_t16) {
+            std::printf("FAIL: STRATA_METAL_IQ3S_K1/IQ3_MMA gate mismatch (want_t21=%d want_t16=%d)\n",
+                        int(want_t21), int(want_t16));
+            ++bad;
+        }
         const char* q568_env = std::getenv("STRATA_METAL_Q568_K1");
         const bool want_q568 = (q568_env && *q568_env) ? (std::string(q568_env) != "0") : is_a10;
         if (p::native_mmvq_ids_gu_swiglu_q8_supported(13) != want_q568 ||
@@ -1020,7 +1027,8 @@ int main(){
         }
         std::vector<int> ftypes = {12, 17, 18, 22, 40};
         if (want_q568) { ftypes.push_back(13); ftypes.push_back(14); ftypes.push_back(8); }
-        if (want_iq3s) { ftypes.push_back(21); ftypes.push_back(16); }
+        if (want_t21) ftypes.push_back(21);
+        if (want_t16) ftypes.push_back(16);
         for (int ftype : ftypes) {
             auto ft = ggml_type(ftype);
             ggml_quantize_init(ft);
@@ -1360,8 +1368,7 @@ int main(){
         g::metal::set_optimize(true);
         p::metal_detail::allow_mm_rows(false);
 
-        const char* dedup256_env = std::getenv("STRATA_METAL_DEDUP_256");
-        const bool dedup256_on = dedup256_env && std::string(dedup256_env) == "1";
+        const bool dedup256_on = p::metal_detail::metal_dedup_max_count() >= 256;
 
         // (1) MmvqIdsGroup count = 128 and 256 (when STRATA_METAL_DEDUP_256=1)
         if (dedup256_on) {
@@ -1949,6 +1956,17 @@ int main(){
         mmq.mul(dw2.ptr, GGML_TYPE_Q8_0, cno, cni, 0, 1, qx1.ptr, nullptr, nullptr, crows, crows, ref3.as(), cno, stream);
         ck(g::stream_synchronize(stream));
 
+        // Verify --no-metal-optimize skips DqCache arena allocation completely
+        g::metal::set_optimize(false);
+        p::dq_cache_begin_layer(stream);
+        auto st_noopt = p::metal_detail::dq_cache_stats();
+        if (st_noopt.active || st_noopt.arena_bytes != 0) {
+            std::printf("FAIL: dq_cache allocated under optimize=false active=%d arena_bytes=%zu\n",
+                        int(st_noopt.active), st_noopt.arena_bytes);
+            ++bad;
+        }
+        g::metal::set_optimize(true);
+
         p::metal_detail::dq_cache_reset_stats();
         p::dq_cache_begin_layer(stream);
         Buffer y1(size_t(crows) * cno * 4), y2(size_t(crows) * cno * 4), y_pause(size_t(crows) * cno * 4);
@@ -2024,6 +2042,23 @@ int main(){
         if (st5.active || st5.arena_bytes != 0) {
             std::printf("FAIL: dq_cache_free left active=%d arena_bytes=%zu\n", int(st5.active), st5.arena_bytes);
             ++bad;
+        }
+        // Verify 8-12 GB Mac tier defaults LayerDqCache arena to 64 MiB (instead of 96/128 MiB)
+        {
+            unsetenv("STRATA_METAL_DQ_CACHE_MIB");
+            auto fake_8gb = p::metal_detail::hw_topo();
+            fake_8gb.host_ram_bytes = uint64_t(8) << 30;
+            p::metal_detail::set_hw_topo_override_for_test(&fake_8gb);
+            p::dq_cache_begin_layer(stream);
+            auto st_8gb = p::metal_detail::dq_cache_stats();
+            if (!st_8gb.active || st_8gb.arena_bytes != (size_t(64) << 20)) {
+                std::printf("FAIL: 8GB dq_cache default expected 64 MiB, got active=%d arena_bytes=%zu\n",
+                            int(st_8gb.active), st_8gb.arena_bytes);
+                ++bad;
+            }
+            p::dq_cache_end_read(stream);
+            p::dq_cache_free(stream);
+            p::metal_detail::set_hw_topo_override_for_test(nullptr);
         }
     }
 

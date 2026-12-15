@@ -1,6 +1,7 @@
 #include "strata/poly/kernels.hpp"
 #include "../../../src/poly/qwen4_kernels.hpp"
 #include "launch.hpp"
+#include "hw_topo.hpp"
 #include "quantized.hpp"
 #include <algorithm>
 #include <atomic>
@@ -34,13 +35,10 @@ bool env_truthy(const char* name) {
 }
 
 bool is_apple10_device() {
-    static const bool a10 = [] {
-        gpu::DeviceProp prop{};
-        return gpu::get_device_properties(&prop, 0) == gpu::kSuccess &&
-               std::strcmp(prop.gcnArchName, "apple10") == 0;
-    }();
-    return a10;
+    return metal_detail::hw_topo().is_apple10;
 }
+
+int parse_gdn_chunk_env_tristate(const char* raw);
 
 bool gdn_mpp_enabled() {
     const int mode = g_gdn_mpp_mode.load(std::memory_order_acquire);
@@ -50,9 +48,20 @@ bool gdn_mpp_enabled() {
         want = (mode != 0);
         force = g_gdn_mpp_force.load(std::memory_order_acquire);
     } else {
-        static const bool env_on = env_truthy("STRATA_METAL_GDN_MPP");
+        static const int env_on = metal_detail::parse_optional_bool_env("STRATA_METAL_GDN_MPP");
         static const bool env_force = env_truthy("STRATA_METAL_GDN_MPP_FORCE");
-        want = env_on;
+        if (env_on >= 0) {
+            want = (env_on != 0);
+        } else {
+            int chunk_env = -1;
+            try {
+                chunk_env = parse_gdn_chunk_env_tristate(std::getenv("STRATA_METAL_GDN_CHUNK"));
+            } catch (...) {
+                chunk_env = -1;
+            }
+            if (chunk_env == 1) return false;
+            want = metal_detail::metal_autotune_enabled() && is_apple10_device();
+        }
         force = env_force;
     }
     return want && (is_apple10_device() || force);
@@ -308,28 +317,38 @@ bool try_gdn_mpp_scan(const float* qkv, const float* alpha, const float* beta, f
     }
     return true;
 }
-bool parse_gdn_chunk_bool(const char* raw) {
-    if (!raw || !*raw) return false;
+int parse_gdn_chunk_env_tristate(const char* raw) {
+    if (!raw || !*raw) return -1;
     std::string s(raw);
     for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    if (s == "1" || s == "true" || s == "on" || s == "yes") return true;
-    if (s == "0" || s == "false" || s == "off" || s == "no") return false;
+    if (s == "1" || s == "true" || s == "on" || s == "yes") return 1;
+    if (s == "0" || s == "false" || s == "off" || s == "no") return 0;
     throw std::runtime_error(std::string("invalid STRATA_METAL_GDN_CHUNK (expected 0/1/false/true/off/on): ") + raw);
 }
-int parse_gdn_chunk_jt(const char* raw) {
-    if (!raw || !*raw) return is_apple10_device() ? 32 : 16;
+bool parse_gdn_chunk_bool(const char* raw) {
+    const int v = parse_gdn_chunk_env_tristate(raw);
+    if (v >= 0) return v != 0;
+    return metal_detail::metal_autotune_enabled() && !is_apple10_device();
+}
+int parse_gdn_chunk_jt_override(const char* raw) {
+    if (!raw || !*raw) return 0;
     const std::string_view sv(raw);
     if (sv == "16") return 16;
     if (sv == "32") return 32;
     throw std::runtime_error(std::string("invalid STRATA_METAL_GDN_CHUNK_JT (expected 16 or 32): ") + raw);
 }
+int parse_gdn_chunk_jt(const char* raw) {
+    const int ov = parse_gdn_chunk_jt_override(raw);
+    return ov > 0 ? ov : metal_detail::topo_gdn_chunk_jt(metal_detail::hw_topo().gpu_cores);
+}
 bool gdn_chunk_enabled() {
-    static const bool on = parse_gdn_chunk_bool(std::getenv("STRATA_METAL_GDN_CHUNK"));
-    return on;
+    static const int env = parse_gdn_chunk_env_tristate(std::getenv("STRATA_METAL_GDN_CHUNK"));
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_autotune_enabled() && !is_apple10_device();
 }
 int gdn_chunk_jt() {
-    static const int jt = parse_gdn_chunk_jt(std::getenv("STRATA_METAL_GDN_CHUNK_JT"));
-    return jt;
+    static const int env_jt = parse_gdn_chunk_jt_override(std::getenv("STRATA_METAL_GDN_CHUNK_JT"));
+    return env_jt > 0 ? env_jt : metal_detail::topo_gdn_chunk_jt(metal_detail::hw_topo().gpu_cores);
 }
 int gdn_chunk_super_rows() {
     static const int cap = [] {
@@ -505,21 +524,18 @@ void gdn_step_impl(float* qkv,float* alpha,float* beta,const float* beta_alpha_r
         args{{qkv,alpha,beta,dt,a,state,z,norm,out,snap,ovf},stride,dim,heads,keys,rows,eps,snaps,snap_fmt,0};
     static_assert(sizeof(Args)==128);
     const auto& source = recurrent_source();
-    static const std::string dev_name=[] {
-        gpu::DeviceProp prop{};
-        if(gpu::get_device_properties(&prop,0)==gpu::kSuccess) return std::string(prop.name);
-        return std::string();
-    }();
-    static const char* scan_128=[] {
-        if(const char* e=std::getenv("STRATA_METAL_POLY_GDN_TB")) {
-            const int tb=std::atoi(e);
-            if(tb==8) return "poly_gdn_scan_128_tb8";
-            if(tb==4) return "poly_gdn_scan_128_tb4";
-            if(tb==16) return "poly_gdn_scan_128";
+    static const int env_gdn_tb = [] {
+        if (const char* e = std::getenv("STRATA_METAL_POLY_GDN_TB"); e && *e) {
+            const int tb = std::atoi(e);
+            if (tb == 4 || tb == 8 || tb == 16) return tb;
         }
-        if(dev_name=="Apple M5 Ultra") return "poly_gdn_scan_128_tb8";
-        return "poly_gdn_scan_128";
+        return 0;
     }();
+    const int scan_tb = env_gdn_tb > 0
+        ? env_gdn_tb
+        : metal_detail::topo_gdn_scan_tb(metal_detail::hw_topo().gpu_cores, heads, dim);
+    const char* scan_128 = scan_tb == 8 ? "poly_gdn_scan_128_tb8"
+                         : (scan_tb == 4 ? "poly_gdn_scan_128_tb4" : "poly_gdn_scan_128");
     const size_t qkv_b=4ULL*size_t(rows)*size_t(2*keys+heads)*size_t(dim);
     const size_t gate_b=4ULL*size_t(rows)*size_t(heads);
     const size_t head_b=4ULL*size_t(heads);
@@ -533,7 +549,7 @@ void gdn_step_impl(float* qkv,float* alpha,float* beta,const float* beta_alpha_r
     // a prompt batch: opt-in Apple10 Metal 4 tensor-core chunked prefill (GC=64) when STRATA_METAL_GDN_MPP=1
     // (dim==128, rows>=128, no snapshots), else WY/UT chunked GDN when STRATA_METAL_GDN_CHUNK=1 (dim==128, rows>=32,
     // no snapshots); otherwise a lane to each state column and SIMD groups to its rows (poly_gdn_scan), or a SIMD group per column
-    const bool use_mpp = (dim == 128 && rows >= 128 && (!snap || snaps == 0) &&
+    const bool use_mpp = (gpu::metal::optimize() && dim == 128 && rows >= 128 && (!snap || snaps == 0) &&
                           heads > 0 && keys > 0 && (heads % keys) == 0 && gdn_mpp_enabled());
     const bool fuse_norm = use_mpp && gdn_mpp_fuse_norm_enabled();
     auto run_norm = [&]() {

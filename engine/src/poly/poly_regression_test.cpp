@@ -3095,7 +3095,10 @@ int main() {
             std::vector<float> l_qsa2(e_qsa->logits(), e_qsa->logits() + e_qsa->n_vocab());
             expect(l_quest == l_qsa && l_quest2 == l_qsa2,
                    "#557: short-context --basinkv-qsa matches --basinkv bit-exact");
-            expect(e_qsa->row_bytes() == e_quest->row_bytes() + 2 * (size_t) kIdxDim * sizeof(float),
+            const size_t expected_idx_key_b = (kIdxDim % 32 == 0)
+                                                  ? ((size_t) (kIdxDim / 32) * sizeof(uint16_t) + (size_t) kIdxDim)
+                                                  : ((size_t) kIdxDim * sizeof(float));
+            expect(e_qsa->row_bytes() == e_quest->row_bytes() + 2 * expected_idx_key_b,
                    "#557: card_row_bytes() adds trunk-only idx_pool (2 trunk QSA slots, excludes blk.4)");
 
             // 11c. Long-context (> 256 resident) with BOTH --no-draft and --draft (blk.4 guard + MTP draft/verify)

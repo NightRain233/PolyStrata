@@ -394,7 +394,7 @@ def recommend_linger_tier(ram_gb: float) -> dict:
     """Auto-tiered Qwen4 Linger preset by Apple Silicon unified memory (mirrors terminal/tools/run-qwen4.sh).
 
     All tiers default to multi-slot concurrency so foreground chat never blocks behind background model_invoke:
-    - <= 18 GiB (16 / 18 GB Macs): 24K compact 2-slot BasinKV QSA (pool 256 MiB, conv cache 512 MiB, fp16 snapshots)
+    - <= 18 GiB (16 / 18 GB Macs): 24K compact 2-slot BasinKV QSA (pool 384 MiB, conv cache 512 MiB, fp16 snapshots)
     - 19..47 GiB (24 / 32 / 36 GB Macs): 32K 2-slot BasinKV QSA (pool 512/768 MiB, conv cache 1024 MiB, fp16 snapshots)
     - 48..95 GiB (48 / 64 GB Macs): 64K 4-slot 100% lossless Q8_0 KV (--kv-whole) + 2048 MiB conv/shared-prefix caches
     - >= 96 GiB (96 / 128 / 256 GB Macs): 128K 8-slot flagship lossless Q8_0 KV (--kv-whole) + 8192 MiB caches + unlimited thinking
@@ -469,7 +469,7 @@ def recommend_linger_tier(ram_gb: float) -> dict:
         "decode_quantum": 8,
         "kv": "basinkv",
         "kv_whole": False,
-        "basinkv_pool_mib": 256,
+        "basinkv_pool_mib": 384,
         "lossless": False,
         "snap_dtype": "fp16",
         "shared_prefix_mib": 512,

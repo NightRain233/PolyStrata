@@ -2,6 +2,7 @@
 // (Part 3A: Direct device FP16 matmul2d QSA indexer: q4_qsa_pack_f32_h128, q4_qsa_pack_idx_q_gen,
 //  q4_qsa_score_mpp_h4, q4_qsa_score_mpp_gen).
 #include "qsa_mpp_v2.hpp"
+#include "hw_topo.hpp"
 #include "qwen4_kernels.hpp"
 #include "strata/gpu/metal.hpp"
 #include "test_utils.hpp"
@@ -59,11 +60,17 @@ int test_modes_and_bypass(g::Stream s) {
     int bad = 0;
     const bool prev_opt = g::metal::optimize();
 
-    // Verify mode setter & getter semantics
+    // Verify mode setter & getter semantics + STRATA_METAL_AUTOTUNE=0 rollback
     p::set_qsa_score_mpp_mode(0, true);
     if (p::qsa_score_mpp_active_mode() != 0) ++bad;
     p::set_qsa_score_mpp_mode(1, true);
     if (p::qsa_score_mpp_active_mode() != 1) ++bad;
+    if (p::metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_SCORE_MPP") < 0) {
+        p::metal_detail::set_metal_autotune_override_for_test(0);
+        p::set_qsa_score_mpp_mode(-1, false);
+        if (p::qsa_score_mpp_active_mode() != 0) ++bad;
+        p::metal_detail::set_metal_autotune_override_for_test(-1);
+    }
 
     // Verify mode=0 determinism AND optimize=false bypasses Part 3A MPP even when override is ON
     const int rows = 36, max_blocks = 128, idx_heads = 4, idx_dim = 128, idx_block = 4;

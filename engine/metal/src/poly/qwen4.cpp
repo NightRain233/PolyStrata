@@ -1,5 +1,6 @@
 // metal/src/poly/qwen4.cpp - Native Metal host launchers for Qwen4 (qwen4_kernels.hpp, qwen4.metal).
 #include "qwen4_kernels.hpp"
+#include "hw_topo.hpp"
 #include "launch.hpp"
 #include "qsa_decode.hpp"
 #include "qsa_mpp_v2.hpp"
@@ -70,19 +71,13 @@ struct Q4IdxSeqsArgs {
 static_assert(sizeof(Q4IdxSeqsArgs) == 600);
 
 bool metal_is_apple10_q4() noexcept {
-    static const bool on = [] {
-        gpu::DeviceProp p{};
-        return gpu::get_device_properties(&p, 0) == gpu::kSuccess && std::string_view(p.gcnArchName) == "apple10";
-    }();
-    return on;
+    return metal_detail::hw_topo().is_apple10;
 }
 
 bool metal_gr_r16_enabled() noexcept {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_METAL_GR_R16");
-        return v && std::strcmp(v, "1") == 0 && metal_is_apple10_q4();
-    }();
-    return on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_GR_R16");
+    const bool want = (env >= 0) ? (env != 0) : metal_detail::metal_autotune_enabled();
+    return want && metal_is_apple10_q4();
 }
 
 bool q4_metal_batch_idx_seqs_enabled() noexcept {
@@ -1439,12 +1434,9 @@ static bool q4_is_apple10() noexcept {
 }
 
 bool q4_metal_gr_fused_enabled() noexcept {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_METAL_GR_FUSED");
-        if (v != nullptr && *v) return std::strcmp(v, "1") == 0;
-        return q4_is_apple10();
-    }();
-    return on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_GR_FUSED");
+    if (env >= 0) return env != 0;
+    return metal_detail::hw_topo().is_apple10;
 }
 
 bool q4_metal_parallel_waves_enabled() noexcept {
@@ -1465,36 +1457,16 @@ bool q4_metal_fused_epilogue_enabled() noexcept {
     return on;
 }
 
-namespace {
-bool q4_env_truthy(const char* v) noexcept {
-    if (!v || !*v) return false;
-    auto eq = [&](const char* lit) {
-        for (size_t i = 0;; ++i) {
-            unsigned char a = static_cast<unsigned char>(v[i]);
-            unsigned char b = static_cast<unsigned char>(lit[i]);
-            if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
-            if (a != b) return false;
-            if (b == 0) return true;
-        }
-    };
-    return eq("1") || eq("on") || eq("true") || eq("yes");
-}
-
-bool q4_prefill_fuse_val(const char* v) noexcept {
-    if (v && *v) return q4_env_truthy(v);
-    static const bool master = q4_env_truthy(std::getenv("STRATA_METAL_PREFILL_FUSE"));
-    return master;
-}
-}  // namespace
-
 bool q4_metal_defer_gr_enabled() noexcept {
-    static const bool on = q4_prefill_fuse_val(std::getenv("STRATA_METAL_Q4_DEFER_GR"));
-    return on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_Q4_DEFER_GR");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_prefill_fuse_enabled();
 }
 
 bool q4_metal_gr_half_enabled() noexcept {
-    static const bool on = q4_prefill_fuse_val(std::getenv("STRATA_METAL_Q4_GR_HALF"));
-    return on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_Q4_GR_HALF");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_prefill_fuse_enabled();
 }
 
 Q4GrFusedScratch q4_gr_fused_scratch_size(int n_embd, int hc, int hc_lr, int max_rows) noexcept {

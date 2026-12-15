@@ -1298,11 +1298,11 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
         self.assertEqual((t16['tier'], t16['mode'], t16['context'], t16['parallel'], t16['kv'],
                           t16['basinkv_pool_mib'], t16['snap_dtype'], t16['conversation_cache_mib'],
                           t16['shared_prefix_mib'], t16['min_free_mib'], t16['swap_adaptive']),
-                         ('<=18GB', 'linger-compact-batch2', 24576, 2, 'basinkv', 256, 'fp16', 512, 512, 1024, True))
+                         ('<=18GB', 'linger-compact-batch2', 24576, 2, 'basinkv', 384, 'fp16', 512, 512, 1024, True))
         t18 = P.recommend_linger_tier(18)
         self.assertEqual((t18['tier'], t18['mode'], t18['parallel'], t18['basinkv_pool_mib'], t18['min_free_mib'],
                           t18['swap_adaptive']),
-                         ('<=18GB', 'linger-compact-batch2', 2, 256, 1152, True))
+                         ('<=18GB', 'linger-compact-batch2', 2, 384, 1152, True))
 
         t24 = P.recommend_linger_tier(24)
         self.assertEqual((t24['tier'], t24['mode'], t24['context'], t24['parallel'], t24['kv'],

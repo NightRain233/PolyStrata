@@ -5,6 +5,7 @@
 #include "strata/gpu/metal.hpp"
 #include "strata/poly/kernels.hpp"
 #include "../../src/poly/qwen4_kernels.hpp"
+#include "../src/poly/hw_topo.hpp"
 #include "../src/poly/launch.hpp"
 
 #include <Metal/Metal.hpp>
@@ -272,26 +273,77 @@ int main() {
 
     g::Stream stream{};
     ck(g::stream_create(&stream));
+    g::metal::set_optimize(true);
 
-    // 1. Default-OFF byte-exact check (works on every Apple Silicon GPU / macOS version).
+    // 1. Explicit-OFF rollback, --no-metal-optimize bypass, and default auto-promotion parity (every Apple Silicon GPU).
     {
         Rng rng(101);
         const int heads = 8, keys = 4, rows = 256;
         std::vector<float> qkv, alpha, beta, dt, a_decay, state, z, norm;
         fill_case(rng, heads, keys, rows, 0.8f, 0.05f, qkv, alpha, beta, dt, a_decay, state, z, norm);
 
-        p::metal_detail::set_gdn_mpp_mode(-1, false); // default (env unset / 0)
-        std::vector<float> out_def, st_def, qkv_def, a_def, b_def;
-        run_gpu_gdn(qkv, alpha, beta, dt, a_decay, state, z, norm, heads, keys, rows, true, stream,
-                    out_def, st_def, &qkv_def, &a_def, &b_def);
-
-        p::metal_detail::set_gdn_mpp_mode(0, false); // explicit OFF
+        p::metal_detail::set_gdn_mpp_mode(0, false); // explicit OFF baseline
         std::vector<float> out_off, st_off, qkv_off, a_off, b_off;
         run_gpu_gdn(qkv, alpha, beta, dt, a_decay, state, z, norm, heads, keys, rows, true, stream,
                     out_off, st_off, &qkv_off, &a_off, &b_off);
 
+        // --no-metal-optimize (set_optimize(false)) must bypass GDN_MPP even when forced/auto-promoted.
+        {
+            g::metal::set_optimize(false);
+            p::metal_detail::set_gdn_mpp_mode(0, false);
+            std::vector<float> out_noopt_off, st_noopt_off, qkv_noopt_off, a_noopt_off, b_noopt_off;
+            run_gpu_gdn(qkv, alpha, beta, dt, a_decay, state, z, norm, heads, keys, rows, true, stream,
+                        out_noopt_off, st_noopt_off, &qkv_noopt_off, &a_noopt_off, &b_noopt_off);
+            p::metal_detail::set_gdn_mpp_mode(1, true);
+            std::vector<float> out_noopt_mpp, st_noopt_mpp, qkv_noopt_mpp, a_noopt_mpp, b_noopt_mpp;
+            run_gpu_gdn(qkv, alpha, beta, dt, a_decay, state, z, norm, heads, keys, rows, true, stream,
+                        out_noopt_mpp, st_noopt_mpp, &qkv_noopt_mpp, &a_noopt_mpp, &b_noopt_mpp);
+            g::metal::set_optimize(true);
+            p::metal_detail::set_gdn_mpp_mode(-1, false);
+            const bool eq_noopt =
+                (std::memcmp(out_noopt_mpp.data(), out_noopt_off.data(), out_noopt_mpp.size() * 4) == 0) &&
+                (std::memcmp(st_noopt_mpp.data(), st_noopt_off.data(), st_noopt_mpp.size() * 4) == 0) &&
+                (std::memcmp(qkv_noopt_mpp.data(), qkv_noopt_off.data(), qkv_noopt_mpp.size() * 4) == 0) &&
+                (std::memcmp(a_noopt_mpp.data(), a_noopt_off.data(), a_noopt_mpp.size() * 4) == 0) &&
+                (std::memcmp(b_noopt_mpp.data(), b_noopt_off.data(), b_noopt_mpp.size() * 4) == 0);
+            std::printf("[optimize=false] bypasses forced GDN_MPP bit-exact: %s\n", eq_noopt ? "PASS" : "FAIL");
+            fails += !eq_noopt;
+        }
+
         const bool env_is_set = env_truthy("STRATA_METAL_GDN_MPP");
         if (!env_is_set) {
+            // STRATA_METAL_AUTOTUNE=0 rollback must stay bit-exact with explicit GDN_MPP=0 under autotune=0
+            // (both disable auto-promoted GDN_MPP and GDN_CHUNK identically on every Apple Silicon GPU).
+            p::metal_detail::set_metal_autotune_override_for_test(0);
+            p::metal_detail::set_gdn_mpp_mode(0, false);
+            std::vector<float> out_at0_off, st_at0_off, qkv_at0_off, a_at0_off, b_at0_off;
+            run_gpu_gdn(qkv, alpha, beta, dt, a_decay, state, z, norm, heads, keys, rows, true, stream,
+                        out_at0_off, st_at0_off, &qkv_at0_off, &a_at0_off, &b_at0_off);
+            p::metal_detail::set_gdn_mpp_mode(-1, false);
+            std::vector<float> out_at0, st_at0, qkv_at0, a_at0, b_at0;
+            run_gpu_gdn(qkv, alpha, beta, dt, a_decay, state, z, norm, heads, keys, rows, true, stream,
+                        out_at0, st_at0, &qkv_at0, &a_at0, &b_at0);
+            p::metal_detail::set_metal_autotune_override_for_test(-1);
+
+            const bool eq_at0 = (std::memcmp(out_at0.data(), out_at0_off.data(), out_at0.size() * 4) == 0) &&
+                                (std::memcmp(st_at0.data(), st_at0_off.data(), st_at0.size() * 4) == 0) &&
+                                (std::memcmp(qkv_at0.data(), qkv_at0_off.data(), qkv_at0.size() * 4) == 0) &&
+                                (std::memcmp(a_at0.data(), a_at0_off.data(), a_at0.size() * 4) == 0) &&
+                                (std::memcmp(b_at0.data(), b_at0_off.data(), b_at0.size() * 4) == 0);
+            std::printf("[default-OFF/autotune=0] bit-exact vs baseline: %s\n", eq_at0 ? "PASS" : "FAIL");
+            fails += !eq_at0;
+        }
+
+        // Default mode (-1): on Apple9 stays bit-exact with baseline; on Apple10 with autotune ON auto-promotes MPP.
+        p::metal_detail::set_gdn_mpp_mode(-1, false);
+        std::vector<float> out_def, st_def, qkv_def, a_def, b_def;
+        run_gpu_gdn(qkv, alpha, beta, dt, a_decay, state, z, norm, heads, keys, rows, true, stream,
+                    out_def, st_def, &qkv_def, &a_def, &b_def);
+
+        const bool expect_mpp_default = is_apple10 &&
+            (p::metal_detail::parse_optional_bool_env("STRATA_METAL_GDN_MPP") != 0) &&
+            (env_is_set || p::metal_detail::metal_autotune_enabled());
+        if (!expect_mpp_default && !env_is_set) {
             const bool eq = (std::memcmp(out_def.data(), out_off.data(), out_def.size() * 4) == 0) &&
                             (std::memcmp(st_def.data(), st_off.data(), st_def.size() * 4) == 0) &&
                             (std::memcmp(qkv_def.data(), qkv_off.data(), qkv_def.size() * 4) == 0) &&
@@ -300,8 +352,14 @@ int main() {
             std::printf("[default-OFF] bit-exact vs baseline: %s\n", eq ? "PASS" : "FAIL");
             fails += !eq;
         } else {
-            std::printf("[default-OFF] skipped bit-exact check because STRATA_METAL_GDN_MPP=%s\n",
-                        std::getenv("STRATA_METAL_GDN_MPP"));
+            const ErrStats eo = compute_err(out_def.data(), out_off.data(), out_def.size());
+            const ErrStats es = compute_err(st_def.data(), st_off.data(), st_def.size());
+            const bool ok = (eo.nonfinite == 0 && es.nonfinite == 0 &&
+                             eo.rel_l2 < 5e-3 && es.rel_l2 < 5e-3 &&
+                             eo.max_abs < 5e-2 && es.max_abs < 5e-2);
+            std::printf("[default-auto-MPP] out(rel_l2=%.3e max_abs=%.3e) st(rel_l2=%.3e max_abs=%.3e): %s\n",
+                        eo.rel_l2, eo.max_abs, es.rel_l2, es.max_abs, ok ? "PASS" : "FAIL");
+            fails += !ok;
         }
     }
 

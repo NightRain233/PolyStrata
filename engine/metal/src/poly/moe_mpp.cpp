@@ -1,6 +1,7 @@
 // metal/src/poly/moe_mpp.cpp - Apple10 Metal 4 MPP COOP_K4 runtime probe, zero-sync GPU-planned MoE,
 // and direct-dequant dense/verify GEMM launchers for strata-poly.
 #include "moe_mpp.hpp"
+#include "hw_topo.hpp"
 #include "strata/poly/kernels.hpp"
 #include "strata/quant/types.hpp"
 #include "launch.hpp"
@@ -550,8 +551,9 @@ bool coop_k4() {
 bool moe_mpp_enabled() {
     const int ov = g_override_moe_mpp.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool on = env_flag_default0("STRATA_METAL_MOE_MPP");
-    return on;
+    static const int env = parse_optional_bool_env("STRATA_METAL_MOE_MPP");
+    if (env >= 0) return env != 0;
+    return metal_autotune_enabled() && hw_topo().is_apple10 && coop_k4();
 }
 
 bool gemm64_enabled() {

@@ -3,6 +3,7 @@
 #include "strata/poly/kernels.hpp"
 #if defined(STRATA_GPU_METAL)
 #include "strata/gpu/metal.hpp"
+#include "../../metal/src/poly/hw_topo.hpp"
 #endif
 
 #include <algorithm>
@@ -10,7 +11,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 using strata::poly::Engine;
@@ -64,9 +67,18 @@ public:
         return adaptive_swap_trade_cap(base_cap, avail_bytes, min_free_bytes, in_flight);
     }
     float test_eff_skip(bool pb) const { return effective_prefill_skip_weight(pb); }
+    static float test_parse_cold_min_weight(const char* raw) { return parse_prefill_cold_min_weight_env(raw); }
+    static bool test_resolve_cold_min_weight(float cli_val, bool cli_set, const char* env_raw, float& out,
+                                             std::string* err = nullptr) {
+        return resolve_prefill_cold_min_weight(cli_val, cli_set, env_raw, out, err);
+    }
     int64_t test_prune(int n, int32_t* ids, float* w, float thresh = -1.f) const {
         return prune_prefill_tail_cold(layers_[0], 0, n, ids, w, thresh);
     }
+    int64_t test_prune_agg(int n, int32_t* ids, float* w, float min_agg) const {
+        return prune_prefill_cold_aggregate(layers_[0], 0, n, ids, w, min_agg);
+    }
+    void set_expert_route_scale(std::vector<float> s) { test_escale_ = std::move(s); }
     void test_route_pbias(const float* scores, float bias, int* ids, float* w) const {
         std::vector<float> tmp(2 * (size_t) n_expert_, 0.f);
         std::vector<float> bbuf((size_t) n_expert_, 0.f);
@@ -126,18 +138,19 @@ public:
 #if defined(STRATA_HAS_METAL_SME)
     using Engine::SmePrefillEnv;
     static SmePrefillEnv test_parse_sme(const char* en, bool has_sme, const char* sh,
-                                        const char* mr, const char* f32, const char* lng) {
-        return parse_sme_prefill_env(en, has_sme, sh, mr, f32, lng);
+                                        const char* mr, const char* f32, const char* lng,
+                                        const char* disk_cap = nullptr, const char* max_req = nullptr) {
+        return parse_sme_prefill_env(en, has_sme, sh, mr, f32, lng, disk_cap, max_req);
     }
     bool test_sme_eligible(const SmePrefillEnv& cfg, int n, bool pb, bool ahead) const {
         return sme_prefill_eligible_for(cfg, n, pb, ahead, 8, 8, 8);   // Q8_0
     }
-    int test_select_sme_cold_only() {
+    int test_select_sme_with_env(const SmePrefillEnv& env, int rr, int n_ahead, int* out_experts = nullptr) {
         Layer& L = layers_[0];
         n_expert_ = 32;
         L.slot.assign(32, nullptr);
         dummy_vram_.assign(4, 1);
-        // Experts 0..3 are VRAM-hot; 4..7 are in L.ahead; 8..31 are disk-only cold.
+        // Experts 0..3 are VRAM-hot; 4..7 are in L.ahead; 8..31 are disk-only cold (24 experts).
         for (int e = 0; e < 4; ++e) L.slot[(size_t) e] = &dummy_vram_[(size_t) e];
         L.ahead = {4, 5, 6, 7};
         dummy_exp_.assign(64, 1);
@@ -145,12 +158,18 @@ public:
         L.exp_up = dummy_exp_.data();
         L.exp_down = dummy_exp_.data();
         count_.assign(32, 10);
+        const int rows = select_sme_prefill_experts(L, 0, env, rr, n_ahead);
+        if (out_experts) *out_experts = (int) sme_experts_.size();
+        return rows;
+    }
+    int test_select_sme_cold_only() {
         SmePrefillEnv env = parse_sme_prefill_env(nullptr, true, "0.8", "4", nullptr, "1");
-        const int rows = select_sme_prefill_experts(L, 0, env, 320, 4);
+        int n_sel = 0;
+        const int rows = test_select_sme_with_env(env, 320, 4, &n_sel);
         for (int e = 0; e < 8; ++e)
             require(on_sme_[(size_t) e] == 0, "cold-only SME_LONG must never select VRAM-hot or L.ahead experts");
         // Disk-only cap: <= 16 experts and <= target_rows / 2 rows
-        require((int) sme_experts_.size() <= 16, "cold-only SME_LONG must cap disk-only experts at 16");
+        require(n_sel <= 16, "cold-only SME_LONG must cap disk-only experts at 16");
         return rows;
     }
 #endif
@@ -240,6 +259,9 @@ public:
     void* stream() const { return st_; }
 
 protected:
+    const float* expert_route_scale(int) const override {
+        return test_escale_.empty() ? nullptr : test_escale_.data();
+    }
     void route(int, const float* scores, int32_t, int* ids, float* w, float*) const override {
         std::vector<int> ord((size_t) n_expert_);
         for (int i = 0; i < n_expert_; ++i) ord[(size_t) i] = i;
@@ -271,6 +293,7 @@ protected:
 private:
     std::vector<uint8_t> dummy_vram_;
     std::vector<uint8_t> dummy_exp_;
+    std::vector<float> test_escale_;
 };
 
 namespace {
@@ -548,7 +571,8 @@ int main() {
 
 #if defined(STRATA_GPU_METAL)
     // 4. STRATA_METAL_STAGE_SORT + STRATA_METAL_STAGERS parsing & bit-identical staging
-    require(!PrefillTestEngine::test_parse_stage_sort(nullptr), "null stage_sort defaults false");
+    strata::poly::metal_detail::set_metal_autotune_override_for_test(1);
+    require(PrefillTestEngine::test_parse_stage_sort(nullptr), "null stage_sort defaults true with autotune");
     require(!PrefillTestEngine::test_parse_stage_sort("0"), "0 stage_sort false");
     require(PrefillTestEngine::test_parse_stage_sort("1"), "1 stage_sort true");
     require(PrefillTestEngine::test_parse_stage_sort("on"), "on stage_sort true");
@@ -556,7 +580,10 @@ int main() {
     try { (void) PrefillTestEngine::test_parse_stage_sort("2"); } catch (const std::runtime_error&) { bad = true; }
     require(bad, "invalid stage_sort must throw");
 
-    require(PrefillTestEngine::test_parse_stagers(nullptr) == 4, "null stagers defaults 4");
+    const unsigned hc = std::thread::hardware_concurrency();
+    const int want_stagers = hc > 0 ? std::clamp((int) hc, 4, 8) : 8;
+    require(PrefillTestEngine::test_parse_stagers(nullptr) == want_stagers,
+            "null stagers defaults to clamp(hw_concurrency, 4, 8) with autotune");
     require(PrefillTestEngine::test_parse_stagers("1") == 1, "stagers=1");
     require(PrefillTestEngine::test_parse_stagers("16") == 16, "stagers=16");
     for (const char* bad_s : {"0", "17", "abc", "-1"}) {
@@ -564,6 +591,10 @@ int main() {
         try { (void) PrefillTestEngine::test_parse_stagers(bad_s); } catch (const std::runtime_error&) { threw = true; }
         require(threw, "invalid stagers must throw");
     }
+    strata::poly::metal_detail::set_metal_autotune_override_for_test(0);
+    require(!PrefillTestEngine::test_parse_stage_sort(nullptr), "null stage_sort defaults false with autotune=0");
+    require(PrefillTestEngine::test_parse_stagers(nullptr) == 4, "null stagers defaults 4 with autotune=0");
+    strata::poly::metal_detail::set_metal_autotune_override_for_test(-1);
     eng.test_stage_copy_parity();
 
 #if defined(STRATA_HAS_METAL_SME)
@@ -584,6 +615,64 @@ int main() {
         catch (const std::runtime_error&) { bad_lng = true; }
         require(bad_lng, "invalid STRATA_METAL_SME_LONG must throw");
         require(eng.test_select_sme_cold_only() > 0, "cold-only SME_LONG should select cold experts");
+
+        // 5b. Tunable STRATA_POLY_SME_DISK_CAP and STRATA_POLY_SME_MAX_REQ in auto_mode
+        const auto auto_def = PrefillTestEngine::test_parse_sme("auto", true, nullptr, nullptr, nullptr, nullptr);
+        require(auto_def.enabled && auto_def.auto_mode && !auto_def.long_prefill, "auto mode enabled on FEAT_SME");
+        require(auto_def.disk_exp_cap == 16 && auto_def.max_req_tokens == 1024,
+                "auto mode defaults disk_exp_cap=16 and max_req_tokens=1024");
+
+        const auto auto_custom =
+            PrefillTestEngine::test_parse_sme("auto", true, "0.9", "4", nullptr, nullptr, "4", "256");
+        require(auto_custom.disk_exp_cap == 4 && auto_custom.max_req_tokens == 256,
+                "custom STRATA_POLY_SME_DISK_CAP=4 and STRATA_POLY_SME_MAX_REQ=256 parsed");
+
+        const auto auto_clamp =
+            PrefillTestEngine::test_parse_sme("auto", true, nullptr, nullptr, nullptr, nullptr, "-5", "32");
+        require(auto_clamp.disk_exp_cap == 0 && auto_clamp.max_req_tokens == 64,
+                "negative disk_cap clamps to 0 and small max_req clamps to 64");
+
+        const auto auto_neg_max =
+            PrefillTestEngine::test_parse_sme("auto", true, nullptr, nullptr, nullptr, nullptr, "0", "-10");
+        require(auto_neg_max.disk_exp_cap == 0 && auto_neg_max.max_req_tokens == 64,
+                "disk_cap=0 preserved and negative max_req clamps to 64");
+
+        const auto auto_unlim =
+            PrefillTestEngine::test_parse_sme("auto", true, nullptr, nullptr, nullptr, nullptr, "abc", "0");
+        require(auto_unlim.disk_exp_cap == 16 && auto_unlim.max_req_tokens == 0,
+                "invalid disk_cap keeps default 16 and max_req=0 means unlimited");
+
+        // Eligibility respects max_req_tokens (default 1024, custom 256, unlimited 0)
+        eng.set_prefill_request_tokens(1024);
+        require(eng.test_sme_eligible(auto_def, 64, true, false), "default max_req=1024 eligible at 1024");
+        eng.set_prefill_request_tokens(1025);
+        require(!eng.test_sme_eligible(auto_def, 64, true, false), "default max_req=1024 ineligible at 1025");
+
+        eng.set_prefill_request_tokens(256);
+        require(eng.test_sme_eligible(auto_custom, 64, true, false), "custom max_req=256 eligible at 256");
+        eng.set_prefill_request_tokens(257);
+        require(!eng.test_sme_eligible(auto_custom, 64, true, false), "custom max_req=256 ineligible at 257");
+
+        eng.set_prefill_request_tokens(8192);
+        require(eng.test_sme_eligible(auto_unlim, 64, true, false), "max_req=0 (unlimited) eligible at 8192");
+
+        // Selection respects disk_exp_cap (24 disk-only experts * 10 rows each; rr=600 -> target=540, disk_row_cap=270)
+        int n_sel = 0;
+        const auto sel_def = PrefillTestEngine::test_parse_sme("auto", true, "0.9", "4", nullptr, nullptr);
+        const int rows_def = eng.test_select_sme_with_env(sel_def, 600, 4, &n_sel);
+        require(n_sel == 16 && rows_def == 160, "default disk_exp_cap=16 must select 16 disk experts (160 rows)");
+
+        const auto sel_cap4 = PrefillTestEngine::test_parse_sme("auto", true, "0.9", "4", nullptr, nullptr, "4", nullptr);
+        const int rows_cap4 = eng.test_select_sme_with_env(sel_cap4, 600, 4, &n_sel);
+        require(n_sel == 4 && rows_cap4 == 40, "disk_exp_cap=4 must cap disk experts at 4 (40 rows)");
+
+        const auto sel_cap20 = PrefillTestEngine::test_parse_sme("auto", true, "0.9", "4", nullptr, nullptr, "20", nullptr);
+        const int rows_cap20 = eng.test_select_sme_with_env(sel_cap20, 600, 4, &n_sel);
+        require(n_sel == 20 && rows_cap20 == 200, "disk_exp_cap=20 must allow 20 disk experts (200 rows)");
+
+        const auto sel_cap0 = PrefillTestEngine::test_parse_sme("auto", true, "0.9", "4", nullptr, nullptr, "0", nullptr);
+        const int rows_cap0 = eng.test_select_sme_with_env(sel_cap0, 600, 4, &n_sel);
+        require(n_sel == 0 && rows_cap0 == 0, "disk_exp_cap=0 must select 0 disk experts");
     }
 #endif
 #endif
@@ -692,6 +781,213 @@ int main() {
 
         require(PrefillTestEngine::test_adaptive_swap_trade_cap(64, UINT64_MAX - 1, UINT64_MAX, 0) == 0, "huge floor saturates cleanly");
         require(PrefillTestEngine::test_adaptive_swap_trade_cap(64, UINT64_MAX, UINT64_MAX, 0) == 64, "huge avail==UINT64_MAX");
+    }
+
+    // 8. Opt-in batch-aggregate marginal cold-expert pruning (prune_prefill_cold_aggregate)
+    {
+        PrefillTestEngine agg_eng;
+        // 8a. Default-OFF option & env parser validation
+        require(strata::poly::Options{}.prefill_cold_min_weight == 0.f,
+                "Options::prefill_cold_min_weight must default to 0.0f");
+        require(agg_eng.prefill_cold_min_weight() == 0.f, "Engine::prefill_cold_min_weight() defaults to 0.0f");
+        require(PrefillTestEngine::test_parse_cold_min_weight(nullptr) == 0.f, "null env -> 0");
+        require(PrefillTestEngine::test_parse_cold_min_weight("") == 0.f, "empty env -> 0");
+        require(PrefillTestEngine::test_parse_cold_min_weight("0") == 0.f, "0 env -> 0");
+        require(std::fabs(PrefillTestEngine::test_parse_cold_min_weight("0.15") - 0.15f) < 1e-6f, "0.15 env parsed");
+        require(std::fabs(PrefillTestEngine::test_parse_cold_min_weight("16") - 16.f) < 1e-6f, "16 env parsed");
+        for (const char* bad_w : {"-0.01", "16.1", "nan", "inf", "-inf", "abc", "0.15x"}) {
+            bool threw = false;
+            try { (void) PrefillTestEngine::test_parse_cold_min_weight(bad_w); }
+            catch (const std::runtime_error&) { threw = true; }
+            require(threw, "invalid STRATA_POLY_PREFILL_COLD_MIN_WEIGHT must throw");
+        }
+
+        // Default-OFF (min_agg == 0.f / negative / NaN): byte-identical no-op
+        {
+            agg_eng.set_opts(1.0f, 256, 0.f, -1.f, true);
+            int32_t ids[4] = {2, 3, 0, 4};
+            float w[4] = {0.50f, 0.34f, 0.10f, 0.06f};
+            const int32_t ids_orig[4] = {2, 3, 0, 4};
+            const float w_orig[4] = {0.50f, 0.34f, 0.10f, 0.06f};
+            require(agg_eng.test_prune_agg(1, ids, w, 0.f) == 0, "min_agg=0 must be no-op");
+            require(std::memcmp(ids, ids_orig, sizeof(ids)) == 0 && std::memcmp(w, w_orig, sizeof(w)) == 0,
+                    "min_agg=0 must leave ids/w byte-identical");
+            require(agg_eng.test_prune_agg(1, ids, w, -0.5f) == 0, "negative min_agg must be no-op");
+            require(agg_eng.test_prune_agg(1, ids, w, std::nanf("")) == 0, "NaN min_agg must be no-op");
+            require(std::memcmp(ids, ids_orig, sizeof(ids)) == 0 && std::memcmp(w, w_orig, sizeof(w)) == 0,
+                    "negative/NaN min_agg must leave ids/w byte-identical");
+        }
+
+        // 8b. Marginal 1-token cold expert at rank >= 2 (agg_prob = 0.06 < 0.15): pruned & tail_renorm restores sum
+        {
+            agg_eng.set_opts(1.0f, 256, 0.f, -1.f, true);
+            int32_t ids[4] = {2, 3, 0, 4};
+            float w[4] = {0.50f, 0.34f, 0.10f, 0.06f};
+            const int64_t dropped = agg_eng.test_prune_agg(1, ids, w, 0.15f);
+            require(dropped == 1, "marginal 1-token cold expert must drop exactly 1");
+            require(ids[0] == 2 && ids[1] == 3 && ids[2] == 0 && ids[3] == -1, "unexpected pruned ids (8b)");
+            require(w[3] == 0.f, "pruned weight must be 0 (8b)");
+            require(std::fabs((w[0] + w[1] + w[2]) - 1.0f) < 1e-5f,
+                    "tail_renorm must restore exact token weight sum to 1.0");
+            require(std::fabs(w[0] - (0.50f / 0.94f)) < 1e-5f, "renormalized rank-0 weight matches exact ratio");
+
+            // Without tail_renorm, remaining weights stay unscaled
+            agg_eng.set_opts(1.0f, 256, 0.f, -1.f, false);
+            int32_t ids2[4] = {2, 3, 0, 4};
+            float w2[4] = {0.50f, 0.34f, 0.10f, 0.06f};
+            require(agg_eng.test_prune_agg(1, ids2, w2, 0.15f) == 1, "drops 1 with tail_renorm=false");
+            require(ids2[3] == -1 && w2[3] == 0.f, "pruned slot cleared with tail_renorm=false");
+            require(std::fabs(w2[0] - 0.50f) < 1e-6f && std::fabs(w2[1] - 0.34f) < 1e-6f &&
+                        std::fabs(w2[2] - 0.10f) < 1e-6f,
+                    "tail_renorm=false must not rescale remaining weights");
+        }
+
+        // 8c. Cold expert selected by 4 tokens at rank >= 2 (agg_prob = 4 * 0.06 = 0.24 >= 0.15): KEPT across all 4 tokens
+        {
+            agg_eng.set_opts(1.0f, 256, 0.f, -1.f, true);
+            int32_t ids[16] = {
+                2, 3, 0, 4,
+                2, 3, 0, 4,
+                2, 3, 0, 4,
+                2, 3, 0, 4,
+            };
+            float w[16] = {
+                0.50f, 0.34f, 0.10f, 0.06f,
+                0.50f, 0.34f, 0.10f, 0.06f,
+                0.50f, 0.34f, 0.10f, 0.06f,
+                0.50f, 0.34f, 0.10f, 0.06f,
+            };
+            const int64_t dropped = agg_eng.test_prune_agg(4, ids, w, 0.15f);
+            require(dropped == 0, "4-token aggregate (0.24 >= 0.15) must keep cold expert 4 across all 4 tokens");
+            for (int t = 0; t < 4; ++t) {
+                require(ids[t * 4 + 3] == 4 && std::fabs(w[t * 4 + 3] - 0.06f) < 1e-6f,
+                        "expert 4 must remain intact on every token");
+            }
+        }
+
+        // 8d. Cold expert in Top-2 (rank 0 or 1) on 1 token and rank 3 on another (agg_prob = 0.05 < 0.15): PROTECTED everywhere
+        {
+            agg_eng.set_opts(1.0f, 256, 0.f, -1.f, true);
+            // Token 0: cold expert 4 at rank 1 (w=0.05), cold expert 5 at rank 3 (w=0.05, unprotected -> dropped)
+            // Token 1: cold expert 4 at rank 3 (w=0.05 -> agg_prob[4]=0.05 < 0.15, BUT protected by Token 0 rank 1!)
+            // Token 2: cold expert 6 at rank 0 (w=0.05), cold expert 7 at rank 3 (w=0.05, unprotected -> dropped)
+            // Token 3: cold expert 6 at rank 3 (w=0.05 -> agg_prob[6]=0.05 < 0.15, BUT protected by Token 2 rank 0!)
+            int32_t ids[16] = {
+                2, 4, 0, 5,
+                2, 3, 0, 4,
+                6, 3, 0, 7,
+                2, 3, 0, 6,
+            };
+            float w[16] = {
+                0.80f, 0.05f, 0.10f, 0.05f,
+                0.50f, 0.35f, 0.10f, 0.05f,
+                0.05f, 0.80f, 0.10f, 0.05f,
+                0.50f, 0.35f, 0.10f, 0.05f,
+            };
+            const int64_t dropped = agg_eng.test_prune_agg(4, ids, w, 0.15f);
+            require(dropped == 2, "only unprotected marginal experts 5 and 7 should drop");
+            require(ids[1] == 4 && ids[3] == -1, "Token 0 keeps rank-1 expert 4 and drops expert 5");
+            require(ids[7] == 4 && std::fabs(w[7] - 0.05f) < 1e-6f, "Token 1 keeps rank-3 expert 4 (Top-2 protected)");
+            require(ids[8] == 6 && ids[11] == -1, "Token 2 keeps rank-0 expert 6 and drops expert 7");
+            require(ids[15] == 6 && std::fabs(w[15] - 0.05f) < 1e-6f, "Token 3 keeps rank-3 expert 6 (Top-2 protected)");
+            require(std::fabs((w[0] + w[1] + w[2]) - 1.0f) < 1e-5f, "Token 0 renormalized to 1.0");
+            require(std::fabs((w[8] + w[9] + w[10]) - 1.0f) < 1e-5f, "Token 2 renormalized to 1.0");
+        }
+
+        // 8e. VRAM-cached expert (L.slot[e] != nullptr) with tiny weight (0.01): NEVER pruned
+        {
+            agg_eng.set_opts(1.0f, 256, 0.f, -1.f, true);
+            int32_t ids[4] = {2, 3, 0, 1};
+            float w[4] = {0.50f, 0.48f, 0.01f, 0.01f};
+            const int64_t dropped = agg_eng.test_prune_agg(1, ids, w, 0.50f);
+            require(dropped == 0, "VRAM-cached experts 0 and 1 must never be pruned even with 0.01 weight");
+            require(ids[2] == 0 && ids[3] == 1 && std::fabs(w[2] - 0.01f) < 1e-6f && std::fabs(w[3] - 0.01f) < 1e-6f,
+                    "VRAM-cached experts stay completely untouched");
+        }
+
+        // 8f. expert_route_scale non-uniform scales + NaN/0 row safety
+        {
+            agg_eng.set_opts(1.0f, 256, 0.f, -1.f, true);
+            // escale: expert 2 -> 2.0, expert 3 -> 0.5, expert 4 -> 4.0, expert 5 -> 0.25
+            agg_eng.set_expert_route_scale({1.0f, 1.0f, 2.0f, 0.5f, 4.0f, 0.25f, 1.0f, 1.0f});
+            // Raw probs {0.50, 0.40, 0.06, 0.04} for ids {2, 3, 5, 4} -> post-scale w {1.00, 0.20, 0.015, 0.16}
+            // Threshold 0.05: expert 5 raw=0.06 >= 0.05 (KEEP despite tiny w=0.015),
+            //                 expert 4 raw=0.04 <  0.05 (DROP despite large w=0.16).
+            int32_t ids[4] = {2, 3, 5, 4};
+            float w[4] = {1.00f, 0.20f, 0.015f, 0.16f};
+            const int64_t dropped = agg_eng.test_prune_agg(1, ids, w, 0.05f);
+            require(dropped == 1, "non-uniform escale must drop expert 4 (raw=0.04) and keep expert 5 (raw=0.06)");
+            require(ids[0] == 2 && ids[1] == 3 && ids[2] == 5 && ids[3] == -1 && w[3] == 0.f,
+                    "non-uniform escale pruned wrong expert");
+            const float raw_sum = w[0] / 2.0f + w[1] / 0.5f + w[2] / 0.25f;
+            require(std::fabs(raw_sum - 1.0f) < 1e-5f, "non-uniform escale renorm must restore raw prob sum to 1.0");
+
+            // NaN / 0 / Inf row safety: ill-formed rows are untouched and all their valid experts are protected
+            agg_eng.set_expert_route_scale({});
+            int32_t bad_ids[16] = {
+                2, 3, 4, 0,   // Token 0: NaN -> untouched, protects expert 4
+                2, 3, 6, 0,   // Token 1: all-zero -> untouched, protects expert 6
+                2, 3, 7, 0,   // Token 2: +Inf -> untouched, protects expert 7
+                2, 3, 4, 5,   // Token 3: normal -> expert 4 protected by Token 0, expert 5 (0.04 < 0.15) dropped
+            };
+            float bad_w[16] = {
+                0.50f, std::nanf(""), 0.02f, 0.10f,
+                0.00f, 0.00f, 0.00f, 0.00f,
+                std::numeric_limits<float>::infinity(), 0.30f, 0.02f, 0.10f,
+                0.50f, 0.42f, 0.04f, 0.04f,
+            };
+            const int64_t bad_dropped = agg_eng.test_prune_agg(4, bad_ids, bad_w, 0.15f);
+            require(bad_dropped == 1, "ill-formed rows must be untouched and protect their experts; only expert 5 drops");
+            require(bad_ids[2] == 4 && std::isnan(bad_w[1]), "NaN row must stay untouched");
+            require(bad_ids[6] == 6 && bad_w[6] == 0.f, "zero row must stay untouched");
+            require(bad_ids[10] == 7 && std::isinf(bad_w[8]), "Inf row must stay untouched");
+            require(bad_ids[14] == 4 && bad_ids[15] == -1 && bad_w[15] == 0.f,
+                    "Token 3 keeps expert 4 (protected by NaN row) and drops expert 5");
+            require(std::fabs((bad_w[12] + bad_w[13] + bad_w[14]) - 1.0f) < 1e-5f,
+                    "Token 3 renormalized cleanly to 1.0");
+        }
+
+        // 8g (Finding #4): Under pbias, biased sorting can place VRAM-cached hot experts at k=0,1 while the
+        // true highest-weight cold expert lands at k=2. prune_prefill_cold_aggregate() MUST protect the token's
+        // true Top-2 by unbiased raw weight so cold_C at k=2 is NOT pruned!
+        {
+            agg_eng.set_opts(1.0f, 256, 0.f, -1.f, true);
+            // Experts 0, 1 are VRAM-cached (hot_0, hot_1); experts 4 (cold_C) and 5 (cold_tail) are uncached.
+            // Raw weights: hot_0=0.27, hot_1=0.25, cold_C=0.41 (TRUE rank 0!), cold_tail=0.07.
+            // With min_agg = 0.50: cold_C has agg_prob = 0.41 < 0.50, MUST be protected as true Top-2;
+            // cold_tail has agg_prob = 0.07 < 0.50 and is NOT in Top-2, MUST be pruned!
+            int32_t ids[4] = {0, 1, 4, 5};
+            float w[4] = {0.27f, 0.25f, 0.41f, 0.07f};
+            const int64_t dropped = agg_eng.test_prune_agg(1, ids, w, 0.50f);
+            require(dropped == 1, "pbias true Top-2: must prune only cold_tail (5), NOT cold_C (4)");
+            require(ids[0] == 0 && ids[1] == 1 && ids[2] == 4 && ids[3] == -1 && w[3] == 0.f,
+                    "pbias true Top-2: cold_C at k=2 must stay intact while cold_tail at k=3 is pruned");
+            require(std::fabs((w[0] + w[1] + w[2]) - 1.0f) < 1e-5f,
+                    "pbias true Top-2: remaining weights renormalized to 1.0");
+        }
+
+        // 8h (Finding #5): Explicit --prefill-cold-min-weight 0 (cli_set=true) MUST override env var (even bogus).
+        {
+            float out = -1.f;
+            std::string err;
+            require(PrefillTestEngine::test_resolve_cold_min_weight(0.f, /*cli_set=*/true, "0.5", out, &err) &&
+                        out == 0.f,
+                    "explicit CLI 0 must stay 0 even when env=0.5");
+            require(PrefillTestEngine::test_resolve_cold_min_weight(0.f, /*cli_set=*/true, "bogus", out, &err) &&
+                        out == 0.f,
+                    "explicit CLI 0 must stay 0 even when env is bogus");
+            require(PrefillTestEngine::test_resolve_cold_min_weight(0.f, /*cli_set=*/false, "0.5", out, &err) &&
+                        std::fabs(out - 0.5f) < 1e-6f,
+                    "unset CLI falls back to valid env=0.5");
+            require(!PrefillTestEngine::test_resolve_cold_min_weight(0.f, /*cli_set=*/false, "bogus", out, &err) &&
+                        !err.empty(),
+                    "unset CLI rejects bogus env");
+            require(PrefillTestEngine::test_resolve_cold_min_weight(0.25f, /*cli_set=*/false, "0.5", out, &err) &&
+                        std::fabs(out - 0.25f) < 1e-6f,
+                    "positive programmatic value stays authoritative over env");
+            require(!PrefillTestEngine::test_resolve_cold_min_weight(-0.1f, /*cli_set=*/true, nullptr, out, &err),
+                    "out-of-range CLI value rejected");
+        }
     }
 
     std::puts("prefill_ttft_test: ALL PASSED");

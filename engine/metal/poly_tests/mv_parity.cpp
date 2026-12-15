@@ -7,6 +7,7 @@
 #include "strata/quant/dequant.hpp"
 #include "mmq.hpp"
 #include "draft_head_q4.hpp"
+#include "../src/poly/hw_topo.hpp"
 #include "../src/poly/quantized.hpp"
 #include "ggml.h"
 #include "strata/gpu/metal.hpp"
@@ -237,12 +238,13 @@ int main(int argc,char** argv){
     // the kernels on these shapes, and its Apple10 run must find max 16 on every one but the K-quants' 2048 x 512.
     {
         g::metal::set_optimize(true);
+        g::DeviceProp prop{};const bool a10=g::get_device_properties(&prop,0)==g::kSuccess && std::string(prop.gcnArchName)=="apple10";
         const char* env=std::getenv("STRATA_METAL_MULR16");
         const char* m5_env=std::getenv("STRATA_METAL_M5_DECODE");
-        const bool on=env && std::string(env)=="1";
-        const bool all=env && std::string(env)=="all";
-        const bool m5_on=m5_env && std::string(m5_env)=="1";
-        g::DeviceProp prop{};const bool a10=g::get_device_properties(&prop,0)==g::kSuccess && std::string(prop.gcnArchName)=="apple10";
+        const bool auto_on=p::metal_detail::metal_autotune_enabled();
+        const bool on=(env && *env)?(std::string(env)=="1"):auto_on;
+        const bool all=env && (std::string(env)=="all" || std::string(env)=="2");
+        const bool m5_on=(m5_env && *m5_env)?(std::string(m5_env)=="1"):a10;
         for(int type:{8,14}){   // the shape gate alone (no launch): a 2048 x 248320 LM head
             const int got=k::native_mmvq_max_rows(type,2048,248320),expect=((on || all) && a10)?16:8;
             if(got!=expect){std::printf("%s 2048 x 248320: native_mmvq_max_rows %d, expected %d\n",ggml_type_name(ggml_type(type)),got,expect);++bad;}
@@ -296,8 +298,9 @@ int main(int argc,char** argv){
     {
         const char* iq3_env=std::getenv("STRATA_METAL_IQ3_MMA");
         const char* r16_env=std::getenv("STRATA_METAL_MULR16");
-        const bool iq3_on=iq3_env && std::string(iq3_env)=="1";
-        const bool r16_all=r16_env && std::string(r16_env)=="all";
+        const bool auto_on=p::metal_detail::metal_autotune_enabled();
+        const bool iq3_on=(iq3_env && *iq3_env)?(std::string(iq3_env)=="1"):auto_on;
+        const bool r16_all=r16_env && (std::string(r16_env)=="all" || std::string(r16_env)=="2");
         g::DeviceProp prop{};const bool a10=g::get_device_properties(&prop,0)==g::kSuccess && std::string(prop.gcnArchName)=="apple10";
         auto make_iq3=[](int type,int ni,int no,uint32_t seed){
             const size_t rb=k::native_mmvq_weight_bytes(type,ni,1);
@@ -517,9 +520,10 @@ int main(int argc,char** argv){
         const char* ks4_env=std::getenv("STRATA_METAL_Q8_KS4");
         const char* r16_env=std::getenv("STRATA_METAL_MULR16");
         const char* iq3_env=std::getenv("STRATA_METAL_IQ3_MMA");
-        const bool ks4_on=ks4_env && std::string(ks4_env)=="1";
-        const bool r16_all=r16_env && std::string(r16_env)=="all";
-        const bool iq3_on=iq3_env && std::string(iq3_env)=="1";
+        const bool auto_on=p::metal_detail::metal_autotune_enabled();
+        const bool ks4_on=(ks4_env && *ks4_env)?(std::string(ks4_env)=="1"):auto_on;
+        const bool r16_all=r16_env && (std::string(r16_env)=="all" || std::string(r16_env)=="2");
+        const bool iq3_on=(iq3_env && *iq3_env)?(std::string(iq3_env)=="1"):auto_on;
         g::DeviceProp prop{};const bool a10=g::get_device_properties(&prop,0)==g::kSuccess && std::string(prop.gcnArchName)=="apple10";
         auto make_quant=[](int type,int ni,int no,uint32_t seed){
             const size_t rb=k::native_mmvq_weight_bytes(type,ni,1);
