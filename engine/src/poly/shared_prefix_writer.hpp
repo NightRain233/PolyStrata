@@ -76,16 +76,30 @@ struct SharedPrefixPayload {
     std::vector<int32_t> tokens;
     struct MarkSlice {
         int64_t pos = 0;
-        Spill::ReadPin pin;
+        std::shared_ptr<const Spill> blob;
     };
     struct RowSlice {
-        Spill::ReadPin pin;
+        std::shared_ptr<const Spill> blob;
         size_t byte_offset = 0;
         size_t byte_len = 0;
     };
     std::vector<MarkSlice> marks;
     std::vector<RowSlice> row_slices;
     std::vector<uint8_t> copied_rows;
+
+    bool valid() const noexcept {
+        if (body_bytes == 0 || head.tokens == 0 || marks.empty() || marks.size() != head.marks) return false;
+        const size_t state_b = static_cast<size_t>(head.state_bytes);
+        for (const auto& m : marks) {
+            if (!m.blob || m.blob->bytes() < state_b) return false;
+        }
+        for (const auto& rs : row_slices) {
+            if (rs.byte_len > 0 &&
+                (!rs.blob || rs.byte_offset > rs.blob->bytes() || rs.byte_len > rs.blob->bytes() - rs.byte_offset))
+                return false;
+        }
+        return true;
+    }
 
     void release_buffers() noexcept {
         marks.clear();
@@ -196,7 +210,7 @@ public:
     }
 
     EnqueueResult enqueue(Job&& job) {
-        if (job.at < 1 || job.fname.empty() || job.final_path.empty() || job.payload.body_bytes == 0 ||
+        if (job.at < 1 || job.fname.empty() || job.final_path.empty() || !job.payload.valid() ||
             (int64_t) job.payload.tokens.size() < job.at) {
             return EnqueueResult::invalid;
         }
@@ -393,7 +407,7 @@ private:
                                  job.fname.c_str());
                 }
             }
-            // Ensure Spill::ReadPin holders are dropped before signaling completion.
+            // Ensure Spill blob references are dropped before signaling completion.
             job.payload.release_buffers();
             {
                 std::lock_guard<std::mutex> lk(mu_);
@@ -474,6 +488,46 @@ private:
         const unsigned long pid = (unsigned long) ::getpid();
 #endif
         const fs::path part = job.dir / (job.fname + "." + std::to_string(pid) + ".part");
+        struct PartFileGuard {
+            const fs::path& path;
+#ifndef _WIN32
+            int fd = -1;
+#else
+            HANDLE h = INVALID_HANDLE_VALUE;
+#endif
+            bool created = false;
+            bool committed = false;
+
+            explicit PartFileGuard(const fs::path& p) noexcept : path(p) {}
+            PartFileGuard(const PartFileGuard&) = delete;
+            PartFileGuard& operator=(const PartFileGuard&) = delete;
+
+#ifndef _WIN32
+            int close() noexcept {
+                if (fd < 0) return 0;
+                const int f = fd;
+                fd = -1;
+                return ::close(f);
+            }
+#else
+            BOOL close() noexcept {
+                if (h == INVALID_HANDLE_VALUE) return TRUE;
+                const HANDLE handle = h;
+                h = INVALID_HANDLE_VALUE;
+                return CloseHandle(handle);
+            }
+#endif
+            void commit() noexcept { committed = true; }
+
+            ~PartFileGuard() noexcept {
+                (void) close();
+                if (created && !committed) {
+                    std::error_code rm_ec;
+                    fs::remove(path, rm_ec);
+                }
+            }
+        };
+
         Hasher hash;
         std::string why;
         bool ok = false;
@@ -484,19 +538,22 @@ private:
             if (!put(job.payload.tokens.data(), (size_t) job.at * sizeof(int32_t))) return false;
             const size_t state_b = (size_t) job.payload.head.state_bytes;
             for (const auto& m : job.payload.marks) {
-                if (!m.pin || m.pin.bytes() < state_b) {
+                Spill::ReadPin pin(m.blob);
+                if (!pin || pin.bytes() < state_b) {
                     why = "missing mark snapshot";
                     return false;
                 }
-                if (!put(&m.pos, sizeof(m.pos)) || !put(m.pin.data(), state_b)) return false;
+                if (!put(&m.pos, sizeof(m.pos)) || !put(pin.data(), state_b)) return false;
             }
             if (!job.payload.row_slices.empty()) {
                 for (const auto& rs : job.payload.row_slices) {
-                    if (!rs.pin || rs.byte_offset + rs.byte_len > rs.pin.bytes()) {
+                    if (rs.byte_len == 0) continue;
+                    Spill::ReadPin pin(rs.blob);
+                    if (!pin || rs.byte_offset > pin.bytes() || rs.byte_len > pin.bytes() - rs.byte_offset) {
                         why = "missing row snapshot";
                         return false;
                     }
-                    if (rs.byte_len > 0 && !put(rs.pin.data() + rs.byte_offset, rs.byte_len)) return false;
+                    if (!put(pin.data() + rs.byte_offset, rs.byte_len)) return false;
                 }
             } else if (!job.payload.copied_rows.empty()) {
                 if (!put(job.payload.copied_rows.data(), job.payload.copied_rows.size())) return false;
@@ -504,11 +561,14 @@ private:
             return true;
         };
 
+        PartFileGuard part_guard(part);
 #ifndef _WIN32
         int fd = ::open(part.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
         if (fd < 0) {
             why = std::strerror(errno);
         } else {
+            part_guard.fd = fd;
+            part_guard.created = true;
             (void) ::fchmod(fd, 0600);
             const auto write_all = [&](const void* p, size_t n) -> bool {
                 const uint8_t* src = static_cast<const uint8_t*>(p);
@@ -541,7 +601,7 @@ private:
                 ok = false;
                 why = std::strerror(errno);
             }
-            if (::close(fd) != 0 && ok) {
+            if (part_guard.close() != 0 && ok) {
                 ok = false;
                 why = std::strerror(errno);
             }
@@ -553,6 +613,8 @@ private:
             if (h == INVALID_HANDLE_VALUE) {
                 why = "CreateFileW failed (" + std::to_string((unsigned long) GetLastError()) + ")";
             } else {
+                part_guard.h = h;
+                part_guard.created = true;
                 const auto write_all = [&](const void* p, size_t n) -> bool {
                     const uint8_t* src = static_cast<const uint8_t*>(p);
                     size_t left = n;
@@ -580,7 +642,7 @@ private:
                     ok = false;
                     why = "FlushFileBuffers failed (" + std::to_string((unsigned long) GetLastError()) + ")";
                 }
-                if (!CloseHandle(h) && ok) {
+                if (!part_guard.close() && ok) {
                     ok = false;
                     why = "CloseHandle failed (" + std::to_string((unsigned long) GetLastError()) + ")";
                 }
@@ -592,7 +654,7 @@ private:
         }
 #endif
 
-        // Release Spill::ReadPin / copied_rows buffers before rename/prune.
+        // Release Spill references / copied_rows buffers before rename/prune.
         job.payload.release_buffers();
 
         if (ok) {
@@ -600,6 +662,8 @@ private:
             if (ec) {
                 ok = false;
                 why = ec.message();
+            } else {
+                part_guard.commit();
             }
         }
         if (!ok) {

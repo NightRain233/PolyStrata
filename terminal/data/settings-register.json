@@ -42243,6 +42243,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_PREFILL_COLD_MIN_WEIGHT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 8489,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "eaf680be34",
+   "first_date": "2026-12-15",
+   "since": null,
+   "last_commit": "eaf680be34",
+   "last_date": "2026-12-15",
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in (default 0 = off) batch-aggregate cold-expert pruning threshold in [0, 16] for short prefills while --prefill-cache-bias is active (fallback for --prefill-cold-min-weight).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_PREFILL_FAST",
    "backends": [
     "cuda-hip"
@@ -42651,6 +42684,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_SME_DISK_CAP",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 16228,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "16",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "eaf680be34",
+   "first_date": "2026-12-15",
+   "since": null,
+   "last_commit": "eaf680be34",
+   "last_date": "2026-12-15",
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in cap on per-layer disk-backed cold experts offloaded to CPU SME2 in auto mode (default 16; <=0 disables disk-expert SME offload).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_SME_FP32",
    "backends": [
     "metal"
@@ -42680,6 +42746,39 @@
    "status": "research",
    "owner": "metal/poly",
    "note": "Force FP32 cblas_sgemm fallback instead of Accelerate BNNS FP16->FP32 SME2 matmul during opt-in SME prefill.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_SME_MAX_REQ",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 16228,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "1024",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "eaf680be34",
+   "first_date": "2026-12-15",
+   "since": null,
+   "last_commit": "eaf680be34",
+   "last_date": "2026-12-15",
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in max request token length eligible for short-prefill CPU SME2 auto offload (default 1024; 0 = unlimited; non-zero clamps to >= 64).",
    "retire_after": "",
    "retired_in": ""
   },

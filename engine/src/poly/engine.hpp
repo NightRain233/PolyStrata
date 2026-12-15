@@ -259,6 +259,11 @@ struct Options {
     float prefill_skip_weight = -1.f; ///< opt-in prefill tail-cold pruning threshold (--prefill-skip-weight): -1 (default)
                                       ///< inherits skip_weight when pbias is active; 0 disables prefill pruning; (0, 1)
                                       ///< prunes cold experts at rank >= 2 on ALL batched prefills
+    float prefill_cold_min_weight = 0.0f; ///< opt-in batch-aggregate cold-expert pruning threshold in [0, 16]
+                                          ///< (--prefill-cold-min-weight, STRATA_POLY_PREFILL_COLD_MIN_WEIGHT):
+                                          ///< drops uncached non-Top-2 experts whose summed normalized tail probability
+                                          ///< across the batch is < threshold when pbias & n >= 16 (default 0 = off)
+    bool prefill_cold_min_weight_set = false; ///< true when --prefill-cold-min-weight was explicitly set on CLI
     float gpu_skip_weight = 0.0f; ///< opt-in GPU-native pruning (--gpu-skip-weight, STRATA_GPU_SKIP_WEIGHT): drop
                                   ///< experts whose normalized routing weight rel_w < gpu_skip_weight (subject to
                                   ///< gpu_skip_min), in [0, 1); 0: off
@@ -310,7 +315,7 @@ struct Options {
     float batch_mtp_min_hit = 0.60f;    ///< min decode VRAM expert hit EMA for partial-cache --batch-mtp auto
     SnapDtype snap_dtype = SnapDtype::kF32;   ///< rollback snapshot dtype (--snap-dtype f32|fp16|bf16)
     float draft_cache_boost = 1.0f;     ///< VRAM cache priority multiplier for MTP draft layer (--draft-cache-boost)
-    CheckpointDtype checkpoint_dtype = CheckpointDtype::kF32;   ///< host checkpoint state dtype (--checkpoint-dtype f32|bf16; lossy 7-bit mantissa)
+    CheckpointDtype checkpoint_dtype = CheckpointDtype::kF32;   ///< host checkpoint state dtype (--checkpoint-dtype f32|bf16|q8_0)
     bool all_logits = false;      ///< size wlogits_ / Mmq::work for sliced eval_all_logits()
     bool hc_fp8 = false;          ///< opt-in Qwen4 row-scaled FP8 E4M3 Hyper-Connection rows (--hc-fp8 / STRATA_POLY_HC_FP8=1)
     std::vector<int> stage_vram_pool_mib; ///< optional per-stage VRAM pool caps (MiB) for --layer-split elastic KV
@@ -727,6 +732,7 @@ public:
     // On several cards: the first card's part, then the next one's.
     CheckpointDtype checkpoint_dtype() const { return opt_.checkpoint_dtype; }
     bool checkpoint_bf16() const { return opt_.checkpoint_dtype == CheckpointDtype::kBF16; }
+    bool checkpoint_packed() const { return opt_.checkpoint_dtype != CheckpointDtype::kF32; }
     size_t state_bytes() const { return card_state_bytes() + (next_ ? next_->state_bytes() : 0); }
     /// Raw GPU-staged checkpoint state size (FP32 recurrent state + verbatim extra_bytes()), summed across cards.
     /// Equals state_bytes() under default kF32; read() / read_groups() always write raw_state_bytes() into marks.
@@ -762,6 +768,7 @@ public:
     float prefill_cache_bias() const { return opt_.prefill_cache_bias; }
     int prefill_cache_bias_max() const { return opt_.prefill_cache_bias_max; }
     float prefill_skip_weight() const { return opt_.prefill_skip_weight; }
+    float prefill_cold_min_weight() const noexcept { return opt_.prefill_cold_min_weight; }
     bool prefill_prefetch() const { return opt_.prefill_prefetch; }
 
     /// Request-level unread prompt token scope for opt-in short-increment prefill cache bias (propagates to next_).
@@ -1156,8 +1163,13 @@ protected:
     void route_prefill_cached(const Layer& L, int il, const float* scores, int32_t token, float bias, int* ids,
                               float* w, float* tmp, float* biased_buf) const;
     float effective_prefill_skip_weight(bool pbias) const noexcept;
+    static float parse_prefill_cold_min_weight_env(const char* raw);
+    static bool resolve_prefill_cold_min_weight(float cli_val, bool cli_set, const char* env_raw, float& out,
+                                                std::string* err = nullptr);
     int64_t prune_prefill_tail_cold(const Layer& L, int il, int n, int32_t* ids, float* w,
                                     float threshold = -1.f) const;
+    int64_t prune_prefill_cold_aggregate(const Layer& L, int il, int n, int32_t* ids, float* w,
+                                         float min_agg_weight) const;
     void prefetch_expert_pages(const Layer& L, const int32_t* experts, int m) const;
     void prefetch_layer_cold_experts(int il) const;
     /// Whether two-pass batch-consensus routing is active for layer `il` and `n` decode rows (Contract S1: never in
@@ -1349,7 +1361,7 @@ protected:
     bool runs(int il) const { return il >= lo_ && (il < hi_ || hi_ == n_layer_); }
     size_t card_raw_state_bytes() const { return state_n_ * sizeof(float) + extra_bytes(); }
     size_t card_state_data_bytes() const {
-        return state_n_ * (checkpoint_bf16() ? sizeof(uint16_t) : sizeof(float));
+        return checkpoint_state_data_bytes(state_n_, opt_.checkpoint_dtype);
     }
     size_t card_state_bytes() const { return card_state_data_bytes() + extra_bytes(); }
     /// Non-Metal host heap caches owned by this architecture (e.g. Qwen4 PleReader row cache) that count toward
@@ -1798,6 +1810,8 @@ protected:
         uint64_t reclaimable_bytes = 0;
         uint64_t swap_used_bytes = 0;
         bool valid = false;
+        uint32_t pressure_level = 0;   // macOS kern.memorystatus_vm_pressure_level: 0=unknown, 1=normal, 2=warn, 4=critical
+        uint64_t swapout_bytes = 0;    // cumulative vm_statistics64.swapouts * page_size
     };
     static uint64_t metal_system_ram_bytes();
     static std::optional<uint64_t> metal_small_ram_avail_from_vm(
@@ -1806,11 +1820,14 @@ protected:
         uint64_t wired_bytes,
         uint64_t reclaimable_bytes,
         uint64_t compressor_bytes = 0,
-        uint64_t swap_used_bytes = 0);
+        uint64_t swap_used_bytes = 0,
+        uint32_t pressure_level = 0);
     static size_t metal_small_ram_cap_for(uint64_t total_ram, uint64_t swap_used_bytes,
-                                          bool swap_growing = false) noexcept;
+                                          bool swap_growing = false,
+                                          uint32_t pressure_level = 0) noexcept;
     static bool metal_swap_is_growing(const MetalVmStats& vm, uint64_t prev_swap_bytes,
-                                      uint64_t low_swap_bytes) noexcept;
+                                      uint64_t low_swap_bytes,
+                                      uint64_t prev_swapout_bytes = UINT64_MAX) noexcept;
     static bool metal_pool_reseed_allowed(
         bool rekeep_backed_off,
         size_t avail_bytes,
@@ -1819,7 +1836,8 @@ protected:
         const MetalVmStats& vm,
         uint64_t prev_swap_bytes,
         uint64_t low_swap_bytes,
-        const char** reason_out = nullptr) noexcept;
+        const char** reason_out = nullptr,
+        uint64_t prev_swapout_bytes = UINT64_MAX) noexcept;
     virtual MetalVmStats metal_vm_stats() const;
     bool metal_predict_partial_cache() const;
     virtual std::optional<uint64_t> metal_host_available() const;
@@ -1844,6 +1862,7 @@ protected:
     unsigned metal_growth_samples_ = 0;
     uint64_t metal_swap_prev_bytes_ = UINT64_MAX;
     uint64_t metal_swap_low_bytes_ = UINT64_MAX;
+    uint64_t metal_swapout_prev_bytes_ = UINT64_MAX;
     bool metal_host_warning_ = false;
     bool metal_small_cap_logged_ = false;
     int metal_whole_chunk_ = 0;
@@ -1887,11 +1906,15 @@ protected:
         float share = 0.25f;
         int min_rows = 24;
         bool fp32 = false;
+        int disk_exp_cap = 16;
+        int max_req_tokens = 1024;
     };
     static bool metal_cpu_has_sme();
     static SmePrefillEnv parse_sme_prefill_env(const char* en, bool has_sme,
                                                const char* sh, const char* mr, const char* f32,
-                                               const char* lng = nullptr);
+                                               const char* lng = nullptr,
+                                               const char* disk_cap = nullptr,
+                                               const char* max_req = nullptr);
     static SmePrefillEnv read_sme_prefill_env();
     bool sme_prefill_eligible_for(const SmePrefillEnv& cfg, int n, bool pbias, bool ahead,
                                   int gu_type, int u_type, int d_type) const noexcept;

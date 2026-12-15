@@ -9445,7 +9445,9 @@ std::string Qwen4::row_format_tag() const {
     const BasinKvPool* pool = basinkv_of(0);
     const BasinHostQuant hq = pool ? pool->config().host_quant : basinkv_parse_host_quant(opt_.basinkv_kv_quant);
     const uint64_t seed = pool ? pool->config().wht_seed : BasinKvConfig{}.wht_seed;
-    return "basinkv:packed:v1:" + std::string(basinkv_host_quant_name(hq)) + ":seed=" + std::to_string(seed);
+    std::string tag = "basinkv:packed:v1:" + std::string(basinkv_host_quant_name(hq)) + ":seed=" + std::to_string(seed);
+    if (basinkv_qsa_on() && idx_dim_ > 0 && (idx_dim_ % 32 == 0)) tag += ":idxq8";
+    return tag;
 }
 
 size_t Qwen4::card_row_bytes() const {
@@ -9453,7 +9455,10 @@ size_t Qwen4::card_row_bytes() const {
         const BasinKvPool* pool = basinkv_of(0);
         const BasinHostQuant hq = pool ? pool->config().host_quant : basinkv_parse_host_quant(opt_.basinkv_kv_quant);
         const size_t kv_b = (size_t) n_attn_slots_ * basinkv_packed_row_bytes(n_kv_, head_dim_, hq);
-        const size_t idx_b = basinkv_qsa_on() ? (size_t) n_qsa_slots_ * (size_t) idx_dim_ * sizeof(float) : 0;
+        const size_t idx_key_b = (idx_dim_ > 0 && (idx_dim_ % 32 == 0))
+                                     ? checkpoint_state_data_bytes((size_t) idx_dim_, CheckpointDtype::kQ8_0)
+                                     : (size_t) idx_dim_ * sizeof(float);
+        const size_t idx_b = basinkv_qsa_on() ? (size_t) n_qsa_slots_ * idx_key_b : 0;
         return kv_b + idx_b;
     }
     size_t kv_b = 0;
@@ -9552,7 +9557,10 @@ void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
     }
 
     // Save QSA pooled indexer keys at the row index that completes each block.
-    const size_t key_b = (size_t) idx_dim_ * sizeof(float);
+    const bool idx_q8 = basinkv_on() && basinkv_qsa_on() && idx_dim_ > 0 && (idx_dim_ % 32 == 0);
+    const size_t f32_key_b = (size_t) idx_dim_ * sizeof(float);
+    const size_t key_b = idx_q8 ? checkpoint_state_data_bytes((size_t) idx_dim_, CheckpointDtype::kQ8_0) : f32_key_b;
+    std::vector<float> idx_stage;
     for (const CacheSlot& S : slots_) {
         const Block& B = blocks_[(size_t) S.il];
         if (!S.idx_pool || B.idx_block <= 0) continue;
@@ -9561,9 +9569,22 @@ void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
         const int64_t b1 = (first + n) / r;
         std::memset(dst, 0, (size_t) n * key_b);
         if (b1 > b0) {
-            copy_rows_2d(dst + (size_t) (b0 * r + r - 1 - first) * key_b, (size_t) r * key_b,
-                         (const uint8_t*) S.idx_pool + (size_t) b0 * key_b, key_b, key_b, (size_t) (b1 - b0),
-                         cudaMemcpyDeviceToHost, "save idx_pool");
+            if (idx_q8) {
+                const size_t nb = (size_t) (b1 - b0);
+                idx_stage.resize(nb * (size_t) idx_dim_);
+                ck(cudaMemcpy(idx_stage.data(), (const uint8_t*) S.idx_pool + (size_t) b0 * f32_key_b,
+                              nb * f32_key_b, cudaMemcpyDeviceToHost),
+                   "save idx_pool");
+                for (size_t bi = 0; bi < nb; ++bi) {
+                    const size_t row_idx = (size_t) ((b0 + (int64_t) bi) * r + r - 1 - first);
+                    pack_q8_0_bf16_floats(idx_stage.data() + bi * (size_t) idx_dim_, dst + row_idx * key_b,
+                                          (size_t) idx_dim_);
+                }
+            } else {
+                copy_rows_2d(dst + (size_t) (b0 * r + r - 1 - first) * key_b, (size_t) r * key_b,
+                             (const uint8_t*) S.idx_pool + (size_t) b0 * key_b, key_b, key_b, (size_t) (b1 - b0),
+                             cudaMemcpyDeviceToHost, "save idx_pool");
+            }
         }
         dst += (size_t) n * key_b;
     }
@@ -9665,7 +9686,10 @@ void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int6
         }
     }
 
-    const size_t key_b = (size_t) idx_dim_ * sizeof(float);
+    const bool idx_q8 = basinkv_on() && basinkv_qsa_on() && idx_dim_ > 0 && (idx_dim_ % 32 == 0);
+    const size_t f32_key_b = (size_t) idx_dim_ * sizeof(float);
+    const size_t key_b = idx_q8 ? checkpoint_state_data_bytes((size_t) idx_dim_, CheckpointDtype::kQ8_0) : f32_key_b;
+    std::vector<float> idx_stage;
     for (const CacheSlot& S : slots_) {
         const Block& B = blocks_[(size_t) S.il];
         if (!S.idx_pool || B.idx_block <= 0) continue;
@@ -9673,9 +9697,22 @@ void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int6
         const int64_t b0 = (first + r) / r - 1;
         const int64_t b1 = (first + n) / r;
         if (b1 > b0) {
-            copy_rows_2d((uint8_t*) S.idx_pool + (size_t) b0 * key_b, key_b,
-                         src + (size_t) (b0 * r + r - 1 - from) * key_b, (size_t) r * key_b,
-                         key_b, (size_t) (b1 - b0), cudaMemcpyHostToDevice, "load idx_pool");
+            if (idx_q8) {
+                const size_t nb = (size_t) (b1 - b0);
+                idx_stage.resize(nb * (size_t) idx_dim_);
+                for (size_t bi = 0; bi < nb; ++bi) {
+                    const size_t row_idx = (size_t) ((b0 + (int64_t) bi) * r + r - 1 - from);
+                    unpack_q8_0_bf16_floats(src + row_idx * key_b, idx_stage.data() + bi * (size_t) idx_dim_,
+                                            (size_t) idx_dim_);
+                }
+                ck(cudaMemcpy((uint8_t*) S.idx_pool + (size_t) b0 * f32_key_b, idx_stage.data(), nb * f32_key_b,
+                              cudaMemcpyHostToDevice),
+                   "load idx_pool");
+            } else {
+                copy_rows_2d((uint8_t*) S.idx_pool + (size_t) b0 * key_b, key_b,
+                             src + (size_t) (b0 * r + r - 1 - from) * key_b, (size_t) r * key_b,
+                             key_b, (size_t) (b1 - b0), cudaMemcpyHostToDevice, "load idx_pool");
+            }
         }
         src += (size_t) count * key_b;
     }

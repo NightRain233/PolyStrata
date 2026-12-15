@@ -156,6 +156,10 @@ bool parse_checkpoint_dtype(const std::string& raw, CheckpointDtype& out) {
         out = CheckpointDtype::kBF16;
         return true;
     }
+    if (s == "q8_0" || s == "q8") {
+        out = CheckpointDtype::kQ8_0;
+        return true;
+    }
     return false;
 }
 
@@ -964,15 +968,17 @@ struct Session {
                         if (!put(payload.tokens.data(), payload.tokens.size() * sizeof(int32_t))) return false;
                         const size_t state_b = (size_t) payload.head.state_bytes;
                         for (const auto& m : payload.marks) {
-                            if (!m.pin || m.pin.bytes() < state_b) return false;
-                            if (!put(&m.pos, sizeof(m.pos)) || !put(m.pin.data(), state_b)) return false;
+                            strata::poly::Spill::ReadPin pin(m.blob);
+                            if (!pin || pin.bytes() < state_b) return false;
+                            if (!put(&m.pos, sizeof(m.pos)) || !put(pin.data(), state_b)) return false;
                         }
                         for (const auto& rs : payload.row_segs)
                             if (!put(&rs.desc, sizeof(rs.desc))) return false;
                         for (const auto& rs : payload.row_segs) {
                             if (rs.byte_len > 0) {
-                                if (!rs.pin || rs.pin.bytes() < rs.byte_len) return false;
-                                if (!put(rs.pin.data(), rs.byte_len)) return false;
+                                strata::poly::Spill::ReadPin pin(rs.blob);
+                                if (!pin || pin.bytes() < rs.byte_len) return false;
+                                if (!put(pin.data(), rs.byte_len)) return false;
                             }
                         }
                         return true;
@@ -1011,6 +1017,7 @@ struct Session {
                 job.final_path = final_path;
                 job.final_utf8 = final_utf8;
                 job.pinned_bytes = pinned_bytes;
+                job.heap_bytes = payload.heap_bytes;
                 job.protected_paths = std::move(prot);
                 job.payload = std::move(payload);
                 const auto er = cd_writer->enqueue(std::move(job));
@@ -1058,6 +1065,7 @@ struct Session {
                 cd_writer->wait_for_key({cd_binds, key});
             };
             o.pending_disk_conv_bytes = [cd_writer]() { return cd_writer->pending_bytes(); };
+            o.pending_disk_conv_heap_bytes = [cd_writer]() { return cd_writer->pending_heap_bytes(); };
             o.load_disk_conv = [&e, cd_writer, cd_binds](
                                    const std::string& path_str, const std::vector<int32_t>& expected_seq,
                                    int64_t need, const strata::poly::DiskConvCommitFn& commit) {
@@ -2229,7 +2237,8 @@ uint64_t session_binds(const Engine& engine) {
     b.u64("state", engine.state_bytes());
     if (const std::string tag = engine.row_format_tag(); !tag.empty())
         b.str("row_fmt", tag);
-    if (engine.checkpoint_bf16()) b.str("ckpt_dtype", "bf16");
+    if (engine.checkpoint_packed())
+        b.str("ckpt_dtype", strata::poly::checkpoint_dtype_name(engine.checkpoint_dtype()));
     return b.digest();
 }
 
@@ -2848,9 +2857,9 @@ void save_shared_prefix_file(Session& ss, int64_t at, const std::vector<int32_t>
     job.payload.body_bytes = snap.body_bytes;
     job.payload.tokens = std::move(snap.tokens);
     job.payload.marks.reserve(snap.marks.size());
-    for (auto& m : snap.marks) job.payload.marks.push_back({m.pos, std::move(m.pin)});
+    for (auto& m : snap.marks) job.payload.marks.push_back({m.pos, std::move(m.blob)});
     job.payload.row_slices.reserve(snap.row_slices.size());
-    for (auto& rs : snap.row_slices) job.payload.row_slices.push_back({std::move(rs.pin), rs.byte_offset, rs.byte_len});
+    for (auto& rs : snap.row_slices) job.payload.row_slices.push_back({std::move(rs.blob), rs.byte_offset, rs.byte_len});
     job.payload.copied_rows = std::move(snap.copied_rows);
     for (const std::string& p : ss.kept.auto_prefix_disk_paths()) job.protected_paths.push_back(session_path(p));
     job.prune_fn = [](const fs::path& d, uint64_t b, int slots, const std::vector<fs::path>& prot) {
@@ -3116,7 +3125,7 @@ int serve(Session& ss) {
     if (!ss.shared_prefix_dir.empty()) load_shared_prefix_dir(ss);
     engine.trim();
     const bool extra_conv_info =
-        engine.checkpoint_bf16() || ss.flags.o.park_checkpoints > 0 || !ss.conv_cache_dir.empty();
+        engine.checkpoint_packed() || ss.flags.o.park_checkpoints > 0 || !ss.conv_cache_dir.empty();
     const int total_experts = engine.total_experts();
     const int cached_experts = engine.cached_experts();
     std::printf("INFO context=%d expert_slots=%d experts=%d all_cached=%d expert_cache_mib=%lld pool_workers=%d conversation_cache_mib=%lld "
@@ -5379,8 +5388,9 @@ void usage() {
                  "                         also STRATA_POLY_CONV_DISK_MIN_TOKENS)\n"
                  "  --conversation-cache-prefault-mib N opt-in prefaulted host buffer pool in MiB for async disk parking\n"
                  "                         (default 0 = off; also STRATA_POLY_CONV_PREFAULT_MIB)\n"
-                 "  --checkpoint-dtype FMT host checkpoint recurrent-state dtype: f32 (default, byte-identical) or\n"
-                 "                         bf16 (halves checkpoint RAM; lossy 7-bit mantissa for recurrent state,\n"
+                 "  --checkpoint-dtype FMT host checkpoint recurrent-state dtype: f32 (default, byte-identical),\n"
+                 "                         bf16 (halves checkpoint RAM; lossy 7-bit mantissa), or q8_0 (~3.8x\n"
+                 "                         smaller checkpoint RAM; symmetric INT8 per 32 floats + BF16 scale;\n"
                  "                         extra state bytes preserved verbatim)\n"
                  "  --park-checkpoints N   non-shared checkpoints kept per parked conversation (default 0 = keep all;\n"
                  "                         valid 0 or 2..64; always preserves tip, last turn, and shared prefixes)\n"
@@ -5473,6 +5483,9 @@ void usage() {
                  "  --prefill-skip-weight F opt-in prefill tail-cold pruning threshold in [0, 1) (default -1:\n"
                  "                         inherit --skip-weight only while --prefill-cache-bias is active; 0: off;\n"
                  "                         >0: prune cold rank >= 2 on all batched prefills)\n"
+                 "  --prefill-cold-min-weight F opt-in batch-aggregate cold-expert pruning threshold in [0, 16]\n"
+                 "                         for short prefills while --prefill-cache-bias is active (default 0 = off;\n"
+                 "                         STRATA_POLY_PREFILL_COLD_MIN_WEIGHT=F fallback when CLI flag not set)\n"
                  "  --gpu-skip-weight F    opt-in GPU-native pruning: drop experts whose normalized routing weight\n"
                  "                         is under F (subject to --gpu-skip-min; range [0, 1), default 0 = off;\n"
                  "                         STRATA_GPU_SKIP_WEIGHT=F overrides)\n"
@@ -6041,6 +6054,19 @@ int main(int argc, char** argv) {
             }
             o.prefill_skip_weight = x;
         }
+        else if (a == "--prefill-cold-min-weight") {
+            const char* raw = val();
+            char* end = nullptr;
+            const float x = std::strtof(raw, &end);
+            if (end == raw || *end != '\0' || !std::isfinite(x) || x < 0.f || x > 16.f) {
+                std::fprintf(stderr,
+                             "strata-poly: --prefill-cold-min-weight %s: expected a finite number in [0, 16]\n",
+                             raw);
+                return 2;
+            }
+            o.prefill_cold_min_weight = x;
+            o.prefill_cold_min_weight_set = true;
+        }
         else if (a == "--gpu-skip-weight") {
             const char* raw = val();
             char* end = nullptr;
@@ -6232,7 +6258,7 @@ int main(int argc, char** argv) {
             const char* raw = val();
             CheckpointDtype dt = CheckpointDtype::kF32;
             if (!parse_checkpoint_dtype(raw, dt)) {
-                std::fprintf(stderr, "strata-poly: --checkpoint-dtype %s: expected f32 or bf16\n", raw);
+                std::fprintf(stderr, "strata-poly: --checkpoint-dtype %s: expected f32, bf16, or q8_0\n", raw);
                 return 2;
             }
             o.checkpoint_dtype = dt;

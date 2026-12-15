@@ -123,19 +123,24 @@ public:
                                                      uint64_t wired,
                                                      uint64_t reclaim,
                                                      uint64_t comp = 0,
-                                                     uint64_t swap = 0) {
-        return metal_small_ram_avail_from_vm(file_backed, total, wired, reclaim, comp, swap);
+                                                     uint64_t swap = 0,
+                                                     uint32_t pressure_level = 0) {
+        return metal_small_ram_avail_from_vm(file_backed, total, wired, reclaim, comp, swap, pressure_level);
     }
-    static size_t eval_small_ram_cap_for(uint64_t total, uint64_t swap, bool growing = true) {
-        return metal_small_ram_cap_for(total, swap, growing);
+    static size_t eval_small_ram_cap_for(uint64_t total, uint64_t swap, bool growing = true,
+                                         uint32_t pressure_level = 0) {
+        return metal_small_ram_cap_for(total, swap, growing, pressure_level);
     }
-    static bool eval_swap_is_growing(const MetalVmStats& vm, uint64_t prev_swap, uint64_t low_swap) {
-        return metal_swap_is_growing(vm, prev_swap, low_swap);
+    static bool eval_swap_is_growing(const MetalVmStats& vm, uint64_t prev_swap, uint64_t low_swap,
+                                     uint64_t prev_swapout = UINT64_MAX) {
+        return metal_swap_is_growing(vm, prev_swap, low_swap, prev_swapout);
     }
     static bool eval_pool_reseed_allowed(bool backed_off, size_t avail, size_t min_free, uint64_t total_ram,
                                          const MetalVmStats& vm, uint64_t prev_swap, uint64_t low_swap,
-                                         const char** reason_out = nullptr) {
-        return metal_pool_reseed_allowed(backed_off, avail, min_free, total_ram, vm, prev_swap, low_swap, reason_out);
+                                         const char** reason_out = nullptr,
+                                         uint64_t prev_swapout = UINT64_MAX) {
+        return metal_pool_reseed_allowed(backed_off, avail, min_free, total_ram, vm, prev_swap, low_swap, reason_out,
+                                         prev_swapout);
     }
     static int eval_adaptive_swap_cap(int base_cap, std::optional<uint64_t> avail_bytes,
                                       uint64_t min_free_bytes, int in_flight) {
@@ -182,12 +187,14 @@ public:
         for (size_t i = 0; i < n_slots; ++i) pool_state_[i].store(0, std::memory_order_relaxed);
         if (!workers_) workers_ = std::make_shared<strata::poly::Workers>(1);
     }
-    void set_swap_baseline(uint64_t prev_swap, uint64_t low_swap) {
+    void set_swap_baseline(uint64_t prev_swap, uint64_t low_swap, uint64_t prev_swapout = UINT64_MAX) {
         metal_swap_prev_bytes_ = prev_swap;
         metal_swap_low_bytes_ = low_swap;
+        metal_swapout_prev_bytes_ = prev_swapout;
     }
     uint64_t swap_prev() const { return metal_swap_prev_bytes_; }
     uint64_t swap_low() const { return metal_swap_low_bytes_; }
+    uint64_t swapout_prev() const { return metal_swapout_prev_bytes_; }
     bool rekeep_backed_off_flag() const { return rekeep_backed_off_; }
     size_t last_reseed_fills() const { return last_pool_reseed_fills_; }
     size_t last_reseed_bytes() const { return last_pool_reseed_bytes_; }
@@ -4039,6 +4046,239 @@ int main() {
             require(MemoryEngine::eval_adaptive_swap_cap(16, 4096 * kMiB, 1024 * kMiB, 0) == 16, "above soft_hi keeps base_cap");
             require(MemoryEngine::eval_adaptive_swap_cap(16, std::nullopt, 1024 * kMiB, 0) == 8, "unknown avail caps at 8");
             require(MemoryEngine::eval_adaptive_swap_cap(16, 4096 * kMiB, UINT64_MAX - 10, 0) == 0, "overflow-safe min_free must not wrap");
+
+            // 6. Pressure-aware static-swap budgeting on <= 24 GiB Metal Macs (XNU pressure_level + swapout thrash).
+            //    NORMAL (1) and steady-state WARN (2) share the 12 GiB calm ceiling when vm.valid && !swap_growing;
+            //    CRITICAL (4) is an immediate emergency even when !vm.valid; !vm.valid under 1/2 fails closed to 6.5 GiB.
+            {
+                constexpr uint64_t swap_8_5g = uint64_t(17) << 29;   // 8.5 GiB
+                constexpr uint64_t swap_12g = uint64_t(12) << 30;    // 12 GiB
+
+                // 6a. metal_small_ram_avail_from_vm with pressure_level.
+                for (const uint32_t calm_lvl : {1u, 2u}) {
+                    const auto p_calm_85 = MemoryEngine::eval_small_ram_vm(
+                        800 * kMiB, total16, 2 * kGiB, 5 * kGiB, 2 * kGiB, swap_8_5g, calm_lvl);
+                    require(p_calm_85 && *p_calm_85 == 5 * kGiB,
+                            "NORMAL/WARN pressure with 8.5 GiB calm swap and healthy wired+comp should return reclaimable");
+                    const auto p_calm_12 = MemoryEngine::eval_small_ram_vm(
+                        800 * kMiB, total16, 2 * kGiB, 5 * kGiB, 2 * kGiB, swap_12g, calm_lvl);
+                    require(p_calm_12 && *p_calm_12 == 800 * kMiB,
+                            "NORMAL/WARN pressure with 12 GiB swap must fall back to conservative file-backed avail");
+                }
+                for (const uint64_t low_sw : {uint64_t(0), 2 * kGiB}) {
+                    const auto p_crit = MemoryEngine::eval_small_ram_vm(
+                        800 * kMiB, total16, 2 * kGiB, 5 * kGiB, 2 * kGiB, low_sw, /*pressure_level=*/4);
+                    require(p_crit && *p_crit == 800 * kMiB,
+                            "CRITICAL pressure must fall back to conservative file-backed avail even at low swap");
+                }
+
+                // 6b. metal_small_ram_cap_for with pressure_level.
+                for (const uint32_t calm_lvl : {1u, 2u}) {
+                    require(MemoryEngine::eval_small_ram_cap_for(total16, 2 * kGiB, false, calm_lvl) == cap16,
+                            "NORMAL/WARN pressure at 2 GiB calm swap should keep full 48% cap");
+                    require(MemoryEngine::eval_small_ram_cap_for(total16, swap_8_5g, false, calm_lvl) == cap16 - 1024 * kMiB,
+                            "NORMAL/WARN pressure with calm 8.5 GiB swap should trim gently by 1024 MiB");
+                    require(MemoryEngine::eval_small_ram_cap_for(total16, swap_12g, false, calm_lvl) == cap16 - 2 * kGiB,
+                            "NORMAL/WARN pressure with 12 GiB swap must enforce aggressive -2 GiB trim");
+                    require(MemoryEngine::eval_small_ram_cap_for(total16, swap_8_5g, true, calm_lvl) == cap16 - 2 * kGiB,
+                            "NORMAL/WARN pressure with growing swap/swapout must enforce aggressive -2 GiB trim");
+                }
+                require(MemoryEngine::eval_small_ram_cap_for(total16, 0, false, 4) == cap16 - 1 * kGiB,
+                        "CRITICAL pressure at 0 swap must trim by 1 GiB");
+                require(MemoryEngine::eval_small_ram_cap_for(total16, 2 * kGiB, false, 4) == cap16 - 1 * kGiB,
+                        "CRITICAL pressure at 2 GiB swap must trim by 1 GiB");
+                require(MemoryEngine::eval_small_ram_cap_for(total16, 5 * kGiB, false, 4) == cap16 - 2 * kGiB,
+                        "CRITICAL pressure at 5 GiB swap must trim by 2 GiB");
+
+                // metal_small_ram_cap() honors vm.pressure_level (1 or 2 -> gentle -1 GiB when valid; 4 -> emergency).
+                MemoryEngine cap_eng;
+                cap_eng.total_ram = total16;
+                for (const uint32_t calm_lvl : {1u, 2u}) {
+                    cap_eng.mock_vm_stats = {2 * kGiB, 2 * kGiB, 5 * kGiB, swap_8_5g, true, calm_lvl, 0};
+                    require(cap_eng.small_cap() == cap16 - 1024 * kMiB,
+                            "metal_small_ram_cap() must use gentle -1 GiB trim for calm 8.5 GiB swap under NORMAL/WARN");
+                }
+                cap_eng.mock_vm_stats = {0, 0, 0, 2 * kGiB, /*valid=*/false, /*pressure_level=*/4, 0};
+                require(cap_eng.small_cap() == cap16 - 1 * kGiB,
+                        "metal_small_ram_cap() must trigger CRITICAL trim even when !vm.valid");
+
+                // 6c. metal_swap_is_growing() active swapout_bytes thrash detection & overflow safety.
+                const MemoryEngine::MetalVmStats vm_thrash{
+                    2 * kGiB, 2 * kGiB, 5 * kGiB, 8 * kGiB, true, 2, 500 * kMiB + 33 * kMiB};
+                require(MemoryEngine::eval_swap_is_growing(vm_thrash, 8 * kGiB, 8 * kGiB, 500 * kMiB),
+                        "WARN with flat 8 GiB swap +33 MiB swapout jump must detect thrashing");
+                const MemoryEngine::MetalVmStats vm_mild_so{
+                    2 * kGiB, 2 * kGiB, 5 * kGiB, 8 * kGiB, true, 2, 500 * kMiB + 16 * kMiB};
+                require(!MemoryEngine::eval_swap_is_growing(vm_mild_so, 8 * kGiB, 8 * kGiB, 500 * kMiB),
+                        "flat 8 GiB swap with +16 MiB swapout must not trigger thrashing");
+                const MemoryEngine::MetalVmStats vm_so_ovf{
+                    2 * kGiB, 2 * kGiB, 5 * kGiB, 8 * kGiB, true, 1, UINT64_MAX - 16};
+                require(!MemoryEngine::eval_swap_is_growing(vm_so_ovf, 8 * kGiB, 8 * kGiB, UINT64_MAX - 8),
+                        "overflow-safe swapout growth check must not wrap when prev > cur");
+                require(!MemoryEngine::eval_swap_is_growing(vm_so_ovf, 8 * kGiB, 8 * kGiB, UINT64_MAX),
+                        "unset prev_swapout (UINT64_MAX) must not trigger thrashing");
+
+                // 6d. metal_pool_reseed_allowed() + rekeep()/pool_reseed() E2E under pressure_level & swapout.
+                const char* preason = nullptr;
+                for (const uint32_t calm_lvl : {1u, 2u}) {
+                    const MemoryEngine::MetalVmStats vm_calm_85{
+                        2 * kGiB, 2 * kGiB, 5 * kGiB, swap_8_5g, true, calm_lvl, 100 * kMiB};
+                    require(MemoryEngine::eval_pool_reseed_allowed(
+                                false, 2 * kGiB, 1280 * kMiB, total16, vm_calm_85, swap_8_5g, swap_8_5g,
+                                &preason, 100 * kMiB) && !preason,
+                            "NORMAL/WARN pressure + calm 8.5 GiB swap + flat swapout must allow pool_reseed");
+
+                    const MemoryEngine::MetalVmStats vm_calm_12{
+                        2 * kGiB, 2 * kGiB, 5 * kGiB, swap_12g, true, calm_lvl, 100 * kMiB};
+                    require(!MemoryEngine::eval_pool_reseed_allowed(
+                                false, 2 * kGiB, 1280 * kMiB, total16, vm_calm_12, swap_12g, swap_12g,
+                                &preason, 100 * kMiB) && std::strcmp(preason, "swap>=12GiB") == 0,
+                            "NORMAL/WARN pressure + 12 GiB swap must deny with swap>=12GiB");
+
+                    // !vm.valid with pressure_level == 1 or 2 must fail closed to 6.5 GiB ceiling.
+                    const MemoryEngine::MetalVmStats vm_calm_invalid{
+                        0, 0, 0, swap_8_5g, /*valid=*/false, calm_lvl, 0};
+                    require(!MemoryEngine::eval_pool_reseed_allowed(
+                                false, 2 * kGiB, 1280 * kMiB, total16, vm_calm_invalid, swap_8_5g, swap_8_5g,
+                                &preason, 0) && std::strcmp(preason, "swap>=6.5GiB") == 0,
+                            "NORMAL/WARN pressure with !vm.valid must stay at conservative 6.5 GiB ceiling (deny 8.5 GiB)");
+                    cap_eng.mock_vm_stats = vm_calm_invalid;
+                    require(cap_eng.small_cap() == cap16 - 2 * kGiB,
+                            "metal_small_ram_cap() must fail closed to -2 GiB trim when !vm.valid under NORMAL/WARN");
+                }
+
+                // CRITICAL (4) denies with vm-pressure whether vm.valid is true or false.
+                const MemoryEngine::MetalVmStats vm_crit_reseed{
+                    2 * kGiB, 2 * kGiB, 5 * kGiB, 2 * kGiB, true, 4, 100 * kMiB};
+                require(!MemoryEngine::eval_pool_reseed_allowed(
+                            false, 2 * kGiB, 1280 * kMiB, total16, vm_crit_reseed, 2 * kGiB, 2 * kGiB,
+                            &preason, 100 * kMiB) && std::strcmp(preason, "vm-pressure") == 0,
+                        "CRITICAL pressure must deny with vm-pressure");
+
+                const MemoryEngine::MetalVmStats vm_crit_invalid{
+                    0, 0, 0, 0, /*valid=*/false, /*pressure_level=*/4, 0};
+                require(!MemoryEngine::eval_pool_reseed_allowed(
+                            false, 2 * kGiB, 1280 * kMiB, total16, vm_crit_invalid, 0, 0,
+                            &preason, 0) && std::strcmp(preason, "vm-pressure") == 0,
+                        "CRITICAL pressure with !vm.valid must still deny with vm-pressure");
+
+                // WARN (2) WITH active swapout_bytes jump (+33 MiB) triggers swap-growing deny.
+                const MemoryEngine::MetalVmStats vm_warn_so_jump{
+                    2 * kGiB, 2 * kGiB, 5 * kGiB, swap_8_5g, true, 2, 133 * kMiB};
+                require(!MemoryEngine::eval_pool_reseed_allowed(
+                            false, 2 * kGiB, 1280 * kMiB, total16, vm_warn_so_jump, swap_8_5g, swap_8_5g,
+                            &preason, 100 * kMiB) && std::strcmp(preason, "swap-growing") == 0,
+                        "WARN + flat 8.5 GiB swap + swapout jump > 32 MiB must deny with swap-growing");
+
+                // E2E rekeep() + pool_reseed(): calm 8.5 GiB under WARN (2) allows both and leaves baselines untouched.
+                MemoryEngine prs;
+                prs.total_ram = total16;
+                prs.setup_bounded_reseed_pool(1280 * kMiB, 4, size_t(1) << 20);
+                prs.set_swap_baseline(swap_8_5g, swap_8_5g, 100 * kMiB);
+                prs.host = 850 * kMiB;
+                prs.small_host = 4000 * kMiB;
+                prs.mock_vm_stats = {2600 * kMiB, 1900 * kMiB, 5 * kGiB, swap_8_5g, true, 2, 100 * kMiB};
+                prs.call_rekeep();
+                require(!prs.rekeep_backed_off_flag(),
+                        "rekeep() must allow calm 8.5 GiB swap under steady-state WARN pressure");
+                require(prs.swap_prev() == swap_8_5g && prs.swap_low() == swap_8_5g &&
+                            prs.swapout_prev() == 100 * kMiB,
+                        "rekeep() must not mutate swap or swapout baseline");
+                prs.call_pool_reseed();
+                require(prs.reseed_skips() == 0 && prs.last_reseed_fills() == 4 &&
+                            prs.swapout_prev() == 100 * kMiB,
+                        "pool_reseed() must succeed under steady-state WARN calm 8.5 GiB swap and preserve swapout_prev");
+
+                // E2E CRITICAL (4) pressure denies rekeep() and skips pool_reseed() (both via backoff and directly).
+                prs.set_reseed_fixture(1280 * kMiB, 4096);
+                prs.mock_vm_stats = {2600 * kMiB, 1900 * kMiB, 5 * kGiB, 2 * kGiB, true, 4, 100 * kMiB};
+                prs.call_rekeep();
+                require(prs.rekeep_backed_off_flag() && prs.swapout_prev() == 100 * kMiB,
+                        "rekeep() must back off under CRITICAL pressure without mutating swapout_prev");
+                prs.call_pool_reseed();
+                require(prs.reseed_skips() == 1 && prs.swapout_prev() == 100 * kMiB,
+                        "pool_reseed() must skip after CRITICAL rekeep() backoff");
+                prs.set_reseed_fixture(1280 * kMiB, 4096);
+                prs.call_pool_reseed();
+                require(prs.reseed_skips() == 2 && prs.swapout_prev() == 100 * kMiB,
+                        "pool_reseed() must directly skip under CRITICAL pressure without mutating swapout_prev");
+
+                // E2E WARN (2) + active swapout jump (> 32 MiB) denies rekeep() and skips pool_reseed().
+                prs.set_reseed_fixture(1280 * kMiB, 4096);
+                prs.mock_vm_stats = {2600 * kMiB, 1900 * kMiB, 5 * kGiB, swap_8_5g, true, 2, 133 * kMiB};
+                prs.call_rekeep();
+                require(prs.rekeep_backed_off_flag() && prs.swapout_prev() == 100 * kMiB,
+                        "rekeep() must back off on WARN + swapout jump without mutating swapout_prev");
+                prs.call_pool_reseed();
+                require(prs.reseed_skips() == 3 && prs.swapout_prev() == 100 * kMiB,
+                        "pool_reseed() must skip after swapout-jump rekeep() backoff");
+                prs.set_reseed_fixture(1280 * kMiB, 4096);
+                prs.call_pool_reseed();
+                require(prs.reseed_skips() == 4 && prs.swapout_prev() == 100 * kMiB,
+                        "pool_reseed() must directly skip on WARN + swapout jump without mutating swapout_prev");
+
+                // 6e. metal_mind_memory() under NORMAL/WARN 8.5 GiB calm swap vs CRITICAL pressure vs swapout jump.
+                MemoryEngine pm;
+                pm.total_ram = total16;
+                pm.policy_fixture();
+                const size_t dense_b = 2200 * kMiB;
+                pm.set_cache_bytes(2000 * kMiB);
+                pm.mock_metal_used = dense_b + 2000 * kMiB;
+                pm.host = 8 * kGiB;
+                pm.small_host = 8 * kGiB;
+                pm.set_swap_baseline(swap_8_5g, swap_8_5g, 100 * kMiB);
+
+                // Steady-state WARN (2) + 8.5 GiB calm static swap + flat swapout: recovers on 2nd calm sample up to cap16 - 1 GiB.
+                pm.mock_vm_stats = {2500 * kMiB, 1500 * kMiB, 8 * kGiB, swap_8_5g, true, 2, 100 * kMiB};
+                require(!pm.mind() && pm.resizes == 0,
+                        "WARN 8.5 GiB calm swap must require 2 consecutive calm samples before growing");
+                const size_t expect_calm_target = (cap16 - 1024 * kMiB) - dense_b;
+                require(pm.mind() && pm.resizes == 1 && pm.resized_to == expect_calm_target,
+                        "WARN 8.5 GiB calm swap did not recover cache up to cap16 - 1 GiB");
+
+                // NORMAL (1) + 8.5 GiB calm static swap also recovers smoothly.
+                pm.set_cache_bytes(2000 * kMiB);
+                pm.mock_metal_used = dense_b + 2000 * kMiB;
+                pm.mock_vm_stats = {2500 * kMiB, 1500 * kMiB, 8 * kGiB, swap_8_5g, true, 1, 100 * kMiB};
+                require(!pm.mind() && pm.resizes == 1,
+                        "NORMAL 8.5 GiB calm swap must require 2 consecutive calm samples before growing");
+                require(pm.mind() && pm.resizes == 2 && pm.resized_to == expect_calm_target,
+                        "NORMAL 8.5 GiB calm swap did not recover cache up to cap16 - 1 GiB");
+
+                // WARN (2) + active swapout jump (+64 MiB/sample) with flat 8.5 GiB swap blocks growth & shrinks if above -2 GiB cap!
+                pm.set_cache_bytes(2000 * kMiB);
+                pm.mock_metal_used = dense_b + 2000 * kMiB;
+                pm.mock_vm_stats = {2500 * kMiB, 1500 * kMiB, 8 * kGiB, swap_8_5g, true, 2, 164 * kMiB};
+                require(!pm.mind() && pm.resizes == 2 && pm.swapout_prev() == 164 * kMiB,
+                        "WARN + active swapout jump must block cache growth and advance swapout_prev");
+                pm.mock_vm_stats = {2500 * kMiB, 1500 * kMiB, 8 * kGiB, swap_8_5g, true, 2, 228 * kMiB};
+                require(!pm.mind() && pm.resizes == 2 && pm.swapout_prev() == 228 * kMiB,
+                        "sustained WARN + swapout jump must keep blocking cache growth");
+
+                // CRITICAL (4) pressure blocks growth even with low 2 GiB swap and flat swapout (both valid & !valid).
+                pm.mock_vm_stats = {2500 * kMiB, 1500 * kMiB, 8 * kGiB, 2 * kGiB, true, 4, 228 * kMiB};
+                require(!pm.mind() && !pm.mind() && !pm.mind() && pm.resizes == 2,
+                        "CRITICAL pressure must block cache growth even at low swap");
+                pm.mock_vm_stats = {0, 0, 0, 0, /*valid=*/false, /*pressure_level=*/4, 0};
+                require(!pm.mind() && !pm.mind() && !pm.mind() && pm.resizes == 2,
+                        "CRITICAL pressure with !vm.valid must block cache growth");
+
+                // CRITICAL (4) pressure shrinks cache when held exceeds the CRITICAL-trimmed cap by >= 512 MiB.
+                pm.set_cache_bytes(cap16 - dense_b);
+                pm.mock_metal_used = cap16;
+                pm.mock_vm_stats = {2500 * kMiB, 1500 * kMiB, 8 * kGiB, 2 * kGiB, true, 4, 228 * kMiB};
+                require(pm.mind() && pm.resizes == 3 && pm.resized_to == (cap16 - 1 * kGiB) - dense_b,
+                        "CRITICAL pressure must shrink cache down to CRITICAL-trimmed cap");
+
+                // !vm.valid && pressure_level in {1, 2} at 8.5 GiB swap must fail closed (block growth at 6.5 GiB ceiling).
+                for (const uint32_t calm_lvl : {1u, 2u}) {
+                    pm.set_cache_bytes(2000 * kMiB);
+                    pm.mock_metal_used = dense_b + 2000 * kMiB;
+                    pm.mock_vm_stats = {0, 0, 0, swap_8_5g, /*valid=*/false, calm_lvl, 0};
+                    require(!pm.mind() && !pm.mind() && !pm.mind() && pm.resizes == 3,
+                            "NORMAL/WARN pressure with !vm.valid must block growth at 8.5 GiB swap");
+                }
+            }
         }
         {
             // Metal partial-cache auto-window prediction and host-headroom clamping.

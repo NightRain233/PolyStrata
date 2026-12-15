@@ -40,6 +40,8 @@ public:
     void unpin_ram() const;
     bool is_pinned_ram() const;
     bool has_heap() const;
+    bool is_cold() const;
+    int read_pins() const;
 
     /// Reference-counted read pin: returns a pointer guaranteed valid (neither freed nor madvise-dropped by
     /// release() or Spill::write()) until the matching unpin_read() runs. Safe to read from a background thread.

@@ -2552,8 +2552,31 @@ constexpr uint64_t kMetalSwapPressureBytes = uint64_t(2) << 30;
 constexpr uint64_t kMetalSevereSwapBytes = uint64_t(4) << 30;
 constexpr uint64_t kMetalCalmSwapCeilingBytes = uint64_t(13) << 29;   // 6.5 GiB
 constexpr uint64_t kMetalCalmSwapMaxTrimBytes = uint64_t(768) << 20;
+constexpr uint64_t kMetalNormalPressureSwapCeilingBytes = uint64_t(12) << 30;   // 12 GiB calm static-swap ceiling under XNU NORMAL/WARN pressure
+constexpr uint64_t kMetalNormalCalmSwapMaxTrimBytes = uint64_t(1024) << 20;     // 1 GiB gentle trim in [6.5, 12) GiB under non-critical pressure
+constexpr uint64_t kMetalPressureCriticalMinTrimBytes = uint64_t(1024) << 20;   // 1 GiB min trim under XNU CRITICAL pressure
+constexpr uint32_t kMetalVmPressureNormal = 1;
+constexpr uint32_t kMetalVmPressureWarn = 2;
+constexpr uint32_t kMetalVmPressureCritical = 4;
 constexpr uint64_t kMetalSwapJumpBytes = uint64_t(32) << 20;
 constexpr uint64_t kMetalSwapCreepBytes = uint64_t(128) << 20;
+
+// On 16 GiB Macs with a ~7 GiB Metal working set, XNU routinely reports WARN (2) as normal steady-state
+// immediately after model load; only CRITICAL (4) (or active swapout/wired/compressor growth) is an emergency.
+constexpr bool metal_pressure_is_non_critical(uint32_t pressure_level) noexcept {
+    return pressure_level == kMetalVmPressureNormal || pressure_level == kMetalVmPressureWarn;
+}
+
+constexpr uint64_t metal_calm_swap_ceiling(uint32_t pressure_level) noexcept {
+    if (pressure_level >= kMetalVmPressureCritical) return 0;
+    if (metal_pressure_is_non_critical(pressure_level)) return kMetalNormalPressureSwapCeilingBytes;
+    return kMetalCalmSwapCeilingBytes;
+}
+
+constexpr uint32_t metal_effective_pressure(uint32_t pressure_level, bool valid) noexcept {
+    if (pressure_level >= kMetalVmPressureCritical) return pressure_level;
+    return valid ? pressure_level : 0u;
+}
 }
 
 uint64_t Engine::metal_system_ram_bytes() {
@@ -2574,35 +2597,49 @@ std::optional<uint64_t> Engine::metal_small_ram_avail_from_vm(
     uint64_t wired_bytes,
     uint64_t reclaimable_bytes,
     uint64_t compressor_bytes,
-    uint64_t swap_used_bytes) {
+    uint64_t swap_used_bytes,
+    uint32_t pressure_level) {
     if (!file_backed_avail || total_ram == 0) return file_backed_avail;
-    // Hard OOM / swap-thrash / external-GPU-pressure guard: wired alone > 55% (unpageable kernel/GPU pressure),
-    // wired + compressor > 65% (macOS routinely holds 35-55% in idle compressed pages on 16 GiB dev Macs),
-    // or swap >= 6.5 GiB (aligned with metal_small_ram_cap_for's calm-swap ceiling) falls back strictly to
-    // conservative file-backed availability; below that, `non_pinned` already deducts every wired and compressed byte.
+    // Hard OOM / swap-thrash / external-GPU-pressure guard: XNU CRITICAL memory pressure (4),
+    // wired alone > 55% (unpageable kernel/GPU pressure), wired + compressor > 65% (macOS routinely holds
+    // 35-55% in idle compressed pages on 16 GiB dev Macs), or swap >= pressure-aware calm ceiling (12 GiB
+    // under non-critical XNU NORMAL/WARN pressure, 6.5 GiB when pressure level is unknown) falls back strictly
+    // to conservative file-backed availability; below that, `non_pinned` already deducts every wired and compressed byte.
     const uint64_t wired_limit = (total_ram / 100) * 55 + ((total_ram % 100) * 55) / 100;
     const uint64_t pressure_limit = (total_ram / 100) * 65 + ((total_ram % 100) * 65) / 100;
     const uint64_t pinned_or_compressed =
         wired_bytes > UINT64_MAX - compressor_bytes ? UINT64_MAX : wired_bytes + compressor_bytes;
-    if (wired_bytes > wired_limit || pinned_or_compressed > pressure_limit ||
-        swap_used_bytes >= kMetalCalmSwapCeilingBytes)
+    if (pressure_level >= kMetalVmPressureCritical || wired_bytes > wired_limit ||
+        pinned_or_compressed > pressure_limit ||
+        swap_used_bytes >= metal_calm_swap_ceiling(pressure_level))
         return file_backed_avail;
     const uint64_t non_pinned = total_ram > pinned_or_compressed ? total_ram - pinned_or_compressed : 0;
     const uint64_t reclaim = std::min(reclaimable_bytes, non_pinned);
     return std::min(non_pinned, std::max(*file_backed_avail, reclaim));
 }
 
-size_t Engine::metal_small_ram_cap_for(uint64_t total_ram, uint64_t swap_used_bytes, bool swap_growing) noexcept {
+size_t Engine::metal_small_ram_cap_for(uint64_t total_ram, uint64_t swap_used_bytes, bool swap_growing,
+                                       uint32_t pressure_level) noexcept {
     if (total_ram == 0 || total_ram > kMetalSmallRamBytes) return SIZE_MAX;
     const size_t base = size_t((total_ram / 100) * 48 + ((total_ram % 100) * 48) / 100);
-    if (swap_used_bytes < kMetalSevereSwapBytes) return base;
     const size_t floor = size_t((total_ram / 100) * 30 + ((total_ram % 100) * 30) / 100);
-    // Calm static desktop swap in [4, 6.5) GiB (flat/falling): trim gently by up to 768 MiB so 16 GiB Macs
-    // retain ~3,900-4,100 VRAM experts (~95% decode hit) instead of slashing -2 GiB down to ~3,000 experts.
-    // Actively growing swap OR severe >= 6.5 GiB swap keeps the full aggressive 1..2 GiB trim down to 30%.
+    // Under XNU CRITICAL pressure (4), immediately trim >= 1 GiB (up to 2 GiB with high swap).
+    // Calm static desktop swap in [4, 6.5) GiB trims gently by up to 768 MiB; in [6.5, 12) GiB under non-critical
+    // XNU NORMAL/WARN pressure trims gently by 1 GiB so 16 GiB Macs with idle background swap retain VRAM experts.
+    // Actively growing swap/swapout OR swap at/above the calm ceiling keeps the aggressive 1..2 GiB trim.
     uint64_t trim = 0;
-    if (!swap_growing && swap_used_bytes < kMetalCalmSwapCeilingBytes) {
+    if (pressure_level >= kMetalVmPressureCritical) {
+        const uint64_t swap_trim = swap_used_bytes > (uint64_t(3) << 30)
+                                       ? std::min<uint64_t>(swap_used_bytes - (uint64_t(3) << 30), uint64_t(2) << 30)
+                                       : 0;
+        trim = std::max(kMetalPressureCriticalMinTrimBytes, swap_trim);
+    } else if (swap_used_bytes < kMetalSevereSwapBytes) {
+        return base;
+    } else if (!swap_growing && swap_used_bytes < kMetalCalmSwapCeilingBytes) {
         trim = std::min<uint64_t>((swap_used_bytes - kMetalSevereSwapBytes) / 2, kMetalCalmSwapMaxTrimBytes);
+    } else if (!swap_growing && metal_pressure_is_non_critical(pressure_level) &&
+               swap_used_bytes < kMetalNormalPressureSwapCeilingBytes) {
+        trim = kMetalNormalCalmSwapMaxTrimBytes;
     } else {
         trim = std::min<uint64_t>(swap_used_bytes - (uint64_t(3) << 30), uint64_t(2) << 30);
     }
@@ -2611,14 +2648,19 @@ size_t Engine::metal_small_ram_cap_for(uint64_t total_ram, uint64_t swap_used_by
 }
 
 bool Engine::metal_swap_is_growing(const MetalVmStats& vm, uint64_t prev_swap_bytes,
-                                   uint64_t low_swap_bytes) noexcept {
-    const bool has_prev = vm.valid && prev_swap_bytes != UINT64_MAX;
-    if (!has_prev || vm.swap_used_bytes < kMetalSwapPressureBytes) return false;
-    const bool jumped = vm.swap_used_bytes > prev_swap_bytes &&
-                        (vm.swap_used_bytes - prev_swap_bytes) > kMetalSwapJumpBytes;
-    const bool crept = low_swap_bytes != UINT64_MAX && vm.swap_used_bytes > low_swap_bytes &&
-                       (vm.swap_used_bytes - low_swap_bytes) > kMetalSwapCreepBytes;
-    return jumped || crept;
+                                   uint64_t low_swap_bytes, uint64_t prev_swapout_bytes) noexcept {
+    if (!vm.valid) return false;
+    bool jumped = false;
+    bool crept = false;
+    if (prev_swap_bytes != UINT64_MAX && vm.swap_used_bytes >= kMetalSwapPressureBytes) {
+        jumped = vm.swap_used_bytes > prev_swap_bytes &&
+                 (vm.swap_used_bytes - prev_swap_bytes) > kMetalSwapJumpBytes;
+        crept = low_swap_bytes != UINT64_MAX && vm.swap_used_bytes > low_swap_bytes &&
+                (vm.swap_used_bytes - low_swap_bytes) > kMetalSwapCreepBytes;
+    }
+    const bool thrashing = prev_swapout_bytes != UINT64_MAX && vm.swapout_bytes > prev_swapout_bytes &&
+                           (vm.swapout_bytes - prev_swapout_bytes) > kMetalSwapJumpBytes;
+    return jumped || crept || thrashing;
 }
 
 bool Engine::metal_pool_reseed_allowed(
@@ -2629,7 +2671,8 @@ bool Engine::metal_pool_reseed_allowed(
     const MetalVmStats& vm,
     uint64_t prev_swap_bytes,
     uint64_t low_swap_bytes,
-    const char** reason_out) noexcept {
+    const char** reason_out,
+    uint64_t prev_swapout_bytes) noexcept {
     const auto deny = [&](const char* why) noexcept {
         if (reason_out) *reason_out = why;
         return false;
@@ -2637,8 +2680,12 @@ bool Engine::metal_pool_reseed_allowed(
     if (rekeep_backed_off) return deny("rekeep-shrunk");
     if (host_min_free_bytes > 0 && avail_bytes > 0 && avail_bytes < host_min_free_bytes)
         return deny("low-ram");
-    if (metal_swap_is_growing(vm, prev_swap_bytes, low_swap_bytes)) return deny("swap-growing");
-    if (vm.swap_used_bytes >= kMetalCalmSwapCeilingBytes) return deny("swap>=6.5GiB");
+    const uint32_t eff_pressure = metal_effective_pressure(vm.pressure_level, vm.valid);
+    if (eff_pressure >= kMetalVmPressureCritical) return deny("vm-pressure");
+    if (metal_swap_is_growing(vm, prev_swap_bytes, low_swap_bytes, prev_swapout_bytes)) return deny("swap-growing");
+    const uint64_t swap_ceil = metal_calm_swap_ceiling(eff_pressure);
+    if (vm.swap_used_bytes >= swap_ceil)
+        return deny(metal_pressure_is_non_critical(eff_pressure) ? "swap>=12GiB" : "swap>=6.5GiB");
     if (total_ram > 0 && vm.valid) {
         const uint64_t wired_limit = (total_ram / 100) * 55 + ((total_ram % 100) * 55) / 100;
         const uint64_t pressure_limit = (total_ram / 100) * 65 + ((total_ram % 100) * 65) / 100;
@@ -2662,12 +2709,19 @@ Engine::MetalVmStats Engine::metal_vm_stats() const {
         st.compressor_bytes = (uint64_t) vs.compressor_page_count * pg;
         // Note: XNU already includes speculative_count inside free_count (<mach/vm_statistics.h>).
         st.reclaimable_bytes = ((uint64_t) vs.free_count + vs.purgeable_count + vs.inactive_count) * pg;
+        st.swapout_bytes = (uint64_t) vs.swapouts * pg;
         st.valid = true;
     }
     struct xsw_usage xsu{};
     size_t xsu_len = sizeof(xsu);
     if (sysctlbyname("vm.swapusage", &xsu, &xsu_len, nullptr, 0) == 0 && xsu_len == sizeof(xsu)) {
         st.swap_used_bytes = (uint64_t) xsu.xsu_used;
+    }
+    uint32_t lvl = 0;
+    size_t lvl_len = sizeof(lvl);
+    if (sysctlbyname("kern.memorystatus_vm_pressure_level", &lvl, &lvl_len, nullptr, 0) == 0 &&
+        lvl_len == sizeof(lvl)) {
+        st.pressure_level = lvl;
     }
 #endif
     return st;
@@ -2685,7 +2739,7 @@ std::optional<uint64_t> Engine::metal_small_ram_host_avail() const {
     if (!vm.valid) return file_backed;
     return metal_small_ram_avail_from_vm(
         file_backed, total_ram, vm.wired_bytes, vm.reclaimable_bytes,
-        vm.compressor_bytes, vm.swap_used_bytes);
+        vm.compressor_bytes, vm.swap_used_bytes, metal_effective_pressure(vm.pressure_level, vm.valid));
 }
 
 uint64_t Engine::metal_host_total_bytes() const {
@@ -2712,7 +2766,9 @@ size_t Engine::metal_host_reserve() const {
 }
 
 size_t Engine::metal_small_ram_cap() const {
-    return metal_small_ram_cap_for(metal_host_total_bytes(), metal_vm_stats().swap_used_bytes, /*swap_growing=*/false);
+    const MetalVmStats vm = metal_vm_stats();
+    return metal_small_ram_cap_for(metal_host_total_bytes(), vm.swap_used_bytes, /*swap_growing=*/false,
+                                   metal_effective_pressure(vm.pressure_level, vm.valid));
 }
 
 size_t Engine::metal_host_footprint_bytes() const {
@@ -3076,12 +3132,15 @@ bool Engine::metal_mind_memory() {
     const size_t host_reserve = metal_host_reserve();
     const uint64_t total_ram = metal_host_total_bytes();
     const MetalVmStats vm = metal_vm_stats();
-    const bool swap_growing = metal_swap_is_growing(vm, metal_swap_prev_bytes_, metal_swap_low_bytes_);
+    const uint32_t eff_pressure = metal_effective_pressure(vm.pressure_level, vm.valid);
+    const bool swap_growing =
+        metal_swap_is_growing(vm, metal_swap_prev_bytes_, metal_swap_low_bytes_, metal_swapout_prev_bytes_);
     if (vm.valid) {
         metal_swap_prev_bytes_ = vm.swap_used_bytes;
         metal_swap_low_bytes_ = std::min(metal_swap_low_bytes_, vm.swap_used_bytes);
+        metal_swapout_prev_bytes_ = vm.swapout_bytes;
     }
-    const size_t small_cap = metal_small_ram_cap_for(total_ram, vm.swap_used_bytes, swap_growing);
+    const size_t small_cap = metal_small_ram_cap_for(total_ram, vm.swap_used_bytes, swap_growing, eff_pressure);
     const size_t held = metal_cache_bytes_;
     const size_t available = free_b > SIZE_MAX - held ? SIZE_MAX : free_b + held;
     size_t target = available > reserve ? available - reserve : 0;
@@ -3106,7 +3165,9 @@ bool Engine::metal_mind_memory() {
                              "%zu MiB (48%% of %zu MiB RAM%s; %zu MiB Metal non-cache + %zu MiB host, "
                              "%zu MiB max cache, %zu MiB host reserve)\n",
                              small_cap >> 20, size_t(total_ram >> 20),
-                             vm.swap_used_bytes >= kMetalSevereSwapBytes ? ", swap-trimmed" : "",
+                             eff_pressure >= kMetalVmPressureCritical
+                                 ? ", vm-pressure"
+                                 : (vm.swap_used_bytes >= kMetalSevereSwapBytes ? ", swap-trimmed" : ""),
                              metal_non_cache >> 20, host_own >> 20, cap_target >> 20, host_reserve >> 20);
                 metal_small_cap_logged_ = true;
             }
@@ -3122,16 +3183,19 @@ bool Engine::metal_mind_memory() {
         if (metal_cache_bytes_ != held && vm.valid) metal_swap_low_bytes_ = vm.swap_used_bytes;
         return metal_cache_bytes_ != held;
     }
-    // Block cache growth when swap is actively growing, exceeds the 6.5 GiB calm ceiling, or wired + compressed
-    // pages exceed 65% of RAM. Flat/falling static swap in [2, 6.5) GiB (idle OS/IDE pages) is allowed to
-    // recover after 2 consecutive calm samples once swap stabilizes (capped by metal_small_ram_cap_for).
+    // Block cache growth when XNU reports CRITICAL pressure (4), swap/swapout is actively growing,
+    // swap exceeds the pressure-aware calm ceiling (12 GiB under NORMAL/WARN, 6.5 GiB when unknown), or
+    // wired + compressed pages exceed 65% of RAM. Flat/falling static swap below that ceiling (idle OS/IDE
+    // pages) is allowed to recover after 2 consecutive calm samples once swap stabilizes (capped by
+    // metal_small_ram_cap_for).
     const uint64_t pinned_or_compressed =
         vm.wired_bytes > UINT64_MAX - vm.compressor_bytes ? UINT64_MAX : vm.wired_bytes + vm.compressor_bytes;
     const uint64_t growth_pressure_limit =
         (total_ram / 100) * 65 + ((total_ram % 100) * 65) / 100;
     const bool swap_or_comp_pressure =
         swap_growing ||
-        vm.swap_used_bytes >= kMetalCalmSwapCeilingBytes ||
+        eff_pressure >= kMetalVmPressureCritical ||
+        vm.swap_used_bytes >= metal_calm_swap_ceiling(eff_pressure) ||
         (total_ram > 0 && vm.valid && pinned_or_compressed > growth_pressure_limit);
     if (swap_or_comp_pressure) {
         metal_growth_samples_ = 0;
@@ -8431,6 +8495,15 @@ void Engine::load(const Options& o) {
     if (!std::isfinite(opt_.prefill_skip_weight) ||
         !(opt_.prefill_skip_weight == -1.f || (opt_.prefill_skip_weight >= 0.f && opt_.prefill_skip_weight < 1.f)))
         throw std::runtime_error("--prefill-skip-weight must be -1 (default) or a finite number in [0, 1)");
+    {
+        const char* env_raw = opt_.prefill_cold_min_weight_set
+                                  ? nullptr
+                                  : std::getenv("STRATA_POLY_PREFILL_COLD_MIN_WEIGHT");
+        std::string err;
+        if (!resolve_prefill_cold_min_weight(opt_.prefill_cold_min_weight, opt_.prefill_cold_min_weight_set,
+                                             env_raw, opt_.prefill_cold_min_weight, &err))
+            throw std::runtime_error(err);
+    }
     load_geometry();
     {
         const MetaValue* ga = gg_->get("general.architecture");
@@ -8446,6 +8519,11 @@ void Engine::load(const Options& o) {
     if (opt_.prefill_cache_bias > 0.f || opt_.prefill_prefetch) {
         std::fprintf(stderr, "strata-poly: prefill TTFT opt: cache_bias=%.3f (max=%d) prefetch=%s\n",
                      opt_.prefill_cache_bias, opt_.prefill_cache_bias_max, opt_.prefill_prefetch ? "on" : "off");
+    }
+    if (opt_.prefill_cold_min_weight > 0.f) {
+        std::fprintf(stderr,
+                     "strata-poly: prefill cold aggregate pruning: min_agg_weight=%.3f (pbias & n>=16%s)\n",
+                     opt_.prefill_cold_min_weight, opt_.tail_renorm ? "; tail-renorm on" : "");
     }
 #if defined(STRATA_GPU_METAL)
     std::fprintf(stderr, "strata-poly: Metal optimize=%s memory=%s kv=%s\n",
@@ -10179,7 +10257,7 @@ void Engine::copy_parallel(const uint8_t* from, uint8_t* to, size_t bytes) const
 }
 
 void Engine::pack_card_state(const uint8_t* raw, uint8_t* dst) const {
-    if (!checkpoint_bf16()) {
+    if (!checkpoint_packed()) {
         copy_parallel(raw, dst, card_raw_state_bytes());
         return;
     }
@@ -10188,7 +10266,10 @@ void Engine::pack_card_state(const uint8_t* raw, uint8_t* dst) const {
         else
             for (int i = 0; i < pieces; ++i) fn(i);
     };
-    pack_state_f32_to_bf16(raw, dst, state_n_, extra_bytes(), run_chunks);
+    if (opt_.checkpoint_dtype == CheckpointDtype::kQ8_0)
+        pack_state_f32_to_q8_0(raw, dst, state_n_, extra_bytes(), run_chunks);
+    else
+        pack_state_f32_to_bf16(raw, dst, state_n_, extra_bytes(), run_chunks);
 }
 
 // Compact a raw checkpoint buffer into this card's idle h_state_ scratch (never overlapping in_read_ /
@@ -10283,7 +10364,7 @@ void Engine::load_state(const uint8_t* src, int64_t pos) {
     if (pos < 0 || pos > opt_.max_context) throw std::logic_error("load_state: the position is outside the context");
     OnCard here(device_, split_);
     sync_st("load state");
-    if (checkpoint_bf16()) {
+    if (checkpoint_packed()) {
         if (state_n_ > 0) {
             const size_t raw_bytes = card_raw_state_bytes();
             if (h_state_bytes_ < raw_bytes) {
@@ -10298,7 +10379,10 @@ void Engine::load_state(const uint8_t* src, int64_t pos) {
                 else
                     for (int i = 0; i < pieces; ++i) fn(i);
             };
-            unpack_state_bf16_to_f32(src, h_state_, state_n_, run_chunks);
+            if (opt_.checkpoint_dtype == CheckpointDtype::kQ8_0)
+                unpack_state_q8_0_to_f32(src, h_state_, state_n_, run_chunks);
+            else
+                unpack_state_bf16_to_f32(src, h_state_, state_n_, run_chunks);
             h2d(state_, h_state_, state_n_ * sizeof(float));
             sync_st("load state");
         }
@@ -11565,15 +11649,16 @@ void Engine::rekeep() {
     if (bounded_pinned_ || opt_.lock_experts || (opt_.ram_experts_mib >= 0 && !pool_)) return;
 #if defined(STRATA_GPU_METAL)
     // Thread affinity: rekeep()/pool_reseed() run on the single engine thread (same thread as main.cpp's
-    // mind_vram() in Session::run() and serve()), so reading metal_swap_{prev,low}_bytes_ is race-free;
-    // never mutate them here so metal_mind_memory()'s swap-growth baseline stays untouched.
+    // mind_vram() in Session::run() and serve()), so reading metal_swap_{prev,low}_bytes_ and
+    // metal_swapout_prev_bytes_ is race-free; never mutate them here so metal_mind_memory()'s baseline stays untouched.
     const uint64_t total_ram = metal_host_total_bytes();
     const MetalVmStats vm = metal_vm_stats();
     const size_t avail =
         (size_t) (metal_small_ram_cap() != SIZE_MAX ? metal_small_ram_host_avail() : metal_host_available())
             .value_or(0);
     if (!metal_pool_reseed_allowed(/*rekeep_backed_off=*/false, avail, host_min_free_bytes_, total_ram, vm,
-                                   metal_swap_prev_bytes_, metal_swap_low_bytes_)) {
+                                   metal_swap_prev_bytes_, metal_swap_low_bytes_, nullptr,
+                                   metal_swapout_prev_bytes_)) {
         rekeep_backed_off_ = true;
         shrink_host_ram();
         return;
@@ -11960,7 +12045,8 @@ void Engine::pool_reseed() {
             .value_or(0);
     const char* skip_reason = nullptr;
     const bool allowed = metal_pool_reseed_allowed(backed_off, avail, host_min_free_bytes_, total_ram, vm,
-                                                   metal_swap_prev_bytes_, metal_swap_low_bytes_, &skip_reason);
+                                                   metal_swap_prev_bytes_, metal_swap_low_bytes_, &skip_reason,
+                                                   metal_swapout_prev_bytes_);
     if (!allowed) {
         ++pool_reseed_skips_;
         std::fill(prompt_use_.begin(), prompt_use_.end(), 0.f);
@@ -14610,6 +14696,61 @@ float Engine::effective_prefill_skip_weight(bool pbias) const noexcept {
     return pbias ? opt_.skip_weight : 0.f;
 }
 
+namespace {
+inline float prefill_raw_prob(const float* esc, int n_expert, int id, float wk) noexcept {
+    if (id < 0 || id >= n_expert) return 0.f;
+    if (esc) {
+        const float s = esc[(size_t) id];
+        return (s != 0.f && std::isfinite(s)) ? (wk / s) : 0.f;
+    }
+    return wk;
+}
+
+inline void prefill_tail_renorm_row(int n_used, int n_expert, const int32_t* tid, float* tw,
+                                    float w_orig, float w_kept) noexcept {
+    if (!(std::isfinite(w_kept) && w_kept > 0.f)) return;
+    const float denom = std::max(w_kept, 6.103515625e-5f * w_orig);
+    const float ratio = w_orig / denom;
+    if (std::isfinite(ratio) && ratio > 0.f) {
+        for (int k = 0; k < n_used; ++k)
+            if (tid[k] >= 0 && tid[k] < n_expert) tw[k] *= ratio;
+    }
+}
+}  // namespace
+
+float Engine::parse_prefill_cold_min_weight_env(const char* raw) {
+    if (!raw || !*raw) return 0.f;
+    char* end = nullptr;
+    const float x = std::strtof(raw, &end);
+    if (end == raw || *end != '\0' || !std::isfinite(x) || x < 0.f || x > 16.f)
+        throw std::runtime_error(
+            std::string("invalid STRATA_POLY_PREFILL_COLD_MIN_WEIGHT (expected finite number in [0, 16]): ") + raw);
+    return x;
+}
+
+bool Engine::resolve_prefill_cold_min_weight(float cli_val, bool cli_set, const char* env_raw, float& out,
+                                             std::string* err) {
+    if (!std::isfinite(cli_val) || cli_val < 0.f || cli_val > 16.f) {
+        if (err) *err = "--prefill-cold-min-weight must be a finite number in [0, 16]";
+        return false;
+    }
+    if (cli_set) {
+        out = cli_val;
+        return true;
+    }
+    if (cli_val <= 0.f && env_raw && *env_raw) {
+        try {
+            out = parse_prefill_cold_min_weight_env(env_raw);
+        } catch (const std::runtime_error& e) {
+            if (err) *err = e.what();
+            return false;
+        }
+        return true;
+    }
+    out = cli_val;
+    return true;
+}
+
 int64_t Engine::prune_prefill_tail_cold(const Layer& L, int il, int n, int32_t* ids, float* w, float threshold) const {
     const float cut = threshold >= 0.f ? threshold : opt_.skip_weight;
     if (cut <= 0.f || n <= 0 || n_used_ <= 0) return 0;
@@ -14617,30 +14758,23 @@ int64_t Engine::prune_prefill_tail_cold(const Layer& L, int il, int n, int32_t* 
     constexpr int kMinRank = 2;
     if (kMinRank >= n_used_) return 0;
     const float* esc = expert_route_scale(il);
-    const auto raw_prob = [&](int id, float wk) -> float {
-        if (esc && id >= 0 && id < n_expert_) {
-            const float s = esc[(size_t) id];
-            return (s != 0.f && std::isfinite(s)) ? (wk / s) : 0.f;
-        }
-        return wk;
-    };
     int64_t dropped = 0;
     for (int t = 0; t < n; ++t) {
         int32_t* tid = ids + (size_t) t * n_used_;
         float* tw = w + (size_t) t * n_used_;
         float w_orig = 0.f;
-        for (int k = 0; k < n_used_; ++k) w_orig += raw_prob(tid[k], tw[k]);
+        for (int k = 0; k < n_used_; ++k) w_orig += prefill_raw_prob(esc, n_expert_, tid[k], tw[k]);
         if (!(std::isfinite(w_orig) && w_orig > 0.f)) continue;
         float w_kept = 0.f;
         int kept_cnt = 0;
         bool pruned = false;
         for (int k = 0; k < kMinRank; ++k) {
             ++kept_cnt;
-            w_kept += raw_prob(tid[k], tw[k]);
+            w_kept += prefill_raw_prob(esc, n_expert_, tid[k], tw[k]);
         }
         for (int k = kMinRank; k < n_used_; ++k) {
             const int id = tid[k];
-            const float rk = raw_prob(id, tw[k]);
+            const float rk = prefill_raw_prob(esc, n_expert_, id, tw[k]);
             const float rel = rk / w_orig;
             if (id >= 0 && id < n_expert_ && !L.slot[(size_t) id] && rel < cut && kept_cnt > 0) {
                 tid[k] = -1;
@@ -14652,14 +14786,120 @@ int64_t Engine::prune_prefill_tail_cold(const Layer& L, int il, int n, int32_t* 
                 w_kept += rk;
             }
         }
-        if (pruned && opt_.tail_renorm && std::isfinite(w_kept) && w_kept > 0.f) {
-            const float denom = std::max(w_kept, 6.103515625e-5f * w_orig);
-            const float ratio = w_orig / denom;
-            if (std::isfinite(ratio) && ratio > 0.f) {
-                for (int k = 0; k < n_used_; ++k)
-                    if (tid[k] >= 0) tw[k] *= ratio;
+        if (pruned && opt_.tail_renorm)
+            prefill_tail_renorm_row(n_used_, n_expert_, tid, tw, w_orig, w_kept);
+    }
+    return dropped;
+}
+
+int64_t Engine::prune_prefill_cold_aggregate(const Layer& L, int il, int n, int32_t* ids, float* w,
+                                             float min_agg_weight) const {
+    if (!(std::isfinite(min_agg_weight) && min_agg_weight > 0.f) || n <= 0 || n_used_ <= 2 || n_expert_ <= 0 ||
+        !ids || !w || (int) L.slot.size() < n_expert_)
+        return 0;
+    // Never drop Top-2 ranks (0, 1) or any expert chosen in Top-2 by any token in the batch.
+    constexpr int kMinRank = 2;
+    const float* esc = expert_route_scale(il);
+    std::vector<uint8_t> protected_exp((size_t) n_expert_, 0);
+    std::vector<float> agg_prob((size_t) n_expert_, 0.f);
+    std::vector<float> tok_w_orig((size_t) n, 0.f);
+
+    // Pass 1: accumulate per-expert batch statistics and Top-2 / ill-formed protections.
+    for (int t = 0; t < n; ++t) {
+        const int32_t* tid = ids + (size_t) t * n_used_;
+        const float* tw = w + (size_t) t * n_used_;
+        bool row_ok = true;
+        float w_orig = 0.f;
+        for (int k = 0; k < n_used_; ++k) {
+            const int id = tid[k];
+            if (id < 0 || id >= n_expert_) continue;
+            if (!std::isfinite(tw[k])) {
+                row_ok = false;
+                break;
+            }
+            const float rk = prefill_raw_prob(esc, n_expert_, id, tw[k]);
+            if (!std::isfinite(rk)) {
+                row_ok = false;
+                break;
+            }
+            w_orig += rk;
+        }
+        if (!row_ok || !(std::isfinite(w_orig) && w_orig > 0.f)) {
+            tok_w_orig[(size_t) t] = 0.f;
+            for (int k = 0; k < n_used_; ++k) {
+                const int id = tid[k];
+                if (id >= 0 && id < n_expert_) protected_exp[(size_t) id] = 1;
+            }
+            continue;
+        }
+        tok_w_orig[(size_t) t] = w_orig;
+        // Protect positional Top-2 (already kept by Pass 2) AND true Top-2 by unbiased raw weight
+        // (under pbias, biased sorting can demote a high-weight cold expert into k >= 2).
+        for (int k = 0; k < kMinRank; ++k) {
+            const int id = tid[k];
+            if (id >= 0 && id < n_expert_) protected_exp[(size_t) id] = 1;
+        }
+        int best0 = -1, best1 = -1;
+        float best0_w = -1.f, best1_w = -1.f;
+        for (int k = 0; k < n_used_; ++k) {
+            const int id = tid[k];
+            if (id < 0 || id >= n_expert_) continue;
+            const float rk = prefill_raw_prob(esc, n_expert_, id, tw[k]);
+            if (best0 < 0 || rk > best0_w) {
+                best1 = best0;
+                best1_w = best0_w;
+                best0 = k;
+                best0_w = rk;
+            } else if (best1 < 0 || rk > best1_w) {
+                best1 = k;
+                best1_w = rk;
             }
         }
+        if (best0 >= 0) protected_exp[(size_t) tid[best0]] = 1;
+        if (best1 >= 0) protected_exp[(size_t) tid[best1]] = 1;
+        for (int k = kMinRank; k < n_used_; ++k) {
+            const int id = tid[k];
+            if (id < 0 || id >= n_expert_ || L.slot[(size_t) id]) continue;
+            const float rel = prefill_raw_prob(esc, n_expert_, id, tw[k]) / w_orig;
+            if (rel > 0.f) agg_prob[(size_t) id] += rel;
+        }
+    }
+
+    // Pass 2: prune marginal cold experts and renormalize affected tokens.
+    int64_t dropped = 0;
+    for (int t = 0; t < n; ++t) {
+        const float w_orig = tok_w_orig[(size_t) t];
+        if (!(w_orig > 0.f)) continue;
+        int32_t* tid = ids + (size_t) t * n_used_;
+        float* tw = w + (size_t) t * n_used_;
+        float w_kept = 0.f;
+        int kept_cnt = 0;
+        bool pruned = false;
+        for (int k = 0; k < kMinRank; ++k) {
+            const int id = tid[k];
+            if (id >= 0 && id < n_expert_) {
+                ++kept_cnt;
+                w_kept += prefill_raw_prob(esc, n_expert_, id, tw[k]);
+            }
+        }
+        for (int k = kMinRank; k < n_used_; ++k) {
+            const int id = tid[k];
+            if (id < 0 || id >= n_expert_) continue;
+            const float rk = prefill_raw_prob(esc, n_expert_, id, tw[k]);
+            const bool drop = !L.slot[(size_t) id] && !protected_exp[(size_t) id] &&
+                              agg_prob[(size_t) id] < min_agg_weight;
+            if (drop && kept_cnt > 0) {
+                tid[k] = -1;
+                tw[k] = 0.f;
+                pruned = true;
+                ++dropped;
+            } else {
+                ++kept_cnt;
+                w_kept += rk;
+            }
+        }
+        if (pruned && opt_.tail_renorm)
+            prefill_tail_renorm_row(n_used_, n_expert_, tid, tw, w_orig, w_kept);
     }
     return dropped;
 }
@@ -15970,7 +16210,7 @@ bool Engine::metal_cpu_has_sme() {
 
 Engine::SmePrefillEnv Engine::parse_sme_prefill_env(const char* en, bool has_sme,
                                                     const char* sh, const char* mr, const char* f32,
-                                                    const char* lng) {
+                                                    const char* lng, const char* disk_cap, const char* max_req) {
     SmePrefillEnv cfg;
     bool long_req = false;
     if (lng && *lng) {
@@ -16016,6 +16256,25 @@ Engine::SmePrefillEnv Engine::parse_sme_prefill_env(const char* en, bool has_sme
             cfg.share = std::clamp(v, 0.0f, 1.0f);
     }
     if (mr && *mr) cfg.min_rows = std::max(1, std::atoi(mr));
+    if (disk_cap && *disk_cap) {
+        errno = 0;
+        char* end = nullptr;
+        const long v = std::strtol(disk_cap, &end, 10);
+        if (end != disk_cap && *end == '\0') {
+            if (errno == ERANGE) cfg.disk_exp_cap = (v < 0) ? 0 : INT_MAX;
+            else cfg.disk_exp_cap = (v <= 0) ? 0 : (v > INT_MAX ? INT_MAX : (int) v);
+        }
+    }
+    if (max_req && *max_req) {
+        errno = 0;
+        char* end = nullptr;
+        const long v = std::strtol(max_req, &end, 10);
+        if (end != max_req && *end == '\0') {
+            if (errno == ERANGE) cfg.max_req_tokens = (v < 0) ? 64 : INT_MAX;
+            else if (v == 0) cfg.max_req_tokens = 0;
+            else cfg.max_req_tokens = (v > INT_MAX) ? INT_MAX : (int) std::max<long>(64L, v);
+        }
+    }
     cfg.fp32 = (f32 && std::strcmp(f32, "1") == 0);
     cfg.long_prefill = long_req;
     return cfg;
@@ -16024,7 +16283,8 @@ Engine::SmePrefillEnv Engine::parse_sme_prefill_env(const char* en, bool has_sme
 Engine::SmePrefillEnv Engine::read_sme_prefill_env() {
     return parse_sme_prefill_env(std::getenv("STRATA_POLY_SME_PREFILL"), metal_cpu_has_sme(),
                                  std::getenv("STRATA_POLY_SME_SHARE"), std::getenv("STRATA_POLY_SME_MIN_ROWS"),
-                                 std::getenv("STRATA_POLY_SME_FP32"), std::getenv("STRATA_METAL_SME_LONG"));
+                                 std::getenv("STRATA_POLY_SME_FP32"), std::getenv("STRATA_METAL_SME_LONG"),
+                                 std::getenv("STRATA_POLY_SME_DISK_CAP"), std::getenv("STRATA_POLY_SME_MAX_REQ"));
 }
 
 bool Engine::sme_prefill_eligible_for(const SmePrefillEnv& cfg, int n, bool pbias, bool ahead,
@@ -16033,7 +16293,8 @@ bool Engine::sme_prefill_eligible_for(const SmePrefillEnv& cfg, int n, bool pbia
     if (!sme_can_dequant(gu_type) || !sme_can_dequant(u_type) || !sme_can_dequant(d_type)) return false;
     if (cfg.auto_mode) {
         if (cfg.long_prefill && n >= 64) return true;
-        return pbias && !ahead && n >= 24 && prefill_request_tokens_ > 0 && prefill_request_tokens_ <= 1024;
+        return pbias && !ahead && n >= 24 && prefill_request_tokens_ > 0 &&
+               (cfg.max_req_tokens == 0 || prefill_request_tokens_ <= cfg.max_req_tokens);
     }
     return n >= 64;
 }
@@ -16089,7 +16350,7 @@ int Engine::select_sme_prefill_experts(const Layer& L, int il, const SmePrefillE
         return count_[(size_t) a] > count_[(size_t) b];
     });
     const int disk_row_cap = sme_env.auto_mode ? std::max(1, target_rows / 2) : INT_MAX;
-    const int disk_exp_cap = sme_env.auto_mode ? 16 : INT_MAX;
+    const int disk_exp_cap = sme_env.auto_mode ? std::max(0, sme_env.disk_exp_cap) : INT_MAX;
     int sme_cpu_rows = 0;
     int disk_rows = 0;
     int disk_exps = 0;
@@ -16567,8 +16828,14 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     int64_t prefill_pruned = 0;
     const float pf_skip = !block_pass_ ? effective_prefill_skip_weight(pbias) : 0.f;
     if (pf_skip > 0.f && !all_cached()) {
-        prefill_pruned = prune_prefill_tail_cold(L, il, n, ids_.data(), w, pf_skip);
-        stats_.tail_experts += prefill_pruned;
+        const int64_t dropped = prune_prefill_tail_cold(L, il, n, ids_.data(), w, pf_skip);
+        prefill_pruned += dropped;
+        stats_.tail_experts += dropped;
+    }
+    if (!block_pass_ && !all_cached() && pbias && n >= 16 && opt_.prefill_cold_min_weight > 0.f) {
+        const int64_t dropped = prune_prefill_cold_aggregate(L, il, n, ids_.data(), w, opt_.prefill_cold_min_weight);
+        prefill_pruned += dropped;
+        stats_.tail_experts += dropped;
     }
     count_.assign((size_t) n_expert_, 0);
     for (int i = 0; i < rr; ++i) {
@@ -17787,6 +18054,11 @@ void Engine::moe_rows_agg(Layer& L, int il, int n, int next_moe_il) {
     if (pf_skip > 0.f && !all_cached()) {
         const int64_t prefill_pruned = prune_prefill_tail_cold(L, il, n, agg_ids_.data(), agg_wts_.data(), pf_skip);
         stats_.tail_experts += prefill_pruned;
+    }
+    if (!block_pass_ && !all_cached() && pbias && n >= 16 && opt_.prefill_cold_min_weight > 0.f) {
+        const int64_t agg_pruned =
+            prune_prefill_cold_aggregate(L, il, n, agg_ids_.data(), agg_wts_.data(), opt_.prefill_cold_min_weight);
+        stats_.tail_experts += agg_pruned;
     }
 
     count_.assign((size_t) n_expert_, 0);

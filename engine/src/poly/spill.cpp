@@ -318,6 +318,16 @@ bool Spill::has_heap() const {
     return heap_ != nullptr;
 }
 
+bool Spill::is_cold() const {
+    std::lock_guard<std::mutex> l(m_);
+    return !heap_ && filed_ && (!view_ || cold_);
+}
+
+int Spill::read_pins() const {
+    std::lock_guard<std::mutex> l(m_);
+    return readers_;
+}
+
 // Nothing writes or frees the heap while it is queued and not filed: it is read without the lock.  A file that
 // cannot be made or written leaves it in the heap, and it is not tried again.
 // STRATA_NO_SPILL keeps every blob on the heap instead (parking still works; RAM use grows accordingly).
