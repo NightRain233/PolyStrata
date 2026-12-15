@@ -438,7 +438,7 @@ if(STRATA_METAL_POLY)
     add_test(NAME poly_dmtp_metal_test_mma COMMAND poly_dmtp_metal_test)
     set_tests_properties(poly_dmtp_metal_test_mma PROPERTIES
       LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 600
-      ENVIRONMENT "STRATA_METAL_DMTP_MMA=1")
+      ENVIRONMENT "STRATA_METAL_DMTP_MMA=2")
     add_test(NAME poly_recurrent_parity_chunk COMMAND poly_recurrent_parity)
     set_tests_properties(poly_recurrent_parity_chunk PROPERTIES
       LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120

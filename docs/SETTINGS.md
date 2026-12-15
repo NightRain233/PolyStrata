@@ -198,7 +198,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_METAL_DF2_MMA` | on / off | Mac | - |
 | `STRATA_METAL_DF2_ZERO_BLIT` | on / off | Mac | - |
 | `STRATA_METAL_DMTP_FAST` | on / off | Mac | - |
-| `STRATA_METAL_DMTP_MMA` | on / off | Mac | - |
+| `STRATA_METAL_DMTP_MMA` | number | Mac | - |
 | `STRATA_METAL_DMTP_ZERO_BLIT` | on / off | Mac | - |
 | `STRATA_METAL_DQ_CACHE` | on / off | Mac | - |
 | `STRATA_METAL_DQ_CACHE_I8` | on / off | Mac | - |

@@ -22890,7 +22890,7 @@
      "fn": "getenv"
     }
    ],
-   "parse": "flag",
+   "parse": "int",
    "default_state": null,
    "code_default": null,
    "engine_sets": [],
@@ -22901,7 +22901,7 @@
    "doc_mentions": [],
    "status": "opt-in",
    "owner": "metal/poly",
-   "note": "Opt-in Metal DMTP Q8_0 simdgroup MMA GEMM kernels (off by default on Apple9 and earlier, =1 enables; default ON on Apple10 M5, =0 disables).",
+   "note": "Metal DMTP Q8_0 simdgroup MMA GEMM mode: 0 = off (default on Apple9 and earlier), 1 = prefill/context only (ncols > 8; default on Apple10 M5), 2 = all eligible calls (nc >= 4 including decode draft()).",
    "retire_after": "",
    "retired_in": ""
   },

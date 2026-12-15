@@ -944,17 +944,16 @@ kernel void dmtp_gemm_q8(constant DmtpArgs& a [[buffer(0)]], uint grp [[threadgr
         const int blk = start >> 5;
         const float dw = float(wd[blk]);
         const uint4 wu = *reinterpret_cast<device const uint4*>(wq + start);
-        const short4 w0 = short4(as_type<char4>(wu.x)), w1 = short4(as_type<char4>(wu.y));
-        const short4 w2 = short4(as_type<char4>(wu.z)), w3 = short4(as_type<char4>(wu.w));
+        const float4 wf0 = float4(as_type<char4>(wu.x)), wf1 = float4(as_type<char4>(wu.y));
+        const float4 wf2 = float4(as_type<char4>(wu.z)), wf3 = float4(as_type<char4>(wu.w));
         for (int c = 0; c < 8; ++c) {
             if (c >= ncols) break;
             const float dx = xd[ulong(c) * ulong(nb) + ulong(blk)];
             const uint4 xu = *reinterpret_cast<device const uint4*>(xq + ulong(c) * ulong(n_in) + ulong(start));
-            const int4 p = int4(w0 * short4(as_type<char4>(xu.x)))
-                         + int4(w1 * short4(as_type<char4>(xu.y)))
-                         + int4(w2 * short4(as_type<char4>(xu.z)))
-                         + int4(w3 * short4(as_type<char4>(xu.w)));
-            const float s = float((p.x + p.y) + (p.z + p.w));
+            const float s = dot(wf0, float4(as_type<char4>(xu.x)))
+                          + dot(wf1, float4(as_type<char4>(xu.y)))
+                          + dot(wf2, float4(as_type<char4>(xu.z)))
+                          + dot(wf3, float4(as_type<char4>(xu.w)));
             acc[c] = fma(dw * dx, s, acc[c]);
         }
     }

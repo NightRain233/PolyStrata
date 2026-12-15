@@ -614,11 +614,12 @@ struct DmtpDrafter::Impl {
         int tot = 0;
         for (int i = 0; i < n_seg; ++i) tot += mats[i]->n_out;
 
-        static const bool dmtp_mma = [] {
+        static const int dmtp_mma_mode = [] {
             const char* v = std::getenv("STRATA_METAL_DMTP_MMA");
-            if (v != nullptr && *v) return std::strcmp(v, "1") == 0;
+            if (v != nullptr && *v) return std::atoi(v);
             gpu::DeviceProp p{};
-            return gpu::get_device_properties(&p, 0) == gpu::kSuccess && std::string_view(p.gcnArchName) == "apple10";
+            return (gpu::get_device_properties(&p, 0) == gpu::kSuccess &&
+                    std::string_view(p.gcnArchName) == "apple10") ? 1 : 0;
         }();
         bool all_mult8 = true;
         for (int i = 0; i < n_seg; ++i) {
@@ -684,7 +685,8 @@ struct DmtpDrafter::Impl {
                 ++np;
                 const char* kname = "dmtp_gemm_q8";
                 uint32_t rows_per_tg = 4u;
-                if (dmtp_mma && gpu::metal::optimize() && nc >= 4 && nc <= 8 && (n_in & 255) == 0 && tot >= 256 &&
+                const bool allow_mma = (dmtp_mma_mode >= 2) || (dmtp_mma_mode == 1 && ncols > 8);
+                if (allow_mma && gpu::metal::optimize() && nc >= 4 && nc <= 8 && (n_in & 255) == 0 && tot >= 256 &&
                     all_mult8) {
                     const bool use64 = (tot >= 4096);
                     kname = use64 ? "dmtp_gemm_q8_mma64" : "dmtp_gemm_q8_mma32";
