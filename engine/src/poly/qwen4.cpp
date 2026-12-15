@@ -4691,8 +4691,18 @@ void Qwen4::attn_store(Block& B, CacheSlot& S, int64_t pos, int n, bool kv_proj_
                                                     at + 2 * t, st_);
         } else if (n == 1) {
             pool->append_decode_token_f32(S.basin_layer, k_, v_, (int32_t) pos, st_);
+        } else if (!in_read_ && n <= 4) {
+            // Decode / accepted-draft small append (e.g. draft_rows() on MTP layer 40): loop single-token
+            // appends instead of append_prefill_chunk_f32(), which would trigger full hot-slab rebuilds + syncs.
+            pool->sync_host_state(st_);
+            if ((int32_t) pos < pool->seq_len(S.basin_layer))
+                pool->truncate_layer(S.basin_layer, (int32_t) pos, st_);
+            const size_t kv_s = (size_t) n_kv_ * head_dim_;
+            for (int t = 0; t < n; ++t)
+                pool->append_decode_token_f32(S.basin_layer, k_ + (size_t) t * kv_s, v_ + (size_t) t * kv_s,
+                                              (int32_t) (pos + t), st_);
         } else {
-            pool->append_prefill_chunk_f32(S.basin_layer, k_, v_, (int32_t) pos, n, st_);
+            pool->append_prefill_chunk_f32(S.basin_layer, k_, v_, (int32_t) pos, n, st_, prefill_more_packs_);
         }
         return;
     }
@@ -5541,19 +5551,45 @@ void Qwen4::on_keep_truncate(int64_t new_pos, int kept, int) {
 
 void Qwen4::on_after_keep(int64_t new_pos) {
     BasinKvPool* pool = basinkv_cur();
-    if (!pool || !draft_ || (int) slots_.size() <= n_layer_) return;
+    if (!pool || !draft_ || (int) slots_.size() <= n_layer_ || metal_bell_in_pass()) return;
     const int bl = slots_[(size_t) n_layer_].basin_layer;
     if (bl >= 0) pool->truncate_layer(bl, (int32_t) new_pos, st_);
 }
 
 bool Qwen4::can_direct_bell(int n) const {
-    // not with BasinKV (its appends may wait for the card inside the pass), a KV ring, or a picture's rows (a QSA
-    // layer's index block looks back up to idx_block - 1 rows)
-    if (basinkv_on() || kv_ring() > 0) return false;
-    int lookback = 0;
-    for (int il = lo_; il < hi_; ++il) lookback = std::max(lookback, blocks_[(size_t) il].idx_block - 1);
-    return std::none_of(images_.begin(), images_.end(),
-                        [&](const Image& im) { return im.at < pos_ + n && im.at + im.n > pos_ - lookback; });
+    if (kv_ring() > 0) return false;
+    if (!in_step_ && !images_.empty()) {
+        int lookback = 0;
+        for (int il = lo_; il < hi_; ++il) lookback = std::max(lookback, blocks_[(size_t) il].idx_block - 1);
+        const bool hits_image = std::any_of(images_.begin(), images_.end(), [&](const Image& im) {
+            return im.at < pos_ + n && im.at + im.n > pos_ - lookback;
+        });
+        if (hits_image) return false;
+    }
+    if (!basinkv_on()) return true;
+    const BasinKvPool* pool = basinkv_cur() ? basinkv_cur() : basinkv_of(0);
+    return pool && pool->is_using_uva() && (in_step_ || n == 1 || windowed_ || in_keep_replay_);
+}
+
+void Qwen4::on_before_direct_bell(const int* seqs, int n, int tokens_per_seq) {
+    if (!basinkv_on() || !seqs || n <= 0) return;
+    for (int i = 0; i < n; ++i) {
+        const int s = seqs[i];
+        BasinKvPool* pool = basinkv_of(s);
+        if (!pool) continue;
+        pool->join_all_pending(st_);
+        pool->sync_host_state(st_);
+        const int64_t s_pos = seq_pos(s);
+        for (const CacheSlot& S : slots_) {
+            if (S.basin_layer >= 0 && pool->seq_len(S.basin_layer) > (int32_t) s_pos)
+                pool->truncate_layer(S.basin_layer, (int32_t) s_pos, st_);
+        }
+        pool->prepare_for_graph(st_);
+    }
+    if (basin_store_) {
+        std::vector<int> toks((size_t) n, std::max(1, tokens_per_seq));
+        reserve_cold(seqs, toks.data(), n);
+    }
 }
 
 bool Qwen4::can_record(int n) const {
@@ -5572,7 +5608,11 @@ void Qwen4::on_before_capture() {
     q4_qsa_v3_warmup(device_);
 #endif
 #endif
-    for (auto& p : basinkvs_) if (p) p->join_all_pending(st_);
+    for (auto& p : basinkvs_) {
+        if (!p) continue;
+        p->join_all_pending(st_);
+        p->prepare_for_graph(st_);
+    }
 }
 
 void Qwen4::on_end_capture() {
@@ -5584,11 +5624,13 @@ void Qwen4::on_graph_launch() {
         for (int i = 0; i < step_launch_n_; ++i) {
             if (BasinKvPool* p = basinkv_of(step_launch_seqs_[i])) {
                 p->join_all_pending(st_);
+                p->prepare_for_graph(st_);
                 p->mark_device_state_dirty();
             }
         }
     } else if (BasinKvPool* p = basinkv_cur()) {
         p->join_all_pending(st_);
+        p->prepare_for_graph(st_);
         p->mark_device_state_dirty();
     }
 }
@@ -5765,7 +5807,10 @@ void Qwen4::attn_basinkv(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
                    nullptr, 0, 0, kq8, vq8, nullptr, score_floats_);
         if (use_qsa_sel) basin_qsa_select(B, S, pos, 1);
         else pool->submit_lookahead_f32(S.basin_layer, q_, st_);
-    } else if (pos + n <= res) {
+    } else if (pos + n <= res && !metal_bell_in_pass()) {
+        // Outside an active Metal chunked doorbell pass, short-context appends take attn_store().
+        // Inside an active pass, fall through to the zero-sync segmented append_decode_token_f32() loop below
+        // so no stream_synchronize() can deadlock against in-flight doorbell waits.
         attn_store(B, S, pos, n, qkv_proj_done);
         if (n >= kStageRows) {
             uint16_t* kw = q8_hot && q8w_ ? (uint16_t*) q8w_ : nullptr;
@@ -5826,11 +5871,13 @@ void Qwen4::attn_basinkv(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
         // over materialized host KV + prime sparse working set with the final prompt query for decode token 0.
         attn_store(B, S, pos, n, qkv_proj_done);
         attn_basinkv_exact(S, pos, n, q_, att_);
-        const float* q_last = q_ + (size_t) (n - 1) * (size_t) n_head_ * (size_t) head_dim_;
-        const int prime_cap = std::min(64, pool->config().sparse_blocks);
-        if (prime_cap > 0) {
-            if (use_qsa_sel) basin_qsa_select(B, S, pos, n, prime_cap);
-            else pool->submit_lookahead_f32(S.basin_layer, q_last, st_, prime_cap);
+        if (!prefill_more_packs_) {
+            const float* q_last = q_ + (size_t) (n - 1) * (size_t) n_head_ * (size_t) head_dim_;
+            const int prime_cap = std::min(64, pool->config().sparse_blocks);
+            if (prime_cap > 0) {
+                if (use_qsa_sel) basin_qsa_select(B, S, pos, n, prime_cap);
+                else pool->submit_lookahead_f32(S.basin_layer, q_last, st_, prime_cap);
+            }
         }
     }
 

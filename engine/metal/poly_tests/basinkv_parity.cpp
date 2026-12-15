@@ -4531,6 +4531,255 @@ void test_summary_skip_copy_and_q8(BasinIndexMode idx_mode, BasinHotQuant hot) {
     check_gpu(gpu::stream_destroy(st), "t27 stream_destroy");
 }
 
+void test_wave1_defer_hot_rebuild_and_trunc0(BasinHostQuant hq, BasinHotQuant hotq) {
+    gpu::Stream st = nullptr;
+    check_gpu(gpu::stream_create(&st), "w1 stream");
+
+    const int32_t H_q = 4, H_kv = 2, D = 64, B = 16;
+    const size_t kv_stride = static_cast<size_t>(H_kv) * D;
+
+    // 1) Multi-pack prefill (> 2048 tokens: 2560 tokens in 10 x 256-tok packs) with defer_hot_rebuild
+    //    vs immediate rebuild: exact materialize_range_f16 parity on every pack + exact final hot slab & page tables.
+    {
+        BasinKvConfig cfg;
+        cfg.n_layers = 1;
+        cfg.n_head_q = H_q;
+        cfg.n_head_kv = H_kv;
+        cfg.head_dim = D;
+        cfg.block_size = B;
+        cfg.sink_blocks = 4;
+        cfg.sparse_blocks = 112;
+        cfg.local_blocks = 12;
+        cfg.max_seq_len = 3072;
+        cfg.index_mode = BasinIndexMode::kQuestInt8;
+        cfg.host_quant = hq;
+        cfg.hot_quant = hotq;
+        // W = 4 + 112 + 12 = 128 blocks (tail slot is the last local slot) -> W * B = 2048 resident tokens
+        expect_true(cfg.resident_tokens() == 2048, "w1 defer test expects 2048 resident tokens");
+
+        const int32_t total_prefill = 2560;
+        const int32_t total_decode = 20;
+        const int32_t total_n = total_prefill + total_decode;
+        std::mt19937 rng(0x57415631u + static_cast<uint32_t>(hq) * 7u + static_cast<uint32_t>(hotq));
+        std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+        std::vector<float> h_k(static_cast<size_t>(total_n) * kv_stride);
+        std::vector<float> h_v(static_cast<size_t>(total_n) * kv_stride);
+        for (auto& x : h_k) x = dist(rng);
+        for (auto& x : h_v) x = dist(rng);
+
+        float *d_k = nullptr, *d_v = nullptr;
+        uint16_t *dk_ref = nullptr, *dv_ref = nullptr, *dk_def = nullptr, *dv_def = nullptr;
+        check_gpu(gpu::malloc_device(&d_k, h_k.size() * sizeof(float)), "w1 d_k");
+        check_gpu(gpu::malloc_device(&d_v, h_v.size() * sizeof(float)), "w1 d_v");
+        check_gpu(gpu::memcpy_async(d_k, h_k.data(), h_k.size() * sizeof(float), gpu::kHostToDevice, st), "w1 h2d k");
+        check_gpu(gpu::memcpy_async(d_v, h_v.data(), h_v.size() * sizeof(float), gpu::kHostToDevice, st), "w1 h2d v");
+        const size_t mat_bytes = static_cast<size_t>(total_n) * kv_stride * sizeof(uint16_t);
+        check_gpu(gpu::malloc_device(&dk_ref, mat_bytes), "w1 dk_ref");
+        check_gpu(gpu::malloc_device(&dv_ref, mat_bytes), "w1 dv_ref");
+        check_gpu(gpu::malloc_device(&dk_def, mat_bytes), "w1 dk_def");
+        check_gpu(gpu::malloc_device(&dv_def, mat_bytes), "w1 dv_def");
+
+        BasinKvPool ref_pool, def_pool;
+        ref_pool.init(cfg);
+        def_pool.init(cfg);
+
+        const int32_t pack_sz = 256;
+        const int32_t n_packs = total_prefill / pack_sz;
+        for (int32_t p = 0; p < n_packs; ++p) {
+            const int32_t start = p * pack_sz;
+            const bool more = (p + 1 < n_packs);
+            ref_pool.append_prefill_chunk_f32(0, d_k + size_t(start) * kv_stride, d_v + size_t(start) * kv_stride,
+                                              start, pack_sz, st, false);
+            def_pool.append_prefill_chunk_f32(0, d_k + size_t(start) * kv_stride, d_v + size_t(start) * kv_stride,
+                                              start, pack_sz, st, more);
+            if (start + pack_sz > cfg.resident_tokens()) {
+                const int32_t cur_len = start + pack_sz;
+                ref_pool.materialize_range_f16(0, 0, cur_len, dk_ref, dv_ref, st);
+                def_pool.materialize_range_f16(0, 0, cur_len, dk_def, dv_def, st);
+                std::vector<uint16_t> kr(size_t(cur_len) * kv_stride), vr(size_t(cur_len) * kv_stride);
+                std::vector<uint16_t> kd(size_t(cur_len) * kv_stride), vd(size_t(cur_len) * kv_stride);
+                check_gpu(gpu::memcpy_async(kr.data(), dk_ref, kr.size() * sizeof(uint16_t), gpu::kDeviceToHost, st), "w1 kr");
+                check_gpu(gpu::memcpy_async(vr.data(), dv_ref, vr.size() * sizeof(uint16_t), gpu::kDeviceToHost, st), "w1 vr");
+                check_gpu(gpu::memcpy_async(kd.data(), dk_def, kd.size() * sizeof(uint16_t), gpu::kDeviceToHost, st), "w1 kd");
+                check_gpu(gpu::memcpy_async(vd.data(), dv_def, vd.size() * sizeof(uint16_t), gpu::kDeviceToHost, st), "w1 vd");
+                check_gpu(gpu::stream_synchronize(st), "w1 mat sync");
+                expect_true(kr == kd && vr == vd, "w1 defer_hot_rebuild intermediate materialize_range_f16 must be bit-identical");
+            }
+        }
+
+        // Verify page tables and hot slabs are bit-identical after final pack!
+        std::vector<int32_t> g2c_r, c2g_r, g2c_d, c2g_d;
+        ref_pool.read_page_tables(0, g2c_r, c2g_r, st);
+        def_pool.read_page_tables(0, g2c_d, c2g_d, st);
+        expect_true(g2c_r == g2c_d && c2g_r == c2g_d, "w1 defer_hot_rebuild final page tables must be bit-identical");
+        verify_page_table_invariants(def_pool, 0, "w1_defer_final");
+
+        // Subsequent decode tokens must also stay bit-identical.
+        for (int32_t t = 0; t < total_decode; ++t) {
+            const int32_t pos = total_prefill + t;
+            ref_pool.append_decode_token_f32(0, d_k + size_t(pos) * kv_stride, d_v + size_t(pos) * kv_stride, pos, st);
+            def_pool.append_decode_token_f32(0, d_k + size_t(pos) * kv_stride, d_v + size_t(pos) * kv_stride, pos, st);
+        }
+        ref_pool.materialize_range_f16(0, 0, total_n, dk_ref, dv_ref, st);
+        def_pool.materialize_range_f16(0, 0, total_n, dk_def, dv_def, st);
+        std::vector<uint16_t> kr(size_t(total_n) * kv_stride), vr(size_t(total_n) * kv_stride);
+        std::vector<uint16_t> kd(size_t(total_n) * kv_stride), vd(size_t(total_n) * kv_stride);
+        check_gpu(gpu::memcpy_async(kr.data(), dk_ref, kr.size() * sizeof(uint16_t), gpu::kDeviceToHost, st), "w1 dkr");
+        check_gpu(gpu::memcpy_async(vr.data(), dv_ref, vr.size() * sizeof(uint16_t), gpu::kDeviceToHost, st), "w1 dvr");
+        check_gpu(gpu::memcpy_async(kd.data(), dk_def, kd.size() * sizeof(uint16_t), gpu::kDeviceToHost, st), "w1 dkd");
+        check_gpu(gpu::memcpy_async(vd.data(), dv_def, vd.size() * sizeof(uint16_t), gpu::kDeviceToHost, st), "w1 dvd");
+        check_gpu(gpu::stream_synchronize(st), "w1 decode mat sync");
+        expect_true(kr == kd && vr == vd, "w1 post-defer decode materialize_range_f16 must be bit-identical");
+
+        // Also check unaligned pack size (e.g. 125 tokens) across resident boundary!
+        ref_pool.reset_all(st);
+        def_pool.reset_all(st);
+        const int32_t upack = 125;
+        for (int32_t start = 0; start < 2400; start += upack) {
+            const int32_t take = std::min(upack, 2400 - start);
+            const bool more = (start + take < 2400);
+            ref_pool.append_prefill_chunk_f32(0, d_k + size_t(start) * kv_stride, d_v + size_t(start) * kv_stride,
+                                              start, take, st, false);
+            def_pool.append_prefill_chunk_f32(0, d_k + size_t(start) * kv_stride, d_v + size_t(start) * kv_stride,
+                                              start, take, st, more);
+        }
+        ref_pool.materialize_range_f16(0, 0, 2400, dk_ref, dv_ref, st);
+        def_pool.materialize_range_f16(0, 0, 2400, dk_def, dv_def, st);
+        kr.resize(size_t(2400) * kv_stride); vr.resize(size_t(2400) * kv_stride);
+        kd.resize(size_t(2400) * kv_stride); vd.resize(size_t(2400) * kv_stride);
+        check_gpu(gpu::memcpy_async(kr.data(), dk_ref, kr.size() * sizeof(uint16_t), gpu::kDeviceToHost, st), "w1 ukr");
+        check_gpu(gpu::memcpy_async(vr.data(), dv_ref, vr.size() * sizeof(uint16_t), gpu::kDeviceToHost, st), "w1 uvr");
+        check_gpu(gpu::memcpy_async(kd.data(), dk_def, kd.size() * sizeof(uint16_t), gpu::kDeviceToHost, st), "w1 ukd");
+        check_gpu(gpu::memcpy_async(vd.data(), dv_def, vd.size() * sizeof(uint16_t), gpu::kDeviceToHost, st), "w1 uvd");
+        check_gpu(gpu::stream_synchronize(st), "w1 unaligned sync");
+        expect_true(kr == kd && vr == vd, "w1 unaligned defer_hot_rebuild must be bit-identical");
+
+        gpu::free_device(d_k);
+        gpu::free_device(d_v);
+        gpu::free_device(dk_ref);
+        gpu::free_device(dv_ref);
+        gpu::free_device(dk_def);
+        gpu::free_device(dv_def);
+    }
+
+    // 2) Long-context truncate_layer Fast Path B (new_full_blks == old_full_blks && new_open == 0):
+    //    reject speculative tokens back to exact block boundary (288 > W*B=256), then decode across
+    //    the next block boundary (288..310) and verify bit-identical KV, hot slab, and page tables!
+    {
+        BasinKvConfig cfg;
+        cfg.n_layers = 1;
+        cfg.n_head_q = H_q;
+        cfg.n_head_kv = H_kv;
+        cfg.head_dim = D;
+        cfg.block_size = B;
+        cfg.sink_blocks = 2;
+        cfg.sparse_blocks = 8;
+        cfg.local_blocks = 5;
+        cfg.max_seq_len = 512;
+        cfg.index_mode = BasinIndexMode::kQuestInt8;
+        cfg.host_quant = hq;
+        cfg.hot_quant = hotq;
+        // W = 2 + 8 + 5 + 1 = 16 -> W * B = 256
+
+        const int32_t base_n = 288;  // 18 * 16, exact block boundary > 256
+        const int32_t dec_n = 22;    // 288..309 (crosses 304)
+        const int32_t total_n = base_n + dec_n;
+
+        std::mt19937 rng(0x54524E30u + static_cast<uint32_t>(hq) * 11u + static_cast<uint32_t>(hotq));
+        std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+        std::vector<float> h_k(static_cast<size_t>(total_n) * kv_stride);
+        std::vector<float> h_v(static_cast<size_t>(total_n) * kv_stride);
+        std::vector<float> h_bad_k(static_cast<size_t>(3) * kv_stride);
+        std::vector<float> h_bad_v(static_cast<size_t>(3) * kv_stride);
+        for (auto& x : h_k) x = dist(rng);
+        for (auto& x : h_v) x = dist(rng);
+        for (auto& x : h_bad_k) x = 7.5f + dist(rng);
+        for (auto& x : h_bad_v) x = -7.5f + dist(rng);
+
+        float *d_k = nullptr, *d_v = nullptr, *d_bk = nullptr, *d_bv = nullptr;
+        uint16_t *dk_ref = nullptr, *dv_ref = nullptr, *dk_tr = nullptr, *dv_tr = nullptr;
+        check_gpu(gpu::malloc_device(&d_k, h_k.size() * sizeof(float)), "w1t d_k");
+        check_gpu(gpu::malloc_device(&d_v, h_v.size() * sizeof(float)), "w1t d_v");
+        check_gpu(gpu::malloc_device(&d_bk, h_bad_k.size() * sizeof(float)), "w1t d_bk");
+        check_gpu(gpu::malloc_device(&d_bv, h_bad_v.size() * sizeof(float)), "w1t d_bv");
+        check_gpu(gpu::memcpy_async(d_k, h_k.data(), h_k.size() * sizeof(float), gpu::kHostToDevice, st), "w1t h2d k");
+        check_gpu(gpu::memcpy_async(d_v, h_v.data(), h_v.size() * sizeof(float), gpu::kHostToDevice, st), "w1t h2d v");
+        check_gpu(gpu::memcpy_async(d_bk, h_bad_k.data(), h_bad_k.size() * sizeof(float), gpu::kHostToDevice, st), "w1t h2d bk");
+        check_gpu(gpu::memcpy_async(d_bv, h_bad_v.data(), h_bad_v.size() * sizeof(float), gpu::kHostToDevice, st), "w1t h2d bv");
+        const size_t mat_bytes = static_cast<size_t>(total_n) * kv_stride * sizeof(uint16_t);
+        check_gpu(gpu::malloc_device(&dk_ref, mat_bytes), "w1t dkr");
+        check_gpu(gpu::malloc_device(&dv_ref, mat_bytes), "w1t dvr");
+        check_gpu(gpu::malloc_device(&dk_tr, mat_bytes), "w1t dkt");
+        check_gpu(gpu::malloc_device(&dv_tr, mat_bytes), "w1t dvt");
+
+        BasinKvPool ref_pool, tr_pool;
+        ref_pool.init(cfg);
+        tr_pool.init(cfg);
+        ref_pool.append_prefill_chunk_f32(0, d_k, d_v, 0, base_n, st);
+        tr_pool.append_prefill_chunk_f32(0, d_k, d_v, 0, base_n, st);
+
+        // Speculate 3 bogus tokens at 288, 289, 290 (crossing boundary 288 -> flushes/rotates blk 17!),
+        // then truncate back to exact boundary 288 (Fast Path B new_open == 0)!
+        for (int32_t t = 0; t < 3; ++t)
+            tr_pool.append_decode_token_f32(0, d_bk + size_t(t) * kv_stride, d_bv + size_t(t) * kv_stride, base_n + t, st);
+        tr_pool.truncate_layer(0, base_n, st);
+        expect_true(tr_pool.seq_len(0) == base_n, "w1 trunc0 sets seq_len == 288");
+
+        // Now decode true tokens 288..309 on both pools!
+        for (int32_t t = 0; t < dec_n; ++t) {
+            const int32_t pos = base_n + t;
+            ref_pool.append_decode_token_f32(0, d_k + size_t(pos) * kv_stride, d_v + size_t(pos) * kv_stride, pos, st);
+            tr_pool.append_decode_token_f32(0, d_k + size_t(pos) * kv_stride, d_v + size_t(pos) * kv_stride, pos, st);
+        }
+        ref_pool.materialize_range_f16(0, 0, total_n, dk_ref, dv_ref, st);
+        tr_pool.materialize_range_f16(0, 0, total_n, dk_tr, dv_tr, st);
+        std::vector<uint16_t> kr(size_t(total_n) * kv_stride), vr(size_t(total_n) * kv_stride);
+        std::vector<uint16_t> kt(size_t(total_n) * kv_stride), vt(size_t(total_n) * kv_stride);
+        check_gpu(gpu::memcpy_async(kr.data(), dk_ref, kr.size() * sizeof(uint16_t), gpu::kDeviceToHost, st), "w1t kr");
+        check_gpu(gpu::memcpy_async(vr.data(), dv_ref, vr.size() * sizeof(uint16_t), gpu::kDeviceToHost, st), "w1t vr");
+        check_gpu(gpu::memcpy_async(kt.data(), dk_tr, kt.size() * sizeof(uint16_t), gpu::kDeviceToHost, st), "w1t kt");
+        check_gpu(gpu::memcpy_async(vt.data(), dv_tr, vt.size() * sizeof(uint16_t), gpu::kDeviceToHost, st), "w1t vt");
+        check_gpu(gpu::stream_synchronize(st), "w1t mat sync");
+        expect_true(kr == kt && vr == vt, "w1 trunc0 post-boundary decode materialize_range_f16 must be bit-identical");
+
+        std::vector<int32_t> g2c_r, c2g_r, g2c_t, c2g_t;
+        ref_pool.read_page_tables(0, g2c_r, c2g_r, st);
+        tr_pool.read_page_tables(0, g2c_t, c2g_t, st);
+        expect_true(g2c_r == g2c_t && c2g_r == c2g_t, "w1 trunc0 post-boundary page tables must be bit-identical");
+        verify_page_table_invariants(tr_pool, 0, "w1_trunc0_post_decode");
+
+        // Also check prepare_for_graph() + append_decode_token_graph_f32 right after trunc0!
+        tr_pool.reset_all(st);
+        tr_pool.append_prefill_chunk_f32(0, d_k, d_v, 0, base_n, st);
+        for (int32_t t = 0; t < 2; ++t)
+            tr_pool.append_decode_token_f32(0, d_bk + size_t(t) * kv_stride, d_bv + size_t(t) * kv_stride, base_n + t, st);
+        tr_pool.truncate_layer(0, base_n, st);
+        tr_pool.prepare_for_graph(st);
+        for (int32_t t = 0; t < dec_n; ++t) {
+            const int32_t pos = base_n + t;
+            tr_pool.append_decode_token_graph_f32(0, d_k + size_t(pos) * kv_stride, d_v + size_t(pos) * kv_stride,
+                                                  nullptr, st);
+        }
+        tr_pool.sync_host_state(st);
+        tr_pool.materialize_range_f16(0, 0, total_n, dk_tr, dv_tr, st);
+        check_gpu(gpu::memcpy_async(kt.data(), dk_tr, kt.size() * sizeof(uint16_t), gpu::kDeviceToHost, st), "w1t gkt");
+        check_gpu(gpu::memcpy_async(vt.data(), dv_tr, vt.size() * sizeof(uint16_t), gpu::kDeviceToHost, st), "w1t gvt");
+        check_gpu(gpu::stream_synchronize(st), "w1t gmat sync");
+        expect_true(kr == kt && vr == vt, "w1 trunc0 + prepare_for_graph decode must be bit-identical");
+
+        gpu::free_device(d_k);
+        gpu::free_device(d_v);
+        gpu::free_device(d_bk);
+        gpu::free_device(d_bv);
+        gpu::free_device(dk_ref);
+        gpu::free_device(dv_ref);
+        gpu::free_device(dk_tr);
+        gpu::free_device(dv_tr);
+    }
+
+    gpu::stream_destroy(st);
+}
+
 }  // namespace
 
 int main() {
@@ -4608,6 +4857,10 @@ int main() {
     test_summary_skip_copy_and_q8(BasinIndexMode::kSphereInt4, BasinHotQuant::kF16);
     test_summary_skip_copy_and_q8(BasinIndexMode::kQuestInt8, BasinHotQuant::kQ8_0);
     test_summary_skip_copy_and_q8(BasinIndexMode::kSphereInt4, BasinHotQuant::kQ8_0);
+    test_wave1_defer_hot_rebuild_and_trunc0(BasinHostQuant::kInt8, BasinHotQuant::kF16);
+    test_wave1_defer_hot_rebuild_and_trunc0(BasinHostQuant::kWhtInt4, BasinHotQuant::kF16);
+    test_wave1_defer_hot_rebuild_and_trunc0(BasinHostQuant::kInt8, BasinHotQuant::kQ8_0);
+    test_wave1_defer_hot_rebuild_and_trunc0(BasinHostQuant::kWhtInt4, BasinHotQuant::kQ8_0);
 
     if (g_failures > 0) {
         std::fprintf(stderr, "poly_basinkv_parity: %d failure(s)\n", g_failures);

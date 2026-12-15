@@ -508,8 +508,9 @@ void BasinKvPool::join_all_pending(void*) {}
 void BasinKvPool::join_bg_in_capture(void*) {}
 void BasinKvPool::mark_device_state_dirty() noexcept {}
 void BasinKvPool::sync_host_state(void*) {}
+void BasinKvPool::prepare_for_graph(void*) {}
 void BasinKvPool::sync_background() {}
-void BasinKvPool::append_prefill_chunk_f32(int32_t, const float*, const float*, int32_t, int32_t, void*) {
+void BasinKvPool::append_prefill_chunk_f32(int32_t, const float*, const float*, int32_t, int32_t, void*, bool) {
     throw std::runtime_error("BasinKV is not supported on this backend");
 }
 void BasinKvPool::materialize_range_f16(int32_t, int32_t, int32_t, uint16_t*, uint16_t*, void*) {

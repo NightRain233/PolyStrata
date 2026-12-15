@@ -380,14 +380,22 @@ public:
     /// Synchronize host-side `seq_len`/`step` mirrors from device scalars if dirty.
     void sync_host_state(void* main_stream = nullptr);
 
+    /// Materialize any deferred hot-slab or pre-rotated boundary state before CUDA/Metal graph capture/replay.
+    /// Zero-cost no-op when all layers are already in canonical hot-slab layout.
+    void prepare_for_graph(void* main_stream = nullptr);
+
     /// Host-blocking sync of the background lookahead stream (diagnostics / teardown / tests).
     void sync_background();
 
     /// Streaming chunked prefill: appends `n_tokens` FP32 NHD `[n_tokens, H_kv, D]` starting at
     /// `start_pos`. Auto-truncates if `start_pos < layer.seq_len`. Flushes all newly completed
     /// blocks to pinned host KV, seals their GPU index, and updates the GPU hot slab.
+    /// When `defer_hot_rebuild` is true (intermediate multi-pack prefill chunks past `W * B`),
+    /// skips `rebuild_hot_slab_for_len()` while keeping cold blocks and open-tail rows valid for
+    /// exact `materialize_range_f16()` attention until the final pack rebuilds the hot slab once.
     void append_prefill_chunk_f32(int32_t layer, const float* k_f32, const float* v_f32,
-                                  int32_t start_pos, int32_t n_tokens, void* main_stream = nullptr);
+                                  int32_t start_pos, int32_t n_tokens, void* main_stream = nullptr,
+                                  bool defer_hot_rebuild = false);
 
     /// Reconstruct logical rows `[row0, row0 + count)` into contiguous FP16 NHD GPU buffers
     /// `dst_k_f16` / `dst_v_f16` (`[count, H_kv, D]`) from pinned host KV + any open-tail rows

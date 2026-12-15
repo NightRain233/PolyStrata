@@ -195,10 +195,28 @@ public:
         metal_swap_prev_bytes_ = prev_swap;
         metal_swap_low_bytes_ = low_swap;
         metal_swapout_prev_bytes_ = prev_swapout;
+        metal_calm_swap_samples_ = 0;
+        metal_calm_swap_last_ms_ = -1;
     }
     uint64_t swap_prev() const { return metal_swap_prev_bytes_; }
     uint64_t swap_low() const { return metal_swap_low_bytes_; }
     uint64_t swapout_prev() const { return metal_swapout_prev_bytes_; }
+    int calm_swap_samples() const { return metal_calm_swap_samples_; }
+    const char* rekeep_backoff_reason() const { return rekeep_backoff_reason_; }
+    void refill_with_limit(size_t limit) {
+        recorded_ = true;
+        metal_cache_limit_ = limit;
+        if (exp_) {
+            cudaFree(exp_);
+            exp_ = nullptr;
+            dev_allocs_.clear();
+        }
+        cached_ = 0;
+        exp_at_ = 0;
+        layers_[0].slot.assign((size_t) n_expert_, nullptr);
+        fill_expert_cache();
+        metal_cache_limit_ = SIZE_MAX;
+    }
     unsigned growth_samples() const { return metal_growth_samples_; }
     int64_t last_shrink_ms() const { return metal_last_shrink_ms_; }
     int64_t last_mid_poll_ms() const { return metal_last_mid_poll_ms_; }
@@ -293,9 +311,15 @@ public:
         cached_ = cached;
     }
     int test_bell_chunk() const { return metal_bell_chunk_size(); }
+    bool allow_record = true;
+    bool allow_direct = false;
     void set_defer_rank(int r) { opt_.defer_rank = r; }
+    void set_in_step(bool v) { in_step_ = v; }
+    void set_workers_count(int n) { workers_ = std::make_shared<strata::poly::Workers>(n); }
     bool test_bell_on(int n) const { return bell_on(n); }
     bool metal_bell_defer_ok() const override { return bell_defer_ok; }
+    bool can_record(int) const override { return allow_record; }
+    bool can_direct_bell(int) const override { return allow_direct; }
     void fill(unsigned char byte) {
         for (const auto& b : bufs_) ck(g::memset_async(b.p, byte, b.capacity, static_cast<g::Stream>(st_)));
         ck(g::stream_synchronize(static_cast<g::Stream>(st_)));
@@ -2058,14 +2082,14 @@ int main() {
             e.host = (uint64_t(4) << 30) - (uint64_t(600) << 20);
             require(e.mind() && e.resizes == 1 && e.resized_to == (size_t(424) << 20),
                     "pressure >= 512 MiB did not immediately shrink by the host reserve deficit");
-            e.host = (uint64_t(4) << 30) + (uint64_t(640) << 20);
+            e.host = (uint64_t(4) << 30) + (uint64_t(400) << 20);
             require(!e.mind() && !e.mind() && e.resizes == 1,
-                    "growth margin ignored the refill cushion");
-            e.host = (uint64_t(4) << 30) + (uint64_t(768) << 20) + 1;
+                    "sub-512 MiB growth delta should not thrash cache");
+            e.host = (uint64_t(4) << 30) + (uint64_t(512) << 20) + 1;
             require(!e.mind() && e.resizes == 1, "cache grew on its first high-headroom observation");
             e.host = (uint64_t(4) << 30) + (uint64_t(64) << 10);
             require(!e.mind(), "small headroom changed the cache");
-            e.host = (uint64_t(4) << 30) + (uint64_t(768) << 20) + 1;
+            e.host = (uint64_t(4) << 30) + (uint64_t(512) << 20) + 1;
             require(!e.mind() && e.resizes == 1, "low headroom did not reset growth hysteresis");
             require(e.mind() && e.resizes == 2, "two high-headroom boundaries did not grow the cache");
             e.freeze_policy(); e.host = 0;
@@ -4700,6 +4724,169 @@ int main() {
             require(eng.test_predict_partial_cache(), "expert_cap_ < total should predict partial cache");
             eng.configure_auto_window_fixture(4, size_t(1) << 20, 4);
             require(!eng.test_predict_partial_cache(), "expert_cap_ == total should predict all-cached");
+        }
+        {
+            // Wave 1 unit tests:
+            // (A) metal_swap_low_bytes_ calm re-baselining (P0-3C): stabilized swap re-baselines after 2 calm
+            //     samples >= 5000 ms apart while active thrashing resets calm count and stays swap_growing.
+            constexpr uint64_t kMiB = uint64_t(1) << 20;
+            constexpr uint64_t kGiB = uint64_t(1) << 30;
+            const uint64_t total16 = 16 * kGiB;
+            const size_t cap16 = size_t((total16 / 100) * 48 + ((total16 % 100) * 48) / 100);
+            const size_t dense_pp = 2000 * kMiB;
+            const size_t calm_cap_cache = (cap16 - 1024 * kMiB) - dense_pp;
+            const size_t trim_cap_cache = (cap16 - 2048 * kMiB) - dense_pp;
+
+            MemoryEngine cs;
+            cs.total_ram = total16;
+            cs.policy_fixture();
+            cs.set_cache_bytes(trim_cap_cache);
+            cs.mock_metal_used = dense_pp + trim_cap_cache;
+            cs.host = 8 * kGiB;
+            cs.small_host = 8 * kGiB;
+            // Swap rose from 6.9 GiB -> 8.0 GiB (> 128 MiB above low_bytes) and now holds flat at 8.0 GiB.
+            const uint64_t sw_low0 = 6900 * kMiB;
+            const uint64_t sw_flat = 8000 * kMiB;
+            cs.set_swap_baseline(sw_flat, sw_low0, 200 * kMiB);
+            cs.mock_vm_stats = {2500 * kMiB, 1500 * kMiB, 8 * kGiB, sw_flat, true, 2, 200 * kMiB};
+
+            // 1st calm sample: calm_samples -> 1, low_bytes not yet re-baselined -> still blocks growth.
+            require(!cs.mind_at(100000, true) && cs.calm_swap_samples() == 1 && cs.swap_low() == sw_low0 && cs.resizes == 0,
+                    "Wave1 P0-3C: 1st calm sample must not re-baseline swap_low yet");
+            // Too soon (+3000 ms < 5000 ms): calm_samples stays 1.
+            require(!cs.mind_at(103000, true) && cs.calm_swap_samples() == 1 && cs.swap_low() == sw_low0 && cs.resizes == 0,
+                    "Wave1 P0-3C: calm sample < 5000 ms apart must not increment calm_swap_samples");
+            // Active swapout thrash (+40 MiB > 32 MiB): resets calm count and keeps swap_low untouched!
+            cs.mock_vm_stats.swapout_bytes = 240 * kMiB;
+            require(!cs.mind_at(106000, true) && cs.calm_swap_samples() == 0 && cs.swap_low() == sw_low0 && cs.resizes == 0,
+                    "Wave1 P0-3C: active swapout thrash must reset calm_swap_samples and preserve swap_low");
+            // Now stabilize flat again: 1st calm sample at t=110000, 2nd calm sample at t=115000 (+5000 ms) -> re-baselines
+            // AND resets calm_swap_samples_ back to 0!
+            require(!cs.mind_at(110000, true) && cs.calm_swap_samples() == 1 && cs.swap_low() == sw_low0,
+                    "Wave1 P0-3C: 1st post-thrash calm sample should set calm_swap_samples=1");
+            require(!cs.mind_at(115000, true) && cs.calm_swap_samples() == 0 && cs.swap_low() == sw_flat &&
+                        cs.growth_samples() == 1,
+                    "Wave1 P0-3C: 2nd calm sample (+5000 ms) must re-baseline swap_low, reset calm_swap_samples, and arm regrowth");
+            // Following calm sample (+5000 ms) completes growth back to calm_cap_cache (calm_swap_samples stays 0 while low == swap_used)!
+            require(cs.mind_at(120000, true) && cs.calm_swap_samples() == 0 && cs.resizes == 1 &&
+                        cs.resized_to == calm_cap_cache,
+                    "Wave1 P0-3C: cache did not regrow after stabilized swap re-baselined");
+            // Subsequent +200 MiB spike while already at trim_cap_cache (no resize -> no refresh_vm_baseline) must
+            // keep calm_swap_samples==0 and require 2 fresh calm samples >= 5000 ms apart before re-baselining again.
+            cs.set_cache_bytes(trim_cap_cache);
+            cs.mock_metal_used = dense_pp + trim_cap_cache;
+            const uint64_t sw_flat2 = sw_flat + 200 * kMiB;
+            cs.mock_vm_stats.swap_used_bytes = sw_flat2;
+            require(!cs.mind_at(126000, true) && cs.calm_swap_samples() == 0 && cs.swap_low() == sw_flat &&
+                        cs.growth_samples() == 0,
+                    "Wave1 P0-3C: post-rebaseline +200 MiB spike must block growth and keep calm_swap_samples==0");
+            require(!cs.mind_at(132000, true) && cs.calm_swap_samples() == 1 && cs.swap_low() == sw_flat,
+                    "Wave1 P0-3C: 1st flat sample after 2nd spike must NOT re-baseline immediately");
+            require(!cs.mind_at(138000, true) && cs.calm_swap_samples() == 0 && cs.swap_low() == sw_flat2,
+                    "Wave1 P0-3C: 2nd flat sample (+6000 ms) after 2nd spike must re-baseline and reset calm_swap_samples");
+
+            // Steady +15 MiB/poll creep across 10 polls (+150 MiB > 128 MiB kMetalSwapCreepBytes) must NEVER count
+            // as calm, must keep swap_low pinned to creep_start, and must trigger metal_swap_is_growing() == true!
+            const size_t floor16 = size_t((total16 / 100) * 30 + ((total16 % 100) * 30) / 100);
+            const size_t floor_cache = floor16 - dense_pp;
+            MemoryEngine creep;
+            creep.total_ram = total16;
+            creep.policy_fixture();
+            creep.set_cache_bytes(floor_cache);
+            creep.mock_metal_used = dense_pp + floor_cache;
+            creep.host = size_t(1536) << 20;  // free == host_reserve -> target == held (no resize during creep polls)
+            creep.small_host = creep.host;
+            const uint64_t creep_start = 7000 * kMiB;
+            creep.set_swap_baseline(creep_start, creep_start, 200 * kMiB);
+            creep.mock_vm_stats = {2500 * kMiB, 1500 * kMiB, 8 * kGiB, creep_start, true, 2, 200 * kMiB};
+            for (int k = 1; k <= 10; ++k) {
+                const uint64_t prev_sw = creep_start + uint64_t(k - 1) * (15 * kMiB);
+                creep.mock_vm_stats.swap_used_bytes = creep_start + uint64_t(k) * (15 * kMiB);
+                (void) creep.mind_at(200000 + int64_t(k) * 6000, true);
+                require(creep.calm_swap_samples() == 0 && creep.swap_low() == creep_start,
+                        "Wave1 P0-3C: steady +15 MiB/poll creep must never count as calm or re-baseline swap_low");
+                const bool growing = MemoryEngine::eval_swap_is_growing(creep.mock_vm_stats, prev_sw,
+                                                                        creep.swap_low(), 200 * kMiB);
+                require(growing == (k >= 9),
+                        "Wave1 P0-3C: +15 MiB/poll creep must flip metal_swap_is_growing() to true once > 128 MiB");
+            }
+            // Even with abundant host headroom, poll 11 (+165 MiB) must still block regrowth.
+            creep.host = 8 * kGiB;
+            creep.small_host = 8 * kGiB;
+            creep.mock_vm_stats.swap_used_bytes = creep_start + 11 * (15 * kMiB);
+            require(!creep.mind_at(266000, true) && creep.growth_samples() == 0 && creep.resizes == 0 &&
+                        creep.calm_swap_samples() == 0 && creep.swap_low() == creep_start,
+                    "Wave1 P0-3C: steady creep > 128 MiB must block cache regrowth");
+
+            // (B) P0-3D: fill_expert_cache() with metal_cache_limit_ != SIZE_MAX must NOT double-subtract kMetalRefillCushion.
+            MemoryEngine rc(true);
+            rc.total_ram = 64 * kGiB;
+            rc.host = 32 * kGiB;
+            const size_t mat_b = size_t(4) << 20;  // 12 MiB per expert (3 matrices)
+            rc.small_cache_fill_fixture(/*n_exp=*/64, mat_b, 0, 4, true, 0);  // 64 * 12 MiB = 768 MiB total
+            // Set explicit target limit = 600 MiB (> 512 MiB threshold where old code subtracted 256 MiB cushion!).
+            // Without double-subtraction, 600 MiB fits 49 experts (~588 MiB); with the old 256 MiB subtraction
+            // it would only fit ~28 experts (~336 MiB).
+            rc.refill_with_limit(size_t(600) << 20);
+            require(rc.cached_experts() >= 45 && rc.cached_experts() <= 50,
+                    "Wave1 P0-3D: explicit metal_cache_limit_ double-subtracted kMetalRefillCushion");
+
+            // (C) P1-5A: rekeep() preserves root denial reason in rekeep_backoff_reason_.
+            MemoryEngine rr;
+            rr.total_ram = total16;
+            rr.setup_bounded_reseed_pool(1280 * kMiB, 4, size_t(1) << 20);
+            rr.set_swap_baseline(sw_flat, sw_flat, 100 * kMiB);
+            rr.host = 850 * kMiB;
+            rr.small_host = 4000 * kMiB;
+            rr.mock_vm_stats = {2600 * kMiB, 1900 * kMiB, 5 * kGiB, sw_flat, true, 2, 140 * kMiB};
+            rr.call_rekeep();
+            require(rr.rekeep_backed_off_flag() && rr.rekeep_backoff_reason() != nullptr &&
+                        std::strcmp(rr.rekeep_backoff_reason(), "swap-growing") == 0,
+                    "Wave1 P1-5A: rekeep() did not preserve swap-growing backoff reason");
+
+            // (D) P0-1: defensive bell_on() guard when !can_record(n) and direct-bell cannot run.
+            struct EnvSave {
+                std::string k, v;
+                bool had = false;
+                explicit EnvSave(const char* name) : k(name) {
+                    if (const char* cur = std::getenv(name)) { had = true; v = cur; }
+                }
+                ~EnvSave() {
+                    if (had) setenv(k.c_str(), v.c_str(), 1);
+                    else unsetenv(k.c_str());
+                }
+            };
+            EnvSave g_b("STRATA_METAL_BELL"), g_f("STRATA_METAL_BELL_FORCE"), g_d("STRATA_METAL_BELL_DIRECT");
+            unsetenv("STRATA_METAL_BELL");
+            unsetenv("STRATA_METAL_BELL_FORCE");
+            unsetenv("STRATA_METAL_BELL_DIRECT");
+            MemoryEngine bg;
+            bg.bell_fixture();
+            bg.set_workers_count(7);
+            bg.set_defer_rank(0);
+            bg.allow_record = false;
+            bg.allow_direct = false;
+            bg.set_in_step(false);
+            require(!bg.test_bell_on(1),
+                    "Wave1 P0-1: !can_record && !can_direct_bell with defer_rank>=0 and <12 workers must disable bell_on");
+            bg.set_in_step(true);
+            require(!bg.test_bell_on(2),
+                    "Wave1 P0-1: !can_record && !can_direct_bell in step() must disable bell_on");
+            bg.allow_direct = true;
+            require(bg.test_bell_on(2),
+                    "Wave1 P0-1: !can_record && can_direct_bell with default direct-bell enabled must allow bell_on");
+            bg.set_in_step(false);
+            require(bg.test_bell_on(1),
+                    "Wave1 P0-1: !can_record && can_direct_bell in run() with default direct-bell enabled must allow bell_on");
+            setenv("STRATA_METAL_BELL_DIRECT", "0", 1);
+            require(!bg.test_bell_on(1),
+                    "Wave1 P0-1: STRATA_METAL_BELL_DIRECT=0 with !can_record and defer_rank>=0 must disable bell_on");
+            bg.set_in_step(true);
+            require(!bg.test_bell_on(2),
+                    "Wave1 P0-1: STRATA_METAL_BELL_DIRECT=0 with !can_record in step() must disable bell_on");
+            setenv("STRATA_METAL_BELL_FORCE", "1", 1);
+            require(bg.test_bell_on(2),
+                    "Wave1 P0-1: STRATA_METAL_BELL_FORCE=1 must override defensive bell_on guard");
         }
         std::puts("Metal KV growth, rollback, graphs, sequences and memory reserve: OK");
     } catch (const std::exception& e) { std::fprintf(stderr, "%s\n", e.what()); return 1; }

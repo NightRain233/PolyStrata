@@ -1,14 +1,15 @@
-"""STRATA_METAL_BELL_DIRECT=1 on a tiny model with half its experts in VRAM and --defer-rank 0: calls that are not
-recorded whole (--no-graphs) ring the doorbell in chunks and give the tokens of the recorded pass and of the host
-path (STRATA_METAL_BELL=0), for any chunk size, alone and in a --batch; it stays off without the variable, without
---defer-rank and with BasinKV."""
+"""Direct-chunked Metal Doorbell on a tiny model with half its experts in VRAM and --defer-rank 0: calls that are not
+recorded whole (--no-graphs, BasinKV, or warmup tokens) ring the doorbell in chunks by default (unless
+STRATA_METAL_BELL_DIRECT=0) and give the exact tokens of the recorded pass and of the host path (STRATA_METAL_BELL=0),
+for any chunk size, alone, in a --batch, and with BasinKV; it stays off when STRATA_METAL_BELL_DIRECT=0 or without
+--defer-rank."""
 import os
 import subprocess
 import sys
 
 exe, model = sys.argv[1:3]
 extra = sys.argv[3:]
-NOTE = "STRATA_METAL_BELL_DIRECT=1"
+NOTE = "metal doorbell direct chunking active"
 PARTIAL = {"STRATA_GPU_EXPERTS": "4", "STRATA_FREEZE_EXPERTS": "1"}
 
 
@@ -26,30 +27,33 @@ def run(*flags, env=None):
 
 
 DEFER = ("--defer-rank", "0")
-recorded, err = run(*DEFER)
-assert NOTE not in err
+recorded, err = run(*DEFER, env={"STRATA_METAL_BELL_DIRECT": "0"})
+assert NOTE not in err, err
 host, _ = run(*DEFER, env={"STRATA_METAL_BELL": "0"})
 assert recorded == host, f"recorded {recorded} != host {host}"
-# off: the variable unset or 0 prints nothing
-for env in (None, {"STRATA_METAL_BELL_DIRECT": "0"}):
-    _, err = run("--no-graphs", *DEFER, env=env)
-    assert NOTE not in err, err
-for chunk in (None, "1", "3", "0"):
-    env = {"STRATA_METAL_BELL_DIRECT": "1"}
-    if chunk is not None:
-        env["STRATA_METAL_BELL_CHUNK"] = chunk
-    out, err = run("--no-graphs", *DEFER, env=env)
-    assert NOTE in err, f"chunk {chunk}: the direct path did not run\n{err}"
-    assert out == recorded, f"chunk {chunk}: {out} != {recorded}"
-# a batch's steps: every sequence gives its answer alone
-_, err = run("--no-graphs", *DEFER, "--batch", "2", "--check-batch", "2", "--check-stagger",
-             env={"STRATA_METAL_BELL_DIRECT": "1"})
+# kill switch: STRATA_METAL_BELL_DIRECT=0 stays off and matches host reference
+off_out, err = run("--no-graphs", *DEFER, env={"STRATA_METAL_BELL_DIRECT": "0"})
+assert NOTE not in err and off_out == recorded, (off_out, recorded, err)
+# default ON (unset) and explicit "1" both run direct chunked doorbell across all chunk sizes
+for base_env in ({}, {"STRATA_METAL_BELL_DIRECT": "1"}):
+    for chunk in (None, "1", "3", "0"):
+        env = dict(base_env)
+        if chunk is not None:
+            env["STRATA_METAL_BELL_CHUNK"] = chunk
+        out, err = run("--no-graphs", *DEFER, env=env)
+        assert NOTE in err, f"env={env}: the direct path did not run\n{err}"
+        assert out == recorded, f"env={env}: {out} != {recorded}"
+# a batch's steps: every sequence gives its answer alone (default ON without env var)
+_, err = run("--no-graphs", *DEFER, "--batch", "2", "--check-batch", "2", "--check-stagger")
 assert NOTE in err and err.count(" tokens as on its own") == 2, err
-# not without --defer-rank, nor with BasinKV
+# not without --defer-rank
 _, err = run("--no-graphs", env={"STRATA_METAL_BELL_DIRECT": "1"})
 assert NOTE not in err, err
+# BasinKV UVA: direct chunked doorbell runs by default and matches host / kill-switch output
 bkv = ("--basinkv", "--basinkv-resident", "256")
-off, _ = run("--no-graphs", *DEFER, *bkv)
-out, err = run("--no-graphs", *DEFER, *bkv, env={"STRATA_METAL_BELL_DIRECT": "1"})
-assert NOTE not in err and out == off, (out, off, err)
+bkv_host, _ = run("--no-graphs", *DEFER, *bkv, env={"STRATA_METAL_BELL": "0"})
+bkv_off, err_off = run("--no-graphs", *DEFER, *bkv, env={"STRATA_METAL_BELL_DIRECT": "0"})
+assert NOTE not in err_off and bkv_off == bkv_host, (bkv_off, bkv_host, err_off)
+bkv_on, err_on = run("--no-graphs", *DEFER, *bkv)
+assert NOTE in err_on and bkv_on == bkv_host, (bkv_on, bkv_host, err_on)
 print("bell_direct_test: ok")

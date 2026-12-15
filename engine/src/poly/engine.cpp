@@ -1570,6 +1570,7 @@ Engine::~Engine() {
     metal_unregister_all_nocopy();
     free_agg_buffers();
     dq_cache_free(st_);
+    metal_dq_cache_used_ = false;
 #endif
     free_pieces(mirror_blocks_);
     free_pieces(lock_blocks_);
@@ -2563,6 +2564,7 @@ constexpr uint32_t kMetalVmPressureWarn = 2;
 constexpr uint32_t kMetalVmPressureCritical = 4;
 constexpr uint64_t kMetalSwapJumpBytes = uint64_t(32) << 20;
 constexpr uint64_t kMetalSwapCreepBytes = uint64_t(128) << 20;
+constexpr int64_t kMetalCalmSwapSpacingMs = 5000;
 
 // On 16 GiB Macs with a ~7 GiB Metal working set, XNU routinely reports WARN (2) as normal steady-state
 // immediately after model load; only CRITICAL (4) (or active swapout/wired/compressor growth) is an emergency.
@@ -3149,8 +3151,38 @@ bool Engine::metal_mind_memory(bool allow_grow) {
     const uint64_t total_ram = metal_host_total_bytes();
     const MetalVmStats vm = metal_vm_stats();
     const uint32_t eff_pressure = metal_effective_pressure(vm.pressure_level, vm.valid);
+    const uint64_t prev_swap = metal_swap_prev_bytes_;
+    const uint64_t prev_swapout = metal_swapout_prev_bytes_;
+    if (allow_grow && vm.valid) {
+        const bool swap_calm =
+            metal_swap_low_bytes_ < vm.swap_used_bytes &&
+            prev_swap != UINT64_MAX && vm.swap_used_bytes <= prev_swap;
+        const bool swapout_calm =
+            prev_swapout == UINT64_MAX || vm.swapout_bytes <= prev_swapout ||
+            (vm.swapout_bytes - prev_swapout) <= kMetalSwapJumpBytes;
+        if (swap_calm && swapout_calm && eff_pressure < kMetalVmPressureCritical) {
+            if (metal_calm_swap_samples_ == 0) {
+                metal_calm_swap_samples_ = 1;
+                metal_calm_swap_last_ms_ = now_ms;
+            } else if (metal_calm_swap_last_ms_ < 0 || now_ms < metal_calm_swap_last_ms_ ||
+                       (now_ms - metal_calm_swap_last_ms_) >= kMetalCalmSwapSpacingMs) {
+                ++metal_calm_swap_samples_;
+                metal_calm_swap_last_ms_ = now_ms;
+            }
+            if (metal_calm_swap_samples_ >= 2) {
+                metal_swap_low_bytes_ = vm.swap_used_bytes;
+                metal_calm_swap_samples_ = 0;
+                metal_calm_swap_last_ms_ = -1;
+                rekeep_backed_off_ = false;
+                rekeep_backoff_reason_ = nullptr;
+            }
+        } else {
+            metal_calm_swap_samples_ = 0;
+            metal_calm_swap_last_ms_ = -1;
+        }
+    }
     const bool swap_growing =
-        metal_swap_is_growing(vm, metal_swap_prev_bytes_, metal_swap_low_bytes_, metal_swapout_prev_bytes_);
+        metal_swap_is_growing(vm, prev_swap, metal_swap_low_bytes_, prev_swapout);
     if (allow_grow && vm.valid) {
         metal_swap_prev_bytes_ = vm.swap_used_bytes;
         metal_swap_low_bytes_ = std::min(metal_swap_low_bytes_, vm.swap_used_bytes);
@@ -3201,6 +3233,8 @@ bool Engine::metal_mind_memory(bool allow_grow) {
             metal_swap_low_bytes_ = fallback.swap_used_bytes;
             metal_swapout_prev_bytes_ = fallback.swapout_bytes;
         }
+        metal_calm_swap_samples_ = 0;
+        metal_calm_swap_last_ms_ = -1;
     };
     if (target < held) {
         metal_growth_samples_ = 0;
@@ -3246,9 +3280,10 @@ bool Engine::metal_mind_memory(bool allow_grow) {
         metal_last_growth_sample_ms_ = -1;
         return false;
     }
-    // A refill leaves its own cushion. Require a useful net increase before rereading the whole cache.
+    // Require a useful net increase before rereading the whole cache (metal_resize_cache(target) sets
+    // metal_cache_limit_ = target directly without subtracting kMetalRefillCushion a second time).
     const size_t growth_delta = target - held;
-    if (all_cached() || growth_delta < kMetalGrowthMargin + kMetalRefillCushion ||
+    if (all_cached() || growth_delta < kMetalGrowthMargin ||
         (host && *host < host_reserve + kMetalGrowthMargin)) {
         metal_growth_samples_ = 0;
         metal_last_growth_sample_ms_ = -1;
@@ -3314,6 +3349,8 @@ void Engine::metal_cover(int64_t end) {
             metal_swap_low_bytes_ = post.swap_used_bytes;
             metal_swapout_prev_bytes_ = post.swapout_bytes;
         }
+        metal_calm_swap_samples_ = 0;
+        metal_calm_swap_last_ms_ = -1;
     };
     size_t room = headroom();
     bool reduced = false;
@@ -5226,6 +5263,24 @@ int64_t Engine::vram_free_mib() const {
     return next_ ? std::min(mib, next_->vram_free_mib()) : mib;
 }
 
+int64_t Engine::vram_used_mib() const {
+#if defined(STRATA_GPU_METAL)
+    const int64_t mib = (int64_t) (metal_current_allocated_bytes() >> 20);
+    return next_ ? mib + next_->vram_used_mib() : mib;
+#else
+    return 0;
+#endif
+}
+
+std::optional<uint64_t> Engine::effective_host_avail_bytes() const {
+#if defined(STRATA_GPU_METAL)
+    if (opt_.metal_balanced && metal_small_ram_cap() != SIZE_MAX) return metal_small_ram_host_avail();
+    return metal_host_available();
+#else
+    return strata::core::available_host_bytes();
+#endif
+}
+
 // Experts go to VRAM by use per byte when there are counts, the profile's and this run's, and otherwise the same
 // number from every layer.
 //
@@ -5644,7 +5699,7 @@ void Engine::fill_expert_cache() {
             if (metal_cache_limit_ == SIZE_MAX && !recorded_) {
                 if (!h_state_) metal_stage_need += card_raw_state_bytes();
                 metal_stage_need += init_cushion;
-            } else if (arena > (size_t(512) << 20)) {
+            } else if (metal_cache_limit_ == SIZE_MAX && arena > (size_t(512) << 20)) {
                 metal_stage_need += kMetalRefillCushion;
             }
             arena = arena > metal_stage_need ? arena - metal_stage_need : 0;
@@ -6943,6 +6998,17 @@ void Engine::end_read() {
     full_graph_synced_ = false;
     OnCard here(device_, split_);
     lend_give();
+#if defined(STRATA_GPU_METAL)
+    if (opt_.metal_balanced &&
+        (h_res_buf_.ptr != nullptr || agg_rows_ > 0 || agg_cpu_rows_ > 0 || metal_dq_cache_used_) &&
+        metal_small_ram_cap() != SIZE_MAX) {
+        if (st_) sync_st("metal end_read");
+        free_h_res();
+        free_agg_buffers();
+        dq_cache_free(st_);
+        metal_dq_cache_used_ = false;
+    }
+#endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     if (dense_tc_ && dense_tc_->has_scratch()) {
         sync_st("dense_tc release");
@@ -8245,7 +8311,7 @@ void Engine::follow(int written) {
         // The host-RAM limit also counts uploads already in flight.
         const Clock::time_point now = Clock::now();
         if (!swap_avail_valid_ || (now - swap_avail_at_) >= std::chrono::milliseconds(250)) {
-            swap_avail_cached_ = strata::core::available_host_bytes();
+            swap_avail_cached_ = effective_host_avail_bytes();
             swap_avail_at_ = now;
             swap_avail_valid_ = true;
         }
@@ -10740,6 +10806,7 @@ void Engine::trim() {
     if ((agg_rows_ > 0 || agg_cpu_rows_ > 0) && st_) cudaStreamSynchronize(cs(st_));
     free_agg_buffers();
     dq_cache_free(st_);
+    metal_dq_cache_used_ = false;
 #endif
 #if !defined(STRATA_GPU_METAL)
     if (h_bell_ && n_swap_ == 0 && d_use_) {   // the doorbell's picks into the profile, which follow() does with swaps
@@ -10831,10 +10898,16 @@ size_t Engine::shrink_host_ram(size_t target_bytes) {
         }
 #if defined(STRATA_GPU_METAL)
         const size_t agg_b = agg_buffers_bytes();
-        if (agg_b > 0) {
-            if (st_) cudaStreamSynchronize(cs(st_));
-            freed += agg_b;
-            free_agg_buffers();
+        if (agg_b > 0 || metal_dq_cache_used_) {
+            if (st_) sync_st("metal shrink_host_ram");
+            if (agg_b > 0) {
+                freed += agg_b;
+                free_agg_buffers();
+            }
+            if (metal_dq_cache_used_) {
+                dq_cache_free(st_);
+                metal_dq_cache_used_ = false;
+            }
         }
 #endif
     }
@@ -11533,7 +11606,7 @@ void Engine::moe_router(const Layer& L, int n) {
 #endif
     router_scores(L, n);
 #if defined(STRATA_GPU_METAL)
-    if ((whole_rec_ || direct_bell_pass_) && bell_) return;
+    if ((whole_rec_ || metal_bell_in_pass()) && bell_) return;
 #endif
     if (!ahead && !router_rows_to_host(n)) return;
     copy2(rl_, h_rl_, n * n_expert_, xn_, h_x_, n * n_embd_, st_);
@@ -11735,6 +11808,7 @@ std::vector<uint8_t> Engine::ram_keep(const std::vector<float>* lately) const {
 // experts that leave it go, and those that come in are read into the working set, by the read threads.
 void Engine::rekeep() {
     rekeep_backed_off_ = false;
+    rekeep_backoff_reason_ = nullptr;
     if (bounded_pinned_ || opt_.lock_experts || (opt_.ram_experts_mib >= 0 && !pool_)) return;
 #if defined(STRATA_GPU_METAL)
     // Thread affinity: rekeep()/pool_reseed() run on the single engine thread (same thread as main.cpp's
@@ -11745,10 +11819,12 @@ void Engine::rekeep() {
     const size_t avail =
         (size_t) (metal_small_ram_cap() != SIZE_MAX ? metal_small_ram_host_avail() : metal_host_available())
             .value_or(0);
+    const char* deny_reason = nullptr;
     if (!metal_pool_reseed_allowed(/*rekeep_backed_off=*/false, avail, host_min_free_bytes_, total_ram, vm,
-                                   metal_swap_prev_bytes_, metal_swap_low_bytes_, nullptr,
+                                   metal_swap_prev_bytes_, metal_swap_low_bytes_, &deny_reason,
                                    metal_swapout_prev_bytes_)) {
         rekeep_backed_off_ = true;
+        rekeep_backoff_reason_ = deny_reason;
         shrink_host_ram();
         return;
     }
@@ -12125,7 +12201,9 @@ void Engine::pool_reseed() {
     last_pool_reseed_fills_ = 0;
     last_pool_reseed_bytes_ = 0;
     const bool backed_off = rekeep_backed_off_;
+    const char* backed_off_reason = rekeep_backoff_reason_;
     rekeep_backed_off_ = false;
+    rekeep_backoff_reason_ = nullptr;
 #if defined(STRATA_GPU_METAL)
     const uint64_t total_ram = metal_host_total_bytes();
     const MetalVmStats vm = metal_vm_stats();
@@ -12139,12 +12217,13 @@ void Engine::pool_reseed() {
     if (!allowed) {
         ++pool_reseed_skips_;
         std::fill(prompt_use_.begin(), prompt_use_.end(), 0.f);
+        const char* shown_reason = (backed_off && backed_off_reason) ? backed_off_reason : skip_reason;
         std::fprintf(stderr,
                      "strata-poly: skipping pool_reseed under host memory pressure "
                      "(avail=%zu MiB, floor=%zu MiB, swap=%.2f GiB, reason=%s)\n",
                      avail >> 20, (size_t) (host_min_free_bytes_ >> 20),
                      double(vm.swap_used_bytes) / double(uint64_t(1) << 30),
-                     skip_reason ? skip_reason : "pressure");
+                     shown_reason ? shown_reason : "pressure");
         return;
     }
 #else
@@ -13756,8 +13835,19 @@ void Engine::route_rows_card(int n, int gate, float in_scale, const float* bias,
 #if defined(STRATA_GPU_METAL)
 bool Engine::metal_bell_ring_layer(Layer& L, int il, int n, int slot_idx, bool defer_cur) {
     if (L.card == 0) return false;
-    if (!kernels::native_mmvq_ids_supported((int) L.gu_type) || !kernels::native_mmvq_ids_supported((int) L.u_type) ||
-        !kernels::native_mmvq_ids_supported((int) L.d_type) || !route_card(il, n, d_ids_, d_wts_)) {
+    bool routed = false;
+    if (kernels::native_mmvq_ids_supported((int) L.gu_type) &&
+        kernels::native_mmvq_ids_supported((int) L.u_type) &&
+        kernels::native_mmvq_ids_supported((int) L.d_type)) {
+        struct PruneGuard {
+            bool& flag;
+            bool prev;
+            PruneGuard(bool& f, bool on) : flag(f), prev(f) { flag = on; }
+            ~PruneGuard() { flag = prev; }
+        } pg(route_card_prune_, true);
+        routed = route_card(il, n, d_ids_, d_wts_);
+    }
+    if (!routed) {
         L.card = 0;
         return false;
     }
@@ -13804,9 +13894,19 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
         }
     } else {
         if (L.card == 0) return false;
-        if (!kernels::native_mmvq_ids_supported((int) L.gu_type) ||
-            !kernels::native_mmvq_ids_supported((int) L.u_type) ||
-            !kernels::native_mmvq_ids_supported((int) L.d_type) || !route_card(il, n, d_ids_, d_wts_)) {
+        bool routed = false;
+        if (kernels::native_mmvq_ids_supported((int) L.gu_type) &&
+            kernels::native_mmvq_ids_supported((int) L.u_type) &&
+            kernels::native_mmvq_ids_supported((int) L.d_type)) {
+            struct PruneGuard {
+                bool& flag;
+                bool prev;
+                PruneGuard(bool& f, bool on) : flag(f), prev(f) { flag = on; }
+                ~PruneGuard() { flag = prev; }
+            } pg(route_card_prune_, true);
+            routed = route_card(il, n, d_ids_, d_wts_);
+        }
+        if (!routed) {
             L.card = 0;
             return false;
         }
@@ -13820,14 +13920,6 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
         if (kernels::native_mmvq_ids_supported((int) L.gu_type) &&
             kernels::native_mmvq_ids_supported((int) L.u_type) &&
             kernels::native_mmvq_ids_supported((int) L.d_type)) {
-#if defined(STRATA_GPU_METAL)
-            struct PruneGuard {
-                bool& flag;
-                bool prev;
-                PruneGuard(bool& f, bool on) : flag(f), prev(f) { flag = on; }
-                ~PruneGuard() { flag = prev; }
-            } pg(route_card_prune_, true);
-#endif
             routed = route_card(il, n, d_ids_, d_wts_);
         }
         if (!routed) {
@@ -14095,13 +14187,15 @@ int Engine::metal_bell_chunk_size() const {
     return (int) std::clamp<long long>(parsed, 1, 64);
 }
 
-bool Engine::metal_bell_direct(int n, const std::function<void(Layer&, int)>& head,
+bool Engine::metal_bell_direct_enabled() noexcept {
+    const char* v = std::getenv("STRATA_METAL_BELL_DIRECT");
+    return !(v && std::strcmp(v, "0") == 0);
+}
+
+bool Engine::metal_bell_direct(int n, const int* seqs, int n_seqs, int tokens_per_seq,
+                               const std::function<void(Layer&, int)>& head,
                                const std::function<void(Layer&, int)>& tail, const std::function<void()>& last) {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_METAL_BELL_DIRECT");
-        return v && std::strcmp(v, "1") == 0;
-    }();
-    if (!on || !bell_ || !bell_defer_ || next_ || !can_direct_bell(n)) return false;
+    if (!metal_bell_direct_enabled() || !bell_ || !bell_defer_ || next_ || !can_direct_bell(n)) return false;
     int n_bell_layers = 0;
     for (int il = lo_; il < hi_; il = next_layer(il)) {
         const Layer& L = layers_[(size_t) il];
@@ -14109,13 +14203,14 @@ bool Engine::metal_bell_direct(int n, const std::function<void(Layer&, int)>& he
         if (L.moe) ++n_bell_layers;
     }
     if (n_bell_layers == 0 || n_bell_layers > metal_bell_slots_) return false;
+    on_before_direct_bell(seqs, n_seqs, tokens_per_seq);
     struct Pass {
         Engine& e;
         ~Pass() { e.direct_bell_pass_ = false; }   // (a throw leaves the slots to the caller's bell_unwind())
     } pass{*this};
     static bool told = false;
     if (!std::exchange(told, true))
-        std::fprintf(stderr, "strata-poly: STRATA_METAL_BELL_DIRECT=1: unrecorded calls ring the doorbell in chunks\n");
+        std::fprintf(stderr, "strata-poly: metal doorbell direct chunking active (STRATA_METAL_BELL_DIRECT=0 to disable)\n");
     direct_bell_pass_ = true;
     metal_bell_base_ = metal_bell::begin_pass(static_cast<gpu::Stream>(st_), (uint64_t) n_bell_layers);
     metal_bell_active_slots_ = n_bell_layers;
@@ -14186,10 +14281,23 @@ bool Engine::bell_on(int n) const {
     // immediate waits: +26.7%..+37.3% on M4), high-core Macs (>= 12 workers; +24.1%..+106.8% on 21-worker M5 Ultra),
     // or explicit STRATA_METAL_BELL_FORCE=1.
     const char* force = std::getenv("STRATA_METAL_BELL_FORCE");
+    const bool bell_force = force && std::strcmp(force, "1") == 0;
+    const bool low_workers = !workers_ || workers_->threads() < 12;
     const bool step_bell_ok = !in_step_ ||
                               (opt_.defer_rank >= 0 && !tail_by_rows() && metal_bell_defer_ok()) ||
-                              (workers_ && workers_->threads() >= 12) ||
-                              (force && std::strcmp(force, "1") == 0);
+                              !low_workers || bell_force;
+    const int rec_n = in_step_ ? (in_step_guesses_ ? 2 : 1) : n;
+    const bool will_record = opt_.graphs && can_record(rec_n);
+    const bool defer_eligible =
+        opt_.defer_rank >= 0 && metal_bell_defer_ok() && (!in_step_ || !tail_by_rows());
+    const bool will_direct =
+        !next_ && defer_eligible && metal_bell_direct_enabled() && can_direct_bell(n);
+    // Defensive guard: if neither whole-pass graph recording nor chunked direct doorbell can run,
+    // never fall through to 40 synchronous 1-slot moe_card() submits with defer_cur=false on step()
+    // or low-core deferred Macs (unless STRATA_METAL_BELL_FORCE=1).
+    if (!bell_force && !will_record && !will_direct && (in_step_ || (opt_.defer_rank >= 0 && low_workers))) {
+        return false;
+    }
     return metal_bell::kHasNativeBell<gpu::Stream> && opt_.metal_optimize && gpu::metal::prof_level() < 2 &&
            metal_bell_ready_ &&
            metal_bell_cache_ok() && step_bell_ok &&
@@ -14733,11 +14841,13 @@ bool Engine::prefill_bias_active(int n) const {
 }
 
 bool Engine::moe_rows_ahead(int n) const {
-    return !prefill_bias_active(n) && opt_.stage_ahead > 0 && (n >= opt_.stage_ahead || shared_ahead_);
+    const bool suppress_ahead = prefill_bias_active(n) && opt_.cache_bias_from_rank <= 0;
+    return !suppress_ahead && opt_.stage_ahead > 0 && (n >= opt_.stage_ahead || shared_ahead_);
 }
 
 bool Engine::read_cross_layer_prefetch(int all) const {
-    return opt_.prefill_prefetch && !host_pages_dropped_ && !prefill_bias_active(all);
+    const bool suppress_prefetch = prefill_bias_active(all) && opt_.cache_bias_from_rank <= 0;
+    return opt_.prefill_prefetch && !host_pages_dropped_ && !suppress_prefetch;
 }
 
 void Engine::sync_prefill_bias() {
@@ -19907,10 +20017,12 @@ void Engine::run(const int32_t* tokens, int n) {
     bell_ = bell_on(n);
     bell_chunk_rows_ = (bell_ && n * n_used_ > kBellJobs) ? std::max(1, kBellJobs / std::max(1, n_used_)) : 0;
     bell_counts_ |= bell_;
+#if !defined(STRATA_GPU_METAL)
     if (bell_ && pool_ && prompt_rows_ >= 4096 && !block_pass_) {
         rekeep();
         pool_reseed();
     }
+#endif
 #if !defined(STRATA_GPU_METAL)
     bell_defer_ = bell_ && defer_call && !ecard_ && bell_chunk_rows_ == 0;
 #else
@@ -20331,8 +20443,10 @@ void Engine::run(const int32_t* tokens, int n) {
         return;
     }
 #if defined(STRATA_GPU_METAL)
+    const int direct_seq = bound_;
     if (card && !prompt_scratch_ &&
-        metal_bell_direct(n, [&](Layer& L, int il) { layer_head(L, il, n); },
+        metal_bell_direct(n, &direct_seq, 1, n,
+                          [&](Layer& L, int il) { layer_head(L, il, n); },
                           [&](Layer& L, int il) { layer_tail(L, il, n); }, [] {}))
         return;
 #endif
@@ -20802,10 +20916,12 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     bell_ = bell_on(R);
     bell_chunk_rows_ = (bell_ && R * n_used_ > kBellJobs) ? std::max(1, kBellJobs / std::max(1, n_used_)) : 0;
     bell_counts_ |= bell_;
+#if !defined(STRATA_GPU_METAL)
     if (bell_ && pool_ && prompt_rows_ >= 4096) {
         rekeep();
         pool_reseed();
     }
+#endif
 #if !defined(STRATA_GPU_METAL)
     bell_defer_ = bell_ && defer_call && !ecard_ && bell_chunk_rows_ == 0;
 #else
@@ -21234,7 +21350,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
 #if defined(STRATA_GPU_METAL)
     if (!whole && card && batch_heads() && !tail_by_rows()) {
         direct_bell = metal_bell_direct(
-            R,
+            R, seqs, n, any_guess ? 2 : 1,
             [&](Layer& L, int il) {
                 rows_of_ = rows.data();
                 n_rows_of_ = R;
@@ -22982,6 +23098,10 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     } agg_defer_guard{*this};
     bool agg_deferred = false;
 #endif
+    struct MorePacksOff {
+        bool& flag;
+        ~MorePacksOff() { flag = false; }
+    } more_packs_off{prefill_more_packs_};
     try {
         for (int k = 0; k < turns; ++k) {
             const int il = lo_ + k;
@@ -22999,8 +23119,12 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             }
 #if defined(STRATA_GPU_METAL)
             if (n_packs >= 2) {
-                if (il < n_layer_) dq_cache_begin_layer(st_);
-                else dq_cache_pause(st_);
+                if (il < n_layer_) {
+                    dq_cache_begin_layer(st_);
+                    metal_dq_cache_used_ = true;
+                } else {
+                    dq_cache_pause(st_);
+                }
             }
 #endif
             if (k == 0 && il < n_layer_ && cross_layer_prefetch)
@@ -23051,7 +23175,9 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                             pos_ = call.pos;
                             tok_ = call.tok;
                             read_next_moe_il_ = (p == n_packs - 1) ? layer_next_moe : -1;
+                            prefill_more_packs_ = (n_co == 0 && p + 1 < n_packs);
                             layer(il, call.m);
+                            prefill_more_packs_ = false;
                             read_next_moe_il_ = -1;
                             if (uint8_t* state = call.mark >= 0 ? marks[call.mark].state : nullptr) {
                                 uint8_t* const to = staged[(size_t) call.mark] ? staged[(size_t) call.mark] : state;
@@ -23134,7 +23260,9 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                             set_agg_deferred_write(true);
                         }
                         if (q4_prefill_f16_ && call.m >= kStageRows) set_agg_ffn_xh_dst(pack_xq);
+                        prefill_more_packs_ = (n_co == 0 && p + 1 < n_packs);
                         layer_head(L, il, call.m);
+                        prefill_more_packs_ = false;
                         const bool ffn_xh_ok = agg_ffn_xh_written();
                         if (consume_deferred) {
                             fo_ = fo0;
@@ -23234,7 +23362,9 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
 #if defined(STRATA_GPU_METAL)
                             read_next_moe_il_ = ring_last_call_ ? layer_next_moe : -1;
 #endif
+                            prefill_more_packs_ = (n_co == 0 && !ring_last_call_);
                             layer(il, call.m);
+                            prefill_more_packs_ = false;
 #if defined(STRATA_GPU_METAL)
                             read_next_moe_il_ = -1;
 #endif
@@ -23249,7 +23379,10 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                                 output_rows(0, call.m, hn_ + n_embd_);
                             }
                             if (uma_res) r_ = r0;
+                            prefill_more_packs_ =
+                                (n_co == 0 && !(p == n_packs - 1 && c == pk.first + pk.n - 1));
                             draft_rows(call.tok, ahead_pos_ == pos_ && call.tok[0] == ahead_tok_ ? 1 : 0, call.m);
+                            prefill_more_packs_ = false;
                             ++read_draft_calls_;
                         }
                     }

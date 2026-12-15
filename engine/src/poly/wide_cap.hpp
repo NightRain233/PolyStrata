@@ -69,7 +69,7 @@ public:
     static constexpr double kAccFloor = 0.5;   ///< the wide rounds' mean share of right guesses below which it falls
     static constexpr double kAccKeep = 0.875;  ///< that mean's weight of the rounds before
     static constexpr double kSpike = 2.0;      ///< CPU experts per row against the two-token rounds' mean ...
-    static constexpr double kSpikeAdd = 1.0;   ///< ... times kSpike plus this: a cold spike
+    static constexpr double kSpikeAdd = 4.0;   ///< ... times kSpike plus this: a cold spike
     static constexpr double kBaseKeep = 0.9;   ///< the two-token rounds' mean's weight of the rounds before
 
     /// `hi`: the widest the block's guesses may go (window tokens); a cap is kept only above kLo.
@@ -85,11 +85,14 @@ public:
     double acceptance() const { return acc_; }
     double base_cold() const { return base_; }
 
-    /// An answer begins: the cap is kLo again.  The hold, the means and the falls are the machine's and stay.
+    /// An answer begins: the cap is kLo again; cross-request hold decays and caps to kHold0 so one noisy
+    /// turn cannot permanently stall subsequent requests.
     void start() {
         cap_ = kLo;
         streak_ = 0;
         spikes_ = 0;
+        hold_ = std::min(hold_ / 2, kHold0);
+        next_hold_ = kHold0;
     }
 
     /// A round is over.  `lookup`: its guesses came from a repeat.  `t`: its window's tokens.  `sent`: the block's

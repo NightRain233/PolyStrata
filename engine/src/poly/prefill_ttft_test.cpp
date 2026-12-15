@@ -54,6 +54,7 @@ public:
     void set_in_step(bool v) { in_step_ = v; }
 
     void set_prefill_prefetch(bool v) { opt_.prefill_prefetch = v; }
+    void set_cache_bias_from_rank(int k) { opt_.cache_bias_from_rank = k; }
     void set_stage_ahead(int v) { opt_.stage_ahead = v; }
     void set_shared_ahead(bool v) { shared_ahead_ = v; }
     void set_host_pages_dropped(bool v) { host_pages_dropped_ = v; }
@@ -731,6 +732,26 @@ int main() {
         pf_eng.set_host_pages_dropped(true);
         pf_eng.call_prefetch_layer(0);
         pf_eng.set_host_pages_dropped(false);
+
+        // When --cache-bias-from-rank > 0 (e.g. Qwen4 Top-2 unbiased), pbias stays active on warm turns
+        // while still keeping moe_rows_ahead() and read_cross_layer_prefetch() enabled.
+        pf_eng.set_opts(1.0f, 2048, 0.f, -1.f, false);
+        pf_eng.set_prefill_prefetch(true);
+        pf_eng.set_cache_bias_from_rank(2);
+        pf_eng.set_prefill_request_tokens(384);
+        pf_eng.set_shared_ahead(false);
+        require(pf_eng.test_pbias_active(384), "cache_bias_from_rank=2 must still activate pbias");
+        require(pf_eng.test_moe_rows_ahead(384),
+                "cache_bias_from_rank=2 must NOT disable moe_rows_ahead() on warm turns");
+        require(pf_eng.test_read_cross_layer_prefetch(384),
+                "cache_bias_from_rank=2 must NOT disable read_cross_layer_prefetch() on warm turns");
+        pf_eng.set_prefill_request_tokens(1024);
+        pf_eng.set_shared_ahead(true);
+        require(pf_eng.test_pbias_active(512), "cache_bias_from_rank=2 multi-pack must activate pbias");
+        require(pf_eng.test_moe_rows_ahead(512),
+                "cache_bias_from_rank=2 multi-pack must keep moe_rows_ahead() enabled");
+        require(pf_eng.test_read_cross_layer_prefetch(1024),
+                "cache_bias_from_rank=2 multi-pack must keep read_cross_layer_prefetch() enabled");
     }
 
     // 7. PrefillTestEngine::test_adaptive_swap_trade_cap() opt-in host-RAM swap throttling curve

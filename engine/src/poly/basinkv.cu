@@ -4582,6 +4582,8 @@ void BasinKvPool::mark_device_state_dirty() noexcept {
     for (auto& st : impl_->layers) st.device_state_dirty = true;
 }
 
+void BasinKvPool::prepare_for_graph(void*) {}
+
 void BasinKvPool::sync_host_state(void* main_stream) {
     if (!impl_->initialized) return;
     ScopedDevice dev(impl_->cfg.device_id);
@@ -4797,7 +4799,9 @@ void BasinKvPool::truncate_all(int32_t new_seq_len, void* main_stream) {
 }
 
 void BasinKvPool::append_prefill_chunk_f32(int32_t layer, const float* k_f32, const float* v_f32,
-                                           int32_t start_pos, int32_t n_tokens, void* main_stream) {
+                                           int32_t start_pos, int32_t n_tokens, void* main_stream,
+                                           bool defer_hot_rebuild) {
+    (void) defer_hot_rebuild;
     impl_->validate_layer(layer);
     if (n_tokens <= 0) return;
     if (!k_f32 || !v_f32) throw std::invalid_argument("BasinKV: null prefill k/v pointer");

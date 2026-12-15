@@ -1633,6 +1633,10 @@ kernel void bkv_flush_rotate_seal_quest_i8(
     const int prev_blk  = new_blk - 1;
     const int prev_slot = (new_blk < W) ? prev_blk : (W - 1);
     const int new_slot  = (new_blk < W) ? new_blk  : (W - 1);
+    if (new_blk > W) {
+        device const int* g2c_chk = static_cast<device const int*>(a.p[6]) + long(h) * long(W);
+        if (g2c_chk[new_slot] == new_blk) return;
+    }
     const int ring_slot = (new_blk < W) ? -1 : canonical_ring_slot(prev_blk, lstart, local_blocks);
     const int host_blk  = (cpu_dst_blk >= 0) ? cpu_dst_blk : prev_blk;
 
@@ -1750,6 +1754,10 @@ kernel void bkv_flush_rotate_seal_wht_t(
     const int prev_blk  = new_blk - 1;
     const int prev_slot = (new_blk < W) ? prev_blk : (W - 1);
     const int new_slot  = (new_blk < W) ? new_blk  : (W - 1);
+    if (new_blk > W) {
+        device const int* g2c_chk = static_cast<device const int*>(a.p[6]) + long(h) * long(W);
+        if (g2c_chk[new_slot] == new_blk) return;
+    }
     const int ring_slot = (new_blk < W) ? -1 : canonical_ring_slot(prev_blk, lstart, local_blocks);
     const int host_blk  = (cpu_dst_blk >= 0) ? cpu_dst_blk : prev_blk;
 
@@ -3106,6 +3114,10 @@ kernel void bkv_flush_rotate_seal_quest_i8_q8(
     const int prev_blk  = new_blk - 1;
     const int prev_slot = (new_blk < W) ? prev_blk : (W - 1);
     const int new_slot  = (new_blk < W) ? new_blk  : (W - 1);
+    if (new_blk > W) {
+        device const int* g2c_chk = static_cast<device const int*>(a.p[6]) + long(h) * long(W);
+        if (g2c_chk[new_slot] == new_blk) return;
+    }
     const int ring_slot = (new_blk < W) ? -1 : canonical_ring_slot(prev_blk, lstart, local_blocks);
     const int host_blk  = (cpu_dst_blk >= 0) ? cpu_dst_blk : prev_blk;
 
@@ -3248,6 +3260,10 @@ kernel void bkv_flush_rotate_seal_wht_q8_t(
     const int prev_blk  = new_blk - 1;
     const int prev_slot = (new_blk < W) ? prev_blk : (W - 1);
     const int new_slot  = (new_blk < W) ? new_blk  : (W - 1);
+    if (new_blk > W) {
+        device const int* g2c_chk = static_cast<device const int*>(a.p[6]) + long(h) * long(W);
+        if (g2c_chk[new_slot] == new_blk) return;
+    }
     const int ring_slot = (new_blk < W) ? -1 : canonical_ring_slot(prev_blk, lstart, local_blocks);
     const int host_blk  = (cpu_dst_blk >= 0) ? cpu_dst_blk : prev_blk;
 
@@ -3795,8 +3811,10 @@ kernel void bkv_paged_commit_block(constant BasinArgs& a [[buffer(0)]],
     int pos = a.n[0];
     if (a.p[13] != nullptr) pos = int(*static_cast<device const long*>(a.p[13]));
     else if (a.p[14] != nullptr) pos = *static_cast<device const int*>(a.p[14]);
-    const int B = a.n[1], M = a.n[2], max_seq_len = a.n[3], P = a.n[4];
+    const int B = a.n[1], M = a.n[2], max_seq_len = a.n[3], P = a.n[4], W = a.n[7];
     if (pos <= 0 || pos >= max_seq_len || (pos % B) != 0) return;
+    if (W > 0 && (pos / B) > W && a.p[15] != nullptr &&
+        *static_cast<device const long*>(a.p[15]) == long(W - 1) * long(B) - 1L) return;
     const int prev_blk = pos / B - 1;
     if (prev_blk < 0 || prev_blk >= M) return;
 
