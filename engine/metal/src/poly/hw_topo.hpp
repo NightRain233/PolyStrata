@@ -39,8 +39,15 @@ bool parse_metal_autotune_env(const char* raw);
 /// Global capability auto-promotion switch (default true; STRATA_METAL_AUTOTUNE=0 disables all auto-promotion).
 bool metal_autotune_enabled() noexcept;
 
-/// Eager startup validation for STRATA_METAL_AUTOTUNE and STRATA_METAL_TEST_GPU_CORES.
+/// Eager startup validation for STRATA_METAL_AUTOTUNE, STRATA_METAL_TEST_GPU_CORES, and STRATA_METAL_SERVE_WARMUP.
 void metal_autotune_validate_env();
+
+/// Parse STRATA_METAL_SERVE_WARMUP: unset/empty -> -1 (follow metal_autotune_enabled());
+/// 1/on/true/yes/auto -> 1; 0/off/false/no -> 0; throws std::runtime_error on invalid input.
+int parse_metal_serve_warmup_env(const char* raw);
+
+/// Startup 1-token Metal serve graph warmup switch (STRATA_METAL_SERVE_WARMUP): explicit env > metal_autotune_enabled().
+bool metal_serve_warmup_enabled() noexcept;
 
 /// Test-only runtime override for metal_autotune_enabled(): -1 = env, 0 = off, 1 = on.
 void set_metal_autotune_override_for_test(int mode);
@@ -86,6 +93,10 @@ inline int topo_gdn_scan_tb(int gpu_cores, int heads, int dim) noexcept {
 
 inline int topo_gdn_chunk_jt(int gpu_cores) noexcept {
     return gpu_cores >= 32 ? 32 : 16;
+}
+
+inline int topo_default_prompt_batch(const MetalHwTopo& topo) noexcept {
+    return (topo.is_apple10 && topo.host_ram_bytes >= (uint64_t(64) << 30)) ? 2048 : 1024;
 }
 
 }  // namespace strata::poly::metal_detail

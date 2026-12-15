@@ -253,7 +253,7 @@ int main(int argc, char** argv) {
             else if (a == "--top-k") top_k = number(a, val(), 1);
             else if (a == "--vocab") vocab = number(a, val(), 0);
             else if (a == "--max-context") o.max_context = number(a, val(), 1);
-            else if (a == "--prompt-batch") o.prompt_batch = number(a, val(), 1);
+            else if (a == "--prompt-batch") { o.prompt_batch = number(a, val(), 1); o.prompt_batch_explicit = true; }
             else if (a == "--chunk-size") {
                 chunk_size = number(a, val(), 1);
                 chunk_size_set = true;

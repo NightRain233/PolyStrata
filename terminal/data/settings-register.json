@@ -27123,6 +27123,45 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_SERVE_WARMUP",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/hw_topo.cpp",
+     "line": 231,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/poly/hw_topo.cpp",
+     "line": 242,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "rollback",
+   "owner": "metal/poly",
+   "note": "Silent 1-token Metal startup decode-graph and shader warmup in --serve before READY (default on when STRATA_METAL_AUTOTUNE=1; explicit 0/1/off/on/true/false/yes/no/auto overrides).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_SKIP",
    "backends": [
     "metal"

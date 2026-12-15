@@ -8,6 +8,7 @@
 #include "runtime.hpp"
 #include "strata/gpu/metal.hpp"
 #include "../src/poly/bell_compat.hpp"
+#include "../src/poly/hw_topo.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/kernels.hpp"
 #include <algorithm>
@@ -45,6 +46,7 @@ public:
     bool mock_cache = false;
     bool supports_card_cache_bias = false;
     bool bell_defer_ok = true;
+    bool mock_bells = true;
     unsigned resizes = 0;
     size_t resized_to = 0;
     void *key = nullptr, *value = nullptr, *ring = nullptr;
@@ -85,6 +87,7 @@ public:
     int64_t auto_ram_mib(size_t budget_bytes) const { return metal_auto_ram_experts_mib(budget_bytes); }
     int test_default_stage_mib(bool lend) const { return default_stage_mib(lend); }
     int test_moe_stage_min_rows() const { return moe_stage_min_rows(); }
+    int test_card_rows() const { return card_rows(); }
     bool test_batched(int n) const { return batched(layers_[0], n); }
     void set_pool_bytes(size_t b) { pool_bytes_ = b; }
     void set_cold_lut(size_t bytes, size_t reserved, bool mapped) {
@@ -109,18 +112,45 @@ public:
         return {slots, bytes};
     }
     const std::vector<PoolSize>& test_pool_sizes() const { return pool_sizes_; }
-    void set_batched_fixture(bool enable_mmq, bool in_step, bool windowed, bool block_pass, bool all_cached = false) {
+    void set_batched_fixture(bool enable_mmq, bool in_step, bool windowed, bool block_pass, bool all_cached = false,
+                             int n_used = 8, bool bells_on = true, int batch = 0) {
         if (enable_mmq && !mmq_) mmq_ = std::make_unique<strata::poly::Mmq>();
         if (!enable_mmq) mmq_.reset();
         n_moe_ = 1;
-        n_expert_ = 4;
-        cached_ = all_cached ? 4 : 1;
+        n_expert_ = std::max(4, n_used);
+        n_used_ = n_used;
+        cached_ = all_cached ? n_expert_ : 1;
+        mock_bells = bells_on;
+        opt_.batch = batch;
         layers_[0].moe = true;
         layers_[0].mmq = enable_mmq;
         in_step_ = in_step;
         windowed_ = windowed;
         block_pass_ = block_pass;
     }
+    void set_trim_fixture(int n_exp, const std::vector<uint8_t*>& slots, bool answered = true) {
+        n_moe_ = 1;
+        n_expert_ = n_exp;
+        opt_.ram_experts_mib = 0;   // select all resident slots in held so every slot is exercised
+        layers_.resize(1);
+        Layer& L = layers_[0];
+        L.moe = true;
+        L.exp_gate = L.exp_up = L.exp_down = nullptr;
+        L.gu_bytes = L.u_bytes = L.d_bytes = 0;
+        L.gu_stride = L.u_stride = 0;
+        L.slot = slots;
+        use_.assign((size_t) n_exp, answered ? 1 : 0);
+        recent_.clear();
+        prior_.clear();
+        trim_dropped_slot_.clear();
+        trim_drop_calls_ = 0;
+        mapper_done_.store(true, std::memory_order_release);
+    }
+    void set_trim_slot(int e, uint8_t* ptr) { layers_[0].slot[(size_t) e] = ptr; }
+    void test_invalidate_trim_dropped(int il, int e) { invalidate_trim_dropped(il, e); }
+    void set_mapper_done(bool done) { mapper_done_.store(done, std::memory_order_release); }
+    uint64_t test_trim_drop_calls() const { return trim_drop_calls_; }
+    const std::vector<const uint8_t*>& test_trim_dropped_slot() const { return trim_dropped_slot_; }
     using Engine::MetalVmStats;
     static std::optional<uint64_t> eval_small_ram_vm(std::optional<uint64_t> file_backed,
                                                      uint64_t total,
@@ -424,7 +454,7 @@ protected:
     void assign_scratch() override {}
     int widest() const override { return 1; }
     int streams() const override { return 1; }
-    bool bells() const override { return true; }
+    bool bells() const override { return mock_bells; }
     void layer_head(Layer&, int, int) override {}
     void layer_tail(Layer&, int, int) override {}
     void output_rows(int, int, float*) override {}
@@ -2440,9 +2470,15 @@ int main() {
                 }
             }
 
-            // Fix 4: 17..31 token prompt routing on Metal avoids the pure-CPU Engine::moe() cliff by entering
-            // batched() / moe_rows() for prefill while keeping 1..16 on GPU doorbell and decode/step/window/block at 32.
+            // Fix 4 & Fix 1A: Metal prompt routing closes the dead zone between card_moe() and kStageRows (32)
+            // for both partial-cache (17..31) and all_cached() ([card_max + 1 .. 31] when autotune=on), while
+            // keeping decode/step/window/block and autotune=0 rollback strictly at kStageRows (32).
             {
+                struct AutotuneRestore {
+                    ~AutotuneRestore() { strata::poly::metal_detail::set_metal_autotune_override_for_test(-1); }
+                } restore_autotune;
+                strata::poly::metal_detail::set_metal_autotune_override_for_test(1);
+
                 MemoryEngine b;
                 b.set_batched_fixture(/*enable_mmq=*/true, /*in_step=*/false, /*windowed=*/false, /*block_pass=*/false);
                 require(b.test_moe_stage_min_rows() == strata::poly::kMetalBellMaxRows + 1,
@@ -2452,22 +2488,114 @@ int main() {
                 require(b.test_batched(17) && b.test_batched(26) && b.test_batched(31) && b.test_batched(32),
                         "17..32 prompt tokens must route to batched moe_rows() on Metal");
 
-                // in_step_, windowed_, block_pass_, and all_cached() must stay at kStageRows (32).
-                b.set_batched_fixture(true, /*in_step=*/true, false, false);
+                // in_step_, windowed_, and block_pass_ must stay at kStageRows (32) for both partial and all_cached().
+                for (bool ac : {false, true}) {
+                    b.set_batched_fixture(true, /*in_step=*/true, false, false, ac);
+                    require(b.test_moe_stage_min_rows() == strata::poly::kStageRows && !b.test_batched(26) && b.test_batched(32),
+                            "in_step_ must keep kStageRows (32) threshold");
+                    b.set_batched_fixture(true, false, /*windowed=*/true, false, ac);
+                    require(b.test_moe_stage_min_rows() == strata::poly::kStageRows && !b.test_batched(26),
+                            "windowed_ must keep kStageRows (32) threshold");
+                    b.set_batched_fixture(true, false, false, /*block_pass=*/true, ac);
+                    require(b.test_moe_stage_min_rows() == strata::poly::kStageRows && !b.test_batched(26),
+                            "block_pass_ must keep kStageRows (32) threshold");
+                }
+
+                // all_cached() under autotune=1 tracks card_rows() / n_used_ across bell & non-bell MoE models:
+                // non-bell card_rows()=32, n_used_=8 -> card_max=4 -> min_rows=5
+                b.set_batched_fixture(true, false, false, false, /*all_cached=*/true, /*n_used=*/8, /*bells_on=*/false, /*batch=*/0);
+                require(b.test_card_rows() == 32 && b.test_moe_stage_min_rows() == 5 && !b.test_batched(4) && b.test_batched(5),
+                        "all_cached() non-bell (card_rows=32, n_used=8) must switch to moe_rows at n=5");
+                // bell card_rows()=128, n_used_=8 -> card_max=16 -> min_rows=17
+                b.set_batched_fixture(true, false, false, false, /*all_cached=*/true, /*n_used=*/8, /*bells_on=*/true, /*batch=*/0);
+                require(b.test_card_rows() == 128 && b.test_moe_stage_min_rows() == 17 && !b.test_batched(16) && b.test_batched(17),
+                        "all_cached() bell (card_rows=128, n_used=8) must switch to moe_rows at n=17");
+                // batch>=31 -> card_rows()>=256, n_used_=8 -> card_max>=32 -> capped at kStageRows (32)
+                b.set_batched_fixture(true, false, false, false, /*all_cached=*/true, /*n_used=*/8, /*bells_on=*/true, /*batch=*/31);
+                require(b.test_card_rows() >= 256 && b.test_moe_stage_min_rows() == strata::poly::kStageRows &&
+                        !b.test_batched(31) && b.test_batched(32),
+                        "all_cached() with card_rows()>=256 (n_used=8) must cap at kStageRows (32)");
+                // n_used_=10, bell card_rows()=128 -> card_max=12 -> min_rows=13
+                b.set_batched_fixture(true, false, false, false, /*all_cached=*/true, /*n_used=*/10, /*bells_on=*/true, /*batch=*/0);
+                require(b.test_card_rows() == 128 && b.test_moe_stage_min_rows() == 13 && !b.test_batched(12) && b.test_batched(13),
+                        "all_cached() with n_used=10 and card_rows=128 must switch to moe_rows at n=13");
+
+                // autotune=0 rollback restores all_cached() strictly to kStageRows (32)
+                strata::poly::metal_detail::set_metal_autotune_override_for_test(0);
+                b.set_batched_fixture(true, false, false, false, /*all_cached=*/true, /*n_used=*/8, /*bells_on=*/false, /*batch=*/0);
                 require(b.test_moe_stage_min_rows() == strata::poly::kStageRows && !b.test_batched(26) && b.test_batched(32),
-                        "in_step_ must keep kStageRows (32) threshold");
-                b.set_batched_fixture(true, false, /*windowed=*/true, false);
-                require(b.test_moe_stage_min_rows() == strata::poly::kStageRows && !b.test_batched(26),
-                        "windowed_ must keep kStageRows (32) threshold");
-                b.set_batched_fixture(true, false, false, /*block_pass=*/true);
-                require(b.test_moe_stage_min_rows() == strata::poly::kStageRows && !b.test_batched(26),
-                        "block_pass_ must keep kStageRows (32) threshold");
-                b.set_batched_fixture(true, false, false, false, /*all_cached=*/true);
+                        "all_cached() under autotune=0 must roll back to kStageRows (32)");
+                b.set_batched_fixture(true, false, false, false, /*all_cached=*/true, /*n_used=*/8, /*bells_on=*/true, /*batch=*/0);
                 require(b.test_moe_stage_min_rows() == strata::poly::kStageRows && !b.test_batched(26) && b.test_batched(32),
-                        "all_cached() must keep kStageRows (32) threshold");
+                        "all_cached() bell under autotune=0 must roll back to kStageRows (32)");
+
+                strata::poly::metal_detail::set_metal_autotune_override_for_test(1);
                 b.set_batched_fixture(/*enable_mmq=*/false, false, false, false);
                 require(!b.test_batched(26) && !b.test_batched(32),
                         "disabled mmq_ must keep batched() false");
+            }
+
+            // Fix 1C: Engine::trim() skips redundant drop_pages() for unchanged resident slots, honors invalidation
+            // and eviction/re-upload to the same address, and bypasses the latch while mapper_ is still running.
+            {
+                MemoryEngine t;
+                uint8_t dummy_slots[4]{};
+                t.set_trim_fixture(4, {&dummy_slots[0], &dummy_slots[1], &dummy_slots[2], nullptr});
+
+                // 1st trim() with mapper_done_=true drops the 3 resident slots and latches their pointers
+                t.trim();
+                require(t.test_trim_drop_calls() == 3, "1st trim() must drop all 3 resident slots once");
+                require(t.test_trim_dropped_slot().size() == 4 &&
+                        t.test_trim_dropped_slot()[0] == &dummy_slots[0] &&
+                        t.test_trim_dropped_slot()[1] == &dummy_slots[1] &&
+                        t.test_trim_dropped_slot()[2] == &dummy_slots[2] &&
+                        t.test_trim_dropped_slot()[3] == nullptr,
+                        "1st trim() must record dropped pointers for resident slots and nullptr for cold slots");
+
+                // 2nd trim() with unchanged slots makes 0 drop_pages() calls
+                t.trim();
+                require(t.test_trim_drop_calls() == 3, "2nd trim() with unchanged slots must skip drop_pages()");
+
+                // Explicit invalidation forces re-drop on the invalidated slot only
+                t.test_invalidate_trim_dropped(0, 1);
+                require(t.test_trim_dropped_slot()[1] == nullptr, "invalidate_trim_dropped must clear slot 1");
+                t.trim();
+                require(t.test_trim_drop_calls() == 4 && t.test_trim_dropped_slot()[1] == &dummy_slots[1],
+                        "trim() after invalidation must re-drop only the invalidated slot");
+
+                // Eviction (slot -> nullptr) clears latch during trim(), so re-upload to the SAME address re-drops
+                t.set_trim_slot(2, nullptr);
+                t.trim();
+                require(t.test_trim_drop_calls() == 4 && t.test_trim_dropped_slot()[2] == nullptr,
+                        "trim() must clear trim_dropped_slot_ for evicted slot");
+                t.set_trim_slot(2, &dummy_slots[2]);
+                t.trim();
+                require(t.test_trim_drop_calls() == 5 && t.test_trim_dropped_slot()[2] == &dummy_slots[2],
+                        "trim() must re-drop an expert re-uploaded into the same slot address");
+
+                // While mapper_ is active (mapper_done_=false), trim() must NOT skip or latch trim_dropped_slot_
+                t.set_mapper_done(false);
+                t.trim();
+                require(t.test_trim_drop_calls() == 8 &&
+                        t.test_trim_dropped_slot()[0] == nullptr &&
+                        t.test_trim_dropped_slot()[1] == nullptr &&
+                        t.test_trim_dropped_slot()[2] == nullptr,
+                        "trim() while mapper_done_=false must drop all resident slots and clear their latch");
+                t.trim();
+                require(t.test_trim_drop_calls() == 11,
+                        "repeated trim() while mapper_done_=false must keep dropping until mapper_ finishes");
+
+                // Once mapper_ completes, next trim() drops once & latches, and the following trim() skips all
+                t.set_mapper_done(true);
+                t.trim();
+                require(t.test_trim_drop_calls() == 14 &&
+                        t.test_trim_dropped_slot()[0] == &dummy_slots[0] &&
+                        t.test_trim_dropped_slot()[1] == &dummy_slots[1] &&
+                        t.test_trim_dropped_slot()[2] == &dummy_slots[2],
+                        "1st trim() after mapper_ finishes must drop and latch all resident slots");
+                t.trim();
+                require(t.test_trim_drop_calls() == 14,
+                        "2nd trim() after mapper_ finishes must skip all latched slots");
             }
         }
         {

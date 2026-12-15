@@ -217,9 +217,29 @@ bool metal_autotune_enabled() noexcept {
     return env_on;
 }
 
+int parse_metal_serve_warmup_env(const char* raw) {
+    if (!raw || !*raw) return -1;
+    const std::string s = lower_copy(raw);
+    if (s == "1" || s == "on" || s == "true" || s == "yes" || s == "auto") return 1;
+    if (s == "0" || s == "off" || s == "false" || s == "no") return 0;
+    throw std::runtime_error(
+        std::string("invalid STRATA_METAL_SERVE_WARMUP (expected 0/1/off/on/true/false/yes/no/auto): ") + raw);
+}
+
+bool metal_serve_warmup_enabled() noexcept {
+    try {
+        const int env = parse_metal_serve_warmup_env(std::getenv("STRATA_METAL_SERVE_WARMUP"));
+        if (env >= 0) return env != 0;
+    } catch (...) {
+        return false;
+    }
+    return metal_autotune_enabled();
+}
+
 void metal_autotune_validate_env() {
     (void) parse_metal_autotune_env(std::getenv("STRATA_METAL_AUTOTUNE"));
     (void) parse_test_gpu_cores_env(std::getenv("STRATA_METAL_TEST_GPU_CORES"));
+    (void) parse_metal_serve_warmup_env(std::getenv("STRATA_METAL_SERVE_WARMUP"));
 }
 
 void set_metal_autotune_override_for_test(int mode) {

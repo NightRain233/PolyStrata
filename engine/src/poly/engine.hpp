@@ -129,6 +129,7 @@ struct Options {
     // A prompt batch.  More tokens a call and a larger staging buffer read a prompt faster, and both take VRAM
     // that the expert cache, and so decoding, does without.
     int prompt_batch = 1024;      ///< prompt tokens one eval() takes; the scratch is about 1.4 MiB of VRAM a token
+    bool prompt_batch_explicit = false; ///< true when --prompt-batch was explicitly passed on the CLI
     int stage_mib = 0;            ///< the buffer the experts that are not cached pass through, never more than a
                                   ///< layer's experts take; 0: 128 where a read can widen it (stage_read_mib) on
                                   ///< CUDA, else 2048, about what a layer of Q2_K experts leaves out of the cache
@@ -410,7 +411,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 28;
+constexpr uint32_t kPolyEngineAbiRev = 29;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -763,6 +764,11 @@ public:
     /// CPU's experts' under Options::ram_experts_mib and cuBLAS's pages; the pinned memory only a long prompt needs
     /// is given back.
     void trim();
+#if defined(STRATA_GPU_METAL)
+    /// Silent 1-token startup decode warmup in --serve before READY: captures decode graphs and warms Metal shader
+    /// pipelines with experts frozen, then resets sequence state and restores counters.
+    void warmup_serve_graphs();
+#endif
     static constexpr int kPrefillBiasMinTokens = 32;        ///< matches runtime.hpp's kStageRows
     static constexpr int kPrefillBiasMaxTokens = 1048576;   ///< upper bound for --prefill-cache-bias-max (0 = unlimited)
     float prefill_cache_bias() const { return opt_.prefill_cache_bias; }
@@ -1601,10 +1607,10 @@ protected:
     bool moe_card_ring(Layer& L, int il, int n, bool defer_active = false, bool defer_cur = false);
     bool moe_card(Layer& L, int il, int n, bool defer_active = false, int prev_il = -1, int prev_pass = 0,
                   bool defer_cur = false, bool pre_rung = false);
-    /// Minimum token count for batched GPU MoE (moe_rows()). On Metal, partial-cache prompt calls of 17..31 tokens
-    /// exceed kMetalBellMaxRows (16) and bypass the GPU doorbell, so routing them through moe_rows() avoids the
-    /// pure-CPU Engine::moe() cliff while keeping all_cached(), decode windows, batch step(), and block passes at
-    /// kStageRows (32).
+    /// Minimum token count for batched GPU MoE (moe_rows()). On Metal, non-step/window/block prompts above
+    /// kMetalBellMaxRows (16) when partial-cache — or above max(1, card_rows() / n_used_) when all_cached() and
+    /// metal_autotune_enabled() — enter moe_rows() directly instead of falling through to host-synced Engine::moe(),
+    /// while keeping decode windows, batch step(), and block passes at kStageRows (32).
     int moe_stage_min_rows() const;
     /// Whether n tokens take layer L's routed experts as a prompt batch, through MMQ (moe_rows()), and not a few at
     /// a time (moe()).
@@ -1984,6 +1990,7 @@ protected:
     mutable Stats all_stats_;             ///< stats() of every card's engine together
     double node_share_ = 0;
     std::thread mapper_;                  ///< reads the experts' pages once after load, so they are mapped
+    std::atomic<bool> mapper_done_{true}; ///< false while mapper_ is running; trim() defers trim_dropped_slot_ latch until true
     std::vector<MirrorPiece> mirror_blocks_;        ///< the mirror's pinned memory
     std::vector<uint8_t*> mirror_of_;               ///< per (layer, expert): its slot in the mirror, or null
     std::vector<std::vector<uint8_t*>> mirror_spare_;   ///< per trade class: free slots
@@ -2334,6 +2341,13 @@ protected:
             host_dropped_[x] = 0;
             host_pages_dropped_ = false;
         }
+    }
+    std::vector<const uint8_t*> trim_dropped_slot_; ///< per (layer, expert): L.slot pointer whose mmap pages trim() already dropped
+    uint64_t trim_drop_calls_ = 0;                  ///< count of expert_bytes(..., drop_pages) calls in trim()
+    void invalidate_trim_dropped(int il, int e) noexcept {
+        if (il < 0 || e < 0 || e >= n_expert_ || trim_dropped_slot_.empty()) return;
+        const size_t x = (size_t) il * (size_t) n_expert_ + (size_t) e;
+        if (x < trim_dropped_slot_.size()) trim_dropped_slot_[x] = nullptr;
     }
     uint64_t host_min_free_bytes_ = uint64_t(2560) << 20;   ///< target free host RAM headroom for F2 shrink / mark_buffers
     void copy_parallel(const uint8_t* from, uint8_t* to, size_t bytes) const;
@@ -2778,7 +2792,9 @@ protected:
     std::vector<PoolRead> pool_reads_;   ///< pool_take()'s experts to read into their slots now
     void pool_take(const Layer& L, int il, CpuExpert* host, int n);
     void pool_read(const Layer& L, PoolRead& r);
+    void pool_drain();
     void pool_fill();
+    bool pool_filled_ = false;           ///< true once trim() has run pool_fill() for the active pool_
     int first_moe_layer() const;
     // The prompt's own uses of each expert since trim() (moe_rows()), and its rows: after a long one, the answer's
     // first call has the slots take the experts it used most (pool_reseed()).

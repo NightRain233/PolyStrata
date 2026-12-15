@@ -3139,6 +3139,9 @@ int serve(Session& ss) {
     if (!ss.conv_cache_dir.empty()) load_conv_cache_dir(ss);
     if (!ss.shared_prefix_dir.empty()) load_shared_prefix_dir(ss);
     engine.trim();
+#if defined(STRATA_GPU_METAL)
+    engine.warmup_serve_graphs();
+#endif
     const bool extra_conv_info =
         engine.checkpoint_packed() || ss.flags.o.park_checkpoints > 0 || !ss.conv_cache_dir.empty();
     const int total_experts = engine.total_experts();
@@ -6346,7 +6349,7 @@ int main(int argc, char** argv) {
             draw_temp_scale = x;
         }
         else if (a == "--batch-mtp-cap") batch_mtp_cap = std::max(0, std::atoi(val()));
-        else if (a == "--prompt-batch") o.prompt_batch = std::atoi(val());
+        else if (a == "--prompt-batch") { o.prompt_batch = std::atoi(val()); o.prompt_batch_explicit = true; }
         else if (a == "--stage-mib") o.stage_mib = std::atoi(val());
         else if (a == "--stage-fit") { o.stage_fit = true; o.stage_fit_explicit = true; }
         else if (a == "--no-stage-fit") { o.stage_fit = false; o.stage_fit_explicit = true; }

@@ -4411,10 +4411,13 @@ void Engine::shrink_cache(size_t bytes) {
             ck(cudaMemcpyAsync(to, from, L.slot_bytes, cudaMemcpyDeviceToDevice, cs(st_)), "the expert cache");
             from = to;
             to = nullptr;
+            invalidate_trim_dropped(x.il, x.e);
+            invalidate_trim_dropped(l[k].il, l[k].e);
             ++k;
         } else {
             mirror_keep(x.il, x.e, from);
             from = nullptr;
+            invalidate_trim_dropped(x.il, x.e);
         }
         --cached_;
     }
@@ -5873,6 +5876,7 @@ void Engine::fill_expert_cache() {
         }
 #endif
         L.slot[e] = s;
+        invalidate_trim_dropped(c.il, c.e);
         ++cached_;
         slots_table_dirty_ = true;
     }
@@ -6361,6 +6365,7 @@ void Engine::resize_card_cache(int mib) {
     }
     std::fill(coming_.begin(), coming_.end(), (uint8_t) 0);
     for (Layer& L : layers_) std::fill(L.slot.begin(), L.slot.end(), nullptr);
+    trim_dropped_slot_.clear();
     slots_table_dirty_ = true;
     refill_.clear();
     if (up_) ck(cudaStreamSynchronize(cs(up_)), "resize");
@@ -7316,6 +7321,7 @@ int Engine::grow_cache(size_t bytes, bool later) {
             h2d(s + L.gu2(), L.exp_down + e * L.d_bytes, L.d_bytes);
         }
         L.slot[e] = s;
+        invalidate_trim_dropped(c.il, c.e);
         ++cached_;
         slots_table_dirty_ = true;
     }
@@ -7348,6 +7354,7 @@ void Engine::fill_now() {
             h2d(r.slot + L.gu2(), L.exp_down + e * L.d_bytes, L.d_bytes);
         }
         L.slot[e] = r.slot;
+        invalidate_trim_dropped(r.il, r.e);
         coming_[(size_t) r.il * n_expert_ + e] = 0;
         ++cached_;
         slots_table_dirty_ = true;
@@ -7383,6 +7390,7 @@ void Engine::begin_async_loan_return(std::vector<LoanEntry> entries) {
                     h2d(le.slot + L.gu2(), L.exp_down + e * L.d_bytes, L.d_bytes);
                 }
                 L.slot[e] = le.slot;
+                invalidate_trim_dropped(le.il, le.e);
                 coming_[(size_t) le.il * (size_t) n_expert_ + e] = 0;
                 ++cached_;
             }
@@ -7435,6 +7443,7 @@ void Engine::begin_async_loan_return(std::vector<LoanEntry> entries) {
                 h2d(le.slot + L.gu2(), L.exp_down + e * L.d_bytes, L.d_bytes);
             }
             L.slot[e] = le.slot;
+            invalidate_trim_dropped(le.il, le.e);
             coming_[(size_t) le.il * (size_t) n_expert_ + e] = 0;
             ++cached_;
         }
@@ -7540,6 +7549,7 @@ void Engine::finish_async_loan_return(bool wait) {
         for (size_t i = loan_ret_.published; i < loan_ret_.landed; ++i) {
             const LoanEntry& le = loan_ret_.entries[i];
             layers_[(size_t) le.il].slot[(size_t) le.e] = le.slot;
+            invalidate_trim_dropped(le.il, le.e);
             coming_[(size_t) le.il * ne + (size_t) le.e] = 0;
             if (le.mirror && !refills_mirror()) mirror_give(le.il, le.e);
             ++cached_;
@@ -8227,6 +8237,7 @@ void Engine::follow(int written) {
             if (arrived == cudaErrorNotReady) continue;
             ck(arrived, "expert upload");
             layers_[(size_t) s.il].slot[(size_t) s.e] = s.slot;
+            invalidate_trim_dropped(s.il, s.e);
             slots_table_dirty_ = true;
             coming_[(size_t) s.il * ne + (size_t) s.e] = 0;
             if (s.mirror && !(s.adds && refills_mirror())) mirror_give(s.il, s.e);
@@ -8340,6 +8351,7 @@ void Engine::follow(int written) {
         s->e = in_e;
         s->slot = given;
         given = nullptr;
+        invalidate_trim_dropped(out_il, out_e);
         slots_table_dirty_ = true;
         staged_il_ = -1;
         ring_il_ = -1;
@@ -8999,6 +9011,15 @@ void Engine::load(const Options& o) {
         }
     }
 #endif
+#if defined(STRATA_GPU_METAL)
+    if (!opt_.prompt_batch_explicit && !opt_.dump && opt_.prompt_batch == 1024 &&
+        metal_detail::metal_autotune_enabled()) {
+        const int auto_pb = metal_detail::topo_default_prompt_batch(metal_detail::hw_topo());
+        if (auto_pb > opt_.prompt_batch && opt_.max_context >= auto_pb) {
+            opt_.prompt_batch = auto_pb;
+        }
+    }
+#endif
 #if defined(_WIN32) && !defined(STRATA_GPU_METAL)
     {
         cudaDeviceProp prop{};
@@ -9127,6 +9148,7 @@ void Engine::load(const Options& o) {
     for (int pass = 0; pass < 2; ++pass) {
         const int n_all = n_layer_ + (block_layer_ ? 1 : 0);
         layers_.assign((size_t) n_all, Layer{});
+        trim_dropped_slot_.clear();
         n_moe_ = 0;
         dense_at_ = 0;
         if (pass == 1) {
@@ -9724,39 +9746,61 @@ void Engine::load(const Options& o) {
                 }
                 std::stable_sort(cold.begin(), cold.end(), [](const Warm& a, const Warm& b) { return a.used > b.used; });
                 const size_t warm_cap = metal_warm_bytes_;
-                mapper_ = std::thread([this, cold = std::move(cold), warm_cap] {
-                    lower_background_thread_priority();
-                    constexpr size_t page = 16384, check_every = size_t(16) << 20;
-                    size_t touched = check_every, total_warmed = 0;
-                    bool warned = false;
-                    volatile uint8_t seen = 0;
-                    for (const Warm& expert : cold) for (const auto& span : {expert.gate, expert.up, expert.down}) {
-                        for (size_t at = 0; at < span.second; at += page) {
-                            if (map_quit_.load(std::memory_order_relaxed) || total_warmed >= warm_cap) return;
-                            if (touched >= check_every) {
-                                const auto available = strata::core::available_host_bytes();
-                                if (available && *available <= kMetalHostReserve) return;
-                                if (!available && !warned) {
-                                    std::fprintf(stderr, "strata-poly: host memory is unavailable while warming uncached experts\n");
-                                    warned = true;
+                mapper_done_.store(false, std::memory_order_release);
+                try {
+                    mapper_ = std::thread([this, cold = std::move(cold), warm_cap] {
+                        struct MapperDoneGuard {
+                            std::atomic<bool>& done;
+                            ~MapperDoneGuard() { done.store(true, std::memory_order_release); }
+                        } done_guard{mapper_done_};
+                        lower_background_thread_priority();
+                        constexpr size_t page = 16384, check_every = size_t(16) << 20;
+                        size_t touched = check_every, total_warmed = 0;
+                        bool warned = false;
+                        volatile uint8_t seen = 0;
+                        for (const Warm& expert : cold) for (const auto& span : {expert.gate, expert.up, expert.down}) {
+                            for (size_t at = 0; at < span.second; at += page) {
+                                if (map_quit_.load(std::memory_order_relaxed) || total_warmed >= warm_cap) return;
+                                if (touched >= check_every) {
+                                    const auto available = strata::core::available_host_bytes();
+                                    if (available && *available <= kMetalHostReserve) return;
+                                    if (!available && !warned) {
+                                        std::fprintf(stderr, "strata-poly: host memory is unavailable while warming uncached experts\n");
+                                        warned = true;
+                                    }
+                                    touched = 0;
                                 }
-                                touched = 0;
+                                seen = uint8_t(seen + span.first[at]);
+                                touched += page;
+                                total_warmed += page;
                             }
-                            seen = uint8_t(seen + span.first[at]);
-                            touched += page;
-                            total_warmed += page;
+                            if (span.second) seen = uint8_t(seen + span.first[span.second - 1]);
                         }
-                        if (span.second) seen = uint8_t(seen + span.first[span.second - 1]);
-                    }
-                });
+                    });
+                } catch (...) {
+                    mapper_done_.store(true, std::memory_order_release);
+                    throw;
+                }
             }
         } else
 #endif
-        mapper_ = std::thread([this, cpu = std::move(cpu), outside = std::move(outside)] {
-            lower_background_thread_priority();
-            map_pages(cpu, *gg_, map_quit_);
-            if (!outside.empty()) lock_outside(outside);
-        });
+        {
+            mapper_done_.store(false, std::memory_order_release);
+            try {
+                mapper_ = std::thread([this, cpu = std::move(cpu), outside = std::move(outside)] {
+                    struct MapperDoneGuard {
+                        std::atomic<bool>& done;
+                        ~MapperDoneGuard() { done.store(true, std::memory_order_release); }
+                    } done_guard{mapper_done_};
+                    lower_background_thread_priority();
+                    map_pages(cpu, *gg_, map_quit_);
+                    if (!outside.empty()) lock_outside(outside);
+                });
+            } catch (...) {
+                mapper_done_.store(true, std::memory_order_release);
+                throw;
+            }
+        }
     }
 #if defined(STRATA_GPU_METAL)
     if (!split_ && metal_gpu_embed_enabled() && tok_embd_ && q4_metal_gather_type_supported(tok_type_)) {
@@ -10681,6 +10725,7 @@ void Engine::relock() {
                 if (pass == 0 && k && !outside) {
                     expert_bytes(L, e, e + 1, [](const uint8_t* p, size_t n) { lock_pages(p, n, false); });
                     k = 0;
+                    invalidate_trim_dropped((int) il, e);
                 } else if (pass == 1 && !k && outside) {
                     bool ok = true;
                     expert_bytes(L, e, e + 1, [&](const uint8_t* p, size_t n) { ok = ok && lock_pages(p, n, true); });
@@ -10787,19 +10832,43 @@ void Engine::trim() {
     };
     std::vector<Held> held;
     const bool answered = std::any_of(use_.begin(), use_.end(), [](int64_t u) { return u > 0; });
-    for (int il = 0; il < (int) layers_.size() && (answered || opt_.ram_experts_mib >= 0); ++il)
-        if (layers_[(size_t) il].moe)
-            for (int e = 0; e < n_expert_; ++e)
-                if (layers_[(size_t) il].slot[(size_t) e]) {
-                    const size_t i = (size_t) il * n_expert_ + e;
+    if ((answered || opt_.ram_experts_mib >= 0) && n_expert_ > 0) {
+        const size_t total = layers_.size() * (size_t) n_expert_;
+        if (trim_dropped_slot_.size() != total) trim_dropped_slot_.assign(total, nullptr);
+        for (int il = 0; il < (int) layers_.size(); ++il) {
+            const Layer& L = layers_[(size_t) il];
+            if (!L.moe) continue;
+            for (int e = 0; e < n_expert_; ++e) {
+                const size_t i = (size_t) il * (size_t) n_expert_ + (size_t) e;
+                if (L.slot[(size_t) e]) {
                     held.push_back({recent_.empty() ? 0.f : recent_[i], (prior_.empty() ? 0 : prior_[i]) + use_[i],
                                     il, e});
+                } else {
+                    trim_dropped_slot_[i] = nullptr;
                 }
+            }
+        }
+    }
     const size_t n = (pool_ || opt_.ram_experts_mib >= 0) ? held.size() : held.size() / 2;
     std::partial_sort(held.begin(), held.begin() + (ptrdiff_t) n, held.end(), [](const Held& a, const Held& b) {
         return a.recent != b.recent ? a.recent > b.recent : a.used > b.used;
     });
-    for (size_t i = 0; i < n; ++i) expert_bytes(layers_[(size_t) held[i].il], held[i].e, held[i].e + 1, drop_pages);
+    const bool track_dropped = mapper_done_.load(std::memory_order_acquire);
+    for (size_t i = 0; i < n; ++i) {
+        const Layer& L = layers_[(size_t) held[i].il];
+        const int e = held[i].e;
+        const size_t idx = (size_t) held[i].il * (size_t) n_expert_ + (size_t) e;
+        const uint8_t* s = L.slot[(size_t) e];
+        if (!track_dropped) {
+            expert_bytes(L, e, e + 1, drop_pages);
+            ++trim_drop_calls_;
+            trim_dropped_slot_[idx] = nullptr;
+        } else if (trim_dropped_slot_[idx] != s) {
+            expert_bytes(L, e, e + 1, drop_pages);
+            ++trim_drop_calls_;
+            trim_dropped_slot_[idx] = s;
+        }
+    }
     if ((pool_ || soft_mmap_) && !kept_.empty()) trim_mapped_experts(false, 0);
     free_h_res();
 #if defined(STRATA_GPU_METAL)
@@ -10819,7 +10888,10 @@ void Engine::trim() {
         for (size_t i = 0; i < count; ++i) use_[i] += h_use_[i];
     }
 #endif
-    if (pool_ && !answered) pool_fill();
+    if (pool_ && !answered && !pool_filled_) {
+        pool_fill();
+        pool_filled_ = true;
+    }
     if (pool_) {
         std::fill(prompt_use_.begin(), prompt_use_.end(), 0.f);
         prompt_rows_ = 0;
@@ -10834,6 +10906,56 @@ void Engine::trim() {
     if (next_) next_->trim();
     else drop_images();   // once, by the last card's engine
 }
+
+#if defined(STRATA_GPU_METAL)
+void Engine::warmup_serve_graphs() {
+    if (!metal_detail::metal_serve_warmup_enabled()) return;
+    if (!opt_.graphs || opt_.dump || next_ || n_vocab_ <= 0 || opt_.max_context < 2) return;
+    const Clock::time_point t0 = Clock::now();
+    struct WarmupGuard {
+        Engine& e;
+        bool prev_freeze;
+        bool prev_recorded;
+        Stats prev_stats;
+        std::vector<int64_t> prev_use;
+        std::vector<float> prev_recent;
+        bool done = false;
+        ~WarmupGuard() {
+            if (!done) {
+                try {
+                    e.reset();
+                    e.sync_st("serve warmup cleanup");
+                } catch (...) {}
+                try {
+                    e.pool_drain();
+                } catch (...) {}
+            }
+            e.picks_ = false;
+            e.picks_has_logits_ = false;
+            e.eval_picks_ = false;
+            e.eval_picks_keep_logits_ = false;
+            e.freeze_experts_ = prev_freeze;
+            e.recorded_ = prev_recorded;
+            e.stats_ = prev_stats;
+            e.use_ = std::move(prev_use);
+            e.recent_ = std::move(prev_recent);
+        }
+    } guard{*this, freeze_experts_, recorded_, stats_, use_, recent_};
+    freeze_experts_ = true;
+    const int32_t tok0 = 0;
+    eval(&tok0, 1, /*want_logits=*/true);
+    reset();
+    if (d_picks_) {
+        eval_picks(false);
+        eval(&tok0, 1, /*want_logits=*/true);
+        reset();
+    }
+    sync_st("serve warmup");
+    pool_drain();
+    guard.done = true;
+    std::fprintf(stderr, "strata-poly: Metal serve warmup completed in %.0f ms\n", ms_since(t0));
+}
+#endif
 
 // Drop whole mapped pages in contiguous expert runs. During pressure, stop as soon as the OS
 // reports enough available RAM. A later poll can trim pages that have since been faulted back in.
@@ -11545,11 +11667,20 @@ int Engine::moe_stage_min_rows() const {
         n_used_ * 32 <= card_rows() && buf_rows_ >= 32) {
         return 33;
     }
-    // Partial-cache Metal prompts of 17..31 tokens are above kMetalBellMaxRows (16) and below kStageRows (32),
+    // Partial-cache Metal prompts of 17..31 tokens exceed kMetalBellMaxRows (16) and fall below kStageRows (32),
     // which otherwise bypasses both the GPU doorbell and batched moe_rows() into pure CPU Engine::moe().
-    // Keep kStageRows when all_cached() (already 100% GPU with zero CPU cliff, preserving moe_card parity)
-    // and during step()/window()/block_pass_.
-    return (!all_cached() && !in_step_ && !windowed_ && !block_pass_) ? (kMetalBellMaxRows + 1) : kStageRows;
+    // When all_cached() and autotune is enabled, close the analogous [card_max + 1 .. 31] dead zone where
+    // card_moe(n) (card_rows() / n_used_) refuses n > card_max while kStageRows refuses n < 32, avoiding 40x
+    // host-synced Engine::moe() while keeping n <= card_max on zero-sync moe_card() and leaving step()/window()/block_pass_
+    // at kStageRows.
+    if (!in_step_ && !windowed_ && !block_pass_) {
+        if (!all_cached()) return kMetalBellMaxRows + 1;
+        if (n_used_ > 0 && metal_detail::metal_autotune_enabled()) {
+            const int card_max = std::max(1, card_rows() / n_used_);
+            if (card_max + 1 < kStageRows) return card_max + 1;
+        }
+    }
+    return kStageRows;
 #else
     return kStageRows;
 #endif
@@ -11964,6 +12095,7 @@ void Engine::activate_cold_pool(size_t slots, size_t alloc_bytes,
     pool_bytes_ = alloc_bytes;
     pool_base_ = aligned_base;
     pool_ = std::move(buf);
+    pool_filled_ = false;
     if (!threads.empty()) pool_threads_ = std::move(threads);
 
     // the next layer's top 8: the best of 0, 8, 12 and 16, and of 8 with the layer after's top 8 as well
@@ -12066,9 +12198,33 @@ void Engine::plan_pool_sizes(size_t want, const std::vector<size_t>& outside_byt
     }
 }
 
+void Engine::pool_drain() {
+    if (!pool_) return;
+    while (pool_help()) {}
+    const size_t n_slots = pool_who_.size();
+    for (;;) {
+        bool busy = false;
+        {
+            std::lock_guard<std::mutex> l(pool_m_);
+            busy = !pool_jobs_.empty();
+        }
+        if (!busy && pool_state_) {
+            for (size_t v = 0; v < n_slots; ++v) {
+                if (pool_state_[v].load(std::memory_order_acquire) == 1) {
+                    busy = true;
+                    break;
+                }
+            }
+        }
+        if (!busy) break;
+        if (!pool_help()) std::this_thread::yield();
+    }
+}
+
 // After the load: the slots take the experts the profile has used most of those outside kept_ and the card, read
 // on every CPU thread, so that the first answer finds them.
 void Engine::pool_fill() {
+    pool_drain();
     const size_t ne = (size_t) n_expert_;
     std::vector<std::pair<int64_t, size_t>> cands;
     for (size_t il = 0; il < layers_.size(); ++il)
@@ -12181,12 +12337,14 @@ void Engine::pool_fill() {
     };
     if (!run_fills_direct())
         workers_->run((int) fills.size(), [&](int t) { pool_read(layers_[fills[(size_t) t].x / ne], fills[(size_t) t].r); });
-    for (const Fill& f : fills)
+    for (const Fill& f : fills) {
+        if (pool_state_) pool_state_[(size_t) f.r.s].store(0, std::memory_order_release);
         if (!f.r.ok) {
             pool_of_[f.x] = -1;
             pool_who_[(size_t) f.r.s] = -1;
             pool_prot_[(size_t) f.r.s] = 0;
         }
+    }
     for (PoolSize& z : pool_sizes_)
         z.nprot = (size_t) std::count(pool_prot_.begin() + (ptrdiff_t) z.first,
                                       pool_prot_.begin() + (ptrdiff_t) (z.first + z.n), 1);

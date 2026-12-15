@@ -16,6 +16,8 @@ using namespace strata::poly::metal_detail;
 static_assert(noexcept(hw_topo()), "hw_topo() must be noexcept");
 static_assert(noexcept(metal_autotune_enabled()), "metal_autotune_enabled() must be noexcept");
 static_assert(noexcept(metal_prefill_fuse_enabled()), "metal_prefill_fuse_enabled() must be noexcept");
+static_assert(noexcept(metal_serve_warmup_enabled()), "metal_serve_warmup_enabled() must be noexcept");
+static_assert(noexcept(topo_default_prompt_batch(hw_topo())), "topo_default_prompt_batch() must be noexcept");
 static_assert(noexcept(metal_dedup_max_count()), "metal_dedup_max_count() must be noexcept");
 
 namespace {
@@ -308,6 +310,112 @@ void test_gpu_cores_env_parsing() {
     else unsetenv("STRATA_METAL_TEST_GPU_CORES");
 }
 
+void test_topo_default_prompt_batch() {
+    auto make_topo = [](bool is_apple10, uint64_t ram_gib) {
+        MetalHwTopo t{};
+        t.is_apple10 = is_apple10;
+        t.host_ram_bytes = ram_gib << 30;
+        return t;
+    };
+    // M1-M4 (non-apple10): always 1024 regardless of RAM
+    for (uint64_t gib : {8ULL, 16ULL, 24ULL, 32ULL, 48ULL, 64ULL, 128ULL, 256ULL, 512ULL}) {
+        CHECK(topo_default_prompt_batch(make_topo(false, gib)) == 1024);
+    }
+    // M5 (apple10) < 64 GiB: stay at 1024
+    for (uint64_t gib : {0ULL, 16ULL, 24ULL, 32ULL, 48ULL, 63ULL}) {
+        CHECK(topo_default_prompt_batch(make_topo(true, gib)) == 1024);
+    }
+    // M5 (apple10) >= 64 GiB: promote to 2048
+    for (uint64_t gib : {64ULL, 96ULL, 128ULL, 256ULL, 512ULL}) {
+        CHECK(topo_default_prompt_batch(make_topo(true, gib)) == 2048);
+    }
+    // Exact boundary: 64 GiB - 1 stays 1024, 64 GiB promotes to 2048
+    MetalHwTopo just_under{};
+    just_under.is_apple10 = true;
+    just_under.host_ram_bytes = (uint64_t(64) << 30) - 1;
+    CHECK(topo_default_prompt_batch(just_under) == 1024);
+}
+
+void test_serve_warmup_env() {
+    CHECK(parse_metal_serve_warmup_env(nullptr) == -1);
+    CHECK(parse_metal_serve_warmup_env("") == -1);
+    for (const char* t : {"1", "on", "ON", "true", "TRUE", "yes", "YES", "auto", "AUTO"}) {
+        CHECK(parse_metal_serve_warmup_env(t) == 1);
+    }
+    for (const char* f : {"0", "off", "OFF", "false", "FALSE", "no", "NO"}) {
+        CHECK(parse_metal_serve_warmup_env(f) == 0);
+    }
+    for (const char* bad : {"2", "-1", "refresh", "maybe", " 1", "bogus"}) {
+        bool threw = false;
+        try {
+            (void) parse_metal_serve_warmup_env(bad);
+        } catch (const std::runtime_error& e) {
+            threw = std::string(e.what()).find("STRATA_METAL_SERVE_WARMUP") != std::string::npos;
+        }
+        CHECK(threw);
+    }
+
+    const char* prev_sw = std::getenv("STRATA_METAL_SERVE_WARMUP");
+    const std::string saved_sw = prev_sw ? prev_sw : "";
+    const bool had_sw = prev_sw != nullptr;
+    const char* prev_at = std::getenv("STRATA_METAL_AUTOTUNE");
+    const std::string saved_at = prev_at ? prev_at : "";
+    const bool had_at = prev_at != nullptr;
+    const char* prev_gc = std::getenv("STRATA_METAL_TEST_GPU_CORES");
+    const std::string saved_gc = prev_gc ? prev_gc : "";
+    const bool had_gc = prev_gc != nullptr;
+
+    unsetenv("STRATA_METAL_AUTOTUNE");
+    unsetenv("STRATA_METAL_TEST_GPU_CORES");
+
+    // Unset follows metal_autotune_enabled()
+    unsetenv("STRATA_METAL_SERVE_WARMUP");
+    set_metal_autotune_override_for_test(0);
+    CHECK(!metal_serve_warmup_enabled());
+    set_metal_autotune_override_for_test(1);
+    CHECK(metal_serve_warmup_enabled());
+
+    // Empty also follows metal_autotune_enabled()
+    setenv("STRATA_METAL_SERVE_WARMUP", "", 1);
+    set_metal_autotune_override_for_test(0);
+    CHECK(!metal_serve_warmup_enabled());
+    set_metal_autotune_override_for_test(1);
+    CHECK(metal_serve_warmup_enabled());
+
+    // Explicit env overrides metal_autotune_enabled() in both directions
+    setenv("STRATA_METAL_SERVE_WARMUP", "1", 1);
+    set_metal_autotune_override_for_test(0);
+    CHECK(metal_serve_warmup_enabled());
+    setenv("STRATA_METAL_SERVE_WARMUP", "auto", 1);
+    set_metal_autotune_override_for_test(0);
+    CHECK(metal_serve_warmup_enabled());
+    setenv("STRATA_METAL_SERVE_WARMUP", "0", 1);
+    set_metal_autotune_override_for_test(1);
+    CHECK(!metal_serve_warmup_enabled());
+    setenv("STRATA_METAL_SERVE_WARMUP", "off", 1);
+    set_metal_autotune_override_for_test(1);
+    CHECK(!metal_serve_warmup_enabled());
+
+    // Eager startup validation rejects invalid STRATA_METAL_SERVE_WARMUP
+    setenv("STRATA_METAL_SERVE_WARMUP", "bogus", 1);
+    bool threw_validate = false;
+    try {
+        metal_autotune_validate_env();
+    } catch (const std::runtime_error& e) {
+        threw_validate = std::string(e.what()).find("STRATA_METAL_SERVE_WARMUP") != std::string::npos;
+    }
+    CHECK(threw_validate);
+    CHECK(!metal_serve_warmup_enabled());
+
+    set_metal_autotune_override_for_test(-1);
+    if (had_sw) setenv("STRATA_METAL_SERVE_WARMUP", saved_sw.c_str(), 1);
+    else unsetenv("STRATA_METAL_SERVE_WARMUP");
+    if (had_at) setenv("STRATA_METAL_AUTOTUNE", saved_at.c_str(), 1);
+    else unsetenv("STRATA_METAL_AUTOTUNE");
+    if (had_gc) setenv("STRATA_METAL_TEST_GPU_CORES", saved_gc.c_str(), 1);
+    else unsetenv("STRATA_METAL_TEST_GPU_CORES");
+}
+
 }  // namespace
 
 int main() {
@@ -316,6 +424,8 @@ int main() {
     test_autotune_env_and_precedence();
     test_full_mac_matrix();
     test_gpu_cores_env_parsing();
+    test_topo_default_prompt_batch();
+    test_serve_warmup_env();
     if (g_fail != 0) {
         std::fprintf(stderr, "hw_topo_test: %d checks failed\n", g_fail);
         return 1;
