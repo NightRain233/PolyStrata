@@ -999,6 +999,13 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                     "STRATA_POLY_SME_PREFILL",
                     "STRATA_POLY_SME_DISK_CAP",
                     "STRATA_POLY_SME_MAX_REQ",
+                    "STRATA_METAL_DMTP_FAST",
+                    "STRATA_METAL_DMTP_MMA",
+                    "STRATA_METAL_DMTP_ZERO_BLIT",
+                    "STRATA_METAL_DF2_MMA",
+                    "STRATA_METAL_DF2_ZERO_BLIT",
+                    "STRATA_METAL_MTP_CHAIN",
+                    "STRATA_POLY_TREE",
                 ):
                     env.pop(k, None)
                 if extra_env:
@@ -1209,6 +1216,22 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             out_p1b, _ = dry_run_full(16, "--mode", "linger", extra_env=p1b_env)
             for p1b_k, p1b_v in p1b_env.items():
                 self.assertIn(f"{p1b_k}={p1b_v}", out_p1b)
+
+            # Wave 5 speculative opt-in env vars stay unset by default and pass through verbatim when explicitly set
+            w5_env = {
+                "STRATA_METAL_DMTP_FAST": "1",
+                "STRATA_METAL_DMTP_MMA": "2",
+                "STRATA_METAL_DMTP_ZERO_BLIT": "1",
+                "STRATA_METAL_DF2_MMA": "0",
+                "STRATA_METAL_DF2_ZERO_BLIT": "1",
+                "STRATA_METAL_MTP_CHAIN": "1",
+                "STRATA_POLY_TREE": "1",
+            }
+            for w5_k in w5_env:
+                self.assertNotIn(w5_k, out_linger)
+            out_w5, _ = dry_run_full(16, "--mode", "linger", extra_env=w5_env)
+            for w5_k, w5_v in w5_env.items():
+                self.assertIn(f"{w5_k}={w5_v}", out_w5)
 
             out_gr0, cfg_tr = dry_run_full(
                 16, "--mode", "linger", "--trace",

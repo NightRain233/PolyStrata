@@ -9,6 +9,7 @@
 #include "qwen4_ple_mtp.hpp"
 
 #include "launch.hpp"
+#include "hw_topo.hpp"
 #include "strata/gpu/metal.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/kernels.hpp"
@@ -806,8 +807,7 @@ struct DFlash2Drafter::Impl {
         static const bool df2_mma = [] {
             const char* v = std::getenv("STRATA_METAL_DF2_MMA");
             if (v != nullptr && *v) return std::strcmp(v, "1") == 0;
-            gpu::DeviceProp p{};
-            return gpu::get_device_properties(&p, 0) == gpu::kSuccess && std::string_view(p.gcnArchName) == "apple10";
+            return metal_detail::metal_autotune_enabled() && metal_detail::hw_topo().is_apple10;
         }();
         const char* kname = fmt == WeightQuant::kBF16 ? "df2_gemm_bf16"
                             : (fmt == WeightQuant::kQ4_0 ? "df2_gemm_q4" : "df2_gemm_q8");

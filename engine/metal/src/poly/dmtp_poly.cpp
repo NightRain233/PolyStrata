@@ -10,8 +10,8 @@
 #include "dflash2_poly.hpp"
 
 #include "launch.hpp"
+#include "hw_topo.hpp"
 #include "strata/gpu/metal.hpp"
-#include "strata/gpu/runtime.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/kernels.hpp"
 
@@ -30,7 +30,6 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
-#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -617,9 +616,7 @@ struct DmtpDrafter::Impl {
         static const int dmtp_mma_mode = [] {
             const char* v = std::getenv("STRATA_METAL_DMTP_MMA");
             if (v != nullptr && *v) return std::atoi(v);
-            gpu::DeviceProp p{};
-            return (gpu::get_device_properties(&p, 0) == gpu::kSuccess &&
-                    std::string_view(p.gcnArchName) == "apple10") ? 1 : 0;
+            return (metal_detail::metal_autotune_enabled() && metal_detail::hw_topo().is_apple10) ? 1 : 0;
         }();
         bool all_mult8 = true;
         for (int i = 0; i < n_seg; ++i) {

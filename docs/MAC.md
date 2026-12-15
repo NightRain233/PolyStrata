@@ -162,11 +162,13 @@ Metal kernels automatically without chip-name lists or disk cache files:
 
 1. **ISA capabilities:** at load time, the engine checks the GPU family and turns on verified lossless prefill and decode
    paths automatically (whole-layer staging fit, aggregated MoE, sorted parallel staging, zero-copy residuals, dense
-   dequant caching, fused prefill kernels, and matrix-unit MPP + INT8 dense/DqCache + fused GR read paths on Apple10
-   GPUs; chunked GDN on Apple9 and older). To preserve FP32 GR parity in raw `strata-poly` runs,
+   dequant caching, fused prefill kernels, and matrix-unit MPP + INT8 dense/DqCache + fused GR read + DMTP/DFlash2 MMA
+   (`STRATA_METAL_DMTP_MMA`, `STRATA_METAL_DF2_MMA`) paths on Apple10 GPUs; chunked GDN on Apple9 and older — all
+   respecting `STRATA_METAL_AUTOTUNE=0`). To preserve FP32 GR parity in raw `strata-poly` runs,
    `STRATA_METAL_GR_FUSED` (on Apple7–9 GPUs) and `STRATA_METAL_Q4_PREFILL_F16` (on all Macs) stay opt-in in the engine
    and are enabled by default for Qwen4 in `run-qwen4.sh` (overridable with `=0`). Opt-in lossy INT8 MoE
-   (`STRATA_METAL_MOE_I8`) stays off unless set explicitly.
+   (`STRATA_METAL_MOE_I8`) and Wave 5 speculative switches (`STRATA_METAL_DMTP_FAST`, `STRATA_METAL_MTP_CHAIN`,
+   `STRATA_POLY_TREE`) stay off unless set explicitly.
 2. **Physical GPU core count (`IOKit AGXAccelerator`):** the engine reads the GPU's core count from macOS and scales
    matrix-multiply, tile-width, and recurrent-scan occupancy thresholds continuously across 7–80+ cores. It unlocks
    256-slot GPU expert deduplication (`STRATA_METAL_DEDUP_256`) at 16+ cores (`Pro`/`Max`/`Ultra`) and split-K
