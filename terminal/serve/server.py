@@ -719,6 +719,32 @@ def closed_with(text: str, think_end: str, compact: bool = False) -> str:
     return text
 
 
+_QWEN4_TOP_EFFORT_RE = re.compile(
+    r"^<\|im_start\|>system\nReasoning effort is set to (?:xhigh|high|low|off)\.(?:(\n\n)|<\|im_end\|>\n)"
+)
+
+
+def _strip_qwen4_top_effort(text: str) -> str:
+    """Remove Qwen4's Turn-0 `Reasoning effort is set to <effort>.` header when effort_position='end' places it at
+    the tail instead.  Preserves tools (keeping `<|im_start|>system\\n`) and drops the empty Turn-0 system turn when
+    no tools are present; leaves custom templates that do not start with this header unchanged."""
+    m = _QWEN4_TOP_EFFORT_RE.match(text)
+    if not m:
+        return text
+    if m.group(1):
+        return "<|im_start|>system\n" + text[m.end():]
+    return text[m.end():]
+
+
+def _qwen4_effort_tail(effort, off: bool) -> str:
+    """Qwen4's native trailing reasoning-effort system turn for effort_position='end' (empty when thinking is off)."""
+    if off:
+        return ""
+    eff = str(effort or "").strip().lower()
+    q4_eff = eff if eff in ("low", "xhigh") else "high"
+    return EFFORT_TURN.format(f"Reasoning effort is set to {q4_eff}.")
+
+
 # #4271: a streaming client that stops reading (a hung process, a network that dropped) leaves the thread that writes to
 # it blocked once the socket buffers are full - and that thread holds the engine's turn.  A write that makes no progress
 # for this long ends the request as a disconnect (the engine is stopped, the turn given back).  0: no limit, as before.
@@ -7289,6 +7315,7 @@ class Service:
         # goes in a short system turn before the answer instead of the top of the prompt, so switching it keeps the
         # cached conversation and shared system prefix
         self._effort_end = False
+        self._effort_tail_ids: tuple[int, ...] = ()
         self.conv_log = ConvCacheLog()                  # #596: the parked conversations, from the engine's log
         self.config_path = None                         # #564: the run config the web page's Settings view edits
         self.config_lock = threading.Lock()
@@ -7524,14 +7551,15 @@ class Service:
 
     def _sync_tail_effort_ids(self) -> None:
         """Keep strata-poly's turn_key() aware of the trailing effort turn header whenever effort_end is enabled."""
-        eng = getattr(self, "engine", None)
-        if eng is None:
-            return
         tok = getattr(self, "tok", None)
         if self._effort_end and getattr(self, "call_format", "function") == "function" and tok is not None:
             seq = tuple(tok.encode("system\nReasoning effort is set to", parse_special=True))
         else:
             seq = ()
+        self._effort_tail_ids = seq
+        eng = getattr(self, "engine", None)
+        if eng is None:
+            return
         targets = (
             getattr(eng, "engines", None)
             or ([eng.prefill, eng.decode] if hasattr(eng, "prefill") and hasattr(eng, "decode") else [eng])
@@ -7619,9 +7647,10 @@ class Service:
                 txt = txt.replace(mark, "")
             return p if txt.strip() else None
         if self.qwen4:
-            # Qwen4 emits `<|im_start|>system\nReasoning effort is set to ...` (+ tools) as its first turn, followed
-            # by separate `<|im_start|>system\n...` turns for leading system/developer messages before the first
-            # non-system turn.
+            # Qwen4 emits `<|im_start|>system\nReasoning effort is set to ...` (+ tools) as its first turn (or just
+            # tools / leading system messages when `effort_end` moves the effort sentence to the tail), followed by
+            # separate `<|im_start|>system\n...` turns for leading system/developer messages before the first
+            # non-system turn (stopping before any trailing effort turn right ahead of the assistant turn).
             second = next_open(first + 1)
             if second is None:
                 return None
@@ -7632,12 +7661,22 @@ class Service:
 
             if not _is_qwen4_system(first, min(second, first + 16)):
                 return None
+            tail = getattr(self, "_effort_tail_ids", ()) if self._effort_end else ()
+            n_tail = len(tail)
             p = second
             while p is not None:
                 limit = min(n_ids, p + 16)
                 nxt_head = next_open(p + 1, limit)
                 if not _is_qwen4_system(p, nxt_head if nxt_head is not None else limit):
                     return p
+                if n_tail and p + 1 + n_tail <= n_ids and tuple(ids[p + 1:p + 1 + n_tail]) == tail:
+                    after = next_open(p + 1, min(n_ids, p + 1 + n_tail + 32))
+                    if (
+                        after is not None
+                        and self.tok.decode(ids[after + 1:min(n_ids, after + 16)]).startswith("assistant\n")
+                        and next_open(after + 1) is None
+                    ):
+                        return p
                 p = nxt_head if nxt_head is not None else next_open(limit)
             return None
         second = next_open(first + 1)
@@ -9837,8 +9876,9 @@ class Service:
             and getattr(self.template, "_has_last_query", False)
             and (not getattr(self.template, "_has_add_vision_id", False) or not kwargs.get("add_vision_id"))
         )
+        qwen4_effort_end = self.effort_end and self.qwen4 and self.call_format == "function"
         default_efforts = (None, "", "high", "medium") if self.qwen4 else (None, "", "xhigh", "high")
-        if not self.effort_end or self.call_format != "function" or (not off and effort in default_efforts):
+        if not qwen4_effort_end and (not self.effort_end or self.call_format != "function" or (not off and effort in default_efforts)):
             if qwen_inc_ok:
                 return self._render_qwen_cached(messages, tools, kwargs, bool(kwargs.get("add_generation_prompt", True)))
             prompt = self.template.render(messages, tools=tools, **kwargs)
@@ -9847,6 +9887,27 @@ class Service:
             # GLM's template has no switch for thinking and always ends on an open <think>: closing it at once is
             # the empty thinking block the template itself writes into the history
             return prompt + "</think>" if off and prompt.endswith("<think>") else prompt
+        if qwen4_effort_end:
+            agp = bool(kwargs.get("add_generation_prompt", True))
+            base = {k: v for k, v in kwargs.items()
+                    if k not in ("reasoning_effort", "enable_thinking", "add_generation_prompt")}
+            kw_no_agp = {k: v for k, v in kwargs.items() if k != "add_generation_prompt"}
+            history = self._render_qwen_cached(messages, tools, base, False) if qwen_inc_ok else \
+                self.template.render(messages, tools=tools, add_generation_prompt=False, **base)
+            history = _strip_qwen4_top_effort(history)
+            if not agp:
+                return history
+            tail = _qwen4_effort_tail(effort, off)
+            gen_suffix = ""
+            if getattr(self.template, "_effort_only_at_agp", False) or getattr(self.template, "_agp_const_tail", False):
+                _, gen_suffix = self._qwen_const_parts(kw_no_agp)
+            if not gen_suffix:
+                full = self.template.render(messages, tools=tools, add_generation_prompt=True, **kw_no_agp)
+                mine = self.template.render(messages, tools=tools, add_generation_prompt=False, **kw_no_agp)
+                if not full.startswith(mine):                  # a template this cannot take apart: rendered as asked
+                    return full
+                gen_suffix = full[len(mine):]
+            return history + tail + gen_suffix
         base = {k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking")}
         if getattr(self.template, "_effort_only_at_agp", False):
             history = self._render_qwen_cached(messages, tools, base, False) if qwen_inc_ok else \
@@ -10233,8 +10294,12 @@ class Service:
                                                             keep_tool_wrap=not self.qwen4)
         effort = kwargs.get("reasoning_effort")
         off = kwargs.get("enable_thinking") is False or str(effort or "").strip().lower() in ("off", "none")
+        qwen4_effort_end = self.effort_end and self.qwen4 and self.call_format == "function"
         default_efforts = (None, "", "high", "medium") if self.qwen4 else (None, "", "xhigh", "high")
-        effort_at_end = self.effort_end and self.call_format == "function" and (off or effort not in default_efforts)
+        effort_at_end = (
+            qwen4_effort_end
+            or (self.effort_end and self.call_format == "function" and (off or effort not in default_efforts))
+        )
         kw = ({k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking")}
               if effort_at_end else dict(kwargs))
         if self.call_format == "inkling":
@@ -10254,6 +10319,8 @@ class Service:
             marked_tools = [{"type": "function", "function": t} for t in marked_tools]
         kw["add_generation_prompt"] = False
         text = self.template.render(marked, tools=marked_tools, **kw)
+        if qwen4_effort_end:
+            text = _strip_qwen4_top_effort(text)
         cut = text.find(self.PREFIX_END)
         if cut >= 0:
             text = text[:cut]

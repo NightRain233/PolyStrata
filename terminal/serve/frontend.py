@@ -109,6 +109,16 @@ class ChatTemplate:
             and "enable_thinking" not in agp_head
             and "reasoning_effort" not in agp_head
         )
+        agp_tail = self.source.split("add_generation_prompt", 1)[1] if "add_generation_prompt" in self.source else ""
+        self._agp_const_tail = (
+            "add_generation_prompt" in self.source
+            and "add_generation_prompt" not in agp_tail
+            and "messages" not in agp_tail
+            and "tools" not in agp_tail
+            and "order." not in agp_tail
+            and "ns." not in agp_tail
+            and "for " not in agp_tail
+        )
         # transformers' {% generation %} (LFM2's template) marks the assistant's text for training; here it is a
         # block that always renders
         source = re.sub(r"({%-?\s*)endgeneration(\s*-?%})", r"\1endif\2", self.source)
