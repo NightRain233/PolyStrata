@@ -835,6 +835,22 @@ if int(radix_prefix) > 0:
     cfg["radix_prefix"] = True
 if dflash2_path:
     cfg["drafting"] = "dflash2"
+pin_dir = ""
+i = 0
+while i < len(args):
+    a = args[i]
+    if a == "--pin-dir" and i + 1 < len(args):
+        if args[i + 1]:
+            pin_dir = args[i + 1]
+        i += 2
+        continue
+    if a.startswith("--pin-dir="):
+        val = a.split("=", 1)[1]
+        if val:
+            pin_dir = val
+    i += 1
+if pin_dir:
+    cfg["pin_dir"] = pin_dir
 if mmproj_path:
     cfg["vision"] = {
         "exe": vision_exe,

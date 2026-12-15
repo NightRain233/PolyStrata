@@ -2548,6 +2548,9 @@ constexpr size_t kMetalGrowthMargin = size_t(512) << 20;
 constexpr size_t kMetalRefillCushion = size_t(256) << 20;
 constexpr size_t kMetalFastGrowthDelta = size_t(1024) << 20;
 constexpr size_t kMetalShrinkHysteresis = size_t(512) << 20;
+constexpr int64_t kMetalMidGenPollIntervalMs = 500;
+constexpr int64_t kMetalShrinkGrowthCooldownMs = 30000;
+constexpr int64_t kMetalGrowthSampleSpacingMs = 5000;
 constexpr uint64_t kMetalSwapPressureBytes = uint64_t(2) << 30;
 constexpr uint64_t kMetalSevereSwapBytes = uint64_t(4) << 30;
 constexpr uint64_t kMetalCalmSwapCeilingBytes = uint64_t(13) << 29;   // 6.5 GiB
@@ -2725,6 +2728,11 @@ Engine::MetalVmStats Engine::metal_vm_stats() const {
     }
 #endif
     return st;
+}
+
+int64_t Engine::metal_now_ms() const {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
 std::optional<uint64_t> Engine::metal_host_available() const {
@@ -3124,8 +3132,16 @@ void Engine::metal_resize_cache(size_t limit) {
     opt_.vram_reserve_mib = previous_reserve;
 }
 
-bool Engine::metal_mind_memory() {
+bool Engine::metal_mind_memory(bool allow_grow) {
     if (!opt_.gpu_experts || n_moe_ == 0 || freeze_experts_) return false;
+    const int64_t now_ms = metal_now_ms();
+    if (!allow_grow) {
+        if (metal_last_mid_poll_ms_ >= 0 && now_ms >= metal_last_mid_poll_ms_ &&
+            (now_ms - metal_last_mid_poll_ms_) < kMetalMidGenPollIntervalMs) {
+            return false;
+        }
+        metal_last_mid_poll_ms_ = now_ms;
+    }
     size_t free_b = 0, total_b = 0;
     ck(cudaMemGetInfo(&free_b, &total_b), "balanced Metal budget");
     const size_t reserve = size_t(std::max(reserve_mib_, 256)) << 20;
@@ -3135,7 +3151,7 @@ bool Engine::metal_mind_memory() {
     const uint32_t eff_pressure = metal_effective_pressure(vm.pressure_level, vm.valid);
     const bool swap_growing =
         metal_swap_is_growing(vm, metal_swap_prev_bytes_, metal_swap_low_bytes_, metal_swapout_prev_bytes_);
-    if (vm.valid) {
+    if (allow_grow && vm.valid) {
         metal_swap_prev_bytes_ = vm.swap_used_bytes;
         metal_swap_low_bytes_ = std::min(metal_swap_low_bytes_, vm.swap_used_bytes);
         metal_swapout_prev_bytes_ = vm.swapout_bytes;
@@ -3174,14 +3190,42 @@ bool Engine::metal_mind_memory() {
             target = cap_target;
         }
     }
+    const auto refresh_vm_baseline = [&](const MetalVmStats& fallback) {
+        const MetalVmStats post = metal_vm_stats();
+        if (post.valid) {
+            metal_swap_prev_bytes_ = post.swap_used_bytes;
+            metal_swap_low_bytes_ = post.swap_used_bytes;
+            metal_swapout_prev_bytes_ = post.swapout_bytes;
+        } else if (fallback.valid) {
+            metal_swap_prev_bytes_ = fallback.swap_used_bytes;
+            metal_swap_low_bytes_ = fallback.swap_used_bytes;
+            metal_swapout_prev_bytes_ = fallback.swapout_bytes;
+        }
+    };
     if (target < held) {
         metal_growth_samples_ = 0;
+        metal_last_growth_sample_ms_ = -1;
+        // During prefill/decode (!allow_grow), only shrink on true hard emergencies (XNU CRITICAL pressure
+        // or target == 0); defer routine NORMAL/WARN budget trims to the request boundary.
+        if (!allow_grow && eff_pressure < kMetalVmPressureCritical && target > 0) return false;
         // Shrink hysteresis (512 MiB deadband): avoid freeing and re-reading 4-5 GiB of experts from SSD
         // on minor macOS VM fluctuations; always shrink immediately if target == 0 (hard reserve deficit).
         if (target > 0 && (held - target) < kMetalShrinkHysteresis) return false;
         metal_resize_cache(target);
-        if (metal_cache_bytes_ != held && vm.valid) metal_swap_low_bytes_ = vm.swap_used_bytes;
+        if (metal_cache_bytes_ != held) {
+            refresh_vm_baseline(vm);
+            const int64_t post_ms = metal_now_ms();
+            metal_last_shrink_ms_ = post_ms;
+            if (!allow_grow) metal_last_mid_poll_ms_ = post_ms;
+        }
         return metal_cache_bytes_ != held;
+    }
+    if (!allow_grow) return false;
+    if (metal_last_shrink_ms_ >= 0 && now_ms >= metal_last_shrink_ms_ &&
+        (now_ms - metal_last_shrink_ms_) < kMetalShrinkGrowthCooldownMs) {
+        metal_growth_samples_ = 0;
+        metal_last_growth_sample_ms_ = -1;
+        return false;
     }
     // Block cache growth when XNU reports CRITICAL pressure (4), swap/swapout is actively growing,
     // swap exceeds the pressure-aware calm ceiling (12 GiB under NORMAL/WARN, 6.5 GiB when unknown), or
@@ -3199,6 +3243,7 @@ bool Engine::metal_mind_memory() {
         (total_ram > 0 && vm.valid && pinned_or_compressed > growth_pressure_limit);
     if (swap_or_comp_pressure) {
         metal_growth_samples_ = 0;
+        metal_last_growth_sample_ms_ = -1;
         return false;
     }
     // A refill leaves its own cushion. Require a useful net increase before rereading the whole cache.
@@ -3206,18 +3251,35 @@ bool Engine::metal_mind_memory() {
     if (all_cached() || growth_delta < kMetalGrowthMargin + kMetalRefillCushion ||
         (host && *host < host_reserve + kMetalGrowthMargin)) {
         metal_growth_samples_ = 0;
+        metal_last_growth_sample_ms_ = -1;
         return false;
     }
     // Recover severely under-filled caches (>= 1 GiB gap, e.g. transient load-time pressure) on the first
     // healthy sample when swap is low (< 2 GiB); when static swap is in [2, 6.5) GiB, require 2 consecutive
-    // non-growing samples so we only grow back once swap has genuinely stabilized.
+    // non-growing samples spaced >= 5 s apart so we only grow back once swap has genuinely stabilized.
     const bool static_mid_swap = vm.valid && vm.swap_used_bytes >= kMetalSwapPressureBytes;
     const bool severe_underfill = !static_mid_swap &&
         growth_delta >= kMetalFastGrowthDelta && (!host || *host >= host_reserve + kMetalFastGrowthDelta);
-    if (!severe_underfill && ++metal_growth_samples_ < 2) return false;
+    if (!severe_underfill) {
+        if (metal_growth_samples_ == 0) {
+            metal_growth_samples_ = 1;
+            metal_last_growth_sample_ms_ = now_ms;
+            return false;
+        }
+        if (metal_last_growth_sample_ms_ >= 0 && now_ms >= metal_last_growth_sample_ms_ &&
+            (now_ms - metal_last_growth_sample_ms_) < kMetalGrowthSampleSpacingMs) {
+            return false;
+        }
+    }
     metal_growth_samples_ = 0;
+    metal_last_growth_sample_ms_ = -1;
     metal_resize_cache(target);
-    if (metal_cache_bytes_ != held && vm.valid) metal_swap_low_bytes_ = vm.swap_used_bytes;
+    if (metal_cache_bytes_ < held) {
+        metal_last_shrink_ms_ = metal_now_ms();
+    }
+    if (metal_cache_bytes_ != held || expert_cap_ < 0) {
+        refresh_vm_baseline(vm);
+    }
     return metal_cache_bytes_ != held;
 }
 
@@ -3245,14 +3307,27 @@ void Engine::metal_cover(int64_t end) {
         const size_t reserve = size_t(std::max(reserve_mib_, 256)) << 20;
         return std::min(free_b > reserve ? free_b - reserve : 0, metal_host_headroom());
     };
+    const auto refresh_vm_baseline = [&] {
+        const MetalVmStats post = metal_vm_stats();
+        if (post.valid) {
+            metal_swap_prev_bytes_ = post.swap_used_bytes;
+            metal_swap_low_bytes_ = post.swap_used_bytes;
+            metal_swapout_prev_bytes_ = post.swapout_bytes;
+        }
+    };
     size_t room = headroom();
     bool reduced = false;
     if (room < peak && exp_) {
         if (freeze_experts_)
             throw KvFull("balanced Metal KV growth needs memory held by frozen experts; reduce context or unfreeze the cache");
-        const size_t cut = peak - room;
+        const size_t min_cut = metal_cache_bytes_ > kMetalShrinkHysteresis ? kMetalShrinkHysteresis : 0;
+        const size_t cut = std::max(peak - room, min_cut);
         metal_resize_cache(metal_cache_bytes_ > cut ? metal_cache_bytes_ - cut : 0);
         reduced = true;
+        refresh_vm_baseline();
+        metal_last_shrink_ms_ = metal_now_ms();
+        metal_growth_samples_ = 0;
+        metal_last_growth_sample_ms_ = -1;
         room = headroom();
     }
     if (room < peak)
@@ -3289,13 +3364,28 @@ void Engine::metal_cover(int64_t end) {
         for (const Replacement& r : next) release(r.p);
         throw;
     }
-    for (const Replacement& r : next) release(old[r.index].p);
+    size_t freed_old = 0;
+    for (const Replacement& r : next) {
+        freed_old += old[r.index].capacity;
+        release(old[r.index].p);
+    }
     kv_rows_ = rows;
     kv_reach_ = std::max(kv_reach_, end);
     if (reduced && !freeze_experts_) {
-        // Refill only after the old KV buffers have gone; failure must not invalidate committed rows.
-        try { metal_resize_cache(SIZE_MAX); }
-        catch (const std::exception& e) { std::fprintf(stderr, "strata-poly: Metal expert cache remains reduced: %s\n", e.what()); }
+        refresh_vm_baseline();
+        metal_last_shrink_ms_ = metal_now_ms();
+        metal_growth_samples_ = 0;
+        metal_last_growth_sample_ms_ = -1;
+        if (freed_old >= kMetalGrowthMargin) {
+            // Refill only after retiring a substantial old KV allocation; small KV trims are left to
+            // request-boundary metal_mind_memory(true) to avoid an immediate double SSD cache reload.
+            try {
+                metal_resize_cache(SIZE_MAX);
+                refresh_vm_baseline();
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "strata-poly: Metal expert cache remains reduced: %s\n", e.what());
+            }
+        }
     }
 }
 #endif
@@ -6392,8 +6482,7 @@ bool Engine::mind_vram() {
 
 bool Engine::mind_card_vram(bool allow_grow) {
 #if defined(STRATA_GPU_METAL)
-    (void) allow_grow;
-    if (opt_.metal_balanced) return metal_mind_memory();
+    if (opt_.metal_balanced) return metal_mind_memory(allow_grow);
 #endif
     if (!exp_ || reserve_mib_ <= 0) return false;
     // As shrink_cache(): a frozen answer's cache is the one its first token saw.

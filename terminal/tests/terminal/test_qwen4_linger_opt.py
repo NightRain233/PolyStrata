@@ -1571,6 +1571,49 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                 else:
                     self.assertNotIn("--snap-dtype", cfg_ll["args"])
 
+    @unittest.skipIf(sys.platform == "win32", "run-qwen4.sh is a macOS Apple Silicon bash launcher")
+    def test_run_qwen4_launcher_forwards_pin_dir_to_config_json(self):
+        with tempfile.TemporaryDirectory() as td:
+            model_file = Path(td) / "Qwen4-35B-A3B-00001-of-00002.gguf"
+            model_file.write_bytes(b"GGUF")
+            cache_dir = Path(td) / "cache"
+            env = {**os.environ, "POLYSTRATA_TEST_RAM_GB": "16", "POLYSTRATA_TEST_CHIP": "Apple M4"}
+
+            def render_cfg(*extra: str) -> tuple[str, dict]:
+                proc = subprocess.run(
+                    ["bash", str(RUN_QWEN4_SH), "--model", str(model_file), "--cache-dir", str(cache_dir),
+                     "--dry-run", "--mode", "linger", *extra],
+                    capture_output=True, text=True, check=True, env=env,
+                )
+                idx = proc.stdout.index("Config JSON (")
+                raw = proc.stdout[proc.stdout.index("\n", idx) + 1:].strip()
+                return raw, json.loads(raw)
+
+            # Omitting --pin-dir leaves "pin_dir" absent from runtime JSON.
+            _, cfg_base = render_cfg()
+            self.assertNotIn("pin_dir", cfg_base)
+            self.assertNotIn("--pin-dir", cfg_base["args"])
+
+            # Space-separated `-- --pin-dir /path/to/pins` populates cfg["pin_dir"] and keeps CLI args intact.
+            _, cfg_space = render_cfg("--", "--pin-dir", "/path/to/pins")
+            self.assertEqual(cfg_space["pin_dir"], "/path/to/pins")
+            self.assertEqual(P.flag_value(cfg_space["args"], "--pin-dir"), "/path/to/pins")
+
+            # Equals form `-- --pin-dir=/path/to/eq-pins` populates cfg["pin_dir"].
+            _, cfg_eq = render_cfg("--", "--pin-dir=/path/to/eq-pins")
+            self.assertEqual(cfg_eq["pin_dir"], "/path/to/eq-pins")
+            self.assertIn("--pin-dir=/path/to/eq-pins", cfg_eq["args"])
+
+            # Multiple occurrences: last non-empty value wins (trailing empty value does not clobber).
+            _, cfg_multi = render_cfg(
+                "--", "--pin-dir", "/first/pins", "--pin-dir=/second/pins", "--pin-dir=", "--pin-dir", ""
+            )
+            self.assertEqual(cfg_multi["pin_dir"], "/second/pins")
+
+            # Empty --pin-dir alone leaves "pin_dir" absent.
+            _, cfg_empty = render_cfg("--", "--pin-dir=", "--pin-dir")
+            self.assertNotIn("pin_dir", cfg_empty)
+
 
 class _SubwordTok(ByteTokenizer):
     """Word/punctuation-level stand-in tokenizer (~3-4 chars/token) for testing realistic BPE-period

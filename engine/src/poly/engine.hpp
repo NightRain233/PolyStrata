@@ -410,7 +410,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 27;
+constexpr uint32_t kPolyEngineAbiRev = 28;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -1839,6 +1839,7 @@ protected:
         const char** reason_out = nullptr,
         uint64_t prev_swapout_bytes = UINT64_MAX) noexcept;
     virtual MetalVmStats metal_vm_stats() const;
+    virtual int64_t metal_now_ms() const;
     bool metal_predict_partial_cache() const;
     virtual std::optional<uint64_t> metal_host_available() const;
     virtual std::optional<uint64_t> metal_small_ram_host_avail() const;
@@ -1855,7 +1856,7 @@ protected:
     void metal_sync_memory();
     void metal_cover(int64_t end);
     virtual void metal_resize_cache(size_t limit);
-    bool metal_mind_memory();
+    bool metal_mind_memory(bool allow_grow = true);
     size_t metal_cache_limit_ = SIZE_MAX;
     size_t metal_cache_bytes_ = 0;
     size_t metal_warm_bytes_ = 0;
@@ -1863,6 +1864,9 @@ protected:
     uint64_t metal_swap_prev_bytes_ = UINT64_MAX;
     uint64_t metal_swap_low_bytes_ = UINT64_MAX;
     uint64_t metal_swapout_prev_bytes_ = UINT64_MAX;
+    int64_t metal_last_mid_poll_ms_ = -1;
+    int64_t metal_last_shrink_ms_ = -1;
+    int64_t metal_last_growth_sample_ms_ = -1;
     bool metal_host_warning_ = false;
     bool metal_small_cap_logged_ = false;
     int metal_whole_chunk_ = 0;
