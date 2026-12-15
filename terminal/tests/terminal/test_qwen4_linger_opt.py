@@ -937,7 +937,7 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             seen = set()
             extras = ((), ("--batch", "1"), ("--lossless",), ("--force-fast",), ("--basinkv",), ("--trace",),
                       ("--dflash2", str(Path(td) / "df2")), ("--ple-mmap", "--window", "4", "--mtp-window", "6"),
-                      ("--draft-vocab",))
+                      ("--checkpoint-dtype", "bf16"), ("--draft-vocab",))
             for ram_gb in (16, 24, 32, 48, 96):
                 for mode in ("multi", "linger", "linger-batch2", "single", "single-lossless"):
                     for extra in extras:
@@ -995,6 +995,10 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                     "STRATA_METAL_MOE_I8",
                     "STRATA_METAL_MOE_I8_MIN_ROWS",
                     "STRATA_POLY_MTP_WINDOW",
+                    "STRATA_POLY_PREFILL_COLD_MIN_WEIGHT",
+                    "STRATA_POLY_SME_PREFILL",
+                    "STRATA_POLY_SME_DISK_CAP",
+                    "STRATA_POLY_SME_MAX_REQ",
                 ):
                     env.pop(k, None)
                 if extra_env:
@@ -1120,13 +1124,14 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             self.assertNotIn("--swap-adaptive", dry_run(16, "--mode", "single")["args"])
 
             # Slim launcher: verified lossless Apple Silicon Metal optimizations now default ON inside strata-poly,
-            # so run-qwen4.sh exports only STRATA_METAL_GR_FUSED=1 (Apple10-default in engine, overridable via =0)
-            # without redundant STRATA_METAL_*=1 / STRATA_NEON_DOT_ROWS=1 defaults, and leaves --stage-fit / --moe-agg
-            # to the engine (so STRATA_METAL_AUTOTUNE=0 rolls auto-tuning back cleanly).
+            # so run-qwen4.sh exports only the two Qwen4 FP16-GR optimizations (STRATA_METAL_GR_FUSED=1 and
+            # STRATA_METAL_Q4_PREFILL_F16=1, both overridable via =0) without redundant STRATA_METAL_*=1 /
+            # STRATA_NEON_DOT_ROWS=1 defaults, and leaves --stage-fit / --moe-agg to the engine (so
+            # STRATA_METAL_AUTOTUNE=0 rolls auto-tuning back cleanly).
             # --radix-prefix + config "radix_prefix": true default ON in agent/coding multi-turn modes and OFF in single modes.
             for m in ("linger", "linger-batch2", "multi", "single", "single-lossless"):
                 out_m, cfg_m = dry_run_full(16, "--mode", m)
-                self.assertIn("ENV: STRATA_METAL_GR_FUSED=1\n", out_m, m)
+                self.assertIn("ENV: STRATA_METAL_GR_FUSED=1 STRATA_METAL_Q4_PREFILL_F16=1\n", out_m, m)
                 for redundant_env in (
                     "STRATA_METAL_AUTOTUNE",
                     "STRATA_METAL_IQ3S_K1",
@@ -1138,7 +1143,6 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                     "STRATA_METAL_GDN_CHUNK",
                     "STRATA_METAL_DQ_CACHE",
                     "STRATA_METAL_DQ_CACHE_I8",
-                    "STRATA_METAL_Q4_PREFILL_F16",
                     "STRATA_METAL_PREFILL_FUSE",
                     "STRATA_METAL_MOE_AGG_WINDOW",
                     "STRATA_METAL_MOE_DQ_MIN_ROWS",
@@ -1160,14 +1164,51 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                     self.assertNotIn("radix_prefix", cfg_m, m)
 
             out_linger, cfg_linger_def = dry_run_full(16, "--mode", "linger")
-            self.assertIn("ENV: STRATA_METAL_GR_FUSED=1\n", out_linger)
+            self.assertIn("ENV: STRATA_METAL_GR_FUSED=1 STRATA_METAL_Q4_PREFILL_F16=1\n", out_linger)
             self.assertEqual(P.flag_value(cfg_linger_def["args"], "--partial-window"), "4")
             self.assertNotIn("--window", cfg_linger_def["args"])
             self.assertEqual(P.flag_value(cfg_linger_def["args"], "--prefill-skip-weight"), "0.04")
-            self.assertEqual(P.flag_value(cfg_linger_def["args"], "--checkpoint-dtype"), "bf16")
+            self.assertEqual(P.flag_value(cfg_linger_def["args"], "--dense-requant"), "q4_k+head")
+            self.assertEqual(P.flag_value(cfg_linger_def["args"], "--checkpoint-dtype"), "q8_0")
             self.assertEqual(P.flag_value(cfg_linger_def["args"], "--park-checkpoints"), "2")
             self.assertEqual(P.flag_value(cfg_linger_def["args"], "--conversation-cache-disk-mib"), "512")
             self.assertTrue(P.flag_value(cfg_linger_def["args"], "--conversation-cache-dir").endswith("/conv-disk"))
+
+            # Tiered --dense-requant: q4_k+head on <=24 GB, q4_k on 32-36 GB, absent on >=48 GB / --lossless
+            for ram_dq, want_dq in ((16, "q4_k+head"), (18, "q4_k+head"), (24, "q4_k+head"),
+                                    (32, "q4_k"), (36, "q4_k")):
+                cfg_dq = dry_run(ram_dq, "--mode", "linger")
+                self.assertEqual(P.flag_value(cfg_dq["args"], "--dense-requant"), want_dq, ram_dq)
+                if ram_dq <= 24:
+                    self.assertEqual(P.flag_value(cfg_dq["args"], "--checkpoint-dtype"), "q8_0", ram_dq)
+                else:
+                    self.assertNotIn("--checkpoint-dtype", cfg_dq["args"], ram_dq)
+
+            # Explicit --checkpoint-dtype CLI override works cleanly (f32 / bf16 / q8_0)
+            for ck_fmt in ("f32", "bf16", "q8_0"):
+                cfg_ck = dry_run(16, "--mode", "linger", "--checkpoint-dtype", ck_fmt)
+                self.assertEqual(P.flag_value(cfg_ck["args"], "--checkpoint-dtype"), ck_fmt)
+                self.assertEqual(cfg_ck["args"].count("--checkpoint-dtype"), 1)
+            cfg_ck64 = dry_run(64, "--mode", "linger", "--checkpoint-dtype", "bf16")
+            self.assertEqual(P.flag_value(cfg_ck64["args"], "--checkpoint-dtype"), "bf16")
+
+            # P1-B opt-in env vars stay unset by default and pass through verbatim when explicitly provided
+            for p1b_k in (
+                "STRATA_POLY_PREFILL_COLD_MIN_WEIGHT",
+                "STRATA_POLY_SME_PREFILL",
+                "STRATA_POLY_SME_DISK_CAP",
+                "STRATA_POLY_SME_MAX_REQ",
+            ):
+                self.assertNotIn(p1b_k, out_linger)
+            p1b_env = {
+                "STRATA_POLY_PREFILL_COLD_MIN_WEIGHT": "0.02",
+                "STRATA_POLY_SME_PREFILL": "auto",
+                "STRATA_POLY_SME_DISK_CAP": "16",
+                "STRATA_POLY_SME_MAX_REQ": "1024",
+            }
+            out_p1b, _ = dry_run_full(16, "--mode", "linger", extra_env=p1b_env)
+            for p1b_k, p1b_v in p1b_env.items():
+                self.assertIn(f"{p1b_k}={p1b_v}", out_p1b)
 
             out_gr0, cfg_tr = dry_run_full(
                 16, "--mode", "linger", "--trace",
@@ -1205,6 +1246,7 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                 "STRATA_METAL_MOE_I8_MIN_ROWS=128",
             ):
                 self.assertIn(want_kv, out_gr0)
+            self.assertEqual(out_gr0.count("STRATA_METAL_Q4_PREFILL_F16="), 1)
             self.assertEqual(out_gr0.count("STRATA_METAL_PREFILL_FUSE="), 1)
             self.assertIn("--trace-events", cfg_tr["args"])
 
@@ -1232,6 +1274,7 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             # MOE_MPP + W=8192 stays default (no forced MOE_I8 / MOE_AGG_WINDOW / MOE_DQ_MIN_ROWS). Strictly M5 family only.
             m5_common_env = (
                 "STRATA_METAL_GR_FUSED=1",
+                "STRATA_METAL_Q4_PREFILL_F16=1",
                 "STRATA_METAL_DENSE_I8_MIN_N=256",
                 "STRATA_METAL_DENSE_I8_MIN_K=512",
                 "STRATA_METAL_QSA_DECODE_FAST=1",
@@ -1306,7 +1349,7 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             self.assertEqual(P.flag_value(cfg_m5u_cli["args"], "--mtp-window"), "8")
             self.assertNotIn("STRATA_POLY_MTP_WINDOW", out_m5u_cli)
 
-            # 3) Apple M1-M4 + Apple M50: ENV: STRATA_METAL_GR_FUSED=1 only, ZERO M5-only env vars, existing --prompt-batch unchanged
+            # 3) Apple M1-M4 + Apple M50: ENV: GR_FUSED + Q4_PREFILL_F16 only, ZERO M5-only env vars, existing --prompt-batch unchanged
             for old_chip, ram_gb, exp_pb in (
                 ("Apple M4", 16, "256"),
                 ("Apple M4 Max", 64, "1024"),
@@ -1316,7 +1359,7 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             ):
                 with self.subTest(non_m5=(old_chip, ram_gb)):
                     out_old, cfg_old = dry_run_full(ram_gb, "--mode", "linger", chip=old_chip)
-                    self.assertIn("ENV: STRATA_METAL_GR_FUSED=1\n", out_old, (old_chip, ram_gb))
+                    self.assertIn("ENV: STRATA_METAL_GR_FUSED=1 STRATA_METAL_Q4_PREFILL_F16=1\n", out_old, (old_chip, ram_gb))
                     for key in m5_only_keys:
                         self.assertNotIn(key, out_old, (old_chip, ram_gb, key))
                     self.assertEqual(P.flag_value(cfg_old["args"], "--prompt-batch"), exp_pb)
@@ -1405,6 +1448,8 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                 (["--mtp-window", "0"], "--mtp-window"),
                 (["--mtp-window", "-2"], "--mtp-window"),
                 (["--mtp-window", "abc"], "--mtp-window"),
+                (["--checkpoint-dtype", "fp16"], "--checkpoint-dtype"),
+                (["--checkpoint-dtype", "bogus"], "--checkpoint-dtype"),
             ):
                 proc_bad = subprocess.run(
                     ["bash", str(RUN_QWEN4_SH), "--model", str(model_file), "--cache-dir", str(cache_dir),

@@ -8701,7 +8701,7 @@ void Engine::load(const Options& o) {
     if (const char* v = std::getenv("STRATA_METAL_Q4_PREFILL_F16"); v && *v) {
         q4_prefill_f16_ = parse_metal_bool_env(v, "STRATA_METAL_Q4_PREFILL_F16");
     } else {
-        q4_prefill_f16_ = metal_autotune;
+        q4_prefill_f16_ = false;
     }
     metal_detail::log_metal_hw_topo();
     dq_cache_validate_env();

@@ -162,10 +162,11 @@ Metal kernels automatically without chip-name lists or disk cache files:
 
 1. **ISA capabilities:** at load time, the engine checks the GPU family and turns on verified lossless prefill and decode
    paths automatically (whole-layer staging fit, aggregated MoE, sorted parallel staging, zero-copy residuals, dense
-   dequant caching, fused Qwen4 prefill paths, and matrix-unit MPP + INT8 dense/DqCache + fused GR read paths on Apple10
-   GPUs; chunked GDN on Apple9 and older). On Apple7–9 GPUs, `STRATA_METAL_GR_FUSED` stays off by default in the engine
-   to preserve FP32 GR reads (enabled for Qwen4 by `run-qwen4.sh` and overridable with `STRATA_METAL_GR_FUSED=0`).
-   Opt-in lossy INT8 MoE (`STRATA_METAL_MOE_I8`) stays off unless set explicitly.
+   dequant caching, fused prefill kernels, and matrix-unit MPP + INT8 dense/DqCache + fused GR read paths on Apple10
+   GPUs; chunked GDN on Apple9 and older). To preserve FP32 GR parity in raw `strata-poly` runs,
+   `STRATA_METAL_GR_FUSED` (on Apple7–9 GPUs) and `STRATA_METAL_Q4_PREFILL_F16` (on all Macs) stay opt-in in the engine
+   and are enabled by default for Qwen4 in `run-qwen4.sh` (overridable with `=0`). Opt-in lossy INT8 MoE
+   (`STRATA_METAL_MOE_I8`) stays off unless set explicitly.
 2. **Physical GPU core count (`IOKit AGXAccelerator`):** the engine reads the GPU's core count from macOS and scales
    matrix-multiply, tile-width, and recurrent-scan occupancy thresholds continuously across 7–80+ cores. It unlocks
    256-slot GPU expert deduplication (`STRATA_METAL_DEDUP_256`) at 16+ cores (`Pro`/`Max`/`Ultra`) and split-K
@@ -219,10 +220,12 @@ What `--mode linger` picks:
 | 96 GB or more | 131,072 | 8 | whole Q8_0 cache in memory (`--kv-whole --kv q8_0`) | off |
 
 Below 32 GB the launcher also reads the PLE table straight from disk (`--ple-direct`), reads prompts 256 tokens at a
-time and passes `--defer-rank 0`; it passes `--partial-window 4` at 24 GB or less with the speed-ups on, and
-`--window 2` otherwise. From 32 GB it maps the PLE table
-(`--ple-mmap`), reads 1,024 prompt tokens at a time and leaves the window to the engine. The tiers of 24 GB and more
-were sized from the memory rules, not measured on those Macs.
+time and passes `--defer-rank 0`; at 24 GB or less with the speed-ups on, it passes `--partial-window 4`,
+`--dense-requant q4_k+head` (vs `q4_k` on 32–36 GB fast mode, off at 48 GB+ and under `--lossless`), and
+`--checkpoint-dtype q8_0` for multi-turn conversation checkpoints (overridable via `--checkpoint-dtype f32|bf16|q8_0`);
+otherwise it passes `--window 2` below 32 GB. From 32 GB it maps the PLE table (`--ple-mmap`), reads 1,024 prompt tokens
+at a time (`2,048` on Apple M5 with 64 GB+) and leaves the window to the engine. The tiers of 24 GB and more were sized
+from the memory rules, not measured on those Macs.
 
 Options that change the choice: `--batch N` (0 or 1: one slot), `--context N`, `--prompt-batch N`, `--window N`,
 `--ple-direct` / `--ple-mmap`, `--basinkv` (BasinKV on any Mac), `--lossless` (no speed-ups that change answers),
@@ -234,10 +237,11 @@ what each one passes.
 
 Verified lossless Metal optimizations (`STRATA_METAL_IQ3S_K1`, `STRATA_NEON_DOT_ROWS`, `STRATA_METAL_STAGE_SORT`,
 `STRATA_METAL_STAGERS`, `STRATA_METAL_MUL_AT`, `STRATA_METAL_ZERO_COPY_RES`, `STRATA_METAL_DQ_CACHE`,
-`STRATA_METAL_DQ_CACHE_I8`, `STRATA_METAL_Q4_PREFILL_F16`, `STRATA_METAL_PREFILL_FUSE`, `--stage-fit` and `--moe-agg`)
+`STRATA_METAL_DQ_CACHE_I8`, `STRATA_METAL_PREFILL_FUSE`, `--stage-fit` and `--moe-agg`)
 are now on by default inside `strata-poly`, and `--stage-ring` follows `--metal-optimize` (disable via `--stage-ring 0`
-or `STRATA_METAL_STAGE_RING=0`). `STRATA_METAL_GR_FUSED` is Apple10-default inside the engine and enabled by default in
-`run-qwen4.sh` for Qwen4 (`STRATA_METAL_GR_FUSED=0` turns it off). `STRATA_METAL_MOE_AGG_WINDOW` stays at its `8,192`
+or `STRATA_METAL_STAGE_RING=0`). Both FP16-GR optimizations stay conservative in the engine (`STRATA_METAL_GR_FUSED` is
+Apple10-default and `STRATA_METAL_Q4_PREFILL_F16` is opt-in) and are enabled by default in `run-qwen4.sh` for Qwen4
+(set either to `0` to turn it off). `STRATA_METAL_MOE_AGG_WINDOW` stays at its `8,192`
 default (pass `auto` or `4096..32768` to opt in). Set `STRATA_METAL_AUTOTUNE=0` before starting to roll back the
 automatic tuning switches, or set any individual variable (such as `STRATA_METAL_GDN_CHUNK=0` or
 `STRATA_METAL_MOE_AGG_WINDOW=16384`) and the launcher passes it through. Before it starts the server,

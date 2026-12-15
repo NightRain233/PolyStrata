@@ -35,6 +35,7 @@ PREFILL_BIAS_MAX="2048"
 EFFORT_POSITION="end"
 REASONING_BUDGET_OVERRIDE=""
 SNAP_DTYPE_OVERRIDE=""
+CHECKPOINT_DTYPE_OVERRIDE=""
 PLE_MODE_OVERRIDE=""
 PROMPT_BATCH_OVERRIDE=""
 STAGE_MIB_OVERRIDE=""
@@ -88,6 +89,7 @@ usage() {
   --shared-prefix-mib <N>    覆盖 --shared-prefix-mib（48–95 GB linger 默认 2048，>=96 GB linger 默认 8192，>=48 GB linger-batch2 默认 1024，其余默认 512；0 关闭）
   --prefill-bias-max <N>     覆盖 --prefill-cache-bias-max（0 不限，或 32..1048576；默认 2048，避免 256 token 断崖）
   --snap-dtype <FMT>         覆盖 --snap-dtype（f32 | fp16 | bf16；<=24 GB 开启缓存或 <48 GB 多路默认 fp16；>=48 GB 无损默认 f32）
+  --checkpoint-dtype <FMT>   覆盖 --checkpoint-dtype（f32 | bf16 | q8_0；<=24 GB 多路缓存默认 q8_0）
   --ple-direct               显式启用 --ple-direct（<32 GB 默认开启，>=32 GB 默认使用 --ple-mmap）
   --ple-mmap                 显式启用 --ple-mmap（>=32 GB 默认开启）
   --prompt-batch <N>         覆盖 --prompt-batch（<32 GB 默认 256，>=32 GB 默认 1024，Apple M5 >=64 GB 默认 2048）
@@ -118,7 +120,7 @@ usage() {
   -h, --help                 显示帮助
 
 说明:
-  * 经实测验证的 Apple Silicon Metal 自动加速（--stage-fit、--moe-agg、硬件拓扑自适应、Apple10 能力自动启用与 INT8 DqCache 等）均已默认内置于 strata-poly 引擎，本脚本不再导出冗余的 STRATA_METAL_*=1 默认环境变量，仅默认导出 Qwen4 实测加速 STRATA_METAL_GR_FUSED=1（引擎内为 Apple10 默认，外部设 STRATA_METAL_GR_FUSED=0 可覆盖），并在 Apple M5 系列（不含 M1–M4）额外导出 Qwen4 专属加速 STRATA_METAL_QSA_DECODE_FAST=1、STRATA_METAL_DENSE_I8_MIN_N=256、STRATA_METAL_DENSE_I8_MIN_K=512、STRATA_POLY_MTP_WINDOW=4（>=64 GB 默认 --prompt-batch 2048），其余 STRATA_METAL_* / STRATA_NEON_DOT_ROWS 仅在外部显式设置时透传；设 STRATA_METAL_AUTOTUNE=0 可回退全部引擎自动调优开关，也可使用 --no-stage-fit / --no-moe-agg 或单项环境变量显式覆盖；--stage-ring 跟随 --metal-optimize 默认开启（可用 --stage-ring 0、STRATA_METAL_STAGE_RING=0 或 --no-metal-optimize 关闭）；linger / linger-batch2 / multi 模式同时默认开启 --radix-prefix（可用 --no-radix-prefix 关闭）。
+  * 经实测验证的 Apple Silicon Metal 自动加速（--stage-fit、--moe-agg、硬件拓扑自适应、Apple10 能力自动启用与 INT8 DqCache 等）均已默认内置于 strata-poly 引擎，本脚本不再导出冗余的 STRATA_METAL_*=1 默认环境变量，仅默认导出 Qwen4 实测 FP16 GR 加速 STRATA_METAL_GR_FUSED=1 与 STRATA_METAL_Q4_PREFILL_F16=1（引擎内保持 FP32 GR 默认，外部设 =0 可覆盖），并在 Apple M5 系列（不含 M1–M4）额外导出 Qwen4 专属加速 STRATA_METAL_QSA_DECODE_FAST=1、STRATA_METAL_DENSE_I8_MIN_N=256、STRATA_METAL_DENSE_I8_MIN_K=512、STRATA_POLY_MTP_WINDOW=4（>=64 GB 默认 --prompt-batch 2048），其余 STRATA_METAL_* / STRATA_NEON_DOT_ROWS 仅在外部显式设置时透传；设 STRATA_METAL_AUTOTUNE=0 可回退全部引擎自动调优开关，也可使用 --no-stage-fit / --no-moe-agg 或单项环境变量显式覆盖；--stage-ring 跟随 --metal-optimize 默认开启（可用 --stage-ring 0、STRATA_METAL_STAGE_RING=0 或 --no-metal-optimize 关闭）；linger / linger-batch2 / multi 模式同时默认开启 --radix-prefix（可用 --no-radix-prefix 关闭）。
   * >=32 GB Mac 自动解除小内存限制：启用 --ple-mmap、--prompt-batch 1024，并省略 --defer-rank 0 与 --window 2（释放默认 8 窗口供 3-draft MTP / 7-draft DFlash2 使用）。
   * 本脚本不设置 STRATA_POLY_STAGE_RING（--stage-ring）与 STRATA_POLY_SME_PREFILL（M4 及更新芯片的 SME2 短提示路径，设为 auto 开启），二者按引擎自身默认，需要时在启动前自行设置。
   * 所有模式默认开启 effort_position="end"、reasoning_budget_tokens=0（交由 server answer_room 动态为回答预留 25% max_tokens，仍支持 --reasoning-budget <N> 显式设限）与 3-bit 退化工具调用循环保护（STRATA_DEGENERATE_LOOP_GUARD=1）；客户端显式传参始终优先。
@@ -150,6 +152,7 @@ while [ $# -gt 0 ]; do
     --shared-prefix-mib) need_val "$@"; SHARED_PREFIX_MIB_OVERRIDE="$2"; shift 2;;
     --prefill-bias-max) need_val "$@"; PREFILL_BIAS_MAX="$2"; shift 2;;
     --snap-dtype) need_val "$@"; SNAP_DTYPE_OVERRIDE="$2"; shift 2;;
+    --checkpoint-dtype) need_val "$@"; CHECKPOINT_DTYPE_OVERRIDE="$2"; shift 2;;
     --ple-direct) PLE_MODE_OVERRIDE="direct"; shift;;
     --ple-mmap) PLE_MODE_OVERRIDE="mmap"; shift;;
     --prompt-batch) need_val "$@"; PROMPT_BATCH_OVERRIDE="$2"; shift 2;;
@@ -239,6 +242,13 @@ if [ -n "$SNAP_DTYPE_OVERRIDE" ]; then
   case "$SNAP_DTYPE_OVERRIDE" in
     f32|fp16|bf16) ;;
     *) echo "错误: --snap-dtype 仅支持 f32 | fp16 | bf16，收到 '$SNAP_DTYPE_OVERRIDE'" >&2; exit 2;;
+  esac
+fi
+
+if [ -n "$CHECKPOINT_DTYPE_OVERRIDE" ]; then
+  case "$CHECKPOINT_DTYPE_OVERRIDE" in
+    f32|bf16|q8_0) ;;
+    *) echo "错误: --checkpoint-dtype 仅支持 f32 | bf16 | q8_0，收到 '$CHECKPOINT_DTYPE_OVERRIDE'" >&2; exit 2;;
   esac
 fi
 
@@ -540,15 +550,21 @@ fi
 CONV_DISK_DIR=""
 if [ "$CONV_CACHE_MIB" -gt 0 ]; then
   ARGS+=("--conversation-cache-mib" "$CONV_CACHE_MIB")
+  if [ -n "$CHECKPOINT_DTYPE_OVERRIDE" ]; then
+    ARGS+=("--checkpoint-dtype" "$CHECKPOINT_DTYPE_OVERRIDE")
+  elif [ "$USE_PARTIAL_OPT" = "1" ] && [ "$RAM_GB" -le 24 ] && { [ "$MODE" = "linger" ] || [ "$MODE" = "linger-batch2" ] || [ "$MODE" = "multi" ]; }; then
+    ARGS+=("--checkpoint-dtype" "q8_0")
+  fi
   if [ "$USE_PARTIAL_OPT" = "1" ] && [ "$RAM_GB" -le 24 ] && { [ "$MODE" = "linger" ] || [ "$MODE" = "linger-batch2" ] || [ "$MODE" = "multi" ]; }; then
     CONV_DISK_DIR="$CACHE_DIR/conv-disk"
     ARGS+=(
-      "--checkpoint-dtype" "bf16"
       "--park-checkpoints" "2"
       "--conversation-cache-dir" "$CONV_DISK_DIR"
       "--conversation-cache-disk-mib" "512"
     )
   fi
+elif [ -n "$CHECKPOINT_DTYPE_OVERRIDE" ]; then
+  ARGS+=("--checkpoint-dtype" "$CHECKPOINT_DTYPE_OVERRIDE")
 fi
 
 if [ -n "$SHARED_PREFIX_MIB_OVERRIDE" ]; then
@@ -593,8 +609,12 @@ default_basinkv_pool_mib() {
 
 append_partial_opt_args() {
   local with_consensus="$1"
+  local dq_mode="q4_k"
+  if [ "$RAM_GB" -le 24 ]; then
+    dq_mode="q4_k+head"
+  fi
   ARGS+=(
-    "--dense-requant" "q4_k"
+    "--dense-requant" "$dq_mode"
     "--skip-weight" "0.06"
     "--tail-renorm"
     "--cache-bias" "1.0"
@@ -863,9 +883,11 @@ print(json.dumps(cfg, indent=2, ensure_ascii=False))
 PY
 }
 
-# Qwen4 fused GR read stays Apple10-default in strata-poly (preserving FP32 GR on Apple7-9);
-# run-qwen4.sh enables it by default for Qwen4, while caller STRATA_METAL_GR_FUSED=0 cleanly overrides.
+# Qwen4 FP16 GR paths stay conservative in strata-poly (STRATA_METAL_GR_FUSED Apple10-only,
+# STRATA_METAL_Q4_PREFILL_F16 opt-in, preserving FP32 GR parity in raw engine runs);
+# run-qwen4.sh enables both by default for Qwen4, while caller =0 cleanly overrides.
 export STRATA_METAL_GR_FUSED="${STRATA_METAL_GR_FUSED:-1}"
+export STRATA_METAL_Q4_PREFILL_F16="${STRATA_METAL_Q4_PREFILL_F16:-1}"
 # On Apple M5 family (Apple10), enable Qwen4-specific Wave 4 opt-in accelerations not auto-enabled in engine
 # (explicit caller env or --mtp-window overrides always win).
 if [ "$IS_APPLE_M5" = "1" ]; then
@@ -899,15 +921,18 @@ PASSTHROUGH_ENV_VARS=(
   STRATA_METAL_QSA_SCORE_FAST
   STRATA_METAL_QSA_TOPK_FAST
   STRATA_METAL_QSA_ATTEND_FAST
-  STRATA_METAL_Q4_PREFILL_F16
   STRATA_METAL_PREFILL_FUSE
   STRATA_METAL_MOE_AGG_WINDOW
   STRATA_METAL_MOE_DQ_MIN_ROWS
   STRATA_METAL_MOE_I8
   STRATA_METAL_MOE_I8_MIN_ROWS
   STRATA_POLY_MTP_WINDOW
+  STRATA_POLY_PREFILL_COLD_MIN_WEIGHT
+  STRATA_POLY_SME_PREFILL
+  STRATA_POLY_SME_DISK_CAP
+  STRATA_POLY_SME_MAX_REQ
 )
-ENV_SUMMARY="STRATA_METAL_GR_FUSED=${STRATA_METAL_GR_FUSED}"
+ENV_SUMMARY="STRATA_METAL_GR_FUSED=${STRATA_METAL_GR_FUSED} STRATA_METAL_Q4_PREFILL_F16=${STRATA_METAL_Q4_PREFILL_F16}"
 for env_name in "${PASSTHROUGH_ENV_VARS[@]}"; do
   if [ -n "${!env_name+x}" ]; then
     export "$env_name"

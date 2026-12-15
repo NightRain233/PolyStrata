@@ -731,7 +731,7 @@ def main() -> int:
         assert o_q4_133_f16 == o_q4_133_base, (o_q4_133_f16, o_q4_133_base)
         assert_top1_close(t_q4_133_f16, t_q4_133_base, "qwen4_133_tail_f16", tol=2e-3)
 
-        # (3b) 4-layer 512-token (4x128) default Q4_PREFILL_F16 + DQ_CACHE (autotune ON) vs explicit OFF (=0):
+        # (3b) 4-layer 512-token (4x128) opt-in Q4_PREFILL_F16=1 + default DQ_CACHE (autotune ON) vs explicit OFF (=0):
         #      direct FP16 hc_attn+hc_ffn & deferred gr_write
         _, t_q4_512_base, o_q4_512_base, err_q4_512_base = run_cli(
             q4_gguf, toks_512, ["--prompt-batch", "128", "--moe-agg"],
@@ -746,6 +746,7 @@ def main() -> int:
         _, t_q4_512_f16, o_q4_512_f16, err_q4_512_f16 = run_cli(
             q4_gguf, toks_512, ["--prompt-batch", "128", "--moe-agg"],
             {
+                "STRATA_METAL_Q4_PREFILL_F16": "1",
                 "STRATA_METAL_PROF": "1",
                 "STRATA_METAL_PROFILE": "1",
             },

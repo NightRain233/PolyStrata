@@ -639,14 +639,19 @@ def recommend_poly_args(info, *, family, model="", model_spec=None, context=8192
         args += ["--snap-dtype", "fp16"]
         reasons.append("FP16 GDN snapshots halve speculative rollback and KV-cache snapshot memory")
 
+    if family == "qwen4" and 0.0 < ram_gb <= 24.0 and _has_flag(args, "--conversation-cache-mib") and not _has_flag(args, "--checkpoint-dtype"):
+        args += ["--checkpoint-dtype", "q8_0"]
+        reasons.append("Q8_0 conversation checkpoints shrink parked RAM ~2.5x on <=24 GB Macs")
+
     if parallel >= 3 and regime in ("partial_cache", "tight_fit"):
         cfg_updates["max_active_decode"] = "auto"
         reasons.append("auto active-decode slot cap avoids memory thrash under high concurrency")
 
     if profile == "fast" and regime in ("partial_cache", "tight_fit"):
         if family == "qwen4" and regime == "partial_cache":
-            args += ["--dense-requant", "q4_k"]
-            reasons.append("fast profile: Q4_K dense requant frees VRAM for additional hot experts")
+            dq_mode = "q4_k+head" if 0.0 < ram_gb <= 24.0 else "q4_k"
+            args += ["--dense-requant", dq_mode]
+            reasons.append(f"fast profile: {dq_mode} dense requant frees VRAM for additional hot experts")
         if family in GDN_FAMILIES:
             if family == "qwen4" and 0.0 < ram_gb <= 24.0:
                 if parallel <= 1:
@@ -801,6 +806,8 @@ def apply_auto_profile(cfg, a, old, *, info, family, model="", model_spec=None,
         if user_pb_off and flag == "--prefill-cache-bias-max":
             continue
         if user_sp_off and flag == "--shared-prefix-mib":
+            continue
+        if user_conv_off and flag == "--checkpoint-dtype":
             continue
         if user_sp_off and user_conv_off and not (parallel >= 2 and draft) and flag == "--snap-dtype":
             continue

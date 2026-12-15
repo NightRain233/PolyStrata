@@ -977,7 +977,9 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
                 a1 = p1['args']
                 self.assertIn('--ple-direct', a1)
                 self.assertEqual(P.flag_value(a1, '--conversation-cache-min-free-mib'), '1024')
+                # Single 16K lossless
                 self.assertEqual(P.flag_value(a1, '--conversation-cache-mib'), '1024')
+                self.assertEqual(P.flag_value(a1, '--checkpoint-dtype'), 'q8_0')
                 self.assertEqual(P.flag_value(a1, '--kv'), 'q8_0')
                 self.assertEqual(P.flag_value(a1, '--window'), '2')
                 self.assertEqual(P.flag_value(a1, '--defer-rank'), '0')
@@ -1000,7 +1002,8 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
                 # Single 16K fast
                 p1f = self._plan(chip, 16, 'qwen4', 'UD-IQ2_XS', context=16384, parallel=1, profile='fast')
                 a1f = p1f['args']
-                self.assertEqual(P.flag_value(a1f, '--dense-requant'), 'q4_k')
+                self.assertEqual(P.flag_value(a1f, '--dense-requant'), 'q4_k+head')
+                self.assertEqual(P.flag_value(a1f, '--checkpoint-dtype'), 'q8_0')
                 self.assertEqual(P.flag_value(a1f, '--cache-bias'), '1.0')
                 self.assertEqual(P.flag_value(a1f, '--cache-bias-from-rank'), '2')
                 self.assertEqual(P.flag_value(a1f, '--skip-weight'), '0.06')
@@ -1047,7 +1050,8 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
                 self.assertIn('--prefill-prefetch', a4)
                 self.assertEqual(P.flag_value(a4, '--skip-weight'), '0.06')
                 self.assertIn('--tail-renorm', a4)
-                self.assertEqual(P.flag_value(a4, '--dense-requant'), 'q4_k')
+                self.assertEqual(P.flag_value(a4, '--dense-requant'), 'q4_k+head')
+                self.assertEqual(P.flag_value(a4, '--checkpoint-dtype'), 'q8_0')
 
     def test_24gb_m3_and_m4_qwen4_tiers(self):
         for chip, model in (('Apple M3', 'UD-IQ2_XS'), ('Apple M4', 'UD-Q2_K_XL')):
@@ -1055,8 +1059,11 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
                 p2 = self._plan(chip, 24, 'qwen4', model, context=32768, parallel=2)
                 self.assertEqual(p2['regime'], 'partial_cache')
                 self.assertEqual(P.flag_value(p2['args'], '--conversation-cache-min-free-mib'), '1536')
+                self.assertEqual(P.flag_value(p2['args'], '--checkpoint-dtype'), 'q8_0')
                 self.assertIn('--ple-direct', p2['args'])
                 self.assertEqual(P.flag_value(p2['args'], '--basinkv-pool-mib'), '512')
+                p2f = self._plan(chip, 24, 'qwen4', model, context=32768, parallel=2, profile='fast')
+                self.assertEqual(P.flag_value(p2f['args'], '--dense-requant'), 'q4_k+head')
                 p4 = self._plan(chip, 24, 'qwen4', model, context=32768, parallel=4)
                 self.assertEqual(P.flag_value(p4['args'], '--basinkv-pool-mib'), '768')
                 self.assertEqual(p4['cfg_updates'].get('max_active_decode'), 'auto')
@@ -1210,8 +1217,30 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
             info=info, family='qwen4', model='UD-IQ2_XS', model_spec=spec, context=16384, parallel=4,
         )
         self.assertEqual(cfg_fast['poly_profile'], 'fast')
-        self.assertEqual(P.flag_value(cfg_fast['args'], '--dense-requant'), 'q4_k')
+        self.assertEqual(P.flag_value(cfg_fast['args'], '--dense-requant'), 'q4_k+head')
+        self.assertEqual(P.flag_value(cfg_fast['args'], '--checkpoint-dtype'), 'q8_0')
         self.assertNotIn('max_active_decode', cfg_fast)  # old user value (0) not overwritten
+
+        # Explicit --conversation-cache-mib 0 suppresses auto --checkpoint-dtype q8_0; explicit --checkpoint-dtype wins
+        cfg_noconv = {'args': ['--metal-optimize', '--metal-memory', 'balanced', '--conversation-cache-mib', '0']}
+        P.apply_auto_profile(
+            cfg_noconv, args('--family', 'qwen4'), {}, info=info, family='qwen4', model='UD-IQ2_XS',
+            model_spec=spec, context=16384, parallel=1,
+        )
+        self.assertNotIn('--checkpoint-dtype', cfg_noconv['args'])
+        cfg_ck_exp = {'args': ['--metal-optimize', '--metal-memory', 'balanced', '--checkpoint-dtype', 'f32']}
+        P.apply_auto_profile(
+            cfg_ck_exp, args('--family', 'qwen4'), {}, info=info, family='qwen4', model='UD-IQ2_XS',
+            model_spec=spec, context=16384, parallel=1,
+        )
+        self.assertEqual(P.flag_value(cfg_ck_exp['args'], '--checkpoint-dtype'), 'f32')
+        self.assertEqual(cfg_ck_exp['args'].count('--checkpoint-dtype'), 1)
+
+        # >=32 GB partial-cache keeps --dense-requant q4_k (not q4_k+head) and omits --checkpoint-dtype q8_0
+        p36_fast = self._plan('Apple M3 Pro', 36, 'qwen4', 'UD-Q4_K_XL', context=32768, parallel=2, profile='fast')
+        if p36_fast['regime'] == 'partial_cache':
+            self.assertEqual(P.flag_value(p36_fast['args'], '--dense-requant'), 'q4_k')
+        self.assertNotIn('--checkpoint-dtype', p36_fast['args'])
 
         cfg_lossless = {'args': ['--metal-optimize', '--metal-memory', 'balanced']}
         P.apply_auto_profile(
