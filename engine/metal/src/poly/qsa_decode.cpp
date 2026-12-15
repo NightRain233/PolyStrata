@@ -409,7 +409,8 @@ bool q4_qsa_score_fast_try(const float* idx_q, const float* idx_pool, float* sco
     if (!qsa_score_fast_enabled()) return false;
     if (!idx_q || !idx_pool || !score) return false;
     const bool aligned16 = ((uintptr_t(idx_q) | uintptr_t(idx_pool)) & 15u) == 0u;
-    if (rows < 1 || rows > 4 || idx_dim != 128 || idx_heads < 1 || idx_heads > 8 ||
+    const int max_rows = (at != nullptr) ? 16 : 4;
+    if (rows < 1 || rows > max_rows || idx_dim != 128 || idx_heads < 1 || idx_heads > 8 ||
         idx_block <= 0 || !aligned16 || max_blocks < 256) {
         return false;
     }

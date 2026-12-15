@@ -813,7 +813,7 @@ struct DFlash2Drafter::Impl {
                             : (fmt == WeightQuant::kQ4_0 ? "df2_gemm_q4" : "df2_gemm_q8");
         uint32_t rows_per_tg = 4u;
         if (df2_mma && fmt == WeightQuant::kQ8_0 && gpu::metal::optimize() && ncols >= 4 && ncols <= 8 &&
-            (n_in & 255) == 0 && total_rows >= 1024) {
+            (n_in & 255) == 0 && total_rows >= 256) {
             bool all_mult8 = true;
             for (int i = 0; i < n_mats; ++i) {
                 if ((mats[i]->n_out & 7) != 0) {

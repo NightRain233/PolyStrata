@@ -617,6 +617,105 @@ int test_sub2_score(g::Stream s) {
         bad += grp_bad;
     }
 
+    // Graph-mode rows = 8 with at != nullptr (both idx_heads = 4 and idx_heads = 2) vs FP64 CPU reference + GPU baseline.
+    // Verifies fast path triggers for rows=5..16 ONLY when at != nullptr (preserving batch_mma when at == nullptr).
+    for (int idx_heads : {4, 2}) {
+        const int rows = 8, max_blocks = 1027, score_stride = 1040, idx_block = 4;
+        auto iq = make_rand_vec(size_t(rows) * size_t(idx_heads) * idx_dim, seed++, 0.6f);
+        auto pool = make_rand_vec(size_t(max_blocks) * idx_dim, seed++, 0.6f);
+        Buffer diq(iq), dpool(pool);
+        const size_t sc_n = size_t(rows) * size_t(score_stride);
+        Buffer dsc_fast(sc_n * 4), dsc_ref(sc_n * 4), dat(8);
+
+        int64_t p0 = 2045;
+        dat.put(&p0, 8);
+        g::metal::set_optimize(true);
+        p::set_qsa_decode_override_for_test(0, 1, 0);
+
+        int case_bad = 0;
+        // Guardrail: at == nullptr with rows = 8 must NOT take fast_try (falls through to batch_mma).
+        if (p::q4_qsa_score_fast_try(diq.as(), dpool.as(), dsc_fast.as(), score_stride, max_blocks,
+                                     idx_heads, idx_dim, idx_block, p0, rows, s, nullptr)) {
+            std::printf("FAIL [Sub-2 score r8 h=%d]: fast_try unexpectedly accepted rows=8 with at==nullptr\n", idx_heads);
+            ++case_bad;
+        }
+        // Fast path MUST trigger for rows = 8 with at != nullptr.
+        if (!p::q4_qsa_score_fast_try(diq.as(), dpool.as(), dsc_fast.as(), score_stride, max_blocks,
+                                      idx_heads, idx_dim, idx_block, 0, rows, s, dat.as<long long>())) {
+            std::printf("FAIL [Sub-2 score r8 h=%d]: fast_try rejected rows=8 with at!=nullptr\n", idx_heads);
+            ++case_bad;
+        }
+        ck(g::stream_synchronize(s));
+
+        // Capture in Metal Graph and replay across dynamic positions including boundary causal masking.
+        std::vector<float> poison(sc_n, 1234.5f);
+        g::Graph gr = nullptr;
+        g::GraphExec gx = nullptr;
+        ck(g::begin_capture(s));
+        p::q4_qsa_score(diq.as(), dpool.as(), dsc_fast.as(), score_stride, max_blocks,
+                        idx_heads, idx_dim, idx_block, 0, rows, s, dat.as<long long>());
+        ck(g::end_capture(s, &gr));
+        ck(g::graph_instantiate(&gx, gr));
+
+        float max_cpu_err = 0.0f;
+        float max_gpu_err = 0.0f;
+        const double inv_sqrt_d = 1.0 / std::sqrt(double(idx_dim));
+        for (int64_t dyn_pos : {int64_t(0), int64_t(13), int64_t(2045), int64_t(4100)}) {
+            dsc_fast.put(poison.data(), sc_n * 4);
+            dat.put(&dyn_pos, 8);
+            ck(g::graph_launch(gx, s));
+            g::metal::set_optimize(false);
+            p::set_qsa_decode_override_for_test(0, 0, 0);
+            p::q4_qsa_score(diq.as(), dpool.as(), dsc_ref.as(), score_stride, max_blocks,
+                            idx_heads, idx_dim, idx_block, 0, rows, s, dat.as<long long>());
+            g::metal::set_optimize(true);
+            p::set_qsa_decode_override_for_test(0, 1, 0);
+            ck(g::stream_synchronize(s));
+
+            auto gv = dsc_fast.read(sc_n);
+            auto rv = dsc_ref.read(sc_n);
+            for (int t = 0; t < rows; ++t) {
+                const int64_t nv = (dyn_pos + int64_t(t) + 1) / int64_t(idx_block);
+                const size_t ro = size_t(t) * size_t(score_stride);
+                for (int b = 0; b < max_blocks; ++b) {
+                    const float got = gv[ro + size_t(b)];
+                    const float g_ref = rv[ro + size_t(b)];
+                    if (int64_t(b) >= nv) {
+                        if (!(std::isinf(got) && got < 0.0f)) ++case_bad;
+                    } else {
+                        double cpu_sum = 0.0;
+                        for (int h = 0; h < idx_heads; ++h) {
+                            double d = 0.0;
+                            const size_t qoff = (size_t(t) * size_t(idx_heads) + size_t(h)) * idx_dim;
+                            const size_t koff = size_t(b) * idx_dim;
+                            for (int k = 0; k < idx_dim; ++k) d += double(iq[qoff + k]) * double(pool[koff + k]);
+                            if (d > 0.0) cpu_sum += d;
+                        }
+                        const float cpu_ref = float(cpu_sum * inv_sqrt_d);
+                        const float e_cpu = std::abs(got - cpu_ref);
+                        const float e_gpu = std::abs(got - g_ref);
+                        max_cpu_err = std::max(max_cpu_err, e_cpu);
+                        max_gpu_err = std::max(max_gpu_err, e_gpu);
+                        if (!std::isfinite(got) || e_cpu > 1e-5f * (1.0f + std::abs(cpu_ref)) ||
+                            e_gpu > 1e-5f * (1.0f + std::abs(g_ref))) {
+                            ++case_bad;
+                        }
+                    }
+                }
+                for (int b = max_blocks; b < score_stride; ++b) {
+                    if (gv[ro + size_t(b)] != 1234.5f) ++case_bad;
+                }
+            }
+        }
+        ck(g::graph_exec_destroy(gx));
+        ck(g::graph_destroy(gr));
+        char label[48];
+        std::snprintf(label, sizeof(label), "r8_h%d_at_graph_cpu_ref", idx_heads);
+        std::printf("[Sub-2 score] %-26s: %d mismatches (max_cpu=%g max_gpu=%g)\n",
+                    label, case_bad, max_cpu_err, max_gpu_err);
+        bad += case_bad;
+    }
+
     g::metal::set_optimize(prev_opt);
     p::set_qsa_decode_override_for_test(-1, -1, -1);
     return bad;

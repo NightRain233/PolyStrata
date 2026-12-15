@@ -791,20 +791,20 @@ void Qwen4::load_geometry() {
 #if !defined(STRATA_GPU_SYCL)
     {
         const char* rv = std::getenv("STRATA_POLY_GDN_RO_VERIFY");
+        const char* tv = std::getenv("STRATA_POLY_TREE");
+        tree_force_ = (tv && tv[0] == '1');
 #if defined(STRATA_GPU_METAL)
         // Default OFF on Metal (opt-in =1) because M5 Ultra's fast in-place GDN + snapshot is faster on short chains.
-        ro_verify_en_ = (rv && rv[0] == '1');
+        // STRATA_POLY_TREE=1 enables GDN RO verify automatically unless explicitly disabled via STRATA_POLY_GDN_RO_VERIFY=0.
+        tree_en_ = tree_force_;
+        ro_verify_en_ = (rv && rv[0] == '1') || (tree_en_ && !(rv && rv[0] == '0'));
 #else
         ro_verify_en_ = !(rv && rv[0] == '0');
-#endif
 #if !defined(STRATA_USE_HIP)
-        const char* tv = std::getenv("STRATA_POLY_TREE");
-        tree_force_ = (tv && tv[0] == '1');
         tree_en_ = !(tv && tv[0] == '0');
 #else
-        const char* tv = std::getenv("STRATA_POLY_TREE");
-        tree_force_ = (tv && tv[0] == '1');
         tree_en_ = tree_force_;
+#endif
 #endif
         if (const char* e = std::getenv("STRATA_POLY_TREE_TEMP"); e && *e) tree_temp_ = std::strtof(e, nullptr);
         if (const char* e = std::getenv("STRATA_POLY_TREE_DECAY"); e && *e) tree_decay_ = std::strtof(e, nullptr);
@@ -2046,6 +2046,40 @@ void Qwen4::alloc_caches() {
     }
 
     chunk_ = (int) std::clamp<size_t>(kScoreFloats / ((size_t) n_head_ * opt_.max_context), size_t(1), (size_t) rows_);
+#if !defined(STRATA_GPU_SYCL)
+    if (d_kv_compact_ && kv_compact_count_ > 0) {
+        std::vector<Q4KvCompactLayer> kv_layers;
+        kv_layers.reserve((size_t) kv_compact_count_);
+        for (const CacheSlot& S : slots_) {
+            if (!runs(S.il) || S.il >= n_layer_) continue;
+            if (blocks_[(size_t) S.il].gdn) continue;
+            Q4KvCompactLayer kl{};
+            if (nvfp4_kv()) {
+                kl.k_primary = S.k_nvfp4;
+                kl.v_primary = S.v_nvfp4;
+            } else if (opt_.kv_format == KvFmt::kQ4_0) {
+                kl.k_primary = S.k_codes;
+                kl.v_primary = S.v_codes;
+                kl.k_aux = S.k_scales;
+                kl.v_aux = S.v_scales;
+                kl.k_q4 = S.k_q4;
+                kl.v_q4 = S.v_q4;
+            } else if (opt_.kv_format == KvFmt::kQ8_0) {
+                kl.k_primary = S.k_codes;
+                kl.v_primary = S.v_codes;
+                kl.k_aux = S.k_scales;
+                kl.v_aux = S.v_scales;
+            } else {
+                kl.k_primary = S.keys;
+                kl.v_primary = S.vals;
+            }
+            kv_layers.push_back(kl);
+        }
+        if ((int) kv_layers.size() == kv_compact_count_) {
+            h2d(d_kv_compact_, kv_layers.data(), kv_layers.size() * sizeof(Q4KvCompactLayer));
+        }
+    }
+#endif
     if (axes_) return;
 
     if (basinkv_on() && basin_idx > 0 && basinkvs_.empty()) {
@@ -3284,6 +3318,17 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
                 const int seq = rows_of_[r].seq;
                 const int64_t p = rows_of_[r].pos;
                 ple_ring_[(size_t) seq][(size_t) (p & (kPleRing - 1))] = cur[(size_t) r];
+            }
+        } else if (tree_verify_) {
+            auto& rg = ple_ring_[(size_t) bound_];
+            for (int t = 0; t < n; ++t) {
+                const int dep = (int) cur_tree_.depth[t];
+                fill_ctx(t, tokens[t], [&](int s) -> int32_t {
+                    if (s <= dep) return tokens[(int) cur_tree_.anc[t][dep - s]];
+                    const int64_t pp = pos_ + dep - s;
+                    if (pp < 0) return -1;
+                    return rg[(size_t) (pp & (kPleRing - 1))];
+                });
             }
         } else {
             std::vector<int32_t> cur((size_t) n);
@@ -6787,20 +6832,38 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
                 }
 #endif
             } else if (!recording_ && !df2_in_replay_) {
-                const size_t dpitch = (size_t) nt * (size_t) n_embd_ * sizeof(float);
-                const size_t spitch = (size_t) n_embd_ * sizeof(float);
-                const int64_t p0 = pos_;
-                int off = 0;
-                while (off < n) {
-                    const int rslot = (int) ((p0 + off) % kDf2Ring);
-                    const int m = std::min(n - off, kDf2Ring - rslot);
-                    float* dst = h_df2_ring_ + ((size_t) rslot * (size_t) nt + (size_t) slot) * (size_t) n_embd_;
-                    const float* src = xn_ + (size_t) off * (size_t) n_embd_;
-                    ck(cudaMemcpy2DAsync(dst, dpitch, src, spitch, spitch, (size_t) m, cudaMemcpyDeviceToHost, cs(st_)),
-                       "df2 tap d2h");
-                    off += m;
+#if defined(STRATA_GPU_METAL)
+                if (d_df2_ring_) {
+                    // Metal UMA zero-blit path: write block-input taps directly into unified h_df2_ring_ (<=2 dispatches, 0 blits).
+                    const int64_t p0 = pos_;
+                    int off = 0;
+                    while (off < n) {
+                        const int rslot = (int) ((p0 + off) % kDf2Ring);
+                        const int m = std::min(n - off, kDf2Ring - rslot);
+                        float* dst = d_df2_ring_ + ((size_t) rslot * (size_t) nt + (size_t) slot) * (size_t) n_embd_;
+                        DFlash2Drafter::tap_copy_rows(xn_ + (size_t) off * (size_t) n_embd_, n_embd_,
+                                                      dst, (int64_t) nt * n_embd_, n_embd_, m, st_);
+                        off += m;
+                    }
+                    df2_ring_dirty_ = true;
+                } else
+#endif
+                {
+                    const size_t dpitch = (size_t) nt * (size_t) n_embd_ * sizeof(float);
+                    const size_t spitch = (size_t) n_embd_ * sizeof(float);
+                    const int64_t p0 = pos_;
+                    int off = 0;
+                    while (off < n) {
+                        const int rslot = (int) ((p0 + off) % kDf2Ring);
+                        const int m = std::min(n - off, kDf2Ring - rslot);
+                        float* dst = h_df2_ring_ + ((size_t) rslot * (size_t) nt + (size_t) slot) * (size_t) n_embd_;
+                        const float* src = xn_ + (size_t) off * (size_t) n_embd_;
+                        ck(cudaMemcpy2DAsync(dst, dpitch, src, spitch, spitch, (size_t) m, cudaMemcpyDeviceToHost, cs(st_)),
+                           "df2 tap d2h");
+                        off += m;
+                    }
+                    df2_ring_dirty_ = true;
                 }
-                df2_ring_dirty_ = true;
             }
         }
     }
@@ -7737,7 +7800,6 @@ void Qwen4::alloc_ro_verify() {
                  gdn_ro_count_, gdn_ro_max_rows_, (double) (total_bytes + ple_bytes) / 1048576.0,
                  (double) old_snaps / 1048576.0);
 
-#if !defined(STRATA_GPU_METAL)
     // Tree verify resources (160 B PolyTreeSpec + KV compact descriptors + 40 KiB QSA idx_kraw stash)
     if (tree_en_ && !basinkv_on() && kv_ring() == 0 && opt_.window <= 8) {
         d_tree_ = (PolyTreeSpec*) dmalloc(sizeof(PolyTreeSpec), "tree verify PolyTreeSpec");
@@ -7797,7 +7859,6 @@ void Qwen4::alloc_ro_verify() {
                          tree_force_ ? ", forced" : ", all-cached");
         }
     }
-#endif
 }
 
 void Qwen4::commit_ro_verify(int n) {
@@ -8484,6 +8545,8 @@ void Qwen4::moe_shared(const Layer& L, int il, int n) {
     }
     if (!defer_sum) {
         q4_shexp_gate_mul(fp(blocks_[(size_t) il].sh_gate_inp), xn_, fo_, n_embd_, n, st_);
+    } else if (!fuse_sh_gate(L, il, n)) {
+        lin(blocks_[(size_t) il].sh_gate_inp, xn_, sg_, n);
     }
 #endif
 }
@@ -8816,7 +8879,8 @@ bool Qwen4::try_mtp_chain_draft(int32_t token, int i, float* prob, int32_t* out_
     return false;
 #else
     if (!metal_mtp_chain_enabled() || !draft_ || block_guess_ || !all_cached() || bell_ || !opt_.graphs ||
-        !d_tok_embd_ || basinkv_on() || kv_ring() > 0 || opt_.dump || prompt_scratch_ || head2_ || mtp_dvocab_ ||
+        !d_tok_embd_ || basinkv_on() || kv_ring() > 0 || opt_.dump || prompt_scratch_ || head2_ ||
+        (mtp_dvocab_ && mtp_head_rows_ <= 0) ||
         !d_mtp_tok_ || !d_mtp_block_ || !d_mtp_at_ || !h_block_ || (prompt_lent_ || work_lent_)) {
         return false;
     }
@@ -8833,6 +8897,9 @@ bool Qwen4::try_mtp_chain_draft(int32_t token, int i, float* prob, int32_t* out_
     const int max_room = (int) std::min<int64_t>({(int64_t) metal_mtp_chain_k(), (int64_t) (opt_.window - 1),
                                                   opt_.max_context - pos_});
     if (max_room < 1 || max_room > 7) return false;
+    cover(pos_ + max_room);
+    graph_room();
+    if (!all_cached()) return false;
     // Every chained step must share the same attention room bucket (no power-of-2 boundary straddle).
     if (room_key(1) != room_key(max_room)) return false;
     for (int j = 0; j < max_room; ++j)
@@ -8859,26 +8926,33 @@ bool Qwen4::try_mtp_chain_draft(int32_t token, int i, float* prob, int32_t* out_
         at_hv[2 * j + 1] = turn(pos_ + j);
     }
 
-    const std::vector<int> key{bound_, max_room, head_key(n_layer_, 1), (int) snap_dtype_};
+    const std::vector<int> key{bound_, max_room, head_key(n_layer_, 1), (int) snap_dtype_, mtp_dvocab_ ? 1 : 0};
     auto it = mtp_chain_graphs_.find(key);
     void* g = it != mtp_chain_graphs_.end() ? it->second : nullptr;
     if (!g) {
         float* own = hn_ + hc_dim_;
         const int at_words = 2 * (int) (sizeof(long long) / 4);
+        bool cap_ok = true;
         auto cap_work = [&] {
             struct RecGuard {
                 bool& rec;
                 bool& whole;
                 bool& mtp;
+                bool& left;
+                const float*& left_scale;
                 ~RecGuard() {
                     rec = false;
                     whole = false;
                     mtp = false;
+                    left = false;
+                    left_scale = nullptr;
                 }
-            } rg{recording_, whole_rec_, mtp_chain_rec_};
+            } rg{recording_, whole_rec_, mtp_chain_rec_, moe_left_, moe_left_scale_};
             recording_ = true;
             whole_rec_ = true;
             mtp_chain_rec_ = true;
+            moe_left_ = false;
+            moe_left_scale_ = nullptr;
             for (int j = 0; j < max_room; ++j) {
                 copy2(d_mtp_at_ + 2 * j, at_, at_words, nullptr, nullptr, 0, st_);
                 q4_embed_gather(d_tok_embd_, tok_type_, tok_row_, (uint64_t) n_vocab_, d_mtp_tok_ + j, cur_, n_embd_,
@@ -8892,19 +8966,32 @@ bool Qwen4::try_mtp_chain_draft(int32_t token, int i, float* prob, int32_t* out_
                 moe_router(L, 1);
                 moe_shared(L, n_layer_, 1);
                 tok_ = nullptr;
-                moe_card(L, n_layer_, 1);
-                q4_gr_write(r_, fo_, gr_inj_ffn_, n_embd_, hc_, 1, st_);
+                if (!moe_card(L, n_layer_, 1)) {
+                    cap_ok = false;
+                    return;
+                }
+                if (std::exchange(moe_left_, false)) {
+                    q4_moe_combine_gr_write(r_, sh_fo_, sg_, d_, d_wts_, moe_left_scale_, d_ids_, gr_inj_ffn_,
+                                            nullptr, 0, n_embd_, n_used_, hc_, 1, st_);
+                    moe_left_scale_ = nullptr;
+                } else {
+                    q4_gr_write(r_, fo_, gr_inj_ffn_, n_embd_, hc_, 1, st_);
+                }
                 copy2(r_, own, hc_dim_, nullptr, nullptr, 0, st_);
                 gr_read(d_hc_head_, r_, xn_, xq_, nullptr, 1);
-                Dev head = output_;
-                head.n_out = Engine::draft_rows();
-                lin(head, xn_, logits_, 1, xq_);
-                finish_logits(logits_, 1);
-                q4_mtp_pick(logits_, head.n_out, nullptr, d_mtp_tok_ + j + 1, d_mtp_block_ + j, st_);
+                if (mtp_dvocab_) {
+                    draft_head_indexed(1, logits_);
+                    q4_mtp_pick(logits_, mtp_head_rows_, mtp_dvocab_, d_mtp_tok_ + j + 1, d_mtp_block_ + j, st_);
+                } else {
+                    Dev head = output_;
+                    head.n_out = Engine::draft_rows();
+                    lin(head, xn_, logits_, 1, xq_);
+                    finish_logits(logits_, 1);
+                    q4_mtp_pick(logits_, head.n_out, nullptr, d_mtp_tok_ + j + 1, d_mtp_block_ + j, st_);
+                }
             }
         };
         if (cudaStreamBeginCapture(cs(st_), cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
-            bool cap_ok = true;
             try {
                 cap_work();
             } catch (...) {
@@ -9042,22 +9129,29 @@ void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likelie
                 auto git = draft_rows_graphs_.find(gkey);
                 void* g = git != draft_rows_graphs_.end() ? git->second : nullptr;
                 if (!g) {
+                    bool cap_ok = true;
                     auto cap_work = [&] {
                         struct RecGuard {
                             bool& rec;
                             bool& whole;
                             bool& mtp;
                             const Row*& ro;
+                            bool& left;
+                            const float*& left_scale;
                             ~RecGuard() {
                                 rec = false;
                                 whole = false;
                                 mtp = false;
                                 ro = nullptr;
+                                left = false;
+                                left_scale = nullptr;
                             }
-                        } rg{recording_, whole_rec_, mtp_chain_rec_, rows_of_};
+                        } rg{recording_, whole_rec_, mtp_chain_rec_, rows_of_, moe_left_, moe_left_scale_};
                         recording_ = true;
                         whole_rec_ = true;
                         mtp_chain_rec_ = true;
+                        moe_left_ = false;
+                        moe_left_scale_ = nullptr;
                         q4_embed_gather(d_tok_embd_, tok_type_, tok_row_, (uint64_t) n_vocab_, d_tok_ids_, cur_,
                                         n_embd_, 1, m, 1.0f, st_);
                         q4_mtp_eh_concat(cur_, step_h_, fp(d_enorm_), fp(d_hnorm_), gr_xn_, n_embd_, hc_, m,
@@ -9074,8 +9168,17 @@ void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likelie
                             moe_router(L, m);
                             moe_shared(L, n_layer_, m);
                             tok_ = nullptr;
-                            moe_card(L, n_layer_, m);
-                            q4_gr_write(r_, fo_, gr_inj_ffn_, n_embd_, hc_, m, st_);
+                            if (!moe_card(L, n_layer_, m)) {
+                                cap_ok = false;
+                                return;
+                            }
+                            if (std::exchange(moe_left_, false)) {
+                                q4_moe_combine_gr_write(r_, sh_fo_, sg_, d_, d_wts_, moe_left_scale_, d_ids_,
+                                                        gr_inj_ffn_, nullptr, 0, n_embd_, n_used_, hc_, m, st_);
+                                moe_left_scale_ = nullptr;
+                            } else {
+                                q4_gr_write(r_, fo_, gr_inj_ffn_, n_embd_, hc_, m, st_);
+                            }
                             gr_read(d_hc_head_, r_, xn_, xq_, nullptr, m);
                             Dev head = output_;
                             head.n_out = Engine::draft_rows();
@@ -9085,7 +9188,6 @@ void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likelie
                         }
                     };
                     if (cudaStreamBeginCapture(cs(st_), cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
-                        bool cap_ok = true;
                         try {
                             cap_work();
                         } catch (...) {
