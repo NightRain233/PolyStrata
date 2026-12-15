@@ -141,7 +141,8 @@ struct Options {
     bool stage_ring = false;      ///< a prompt batch's staged experts go through the staging buffer's two halves in turn:
                                   ///< the copy of a round (and of the next layer's first) goes on while the round before
                                   ///< it is multiplied, where one buffer holds the card until a layer's rounds are done
-                                  ///< (STRATA_POLY_STAGE_RING=1, --stage-ring 1; off: as before)
+                                  ///< (STRATA_POLY_STAGE_RING=1, --stage-ring 1; auto ON on Metal with metal_optimize)
+    bool stage_ring_explicit = false; ///< true when --stage-ring 0|1 was explicitly passed on the CLI
     bool stage_next = false;      ///< with stage_ring, in a read of one or two calls: the staging buffer is two layers
                                   ///< wide while the read lasts, and a layer's experts go to one half while the next
                                   ///< layer's are copied into the other, so the bus does not wait for the host to
@@ -2437,7 +2438,7 @@ protected:
                                                   ///< copied them all ahead and nothing else, so the next call of it finds them
     std::vector<int32_t> ring_ahead_;             ///< stage_ring: those experts, in the halves' order
     unsigned ring_held_base_ = 0;                 ///< stage_ring: the half the first of them is in, by parity
-    bool metal_stage_ring_ = false;               ///< opt-in Metal UMA ping-pong staging ring (STRATA_METAL_STAGE_RING=1)
+    bool metal_stage_ring_ = false;               ///< Metal UMA ping-pong staging ring (auto ON with metal_optimize; --stage-ring / STRATA_METAL_STAGE_RING overrides)
 #if defined(STRATA_GPU_METAL)
     // Metal async double-buffered stage_ worker state (uses stagers_, never workers_).
     std::mutex mstage_mu_;

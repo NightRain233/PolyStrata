@@ -1328,7 +1328,7 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             self.assertEqual(P.flag_value(cfg_64_fast["args"], "--dense-requant"), "q4_k")
             self.assertEqual(P.flag_value(cfg_64_fast["args"], "--consensus-bias"), "0.8")
 
-            # Explicit --mode linger-batch2 on 16 GB still yields full 32K 2-slot BasinKV QSA (pool 320, conv 1024)
+            # Explicit --mode linger-batch2 on 16 GB still yields full 32K 2-slot BasinKV QSA (pool 384, conv 1024)
             cfg_lb2 = dry_run(16, "--mode", "linger-batch2")
             a_lb2 = cfg_lb2["args"]
             self.assertEqual(P.flag_value(a_lb2, "--max-context"), "32768")
@@ -1340,7 +1340,7 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             self.assertEqual(P.flag_value(a_lb2, "--basinkv-index"), "sphere")
             self.assertEqual(P.flag_value(a_lb2, "--basinkv-kv-quant"), "wht_int4")
             self.assertEqual(P.flag_value(a_lb2, "--basinkv-hot-quant"), "q8_0")
-            self.assertEqual(P.flag_value(a_lb2, "--basinkv-pool-mib"), "320")
+            self.assertEqual(P.flag_value(a_lb2, "--basinkv-pool-mib"), "384")
             self.assertEqual(P.flag_value(a_lb2, "--conversation-cache-mib"), "1024")
             self.assertEqual(P.flag_value(a_lb2, "--batch-mtp"), "auto")
             self.assertEqual(P.flag_value(a_lb2, "--consensus-bias"), "0.8")

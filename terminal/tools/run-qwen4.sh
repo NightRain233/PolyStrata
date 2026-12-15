@@ -65,11 +65,11 @@ usage() {
 内置模式 (--mode):
   multi            [默认] 32K 多路长上下文最佳参数（<48 GB 自动启用 BasinKV Paged+CoW+Q8_0+QSA + fp16 快照；>=48 GB 保持无损 --kv-whole --kv q8_0 + 2路并发 + 共享前缀持久化 + 对话缓存）
   linger           Linger 按内存自动分档模式（全档位默认真多路并发，推荐一键启动；可用 --batch/--context/--lossless/--force-fast 显式覆盖）:
-                     - <=18 GB Mac (16/18 GB): 24K 轻量 2 路 BasinKV QSA（pool 256 MiB + fp16 快照 + 512 MiB 对话缓存 + 512 MiB 共享前缀 + batch-mtp auto + consensus-bias 0.8；加 --batch 1 回退 24K 单路极速 Q8_0 KV + 1024 MiB 对话缓存）
+                     - <=18 GB Mac (16/18 GB): 24K 轻量 2 路 BasinKV QSA（pool 384 MiB + fp16 快照 + 512 MiB 对话缓存 + 512 MiB 共享前缀 + batch-mtp auto + consensus-bias 0.8；加 --batch 1 回退 24K 单路极速 Q8_0 KV + 1024 MiB 对话缓存）
                      - 19–47 GB Mac (24/32/36 GB): 32K 2 路 BasinKV QSA（pool 512/768 MiB + fp16 快照 + 1024 MiB 对话缓存 + batch-mtp auto + consensus-bias 0.8，后台调用不阻塞前台）
                      - 48–95 GB Mac (48/64 GB): 64K 4 路 100% 无损（--kv-whole --kv q8_0 + 无近似项 + FP32 快照 + 2048 MiB 对话缓存 + 2048 MiB 共享前缀）
                      - >=96 GB Mac (96/128/256 GB): 128K 8 路旗舰 100% 无损（--kv-whole --kv q8_0 + 无近似项 + FP32 快照 + 8192 MiB 对话缓存 + 8192 MiB 共享前缀 + decode_quantum=16 + 思考预算默认不限）
-  linger-batch2    强制 32K 双路防阻塞模式（<=18 GB 用 320 MiB BasinKV QSA + fp16；24–36 GB 用 512/768 MiB BasinKV；>=48 GB 用无损 --kv-whole --kv q8_0）
+  linger-batch2    强制 32K 双路防阻塞模式（<=18 GB 用 384 MiB BasinKV QSA + fp16；24–36 GB 用 512/768 MiB BasinKV；>=48 GB 用无损 --kv-whole --kv q8_0）
   single           16K 单路极速模式（同样开启 1024 MiB 对话缓存 + 512 MiB 共享前缀持久化，避免后台调用冲掉主会话）
   single-lossless  16K 100% 无损单路模式（关闭 requant/剪枝/偏置，严格零近似损失；仍保留无损 KV 缓存与默认 answer_room 动态回答预留）
 
@@ -581,7 +581,7 @@ append_basinkv_args() {
 
 default_basinkv_pool_mib() {
   if [ "$RAM_GB" -le 18 ]; then
-    echo "320"
+    echo "384"
   elif [ "$RAM_GB" -le 24 ]; then
     echo "512"
   elif [ "$RAM_GB" -le 48 ]; then
@@ -613,7 +613,7 @@ if [ "$EFFECTIVE_MODE" = "linger-compact-batch2" ]; then
   CTX="${CTX_OVERRIDE:-24576}"
   PARALLEL="${BATCH_OVERRIDE:-2}"
   ARGS+=("--max-context" "$CTX")
-  append_basinkv_args "256"
+  append_basinkv_args "384"
   ARGS+=("--batch-mtp" "auto")
   if [ "$USE_PARTIAL_OPT" = "1" ]; then
     append_partial_opt_args "1"

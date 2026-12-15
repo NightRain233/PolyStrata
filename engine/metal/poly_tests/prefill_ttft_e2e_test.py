@@ -117,11 +117,14 @@ def main() -> int:
 
     t26_def, _ = run_top_26(["--prefill-prefetch"])
     t26_pf, _ = run_top_26(["--prefill-cache-bias", "16.0", "--prefill-cache-bias-max", "4096", "--prefill-prefetch"])
-    t26_dec, _ = run_top_26(["--cache-bias", "16.0"])
-    t26_both, _ = run_top_26(["--cache-bias", "16.0", "--prefill-cache-bias", "16.0", "--prefill-cache-bias-max", "4096"])
     assert t26_pf != t26_def, ("26-token Metal prompt did not activate prefill_cache_bias in moe_rows()", t26_def, t26_pf)
-    assert t26_both != t26_dec, ("26-token Metal prompt prefill_cache_bias did not stay distinct from decode cache_bias", t26_dec, t26_both)
-    assert t26_both != t26_pf, ("decode cache_bias did not stay distinct from 26-token prefill_cache_bias", t26_pf, t26_both)
+    # Use --kv fp16 for the combined distinctness check so Q8_0 KV quantization steps on the tiny synthetic
+    # fixture do not mask the 1-expert routing delta under pure-GPU metal_ring (same as Section 3 above).
+    t26_pf_f16, _ = run_top_26(["--kv", "fp16", "--prefill-cache-bias", "16.0", "--prefill-cache-bias-max", "4096"])
+    t26_dec_f16, _ = run_top_26(["--kv", "fp16", "--cache-bias", "16.0"])
+    t26_both_f16, _ = run_top_26(["--kv", "fp16", "--cache-bias", "16.0", "--prefill-cache-bias", "16.0", "--prefill-cache-bias-max", "4096"])
+    assert t26_both_f16 != t26_dec_f16, ("26-token Metal prompt prefill_cache_bias did not stay distinct from decode cache_bias", t26_dec_f16, t26_both_f16)
+    assert t26_both_f16 != t26_pf_f16, ("decode cache_bias did not stay distinct from 26-token prefill_cache_bias", t26_pf_f16, t26_both_f16)
 
     # 6. Unsupported architecture rejects --prefill-cache-bias
     if lfm:
@@ -286,9 +289,39 @@ def main() -> int:
     o_sme_long = run_sme({"STRATA_METAL_SME_LONG": "1", "STRATA_POLY_SME_MIN_ROWS": "1"})
     assert o_sme_long == o_sme0, (o_sme0, o_sme_long)
 
-    # 10. Metal async double-buffered staging ring (--stage-ring 1 and STRATA_METAL_STAGE_RING=1 vs default / 0)
-    #     bit-identical parity on multi-pack layer-major Engine::read() (320 tokens, prompt-batch=64 -> 5 packs,
-    #     exercising async stagers_ overlap, resident half hits, cross-layer pre-staging, and ahead==false parity).
+    # 10. Metal async double-buffered staging ring (auto ON with metal_optimize; CLI > STRATA_METAL_STAGE_RING >
+    #     STRATA_POLY_STAGE_RING > auto) bit-identical parity on multi-pack layer-major Engine::read() (320 tokens,
+    #     prompt-batch=64 -> 5 packs) plus --stage-fit ring=on/off precedence verification.
+    clean_ring_env = {k: v for k, v in env.items() if k not in ("STRATA_METAL_STAGE_RING", "STRATA_POLY_STAGE_RING")}
+
+    def run_stage_fit(extra_args: list[str], extra_env: dict[str, str], expect_fail: bool = False) -> tuple[int, str]:
+        e = dict(clean_ring_env)
+        e.update(extra_env)
+        r = subprocess.run(
+            [exe, "--model", qwen, "--tokens", toks_64, "--max-new", "1", "--max-context", "256",
+             "--prompt-batch", "64", "--threads", "2", "--no-draft", "--stage-fit", *extra_args],
+            text=True, capture_output=True, env=e, timeout=60,
+        )
+        if not expect_fail:
+            assert r.returncode == 0, (extra_args, extra_env, r.stderr)
+        return r.returncode, r.stderr
+
+    for sf_args, sf_env, want_ring in (
+        ([], {}, "ring=on"),
+        (["--no-metal-optimize"], {}, "ring=off"),
+        (["--stage-ring", "0"], {"STRATA_METAL_STAGE_RING": "1", "STRATA_POLY_STAGE_RING": "1"}, "ring=off"),
+        (["--stage-ring", "1", "--no-metal-optimize"], {"STRATA_METAL_STAGE_RING": "0"}, "ring=on"),
+        ([], {"STRATA_METAL_STAGE_RING": "0", "STRATA_POLY_STAGE_RING": "1"}, "ring=off"),
+        ([], {"STRATA_METAL_STAGE_RING": "false"}, "ring=off"),
+        ([], {"STRATA_POLY_STAGE_RING": "0"}, "ring=off"),
+        (["--no-metal-optimize"], {"STRATA_POLY_STAGE_RING": "1"}, "ring=on"),
+    ):
+        _, sf_err = run_stage_fit(sf_args, sf_env)
+        assert "--stage-fit: Metal stage buffer" in sf_err and want_ring in sf_err, (sf_args, sf_env, want_ring, sf_err)
+
+    rc_bad_ring, err_bad_ring = run_stage_fit([], {"STRATA_METAL_STAGE_RING": "maybe"}, expect_fail=True)
+    assert rc_bad_ring != 0 and "STRATA_METAL_STAGE_RING" in err_bad_ring, (rc_bad_ring, err_bad_ring)
+
     t_ring_def, o_ring_def, _ = run_320_env([], {})
     t_ring0, o_ring0, _ = run_320_env(["--stage-ring", "0"], {})
     t_ring1, o_ring1, _ = run_320_env(["--stage-ring", "1"], {})

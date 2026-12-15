@@ -8474,9 +8474,30 @@ void Engine::load(const Options& o) {
 
     // STRATA_POLY_PIN_WORKERS=auto|off|LIST: --pin-workers
     if (const char* v = std::getenv("STRATA_POLY_PIN_WORKERS"); v && *v) opt_.pin_workers = v;
+#if defined(STRATA_GPU_METAL)
+    // Metal UMA ping-pong staging ring precedence:
+    //   1. Explicit CLI --stage-ring 0|1
+    //   2. STRATA_METAL_STAGE_RING (0/1/false/true/off/on)
+    //   3. STRATA_POLY_STAGE_RING (0/1)
+    //   4. Default auto: opt_.metal_optimize
+    if (opt_.stage_ring_explicit) {
+        metal_stage_ring_ = opt_.stage_ring;
+    } else if (const char* v = std::getenv("STRATA_METAL_STAGE_RING"); v && *v) {
+        const bool parsed = parse_metal_bool_env(v, "STRATA_METAL_STAGE_RING");
+        metal_stage_ring_ = parsed;
+        opt_.stage_ring = parsed;
+    } else if (const char* v = std::getenv("STRATA_POLY_STAGE_RING"); v && *v) {
+        const bool on = (v[0] != '0');
+        opt_.stage_ring = on;
+        metal_stage_ring_ = on;
+    } else {
+        metal_stage_ring_ = opt_.metal_optimize;
+    }
+#else
     // STRATA_POLY_STAGE_RING=1: --stage-ring 1
     if (const char* v = std::getenv("STRATA_POLY_STAGE_RING"); v && *v) opt_.stage_ring = v[0] != '0';
-    else if (prefill_fast_enabled()) opt_.stage_ring = true;
+    else if (!opt_.stage_ring_explicit && prefill_fast_enabled()) opt_.stage_ring = true;
+#endif
     // STRATA_METAL_SWAP_ADAPTIVE=1: --swap-adaptive (0 forces off)
     if (const char* v = std::getenv("STRATA_METAL_SWAP_ADAPTIVE"); v && *v) {
         if (std::strcmp(v, "1") == 0) opt_.swap_adaptive = true;
@@ -8589,8 +8610,6 @@ void Engine::load(const Options& o) {
     async_return_ = false;
     trim_stack_ = false;
     pass_graph_cap_ = 0;
-    if (const char* v = std::getenv("STRATA_METAL_STAGE_RING"); v && std::strcmp(v, "1") == 0)
-        metal_stage_ring_ = true;
     if (const char* v = std::getenv("STRATA_METAL_MUL_AT"); v && std::strcmp(v, "1") == 0)
         metal_mul_at_ = true;
 #endif

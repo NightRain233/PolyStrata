@@ -17,6 +17,7 @@
 #include "suffix_tree.hpp"
 #include "conv_disk_writer.hpp"
 #include "prefill_slice.hpp"
+#include "poly_memory_defaults.hpp"
 #include "shared_prefix_writer.hpp"
 #include "wide_cap.hpp"
 #include "strata/artifact/gguf_split.hpp"
@@ -79,6 +80,9 @@
 #include <unistd.h>
 #if defined(__linux__)
 #include <sys/prctl.h>
+#endif
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
 #endif
 #endif
 
@@ -5649,6 +5653,7 @@ int main(int argc, char** argv) {
 #endif
     Options o;
     CacheFlags cache;
+    [[maybe_unused]] bool min_free_mib_explicit = false;
     Sampling s;
     bool want_serve = false;
     bool want_grammar = true;
@@ -6179,7 +6184,10 @@ int main(int argc, char** argv) {
         else if (a == "--moe-agg") o.moe_agg = true;
         else if (a == "--no-moe-agg") o.moe_agg = false;
         else if (a == "--stage-ahead") o.stage_ahead = std::atoi(val());
-        else if (a == "--stage-ring") o.stage_ring = std::atoi(val()) != 0;
+        else if (a == "--stage-ring") {
+            o.stage_ring = std::atoi(val()) != 0;
+            o.stage_ring_explicit = true;
+        }
         else if (a == "--stage-next") o.stage_next = std::atoi(val()) != 0;
         else if (a == "--stage-read-mib") o.stage_read_mib = std::atoi(val());
         else if (a == "--cpu-share") o.cpu_share = (float) std::atof(val());
@@ -6192,7 +6200,10 @@ int main(int argc, char** argv) {
         }
         else if (a == "--conversation-cache-slots") cache.o.park_slots = std::atoi(val());
         else if (a == "--conversation-cache-min-tokens") cache.o.park_min = std::atoll(val());
-        else if (a == "--conversation-cache-min-free-mib") cache.min_free_mib = std::atoll(val());
+        else if (a == "--conversation-cache-min-free-mib") {
+            cache.min_free_mib = std::atoll(val());
+            min_free_mib_explicit = true;
+        }
         else if (a == "--conversation-cache-disk-dir") cache.o.disk_dir = val();
         else if (a == "--conversation-cache-disk-mib") {
             const int64_t m = std::atoll(val());
@@ -6499,6 +6510,25 @@ int main(int argc, char** argv) {
                 const int64_t id = engine.meta_u(key, -1);
                 if (id >= 0 && std::find(eos.begin(), eos.end(), (int32_t) id) == eos.end()) eos.push_back((int32_t) id);
             }
+#if defined(STRATA_GPU_METAL)
+        if (!min_free_mib_explicit) {
+            uint64_t total_ram = 0;
+            size_t len = sizeof(total_ram);
+            if (sysctlbyname("hw.memsize", &total_ram, &len, nullptr, 0) != 0 || len != sizeof(total_ram))
+                total_ram = 0;
+            const int64_t scaled = strata::poly::poly_default_conversation_min_free_mib(total_ram, true);
+            if (scaled != cache.min_free_mib) {
+                cache.min_free_mib = scaled;
+                const uint64_t soft_mib =
+                    strata::core::host_ram_soft_floor(uint64_t(cache.min_free_mib) << 20) >> 20;
+                std::fprintf(stderr,
+                             "strata-poly: unified memory (%.1f GiB): --conversation-cache-min-free-mib "
+                             "auto-scaled to %lld MiB (soft floor %llu MiB)\n",
+                             double(total_ram) / double(uint64_t(1) << 30), (long long) cache.min_free_mib,
+                             (unsigned long long) soft_mib);
+            }
+        }
+#endif
         // A fixed 8 GiB on a PC whose RAM the model's file already fills pushed that file out of the file cache.
         // Sized as Strata's engine sizes it (#3493); admit() still keeps min_free_mib free at every park.
         if (cache.park_auto && want_serve && cache.o.checkpoints > 0 && cache.o.park_slots > 0) {
