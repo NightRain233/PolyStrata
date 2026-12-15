@@ -1296,6 +1296,8 @@ void test_gguf_vocab_parser() {
     std::printf("[PASS] test_gguf_vocab_parser\n");
 }
 
+std::string make_nine_tool_structural_tag();
+
 // ---- Test 10: 248,320-token synthetic vocab latency micro-benchmark ----
 void test_latency_benchmark_248k() {
     constexpr int kVocabSize = 248320;
@@ -1444,7 +1446,655 @@ void test_latency_benchmark_248k() {
         CHECK(mean_ms < 1.0);
     }
 
+    // Also benchmark compiling the 9-tool Qwen XML structural_tag on the 248K vocabulary
+    {
+        const std::string st_json = make_nine_tool_structural_tag();
+        double st_cold_ms = -1.0, st_warm_ms = -1.0;
+        std::string st_err;
+        CHECK(eng.compile("bench_9tools_xml", "structural_tag", false, st_json, st_cold_ms, st_err));
+        CHECK(eng.compile("bench_9tools_xml", "structural_tag", false, st_json, st_warm_ms, st_err));
+        CHECK(st_warm_ms == 0.0);
+        std::printf("[BENCH 248K structural_tag_9tools] compile_cold=%.2f ms, compile_warm=%.2f ms\n",
+                    st_cold_ms, st_warm_ms);
+    }
+
     std::printf("[PASS] test_latency_benchmark_248k\n");
+}
+
+// ---- Test 11: Token-triggered structural_tag tool-call mode (Qwen XML, kIdle, gtool, greplay) ----
+std::string make_nine_tool_structural_tag() {
+    return R"json({
+        "type": "structural_tag",
+        "format": {
+            "type": "sequence",
+            "elements": [
+                {"type": "optional", "content": {"type": "const_string", "value": "\n"}},
+                {
+                    "type": "or",
+                    "elements": [
+                        {
+                            "type": "tag",
+                            "begin": "<function=bash>",
+                            "content": {
+                                "type": "qwen_xml_parameter",
+                                "json_schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "command": {"type": "string"},
+                                        "timeout": {"type": "integer"}
+                                    },
+                                    "required": ["command"],
+                                    "additionalProperties": false
+                                },
+                                "any_order": true,
+                                "max_whitespace_cnt": 16
+                            },
+                            "end": "</function>"
+                        },
+                        {
+                            "type": "tag",
+                            "begin": "<function=read>",
+                            "content": {
+                                "type": "qwen_xml_parameter",
+                                "json_schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "path": {"type": "string"},
+                                        "offset": {"type": "integer"},
+                                        "limit": {"type": "integer"}
+                                    },
+                                    "required": ["path"],
+                                    "additionalProperties": false
+                                },
+                                "any_order": true,
+                                "max_whitespace_cnt": 16
+                            },
+                            "end": "</function>"
+                        },
+                        {
+                            "type": "tag",
+                            "begin": "<function=write>",
+                            "content": {
+                                "type": "qwen_xml_parameter",
+                                "json_schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "path": {"type": "string"},
+                                        "content": {"type": "string"}
+                                    },
+                                    "required": ["path", "content"],
+                                    "additionalProperties": false
+                                },
+                                "any_order": true,
+                                "max_whitespace_cnt": 16
+                            },
+                            "end": "</function>"
+                        },
+                        {
+                            "type": "tag",
+                            "begin": "<function=edit>",
+                            "content": {
+                                "type": "qwen_xml_parameter",
+                                "json_schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "path": {"type": "string"},
+                                        "oldText": {"type": "string"},
+                                        "newText": {"type": "string"}
+                                    },
+                                    "required": ["path", "oldText", "newText"],
+                                    "additionalProperties": false
+                                },
+                                "any_order": true,
+                                "max_whitespace_cnt": 16
+                            },
+                            "end": "</function>"
+                        },
+                        {
+                            "type": "tag",
+                            "begin": "<function=grep>",
+                            "content": {
+                                "type": "qwen_xml_parameter",
+                                "json_schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "pattern": {"type": "string"},
+                                        "path": {"type": "string"},
+                                        "glob": {"type": "string"},
+                                        "ignoreCase": {"type": "boolean"}
+                                    },
+                                    "required": ["pattern"],
+                                    "additionalProperties": false
+                                },
+                                "any_order": true,
+                                "max_whitespace_cnt": 16
+                            },
+                            "end": "</function>"
+                        },
+                        {
+                            "type": "tag",
+                            "begin": "<function=find>",
+                            "content": {
+                                "type": "qwen_xml_parameter",
+                                "json_schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "pattern": {"type": "string"},
+                                        "path": {"type": "string"},
+                                        "limit": {"type": "integer"}
+                                    },
+                                    "required": ["pattern"],
+                                    "additionalProperties": false
+                                },
+                                "any_order": true,
+                                "max_whitespace_cnt": 16
+                            },
+                            "end": "</function>"
+                        },
+                        {
+                            "type": "tag",
+                            "begin": "<function=ls>",
+                            "content": {
+                                "type": "qwen_xml_parameter",
+                                "json_schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "path": {"type": "string"},
+                                        "limit": {"type": "integer"}
+                                    },
+                                    "additionalProperties": false
+                                },
+                                "any_order": true,
+                                "max_whitespace_cnt": 16
+                            },
+                            "end": "</function>"
+                        },
+                        {
+                            "type": "tag",
+                            "begin": "<function=mcp__computer__ui_exec>",
+                            "content": {
+                                "type": "qwen_xml_parameter",
+                                "json_schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "script": {"type": "string"},
+                                        "timeout_ms": {"type": "integer"},
+                                        "target": {"type": "string", "enum": ["desktop", "browser"]}
+                                    },
+                                    "required": ["script"],
+                                    "additionalProperties": false
+                                },
+                                "any_order": true,
+                                "max_whitespace_cnt": 16
+                            },
+                            "end": "</function>"
+                        },
+                        {
+                            "type": "tag",
+                            "begin": "<function=ping>",
+                            "content": {
+                                "type": "qwen_xml_parameter",
+                                "json_schema": {
+                                    "type": "object",
+                                    "properties": {},
+                                    "additionalProperties": false
+                                },
+                                "any_order": true,
+                                "max_whitespace_cnt": 16
+                            },
+                            "end": "</function>"
+                        }
+                    ]
+                },
+                {"type": "optional", "content": {"type": "const_string", "value": "\n"}}
+            ]
+        }
+    })json";
+}
+
+void test_structural_tag_tool_mode() {
+    const TestVocab tv = make_test_vocab();
+    PolyGrammarEngine eng(tv.data, tv.n_vocab, {tv.id_eos}, 2);
+    const int32_t bsz = xgrammar::GetBitmaskSize(tv.n_vocab);
+    const std::string st_json = make_nine_tool_structural_tag();
+
+    // 1. Compile 9-tool Qwen XML structural_tag + cache hit + malformed/empty payload rejection
+    {
+        double ms_cold = -1.0, ms_warm = -1.0;
+        std::string err;
+        CHECK(eng.compile("tools_9", "structural_tag", false, st_json, ms_cold, err));
+        CHECK(ms_cold >= 0.0);
+        CHECK(eng.compile("tools_9", "structural_tag", false, st_json, ms_warm, err));
+        CHECK(ms_warm == 0.0);
+
+        double bad_ms = 0.0;
+        std::string bad_err;
+        CHECK(!eng.compile("st_empty", "structural_tag", false, "", bad_ms, bad_err));
+        CHECK(!bad_err.empty());
+        bad_err.clear();
+        CHECK(!eng.compile("st_bad_json", "structural_tag", false, "{bad json", bad_ms, bad_err));
+        CHECK(!bad_err.empty());
+        bad_err.clear();
+        CHECK(!eng.compile("st_bad_shape", "structural_tag", false, R"({"type":"structural_tag"})", bad_ms, bad_err));
+        CHECK(!bad_err.empty());
+        bad_err.clear();
+        CHECK(!eng.compile("st_bad_fmt", "structural_tag", false,
+                           R"({"type":"structural_tag","format":{"type":"unknown_xyz"}})", bad_ms, bad_err));
+        CHECK(!bad_err.empty());
+    }
+
+    // 2. Full lifecycle in tool_mode_: kInThinking -> </think> -> kIdle -> prose -> <tool_call> -> kActive
+    //    -> valid bash call -> </tool_call> -> kIdle -> 2nd tool call (0-arg ping) -> </tool_call> -> kIdle -> EOS
+    {
+        GrammarTrigger trig;
+        trig.end_id = tv.id_end_think;
+        trig.tool_open_id = tv.id_tool_call;
+        trig.tool_close_id = tv.id_end_tool_call;
+        auto st = eng.create_state("tools_9", trig);
+        CHECK(st != nullptr);
+        CHECK(st->tool_mode());
+        CHECK(st->trigger_tool_open_id() == tv.id_tool_call);
+        CHECK(st->phase() == PolyGrammarState::Phase::kInThinking);
+        CHECK(!st->needs_mask());
+        CHECK(st->next_bitmask() == nullptr);
+        CHECK(!st->is_terminated());
+
+        // <tool_call> inside thinking must stay in kInThinking
+        CHECK(st->accept(static_cast<int32_t>('t')));
+        CHECK(st->accept(tv.id_tool_call));
+        CHECK(st->phase() == PolyGrammarState::Phase::kInThinking);
+        CHECK(!st->needs_mask());
+
+        // </think> transitions to kIdle (not kActive)
+        CHECK(st->accept(tv.id_end_think));
+        CHECK(st->phase() == PolyGrammarState::Phase::kIdle);
+        CHECK(!st->needs_mask());
+        CHECK(st->next_bitmask() == nullptr);
+
+        // Free prose in kIdle stays in kIdle with zero masking
+        CHECK(feed_string_bytes(*st, tv, "Let me check that for you.\n", /*check_mask=*/true));
+        CHECK(st->phase() == PolyGrammarState::Phase::kIdle);
+        CHECK(!st->needs_mask());
+        CHECK(st->next_bitmask() == nullptr);
+
+        // <tool_call> transitions to kActive
+        CHECK(st->accept(tv.id_tool_call));
+        CHECK(st->phase() == PolyGrammarState::Phase::kActive);
+        CHECK(st->needs_mask());
+        CHECK(st->next_bitmask() != nullptr);
+
+        // Valid bash tool call body (parameter values and optional leading/trailing newlines)
+        CHECK(feed_string_bytes(*st, tv, "\n<function=bash>\n<parameter=command>\necho hi\n</parameter>\n</function>\n"));
+        // After </function>\n, matcher is completed: </tool_call> MUST be set, EOS and <tool_call> MUST be 0
+        const int32_t* m_done = st->next_bitmask();
+        CHECK(m_done != nullptr);
+        CHECK(bit_allowed(m_done, tv.id_end_tool_call));
+        CHECK(!bit_allowed(m_done, tv.id_eos));
+        CHECK(!bit_allowed(m_done, tv.id_tool_call));
+
+        // Accepting </tool_call> resets matcher and returns to kIdle
+        CHECK(st->accept(tv.id_end_tool_call));
+        CHECK(st->phase() == PolyGrammarState::Phase::kIdle);
+        CHECK(!st->needs_mask());
+        CHECK(st->next_bitmask() == nullptr);
+        CHECK(!st->is_terminated());
+
+        // 2nd tool call (0-arg ping) in the same assistant turn
+        CHECK(st->accept(static_cast<int32_t>('\n')));
+        CHECK(st->accept(tv.id_tool_call));
+        CHECK(st->phase() == PolyGrammarState::Phase::kActive);
+        CHECK(feed_string_bytes(*st, tv, "\n<function=ping>\n</function>\n"));
+        CHECK(bit_allowed(st->next_bitmask(), tv.id_end_tool_call));
+        CHECK(st->accept(tv.id_end_tool_call));
+        CHECK(st->phase() == PolyGrammarState::Phase::kIdle);
+        CHECK(!st->needs_mask());
+        CHECK(st->next_bitmask() == nullptr);
+
+        // Final EOS accepted cleanly in kIdle; tool_mode_ never reports is_terminated()
+        CHECK(st->accept(tv.id_eos));
+        CHECK(st->phase() == PolyGrammarState::Phase::kIdle);
+        CHECK(!st->is_terminated());
+    }
+
+    // 3. Hard enforcement in kActive + tool_mode_ (bitmask, accept, try_accept_greedy non-mutation)
+    {
+        GrammarTrigger trig;
+        trig.tool_open_id = tv.id_tool_call;
+        trig.tool_close_id = tv.id_end_tool_call;
+        auto st = eng.create_state("tools_9", trig);
+        CHECK(st != nullptr);
+        CHECK(st->phase() == PolyGrammarState::Phase::kIdle);
+        CHECK(st->accept(tv.id_tool_call));
+        CHECK(st->phase() == PolyGrammarState::Phase::kActive);
+
+        // Undeclared function name: <function=teamhub> rejected at 't'
+        CHECK(feed_string_bytes(*st, tv, "<function="));
+        {
+            const int32_t* m = st->next_bitmask();
+            std::vector<int32_t> snap(m, m + bsz);
+            CHECK(!bit_allowed(m, static_cast<int32_t>('t')));
+            CHECK(bit_allowed(m, static_cast<int32_t>('b')));   // bash
+            CHECK(bit_allowed(m, static_cast<int32_t>('m')));   // mcp__computer__ui_exec
+            CHECK(!bit_allowed(m, tv.id_end_tool_call));        // premature </tool_call>
+            CHECK(!bit_allowed(m, tv.id_eos));                  // premature <|im_end|>
+            CHECK(!bit_allowed(m, tv.id_tool_call));            // nested <tool_call>
+            CHECK(!st->accept(static_cast<int32_t>('t')));
+            CHECK(!st->try_accept_greedy(static_cast<int32_t>('t')));
+            CHECK(!st->accept(tv.id_end_tool_call));
+            CHECK(!st->try_accept_greedy(tv.id_end_tool_call));
+            CHECK(!st->accept(tv.id_eos));
+            CHECK(!st->try_accept_greedy(tv.id_eos));
+            CHECK(!st->accept(tv.id_tool_call));
+            CHECK(!st->try_accept_greedy(tv.id_tool_call));
+            CHECK(!st->accept(tv.id_unused));
+            CHECK(!st->try_accept_greedy(tv.id_unused));
+            CHECK(st->phase() == PolyGrammarState::Phase::kActive);
+            CHECK(std::memcmp(snap.data(), st->next_bitmask(), static_cast<size_t>(bsz) * sizeof(int32_t)) == 0);
+        }
+
+        // Malformed parameter name: <parameter=bash> inside <function=bash> rejected at 'b'
+        CHECK(feed_string_bytes(*st, tv, "bash>\n<parameter="));
+        {
+            const int32_t* m = st->next_bitmask();
+            std::vector<int32_t> snap(m, m + bsz);
+            CHECK(!bit_allowed(m, static_cast<int32_t>('b')));
+            CHECK(bit_allowed(m, static_cast<int32_t>('c')));   // command
+            CHECK(bit_allowed(m, static_cast<int32_t>('t')));   // timeout (any_order: true)
+            CHECK(!bit_allowed(m, tv.id_end_tool_call));
+            CHECK(!bit_allowed(m, tv.id_eos));
+            CHECK(!bit_allowed(m, tv.id_tool_call));
+            CHECK(!st->accept(static_cast<int32_t>('b')));
+            CHECK(!st->try_accept_greedy(static_cast<int32_t>('b')));
+            CHECK(!st->accept(tv.id_end_tool_call));
+            CHECK(!st->try_accept_greedy(tv.id_end_tool_call));
+            CHECK(st->phase() == PolyGrammarState::Phase::kActive);
+            CHECK(std::memcmp(snap.data(), st->next_bitmask(), static_cast<size_t>(bsz) * sizeof(int32_t)) == 0);
+        }
+
+        // Complete valid call and verify </tool_call> is set right after </function> (even without trailing '\n')
+        CHECK(feed_string_bytes(*st, tv, "command>\nls -la\n</parameter>\n</function>"));
+        {
+            const int32_t* m = st->next_bitmask();
+            CHECK(bit_allowed(m, tv.id_end_tool_call));
+            CHECK(bit_allowed(m, static_cast<int32_t>('\n')));
+            CHECK(!bit_allowed(m, tv.id_eos));
+            CHECK(!bit_allowed(m, tv.id_tool_call));
+            CHECK(!st->accept(tv.id_eos));
+            CHECK(!st->accept(tv.id_tool_call));
+            CHECK(st->try_accept_greedy(tv.id_end_tool_call));
+            CHECK(st->phase() == PolyGrammarState::Phase::kIdle);
+        }
+    }
+
+    // 4. kMaybeThinking + tool_mode_ (Paths A, B, C + ban_while_thinking)
+    {
+        GrammarTrigger trig;
+        trig.open_id = tv.id_think;
+        trig.end_id = tv.id_end_think;
+        trig.tool_open_id = tv.id_tool_call;
+        trig.tool_close_id = tv.id_end_tool_call;
+
+        // Path A: <think> -> kInThinking -> </think> -> kIdle -> <tool_call> -> kActive
+        {
+            auto st = eng.create_state("tools_9", trig);
+            CHECK(st->phase() == PolyGrammarState::Phase::kMaybeThinking);
+            CHECK(!st->needs_mask());
+            CHECK(st->next_bitmask() == nullptr);
+            CHECK(st->accept(tv.id_think));
+            CHECK(st->phase() == PolyGrammarState::Phase::kInThinking);
+            CHECK(st->accept(tv.id_end_think));
+            CHECK(st->phase() == PolyGrammarState::Phase::kIdle);
+            CHECK(st->accept(tv.id_tool_call));
+            CHECK(st->phase() == PolyGrammarState::Phase::kActive);
+        }
+        // Path B: prose -> kIdle
+        {
+            auto st = eng.create_state("tools_9", trig);
+            CHECK(st->phase() == PolyGrammarState::Phase::kMaybeThinking);
+            CHECK(st->accept(static_cast<int32_t>('H')));
+            CHECK(st->phase() == PolyGrammarState::Phase::kIdle);
+            CHECK(!st->needs_mask());
+            CHECK(st->next_bitmask() == nullptr);
+        }
+        // Path C: <tool_call> -> kActive immediately
+        {
+            auto st = eng.create_state("tools_9", trig);
+            CHECK(st->phase() == PolyGrammarState::Phase::kMaybeThinking);
+            CHECK(st->try_accept_greedy(tv.id_tool_call));
+            CHECK(st->phase() == PolyGrammarState::Phase::kActive);
+            CHECK(st->needs_mask());
+            CHECK(feed_string_bytes(*st, tv, "<function=ls></function>"));
+            CHECK(st->try_accept_greedy(tv.id_end_tool_call));
+            CHECK(st->phase() == PolyGrammarState::Phase::kIdle);
+        }
+        // Path D: kMaybeThinking + tool_mode_ with ban_while_thinking
+        {
+            GrammarTrigger btrig = trig;
+            btrig.ban_while_thinking = {tv.id_unused};
+            auto st = eng.create_state("tools_9", btrig);
+            CHECK(st->phase() == PolyGrammarState::Phase::kMaybeThinking);
+            CHECK(st->needs_mask());
+            const int32_t* m = st->next_bitmask();
+            CHECK(m != nullptr);
+            CHECK(!bit_allowed(m, tv.id_unused));
+            CHECK(bit_allowed(m, tv.id_think));
+            CHECK(bit_allowed(m, tv.id_tool_call));
+            CHECK(bit_allowed(m, static_cast<int32_t>('H')));
+            CHECK(!st->try_accept_greedy(tv.id_unused));
+            CHECK(st->phase() == PolyGrammarState::Phase::kMaybeThinking);
+            CHECK(st->try_accept_greedy(static_cast<int32_t>('H')));
+            CHECK(st->phase() == PolyGrammarState::Phase::kIdle);
+            CHECK(!st->needs_mask());
+            CHECK(st->next_bitmask() == nullptr);
+        }
+    }
+
+    // 5. prune_drafts in tool_mode_
+    {
+        GrammarTrigger trig;
+        trig.tool_open_id = tv.id_tool_call;
+        trig.tool_close_id = tv.id_end_tool_call;
+        auto st = eng.create_state("tools_9", trig);
+
+        // In kIdle, prune_drafts returns n_drafts unchanged
+        const int32_t idle_drafts[3] = {'a', tv.id_tool_call, 'b'};
+        CHECK(st->prune_drafts(idle_drafts, 3) == 3);
+
+        CHECK(st->accept(tv.id_tool_call));
+        CHECK(st->phase() == PolyGrammarState::Phase::kActive);
+
+        // Valid drafts followed by invalid draft -> prunes at invalid draft, rolls back cleanly
+        {
+            const int32_t* m_before = st->next_bitmask();
+            std::vector<int32_t> snap(m_before, m_before + bsz);
+            std::vector<int32_t> drafts = tv.encode_bytes("<function=teamhub>");
+            // "<function=" (10 bytes) valid; 't' invalid -> returns 10
+            CHECK(st->prune_drafts(drafts.data(), static_cast<int>(drafts.size())) == 10);
+            CHECK(st->phase() == PolyGrammarState::Phase::kActive);
+            CHECK(std::memcmp(snap.data(), st->next_bitmask(), static_cast<size_t>(bsz) * sizeof(int32_t)) == 0);
+        }
+
+        // Drafts starting with premature </tool_call>, nested <tool_call>, or <|im_end|> -> pruned to 0
+        {
+            const int32_t d_close[2] = {tv.id_end_tool_call, '\n'};
+            const int32_t d_open[2] = {tv.id_tool_call, '<'};
+            const int32_t d_eos[2] = {tv.id_eos, '\n'};
+            CHECK(st->prune_drafts(d_close, 2) == 0);
+            CHECK(st->prune_drafts(d_open, 2) == 0);
+            CHECK(st->prune_drafts(d_eos, 2) == 0);
+        }
+
+        // Advance right before "</function>\n</tool_call>\n" and test prune_drafts across </tool_call>
+        CHECK(feed_string_bytes(*st, tv, "<function=bash>\n<parameter=command>\nhi\n</parameter>\n"));
+        {
+            const int32_t* m_before = st->next_bitmask();
+            std::vector<int32_t> snap(m_before, m_before + bsz);
+
+            std::vector<int32_t> drafts = tv.encode_bytes("</function>\n");
+            drafts.push_back(tv.id_end_tool_call);
+            drafts.push_back(static_cast<int32_t>('\n'));
+            drafts.push_back(static_cast<int32_t>('x'));
+            // Must return 13: 11 bytes of "</function>" + 1 byte '\n' + 1 token </tool_call> (stopping at </tool_call>)
+            CHECK(st->prune_drafts(drafts.data(), static_cast<int>(drafts.size())) == 13);
+
+            // Matcher must NOT have been reset or mutated, and phase must still be kActive
+            CHECK(st->phase() == PolyGrammarState::Phase::kActive);
+            CHECK(std::memcmp(snap.data(), st->next_bitmask(), static_cast<size_t>(bsz) * sizeof(int32_t)) == 0);
+
+            // Subsequent real accept of those tokens succeeds identically and transitions to kIdle on </tool_call>
+            for (int i = 0; i < 12; ++i) {
+                CHECK(st->accept(drafts[static_cast<size_t>(i)]));
+                CHECK(st->phase() == PolyGrammarState::Phase::kActive);
+            }
+            CHECK(st->accept(tv.id_end_tool_call));
+            CHECK(st->phase() == PolyGrammarState::Phase::kIdle);
+            CHECK(st->accept(static_cast<int32_t>('\n')));
+        }
+    }
+
+    // 6. can_fuse_window across phases
+    {
+        GrammarTrigger trig;
+        trig.open_id = tv.id_think;
+        trig.end_id = tv.id_end_think;
+        trig.tool_open_id = tv.id_tool_call;
+        trig.tool_close_id = tv.id_end_tool_call;
+        auto st = eng.create_state("tools_9", trig);
+
+        const int32_t w_plain[3] = {'a', 'b', 'c'};
+        const int32_t w_think[3] = {'a', tv.id_think, 'c'};
+        const int32_t w_end_think[3] = {'a', tv.id_end_think, 'c'};
+        const int32_t w_tool[3] = {'a', tv.id_tool_call, 'c'};
+
+        // kMaybeThinking + tool_mode_ (no ban)
+        CHECK(st->phase() == PolyGrammarState::Phase::kMaybeThinking);
+        CHECK(st->can_fuse_window(w_plain, 3));
+        CHECK(!st->can_fuse_window(w_think, 3));
+        CHECK(!st->can_fuse_window(w_tool, 3));
+
+        // kInThinking (no ban)
+        CHECK(st->accept(tv.id_think));
+        CHECK(st->phase() == PolyGrammarState::Phase::kInThinking);
+        CHECK(st->can_fuse_window(w_plain, 3));
+        CHECK(st->can_fuse_window(w_tool, 3));
+        CHECK(!st->can_fuse_window(w_end_think, 3));
+
+        // kIdle
+        CHECK(st->accept(tv.id_end_think));
+        CHECK(st->phase() == PolyGrammarState::Phase::kIdle);
+        CHECK(st->can_fuse_window(w_plain, 3));
+        CHECK(st->can_fuse_window(w_end_think, 3));
+        CHECK(!st->can_fuse_window(w_tool, 3));
+
+        // kActive
+        CHECK(st->accept(tv.id_tool_call));
+        CHECK(st->phase() == PolyGrammarState::Phase::kActive);
+        CHECK(!st->can_fuse_window(w_plain, 3));
+
+        // kInThinking with ban_while_thinking -> needs_mask() is true -> cannot fuse
+        GrammarTrigger btrig;
+        btrig.end_id = tv.id_end_think;
+        btrig.ban_while_thinking = {tv.id_unused};
+        auto st_ban = eng.create_state("tools_9", btrig);
+        CHECK(st_ban->phase() == PolyGrammarState::Phase::kInThinking);
+        CHECK(!st_ban->can_fuse_window(w_plain, 3));
+    }
+
+    // 7. Forced-call replay simulation (greplay): replay "<tool_call>\n<function=bash>\n" into fresh kIdle state
+    {
+        GrammarTrigger trig;
+        trig.tool_open_id = tv.id_tool_call;
+        trig.tool_close_id = tv.id_end_tool_call;
+        auto st = eng.create_state("tools_9", trig);
+        CHECK(st->phase() == PolyGrammarState::Phase::kIdle);
+
+        std::vector<int32_t> replay = {tv.id_tool_call};
+        const auto suffix = tv.encode_bytes("\n<function=bash>\n");
+        replay.insert(replay.end(), suffix.begin(), suffix.end());
+        for (int32_t tid : replay) {
+            CHECK(st->accept(tid));
+        }
+        CHECK(st->phase() == PolyGrammarState::Phase::kActive);
+        CHECK(feed_string_bytes(*st, tv, "<parameter="));
+        // Must reject <parameter=bash>, allow <parameter=command>
+        CHECK(!bit_allowed(st->next_bitmask(), static_cast<int32_t>('b')));
+        CHECK(!st->accept(static_cast<int32_t>('b')));
+        CHECK(feed_string_bytes(*st, tv, "command>\npwd\n</parameter>\n</function>\n"));
+        CHECK(st->accept(tv.id_end_tool_call));
+        CHECK(st->phase() == PolyGrammarState::Phase::kIdle);
+
+        // Invalid replay sequence returns false cleanly
+        auto st_bad = eng.create_state("tools_9", trig);
+        CHECK(st_bad->accept(tv.id_tool_call));
+        CHECK(!feed_string_bytes(*st_bad, tv, "<function=nonexistent>", /*check_mask=*/false));
+    }
+
+    // 8. End-to-end greedy equivalence (try_accept_greedy vs next_bitmask + Sampler::pick + accept) in tool_mode_
+    {
+        GrammarTrigger trig;
+        trig.open_id = tv.id_think;
+        trig.end_id = tv.id_end_think;
+        trig.tool_open_id = tv.id_tool_call;
+        trig.tool_close_id = tv.id_end_tool_call;
+
+        auto st_opt = eng.create_state("tools_9", trig);
+        auto st_ref = eng.create_state("tools_9", trig);
+        Sampler sp_opt, sp_ref;
+        Sampling s;
+        s.temperature = 0.f;
+        std::vector<int32_t> hist;
+        std::mt19937_64 r1(1), r2(1);
+        std::vector<float> logits(static_cast<size_t>(tv.n_vocab), -5.0f);
+
+        std::vector<std::pair<int32_t, int32_t>> trace;
+        trace.push_back({tv.id_think, static_cast<int32_t>('a')});
+        trace.push_back({static_cast<int32_t>('o'), static_cast<int32_t>('k')});
+        trace.push_back({tv.id_end_think, static_cast<int32_t>(' ')});
+        trace.push_back({static_cast<int32_t>('H'), static_cast<int32_t>('i')});
+        trace.push_back({tv.id_tool_call, static_cast<int32_t>(' ')});
+        for (unsigned char c : std::string("<function=")) {
+            trace.push_back({static_cast<int32_t>(c), static_cast<int32_t>(' ')});
+        }
+        trace.push_back({static_cast<int32_t>('t'), static_cast<int32_t>('b')});      // violation: 't' -> fallback 'b'
+        for (unsigned char c : std::string("ash>\n<parameter=")) {
+            trace.push_back({static_cast<int32_t>(c), static_cast<int32_t>(' ')});
+        }
+        trace.push_back({static_cast<int32_t>('b'), static_cast<int32_t>('c')});      // violation: 'b' -> fallback 'c'
+        for (unsigned char c : std::string("ommand>\nls\n</parameter>\n</function>")) {
+            trace.push_back({static_cast<int32_t>(c), static_cast<int32_t>(' ')});
+        }
+        trace.push_back({tv.id_eos, tv.id_end_tool_call});                            // violation: premature EOS -> </tool_call>
+        trace.push_back({tv.id_eos, static_cast<int32_t>('\n')});                     // in kIdle -> EOS accepted
+
+        int hits = 0, misses = 0;
+        for (const auto& [top1, top2] : trace) {
+            std::fill(logits.begin(), logits.end(), -5.0f);
+            logits[static_cast<size_t>(top1)] = 10.0f;
+            logits[static_cast<size_t>(top2)] = 8.0f;
+
+            int32_t g_opt = most_likely(logits.data(), tv.n_vocab);
+            if (st_opt->try_accept_greedy(g_opt)) {
+                ++hits;
+            } else {
+                ++misses;
+                const int32_t* m = st_opt->next_bitmask();
+                g_opt = static_cast<int32_t>(sp_opt.pick(logits.data(), tv.n_vocab, s, hist, r1, m));
+                st_opt->accept(g_opt);
+            }
+
+            const int32_t* m_ref = st_ref->next_bitmask();
+            const int32_t g_ref = static_cast<int32_t>(sp_ref.pick(logits.data(), tv.n_vocab, s, hist, r2, m_ref));
+            st_ref->accept(g_ref);
+
+            CHECK(g_opt == g_ref);
+            CHECK(st_opt->phase() == st_ref->phase());
+            CHECK(st_opt->is_terminated() == st_ref->is_terminated());
+        }
+        CHECK(hits > 30 && misses == 3);
+        CHECK(st_opt->phase() == PolyGrammarState::Phase::kIdle);
+    }
+
+    std::printf("[PASS] test_structural_tag_tool_mode\n");
 }
 
 }  // namespace
@@ -1460,6 +2110,7 @@ int main() {
     test_sampler_parity();
     test_try_accept_greedy();
     test_gguf_vocab_parser();
+    test_structural_tag_tool_mode();
     test_latency_benchmark_248k();
     std::printf("ALL poly_grammar_test CHECKS PASSED!\n");
     return 0;

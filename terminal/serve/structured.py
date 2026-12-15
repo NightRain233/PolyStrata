@@ -8,6 +8,7 @@ successful structured output.
 json_schema is checked against its schema when the package is installed - without it, only that the answer is one
 JSON object, and the server says so once.
 """
+import copy
 import hashlib
 import json
 import threading
@@ -323,3 +324,156 @@ def validated_json(text, validator, finish):
         path = "/" + "/".join(str(part) for part in error.absolute_path)
         raise StructuredOutputError(f"model output failed the JSON Schema at {path}: {error.message}")
     return canonical
+
+
+_STRIP_TOOL_SCHEMA_KEYS = frozenset({
+    "minLength", "maxLength", "format", "pattern",
+    "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
+    "minItems", "maxItems", "uniqueItems",
+    "minProperties", "maxProperties",
+    "description", "title", "default", "examples",
+    "$schema", "$id", "$comment", "readOnly", "writeOnly", "deprecated",
+})
+_SCHEMA_MAP_KEYS = frozenset({"properties", "$defs", "definitions", "patternProperties", "dependentSchemas"})
+_SCHEMA_LIST_KEYS = frozenset({"anyOf", "oneOf", "allOf", "prefixItems"})
+_SCHEMA_SINGLE_KEYS = frozenset({
+    "items", "additionalProperties", "additionalItems", "not", "if", "then", "else", "contains", "propertyNames",
+})
+_TOOL_WS_FORMAT = {"type": "regex", "pattern": "[ \\t\\r\\n]{0,8}"}
+
+
+class _UnsupportedToolSchema(Exception):
+    pass
+
+
+def _sanitize_tool_param_schema(node):
+    """Deep-copy a tool parameter JSON Schema node, stripping keywords that cause XGrammar's
+    XMLToolCallingConverter to blow up compilation or lose `</parameter>` exclusion, and rejecting
+    remote `$ref` / `$dynamicRef` references."""
+    if not isinstance(node, dict):
+        return copy.deepcopy(node)
+    out = {}
+    for key, value in node.items():
+        if key in ("$ref", "$dynamicRef") and isinstance(value, str) and not value.startswith("#"):
+            raise _UnsupportedToolSchema("remote schema reference")
+        if key in _STRIP_TOOL_SCHEMA_KEYS:
+            continue
+        if key in _SCHEMA_MAP_KEYS and isinstance(value, dict):
+            out[key] = {
+                prop_name: _sanitize_tool_param_schema(prop_schema)
+                for prop_name, prop_schema in value.items()
+            }
+        elif key in _SCHEMA_LIST_KEYS and isinstance(value, list):
+            out[key] = [_sanitize_tool_param_schema(item) for item in value]
+        elif key in _SCHEMA_SINGLE_KEYS:
+            if isinstance(value, dict):
+                out[key] = _sanitize_tool_param_schema(value)
+            elif isinstance(value, list):
+                out[key] = [_sanitize_tool_param_schema(item) for item in value]
+            else:
+                out[key] = copy.deepcopy(value)
+        elif key in ("enum", "const"):
+            out[key] = copy.deepcopy(value)
+        elif isinstance(value, dict):
+            out[key] = _sanitize_tool_param_schema(value)
+        elif isinstance(value, list):
+            out[key] = [
+                _sanitize_tool_param_schema(item) if isinstance(item, dict) else copy.deepcopy(item)
+                for item in value
+            ]
+        else:
+            out[key] = copy.deepcopy(value)
+    return out
+
+
+def build_qwen_tool_call_structural_tag(tools) -> tuple[str, str] | None:
+    """Build an XGrammar `structural_tag` JSON payload constraining the body inside `<tool_call>...</tool_call>`
+    for Qwen XML tool calls (`<function=NAME>...</function>` with `qwen_xml_parameter`).
+
+    Returns `(gid, payload_json)` with deterministic SHA-256 prefix `gid`, or `None` if `tools` is empty
+    or contains an invalid tool name / unsupported remote schema reference.
+    """
+    if not isinstance(tools, list) or not tools:
+        return None
+    seen_names: set[str] = set()
+    tool_tags: list[dict] = []
+    for tool in tools:
+        if not isinstance(tool, dict):
+            return None
+        name = tool.get("name")
+        if not isinstance(name, str) or not name or any(ch in name for ch in "<>\r\n"):
+            return None
+        if name in seen_names:
+            continue
+        seen_names.add(name)
+        raw_params = tool.get("parameters")
+        if raw_params is None and "input_schema" in tool:
+            raw_params = tool.get("input_schema")
+        if raw_params is None or raw_params == {}:
+            content_format = dict(_TOOL_WS_FORMAT)
+        else:
+            if not isinstance(raw_params, dict):
+                return None
+            try:
+                params = _sanitize_tool_param_schema(raw_params)
+            except _UnsupportedToolSchema:
+                return None
+            if "properties" in params and "type" not in params:
+                params["type"] = "object"
+            if (params.get("type") == "object"
+                    and not any(k in params for k in ("anyOf", "oneOf", "allOf", "patternProperties"))):
+                props = params.get("properties")
+                if isinstance(props, dict) and len(props) > 0:
+                    if "additionalProperties" not in params:
+                        params["additionalProperties"] = False
+                    req_keys = params.get("required")
+                    if isinstance(req_keys, list):
+                        params["required"] = [k for k in req_keys if isinstance(k, str) and k in props]
+                    content_format = {
+                        "type": "qwen_xml_parameter",
+                        "json_schema": params,
+                        "any_order": True,
+                        "max_whitespace_cnt": 16,
+                    }
+                elif (not props) and params.get("additionalProperties") in (None, False):
+                    content_format = dict(_TOOL_WS_FORMAT)
+                else:
+                    content_format = {
+                        "type": "qwen_xml_parameter",
+                        "json_schema": params,
+                        "any_order": True,
+                        "max_whitespace_cnt": 16,
+                    }
+            else:
+                content_format = {
+                    "type": "qwen_xml_parameter",
+                    "json_schema": params,
+                    "any_order": True,
+                    "max_whitespace_cnt": 16,
+                }
+        tool_tags.append({
+            "type": "tag",
+            "begin": f"<function={name}>",
+            "content": content_format,
+            "end": "</function>",
+        })
+    if not tool_tags:
+        return None
+    body = tool_tags[0] if len(tool_tags) == 1 else {"type": "or", "elements": tool_tags}
+    doc = {
+        "type": "structural_tag",
+        "format": {
+            "type": "sequence",
+            "elements": [
+                dict(_TOOL_WS_FORMAT),
+                body,
+                dict(_TOOL_WS_FORMAT),
+            ],
+        },
+    }
+    try:
+        payload = json.dumps(doc, ensure_ascii=False, allow_nan=False, separators=(",", ":"), sort_keys=True)
+    except (TypeError, ValueError):
+        return None
+    gid = hashlib.sha256(f"structural_tag:0:{payload}".encode("utf-8")).hexdigest()[:16]
+    return gid, payload

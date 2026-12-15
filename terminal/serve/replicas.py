@@ -422,6 +422,9 @@ class ReplicaEngine:
         if alive and any((getattr(e, "info", None) or {}).get("grammar") != 1 for e in alive):
             if "grammar" in i:
                 i["grammar"] = 0
+        if alive and any((getattr(e, "info", None) or {}).get("grammar_tool") != 1 for e in alive):
+            if "grammar_tool" in i:
+                i["grammar_tool"] = 0
         i["replicas"] = len(self.engines)
         i["replicas_alive"] = len(alive)
         return i
@@ -678,7 +681,14 @@ class ReplicaEngine:
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
         # imported here: serve.server imports this module
         from serve.server import ClientGone, EngineDied, EngineNonFinite
-        from serve.server_parts.base import GRAMMAR_SPEC_KEY
+        from serve.server_parts.base import (
+            GRAMMAR_BAN_KEY,
+            GRAMMAR_KEY,
+            GRAMMAR_REPLAY_KEY,
+            GRAMMAR_SPEC_KEY,
+            GRAMMAR_TOOL_KEY,
+            GRAMMAR_TRIG_KEY,
+        )
         k = self.route(ids)
         if k < 0:
             raise EngineDied("no replica is running; this request was not sent")
@@ -703,19 +713,36 @@ class ReplicaEngine:
                 held = True
             grammar_spec = (sampling or {}).get(GRAMMAR_SPEC_KEY)
             if isinstance(grammar_spec, tuple) and len(grammar_spec) == 4:
-                if not hasattr(e, "compile_grammar") or (getattr(e, "info", None) or {}).get("grammar") != 1:
-                    raise EngineDied(f"replica {k} does not support constrained decoding")
-                try:
-                    ok, reason, _ = self._call_child_compile(
-                        e, *grammar_spec,
-                        stop_ids=self._grammar_stop_ids or None,
-                        cancel=cancel,
-                        deadline=getattr(cancel, "_strata_queue_deadline", None),
-                    )
-                except ClientGone:
-                    return
-                if not ok:
-                    raise EngineDied(f"grammar compile failed on replica {k}: {reason}")
+                is_tool_gram = grammar_spec[1] == "structural_tag"
+                eng_info = getattr(e, "info", None) or {}
+                cap_ok = (hasattr(e, "compile_grammar") and eng_info.get("grammar") == 1
+                          and (not is_tool_gram or eng_info.get("grammar_tool") == 1))
+                strip_gram = (GRAMMAR_KEY, GRAMMAR_TRIG_KEY, GRAMMAR_BAN_KEY, GRAMMAR_SPEC_KEY,
+                              GRAMMAR_TOOL_KEY, GRAMMAR_REPLAY_KEY)
+                if not cap_ok:
+                    if is_tool_gram:
+                        print(f"[strata] tool-call grammar: replica {k} lacks grammar_tool; falling back to unconstrained",
+                              flush=True)
+                        sampling = {sk: sv for sk, sv in (sampling or {}).items() if sk not in strip_gram}
+                    else:
+                        raise EngineDied(f"replica {k} does not support constrained decoding")
+                else:
+                    try:
+                        ok, reason, _ = self._call_child_compile(
+                            e, *grammar_spec,
+                            stop_ids=self._grammar_stop_ids or None,
+                            cancel=cancel,
+                            deadline=getattr(cancel, "_strata_queue_deadline", None),
+                        )
+                    except ClientGone:
+                        return
+                    if not ok:
+                        if is_tool_gram:
+                            print(f"[strata] tool-call grammar: compile failed on replica {k} ({reason}); "
+                                  "falling back to unconstrained", flush=True)
+                            sampling = {sk: sv for sk, sv in (sampling or {}).items() if sk not in strip_gram}
+                        else:
+                            raise EngineDied(f"grammar compile failed on replica {k}: {reason}")
             native_before = e.last
             if embeddings is not None:
                 gen = e.generate(ids, max_new, sampling, cancel, embeddings=embeddings)

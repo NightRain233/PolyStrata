@@ -38,13 +38,17 @@ PolyGrammarState::PolyGrammarState(const xgrammar::CompiledGrammar& compiled, in
       n_vocab_(n_vocab),
       bitmask_size_(xgrammar::GetBitmaskSize(n_vocab)),
       trig_(trig),
+      tool_mode_(trig_.tool_open_id >= 0 && trig_.tool_close_id >= 0 && trig_.tool_open_id != trig_.tool_close_id),
       special_non_stop_(std::move(special_non_stop)),
+      is_stop_id_(static_cast<size_t>(std::max(0, n_vocab)), 0),
       bitmask_(static_cast<size_t>(bitmask_size_), 0),
       stop_only_mask_(static_cast<size_t>(bitmask_size_), 0) {
     if (trig_.open_id >= 0 && trig_.end_id >= 0) {
         phase_ = Phase::kMaybeThinking;
     } else if (trig_.end_id >= 0) {
         phase_ = Phase::kInThinking;
+    } else if (tool_mode_) {
+        phase_ = Phase::kIdle;
     } else {
         phase_ = Phase::kActive;
     }
@@ -61,7 +65,10 @@ PolyGrammarState::PolyGrammarState(const xgrammar::CompiledGrammar& compiled, in
     bitmask_dl_.byte_offset = 0;
 
     for (int id : matcher_.GetStopTokenIds()) {
-        set_bit(stop_only_mask_, static_cast<int32_t>(id), n_vocab_);
+        if (id >= 0 && id < n_vocab_) {
+            is_stop_id_[static_cast<size_t>(id)] = 1;
+            set_bit(stop_only_mask_, static_cast<int32_t>(id), n_vocab_);
+        }
     }
 
     if (!trig_.ban_while_thinking.empty()) {
@@ -98,20 +105,75 @@ bool PolyGrammarState::is_special_non_stop(int32_t token_id) const noexcept {
 }
 
 bool PolyGrammarState::needs_mask() const noexcept {
+    if (phase_ == Phase::kIdle) return false;
     if (phase_ == Phase::kInThinking) return !ban_mask_.empty();
+    if (phase_ == Phase::kMaybeThinking && tool_mode_) return !ban_mask_.empty();
     return true;
 }
 
+bool PolyGrammarState::can_fuse_window(const int32_t* w, int n) const noexcept {
+    if (needs_mask()) return false;
+    if (!w || n <= 0) return true;
+    if (phase_ == Phase::kInThinking) {
+        if (trig_.end_id < 0) return true;
+        for (int i = 0; i < n; ++i) {
+            if (w[i] == trig_.end_id) return false;
+        }
+        return true;
+    }
+    if (phase_ == Phase::kIdle) {
+        if (trig_.tool_open_id < 0) return true;
+        for (int i = 0; i < n; ++i) {
+            if (w[i] == trig_.tool_open_id) return false;
+        }
+        return true;
+    }
+    if (phase_ == Phase::kMaybeThinking) {
+        for (int i = 0; i < n; ++i) {
+            if ((trig_.open_id >= 0 && w[i] == trig_.open_id) ||
+                (trig_.tool_open_id >= 0 && w[i] == trig_.tool_open_id)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
 const int32_t* PolyGrammarState::next_bitmask() {
+    if (phase_ == Phase::kIdle) {
+        return nullptr;
+    }
     if (phase_ == Phase::kInThinking) {
         return ban_mask_.empty() ? nullptr : ban_mask_.data();
     }
     if (phase_ == Phase::kActive) {
-        if (matcher_.IsTerminated()) return stop_only_mask_.data();
+        if (!tool_mode_) {
+            if (matcher_.IsTerminated()) return stop_only_mask_.data();
+            const bool masked = matcher_.FillNextTokenBitmask(&bitmask_dl_);
+            return masked ? bitmask_.data() : nullptr;
+        }
+        const bool completed = matcher_.IsCompleted();
         const bool masked = matcher_.FillNextTokenBitmask(&bitmask_dl_);
-        return masked ? bitmask_.data() : nullptr;
+        if (!masked) {
+            fill_all_allowed(bitmask_);
+        }
+        for (int id : matcher_.GetStopTokenIds()) {
+            clear_bit(bitmask_, static_cast<int32_t>(id), n_vocab_);
+        }
+        clear_bit(bitmask_, trig_.tool_open_id, n_vocab_);
+        if (completed) {
+            set_bit(bitmask_, trig_.tool_close_id, n_vocab_);
+        } else {
+            clear_bit(bitmask_, trig_.tool_close_id, n_vocab_);
+        }
+        return bitmask_.data();
     }
-    // Phase::kMaybeThinking: union of grammar's initial allowed tokens and trig_.open_id,
+    // Phase::kMaybeThinking
+    if (tool_mode_) {
+        return ban_mask_.empty() ? nullptr : ban_mask_.data();
+    }
+    // Non-tool mode: union of grammar's initial allowed tokens and trig_.open_id,
     // minus any ban_while_thinking tokens.
     if (matcher_.IsTerminated()) return stop_only_mask_.data();
     const bool masked = matcher_.FillNextTokenBitmask(&bitmask_dl_);
@@ -128,16 +190,53 @@ const int32_t* PolyGrammarState::next_bitmask() {
 bool PolyGrammarState::accept(int32_t token_id) {
     if (phase_ == Phase::kInThinking) {
         if (token_id == trig_.end_id) {
-            phase_ = Phase::kActive;
+            phase_ = tool_mode_ ? Phase::kIdle : Phase::kActive;
         }
         return true;
     }
     if (phase_ == Phase::kMaybeThinking) {
+        if (tool_mode_) {
+            if (token_id < 0 || token_id >= n_vocab_) return false;
+            if (token_id == trig_.open_id) {
+                phase_ = Phase::kInThinking;
+                return true;
+            }
+            if (token_id == trig_.tool_open_id) {
+                matcher_.Reset();
+                phase_ = Phase::kActive;
+                return true;
+            }
+            phase_ = Phase::kIdle;
+            return true;
+        }
         if (token_id == trig_.open_id) {
             phase_ = Phase::kInThinking;
             return true;
         }
         phase_ = Phase::kActive;
+    }
+    if (phase_ == Phase::kIdle) {
+        if (token_id < 0 || token_id >= n_vocab_) return false;
+        if (token_id == trig_.tool_open_id) {
+            matcher_.Reset();
+            phase_ = Phase::kActive;
+            return true;
+        }
+        return true;
+    }
+    // Phase::kActive
+    if (tool_mode_) {
+        if (token_id < 0 || token_id >= n_vocab_) return false;
+        if (token_id == trig_.tool_close_id) {
+            if (!matcher_.IsCompleted()) return false;
+            matcher_.Reset();
+            phase_ = Phase::kIdle;
+            return true;
+        }
+        if (token_id == trig_.tool_open_id || is_stop_id(token_id) || is_special_non_stop(token_id)) {
+            return false;
+        }
+        return matcher_.AcceptToken(token_id);
     }
     if (matcher_.IsTerminated()) return false;
     if (token_id < 0 || token_id >= n_vocab_ || is_special_non_stop(token_id)) return false;
@@ -149,11 +248,25 @@ bool PolyGrammarState::try_accept_greedy(int32_t token_id) {
     if (phase_ == Phase::kInThinking) {
         if (!ban_mask_.empty() && !bit_is_set(ban_mask_, token_id)) return false;
         if (token_id == trig_.end_id) {
-            phase_ = Phase::kActive;
+            phase_ = tool_mode_ ? Phase::kIdle : Phase::kActive;
         }
         return true;
     }
     if (phase_ == Phase::kMaybeThinking) {
+        if (tool_mode_) {
+            if (!ban_mask_.empty() && !bit_is_set(ban_mask_, token_id)) return false;
+            if (token_id == trig_.open_id) {
+                phase_ = Phase::kInThinking;
+                return true;
+            }
+            if (token_id == trig_.tool_open_id) {
+                matcher_.Reset();
+                phase_ = Phase::kActive;
+                return true;
+            }
+            phase_ = Phase::kIdle;
+            return true;
+        }
         if (matcher_.IsTerminated()) {
             if (!bit_is_set(stop_only_mask_, token_id)) return false;
             phase_ = (token_id == trig_.open_id) ? Phase::kInThinking : Phase::kActive;
@@ -169,7 +282,27 @@ bool PolyGrammarState::try_accept_greedy(int32_t token_id) {
         phase_ = Phase::kActive;
         return true;
     }
+    if (phase_ == Phase::kIdle) {
+        if (token_id == trig_.tool_open_id) {
+            matcher_.Reset();
+            phase_ = Phase::kActive;
+            return true;
+        }
+        return true;
+    }
     // Phase::kActive
+    if (tool_mode_) {
+        if (token_id == trig_.tool_close_id) {
+            if (!matcher_.IsCompleted()) return false;
+            matcher_.Reset();
+            phase_ = Phase::kIdle;
+            return true;
+        }
+        if (token_id == trig_.tool_open_id || is_stop_id(token_id) || is_special_non_stop(token_id)) {
+            return false;
+        }
+        return matcher_.AcceptToken(token_id);
+    }
     if (matcher_.IsTerminated()) return bit_is_set(stop_only_mask_, token_id);
     if (is_special_non_stop(token_id)) return false;
     return matcher_.AcceptToken(token_id);
@@ -178,6 +311,25 @@ bool PolyGrammarState::try_accept_greedy(int32_t token_id) {
 int PolyGrammarState::prune_drafts(const int32_t* drafts, int n_drafts) {
     if (n_drafts <= 0 || !drafts) return 0;
     if (phase_ != Phase::kActive) return n_drafts;
+    if (tool_mode_) {
+        int ok = 0;
+        int accepted = 0;
+        while (ok < n_drafts) {
+            const int32_t tid = drafts[ok];
+            if (tid < 0 || tid >= n_vocab_) break;
+            if (tid == trig_.tool_close_id) {
+                if (!matcher_.IsCompleted()) break;
+                ++ok;
+                break;  // stop cleanly at </tool_call> without resetting matcher_ during dry-run
+            }
+            if (tid == trig_.tool_open_id || is_stop_id(tid) || is_special_non_stop(tid)) break;
+            if (!matcher_.AcceptToken(tid)) break;
+            ++accepted;
+            ++ok;
+        }
+        if (accepted > 0) matcher_.Rollback(accepted);
+        return ok;
+    }
     int ok = 0;
     while (ok < n_drafts && !matcher_.IsTerminated()) {
         const int32_t tid = drafts[ok];
@@ -330,6 +482,12 @@ bool PolyGrammarEngine::compile(const std::string& gid, const std::string& kind,
                 /*separators=*/std::nullopt,
                 /*strict_mode=*/strict,
                 /*max_whitespace_cnt=*/16);
+        } else if (kind == "structural_tag") {
+            if (schema_json.empty()) {
+                err = "structural_tag payload must not be empty";
+                return false;
+            }
+            compiled = compiler_.CompileStructuralTag(schema_json);
         } else {
             err = "unsupported grammar kind: " + kind;
             return false;

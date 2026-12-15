@@ -96,7 +96,9 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     FIT_MIN_ROOM,
     GRAMMAR_BAN_KEY,
     GRAMMAR_KEY,
+    GRAMMAR_REPLAY_KEY,
     GRAMMAR_SPEC_KEY,
+    GRAMMAR_TOOL_KEY,
     GRAMMAR_TRIG_KEY,
     HIGH_EFFORT,
     HOLD_KEY,
@@ -434,7 +436,9 @@ from serve import owner_guard  # noqa: E402
 from serve import launch_identity  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
 from serve import lifeline  # noqa: E402
-from serve.structured import StructuredOutputError, prepare_format, validated_json, extract_json  # noqa: E402
+from serve.structured import (  # noqa: E402
+    StructuredOutputError, build_qwen_tool_call_structural_tag, extract_json, prepare_format, validated_json,
+)
 from serve import responses as responses_api  # noqa: E402
 from serve.responses import ResponsesError, error_body as responses_error_body  # noqa: E402
 from serve import images as images_api  # noqa: E402
@@ -1857,6 +1861,7 @@ class StrataEngine:
         if "slot_cv" not in self.__dict__:
             self.slot_cv = threading.Condition()
             self.waiting = 0                            # requests waiting for the control lines (ctl)
+            self.ctl_waiters = 0                        # exclusive-control waiters (e.g. GCOMP) that should wake solo GEN
             self.admitting = 0                          # #1603: ... and those that gave the lines back to wait for a slot
             self.par_counters = {"queued": 0, "queue_wait_s": 0.0}
             self.wait_lens: list[list[int]] = []        # ... their prompt lengths (a long read gives way to short ones)
@@ -2192,7 +2197,7 @@ class StrataEngine:
                     pass
 
     @contextlib.contextmanager
-    def _exclusive_control(self, busy_exc=ValueError, cancel=None, deadline=None):
+    def _exclusive_control(self, busy_exc=ValueError, cancel=None, deadline=None, wake_solo: bool = False):
         """#4451 (same class): on a batch engine the control lines carry one exchange at a time, and every request takes
         them (`ctl`) before it sends or reads anything there.  VRAM and SAVE / RESTORE read the same lines for their
         answer; run beside an admission they took its PP / T / BADM lines, and the admission its answer.  They take the
@@ -2201,39 +2206,50 @@ class StrataEngine:
         if not self.batch or ctl is None or self._ctl_held:
             yield
             return
-        if cancel is None and deadline is None:
-            if not ctl.acquire(timeout=self.CONTROL_WAIT_S):
-                if busy_exc is GpuBusy:
-                    raise GpuBusy("a request is still running; try again when it has finished", retry_after=5)
-                raise busy_exc("a request is still running; try again when it has finished")
-        else:
-            ctl_deadline = time.monotonic() + float(self.CONTROL_WAIT_S)
-            while True:
-                if cancel is not None and cancel.is_set():
-                    raise ClientGone()
-                now = time.monotonic()
-                if deadline is not None and now >= deadline:
-                    raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
-                if now >= ctl_deadline:
+        slot_cv = self.__dict__.get("slot_cv") if wake_solo else None
+        if slot_cv is not None:
+            with slot_cv:
+                self.ctl_waiters = getattr(self, "ctl_waiters", 0) + 1
+                slot_cv.notify_all()
+        acquired = False
+        try:
+            if cancel is None and deadline is None:
+                if not ctl.acquire(timeout=self.CONTROL_WAIT_S):
                     if busy_exc is GpuBusy:
                         raise GpuBusy("a request is still running; try again when it has finished", retry_after=5)
                     raise busy_exc("a request is still running; try again when it has finished")
-                cap = ctl_deadline - now
-                if deadline is not None:
-                    cap = min(cap, deadline - now)
-                wait = min(0.25, max(0.0, cap))
-                if ctl.acquire(timeout=wait):
+                acquired = True
+            else:
+                ctl_deadline = time.monotonic() + float(self.CONTROL_WAIT_S)
+                while True:
                     if cancel is not None and cancel.is_set():
-                        ctl.release()
                         raise ClientGone()
-                    if deadline is not None and time.monotonic() >= deadline:
-                        ctl.release()
+                    now = time.monotonic()
+                    if deadline is not None and now >= deadline:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
-                    break
-        try:
+                    if now >= ctl_deadline:
+                        if busy_exc is GpuBusy:
+                            raise GpuBusy("a request is still running; try again when it has finished", retry_after=5)
+                        raise busy_exc("a request is still running; try again when it has finished")
+                    cap = ctl_deadline - now
+                    if deadline is not None:
+                        cap = min(cap, deadline - now)
+                    wait = min(0.25, max(0.0, cap))
+                    if ctl.acquire(timeout=wait):
+                        acquired = True
+                        if cancel is not None and cancel.is_set():
+                            raise ClientGone()
+                        if deadline is not None and time.monotonic() >= deadline:
+                            raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                        break
             yield
         finally:
-            ctl.release()
+            if acquired:
+                ctl.release()
+            if slot_cv is not None:
+                with slot_cv:
+                    self.ctl_waiters = max(0, getattr(self, "ctl_waiters", 0) - 1)
+                    slot_cv.notify_all()
 
     def vram(self, reserve_mib: int | None, timeout: float = 120.0, device: int | None = None) -> dict:
         with self._exclusive_control():
@@ -2297,6 +2313,7 @@ class StrataEngine:
     _compile_accepts_deadline = True
     _GTRIG_RE = re.compile(r"\d+(?::\d+)?")
     _GBAN_RE = re.compile(r"\d+(?:,\d+)*")
+    _GTOOL_RE = re.compile(r"\d+:\d+")
 
     def is_grammar_compiled(self, gid: str, stop_ids=None) -> bool:
         """True when `gid` (and `stop_ids` if given) are already synced in this engine generation's cache."""
@@ -2399,7 +2416,7 @@ class StrataEngine:
             cur_gen = getattr(self, "gen", 0)
             if getattr(self, "_gstop_gen", -1) == cur_gen and getattr(self, "_gstop_ids", ()) == ids:
                 return True
-        with self._exclusive_control(busy_exc=GpuBusy, cancel=cancel, deadline=deadline):
+        with self._exclusive_control(busy_exc=GpuBusy, cancel=cancel, deadline=deadline, wake_solo=True):
             return self._sync_grammar_stops_locked(ids, timeout=timeout)
 
     def compile_grammar(self, gid: str, kind: str, strict: bool | int, schema_json: str,
@@ -2429,7 +2446,7 @@ class StrataEngine:
                 cache.move_to_end(gid)
                 return True, None, 0.0
         header = f"GCOMP {gid} {kind} {int(bool(strict))} {len(raw)}\n"
-        with self._exclusive_control(busy_exc=GpuBusy, cancel=cancel, deadline=deadline):
+        with self._exclusive_control(busy_exc=GpuBusy, cancel=cancel, deadline=deadline, wake_solo=True):
             if (self.info or {}).get("grammar") != 1:
                 return False, "engine does not support constrained decoding", 0.0
             if norm_stops and not self._sync_grammar_stops_locked(norm_stops, timeout=min(30.0, timeout)):
@@ -2619,6 +2636,12 @@ class StrataEngine:
                 gban = sampling.get(GRAMMAR_BAN_KEY)
                 if isinstance(gban, str) and gban and StrataEngine._GBAN_RE.fullmatch(gban):
                     keys += f" gban={gban}"
+                gtool = sampling.get(GRAMMAR_TOOL_KEY)
+                if isinstance(gtool, str) and gtool and StrataEngine._GTOOL_RE.fullmatch(gtool):
+                    keys += f" gtool={gtool}"
+                gr = sampling.get(GRAMMAR_REPLAY_KEY)
+                if isinstance(gr, int) and not isinstance(gr, bool) and gr > 0:
+                    keys += f" greplay={gr}"
         return keys + StrataEngine.projection_key(sampling) + bias_api.engine_key(sampling.get("logit_bias"))
 
     @staticmethod
@@ -3453,7 +3476,7 @@ class StrataEngine:
         if self.slot_read and self._several_chats():        # its next turn is read in this slot: it stays
             return False
         with self.slot_cv:
-            return sum(1 for b in self.slot_busy if b) == 1 and self.waiting == 0
+            return sum(1 for b in self.slot_busy if b) == 1 and self.waiting == 0 and getattr(self, "ctl_waiters", 0) == 0
 
     # INFO slot_read=1: the engine reads the next turn of a conversation in the slot that holds it - no copy to its
     # main sessions and back, no other slot stopped (BGEN ... slot_read=1; it answers DONE and BADM without a token).
@@ -3551,31 +3574,67 @@ class StrataEngine:
             if (isinstance(raw_gspec, tuple) and len(raw_gspec) == 4 and not hy4 and not split)
             else None
         )
+        is_tool_grammar = bool(grammar_spec is not None and grammar_spec[1] == "structural_tag")
         has_grammar = bool((sampling or {}).get(GRAMMAR_KEY)) and not hy4 and not split
+        has_tool_grammar = has_grammar and bool((sampling or {}).get(GRAMMAR_TOOL_KEY))
+        _all_grammar_keys = (
+            GRAMMAR_KEY, GRAMMAR_TRIG_KEY, GRAMMAR_BAN_KEY, GRAMMAR_SPEC_KEY, GRAMMAR_TOOL_KEY, GRAMMAR_REPLAY_KEY,
+        )
         if grammar_spec is not None:
-            if (self.info or {}).get("grammar") != 1:
-                raise EngineDied("the engine does not support constrained decoding")
-            try:
-                ok, reason, _ = self.compile_grammar(
-                    *grammar_spec,
-                    cancel=cancel,
-                    deadline=getattr(cancel, "_strata_queue_deadline", None),
-                )
-            except ClientGone:
-                return
-            if not ok:
-                raise EngineDied(f"grammar compile failed: {reason}")
-        keys0 = self.sampling_keys(
-            {k: v for k, v in (sampling or {}).items()
-             if k not in (HOLD_KEY, PREFIX_AT_KEY, EXTRA_MARKS_KEY, GRAMMAR_SPEC_KEY)},
-            hy4=hy4,
-            split=split,
-        )   # (the hold's key goes on per leg: leg_keys below)
-        # turn_at as the one-request path sends it: the engine reads a prompt in calls that stop at that checkpoint,
-        # and Inkling 2's greedy answer depends on how a prompt's rows are grouped into calls
-        keys0 += "" if getattr(self, "hy4_engine", False) else self.turn_key(ids)
-        keys0 += "" if embeddings else self.prefix_key(sampling, ids)
-        keys0 += "" if embeddings else self.extra_marks_key(sampling, ids)
+            eng_info = self.info or {}
+            cap_ok = eng_info.get("grammar") == 1 and (not is_tool_grammar or eng_info.get("grammar_tool") == 1)
+            if not cap_ok:
+                if is_tool_grammar:
+                    print("[strata] tool-call grammar: engine lacks grammar_tool; falling back to unconstrained",
+                          flush=True)
+                    grammar_spec = None
+                    is_tool_grammar = False
+                    has_grammar = False
+                    has_tool_grammar = False
+                    sampling = {k: v for k, v in (sampling or {}).items() if k not in _all_grammar_keys}
+                else:
+                    raise EngineDied("the engine does not support constrained decoding")
+            else:
+                try:
+                    ok, reason, _ = self.compile_grammar(
+                        *grammar_spec,
+                        cancel=cancel,
+                        deadline=getattr(cancel, "_strata_queue_deadline", None),
+                    )
+                except ClientGone:
+                    return
+                if not ok:
+                    if is_tool_grammar:
+                        print(f"[strata] tool-call grammar: compile failed ({reason}); falling back to unconstrained",
+                              flush=True)
+                        grammar_spec = None
+                        is_tool_grammar = False
+                        has_grammar = False
+                        has_tool_grammar = False
+                        sampling = {k: v for k, v in (sampling or {}).items() if k not in _all_grammar_keys}
+                    else:
+                        raise EngineDied(f"grammar compile failed: {reason}")
+        base_greplay = 0
+        if has_tool_grammar:
+            raw_gr = (sampling or {}).get(GRAMMAR_REPLAY_KEY)
+            if isinstance(raw_gr, int) and not isinstance(raw_gr, bool) and raw_gr > 0:
+                base_greplay = raw_gr
+
+        def _build_keys0(eff_sampling) -> str:
+            k0 = self.sampling_keys(
+                {k: v for k, v in (eff_sampling or {}).items()
+                 if k not in (HOLD_KEY, PREFIX_AT_KEY, EXTRA_MARKS_KEY, GRAMMAR_SPEC_KEY, GRAMMAR_REPLAY_KEY)},
+                hy4=hy4,
+                split=split,
+            )   # (hold= and greplay= go on per leg: leg_keys below)
+            # turn_at as the one-request path sends it: the engine reads a prompt in calls that stop at that checkpoint,
+            # and Inkling 2's greedy answer depends on how a prompt's rows are grouped into calls
+            k0 += "" if getattr(self, "hy4_engine", False) else self.turn_key(ids)
+            k0 += "" if embeddings else self.prefix_key(eff_sampling, ids)
+            k0 += "" if embeddings else self.extra_marks_key(eff_sampling, ids)
+            return k0
+
+        keys0 = _build_keys0(sampling)
         # logprobs: only an admission's token can have an LP line here (the slot's "BT" lines carry none), so the
         # server refuses these requests unless max_tokens is 1.  The lines go to the request itself, through its
         # cancel Event: several requests read control lines at once, and the engine's lp_lines is one attribute.
@@ -3595,10 +3654,16 @@ class StrataEngine:
 
         def leg_keys() -> str:
             """The budget's hold counts what this pass still has: a leg that starts after `out` tokens of it holds the rest (at least one);
-            once </think> is in `out` the hold is over and no key goes."""
+            once </think> is in `out` the hold is over and no key goes. Tool-call grammar legs carry `greplay` so promotion
+            or continuation replays generated/forced tokens into the new grammar state."""
+            k = keys0
             if isinstance(hold, tuple) and len(hold) == 2 and hold[0] > 0 and hold[1] >= 0 and hold[1] not in out:
-                return keys0 + f" hold={max(1, hold[0] - len(out))}:{hold[1]}"
-            return keys0
+                k += f" hold={max(1, hold[0] - len(out))}:{hold[1]}"
+            if has_tool_grammar:
+                r_cnt = base_greplay + len(out)
+                if r_cnt > 0:
+                    k += f" greplay={r_cnt}"
+            return k
         orig_len = len(prompt)  # a leg that continues (prompt + what it generated) names where the reply began: pen_from, the penalty window's start
         reused0 = None      # the first read's reused tokens: a continued leg's count includes this request's own output
         carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path / quantum yield
@@ -3653,7 +3718,8 @@ class StrataEngine:
         stop_sent = False
         admission_pending, admission_before = False, None   # the admission's DONE is partial until BADM 0 or BDONE
         yields, solo_again, refused = 0, 0, 0
-        grammar_retried = False
+        solo_miss_retried_at = -1
+        bgen_miss_retried_at = -1
         admit_wait, admit_since, admit_said = False, 0.0, False   # #1603: waiting for a slot, since when, said
         try:
             while True:   # a request in a slot that is left alone goes back to the solo path, or resumes after a quantum pause
@@ -3669,15 +3735,17 @@ class StrataEngine:
                         lines_q, sq = self.lines, self.slot_q           # (it holds no slot of the engine before: nothing to lose)
                         active_decode, paused_slots, waiters = self._decode_permit_state()
                     with self.slot_cv:
-                        alone = not any(self.slot_busy) and self.waiting == 0
+                        alone = (not any(self.slot_busy) and self.waiting == 0
+                                 and getattr(self, "ctl_waiters", 0) == 0)
                 else:
                     alone = False
-                if alone and left > 1 and not has_grammar and not (not embeddings and self._turn_in_slot(prompt)):
+                if alone and left > 1 and not (has_grammar and not has_tool_grammar) and not (not embeddings and self._turn_in_slot(prompt)):
                     pf = self.pen_from_key(orig_len, len(prompt))
                     self._last_done = None                  # (#879: this request's DONE decides below)
                     deadline = getattr(cancel, "_strata_queue_deadline", None)
                     if deadline is not None and time.monotonic() >= deadline:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
+                    solo_from = len(out)
                     self._send_gen("GEN", left, f"{leg_keys()}{pf}", prompt, embeddings=embeddings,
                                    payload_bytes=prompt_bytes)
                     if deadline is not None:
@@ -3690,7 +3758,7 @@ class StrataEngine:
                     self._ctl_erred = False
                     def others():
                         with self.slot_cv:
-                            return self.waiting > 0
+                            return self.waiting > 0 or getattr(self, "ctl_waiters", 0) > 0
 
                     def give_way():   # at a PP line, and between two far apart (the engine takes it at its next boundary)
                         nonlocal reserved
@@ -3702,22 +3770,82 @@ class StrataEngine:
                                     self._claim_slot(reserved)
                             if reserved is not None:
                                 self._send_for(born, f"BYIELD {reserved}")
-                    for x in self._control(cancel, arrived, stop_when=others, on_quiet=give_way,
-                                           want_lp=want_lp, lines_q=lines_q, phase="prefill"):
-                        if pending:
-                            if getattr(cancel, "_strata_yield_batches", False) and len(pending) > 1:
-                                batch = tuple(pending)
-                                pending.clear()
-                                out.extend(batch)
-                                yield batch
-                            else:
-                                while pending:
-                                    t = pending.pop(0)
-                                    out.append(t)
-                                    yield t
-                        if x is None:                       # a heartbeat (False: a token, flushed above)
-                            give_way()
-                            yield None
+                    solo_retry = False
+                    try:
+                        for x in self._control(cancel, arrived, stop_when=others, on_quiet=give_way,
+                                               want_lp=want_lp, lines_q=lines_q, phase="prefill"):
+                            if pending:
+                                if getattr(cancel, "_strata_yield_batches", False) and len(pending) > 1:
+                                    batch = tuple(pending)
+                                    pending.clear()
+                                    out.extend(batch)
+                                    yield batch
+                                else:
+                                    while pending:
+                                        t = pending.pop(0)
+                                        out.append(t)
+                                        yield t
+                            if x is None:                       # a heartbeat (False: a token, flushed above)
+                                give_way()
+                                yield None
+                    except ValueError as e:
+                        if (self._ctl_erred and solo_miss_retried_at != solo_from and len(out) == solo_from
+                                and grammar_spec is not None and self._is_grammar_miss(e, grammar_spec[0])
+                                and not cancel.is_set()):
+                            if reserved is not None:
+                                with self.slot_cv:
+                                    self.slot_busy[reserved] = False
+                                    self.slot_claims.discard(reserved)
+                                    self.slot_cv.notify_all()
+                                reserved = None
+                            solo_miss_retried_at = solo_from
+                            self._ctl_erred = False
+                            phase = "none"
+                            self._evict_grammar(grammar_spec[0])
+                            prev_ctl_held = self._ctl_held
+                            self._ctl_held = True
+                            try:
+                                ok, reason, _ = self.compile_grammar(*grammar_spec)
+                            finally:
+                                self._ctl_held = prev_ctl_held
+                            if not ok:
+                                if is_tool_grammar:
+                                    print(f"[strata] tool-call grammar: recompile failed ({reason}); "
+                                          "falling back to unconstrained", flush=True)
+                                    grammar_spec = None
+                                    is_tool_grammar = False
+                                    has_grammar = False
+                                    has_tool_grammar = False
+                                    base_greplay = 0
+                                    sampling = {k: v for k, v in (sampling or {}).items() if k not in _all_grammar_keys}
+                                    keys0 = _build_keys0(sampling)
+                                else:
+                                    raise EngineDied(f"grammar compile failed: {reason}") from e
+                            solo_retry = True
+                        elif (self._ctl_erred and len(out) == solo_from and is_tool_grammar
+                                and str(e).startswith("grammar_replay_failed") and not cancel.is_set()):
+                            if reserved is not None:
+                                with self.slot_cv:
+                                    self.slot_busy[reserved] = False
+                                    self.slot_claims.discard(reserved)
+                                    self.slot_cv.notify_all()
+                                reserved = None
+                            print(f"[strata] tool-call grammar: replay failed ({e}); falling back to unconstrained",
+                                  flush=True)
+                            self._ctl_erred = False
+                            phase = "none"
+                            grammar_spec = None
+                            is_tool_grammar = False
+                            has_grammar = False
+                            has_tool_grammar = False
+                            base_greplay = 0
+                            sampling = {k: v for k, v in (sampling or {}).items() if k not in _all_grammar_keys}
+                            keys0 = _build_keys0(sampling)
+                            solo_retry = True
+                        else:
+                            raise
+                    if solo_retry:
+                        continue
                     phase = "none"                          # its DONE is read
                     if pending:
                         if getattr(cancel, "_strata_yield_batches", False) and len(pending) > 1:
@@ -3960,9 +4088,10 @@ class StrataEngine:
                     except ValueError as e:
                         # Grammar cache miss (e.g. engine LRU evicted): evict locally, re-compile once while still
                         # holding ctl + slot, and retry BGEN cleanly.
-                        if (self._ctl_erred and not grammar_retried and not out and grammar_spec is not None
-                                and self._is_grammar_miss(e, grammar_spec[0]) and not cancel.is_set()):
-                            grammar_retried = True
+                        if (self._ctl_erred and bgen_miss_retried_at != adm_from and len(out) == adm_from
+                                and grammar_spec is not None and self._is_grammar_miss(e, grammar_spec[0])
+                                and not cancel.is_set()):
+                            bgen_miss_retried_at = adm_from
                             self._ctl_erred = False
                             phase = "none"
                             admission_pending = False
@@ -3976,7 +4105,35 @@ class StrataEngine:
                             finally:
                                 self._ctl_held = prev_ctl_held
                             if not ok:
-                                raise EngineDied(f"grammar compile failed: {reason}") from e
+                                if is_tool_grammar:
+                                    print(f"[strata] tool-call grammar: recompile failed ({reason}); "
+                                          "falling back to unconstrained", flush=True)
+                                    grammar_spec = None
+                                    is_tool_grammar = False
+                                    has_grammar = False
+                                    has_tool_grammar = False
+                                    base_greplay = 0
+                                    sampling = {k: v for k, v in (sampling or {}).items() if k not in _all_grammar_keys}
+                                    keys0 = _build_keys0(sampling)
+                                else:
+                                    raise EngineDied(f"grammar compile failed: {reason}") from e
+                            continue
+                        if (self._ctl_erred and len(out) == adm_from and is_tool_grammar
+                                and str(e).startswith("grammar_replay_failed") and not cancel.is_set()):
+                            print(f"[strata] tool-call grammar: replay failed ({e}); falling back to unconstrained",
+                                  flush=True)
+                            self._ctl_erred = False
+                            phase = "none"
+                            admission_pending = False
+                            self.slot_live[slot] = None
+                            self.slot_held[slot] = []
+                            grammar_spec = None
+                            is_tool_grammar = False
+                            has_grammar = False
+                            has_tool_grammar = False
+                            base_greplay = 0
+                            sampling = {k: v for k, v in (sampling or {}).items() if k not in _all_grammar_keys}
+                            keys0 = _build_keys0(sampling)
                             continue
                         # #1994: the engine says this slot is not free (its view and ours differ for a moment, or a
                         # slot it still holds).  That is not the request's fault and nothing was read: park the slot
@@ -4111,7 +4268,7 @@ class StrataEngine:
                         else:
                             yield t
                         rem = int(max_new) - len(out)
-                        if not going_solo and not yielding_slice and not stop_sent and not has_grammar:
+                        if not going_solo and not yielding_slice and not stop_sent and not (has_grammar and not has_tool_grammar):
                             quantum = self._effective_decode_quantum()
                             if (quantum > 0 and slice_tokens >= quantum and rem > self.SLICE_MIN_TAIL
                                     and not embeddings and not seeded_stochastic
@@ -4441,20 +4598,43 @@ class StrataEngine:
             if (isinstance(raw_gspec, tuple) and len(raw_gspec) == 4 and not hy4 and not split)
             else None
         )
+        is_tool_grammar = bool(grammar_spec is not None and grammar_spec[1] == "structural_tag")
+        _all_grammar_keys = (
+            GRAMMAR_KEY, GRAMMAR_TRIG_KEY, GRAMMAR_BAN_KEY, GRAMMAR_SPEC_KEY, GRAMMAR_TOOL_KEY, GRAMMAR_REPLAY_KEY,
+        )
         if grammar_spec is not None:
-            if (self.info or {}).get("grammar") != 1:
-                raise EngineDied("the engine does not support constrained decoding")
-            try:
-                ok, reason, _ = self.compile_grammar(
-                    *grammar_spec,
-                    cancel=cancel,
-                    deadline=getattr(cancel, "_strata_queue_deadline", None),
-                )
-            except ClientGone:
-                return
-            if not ok:
-                raise EngineDied(f"grammar compile failed: {reason}")
-        for attempt in range(2):
+            eng_info = self.info or {}
+            cap_ok = eng_info.get("grammar") == 1 and (not is_tool_grammar or eng_info.get("grammar_tool") == 1)
+            if not cap_ok:
+                if is_tool_grammar:
+                    print("[strata] tool-call grammar: engine lacks grammar_tool; falling back to unconstrained",
+                          flush=True)
+                    grammar_spec = None
+                    is_tool_grammar = False
+                    sampling = {k: v for k, v in (sampling or {}).items() if k not in _all_grammar_keys}
+                else:
+                    raise EngineDied("the engine does not support constrained decoding")
+            else:
+                try:
+                    ok, reason, _ = self.compile_grammar(
+                        *grammar_spec,
+                        cancel=cancel,
+                        deadline=getattr(cancel, "_strata_queue_deadline", None),
+                    )
+                except ClientGone:
+                    return
+                if not ok:
+                    if is_tool_grammar:
+                        print(f"[strata] tool-call grammar: compile failed ({reason}); falling back to unconstrained",
+                              flush=True)
+                        grammar_spec = None
+                        is_tool_grammar = False
+                        sampling = {k: v for k, v in (sampling or {}).items() if k not in _all_grammar_keys}
+                    else:
+                        raise EngineDied(f"grammar compile failed: {reason}")
+        miss_retried = False
+        replay_fallback_done = False
+        while True:
             emitted = False
             sub = self._generate_solo_once(ids, max_new, sampling, cancel,
                                            embeddings=embeddings, prefill_only=prefill_only)
@@ -4465,12 +4645,28 @@ class StrataEngine:
                     yield item
                 return
             except ValueError as e:
-                if (attempt == 0 and not emitted and grammar_spec is not None
+                if (not miss_retried and not emitted and grammar_spec is not None
                         and self._is_grammar_miss(e, grammar_spec[0]) and not cancel.is_set()):
+                    miss_retried = True
                     self._evict_grammar(grammar_spec[0])
                     ok, reason, _ = self.compile_grammar(*grammar_spec)
                     if not ok:
+                        if is_tool_grammar:
+                            print(f"[strata] tool-call grammar: recompile failed ({reason}); "
+                                  "falling back to unconstrained", flush=True)
+                            grammar_spec = None
+                            is_tool_grammar = False
+                            sampling = {k: v for k, v in (sampling or {}).items() if k not in _all_grammar_keys}
+                            continue
                         raise EngineDied(f"grammar compile failed: {reason}") from e
+                    continue
+                if (not replay_fallback_done and not emitted and is_tool_grammar
+                        and str(e).startswith("grammar_replay_failed") and not cancel.is_set()):
+                    replay_fallback_done = True
+                    print(f"[strata] tool-call grammar: replay failed ({e}); falling back to unconstrained", flush=True)
+                    grammar_spec = None
+                    is_tool_grammar = False
+                    sampling = {k: v for k, v in (sampling or {}).items() if k not in _all_grammar_keys}
                     continue
                 raise
             finally:
@@ -4491,7 +4687,8 @@ class StrataEngine:
         hy4 = getattr(self, 'hy4_engine', False)
         split = getattr(self, 'split_engine', False)
         strip_keys = (
-            (PREFIX_AT_KEY, EXTRA_MARKS_KEY, GRAMMAR_KEY, GRAMMAR_TRIG_KEY, GRAMMAR_BAN_KEY, GRAMMAR_SPEC_KEY)
+            (PREFIX_AT_KEY, EXTRA_MARKS_KEY, GRAMMAR_KEY, GRAMMAR_TRIG_KEY, GRAMMAR_BAN_KEY,
+             GRAMMAR_SPEC_KEY, GRAMMAR_TOOL_KEY, GRAMMAR_REPLAY_KEY)
             if prefill_only else (PREFIX_AT_KEY, EXTRA_MARKS_KEY, GRAMMAR_SPEC_KEY)
         )
         eff_sampling = {k: v for k, v in (sampling or {}).items() if k not in strip_keys}
@@ -9213,6 +9410,28 @@ class Service:
             return False
         return (getattr(self.engine, "info", None) or {}).get("grammar") == 1
 
+    def _tool_call_token_ids(self) -> tuple[int, int] | None:
+        tok = getattr(self, "tok", None)
+        if tok is None or not hasattr(tok, "encode"):
+            return None
+        open_ids = tok.encode(CALL_START, parse_special=True)
+        close_ids = tok.encode(CALL_END, parse_special=True)
+        if len(open_ids) != 1 or len(close_ids) != 1 or open_ids[0] == close_ids[0]:
+            return None
+        return int(open_ids[0]), int(close_ids[0])
+
+    def supports_tool_call_grammar(self) -> bool:
+        """True when token-triggered structural-tag grammar is supported for Qwen XML tool calls."""
+        if os.environ.get("STRATA_TOOL_CALL_GRAMMAR", "1").strip().lower() in ("0", "false", "off", "no"):
+            return False
+        if not self.supports_constrained_decoding():
+            return False
+        if (getattr(self.engine, "info", None) or {}).get("grammar_tool") != 1:
+            return False
+        if self.call_format != "function" or self.parser_cls is not OutputParser:
+            return False
+        return self._tool_call_token_ids() is not None
+
     def _prompt_opened(self, ids) -> bool:
         opened = bool(self.think_open_ids) and list(ids[-len(self.think_open_ids):]) == list(self.think_open_ids)
         if self.text_open_ids:                          # Inkling 2: the prompt opened the reply's text block
@@ -9233,7 +9452,7 @@ class Service:
             ban_ids = self.tok.encode("<|content_invoke_tool_json|>", parse_special=True)
             gban = str(ban_ids[0]) if len(ban_ids) == 1 else None
             return str(ct_ids[0]), gban
-        if parser.state == "content" and not getattr(parser, "opening", False):
+        if parser.state not in ("reasoning", "rcall") and not getattr(parser, "opening", False):
             return None, None
         end_ids = self.tok.encode(parser.think_end, parse_special=True)
         if len(end_ids) != 1:
@@ -9254,24 +9473,11 @@ class Service:
                                 compact_think=self.compact_think, plain_content=True)
         return self._compute_grammar_trigger(probe, thinking=thinking) != "UNSUPPORTED"
 
-    def prepare_constrained_grammar(self, validator, *, ids=None, thinking=None, cancel=None) -> tuple | None:
-        """Compile `validator`'s schema in the engine if constrained decoding is supported.
-        Returns `(gid, kind, strict, schema_json)` on success, or None to fall back to prompt_and_validate."""
-        if not self.supports_constrained_decoding():
-            return None
-        gid = getattr(validator, "grammar_gid", None)
-        if not gid:
-            return None
-        if ids is not None and thinking is not None and not self._grammar_trigger_supported(ids, thinking):
-            print(f"[strata] constrained decoding: falling back to prompt_and_validate for schema {gid} "
-                  "(thinking trigger tag is not a single token)", flush=True)
-            return None
-        kind = getattr(validator, "grammar_kind", "json_object")
-        strict = bool(getattr(validator, "grammar_strict", False))
-        schema_json = getattr(validator, "grammar_schema_json", '{"type":"object"}')
+    def _compile_grammar_spec(self, gid: str, kind: str, strict: bool, schema_json: str, *,
+                              cancel=None, check_support=None) -> tuple[bool, str | None, float]:
         compile_fn = getattr(self.engine, "compile_grammar", None)
         if compile_fn is None:
-            return None
+            return False, "engine does not support constrained decoding", 0.0
         qt = getattr(self, "queue_timeout_s", None)
         deadline = (time.monotonic() + float(qt)) if (qt is not None and float(qt) > 0) else None
 
@@ -9291,7 +9497,7 @@ class Service:
             touch_fn = getattr(self.engine, "touch_compiled_grammar", None)
             if touch_fn is not None:
                 touch_fn(gid)
-            return (gid, kind, strict, schema_json)
+            return True, None, 0.0
         if need_fifo:
             while True:
                 if cancel is not None and cancel.is_set():
@@ -9318,24 +9524,81 @@ class Service:
                     break
             try:
                 self.ensure_loaded()
-                if not self.supports_constrained_decoding():
-                    return None
-                ok, reason, ms = _call_compile()
+                if check_support is not None and not check_support():
+                    return False, "constrained decoding no longer supported", 0.0
+                return _call_compile()
             finally:
                 self.fifo.release()
-        else:
-            try:
-                ok, reason, ms = _call_compile()
-            except QueueWaitExpired:
-                with self.status_lock:
-                    self.queue_timeouts += 1
-                raise
+        try:
+            return _call_compile()
+        except QueueWaitExpired:
+            with self.status_lock:
+                self.queue_timeouts += 1
+            raise
+
+    def prepare_constrained_grammar(self, validator, *, ids=None, thinking=None, cancel=None) -> tuple | None:
+        """Compile `validator`'s schema in the engine if constrained decoding is supported.
+        Returns `(gid, kind, strict, schema_json)` on success, or None to fall back to prompt_and_validate."""
+        if not self.supports_constrained_decoding():
+            return None
+        gid = getattr(validator, "grammar_gid", None)
+        if not gid:
+            return None
+        if ids is not None and thinking is not None and not self._grammar_trigger_supported(ids, thinking):
+            print(f"[strata] constrained decoding: falling back to prompt_and_validate for schema {gid} "
+                  "(thinking trigger tag is not a single token)", flush=True)
+            return None
+        kind = getattr(validator, "grammar_kind", "json_object")
+        strict = bool(getattr(validator, "grammar_strict", False))
+        schema_json = getattr(validator, "grammar_schema_json", '{"type":"object"}')
+        if getattr(self.engine, "compile_grammar", None) is None:
+            return None
+        ok, reason, ms = self._compile_grammar_spec(
+            gid, kind, strict, schema_json, cancel=cancel, check_support=self.supports_constrained_decoding,
+        )
         if ok:
             if ms and ms > 0:
                 print(f"[strata] constrained decoding: compiled schema {gid} in {ms:.1f} ms", flush=True)
             return (gid, kind, strict, schema_json)
         print(f"[strata] constrained decoding: falling back to prompt_and_validate for schema {gid} ({reason})",
               flush=True)
+        return None
+
+    def prepare_tool_call_grammar(self, tools, *, ids=None, thinking=None, cancel=None,
+                                  deferred=False, req=None) -> tuple | None:
+        """Compile a token-triggered Qwen XML `structural_tag` grammar for `tools` when supported.
+        Returns `(gid, 'structural_tag', False, payload)` on success, or None to fall back cleanly to unconstrained."""
+        if not self.supports_tool_call_grammar():
+            return None
+        if not tools or deferred or self.undeclared_tool_calls == "call":
+            return None
+        if ids is not None and thinking is not None and not self._grammar_trigger_supported(ids, thinking):
+            return None
+        if getattr(self.engine, "compile_grammar", None) is None:
+            return None
+        effective_tools = list(tools)
+        if isinstance(req, dict):
+            declared_names = {t.get("name") for t in effective_tools if isinstance(t, dict)}
+            for ht in with_history_tools(effective_tools, req)[len(effective_tools):]:
+                hname = ht.get("name") if isinstance(ht, dict) else None
+                if isinstance(hname, str) and hname and hname not in declared_names:
+                    declared_names.add(hname)
+                    effective_tools.append({
+                        "name": hname,
+                        "parameters": {"type": "object", "additionalProperties": True},
+                    })
+        built = build_qwen_tool_call_structural_tag(effective_tools)
+        if built is None:
+            return None
+        gid, payload = built
+        ok, reason, ms = self._compile_grammar_spec(
+            gid, "structural_tag", False, payload, cancel=cancel, check_support=self.supports_tool_call_grammar,
+        )
+        if ok:
+            if ms and ms > 0:
+                print(f"[strata] tool-call grammar: compiled structural_tag {gid} in {ms:.1f} ms", flush=True)
+            return (gid, "structural_tag", False, payload)
+        print(f"[strata] tool-call grammar: falling back to unconstrained for {gid} ({reason})", flush=True)
         return None
 
     def v1_status(self) -> dict:
@@ -9363,6 +9626,7 @@ class Service:
                 "method": "constrained_decoding" if cd else "prompt_and_validate",
                 "constrained_decoding": cd,
                 "stream_buffered": not cd,
+                "tool_call_grammar": self.supports_tool_call_grammar(),
             },
             "engine": (getattr(self.engine, "info", {}) or {}).get("version"),
             "started": int(self.started_at), "uptime_s": int(time.time() - self.started_at),
@@ -10662,10 +10926,25 @@ class Service:
         # omitted sampling parameters remain greedy so MTP drafts are not silently disabled by model card defaults.
         explicit_thinking = self._explicitly_asked_thinking(sampling)
         raw_grammar_spec = (sampling or {}).get(GRAMMAR_SPEC_KEY)
+        is_tool_grammar = False
+        grammar_tool = None
+        tool_open_id = tool_close_id = None
         if isinstance(raw_grammar_spec, tuple) and len(raw_grammar_spec) == 4:
-            if not self.supports_constrained_decoding():
-                raise EngineDied("the engine does not support constrained decoding")
-            grammar_spec = raw_grammar_spec
+            if raw_grammar_spec[1] == "structural_tag":
+                tids = self._tool_call_token_ids()
+                raw_gtool = (sampling or {}).get(GRAMMAR_TOOL_KEY)
+                if (self.supports_tool_call_grammar() and tids is not None
+                        and isinstance(raw_gtool, str) and StrataEngine._GTOOL_RE.fullmatch(raw_gtool)):
+                    grammar_spec = raw_grammar_spec
+                    is_tool_grammar = True
+                    grammar_tool = raw_gtool
+                    tool_open_id, tool_close_id = tids
+                else:
+                    grammar_spec = None
+            else:
+                if not self.supports_constrained_decoding():
+                    raise EngineDied("the engine does not support constrained decoding")
+                grammar_spec = raw_grammar_spec
         else:
             grammar_spec = None
         if isinstance(sampling, dict) and "_strata_effort_defaulted" in sampling:
@@ -10723,7 +11002,7 @@ class Service:
                                  recover=self.tool_call_recovery, declared_only=declared_only,
                                  deferred=deferred or self.undeclared_tool_calls == "call",   # #4622: opt-in, as for a deferred tool
                                  call_format=self.call_format, opened=opened, compact_think=self.compact_think,
-                                 plain_content=bool(grammar_spec))
+                                 plain_content=bool(grammar_spec and not is_tool_grammar))
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         run_tok, run_len, repeated = None, 0, False     # #606: the current run of one repeated token
         thinking_n = 0                                  # tokens written while thinking (Responses' reasoning_tokens)
@@ -10934,6 +11213,7 @@ class Service:
                         _internal_keys = (
                             HOLD_KEY, PREFIX_AT_KEY, EXTRA_MARKS_KEY,
                             GRAMMAR_KEY, GRAMMAR_TRIG_KEY, GRAMMAR_BAN_KEY, GRAMMAR_SPEC_KEY,
+                            GRAMMAR_TOOL_KEY, GRAMMAR_REPLAY_KEY,
                         )
                         has_internal = bool(sampling) and any(k in sampling for k in _internal_keys)
                         if held or prefix_at is not None or extra_marks or grammar_spec is not None or has_internal:
@@ -10945,18 +11225,57 @@ class Service:
                             if extra_marks:
                                 pass_sampling[EXTRA_MARKS_KEY] = tuple(extra_marks)
                             if grammar_spec is not None:
-                                if not self.supports_constrained_decoding():
-                                    raise EngineDied("the engine does not support constrained decoding")
-                                trig = self._compute_grammar_trigger(parser, thinking=thinking)
-                                if trig == "UNSUPPORTED":
-                                    raise EngineDied("constrained decoding thinking trigger is not supported")
-                                gtrig, gban = trig
-                                pass_sampling[GRAMMAR_KEY] = grammar_spec[0]
-                                pass_sampling[GRAMMAR_SPEC_KEY] = grammar_spec
-                                if gtrig is not None:
-                                    pass_sampling[GRAMMAR_TRIG_KEY] = gtrig
-                                if gban is not None:
-                                    pass_sampling[GRAMMAR_BAN_KEY] = gban
+                                if is_tool_grammar:
+                                    if not self.supports_tool_call_grammar():
+                                        print("[strata] tool-call grammar: engine lost grammar_tool support; "
+                                              "falling back to unconstrained", flush=True)
+                                        grammar_spec = None
+                                        is_tool_grammar = False
+                                        grammar_tool = None
+                                    else:
+                                        trig = self._compute_grammar_trigger(parser, thinking=thinking)
+                                        if trig == "UNSUPPORTED":
+                                            print("[strata] tool-call grammar: thinking trigger unsupported; "
+                                                  "falling back to unconstrained", flush=True)
+                                            grammar_spec = None
+                                            is_tool_grammar = False
+                                            grammar_tool = None
+                                        else:
+                                            gtrig, gban = trig
+                                            pass_sampling[GRAMMAR_KEY] = grammar_spec[0]
+                                            pass_sampling[GRAMMAR_SPEC_KEY] = grammar_spec
+                                            pass_sampling[GRAMMAR_TOOL_KEY] = grammar_tool
+                                            if gtrig is not None:
+                                                pass_sampling[GRAMMAR_TRIG_KEY] = gtrig
+                                            if gban is not None:
+                                                pass_sampling[GRAMMAR_BAN_KEY] = gban
+                                            if (gtrig is None
+                                                    and (parser.state == "call" or CALL_START in getattr(parser, "buf", ""))
+                                                    and tool_open_id is not None and tool_close_id is not None):
+                                                te_ids = self.tok.encode(parser.think_end, parse_special=True) if getattr(parser, "think_end", None) else ()
+                                                te_id = te_ids[0] if len(te_ids) == 1 else None
+                                                for idx in range(len(prompt) - 1, -1, -1):
+                                                    tok_id = prompt[idx]
+                                                    if tok_id == tool_open_id:
+                                                        pass_sampling[GRAMMAR_REPLAY_KEY] = len(prompt) - idx
+                                                        break
+                                                    if (tok_id == tool_close_id
+                                                            or (te_id is not None and tok_id == te_id)
+                                                            or (self.turn_ids and tok_id in self.turn_ids)):
+                                                        break
+                                else:
+                                    if not self.supports_constrained_decoding():
+                                        raise EngineDied("the engine does not support constrained decoding")
+                                    trig = self._compute_grammar_trigger(parser, thinking=thinking)
+                                    if trig == "UNSUPPORTED":
+                                        raise EngineDied("constrained decoding thinking trigger is not supported")
+                                    gtrig, gban = trig
+                                    pass_sampling[GRAMMAR_KEY] = grammar_spec[0]
+                                    pass_sampling[GRAMMAR_SPEC_KEY] = grammar_spec
+                                    if gtrig is not None:
+                                        pass_sampling[GRAMMAR_TRIG_KEY] = gtrig
+                                    if gban is not None:
+                                        pass_sampling[GRAMMAR_BAN_KEY] = gban
                         else:
                             pass_sampling = sampling   # no hold/prefix_at/extra_marks/grammar: caller's own sampler object, as before P2
                         if script_guard.on and engine_bias_ok and script_vocab is not None:
@@ -11365,7 +11684,7 @@ class Service:
                         if (held and not (wrap or opens) and not cancel.is_set() and finish != "stop" and not repeated
                                 and not looped and degenerate_loop is None and n < max_new and segments and segments[-1].get("finish") == "hold"
                                 and len(segments) > segments_before
-                                and not (grammar_spec is not None and parser.state in ("content", "text") and answered)):
+                                and not (grammar_spec is not None and not is_tool_grammar and parser.state in ("content", "text") and answered)):
                             # the engine stopped at the hold but the cut is not clean yet (a character split across
                             # tokens, a tag held back) or the reasoning count is short: on from the live session
                             prompt = prompt + seg
@@ -11411,7 +11730,7 @@ class Service:
                                                              deferred=deferred or self.undeclared_tool_calls == "call",
                                                              call_format=self.call_format,
                                                              compact_think=self.compact_think,
-                                                             plain_content=bool(grammar_spec))
+                                                             plain_content=bool(grammar_spec and not is_tool_grammar))
                                     detok, tail, parser_done, force, budget = Detokenizer(self.tok), "", False, None, None
                                     if loop_guard is not None:
                                         loop_guard.reset()
@@ -11441,7 +11760,7 @@ class Service:
                                 # the next one, whose kind (text, or a call's tool name) the model writes; a forced
                                 # call's opening starts with that INK_MSG itself.  Under constrained decoding, open the
                                 # text block directly so Pass 2 starts immediately in "text" state with active grammar.
-                                if grammar_spec is not None and not force:
+                                if grammar_spec is not None and not is_tool_grammar and not force:
                                     text = REASONING_WRAP_UP.partition("\n" + THINK_END)[0] + INK_END + INK_TEXT_OPEN
                                 else:
                                     text = (REASONING_WRAP_UP.partition("\n" + THINK_END)[0] + INK_END
@@ -13511,8 +13830,12 @@ def make_handler(svc: Service):
 
         def _openai(self, req):
             req = svc.with_shared(req, "openai")
-            if isinstance(req, dict) and any(k in req for k in (GRAMMAR_KEY, GRAMMAR_TRIG_KEY, GRAMMAR_BAN_KEY, GRAMMAR_SPEC_KEY)):
-                req = {k: v for k, v in req.items() if k not in (GRAMMAR_KEY, GRAMMAR_TRIG_KEY, GRAMMAR_BAN_KEY, GRAMMAR_SPEC_KEY)}
+            if isinstance(req, dict) and any(k in req for k in (
+                GRAMMAR_KEY, GRAMMAR_TRIG_KEY, GRAMMAR_BAN_KEY, GRAMMAR_SPEC_KEY, GRAMMAR_TOOL_KEY, GRAMMAR_REPLAY_KEY,
+            )):
+                req = {k: v for k, v in req.items() if k not in (
+                    GRAMMAR_KEY, GRAMMAR_TRIG_KEY, GRAMMAR_BAN_KEY, GRAMMAR_SPEC_KEY, GRAMMAR_TOOL_KEY, GRAMMAR_REPLAY_KEY,
+                )}
             pin_spec = parse_strata_pin(req)
             bias_api.normalize(req.get("logit_bias"), len(getattr(svc.tok, "tokens", ())) or None)
             messages, tools, kw = openai_to_messages(req)
@@ -13634,9 +13957,21 @@ def make_handler(svc: Service):
                     if pin_resolved is not None:
                         pin_info = svc.pin_prefix(pin_resolved["name"], pin_resolved["prefix_ids"],
                                                   resident=pin_resolved["resident"], cancel=cancel)
+                    tool_grammar_spec = None
                     if validator is not None and not tools and not use_mcp:
                         constrained_spec = svc.prepare_constrained_grammar(validator, ids=ids, thinking=thinking, cancel=cancel)
-                    run_req = {**req, GRAMMAR_SPEC_KEY: constrained_spec} if constrained_spec is not None else req
+                    elif validator is None and tools and not use_mcp:
+                        tool_grammar_spec = svc.prepare_tool_call_grammar(tools, ids=ids, thinking=thinking, cancel=cancel, req=req)
+                    if constrained_spec is not None:
+                        run_req = {**req, GRAMMAR_SPEC_KEY: constrained_spec}
+                    elif tool_grammar_spec is not None:
+                        tids = svc._tool_call_token_ids()
+                        run_req = (
+                            {**req, GRAMMAR_SPEC_KEY: tool_grammar_spec, GRAMMAR_TOOL_KEY: f"{tids[0]}:{tids[1]}"}
+                            if tids is not None else req
+                        )
+                    else:
+                        run_req = req
                     run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, run_req, cancel,
                                        {t["name"] for t in extra}) if use_mcp else None
                     base_chunks = openai_chunks(svc, run_req, ids, thinking, tools, max_new, cancel, run=run, force=force)
@@ -13909,9 +14244,13 @@ def make_handler(svc: Service):
 
         def _responses_prepare(self, req, cancel=None):
             responses_api.check_request(req)
-            if isinstance(req, dict) and any(k in req for k in ("_strata_effort_defaulted", GRAMMAR_KEY, GRAMMAR_TRIG_KEY, GRAMMAR_BAN_KEY, GRAMMAR_SPEC_KEY)):
+            if isinstance(req, dict) and any(k in req for k in (
+                "_strata_effort_defaulted", GRAMMAR_KEY, GRAMMAR_TRIG_KEY, GRAMMAR_BAN_KEY,
+                GRAMMAR_SPEC_KEY, GRAMMAR_TOOL_KEY, GRAMMAR_REPLAY_KEY,
+            )):
                 req = {k: v for k, v in req.items()
-                       if k not in ("_strata_effort_defaulted", GRAMMAR_KEY, GRAMMAR_TRIG_KEY, GRAMMAR_BAN_KEY, GRAMMAR_SPEC_KEY)}
+                       if k not in ("_strata_effort_defaulted", GRAMMAR_KEY, GRAMMAR_TRIG_KEY, GRAMMAR_BAN_KEY,
+                                    GRAMMAR_SPEC_KEY, GRAMMAR_TOOL_KEY, GRAMMAR_REPLAY_KEY)}
             messages = responses_api.input_messages(req)
             tools, names, skipped = responses_api.request_tools(req)
             force = svc.force_text(forced_call(req.get("tool_choice"), tools))   # "required" / {"type": "function", "name": N}
@@ -13976,10 +14315,17 @@ def make_handler(svc: Service):
                 tools = tools + [t for t in found if t["name"] not in names]
                 names = {**found_names, **names}
             constrained_spec = None
+            tool_grammar_spec = None
             if validator is not None and not tools:
                 constrained_spec = svc.prepare_constrained_grammar(validator, ids=ids, thinking=thinking, cancel=cancel)
+            elif validator is None and tools:
+                tool_grammar_spec = svc.prepare_tool_call_grammar(tools, ids=ids, thinking=thinking, cancel=cancel, req=req)
             if constrained_spec is not None:
                 req = {**req, GRAMMAR_SPEC_KEY: constrained_spec}
+            elif tool_grammar_spec is not None:
+                tids = svc._tool_call_token_ids()
+                if tids is not None:
+                    req = {**req, GRAMMAR_SPEC_KEY: tool_grammar_spec, GRAMMAR_TOOL_KEY: f"{tids[0]}:{tids[1]}"}
             include = req.get("include") if isinstance(req.get("include"), list) else []
             asm = responses_api.Assembler(req, svc.model_for(req), len(ids), names,
                                           "reasoning.encrypted_content" in include,
@@ -14000,8 +14346,12 @@ def make_handler(svc: Service):
         def _anthropic(self, req):
             svc.load()
             req = svc.with_shared(req, "anthropic")
-            if isinstance(req, dict) and any(k in req for k in (GRAMMAR_KEY, GRAMMAR_TRIG_KEY, GRAMMAR_BAN_KEY, GRAMMAR_SPEC_KEY)):
-                req = {k: v for k, v in req.items() if k not in (GRAMMAR_KEY, GRAMMAR_TRIG_KEY, GRAMMAR_BAN_KEY, GRAMMAR_SPEC_KEY)}
+            if isinstance(req, dict) and any(k in req for k in (
+                GRAMMAR_KEY, GRAMMAR_TRIG_KEY, GRAMMAR_BAN_KEY, GRAMMAR_SPEC_KEY, GRAMMAR_TOOL_KEY, GRAMMAR_REPLAY_KEY,
+            )):
+                req = {k: v for k, v in req.items() if k not in (
+                    GRAMMAR_KEY, GRAMMAR_TRIG_KEY, GRAMMAR_BAN_KEY, GRAMMAR_SPEC_KEY, GRAMMAR_TOOL_KEY, GRAMMAR_REPLAY_KEY,
+                )}
             messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
             self._no_local_images(messages)
             callable_tools, deferred = anthropic_tools(req)     # #4663: the deferred tools are callable, unlisted
@@ -14044,7 +14394,16 @@ def make_handler(svc: Service):
                 except ContextOverflow as e:
                     raise ValueError(e.anthropic_text()) from None
             _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
-            events = anthropic_events(svc, req, ids, thinking, callable_tools, max_new, cancel, force=force,
+            run_req = req
+            if callable_tools and not deferred:
+                tool_grammar_spec = svc.prepare_tool_call_grammar(
+                    callable_tools, ids=ids, thinking=thinking, cancel=cancel, deferred=deferred, req=req,
+                )
+                if tool_grammar_spec is not None:
+                    tids = svc._tool_call_token_ids()
+                    if tids is not None:
+                        run_req = {**req, GRAMMAR_SPEC_KEY: tool_grammar_spec, GRAMMAR_TOOL_KEY: f"{tids[0]}:{tids[1]}"}
+            events = anthropic_events(svc, run_req, ids, thinking, callable_tools, max_new, cancel, force=force,
                                       deferred=deferred, note=self._note, cache_marks=cache_marks)
             events = self._capture(events, "anthropic")
             if not req.get("stream"):
@@ -14404,8 +14763,8 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
     api_key, allowed_hosts, cors_origins, ...) are main()'s: they come from the config the server started with."""
     over = {k: v for k, v in (overrides or {}).items() if v is not None}
 
-    def flag(key):                                     # an opt-in that is true or false (absent: false)
-        v = cfg.get(key, False)
+    def flag(key, default=False):                      # a boolean config option (true or false)
+        v = cfg.get(key, default)
         if not isinstance(v, bool):
             raise ValueError(f"\"{key}\" must be true or false, not {v!r}")
         return v
@@ -14479,7 +14838,7 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
         "codex_compaction_cache": cfg.get("codex_compaction_cache") is True,  # #924: opt-in, off by default
         "aliases": alias_list(cfg.get("aliases")),                           # #297: other names the model answers to
         "anthropic_think_unasked": mode == "model",
-        "tool_call_recovery": flag("tool_call_recovery"),                    # opt-in: see OutputParser's recover
+        "tool_call_recovery": flag("tool_call_recovery", True),              # default on (0.2.8): see OutputParser's recover
         "warm_start": warm,                                                  # opt-in: see Service.start_warm
         "pin_dir": over["pin_dir"] if "pin_dir" in over else cfg.get("pin_dir") or None,
         "cache_dir": over["cache_dir"] if "cache_dir" in over else cfg.get("cache_dir") or None,

@@ -133,12 +133,14 @@ PREFIX_AT_KEY = "_strata_prefix_at"
 # `radix_prefix=1` in INFO.  The server's own key in `sampling`, never a client's.
 EXTRA_MARKS_KEY = "_strata_extra_marks"
 
-# Constrained decoding (grammar-guided JSON output) keys for engines that advertise `grammar=1` in INFO.
-# All four are server-internal keys in `sampling`, never accepted from a client.
+# Constrained decoding (grammar-guided JSON output and token-triggered tool-call grammar) keys for engines
+# that advertise `grammar=1` / `grammar_tool=1` in INFO. Server-internal keys in `sampling`, never accepted from a client.
 GRAMMAR_KEY = "_strata_grammar"
 GRAMMAR_TRIG_KEY = "_strata_gtrig"
 GRAMMAR_BAN_KEY = "_strata_gban"
 GRAMMAR_SPEC_KEY = "_strata_grammar_spec"
+GRAMMAR_TOOL_KEY = "_strata_gtool"
+GRAMMAR_REPLAY_KEY = "_strata_greplay"
 
 
 # #728: opt-in handling of reasoning that repeats whole passages (which the single-token guard above cannot see).

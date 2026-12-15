@@ -103,13 +103,6 @@ using strata::poly::CheckpointDtype;
 using strata::poly::SnapDtype;
 using Clock = std::chrono::steady_clock;
 
-bool contains_id(const int32_t* toks, int nt, int32_t target) {
-    if (target < 0 || !toks || nt <= 0) return false;
-    for (int i = 0; i < nt; ++i)
-        if (toks[i] == target) return true;
-    return false;
-}
-
 bool parse_batch_mtp_mode(const std::string& raw, BatchMtpMode& out) {
     std::string s = raw;
     for (char& c : s) c = (char) std::tolower((unsigned char) c);
@@ -284,6 +277,7 @@ using strata::poly::Sampling;
 struct GenGrammarReq {
     std::string gid;
     GrammarTrigger trig;
+    int64_t replay_tokens = 0;
     bool enabled() const { return !gid.empty(); }
 };
 
@@ -308,6 +302,26 @@ bool parse_gtrig(const char* s, int32_t& open_id, int32_t& end_id) {
         return true;
     }
     return false;
+}
+
+bool parse_gtool(const char* s, int32_t& open_id, int32_t& close_id) {
+    open_id = -1;
+    close_id = -1;
+    if (!s || !std::isdigit((unsigned char) *s)) return false;
+    errno = 0;
+    char* end = nullptr;
+    const long long a = std::strtoll(s, &end, 10);
+    if (errno == ERANGE || end == s || *end != ':' || a < 0 || a > INT32_MAX) return false;
+    const char* p2 = end + 1;
+    if (!std::isdigit((unsigned char) *p2)) return false;
+    errno = 0;
+    char* end2 = nullptr;
+    const long long b = std::strtoll(p2, &end2, 10);
+    if (errno == ERANGE || end2 == p2 || *end2 != '\0' || b < 0 || b > INT32_MAX) return false;
+    if (a == b) return false;
+    open_id = (int32_t) a;
+    close_id = (int32_t) b;
+    return true;
 }
 
 std::string sanitize_proto_err(std::string msg) {
@@ -1863,8 +1877,7 @@ struct Session {
                 }
                 if (base_card_picks) {
                     engine.eval_picks(grammar != nullptr);
-                    const bool can_fuse_grammar =
-                        !grammar || (!grammar->needs_mask() && !contains_id(w, use.t, grammar->trigger_end_id()));
+                    const bool can_fuse_grammar = !grammar || grammar->can_fuse_window(w, use.t);
                     if (can_fuse_grammar && engine.can_fuse_draft() && active_tree == nullptr && !use.lookup &&
                         match < 6 && engine.pos() + use.t + engine.draft_block_cap() <= engine.max_context() &&
                         r.produced + use.t < max_new)
@@ -2139,6 +2152,15 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
             if (!parse_gtrig(v, gram.trig.open_id, gram.trig.end_id)) return false;
         } else if (key == "gban") {
             if (!parse_ids(v, gram.trig.ban_while_thinking)) return false;
+        } else if (key == "gtool") {
+            if (!parse_gtool(v, gram.trig.tool_open_id, gram.trig.tool_close_id)) return false;
+        } else if (key == "greplay") {
+            if (!std::isdigit((unsigned char) *v)) return false;
+            errno = 0;
+            char* end = nullptr;
+            const long long rv = std::strtoll(v, &end, 10);
+            if (errno == ERANGE || end == v || *end != '\0' || rv < 0) return false;
+            gram.replay_tokens = rv;
         }
         // other keys belong to the other engine and are skipped
     }
@@ -3093,7 +3115,7 @@ int serve(Session& ss) {
     const int cached_experts = engine.cached_experts();
     std::printf("INFO context=%d expert_slots=%d experts=%d all_cached=%d expert_cache_mib=%lld pool_workers=%d conversation_cache_mib=%lld "
                 "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_elastic=1 "
-                "batch_slots=%d slot_cache=%d co_read=%d sessions=1 cache_flush=1 vision_shm=1 bin_tok=1 logit_bias=1 grammar=%d pinned_tokens=%lld pinned_slots=%zu "
+                "batch_slots=%d slot_cache=%d co_read=%d sessions=1 cache_flush=1 vision_shm=1 bin_tok=1 logit_bias=1 grammar=%d grammar_tool=%d pinned_tokens=%lld pinned_slots=%zu "
                 "shared_prefix_mib=%lld prefix_at=%d shared_prefix_persist=%d radix_prefix=%d prefill_cache_bias=%.6g prefill_cache_bias_max=%d prefill_prefetch=%d "
                 "stage_fit=%d moe_agg=%d engine=" STRATA_VERSION,
                 engine.max_context(), cached_experts, total_experts,
@@ -3101,7 +3123,8 @@ int serve(Session& ss) {
                 (long long) (engine.cached_gib() * 1024.0),
                 engine.threads(), (long long) ss.flags.o.park_mib, ss.flags.o.park_slots, ss.flags.min_free_mib,
                 engine.reserve_mib(), (long long) engine.vram_free_mib(), (int) slots.size(),
-                !slots.empty() ? 1 : 0, !slots.empty() && engine.co_reads() ? 1 : 0, ss.grammar_engine ? 1 : 0,
+                !slots.empty() ? 1 : 0, !slots.empty() && engine.co_reads() ? 1 : 0,
+                ss.grammar_engine ? 1 : 0, ss.grammar_engine ? 1 : 0,
                 (long long) ss.kept.pinned_tokens(), ss.kept.pinned_count(), (long long) ss.flags.o.auto_prefix_mib,
                 ss.flags.o.auto_prefix_mib > 0 ? 1 : 0, !ss.shared_prefix_dir.empty() ? 1 : 0,
                 ss.flags.o.radix_prefix ? 1 : 0, engine.prefill_cache_bias(), engine.prefill_cache_bias_max(),
@@ -3439,9 +3462,7 @@ int serve(Session& ss) {
                     std::copy(d, d + use.t - 1, w + 1);
                     if (on_card) {
                         engine.eval_picks(sl.grammar != nullptr);
-                        const bool can_fuse_grammar =
-                            !sl.grammar ||
-                            (!sl.grammar->needs_mask() && !contains_id(w, use.t, sl.grammar->trigger_end_id()));
+                        const bool can_fuse_grammar = !sl.grammar || sl.grammar->can_fuse_window(w, use.t);
                         if (can_fuse_grammar && engine.can_fuse_draft() &&
                             engine.pos() + use.t + engine.draft_block_cap() <= engine.max_context() &&
                             sl.produced + use.t < sl.max_new) {
@@ -4519,7 +4540,11 @@ int serve(Session& ss) {
                 std::fflush(stdout);
                 continue;
             }
-            const bool bad_trig = gen_gram.trig.open_id >= engine.n_vocab() || gen_gram.trig.end_id >= engine.n_vocab();
+            const bool bad_trig =
+                gen_gram.trig.open_id >= engine.n_vocab() || gen_gram.trig.end_id >= engine.n_vocab() ||
+                gen_gram.trig.tool_open_id >= engine.n_vocab() || gen_gram.trig.tool_close_id >= engine.n_vocab() ||
+                ((gen_gram.trig.tool_open_id >= 0) != (gen_gram.trig.tool_close_id >= 0)) ||
+                (gen_gram.trig.tool_open_id >= 0 && gen_gram.trig.tool_open_id == gen_gram.trig.tool_close_id);
             const bool bad_ban = std::any_of(gen_gram.trig.ban_while_thinking.begin(),
                                              gen_gram.trig.ban_while_thinking.end(),
                                              [&](int32_t t) { return t < 0 || t >= engine.n_vocab(); });
@@ -4528,11 +4553,31 @@ int serve(Session& ss) {
                 std::fflush(stdout);
                 continue;
             }
+            if (gen_gram.replay_tokens < 0 || gen_gram.replay_tokens > n) {
+                std::printf("ERR grammar replay count exceeds prompt length\n");
+                std::fflush(stdout);
+                continue;
+            }
             req_grammar = ss.grammar_engine->create_state(gen_gram.gid, gen_gram.trig);
             if (!req_grammar) {
                 std::printf("ERR grammar_miss %s\n", gen_gram.gid.c_str());
                 std::fflush(stdout);
                 continue;
+            }
+            if (gen_gram.replay_tokens > 0) {
+                const size_t replay_start = ids.size() - static_cast<size_t>(gen_gram.replay_tokens);
+                bool replay_ok = true;
+                for (size_t ri = replay_start; ri < ids.size(); ++ri) {
+                    if (!req_grammar->accept(ids[ri])) {
+                        replay_ok = false;
+                        break;
+                    }
+                }
+                if (!replay_ok) {
+                    std::printf("ERR grammar_replay_failed\n");
+                    std::fflush(stdout);
+                    continue;
+                }
             }
         }
         std::string wrong;

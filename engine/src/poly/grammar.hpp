@@ -21,6 +21,8 @@ namespace strata::poly {
 struct GrammarTrigger {
     int32_t open_id = -1;
     int32_t end_id = -1;
+    int32_t tool_open_id = -1;
+    int32_t tool_close_id = -1;
     std::vector<int32_t> ban_while_thinking;
 };
 
@@ -28,7 +30,7 @@ struct GrammarTrigger {
 /// Holds zero shared mutable state so multiple slots can run concurrently on Engine::on_threads().
 class PolyGrammarState {
 public:
-    enum class Phase { kActive, kInThinking, kMaybeThinking };
+    enum class Phase { kActive, kInThinking, kMaybeThinking, kIdle };
 
     PolyGrammarState(const xgrammar::CompiledGrammar& compiled, int n_vocab,
                      std::shared_ptr<const std::vector<uint8_t>> special_non_stop, const GrammarTrigger& trig);
@@ -42,8 +44,11 @@ public:
     bool needs_mask() const noexcept;
     bool active() const noexcept { return phase_ == Phase::kActive; }
     bool in_thinking() const noexcept { return phase_ == Phase::kInThinking; }
+    bool tool_mode() const noexcept { return tool_mode_; }
     int32_t trigger_end_id() const noexcept { return trig_.end_id; }
-    bool is_terminated() const { return phase_ == Phase::kActive && matcher_.IsTerminated(); }
+    int32_t trigger_tool_open_id() const noexcept { return trig_.tool_open_id; }
+    bool is_terminated() const { return !tool_mode_ && phase_ == Phase::kActive && matcher_.IsTerminated(); }
+    bool can_fuse_window(const int32_t* w, int n) const noexcept;
 
     /// Computes and returns a pointer to the int32 bitmask of length GetBitmaskSize(n_vocab),
     /// or nullptr when all tokens are allowed (no masking required).
@@ -65,14 +70,20 @@ public:
 
 private:
     bool is_special_non_stop(int32_t token_id) const noexcept;
+    bool is_stop_id(int32_t token_id) const noexcept {
+        return token_id >= 0 && static_cast<size_t>(token_id) < is_stop_id_.size() &&
+               is_stop_id_[static_cast<size_t>(token_id)] != 0;
+    }
     void fill_all_allowed(std::vector<int32_t>& dst) const;
 
     xgrammar::GrammarMatcher matcher_;
     int n_vocab_ = 0;
     int32_t bitmask_size_ = 0;
     GrammarTrigger trig_;
+    bool tool_mode_ = false;
     Phase phase_ = Phase::kActive;
     std::shared_ptr<const std::vector<uint8_t>> special_non_stop_;
+    std::vector<uint8_t> is_stop_id_;
 
     std::vector<int32_t> bitmask_;
     int64_t bitmask_shape_[1] = {0};
@@ -94,7 +105,7 @@ public:
     /// Updates stop token IDs; no-op if unchanged, otherwise rebuilds TokenizerInfo + GrammarCompiler and clears LRU.
     bool set_stop_tokens(const std::vector<int32_t>& stop_ids, std::string& err);
 
-    /// Compiles (or retrieves from LRU cache) a grammar of kind "json_object" or "json_schema".
+    /// Compiles (or retrieves from LRU cache) a grammar of kind "json_object", "json_schema", or "structural_tag".
     /// Never throws; returns false with `err` populated on malformed or unsupported schemas.
     bool compile(const std::string& gid, const std::string& kind, bool strict, const std::string& schema_json,
                  double& compile_ms, std::string& err);

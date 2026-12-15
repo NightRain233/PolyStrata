@@ -1761,6 +1761,40 @@ def opener_at(s: str, names=None, final: bool = False):
     return None
 
 
+def _is_undeclared_wrapper(rest: str, pname: str | None, props, unset, final: bool = True, max_depth: int = 4):
+    """Schema-guided detection of an undeclared parameter wrapper such as
+    `<parameter=bash>\\n<parameter=command>...</parameter>\\n</parameter>`.
+
+    Returns True when `pname` is an undeclared parameter whose body immediately opens a declared unset parameter
+    (directly or through up to `max_depth` nested undeclared openers), "pending" while streaming if more bytes are
+    needed to decide, or False otherwise.
+    """
+    if not props or (pname is not None and pname in props) or not unset:
+        return False
+    cur = rest
+    for _ in range(max_depth):
+        inner = cur.lstrip()
+        if not inner:
+            return "pending" if not final else False
+        if inner.startswith((FUNC_END, CALL_END, PARAM_END)):
+            return False
+        inner_got = opener_at(inner, unset, final=final)
+        if inner_got == "pending":
+            return "pending"
+        if inner_got is None:
+            if not final and (PARAM_START.startswith(inner) or "<parameter name=".startswith(inner)):
+                return "pending"
+            return False
+        inner_name, inner_len, inner_inline = inner_got
+        if inner_name in unset:
+            return True
+        if (inner_name is None or inner_name not in props) and inner_inline is None:
+            cur = inner[inner_len:]
+            continue
+        return False
+    return False
+
+
 def call_end(text: str, final: bool = False, hold: bool = True, names=None) -> int:
     """Where a tool call's body ends (#210): the `</tool_call>` after the call's own `</function>`, found by walking
     its parameters with param_end, so a value may contain either tag.  -1: not complete yet.  A body that is not in
@@ -1779,6 +1813,9 @@ def call_end(text: str, final: bool = False, hold: bool = True, names=None) -> i
         rest = text[pos:]
         s = rest.lstrip()
         pos += len(rest) - len(s)
+        if names and s.startswith(PARAM_END):
+            pos += len(PARAM_END)
+            continue
         # #6032 R2-R5 (recover, the tool's names known): every opener as parse_tool_call reads it - a damaged one, an
         # element, the colon form, one cut before its `>` - so the walk never runs one call's end into the next call
         got = opener_at(s, set(names) - seen, final) if names and not s.startswith(FUNC_END) else None
@@ -1800,6 +1837,12 @@ def call_end(text: str, final: bool = False, hold: bool = True, names=None) -> i
             pos = gt + 1 + end + close_len(text[gt + 1:], end)
         elif got is not None:                                 # #6032 R2 / R4 / R5: any opener, an element too
             pname, length, _ = got
+            wrap = _is_undeclared_wrapper(text[pos + length:], pname, names, set(names) - seen, final=final)
+            if wrap == "pending":
+                return -1
+            if wrap is True:
+                pos += length
+                continue
             closer = "</%s>" % pname if pname and s.startswith("<%s>" % pname) else None
             end = param_end(text[pos + length:], final, pname, hold, allow_reopen=True,
                             names=set(names) - seen - {pname}, closer=closer)
@@ -1813,7 +1856,8 @@ def call_end(text: str, final: bool = False, hold: bool = True, names=None) -> i
             if s.startswith(CALL_END):
                 return pos + len(FUNC_END) + len(rest) - len(s)
             return -1 if CALL_END.startswith(s) else text.find(CALL_END, pos)
-        elif not s or "<parameter=".startswith(s) or FUNC_END.startswith(s):
+        elif not s or "<parameter=".startswith(s) or FUNC_END.startswith(s) or (
+                not final and names and PARAM_END.startswith(s)):
             return -1
         else:
             return text.find(CALL_END, pos)
@@ -2215,6 +2259,9 @@ def parse_tool_call(body: str, schema: dict | None = None, notes: list | None = 
         # counts (opener_at); anything else is skipped to the next `<parameter=`, as before
         unset = {n for n in props if n not in args} if recover else None
         s = rest.lstrip()
+        if recover and s.startswith(PARAM_END):
+            rest = s[len(PARAM_END):]
+            continue
         got = opener_at(s, unset, final=True) if (recover and not s.startswith(PARAM_START)) else None
         if got is None:
             if "<parameter=" not in rest:
@@ -2226,6 +2273,9 @@ def parse_tool_call(body: str, schema: dict | None = None, notes: list | None = 
                 got = (param_name(rest[len(PARAM_START):rest.index(">")], props), rest.index(">") + 1, None)
             s = rest
         pname, length, inline = got
+        if recover and inline is None and _is_undeclared_wrapper(s[length:], pname, props, unset, final=True) is True:
+            rest = s[length:]
+            continue
         openers += 1
         dropped += pname is None
         closer = "</%s>" % pname if recover and pname and s.startswith("<%s>" % pname) else None   # #6032 R4: an element
@@ -3128,6 +3178,9 @@ class OutputParser:
                 stripped = rest.lstrip()
                 self.sp += len(rest) - len(stripped)
                 got = None
+                if self.recover and stripped.startswith(PARAM_END):
+                    self.sp += len(PARAM_END)
+                    continue
                 if self.recover and stripped.startswith("{") and not self.sset:
                     # #6022: `<function=T>{"k": v}</function>`: the JSON object is the call's arguments (as parse_tool_call reads it), held until whole
                     props = ((self.schemas.get(self.scall.name) or {}).get("parameters") or {}).get("properties") or {}
@@ -3174,6 +3227,14 @@ class OutputParser:
                             return out
                         got = (param_name(stripped[11:b], self.sdeclared), b + 1, None)  # #6032 R1: as parse_tool_call names it
                     pname, length, inline = got
+                    if self.recover and inline is None:
+                        wrap = _is_undeclared_wrapper(stripped[length:], pname, self.sdeclared,
+                                                      set(self.sdeclared) - self.sset, final=self._final)
+                        if wrap == "pending":
+                            return out
+                        if wrap is True:
+                            self.sp += length
+                            continue
                     self.sp += length
                     self.sraw_pname = pname
                     self.spname = pname

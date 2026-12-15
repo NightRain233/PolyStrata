@@ -1350,6 +1350,22 @@ class ToolCallRecoverySwitch(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 tool_call_recovery_setting({"tool_call_recovery": bad})
 
+    def test_model_settings_preserves_tool_call_recovery_default_true(self):
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "x", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        self.assertIs(model_settings({})["tool_call_recovery"], True)
+        self.assertIs(model_settings({"tool_call_recovery": True})["tool_call_recovery"], True)
+        self.assertIs(model_settings({"tool_call_recovery": False})["tool_call_recovery"], False)
+        for bad in ("yes", "false", 0, 1, None):
+            with self.assertRaises(ValueError):
+                model_settings({"tool_call_recovery": bad})
+        svc.apply_settings(model_settings({}))
+        self.assertIs(svc.tool_call_recovery, True)
+        svc.apply_settings(model_settings({"tool_call_recovery": False}))
+        self.assertIs(svc.tool_call_recovery, False)
+        svc.apply_settings(model_settings({}))
+        self.assertIs(svc.tool_call_recovery, True)
+
     def test_a_fresh_service_reads_the_call_without_being_told(self):
         tok = ByteTokenizer()
         script = "</think>\n\n<function=write>\n" + ToolCallRecovery.PARAMS

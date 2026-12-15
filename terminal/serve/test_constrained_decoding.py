@@ -38,7 +38,9 @@ from serve.replicas import ReplicaEngine  # noqa: E402
 from serve.server import (  # noqa: E402
     GRAMMAR_BAN_KEY,
     GRAMMAR_KEY,
+    GRAMMAR_REPLAY_KEY,
     GRAMMAR_SPEC_KEY,
+    GRAMMAR_TOOL_KEY,
     GRAMMAR_TRIG_KEY,
     REASONING_WRAP_UP,
     ByteTokenizer,
@@ -81,11 +83,13 @@ class GrammarMockEngine:
     """In-process engine stub advertising `grammar=1` and recording GSTOP / GCOMP / GEN sampling keys."""
 
     def __init__(self, tok, script: str | list[str], *, max_context: int = 16384, grammar: int = 1,
-                 fail_reason: str | None = None, compile_ms: float = 4.2, stop_token: str = "<|im_end|>",
-                 multi_pass_fn=None):
+                 grammar_tool: int | None = None, fail_reason: str | None = None, compile_ms: float = 4.2,
+                 stop_token: str = "<|im_end|>", multi_pass_fn=None):
         self.tok = tok
         self.max_context = max_context
         self.info = {"grammar": grammar, "engine": "0.1.66"} if grammar is not None else {"engine": "0.1.66"}
+        if grammar_tool is not None:
+            self.info["grammar_tool"] = grammar_tool
         self.gen = 1
         self.fail_reason = fail_reason
         self.compile_ms = compile_ms
@@ -144,6 +148,8 @@ class GrammarMockEngine:
             "grammar": s.get(GRAMMAR_KEY),
             "gtrig": s.get(GRAMMAR_TRIG_KEY),
             "gban": s.get(GRAMMAR_BAN_KEY),
+            "gtool": s.get(GRAMMAR_TOOL_KEY),
+            "greplay": s.get(GRAMMAR_REPLAY_KEY),
             "spec": s.get(GRAMMAR_SPEC_KEY),
             "keys": StrataEngine.sampling_keys(s),
         })
@@ -201,7 +207,7 @@ def _parse_responses_sse(raw: str) -> list[dict]:
 
 # ---------------------------------------------------------------------------------------------- fake engine script
 FAKE_GRAMMAR_ENGINE = r"""
-import json, os, sys, threading, time
+import json, os, select, sys, threading, time
 
 args = sys.argv[1:]
 log_path = args[args.index("--log") + 1]
@@ -209,6 +215,7 @@ slots = int(args[args.index("--batch") + 1]) if "--batch" in args else 0
 miss_once_file = args[args.index("--miss-once") + 1] if "--miss-once" in args else ""
 hang_gstop = "--hang-gstop" in args
 hang_gcomp = "--hang-gcomp" in args
+replay_fail_on_greplay = "--replay-fail-on-greplay" in args
 step_s = float(args[args.index("--step") + 1]) if "--step" in args else 0.0
 reply_text = args[args.index("--reply") + 1] if "--reply" in args else '{"ok":true}'
 reply_toks = list(reply_text.encode("utf-8")) + [257]
@@ -226,7 +233,12 @@ def note(msg):
     log.write(msg + "\n")
     log.flush()
 
-info = "INFO engine=0.1.66 grammar=1" + (f" batch_slots={slots}" if slots else "")
+info = (
+    "INFO engine=0.1.66 grammar=1"
+    + (" grammar_tool=1" if "--grammar-tool" in args else "")
+    + (" slot_cache=1" if "--slot-cache" in args else "")
+    + (f" batch_slots={slots}" if slots else "")
+)
 emit(info)
 emit("READY 4096 stop")
 
@@ -332,9 +344,13 @@ while True:
         max_new = int(parts[1])
         kv = parse_kv(parts[2:-1])
         gid = kv.get("grammar")
-        note(f"GEN grammar={gid} gtrig={kv.get('gtrig')} gban={kv.get('gban')}")
+        extra_kv = (f" gtool={kv['gtool']}" if "gtool" in kv else "") + (f" greplay={kv['greplay']}" if "greplay" in kv else "")
+        note(f"GEN grammar={gid} gtrig={kv.get('gtrig')} gban={kv.get('gban')}{extra_kv}")
         if gid and (check_miss_once(gid) or gid not in grammars):
             emit(f"ERR grammar_miss {gid}")
+            continue
+        if gid and replay_fail_on_greplay and "greplay" in kv:
+            emit("ERR grammar_replay_failed invalid replay")
             continue
         stop_ev.clear()
         out = 0
@@ -349,16 +365,34 @@ while True:
                 fin = "stop"
                 break
             if step_s:
-                time.sleep(step_s)
+                step_end = time.monotonic() + step_s
+                while time.monotonic() < step_end:
+                    rem_t = max(0.0, step_end - time.monotonic())
+                    if sys.platform != "win32":
+                        r_ready, _, _ = select.select([stdin], [], [], min(0.01, rem_t))
+                        if r_ready:
+                            ctrl = stdin.readline().decode("utf-8", "replace").strip()
+                            if ctrl == "STOP":
+                                stop_ev.set()
+                                break
+                    else:
+                        time.sleep(min(0.01, rem_t))
+                if stop_ev.is_set():
+                    fin = "cancel"
+                    break
         emit(f"DONE {out} 4 1.0 2.0 {fin} 0 0 0")
     elif cmd == "BGEN":
         slot = int(parts[1])
         max_new = int(parts[2])
         kv = parse_kv(parts[3:-1])
         gid = kv.get("grammar")
-        note(f"BGEN slot={slot} grammar={gid} gtrig={kv.get('gtrig')} gban={kv.get('gban')}")
+        extra_kv = (f" gtool={kv['gtool']}" if "gtool" in kv else "") + (f" greplay={kv['greplay']}" if "greplay" in kv else "")
+        note(f"BGEN slot={slot} grammar={gid} gtrig={kv.get('gtrig')} gban={kv.get('gban')}{extra_kv}")
         if gid and (check_miss_once(gid) or gid not in grammars):
             emit(f"ERR grammar_miss {gid}")
+            continue
+        if gid and replay_fail_on_greplay and "greplay" in kv:
+            emit("ERR grammar_replay_failed invalid replay")
             continue
         toks = list(reply_toks[:max_new])
         if not toks:
@@ -582,6 +616,7 @@ class ConstrainedDecodingHTTPTests(unittest.TestCase):
             "method": "constrained_decoding",
             "constrained_decoding": True,
             "stream_buffered": False,
+            "tool_call_grammar": False,
         })
 
         # Env kill switch disables constrained decoding immediately (0 / false / off / no)
@@ -593,6 +628,7 @@ class ConstrainedDecodingHTTPTests(unittest.TestCase):
                     "method": "prompt_and_validate",
                     "constrained_decoding": False,
                     "stream_buffered": True,
+                    "tool_call_grammar": False,
                 })
 
         # grammar=0 and absent grammar report prompt_and_validate
@@ -1655,6 +1691,715 @@ class StrataEngineSubprocessProtocolTests(unittest.TestCase):
         finally:
             rep_solo.run_locks[1].release()
             rep_solo.run_locks[0].release()
+
+
+class ToolGrammarTokenizer(ThinkTokenizer):
+    """ByteTokenizer with <think>, </think>, <tool_call>, and </tool_call> as distinct single tokens."""
+    SPECIALS = ThinkTokenizer.SPECIALS + ["<tool_call>", "</tool_call>"]
+    ALWAYS = ThinkTokenizer.ALWAYS + ("<tool_call>", "</tool_call>")
+
+
+class ToolCallGrammarTests(unittest.TestCase):
+    """Step 2: token-triggered Qwen XML tool-call structural_tag grammar, solo GEN, promotion greplay, and fallbacks."""
+
+    def _start_http(self, eng, tok=None):
+        tok = tok or ToolGrammarTokenizer()
+        svc = Service(eng, tok, ChatTemplate(Path(__file__).parent / "chat_template.jinja"))
+        httpd = serve(svc, port=0)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        return svc, f"http://127.0.0.1:{httpd.server_address[1]}"
+
+    def _write_fake_engine(self, tmp: Path) -> Path:
+        script = tmp / "fake_grammar_engine.py"
+        script.write_text(FAKE_GRAMMAR_ENGINE, encoding="utf-8")
+        return script
+
+    def _start_subproc_engine(self, script: Path, log_file: Path, *, batch: int = 0,
+                              miss_once: Path | None = None, step: float = 0.0, reply: str = "hello",
+                              extra_args: list[str] | None = None) -> StrataEngine:
+        import serve.server as server
+        args = ["--log", str(log_file), "--reply", reply]
+        if batch:
+            args += ["--batch", str(batch)]
+        if miss_once is not None:
+            args += ["--miss-once", str(miss_once)]
+        if step:
+            args += ["--step", str(step)]
+        if extra_args:
+            args += list(extra_args)
+        patcher = mock.patch.object(
+            server.subprocess,
+            "Popen",
+            lambda cmd, **kw: _REAL_POPEN([sys.executable, str(script), *cmd[1:]], **kw),
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        eng = StrataEngine("strata-poly", args)
+        self.addCleanup(eng.close)
+        return eng
+
+    def test_build_qwen_tool_call_structural_tag_sanitization_and_shapes(self):
+        tools = [
+            {
+                "name": "bash",
+                "parameters": {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "title": "BashArgs",
+                    "description": "Run a shell command",
+                    "type": "object",
+                    "minProperties": 3,
+                    "maxProperties": 5,
+                    "properties": {
+                        "command": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 65536,
+                            "format": "uri",
+                            "pattern": "^[a-z]+$",
+                            "description": "Command line",
+                            "default": "ls",
+                            "examples": ["ls -la"],
+                        },
+                        "timeout": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 600,
+                            "multipleOf": 1,
+                        },
+                        "tags": {
+                            "type": "array",
+                            "items": {"type": "string", "maxLength": 128},
+                            "minItems": 1,
+                            "maxItems": 10,
+                            "uniqueItems": True,
+                        },
+                    },
+                    "required": ["command", "ghost_missing_prop"],
+                },
+            },
+            # Property names that match stripped JSON Schema metadata keywords MUST be preserved!
+            {
+                "name": "create_issue",
+                "parameters": {
+                    "properties": {
+                        "title": {"type": "string", "title": "Issue title", "description": "Short title"},
+                        "description": {"type": "string", "description": "Body markdown", "maxLength": 10000},
+                        "format": {"type": "string", "format": "hostname", "default": "md"},
+                        "default": {"type": "boolean", "readOnly": False, "deprecated": True},
+                        "pattern": {"type": "string", "pattern": "^\\w+$"},
+                        "minProperties": {"type": "integer", "minimum": 0},
+                        "maxProperties": {"type": "integer", "maximum": 10},
+                    },
+                    "required": ["title", "description"],
+                },
+            },
+            # 0-arg tools -> regex whitespace format
+            {"name": "noop_empty", "parameters": {}},
+            {"name": "noop_obj", "parameters": {"type": "object", "properties": {}}},
+            # Explicit additionalProperties: True must be preserved
+            {
+                "name": "flex",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"id": {"type": "string"}},
+                    "additionalProperties": True,
+                },
+            },
+            # Duplicate tool name -> deduplicated (first wins)
+            {"name": "bash", "parameters": {"type": "object", "properties": {"other": {"type": "string"}}}},
+        ]
+        built = structured.build_qwen_tool_call_structural_tag(tools)
+        self.assertIsNotNone(built)
+        gid, payload = built
+        self.assertEqual(gid, hashlib.sha256(f"structural_tag:0:{payload}".encode("utf-8")).hexdigest()[:16])
+        self.assertEqual(structured.build_qwen_tool_call_structural_tag(tools), built)
+
+        doc = json.loads(payload)
+        self.assertEqual(doc["type"], "structural_tag")
+        seq = doc["format"]
+        self.assertEqual(seq["type"], "sequence")
+        self.assertEqual(seq["elements"][0], {"type": "regex", "pattern": "[ \\t\\r\\n]{0,8}"})
+        self.assertEqual(seq["elements"][2], {"type": "regex", "pattern": "[ \\t\\r\\n]{0,8}"})
+        or_node = seq["elements"][1]
+        self.assertEqual(or_node["type"], "or")
+        by_begin = {el["begin"]: el for el in or_node["elements"]}
+        self.assertEqual(len(or_node["elements"]), 5)  # duplicate bash dropped
+
+        # bash: stripped keywords, additionalProperties=False added, required filtered
+        bash_tag = by_begin["<function=bash>"]
+        self.assertEqual(bash_tag["end"], "</function>")
+        bash_fmt = bash_tag["content"]
+        self.assertEqual(bash_fmt["type"], "qwen_xml_parameter")
+        self.assertIs(bash_fmt["any_order"], True)
+        self.assertEqual(bash_fmt["max_whitespace_cnt"], 16)
+        bash_schema = bash_fmt["json_schema"]
+        self.assertIs(bash_schema["additionalProperties"], False)
+        self.assertEqual(bash_schema["required"], ["command"])
+        for stripped in ("$schema", "title", "description", "minProperties", "maxProperties"):
+            self.assertNotIn(stripped, bash_schema)
+        self.assertEqual(bash_schema["properties"]["command"], {"type": "string"})
+        self.assertEqual(bash_schema["properties"]["timeout"], {"type": "integer"})
+        self.assertEqual(bash_schema["properties"]["tags"], {"type": "array", "items": {"type": "string"}})
+
+        # create_issue: property names matching stripped keywords are preserved while inner metadata is stripped
+        issue_schema = by_begin["<function=create_issue>"]["content"]["json_schema"]
+        self.assertEqual(issue_schema["type"], "object")
+        self.assertIs(issue_schema["additionalProperties"], False)
+        self.assertEqual(
+            set(issue_schema["properties"]),
+            {"title", "description", "format", "default", "pattern", "minProperties", "maxProperties"},
+        )
+        self.assertEqual(issue_schema["properties"]["title"], {"type": "string"})
+        self.assertEqual(issue_schema["properties"]["description"], {"type": "string"})
+        self.assertEqual(issue_schema["properties"]["format"], {"type": "string"})
+        self.assertEqual(issue_schema["properties"]["default"], {"type": "boolean"})
+        self.assertEqual(issue_schema["properties"]["pattern"], {"type": "string"})
+        self.assertEqual(issue_schema["properties"]["minProperties"], {"type": "integer"})
+        self.assertEqual(issue_schema["properties"]["maxProperties"], {"type": "integer"})
+
+        # 0-arg tools use regex whitespace
+        self.assertEqual(by_begin["<function=noop_empty>"]["content"], {"type": "regex", "pattern": "[ \\t\\r\\n]{0,8}"})
+        self.assertEqual(by_begin["<function=noop_obj>"]["content"], {"type": "regex", "pattern": "[ \\t\\r\\n]{0,8}"})
+
+        # flex preserves explicit additionalProperties: True
+        self.assertIs(by_begin["<function=flex>"]["content"]["json_schema"]["additionalProperties"], True)
+
+        # Invalid inputs return None cleanly
+        for bad in (
+            None, [], {}, ["not-a-dict"],
+            [{"name": ""}],
+            [{"name": "bad<name"}],
+            [{"name": "bad>name"}],
+            [{"name": "bad\nname"}],
+            [{"name": "remote", "parameters": {"type": "object", "properties": {"a": {"$ref": "https://example.com/a.json"}}}}],
+        ):
+            self.assertIsNone(structured.build_qwen_tool_call_structural_tag(bad), bad)
+
+    def test_replica_engine_info_downgrades_grammar_tool_and_falls_back_gracefully(self):
+        tok = ToolGrammarTokenizer()
+        r0 = GrammarMockEngine(tok, "hello", grammar=1, grammar_tool=1)
+        r1 = GrammarMockEngine(tok, "hello", grammar=1, grammar_tool=0)
+        rep_mixed = ReplicaEngine([r0, r1])
+        self.assertEqual(rep_mixed.info.get("grammar"), 1)
+        self.assertEqual(rep_mixed.info.get("grammar_tool"), 0)
+
+        r1_ok = GrammarMockEngine(tok, "hello", grammar=1, grammar_tool=1)
+        rep_all = ReplicaEngine([r0, r1_ok])
+        self.assertEqual(rep_all.info.get("grammar_tool"), 1)
+
+        # Direct ReplicaEngine.generate on a structural_tag spec falls back gracefully if replica lacks grammar_tool
+        r_no_tool = GrammarMockEngine(tok, "hello", grammar=1, grammar_tool=0)
+        r_no_tool2 = GrammarMockEngine(tok, "hello", grammar=1, grammar_tool=0)
+        rep_fb = ReplicaEngine([r_no_tool, r_no_tool2])
+        gid, payload = structured.build_qwen_tool_call_structural_tag([
+            {"name": "bash", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}},
+        ])
+        sampling = {
+            GRAMMAR_KEY: gid,
+            GRAMMAR_SPEC_KEY: (gid, "structural_tag", False, payload),
+            GRAMMAR_TOOL_KEY: "260:261",
+            GRAMMAR_REPLAY_KEY: 2,
+        }
+        out = list(rep_fb.generate([1, 2, 3], 16, sampling, threading.Event()))
+        self.assertTrue(out)
+        used = r_no_tool if r_no_tool.gen_calls else r_no_tool2
+        self.assertIsNone(used.gen_calls[0]["grammar"])
+        self.assertIsNone(used.gen_calls[0]["gtool"])
+        self.assertIsNone(used.gen_calls[0]["greplay"])
+
+    def test_supports_tool_call_grammar_and_v1_status_and_kill_switch(self):
+        tok = ToolGrammarTokenizer()
+        eng = GrammarMockEngine(tok, "hi", grammar=1, grammar_tool=1)
+        svc, base = self._start_http(eng, tok)
+        self.assertTrue(svc.supports_tool_call_grammar())
+        st, body = _http_request(base, "/v1/status")
+        self.assertEqual(st, 200)
+        self.assertIs(body["structured_output"]["tool_call_grammar"], True)
+
+        with mock.patch.dict(os.environ, {"STRATA_TOOL_CALL_GRAMMAR": "0"}):
+            self.assertFalse(svc.supports_tool_call_grammar())
+            st, body = _http_request(base, "/v1/status")
+            self.assertEqual(st, 200)
+            self.assertIs(body["structured_output"]["tool_call_grammar"], False)
+
+        # Missing grammar_tool=1 -> False
+        eng_no = GrammarMockEngine(tok, "hi", grammar=1)
+        svc_no = Service(eng_no, tok, ChatTemplate(Path(__file__).parent / "chat_template.jinja"))
+        self.assertFalse(svc_no.supports_tool_call_grammar())
+
+        # Multi-token <tool_call> (ThinkTokenizer without <tool_call> special) -> False
+        svc_mt = Service(eng, ThinkTokenizer(), ChatTemplate(Path(__file__).parent / "chat_template.jinja"))
+        self.assertFalse(svc_mt.supports_tool_call_grammar())
+
+        # Non-function format (Inkling) -> False
+        ink_tok = FullInklingTokens()
+        svc_ink = Service(GrammarMockEngine(ink_tok, "hi", grammar=1, grammar_tool=1), ink_tok, inkling_template())
+        self.assertFalse(svc_ink.supports_tool_call_grammar())
+
+    def test_openai_responses_anthropic_compile_structural_tag_and_parse_tool_calls(self):
+        tok = ToolGrammarTokenizer()
+        open_id = tok.encode("<tool_call>", parse_special=True)[0]
+        close_id = tok.encode("</tool_call>", parse_special=True)[0]
+        think_end = tok.encode("</think>", parse_special=True)[0]
+        want_gtool = f"{open_id}:{close_id}"
+        tool_reply = (
+            "plan</think>\n\n"
+            "<tool_call>\n"
+            "<function=exec_command>\n"
+            "<parameter=cmd>\necho hi\n</parameter>\n"
+            "</function>\n"
+            "</tool_call>"
+        )
+
+        # 1) OpenAI /v1/chat/completions (with history-only tool to verify #4663 inclusion)
+        eng = GrammarMockEngine(tok, tool_reply, grammar=1, grammar_tool=1)
+        _, base = self._start_http(eng, tok)
+        st, body = _http_request(base, "/v1/chat/completions", {
+            "model": "x",
+            "max_tokens": 128,
+            "tools": EXEC_TOOL,
+            "messages": [
+                {"role": "user", "content": "earlier"},
+                {"role": "assistant", "content": None, "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "legacy_tool", "arguments": "{}"}},
+                ]},
+                {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+                {"role": "user", "content": "run echo hi"},
+            ],
+        })
+        self.assertEqual(st, 200, body)
+        self.assertEqual(body["choices"][0]["finish_reason"], "tool_calls")
+        tc = body["choices"][0]["message"]["tool_calls"][0]
+        self.assertEqual(tc["function"]["name"], "exec_command")
+        self.assertEqual(json.loads(tc["function"]["arguments"]), {"cmd": "echo hi"})
+        self.assertEqual(len(eng.gcomp_calls), 1)
+        gid, kind, strict, payload = eng.gcomp_calls[0]
+        self.assertEqual(kind, "structural_tag")
+        self.assertFalse(strict)
+        compiled_doc = json.loads(payload)
+        compiled_tools = {el["begin"]: el for el in compiled_doc["format"]["elements"][1]["elements"]}
+        self.assertIn("<function=exec_command>", compiled_tools)
+        self.assertIn("<function=legacy_tool>", compiled_tools)
+        self.assertIs(compiled_tools["<function=legacy_tool>"]["content"]["json_schema"]["additionalProperties"], True)
+        self.assertEqual(eng.gen_calls[0]["grammar"], gid)
+        self.assertEqual(eng.gen_calls[0]["gtool"], want_gtool)
+        self.assertEqual(eng.gen_calls[0]["gtrig"], str(think_end))
+        self.assertIn(f"gtool={want_gtool}", eng.gen_calls[0]["keys"])
+
+        # 2) OpenAI /v1/responses
+        eng_r = GrammarMockEngine(tok, tool_reply, grammar=1, grammar_tool=1)
+        _, base_r = self._start_http(eng_r, tok)
+        st_r, body_r = _http_request(base_r, "/v1/responses", {
+            "model": "x",
+            "max_output_tokens": 128,
+            "tools": [{"type": "function", "name": "exec_command", "description": "Run.",
+                       "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}, "required": ["cmd"]}}],
+            "input": "run echo hi",
+        })
+        self.assertEqual(st_r, 200, body_r)
+        fn_items = [it for it in body_r["output"] if it.get("type") == "function_call"]
+        self.assertEqual(len(fn_items), 1, body_r)
+        self.assertEqual(fn_items[0]["name"], "exec_command")
+        self.assertEqual(json.loads(fn_items[0]["arguments"]), {"cmd": "echo hi"})
+        self.assertEqual(eng_r.gcomp_calls[0][1], "structural_tag")
+        self.assertEqual(eng_r.gen_calls[0]["gtool"], want_gtool)
+
+        # 3) Anthropic /v1/messages
+        eng_a = GrammarMockEngine(tok, tool_reply, grammar=1, grammar_tool=1)
+        _, base_a = self._start_http(eng_a, tok)
+        st_a, body_a = _http_request(base_a, "/v1/messages", {
+            "model": "x",
+            "max_tokens": 128,
+            "tools": [{"name": "exec_command", "description": "Run.",
+                       "input_schema": {"type": "object", "properties": {"cmd": {"type": "string"}}, "required": ["cmd"]}}],
+            "messages": [{"role": "user", "content": "run echo hi"}],
+        })
+        self.assertEqual(st_a, 200, body_a)
+        tool_blocks = [b for b in body_a["content"] if b.get("type") == "tool_use"]
+        self.assertEqual(len(tool_blocks), 1, body_a)
+        self.assertEqual(tool_blocks[0]["name"], "exec_command")
+        self.assertEqual(tool_blocks[0]["input"], {"cmd": "echo hi"})
+        self.assertEqual(eng_a.gcomp_calls[0][1], "structural_tag")
+        self.assertEqual(eng_a.gen_calls[0]["gtool"], want_gtool)
+
+    def test_forced_tool_choice_sends_greplay_for_required_and_named(self):
+        tok = ToolGrammarTokenizer()
+        two_tools = EXEC_TOOL + [{
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},
+            },
+        }]
+
+        # 1) thinking=False + tool_choice="required" (multi-tool -> "<tool_call>\n")
+        eng1 = GrammarMockEngine(
+            tok, "<function=exec_command>\n<parameter=cmd>\nls\n</parameter>\n</function>\n</tool_call>",
+            grammar=1, grammar_tool=1,
+        )
+        _, base1 = self._start_http(eng1, tok)
+        st1, b1 = _http_request(base1, "/v1/chat/completions", {
+            "model": "x", "max_tokens": 128, "reasoning_effort": "none",
+            "tools": two_tools, "tool_choice": "required",
+            "messages": [{"role": "user", "content": "list files"}],
+        })
+        self.assertEqual(st1, 200, b1)
+        self.assertEqual(b1["choices"][0]["finish_reason"], "tool_calls")
+        want_req_replay = len(tok.encode("<tool_call>\n", parse_special=True))
+        self.assertIsNone(eng1.gen_calls[0]["gtrig"])
+        self.assertEqual(eng1.gen_calls[0]["greplay"], want_req_replay)
+        self.assertIn(f"greplay={want_req_replay}", eng1.gen_calls[0]["keys"])
+
+        # 2) thinking=False + named tool_choice -> "<tool_call>\n<function=exec_command>\n"
+        eng2 = GrammarMockEngine(
+            tok, "<parameter=cmd>\npwd\n</parameter>\n</function>\n</tool_call>",
+            grammar=1, grammar_tool=1,
+        )
+        _, base2 = self._start_http(eng2, tok)
+        st2, b2 = _http_request(base2, "/v1/chat/completions", {
+            "model": "x", "max_tokens": 128, "reasoning_effort": "none",
+            "tools": two_tools, "tool_choice": {"type": "function", "function": {"name": "exec_command"}},
+            "messages": [{"role": "user", "content": "pwd"}],
+        })
+        self.assertEqual(st2, 200, b2)
+        self.assertEqual(json.loads(b2["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"]), {"cmd": "pwd"})
+        want_named_replay = len(tok.encode("<tool_call>\n<function=exec_command>\n", parse_special=True))
+        self.assertIsNone(eng2.gen_calls[0]["gtrig"])
+        self.assertEqual(eng2.gen_calls[0]["greplay"], want_named_replay)
+
+        # 3) thinking=True + named tool_choice -> Pass 1 has gtrig (no greplay); Pass 2 has gtrig=None + greplay!
+        eng3 = GrammarMockEngine(
+            tok,
+            ["thinking...</think>", "<parameter=cmd>\nwhoami\n</parameter>\n</function>\n</tool_call>"],
+            grammar=1, grammar_tool=1,
+        )
+        _, base3 = self._start_http(eng3, tok)
+        st3, b3 = _http_request(base3, "/v1/chat/completions", {
+            "model": "x", "max_tokens": 128,
+            "tools": two_tools, "tool_choice": {"type": "function", "function": {"name": "exec_command"}},
+            "messages": [{"role": "user", "content": "whoami"}],
+        })
+        self.assertEqual(st3, 200, b3)
+        self.assertEqual(json.loads(b3["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"]), {"cmd": "whoami"})
+        self.assertEqual(len(eng3.gen_calls), 2)
+        self.assertIsNotNone(eng3.gen_calls[0]["gtrig"])
+        self.assertIsNone(eng3.gen_calls[0]["greplay"])
+        self.assertIsNone(eng3.gen_calls[1]["gtrig"])
+        self.assertEqual(eng3.gen_calls[1]["greplay"], want_named_replay)
+
+    def test_compile_failure_deferred_undeclared_and_untrusted_client_keys(self):
+        tok = ToolGrammarTokenizer()
+        tool_reply = "</think>\n\n<tool_call>\n<function=exec_command>\n<parameter=cmd>\nok\n</parameter>\n</function>\n</tool_call>"
+
+        # 1) Compile failure (GCOMP_ERR) gracefully falls back to unconstrained HTTP 200
+        eng_fail = GrammarMockEngine(tok, tool_reply, grammar=1, grammar_tool=1, fail_reason="unsupported schema")
+        _, base_fail = self._start_http(eng_fail, tok)
+        st, body = _http_request(base_fail, "/v1/chat/completions", {
+            "model": "x", "max_tokens": 128, "tools": EXEC_TOOL,
+            "messages": [{"role": "user", "content": "hi"}],
+        })
+        self.assertEqual(st, 200, body)
+        self.assertEqual(body["choices"][0]["finish_reason"], "tool_calls")
+        self.assertIsNone(eng_fail.gen_calls[0]["grammar"])
+        self.assertIsNone(eng_fail.gen_calls[0]["gtool"])
+
+        # 2) Anthropic deferred tool skips tool-call grammar cleanly
+        eng_def = GrammarMockEngine(tok, tool_reply, grammar=1, grammar_tool=1)
+        _, base_def = self._start_http(eng_def, tok)
+        st_d, body_d = _http_request(base_def, "/v1/messages", {
+            "model": "x", "max_tokens": 128,
+            "tools": [{"name": "exec_command", "defer_loading": True,
+                       "input_schema": {"type": "object", "properties": {"cmd": {"type": "string"}}}}],
+            "messages": [{"role": "user", "content": "hi"}],
+        })
+        self.assertEqual(st_d, 200, body_d)
+        self.assertEqual(eng_def.gcomp_calls, [])
+        self.assertIsNone(eng_def.gen_calls[0]["grammar"])
+
+        # 3) undeclared_tool_calls="call" skips tool-call grammar cleanly
+        eng_und = GrammarMockEngine(tok, tool_reply, grammar=1, grammar_tool=1)
+        svc_und, base_und = self._start_http(eng_und, tok)
+        svc_und.undeclared_tool_calls = "call"
+        st_u, body_u = _http_request(base_und, "/v1/chat/completions", {
+            "model": "x", "max_tokens": 128, "tools": EXEC_TOOL,
+            "messages": [{"role": "user", "content": "hi"}],
+        })
+        self.assertEqual(st_u, 200, body_u)
+        self.assertEqual(eng_und.gcomp_calls, [])
+        self.assertIsNone(eng_und.gen_calls[0]["grammar"])
+
+        # 4) Untrusted client _strata_gtool / _strata_greplay stripped at all 3 HTTP boundaries
+        eng_s = GrammarMockEngine(tok, "</think>\n\nhello", grammar=1, grammar_tool=1)
+        _, base_s = self._start_http(eng_s, tok)
+        spoof = {GRAMMAR_TOOL_KEY: "99:100", GRAMMAR_REPLAY_KEY: 5, GRAMMAR_KEY: "deadbeef"}
+        for path, payload in (
+            ("/v1/chat/completions", {"model": "x", "max_tokens": 32, "messages": [{"role": "user", "content": "hi"}], **spoof}),
+            ("/v1/responses", {"model": "x", "max_output_tokens": 32, "input": "hi", **spoof}),
+            ("/v1/messages", {"model": "x", "max_tokens": 32, "messages": [{"role": "user", "content": "hi"}], **spoof}),
+        ):
+            st_s, b_s = _http_request(base_s, path, payload)
+            self.assertEqual(st_s, 200, (path, b_s))
+            last_call = eng_s.gen_calls[-1]
+            self.assertIsNone(last_call["grammar"], path)
+            self.assertIsNone(last_call["gtool"], path)
+            self.assertIsNone(last_call["greplay"], path)
+
+    def test_batch_engine_tool_grammar_uses_solo_gen_retries_grammar_miss_and_promotes_with_greplay(self):
+        tok = ToolGrammarTokenizer()
+        open_id = tok.encode("<tool_call>", parse_special=True)[0]
+        close_id = tok.encode("</tool_call>", parse_special=True)[0]
+        gtool = f"{open_id}:{close_id}"
+        gid, payload = structured.build_qwen_tool_call_structural_tag([
+            {"name": "exec_command", "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}}},
+        ])
+        spec = (gid, "structural_tag", False, payload)
+
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            script = self._write_fake_engine(tmp)
+
+            # A + B: Solo GEN on --batch 2 engine + transparent grammar_miss retry on solo GEN
+            log_solo = tmp / "solo.log"
+            miss_file = tmp / "miss.txt"
+            eng = self._start_subproc_engine(
+                script, log_solo, batch=2, miss_once=miss_file,
+                reply="hello world", extra_args=["--grammar-tool"],
+            )
+            self.assertEqual(eng.info.get("grammar_tool"), 1)
+            ok, err, _ = eng.compile_grammar(*spec, stop_ids={257})
+            self.assertTrue(ok, err)
+            miss_file.write_text(gid, encoding="utf-8")
+
+            sampling = {GRAMMAR_KEY: gid, GRAMMAR_SPEC_KEY: spec, GRAMMAR_TOOL_KEY: gtool}
+            out = [t for t in eng.generate([1, 2, 3, 4], 32, sampling, threading.Event()) if t is not None]
+            self.assertEqual(bytes(t for t in out if t < 256).decode("utf-8"), "hello world")
+
+            lines = log_solo.read_text(encoding="utf-8").splitlines()
+            gen_lines = [ln for ln in lines if ln.startswith("GEN ")]
+            bgen_lines = [ln for ln in lines if ln.startswith("BGEN ")]
+            gcomp_lines = [ln for ln in lines if ln.startswith("GCOMP ")]
+            self.assertEqual(bgen_lines, [], lines)  # tool grammar stayed on solo GEN, NOT forced to BGEN!
+            self.assertEqual(len(gen_lines), 2, lines)  # 1 grammar_miss + 1 retry
+            self.assertEqual(len(gcomp_lines), 2, lines)  # initial compile + recompile on miss
+            self.assertIn(f"gtool={gtool}", gen_lines[0])
+            self.assertNotIn("greplay=", gen_lines[0])
+
+            # C: Concurrent request interrupts slow solo GEN -> promotes to BGEN with greplay=<len(out)>!
+            log_prom = tmp / "promote.log"
+            eng2 = self._start_subproc_engine(
+                script, log_prom, batch=2, step=0.04,
+                reply="0123456789abcdefghij", extra_args=["--grammar-tool"],
+            )
+            ok2, err2, _ = eng2.compile_grammar(*spec, stop_ids={257})
+            self.assertTrue(ok2, err2)
+
+            res = {}
+
+            def run_first():
+                res["first"] = [t for t in eng2.generate([1, 2, 3, 4], 32, sampling, threading.Event()) if t is not None]
+
+            def run_second():
+                res["second"] = [t for t in eng2.generate([5, 6, 7, 8], 32, {}, threading.Event()) if t is not None]
+
+            t1 = threading.Thread(target=run_first, daemon=True)
+            t1.start()
+            # Wait until first request is actively streaming tokens in solo GEN
+            deadline = time.monotonic() + 5.0
+            while not log_prom.exists() or "GEN " not in log_prom.read_text(encoding="utf-8"):
+                if time.monotonic() > deadline:
+                    break
+                time.sleep(0.01)
+            time.sleep(0.12)  # let solo GEN emit >= 1 token before second request arrives
+            t2 = threading.Thread(target=run_second, daemon=True)
+            t2.start()
+            t1.join(timeout=15)
+            t2.join(timeout=15)
+            self.assertFalse(t1.is_alive())
+            self.assertFalse(t2.is_alive())
+            self.assertTrue(res.get("first"))
+            self.assertTrue(res.get("second"))
+
+            prom_lines = log_prom.read_text(encoding="utf-8").splitlines()
+            prom_gen = [ln for ln in prom_lines if ln.startswith("GEN ") and f"grammar={gid}" in ln]
+            prom_bgen = [ln for ln in prom_lines if ln.startswith("BGEN ") and f"grammar={gid}" in ln]
+            self.assertGreaterEqual(len(prom_gen), 1, prom_lines)
+            self.assertGreaterEqual(len(prom_bgen), 1, prom_lines)
+            self.assertIn(f"gtool={gtool}", prom_bgen[0], prom_lines)
+            self.assertIn("greplay=", prom_bgen[0], prom_lines)
+            greplay_val = int(prom_bgen[0].split("greplay=")[1].split()[0])
+            self.assertGreater(greplay_val, 0, prom_lines)
+
+    def test_compile_grammar_wakes_solo_gen_without_starvation(self):
+        tok = ToolGrammarTokenizer()
+        open_id = tok.encode("<tool_call>", parse_special=True)[0]
+        close_id = tok.encode("</tool_call>", parse_special=True)[0]
+        gtool = f"{open_id}:{close_id}"
+        gid1, payload1 = structured.build_qwen_tool_call_structural_tag([
+            {"name": "tool_one", "parameters": {"type": "object", "properties": {"a": {"type": "string"}}}},
+        ])
+        gid2, payload2 = structured.build_qwen_tool_call_structural_tag([
+            {"name": "tool_two", "parameters": {"type": "object", "properties": {"b": {"type": "string"}}}},
+        ])
+        spec1 = (gid1, "structural_tag", False, payload1)
+        spec2 = (gid2, "structural_tag", False, payload2)
+
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            script = self._write_fake_engine(tmp)
+            log_file = tmp / "wake_solo.log"
+            # 35 chars * 0.08s = ~2.8s if solo GEN were never woken; compile_grammar deadline is 1.5s!
+            eng = self._start_subproc_engine(
+                script, log_file, batch=2, step=0.08,
+                reply="abcdefghijklmnopqrstuvwxyz012345678", extra_args=["--grammar-tool"],
+            )
+            ok1, err1, _ = eng.compile_grammar(*spec1, stop_ids={257})
+            self.assertTrue(ok1, err1)
+
+            res = {}
+            s1 = {GRAMMAR_KEY: gid1, GRAMMAR_SPEC_KEY: spec1, GRAMMAR_TOOL_KEY: gtool}
+
+            def run_req1():
+                res["r1"] = [t for t in eng.generate([1, 2, 3, 4], 40, s1, threading.Event()) if t is not None]
+
+            t1 = threading.Thread(target=run_req1, daemon=True)
+            t1.start()
+            deadline = time.monotonic() + 5.0
+            while not log_file.exists() or "GEN " not in log_file.read_text(encoding="utf-8"):
+                if time.monotonic() > deadline:
+                    break
+                time.sleep(0.01)
+            time.sleep(0.12)  # req1 is actively streaming on solo GEN holding ctl
+
+            t_comp0 = time.monotonic()
+            ok2, err2, _ = eng.compile_grammar(*spec2, stop_ids={257}, deadline=t_comp0 + 1.5)
+            comp_elapsed = time.monotonic() - t_comp0
+            self.assertTrue(ok2, err2)
+            self.assertLess(comp_elapsed, 1.5)
+            self.assertEqual(eng.ctl_waiters, 0)
+
+            s2 = {GRAMMAR_KEY: gid2, GRAMMAR_SPEC_KEY: spec2, GRAMMAR_TOOL_KEY: gtool}
+            res["r2"] = [t for t in eng.generate([5, 6, 7, 8], 40, s2, threading.Event()) if t is not None]
+            t1.join(timeout=15)
+            self.assertFalse(t1.is_alive())
+            self.assertTrue(res.get("r1"))
+            self.assertTrue(res.get("r2"))
+            self.assertEqual(eng.ctl_waiters, 0)
+
+            lines = log_file.read_text(encoding="utf-8").splitlines()
+            r1_bgen = [ln for ln in lines if ln.startswith("BGEN ") and f"grammar={gid1}" in ln]
+            r2_gcomp = [ln for ln in lines if ln.startswith(f"GCOMP {gid2} ")]
+            self.assertGreaterEqual(len(r1_bgen), 1, lines)
+            self.assertIn("greplay=", r1_bgen[0], lines)
+            self.assertEqual(len(r2_gcomp), 1, lines)
+
+    def test_solo_grammar_miss_followed_by_replay_failed_falls_back_unconstrained(self):
+        tok = ToolGrammarTokenizer()
+        open_id = tok.encode("<tool_call>", parse_special=True)[0]
+        close_id = tok.encode("</tool_call>", parse_special=True)[0]
+        gtool = f"{open_id}:{close_id}"
+        gid, payload = structured.build_qwen_tool_call_structural_tag([
+            {"name": "exec_command", "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}}},
+        ])
+        spec = (gid, "structural_tag", False, payload)
+
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            script = self._write_fake_engine(tmp)
+            log_file = tmp / "solo_miss_replay.log"
+            miss_file = tmp / "miss.txt"
+            eng = self._start_subproc_engine(
+                script, log_file, batch=0, miss_once=miss_file,
+                reply="recovered ok", extra_args=["--grammar-tool", "--replay-fail-on-greplay"],
+            )
+            ok, err, _ = eng.compile_grammar(*spec, stop_ids={257})
+            self.assertTrue(ok, err)
+            miss_file.write_text(gid, encoding="utf-8")
+
+            sampling = {GRAMMAR_KEY: gid, GRAMMAR_SPEC_KEY: spec, GRAMMAR_TOOL_KEY: gtool, GRAMMAR_REPLAY_KEY: 2}
+            out = [t for t in eng.generate([1, 2, 3, 4], 32, sampling, threading.Event()) if t is not None]
+            self.assertEqual(bytes(t for t in out if t < 256).decode("utf-8"), "recovered ok")
+
+            lines = log_file.read_text(encoding="utf-8").splitlines()
+            gen_lines = [ln for ln in lines if ln.startswith("GEN ")]
+            gcomp_lines = [ln for ln in lines if ln.startswith(f"GCOMP {gid} ")]
+            self.assertEqual(len(gcomp_lines), 2, lines)  # initial + recompile after grammar_miss
+            # Attempt 1: grammar_miss -> Attempt 2: grammar_replay_failed -> Attempt 3: unconstrained (grammar=None)
+            self.assertEqual(len(gen_lines), 3, lines)
+            self.assertIn(f"grammar={gid}", gen_lines[0])
+            self.assertIn("greplay=2", gen_lines[0])
+            self.assertIn(f"grammar={gid}", gen_lines[1])
+            self.assertIn("greplay=2", gen_lines[1])
+            self.assertIn("grammar=None", gen_lines[2])
+            self.assertNotIn("greplay=", gen_lines[2])
+
+    def test_batched_bgen_to_solo_handback_recovers_grammar_miss_and_replay_failed(self):
+        tok = ToolGrammarTokenizer()
+        open_id = tok.encode("<tool_call>", parse_special=True)[0]
+        close_id = tok.encode("</tool_call>", parse_special=True)[0]
+        gtool = f"{open_id}:{close_id}"
+        gid, payload = structured.build_qwen_tool_call_structural_tag([
+            {"name": "exec_command", "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}}},
+        ])
+        spec = (gid, "structural_tag", False, payload)
+
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            script = self._write_fake_engine(tmp)
+            log_file = tmp / "handback.log"
+            miss_file = tmp / "miss.txt"
+            eng = self._start_subproc_engine(
+                script, log_file, batch=2, miss_once=miss_file, step=0.02,
+                reply="0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN",
+                extra_args=["--grammar-tool", "--slot-cache", "--replay-fail-on-greplay"],
+            )
+            ok, err, _ = eng.compile_grammar(*spec, stop_ids={257})
+            self.assertTrue(ok, err)
+
+            # Force Request A onto BGEN first by holding slot 1 busy until Request A has admitted and emitted tokens,
+            # then free slot 1 so _may_go_solo() hands Request A back to solo GEN with len(out) > 0 and greplay > 0.
+            # Prime miss_file BEFORE solo hand-back so the hand-back leg hits grammar_miss AND THEN grammar_replay_failed!
+            with eng.slot_cv:
+                eng.slot_busy[1] = True
+
+            res = {}
+            sampling = {GRAMMAR_KEY: gid, GRAMMAR_SPEC_KEY: spec, GRAMMAR_TOOL_KEY: gtool}
+
+            def run_req_a():
+                res["a"] = [t for t in eng.generate([1, 2, 3, 4], 64, sampling, threading.Event()) if t is not None]
+
+            ta = threading.Thread(target=run_req_a, daemon=True)
+            ta.start()
+            deadline = time.monotonic() + 5.0
+            while not log_file.exists() or f"BGEN slot=0 grammar={gid}" not in log_file.read_text(encoding="utf-8"):
+                if time.monotonic() > deadline:
+                    break
+                time.sleep(0.01)
+            time.sleep(0.06)  # let slot 0 emit >1 token so len(out) > 0 before solo hand-back
+            miss_file.write_text(gid, encoding="utf-8")
+            with eng.slot_cv:
+                eng.slot_busy[1] = False
+                eng.slot_cv.notify_all()
+
+            ta.join(timeout=15)
+            self.assertFalse(ta.is_alive())
+            self.assertTrue(res.get("a"))
+
+            lines = log_file.read_text(encoding="utf-8").splitlines()
+            bgen_lines = [ln for ln in lines if ln.startswith("BGEN ") and f"grammar={gid}" in ln]
+            gen_lines = [ln for ln in lines if ln.startswith("GEN ")]
+            gcomp_lines = [ln for ln in lines if ln.startswith(f"GCOMP {gid} ")]
+            self.assertEqual(len(bgen_lines), 1, lines)
+            self.assertEqual(len(gcomp_lines), 2, lines)  # initial + recompile on hand-back grammar_miss
+            # Hand-back solo leg (len(out) == solo_from > 0):
+            # 1) grammar_miss -> recompile, 2) grammar_replay_failed -> unconstrained fallback, 3) unconstrained GEN completes!
+            self.assertEqual(len(gen_lines), 3, lines)
+            self.assertIn(f"grammar={gid}", gen_lines[0])
+            self.assertIn("greplay=", gen_lines[0])
+            self.assertIn(f"grammar={gid}", gen_lines[1])
+            self.assertIn("greplay=", gen_lines[1])
+            self.assertIn("grammar=None", gen_lines[2])
+            self.assertNotIn("greplay=", gen_lines[2])
 
 
 if __name__ == "__main__":
