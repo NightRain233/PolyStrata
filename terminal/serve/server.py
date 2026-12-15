@@ -558,11 +558,47 @@ def parse_strata_pin(req: dict) -> dict | None:
     return {"name": name, "prefill_only": prefill_only, "resident": resident, "anchor": anchor or None}
 
 
+def _cli_pin_dir_from_args(args) -> str | None:
+    """Return the last `--pin-dir <path>` / `--pin-dir=<path>` value from an argv list (None if unset/empty)."""
+    if not isinstance(args, (list, tuple)):
+        return None
+    val: str | None = None
+    i = 0
+    n = len(args)
+    while i < n:
+        tok = args[i]
+        if tok == "--pin-dir":
+            if i + 1 < n:
+                raw = args[i + 1]
+                val = raw.strip() if isinstance(raw, str) and raw.strip() else None
+                i += 2
+                continue
+            i += 1
+            continue
+        if isinstance(tok, str) and tok.startswith("--pin-dir="):
+            raw = tok[len("--pin-dir="):]
+            val = raw.strip() if raw.strip() else None
+        i += 1
+    return val
+
+
+def _engine_cli_args(engine) -> list | tuple | None:
+    eng_args = getattr(engine, "args", None)
+    if eng_args is None:
+        spawn = getattr(engine, "spawn", None)
+        if isinstance(spawn, (list, tuple)) and len(spawn) > 1 and isinstance(spawn[1], (list, tuple)):
+            eng_args = spawn[1]
+    return eng_args if isinstance(eng_args, (list, tuple)) else None
+
+
 def configured_pin_dir(cfg: dict) -> str | None:
-    """Resolved pin directory from explicit config (`pin_dir` / `cache_dir`) or existing default `.pins/*.bin`."""
+    """Resolved pin directory from explicit config (`pin_dir` / CLI `--pin-dir` / `cache_dir`) or existing `.pins/*.bin`."""
     raw = cfg.get("pin_dir")
     if isinstance(raw, str) and raw.strip():
         return os.path.abspath(raw.strip())
+    cli_raw = _cli_pin_dir_from_args(_cfg_arg_tokens(cfg, None))
+    if cli_raw:
+        return os.path.abspath(cli_raw)
     cache = cfg.get("cache_dir")
     if isinstance(cache, str) and cache.strip():
         return os.path.join(os.path.abspath(cache.strip()), "pins")
@@ -6360,7 +6396,8 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     args += pool_cores_args(cfg, args)
     if poly:
         pin_dir = configured_pin_dir(cfg)
-        if pin_dir and "--pin-dir" not in args:
+        if pin_dir:
+            args = _strip_arg_flag(args, "--pin-dir")
             args += ["--pin-dir", pin_dir]
         pin_mib = cfg.get("pin_cache_mib")
         if isinstance(pin_mib, int) and not isinstance(pin_mib, bool) and pin_mib > 0 and "--pin-cache-mib" not in args:
@@ -7821,6 +7858,9 @@ class Service:
     def default_pin_dir(self) -> Path | None:
         if self.pin_dir:
             return Path(self.pin_dir)
+        cli_pin = _cli_pin_dir_from_args(_engine_cli_args(self.engine))
+        if cli_pin:
+            return Path(cli_pin)
         if self.cache_dir:
             return Path(self.cache_dir) / "pins"
         if self.config_path:
@@ -7835,14 +7875,7 @@ class Service:
             return
         if int(info.get("pinned_slots") or 0) > 0:
             return
-        eng_args = getattr(self.engine, "args", None)
-        if eng_args is None:
-            spawn = getattr(self.engine, "spawn", None)
-            if isinstance(spawn, (list, tuple)) and len(spawn) > 1 and isinstance(spawn[1], (list, tuple)):
-                eng_args = spawn[1]
-        if isinstance(eng_args, (list, tuple)) and any(
-            a == "--pin-dir" or (isinstance(a, str) and a.startswith("--pin-dir=")) for a in eng_args
-        ):
+        if _cli_pin_dir_from_args(_engine_cli_args(self.engine)):
             return
         d = self.default_pin_dir()
         if d is None or not d.is_dir():
@@ -10697,7 +10730,7 @@ class Service:
         return list(ids[:n])
 
     def _pin_file_path(self, name: str) -> str | None:
-        if self.pin_dir or self.cache_dir:
+        if self.pin_dir or self.cache_dir or _cli_pin_dir_from_args(_engine_cli_args(self.engine)):
             return None   # --pin-dir already configured on the engine
         d = self.default_pin_dir()
         if d is None:
@@ -14965,7 +14998,11 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
         "anthropic_think_unasked": mode == "model",
         "tool_call_recovery": flag("tool_call_recovery", True),              # default on (0.2.8): see OutputParser's recover
         "warm_start": warm,                                                  # opt-in: see Service.start_warm
-        "pin_dir": over["pin_dir"] if "pin_dir" in over else cfg.get("pin_dir") or None,
+        "pin_dir": over["pin_dir"] if "pin_dir" in over else (
+            (cfg.get("pin_dir").strip() if isinstance(cfg.get("pin_dir"), str) and cfg.get("pin_dir").strip() else None)
+            or _cli_pin_dir_from_args(_cfg_arg_tokens(cfg, None))
+            or None
+        ),
         "cache_dir": over["cache_dir"] if "cache_dir" in over else cfg.get("cache_dir") or None,
         "pin_cache_mib": over["pin_cache_mib"] if "pin_cache_mib" in over else number("pin_cache_mib", int, "a whole number of MiB"),
         "shared_prefix_mib": sp_mib,
@@ -15577,7 +15614,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             ap.error("--shared-prefix-dir requires --shared-prefix-mib > 0")
     except ValueError as e:
         ap.error(str(e))
-    if a.config and not cfg.get("pin_dir") and not cfg.get("cache_dir"):
+    if a.config and not cfg.get("pin_dir") and not cfg.get("cache_dir") and not _cli_pin_dir_from_args(_cfg_arg_tokens(cfg, None)):
         default_pins = Path(a.config).with_name(Path(a.config).stem + ".pins")
         if default_pins.is_dir() and any(default_pins.glob("*.bin")):
             cfg["_existing_pin_dir"] = str(default_pins)

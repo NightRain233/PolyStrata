@@ -21,6 +21,7 @@ EXE_PATH="${POLYSTRATA_BIN:-$PKG_DIR/bin/strata-poly}"
 TOKENIZER_DIR="${POLYSTRATA_TOKENIZER:-$PKG_DIR/tokenizer}"
 CACHE_DIR="$PKG_DIR/.cache"
 PREFIX_DIR=""
+PIN_DIR=""
 
 MODE="multi"
 MODEL_INPUT=""
@@ -85,6 +86,7 @@ usage() {
   --model-name <ID>          OpenAI /v1/models 暴露的模型名（默认 qwen4-35b-a3b）
   --cache-dir <DIR>          运行配置、日志与共享前缀缓存目录（默认 <PKG_DIR>/.cache）
   --prefix-dir <DIR>         覆盖共享前缀持久化目录（默认 <CACHE_DIR>/shared-prefix）
+  --pin-dir <DIR>            可选：启用 Host-RAM 持久化前缀 pin 目录（默认关闭；也兼容 -- --pin-dir[=]<DIR>，自动规范为绝对路径写入配置 JSON pin_dir 与引擎 --pin-dir）
   --conv-cache-mib <N>       覆盖 --conversation-cache-mib（<=18 GB 轻量 2 路默认 512，48–95 GB linger 默认 2048，>=96 GB linger 默认 8192，其余默认 1024；0 关闭）
   --shared-prefix-mib <N>    覆盖 --shared-prefix-mib（48–95 GB linger 默认 2048，>=96 GB linger 默认 8192，>=48 GB linger-batch2 默认 1024，其余默认 512；0 关闭）
   --prefill-bias-max <N>     覆盖 --prefill-cache-bias-max（0 不限，或 32..1048576；默认 2048，避免 256 token 断崖）
@@ -148,6 +150,7 @@ while [ $# -gt 0 ]; do
     --model-name) need_val "$@"; MODEL_NAME="$2"; shift 2;;
     --cache-dir) need_val "$@"; CACHE_DIR="$2"; shift 2;;
     --prefix-dir) need_val "$@"; PREFIX_DIR="$2"; shift 2;;
+    --pin-dir) need_val "$@"; PIN_DIR="$2"; shift 2;;
     --conv-cache-mib) need_val "$@"; CONV_CACHE_MIB_OVERRIDE="$2"; shift 2;;
     --shared-prefix-mib) need_val "$@"; SHARED_PREFIX_MIB_OVERRIDE="$2"; shift 2;;
     --prefill-bias-max) need_val "$@"; PREFILL_BIAS_MAX="$2"; shift 2;;
@@ -286,6 +289,48 @@ fi
 
 if [ -z "$PREFIX_DIR" ]; then
   PREFIX_DIR="$CACHE_DIR/shared-prefix"
+fi
+
+# Opt-in --pin-dir: accept first-class --pin-dir <DIR> and/or -- --pin-dir[=]<DIR> in EXTRA_ARGS.
+# Last non-empty value wins (trailing empty or dangling --pin-dir never clobbers), all raw --pin-dir
+# tokens are stripped from EXTRA_ARGS, and the final path is canonicalized to an absolute path before
+# rendering runtime JSON or cd-ing into TERMINAL_DIR so Python server.py and C++ strata-poly always match.
+if [ "${#EXTRA_ARGS[@]}" -gt 0 ]; then
+  FILTERED_EXTRA_ARGS=()
+  extra_i=0
+  while [ "$extra_i" -lt "${#EXTRA_ARGS[@]}" ]; do
+    extra_arg="${EXTRA_ARGS[$extra_i]}"
+    if [ "$extra_arg" = "--pin-dir" ]; then
+      if [ $((extra_i + 1)) -lt "${#EXTRA_ARGS[@]}" ]; then
+        extra_val="${EXTRA_ARGS[$((extra_i + 1))]}"
+        if [ -n "${extra_val//[[:space:]]/}" ]; then
+          PIN_DIR="$extra_val"
+        fi
+        extra_i=$((extra_i + 2))
+        continue
+      fi
+      extra_i=$((extra_i + 1))
+      continue
+    elif [[ "$extra_arg" == --pin-dir=* ]]; then
+      extra_val="${extra_arg#--pin-dir=}"
+      if [ -n "${extra_val//[[:space:]]/}" ]; then
+        PIN_DIR="$extra_val"
+      fi
+      extra_i=$((extra_i + 1))
+      continue
+    fi
+    FILTERED_EXTRA_ARGS+=("$extra_arg")
+    extra_i=$((extra_i + 1))
+  done
+  if [ "${#FILTERED_EXTRA_ARGS[@]}" -gt 0 ]; then
+    EXTRA_ARGS=("${FILTERED_EXTRA_ARGS[@]}")
+  else
+    EXTRA_ARGS=()
+  fi
+fi
+
+if [ -n "$PIN_DIR" ]; then
+  PIN_DIR="$(python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$PIN_DIR")"
 fi
 
 if [ "$HOST" != "127.0.0.1" ] && [ "$HOST" != "localhost" ] && [ -z "$API_KEY" ]; then
@@ -811,6 +856,10 @@ if [ "$SHARED_PREFIX_MIB" -gt 0 ]; then
   )
 fi
 
+if [ -n "$PIN_DIR" ]; then
+  ARGS+=("--pin-dir" "$PIN_DIR")
+fi
+
 if [ "${#EXTRA_ARGS[@]}" -gt 0 ]; then
   ARGS+=("${EXTRA_ARGS[@]}")
 fi
@@ -820,13 +869,13 @@ LOG_FILE="$CACHE_DIR/engine-${EFFECTIVE_MODE}-${PORT}.log"
 
 render_config_json() {
   python3 - "$EXE_PATH" "$TERMINAL_DIR" "$TOKENIZER_DIR" "$MODEL_NAME" "$EFFECTIVE_MODE" "$RAM_GB" "$PORT" \
-    "$PARALLEL" "$DECODE_QUANTUM" "$SHARED_PREFIX_MIB" "$PREFIX_DIR" "$EFFECTIVE_RADIX_PREFIX" \
+    "$PARALLEL" "$DECODE_QUANTUM" "$SHARED_PREFIX_MIB" "$PREFIX_DIR" "$PIN_DIR" "$EFFECTIVE_RADIX_PREFIX" \
     "$LOG_FILE" "$EFFORT_POSITION" \
     "$REASONING_BUDGET" "$DFLASH2_PATH" "$MMPROJ_PATH" "$VISION_EXE" "$MODEL_FILE" \
     "${ARGS[@]}" <<'PY'
 import json, sys
 (exe_path, term_dir, tok_dir, model_name, mode, ram_gb, port,
- parallel, decode_quantum, sp_mib, sp_dir, radix_prefix, log_file, effort_pos,
+ parallel, decode_quantum, sp_mib, sp_dir, pin_dir, radix_prefix, log_file, effort_pos,
  budget_toks, dflash2_path, mmproj_path, vision_exe, model_file, *args) = sys.argv[1:]
 cfg = {
     "exe": exe_path,
@@ -855,20 +904,6 @@ if int(radix_prefix) > 0:
     cfg["radix_prefix"] = True
 if dflash2_path:
     cfg["drafting"] = "dflash2"
-pin_dir = ""
-i = 0
-while i < len(args):
-    a = args[i]
-    if a == "--pin-dir" and i + 1 < len(args):
-        if args[i + 1]:
-            pin_dir = args[i + 1]
-        i += 2
-        continue
-    if a.startswith("--pin-dir="):
-        val = a.split("=", 1)[1]
-        if val:
-            pin_dir = val
-    i += 1
 if pin_dir:
     cfg["pin_dir"] = pin_dir
 if mmproj_path:
@@ -950,6 +985,9 @@ if [ "$DRY_RUN" = "1" ]; then
 fi
 
 mkdir -p "$CACHE_DIR"
+if [ -n "$PIN_DIR" ]; then
+  mkdir -p "$PIN_DIR"
+fi
 if [ "$SHARED_PREFIX_MIB" -gt 0 ]; then
   mkdir -p "$PREFIX_DIR"
 fi

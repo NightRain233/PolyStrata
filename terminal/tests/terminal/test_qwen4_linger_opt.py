@@ -1622,42 +1622,73 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             model_file = Path(td) / "Qwen4-35B-A3B-00001-of-00002.gguf"
             model_file.write_bytes(b"GGUF")
             cache_dir = Path(td) / "cache"
+            work_cwd = Path(td) / "caller-cwd"
+            work_cwd.mkdir()
             env = {**os.environ, "POLYSTRATA_TEST_RAM_GB": "16", "POLYSTRATA_TEST_CHIP": "Apple M4"}
 
-            def render_cfg(*extra: str) -> tuple[str, dict]:
+            def render_cfg(*extra: str, cwd: Path | None = None) -> tuple[str, dict]:
                 proc = subprocess.run(
                     ["bash", str(RUN_QWEN4_SH), "--model", str(model_file), "--cache-dir", str(cache_dir),
                      "--dry-run", "--mode", "linger", *extra],
                     capture_output=True, text=True, check=True, env=env,
+                    cwd=str(cwd) if cwd is not None else None,
                 )
                 idx = proc.stdout.index("Config JSON (")
                 raw = proc.stdout[proc.stdout.index("\n", idx) + 1:].strip()
+                self.assertFalse(cache_dir.exists())
                 return raw, json.loads(raw)
 
-            # Omitting --pin-dir leaves "pin_dir" absent from runtime JSON.
+            def assert_canonical_pin_dir(cfg: dict, expected: str) -> None:
+                args = cfg["args"]
+                self.assertEqual(cfg.get("pin_dir"), expected)
+                self.assertEqual(P.flag_value(args, "--pin-dir"), expected)
+                self.assertEqual(args.count("--pin-dir"), 1, args)
+                self.assertFalse(any(a.startswith("--pin-dir=") for a in args), args)
+
+            # 1) Omitting --pin-dir leaves "pin_dir" absent from runtime JSON and engine args (opt-in preserved).
             _, cfg_base = render_cfg()
             self.assertNotIn("pin_dir", cfg_base)
             self.assertNotIn("--pin-dir", cfg_base["args"])
+            self.assertFalse(any(a.startswith("--pin-dir=") for a in cfg_base["args"]))
 
-            # Space-separated `-- --pin-dir /path/to/pins` populates cfg["pin_dir"] and keeps CLI args intact.
+            # 2) First-class `--pin-dir /custom/pins` emits matching JSON pin_dir and single two-token --pin-dir.
+            _, cfg_first_class = render_cfg("--pin-dir", "/custom/pins")
+            assert_canonical_pin_dir(cfg_first_class, "/custom/pins")
+
+            # 3) Space-separated `-- --pin-dir /path/to/pins` populates cfg["pin_dir"] and keeps single canonical flag.
             _, cfg_space = render_cfg("--", "--pin-dir", "/path/to/pins")
-            self.assertEqual(cfg_space["pin_dir"], "/path/to/pins")
-            self.assertEqual(P.flag_value(cfg_space["args"], "--pin-dir"), "/path/to/pins")
+            assert_canonical_pin_dir(cfg_space, "/path/to/pins")
 
-            # Equals form `-- --pin-dir=/path/to/eq-pins` populates cfg["pin_dir"].
+            # 4) Equals form `-- --pin-dir=/path/to/eq-pins` is normalized to two-token `--pin-dir <path>`
+            #    (strata-poly rejects `--pin-dir=` as unknown option).
             _, cfg_eq = render_cfg("--", "--pin-dir=/path/to/eq-pins")
-            self.assertEqual(cfg_eq["pin_dir"], "/path/to/eq-pins")
-            self.assertIn("--pin-dir=/path/to/eq-pins", cfg_eq["args"])
+            assert_canonical_pin_dir(cfg_eq, "/path/to/eq-pins")
 
-            # Multiple occurrences: last non-empty value wins (trailing empty value does not clobber).
+            # 5) Relative `--pin-dir ./rel-pins` and `-- --pin-dir=./rel-eq-pins` resolve against caller cwd.
+            _, cfg_rel_fc = render_cfg("--pin-dir", "./rel-pins", cwd=work_cwd)
+            assert_canonical_pin_dir(cfg_rel_fc, str(work_cwd.resolve() / "rel-pins"))
+            _, cfg_rel_eq = render_cfg("--", "--pin-dir=./rel-eq-pins", cwd=work_cwd)
+            assert_canonical_pin_dir(cfg_rel_eq, str(work_cwd.resolve() / "rel-eq-pins"))
+
+            # 6) Combined `--pin-dir /a/pins -- --pin-dir /b/pins`: last non-empty wins, single two-token flag.
+            _, cfg_both = render_cfg("--pin-dir", "/a/pins", "--", "--pin-dir", "/b/pins")
+            assert_canonical_pin_dir(cfg_both, "/b/pins")
+
+            # 7) Combined `--pin-dir /a/pins -- --pin-dir ""`: trailing empty does not clobber earlier non-empty.
+            _, cfg_keep = render_cfg("--pin-dir", "/a/pins", "--", "--pin-dir", "")
+            assert_canonical_pin_dir(cfg_keep, "/a/pins")
+
+            # 8) Multiple occurrences: last non-empty value wins, all raw --pin-dir[=] tokens normalized away.
             _, cfg_multi = render_cfg(
                 "--", "--pin-dir", "/first/pins", "--pin-dir=/second/pins", "--pin-dir=", "--pin-dir", ""
             )
-            self.assertEqual(cfg_multi["pin_dir"], "/second/pins")
+            assert_canonical_pin_dir(cfg_multi, "/second/pins")
 
-            # Empty --pin-dir alone leaves "pin_dir" absent.
+            # 9) Empty/dangling `-- --pin-dir= --pin-dir` leaves "pin_dir" absent and strips broken tokens from args.
             _, cfg_empty = render_cfg("--", "--pin-dir=", "--pin-dir")
             self.assertNotIn("pin_dir", cfg_empty)
+            self.assertNotIn("--pin-dir", cfg_empty["args"])
+            self.assertFalse(any(a.startswith("--pin-dir=") for a in cfg_empty["args"]))
 
 
 class _SubwordTok(ByteTokenizer):

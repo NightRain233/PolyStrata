@@ -23,7 +23,8 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve.frontend import ChatTemplate, literal_tags, mark_think_literals, unmark_think_literals  # noqa: E402
 from serve.server import (ANSWER_RESERVE_MIN, CTX_SLACK, ByteTokenizer, EngineDied, EngineNonFinite, GpuBusy, MockEngine,  # noqa: E402
-                          PP_DONE_TAIL, QueueCancelled, Service, SessionRefused, model_settings,
+                          PP_DONE_TAIL, QueueCancelled, Service, SessionRefused, _cli_pin_dir_from_args,
+                          configured_pin_dir, model_settings,
                           StrataEngine, api_key_of, engine_args, key_matches, layer_split_value, parse_strata_pin,
                           prompt_progress, prompt_tokens_seen,
                           request_stats, request_timings, serve, start_failure_hint)
@@ -8620,6 +8621,84 @@ class StrataPinHttpAndPreemption(unittest.TestCase):
         opted_in = {**base_cfg, "pin_dir": self.dir.name, "pin_cache_mib": 1024}
         self.assertEqual(engine_args(opted_in),
                          ["--model", "m.gguf", "--pin-dir", os.path.abspath(self.dir.name), "--pin-cache-mib", "1024"])
+
+    def test_pin_dir_cli_arg_unification_prevents_split_brain(self):
+        # 1) _cli_pin_dir_from_args handles both forms, last-wins, dangling flags, and empty clears safely.
+        self.assertIsNone(_cli_pin_dir_from_args(None))
+        self.assertIsNone(_cli_pin_dir_from_args([]))
+        self.assertIsNone(_cli_pin_dir_from_args(["--pin-dir"]))
+        self.assertIsNone(_cli_pin_dir_from_args(["--pin-dir="]))
+        self.assertIsNone(_cli_pin_dir_from_args(["--pin-dir", ""]))
+        self.assertEqual(_cli_pin_dir_from_args(["--pin-dir", " /a/pins "]), "/a/pins")
+        self.assertEqual(_cli_pin_dir_from_args(["--pin-dir=/a/pins"]), "/a/pins")
+        self.assertEqual(_cli_pin_dir_from_args(["--pin-dir", "/a", "--pin-dir=/b"]), "/b")
+        self.assertEqual(_cli_pin_dir_from_args(["--pin-dir=/a", "--pin-dir", "/b"]), "/b")
+        self.assertEqual(_cli_pin_dir_from_args(["--pin-dir", "/a", "--pin-dir"]), "/a")
+        self.assertIsNone(_cli_pin_dir_from_args(["--pin-dir", "/a", "--pin-dir="]))
+        self.assertIsNone(_cli_pin_dir_from_args(["--pin-dir", "/a", "--pin-dir", ""]))
+
+        with tempfile.TemporaryDirectory() as td:
+            cli_pins = os.path.join(td, "cli-pins")
+            cfg_pins = os.path.join(td, "cfg-pins")
+            cache_root = os.path.join(td, "cache")
+            cfg_file = Path(td) / "runtime.json"
+
+            # 2) configured_pin_dir, model_settings, and engine_args normalize --pin-dir / --pin-dir=
+            #    into canonical two-token ["--pin-dir", "<abs_path>"] with zero --pin-dir= tokens left.
+            for cli_args in (
+                ["--model", "m.gguf", "--pin-dir", cli_pins],
+                ["--model", "m.gguf", f"--pin-dir={cli_pins}"],
+            ):
+                cfg_cli = {"exe": "strata-poly", "args": list(cli_args), "cache_dir": cache_root}
+                self.assertEqual(configured_pin_dir(cfg_cli), os.path.abspath(cli_pins))
+                self.assertEqual(model_settings(cfg_cli, {})["pin_dir"], cli_pins)
+                ea = engine_args(cfg_cli)
+                self.assertEqual(ea, ["--model", "m.gguf", "--pin-dir", os.path.abspath(cli_pins)])
+                self.assertFalse(any(a.startswith("--pin-dir=") for a in ea), ea)
+
+            # Duplicate + equals + trailing dangling --pin-dir normalizes cleanly to a single two-token flag.
+            cfg_dup = {
+                "exe": "strata-poly",
+                "args": ["--model", "m.gguf", "--pin-dir", "/first", "--pin-dir=/second", "--pin-dir"],
+            }
+            self.assertEqual(engine_args(cfg_dup), ["--model", "m.gguf", "--pin-dir", os.path.abspath("/second")])
+
+            # Relative --pin-dir in args normalizes to os.path.abspath(...) to avoid cwd split-brain.
+            cfg_rel = {"exe": "strata-poly", "args": ["--model", "m.gguf", "--pin-dir", "rel-pins"]}
+            self.assertEqual(engine_args(cfg_rel), ["--model", "m.gguf", "--pin-dir", os.path.abspath("rel-pins")])
+
+            # Explicit cfg["pin_dir"] and over["pin_dir"] take precedence over CLI --pin-dir in args.
+            cfg_explicit = {
+                "exe": "strata-poly",
+                "args": ["--model", "m.gguf", "--pin-dir", cli_pins],
+                "pin_dir": cfg_pins,
+            }
+            self.assertEqual(configured_pin_dir(cfg_explicit), os.path.abspath(cfg_pins))
+            self.assertEqual(model_settings(cfg_explicit, {})["pin_dir"], cfg_pins)
+            self.assertEqual(model_settings(cfg_explicit, {"pin_dir": "/over/pins"})["pin_dir"], "/over/pins")
+            self.assertEqual(engine_args(cfg_explicit), ["--model", "m.gguf", "--pin-dir", os.path.abspath(cfg_pins)])
+
+            # 3) Service._pin_file_path() returns None (never creates <config_stem>.pins/) when engine has --pin-dir
+            #    in either engine.args or StrataEngine.spawn[1], even if Service.pin_dir / Service.cache_dir are None.
+            for eng in (
+                SimpleNamespace(args=["--model", "m.gguf", "--pin-dir", cli_pins]),
+                SimpleNamespace(args=["--model", "m.gguf", f"--pin-dir={cli_pins}"]),
+                StrataEngine("strata-poly", ["--model", "m.gguf", "--pin-dir", cli_pins], lazy=True),
+                StrataEngine("strata-poly", ["--model", "m.gguf", f"--pin-dir={cli_pins}"], lazy=True),
+            ):
+                svc = Service(eng, self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+                svc.config_path = str(cfg_file)
+                self.assertIsNone(svc.pin_dir)
+                self.assertIsNone(svc.cache_dir)
+                self.assertIsNone(svc._pin_file_path("meta"))
+                self.assertEqual(svc.default_pin_dir(), Path(cli_pins))
+                self.assertFalse(cfg_file.with_name(cfg_file.stem + ".pins").exists())
+
+            # 4) Without --pin-dir anywhere, _pin_file_path() still falls back to <config_stem>.pins/<name>.bin.
+            eng_no_pin = SimpleNamespace(args=["--model", "m.gguf"])
+            svc_no_pin = Service(eng_no_pin, self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+            svc_no_pin.config_path = str(cfg_file)
+            self.assertEqual(svc_no_pin._pin_file_path("meta"), str(cfg_file.with_name("runtime.pins") / "meta.bin"))
 
     def test_warmup_preempted_by_interactive_request_and_retries_when_idle(self):
         slow = _MultiPinMockEngine(self.tok, "</think>ok", max_context=CTX, prefill_chunk_delay_s=0.4)
