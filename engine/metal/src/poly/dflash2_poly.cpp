@@ -2138,6 +2138,7 @@ bool DFlash2Drafter::commit_after(void* ev_after, const float* taps_dev, int n, 
         err = std::string("dflash2_poly: commit event record: ") + cudaGetErrorString(re);
         return false;
     }
+    (void) gpu::metal::submit(static_cast<gpu::Stream>(impl_->commit_cs));
     impl_->early_inflight = true;
     return true;
 }

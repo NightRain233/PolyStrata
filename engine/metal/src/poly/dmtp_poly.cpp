@@ -550,7 +550,7 @@ struct DmtpDrafter::Impl {
         for (void* p : host_allocs) cudaFreeHost(p);
     }
 
-    void drop_graphs() {
+    void drop_draft_graph() {
         if (draft_graph) {
             // A captured graph may still be executing on cs; destroying its
             // exec without syncing first is UB if a caller drops graphs
@@ -559,6 +559,10 @@ struct DmtpDrafter::Impl {
             cudaGraphExecDestroy(draft_graph);
             draft_graph = nullptr;
         }
+    }
+
+    void drop_graphs() {
+        drop_draft_graph();
         bool any_commit = early_inflight;
         for (auto& g : commit_exec) {
             if (g) {
@@ -2094,7 +2098,7 @@ bool DmtpDrafter::bind_device_embed(const void* tok_embd_dev, uint32_t tok_type,
         err = "dmtp_poly: invalid device embedding table";
         return false;
     }
-    impl_->drop_graphs();
+    impl_->drop_draft_graph();
     impl_->embed_kind = Impl::EmbedKind::kDeviceBuf;
     impl_->tok_embd_dev = tok_embd_dev;
     impl_->tok_embd_type = tok_type;
@@ -2105,7 +2109,7 @@ bool DmtpDrafter::bind_device_embed(const void* tok_embd_dev, uint32_t tok_type,
 bool DmtpDrafter::bind_host_embed(HostEmbedFn fn, std::string& err) {
     if (!impl_ || !impl_->loaded) { err = "dmtp_poly: not loaded"; return false; }
     if (!fn) { err = "dmtp_poly: empty host embed callback"; return false; }
-    impl_->drop_graphs();
+    impl_->drop_draft_graph();
     impl_->embed_kind = Impl::EmbedKind::kHostFn;
     impl_->host_embed_fn = std::move(fn);
     const int B = impl_->cfg.block_size, N = impl_->cfg.hidden_size;
@@ -2131,7 +2135,7 @@ bool DmtpDrafter::bind_head(const void* head_w_dev, uint32_t head_type, int64_t 
         err = "dmtp_poly: unsupported head GGUF type " + std::to_string(head_type);
         return false;
     }
-    impl_->drop_graphs();
+    impl_->drop_draft_graph();
 
     const int N = impl_->cfg.hidden_size;
     const int Dn = impl_->cfg.scored_last - impl_->cfg.scored_first + 1;
@@ -2191,7 +2195,7 @@ bool DmtpDrafter::bind_head(const void* head_w_dev, uint32_t head_type, int64_t 
 void DmtpDrafter::set_draft_sources(const int32_t* t1_tok_dev, const float* t1_prob_dev, const float* h_mtp_dev) {
     if (!impl_) return;
     if (impl_->t1_tok_src != t1_tok_dev || impl_->t1_prob_src != t1_prob_dev || impl_->h_mtp_src != h_mtp_dev) {
-        impl_->drop_graphs();
+        impl_->drop_draft_graph();
     }
     impl_->t1_tok_src = t1_tok_dev;
     impl_->t1_prob_src = t1_prob_dev;
@@ -2326,6 +2330,7 @@ bool DmtpDrafter::commit_after(void* ev_after, const float* taps_dev, int n, int
         err = std::string("dmtp_poly: commit event record: ") + cudaGetErrorString(re);
         return false;
     }
+    (void) gpu::metal::submit(static_cast<gpu::Stream>(impl_->commit_cs));
     impl_->early_inflight = true;
     return true;
 }
@@ -2505,7 +2510,7 @@ void DmtpDrafter::set_tree_mode(bool on, float temp, float depth_decay, int max_
         impl_->tree_max_width == max_width)
         return;
     if (impl_->cs) cudaStreamSynchronize(impl_->cs);
-    impl_->drop_graphs();
+    impl_->drop_draft_graph();
     impl_->tree_on = on;
     impl_->tree_temp = temp;
     impl_->tree_decay = depth_decay;

@@ -390,12 +390,10 @@ Qwen4::~Qwen4() {
     if (ev_mtp_done_) cudaEventDestroy((cudaEvent_t) ev_mtp_done_);
     dmtp_.reset();
 #if defined(STRATA_GPU_METAL)
-    if (h_dmtp_ring_uma_) {
-        hfree(h_dmtp_ring_uma_);
-        h_dmtp_ring_uma_ = nullptr;
-        d_dmtp_ring_ = nullptr;
-        dmtp_ring_uma_elems_ = 0;
-    }
+    // h_dmtp_ring_uma_ is tracked in Engine::host_allocs_ (via hmalloc) and freed safely by ~Engine().
+    h_dmtp_ring_uma_ = nullptr;
+    d_dmtp_ring_ = nullptr;
+    dmtp_ring_uma_elems_ = 0;
 #endif
     basinkvs_.clear();
     basin_store_.reset();
@@ -7379,16 +7377,27 @@ void Qwen4::dmtp_record_prompt_tap(const float* src_f32_dev, int slot, int64_t p
                 d_dmtp_ring_ = nullptr;
                 dmtp_ring_uma_elems_ = 0;
             }
-            uint16_t* hbuf = (uint16_t*) hmalloc(need * sizeof(uint16_t), "DMTP UMA prompt tap ring");
-            void* dbuf = nullptr;
-            if (cudaHostGetDevicePointer(&dbuf, hbuf, 0) == cudaSuccess && dbuf) {
-                std::memset(hbuf, 0, need * sizeof(uint16_t));
-                h_dmtp_ring_uma_ = hbuf;
-                d_dmtp_ring_ = static_cast<uint16_t*>(dbuf);
-                dmtp_ring_uma_elems_ = need;
-            } else {
+            uint16_t* hbuf = nullptr;
+            try {
+                hbuf = (uint16_t*) hmalloc(need * sizeof(uint16_t), "DMTP UMA prompt tap ring");
+            } catch (...) {
                 (void) cudaGetLastError();
-                hfree(hbuf);
+                hbuf = nullptr;
+            }
+            if (hbuf) {
+                void* dbuf = nullptr;
+                if (cudaHostGetDevicePointer(&dbuf, hbuf, 0) == cudaSuccess && dbuf) {
+                    std::memset(hbuf, 0, need * sizeof(uint16_t));
+                    h_dmtp_ring_uma_ = hbuf;
+                    d_dmtp_ring_ = static_cast<uint16_t*>(dbuf);
+                    dmtp_ring_uma_elems_ = need;
+                } else {
+                    (void) cudaGetLastError();
+                    hfree(hbuf);
+                    dmtp_ring_uma_elems_ = need;
+                }
+            } else {
+                dmtp_ring_uma_elems_ = need;
             }
         }
         if (d_dmtp_ring_) {

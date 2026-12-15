@@ -2451,16 +2451,25 @@ void q4_kv_compact_all_layers(const Q4KvCompactLayer* d_layers, int n_layers, in
     struct MappedKvCache {
         const Q4KvCompactLayer* src = nullptr;
         int n = 0;
-        const void* k0 = nullptr;
+        std::vector<Q4KvCompactLayer> host_copy;
         void* dev_tbl = nullptr;
         size_t cap = 0;
         std::vector<const void*> refs;
         std::vector<gpu::metal::Access> modes;
     };
     static MappedKvCache cache;
-    if (cache.src != d_layers || cache.n != n_layers || cache.k0 != hl[0].k_primary || !cache.dev_tbl) {
-        const size_t need = size_t(n_layers) * sizeof(Q4KvCompactLayer);
+    const size_t need = size_t(n_layers) * sizeof(Q4KvCompactLayer);
+    const bool stale = cache.src != d_layers || cache.n != n_layers || !cache.dev_tbl ||
+                       cache.host_copy.size() != size_t(n_layers) ||
+                       std::memcmp(cache.host_copy.data(), hl, need) != 0;
+    if (stale) {
+        cache.host_copy.clear();
         if (!cache.dev_tbl || cache.cap < need) {
+            if (cache.dev_tbl) {
+                (void) gpu::free_device(cache.dev_tbl);
+                cache.dev_tbl = nullptr;
+                cache.cap = 0;
+            }
             void* p = nullptr;
             const size_t alloc_b = std::max<size_t>(need, 64ULL * sizeof(Q4KvCompactLayer));
             if (gpu::malloc_device_raw(&p, alloc_b) != gpu::kSuccess)
@@ -2493,7 +2502,7 @@ void q4_kv_compact_all_layers(const Q4KvCompactLayer* d_layers, int n_layers, in
         }
         cache.src = d_layers;
         cache.n = n_layers;
-        cache.k0 = hl[0].k_primary;
+        cache.host_copy.assign(hl, hl + n_layers);
     }
     const size_t elems = size_t(n_kv) * size_t(head_dim);
     Q4Args a;
