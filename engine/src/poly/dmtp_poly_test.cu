@@ -13,6 +13,9 @@
 #include "draft_head_screen.hpp"
 #include "fattn.hpp"
 #include "sampler.hpp"
+#if defined(STRATA_GPU_METAL)
+#include "strata/gpu/metal.hpp"
+#endif
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -972,10 +975,101 @@ void test_synthetic_dmtp(int dev) {
                 REQUIRE(tok_ng[i] == tok_g[i], "graph vs non-graph token mismatch");
                 REQUIRE(std::abs(prob_ng[i] - prob_g[i]) < 1e-5f, "graph vs non-graph prob mismatch");
             }
-            // Test warm_commit & early commit path
-            #if !defined(STRATA_GPU_METAL)
-            REQUIRE(d.warm_commit(err), ("warm_commit failed: " + err).c_str());
-            #endif  // warm_commit is CUDA/HIP-only (Metal early commit is a no-op)
+            // Test warm_commit + commit_after + wait_early_commit parity vs synchronous context()
+            {
+                const size_t tap_elems = (size_t) M.NT * (size_t) M.N;
+                float* d_zero_taps = nullptr;
+                CHECK_CUDA(cudaMalloc(&d_zero_taps, 8u * tap_elems * sizeof(float)));
+                CHECK_CUDA(cudaMemset(d_zero_taps, 0, 8u * tap_elems * sizeof(float)));
+
+                cudaStream_t prod_st = nullptr;
+                cudaEvent_t ev_prod = nullptr;
+                CHECK_CUDA(cudaStreamCreate(&prod_st));
+                CHECK_CUDA(cudaEventCreateWithFlags(&ev_prod, cudaEventDisableTiming));
+
+                for (int ec_graph = 1; ec_graph >= 0; --ec_graph) {
+                    if (ec_graph == 0 && wf != DmtpWeightFormat::kQ8) continue;
+                    d.set_graphs_enabled(ec_graph != 0);
+                    REQUIRE(d.warm_commit(err), ("warm_commit failed: " + err).c_str());
+                    if (ec_graph) REQUIRE(d.prepare(err), ("prepare after warm_commit failed: " + err).c_str());
+                    REQUIRE(d.context(d_taps, 132, 0, err), ("early parity context 0..132 failed: " + err).c_str());
+                    // Poison positions 132..139 with zeros so stale ring data cannot mask a broken commit_after
+                    REQUIRE(d.context(d_zero_taps, 8, 132, err), ("early parity poison 132..139 failed: " + err).c_str());
+
+                    // Commit 1: n = 3 rows at pos0 = 132 (scalar GEMM path when Q8)
+                    CHECK_CUDA(cudaMemcpyAsync(d.landing(), d_taps + 132u * tap_elems,
+                                               3u * tap_elems * sizeof(float), cudaMemcpyDeviceToDevice, prod_st));
+                    CHECK_CUDA(cudaEventRecord(ev_prod, prod_st));
+                    REQUIRE(d.commit_after(ev_prod, d.landing(), 3, 132, err),
+                            ("commit_after(3, 132) failed: " + err).c_str());
+
+                    // Wait GPU-side on prod_st before overwriting landing() with commit 2
+                    d.wait_early_commit(prod_st);
+
+                    // Commit 2: n = 5 rows at pos0 = 135 (MMA32 path when Q8 + MMA=1, wraps sliding ring)
+                    CHECK_CUDA(cudaMemcpyAsync(d.landing(), d_taps + 135u * tap_elems,
+                                               5u * tap_elems * sizeof(float), cudaMemcpyDeviceToDevice, prod_st));
+                    CHECK_CUDA(cudaEventRecord(ev_prod, prod_st));
+                    REQUIRE(d.commit_after(ev_prod, d.landing(), 5, 135, err),
+                            ("commit_after(5, 135) failed: " + err).c_str());
+
+                    // Immediately draft_core + draft without host early_commit_sync (verifies internal wait_early_commit)
+                    std::vector<float> ec_hidden((size_t) 6 * M.N), ec_delta(M.N);
+                    REQUIRE(d.draft_core(d_emb, d_hmtp, ctx_len, d_hidden, d_delta, err),
+                            ("early commit draft_core failed: " + err).c_str());
+                    CHECK_CUDA(cudaMemcpy(ec_hidden.data(), d_hidden, ec_hidden.size() * sizeof(float),
+                                          cudaMemcpyDeviceToHost));
+                    CHECK_CUDA(cudaMemcpy(ec_delta.data(), d_delta, ec_delta.size() * sizeof(float),
+                                          cudaMemcpyDeviceToHost));
+                    const double ec_hdiff = max_abs_diff(ec_hidden.data(), got_hidden.data(), ec_hidden.size());
+                    const double ec_ddiff = max_abs_diff(ec_delta.data(), got_delta.data(), ec_delta.size());
+                    REQUIRE(ec_hdiff < 1e-5, "early commit hidden mismatch vs sync context()");
+                    REQUIRE(ec_ddiff < 1e-5, "early commit delta mismatch vs sync context()");
+
+                    int32_t tok_ec[7] = {};
+                    float prob_ec[7] = {};
+                    int n_ec = 0;
+                    REQUIRE(d.draft(ctx_len, anchor, t1_tok, tok_ec, prob_ec, n_ec, err),
+                            ("early commit draft failed: " + err).c_str());
+                    REQUIRE(n_ec == 7, "early commit draft must return 7 tokens");
+                    for (int i = 0; i < 7; ++i) {
+                        REQUIRE(tok_ec[i] == tok_g[i], "early commit draft token mismatch vs sync context()");
+                        REQUIRE(std::abs(prob_ec[i] - prob_g[i]) < 1e-5f,
+                                "early commit draft prob mismatch vs sync context()");
+                    }
+                    REQUIRE(d.early_commit_sync(err), ("early_commit_sync failed: " + err).c_str());
+                }
+                d.set_graphs_enabled(true);
+                cudaEventDestroy(ev_prod);
+                cudaStreamDestroy(prod_st);
+                cudaFree(d_zero_taps);
+            }
+
+            // Test bind_device_embed + prepare + warm_commit parity vs bind_host_embed
+            if (wf == DmtpWeightFormat::kQ8 && l4_q8 == 0) {
+                float* d_emb_tbl = nullptr;
+                CHECK_CUDA(cudaMalloc(&d_emb_tbl, h_embed_table.size() * sizeof(float)));
+                CHECK_CUDA(cudaMemcpy(d_emb_tbl, h_embed_table.data(), h_embed_table.size() * sizeof(float),
+                                      cudaMemcpyHostToDevice));
+                REQUIRE(d.bind_device_embed(d_emb_tbl, 0u /*F32*/, M.V, err),
+                        ("bind_device_embed failed: " + err).c_str());
+                REQUIRE(!d.uses_host_embed(), "uses_host_embed() must be false after bind_device_embed()");
+                REQUIRE(d.prepare(err), ("prepare after bind_device_embed failed: " + err).c_str());
+                REQUIRE(d.warm_commit(err), ("warm_commit after bind_device_embed failed: " + err).c_str());
+                REQUIRE(d.context(d_taps, ctx_len, 0, err), ("device_embed context failed: " + err).c_str());
+                int32_t tok_de[7] = {};
+                float prob_de[7] = {};
+                int n_de = 0;
+                REQUIRE(d.draft(ctx_len, anchor, -1 /*unused with device embed*/, tok_de, prob_de, n_de, err),
+                        ("device_embed draft failed: " + err).c_str());
+                REQUIRE(n_de == 7, "device_embed draft must return 7 tokens");
+                for (int i = 0; i < 7; ++i) {
+                    REQUIRE(tok_de[i] == tok_g[i], "bind_device_embed draft token mismatch vs bind_host_embed");
+                    REQUIRE(std::abs(prob_de[i] - prob_g[i]) < 1e-5f,
+                            "bind_device_embed draft prob mismatch vs bind_host_embed");
+                }
+                cudaFree(d_emb_tbl);
+            }
 
             // Test W2-A Deliverable 1: DMTP + DraftHeadScreen (shared & owned table) greedy exact parity + graph=non-graph
             // AND exact Leviathan rejection sampling statistical parity (N=4096, chi-squared & KS p > 0.05)!
@@ -1209,7 +1303,81 @@ void test_synthetic_dmtp(int dev) {
     cudaFree(d_taps); cudaFree(d_emb); cudaFree(d_hmtp); cudaFree(d_head);
     cudaFree(d_hidden); cudaFree(d_delta); cudaFree(d_t1_tok); cudaFree(d_t1_prob);
     std::filesystem::remove_all(dir);
-    std::printf("  PASS: synthetic DMTP parity (BF16/Q8/NVFP4, L4 F16/Q8, sliding+full wraparound, graph=non-graph)\n");
+    std::printf("  PASS: synthetic DMTP parity (BF16/Q8/NVFP4, L4 F16/Q8, sliding+full wraparound, early_commit, device_embed, graph=non-graph)\n");
+
+#if defined(STRATA_GPU_METAL)
+    // 3e. Bit-exact strided FP32->BF16 tap copy parity vs DmtpDrafter::f32_to_bf16
+    {
+        cudaStream_t st = nullptr;
+        CHECK_CUDA(cudaStreamCreate(&st));
+        const struct Case { int n_embd; int rows; int64_t src_stride; int64_t out_stride; int slot; } cases[] = {
+            {300, 5, 384, 5 * 300, 2},
+            {2048, 8, 2048, 5 * 2048, 4},
+        };
+        std::mt19937 brng(4242);
+        std::normal_distribution<float> bnd(0.0f, 10.0f);
+        for (const Case& c : cases) {
+            const size_t src_elems = (size_t) c.rows * (size_t) c.src_stride;
+            const size_t out_elems = (size_t) c.rows * (size_t) c.out_stride;
+            const size_t flat_elems = (size_t) c.rows * (size_t) c.n_embd;
+            std::vector<float> h_src(src_elems, 0.0f);
+            std::vector<float> h_flat(flat_elems, 0.0f);
+            const uint32_t edge_bits[] = {
+                0x00000000u, 0x80000000u, 0x3F800000u, 0xBF800000u,
+                0x3F808000u, 0x3F818000u, 0x3F808001u, 0xBF808000u,
+                0xBF818000u, 0x00000001u, 0x007FFFFFu, 0x7F7FFFFFu,
+                0x7F800000u, 0xFF800000u,
+            };
+            for (int r = 0; r < c.rows; ++r) {
+                for (int i = 0; i < c.n_embd; ++i) {
+                    float v = bnd(brng);
+                    if (r == 0 && (size_t) i < sizeof(edge_bits) / sizeof(edge_bits[0])) {
+                        std::memcpy(&v, &edge_bits[i], 4);
+                    }
+                    h_src[(size_t) r * (size_t) c.src_stride + (size_t) i] = v;
+                    h_flat[(size_t) r * (size_t) c.n_embd + (size_t) i] = v;
+                }
+            }
+            const uint16_t kSentinel = 0xA55Au;
+            std::vector<uint16_t> h_out(out_elems, kSentinel);
+            std::vector<uint16_t> h_ref(flat_elems, 0u);
+
+            float *d_src = nullptr, *d_flat = nullptr;
+            uint16_t *d_out = nullptr, *d_ref = nullptr;
+            CHECK_CUDA(cudaMalloc(&d_src, src_elems * sizeof(float)));
+            CHECK_CUDA(cudaMalloc(&d_flat, flat_elems * sizeof(float)));
+            CHECK_CUDA(cudaMalloc(&d_out, out_elems * sizeof(uint16_t)));
+            CHECK_CUDA(cudaMalloc(&d_ref, flat_elems * sizeof(uint16_t)));
+            CHECK_CUDA(cudaMemcpy(d_src, h_src.data(), src_elems * sizeof(float), cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_flat, h_flat.data(), flat_elems * sizeof(float), cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_out, h_out.data(), out_elems * sizeof(uint16_t), cudaMemcpyHostToDevice));
+
+            DmtpDrafter::f32_to_bf16(d_flat, d_ref, flat_elems, st);
+            DmtpDrafter::tap_copy_rows_bf16(d_src, c.src_stride, d_out + (size_t) c.slot * (size_t) c.n_embd,
+                                            c.out_stride, c.n_embd, c.rows, st);
+            CHECK_CUDA(cudaStreamSynchronize(st));
+            CHECK_CUDA(cudaMemcpy(h_out.data(), d_out, out_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(h_ref.data(), d_ref, flat_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+
+            for (int r = 0; r < c.rows; ++r) {
+                for (int64_t j = 0; j < c.out_stride; ++j) {
+                    const uint16_t got = h_out[(size_t) r * (size_t) c.out_stride + (size_t) j];
+                    const int64_t lo = (int64_t) c.slot * c.n_embd;
+                    const int64_t hi = lo + c.n_embd;
+                    if (j >= lo && j < hi) {
+                        const uint16_t want = h_ref[(size_t) r * (size_t) c.n_embd + (size_t) (j - lo)];
+                        REQUIRE(got == want, "tap_copy_rows_bf16 bit mismatch vs f32_to_bf16");
+                    } else {
+                        REQUIRE(got == kSentinel, "tap_copy_rows_bf16 clobbered outside slot stride");
+                    }
+                }
+            }
+            cudaFree(d_src); cudaFree(d_flat); cudaFree(d_out); cudaFree(d_ref);
+        }
+        cudaStreamDestroy(st);
+        std::printf("  PASS: tap_copy_rows_bf16 matches f32_to_bf16 bit-for-bit across strided rows\n");
+    }
+#endif
 }
 
 // ============================================================================
@@ -1322,6 +1490,9 @@ int main(int argc, char** argv) {
     }
     const int dev = 0;
     CHECK_CUDA(cudaSetDevice(dev));
+#if defined(STRATA_GPU_METAL)
+    strata::gpu::metal::set_optimize(true);
+#endif
     cudaDeviceProp prop{};
     CHECK_CUDA(cudaGetDeviceProperties(&prop, dev));
     std::printf("poly_dmtp_test on GPU 0: %s (SM %d.%d, %.1f GiB)\n",

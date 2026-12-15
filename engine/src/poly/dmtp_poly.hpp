@@ -254,6 +254,11 @@ public:
     /// Copy single-stream rows (`post_next_hc_mix`) into strided tap landing buffer.
     static void tap_copy_rows(const float* src, int64_t src_stride, float* out, int64_t out_stride,
                               int n_embd, int rows, void* stream);
+#if defined(STRATA_GPU_METAL)
+    /// Copy single-stream FP32 rows into strided BF16 tap ring buffer (round-to-nearest-even).
+    static void tap_copy_rows_bf16(const float* src, int64_t src_stride, uint16_t* out, int64_t out_stride,
+                                   int n_embd, int rows, void* stream);
+#endif
     /// Convert FP32 rows to BF16 for compact long-prompt host tap ring staging.
     static void f32_to_bf16(const float* src, uint16_t* dst, size_t n, void* stream);
     /// Gather `rows` token embeddings from device `tok_embd_dev` (`tok_type`, `n_vocab`) for device `tokens_dev[rows]`.
