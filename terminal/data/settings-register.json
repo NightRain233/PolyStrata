@@ -22140,6 +22140,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_AUTOTUNE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/hw_topo.cpp",
+     "line": 212,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": "1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "rollback",
+   "owner": "metal/poly",
+   "note": "Master rollback switch for Apple Silicon automatic Metal capability promotion, topology/RAM scaling, and in-situ EMA bandits (default on; =0 returns to conservative baseline).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_BATCH_ATTN_WIDE",
    "backends": [
     "metal"
@@ -25107,7 +25142,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 8495,
+     "line": 8529,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -25120,10 +25155,12 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/MAC.md"
+   ],
    "status": "opt-in",
    "owner": "metal/poly",
-   "note": "Maximum token aggregation window per layer for --moe-agg in strata-poly (default 8192; auto picks 16384 on >=64 GiB RAM else 8192, or explicit multiple of 1024 in 4096..32768; fail-fast validated).",
+   "note": "Maximum token aggregation window per layer for --moe-agg in strata-poly (default 8192; opt-in auto picks 16384 on >=64 GiB RAM else 8192, or explicit multiple of 1024 in 4096..32768; fail-fast validated).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -27574,6 +27611,39 @@
    "status": "opt-in",
    "owner": "metal/poly",
    "note": "Opt-in adaptive follow() expert swap burst throttling by available host RAM (--swap-adaptive). Default off.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_TEST_GPU_CORES",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/hw_topo.cpp",
+     "line": 160,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "research",
+   "owner": "metal/poly",
+   "note": "Test-only override for Metal physical GPU core count (1..512) bypassing IOKit AGXAccelerator probe.",
    "retire_after": "",
    "retired_in": ""
   },

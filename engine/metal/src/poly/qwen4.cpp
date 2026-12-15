@@ -1434,12 +1434,9 @@ static bool q4_is_apple10() noexcept {
 }
 
 bool q4_metal_gr_fused_enabled() noexcept {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_METAL_GR_FUSED");
-        if (v != nullptr && *v) return std::strcmp(v, "1") == 0;
-        return q4_is_apple10();
-    }();
-    return on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_GR_FUSED");
+    if (env >= 0) return env != 0;
+    return metal_detail::hw_topo().is_apple10;
 }
 
 bool q4_metal_parallel_waves_enabled() noexcept {

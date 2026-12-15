@@ -3,6 +3,7 @@
 #include "strata/poly/kernels.hpp"
 #if defined(STRATA_GPU_METAL)
 #include "strata/gpu/metal.hpp"
+#include "../../metal/src/poly/hw_topo.hpp"
 #endif
 
 #include <algorithm>
@@ -11,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 using strata::poly::Engine;
@@ -548,7 +550,8 @@ int main() {
 
 #if defined(STRATA_GPU_METAL)
     // 4. STRATA_METAL_STAGE_SORT + STRATA_METAL_STAGERS parsing & bit-identical staging
-    require(!PrefillTestEngine::test_parse_stage_sort(nullptr), "null stage_sort defaults false");
+    strata::poly::metal_detail::set_metal_autotune_override_for_test(1);
+    require(PrefillTestEngine::test_parse_stage_sort(nullptr), "null stage_sort defaults true with autotune");
     require(!PrefillTestEngine::test_parse_stage_sort("0"), "0 stage_sort false");
     require(PrefillTestEngine::test_parse_stage_sort("1"), "1 stage_sort true");
     require(PrefillTestEngine::test_parse_stage_sort("on"), "on stage_sort true");
@@ -556,7 +559,10 @@ int main() {
     try { (void) PrefillTestEngine::test_parse_stage_sort("2"); } catch (const std::runtime_error&) { bad = true; }
     require(bad, "invalid stage_sort must throw");
 
-    require(PrefillTestEngine::test_parse_stagers(nullptr) == 4, "null stagers defaults 4");
+    const unsigned hc = std::thread::hardware_concurrency();
+    const int want_stagers = hc > 0 ? std::clamp((int) hc, 4, 8) : 8;
+    require(PrefillTestEngine::test_parse_stagers(nullptr) == want_stagers,
+            "null stagers defaults to clamp(hw_concurrency, 4, 8) with autotune");
     require(PrefillTestEngine::test_parse_stagers("1") == 1, "stagers=1");
     require(PrefillTestEngine::test_parse_stagers("16") == 16, "stagers=16");
     for (const char* bad_s : {"0", "17", "abc", "-1"}) {
@@ -564,6 +570,10 @@ int main() {
         try { (void) PrefillTestEngine::test_parse_stagers(bad_s); } catch (const std::runtime_error&) { threw = true; }
         require(threw, "invalid stagers must throw");
     }
+    strata::poly::metal_detail::set_metal_autotune_override_for_test(0);
+    require(!PrefillTestEngine::test_parse_stage_sort(nullptr), "null stage_sort defaults false with autotune=0");
+    require(PrefillTestEngine::test_parse_stagers(nullptr) == 4, "null stagers defaults 4 with autotune=0");
+    strata::poly::metal_detail::set_metal_autotune_override_for_test(-1);
     eng.test_stage_copy_parity();
 
 #if defined(STRATA_HAS_METAL_SME)

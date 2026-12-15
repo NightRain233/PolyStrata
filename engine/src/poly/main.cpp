@@ -24,6 +24,7 @@
 #include "strata/core/conversation_file.hpp"
 #if defined(STRATA_GPU_METAL)
 #include "strata/gpu/metal.hpp"
+#include "../../metal/src/poly/hw_topo.hpp"
 #include "../../metal/src/poly/moe_mpp.hpp"
 #endif
 #include "strata/core/conversation_memory.hpp"
@@ -5630,6 +5631,19 @@ static bool poly_load_control_vectors(const Options& o, std::string& err) {
 int main(int argc, char** argv) {
     std::set_terminate(on_terminate);
     no_power_throttling();
+#if defined(__APPLE__) && defined(STRATA_GPU_METAL)
+    try {
+        strata::poly::metal_detail::metal_autotune_validate_env();
+        if (strata::poly::metal_detail::metal_autotune_enabled()) {
+            if (const char* v = std::getenv("STRATA_NEON_DOT_ROWS"); !v || !*v) {
+                setenv("STRATA_NEON_DOT_ROWS", "1", v ? 1 : 0);
+            }
+        }
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "strata-poly: %s\n", e.what());
+        return 2;
+    }
+#endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     // The cached experts' warp kernel and 32 of them a launch (native_mmvq_slots_wide()), the HIP build's default,
     // here too unless STRATA_SLOTS_WARP says otherwise: the same bits, and on lab-pro6000 (RTX PRO 6000) Qwen3.6
@@ -6180,10 +6194,10 @@ int main(int argc, char** argv) {
         else if (a == "--batch-mtp-cap") batch_mtp_cap = std::max(0, std::atoi(val()));
         else if (a == "--prompt-batch") o.prompt_batch = std::atoi(val());
         else if (a == "--stage-mib") o.stage_mib = std::atoi(val());
-        else if (a == "--stage-fit") o.stage_fit = true;
-        else if (a == "--no-stage-fit") o.stage_fit = false;
-        else if (a == "--moe-agg") o.moe_agg = true;
-        else if (a == "--no-moe-agg") o.moe_agg = false;
+        else if (a == "--stage-fit") { o.stage_fit = true; o.stage_fit_explicit = true; }
+        else if (a == "--no-stage-fit") { o.stage_fit = false; o.stage_fit_explicit = true; }
+        else if (a == "--moe-agg") { o.moe_agg = true; o.moe_agg_explicit = true; }
+        else if (a == "--no-moe-agg") { o.moe_agg = false; o.moe_agg_explicit = true; }
         else if (a == "--stage-ahead") o.stage_ahead = std::atoi(val());
         else if (a == "--stage-ring") {
             o.stage_ring = std::atoi(val()) != 0;

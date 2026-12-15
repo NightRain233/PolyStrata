@@ -63,6 +63,9 @@ def main() -> int:
 
     base_env = dict(os.environ, STRATA_GPU_EXPERTS="1", STRATA_FREEZE_EXPERTS="1")
     for k in (
+        "STRATA_METAL_AUTOTUNE",
+        "STRATA_METAL_TEST_GPU_CORES",
+        "STRATA_METAL_MOE_MPP",
         "STRATA_METAL_MOE_AGG",
         "STRATA_METAL_STAGE_FIT",
         "STRATA_METAL_ZERO_COPY_RES",
@@ -135,8 +138,18 @@ def main() -> int:
         return r.returncode, tops, r.stdout.strip(), r.stderr
 
     # 1a. Multi-pack & single-expert overflow stress on tiny-qwen35moe (256 tokens, b=32 -> 8 packs, rr_cap=64)
-    _, t_def, o_def, err_def = run_cli(qwen, toks_256, [], with_draft=False)
+    #     Baseline is explicit --no-moe-agg; default (autotune ON) enables moe_agg automatically.
+    _, t_def, o_def, err_def = run_cli(qwen, toks_256, ["--no-moe-agg"], with_draft=False)
     assert len(t_def) >= 4, (t_def, err_def)
+
+    _, t_auto_agg, o_auto_agg, err_auto_agg = run_cli(
+        qwen, toks_256, [], {"STRATA_METAL_PROF": "1", "STRATA_METAL_PROFILE": "1"}, with_draft=False
+    )
+    assert has_moe_gather(err_auto_agg), ("default Metal did not execute poly_gather_half_v8/i8", err_auto_agg)
+    assert "poly_moe_gather_add_v4" in err_auto_agg, ("default Metal did not execute poly_moe_gather_add_v4", err_auto_agg)
+    assert "poly_mm_idx_" not in err_auto_agg, ("default Metal unexpectedly executed poly_mm_idx_", err_auto_agg)
+    assert o_auto_agg == o_def, (o_auto_agg, o_def)
+    assert_top1_close(t_auto_agg, t_def, "qwen_256_auto_nodraft")
 
     _, t_agg, o_agg, err_agg = run_cli(
         qwen, toks_256, ["--moe-agg"], {"STRATA_METAL_PROF": "1", "STRATA_METAL_PROFILE": "1"}, with_draft=False
@@ -149,7 +162,7 @@ def main() -> int:
 
     # 2-pack (!host) path: 64 tokens -> read(63) with b=32 -> 2 packs in r0 halves without h_res_
     toks_64 = ",".join(str((i * 7 + 3) % 240 + 1) for i in range(64))
-    _, t_64_def, o_64_def, _ = run_cli(qwen, toks_64, [], with_draft=False)
+    _, t_64_def, o_64_def, _ = run_cli(qwen, toks_64, ["--no-moe-agg"], with_draft=False)
     _, t_64_agg, o_64_agg, err_64_agg = run_cli(
         qwen, toks_64, ["--moe-agg"], {"STRATA_METAL_PROF": "1", "STRATA_METAL_PROFILE": "1"}, with_draft=False
     )
@@ -163,15 +176,23 @@ def main() -> int:
     assert o_env == o_def, (o_env, o_def)
     assert_top1_close(t_env, t_def, "qwen_256_env_nodraft")
 
-    # --no-moe-agg and STRATA_METAL_MOE_AGG=0 stay bit-identical to default
+    # --no-moe-agg, STRATA_METAL_MOE_AGG=0, and STRATA_METAL_AUTOTUNE=0 stay bit-identical to --no-moe-agg baseline
     _, t_noagg, o_noagg, _ = run_cli(qwen, toks_256, ["--moe-agg", "--no-moe-agg"], with_draft=False)
     assert o_noagg == o_def and t_noagg == t_def, (o_noagg, o_def, t_noagg, t_def)
 
     _, t_env0, o_env0, _ = run_cli(qwen, toks_256, ["--moe-agg"], {"STRATA_METAL_MOE_AGG": "0"}, with_draft=False)
     assert o_env0 == o_def and t_env0 == t_def, (o_env0, o_def, t_env0, t_def)
 
+    _, t_auto0, o_auto0, err_auto0 = run_cli(
+        qwen, toks_256, [], {"STRATA_METAL_AUTOTUNE": "0", "STRATA_METAL_PROF": "1", "STRATA_METAL_PROFILE": "1"},
+        with_draft=False,
+    )
+    assert "poly_moe_gather_add_v4" not in err_auto0, ("AUTOTUNE=0 unexpectedly ran moe_agg", err_auto0)
+    assert o_auto0 == o_def, (o_auto0, o_def)
+    assert_top1_close(t_auto0, t_def, "qwen_256_autotune0_nodraft")
+
     # Draft enabled (--window 4)
-    _, t_ddef, o_ddef, err_ddef = run_cli(qwen, toks_256, [], with_draft=True)
+    _, t_ddef, o_ddef, err_ddef = run_cli(qwen, toks_256, ["--no-moe-agg"], with_draft=True)
     assert len(t_ddef) >= 4, (t_ddef, err_ddef)
 
     _, t_dagg, o_dagg, _ = run_cli(qwen, toks_256, ["--moe-agg"], with_draft=True)
@@ -239,7 +260,7 @@ def main() -> int:
     assert_top1_close(t_sme_all, t_def, "qwen_256_agg_sme_100pct_f32", tol=1e-4)
 
     # 1c. Tiny tail pack (133 tokens, b=32 -> 4 packs of 32 + 1 pack of 5 < moe_stage_min_rows())
-    _, t_133_def, o_133_def, _ = run_cli(qwen, toks_133, [], with_draft=False)
+    _, t_133_def, o_133_def, _ = run_cli(qwen, toks_133, ["--no-moe-agg"], with_draft=False)
     _, t_133_agg, o_133_agg, _ = run_cli(qwen, toks_133, ["--moe-agg"], with_draft=False)
     assert o_133_agg == o_133_def, (o_133_agg, o_133_def)
     assert_top1_close(t_133_agg, t_133_def, "qwen_133_tiny_tail")
@@ -279,17 +300,21 @@ def main() -> int:
         assert len(reqs) >= 2 and len(reqs[0]) == 4 and len(reqs[1]) == 4, (reqs, lines)
         return info[0], resumes, reqs[0], reqs[1]
 
+    info_off, res_off, g1_off, g2_off = run_serve_prefix(["--no-moe-agg"])
     info_def, res_def, g1_def, g2_def = run_serve_prefix([])
     info_agg, res_agg, g1_agg, g2_agg = run_serve_prefix(["--moe-agg"])
-    assert "moe_agg=0" in info_def, info_def
+    assert "moe_agg=0" in info_off, info_off
+    assert "moe_agg=1" in info_def, info_def
     assert "moe_agg=1" in info_agg, info_agg
-    assert res_def == res_agg and "RESUME 160" in res_agg, (res_def, res_agg)
-    assert g1_agg == g1_def, (g1_agg, g1_def)
-    assert g2_agg == g2_def, (g2_agg, g2_def)
+    assert res_off == res_def == res_agg and "RESUME 160" in res_agg, (res_off, res_def, res_agg)
+    assert g1_agg == g1_def == g1_off, (g1_agg, g1_def, g1_off)
+    assert g2_agg == g2_def == g2_off, (g2_agg, g2_def, g2_off)
 
     # 1d2. --serve multi-request with STRATA_METAL_SME_LONG=1 exercising dynamic agg_h_cpu_ resize
-    #      (224 -> 2200 tokens, crossing both 1024 and 2048 granularity boundaries) + turn_at=160 RESUME 160!
+    #      (224 -> 2200 -> 256 tokens, crossing 1024/2048 granularity boundaries AND crossing the 4-call
+    #      sme_share_bandit_ warmup into post-warmup steady state) + turn_at=160 RESUME 160!
     prompt_big = ",".join(str((i * 17 + 11) % 240 + 1) for i in range(2200))
+    prompt_c = ",".join(str((i * 19 + 7) % 240 + 1) for i in range(256))
 
     def run_serve_sme_resize(extra: list[str], extra_env: dict[str, str] | None = None):
         env = dict(base_env)
@@ -304,6 +329,7 @@ def main() -> int:
         script = (
             f"GEN 4 temperature=0 turn_at=160 {prompt_a}\n"
             f"GEN 4 temperature=0 {prompt_big}\n"
+            f"GEN 4 temperature=0 {prompt_c}\n"
             f"GEN 4 temperature=0 {prompt_b}\n"
             "QUIT\n"
         )
@@ -317,12 +343,12 @@ def main() -> int:
                 reqs[-1].append(l)
             elif l.startswith("DONE "):
                 reqs.append([])
-        assert len(reqs) >= 3 and all(len(reqs[i]) == 4 for i in range(3)), (reqs, lines)
+        assert len(reqs) >= 4 and all(len(reqs[i]) == 4 for i in range(4)), (reqs, lines)
         traces = []
         for l in lines:
             if l.startswith("TTRACE "):
                 traces.append(json.loads(l[7:]))
-        return resumes, reqs[:3], traces
+        return resumes, reqs[:4], traces
 
     res_rdef, greqs_def, _ = run_serve_sme_resize([])
     res_rsme, greqs_sme, traces_sme = run_serve_sme_resize(
@@ -332,24 +358,26 @@ def main() -> int:
     assert res_rdef == res_rsme and "RESUME 160" in res_rsme, (res_rdef, res_rsme)
     assert greqs_sme == greqs_def, (greqs_sme, greqs_def)
     prefill_traces = [ev for ev in traces_sme if ev.get("kind") == "prefill_chunk"]
-    assert len(prefill_traces) >= 2 and all(ev.get("cpu_experts", 0) > 0 for ev in prefill_traces[:2]), prefill_traces
+    # First 2 prefills (4 layers) run warmup (both arms sampled -> cpu_experts > 0); 3rd prefill (layers 5-6) runs
+    # post-warmup steady state on whichever arm won. All 3 must maintain exact expert accounting.
+    assert len(prefill_traces) >= 3 and all(ev.get("cpu_experts", 0) > 0 for ev in prefill_traces[:2]), prefill_traces
     # In --serve, prompt(N) runs read(N-1) via moe_rows_agg() + step(1) for the last token (<= 2 layers * 2 used = 4
     # GPU experts not counted in batch_cached/batch_staged). Verify CPU SME2 rows are NOT double-counted into batch_*.
-    for ev in prefill_traces[:2]:
+    for ev in prefill_traces[:3]:
         batch_gpu = ev["batch_cached"] + ev["batch_staged"]
         assert ev["gpu_experts"] + ev["cpu_experts"] == ev["chunk_tokens"] * 4, ev
         assert 0 <= ev["gpu_experts"] - batch_gpu <= 4, ev
 
-    # Also verify FP16 BNNS mode in --serve multi-request resize + RESUME 160 completes cleanly with cpu_experts > 0.
+    # Also verify FP16 BNNS mode in --serve multi-request resize + post-warmup steady state + RESUME 160.
     res_rsme_f16, greqs_sme_f16, traces_sme_f16 = run_serve_sme_resize(
         ["--stage-fit", "--moe-agg", "--stage-ring", "1"],
         {"STRATA_METAL_SME_LONG": "1", "STRATA_POLY_SME_MIN_ROWS": "1"},
     )
     assert "RESUME 160" in res_rsme_f16, res_rsme_f16
-    assert greqs_sme_f16[0] == greqs_def[0] and greqs_sme_f16[2] == greqs_def[2], (greqs_sme_f16, greqs_def)
+    assert greqs_sme_f16[0] == greqs_def[0] and greqs_sme_f16[3] == greqs_def[3], (greqs_sme_f16, greqs_def)
     prefill_traces_f16 = [ev for ev in traces_sme_f16 if ev.get("kind") == "prefill_chunk"]
-    assert len(prefill_traces_f16) >= 2 and all(ev.get("cpu_experts", 0) > 0 for ev in prefill_traces_f16[:2]), prefill_traces_f16
-    for ev in prefill_traces_f16[:2]:
+    assert len(prefill_traces_f16) >= 3 and all(ev.get("cpu_experts", 0) > 0 for ev in prefill_traces_f16[:2]), prefill_traces_f16
+    for ev in prefill_traces_f16[:3]:
         batch_gpu = ev["batch_cached"] + ev["batch_staged"]
         assert ev["gpu_experts"] + ev["cpu_experts"] == ev["chunk_tokens"] * 4, ev
         assert 0 <= ev["gpu_experts"] - batch_gpu <= 4, ev
@@ -366,18 +394,22 @@ def main() -> int:
     )
     assert "RESUME 160" in res_rsme_100 and greqs_sme_100 == greqs_def, (res_rsme_100, greqs_sme_100, greqs_def)
     prefill_traces_100 = [ev for ev in traces_sme_100 if ev.get("kind") == "prefill_chunk"]
-    assert len(prefill_traces_100) >= 2, prefill_traces_100
-    for ev in prefill_traces_100[:2]:
+    assert len(prefill_traces_100) >= 3, prefill_traces_100
+    for ev in prefill_traces_100[:3]:
         assert ev["batch_cached"] == 0 and ev["batch_staged"] == 0, ev
         assert ev["cpu_experts"] >= (ev["chunk_tokens"] - 1) * 4, ev
 
     # 1e. --serve INFO moe_agg=0/1 CLI/env precedence + invalid STRATA_METAL_MOE_AGG=maybe fail-fast
     for srv_flags, srv_env, want in (
-        ([], {}, "moe_agg=0"),
+        ([], {}, "moe_agg=1"),
+        ([], {"STRATA_METAL_AUTOTUNE": "0"}, "moe_agg=0"),
+        (["--no-moe-agg"], {}, "moe_agg=0"),
         (["--moe-agg"], {}, "moe_agg=1"),
+        (["--moe-agg"], {"STRATA_METAL_AUTOTUNE": "0"}, "moe_agg=1"),
         ([], {"STRATA_METAL_MOE_AGG": "1"}, "moe_agg=1"),
         (["--moe-agg", "--no-moe-agg"], {}, "moe_agg=0"),
         (["--moe-agg"], {"STRATA_METAL_MOE_AGG": "0"}, "moe_agg=0"),
+        (["--no-metal-optimize"], {}, "moe_agg=0"),
     ):
         e = dict(base_env)
         e.update(srv_env)
@@ -407,7 +439,9 @@ def main() -> int:
         return total
 
     toks_512 = ",".join(str((i * 7 + 3) % 240 + 1) for i in range(512))
-    _, t_512_def, o_512_def, _ = run_cli(qwen, toks_512, ["--prompt-batch", "64"], with_draft=False, max_ctx=1024)
+    _, t_512_def, o_512_def, _ = run_cli(
+        qwen, toks_512, ["--prompt-batch", "64", "--no-moe-agg"], with_draft=False, max_ctx=1024
+    )
     _, t_512_agg0, o_512_agg0, err_512_agg0 = run_cli(
         qwen, toks_512, ["--prompt-batch", "64", "--moe-agg"],
         {"STRATA_METAL_PROF": "1", "STRATA_METAL_PROFILE": "1"},
@@ -445,21 +479,22 @@ def main() -> int:
     assert o_512_w3b == o_512_def, (o_512_w3b, o_512_def)
     assert_top1_close(t_512_w3b, t_512_def, "qwen_512_wave3b_all_flags", tol=1e-4)
 
-    # Dense DqCache hit verification across 4x128 packs (--prompt-batch 128 --moe-agg)
+    # Dense DqCache hit verification across 4x128 packs (--prompt-batch 128 --moe-agg):
+    # default (autotune ON) enables DQ_CACHE automatically; explicit DQ_CACHE=0 rolls it back.
     _, t_512_b128_nc, o_512_b128_nc, err_b128_nc = run_cli(
         qwen, toks_512, ["--prompt-batch", "128", "--moe-agg"],
-        {"STRATA_METAL_PROF": "1", "STRATA_METAL_PROFILE": "1"},
+        {"STRATA_METAL_DQ_CACHE": "0", "STRATA_METAL_PROF": "1", "STRATA_METAL_PROFILE": "1"},
         with_draft=False, max_ctx=1024,
     )
     _, t_512_b128_dc, o_512_b128_dc, err_b128_dc = run_cli(
         qwen, toks_512, ["--prompt-batch", "128", "--moe-agg"],
-        {"STRATA_METAL_DQ_CACHE": "1", "STRATA_METAL_PROF": "1", "STRATA_METAL_PROFILE": "1"},
+        {"STRATA_METAL_PROF": "1", "STRATA_METAL_PROFILE": "1"},
         with_draft=False, max_ctx=1024,
     )
     dq_nc = kernel_calls(err_b128_nc, "poly_dq_")
     dq_dc = kernel_calls(err_b128_dc, "poly_dq_")
     assert dq_nc > 0 and dq_dc > 0 and dq_dc < dq_nc, (
-        "STRATA_METAL_DQ_CACHE=1 did not reduce dense poly_dq_ dispatches across 4 packs",
+        "default DQ_CACHE (autotune ON) did not reduce dense poly_dq_ dispatches vs DQ_CACHE=0 across 4 packs",
         dq_nc, dq_dc, err_b128_nc, err_b128_dc,
     )
     assert o_512_b128_dc == o_512_b128_nc, (o_512_b128_dc, o_512_b128_nc)
@@ -489,9 +524,10 @@ def main() -> int:
         assert o_w == o_def, (valid_win, o_w, o_def)
         assert_top1_close(t_w, t_def, f"qwen_256_agg_window_{valid_win}")
 
-    # Partial-tail pack regression on tiny-qwen35moe with Q4_PREFILL_F16=1 (133 = 64+64+5, tail < kStageRows)
+    # Partial-tail pack regression on tiny-qwen35moe with Q4_PREFILL_F16=1 vs =0 (133 = 64+64+5, tail < kStageRows)
     _, t_133_q35_def, o_133_q35_def, _ = run_cli(
-        qwen, toks_133, ["--prompt-batch", "64", "--moe-agg"], with_draft=False, max_ctx=512
+        qwen, toks_133, ["--prompt-batch", "64", "--moe-agg"],
+        {"STRATA_METAL_Q4_PREFILL_F16": "0"}, with_draft=False, max_ctx=512,
     )
     _, t_133_q35_f16, o_133_q35_f16, _ = run_cli(
         qwen, toks_133, ["--prompt-batch", "64", "--moe-agg"],
@@ -501,7 +537,7 @@ def main() -> int:
     assert_top1_close(t_133_q35_f16, t_133_q35_def, "qwen35_133_tail_f16", tol=1e-4)
 
     # 2. tiny-lfm.gguf (no shared expert -> exercises Lfm2Moe::moe_shared zeroing agg_fo_)
-    _, t_lfm_def, o_lfm_def, err_lfm_def = run_cli(lfm, toks_160, [], with_draft=False)
+    _, t_lfm_def, o_lfm_def, err_lfm_def = run_cli(lfm, toks_160, ["--no-moe-agg"], with_draft=False)
     assert len(t_lfm_def) >= 4, (t_lfm_def, err_lfm_def)
     _, t_lfm_agg, o_lfm_agg, err_lfm_agg = run_cli(
         lfm, toks_160, ["--moe-agg"], {"STRATA_METAL_PROF": "1", "STRATA_METAL_PROFILE": "1"}, with_draft=False
@@ -683,9 +719,10 @@ def main() -> int:
         q4_gguf = str(Path(td) / "tiny-qwen4exp.gguf")
         write_tiny_qwen4exp(Path(q4_gguf))
 
-        # (3a) Partial tail pack (133 = 64+64+5): Q8_0 router + Q8_0 shared expert with Q4_PREFILL_F16=1
+        # (3a) Partial tail pack (133 = 64+64+5): Q8_0 router + Q8_0 shared expert with Q4_PREFILL_F16=1 vs =0
         _, t_q4_133_base, o_q4_133_base, _ = run_cli(
-            q4_gguf, toks_133, ["--prompt-batch", "64", "--moe-agg"], with_draft=False, max_ctx=512
+            q4_gguf, toks_133, ["--prompt-batch", "64", "--moe-agg"],
+            {"STRATA_METAL_Q4_PREFILL_F16": "0"}, with_draft=False, max_ctx=512,
         )
         _, t_q4_133_f16, o_q4_133_f16, _ = run_cli(
             q4_gguf, toks_133, ["--prompt-batch", "64", "--moe-agg"],
@@ -694,17 +731,21 @@ def main() -> int:
         assert o_q4_133_f16 == o_q4_133_base, (o_q4_133_f16, o_q4_133_base)
         assert_top1_close(t_q4_133_f16, t_q4_133_base, "qwen4_133_tail_f16", tol=2e-3)
 
-        # (3b) 4-layer 512-token (4x128) Q4_PREFILL_F16=1 + DQ_CACHE=1: direct FP16 hc_attn+hc_ffn & deferred gr_write
+        # (3b) 4-layer 512-token (4x128) default Q4_PREFILL_F16 + DQ_CACHE (autotune ON) vs explicit OFF (=0):
+        #      direct FP16 hc_attn+hc_ffn & deferred gr_write
         _, t_q4_512_base, o_q4_512_base, err_q4_512_base = run_cli(
             q4_gguf, toks_512, ["--prompt-batch", "128", "--moe-agg"],
-            {"STRATA_METAL_PROF": "1", "STRATA_METAL_PROFILE": "1"},
+            {
+                "STRATA_METAL_Q4_PREFILL_F16": "0",
+                "STRATA_METAL_DQ_CACHE": "0",
+                "STRATA_METAL_PROF": "1",
+                "STRATA_METAL_PROFILE": "1",
+            },
             with_draft=False, max_ctx=1024,
         )
         _, t_q4_512_f16, o_q4_512_f16, err_q4_512_f16 = run_cli(
             q4_gguf, toks_512, ["--prompt-batch", "128", "--moe-agg"],
             {
-                "STRATA_METAL_Q4_PREFILL_F16": "1",
-                "STRATA_METAL_DQ_CACHE": "1",
                 "STRATA_METAL_PROF": "1",
                 "STRATA_METAL_PROFILE": "1",
             },
@@ -914,6 +955,79 @@ def main() -> int:
         assert res_ac_base == res_ac_agg and "RESUME 256" in res_ac_agg, (res_ac_base, res_ac_agg)
         assert g1_ac_agg == g1_ac_base, (g1_ac_agg, g1_ac_base)
         assert g2_ac_agg == g2_ac_base, (g2_ac_agg, g2_ac_base)
+
+        # (3d) E2E moe_dq_bandit_ verification: simulated 64-core GPU, MOE_MPP=0, MOE_I8=0, all_cached=1, rr_cap=512
+        #      (--prompt-batch 256 * n_used=2 = 512), 1536 tokens -> cached experts >= 512 rows.
+        #      Verifies bandit warmup probes arm 1 (extra MoE poly_dq_q8_0 dispatches vs MOE_DQ_MIN_ROWS=0),
+        #      matches top-1 logits/tokens, and runs stably past warmup in --serve across 2x4 layers.
+        toks_1536 = ",".join(str((i * 7 + 3) % 240 + 1) for i in range(1536))
+        toks_1536_b = ",".join(str((i * 11 + 5) % 240 + 1) for i in range(1536))
+
+        def run_bandit_cli(label: str, extra_env: dict[str, str]):
+            prof_json = Path(td) / f"prof_bandit_{label}.json"
+            env = dict(all_cached_env)
+            env.update({
+                "STRATA_METAL_TEST_GPU_CORES": "64",
+                "STRATA_METAL_MOE_MPP": "0",
+                "STRATA_METAL_MOE_I8": "0",
+                "STRATA_METAL_PROF": "1",
+                "STRATA_METAL_PROF_JSON": str(prof_json),
+            })
+            env.update(extra_env)
+            cmd = [
+                exe, "--model", q4_gguf, "--tokens", toks_1536, "--max-new", "4", "--max-context", "2048",
+                "--metal-memory", "balanced", "--prompt-batch", "256", "--threads", "2", "--top-probs", "3",
+                "--no-draft",
+            ]
+            r = subprocess.run(cmd, text=True, capture_output=True, env=env, timeout=90)
+            assert r.returncode == 0, f"cmd={cmd}\nenv_delta={extra_env}\nstderr={r.stderr}"
+            tops = [l for l in r.stderr.splitlines() if l.startswith("top ")]
+            prof_data = json.loads(prof_json.read_text(encoding="utf-8"))
+            prof_k = {k["name"]: int(k["dispatches"]) for k in prof_data.get("kernels", [])}
+            return tops, r.stdout.strip(), prof_k
+
+        t_b_dq0, o_b_dq0, prof_b_dq0 = run_bandit_cli("dq0", {"STRATA_METAL_MOE_DQ_MIN_ROWS": "0"})
+        t_b_auto, o_b_auto, prof_b_auto = run_bandit_cli("auto", {})
+        assert prof_b_auto.get("poly_moe_gather_add_v4", 0) > 0, prof_b_auto
+        assert prof_b_auto.get("poly_dq_q8_0", 0) > prof_b_dq0.get("poly_dq_q8_0", 0), (
+            "moe_dq_bandit_ did not probe arm 1 (MoE poly_dq_q8_0) during 4-layer warmup",
+            prof_b_dq0.get("poly_dq_q8_0", 0), prof_b_auto.get("poly_dq_q8_0", 0),
+        )
+        assert o_b_auto == o_b_dq0, (o_b_auto, o_b_dq0)
+        assert_top1_close(t_b_auto, t_b_dq0, "qwen4_1536_moe_dq_bandit", tol=2e-3)
+
+        # Post-warmup --serve check for moe_dq_bandit_ (2 distinct 1536-tok prompts = 8 layers: 4 warmup + 4 steady)
+        def run_bandit_serve(extra_env: dict[str, str]):
+            env = dict(all_cached_env)
+            env.update({
+                "STRATA_METAL_TEST_GPU_CORES": "64",
+                "STRATA_METAL_MOE_MPP": "0",
+                "STRATA_METAL_MOE_I8": "0",
+            })
+            env.update(extra_env)
+            cmd = [
+                exe, "--model", q4_gguf, "--serve", "--metal-memory", "balanced", "--max-context", "2048",
+                "--prompt-batch", "256", "--threads", "2", "--no-draft",
+            ]
+            script = (
+                f"GEN 4 temperature=0 {toks_1536}\n"
+                f"GEN 4 temperature=0 {toks_1536_b}\n"
+                "QUIT\n"
+            )
+            r = subprocess.run(cmd, input=script, text=True, capture_output=True, env=env, timeout=120)
+            assert r.returncode == 0, (cmd, extra_env, r.stderr)
+            reqs: list[list[str]] = [[]]
+            for l in r.stdout.splitlines():
+                if l.startswith("T "):
+                    reqs[-1].append(l)
+                elif l.startswith("DONE "):
+                    reqs.append([])
+            assert len(reqs) >= 2 and len(reqs[0]) == 4 and len(reqs[1]) == 4, (reqs, r.stdout)
+            return reqs[:2]
+
+        g_bs_dq0 = run_bandit_serve({"STRATA_METAL_MOE_DQ_MIN_ROWS": "0"})
+        g_bs_auto = run_bandit_serve({})
+        assert g_bs_auto == g_bs_dq0, (g_bs_auto, g_bs_dq0)
 
     print("prefill_phase2_e2e_test: OK")
     return 0

@@ -155,6 +155,48 @@ both old and replacement buffers. If that cannot fit, the request reports an all
 does not silently shorten the selected context. Explicit `--kv-whole` still allocates the full KV
 capacity. A frozen expert split is never resized to make room for KV growth.
 
+### Automatic Metal tuning
+
+On Apple Silicon (`M1` through `M5`, `Base` / `Pro` / `Max` / `Ultra`, `8 GB` to `512 GB`), `strata-poly` adjusts its
+Metal kernels automatically without chip-name lists or disk cache files:
+
+1. **ISA capabilities:** at load time, the engine checks the GPU family and turns on verified lossless prefill and decode
+   paths automatically (whole-layer staging fit, aggregated MoE, sorted parallel staging, zero-copy residuals, dense
+   dequant caching, fused Qwen4 prefill paths, and matrix-unit MPP + INT8 dense/DqCache + fused GR read paths on Apple10
+   GPUs; chunked GDN on Apple9 and older). On Apple7–9 GPUs, `STRATA_METAL_GR_FUSED` stays off by default in the engine
+   to preserve FP32 GR reads (enabled for Qwen4 by `run-qwen4.sh` and overridable with `STRATA_METAL_GR_FUSED=0`).
+   Opt-in lossy INT8 MoE (`STRATA_METAL_MOE_I8`) stays off unless set explicitly.
+2. **Physical GPU core count (`IOKit AGXAccelerator`):** the engine reads the GPU's core count from macOS and scales
+   matrix-multiply, tile-width, and recurrent-scan occupancy thresholds continuously across 7–80+ cores. It unlocks
+   256-slot GPU expert deduplication (`STRATA_METAL_DEDUP_256`) at 16+ cores (`Pro`/`Max`/`Ultra`) and split-K
+   `poly_mul_q8_0_k4` at 32+ cores (`Max`/`Ultra`).
+3. **Unified memory and CPU cores (`hw.memsize`):** layer dequant cache capacity scales by RAM (`64 MiB` at `<= 12 GB`,
+   `96 MiB` at `16–24 GB`, `128 MiB` above `24 GB`), full recurrent snapshots unlock at `>= 48 GB` (subject to
+   free-memory headroom), conversation-cache headroom scales below `32 GB` (`1,024 MiB` on `16 GB`), and staging worker
+   threads clamp to `4..8` by CPU core count. The `--moe-agg` aggregation window stays at its `8,192`-token default
+   (measured `6,245.8` vs `5,585.3 tok/s` at 16K `--prompt-batch 1024` under `MOE_MPP=1` on a 256 GB M5 Ultra because
+   `16,384` spills SLC; set `STRATA_METAL_MOE_AGG_WINDOW=auto` or `4096..32768` to opt into wider windows, e.g. with
+   `STRATA_METAL_MOE_I8`).
+4. **In-situ online tuning:** for the two runtime choices that depend on live memory and CPU load — large all-cached MoE
+   dequantization on 16+ GPU cores (when `MOE_MPP` and `MOE_I8` are inactive) and hybrid CPU SME2 + GPU prefill splits
+   when `STRATA_METAL_SME_LONG=1` is enabled — a lightweight in-memory two-way EMA bandit compares both paths during a
+   short warm-up, locks onto the faster path with no steady-state synchronization, and re-checks on an exponential
+   backoff schedule. Nothing is written to disk.
+
+| Mac class (examples) | GPU cores | Unified memory | Auto occupancy / dedup / split-K | Auto RAM tiers (`DqCache` / full snaps) |
+| --- | --- | --- | --- | --- |
+| M1–M3 Air / Mini (`Base`) | 7–10 | 8–12 GB | 64-slot dedup, standard Q8_0 | `64 MiB` / off |
+| M4 / M5 (`Base`) | 8–10 | 16–24 GB | M4: 64-slot dedup; M5 (Apple10): MPP + 256-slot dedup | `96 MiB` / off |
+| M1–M5 `Pro` | 16–20 | 24–48 GB | 256-slot dedup; `MOE_DQ` bandit when all-cached | `96–128 MiB` / on at `>= 48 GB` |
+| M1–M5 `Max` | 32–40 | 36–128 GB | 256-slot dedup + Q8_0 split-K + GDN `jt=32` | `128 MiB` / on at `>= 48 GB` |
+| M1–M5 `Ultra` | 64–80 | 64–512 GB | 256-slot dedup + Q8_0 split-K + GDN `tb=8` (M5: full Apple10 MPP + INT8 `DqCache`) | `128 MiB` / on |
+
+To disable the automatic Metal tuning switches (capability promotion, topology/RAM scaling, and online EMA bandits) and
+return to the conservative baseline, set `STRATA_METAL_AUTOTUNE=0` before starting. The Metal staging ring
+(`--stage-ring`) follows `--metal-optimize` independently; disable it with `--stage-ring 0`,
+`STRATA_METAL_STAGE_RING=0`, or `--no-metal-optimize`. Any explicit CLI flag (`--no-stage-fit`, `--no-moe-agg`,
+`--stage-ring 0`) or individual `STRATA_METAL_*` environment variable overrides the automatic choice.
+
 ### Qwen4-35B-A3B and `run-qwen4.sh`
 
 `terminal/tools/run-qwen4.sh` starts `Qwen4-35B-A3B` on a Mac with one command, for chat and agent apps such as Linger.
@@ -171,7 +213,7 @@ What `--mode linger` picks:
 
 | Unified memory | Context | Slots | Attention cache | Speed-ups that change answers |
 | --- | --- | --- | --- | --- |
-| 18 GB or less | 24,576 | 2 | BasinKV with QSA (pool 256 MiB), fp16 snapshots | on |
+| 18 GB or less | 24,576 | 2 | BasinKV with QSA (pool 384 MiB), fp16 snapshots | on |
 | 19 to 47 GB | 32,768 | 2 | BasinKV with QSA (pool 512 MiB at 24 GB or less, else 768), fp16 snapshots | on |
 | 48 to 95 GB | 65,536 | 4 | whole Q8_0 cache in memory (`--kv-whole --kv q8_0`) | off |
 | 96 GB or more | 131,072 | 8 | whole Q8_0 cache in memory (`--kv-whole --kv q8_0`) | off |
@@ -190,10 +232,17 @@ is given), `--mmproj PATH` (pictures, with `strata-vision` next to `strata-poly`
 `GET /v1/trace`). `--mode multi`, `linger-batch2`, `single` and `single-lossless` are fixed presets; `--help` says
 what each one passes.
 
-The launcher sets `STRATA_METAL_IQ3S_K1=1`, `STRATA_NEON_DOT_ROWS=1` and `STRATA_METAL_GR_FUSED=1` in every mode, and
-`STRATA_METAL_STAGE_SORT=1` and `STRATA_METAL_STAGERS=8` in the two Linger modes. Set any of them to `0` before
-starting to turn it off. Before it starts the server, it builds the optional `_fast_stream` extension when the Mac has
-a C compiler (`terminal/serve/build_fast_stream.py`); without one, the server streams through plain Python as before.
+Verified lossless Metal optimizations (`STRATA_METAL_IQ3S_K1`, `STRATA_NEON_DOT_ROWS`, `STRATA_METAL_STAGE_SORT`,
+`STRATA_METAL_STAGERS`, `STRATA_METAL_MUL_AT`, `STRATA_METAL_ZERO_COPY_RES`, `STRATA_METAL_DQ_CACHE`,
+`STRATA_METAL_DQ_CACHE_I8`, `STRATA_METAL_Q4_PREFILL_F16`, `STRATA_METAL_PREFILL_FUSE`, `--stage-fit` and `--moe-agg`)
+are now on by default inside `strata-poly`, and `--stage-ring` follows `--metal-optimize` (disable via `--stage-ring 0`
+or `STRATA_METAL_STAGE_RING=0`). `STRATA_METAL_GR_FUSED` is Apple10-default inside the engine and enabled by default in
+`run-qwen4.sh` for Qwen4 (`STRATA_METAL_GR_FUSED=0` turns it off). `STRATA_METAL_MOE_AGG_WINDOW` stays at its `8,192`
+default (pass `auto` or `4096..32768` to opt in). Set `STRATA_METAL_AUTOTUNE=0` before starting to roll back the
+automatic tuning switches, or set any individual variable (such as `STRATA_METAL_GDN_CHUNK=0` or
+`STRATA_METAL_MOE_AGG_WINDOW=16384`) and the launcher passes it through. Before it starts the server,
+it builds the optional `_fast_stream` extension when the Mac has a C compiler (`terminal/serve/build_fast_stream.py`);
+without one, the server streams through plain Python as before.
 A `strata-poly` that does not know `--basinkv-pool-mib` gets the BasinKV options without it.
 
 The engine's PLE table switches: `--ple-direct` reads the table's rows from disk, `--ple-mmap` maps the table (the

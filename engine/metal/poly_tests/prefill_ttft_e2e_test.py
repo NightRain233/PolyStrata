@@ -25,6 +25,8 @@ def main() -> int:
     lfm = sys.argv[3] if len(sys.argv) > 3 else None
 
     env = dict(os.environ, STRATA_GPU_EXPERTS="1", STRATA_FREEZE_EXPERTS="1")
+    for k in ("STRATA_METAL_AUTOTUNE", "STRATA_METAL_STAGE_SORT", "STRATA_METAL_STAGERS"):
+        env.pop(k, None)
     toks_64 = ",".join(str((i % 20) + 1) for i in range(64))
     toks_320 = ",".join(str((i % 20) + 1) for i in range(320))
     toks_other = ",".join(str((i % 15) + 30) for i in range(10))
@@ -149,8 +151,12 @@ def main() -> int:
         tops = [l for l in r.stderr.splitlines() if l.startswith("top ")]
         return tops, r.stdout.strip(), r.stderr
 
+    expected_stagers = min(8, max(4, os.cpu_count() or 8))
     t_sdef, o_sdef, err_sdef = run_320_env(["--stage-ring", "1"], {})
-    assert "Metal staging opt:" not in err_sdef, err_sdef
+    assert f"stage_sort=on stagers={expected_stagers}" in err_sdef, err_sdef
+    t_auto0, o_auto0, err_auto0 = run_320_env(["--stage-ring", "1"], {"STRATA_METAL_AUTOTUNE": "0"})
+    assert "Metal staging opt:" not in err_auto0, err_auto0
+    assert t_auto0 == t_sdef and o_auto0 == o_sdef, (t_auto0, t_sdef)
     for stagers in ("1", "4", "8"):
         t_ss, o_ss, err_ss = run_320_env(["--stage-ring", "1"],
                                          {"STRATA_METAL_STAGE_SORT": "1", "STRATA_METAL_STAGERS": stagers})

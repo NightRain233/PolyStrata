@@ -17,8 +17,11 @@
 #include "checkpoint_dtype.hpp"
 #include "cpu_experts.hpp"
 #include "host_res_alloc.hpp"
-#if defined(STRATA_GPU_METAL) && defined(STRATA_HAS_METAL_SME)
+#if defined(STRATA_GPU_METAL)
+#include "../../metal/src/poly/online_tune.hpp"
+#if defined(STRATA_HAS_METAL_SME)
 #include "cpu_experts_sme.hpp"
+#endif
 #endif
 #include "poly_tree.hpp"
 #include "strata/poly/kernels.hpp"
@@ -129,10 +132,13 @@ struct Options {
     int stage_mib = 0;            ///< the buffer the experts that are not cached pass through, never more than a
                                   ///< layer's experts take; 0: 128 where a read can widen it (stage_read_mib) on
                                   ///< CUDA, else 2048, about what a layer of Q2_K experts leaves out of the cache
-    bool stage_fit = false;       ///< opt-in Metal whole-layer stage auto-fit (--stage-fit / STRATA_METAL_STAGE_FIT=1;
-                                  ///< explicit --stage-mib N always overrides)
-    bool moe_agg = false;         ///< opt-in Metal whole-layer token-aggregated streaming MoE (--moe-agg /
-                                  ///< STRATA_METAL_MOE_AGG=1; default off)
+    bool stage_fit = false;           ///< Metal whole-layer stage auto-fit (default ON on Metal with metal_optimize &
+                                      ///< autotune; --stage-fit / --no-stage-fit / STRATA_METAL_STAGE_FIT; explicit
+                                      ///< --stage-mib N always overrides)
+    bool stage_fit_explicit = false;  ///< true when --stage-fit or --no-stage-fit was explicitly passed on the CLI
+    bool moe_agg = false;             ///< Metal whole-layer token-aggregated streaming MoE (default ON on Metal with
+                                      ///< metal_optimize & autotune; --moe-agg / --no-moe-agg / STRATA_METAL_MOE_AGG)
+    bool moe_agg_explicit = false;    ///< true when --moe-agg or --no-moe-agg was explicitly passed on the CLI
     int stage_read_mib = -1;      ///< a read of several calls: the staging buffer grows to this, at most what a
                                   ///< layer's experts take, with VRAM the expert cache lends it until the read is
                                   ///< done (end_read()), so that each layer's experts are copied once a read, not
@@ -399,7 +405,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 26;
+constexpr uint32_t kPolyEngineAbiRev = 27;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -2454,6 +2460,11 @@ protected:
     bool mstage_need_ev_free_ = false;            ///< main thread only: non-ring moe_rows() used stage_ since last sync
     int read_next_moe_il_ = -1;                   ///< main thread only: next MoE layer for cross-layer pre-staging on last pack
     int metal_moe_dq_min_rows_ = 0;               ///< opt-in STRATA_METAL_MOE_DQ_MIN_ROWS (>= 0, default 0 = off)
+    bool metal_moe_dq_explicit_ = false;          ///< true when STRATA_METAL_MOE_DQ_MIN_ROWS was explicitly set in env
+    metal_detail::OnlineTwoWayBandit moe_dq_bandit_;   ///< in-situ EMA bandit for MOE_DQ vs poly_mm on >=16c all-cached
+#if defined(STRATA_HAS_METAL_SME)
+    metal_detail::OnlineTwoWayBandit sme_share_bandit_; ///< in-situ EMA bandit for SME_SHARE (0.0 vs 0.30) under SME_LONG
+#endif
     int metal_moe_agg_window_ = kMaxAggWindow;    ///< opt-in STRATA_METAL_MOE_AGG_WINDOW (default 8192; auto or 4096..32768 step 1024)
     size_t metal_stage_fit_cap_ = 0;              ///< balanced Metal arena/4 cap computed in fill_expert_cache() for --stage-fit
     bool metal_zero_copy_res_ = false;            ///< opt-in STRATA_METAL_ZERO_COPY_RES=1 (zero-copy UMA residuals in read())

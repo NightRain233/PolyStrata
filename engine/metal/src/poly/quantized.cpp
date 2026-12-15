@@ -234,6 +234,8 @@ DqCacheCfg parse_dq_cache_env() {
         if (s == "1" || s == "true" || s == "on" || s == "yes") cfg.enabled = true;
         else if (s == "0" || s == "false" || s == "off" || s == "no") cfg.enabled = false;
         else throw std::runtime_error(std::string("invalid STRATA_METAL_DQ_CACHE (expected 0/1/false/true/off/on): ") + raw);
+    } else {
+        cfg.enabled = metal_autotune_enabled();
     }
     if (const char* raw = std::getenv("STRATA_METAL_DQ_CACHE_I8"); raw && *raw) {
         std::string s(raw);
@@ -242,8 +244,10 @@ DqCacheCfg parse_dq_cache_env() {
         else if (s == "0" || s == "false" || s == "off" || s == "no") cfg.i8_enabled = false;
         else throw std::runtime_error(std::string("invalid STRATA_METAL_DQ_CACHE_I8 (expected 0/1/false/true/off/on): ") + raw);
     }
-    const uint64_t ram = dq_host_ram_bytes();
-    size_t mib = (ram > 0 && ram <= (uint64_t(24) << 30)) ? 96u : 128u;
+    const uint64_t ram = hw_topo().host_ram_bytes ? hw_topo().host_ram_bytes : dq_host_ram_bytes();
+    size_t mib = (ram > 0 && ram <= (uint64_t(12) << 30)) ? 64u
+               : (ram > 0 && ram <= (uint64_t(24) << 30)) ? 96u
+                                                         : 128u;
     if (const char* raw = std::getenv("STRATA_METAL_DQ_CACHE_MIB"); raw && *raw) {
         char* end = nullptr;
         errno = 0;
@@ -313,7 +317,7 @@ struct LayerDqCache {
         cursor = 0;
         layer_enabled = false;
         i8_enabled.store(cfg.i8_enabled, std::memory_order_release);
-        if (!cfg.enabled || cfg.cap_bytes == 0) {
+        if (!cfg.enabled || cfg.cap_bytes == 0 || !gpu::metal::optimize() || !mm_ready()) {
             active_stream.store(nullptr, std::memory_order_release);
             owner_stream = nullptr;
             return;
@@ -1171,14 +1175,12 @@ const char* quant_name(int t) {
     default:return nullptr;
     }
 }
-// Opt-in Metal k1/k1g/k1_gu_swiglu_q8 fast paths for IQ3_S (type 21) and IQ2_XXS (type 16).
-// Keeps default paths 100% byte-identical until measured faster on target models (e.g. GSQ-RCO-IQ3_XXS).
+// Metal k1/k1g/k1_gu_swiglu_q8 fast paths for IQ3_S (type 21) and IQ2_XXS (type 16).
+// Default ON under STRATA_METAL_AUTOTUNE=1; explicit STRATA_METAL_IQ3S_K1=0/1 overrides.
 bool metal_iq3s_k1_enabled() {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_METAL_IQ3S_K1");
-        return v && std::string_view(v) == "1";
-    }();
-    return on;
+    static const int env = parse_optional_bool_env("STRATA_METAL_IQ3S_K1");
+    if (env >= 0) return env != 0;
+    return metal_autotune_enabled();
 }
 }
 namespace strata::kernels {
