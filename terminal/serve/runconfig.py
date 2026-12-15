@@ -53,6 +53,8 @@ EDITABLE = [
     ("lazy_load", "bool", "Start without loading the model; the first request loads it (text only)"),
     ("engine_silence_s", "num>=0", "End a request when the engine says nothing for this long (default 300 s, 0 = wait)"),
     ("api_monitor", "bool", "Keep the last 100 requests' prompts and answers in memory for /api-monitor"),
+    ("trace_events", "bool",
+     "Emit lightweight engine timing trace events (TTRACE) for /v1/trace and Monitor #ttrace (off by default)"),
     ("switch_on_request", "bool", "List every installed model in /v1/models and load the one a request names "
                                   "(#38; read from the config the server starts with)"),
     ("open_browser", "bool", "Open the Monitor page in the browser when the model is ready"),

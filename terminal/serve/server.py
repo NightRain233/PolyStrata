@@ -1940,6 +1940,11 @@ class StrataEngine:
         self.pump = threading.Thread(target=self._pump, daemon=True)
         self.pump.start()
 
+    _CACHE_STAT_KEYS = (
+        "expert_slots", "expert_slots_full", "experts", "all_cached",
+        "expert_cache_mib", "expert_cache_full_mib", "vram_free_mib", "vram_used_mib",
+    )
+
     def _pump(self):
         proc, lines = self.proc, self.lines             # this process's: a restart replaces both (#344)
         slot_q = self.slot_q
@@ -2001,6 +2006,32 @@ class StrataEngine:
                             self.trace_events.append(ev)
                 except (ValueError, TypeError):
                     pass
+                continue
+            if line.startswith("CSTAT "):
+                updates = {}
+                for kv in line.split()[1:]:
+                    if "=" not in kv:
+                        continue
+                    k, _, v = kv.partition("=")
+                    if k in self._CACHE_STAT_KEYS and v and v.isascii() and (
+                        v.isdigit() or (v[0] == "-" and len(v) > 1 and v[1:].isdigit())
+                    ):
+                        updates[k] = int(v)
+                if updates and self.proc is proc:
+                    cur = self.info or {}
+                    old_all = cur.get("all_cached")
+                    merged = {**cur, **updates}
+                    experts = merged.get("experts")
+                    slots = merged.get("expert_slots")
+                    if (isinstance(experts, int) and not isinstance(experts, bool) and experts > 0
+                            and isinstance(slots, int) and not isinstance(slots, bool)):
+                        merged["all_cached"] = 1 if slots >= experts else 0
+                    self.info = merged
+                    if merged.get("all_cached") != old_all:
+                        cv = getattr(self, "slot_cv", None)
+                        if cv is not None:
+                            with cv:
+                                cv.notify_all()
                 continue
             if line.startswith(("BT ", "BDONE ")) and slot_q:   # --batch: a batch slot's own lines
                 try:
@@ -2345,11 +2376,7 @@ class StrataEngine:
                 out = {}
                 for kv in line.split()[1:]:
                     k, _, v = kv.partition("=")
-                    out[k] = int(v) if v.lstrip("-").isdigit() else v
-                self.info.update({k: out[k] for k in ("expert_slots", "expert_slots_full", "experts", "all_cached", "vram_free_mib")
-                                  if k in out})
-                if isinstance(out.get("experts"), int) and out["experts"] > 0 and isinstance(out.get("expert_slots"), int):
-                    self.info["all_cached"] = 1 if out["expert_slots"] >= out["experts"] else 0
+                    out[k] = int(v) if (v and v.isascii() and (v.isdigit() or (v[0] == "-" and len(v) > 1 and v[1:].isdigit()))) else v
                 cards = out.get("cards")                     # #533 per-GPU free, keyed by CUDA device id (a card the command did not act on is reported too).
                 if isinstance(cards, str):
                     per = {}
@@ -2360,7 +2387,13 @@ class StrataEngine:
                             per[str(dev)] = {"mapped_mib": mapped_mib, "free_mib": free_mib}
                     if per:
                         out["per_device"] = per
-                self.info["vram"] = out
+                merged = {**(self.info or {}), **{k: out[k] for k in self._CACHE_STAT_KEYS if k in out}, "vram": out}
+                experts = merged.get("experts")
+                slots = merged.get("expert_slots")
+                if (isinstance(experts, int) and not isinstance(experts, bool) and experts > 0
+                        and isinstance(slots, int) and not isinstance(slots, bool)):
+                    merged["all_cached"] = 1 if slots >= experts else 0
+                self.info = merged
                 cv = getattr(self, "slot_cv", None)
                 if cv is not None:
                     with cv:
@@ -6467,16 +6500,22 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
 
 
 def trace_events_args(args: list[str], exe: str | None = None, cfg: dict | None = None) -> list[str]:
-    """Opt-in lightweight engine trace control lines (TTRACE) when STRATA_TRACE_EVENTS is truthy."""
+    """Opt-in lightweight engine trace control lines (TTRACE) via --trace-events, cfg["trace_events"], or STRATA_TRACE_EVENTS."""
     if "--trace-events" in args:
         return args
-    cfg_env = cfg.get("env") if isinstance(cfg, dict) else None
-    if isinstance(cfg_env, dict) and "STRATA_TRACE_EVENTS" in cfg_env:
-        val = cfg_env.get("STRATA_TRACE_EVENTS")
-        raw = "" if val is None else str(val).strip().lower()
-    else:
-        raw = (os.environ.get("STRATA_TRACE_EVENTS") or "").strip().lower()
-    if raw not in ("1", "true", "yes", "on"):
+    want: bool | None = None
+    if isinstance(cfg, dict) and "trace_events" in cfg and cfg["trace_events"] is not None:
+        if isinstance(cfg["trace_events"], bool):
+            want = cfg["trace_events"]
+    if want is None:
+        cfg_env = cfg.get("env") if isinstance(cfg, dict) else None
+        if isinstance(cfg_env, dict) and "STRATA_TRACE_EVENTS" in cfg_env:
+            val = cfg_env.get("STRATA_TRACE_EVENTS")
+            raw = "" if val is None else str(val).strip().lower()
+        else:
+            raw = (os.environ.get("STRATA_TRACE_EVENTS") or "").strip().lower()
+        want = raw in ("1", "true", "yes", "on")
+    if not want:
         return args
     if not exe or engine_has_text(exe, b"--trace-events") is not True:
         return args
@@ -15350,6 +15389,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                     help="maximum seconds waiting for the first engine turn (0.1..600; off by default)")
     ap.add_argument("--batch-telemetry", action=argparse.BooleanOptionalAction, default=None,
                     help="opt in to low-rate engine decode-window samples for /v1/telemetry")
+    ap.add_argument("--trace-events", action="store_true", default=False,
+                    help="opt-in lightweight engine timing trace events (TTRACE) for /v1/trace and Monitor #ttrace "
+                         "(also \"trace_events\": true in the config or $STRATA_TRACE_EVENTS=1; default off)")
     ap.add_argument("--offline", action="store_true",
                     help="do not fetch remote image URLs or start MCP/tool subprocesses")
     ap.add_argument("--gpu", help="the GPU to run on, as nvidia-smi numbers them, or several for a layer split "
@@ -15499,6 +15541,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                                                           config_bytes, launch_args)
     if "batch_telemetry" in cfg and type(cfg["batch_telemetry"]) is not bool:
         ap.error("batch_telemetry must be true or false")
+    if "trace_events" in cfg and cfg["trace_events"] is not None and type(cfg["trace_events"]) is not bool:
+        ap.error("trace_events must be true or false")
     try:
         ready_path = ready_file.preflight(a.ready_file) if a.ready_file else None
     except ValueError as e:
@@ -15599,6 +15643,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         cfg_overrides["_cli_prefill_cache_bias_max"] = True
     if a.prefill_prefetch:
         cfg_overrides["prefill_prefetch"] = True
+    if a.trace_events:
+        cfg_overrides["trace_events"] = True
     if a.reasoning_budget_tokens is not None:
         if a.reasoning_budget_tokens < 0:
             ap.error("--reasoning-budget-tokens must be 0 or more")

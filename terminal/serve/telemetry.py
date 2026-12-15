@@ -992,6 +992,7 @@ class _Metal:
         self.index = index
         self._run = run or self._ioreg
         self.sensors = None
+        self._last_block = None
         if sensors is not None:
             self.attach_sensors(sensors)
         if run is None:                     # the real registry: read once per process for what does not change (a plan asked it six times)
@@ -1048,28 +1049,43 @@ class _Metal:
     def name(self):
         return self._name
 
+    @staticmethod
+    def _stat(block, key):
+        m = re.search(r'"%s"=([0-9.]+)' % re.escape(key), block)
+        return float(m.group(1)) if m else None
+
     def read(self):
         b = self._block()
         if b is None:
+            self._last_block = (time.monotonic(), None)
             return {}
 
-        def num(key):
-            m = re.search(r'"%s"=([0-9.]+)' % re.escape(key), b)
-            return float(m.group(1)) if m else None
-
         out = {}
-        u = num("Device Utilization %")
+        u = self._stat(b, "Device Utilization %")
         if u is None:                      # older chips report only the renderer and the tiler
-            r, t = num("Renderer Utilization %"), num("Tiler Utilization %")
+            r, t = self._stat(b, "Renderer Utilization %"), self._stat(b, "Tiler Utilization %")
             u = max(v for v in (r, t) if v is not None) if (r is not None or t is not None) else None
         out["util"] = int(u) if u is not None else None
-        used = num("In use system memory")
+        used = self._stat(b, "In use system memory")
         out["mem_used"] = int(used) if used is not None else None
         out["mem_total"] = metal_working_set()
         if self.sensors is not None:
             out["temp"] = self.sensors.gpu_temp()
             out["power"] = self.sensors.gpu_power()
+        self._last_block = (time.monotonic(), b)
         return out
+
+    def mem_alloc(self) -> int | None:
+        """macOS Metal: total GPU-allocated system memory (`Alloc system memory`, bytes), reusing the cached `_block()`."""
+        cached = getattr(self, "_last_block", None)
+        if cached is not None and time.monotonic() - cached[0] < self.FRESH_S:
+            b = cached[1]
+        else:
+            b = self._block()
+        if b is None:
+            return None
+        alloc = self._stat(b, "Alloc system memory")
+        return int(alloc) if alloc is not None else None
 
 
 # ------------------------------------------------------------------------------------------------ Intel Arc
@@ -1965,6 +1981,12 @@ class Telemetry:
                               "pcie_own_gen": r.get("pcie_own_gen"), "pcie_path": r.get("pcie_path")}
                              for (i, r), (_, reader) in zip(reads, self.gpus)]
             s.update({f"gpu_{k}": v for k, v in g.items()})
+            if len(self.gpus) == 1:
+                mem_alloc_fn = getattr(self.gpus[0][1], "mem_alloc", None)
+                if callable(mem_alloc_fn):
+                    alloc = mem_alloc_fn()
+                    if isinstance(alloc, int) and not isinstance(alloc, bool):
+                        s["gpu_mem_alloc"] = alloc
             s["gpu_pcie_bottleneck"] = pcie_bottleneck(reads)
         if self.ps:
             try:

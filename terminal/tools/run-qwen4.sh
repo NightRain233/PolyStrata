@@ -48,11 +48,12 @@ MTP_WINDOW_OVERRIDE=""
 DFLASH2_INPUT=""
 MMPROJ_INPUT=""
 SAVE_PROFILE=""
-USE_DRAFT_VOCAB="0"
+USE_DRAFT_VOCAB="${USE_DRAFT_VOCAB:-1}"
 USE_QSA="1"
 USE_PROFILE="1"
 USE_SWAP_ADAPTIVE="1"
 USE_TRACE_EVENTS="0"
+USE_API_MONITOR="0"
 FORCE_BASINKV="0"
 FORCE_LOSSLESS="0"
 FORCE_FAST="0"
@@ -110,11 +111,12 @@ usage() {
   --save-profile <PATH>      指定并持续记录热点专家统计文件（透传给 strata-poly --expert-profile，如 expert-profile-linger.txt）
   --effort-position <POS>    覆盖 server JSON effort_position：end（默认，保持 KV 前缀对齐）或 start
   --reasoning-budget <N>     覆盖未指定预算时的默认思考上限 reasoning_budget_tokens（默认 0，交由 server answer_room 动态为回答预留 25% max_tokens；可显式指定正整数硬上限如 2048）
-  --draft-vocab              启用零拷贝 106K 中英草稿词表（--draft-vocab-file，MTP/DFlash2 草稿只在其中猜词；默认关闭，仅占 0.41 MB）
-  --no-draft-vocab           关闭草稿词表（默认即关闭）
+  --draft-vocab              启用零拷贝 106K 中英草稿词表（--draft-vocab-file，MTP/DFlash2 草稿只在其中猜词；默认开启，仅占 0.41 MB）
+  --no-draft-vocab           关闭默认开启的草稿词表（也可用环境变量 USE_DRAFT_VOCAB=0 关闭）
   --no-qsa                   关闭 --basinkv-qsa（默认在 BasinKV 模式下开启）
   --no-swap-adaptive         关闭 <=24 GB Linger 模式自动开启的 --swap-adaptive 内存水位限流
   --trace                    开启轻量 TTRACE 事件采集（透传 --trace-events，可在 Monitor http://127.0.0.1:<PORT>/#ttrace 查看）
+  --api-monitor              开启 API 请求监控面板 /api-monitor（在内存中保留最近 100 条请求的提示词与回答；默认关闭）
   --no-profile               不加载 expert-profile.txt（若同时传 --save-profile 则以 --save-profile 为准）
   --lossless                 即使在 16–36 GB Mac 上也关闭提速近似项（dense-requant/skip-weight/cache-bias/consensus-bias）
   --force-fast               即使在 >=48 GB Mac 上也强开提速近似项
@@ -179,6 +181,7 @@ while [ $# -gt 0 ]; do
     --no-qsa) USE_QSA="0"; shift;;
     --no-swap-adaptive) USE_SWAP_ADAPTIVE="0"; shift;;
     --trace|--trace-events) USE_TRACE_EVENTS="1"; shift;;
+    --api-monitor) USE_API_MONITOR="1"; shift;;
     --no-profile) USE_PROFILE="0"; shift;;
     --lossless) FORCE_LOSSLESS="1"; shift;;
     --force-fast) FORCE_FAST="1"; shift;;
@@ -870,12 +873,12 @@ LOG_FILE="$CACHE_DIR/engine-${EFFECTIVE_MODE}-${PORT}.log"
 render_config_json() {
   python3 - "$EXE_PATH" "$TERMINAL_DIR" "$TOKENIZER_DIR" "$MODEL_NAME" "$EFFECTIVE_MODE" "$RAM_GB" "$PORT" \
     "$PARALLEL" "$DECODE_QUANTUM" "$SHARED_PREFIX_MIB" "$PREFIX_DIR" "$PIN_DIR" "$EFFECTIVE_RADIX_PREFIX" \
-    "$LOG_FILE" "$EFFORT_POSITION" \
+    "$USE_API_MONITOR" "$LOG_FILE" "$EFFORT_POSITION" \
     "$REASONING_BUDGET" "$DFLASH2_PATH" "$MMPROJ_PATH" "$VISION_EXE" "$MODEL_FILE" \
     "${ARGS[@]}" <<'PY'
 import json, sys
 (exe_path, term_dir, tok_dir, model_name, mode, ram_gb, port,
- parallel, decode_quantum, sp_mib, sp_dir, pin_dir, radix_prefix, log_file, effort_pos,
+ parallel, decode_quantum, sp_mib, sp_dir, pin_dir, radix_prefix, api_monitor, log_file, effort_pos,
  budget_toks, dflash2_path, mmproj_path, vision_exe, model_file, *args) = sys.argv[1:]
 cfg = {
     "exe": exe_path,
@@ -902,6 +905,8 @@ if int(sp_mib) > 0:
     cfg["shared_prefix_dir"] = sp_dir
 if int(radix_prefix) > 0:
     cfg["radix_prefix"] = True
+if int(api_monitor) > 0:
+    cfg["api_monitor"] = True
 if dflash2_path:
     cfg["drafting"] = "dflash2"
 if pin_dir:
@@ -973,6 +978,7 @@ PASSTHROUGH_ENV_VARS=(
   STRATA_METAL_DF2_ZERO_BLIT
   STRATA_METAL_MTP_CHAIN
   STRATA_POLY_TREE
+  STRATA_TRACE_EVENTS
 )
 ENV_SUMMARY="STRATA_METAL_GR_FUSED=${STRATA_METAL_GR_FUSED} STRATA_METAL_Q4_PREFILL_F16=${STRATA_METAL_Q4_PREFILL_F16}"
 for env_name in "${PASSTHROUGH_ENV_VARS[@]}"; do

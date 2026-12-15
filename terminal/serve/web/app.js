@@ -725,9 +725,26 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, bottl
   setMetric("gpu", hw.gpu_util == null ? null : fmt(hw.gpu_util), "%",
             multi ? per((g) => (g.util == null ? "–" : `${fmt(g.util)}%`)) : st.gpu_name || (st.gpu_note ? "not available" : ""));
   spark("sp-gpu", h.gpu_util, 100);
+  const hasVramAlloc = !multi && (hw.gpu_mem_alloc != null || (eng.vram_used_mib || 0) > 0);
+  let vramSub, vramTip = "";
+  if (multi) {
+    vramSub = per((g) => (g.mem_used == null ? "–" : `${gb(g.mem_used)} GB`));
+  } else if (hasVramAlloc) {
+    const parts = [];
+    if ((eng.vram_used_mib || 0) > 0) parts.push(`Engine ${gb(eng.vram_used_mib * 1048576)} GB`);
+    if (hw.gpu_mem_alloc != null) parts.push(`Alloc ${gb(hw.gpu_mem_alloc)} GB`);
+    if (eng.expert_slots) parts.push(`${fmt(eng.expert_slots)} experts`);
+    vramSub = parts.join(" · ");
+    vramTip = hw.gpu_mem_alloc != null
+      ? "Main figure is resident GPU memory (In use). Engine and Alloc show Metal allocated buffers; when Alloc is much higher than In use, macOS may have compressed or paged out GPU buffers under memory pressure."
+      : "Main figure is GPU memory in use. Engine shows buffers allocated by the inference engine.";
+  } else {
+    vramSub = eng.expert_slots ? `${fmt(eng.expert_slots)} experts cached` : (st.gpu_note ? "not available on Windows AMD yet" : "");
+  }
   setMetric("vram", hw.gpu_mem_used == null ? null : gb(hw.gpu_mem_used), hw.gpu_mem_total ? `/ ${gb(hw.gpu_mem_total, 0)} GB` : "GB",
-            multi ? per((g) => (g.mem_used == null ? "–" : `${gb(g.mem_used)} GB`))
-                  : eng.expert_slots ? `${fmt(eng.expert_slots)} experts cached` : (st.gpu_note ? "not available on Windows AMD yet" : ""));
+            vramSub, vramTip);
+  $("ml-vram").title = vramTip;
+  $("mv-vram").title = vramTip;
   spark("sp-vram", h.gpu_mem_used, hw.gpu_mem_total);
   // #5457: a card the server cannot read (a Mac has no temperature or power without root and no PCIe link; a Windows AMD card)
   // says so, with the server's own reason, whether or not the GPU has a name
@@ -952,12 +969,14 @@ let ttraceTimer = null, ttraceInflight = false, lastTtrace = null, ttraceErr = n
 
 function summarizeTtrace(snapshot) {
   const num = (v) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : 0);
+  const optNum = (v) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null);
   const events = Array.isArray(snapshot && snapshot.events) ? snapshot.events.filter((e) => e && typeof e === "object") : [];
   const binaryTrace = Boolean(snapshot && snapshot.engine && snapshot.engine.binary_trace);
   const prefill = {total_ms: 0, route_wait_ms: 0, stage_wait_ms: 0, cpu_ms: 0, other_ms: 0, count: 0};
-  const decode = {total_ms: 0, route_wait_ms: 0, cpu_ms: 0, other_ms: 0, count: 0};
+  const decode = {total_ms: 0, route_wait_ms: 0, stage_wait_ms: 0, cpu_ms: 0, other_ms: 0, count: 0};
   let stallCount = 0, maxDecodeWinMs = null;
   let decodeGpuExp = 0, decodeCpuExp = 0, decodeWinTokens = 0, decodeWinMs = 0;
+  let decodeDraftsOff = 0, decodeDraftsAcc = 0, reqDraftsOff = 0, reqDraftsAcc = 0;
   let warmPrefillTok = 0, warmPrefillMs = 0, allPrefillTok = 0, allPrefillMs = 0;
   let reqDecodeTok = 0, reqDecodeMs = 0, reqWarmTok = 0, reqWarmMs = 0;
   const prefillRows = [], decodeRows = [], requestRows = [];
@@ -995,17 +1014,24 @@ function summarizeTtrace(snapshot) {
         batch_cached_pct: bc + bs > 0 ? (100 * bc) / (bc + bs) : null,
       });
     } else if (kind === "decode_window") {
-      const rw = num(ev.route_wait_ms), cm = num(ev.cpu_ms);
-      const other = Math.max(0, dur - rw - cm);
+      const rw = num(ev.route_wait_ms), sw = num(ev.stage_wait_ms), cm = num(ev.cpu_ms);
+      const other = Math.max(0, dur - rw - sw - cm);
       const gExp = num(ev.gpu_experts), cExp = num(ev.cpu_experts), swp = num(ev.swapped_experts);
       const tok = num(ev.tokens);
+      const dOff = num(ev.drafts_offered), dAcc = num(ev.drafts_accepted);
+      const wideCap = optNum(ev.wide_cap), wideBackoffs = optNum(ev.wide_backoffs);
       decode.count += 1;
       decode.total_ms += dur;
       decode.route_wait_ms += rw;
+      decode.stage_wait_ms += sw;
       decode.cpu_ms += cm;
       decode.other_ms += other;
       decodeGpuExp += gExp;
       decodeCpuExp += cExp;
+      if (dOff > 0) {
+        decodeDraftsOff += dOff;
+        decodeDraftsAcc += dAcc;
+      }
       if (dur > 0) {
         if (maxDecodeWinMs == null || dur > maxDecodeWinMs) maxDecodeWinMs = dur;
         if (dur >= TTRACE_STALL_MS) stallCount += 1;
@@ -1019,6 +1045,7 @@ function summarizeTtrace(snapshot) {
         dur_ms: dur,
         tokens: tok,
         route_wait_ms: rw,
+        stage_wait_ms: sw,
         cpu_ms: cm,
         gpu_experts: gExp,
         cpu_experts: cExp,
@@ -1026,12 +1053,17 @@ function summarizeTtrace(snapshot) {
         htod_mb: num(ev.htod_bytes) / 1048576,
         active_slots: num(ev.active_slots),
         batch: ev.batch === true,
+        drafts_offered: dOff,
+        drafts_accepted: dAcc,
+        wide_cap: wideCap,
+        wide_backoffs: wideBackoffs,
         is_stall: dur >= TTRACE_STALL_MS,
       });
     } else if (kind === "request_done") {
       const ptok = num(ev.prompt_tokens), reused = num(ev.reused);
       const pread = num(ev.prompt_read), pms = num(ev.prompt_ms);
       const gen = num(ev.generated), dms = num(ev.decode_ms);
+      const dOff = num(ev.drafts_offered), dAcc = num(ev.drafts_accepted);
       if (gen > 0 && dms > 0) {
         reqDecodeTok += gen;
         reqDecodeMs += dms;
@@ -1039,6 +1071,10 @@ function summarizeTtrace(snapshot) {
       if (reused > 0 && pread > 0 && pms > 0) {
         reqWarmTok += pread;
         reqWarmMs += pms;
+      }
+      if (dOff > 0) {
+        reqDraftsOff += dOff;
+        reqDraftsAcc += dAcc;
       }
       requestRows.push({
         ts_ms: num(ev.ts_ms),
@@ -1049,6 +1085,10 @@ function summarizeTtrace(snapshot) {
         generated: gen,
         decode_ms: dms,
         decode_tps: gen > 0 && dms > 0 ? gen / (dms / 1000) : null,
+        drafts_offered: dOff,
+        drafts_accepted: dAcc,
+        batch: ev.batch === true,
+        slot: optNum(ev.slot),
         finish: typeof ev.finish === "string" ? ev.finish : "",
         source: typeof ev.source === "string" ? ev.source : "",
       });
@@ -1060,6 +1100,9 @@ function summarizeTtrace(snapshot) {
   const hasLiveTtrace = binaryTrace || prefill.count > 0 || decode.count > 0;
   const fallbackOnly = !hasLiveTtrace && requestRows.length > 0 && requestRows.every((r) => r.source === "history_fallback");
   const decodeGpuHitPct = decodeGpuExp + decodeCpuExp > 0 ? (100 * decodeGpuExp) / (decodeGpuExp + decodeCpuExp) : null;
+  const draftsOffered = decodeDraftsOff > 0 ? decodeDraftsOff : reqDraftsOff;
+  const draftsAccepted = decodeDraftsOff > 0 ? decodeDraftsAcc : reqDraftsAcc;
+  const draftAcceptPct = draftsOffered > 0 ? Math.min(100, (100 * draftsAccepted) / draftsOffered) : null;
   let avgWarmPrefillTps = null, warmPrefillLabel = "reused > 0";
   if (warmPrefillMs > 0) {
     avgWarmPrefillTps = warmPrefillTok / (warmPrefillMs / 1000);
@@ -1082,6 +1125,9 @@ function summarizeTtrace(snapshot) {
     decode_gpu_hit_pct: decodeGpuHitPct,
     decode_gpu_experts: decodeGpuExp,
     decode_cpu_experts: decodeCpuExp,
+    drafts_offered: draftsOffered,
+    drafts_accepted: draftsAccepted,
+    draft_accept_pct: draftAcceptPct,
     avg_warm_prefill_tps: avgWarmPrefillTps,
     warm_prefill_label: warmPrefillLabel,
     avg_decode_tps: avgDecodeTps,
@@ -1188,25 +1234,48 @@ function renderTtraceTable(summary) {
       `</tbody></table>`;
   } else if (ttraceSubTab === "decode") {
     const rows = summary.slowest_decode;
-    wrap.innerHTML = `<table class="st-table"><thead><tr><th>Time</th><th class="num">dur_ms</th><th class="num">route_wait</th>` +
-      `<th class="num">cpu</th><th class="num">gpu / cpu experts</th><th class="num">swapped</th><th class="num">htod MB</th></tr></thead><tbody>` +
+    const showStage = rows.some((r) => r.stage_wait_ms > 0) || summary.decode.stage_wait_ms > 0;
+    const showWide = rows.some((r) => r.wide_cap != null || r.wide_backoffs != null);
+    const cols = 10 + (showStage ? 1 : 0) + (showWide ? 1 : 0);
+    const slotCell = (r) => {
+      if (r.batch) {
+        return `${r.active_slots > 0 ? `${fmt(r.active_slots)} ` : ""}<span class="st-badge st-badge--queued">batch</span>`;
+      }
+      return r.active_slots > 0 ? fmt(r.active_slots) : "–";
+    };
+    wrap.innerHTML = `<table class="st-table"><thead><tr><th>Time</th><th class="num">dur_ms</th><th class="num">tokens</th>` +
+      `<th class="num">slots</th><th class="num">route_wait</th>` +
+      (showStage ? `<th class="num">stage_wait</th>` : "") +
+      `<th class="num">cpu</th><th class="num">gpu / cpu experts</th><th class="num">swapped</th><th class="num">drafts</th>` +
+      (showWide ? `<th class="num">wide_cap / bk</th>` : "") +
+      `<th class="num">htod MB</th></tr></thead><tbody>` +
       (rows.length ? rows.map((r) => `<tr><td>${r.ts_ms ? esc(timeStr(r.ts_ms)) : "–"}</td>` +
         `<td class="num">${fmt(r.dur_ms, 1)} ms${r.is_stall ? `<span class="st-badge st-badge--error ttrace-stall-badge">STALL</span>` : ""}</td>` +
-        `<td class="num">${fmt(r.route_wait_ms, 1)} ms</td><td class="num">${fmt(r.cpu_ms, 1)} ms</td>` +
+        `<td class="num">${fmt(r.tokens)}</td><td class="num">${slotCell(r)}</td>` +
+        `<td class="num">${fmt(r.route_wait_ms, 1)} ms</td>` +
+        (showStage ? `<td class="num">${fmt(r.stage_wait_ms, 1)} ms</td>` : "") +
+        `<td class="num">${fmt(r.cpu_ms, 1)} ms</td>` +
         `<td class="num">${fmt(r.gpu_experts)} / ${fmt(r.cpu_experts)}</td><td class="num">${fmt(r.swapped_experts)}</td>` +
+        `<td class="num">${r.drafts_offered > 0 ? `${fmt(r.drafts_accepted)}/${fmt(r.drafts_offered)}` : "–"}</td>` +
+        (showWide ? `<td class="num">${r.wide_cap == null ? "–" : fmt(r.wide_cap)}${r.wide_backoffs != null ? ` / ${fmt(r.wide_backoffs)}` : ""}</td>` : "") +
         `<td class="num">${fmt(r.htod_mb, 1)}</td></tr>`).join("")
-        : `<tr><td colspan="7" class="muted">No decode_window events captured yet</td></tr>`) +
+        : `<tr><td colspan="${cols}" class="muted">No decode_window events captured yet</td></tr>`) +
       `</tbody></table>`;
   } else {
     const rows = summary.recent_requests;
+    const showReqDrafts = rows.some((r) => r.drafts_offered > 0);
+    const reqCols = 8 + (showReqDrafts ? 1 : 0);
     wrap.innerHTML = `<table class="st-table"><thead><tr><th>Time</th><th class="num">prompt_tokens</th><th class="num">reused %</th>` +
-      `<th class="num">prompt_ms</th><th class="num">generated</th><th class="num">decode_ms</th><th class="num">decode tok/s</th><th>Finish</th></tr></thead><tbody>` +
+      `<th class="num">prompt_ms</th><th class="num">generated</th><th class="num">decode_ms</th><th class="num">decode tok/s</th>` +
+      (showReqDrafts ? `<th class="num">drafts</th>` : "") +
+      `<th>Finish</th></tr></thead><tbody>` +
       (rows.length ? rows.map((r) => `<tr><td>${r.ts_ms ? esc(timeStr(r.ts_ms)) : "–"}</td>` +
         `<td class="num">${fmt(r.prompt_tokens)}</td><td class="num">${fmt(r.reused_pct, 1)}%</td>` +
         `<td class="num">${fmt(r.prompt_ms, 0)} ms</td><td class="num">${fmt(r.generated)}</td>` +
         `<td class="num">${fmt(r.decode_ms, 0)} ms</td><td class="num">${r.decode_tps == null ? "–" : fmt(r.decode_tps, 1)}</td>` +
-        `<td>${esc(r.finish || "–")}</td></tr>`).join("")
-        : `<tr><td colspan="8" class="muted">No request_done events captured yet</td></tr>`) +
+        (showReqDrafts ? `<td class="num">${r.drafts_offered > 0 ? `${fmt(r.drafts_accepted)}/${fmt(r.drafts_offered)}` : "–"}</td>` : "") +
+        `<td>${esc(r.finish || "–")}${r.batch ? ` <span class="st-badge st-badge--queued">batch${r.slot != null ? ` #${fmt(r.slot)}` : ""}</span>` : ""}</td></tr>`).join("")
+        : `<tr><td colspan="${reqCols}" class="muted">No request_done events captured yet</td></tr>`) +
       `</tbody></table>`;
   }
 }
@@ -1263,6 +1332,7 @@ function renderTtrace() {
     {lbl: "Stalls \u2265 1.5s", val: fmt(s.stall_count), sub: s.stall_count > 0 ? "decode windows stalled" : "zero decode stalls", tone: stallTone},
     {lbl: "Max decode window", val: s.max_decode_win_ms == null ? "–" : `${fmt(s.max_decode_win_ms, 0)} ms`, sub: s.decode.count ? `${fmt(s.decode.count)} windows` : "no decode windows", tone: maxWinTone},
     {lbl: "Decode GPU hit", val: s.decode_gpu_hit_pct == null ? "–" : `${fmt(s.decode_gpu_hit_pct, 1)}%`, sub: s.decode_gpu_hit_pct == null ? "no expert counts" : `${kfmt(s.decode_gpu_experts)} / ${kfmt(s.decode_gpu_experts + s.decode_cpu_experts)}`, tone: ""},
+    {lbl: "Draft accept", val: s.draft_accept_pct == null ? "–" : `${fmt(s.draft_accept_pct, 1)}%`, sub: s.drafts_offered > 0 ? `${kfmt(s.drafts_accepted)} / ${kfmt(s.drafts_offered)}` : "no draft counts", tone: ""},
     {lbl: "Avg warm prefill", val: s.avg_warm_prefill_tps == null ? "–" : `${fmt(s.avg_warm_prefill_tps, 1)} tok/s`, sub: s.warm_prefill_label, tone: ""},
     {lbl: "Avg decode", val: s.avg_decode_tps == null ? "–" : `${fmt(s.avg_decode_tps, 1)} tok/s`, sub: s.binary_trace ? "binary TTRACE" : "history fallback", tone: ""},
   ].map((k) => `<div class="ttrace-kpi"${k.tone ? ` data-tone="${k.tone}"` : ""}>` +
@@ -1281,6 +1351,7 @@ function renderTtrace() {
       ]) +
       renderTtraceBar("Decode time budget", s.decode.total_ms, [
         {label: "route_wait", ms: s.decode.route_wait_ms, cls: "route"},
+        {label: "stage_wait", ms: s.decode.stage_wait_ms, cls: "stage"},
         {label: "cpu", ms: s.decode.cpu_ms, cls: "cpu"},
         {label: "other", ms: s.decode.other_ms, cls: "other"},
       ]);

@@ -1006,6 +1006,8 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                     "STRATA_METAL_DF2_ZERO_BLIT",
                     "STRATA_METAL_MTP_CHAIN",
                     "STRATA_POLY_TREE",
+                    "STRATA_TRACE_EVENTS",
+                    "USE_DRAFT_VOCAB",
                 ):
                     env.pop(k, None)
                 if extra_env:
@@ -1525,16 +1527,43 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             self.assertEqual(P.flag_value(cfg_m_bkv["args"], "--snap-dtype"), "fp16")
             self.assertNotIn("--kv-whole", cfg_m_bkv["args"])
 
-            # --draft-vocab-file is opt-in: off by default, on with --draft-vocab, and --no-draft-vocab wins after it
+            # --draft-vocab-file defaults ON on Metal (5f58fada), with opt-out via --no-draft-vocab or USE_DRAFT_VOCAB=0
             vocab_bin = str((RUN_QWEN4_SH.parent.parent / "data" / "draft_vocab.bin").resolve())
             for ram_gb in (16, 48):
                 for mode in ("linger", "multi", "single"):
-                    self.assertNotIn("--draft-vocab-file", dry_run(ram_gb, "--mode", mode)["args"], (ram_gb, mode))
-                    on = dry_run(ram_gb, "--mode", mode, "--draft-vocab")["args"]
-                    self.assertEqual(str(Path(P.flag_value(on, "--draft-vocab-file")).resolve()), vocab_bin)
-                    self.assertEqual(on.count("--draft-vocab-file"), 1)
+                    default_args = dry_run(ram_gb, "--mode", mode)["args"]
+                    self.assertEqual(str(Path(P.flag_value(default_args, "--draft-vocab-file")).resolve()),
+                                     vocab_bin, (ram_gb, mode))
+                    self.assertEqual(default_args.count("--draft-vocab-file"), 1, (ram_gb, mode))
                     self.assertNotIn("--draft-vocab-file",
-                                     dry_run(ram_gb, "--mode", mode, "--draft-vocab", "--no-draft-vocab")["args"])
+                                     dry_run(ram_gb, "--mode", mode, "--no-draft-vocab")["args"], (ram_gb, mode))
+                    self.assertNotIn(
+                        "--draft-vocab-file",
+                        dry_run_full(ram_gb, "--mode", mode, extra_env={"USE_DRAFT_VOCAB": "0"})[1]["args"],
+                        (ram_gb, mode),
+                    )
+                    re_on = dry_run_full(
+                        ram_gb, "--mode", mode, "--draft-vocab", extra_env={"USE_DRAFT_VOCAB": "0"}
+                    )[1]["args"]
+                    self.assertEqual(str(Path(P.flag_value(re_on, "--draft-vocab-file")).resolve()), vocab_bin)
+                    self.assertEqual(re_on.count("--draft-vocab-file"), 1)
+
+            # --api-monitor is opt-in (default off, sets cfg["api_monitor"] = True when passed, documented in --help)
+            out_base, cfg_base_mon = dry_run_full(16, "--mode", "linger")
+            self.assertNotIn("api_monitor", cfg_base_mon)
+            self.assertNotIn("STRATA_TRACE_EVENTS=", out_base)
+            cfg_mon = dry_run(16, "--mode", "linger", "--api-monitor")
+            self.assertIs(cfg_mon.get("api_monitor"), True)
+            help_out = subprocess.run(
+                ["bash", str(RUN_QWEN4_SH), "--help"], capture_output=True, text=True, check=True
+            ).stdout
+            self.assertIn("--api-monitor", help_out)
+
+            # STRATA_TRACE_EVENTS is passed through cleanly in --dry-run ENV summary when set
+            out_te, _ = dry_run_full(16, "--mode", "linger", extra_env={"STRATA_TRACE_EVENTS": "1"})
+            self.assertIn("STRATA_TRACE_EVENTS=1", out_te)
+            out_te0, _ = dry_run_full(16, "--mode", "linger", extra_env={"STRATA_TRACE_EVENTS": "0"})
+            self.assertIn("STRATA_TRACE_EVENTS=0", out_te0)
 
             # --dflash2 and --mmproj support
             dflash_dir = Path(td) / "qwen4-dflash2"
