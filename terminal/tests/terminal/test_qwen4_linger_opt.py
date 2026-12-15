@@ -642,6 +642,183 @@ class TestReasoningBudgetSafetyGuard(unittest.TestCase):
             S.main(["--engine", "mock", "--reasoning-budget-tokens", "-5"])
         self.assertEqual(cm.exception.code, 2)
 
+    def test_reasoning_budget_alias_precedence_and_validation(self):
+        self.svc.reasoning_budget_tokens = 256
+        # Recognized alias when reasoning_budget_tokens is omitted
+        self.assertEqual(self.svc.reasoning_budget({"reasoning_budget": 64}), 64)
+        # Precedence: reasoning_budget_tokens > reasoning_budget > thinking_token_budget > thinking_budget > thinking_budget_tokens
+        self.assertEqual(
+            self.svc.reasoning_budget({
+                "reasoning_budget_tokens": 100,
+                "reasoning_budget": 50,
+                "thinking_token_budget": 25,
+            }),
+            100,
+        )
+        self.assertEqual(
+            self.svc.reasoning_budget({
+                "reasoning_budget": 50,
+                "thinking_token_budget": 25,
+                "thinking_budget": 15,
+                "thinking_budget_tokens": 10,
+            }),
+            50,
+        )
+        # 0 disables configured default
+        self.assertIsNone(self.svc.reasoning_budget({"reasoning_budget": 0}))
+        # None falls through to later aliases, then to config default
+        self.assertEqual(
+            self.svc.reasoning_budget({
+                "reasoning_budget_tokens": None,
+                "reasoning_budget": None,
+                "thinking_token_budget": 40,
+            }),
+            40,
+        )
+        self.assertEqual(
+            self.svc.reasoning_budget({"reasoning_budget_tokens": None, "reasoning_budget": None}),
+            256,
+        )
+        # Invalid types raise ValueError
+        for bad in ("64", True, 12.5, [64], {"tokens": 64}):
+            with self.assertRaises(ValueError, msg=f"bad={bad!r}"):
+                self.svc.reasoning_budget({"reasoning_budget": bad})
+
+    def test_shared_settings_overridden_by_request_reasoning_budget_and_anthropic_near_limit(self):
+        # 1) Shared POST /settings reasoning_budget_tokens=512 is overridden by request "reasoning_budget"
+        #    (both positive and 0), while None falls back to 512.
+        prev_cfg_budget = self.svc.reasoning_budget_tokens
+        prev_shared = dict(self.svc.shared)
+        try:
+            self.svc.reasoning_budget_tokens = 0
+            self.svc.shared = {"reasoning_budget_tokens": 512}
+
+            self.engine.prompts.clear()
+            status, body = self._post("/v1/chat/completions", {
+                "model": "qwen4-35b-a3b",
+                "messages": [{"role": "user", "content": "hi"}],
+                "reasoning_budget": 64,
+                "max_tokens": 4096,
+            })
+            self.assertEqual(status, 200)
+            rc64 = body["choices"][0]["message"]["reasoning_content"]
+            self.assertTrue(rc64.startswith(_ThinkingEngine.THOUGHT[:64]))
+            self.assertLess(len(rc64), 200)
+            self.assertEqual(len(self.engine.prompts), 2)
+
+            self.engine.prompts.clear()
+            status, body = self._post("/v1/chat/completions", {
+                "model": "qwen4-35b-a3b",
+                "messages": [{"role": "user", "content": "hi"}],
+                "reasoning_budget": 0,
+                "max_tokens": 4096,
+            })
+            self.assertEqual(status, 200)
+            self.assertEqual(body["choices"][0]["message"]["reasoning_content"], _ThinkingEngine.THOUGHT)
+            self.assertEqual(len(self.engine.prompts), 1)
+
+            self.engine.prompts.clear()
+            status, body = self._post("/v1/chat/completions", {
+                "model": "qwen4-35b-a3b",
+                "messages": [{"role": "user", "content": "hi"}],
+                "reasoning_budget": None,
+                "max_tokens": 4096,
+            })
+            self.assertEqual(status, 200)
+            rc512 = body["choices"][0]["message"]["reasoning_content"]
+            self.assertTrue(rc512.startswith(_ThinkingEngine.THOUGHT[:512]))
+            self.assertLess(len(rc512), len(_ThinkingEngine.THOUGHT))
+            self.assertEqual(len(self.engine.prompts), 2)
+
+            # 2) Anthropic /v1/messages near context limit (>= 85% of 32768):
+            #    omitting thinking/budget auto-disables thinking, while "reasoning_budget": 128 counts as asked_thinking.
+            self.svc.shared = {}
+            big_msg = "x" * 28200
+            self.engine.prompts.clear()
+            status, body = self._post("/v1/messages", {
+                "model": "qwen4-35b-a3b",
+                "messages": [{"role": "user", "content": big_msg}],
+                "max_tokens": 1024,
+            })
+            self.assertEqual(status, 200)
+            self.assertFalse([b for b in body["content"] if b["type"] == "thinking"])
+            self.assertEqual(len(self.engine.prompts), 1)
+
+            self.engine.prompts.clear()
+            status, body = self._post("/v1/messages", {
+                "model": "qwen4-35b-a3b",
+                "messages": [{"role": "user", "content": big_msg}],
+                "reasoning_budget": 128,
+                "max_tokens": 1024,
+            })
+            self.assertEqual(status, 200)
+            thinking_text = "".join(b.get("thinking", "") for b in body["content"] if b["type"] == "thinking")
+            self.assertTrue(thinking_text.startswith(_ThinkingEngine.THOUGHT[:128]))
+            self.assertLess(len(thinking_text), len(_ThinkingEngine.THOUGHT))
+            self.assertEqual(len(self.engine.prompts), 2)
+        finally:
+            self.svc.reasoning_budget_tokens = prev_cfg_budget
+            self.svc.shared = prev_shared
+
+
+class TestLoadSavedPins(unittest.TestCase):
+    def _make_mock_engine(self, tok, *, args=None):
+        eng = MockEngine(tok, "ok", max_context=8192)
+        eng.info = {"pinned_tokens": 0, "pinned_slots": 0}
+        eng.loaded: list[tuple[str, str]] = []
+        if args is not None:
+            eng.args = args
+
+        def _pin_load(name, path):
+            eng.loaded.append((name, path))
+            return {"tokens": 16, "bytes": 1024}
+
+        eng.pin_load = _pin_load
+        return eng
+
+    def test_load_saved_pins_skips_when_cli_pin_dir_present_and_reloads_when_absent(self):
+        tok = ByteTokenizer()
+        tpl = ChatTemplate(QWEN4_TPL)
+        with tempfile.TemporaryDirectory() as td:
+            pins_dir = Path(td) / "pins"
+            pins_dir.mkdir()
+            pin_file = pins_dir / "sys.bin"
+            pin_file.write_bytes(b"pin-bytes")
+
+            # 1) Exact "--pin-dir" or "--pin-dir=..." in engine.args skips PIN_LOAD even when pinned_slots == 0.
+            for cli_args in (
+                ["--model", "m.gguf", "--pin-dir", str(pins_dir)],
+                ["--model", "m.gguf", f"--pin-dir={pins_dir}"],
+            ):
+                eng = self._make_mock_engine(tok, args=cli_args)
+                svc = Service(eng, tok, tpl, model_name="qwen4-35b-a3b")
+                svc.pin_dir = str(pins_dir)
+                svc.load_saved_pins()
+                self.assertEqual(eng.loaded, [], f"expected skip for engine.args={cli_args!r}")
+
+            # 2) Real StrataEngine stores CLI args in engine.spawn[1]: "--pin-dir" / "--pin-dir=..." also skips.
+            for cli_args in (
+                ["--model", "m.gguf", "--pin-dir", str(pins_dir)],
+                ["--model", "m.gguf", f"--pin-dir={pins_dir}"],
+            ):
+                eng = StrataEngine("strata-poly", cli_args, lazy=True)
+                eng.info = {"pinned_tokens": 0, "pinned_slots": 0}
+                loaded: list[tuple[str, str]] = []
+                eng.pin_load = lambda name, p, _l=loaded: (_l.append((name, p)) or {"tokens": 16, "bytes": 1024})
+                svc = Service(eng, tok, tpl, model_name="qwen4-35b-a3b")
+                svc.pin_dir = str(pins_dir)
+                svc.load_saved_pins()
+                self.assertEqual(loaded, [], f"expected skip for StrataEngine spawn args={cli_args!r}")
+
+            # 3) When --pin-dir is absent (no engine.args, empty args, or unrelated flags), saved pins reload.
+            for cli_args in (None, [], ["--model", "m.gguf", "--pins"]):
+                eng = self._make_mock_engine(tok, args=cli_args)
+                svc = Service(eng, tok, tpl, model_name="qwen4-35b-a3b")
+                svc.pin_dir = str(pins_dir)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    svc.load_saved_pins()
+                self.assertEqual(eng.loaded, [("sys", str(pin_file))], f"expected reload for args={cli_args!r}")
+
 
 class TestMetalPolySetupAndLauncher(unittest.TestCase):
     def setUp(self):

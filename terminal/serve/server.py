@@ -7118,6 +7118,15 @@ def alias_list(aliases) -> list[str]:
     return [x.strip() for x in aliases if x.strip()]
 
 
+_REASONING_BUDGET_KEYS = (
+    "reasoning_budget_tokens",
+    "reasoning_budget",
+    "thinking_token_budget",
+    "thinking_budget",
+    "thinking_budget_tokens",
+)
+
+
 def budget_tokens(value) -> int | None:
     """#123: a reasoning_budget_tokens value as the most tokens to think, or None for no budget (0 or less).
     ValueError (a 400) for anything that is not a whole number."""
@@ -7826,6 +7835,15 @@ class Service:
             return
         if int(info.get("pinned_slots") or 0) > 0:
             return
+        eng_args = getattr(self.engine, "args", None)
+        if eng_args is None:
+            spawn = getattr(self.engine, "spawn", None)
+            if isinstance(spawn, (list, tuple)) and len(spawn) > 1 and isinstance(spawn[1], (list, tuple)):
+                eng_args = spawn[1]
+        if isinstance(eng_args, (list, tuple)) and any(
+            a == "--pin-dir" or (isinstance(a, str) and a.startswith("--pin-dir=")) for a in eng_args
+        ):
+            return
         d = self.default_pin_dir()
         if d is None or not d.is_dir():
             return
@@ -8452,14 +8470,15 @@ class Service:
         return bool(self.hy4 and (getattr(self.engine, "info", None) or {}).get("images") == 1)
 
     def reasoning_budget(self, req) -> int | None:
-        """#123: the most tokens this request may think, or None: the request's `reasoning_budget_tokens` (or, as
-        llama.cpp reads it, `thinking_budget_tokens`; or vLLM's `thinking_token_budget`, or Qwen's `thinking_budget`: the
-        three names pi's thinkingTokenBudgetField can send), else the config's.  The request's own `reasoning_budget_tokens`
-        wins; of the other names the first in that order does.  0 (or less) means no budget, so a request can
-        turn a configured one off.  ValueError (a 400) for anything that is not a whole number."""
+        """#123: the most tokens this request may think, or None: the request's `reasoning_budget_tokens` (or its
+        short alias `reasoning_budget`; or, as llama.cpp reads it, `thinking_budget_tokens`; or vLLM's
+        `thinking_token_budget`, or Qwen's `thinking_budget`: the three names pi's thinkingTokenBudgetField can
+        send), else the config's.  The request's own `reasoning_budget_tokens` wins, then `reasoning_budget`, then
+        the other names in that order.  0 (or less) means no budget, so a request can turn a configured one off.
+        ValueError (a 400) for anything that is not a whole number."""
         req = req if isinstance(req, dict) else {}
-        value = req.get("reasoning_budget_tokens")
-        for alias in ("thinking_token_budget", "thinking_budget", "thinking_budget_tokens"):
+        value = None
+        for alias in _REASONING_BUDGET_KEYS:
             if value is None:                            # a null does not hide the other names
                 value = req.get(alias)
         return budget_tokens(self.reasoning_budget_tokens if value is None else value)
@@ -11050,6 +11069,8 @@ class Service:
         defaults = {**card, **self.sampling_defaults, **self.shared}
         if defaults:                   # the request's own fields win (explicit 0 stays greedy)
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
+            if any(k in req_values for k in _REASONING_BUDGET_KEYS):
+                defaults = {k: v for k, v in defaults.items() if k not in _REASONING_BUDGET_KEYS}
             sampling = {**defaults, **req_values}
         # #123: read after the merge, so a budget shared through POST /settings is seen like the other keys
         budget = self.reasoning_budget(sampling) if thinking else None
@@ -14480,7 +14501,7 @@ def make_handler(svc: Service):
             # request did not ask for thinking/effort/budget and the prompt is near the context ceiling.
             req_effort = (req.get("output_config") or {}).get("effort") if isinstance(req.get("output_config"), dict) else None
             asked_thinking = (req.get("thinking") is not None or bool(req_effort)
-                              or req.get("reasoning_budget_tokens") is not None)
+                              or any(req.get(k) is not None for k in _REASONING_BUDGET_KEYS))
             ctx_limit = int(getattr(svc.engine, "max_context", 0) or 0)
             req_max = token_limit(req.get("max_tokens"), "max_tokens") or 0
             near_limit = bool(ctx_limit >= 32768 and len(ids) >= int(ctx_limit * 0.85))
