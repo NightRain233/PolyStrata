@@ -636,6 +636,24 @@ class ReplicaEngine:
                     ok = False
         return ok
 
+    def is_grammar_compiled(self, gid: str, stop_ids=None) -> bool:
+        stops = stop_ids if stop_ids else (self._grammar_stop_ids or None)
+        for e in self.engines:
+            if not e.alive():
+                continue
+            cached_fn = getattr(e, "is_grammar_compiled", None)
+            if cached_fn is not None and cached_fn(gid, stops):
+                return True
+        return False
+
+    def touch_compiled_grammar(self, gid: str) -> None:
+        for e in self.engines:
+            if not e.alive():
+                continue
+            touch_fn = getattr(e, "touch_compiled_grammar", None)
+            if touch_fn is not None:
+                touch_fn(gid)
+
     def compile_grammar(self, gid: str, kind: str, strict: bool | int, schema_json: str,
                         stop_ids=None, cancel=None, deadline=None):
         if stop_ids:

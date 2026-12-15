@@ -2402,5 +2402,613 @@ class ToolCallGrammarTests(unittest.TestCase):
             self.assertNotIn("greplay=", gen_lines[2])
 
 
+class _PreemptableGrammarEngine(GrammarMockEngine):
+    """GrammarMockEngine supporting `prefill_only=True` polling `cancel` and optional batch `ctl` locking."""
+
+    def __init__(self, tok, *, batch: int = 0, prefill_wait_s: float = 5.0):
+        super().__init__(tok, '{"answer":"ok","count":1}', grammar=1, grammar_tool=1)
+        self.batch = batch
+        self.prefill_wait_s = prefill_wait_s
+        self.prefill_started = threading.Event()
+        self.prefill_cancelled = threading.Event()
+        if batch:
+            self.ctl = threading.Lock()
+            self._ctl_held = False
+            self.slot_cv = threading.Condition()
+            self.slot_busy = [False] * batch
+        else:
+            self.ctl = None
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False):
+        if prefill_only:
+            self.prefill_started.set()
+            deadline = time.monotonic() + self.prefill_wait_s
+            while time.monotonic() < deadline:
+                if cancel is not None and cancel.is_set():
+                    self.prefill_cancelled.set()
+                    return
+                time.sleep(0.005)
+            self.last = {"generated": 0, "prompt_tokens": len(ids), "reused": 0, "prompt_ms": 10.0, "finish": "stop"}
+            return
+            yield  # pragma: no cover
+        yield from super().generate(ids, max_new, sampling, cancel, embeddings=embeddings)
+
+    def compile_grammar(self, gid: str, kind: str, strict: bool | int, schema_json: str, stop_ids=None):
+        if self.ctl is not None:
+            if not self.ctl.acquire(timeout=3.0):
+                raise TimeoutError("compile_grammar blocked on ctl held by pin_prefix")
+            try:
+                return super().compile_grammar(gid, kind, strict, schema_json, stop_ids=stop_ids)
+            finally:
+                self.ctl.release()
+        return super().compile_grammar(gid, kind, strict, schema_json, stop_ids=stop_ids)
+
+
+class GrammarPinPreemptionTests(unittest.TestCase):
+    """Cold grammar compilation preempts background `strata_pin` warm-ups without deadlock or refcount leaks."""
+
+    def _run_preempt_case(self, *, batch: int, mode: str):
+        tok = ToolGrammarTokenizer()
+        eng = _PreemptableGrammarEngine(tok, batch=batch)
+        svc = Service(eng, tok, ChatTemplate(Path(__file__).parent / "chat_template.jinja"))
+        _, validator = structured.prepare_format(FORMAT_SIMPLE, [{"role": "user", "content": "hi"}])
+        tools = [EXEC_TOOL[0]["function"]]
+
+        pin_out: dict = {}
+        compile_out: dict = {}
+
+        def run_pin():
+            try:
+                pin_out["res"] = svc.pin_prefix("room-warm", [11, 22, 33, 44], resident="cache")
+            except BaseException as exc:  # pragma: no cover - surfaced by assertion below
+                pin_out["err"] = exc
+
+        def run_compile():
+            try:
+                if mode == "tool_call":
+                    compile_out["spec"] = svc.prepare_tool_call_grammar(tools)
+                else:
+                    compile_out["spec"] = svc.prepare_constrained_grammar(validator)
+            except BaseException as exc:  # pragma: no cover - surfaced by assertion below
+                compile_out["err"] = exc
+
+        t_pin = threading.Thread(target=run_pin, daemon=True)
+        t_pin.start()
+        self.assertTrue(eng.prefill_started.wait(timeout=3.0), "pin_prefix did not enter prefill_only generate")
+        self.assertTrue(svc.fifo.locked())
+        if batch:
+            self.assertTrue(eng.ctl.locked())
+
+        t_comp = threading.Thread(target=run_compile, daemon=True)
+        t_comp.start()
+        t_comp.join(timeout=5.0)
+        t_pin.join(timeout=5.0)
+
+        self.assertFalse(t_comp.is_alive(), "cold grammar compile hung behind pin_prefix warm-up")
+        self.assertFalse(t_pin.is_alive(), "pin_prefix warm-up did not yield to cold grammar compile")
+        self.assertNotIn("err", compile_out)
+        self.assertNotIn("err", pin_out)
+        self.assertTrue(eng.prefill_cancelled.is_set())
+        self.assertEqual(pin_out["res"]["resident"], "cache")
+        self.assertIs(pin_out["res"]["skipped"], True)
+        self.assertEqual(pin_out["res"]["preempted"], 1)
+        self.assertEqual(pin_out["res"]["reason"], "preempted")
+        self.assertIsNotNone(compile_out["spec"])
+        self.assertEqual(len(eng.gcomp_calls), 1)
+        self.assertEqual(svc.real_requests_pending, 0)
+        self.assertFalse(svc.pin_preempt.is_set())
+        self.assertFalse(svc.fifo.locked())
+        if batch:
+            self.assertFalse(eng.ctl.locked())
+
+    def test_batch_cold_grammar_compile_preempts_cache_pin_warmup(self):
+        for mode in ("tool_call", "constrained"):
+            with self.subTest(mode=mode):
+                self._run_preempt_case(batch=2, mode=mode)
+
+    def test_solo_cold_grammar_compile_preempts_cache_pin_warmup(self):
+        for mode in ("tool_call", "constrained"):
+            with self.subTest(mode=mode):
+                self._run_preempt_case(batch=0, mode=mode)
+
+    def test_compile_grammar_preempt_cancel_exception_rollback_and_refcounting(self):
+        tok = ToolGrammarTokenizer()
+        _, validator = structured.prepare_format(FORMAT_SIMPLE, [{"role": "user", "content": "hi"}])
+
+        for batch in (0, 2):
+            with self.subTest(batch=batch):
+                eng = _PreemptableGrammarEngine(tok, batch=batch)
+                svc = Service(eng, tok, ChatTemplate(Path(__file__).parent / "chat_template.jinja"))
+
+                # 1) Already-cancelled cancel raises ClientGone without setting pin_preempt
+                cancel = threading.Event()
+                cancel.set()
+                with mock.patch.object(svc.pin_preempt, "set", wraps=svc.pin_preempt.set) as set_spy:
+                    with self.assertRaises(ClientGone):
+                        svc.prepare_constrained_grammar(validator, cancel=cancel)
+                set_spy.assert_not_called()
+                self.assertEqual(svc.real_requests_pending, 0)
+                self.assertFalse(svc.pin_preempt.is_set())
+                self.assertEqual(eng.gcomp_calls, [])
+
+                # 2) Exception rollback on QueueWaitExpired and RuntimeError
+                if batch == 0:
+                    before_timeouts = svc.queue_timeouts
+                    svc.queue_timeout_s = 0.05
+                    svc.fifo.acquire()
+                    try:
+                        with mock.patch.object(svc.pin_preempt, "set", wraps=svc.pin_preempt.set) as wait_set_spy:
+                            with self.assertRaises(QueueWaitExpired):
+                                svc.prepare_constrained_grammar(validator)
+                        wait_set_spy.assert_called_once()
+                    finally:
+                        svc.fifo.release()
+                        svc.queue_timeout_s = None
+                    self.assertEqual(svc.real_requests_pending, 0)
+                    self.assertFalse(svc.pin_preempt.is_set())
+                    self.assertEqual(svc.queue_timeouts, before_timeouts + 1)
+                    compile_exc_cases = ((RuntimeError, 0),)
+                else:
+                    compile_exc_cases = ((QueueWaitExpired, 1), (RuntimeError, 0))
+
+                for exc_cls, expect_timeout_delta in compile_exc_cases:
+                    before_timeouts = svc.queue_timeouts
+                    seen: dict = {}
+
+                    def _boom(*args, _exc_cls=exc_cls, _seen=seen, **kwargs):
+                        _seen["pending"] = svc.real_requests_pending
+                        _seen["preempt"] = svc.pin_preempt.is_set()
+                        raise _exc_cls("compile failure")
+
+                    with mock.patch.object(eng, "compile_grammar", side_effect=_boom):
+                        with self.assertRaises(exc_cls):
+                            svc.prepare_constrained_grammar(validator)
+                    self.assertEqual(seen, {"pending": 1, "preempt": True})
+                    self.assertEqual(svc.real_requests_pending, 0)
+                    self.assertFalse(svc.pin_preempt.is_set())
+                    self.assertEqual(svc.queue_timeouts, before_timeouts + expect_timeout_delta)
+
+                # 3) Concurrent ref-counting: another interactive request holds real_requests_pending == 1
+                with svc.status_lock:
+                    svc.real_requests_pending = 1
+                    svc.pin_preempt.set()
+                try:
+                    seen_during: list[tuple[int, bool]] = []
+                    orig_compile = eng.compile_grammar
+
+                    def _spy_compile(*args, **kwargs):
+                        seen_during.append((svc.real_requests_pending, svc.pin_preempt.is_set()))
+                        return orig_compile(*args, **kwargs)
+
+                    with mock.patch.object(eng, "compile_grammar", side_effect=_spy_compile):
+                        spec = svc.prepare_constrained_grammar(validator)
+                    self.assertIsNotNone(spec)
+                    self.assertEqual(seen_during, [(2, True)])
+                    self.assertEqual(svc.real_requests_pending, 1)
+                    self.assertTrue(svc.pin_preempt.is_set())
+
+                    # Failure while another interactive request is active also preserves refcount=1 and pin_preempt=True
+                    eng.compiled.clear()
+                    with mock.patch.object(eng, "compile_grammar", side_effect=RuntimeError("boom")):
+                        with self.assertRaises(RuntimeError):
+                            svc.prepare_constrained_grammar(validator)
+                    self.assertEqual(svc.real_requests_pending, 1)
+                    self.assertTrue(svc.pin_preempt.is_set())
+                finally:
+                    with svc.status_lock:
+                        svc.real_requests_pending = 0
+                        svc.pin_preempt.clear()
+
+                # 4) Solo warm hit skips _interactive_preempt(); batch still enters it to avoid warm->cold TOCTOU
+                spec_cold = svc.prepare_constrained_grammar(validator)
+                self.assertIsNotNone(spec_cold)
+                with mock.patch.object(svc.pin_preempt, "set", wraps=svc.pin_preempt.set) as warm_spy:
+                    spec_warm = svc.prepare_constrained_grammar(validator)
+                self.assertIsNotNone(spec_warm)
+                if batch == 0:
+                    warm_spy.assert_not_called()
+                else:
+                    warm_spy.assert_called_once()
+                self.assertEqual(svc.real_requests_pending, 0)
+                self.assertFalse(svc.pin_preempt.is_set())
+
+        # 5) Defensive no-op on bare Service.__new__(Service) without status_lock/pin_preempt
+        bare = Service.__new__(Service)
+        ran = False
+        with bare._interactive_preempt():
+            ran = True
+        self.assertTrue(ran)
+
+    def test_pin_prefix_ram_preempted_when_flag_clears_during_stop_drain(self):
+        tok = ToolGrammarTokenizer()
+        prefix_ids = [11, 22, 33, 44]
+
+        for batch in (0, 2):
+            with self.subTest(batch=batch):
+                eng = _PreemptableGrammarEngine(tok, batch=batch)
+                svc = Service(eng, tok, ChatTemplate(Path(__file__).parent / "chat_template.jinja"))
+                passes = 0
+
+                def _drain_race_generate(ids, max_new, sampling, cancel, embeddings=None, prefill_only=False):
+                    nonlocal passes
+                    self.assertTrue(prefill_only)
+                    passes += 1
+                    if passes == 1:
+                        # Simulate pin_preempt triggering during prefill, then clearing before STOP/DONE drain ends
+                        svc.pin_preempt.set()
+                        self.assertTrue(cancel.is_set())
+                        svc.pin_preempt.clear()
+                        return
+                    self.assertFalse(cancel.is_set())
+                    eng.last = {"generated": 0, "prompt_tokens": len(ids), "reused": 0, "prompt_ms": 5.0, "finish": "stop"}
+                    return
+                    yield  # pragma: no cover
+
+                eng.generate = _drain_race_generate
+                pin_cur_passes: list[int] = []
+
+                def _fake_pin_cur(name, resident="ram", path=None):
+                    pin_cur_passes.append(passes)
+                    return {"tokens": len(prefix_ids), "bytes": 1024, "ms": 1.0}
+
+                with mock.patch.object(svc, "_send_pin_cur", side_effect=_fake_pin_cur):
+                    res = svc.pin_prefix("ram-drain", prefix_ids, resident="ram")
+
+                self.assertEqual(passes, 2)
+                self.assertEqual(pin_cur_passes, [2])
+                self.assertEqual(res["status"], "pinned")
+                self.assertEqual(res["resident"], "ram")
+                self.assertEqual(res["preempted"], 1)
+                self.assertFalse(svc.fifo.locked())
+                if batch:
+                    self.assertFalse(eng.ctl.locked())
+
+    def test_streaming_http_routes_hold_preempt_continuously_no_double_preempt_gap(self):
+        tok = ToolGrammarTokenizer()
+
+        def _wait_idle(s, timeout: float = 2.0):
+            end = time.monotonic() + timeout
+            while (s.real_requests_pending > 0 or s.pin_preempt.is_set()) and time.monotonic() < end:
+                time.sleep(0.005)
+
+        def _start_http(eng):
+            svc = Service(eng, tok, ChatTemplate(Path(__file__).parent / "chat_template.jinja"))
+            httpd = serve(svc, port=0)
+            self.addCleanup(httpd.server_close)
+            self.addCleanup(httpd.shutdown)
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            return svc, f"http://127.0.0.1:{httpd.server_address[1]}"
+
+        # 1) /v1/chat/completions stream=True with cold toolset while pin_prefix(resident="ram") waits on pin_idle_cond
+        eng = _PreemptableGrammarEngine(tok, batch=2)
+        svc, base = _start_http(eng)
+        trace: list[tuple[str, int, bool]] = []
+        prefill_passes = 0
+        pass1_started = threading.Event()
+        orig_clear = svc.pin_preempt.clear
+        orig_compile = eng.compile_grammar
+        orig_super_generate = GrammarMockEngine.generate
+
+        def _traced_clear():
+            trace.append(("clear", svc.real_requests_pending, svc.pin_preempt.is_set()))
+            orig_clear()
+
+        def _traced_compile(*args, **kwargs):
+            trace.append(("compile", svc.real_requests_pending, svc.pin_preempt.is_set()))
+            return orig_compile(*args, **kwargs)
+
+        def _traced_generate(ids, max_new, sampling, cancel, embeddings=None, prefill_only=False):
+            nonlocal prefill_passes
+            if prefill_only:
+                prefill_passes += 1
+                if prefill_passes == 1:
+                    pass1_started.set()
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline:
+                        if cancel is not None and cancel.is_set():
+                            return
+                        time.sleep(0.005)
+                    return
+                trace.append(("pin_pass2", svc.real_requests_pending, svc.pin_preempt.is_set()))
+                eng.last = {"generated": 0, "prompt_tokens": len(ids), "reused": 0, "prompt_ms": 4.0, "finish": "stop"}
+                return
+                yield  # pragma: no cover
+            trace.append(("generate_start", svc.real_requests_pending, svc.pin_preempt.is_set()))
+            time.sleep(0.03)
+            try:
+                yield from orig_super_generate(eng, ids, max_new, sampling, cancel, embeddings=embeddings)
+            finally:
+                trace.append(("generate_end", svc.real_requests_pending, svc.pin_preempt.is_set()))
+
+        svc.pin_preempt.clear = _traced_clear
+        eng.compile_grammar = _traced_compile
+        eng.generate = _traced_generate
+
+        pin_out: dict = {}
+
+        def _run_ram_pin():
+            try:
+                with mock.patch.object(svc, "_send_pin_cur", return_value={"tokens": 4, "bytes": 512, "ms": 0.5}):
+                    pin_out["res"] = svc.pin_prefix("room-ram", [11, 22, 33, 44], resident="ram")
+            except BaseException as exc:  # pragma: no cover
+                pin_out["err"] = exc
+
+        t_pin = threading.Thread(target=_run_ram_pin, daemon=True)
+        t_pin.start()
+        self.assertTrue(pass1_started.wait(timeout=3.0))
+
+        st, _ = _http_request(base, "/v1/chat/completions", {
+            "model": "x",
+            "max_tokens": 32,
+            "stream": True,
+            "tools": EXEC_TOOL,
+            "messages": [{"role": "user", "content": "run"}],
+        })
+        t_pin.join(timeout=5.0)
+        self.assertEqual(st, 200)
+        self.assertFalse(t_pin.is_alive())
+        self.assertNotIn("err", pin_out)
+        self.assertEqual(prefill_passes, 2)
+        self.assertEqual(pin_out["res"]["status"], "pinned")
+        self.assertEqual(pin_out["res"]["preempted"], 1)  # preempted once; no double-preemption gap!
+
+        events = [ev for ev, _, _ in trace]
+        comp_idx = events.index("compile")
+        gen_start_idx = events.index("generate_start")
+        gen_end_idx = events.index("generate_end")
+        clear_idxs = [i for i, ev in enumerate(events) if ev == "clear"]
+        pin_pass2_idx = events.index("pin_pass2")
+        self.assertGreaterEqual(trace[comp_idx][1], 2)
+        self.assertTrue(trace[comp_idx][2])
+        self.assertGreaterEqual(trace[gen_start_idx][1], 2)
+        self.assertTrue(trace[gen_start_idx][2])
+        self.assertFalse(any(comp_idx < i < gen_end_idx for i in clear_idxs), trace)
+        self.assertTrue(any(gen_end_idx < i < pin_pass2_idx for i in clear_idxs), trace)
+        self.assertEqual(svc.real_requests_pending, 0)
+        self.assertFalse(svc.pin_preempt.is_set())
+
+        # 2) /v1/responses and /v1/messages streaming routes also keep pin_preempt continuous without clearing mid-route
+        route_cases = (
+            (
+                "/v1/responses",
+                {
+                    "model": "x",
+                    "input": "run",
+                    "max_output_tokens": 32,
+                    "stream": True,
+                    "tools": [{
+                        "type": "function",
+                        "name": "exec_command",
+                        "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}, "required": ["cmd"]},
+                    }],
+                },
+            ),
+            (
+                "/v1/messages",
+                {
+                    "model": "x",
+                    "max_tokens": 32,
+                    "stream": True,
+                    "tools": [{
+                        "name": "exec_command",
+                        "input_schema": {"type": "object", "properties": {"cmd": {"type": "string"}}, "required": ["cmd"]},
+                    }],
+                    "messages": [{"role": "user", "content": "run"}],
+                },
+            ),
+        )
+        for path, payload in route_cases:
+            with self.subTest(route=path):
+                eng_r = _PreemptableGrammarEngine(tok, batch=2)
+                svc_r, base_r = _start_http(eng_r)
+                r_trace: list[tuple[str, int, bool]] = []
+                orig_r_clear = svc_r.pin_preempt.clear
+                orig_r_compile = eng_r.compile_grammar
+
+                def _r_clear(_t=r_trace, _s=svc_r, _oc=orig_r_clear):
+                    _t.append(("clear", _s.real_requests_pending, _s.pin_preempt.is_set()))
+                    _oc()
+
+                def _r_compile(*args, _t=r_trace, _s=svc_r, _oc=orig_r_compile, **kwargs):
+                    _t.append(("compile", _s.real_requests_pending, _s.pin_preempt.is_set()))
+                    return _oc(*args, **kwargs)
+
+                def _r_gen(ids, max_new, sampling, cancel, embeddings=None, prefill_only=False,
+                           _t=r_trace, _s=svc_r, _e=eng_r):
+                    _t.append(("generate_start", _s.real_requests_pending, _s.pin_preempt.is_set()))
+                    try:
+                        yield from GrammarMockEngine.generate(_e, ids, max_new, sampling, cancel, embeddings=embeddings)
+                    finally:
+                        _t.append(("generate_end", _s.real_requests_pending, _s.pin_preempt.is_set()))
+
+                svc_r.pin_preempt.clear = _r_clear
+                eng_r.compile_grammar = _r_compile
+                eng_r.generate = _r_gen
+
+                code_r, _ = _http_request(base_r, path, payload)
+                self.assertEqual(code_r, 200)
+                _wait_idle(svc_r)
+                r_evs = [ev for ev, _, _ in r_trace]
+                ci, gsi, gei = r_evs.index("compile"), r_evs.index("generate_start"), r_evs.index("generate_end")
+                self.assertGreaterEqual(r_trace[ci][1], 2)
+                self.assertGreaterEqual(r_trace[gsi][1], 2)
+                self.assertFalse(any(ci < i < gei for i, ev in enumerate(r_evs) if ev == "clear"), r_trace)
+                self.assertTrue(any(i > gei for i, ev in enumerate(r_evs) if ev == "clear"), r_trace)
+                self.assertEqual(svc_r.real_requests_pending, 0)
+                self.assertFalse(svc_r.pin_preempt.is_set())
+
+        # 3) /v1/chat/completions with strata_pin(prefill_only=False) does not self-preempt
+        eng_p = _PreemptableGrammarEngine(tok, batch=2)
+        svc_p, base_p = _start_http(eng_p)
+        def _fast_pin_gen(ids, max_new, sampling, cancel, embeddings=None, prefill_only=False):
+            if prefill_only:
+                self.assertFalse(cancel.is_set())
+                eng_p.last = {"generated": 0, "prompt_tokens": len(ids), "reused": 0, "prompt_ms": 2.0, "finish": "stop"}
+                return
+                yield  # pragma: no cover
+            yield from GrammarMockEngine.generate(eng_p, ids, max_new, sampling, cancel, embeddings=embeddings)
+
+        eng_p.generate = _fast_pin_gen
+        with mock.patch.object(svc_p, "_send_pin_cur", return_value={"tokens": 8, "bytes": 512, "ms": 0.5}):
+            code_p, body_p = _http_request(base_p, "/v1/chat/completions", {
+                "model": "x",
+                "max_tokens": 32,
+                "messages": [{"role": "system", "content": "Shared system prefix."}, {"role": "user", "content": "hi"}],
+                "strata_pin": {"name": "inline-ram", "resident": "ram", "prefill_only": False},
+            })
+        self.assertEqual(code_p, 200, body_p)
+        _wait_idle(svc_p)
+        self.assertEqual(body_p["strata_pin"]["status"], "pinned")
+        self.assertEqual(body_p["strata_pin"]["preempted"], 0)
+        self.assertEqual(svc_p.real_requests_pending, 0)
+        self.assertFalse(svc_p.pin_preempt.is_set())
+
+    def test_strata_engine_exclusive_control_and_batch_warm_to_cold_eviction_preempts_pin(self):
+        import serve.server as server
+
+        tok = ToolGrammarTokenizer()
+        _, validator = structured.prepare_format(FORMAT_SIMPLE, [{"role": "user", "content": "hi"}])
+
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            script = tmp / "fake_engine.py"
+            script.write_text(FAKE_GRAMMAR_ENGINE, encoding="utf-8")
+            log_file = tmp / "toctou_ctl.log"
+
+            with mock.patch.object(
+                server.subprocess,
+                "Popen",
+                lambda cmd, **kw: _REAL_POPEN([sys.executable, str(script), *cmd[1:]], **kw),
+            ):
+                eng = StrataEngine("strata-poly", ["--log", str(log_file), "--batch", "2", "--reply", '{"answer":"ok","count":1}'])
+                self.addCleanup(eng.close)
+
+            eng.CONTROL_WAIT_S = 5.0
+            svc = Service(eng, tok, ChatTemplate(Path(__file__).parent / "chat_template.jinja"))
+
+            # Pre-warm so is_grammar_compiled() returns True right before the TOCTOU eviction
+            spec0 = svc.prepare_constrained_grammar(validator)
+            self.assertIsNotNone(spec0)
+            self.assertTrue(eng.is_grammar_compiled(validator.grammar_gid, svc.stop_ids))
+
+            prefill_started = threading.Event()
+            observed: dict = {}
+            orig_generate = eng.generate
+            orig_compile = eng.compile_grammar
+
+            def _prefill_aware_generate(ids, max_new, sampling, cancel, embeddings=None, prefill_only=False):
+                if prefill_only:
+                    observed["pin_thread_ctl_held"] = bool(eng._ctl_held)
+                    prefill_started.set()
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline:
+                        if cancel is not None and cancel.is_set():
+                            observed["pin_cancelled"] = True
+                            return
+                        time.sleep(0.005)
+                    return
+                    yield  # pragma: no cover
+                yield from orig_generate(ids, max_new, sampling, cancel, embeddings=embeddings)
+
+            def _evict_then_real_compile(*args, **kwargs):
+                # Simulate LRU eviction / grammar_miss happening after an external is_warm check,
+                # forcing real StrataEngine.compile_grammar -> real _exclusive_control() -> ctl wait.
+                observed["compile_thread_ctl_held"] = bool(eng._ctl_held)
+                with eng._grammar_lock:
+                    eng._compiled_grammars.clear()
+                return orig_compile(*args, **kwargs)
+
+            eng.generate = _prefill_aware_generate
+            eng.compile_grammar = _evict_then_real_compile
+
+            pin_out: dict = {}
+            comp_out: dict = {}
+
+            def _run_pin():
+                try:
+                    pin_out["res"] = svc.pin_prefix("room-warm", [11, 22, 33, 44], resident="cache")
+                except BaseException as exc:  # pragma: no cover
+                    pin_out["err"] = exc
+
+            def _run_compile():
+                try:
+                    comp_out["spec"] = svc.prepare_constrained_grammar(validator)
+                except BaseException as exc:  # pragma: no cover
+                    comp_out["err"] = exc
+
+            t_pin = threading.Thread(target=_run_pin, daemon=True)
+            t_pin.start()
+            self.assertTrue(prefill_started.wait(timeout=3.0))
+            self.assertTrue(eng.ctl.locked())
+            self.assertTrue(observed.get("pin_thread_ctl_held"))
+            # _RequestOwned is thread-local: main/compile thread must NOT see pin_prefix's _ctl_held=True
+            self.assertFalse(bool(eng._ctl_held))
+
+            t_comp = threading.Thread(target=_run_compile, daemon=True)
+            t_comp.start()
+            t_comp.join(timeout=5.0)
+            t_pin.join(timeout=5.0)
+
+            self.assertFalse(t_comp.is_alive())
+            self.assertFalse(t_pin.is_alive())
+            self.assertNotIn("err", comp_out)
+            self.assertNotIn("err", pin_out)
+            self.assertTrue(observed.get("pin_cancelled"))
+            self.assertFalse(observed.get("compile_thread_ctl_held"))
+            self.assertIs(pin_out["res"]["skipped"], True)
+            self.assertEqual(pin_out["res"]["preempted"], 1)
+            self.assertEqual(pin_out["res"]["reason"], "preempted")
+            self.assertIsNotNone(comp_out["spec"])
+            self.assertEqual(eng.ctl_waiters, 0)
+            self.assertFalse(eng.ctl.locked())
+            self.assertFalse(svc.fifo.locked())
+            self.assertEqual(svc.real_requests_pending, 0)
+            self.assertFalse(svc.pin_preempt.is_set())
+
+            lines = log_file.read_text(encoding="utf-8").splitlines()
+            gcomp_lines = [ln for ln in lines if ln.startswith(f"GCOMP {validator.grammar_gid} ")]
+            self.assertEqual(len(gcomp_lines), 2, lines)
+
+    def test_replica_engine_is_grammar_compiled_and_touch_skip_dead_replica0(self):
+        tok = ThinkTokenizer()
+        r0 = GrammarMockEngine(tok, '{"answer":"r0","count":0}', grammar=1)
+        r1 = GrammarMockEngine(tok, '{"answer":"r1","count":1}', grammar=1)
+        _, validator = structured.prepare_format(FORMAT_SIMPLE, [{"role": "user", "content": "hi"}])
+        stops = {257}
+
+        rep = ReplicaEngine([r0, r1])
+        ok, err, _ = rep.compile_grammar(
+            validator.grammar_gid, validator.grammar_kind, validator.grammar_strict,
+            validator.grammar_schema_json, stop_ids=stops,
+        )
+        self.assertTrue(ok, err)
+        self.assertTrue(r0.is_grammar_compiled(validator.grammar_gid, stops))
+        self.assertFalse(r1.is_grammar_compiled(validator.grammar_gid, stops))
+        self.assertTrue(rep.is_grammar_compiled(validator.grammar_gid))
+
+        # Kill replica 0 (which still has stale cache in memory): must NOT delegate via __getattr__ to dead engines[0]
+        r0.alive = lambda: False
+        self.assertFalse(rep.is_grammar_compiled(validator.grammar_gid))
+
+        r0_touches: list[str] = []
+        r1_touches: list[str] = []
+        r0.touch_compiled_grammar = r0_touches.append
+        r1.touch_compiled_grammar = r1_touches.append
+        rep.touch_compiled_grammar(validator.grammar_gid)
+        self.assertEqual(r0_touches, [])
+        self.assertEqual(r1_touches, [validator.grammar_gid])
+
+        # Warm replica 1 while replica 0 remains dead -> True, and touch skips dead replica 0
+        ok1, err1, _ = r1.compile_grammar(
+            validator.grammar_gid, validator.grammar_kind, validator.grammar_strict,
+            validator.grammar_schema_json, stop_ids=stops,
+        )
+        self.assertTrue(ok1, err1)
+        self.assertTrue(rep.is_grammar_compiled(validator.grammar_gid))
+        rep.touch_compiled_grammar(validator.grammar_gid)
+        self.assertEqual(r0_touches, [])
+        self.assertEqual(r1_touches, [validator.grammar_gid, validator.grammar_gid])
+
+
 if __name__ == "__main__":
     unittest.main()
