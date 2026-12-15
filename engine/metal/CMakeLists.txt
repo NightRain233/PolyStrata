@@ -123,7 +123,7 @@ target_link_libraries(strata_gpu_metal PUBLIC "-framework Metal" "-framework Fou
 # the same stream and graph runtime as strata. Full-model validation is pending.
 option(STRATA_METAL_POLY "Build the strata-poly Metal kernel port and checks" OFF)
 if(STRATA_METAL_POLY)
-  add_library(strata_poly_metal_kernels STATIC src/poly/basic.cpp src/poly/attention.cpp src/poly/recurrent.cpp src/poly/advanced.cpp)
+  add_library(strata_poly_metal_kernels STATIC src/poly/hw_topo.cpp src/poly/basic.cpp src/poly/attention.cpp src/poly/recurrent.cpp src/poly/advanced.cpp)
   target_compile_definitions(strata_poly_metal_kernels PRIVATE
     STRATA_POLY_BASIC_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/basic.metal"
     STRATA_POLY_ATTENTION_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/attention.metal"
@@ -131,7 +131,7 @@ if(STRATA_METAL_POLY)
     STRATA_POLY_RECURRENT_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/recurrent.metal"
     STRATA_POLY_RECURRENT_MPP_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/recurrent_mpp.metal"
     STRATA_POLY_ADVANCED_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/advanced.metal")
-  target_link_libraries(strata_poly_metal_kernels PUBLIC strata_gpu_metal)
+  target_link_libraries(strata_poly_metal_kernels PUBLIC strata_gpu_metal "-framework IOKit" "-framework CoreFoundation")
   add_executable(poly_basic_parity poly_tests/basic_parity.cpp)
   target_link_libraries(poly_basic_parity PRIVATE strata_poly_metal_kernels)
   set_source_files_properties(${STRATA_ROOT}/src/poly/shortconv_test.cu PROPERTIES LANGUAGE CXX)
@@ -811,6 +811,11 @@ if(STRATA_METAL_POLY AND BUILD_TESTING)
   target_link_libraries(poly_stage_fit_test PRIVATE poly_engine_test_host)
   add_test(NAME poly_stage_fit_test COMMAND poly_stage_fit_test)
   set_tests_properties(poly_stage_fit_test PROPERTIES LABELS "metal;poly;cpu")
+  add_executable(poly_hw_topo_test poly_tests/hw_topo_test.cpp)
+  target_include_directories(poly_hw_topo_test PRIVATE ${S}/poly ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+  target_link_libraries(poly_hw_topo_test PRIVATE strata_poly_metal_kernels)
+  add_test(NAME poly_hw_topo_test COMMAND poly_hw_topo_test)
+  set_tests_properties(poly_hw_topo_test PROPERTIES LABELS "metal;poly;cpu")
   add_test(NAME poly_tiny_qwen_prefill_ttft COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_CURRENT_SOURCE_DIR}/poly_tests/prefill_ttft_e2e_test.py
     $<TARGET_FILE:strata-poly> ${CMAKE_CURRENT_BINARY_DIR}/tiny-qwen35moe.gguf

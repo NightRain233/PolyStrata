@@ -54,6 +54,8 @@ inline constexpr size_t kPolyMaxKernelStackBytes = 0;
 #endif
 #include "strata/core/conversation_memory.hpp"
 #if defined(STRATA_GPU_METAL)
+#include "../../metal/src/poly/hw_topo.hpp"
+#include "../../metal/src/poly/moe_mpp.hpp"
 #include "../../metal/src/poly/quantized.hpp"
 #include "qwen4_ple_mtp.hpp"
 #include "strata/gpu/metal.hpp"
@@ -61,7 +63,6 @@ inline constexpr size_t kPolyMaxKernelStackBytes = 0;
 #include "../../metal/src/poly/bell_compat.hpp"
 #include "../../metal/src/poly/moe_i8.hpp"
 #include "../../metal/src/poly/qsa_decode.hpp"
-#include "../../metal/src/poly/quantized.hpp"
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 #include "strata/kernels/iq_kernels.hpp"
@@ -8517,6 +8518,8 @@ void Engine::load(const Options& o) {
         parse_metal_moe_agg_window_env(std::getenv("STRATA_METAL_MOE_AGG_WINDOW"), metal_host_total_bytes());
     q4_prefill_f16_ =
         parse_metal_bool_env(std::getenv("STRATA_METAL_Q4_PREFILL_F16"), "STRATA_METAL_Q4_PREFILL_F16");
+    metal_detail::metal_autotune_validate_env();
+    metal_detail::log_metal_hw_topo();
     dq_cache_validate_env();
     gdn_chunk_validate_env();
     metal_detail::moe_i8_validate_env();
@@ -11076,18 +11079,17 @@ ExpertScales Engine::expert_scales(const Layer& L, const int32_t* ids) const {
 
 #if defined(STRATA_GPU_METAL)
 static int metal_small_n_mmvq_max_no() noexcept {
-    static const int max_no = [] {
+    static const int env_max_no = [] {
         const char* v = std::getenv("STRATA_METAL_SMALL_N_MMVQ");
-        if (!v || !*v || std::strcmp(v, "0") == 0) return 0;
-        gpu::DeviceProp p{};
-        if (gpu::get_device_properties(&p, 0) != gpu::kSuccess || std::string_view(p.gcnArchName) != "apple10") {
-            return 0;
-        }
-        if (std::strcmp(v, "1") == 0) return 4096;
+        if (!v || !*v) return -1;
+        if (std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "false") == 0) return 0;
+        if (std::strcmp(v, "1") == 0 || std::strcmp(v, "on") == 0 || std::strcmp(v, "true") == 0) return 4096;
         const int parsed = std::atoi(v);
         return parsed > 0 ? std::clamp(parsed, 256, 16384) : 0;
     }();
-    return max_no;
+    if (!metal_detail::hw_topo().is_apple10) return 0;
+    if (env_max_no >= 0) return env_max_no;
+    return metal_detail::metal_autotune_enabled() ? 4096 : 0;
 }
 #endif
 
@@ -11099,24 +11101,9 @@ bool Engine::quantize_once() {
     }();
     return on;
 #elif defined(STRATA_GPU_METAL)
-    static const bool on = [] {
-        auto truthy = [](const char* v) {
-            if (!v || !*v) return false;
-            auto eq = [&](const char* lit) {
-                for (size_t i = 0;; ++i) {
-                    unsigned char a = (unsigned char) v[i];
-                    unsigned char b = (unsigned char) lit[i];
-                    if (a >= 'A' && a <= 'Z') a = (unsigned char) (a - 'A' + 'a');
-                    if (a != b) return false;
-                    if (b == 0) return true;
-                }
-            };
-            return eq("1") || eq("on") || eq("true") || eq("yes");
-        };
-        if (const char* v = std::getenv("STRATA_METAL_SAMEX_F16"); v && *v) return truthy(v);
-        return truthy(std::getenv("STRATA_METAL_PREFILL_FUSE"));
-    }();
-    return on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_SAMEX_F16");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_prefill_fuse_enabled();
 #else
     return false;
 #endif
@@ -13776,14 +13763,7 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
         else moe_sum(d_, d_wts_, fo_, n_embd_, n_used_, n, st_);
         return true;
     }
-    static const int max_grp = [] {
-        const char* v = std::getenv("STRATA_METAL_DEDUP_256");
-        if (v && *v) return std::string_view(v) == "1" ? 256 : 64;
-        gpu::DeviceProp p{};
-        return (gpu::get_device_properties(&p, 0) == gpu::kSuccess && std::string_view(p.gcnArchName) == "apple10")
-                   ? 256
-                   : 64;
-    }();
+    const int max_grp = metal_detail::metal_dedup_max_count();
     // On Metal with 256-expert MoE, n<=2 has <3% duplicate experts (not worth the extra group pass + barrier).
     void* const grp = (n > 2 && rr <= max_grp && d_grp_) ? d_grp_ : nullptr;
 #else
@@ -20115,10 +20095,7 @@ bool Engine::should_draft_step(int active_seqs) {
 
 int Engine::step_rows_alone() const {
 #if defined(STRATA_GPU_METAL)
-    static const bool mpp_on = [] {
-        const char* v = std::getenv("STRATA_METAL_MOE_MPP");
-        return v && std::strcmp(v, "1") == 0;
-    }();
+    const bool mpp_on = metal_detail::moe_mpp_enabled();
     if (mpp_on && all_cached() && mmq_ && d_slots_ && !opt_.dump && !gelu_ && situ_beta_ <= 0.f && buf_rows_ >= 64) {
         bool all_mpp = true;
         bool has_moe = false;

@@ -27,6 +27,8 @@
 #include "qwen4_ple_mtp.hpp"
 #include "strata/gpu/metal.hpp"
 #include "../../metal/src/poly/bell_compat.hpp"
+#include "../../metal/src/poly/hw_topo.hpp"
+#include "../../metal/src/poly/quantized.hpp"
 #include "strata/gpu/runtime.hpp"
 #include "strata/poly/metal_repack.hpp"
 #endif
@@ -93,13 +95,9 @@ bool q4_metal_batch_gr_chunk_enabled() noexcept {
 }
 
 bool q4_metal_gr_r16_enabled() noexcept {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_METAL_GR_R16");
-        if (!(v && std::strcmp(v, "1") == 0)) return false;
-        gpu::DeviceProp p{};
-        return gpu::get_device_properties(&p, 0) == gpu::kSuccess && std::string_view(p.gcnArchName) == "apple10";
-    }();
-    return on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_GR_R16");
+    const bool want = (env >= 0) ? (env != 0) : metal_detail::metal_autotune_enabled();
+    return want && metal_detail::hw_topo().is_apple10;
 }
 
 bool q4_metal_batch_idx_seqs_enabled() noexcept {
@@ -1806,11 +1804,12 @@ void Qwen4::load_block_drafter() {
             if (vram_physical_) free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
             const size_t extra = (size_t) (opt_.window - 1 - kSnapPlaces) * recurrent_floats() * sizeof(float);
 #if defined(STRATA_GPU_METAL)
-            static const bool allow_fs = [] {
-                const char* fs_env = std::getenv("STRATA_METAL_FULL_SNAPS");
-                if (fs_env != nullptr && *fs_env) return std::strcmp(fs_env, "1") == 0;
-                return metal_is_apple10_q4();
-            }();
+            static const int fs_env = metal_detail::parse_optional_bool_env("STRATA_METAL_FULL_SNAPS");
+            const bool allow_fs = (fs_env >= 0)
+                                      ? (fs_env != 0)
+                                      : (metal_detail::metal_autotune_enabled()
+                                             ? (metal_detail::hw_topo().host_ram_bytes >= (uint64_t(48) << 30))
+                                             : metal_is_apple10_q4());
             if (allow_fs && free_b > extra + (size_t(1536) << 20)) full_snaps_ = true;
 #else
             if (free_b > extra + (size_t(1536) << 20)) full_snaps_ = true;
@@ -3975,11 +3974,7 @@ bool Qwen4::lin_mixed(const Dev* const* ws, float* const* ys, int count, int n) 
         if (v != nullptr && *v) return std::strcmp(v, "1") == 0;
         return metal_is_apple10_q4();
     }();
-    static const bool wide_enabled = [] {
-        const char* v = std::getenv("STRATA_METAL_MULR16");
-        return metal_is_apple10_q4() && v != nullptr &&
-               (std::strcmp(v, "1") == 0 || std::strcmp(v, "all") == 0);
-    }();
+    const bool wide_enabled = metal_detail::metal_mulr16_mode() > 0;
     const int max_rows = wide_enabled ? 64 : 8;
     const void* const xq = q8_xq();
     if (!enabled || !opt_.metal_optimize || !xq || n < 1 || n > max_rows || count < 2 || count > 8) return false;
@@ -4302,20 +4297,8 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
     // Opt-in Metal GDN prefill fusion (STRATA_METAL_GDN_FUSE=1, or inherits STRATA_METAL_PREFILL_FUSE=1 unless
     // STRATA_METAL_GDN_FUSE=0): skips both q4_split_2d launches, runs strided sliding-window vec4 conv4_silu,
     // strided beta_alpha gates, and strided direct-FP16 gdn_out_sigmoid into mqx_ for B.wo.
-    static const bool metal_gdn_fuse = [] {
-        auto is_truthy = [](const char* v) -> bool {
-            if (!v || !*v) return false;
-            std::string s;
-            for (const char* p = v; *p; ++p) {
-                const char c = *p;
-                s.push_back((c >= 'A' && c <= 'Z') ? char(c - 'A' + 'a') : c);
-            }
-            return s == "1" || s == "on" || s == "true" || s == "yes";
-        };
-        const char* v = std::getenv("STRATA_METAL_GDN_FUSE");
-        if (v && *v) return is_truthy(v);
-        return is_truthy(std::getenv("STRATA_METAL_PREFILL_FUSE"));
-    }();
+    static const int gdn_fuse_env = metal_detail::parse_optional_bool_env("STRATA_METAL_GDN_FUSE");
+    const bool metal_gdn_fuse = (gdn_fuse_env >= 0) ? (gdn_fuse_env != 0) : metal_detail::metal_prefill_fuse_enabled();
     const bool do_gdn_fuse =
         metal_gdn_fuse && !rows_of_ && !recording_ && !snap_bits_ && !ro_verify_ && !tree_verify_ && n >= kStageRows;
     if (q4_prefill_f16_ && !half_sum_guard_ && n >= kStageRows && !rows_of_ && mm_rows_active(n_embd_)) {
@@ -8330,11 +8313,7 @@ bool Qwen4::moe_parallel_wave(Layer& L, int il, int n) {
         }
     }
 
-    static const int max_grp = [] {
-        const char* v = std::getenv("STRATA_METAL_DEDUP_256");
-        if (v && *v) return std::string_view(v) == "1" ? 256 : 64;
-        return metal_is_apple10_q4() ? 256 : 64;
-    }();
+    const int max_grp = metal_detail::metal_dedup_max_count();
     void* const grp = (n > 2 && rr <= max_grp && d_grp_) ? d_grp_ : nullptr;
     bool sh_gate_done = defer_sum;   // defer_sum: sg_ already computed by q4_router_plus_shgate; multiply deferred
     if (grp) {

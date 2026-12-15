@@ -24,6 +24,7 @@
 #include "strata/core/conversation_file.hpp"
 #if defined(STRATA_GPU_METAL)
 #include "strata/gpu/metal.hpp"
+#include "../../metal/src/poly/moe_mpp.hpp"
 #endif
 #include "strata/core/conversation_memory.hpp"
 #include "strata/poly/cpu_topology.hpp"
@@ -6274,10 +6275,11 @@ int main(int argc, char** argv) {
         return 2;
     }
 #if defined(STRATA_GPU_METAL)
-    const int max_batch = [] {
-        const char* mpp = std::getenv("STRATA_METAL_MOE_MPP");
+    const int max_batch = [&] {
         const char* card = std::getenv("STRATA_METAL_STEP_MOE_CARD");
-        return ((mpp && std::strcmp(mpp, "1") == 0) || (card && std::strcmp(card, "1") == 0)) ? 32 : 16;
+        if (card && std::strcmp(card, "1") == 0) return 32;
+        if (o.metal_optimize && o.batch > 16 && strata::poly::metal_detail::moe_mpp_enabled()) return 32;
+        return 16;
     }();
 #else
     const int max_batch = 16;

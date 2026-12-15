@@ -1,6 +1,8 @@
 // engine/metal/src/poly/repack.cpp - Load-time Planar Q8_0 repack, registry, hard guards, and Metal dispatchers.
 #include "repack.hpp"
+#include "hw_topo.hpp"
 #include "launch.hpp"
+#include "moe_mpp.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 
 #include <algorithm>
@@ -69,14 +71,6 @@ bool env_is_one(const char* name) noexcept {
     return v && std::string_view(v) == "1";
 }
 
-bool is_apple10_device() {
-    static const bool a10 = [] {
-        gpu::DeviceProp p{};
-        return gpu::get_device_properties(&p, 0) == gpu::kSuccess && std::string_view(p.gcnArchName) == "apple10";
-    }();
-    return a10;
-}
-
 uint32_t planar_fast_grid_x(const PlanarQ8Args& a, uint32_t nr, uint32_t nsg) {
     uint32_t total_sg = 0;
     if (a.kind == 9) {
@@ -105,7 +99,7 @@ bool metal_planar_q8_allowed(bool metal_optimize, bool has_dense_requant, bool w
     if (!metal_optimize) reason = "--no-metal-optimize";
     else if (has_dense_requant) reason = "--dense-requant";
     else if (env_is_one("STRATA_METAL_MPP_VERIFY")) reason = "STRATA_METAL_MPP_VERIFY=1";
-    else if (env_is_one("STRATA_METAL_MOE_MPP")) reason = "STRATA_METAL_MOE_MPP=1";
+    else if (metal_detail::moe_mpp_enabled()) reason = "STRATA_METAL_MOE_MPP";
     if (reason) {
         if (warn) {
             std::fprintf(stderr,
@@ -292,7 +286,7 @@ namespace {
 
 void dispatch_planar_q8_impl(const PlanarQ8Args& a, uint64_t total_outputs, const gpu::metal::Resources& res,
                              void* stream, bool fast_math) {
-    const uint64_t nr4_thresh = is_apple10_device() ? 4096ULL : 512ULL;
+    const uint64_t nr4_thresh = metal_detail::topo_planar_q8_nr4_min(metal_detail::hw_topo().gpu_cores);
     const char* kname = nullptr;
     uint32_t gx = 1;
     uint32_t threads = 32;

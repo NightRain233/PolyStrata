@@ -40,8 +40,12 @@ static_assert(sizeof(QArgs)==248);
 
 void qrun(const std::string&,const QArgs&,void*,gpu::metal::Grid,size_t=0);
 const char* quant_name(int);
-/// The GPU is Apple10 (M5 family), probed once.
+/// The GPU is Apple10 (M5 family), probed once (honors hw_topo test override).
 bool is_apple10();
+/// Active Apple10 16-row decode tile mode (0=off, 1=large-matrix auto/1, 2=all).
+int metal_mulr16_mode();
+/// GPU expert deduplication table size (256 on >=16 GPU cores or Apple10 under autotune, 64 elsewhere).
+int metal_dedup_max_count() noexcept;
 /// Mmq::quantize() keeps rows of `cols` values in fp16 and Mmq::mul() multiplies them on the matrix units (mm.metal):
 /// with --metal-optimize, where matmul2d compiles (Metal 4) and cols is whole 64-value steps.  Else q8_1 rows and
 /// poly_mul, as before.

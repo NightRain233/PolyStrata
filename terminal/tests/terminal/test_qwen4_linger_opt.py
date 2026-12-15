@@ -948,7 +948,7 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                 self.assertIn("STRATA_METAL_STAGERS=8", out_m, m)
                 self.assertIn("STRATA_METAL_MUL_AT=1", out_m, m)
                 self.assertIn("STRATA_METAL_ZERO_COPY_RES=1", out_m, m)
-                self.assertIn("STRATA_METAL_GDN_CHUNK=1", out_m, m)
+                self.assertNotIn("STRATA_METAL_GDN_CHUNK", out_m, m)
                 self.assertIn("STRATA_METAL_DQ_CACHE=1", out_m, m)
                 self.assertIn("STRATA_METAL_Q4_PREFILL_F16=1", out_m, m)
                 self.assertIn("STRATA_METAL_PREFILL_FUSE=1", out_m, m)
@@ -1008,29 +1008,29 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             cfg_tr = json.loads(proc_gr0.stdout[proc_gr0.stdout.index("\n", idx) + 1:].strip())
             self.assertIn("--trace-events", cfg_tr["args"])
 
-            # Chip-gated STRATA_METAL_MOE_DQ_MIN_ROWS=640: auto-exported ONLY on Apple M5 Ultra with --moe-agg,
-            # honoring explicit env overrides (including 0) and staying unset on M4 / non-Ultra M5 or --no-moe-agg.
-            out_m5u, cfg_m5u = dry_run_full(256, "--mode", "linger", chip="Apple M5 Ultra")
-            self.assertIn("STRATA_METAL_MOE_DQ_MIN_ROWS=640", out_m5u)
-            self.assertIn("--moe-agg", cfg_m5u["args"])
-
-            out_m5u_noagg, cfg_m5u_noagg = dry_run_full(
-                256, "--mode", "linger", "--no-moe-agg", chip="Apple M5 Ultra"
-            )
-            self.assertNotIn("STRATA_METAL_MOE_DQ_MIN_ROWS", out_m5u_noagg)
-            self.assertNotIn("--moe-agg", cfg_m5u_noagg["args"])
+            # No chip-name whitelist in run-qwen4.sh: STRATA_METAL_MOE_DQ_MIN_ROWS and STRATA_METAL_GDN_CHUNK are
+            # never auto-forced by chip string (engine hardware topology selects GDN_MPP on Apple10 / GDN_CHUNK on
+            # Apple9), while explicit user env overrides pass through cleanly.
+            self.assertNotIn("Apple M5 Ultra", RUN_QWEN4_SH.read_text(encoding="utf-8"))
+            for chip_name in ("Apple M5 Ultra", "Apple M4", "Apple M5"):
+                out_chip, cfg_chip = dry_run_full(256, "--mode", "linger", chip=chip_name)
+                self.assertNotIn("STRATA_METAL_MOE_DQ_MIN_ROWS", out_chip, chip_name)
+                self.assertNotIn("STRATA_METAL_GDN_CHUNK", out_chip, chip_name)
+                self.assertIn("--moe-agg", cfg_chip["args"], chip_name)
 
             for ovr_val in ("0", "512"):
-                out_m5u_ovr, _ = dry_run_full(
+                out_ovr, _ = dry_run_full(
                     256, "--mode", "linger", chip="Apple M5 Ultra",
                     extra_env={"STRATA_METAL_MOE_DQ_MIN_ROWS": ovr_val},
                 )
-                self.assertIn(f"STRATA_METAL_MOE_DQ_MIN_ROWS={ovr_val}", out_m5u_ovr)
-                self.assertNotIn("STRATA_METAL_MOE_DQ_MIN_ROWS=640", out_m5u_ovr)
+                self.assertIn(f"STRATA_METAL_MOE_DQ_MIN_ROWS={ovr_val}", out_ovr)
 
-            for other_chip in ("Apple M4", "Apple M5"):
-                out_other, _ = dry_run_full(256, "--mode", "linger", chip=other_chip)
-                self.assertNotIn("STRATA_METAL_MOE_DQ_MIN_ROWS", out_other, other_chip)
+            for gdn_val in ("0", "1"):
+                out_gdn, _ = dry_run_full(
+                    16, "--mode", "linger",
+                    extra_env={"STRATA_METAL_GDN_CHUNK": gdn_val},
+                )
+                self.assertIn(f"STRATA_METAL_GDN_CHUNK={gdn_val}", out_gdn)
 
             # Apple M5 family auto-preset: Wave 1-3 + moe_i8 + RAM-tiered MOE_AGG_WINDOW & --prompt-batch + MTP_WINDOW=4;
             # strictly M5 family only (M1-M4 untouched), and explicit external env / CLI overrides strictly win.

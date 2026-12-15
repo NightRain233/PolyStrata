@@ -1,6 +1,7 @@
 // metal/poly_tests/qwen4_parity.cpp - CPU reference parity tests for all Metal Qwen4 kernels + gdn_step_sigmoid.
 #include "test_utils.hpp"
 #include "qwen4_kernels.hpp"
+#include "../src/poly/hw_topo.hpp"
 #include "strata/gpu/metal.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/kernels.hpp"
@@ -2681,7 +2682,9 @@ int test_stage_c_parity(g::Stream s) {
     const bool is_apple10 =
         g::get_device_properties(&dp, 0) == g::kSuccess && std::strcmp(dp.gcnArchName, "apple10") == 0;
     const char* gr16_env = std::getenv("STRATA_METAL_GR_R16");
-    const bool gr16_on = (gr16_env && std::strcmp(gr16_env, "1") == 0 && is_apple10);
+    const bool gr16_on = is_apple10 &&
+                         ((gr16_env && *gr16_env) ? (std::strcmp(gr16_env, "1") == 0)
+                                                  : p::metal_detail::metal_autotune_enabled());
 
     // 1) Stage C2: native r16 GR fused pair parity + clean fallback check
     {
