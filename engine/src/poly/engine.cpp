@@ -12901,6 +12901,13 @@ void Engine::bell_apply_deferred(int prev_il, int prev_pass, int cur_il, int n) 
     bell_add_defer(h_bell_, d_bell_seq_, h_cpu_, fo_, h_cpu_def_[0], h_cpu_def_[1],
                    prev_il >= 0 ? fo_ : nullptr, n * n_embd_, st_);
 }
+#else
+void Engine::metal_bell_apply_deferred(int bell_slot, int bell_prev_slot, int prev_il, int n) {
+    (void) prev_il;
+    const MetalBellSlot* prev_slot = bell_prev_slot >= 0 ? d_metal_bell_ + bell_prev_slot : nullptr;
+    const float* prev_def = bell_prev_slot >= 0 ? d_bell_cpu_def_[bell_prev_slot & 1] : nullptr;
+    metal_bell_add(d_metal_bell_ + bell_slot, d_bell_cpu_, fo_, n * n_embd_, st_, prev_slot, prev_def);
+}
 #endif
 
 void Engine::defer_finish(DeferState& pending) {
@@ -13573,7 +13580,7 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
     const int rr = n * n_used_;
     const void* const* table = d_slots_ + (size_t) il * n_expert_;
 #if defined(STRATA_GPU_METAL)
-    (void) defer_active, (void) prev_il, (void) prev_pass, (void) defer_cur, (void) pre_rung;
+    (void) defer_active, (void) prev_pass, (void) defer_cur, (void) pre_rung;
     const bool rings_metal = bell_ && n >= 1;
     int bell_slot = -1;
     int bell_prev_slot = -1;
@@ -13852,9 +13859,7 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
     if (rings_metal) {
         ck(metal_bell::record_wait(static_cast<gpu::Stream>(st_), (uint64_t) (2 * bell_slot + 2)),
            "metal bell wait");
-        const MetalBellSlot* prev_slot = bell_prev_slot >= 0 ? d_metal_bell_ + bell_prev_slot : nullptr;
-        const float* prev_def = bell_prev_slot >= 0 ? d_bell_cpu_def_[bell_prev_slot & 1] : nullptr;
-        metal_bell_add(d_metal_bell_ + bell_slot, d_bell_cpu_, fo_, n * n_embd_, st_, prev_slot, prev_def);
+        metal_bell_apply_deferred(bell_slot, bell_prev_slot, prev_il, n);
     }
 #else
     if (rings) {
@@ -20404,7 +20409,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
                 ck(cudaMemcpyAsync(h_picks_ + r0, d_picks_ + r0, (size_t) m * sizeof(Likeliest), cudaMemcpyDeviceToHost,
                                    cs(st_)),
                    "logits");
-            } else if (wlogits_host_ == h_wlogits_) {
+            } else if (!wlogits_host_ || wlogits_host_ == h_wlogits_) {
                 ck(cudaMemcpyAsync(h_wlogits_ + (size_t) r0 * n_vocab_, lg, (size_t) m * n_vocab_ * sizeof(float),
                                    cudaMemcpyDeviceToHost, cs(st_)),
                    "logits");
@@ -21808,7 +21813,7 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
     auto* r_hv = static_cast<float*>(gpu::host_view(r_));
     auto* tid_hv = stage_tok_ids ? static_cast<int32_t*>(gpu::host_view(d_tok_ids_)) : nullptr;
     const bool picks_uma = picks && gpu::host_view(d_picks_) != nullptr;
-    const bool direct_wlogits = !picks && wlogits_host_ != h_wlogits_;
+    const bool direct_wlogits = !picks && wlogits_host_ != nullptr && wlogits_host_ != h_wlogits_;
     const bool logits_uma = !picks && !direct_wlogits && gpu::host_view(wlogits_) != nullptr;
 
     for (int i = 0; i < t; ++i) {
@@ -23213,7 +23218,7 @@ void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree) {
                 ck(cudaMemcpyAsync(h_picks_, d_picks_, (size_t) t * sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)),
                    "logits");
             if (want_fuse) fused_draft_ready_ = fuse_draft_after_window(tokens, t);
-        } else if (wlogits_host_ == h_wlogits_) {
+        } else if (!wlogits_host_ || wlogits_host_ == h_wlogits_) {
             ck(cudaMemcpyAsync(h_wlogits_, wlogits_, (size_t) t * n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
                "logits");
         }
@@ -23416,7 +23421,7 @@ void Engine::burst_window(const int32_t* tokens, int t, bool picks,
                 likeliest_rows(wlogits_, n_vocab_, m, d_picks_, st_);
                 ck(cudaMemcpyAsync(h_picks_, d_picks_, (size_t) m * sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)),
                    "burst logits");
-            } else if (wlogits_host_ == h_wlogits_) {
+            } else if (!wlogits_host_ || wlogits_host_ == h_wlogits_) {
                 ck(cudaMemcpyAsync(h_wlogits_, wlogits_, (size_t) m * (size_t) n_vocab_ * sizeof(float),
                                    cudaMemcpyDeviceToHost, cs(st_)),
                    "burst logits");

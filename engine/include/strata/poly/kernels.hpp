@@ -471,6 +471,12 @@ void metal_bell_ring(const void* const* table, const int32_t* ids, float* wts, c
 /// `prev_bell_cpu_def` into `fo` when prev_slot != nullptr && prev_slot->has_def_cpu != 0.
 void metal_bell_add(const MetalBellSlot* slot, const float* bell_cpu, float* fo, int total_floats, void* stream,
                     const MetalBellSlot* prev_slot = nullptr, const float* prev_bell_cpu_def = nullptr);
+/// Qwen4 deferred doorbell merge: adds `bell_cpu` into `fo` when slot->has_cpu != 0, and scatters
+/// `prev_bell_cpu_def` directly into `r` using `prev_inj` (previous layer's saved `gr_inj_ffn_`) when
+/// prev_slot != nullptr && prev_slot->has_def_cpu != 0.
+void metal_bell_add_q4_defer(const MetalBellSlot* slot, const float* bell_cpu, float* fo,
+                             const MetalBellSlot* prev_slot, const float* prev_bell_cpu_def,
+                             float* r, const float* prev_inj, int n_embd, int hc, int rows, void* stream);
 #endif
 /// copy2() with a third run.  CUDA and HIP only.
 void copy3(const void* x0, void* y0, int n0, const void* x1, void* y1, int n1, const void* x2, void* y2, int n2,

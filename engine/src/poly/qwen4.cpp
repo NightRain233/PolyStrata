@@ -7070,6 +7070,16 @@ void Qwen4::bell_apply_deferred(int prev_il, int prev_pass, int cur_il, int n) {
 #endif
     Engine::bell_apply_deferred(prev_il, prev_pass, cur_il, n);
 }
+#else
+void Qwen4::metal_bell_apply_deferred(int bell_slot, int bell_prev_slot, int prev_il, int n) {
+    if (bell_prev_slot >= 0 && prev_il >= 0 && gr_inj_def_) {
+        metal_bell_add_q4_defer(d_metal_bell_ + bell_slot, d_bell_cpu_, fo_,
+                                d_metal_bell_ + bell_prev_slot, d_bell_cpu_def_[bell_prev_slot & 1],
+                                r_, gr_inj_def_, n_embd_, hc_, n, st_);
+        return;
+    }
+    Engine::metal_bell_apply_deferred(bell_slot, bell_prev_slot, prev_il, n);
+}
 #endif
 
 void Qwen4::ensure_df2_owner_for_pos(int64_t pos0) {

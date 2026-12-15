@@ -202,6 +202,8 @@ protected:
     void apply_deferred(int prev_il, int prev_pass, int cur_il, const float* def, int n) override;
 #if !defined(STRATA_GPU_METAL)
     void bell_apply_deferred(int prev_il, int prev_pass, int cur_il, int n) override;
+#else
+    void metal_bell_apply_deferred(int bell_slot, int bell_prev_slot, int prev_il, int n) override;
 #endif
     int next_layer(int il) override;
     int current_pass() const override { return pass_; }

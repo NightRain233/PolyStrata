@@ -191,4 +191,23 @@ void metal_bell_add(const MetalBellSlot* slot,const float* bell_cpu,float* fo,in
         run("poly_metal_bell_add",a,s,grid(total_floats),1,256,{a.p,3,true,nullptr,m,sz});
     }
 }
+void metal_bell_add_q4_defer(const MetalBellSlot* slot,const float* bell_cpu,float* fo,
+                             const MetalBellSlot* prev_slot,const float* prev_bell_cpu_def,
+                             float* r,const float* prev_inj,int n_embd,int hc,int rows,void* s){
+    if(rows<=0 || n_embd<=0 || hc<=0) return;
+    if(!prev_slot || !prev_bell_cpu_def || !r || !prev_inj){
+        metal_bell_add(slot,bell_cpu,fo,rows*n_embd,s,nullptr,nullptr);
+        return;
+    }
+    Args a;
+    a.p[0]=slot;a.p[1]=bell_cpu;a.p[2]=fo;a.p[3]=prev_slot;a.p[4]=prev_bell_cpu_def;a.p[5]=r;a.p[6]=prev_inj;
+    a.n[0]=n_embd;a.n[1]=hc;a.n[2]=rows;
+    const gpu::metal::Access m[7]={gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::RW,
+                                   gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::RW,
+                                   gpu::metal::Access::R};
+    const size_t f_b=4ULL*size_t(rows)*size_t(n_embd);
+    const size_t sz[7]={sizeof(MetalBellSlot),f_b,f_b,sizeof(MetalBellSlot),f_b,
+                        4ULL*size_t(rows)*size_t(hc)*size_t(n_embd),4ULL*size_t(rows)*size_t(hc)};
+    run("poly_metal_bell_add_q4_defer",a,s,rows*hc,1,256,{a.p,7,true,nullptr,m,sz});
+}
 }

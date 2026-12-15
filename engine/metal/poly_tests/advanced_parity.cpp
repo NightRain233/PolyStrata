@@ -913,4 +913,111 @@ int metal_doorbell_tail_renorm() {
     return bad;
 }
 
-int main(){try{return hyper()+recurrence(32,3)+recurrence(128,33)+recurrence(256,2)+indexer(128,3)+indexer(256,64)+latent_attention()+metal_doorbell()+metal_doorbell_defer()+metal_doorbell_tail_renorm()?1:0;}catch(const std::exception& e){std::fprintf(stderr,"%s\n",e.what());return 2;}}
+int metal_doorbell_q4_defer() {
+    int bad = 0;
+    g::Stream stream = nullptr;
+    ck(g::stream_create(&stream));
+
+    auto check_abs = [&](const std::vector<float>& got, const std::vector<float>& ref, const char* label) {
+        int err = 0;
+        float max_abs = 0.0f;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            const float d = std::abs(got[i] - ref[i]);
+            if (d > max_abs) max_abs = d;
+            if (!std::isfinite(got[i]) || d >= 1e-6f) ++err;
+        }
+        std::printf("%s: %d mismatches, max abs error %g\n", label, err, max_abs);
+        bad += err;
+    };
+
+    constexpr int hc = 4, n_embd = 512;
+    for (int rows : {1, 4}) {
+        const size_t fo_n = (size_t) rows * (size_t) n_embd;
+        const size_t r_n = (size_t) rows * (size_t) hc * (size_t) n_embd;
+        const size_t inj_n = (size_t) rows * (size_t) hc;
+
+        auto fo_init = values(fo_n, 1.0f);
+        auto cur_cpu = values(fo_n, 0.25f);
+        auto def_cpu = values(fo_n, -0.40f);
+        auto r_init = values(r_n, 0.75f);
+        auto prev_inj = values(inj_n, 1.3f);
+        std::vector<float> poison_cur(fo_n, 99999.0f);
+        std::vector<float> poison_def(fo_n, -88888.0f);
+
+        Buffer d_slots(2 * sizeof(MetalBellSlot));
+        auto* h_slots = static_cast<MetalBellSlot*>(g::host_view(d_slots.ptr));
+        auto* dev_slots = static_cast<MetalBellSlot*>(d_slots.ptr);
+        Buffer d_cur(fo_n * 4), d_def(fo_n * 4), d_fo(fo_n * 4), d_r(r_n * 4), d_inj(inj_n * 4);
+        d_inj.put(prev_inj.data(), inj_n * 4);
+
+        for (int has_cpu = 0; has_cpu <= 1; ++has_cpu) {
+            for (int has_def = 0; has_def <= 1; ++has_def) {
+                std::memset(h_slots, 0, 2 * sizeof(MetalBellSlot));
+                h_slots[1].has_cpu = has_cpu;
+                h_slots[0].has_def_cpu = has_def;
+                d_fo.put(fo_init.data(), fo_n * 4);
+                d_r.put(r_init.data(), r_n * 4);
+                d_cur.put(has_cpu ? cur_cpu.data() : poison_cur.data(), fo_n * 4);
+                d_def.put(has_def ? def_cpu.data() : poison_def.data(), fo_n * 4);
+
+                metal_bell_add_q4_defer(dev_slots + 1, d_cur.as(), d_fo.as(),
+                                        dev_slots + 0, d_def.as(), d_r.as(), d_inj.as(),
+                                        n_embd, hc, rows, stream);
+                ck(g::stream_synchronize(stream));
+
+                std::vector<float> ref_fo = fo_init;
+                if (has_cpu) {
+                    for (size_t i = 0; i < fo_n; ++i) ref_fo[i] += cur_cpu[i];
+                }
+                std::vector<float> ref_r = r_init;
+                if (has_def) {
+                    for (int row = 0; row < rows; ++row) {
+                        for (int c = 0; c < hc; ++c) {
+                            const float gw = 2.0f * (1.0f / (1.0f + std::exp(-(prev_inj[(size_t) row * hc + c] / float(hc)))));
+                            const size_t bo_off = (size_t) row * n_embd;
+                            const size_t r_off = ((size_t) row * hc + c) * n_embd;
+                            for (int i = 0; i < n_embd; ++i) {
+                                ref_r[r_off + i] = std::fma(def_cpu[bo_off + i], gw, ref_r[r_off + i]);
+                            }
+                        }
+                    }
+                }
+                char lbl_fo[96], lbl_r[96];
+                std::snprintf(lbl_fo, sizeof(lbl_fo), "Metal bell_add_q4_defer fo rows=%d (%d,%d)", rows, has_cpu, has_def);
+                std::snprintf(lbl_r, sizeof(lbl_r), "Metal bell_add_q4_defer r  rows=%d (%d,%d)", rows, has_cpu, has_def);
+                check_abs(d_fo.read(fo_n), ref_fo, lbl_fo);
+                check_abs(d_r.read(r_n), ref_r, lbl_r);
+            }
+
+            // prev_slot == nullptr fallback: must add cur_cpu to fo (if has_cpu) and leave r untouched.
+            std::memset(h_slots, 0, 2 * sizeof(MetalBellSlot));
+            h_slots[1].has_cpu = has_cpu;
+            h_slots[0].has_def_cpu = 1;
+            d_fo.put(fo_init.data(), fo_n * 4);
+            d_r.put(r_init.data(), r_n * 4);
+            d_cur.put(has_cpu ? cur_cpu.data() : poison_cur.data(), fo_n * 4);
+            d_def.put(poison_def.data(), fo_n * 4);
+
+            metal_bell_add_q4_defer(dev_slots + 1, d_cur.as(), d_fo.as(),
+                                    nullptr, d_def.as(), d_r.as(), d_inj.as(),
+                                    n_embd, hc, rows, stream);
+            ck(g::stream_synchronize(stream));
+
+            std::vector<float> ref_fo = fo_init;
+            if (has_cpu) {
+                for (size_t i = 0; i < fo_n; ++i) ref_fo[i] += cur_cpu[i];
+            }
+            char lbl_fo[96], lbl_r[96];
+            std::snprintf(lbl_fo, sizeof(lbl_fo), "Metal bell_add_q4_defer fo rows=%d (prev=null,%d)", rows, has_cpu);
+            std::snprintf(lbl_r, sizeof(lbl_r), "Metal bell_add_q4_defer r  rows=%d (prev=null,%d)", rows, has_cpu);
+            check_abs(d_fo.read(fo_n), ref_fo, lbl_fo);
+            check_abs(d_r.read(r_n), r_init, lbl_r);
+        }
+    }
+
+    ck(g::stream_destroy(stream));
+    std::printf("Metal doorbell q4_defer: %d errors\n", bad);
+    return bad;
+}
+
+int main(){try{return hyper()+recurrence(32,3)+recurrence(128,33)+recurrence(256,2)+indexer(128,3)+indexer(256,64)+latent_attention()+metal_doorbell()+metal_doorbell_defer()+metal_doorbell_tail_renorm()+metal_doorbell_q4_defer()?1:0;}catch(const std::exception& e){std::fprintf(stderr,"%s\n",e.what());return 2;}}

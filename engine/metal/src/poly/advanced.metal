@@ -366,3 +366,26 @@ KERNEL(poly_metal_bell_add) {
     if (add_def) v += F(4)[i];
     F(2)[i] = v;
 }
+KERNEL(poly_metal_bell_add_q4_defer) {
+    device const MetalBellSlot* slot = static_cast<device const MetalBellSlot*>(a.p[0]);
+    device const MetalBellSlot* prev_slot = static_cast<device const MetalBellSlot*>(a.p[3]);
+    const bool add_cur = slot->has_cpu != 0;
+    const bool add_def = prev_slot != nullptr && prev_slot->has_def_cpu != 0;
+    if (!add_cur && !add_def) return;
+    const int n_embd = a.n[0];
+    const int hc = a.n[1];
+    const int row = int(g.x) / hc;
+    const int c = int(g.x) - row * hc;
+    if (add_cur && c == 0) {
+        device const float* bell_cpu = F(1) + ulong(row) * ulong(n_embd);
+        device float* fo = F(2) + ulong(row) * ulong(n_embd);
+        for (int i = int(t); i < n_embd; i += 256) fo[i] += bell_cpu[i];
+    }
+    if (add_def) {
+        device const float* prev_inj = F(6);
+        const float gw = 2.0f * (1.0f / (1.0f + exp(-(prev_inj[ulong(row) * ulong(hc) + ulong(c)] / float(hc)))));
+        device const float* bo = F(4) + ulong(row) * ulong(n_embd);
+        device float* r_row = F(5) + (ulong(row) * ulong(hc) + ulong(c)) * ulong(n_embd);
+        for (int i = int(t); i < n_embd; i += 256) r_row[i] = fma(bo[i], gw, r_row[i]);
+    }
+}
