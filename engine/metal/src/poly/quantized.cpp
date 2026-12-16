@@ -796,13 +796,20 @@ void to_half(const float* x,void* out_h,int64_t cols,int64_t ld,int64_t rows,voi
              {a.p,2,true,nullptr,modes,sizes});
 }
 // M5 Ultra (Apple10) decode fast paths: default ON on apple10, opt-in on older Macs; STRATA_METAL_M5_DECODE=0/1 overrides.
+namespace {
+std::atomic<int> g_m5_decode_override{-1};
+std::atomic<int> g_q8_decode_v2_override{-1};
+std::atomic<int> g_q8_fast_mode_override{-1};
+}
+void set_m5_decode_for_test(int mode) noexcept {
+    g_m5_decode_override.store(mode, std::memory_order_release);
+}
 bool metal_m5_decode_enabled() {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_METAL_M5_DECODE");
-        if (v && *v) return std::string_view(v) == "1";
-        return is_apple10();
-    }();
-    return on;
+    const int ov = g_m5_decode_override.load(std::memory_order_acquire);
+    if (__builtin_expect(ov >= 0, 0)) return ov != 0;
+    static const int env = parse_optional_bool_env("STRATA_METAL_M5_DECODE");
+    if (env >= 0) return env != 0;
+    return is_apple10();
 }
 // Apple10 lossless MMA + zero-barrier constant-LUT kernels for IQ3_XXS (18) and IQ3_S (21).
 bool metal_iq3_mma_enabled() {
@@ -815,6 +822,31 @@ bool metal_q8_ks4_enabled() {
     static const int env = parse_optional_bool_env("STRATA_METAL_Q8_KS4");
     const bool want = (env >= 0) ? (env != 0) : metal_autotune_enabled();
     return want && is_apple10() && gpu::metal::optimize();
+}
+// Q8_0 decode GEMV V2: STRATA_METAL_Q8_DECODE_V2 (0=off, 1=on, unset=auto-ON on apple10)
+// and STRATA_METAL_Q8_FAST_MODE (0=fast2, 1=fast4_2 <4,2>, 2=fast4 <4,4>; default 2 when V2 active).
+void set_q8_decode_v2_for_test(int mode, int fast_mode) noexcept {
+    g_q8_decode_v2_override.store(mode, std::memory_order_release);
+    g_q8_fast_mode_override.store(fast_mode, std::memory_order_release);
+}
+bool metal_q8_decode_v2_enabled() noexcept {
+    const int ov = g_q8_decode_v2_override.load(std::memory_order_acquire);
+    if (__builtin_expect(ov >= 0, 0)) return ov != 0;
+    static const int env = parse_optional_bool_env("STRATA_METAL_Q8_DECODE_V2");
+    if (env >= 0) return env != 0;
+    return is_apple10();
+}
+int metal_q8_fast_mode() noexcept {
+    const int ov = g_q8_fast_mode_override.load(std::memory_order_acquire);
+    if (__builtin_expect(ov >= 0, 0)) return ov;
+    static const int env_mode = [] {
+        const char* v = std::getenv("STRATA_METAL_Q8_FAST_MODE");
+        if (!v || !*v) return -1;
+        const int parsed = std::atoi(v);
+        return (parsed == 0 || parsed == 1 || parsed == 2) ? parsed : -1;
+    }();
+    if (env_mode >= 0) return env_mode;
+    return metal_q8_decode_v2_enabled() ? 2 : 0;
 }
 // GPU expert deduplication table size: 256 on >=16 GPU cores (M1-M5 Pro/Max/Ultra) or Apple10 under autotune
 // (supports batch=4..8 MoE grouping with 0 extra memory), 64 on 7-14c Base Macs; explicit STRATA_METAL_DEDUP_256 overrides.
@@ -926,10 +958,28 @@ void qrun(const std::string& name,const QArgs& a,void* s,gpu::metal::Grid groups
         threads=128;
     } else if(metal_m5_decode_enabled() && name=="poly_mul_q8_0" && (a.kind==0 || a.kind==9) && a.rows==1 &&
        groups.y==1 && groups.z==1 && total_outputs>=1024ULL && total_outputs<=2048ULL && a.ni>=512 && gpu::metal::optimize()) {
-        // 1-SG x 2-row zero-barrier fast2 (512..1024 TGs, 2x X reuse + 2x ILP).
-        kernel = "poly_mul_q8_0_fast2";
-        groups.x = fast_grid_x(a,2u,1u);
-        threads = 32u;
+        if(metal_q8_decode_v2_enabled()) {
+            const int fm_mode = metal_q8_fast_mode();
+            if(fm_mode == 2) {
+                kernel = "poly_mul_q8_0_fast4";
+                groups.x = fast_grid_x(a,4u,4u);
+                threads = 128u;
+            } else if(fm_mode == 0) {
+                kernel = "poly_mul_q8_0_fast2";
+                groups.x = fast_grid_x(a,2u,1u);
+                threads = 32u;
+            } else {
+                // 4-SG x 2-row zero-barrier fast4_2 (128..256 TGs, full 64-core waves + 4-SG coalescing).
+                kernel = "poly_mul_q8_0_fast4_2";
+                groups.x = fast_grid_x(a,2u,4u);
+                threads = 128u;
+            }
+        } else {
+            // 1-SG x 2-row zero-barrier fast2 (512..1024 TGs, 2x X reuse + 2x ILP).
+            kernel = "poly_mul_q8_0_fast2";
+            groups.x = fast_grid_x(a,2u,1u);
+            threads = 32u;
+        }
     } else if(metal_m5_decode_enabled() && (name=="poly_mul_q8_0" || name=="poly_mul_q6_K") && (a.kind==0 || a.kind==9) && a.rows==1 &&
        groups.y==1 && groups.z==1 && total_outputs<=2048ULL && (name=="poly_mul_q8_0" ? a.ni>=512 : a.ni>=1024) && gpu::metal::optimize()) {
         // 1-SG/row (bit-exact with _fast and _fast4 -> preserves native_mmvq_many bit-exact parity) with 1 row/TG
@@ -1690,7 +1740,7 @@ Mmq::Mmq() {
     for(int t=0;t<64;++t) if(quant_name(t))
         for(const char* tile:{"","_1"})
             gpu::metal::pipeline("poly_quantized",source.c_str(),(std::string("poly_mul_")+quant_name(t)+tile).c_str(),error);
-    for(const char* k:{"poly_mul_q8_0_fast","poly_mul_q8_0_fast4",
+    for(const char* k:{"poly_mul_q8_0_fast","poly_mul_q8_0_fast2","poly_mul_q8_0_fast4_2","poly_mul_q8_0_fast4",
                        "poly_mulr2_q8_0_fast_r2","poly_mulr2_q8_0_fast_r3","poly_mulr2_q8_0_fast_r4","poly_mulr2_q8_0_fast_r8","poly_mulr2_q8_0_mma256",
                        "poly_mul_q8_0_k4","poly_mulr2_q8_0_k4r4","poly_mulr2_q8_0_k4r8",
                        "poly_mulr2_q8_0_1r4","poly_mulr2_q8_0_1",

@@ -71,6 +71,14 @@ void set_gemm_auto_tile_mode(int mode, bool force_non_a10 = false);
 void set_mm_16x32_mode(int mode);
 /// Test hook: mode -1 = env default, 0 = off, 1 = on for STRATA_METAL_DQ_CACHE_I8.
 void set_dq_cache_i8_enabled_for_test(int mode);
+/// Test hook: mode -1 = env default, 0 = off, 1 = on for STRATA_METAL_Q8_DECODE_V2;
+/// fast_mode -1 = env/default, 0 = fast2, 1 = fast4_2, 2 = fast4.
+void set_q8_decode_v2_for_test(int mode, int fast_mode = -1) noexcept;
+bool metal_q8_decode_v2_enabled() noexcept;
+int metal_q8_fast_mode() noexcept;
+/// M5 decode fast-path toggle (STRATA_METAL_M5_DECODE, unset = is_apple10()) and test override (-1/0/1).
+bool metal_m5_decode_enabled();
+void set_m5_decode_for_test(int mode) noexcept;
 /// Shared bounded scratch (<= 64 MiB) for Metal dequant / INT8 prefill paths.
 /// Calls strata::poly::invalidate_dense_i8_x_cache() whenever non-null memory is returned.
 void* dq_store_ensure(size_t bytes);

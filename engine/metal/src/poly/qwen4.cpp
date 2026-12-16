@@ -7,12 +7,14 @@
 #include "repack.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace strata::poly {
@@ -703,6 +705,32 @@ void q4_qsa_score(const float* idx_q, const float* idx_pool, float* score, int s
 void q4_qsa_topk(const float* score, int score_stride, int32_t* sel_ids, int sel_cap, int32_t* sel_count,
                  int top_blocks, int idx_block, int64_t pos, int rows, void* stream, const long long* at) {
     if (rows <= 0) return;
+    if (q4_metal_qsa_topk_small_enabled() && gpu::metal::optimize() &&
+        score_stride > 0 && score_stride <= 4096 && top_blocks > 0 && idx_block > 0) {
+        Q4Args a;
+        a.p[0] = score;
+        a.p[1] = sel_ids;
+        a.p[2] = sel_count;
+        a.p[3] = at;
+        a.pos = pos;
+        a.n[0] = score_stride;
+        a.n[1] = sel_cap;
+        a.n[2] = top_blocks;
+        a.n[3] = idx_block;
+
+        const gpu::metal::Access modes[4] = {gpu::metal::Access::R, gpu::metal::Access::W,
+                                             gpu::metal::Access::W, gpu::metal::Access::R};
+        const size_t sizes[4] = {4ULL * size_t(rows) * size_t(score_stride),
+                                 4ULL * size_t(rows) * size_t(sel_cap),
+                                 4ULL * size_t(rows),
+                                 at ? 8ULL : 0ULL};
+        if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+            gpu::metal::prof_push_hint({gpu::metal::ProfCat::Attention, sizes[0] + sizes[1], 0ULL});
+        }
+        const char* kname = (score_stride <= 1024) ? "q4_qsa_topk_small_4" : "q4_qsa_topk_small_16";
+        run(kname, a, stream, {uint32_t(rows), 1, 1}, 256, {a.p, 4, true, nullptr, modes, sizes});
+        return;
+    }
     if (q4_qsa_topk_fast_try(score, score_stride, sel_ids, sel_cap, sel_count,
                              top_blocks, idx_block, pos, rows, stream, at)) {
         return;
@@ -840,6 +868,130 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
                      : (G <= 8 ? "q4_qsa_attend_batch_f16_8" : "q4_qsa_attend_batch_f16_16"));
         run(kbatch, a, stream, {uint32_t(n_kv), uint32_t(rows), 1}, use_mma ? 128 : 256, {a.p, 10, true, nullptr, m, s});
     }
+}
+
+bool q4_qsa_attend_gated_try(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
+                             const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                             float* out, const float* qg, void* q8, float* part_buf, size_t part_floats,
+                             int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream) {
+    if (!q4_metal_qsa_merge_gate_q8_enabled() || !gpu::metal::optimize()) return false;
+    if (rows < 1 || rows > 16 || sel_cap <= 0 || n_kv <= 0 || n_head <= 0 || (n_head % n_kv) != 0) return false;
+    const int G = n_head / n_kv;
+    if (dim <= 0 || dim > 256 || (dim % 32) != 0 || G < 1 || G > 16) return false;
+    if (!q || !sel_ids || !sel_count || !qg || !q8 || !part_buf) return false;
+    const bool is_q8 = (kq8.codes != nullptr && vq8.codes != nullptr);
+    if (is_q8 && (!kq8.scales || !vq8.scales)) return false;
+    if (!is_q8 && (!keys || !vals)) return false;
+
+    const size_t q_b = 4ULL * size_t(rows) * size_t(n_head) * size_t(dim);
+    const size_t qg_b = 2ULL * q_b;
+    const size_t q8_b = q8_bytes(n_head * dim, rows);
+    const size_t ids_b = 4ULL * size_t(rows) * size_t(sel_cap);
+    const size_t cnt_b = 4ULL * size_t(rows);
+
+    auto launch_merge = [&](int chunks, float* part_acc, float* part_m, float* part_l,
+                            size_t acc_f, size_t ml_f) {
+        Q4Args am;
+        am.p[9] = part_acc;
+        am.p[10] = part_m;
+        am.p[11] = part_l;
+        am.p[12] = out;
+        am.p[13] = qg;
+        am.p[14] = q8;
+        am.n[1] = chunks;
+        am.n[2] = dim;
+        am.n[3] = n_head;
+
+        if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+            gpu::metal::prof_push_hint({gpu::metal::ProfCat::Attention,
+                                        4ULL * (acc_f + 2ULL * ml_f) + qg_b + q8_b + (out ? q_b : 0ULL),
+                                        3ULL * uint64_t(rows) * uint64_t(n_head) * uint64_t(dim)});
+        }
+        if (out != nullptr) {
+            const void* r2[6] = {part_acc, part_m, part_l, out, qg, q8};
+            const gpu::metal::Access m2[6] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+                                              gpu::metal::Access::W, gpu::metal::Access::R, gpu::metal::Access::W};
+            const size_t s2[6] = {4ULL * acc_f, 4ULL * ml_f, 4ULL * ml_f, q_b, qg_b, q8_b};
+            run("q4_qsa_merge_gate_q8_kernel", am, stream, {uint32_t(n_head), uint32_t(rows), 1}, 256,
+                {r2, 6u, true, nullptr, m2, s2});
+        } else {
+            const void* r2[5] = {part_acc, part_m, part_l, qg, q8};
+            const gpu::metal::Access m2[5] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+                                              gpu::metal::Access::R, gpu::metal::Access::W};
+            const size_t s2[5] = {4ULL * acc_f, 4ULL * ml_f, 4ULL * ml_f, qg_b, q8_b};
+            run("q4_qsa_merge_gate_q8_kernel", am, stream, {uint32_t(n_head), uint32_t(rows), 1}, 256,
+                {r2, 5u, true, nullptr, m2, s2});
+        }
+    };
+
+    int fast_chunks = 0;
+    if (dim == 256 && is_q8 && G <= 8 &&
+        q4_qsa_attend_split_fast_try(q, kq8, vq8, sel_ids, sel_cap, sel_count,
+                                     part_buf, part_floats, dim, n_head, n_kv, rows, scale, ring,
+                                     stream, &fast_chunks)) {
+        const size_t acc_f = size_t(rows) * size_t(n_head) * size_t(fast_chunks) * size_t(dim);
+        const size_t ml_f = size_t(rows) * size_t(n_head) * size_t(fast_chunks);
+        float* part_acc = part_buf;
+        float* part_m = part_buf + acc_f;
+        float* part_l = part_m + ml_f;
+        launch_merge(fast_chunks, part_acc, part_m, part_l, acc_f, ml_f);
+        return true;
+    }
+
+    const int n_chunks = (sel_cap + kQsaChunk - 1) / kQsaChunk;
+    const size_t acc_floats = size_t(rows) * size_t(n_head) * size_t(n_chunks) * size_t(dim);
+    const size_t ml_floats = size_t(rows) * size_t(n_head) * size_t(n_chunks);
+    const size_t need_floats = acc_floats + 2ULL * ml_floats;
+    if (part_floats < need_floats) return false;
+
+    float* part_acc = part_buf;
+    float* part_m = part_buf + acc_floats;
+    float* part_l = part_m + ml_floats;
+
+    Q4Args a;
+    a.p[0] = q;
+    a.p[1] = is_q8 ? nullptr : keys;
+    a.p[2] = is_q8 ? nullptr : vals;
+    a.p[3] = is_q8 ? kq8.codes : nullptr;
+    a.p[4] = is_q8 ? kq8.scales : nullptr;
+    a.p[5] = is_q8 ? vq8.codes : nullptr;
+    a.p[6] = is_q8 ? vq8.scales : nullptr;
+    a.p[7] = sel_ids;
+    a.p[8] = sel_count;
+    a.p[9] = part_acc;
+    a.p[10] = part_m;
+    a.p[11] = part_l;
+    a.kv_rs = is_q8 ? (kq8.rs ? kq8.rs : size_t(n_kv) * size_t(dim)) : 0ULL;
+    a.v_rs = is_q8 ? (vq8.rs ? vq8.rs : size_t(n_kv) * size_t(dim)) : 0ULL;
+    a.n[0] = sel_cap;
+    a.n[1] = n_chunks;
+    a.n[2] = dim;
+    a.n[3] = n_head;
+    a.n[4] = n_kv;
+    a.n[5] = ring;
+    a.f[0] = scale;
+
+    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+        const uint64_t kv_b = is_q8 ? (2ULL * uint64_t(sel_cap) * uint64_t(n_kv) * uint64_t(dim + dim / 16))
+                                    : (4ULL * uint64_t(sel_cap) * uint64_t(n_kv) * uint64_t(dim));
+        gpu::metal::prof_push_hint({gpu::metal::ProfCat::Attention, 2ULL * q_b + kv_b,
+                                    4ULL * uint64_t(rows) * uint64_t(n_head) * uint64_t(sel_cap) * uint64_t(dim)});
+    }
+    const gpu::metal::Access m1[12] = {
+        gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+        gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+        gpu::metal::Access::R, gpu::metal::Access::R,
+        gpu::metal::Access::W, gpu::metal::Access::W, gpu::metal::Access::W
+    };
+    const size_t s1[12] = {q_b, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, ids_b, cnt_b,
+                           4ULL * acc_floats, 4ULL * ml_floats, 4ULL * ml_floats};
+    const char* ksplit = is_q8 ? (G <= 8 ? "q4_qsa_attend_split_q8_8" : "q4_qsa_attend_split_q8_16")
+                               : (G <= 8 ? "q4_qsa_attend_split_f16_8" : "q4_qsa_attend_split_f16_16");
+    run(ksplit, a, stream, {uint32_t(n_chunks), uint32_t(n_kv), uint32_t(rows)}, 256,
+        {a.p, 12, true, nullptr, m1, s1});
+
+    launch_merge(n_chunks, part_acc, part_m, part_l, acc_floats, ml_floats);
+    return true;
 }
 
 // ---- 4. MTP (blk.40) Input Fusion & Split ----
@@ -1469,6 +1621,44 @@ bool q4_metal_gr_half_enabled() noexcept {
     return metal_detail::metal_prefill_fuse_enabled();
 }
 
+namespace {
+std::atomic<int> g_gr_v2_override{-1};
+std::atomic<int> g_qsa_topk_small_override{-1};
+std::atomic<int> g_qsa_merge_gate_q8_override{-1};
+}  // namespace
+
+void set_gr_v2_for_test(int mode) noexcept { g_gr_v2_override.store(mode, std::memory_order_release); }
+void set_qsa_topk_small_for_test(int mode) noexcept {
+    g_qsa_topk_small_override.store(mode, std::memory_order_release);
+}
+void set_qsa_merge_gate_q8_for_test(int mode) noexcept {
+    g_qsa_merge_gate_q8_override.store(mode, std::memory_order_release);
+}
+
+bool q4_metal_gr_v2_enabled() noexcept {
+    const int ov = g_gr_v2_override.load(std::memory_order_acquire);
+    if (__builtin_expect(ov >= 0, 0)) return ov != 0;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_GR_V2");
+    if (env >= 0) return env != 0;
+    return metal_is_apple10_q4();
+}
+
+bool q4_metal_qsa_topk_small_enabled() noexcept {
+    const int ov = g_qsa_topk_small_override.load(std::memory_order_acquire);
+    if (__builtin_expect(ov >= 0, 0)) return ov != 0;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_TOPK_SMALL");
+    if (env >= 0) return env != 0;
+    return metal_is_apple10_q4();
+}
+
+bool q4_metal_qsa_merge_gate_q8_enabled() noexcept {
+    const int ov = g_qsa_merge_gate_q8_override.load(std::memory_order_acquire);
+    if (__builtin_expect(ov >= 0, 0)) return ov != 0;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_MERGE_GATE_Q8");
+    if (env >= 0) return env != 0;
+    return metal_is_apple10_q4();
+}
+
 Q4GrFusedScratch q4_gr_fused_scratch_size(int n_embd, int hc, int hc_lr, int max_rows) noexcept {
     Q4GrFusedScratch s{};
     if (n_embd <= 0 || (n_embd % 32) != 0 || hc != 4 || hc_lr != 256 || max_rows < 1 || max_rows > 8)
@@ -1551,26 +1741,135 @@ bool q4_gr_fused_read(int w_down_type, const void* w_down,
     const char* asuf = do_combine ? "_a1_mc" : (apply ? "_a1" : "_a0");
     const bool sep_diff_type = (eff_w_inj != nullptr && w_inj_type != w_down_type);
 
-    // Persistent Metal GR staging scratch (160 KiB for n_embd<=2048 r8, ~330 KiB for r16, ~590 KiB for 4096 r16):
-    // holds pre-normalized FP16 xn_h[rows][4][n_embd] + part_r + ssg_r at a fixed device address
-    // (graph-capture-safe, never overflows caller's 4-row/8-row part_buf/ssg_buf).
+    // Persistent per-stream Metal GR staging scratch keyed by stream pointer so concurrent
+    // streams never alias xn_f/xn_h/lo_buf/part/ssg. Never frees grown old pointers so
+    // Metal Graph / ICB captured gpuAddress pointers stay valid forever.
     struct GrStageScratch {
+        struct Slot {
+            void* base = nullptr;
+            size_t cap = 0;
+        };
         std::mutex mu;
-        void* base = nullptr;
-        size_t cap = 0;
-        void* ensure(size_t need) {
+        std::unordered_map<void*, Slot> slots;
+        void* ensure(void* st, size_t need) {
             std::lock_guard<std::mutex> lock(mu);
-            if (base && cap >= need) return base;
+            Slot& sl = slots[st];
+            if (sl.base && sl.cap >= need) return sl.base;
             const size_t alloc_b = std::max<size_t>(need, 512ULL * 1024ULL);
             void* p = nullptr;
             if (gpu::malloc_device_raw(&p, alloc_b) != gpu::kSuccess) return nullptr;
             // Intentionally keep old pointer if ever grown to avoid invalidating any prior graph.
-            base = p;
-            cap = alloc_b;
-            return base;
+            sl.base = p;
+            sl.cap = alloc_b;
+            return sl.base;
         }
     };
     static GrStageScratch g_gr_stage;
+
+    // GR V2 (Q8_0, strictly rows == 1 && !do_combine):
+    // - Kernel 2A (q4_gr_norm_stage_f_{a0,a1}): single-pass in-place residual + RMSNorm -> FP32 xn_f.
+    // - Kernel 2B (q4_gr_down_q8_0_direct_r1): 260-TG zero-tail 2-block pipelined down(+inject) -> lo_buf + out_inj.
+    // - Kernel 2C (q4_gr_up_q8_0_v2_r1_{0,1}): 64-TG x 512-thread 4-stream-parallel 2-block pipelined up -> out_mixed (+Q8_1).
+    const bool want_gr_v2 = q4_metal_gr_v2_enabled() && gpu::metal::optimize() &&
+                            rows == 1 && !do_combine && hc == 4 && hc_lr == 256 &&
+                            (n_embd % 256) == 0 && w_down_type == 8 && w_up_type == 8 &&
+                            (!eff_w_inj || w_inj_type == 8);
+    if (want_gr_v2) {
+        const size_t xn_bytes = size_t(hc) * size_t(n_embd) * sizeof(float);
+        const size_t lo_off = (xn_bytes + 255u) & ~size_t(255u);
+        const size_t lo_bytes = size_t(hc_lr) * sizeof(float);
+        if (void* stage_base = g_gr_stage.ensure(stream, lo_off + lo_bytes + 256u)) {
+            float* xn_f = reinterpret_cast<float*>(stage_base);
+            float* lo_buf = reinterpret_cast<float*>(static_cast<uint8_t*>(stage_base) + lo_off);
+
+            const size_t r_b = 4ULL * size_t(hc) * size_t(n_embd);
+            const size_t bo_b = apply ? (4ULL * size_t(n_embd)) : 0ULL;
+            const size_t inj_b = 4ULL * size_t(hc);
+            const size_t out_b = 4ULL * size_t(n_embd);
+            const size_t xq_b = out_xq ? q8_bytes(n_embd, 1) : 0ULL;
+
+            // Kernel 2A
+            Q4Args an;
+            an.p[0] = r_io;
+            an.p[1] = block_out;
+            an.p[2] = apply ? prev_inject : nullptr;
+            an.p[3] = w_norm;
+            an.p[4] = xn_f;
+            an.n[0] = n_embd;
+            an.f[0] = eps;
+            if (apply) {
+                if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+                    gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem,
+                                                2ULL * r_b + bo_b + inj_b + wn_b + xn_bytes,
+                                                6ULL * uint64_t(hc) * uint64_t(n_embd)});
+                }
+                const void* refsn[5] = {r_io, block_out, prev_inject, w_norm, xn_f};
+                const gpu::metal::Access modesn[5] = {
+                    gpu::metal::Access::RW, gpu::metal::Access::R, gpu::metal::Access::R,
+                    gpu::metal::Access::R,  gpu::metal::Access::W};
+                const size_t sizesn[5] = {r_b, bo_b, inj_b, wn_b, xn_bytes};
+                run("q4_gr_norm_stage_f_a1", an, stream, {1u, 4u, 1u}, 256u,
+                    {refsn, 5u, true, nullptr, modesn, sizesn});
+            } else {
+                if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+                    gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem,
+                                                r_b + wn_b + xn_bytes,
+                                                4ULL * uint64_t(hc) * uint64_t(n_embd)});
+                }
+                const void* refsn[3] = {r_io, w_norm, xn_f};
+                const gpu::metal::Access modesn[3] = {
+                    gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W};
+                const size_t sizesn[3] = {r_b, wn_b, xn_bytes};
+                run("q4_gr_norm_stage_f_a0", an, stream, {1u, 4u, 1u}, 256u,
+                    {refsn, 3u, true, nullptr, modesn, sizesn});
+            }
+
+            // Kernel 2B
+            const size_t w0_b = down_row_bytes * size_t(eff_w_inj ? hc_lr : n_out);
+            const size_t w1_b = eff_w_inj ? (inj_row_bytes * size_t(hc)) : 0ULL;
+            Q4Args ad;
+            ad.p[0] = w_down;
+            ad.p[1] = eff_w_inj;
+            ad.p[2] = xn_f;
+            ad.p[3] = lo_buf;
+            ad.p[4] = eff_out_inj;
+            ad.n[0] = n_embd;
+            ad.n[2] = hc_lr;
+            if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+                gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode,
+                                            w0_b + w1_b + xn_bytes + lo_bytes + (need_inj ? inj_b : 0ULL),
+                                            2ULL * uint64_t(n_out) * uint64_t(hc) * uint64_t(n_embd)});
+            }
+            const gpu::metal::Access modesd[5] = {
+                gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+                gpu::metal::Access::W, gpu::metal::Access::W};
+            const size_t sizesd[5] = {w0_b, w1_b, xn_bytes, lo_bytes, need_inj ? inj_b : 0ULL};
+            run("q4_gr_down_q8_0_direct_r1", ad, stream, {uint32_t(n_out), 1u, 1u}, 128u,
+                {ad.p, need_inj ? 5u : 4u, true, nullptr, modesd, sizesd});
+
+            // Kernel 2C
+            Q4Args au;
+            au.p[0] = w_up;
+            au.p[1] = lo_buf;
+            au.p[2] = xn_f;
+            au.p[3] = out_mixed;
+            au.p[4] = out_xq;
+            au.n[0] = n_embd;
+            if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+                gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode,
+                                            up_b + lo_bytes + xn_bytes + out_b + xq_b,
+                                            2ULL * uint64_t(hc) * uint64_t(n_embd) * uint64_t(hc_lr)});
+            }
+            const gpu::metal::Access modesu[5] = {
+                gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+                gpu::metal::Access::W, gpu::metal::Access::W};
+            const size_t sizesu[5] = {up_b, lo_bytes, xn_bytes, out_b, xq_b};
+            run(out_xq ? "q4_gr_up_q8_0_v2_r1_1" : "q4_gr_up_q8_0_v2_r1_0", au, stream,
+                {uint32_t(n_embd / 32), 1u, 1u}, 512u,
+                {au.p, out_xq ? 5u : 4u, true, nullptr, modesu, sizesu});
+            return true;
+        }
+    }
 
     const bool want_r16 = (rows >= 9 && rows <= 16);
     if (want_r16 && (!metal_gr_r16_enabled() || do_combine || (n_embd % 256) != 0 || w_down_type != 8 ||
@@ -1591,7 +1890,7 @@ bool q4_gr_fused_read(int w_down_type, const void* w_down,
         const size_t xn_off = 0;
         const size_t part_off = (xn_bytes + 255u) & ~size_t(255u);
         const size_t ssg_off = (part_off + part_b + 255u) & ~size_t(255u);
-        if (void* stage_base = g_gr_stage.ensure(ssg_off + ssg_b + 256u)) {
+        if (void* stage_base = g_gr_stage.ensure(stream, ssg_off + ssg_b + 256u)) {
             void* xn_h = static_cast<uint8_t*>(stage_base) + xn_off;
             float* part_r8 = reinterpret_cast<float*>(static_cast<uint8_t*>(stage_base) + part_off);
             float* ssg_r8 = reinterpret_cast<float*>(static_cast<uint8_t*>(stage_base) + ssg_off);

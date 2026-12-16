@@ -1065,6 +1065,11 @@ kernel void poly_route_256_t(constant RouteArgs& a [[buffer(0)]], uint row [[thr
 template [[host_name("poly_route_256_1")]] kernel decltype(poly_route_256_t<1>) poly_route_256_t<1>;
 template [[host_name("poly_route_256_2")]] kernel decltype(poly_route_256_t<2>) poly_route_256_t<2>;
 
+// Bitwise finiteness check immune to Metal fast_math.
+inline bool poly_is_finite_bits(float x) {
+    return (as_type<uint>(x) & 0x7f800000u) != 0x7f800000u;
+}
+
 // Zero-barrier 1-warp (32-lane) top-K router for experts <= 256 (compile-time PER=8 in registers, 0 TG barriers).
 kernel void poly_route_32_8(constant RouteArgs& a [[buffer(0)]], uint row [[threadgroup_position_in_grid]],
                             uint lane [[thread_index_in_simdgroup]]) {
@@ -1076,6 +1081,69 @@ kernel void poly_route_32_8(constant RouteArgs& a [[buffer(0)]], uint row [[thre
         const int e = int(lane) + 32 * k;
         p[k] = e < a.experts ? row_logits[e] * a.in_scale : -INFINITY;
         mx = max(mx, p[k]);
+    }
+    // Fast path for normalized softmax routing without bias/escale: run top-K directly on finite
+    // raw logits and evaluate exp() only on the selected winners (32x fewer exp() calls for 256->8).
+    if (a.gate == 0 && a.norm != 0 && a.bias == nullptr && a.escale == nullptr) {
+        bool bad = false;
+#pragma clang loop unroll(full)
+        for (int k = 0; k < 8; ++k) {
+            const int e = int(lane) + 32 * k;
+            if (e < a.experts && !poly_is_finite_bits(p[k])) bad = true;
+        }
+        if (!simd_any(bad)) {
+            mx = simd_max(mx);
+#pragma clang loop unroll(full)
+            for (int k = 0; k < 8; ++k) {
+                const int e = int(lane) + 32 * k;
+                const float d = (e < a.experts) ? (p[k] - mx) : -INFINITY;
+                p[k] = d;
+                pick[k] = (e < a.experts) ? max(d, -104.0f) : -INFINITY;
+            }
+            float mine = -INFINITY;
+            int my_id = 0;
+            for (int j = 0; j < a.used; ++j) {
+                float best = -INFINITY, bp = -INFINITY;
+                int at = a.experts;
+#pragma clang loop unroll(full)
+                for (int k = 0; k < 8; ++k) {
+                    if (pick[k] > best) {
+                        best = pick[k];
+                        at = int(lane) + 32 * k;
+                        bp = p[k];
+                    }
+                }
+                for (int o = 16; o; o >>= 1) {
+                    const float b = simd_shuffle_xor(best, o);
+                    const int id = simd_shuffle_xor(at, o);
+                    const float wv = simd_shuffle_xor(bp, o);
+                    if (b > best || (b == best && id < at)) { best = b; at = id; bp = wv; }
+                }
+                if (at >= a.experts) {
+                    at = j < a.experts ? j : 0;
+                    bp = -INFINITY;
+                }
+#pragma clang loop unroll(full)
+                for (int k = 0; k < 8; ++k) {
+                    if (int(lane) + 32 * k == at) pick[k] = -INFINITY;
+                }
+                if (int(lane) == j) { mine = bp; my_id = at; }
+            }
+            const bool ok = int(lane) < a.used && my_id >= 0 && my_id < a.experts;
+            const float w = ok ? exp(mine) : 0.0f;
+            const float sum_w = simd_sum(w);
+            if (int(lane) >= a.used) return;
+            if (my_id < 0 || my_id >= a.experts) {
+                a.ids[ulong(row) * ulong(a.used) + lane] = 0;
+                a.weights[ulong(row) * ulong(a.used) + lane] = 0.0f;
+                return;
+            }
+            float out_w = w / max(sum_w, 6.103515625e-5f);
+            if (a.w_scale != 0.0f) out_w *= a.w_scale;
+            a.ids[ulong(row) * ulong(a.used) + lane] = my_id;
+            a.weights[ulong(row) * ulong(a.used) + lane] = out_w;
+            return;
+        }
     }
     if (a.gate == 0) {
         mx = simd_max(mx);

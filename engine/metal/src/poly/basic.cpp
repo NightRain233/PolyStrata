@@ -329,12 +329,7 @@ void route_rows(const float* logits, int experts, int used, int rows, int gate, 
                                          gpu::metal::Access::W, gpu::metal::Access::W, gpu::metal::Access::RW};
     const size_t sizes[6] = {4ULL * size_t(experts) * size_t(rows), 4ULL * size_t(experts), 4ULL * size_t(experts),
                              4ULL * size_t(used) * size_t(rows), 4ULL * size_t(used) * size_t(rows), 8ULL};
-    static const bool m5_decode = [] {
-        const char* v = std::getenv("STRATA_METAL_M5_DECODE");
-        if (v && *v) return std::string_view(v) == "1";
-        gpu::DeviceProp p{};
-        return gpu::get_device_properties(&p, 0) == gpu::kSuccess && std::string_view(p.gcnArchName) == "apple10";
-    }();
+    const bool m5_decode = metal_detail::metal_m5_decode_enabled();
     if (m5_decode && gate != 5 && gpu_route_top <= 0 && gpu_skip_weight <= 0.0f &&
         !tail_renorm && bias_from_rank == 0 &&
         experts >= 64 && experts <= 512 && used <= 32 && gpu::metal::optimize()) {
@@ -654,12 +649,7 @@ void add_scaled(const ScaledRows& rows,int count,int n,void* s) {
     launch("poly_scaled",a,s,{uint32_t((n+255)/256),1,1},256,{refs.data(),refs.size(),true,nullptr,modes.data(),sizes.data()});
 }
 void likeliest(const float* logits,int n,Likeliest* out,void* s) {
-    static const bool m5_decode = [] {
-        const char* v = std::getenv("STRATA_METAL_M5_DECODE");
-        if (v && *v) return std::string_view(v) == "1";
-        gpu::DeviceProp p{};
-        return gpu::get_device_properties(&p, 0) == gpu::kSuccess && std::string_view(p.gcnArchName) == "apple10";
-    }();
+    const bool m5_decode = metal_detail::metal_m5_decode_enabled();
     BasicArgs a{{logits,out}}; a.n=n;
     const gpu::metal::Access modes[2] = {gpu::metal::Access::R, gpu::metal::Access::W};
     const size_t sizes[2] = {4ULL*size_t(n), 8ULL};
@@ -677,12 +667,7 @@ void likeliest_remap_ids(Likeliest* out,int rows,const int32_t* vocab_dev,int n,
 }
 void likeliest_rows(const float* logits,int n,int rows,Likeliest* out,void* s) {
     if(rows<=0) return;
-    static const bool m5_decode = [] {
-        const char* v = std::getenv("STRATA_METAL_M5_DECODE");
-        if (v && *v) return std::string_view(v) == "1";
-        gpu::DeviceProp p{};
-        return gpu::get_device_properties(&p, 0) == gpu::kSuccess && std::string_view(p.gcnArchName) == "apple10";
-    }();
+    const bool m5_decode = metal_detail::metal_m5_decode_enabled();
     BasicArgs a{{logits,out}}; a.n=n;
     const gpu::metal::Access modes[2] = {gpu::metal::Access::R, gpu::metal::Access::W};
     const size_t sizes[2] = {4ULL*size_t(n)*size_t(rows), 8ULL*size_t(rows)};

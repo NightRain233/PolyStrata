@@ -2,6 +2,7 @@
 // for opt-in fused 2-kernel HC/GR read (q4_gr_fused_read, STRATA_METAL_GR_FUSED=1).
 #include "test_utils.hpp"
 #include "../src/poly/hw_topo.hpp"
+#include "../src/poly/quantized.hpp"
 #include "qwen4_kernels.hpp"
 #include "strata/gpu/metal.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -16,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -830,6 +832,503 @@ int test_outliers(std::mt19937& /*rng*/, g::Stream s) {
     return bad;
 }
 
+// 6) Round 2 GR V2 (rows == 1 && !do_combine) parity vs GR V1 & FP64 + rows>1 / do_combine guards.
+int test_gr_v2_and_guards(std::mt19937& rng, g::Stream s) {
+    int bad = 0;
+    const bool prev_opt = g::metal::optimize();
+    g::metal::set_optimize(true);
+
+    // Verify env/hw_topo auto-enable behavior when STRATA_METAL_GR_V2 is unset.
+    if (p::metal_detail::parse_optional_bool_env("STRATA_METAL_GR_V2") < 0) {
+        p::set_gr_v2_for_test(-1);
+        p::metal_detail::MetalHwTopo t = p::metal_detail::hw_topo();
+        t.is_apple10 = true;
+        p::metal_detail::set_hw_topo_override_for_test(&t);
+        if (!p::q4_metal_gr_v2_enabled()) {
+            std::printf("FAIL gr_v2 topo: expected true on simulated apple10\n");
+            ++bad;
+        }
+        t.is_apple10 = false;
+        p::metal_detail::set_hw_topo_override_for_test(&t);
+        if (p::q4_metal_gr_v2_enabled()) {
+            std::printf("FAIL gr_v2 topo: expected false on simulated non-apple10\n");
+            ++bad;
+        }
+        p::metal_detail::set_hw_topo_override_for_test(nullptr);
+    }
+
+    const int hc = 4, hc_lr = 256;
+    const float eps = 1e-6f;
+    struct V2Case {
+        int n_embd;
+        bool apply;
+        bool quant_out;
+        bool has_inject;
+        bool separate_inj;
+    };
+    const V2Case cases[] = {
+        {2048, false, false, true,  false},
+        {2048, true,  true,  true,  false},
+        {2048, true,  false, true,  true},
+        {2048, false, true,  false, false},
+        {4096, true,  true,  true,  false},
+    };
+    for (const auto& c : cases) {
+        const int hc_dim = hc * c.n_embd;
+        const int down_rows = (c.has_inject && !c.separate_inj) ? (hc_lr + hc) : hc_lr;
+        auto wd = make_weight(int(GGML_TYPE_Q8_0), hc_dim, down_rows, rng);
+        WeightMat wi;
+        if (c.has_inject && c.separate_inj) wi = make_weight(int(GGML_TYPE_Q8_0), hc_dim, hc, rng);
+        auto wu = make_weight(int(GGML_TYPE_Q8_0), hc_lr, hc_dim, rng);
+        auto r0 = rand_vec(size_t(hc_dim), rng, 0.8f);
+        auto bo = rand_vec(size_t(c.n_embd), rng, 0.5f);
+        auto pinj = rand_vec(size_t(hc), rng, 1.1f);
+        auto wn = rand_vec(size_t(hc_dim), rng, 0.25f);
+        for (float& v : wn) v += 1.0f;
+
+        std::vector<float> r_ref, inj_ref, mix_ref;
+        run_fp64_ref(r0, bo, pinj, wn, wd.fp32, wi.fp32, wu.fp32,
+                     c.apply, c.has_inject, c.separate_inj, c.n_embd, hc, hc_lr, 1, eps,
+                     r_ref, inj_ref, mix_ref);
+
+        const auto sc = p::q4_gr_fused_scratch_size(c.n_embd, hc, hc_lr, 4);
+        Buffer dwd(wd.raw.size()), dwu(wu.raw.size()), dwi(std::max<size_t>(wi.raw.size(), 64));
+        dwd.put(wd.raw.data(), wd.raw.size());
+        dwu.put(wu.raw.data(), wu.raw.size());
+        if (!wi.raw.empty()) dwi.put(wi.raw.data(), wi.raw.size());
+        Buffer dbo(bo), dpinj(pinj), dwn(wn), dpart(sc.part_floats * 4), dssg(sc.ssg_floats * 4);
+
+        const size_t xq_b = k::native_q8_1_bytes(c.n_embd, 1);
+        Buffer dr_v1(r0), dmix_v1(size_t(c.n_embd) * 4), dinj_v1(size_t(hc) * 4), dxq_v1(xq_b);
+        Buffer dr_v2(r0), dmix_v2(size_t(c.n_embd) * 4), dinj_v2(size_t(hc) * 4), dxq_v2(xq_b), dxq_ref(xq_b);
+
+        p::set_gr_v2_for_test(0);
+        const uint64_t d0_v1 = g::metal::stats().dispatches;
+        const bool ok1 = p::q4_gr_fused_read(
+            int(GGML_TYPE_Q8_0), dwd.ptr, c.separate_inj ? int(GGML_TYPE_Q8_0) : 0,
+            c.separate_inj ? dwi.ptr : nullptr, c.has_inject, int(GGML_TYPE_Q8_0), dwu.ptr,
+            dr_v1.as(), c.apply ? dbo.as() : nullptr, c.apply ? dpinj.as() : nullptr, dwn.as(),
+            dmix_v1.as(), c.quant_out ? dxq_v1.ptr : nullptr, c.has_inject ? dinj_v1.as() : nullptr,
+            dpart.as(), dssg.as(), c.n_embd, hc, hc_lr, 1, eps, s);
+        const uint64_t d1_v1 = g::metal::stats().dispatches;
+
+        p::set_gr_v2_for_test(1);
+        const uint64_t d0_v2 = g::metal::stats().dispatches;
+        const bool ok2 = p::q4_gr_fused_read(
+            int(GGML_TYPE_Q8_0), dwd.ptr, c.separate_inj ? int(GGML_TYPE_Q8_0) : 0,
+            c.separate_inj ? dwi.ptr : nullptr, c.has_inject, int(GGML_TYPE_Q8_0), dwu.ptr,
+            dr_v2.as(), c.apply ? dbo.as() : nullptr, c.apply ? dpinj.as() : nullptr, dwn.as(),
+            dmix_v2.as(), c.quant_out ? dxq_v2.ptr : nullptr, c.has_inject ? dinj_v2.as() : nullptr,
+            dpart.as(), dssg.as(), c.n_embd, hc, hc_lr, 1, eps, s);
+        const uint64_t d1_v2 = g::metal::stats().dispatches;
+        if (c.quant_out && ok2) k::native_quantize_q8_1(dmix_v2.as(), dxq_ref.ptr, c.n_embd, 1, s);
+        ck(g::stream_synchronize(s));
+
+        char lbl[128];
+        std::snprintf(lbl, sizeof(lbl), "gr_v2 ne=%d a=%d q=%d inj=%d sep=%d",
+                      c.n_embd, int(c.apply), int(c.quant_out), int(c.has_inject), int(c.separate_inj));
+        if (!ok1 || !ok2 || (d1_v1 - d0_v1) != 2 || (d1_v2 - d0_v2) != 3) {
+            std::printf("FAIL %s: ok=(%d,%d) dispatches=(%llu,%llu)\n",
+                        lbl, int(ok1), int(ok2),
+                        static_cast<unsigned long long>(d1_v1 - d0_v1),
+                        static_cast<unsigned long long>(d1_v2 - d0_v2));
+            ++bad;
+            continue;
+        }
+        auto gr2 = dr_v2.read(r_ref.size());
+        auto gm2 = dmix_v2.read(mix_ref.size());
+        bad += compare(gr2, r_ref, (std::string(lbl) + " [r vs fp64]").c_str(), 1e-5f);
+        bad += compare(gr2, dr_v1.read(r_ref.size()), (std::string(lbl) + " [r vs v1]").c_str(), 1e-5f);
+        bad += compare(gm2, mix_ref, (std::string(lbl) + " [mix vs fp64]").c_str(), 1e-5f);
+        bad += compare(gm2, dmix_v1.read(mix_ref.size()), (std::string(lbl) + " [mix vs v1]").c_str(), 5e-4f);
+        if (c.has_inject) {
+            auto gi2 = dinj_v2.read(inj_ref.size());
+            bad += compare(gi2, inj_ref, (std::string(lbl) + " [inj vs fp64]").c_str(), 1e-5f);
+            bad += compare(gi2, dinj_v1.read(inj_ref.size()), (std::string(lbl) + " [inj vs v1]").c_str(), 5e-3f);
+        }
+        if (c.quant_out) bad += check_out_xq(dxq_v2, dxq_ref, gm2, mix_ref, c.n_embd, 1, lbl, 1e-4f);
+    }
+
+    // Guard check: rows=2 and do_combine=true must NOT take GR V2 (dispatches must stay 2, not 3).
+    {
+        const int ne = 2048, hc_dim = hc * ne;
+        auto wd = make_weight(int(GGML_TYPE_Q8_0), hc_dim, hc_lr + hc, rng);
+        auto wu = make_weight(int(GGML_TYPE_Q8_0), hc_lr, hc_dim, rng);
+        Buffer dwd(wd.raw.size()), dwu(wu.raw.size());
+        dwd.put(wd.raw.data(), wd.raw.size());
+        dwu.put(wu.raw.data(), wu.raw.size());
+        auto wn = rand_vec(size_t(hc_dim), rng, 0.2f);
+        for (float& v : wn) v += 1.0f;
+        Buffer dwn(wn);
+        const auto sc = p::q4_gr_fused_scratch_size(ne, hc, hc_lr, 4);
+        Buffer dpart(sc.part_floats * 4), dssg(sc.ssg_floats * 4);
+
+        p::set_gr_v2_for_test(1);
+        // a) rows = 2 -> must take GR V1 (2 dispatches)
+        Buffer dr2(rand_vec(size_t(2) * hc_dim, rng, 0.5f));
+        Buffer dmix2(size_t(2) * ne * 4), dinj2(size_t(2) * hc * 4);
+        const uint64_t r2_d0 = g::metal::stats().dispatches;
+        const bool ok_r2 = p::q4_gr_fused_read(
+            int(GGML_TYPE_Q8_0), dwd.ptr, 0, nullptr, true, int(GGML_TYPE_Q8_0), dwu.ptr,
+            dr2.as(), nullptr, nullptr, dwn.as(), dmix2.as(), nullptr, dinj2.as(),
+            dpart.as(), dssg.as(), ne, hc, hc_lr, 2, eps, s);
+        const uint64_t r2_d1 = g::metal::stats().dispatches;
+        if (!ok_r2 || (r2_d1 - r2_d0) != 2) {
+            std::printf("FAIL gr_v2 guard rows=2: ok=%d dispatches=%llu (want 2)\n",
+                        int(ok_r2), static_cast<unsigned long long>(r2_d1 - r2_d0));
+            ++bad;
+        }
+
+        // b) rows = 1 with moe_combine != nullptr -> must take GR V1 (2 dispatches) and materialize bo!
+        const int n_used = 8;
+        auto sh_fo = rand_vec(size_t(ne), rng, 0.5f);
+        auto sg = rand_vec(1, rng, 1.0f);
+        auto moe_d = rand_vec(size_t(n_used) * ne, rng, 0.4f);
+        auto moe_w = rand_vec(size_t(n_used), rng, 0.3f);
+        auto pinj = rand_vec(size_t(hc), rng, 0.8f);
+        Buffer dsh(sh_fo), dsg(sg), dmd(moe_d), dmw(moe_w), dpinj(pinj);
+        Buffer dr1(rand_vec(size_t(hc_dim), rng, 0.5f));
+        Buffer dbo(size_t(ne) * 4), dmix1(size_t(ne) * 4), dinj1(size_t(hc) * 4);
+        ck(g::memset_async(dbo.ptr, 0, size_t(ne) * 4, s));
+        p::Q4GrMoeCombine mc{dsh.as(), dsg.as(), dmd.as(), dmw.as(), n_used};
+        const uint64_t mc_d0 = g::metal::stats().dispatches;
+        const bool ok_mc = p::q4_gr_fused_read(
+            int(GGML_TYPE_Q8_0), dwd.ptr, 0, nullptr, true, int(GGML_TYPE_Q8_0), dwu.ptr,
+            dr1.as(), dbo.as(), dpinj.as(), dwn.as(), dmix1.as(), nullptr, dinj1.as(),
+            dpart.as(), dssg.as(), ne, hc, hc_lr, 1, eps, s, &mc);
+        const uint64_t mc_d1 = g::metal::stats().dispatches;
+        ck(g::stream_synchronize(s));
+        std::vector<float> ref_fo(static_cast<size_t>(ne));
+        const double sh_s = sig64(double(sg[0]));
+        for (int i = 0; i < ne; ++i) {
+            double acc = double(sh_fo[size_t(i)]) * sh_s;
+            for (int kk = 0; kk < n_used; ++kk) acc += double(moe_w[size_t(kk)]) * double(moe_d[size_t(kk) * ne + i]);
+            ref_fo[size_t(i)] = float(acc);
+        }
+        if (!ok_mc || (mc_d1 - mc_d0) != 2) {
+            std::printf("FAIL gr_v2 guard do_combine: ok=%d dispatches=%llu (want 2)\n",
+                        int(ok_mc), static_cast<unsigned long long>(mc_d1 - mc_d0));
+            ++bad;
+        }
+        bad += compare(dbo.read(size_t(ne)), ref_fo, "gr_v2 guard do_combine [fo materialized]", 1e-4f);
+    }
+
+    p::set_gr_v2_for_test(-1);
+    g::metal::set_optimize(prev_opt);
+    std::printf("gr_v2_and_guards: %d failures\n", bad);
+    return bad;
+}
+
+// 7) Multi-stream GrStageScratch isolation: 2 concurrent streams running GR V2 (r=1) and GR V1 MMA (r=5)
+//    simultaneously must never alias staging memory or corrupt each other's outputs.
+int test_gr_multistream_scratch(std::mt19937& rng) {
+    int bad = 0;
+    const bool prev_opt = g::metal::optimize();
+    g::metal::set_optimize(true);
+    p::set_gr_v2_for_test(1);
+
+    g::Stream s1 = nullptr, s2 = nullptr;
+    ck(g::stream_create(&s1));
+    ck(g::stream_create(&s2));
+
+    const int ne = 2048, hc = 4, hc_lr = 256, hc_dim = hc * ne;
+    const float eps = 1e-6f;
+    const auto sc = p::q4_gr_fused_scratch_size(ne, hc, hc_lr, 8);
+
+    for (int rows : {1, 5}) {
+        auto wd1 = make_weight(int(GGML_TYPE_Q8_0), hc_dim, hc_lr + hc, rng);
+        auto wu1 = make_weight(int(GGML_TYPE_Q8_0), hc_lr, hc_dim, rng);
+        auto wd2 = make_weight(int(GGML_TYPE_Q8_0), hc_dim, hc_lr + hc, rng);
+        auto wu2 = make_weight(int(GGML_TYPE_Q8_0), hc_lr, hc_dim, rng);
+
+        auto r1 = rand_vec(size_t(rows) * hc_dim, rng, 0.9f);
+        auto r2 = rand_vec(size_t(rows) * hc_dim, rng, 0.9f);
+        auto bo1 = rand_vec(size_t(rows) * ne, rng, 0.5f);
+        auto bo2 = rand_vec(size_t(rows) * ne, rng, 0.5f);
+        auto pi1 = rand_vec(size_t(rows) * hc, rng, 1.0f);
+        auto pi2 = rand_vec(size_t(rows) * hc, rng, 1.0f);
+        auto wn1 = rand_vec(size_t(hc_dim), rng, 0.3f);
+        auto wn2 = rand_vec(size_t(hc_dim), rng, 0.3f);
+        for (float& v : wn1) v += 1.0f;
+        for (float& v : wn2) v += 1.0f;
+
+        std::vector<float> r1_ref, i1_ref, m1_ref, r2_ref, i2_ref, m2_ref;
+        run_fp64_ref(r1, bo1, pi1, wn1, wd1.fp32, {}, wu1.fp32, true, true, false, ne, hc, hc_lr, rows, eps,
+                     r1_ref, i1_ref, m1_ref);
+        run_fp64_ref(r2, bo2, pi2, wn2, wd2.fp32, {}, wu2.fp32, true, true, false, ne, hc, hc_lr, rows, eps,
+                     r2_ref, i2_ref, m2_ref);
+
+        Buffer dwd1(wd1.raw.size()), dwu1(wu1.raw.size()), dwd2(wd2.raw.size()), dwu2(wu2.raw.size());
+        dwd1.put(wd1.raw.data(), wd1.raw.size()); dwu1.put(wu1.raw.data(), wu1.raw.size());
+        dwd2.put(wd2.raw.data(), wd2.raw.size()); dwu2.put(wu2.raw.data(), wu2.raw.size());
+        Buffer dbo1(bo1), dpinj1(pi1), dwn1(wn1), dpart1(sc.part_floats * 4), dssg1(sc.ssg_floats * 4);
+        Buffer dbo2(bo2), dpinj2(pi2), dwn2(wn2), dpart2(sc.part_floats * 4), dssg2(sc.ssg_floats * 4);
+        Buffer dr1(r1), dr2(r2);
+        Buffer dmix1(size_t(rows) * ne * 4), dinj1(size_t(rows) * hc * 4);
+        Buffer dmix2(size_t(rows) * ne * 4), dinj2(size_t(rows) * hc * 4);
+
+        // Repeat 4 concurrent back-to-back launches on both streams without inter-stream sync.
+        for (int iter = 0; iter < 4; ++iter) {
+            dr1.put(r1.data(), r1.size() * 4);
+            dr2.put(r2.data(), r2.size() * 4);
+            const bool ok1 = p::q4_gr_fused_read(
+                int(GGML_TYPE_Q8_0), dwd1.ptr, 0, nullptr, true, int(GGML_TYPE_Q8_0), dwu1.ptr,
+                dr1.as(), dbo1.as(), dpinj1.as(), dwn1.as(), dmix1.as(), nullptr, dinj1.as(),
+                dpart1.as(), dssg1.as(), ne, hc, hc_lr, rows, eps, s1);
+            const bool ok2 = p::q4_gr_fused_read(
+                int(GGML_TYPE_Q8_0), dwd2.ptr, 0, nullptr, true, int(GGML_TYPE_Q8_0), dwu2.ptr,
+                dr2.as(), dbo2.as(), dpinj2.as(), dwn2.as(), dmix2.as(), nullptr, dinj2.as(),
+                dpart2.as(), dssg2.as(), ne, hc, hc_lr, rows, eps, s2);
+            ck(g::stream_synchronize(s1));
+            ck(g::stream_synchronize(s2));
+            if (!ok1 || !ok2) {
+                std::printf("FAIL multistream r=%d iter=%d: ok=(%d,%d)\n", rows, iter, int(ok1), int(ok2));
+                ++bad;
+                break;
+            }
+            const float inj_tol = (rows == 1) ? 1e-5f : 3e-3f;
+            const float mix_tol = (rows == 1) ? 1e-5f : 5e-4f;
+            bad += compare(dmix1.read(m1_ref.size()), m1_ref, "multistream s1 mix", mix_tol);
+            bad += compare(dmix2.read(m2_ref.size()), m2_ref, "multistream s2 mix", mix_tol);
+            bad += compare(dinj1.read(i1_ref.size()), i1_ref, "multistream s1 inj", inj_tol);
+            bad += compare(dinj2.read(i2_ref.size()), i2_ref, "multistream s2 inj", inj_tol);
+        }
+    }
+
+    ck(g::stream_destroy(s1));
+    ck(g::stream_destroy(s2));
+    p::set_gr_v2_for_test(-1);
+    g::metal::set_optimize(prev_opt);
+    std::printf("gr_multistream_scratch: %d failures\n", bad);
+    return bad;
+}
+
+// 8) Q8_0 Decode V2 modes 0/1/2 parity + STRATA_METAL_M5_DECODE=0 outer-guard verification.
+int test_q8_decode_v2(std::mt19937& rng, g::Stream s) {
+    int bad = 0;
+    const bool prev_opt = g::metal::optimize();
+    g::metal::set_optimize(true);
+
+    // Default fast mode when Q8_DECODE_V2 is active must be 2 (poly_mul_q8_0_fast4 <4,4>) unless env overrides.
+    if (std::getenv("STRATA_METAL_Q8_FAST_MODE") == nullptr || !*std::getenv("STRATA_METAL_Q8_FAST_MODE")) {
+        p::metal_detail::set_q8_decode_v2_for_test(1, -1);
+        if (p::metal_detail::metal_q8_fast_mode() != 2) {
+            std::printf("FAIL q8_decode_v2 default fast_mode=%d (want 2)\n", p::metal_detail::metal_q8_fast_mode());
+            ++bad;
+        }
+    }
+
+    // Verify M5_DECODE=0 disables metal_m5_decode_enabled() even when Q8_DECODE_V2=1 is forced.
+    p::metal_detail::set_m5_decode_for_test(0);
+    p::metal_detail::set_q8_decode_v2_for_test(1, 2);
+    if (p::metal_detail::metal_m5_decode_enabled() || !p::metal_detail::metal_q8_decode_v2_enabled()) {
+        std::printf("FAIL q8_decode_v2 m5_decode=0 guard state mismatch\n");
+        ++bad;
+    }
+
+    const int ni = 2048;
+    for (int no : {512, 1024, 2048}) {
+        auto w = make_weight(int(GGML_TYPE_Q8_0), ni, no, rng, 0.1f);
+        Buffer dw(w.raw.size());
+        dw.put(w.raw.data(), w.raw.size());
+        for (int rows : {1, 2, 4}) {
+            auto x = rand_vec(size_t(rows) * ni, rng, 0.7f);
+            Buffer dx(x), dxq(k::native_q8_1_bytes(ni, rows));
+            k::native_quantize_q8_1(dx.as(), dxq.ptr, ni, rows, s);
+
+            // FP64 reference against quantized Q8_1 input? Use GPU mode=0 (fast2/stock) + CPU FP64 dequant reference.
+            std::vector<float> ref_cpu(size_t(rows) * size_t(no), 0.0f);
+            for (int r = 0; r < rows; ++r) {
+                for (int o = 0; o < no; ++o) {
+                    double acc = 0.0;
+                    for (int i = 0; i < ni; ++i) {
+                        acc += double(w.fp32[size_t(o) * ni + i]) * double(x[size_t(r) * ni + i]);
+                    }
+                    ref_cpu[size_t(r) * no + o] = float(acc);
+                }
+            }
+
+            Buffer dy_m5off(size_t(rows) * no * 4);
+            Buffer dy_m0(size_t(rows) * no * 4), dy_m1(size_t(rows) * no * 4), dy_m2(size_t(rows) * no * 4);
+
+            // m5_decode = 0 with v2 = 1 -> falls through to non-M5 path
+            p::metal_detail::set_m5_decode_for_test(0);
+            p::metal_detail::set_q8_decode_v2_for_test(1, 2);
+            k::native_mmvq(int(GGML_TYPE_Q8_0), dw.ptr, dxq.ptr, dy_m5off.as(), ni, no, rows, s);
+
+            // m5_decode = 1 across modes 0 (fast2), 1 (fast4_2), 2 (fast4)
+            p::metal_detail::set_m5_decode_for_test(1);
+            p::metal_detail::set_q8_decode_v2_for_test(1, 0);
+            k::native_mmvq(int(GGML_TYPE_Q8_0), dw.ptr, dxq.ptr, dy_m0.as(), ni, no, rows, s);
+            p::metal_detail::set_q8_decode_v2_for_test(1, 1);
+            k::native_mmvq(int(GGML_TYPE_Q8_0), dw.ptr, dxq.ptr, dy_m1.as(), ni, no, rows, s);
+            p::metal_detail::set_q8_decode_v2_for_test(1, 2);
+            k::native_mmvq(int(GGML_TYPE_Q8_0), dw.ptr, dxq.ptr, dy_m2.as(), ni, no, rows, s);
+            ck(g::stream_synchronize(s));
+
+            auto v_off = dy_m5off.read(ref_cpu.size());
+            auto v0 = dy_m0.read(ref_cpu.size());
+            auto v1 = dy_m1.read(ref_cpu.size());
+            auto v2 = dy_m2.read(ref_cpu.size());
+            char lbl[96];
+            std::snprintf(lbl, sizeof(lbl), "q8_v2 no=%d r=%d", no, rows);
+            bad += compare(v1, v0, (std::string(lbl) + " [m1 vs m0]").c_str(), 1e-5f);
+            bad += compare(v2, v0, (std::string(lbl) + " [m2 vs m0]").c_str(), 1e-5f);
+            bad += compare(v_off, v0, (std::string(lbl) + " [m5off vs m0]").c_str(), 1e-5f);
+            bad += compare(v2, ref_cpu, (std::string(lbl) + " [m2 vs cpu]").c_str(), 2e-2f);
+        }
+    }
+
+    p::metal_detail::set_q8_decode_v2_for_test(-1, -1);
+    p::metal_detail::set_m5_decode_for_test(-1);
+    g::metal::set_optimize(prev_opt);
+    std::printf("q8_decode_v2: %d failures\n", bad);
+    return bad;
+}
+
+// 9) poly_route_32_8 fast top-K-before-exp parity vs baseline poly_route & CPU FP64 reference.
+int test_route_32_8_fast_topk(std::mt19937& rng, g::Stream s) {
+    int bad = 0;
+    const bool prev_opt = g::metal::optimize();
+    g::metal::set_optimize(true);
+
+    auto run_case = [&](const char* name, const std::vector<float>& logits,
+                        int experts, int used, int rows, float in_scale, float w_scale,
+                        bool check_cpu, bool check_gpu_ids = true) {
+        Buffer dlog(logits);
+        Buffer dids_ref(size_t(rows) * size_t(used) * 4), dwts_ref(size_t(rows) * size_t(used) * 4);
+        Buffer dids_fast(size_t(rows) * size_t(used) * 4), dwts_fast(size_t(rows) * size_t(used) * 4);
+
+        // Baseline: poly_route (m5_decode = 0)
+        p::metal_detail::set_m5_decode_for_test(0);
+        p::route_rows(dlog.as(), experts, used, rows, /*gate=*/0, in_scale, nullptr, nullptr,
+                      /*norm=*/true, w_scale, dids_ref.as<int32_t>(), dwts_ref.as(), s);
+
+        // Fast path: poly_route_32_8 (m5_decode = 1)
+        p::metal_detail::set_m5_decode_for_test(1);
+        p::route_rows(dlog.as(), experts, used, rows, /*gate=*/0, in_scale, nullptr, nullptr,
+                      /*norm=*/true, w_scale, dids_fast.as<int32_t>(), dwts_fast.as(), s);
+        ck(g::stream_synchronize(s));
+
+        auto r_ids = dids_ref.read<int32_t>(size_t(rows) * size_t(used));
+        auto f_ids = dids_fast.read<int32_t>(size_t(rows) * size_t(used));
+        auto r_wts = dwts_ref.read(size_t(rows) * size_t(used));
+        auto f_wts = dwts_fast.read(size_t(rows) * size_t(used));
+
+        int cbad = 0;
+        if (check_gpu_ids) {
+            for (size_t i = 0; i < r_ids.size(); ++i) {
+                if (f_ids[i] != r_ids[i]) {
+                    if (cbad < 4) std::printf("FAIL route_32_8 %s idx=%zu: id fast=%d ref=%d\n", name, i, f_ids[i], r_ids[i]);
+                    ++cbad;
+                }
+            }
+        }
+        cbad += compare(f_wts, r_wts, (std::string("route_32_8 ") + name + " [vs poly_route]").c_str(), 1e-5f);
+
+        if (check_cpu) {
+            std::vector<int32_t> c_ids(size_t(rows) * size_t(used));
+            std::vector<float> c_wts(size_t(rows) * size_t(used));
+            for (int r = 0; r < rows; ++r) {
+                std::vector<float> p(static_cast<size_t>(experts));
+                float mx = -INFINITY;
+                for (int e = 0; e < experts; ++e) {
+                    p[size_t(e)] = logits[size_t(r) * experts + e] * in_scale;
+                    if (p[size_t(e)] > mx) mx = p[size_t(e)];
+                }
+                double z = 0.0;
+                for (int e = 0; e < experts; ++e) {
+                    p[size_t(e)] = std::exp(p[size_t(e)] - mx);
+                    z += double(p[size_t(e)]);
+                }
+                for (int e = 0; e < experts; ++e) p[size_t(e)] = float(double(p[size_t(e)]) / z);
+                std::vector<bool> taken(size_t(experts), false);
+                double sum_top = 0.0;
+                for (int j = 0; j < used; ++j) {
+                    float best = -1.0f;
+                    int at = 0;
+                    for (int e = 0; e < experts; ++e) {
+                        if (!taken[size_t(e)] && p[size_t(e)] > best) { best = p[size_t(e)]; at = e; }
+                    }
+                    taken[size_t(at)] = true;
+                    c_ids[size_t(r) * used + j] = at;
+                    c_wts[size_t(r) * used + j] = best;
+                    sum_top += double(best);
+                }
+                for (int j = 0; j < used; ++j) {
+                    double w = double(c_wts[size_t(r) * used + j]) / std::max(sum_top, 6.103515625e-5);
+                    if (w_scale != 0.0f) w *= double(w_scale);
+                    c_wts[size_t(r) * used + j] = float(w);
+                }
+            }
+            for (size_t i = 0; i < c_ids.size(); ++i) {
+                if (f_ids[i] != c_ids[i]) {
+                    if (cbad < 4) std::printf("FAIL route_32_8 %s cpu idx=%zu: id fast=%d cpu=%d\n", name, i, f_ids[i], c_ids[i]);
+                    ++cbad;
+                }
+            }
+            cbad += compare(f_wts, c_wts, (std::string("route_32_8 ") + name + " [vs cpu]").c_str(), 1e-5f);
+        }
+        bad += cbad;
+    };
+
+    // a) Normal Qwen4 256 -> 8, rows=4
+    run_case("qwen4_256_8_r4", rand_vec(4u * 256u, rng, 3.0f), 256, 8, 4, 1.0f, 0.0f, true);
+    // b) Non-256 experts (250 -> 8) + w_scale != 0 + in_scale != 1
+    run_case("e250_8_scaled", rand_vec(3u * 250u, rng, 2.5f), 250, 8, 3, 0.5f, 2.5f, true);
+    // c) Exact ties (24 experts tied at max 2.5f -> smallest IDs win)
+    {
+        std::vector<float> lg(2u * 256u, -1.0f);
+        for (int e = 10; e < 34; ++e) { lg[size_t(e)] = 2.5f; lg[256u + size_t(e)] = 2.5f; }
+        run_case("exact_ties", lg, 256, 8, 2, 1.0f, 0.0f, true);
+    }
+    // d) Huge gap > 90 (underflow tie-break: expert 42 at +100, rest in [-40, -10] -> smallest IDs fill slots 1..7)
+    {
+        std::vector<float> lg(2u * 256u, -20.0f);
+        for (int e = 0; e < 256; ++e) {
+            lg[size_t(e)] = -10.0f - float(e % 30);
+            lg[256u + size_t(e)] = -35.0f + float(e) * 0.05f;
+        }
+        lg[42] = 100.0f;
+        lg[256 + 177] = 100.0f;
+        run_case("huge_gap_underflow", lg, 256, 8, 2, 1.0f, 0.0f, true);
+    }
+    // e) Large finite logits (|mx| >= 2^31 where mx - 104 == mx in FP32)
+    {
+        std::vector<float> lg(2u * 256u, 0.0f);
+        // Row 0: expert 50 = 4.0e9f, others 0.0f
+        lg[50] = 4.0e9f;
+        // Row 1: all-negative expert 50 = -1.0e10f, others -2.0e10f
+        for (int e = 0; e < 256; ++e) lg[256u + size_t(e)] = -2.0e10f;
+        lg[256 + 50] = -1.0e10f;
+        run_case("large_finite_logits", lg, 256, 8, 2, 1.0f, 0.0f, true);
+    }
+    // f) Subnormal gap (expert 42 = 100.0f, expert 100 = 8.0f -> d=-92, others 0.0f -> d=-100):
+    //    Matches IEEE-754 CPU FP32 exp() ids [42, 100, 0, 1, 2, 3, 4, 5] (Metal's baseline exp() flushes
+    //    subnormals below 2^-126 to 0.0f so poly_route ties expert 100 with 0..5, while weights match both).
+    {
+        std::vector<float> lg(256u, 0.0f);
+        lg[42] = 100.0f;
+        lg[100] = 8.0f;
+        run_case("subnormal_gap_d92", lg, 256, 8, 1, 1.0f, 0.0f, true, /*check_gpu_ids=*/false);
+    }
+    // g) Hostile non-finite fallback (NaN, +Inf, -Inf)
+    {
+        auto lg = rand_vec(3u * 256u, rng, 2.0f);
+        lg[5] = std::numeric_limits<float>::quiet_NaN();
+        lg[19] = -INFINITY;
+        lg[256 + 7] = INFINITY;
+        lg[512 + 3] = -INFINITY;
+        lg[512 + 200] = std::numeric_limits<float>::quiet_NaN();
+        run_case("nan_inf_fallback", lg, 256, 8, 3, 1.0f, 1.5f, false);
+    }
+
+    p::metal_detail::set_m5_decode_for_test(-1);
+    g::metal::set_optimize(prev_opt);
+    std::printf("route_32_8_fast_topk: %d failures\n", bad);
+    return bad;
+}
+
 void bench_gr_fused_vs_stock(std::mt19937& rng, g::Stream s) {
     const int ne = 2048, hc = 4, hc_dim = ne * hc, lr = 256, n_out = lr + hc;
     const int n_calls = 80;
@@ -1016,6 +1515,12 @@ int main(int argc, char** argv) {
 
     // 5) High-dynamic-range outlier activation parity & extreme |xn| > 70000 finiteness tests
     bad += test_outliers(rng, s);
+
+    // 6) Round 2 GR V2 (rows == 1) parity & guards, multi-stream scratch isolation, Q8_DECODE_V2, poly_route_32_8
+    bad += test_gr_v2_and_guards(rng, s);
+    bad += test_gr_multistream_scratch(rng);
+    bad += test_q8_decode_v2(rng, s);
+    bad += test_route_32_8_fast_topk(rng, s);
 
     if (do_bench && bad == 0) {
         std::printf("\n--- Layer 1 Synthetic GR Microbench (80 calls, ne=2048, hc=4, lr=256) ---\n");

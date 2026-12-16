@@ -6269,6 +6269,10 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
         bool try_v3_fused = q4_qsa_v3_enabled() && !hk_rec;
         bool all_v3_fused = try_v3_fused;
+#elif defined(STRATA_GPU_METAL)
+        bool try_metal_gated = q_wo && !hk_rec && q4_metal_qsa_merge_gate_q8_enabled();
+        bool all_metal_gated = try_metal_gated;
+        bool mid_fallback_gate = false;
 #endif
         int piece = 0;
         for (int off = 0; off < n; off += q_chunk, ++piece) {
@@ -6324,6 +6328,26 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
                     continue;
                 }
             }
+#elif defined(STRATA_GPU_METAL)
+            if (try_metal_gated) {
+                const float* qg_sub = qg_ + (size_t) off * (2 * hq);
+                void* q8_sub = static_cast<uint8_t*>(q8_) + (size_t) off * (hq >> 5) * 36;
+                if (q4_qsa_attend_gated_try(q_ + (size_t) off * hq, kc, vc, kq8, vq8,
+                                            qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
+                                            nullptr, qg_sub, q8_sub, score_, score_floats_,
+                                            head_dim_, n_head_, n_kv_, m, attn_scale_, 0, st_)) {
+                    continue;
+                }
+                try_metal_gated = false;
+                if (off > 0) {
+                    // Unlikely mid-loop fallback: earlier chunks wrote q8_ without populating att_,
+                    // so finish this and all remaining chunks unfused and gate into q8_sub explicitly.
+                    mid_fallback_gate = true;
+                    all_metal_gated = true;
+                } else {
+                    all_metal_gated = false;
+                }
+            }
 #endif
 #if !defined(STRATA_GPU_METAL)
             if (nvfp4_kv()) {
@@ -6336,10 +6360,19 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
                 q4_qsa_attend(q_ + (size_t) off * hq, kc, vc, kq8, vq8, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
                               att_ + (size_t) off * hq, score_, score_floats_, head_dim_, n_head_, n_kv_, m,
                               attn_scale_, 0, st_);
+#if defined(STRATA_GPU_METAL)
+                if (mid_fallback_gate) {
+                    const float* qg_sub = qg_ + (size_t) off * (2 * hq);
+                    void* q8_sub = static_cast<uint8_t*>(q8_) + (size_t) off * (hq >> 5) * 36;
+                    q4_mul_sigmoid_q8_1(att_ + (size_t) off * hq, qg_sub, q8_sub, head_dim_, n_head_, m, st_);
+                }
+#endif
             }
         }
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
         attn_gated_done = all_v3_fused;
+#elif defined(STRATA_GPU_METAL)
+        attn_gated_done = all_metal_gated;
 #endif
 #if !defined(STRATA_GPU_METAL)
     } else if (nvfp4_kv()) {
