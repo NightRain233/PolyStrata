@@ -1,0 +1,167 @@
+{
+  "hardware": "Apple M4 16 GB",
+  "model": "Qwen4-35B-A3B-oQ3e-mtp (28.74 GiB)",
+  "guard": "aggressive",
+  "single": {
+    "oMLX_16GB_agg_offload25_mtp_q4kv": {
+      "1k": {
+        "pt": 1024,
+        "ct": 128,
+        "ttft": 8.69,
+        "wall": 20.95,
+        "pp_cli": 117.8,
+        "pp_srv": 118.0,
+        "tg_cli": 10.36,
+        "tg_srv": 10.44,
+        "sample": "<think>The user wants a structured engineering report synthesizing the provided documentation excerpt. The doc",
+        "rss_gb": 2.53,
+        "metal_gb": 7.78,
+        "swap_gb": 2.52
+      },
+      "4k": {
+        "pt": 4096,
+        "ct": 128,
+        "ttft": 18.97,
+        "wall": 33.11,
+        "pp_cli": 215.9,
+        "pp_srv": 216.0,
+        "tg_cli": 8.98,
+        "tg_srv": 9.05,
+        "sample": "<think>The user wants a structured engineering report synthesizing the provided documentation (A770 decode opt",
+        "rss_gb": 2.48,
+        "metal_gb": 7.84,
+        "swap_gb": 2.52
+      },
+      "12k": {
+        "pt": 0,
+        "ct": 0,
+        "ttft": 27.22,
+        "wall": 27.22,
+        "pp_cli": 0.0,
+        "pp_srv": 0.0,
+        "tg_cli": 0.0,
+        "tg_srv": 0.0,
+        "sample": "\\n\\n[Error: Request aborted: process memory limit exceeded (usage 9.7 GB, abort threshold (hard watermark) 9.6 G",
+        "rss_gb": 2.1,
+        "metal_gb": 8.92,
+        "swap_gb": 2.52
+      },
+      "24k": {
+        "pt": 0,
+        "ct": 0,
+        "ttft": 31.23,
+        "wall": 31.23,
+        "pp_cli": 0.0,
+        "pp_srv": 0.0,
+        "tg_cli": 0.0,
+        "tg_srv": 0.0,
+        "sample": "\\n\\n[Error: Request aborted: process memory limit exceeded (usage 9.8 GB, abort threshold (hard watermark) 9.7 G",
+        "rss_gb": 2.1,
+        "metal_gb": 9.04,
+        "swap_gb": 2.52
+      }
+    },
+    "oMLX_16GB_agg_offload25_plain_q4kv": {
+      "1k": {
+        "pt": 1024,
+        "ct": 128,
+        "ttft": 8.71,
+        "wall": 22.99,
+        "pp_cli": 117.6,
+        "pp_srv": 117.8,
+        "tg_cli": 8.89,
+        "tg_srv": 8.96,
+        "sample": "<think>The user wants a structured engineering report synthesizing the provided documentation excerpt. The inp",
+        "rss_gb": 3.39,
+        "metal_gb": 7.04,
+        "swap_gb": 2.51
+      },
+      "4k": {
+        "pt": 4096,
+        "ct": 128,
+        "ttft": 18.59,
+        "wall": 33.01,
+        "pp_cli": 220.3,
+        "pp_srv": 220.5,
+        "tg_cli": 8.81,
+        "tg_srv": 8.88,
+        "sample": "<think>The user wants a structured engineering report synthesizing the provided documentation (A770 decode opt",
+        "rss_gb": 3.34,
+        "metal_gb": 7.0,
+        "swap_gb": 2.51
+      },
+      "12k": {
+        "pt": 12288,
+        "ct": 128,
+        "ttft": 54.6,
+        "wall": 67.92,
+        "pp_cli": 225.1,
+        "pp_srv": 225.1,
+        "tg_cli": 9.53,
+        "tg_srv": 9.61,
+        "sample": "<think>The user wants a structured engineering report synthesizing the documentation: (1) core architecture pa",
+        "rss_gb": 3.33,
+        "metal_gb": 7.38,
+        "swap_gb": 2.51
+      },
+      "24k": {
+        "pt": 24576,
+        "ct": 128,
+        "ttft": 128.79,
+        "wall": 144.89,
+        "pp_cli": 190.8,
+        "pp_srv": 191.3,
+        "tg_cli": 7.89,
+        "tg_srv": 7.95,
+        "sample": "<think>The user wants a structured engineering report synthesizing the provided materials: (1) core architectu",
+        "rss_gb": 3.27,
+        "metal_gb": 7.7,
+        "swap_gb": 2.5
+      }
+    }
+  },
+  "conc": {
+    "use_mtp": true,
+    "2x4k_indep": {
+      "tot_pt": 8113,
+      "tot_ct": 256,
+      "wall_s": 110.69,
+      "ttft_min": 19.13,
+      "ttft_max": 97.04,
+      "agg_e2e": 2.31,
+      "agg_dec": 2.8,
+      "per_gen": [
+        1.99,
+        9.56
+      ],
+      "samples": [
+        "\\nThe user asks: \"Review this documentation slice (~4K tokens) and summarize 3 ke",
+        "\\nThe user wants a concise summary of 3 key performance mechanisms from this docu"
+      ],
+      "metal_gb": 9.13,
+      "swap_gb": 2.5,
+      "rss_gb": 3.55
+    },
+    "2x8k_shared": {
+      "tot_pt": 9792,
+      "tot_ct": 128,
+      "wall_s": 96.71,
+      "ttft_min": 78.2,
+      "ttft_max": 80.19,
+      "agg_e2e": 1.32,
+      "agg_dec": 6.92,
+      "per_gen": [
+        6.9,
+        0.0
+      ],
+      "samples": [
+        "\\nThe user wants a concise summary that cross-references the excerpt (the RAM/fam",
+        ""
+      ],
+      "metal_gb": 9.25,
+      "swap_gb": 2.49,
+      "rss_gb": 3.7,
+      "prime_ttft_s": 24.09
+    }
+  }
+}

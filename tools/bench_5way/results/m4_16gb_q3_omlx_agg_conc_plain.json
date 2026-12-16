@@ -1,0 +1,45 @@
+{
+  "use_mtp": false,
+  "guard": "aggressive",
+  "2x4k_indep": {
+    "tot_pt": 8113,
+    "tot_ct": 256,
+    "wall_s": 108.41,
+    "ttft_min": 17.9,
+    "ttft_max": 91.03,
+    "agg_e2e": 2.36,
+    "agg_dec": 2.83,
+    "per_gen": [
+      2.16,
+      7.42
+    ],
+    "samples": [
+      "\\nThe user asks: \"Review this documentation slice (~4K tokens) and summarize 3 ke",
+      "\\nThe user wants a concise summary of 3 key performance mechanisms from this docu"
+    ],
+    "metal_gb": 8.91,
+    "swap_gb": 2.46,
+    "rss_gb": 3.17
+  },
+  "2x8k_shared": {
+    "tot_pt": 19619,
+    "tot_ct": 256,
+    "wall_s": 94.32,
+    "ttft_min": 27.03,
+    "ttft_max": 76.18,
+    "agg_e2e": 2.71,
+    "agg_dec": 3.8,
+    "per_gen": [
+      2.42,
+      7.1
+    ],
+    "samples": [
+      "\\nThe user wants a concise summary that cross-references the excerpt (the RAM/fam",
+      "\\nThe user wants a cross-reference between the shared codebase reference (the SYC"
+    ],
+    "metal_gb": 8.79,
+    "swap_gb": 2.46,
+    "rss_gb": 3.47,
+    "prime_ttft_s": 50.74
+  }
+}

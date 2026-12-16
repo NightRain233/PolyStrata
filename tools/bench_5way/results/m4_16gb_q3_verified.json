@@ -1,0 +1,317 @@
+{
+  "hardware": "Apple M4 16 GB",
+  "model": "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS (25.2 GiB)",
+  "single": {
+    "PS_16GB_Lossless_HTTP_lkp0": {
+      "1k": {
+        "pt": 1035,
+        "ct": 128,
+        "ttft_s": 4.73,
+        "wall_s": 10.66,
+        "pp_cli": 218.8,
+        "tg_cli": 21.4,
+        "sample": "The user asks me to review \"the following distinct documentation and source code excerpts\" — but only one",
+        "pids": 3,
+        "rss_gb": 2.11,
+        "phys_footprint_gb": 7.96,
+        "metal_gb": 7.35,
+        "swap_gb": 1.99
+      },
+      "4k": {
+        "pt": 4107,
+        "ct": 128,
+        "ttft_s": 14.1,
+        "wall_s": 19.6,
+        "pp_cli": 291.3,
+        "tg_cli": 23.09,
+        "sample": "The user wants a structured engineering report covering (1) core architecture patterns observed, (2) key ",
+        "pids": 3,
+        "rss_gb": 2.0,
+        "phys_footprint_gb": 8.1,
+        "metal_gb": 7.36,
+        "swap_gb": 1.99
+      },
+      "12k": {
+        "pt": 12299,
+        "ct": 128,
+        "ttft_s": 48.51,
+        "wall_s": 53.76,
+        "pp_cli": 253.5,
+        "tg_cli": 24.18,
+        "sample": "The user wants a structured engineering report covering (1) core architecture patterns observed, (2) key ",
+        "pids": 3,
+        "rss_gb": 1.98,
+        "phys_footprint_gb": 8.3,
+        "metal_gb": 7.37,
+        "swap_gb": 1.99
+      },
+      "24k": {
+        "pt": 24587,
+        "ct": 128,
+        "ttft_s": 121.9,
+        "wall_s": 126.95,
+        "pp_cli": 201.7,
+        "tg_cli": 25.14,
+        "sample": "The user wants a structured engineering report covering: (1) core architecture patterns observed, (2) key",
+        "pids": 3,
+        "rss_gb": 1.9,
+        "phys_footprint_gb": 8.31,
+        "metal_gb": 7.36,
+        "swap_gb": 2.25
+      }
+    },
+    "PS_16GB_LingerOpt_HTTP_lkp0": {
+      "1k": {
+        "pt": 1035,
+        "ct": 128,
+        "ttft_s": 4.14,
+        "wall_s": 8.67,
+        "pp_cli": 249.9,
+        "tg_cli": 28.07,
+        "sample": "The user wants a structured engineering report covering (1) core architecture patterns observed, (2) key ",
+        "pids": 3,
+        "rss_gb": 7.34,
+        "phys_footprint_gb": 8.28,
+        "metal_gb": 7.37,
+        "swap_gb": 2.25
+      },
+      "4k": {
+        "pt": 4107,
+        "ct": 128,
+        "ttft_s": 14.15,
+        "wall_s": 18.38,
+        "pp_cli": 290.2,
+        "tg_cli": 30.04,
+        "sample": "The user wants a structured engineering report covering (1) core architecture patterns observed, (2) key ",
+        "pids": 3,
+        "rss_gb": 7.5,
+        "phys_footprint_gb": 8.42,
+        "metal_gb": 7.35,
+        "swap_gb": 2.56
+      },
+      "12k": {
+        "pt": 12299,
+        "ct": 128,
+        "ttft_s": 48.53,
+        "wall_s": 52.95,
+        "pp_cli": 253.4,
+        "tg_cli": 28.73,
+        "sample": "The user wants a structured engineering report covering (1) core architecture patterns observed, (2) key ",
+        "pids": 3,
+        "rss_gb": 7.33,
+        "phys_footprint_gb": 8.62,
+        "metal_gb": 7.37,
+        "swap_gb": 2.55
+      },
+      "24k": {
+        "pt": 24587,
+        "ct": 128,
+        "ttft_s": 125.08,
+        "wall_s": 129.13,
+        "pp_cli": 196.6,
+        "tg_cli": 31.36,
+        "sample": "The user wants a structured engineering report covering (1) core architecture patterns observed, (2) key ",
+        "pids": 3,
+        "rss_gb": 3.33,
+        "phys_footprint_gb": 8.61,
+        "metal_gb": 7.15,
+        "swap_gb": 2.44
+      }
+    },
+    "llama_16GB_q4kv_plain": {
+      "1k": {
+        "pt": 1035,
+        "ct": 128,
+        "ttft_s": 24.74,
+        "wall_s": 39.78,
+        "pp_cli": 41.8,
+        "tg_cli": 8.44,
+        "sample": "The user wants a structured engineering report covering (1) core architecture patterns, (2) key performan",
+        "pids": 1,
+        "rss_gb": 1.92,
+        "phys_footprint_gb": 0.68,
+        "metal_gb": 11.3,
+        "swap_gb": 3.12
+      },
+      "4k": {
+        "pt": 4107,
+        "ct": 128,
+        "ttft_s": 86.38,
+        "wall_s": 101.7,
+        "pp_cli": 47.5,
+        "tg_cli": 8.29,
+        "sample": "The user wants a structured engineering report covering (1) core architecture patterns observed, (2) key ",
+        "pids": 1,
+        "rss_gb": 1.96,
+        "phys_footprint_gb": 0.67,
+        "metal_gb": 11.3,
+        "swap_gb": 3.05
+      },
+      "12k": {
+        "pt": 12299,
+        "ct": 128,
+        "ttft_s": 255.34,
+        "wall_s": 270.23,
+        "pp_cli": 48.2,
+        "tg_cli": 8.53,
+        "sample": "The user wants a structured engineering report covering (1) core architecture patterns observed, (2) key ",
+        "pids": 1,
+        "rss_gb": 2.0,
+        "phys_footprint_gb": 0.68,
+        "metal_gb": 11.29,
+        "swap_gb": 3.2
+      },
+      "24k": {
+        "pt": 24587,
+        "ct": 128,
+        "ttft_s": 505.64,
+        "wall_s": 520.64,
+        "pp_cli": 48.6,
+        "tg_cli": 8.47,
+        "sample": "The user wants a concise, structured engineering report covering (1) core architecture patterns observed,",
+        "pids": 1,
+        "rss_gb": 1.91,
+        "phys_footprint_gb": 0.68,
+        "metal_gb": 11.3,
+        "swap_gb": 3.16
+      }
+    }
+  },
+  "conc": {
+    "PS_16GB_Lossless_2way_lkp0": {
+      "2x4k_indep": {
+        "tot_pt": 8193,
+        "tot_ct": 256,
+        "wall_s": 62.53,
+        "ttft_min": 13.95,
+        "ttft_max": 56.68,
+        "agg_e2e": 4.09,
+        "agg_dec": 5.27,
+        "per_gen": [
+          5.86,
+          22.09
+        ],
+        "samples": [
+          "The user wants a summary of 3 key architectural patterns from this documentation slice, in concise prose.",
+          "The user wants a concise summary of 3 key performance mechanisms from this documentation slice. Let me id"
+        ],
+        "pids": 3,
+        "rss_gb": 6.58,
+        "phys_footprint_gb": 8.2,
+        "metal_gb": 7.62,
+        "swap_gb": 2.44
+      },
+      "2x8k_shared": {
+        "tot_pt": 19551,
+        "tot_ct": 256,
+        "wall_s": 32.1,
+        "ttft_min": 7.86,
+        "ttft_max": 23.47,
+        "agg_e2e": 7.98,
+        "agg_dec": 10.56,
+        "per_gen": [
+          15.66,
+          6.38
+        ],
+        "samples": [
+          "The user wants a cross-reference between the shared codebase reference (the SYCL/Arc A770 profiling notes",
+          "The user wants a cross-reference between the shared codebase reference (the SYM/SYCL A770 profiling campa"
+        ],
+        "pids": 3,
+        "rss_gb": 6.76,
+        "phys_footprint_gb": 8.74,
+        "metal_gb": 7.5,
+        "swap_gb": 2.43,
+        "prime_ttft_s": 46.44
+      }
+    },
+    "PS_16GB_LingerOpt_2way_lkp0": {
+      "2x4k_indep": {
+        "tot_pt": 8193,
+        "tot_ct": 256,
+        "wall_s": 56.37,
+        "ttft_min": 17.32,
+        "ttft_max": 51.19,
+        "agg_e2e": 4.54,
+        "agg_dec": 6.56,
+        "per_gen": [
+          26.73,
+          8.05
+        ],
+        "samples": [
+          "The user wants a concise summary of 3 key architectural patterns in the documentation slice. Let me ident",
+          "The user wants a concise summary of 3 key performance mechanisms from this documentation slice. Let me id"
+        ],
+        "pids": 3,
+        "rss_gb": 6.46,
+        "phys_footprint_gb": 8.56,
+        "metal_gb": 7.54,
+        "swap_gb": 2.43
+      },
+      "2x8k_shared": {
+        "tot_pt": 19551,
+        "tot_ct": 256,
+        "wall_s": 21.12,
+        "ttft_min": 7.77,
+        "ttft_max": 13.93,
+        "agg_e2e": 12.12,
+        "agg_dec": 19.17,
+        "per_gen": [
+          18.53,
+          10.59
+        ],
+        "samples": [
+          "The user wants a concise summary cross-referencing the excerpt (docs/AI_REFERENCE.md model family table, ",
+          "The user wants a concise summary cross-referencing the excerpt (installer flags / model sizing from AI_SE"
+        ],
+        "pids": 3,
+        "rss_gb": 6.76,
+        "phys_footprint_gb": 8.63,
+        "metal_gb": 7.51,
+        "swap_gb": 2.41,
+        "prime_ttft_s": 43.87
+      }
+    },
+    "llama_16GB_q4kv_2way": {
+      "2x4k_indep": {
+        "tot_pt": 8193,
+        "tot_ct": 256,
+        "wall_s": 202.26,
+        "ttft_min": 116.48,
+        "ttft_max": 181.01,
+        "agg_e2e": 1.27,
+        "agg_dec": 2.98,
+        "per_gen": [
+          6.0,
+          1.5
+        ],
+        "samples": [
+          "The user wants a concise summary of 3 key architectural patterns from this documentation s",
+          "The user wants a concise summary of 3 key performance mechanisms from this documentation s"
+        ],
+        "metal_gb": 11.49,
+        "swap_gb": 3.44
+      },
+      "2x8k_shared": {
+        "tot_pt": 19551,
+        "tot_ct": 256,
+        "wall_s": 263.29,
+        "ttft_min": 224.58,
+        "ttft_max": 236.53,
+        "agg_e2e": 0.97,
+        "agg_dec": 6.61,
+        "per_gen": [
+          3.33,
+          4.79
+        ],
+        "samples": [
+          "The user wants a cross-reference between the SYCL/A770 profiling excerpt (the shared codeb",
+          "The user wants a concise summary cross-referencing the profiling excerpt (SYCL/A770 decode"
+        ],
+        "metal_gb": 11.53,
+        "swap_gb": 3.92,
+        "prime_ttft_s": 189.63
+      }
+    }
+  }
+}
