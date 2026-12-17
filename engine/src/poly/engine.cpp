@@ -8694,7 +8694,7 @@ void Engine::load(const Options& o) {
     }
 #if defined(STRATA_GPU_METAL)
     const char* flash_be = opt_.metal_optimize ? metal_detail::metal_flash_backend_name() : "scalar";
-    const char* mm_be = opt_.metal_optimize ? (metal_detail::mm_gemm_ready() ? "metal4" : "scalar") : "scalar";
+    const char* mm_be = (opt_.metal_optimize && metal_detail::mm_gemm_ready()) ? metal_detail::mm_backend_name() : "scalar";
     std::fprintf(stderr, "strata-poly: Metal optimize=%s memory=%s kv=%s flash=%s mm=%s\n",
                  opt_.metal_optimize ? "on" : "off", opt_.metal_balanced ? "balanced" : "legacy",
                  kv_fmt_name(opt_.kv_format), flash_be, mm_be);

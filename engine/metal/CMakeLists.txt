@@ -283,6 +283,7 @@ if(STRATA_METAL_POLY)
     STRATA_POLY_MOE_MPP_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/moe_mpp.metal"
     STRATA_POLY_MOE_I8_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/moe_i8.metal"
     STRATA_POLY_MM_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/mm.metal"
+    STRATA_POLY_MM_M3_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/mm_m3.metal"
     STRATA_POLY_INKLING_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/inkling.metal"
     STRATA_POLY_INKLING_FLASH_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/inkling_flash.metal"
     STRATA_POLY_QWEN4_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/qwen4.metal"
@@ -485,6 +486,9 @@ if(STRATA_METAL_POLY)
   add_executable(poly_moe_i8_parity poly_tests/moe_i8_parity.cpp)
   target_include_directories(poly_moe_i8_parity PRIVATE ${S}/poly ${CMAKE_CURRENT_SOURCE_DIR}/src/poly ${_strata_ggml_root}/ggml/include)
   target_link_libraries(poly_moe_i8_parity PRIVATE strata_poly_metal_kernels ggml-base)
+  add_executable(poly_mm_m3_parity poly_tests/mm_m3_parity.cpp)
+  target_include_directories(poly_mm_m3_parity PRIVATE ${S}/poly ${CMAKE_CURRENT_SOURCE_DIR}/src/poly ${_strata_ggml_root}/ggml/include)
+  target_link_libraries(poly_mm_m3_parity PRIVATE strata_poly_metal_kernels ggml-base)
   add_executable(poly_fusion_barrier_parity poly_tests/fusion_barrier_parity.cpp)
   target_include_directories(poly_fusion_barrier_parity PRIVATE ${S}/poly ${_strata_ggml_root}/ggml/include)
   target_link_libraries(poly_fusion_barrier_parity PRIVATE strata_poly_metal_kernels ggml-base)
@@ -511,6 +515,8 @@ if(STRATA_METAL_POLY)
     set_tests_properties(poly_int8_prefill_parity PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 180)
     add_test(NAME poly_moe_i8_parity COMMAND poly_moe_i8_parity)
     set_tests_properties(poly_moe_i8_parity PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 240)
+    add_test(NAME poly_mm_m3_parity COMMAND poly_mm_m3_parity)
+    set_tests_properties(poly_mm_m3_parity PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 240)
     add_test(NAME poly_moe_i8_parity_forced COMMAND poly_moe_i8_parity)
     set_tests_properties(poly_moe_i8_parity_forced PROPERTIES
       LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 240

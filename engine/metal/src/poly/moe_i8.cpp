@@ -356,7 +356,7 @@ MoeI8Mode metal_moe_i8_mode() noexcept {
     }
     if (m == MoeI8Mode::Off) return MoeI8Mode::Off;
     if (!(is_apple10() || force)) return MoeI8Mode::Off;
-    if (!mm_gemm_ready() || !moe_i8_ready()) return MoeI8Mode::Off;
+    if (!mm_gemm_ready() || mm_backend() != MmBackend::Metal4Mpp || !moe_i8_ready()) return MoeI8Mode::Off;
     return m;
 }
 

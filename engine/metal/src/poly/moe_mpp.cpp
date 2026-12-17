@@ -2,6 +2,7 @@
 // and direct-dequant dense/verify GEMM launchers for strata-poly.
 #include "moe_mpp.hpp"
 #include "hw_topo.hpp"
+#include "quantized.hpp"
 #include "strata/poly/kernels.hpp"
 #include "strata/quant/types.hpp"
 #include "launch.hpp"
@@ -544,11 +545,13 @@ bool run_moe_mpp_chunk(const void* const* table, int gu_type, int d_type,
 }  // namespace
 
 bool coop_k4() {
+    if (mm_backend() != MmBackend::Metal4Mpp) return false;
     static const bool ok = probe_coop_k4_hw();
     return ok;
 }
 
 bool moe_mpp_enabled() {
+    if (mm_backend() != MmBackend::Metal4Mpp) return false;
     const int ov = g_override_moe_mpp.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
     static const int env = parse_optional_bool_env("STRATA_METAL_MOE_MPP");
@@ -564,6 +567,7 @@ OnlineBanditPick pick_moe_dq(OnlineTwoWayBandit& tuner, int gu_type, int d_type,
 }
 
 bool gemm64_enabled() {
+    if (mm_backend() != MmBackend::Metal4Mpp) return false;
     const int ov = g_override_gemm64.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
     static const int env = [] {
@@ -605,7 +609,9 @@ bool mpp_k4_type_supported(int t) noexcept { return mpp_type_name(t) != nullptr;
 
 bool mpp_dense_mul_f16(const void* w, int type, int64_t nr, int64_t nc, const void* x_f16,
                        const int32_t* ids, int64_t total, float* y, int64_t ld, void* stream) {
-    if (!mpp_verify_enabled() || !gpu::metal::optimize() || !coop_k4() || !moe_mpp_ready()) return false;
+    if (mm_backend() != MmBackend::Metal4Mpp || !mpp_verify_enabled() || !gpu::metal::optimize() || !coop_k4() ||
+        !moe_mpp_ready())
+        return false;
     if (nr <= 0 || nc <= 0 || total <= 0 || (nc % 32) != 0) return false;
     const char* tname = mpp_type_name(type);
     if (!tname) return false;
@@ -655,6 +661,7 @@ bool mpp_dense_mul_f16(const void* w, int type, int64_t nr, int64_t nc, const vo
 }
 
 void warm_moe_mpp_pipelines() {
+    if (mm_backend() != MmBackend::Metal4Mpp) return;
     if (!(moe_mpp_enabled() || mpp_verify_enabled() || gemm64_enabled())) return;
     if (!coop_k4()) return;
     if ((moe_mpp_enabled() || mpp_verify_enabled()) && moe_mpp_ready()) {
@@ -696,8 +703,8 @@ void warm_moe_mpp_pipelines() {
 namespace strata::poly {
 
 bool metal_moe_mpp_ready_for(int gu_type, int d_type, int n_expert, int n_embd, int n_ff) noexcept {
-    if (!metal_detail::moe_mpp_enabled() || !gpu::metal::optimize() || !metal_detail::coop_k4() ||
-        !metal_detail::moe_mpp_ready())
+    if (metal_detail::mm_backend() != metal_detail::MmBackend::Metal4Mpp || !metal_detail::moe_mpp_enabled() ||
+        !gpu::metal::optimize() || !metal_detail::coop_k4() || !metal_detail::moe_mpp_ready())
         return false;
     if (n_expert <= 0 || n_expert > 1024 || n_embd <= 0 || (n_embd % 32) != 0 || n_ff <= 0 || (n_ff % 16) != 0)
         return false;
@@ -713,8 +720,8 @@ bool metal_moe_mpp_run(const void* const* table, int gu_type, int d_type,
                        const float* xn, const int32_t* ids, float* dx, void* stream,
                        const float* d_wts, float* fo, bool* combined) {
     if (combined) *combined = false;
-    if (!metal_detail::moe_mpp_enabled() || !gpu::metal::optimize() || !metal_detail::coop_k4() ||
-        !metal_detail::moe_mpp_ready())
+    if (metal_detail::mm_backend() != metal_detail::MmBackend::Metal4Mpp || !metal_detail::moe_mpp_enabled() ||
+        !gpu::metal::optimize() || !metal_detail::coop_k4() || !metal_detail::moe_mpp_ready())
         return false;
     const bool use_tg = metal_detail::moe_mpp_tg_enabled();
     const bool use_combine = use_tg && d_wts != nullptr && fo != nullptr && metal_detail::moe_mpp_combine_enabled();
@@ -749,7 +756,9 @@ bool metal_moe_mpp_verify_run(const void* const* table, int gu_type, int d_type,
                               size_t up_off, size_t down_off, int n_expert, int n_used,
                               int n_embd, int n_ff, int n, float clamp_limit,
                               const float* xn, const int32_t* ids, float* dx, void* stream) {
-    if (!metal_detail::mpp_verify_enabled() || n < metal_detail::moe_verify_min_rows()) return false;
+    if (metal_detail::mm_backend() != metal_detail::MmBackend::Metal4Mpp || !metal_detail::mpp_verify_enabled() ||
+        n < metal_detail::moe_verify_min_rows())
+        return false;
     if (!gpu::metal::optimize() || !metal_detail::coop_k4() || !metal_detail::moe_mpp_ready()) return false;
     if (!table || !xn || !ids || !dx || n_used <= 0 || n_expert <= 0 || n_expert > 1024) return false;
     if (n_embd <= 0 || (n_embd % 32) != 0 || n_ff <= 0 || (n_ff % 16) != 0) return false;
