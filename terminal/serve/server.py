@@ -3973,10 +3973,59 @@ class StrataEngine:
             return self.DECODE_QUANTUM_DEFAULT
         return max(0, int(q))
 
-    def _shorter_waiting(self, plen: int) -> bool:
-        """#656: someone waits for the control lines with a prompt under half this one's: worth giving way to."""
+    YIELD_MIN_REMAINING_TOKENS = 512          # avoid park/restore overhead when fewer unread tokens remain
+    YIELD_WAITER_MAX_TOKENS = 2048            # never preempt an active prefill for another heavy prompt
+    YIELD_PAST_HALF_WAITER_MAX_TOKENS = 1024  # past 50% unread prefill, yield only to short interactive waiters
+
+    def _remaining_unread(self, plen: int, live: dict | None = None) -> tuple[int, int]:
+        """Return (remaining_unread, total_unread) tokens for the active prefill."""
+        prog = self.progress
+        if isinstance(prog, tuple) and len(prog) == 2 and int(prog[1]) > 0:
+            at_tok, tot_tok = int(prog[0]), int(prog[1])
+            remaining = max(0, tot_tok - at_tok)
+            if tot_tok < plen:
+                initial_reused = live.get("initial_reused") if isinstance(live, dict) else None
+                if initial_reused is not None:
+                    base_reused = max(0, min(plen, int(initial_reused)))
+                    unread_total = max(remaining, tot_tok, max(0, plen - base_reused))
+                else:
+                    unread_total = max(remaining, tot_tok)
+            else:
+                initial_reused = live.get("initial_reused") if isinstance(live, dict) else None
+                base_reused = (
+                    max(0, min(plen, int(initial_reused)))
+                    if initial_reused is not None
+                    else max(0, min(plen, int(self.reused or 0)))
+                )
+                unread_total = max(remaining, max(0, tot_tok - base_reused))
+            return remaining, unread_total
+        if isinstance(live, dict) and int(live.get("prompt_read") or 0) > 0:
+            prompt_read = int(live.get("prompt_read") or 0)
+            tot = max(plen, int(live.get("prompt_total") or 0))
+            remaining = max(0, tot - prompt_read)
+            initial_reused = live.get("initial_reused")
+            base_reused = (
+                max(0, min(tot, int(initial_reused)))
+                if initial_reused is not None
+                else max(0, min(tot, int(self.reused or 0)))
+            )
+            unread_total = max(remaining, max(0, tot - base_reused))
+            return remaining, unread_total
+        reused = max(0, min(plen, int(self.reused or 0)))
+        remaining = max(0, plen - reused)
+        return remaining, remaining
+
+    def _shorter_waiting(self, plen: int, live: dict | None = None) -> bool:
+        """True when a waiting prompt is short enough relative to remaining unread tokens to warrant BYIELD."""
+        remaining, unread_total = self._remaining_unread(plen, live=live)
+        if remaining < self.YIELD_MIN_REMAINING_TOKENS:
+            return False
+        unread_done = max(0, unread_total - remaining)
+        past_half = unread_total > 0 and unread_done * 2 >= unread_total
+        max_waiter = self.YIELD_PAST_HALF_WAITER_MAX_TOKENS if past_half else self.YIELD_WAITER_MAX_TOKENS
+        ratio = 4 if past_half else 2
         with self.slot_cv:
-            return any(e[0] * 2 <= plen for e in self.wait_lens)
+            return any(e[0] <= max_waiter and e[0] * ratio <= remaining for e in self.wait_lens)
 
     def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None):
         """--batch.  Alone (no slot busy, nobody waiting): the solo path (GEN, with drafts: the fastest stream)
@@ -3989,7 +4038,6 @@ class StrataEngine:
         admission to its BADM, a slot is BSTOPped and freed at its BDONE."""
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
-        self.progress, self.progress_ms, self.reused = None, 0, 0
         born = self.gen                                 # the engine process this request is sent to
         hold = (sampling or {}).get(HOLD_KEY)           # the thinking budget's hold (P2b): the reasoning tokens left when this pass starts, and </think>'s id
         hy4 = getattr(self, "hy4_engine", False)
@@ -4161,7 +4209,7 @@ class StrataEngine:
             while True:   # a request in a slot that is left alone goes back to the solo path, or resumes after a quantum pause
                 if not resuming_slot:
                     if not holding:
-                        ok = yield from self._take_control(cancel, len(prompt))
+                        ok = yield from self._take_control(cancel, 1 if out else len(prompt))
                         if not ok:
                             return
                         if cvec_entered and self.gen != cvec_gen:       # restart: my gate count was on the old engine
@@ -4182,6 +4230,8 @@ class StrataEngine:
                     if deadline is not None and time.monotonic() >= deadline:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                     solo_from = len(out)
+                    # Reset only while holding self.ctl so concurrent arrivals cannot clobber an active prefill.
+                    self.progress, self.progress_ms, self.reused = None, 0, 0
                     self._send_gen("GEN", left, f"{leg_keys()}{pf}", prompt, embeddings=embeddings,
                                    payload_bytes=prompt_bytes)
                     if deadline is not None:
@@ -4207,7 +4257,7 @@ class StrataEngine:
                     def give_way():   # at a PP line, and between two far apart (the engine takes it at its next boundary)
                         nonlocal reserved
                         if (reserved is None and not out and not embeddings and yields < self.YIELDS_MAX and
-                                self._shorter_waiting(len(prompt))):
+                                self._shorter_waiting(len(prompt), live=solo_live)):
                             with self.slot_cv:          # the slot the part read will wait in
                                 reserved = self.pick_slot(prompt)
                                 if reserved is not None:
@@ -4314,7 +4364,14 @@ class StrataEngine:
                         raise EngineNonFinite("the engine's logits became non-finite (#879)")
                     if self._yielded is not None and reserved is not None and self._yielded[0] == reserved:
                         yielded_legs.append(self.last)
+                        if initial_reused is None and isinstance(self.last, dict):
+                            reused_done = self.last.get("reused")
+                            if isinstance(reused_done, int) and not isinstance(reused_done, bool):
+                                initial_reused = max(0, min(reused_done, orig_len))
                         if solo_live is not None and reserved < len(self.slot_live):
+                            if solo_live.get("initial_reused") is None and initial_reused is not None:
+                                solo_live["initial_reused"] = initial_reused
+                                solo_live["prompt_reused"] = initial_reused
                             self.slot_live[reserved] = dict(
                                 solo_live,
                                 slot=reserved,
@@ -4405,7 +4462,7 @@ class StrataEngine:
                             if cancel.is_set():
                                 return
                             if not holding:
-                                ok = yield from self._take_control(cancel, len(prompt))
+                                ok = yield from self._take_control(cancel, 1 if out else len(prompt))
                                 if not ok:
                                     return
                                 if cvec_entered and self.gen != cvec_gen:  # restart: gate count was on the old engine
@@ -4421,8 +4478,16 @@ class StrataEngine:
                                 initial_reused = cur_live["initial_reused"]
                             if cur_live.get("first_token") is None:
                                 cur_live["state"] = "paused"
+                            cur_live["prompt_read"] = max(int(cur_live.get("prompt_read") or 0), int(self._yielded[1]))
                         if solo_live is not None and solo_live.get("initial_reused") is not None:
                             initial_reused = solo_live["initial_reused"]
+                        if initial_reused is None and isinstance(self.last, dict):
+                            reused_done = self.last.get("reused")
+                            if isinstance(reused_done, int) and not isinstance(reused_done, bool):
+                                initial_reused = max(0, min(reused_done, orig_len))
+                                if slot is not None and slot < len(self.slot_live) and isinstance(self.slot_live[slot], dict):
+                                    self.slot_live[slot]["initial_reused"] = initial_reused
+                                    self.slot_live[slot]["prompt_reused"] = initial_reused
                         self.slot_held[slot] = list(prompt[:self._yielded[1]])
                         self._yielded = None
                         yields += 1
@@ -4435,7 +4500,7 @@ class StrataEngine:
                         holding = False
                         with self.slot_cv:
                             epoch = self.ctl_epoch
-                        ok = yield from self._take_control(cancel, len(prompt), after_epoch=epoch)
+                        ok = yield from self._take_control(cancel, 1 if out else len(prompt), after_epoch=epoch)
                         if not ok:
                             return
                         if self.gen != born:                    # #4451: the slot it holds was the old engine's
@@ -4509,7 +4574,7 @@ class StrataEngine:
                                     beat = time.monotonic()
                                     yield None
                         if not holding:
-                            ok = yield from self._take_control(cancel, len(prompt))
+                            ok = yield from self._take_control(cancel, 1 if out else len(prompt))
                             if not ok:
                                 return
                             if self.gen != born:
@@ -4539,6 +4604,8 @@ class StrataEngine:
                     if solo_live is not None and self._solo_live is solo_live:
                         self._solo_live = None
                     self._last_done = None                  # (#879: this admission's DONE decides below)
+                    # Reset only while holding self.ctl (and before coalesce wait) so /metrics never sees stale progress.
+                    self.progress, self.progress_ms, self.reused = None, 0, 0
                     if self._co_n() > 1 and not embeddings and not out:
                         self._coalesce(cancel, prompt)
                     self._send_gen("BGEN", left, f"{leg_keys()}{pf}" if embeddings else f"{leg_keys()}{pf}{sr}",
@@ -4558,8 +4625,8 @@ class StrataEngine:
 
                     def ask():        # as give_way above, for the slot this admission reads into
                         nonlocal asked
-                        if (not asked and not embeddings and yields < self.YIELDS_MAX and
-                                self._shorter_waiting(len(prompt))):
+                        if (not asked and not out and not embeddings and yields < self.YIELDS_MAX and
+                                self._shorter_waiting(len(prompt), live=live)):
                             self._send_for(born, f"BYIELD {slot}")
                             asked = True
 
