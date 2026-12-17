@@ -21,9 +21,7 @@
 #include "inkling2_kernels.hpp"
 #include "vram_physical.hpp"
 #include "strata/poly/kernels.hpp"
-#if defined(STRATA_POLY_HAS_STACK_LIMIT)
-#include "poly_stack_limit.hpp"
-#endif
+#include "poly_stack_limit_decl.hpp"
 
 #include <cuda_runtime.h>
 
@@ -5542,7 +5540,8 @@ int main() {
     //   19c. q4_qsa_gather_slots / q4_qsa_cache_add_kernel concurrent duplicate + wrap-around eviction + bounds safety.
     {
 #if defined(STRATA_POLY_HAS_STACK_LIMIT)
-        expect(kPolyMaxKernelStackBytes == 0 || kPolyMaxKernelStackBytes >= 384,
+        const size_t max_stack = poly_max_kernel_stack_bytes();
+        expect(max_stack == 0 || max_stack >= 384,
                "#507/#573: STRATA_POLY_TRIM_STACK scan includes strata_kernels (>= 384 B when cuobjdump present)");
 #endif
         {
