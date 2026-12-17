@@ -1204,7 +1204,11 @@ struct Session {
         if (const size_t freed = engine.trim_kv(n)) {
             maybe_shrink_host_ram(false);
             const int had = engine.cached_experts();
+#if defined(STRATA_GPU_METAL)
+            engine.mind_vram(/*allow_grow=*/false);
+#else
             engine.mind_vram();
+#endif
             sync_policy_all_cached();
             if (on_cache_change && *on_cache_change) (*on_cache_change)();
             std::fprintf(stderr, "strata-poly: the attention caches gave back %.2f GiB that this request and the one "
@@ -4812,6 +4816,10 @@ int serve(Session& ss) {
         if (!writing()) {
             if (!lines.pop_for(line, 250.0)) {
                 ss.maybe_shrink_host_ram(false);
+                if (engine.mind_vram_idle([&]() { return lines.has_waiting(); }, 1)) {
+                    ss.sync_policy_all_cached();
+                    maybe_emit_cache();
+                }
                 continue;
             }
         } else if (!lines.try_pop(line) && !(co_due > 0 && lines.pop_for(line, kCoWaitMs))) {
@@ -5597,7 +5605,12 @@ int serve(Session& ss) {
                 piece_t0 = Clock::now();
                 ss.maybe_shrink_host_ram(false);
                 const int had = engine.cached_experts();
-                if (engine.mind_vram()) {
+#if defined(STRATA_GPU_METAL)
+                const bool vram_changed = engine.mind_vram(/*allow_grow=*/false);
+#else
+                const bool vram_changed = engine.mind_vram(/*allow_grow=*/true);
+#endif
+                if (vram_changed) {
                     ss.sync_policy_all_cached();
                     std::fprintf(stderr, "strata-poly: the expert cache %d -> %d experts (%.2f GiB) for the VRAM free "
                                          "now, %lld MiB left\n",

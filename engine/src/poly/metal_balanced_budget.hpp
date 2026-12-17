@@ -15,15 +15,19 @@ constexpr uint64_t kMetal16GbThresholdBytes = uint64_t(16) << 30;
 constexpr size_t kMetal16GbHostReserveBytes = size_t(1536) << 20;
 constexpr size_t kMetalSmallInitCushionBytes = size_t(128) << 20;
 constexpr size_t kMetalGrowthMarginBytes = size_t(512) << 20;
+constexpr size_t kMetalGrowHeadroomBytes = size_t(512) << 20;
+constexpr size_t kMetalMaxGrowStepBytes = size_t(1024) << 20;
 constexpr size_t kMetalRefillCushionBytes = size_t(256) << 20;
 constexpr size_t kMetalFastGrowthDeltaBytes = size_t(1024) << 20;
 constexpr size_t kMetalShrinkHysteresisBytes = size_t(512) << 20;
+constexpr uint64_t kMetalGrowShrinkCooldownMs = 45000;
 constexpr uint64_t kMetalSwapPressureBytes = uint64_t(2) << 30;
 constexpr uint64_t kMetalSevereSwapBytes = uint64_t(4) << 30;
 constexpr uint64_t kMetalCalmSwapCeilingBytes = uint64_t(13) << 29;   // 6.5 GiB
 constexpr uint64_t kMetalCalmSwapMaxTrimBytes = uint64_t(768) << 20;
 constexpr uint64_t kMetalSwapJumpBytes = uint64_t(32) << 20;
 constexpr uint64_t kMetalSwapCreepBytes = uint64_t(128) << 20;
+constexpr uint64_t kMetalSwapThrashBytes = uint64_t(128) << 20;
 constexpr uint64_t kMetalNormalPressureSwapCeilingBytes = uint64_t(12) << 30;
 constexpr uint64_t kMetalNormalCalmSwapMaxTrimBytes = uint64_t(1024) << 20;     // 1 GiB gentle trim in [6.5, 12) GiB under non-critical pressure
 constexpr uint64_t kMetalPressureCriticalMinTrimBytes = uint64_t(1024) << 20;   // 1 GiB min trim under XNU CRITICAL pressure
@@ -127,15 +131,18 @@ inline std::optional<uint64_t> metal_small_ram_avail_from_vm_calc(
 }
 
 inline size_t metal_small_ram_cap_for_calc(uint64_t total_ram, uint64_t swap_used_bytes,
-                                           bool swap_growing = false, uint32_t pressure_level = 0) noexcept {
+                                           bool swap_growing = false, uint32_t pressure_level = 0,
+                                           bool severe_swap_thrash = false) noexcept {
     if (total_ram == 0 || total_ram > kMetalSmallRamThresholdBytes) return SIZE_MAX;
     const size_t base = size_t((total_ram / 100) * 48 + ((total_ram % 100) * 48) / 100);
     const size_t floor = size_t((total_ram / 100) * 30 + ((total_ram % 100) * 30) / 100);
     // Under XNU CRITICAL pressure (4), immediately trim >= 1 GiB (up to 2 GiB with high swap).
     // Calm static desktop swap in [4, 6.5) GiB trims gently by up to 768 MiB; in [6.5, 12) GiB under non-critical
-    // XNU NORMAL/WARN pressure trims gently by 1 GiB so 16 GiB Macs with idle background swap retain VRAM experts.
-    // Actively growing swap/swapout OR swap at/above the calm ceiling keeps the aggressive 1..2 GiB trim.
+    // XNU NORMAL/WARN pressure trims gently by 1 GiB so <= 24 GiB Macs with idle background swap retain VRAM experts.
+    // Mild swap_growing below the calm ceiling applies a smooth bounded trim (<= 1 GiB) instead of a 2 GiB cliff;
+    // severe swap thrashing (> 128 MiB swapout jump) or swap at/above the calm ceiling keeps the full 1..2 GiB trim.
     uint64_t trim = 0;
+    const uint64_t calm_ceiling = metal_calm_swap_ceiling(pressure_level);
     if (pressure_level >= kMetalVmPressureCritical) {
         const uint64_t swap_trim = swap_used_bytes > (uint64_t(3) << 30)
                                        ? std::min<uint64_t>(swap_used_bytes - (uint64_t(3) << 30), uint64_t(2) << 30)
@@ -143,13 +150,22 @@ inline size_t metal_small_ram_cap_for_calc(uint64_t total_ram, uint64_t swap_use
         trim = std::max(kMetalPressureCriticalMinTrimBytes, swap_trim);
     } else if (swap_used_bytes < kMetalSevereSwapBytes) {
         return base;
-    } else if (!swap_growing && swap_used_bytes < kMetalCalmSwapCeilingBytes) {
-        trim = std::min<uint64_t>((swap_used_bytes - kMetalSevereSwapBytes) / 2, kMetalCalmSwapMaxTrimBytes);
-    } else if (!swap_growing && metal_pressure_is_non_critical(pressure_level) &&
-               swap_used_bytes < kMetalNormalPressureSwapCeilingBytes) {
-        trim = kMetalNormalCalmSwapMaxTrimBytes;
-    } else {
+    } else if (swap_used_bytes >= calm_ceiling || (swap_growing && severe_swap_thrash)) {
         trim = std::min<uint64_t>(swap_used_bytes - (uint64_t(3) << 30), uint64_t(2) << 30);
+    } else {
+        const uint64_t calm_trim =
+            swap_used_bytes < kMetalCalmSwapCeilingBytes
+                ? std::min<uint64_t>((swap_used_bytes - kMetalSevereSwapBytes) / 2, kMetalCalmSwapMaxTrimBytes)
+                : kMetalNormalCalmSwapMaxTrimBytes;
+        if (!swap_growing) {
+            trim = calm_trim;
+        } else {
+            const uint64_t prop =
+                swap_used_bytes > (uint64_t(3) << 30) ? (swap_used_bytes - (uint64_t(3) << 30)) / 2
+                                                      : (uint64_t(512) << 20);
+            trim = std::min<uint64_t>(std::max<uint64_t>(calm_trim + (uint64_t(256) << 20), prop),
+                                      uint64_t(1024) << 20);
+        }
     }
     const size_t trimmed = base > (size_t) trim ? base - (size_t) trim : 0;
     return std::max(floor, trimmed);
@@ -237,10 +253,14 @@ struct MetalMindInput {
     size_t host_footprint_bytes = 0;
     bool all_cached = false;
     bool allow_grow = true;
+    bool mid_gen = false;
     bool swap_growing = false;
     bool growth_cooldown = false;
     bool growth_sample_due = true;
     unsigned growth_samples = 0;
+    bool shrink_cooldown = false;
+    bool severe_swap_thrash = false;
+    size_t max_cache_bytes = SIZE_MAX;
 };
 
 struct MetalMindResult {
@@ -252,13 +272,16 @@ struct MetalMindResult {
     size_t metal_non_cache_bytes = 0;
     bool cap_clamped = false;
     unsigned next_growth_samples = 0;
+    const char* reason = "none";
 };
 
 inline MetalMindResult metal_evaluate_mind_calc(const MetalMindInput& in) noexcept {
     MetalMindResult res{};
     const uint32_t pressure = metal_effective_pressure(in.vm.pressure_level, in.vm.valid);
+    const uint64_t calm_ceiling = metal_calm_swap_ceiling(pressure);
+    const bool severe_thrash = in.severe_swap_thrash || in.vm.swap_used_bytes >= calm_ceiling;
     const size_t small_cap = metal_small_ram_cap_for_calc(
-        in.total_ram_bytes, in.vm.swap_used_bytes, in.swap_growing, pressure);
+        in.total_ram_bytes, in.vm.swap_used_bytes, in.swap_growing, pressure, severe_thrash);
     res.eff_small_cap = metal_effective_small_cap_calc(small_cap, in.external_reserve_bytes);
     res.host_reserve_bytes = metal_effective_host_reserve_calc(
         in.base_host_reserve_bytes, in.external_reserve_bytes, small_cap, /*for_runtime_mind=*/true);
@@ -266,11 +289,16 @@ inline MetalMindResult metal_evaluate_mind_calc(const MetalMindInput& in) noexce
     const size_t held = in.held_cache_bytes;
     const size_t available = in.free_vram_bytes > SIZE_MAX - held ? SIZE_MAX : in.free_vram_bytes + held;
     size_t target = available > in.reserve_bytes ? available - in.reserve_bytes : 0;
+    const char* shrink_reason = "shrink-vram";
 
     if (in.host_avail_bytes) {
         const size_t host_total =
             *in.host_avail_bytes > SIZE_MAX - held ? SIZE_MAX : size_t(*in.host_avail_bytes) + held;
-        target = std::min(target, host_total > res.host_reserve_bytes ? host_total - res.host_reserve_bytes : 0);
+        const size_t host_target = host_total > res.host_reserve_bytes ? host_total - res.host_reserve_bytes : 0;
+        if (host_target < target) {
+            target = host_target;
+            shrink_reason = "shrink-host";
+        }
     }
 
     if (res.eff_small_cap != SIZE_MAX) {
@@ -282,23 +310,50 @@ inline MetalMindResult metal_evaluate_mind_calc(const MetalMindInput& in) noexce
         if (res.cap_target < target) {
             res.cap_clamped = true;
             target = res.cap_target;
+            shrink_reason = "shrink-cap";
         }
+    }
+
+    if (in.max_cache_bytes < target) {
+        target = in.max_cache_bytes;
+        shrink_reason = "shrink-max-vram";
     }
 
     res.target_bytes = target;
     if (target < held) {
         res.next_growth_samples = 0;
-        // Shrink hysteresis (512 MiB deadband): avoid freeing and re-reading 4-5 GiB of experts from SSD
-        // on minor macOS VM fluctuations; always shrink immediately if target == 0 (hard reserve deficit).
-        if (target > 0 && (held - target) < kMetalShrinkHysteresisBytes) return res;
-        // Only a hard reserve deficit or CRITICAL pressure warrants rebuilding during a request.
-        if (!in.allow_grow && target > 0 && pressure < kMetalVmPressureCritical) return res;
+        const bool emergency_critical = pressure >= kMetalVmPressureCritical;
+        const bool emergency_zero = target == 0;
+        // Shrink hysteresis (512 MiB deadband): avoid thrashing on minor macOS VM fluctuations;
+        // always shrink immediately if target == 0 (hard reserve deficit).
+        if (!emergency_zero && (held - target) < kMetalShrinkHysteresisBytes) {
+            res.reason = "deadband";
+            return res;
+        }
+        // Only a hard reserve deficit or CRITICAL pressure warrants shrinking mid-generation (mid_gen).
+        if (in.mid_gen && !emergency_zero && !emergency_critical) {
+            res.reason = "defer-midgen";
+            return res;
+        }
+        // Honor post-grow shrink cooldown for non-emergency shrinks (never suppress target == 0 or CRITICAL!).
+        if (in.shrink_cooldown && !emergency_zero && !emergency_critical) {
+            res.reason = "grow-shrink-cooldown";
+            return res;
+        }
         res.action = MetalMindAction::Shrink;
+        res.reason = emergency_zero ? "hard-deficit" : (emergency_critical ? "critical" : shrink_reason);
         return res;
     }
 
     if (!in.allow_grow) {
         res.next_growth_samples = in.growth_samples;
+        res.reason = "allow-grow-off";
+        return res;
+    }
+
+    if (in.growth_cooldown) {
+        res.next_growth_samples = 0;
+        res.reason = "cooldown";
         return res;
     }
 
@@ -309,37 +364,56 @@ inline MetalMindResult metal_evaluate_mind_calc(const MetalMindInput& in) noexce
         (in.total_ram_bytes / 100) * 65 + ((in.total_ram_bytes % 100) * 65) / 100;
     const uint64_t wired_limit = (in.total_ram_bytes / 100) * 55 + ((in.total_ram_bytes % 100) * 55) / 100;
     const bool swap_or_comp_pressure =
-        in.growth_cooldown || !in.vm.valid || in.swap_growing ||
-        in.vm.swap_used_bytes >= metal_calm_swap_ceiling(pressure) ||
+        !in.vm.valid || in.swap_growing ||
+        in.vm.swap_used_bytes >= calm_ceiling ||
         (in.total_ram_bytes > 0 &&
          (in.vm.wired_bytes > wired_limit || pinned_or_compressed > growth_pressure_limit));
     if (swap_or_comp_pressure) {
         res.next_growth_samples = 0;
+        res.reason = "vm-pressure";
         return res;
     }
 
-    const size_t growth_delta = target - held;
-    if (in.all_cached || growth_delta < kMetalGrowthMarginBytes ||
+    if (in.all_cached) {
+        res.next_growth_samples = 0;
+        res.reason = "all-cached";
+        return res;
+    }
+
+    // Damped grow target with 512 MiB safety headroom below target so runtime growth never parks on the shrink cliff.
+    const size_t safe_grow_target = target > kMetalGrowHeadroomBytes ? target - kMetalGrowHeadroomBytes : 0;
+    const size_t host_grow_min = kMetalGrowHeadroomBytes + kMetalGrowthMarginBytes;
+    if (safe_grow_target <= held || (safe_grow_target - held) < kMetalGrowthMarginBytes ||
         (in.host_avail_bytes &&
          (*in.host_avail_bytes < res.host_reserve_bytes ||
-          size_t(*in.host_avail_bytes - res.host_reserve_bytes) < kMetalGrowthMarginBytes))) {
+          size_t(*in.host_avail_bytes - res.host_reserve_bytes) < host_grow_min))) {
         res.next_growth_samples = 0;
+        res.reason = "deadband";
         return res;
     }
 
+    const size_t growth_delta = safe_grow_target - held;
+    // <= 24 GiB Macs (eff_small_cap != SIZE_MAX) ALWAYS require 2 calm samples before growing;
+    // 1-sample severe_underfill fast-path is only permitted on > 24 GiB machines.
     const bool static_mid_swap = in.vm.valid && in.vm.swap_used_bytes >= kMetalSwapPressureBytes;
     const bool severe_underfill =
+        (res.eff_small_cap == SIZE_MAX) &&
         !static_mid_swap &&
         growth_delta >= kMetalFastGrowthDeltaBytes &&
         (!in.host_avail_bytes ||
          (*in.host_avail_bytes >= res.host_reserve_bytes &&
-          size_t(*in.host_avail_bytes - res.host_reserve_bytes) >= kMetalFastGrowthDeltaBytes));
+          size_t(*in.host_avail_bytes - res.host_reserve_bytes) >=
+              kMetalFastGrowthDeltaBytes + kMetalGrowHeadroomBytes));
     if (!severe_underfill && (!in.growth_samples || !in.growth_sample_due)) {
         res.next_growth_samples = 1;
+        res.reason = "confirm-sample";
         return res;
     }
     res.next_growth_samples = 0;
     res.action = MetalMindAction::Grow;
+    const size_t step_cap = held > SIZE_MAX - kMetalMaxGrowStepBytes ? SIZE_MAX : held + kMetalMaxGrowStepBytes;
+    res.target_bytes = std::min(safe_grow_target, step_cap);
+    res.reason = "grow-headroom";
     return res;
 }
 
