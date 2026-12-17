@@ -6046,6 +6046,7 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
                 else lin(B.idx_k_proj, xn_, idx_kraw_, n, xq_);
             }
         }
+        bool idx_pool_done = false;
         {
             gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_), true);
             if (tree_verify_ && at) {
@@ -6063,8 +6064,10 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
                 if (tree_verify_ && qsa_ro_kraw_ && S.qsa_ro_idx >= 0) {
                     float* dst = qsa_ro_kraw_ + (size_t) S.qsa_ro_idx * (size_t) PolyTreeSpec::kMaxNodes * (size_t) idx_dim_;
                     copy2(idx_kraw_, dst, n * idx_dim_, nullptr, nullptr, 0, st_);
-                } else {
+                    idx_pool_done = true;
+                } else if (n <= 32 - B.idx_block) {
                     idx_store_pool(B, S, pos, n);
+                    idx_pool_done = true;
                 }
                 if (use_qsa) {
                     if (tree_verify_ && at) {
@@ -6078,6 +6081,9 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
                     idx_q_rope_done = true;
                 }
             }
+        }
+        if (B.idx_block > 0 && !idx_pool_done && !(tree_verify_ && qsa_ro_kraw_ && S.qsa_ro_idx >= 0)) {
+            idx_store_pool(B, S, pos, n);
         }
         k_rope_done = true;
     } else {

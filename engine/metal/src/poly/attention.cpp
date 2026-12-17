@@ -37,9 +37,10 @@ void head_norm_rope(const float* x,int stride,const float* w,float* y,int dim,in
         const uint64_t elems=uint64_t(dim)*heads*rows;
         gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem,8ULL*elems,4ULL*elems});
     }
-    const size_t row_floats=stride?size_t(stride):size_t(heads)*size_t(dim);
-    const size_t x_b=rows>1?4ULL*((size_t(rows-1)*row_floats)+size_t(heads)*size_t(dim)):4ULL*size_t(heads)*size_t(dim);
-    const size_t y_b=4ULL*size_t(rows)*size_t(heads)*size_t(dim);
+    const size_t n_heads=size_t(rows)*size_t(heads);
+    const size_t head_stride=stride?size_t(stride):size_t(dim);
+    const size_t x_b=n_heads>0?4ULL*((n_heads-1)*head_stride+size_t(dim)):0ULL;
+    const size_t y_b=4ULL*n_heads*size_t(dim);
     const gpu::metal::Access modes[6]={gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::W,
                                        gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R};
     const size_t sizes[6]={x_b,4ULL*size_t(dim),y_b,0,0,at?16ULL*size_t(rows):0};
@@ -55,9 +56,10 @@ void head_norm_rope_rows(const float* x,int stride,const float* w,float* y,int d
         const uint64_t elems=uint64_t(dim)*heads*rows;
         gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem,8ULL*elems,4ULL*elems});
     }
-    const size_t row_floats=stride?size_t(stride):size_t(heads)*size_t(dim);
-    const size_t x_b=rows>1?4ULL*((size_t(rows-1)*row_floats)+size_t(heads)*size_t(dim)):4ULL*size_t(heads)*size_t(dim);
-    const size_t y_b=4ULL*size_t(rows)*size_t(heads)*size_t(dim);
+    const size_t n_heads=size_t(rows)*size_t(heads);
+    const size_t head_stride=stride?size_t(stride):size_t(dim);
+    const size_t x_b=n_heads>0?4ULL*((n_heads-1)*head_stride+size_t(dim)):0ULL;
+    const size_t y_b=4ULL*n_heads*size_t(dim);
     const gpu::metal::Access modes[6]={gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::W,
                                        gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R};
     const size_t sizes[6]={x_b,4ULL*size_t(dim),y_b,0,0,turns?16ULL*size_t(rows):0};
