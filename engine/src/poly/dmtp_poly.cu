@@ -1569,13 +1569,13 @@ select_tree_kernel(const float* hp, const float* unary, const int32_t* tok,
             for (int i = 0; i < 6; ++i) out_tree->_pad[i] = 0;
             int next_bslot = 0;
             int is_lin = 1;
-            for (int b = 0; b < 8; ++b) {
+            for (int b = 0; b < PolyTreeSpec::kMaxNodes; ++b) {
                 if (b >= n_nodes) {
                     out_tree->parent[b] = (int8_t) -1;
                     out_tree->depth[b] = (int8_t) 0;
                     out_tree->branch_slot[b] = (int8_t) -1;
                     out_tree->mask[b] = 0u;
-                    for (int d = 0; d < 8; ++d) out_tree->anc[b][d] = 0;
+                    for (int d = 0; d < PolyTreeSpec::kMaxNodes; ++d) out_tree->anc[b][d] = 0;
                     for (int k = 0; k < 3; ++k) out_tree->gdn_anc[b][k] = (int8_t) -1;
                     for (int k = 0; k < 3; ++k) out_tree->ple_anc[b][k] = (int8_t) -1;
                     continue;
@@ -1590,16 +1590,17 @@ select_tree_kernel(const float* hp, const float* unary, const int32_t* tok,
                 out_tree->parent[b] = par;
                 out_tree->depth[b] = dep;
                 if (b > 0 && par != b - 1) is_lin = 0;
-                out_tree->branch_slot[b] = (ch_cnt[r] >= 2) ? (int8_t) (next_bslot++) : (int8_t) -1;
+                out_tree->branch_slot[b] =
+                    (ch_cnt[r] >= 2 && next_bslot < PolyTreeSpec::kMaxBranchSlots) ? (int8_t) (next_bslot++) : (int8_t) -1;
                 if (b == 0) {
                     out_tree->mask[0] = 1u;
                     out_tree->anc[0][0] = 0;
-                    for (int d = 1; d < 8; ++d) out_tree->anc[0][d] = 0;
+                    for (int d = 1; d < PolyTreeSpec::kMaxNodes; ++d) out_tree->anc[0][d] = 0;
                 } else {
                     out_tree->mask[b] = (uint16_t) (out_tree->mask[(int) par] | (1u << b));
                     for (int d = 0; d < dep; ++d) out_tree->anc[b][d] = out_tree->anc[(int) par][d];
                     out_tree->anc[b][(int) dep] = (int8_t) b;
-                    for (int d = dep + 1; d < 8; ++d) out_tree->anc[b][d] = 0;
+                    for (int d = dep + 1; d < PolyTreeSpec::kMaxNodes; ++d) out_tree->anc[b][d] = 0;
                 }
                 out_tree->gdn_anc[b][0] = (dep >= 3) ? out_tree->anc[b][dep - 3] : (int8_t) (dep - 3);
                 out_tree->gdn_anc[b][1] = (dep >= 2) ? out_tree->anc[b][dep - 2] : (int8_t) (dep - 2);
@@ -1608,6 +1609,7 @@ select_tree_kernel(const float* hp, const float* unary, const int32_t* tok,
                 out_tree->ple_anc[b][1] = (dep >= 6) ? out_tree->anc[b][dep - 6] : (int8_t) (dep - 6);
                 out_tree->ple_anc[b][2] = (dep >= 3) ? out_tree->anc[b][dep - 3] : (int8_t) (dep - 3);
             }
+            for (int i = 0; i < 8; ++i) out_tree->_tail[i] = 0;
             out_tree->is_linear = (int8_t) is_lin;
             if (is_lin) {
                 for (int b = 2; b < n_nodes; ++b) out_prob[b - 1] = raw_cond[dfs_to_raw[b]];
@@ -2091,7 +2093,7 @@ struct DmtpDrafter::Impl {
     int32_t* m_out_q_ids = nullptr;
     float* h_out_q_p = nullptr;       // mapped [kMaxDrafts * kTopK] (Leviathan top-16 probs for DMTP rows 0..Dn-1)
     float* m_out_q_p = nullptr;
-    PolyTreeSpec* h_tree = nullptr;   // mapped PolyTreeSpec (160 B)
+    PolyTreeSpec* h_tree = nullptr;   // mapped PolyTreeSpec (448 B)
     PolyTreeSpec* m_tree = nullptr;
     bool tree_on = false;
     float tree_temp = 1.0f;

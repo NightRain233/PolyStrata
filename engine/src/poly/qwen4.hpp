@@ -69,6 +69,7 @@ protected:
         return df2_ ? std::min(opt_.window, df2_->block_size()) : opt_.window;
     }
     bool can_fuse_draft() const override;
+    bool can_fuse_tree_draft() const override;
     bool fuse_draft_after_window(const int32_t* w, int t) override;
     void on_fused_draft_synced() override;
     bool can_draft_extend() const override;
@@ -82,11 +83,21 @@ protected:
     bool ro_verify_active(int t) const override;
     void alloc_ro_verify() override;
     void commit_ro_verify(int n) override;
+    int batch_window_rows_cap() const override;
+    bool ro_step_verify_supported() const override;
+    void ensure_ro_step_verify() override;
+    void commit_ro_step_verify(const int* seqs, const int32_t* tokens, const int* tok_off, const int* counts,
+                               const int64_t* pos0, const int* kept, int n) override;
+    bool supports_batch_df2() const override;
+    bool draft_batch_blocks(const int* seqs, const int32_t* anchors, int n,
+                            int32_t* drafts_out, float* probs_out, int stride, int* counts_out) override;
 #if !defined(STRATA_GPU_SYCL)   // SYCL: no tree verify yet (its kernels have no SYCL code)
     bool tree_verify_supported() const override;
     const PolyTreeSpec* block_tree() const override;
     bool tree_verify_active(int t) const override;
     void prepare_tree_verify(const PolyTreeSpec& tree) override;
+    bool prepare_tree_verify_host_only(const PolyTreeSpec& tree, const void** h_tree_src,
+                                       void** d_tree_dst, int* tree_words) override;
     void commit_ro_verify_tree(int n, const PolyCommitPath& path) override;
 #endif
     void guess_block(int32_t token) override;
@@ -102,6 +113,9 @@ protected:
     void kv_to_host(int64_t pos) override;
     void restore_whole_from_host(int64_t pos);
     void on_before_step(const int* seqs, int n) override;
+    void on_before_step_windows(const int* seqs, int n) override;
+    void on_keep_step(const int* seqs, const int64_t* pos0, const int* tok_off, const int* kept, int n) override;
+    void on_abandon_step() override;
     void on_drop_recordings() override;
     void on_keep_truncate(int64_t new_pos, int kept, int win) override;
     void on_after_keep(int64_t new_pos) override;
@@ -236,7 +250,7 @@ protected:
         return q4_metal_fused_epilogue_enabled() && opt_.metal_optimize && all_layers_moe_combine_ok_ &&
                whole_rec_ && !bell_ && all_cached() && !rows_of_ && !in_step_ && !opt_.dump && !basinkv_on() &&
                snap_bits_ == 0 && !gelu_ && !(situ_beta_ > 0.f) && sh_fo_ != nullptr && sg_ != nullptr &&
-               n >= 1 && n <= 8;
+               n >= 1 && n <= sh_wave_cap_;
 #else
         return whole_rec_ && !bell_ && !rows_of_ && !opt_.dump && n >= 1 && n <= 8;
 #endif
@@ -670,6 +684,7 @@ private:
     float* sh_fo_ = nullptr;
     const void** d_sh_tables_ = nullptr;
     int32_t* d_sh_zero_ids_ = nullptr;
+    int sh_wave_cap_ = 8;
     float *ple_emb_ = nullptr, *ple_k_ = nullptr, *ple_v_ = nullptr, *ple_gated_ = nullptr, *ple_conv_in_ = nullptr;
     float *qkv_gate_ = nullptr, *proj_ = nullptr, *qkv_ = nullptr, *z_ = nullptr;
     float *beta_alpha_ = nullptr, *alpha_ = nullptr, *beta_ = nullptr, *gated_ = nullptr;
@@ -810,6 +825,25 @@ private:
     int64_t df2_synced_pos_ = -1;   ///< Hybrid DFlash2: pos through which owner seq's taps are synced (-1 = stale)
     int64_t df2_warm_tokens_ = 0;   ///< Hybrid DFlash2: contiguous warm context tokens in df2_'s ring
 
+    // Concurrent multi-sequence DFlash2 state (STRATA_POLY_BATCH_DF2, Metal all-cached opt_.batch > 0).
+    struct Df2SeqState {
+        int64_t synced_pos = -1;
+        int64_t warm_tokens = 0;
+        int64_t pending_pos0 = 0;
+        int pending_n = 0;
+        int pending_row_off = 0;
+        bool pending_from_batch = false;
+    };
+    std::vector<Df2SeqState> df2_seqs_;
+    float* df2_batch_landing_ = nullptr;
+    static bool batch_df2_enabled() noexcept;
+    bool batch_df2_active() const;
+    void ensure_df2_seqs();
+    void ensure_df2_slot_for_pos(int s, int64_t pos0);
+    void flush_df2_seq_pending(int s);
+    void flush_df2_all_pending(bool only_solo, bool only_batch);
+    void upload_df2_ring_slot(int s, int64_t pos0, int64_t n);
+
     // Opt-in DMTP speculative drafter (STRATA_POLY_DMTP_DIR, co-loaded with native MTP)
     static constexpr int kDmtpStageRows = 256;
     static constexpr int kDmtpUploadRows = 64;
@@ -887,9 +921,11 @@ private:
 #if !defined(STRATA_GPU_SYCL)   // SYCL: no tree verify yet
     bool tree_en_ = false;
     bool tree_force_ = false;
+    bool tree_auto_ = false;
     float tree_temp_ = 1.0f;
     float tree_decay_ = 0.96f;
     int tree_width_ = 4;
+    int tree_nodes_ = 8;
     int64_t tree_dense_limit_ = 0;
     PolyTreeSpec* d_tree_ = nullptr;
     PolyTreeSpec* h_tree_pin_ = nullptr;

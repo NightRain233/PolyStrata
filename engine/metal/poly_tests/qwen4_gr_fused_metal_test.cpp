@@ -993,9 +993,11 @@ int test_gr_v2_and_guards(std::mt19937& rng, g::Stream s) {
         Buffer dpart(sc.part_floats * 4), dssg(sc.ssg_floats * 4);
 
         p::set_gr_v2_for_test(1);
-        // a) rows = 2 -> must take GR V1 (2 dispatches)
+        // a) rows = 2 with STRATA_METAL_GR_V2_MULTI=0 -> must take GR V1 (2 dispatches);
+        //    with STRATA_METAL_GR_V2_MULTI=1 -> takes GR V2 multi (3 dispatches).
         Buffer dr2(rand_vec(size_t(2) * hc_dim, rng, 0.5f));
         Buffer dmix2(size_t(2) * ne * 4), dinj2(size_t(2) * hc * 4);
+        p::set_gr_v2_multi_for_test(0);
         const uint64_t r2_d0 = g::metal::stats().dispatches;
         const bool ok_r2 = p::q4_gr_fused_read(
             int(GGML_TYPE_Q8_0), dwd.ptr, 0, nullptr, true, int(GGML_TYPE_Q8_0), dwu.ptr,
@@ -1003,10 +1005,23 @@ int test_gr_v2_and_guards(std::mt19937& rng, g::Stream s) {
             dpart.as(), dssg.as(), ne, hc, hc_lr, 2, eps, s);
         const uint64_t r2_d1 = g::metal::stats().dispatches;
         if (!ok_r2 || (r2_d1 - r2_d0) != 2) {
-            std::printf("FAIL gr_v2 guard rows=2: ok=%d dispatches=%llu (want 2)\n",
+            std::printf("FAIL gr_v2 guard rows=2 (multi=0): ok=%d dispatches=%llu (want 2)\n",
                         int(ok_r2), static_cast<unsigned long long>(r2_d1 - r2_d0));
             ++bad;
         }
+        p::set_gr_v2_multi_for_test(1);
+        const uint64_t r2m_d0 = g::metal::stats().dispatches;
+        const bool ok_r2m = p::q4_gr_fused_read(
+            int(GGML_TYPE_Q8_0), dwd.ptr, 0, nullptr, true, int(GGML_TYPE_Q8_0), dwu.ptr,
+            dr2.as(), nullptr, nullptr, dwn.as(), dmix2.as(), nullptr, dinj2.as(),
+            dpart.as(), dssg.as(), ne, hc, hc_lr, 2, eps, s);
+        const uint64_t r2m_d1 = g::metal::stats().dispatches;
+        if (!ok_r2m || (r2m_d1 - r2m_d0) != 3) {
+            std::printf("FAIL gr_v2 guard rows=2 (multi=1): ok=%d dispatches=%llu (want 3)\n",
+                        int(ok_r2m), static_cast<unsigned long long>(r2m_d1 - r2m_d0));
+            ++bad;
+        }
+        p::set_gr_v2_multi_for_test(-1);
 
         // b) rows = 1 with moe_combine != nullptr -> must take GR V1 (2 dispatches) and materialize bo!
         const int n_used = 8;
@@ -1043,8 +1058,402 @@ int test_gr_v2_and_guards(std::mt19937& rng, g::Stream s) {
     }
 
     p::set_gr_v2_for_test(-1);
+    p::set_gr_v2_multi_for_test(-1);
     g::metal::set_optimize(prev_opt);
     std::printf("gr_v2_and_guards: %d failures\n", bad);
+    return bad;
+}
+
+// 6b) Multi-row GR V2 (rows = 2..8, chunked 9..16) parity vs FP64 CPU reference + STRATA_METAL_GR_V2_MULTI=0 rollback.
+int test_gr_v2_multi(std::mt19937& rng, g::Stream s) {
+    int bad = 0;
+    const bool prev_opt = g::metal::optimize();
+    g::metal::set_optimize(true);
+
+    // Inheritance check when STRATA_METAL_GR_V2_MULTI is unset.
+    if (p::metal_detail::parse_optional_bool_env("STRATA_METAL_GR_V2_MULTI") < 0) {
+        p::set_gr_v2_multi_for_test(-1);
+        p::set_gr_v2_for_test(1);
+        if (!p::q4_metal_gr_v2_multi_enabled()) {
+            std::printf("FAIL gr_v2_multi inherit: expected true when gr_v2=1\n");
+            ++bad;
+        }
+        p::set_gr_v2_for_test(0);
+        if (p::q4_metal_gr_v2_multi_enabled()) {
+            std::printf("FAIL gr_v2_multi inherit: expected false when gr_v2=0\n");
+            ++bad;
+        }
+        p::set_gr_v2_for_test(-1);
+    }
+
+    const int hc = 4, hc_lr = 256;
+    const float eps = 1e-6f;
+    struct MrCase {
+        int rows;
+        int n_embd;
+        bool apply;
+        bool has_inject;
+        bool quant_out;
+        bool separate_inj;
+    };
+    const MrCase cases[] = {
+        { 2, 2048, false, false, false, false},
+        { 2, 2048, true,  true,  true,  false},
+        { 3, 2048, true,  true,  true,  true },
+        { 4, 2048, false, true,  true,  false},
+        { 4, 4096, true,  true,  true,  false},
+        { 5, 2048, true,  false, true,  false},
+        { 6, 2048, false, true,  false, false},
+        { 7, 2048, true,  true,  true,  true },
+        { 8, 2048, true,  true,  true,  false},
+        { 8, 2048, false, false, false, false},
+        { 8,  768, true,  true,  true,  false},  // non-512-multiple (256-K staged fallback)
+        { 9, 2048, true,  true,  true,  false},
+        {12, 2048, true,  true,  true,  false},
+        {12, 2048, false, false, false, false},
+        {12,  768, true,  true,  false, true },  // non-512-multiple r16 fallback
+        {16, 2048, true,  true,  true,  true },
+        {16, 4096, true,  true,  true,  false},
+    };
+
+    for (const auto& c : cases) {
+        const int hc_dim = hc * c.n_embd;
+        const int down_rows = (c.has_inject && !c.separate_inj) ? (hc_lr + hc) : hc_lr;
+        auto wd = make_weight(int(GGML_TYPE_Q8_0), hc_dim, down_rows, rng);
+        WeightMat wi;
+        if (c.has_inject && c.separate_inj) wi = make_weight(int(GGML_TYPE_Q8_0), hc_dim, hc, rng);
+        auto wu = make_weight(int(GGML_TYPE_Q8_0), hc_lr, hc_dim, rng);
+        auto r0 = rand_vec(size_t(c.rows) * hc_dim, rng, 0.8f);
+        auto bo = rand_vec(size_t(c.rows) * c.n_embd, rng, 0.5f);
+        auto pinj = rand_vec(size_t(c.rows) * hc, rng, 1.1f);
+        auto wn = rand_vec(size_t(hc_dim), rng, 0.25f);
+        for (float& v : wn) v += 1.0f;
+
+        std::vector<float> r_ref, inj_ref, mix_ref;
+        run_fp64_ref(r0, bo, pinj, wn, wd.fp32, wi.fp32, wu.fp32,
+                     c.apply, c.has_inject, c.separate_inj, c.n_embd, hc, hc_lr, c.rows, eps,
+                     r_ref, inj_ref, mix_ref);
+
+        const auto sc = p::q4_gr_fused_scratch_size(c.n_embd, hc, hc_lr, 8);
+        Buffer dwd(wd.raw.size()), dwu(wu.raw.size()), dwi(std::max<size_t>(wi.raw.size(), 64));
+        dwd.put(wd.raw.data(), wd.raw.size());
+        dwu.put(wu.raw.data(), wu.raw.size());
+        if (!wi.raw.empty()) dwi.put(wi.raw.data(), wi.raw.size());
+        Buffer dbo(bo), dpinj(pinj), dwn(wn), dpart(sc.part_floats * 4), dssg(sc.ssg_floats * 4);
+
+        const size_t xq_b = k::native_q8_1_bytes(c.n_embd, c.rows);
+        Buffer dr(r0), dmix(size_t(c.rows) * c.n_embd * 4), dinj(size_t(c.rows) * hc * 4);
+        Buffer dxq(xq_b), dxq_ref(xq_b);
+
+        p::set_gr_r16_for_test(1);
+        p::set_gr_v2_for_test(1);
+        p::set_gr_v2_multi_for_test(1);
+        const uint64_t d0 = g::metal::stats().dispatches;
+        const bool ok = p::q4_gr_fused_read(
+            int(GGML_TYPE_Q8_0), dwd.ptr, c.separate_inj ? int(GGML_TYPE_Q8_0) : 0,
+            c.separate_inj ? dwi.ptr : nullptr, c.has_inject, int(GGML_TYPE_Q8_0), dwu.ptr,
+            dr.as(), c.apply ? dbo.as() : nullptr, c.apply ? dpinj.as() : nullptr, dwn.as(),
+            dmix.as(), c.quant_out ? dxq.ptr : nullptr, c.has_inject ? dinj.as() : nullptr,
+            dpart.as(), dssg.as(), c.n_embd, hc, hc_lr, c.rows, eps, s);
+        const uint64_t d1 = g::metal::stats().dispatches;
+        if (c.quant_out && ok) k::native_quantize_q8_1(dmix.as(), dxq_ref.ptr, c.n_embd, c.rows, s);
+        ck(g::stream_synchronize(s));
+
+        const uint64_t want_disp = 3u;
+        char lbl[128];
+        std::snprintf(lbl, sizeof(lbl), "gr_v2_multi r=%d ne=%d a=%d inj=%d q=%d sep=%d",
+                      c.rows, c.n_embd, int(c.apply), int(c.has_inject), int(c.quant_out), int(c.separate_inj));
+        if (!ok || (d1 - d0) != want_disp) {
+            std::printf("FAIL %s: ok=%d dispatches=%llu (want %llu)\n",
+                        lbl, int(ok), static_cast<unsigned long long>(d1 - d0),
+                        static_cast<unsigned long long>(want_disp));
+            ++bad;
+            continue;
+        }
+        auto got_r = dr.read(r_ref.size());
+        auto got_m = dmix.read(mix_ref.size());
+        const float mix_tol = (c.rows <= 4) ? 1e-4f : 2e-3f;
+        const float inj_tol = (c.rows <= 4) ? 1e-4f : 3e-3f;
+        bad += compare(got_r, r_ref, (std::string(lbl) + " [r]").c_str(), 1e-4f);
+        bad += compare(got_m, mix_ref, (std::string(lbl) + " [mix]").c_str(), mix_tol);
+        if (c.has_inject) {
+            bad += compare(dinj.read(inj_ref.size()), inj_ref, (std::string(lbl) + " [inj]").c_str(), inj_tol);
+        }
+        if (c.quant_out) {
+            bad += check_out_xq(dxq, dxq_ref, got_m, mix_ref, c.n_embd, c.rows, lbl, mix_tol);
+        }
+    }
+    p::set_gr_r16_for_test(-1);
+
+    // Verify STRATA_METAL_GR_V2_MULTI=0 rollback cleanly falls back on rows=4 and rows=8.
+    for (int rows : {4, 8}) {
+        const int ne = 2048, hc_dim = hc * ne;
+        auto wd = make_weight(int(GGML_TYPE_Q8_0), hc_dim, hc_lr + hc, rng);
+        auto wu = make_weight(int(GGML_TYPE_Q8_0), hc_lr, hc_dim, rng);
+        auto r0 = rand_vec(size_t(rows) * hc_dim, rng, 0.8f);
+        auto wn = rand_vec(size_t(hc_dim), rng, 0.25f);
+        for (float& v : wn) v += 1.0f;
+        std::vector<float> r_ref, inj_ref, mix_ref;
+        run_fp64_ref(r0, {}, {}, wn, wd.fp32, {}, wu.fp32, false, true, false, ne, hc, hc_lr, rows, eps,
+                     r_ref, inj_ref, mix_ref);
+        const auto sc = p::q4_gr_fused_scratch_size(ne, hc, hc_lr, 8);
+        Buffer dwd(wd.raw.size()), dwu(wu.raw.size());
+        dwd.put(wd.raw.data(), wd.raw.size());
+        dwu.put(wu.raw.data(), wu.raw.size());
+        Buffer dr(r0), dwn(wn), dmix(size_t(rows) * ne * 4), dinj(size_t(rows) * hc * 4);
+        Buffer dpart(sc.part_floats * 4), dssg(sc.ssg_floats * 4);
+
+        p::set_gr_v2_for_test(1);
+        p::set_gr_v2_multi_for_test(0);
+        const bool ok_fb = p::q4_gr_fused_read(
+            int(GGML_TYPE_Q8_0), dwd.ptr, 0, nullptr, true, int(GGML_TYPE_Q8_0), dwu.ptr,
+            dr.as(), nullptr, nullptr, dwn.as(), dmix.as(), nullptr, dinj.as(),
+            dpart.as(), dssg.as(), ne, hc, hc_lr, rows, eps, s);
+        ck(g::stream_synchronize(s));
+        char lbl[64];
+        std::snprintf(lbl, sizeof(lbl), "gr_v2_multi=0 rollback r=%d [mix]", rows);
+        if (!ok_fb) {
+            std::printf("FAIL %s: returned false\n", lbl);
+            ++bad;
+        } else {
+            bad += compare(dmix.read(mix_ref.size()), mix_ref, lbl, 2e-3f);
+        }
+    }
+
+    p::set_gr_r16_for_test(-1);
+    p::set_gr_v2_multi_for_test(-1);
+    p::set_gr_v2_for_test(-1);
+    g::metal::set_optimize(prev_opt);
+    std::printf("gr_v2_multi: %d failures\n", bad);
+    return bad;
+}
+
+// 6c) Zero-barrier direct multi-row Q8_0 GEMV (STRATA_METAL_Q8_MR_DIRECT) parity for native_mmvq & native_mmvq_many_rows.
+int test_q8_mr_direct_parity(std::mt19937& rng, g::Stream s) {
+    int bad = 0;
+    const bool prev_opt = g::metal::optimize();
+    g::metal::set_optimize(true);
+
+    // Helper: CPU FP64 dot against exact Q8_1 quantized input bytes (matches kernel math to FP32 rounding).
+    auto cpu_q8_ref = [](const std::vector<float>& w_fp32, const std::vector<uint8_t>& x_q8,
+                         int ni, int no, int rows) {
+        const int nb = ni / 32;
+        const size_t xrow_b = size_t(nb) * 36u;
+        std::vector<float> x_dq(size_t(rows) * size_t(ni), 0.0f);
+        for (int r = 0; r < rows; ++r) {
+            for (int b = 0; b < nb; ++b) {
+                const uint8_t* blk = x_q8.data() + size_t(r) * xrow_b + size_t(b) * 36u;
+                uint16_t dh = 0;
+                std::memcpy(&dh, blk, 2);
+                const float dx = ggml_fp16_to_fp32(dh);
+                const int8_t* qs = reinterpret_cast<const int8_t*>(blk + 4);
+                for (int i = 0; i < 32; ++i) x_dq[size_t(r) * size_t(ni) + size_t(b) * 32u + size_t(i)] = dx * float(qs[i]);
+            }
+        }
+        std::vector<float> out(size_t(rows) * size_t(no), 0.0f);
+        for (int r = 0; r < rows; ++r) {
+            for (int o = 0; o < no; ++o) {
+                double acc = 0.0;
+                const float* wr = w_fp32.data() + size_t(o) * size_t(ni);
+                const float* xr = x_dq.data() + size_t(r) * size_t(ni);
+                for (int i = 0; i < ni; ++i) acc += double(wr[i]) * double(xr[i]);
+                out[size_t(r) * size_t(no) + size_t(o)] = float(acc);
+            }
+        }
+        return out;
+    };
+
+    // Dense kind==0 sweep across ni={512, 2048, 4096}, no={512, 517, 1024, 2048, 12288}, rows={2..8}.
+    struct Shape { int ni, no; };
+    const Shape shapes[] = {
+        {512, 512}, {512, 517}, {512, 2048}, {512, 12288},
+        {2048, 512}, {2048, 1024}, {2048, 2048}, {2048, 12288},
+        {4096, 1024}, {4096, 2048},
+    };
+    for (const auto& sh : shapes) {
+        auto w = make_weight(int(GGML_TYPE_Q8_0), sh.ni, sh.no, rng, 0.08f);
+        Buffer dw(w.raw.size());
+        dw.put(w.raw.data(), w.raw.size());
+        const int test_rows_wide[] = {2, 4, 5, 8};
+        const int test_rows_all[] = {2, 3, 4, 5, 6, 7, 8};
+        const bool all_r = (sh.no <= 2048 && sh.ni <= 2048);
+        const int* rlist = all_r ? test_rows_all : test_rows_wide;
+        const int rcnt = all_r ? 7 : 4;
+        for (int ri = 0; ri < rcnt; ++ri) {
+            const int rows = rlist[ri];
+            auto x = rand_vec(size_t(rows) * size_t(sh.ni), rng, 0.6f);
+            const size_t xq_b = k::native_q8_1_bytes(sh.ni, rows);
+            Buffer dx(x), dxq(xq_b);
+            k::native_quantize_q8_1(dx.as(), dxq.ptr, sh.ni, rows, s);
+            Buffer dy_dir(size_t(rows) * size_t(sh.no) * 4), dy_fb(size_t(rows) * size_t(sh.no) * 4);
+
+            p::metal_detail::set_m5_decode_for_test(1);
+            p::metal_detail::set_q8_mr_direct_for_test(1);
+            k::native_mmvq(int(GGML_TYPE_Q8_0), dw.ptr, dxq.ptr, dy_dir.as(), sh.ni, sh.no, rows, s);
+            p::metal_detail::set_m5_decode_for_test(0);
+            p::metal_detail::set_q8_mr_direct_for_test(0);
+            k::native_mmvq(int(GGML_TYPE_Q8_0), dw.ptr, dxq.ptr, dy_fb.as(), sh.ni, sh.no, rows, s);
+            ck(g::stream_synchronize(s));
+
+            auto x_q8_host = dxq.read<uint8_t>(xq_b);
+            auto ref = cpu_q8_ref(w.fp32, x_q8_host, sh.ni, sh.no, rows);
+            auto got_dir = dy_dir.read(ref.size());
+            auto got_fb = dy_fb.read(ref.size());
+            char lbl[96];
+            std::snprintf(lbl, sizeof(lbl), "q8_mr_%s %dx%d r=%d",
+                          rows <= 4 ? "direct" : "mma", sh.ni, sh.no, rows);
+            bad += compare(got_dir, ref, (std::string(lbl) + " [vs cpu]").c_str(), 1e-3f);
+            bad += compare(got_dir, got_fb, (std::string(lbl) + " [vs fb]").c_str(), 1e-3f);
+        }
+    }
+
+    // Heterogeneous native_mmvq_many_rows (kind==9): both same_x (hits mma256_8/16 on rows 5..8) and distinct x.
+    struct ManyCase {
+        int ni;
+        std::vector<int> nos;
+        bool distinct_x;
+    };
+    const ManyCase mcases[] = {
+        {512,  {512, 512},           false},
+        {512,  {517, 333, 1024},     true },
+        {2048, {512, 512},           false},
+        {2048, {1024, 512, 512},     true },
+        {2048, {2048, 1024, 1024},   false},
+    };
+    for (const auto& mc : mcases) {
+        const int cnt = int(mc.nos.size());
+        std::vector<WeightMat> ws;
+        std::vector<std::unique_ptr<Buffer>> dws;
+        for (int j = 0; j < cnt; ++j) {
+            ws.push_back(make_weight(int(GGML_TYPE_Q8_0), mc.ni, mc.nos[size_t(j)], rng, 0.08f));
+            dws.push_back(std::make_unique<Buffer>(ws.back().raw.size()));
+            dws.back()->put(ws.back().raw.data(), ws.back().raw.size());
+        }
+        for (int rows : {2, 4, 5, 8}) {
+            const int nx = mc.distinct_x ? cnt : 1;
+            const size_t xq_b = k::native_q8_1_bytes(mc.ni, rows);
+            std::vector<std::unique_ptr<Buffer>> dxqs;
+            std::vector<std::vector<uint8_t>> xq_hosts;
+            for (int xi = 0; xi < nx; ++xi) {
+                auto x = rand_vec(size_t(rows) * size_t(mc.ni), rng, 0.6f);
+                Buffer dx(x);
+                dxqs.push_back(std::make_unique<Buffer>(xq_b));
+                k::native_quantize_q8_1(dx.as(), dxqs.back()->ptr, mc.ni, rows, s);
+            }
+            std::vector<std::unique_ptr<Buffer>> dys_dir, dys_fb;
+            k::NativeMmvqMany m_dir{}, m_fb{};
+            m_dir.count = cnt;
+            m_fb.count = cnt;
+            for (int j = 0; j < cnt; ++j) {
+                const int noj = mc.nos[size_t(j)];
+                dys_dir.push_back(std::make_unique<Buffer>(size_t(rows) * size_t(noj) * 4));
+                dys_fb.push_back(std::make_unique<Buffer>(size_t(rows) * size_t(noj) * 4));
+                const int xi = mc.distinct_x ? j : 0;
+                m_dir.w[j] = dws[size_t(j)]->ptr;
+                m_dir.x_q8_1[j] = dxqs[size_t(xi)]->ptr;
+                m_dir.y[j] = dys_dir.back()->as();
+                m_dir.n_out[j] = noj;
+                m_fb.w[j] = dws[size_t(j)]->ptr;
+                m_fb.x_q8_1[j] = dxqs[size_t(xi)]->ptr;
+                m_fb.y[j] = dys_fb.back()->as();
+                m_fb.n_out[j] = noj;
+            }
+            p::metal_detail::set_m5_decode_for_test(1);
+            p::metal_detail::set_q8_mr_direct_for_test(1);
+            k::native_mmvq_many_rows(int(GGML_TYPE_Q8_0), m_dir, mc.ni, rows, s);
+            p::metal_detail::set_m5_decode_for_test(0);
+            p::metal_detail::set_q8_mr_direct_for_test(0);
+            k::native_mmvq_many_rows(int(GGML_TYPE_Q8_0), m_fb, mc.ni, rows, s);
+            ck(g::stream_synchronize(s));
+
+            for (int xi = 0; xi < nx; ++xi) xq_hosts.push_back(dxqs[size_t(xi)]->read<uint8_t>(xq_b));
+            for (int j = 0; j < cnt; ++j) {
+                const int xi = mc.distinct_x ? j : 0;
+                auto ref = cpu_q8_ref(ws[size_t(j)].fp32, xq_hosts[size_t(xi)], mc.ni, mc.nos[size_t(j)], rows);
+                auto gd = dys_dir[size_t(j)]->read(ref.size());
+                auto gf = dys_fb[size_t(j)]->read(ref.size());
+                char lbl[96];
+                std::snprintf(lbl, sizeof(lbl), "q8_mr_many ni=%d dx=%d j=%d no=%d r=%d",
+                              mc.ni, int(mc.distinct_x), j, mc.nos[size_t(j)], rows);
+                bad += compare(gd, ref, (std::string(lbl) + " [vs cpu]").c_str(), 1e-3f);
+                bad += compare(gd, gf, (std::string(lbl) + " [vs fb]").c_str(), 1e-3f);
+            }
+        }
+    }
+
+    p::metal_detail::set_q8_mr_direct_for_test(-1);
+    p::metal_detail::set_m5_decode_for_test(-1);
+    g::metal::set_optimize(prev_opt);
+    std::printf("q8_mr_direct_parity: %d failures\n", bad);
+    return bad;
+}
+
+// 6d) Multi-row q4_router_plus_shgate parity (rows = 1, 2, 4, 8; BF16 & F32 w_gate; aligned & odd n_embd).
+int test_router_plus_shgate_mr(std::mt19937& rng, g::Stream s) {
+    int bad = 0;
+    const int n_expert = 32;
+    auto f32_to_bf16 = [](float f) -> uint16_t {
+        uint32_t u = 0;
+        std::memcpy(&u, &f, 4);
+        return uint16_t((u + (0x7fffu + ((u >> 16) & 1u))) >> 16);
+    };
+    auto bf16_to_f32 = [](uint16_t b) -> float {
+        uint32_t u = uint32_t(b) << 16;
+        float f = 0.0f;
+        std::memcpy(&f, &u, 4);
+        return f;
+    };
+
+    for (int n_embd : {2048, 259}) {
+        auto wg_f32 = rand_vec(size_t(n_expert) * size_t(n_embd), rng, 0.25f);
+        std::vector<uint16_t> wg_bf16(wg_f32.size());
+        std::vector<float> wg_bf16_ref(wg_f32.size());
+        for (size_t i = 0; i < wg_f32.size(); ++i) {
+            wg_bf16[i] = f32_to_bf16(wg_f32[i]);
+            wg_bf16_ref[i] = bf16_to_f32(wg_bf16[i]);
+        }
+        auto wsh = rand_vec(size_t(n_embd), rng, 0.3f);
+        Buffer dwg_f32(wg_f32), dwsh(wsh);
+        Buffer dwg_bf16(wg_bf16.size() * sizeof(uint16_t));
+        dwg_bf16.put(wg_bf16.data(), wg_bf16.size() * sizeof(uint16_t));
+
+        for (bool is_bf16 : {false, true}) {
+            const auto& w_ref = is_bf16 ? wg_bf16_ref : wg_f32;
+            const void* dw_ptr = is_bf16 ? dwg_bf16.ptr : dwg_f32.ptr;
+            for (int rows : {1, 2, 4, 8}) {
+                auto xn = rand_vec(size_t(rows) * size_t(n_embd), rng, 0.7f);
+                Buffer dxn(xn), drl(size_t(rows) * size_t(n_expert) * 4), dsg(size_t(rows) * 4);
+
+                p::q4_router_plus_shgate(dw_ptr, is_bf16, dwsh.as(), dxn.as(), drl.as(), dsg.as(),
+                                         n_embd, n_expert, rows, s);
+                ck(g::stream_synchronize(s));
+
+                std::vector<float> rl_ref(size_t(rows) * size_t(n_expert), 0.0f);
+                std::vector<float> sg_ref(size_t(rows), 0.0f);
+                for (int t = 0; t < rows; ++t) {
+                    double sh_acc = 0.0;
+                    for (int i = 0; i < n_embd; ++i) {
+                        sh_acc += double(wsh[size_t(i)]) * double(xn[size_t(t) * size_t(n_embd) + size_t(i)]);
+                    }
+                    sg_ref[size_t(t)] = float(sh_acc);
+                    for (int o = 0; o < n_expert; ++o) {
+                        double acc = 0.0;
+                        for (int i = 0; i < n_embd; ++i) {
+                            acc += double(w_ref[size_t(o) * size_t(n_embd) + size_t(i)]) *
+                                   double(xn[size_t(t) * size_t(n_embd) + size_t(i)]);
+                        }
+                        rl_ref[size_t(t) * size_t(n_expert) + size_t(o)] = float(acc);
+                    }
+                }
+                char lbl[96];
+                std::snprintf(lbl, sizeof(lbl), "router_shgate ne=%d %s r=%d",
+                              n_embd, is_bf16 ? "bf16" : "f32", rows);
+                bad += compare(drl.read(rl_ref.size()), rl_ref, (std::string(lbl) + " [rl]").c_str(), 1e-4f);
+                bad += compare(dsg.read(sg_ref.size()), sg_ref, (std::string(lbl) + " [sg]").c_str(), 1e-4f);
+            }
+        }
+    }
+    std::printf("router_plus_shgate_mr: %d failures\n", bad);
     return bad;
 }
 
@@ -1584,8 +1993,11 @@ int main(int argc, char** argv) {
     // 5) High-dynamic-range outlier activation parity & extreme |xn| > 70000 finiteness tests
     bad += test_outliers(rng, s);
 
-    // 6) Round 2 GR V2 (rows == 1) parity & guards, multi-stream scratch isolation, Q8_DECODE_V2, poly_route_32_8
+    // 6) Round 2 GR V2 (rows == 1 & multi-row 2..16), Q8_MR_DIRECT, router_plus_shgate MR, multi-stream scratch, Q8_DECODE_V2, poly_route_32_8
     bad += test_gr_v2_and_guards(rng, s);
+    bad += test_gr_v2_multi(rng, s);
+    bad += test_q8_mr_direct_parity(rng, s);
+    bad += test_router_plus_shgate_mr(rng, s);
     bad += test_gr_multistream_scratch(rng);
     bad += test_q8_decode_v2(rng, s);
     bad += test_route_32_8_fast_topk(rng, s);

@@ -214,11 +214,7 @@ public:
         for (int i = 0; i < n; ++i) last_p_[i] = p[i];
         last_n_ = n;
         if (n <= 0) return 0;
-        static const bool force_max = [] {
-            const char* v = std::getenv("STRATA_POLY_DCUT_FORCE_MAX");
-            return v && v[0] == '1';
-        }();
-        if (force_max) return n;
+        if (dcut_force_max()) return n;
 
         // Estimate marginal verify cost per extra token from fresh measured latencies
         const double step = fixed_ ? (0.25 * one_) : estimate_step_ms(n + 1);
@@ -382,6 +378,17 @@ public:
         return on;
     }
 
+    static bool dcut_force_max() {
+        static const bool force_max = [] {
+            const char* v = std::getenv("STRATA_POLY_DCUT_FORCE_MAX");
+            return v && v[0] == '1';
+        }();
+        return force_max;
+    }
+
+    void set_all_cached(bool on) noexcept { all_cached_ = on; }
+    bool all_cached() const noexcept { return all_cached_; }
+
     /// The round is over: a window of t tokens wrote `wrote` of them in `ms`.  Returns the time as it counts,
     /// which is the policy's too: none for a round that recorded launches, which took many rounds' time.
     /// `fused`: true when the window also ran the next round's draft block inside the same GPU sync.
@@ -422,14 +429,15 @@ private:
             }
         if (hi >= 2 && one_ > 0.0) {
             const double slope = (ms_[hi] - one_) / double(hi - 1);
-            static const double min_slope = [] {
+            static const double env_min_slope = [] {
                 const char* v = std::getenv("STRATA_POLY_DCUT_MIN_SLOPE");
                 if (v && *v) {
                     const double x = std::atof(v);
                     if (x > 0.0 && x < 0.9) return x;
                 }
-                return 0.16;
+                return -1.0;
             }();
+            const double min_slope = (env_min_slope > 0.0) ? env_min_slope : 0.16;
             return std::clamp(slope, min_slope * one_, 0.95 * one_);
         }
         return 0.25 * one_;
@@ -445,6 +453,7 @@ private:
     double ask_ms_ = 0.0, prev_ask_ms_ = 0.0;        // what one guess (or block) takes
     long long asked_at_ = 0, prev_asked_at_ = 0;
     bool measured_ = false;                          // some round's time is known: asking can be weighed against it
+    bool all_cached_ = false;                        // all routed experts fit in VRAM (enables full-VRAM D-Cut priors)
     // online per-position calibration for AngelSpec D-cut
     double pred_sum_[kMaxD] = {};
     double acc_sum_[kMaxD] = {};

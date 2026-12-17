@@ -270,6 +270,21 @@ kernel void df2_host_embed_fill(constant Df2Args& a [[buffer(0)]], uint i [[thre
     for (int r = 1; r < rows; ++r) out[ulong(r) * ulong(n_embd) + ulong(i)] = mv;
 }
 
+kernel void df2_host_embed_fill_batch(constant Df2Args& a [[buffer(0)]], uint2 tg [[threadgroup_position_in_grid]],
+                                      uint tid [[thread_index_in_threadgroup]]) {
+    const int n_embd = a.n[0], blk_sz = a.n[1];
+    const int i = int(tg.x) * 256 + int(tid);
+    const int s = int(tg.y);
+    if (i >= n_embd) return;
+    device const float* anchors = static_cast<device const float*>(a.p[0]);
+    device const float* mask = static_cast<device const float*>(a.p[1]);
+    device float* out = static_cast<device float*>(a.p[2]);
+    const ulong base_row = ulong(s) * ulong(blk_sz);
+    out[base_row * ulong(n_embd) + ulong(i)] = anchors[ulong(s) * ulong(n_embd) + ulong(i)];
+    const float mv = mask[i];
+    for (int r = 1; r < blk_sz; ++r) out[(base_row + ulong(r)) * ulong(n_embd) + ulong(i)] = mv;
+}
+
 kernel void df2_copy_i32(constant Df2Args& a [[buffer(0)]], uint i [[thread_position_in_grid]]) {
     if (int(i) < a.n[0]) static_cast<device int*>(a.p[0])[i] = static_cast<device const int*>(a.p[1])[i];
 }
@@ -360,9 +375,10 @@ kernel void df2_rms_quant(constant Df2Args& a [[buffer(0)]], uint col [[threadgr
 
 kernel void df2_conv_quant(constant Df2Args& a [[buffer(0)]], uint2 tg [[threadgroup_position_in_grid]],
                            uint tid [[thread_index_in_threadgroup]]) {
-    const int H = a.n[0], group = a.n[1], dyn_stride = a.n[2];
+    const int H = a.n[0], group = a.n[1], dyn_stride = a.n[2], blk_sz = a.n[3];
     const int blk = int(tg.x) * 8 + int(tid >> 5u);
     const int b = int(tg.y);
+    const int lb = (blk_sz > 0) ? (b % blk_sz) : b;
     const uint lane = tid & 31u;
     if (blk * 32 >= H) return;
     const int c = blk * 32 + int(lane);
@@ -376,7 +392,7 @@ kernel void df2_conv_quant(constant Df2Args& a [[buffer(0)]], uint2 tg [[threadg
 
     float acc = 0.0f;
     for (int o = 0; o < 2; ++o) {
-        if (b - o < 0) continue;
+        if (lb - o < 0) continue;
         const float k = base[o * H + c] + dyn[ulong(b) * ulong(dyn_stride) + ulong(o * groups + c / group)];
         acc = fma(k, x[ulong(b - o) * ulong(H) + ulong(c)], acc);
     }
@@ -389,7 +405,8 @@ kernel void df2_conv_rms_quant(constant Df2Args& a [[buffer(0)]], uint b_u [[thr
                                uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float red[8];
     const int b = int(b_u);
-    const int H = a.n[0], group = a.n[1], dyn_stride = a.n[2];
+    const int H = a.n[0], group = a.n[1], dyn_stride = a.n[2], blk_sz = a.n[3];
+    const int lb = (blk_sz > 0) ? (b % blk_sz) : b;
     const float eps = a.f[0];
     const int groups = H / group, nb = H >> 5;
     const uint warp = tid >> 5u, lane = tid & 31u;
@@ -412,7 +429,7 @@ kernel void df2_conv_rms_quant(constant Df2Args& a [[buffer(0)]], uint b_u [[thr
             const int c = blk * 32 + int(lane);
             float acc = 0.0f;
             for (int o = 0; o < 2; ++o) {
-                if (b - o < 0) continue;
+                if (lb - o < 0) continue;
                 const float k = base[o * H + c] + dyn[ulong(b) * ulong(dyn_stride) + ulong(o * groups + c / group)];
                 acc = fma(k, x[ulong(b - o) * ulong(H) + ulong(c)], acc);
             }
@@ -735,17 +752,14 @@ kernel void df2_gemm_q8(constant Df2Args& a [[buffer(0)]], uint grp [[threadgrou
         const int blk = start >> 5;
         const float dw = float(wd[blk]);
         const uint4 wu = *reinterpret_cast<device const uint4*>(wq + start);
-        const short4 w0 = short4(as_type<char4>(wu.x)), w1 = short4(as_type<char4>(wu.y));
-        const short4 w2 = short4(as_type<char4>(wu.z)), w3 = short4(as_type<char4>(wu.w));
+        const float4 w0 = float4(as_type<char4>(wu.x)), w1 = float4(as_type<char4>(wu.y));
+        const float4 w2 = float4(as_type<char4>(wu.z)), w3 = float4(as_type<char4>(wu.w));
         for (int c = 0; c < 8; ++c) {
             if (c >= ncols) break;
             const float dx = xd[ulong(c) * ulong(nb) + ulong(blk)];
             const uint4 xu = *reinterpret_cast<device const uint4*>(xq + ulong(c) * ulong(n_in) + ulong(start));
-            const int4 p = int4(w0 * short4(as_type<char4>(xu.x)))
-                         + int4(w1 * short4(as_type<char4>(xu.y)))
-                         + int4(w2 * short4(as_type<char4>(xu.z)))
-                         + int4(w3 * short4(as_type<char4>(xu.w)));
-            const float s = float((p.x + p.y) + (p.z + p.w));
+            const float s = (dot(w0, float4(as_type<char4>(xu.x))) + dot(w1, float4(as_type<char4>(xu.y))))
+                          + (dot(w2, float4(as_type<char4>(xu.z))) + dot(w3, float4(as_type<char4>(xu.w))));
             acc[c] = fma(dw * dx, s, acc[c]);
         }
     }
@@ -877,12 +891,12 @@ kernel void df2_gemm_q8_k4(constant Df2Args& a [[buffer(0)]], uint grp [[threadg
 }
 
 // 256-K tiled lossless simdgroup_half8x8 -> simdgroup_float8x8 MMA for planar Q8_0
-// (1..3 fused segments, 4..8 cols, n_in % 256 == 0, every segment n_out % 8 == 0).
-template<int NSG, int NT>
+// (1..3 fused segments, 4..8*RT cols, n_in % 256 == 0, every segment n_out % 8 == 0).
+template<int NSG, int NT, int RT = 1>
 kernel void df2_gemm_q8_mma_t(constant Df2Args& a [[buffer(0)]], uint grp [[threadgroup_position_in_grid]],
                               uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup half  sx[8][264];
-    threadgroup float sdx[8][8];
+    threadgroup half  sx[RT * 8][264];
+    threadgroup float sdx[8][RT * 8];
 
     const uint sg = tid >> 5u, lane = tid & 31u;
     const uint qid = lane >> 2u;
@@ -931,14 +945,17 @@ kernel void df2_gemm_q8_mma_t(constant Df2Args& a [[buffer(0)]], uint grp [[thre
         }
     }
 
-    for (uint t = uint(ncols); t < 8u; ++t) {
+    for (uint t = uint(ncols); t < uint(RT * 8); ++t) {
         for (uint k = tid; k < 256u; k += uint(NSG * 32)) sx[t][k] = half(0);
         if (tid < 8u) sdx[tid][t] = 0.0f;
     }
 
-    float acc0[NT], acc1[NT];
+    float acc0[RT][NT], acc1[RT][NT];
 #pragma clang loop unroll(full)
-    for (int nt = 0; nt < NT; ++nt) { acc0[nt] = 0.0f; acc1[nt] = 0.0f; }
+    for (int rt = 0; rt < RT; ++rt) {
+#pragma clang loop unroll(full)
+        for (int nt = 0; nt < NT; ++nt) { acc0[rt][nt] = 0.0f; acc1[rt][nt] = 0.0f; }
+    }
 
     const uint total_blks = uint(ncols) * 8u;
     const uint blks_per_iter = uint(NSG * 4);
@@ -960,12 +977,17 @@ kernel void df2_gemm_q8_mma_t(constant Df2Args& a [[buffer(0)]], uint grp [[thre
 #pragma clang loop unroll(full)
             for (int sub = 0; sub < 8; ++sub) {
                 const uint kbase = uint(sub * 32);
-                simdgroup_half8x8 B0, B1, B2, B3;
-                simdgroup_load(B0, &sx[0][kbase + 0u],  264, ulong2(0, 0), true);
-                simdgroup_load(B1, &sx[0][kbase + 8u],  264, ulong2(0, 0), true);
-                simdgroup_load(B2, &sx[0][kbase + 16u], 264, ulong2(0, 0), true);
-                simdgroup_load(B3, &sx[0][kbase + 24u], 264, ulong2(0, 0), true);
-                const float dx0 = sdx[sub][fn], dx1 = sdx[sub][fn + 1u];
+                simdgroup_half8x8 B0[RT], B1[RT], B2[RT], B3[RT];
+                float dx0[RT], dx1[RT];
+#pragma clang loop unroll(full)
+                for (int rt = 0; rt < RT; ++rt) {
+                    simdgroup_load(B0[rt], &sx[rt * 8][kbase + 0u],  264, ulong2(0, 0), true);
+                    simdgroup_load(B1[rt], &sx[rt * 8][kbase + 8u],  264, ulong2(0, 0), true);
+                    simdgroup_load(B2[rt], &sx[rt * 8][kbase + 16u], 264, ulong2(0, 0), true);
+                    simdgroup_load(B3[rt], &sx[rt * 8][kbase + 24u], 264, ulong2(0, 0), true);
+                    dx0[rt] = sdx[sub][uint(rt * 8) + fn];
+                    dx1[rt] = sdx[sub][uint(rt * 8) + fn + 1u];
+                }
                 const int blk = ib * 8 + sub;
 #pragma clang loop unroll(full)
                 for (int nt = 0; nt < NT; ++nt) {
@@ -976,14 +998,17 @@ kernel void df2_gemm_q8_mma_t(constant Df2Args& a [[buffer(0)]], uint grp [[thre
                     simdgroup_half8x8 A0, A1, A2, A3;
                     df2_set_sg_h2(A0, h0.xy); df2_set_sg_h2(A1, h0.zw);
                     df2_set_sg_h2(A2, h1.xy); df2_set_sg_h2(A3, h1.zw);
-                    simdgroup_float8x8 C;
-                    simdgroup_multiply(C, A0, B0);
-                    simdgroup_multiply_accumulate(C, A1, B1, C);
-                    simdgroup_multiply_accumulate(C, A2, B2, C);
-                    simdgroup_multiply_accumulate(C, A3, B3, C);
                     const float dw = float(wd_row[nt][blk]);
-                    acc0[nt] = fma(dw * dx0, C.thread_elements()[0], acc0[nt]);
-                    acc1[nt] = fma(dw * dx1, C.thread_elements()[1], acc1[nt]);
+#pragma clang loop unroll(full)
+                    for (int rt = 0; rt < RT; ++rt) {
+                        simdgroup_float8x8 C;
+                        simdgroup_multiply(C, A0, B0[rt]);
+                        simdgroup_multiply_accumulate(C, A1, B1[rt], C);
+                        simdgroup_multiply_accumulate(C, A2, B2[rt], C);
+                        simdgroup_multiply_accumulate(C, A3, B3[rt], C);
+                        acc0[rt][nt] = fma(dw * dx0[rt], C.thread_elements()[0], acc0[rt][nt]);
+                        acc1[rt][nt] = fma(dw * dx1[rt], C.thread_elements()[1], acc1[rt][nt]);
+                    }
                 }
             }
         }
@@ -995,14 +1020,20 @@ kernel void df2_gemm_q8_mma_t(constant Df2Args& a [[buffer(0)]], uint grp [[thre
         if (valid_nt[nt]) {
             const int lrow = local_row0[nt] + int(fm);
             if (lrow < n_out_nt[nt]) {
-                if (int(fn) < ncols)      y_out[nt][ulong(fn) * ulong(n_out_nt[nt]) + ulong(lrow)] = acc0[nt];
-                if (int(fn + 1u) < ncols) y_out[nt][ulong(fn + 1u) * ulong(n_out_nt[nt]) + ulong(lrow)] = acc1[nt];
+#pragma clang loop unroll(full)
+                for (int rt = 0; rt < RT; ++rt) {
+                    const int c0 = rt * 8 + int(fn);
+                    if (c0 < ncols)     y_out[nt][ulong(c0) * ulong(n_out_nt[nt]) + ulong(lrow)] = acc0[rt][nt];
+                    if (c0 + 1 < ncols) y_out[nt][ulong(c0 + 1) * ulong(n_out_nt[nt]) + ulong(lrow)] = acc1[rt][nt];
+                }
             }
         }
     }
 }
-template [[host_name("df2_gemm_q8_mma32")]] kernel decltype(df2_gemm_q8_mma_t<4, 1>) df2_gemm_q8_mma_t<4, 1>;
-template [[host_name("df2_gemm_q8_mma64")]] kernel decltype(df2_gemm_q8_mma_t<4, 2>) df2_gemm_q8_mma_t<4, 2>;
+template [[host_name("df2_gemm_q8_mma32")]]     kernel decltype(df2_gemm_q8_mma_t<4, 1, 1>) df2_gemm_q8_mma_t<4, 1, 1>;
+template [[host_name("df2_gemm_q8_mma64")]]     kernel decltype(df2_gemm_q8_mma_t<4, 2, 1>) df2_gemm_q8_mma_t<4, 2, 1>;
+template [[host_name("df2_gemm_q8_mma32_r16")]] kernel decltype(df2_gemm_q8_mma_t<4, 1, 2>) df2_gemm_q8_mma_t<4, 1, 2>;
+template [[host_name("df2_gemm_q8_mma64_r16")]] kernel decltype(df2_gemm_q8_mma_t<4, 2, 2>) df2_gemm_q8_mma_t<4, 2, 2>;
 
 // 32x64 tiled lossless simdgroup_half8x8 -> simdgroup_float8x8 MMA GEMM for multi-column context prefill
 // (1..3 fused segments, arbitrary ncols >= 1, n_in % 64 == 0, 128 threads = 2x2 SIMD groups).
@@ -1176,23 +1207,22 @@ kernel void df2_gemm_q4(constant Df2Args& a [[buffer(0)]], uint grp [[threadgrou
     device const char* xq = static_cast<device const char*>(a.p[9]);
     device const float* xd = static_cast<device const float*>(a.p[10]);
 
-    const uint hi_half = lane & 1u;
+    const uint shift = (lane & 1u) * 4u;
     float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     for (int start = int(lane) * 16; start < n_in; start += 512) {
         const int blk = start >> 5;
         const float dw = float(wd[blk]);
-        device const uchar4* wb = reinterpret_cast<device const uchar4*>(wq + ulong(blk) * 16ul);
-        const uchar4 b0 = wb[0], b1 = wb[1], b2 = wb[2], b3 = wb[3];
-        const float4 wf0 = hi_half ? (float4(b0 >> 4u) - 8.0f) : (float4(b0 & 15u) - 8.0f);
-        const float4 wf1 = hi_half ? (float4(b1 >> 4u) - 8.0f) : (float4(b1 & 15u) - 8.0f);
-        const float4 wf2 = hi_half ? (float4(b2 >> 4u) - 8.0f) : (float4(b2 & 15u) - 8.0f);
-        const float4 wf3 = hi_half ? (float4(b3 >> 4u) - 8.0f) : (float4(b3 & 15u) - 8.0f);
+        const uint4 wu = *reinterpret_cast<device const uint4*>(wq + ulong(blk) * 16ul);
+        const float4 wf0 = float4(as_type<uchar4>((wu.x >> shift) & 0x0F0F0F0Fu)) - 8.0f;
+        const float4 wf1 = float4(as_type<uchar4>((wu.y >> shift) & 0x0F0F0F0Fu)) - 8.0f;
+        const float4 wf2 = float4(as_type<uchar4>((wu.z >> shift) & 0x0F0F0F0Fu)) - 8.0f;
+        const float4 wf3 = float4(as_type<uchar4>((wu.w >> shift) & 0x0F0F0F0Fu)) - 8.0f;
         for (int c = 0; c < 8; ++c) {
             if (c >= ncols) break;
             const float dx = xd[ulong(c) * ulong(nb) + ulong(blk)];
-            device const char4* x4 = reinterpret_cast<device const char4*>(xq + ulong(c) * ulong(n_in) + ulong(start));
-            const float s = dot(wf0, float4(x4[0])) + dot(wf1, float4(x4[1])) +
-                            dot(wf2, float4(x4[2])) + dot(wf3, float4(x4[3]));
+            const uint4 xu = *reinterpret_cast<device const uint4*>(xq + ulong(c) * ulong(n_in) + ulong(start));
+            const float s = (dot(wf0, float4(as_type<char4>(xu.x))) + dot(wf1, float4(as_type<char4>(xu.y))))
+                          + (dot(wf2, float4(as_type<char4>(xu.z))) + dot(wf3, float4(as_type<char4>(xu.w))));
             acc[c] = fma(dw * dx, s, acc[c]);
         }
     }
@@ -1202,6 +1232,155 @@ kernel void df2_gemm_q4(constant Df2Args& a [[buffer(0)]], uint grp [[threadgrou
         if (lane == 0u) y[ulong(c) * ulong(n_out) + ulong(local_row)] = sum;
     }
 }
+
+// 256-K tiled lossless simdgroup_half8x8 -> simdgroup_float8x8 MMA for planar Q4_0
+// (1..3 fused segments, 4..8*RT cols, n_in % 256 == 0, every segment n_out % 8 == 0).
+template<int NSG, int NT, int RT = 1>
+kernel void df2_gemm_q4_mma_t(constant Df2Args& a [[buffer(0)]], uint grp [[threadgroup_position_in_grid]],
+                              uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup half  sx[RT * 8][264];
+    threadgroup float sdx[8][RT * 8];
+
+    const uint sg = tid >> 5u, lane = tid & 31u;
+    const uint qid = lane >> 2u;
+    const uint fm = (qid & 4u) + ((lane >> 1u) & 3u);
+    const uint fn = (qid & 2u) * 2u + (lane & 1u) * 2u;
+    const uint q4_byte_off = (fn & 2u) * 4u;
+    const uint q4_shift = (fn & 4u);
+    const uint sub_in_sg = lane >> 3u;
+    const uint k4 = lane & 7u;
+    const uint perm_base = ((k4 & 1u) << 4u) | (k4 & 6u);
+
+    const int total_rows = a.n[7];
+    const int n_in = a.n[8], ncols = a.n[9];
+    const int nb32 = n_in >> 5;
+    const int nb256 = n_in >> 8;
+
+    device const char* xq = static_cast<device const char*>(a.p[9]);
+    device const float* xd = static_cast<device const float*>(a.p[10]);
+
+    bool valid_nt[NT];
+    bool any_valid = false;
+    device const uchar* wq_row[NT];
+    device const half* wd_row[NT];
+    device float* y_out[NT];
+    int n_out_nt[NT];
+    int local_row0[NT];
+
+#pragma clang loop unroll(full)
+    for (int nt = 0; nt < NT; ++nt) {
+        const int tile_row_g = (int(grp) * NSG * NT + int(sg) * NT + nt) * 8;
+        valid_nt[nt] = (tile_row_g < total_rows);
+        if (valid_nt[nt]) {
+            any_valid = true;
+            const int seg = df2_pick_seg(a, tile_row_g);
+            n_out_nt[nt] = a.n[seg * 2];
+            local_row0[nt] = tile_row_g - a.n[seg * 2 + 1];
+            const int lrow = local_row0[nt] + int(fm);
+            wq_row[nt] = static_cast<device const uchar*>(a.p[seg * 3 + 0]) + ulong(lrow) * ulong(n_in >> 1);
+            wd_row[nt] = static_cast<device const half*>(a.p[seg * 3 + 1]) + ulong(lrow) * ulong(nb32);
+            y_out[nt] = static_cast<device float*>(a.p[seg * 3 + 2]);
+        } else {
+            n_out_nt[nt] = 0;
+            local_row0[nt] = 0;
+            wq_row[nt] = nullptr;
+            wd_row[nt] = nullptr;
+            y_out[nt] = nullptr;
+        }
+    }
+
+    for (uint t = uint(ncols); t < uint(RT * 8); ++t) {
+        for (uint k = tid; k < 256u; k += uint(NSG * 32)) sx[t][k] = half(0);
+        if (tid < 8u) sdx[tid][t] = 0.0f;
+    }
+
+    float acc0[RT][NT], acc1[RT][NT];
+#pragma clang loop unroll(full)
+    for (int rt = 0; rt < RT; ++rt) {
+#pragma clang loop unroll(full)
+        for (int nt = 0; nt < NT; ++nt) { acc0[rt][nt] = 0.0f; acc1[rt][nt] = 0.0f; }
+    }
+
+    const uint total_blks = uint(ncols) * 8u;
+    const uint blks_per_iter = uint(NSG * 4);
+
+    for (int ib = 0; ib < nb256; ++ib) {
+        for (uint idx = sg * 4u + sub_in_sg; idx < total_blks; idx += blks_per_iter) {
+            const uint t = idx >> 3u, sub = idx & 7u;
+            const int blk = ib * 8 + int(sub);
+            const char4 q4 = *reinterpret_cast<device const char4*>(
+                xq + ulong(t) * ulong(n_in) + ulong(blk) * 32ul + ulong(k4) * 4ul);
+            const uint sb = sub * 32u + perm_base;
+            *reinterpret_cast<threadgroup half2*>(&sx[t][sb])      = half2(half(q4.x), half(q4.y));
+            *reinterpret_cast<threadgroup half2*>(&sx[t][sb + 8u]) = half2(half(q4.z), half(q4.w));
+            if (k4 == 0u) sdx[sub][t] = xd[ulong(t) * ulong(nb32) + ulong(blk)];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (any_valid) {
+#pragma clang loop unroll(full)
+            for (int sub = 0; sub < 8; ++sub) {
+                const uint kbase = uint(sub * 32);
+                simdgroup_half8x8 B0[RT], B1[RT], B2[RT], B3[RT];
+                float dx0[RT], dx1[RT];
+#pragma clang loop unroll(full)
+                for (int rt = 0; rt < RT; ++rt) {
+                    simdgroup_load(B0[rt], &sx[rt * 8][kbase + 0u],  264, ulong2(0, 0), true);
+                    simdgroup_load(B1[rt], &sx[rt * 8][kbase + 8u],  264, ulong2(0, 0), true);
+                    simdgroup_load(B2[rt], &sx[rt * 8][kbase + 16u], 264, ulong2(0, 0), true);
+                    simdgroup_load(B3[rt], &sx[rt * 8][kbase + 24u], 264, ulong2(0, 0), true);
+                    dx0[rt] = sdx[sub][uint(rt * 8) + fn];
+                    dx1[rt] = sdx[sub][uint(rt * 8) + fn + 1u];
+                }
+                const int blk = ib * 8 + sub;
+#pragma clang loop unroll(full)
+                for (int nt = 0; nt < NT; ++nt) {
+                    if (!valid_nt[nt]) continue;
+                    const uint2 wu = *reinterpret_cast<device const uint2*>(
+                        wq_row[nt] + ulong(blk) * 16ul + ulong(q4_byte_off));
+                    const uchar4 b0 = as_type<uchar4>((wu.x >> q4_shift) & 0x0F0F0F0Fu);
+                    const uchar4 b1 = as_type<uchar4>((wu.y >> q4_shift) & 0x0F0F0F0Fu);
+                    const half4 h0 = half4(b0) - half(8.0h);
+                    const half4 h1 = half4(b1) - half(8.0h);
+                    simdgroup_half8x8 A0, A1, A2, A3;
+                    df2_set_sg_h2(A0, h0.xy); df2_set_sg_h2(A1, h0.zw);
+                    df2_set_sg_h2(A2, h1.xy); df2_set_sg_h2(A3, h1.zw);
+                    const float dw = float(wd_row[nt][blk]);
+#pragma clang loop unroll(full)
+                    for (int rt = 0; rt < RT; ++rt) {
+                        simdgroup_float8x8 C;
+                        simdgroup_multiply(C, A0, B0[rt]);
+                        simdgroup_multiply_accumulate(C, A1, B1[rt], C);
+                        simdgroup_multiply_accumulate(C, A2, B2[rt], C);
+                        simdgroup_multiply_accumulate(C, A3, B3[rt], C);
+                        acc0[rt][nt] = fma(dw * dx0[rt], C.thread_elements()[0], acc0[rt][nt]);
+                        acc1[rt][nt] = fma(dw * dx1[rt], C.thread_elements()[1], acc1[rt][nt]);
+                    }
+                }
+            }
+        }
+        if (ib + 1 < nb256) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+#pragma clang loop unroll(full)
+    for (int nt = 0; nt < NT; ++nt) {
+        if (valid_nt[nt]) {
+            const int lrow = local_row0[nt] + int(fm);
+            if (lrow < n_out_nt[nt]) {
+#pragma clang loop unroll(full)
+                for (int rt = 0; rt < RT; ++rt) {
+                    const int c0 = rt * 8 + int(fn);
+                    if (c0 < ncols)     y_out[nt][ulong(c0) * ulong(n_out_nt[nt]) + ulong(lrow)] = acc0[rt][nt];
+                    if (c0 + 1 < ncols) y_out[nt][ulong(c0 + 1) * ulong(n_out_nt[nt]) + ulong(lrow)] = acc1[rt][nt];
+                }
+            }
+        }
+    }
+}
+template [[host_name("df2_gemm_q4_mma32")]]     kernel decltype(df2_gemm_q4_mma_t<4, 1, 1>) df2_gemm_q4_mma_t<4, 1, 1>;
+template [[host_name("df2_gemm_q4_mma64")]]     kernel decltype(df2_gemm_q4_mma_t<4, 2, 1>) df2_gemm_q4_mma_t<4, 2, 1>;
+template [[host_name("df2_gemm_q4_mma32_r16")]] kernel decltype(df2_gemm_q4_mma_t<4, 1, 2>) df2_gemm_q4_mma_t<4, 1, 2>;
+template [[host_name("df2_gemm_q4_mma64_r16")]] kernel decltype(df2_gemm_q4_mma_t<4, 2, 2>) df2_gemm_q4_mma_t<4, 2, 2>;
 
 kernel void df2_gemm_bf16(constant Df2Args& a [[buffer(0)]], uint grp [[threadgroup_position_in_grid]],
                           uint tid [[thread_index_in_threadgroup]]) {
@@ -1472,27 +1651,29 @@ struct alignas(16) Df2PolyTreeSpec {
     char   n;
     char   is_linear;
     char   _pad[6];
-    char   parent[8];
-    char   depth[8];
-    char   branch_slot[8];
-    ushort mask[8];
-    char   anc[8][8];
-    char   gdn_anc[8][3];
-    char   ple_anc[8][3];
+    char   parent[16];
+    char   depth[16];
+    char   branch_slot[16];
+    ushort mask[16];
+    char   anc[16][16];
+    char   gdn_anc[16][3];
+    char   ple_anc[16][3];
+    char   _tail[8];
 };
+static_assert(sizeof(Df2PolyTreeSpec) == 448, "Df2PolyTreeSpec size mismatch");
 
 inline void df2_fill_linear_tree(device Df2PolyTreeSpec* ts, int n) {
     if (n < 1) n = 1;
-    if (n > 8) n = 8;
+    if (n > 16) n = 16;
     ts->n = char(n);
     ts->is_linear = 1;
     for (int i = 0; i < 6; ++i) ts->_pad[i] = 0;
-    for (int b = 0; b < 8; ++b) {
+    for (int b = 0; b < 16; ++b) {
         ts->parent[b] = (b == 0) ? char(-1) : char(b - 1);
         ts->depth[b] = char(b);
         ts->branch_slot[b] = char(-1);
         ts->mask[b] = ushort((1u << (b + 1)) - 1u);
-        for (int d = 0; d < 8; ++d) ts->anc[b][d] = (d <= b) ? char(d) : char(0);
+        for (int d = 0; d < 16; ++d) ts->anc[b][d] = (d <= b) ? char(d) : char(0);
         ts->gdn_anc[b][0] = char(b - 3);
         ts->gdn_anc[b][1] = char(b - 2);
         ts->gdn_anc[b][2] = char(b - 1);
@@ -1500,25 +1681,28 @@ inline void df2_fill_linear_tree(device Df2PolyTreeSpec* ts, int n) {
         ts->ple_anc[b][1] = char(b - 6);
         ts->ple_anc[b][2] = char(b - 3);
     }
+    for (int i = 0; i < 8; ++i) ts->_tail[i] = 0;
 }
 
 template <bool Q4>
 kernel void df2_select_tree_kernel(constant Df2Args& a [[buffer(0)]], uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float vp[256];
     threadgroup float sc[kTopK];
-    threadgroup float cand_prob[8][kTopK];
-    threadgroup uchar cand_used[8][kTopK];
-    threadgroup int raw_tok[8];
-    threadgroup char raw_par[8];
-    threadgroup char raw_dep[8];
-    threadgroup char raw_nch[8];
-    threadgroup float raw_prob[8];
+    threadgroup float cand_prob[16][kTopK];
+    threadgroup uchar cand_used[16][kTopK];
+    threadgroup int raw_tok[16];
+    threadgroup char raw_par[16];
+    threadgroup char raw_dep[16];
+    threadgroup char raw_nch[16];
+    threadgroup float raw_prob[16];
     threadgroup int expand_u;
-    threadgroup int ch[8][8];
-    threadgroup int ch_cnt[8];
-    threadgroup int stk[8];
-    threadgroup int dfs_to_raw[8];
-    threadgroup int raw_to_dfs[8];
+    threadgroup int actual_nodes;
+    threadgroup int stop_flag;
+    threadgroup int ch[16][16];
+    threadgroup int ch_cnt[16];
+    threadgroup int stk[16];
+    threadgroup int dfs_to_raw[16];
+    threadgroup int raw_to_dfs[16];
 
     device const float* hp = static_cast<device const float*>(a.p[0]);
     device const float* unary = static_cast<device const float*>(a.p[1]);
@@ -1531,6 +1715,7 @@ kernel void df2_select_tree_kernel(constant Df2Args& a [[buffer(0)]], uint tid [
     device Df2PolyTreeSpec* out_tree = static_cast<device Df2PolyTreeSpec*>(a.p[8]);
     const long vocab_size = a.i64[0];
     const int rank = a.n[0], rows = a.n[1], max_width = a.n[2];
+    const int tree_drafts = (a.n[3] > 0) ? min(a.n[3], 15) : rows;
     const float out_mult = a.f[0], softcap = a.f[1], tree_temp = a.f[2], depth_decay = a.f[3];
 
     const uint w = tid >> 5u, lane = tid & 31u;
@@ -1595,7 +1780,7 @@ kernel void df2_select_tree_kernel(constant Df2Args& a [[buffer(0)]], uint tid [
                 const int tk = tok[i * kTopK + bj];
                 out_tok[i] = tk;
                 out_prob[i] = z > 0.0f ? (1.0f / z) : 0.0f;
-                if (i + 1 < 8) raw_tok[i + 1] = (tk >= 0 && long(tk) < vocab_size) ? tk : 0;
+                if (i + 1 < 16) raw_tok[i + 1] = (tk >= 0 && long(tk) < vocab_size) ? tk : 0;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
@@ -1611,13 +1796,15 @@ kernel void df2_select_tree_kernel(constant Df2Args& a [[buffer(0)]], uint tid [
         raw_nch[0] = char(0);
         raw_prob[0] = 1.0f;
         expand_u = 0;
+        actual_nodes = 1;
+        stop_flag = 0;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const float inv_tree_t = 1.0f / tree_temp;
-    for (int step = 0; step < rows; ++step) {
+    for (int step = 0; step < tree_drafts; ++step) {
         const int u = expand_u;
-        if (u >= 0) {
+        if (u >= 0 && int(raw_dep[u]) < rows) {
             const int s = int(raw_dep[u]);
             const int prev = raw_tok[u];
             if (Q4) {
@@ -1679,11 +1866,12 @@ kernel void df2_select_tree_kernel(constant Df2Args& a [[buffer(0)]], uint tid [
         if (tid == 0u) {
             int best_u = 0, best_c = 0;
             float best_p = -2.0f;
-            for (int ui = 0; ui <= step; ++ui) {
+            for (int ui = 0; ui < actual_nodes; ++ui) {
                 if (int(raw_dep[ui]) >= rows || int(raw_nch[ui]) >= max_width) continue;
                 for (int j = 0; j < kTopK; ++j) {
                     if (cand_used[ui][j]) continue;
                     const float p = cand_prob[ui][j];
+                    if (p < 0.0f) continue;
                     if (p > best_p) {
                         best_p = p;
                         best_u = ui;
@@ -1691,25 +1879,32 @@ kernel void df2_select_tree_kernel(constant Df2Args& a [[buffer(0)]], uint tid [
                     }
                 }
             }
-            const int v = step + 1;
-            const int s_par = int(raw_dep[best_u]);
-            cand_used[best_u][best_c] = 1;
-            raw_nch[best_u]++;
-            int tk = tok[s_par * kTopK + best_c];
-            if (tk < 0 || long(tk) >= vocab_size) tk = 0;
-            raw_tok[v] = tk;
-            raw_par[v] = char(best_u);
-            raw_dep[v] = char(s_par + 1);
-            raw_nch[v] = char(0);
-            raw_prob[v] = best_p > 0.0f ? best_p : 0.0f;
-            expand_u = (int(raw_dep[v]) < rows && step + 1 < rows) ? v : -1;
+            if (best_p <= -1.5f) {
+                stop_flag = 1;
+                expand_u = -1;
+            } else {
+                const int v = actual_nodes;
+                actual_nodes = v + 1;
+                const int s_par = int(raw_dep[best_u]);
+                cand_used[best_u][best_c] = 1;
+                raw_nch[best_u]++;
+                int tk = tok[s_par * kTopK + best_c];
+                if (tk < 0 || long(tk) >= vocab_size) tk = 0;
+                raw_tok[v] = tk;
+                raw_par[v] = char(best_u);
+                raw_dep[v] = char(s_par + 1);
+                raw_nch[v] = char(0);
+                raw_prob[v] = best_p > 0.0f ? best_p : 0.0f;
+                expand_u = (int(raw_dep[v]) < rows && step + 1 < tree_drafts) ? v : -1;
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (stop_flag) break;
     }
 
     if (tid == 0u) {
-        const int n_nodes = rows + 1;
-        for (int i = 0; i < 8; ++i) ch_cnt[i] = 0;
+        const int n_nodes = actual_nodes;
+        for (int i = 0; i < 16; ++i) ch_cnt[i] = 0;
         for (int r = 1; r < n_nodes; ++r) {
             const int p = int(raw_par[r]);
             ch[p][ch_cnt[p]++] = r;
@@ -1726,17 +1921,22 @@ kernel void df2_select_tree_kernel(constant Df2Args& a [[buffer(0)]], uint tid [
         if (out_tree) {
             out_tree->n = char(n_nodes);
             for (int i = 0; i < 6; ++i) out_tree->_pad[i] = 0;
+            for (int i = 0; i < 8; ++i) out_tree->_tail[i] = 0;
             int next_bslot = 0;
             int is_lin = 1;
-            for (int b = 0; b < 8; ++b) {
+            for (int b = 0; b < 16; ++b) {
                 if (b >= n_nodes) {
                     out_tree->parent[b] = char(-1);
                     out_tree->depth[b] = char(0);
                     out_tree->branch_slot[b] = char(-1);
                     out_tree->mask[b] = 0u;
-                    for (int d = 0; d < 8; ++d) out_tree->anc[b][d] = 0;
+                    for (int d = 0; d < 16; ++d) out_tree->anc[b][d] = 0;
                     for (int k = 0; k < 3; ++k) out_tree->gdn_anc[b][k] = char(-1);
                     for (int k = 0; k < 3; ++k) out_tree->ple_anc[b][k] = char(-1);
+                    if (b > 0) {
+                        out_tok[b - 1] = 0;
+                        out_prob[b - 1] = 0.0f;
+                    }
                     continue;
                 }
                 const int r = dfs_to_raw[b];
@@ -1749,16 +1949,16 @@ kernel void df2_select_tree_kernel(constant Df2Args& a [[buffer(0)]], uint tid [
                 out_tree->parent[b] = par;
                 out_tree->depth[b] = dep;
                 if (b > 0 && par != b - 1) is_lin = 0;
-                out_tree->branch_slot[b] = (ch_cnt[r] >= 2) ? char(next_bslot++) : char(-1);
+                out_tree->branch_slot[b] = (ch_cnt[r] >= 2 && next_bslot < 7) ? char(next_bslot++) : char(-1);
                 if (b == 0) {
                     out_tree->mask[0] = 1u;
                     out_tree->anc[0][0] = 0;
-                    for (int d = 1; d < 8; ++d) out_tree->anc[0][d] = 0;
+                    for (int d = 1; d < 16; ++d) out_tree->anc[0][d] = 0;
                 } else {
                     out_tree->mask[b] = ushort(out_tree->mask[int(par)] | (1u << b));
                     for (int d = 0; d < int(dep); ++d) out_tree->anc[b][d] = out_tree->anc[int(par)][d];
                     out_tree->anc[b][int(dep)] = char(b);
-                    for (int d = int(dep) + 1; d < 8; ++d) out_tree->anc[b][d] = 0;
+                    for (int d = int(dep) + 1; d < 16; ++d) out_tree->anc[b][d] = 0;
                 }
                 out_tree->gdn_anc[b][0] = (dep >= 3) ? out_tree->anc[b][dep - 3] : char(dep - 3);
                 out_tree->gdn_anc[b][1] = (dep >= 2) ? out_tree->anc[b][dep - 2] : char(dep - 2);
@@ -1774,9 +1974,67 @@ kernel void df2_select_tree_kernel(constant Df2Args& a [[buffer(0)]], uint tid [
                 out_tok[b - 1] = raw_tok[r];
                 out_prob[b - 1] = raw_prob[r];
             }
+            for (int b = n_nodes; b < 16; ++b) {
+                out_tok[b - 1] = 0;
+                out_prob[b - 1] = 0.0f;
+            }
         }
     }
 }
 
 template [[host_name("df2_select_tree_bf16")]] kernel decltype(df2_select_tree_kernel<false>) df2_select_tree_kernel<false>;
 template [[host_name("df2_select_tree_q4")]] kernel decltype(df2_select_tree_kernel<true>) df2_select_tree_kernel<true>;
+
+// Gather accepted tree rows [cpath[0..n_acc-1]] from taps_dev[t, tap_n] into compact [8, tap_n]
+// buffer, zero-filling unused rows r >= n_acc so downstream row quantization always sees finite floats.
+kernel void df2_gather_taps_path(constant Df2Args& a [[buffer(0)]],
+                                 uint2 tg [[threadgroup_position_in_grid]],
+                                 uint tid [[thread_index_in_threadgroup]]) {
+    const int tap_n = a.n[0];
+    const int t_rows = a.n[1];
+    const int i = int(tg.x) * 256 + int(tid);
+    if (i >= tap_n) return;
+    const int r = int(tg.y);
+    device const float* src = static_cast<device const float*>(a.p[0]);
+    device const int* cpath = static_cast<device const int*>(a.p[1]);
+    device const int* acc = static_cast<device const int*>(a.p[2]);
+    device float* dst = static_cast<device float*>(a.p[3]);
+    const int n_acc = clamp(acc[0] + 1, 1, 8);
+    float v = 0.0f;
+    if (r < n_acc && t_rows > 0) {
+        const int src_row = clamp(cpath[r], 0, t_rows - 1);
+        v = src[ulong(src_row) * ulong(tap_n) + ulong(i)];
+    }
+    dst[ulong(r) * ulong(tap_n) + ulong(i)] = v;
+}
+
+// Gather arbitrary batch context rows `row_map[0..C-1]` from batch_taps_dev into contiguous [C, tap_n].
+kernel void df2_gather_taps_rows(constant Df2Args& a [[buffer(0)]],
+                                 uint2 tg [[threadgroup_position_in_grid]],
+                                 uint tid [[thread_index_in_threadgroup]]) {
+    const int tap_n = a.n[0];
+    const int i = int(tg.x) * 256 + int(tid);
+    if (i >= tap_n) return;
+    const int r = int(tg.y);
+    device const float* src = static_cast<device const float*>(a.p[0]);
+    device const int* row_map = static_cast<device const int*>(a.p[1]);
+    device float* dst = static_cast<device float*>(a.p[2]);
+    const int src_row = row_map[r];
+    dst[ulong(r) * ulong(tap_n) + ulong(i)] = src[ulong(src_row) * ulong(tap_n) + ulong(i)];
+}
+
+// Gather mask rows (b * blk_sz + 1 + j) from batched fn [n_reqs * blk_sz, N] into contiguous [n_reqs * ndraft, N].
+kernel void df2_gather_mask_rows(constant Df2Args& a [[buffer(0)]],
+                                 uint2 tg [[threadgroup_position_in_grid]],
+                                 uint tid [[thread_index_in_threadgroup]]) {
+    const int N = a.n[0], blk_sz = a.n[1], ndraft = a.n[2];
+    const int i = int(tg.x) * 256 + int(tid);
+    if (i >= N) return;
+    const int r = int(tg.y);
+    const int req = r / ndraft;
+    const int j = r - req * ndraft;
+    const int src_row = req * blk_sz + 1 + j;
+    device const float* src = static_cast<device const float*>(a.p[0]);
+    device float* dst = static_cast<device float*>(a.p[1]);
+    dst[ulong(r) * ulong(N) + ulong(i)] = src[ulong(src_row) * ulong(N) + ulong(i)];
+}

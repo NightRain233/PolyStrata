@@ -336,3 +336,72 @@ kernel void q4_df2_eval_accept(constant PleMtpArgs& a [[buffer(0)]],
         acc_out[1] = anchor;
     }
 }
+
+struct alignas(16) PleMtpPolyTreeSpec {
+    char   n;
+    char   is_linear;
+    char   _pad[6];
+    char   parent[16];
+    char   depth[16];
+    char   branch_slot[16];
+    ushort mask[16];
+    char   anc[16][16];
+    char   gdn_anc[16][3];
+    char   ple_anc[16][3];
+    char   _tail[8];
+};
+static_assert(sizeof(PleMtpPolyTreeSpec) == 448, "PleMtpPolyTreeSpec size mismatch");
+
+kernel void q4_df2_eval_accept_tree(constant PleMtpArgs& a [[buffer(0)]],
+                                    uint tid [[thread_index_in_threadgroup]]) {
+    if (tid != 0u) return;
+    device const int* picks_raw = static_cast<device const int*>(a.p[0]);  // Likeliest: {int32 token, float prob}
+    device const int* win_tok = static_cast<device const int*>(a.p[1]);
+    device const PleMtpPolyTreeSpec* d_tree = static_cast<device const PleMtpPolyTreeSpec*>(a.p[2]);
+    device int* meta = static_cast<device int*>(a.p[3]);
+    device int* acc_out = static_cast<device int*>(a.p[4]);
+    device int* cpath_out = static_cast<device int*>(a.p[5]);
+
+    const int t = min(a.n[0], min(int(d_tree->n), 16));
+    const int pos0 = a.n[1];
+    const int epoch = a.n[2];
+    const int mask_tok = a.n[3];
+
+    int cpath[8];
+    cpath[0] = 0;
+    int cur = 0;
+    int n_acc = 1;
+    int tok = picks_raw[0];
+    while (n_acc < 8) {
+        int matched = -1;
+        for (int b = cur + 1; b < t; ++b) {
+            if (int(d_tree->parent[b]) == cur && win_tok[b] == tok) {
+                matched = b;
+                break;
+            }
+        }
+        if (matched < 0) break;
+        cpath[n_acc] = matched;
+        ++n_acc;
+        cur = matched;
+        tok = picks_raw[cur * 2];
+    }
+    const int right = n_acc - 1;
+    const int next_s = pos0 + n_acc;
+    const int anchor = tok;
+
+    for (int i = 0; i < 8; ++i) meta[i] = (i < n_acc) ? (pos0 + i) : -1;
+    for (int i = 0; i < 8; ++i) meta[8 + i] = next_s + i;
+    meta[16] = anchor;
+    meta[17] = next_s;
+    meta[18] = epoch;
+    meta[24] = anchor;
+    for (int i = 1; i < 8; ++i) meta[24 + i] = mask_tok;
+    if (acc_out) {
+        acc_out[0] = right;
+        acc_out[1] = anchor;
+    }
+    if (cpath_out) {
+        for (int i = 0; i < 8; ++i) cpath_out[i] = (i < n_acc) ? cpath[i] : 0;
+    }
+}

@@ -411,7 +411,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 35;
+constexpr uint32_t kPolyEngineAbiRev = 36;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -715,13 +715,14 @@ public:
     bool guesses_at_once() const { return next_ ? next_->guesses_at_once() : block_guess_; }
     /// True when the active model family supplies its own block drafter (e.g. DFlash2), independent of all_cached().
     bool has_own_blocks() const { return next_ ? next_->has_own_blocks() : own_blocks(); }
-    /// Opt-in Hybrid DFlash2 (active=1 DFlash2 / active>=2 --batch-mtp) via STRATA_POLY_HYBRID_DF2=1.
+    /// Hybrid DFlash2 (active=1 DFlash2 / active>=2 --batch-mtp); auto-ON when --batch > 0 --dflash2, STRATA_POLY_HYBRID_DF2=0 disables.
     bool hybrid_df2_active() const { return !next_ && !split_ && hybrid_df2_enabled() && own_blocks(); }
     /// True when the bound sequence's external block drafter needs a 1-token eval() seed before block drafting.
     virtual bool df2_needs_seed() const { return false; }
     /// Ask the next greedy window() (with eval_picks()) to fuse GPU accept + draft block before its single sync.
     void fuse_draft_next() { fuse_draft_ = true; }
     virtual bool can_fuse_draft() const { return false; }
+    virtual bool can_fuse_tree_draft() const { return false; }
     virtual int draft_block_cap() const { return opt_.window; }
     /// True when the active block drafter supports self-speculative 2nd-block extension (Wave 2A: B=8 -> B=15).
     virtual bool can_draft_extend() const { return false; }
@@ -833,6 +834,8 @@ public:
     double cold_lut_repack_s() const { return cold_lut_repack_s_; }
     bool cold_lut_q2() const { return opt_.cold_q2_lut; }
     bool tail_renorm() const { return opt_.tail_renorm; }
+    int n_expert() const noexcept { return n_expert_; }
+    int n_used() const noexcept { return n_used_; }
     int total_experts() const { return n_moe_ * n_expert_ + (next_ ? next_->total_experts() : 0); }
     double cached_gib() const { return double(exp_at_) / double(1ull << 30) + (next_ ? next_->cached_gib() : 0); }
     /// The cache as load() filled it, which is as large as resize_cache() makes it again.
@@ -904,6 +907,34 @@ public:
     /// Whether step() takes guesses: Options::batch_mtp, a draft block, one card, and an architecture whose
     /// step() rows can leave the recurrent state after a row (rows_snaps()).
     bool steps_guesses() const;
+    /// Whether step_windows() is supported: unified varlen read-only verify across multiple sequences (batch DFlash2).
+    bool steps_windows() const;
+    /// Maximum aggregate rows accepted by one step_windows() call (capped by decode/logits/card_rows budgets).
+    int step_windows_max_rows() const;
+    /// Unified varlen multi-sequence read-only speculative verify: sequence seqs[i] receives counts[i] (1..8)
+    /// contiguous tokens starting at its current position, with sum(counts) <= step_windows_max_rows().
+    /// Recurrent state (GDN/PLE) is never mutated during verify; call keep_step(kept) to commit accepted rows.
+    void step_windows(const int* seqs, const int32_t* tokens, const int* counts, int n);
+    /// Whether the most recent step_windows() call recorded a new graph (for cost models excluding capture spikes).
+    bool last_step_recorded() const noexcept { return last_step_recorded_; }
+    /// Graph-recording CPU time (ms) spent inside the most recent step_windows() call (0.0 on cache hit).
+    double last_step_record_ms() const noexcept { return last_step_record_ms_; }
+    /// True when the architecture supports concurrent multi-sequence DFlash2 drafting (batch DFlash2).
+    virtual bool supports_batch_df2() const { return false; }
+    /// Single-launch multi-sequence DFlash2 block draft across `n` sequences (anchor tokens `anchors[0..n-1]`).
+    /// Writes up to `stride` tokens/probs per sequence at `drafts_out + i * stride` / `probs_out + i * stride`,
+    /// and sets `counts_out[i]` to the number of drafted tokens for sequence `i` (0 if skipped).
+    virtual bool draft_batch_blocks(const int* seqs, const int32_t* anchors, int n,
+                                    int32_t* drafts_out, float* probs_out, int stride, int* counts_out) {
+        (void) seqs;
+        (void) anchors;
+        (void) n;
+        (void) drafts_out;
+        (void) probs_out;
+        (void) stride;
+        (void) counts_out;
+        return false;
+    }
     /// The most rows a step() takes as decode rows: from kStageRows on a call goes the way of a prompt batch, whose
     /// kernels round otherwise, and a sequence's tokens would no longer be the ones it gets alone.
     int step_rows_alone() const;
@@ -996,6 +1027,15 @@ protected:
     /// Every recording dropped: the launches of the next calls are recorded again (the layers' plan changed)
     void drop_all_recordings();
     virtual void on_before_step(const int* seqs, int n) { (void) seqs; (void) n; }
+    virtual void on_before_step_windows(const int* seqs, int n) { (void) seqs; (void) n; }
+    virtual void on_keep_step(const int* seqs, const int64_t* pos0, const int* tok_off, const int* kept, int n) {
+        (void) seqs;
+        (void) pos0;
+        (void) tok_off;
+        (void) kept;
+        (void) n;
+    }
+    virtual void on_abandon_step() {}
     virtual void on_drop_recordings() {}
     /// Whether the model has a top-level output_norm.weight tensor (false for Qwen4, which uses output_hc_*).
     virtual bool has_output_norm() const { return true; }
@@ -1250,7 +1290,7 @@ protected:
     static bool full_graph_enabled() noexcept;
     /// Opt-in prefill speedup & Windows pinned-mirror fast path (STRATA_POLY_PREFILL_FAST=1, default OFF).
     static bool prefill_fast_enabled() noexcept;
-    /// Opt-in Hybrid DFlash2 (active=1 DFlash2 / active>=2 --batch-mtp, STRATA_POLY_HYBRID_DF2=1, default OFF).
+    /// Hybrid DFlash2 (active=1 DFlash2 / active>=2 --batch-mtp, STRATA_POLY_HYBRID_DF2, default ON when unset; =0 disables).
     static bool hybrid_df2_enabled() noexcept;
 #if defined(STRATA_GPU_METAL)
     /// Opt-in zero-copy GPU token_embd gather on >=32 GiB Metal Macs (STRATA_METAL_GPU_EMBED=1, default OFF).
@@ -1513,11 +1553,36 @@ protected:
     }
     virtual void alloc_ro_verify() {}
     virtual void commit_ro_verify(int n) { (void) n; }
+    /// Extra decode/logits/card_rows row budget reserved in alloc() for batch DFlash2 step_windows() (0 when off).
+    virtual int batch_window_rows_cap() const { return 0; }
+    /// True when the architecture supports copy-on-commit multi-sequence RO-GDN/PLE verify in step_windows().
+    virtual bool ro_step_verify_supported() const { return false; }
+    /// Lazily allocates multi-sequence RO verify scratch on first step_windows() (0 bytes when unused).
+    virtual void ensure_ro_step_verify() {}
+    /// Single-launch copy-on-commit of GDN/PLE states for all sequences verified by the pending step_windows().
+    virtual void commit_ro_step_verify(const int* seqs, const int32_t* tokens, const int* tok_off, const int* counts,
+                                       const int64_t* pos0, const int* kept, int n) {
+        (void) seqs;
+        (void) tokens;
+        (void) tok_off;
+        (void) counts;
+        (void) pos0;
+        (void) kept;
+        (void) n;
+    }
     virtual bool tree_verify_active(int t) const {
         (void) t;
         return false;
     }
     virtual void prepare_tree_verify(const PolyTreeSpec& tree) { (void) tree; }
+    virtual bool prepare_tree_verify_host_only(const PolyTreeSpec& tree, const void** h_tree_src,
+                                               void** d_tree_dst, int* tree_words) {
+        (void) tree;
+        (void) h_tree_src;
+        (void) d_tree_dst;
+        (void) tree_words;
+        return false;
+    }
     virtual void commit_ro_verify_tree(int n, const PolyCommitPath& path) {
         (void) n;
         (void) path;
@@ -1779,6 +1844,7 @@ protected:
     uint64_t engine_ledger_vram_bytes() const;
     uint64_t engine_vram_used_bytes(const VramBudgetSnapshot* snap = nullptr) const;
     size_t projected_step_kv_bytes(const int* seqs, int n, const int32_t* guesses) const;
+    size_t projected_step_windows_kv_bytes(const int* seqs, const int* counts, int n) const;
     VramBudgetConfig vram_budget_config() const;
     VramBudgetSnapshot query_vram_snapshot(size_t extra_need_bytes, bool force);
     bool ensure_vram_for_kv(size_t more, bool allow_reclaim);
@@ -2278,7 +2344,7 @@ protected:
     // the last token of the sequence, and the outputs of the tokens of the call under way follow it.
     float* hn_ = nullptr;
     Likeliest* h_guess_ = nullptr;   ///< a guess and its probability, pinned
-    int32_t win_tok_[8] = {};           ///< the window's tokens, for keep()
+    int32_t win_tok_[PolyTreeSpec::kMaxNodes] = {};   ///< the window's tokens, for keep()
     int64_t ahead_pos_ = -1;            ///< draft() has left the block's row of this position as its token leaves it,
     int32_t ahead_tok_ = 0;             ///< which is this one
     float* snap_ = nullptr;      ///< window(): the recurrent state after tokens of it (snap_tokens()), snap_stride_ apart
@@ -2290,13 +2356,19 @@ protected:
     size_t snap_stride_ = 0;     ///< elements per snapshot slot (equals rec_n_ for F32, 16-aligned for FP16/BF16)
     size_t snap_alloc_bytes_ = 0;///< total unified snapshot buffer bytes allocated in alloc()
     bool partial_window_on_ = false;  ///< --partial-window took this start's window above metal_auto_window()'s
+    bool user_window_explicit_ = false; ///< caller passed explicit --window > 0 (do not auto-widen for tree verify)
     int step_snap_slots_ = 0;    ///< max concurrent speculating sequences supported by step_snap_
     uint32_t* d_snap_ovf_ = nullptr;  ///< device pointer for FP16 snapshot overflow / non-finite flag
     uint32_t* h_snap_ovf_ = nullptr;  ///< host-visible zero-copy view of d_snap_ovf_
     uint64_t snap_ovf_fallbacks_ = 0; ///< count of FP16 -> BF16 snapshot overflow fallbacks
     bool ro_verify_ = false;     ///< the call under way is a read-only verify window (no recurrent state mutation)
     bool win_ro_verify_ = false; ///< pending window() used ro_verify_ and awaits commit_ro_verify() in keep()
-    bool tree_verify_ = false;   ///< the call under way is a B<=8 tree verify window (implies ro_verify_)
+    bool ro_step_verify_ = false;///< the step_windows() call under way is a multi-seq read-only verify pass
+    bool step_ro_verify_ = false;///< pending step_windows() awaits commit_ro_step_verify() in keep_step()
+    bool last_step_recorded_ = false; ///< true iff the most recent step_windows() recorded a new graph
+    double last_step_record_ms_ = 0.0; ///< graph-recording CPU time (ms) of the most recent step_windows()
+    double last_record_call_ms_ = 0.0; ///< CPU duration (ms) of the most recent record() / record_step() call
+    bool tree_verify_ = false;   ///< the call under way is a B<=16 tree verify window (implies ro_verify_)
     bool win_tree_verify_ = false; ///< pending window() used tree_verify_ and awaits commit_ro_verify_tree() in keep()
     PolyTreeSpec cur_tree_{};    ///< host copy of active tree topology during window()
     // step() with guesses: shared rollback buffer (aliased with snap_ when both are present)
@@ -2310,7 +2382,9 @@ protected:
     bool step_picks_keep_logits_ = false, eval_picks_keep_logits_ = false, picks_has_logits_ = false;
     virtual void draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out);
     std::vector<int> step_seqs_, step_rows_, step_snap_idx_;   ///< the sequences of the step, row counts, and snap slots
-    std::vector<int32_t> step_tok_;            ///< each sequence's token and guess, two places a sequence
+    std::vector<int32_t> step_tok_;            ///< step() tokens/guesses or step_windows() flat verified tokens
+    std::vector<int> step_tok_off_;            ///< step_windows() prefix offsets into step_tok_ per sequence
+    std::vector<int64_t> step_pos0_;           ///< step_windows() starting pos_ per sequence
     int win_ = 0;                ///< the tokens of the window that keep() has not settled yet
     int burst_n_ = 0;            ///< active AIMD burst lookup window tokens awaiting burst_keep()
     bool burst_ro_verify_ = false; ///< pending burst_window() used ro_verify_ (zero-replay burst_keep)
@@ -2323,9 +2397,9 @@ protected:
         double ms = 0;           ///< what a window took this way, the later ones counting for more
         int n = 0;               ///< how many were timed
     };
-    Way way_[2][9];              ///< [in halves][the window's tokens]
-    int way_calls_[9] = {};      ///< windows of each size since the way behind had one
-    int way_backoff_[9] = {};    ///< the way behind waits kWayAgain << this many windows of the size
+    Way way_[2][PolyTreeSpec::kMaxNodes + 1];              ///< [in halves][the window's tokens]
+    int way_calls_[PolyTreeSpec::kMaxNodes + 1] = {};      ///< windows of each size since the way behind had one
+    int way_backoff_[PolyTreeSpec::kMaxNodes + 1] = {};    ///< the way behind waits kWayAgain << this many windows of the size
     bool halves_ = false;        ///< the way of the window under way
     float *wlogits_ = nullptr, *h_wlogits_ = nullptr;   ///< a window's logits, token after token: VRAM and pinned
     const float* wlogits_host_ = nullptr;               ///< host-readable wlogits_ view (Metal UMA or h_wlogits_)

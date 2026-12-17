@@ -78,6 +78,9 @@ void set_dq_cache_i8_enabled_for_test(int mode);
 void set_q8_decode_v2_for_test(int mode, int fast_mode = -1) noexcept;
 bool metal_q8_decode_v2_enabled() noexcept;
 int metal_q8_fast_mode() noexcept;
+/// Zero-barrier direct multi-row Q8_0 GEMV toggle (STRATA_METAL_Q8_MR_DIRECT, unset = metal_m5_decode_enabled()).
+bool metal_q8_mr_direct_enabled() noexcept;
+void set_q8_mr_direct_for_test(int mode) noexcept;
 /// M5 decode fast-path toggle (STRATA_METAL_M5_DECODE, unset = is_apple10()) and test override (-1/0/1).
 bool metal_m5_decode_enabled();
 void set_m5_decode_for_test(int mode) noexcept;

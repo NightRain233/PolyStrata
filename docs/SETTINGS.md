@@ -11,7 +11,7 @@ A number or a word is set like any environment variable, for example `STRATA_KVA
 (`terminal/strata-<model>.json`), which the server passes to the engine. The Strata project's Terminal writes it there with
 `strata launch --set NAME=value`.
 
-## Switches you can turn on (474)
+## Switches you can turn on (476)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -187,6 +187,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_MEMORY_LIMIT_MIB` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_METAL_ARENA_GB` | number | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_BASINKV_QSA_PREFILL` | on / off | Mac | [MAC.md](MAC.md) |
+| `STRATA_METAL_BATCH_IDX_SEQS` | on / off | Mac | - |
 | `STRATA_METAL_BELL_CHUNK` | number | Mac | - |
 | `STRATA_METAL_BELL_FORCE` | on / off | Mac | [inkling.md](models/inkling.md) |
 | `STRATA_METAL_CONTIG` | number | Mac | [MAC.md](MAC.md) |
@@ -333,7 +334,6 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_POLY_GR_FUSED` | on / off | NVIDIA and AMD | - |
 | `STRATA_POLY_HC_FP8` | on / off | NVIDIA and AMD | - |
 | `STRATA_POLY_HC_UP_FUSED` | on / off | NVIDIA | - |
-| `STRATA_POLY_HYBRID_DF2` | on / off | NVIDIA and AMD | - |
 | `STRATA_POLY_INKLING_BELL_MULTI` | on / off | NVIDIA, Mac | [inkling.md](models/inkling.md) |
 | `STRATA_POLY_LEVIATHAN` | on / off | NVIDIA and AMD | - |
 | `STRATA_POLY_LM_HEAD_SM120` | on / off | NVIDIA | - |
@@ -359,6 +359,8 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_POLY_STREAM_STAGE` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_POLY_THIN_PREFILL` | on / off | NVIDIA and AMD | - |
 | `STRATA_POLY_TREE_DECAY` | number | NVIDIA and AMD | - |
+| `STRATA_POLY_TREE_FORK_PENALTY` | number | NVIDIA and AMD | - |
+| `STRATA_POLY_TREE_NODES` | number | NVIDIA and AMD | - |
 | `STRATA_POLY_TREE_TEMP` | number | NVIDIA and AMD | - |
 | `STRATA_POLY_TREE_WIDTH` | number | NVIDIA and AMD | - |
 | `STRATA_POLY_WARM_PIN_MIB` | number | NVIDIA | [qwen4.md](models/qwen4.md) |
@@ -492,7 +494,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_WDDM_MARGIN_MIB` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
 
-## Switches that go back to earlier behaviour (257)
+## Switches that go back to earlier behaviour (263)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
@@ -565,7 +567,9 @@ version made it the default.
 | `STRATA_METAL_GEMM_AUTO_TILE` | on / off | Mac | - | [MAC.md](MAC.md) |
 | `STRATA_METAL_GPU_PLE` | on / off | Mac | - | - |
 | `STRATA_METAL_GR_FUSED` | on / off | Mac | - | [MAC.md](MAC.md) |
+| `STRATA_METAL_GR_R16` | on / off | Mac | - | - |
 | `STRATA_METAL_GR_V2` | on / off | Mac | - | - |
+| `STRATA_METAL_GR_V2_MULTI` | on / off | Mac | - | - |
 | `STRATA_METAL_ICB` | on / off | Mac | - | - |
 | `STRATA_METAL_IQ3S_K1` | on / off | Mac | - | [M4_QUICK_BENCH.md](M4_QUICK_BENCH.md), [MAC.md](MAC.md) |
 | `STRATA_METAL_IQ3_MMA` | on / off | Mac | - | [MAC.md](MAC.md) |
@@ -586,6 +590,7 @@ version made it the default.
 | `STRATA_METAL_Q568_K1` | on / off | Mac | - | - |
 | `STRATA_METAL_Q8_DECODE_V2` | on / off | Mac | - | - |
 | `STRATA_METAL_Q8_KS4` | on / off | Mac | - | [MAC.md](MAC.md) |
+| `STRATA_METAL_Q8_MR_DIRECT` | on / off | Mac | - | - |
 | `STRATA_METAL_QSA_MERGE_GATE_Q8` | on / off | Mac | - | - |
 | `STRATA_METAL_QSA_MPP` | on / off | Mac | - | - |
 | `STRATA_METAL_QSA_TOPK_SMALL` | on / off | Mac | - | - |
@@ -627,6 +632,8 @@ version made it the default.
 | `STRATA_POLY_ASYNC_RETURN` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_POLY_ASYNC_SWAP` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_POLY_AUTO_PROFILE` | on / off | NVIDIA and AMD | - | - |
+| `STRATA_POLY_BATCH_ADAPT_BUDGET` | text | NVIDIA and AMD | - | - |
+| `STRATA_POLY_BATCH_DF2` | on / off | Mac | - | - |
 | `STRATA_POLY_BATCH_KV_F16` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_POLY_BELL` | on / off | NVIDIA and AMD, Mac | - | [inkling.md](models/inkling.md) |
 | `STRATA_POLY_BELL_MULTI` | on / off | NVIDIA and AMD, Mac | - | [inkling.md](models/inkling.md) |
@@ -655,6 +662,7 @@ version made it the default.
 | `STRATA_POLY_GR_FAST` | on / off | NVIDIA and AMD, Intel Arc | - | - |
 | `STRATA_POLY_GR_MMA` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_POLY_HIP_GROUPED` | on / off | NVIDIA and AMD | - | - |
+| `STRATA_POLY_HYBRID_DF2` | text | NVIDIA and AMD | - | - |
 | `STRATA_POLY_MIRROR_LENT` | on / off | NVIDIA | - | [inkling.md](models/inkling.md) |
 | `STRATA_POLY_MOE_FUSED` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_POLY_MTP_CUM` | on / off | NVIDIA and AMD | - | - |

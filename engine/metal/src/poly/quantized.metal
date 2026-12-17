@@ -4157,6 +4157,128 @@ template [[host_name("poly_mulr2_q8_0_fast_r4")]]  kernel decltype(poly_mulr2_q8
 template [[host_name("poly_mulr2_q8_0_fast_r8")]]  kernel decltype(poly_mulr2_q8_0_fast_t<2, 2, 8>)   poly_mulr2_q8_0_fast_t<2, 2, 8>;
 template [[host_name("poly_mulr2_q8_0_fast_r8_4")]] kernel decltype(poly_mulr2_q8_0_fast_t<4, 1, 8>)  poly_mulr2_q8_0_fast_t<4, 1, 8>;
 
+// Zero-barrier direct FP32-dot multi-row dense Q8_0 GEMV strictly for rows = 2..4 (kind == 0 non-indexed & kind == 9).
+// Rows 5..8 route to hardware simdgroup_half8x8 MMA instead.
+static inline float q8_0_q8_1_dot32(ushort4 u0, ushort4 u1, ushort4 u2, ushort4 u3, uint4 x0, uint4 x1) {
+    return (dot(float4(as_type<char4>(u0.xy)), float4(as_type<char4>(x0.x)))
+          + dot(float4(as_type<char4>(u0.zw)), float4(as_type<char4>(x0.y)))
+          + dot(float4(as_type<char4>(u1.xy)), float4(as_type<char4>(x0.z)))
+          + dot(float4(as_type<char4>(u1.zw)), float4(as_type<char4>(x0.w))))
+         + (dot(float4(as_type<char4>(u2.xy)), float4(as_type<char4>(x1.x)))
+          + dot(float4(as_type<char4>(u2.zw)), float4(as_type<char4>(x1.y)))
+          + dot(float4(as_type<char4>(u3.xy)), float4(as_type<char4>(x1.z)))
+          + dot(float4(as_type<char4>(u3.zw)), float4(as_type<char4>(x1.w))));
+}
+
+// Half-warp (16 lanes/row, 2 outputs/SG) zero-barrier direct Q8_0 GEMV specialized for ni == 512 (nb32 == 16):
+// keeps all 32 SIMD lanes busy with 1 block per lane and 4-step half-warp shuffle reduction.
+template<int NSG, int MAXR>
+kernel void poly_mulr2_q8_0_direct_16_t(constant QArgs& a [[buffer(0)]], uint3 group [[threadgroup_position_in_grid]],
+                                        uint tid [[thread_index_in_threadgroup]]) {
+    const uint sg = tid >> 5u, lane = tid & 31u;
+    device const uchar* w0 = nullptr;
+    device const uchar* x0 = nullptr;
+    device float* out_y = nullptr;
+    int no = 0, o0 = 0;
+    ulong xstride = 0, ystride = 0;
+    if (!map_fast_group(a, group.x * uint(NSG) + sg, 2u, w0, x0, out_y, no, o0, xstride, ystride)) return;
+
+    const uint half_id = lane >> 4u;
+    const uint blk = lane & 15u;
+    const int o = o0 + int(half_id);
+    if (o >= no) return;
+
+    const int rows = a.rows;
+    device const block_q8_0* b0 = reinterpret_cast<device const block_q8_0*>(w0) + ulong(o) * 16ul + ulong(blk);
+    device const packed_ushort4* qp0 = reinterpret_cast<device const packed_ushort4*>(b0->qs);
+    const float dw0 = float(b0->d);
+    const ushort4 u00 = ushort4(qp0[0]), u01 = ushort4(qp0[1]);
+    const ushort4 u02 = ushort4(qp0[2]), u03 = ushort4(qp0[3]);
+
+#pragma clang loop unroll(full)
+    for (int t = 0; t < MAXR; ++t) {
+        if (t < rows) {
+            device const uchar* xb = x0 + ulong(t) * xstride + ulong(blk) * 36ul;
+            const float dx = float(*reinterpret_cast<device const half*>(xb));
+            device const packed_uint4* xp = reinterpret_cast<device const packed_uint4*>(xb + 4u);
+            float v = (dw0 * dx) * q8_0_q8_1_dot32(u00, u01, u02, u03, uint4(xp[0]), uint4(xp[1]));
+            v += simd_shuffle_xor(v, 8u);
+            v += simd_shuffle_xor(v, 4u);
+            v += simd_shuffle_xor(v, 2u);
+            v += simd_shuffle_xor(v, 1u);
+            if (blk == 0u) out_y[ulong(t) * ystride + ulong(o)] = v;
+        }
+    }
+}
+
+// NR=2 zero-barrier direct Q8_0 GEMV (NSG=2: 4 outputs/TG, 64 threads for no <= 2048; NSG=4: 8 outputs/TG, 128 threads for no > 2048).
+// Issues 2-row pipelined block_q8_0 loads and reuses each x block across both adjacent output rows.
+template<int NSG, int MAXR>
+kernel void poly_mulr2_q8_0_direct_w_t(constant QArgs& a [[buffer(0)]], uint3 group [[threadgroup_position_in_grid]],
+                                       uint tid [[thread_index_in_threadgroup]]) {
+    const uint sg = tid >> 5u, lane = tid & 31u;
+    device const uchar* w0 = nullptr;
+    device const uchar* x0 = nullptr;
+    device float* out_y = nullptr;
+    int no = 0, o0 = 0;
+    ulong xstride = 0, ystride = 0;
+    if (!map_fast_group(a, group.x * uint(NSG) + sg, 2u, w0, x0, out_y, no, o0, xstride, ystride)) return;
+
+    const int rows = a.rows;
+    const uint nb32 = uint(a.ni >> 5);
+    const int o1 = min(o0 + 1, no - 1);
+    device const block_q8_0* w_base = reinterpret_cast<device const block_q8_0*>(w0);
+    device const block_q8_0* w_row0 = w_base + ulong(o0) * ulong(nb32);
+    device const block_q8_0* w_row1 = w_base + ulong(o1) * ulong(nb32);
+
+    float acc0[MAXR], acc1[MAXR];
+#pragma clang loop unroll(full)
+    for (int t = 0; t < MAXR; ++t) { acc0[t] = 0.0f; acc1[t] = 0.0f; }
+
+    for (uint blk = lane; blk < nb32; blk += 32u) {
+        device const block_q8_0* b0 = w_row0 + ulong(blk);
+        device const block_q8_0* b1 = w_row1 + ulong(blk);
+        device const packed_ushort4* qp0 = reinterpret_cast<device const packed_ushort4*>(b0->qs);
+        device const packed_ushort4* qp1 = reinterpret_cast<device const packed_ushort4*>(b1->qs);
+        const float dw0 = float(b0->d);
+        const ushort4 u00 = ushort4(qp0[0]), u01 = ushort4(qp0[1]);
+        const ushort4 u02 = ushort4(qp0[2]), u03 = ushort4(qp0[3]);
+        const float dw1 = float(b1->d);
+        const ushort4 u10 = ushort4(qp1[0]), u11 = ushort4(qp1[1]);
+        const ushort4 u12 = ushort4(qp1[2]), u13 = ushort4(qp1[3]);
+#pragma clang loop unroll(full)
+        for (int t = 0; t < MAXR; ++t) {
+            if (t < rows) {
+                device const uchar* xb = x0 + ulong(t) * xstride + ulong(blk) * 36ul;
+                const float dx = float(*reinterpret_cast<device const half*>(xb));
+                device const packed_uint4* xp = reinterpret_cast<device const packed_uint4*>(xb + 4u);
+                const uint4 xv0 = uint4(xp[0]), xv1 = uint4(xp[1]);
+                const float s0 = q8_0_q8_1_dot32(u00, u01, u02, u03, xv0, xv1);
+                const float s1 = q8_0_q8_1_dot32(u10, u11, u12, u13, xv0, xv1);
+                acc0[t] = fma(dw0 * dx, s0, acc0[t]);
+                acc1[t] = fma(dw1 * dx, s1, acc1[t]);
+            }
+        }
+    }
+
+#pragma clang loop unroll(full)
+    for (int t = 0; t < MAXR; ++t) {
+        if (t < rows) {
+            const float tot0 = simd_sum(acc0[t]);
+            const float tot1 = simd_sum(acc1[t]);
+            if (lane == 0u) {
+                out_y[ulong(t) * ystride + ulong(o0)] = tot0;
+                if (o0 + 1 < no) out_y[ulong(t) * ystride + ulong(o0 + 1)] = tot1;
+            }
+        }
+    }
+}
+
+template [[host_name("poly_mulr2_q8_0_direct_r4")]]    kernel decltype(poly_mulr2_q8_0_direct_w_t<2, 4>)  poly_mulr2_q8_0_direct_w_t<2, 4>;
+template [[host_name("poly_mulr2_q8_0_direct_w_r4")]]  kernel decltype(poly_mulr2_q8_0_direct_w_t<4, 4>)  poly_mulr2_q8_0_direct_w_t<4, 4>;
+template [[host_name("poly_mulr2_q8_0_direct_16_r4")]] kernel decltype(poly_mulr2_q8_0_direct_16_t<2, 4>) poly_mulr2_q8_0_direct_16_t<2, 4>;
+template [[host_name("poly_mulr2_q8_0_direct_16w_r4")]] kernel decltype(poly_mulr2_q8_0_direct_16_t<4, 4>) poly_mulr2_q8_0_direct_16_t<4, 4>;
+
 // Single-read vectorized MoE indirect matvec (kind == 1) for Q6_K: 16 lanes/superblock (2 superblocks in parallel
 // across 32 lanes) so Qwen4's ni = 512 down projection executes in one full-SIMD pass reading ql/qh ONCE (+28% BW).
 template<int NSG, int NR>
