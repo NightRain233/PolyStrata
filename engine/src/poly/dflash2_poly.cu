@@ -2316,7 +2316,7 @@ __global__ void __launch_bounds__(256) select_tree_kernel(
     int rank, int rows, int64_t vocab_size, float out_mult, float softcap,
     const int32_t* anchor_tok, int32_t* out_tok, float* out_prob,
     const int32_t* draw_meta, int32_t* out_q_ids, float* out_q_p,
-    PolyTreeSpec* out_tree, float tree_temp, float depth_decay, int max_width) {
+    PolyTreeSpec* out_tree, float tree_temp, float depth_decay, int max_width, int max_nodes) {
     poly_pdl_trigger();
     poly_pdl_wait();
     __shared__ float vp[256];
@@ -2340,17 +2340,20 @@ __global__ void __launch_bounds__(256) select_tree_kernel(
 
     const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
     const float draw_temp = draw_meta ? __int_as_float(draw_meta[0]) : 0.0f;
-    const bool use_tree = (rows >= 2 && rows <= 7 && tree_temp > 0.0f && max_width >= 2 && draw_temp <= 0.0f);
+    const int budget = (max_nodes >= 2 && max_nodes <= rows + 1) ? max_nodes : (rows + 1);
+    const int tree_drafts = budget - 1;
+    const bool use_tree = (rows >= 2 && rows <= 7 && tree_drafts >= 2 && tree_temp > 0.0f && max_width >= 2 && draw_temp <= 0.0f);
 
     if (!use_tree) {
+        const int lin_rows = (draw_temp > 0.0f) ? rows : tree_drafts;
         if (tid == 0) {
             int a = *anchor_tok;
             if (a < 0 || (int64_t) a >= vocab_size) a = 0;
             raw_tok[0] = a;
-            if (out_tree) fill_linear_poly_tree(*out_tree, rows + 1);
+            if (out_tree) fill_linear_poly_tree(*out_tree, lin_rows + 1);
         }
         __syncthreads();
-        for (int i = 0; i < rows; ++i) {
+        for (int i = 0; i < lin_rows; ++i) {
             const int prev = raw_tok[i];
             if constexpr (Q4) {
                 vp[tid] = q4row_at(reinterpret_cast<const uint8_t*>(pred_cb) + (size_t) prev * (rank / 32 * 18), tid) *
@@ -2442,10 +2445,16 @@ __global__ void __launch_bounds__(256) select_tree_kernel(
             }
             __syncthreads();
         }
+        if (tid == 0) {
+            for (int i = lin_rows; i < rows; ++i) {
+                out_tok[i] = 0;
+                out_prob[i] = 0.0f;
+            }
+        }
         return;
     }
 
-    // Best-first Lattice-DDTree growth (1 root + `rows` drafted nodes, total n = rows + 1 <= 8)
+    // Best-first Lattice-DDTree growth (1 root + `tree_drafts` drafted nodes, total n = budget <= 8)
     if (tid == 0) {
         int a = *anchor_tok;
         if (a < 0 || (int64_t) a >= vocab_size) a = 0;
@@ -2462,7 +2471,7 @@ __global__ void __launch_bounds__(256) select_tree_kernel(
     __syncthreads();
 
     const float inv_tree_t = 1.0f / tree_temp;
-    for (int step = 0; step < rows; ++step) {
+    for (int step = 0; step < tree_drafts; ++step) {
         const int u = expand_u;
         if (u >= 0) {
             const int s = (int) raw_dep[u];
@@ -2585,14 +2594,14 @@ __global__ void __launch_bounds__(256) select_tree_kernel(
             const float denom = raw_prob[best_u] * depth_decay;
             raw_cond[v] = (best_p > 0.0f && denom > 0.0f) ? fminf(1.0f, best_p / denom) : 0.0f;
             top1_p[v] = 1.0f;
-            expand_u = ((int) raw_dep[v] < rows && step + 1 < rows) ? v : -1;
+            expand_u = ((int) raw_dep[v] < rows && step + 1 < tree_drafts) ? v : -1;
         }
         __syncthreads();
     }
 
     // Pre-order DFS renumbering (highest-prob child first) + populate PolyTreeSpec
     if (tid == 0) {
-        const int n_nodes = rows + 1;
+        const int n_nodes = budget;
         for (int i = 0; i < 8; ++i) ch_cnt[i] = 0;
         for (int r = 1; r < n_nodes; ++r) {
             const int p = (int) raw_par[r];
@@ -2612,13 +2621,13 @@ __global__ void __launch_bounds__(256) select_tree_kernel(
             for (int i = 0; i < 6; ++i) out_tree->_pad[i] = 0;
             int next_bslot = 0;
             int is_lin = 1;
-            for (int b = 0; b < 8; ++b) {
+            for (int b = 0; b < PolyTreeSpec::kMaxNodes; ++b) {
                 if (b >= n_nodes) {
                     out_tree->parent[b] = (int8_t) -1;
                     out_tree->depth[b] = (int8_t) 0;
                     out_tree->branch_slot[b] = (int8_t) -1;
                     out_tree->mask[b] = 0u;
-                    for (int d = 0; d < 8; ++d) out_tree->anc[b][d] = 0;
+                    for (int d = 0; d < PolyTreeSpec::kMaxNodes; ++d) out_tree->anc[b][d] = 0;
                     for (int k = 0; k < 3; ++k) out_tree->gdn_anc[b][k] = (int8_t) -1;
                     for (int k = 0; k < 3; ++k) out_tree->ple_anc[b][k] = (int8_t) -1;
                     continue;
@@ -2633,16 +2642,17 @@ __global__ void __launch_bounds__(256) select_tree_kernel(
                 out_tree->parent[b] = par;
                 out_tree->depth[b] = dep;
                 if (b > 0 && par != b - 1) is_lin = 0;
-                out_tree->branch_slot[b] = (ch_cnt[r] >= 2) ? (int8_t) (next_bslot++) : (int8_t) -1;
+                out_tree->branch_slot[b] =
+                    (ch_cnt[r] >= 2 && next_bslot < PolyTreeSpec::kMaxBranchSlots) ? (int8_t) (next_bslot++) : (int8_t) -1;
                 if (b == 0) {
                     out_tree->mask[0] = 1u;
                     out_tree->anc[0][0] = 0;
-                    for (int d = 1; d < 8; ++d) out_tree->anc[0][d] = 0;
+                    for (int d = 1; d < PolyTreeSpec::kMaxNodes; ++d) out_tree->anc[0][d] = 0;
                 } else {
                     out_tree->mask[b] = (uint16_t) (out_tree->mask[(int) par] | (1u << b));
                     for (int d = 0; d < dep; ++d) out_tree->anc[b][d] = out_tree->anc[(int) par][d];
                     out_tree->anc[b][(int) dep] = (int8_t) b;
-                    for (int d = dep + 1; d < 8; ++d) out_tree->anc[b][d] = 0;
+                    for (int d = dep + 1; d < PolyTreeSpec::kMaxNodes; ++d) out_tree->anc[b][d] = 0;
                 }
                 out_tree->gdn_anc[b][0] = (dep >= 3) ? out_tree->anc[b][dep - 3] : (int8_t) (dep - 3);
                 out_tree->gdn_anc[b][1] = (dep >= 2) ? out_tree->anc[b][dep - 2] : (int8_t) (dep - 2);
@@ -2651,6 +2661,7 @@ __global__ void __launch_bounds__(256) select_tree_kernel(
                 out_tree->ple_anc[b][1] = (dep >= 6) ? out_tree->anc[b][dep - 6] : (int8_t) (dep - 6);
                 out_tree->ple_anc[b][2] = (dep >= 3) ? out_tree->anc[b][dep - 3] : (int8_t) (dep - 3);
             }
+            for (int i = 0; i < 8; ++i) out_tree->_tail[i] = 0;
             out_tree->is_linear = (int8_t) is_lin;
             if (is_lin) {
                 for (int b = 1; b < n_nodes; ++b) out_prob[b - 1] = raw_cond[dfs_to_raw[b]];
@@ -2661,6 +2672,10 @@ __global__ void __launch_bounds__(256) select_tree_kernel(
                 out_tok[b - 1] = raw_tok[r];
                 out_prob[b - 1] = raw_prob[r];
             }
+        }
+        for (int i = n_nodes - 1; i < rows; ++i) {
+            out_tok[i] = 0;
+            out_prob[i] = 0.0f;
         }
     }
 }
@@ -3197,12 +3212,13 @@ struct DFlash2Drafter::Impl {
     float* out_prob = nullptr;   // device alias
     int32_t* out_q_ids = nullptr;  // device alias [kMaxDrafts * kTopK]
     float* out_q_p = nullptr;      // device alias [kMaxDrafts * kTopK]
-    PolyTreeSpec* h_tree = nullptr; // mapped pinned PolyTreeSpec (160 B)
+    PolyTreeSpec* h_tree = nullptr; // mapped pinned PolyTreeSpec (448 B)
     PolyTreeSpec* d_tree = nullptr; // device alias
     bool tree_on = false;
     float tree_temp = 1.0f;
     float tree_decay = 0.96f;
     int tree_width = 4;
+    int tree_max_nodes = 8;
 
     float* landing = nullptr;    // [kLandingRows][n_taps * N]
     float* kring[8] = {};
@@ -4006,16 +4022,17 @@ struct DFlash2Drafter::Impl {
             }
 
             if (tree_on && d_tree != nullptr) {
+                const int tree_budget = std::clamp(tree_max_nodes, 2, ndraft + 1);
                 if (cb_q4) {
                     poly_launch_pdl(select_tree_kernel<true>, dim3(1), dim3(256), 0, st, hsel, topval, toptok, pred_cb,
                                     succ_cb, cfg.selector_rank, ndraft, cfg.vocab_size, cfg.output_multiplier,
                                     cfg.logit_softcap, d_meta + 16, out_tok, out_prob, d_meta + 19, out_q_ids, out_q_p,
-                                    d_tree, tree_temp, tree_decay, tree_width);
+                                    d_tree, tree_temp, tree_decay, tree_width, tree_budget);
                 } else {
                     poly_launch_pdl(select_tree_kernel<false>, dim3(1), dim3(256), 0, st, hsel, topval, toptok, pred_cb,
                                     succ_cb, cfg.selector_rank, ndraft, cfg.vocab_size, cfg.output_multiplier,
                                     cfg.logit_softcap, d_meta + 16, out_tok, out_prob, d_meta + 19, out_q_ids, out_q_p,
-                                    d_tree, tree_temp, tree_decay, tree_width);
+                                    d_tree, tree_temp, tree_decay, tree_width, tree_budget);
                 }
             } else if (cb_q4) {
                 poly_launch_pdl(select_kernel<true>, dim3(1), dim3(256), 0, st, hsel, topval, toptok, pred_cb, succ_cb,
@@ -5910,10 +5927,12 @@ void DFlash2Drafter::set_max_drafts(int n) {
 
 int DFlash2Drafter::max_drafts() const { return impl_->ndraft; }
 
-void DFlash2Drafter::set_tree_mode(bool on, float temp, float depth_decay, int max_width) {
+void DFlash2Drafter::set_tree_mode(bool on, float temp, float depth_decay, int max_width, int max_nodes) {
     max_width = std::max(1, std::min(max_width, 16));
+    max_nodes = std::clamp(max_nodes, 2, kMaxRows);
     const bool changed = (impl_->tree_on != on) || (impl_->tree_temp != temp) ||
-                         (impl_->tree_decay != depth_decay) || (impl_->tree_width != max_width);
+                         (impl_->tree_decay != depth_decay) || (impl_->tree_width != max_width) ||
+                         (impl_->tree_max_nodes != max_nodes);
     if (!changed) return;
     if (impl_->device >= 0) {
         const OnDevice on_dev(impl_->device);
@@ -5924,9 +5943,16 @@ void DFlash2Drafter::set_tree_mode(bool on, float temp, float depth_decay, int m
     impl_->tree_temp = temp;
     impl_->tree_decay = depth_decay;
     impl_->tree_width = max_width;
+    impl_->tree_max_nodes = max_nodes;
 }
 
 bool DFlash2Drafter::tree_mode() const { return impl_ && impl_->tree_on && impl_->h_tree != nullptr; }
+int DFlash2Drafter::tree_nodes() const { return impl_ ? impl_->tree_max_nodes : kMaxRows; }
+int DFlash2Drafter::max_tree_nodes() const { return kMaxRows; }
+int DFlash2Drafter::output_drafts() const {
+    return tree_mode() ? std::clamp(tree_nodes(), 2, kMaxRows) - 1 : max_drafts();
+}
+int DFlash2Drafter::landing_rows() const { return kLandingRows; }
 
 const PolyTreeSpec* DFlash2Drafter::last_tree() const {
     return (impl_ && impl_->tree_on && impl_->h_tree) ? impl_->h_tree : nullptr;

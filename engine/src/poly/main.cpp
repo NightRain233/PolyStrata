@@ -7,6 +7,7 @@
 // STOP and QUIT in, and RESUME, PP, T, DONE and ERR out.
 #include "conversations.hpp"
 #include "basinkv.hpp"
+#include "batch_budget.hpp"
 #include "dflash2_poly.hpp"
 #include "engine.hpp"
 #include "runtime.hpp"
@@ -871,7 +872,9 @@ struct Session {
 
     void sync_policy_all_cached() {
         const int tot = engine.total_experts();
-        policy.set_all_cached(tot > 0 && engine.cached_experts() >= tot);
+        const bool ac = tot > 0 && engine.cached_experts() >= tot;
+        policy.set_all_cached(ac);
+        guesses.set_all_cached(ac);
     }
 
     void init_grammar(const std::string& model_path, bool enable) {
@@ -1805,24 +1808,37 @@ struct Session {
                             bt->n - 1 <= engine.block_drafts() && !use.lookup) {
                             // Pillar 1: MoE-Coherent Dynamic Tree D-Cut pruning.
                             // Select the connected best-first subtree K in [2..bt->n] maximizing expected accepted
-                            // tokens / (estimated verify latency * (1 + 0.08 * forks)). If optimal K has 0 forks,
+                            // tokens / (estimated verify latency * (1 + fork_pen * forks)). If optimal K has 0 forks,
                             // collapse to pure linear (unlocking MEGA_GRAPH zero-host-sync).
-                            const int tn = (int) bt->n;
-                            int32_t bt_tok[8] = {};
-                            float bt_prob[8] = {};
+                            static const double env_fork_pen = [] {
+                                const char* v = std::getenv("STRATA_POLY_TREE_FORK_PENALTY");
+                                if (v && *v) {
+                                    char* end = nullptr;
+                                    const double x = std::strtod(v, &end);
+                                    if (end != v && *end == '\0' && std::isfinite(x) && x >= 0.0) return x;
+                                }
+                                return -1.0;
+                            }();
+                            const bool ac = guesses.all_cached();
+                            const double fork_pen = (env_fork_pen >= 0.0) ? env_fork_pen : (ac ? 0.0 : 0.08);
+                            constexpr int kMaxTN = strata::poly::PolyTreeSpec::kMaxNodes;
+                            const int tn = std::min((int) bt->n, kMaxTN);
+                            int32_t bt_tok[kMaxTN] = {};
+                            float bt_prob[kMaxTN] = {};
                             bt_tok[0] = t;
                             bt_prob[0] = 1.0f;
                             for (int b = 1; b < tn; ++b) {
                                 bt_tok[b] = engine.block_token(b - 1);
                                 bt_prob[b] = engine.block_prob(b - 1);
                             }
-                            bool in_sub[8] = {};
+                            bool in_sub[kMaxTN] = {};
                             in_sub[0] = true;
-                            int sel_order[8] = {};
+                            int sel_order[kMaxTN] = {};
                             sel_order[0] = 0;
-                            int nch_sub[8] = {};
-                            int forks_at[9] = {};
-                            double exp_at[9] = {};
+                            int sel_cnt = 1;
+                            int nch_sub[kMaxTN] = {};
+                            int forks_at[kMaxTN + 1] = {};
+                            double exp_at[kMaxTN + 1] = {};
                             exp_at[1] = 1.0;
                             int cur_forks = 0;
                             for (int sz = 2; sz <= tn; ++sz) {
@@ -1835,7 +1851,7 @@ struct Session {
                                     const double cal_p =
                                         std::clamp((double) bt_prob[b] * guesses.depth_cal((int) bt->depth[b] - 1),
                                                    0.0, 0.995);
-                                    const double v = (nch_sub[par] > 0) ? (cal_p * 0.85) : cal_p;
+                                    const double v = (!ac && nch_sub[par] > 0) ? (cal_p * 0.85) : cal_p;
                                     if (v > best_val) {
                                         best_val = v;
                                         best_b = b;
@@ -1844,6 +1860,7 @@ struct Session {
                                 if (best_b < 0) break;
                                 in_sub[best_b] = true;
                                 sel_order[sz - 1] = best_b;
+                                sel_cnt = sz;
                                 const int par = (int) bt->parent[best_b];
                                 if (nch_sub[par] > 0) ++cur_forks;
                                 ++nch_sub[par];
@@ -1854,22 +1871,27 @@ struct Session {
                                 forks_at[sz] = cur_forks;
                             }
                             int best_k = 1;
-                            double best_rate = 1.0 / std::max(1e-6, guesses.estimate_window_ms(1));
-                            for (int sz = 2; sz <= tn; ++sz) {
-                                if (exp_at[sz] <= 0.0) break;
-                                const double cost =
-                                    guesses.estimate_window_ms(sz) * (1.0 + 0.08 * (double) forks_at[sz]);
-                                const double rate = exp_at[sz] / std::max(1e-6, cost);
-                                if (rate > best_rate) {
-                                    best_rate = rate;
-                                    best_k = sz;
+                            if (Guesses::dcut_force_max()) {
+                                best_k = sel_cnt;
+                            } else {
+                                double best_rate = 1.0 / std::max(1e-6, guesses.estimate_window_ms(1));
+                                for (int sz = 2; sz <= sel_cnt; ++sz) {
+                                    if (exp_at[sz] <= 0.0) break;
+                                    const double cost =
+                                        guesses.estimate_window_ms(sz) * (1.0 + fork_pen * (double) forks_at[sz]);
+                                    const double rate = exp_at[sz] / std::max(1e-6, cost);
+                                    if (rate > best_rate) {
+                                        best_rate = rate;
+                                        best_k = sz;
+                                    }
                                 }
                             }
                             if (best_k >= 2) {
-                                int map_old_to_new[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
-                                int8_t r_par[8] = {};
-                                int32_t r_tok[8] = {};
-                                float r_prob[8] = {};
+                                int map_old_to_new[kMaxTN];
+                                std::fill(map_old_to_new, map_old_to_new + kMaxTN, -1);
+                                int8_t r_par[kMaxTN] = {};
+                                int32_t r_tok[kMaxTN] = {};
+                                float r_prob[kMaxTN] = {};
                                 for (int idx = 0; idx < best_k; ++idx) {
                                     const int ob = sel_order[idx];
                                     map_old_to_new[ob] = idx;
@@ -2146,8 +2168,9 @@ struct Session {
                 if (card_picks) {
                     engine.eval_picks(grammar != nullptr);
                     const bool can_fuse_grammar = !grammar || grammar->can_fuse_window(w, use.t);
-                    if (can_fuse_grammar && engine.can_fuse_draft() && active_tree == nullptr && !use.lookup && match < 6 &&
-                        engine.pos() + use.t + engine.draft_block_cap() <= engine.max_context() &&
+                    if (can_fuse_grammar && engine.can_fuse_draft() &&
+                        (active_tree == nullptr || (!grammar && engine.can_fuse_tree_draft())) && !use.lookup &&
+                        match < 6 && engine.pos() + use.t + engine.draft_block_cap() <= engine.max_context() &&
                         r.produced + use.t < max_new)
                         engine.fuse_draft_next();
                 }
@@ -2227,7 +2250,7 @@ struct Session {
                     cpath.idx[0] = 0;
                     int cur = 0;
                     int n_acc = 1;
-                    int32_t acc_toks[8] = {};
+                    int32_t acc_toks[strata::poly::PolyTreeSpec::kMaxNodes] = {};
                     acc_toks[0] = w[0];
                     bool any_override = false;
                     t = card_picks ? pick_picked_row(0, any_override) : pick(engine.logits_of(0));
@@ -2250,6 +2273,7 @@ struct Session {
                     }
                     right = n_acc - 1;
                     engine.keep(n_acc, &cpath);
+                    if (any_override) engine.clear_fused_draft();
                     kept.read(acc_toks, n_acc);
                 } else {
                     bool any_override = false;
@@ -3530,7 +3554,7 @@ int serve(Session& ss) {
     bool bdec_open = false;
     Clock::time_point bdec_t0;
     strata::poly::Stats bdec_st0;
-    int64_t bdec_tokens = 0, bdec_steps = 0, bdec_drafts_off = 0, bdec_drafts_acc = 0;
+    int64_t bdec_tokens = 0, bdec_steps = 0, bdec_drafts_off = 0, bdec_drafts_acc = 0, bdec_rows = 0;
     int bdec_slots_max = 0;
     const auto flush_batch_decode_window = [&](bool force) {
         if (!ss.trace_events || !bdec_open) return;
@@ -3541,13 +3565,13 @@ int serve(Session& ss) {
             char extra[256];
             std::snprintf(extra, sizeof(extra),
                           "\"tokens\":%lld,\"batch\":true,\"active_slots\":%d,\"steps\":%lld,"
-                          "\"drafts_offered\":%lld,\"drafts_accepted\":%lld",
+                          "\"drafts_offered\":%lld,\"drafts_accepted\":%lld,\"batch_rows\":%lld",
                           (long long) bdec_tokens, bdec_slots_max, (long long) bdec_steps,
-                          (long long) bdec_drafts_off, (long long) bdec_drafts_acc);
+                          (long long) bdec_drafts_off, (long long) bdec_drafts_acc, (long long) bdec_rows);
             emit_ttrace_stats("decode_window", unix_ms_now(), wms, cur, bdec_st0, extra);
             std::fflush(stdout);
         }
-        bdec_tokens = bdec_steps = bdec_drafts_off = bdec_drafts_acc = 0;
+        bdec_tokens = bdec_steps = bdec_drafts_off = bdec_drafts_acc = bdec_rows = 0;
         bdec_slots_max = 0;
         bdec_open = !force;
         if (bdec_open) {
@@ -3604,7 +3628,23 @@ int serve(Session& ss) {
     std::vector<int> seqs, kept, row_of, draft_seqs;
     std::vector<int32_t> feed, guess, picked, draft_feed, draft_out;
     std::vector<size_t> which, draft_idx;
+    std::vector<int> win_counts, slot_max_win, draft_cnt, elig_cnt, batch_acc_kept, batch_acc_match;
+    std::vector<int32_t> win_toks, batch_drafts, elig_drafts, batch_next_tok;
+    std::vector<float> batch_probs, elig_probs;
+    std::vector<std::vector<int32_t>> batch_out_toks;
     size_t batch_mtp_rr = 0;
+    const int adapt_env = strata::poly::parse_batch_adapt_budget_env(std::getenv("STRATA_POLY_BATCH_ADAPT_BUDGET"));
+    const bool adapt_budget_on = (adapt_env != 0);
+    strata::poly::ConcaveStepCostModel batch_cost_model(
+        engine.n_expert(), engine.n_used(),
+        std::max(1, engine.step_windows_max_rows()), /*fresh_rounds=*/64);
+    strata::poly::MultiLaneDepthCalibrator batch_depth_cal;
+    strata::poly::BatchBudgetAllocator batch_budget_alloc;
+    int batch_first_obs_r = 0;
+    bool batch_probed_alt_r = false;
+    int batch_probe_attempts = 0;
+    std::vector<strata::poly::LaneDraftInput> lane_inputs;
+    std::vector<uint8_t> batch_ended_early;
     struct SoloDf2State {
         int slot = -1;
         Guesses guesses;
@@ -3709,11 +3749,11 @@ int serve(Session& ss) {
             std::any_of(which.begin(), which.end(), [&](size_t b) { return slots[b].grammar != nullptr; });
         const bool on_card =
             std::all_of(which.begin(), which.end(), [&](size_t b) { return Sampler::greedy(slots[b].s); });
-        // Opt-in Hybrid DFlash2 (STRATA_POLY_HYBRID_DF2=1): when exactly one batch slot is active,
-        // seq 0 is idle, and no new stdin command is queued, run that lone slot through DFlash2
-        // block verify (preserving blk.40 KV/hn_ for instant lossless handoff to --batch-mtp on active>=2).
-        if (which.size() == 1 && !seq0_busy && engine.hybrid_df2_active() && engine.max_window() > 1 &&
-            !lines.has_waiting()) {
+        // Opt-in Hybrid DFlash2 (STRATA_POLY_HYBRID_DF2=1) or Batch DFlash2 (STRATA_POLY_BATCH_DF2): when exactly one
+        // batch slot is active, seq 0 is idle, and no new stdin command is queued, run that lone slot through DFlash2
+        // block verify (keeping its DFlash2 KV ring warm across 1 -> N -> 1 active transitions).
+        if (which.size() == 1 && !seq0_busy && (engine.hybrid_df2_active() || engine.supports_batch_df2()) &&
+            engine.max_window() > 1 && !lines.has_waiting()) {
             const size_t b = which[0];
             Slot& sl = slots[b];
             const int seq = (int) b + 1;
@@ -3995,18 +4035,191 @@ int serve(Session& ss) {
             }
         }
         solo_df2.prefetched = false;
+        engine.clear_fused_draft();
         flush_solo_df2_decode_window(true);
         if (ss.trace_events && !bdec_open) {
             bdec_open = true;
             bdec_t0 = Clock::now();
             bdec_st0 = engine.stats();
         }
+        const bool batch_df2 = engine.steps_windows() && engine.supports_batch_df2() && seqs.size() >= 2 &&
+                               (int) seqs.size() <= engine.step_windows_max_rows();
         // --basinkv-pool-mib: a step the shared cold pool cannot take first gives it the blocks that finished slots
         // still hold for a later request (once), then ends the step's answers as below
         bool reclaimed = false;
+        double batch_draft_ms = -1.0;
+        double bstep_ms = 0.0;
+        double bkeep_ms = 0.0;
+        int batch_max_d = 0;
+        bool step_is_alt_probe = false;
     retry_step:
+        batch_draft_ms = -1.0;
+        bstep_ms = 0.0;
+        bkeep_ms = 0.0;
+        batch_max_d = 0;
+        step_is_alt_probe = false;
         try {
-            if (guessing) {
+            if (batch_df2) {
+                const size_t n_act = seqs.size();
+                const int blk_cap = std::clamp(engine.draft_block_cap(), 2, strata::poly::DFlash2Drafter::kMaxRows);
+                const int max_d = blk_cap - 1;
+                batch_max_d = max_d;
+                const int r_cap = engine.step_windows_max_rows();
+
+                draft_seqs.clear();
+                draft_feed.clear();
+                draft_idx.clear();
+                for (size_t i = 0; i < n_act; ++i) {
+                    const Slot& sl = slots[which[i]];
+                    if (sl.stop || sl.produced + 1 >= sl.max_new ||
+                        (long long) sl.held.size() + 3 > engine.max_context())
+                        continue;
+                    draft_seqs.push_back(seqs[i]);
+                    draft_feed.push_back(feed[i]);
+                    draft_idx.push_back(i);
+                }
+
+                batch_drafts.assign(n_act * (size_t) max_d, -1);
+                batch_probs.assign(n_act * (size_t) max_d, 0.f);
+                draft_cnt.assign(n_act, 0);
+                if (!draft_seqs.empty()) {
+                    const size_t n_elig = draft_seqs.size();
+                    elig_drafts.assign(n_elig * (size_t) max_d, -1);
+                    elig_probs.assign(n_elig * (size_t) max_d, 0.f);
+                    elig_cnt.assign(n_elig, 0);
+                    const auto dt0 = Clock::now();
+                    if (engine.draft_batch_blocks(draft_seqs.data(), draft_feed.data(), (int) n_elig,
+                                                  elig_drafts.data(), elig_probs.data(), max_d, elig_cnt.data())) {
+                        batch_draft_ms = ms_since(dt0);
+                        for (size_t k = 0; k < n_elig; ++k) {
+                            const size_t idx = draft_idx[k];
+                            const int c = std::clamp(elig_cnt[k], 0, max_d);
+                            draft_cnt[idx] = c;
+                            for (int j = 0; j < c; ++j) {
+                                batch_drafts[idx * (size_t) max_d + (size_t) j] =
+                                    elig_drafts[k * (size_t) max_d + (size_t) j];
+                                batch_probs[idx * (size_t) max_d + (size_t) j] =
+                                    elig_probs[k * (size_t) max_d + (size_t) j];
+                            }
+                        }
+                    }
+                }
+
+                if (adapt_budget_on && Guesses::dcut_enabled()) {
+                    lane_inputs.resize(n_act);
+                    int sum_avail = 0;
+                    for (size_t i = 0; i < n_act; ++i) {
+                        Slot& sl = slots[which[i]];
+                        int avail = draft_cnt[i];
+                        const int64_t rem_new = std::max<int64_t>(1, sl.max_new - sl.produced);
+                        const int64_t rem_ctx =
+                            std::max<int64_t>(1, (int64_t) engine.max_context() - (int64_t) sl.held.size() - 1);
+                        avail = (int) std::min<int64_t>({(int64_t) avail, (int64_t) max_d, rem_new - 1, rem_ctx - 1});
+                        if (sl.stop || avail < 0) avail = 0;
+                        int32_t* drow = batch_drafts.data() + i * (size_t) max_d;
+                        if (sl.grammar && sl.grammar->active() && avail > 0) {
+                            avail = sl.grammar->prune_drafts(drow, avail);
+                        }
+                        lane_inputs[i] = strata::poly::LaneDraftInput{
+                            batch_probs.data() + i * (size_t) max_d,
+                            avail,
+                            rem_new,
+                            rem_ctx,
+                            blk_cap,
+                            sl.stop,
+                        };
+                        sum_avail += avail;
+                    }
+
+                    int eff_r_cap = r_cap;
+                    if (batch_cost_model.fresh_distinct_count() == 0) {
+                        batch_first_obs_r = 0;
+                        batch_probed_alt_r = false;
+                        batch_probe_attempts = 0;
+                    }
+                    if (!Guesses::dcut_force_max() && batch_cost_model.fresh_distinct_count() == 1 &&
+                        !batch_probed_alt_r && batch_first_obs_r > 0 && sum_avail >= 4 &&
+                        r_cap >= (int) n_act + 4) {
+                        const int low_probe = std::clamp(
+                            (int) n_act + std::max(4, (r_cap - (int) n_act) / 3),
+                            (int) n_act + 1, r_cap);
+                        if (std::abs(low_probe - batch_first_obs_r) >= 3) {
+                            eff_r_cap = low_probe;
+                            step_is_alt_probe = true;
+                        } else if (std::abs(r_cap - batch_first_obs_r) >= 3) {
+                            eff_r_cap = r_cap;
+                            step_is_alt_probe = true;
+                        }
+                    }
+
+                    const strata::poly::BudgetPlan plan = batch_budget_alloc.allocate(
+                        lane_inputs.data(), (int) n_act, eff_r_cap,
+                        batch_cost_model, batch_depth_cal,
+                        Guesses::dcut_force_max(), batch_draft_ms);
+                    win_counts.resize(n_act);
+                    for (size_t i = 0; i < n_act; ++i) {
+                        win_counts[i] = std::clamp(plan.win_counts[i], 1, blk_cap);
+                    }
+                } else {
+                    // Per-slot grammar pruning & probability cutoff (overridable via STRATA_POLY_DCUT_FORCE_MAX=1).
+                    const bool use_prob_cut = Guesses::dcut_enabled() && !Guesses::dcut_force_max();
+                    slot_max_win.assign(n_act, 1);
+                    for (size_t i = 0; i < n_act; ++i) {
+                        Slot& sl = slots[which[i]];
+                        int avail = draft_cnt[i];
+                        const int64_t rem_new = std::max<int64_t>(1, sl.max_new - sl.produced);
+                        const int64_t rem_ctx =
+                            std::max<int64_t>(1, (int64_t) engine.max_context() - (int64_t) sl.held.size() - 1);
+                        avail = (int) std::min<int64_t>({(int64_t) avail, (int64_t) max_d, rem_new - 1, rem_ctx - 1});
+                        if (sl.stop || avail < 0) avail = 0;
+                        int32_t* drow = batch_drafts.data() + i * (size_t) max_d;
+                        if (sl.grammar && sl.grammar->active() && avail > 0) {
+                            avail = sl.grammar->prune_drafts(drow, avail);
+                        }
+                        if (use_prob_cut && avail > 0) {
+                            const float* prow = batch_probs.data() + i * (size_t) max_d;
+                            float cum_p = 1.0f;
+                            int keep_d = 0;
+                            for (int j = 0; j < avail; ++j) {
+                                cum_p *= std::clamp(prow[j], 0.f, 1.f);
+                                if (cum_p < 0.25f) break;
+                                ++keep_d;
+                            }
+                            avail = keep_d;
+                        }
+                        slot_max_win[i] = std::clamp(1 + avail, 1, blk_cap);
+                    }
+
+                    // Fair water-filling distribution of total row budget R_cap across active slots.
+                    win_counts.assign(n_act, 1);
+                    int rem_rows = std::max(0, r_cap - (int) n_act);
+                    bool progressed = true;
+                    while (rem_rows > 0 && progressed) {
+                        progressed = false;
+                        for (size_t i = 0; i < n_act && rem_rows > 0; ++i) {
+                            if (win_counts[i] < slot_max_win[i]) {
+                                ++win_counts[i];
+                                --rem_rows;
+                                progressed = true;
+                            }
+                        }
+                    }
+                }
+
+                win_toks.clear();
+                row_of.resize(n_act);
+                for (size_t i = 0; i < n_act; ++i) {
+                    row_of[i] = (int) win_toks.size();
+                    win_toks.push_back(feed[i]);
+                    for (int j = 0; j < win_counts[i] - 1; ++j) {
+                        win_toks.push_back(batch_drafts[i * (size_t) max_d + (size_t) j]);
+                    }
+                }
+                if (on_card) engine.step_picks(any_grammar);
+                const auto st0 = Clock::now();
+                engine.step_windows(seqs.data(), win_toks.data(), win_counts.data(), (int) n_act);
+                bstep_ms = ms_since(st0);
+            } else if (guessing) {
                 // #2005 batch MTP chain cap: only draft up to the slots the verify step can carry (and skip slots
                 // already finishing on feed[i]), rotating fairly across active slots.
                 guess.assign(seqs.size(), -1);
@@ -4118,6 +4331,126 @@ int serve(Session& ss) {
             return false;
         }
         kept.assign(which.size(), 1);
+        if (batch_df2) {
+            batch_out_toks.resize(which.size());
+            batch_next_tok.assign(which.size(), 0);
+            batch_acc_kept.assign(which.size(), 0);
+            batch_acc_match.assign(which.size(), 0);
+            batch_ended_early.assign(which.size(), 0u);
+            std::exception_ptr pick_err;
+            std::mutex pick_err_mu;
+            engine.on_threads((int) which.size(), [&](int i) {
+                try {
+                    const size_t si = (size_t) i;
+                    Slot& sl = slots[which[si]];
+                    Sampler& sp = samplers[which[si]];
+                    auto& out_t = batch_out_toks[si];
+                    out_t.clear();
+                    const int off = row_of[si];
+                    const int cnt = win_counts[si];
+                    const auto pick_and_accept = [&](int row) -> int32_t {
+                        if (on_card) {
+                            const int32_t g = engine.picked(row);
+                            if (!sl.grammar || sl.grammar->try_accept_greedy(g)) return g;
+                            const int32_t* m = sl.grammar->next_bitmask();
+                            const int32_t tok = (int32_t) sp.pick(engine.logits_of_picked(row), engine.n_vocab(), sl.s,
+                                                                  sl.held, sl.rng, m);
+                            sl.grammar->accept(tok);
+                            return tok;
+                        }
+                        const int32_t* m = sl.grammar ? sl.grammar->next_bitmask() : nullptr;
+                        const int32_t tok =
+                            (int32_t) sp.pick(engine.logits_of(row), engine.n_vocab(), sl.s, sl.held, sl.rng, m);
+                        if (sl.grammar) sl.grammar->accept(tok);
+                        return tok;
+                    };
+                    int acc_kept = 0;
+                    int acc_match = 0;
+                    int32_t next_t = 0;
+                    for (int j = 0; j < cnt; ++j) {
+                        sl.held.push_back(win_toks[(size_t) (off + j)]);
+                        const bool has_draft = (j + 1 < cnt);
+                        const int32_t dtok = has_draft ? win_toks[(size_t) (off + j + 1)] : -1;
+                        const bool lev = ss.leviathan && !on_card && sl.s.temperature > 0.f && has_draft;
+                        int32_t t = 0;
+                        bool accepted = false;
+                        if (lev) {
+                            const int32_t* mask = sl.grammar ? sl.grammar->next_bitmask() : nullptr;
+                            accepted = sp.verify_leviathan(engine.logits_of(off + j), engine.n_vocab(), sl.s, sl.held,
+                                                           sl.rng, dtok, nullptr, nullptr, 0, t, mask);
+                            if (sl.grammar) sl.grammar->accept(t);
+                        } else {
+                            t = pick_and_accept(off + j);
+                            accepted = has_draft && (dtok == t);
+                        }
+                        out_t.push_back(t);
+                        next_t = t;
+                        if (has_draft && accepted) ++acc_match;
+                        const int64_t prod_after = sl.produced + (int64_t) out_t.size();
+                        const bool ended = ss.is_eos(t) || sl.stop || prod_after >= sl.max_new ||
+                                           (long long) sl.held.size() + 2 > engine.max_context();
+                        if (ended || !accepted) {
+                            if (ended && accepted) batch_ended_early[si] = 1u;
+                            break;
+                        }
+                        ++acc_kept;
+                    }
+                    kept[si] = std::max(1, (int) out_t.size());
+                    batch_next_tok[si] = next_t;
+                    batch_acc_kept[si] = acc_kept;
+                    batch_acc_match[si] = acc_match;
+                } catch (...) {
+                    std::lock_guard<std::mutex> lk(pick_err_mu);
+                    if (!pick_err) pick_err = std::current_exception();
+                }
+            });
+            if (pick_err) {
+                flush_batch_decode_window(true);
+                try {
+                    std::rethrow_exception(pick_err);
+                } catch (const std::exception& e) {
+                    if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
+                    std::fprintf(stderr, "strata-poly: batch: %s\n", e.what());
+                    std::printf("ERR %s\n", e.what());
+                } catch (...) {
+                    std::fprintf(stderr, "strata-poly: batch: unknown error during token pick\n");
+                    std::printf("ERR unknown error during token pick\n");
+                }
+                std::fflush(stdout);
+                return false;
+            }
+            for (size_t i = 0; i < which.size(); ++i) {
+                Slot& sl = slots[which[i]];
+                sl.drafts_off += (int64_t) (win_counts[i] - 1);
+                sl.drafts_acc += (int64_t) batch_acc_kept[i];
+                const size_t base_held = sl.held.size() - (size_t) kept[i];
+                for (int m = 0; m < kept[i]; ++m) {
+                    const int32_t t = batch_out_toks[i][(size_t) m];
+                    ++sl.produced;
+                    std::printf("BT %zu %d\n", which[i], (int) t);
+                    const size_t held_at_m = base_held + (size_t) m + 1;
+                    const char* fin = ss.is_eos(t) ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
+                                    : (long long) held_at_m + 2 > engine.max_context() ? "length" : nullptr;
+                    if (fin) {
+                        emit_bdone(which[i], sl, fin);
+                        sl.active = false;
+                        sl.grammar.reset();
+                        break;
+                    }
+                }
+                sl.next = batch_next_tok[i];
+            }
+            if (ss.trace_events) {
+                ++bdec_steps;
+                bdec_slots_max = std::max(bdec_slots_max, (int) which.size());
+                bdec_rows += (int64_t) win_toks.size();
+                for (size_t i = 0; i < which.size(); ++i) {
+                    bdec_tokens += kept[i];
+                    bdec_drafts_off += win_counts[i] - 1;
+                    bdec_drafts_acc += batch_acc_match[i];
+                }
+            }
+        } else {
         row_of.resize(which.size());
         picked.resize(2 * which.size());
         for (size_t i = 0, row = 0; i < which.size(); ++i) {
@@ -4228,6 +4561,7 @@ int serve(Session& ss) {
             ++bdec_steps;
             bdec_slots_max = std::max(bdec_slots_max, (int) which.size());
             for (size_t i = 0; i < which.size(); ++i) {
+                bdec_rows += (guessing && guess[i] >= 0) ? 2 : 1;
                 bdec_tokens += kept[i];   // one BT, and a second when the slot's guess let it go on
                 if (guessing && guess[i] >= 0) {
                     ++bdec_drafts_off;
@@ -4235,9 +4569,12 @@ int serve(Session& ss) {
                 }
             }
         }
-        if (guessing) {
+        }
+        if (batch_df2 || guessing) {
             try {
+                const auto kt0 = Clock::now();
                 engine.keep_step(kept.data());
+                bkeep_ms = ms_since(kt0);
             } catch (const std::exception& e) {
                 if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
                 flush_batch_decode_window(true);
@@ -4256,6 +4593,31 @@ int serve(Session& ss) {
                 std::printf("ERR %s\n", e.what());
                 std::fflush(stdout);
                 return false;
+            }
+            if (batch_df2 && adapt_budget_on && Guesses::dcut_enabled()) {
+                const int total_rows = (int) win_toks.size();
+                const double verify_ms = bstep_ms + bkeep_ms;
+                const double rec_ms = engine.last_step_record_ms();
+                const bool exclude_step = (rec_ms > 0.0 && (verify_ms <= rec_ms + 0.5 || rec_ms > 0.5 * verify_ms));
+                const double clean_verify_ms = exclude_step ? verify_ms : std::max(0.1, verify_ms - rec_ms);
+                batch_cost_model.observe_step(total_rows, clean_verify_ms, batch_draft_ms, exclude_step);
+                if (!exclude_step && batch_first_obs_r == 0 && batch_cost_model.fresh_distinct_count() == 1) {
+                    batch_first_obs_r = total_rows;
+                }
+                if (step_is_alt_probe) {
+                    ++batch_probe_attempts;
+                    if ((!exclude_step && batch_cost_model.fresh_distinct_count() >= 2) || batch_probe_attempts >= 3) {
+                        batch_probed_alt_r = true;
+                    }
+                }
+                for (size_t i = 0; i < which.size(); ++i) {
+                    const int sent = win_counts[i] - 1;
+                    if (sent > 0 && batch_max_d > 0) {
+                        const int eval_cap = batch_ended_early[i] ? batch_acc_match[i] : sent;
+                        batch_depth_cal.observe_lane(batch_probs.data() + i * (size_t) batch_max_d, sent,
+                                                     batch_acc_match[i], eval_cap);
+                    }
+                }
             }
         }
         drain_lost(seq0_busy);   // the step's own commits that lost a block (its readback finished them)

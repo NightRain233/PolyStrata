@@ -9,6 +9,8 @@
 
 namespace strata::poly {
 
+struct PolyTreeSpec;
+
 #if defined(STRATA_GPU_METAL)
 
 /// Maximum single MTLBuffer length reported by the active Metal device (0 on failure).
@@ -61,6 +63,17 @@ void q4_mtp_pick(const float* logits, int nv, const int32_t* vocab_dev, int32_t*
 void q4_df2_eval_accept(const Likeliest* d_picks, const int32_t* d_win_tok, int32_t* d_meta_out,
                         int32_t* d_acc_out, int t, int64_t pos0, int32_t epoch, int32_t mask_tok,
                         void* stream);
+
+/// GPU greedy tree window acceptance + DFlash2 meta & commit-path staging (STRATA_METAL_DF2_FUSE_NEXT=1):
+///   d_picks      : [t] Likeliest picks from target tree window()
+///   d_win_tok    : [t] int32 window tokens w[0..t-1]
+///   d_tree       : 448-byte PolyTreeSpec topology for the verified tree
+///   d_meta_out   : [32] int32 DFlash2 d_meta buffer populated directly on GPU
+///   d_acc_out    : optional [2] int32 {right, anchor} for diagnostics/testing (may be nullptr)
+///   d_cpath_out  : optional [8] int32 accepted DFS row indices along root-to-accepted path (unused slots = 0)
+void q4_df2_eval_accept_tree(const Likeliest* d_picks, const int32_t* d_win_tok, const PolyTreeSpec* d_tree,
+                             int32_t* d_meta_out, int32_t* d_acc_out, int32_t* d_cpath_out,
+                             int t, int64_t pos0, int32_t epoch, int32_t mask_tok, void* stream);
 
 #endif  // STRATA_GPU_METAL
 

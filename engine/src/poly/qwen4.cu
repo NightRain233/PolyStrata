@@ -825,7 +825,7 @@ q4_ple_hist_commit_kernel(const float* __restrict__ ro_in, float* __restrict__ h
     for (int r = 0; r < hlen; ++r) hc_ptr[r] = h[r];
 }
 
-// Tree-aware read-only PLE dilated causal conv1d + SiLU + residual add (B <= 8).
+// Tree-aware read-only PLE dilated causal conv1d + SiLU + residual add (B <= 16).
 __global__ void __launch_bounds__(256)
 q4_ple_conv_res_ro_tree_kernel(const float* __restrict__ conv_in, const float* __restrict__ gated,
                                const float* __restrict__ w_conv, const float* __restrict__ hist,
@@ -836,7 +836,7 @@ q4_ple_conv_res_ro_tree_kernel(const float* __restrict__ conv_in, const float* _
     if (c >= channels) return;
     const int hlen = (conv_k - 1) * dil;
     float h[16];
-    float xv[8];
+    float xv[16];
     const float* hc_ptr = hist + (size_t) c * hlen;
     for (int r = 0; r < hlen; ++r) h[r] = hc_ptr[r];
     for (int t = 0; t < rows; ++t) {
@@ -2279,7 +2279,7 @@ q4_gdn_conv_l2_gates_ro_tree_kernel(const float* __restrict__ qkv_gate, const fl
     const float* st = past + (size_t) c * 3;
     const float st0 = st[0], st1 = st[1], st2 = st[2];
 
-    float vr[8];
+    float vr[16];
     for (int t = 0; t < rows; ++t) {
         const float v = qkv_gate[(size_t) t * qg_stride + c];
         vr[t] = v;
@@ -2304,8 +2304,8 @@ q4_gdn_conv_l2_gates_ro_tree_kernel(const float* __restrict__ qkv_gate, const fl
     }
 }
 
-// Tree-aware read-only register-resident GDN state update (B <= 8 pre-order DFS tree).
-// Uses 6 KiB static SMEM for thread-private branch checkpoints (up to 3 branching nodes for B<=8; zero barriers!).
+// Tree-aware read-only register-resident GDN state update (B <= 16 pre-order DFS tree).
+// Uses 14 KiB static SMEM for thread-private branch checkpoints (up to 7 branching nodes for B<=16; zero barriers!).
 template <int PER>
 __global__ void __launch_bounds__(128)
 q4_gdn_state_reg_ro_tree_kernel(const float* __restrict__ qkv, const float* __restrict__ decay,
@@ -2314,7 +2314,7 @@ q4_gdn_state_reg_ro_tree_kernel(const float* __restrict__ qkv, const float* __re
                                 int dim, int n_head, int k_heads, int rows) {
     pdl_trigger();
     pdl_wait();
-    __shared__ float s_branch_c[3][PER][128];
+    __shared__ float s_branch_c[7][PER][128];
     const int per_head = dim / int(blockDim.x / WARP);
     const int h = (int) blockIdx.x / per_head, hk = h % k_heads;
     const int j = ((int) blockIdx.x % per_head) * int(blockDim.x / WARP) + int(threadIdx.x / WARP);
@@ -4230,7 +4230,7 @@ void q4_ple_conv_res_ro_tree(const float* conv_in, const float* gated, const flo
                              const float* hist, float* ro_in, float* hidden,
                              const PolyTreeSpec* d_tree, int channels, int conv_k, int dil, int rows, void* stream) {
     if (rows <= 0) return;
-    if (rows > 8) throw std::invalid_argument("q4_ple_conv_res_ro_tree: rows must be 1..8");
+    if (rows > PolyTreeSpec::kMaxNodes) throw std::invalid_argument("q4_ple_conv_res_ro_tree: rows must be 1..16");
     const int hlen = (conv_k - 1) * dil;
     if (hlen <= 0 || hlen > 16) throw std::invalid_argument("q4_ple_conv_res_ro_tree: hist_len must be 1..16");
     q4_ple_conv_res_ro_tree_kernel<<<grid_div(channels, 256), 256, 0, cs(stream)>>>(
@@ -4722,8 +4722,8 @@ void q4_gdn_decode_fused_ro_tree(const float* qkv_gate, const float* beta_alpha,
                                  float* out, void* out_xq, const PolyTreeSpec* d_tree,
                                  int s_dim, int v_heads, int k_heads, int rows, float eps, void* stream) {
     if (rows <= 0) return;
-    if (s_dim != 128 || rows > 8)
-        throw std::invalid_argument("q4_gdn_decode_fused_ro_tree: requires s_dim == 128 and rows <= 8");
+    if (s_dim != 128 || rows > PolyTreeSpec::kMaxNodes)
+        throw std::invalid_argument("q4_gdn_decode_fused_ro_tree: requires s_dim == 128 and rows <= 16");
     const int conv_heads = 2 * k_heads + v_heads;
     const int conv_dim = conv_heads * s_dim;
 

@@ -36,9 +36,23 @@ public:
 #else
     static constexpr int kLandingRows = kMaxRows;
 #endif
-    static constexpr int kMaxDrafts = 7;    ///< max drafted tokens per round
+    static constexpr int kMaxDrafts = 7;    ///< max drafted tokens per round (linear)
+    static constexpr int kMaxTreeNodes = PolyTreeSpec::kMaxNodes;      ///< max tree nodes (16)
+    static constexpr int kMaxTreeDrafts = kMaxTreeNodes - 1;           ///< max drafted tokens per tree round (15)
+    static constexpr int kMaxBatchSlots = 16;   ///< max independent per-sequence KV ring slots (slot 0 + lazy 1..15)
+    static constexpr int kMaxBatchReqs = 8;     ///< max simultaneous sequences per draft_batch() call
+    static constexpr int kBatchLandingRows = 32; ///< device tap landing rows for batch verify (sum of seq windows)
     static constexpr int kRing = 2064;      ///< KV ring slots per layer (2048 sliding window + 16 slack)
     static constexpr int kTopK = 16;        ///< candidate selector top-k
+
+    /// One sequence's request in a multi-sequence `draft_batch()` call.
+    struct BatchSlotReq {
+        int slot = 0;         ///< KV ring slot index in [0, kMaxBatchSlots)
+        int row_off = 0;      ///< starting row offset in batch_taps_dev (used when n_new > 0)
+        int n_new = 0;        ///< number of new accepted context rows to ingest [0..kMaxRows]
+        int64_t pos0 = 0;     ///< starting sequence position of those n_new rows (anchor pos = pos0 + n_new)
+        int32_t anchor = 0;   ///< anchor token ID for the new draft block
+    };
 
     enum class WeightQuant {
         kAuto = 0,   ///< default: respects STRATA_POLY_DF2_QUANT (bf16/q8_0/q4_0), else kQ8_0
@@ -154,20 +168,68 @@ public:
     bool has_device_embed() const;
 
     /// Single-sync verify+draft on `target_stream` (STRATA_METAL_DF2_FUSE_NEXT=1): evaluates greedy accept
-    /// from `d_picks` vs `d_win_tok` on GPU, commits accepted rows `[0..right]`, and drafts the next block.
+    /// from `d_picks` vs `d_win_tok` on GPU (linear when `d_tree == nullptr`, tree walk when `d_tree != nullptr`),
+    /// commits accepted rows `[0..right]`, and drafts the next block.
     bool draft_fused_after_window(const float* taps_dev, int t, const void* d_picks, const int32_t* d_win_tok,
-                                  int64_t pos0, void* target_stream, std::string& err);
+                                  int64_t pos0, void* target_stream, std::string& err,
+                                  const PolyTreeSpec* d_tree = nullptr);
 
     /// Read fused draft results and optional accept count after `target_stream` has synchronized.
     void read_fused_draft(int32_t* drafts, float* probs, int* right_out = nullptr,
                           int32_t* anchor_out = nullptr);
+
+    /// Copy KV ring & epoch state from `from_slot` to `to_slot` (lazily allocating `to_slot` if > 0).
+    bool copy_slot(int from_slot, int to_slot, std::string& err);
+
+    /// Invalidate only `slot`'s KV ring via epoch increment (no-op if unallocated slot > 0).
+    void reset_slot(int slot);
+
+    /// Ingest `n` context rows into `slot`'s KV ring at `[pos0, pos0 + n)` (lazily allocating `slot` if > 0).
+    bool context_slot(int slot, const float* taps_dev, int64_t n, int64_t pos0, std::string& err);
+
+    /// Single-sequence draft against `slot`'s KV ring (delegates to cached single-slot path when slot == 0).
+    bool draft_slot(int slot, const float* taps_dev, int n_new, int64_t pos0, int32_t anchor,
+                    int32_t* drafts, float* probs, std::string& err);
+
+    /// Lazily allocated [kBatchLandingRows][n_taps * N] device tap landing buffer for concurrent batch verify.
+    float* batch_landing(std::string& err);
+    int batch_landing_rows() const { return kBatchLandingRows; }
+
+    /// Single-sync batched draft across `n_reqs` (1..kMaxBatchReqs) distinct slots: ingests each slot's newly
+    /// accepted taps from `batch_taps_dev[req.row_off .. + req.n_new)` and drafts all `n_reqs` blocks together.
+    /// Writes `max_drafts()` tokens/probs per slot into `drafts_out + i * stride_drafts` / `probs_out + i * stride_drafts`.
+    bool draft_batch(const float* batch_taps_dev, const BatchSlotReq* reqs, int n_reqs,
+                     int32_t* drafts_out, float* probs_out, int stride_drafts, std::string& err);
 #else
     bool has_device_embed() const { return false; }
-    bool draft_fused_after_window(const float*, int, const void*, const int32_t*, int64_t, void*, std::string& err) {
+    bool draft_fused_after_window(const float*, int, const void*, const int32_t*, int64_t, void*, std::string& err,
+                                  const PolyTreeSpec* = nullptr) {
         err = "dflash2_poly: fused draft not implemented on this backend";
         return false;
     }
     void read_fused_draft(int32_t*, float*, int* = nullptr, int32_t* = nullptr) {}
+    bool copy_slot(int, int, std::string& err) {
+        err = "dflash2_poly: multi-slot batch draft not implemented on this backend";
+        return false;
+    }
+    void reset_slot(int) {}
+    bool context_slot(int, const float*, int64_t, int64_t, std::string& err) {
+        err = "dflash2_poly: multi-slot batch draft not implemented on this backend";
+        return false;
+    }
+    bool draft_slot(int, const float*, int, int64_t, int32_t, int32_t*, float*, std::string& err) {
+        err = "dflash2_poly: multi-slot batch draft not implemented on this backend";
+        return false;
+    }
+    float* batch_landing(std::string& err) {
+        err = "dflash2_poly: multi-slot batch draft not implemented on this backend";
+        return nullptr;
+    }
+    int batch_landing_rows() const { return kBatchLandingRows; }
+    bool draft_batch(const float*, const BatchSlotReq*, int, int32_t*, float*, int, std::string& err) {
+        err = "dflash2_poly: multi-slot batch draft not implemented on this backend";
+        return false;
+    }
 #endif
 
     /// Pre-capture CUDA/HIP graphs for n_new = 0..kMaxRows on the fixed device buffer `taps_dev` (typically landing()).
@@ -222,14 +284,22 @@ public:
     int max_drafts() const;
 
 #if !defined(STRATA_GPU_SYCL)
-    /// Opt-in B<=8 Lattice-DDTree best-first speculative tree selector (STRATA_POLY_TREE=1; greedy T=0).
-    void set_tree_mode(bool on, float temp = 1.0f, float depth_decay = 0.96f, int max_width = 4);
+    /// Opt-in B<=16 Lattice-DDTree best-first speculative tree selector (STRATA_POLY_TREE=1; greedy T=0).
+    void set_tree_mode(bool on, float temp = 1.0f, float depth_decay = 0.96f, int max_width = 4, int max_nodes = 8);
     bool tree_mode() const;
+    int tree_nodes() const;
+    int max_tree_nodes() const;
+    int output_drafts() const;
+    int landing_rows() const;
     /// Mapped pinned PolyTreeSpec populated by the last completed draft() / draft_finish() when tree_mode() is on.
     const PolyTreeSpec* last_tree() const;
 #else
-    void set_tree_mode(bool, float = 1.0f, float = 0.96f, int = 4) {}
+    void set_tree_mode(bool, float = 1.0f, float = 0.96f, int = 4, int = 8) {}
     bool tree_mode() const { return false; }
+    int tree_nodes() const { return kMaxRows; }
+    int max_tree_nodes() const { return kMaxRows; }
+    int output_drafts() const { return max_drafts(); }
+    int landing_rows() const { return kLandingRows; }
     const PolyTreeSpec* last_tree() const { return nullptr; }
 #endif
 

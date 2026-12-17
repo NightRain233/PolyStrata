@@ -1,6 +1,7 @@
 // metal/poly_tests/hybrid_df2_state_test.cpp - Deterministic state-machine unit test for
 // Hybrid DFlash2 (active=1 DFlash2 / active>=2 --batch-mtp) ownership, transitions,
 // Guardrail #4 exact mid-burst stop & keep(k+1), KvFull rollback, and =0 rollback switch.
+#include "hybrid_df2_policy.hpp"
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -340,6 +341,55 @@ int main() {
         MockHybridEngine eng(2);
         eng.hybrid_enabled = false;
         bad += check(!eng.hybrid_df2_active(), "STRATA_POLY_HYBRID_DF2=0 disables hybrid handoff");
+    }
+
+    // 5) Production load_shape / load_block_drafter / metal_zero_blit_picks policy invariants
+    //    (--batch > 0 --dflash2 must NEVER fall into silent zero speculation).
+    {
+        using strata::poly::detail::allow_dflash2_drafter;
+        using strata::poly::detail::keep_embedded_draft_for_batch;
+        using strata::poly::detail::parse_hybrid_df2_env;
+        using strata::poly::detail::zero_blit_for_hybrid_df2;
+
+        // Tri-state STRATA_POLY_HYBRID_DF2 env parsing: unset -> true, 1/on/true -> true, 0/off/false/no -> false
+        bad += check(parse_hybrid_df2_env(nullptr), "STRATA_POLY_HYBRID_DF2 unset defaults to true");
+        bad += check(parse_hybrid_df2_env(""), "STRATA_POLY_HYBRID_DF2 empty defaults to true");
+        bad += check(parse_hybrid_df2_env("1"), "STRATA_POLY_HYBRID_DF2=1 -> true");
+        bad += check(parse_hybrid_df2_env("on"), "STRATA_POLY_HYBRID_DF2=on -> true");
+        bad += check(parse_hybrid_df2_env("true"), "STRATA_POLY_HYBRID_DF2=true -> true");
+        bad += check(!parse_hybrid_df2_env("0"), "STRATA_POLY_HYBRID_DF2=0 -> false");
+        bad += check(!parse_hybrid_df2_env("off"), "STRATA_POLY_HYBRID_DF2=off -> false");
+        bad += check(!parse_hybrid_df2_env("FALSE"), "STRATA_POLY_HYBRID_DF2=FALSE -> false");
+        bad += check(!parse_hybrid_df2_env("no"), "STRATA_POLY_HYBRID_DF2=no -> false");
+
+        // Case A: --batch 4 --dflash2 <path> with STRATA_POLY_HYBRID_DF2 unset -> BOTH DFlash2 & embedded MTP load!
+        const bool hyb_default = parse_hybrid_df2_env(nullptr);
+        const bool keep_mtp_default = keep_embedded_draft_for_batch(/*opt_batch=*/4, /*split=*/false,
+                                                                    /*ext_block_drafter=*/true, /*batch_mtp_en=*/true);
+        const bool allow_df2_default = allow_dflash2_drafter(/*split=*/false, /*opt_batch=*/4, hyb_default);
+        bad += check(hyb_default && keep_mtp_default && allow_df2_default,
+                     "unset STRATA_POLY_HYBRID_DF2 with --batch>0 --dflash2 enables hybrid (both DFlash2 & blk.40)");
+
+        // Case B: --batch 4 --dflash2 <path> with STRATA_POLY_HYBRID_DF2=0 -> DFlash2 disabled, blk.40 STILL kept for --batch-mtp!
+        const bool hyb_off = parse_hybrid_df2_env("0");
+        const bool keep_mtp_off = keep_embedded_draft_for_batch(/*opt_batch=*/4, /*split=*/false,
+                                                                /*ext_block_drafter=*/true, /*batch_mtp_en=*/true);
+        const bool allow_df2_off = allow_dflash2_drafter(/*split=*/false, /*opt_batch=*/4, hyb_off);
+        bad += check(!hyb_off && !allow_df2_off && keep_mtp_off,
+                     "STRATA_POLY_HYBRID_DF2=0 with --batch>0 --dflash2 preserves blk.40 for --batch-mtp (never zero speculation)");
+
+        // Case C: single-user --dflash2 (batch == 0) still skips embedded MTP to save blk.40 VRAM.
+        bad += check(!keep_embedded_draft_for_batch(0, false, true, true),
+                     "batch==0 --dflash2 does not waste VRAM loading embedded blk.40");
+        bad += check(allow_dflash2_drafter(false, 0, false),
+                     "batch==0 --dflash2 loads DFlash2 even when STRATA_POLY_HYBRID_DF2=0");
+
+        // Case D: metal_zero_blit_picks() safety gate must NOT activate without --batch > 0 AND --dflash2.
+        bad += check(!zero_blit_for_hybrid_df2(true, 0, false), "zero_blit off for batch=0 no-dflash2");
+        bad += check(!zero_blit_for_hybrid_df2(true, 4, false), "zero_blit off for batch>0 no-dflash2");
+        bad += check(!zero_blit_for_hybrid_df2(true, 0, true), "zero_blit off for batch=0 dflash2");
+        bad += check(zero_blit_for_hybrid_df2(true, 4, true), "zero_blit on for batch>0 dflash2 hybrid");
+        bad += check(!zero_blit_for_hybrid_df2(false, 4, true), "zero_blit off when hybrid=0");
     }
 
     if (bad) {

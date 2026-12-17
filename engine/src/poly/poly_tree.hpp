@@ -1,6 +1,6 @@
-// src/poly/poly_tree.hpp - Compact pre-order DFS tree descriptor for lossless B<=8 speculative tree verify.
+// src/poly/poly_tree.hpp - Compact pre-order DFS tree descriptor for lossless B<=16 speculative tree verify.
 //
-// Shared across drafters (DFlash2/DMTP), Engine, Qwen4, and CUDA/HIP kernels.
+// Shared across drafters (DFlash2/DMTP), Engine, Qwen4, and CUDA/HIP/Metal kernels.
 // Root is always DFS index 0 (the verified anchor token, depth 0, parent -1).
 #pragma once
 
@@ -8,20 +8,24 @@
 
 namespace strata::poly {
 
-/// Compact 160-byte GPU-resident pre-order DFS tree topology for B <= 8 verify windows.
+/// Compact 448-byte GPU-resident pre-order DFS tree topology for B <= 16 verify windows.
 struct alignas(16) PolyTreeSpec {
-    int8_t   n;               ///< number of nodes in tree (1..8)
+    static constexpr int kMaxNodes = 16;
+    static constexpr int kMaxBranchSlots = 7;
+
+    int8_t   n;               ///< number of nodes in tree (1..16)
     int8_t   is_linear;       ///< 1 iff linear chain 0->1->...->n-1
     int8_t   _pad[6];
-    int8_t   parent[8];       ///< parent DFS index (-1 for root 0; parent[b] < b for b > 0)
-    int8_t   depth[8];        ///< depth from root 0 (0..7)
-    int8_t   branch_slot[8];  ///< >= 0 (0..2) iff node has >= 2 children (SMEM GDN checkpoint slot), else -1
-    uint16_t mask[8];         ///< ancestor bitmask: bit a set iff a is ancestor of b or a == b
-    int8_t   anc[8][8];       ///< anc[b][d] = DFS index at depth d on path root..b (0 <= d <= depth[b])
-    int8_t   gdn_anc[8][3];   ///< GDN conv4 lags 3, 2, 1 (<0: past[3+idx]; >=0: raw_qkv[idx])
-    int8_t   ple_anc[8][3];   ///< PLE conv4 dil=3 lags 9, 6, 3 (<0: hist[9+idx]; >=0: conv_in[idx])
+    int8_t   parent[16];      ///< parent DFS index (-1 for root 0; parent[b] < b for b > 0)
+    int8_t   depth[16];       ///< depth from root 0 (0..15)
+    int8_t   branch_slot[16]; ///< >= 0 (0..6) iff node has >= 2 children (SMEM GDN checkpoint slot), else -1
+    uint16_t mask[16];        ///< ancestor bitmask: bit a set iff a is ancestor of b or a == b
+    int8_t   anc[16][16];     ///< anc[b][d] = DFS index at depth d on path root..b (0 <= d <= depth[b])
+    int8_t   gdn_anc[16][3];  ///< GDN conv4 lags 3, 2, 1 (<0: past[3+idx]; >=0: raw_qkv[idx])
+    int8_t   ple_anc[16][3];  ///< PLE conv4 dil=3 lags 9, 6, 3 (<0: hist[9+idx]; >=0: conv_in[idx])
+    int8_t   _tail[8];        ///< explicit trailing pad for exact 448-byte layout across C++ and Metal
 };
-static_assert(sizeof(PolyTreeSpec) == 160, "PolyTreeSpec size mismatch");
+static_assert(sizeof(PolyTreeSpec) == 448, "PolyTreeSpec size mismatch");
 
 /// Accepted DFS row indices [0..n_keep-1] committed after tree (or linear) verify.
 /// Because the tree is numbered in pre-order DFS, path.idx is strictly increasing (idx[k] >= k),
@@ -35,16 +39,16 @@ __host__ __device__
 #endif
 inline void fill_linear_poly_tree(PolyTreeSpec& ts, int n) {
     if (n < 1) n = 1;
-    if (n > 8) n = 8;
+    if (n > PolyTreeSpec::kMaxNodes) n = PolyTreeSpec::kMaxNodes;
     ts.n = (int8_t) n;
     ts.is_linear = 1;
     for (int i = 0; i < 6; ++i) ts._pad[i] = 0;
-    for (int b = 0; b < 8; ++b) {
+    for (int b = 0; b < PolyTreeSpec::kMaxNodes; ++b) {
         ts.parent[b] = (b == 0) ? (int8_t) -1 : (int8_t) (b - 1);
         ts.depth[b] = (int8_t) b;
         ts.branch_slot[b] = (int8_t) -1;
         ts.mask[b] = (uint16_t) ((1u << (b + 1)) - 1u);
-        for (int d = 0; d < 8; ++d) ts.anc[b][d] = (d <= b) ? (int8_t) d : (int8_t) 0;
+        for (int d = 0; d < PolyTreeSpec::kMaxNodes; ++d) ts.anc[b][d] = (d <= b) ? (int8_t) d : (int8_t) 0;
         ts.gdn_anc[b][0] = (int8_t) (b - 3);
         ts.gdn_anc[b][1] = (int8_t) (b - 2);
         ts.gdn_anc[b][2] = (int8_t) (b - 1);
@@ -52,17 +56,19 @@ inline void fill_linear_poly_tree(PolyTreeSpec& ts, int n) {
         ts.ple_anc[b][1] = (int8_t) (b - 6);
         ts.ple_anc[b][2] = (int8_t) (b - 3);
     }
+    for (int i = 0; i < 8; ++i) ts._tail[i] = 0;
 }
 
-/// Renumber any connected rooted tree of `n_nodes` (1..8, root 0 with `raw_par[0] == -1`, `0 <= raw_par[i] < i`)
+/// Renumber any connected rooted tree of `n_nodes` (1..16, root 0 with `raw_par[0] == -1`, `0 <= raw_par[i] < i`)
 /// into canonical pre-order DFS order (highest-probability child first) and populate `out_tree`, `out_tok[0..n-2]`,
 /// and optional `out_prob[0..n-2]`. Used by MoE-Coherent Dynamic Tree D-cut pruning and Omni-Tree SAM fusion.
 inline void rebuild_poly_tree_dfs(int n_nodes, const int8_t* raw_par, const int32_t* raw_tok, const float* raw_prob,
                                   PolyTreeSpec& out_tree, int32_t* out_tok, float* out_prob = nullptr) {
+    constexpr int kMax = PolyTreeSpec::kMaxNodes;
     if (n_nodes < 1) n_nodes = 1;
-    if (n_nodes > 8) n_nodes = 8;
-    int ch[8][8] = {};
-    int ch_cnt[8] = {};
+    if (n_nodes > kMax) n_nodes = kMax;
+    int ch[kMax][kMax] = {};
+    int ch_cnt[kMax] = {};
     for (int r = 1; r < n_nodes; ++r) {
         const int p = (int) raw_par[r];
         if (p >= 0 && p < n_nodes) ch[p][ch_cnt[p]++] = r;
@@ -82,9 +88,9 @@ inline void rebuild_poly_tree_dfs(int n_nodes, const int8_t* raw_par, const int3
             }
         }
     }
-    int stk[8] = {};
-    int dfs_to_raw[8] = {};
-    int raw_to_dfs[8] = {};
+    int stk[kMax] = {};
+    int dfs_to_raw[kMax] = {};
+    int raw_to_dfs[kMax] = {};
     int top = 0, n_dfs = 0;
     stk[top++] = 0;
     while (top > 0) {
@@ -99,13 +105,13 @@ inline void rebuild_poly_tree_dfs(int n_nodes, const int8_t* raw_par, const int3
     for (int i = 0; i < 6; ++i) out_tree._pad[i] = 0;
     int next_bslot = 0;
     int is_lin = 1;
-    for (int b = 0; b < 8; ++b) {
+    for (int b = 0; b < kMax; ++b) {
         if (b >= n_dfs) {
             out_tree.parent[b] = (int8_t) -1;
             out_tree.depth[b] = (int8_t) 0;
             out_tree.branch_slot[b] = (int8_t) -1;
             out_tree.mask[b] = 0u;
-            for (int d = 0; d < 8; ++d) out_tree.anc[b][d] = 0;
+            for (int d = 0; d < kMax; ++d) out_tree.anc[b][d] = 0;
             for (int k = 0; k < 3; ++k) out_tree.gdn_anc[b][k] = (int8_t) -1;
             for (int k = 0; k < 3; ++k) out_tree.ple_anc[b][k] = (int8_t) -1;
             continue;
@@ -120,16 +126,17 @@ inline void rebuild_poly_tree_dfs(int n_nodes, const int8_t* raw_par, const int3
         out_tree.parent[b] = par;
         out_tree.depth[b] = dep;
         if (b > 0 && par != b - 1) is_lin = 0;
-        out_tree.branch_slot[b] = (ch_cnt[r] >= 2) ? (int8_t) (next_bslot++) : (int8_t) -1;
+        out_tree.branch_slot[b] =
+            (ch_cnt[r] >= 2 && next_bslot < PolyTreeSpec::kMaxBranchSlots) ? (int8_t) (next_bslot++) : (int8_t) -1;
         if (b == 0) {
             out_tree.mask[0] = 1u;
             out_tree.anc[0][0] = 0;
-            for (int d = 1; d < 8; ++d) out_tree.anc[0][d] = 0;
+            for (int d = 1; d < kMax; ++d) out_tree.anc[0][d] = 0;
         } else {
             out_tree.mask[b] = (uint16_t) (out_tree.mask[(int) par] | (1u << b));
             for (int d = 0; d < (int) dep; ++d) out_tree.anc[b][d] = out_tree.anc[(int) par][d];
             out_tree.anc[b][(int) dep] = (int8_t) b;
-            for (int d = (int) dep + 1; d < 8; ++d) out_tree.anc[b][d] = 0;
+            for (int d = (int) dep + 1; d < kMax; ++d) out_tree.anc[b][d] = 0;
         }
         out_tree.gdn_anc[b][0] = (dep >= 3) ? out_tree.anc[b][dep - 3] : (int8_t) (dep - 3);
         out_tree.gdn_anc[b][1] = (dep >= 2) ? out_tree.anc[b][dep - 2] : (int8_t) (dep - 2);
@@ -138,6 +145,7 @@ inline void rebuild_poly_tree_dfs(int n_nodes, const int8_t* raw_par, const int3
         out_tree.ple_anc[b][1] = (dep >= 6) ? out_tree.anc[b][dep - 6] : (int8_t) (dep - 6);
         out_tree.ple_anc[b][2] = (dep >= 3) ? out_tree.anc[b][dep - 3] : (int8_t) (dep - 3);
     }
+    for (int i = 0; i < 8; ++i) out_tree._tail[i] = 0;
     out_tree.is_linear = (int8_t) is_lin;
 }
 

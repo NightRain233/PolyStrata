@@ -137,6 +137,90 @@ kernel void q4_router_plus_shgate_kernel(constant Q4EpilogueArgs& a [[buffer(0)]
     }
 }
 
+// Multi-row fused Router GEMV (n_expert rows, F32 or BF16) + Shared-Expert Gate dot (1 row, F32).
+// Reads w_gate / w_sh_gate ONCE across all rows in [2..16].
+// Grid: {n_expert + 1, 1, 1}, Threads: 128.
+kernel void q4_router_plus_shgate_mr_kernel(constant Q4EpilogueArgs& a [[buffer(0)]],
+                                            uint2 tg [[threadgroup_position_in_grid]],
+                                            uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float part[4][16];
+    const int n_embd = a.n[0];
+    const int n_expert = a.n[1];
+    const int rows = a.n[2];
+    const int o = int(tg.x);
+    const bool is_sh = (o == n_expert);
+    const bool bf16 = (!is_sh) && (a.n[3] != 0);
+
+    device const float* xn = static_cast<device const float*>(a.p[2]);
+    float acc[16] = {
+        0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f
+    };
+
+    if ((n_embd & 3) == 0) {
+        const int n4 = n_embd >> 2;
+        device const packed_float4* x4 = reinterpret_cast<device const packed_float4*>(xn);
+        if (bf16) {
+            device const packed_ushort4* w4 =
+                reinterpret_cast<device const packed_ushort4*>(a.p[0]) + ulong(o) * ulong(n4);
+            for (int i = int(tid); i < n4; i += 128) {
+                const float4 wf = as_type<float4>(uint4(ushort4(w4[i])) << 16u);
+                for (int t = 0; t < rows; ++t) {
+                    acc[t] += dot(wf, float4(x4[ulong(t) * ulong(n4) + ulong(i)]));
+                }
+            }
+        } else {
+            device const float* w_base = is_sh
+                ? static_cast<device const float*>(a.p[1])
+                : (static_cast<device const float*>(a.p[0]) + ulong(o) * ulong(n_embd));
+            device const packed_float4* w4 = reinterpret_cast<device const packed_float4*>(w_base);
+            for (int i = int(tid); i < n4; i += 128) {
+                const float4 wf = float4(w4[i]);
+                for (int t = 0; t < rows; ++t) {
+                    acc[t] += dot(wf, float4(x4[ulong(t) * ulong(n4) + ulong(i)]));
+                }
+            }
+        }
+    } else {
+        if (bf16) {
+            device const ushort* wb = static_cast<device const ushort*>(a.p[0]) + ulong(o) * ulong(n_embd);
+            for (int i = int(tid); i < n_embd; i += 128) {
+                const float wf = as_type<float>(uint(wb[i]) << 16u);
+                for (int t = 0; t < rows; ++t) {
+                    acc[t] = fma(wf, xn[ulong(t) * ulong(n_embd) + ulong(i)], acc[t]);
+                }
+            }
+        } else {
+            device const float* w_base = is_sh
+                ? static_cast<device const float*>(a.p[1])
+                : (static_cast<device const float*>(a.p[0]) + ulong(o) * ulong(n_embd));
+            for (int i = int(tid); i < n_embd; i += 128) {
+                const float wf = w_base[i];
+                for (int t = 0; t < rows; ++t) {
+                    acc[t] = fma(wf, xn[ulong(t) * ulong(n_embd) + ulong(i)], acc[t]);
+                }
+            }
+        }
+    }
+
+    const uint warp = tid >> 5u;
+    const uint lane = tid & 31u;
+    for (int t = 0; t < rows; ++t) {
+        const float ws = simd_sum(acc[t]);
+        if (lane == 0u) part[warp][t] = ws;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < uint(rows)) {
+        const int t = int(tid);
+        const float tot = (part[0][t] + part[1][t]) + (part[2][t] + part[3][t]);
+        if (is_sh) {
+            static_cast<device float*>(const_cast<device void*>(a.p[4]))[t] = tot;
+        } else {
+            static_cast<device float*>(const_cast<device void*>(a.p[3]))[ulong(t) * ulong(n_expert) + ulong(o)] = tot;
+        }
+    }
+}
+
 // Fused MoE Combine (shared-expert sigmoid gate + routed expert weighted sum) + GR residual write (+ optional DF2 tap).
 // Grid: {ceil(n_embd / 32), rows, 1}, Threads: 32 (64 TGs for n_embd=2048 -> full 64-core M5 Ultra occupancy, 0 TG barrier).
 // a.p[0] = r (RW), a.p[1] = sh_fo (R), a.p[2] = sg (R), a.p[3] = d (R), a.p[4] = w (R),

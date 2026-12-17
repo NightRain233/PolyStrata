@@ -770,9 +770,20 @@ namespace {
 std::atomic<int> g_m5_decode_override{-1};
 std::atomic<int> g_q8_decode_v2_override{-1};
 std::atomic<int> g_q8_fast_mode_override{-1};
+std::atomic<int> g_q8_mr_direct_override{-1};
 }
 void set_m5_decode_for_test(int mode) noexcept {
     g_m5_decode_override.store(mode, std::memory_order_release);
+}
+void set_q8_mr_direct_for_test(int mode) noexcept {
+    g_q8_mr_direct_override.store(mode, std::memory_order_release);
+}
+bool metal_q8_mr_direct_enabled() noexcept {
+    const int ov = g_q8_mr_direct_override.load(std::memory_order_acquire);
+    if (__builtin_expect(ov >= 0, 0)) return ov != 0;
+    static const int env = parse_optional_bool_env("STRATA_METAL_Q8_MR_DIRECT");
+    if (env >= 0) return env != 0;
+    return metal_m5_decode_enabled();
 }
 bool metal_m5_decode_enabled() {
     const int ov = g_m5_decode_override.load(std::memory_order_acquire);
@@ -1052,6 +1063,27 @@ void mulr_run(int type,const QArgs& a,void* s,size_t w_bytes) {
     const bool m5=metal_m5_decode_enabled();
     const bool fm=poly::metal_fast_math_enabled();
     if(gpu::metal::optimize()) {
+        if(metal_q8_mr_direct_enabled() && type==8 && !indexed && a.rows>=2 && a.rows<=4) {
+            const uint32_t nb32 = uint32_t(a.ni >> 5);
+            const char* kname = nullptr;
+            uint32_t nsg_d = 2u;
+            if(nb32 == 16u && uint32_t(a.no) <= 2048u) {
+                kname = "poly_mulr2_q8_0_direct_16_r4";
+                nsg_d = 2u;
+            } else if(nb32 == 16u && uint32_t(a.no) > 2048u) {
+                kname = "poly_mulr2_q8_0_direct_16w_r4";
+                nsg_d = 4u;
+            } else if(uint32_t(a.no) > 2048u) {
+                kname = "poly_mulr2_q8_0_direct_w_r4";
+                nsg_d = 4u;
+            } else {
+                kname = "poly_mulr2_q8_0_direct_r4";
+                nsg_d = 2u;
+            }
+            dispatch("poly_quantized",source,kname,a,s,{fast_grid_x(a,2u,nsg_d),1,1},nsg_d*32u,
+                     {a.p,6,true,nullptr,modes,sizes,true},0,fm);
+            return;
+        }
         const int nt = (m5 || (metal_iq3_mma_enabled() && (type==18 || type==21)))
                            ? mma256_nt(type,a.rows,uint32_t(a.no),a.ni)
                            : (use_mma256(type,a.rows,uint32_t(a.no),a.ni) ? 2 : 0);
@@ -1103,9 +1135,10 @@ void mulr_run(int type,const QArgs& a,void* s,size_t w_bytes) {
              {a.p,6,true,nullptr,modes,sizes,true},0,fm);
 }
 // Apple10 16-row tiles (mulr16): the _mma256 / k4 kernels with a second 8-row B tile, the weights read once for
-// rows 9..16 instead of once per 8-row chunk.  Autotune selects mode 1 by default.
-// 0 off; 1 takes it where it measured faster; "all" on every shape a kernel exists for (the parity tests'
-// and tuning's).  Apple9 and the unoptimized path never take it.  0: off, 1: measured shapes, 2: all.
+// rows 9..16 instead of once per 8-row chunk.  Default on Apple10 is 1 when STRATA_METAL_AUTOTUNE is enabled
+// (large Q8_0 >= 128 MiB / Q6_K >= 192 MiB or Q6_K >= 160 MiB with no >= 65536); STRATA_METAL_MULR16=0 or
+// STRATA_METAL_AUTOTUNE=0 rolls back cleanly; "all" on every shape a kernel exists for (the parity tests' and
+// tuning's).  Apple9 and the unoptimized path never take it.  0: off, 1: measured shapes, 2: all.
 int mulr16_mode() {
     if(!is_apple10() || !gpu::metal::optimize()) return 0;
     static const int env=[] {
@@ -1119,16 +1152,16 @@ int mulr16_mode() {
         return 0;
     }();
     if(env>=0) return env;
-    return metal_autotune_enabled() ? 1 : 0;
+    return (metal_autotune_enabled() && hw_topo().is_apple10) ? 1 : 0;
 }
 // The r16 kernel for a dense 9..16-row product, by the shape thresholds mulr_run() uses at 8 rows; nullptr for none
 // (other types, ni % 256 != 0, Q8_0 below the k4 / mma256 shapes).  nt: outputs per SIMD group / 8 (0 for k4r16).
 // With 1 only where the matrix is too large for the second 8-row launch to find it in the cache: measured on M5
 // Ultra (poly_mv_bench rows16), one 16-row launch was slower than two 8-row ones (0.58x..0.94x) on every Qwen4 dense
 // shape up to 2048x12288, and faster at every row count 9..16 from Q8_0 2048x65536 (136 MiB, 1.23x..1.45x) and
-// Q6_K 2048x131072 (210 MiB, 1.06x..1.23x; the 2048x248320 LM head 1.07x..1.25x).  Q8_0 2048x32768 (68 MiB) and
-// Q6_K 4096x49152 (158 MiB) were still slower at 9 rows; Q4_K and Q5_K were slower or even at 9 rows on every shape
-// measured, up to 2048x248320, so they stay off.
+// Q6_K large vocab heads >= 160 MiB with no >= 65536 (e.g. 2048x106299 draft_vocab 170.3 MiB, 2048x131072 210 MiB
+// 1.06x..1.23x, and 2048x248320 1.07x..1.25x).  Q8_0 2048x32768 (68 MiB) and Q6_K 4096x49152 (157.5 MiB, no < 65536)
+// stay off; Q4_K and Q5_K were slower or even at 9 rows on every shape measured, up to 2048x248320, so they stay off.
 struct Mulr16Plan {
     const char* name = nullptr;
     uint32_t nr = 0;
@@ -1140,7 +1173,9 @@ Mulr16Plan mulr16_plan(int type,int ni,int no,int mode) {
     if(mode==1) {
         if((type!=8 && type!=14) || (ni%256)!=0) return {};
         const uint64_t bytes=uint64_t(quant::row_bytes(type,ni))*uint64_t(no);
-        if(!((type==8 && bytes>=(128ULL<<20)) || (type==14 && bytes>=(192ULL<<20)))) return {};
+        const bool q8_ok=(type==8 && bytes>=(128ULL<<20));
+        const bool q6_ok=(type==14 && (bytes>=(192ULL<<20) || (bytes>=(160ULL<<20) && no>=65536)));
+        if(!(q8_ok || q6_ok)) return {};
     }
     const int nt=mma256_nt(type,8,uint32_t(no),ni);
     if(nt) {
@@ -1518,6 +1553,24 @@ void native_mmvq_many_rows(int t,const NativeMmvqMany& m,int ni,int rows,void* s
         kernel = plan.name;
         threads = 128u;
         gx = fast_grid_x(q,plan.nr,plan.nsg);
+    } else if(gpu::metal::optimize() && metal_q8_mr_direct_enabled() && t==8 && rows>=2 && rows<=4) {
+        const uint32_t nb32 = uint32_t(ni >> 5);
+        uint32_t nsg_d = 2u;
+        if(nb32 == 16u && total <= 2048u) {
+            kernel = "poly_mulr2_q8_0_direct_16_r4";
+            nsg_d = 2u;
+        } else if(nb32 == 16u && total > 2048u) {
+            kernel = "poly_mulr2_q8_0_direct_16w_r4";
+            nsg_d = 4u;
+        } else if(total > 2048u) {
+            kernel = "poly_mulr2_q8_0_direct_w_r4";
+            nsg_d = 4u;
+        } else {
+            kernel = "poly_mulr2_q8_0_direct_r4";
+            nsg_d = 2u;
+        }
+        threads = nsg_d * 32u;
+        gx = fast_grid_x(q,2u,nsg_d);
     } else {
         const int mma_nt = (gpu::metal::optimize() && same_x)
             ? ((m5 || (metal_iq3_mma_enabled() && (t==18 || t==21))) ? mma256_nt(t,rows,total,ni) : (use_mma256(t,rows,total,ni) ? 2 : 0))
@@ -1747,12 +1800,18 @@ Mmq::Mmq() {
                            "poly_mul_q8_0_k1g_gu_swiglu_q8_mma","poly_mul_q6_K_k1g_gu_swiglu_q8_mma",
                            "poly_mul_q5_K_k1g_mma","poly_mul_q6_K_k1g_mma",
                            "poly_mul_iq2_xs_k1c_gu_swiglu_q8","poly_mul_iq2_s_k1c_gu_swiglu_q8",
-                           "poly_mulr2_q8_0_mma256_32","poly_mulr2_q4_K_mma256_32",
+                           "poly_mulr2_q8_0_mma256_32","poly_mulr2_q8_0_mma256_16",
+                           "poly_mulr2_q4_K_mma256_32",
                            "poly_mulr2_q5_K_mma256_32","poly_mulr2_q6_K_mma256_32",
                            "poly_mulr2_q8_0_fast_r8_4","poly_mulr2_q4_K_fast_r8_4",
                            "poly_mulr2_q5_K_fast_r8_4","poly_mulr2_q6_K_fast_r8_4",
                            "poly_mul_iq2_s_k1s","poly_mul_iq2_xs_k1s","poly_mul_iq3_xxs_k1s",
                            "poly_mul_iq2_s_k1gs","poly_mul_iq2_xs_k1gs","poly_mul_iq3_xxs_k1gs"})
+            gpu::metal::pipeline("poly_quantized",source.c_str(),k,error);
+    }
+    if(metal_q8_mr_direct_enabled()) {
+        for(const char* k:{"poly_mulr2_q8_0_direct_r4","poly_mulr2_q8_0_direct_w_r4",
+                           "poly_mulr2_q8_0_direct_16_r4","poly_mulr2_q8_0_direct_16w_r4"})
             gpu::metal::pipeline("poly_quantized",source.c_str(),k,error);
     }
     if(metal_iq3_mma_enabled()) {

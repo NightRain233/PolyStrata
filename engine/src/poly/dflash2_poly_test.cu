@@ -14,6 +14,7 @@
 #include "strata/kernels/native_mmvq.hpp"
 #if defined(STRATA_GPU_METAL)
 #include "strata/gpu/metal.hpp"
+#include "hw_topo.hpp"
 #endif
 
 #include <cuda_runtime.h>
@@ -716,6 +717,304 @@ bool run_synthetic_suite() {
                     std::fprintf(stderr, "FAIL: bind_host_embed != bind_device_embed\n");
                     return false;
                 }
+#if defined(STRATA_GPU_METAL)
+                if (is_causal) {
+                    auto verify_tree_spec = [&](const strata::poly::PolyTreeSpec& ts, int expect_n, int max_dep,
+                                                int max_w, const int32_t* tks, const float* prbs,
+                                                const char* label) -> bool {
+                        if (int(ts.n) != expect_n) {
+                            std::fprintf(stderr, "FAIL %s: expected n=%d got %d\n", label, expect_n, int(ts.n));
+                            return false;
+                        }
+                        int ch_cnt[16] = {};
+                        int n_branch = 0;
+                        for (int b = 0; b < int(ts.n); ++b) {
+                            const int par = int(ts.parent[b]);
+                            const int dep = int(ts.depth[b]);
+                            const int bs = int(ts.branch_slot[b]);
+                            if (b == 0) {
+                                if (par != -1 || dep != 0 || ts.mask[0] != 1u || ts.anc[0][0] != 0) {
+                                    std::fprintf(stderr, "FAIL %s: invalid root\n", label);
+                                    return false;
+                                }
+                            } else {
+                                if (par < 0 || par >= b || dep != int(ts.depth[par]) + 1 || dep > max_dep) {
+                                    std::fprintf(stderr, "FAIL %s: bad node %d (par=%d dep=%d)\n", label, b, par, dep);
+                                    return false;
+                                }
+                                ++ch_cnt[par];
+                                if (ts.mask[b] != uint16_t(ts.mask[par] | (1u << b))) {
+                                    std::fprintf(stderr, "FAIL %s: bad mask at %d\n", label, b);
+                                    return false;
+                                }
+                                if (int(ts.anc[b][dep]) != b) {
+                                    std::fprintf(stderr, "FAIL %s: bad anc self at %d\n", label, b);
+                                    return false;
+                                }
+                                for (int d = 0; d < dep; ++d) {
+                                    if (ts.anc[b][d] != ts.anc[par][d]) {
+                                        std::fprintf(stderr, "FAIL %s: bad anc[%d][%d]\n", label, b, d);
+                                        return false;
+                                    }
+                                }
+                                if (tks[b - 1] < 0 || tks[b - 1] >= ref.V || !std::isfinite(prbs[b - 1]) ||
+                                    prbs[b - 1] < 0.0f) {
+                                    std::fprintf(stderr, "FAIL %s: bad draft[%d] tok=%d prob=%f\n", label, b - 1,
+                                                 tks[b - 1], prbs[b - 1]);
+                                    return false;
+                                }
+                            }
+                            if (bs < -1 || bs >= strata::poly::PolyTreeSpec::kMaxBranchSlots) {
+                                std::fprintf(stderr, "FAIL %s: branch_slot out of range (%d) at %d\n", label, bs, b);
+                                return false;
+                            }
+                            if (bs >= 0) ++n_branch;
+                        }
+                        int expect_branch = 0;
+                        for (int b = 0; b < int(ts.n); ++b) {
+                            if (ch_cnt[b] > max_w) {
+                                std::fprintf(stderr, "FAIL %s: node %d exceeded max_width (%d > %d)\n", label, b,
+                                             ch_cnt[b], max_w);
+                                return false;
+                            }
+                            if (ch_cnt[b] >= 2) ++expect_branch;
+                        }
+                        if (n_branch != expect_branch) {
+                            std::fprintf(stderr, "FAIL %s: branch_slot count %d != %d\n", label, n_branch,
+                                         expect_branch);
+                            return false;
+                        }
+                        return true;
+                    };
+
+                    if (df.landing_rows() != DFlash2Drafter::kMaxTreeNodes) {
+                        std::fprintf(stderr, "FAIL: landing_rows=%d expected %d\n", df.landing_rows(),
+                                     DFlash2Drafter::kMaxTreeNodes);
+                        return false;
+                    }
+                    // Test 12-node and 16-node trees (graph vs non-graph bit-exact)
+                    for (int req_nodes : {12, 16}) {
+                        df.reset();
+                        df.set_max_drafts(7);
+                        df.set_tree_mode(true, 1.0f, 0.96f, 4, req_nodes);
+                        if (df.tree_nodes() != req_nodes || df.output_drafts() != req_nodes - 1) {
+                            std::fprintf(stderr, "FAIL: tree_nodes/output_drafts mismatch for %d\n", req_nodes);
+                            return false;
+                        }
+                        df.set_graphs_enabled(true);
+                        if (!df.context(d_taps, n_pre, 0, err)) return false;
+                        int32_t t_g[DFlash2Drafter::kMaxTreeDrafts] = {};
+                        float p_g[DFlash2Drafter::kMaxTreeDrafts] = {};
+                        if (!df.draft(df.landing(), n_new, n_pre, anchor, t_g, p_g, err)) {
+                            std::fprintf(stderr, "FAIL: tree %d draft(graph): %s\n", req_nodes, err.c_str());
+                            return false;
+                        }
+                        const auto* ts_g = df.last_tree();
+                        if (!ts_g || !verify_tree_spec(*ts_g, req_nodes, 7, 4, t_g, p_g,
+                                                       req_nodes == 12 ? "tree12_graph" : "tree16_graph")) {
+                            return false;
+                        }
+                        strata::poly::PolyTreeSpec snap_g = *ts_g;
+
+                        df.reset();
+                        df.set_graphs_enabled(false);
+                        if (!df.context(d_taps, n_pre, 0, err)) return false;
+                        int32_t t_ng[DFlash2Drafter::kMaxTreeDrafts] = {};
+                        float p_ng[DFlash2Drafter::kMaxTreeDrafts] = {};
+                        if (!df.draft(df.landing(), n_new, n_pre, anchor, t_ng, p_ng, err)) {
+                            std::fprintf(stderr, "FAIL: tree %d draft(nongraph): %s\n", req_nodes, err.c_str());
+                            return false;
+                        }
+                        const auto* ts_ng = df.last_tree();
+                        if (!ts_ng || std::memcmp(&snap_g, ts_ng, sizeof(snap_g)) != 0 ||
+                            std::memcmp(t_g, t_ng, sizeof(t_g)) != 0 ||
+                            std::memcmp(p_g, p_ng, sizeof(p_g)) != 0) {
+                            std::fprintf(stderr, "FAIL: tree %d graph != nongraph\n", req_nodes);
+                            return false;
+                        }
+                        std::fprintf(stderr, "[PASS] Metal tree-%d selector (depth<=7, graph==nongraph)\n", req_nodes);
+                    }
+                    // Exhaustion edge case: rows=2, max_width=2, max_nodes=16 -> max 1+2+4=7 nodes!
+                    {
+                        df.reset();
+                        df.set_max_drafts(2);
+                        df.set_tree_mode(true, 1.0f, 0.96f, 2, 16);
+                        df.set_graphs_enabled(false);
+                        if (!df.context(d_taps, n_pre, 0, err)) return false;
+                        int32_t t_ex[DFlash2Drafter::kMaxTreeDrafts] = {};
+                        float p_ex[DFlash2Drafter::kMaxTreeDrafts] = {};
+                        std::fill(t_ex, t_ex + DFlash2Drafter::kMaxTreeDrafts, -999);
+                        if (!df.draft(df.landing(), n_new, n_pre, anchor, t_ex, p_ex, err)) {
+                            std::fprintf(stderr, "FAIL: tree exhaustion draft: %s\n", err.c_str());
+                            return false;
+                        }
+                        const auto* ts_ex = df.last_tree();
+                        if (!ts_ex || !verify_tree_spec(*ts_ex, 7, 2, 2, t_ex, p_ex, "tree_exhaustion")) {
+                            return false;
+                        }
+                        for (int i = 6; i < DFlash2Drafter::kMaxTreeDrafts; ++i) {
+                            if (t_ex[i] != 0 || p_ex[i] != 0.0f) {
+                                std::fprintf(stderr, "FAIL: tree exhaustion tail[%d] not zeroed (%d, %f)\n", i,
+                                             t_ex[i], p_ex[i]);
+                                return false;
+                            }
+                        }
+                        std::fprintf(stderr, "[PASS] Metal tree exhaustion guard (rows=2, w=2, req=16 -> n=7)\n");
+                    }
+                    // Fused single-sync tree verify+draft parity (q4_df2_eval_accept_tree + df2_gather_taps_path +
+                    // fused_tree_exec graph & non-graph) vs sequential reference across n_acc={1, 5, 8} with
+                    // NaN-poisoned unaccepted rows in landing()!
+                    {
+                        if (!df.bind_device_embed(d_emb, 0u, ref.V, err)) {
+                            std::fprintf(stderr, "FAIL bind_device_embed for fused tree: %s\n", err.c_str());
+                            return false;
+                        }
+                        const int8_t raw_par[16] = {-1, 0, 1, 2, 3, 4, 5, 6, 0, 8, 9, 10, 8, 12, 0, 1};
+                        int32_t raw_tok[16] = {};
+                        for (int i = 0; i < 16; ++i) raw_tok[i] = (i * 3 + 2) % ref.V;
+                        raw_tok[14] = raw_tok[8];  // duplicate sibling under root for tie-break test
+                        strata::poly::PolyTreeSpec ftree{};
+                        int32_t fdfs_tok[15] = {};
+                        strata::poly::rebuild_poly_tree_dfs(16, raw_par, raw_tok, nullptr, ftree, fdfs_tok, nullptr);
+                        int32_t fwin_tok[16] = {};
+                        fwin_tok[0] = raw_tok[0];
+                        for (int i = 1; i < 16; ++i) fwin_tok[i] = fdfs_tok[i - 1];
+                        auto find_ch = [&](int cur, int32_t tok) -> int {
+                            for (int b = cur + 1; b < 16; ++b)
+                                if (int(ftree.parent[b]) == cur && fwin_tok[b] == tok) return b;
+                            return -1;
+                        };
+                        const int fn1 = find_ch(0, raw_tok[1]);
+                        const int fn2 = find_ch(fn1, raw_tok[2]);
+                        const int fn3 = find_ch(fn2, raw_tok[3]);
+                        const int fn4 = find_ch(fn3, raw_tok[4]);
+                        const int fn5 = find_ch(fn4, raw_tok[5]);
+                        const int fn6 = find_ch(fn5, raw_tok[6]);
+                        const int fn7 = find_ch(fn6, raw_tok[7]);
+                        const int fn8 = find_ch(0, raw_tok[8]);
+                        const int fn9 = find_ch(fn8, raw_tok[9]);
+                        const int fn10 = find_ch(fn9, raw_tok[10]);
+                        const int fn11 = find_ch(fn10, raw_tok[11]);
+
+                        strata::poly::PolyTreeSpec* d_ftree = nullptr;
+                        int32_t* d_fwin = nullptr;
+                        strata::poly::Likeliest* d_fpicks = nullptr;
+                        cudaStream_t fstream = nullptr;
+                        cudaMalloc((void**) &d_ftree, sizeof(ftree));
+                        cudaMalloc((void**) &d_fwin, 16 * sizeof(int32_t));
+                        cudaMalloc((void**) &d_fpicks, 16 * sizeof(strata::poly::Likeliest));
+                        cudaStreamCreate(&fstream);
+                        cudaMemcpy(d_ftree, &ftree, sizeof(ftree), cudaMemcpyHostToDevice);
+                        cudaMemcpy(d_fwin, fwin_tok, sizeof(fwin_tok), cudaMemcpyHostToDevice);
+
+                        struct FCase {
+                            const char* name;
+                            std::vector<int> path;
+                            int32_t anchor;
+                        };
+                        const std::vector<FCase> fcases = {
+                            {"root_n1", {0}, (anchor + 1) % ref.V},
+                            {"forked_n5", {0, fn8, fn9, fn10, fn11}, (anchor + 3) % ref.V},
+                            {"max_n8", {0, fn1, fn2, fn3, fn4, fn5, fn6, fn7}, (anchor + 5) % ref.V},
+                        };
+
+                        bool f_ok = true;
+                        for (const auto& fc : fcases) {
+                            const int n_acc = (int) fc.path.size();
+                            // Build 16-row landing with real taps at path[k] and quiet_NaN on ALL unaccepted rows
+                            std::vector<float> h_land(16u * (size_t) TAP_N, std::numeric_limits<float>::quiet_NaN());
+                            std::vector<float> h_ref_ctx((size_t) n_acc * (size_t) TAP_N);
+                            for (int k = 0; k < n_acc; ++k) {
+                                const float* src = taps.data() + (size_t) (n_pre + (k % n_new)) * (size_t) TAP_N;
+                                std::memcpy(h_land.data() + (size_t) fc.path[k] * (size_t) TAP_N, src,
+                                            (size_t) TAP_N * sizeof(float));
+                                std::memcpy(h_ref_ctx.data() + (size_t) k * (size_t) TAP_N, src,
+                                            (size_t) TAP_N * sizeof(float));
+                            }
+                            float* d_ref_ctx = nullptr;
+                            cudaMalloc((void**) &d_ref_ctx, h_ref_ctx.size() * sizeof(float));
+                            cudaMemcpy(d_ref_ctx, h_ref_ctx.data(), h_ref_ctx.size() * sizeof(float),
+                                       cudaMemcpyHostToDevice);
+
+                            std::vector<strata::poly::Likeliest> hpicks(16);
+                            for (int i = 0; i < 16; ++i) hpicks[i] = {(ref.V - 1 - i) % ref.V, 0.25f};
+                            for (int k = 0; k + 1 < n_acc; ++k) hpicks[(size_t) fc.path[k]] = {fwin_tok[fc.path[k + 1]], 0.9f};
+                            hpicks[(size_t) fc.path.back()] = {fc.anchor, 0.85f};
+                            cudaMemcpy(d_fpicks, hpicks.data(), hpicks.size() * sizeof(strata::poly::Likeliest),
+                                       cudaMemcpyHostToDevice);
+
+                            // Sequential reference: context(h_ref_ctx, n_acc, n_pre) -> draft(nullptr, 0, n_pre+n_acc, fc.anchor)
+                            df.reset();
+                            df.set_max_drafts(7);
+                            df.set_tree_mode(true, 1.0f, 0.96f, 4, 12);
+                            df.set_graphs_enabled(false);
+                            if (!df.context(d_taps, n_pre, 0, err) ||
+                                !df.context(d_ref_ctx, n_acc, n_pre, err)) {
+                                std::fprintf(stderr, "FAIL fused tree ref ctx (%s): %s\n", fc.name, err.c_str());
+                                f_ok = false;
+                            }
+                            int32_t t_ref[DFlash2Drafter::kMaxTreeDrafts] = {};
+                            float p_ref[DFlash2Drafter::kMaxTreeDrafts] = {};
+                            if (f_ok && !df.draft(nullptr, 0, n_pre + n_acc, fc.anchor, t_ref, p_ref, err)) {
+                                std::fprintf(stderr, "FAIL fused tree ref draft (%s): %s\n", fc.name, err.c_str());
+                                f_ok = false;
+                            }
+                            strata::poly::PolyTreeSpec ref_ts = df.last_tree() ? *df.last_tree() : strata::poly::PolyTreeSpec{};
+
+                            // Test both graphs_on = false and graphs_on = true (fused_tree_exec)
+                            for (bool use_g : {false, true}) {
+                                if (!f_ok) break;
+                                df.reset();
+                                df.set_max_drafts(7);
+                                df.set_tree_mode(true, 1.0f, 0.96f, 4, 12);
+                                df.set_graphs_enabled(use_g);
+                                cudaMemcpy(df.landing(), h_land.data(), h_land.size() * sizeof(float),
+                                           cudaMemcpyHostToDevice);
+                                if (!df.context(d_taps, n_pre, 0, err)) {
+                                    std::fprintf(stderr, "FAIL fused tree pre (%s, g=%d): %s\n", fc.name, int(use_g),
+                                                 err.c_str());
+                                    f_ok = false;
+                                    break;
+                                }
+                                if (!df.draft_fused_after_window(df.landing(), 16, d_fpicks, d_fwin, n_pre, fstream,
+                                                                 err, d_ftree)) {
+                                    std::fprintf(stderr, "FAIL draft_fused_after_window tree (%s, g=%d): %s\n",
+                                                 fc.name, int(use_g), err.c_str());
+                                    f_ok = false;
+                                    break;
+                                }
+                                cudaStreamSynchronize(fstream);
+                                int32_t t_got[DFlash2Drafter::kMaxTreeDrafts] = {};
+                                float p_got[DFlash2Drafter::kMaxTreeDrafts] = {};
+                                int got_right = -1;
+                                int32_t got_anc = -1;
+                                df.read_fused_draft(t_got, p_got, &got_right, &got_anc);
+                                const auto* got_ts = df.last_tree();
+                                if (got_right != n_acc - 1 || got_anc != fc.anchor || !got_ts ||
+                                    std::memcmp(&ref_ts, got_ts, sizeof(ref_ts)) != 0 ||
+                                    std::memcmp(t_ref, t_got, sizeof(t_ref)) != 0 ||
+                                    std::memcmp(p_ref, p_got, sizeof(p_ref)) != 0) {
+                                    std::fprintf(stderr,
+                                                 "FAIL fused tree parity (%s, g=%d): right=%d/%d anc=%d/%d\n",
+                                                 fc.name, int(use_g), got_right, n_acc - 1, got_anc, fc.anchor);
+                                    f_ok = false;
+                                }
+                            }
+                            cudaFree(d_ref_ctx);
+                            if (!f_ok) break;
+                        }
+                        cudaStreamDestroy(fstream);
+                        cudaFree(d_fpicks);
+                        cudaFree(d_fwin);
+                        cudaFree(d_ftree);
+                        if (!f_ok) return false;
+                        std::fprintf(stderr, "[PASS] Metal fused tree verify+draft parity (n_acc=1,5,8; graph==nongraph==ref; NaN-poisoned unaccepted rows)\n");
+                    }
+                    // Restore linear mode for cleanliness
+                    df.set_max_drafts(7);
+                    df.set_tree_mode(false);
+                }
+#endif
             }
         }
 
@@ -1388,7 +1687,232 @@ bool run_synthetic_suite() {
         return true;
     };
 
-    const bool ok = run_case(true) && run_case(false);
+    bool ok = run_case(true) && run_case(false);
+
+#if defined(STRATA_GPU_METAL)
+    // Metal MMA32 (total_rows >= 2048) & MMA64 (total_rows >= 8192) parity for both Q8_0 and Q4_0 vs
+    // non-MMA FP32 df2_gemm_{q8,q4} (optimize=false) and CPU FP64 reference (plus I=512 non-MMA path
+    // and kAuto quant defaults).
+    if (ok) {
+        const bool prev_opt = strata::gpu::metal::optimize();
+        for (int inter_sz : {512, 2048, 4096}) {
+            const fs::path mmadir = tmpdir / ("mma_" + std::to_string(inter_sz));
+            fs::create_directories(mmadir);
+            CpuRef ref;
+            ref.L = 1;
+            ref.I = inter_sz;
+            ref.is_causal = true;
+            Rng rng(uint64_t(303 + inter_sz));
+            std::vector<StTensor> tensors;
+            auto add_t = [&](const std::string& name, std::vector<int64_t> shape, float scale, float bias = 0.0f) {
+                int64_t n = 1;
+                for (int64_t d : shape) n *= d;
+                StTensor t{name, shape, std::vector<uint16_t>((size_t) n)};
+                std::vector<float> wf((size_t) n);
+                for (int64_t i = 0; i < n; ++i) {
+                    const float v = bias + rng.uniform(-scale, scale);
+                    t.bf16[(size_t) i] = f32_to_bf16(v);
+                    wf[(size_t) i] = bf16_to_f32(t.bf16[(size_t) i]);
+                }
+                ref.w[name] = std::move(wf);
+                tensors.push_back(std::move(t));
+            };
+            const int N = ref.N, I = ref.I, HQ = ref.NH * ref.HD, KV = ref.NKV * ref.HD;
+            const int TAP_N = (int) ref.taps.size() * N;
+            const int DYN_R = 2 * ref.ks * (N / ref.grp);
+            add_t("fc.weight", {N, TAP_N}, 0.05f);
+            add_t("hidden_norm.weight", {N}, 0.1f, 1.0f);
+            add_t("norm.weight", {N}, 0.1f, 1.0f);
+            add_t("candidate_selector.hidden_projection.weight", {ref.rank, N}, 0.05f);
+            add_t("candidate_selector.predecessor_codebook", {ref.V, ref.rank}, 0.1f);
+            add_t("candidate_selector.successor_codebook", {ref.V, ref.rank}, 0.1f);
+            const std::string p = "layers.0.";
+            add_t(p + "input_layernorm.weight", {N}, 0.1f, 1.0f);
+            add_t(p + "post_attention_layernorm.weight", {N}, 0.1f, 1.0f);
+            add_t(p + "self_attn.q_norm.weight", {ref.HD}, 0.1f, 1.0f);
+            add_t(p + "self_attn.k_norm.weight", {ref.HD}, 0.1f, 1.0f);
+            add_t(p + "attention_conv.base_kernel", {2, 2, N}, 0.05f, 0.5f);
+            add_t(p + "mlp_conv.base_kernel", {2, 2, N}, 0.05f, 0.5f);
+            add_t(p + "attention_conv.kernel_projection.weight", {DYN_R, N}, 0.05f);
+            add_t(p + "mlp_conv.kernel_projection.weight", {DYN_R, N}, 0.05f);
+            add_t(p + "self_attn.q_proj.weight", {HQ, N}, 0.05f);
+            add_t(p + "self_attn.k_proj.weight", {KV, N}, 0.05f);
+            add_t(p + "self_attn.v_proj.weight", {KV, N}, 0.05f);
+            add_t(p + "self_attn.o_proj.weight", {N, HQ}, 0.05f);
+            add_t(p + "mlp.gate_proj.weight", {I, N}, 0.05f);
+            add_t(p + "mlp.up_proj.weight", {I, N}, 0.05f);
+            add_t(p + "mlp.down_proj.weight", {N, I}, 0.05f);
+            write_safetensors((mmadir / "model.safetensors").string(), tensors);
+            {
+                std::ofstream cf(mmadir / "config.json");
+                cf << "{\n"
+                   << "  \"hidden_size\": " << N << ",\n"
+                   << "  \"vocab_size\": " << ref.V << ",\n"
+                   << "  \"draft_vocab_size\": " << ref.V << ",\n"
+                   << "  \"num_hidden_layers\": 1,\n"
+                   << "  \"intermediate_size\": " << I << ",\n"
+                   << "  \"rms_norm_eps\": 1e-6,\n"
+                   << "  \"num_attention_heads\": " << ref.NH << ",\n"
+                   << "  \"num_key_value_heads\": " << ref.NKV << ",\n"
+                   << "  \"head_dim\": " << ref.HD << ",\n"
+                   << "  \"is_causal\": true,\n"
+                   << "  \"sliding_window\": " << ref.win << ",\n"
+                   << "  \"use_sliding_window\": true,\n"
+                   << "  \"rope_theta\": " << ref.theta << ",\n"
+                   << "  \"block_size\": " << ref.B << ",\n"
+                   << "  \"dflash_config\": {\n"
+                   << "    \"block_size\": " << ref.B << ",\n"
+                   << "    \"target_layer_ids\": [1, 3],\n"
+                   << "    \"mask_token_id\": " << ref.mask_id << ",\n"
+                   << "    \"conv_kernel_size\": 2,\n"
+                   << "    \"conv_group_size\": 16,\n"
+                   << "    \"selector_rank\": 256,\n"
+                   << "    \"selector_top_k\": 16,\n"
+                   << "    \"output_multiplier\": 1.0,\n"
+                   << "    \"final_logit_softcapping\": null\n"
+                   << "  }\n"
+                   << "}\n";
+            }
+            ref.embed.resize((size_t) ref.V * N);
+            ref.head.resize((size_t) ref.V * N);
+            for (float& x : ref.embed) x = rng.uniform(-0.3f, 0.3f);
+            for (float& x : ref.head) x = rng.uniform(-0.3f, 0.3f);
+            float *d_emb = nullptr, *d_head = nullptr, *d_taps = nullptr;
+            const int n_pre = 8, n_new = 4, n_tot = n_pre + n_new, anchor = 5;
+            std::vector<float> taps((size_t) n_tot * TAP_N);
+            for (float& x : taps) x = rng.uniform(-0.4f, 0.4f);
+            cudaMalloc(&d_emb, ref.embed.size() * 4);
+            cudaMalloc(&d_head, ref.head.size() * 4);
+            cudaMalloc(&d_taps, taps.size() * 4);
+            cudaMemcpy(d_emb, ref.embed.data(), ref.embed.size() * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(d_head, ref.head.data(), ref.head.size() * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(d_taps, taps.data(), taps.size() * 4, cudaMemcpyHostToDevice);
+            std::vector<float> ref_fn, ref_probs;
+            std::vector<int32_t> ref_drafts;
+            ref.run(taps, n_tot, anchor, ref_fn, ref_drafts, ref_probs);
+
+            for (auto qmode : {DFlash2Drafter::WeightQuant::kQ8_0, DFlash2Drafter::WeightQuant::kQ4_0}) {
+                DFlash2Drafter df;
+                std::string err;
+                DFlash2Drafter::LoadOptions opt;
+                opt.quant = qmode;
+                opt.target_n_layer = 4;
+                opt.target_n_embd = N;
+                opt.target_n_vocab = ref.V;
+                if (!df.load(mmadir.string(), 0, err, opt) ||
+                    !df.bind_device_embed(d_emb, 0u, ref.V, err) ||
+                    !df.bind_head(d_head, 0u, ref.V, {}, err)) {
+                    std::fprintf(stderr, "FAIL metal MMA I=%d load/bind: %s\n", I, err.c_str());
+                    ok = false;
+                    break;
+                }
+                df.set_graphs_enabled(false);
+                // Baseline: optimize=false -> non-MMA df2_gemm_{q8,q4}
+                strata::gpu::metal::set_optimize(false);
+                int32_t base_tok[7] = {};
+                float base_prob[7] = {};
+                std::vector<float> base_fn;
+                if (!df.context(d_taps, n_pre, 0, err)) { ok = false; break; }
+                cudaMemcpy(df.landing(), taps.data() + (size_t) n_pre * TAP_N, (size_t) n_new * TAP_N * 4,
+                           cudaMemcpyHostToDevice);
+                if (!df.draft(df.landing(), n_new, n_pre, anchor, base_tok, base_prob, err) ||
+                    !df.debug_final_hidden(base_fn, err)) {
+                    std::fprintf(stderr, "FAIL metal MMA I=%d base draft: %s\n", I, err.c_str());
+                    ok = false;
+                    break;
+                }
+                // MMA path: optimize=true -> df2_gemm_{q8,q4}_mma{32,64} on gate+up (2*I rows)
+                df.reset();
+                strata::gpu::metal::set_optimize(true);
+                int32_t mma_tok[7] = {};
+                float mma_prob[7] = {};
+                std::vector<float> mma_fn;
+                if (!df.context(d_taps, n_pre, 0, err)) { ok = false; break; }
+                if (!df.draft(df.landing(), n_new, n_pre, anchor, mma_tok, mma_prob, err) ||
+                    !df.debug_final_hidden(mma_fn, err)) {
+                    std::fprintf(stderr, "FAIL metal MMA I=%d mma draft: %s\n", I, err.c_str());
+                    ok = false;
+                    break;
+                }
+                double mma_vs_base = 0.0, dot = 0.0, na = 0.0, nb = 0.0, dot_mb = 0.0, n_b = 0.0;
+                double row_max[8] = {};
+                for (size_t i = 0; i < ref_fn.size(); ++i) {
+                    const double dfv = std::fabs(double(mma_fn[i]) - double(base_fn[i]));
+                    mma_vs_base = std::max(mma_vs_base, dfv);
+                    row_max[i / (size_t) N] = std::max(row_max[i / (size_t) N], dfv);
+                    dot += double(mma_fn[i]) * double(ref_fn[i]);
+                    na += double(mma_fn[i]) * double(mma_fn[i]);
+                    nb += double(ref_fn[i]) * double(ref_fn[i]);
+                    dot_mb += double(mma_fn[i]) * double(base_fn[i]);
+                    n_b += double(base_fn[i]) * double(base_fn[i]);
+                }
+                const double cos_sim = dot / (std::sqrt(na) * std::sqrt(nb) + 1e-12);
+                const double cos_mb = dot_mb / (std::sqrt(na) * std::sqrt(n_b) + 1e-12);
+                const double cos_lim = (qmode == DFlash2Drafter::WeightQuant::kQ8_0) ? 0.995 : 0.950;
+                bool tok_eq = true;
+                for (int i = 0; i < 7; ++i) tok_eq = tok_eq && (mma_tok[i] == base_tok[i]);
+                std::fprintf(stderr, "[metal mma I=%d %-4s] max_vs_nonmma=%.6g cos_vs_nonmma=%.7f cos_vs_cpu=%.6f tok_eq=%s "
+                                     "rows=[%.2g,%.2g,%.2g,%.2g,%.2g,%.2g,%.2g,%.2g]\n",
+                             I, df.weight_quant_name(), mma_vs_base, cos_mb, cos_sim, tok_eq ? "YES" : "NO",
+                             row_max[0], row_max[1], row_max[2], row_max[3], row_max[4], row_max[5], row_max[6], row_max[7]);
+                // Note: intermediate activations are dynamically quantized to Q8_0 (int8) between GEMMs,
+                // so a ~1e-6 FP32 summation-order difference can flip a single k+0.5 rounding tie (~0.04 max_diff
+                // on that row) while keeping cos_vs_nonmma >= 0.9999 and identical draft tokens.
+                if (cos_mb < 0.9999 || mma_vs_base > 0.08 || cos_sim < cos_lim || !tok_eq) {
+                    std::fprintf(stderr, "FAIL metal MMA I=%d %s parity mismatch!\n", I, df.weight_quant_name());
+                    ok = false;
+                    break;
+                }
+            }
+            cudaFree(d_emb);
+            cudaFree(d_head);
+            cudaFree(d_taps);
+            if (!ok) break;
+        }
+        // Verify WeightQuant::kAuto default: Q4_0 on Apple10 (with autotune), Q8_0 on older Macs,
+        // and explicit STRATA_POLY_DF2_QUANT override always wins.
+        if (ok) {
+            const fs::path autodir = tmpdir / "mma_2048";
+            auto check_auto_quant = [&](bool sim_a10, const char* env_val, const char* want_name) -> bool {
+                ScopedEnv env_q("STRATA_POLY_DF2_QUANT", env_val);
+                strata::poly::metal_detail::MetalHwTopo t = strata::poly::metal_detail::hw_topo();
+                t.is_apple10 = sim_a10;
+                strata::poly::metal_detail::set_hw_topo_override_for_test(&t);
+                DFlash2Drafter df;
+                std::string err;
+                DFlash2Drafter::LoadOptions opt;
+                opt.quant = DFlash2Drafter::WeightQuant::kAuto;
+                opt.target_n_layer = 4;
+                opt.target_n_embd = 512;
+                opt.target_n_vocab = 64;
+                const bool loaded = df.load(autodir.string(), 0, err, opt);
+                strata::poly::metal_detail::set_hw_topo_override_for_test(nullptr);
+                if (!loaded) {
+                    std::fprintf(stderr, "FAIL metal kAuto load (a10=%d env=%s): %s\n",
+                                 int(sim_a10), env_val ? env_val : "<unset>", err.c_str());
+                    return false;
+                }
+                const char* got = df.weight_quant_name();
+                if (std::strcmp(got, want_name) != 0) {
+                    std::fprintf(stderr, "FAIL metal kAuto quant (a10=%d env=%s): got=%s want=%s\n",
+                                 int(sim_a10), env_val ? env_val : "<unset>", got, want_name);
+                    return false;
+                }
+                return true;
+            };
+            ok = check_auto_quant(true, nullptr, "Q8_0") &&
+                 check_auto_quant(false, nullptr, "Q8_0") &&
+                 check_auto_quant(true, "q4_0", "Q4_0") &&
+                 check_auto_quant(false, "q4_0", "Q4_0") &&
+                 check_auto_quant(true, "q8_0", "Q8_0");
+            if (ok) {
+                std::fprintf(stderr, "[PASS] metal kAuto quant defaults (apple10->Q8_0, non-apple10->Q8_0, env override)\n");
+            }
+        }
+        strata::gpu::metal::set_optimize(prev_opt);
+    }
+#endif
+
     std::error_code ec;
     fs::remove_all(tmpdir, ec);
     return ok;

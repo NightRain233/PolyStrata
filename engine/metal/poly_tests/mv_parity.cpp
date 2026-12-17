@@ -241,13 +241,20 @@ int main(int argc,char** argv){
         g::DeviceProp prop{};const bool a10=g::get_device_properties(&prop,0)==g::kSuccess && std::string(prop.gcnArchName)=="apple10";
         const char* env=std::getenv("STRATA_METAL_MULR16");
         const char* m5_env=std::getenv("STRATA_METAL_M5_DECODE");
-        const bool auto_on=p::metal_detail::metal_autotune_enabled();
-        const bool on=(env && *env)?(std::string(env)=="1"):auto_on;
+        const bool on=(env && *env)?(std::string(env)=="1"):p::metal_detail::metal_autotune_enabled();
         const bool all=env && (std::string(env)=="all" || std::string(env)=="2");
         const bool m5_on=(m5_env && *m5_env)?(std::string(m5_env)=="1"):a10;
         for(int type:{8,14}){   // the shape gate alone (no launch): a 2048 x 248320 LM head
             const int got=k::native_mmvq_max_rows(type,2048,248320),expect=((on || all) && a10)?16:8;
             if(got!=expect){std::printf("%s 2048 x 248320: native_mmvq_max_rows %d, expected %d\n",ggml_type_name(ggml_type(type)),got,expect);++bad;}
+        }
+        if(!env || !*env){      // STRATA_METAL_AUTOTUNE=0 must disable Apple10 mulr16 auto-promotion
+            p::metal_detail::set_metal_autotune_override_for_test(0);
+            for(int type:{8,14}){
+                const int got=k::native_mmvq_max_rows(type,2048,248320);
+                if(got!=8){std::printf("%s 2048 x 248320 (autotune=0): native_mmvq_max_rows %d, expected 8\n",ggml_type_name(ggml_type(type)),got);++bad;}
+            }
+            p::metal_detail::set_metal_autotune_override_for_test(-1);
         }
         struct Shape{int ni,no;};
         for(int type:{8,12,13,14}){
@@ -280,7 +287,8 @@ int main(int argc,char** argv){
                     // - STRATA_METAL_M5_DECODE=1 && K-quants no >= 2048: _mma256_32_r16 vs _mma256_32
                     // Other shapes (e.g. K-quants no==2048 with M5_DECODE=0 -> fast_r8, or Q8_0 no==2048 -> fast_r8/mma256_16)
                     // use a different reduction order and are verified by the 1e-4f float comparison above.
-                    const bool same_family=(no>=8192) || (type==8 && no<=1024 && (ni%2048)==0) ||
+                    const bool q8_diff = (type==8) && p::metal_detail::metal_q8_mr_direct_enabled();
+                    const bool same_family=(!q8_diff && (no>=8192 || (type==8 && no<=1024 && (ni%2048)==0))) ||
                                            (m5_on && type!=8 && no>=2048);
                     if(max_rows==16 && rows-8>=4 && same_family){
                         int differ=0;for(size_t i=0;i<got.size();++i)differ+=std::memcmp(&got[i],&want[i],4)!=0;

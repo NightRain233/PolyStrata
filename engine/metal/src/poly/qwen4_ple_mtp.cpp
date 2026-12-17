@@ -2,11 +2,13 @@
 // GPU token_embd gather, GPU-chained MTP pick, and DFlash2 fused greedy accept.
 #include "qwen4_ple_mtp.hpp"
 #include "launch.hpp"
+#include "poly_tree.hpp"
 #include "quantized.hpp"
 
 #include <Metal/Metal.hpp>
 
 #include <algorithm>
+#include <cstddef>
 #include <stdexcept>
 #include <string>
 
@@ -193,6 +195,41 @@ void q4_df2_eval_accept(const Likeliest* d_picks, const int32_t* d_win_tok, int3
     metal_detail::dispatch("poly_qwen4_ple_mtp", ple_mtp_source(), "q4_df2_eval_accept", a, stream,
                            {1u, 1u, 1u}, 32u,
                            {a.p, 4u, true, nullptr, modes, sizes});
+}
+
+void q4_df2_eval_accept_tree(const Likeliest* d_picks, const int32_t* d_win_tok, const PolyTreeSpec* d_tree,
+                             int32_t* d_meta_out, int32_t* d_acc_out, int32_t* d_cpath_out,
+                             int t, int64_t pos0, int32_t epoch, int32_t mask_tok, void* stream) {
+    static_assert(sizeof(PolyTreeSpec) == 448, "PolyTreeSpec size mismatch");
+    static_assert(offsetof(PolyTreeSpec, parent) == 8, "PolyTreeSpec::parent offset mismatch");
+    if (t <= 0 || !d_tree) return;
+    PleMtpArgs a;
+    a.p[0] = d_picks;
+    a.p[1] = d_win_tok;
+    a.p[2] = d_tree;
+    a.p[3] = d_meta_out;
+    a.p[4] = d_acc_out;
+    a.p[5] = d_cpath_out;
+    a.n[0] = t;
+    a.n[1] = static_cast<int>(pos0);
+    a.n[2] = epoch;
+    a.n[3] = mask_tok;
+
+    const gpu::metal::Access modes[6] = {
+        gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+        gpu::metal::Access::W, gpu::metal::Access::W, gpu::metal::Access::W,
+    };
+    const size_t sizes[6] = {
+        size_t(t) * sizeof(Likeliest),
+        size_t(t) * sizeof(int32_t),
+        sizeof(PolyTreeSpec),
+        32u * sizeof(int32_t),
+        d_acc_out ? 2u * sizeof(int32_t) : 0u,
+        d_cpath_out ? 8u * sizeof(int32_t) : 0u,
+    };
+    metal_detail::dispatch("poly_qwen4_ple_mtp", ple_mtp_source(), "q4_df2_eval_accept_tree", a, stream,
+                           {1u, 1u, 1u}, 32u,
+                           {a.p, 6u, true, nullptr, modes, sizes});
 }
 
 }  // namespace strata::poly

@@ -1,6 +1,7 @@
 // src/poly/engine.cpp - see the header.  What every architecture shares: the files, the weights' way to VRAM, the
 // routed experts (the cache, the CPU, a prompt batch), the sequence's state, and the calls that feed tokens.
 #include "engine.hpp"
+#include "hybrid_df2_policy.hpp"
 #include "bell_limits.hpp"
 #include "cold_lut_cache.hpp"
 #include "basinkv.hpp"
@@ -2046,6 +2047,37 @@ size_t Engine::projected_step_kv_bytes(const int* seqs, int n, const int32_t* gu
     return total_more;
 }
 
+size_t Engine::projected_step_windows_kv_bytes(const int* seqs, const int* counts, int n) const {
+    if (!vmm_ || !opt_.kv_grow) return 0;
+    size_t total_more = 0;
+    for (int i = 0; i < n; ++i) {
+        const int s = seqs[i];
+        const int64_t s_pos = (s == bound_) ? pos_ : seqs_[(size_t) s].pos;
+        const int64_t s_kv_rows = (s == bound_) ? kv_rows_ : seqs_[(size_t) s].kv_rows;
+        const std::vector<Kv>& s_kv = (s == bound_) ? kv_ : seqs_[(size_t) s].kv;
+        const int m = counts[i];
+        const int64_t end = s_pos + m;
+        if (s_kv.empty() || end <= s_kv_rows) continue;
+        if (opt_.kv_resident > 0 && s_kv_rows >= opt_.kv_resident) continue;
+        const int64_t rows = kv_rows_for(end);
+        for (const Kv& k : s_kv) {
+            const size_t sz = (size_t) ((rows + k.per - 1) / k.per) * k.bytes;
+#ifdef STRATA_VMM_EQUAL_PIECES
+            const size_t piece = pool_on_ ? pg_
+                                 : !vmm_equal_pieces()
+                                     ? grain_
+                                     : vmm_piece(k.reserved, k.pieces.empty() ? 0 : k.pieces.front().second, sz,
+                                                 (size_t) ((kv_grow() + k.per - 1) / k.per) * k.bytes, vmm_unit(grain_));
+            const size_t want = std::min(up_to(sz, piece), k.reserved);
+#else
+            const size_t want = std::min(up_to(sz, pool_on_ ? pg_ : grain_), k.reserved);
+#endif
+            if (want > k.mapped) total_more += want - k.mapped;
+        }
+    }
+    return total_more;
+}
+
 VramBudgetConfig Engine::vram_budget_config() const {
     VramBudgetConfig cfg{};
     // Preserve poly.8's hysteresis deadband so normal post-load CUDA graph/cuBLAS allocations (~180-200 MiB)
@@ -3536,7 +3568,12 @@ void Engine::abandon_pending() {
     step_seqs_.clear();
     step_rows_.clear();
     step_snap_idx_.clear();
+    step_tok_.clear();
+    step_tok_off_.clear();
+    step_pos0_.clear();
+    step_ro_verify_ = false;
     win_ = 0;
+    on_abandon_step();
     if (next_) next_->abandon_pending();
 }
 
@@ -4433,7 +4470,7 @@ void Engine::load_shape() {
     n_layer_ = shape_i("block_count") - (nextn ? (int) nextn->u : 0);
     const bool ext_block_drafter = !opt_.draft_model.empty() && !dg_;
     const bool keep_embedded_draft =
-        hybrid_df2_enabled() && opt_.batch > 0 && !split_ && ext_block_drafter && batch_mtp_enabled();
+        detail::keep_embedded_draft_for_batch(opt_.batch, split_, ext_block_drafter, batch_mtp_enabled());
     if (opt_.draft && opt_.window != 1 && (!ext_block_drafter || keep_embedded_draft)) {
         const std::string probe = blk(n_layer_, "nextn.eh_proj.weight");
         if (dg_ && dg_->find(probe)) block_ = dg_.get();
@@ -8454,6 +8491,7 @@ void Engine::load(const Options& o) {
     gpu::metal::set_scoped_residency(o.metal_balanced);
 #endif
     opt_ = o;
+    user_window_explicit_ = (o.window > 0);
     if ((!opt_.kv_grow || opt_.batch > 0) && opt_.kv_resident > 0) opt_.kv_resident = opt_.kv_block_cache = 0;
     kv_staged_ = kv_demoted_ = false;
     if (opt_.kv_block_cache > 0 && opt_.kv_resident >= opt_.max_context) {
@@ -9886,10 +9924,11 @@ void Engine::alloc() {
         step_h_ = (float*) dmalloc(2 * size_t(opt_.batch + 1) * dh * sizeof(float), "scratch");
         h_guesses_ = (Likeliest*) hmalloc(size_t(opt_.batch + 1) * sizeof(Likeliest), "pinned memory");
     }
-    // window()'s, step()'s (two rows a sequence with guesses), and sliced all-logits evaluation
+    // window()'s, step()'s (two rows a sequence with guesses), batch DFlash2 step_windows(), and sliced all-logits
+    const int bw_cap = batch_window_rows_cap();
     const int min_logit_rows = opt_.all_logits ? std::min(rows_, 32) : 0;
     const size_t logit_rows =
-        (size_t) std::max({opt_.window, (use_batch_mtp ? 2 : 1) * (opt_.batch + 1), min_logit_rows});
+        (size_t) std::max({opt_.window, (use_batch_mtp ? 2 : 1) * (opt_.batch + 1), bw_cap, min_logit_rows});
     wlogits_rows_ = (int) logit_rows;
     wlogits_ = (float*) dmalloc(logit_rows * n_vocab_ * sizeof(float), "scratch");
     h_wlogits_ = (float*) hmalloc(logit_rows * n_vocab_ * sizeof(float), "pinned memory");
@@ -9950,7 +9989,7 @@ void Engine::alloc() {
     // The scratch in two layouts where the prompt's buffers are lent (below) and the architecture can: the one for
     // a prompt's batch is lent with them, and a call of a few tokens has a layout of its own.  At a prompt batch of
     // 2,048 Qwen3.6's scratch is 450 MB, of which the few tokens' layout keeps some 70 (the attention's scores).
-    const int most_step = (opt_.batch + 1) * (use_batch_mtp ? 2 : 1);
+    const int most_step = std::max((opt_.batch + 1) * (use_batch_mtp ? 2 : 1), bw_cap);
     // Whether the prompt's buffers are lent (prompt_lends_, below).  Not on HIP (STRATA_VMM_NO_PROMPT_LEND, below):
     // there nothing is lent, so the scratch keeps one layout, and a call of a few tokens never finds the prompt's
     // layout left in place (which kept graph replay off for every later step).
@@ -11708,7 +11747,9 @@ bool Engine::batched(const Layer& L, int n) const {
 // sequence's token and its guess.  Sized for kSumRows only, a step of more than four sequences was routed on the
 // host and waited for the card at every layer.
 int Engine::far_rows() const {
-    const int step_rows = (batch_mtp_enabled() ? 2 : 1) * (opt_.batch + 1);
+    const int bw_cap = batch_window_rows_cap();
+    const int bw_card = (bw_cap > 0 && n_used_ > 0) ? std::min(bw_cap, 256 / n_used_) : 0;
+    const int step_rows = std::max((batch_mtp_enabled() ? 2 : 1) * (opt_.batch + 1), bw_card);
 #if defined(STRATA_GPU_METAL)
     const int bell_rr = bells() ? std::min(kMetalBellMaxRows * n_used_, kMetalBellMaxJobs) : 0;
 #else
@@ -19381,6 +19422,7 @@ int env_every(const char* name) {
 
 template <class F>
 void* Engine::record(F&& work, bool run_if_not) {
+    last_record_call_ms_ = 0.0;
     if (rec_off_ > 0 || rec_short_) {   // no VRAM: for the rest of this call, or a while (graph_room())
         if (run_if_not) run_direct(work);
         return nullptr;
@@ -19389,6 +19431,7 @@ void* Engine::record(F&& work, bool run_if_not) {
     const bool left = moe_left_;
     const float* const left_scale = moe_left_scale_;
 #endif
+    const auto rec_t0 = std::chrono::steady_clock::now();
     cudaGraph_t g = nullptr;
     on_before_capture();
     ck(cudaStreamBeginCapture(cs(st_), cudaStreamCaptureModeThreadLocal), "cudaStreamBeginCapture");
@@ -19426,6 +19469,7 @@ void* Engine::record(F&& work, bool run_if_not) {
         return nullptr;
     }
 #endif
+    last_record_call_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - rec_t0).count();
     graphs_.push_back(exec);
     rec_made_[exec] = rec_call_;
     return exec;
@@ -19606,6 +19650,7 @@ bool Engine::step_replay(std::map<std::vector<int>, void*>& in, const std::vecto
 // cudaMemGetInfo() showed would not.  A recording the card has no memory for drops every step recording but this
 // step's and tries again; failing still, it is not made (null), and no step records for the next 256 steps.
 void* Engine::record_step(const std::function<void()>& work) {
+    last_record_call_ms_ = 0.0;
     if (step_cap_ == 0) {
         // the cap: a recording is 220-250 KiB (an Inkling 2 layer's head or tail, RTX 2070 and 2080 Ti); 4 a MiB of a
         // 64th of the card, 256 to 1,024 recordings (512, 128 MiB, on an 8 GB card), or STRATA_POLY_STEP_GRAPHS
@@ -19618,6 +19663,7 @@ void* Engine::record_step(const std::function<void()>& work) {
         const char* v = std::getenv("STRATA_POLY_STEP_RECORD_FAIL");
         return v ? std::max(0, std::atoi(v)) : 0;
     }();
+    const auto rec_t0 = std::chrono::steady_clock::now();
     cudaGraph_t g = nullptr;
     on_before_capture();
     ck(cudaStreamBeginCapture(cs(st_), cudaStreamCaptureModeThreadLocal), "cudaStreamBeginCapture");
@@ -19667,6 +19713,7 @@ void* Engine::record_step(const std::function<void()>& work) {
                      step_used_.size(), step_bytes_ / 1048576.0, step_bytes_ / 1024.0 / (double) step_used_.size(),
                      step_cap_);
     }
+    last_record_call_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - rec_t0).count();
     return exec;
 }
 
@@ -20715,6 +20762,379 @@ int Engine::step_rows_alone() const {
     if (metal_step_moe_card()) return std::min(rows_, 32);
 #endif
     return std::min(rows_, kStageRows - 1);
+}
+
+bool Engine::steps_windows() const {
+    return !next_ && !split_ && opt_.batch > 0 && ro_step_verify_supported() && step_windows_max_rows() >= 2;
+}
+
+int Engine::step_windows_max_rows() const {
+    int lim = std::min({step_rows_alone(), wlogits_rows_, rows_, buf_rows_, kStageRows - 1, 31});
+    if (n_used_ > 0 && card_rows() > 0) lim = std::min(lim, std::max(1, card_rows() / n_used_));
+    const int cap = batch_window_rows_cap();
+    if (cap > 0) lim = std::min(lim, cap);
+    return std::max(0, lim);
+}
+
+void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* counts, int n) {
+    full_graph_synced_ = false;
+    last_step_recorded_ = false;
+    last_step_record_ms_ = 0.0;
+    // step_picks() asks this step only: taken first so a throw leaves no stale flag for the next call.
+    const bool picks = std::exchange(step_picks_, false) && d_picks_;
+    const bool keep_logits = std::exchange(step_picks_keep_logits_, false) && picks;
+    ++step_no_;
+    struct BoolGuard {
+        bool& on;
+        ~BoolGuard() { on = false; }
+    } in_step{in_step_ = true}, in_step_guesses{in_step_guesses_ = false}, ro_guard{ro_step_verify_ = true};
+    struct StepLaunchGuard {
+        const int*& s;
+        int& n;
+        const int* prev_s;
+        int prev_n;
+        ~StepLaunchGuard() {
+            s = prev_s;
+            n = prev_n;
+        }
+    } step_launch_guard{step_launch_seqs_, step_launch_n_, step_launch_seqs_, step_launch_n_};
+    step_launch_seqs_ = seqs;
+    step_launch_n_ = n;
+
+    if (!steps_windows()) throw std::logic_error("step_windows: not supported in this configuration");
+    if (!seqs || !tokens || !counts || n < 1 || n > sequences())
+        throw std::logic_error("step_windows: invalid sequence count");
+    if (!step_seqs_.empty()) throw std::logic_error("step_windows: previous step not kept yet (keep_step())");
+    if (win_ > 0) throw std::logic_error("step_windows: a window's tokens are not kept yet (keep())");
+
+    int R = 0;
+    bool any_spec = false;
+    for (int i = 0; i < n; ++i) {
+        if (seqs[i] < 0 || seqs[i] >= sequences() || std::count(seqs, seqs + i, seqs[i]))
+            throw std::logic_error("step_windows: no such sequence, or one twice");
+        const int m = counts[i];
+        if (m < 1 || m > 8) throw std::logic_error("step_windows: per-sequence count must be 1..8");
+        if (m > 1) any_spec = true;
+        const int64_t s_pos = (seqs[i] == bound_) ? pos_ : seqs_[(size_t) seqs[i]].pos;
+        if (s_pos + m > opt_.max_context)
+            throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
+        R += m;
+    }
+    if (R < 1 || R > step_windows_max_rows())
+        throw std::logic_error("step_windows: total rows exceed step_windows_max_rows()");
+
+    OnCard here(device_, split_);
+    if (stage_lent_ || stage_cut_ > 0) narrow_stage();
+    if (carry_lent_ || carry_cut_ > 0) carry_give();
+    if (two_scratch_ && prompt_scratch_) use_scratch(false);
+    mind_card_vram(/*allow_grow=*/false);
+    ensure_ro_step_verify();
+    on_before_step_windows(seqs, n);
+    in_step_guesses_ = any_spec;
+
+    const size_t total_kv_more = projected_step_windows_kv_bytes(seqs, counts, n);
+    if (total_kv_more > 0 && !ensure_vram_for_kv(total_kv_more, /*allow_reclaim=*/true)) {
+        end_read();
+        if (!ensure_vram_for_kv(total_kv_more, /*allow_reclaim=*/true))
+            throw KvFull("not enough VRAM for concurrent batch attention caches; existing rows are preserved");
+    }
+
+    const int home = bound_;
+    const auto use = [&](int s) { hold(s); };
+    struct RestoreBound {
+        Engine& e;
+        int home;
+        ~RestoreBound() {
+            if (e.bound_ != home) {
+                try { e.hold(home); } catch (...) {}
+            }
+        }
+    } restore_bound{*this, home};
+
+    std::vector<int> rseq;
+    std::vector<int32_t> rtok;
+    std::vector<int64_t> at;
+    std::vector<int> tok_off((size_t) n, 0);
+    std::vector<int64_t> pos0((size_t) n, 0);
+    rseq.reserve((size_t) R);
+    rtok.reserve((size_t) R);
+    at.reserve((size_t) R);
+    int cur_off = 0;
+    for (int i = 0; i < n; ++i) {
+        use(seqs[i]);
+        const int m = counts[i];
+        if (pos_ + m > opt_.max_context)
+            throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
+        cover(pos_ + m);
+        tok_off[(size_t) i] = cur_off;
+        pos0[(size_t) i] = pos_;
+        for (int j = 0; j < m; ++j) {
+            rseq.push_back(seqs[i]);
+            rtok.push_back(tokens[cur_off + j]);
+            at.push_back(pos_ + j);
+        }
+        cur_off += m;
+    }
+
+    picks_ = picks;
+    picks_has_logits_ = picks && keep_logits;
+    graph_room();
+
+    sync_st("step_windows");
+    moe_left_ = false;
+    moe_left_scale_ = nullptr;
+    reset_call_state();
+    if (n_swap_ > 0) follow(R);
+    tok_ = rtok.data();
+    windowed_ = false;
+    snap_bits_ = 0;
+    const size_t e_row = (size_t) n_embd_, r_row = (size_t) streams() * e_row;
+    const float scale = embed_scale();
+
+#if defined(STRATA_GPU_METAL)
+    auto* const at_hv = static_cast<long long*>(gpu::host_view(at_));
+    long long* const at_dst = at_hv ? at_hv : h_at_;
+    bool step_gpu_embed = !pass_ && d_tok_embd_ && d_tok_ids_;
+    if (step_gpu_embed) {
+        for (int i = 0; i < R; ++i) {
+            use(rseq[(size_t) i]);
+            if (image_at(at[(size_t) i])) {
+                step_gpu_embed = false;
+                break;
+            }
+            if (rtok[(size_t) i] < 0 || rtok[(size_t) i] >= n_vocab_)
+                throw std::runtime_error("a token id is outside the vocabulary");
+        }
+    }
+    if (step_gpu_embed) {
+        for (int i = 0; i < R; ++i) {
+            use(rseq[(size_t) i]);
+            at_dst[2 * i] = at[(size_t) i];
+            at_dst[2 * i + 1] = turn(at[(size_t) i]);
+        }
+        if (auto* hv = static_cast<int32_t*>(gpu::host_view(d_tok_ids_))) {
+            std::memcpy(hv, rtok.data(), (size_t) R * sizeof(int32_t));
+        } else {
+            std::memcpy(h_tok_ids_, rtok.data(), (size_t) R * sizeof(int32_t));
+            ck(cudaMemcpyAsync(d_tok_ids_, h_tok_ids_, (size_t) R * sizeof(int32_t), cudaMemcpyHostToDevice, cs(st_)),
+               "token ids");
+        }
+        q4_embed_gather(d_tok_embd_, tok_type_, tok_row_, (uint64_t) n_vocab_, d_tok_ids_, r_, n_embd_, streams(), R,
+                        scale, st_);
+    } else {
+        auto* const r_hv = static_cast<float*>(gpu::host_view(r_));
+        float* const r_dst = r_hv ? r_hv : h_r_;
+#else
+    long long* const at_dst = h_at_;
+    float* const r_dst = h_r_;
+#endif
+    for (int i = 0; i < R; ++i) {
+        use(rseq[(size_t) i]);
+        float* r = r_dst + (size_t) i * r_row;
+        if (!input(rtok[(size_t) i], at[(size_t) i], r) && scale != 1.f)
+            for (size_t k = 0; k < e_row; ++k) r[k] *= scale;
+        for (int h = 1; h < streams(); ++h) std::memcpy(r + (size_t) h * e_row, r, e_row * sizeof(float));
+        at_dst[2 * i] = at[(size_t) i];
+        at_dst[2 * i + 1] = turn(at[(size_t) i]);
+    }
+#if defined(STRATA_GPU_METAL)
+    if (!r_hv)
+#endif
+        copy2(h_r_, r_, R * (int) r_row, nullptr, nullptr, 0, st_);
+#if defined(STRATA_GPU_METAL)
+    }
+#endif
+    carry_in(0, R);
+#if defined(STRATA_GPU_METAL)
+    if (!at_hv)
+#endif
+        copy2(h_at_, at_, R * 2 * (int) (sizeof(long long) / 4), nullptr, nullptr, 0, st_);
+
+    const bool replay = opt_.graphs && can_record(R) && !opt_.dump && !prompt_scratch_;
+    finish_async_loan_return(false);
+    const bool card = R < moe_stage_min_rows() && card_moe(R);
+    if (card && card_route_supported()) {
+        for (int il = lo_; il < hi_; ++il) {
+            Layer& L = layers_[(size_t) il];
+            if (L.moe && L.card == 0 && !batched(L, R)) L.card = 1;
+        }
+    }
+
+    std::vector<Row> rows;
+    rows.reserve((size_t) R);
+    for (int i = 0; i < R; ++i) rows.push_back({rseq[(size_t) i], at[(size_t) i], nullptr});
+    struct Clear {
+        const Row*& p;
+        ~Clear() { p = nullptr; }
+    } clear{rows_of_};
+    rows_of_ = rows.data();
+    n_rows_of_ = R;
+    begin_step(rtok.data(), R);
+    rows_of_ = nullptr;
+
+#if defined(STRATA_GPU_METAL)
+    const bool picks_uma = picks && !keep_logits && gpu::host_view(d_picks_) != nullptr;
+#else
+    const bool picks_uma = false;
+#endif
+    const auto logits_rows = [&](int r0, int m) {
+        float* lg = wlogits_ + (size_t) r0 * n_vocab_;
+        output_rows(0, m, xn_);
+        if (picks && !keep_logits && try_bitplane_picks(xn_, m, d_picks_ + r0)) {
+            if (!picks_uma) {
+                ck(cudaMemcpyAsync(h_picks_ + r0, d_picks_ + r0, (size_t) m * sizeof(Likeliest), cudaMemcpyDeviceToHost,
+                                   cs(st_)),
+                   "logits");
+            }
+        } else {
+            lin(output_, xn_, lg, m);
+            finish_logits(lg, m);
+            if (picks) {
+                likeliest_rows(lg, n_vocab_, m, d_picks_ + r0, st_);
+                if (!picks_uma) {
+                    ck(cudaMemcpyAsync(h_picks_ + r0, d_picks_ + r0, (size_t) m * sizeof(Likeliest),
+                                       cudaMemcpyDeviceToHost, cs(st_)),
+                       "logits");
+                }
+            } else if (!wlogits_host_ || wlogits_host_ == h_wlogits_) {
+                ck(cudaMemcpyAsync(h_wlogits_ + (size_t) r0 * n_vocab_, lg, (size_t) m * n_vocab_ * sizeof(float),
+                                   cudaMemcpyDeviceToHost, cs(st_)),
+                   "logits");
+            }
+        }
+    };
+
+    bool whole = replay && card && batch_heads() && !next_;
+    for (int il = lo_; il < hi_ && whole; ++il) {
+        const Layer& L = layers_[(size_t) il];
+        whole = L.fixed && (!L.moe || (L.card == 1 && !batched(L, R)));
+    }
+
+    if (whole) {
+        const int64_t keep_pos = pos_;
+        // Negative first entry guarantees disjoint namespace from Engine::step() wkeys (which start with R > 0).
+        std::vector<int> wkey{-R, picks ? (keep_logits ? 2 : 1) : 0, 1};
+        for (int i = 0; i < n; ++i) {
+            pos_ = pos0[(size_t) i];
+            wkey.push_back(seqs[i]);
+            wkey.push_back(counts[i]);
+            for (int il = lo_; il < hi_; ++il) wkey.push_back(head_key(il, counts[i]));
+        }
+        pos_ = keep_pos;
+
+        const auto whole_work = [&] {
+            struct RowsClear {
+                const Row*& p;
+                ~RowsClear() { p = nullptr; }
+            } rows_clear{rows_of_};
+            for (int il = lo_; il < hi_; il = next_layer(il)) {
+                Layer& L = layers_[(size_t) il];
+                rows_of_ = rows.data();
+                n_rows_of_ = R;
+                layer_head(L, il, R);
+                if (!tail_by_rows() || !L.moe) rows_of_ = nullptr;
+                if (!L.moe) continue;
+                moe_shared(L, il, R);
+                moe_card(L, il, R);
+                layer_tail(L, il, R);
+                rows_of_ = nullptr;
+            }
+            logits_rows(0, R);
+        };
+
+        constexpr size_t kMaxWholeStepWinGraphs = 64;
+        const auto existing_it = step_passes_.find(wkey);
+        const bool was_cached = (existing_it != step_passes_.end() && existing_it->second != nullptr);
+        if (!was_cached && step_passes_.size() >= kMaxWholeStepWinGraphs) {
+            auto victim_it = step_passes_.end();
+            uint64_t oldest = UINT64_MAX;
+            for (auto it = step_passes_.begin(); it != step_passes_.end(); ++it) {
+                if (it->first.empty() || it->first[0] >= 0) continue;   // evict only step_windows() entries
+                const auto u = step_used_.find(it->second);
+                const uint64_t seen = u != step_used_.end() ? u->second : 0;
+                if (seen < oldest) {
+                    oldest = seen;
+                    victim_it = it;
+                }
+            }
+            if (victim_it != step_passes_.end()) {
+                void* g = victim_it->second;
+                step_passes_.erase(victim_it);
+                if (g) {
+                    graphs_.erase(std::remove(graphs_.begin(), graphs_.end(), g), graphs_.end());
+                    step_used_.erase(g);
+                    rec_made_.erase(g);
+                    ck(cudaGraphExecDestroy((cudaGraphExec_t) g), "a step_windows recording");
+                }
+                ++step_dropped_;
+            }
+        }
+        if (tail_by_rows()) {
+            if (step_replay(step_passes_, wkey, whole_work) && !was_cached) {
+                last_step_recorded_ = true;
+                last_step_record_ms_ = last_record_call_ms_;
+            }
+        } else {
+            void*& pass = step_passes_[wkey];
+            if (!pass) {
+                pass = record(whole_work);
+                if (pass) {
+                    last_step_recorded_ = true;
+                    last_step_record_ms_ = last_record_call_ms_;
+                }
+            }
+            if (pass) {
+                step_used_[pass] = step_no_;
+                on_graph_launch();
+                ck(cudaGraphLaunch((cudaGraphExec_t) pass, cs(st_)), "layer graph");
+            }
+        }
+        for (int il = lo_; il < hi_; il = next_layer(il))
+            stats_.gpu_experts += layers_[(size_t) il].moe ? R * n_used_ : 0;
+    } else {
+        for (int il = lo_; il < hi_; il = next_layer(il)) {
+            Layer& L = layers_[(size_t) il];
+            rows_of_ = rows.data();
+            n_rows_of_ = R;
+            layer_head(L, il, R);
+            rows_of_ = nullptr;
+            if (!L.moe) continue;
+            if (batched(L, R)) {
+                moe_rows(L, il, R);
+            } else {
+                ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+                moe_shared(L, il, R);
+                const bool on_card = card && moe_card(L, il, R);
+                if (on_card) {
+                    stats_.gpu_experts += R * n_used_;
+                } else if (moe(L, il, R)) {
+                    moe_add(R);
+                }
+            }
+            if (tail_by_rows()) {
+                rows_of_ = rows.data();
+                n_rows_of_ = R;
+            }
+            layer_tail(L, il, R);
+            rows_of_ = nullptr;
+        }
+        logits_rows(0, R);
+    }
+
+    sync_st("step_windows");
+#if defined(STRATA_GPU_METAL)
+    if (picks_uma) {
+        std::memcpy(h_picks_, gpu::host_view(d_picks_), (size_t) R * sizeof(Likeliest));
+    }
+#endif
+    step_seqs_.assign(seqs, seqs + n);
+    step_rows_.assign(counts, counts + n);
+    step_snap_idx_.clear();
+    step_tok_ = std::move(rtok);
+    step_tok_off_ = std::move(tok_off);
+    step_pos0_ = std::move(pos0);
+    step_ro_verify_ = true;
+    use(home);
 }
 
 void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* guesses) {
@@ -21778,6 +22198,35 @@ void Engine::keep_step(const int* kept) {
             }
         }
     } restore_bound{*this, home};
+    if (step_ro_verify_) {
+        const int n_seq = (int) step_seqs_.size();
+        for (int i = 0; i < n_seq; ++i) {
+            const int k = kept[i], m = step_rows_[i];
+            if (k < 1 || k > m) throw std::logic_error("keep_step keeps 1 to the sequence's rows");
+        }
+        commit_ro_step_verify(step_seqs_.data(), step_tok_.data(), step_tok_off_.data(), step_rows_.data(),
+                              step_pos0_.data(), kept, n_seq);
+        on_keep_step(step_seqs_.data(), step_pos0_.data(), step_tok_off_.data(), kept, n_seq);
+        for (int i = 0; i < n_seq; ++i) {
+            const int k = kept[i], m = step_rows_[i];
+            hold(step_seqs_[i]);
+            if (k < m) on_keep_truncate(pos_ + k, k, m);
+            on_after_keep(pos_ + k);
+            pos_ += k;
+            if (!draft_) draft_pos_ = pos_;
+            ahead_pos_ = -1;
+            stats_.tokens += k;
+        }
+        step_seqs_.clear();
+        step_rows_.clear();
+        step_snap_idx_.clear();
+        step_tok_.clear();
+        step_tok_off_.clear();
+        step_pos0_.clear();
+        step_ro_verify_ = false;
+        hold(home);
+        return;
+    }
     const size_t dh = (size_t) draft_h_floats();
     // The draft block's rows of the kept tokens, every sequence's in one pass: token j at the sequence's position
     // + j, with the model's output for the token before it (hn_'s row j).  draft() wrote the first token's already
@@ -22102,7 +22551,7 @@ bool Engine::prefill_fast_enabled() noexcept {
 bool Engine::hybrid_df2_enabled() noexcept {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_POLY_HYBRID_DF2");
-        return v && v[0] == '1';
+        return detail::parse_hybrid_df2_env(v);
     }();
     return on;
 }
@@ -22118,7 +22567,8 @@ bool Engine::metal_gpu_embed_enabled() noexcept {
 }
 
 bool Engine::metal_zero_blit_picks() const noexcept {
-    return full_graph_enabled() || metal_gpu_embed_enabled() || hybrid_df2_enabled();
+    return full_graph_enabled() || metal_gpu_embed_enabled() ||
+           detail::zero_blit_for_hybrid_df2(hybrid_df2_enabled(), opt_.batch, !opt_.draft_model.empty());
 }
 #endif
 
@@ -22357,9 +22807,6 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
         prompt_scratch_ || !all_cached() || bell_on(t) || !window_full_graph_ready()) {
         return false;
     }
-    if (tree != nullptr && !tree->is_linear && t >= 2 && t <= 8 && tree_verify_active(t)) {
-        return false;
-    }
     for (int i = 0; i < t; ++i) {
         if (image_at(pos_ + i)) return false;
         if (tokens[i] < 0 || tokens[i] >= n_vocab_)
@@ -22392,21 +22839,34 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
         if (L.card != 1) return false;
     }
 
-    const bool use_ro = !next_ && !pass_ && !halves_ && t >= 2 && ro_verify_active(t);
+    const bool use_tree = !next_ && !pass_ && !halves_ && tree != nullptr && !tree->is_linear && t >= 2 &&
+                          t <= PolyTreeSpec::kMaxNodes && tree_verify_active(t);
+    const bool use_ro = use_tree || (!next_ && !pass_ && !halves_ && t >= 2 && ro_verify_active(t));
     struct WinFlags {
         bool& win;
         bool& ro;
+        bool& tree;
         unsigned& bits;
         ~WinFlags() {
             win = false;
             ro = false;
+            tree = false;
             bits = 0;
         }
-    } win_flags{windowed_, ro_verify_, snap_bits_};
+    } win_flags{windowed_, ro_verify_, tree_verify_, snap_bits_};
     windowed_ = true;
     ro_verify_ = use_ro;
+    tree_verify_ = use_tree;
     snap_bits_ = use_ro ? 0u : snap_tokens(t);
     snap_at_ = use_ro ? nullptr : snap_;
+
+    const void* h_tree_src = nullptr;
+    void* d_tree_dst = nullptr;
+    int tree_words = 0;
+    if (use_tree) {
+        cur_tree_ = *tree;
+        if (!prepare_tree_verify_host_only(*tree, &h_tree_src, &d_tree_dst, &tree_words)) return false;
+    }
 
     const void* h_extra = nullptr;
     void* d_extra = nullptr;
@@ -22425,13 +22885,15 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
     const bool direct_wlogits = !picks && wlogits_host_ != nullptr && wlogits_host_ != h_wlogits_;
     const bool logits_uma = !picks && !direct_wlogits && gpu::host_view(wlogits_) != nullptr;
 
+    const long long t0_turn = use_tree ? turn(pos_) : 0;
     for (int i = 0; i < t; ++i) {
+        const long long ti = use_tree ? (t0_turn + tree->depth[i]) : turn(pos_ + i);
         if (at_hv) {
             at_hv[2 * i] = pos_ + i;
-            at_hv[2 * i + 1] = turn(pos_ + i);
+            at_hv[2 * i + 1] = ti;
         } else {
             h_at_[2 * i] = pos_ + i;
-            h_at_[2 * i + 1] = turn(pos_ + i);
+            h_at_[2 * i + 1] = ti;
         }
     }
     if (stage_tok_ids) {
@@ -22443,6 +22905,7 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
     }
 
     const bool has_extra = h_extra && d_extra && extra_words > 0;
+    const bool has_tree_copy = h_tree_src && d_tree_dst && tree_words > 0;
     const bool raw_h = draft_ && draft_h_from_residual();
     std::vector<int> key{t,
                          picks ? 1 : 0,
@@ -22450,6 +22913,8 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
                          own_blocks() ? 1 : 0,
                          use_gpu_emb ? 1 : 0,
                          has_extra ? 1 : 0,
+                         use_tree ? 1 : 0,
+                         has_tree_copy ? 1 : 0,
                          at_hv ? 1 : 0,
                          stage_tok_ids ? (tid_hv ? 1 : 0) : 2,
                          (!use_gpu_emb && r_hv) ? 1 : 0,
@@ -22474,6 +22939,7 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
             } else if (!r_hv) {
                 copy2(h_r_, r_, (int) r_words, nullptr, nullptr, 0, st_);
             }
+            if (has_tree_copy) copy2(h_tree_src, d_tree_dst, tree_words, nullptr, nullptr, 0, st_);
             if (has_extra) copy2(h_extra, d_extra, extra_words, nullptr, nullptr, 0, st_);
             for (int il = lo_; il < hi_; il = next_layer(il)) {
                 Layer& L = layers_[(size_t) il];
@@ -22515,7 +22981,7 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
     }
     std::copy(tokens, tokens + t, win_tok_);
     win_ro_verify_ = use_ro;
-    win_tree_verify_ = false;
+    win_tree_verify_ = use_tree;
 #if defined(STRATA_GPU_METAL)
     if (!(picks && want_fuse && can_fuse_draft())) on_trunk_done(pos_, t);
 #else
@@ -23748,8 +24214,8 @@ void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree) {
     // ran once a token in halves, and its answers lost words.
     if (timed && !freeze_experts_) halves_ = ahead_slots_ == 0 && reads_by_layer() && pick_way(t);
     const Clock::time_point t0 = Clock::now();
-    const bool use_tree = !next_ && !pass_ && !halves_ && tree != nullptr && !tree->is_linear && t >= 2 && t <= 8 &&
-                          tree_verify_active(t);
+    const bool use_tree = !next_ && !pass_ && !halves_ && tree != nullptr && !tree->is_linear && t >= 2 &&
+                          t <= PolyTreeSpec::kMaxNodes && tree_verify_active(t);
     const bool use_ro = use_tree || (!next_ && !pass_ && !halves_ && t >= 2 && ro_verify_active(t));
     if (use_tree) {
         cur_tree_ = *tree;
@@ -23899,7 +24365,7 @@ void Engine::keep(int n, const PolyCommitPath* path) {
     OnCard here(device_, split_);
     // The next card reads the window's rows again for the tokens it puts through its layers again: a right token's
     // row is the same, whatever came after it.
-    int32_t kept_tok[8] = {};
+    int32_t kept_tok[PolyTreeSpec::kMaxNodes] = {};
     const int32_t* draft_tok_ptr = win_tok_;
     if (win_tree_verify_) {
         PolyCommitPath p{};

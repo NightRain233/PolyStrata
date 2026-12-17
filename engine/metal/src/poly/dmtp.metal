@@ -1316,27 +1316,29 @@ struct alignas(16) DmtpPolyTreeSpec {
     char   n;
     char   is_linear;
     char   _pad[6];
-    char   parent[8];
-    char   depth[8];
-    char   branch_slot[8];
-    ushort mask[8];
-    char   anc[8][8];
-    char   gdn_anc[8][3];
-    char   ple_anc[8][3];
+    char   parent[16];
+    char   depth[16];
+    char   branch_slot[16];
+    ushort mask[16];
+    char   anc[16][16];
+    char   gdn_anc[16][3];
+    char   ple_anc[16][3];
+    char   _tail[8];
 };
+static_assert(sizeof(DmtpPolyTreeSpec) == 448, "DmtpPolyTreeSpec size mismatch");
 
 inline void dmtp_fill_linear_tree(device DmtpPolyTreeSpec* ts, int n) {
     if (n < 1) n = 1;
-    if (n > 8) n = 8;
+    if (n > 16) n = 16;
     ts->n = char(n);
     ts->is_linear = 1;
     for (int i = 0; i < 6; ++i) ts->_pad[i] = 0;
-    for (int b = 0; b < 8; ++b) {
+    for (int b = 0; b < 16; ++b) {
         ts->parent[b] = (b == 0) ? char(-1) : char(b - 1);
         ts->depth[b] = char(b);
         ts->branch_slot[b] = char(-1);
         ts->mask[b] = ushort((1u << (b + 1)) - 1u);
-        for (int d = 0; d < 8; ++d) ts->anc[b][d] = (d <= b) ? char(d) : char(0);
+        for (int d = 0; d < 16; ++d) ts->anc[b][d] = (d <= b) ? char(d) : char(0);
         ts->gdn_anc[b][0] = char(b - 3);
         ts->gdn_anc[b][1] = char(b - 2);
         ts->gdn_anc[b][2] = char(b - 1);
@@ -1344,6 +1346,7 @@ inline void dmtp_fill_linear_tree(device DmtpPolyTreeSpec* ts, int n) {
         ts->ple_anc[b][1] = char(b - 6);
         ts->ple_anc[b][2] = char(b - 3);
     }
+    for (int i = 0; i < 8; ++i) ts->_tail[i] = 0;
 }
 
 template <bool Q4>
@@ -1610,15 +1613,16 @@ kernel void dmtp_select_tree_kernel(constant DmtpArgs& a [[buffer(0)]], uint tid
         if (out_tree) {
             out_tree->n = char(n_nodes);
             for (int i = 0; i < 6; ++i) out_tree->_pad[i] = 0;
+            for (int i = 0; i < 8; ++i) out_tree->_tail[i] = 0;
             int next_bslot = 0;
             int is_lin = 1;
-            for (int b = 0; b < 8; ++b) {
+            for (int b = 0; b < 16; ++b) {
                 if (b >= n_nodes) {
                     out_tree->parent[b] = char(-1);
                     out_tree->depth[b] = char(0);
                     out_tree->branch_slot[b] = char(-1);
                     out_tree->mask[b] = 0u;
-                    for (int d = 0; d < 8; ++d) out_tree->anc[b][d] = 0;
+                    for (int d = 0; d < 16; ++d) out_tree->anc[b][d] = 0;
                     for (int k = 0; k < 3; ++k) out_tree->gdn_anc[b][k] = char(-1);
                     for (int k = 0; k < 3; ++k) out_tree->ple_anc[b][k] = char(-1);
                     continue;
@@ -1633,16 +1637,16 @@ kernel void dmtp_select_tree_kernel(constant DmtpArgs& a [[buffer(0)]], uint tid
                 out_tree->parent[b] = par;
                 out_tree->depth[b] = dep;
                 if (b > 0 && par != b - 1) is_lin = 0;
-                out_tree->branch_slot[b] = (ch_cnt[r] >= 2) ? char(next_bslot++) : char(-1);
+                out_tree->branch_slot[b] = (ch_cnt[r] >= 2 && next_bslot < 7) ? char(next_bslot++) : char(-1);
                 if (b == 0) {
                     out_tree->mask[0] = 1u;
                     out_tree->anc[0][0] = 0;
-                    for (int d = 1; d < 8; ++d) out_tree->anc[0][d] = 0;
+                    for (int d = 1; d < 16; ++d) out_tree->anc[0][d] = 0;
                 } else {
                     out_tree->mask[b] = ushort(out_tree->mask[int(par)] | (1u << b));
                     for (int d = 0; d < int(dep); ++d) out_tree->anc[b][d] = out_tree->anc[int(par)][d];
                     out_tree->anc[b][int(dep)] = char(b);
-                    for (int d = int(dep) + 1; d < 8; ++d) out_tree->anc[b][d] = 0;
+                    for (int d = int(dep) + 1; d < 16; ++d) out_tree->anc[b][d] = 0;
                 }
                 out_tree->gdn_anc[b][0] = (dep >= 3) ? out_tree->anc[b][dep - 3] : char(dep - 3);
                 out_tree->gdn_anc[b][1] = (dep >= 2) ? out_tree->anc[b][dep - 2] : char(dep - 2);

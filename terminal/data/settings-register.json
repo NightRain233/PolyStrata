@@ -22268,6 +22268,40 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_BATCH_IDX_SEQS",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 96,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/poly/qwen4.cpp",
+     "line": 130,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in batched multi-sequence Qwen4 QSA indexer store+pool kernel (q4_idx_store_pool_seqs) for wide batch steps up to 64 rows (0 default; set 1 to enable).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_BATCH_ROWS",
    "backends": [
     "metal"
@@ -23847,6 +23881,40 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_GR_R16",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 89,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    },
+    {
+     "file": "engine/metal/src/poly/qwen4.cpp",
+     "line": 123,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "rollback",
+   "owner": "metal/poly",
+   "note": "Native 16-row Qwen4 fused Gated Residual Metal kernels for wide batch steps up to 64 rows (default auto-ON on Apple10 when autotune is enabled; 0 rolls back to 8-row slices; Apple9 stays off).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_GR_V2",
    "backends": [
     "metal"
@@ -23879,6 +23947,34 @@
    "status": "rollback",
    "owner": "metal/poly",
    "note": "Apple10 single-row FP32-staged Q8_0 Gated Residual V2 decode path (default ON on Apple10 when STRATA_METAL_AUTOTUNE and STRATA_METAL_M5_DECODE are enabled; =0 disables, =1 forces on).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_GR_V2_MULTI",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/qwen4.cpp",
+     "line": 1904,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "rollback",
+   "owner": "metal/poly",
+   "note": "0: disable Metal multi-row GR V2 (rows=2..4 direct FP32, rows=5..16 staged 4-stream-parallel hardware MMA); 1: force on; unset: inherits STRATA_METAL_GR_V2 (auto-ON on Apple10, OFF on older Macs).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -25646,7 +25742,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 1063,
+     "line": 1144,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -25669,7 +25765,7 @@
    "last_date": "",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "On Apple10 with optimized dispatch, autotune selects 1 for large Q8_0 and Q6_K matrices. Use 0 for eight rows or all for every supported shape.",
+   "note": "16-row Metal batched MMVQ kernels on Apple10 (auto-ON = 1 on Apple10 when STRATA_METAL_AUTOTUNE is enabled for large Q8_0 >= 128 MiB and Q6_K >= 160 MiB with no >= 65536; 0 or STRATA_METAL_AUTOTUNE=0 disables and rolls back to 8-row slices; all/2 enables every supported shape; Apple9 stays off).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -26656,6 +26752,34 @@
    "status": "rollback",
    "owner": "metal/poly",
    "note": "Use four SIMD groups to split the input for eligible Apple10 Q8_0 products. Enabled with Metal optimization and autotune.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_Q8_MR_DIRECT",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/quantized.cpp",
+     "line": 784,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "rollback",
+   "owner": "metal/poly",
+   "note": "0: disable zero-barrier direct FP32-dot multi-row dense Q8_0 GEMV (rows=2..4, NR=2; rows=5..8 use hardware MMA) and revert to mma256/k4r*/fast_r*; 1: force on; unset: inherits STRATA_METAL_M5_DECODE (auto-ON on Apple10, OFF on older Macs).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -38904,6 +39028,62 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_BATCH_ADAPT_BUDGET",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 3636,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "rollback",
+   "owner": "poly",
+   "note": "Data-driven MoE concave-cost adaptive cross-lane verification budget allocator for concurrent batch DFlash2. Unset or 1: auto/ON when batch DFlash2 is active (0 extra VRAM, ~2 KB CPU state). 0: roll back byte-identically to static cum_p >= 0.25 water-filling.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_BATCH_DF2",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 7601,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "rollback",
+   "owner": "poly",
+   "note": "Concurrent batch DFlash2 speculative decoding on Metal via multi-seq copy-on-commit RO-GDN/PLE, unified varlen step_windows()/keep_step(), and lazy per-slot batched DFlash2Drafter. Unset: auto-ON on Apple10 Metal when --batch > 0, --dflash2 is loaded, and all layers are cached; OFF elsewhere (0 extra VRAM on single-stream or partial-cache Macs). 0: roll back to --batch-mtp or plain batch decode; 1: force on even on non-Apple10 Metal when all-cached.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_BATCH_KV_F16",
    "backends": [
     "cuda-hip"
@@ -41868,13 +42048,13 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 22090,
+     "line": 22553,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
-   "parse": "flag",
-   "default_state": "off",
+   "parse": "string",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -41887,9 +42067,9 @@
    "since": null,
    "last_commit": "395fed10ef",
    "last_date": "2026-12-11",
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "poly",
-   "note": "Opt-in Hybrid DFlash2 speculative mode: solo seq-0 uses DFlash2 block verify while concurrent batch >=2 falls back to MTP/batch decode (off by default, =1 enables).",
+   "note": "0: disable Hybrid DFlash2 when --batch > 0 --dflash2 is passed (keeps embedded blk.40 loaded for --batch-mtp); 1 or unset: auto-enable Hybrid DFlash2 (active=1 DFlash2 / active>=2 --batch-mtp or concurrent batch DFlash2).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -43699,20 +43879,13 @@
   {
    "name": "STRATA_POLY_TREE",
    "backends": [
-    "cuda-hip",
-    "hip"
+    "cuda-hip"
    ],
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
      "line": 760,
      "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/src/poly/qwen4.cpp",
-     "line": 764,
-     "backend": "hip",
      "fn": "getenv"
     }
    ],
@@ -43732,7 +43905,7 @@
    "last_date": "2026-12-11",
    "status": "rollback",
    "owner": "poly",
-   "note": "0: disable lossless Lattice-DDTree B<=8 speculative tree verify; 1: force-enable even when experts are not all-cached (default auto on CUDA all-cached, opt-in on HIP; engine/src/poly/qwen4.cpp)",
+   "note": "0: disable lossless Lattice-DDTree B<=16 speculative tree verify; 1: enable full-context B<=16 tree verify (default auto on CUDA all-cached, opt-in on Metal and HIP).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -43766,6 +43939,62 @@
    "status": "opt-in",
    "owner": "poly",
    "note": "Float depth-decay factor for Lattice-DDTree B<=8 candidate scoring (engine/src/poly/qwen4.cpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_TREE_FORK_PENALTY",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 1814,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Non-negative float per-fork cost penalty in Tree D-Cut pruning (default 0.0 when all experts fit in VRAM, 0.08 on partial-cache).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_TREE_NODES",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 790,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Integer target node budget in [3, 16] for Lattice-DDTree speculative tree verify (default 12 on Apple10 Metal, 8 elsewhere).",
    "retire_after": "",
    "retired_in": ""
   },
