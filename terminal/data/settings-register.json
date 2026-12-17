@@ -26979,6 +26979,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_SLAB_MIB",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 3116,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "64",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly/metal",
+   "note": "Override balanced Metal segmented expert cache slab size in MiB (default: 64, range: 16..512; engine/src/poly/engine.cpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_SMALL_N_MMVQ",
    "backends": [
     "metal"

@@ -1,6 +1,7 @@
 #include "metal_balanced_budget.hpp"
 
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <optional>
 
@@ -115,10 +116,11 @@ void test_24gib_elastic_vision_full_lifecycle() {
     CHECK(steady_between.host_reserve_bytes == size_t(3072) * MiB);
     CHECK(steady_between.action == MetalMindAction::None);
 
-    // Mid-generation check (allow_grow=false):
+    // Mid-generation check (allow_grow=false, mid_gen=true):
     //   a) Must NEVER grow mid-generation even if cache is severely underfilled and RAM is plentiful.
     MetalMindInput midgen_under = steady_in;
     midgen_under.allow_grow = false;
+    midgen_under.mid_gen = true;
     midgen_under.held_cache_bytes = size_t(3000) * MiB;
     midgen_under.metal_allocated_bytes = steady_metal_non_cache + midgen_under.held_cache_bytes;
     midgen_under.free_vram_bytes = metal_rec_max - midgen_under.metal_allocated_bytes;
@@ -132,6 +134,7 @@ void test_24gib_elastic_vision_full_lifecycle() {
     // Missing VM counters or excessive wired memory must block growth even with ample host headroom.
     MetalMindInput unsafe = midgen_under;
     unsafe.allow_grow = true;
+    unsafe.mid_gen = false;
     unsafe.vm.pressure_level = 1;
     unsafe.vm.valid = false;
     CHECK(metal_evaluate_mind_calc(unsafe).action == MetalMindAction::None);
@@ -140,25 +143,29 @@ void test_24gib_elastic_vision_full_lifecycle() {
     unsafe.vm.compressor_bytes = 0;
     CHECK(metal_evaluate_mind_calc(unsafe).action == MetalMindAction::None);
 
-    //   b) Defer a nonzero trim until the request boundary unless XNU reports CRITICAL pressure.
+    //   b) Defer a nonzero trim during mid-generation (mid_gen=true) unless XNU reports CRITICAL pressure.
     MetalMindInput midgen_spike = steady_in;
     midgen_spike.allow_grow = false;
+    midgen_spike.mid_gen = true;
     midgen_spike.host_avail_bytes = 2000 * MiB; // 1072 MiB below reserve
     for (uint32_t pressure : {0u, 1u, 2u}) {
         midgen_spike.vm.pressure_level = pressure;
-        CHECK(metal_evaluate_mind_calc(midgen_spike).action == MetalMindAction::None);
+        const MetalMindResult r = metal_evaluate_mind_calc(midgen_spike);
+        CHECK(r.action == MetalMindAction::None && std::strcmp(r.reason, "defer-midgen") == 0);
     }
     midgen_spike.vm.pressure_level = 4;
     CHECK(metal_evaluate_mind_calc(midgen_spike).action == MetalMindAction::Shrink);
     midgen_spike.vm.pressure_level = 2;
-    midgen_spike.allow_grow = true;
+    midgen_spike.mid_gen = false;
+    midgen_spike.allow_grow = false; // request boundary with allow_grow=false MUST still shrink!
     const MetalMindResult at_boundary = metal_evaluate_mind_calc(midgen_spike);
     CHECK(at_boundary.action == MetalMindAction::Shrink);
     CHECK(at_boundary.target_bytes == held_steady - size_t(1072) * MiB);
 
-    // Hard target == 0 shrinks immediately even during generation.
+    // Hard target == 0 shrinks immediately even during mid-generation.
     MetalMindInput midgen_zero = midgen_spike;
     midgen_zero.allow_grow = false;
+    midgen_zero.mid_gen = true;
     midgen_zero.held_cache_bytes = size_t(400) * MiB;
     midgen_zero.metal_allocated_bytes = steady_metal_non_cache + midgen_zero.held_cache_bytes;
     midgen_zero.host_avail_bytes = 0;
@@ -228,12 +235,314 @@ void test_16gib_and_above_24gib_host_reserve_rules() {
     CHECK(metal_effective_host_reserve_calc(hres36, ext, cap36, /*for_runtime_mind=*/true) == hres36);
 }
 
+void test_24gib_m4_oscillation_replay() {
+    constexpr uint64_t total_24g = 24 * GiB;
+    constexpr size_t metal_rec_max = size_t(18) * GiB;
+    constexpr size_t non_cache_metal = size_t(3600) * MiB;
+    constexpr size_t host_own = size_t(128) * MiB;
+    constexpr size_t base_host_res = size_t(3072) * MiB;
+
+    // 24 GiB M4 at calm 5.5 GiB swap (pressure = WARN(2)): cap = 11796 - 768 = 11028 MiB -> cap_target ~7300 MiB.
+    const size_t cap_calm = metal_small_ram_cap_for_calc(total_24g, 5632 * MiB, /*swap_growing=*/false, 2);
+    const size_t cap_mild_grow = metal_small_ram_cap_for_calc(total_24g, 5664 * MiB, /*swap_growing=*/true, 2, false);
+    CHECK(cap_calm > cap_mild_grow);
+    // Smooth swap_growing trim drops cap by only 256 MiB (inside 512 MiB deadband), NOT a 1.25 GiB cliff!
+    CHECK(cap_calm - cap_mild_grow <= size_t(256) * MiB);
+
+    // Start at held = 5849 MiB (observed pre-grow state on 24 GiB M4).
+    MetalMindInput in{};
+    in.held_cache_bytes = size_t(5849) * MiB;
+    in.metal_allocated_bytes = non_cache_metal + in.held_cache_bytes;
+    in.free_vram_bytes = metal_rec_max - in.metal_allocated_bytes;
+    in.reserve_bytes = size_t(512) * MiB;
+    in.base_host_reserve_bytes = base_host_res;
+    in.total_ram_bytes = total_24g;
+    in.vm = {6000 * MiB, 4000 * MiB, 8500 * MiB, 5632 * MiB, true, 2, 100 * MiB};
+    in.host_avail_bytes = 8500 * MiB;
+    in.host_footprint_bytes = host_own;
+    in.allow_grow = true;
+    in.growth_samples = 0;
+
+    // 1st calm sample arms confirmation only.
+    const MetalMindResult s1 = metal_evaluate_mind_calc(in);
+    CHECK(s1.action == MetalMindAction::None && s1.next_growth_samples == 1);
+
+    // 2nd calm sample grows with >= 512 MiB headroom below cap_target and <= 1 GiB step.
+    in.growth_samples = s1.next_growth_samples;
+    in.growth_sample_due = true;
+    const MetalMindResult s2 = metal_evaluate_mind_calc(in);
+    CHECK(s2.action == MetalMindAction::Grow);
+    CHECK(s2.target_bytes <= s2.cap_target - kMetalGrowHeadroomBytes);
+    CHECK(s2.target_bytes <= in.held_cache_bytes + kMetalMaxGrowStepBytes);
+
+    // Replay 32 MiB swap_growing jitter immediately after grow (both with and without shrink_cooldown):
+    // ZERO grow->shrink oscillation!
+    const size_t post_grow_held = s2.target_bytes;
+    for (bool cd : {true, false}) {
+        MetalMindInput jitter = in;
+        jitter.held_cache_bytes = post_grow_held;
+        jitter.metal_allocated_bytes = non_cache_metal + post_grow_held;
+        jitter.free_vram_bytes = metal_rec_max - jitter.metal_allocated_bytes;
+        jitter.vm.swap_used_bytes = 5664 * MiB; // +32 MiB jitter
+        jitter.swap_growing = true;
+        jitter.severe_swap_thrash = false;
+        jitter.shrink_cooldown = cd;
+        jitter.growth_samples = 0;
+        const MetalMindResult r = metal_evaluate_mind_calc(jitter);
+        CHECK(r.action == MetalMindAction::None);
+    }
+}
+
+void test_grow_headroom_and_damped_step() {
+    constexpr uint64_t total_24g = 24 * GiB;
+    constexpr size_t metal_rec_max = size_t(18) * GiB;
+    constexpr size_t non_cache = size_t(3000) * MiB;
+    const size_t cap24 = metal_small_ram_cap_for_calc(total_24g, 0, false, 1);
+    const size_t cap_target = cap24 - non_cache;
+
+    auto make_in = [&](size_t held) {
+        MetalMindInput in{};
+        in.held_cache_bytes = held;
+        in.metal_allocated_bytes = non_cache + held;
+        in.free_vram_bytes = metal_rec_max - in.metal_allocated_bytes;
+        in.reserve_bytes = size_t(512) * MiB;
+        in.base_host_reserve_bytes = size_t(3072) * MiB;
+        in.total_ram_bytes = total_24g;
+        in.vm = {4000 * MiB, 2000 * MiB, 14 * GiB, 0, true, 1, 0};
+        in.host_avail_bytes = 14 * GiB;
+        in.allow_grow = true;
+        in.growth_samples = 1;
+        in.growth_sample_due = true;
+        return in;
+    };
+
+    // Gap of 850 MiB (< 512 MiB headroom + 512 MiB growth margin = 1024 MiB) must NOT grow.
+    const MetalMindResult too_close = metal_evaluate_mind_calc(make_in(cap_target - size_t(850) * MiB));
+    CHECK(too_close.action == MetalMindAction::None);
+
+    // Exact 1024 MiB gap grows by 512 MiB, leaving exactly 512 MiB headroom below cap_target.
+    const size_t held_1g = cap_target - size_t(1024) * MiB;
+    const MetalMindResult exact_1g = metal_evaluate_mind_calc(make_in(held_1g));
+    CHECK(exact_1g.action == MetalMindAction::Grow);
+    CHECK(exact_1g.target_bytes == cap_target - kMetalGrowHeadroomBytes);
+    CHECK(exact_1g.target_bytes - held_1g == kMetalGrowthMarginBytes);
+
+    // Large 3 GiB gap is damped to a single 1 GiB step (kMetalMaxGrowStepBytes).
+    const size_t held_3g = cap_target - size_t(3072) * MiB;
+    const MetalMindResult damped = metal_evaluate_mind_calc(make_in(held_3g));
+    CHECK(damped.action == MetalMindAction::Grow);
+    CHECK(damped.target_bytes == held_3g + kMetalMaxGrowStepBytes);
+    CHECK(cap_target - damped.target_bytes >= kMetalGrowHeadroomBytes);
+}
+
+void test_small_ram_never_bypasses_2sample_confirmation() {
+    for (uint64_t total_ram : {16 * GiB, 24 * GiB}) {
+        MetalMindInput in{};
+        in.held_cache_bytes = size_t(1024) * MiB;
+        in.metal_allocated_bytes = size_t(3000) * MiB;
+        in.free_vram_bytes = size_t(10) * GiB;
+        in.reserve_bytes = size_t(256) * MiB;
+        in.base_host_reserve_bytes = metal_host_reserve_for_ram_calc(total_ram);
+        in.total_ram_bytes = total_ram;
+        in.vm = {2000 * MiB, 1000 * MiB, 10 * GiB, 0, true, 1, 0};
+        in.host_avail_bytes = 10 * GiB;
+        in.allow_grow = true;
+        in.growth_samples = 0;
+        in.growth_sample_due = true;
+
+        // Even with 0 swap and >= 3 GiB gap, <= 24 GiB MUST NOT bypass 2-sample confirmation.
+        const MetalMindResult r1 = metal_evaluate_mind_calc(in);
+        CHECK(r1.action == MetalMindAction::None && r1.next_growth_samples == 1);
+
+        in.growth_samples = 1;
+        in.growth_sample_due = false;
+        const MetalMindResult r_early = metal_evaluate_mind_calc(in);
+        CHECK(r_early.action == MetalMindAction::None && r_early.next_growth_samples == 1);
+
+        in.growth_sample_due = true;
+        const MetalMindResult r2 = metal_evaluate_mind_calc(in);
+        CHECK(r2.action == MetalMindAction::Grow);
+        CHECK(r2.target_bytes == in.held_cache_bytes + kMetalMaxGrowStepBytes);
+    }
+
+    // > 24 GiB (36 GiB, eff_small_cap == SIZE_MAX) STILL permits 1-sample severe_underfill, damped to 1 GiB step.
+    MetalMindInput big{};
+    big.held_cache_bytes = size_t(2048) * MiB;
+    big.free_vram_bytes = size_t(16) * GiB;
+    big.reserve_bytes = size_t(512) * MiB;
+    big.base_host_reserve_bytes = size_t(4) * GiB;
+    big.total_ram_bytes = 36 * GiB;
+    big.vm = {4 * GiB, 2 * GiB, 20 * GiB, 0, true, 1, 0};
+    big.host_avail_bytes = 20 * GiB;
+    big.allow_grow = true;
+    big.growth_samples = 0;
+    const MetalMindResult rb = metal_evaluate_mind_calc(big);
+    CHECK(rb.action == MetalMindAction::Grow);
+    CHECK(rb.target_bytes == big.held_cache_bytes + kMetalMaxGrowStepBytes);
+}
+
+void test_grow_shrink_cooldown_and_oom_invariants() {
+    constexpr uint64_t total_24g = 24 * GiB;
+    MetalMindInput in{};
+    in.held_cache_bytes = size_t(5000) * MiB;
+    in.metal_allocated_bytes = size_t(8000) * MiB;
+    in.free_vram_bytes = size_t(10) * GiB;
+    in.reserve_bytes = size_t(512) * MiB;
+    in.base_host_reserve_bytes = size_t(3072) * MiB;
+    in.total_ram_bytes = total_24g;
+    in.vm = {6000 * MiB, 4000 * MiB, 2000 * MiB, 2000 * MiB, true, 2, 0};
+    in.host_avail_bytes = 2000 * MiB; // 1072 MiB below host_reserve -> target = 3928 MiB (< held by > 512 MiB)
+    in.allow_grow = true;
+    in.shrink_cooldown = true;
+
+    // 1. Non-emergency shrink during post-grow cooldown is suppressed under NORMAL/WARN.
+    for (uint32_t lvl : {1u, 2u}) {
+        in.vm.pressure_level = lvl;
+        const MetalMindResult suppressed = metal_evaluate_mind_calc(in);
+        CHECK(suppressed.action == MetalMindAction::None);
+    }
+
+    // 2. XNU CRITICAL pressure (4) MUST STILL shrink immediately even during shrink_cooldown!
+    in.vm.pressure_level = kMetalVmPressureCritical;
+    const MetalMindResult crit = metal_evaluate_mind_calc(in);
+    CHECK(crit.action == MetalMindAction::Shrink);
+
+    // 3. Hard reserve deficit (target == 0) MUST STILL shrink immediately even during shrink_cooldown and NORMAL pressure!
+    MetalMindInput zero_in = in;
+    zero_in.vm.pressure_level = kMetalVmPressureNormal;
+    zero_in.held_cache_bytes = size_t(400) * MiB;
+    zero_in.metal_allocated_bytes = size_t(3400) * MiB;
+    zero_in.host_avail_bytes = 0;
+    zero_in.shrink_cooldown = true;
+    const MetalMindResult z = metal_evaluate_mind_calc(zero_in);
+    CHECK(z.action == MetalMindAction::Shrink && z.target_bytes == 0);
+
+    // 4. Severe swapout thrash (> 128 MiB) still applies full 2 GiB cap trim on 16/24 GiB Macs.
+    const size_t cap24_base = metal_small_ram_cap_for_calc(total_24g, 0, false, 2);
+    const size_t cap24_thrash =
+        metal_small_ram_cap_for_calc(total_24g, 7 * GiB, /*swap_growing=*/true, 2, /*severe_swap_thrash=*/true);
+    CHECK(cap24_thrash == cap24_base - size_t(2) * GiB);
+}
+
+void test_mid_gen_vs_request_boundary_separation() {
+    constexpr uint64_t total_24g = 24 * GiB;
+    constexpr size_t metal_rec_max = size_t(18) * GiB;
+    constexpr size_t non_cache = size_t(3000) * MiB;
+
+    MetalMindInput base{};
+    base.held_cache_bytes = size_t(6000) * MiB;
+    base.metal_allocated_bytes = non_cache + base.held_cache_bytes;
+    base.free_vram_bytes = metal_rec_max - base.metal_allocated_bytes;
+    base.reserve_bytes = size_t(512) * MiB;
+    base.base_host_reserve_bytes = size_t(3072) * MiB;
+    base.total_ram_bytes = total_24g;
+    base.vm = {5000 * MiB, 3000 * MiB, 2000 * MiB, 2000 * MiB, true, 2, 0};
+    base.host_avail_bytes = 2000 * MiB; // 1072 MiB below host_reserve -> shrink-host
+    base.allow_grow = false;
+
+    // 1. Request boundary (mid_gen=false, allow_grow=false): MUST execute non-emergency shrink-host!
+    base.mid_gen = false;
+    const MetalMindResult rb_host = metal_evaluate_mind_calc(base);
+    CHECK(rb_host.action == MetalMindAction::Shrink);
+    CHECK(std::strcmp(rb_host.reason, "shrink-host") == 0);
+    CHECK(rb_host.target_bytes == base.held_cache_bytes - size_t(1072) * MiB);
+
+    // 2. Request boundary (mid_gen=false, allow_grow=false): MUST execute non-emergency shrink-cap!
+    MetalMindInput cap_in = base;
+    cap_in.host_avail_bytes = 12 * GiB;
+    cap_in.vm = {4000 * MiB, 2000 * MiB, 12 * GiB, 7 * GiB, true, 2, 0};
+    cap_in.swap_growing = true;
+    cap_in.severe_swap_thrash = true; // -2 GiB cap trim -> cap_target ~ 6748 MiB
+    cap_in.held_cache_bytes = size_t(7800) * MiB;
+    cap_in.metal_allocated_bytes = non_cache + cap_in.held_cache_bytes;
+    cap_in.free_vram_bytes = metal_rec_max - cap_in.metal_allocated_bytes;
+    const MetalMindResult rb_cap = metal_evaluate_mind_calc(cap_in);
+    CHECK(rb_cap.action == MetalMindAction::Shrink);
+    CHECK(std::strcmp(rb_cap.reason, "shrink-cap") == 0);
+
+    // 3. Request boundary (mid_gen=false, allow_grow=false): MUST still suppress growth when surplus exists!
+    MetalMindInput grow_in = base;
+    grow_in.held_cache_bytes = size_t(2000) * MiB;
+    grow_in.metal_allocated_bytes = non_cache + grow_in.held_cache_bytes;
+    grow_in.free_vram_bytes = metal_rec_max - grow_in.metal_allocated_bytes;
+    grow_in.vm = {3000 * MiB, 1000 * MiB, 14 * GiB, 0, true, 1, 0};
+    grow_in.host_avail_bytes = 14 * GiB;
+    grow_in.growth_samples = 1;
+    grow_in.growth_sample_due = true;
+    grow_in.mid_gen = false;
+    grow_in.allow_grow = false;
+    const MetalMindResult rb_no_grow = metal_evaluate_mind_calc(grow_in);
+    CHECK(rb_no_grow.action == MetalMindAction::None);
+    CHECK(std::strcmp(rb_no_grow.reason, "allow-grow-off") == 0);
+    CHECK(rb_no_grow.next_growth_samples == 1);
+
+    // 4. Mid-generation (mid_gen=true, allow_grow=false): defers non-emergency shrink-host & shrink-cap,
+    //    but STILL shrinks immediately on CRITICAL (P=4) and target == 0.
+    base.mid_gen = true;
+    const MetalMindResult mg_defer = metal_evaluate_mind_calc(base);
+    CHECK(mg_defer.action == MetalMindAction::None && std::strcmp(mg_defer.reason, "defer-midgen") == 0);
+    cap_in.mid_gen = true;
+    const MetalMindResult mg_cap_defer = metal_evaluate_mind_calc(cap_in);
+    CHECK(mg_cap_defer.action == MetalMindAction::None && std::strcmp(mg_cap_defer.reason, "defer-midgen") == 0);
+    base.vm.pressure_level = kMetalVmPressureCritical;
+    const MetalMindResult mg_crit = metal_evaluate_mind_calc(base);
+    CHECK(mg_crit.action == MetalMindAction::Shrink && std::strcmp(mg_crit.reason, "critical") == 0);
+    base.vm.pressure_level = kMetalVmPressureNormal;
+    base.held_cache_bytes = size_t(300) * MiB;
+    base.host_avail_bytes = 0;
+    const MetalMindResult mg_zero = metal_evaluate_mind_calc(base);
+    CHECK(mg_zero.action == MetalMindAction::Shrink && mg_zero.target_bytes == 0 &&
+          std::strcmp(mg_zero.reason, "hard-deficit") == 0);
+}
+
+void test_max_cache_bytes_clamps_grow_and_shrink() {
+    constexpr uint64_t total_36g = 36 * GiB;
+    MetalMindInput in{};
+    in.held_cache_bytes = size_t(2000) * MiB;
+    in.free_vram_bytes = size_t(20) * GiB;
+    in.reserve_bytes = size_t(512) * MiB;
+    in.base_host_reserve_bytes = size_t(4) * GiB;
+    in.total_ram_bytes = total_36g;
+    in.vm = {4 * GiB, 2 * GiB, 20 * GiB, 0, true, 1, 0};
+    in.host_avail_bytes = 20 * GiB;
+    in.allow_grow = true;
+    in.growth_samples = 1;
+    in.growth_sample_due = true;
+
+    // 1. max_cache_bytes clamps growth: cap = 3200 MiB -> safe_grow_target = 2688 MiB (<= 3200 - 512).
+    in.max_cache_bytes = size_t(3200) * MiB;
+    const MetalMindResult clamped_grow = metal_evaluate_mind_calc(in);
+    CHECK(clamped_grow.action == MetalMindAction::Grow);
+    CHECK(clamped_grow.target_bytes == size_t(3200) * MiB - kMetalGrowHeadroomBytes);
+
+    // 2. When already within headroom+margin of max_cache_bytes, growth is blocked.
+    in.max_cache_bytes = size_t(2900) * MiB; // 2900 - 512 = 2388 -> delta 388 < 512 MiB
+    const MetalMindResult blocked_grow = metal_evaluate_mind_calc(in);
+    CHECK(blocked_grow.action == MetalMindAction::None);
+
+    // 3. max_cache_bytes below held - 512 MiB triggers shrink-max-vram (even when allow_grow=false at request boundary).
+    in.held_cache_bytes = size_t(4000) * MiB;
+    in.max_cache_bytes = size_t(2500) * MiB;
+    in.allow_grow = false;
+    in.mid_gen = false;
+    const MetalMindResult shrunk = metal_evaluate_mind_calc(in);
+    CHECK(shrunk.action == MetalMindAction::Shrink);
+    CHECK(shrunk.target_bytes == size_t(2500) * MiB);
+    CHECK(std::strcmp(shrunk.reason, "shrink-max-vram") == 0);
+}
+
 }  // namespace
 
 int main() {
     test_24gib_elastic_vision_full_lifecycle();
     test_pending_free_partial_and_full_reclaim();
     test_16gib_and_above_24gib_host_reserve_rules();
+    test_24gib_m4_oscillation_replay();
+    test_grow_headroom_and_damped_step();
+    test_small_ram_never_bypasses_2sample_confirmation();
+    test_grow_shrink_cooldown_and_oom_invariants();
+    test_mid_gen_vs_request_boundary_separation();
+    test_max_cache_bytes_clamps_grow_and_shrink();
     std::printf("poly_metal_balanced_budget_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

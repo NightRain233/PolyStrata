@@ -1921,7 +1921,7 @@ void mm_mul_launch(const void* w,const int64_t* at,int type,int64_t nr,int64_t n
                            at?size_t(n)*sizeof(int64_t):0ULL};
     dispatch("poly_mm",mm_source(),name.c_str(),m,s,
              {uint32_t((nr+t.tn-1)/t.tn),uint32_t((rows+t.tm-1)/t.tm),uint32_t(bounds?n:1)},uint32_t(32*t.sg),
-             {m.p,7,true,nullptr,modes,sizes});
+             {m.p,7,true,(w==nullptr && at!=nullptr)?static_cast<const void*>(at):nullptr,modes,sizes,true});
 }
 bool try_dense_i8_mul(const DenseI8Config& cfg, const void* w, int type, int64_t nr, int64_t nc,
                       const void* x, int64_t total, float* y, void* s) {
@@ -2218,7 +2218,7 @@ void Mmq::mul_at(const void* w,const int64_t* at,int type,int64_t nr,int64_t nc,
                  const int32_t* bounds,const int32_t* ids,int64_t total,int64_t max_rows,float* y,int64_t ld,void* s,
                  const int32_t* from) {
     if(n<=0 || total<=0 || max_rows<=0) return;
-    poly::metal_planar_q8_guard("Mmq::mul_at",type,w);
+    if(w) poly::metal_planar_q8_guard("Mmq::mul_at",type,w);
     if(!fits(type,nr,nc) || !mm_rows(nc) || !bounds || !at) throw std::invalid_argument("Metal MMQ mul_at shape");
     if(from && nc%64!=0) throw std::logic_error("Metal MMQ reads no rows by index");
     mm_mul_launch(w,at,type,nr,nc,0,n,x,bounds,ids,total,max_rows,y,ld,s,from);

@@ -849,9 +849,12 @@ public:
     /// experts used most so far.  Without VMM it gets no larger than load() made it.  Between calls that feed
     /// tokens: the experts it gives up are computed on the CPU from then on, as any expert outside it.
     void resize_cache(int mib);
-    /// Between requests: the cache gives up VRAM when little is free, and takes VRAM that came free (see the
-    /// definition for how much stays free).  True when it changed.
-    bool mind_vram();
+    /// Between requests: the cache gives up VRAM when little is free, and (when allow_grow is true) takes VRAM that
+    /// came free (see the definition for how much stays free).  True when it changed.
+    bool mind_vram(bool allow_grow = true);
+    /// Idle-window preemptible cache recovery: on Metal, loads up to max_slabs per call while should_yield() is false
+    /// (rate-limited to 1 s); no-op returning false on non-Metal backends.
+    bool mind_vram_idle(const std::function<bool()>& should_yield, int max_slabs = 1);
     /// At a request's start, the engine at the furthest point of its `end` tokens it could come back to: the
     /// attention caches give back the rows past `end` that the request before did not reach either.  One long
     /// request leaves them grown, and the expert cache would stay that much smaller for every request after it.
@@ -1817,7 +1820,7 @@ protected:
     void narrow_stage();
     void trim_stage();
     void resize_card_cache(int mib);   ///< resize_cache() and mind_vram() for this engine's card
-    bool mind_card_vram(bool allow_grow = true);
+    bool mind_card_vram(bool allow_grow = true, bool mid_gen = false);
     /// demote_kv(): on HIP a claimed pool holds the VRAM a cut gave back (the card and Windows count it as used already), and
     /// mind_card_vram()'s pressure answer may not grow the expert cache into it: this does, as that function's own growth from the pool.
     int grow_from_pool();
@@ -1851,7 +1854,8 @@ protected:
         uint32_t pressure_level = 0);
     static size_t metal_small_ram_cap_for(uint64_t total_ram, uint64_t swap_used_bytes,
                                           bool swap_growing = false,
-                                          uint32_t pressure_level = 0) noexcept;
+                                          uint32_t pressure_level = 0,
+                                          bool severe_swap_thrash = false) noexcept;
     static bool metal_swap_is_growing(const MetalVmStats& vm, uint64_t prev_swap_bytes,
                                       uint64_t low_swap_bytes,
                                       uint64_t prev_swapout_bytes = UINT64_MAX) noexcept;
@@ -1883,8 +1887,27 @@ protected:
     void metal_invalidate_graphs();
     void metal_sync_memory();
     void metal_cover(int64_t end);
+    struct MetalExpertSlab {
+        uint8_t* base = nullptr;   // device ptr from dmalloc
+        size_t capacity = 0;       // allocated bytes (includes kTail)
+        size_t used = 0;           // bump cursor (<= capacity - kTail)
+    };
+    static size_t metal_slab_bytes_cfg() noexcept;
+    int metal_slab_index_of(const uint8_t* p, size_t need_bytes = 1) const noexcept;
+    bool metal_ptr_in_slabs(const uint8_t* p, size_t need_bytes = 1) const noexcept {
+        return metal_slab_index_of(p, need_bytes) >= 0;
+    }
+    void metal_register_slab_indirect();
+    void metal_release_all_slabs();
+    size_t metal_compute_target_cache_bytes(bool for_runtime_mind);
+    size_t metal_shrink_cache(size_t target_bytes);
+    int metal_grow_cache(size_t target_bytes, int max_slabs = 0,
+                         const std::function<bool()>& should_yield = {});
     virtual void metal_resize_cache(size_t limit);
-    bool metal_mind_memory(bool allow_grow = true);
+    bool metal_mind_memory(bool allow_grow = true, bool mid_gen = false, int max_slabs = 0,
+                           const std::function<bool()>& should_yield = {});
+    std::vector<MetalExpertSlab> metal_slabs_;
+    std::vector<std::vector<uint8_t*>> metal_free_slots_; // indexed by L.trade (size class), recycled empty slots inside kept slabs
     size_t metal_cache_limit_ = SIZE_MAX;
     size_t metal_cache_bytes_ = 0;
     size_t metal_warm_bytes_ = 0;
@@ -1892,10 +1915,13 @@ protected:
     uint64_t metal_swap_prev_bytes_ = UINT64_MAX;
     uint64_t metal_swap_low_bytes_ = UINT64_MAX;
     uint64_t metal_swapout_prev_bytes_ = UINT64_MAX;
+    uint64_t metal_swapout_window_base_bytes_ = UINT64_MAX;
     int metal_calm_swap_samples_ = 0;
     uint64_t metal_calm_swap_last_ms_ = UINT64_MAX;
     uint64_t metal_last_mid_poll_ms_ = UINT64_MAX;
     uint64_t metal_last_shrink_ms_ = UINT64_MAX;
+    uint64_t metal_last_grow_ms_ = UINT64_MAX;
+    uint64_t metal_last_idle_poll_ms_ = UINT64_MAX;
     uint64_t metal_last_growth_sample_ms_ = UINT64_MAX;
     MetalPendingFreeSnapshot metal_pending_free_{};
     bool metal_host_warning_ = false;
