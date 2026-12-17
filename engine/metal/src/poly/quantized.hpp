@@ -51,6 +51,8 @@ int metal_dedup_max_count() noexcept;
 /// poly_mul, as before.
 bool mm_rows(int64_t cols);
 bool mm_gemm_ready();
+/// Active Metal FlashAttention backend ("metal4", "metal3-mma", or "scalar").
+const char* metal_flash_backend_name();
 enum class GemmPrec : int { F32 = 0, F16 = 1, F16_BF16 = 2, BF16 = 3 };
 /// y (m rows of n floats) = a (m rows of k values) times b (n rows of k values) by matmul2d, fp32/fp16/bf16 rows where
 /// they lie (mm.metal's poly_gemm).  False when the matrix units are not there (as mm_rows()): nothing is queued.

@@ -194,19 +194,59 @@ void attend(const float* q,const uint16_t* k,const uint16_t* v,int64_t pos,int r
     }
 }
 size_t attend_split_floats(int,int,int,int) { return 0; } // online softmax has no score workspace
+namespace {
+const std::string& flash_mpp_source() {
+    static const std::string source=metal_detail::read_source(STRATA_POLY_FLASH_SOURCE);
+    return source;
+}
+const std::string& flash_mma_source() {
+    static const std::string source=[] {
+#if defined(STRATA_POLY_FLASH_MMA_SOURCE)
+        return metal_detail::read_source(STRATA_POLY_FLASH_MMA_SOURCE);
+#else
+        std::string p(STRATA_POLY_FLASH_SOURCE);
+        const auto slash=p.find_last_of('/');
+        p=(slash==std::string::npos?std::string():p.substr(0,slash+1))+"flash_mma.metal";
+        return metal_detail::read_source(p.c_str());
+#endif
+    }();
+    return source;
+}
+bool flash_mma_ready() {
+    static const bool ready=[] {
+        std::string error;
+        const char* src=flash_mma_source().c_str();
+        return gpu::metal::pipeline("poly_flash_mma",src,"poly_flash_256_mma_0",error)!=nullptr &&
+               gpu::metal::pipeline("poly_flash_mma",src,"poly_flash_128_mma_0",error)!=nullptr &&
+               gpu::metal::pipeline("poly_flash_mma",src,"poly_flash_64_mma_0",error)!=nullptr;
+    }();
+    return ready;
+}
+bool flash_mpp_ready() {
+    static const bool ready=[] {
+        const char* no_mpp=std::getenv("STRATA_METAL_FLASH_NO_MPP");
+        if(no_mpp && std::string(no_mpp)=="1") return false;
+        std::string error;
+        return gpu::metal::pipeline("poly_flash",flash_mpp_source().c_str(),"poly_flash_g_64_1_0",error)!=nullptr;
+    }();
+    return ready;
+}
+}
+namespace metal_detail {
+const char* metal_flash_backend_name() {
+    if(flash_mpp_ready()) return "metal4";
+    if(flash_mma_ready()) return "metal3-mma";
+    return "scalar";
+}
+}
 void attend_batch(void*,const float* q,const uint16_t* k,const uint16_t* v,int64_t pos,int rows,float* score,
                   size_t score_n,float*,float* out,int dim,int heads,int kv,float scale,void* s,int window,int ring,
                   bool whole,Kvq8 kq,Kvq8 vq,uint16_t*,uint16_t*,size_t,const float* sinks,float* ml_out,
                   const AttnBias* bias) {
     if(bias) throw std::invalid_argument("Metal attention has no bias by distance (Inkling 2)");
-    static const std::string source=metal_detail::read_source(STRATA_POLY_FLASH_SOURCE);
-    static const bool ready=[] {
-        std::string error;
-        return gpu::metal::pipeline("poly_flash",source.c_str(),"poly_flash_g_64_1_0",error)!=nullptr;
-    }();
-    const bool flash=(dim==64 || dim==128 || dim==256) && !sinks && kv>0 && heads%kv==0 && gpu::metal::optimize() &&
-                     ready && (!kq.codes || ((!kq.rs || kq.rs==size_t(kv)*dim) && (!vq.rs || vq.rs==size_t(kv)*dim)));
-    if(!flash || rows<=0) {
+    const bool common_ok=(dim==64 || dim==128 || dim==256) && !sinks && kv>0 && heads%kv==0 && gpu::metal::optimize() &&
+                         (!kq.codes || ((!kq.rs || kq.rs==size_t(kv)*dim) && (!vq.rs || vq.rs==size_t(kv)*dim)));
+    if(!common_ok || rows<=0) {
         attend(q,k,v,pos,rows,score,rows,out,dim,heads,kv,scale,s,window,ring,whole,nullptr,0,score_n,kq,vq,sinks,0,ml_out);
         return;
     }
@@ -215,7 +255,15 @@ void attend_batch(void*,const float* q,const uint16_t* k,const uint16_t* v,int64
         return !(e && std::string(e)=="0");
     }();
     const int per=heads/kv;
-    const bool use_256_mma=(dim==256 && per>=1 && per<=8 && flash256_mma);
+    const bool mma_ok=flash_mma_ready();
+    const bool mpp_ok=flash_mpp_ready();
+    const bool use_256_mma=(dim==256 && per>=1 && per<=8 && flash256_mma && mma_ok);
+    const bool use_mpp=(!use_256_mma && mpp_ok);
+    const bool use_d_mma=(!use_256_mma && !use_mpp && mma_ok && (dim==64 || dim==128));
+    if(!use_256_mma && !use_mpp && !use_d_mma) {
+        attend(q,k,v,pos,rows,score,rows,out,dim,heads,kv,scale,s,window,ring,whole,nullptr,0,score_n,kq,vq,sinks,0,ml_out);
+        return;
+    }
     const bool is_q8=kq.codes!=nullptr;
     Args a;a.p[0]=q;a.p[1]=k;a.p[2]=v;a.p[3]=out;
     a.p[5]=kq.codes;a.p[6]=kq.scales;a.p[7]=vq.codes;a.p[8]=vq.scales;a.p[10]=ml_out;
@@ -236,13 +284,24 @@ void attend_batch(void*,const float* q,const uint16_t* k,const uint16_t* v,int64
     if(use_256_mma) {
         const int qt=8/per;
         const char* name=is_q8?"poly_flash_256_mma_1":"poly_flash_256_mma_0";
-        metal_detail::dispatch("poly_flash",source,name,a,s,{uint32_t(kv),uint32_t((rows+qt-1)/qt),1},
+        metal_detail::dispatch("poly_flash_mma",flash_mma_source(),name,a,s,{uint32_t(kv),uint32_t((rows+qt-1)/qt),1},
                                128u,{a.p,11,true,nullptr,mf,sf});
         return;
     }
-    const int g_tile=(dim==256)?1:std::min(per,4),n_gqa=(per+g_tile-1)/g_tile;
-    const std::string name="poly_flash_g_"+std::to_string(dim)+"_"+std::to_string(g_tile)+"_"+(is_q8?"1":"0");
-    metal_detail::dispatch("poly_flash",source,name.c_str(),a,s,{uint32_t(kv*n_gqa),uint32_t((rows+15)/16),1},
-                           uint32_t(g_tile*32),{a.p,11,true,nullptr,mf,sf});
+    if(use_mpp) {
+        const int g_tile=(dim==256)?1:std::min(per,4),n_gqa=(per+g_tile-1)/g_tile;
+        const std::string name="poly_flash_g_"+std::to_string(dim)+"_"+std::to_string(g_tile)+"_"+(is_q8?"1":"0");
+        metal_detail::dispatch("poly_flash",flash_mpp_source(),name.c_str(),a,s,{uint32_t(kv*n_gqa),uint32_t((rows+15)/16),1},
+                               uint32_t(g_tile*32),{a.p,11,true,nullptr,mf,sf});
+        return;
+    }
+    const int m_tile=(dim==64)?32:16;
+    const int g_step=std::min(per,m_tile);
+    const int n_gqa=(per+m_tile-1)/m_tile;
+    const int qt=m_tile/g_step;
+    const char* name=(dim==64)?(is_q8?"poly_flash_64_mma_1":"poly_flash_64_mma_0")
+                              :(is_q8?"poly_flash_128_mma_1":"poly_flash_128_mma_0");
+    metal_detail::dispatch("poly_flash_mma",flash_mma_source(),name,a,s,{uint32_t(kv*n_gqa),uint32_t((rows+qt-1)/qt),1},
+                           128u,{a.p,11,true,nullptr,mf,sf});
 }
 }

@@ -8693,9 +8693,11 @@ void Engine::load(const Options& o) {
                      opt_.prefill_cache_bias, opt_.prefill_cache_bias_max, opt_.prefill_prefetch ? "on" : "off");
     }
 #if defined(STRATA_GPU_METAL)
-    std::fprintf(stderr, "strata-poly: Metal optimize=%s memory=%s kv=%s\n",
+    const char* flash_be = opt_.metal_optimize ? metal_detail::metal_flash_backend_name() : "scalar";
+    const char* mm_be = opt_.metal_optimize ? (metal_detail::mm_gemm_ready() ? "metal4" : "scalar") : "scalar";
+    std::fprintf(stderr, "strata-poly: Metal optimize=%s memory=%s kv=%s flash=%s mm=%s\n",
                  opt_.metal_optimize ? "on" : "off", opt_.metal_balanced ? "balanced" : "legacy",
-                 kv_fmt_name(opt_.kv_format));
+                 kv_fmt_name(opt_.kv_format), flash_be, mm_be);
     metal_whole_chunk_ = 0;
     if (const char* v = std::getenv("STRATA_METAL_WHOLE_CHUNK"); v && *v) {
         errno = 0;

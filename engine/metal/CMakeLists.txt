@@ -128,6 +128,7 @@ if(STRATA_METAL_POLY)
     STRATA_POLY_BASIC_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/basic.metal"
     STRATA_POLY_ATTENTION_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/attention.metal"
     STRATA_POLY_FLASH_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/flash.metal"
+    STRATA_POLY_FLASH_MMA_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/flash_mma.metal"
     STRATA_POLY_RECURRENT_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/recurrent.metal"
     STRATA_POLY_ADVANCED_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/advanced.metal")
   target_link_libraries(strata_poly_metal_kernels PUBLIC strata_gpu_metal "-framework IOKit" "-framework CoreFoundation")
@@ -369,6 +370,15 @@ if(STRATA_METAL_POLY)
       set_tests_properties(poly_${t}_parity PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120)
     endif()
   endforeach()
+  target_include_directories(poly_attention_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+  target_compile_definitions(poly_attention_parity PRIVATE
+    STRATA_POLY_FLASH_MMA_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/flash_mma.metal")
+  if(BUILD_TESTING)
+    add_test(NAME poly_attention_parity_no_mpp COMMAND poly_attention_parity)
+    set_tests_properties(poly_attention_parity_no_mpp PROPERTIES
+      LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120
+      ENVIRONMENT "STRATA_METAL_FLASH_NO_MPP=1")
+  endif()
   if(BUILD_TESTING)
     add_test(NAME poly_mv_bench COMMAND poly_mv_bench 10 8 rows16 1)
     set_tests_properties(poly_mv_bench PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120
