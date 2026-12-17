@@ -46,13 +46,7 @@
 #include "strata/poly/kernels.hpp"
 #include "strata/poly/vram_budget.hpp"
 #include "strata/poly/vmm_rollback.hpp"
-#if defined(STRATA_POLY_HAS_STACK_LIMIT)
-#include "poly_stack_limit.hpp"
-#else
-namespace strata::poly {
-inline constexpr size_t kPolyMaxKernelStackBytes = 0;
-}
-#endif
+#include "poly_stack_limit_decl.hpp"
 #include "strata/core/conversation_memory.hpp"
 #if defined(STRATA_GPU_METAL)
 #include "qwen4_ple_mtp.hpp"
@@ -8934,7 +8928,7 @@ void Engine::load(const Options& o) {
     if (trim_stack_) {
         size_t old_stack = 0;
         if (cudaDeviceGetLimit(&old_stack, cudaLimitStackSize) == cudaSuccess) {
-            const size_t target_stack = kPolyMaxKernelStackBytes;
+            const size_t target_stack = poly_max_kernel_stack_bytes();
             if (target_stack == 0) {
                 std::fprintf(stderr,
                              "strata-poly: STRATA_POLY_TRIM_STACK: cuobjdump absent at build time; keeping GPU stack limit %zu B/thread\n",

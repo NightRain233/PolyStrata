@@ -7894,7 +7894,7 @@ def bat_arg(x) -> str:
     return '"' + s.replace('"', '\\"') + '"' if (" " in s or '"' in s) else s
 
 
-def cmake_build(src, bdir, target, defs, vcvars, bat_name):
+def cmake_build(src, bdir, target, defs, vcvars, bat_name, *, jobs=None):
     """`target`: one CMake target, or a list of them (one `--target` each: the Windows HIP engine builds `strata` and
     `strata-device` together, as tools/hip/build_windows.bat does)."""
     acquisition.require("a compile (cmake)")
@@ -7905,10 +7905,21 @@ def cmake_build(src, bdir, target, defs, vcvars, bat_name):
     # #6172: the vendored ggml wraps EVERY compile in ccache / sccache when one is on PATH (a global RULE_LAUNCH_COMPILE), PolyStrata's nvcc compiles
     # too, and sccache stops them at the fatbinary step ("Could not open input file 'device.ptx'"). Off here; a -DGGML_CCACHE in defs wins.
     targets = [target] if isinstance(target, str) else list(target)
+    if jobs is None:
+        n_jobs = max(2, (os.cpu_count() or 4) // 2)
+    else:
+        if isinstance(jobs, bool):
+            raise ValueError(f"jobs must be a positive integer, got {jobs!r}")
+        try:
+            n_jobs = int(jobs)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"jobs must be a positive integer, got {jobs!r}") from exc
+        if n_jobs < 1:
+            raise ValueError(f"jobs must be >= 1, got {jobs!r}")
     conf = [cmake, "-G", "Ninja", *forward_slash_defs([f"-DCMAKE_MAKE_PROGRAM={ninja}"]), "-S", str(src), "-B", str(bdir),
             *toolkit_change_undefs(bdir, defs), "-DCMAKE_BUILD_TYPE=Release", "-DGGML_CCACHE=OFF", *cached_compiler(bdir, defs)]
     build = [cmake, "--build", str(bdir), *[x for t in targets for x in ("--target", t)],
-             "-j", str(max(2, (os.cpu_count() or 4) // 2))]
+             "-j", str(n_jobs)]
     # A failed build is tried once more: CUDA 13.0's ptxas now and then fails to parse a PTX file it just wrote, and
     # the same command then gets past it (issue #45); a second attempt only compiles what is still missing.
     if WIN:

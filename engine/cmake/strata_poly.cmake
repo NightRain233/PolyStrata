@@ -10,7 +10,95 @@
 # builds the products llama.cpp's way instead (its MMQ kernels, its flash-attention kernel from its headers and the GDN
 # adapter that needs them), from a llama.cpp checkout given as -DSTRATA_GGML_DIR: an override kept for two releases.
 
+function(_strata_poly_replace_msvc_zi_str in_str out_var)
+  set(_cur "${in_str}")
+  set(_prev "")
+  while(NOT "${_cur}" STREQUAL "${_prev}")
+    set(_prev "${_cur}")
+    string(REGEX REPLACE "(^|[:=, \t])[/-]Zi([>,; \t]|$)" "\\1/Z7\\2" _cur "${_cur}")
+  endwhile()
+  set(${out_var} "${_cur}" PARENT_SCOPE)
+endfunction()
+
+function(_strata_poly_replace_msvc_zi_in_dir dir)
+  get_directory_property(_dir_opts DIRECTORY "${dir}" COMPILE_OPTIONS)
+  if(_dir_opts)
+    set(_new_dir_opts)
+    set(_changed OFF)
+    foreach(_opt IN LISTS _dir_opts)
+      _strata_poly_replace_msvc_zi_str("${_opt}" _rep)
+      if(NOT "${_rep}" STREQUAL "${_opt}")
+        set(_changed ON)
+      endif()
+      list(APPEND _new_dir_opts "${_rep}")
+    endforeach()
+    if(_changed)
+      set_property(DIRECTORY "${dir}" PROPERTY COMPILE_OPTIONS ${_new_dir_opts})
+    endif()
+  endif()
+
+  get_directory_property(_targets DIRECTORY "${dir}" BUILDSYSTEM_TARGETS)
+  foreach(_tgt IN LISTS _targets)
+    get_target_property(_aliased "${_tgt}" ALIASED_TARGET)
+    if(_aliased)
+      continue()
+    endif()
+    get_target_property(_type "${_tgt}" TYPE)
+    if(_type STREQUAL "INTERFACE_LIBRARY" OR _type STREQUAL "UTILITY")
+      continue()
+    endif()
+    get_target_property(_tgt_opts "${_tgt}" COMPILE_OPTIONS)
+    if(_tgt_opts)
+      set(_new_tgt_opts)
+      set(_changed OFF)
+      foreach(_opt IN LISTS _tgt_opts)
+        _strata_poly_replace_msvc_zi_str("${_opt}" _rep)
+        if(NOT "${_rep}" STREQUAL "${_opt}")
+          set(_changed ON)
+        endif()
+        list(APPEND _new_tgt_opts "${_rep}")
+      endforeach()
+      if(_changed)
+        set_property(TARGET "${_tgt}" PROPERTY COMPILE_OPTIONS ${_new_tgt_opts})
+      endif()
+    endif()
+  endforeach()
+
+  get_directory_property(_subdirs DIRECTORY "${dir}" SUBDIRECTORIES)
+  foreach(_sub IN LISTS _subdirs)
+    _strata_poly_replace_msvc_zi_in_dir("${_sub}")
+  endforeach()
+endfunction()
+
 macro(strata_poly)
+option(STRATA_POLY_MINIMAL_UPSTREAM
+       "Build strata-poly against a minimal upstream kernel library instead of full strata_kernels (opt-in)" OFF)
+set(STRATA_POLY_NVCC_THREADS "0" CACHE STRING
+    "nvcc --threads=N for strata-poly CUDA targets; 0 disables")
+set(STRATA_POLY_HIP_PARALLEL_JOBS "0" CACHE STRING
+    "clang++ -parallel-jobs=N for strata-poly HIP targets; 0 disables")
+set(STRATA_POLY_GPU_JOB_POOL "0" CACHE STRING
+    "Ninja compile job pool size for heavy strata-poly GPU targets; 0 disables")
+option(STRATA_POLY_MSVC_Z7
+       "Use /Z7 embedded debug info instead of /Zi on MSVC Release builds for compiler-launcher caching" OFF)
+foreach(_strata_poly_int_opt IN ITEMS STRATA_POLY_NVCC_THREADS STRATA_POLY_HIP_PARALLEL_JOBS STRATA_POLY_GPU_JOB_POOL)
+  if(NOT "${${_strata_poly_int_opt}}" MATCHES "^[0-9]+$")
+    message(FATAL_ERROR "${_strata_poly_int_opt} must be a non-negative integer (got '${${_strata_poly_int_opt}}')")
+  endif()
+endforeach()
+
+# Rewrite CMAKE_{CXX,C}_FLAGS_RELEASE before adding subdirectories (e.g. xgrammar) so they inherit /Z7 too.
+if(STRATA_POLY_MSVC_Z7 AND MSVC AND CMAKE_BUILD_TYPE STREQUAL "Release")
+  foreach(_flag_var IN ITEMS CMAKE_CXX_FLAGS_RELEASE CMAKE_C_FLAGS_RELEASE)
+    if(DEFINED ${_flag_var} AND NOT "${${_flag_var}}" STREQUAL "")
+      _strata_poly_replace_msvc_zi_str("${${_flag_var}}" _new_flags)
+      if(NOT "${_new_flags}" STREQUAL "${${_flag_var}}")
+        set(${_flag_var} "${_new_flags}")
+      endif()
+    endif()
+  endforeach()
+endif()
+
 if((STRATA_BUILD_TESTS OR STRATA_BUILD_POLY) AND NOT TARGET strata_poly_xgrammar)
   add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/third_party/xgrammar ${CMAKE_CURRENT_BINARY_DIR}/xgrammar EXCLUDE_FROM_ALL)
 endif()
@@ -147,6 +235,73 @@ endif()
 # layer and the GGUF reader.  On HIP it is the same CUDA-shaped code through the hip_compat headers (the wave32
 # RDNA backend; gfx906's wave64 compat layer is not supported here).
 if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT STRATA_HIP_GFX906)
+  set(_strata_poly_upstream_lib strata_kernels)
+  if(STRATA_POLY_MINIMAL_UPSTREAM)
+    add_library(strata_poly_upstream_min STATIC EXCLUDE_FROM_ALL
+      src/kernels/cuda/native_mmvq.cu
+      src/kernels/cuda/rdna_mmvq.cu
+      src/kernels/cuda/iq_kernels.cu
+      src/kernels/cuda/i8_mma.cu
+      src/kernels/cuda/dense_i8_tc.cu
+      src/kernels/cuda/dequant_bf16.cu
+      src/kernels/cuda/cvec.cu
+      src/poly/pdl_minimal.cu
+      src/ngram/ple_reader.cpp
+      src/platform/direct_file.cpp
+      src/platform/memory.cpp
+      src/platform/io_priority.cpp)
+    if(STRATA_ENABLE_HIP)
+      set_source_files_properties(src/poly/pdl_minimal.cu PROPERTIES LANGUAGE HIP)
+      target_sources(strata_poly_upstream_min PRIVATE
+        src/kernels/cuda/nvfp4_decode_sm120_absent.cpp
+        src/kernels/hip/hip_unsloth_wmma.cu
+        src/kernels/hip/hip_unsloth_dp4a.cu)
+    else()
+      set(_strata_poly_nvfp4_archs)
+      if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
+        set(_strata_poly_arch_scan ${CMAKE_CUDA_ARCHITECTURES})
+        if("native" IN_LIST _strata_poly_arch_scan AND DEFINED CMAKE_CUDA_ARCHITECTURES_NATIVE)
+          list(APPEND _strata_poly_arch_scan ${CMAKE_CUDA_ARCHITECTURES_NATIVE})
+        endif()
+        foreach(_a IN LISTS _strata_poly_arch_scan)
+          if(_a STREQUAL "all" OR _a STREQUAL "all-major")
+            list(APPEND _strata_poly_nvfp4_archs 120a-real 121a-real)
+          else()
+            string(REGEX REPLACE "(a|-.*$)" "" _base "${_a}")
+            if(_base STREQUAL "120")
+              list(APPEND _strata_poly_nvfp4_archs 120a-real)
+            elseif(_base STREQUAL "121")
+              list(APPEND _strata_poly_nvfp4_archs 121a-real)
+            endif()
+          endif()
+        endforeach()
+        list(REMOVE_DUPLICATES _strata_poly_nvfp4_archs)
+      endif()
+      if(_strata_poly_nvfp4_archs)
+        add_library(strata_poly_nvfp4_decode_sm120 OBJECT EXCLUDE_FROM_ALL src/kernels/cuda/nvfp4_decode_sm120.cu)
+        set_target_properties(strata_poly_nvfp4_decode_sm120 PROPERTIES CUDA_ARCHITECTURES "${_strata_poly_nvfp4_archs}")
+        target_include_directories(strata_poly_nvfp4_decode_sm120 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml
+                                                                  PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+        target_compile_options(strata_poly_nvfp4_decode_sm120 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda -use_fast_math>)
+        if(MSVC)
+          target_compile_options(strata_poly_nvfp4_decode_sm120 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/bigobj>)
+        endif()
+        target_sources(strata_poly_upstream_min PRIVATE $<TARGET_OBJECTS:strata_poly_nvfp4_decode_sm120>)
+      else()
+        target_sources(strata_poly_upstream_min PRIVATE src/kernels/cuda/nvfp4_decode_sm120_absent.cpp)
+      endif()
+    endif()
+    target_include_directories(strata_poly_upstream_min PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                        PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml
+                                                                ${_strata_gpu_include_directories})
+    target_compile_definitions(strata_poly_upstream_min PUBLIC STRATA_HAVE_DFLASH2=1)
+    find_package(Threads REQUIRED)
+    target_link_libraries(strata_poly_upstream_min PUBLIC strata_plan strata_artifact strata_quant strata_warnings
+                                                          ${_strata_gpu_runtime_target} ${CMAKE_DL_LIBS} Threads::Threads)
+    set(_strata_poly_upstream_lib strata_poly_upstream_min)
+    message(STATUS "strata-poly: minimal upstream kernel library enabled (STRATA_POLY_MINIMAL_UPSTREAM=ON)")
+  endif()
+
   if(STRATA_POLY_MMQ)
   # The prompt path's quantized products: llama.cpp's MMQ kernels (ggml-cuda, MIT) for the types the model's
   # GGUFs keep their matrices in (the list in src/poly/mmq.cu), compiled from the given checkout.  A library of its
@@ -225,7 +380,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     add_library(strata_poly_mmq STATIC src/poly/mmq_own.cu src/poly/fattn.cu)
     target_include_directories(strata_poly_mmq PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
     target_compile_definitions(strata_poly_mmq PRIVATE STRATA_POLY_OWN=1)
-    target_link_libraries(strata_poly_mmq PUBLIC strata_kernels ${_strata_gpu_runtime_target})
+    target_link_libraries(strata_poly_mmq PUBLIC ${_strata_poly_upstream_lib} ${_strata_gpu_runtime_target})
     if(STRATA_ENABLE_HIP)
       target_compile_definitions(strata_poly_mmq PRIVATE GGML_USE_HIP=1)   # fattn.cu: no kernel of either kind on HIP
     else()
@@ -250,7 +405,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   # strata-poly and its engine tests via strata_poly_mmq.
   add_library(strata_poly_moe_grouped STATIC src/poly/moe_grouped.cu)
   target_include_directories(strata_poly_moe_grouped PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
-  target_link_libraries(strata_poly_moe_grouped PUBLIC strata_kernels ${_strata_gpu_runtime_target})
+  target_link_libraries(strata_poly_moe_grouped PUBLIC ${_strata_poly_upstream_lib} ${_strata_gpu_runtime_target})
   target_link_libraries(strata_poly_mmq PUBLIC strata_poly_moe_grouped)
 
   # Poly-owned IQ CPU expert dots: 2-4 activation rows for IQ2_XS, and the 8-token AVX2 / AVX-VNNI kernels.
@@ -305,7 +460,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                 src/poly/qwen4_qsa_select.cu)
     target_include_directories(strata_poly_qwen4_opt PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                              ${_strata_gpu_include_directories})
-    target_link_libraries(strata_poly_qwen4_opt PUBLIC strata_kernels ${_strata_gpu_runtime_target})
+    target_link_libraries(strata_poly_qwen4_opt PUBLIC ${_strata_poly_upstream_lib} ${_strata_gpu_runtime_target})
     target_link_libraries(strata_poly_mmq PUBLIC strata_poly_qwen4_opt)
   endif()
 
@@ -323,7 +478,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   endif()
   target_include_directories(strata_poly_kernels PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                          ${_strata_gpu_include_directories})
-  target_link_libraries(strata_poly_kernels PUBLIC strata_kernels strata_quant poly_cold_lut_cache
+  target_link_libraries(strata_poly_kernels PUBLIC ${_strata_poly_upstream_lib} strata_quant poly_cold_lut_cache
                                                    ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
   if(TARGET strata_poly_qwen4_opt)
     target_link_libraries(strata_poly_kernels PUBLIC strata_poly_qwen4_opt)
@@ -335,7 +490,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   set(_strata_poly_stack_enabled OFF)
   if(STRATA_ENABLE_CUDA)
     find_program(_strata_poly_cuobjdump NAMES cuobjdump HINTS "${CUDAToolkit_BIN_DIR}")
-    set(_strata_poly_stack_libs strata_poly_kernels strata_poly_mmq strata_poly_moe_grouped strata_poly_qwen4_opt strata_kernels)
+    set(_strata_poly_stack_libs strata_poly_kernels strata_poly_mmq strata_poly_moe_grouped strata_poly_qwen4_opt ${_strata_poly_upstream_lib})
     if(TARGET strata_gdn_mma)
       list(APPEND _strata_poly_stack_libs strata_gdn_mma)
     endif()
@@ -360,12 +515,22 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
         VERBATIM)
     endif()
     add_custom_target(strata_poly_stack_gen DEPENDS "${_strata_poly_stack_header}")
+    add_library(strata_poly_stack_limit STATIC src/poly/poly_stack_limit_value.cpp)
+    add_dependencies(strata_poly_stack_limit strata_poly_stack_gen)
+    target_include_directories(strata_poly_stack_limit PRIVATE "${_strata_poly_stack_dir}" "${CMAKE_CURRENT_SOURCE_DIR}/src/poly")
+    target_compile_definitions(strata_poly_stack_limit PRIVATE STRATA_POLY_HAS_STACK_LIMIT=1)
     set(_strata_poly_stack_enabled ON)
   endif()
   macro(_strata_poly_attach_stack _tgt)
     if(_strata_poly_stack_enabled)
-      add_dependencies(${_tgt} strata_poly_stack_gen)
-      target_include_directories(${_tgt} PRIVATE "${_strata_poly_stack_dir}")
+      if(CMAKE_GENERATOR MATCHES "^Ninja")
+        # Link the archive path directly on Ninja so CMake does not chain
+        # cmake_object_order_depends_target_${_tgt} -> strata_poly_stack_gen
+        # and stall compilation of all .cpp sources until cuobjdump finishes.
+        target_link_libraries(${_tgt} PRIVATE $<TARGET_FILE:strata_poly_stack_limit>)
+      else()
+        target_link_libraries(${_tgt} PRIVATE strata_poly_stack_limit)
+      endif()
       target_compile_definitions(${_tgt} PRIVATE STRATA_POLY_HAS_STACK_LIMIT=1)
     endif()
   endmacro()
@@ -409,7 +574,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                    src/poly/flint.cpp src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/qwen4.cpp src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp src/poly/cpu_experts.cpp
                    src/core/conversation_memory.cpp)
     target_include_directories(poly_gdn_mma_state_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
-    target_link_libraries(poly_gdn_mma_state_test PRIVATE strata_poly_kernels strata_poly_mmq strata_kernels strata_spec strata_quant
+    target_link_libraries(poly_gdn_mma_state_test PRIVATE strata_poly_kernels strata_poly_mmq ${_strata_poly_upstream_lib} strata_spec strata_quant
                          ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target} CUDA::cuda_driver Threads::Threads)
     _strata_poly_attach_stack(poly_gdn_mma_state_test)
   endif()
@@ -426,7 +591,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   else()
     set(_strata_poly_driver CUDA::cuda_driver)
   endif()
-  target_link_libraries(strata-poly PRIVATE strata_poly_kernels strata_poly_mmq strata_poly_xgrammar strata_kernels strata_spec strata_quant
+  target_link_libraries(strata-poly PRIVATE strata_poly_kernels strata_poly_mmq strata_poly_xgrammar ${_strata_poly_upstream_lib} strata_spec strata_quant
                                            ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target}
                                            ${_strata_poly_driver}
                                            Threads::Threads)
@@ -435,7 +600,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   add_executable(poly_expert_parity src/poly/expert_parity.cpp src/poly/cpu_experts.cpp src/poly/kernels.cu)
   target_include_directories(poly_expert_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                        ${_strata_gpu_include_directories})
-  target_link_libraries(poly_expert_parity PRIVATE strata_poly_mmq strata_kernels strata_quant
+  target_link_libraries(poly_expert_parity PRIVATE strata_poly_mmq ${_strata_poly_upstream_lib} strata_quant
                                                   ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target}
                                                   Threads::Threads)
   # a read with the draft block repeats bit for bit; needs the model file, so it is run by hand:
@@ -447,7 +612,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                       src/core/conversation_memory.cpp)
   target_include_directories(poly_draft_race_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                          ${_strata_gpu_include_directories})
-  target_link_libraries(poly_draft_race_test PRIVATE strata_poly_kernels strata_poly_mmq strata_kernels strata_spec strata_quant
+  target_link_libraries(poly_draft_race_test PRIVATE strata_poly_kernels strata_poly_mmq ${_strata_poly_upstream_lib} strata_spec strata_quant
                                                     ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target}
                                                     ${_strata_poly_driver} Threads::Threads)
   _strata_poly_attach_stack(poly_draft_race_test)
@@ -460,7 +625,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                              src/core/conversation_memory.cpp)
   target_include_directories(poly_layer_split_picks_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                                 ${_strata_gpu_include_directories})
-  target_link_libraries(poly_layer_split_picks_test PRIVATE strata_poly_kernels strata_poly_mmq strata_kernels strata_spec strata_quant
+  target_link_libraries(poly_layer_split_picks_test PRIVATE strata_poly_kernels strata_poly_mmq ${_strata_poly_upstream_lib} strata_spec strata_quant
                                                            ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target}
                                                            ${_strata_poly_driver} Threads::Threads)
   _strata_poly_attach_stack(poly_layer_split_picks_test)
@@ -473,7 +638,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                   src/core/conversation_memory.cpp)
   target_include_directories(poly_logits_dump PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                      ${_strata_gpu_include_directories})
-  target_link_libraries(poly_logits_dump PRIVATE strata_poly_kernels strata_poly_mmq strata_kernels strata_spec strata_quant
+  target_link_libraries(poly_logits_dump PRIVATE strata_poly_kernels strata_poly_mmq ${_strata_poly_upstream_lib} strata_spec strata_quant
                                                 ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target}
                                                 ${_strata_poly_driver} Threads::Threads)
   _strata_poly_attach_stack(poly_logits_dump)
@@ -493,14 +658,14 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   add_executable(poly_defer_test src/poly/defer_test.cu src/poly/inkling2.cu src/poly/kernels.cu)
   target_include_directories(poly_defer_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                     ${_strata_gpu_include_directories})
-  target_link_libraries(poly_defer_test PRIVATE strata_kernels ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+  target_link_libraries(poly_defer_test PRIVATE ${_strata_poly_upstream_lib} ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
   add_test(NAME poly_defer_test COMMAND poly_defer_test)
   set_tests_properties(poly_defer_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   # the fused residual sum, RMS norm and Q8_1 quantization against the three launches; needs a card, run by hand
   add_executable(poly_norm_q8_test src/poly/norm_q8_test.cu src/poly/kernels.cu)
   target_include_directories(poly_norm_q8_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                       ${_strata_gpu_include_directories})
-  target_link_libraries(poly_norm_q8_test PRIVATE strata_kernels ${_strata_gpu_blas_target}
+  target_link_libraries(poly_norm_q8_test PRIVATE ${_strata_poly_upstream_lib} ${_strata_gpu_blas_target}
                                                   ${_strata_gpu_runtime_target})
   # a prompt batch's products with few outputs against the same sums on the host; needs a card, run by hand
   add_executable(poly_gemm_small_test src/poly/gemm_small_test.cu src/poly/kernels.cu)
@@ -512,14 +677,14 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   add_executable(poly_inkling2_attend_test src/poly/inkling2_attend_test.cu src/poly/inkling2.cu src/poly/kernels.cu)
   target_include_directories(poly_inkling2_attend_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                                ${_strata_gpu_include_directories})
-  target_link_libraries(poly_inkling2_attend_test PRIVATE strata_kernels ${_strata_gpu_blas_target}
+  target_link_libraries(poly_inkling2_attend_test PRIVATE ${_strata_poly_upstream_lib} ${_strata_gpu_blas_target}
                                                           ${_strata_gpu_runtime_target})
   # Inkling 2's one-pass controller down kernel (STRATA_INK_FAST_CTRL=1) against the default one and float64; needs a
   # card, run by hand
   add_executable(poly_ctrl_fast_test src/poly/ctrl_fast_test.cu src/poly/inkling2.cu src/poly/kernels.cu)
   target_include_directories(poly_ctrl_fast_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                          ${_strata_gpu_include_directories})
-  target_link_libraries(poly_ctrl_fast_test PRIVATE strata_kernels ${_strata_gpu_blas_target}
+  target_link_libraries(poly_ctrl_fast_test PRIVATE ${_strata_poly_upstream_lib} ${_strata_gpu_blas_target}
                                                     ${_strata_gpu_runtime_target})
   # attend()'s blocks of rows against its other kernels and itself; needs a card, so it is run by hand
   add_executable(poly_attend_test src/poly/attend_test.cu src/poly/kernels.cu)
@@ -531,18 +696,18 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   add_executable(poly_ink_flash_test src/poly/ink_flash_test.cu src/poly/inkling2.cu src/poly/kernels.cu)
   target_include_directories(poly_ink_flash_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                         ${_strata_gpu_include_directories})
-  target_link_libraries(poly_ink_flash_test PRIVATE strata_kernels ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+  target_link_libraries(poly_ink_flash_test PRIVATE ${_strata_poly_upstream_lib} ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
   # Inkling 2's Q8_0 attention caches (--kv q8_0): stores and readers against the host; needs a card, run by hand
   add_executable(poly_inkling2_kvq8_test src/poly/inkling2_kvq8_test.cu src/poly/inkling2.cu src/poly/kernels.cu)
   target_include_directories(poly_inkling2_kvq8_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                              ${_strata_gpu_include_directories})
-  target_link_libraries(poly_inkling2_kvq8_test PRIVATE strata_kernels ${_strata_gpu_blas_target}
+  target_link_libraries(poly_inkling2_kvq8_test PRIVATE ${_strata_poly_upstream_lib} ${_strata_gpu_blas_target}
                                                         ${_strata_gpu_runtime_target})
   # Inkling 2's Q4_0 attention caches (--kv q4_0): stores and readers against the host; needs a card, run by hand
   add_executable(poly_inkling2_kvq4_test src/poly/inkling2_kvq4_test.cu src/poly/inkling2.cu src/poly/kernels.cu)
   target_include_directories(poly_inkling2_kvq4_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                              ${_strata_gpu_include_directories})
-  target_link_libraries(poly_inkling2_kvq4_test PRIVATE strata_kernels ${_strata_gpu_blas_target}
+  target_link_libraries(poly_inkling2_kvq4_test PRIVATE ${_strata_poly_upstream_lib} ${_strata_gpu_blas_target}
                                                         ${_strata_gpu_runtime_target})
   # DeepSeek V4's hyper-connection read for a batch against the rows one at a time; needs a card, run by hand
   add_executable(poly_hc_test src/poly/hc_test.cu src/poly/kernels.cu)
@@ -573,7 +738,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     add_executable(poly_inkling2_wmma_test src/poly/inkling2_wmma_test.cu src/poly/inkling2.cu src/poly/kernels.cu)
     target_include_directories(poly_inkling2_wmma_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                               ${_strata_gpu_include_directories})
-    target_link_libraries(poly_inkling2_wmma_test PRIVATE strata_kernels ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+    target_link_libraries(poly_inkling2_wmma_test PRIVATE ${_strata_poly_upstream_lib} ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
     add_test(NAME poly_inkling2_wmma_test COMMAND poly_inkling2_wmma_test)
     set_tests_properties(poly_inkling2_wmma_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
   endif()
@@ -660,7 +825,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   add_executable(poly_inkling2_test src/poly/inkling2_test.cu src/poly/inkling2.cu src/poly/kernels.cu)
   target_include_directories(poly_inkling2_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                        ${_strata_gpu_include_directories})
-  target_link_libraries(poly_inkling2_test PRIVATE strata_kernels ${_strata_gpu_blas_target}
+  target_link_libraries(poly_inkling2_test PRIVATE ${_strata_poly_upstream_lib} ${_strata_gpu_blas_target}
                                                    ${_strata_gpu_runtime_target})
   add_test(NAME poly_inkling2_test COMMAND poly_inkling2_test)
   set_tests_properties(poly_inkling2_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
@@ -668,7 +833,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   add_executable(poly_qwen4_test src/poly/qwen4_test.cu src/poly/qwen4.cu src/poly/qwen4_hostkv.cu src/poly/kernels.cu)
   target_include_directories(poly_qwen4_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                      ${_strata_gpu_include_directories})
-  target_link_libraries(poly_qwen4_test PRIVATE strata_kernels ${_strata_gpu_blas_target}
+  target_link_libraries(poly_qwen4_test PRIVATE ${_strata_poly_upstream_lib} ${_strata_gpu_blas_target}
                                                 ${_strata_gpu_runtime_target})
   if(TARGET strata_poly_qwen4_opt)
     target_link_libraries(poly_qwen4_test PRIVATE strata_poly_qwen4_opt)
@@ -680,7 +845,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     target_include_directories(poly_qsa_gdn_opt_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                              ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
                                                              ${_strata_gpu_include_directories})
-    target_link_libraries(poly_qsa_gdn_opt_test PRIVATE strata_poly_mmq strata_poly_qwen4_opt strata_kernels
+    target_link_libraries(poly_qsa_gdn_opt_test PRIVATE strata_poly_mmq strata_poly_qwen4_opt ${_strata_poly_upstream_lib}
                                                         ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
     add_test(NAME poly_qsa_gdn_opt_test COMMAND poly_qsa_gdn_opt_test)
     set_tests_properties(poly_qsa_gdn_opt_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
@@ -689,7 +854,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   add_executable(poly_qwen4_gr_fused_test src/poly/qwen4_gr_fused_test.cu src/poly/qwen4_gr_fused.cu src/poly/qwen4.cu src/poly/kernels.cu)
   target_include_directories(poly_qwen4_gr_fused_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                               ${_strata_gpu_include_directories})
-  target_link_libraries(poly_qwen4_gr_fused_test PRIVATE strata_kernels ${_strata_gpu_blas_target}
+  target_link_libraries(poly_qwen4_gr_fused_test PRIVATE ${_strata_poly_upstream_lib} ${_strata_gpu_blas_target}
                                                          ${_strata_gpu_runtime_target})
   if(TARGET strata_poly_qwen4_opt)
     target_link_libraries(poly_qwen4_gr_fused_test PRIVATE strata_poly_qwen4_opt)
@@ -701,7 +866,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   add_executable(poly_dflash2_test src/poly/dflash2_poly_test.cu src/poly/dflash2_poly.cu src/poly/kernels.cu src/poly/wide_mmvq.cu)
   target_include_directories(poly_dflash2_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                       ${_strata_gpu_include_directories})
-  target_link_libraries(poly_dflash2_test PRIVATE strata_kernels strata_quant ${_strata_gpu_blas_target}
+  target_link_libraries(poly_dflash2_test PRIVATE ${_strata_poly_upstream_lib} strata_quant ${_strata_gpu_blas_target}
                                                   ${_strata_gpu_runtime_target} Threads::Threads)
   add_test(NAME poly_dflash2_test COMMAND poly_dflash2_test)
   set_tests_properties(poly_dflash2_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
@@ -729,14 +894,14 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     add_executable(poly_mxfp4_test src/poly/mxfp4_test.cu)
     target_include_directories(poly_mxfp4_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_ggml_root}/ggml/include
                                                       ${_strata_gpu_include_directories})
-    target_link_libraries(poly_mxfp4_test PRIVATE strata_kernels ggml-base ${_strata_gpu_runtime_target})
+    target_link_libraries(poly_mxfp4_test PRIVATE ${_strata_poly_upstream_lib} ggml-base ${_strata_gpu_runtime_target})
   endif()
   # Inkling 2's cached IQ3_S / IQ3_XXS slots launches with MmvqSlots::lanes against the same launches without it and
   # native_mmvq(), bit for bit, on random blocks (no model); CUDA only, needs a card
   if(STRATA_ENABLE_CUDA)
     add_executable(poly_iq3_lanes_test src/poly/iq3_lanes_test.cu)
     target_include_directories(poly_iq3_lanes_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
-    target_link_libraries(poly_iq3_lanes_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    target_link_libraries(poly_iq3_lanes_test PRIVATE ${_strata_poly_upstream_lib} ${_strata_gpu_runtime_target})
     add_test(NAME poly_iq3_lanes_test COMMAND poly_iq3_lanes_test)
     set_tests_properties(poly_iq3_lanes_test PROPERTIES SKIP_RETURN_CODE 77)
   endif()
@@ -746,7 +911,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     add_executable(poly_project_mixed_test src/poly/project_mixed_test.cu)
     target_include_directories(poly_project_mixed_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                               ${_strata_gpu_include_directories})
-    target_link_libraries(poly_project_mixed_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    target_link_libraries(poly_project_mixed_test PRIVATE ${_strata_poly_upstream_lib} ${_strata_gpu_runtime_target})
     add_test(NAME poly_project_mixed_test COMMAND poly_project_mixed_test)
     set_tests_properties(poly_project_mixed_test PROPERTIES SKIP_RETURN_CODE 77)
   endif()
@@ -755,7 +920,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   if(STRATA_ENABLE_CUDA)
     add_executable(poly_iq_slot_lanes_test src/poly/iq_slot_lanes_test.cu)
     target_include_directories(poly_iq_slot_lanes_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
-    target_link_libraries(poly_iq_slot_lanes_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    target_link_libraries(poly_iq_slot_lanes_test PRIVATE ${_strata_poly_upstream_lib} ${_strata_gpu_runtime_target})
     add_test(NAME poly_iq_slot_lanes_test COMMAND poly_iq_slot_lanes_test)
     set_tests_properties(poly_iq_slot_lanes_test PROPERTIES SKIP_RETURN_CODE 77)
 
@@ -770,7 +935,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                  src/poly/qwen4_lm_head_sm120.cu src/poly/kernels.cu)
     target_include_directories(poly_qwen4_lm_head_sm120_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                                      ${_strata_gpu_include_directories})
-    target_link_libraries(poly_qwen4_lm_head_sm120_test PRIVATE strata_kernels ${_strata_gpu_blas_target}
+    target_link_libraries(poly_qwen4_lm_head_sm120_test PRIVATE ${_strata_poly_upstream_lib} ${_strata_gpu_blas_target}
                                                                 ${_strata_gpu_runtime_target})
     add_test(NAME poly_qwen4_lm_head_sm120_test COMMAND poly_qwen4_lm_head_sm120_test)
     set_tests_properties(poly_qwen4_lm_head_sm120_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
@@ -779,7 +944,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_executable(poly_moe_grouped_test src/poly/moe_grouped_test.cu src/poly/kernels.cu)
     target_include_directories(poly_moe_grouped_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
-    target_link_libraries(poly_moe_grouped_test PRIVATE strata_poly_moe_grouped strata_kernels ${_strata_gpu_blas_target}
+    target_link_libraries(poly_moe_grouped_test PRIVATE strata_poly_moe_grouped ${_strata_poly_upstream_lib} ${_strata_gpu_blas_target}
                                                         ${_strata_gpu_runtime_target})
     add_test(NAME poly_moe_grouped_test COMMAND poly_moe_grouped_test)
     set_tests_properties(poly_moe_grouped_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
@@ -825,7 +990,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                         src/core/conversation_memory.cpp)
     target_include_directories(poly_regression_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                             ${_strata_gpu_include_directories})
-    target_link_libraries(poly_regression_test PRIVATE strata_poly_kernels strata_poly_mmq strata_kernels strata_spec strata_quant
+    target_link_libraries(poly_regression_test PRIVATE strata_poly_kernels strata_poly_mmq ${_strata_poly_upstream_lib} strata_spec strata_quant
                                                        ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target}
                                                        ${_strata_poly_driver} Threads::Threads)
     _strata_poly_attach_stack(poly_regression_test)
@@ -852,7 +1017,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     target_include_directories(poly_dmtp_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                       ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
                                                       ${_strata_gpu_include_directories})
-    target_link_libraries(poly_dmtp_test PRIVATE strata_poly_mmq strata_kernels strata_spec strata_quant
+    target_link_libraries(poly_dmtp_test PRIVATE strata_poly_mmq ${_strata_poly_upstream_lib} strata_spec strata_quant
                                                  ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target}
                                                  Threads::Threads)
     add_test(NAME poly_dmtp_test COMMAND poly_dmtp_test)
@@ -872,7 +1037,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     target_include_directories(draft_head_screen_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                               ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
                                                               ${_strata_gpu_include_directories})
-    target_link_libraries(draft_head_screen_test PRIVATE strata_kernels strata_spec ${_strata_gpu_runtime_target}
+    target_link_libraries(draft_head_screen_test PRIVATE ${_strata_poly_upstream_lib} strata_spec ${_strata_gpu_runtime_target}
                                                          Threads::Threads)
     add_test(NAME draft_head_screen_test COMMAND draft_head_screen_test)
     set_tests_properties(draft_head_screen_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
@@ -885,7 +1050,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     target_include_directories(prefill_q8_gemm_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                             ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
                                                             ${_strata_gpu_include_directories})
-    target_link_libraries(prefill_q8_gemm_test PRIVATE strata_poly_kernels strata_kernels
+    target_link_libraries(prefill_q8_gemm_test PRIVATE strata_poly_kernels ${_strata_poly_upstream_lib}
                                                        ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
     add_test(NAME prefill_q8_gemm_test COMMAND prefill_q8_gemm_test)
     set_tests_properties(prefill_q8_gemm_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
@@ -895,7 +1060,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     target_include_directories(hc_fp8_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                    ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
                                                    ${_strata_gpu_include_directories})
-    target_link_libraries(hc_fp8_test PRIVATE strata_poly_kernels strata_kernels strata_quant
+    target_link_libraries(hc_fp8_test PRIVATE strata_poly_kernels ${_strata_poly_upstream_lib} strata_quant
                                               ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
     add_test(NAME hc_fp8_test COMMAND hc_fp8_test)
     set_tests_properties(hc_fp8_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
@@ -904,7 +1069,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     target_include_directories(wide_mmvq_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                       ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
                                                       ${_strata_gpu_include_directories})
-    target_link_libraries(wide_mmvq_test PRIVATE strata_poly_kernels strata_kernels strata_quant
+    target_link_libraries(wide_mmvq_test PRIVATE strata_poly_kernels ${_strata_poly_upstream_lib} strata_quant
                                                  ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
     add_test(NAME wide_mmvq_test COMMAND wide_mmvq_test)
     set_tests_properties(wide_mmvq_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
@@ -913,7 +1078,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     target_include_directories(moe_mxfp8_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                       ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
                                                       ${_strata_gpu_include_directories})
-    target_link_libraries(moe_mxfp8_test PRIVATE strata_poly_kernels strata_poly_mmq strata_kernels strata_quant
+    target_link_libraries(moe_mxfp8_test PRIVATE strata_poly_kernels strata_poly_mmq ${_strata_poly_upstream_lib} strata_quant
                                                  ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
     add_test(NAME moe_mxfp8_test COMMAND moe_mxfp8_test)
     set_tests_properties(moe_mxfp8_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
@@ -923,7 +1088,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     target_include_directories(multi_seg_batch_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                             ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
                                                             ${_strata_gpu_include_directories})
-    target_link_libraries(multi_seg_batch_test PRIVATE strata_poly_kernels strata_poly_mmq strata_kernels strata_quant
+    target_link_libraries(multi_seg_batch_test PRIVATE strata_poly_kernels strata_poly_mmq ${_strata_poly_upstream_lib} strata_quant
                                                        ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
     add_test(NAME multi_seg_batch_test COMMAND multi_seg_batch_test)
     set_tests_properties(multi_seg_batch_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
@@ -938,7 +1103,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                       src/core/conversation_memory.cpp)
     target_include_directories(split_elastic_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                           ${_strata_gpu_include_directories})
-    target_link_libraries(split_elastic_test PRIVATE strata_poly_kernels strata_poly_mmq strata_kernels strata_spec
+    target_link_libraries(split_elastic_test PRIVATE strata_poly_kernels strata_poly_mmq ${_strata_poly_upstream_lib} strata_spec
                                                      strata_quant ${_strata_gpu_blas_target}
                                                      ${_strata_gpu_runtime_target} ${_strata_poly_driver}
                                                      Threads::Threads)
@@ -983,5 +1148,57 @@ if(STRATA_BUILD_TESTS)
   target_compile_definitions(poly_conversations_test PRIVATE STRATA_POLY_HAVE_DISK_STORE=1)
   target_link_libraries(poly_conversations_test PRIVATE Threads::Threads)
   add_test(NAME poly_conversations_test COMMAND poly_conversations_test)
+endif()
+
+# Opt-in multi-arch compiler parallelism & Ninja GPU compile job pool (all default 0 / disabled).
+set(_strata_poly_gpu_targets
+  strata_poly_kernels
+  strata_poly_mmq
+  strata_poly_mmq_mxfp4
+  strata_poly_nvfp4_x2
+  strata_poly_moe_grouped
+  strata_poly_qwen4_opt
+  strata_poly_qsa_tc_obj
+  strata_poly_fp8_mxfp8_obj
+  strata_gdn_mma
+  strata_poly_upstream_min
+  strata_poly_nvfp4_decode_sm120)
+set(_strata_poly_use_nvcc_threads OFF)
+if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906 AND STRATA_POLY_NVCC_THREADS GREATER 0)
+  if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 11.2)
+    set(_strata_poly_use_nvcc_threads ON)
+  else()
+    message(WARNING "STRATA_POLY_NVCC_THREADS=${STRATA_POLY_NVCC_THREADS} requires nvcc 11.2+; ignoring for CUDA ${CMAKE_CUDA_COMPILER_VERSION}")
+  endif()
+endif()
+set(_strata_poly_use_hip_jobs OFF)
+if(STRATA_ENABLE_HIP AND STRATA_POLY_HIP_PARALLEL_JOBS GREATER 0)
+  set(_strata_poly_use_hip_jobs ON)
+endif()
+set(_strata_poly_use_gpu_pool OFF)
+if(STRATA_POLY_GPU_JOB_POOL GREATER 0 AND CMAKE_GENERATOR MATCHES "Ninja")
+  set(_strata_poly_use_gpu_pool ON)
+  set_property(GLOBAL APPEND PROPERTY JOB_POOLS "strata_poly_gpu=${STRATA_POLY_GPU_JOB_POOL}")
+endif()
+foreach(_t IN LISTS _strata_poly_gpu_targets)
+  if(NOT TARGET ${_t})
+    continue()
+  endif()
+  if(_strata_poly_use_nvcc_threads)
+    target_compile_options(${_t} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--threads=${STRATA_POLY_NVCC_THREADS}>)
+  endif()
+  if(_strata_poly_use_hip_jobs)
+    target_compile_options(${_t} PRIVATE $<$<COMPILE_LANGUAGE:HIP>:-parallel-jobs=${STRATA_POLY_HIP_PARALLEL_JOBS}>)
+  endif()
+  if(_strata_poly_use_gpu_pool)
+    set_target_properties(${_t} PROPERTIES JOB_POOL_COMPILE strata_poly_gpu)
+  endif()
+endforeach()
+
+# Opt-in MSVC /Z7 embedded debug info for Release builds so compiler launchers (ccache/sccache) can cache .obj files
+# without shared vc140.pdb contention; link flags (/DEBUG /OPT:REF /OPT:ICF) stay untouched.
+if(STRATA_POLY_MSVC_Z7 AND MSVC AND CMAKE_BUILD_TYPE STREQUAL "Release")
+  _strata_poly_replace_msvc_zi_in_dir("${CMAKE_CURRENT_SOURCE_DIR}")
+  message(STATUS "strata-poly: MSVC Release /Zi -> /Z7 enabled (STRATA_POLY_MSVC_Z7=ON)")
 endif()
 endmacro()
