@@ -811,7 +811,7 @@ class ReleaseScriptsAndSetupTests(unittest.TestCase):
                 base_env={"Path": "/existing"},
                 runtime_dirs=[Path("/cuda/bin/x64")],
             )
-            self.assertEqual(env["Path"], os.pathsep.join(["/cuda/bin/x64", "/existing"]))
+            self.assertEqual(env["Path"], os.pathsep.join([str(Path("/cuda/bin/x64")), "/existing"]))
             self.assertNotIn("PATH", env)
 
             cmake_mock = mock.Mock()
@@ -852,7 +852,7 @@ class ReleaseScriptsAndSetupTests(unittest.TestCase):
             self.assertEqual(len(smoke_calls), 1)
             self.assertEqual(smoke_calls[0][0][0], str((out / "reused-poly" / "strata-poly.exe").resolve()))
             self.assertEqual(smoke_calls[0][0][1], "--help")
-            self.assertIn("/cuda/bin/x64", smoke_calls[0][1].get("PATH", smoke_calls[0][1].get("Path", "")))
+            self.assertIn(str(Path("/cuda/bin/x64")), smoke_calls[0][1].get("PATH", smoke_calls[0][1].get("Path", "")))
             out_zip = out / "strata-poly-windows-x64-SRC_ENG.zip"
             self.assertTrue(out_zip.is_file())
             with zipfile.ZipFile(out_zip, "r") as zf:
@@ -976,7 +976,7 @@ class ReleaseScriptsAndSetupTests(unittest.TestCase):
                     self.assertEqual(make_poly_release.main([str(out), "--reuse-build"]), 0)
                 self.assertFalse(marker.exists())
                 fp_vcvars = json.loads((out / "build-poly" / pbc.FINGERPRINT_FILE).read_text(encoding="utf-8"))
-                self.assertIn("/vs2022_other/vcvars64.bat", fp_vcvars["compiler_id"])
+                self.assertIn(str(Path("/vs2022_other/vcvars64.bat")), fp_vcvars["compiler_id"])
                 marker.write_bytes(b"obj2")
                 self.assertEqual(make_poly_release.main([str(out), "--reuse-build", "--clean"]), 0)
                 self.assertFalse(marker.exists())
@@ -1063,7 +1063,7 @@ class ReleaseScriptsAndSetupTests(unittest.TestCase):
                 )
                 self.assertFalse(hip_marker.exists())
                 hip_fp = json.loads((out / "build-poly-hip-rdna3" / pbc.FINGERPRINT_FILE).read_text(encoding="utf-8"))
-                self.assertIn("/vs_other/vcvars64.bat", hip_fp["compiler_id"])
+                self.assertIn(str(Path("/vs_other/vcvars64.bat")), hip_fp["compiler_id"])
 
 
 class StaticCmakeInvariantsTests(unittest.TestCase):
