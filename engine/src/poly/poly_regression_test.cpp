@@ -805,6 +805,111 @@ struct StageNextTestAccess {
         return true;
     }
 
+    static bool check_all_cached_resize_preserves_cache(Engine& e, int32_t tok) {
+        if (!e.all_cached()) return false;
+        e.reset();
+        e.eval(&tok, 1, true);
+        std::vector<float> ref(e.logits(), e.logits() + e.n_vocab());
+        const uint8_t* const exp_before = e.exp_;
+        const auto pieces_before = e.arena_.pieces;
+        const size_t budget_before = e.budget_;
+        const int orig_reserve = e.reserve_mib();
+        const int64_t post_mib = (int64_t) (e.post_cache_vram_breakdown().total() >> 20);
+        const int64_t free_before = e.vram_free_mib();
+        const bool roomy = free_before >= 512 + post_mib + 64;
+
+        // Clear slots_table_dirty_ before resize_cache(): the slow path unconditionally sets it to true.
+        e.slots_table_dirty_ = false;
+        e.resize_cache(512);
+        if (!e.all_cached()) return false;
+#if !defined(STRATA_GPU_METAL)
+        const size_t budget_512 = e.budget_;
+        if (roomy) {
+            if (exp_before == nullptr || e.exp_ != exp_before) return false;
+            if (e.slots_table_dirty_) return false;
+            if (e.vmm_ && e.arena_.pieces != pieces_before) return false;
+            if (e.reserve_mib() != 512) return false;
+            if (e.vmm_ && !e.pool_on_ && budget_before > 0) {
+                if (!(budget_512 >= e.arena_.mapped && budget_512 < budget_before)) return false;
+            }
+        }
+#else
+        (void) roomy;
+        (void) exp_before;
+        (void) pieces_before;
+        (void) budget_before;
+#endif
+        e.resize_cache(-1);
+        if (!e.all_cached()) return false;
+#if !defined(STRATA_GPU_METAL)
+        if (roomy) {
+            if (e.exp_ != exp_before) return false;
+            if (e.slots_table_dirty_) return false;
+            if (e.vmm_ && e.arena_.pieces != pieces_before) return false;
+            if (e.reserve_mib() != orig_reserve) return false;
+            if (e.vmm_ && !e.pool_on_ && budget_before > 0) {
+                if (!(e.budget_ >= e.arena_.mapped && e.budget_ > budget_512)) return false;
+            }
+        }
+#else
+        (void) orig_reserve;
+#endif
+        e.reset();
+        e.eval(&tok, 1, true);
+        const float* got = e.logits();
+        for (int i = 0; i < e.n_vocab(); ++i) {
+            if (!(std::fabs(got[i] - ref[(size_t) i]) <= 1e-5f)) return false;
+        }
+        return cudaGetLastError() == cudaSuccess;
+    }
+
+    static bool check_all_cached_skips_swap_ranker(Engine& e, int32_t tok) {
+        if (!e.all_cached() || e.opt_.expert_swaps <= 0) return false;
+        if (e.swap_ != nullptr || e.n_swap_ != 0) return false;
+        e.reset();
+        e.eval(&tok, 1, true);
+        e.follow(1);
+        if (e.swap_ != nullptr || e.n_swap_ != 0 || e.async_rank_misses_ != 0) return false;
+
+        // Simulate an engine that started swaps while partial and later reached all_cached() with empty refill_:
+        // follow(1) must return early without incrementing async_rank_misses_ or dispatching swaps.
+        const int saved_cached = e.cached_;
+        if (saved_cached <= 1) return false;
+        e.cached_ = saved_cached - 1;
+        e.start_swaps();
+        const bool started = (e.swap_ != nullptr && e.n_swap_ > 0);
+        e.cached_ = saved_cached;
+        if (!started || !e.all_cached() || !e.refill_.empty()) return false;
+        const int64_t misses_before = e.async_rank_misses_;
+        const int64_t swaps_before = e.stats_.swapped_experts;
+        e.follow(1);
+        e.follow(1);
+        return e.async_rank_misses_ == misses_before && e.stats_.swapped_experts == swaps_before &&
+               !e.swaps_in_flight() && cudaGetLastError() == cudaSuccess;
+    }
+
+    static bool check_grow_cache_starts_swaps_after_full_evict(Engine& e) {
+        if (!e.all_cached() || e.opt_.expert_swaps <= 0 || e.swap_ != nullptr || e.n_swap_ != 0) return false;
+        if (!e.vmm_ || !e.exp_ || e.arena_.mapped == 0 || e.total_experts() < 2) return true;
+        size_t one_slot = 0;
+        for (const auto& L : e.layers_) {
+            if (L.trade >= 0 && L.slot_bytes > 0) {
+                one_slot = L.slot_bytes;
+                break;
+            }
+        }
+        const size_t full_mapped = e.arena_.mapped;
+        if (one_slot == 0 || full_mapped <= kTail + one_slot + 256) return true;
+        // Evict all experts (cached_ == 0 -> shrink_cache() keeps swap_ == nullptr).
+        e.shrink_cache(full_mapped);
+        if (e.cached_ != 0 || e.swap_ != nullptr || e.n_swap_ != 0) return false;
+        // Leave room for exactly 1 expert in arena_ so grow_cache() refills partially and must start swaps.
+        e.exp_at_ = (full_mapped - kTail - one_slot) & ~size_t(255);
+        const int added = e.grow_cache(full_mapped);
+        return added == 1 && e.cached_ == 1 && !e.all_cached() && e.swap_ != nullptr && e.n_swap_ > 0 &&
+               cudaGetLastError() == cudaSuccess;
+    }
+
     static size_t cold_pool_readers(const Engine& e) { return e.pool_threads_.size(); }
 #ifdef _WIN32
     static bool check_soft_budget(Engine& e) {
@@ -5792,7 +5897,11 @@ int main() {
                "#818: pre-SM80 CUDA keeps Qwen4 default mtp_window=4 and kShape DraftPolicy");
     }
 
-    // Engine::gpu_pci_bus_ids() returns normalized PCI BDF(s) on CUDA/HIP and empty on Metal/SYCL.
+    // 21. Runtime regressions for all_cached() expert cache lifecycle and PCI bus ID reporting:
+    //   21a. all_cached() resize_cache() fast path preserves exp_/handles without unmap/re-upload when reserve is met.
+    //   21b. all_cached() skips start_swaps() and follow() ranker spin (zero async_rank_misses_), and grow_cache()
+    //        lazily starts swaps after a full eviction into a partial cache.
+    //   21c. Engine::gpu_pci_bus_ids() returns normalized PCI BDF(s) on CUDA/HIP and empty on Metal/SYCL.
     {
         const fs::path q4_sn_path = tmp.path / "qwen4_stage_next.gguf";
         if (fs::exists(q4_sn_path)) {
@@ -5807,7 +5916,18 @@ int main() {
             o.draft = false;
             o.gpu_experts = true;
             o.vram_reserve_mib = 256;
+            o.expert_swaps = 4;
             auto eng = Engine::open(o);
+            const int32_t tok = 5;
+            expect(StageNextTestAccess::check_all_cached_resize_preserves_cache(*eng, tok),
+                   "poly: all_cached() resize_cache() preserves exp_/handles/slots_table_dirty_, updates reserve_mib/budget_, and matches logits");
+            expect(StageNextTestAccess::check_all_cached_skips_swap_ranker(*eng, tok),
+                   "poly: all_cached() skips start_swaps() and follow() swap-ranker spin (0 async_rank_misses_)");
+            {
+                auto eng_evict = Engine::open(o);
+                expect(StageNextTestAccess::check_grow_cache_starts_swaps_after_full_evict(*eng_evict),
+                       "poly: grow_cache() lazily starts swaps after full eviction (cached_ == 0) into partial cache");
+            }
             const std::string pci = eng->gpu_pci_bus_ids();
 #if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
             expect(pci.empty(), "poly: gpu_pci_bus_ids() returns empty string on Metal/SYCL");
