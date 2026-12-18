@@ -12,7 +12,12 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from serve import models as registry  # noqa: E402
+from serve import replicas as rp  # noqa: E402
 from serve import server  # noqa: E402
+from serve import split as sp  # noqa: E402
+from serve.model_gate import ModelGate  # noqa: E402
+from serve.test_models import Stopped, install as install_model  # noqa: E402
 from serve.test_server import ByteTokenizer, CTX  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -428,6 +433,548 @@ class EphemeralWarmupTests(unittest.TestCase):
                 self.assertEqual(st, 200, body)
                 self.assertIs(body["strata_pin"]["skipped"], True)
                 self.assertEqual(body["strata_pin"]["reason"], "preempted")
+
+    def _setup_switchable_server(self, *, hold_switch: threading.Event | None = None,
+                                 switch_started: threading.Event | None = None):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        cfg_a = install_model(root, "model-a", "qwen35moe", "model-a.gguf")
+        install_model(root, "model-b", "gemma4", "model-b.gguf")
+        install_model(root, "model-gone", "gemma4", "model-gone.gguf")
+        (root / "model-gone.gguf").unlink()
+        registry._seen.clear()
+
+        tok = ByteTokenizer()
+
+        class _SwitchableEngine(Stopped):
+            def __init__(self, say: str):
+                super().__init__(tok, say)
+                self.info = {"all_cached": 1, "ephemeral_prefill": 1}
+                self.last = {"reused": 0, "prompt_ms": 1.0}
+
+            def generate(self, ids, max_new, sampling, cancel, embeddings=None,
+                         prefill_only=False, ephemeral=False):
+                if prefill_only:
+                    return
+                yield from super().generate(ids, max_new, sampling, cancel, embeddings=embeddings)
+
+        first = _SwitchableEngine("</think>from-a")
+        svc = server.Service(first, tok, server.ChatTemplate(ROOT / "serve/chat_template.jinja"),
+                             model_name="model-a")
+        svc.config_path = str(cfg_a)
+        svc.models_root = root
+        svc.switch_on_request = True
+        started: list[str] = []
+
+        def fake_start_model(cfg, t, lazy=False):
+            started.append(cfg["model_name"])
+            if switch_started is not None:
+                switch_started.set()
+            if hold_switch is not None:
+                hold_switch.wait(5.0)
+            return _SwitchableEngine(f"</think>from-{cfg['model_name']}"), None, {}, None, []
+
+        p_tok = mock.patch.object(server, "load_tokenizer", lambda p: tok)
+        p_start = mock.patch.object(server, "start_model", fake_start_model)
+        p_tok.start()
+        p_start.start()
+        self.addCleanup(p_tok.stop)
+        self.addCleanup(p_start.stop)
+
+        httpd = server.serve(svc, port=0)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+        return svc, first, base, started
+
+    def test_switch_on_request_ephemeral_warmup_for_other_model_skips_without_switching(self):
+        svc, first, base, started = self._setup_switchable_server()
+
+        # Non-streaming ephemeral warmup naming unloaded installed model-b -> skipped model_not_loaded, no switch.
+        st, body = self._post(base, {
+            "model": "model-b",
+            "max_tokens": 1,
+            "messages": [{"role": "system", "content": "Warmup for another installed model."}],
+            "strata_pin": {"name": "room-l2", "resident": "cache", "prefill_only": True},
+        })
+        self.assertEqual(st, 200, body)
+        self.assertIs(body["strata_pin"]["skipped"], True)
+        self.assertEqual(body["strata_pin"]["reason"], "model_not_loaded")
+        self.assertEqual(body["strata_pin"]["resident"], "cache")
+        self.assertEqual(body["usage"], {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+            "prompt_tokens_details": {"cached_tokens": 0},
+        })
+        self.assertEqual(svc.model, "model-a")
+        self.assertTrue(first.running)
+        self.assertEqual(first.stops, 0)
+        self.assertEqual(started, [])
+
+        # Streaming ephemeral warmup naming model-b -> SSE 200 skipped model_not_loaded, no switch.
+        st_s, raw_s, evs_s = self._post_sse(base, {
+            "model": "model-b",
+            "max_tokens": 1,
+            "stream": True,
+            "messages": [{"role": "system", "content": "Streaming warmup for another installed model."}],
+            "strata_pin": {"name": "room-l2", "resident": "cache", "prefill_only": True},
+        })
+        self.assertEqual(st_s, 200)
+        self.assertIn("data: [DONE]", raw_s)
+        pin_ev = next(e["strata_pin"] for e in evs_s if e.get("strata_pin") is not None)
+        self.assertIs(pin_ev["skipped"], True)
+        self.assertEqual(pin_ev["reason"], "model_not_loaded")
+        self.assertEqual(svc.model, "model-a")
+        self.assertTrue(first.running)
+        self.assertEqual(first.stops, 0)
+        self.assertEqual(started, [])
+
+        # Unavailable installed model (requested_model raises ValueError) -> skipped model_not_loaded, no switch.
+        st_g, body_g = self._post(base, {
+            "model": "model-gone",
+            "max_tokens": 1,
+            "messages": [{"role": "system", "content": "Warmup for unavailable model."}],
+            "strata_pin": {"name": "room-l2", "resident": "cache", "prefill_only": True},
+        })
+        self.assertEqual(st_g, 200, body_g)
+        self.assertIs(body_g["strata_pin"]["skipped"], True)
+        self.assertEqual(body_g["strata_pin"]["reason"], "model_not_loaded")
+        self.assertEqual(svc.model, "model-a")
+        self.assertEqual(started, [])
+
+        # Invalid strata_pin payload naming model-b returns HTTP 400 immediately without switching models.
+        st_bad, _ = self._post(base, {
+            "model": "model-b",
+            "max_tokens": 1,
+            "messages": [{"role": "user", "content": "bad pin"}],
+            "strata_pin": {"name": "room-l2", "resident": "cache", "prefill_only": False},
+        })
+        self.assertEqual(st_bad, 400)
+        self.assertEqual(svc.model, "model-a")
+        self.assertEqual(first.stops, 0)
+        self.assertEqual(started, [])
+
+    def test_model_gate_busy_and_switching_skips_ephemeral_warmup_immediately(self):
+        # Unit-check ModelGate.try_use_current directly.
+        loaded = ["a"]
+        gate = ModelGate(lambda: loaded[0])
+        with gate.try_use_current("a") as ok:
+            self.assertTrue(ok)
+            self.assertEqual(gate.users, 1)
+        self.assertEqual(gate.users, 0)
+        with gate.try_use_current("b") as ok:
+            self.assertFalse(ok)
+            self.assertEqual(gate.users, 0)
+        with gate.try_use_current(ModelGate.ANY) as ok:
+            self.assertTrue(ok)
+            self.assertEqual(gate.users, 1)
+        self.assertEqual(gate.users, 0)
+
+        # HTTP integration: both queued switch AND active switch must return skipped="busy" immediately.
+        hold_switch = threading.Event()
+        switch_started = threading.Event()
+        svc, first, base, started = self._setup_switchable_server(
+            hold_switch=hold_switch, switch_started=switch_started,
+        )
+
+        # Hold a lease on model-a so a real model-b request queues behind it in ModelGate._queue.
+        lease_ready = threading.Event()
+        release_lease = threading.Event()
+
+        def hold_a_lease():
+            with svc.use_model("model-a"):
+                lease_ready.set()
+                release_lease.wait(5.0)
+
+        t_hold = threading.Thread(target=hold_a_lease, daemon=True)
+        t_hold.start()
+        self.assertTrue(lease_ready.wait(5.0))
+
+        switch_result: dict = {}
+
+        def run_real_switch():
+            st, body = self._post(base, {
+                "model": "model-b",
+                "max_tokens": 8,
+                "messages": [{"role": "user", "content": "switch to model-b"}],
+            })
+            switch_result["status"] = st
+            switch_result["body"] = body
+
+        t_switch = threading.Thread(target=run_real_switch, daemon=True)
+        t_switch.start()
+        deadline = time.monotonic() + 5.0
+        while not svc.gate._queue and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.assertTrue(svc.gate._queue, "real model-b switch did not enqueue in ModelGate")
+
+        # 1. Queued switch: ephemeral warmup for active model-a returns skipped="busy" immediately.
+        t0 = time.monotonic()
+        st_q, body_q = self._post(base, {
+            "model": "model-a",
+            "max_tokens": 1,
+            "messages": [{"role": "system", "content": "Warmup while switch is queued."}],
+            "strata_pin": {"name": "room-l2", "resident": "cache", "prefill_only": True},
+        })
+        self.assertLess(time.monotonic() - t0, 0.5)
+        self.assertEqual(st_q, 200, body_q)
+        self.assertIs(body_q["strata_pin"]["skipped"], True)
+        self.assertEqual(body_q["strata_pin"]["reason"], "busy")
+        self.assertEqual(started, [])
+
+        # Release model-a lease so the real switch becomes active (and blocks inside start_model).
+        release_lease.set()
+        t_hold.join(timeout=5.0)
+        self.assertTrue(switch_started.wait(5.0), "model-b switch did not become active")
+        self.assertIsNotNone(svc.gate.switching)
+
+        # 2. Active switch: non-streaming & streaming ephemeral warmups return skipped="busy" immediately.
+        t1 = time.monotonic()
+        st_a, body_a = self._post(base, {
+            "model": "model-a",
+            "max_tokens": 1,
+            "messages": [{"role": "system", "content": "Warmup while switch is active."}],
+            "strata_pin": {"name": "room-l2", "resident": "cache", "prefill_only": True},
+        })
+        self.assertLess(time.monotonic() - t1, 0.5)
+        self.assertEqual(st_a, 200, body_a)
+        self.assertIs(body_a["strata_pin"]["skipped"], True)
+        self.assertEqual(body_a["strata_pin"]["reason"], "busy")
+
+        t2 = time.monotonic()
+        st_as, raw_as, evs_as = self._post_sse(base, {
+            "model": "model-a",
+            "max_tokens": 1,
+            "stream": True,
+            "messages": [{"role": "system", "content": "Streaming warmup while switch is active."}],
+            "strata_pin": {"name": "room-l2", "resident": "cache", "prefill_only": True},
+        })
+        self.assertLess(time.monotonic() - t2, 0.5)
+        self.assertEqual(st_as, 200)
+        self.assertIn("data: [DONE]", raw_as)
+        pin_as = next(e["strata_pin"] for e in evs_as if e.get("strata_pin") is not None)
+        self.assertIs(pin_as["skipped"], True)
+        self.assertEqual(pin_as["reason"], "busy")
+
+        # Let the switch complete and verify it succeeded cleanly without delay or stuck leases.
+        hold_switch.set()
+        t_switch.join(timeout=5.0)
+        self.assertFalse(t_switch.is_alive())
+        self.assertEqual(switch_result.get("status"), 200, switch_result)
+        self.assertEqual(svc.model, "model-b")
+        self.assertEqual(svc.gate.users, 0)
+        self.assertIsNone(svc.gate.switching)
+        self.assertEqual(started, ["model-b"])
+
+    def test_replica_and_split_engines_report_unsupported_without_type_error(self):
+        tok = ByteTokenizer()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+
+        class _MockWorker(server.MockEngine):
+            def __init__(self):
+                super().__init__(tok, "</think>ok", max_context=CTX)
+                self.info = {"all_cached": 1, "ephemeral_prefill": 1}
+                self.last = {"reused": 0, "prompt_ms": 1.0}
+                self.batch = 0
+                self.waiting = 0
+                self.unloaded = False
+                self.starting = False
+                self.known_ctx = CTX
+
+            def alive(self) -> bool:
+                return True
+
+        replica_eng = rp.ReplicaEngine([_MockWorker(), _MockWorker()])
+        split_eng = sp.SplitEngine(_MockWorker(), _MockWorker(), work_dir=tmp.name)
+
+        for label, eng in (("ReplicaEngine", replica_eng), ("SplitEngine", split_eng)):
+            with self.subTest(engine=label):
+                svc, base = self._start_http(eng)
+
+                # /v1/status must report ephemeral_non_evicting=False even when workers advertise ephemeral_prefill=1.
+                st_info, status = self._get(base, "/v1/status")
+                self.assertEqual(st_info, 200)
+                self.assertIs(status["all_cached"], True)
+                self.assertIs(status["ephemeral_non_evicting"], False)
+
+                # Direct pin_prefix(resident="cache") skips cleanly with reason="unsupported" (no TypeError).
+                direct = svc.pin_prefix("room-l2", [1, 2, 3, 4], resident="cache")
+                self.assertIs(direct["skipped"], True)
+                self.assertEqual(direct["reason"], "unsupported")
+                self.assertFalse(svc._pin_lock.locked())
+                self.assertFalse(svc.fifo.locked())
+
+                # Non-streaming HTTP handler returns HTTP 200 skipped=True, reason="unsupported".
+                st, body = self._post(base, {
+                    "model": "x",
+                    "max_tokens": 1,
+                    "messages": [{"role": "system", "content": f"Warmup on {label}."}],
+                    "strata_pin": {"name": "room-l2", "resident": "cache", "prefill_only": True},
+                })
+                self.assertEqual(st, 200, body)
+                self.assertIs(body["strata_pin"]["skipped"], True)
+                self.assertEqual(body["strata_pin"]["reason"], "unsupported")
+                self.assertEqual(body["usage"], {
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "total_tokens": 0,
+                    "prompt_tokens_details": {"cached_tokens": 0},
+                })
+                self.assertFalse(svc._pin_lock.locked())
+                self.assertFalse(svc.fifo.locked())
+
+                # Streaming HTTP handler returns HTTP 200 SSE skipped=True, reason="unsupported".
+                st_s, raw_s, evs_s = self._post_sse(base, {
+                    "model": "x",
+                    "max_tokens": 1,
+                    "stream": True,
+                    "messages": [{"role": "system", "content": f"Streaming warmup on {label}."}],
+                    "strata_pin": {"name": "room-l2", "resident": "cache", "prefill_only": True},
+                })
+                self.assertEqual(st_s, 200)
+                self.assertIn("data: [DONE]", raw_s)
+                pin_ev = next(e["strata_pin"] for e in evs_s if e.get("strata_pin") is not None)
+                self.assertIs(pin_ev["skipped"], True)
+                self.assertEqual(pin_ev["reason"], "unsupported")
+                self.assertFalse(svc._pin_lock.locked())
+                self.assertFalse(svc.fifo.locked())
+
+    def test_pin_prefix_cache_preempt_clear_before_close_and_cancel_finish_return_preempted(self):
+        tok = ByteTokenizer()
+
+        # Case 1: pin_preempt triggers loop break and clears BEFORE gen.close() returns (warm_cancel never polled).
+        eng1 = server.MockEngine(tok, "</think>ok", max_context=CTX)
+        eng1.alive = lambda: True
+        eng1.last = {"finish": "stop", "reused": 0, "prompt_ms": 1.0}
+        svc1 = server.Service(eng1, tok, server.ChatTemplate(ROOT / "serve/chat_template.jinja"))
+
+        def gen_clears_on_close(ids, max_new, sampling, cancel, embeddings=None, prefill_only=False, ephemeral=False):
+            try:
+                svc1.pin_preempt.set()
+                yield 0
+            finally:
+                svc1.pin_preempt.clear()
+
+        eng1.generate = gen_clears_on_close
+        res1 = svc1.pin_prefix("room-race", [1, 2, 3, 4], resident="cache")
+        self.assertIs(res1["skipped"], True)
+        self.assertEqual(res1["reason"], "preempted")
+        self.assertEqual(res1["preempted"], 1)
+        self.assertFalse(svc1._pin_lock.locked())
+        self.assertFalse(svc1.fifo.locked())
+
+        # Case 2: engine reports finish="cancel" or incomplete prefill (reused + prompt_read != len(prefix_ids))
+        # without pin_preempt staying set.
+        for last_state in (
+            {"finish": "cancel", "reused": 0, "prompt_ms": 1.0},
+            {"finish": "stop", "reused": 1, "prompt_read": 1, "prompt_ms": 1.0},
+        ):
+            with self.subTest(last=last_state):
+                eng2 = server.MockEngine(tok, "</think>ok", max_context=CTX)
+                eng2.alive = lambda: True
+                eng2.last = dict(last_state)
+                svc2 = server.Service(eng2, tok, server.ChatTemplate(ROOT / "serve/chat_template.jinja"))
+
+                def gen_cancelled(ids, max_new, sampling, cancel, embeddings=None, prefill_only=False, ephemeral=False):
+                    return
+                    yield  # pragma: no cover
+
+                eng2.generate = gen_cancelled
+                res2 = svc2.pin_prefix("room-cancel", [1, 2, 3, 4], resident="cache")
+                self.assertIs(res2["skipped"], True)
+                self.assertEqual(res2["reason"], "preempted")
+                self.assertEqual(res2["preempted"], 1)
+                self.assertFalse(svc2._pin_lock.locked())
+                self.assertFalse(svc2.fifo.locked())
+
+    def test_switch_on_request_ephemeral_skip_bypasses_cross_model_logit_bias_validation(self):
+        svc, first, base, started = self._setup_switchable_server()
+        # Simulate Model A having a tiny vocabulary (100 tokens) while Model B client sends logit_bias for token 99999.
+        svc.tok.tokens = [f"t{i}" for i in range(100)]
+
+        st, body = self._post(base, {
+            "model": "model-b",
+            "max_tokens": 1,
+            "logit_bias": {"99999": 1.0},
+            "messages": [{"role": "system", "content": "Cross-model warmup with Model B logit_bias."}],
+            "strata_pin": {"name": "room-l2", "resident": "cache", "prefill_only": True},
+        })
+        self.assertEqual(st, 200, body)
+        self.assertIs(body["strata_pin"]["skipped"], True)
+        self.assertEqual(body["strata_pin"]["reason"], "model_not_loaded")
+        self.assertEqual(body["model"], "model-b")
+        self.assertEqual(svc.model, "model-a")
+        self.assertEqual(first.stops, 0)
+        self.assertEqual(started, [])
+
+        st_s, raw_s, evs_s = self._post_sse(base, {
+            "model": "model-b",
+            "max_tokens": 1,
+            "stream": True,
+            "logit_bias": {"99999": 1.0},
+            "messages": [{"role": "system", "content": "Streaming cross-model warmup with Model B logit_bias."}],
+            "strata_pin": {"name": "room-l2", "resident": "cache", "prefill_only": True},
+        })
+        self.assertEqual(st_s, 200)
+        self.assertIn("data: [DONE]", raw_s)
+        pin_ev = next(e["strata_pin"] for e in evs_s if e.get("strata_pin") is not None)
+        self.assertIs(pin_ev["skipped"], True)
+        self.assertEqual(pin_ev["reason"], "model_not_loaded")
+        self.assertEqual(started, [])
+
+    def test_replica_engine_with_busy_batch_slot_returns_unsupported_not_busy(self):
+        tok = ByteTokenizer()
+
+        class _BusyBatchWorker(server.MockEngine):
+            def __init__(self):
+                super().__init__(tok, "</think>ok", max_context=CTX)
+                self.info = {"all_cached": 1, "ephemeral_prefill": 1}
+                self.last = {"reused": 0, "prompt_ms": 1.0}
+                self.batch = 1
+                self.slot_busy = [True]
+                self.waiting = 0
+                self.unloaded = False
+                self.starting = False
+                self.known_ctx = CTX
+
+            def alive(self) -> bool:
+                return True
+
+        replica_eng = rp.ReplicaEngine([_BusyBatchWorker(), _BusyBatchWorker()])
+        svc, base = self._start_http(replica_eng)
+
+        direct = svc.pin_prefix("room-l2", [1, 2, 3, 4], resident="cache")
+        self.assertIs(direct["skipped"], True)
+        self.assertEqual(direct["reason"], "unsupported")
+        self.assertFalse(svc._pin_lock.locked())
+        self.assertFalse(svc.fifo.locked())
+
+        st, body = self._post(base, {
+            "model": "x",
+            "max_tokens": 1,
+            "messages": [{"role": "system", "content": "Warmup on busy ReplicaEngine."}],
+            "strata_pin": {"name": "room-l2", "resident": "cache", "prefill_only": True},
+        })
+        self.assertEqual(st, 200, body)
+        self.assertIs(body["strata_pin"]["skipped"], True)
+        self.assertEqual(body["strata_pin"]["reason"], "unsupported")
+        self.assertFalse(svc._pin_lock.locked())
+        self.assertFalse(svc.fifo.locked())
+
+    def test_inflight_ephemeral_warmup_preempted_by_waiting_model_gate_switch(self):
+        svc, first, base, started = self._setup_switchable_server()
+        prefill_started = threading.Event()
+        prefill_canceled = threading.Event()
+
+        def slow_prefill_generate(ids, max_new, sampling, cancel, embeddings=None,
+                                  prefill_only=False, ephemeral=False):
+            if prefill_only:
+                prefill_started.set()
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    if cancel is not None and cancel.is_set():
+                        prefill_canceled.set()
+                        first.last = {"finish": "cancel", "reused": 0, "prompt_ms": 2.0}
+                        return
+                    time.sleep(0.005)
+                first.last = {"finish": "stop", "reused": 0, "prompt_ms": 5000.0}
+                return
+                yield  # pragma: no cover - make this a generator
+            yield from Stopped.generate(first, ids, max_new, sampling, cancel, embeddings=embeddings)
+
+        first.generate = slow_prefill_generate
+
+        warm_result: dict = {}
+
+        def run_warmup():
+            st, body = self._post(base, {
+                "model": "model-a",
+                "max_tokens": 1,
+                "messages": [{"role": "system", "content": "Long Layer-2 warm-up on model-a."}],
+                "strata_pin": {"name": "room-l2-switch", "resident": "cache", "prefill_only": True},
+            })
+            warm_result["status"] = st
+            warm_result["body"] = body
+
+        t_warm = threading.Thread(target=run_warmup, daemon=True)
+        t_warm.start()
+        self.assertTrue(prefill_started.wait(5.0), "ephemeral warmup did not enter prefill")
+        self.assertEqual(svc.gate.users, 1)
+        self.assertFalse(svc.pin_preempt.is_set())
+
+        # Real interactive request for model-b queues in ModelGate without ever setting pin_preempt.
+        t0 = time.monotonic()
+        st_b, body_b = self._post(base, {
+            "model": "model-b",
+            "max_tokens": 8,
+            "messages": [{"role": "user", "content": "Interactive switch to model-b"}],
+        })
+        elapsed_s = time.monotonic() - t0
+        t_warm.join(timeout=5.0)
+
+        self.assertFalse(t_warm.is_alive())
+        self.assertTrue(prefill_canceled.is_set(), "waiting ModelGate switch did not preempt in-flight warmup")
+        self.assertLess(elapsed_s, 1.5, f"switch waited on warmup prefill ({elapsed_s:.3f}s)")
+        self.assertEqual(warm_result.get("status"), 200, warm_result)
+        self.assertIs(warm_result["body"]["strata_pin"]["skipped"], True)
+        self.assertEqual(warm_result["body"]["strata_pin"]["reason"], "preempted")
+        self.assertEqual(st_b, 200, body_b)
+        self.assertEqual(svc.model, "model-b")
+        self.assertEqual(started, ["model-b"])
+        self.assertEqual(svc.gate.users, 0)
+        self.assertFalse(svc.gate.has_waiting_switch)
+
+    def test_try_use_loaded_model_releases_gate_lease_before_yielding_skip(self):
+        tok = ByteTokenizer()
+
+        # Case 1: max_context == 0 and known_ctx == 0 triggers post-acquire "busy" skip.
+        eng_zero_ctx = server.MockEngine(tok, "</think>ok", max_context=0)
+        eng_zero_ctx.alive = lambda: True
+        eng_zero_ctx.known_ctx = 0
+        svc1 = server.Service(eng_zero_ctx, tok, server.ChatTemplate(ROOT / "serve/chat_template.jinja"),
+                              model_name="loaded-model")
+        with svc1.try_use_loaded_model(None) as (ok, reason):
+            self.assertFalse(ok)
+            self.assertEqual(reason, "busy")
+            self.assertEqual(svc1.gate.users, 0, "ModelGate lease must be released before yielding skip")
+        self.assertEqual(svc1.gate.users, 0)
+
+        # Case 2: engine unloads between pre-check and post-acquire check -> "unloaded" skip with users == 0.
+        eng_race = server.MockEngine(tok, "</think>ok", max_context=CTX)
+        eng_race.alive = lambda: True
+        svc2 = server.Service(eng_race, tok, server.ChatTemplate(ROOT / "serve/chat_template.jinja"),
+                              model_name="loaded-model")
+        loaded_calls = [0]
+
+        def flaky_loaded():
+            loaded_calls[0] += 1
+            return loaded_calls[0] == 1
+
+        svc2.loaded = flaky_loaded
+        with svc2.try_use_loaded_model(None) as (ok, reason):
+            self.assertFalse(ok)
+            self.assertEqual(reason, "unloaded")
+            self.assertEqual(svc2.gate.users, 0, "ModelGate lease must be released before yielding unloaded skip")
+        self.assertEqual(svc2.gate.users, 0)
+
+        # HTTP check for Nit 1: when req omits "model" on an ephemeral skip, response falls back to svc.model.
+        httpd = server.serve(svc1, port=0)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+        st, body = self._post(base, {
+            "max_tokens": 1,
+            "messages": [{"role": "system", "content": "Warmup with omitted model name."}],
+            "strata_pin": {"name": "room-l2-empty-model", "resident": "cache", "prefill_only": True},
+        })
+        self.assertEqual(st, 200, body)
+        self.assertIs(body["strata_pin"]["skipped"], True)
+        self.assertEqual(body["strata_pin"]["reason"], "busy")
+        self.assertEqual(body["model"], "loaded-model")
+        self.assertEqual(svc1.gate.users, 0)
 
 
 if __name__ == "__main__":

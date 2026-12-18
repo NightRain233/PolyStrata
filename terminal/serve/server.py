@@ -8848,6 +8848,43 @@ class Service:
         except Cancelled:
             raise ClientGone() from None
 
+    @contextlib.contextmanager
+    def try_use_loaded_model(self, name):
+        """Hold a non-blocking lease on the currently loaded model for an ephemeral cache warm-up.
+
+        Never blocks, enqueues, starts an unloaded model, or triggers a switch_on_request switch.
+        Yields `(True, None)` while a lease is held, or `(False, reason)` when skipped immediately.
+        """
+        if self.gate.switching is not None or getattr(self.engine, "starting", False):
+            yield (False, "busy")
+            return
+        if not self.loaded():
+            yield (False, "unloaded")
+            return
+        try:
+            target = self.requested_model(name)
+        except ValueError:
+            yield (False, "model_not_loaded")
+            return
+        if target is not None and not target["current"]:
+            yield (False, "model_not_loaded")
+            return
+        key = config_key(target["config"]) if target is not None else ModelGate.ANY
+        skip_reason = None
+        with self.gate.try_use_current(key) as acquired:
+            if not acquired:
+                skip_reason = "busy"
+            elif getattr(self.engine, "starting", False):
+                skip_reason = "busy"
+            elif not self.loaded():
+                skip_reason = "unloaded"
+            elif getattr(self.engine, "max_context", 0) <= 0 and getattr(self.engine, "known_ctx", 0) <= 0:
+                skip_reason = "busy"
+            else:
+                yield (True, None)
+                return
+        yield (False, skip_reason)
+
     def counter_for(self, name) -> "Service":
         """#38: the Service that counts a request's tokens (/v1/messages/count_tokens): this one, or - with
         switch_on_request, for a request naming another installed model - one with that model's tokenizer, chat
@@ -11753,13 +11790,18 @@ class Service:
         sys_end = next((i for i, m in enumerate(messages) if m.get("role") not in ("system", "developer")), len(messages))
         head = None
         if anchor:
+            anchor_found = False
             for idx in range(sys_end):
                 content = messages[idx].get("content")
                 if isinstance(content, str):
                     pos = content.find(anchor)
                     if pos >= 0:
+                        anchor_found = True
                         cut_msgs = list(messages[:idx]) + [{**messages[idx], "content": content[:pos] + self.PREFIX_END}]
-                        head = self._head_prefix_ids(cut_msgs, tools, kwargs, strip_inkling_effort=True)
+                        try:
+                            head = self._head_prefix_ids(cut_msgs, tools, kwargs, strip_inkling_effort=True)
+                        except ValueError:
+                            head = None
                         break
                 elif isinstance(content, list):
                     found = False
@@ -11773,11 +11815,18 @@ class Service:
                                 break
                         new_parts.append(part)
                     if found:
+                        anchor_found = True
                         cut_msgs = list(messages[:idx]) + [{**messages[idx], "content": new_parts}]
-                        head = self._head_prefix_ids(cut_msgs, tools, kwargs, strip_inkling_effort=True)
+                        try:
+                            head = self._head_prefix_ids(cut_msgs, tools, kwargs, strip_inkling_effort=True)
+                        except ValueError:
+                            head = None
                         break
-            if head is None:
+            if not anchor_found:
                 print("[strata] strata_pin.anchor not found in system prompt; using full system prefix", flush=True)
+            elif head is None:
+                print("[strata] strata_pin.anchor matched but template rejected system-only split; using full system prefix",
+                      flush=True)
         if head is None:
             if sys_end == 0 and not tools:
                 raise ValueError("strata_pin requires a system prompt or tools prefix")
@@ -11849,12 +11898,12 @@ class Service:
         class _CombinedCancel:
             _fast_poll = True
 
-            def __init__(self, primary, preempt):
-                self._primary, self._preempt = primary, preempt
+            def __init__(self, primary, preempt, gate=None):
+                self._primary, self._preempt, self._gate = primary, preempt, gate
                 self.preempt_seen = False
 
             def is_set(self) -> bool:
-                if self._preempt.is_set():
+                if self._preempt.is_set() or (self._gate is not None and self._gate.has_waiting_switch):
                     self.preempt_seen = True
                     return True
                 return self._primary is not None and self._primary.is_set()
@@ -11878,6 +11927,9 @@ class Service:
                     "reason": reason,
                 }
 
+            if not self._engine_generate_accepts("prefill_only"):
+                return _skipped("unsupported")
+
             with contextlib.ExitStack() as stack:
                 if not self._pin_lock.acquire(blocking=False):
                     return _skipped("busy")
@@ -11886,6 +11938,8 @@ class Service:
                 with self.status_lock:
                     if self.real_requests_pending > 0 or self.pin_preempt.is_set():
                         return _skipped("busy")
+                if self.gate.has_waiting_switch:
+                    return _skipped("busy")
 
                 if not self.fifo.acquire(blocking=False):
                     return _skipped("busy")
@@ -11893,7 +11947,7 @@ class Service:
 
                 if cancel is not None and cancel.is_set():
                     raise QueueCancelled("the client disconnected while waiting to warm prefix")
-                if self.pin_preempt.is_set():
+                if self.pin_preempt.is_set() or self.gate.has_waiting_switch:
                     return _skipped("preempted")
                 if getattr(self.engine, "starting", False):
                     return _skipped("busy")
@@ -11913,7 +11967,7 @@ class Service:
 
                     if cancel is not None and cancel.is_set():
                         raise QueueCancelled("the client disconnected while waiting to warm prefix")
-                    if self.pin_preempt.is_set():
+                    if self.pin_preempt.is_set() or self.gate.has_waiting_switch:
                         return _skipped("preempted")
                 if is_batch:
                     slot_cv = getattr(self.engine, "slot_cv", None)
@@ -11926,7 +11980,7 @@ class Service:
                         return _skipped("busy")
 
                 t0 = time.perf_counter()
-                warm_cancel = _CombinedCancel(cancel, self.pin_preempt)
+                warm_cancel = _CombinedCancel(cancel, self.pin_preempt, gate=self.gate)
                 gen_kw: dict = {"prefill_only": True}
                 if self._engine_generate_accepts("ephemeral"):
                     gen_kw["ephemeral"] = True
@@ -11934,7 +11988,7 @@ class Service:
                 was_preempted = False
                 try:
                     for _ in gen:
-                        if self.pin_preempt.is_set():
+                        if self.pin_preempt.is_set() or self.gate.has_waiting_switch:
                             was_preempted = True
                             break
                         if cancel is not None and cancel.is_set():
@@ -11946,14 +12000,26 @@ class Service:
                 finally:
                     gen.close()
                 last = dict(getattr(self.engine, "last", None) or {})
-                finish = str(last.get("finish") or "")
-                if (was_preempted or warm_cancel.preempt_seen or self.pin_preempt.is_set() or finish == "cancel") and not (cancel is not None and cancel.is_set()):
+                if (was_preempted or warm_cancel.preempt_seen or self.pin_preempt.is_set()
+                        or self.gate.has_waiting_switch) and not (
+                    cancel is not None and cancel.is_set()
+                ):
                     print(f"[strata] strata_pin '{name}' (cache): preempted by interactive request; skipping retry",
                           flush=True)
                     return _skipped("preempted")
                 if cancel is not None and cancel.is_set():
                     raise QueueCancelled("the client disconnected during prefix prefill")
                 reused = int(last.get("reused") or 0)
+                finish = str(last.get("finish") or "")
+                prompt_read = last.get("prompt_read")
+                incomplete_prefill = (
+                    prompt_read is not None
+                    and (reused + int(prompt_read) != len(prefix_ids))
+                )
+                if finish == "cancel" or incomplete_prefill:
+                    print(f"[strata] strata_pin '{name}' (cache): prefill cancelled/incomplete; skipping retry",
+                          flush=True)
+                    return _skipped("preempted")
                 prompt_ms = float(last.get("prompt_ms") or ((time.perf_counter() - t0) * 1000.0))
                 return {
                     "name": name,
@@ -14981,6 +15047,7 @@ def make_handler(svc: Service):
                     except EngineDied as e:
                         self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                     return
+                self._ephemeral_skip = None
                 if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
                     model_err = svc.check_model(req)
                     if model_err is not None:
@@ -14988,13 +15055,19 @@ def make_handler(svc: Service):
                                                              code="model_not_found")
                                    if path == "/v1/responses" else {"error": model_err})
                         return
+                    ephemeral_pin = parse_strata_pin(req) if path == "/v1/chat/completions" else None
                     self.record = svc.begin_request(path, req)
                     # #38: the request holds its model to its end (no switch comes between its prompt and its answer);
                     # with switch_on_request a request naming another installed model loads it first.  Its client is
                     # watched from here (#430 #431, #1999), so a client that leaves while it waits gives up its place.
                     self.cancel = threading.Event()
                     self._watch_client(self.cancel)
-                    self.held.enter_context(svc.use_model(req.get("model"), self.cancel))
+                    if ephemeral_pin is not None and ephemeral_pin["resident"] == "cache":
+                        _, skip_reason = self.held.enter_context(svc.try_use_loaded_model(req.get("model")))
+                        if skip_reason is not None:
+                            self._ephemeral_skip = (skip_reason, ephemeral_pin["name"])
+                    else:
+                        self.held.enter_context(svc.use_model(req.get("model"), self.cancel))
                 if path == "/v1/responses":
                     self._responses(req)
                 elif path.startswith("/slots/"):
@@ -15415,25 +15488,13 @@ def make_handler(svc: Service):
             self.held.enter_context(svc._interactive_preempt())
 
         def _openai(self, req):
-            req = svc.with_shared(req, "openai")
-            if isinstance(req, dict) and any(k in req for k in _GRAMMAR_KEYS):
-                req = {k: v for k, v in req.items() if k not in _GRAMMAR_KEYS}
-            pin_spec = parse_strata_pin(req)
-            bias_api.normalize(req.get("logit_bias"), len(getattr(svc.tok, "tokens", ())) or None)
-            messages, tools, kw = openai_to_messages(req)
-            require_messages(messages)                # an empty conversation is a 400, as OpenAI answers it, not a reply to nothing
-            self._no_local_images(messages)
-            no_tools = tool_choice_of(req.get("tool_choice"))[0] == "none"
-            prompt_tools = tools
-            active_tools = None if no_tools else tools
-            force = svc.force_text(forced_call(req.get("tool_choice"), active_tools))      # a bad value is a 400 before anything is sent
-            messages, validator = prepare_format(req.get("response_format"), messages, with_tools=bool(prompt_tools))
-            if validator is not None and req.get("strata_mcp"):
-                raise ValueError("structured response_format with MCP is not supported")
-            def _pin_prefill_chunks(pin_info):
+            ephemeral_skip = getattr(self, "_ephemeral_skip", None)
+            self._ephemeral_skip = None
+            ephemeral_skip_reason, ephemeral_pin_name = ephemeral_skip if ephemeral_skip is not None else (None, None)
+            def _pin_prefill_chunks(pin_info, model_override=None):
                 cid = "chatcmpl-" + uuid.uuid4().hex[:24]
                 created = int(time.time())
-                model = svc.model_for(req)
+                model = model_override if model_override is not None else svc.model_for(req)
                 if pin_info.get("skipped"):
                     usage = {
                         "prompt_tokens": 0,
@@ -15462,31 +15523,70 @@ def make_handler(svc: Service):
             cancel = self.cancel                             # watched since _post() (#430 #431 #1999)
             use_mcp = False
             constrained_spec = None
+            validator = None
             chunks = None
-            if pin_spec is not None and pin_spec["resident"] == "cache":
-                skip_reason = None
-                if getattr(svc.engine, "starting", False):
-                    skip_reason = "busy"
-                elif not svc.loaded():
-                    skip_reason = "unloaded"
-                elif getattr(svc.engine, "max_context", 0) <= 0 and getattr(svc.engine, "known_ctx", 0) <= 0:
-                    skip_reason = "busy"
-                if skip_reason is not None:
-                    chunks = _pin_prefill_chunks({
-                        "name": pin_spec["name"],
-                        "tokens": 0,
-                        "bytes": 0,
-                        "resident": "cache",
-                        "cached_tokens": 0,
-                        "prompt_tokens": 0,
-                        "prompt_ms": 0.0,
-                        "pin_ms": 0.0,
-                        "preempted": 0,
-                        "skipped": True,
-                        "reason": skip_reason,
-                    })
+            if ephemeral_skip_reason is not None:
+                # Short-circuit before touching unlocked mutable `svc` state (`tok`, `shared`, `engine`, etc.)
+                # when no ModelGate lease is held.
+                raw_model = req.get("model")
+                model_label = raw_model if isinstance(raw_model, str) and raw_model else (svc.model or "")
+                pin_name = ephemeral_pin_name
+                if pin_name is None:
+                    spec = parse_strata_pin(req)
+                    pin_name = spec["name"] if spec is not None else ""
+                chunks = _pin_prefill_chunks({
+                    "name": pin_name,
+                    "tokens": 0,
+                    "bytes": 0,
+                    "resident": "cache",
+                    "cached_tokens": 0,
+                    "prompt_tokens": 0,
+                    "prompt_ms": 0.0,
+                    "pin_ms": 0.0,
+                    "preempted": 0,
+                    "skipped": True,
+                    "reason": ephemeral_skip_reason,
+                }, model_override=model_label)
             else:
-                svc.load()
+                req = svc.with_shared(req, "openai")
+                if isinstance(req, dict) and any(k in req for k in _GRAMMAR_KEYS):
+                    req = {k: v for k, v in req.items() if k not in _GRAMMAR_KEYS}
+                pin_spec = parse_strata_pin(req)
+                bias_api.normalize(req.get("logit_bias"), len(getattr(svc.tok, "tokens", ())) or None)
+                messages, tools, kw = openai_to_messages(req)
+                require_messages(messages)                # an empty conversation is a 400, as OpenAI answers it, not a reply to nothing
+                self._no_local_images(messages)
+                no_tools = tool_choice_of(req.get("tool_choice"))[0] == "none"
+                prompt_tools = tools
+                active_tools = None if no_tools else tools
+                force = svc.force_text(forced_call(req.get("tool_choice"), active_tools))      # a bad value is a 400 before anything is sent
+                messages, validator = prepare_format(req.get("response_format"), messages, with_tools=bool(prompt_tools))
+                if validator is not None and req.get("strata_mcp"):
+                    raise ValueError("structured response_format with MCP is not supported")
+                if pin_spec is not None and pin_spec["resident"] == "cache":
+                    skip_reason = None
+                    if getattr(svc.engine, "starting", False):
+                        skip_reason = "busy"
+                    elif not svc.loaded():
+                        skip_reason = "unloaded"
+                    elif getattr(svc.engine, "max_context", 0) <= 0 and getattr(svc.engine, "known_ctx", 0) <= 0:
+                        skip_reason = "busy"
+                    if skip_reason is not None:
+                        chunks = _pin_prefill_chunks({
+                            "name": pin_spec["name"],
+                            "tokens": 0,
+                            "bytes": 0,
+                            "resident": "cache",
+                            "cached_tokens": 0,
+                            "prompt_tokens": 0,
+                            "prompt_ms": 0.0,
+                            "pin_ms": 0.0,
+                            "preempted": 0,
+                            "skipped": True,
+                            "reason": skip_reason,
+                        })
+                else:
+                    svc.load()
             if chunks is None:
                 limit_new = token_limit(req.get("max_completion_tokens"), "max_completion_tokens")
                 limit_old = token_limit(req.get("max_tokens"), "max_tokens")      # (both checked, whichever is used)
@@ -15584,7 +15684,8 @@ def make_handler(svc: Service):
             fast_ext = _fast_stream()
             plain_meta = None
             if (
-                fast_ext is not None
+                ephemeral_skip_reason is None
+                and fast_ext is not None
                 and _fast_sse_batch_enabled()
                 and (validator is None or constrained_spec is not None)
                 and not use_mcp

@@ -231,8 +231,44 @@ public:
     /// Leaves the engine at the furthest point of `ids` that can be come back to, and returns that position.
     /// When `allow_exact` is true (used only by prefill-only warm-ups that need no next-token logits), an exact
     /// full-length match (`n`) can be resumed directly without rereading the last token.
-    int64_t resume(const std::vector<int32_t>& ids, bool allow_exact = false) {
+    /// When `ephemeral` is true, switching away from `cur()` must keep `cur()` in RAM without evicting any
+    /// protected long conversation (>= kProtectedLongTokens) or spilling to disk; if it cannot, `resume()` leaves
+    /// all state untouched and returns `-1`.
+    int64_t resume(const std::vector<int32_t>& ids, bool allow_exact = false, bool ephemeral = false) {
         std::lock_guard<std::recursive_mutex> lk(m_);
+        struct EphemeralScope {
+            bool& guard;
+            bool& refused;
+            bool prev_guard;
+            bool prev_refused;
+            EphemeralScope(bool& g, bool& r, bool on)
+                : guard(g), refused(r), prev_guard(g), prev_refused(r) {
+                guard = on;
+                refused = false;
+            }
+            ~EphemeralScope() {
+                guard = prev_guard;
+                refused = prev_refused;
+            }
+        } ephemeral_scope{ephemeral_guard_, ephemeral_refused_, ephemeral};
+        const uint64_t prev_clock = clock_;
+        const bool prev_cur_fresh = cur_fresh_;
+        const int64_t prev_turn = turn_;
+        const int64_t prev_prefix = prefix_;
+        const int64_t prev_fork = fork_;
+        const int64_t prev_reused_branch = reused_branch_;
+        std::vector<int64_t> prev_extra_marks;
+        if (ephemeral) prev_extra_marks = extra_marks_;
+        auto abort_ephemeral = [&]() -> int64_t {
+            clock_ = prev_clock;
+            cur_fresh_ = prev_cur_fresh;
+            turn_ = prev_turn;
+            prefix_ = prev_prefix;
+            fork_ = prev_fork;
+            reused_branch_ = prev_reused_branch;
+            extra_marks_ = std::move(prev_extra_marks);
+            return -1;
+        };
         const int64_t n = (int64_t) ids.size();
         turn_ = -1;
         prefix_ = -1;
@@ -260,6 +296,7 @@ public:
                 if (std::find(skip_bcs_ids.begin(), skip_bcs_ids.end(), dm.entry_id) != skip_bcs_ids.end())
                     return 0;
                 const int64_t got = restore_from_disk(dm);
+                if (got < 0) return -1;
                 if (got > 0) return got;
                 skip_bcs_ids.push_back(dm.entry_id);
                 if (failed_after_reset) *failed_after_reset = true;
@@ -307,8 +344,9 @@ public:
             for (size_t i = 0; i < auto_prefixes_.size(); ++i) {
                 if (i < skip_auto.size() && skip_auto[i]) continue;
                 const PinnedEntry& p = auto_prefixes_[i];
-                const int64_t c = common(p.slot.seq, ids);
                 const bool disk_only = p.disk_lazy || (p.cow_id != 0 && !cow_has(p.cow_id));
+                if (ephemeral_guard_ && disk_only) continue;
+                const int64_t c = common(p.slot.seq, ids);
                 const int64_t f = disk_only ? disk_auto_reach(p, c, n, allow_exact)
                                             : marked(p.slot, c, n, allow_exact);
                 if (f > best_auto_far ||
@@ -342,7 +380,8 @@ public:
             }
             if (best_disk < disk_convs_.size() && best_disk_far > best_ram_or_auto) {
 #if STRATA_POLY_HAVE_DISK_STORE
-                if (const int64_t got = try_bcs_disk(best_disk_far); got > 0) return resumed(got);
+                if (const int64_t got = try_bcs_disk(best_disk_far); got < 0) return abort_ephemeral();
+                else if (got > 0) return resumed(got);
 #endif
                 if (disk_convs_[best_disk].pending) {
                     const uint64_t wait_key = disk_convs_[best_disk].key;
@@ -358,6 +397,7 @@ public:
                 }
                 const uint64_t disk_key = disk_convs_[best_disk].key;
                 const DiskConvLoad dr = restore_disk_conv(best_disk, best_disk_far);
+                if (ephemeral_refused_) return abort_ephemeral();
                 if (dr == DiskConvLoad::ok) return resumed(best_disk_far);
                 if (dr == DiskConvLoad::cut) {
                     erase_disk_conv_by_key(disk_key);
@@ -375,11 +415,16 @@ public:
             }
             if (best_auto < auto_prefixes_.size() && best_auto_far > best_far) {
 #if STRATA_POLY_HAVE_DISK_STORE
-                if (const int64_t got = try_bcs_disk(best_auto_far); got > 0) return resumed(got);
+                if (const int64_t got = try_bcs_disk(best_auto_far); got < 0) return abort_ephemeral();
+                else if (got > 0) return resumed(got);
 #endif
                 const bool disk_only = auto_prefixes_[best_auto].disk_lazy ||
                     (auto_prefixes_[best_auto].cow_id != 0 && !cow_has(auto_prefixes_[best_auto].cow_id));
                 if (disk_only) {
+                    if (ephemeral_guard_) {
+                        if (best_auto < skip_auto.size()) skip_auto[best_auto] = true;
+                        continue;
+                    }
                     size_t idx = best_auto;
                     const DiskPrefixLoad hr = hydrate_disk_auto_prefix(idx);
                     if (hr == DiskPrefixLoad::corrupt) {
@@ -402,10 +447,13 @@ public:
                         continue;
                     }
                 }
-                auto_prefixes_[best_auto].stamp = clock_;
                 const uint64_t cid = auto_prefixes_[best_auto].cow_id;
                 const int64_t got = from_pinned(auto_prefixes_[best_auto].slot, best_auto_far, " (shared prefix)", cid);
-                if (got > 0 || cid == 0) return resumed(got);
+                if (got < 0) return abort_ephemeral();
+                if (got > 0 || cid == 0) {
+                    auto_prefixes_[best_auto].stamp = clock_;
+                    return resumed(got);
+                }
                 // The CoW mount failed: a disk-backed entry is read from its file in this same request, another
                 // one is dropped.
                 if (!auto_prefixes_[best_auto].disk_path.empty()) {
@@ -419,11 +467,13 @@ public:
             }
             if (best_pin < pinned_.size() && best_far > at) {
 #if STRATA_POLY_HAVE_DISK_STORE
-                if (const int64_t got = try_bcs_disk(best_far); got > 0) return resumed(got);
+                if (const int64_t got = try_bcs_disk(best_far); got < 0) return abort_ephemeral();
+                else if (got > 0) return resumed(got);
 #endif
                 if (pinned_[best_pin].disk_lazy) {
                     bool erase_corrupt = false;
                     const DiskConvLoad dr = restore_disk_pin(best_pin, best_far, &erase_corrupt);
+                    if (ephemeral_refused_) return abort_ephemeral();
                     if (dr == DiskConvLoad::ok) {
                         cur_fresh_ = true;
                         if (best_auto < auto_prefixes_.size() && best_auto_far == best_far && best_far > 0)
@@ -444,17 +494,19 @@ public:
                     }
                     continue;
                 }
+                const int64_t got = from_pinned(pinned_[best_pin].slot, best_far);
+                if (got < 0) return abort_ephemeral();
                 pinned_[best_pin].stamp = clock_;
                 if (best_auto < auto_prefixes_.size() && best_auto_far == best_far && best_far > 0)
                     auto_prefixes_[best_auto].stamp = clock_;
-                return resumed(from_pinned(pinned_[best_pin].slot, best_far));
+                return resumed(got);
             }
-            if (best_pin < pinned_.size() && best_far == at && at > 0) pinned_[best_pin].stamp = clock_;
-            if (best_auto < auto_prefixes_.size() && best_auto_far == at && at > 0) auto_prefixes_[best_auto].stamp = clock_;
 #if STRATA_POLY_HAVE_DISK_STORE
             {
                 bool bcs_reset = false;
-                if (const int64_t got = try_bcs_disk(at, &bcs_reset); got > 0) return resumed(got);
+                const int64_t got = try_bcs_disk(at, &bcs_reset);
+                if (got < 0) return abort_ephemeral();
+                if (got > 0) return resumed(got);
                 if (bcs_reset) {
                     // The failed restore already cleared slots_[cur_] and reset
                     // the engine, so falling through would return a stale `at`
@@ -468,11 +520,23 @@ public:
 #endif
             if (at == 0) {
                 // nothing kept starts like this
-                if (!cur().seq.empty() && park(slots_.size(), nullptr, true)) cur_ = take(cur_);
+                if (!cur().seq.empty()) {
+                    if (park(slots_.size(), nullptr, true)) cur_ = take(cur_);
+                    else if (ephemeral_refused_) return abort_ephemeral();
+                }
                 slots_[cur_] = Slot{};
                 cur_fresh_ = true;
                 e_.reset();
             } else if (best != cur_ || at < len(cur())) {
+                if (best != cur_ && ephemeral_guard_ && !slots_[best].ephemeral) {
+                    Slot src = slots_[best];
+                    const int64_t got = from_pinned(src, at, " (branched)");
+                    if (got < 0) return abort_ephemeral();
+                    if (best_pin < pinned_.size() && best_far == at && at > 0) pinned_[best_pin].stamp = clock_;
+                    if (best_auto < auto_prefixes_.size() && best_auto_far == at && at > 0)
+                        auto_prefixes_[best_auto].stamp = clock_;
+                    return resumed(got);
+                }
                 constexpr int64_t kLinearTurnTailMax = 128;
                 const Slot& target = slots_[best];
                 const bool base_turn_tail = o_.radix_prefix && target.last_turn > 0 && at == target.last_turn &&
@@ -488,17 +552,65 @@ public:
                 const bool shared_opener_role_conflict =
                     base_turn_tail && same == at + 1 && at + 1 < len(target) && at + 1 < n && !hdr_match;
                 const bool same_turn_tail = base_turn_tail && !shared_opener_role_conflict;
-                const bool linear_continue = same >= target.prompt || same_turn_tail;
+                const bool linear_continue =
+                    (ephemeral_guard_ && !target.ephemeral) ? false : (same >= target.prompt || same_turn_tail);
                 if (o_.radix_prefix && !linear_continue) reused_branch_ = at;
                 const bool full_live = (best == cur_);
-                if (!full_live) enter(best, at);
+                if (!full_live && !enter(best, at)) return abort_ephemeral();
                 // The conversation is left at `at`.  If the prompt the client sent for it went on from there, the
                 // client may send that again, so the conversation is parked and this one goes on in a copy.
-                if (linear_continue || !branch(at, full_live)) cut(cur(), at);
+                if (linear_continue) {
+                    cut(cur(), at);
+                } else if (!branch(at, full_live)) {
+                    if (ephemeral_refused_) return abort_ephemeral();
+                    cut(cur(), at);
+                    if (ephemeral_guard_) cur_fresh_ = true;
+                } else if (ephemeral_guard_) {
+                    cur_fresh_ = true;
+                }
                 cur().adopted_tail = false;
                 cur().turn_prompt_end = -1;
                 e_.load_state(state_at(cur(), at), at);
+            } else if (ephemeral_guard_ && best == cur_ && !cur().ephemeral && at == len(cur())) {
+                if (n == len(cur())) {
+                    // Exact full-length hit on a live non-ephemeral conversation: leave cur_ completely read-only,
+                    // and keep cur_fresh_ = false so mark_cur_ephemeral(true) never demotes cur_.
+                    clock_ = prev_clock;
+                    cur_fresh_ = false;
+                    turn_ = prev_turn;
+                    prefix_ = prev_prefix;
+                    fork_ = prev_fork;
+                    reused_branch_ = prev_reused_branch;
+                    extra_marks_ = std::move(prev_extra_marks);
+                    return at;
+                }
+                // Extending past a live non-ephemeral cur() during an ephemeral warm-up must never mutate cur()
+                // in-place (cancel/rewind or appended tokens would corrupt or wipe it). Branch into a fresh slot
+                // (or park/reset when cur() has no checkpoints, e.g. after adopt()).
+                const int64_t branch_at = marked(cur(), at, n, /*allow_exact=*/true);
+                if (branch_at == 0) {
+                    if (!cur().seq.empty()) {
+                        if (park(slots_.size(), nullptr, true)) cur_ = take(cur_);
+                        else if (ephemeral_refused_) return abort_ephemeral();
+                    }
+                    slots_[cur_] = Slot{};
+                    cur_fresh_ = true;
+                    e_.reset();
+                    at = 0;
+                } else {
+                    if (!branch(branch_at, /*full_live=*/true)) {
+                        if (ephemeral_refused_) return abort_ephemeral();
+                        cut(cur(), branch_at);
+                    }
+                    cur_fresh_ = true;
+                    cur().adopted_tail = false;
+                    cur().turn_prompt_end = -1;
+                    e_.load_state(state_at(cur(), branch_at), branch_at);
+                    at = branch_at;
+                }
             }
+            if (best_pin < pinned_.size() && best_far == at && at > 0) pinned_[best_pin].stamp = clock_;
+            if (best_auto < auto_prefixes_.size() && best_auto_far == at && at > 0) auto_prefixes_[best_auto].stamp = clock_;
             cur().expected_turn = -1;
             cur().incomplete = false;
             cur().explicit_prefix_reported = false;
@@ -720,88 +832,9 @@ public:
         std::lock_guard<std::recursive_mutex> lk(m_);
         if (!v) {
             cur().ephemeral = false;
+            cur_fresh_ = false;
         } else if (cur_fresh_ || cur().seq.empty()) {
             cur().ephemeral = true;
-        }
-    }
-
-    /// True if switching away from cur() for an ephemeral warm-up will keep cur() in RAM and avoid
-    /// evicting any protected long conversation (>= 8192 tokens) from the RAM cache.
-    bool can_park_cur_without_eviction() const {
-        std::lock_guard<std::recursive_mutex> lk(m_);
-        constexpr int64_t kProtectedLongTokens = 8192;
-        const Slot& s = cur();
-        if (s.seq.empty() || s.ephemeral || cur_exact_pinned_locked()) return true;
-        if (o_.park_mib < 1 || o_.park_slots < 1 || s.marks.empty() || s.marks.back().pos < o_.park_min)
-            return len(s) < kProtectedLongTokens;
-        const int64_t end = s.marks.back().pos;
-        bool use_disk = false;
-#if STRATA_POLY_HAVE_DISK_STORE
-        use_disk = (disk_ && disk_->enabled());
-#endif
-        std::vector<Rows> cur_rows = s.rows;
-        while (!cur_rows.empty() && cur_rows.back().first >= end) cur_rows.pop_back();
-        if (!cur_rows.empty())
-            cur_rows.back().keep = std::min(cur_rows.back().keep, end - cur_rows.back().first);
-#if STRATA_POLY_HAVE_DISK_STORE
-        if (use_disk && !cur_rows.empty()) {
-            const Rows& last = cur_rows.back();
-            const std::vector<uint8_t> will_drop = compute_eager_drop_mask(slots_.size());
-            if (last.first % kDiskBlockCells == 0 && last.count < kDiskBlockCells &&
-                end >= last.first + kDiskBlockCells &&
-                !blob_shared_with_kept(last.blob.get(), slots_.size(), will_drop)) {
-                cur_rows.pop_back();
-            }
-        }
-#endif
-        const int64_t from = cur_rows.empty() ? 0 : cur_rows.back().first + cur_rows.back().keep;
-        const size_t extra = from < end ? (size_t) (end - from) * e_.row_bytes() : 0;
-        if (extra > 0 && o_.admit && !o_.admit(extra)) return false;
-
-        Slot sim_cur_marks;
-        const std::vector<Checkpoint>* cur_marks = &s.marks;
-        if (o_.park_checkpoints >= 2 && s.marks.size() > 1) {
-            sim_cur_marks.marks = s.marks;
-            sim_cur_marks.last_turn = (s.last_turn <= end) ? s.last_turn : -1;
-            sim_cur_marks.last_prefix = (s.last_prefix <= end) ? s.last_prefix : -1;
-            sim_cur_marks.last_fork = (s.last_fork <= end) ? s.last_fork : -1;
-            trim_marks_for_park(sim_cur_marks);
-            cur_marks = &sim_cur_marks.marks;
-        }
-
-        const size_t budget = (size_t) o_.park_mib << 20;
-        std::vector<bool> dropped(slots_.size(), false);
-        auto sim_held = [&]() -> Held {
-            Held h;
-            std::vector<const Blob*> seen;
-            for (size_t i = 0; i < slots_.size(); ++i) {
-                if (dropped[i]) continue;
-                const Slot& sl = slots_[i];
-                if (sl.seq.empty()) continue;
-                ++h.count;
-                const std::vector<Checkpoint>& marks = (i == cur_) ? *cur_marks : sl.marks;
-                const std::vector<Rows>& rows = (i == cur_) ? cur_rows : sl.rows;
-                for (const Checkpoint& m : marks) seen.push_back(m.state.get());
-                for (const Rows& r : rows) seen.push_back(r.blob.get());
-            }
-            std::sort(seen.begin(), seen.end());
-            seen.erase(std::unique(seen.begin(), seen.end()), seen.end());
-            for (const Blob* b : seen)
-                if (b && !is_pinned_blob(b) && !is_auto_prefix_blob(b)) h.bytes += b->bytes();
-            return h;
-        };
-        for (;;) {
-            const Held h = sim_held();
-            if (extra <= budget && h.bytes <= budget - extra && h.count <= (size_t) o_.park_slots) return true;
-            size_t out = slots_.size();
-            for (size_t i = 0; i < slots_.size(); ++i) {
-                if (i != cur_ && !dropped[i] && !slots_[i].seq.empty() &&
-                    (out == slots_.size() || slots_[i].stamp < slots_[out].stamp))
-                    out = i;
-            }
-            if (out == slots_.size()) return false;
-            if (len(slots_[out]) >= kProtectedLongTokens) return false;
-            dropped[out] = true;
         }
     }
 
@@ -2670,8 +2703,11 @@ private:
             if (!buf) return Restored::memory;
 
             // Header, tokens, and checkpoints are validated and allocated before touching the engine.
+            if (!cur().seq.empty()) {
+                if (park(slots_.size(), nullptr, true)) cur_ = take(cur_);
+                else if (ephemeral_refused_) return Restored::memory;
+            }
             engine_mutated = true;
-            if (!cur().seq.empty() && park(slots_.size(), nullptr, true)) cur_ = take(cur_);
             slots_[cur_] = Slot{};
             e_.reset();
             struct SlotRollback {
@@ -2938,7 +2974,10 @@ private:
     int64_t from_pinned(const Slot& p, int64_t at, const char* note = " (pinned)", uint64_t cow_id = 0) {
         const Clock::time_point t0 = Clock::now();
         if (cow_id != 0) {
-            if (!cur().seq.empty() && park(slots_.size(), nullptr, true)) cur_ = take(cur_);
+            if (!cur().seq.empty()) {
+                if (park(slots_.size(), nullptr, true)) cur_ = take(cur_);
+                else if (ephemeral_refused_) return -1;
+            }
             if (!cow_mount(cow_id, at)) {
                 slots_[cur_] = Slot{};
                 e_.reset();
@@ -2962,7 +3001,10 @@ private:
             have = p.rows[k].first + std::min(p.rows[k].keep, cur().rows[k].keep);
             if (p.rows[k].keep != cur().rows[k].keep) break;
         }
-        if (!cur().seq.empty() && park(slots_.size(), nullptr, true)) cur_ = take(cur_);
+        if (!cur().seq.empty()) {
+            if (park(slots_.size(), nullptr, true)) cur_ = take(cur_);
+            else if (ephemeral_refused_) return -1;
+        }
         Slot c;
         c.seq.assign(p.seq.begin(), p.seq.begin() + (std::ptrdiff_t) at);
         c.prompt = at;
@@ -3631,8 +3673,8 @@ private:
         if (idx >= disk_convs_.size() || !o_.load_disk_conv) return DiskConvLoad::corrupt;
         const Clock::time_point t0 = Clock::now();
         // Bump stamp and copy metadata into locals BEFORE callback so Pass-2 park() cannot invalidate references
-        // or LRU-evict this entry.
-        disk_convs_[idx].stamp = clock_;
+        // or LRU-evict this entry. Under ephemeral_guard_, park() never spills to disk and stamp updates on ok below.
+        if (!ephemeral_guard_) disk_convs_[idx].stamp = clock_;
         const uint64_t entry_key = disk_convs_[idx].key;
         const std::string path = disk_convs_[idx].disk_path;
         const std::vector<int32_t> expected_seq = disk_convs_[idx].seq;
@@ -3663,7 +3705,10 @@ private:
             // Rethrow engine exceptions from park() directly so production load_disk_conv never triggers
             // forget_saved() on an innocent disk entry before restore_disk_conv rethrows park_err.
             try {
-                if (!cur().seq.empty() && park(slots_.size(), nullptr, true)) cur_ = take(cur_);
+                if (!cur().seq.empty()) {
+                    if (park(slots_.size(), nullptr, true)) cur_ = take(cur_);
+                    else if (ephemeral_refused_) return DiskConvLoad::memory;
+                }
             } catch (...) {
                 park_err = std::current_exception();
                 throw;
@@ -4317,21 +4362,23 @@ private:
         std::vector<const Blob*> charged_blobs;
         for (StagedEviction& ev : staged) {
             if (ev.slot.seq.empty()) continue;
-            try {
-                std::vector<int64_t> req_marks;
-                (void) victim_is_redundant(ev.slot, ev.tier, &req_marks);
-                const std::vector<int64_t>* req_ptr = req_marks.empty() ? nullptr : &req_marks;
+            if (!ephemeral_guard_) {
+                try {
+                    std::vector<int64_t> req_marks;
+                    (void) victim_is_redundant(ev.slot, ev.tier, &req_marks);
+                    const std::vector<int64_t>* req_ptr = req_marks.empty() ? nullptr : &req_marks;
 #if STRATA_POLY_HAVE_DISK_STORE
-                if (disk_ && disk_->enabled()) {
-                    spill_slot_to_disk_async(ev.slot, ev.index, req_ptr);
-                } else
+                    if (disk_ && disk_->enabled()) {
+                        spill_slot_to_disk_async(ev.slot, ev.index, req_ptr);
+                    } else
 #endif
-                if (o_.spill_disk_conv) {
-                    (void) spill_slot_to_disk_impl(ev.slot, slots_.size(), /*sync_heap=*/false,
-                                                   /*nonblocking_io=*/false, &charged_blobs, req_ptr);
+                    if (o_.spill_disk_conv) {
+                        (void) spill_slot_to_disk_impl(ev.slot, slots_.size(), /*sync_heap=*/false,
+                                                       /*nonblocking_io=*/false, &charged_blobs, req_ptr);
+                    }
+                } catch (...) {
+                    // Best-effort secondary disk tier: keep finalizing remaining victims and preserve cur_.
                 }
-            } catch (...) {
-                // Best-effort secondary disk tier: keep finalizing remaining victims and preserve cur_.
             }
             ev.slot = Slot{};
             ++evictions_;
@@ -4369,21 +4416,27 @@ private:
             if (h.bytes + extra <= budget && h.count - leaving <= (size_t) o_.park_slots) break;
             const EvictionVictim out = pick_eviction_victim(keep);
             if (out.index == slots_.size()) return false;
+            if (ephemeral_guard_ && len(slots_[out.index]) >= kProtectedLongTokens) {
+                ephemeral_refused_ = true;
+                return false;
+            }
             staged.push_back({out.index, out.tier, std::move(slots_[out.index])});
             slots_[out.index] = Slot{};
         }
         return true;
     }
 
-    // True when cur() is already wholly covered by an explicit pinned prefix (so parking it would only waste a slot).
+    // True when cur() is already wholly covered by an in-RAM explicit pinned prefix with a restorable checkpoint
+    // at `len(cur())` (so parking it would only waste a slot).
     bool cur_exact_pinned_locked() const {
         const Slot& s = cur();
         const int64_t n = len(s);
         if (n < 1) return false;
         for (const PinnedEntry& p : pinned_) {
-            if (p.disk_lazy && (p.disk_path.empty() || !has_disk_pin_loader())) continue;
-            if (len(p.slot) >= n && std::equal(s.seq.begin(), s.seq.end(), p.slot.seq.begin())) {
-                if (len(p.slot) == n || has_mark(p.slot, n) || len(p.slot) - n <= 1) return true;
+            if (p.disk_lazy) continue;
+            if (len(p.slot) >= n && has_mark(p.slot, n) &&
+                std::equal(s.seq.begin(), s.seq.end(), p.slot.seq.begin())) {
+                return true;
             }
         }
         return false;
@@ -4398,7 +4451,13 @@ private:
 #if STRATA_POLY_HAVE_DISK_STORE
         if (disk_ && disk_->enabled()) return park_with_disk(keep, pre_trim_marks, allow_disk_fallback);
 #endif
-        if (o_.park_mib < 1 || o_.park_slots < 1 || s.marks.empty() || s.marks.back().pos < o_.park_min) return false;
+        const bool ram_eligible =
+            (o_.park_mib >= 1 && o_.park_slots >= 1 && !s.marks.empty() && s.marks.back().pos >= o_.park_min);
+        if (!ram_eligible) {
+            if (ephemeral_guard_ && len(s) >= kProtectedLongTokens) ephemeral_refused_ = true;
+            return false;
+        }
+        if (ephemeral_guard_) allow_disk_fallback = false;
         const Clock::time_point t0 = Clock::now();
         const int64_t end = s.marks.back().pos;
         MarksRollbackGuard marks_guard{s};
@@ -4411,12 +4470,6 @@ private:
         bool prep_failed = false;
         auto try_ram_park = [&](std::vector<Rows> base_rows) -> bool {
             const int64_t from = base_rows.empty() ? 0 : base_rows.back().first + base_rows.back().keep;
-            if constexpr (detail::HasPrepareSaveRows<E>::value) {
-                if (from < end && !e_.prepare_save_rows(end)) {
-                    prep_failed = true;
-                    return false;
-                }
-            }
             RowsRollbackGuard rows_guard{s};
             rows_guard.arm(std::move(s.rows));
             s.rows = std::move(base_rows);
@@ -4430,6 +4483,14 @@ private:
                 return false;
             }
             if (b) {
+                if constexpr (detail::HasPrepareSaveRows<E>::value) {
+                    if (!e_.prepare_save_rows(end)) {
+                        prep_failed = true;
+                        evict_guard.restore();
+                        rows_guard.restore();
+                        return false;
+                    }
+                }
                 e_.save_rows(from, end - from, b->data());
                 s.rows.push_back({b, from, end - from, end - from});
             }
@@ -4439,7 +4500,8 @@ private:
                 return false;
             }
             // Compute drop mask BEFORE committing guards so no throwing allocation runs after commit().
-            const std::vector<uint8_t> drop_mask = compute_eager_drop_mask(keep);
+            const std::vector<uint8_t> drop_mask =
+                ephemeral_guard_ ? std::vector<uint8_t>{} : compute_eager_drop_mask(keep);
             cut(s, end);
             rows_guard.commit();
             evict_guard.commit();
@@ -4456,8 +4518,17 @@ private:
         if (!ok && !prep_failed) ok = try_ram_park(s.rows);
         if (!ok) {
             marks_guard.restore();
-            if (!prep_failed && allow_disk_fallback && o_.spill_disk_conv_direct)
-                (void) spill_current_to_disk_sync(s, end);
+            if (ephemeral_guard_) {
+                ephemeral_refused_ = true;
+                return false;
+            }
+            if (!prep_failed && allow_disk_fallback && o_.spill_disk_conv_direct) {
+                bool disk_prep_ok = true;
+                if constexpr (detail::HasPrepareSaveRows<E>::value) {
+                    if (saved(s) < end && e_.row_bytes() > 0 && !e_.prepare_save_rows(end)) disk_prep_ok = false;
+                }
+                if (disk_prep_ok) (void) spill_current_to_disk_sync(s, end);
+            }
             say("skipped", end, t0, slots_.size());
             return false;
         }
@@ -4488,7 +4559,7 @@ private:
 
     // Slot i takes the engine, with its rows before `need` back in the caches.  The conversation that leaves is
     // parked if it can be.  Rows that both have from the same blob are in the caches already.
-    void enter(size_t i, int64_t need) {
+    bool enter(size_t i, int64_t need) {
         const Clock::time_point t0 = Clock::now();
         const Slot& in = slots_[i];
         int64_t have = 0;
@@ -4496,13 +4567,21 @@ private:
             have = in.rows[k].first + std::min(in.rows[k].keep, cur().rows[k].keep);
             if (in.rows[k].keep != cur().rows[k].keep) break;
         }
-        if (cur().seq.empty() || !park(i, nullptr, true)) slots_[cur_] = Slot{};
+        if (!cur().seq.empty()) {
+            if (!park(i, nullptr, true)) {
+                if (ephemeral_refused_) return false;
+                slots_[cur_] = Slot{};
+            }
+        } else {
+            slots_[cur_] = Slot{};
+        }
         for (const Rows& r : in.rows) {
             const int64_t a = std::max(r.first, have), b = std::min(r.first + r.keep, need);
             if (a < b) e_.load_rows(r.blob->data(), r.first, r.count, a, b - a);
         }
         cur_ = i;
         say("restored", need, t0, slots_.size());
+        return true;
     }
 
     // Parks the current conversation whole and goes on at `at` in a copy of its start, which shares what is
@@ -4778,11 +4857,17 @@ private:
     bool park_with_disk(size_t keep, std::vector<Checkpoint>* pre_trim_marks = nullptr,
                         bool allow_disk_fallback = false) {
         Slot& s = cur();
-        if (s.marks.empty()) return false;
+        if (s.marks.empty()) {
+            if (ephemeral_guard_ && len(s) >= kProtectedLongTokens) ephemeral_refused_ = true;
+            return false;
+        }
         const int64_t end = s.marks.back().pos;
         const bool ram_eligible = (o_.park_mib >= 1 && o_.park_slots >= 1 && end >= o_.park_min);
-        const bool disk_eligible = (allow_disk_fallback && end >= o_.disk_min_tokens);
-        if (!ram_eligible && !disk_eligible) return false;
+        const bool disk_eligible = (!ephemeral_guard_ && allow_disk_fallback && end >= o_.disk_min_tokens);
+        if (!ram_eligible && !disk_eligible) {
+            if (ephemeral_guard_ && len(s) >= kProtectedLongTokens) ephemeral_refused_ = true;
+            return false;
+        }
 
         const Clock::time_point t0 = Clock::now();
 
@@ -4801,7 +4886,8 @@ private:
             std::vector<Rows> aligned_rows = s.rows;
             if (allow_disk_fallback && !aligned_rows.empty()) {
                 const Rows& last = aligned_rows.back();
-                const std::vector<uint8_t> will_drop = compute_eager_drop_mask(keep);
+                const std::vector<uint8_t> will_drop =
+                    ephemeral_guard_ ? std::vector<uint8_t>(slots_.size(), 0) : compute_eager_drop_mask(keep);
                 if (last.first % kDiskBlockCells == 0 && last.count < kDiskBlockCells &&
                     end >= last.first + kDiskBlockCells &&
                     !blob_shared_with_kept(last.blob.get(), keep, will_drop)) {
@@ -4811,12 +4897,6 @@ private:
 
             auto try_disk_ram_park = [&](std::vector<Rows> base_rows) -> bool {
                 const int64_t from = base_rows.empty() ? 0 : base_rows.back().first + base_rows.back().keep;
-                if constexpr (detail::HasPrepareSaveRows<E>::value) {
-                    if (from < end && !e_.prepare_save_rows(end)) {
-                        prep_failed = true;
-                        return false;
-                    }
-                }
                 RowsRollbackGuard rows_guard{s};
                 rows_guard.arm(std::move(s.rows));
                 s.rows = std::move(base_rows);
@@ -4839,9 +4919,19 @@ private:
                         rows_guard.restore();
                         return false;
                     }
-                    e_.save_rows(pos, chunk, b->data());
                     added.push_back({b, pos, chunk, chunk});
                     pos += chunk;
+                }
+                if (!added.empty()) {
+                    if constexpr (detail::HasPrepareSaveRows<E>::value) {
+                        if (!e_.prepare_save_rows(end)) {
+                            prep_failed = true;
+                            evict_guard.restore();
+                            rows_guard.restore();
+                            return false;
+                        }
+                    }
+                    for (const Rows& r : added) e_.save_rows(r.first, r.count, r.blob->data());
                 }
                 s.rows.reserve(s.rows.size() + added.size());
                 for (Rows& r : added) s.rows.push_back(std::move(r));
@@ -4851,7 +4941,8 @@ private:
                     return false;
                 }
                 // Compute drop mask BEFORE committing guards so no throwing allocation runs after commit().
-                const std::vector<uint8_t> drop_mask = compute_eager_drop_mask(keep);
+                const std::vector<uint8_t> drop_mask =
+                    ephemeral_guard_ ? std::vector<uint8_t>{} : compute_eager_drop_mask(keep);
                 cut(s, end);
                 rows_guard.commit();
                 evict_guard.commit();
@@ -4861,7 +4952,7 @@ private:
             };
 
             bool ok = false;
-            if (allow_disk_fallback) {
+            if (!ephemeral_guard_ && allow_disk_fallback) {
                 std::vector<Rows> compacted;
                 if (build_compacted_rows(aligned_rows, keep, compacted)) ok = try_disk_ram_park(std::move(compacted));
             }
@@ -4876,6 +4967,10 @@ private:
                 return true;
             }
             marks_guard.restore();
+            if (ephemeral_guard_) {
+                ephemeral_refused_ = true;
+                return false;
+            }
         }
 
         // RAM refused (or park_mib == 0 / admit() returned false): overflow straight to disk (Basalt ff4268e3)!
@@ -5401,8 +5496,12 @@ private:
 
     int64_t restore_from_disk(const DiskMatch& dm) {
         const Clock::time_point t0 = Clock::now();
-        disk_->touch(dm);
-        if (!cur().seq.empty() && park(slots_.size(), nullptr, true)) cur_ = take(cur_);
+        if (!ephemeral_guard_) disk_->touch(dm);
+        if (!cur().seq.empty()) {
+            if (park(slots_.size(), nullptr, true)) cur_ = take(cur_);
+            else if (ephemeral_refused_) return -1;
+        }
+        if (ephemeral_guard_) disk_->touch(dm);
         slots_[cur_] = Slot{};
         e_.reset();
 
@@ -5476,8 +5575,11 @@ private:
     std::vector<PinnedEntry> pinned_;   // named & anonymous pinned prefixes beside them, never pushed out by chats
     std::vector<PinnedEntry> auto_prefixes_;   // Spill-backed auto-captured shared prefixes, LRU-managed independently
     std::vector<DiskConvEntry> disk_convs_;    // Dehydrated disk-backed parked conversations (metadata only in RAM)
+    static constexpr int64_t kProtectedLongTokens = 8192;
     size_t cur_ = 0;
     bool cur_fresh_ = false;                // true only when the latest resume() created a fresh cur_ slot
+    bool ephemeral_guard_ = false;          // true during resume(..., /*ephemeral=*/true)
+    bool ephemeral_refused_ = false;        // set when ephemeral_guard_ refuses an eviction/drop/spill
     uint64_t clock_ = 0;
     uint64_t next_lineage_ = 0;
     size_t evictions_ = 0;
