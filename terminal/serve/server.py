@@ -10770,12 +10770,21 @@ class Service:
         )
 
     def _engine_supports_ephemeral_prefill(self) -> bool:
-        """True when the engine advertises `ephemeral_prefill=1` and its `generate()` accepts `prefill_only` + `ephemeral`."""
+        """True when the loaded engine advertises `ephemeral_prefill=1` and its `generate()` accepts `prefill_only` + `ephemeral`."""
+        if not self.loaded():
+            return False
         eng_info = getattr(self.engine, "info", None) or {}
         return (
             eng_info.get("ephemeral_prefill") in (1, True, "1")
             and self._engine_generate_accepts("prefill_only", "ephemeral")
         )
+
+    def _engine_supports_ephemeral_transactional(self) -> bool:
+        """True when the loaded engine and server jointly guarantee transactional non-evicting ephemeral warm-up."""
+        if not self._engine_supports_ephemeral_prefill():
+            return False
+        eng_info = getattr(self.engine, "info", None) or {}
+        return eng_info.get("ephemeral_transactional") in (1, True, "1")
 
     def v1_status(self) -> dict:
         """GET /v1/status: what this server is and does, for a client that would rather ask than guess (a front-end
@@ -10810,6 +10819,7 @@ class Service:
             "engine": eng_info.get("version"),
             "all_cached": None if raw_all_cached is None else raw_all_cached in (1, True, "1"),
             "ephemeral_non_evicting": self._engine_supports_ephemeral_prefill(),
+            "ephemeral_transactional": self._engine_supports_ephemeral_transactional(),
             "started": int(self.started_at), "uptime_s": int(time.time() - self.started_at),
             "cache_max_tokens": ctx,
             "context": {"native": ctx, "max_positions": ctx},

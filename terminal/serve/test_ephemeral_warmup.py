@@ -294,13 +294,15 @@ class EphemeralWarmupTests(unittest.TestCase):
 
     def test_v1_status_reports_all_cached_and_ephemeral_non_evicting(self):
         cases = [
-            ("all_cached=1 ephemeral_prefill=1 engine=0.1.66", True, True),
-            ("expert_slots=0 experts=0 all_cached=1 ephemeral_prefill=1 engine=0.1.66", True, True),
-            ("all_cached=0 ephemeral_prefill=1 engine=0.1.66", False, True),
-            ("all_cached=1 engine=0.1.65", True, False),
-            ("engine=0.1.64", None, False),
+            ("all_cached=1 ephemeral_prefill=1 ephemeral_transactional=1 engine=0.1.66", True, True, True),
+            ("expert_slots=0 experts=0 all_cached=1 ephemeral_prefill=1 ephemeral_transactional=1 engine=0.1.66", True, True, True),
+            ("all_cached=1 ephemeral_prefill=1 engine=0.1.66", True, True, False),
+            ("all_cached=0 ephemeral_prefill=1 engine=0.1.66", False, True, False),
+            ("all_cached=1 ephemeral_transactional=1 engine=0.1.66", True, False, False),
+            ("all_cached=1 engine=0.1.65", True, False, False),
+            ("engine=0.1.64", None, False, False),
         ]
-        for info_str, want_cached, want_eph in cases:
+        for info_str, want_cached, want_eph, want_tx in cases:
             with self.subTest(info=info_str):
                 eng, _, _ = self._spawn_engine(info=info_str)
                 _, base = self._start_http(eng)
@@ -308,19 +310,22 @@ class EphemeralWarmupTests(unittest.TestCase):
                 self.assertEqual(st, 200)
                 self.assertIs(status["all_cached"], want_cached)
                 self.assertIs(status["ephemeral_non_evicting"], want_eph)
+                self.assertIs(status["ephemeral_transactional"], want_tx)
 
-        # Unloaded / missing info engine reports unknown all_cached as None and ephemeral_non_evicting as False.
+        # Unloaded / missing info engine reports unknown all_cached as None and ephemeral flags as False.
         tok = ByteTokenizer()
         mock_eng = server.MockEngine(tok, "</think>ok", max_context=CTX)
         svc = server.Service(mock_eng, tok, server.ChatTemplate(ROOT / "serve/chat_template.jinja"))
         status_none = svc.v1_status()
         self.assertIsNone(status_none["all_cached"])
         self.assertIs(status_none["ephemeral_non_evicting"], False)
+        self.assertIs(status_none["ephemeral_transactional"], False)
 
         mock_eng.info = {}
         status_empty = svc.v1_status()
         self.assertIsNone(status_empty["all_cached"])
         self.assertIs(status_empty["ephemeral_non_evicting"], False)
+        self.assertIs(status_empty["ephemeral_transactional"], False)
 
         for raw_val, want in (
             (None, None),
@@ -338,12 +343,12 @@ class EphemeralWarmupTests(unittest.TestCase):
     def test_v1_status_wrapper_forwarding_info_without_ephemeral_generate_reports_false(self):
         tok = ByteTokenizer()
 
-        # Wrapper like ReplicaPool / SplitEngine forwarding info={"ephemeral_prefill": 1, "all_cached": 1}
+        # Wrapper like ReplicaPool / SplitEngine forwarding info={"ephemeral_prefill": 1, "ephemeral_transactional": 1, "all_cached": 1}
         # while its generate() does not accept prefill_only or ephemeral.
         class _WrapperNoPrefill(server.MockEngine):
             def __init__(self):
                 super().__init__(tok, "</think>ok", max_context=CTX)
-                self.info = {"all_cached": 1, "ephemeral_prefill": 1}
+                self.info = {"all_cached": 1, "ephemeral_prefill": 1, "ephemeral_transactional": 1}
 
             def generate(self, ids, max_new, sampling, cancel, embeddings=None):
                 return super().generate(ids, max_new, sampling, cancel, embeddings=embeddings)
@@ -352,7 +357,7 @@ class EphemeralWarmupTests(unittest.TestCase):
         class _WrapperPrefillOnly(server.MockEngine):
             def __init__(self):
                 super().__init__(tok, "</think>ok", max_context=CTX)
-                self.info = {"all_cached": 1, "ephemeral_prefill": 1}
+                self.info = {"all_cached": 1, "ephemeral_prefill": 1, "ephemeral_transactional": 1}
 
             def generate(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False):
                 return super().generate(ids, max_new, sampling, cancel, embeddings=embeddings)
@@ -364,6 +369,7 @@ class EphemeralWarmupTests(unittest.TestCase):
                 self.assertEqual(st, 200)
                 self.assertIs(status["all_cached"], True)
                 self.assertIs(status["ephemeral_non_evicting"], False)
+                self.assertIs(status["ephemeral_transactional"], False)
 
     def test_fast_poll_cancel_sends_stop_promptly_and_keeps_engine_in_step(self):
         eng, log_file, started_file = self._spawn_engine(
@@ -693,7 +699,7 @@ class EphemeralWarmupTests(unittest.TestCase):
         class _MockWorker(server.MockEngine):
             def __init__(self):
                 super().__init__(tok, "</think>ok", max_context=CTX)
-                self.info = {"all_cached": 1, "ephemeral_prefill": 1}
+                self.info = {"all_cached": 1, "ephemeral_prefill": 1, "ephemeral_transactional": 1}
                 self.last = {"reused": 0, "prompt_ms": 1.0}
                 self.batch = 0
                 self.waiting = 0
@@ -711,11 +717,12 @@ class EphemeralWarmupTests(unittest.TestCase):
             with self.subTest(engine=label):
                 svc, base = self._start_http(eng)
 
-                # /v1/status must report ephemeral_non_evicting=False even when workers advertise ephemeral_prefill=1.
+                # /v1/status must report ephemeral flags False even when workers advertise ephemeral_prefill=1 and ephemeral_transactional=1.
                 st_info, status = self._get(base, "/v1/status")
                 self.assertEqual(st_info, 200)
                 self.assertIs(status["all_cached"], True)
                 self.assertIs(status["ephemeral_non_evicting"], False)
+                self.assertIs(status["ephemeral_transactional"], False)
 
                 # Direct pin_prefix(resident="cache") skips cleanly with reason="unsupported" (no TypeError).
                 direct = svc.pin_prefix("room-l2", [1, 2, 3, 4], resident="cache")
@@ -1155,6 +1162,94 @@ class EphemeralWarmupTests(unittest.TestCase):
         self.assertEqual(st, 400, body)
         self.assertIn("strata_pin.anchor matched but chat template rejected system-only prefix split",
                       body["error"]["message"])
+
+    def test_ephemeral_transactional_mixed_version_and_unloaded_matrix(self):
+        # 1. poly.16-style binary (ephemeral_prefill=1 only) + new server ->
+        #    ephemeral_non_evicting=True, ephemeral_transactional=False.
+        eng_p16, _, _ = self._spawn_engine(
+            info="context=4096 expert_slots=128 experts=128 all_cached=1 grammar=1 grammar_tool=1 "
+                 "stage_fit=1 moe_agg=1 ephemeral_prefill=1 engine=0.1.66"
+        )
+        self.assertEqual(eng_p16.info.get("ephemeral_prefill"), 1)
+        self.assertNotIn("ephemeral_transactional", eng_p16.info)
+        _, base_p16 = self._start_http(eng_p16)
+        st16, status16 = self._get(base_p16, "/v1/status")
+        self.assertEqual(st16, 200)
+        self.assertIs(status16["loaded"], True)
+        self.assertIs(status16["ephemeral_non_evicting"], True)
+        self.assertIs(status16["ephemeral_transactional"], False)
+
+        # 2. poly.17-style binary (ephemeral_prefill=1 ephemeral_transactional=1) + new server ->
+        #    both INFO fields parsed as int(1), ephemeral_non_evicting=True, ephemeral_transactional=True.
+        eng_p17, log_p17, _ = self._spawn_engine(
+            info="context=4096 expert_slots=128 experts=128 all_cached=1 grammar=1 grammar_tool=1 "
+                 "stage_fit=1 moe_agg=1 ephemeral_prefill=1 ephemeral_transactional=1 engine=0.1.66"
+        )
+        self.assertEqual(eng_p17.info.get("ephemeral_prefill"), 1)
+        self.assertEqual(eng_p17.info.get("ephemeral_transactional"), 1)
+        svc_p17, base_p17 = self._start_http(eng_p17)
+        st17, status17 = self._get(base_p17, "/v1/status")
+        self.assertEqual(st17, 200)
+        self.assertIs(status17["loaded"], True)
+        self.assertIs(status17["ephemeral_non_evicting"], True)
+        self.assertIs(status17["ephemeral_transactional"], True)
+
+        # Warm-up on the poly.17-style binary still emits prefill=1 ephemeral=1 cleanly.
+        st_warm, body_warm = self._post(base_p17, {
+            "model": "x",
+            "max_tokens": 1,
+            "messages": [{"role": "system", "content": "poly.17 transactional warmup."}],
+            "strata_pin": {"name": "room-l2-p17", "resident": "cache", "prefill_only": True},
+        })
+        self.assertEqual(st_warm, 200, body_warm)
+        self.assertIs(body_warm["strata_pin"]["skipped"], False)
+        gen_lines = [ln for ln in log_p17.read_text(encoding="utf-8").splitlines() if ln.startswith("GEN ")]
+        self.assertEqual(len(gen_lines), 1)
+        self.assertIn(" prefill=1 ", gen_lines[0])
+        self.assertIn(" ephemeral=1 ", gen_lines[0])
+
+        # 3. Unloading a previously loaded poly.17 engine must flip ephemeral_transactional to False
+        #    (even though StrataEngine retains its parsed info dict across unload).
+        eng_p17.unload()
+        self.assertEqual(eng_p17.info.get("ephemeral_transactional"), 1)
+        st_unloaded, status_unloaded = self._get(base_p17, "/v1/status")
+        self.assertEqual(st_unloaded, 200)
+        self.assertIs(status_unloaded["loaded"], False)
+        self.assertIs(status_unloaded["ephemeral_non_evicting"], False)
+        self.assertIs(status_unloaded["ephemeral_transactional"], False)
+
+        # 4. Lazy-unloaded StrataEngine (never spawned) also reports ephemeral_transactional=False.
+        eng_lazy = server.StrataEngine("strata-poly", [], lazy=True)
+        self.addCleanup(eng_lazy.close)
+        _, base_lazy = self._start_http(eng_lazy)
+        st_lazy, status_lazy = self._get(base_lazy, "/v1/status")
+        self.assertEqual(st_lazy, 200)
+        self.assertIs(status_lazy["loaded"], False)
+        self.assertIs(status_lazy["ephemeral_non_evicting"], False)
+        self.assertIs(status_lazy["ephemeral_transactional"], False)
+
+        # 5. Unloaded MockEngine carrying ephemeral_transactional=1 reports False.
+        tok = ByteTokenizer()
+        mock_unloaded = server.MockEngine(tok, "</think>ok", max_context=CTX)
+        mock_unloaded.info = {"all_cached": 1, "ephemeral_prefill": 1, "ephemeral_transactional": 1}
+        mock_unloaded.alive = lambda: False
+        svc_mock_unloaded = server.Service(
+            mock_unloaded, tok, server.ChatTemplate(ROOT / "serve/chat_template.jinja"),
+        )
+        st_mu = svc_mock_unloaded.v1_status()
+        self.assertIs(st_mu["loaded"], False)
+        self.assertIs(st_mu["ephemeral_non_evicting"], False)
+        self.assertIs(st_mu["ephemeral_transactional"], False)
+
+        # 6. Mixed contract: new poly.17 binary + old poly.16 server behavior:
+        #    an old server parses the poly.17 INFO line without error (retaining ephemeral_prefill=1
+        #    and ignoring unknown ephemeral_transactional=1) and omits "ephemeral_transactional"
+        #    from /v1/status so callers checking status.get("ephemeral_transactional") is True fail closed.
+        poly16_status_view = {k: v for k, v in status17.items() if k != "ephemeral_transactional"}
+        self.assertIs(poly16_status_view["ephemeral_non_evicting"], True)
+        self.assertIs(poly16_status_view.get("ephemeral_transactional") is True, False)
+        self.assertIs(status16.get("ephemeral_transactional") is True, False)
+        self.assertIs(status17.get("ephemeral_transactional") is True, True)
 
 
 if __name__ == "__main__":
