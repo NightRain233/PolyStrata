@@ -351,7 +351,8 @@ def step_cmake(ctx):
     jobs = max(1, ctx.jobs) if ctx.jobs is not None else default_build_jobs(env)
     t = ctx.timeout("cmake-cpu")
     t0 = time.time()
-    for label, cmd in (("configure", [cmake, "--preset", "cpu-check", "-B", build]),
+    configure_cmd = [cmake, "--preset", "cpu-check", "-B", build, *("-D" + d for d in ctx.cmake_defines)]
+    for label, cmd in (("configure", configure_cmd),
                        ("build", [cmake, "--build", build, "--parallel", str(jobs)])):
         rc, _ = run_cmd(cmd, ENGINE, env, max(30, t - (time.time() - t0)), log)
         if rc is None or rc != 0:
@@ -521,10 +522,12 @@ STEP_FUNCS = {
 
 
 class Ctx:
-    def __init__(self, scratch, scale, jobs=None, shard=None, retry_flakes=0, retry_flakes_max_failed=3):
+    def __init__(self, scratch, scale, jobs=None, shard=None, retry_flakes=0, retry_flakes_max_failed=3,
+                 cmake_defines=()):
         self.scratch, self.scale, self.jobs, self.shard = scratch, scale, jobs, shard
         self.retry_flakes = retry_flakes
         self.retry_flakes_max_failed = retry_flakes_max_failed
+        self.cmake_defines = tuple(cmake_defines or ())
 
     def timeout(self, name):
         return int(TIMEOUTS[name] * self.scale)
@@ -565,11 +568,17 @@ def main(argv=None):
                     help="serially retry up to N times when at most --retry-flakes-max-failed tests fail (default: 0)")
     ap.add_argument("--retry-flakes-max-failed", type=int, default=3,
                     help="maximum number of unique failed tests eligible for --retry-flakes (default: 3)")
+    ap.add_argument("--cmake-define", action="append", default=[], metavar="KEY=VALUE",
+                    help="extra -DKEY=VALUE passed to cmake configure (repeatable, opt-in)")
     a = ap.parse_args(argv)
     if a.retry_flakes < 0:
         ap.error("--retry-flakes must be >= 0")
     if a.retry_flakes_max_failed < 1:
         ap.error("--retry-flakes-max-failed must be >= 1")
+    for d in a.cmake_define:
+        key, sep, _ = d.partition("=")
+        if not sep or not key or key.startswith("-") or any(c.isspace() for c in key):
+            ap.error("--cmake-define wants KEY=VALUE (got %r)" % (d,))
     if a.list:
         for s in STEPS:
             print("%-15s timeout %ds" % (s, TIMEOUTS[s]))
@@ -586,7 +595,8 @@ def main(argv=None):
         if not m or not 1 <= int(m.group(1)) <= int(m.group(2)):
             ap.error("--shard wants I/N with 1 <= I <= N, for example 2/4")
         shard = (int(m.group(1)), int(m.group(2)))
-    ctx = Ctx(scratch, a.timeout_scale, a.jobs, shard, a.retry_flakes, a.retry_flakes_max_failed)
+    ctx = Ctx(scratch, a.timeout_scale, a.jobs, shard, a.retry_flakes, a.retry_flakes_max_failed,
+              cmake_defines=a.cmake_define)
     results = []
     print("tools/check: %s, python %s, scratch %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), sys.version.split()[0], scratch.dir), flush=True)
     try:

@@ -1,4 +1,4 @@
-"""Unit tests for tools/check: worker defaults (CI vs local vs explicit --jobs), xdist dispatch mode, fallback without xdist, JUnit parsing, and controlled serial flake retry.
+"""Unit tests for tools/check: worker defaults (CI vs local vs explicit --jobs), xdist dispatch mode, fallback without xdist, JUnit parsing, controlled serial flake retry, --cmake-define, and --shard partitioning.
 
     python -m pytest tools/test_check.py      (python tools/check --only py-tools runs it)
 """
@@ -761,6 +761,198 @@ class FlakeRetryCliAndOutput(unittest.TestCase):
         tbl = CHK.table([failed_res])
         self.assertIn("boom", tbl)
         self.assertNotIn("passed on serial retry", tbl)
+
+
+class CmakeDefineAndShard(unittest.TestCase):
+    def _run_cmake_capture(self, cmake_defines=None):
+        calls = []
+        ok_xml = _junit_xml([("poly_spill_test", "poly_spill_test", "pass")])
+
+        def fake_which(name, path=None):
+            if name in ("cmake", "ninja", "ctest", "c++", "g++", "clang++", "cl"):
+                return "/usr/bin/" + name
+            return None
+
+        def fake_run(cmd, cwd, env, timeout, logfile, shell=False):
+            calls.append(list(cmd))
+            if "--output-junit" in cmd:
+                junit_path = cmd[cmd.index("--output-junit") + 1]
+                Path(junit_path).write_text(ok_xml, encoding="utf-8")
+            with open(logfile, "ab") as lf:
+                lf.write(b"-- strata tests: 1 cpu\n")
+            return 0, 0.1
+
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = CHK.Scratch(tmp, keep=True)
+            build = scratch.path("build-cpu-check")
+            if cmake_defines is None:
+                ctx = CHK.Ctx(scratch, 1.0, jobs=4)
+            else:
+                ctx = CHK.Ctx(scratch, 1.0, jobs=4, cmake_defines=cmake_defines)
+            with mock.patch.object(CHK.shutil, "which", fake_which), \
+                    mock.patch.object(CHK, "run_cmd", fake_run):
+                res = CHK.step_cmake(ctx)
+        return res, calls, build, ctx.cmake_defines
+
+    def test_step_cmake_default_defines_keeps_exact_configure_command(self):
+        res, calls, build, defines = self._run_cmake_capture(cmake_defines=None)
+        self.assertEqual(defines, ())
+        self.assertEqual(res.status, "passed")
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[0], ["/usr/bin/cmake", "--preset", "cpu-check", "-B", build])
+        self.assertFalse(any(arg.startswith("-D") for arg in calls[0]))
+
+    def test_step_cmake_appends_cmake_defines_to_configure_only(self):
+        defs = ("STRATA_POLY_MSVC_Z7=ON", "CMAKE_CXX_COMPILER_LAUNCHER=ccache")
+        res, calls, build, stored = self._run_cmake_capture(cmake_defines=defs)
+        self.assertEqual(stored, defs)
+        self.assertEqual(res.status, "passed")
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(
+            calls[0],
+            [
+                "/usr/bin/cmake",
+                "--preset",
+                "cpu-check",
+                "-B",
+                build,
+                "-DSTRATA_POLY_MSVC_Z7=ON",
+                "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache",
+            ],
+        )
+        # Build and ctest commands must never receive -D configure defines
+        for later_cmd in (calls[1], calls[2]):
+            self.assertFalse(any(arg.startswith("-D") for arg in later_cmd), later_cmd)
+
+    def test_cli_parses_repeatable_cmake_define_and_forwards_to_ctx(self):
+        seen = []
+
+        def fake_cmake(ctx):
+            seen.append(ctx.cmake_defines)
+            r = CHK.Result("cmake-cpu")
+            r.status = "passed"
+            r.passed = 1
+            return r
+
+        buf = io.StringIO()
+        with mock.patch.dict(CHK.STEP_FUNCS, {"cmake-cpu": fake_cmake}), \
+                contextlib.redirect_stdout(buf):
+            rc_default = CHK.main(["--only", "cmake-cpu"])
+            rc_multi = CHK.main([
+                "--only", "cmake-cpu",
+                "--cmake-define", "FOO=a=b",
+                "--cmake-define", r"CMAKE_CXX_COMPILER_LAUNCHER=C:\tools\ccache.exe",
+                "--cmake-define=STRATA_POLY_MSVC_Z7=ON",
+            ])
+        self.assertEqual(rc_default, 0)
+        self.assertEqual(rc_multi, 0)
+        self.assertEqual(
+            seen,
+            [
+                (),
+                ("FOO=a=b", r"CMAKE_CXX_COMPILER_LAUNCHER=C:\tools\ccache.exe", "STRATA_POLY_MSVC_Z7=ON"),
+            ],
+        )
+
+    def test_cli_rejects_invalid_cmake_define_in_process_and_subprocess(self):
+        bad_values = ("NO_EQUALS", "=VALUE", "-DFOO=BAR", "BAD KEY=1")
+        check_script = str(ROOT / "tools" / "check")
+        for bad in bad_values:
+            # Test both --cmake-define=VAL (always reaches explicit validation, including -DFOO=BAR)
+            # and --cmake-define VAL.
+            for argv in (["--cmake-define=" + bad], ["--cmake-define", bad]):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    with self.assertRaises(SystemExit) as cm:
+                        CHK.main(argv)
+                self.assertEqual(cm.exception.code, 2, argv)
+                self.assertIn("--cmake-define", err.getvalue(), argv)
+
+                proc = subprocess.run([sys.executable, check_script, *argv], capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 2, (argv, proc.stderr))
+
+    def test_py_tests_two_way_shard_partitions_real_tree_disjointly_without_snapshot(self):
+        ignore_arg = "--ignore=" + os.path.join(CHK.ROOT, "terminal", "tests", "snapshot")
+        captured = {}
+
+        for shard_idx in (1, 2):
+            def fake_run(cmd, cwd, env, timeout, logfile, shell=False, _idx=shard_idx):
+                i = cmd.index(ignore_arg)
+                captured[_idx] = list(cmd[i + 1:])
+                junit_path = _find_arg_value(cmd, "--junitxml=")
+                Path(junit_path).write_text(_junit_xml([("m", "test_ok", "pass")]), encoding="utf-8")
+                return 0, 0.1
+
+            with tempfile.TemporaryDirectory() as tmp:
+                scratch = CHK.Scratch(tmp, keep=True)
+                ctx = CHK.Ctx(scratch, 1.0, jobs=4, shard=(shard_idx, 2))
+                with mock.patch.object(CHK, "have_module", lambda mod: mod in ("pytest", "xdist")), \
+                        mock.patch.object(CHK, "run_cmd", fake_run):
+                    res = CHK.STEP_FUNCS["py-tests"](ctx)
+            self.assertEqual(res.status, "passed")
+
+        shard1 = [os.path.normpath(p) for p in captured[1]]
+        shard2 = [os.path.normpath(p) for p in captured[2]]
+        self.assertGreater(len(shard1), 0)
+        self.assertGreater(len(shard2), 0)
+        self.assertEqual(len(shard1), len(set(shard1)))
+        self.assertEqual(len(shard2), len(set(shard2)))
+        self.assertEqual(shard1, sorted(shard1))
+        self.assertEqual(shard2, sorted(shard2))
+        self.assertEqual(set(shard1) & set(shard2), set())
+
+        tests_root = ROOT / "terminal" / "tests"
+        snapshot_dir = os.path.normpath(str(tests_root / "snapshot"))
+        snapshot_prefix = snapshot_dir + os.sep
+        for path in shard1 + shard2:
+            self.assertFalse(path.startswith(snapshot_prefix), path)
+
+        expected = []
+        for p in tests_root.rglob("*.py"):
+            rel = p.relative_to(tests_root)
+            if any(part.startswith(".") for part in rel.parts):
+                continue
+            if not (p.name.startswith("test_") or p.name.endswith("_test.py")):
+                continue
+            norm = os.path.normpath(str(p))
+            if norm.startswith(snapshot_prefix):
+                continue
+            expected.append(norm)
+        expected = sorted(set(expected))
+
+        self.assertGreaterEqual(len(expected), 300)
+        self.assertEqual(set(shard1) | set(shard2), set(expected))
+        self.assertEqual(sorted(shard1 + shard2), expected)
+
+    def test_check_workflow_structure_sanity(self):
+        wf_path = ROOT / ".github" / "workflows" / "check.yml"
+        text = wf_path.read_text(encoding="utf-8")
+        # YAML forbids tabs anywhere in leading indentation
+        for lineno, line in enumerate(text.splitlines(), 1):
+            leading = line[:len(line) - len(line.lstrip(" \t"))]
+            self.assertNotIn("\t", leading, f"tab indent on line {lineno}")
+        for needle in (
+            "max-parallel: 2",
+            "shard: '1/2'",
+            "shard: '2/2'",
+            "STRATA_POLY_MSVC_Z7=ON",
+            "CMAKE_C_COMPILER_LAUNCHER=ccache",
+            "CMAKE_CXX_COMPILER_LAUNCHER=ccache",
+            "ccache-cpu-linux-v1-${{ steps.ccache.outputs.env_id }}-",
+            "ccache-cpu-win-v1-${{ steps.ccache.outputs.env_id }}-",
+        ):
+            self.assertIn(needle, text)
+        try:
+            import yaml  # type: ignore
+        except ImportError:
+            yaml = None
+        if yaml is not None:
+            data = yaml.safe_load(text)
+            win = data["jobs"]["windows"]
+            self.assertEqual(win["strategy"]["max-parallel"], 2)
+            inc = win["strategy"]["matrix"]["include"]
+            self.assertEqual([(e["only"], e.get("shard")) for e in inc[:2]], [("py-tests", "1/2"), ("py-tests", "2/2")])
+            self.assertEqual({e["only"] for e in inc}, {"py-tests", "py-serve", "py-tools", "cmake-cpu"})
 
 
 if __name__ == "__main__":
