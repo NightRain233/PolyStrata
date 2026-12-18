@@ -882,6 +882,9 @@ public:
     int reserve_mib() const { return reserve_mib_; }
     int64_t vram_free_mib() const;
     int64_t vram_used_mib() const;
+    /// Normalized PCI bus IDs ("domain:bus:dev.fn", comma-separated across split cards) of the GPUs this engine uses;
+    /// empty on backends without PCI bus IDs (Metal/SYCL) or when unavailable.
+    std::string gpu_pci_bus_ids() const;
     /// Reclaimable RAM on small balanced Metal hosts, system availability elsewhere.
     std::optional<uint64_t> effective_host_avail_bytes() const;
     /// The expert cache sized again, to leave `mib` of VRAM free (below 0: what load() left), and filled with the

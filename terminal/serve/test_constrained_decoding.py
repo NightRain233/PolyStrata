@@ -3164,6 +3164,325 @@ class ToolCallGrammarTests(unittest.TestCase):
             self.assertIn("grammar=None", gen_lines[2])
             self.assertNotIn("greplay=", gen_lines[2])
 
+    def test_batch_engine_json_grammar_uses_solo_gen_and_promotes_with_greplay(self):
+        schema_json = json.dumps(SCHEMA_SIMPLE, separators=(",", ":"))
+        gid = hashlib.sha256(f"json_schema:1:{schema_json}".encode("utf-8")).hexdigest()[:16]
+        spec = (gid, "json_schema", True, schema_json)
+
+        with _fake_engine_dir(self) as d:
+            tmp = Path(d)
+            script = self._write_fake_engine(tmp)
+
+            # A: Alone json_schema request on --batch 2 engine with grammar_tool=1 uses Solo GEN (zero BGEN, no greplay)
+            log_solo = tmp / "json_solo.log"
+            eng = self._start_subproc_engine(
+                script, log_solo, batch=2, reply='{"answer":"ok","count":1}', extra_args=["--grammar-tool"],
+            )
+            ok, err, _ = eng.compile_grammar(*spec, stop_ids={257})
+            self.assertTrue(ok, err)
+
+            sampling = {GRAMMAR_KEY: gid, GRAMMAR_SPEC_KEY: spec}
+            out = [t for t in eng.generate([1, 2, 3, 4], 64, sampling, threading.Event()) if t is not None]
+            self.assertEqual(bytes(t for t in out if t < 256).decode("utf-8"), '{"answer":"ok","count":1}')
+            lines = log_solo.read_text(encoding="utf-8").splitlines()
+            gen_lines = [ln for ln in lines if ln.startswith("GEN ") and f"grammar={gid}" in ln]
+            bgen_lines = [ln for ln in lines if ln.startswith("BGEN ")]
+            self.assertEqual(len(gen_lines), 1, lines)
+            self.assertEqual(bgen_lines, [], lines)
+            self.assertNotIn("greplay=", gen_lines[0], lines)
+
+            # B: Solo GEN interrupted by concurrent request promotes to BGEN with greplay=<len(out)>
+            #    (tested both without gtrig and with thinking gtrig)
+            for tag, extra_sampling in (("plain", {}), ("gtrig", {GRAMMAR_TRIG_KEY: "256"})):
+                log_prom = tmp / f"json_prom_{tag}.log"
+                eng2 = self._start_subproc_engine(
+                    script, log_prom, batch=2, step=0.04,
+                    reply='{"answer":"0123456789abcdefghij","count":7}', extra_args=["--grammar-tool"],
+                )
+                ok2, err2, _ = eng2.compile_grammar(*spec, stop_ids={257})
+                self.assertTrue(ok2, err2)
+
+                res = {}
+                s1 = {**sampling, **extra_sampling}
+
+                def run_first():
+                    res["first"] = [t for t in eng2.generate([1, 2, 3, 4], 64, s1, threading.Event()) if t is not None]
+
+                def run_second():
+                    res["second"] = [t for t in eng2.generate([5, 6, 7, 8], 64, {}, threading.Event()) if t is not None]
+
+                t1 = threading.Thread(target=run_first, daemon=True)
+                t1.start()
+                deadline = time.monotonic() + 5.0
+                while not log_prom.exists() or "GEN " not in log_prom.read_text(encoding="utf-8"):
+                    if time.monotonic() > deadline:
+                        break
+                    time.sleep(0.01)
+                time.sleep(0.12)
+                t2 = threading.Thread(target=run_second, daemon=True)
+                t2.start()
+                t1.join(timeout=15)
+                t2.join(timeout=15)
+                self.assertFalse(t1.is_alive())
+                self.assertFalse(t2.is_alive())
+                self.assertTrue(res.get("first"))
+                self.assertTrue(res.get("second"))
+
+                prom_lines = log_prom.read_text(encoding="utf-8").splitlines()
+                prom_gen = [ln for ln in prom_lines if ln.startswith("GEN ") and f"grammar={gid}" in ln]
+                prom_bgen = [ln for ln in prom_lines if ln.startswith("BGEN ") and f"grammar={gid}" in ln]
+                self.assertGreaterEqual(len(prom_gen), 1, (tag, prom_lines))
+                self.assertGreaterEqual(len(prom_bgen), 1, (tag, prom_lines))
+                self.assertNotIn("greplay=", prom_gen[0], (tag, prom_lines))
+                self.assertIn("greplay=", prom_bgen[0], (tag, prom_lines))
+                self.assertGreater(int(prom_bgen[0].split("greplay=")[1].split()[0]), 0, (tag, prom_lines))
+                if tag == "gtrig":
+                    self.assertIn("gtrig=256", prom_gen[0], prom_lines)
+                    self.assertIn("gtrig=256", prom_bgen[0], prom_lines)
+
+            # C: BGEN request left alone (slot_busy[1] freed) promotes back to Solo GEN with greplay=<len(out)>
+            log_hb = tmp / "json_handback.log"
+            eng3 = self._start_subproc_engine(
+                script, log_hb, batch=2, step=0.02,
+                reply='{"answer":"0123456789abcdefghijklmnopqrstuvwxyz","count":9}',
+                extra_args=["--grammar-tool", "--slot-cache"],
+            )
+            ok3, err3, _ = eng3.compile_grammar(*spec, stop_ids={257})
+            self.assertTrue(ok3, err3)
+            with eng3.slot_cv:
+                eng3.slot_busy[1] = True
+
+            hb_res = {}
+
+            def run_hb():
+                hb_res["a"] = [t for t in eng3.generate([1, 2, 3, 4], 80, sampling, threading.Event()) if t is not None]
+
+            ta = threading.Thread(target=run_hb, daemon=True)
+            ta.start()
+            deadline = time.monotonic() + 5.0
+            while not log_hb.exists() or f"BGEN slot=0 grammar={gid}" not in log_hb.read_text(encoding="utf-8"):
+                if time.monotonic() > deadline:
+                    break
+                time.sleep(0.01)
+            time.sleep(0.06)
+            with eng3.slot_cv:
+                eng3.slot_busy[1] = False
+                eng3.slot_cv.notify_all()
+            ta.join(timeout=15)
+            self.assertFalse(ta.is_alive())
+            self.assertTrue(hb_res.get("a"))
+
+            hb_lines = log_hb.read_text(encoding="utf-8").splitlines()
+            hb_bgen = [ln for ln in hb_lines if ln.startswith("BGEN ") and f"grammar={gid}" in ln]
+            hb_gen = [ln for ln in hb_lines if ln.startswith("GEN ") and f"grammar={gid}" in ln]
+            self.assertEqual(len(hb_bgen), 1, hb_lines)
+            self.assertGreaterEqual(len(hb_gen), 1, hb_lines)
+            self.assertIn("greplay=", hb_gen[0], hb_lines)
+            self.assertGreater(int(hb_gen[0].split("greplay=")[1].split()[0]), 0, hb_lines)
+
+    def test_batch_engine_json_grammar_replay_failed_raises_without_unconstrained_fallback(self):
+        schema_json = json.dumps(SCHEMA_SIMPLE, separators=(",", ":"))
+        gid = hashlib.sha256(f"json_schema:1:{schema_json}".encode("utf-8")).hexdigest()[:16]
+        spec = (gid, "json_schema", True, schema_json)
+        sampling = {GRAMMAR_KEY: gid, GRAMMAR_SPEC_KEY: spec}
+
+        with _fake_engine_dir(self) as d:
+            tmp = Path(d)
+            script = self._write_fake_engine(tmp)
+            log_file = tmp / "json_replay_fail.log"
+            eng = self._start_subproc_engine(
+                script, log_file, batch=2, step=0.02,
+                reply='{"answer":"0123456789abcdefghijklmnopqrstuvwxyz","count":9}',
+                extra_args=["--grammar-tool", "--slot-cache", "--replay-fail-on-greplay"],
+            )
+            ok, err, _ = eng.compile_grammar(*spec, stop_ids={257})
+            self.assertTrue(ok, err)
+
+            # Hold slot 1 busy so request starts on BGEN, then release slot 1 to trigger hand-back with greplay > 0.
+            with eng.slot_cv:
+                eng.slot_busy[1] = True
+
+            caught = []
+
+            def run_req():
+                try:
+                    for _ in eng.generate([1, 2, 3, 4], 80, sampling, threading.Event()):
+                        pass
+                except BaseException as exc:  # noqa: BLE001
+                    caught.append(exc)
+
+            ta = threading.Thread(target=run_req, daemon=True)
+            ta.start()
+            deadline = time.monotonic() + 5.0
+            while not log_file.exists() or f"BGEN slot=0 grammar={gid}" not in log_file.read_text(encoding="utf-8"):
+                if time.monotonic() > deadline:
+                    break
+                time.sleep(0.01)
+            time.sleep(0.06)
+            with eng.slot_cv:
+                eng.slot_busy[1] = False
+                eng.slot_cv.notify_all()
+            ta.join(timeout=15)
+            self.assertFalse(ta.is_alive())
+
+            # Strict JSON response_format must propagate ValueError, NEVER silently fall back to unconstrained!
+            self.assertEqual(len(caught), 1, caught)
+            self.assertIsInstance(caught[0], ValueError)
+            self.assertIn("grammar_replay_failed", str(caught[0]))
+
+            lines = log_file.read_text(encoding="utf-8").splitlines()
+            gen_lines = [ln for ln in lines if ln.startswith("GEN ")]
+            self.assertEqual(len(gen_lines), 1, lines)
+            self.assertIn(f"grammar={gid}", gen_lines[0], lines)
+            self.assertIn("greplay=", gen_lines[0], lines)
+            self.assertFalse(any("grammar=None" in ln for ln in lines), lines)
+
+            # Also verify Solo -> BGEN promotion path (server.py BGEN replay_failed handler) raises ValueError
+            # on strict JSON response_format without falling back to unconstrained BGEN.
+            log_prom = tmp / "json_prom_replay_fail.log"
+            eng2 = self._start_subproc_engine(
+                script, log_prom, batch=2, step=0.04,
+                reply='{"answer":"0123456789abcdefghij","count":7}',
+                extra_args=["--grammar-tool", "--replay-fail-on-greplay"],
+            )
+            ok2, err2, _ = eng2.compile_grammar(*spec, stop_ids={257})
+            self.assertTrue(ok2, err2)
+
+            prom_caught = []
+            prom_res = {}
+
+            def run_first():
+                try:
+                    for _ in eng2.generate([1, 2, 3, 4], 64, sampling, threading.Event()):
+                        pass
+                except BaseException as exc:  # noqa: BLE001
+                    prom_caught.append(exc)
+
+            def run_second():
+                prom_res["second"] = [t for t in eng2.generate([5, 6, 7, 8], 64, {}, threading.Event()) if t is not None]
+
+            t1 = threading.Thread(target=run_first, daemon=True)
+            t1.start()
+            deadline = time.monotonic() + 5.0
+            while not log_prom.exists() or "GEN " not in log_prom.read_text(encoding="utf-8"):
+                if time.monotonic() > deadline:
+                    break
+                time.sleep(0.01)
+            time.sleep(0.12)
+            t2 = threading.Thread(target=run_second, daemon=True)
+            t2.start()
+            t1.join(timeout=15)
+            t2.join(timeout=15)
+            self.assertFalse(t1.is_alive())
+            self.assertFalse(t2.is_alive())
+            self.assertTrue(prom_res.get("second"))
+
+            self.assertEqual(len(prom_caught), 1, prom_caught)
+            self.assertIsInstance(prom_caught[0], ValueError)
+            self.assertIn("grammar_replay_failed", str(prom_caught[0]))
+
+            prom_lines = log_prom.read_text(encoding="utf-8").splitlines()
+            r1_bgen = [ln for ln in prom_lines if ln.startswith("BGEN ") and f"grammar={gid}" in ln]
+            unconstrained_reqs = [
+                ln for ln in prom_lines
+                if (ln.startswith("GEN ") or ln.startswith("BGEN ")) and "grammar=None" in ln
+            ]
+            self.assertEqual(len(r1_bgen), 1, prom_lines)
+            self.assertIn("greplay=", r1_bgen[0], prom_lines)
+            # Only request 2 ran unconstrained (either Solo GEN after req 1 aborted or BGEN); req 1 never fell back.
+            self.assertEqual(len(unconstrained_reqs), 1, prom_lines)
+            self.assertFalse(any(ln.startswith("BGEN slot=0 ") and "grammar=None" in ln for ln in prom_lines), prom_lines)
+
+    def test_batch_engine_json_grammar_decode_quantum_yield_carries_greplay(self):
+        schema_json = json.dumps(SCHEMA_SIMPLE, separators=(",", ":"))
+        gid = hashlib.sha256(f"json_schema:1:{schema_json}".encode("utf-8")).hexdigest()[:16]
+        spec = (gid, "json_schema", True, schema_json)
+        sampling = {GRAMMAR_KEY: gid, GRAMMAR_SPEC_KEY: spec}
+
+        with _fake_engine_dir(self) as d:
+            tmp = Path(d)
+            script = self._write_fake_engine(tmp)
+            log_file = tmp / "json_quantum.log"
+            eng = self._start_subproc_engine(
+                script, log_file, batch=2, step=0.015,
+                reply='{"answer":"0123456789abcdefghijklmnopqrstuvwxyz","count":9}',
+                extra_args=["--grammar-tool", "--slot-cache"],
+            )
+            eng.max_active_decode = 1
+            eng.decode_quantum = 8
+            ok, err, _ = eng.compile_grammar(*spec, stop_ids={257})
+            self.assertTrue(ok, err)
+
+            res = {}
+            errors = []
+
+            def run_r1():
+                try:
+                    res["r1"] = [t for t in eng.generate([1, 2, 3, 4], 80, sampling, threading.Event()) if t is not None]
+                except BaseException as exc:  # noqa: BLE001
+                    errors.append(exc)
+
+            def run_r2():
+                try:
+                    res["r2"] = [t for t in eng.generate([5, 6, 7, 8], 80, {}, threading.Event()) if t is not None]
+                except BaseException as exc:  # noqa: BLE001
+                    errors.append(exc)
+
+            t1 = threading.Thread(target=run_r1, daemon=True)
+            t2 = threading.Thread(target=run_r2, daemon=True)
+            t1.start()
+            # Wait for Request 1 to start, then start Request 2 so both compete for the single decode permit
+            deadline = time.monotonic() + 5.0
+            while not log_file.exists() or ("GEN " not in log_file.read_text(encoding="utf-8") and "BGEN " not in log_file.read_text(encoding="utf-8")):
+                if time.monotonic() > deadline:
+                    break
+                time.sleep(0.01)
+            time.sleep(0.03)
+            t2.start()
+            t1.join(timeout=15)
+            t2.join(timeout=15)
+            self.assertFalse(t1.is_alive())
+            self.assertFalse(t2.is_alive())
+            self.assertEqual(errors, [])
+            self.assertTrue(res.get("r1"))
+            self.assertTrue(res.get("r2"))
+
+            lines = log_file.read_text(encoding="utf-8").splitlines()
+            r1_bgens = [ln for ln in lines if ln.startswith("BGEN ") and f"grammar={gid}" in ln]
+            # Request 1 ran multiple BGEN legs across decode-quantum yield, each resumption carrying greplay > 0.
+            self.assertGreaterEqual(len(r1_bgens), 2, lines)
+            greplays = [int(ln.split("greplay=")[1].split()[0]) for ln in r1_bgens if "greplay=" in ln]
+            self.assertGreaterEqual(len(greplays), 2, lines)
+            self.assertTrue(all(g > 0 for g in greplays), lines)
+            self.assertGreater(greplays[-1], greplays[0], lines)
+
+    def test_legacy_batch_engine_without_grammar_tool_keeps_json_grammar_on_bgen(self):
+        schema_json = '{"type":"object"}'
+        gid = hashlib.sha256(f"json_object:0:{schema_json}".encode("utf-8")).hexdigest()[:16]
+        spec = (gid, "json_object", False, schema_json)
+
+        with _fake_engine_dir(self) as d:
+            tmp = Path(d)
+            script = self._write_fake_engine(tmp)
+            log_file = tmp / "legacy_json.log"
+            # Legacy Step-1 engine: grammar=1 without --grammar-tool
+            eng = self._start_subproc_engine(script, log_file, batch=2, reply='{"legacy":true}')
+            self.assertEqual(eng.info.get("grammar"), 1)
+            self.assertNotIn("grammar_tool", eng.info)
+            ok, err, _ = eng.compile_grammar(*spec, stop_ids={257})
+            self.assertTrue(ok, err)
+
+            sampling = {GRAMMAR_KEY: gid, GRAMMAR_SPEC_KEY: spec}
+            out = [t for t in eng.generate([65, 66], 64, sampling, threading.Event()) if t is not None]
+            self.assertEqual(bytes(t for t in out if t < 256).decode("utf-8"), '{"legacy":true}')
+
+            lines = log_file.read_text(encoding="utf-8").splitlines()
+            gen_lines = [ln for ln in lines if ln.startswith("GEN ")]
+            bgen_lines = [ln for ln in lines if ln.startswith("BGEN ")]
+            self.assertEqual(gen_lines, [], lines)
+            self.assertEqual(len(bgen_lines), 1, lines)
+            self.assertNotIn("greplay=", bgen_lines[0], lines)
+
 
 if __name__ == "__main__":
     unittest.main()

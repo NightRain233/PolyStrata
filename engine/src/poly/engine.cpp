@@ -6066,6 +6066,33 @@ int64_t Engine::vram_used_mib() const {
 #endif
 }
 
+std::string Engine::gpu_pci_bus_ids() const {
+#if defined(STRATA_USE_HIP) || (!defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL))
+    std::vector<std::string> seen;
+    std::string out;
+    for (const Engine* e = this; e; e = e->next_.get()) {
+        char bus[64] = {};
+#if defined(STRATA_USE_HIP)
+        const bool ok = hipDeviceGetPCIBusId(bus, static_cast<int>(sizeof(bus)), e->device_) == hipSuccess;
+        if (!ok) (void) hipGetLastError();
+#else
+        const bool ok = cudaDeviceGetPCIBusId(bus, static_cast<int>(sizeof(bus)), e->device_) == cudaSuccess;
+        if (!ok) (void) cudaGetLastError();
+#endif
+        if (!ok) continue;
+        const std::string bdf = normalize_pci_sysfs_bdf(bus);
+        if (bdf.empty()) continue;
+        if (std::find(seen.begin(), seen.end(), bdf) != seen.end()) continue;
+        seen.push_back(bdf);
+        if (!out.empty()) out.push_back(',');
+        out += bdf;
+    }
+    return out;
+#else
+    return {};
+#endif
+}
+
 // Experts go to VRAM by use per byte when there are counts, the profile's and this run's, and otherwise the same
 // number from every layer.
 //

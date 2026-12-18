@@ -4056,7 +4056,7 @@ class StrataEngine:
         )
         is_tool_grammar = bool(grammar_spec is not None and grammar_spec[1] == "structural_tag")
         has_grammar = bool((sampling or {}).get(GRAMMAR_KEY)) and not hy4 and not split
-        has_tool_grammar = has_grammar and bool((sampling or {}).get(GRAMMAR_TOOL_KEY))
+        can_grammar_replay = has_grammar and bool((getattr(self, "info", None) or {}).get("grammar_tool") == 1)
         if grammar_spec is not None:
             eng_info = self.info or {}
             cap_ok = eng_info.get("grammar") == 1 and (not is_tool_grammar or eng_info.get("grammar_tool") == 1)
@@ -4067,7 +4067,7 @@ class StrataEngine:
                     grammar_spec = None
                     is_tool_grammar = False
                     has_grammar = False
-                    has_tool_grammar = False
+                    can_grammar_replay = False
                     sampling = {k: v for k, v in (sampling or {}).items() if k not in _GRAMMAR_KEYS}
                 else:
                     raise EngineDied("the engine does not support constrained decoding")
@@ -4087,12 +4087,12 @@ class StrataEngine:
                         grammar_spec = None
                         is_tool_grammar = False
                         has_grammar = False
-                        has_tool_grammar = False
+                        can_grammar_replay = False
                         sampling = {k: v for k, v in (sampling or {}).items() if k not in _GRAMMAR_KEYS}
                     else:
                         raise EngineDied(f"grammar compile failed: {reason}")
         base_greplay = 0
-        if has_tool_grammar:
+        if can_grammar_replay:
             raw_gr = (sampling or {}).get(GRAMMAR_REPLAY_KEY)
             if isinstance(raw_gr, int) and not isinstance(raw_gr, bool) and raw_gr > 0:
                 base_greplay = raw_gr
@@ -4131,12 +4131,13 @@ class StrataEngine:
 
         def leg_keys() -> str:
             """The budget's hold counts what this pass still has: a leg that starts after `out` tokens of it holds the rest (at least one);
-            once </think> is in `out` the hold is over and no key goes. Tool-call grammar legs carry `greplay` so promotion
-            or continuation replays generated/forced tokens into the new grammar state."""
+            once </think> is in `out` the hold is over and no key goes. Any grammar leg on an engine supporting `greplay`
+            carries `greplay` so promotion, hand-back, or decode-quantum continuation replays generated/forced tokens into
+            the new grammar state."""
             k = keys0
             if isinstance(hold, tuple) and len(hold) == 2 and hold[0] > 0 and hold[1] >= 0 and hold[1] not in out:
                 k += f" hold={max(1, hold[0] - len(out))}:{hold[1]}"
-            if has_tool_grammar:
+            if has_grammar and can_grammar_replay:
                 r_cnt = base_greplay + len(out)
                 if r_cnt > 0:
                     k += f" greplay={r_cnt}"
@@ -4229,7 +4230,7 @@ class StrataEngine:
                                  and getattr(self, "ctl_waiters", 0) == 0)
                 else:
                     alone = False
-                if alone and left > 1 and not (has_grammar and not has_tool_grammar) and not (not embeddings and self._turn_in_slot(prompt)):
+                if alone and left > 1 and not (has_grammar and not can_grammar_replay) and not (not embeddings and self._turn_in_slot(prompt)):
                     pf = self.pen_from_key(orig_len, len(prompt))
                     self._last_done = None                  # (#879: this request's DONE decides below)
                     deadline = getattr(cancel, "_strata_queue_deadline", None)
@@ -4319,7 +4320,7 @@ class StrataEngine:
                                     grammar_spec = None
                                     is_tool_grammar = False
                                     has_grammar = False
-                                    has_tool_grammar = False
+                                    can_grammar_replay = False
                                     base_greplay = 0
                                     sampling = {k: v for k, v in (sampling or {}).items() if k not in _GRAMMAR_KEYS}
                                     keys0 = _build_keys0(sampling)
@@ -4341,7 +4342,7 @@ class StrataEngine:
                             grammar_spec = None
                             is_tool_grammar = False
                             has_grammar = False
-                            has_tool_grammar = False
+                            can_grammar_replay = False
                             base_greplay = 0
                             sampling = {k: v for k, v in (sampling or {}).items() if k not in _GRAMMAR_KEYS}
                             keys0 = _build_keys0(sampling)
@@ -4675,7 +4676,7 @@ class StrataEngine:
                                     grammar_spec = None
                                     is_tool_grammar = False
                                     has_grammar = False
-                                    has_tool_grammar = False
+                                    can_grammar_replay = False
                                     base_greplay = 0
                                     sampling = {k: v for k, v in (sampling or {}).items() if k not in _GRAMMAR_KEYS}
                                     keys0 = _build_keys0(sampling)
@@ -4694,7 +4695,7 @@ class StrataEngine:
                             grammar_spec = None
                             is_tool_grammar = False
                             has_grammar = False
-                            has_tool_grammar = False
+                            can_grammar_replay = False
                             base_greplay = 0
                             sampling = {k: v for k, v in (sampling or {}).items() if k not in _GRAMMAR_KEYS}
                             keys0 = _build_keys0(sampling)
@@ -4851,7 +4852,7 @@ class StrataEngine:
                         else:
                             yield t
                         rem = int(max_new) - len(out)
-                        if not going_solo and not yielding_slice and not stop_sent and not (has_grammar and not has_tool_grammar):
+                        if not going_solo and not yielding_slice and not stop_sent and not (has_grammar and not can_grammar_replay):
                             quantum = self._effective_decode_quantum()
                             if (quantum > 0 and slice_tokens >= quantum and rem > self.SLICE_MIN_TAIL
                                     and not embeddings and not seeded_stochastic
@@ -8777,10 +8778,21 @@ class Service:
             self.apply_settings(settings)                 # #37: the new model's own settings, not the earlier one's
             self.read_shared(target["config"])
             self.config_path = target["config"]
+            prev_tel_gpu = (getattr(self, "gpu_index", 0), list(getattr(self, "gpu_indices", None) or []),
+                            getattr(self, "backend", None))
             # every card of every replica group, as main() counts them (issue #51, #112)
             self.gpu_indices = [c for g in groups for c in g] if groups else gpu_list(cfg)
             self.gpu_index = (self.gpu_indices or [0])[0]
             self.backend = cfg.get("backend")
+            self._helper_gpus = []
+            self._sync_gpu_from_engine(update_telemetry=False)
+            if (self.gpu_index, list(self.gpu_indices or []), self.backend) != prev_tel_gpu:
+                tel = getattr(self, "telemetry", None)
+                if tel is not None and hasattr(tel, "set_gpus"):
+                    try:
+                        tel.set_gpus(self.gpu_index, self.gpu_indices, amd=(self.backend == "hip"))
+                    except Exception:  # noqa: BLE001 - telemetry update must never break model switch
+                        pass
             # what belonged to the earlier model: its encoder's VRAM, its kept prompt start, and the conversation an
             # image job saved to restore into it at its next load
             self.vision_held, self.last_image_at, self.warm_ids = False, 0.0, None
@@ -9531,6 +9543,59 @@ class Service:
                     print(f"[strata] images: stopping the idle image encoder: {e}", flush=True)
         threading.Thread(target=loop, daemon=True).start()
 
+    @staticmethod
+    def _engine_gpu_pcis(eng) -> str:
+        """Normalized PCI bus ID list reported by an engine (all-or-nothing across ReplicaEngine children)."""
+        if eng is None:
+            return ""
+        children = getattr(eng, "engines", None)
+        if isinstance(children, (list, tuple)) and children:
+            parts: list[str] = []
+            for child in children:
+                val = (getattr(child, "info", None) or {}).get("gpu_pci")
+                child_parts = [item.strip() for item in val.split(",") if item.strip()] if isinstance(val, str) else []
+                if not child_parts:
+                    return ""
+                for item in child_parts:
+                    if item not in parts:
+                        parts.append(item)
+            return ",".join(parts)
+        val = (getattr(eng, "info", None) or {}).get("gpu_pci")
+        return val.strip() if isinstance(val, str) else ""
+
+    def _sync_gpu_from_engine(self, engine=None, helper_cards=None, backend=None, update_telemetry=True) -> bool:
+        """Align gpu_index, gpu_indices, and running Telemetry with the physical GPU PCI bus IDs reported by INFO."""
+        eng = self.engine if engine is None else engine
+        if getattr(eng, "split_engine", False):
+            return False
+        gpu_pci = self._engine_gpu_pcis(eng)
+        if not gpu_pci:
+            return False
+        eff_backend = getattr(self, "backend", None) if backend is None else backend
+        try:
+            from serve.telemetry import pci_bus_ids_to_gpu_indices
+            resolved = pci_bus_ids_to_gpu_indices(gpu_pci, amd=(eff_backend == "hip"))
+        except Exception:  # noqa: BLE001 - telemetry lookup must never break server lifecycle
+            return False
+        if not resolved:
+            return False
+        helpers = list(helper_cards) if helper_cards is not None else list(getattr(self, "_helper_gpus", None) or ())
+        new_index = resolved[0]
+        new_indices = list(resolved) + [c for c in helpers if c not in resolved]
+        old_index = getattr(self, "gpu_index", 0)
+        old_indices = list(getattr(self, "gpu_indices", None) or [])
+        changed = (new_index != old_index) or (new_indices != old_indices)
+        self.gpu_index = new_index
+        self.gpu_indices = new_indices
+        if update_telemetry and changed:
+            tel = getattr(self, "telemetry", None)
+            if tel is not None and hasattr(tel, "set_gpus"):
+                try:
+                    tel.set_gpus(self.gpu_index, self.gpu_indices, amd=(eff_backend == "hip"))
+                except Exception:  # noqa: BLE001 - telemetry update must never break server lifecycle
+                    pass
+        return changed
+
     def free_vram_mib(self) -> int | None:
         """Free VRAM on the engine's (first) GPU, from the backend's reader - NVML, the amdgpu sysfs files (#301) or
         IOKit on macOS (Metal backend); on an integrated Intel GPU what the system can still give it (#6448) - through
@@ -9663,6 +9728,7 @@ class Service:
                 raise EngineDied(f"the engine could not be started: {e}") from e
             raise
         print("[strata] the engine is running again", flush=True)
+        self._sync_gpu_from_engine()
         self.load_saved_pins(fifo_held=True)
         if self.warm_start:                              # the kept prompt start, when its session file is there
             self.pin_start()
@@ -17243,21 +17309,28 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                   flush=True)
     svc.gpu_index = monitored_gpu(gpu_list(cfg), env if a.engine == "strata" else None, cfg.get("backend"))   # the card the engine runs on (#51, #4640)
     svc.gpu_indices = gpu_list(cfg)                     # ... or every card of a layer split (issue #112)
+    svc.backend = cfg.get("backend")                    # "hip": the AMD cards' readings come from sysfs (#301)
     if a.engine == "strata" and groups:                 # replicas: every card of every group
         svc.gpu_indices = [c for g in groups for c in g]
         svc.gpu_index = svc.gpu_indices[0]
         svc.replica_gpu_groups = groups
+        svc._sync_gpu_from_engine(engine, helper_cards=[], backend=svc.backend)
     if a.engine == "strata" and split:                  # split serving: the two cards (the prefill card first)
         svc.gpu_indices = [split["prefill_gpu"], split["decode_gpu"]]
         svc.gpu_index = split["decode_gpu"]
     if a.engine == "strata" and not groups and not split:    # helper / peer cards too, so the Monitor samples them
+        helper_list = helper_gpus(cfg, env)
+        svc._helper_gpus = [c for c, _ in helper_list]
+        prev_index = svc.gpu_index
+        prev_indices = list(svc.gpu_indices or [])
+        synced = svc._sync_gpu_from_engine(engine, helper_cards=[], backend=svc.backend)
         roles = {}
         base = list(svc.gpu_indices or [svc.gpu_index])
-        for card, role in helper_gpus(cfg, env):
+        for card, role in helper_list:
             if card not in base:
                 base.append(card)
                 roles[card] = role
-        if len(base) > len(svc.gpu_indices or []):
+        if len(base) > len(prev_indices) or (synced and (svc.gpu_index != prev_index or base != prev_indices)):
             svc.gpu_indices = base
             print("[strata] Monitor: watching " + ", ".join(
                 f"GPU {c} ({roles.get(c, 'main')})" for c in base) + " (as nvidia-smi numbers them)", flush=True)
@@ -17268,7 +17341,6 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                                   else "single GPU or CPU" if a.engine == "strata" else "mock")
     svc.terminal_configured_split = (layer_split_value(cfg) if a.engine == "strata" and layer_split_of(cfg)
                                      else None)
-    svc.backend = cfg.get("backend")                    # "hip": the AMD cards' readings come from sysfs (#301)
     if a.config:
         svc.config_path = a.config                      # #564: the web page's Settings view
         svc.models_root = Path(a.config).resolve().parent   # the other models' configs are beside this one

@@ -20,6 +20,7 @@
 #include "sampler.hpp"
 #include "inkling2_kernels.hpp"
 #include "vram_physical.hpp"
+#include "strata/poly/cpu_topology.hpp"
 #include "strata/poly/kernels.hpp"
 #include "poly_stack_limit_decl.hpp"
 
@@ -5789,6 +5790,40 @@ int main() {
                "poly: --dflash2 disabled by --batch > 0 or --layer-split falls back to embedded MTP");
         expect(StageNextTestAccess::check_pre_sm80_spec_policy(),
                "#818: pre-SM80 CUDA keeps Qwen4 default mtp_window=4 and kShape DraftPolicy");
+    }
+
+    // Engine::gpu_pci_bus_ids() returns normalized PCI BDF(s) on CUDA/HIP and empty on Metal/SYCL.
+    {
+        const fs::path q4_sn_path = tmp.path / "qwen4_stage_next.gguf";
+        if (fs::exists(q4_sn_path)) {
+            ScopedEnv no_cap("STRATA_GPU_EXPERTS", nullptr);
+            Options o;
+            o.model = q4_sn_path.string();
+            o.max_context = 128;
+            o.prompt_batch = 32;
+            o.window = 4;
+            o.graphs = false;
+            o.kv_grow = false;
+            o.draft = false;
+            o.gpu_experts = true;
+            o.vram_reserve_mib = 256;
+            auto eng = Engine::open(o);
+            const std::string pci = eng->gpu_pci_bus_ids();
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+            expect(pci.empty(), "poly: gpu_pci_bus_ids() returns empty string on Metal/SYCL");
+#else
+            bool pci_ok = !pci.empty();
+            size_t pos = 0;
+            while (pci_ok && pos < pci.size()) {
+                const size_t comma = pci.find(',', pos);
+                const std::string item = pci.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+                if (item.empty() || normalize_pci_sysfs_bdf(item.c_str()) != item) pci_ok = false;
+                if (comma == std::string::npos) break;
+                pos = comma + 1;
+            }
+            expect(pci_ok, "poly: gpu_pci_bus_ids() returns normalized PCI BDF list on CUDA/HIP");
+#endif
+        }
     }
 
     std::printf("%d checks, %d failed\n", checks, failed);

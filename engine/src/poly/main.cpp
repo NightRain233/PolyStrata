@@ -3521,6 +3521,9 @@ int serve(Session& ss) {
                     strata::poly::checkpoint_dtype_name(engine.checkpoint_dtype()), ss.flags.o.park_checkpoints,
                     ss.conv_cache_disk_mib);
     }
+    if (const std::string gpu_pci = engine.gpu_pci_bus_ids(); !gpu_pci.empty()) {
+        std::printf(" gpu_pci=%s", gpu_pci.c_str());
+    }
     std::printf("\n");
     std::printf("READY %d stop\n", engine.max_context());
     std::fflush(stdout);
