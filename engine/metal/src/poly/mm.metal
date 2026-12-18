@@ -109,12 +109,77 @@ kernel void poly_gemm(constant GemmArgs& a [[buffer(0)]],uint3 tg [[threadgroup_
     op.run(mA,mB,mY);
 }
 #define GEMM(TA,TB,TM,TN,SG) template [[host_name("poly_gemm_" #TA "_" #TB "_" #TM "_" #TN "_" #SG)]] kernel decltype(poly_gemm<TA,TB,TM,TN,SG>) poly_gemm<TA,TB,TM,TN,SG>;
-#define GEMM_TILES(TA,TB) GEMM(TA,TB,16,32,1) GEMM(TA,TB,16,64,2) GEMM(TA,TB,64,32,4) GEMM(TA,TB,64,64,4) GEMM(TA,TB,128,64,4)
+#define GEMM_TILES(TA,TB) GEMM(TA,TB,16,32,1) GEMM(TA,TB,16,64,2) GEMM(TA,TB,64,32,2) GEMM(TA,TB,64,32,4) GEMM(TA,TB,64,64,4) GEMM(TA,TB,128,64,4)
 GEMM_TILES(half,half)
 GEMM_TILES(half,bfloat)
 GEMM_TILES(bfloat,bfloat)
 template [[host_name("poly_gemm_float_64_64_4")]] kernel decltype(poly_gemm<float,float,64,64,4>) poly_gemm<float,float,64,64,4>;
 template [[host_name("poly_gemm_float_64_32_4")]] kernel decltype(poly_gemm<float,float,64,32,4>) poly_gemm<float,float,64,32,4>;
+
+// Split-K Metal 4 MPP dense GEMM for under-saturated tall-K shapes: a.pad = ks >= 2, caller ensures a.k % (ks * 256) == 0.
+template<typename TA, typename TB, int TM, int TN, int SG>
+kernel void poly_gemm_sk(constant GemmArgs& a [[buffer(0)]], uint3 tg [[threadgroup_position_in_grid]]) {
+    const int s = int(tg.z);
+    const int ks = a.pad;
+    const int k_chunk = a.k / ks;
+    const int k0 = s * k_chunk;
+    const int r0 = int(tg.y) * TM;
+    const int f0 = int(tg.x) * TN;
+    if (r0 >= a.m || f0 >= a.n) return;
+    tensor<device TA, dextents<int32_t, 2>, tensor_inline> tA(static_cast<device TA*>(a.p[0]), dextents<int32_t, 2>(a.k, a.m));
+    tensor<device TB, dextents<int32_t, 2>, tensor_inline> tB(static_cast<device TB*>(a.p[1]), dextents<int32_t, 2>(a.k, a.n));
+    device float* part = static_cast<device float*>(a.p[2]) + ulong(s) * ulong(a.m) * ulong(a.n);
+    constexpr auto desc = matmul2d_descriptor(TM, TN, 256, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<SG>> op;
+    auto mA0 = tA.slice(k0, r0);
+    auto mB0 = tB.slice(k0, f0);
+    auto acc = op.template get_destination_cooperative_tensor<
+        __tensor_ops_detail::__remove_addrspace_t<decltype(mA0)>,
+        __tensor_ops_detail::__remove_addrspace_t<decltype(mB0)>, float>();
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) if (acc.is_valid_element(i)) acc[i] = 0.0f;
+    for (int k = k0; k < k0 + k_chunk; k += 256) {
+        auto mA = tA.slice(k, r0);
+        auto mB = tB.slice(k, f0);
+        op.run(mA, mB, acc);
+    }
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) {
+            const auto ix = acc.get_multidimensional_index(i);
+            const int r = r0 + int(ix[1]), f = f0 + int(ix[0]);
+            if (r < a.m && f < a.n) part[ulong(r) * ulong(a.n) + ulong(f)] = acc[i];
+        }
+    }
+}
+
+kernel void poly_gemm_sk_reduce(constant GemmArgs& a [[buffer(0)]], uint gid [[thread_position_in_grid]]) {
+    const ulong tot = ulong(a.m) * ulong(a.n);
+    const ulong idx = ulong(gid) * 4ul;
+    if (idx >= tot) return;
+    const int ks = a.pad;
+    device const float* part = static_cast<device const float*>(a.p[0]);
+    device float* y = static_cast<device float*>(a.p[1]);
+    if ((tot & 3ul) == 0ul && idx + 4ul <= tot) {
+        float4 sum = *reinterpret_cast<device const float4*>(part + idx);
+        for (int s = 1; s < ks; ++s) {
+            sum += *reinterpret_cast<device const float4*>(part + ulong(s) * tot + idx);
+        }
+        *reinterpret_cast<device packed_float4*>(y + idx) = packed_float4(sum);
+    } else {
+        const ulong end = min(idx + 4ul, tot);
+        for (ulong i = idx; i < end; ++i) {
+            float sum = part[i];
+            for (int s = 1; s < ks; ++s) {
+                sum += part[ulong(s) * tot + i];
+            }
+            y[i] = sum;
+        }
+    }
+}
+#define GEMM_SK(TA,TB,TM,TN,SG) template [[host_name("poly_gemm_" #TA "_" #TB "_sk_" #TM "_" #TN "_" #SG)]] kernel decltype(poly_gemm_sk<TA,TB,TM,TN,SG>) poly_gemm_sk<TA,TB,TM,TN,SG>;
+GEMM_SK(half,half,64,64,4)
+GEMM_SK(half,half,64,32,4)
+GEMM_SK(half,bfloat,64,64,4)
+GEMM_SK(half,bfloat,64,32,4)
 
 // Opt-in Apple10 (M5+) Metal 4 dense INT8 prefill (STRATA_METAL_DENSE_I8=k256|row):
 // decodes quantized weights and fp16 activations to int8 + fp32 scales (per-256 K-block or per-row) inside

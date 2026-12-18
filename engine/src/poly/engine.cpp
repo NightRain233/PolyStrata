@@ -13090,12 +13090,13 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
             w.n_out <= std::min(max_no, 1024) && (w.n_in & 3) == 0;
         if (!skip_bf16_gemm && n >= kStageRows && w.type == kTypeBF16) {
             const bool keep = quantize_once() && same_x_ > 0 && mm_rows_active(w.n_in);
-            const bool held = keep && held_x_ == x && held_cols_ == w.n_in && held_n_ == n;
-            const void* xh = xq_is_half ? xq : (held ? mqx_ : nullptr);
+            const bool held = keep && held_x_ == x && held_xq_ != nullptr && held_cols_ == w.n_in && held_n_ == n;
+            const void* xh = xq_is_half ? xq : (held ? held_xq_ : nullptr);
             if (!xh) drop_held_x();
             if (gemm_bf16((const uint16_t*) w.p, x, xh, mqx_, mqx_bytes_, y, w.n_in, w.n_out, per, n, st_)) {
                 if (!xh) {
                     held_x_ = keep ? x : nullptr;
+                    held_xq_ = keep ? mqx_ : nullptr;
                     held_cols_ = w.n_in;
                     held_n_ = n;
                     held_type_ = (int) w.type;
@@ -13138,7 +13139,7 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
         const bool guard = half_sum_guard_ && Mmq::half_sums((int) w.type);
         if (!guard && xq_is_half && xq && mm_rows_active(w.n_in)) {
 #if defined(STRATA_GPU_METAL)
-            const bool held = same_x_ > 0 && xq == mqx_ && held_x_ == x && held_cols_ == w.n_in && held_n_ == n;
+            const bool held = same_x_ > 0 && xq == held_xq_ && held_x_ == x && held_cols_ == w.n_in && held_n_ == n;
             poly::DenseI8EpochScope i8_ep(held ? held_x_epoch() : 0);
 #endif
             mmq_->mul(w.p, (int) w.type, w.n_out, w.n_in, 0, 1, xq, nullptr, nullptr, n, n, y, w.n_out, st_);
@@ -13147,23 +13148,26 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
         const bool keep = quantize_once() && same_x_ > 0 && !guard;
 #if defined(STRATA_GPU_METAL)
         // On Metal, Mmq::quantize() writes type-independent FP16 (or Q8_1), so reuse across mixed-type SameX weights.
-        const bool held = keep && held_x_ == x && held_cols_ == w.n_in && held_n_ == n;
+        const bool held = keep && held_x_ == x && held_xq_ != nullptr && held_cols_ == w.n_in && held_n_ == n;
 #else
-        const bool held = keep && held_x_ == x && held_cols_ == w.n_in && held_n_ == n && held_type_ == (int) w.type;
+        const bool held = keep && held_x_ == x && held_xq_ != nullptr && held_cols_ == w.n_in && held_n_ == n && held_type_ == (int) w.type;
 #endif
+        const void* x_in = held ? held_xq_ : mqx_;
         if (!held) {
             drop_held_x();
             float* xs = const_cast<float*>(x);
             if (guard) guard_half_sums(xs, w.n_in, w.n_in, n, hf_, st_);
             Mmq::quantize(x, nullptr, mqx_, (int) w.type, w.n_in, w.n_in, n, st_);
             if (guard) scale_rows(xs, w.n_in, w.n_in, n, nullptr, hf_, false, st_);
+            x_in = mqx_;
         }
         held_x_ = keep ? x : nullptr;
+        held_xq_ = keep ? x_in : nullptr;
         held_cols_ = w.n_in, held_n_ = n, held_type_ = (int) w.type;
 #if defined(STRATA_GPU_METAL)
         poly::DenseI8EpochScope i8_ep(keep ? held_x_epoch() : 0);
 #endif
-        mmq_->mul(w.p, (int) w.type, w.n_out, w.n_in, 0, 1, mqx_, nullptr, nullptr, n, n, y, w.n_out, st_);
+        mmq_->mul(w.p, (int) w.type, w.n_out, w.n_in, 0, 1, x_in, nullptr, nullptr, n, n, y, w.n_out, st_);
         if (guard) scale_rows(y, w.n_out, w.n_out, n, nullptr, hf_, false, st_);
         return;
     }
@@ -16851,10 +16855,59 @@ void Engine::metal_stage_copy(const Layer& L, int il, const int32_t* experts, in
             std::sort(scratch_order.begin(), scratch_order.end(), [](const StageCopyItem& a, const StageCopyItem& b) {
                 return a.expert != b.expert ? a.expert < b.expert : a.j < b.j;
             });
-            pool.run(3 * m, [&](int i) {
-                const int phase = i / m;
-                const StageCopyItem item = scratch_order[(size_t) (i % m)];
-                copy_piece((size_t) item.j, (size_t) item.expert, phase);
+            struct DownRun {
+                int start_idx;
+                int count;
+            };
+            constexpr size_t kMaxCoalesceBytes = 8ULL << 20;
+            std::vector<DownRun> down_runs;
+            down_runs.reserve((size_t) m);
+            const bool can_coalesce_down = (L.d_bytes > 0 && L.d_bytes <= kMaxCoalesceBytes);
+            const auto can_coalesce_item = [&](const StageCopyItem& it) -> bool {
+                return can_coalesce_down && it.expert >= 0 &&
+                       !pool_has(il, it.expert) && stage_expert_uncached(il, (size_t) it.expert);
+            };
+            for (int k = 0; k < m;) {
+                int count = 1;
+                if (can_coalesce_item(scratch_order[(size_t) k])) {
+                    while (k + count < m) {
+                        const StageCopyItem& prev = scratch_order[(size_t) (k + count - 1)];
+                        const StageCopyItem& cur = scratch_order[(size_t) (k + count)];
+                        if (cur.expert != prev.expert + 1 || cur.j != prev.j + 1) break;
+                        if (!can_coalesce_item(cur)) break;
+                        if ((size_t) (count + 1) * L.d_bytes > kMaxCoalesceBytes) break;
+                        ++count;
+                    }
+                }
+                down_runs.push_back({k, count});
+                k += count;
+            }
+            const int n_tasks = 2 * m + (int) down_runs.size();
+            pool.run(n_tasks, [&](int i) {
+                if (i < m) {
+                    const StageCopyItem item = scratch_order[(size_t) i];
+                    copy_piece((size_t) item.j, (size_t) item.expert, 0);
+                } else if (i < 2 * m) {
+                    const StageCopyItem item = scratch_order[(size_t) (i - m)];
+                    copy_piece((size_t) item.j, (size_t) item.expert, 1);
+                } else {
+                    const DownRun run = down_runs[(size_t) (i - 2 * m)];
+                    if (run.count > 1) {
+                        const StageCopyItem first = scratch_order[(size_t) run.start_idx];
+                        const size_t j0 = (size_t) first.j;
+                        const size_t e0 = (size_t) first.expert;
+                        if (!read_file(dst + down_at + j0 * L.d_bytes, L.exp_down + e0 * L.d_bytes,
+                                       (size_t) run.count * L.d_bytes, /*copy=*/false, /*uncached=*/true)) {
+                            for (int t = 0; t < run.count; ++t) {
+                                const StageCopyItem item = scratch_order[(size_t) (run.start_idx + t)];
+                                copy_piece((size_t) item.j, (size_t) item.expert, 2);
+                            }
+                        }
+                    } else {
+                        const StageCopyItem item = scratch_order[(size_t) run.start_idx];
+                        copy_piece((size_t) item.j, (size_t) item.expert, 2);
+                    }
+                }
             });
         } else {
             pool.run(3 * m, [&](int i) {
@@ -19782,7 +19835,8 @@ void Engine::ensure_agg_buffers(int win_rows, int tail_floats) {
         (rr_all + max_sb) * sizeof(int32_t) +
         ((size_t) n_expert_ + max_sb * 2) * sizeof(int32_t) +
         ((size_t) n_expert_ + max_sb) * 2 * sizeof(int64_t) +
-        (metal_detail::metal_moe_i8_active() ? ((size_t) n_expert_ + max_sb) * 2 * sizeof(uint64_t) : 0) +
+        ((size_t) n_expert_ + max_sb) * 2 * sizeof(uint64_t) +
+        ((size_t) n_expert_ + max_sb + rr_all / 64 + 1) * 2 * sizeof(int32_t) +
         max_sb * 2048;
     const int want_tail = std::max(0, tail_floats);
     if (agg_rows_ >= want_rows && agg_tab_bytes_ >= want_tab_bytes && agg_tail_floats_ >= want_tail &&
@@ -19986,14 +20040,31 @@ void Engine::moe_rows_agg(Layer& L, int il, int n, int next_moe_il) {
         const bool moe_i8_try = use_dq && moe_i8_on;
         const bool dq = use_dq && moe_dq_min_rows > 0 && !L.mixed() &&
                         (!moe_i8_try || *std::max_element(slice_len, slice_len + m_sub) >= moe_dq_min_rows);
+        const bool mpp_tg_try =
+            !moe_i8_try && !dq && !L.mixed() && !need_ex && !gelu_ && situ_beta_ <= 0.f && !guard &&
+            (!sub_w_gu || sub_w_down) && m_sub > 0 && m_sub <= 65535 &&
+            metal_detail::metal_moe_mpp_tg_subbatch_ready(gt, dt, n_embd_, n_ff_exp_);
+        int mpp_n_tiles = 0;
+        if (mpp_tg_try) {
+            for (int j = 0; j < m_sub; ++j) {
+                if (slice_len[j] > 0) mpp_n_tiles += (slice_len[j] + 63) / 64;
+            }
+        }
+        const bool mpp_tg_active = mpp_tg_try && mpp_n_tiles > 0;
         const bool need_d_at = use_by_at && (!dq || moe_i8_try);
         const bool need_d_ptrs = moe_i8_try && sub_w_gu != nullptr;
+        const size_t mpp_tg_bytes = mpp_tg_active
+            ? (size_t) m_sub * 2u * sizeof(uint64_t) +
+              (size_t) mpp_n_tiles * 2u * sizeof(int32_t) +
+              16u + 256u
+            : 0u;
         const size_t need_bytes =
             (size_t) sub_rows * (need_ex ? 5u : 4u) * sizeof(int32_t) +
             (size_t) (sub_rows + 1) * sizeof(int32_t) +
             (size_t) (m_sub + 1) * sizeof(int32_t) +
             (need_d_at ? (ptr_table ? 2u : 1u) * (size_t) m_sub * sizeof(int64_t) : 0u) +
             (need_d_ptrs ? (size_t) m_sub * 2u * sizeof(uint64_t) : 0u) +
+            mpp_tg_bytes +
             256u;
         if (tab_pos + need_bytes > agg_tab_bytes_) {
             ck(cudaStreamSynchronize(cs(st_)), "moe_agg tab flush");
@@ -20036,6 +20107,32 @@ void Engine::moe_rows_agg(Layer& L, int il, int n, int next_moe_il) {
                 d_sub_w_down = pd.second;
             }
         }
+        uint64_t* h_mpp_gu_ptrs = nullptr;
+        uint64_t* d_mpp_gu_ptrs = nullptr;
+        uint64_t* h_mpp_dn_ptrs = nullptr;
+        uint64_t* d_mpp_dn_ptrs = nullptr;
+        int32_t* h_mpp_tiles = nullptr;
+        int32_t* d_mpp_tiles = nullptr;
+        uint32_t* h_mpp_meta = nullptr;
+        uint32_t* d_mpp_meta = nullptr;
+        std::vector<const uint8_t*> mpp_h_gu_ptrs;
+        std::vector<const uint8_t*> mpp_h_dn_ptrs;
+        if (mpp_tg_active) {
+            auto pg = alloc_tab.template operator()<uint64_t>((size_t) m_sub);
+            h_mpp_gu_ptrs = pg.first;
+            d_mpp_gu_ptrs = pg.second;
+            auto pd = alloc_tab.template operator()<uint64_t>((size_t) m_sub);
+            h_mpp_dn_ptrs = pd.first;
+            d_mpp_dn_ptrs = pd.second;
+            auto pt = alloc_tab.template operator()<int32_t>((size_t) mpp_n_tiles * 2u);
+            h_mpp_tiles = pt.first;
+            d_mpp_tiles = pt.second;
+            auto pm = alloc_tab.template operator()<uint32_t>(1u);
+            h_mpp_meta = pm.first;
+            d_mpp_meta = pm.second;
+            mpp_h_gu_ptrs.assign((size_t) m_sub, nullptr);
+            mpp_h_dn_ptrs.assign((size_t) m_sub, nullptr);
+        }
 
         ++agg_tok_epoch_;
         if (agg_tok_epoch_ == 0u) {
@@ -20049,6 +20146,7 @@ void Engine::moe_rows_agg(Layer& L, int il, int n, int next_moe_il) {
         int row = 0;
         int most_sub = 0;
         int sub_n_tok = 0;
+        int mpp_tile_idx = 0;
         std::vector<const uint8_t*> ptr_table_h_gu;
         std::vector<const uint8_t*> ptr_table_h_down;
         if (ptr_table && moe_i8_try) {
@@ -20071,6 +20169,31 @@ void Engine::moe_rows_agg(Layer& L, int il, int n, int next_moe_il) {
             }
             const int off = slice_off[j];
             const int len = slice_len[j];
+            if (mpp_tg_active) {
+                if (len > 0) {
+                    const uint8_t* gp =
+                        sub_w_gu ? sub_w_gu[j]
+                                 : (ptr_table ? reinterpret_cast<const uint8_t*>((uintptr_t) sub_at_off[j])
+                                              : (use_by_at ? (w_gu + sub_at_off[j]) : (w_gu + (size_t) j * w_gu_stride)));
+                    const uint8_t* dp =
+                        sub_w_down ? sub_w_down[j]
+                                   : (ptr_table ? reinterpret_cast<const uint8_t*>((uintptr_t) sub_at_down[j])
+                                                : (use_by_at ? (w_down + sub_at_off[j]) : (w_down + (size_t) j * w_down_stride)));
+                    mpp_h_gu_ptrs[(size_t) j] = gp;
+                    mpp_h_dn_ptrs[(size_t) j] = dp;
+                    h_mpp_gu_ptrs[j] = reinterpret_cast<uint64_t>(gp);
+                    h_mpp_dn_ptrs[j] = reinterpret_cast<uint64_t>(dp);
+                    for (int tile_off = 0; tile_off < len; tile_off += 64) {
+                        const int r = std::min(64, len - tile_off);
+                        h_mpp_tiles[2 * mpp_tile_idx] = static_cast<int32_t>(uint32_t(j) | (uint32_t(r) << 16u));
+                        h_mpp_tiles[2 * mpp_tile_idx + 1] = row + tile_off;
+                        ++mpp_tile_idx;
+                    }
+                } else {
+                    h_mpp_gu_ptrs[j] = 0;
+                    h_mpp_dn_ptrs[j] = 0;
+                }
+            }
             most_sub = std::max(most_sub, len);
             for (int k = 0; k < len; ++k) {
                 const int32_t t = agg_row_tok_[(size_t) (off + k)];
@@ -20089,6 +20212,7 @@ void Engine::moe_rows_agg(Layer& L, int il, int n, int next_moe_il) {
             }
         }
         h_sub_bounds[m_sub] = row;
+        if (mpp_tg_active) h_mpp_meta[0] = static_cast<uint32_t>(mpp_tile_idx);
 
         auto [h_tok_ids, d_tok_ids] = alloc_tab.template operator()<int32_t>((size_t) sub_n_tok);
         auto [h_tok_off, d_tok_off] = alloc_tab.template operator()<int32_t>((size_t) sub_n_tok + 1);
@@ -20143,108 +20267,137 @@ void Engine::moe_rows_agg(Layer& L, int il, int n, int next_moe_il) {
             gp.stream = st_;
             gu_i8_done = metal_detail::metal_moe_i8_gu(gp);
         }
+        bool mpp_tg_done = false;
         if (!gu_i8_done) {
             gather_half(agg_d_xq_, d_sub_tok, mq_, n_embd_, sub_rows, n, st_);
 
-            if (dq || sub_w_gu != nullptr) {
-                for (int j = 0; j < m_sub; ++j) {
-                    const int len = slice_len[j];
-                    if (len <= 0) continue;
-                    const int row_j = h_sub_bounds[j];
-                    const uint8_t* w_j =
-                        sub_w_gu ? sub_w_gu[j]
-                                 : (ptr_table ? reinterpret_cast<const uint8_t*>((uintptr_t) sub_at_off[j])
-                                              : (use_by_at ? (w_gu + sub_at_off[j]) : (w_gu + (size_t) j * w_gu_stride)));
-                    mmq_->mul(w_j, gt, gu_rows, n_embd_, 0, 1,
-                              static_cast<const uint8_t*>(mq_) + (size_t) row_j * (size_t) n_embd_ * 2,
-                              nullptr, nullptr, len, len, gu_ + (size_t) row_j * (size_t) ff2, ff2, st_, nullptr);
-                }
-            } else if (use_by_at) {
-                mmq_->mul_at(w_gu, d_sub_at, gt, gu_rows, n_embd_, m_sub, mq_, d_sub_bounds, iota_, sub_rows, most_sub,
-                             gu_, ff2, st_, nullptr);
-            } else {
-                mmq_->mul(w_gu, gt, gu_rows, n_embd_, w_gu_stride, m_sub, mq_, d_sub_bounds, iota_, sub_rows, most_sub,
-                          gu_, ff2, st_, nullptr);
-                if (L.mixed()) {
-                    mmq_->mul(w_gu + L.gu_bytes, ut, ff, n_embd_, w_gu_stride, m_sub, mq_, d_sub_bounds, iota_, sub_rows,
-                              most_sub, gu_ + ff, ff2, st_, nullptr);
-                }
+            if (mpp_tg_active && mpp_tile_idx > 0) {
+                metal_detail::MoeMppTgSubbatchParams tp{};
+                tp.d_gu_ptrs = d_mpp_gu_ptrs;
+                tp.d_dn_ptrs = d_mpp_dn_ptrs;
+                tp.h_gu_ptrs = mpp_h_gu_ptrs.data();
+                tp.h_dn_ptrs = mpp_h_dn_ptrs.data();
+                tp.up_off = L.gu_bytes;
+                tp.down_off = 0;
+                tp.gu_type = gt;
+                tp.d_type = dt;
+                tp.n_embd = n_embd_;
+                tp.n_ff = n_ff_exp_;
+                tp.m_sub = m_sub;
+                tp.sub_rows = sub_rows;
+                tp.n_tiles = mpp_tile_idx;
+                tp.clamp_limit = limit;
+                tp.x_f16 = mq_;
+                tp.hs_f16 = mq2_;
+                tp.dx_f32 = dx_;
+                tp.d_tiles = d_mpp_tiles;
+                tp.d_meta = d_mpp_meta;
+                tp.stream = st_;
+                mpp_tg_done = metal_detail::metal_moe_mpp_tg_subbatch(tp);
             }
-        }
-
-        const auto try_i8_down = [&](bool fused) {
-            metal_detail::MoeI8DownParams dp{};
-            dp.w_base = ptr_table ? nullptr : w_down;
-            dp.d_at = (use_by_at && !ptr_table) ? d_sub_at : nullptr;
-            dp.d_ptrs = need_d_ptrs ? d_sub_w_down
-                                    : (ptr_table ? reinterpret_cast<const uint64_t*>(d_sub_at_down) : nullptr);
-            dp.h_ptrs = need_d_ptrs ? sub_w_down : (ptr_table ? ptr_table_h_down.data() : nullptr);
-            dp.w_stride = w_down_stride;
-            dp.type = dt;
-            dp.nr = n_embd_;
-            dp.nc = ff;
-            dp.gu_f32 = fused ? gu_ : nullptr;
-            dp.clamp_limit = fused ? limit : 0.0f;
-            dp.src_f16 = fused ? nullptr : mq2_;
-            dp.d_bounds = d_sub_bounds;
-            dp.h_slice_len = slice_len;
-            dp.m_sub = m_sub;
-            dp.sub_rows = sub_rows;
-            dp.y = dx_;
-            dp.ld = n_embd_;
-            dp.stream = st_;
-            return metal_detail::metal_moe_i8_down(dp);
-        };
-        const bool fused_swiglu_down_ok = moe_i8_try && !need_ex && !gelu_ && situ_beta_ <= 0;
-        if (!fused_swiglu_down_ok || !try_i8_down(true)) {
-            metal_detail::ScopedSuppressDenseI8 suppress_i8(
-                moe_i8_try && metal_detail::metal_moe_i8_mode() == metal_detail::MoeI8Mode::GuOnly);
-            ExpertScales er = es;
-            er.ids = need_ex ? d_sub_ex : nullptr;
-            bool act_half = false;
-            if (!guard) {
-                if (situ_beta_ > 0)
-                    act_half = situ_half_rows(gu_, mq2_, n_ff_exp_, sub_rows, situ_beta_, situ_lb_, st_, &er);
-                else if (gelu_)
-                    act_half = geglu_half_rows(gu_, mq2_, n_ff_exp_, sub_rows, st_, &er);
-                else
-                    act_half = swiglu_clamp_half_rows(gu_, mq2_, n_ff_exp_, sub_rows, limit, st_, &er);
-            }
-            if (!act_half) {
-                if (situ_beta_ > 0)
-                    situ_rows(gu_, hx_, n_ff_exp_, sub_rows, situ_beta_, situ_lb_, st_, nullptr, &er);
-                else if (gelu_)
-                    geglu_rows(gu_, hx_, n_ff_exp_, sub_rows, st_, &er);
-                else
-                    swiglu_clamp_rows(gu_, hx_, n_ff_exp_, sub_rows, limit, st_, &er);
-                if (guard) guard_half_sums(hx_, ff, n_ff_exp_, sub_rows, hf_, st_);
-                Mmq::quantize(hx_, nullptr, mq2_, dt, ff, ff, sub_rows, st_);
-            }
-            const bool down_i8_done = moe_i8_try && !fused_swiglu_down_ok && act_half && try_i8_down(false);
-            if (!down_i8_done) {
-                if (dq || sub_w_down != nullptr) {
+            if (!mpp_tg_done) {
+                if (dq || sub_w_gu != nullptr) {
                     for (int j = 0; j < m_sub; ++j) {
                         const int len = slice_len[j];
                         if (len <= 0) continue;
                         const int row_j = h_sub_bounds[j];
-                        const uint8_t* wd_j =
-                            sub_w_down ? sub_w_down[j]
-                                       : (ptr_table ? reinterpret_cast<const uint8_t*>((uintptr_t) sub_at_down[j])
-                                                    : (use_by_at ? (w_down + sub_at_off[j]) : (w_down + (size_t) j * w_down_stride)));
-                        mmq_->mul(wd_j, dt, n_embd_, ff, 0, 1,
-                                  static_cast<const uint8_t*>(mq2_) + (size_t) row_j * (size_t) ff * 2,
-                                  nullptr, nullptr, len, len, dx_ + (size_t) row_j * (size_t) n_embd_, n_embd_, st_, nullptr);
+                        const uint8_t* w_j =
+                            sub_w_gu ? sub_w_gu[j]
+                                     : (ptr_table ? reinterpret_cast<const uint8_t*>((uintptr_t) sub_at_off[j])
+                                                  : (use_by_at ? (w_gu + sub_at_off[j]) : (w_gu + (size_t) j * w_gu_stride)));
+                        mmq_->mul(w_j, gt, gu_rows, n_embd_, 0, 1,
+                                  static_cast<const uint8_t*>(mq_) + (size_t) row_j * (size_t) n_embd_ * 2,
+                                  nullptr, nullptr, len, len, gu_ + (size_t) row_j * (size_t) ff2, ff2, st_, nullptr);
                     }
                 } else if (use_by_at) {
-                    mmq_->mul_at(w_down, ptr_table ? d_sub_at_down : d_sub_at, dt, n_embd_, ff, m_sub, mq2_,
-                                 d_sub_bounds, iota_, sub_rows, most_sub, dx_, n_embd_, st_, nullptr);
+                    mmq_->mul_at(w_gu, d_sub_at, gt, gu_rows, n_embd_, m_sub, mq_, d_sub_bounds, iota_, sub_rows, most_sub,
+                                 gu_, ff2, st_, nullptr);
                 } else {
-                    mmq_->mul(w_down, dt, n_embd_, ff, w_down_stride, m_sub, mq2_, d_sub_bounds, iota_, sub_rows, most_sub,
-                              dx_, n_embd_, st_, nullptr);
+                    mmq_->mul(w_gu, gt, gu_rows, n_embd_, w_gu_stride, m_sub, mq_, d_sub_bounds, iota_, sub_rows, most_sub,
+                              gu_, ff2, st_, nullptr);
+                    if (L.mixed()) {
+                        mmq_->mul(w_gu + L.gu_bytes, ut, ff, n_embd_, w_gu_stride, m_sub, mq_, d_sub_bounds, iota_, sub_rows,
+                                  most_sub, gu_ + ff, ff2, st_, nullptr);
+                    }
                 }
             }
         }
-        if (guard) scale_rows(dx_, n_embd_, n_embd_, sub_rows, iota_, hf_, false, st_);
+
+        if (!mpp_tg_done) {
+            const auto try_i8_down = [&](bool fused) {
+                metal_detail::MoeI8DownParams dp{};
+                dp.w_base = ptr_table ? nullptr : w_down;
+                dp.d_at = (use_by_at && !ptr_table) ? d_sub_at : nullptr;
+                dp.d_ptrs = need_d_ptrs ? d_sub_w_down
+                                        : (ptr_table ? reinterpret_cast<const uint64_t*>(d_sub_at_down) : nullptr);
+                dp.h_ptrs = need_d_ptrs ? sub_w_down : (ptr_table ? ptr_table_h_down.data() : nullptr);
+                dp.w_stride = w_down_stride;
+                dp.type = dt;
+                dp.nr = n_embd_;
+                dp.nc = ff;
+                dp.gu_f32 = fused ? gu_ : nullptr;
+                dp.clamp_limit = fused ? limit : 0.0f;
+                dp.src_f16 = fused ? nullptr : mq2_;
+                dp.d_bounds = d_sub_bounds;
+                dp.h_slice_len = slice_len;
+                dp.m_sub = m_sub;
+                dp.sub_rows = sub_rows;
+                dp.y = dx_;
+                dp.ld = n_embd_;
+                dp.stream = st_;
+                return metal_detail::metal_moe_i8_down(dp);
+            };
+            const bool fused_swiglu_down_ok = moe_i8_try && !need_ex && !gelu_ && situ_beta_ <= 0;
+            if (!fused_swiglu_down_ok || !try_i8_down(true)) {
+                metal_detail::ScopedSuppressDenseI8 suppress_i8(
+                    moe_i8_try && metal_detail::metal_moe_i8_mode() == metal_detail::MoeI8Mode::GuOnly);
+                ExpertScales er = es;
+                er.ids = need_ex ? d_sub_ex : nullptr;
+                bool act_half = false;
+                if (!guard) {
+                    if (situ_beta_ > 0)
+                        act_half = situ_half_rows(gu_, mq2_, n_ff_exp_, sub_rows, situ_beta_, situ_lb_, st_, &er);
+                    else if (gelu_)
+                        act_half = geglu_half_rows(gu_, mq2_, n_ff_exp_, sub_rows, st_, &er);
+                    else
+                        act_half = swiglu_clamp_half_rows(gu_, mq2_, n_ff_exp_, sub_rows, limit, st_, &er);
+                }
+                if (!act_half) {
+                    if (situ_beta_ > 0)
+                        situ_rows(gu_, hx_, n_ff_exp_, sub_rows, situ_beta_, situ_lb_, st_, nullptr, &er);
+                    else if (gelu_)
+                        geglu_rows(gu_, hx_, n_ff_exp_, sub_rows, st_, &er);
+                    else
+                        swiglu_clamp_rows(gu_, hx_, n_ff_exp_, sub_rows, limit, st_, &er);
+                    if (guard) guard_half_sums(hx_, ff, n_ff_exp_, sub_rows, hf_, st_);
+                    Mmq::quantize(hx_, nullptr, mq2_, dt, ff, ff, sub_rows, st_);
+                }
+                const bool down_i8_done = moe_i8_try && !fused_swiglu_down_ok && act_half && try_i8_down(false);
+                if (!down_i8_done) {
+                    if (dq || sub_w_down != nullptr) {
+                        for (int j = 0; j < m_sub; ++j) {
+                            const int len = slice_len[j];
+                            if (len <= 0) continue;
+                            const int row_j = h_sub_bounds[j];
+                            const uint8_t* wd_j =
+                                sub_w_down ? sub_w_down[j]
+                                           : (ptr_table ? reinterpret_cast<const uint8_t*>((uintptr_t) sub_at_down[j])
+                                                        : (use_by_at ? (w_down + sub_at_off[j]) : (w_down + (size_t) j * w_down_stride)));
+                            mmq_->mul(wd_j, dt, n_embd_, ff, 0, 1,
+                                      static_cast<const uint8_t*>(mq2_) + (size_t) row_j * (size_t) ff * 2,
+                                      nullptr, nullptr, len, len, dx_ + (size_t) row_j * (size_t) n_embd_, n_embd_, st_, nullptr);
+                        }
+                    } else if (use_by_at) {
+                        mmq_->mul_at(w_down, ptr_table ? d_sub_at_down : d_sub_at, dt, n_embd_, ff, m_sub, mq2_,
+                                     d_sub_bounds, iota_, sub_rows, most_sub, dx_, n_embd_, st_, nullptr);
+                    } else {
+                        mmq_->mul(w_down, dt, n_embd_, ff, w_down_stride, m_sub, mq2_, d_sub_bounds, iota_, sub_rows, most_sub,
+                                  dx_, n_embd_, st_, nullptr);
+                    }
+                }
+            }
+            if (guard) scale_rows(dx_, n_embd_, n_embd_, sub_rows, iota_, hf_, false, st_);
+        }
 
         moe_gather_add(dx_, d_tok_ids, d_tok_off, d_gather_row, d_gather_w, agg_fo_, n_embd_, sub_n_tok, sub_rows, n,
                        st_);
@@ -20287,18 +20440,19 @@ void Engine::moe_rows_agg(Layer& L, int il, int n, int next_moe_il) {
     int sme_cpu_rows = 0;
     bool sme_bandit_measure = false;
     int sme_bandit_arm = 0;
+    const char* sh_env = std::getenv("STRATA_POLY_SME_SHARE");
+    const char* mr_env = std::getenv("STRATA_POLY_SME_MIN_ROWS");
+    const metal_detail::MetalHwTopo& hw = metal_detail::hw_topo();
+    const bool small_non_a10_gpu = !hw.is_apple10 && hw.gpu_cores > 0 && hw.gpu_cores <= 16;
     const SmePrefillEnv sme_env = read_sme_prefill_env();
-    // Keep default --moe-agg (without STRATA_METAL_SME_LONG=1 or explicit STRATA_POLY_SME_PREFILL=1/<share>) 100% GPU-only.
+    // Keep default --moe-agg GPU-only unless STRATA_METAL_SME_LONG=1 or explicit STRATA_POLY_SME_PREFILL is set.
     const bool sme_opt_in = (!sme_env.auto_mode || sme_env.long_prefill);
     const bool sme_agg_eligible =
         sme_opt_in && rg_all > 0 && agg_h_xq_ != nullptr &&
-        (n_round == 0 || (metal_ring && n_round <= 2)) &&
         sme_prefill_eligible_for(sme_env, n, pbias, ahead, gt, ut, dt);
     if (sme_agg_eligible) {
         float sme_share = sme_env.share;
-        const char* sh_env = std::getenv("STRATA_POLY_SME_SHARE");
         const bool sme_auto_long_share = (sme_env.auto_mode && sme_env.long_prefill && !(sh_env && *sh_env));
-        const char* mr_env = std::getenv("STRATA_POLY_SME_MIN_ROWS");
         const int min_r = (!sme_auto_long_share && sme_share >= 0.999f)
                               ? 1
                               : ((sme_env.auto_mode && !(mr_env && *mr_env)) ? std::max(sme_env.min_rows, 32)
@@ -20306,20 +20460,24 @@ void Engine::moe_rows_agg(Layer& L, int il, int n, int next_moe_il) {
         on_sme_.assign((size_t) n_expert_, 0);
         sme_cand_.clear();
         sme_experts_.clear();
+        const auto is_resident = [&](int e) -> bool {
+            return (L.slot[(size_t) e] && gpu::host_view(L.slot[(size_t) e]) != nullptr) ||
+                   pool_has(il, e) != nullptr || mirror(il, e) != nullptr;
+        };
+        const bool can_stage_cold_sme = (metal_ring && n_round > 0 && n_round <= 2);
         const auto can_read_agg = [&](int e) -> bool {
-            if (L.slot[(size_t) e]) return gpu::host_view(L.slot[(size_t) e]) != nullptr;
-            if (metal_ring && n_round > 0 && n_round <= 2) return true;
-            if (pool_has(il, e) || mirror(il, e)) return true;
-            return L.exp_gate != nullptr && L.exp_up != nullptr && L.exp_down != nullptr;
+            if (is_resident(e)) return true;
+            if (L.slot[(size_t) e]) return false;
+            return can_stage_cold_sme;
         };
         for (int e = 0; e < n_expert_; ++e) {
             if (count_[(size_t) e] < min_r) continue;
-            if (sme_env.auto_mode && L.slot[(size_t) e]) continue;
             if (!can_read_agg(e)) continue;
             sme_cand_.push_back(e);
         }
         if (sme_auto_long_share) {
-            if (metal_detail::metal_autotune_enabled() && !sme_cand_.empty() &&
+            // Skip bandit sync stalls on small-core non-Apple10 GPUs; keep bandit for explicit SME_LONG on >16-core/Apple10 GPUs.
+            if (!small_non_a10_gpu && metal_detail::metal_autotune_enabled() && !sme_cand_.empty() &&
                 (int) (0.30f * (float) rg_all) > 0) {
                 const auto pick = sme_share_bandit_.pick();
                 sme_bandit_arm = pick.arm;
@@ -20332,9 +20490,9 @@ void Engine::moe_rows_agg(Layer& L, int il, int n, int next_moe_il) {
         const int target_rows = sme_share >= 0.999f ? rg_all : (int) (sme_share * (float) rg_all);
         if (target_rows > 0 && !sme_cand_.empty()) {
             std::stable_sort(sme_cand_.begin(), sme_cand_.end(), [&](int32_t a, int32_t b) {
-                const bool ac = L.slot[(size_t) a] != nullptr;
-                const bool bc = L.slot[(size_t) b] != nullptr;
-                if (ac != bc) return !ac;
+                const bool ar = is_resident(a);
+                const bool br = is_resident(b);
+                if (ar != br) return ar;
                 return count_[(size_t) a] > count_[(size_t) b];
             });
             for (const int32_t e : sme_cand_) {
@@ -20730,7 +20888,14 @@ void Engine::moe_rows_agg(Layer& L, int il, int n, int next_moe_il) {
         unsigned slot;
         bool needs_stage;
     };
-    const auto build_ring_order = [&]() -> std::vector<RingStep> {
+    const auto build_ring_order = [&](bool use_eff_cnt = false) -> std::vector<RingStep> {
+        const auto step_rows = [&](int r) {
+            if (!use_eff_cnt) return round_rows(r);
+            int sum = 0;
+            const int g0 = round_[(size_t) r], g1 = round_[(size_t) r + 1];
+            for (int g = g0; g < g1; ++g) sum += eff_cnt(group_[(size_t) g]);
+            return sum;
+        };
         int hit_round[2] = {-1, -1};
         std::vector<int> round_slot((size_t) n_round, -1);
         for (int s = 0; s < 2; ++s) {
@@ -20749,9 +20914,9 @@ void Engine::moe_rows_agg(Layer& L, int il, int n, int next_moe_il) {
         order.reserve((size_t) n_round);
         int res_slots[2], n_res = 0;
         for (int s = 0; s < 2; ++s) {
-            if (hit_round[s] >= 0 && round_rows(hit_round[s]) > 0) res_slots[n_res++] = s;
+            if (hit_round[s] >= 0 && step_rows(hit_round[s]) > 0) res_slots[n_res++] = s;
         }
-        if (n_res == 2 && round_rows(hit_round[res_slots[1]]) < round_rows(hit_round[res_slots[0]])) {
+        if (n_res == 2 && step_rows(hit_round[res_slots[1]]) < step_rows(hit_round[res_slots[0]])) {
             std::swap(res_slots[0], res_slots[1]);
         }
         for (int i = 0; i < n_res; ++i) {
@@ -20762,7 +20927,7 @@ void Engine::moe_rows_agg(Layer& L, int il, int n, int next_moe_il) {
                              : (n_res == 1) ? (unsigned) (1 - res_slots[0])
                                             : 0u;
         for (int r = 0; r < n_round; ++r) {
-            if (round_slot[(size_t) r] >= 0 || round_rows(r) <= 0) continue;
+            if (round_slot[(size_t) r] >= 0 || step_rows(r) <= 0) continue;
             order.push_back({r, next_slot, true});
             next_slot ^= 1u;
         }
@@ -20807,93 +20972,14 @@ void Engine::moe_rows_agg(Layer& L, int il, int n, int next_moe_il) {
     sme_bandit_timer.start();
 
     if (use_agg_sme) {
-        // Step 1: Stage sync first (<= 2 ring halves -> zero concurrent writer on stage_ during CPU SME2).
-        struct StagedHostPtr {
-            const uint8_t* wg = nullptr;
-            const uint8_t* wu = nullptr;
-            const uint8_t* wd = nullptr;
-        };
-        std::vector<StagedHostPtr> staged_ptrs;
-        std::vector<RingStep> order;
-        if (metal_ring && n_round > 0) {
-            order = build_ring_order();
-            for (const RingStep& st : order) {
-                if (st.needs_stage) {
-                    const int g0 = round_[(size_t) st.r], m = round_[(size_t) st.r + 1] - g0;
-                    metal_stage_launch(L, il, group_.data() + g0, m, st.slot);
-                }
-            }
-            staged_ptrs.resize((size_t) n_expert_);
-            for (const RingStep& st : order) {
-                metal_stage_wait(st.slot);
-                const int g0 = round_[(size_t) st.r], m = round_[(size_t) st.r + 1] - g0;
-                const uint8_t* const h_sb =
-                    static_cast<const uint8_t*>(gpu::host_view(stage_)) + (size_t) st.slot * ring_stride_;
-                const size_t down_at = pad((size_t) m * step);
-                for (int j = 0; j < m; ++j) {
-                    const int32_t e = group_[(size_t) (g0 + j)];
-                    if (e >= 0 && e < n_expert_) {
-                        staged_ptrs[(size_t) e] = {h_sb + (size_t) j * step,
-                                                   h_sb + (size_t) j * step + L.gu_bytes,
-                                                   h_sb + down_at + (size_t) j * L.d_bytes};
-                    }
-                }
-            }
-        }
-
-        // Step 2: Enqueue ALL GPU MoE work (skipping on_sme_) and submit immediately without pre-staging next layer.
-        bool any_gpu_work = exec_cached_pass();
-        bool slot_gpu_used[2] = {false, false};
-        for (const RingStep& st : order) {
-            const int g0 = round_[(size_t) st.r], m = round_[(size_t) st.r + 1] - g0;
-            int gpu_round_rows = 0;
-            for (int g = g0; g < g0 + m; ++g) gpu_round_rows += eff_cnt(group_[(size_t) g]);
-            if (gpu_round_rows <= 0) continue;
-            const uint8_t* const sb = stage_ + (size_t) st.slot * ring_stride_;
-            run_cold_round(sb, g0, m);
-            ck(cudaEventRecord((cudaEvent_t) ev_slot_free_[st.slot], cs(st_)), "expert staging");
-            mstage_ev_recorded_[st.slot] = true;
-            slot_gpu_used[st.slot] = true;
-            any_gpu_work = true;
-        }
-        if (any_gpu_work) {
-            ck(gpu::metal::submit(cs(st_)), "moe_agg sme gpu submit");
-        }
-
-        // Step 3: Execute ALL CPU SME2 jobs concurrently with M4 GPU using pre-quantized UMA agg_h_xq_.
-        sme_jobs_.clear();
-        sme_jobs_.reserve(sme_experts_.size());
+        // Partition SME2 experts into immediately resident jobs (zero disk I/O / zero stage wait) vs cold staged experts.
         const size_t gu_row_b = L.gu_bytes / (size_t) n_ff_exp_;
         const size_t u_row_b = L.u_bytes / (size_t) n_ff_exp_;
         const size_t d_row_b = L.d_bytes / (size_t) n_embd_;
         const uint8_t* kept_row = kept_.empty() ? nullptr : kept_.data() + (size_t) il * n_expert_;
         const bool allow_mapped_all = (!stage_uncached_ && !pool_ && opt_.ram_experts_mib < 0 && !bounded_pinned_);
-        for (const int32_t e : sme_experts_) {
+        const auto make_sme_job = [&](int32_t e, const uint8_t* wg, const uint8_t* wu, const uint8_t* wd) {
             const size_t ue = (size_t) e;
-            const uint8_t *wg = nullptr, *wu = nullptr, *wd = nullptr;
-            if (!staged_ptrs.empty() && staged_ptrs[ue].wg != nullptr) {
-                wg = staged_ptrs[ue].wg;
-                wu = staged_ptrs[ue].wu;
-                wd = staged_ptrs[ue].wd;
-            } else if (L.slot[ue]) {
-                const uint8_t* base = static_cast<const uint8_t*>(gpu::host_view(L.slot[ue]));
-                wg = base;
-                wu = base + L.gu_bytes;
-                wd = base + L.gu2();
-            } else if (const uint8_t* p = pool_has(il, e)) {
-                wg = p;
-                wu = p + L.gu_bytes;
-                wd = p + L.gu2();
-            } else if (const uint8_t* m = mirror(il, e)) {
-                wg = m;
-                wu = m + L.gu_bytes;
-                wd = m + L.gu2();
-            } else if (allow_mapped_all || (kept_row && kept_row[ue])) {
-                wg = L.exp_gate + ue * L.gu_stride;
-                wu = L.exp_up + ue * L.u_stride;
-                wd = L.exp_down + ue * L.d_bytes;
-                clear_host_dropped(il, ue);
-            }
             SmeExpertJob job{};
             job.expert_id = e;
             job.w_gate = wg;
@@ -20911,59 +20997,251 @@ void Engine::moe_rows_agg(Layer& L, int il, int n, int next_moe_il) {
             job.gate_scale = L.h_s_gate.empty() ? 1.0f : L.h_s_gate[ue];
             job.up_scale = L.h_s_up.empty() ? 1.0f : L.h_s_up[ue];
             job.down_scale = 1.0f; // agg_row_w_ already multiplied L.h_s_down[ue]
-            sme_jobs_.push_back(job);
-        }
+            return job;
+        };
 
-        std::memset(agg_h_cpu_, 0, (size_t) n * (size_t) n_embd_ * sizeof(float));
-        if (!sme_runner_) sme_runner_ = std::make_unique<SmePrefillRunner>();
-        const __fp16* const xq_f16 = reinterpret_cast<const __fp16*>(agg_h_xq_);
-        const Clock::time_point sme_t0 = Clock::now();
-        const size_t expert_buf_need = L.gu2() + L.d_bytes;
-        for (SmeExpertJob& job : sme_jobs_) {
-            if (!job.w_gate) {
-                if (sme_expert_buf_.size() < expert_buf_need) sme_expert_buf_.resize(expert_buf_need);
-                const size_t ue = (size_t) job.expert_id;
-                const bool use_uncached = stage_expert_uncached(il, ue);
-                uint8_t* const buf = sme_expert_buf_.data();
-                bool touched_mmap = false;
-                const auto load_mat = [&](uint8_t* dst, const uint8_t* src, size_t bytes) {
-                    if (!read_file(dst, src, bytes, /*copy=*/false, /*uncached=*/use_uncached)) {
-                        std::memcpy(dst, src, bytes);
-                        touched_mmap = true;
-                    }
-                };
-                load_mat(buf, L.exp_gate + ue * L.gu_stride, L.gu_bytes);
-                load_mat(buf + L.gu_bytes, L.exp_up + ue * L.u_stride, L.u_bytes);
-                load_mat(buf + L.gu2(), L.exp_down + ue * L.d_bytes, L.d_bytes);
-                if (touched_mmap) clear_host_dropped(il, ue);
-                job.w_gate = buf;
-                job.w_up = buf + L.gu_bytes;
-                job.w_down = buf + L.gu2();
+        sme_jobs_.clear();
+        sme_jobs_.reserve(sme_experts_.size());
+        std::vector<int32_t> cold_sme_experts;
+        for (const int32_t e : sme_experts_) {
+            const size_t ue = (size_t) e;
+            const uint8_t *wg = nullptr, *wu = nullptr, *wd = nullptr;
+            if (const uint8_t* base = L.slot[ue] ? static_cast<const uint8_t*>(gpu::host_view(L.slot[ue])) : nullptr) {
+                wg = base;
+                wu = base + L.gu_bytes;
+                wd = base + L.gu2();
+            } else if (const uint8_t* p = pool_has(il, e)) {
+                wg = p;
+                wu = p + L.gu_bytes;
+                wd = p + L.gu2();
+            } else if (const uint8_t* m = mirror(il, e)) {
+                wg = m;
+                wu = m + L.gu_bytes;
+                wd = m + L.gu2();
+            } else if ((allow_mapped_all || (kept_row && kept_row[ue])) &&
+                       L.exp_gate && L.exp_up && L.exp_down) {
+                wg = L.exp_gate + ue * L.gu_stride;
+                wu = L.exp_up + ue * L.u_stride;
+                wd = L.exp_down + ue * L.d_bytes;
+                clear_host_dropped(il, ue);
             }
-            sme_runner_->run_experts_f16(&job, 1, xq_f16, n, n_embd_, n_ff_exp_,
-                                         limit, gelu_, situ_beta_, situ_lb_, agg_h_cpu_, sme_env.fp32);
+            if (wg) {
+                sme_jobs_.push_back(make_sme_job(e, wg, wu, wd));
+            } else {
+                cold_sme_experts.push_back(e);
+            }
         }
-        stats_.cpu_ms += ms_since(sme_t0);
-        stats_.gpu_experts += (rg_all - sme_cpu_rows);
-        stats_.cpu_experts += sme_cpu_rows;
-        std::atomic_thread_fence(std::memory_order_release);
 
-        // Step 4: Merge CPU SME2 output onto agg_fo_ and launch deferred next-layer pre-staging.
-        axpy(agg_d_cpu_, 1.0f, agg_fo_, n * n_embd_, true, st_);
-        if (metal_ring && next_moe_il >= 0 && ahead) {
-            const unsigned target_slot =
-                !slot_gpu_used[0] ? 0u
-                                  : (!slot_gpu_used[1] ? 1u : (order.empty() ? 0u : order.front().slot));
-            Layer& Lnext = layers_[(size_t) next_moe_il];
-            plan_ahead(Lnext, next_moe_il);
-            int ring_n_next = 0;
-            if (ring_plan_for(Lnext, &ring_n_next)) {
-                const int m0 = std::min(ring_n_next, (int) Lnext.ahead.size());
-                if (m0 > 0 && !mstage_half_[target_slot].matches(next_moe_il, Lnext.ahead.data(), m0)) {
-                    metal_stage_launch(Lnext, next_moe_il, Lnext.ahead.data(), m0, target_slot);
+        // Step 1: Kick off GPU cached pass + async cold staging immediately (no metal_stage_wait).
+        std::vector<RingStep> order;
+        if (metal_ring && n_round > 0) {
+            order = build_ring_order(cold_sme_experts.empty());
+        }
+        const bool any_gpu_work = exec_cached_pass();
+        bool submitted_gpu = false;
+        if (metal_ring && !order.empty()) {
+            for (unsigned s = 0; s < 2; ++s) {
+                for (const RingStep& st : order) {
+                    if (st.slot != s) continue;
+                    if (st.needs_stage) {
+                        const int g0 = round_[(size_t) st.r], m = round_[(size_t) st.r + 1] - g0;
+                        if (!submitted_gpu) {
+                            ck(gpu::metal::submit(cs(st_)), "moe_agg sme gpu submit");
+                            submitted_gpu = true;
+                        }
+                        metal_stage_launch(L, il, group_.data() + g0, m, s);
+                    }
+                    break;
                 }
             }
         }
+        if (any_gpu_work && !submitted_gpu) {
+            ck(gpu::metal::submit(cs(st_)), "moe_agg sme gpu submit");
+            submitted_gpu = true;
+        }
+
+        // Step 2: Run all resident SME2 jobs on CPU concurrently with GPU cached pass and async NVMe staging.
+        std::memset(agg_h_cpu_, 0, (size_t) n * (size_t) n_embd_ * sizeof(float));
+        if (!sme_runner_) sme_runner_ = std::make_unique<SmePrefillRunner>();
+        const __fp16* const xq_f16 = reinterpret_cast<const __fp16*>(agg_h_xq_);
+        double sme_cpu_ms = 0.0;
+        if (!sme_jobs_.empty()) {
+            const Clock::time_point sme_t0 = Clock::now();
+            sme_runner_->run_experts_f16(sme_jobs_.data(), (int) sme_jobs_.size(), xq_f16, n, n_embd_, n_ff_exp_,
+                                         limit, gelu_, situ_beta_, situ_lb_, agg_h_cpu_, sme_env.fp32);
+            sme_cpu_ms += ms_since(sme_t0);
+        }
+
+        // Step 3: Drain cold rounds in order, streaming to GPU (and running staged cold SME2 jobs if any).
+        if (cold_sme_experts.empty()) {
+            if (metal_ring) {
+                bool next_layer_launched = false;
+                for (size_t idx = 0; idx < order.size(); ++idx) {
+                    const int r = order[idx].r;
+                    const unsigned slot = order[idx].slot;
+                    const int g0 = round_[(size_t) r], m = round_[(size_t) r + 1] - g0;
+                    const uint8_t* const sb = stage_ + (size_t) slot * ring_stride_;
+                    metal_stage_wait(slot);
+                    int gpu_round_rows = 0;
+                    for (int g = g0; g < g0 + m; ++g) gpu_round_rows += eff_cnt(group_[(size_t) g]);
+                    if (gpu_round_rows > 0) {
+                        run_cold_round(sb, g0, m);
+                        ck(cudaEventRecord((cudaEvent_t) ev_slot_free_[slot], cs(st_)), "expert staging");
+                        mstage_ev_recorded_[slot] = true;
+                        ck(gpu::metal::submit(cs(st_)), "expert staging");
+                    }
+                    bool slot_reused = false;
+                    for (size_t nxt = idx + 1; nxt < order.size(); ++nxt) {
+                        if (order[nxt].slot == slot) {
+                            const int nr = order[nxt].r;
+                            const int ng0 = round_[(size_t) nr], nm = round_[(size_t) nr + 1] - ng0;
+                            metal_stage_launch(L, il, group_.data() + ng0, nm, slot);
+                            slot_reused = true;
+                            break;
+                        }
+                    }
+                    if (!slot_reused && idx + 1 < order.size() && !next_layer_launched && next_moe_il >= 0 && ahead) {
+                        Layer& Lnext = layers_[(size_t) next_moe_il];
+                        plan_ahead(Lnext, next_moe_il);
+                        int ring_n_next = 0;
+                        if (ring_plan_for(Lnext, &ring_n_next)) {
+                            const int m0 = std::min(ring_n_next, (int) Lnext.ahead.size());
+                            if (m0 > 0 && !mstage_half_[slot].matches(next_moe_il, Lnext.ahead.data(), m0)) {
+                                metal_stage_launch(Lnext, next_moe_il, Lnext.ahead.data(), m0, slot);
+                            }
+                            next_layer_launched = true;
+                        }
+                    }
+                }
+                if (!next_layer_launched && next_moe_il >= 0 && ahead) {
+                    const unsigned target_slot = order.empty() ? 0u : (order.back().slot ^ 1u);
+                    Layer& Lnext = layers_[(size_t) next_moe_il];
+                    plan_ahead(Lnext, next_moe_il);
+                    int ring_n_next = 0;
+                    if (ring_plan_for(Lnext, &ring_n_next)) {
+                        const int m0 = std::min(ring_n_next, (int) Lnext.ahead.size());
+                        if (m0 > 0 && !mstage_half_[target_slot].matches(next_moe_il, Lnext.ahead.data(), m0)) {
+                            if (order.empty() && any_gpu_work && !submitted_gpu) {
+                                ck(gpu::metal::submit(cs(st_)), "expert staging");
+                                submitted_gpu = true;
+                            }
+                            metal_stage_launch(Lnext, next_moe_il, Lnext.ahead.data(), m0, target_slot);
+                        }
+                    }
+                }
+            } else {
+                for (int r = 0; r < n_round; ++r) {
+                    const int g0 = round_[(size_t) r], m = round_[(size_t) r + 1] - g0;
+                    int gpu_round_rows = 0;
+                    for (int g = g0; g < g0 + m; ++g) gpu_round_rows += eff_cnt(group_[(size_t) g]);
+                    if (gpu_round_rows <= 0) continue;
+                    stage(L, group_.data() + g0, m, st_);
+                    run_cold_round(stage_, g0, m);
+                }
+                if (n_round > 0) {
+                    staged_il_ = -1;
+                    ring_il_ = -1;
+                }
+            }
+        } else {
+            // metal_ring && n_round <= 2: wait each half, immediately submit GPU cold round, then run cold SME2 jobs.
+            struct StagedHostPtr {
+                const uint8_t* wg = nullptr;
+                const uint8_t* wu = nullptr;
+                const uint8_t* wd = nullptr;
+            };
+            std::vector<StagedHostPtr> staged_ptrs((size_t) n_expert_);
+            bool slot_gpu_used[2] = {false, false};
+            for (const RingStep& st : order) {
+                metal_stage_wait(st.slot);
+                const int g0 = round_[(size_t) st.r], m = round_[(size_t) st.r + 1] - g0;
+                const uint8_t* const h_sb =
+                    static_cast<const uint8_t*>(gpu::host_view(stage_)) + (size_t) st.slot * ring_stride_;
+                const size_t down_at = pad((size_t) m * step);
+                for (int j = 0; j < m; ++j) {
+                    const int32_t e = group_[(size_t) (g0 + j)];
+                    if (e >= 0 && e < n_expert_) {
+                        staged_ptrs[(size_t) e] = {h_sb + (size_t) j * step,
+                                                   h_sb + (size_t) j * step + L.gu_bytes,
+                                                   h_sb + down_at + (size_t) j * L.d_bytes};
+                    }
+                }
+                int gpu_round_rows = 0;
+                for (int g = g0; g < g0 + m; ++g) gpu_round_rows += eff_cnt(group_[(size_t) g]);
+                if (gpu_round_rows > 0) {
+                    const uint8_t* const sb = stage_ + (size_t) st.slot * ring_stride_;
+                    run_cold_round(sb, g0, m);
+                    ck(cudaEventRecord((cudaEvent_t) ev_slot_free_[st.slot], cs(st_)), "expert staging");
+                    mstage_ev_recorded_[st.slot] = true;
+                    slot_gpu_used[st.slot] = true;
+                    ck(gpu::metal::submit(cs(st_)), "moe_agg sme gpu submit");
+                }
+            }
+
+            sme_jobs_.clear();
+            sme_jobs_.reserve(cold_sme_experts.size());
+            bool need_fallback_loop = false;
+            for (const int32_t e : cold_sme_experts) {
+                const StagedHostPtr& sp = staged_ptrs[(size_t) e];
+                if (!sp.wg) need_fallback_loop = true;
+                sme_jobs_.push_back(make_sme_job(e, sp.wg, sp.wu, sp.wd));
+            }
+            const Clock::time_point sme_t0 = Clock::now();
+            if (!need_fallback_loop) {
+                sme_runner_->run_experts_f16(sme_jobs_.data(), (int) sme_jobs_.size(), xq_f16, n, n_embd_, n_ff_exp_,
+                                             limit, gelu_, situ_beta_, situ_lb_, agg_h_cpu_, sme_env.fp32);
+            } else {
+                const size_t expert_buf_need = L.gu2() + L.d_bytes;
+                for (SmeExpertJob& job : sme_jobs_) {
+                    if (!job.w_gate) {
+                        if (sme_expert_buf_.size() < expert_buf_need) sme_expert_buf_.resize(expert_buf_need);
+                        const size_t ue = (size_t) job.expert_id;
+                        const bool use_uncached = stage_expert_uncached(il, ue);
+                        uint8_t* const buf = sme_expert_buf_.data();
+                        bool touched_mmap = false;
+                        const auto load_mat = [&](uint8_t* dst, const uint8_t* src, size_t bytes) {
+                            if (!read_file(dst, src, bytes, /*copy=*/false, /*uncached=*/use_uncached)) {
+                                std::memcpy(dst, src, bytes);
+                                touched_mmap = true;
+                            }
+                        };
+                        load_mat(buf, L.exp_gate + ue * L.gu_stride, L.gu_bytes);
+                        load_mat(buf + L.gu_bytes, L.exp_up + ue * L.u_stride, L.u_bytes);
+                        load_mat(buf + L.gu2(), L.exp_down + ue * L.d_bytes, L.d_bytes);
+                        if (touched_mmap) clear_host_dropped(il, ue);
+                        job.w_gate = buf;
+                        job.w_up = buf + L.gu_bytes;
+                        job.w_down = buf + L.gu2();
+                    }
+                    sme_runner_->run_experts_f16(&job, 1, xq_f16, n, n_embd_, n_ff_exp_,
+                                                 limit, gelu_, situ_beta_, situ_lb_, agg_h_cpu_, sme_env.fp32);
+                }
+            }
+            sme_cpu_ms += ms_since(sme_t0);
+
+            // Only after CPU finishes reading stage_, launch next-layer pre-staging on a safe slot.
+            if (metal_ring && next_moe_il >= 0 && ahead) {
+                const unsigned target_slot =
+                    !slot_gpu_used[0] ? 0u
+                                      : (!slot_gpu_used[1] ? 1u : (order.empty() ? 0u : order.front().slot));
+                Layer& Lnext = layers_[(size_t) next_moe_il];
+                plan_ahead(Lnext, next_moe_il);
+                int ring_n_next = 0;
+                if (ring_plan_for(Lnext, &ring_n_next)) {
+                    const int m0 = std::min(ring_n_next, (int) Lnext.ahead.size());
+                    if (m0 > 0 && !mstage_half_[target_slot].matches(next_moe_il, Lnext.ahead.data(), m0)) {
+                        metal_stage_launch(Lnext, next_moe_il, Lnext.ahead.data(), m0, target_slot);
+                    }
+                }
+            }
+        }
+
+        // Step 4: Record stats, publish CPU SME2 output to GPU, and merge onto agg_fo_.
+        stats_.cpu_ms += sme_cpu_ms;
+        stats_.gpu_experts += (rg_all - sme_cpu_rows);
+        stats_.cpu_experts += sme_cpu_rows;
+        std::atomic_thread_fence(std::memory_order_release);
+        axpy(agg_d_cpu_, 1.0f, agg_fo_, n * n_embd_, true, st_);
         ck(cudaEventRecord((cudaEvent_t) ev_free_, cs(st_)), "expert staging");
         return;
     }
@@ -25655,12 +25933,16 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                                "moe_agg tail save");
                         }
                         Mmq::quantize(xn_, nullptr, pack_xq, (int) L.gu_type, n_embd_, n_embd_, call.m, st_);
-                        rl_ = agg_d_rl_ + (size_t) local_at * (size_t) n_expert_;
-                        router_scores(L, call.m);
-                        rl_ = rl0;
-                        fo_ = agg_fo_ + (size_t) local_at * (size_t) n_embd_;
-                        moe_shared(L, il, call.m);
-                        fo_ = fo0;
+                        {
+                            SameX same(*this);
+                            if (quantize_once()) hold_x(xn_, n_embd_, call.m, (int) L.gu_type, pack_xq);
+                            rl_ = agg_d_rl_ + (size_t) local_at * (size_t) n_expert_;
+                            router_scores(L, call.m);
+                            rl_ = rl0;
+                            fo_ = agg_fo_ + (size_t) local_at * (size_t) n_embd_;
+                            moe_shared(L, il, call.m);
+                            fo_ = fo0;
+                        }
                     }
                     ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
                     ck(gpu::metal::submit(cs(st_)), "moe_agg phase A");

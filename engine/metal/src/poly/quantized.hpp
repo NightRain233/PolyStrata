@@ -79,6 +79,8 @@ void set_mm_tile(const char* tile);
 void set_dense_i8_mode(int mode, bool force_non_a10 = false, int min_n = -1, int min_k = -1, int max_k = -1);
 /// Test hook: mode -1 = env default, 0 = off, 1 = on; force_non_a10 bypasses is_apple10() / use_gemm_64() guard.
 void set_gemm_auto_tile_mode(int mode, bool force_non_a10 = false);
+/// Test hook: mode -1 = env default, 0 = off, 1 = on for STRATA_METAL_GEMM_SPLITK.
+void set_gemm_splitk_mode(int mode);
 /// Test hook: mode -1 = env default, 0 = off, 1 = on.
 void set_mm_16x32_mode(int mode);
 /// Test hook: parse an MM tile string ("TM,TN,TK,SG" or "TMxTNxTKxSG") using the same validator as STRATA_METAL_MM_TILE*.

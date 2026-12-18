@@ -5707,6 +5707,10 @@ void Qwen4::attn_basinkv(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
     // --basinkv-qsa (trunk QSA layers only; blk.40 keeps lightweight Quest/Sphere lookahead): project indexer q/k
     // alongside attention q/k/v in one five-way GEMM (or fall back to lin + lin_pair for long prompts) and pool keys.
     const bool use_qsa_sel = layer_uses_basinkv_qsa(il) && S.idx_pool != nullptr && basin_qsa_buf_ != nullptr;
+#if defined(STRATA_GPU_METAL)
+    std::optional<SameX> same;
+    same.emplace(*this);
+#endif
     bool idx_proj_done = false;
     bool qkv_proj_done = false;
     if (use_qsa_sel) {
@@ -5744,6 +5748,9 @@ void Qwen4::attn_basinkv(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
             float* ys[2] = {kraw_, v_};
             if (!lin_mixed(ws, ys, 2, n)) lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
         }
+#if defined(STRATA_GPU_METAL)
+        same.reset();
+#endif
         head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, first, n, rms_eps_,
                        st_, nullptr, axes, sections_, at + 1);
         const long long* d_epos = pool->d_eff_pos(S.basin_layer);
@@ -5768,6 +5775,9 @@ void Qwen4::attn_basinkv(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
         pool->submit_lookahead_graph_f32(S.basin_layer, q_ + (size_t) (n - 1) * hq_stride, st_);
     } else if (n == 1) {
         attn_store(B, S, pos, 1, qkv_proj_done);
+#if defined(STRATA_GPU_METAL)
+        same.reset();
+#endif
         const int64_t epos = pool->effective_pos(pos);
         if (!(fdec_ && epos >= fdec_from_ &&
               (q8_hot ? fdec_q8(q_, kq8, vq8, epos, 1, nullptr, 0, att_, head_dim_, n_head_, n_kv_, attn_scale_,
@@ -5783,6 +5793,9 @@ void Qwen4::attn_basinkv(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
         // Inside an active pass, fall through to the zero-sync segmented append_decode_token_f32() loop below
         // so no stream_synchronize() can deadlock against in-flight doorbell waits.
         attn_store(B, S, pos, n, qkv_proj_done);
+#if defined(STRATA_GPU_METAL)
+        same.reset();
+#endif
         if (n >= kStageRows) {
             uint16_t* kw = q8_hot && q8w_ ? (uint16_t*) q8w_ : nullptr;
             uint16_t* vw = kw ? kw + work_halves_ : nullptr;
@@ -5808,6 +5821,9 @@ void Qwen4::attn_basinkv(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
             float* ys[2] = {kraw_, v_};
             if (!lin_mixed(ws, ys, 2, n)) lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
         }
+#if defined(STRATA_GPU_METAL)
+        same.reset();
+#endif
         head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, first, n, rms_eps_,
                        st_, nullptr, axes, sections_, nullptr);
         const int blk_sz = pool->config().block_size;
@@ -5841,6 +5857,9 @@ void Qwen4::attn_basinkv(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
         // Long-context prefill chunk (including prompt tail 1 < n < kStageRows): exact chunked online softmax
         // over materialized host KV + prime sparse working set with the final prompt query for decode token 0.
         attn_store(B, S, pos, n, qkv_proj_done);
+#if defined(STRATA_GPU_METAL)
+        same.reset();
+#endif
         bool idx_q_ready = false;
         if (use_qsa_sel && pos >= basin_stage_rows_ && basin_qsa_sel_blks_ != nullptr) {
             idx_q_ready = attn_basinkv_qsa_prefill(B, S, pos, n, q_, att_);
@@ -5898,6 +5917,7 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
     const bool par_waves = q4_metal_parallel_waves_enabled() && n < kStageRows && xq_ != nullptr &&
                            B.wq.scale == 1.0f && B.wk.scale == 1.0f && B.wv.scale == 1.0f &&
                            (!B.idx_block || (B.idx_k_proj.scale == 1.0f && (!use_qsa || B.idx_q_proj.scale == 1.0f)));
+    std::optional<SameX> same;
     if (par_waves) {
         {
             gpu::metal::ParallelScope par(static_cast<gpu::Stream>(st_), true);
@@ -5966,6 +5986,7 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
         }
         k_rope_done = true;
     } else {
+        same.emplace(*this);
         if (B.idx_block > 0) {
             if (use_qsa) {
                 const Dev* ws5[5] = {&B.wq, &B.wk, &B.wv, &B.idx_q_proj, &B.idx_k_proj};
@@ -6005,6 +6026,7 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
         }
     }
     attn_store(B, S, pos, n, qkv_proj_done, k_rope_done);
+    same.reset();
 #else
     bool idx_proj_done = false;
     bool qkv_proj_done = false;

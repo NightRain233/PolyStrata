@@ -275,6 +275,40 @@ DqStore& dq_store() {
     static DqStore s;
     return s;
 }
+// Bounded scratch (<= 8 MiB, geometric power-of-2 growth) for Split-K dense GEMM partial sums;
+// kept separate from DqStore so Split-K never invalidates dense FP16/INT8 scratch caches.
+constexpr size_t kSplitKMax=size_t(8)<<20;
+struct SplitKStore {
+    std::mutex mu;
+    void* buf=nullptr;
+    size_t cap=0;
+    std::vector<void*> retired;
+    ~SplitKStore() {
+        if(buf || !retired.empty()) {
+            gpu::device_synchronize();
+            if(buf) gpu::free_device(buf);
+            for(void* p:retired) gpu::free_device(p);
+        }
+    }
+    void* ensure(size_t need) {
+        if(need==0 || need>kSplitKMax) return nullptr;
+        std::lock_guard<std::mutex> lk(mu);
+        if(buf && cap>=need) return buf;
+        size_t alloc_bytes=size_t(1u)<<20;
+        while(alloc_bytes<need && alloc_bytes<kSplitKMax) alloc_bytes<<=1;
+        if(alloc_bytes>kSplitKMax) alloc_bytes=kSplitKMax;
+        void* next=nullptr;
+        if(gpu::malloc_device_raw(&next,alloc_bytes)!=gpu::kSuccess) return nullptr;
+        if(buf) retired.push_back(buf);
+        buf=next;
+        cap=alloc_bytes;
+        return buf;
+    }
+};
+SplitKStore& splitk_store() {
+    static SplitKStore s;
+    return s;
+}
 struct DqCacheCfg {
     bool enabled = false;
     bool i8_enabled = true;
@@ -629,6 +663,18 @@ bool metal_gemm_auto_tile_active() {
     const bool force = (ov > 0) && gemm_auto_tile_override_force.load(std::memory_order_relaxed);
     return on && (is_apple10() || force);
 }
+bool metal_gemm_splitk_env() {
+    static const int env = parse_optional_bool_env("STRATA_METAL_GEMM_SPLITK");
+    if (env >= 0) return env != 0;
+    return metal_autotune_enabled();
+}
+std::atomic<int> gemm_splitk_override_mode{-1};
+bool metal_gemm_splitk_active() {
+    if (!gpu::metal::optimize()) return false;
+    const int ov = gemm_splitk_override_mode.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    return metal_gemm_splitk_env();
+}
 bool metal_mm_16x32_env() {
     static const int env = parse_optional_bool_env("STRATA_METAL_MM_16X32");
     if (env >= 0) return env != 0;
@@ -724,6 +770,9 @@ void set_gemm_auto_tile_mode(int mode, bool force_non_a10) {
     gemm_auto_tile_override_force.store(force_non_a10, std::memory_order_relaxed);
     gemm_auto_tile_override_mode.store(mode, std::memory_order_relaxed);
 }
+void set_gemm_splitk_mode(int mode) {
+    gemm_splitk_override_mode.store(mode, std::memory_order_relaxed);
+}
 void set_mm_16x32_mode(int mode) {
     mm_16x32_override.store(mode, std::memory_order_relaxed);
 }
@@ -808,6 +857,61 @@ bool mm_gemm_ex(const void* a,const void* b,float* y,int m,int n,int k,GemmPrec 
                  uint32_t(sg*32),{g.p,3,true,nullptr,modes,sizes});
         return true;
     }
+    if(metal_gemm_splitk_active() && (prec==GemmPrec::F16 || prec==GemmPrec::F16_BF16) &&
+       !gpu::stream_capturing(static_cast<gpu::Stream>(s)) &&
+       m>=128 && m<=512 && n>128 && k>=2048) {
+        int ks=0;
+        int sk_tm=64,sk_tn=64,sk_sg=4;
+        const size_t out_bytes=4ULL*size_t(m)*size_t(n);
+        if(is_apple10()) {
+            if(n<=2048 && k>=2*n && uint64_t(m)*uint64_t(k)*2ULL<=(8ULL<<20)) {
+                const uint64_t target_tgs=topo_gemm_min_tgs(hw_topo().gpu_cores);
+                const uint64_t base_tgs=((uint64_t(m)+63ULL)/64ULL)*((uint64_t(n)+63ULL)/64ULL);
+                if(base_tgs<target_tgs) {
+                    for(int cand:{2,4,8}) {
+                        if((k%(cand*256))!=0) continue;
+                        if(size_t(cand)*out_bytes>kSplitKMax) continue;
+                        ks=cand;
+                        if(base_tgs*uint64_t(cand)>=target_tgs*2ULL) break;
+                    }
+                    sk_tm=64;sk_tn=64;sk_sg=4;
+                }
+            }
+        } else if(n<=384 && k>=4096 && k>=16*n) {
+            if((k%1024)==0 && size_t(4)*out_bytes<=kSplitKMax) {
+                ks=4;
+            } else if((k%512)==0 && size_t(2)*out_bytes<=kSplitKMax) {
+                ks=2;
+            }
+            sk_tm=64;sk_tn=32;sk_sg=4;
+        }
+        if(ks>=2) {
+            const size_t part_bytes=size_t(ks)*out_bytes;
+            if(void* part=splitk_store().ensure(part_bytes)) {
+                GArgs sk_g=g;
+                sk_g.p[2]=part;
+                sk_g.pad=ks;
+                const size_t sk_sizes[3]={sizes[0],sizes[1],part_bytes};
+                const char* sk_pfx=prec==GemmPrec::F16?"poly_gemm_half_half_sk_":"poly_gemm_half_bfloat_sk_";
+                const std::string sk_name=std::string(sk_pfx)+std::to_string(sk_tm)+"_"+std::to_string(sk_tn)+"_"+
+                                          std::to_string(sk_sg);
+                dispatch("poly_mm",mm_source(),sk_name.c_str(),sk_g,s,
+                         {uint32_t((n+sk_tn-1)/sk_tn),uint32_t((m+sk_tm-1)/sk_tm),uint32_t(ks)},
+                         uint32_t(sk_sg*32),{sk_g.p,3,true,nullptr,modes,sk_sizes});
+                if(__builtin_expect(gpu::metal::prof_level()>0,0)) {
+                    gpu::metal::prof_push_hint({gpu::metal::ProfCat::Other,part_bytes+uint64_t(out_bytes),0});
+                }
+                GArgs r{};
+                r.p[0]=part;r.p[1]=y;r.p[2]=nullptr;r.m=m;r.n=n;r.k=k;r.pad=ks;
+                const gpu::metal::Access r_modes[2]={gpu::metal::Access::R,gpu::metal::Access::W};
+                const size_t r_sizes[2]={part_bytes,out_bytes};
+                const uint32_t r_grid_x=uint32_t((((uint64_t(m)*uint64_t(n)+3ULL)/4ULL)+255ULL)/256ULL);
+                dispatch("poly_mm",mm_source(),"poly_gemm_sk_reduce",r,s,{r_grid_x,1,1},256,
+                         {r.p,2,true,nullptr,r_modes,r_sizes});
+                return true;
+            }
+        }
+    }
     int tm=64,tn=64,sg=4;
     const bool force_auto_tile = gemm_auto_tile_override_mode.load(std::memory_order_relaxed) > 0 &&
                                  gemm_auto_tile_override_force.load(std::memory_order_relaxed);
@@ -821,9 +925,19 @@ bool mm_gemm_ex(const void* a,const void* b,float* y,int m,int n,int k,GemmPrec 
         const uint64_t min_tgs=topo_gemm_min_tgs(hw_topo().gpu_cores);
         const uint64_t tgs_128_64=((uint64_t(m)+127ULL)/128ULL)*((uint64_t(n)+63ULL)/64ULL);
         if(tgs_128_64<min_tgs) {
-            const uint64_t tgs_64_32=((uint64_t(m)+63ULL)/64ULL)*((uint64_t(n)+31ULL)/32ULL);
-            if(n<=512 && tgs_64_32>=min_tgs) {
-                tm=64;tn=32;sg=4;
+            if(n<=512) {
+                const uint64_t tgs_64_32=((uint64_t(m)+63ULL)/64ULL)*((uint64_t(n)+31ULL)/32ULL);
+                if(is_apple10()) {
+                    if(tgs_64_32<min_tgs || m>=1024) {
+                        tm=16;tn=64;sg=2;
+                    } else {
+                        tm=64;tn=32;sg=2;
+                    }
+                } else if(tgs_64_32>=min_tgs) {
+                    tm=64;tn=32;sg=4;
+                } else {
+                    tm=64;tn=64;sg=4;
+                }
             } else {
                 tm=64;tn=64;sg=4;
             }
@@ -832,7 +946,7 @@ bool mm_gemm_ex(const void* a,const void* b,float* y,int m,int n,int k,GemmPrec 
         }
     } else if(!use_gemm_64() && gemm64_enabled() && coop_k4()) {
         if(n<=512 && m<=1024) {
-            tm=64;tn=32;sg=4;
+            tm=64;tn=32;sg=is_apple10()?2:4;
         } else if(m<=1024 || n<=2048) {
             tm=64;tn=64;sg=4;
         } else {
@@ -1925,8 +2039,17 @@ Mmq::Mmq() {
                     gpu::metal::pipeline("poly_mm",mmsrc.c_str(),k,error);
             }
             if(is_apple10()) {
+                const auto& mmsrc=mm_source();
+                gpu::metal::pipeline("poly_mm",mmsrc.c_str(),"poly_gemm_half_half_64_32_2",error);
                 prewarm_gdn_mpp();
                 prewarm_qsa_mpp();
+            }
+            if(metal_gemm_splitk_active()) {
+                const auto& mmsrc=mm_source();
+                for(const char* k:{"poly_gemm_half_half_sk_64_64_4","poly_gemm_half_half_sk_64_32_4",
+                                   "poly_gemm_half_bfloat_sk_64_64_4","poly_gemm_half_bfloat_sk_64_32_4",
+                                   "poly_gemm_sk_reduce"})
+                    gpu::metal::pipeline("poly_mm",mmsrc.c_str(),k,error);
             }
         } else if(backend == MmBackend::Metal3Simdgroup) {
             const auto& m3src=mm_m3_source();

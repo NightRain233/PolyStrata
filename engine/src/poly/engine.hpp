@@ -1682,15 +1682,16 @@ protected:
 #endif
     void drop_held_x() noexcept {
         held_x_ = nullptr;
+        held_xq_ = nullptr;
 #if defined(STRATA_GPU_METAL)
         if (held_x_epoch_) invalidate_held_x_epoch();
 #endif
     }
-    /// In a SameX scope: mqx_ holds x's n rows of cols as Mmq::quantize() writes them for a product of type.
-    void hold_x(const float* x, int64_t cols, int n, int type) {
+    /// In a SameX scope: held_xq_ (default mqx_) holds x's n rows of cols as Mmq::quantize() writes them for a product of type.
+    void hold_x(const float* x, int64_t cols, int n, int type, const void* xh = nullptr) {
         if (same_x_ == 0) return;
         drop_held_x();
-        held_x_ = x, held_cols_ = cols, held_n_ = n, held_type_ = type;
+        held_x_ = x, held_xq_ = xh ? xh : mqx_, held_cols_ = cols, held_n_ = n, held_type_ = type;
     }
     const void* prepare_half_x(const float* x, int64_t cols, int n, bool require_mm_rows = true);
     /// The layer's ExpertScales for rows of the experts ids[r] (on the card), or none.
@@ -2564,7 +2565,8 @@ protected:
     void* mqu_ = nullptr;   ///< the rows quantized for up's product, in a layer whose up is not gate's type
     void* mqx_ = nullptr;                                   ///< lin()'s tokens quantized for a product
     int same_x_ = 0;                                        ///< SameX scopes open
-    const float* held_x_ = nullptr;                         ///< in a SameX scope: the x mqx_ holds, its shape and type
+    const float* held_x_ = nullptr;                         ///< in a SameX scope: the x held_xq_ holds, its shape and type
+    const void* held_xq_ = nullptr;                         ///< quantized/fp16 buffer holding held_x_ (mqx_ or pack_xq)
     int64_t held_cols_ = 0;
     int held_n_ = 0, held_type_ = -1;
 #if defined(STRATA_GPU_METAL)

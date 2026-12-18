@@ -8,6 +8,7 @@
 //  4) 64-core GEMM tiling (STRATA_METAL_GEMM64): F16, F16_BF16, BF16 parity against default tiles.
 #include "test_utils.hpp"
 #include "mmq.hpp"
+#include "../src/poly/hw_topo.hpp"
 #include "../src/poly/moe_mpp.hpp"
 #include "../src/poly/quantized.hpp"
 #include "strata/gpu/metal.hpp"
@@ -831,6 +832,396 @@ int test_gemm64_parity(g::Stream s, std::mt19937&) {
     return bad;
 }
 
+int run_tg_subbatch_exact_case(g::Stream s, std::mt19937& rng, int gu_type, int d_type, int n_embd, int n_ff,
+                               const std::vector<int>& lens, float clamp_limit, bool split_down_buf, const char* tag) {
+    int bad = 0;
+    const int m_sub = static_cast<int>(lens.size());
+    int sub_rows = 0;
+    for (int len : lens) sub_rows += len;
+    if (sub_rows <= 0) return 0;
+
+    const size_t gu_bytes = q::row_bytes(gu_type, n_embd) * static_cast<size_t>(n_ff);
+    const size_t d_bytes = q::row_bytes(d_type, n_ff) * static_cast<size_t>(n_embd);
+    const size_t up_off = gu_bytes;
+    const size_t down_off = split_down_buf ? 0ULL : (2ULL * gu_bytes);
+
+    std::vector<std::unique_ptr<Buffer>> weight_bufs;
+    std::vector<std::vector<float>> g_ref(static_cast<size_t>(m_sub));
+    std::vector<std::vector<float>> u_ref(static_cast<size_t>(m_sub));
+    std::vector<std::vector<float>> d_ref(static_cast<size_t>(m_sub));
+    std::vector<const uint8_t*> h_gu_ptrs(static_cast<size_t>(m_sub), nullptr);
+    std::vector<const uint8_t*> h_dn_ptrs(static_cast<size_t>(m_sub), nullptr);
+    std::vector<uint64_t> gu_u64(static_cast<size_t>(m_sub), 0ULL);
+    std::vector<uint64_t> dn_u64(static_cast<size_t>(m_sub), 0ULL);
+    std::vector<int32_t> tiles;
+
+    int row = 0;
+    for (int j = 0; j < m_sub; ++j) {
+        const int len = lens[static_cast<size_t>(j)];
+        if (len <= 0) continue;
+        auto gm = make_quant_matrix(gu_type, n_ff, n_embd, rng, 0.35f);
+        auto um = make_quant_matrix(gu_type, n_ff, n_embd, rng, 0.35f);
+        auto dm = make_quant_matrix(d_type, n_embd, n_ff, rng, 0.35f);
+        if (split_down_buf) {
+            std::vector<uint8_t> gu_blob(2ULL * gu_bytes);
+            std::memcpy(gu_blob.data(), gm.raw.data(), gu_bytes);
+            std::memcpy(gu_blob.data() + up_off, um.raw.data(), gu_bytes);
+            weight_bufs.push_back(std::make_unique<Buffer>(gu_blob.size()));
+            weight_bufs.back()->put(gu_blob.data(), gu_blob.size());
+            const uint8_t* gp = static_cast<const uint8_t*>(weight_bufs.back()->ptr);
+            weight_bufs.push_back(std::make_unique<Buffer>(d_bytes));
+            weight_bufs.back()->put(dm.raw.data(), d_bytes);
+            const uint8_t* dp = static_cast<const uint8_t*>(weight_bufs.back()->ptr);
+            h_gu_ptrs[static_cast<size_t>(j)] = gp;
+            h_dn_ptrs[static_cast<size_t>(j)] = dp;
+            gu_u64[static_cast<size_t>(j)] = reinterpret_cast<uint64_t>(gp);
+            dn_u64[static_cast<size_t>(j)] = reinterpret_cast<uint64_t>(dp);
+        } else {
+            std::vector<uint8_t> blob(2ULL * gu_bytes + d_bytes);
+            std::memcpy(blob.data(), gm.raw.data(), gu_bytes);
+            std::memcpy(blob.data() + up_off, um.raw.data(), gu_bytes);
+            std::memcpy(blob.data() + down_off, dm.raw.data(), d_bytes);
+            weight_bufs.push_back(std::make_unique<Buffer>(blob.size()));
+            weight_bufs.back()->put(blob.data(), blob.size());
+            const uint8_t* ep = static_cast<const uint8_t*>(weight_bufs.back()->ptr);
+            h_gu_ptrs[static_cast<size_t>(j)] = ep;
+            h_dn_ptrs[static_cast<size_t>(j)] = ep;
+            gu_u64[static_cast<size_t>(j)] = reinterpret_cast<uint64_t>(ep);
+            dn_u64[static_cast<size_t>(j)] = reinterpret_cast<uint64_t>(ep);
+        }
+        g_ref[static_cast<size_t>(j)] = std::move(gm.fp32);
+        u_ref[static_cast<size_t>(j)] = std::move(um.fp32);
+        d_ref[static_cast<size_t>(j)] = std::move(dm.fp32);
+        for (int off = 0; off < len; off += 64) {
+            const int r = std::min(64, len - off);
+            tiles.push_back(static_cast<int32_t>(static_cast<uint32_t>(j) | (static_cast<uint32_t>(r) << 16u)));
+            tiles.push_back(row + off);
+        }
+        row += len;
+    }
+
+    const int n_tiles = static_cast<int>(tiles.size() / 2);
+    const uint32_t meta_val = static_cast<uint32_t>(n_tiles);
+    Buffer d_gu_ptrs(gu_u64.size() * sizeof(uint64_t));
+    Buffer d_dn_ptrs(dn_u64.size() * sizeof(uint64_t));
+    Buffer d_tiles(tiles.size() * sizeof(int32_t));
+    Buffer d_meta(sizeof(uint32_t));
+    d_gu_ptrs.put(gu_u64.data(), gu_u64.size() * sizeof(uint64_t));
+    d_dn_ptrs.put(dn_u64.data(), dn_u64.size() * sizeof(uint64_t));
+    d_tiles.put(tiles.data(), tiles.size() * sizeof(int32_t));
+    d_meta.put(&meta_val, sizeof(uint32_t));
+
+    // Exact-row FP16 input plus sentinel guard rows in x_f16, hs_f16, and dx_f32 to catch any OOB read/write past sub_rows.
+    constexpr int kGuardRows = 16;
+    auto x_f32 = values(static_cast<size_t>(sub_rows) * static_cast<size_t>(n_embd), 0.45f);
+    std::vector<float> x_h(x_f32.size());
+    for (size_t i = 0; i < x_f32.size(); ++i) x_h[i] = static_cast<float>(static_cast<_Float16>(x_f32[i]));
+    const size_t x_elems = static_cast<size_t>(sub_rows + kGuardRows) * static_cast<size_t>(n_embd);
+    constexpr uint16_t kHsPoison = 0x7E00u;
+    constexpr float kDxPoison = 12345.5f;
+    std::vector<uint16_t> x_init(x_elems, kHsPoison);
+    Buffer d_xf32(x_f32);
+    Buffer d_xf16(x_elems * sizeof(uint16_t));
+    d_xf16.put(x_init.data(), x_elems * sizeof(uint16_t));
+    p::to_half(d_xf32.as(), d_xf16.ptr, n_embd, n_embd, sub_rows, s);
+
+    const size_t hs_elems = static_cast<size_t>(sub_rows + kGuardRows) * static_cast<size_t>(n_ff);
+    const size_t dx_elems = static_cast<size_t>(sub_rows + kGuardRows) * static_cast<size_t>(n_embd);
+    std::vector<uint16_t> hs_init(hs_elems, kHsPoison);
+    std::vector<float> dx_init(dx_elems, kDxPoison);
+    Buffer d_hs(hs_elems * sizeof(uint16_t));
+    Buffer d_dx(dx_elems * sizeof(float));
+    d_hs.put(hs_init.data(), hs_elems * sizeof(uint16_t));
+    d_dx.put(dx_init.data(), dx_elems * sizeof(float));
+
+    p::metal_detail::MoeMppTgSubbatchParams tp{};
+    tp.d_gu_ptrs = d_gu_ptrs.as<uint64_t>();
+    tp.d_dn_ptrs = d_dn_ptrs.as<uint64_t>();
+    tp.h_gu_ptrs = h_gu_ptrs.data();
+    tp.h_dn_ptrs = h_dn_ptrs.data();
+    tp.up_off = up_off;
+    tp.down_off = down_off;
+    tp.gu_type = gu_type;
+    tp.d_type = d_type;
+    tp.n_embd = n_embd;
+    tp.n_ff = n_ff;
+    tp.m_sub = m_sub;
+    tp.sub_rows = sub_rows;
+    tp.n_tiles = n_tiles;
+    tp.clamp_limit = clamp_limit;
+    tp.x_f16 = d_xf16.ptr;
+    tp.hs_f16 = d_hs.ptr;
+    tp.dx_f32 = d_dx.as<float>();
+    tp.d_tiles = d_tiles.as<int32_t>();
+    tp.d_meta = d_meta.as<uint32_t>();
+    tp.stream = s;
+
+    if (!p::metal_detail::metal_moe_mpp_tg_subbatch(tp)) {
+        std::printf("FAIL %s: metal_moe_mpp_tg_subbatch returned false\n", tag);
+        return 1;
+    }
+    ck(g::stream_synchronize(s));
+
+    // CPU FP64-accumulated reference matching fp16 weight dequant + SwiGLU + fp16 HS + down.
+    const bool do_clamp = (clamp_limit > 0.0f && std::isfinite(clamp_limit));
+    std::vector<float> ref_dx(static_cast<size_t>(sub_rows) * static_cast<size_t>(n_embd), 0.0f);
+    std::vector<float> hh(static_cast<size_t>(n_ff));
+    row = 0;
+    for (int j = 0; j < m_sub; ++j) {
+        const int len = lens[static_cast<size_t>(j)];
+        if (len <= 0) continue;
+        const auto& wg = g_ref[static_cast<size_t>(j)];
+        const auto& wu = u_ref[static_cast<size_t>(j)];
+        const auto& wd = d_ref[static_cast<size_t>(j)];
+        for (int r = 0; r < len; ++r) {
+            const float* xr = x_h.data() + static_cast<size_t>(row + r) * static_cast<size_t>(n_embd);
+            for (int f = 0; f < n_ff; ++f) {
+                double ag = 0.0, au = 0.0;
+                const size_t rf = static_cast<size_t>(f) * static_cast<size_t>(n_embd);
+                for (int i = 0; i < n_embd; ++i) {
+                    const float gh = static_cast<float>(static_cast<_Float16>(wg[rf + static_cast<size_t>(i)]));
+                    const float uh = static_cast<float>(static_cast<_Float16>(wu[rf + static_cast<size_t>(i)]));
+                    ag += static_cast<double>(gh) * static_cast<double>(xr[i]);
+                    au += static_cast<double>(uh) * static_cast<double>(xr[i]);
+                }
+                float gv = static_cast<float>(ag), uv = static_cast<float>(au);
+                if (do_clamp) {
+                    gv = std::min(gv, clamp_limit);
+                    uv = std::clamp(uv, -clamp_limit, clamp_limit);
+                }
+                const float sv = std::clamp((gv / (1.0f + std::exp(-gv))) * uv, -65504.0f, 65504.0f);
+                hh[static_cast<size_t>(f)] = static_cast<float>(static_cast<_Float16>(sv));
+            }
+            float* out_r = ref_dx.data() + static_cast<size_t>(row + r) * static_cast<size_t>(n_embd);
+            for (int o = 0; o < n_embd; ++o) {
+                double ad = 0.0;
+                const size_t ro = static_cast<size_t>(o) * static_cast<size_t>(n_ff);
+                for (int f = 0; f < n_ff; ++f) {
+                    const float dh = static_cast<float>(static_cast<_Float16>(wd[ro + static_cast<size_t>(f)]));
+                    ad += static_cast<double>(dh) * static_cast<double>(hh[static_cast<size_t>(f)]);
+                }
+                out_r[o] = static_cast<float>(ad);
+            }
+        }
+        row += len;
+    }
+
+    auto got_dx_all = d_dx.read<float>(dx_elems);
+    std::vector<float> got_dx(got_dx_all.begin(), got_dx_all.begin() + static_cast<ptrdiff_t>(ref_dx.size()));
+    bad += compare(got_dx, ref_dx, tag, 5e-3f);
+
+    int oob_dx = 0;
+    for (size_t i = ref_dx.size(); i < dx_elems; ++i) {
+        if (got_dx_all[i] != kDxPoison) ++oob_dx;
+    }
+    auto got_hs_all = d_hs.read<uint16_t>(hs_elems);
+    int oob_hs = 0;
+    for (size_t i = static_cast<size_t>(sub_rows) * static_cast<size_t>(n_ff); i < hs_elems; ++i) {
+        if (got_hs_all[i] != kHsPoison) ++oob_hs;
+    }
+    if (oob_dx > 0 || oob_hs > 0) {
+        std::printf("FAIL %s: sentinel clobbered (oob_hs=%d oob_dx=%d)\n", tag, oob_hs, oob_dx);
+        ++bad;
+    }
+    return bad;
+}
+
+int test_moe_mpp_tg_subbatch_exact(g::Stream s, std::mt19937& rng) {
+    int bad = 0;
+    if (p::metal_detail::mm_backend() != p::metal_detail::MmBackend::Metal4Mpp) {
+        std::printf("Skipping poly_moe_{gu,down}_tg_exact parity: Metal 4 MPP backend unavailable.\n");
+        return 0;
+    }
+    // 1) Verify explicit =0 rollback disables agg_mpp_tg cleanly even when optimize() is true.
+    p::metal_detail::set_mpp_overrides_for_test(0, 0, -1, -1, -1, 0);
+    if (p::metal_detail::metal_moe_mpp_tg_subbatch_ready(12, 12, 256, 256)) {
+        std::printf("FAIL: metal_moe_mpp_tg_subbatch_ready returned true when STRATA_METAL_AGG_MPP_TG=0\n");
+        ++bad;
+    }
+    p::metal_detail::MoeMppTgSubbatchParams empty_p{};
+    empty_p.gu_type = 12;
+    empty_p.d_type = 12;
+    empty_p.n_embd = 256;
+    empty_p.n_ff = 256;
+    if (p::metal_detail::metal_moe_mpp_tg_subbatch(empty_p)) {
+        std::printf("FAIL: metal_moe_mpp_tg_subbatch returned true when STRATA_METAL_AGG_MPP_TG=0\n");
+        ++bad;
+    }
+
+    // 2) Enable agg_mpp_tg independently of moe_mpp/coop_k4 so Apple9 (M4) and Apple10 (M5) both exercise exact rows.
+    p::metal_detail::set_mpp_overrides_for_test(0, 0, -1, -1, -1, 1);
+    if (p::metal_detail::metal_moe_mpp_tg_subbatch_ready(8, 8, 128, 96)) {
+        std::printf("FAIL: metal_moe_mpp_tg_subbatch_ready accepted n_ff=96 (not multiple of TK=64)\n");
+        ++bad;
+    }
+    const float inf = std::numeric_limits<float>::infinity();
+    const std::vector<int> ragged_lens = {1, 5, 0, 17, 31, 32, 33, 63, 64, 65, 97};
+    bad += run_tg_subbatch_exact_case(s, rng, 12 /*Q4_K*/, 12 /*Q4_K*/, 256, 256, ragged_lens, inf, true,
+                                      "moe_tg_exact Q4_K ragged split_down");
+    bad += run_tg_subbatch_exact_case(s, rng, 12 /*Q4_K*/, 14 /*Q6_K*/, 256, 256, ragged_lens, 1.5f, false,
+                                      "moe_tg_exact Q4_K+Q6_K ragged clamp=1.5 shared_slot");
+    bad += run_tg_subbatch_exact_case(s, rng, 8 /*Q8_0*/, 8 /*Q8_0*/, 192, 128, {1, 15, 32, 33, 64, 65}, 2.0f, true,
+                                      "moe_tg_exact Q8_0 192x128 clamp=2.0");
+
+    // 3) All 17 supported quant types on exact non-multiple-of-16 rows exercising TM=32 and TM=64 dynamic dispatch.
+    const int all_types[17] = {2, 6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 20, 21, 22, 23, kNvfp4Type};
+    const std::vector<int> type_lens = {1, 17, 32, 33, 65};
+    for (int t : all_types) {
+        char lbl[96];
+        std::snprintf(lbl, sizeof(lbl), "moe_tg_exact %s ragged", type_label(t));
+        bad += run_tg_subbatch_exact_case(s, rng, t, t, 256, 256, type_lens, inf, true, lbl);
+    }
+
+    p::metal_detail::set_mpp_overrides_for_test(-1, -1, -1, -1, -1, -1);
+    return bad;
+}
+
+int test_gemm_splitk_and_autotile(g::Stream s) {
+    int bad = 0;
+    if (p::metal_detail::mm_backend() != p::metal_detail::MmBackend::Metal4Mpp) {
+        std::printf("Skipping Split-K / 64_32_2 / AUTO_TILE parity: Metal 4 MPP backend unavailable.\n");
+        return 0;
+    }
+    struct Guard {
+        ~Guard() {
+            p::metal_detail::set_gemm_splitk_mode(-1);
+            p::metal_detail::set_gemm_auto_tile_mode(-1, false);
+            p::metal_detail::set_hw_topo_override_for_test(nullptr);
+        }
+    } guard;
+
+    const p::metal_detail::MetalHwTopo orig_topo = p::metal_detail::hw_topo();
+    p::metal_detail::MetalHwTopo a9_topo = orig_topo;
+    a9_topo.is_apple10 = false;
+    a9_topo.gpu_cores = 10;
+    p::metal_detail::MetalHwTopo a10_topo = orig_topo;
+    a10_topo.is_apple10 = true;
+    a10_topo.gpu_cores = 64;
+
+    struct Shape { int m, n, k; bool sentinel; };
+    const Shape shapes[] = {
+        {256,   260, 8192, false},
+        {512,   260, 8192, false},
+        {256,   512, 2048, false},
+        {512,   512, 2048, false},
+        {256,  2048, 4096, false},
+        {1024,  512, 2048, false},
+        {131,   257, 2048, true},
+        {255,   260, 4096, true},
+        {257,   512, 2048, true},
+    };
+    const p::metal_detail::GemmPrec precs[2] = {
+        p::metal_detail::GemmPrec::F16,
+        p::metal_detail::GemmPrec::F16_BF16,
+    };
+    const char* pnames[2] = {"f16", "f16_bf16"};
+
+    constexpr int kPadRows = 64;
+    constexpr size_t kOutPadElems = 4096;
+    constexpr uint16_t kF16Nan = 0x7E00u;
+    constexpr uint16_t kBf16Nan = 0x7FC0u;
+    constexpr uint32_t kOutNanBits = 0x7FC01234u;
+
+    for (const auto& sh : shapes) {
+        const size_t a_cnt = static_cast<size_t>(sh.m) * static_cast<size_t>(sh.k);
+        const size_t b_cnt = static_cast<size_t>(sh.n) * static_cast<size_t>(sh.k);
+        const size_t y_cnt = static_cast<size_t>(sh.m) * static_cast<size_t>(sh.n);
+        const size_t a_alloc = a_cnt + (sh.sentinel ? static_cast<size_t>(kPadRows) * static_cast<size_t>(sh.k) : 0ULL);
+        const size_t b_alloc = b_cnt + (sh.sentinel ? static_cast<size_t>(kPadRows) * static_cast<size_t>(sh.k) : 0ULL);
+        const size_t y_alloc = y_cnt + (sh.sentinel ? kOutPadElems : 0ULL);
+
+        auto a_f32 = values(a_cnt, 0.35f);
+        auto b_f32 = values(b_cnt, 0.35f);
+        Buffer da_f32(a_f32), db_f32(b_f32);
+        Buffer da_f16(a_alloc * sizeof(uint16_t)), db_f16(b_alloc * sizeof(uint16_t)), db_bf16(b_alloc * sizeof(uint16_t));
+        if (sh.sentinel) {
+            std::vector<uint16_t> a_init(a_alloc, kF16Nan);
+            std::vector<uint16_t> b_f16_init(b_alloc, kF16Nan);
+            da_f16.put(a_init.data(), a_alloc * sizeof(uint16_t));
+            db_f16.put(b_f16_init.data(), b_alloc * sizeof(uint16_t));
+        }
+        p::to_half(da_f32.as(), da_f16.ptr, sh.k, sh.k, sh.m, s);
+        p::to_half(db_f32.as(), db_f16.ptr, sh.k, sh.k, sh.n, s);
+
+        std::vector<uint16_t> b_bf(b_alloc, kBf16Nan);
+        for (size_t i = 0; i < b_cnt; ++i) b_bf[i] = f32_to_bf16(b_f32[i]);
+        db_bf16.put(b_bf.data(), b_alloc * sizeof(uint16_t));
+
+        Buffer y_ref(y_cnt * sizeof(float));
+        Buffer y_cand(y_alloc * sizeof(uint32_t));
+        std::vector<uint32_t> y_poison(y_alloc, kOutNanBits);
+
+        for (int pi = 0; pi < 2; ++pi) {
+            const void* bp = (precs[pi] == p::metal_detail::GemmPrec::F16) ? db_f16.ptr : db_bf16.ptr;
+
+            // Baseline reference: Split-K OFF, AUTO_TILE OFF, native topology.
+            p::metal_detail::set_hw_topo_override_for_test(nullptr);
+            p::metal_detail::set_gemm_splitk_mode(0);
+            p::metal_detail::set_gemm_auto_tile_mode(0, false);
+            if (!p::metal_detail::mm_gemm_ex(da_f16.ptr, bp, y_ref.as(), sh.m, sh.n, sh.k, precs[pi], s)) {
+                std::printf("FAIL splitk ref mm_gemm_ex returned false (%s %dx%dx%d)\n", pnames[pi], sh.m, sh.n, sh.k);
+                ++bad;
+                continue;
+            }
+            ck(g::stream_synchronize(s));
+            auto ref = y_ref.read<float>(y_cnt);
+            float max_ref = 0.0f;
+            for (float v : ref) max_ref = std::max(max_ref, std::fabs(v));
+
+            auto check_mode = [&](const char* mode_tag, const p::metal_detail::MetalHwTopo* topo,
+                                  int splitk_mode, int auto_tile_mode, bool force_auto_tile) {
+                y_cand.put(y_poison.data(), y_alloc * sizeof(uint32_t));
+                p::metal_detail::set_hw_topo_override_for_test(topo);
+                p::metal_detail::set_gemm_splitk_mode(splitk_mode);
+                p::metal_detail::set_gemm_auto_tile_mode(auto_tile_mode, force_auto_tile);
+                if (!p::metal_detail::mm_gemm_ex(da_f16.ptr, bp, y_cand.as<float>(), sh.m, sh.n, sh.k, precs[pi], s)) {
+                    std::printf("FAIL %s mm_gemm_ex returned false (%s %dx%dx%d)\n", mode_tag, pnames[pi], sh.m, sh.n, sh.k);
+                    ++bad;
+                    return;
+                }
+                ck(g::stream_synchronize(s));
+                auto got_bits = y_cand.read<uint32_t>(y_alloc);
+                int nan_cnt = 0;
+                int oob_cnt = 0;
+                float max_err = 0.0f;
+                for (size_t i = 0; i < y_cnt; ++i) {
+                    float gv = 0.0f;
+                    std::memcpy(&gv, &got_bits[i], sizeof(float));
+                    if (!std::isfinite(gv)) {
+                        ++nan_cnt;
+                    } else {
+                        max_err = std::max(max_err, std::fabs(gv - ref[i]));
+                    }
+                }
+                if (sh.sentinel) {
+                    for (size_t i = y_cnt; i < y_alloc; ++i) {
+                        if (got_bits[i] != kOutNanBits) ++oob_cnt;
+                    }
+                }
+                const float tol = 1e-3f * (1.0f + max_ref);
+                const bool fail = (nan_cnt > 0) || (oob_cnt > 0) || (max_err > tol);
+                std::printf("%s %s %dx%dx%d: %s max_err=%g (tol=%g, nan=%d, oob=%d)\n",
+                            mode_tag, pnames[pi], sh.m, sh.n, sh.k, fail ? "FAIL" : "OK",
+                            max_err, tol, nan_cnt, oob_cnt);
+                if (fail) ++bad;
+            };
+
+            // 1) Apple9 Split-K (exercises 64_32_4 Split-K on tall-K narrow-N shapes).
+            check_mode("gemm_splitk_a9", &a9_topo, 1, 0, false);
+            // 2) Apple10 Split-K (exercises 64_64_4 Split-K across Qwen4 & ragged odd shapes).
+            check_mode("gemm_splitk_a10", &a10_topo, 1, 0, false);
+            // 3) Apple10 AUTO_TILE (exercises 64_32_2, 16_64_2, and 64_64_4 fallback).
+            check_mode("gemm_autotile_a10", &a10_topo, 0, 1, true);
+            // 4) Apple9 AUTO_TILE (exercises non-Apple10 force_auto_tile path).
+            check_mode("gemm_autotile_a9", &a9_topo, 0, 1, true);
+        }
+    }
+    p::metal_detail::set_gemm_splitk_mode(-1);
+    p::metal_detail::set_gemm_auto_tile_mode(-1, false);
+    p::metal_detail::set_hw_topo_override_for_test(nullptr);
+    return bad;
+}
+
 }  // namespace
 
 int main() {
@@ -843,7 +1234,7 @@ int main() {
 
     // Always verify explicit =0 rollback disables all MPP gates cleanly on every GPU.
     g::metal::set_optimize(true);
-    p::metal_detail::set_mpp_overrides_for_test(0, 0, -1);
+    p::metal_detail::set_mpp_overrides_for_test(0, 0, -1, -1, -1, 0);
     if (p::metal_moe_mpp_ready_for(12, 12, 256, 256, 256)) {
         std::printf("FAIL: metal_moe_mpp_ready_for returned true when STRATA_METAL_MOE_MPP=0\n");
         ++bad;
@@ -857,11 +1248,16 @@ int main() {
         ++bad;
     }
 
+    std::mt19937 rng(20261210u);
+    bad += test_moe_mpp_tg_subbatch_exact(s, rng);
+    bad += test_gemm_splitk_and_autotile(s);
+
     if (!has_k4) {
         std::printf("Skipping Apple10 COOP_K4 kernel parity subtests on non-COOP_K4 GPU.\n");
-        p::metal_detail::set_mpp_overrides_for_test(-1, -1, -1);
+        p::metal_detail::set_mpp_overrides_for_test(-1, -1, -1, -1, -1, -1);
         g::metal::set_optimize(false);
         g::stream_destroy(s);
+        std::printf("poly_mpp_prefill_parity: %s (bad=%d)\n", bad == 0 ? "PASS" : "FAIL", bad);
         return bad != 0;
     }
 
@@ -882,13 +1278,12 @@ int main() {
         g::stream_destroy(s);
         return 0;
     }
-    std::mt19937 rng(20261210u);
     bad += test_dense_f16(s, rng);
     bad += test_moe_mpp(s, rng);
     bad += test_moe_mpp_combine(s, rng);
     bad += test_gemm64_parity(s, rng);
 
-    p::metal_detail::set_mpp_overrides_for_test(-1, -1, -1);
+    p::metal_detail::set_mpp_overrides_for_test(-1, -1, -1, -1, -1, -1);
     g::metal::set_optimize(false);
     g::stream_destroy(s);
     std::printf("poly_mpp_prefill_parity: %s (bad=%d)\n", bad == 0 ? "PASS" : "FAIL", bad);

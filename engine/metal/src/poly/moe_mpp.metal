@@ -934,7 +934,7 @@ static inline void moe_gu_tg_body(constant MoeMppArgs& a, threadgroup half* wg, 
         }
 }
 
-template <typename Block, int QK, void Deq(device const Block*, short, thread half4x4&), int TM, int TN, int TK, int SG>
+template <typename Block, int QK, void Deq(device const Block*, short, thread half4x4&), int TM, int TN, int TK, int SG, bool EXACT_ROWS = false>
 kernel void poly_moe_gu_tg(constant MoeMppArgs& a [[buffer(0)]],
                            uint3 tg [[threadgroup_position_in_grid]],
                            ushort tid [[thread_index_in_threadgroup]]) {
@@ -942,7 +942,10 @@ kernel void poly_moe_gu_tg(constant MoeMppArgs& a [[buffer(0)]],
     threadgroup half wg[TN * TK];
     threadgroup half wu[TN * TK];
     const int2 tl = static_cast<device const int2*>(a.p[3])[tg.y];
-    const int e = tl.x & 0xFFFF, row0 = tl.y, rows = min(TM, (tl.x >> 16) * 16), f0 = int(tg.x) * TN;
+    const int e = tl.x & 0xFFFF, row0 = tl.y;
+    const int rows = EXACT_ROWS ? min(TM, int(uint(tl.x) >> 16u)) : min(TM, (tl.x >> 16) * 16);
+    const int f0 = int(tg.x) * TN;
+    if (rows <= 0) return;
     if (TM >= 64 && rows <= TM / 2) moe_gu_tg_body<Block, QK, Deq, TM / 2, TN, TK, SG>(a, wg, wu, e, row0, rows, f0, tid);
     else moe_gu_tg_body<Block, QK, Deq, TM, TN, TK, SG>(a, wg, wu, e, row0, rows, f0, tid);
 }
@@ -993,14 +996,17 @@ static inline void moe_down_tg_body(constant MoeMppArgs& a, threadgroup half* wb
     }
 }
 
-template <typename Block, int QK, void Deq(device const Block*, short, thread half4x4&), int TM, int TN, int TK, int SG, bool CONTIG_OUT = false>
+template <typename Block, int QK, void Deq(device const Block*, short, thread half4x4&), int TM, int TN, int TK, int SG, bool CONTIG_OUT = false, bool EXACT_ROWS = false>
 kernel void poly_moe_down_tg(constant MoeMppArgs& a [[buffer(0)]],
                              uint3 tg [[threadgroup_position_in_grid]],
                              ushort tid [[thread_index_in_threadgroup]]) {
     if (tg.y >= static_cast<device const uint*>(a.p[4])[0]) return;
     threadgroup half wb[TN * TK];
     const int2 tl = static_cast<device const int2*>(a.p[3])[tg.y];
-    const int e = tl.x & 0xFFFF, row0 = tl.y, rows = min(TM, (tl.x >> 16) * 16), f0 = int(tg.x) * TN;
+    const int e = tl.x & 0xFFFF, row0 = tl.y;
+    const int rows = EXACT_ROWS ? min(TM, int(uint(tl.x) >> 16u)) : min(TM, (tl.x >> 16) * 16);
+    const int f0 = int(tg.x) * TN;
+    if (rows <= 0) return;
     if (TM >= 64 && rows <= TM / 2) moe_down_tg_body<Block, QK, Deq, TM / 2, TN, TK, SG, CONTIG_OUT>(a, wb, e, row0, rows, f0, tid);
     else moe_down_tg_body<Block, QK, Deq, TM, TN, TK, SG, CONTIG_OUT>(a, wb, e, row0, rows, f0, tid);
 }
@@ -1050,11 +1056,13 @@ kernel void poly_moe_combine(constant MoeCombineArgs& a [[buffer(0)]],
 }
 
 // poly_moe_{gu,down}_tg_<type>_<TM>_<TN>_<TK>_<SG>: gu (64,32,64,4), down (64,64,64,4) (moe_mpp.cpp's kTg* tiles).
-#define PM_TG_GU_(name, QK, TM, TN, TK, SG) template [[host_name("poly_moe_gu_tg_" #name "_" #TM "_" #TN "_" #TK "_" #SG)]] kernel decltype(poly_moe_gu_tg<block_##name, QK, dequantize_##name<half4x4>, TM, TN, TK, SG>) poly_moe_gu_tg<block_##name, QK, dequantize_##name<half4x4>, TM, TN, TK, SG>;
-#define PM_TG_DN_(name, QK, TM, TN, TK, SG) template [[host_name("poly_moe_down_tg_" #name "_" #TM "_" #TN "_" #TK "_" #SG)]] kernel decltype(poly_moe_down_tg<block_##name, QK, dequantize_##name<half4x4>, TM, TN, TK, SG, false>) poly_moe_down_tg<block_##name, QK, dequantize_##name<half4x4>, TM, TN, TK, SG, false>;
-#define PM_TG_DN_YE_(name, QK, TM, TN, TK, SG) template [[host_name("poly_moe_down_tg_ye_" #name "_" #TM "_" #TN "_" #TK "_" #SG)]] kernel decltype(poly_moe_down_tg<block_##name, QK, dequantize_##name<half4x4>, TM, TN, TK, SG, true>) poly_moe_down_tg<block_##name, QK, dequantize_##name<half4x4>, TM, TN, TK, SG, true>;
+#define PM_TG_GU_(name, QK, TM, TN, TK, SG) template [[host_name("poly_moe_gu_tg_" #name "_" #TM "_" #TN "_" #TK "_" #SG)]] kernel decltype(poly_moe_gu_tg<block_##name, QK, dequantize_##name<half4x4>, TM, TN, TK, SG, false>) poly_moe_gu_tg<block_##name, QK, dequantize_##name<half4x4>, TM, TN, TK, SG, false>;
+#define PM_TG_GU_EXACT_(name, QK, TM, TN, TK, SG) template [[host_name("poly_moe_gu_tg_exact_" #name "_" #TM "_" #TN "_" #TK "_" #SG)]] kernel decltype(poly_moe_gu_tg<block_##name, QK, dequantize_##name<half4x4>, TM, TN, TK, SG, true>) poly_moe_gu_tg<block_##name, QK, dequantize_##name<half4x4>, TM, TN, TK, SG, true>;
+#define PM_TG_DN_(name, QK, TM, TN, TK, SG) template [[host_name("poly_moe_down_tg_" #name "_" #TM "_" #TN "_" #TK "_" #SG)]] kernel decltype(poly_moe_down_tg<block_##name, QK, dequantize_##name<half4x4>, TM, TN, TK, SG, false, false>) poly_moe_down_tg<block_##name, QK, dequantize_##name<half4x4>, TM, TN, TK, SG, false, false>;
+#define PM_TG_DN_YE_(name, QK, TM, TN, TK, SG) template [[host_name("poly_moe_down_tg_ye_" #name "_" #TM "_" #TN "_" #TK "_" #SG)]] kernel decltype(poly_moe_down_tg<block_##name, QK, dequantize_##name<half4x4>, TM, TN, TK, SG, true, false>) poly_moe_down_tg<block_##name, QK, dequantize_##name<half4x4>, TM, TN, TK, SG, true, false>;
+#define PM_TG_DN_YE_EXACT_(name, QK, TM, TN, TK, SG) template [[host_name("poly_moe_down_tg_ye_exact_" #name "_" #TM "_" #TN "_" #TK "_" #SG)]] kernel decltype(poly_moe_down_tg<block_##name, QK, dequantize_##name<half4x4>, TM, TN, TK, SG, true, true>) poly_moe_down_tg<block_##name, QK, dequantize_##name<half4x4>, TM, TN, TK, SG, true, true>;
 #define dequantize_q4_K dequantize_q4_K_f32d
-#define PM_TG(name, QK) PM_TG_GU_(name, QK, 64, 32, 64, 4) PM_TG_DN_(name, QK, 64, 64, 64, 4) PM_TG_DN_YE_(name, QK, 64, 64, 64, 4)
+#define PM_TG(name, QK) PM_TG_GU_(name, QK, 64, 32, 64, 4) PM_TG_GU_EXACT_(name, QK, 64, 32, 64, 4) PM_TG_DN_(name, QK, 64, 64, 64, 4) PM_TG_DN_YE_(name, QK, 64, 64, 64, 4) PM_TG_DN_YE_EXACT_(name, QK, 64, 64, 64, 4)
 PM_TG(q4_0, 32) PM_TG(q5_0, 32) PM_TG(q5_1, 32) PM_TG(q8_0, 32) PM_TG(nvfp4, 64)
 PM_TG(q2_K, 256) PM_TG(q3_K, 256) PM_TG(q4_K, 256) PM_TG(q5_K, 256) PM_TG(q6_K, 256)
 PM_TG(iq2_xxs, 256) PM_TG(iq2_xs, 256) PM_TG(iq2_s, 256) PM_TG(iq3_xxs, 256) PM_TG(iq3_s, 256)

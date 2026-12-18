@@ -40,8 +40,35 @@ bool mpp_dense_mul_f16(const void* w, int type, int64_t nr, int64_t nc, const vo
 /// Zero-cost immediate return when all Stage A flags are off/unset.
 void warm_moe_mpp_pipelines();
 
+/// Fused Metal 4 MPP threadgroup-staged subbatch launcher (poly_moe_gu_tg_exact + poly_moe_down_tg_ye_exact) for
+/// Engine::moe_rows_agg() run_subbatch(). Works on both Apple9 (M4) and Apple10 (M5) without requiring coop_k4().
+struct MoeMppTgSubbatchParams {
+    const uint64_t* d_gu_ptrs = nullptr;       // [m_sub] device table of gate base pointers
+    const uint64_t* d_dn_ptrs = nullptr;       // [m_sub] device table of down base pointers
+    const uint8_t* const* h_gu_ptrs = nullptr; // [m_sub] host view of gate pointers (for Metal residency)
+    const uint8_t* const* h_dn_ptrs = nullptr; // [m_sub] host view of down pointers (for Metal residency)
+    size_t up_off = 0;                         // byte offset from gate base to up base (L.gu_bytes)
+    size_t down_off = 0;                       // byte offset from dn_ptrs[j] to down base (0 or L.gu2())
+    int gu_type = 0;
+    int d_type = 0;
+    int n_embd = 0;
+    int n_ff = 0;
+    int m_sub = 0;
+    int sub_rows = 0;
+    int n_tiles = 0;
+    float clamp_limit = 0.0f;
+    const void* x_f16 = nullptr;               // [sub_rows, n_embd] FP16 (mq_)
+    void* hs_f16 = nullptr;                    // [sub_rows, n_ff] FP16 (mq2_)
+    float* dx_f32 = nullptr;                   // [sub_rows, n_embd] FP32 (dx_)
+    const int32_t* d_tiles = nullptr;          // [2 * n_tiles] int2(j | (r << 16), row0)
+    const uint32_t* d_meta = nullptr;          // [1] uint32_t(n_tiles)
+    void* stream = nullptr;
+};
+bool metal_moe_mpp_tg_subbatch_ready(int gu_type, int d_type, int n_embd, int n_ff) noexcept;
+bool metal_moe_mpp_tg_subbatch(const MoeMppTgSubbatchParams& p);
+
 /// Test-only runtime overrides (ignored unless called from parity tests; pass -1 to restore env default).
 void set_mpp_overrides_for_test(int moe_mpp, int mpp_verify, int moe_min_rows = -1,
-                                int gemm64 = -1, int moe_combine = -1);
+                                int gemm64 = -1, int moe_combine = -1, int agg_mpp_tg = -1);
 
 }  // namespace strata::poly::metal_detail
