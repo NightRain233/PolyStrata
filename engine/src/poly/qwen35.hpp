@@ -61,6 +61,7 @@ protected:
     int block_mask() const override { return mask_; }
     void route_block(int il, float* scores, int n) override;
     void on_reset() override;
+    void on_eval_abort() override;
     void on_copy_seq(int from, int to) override;
     bool supports_cow_prefix() const override;
     uint64_t capture_cow_prefix(int64_t len) override;

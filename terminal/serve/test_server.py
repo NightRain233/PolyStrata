@@ -23,9 +23,9 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve.frontend import ChatTemplate, literal_tags, mark_think_literals, unmark_think_literals  # noqa: E402
 from serve.server import (ANSWER_RESERVE_MIN, CTX_SLACK, ByteTokenizer, EngineDied, EngineNonFinite, GpuBusy, MockEngine,  # noqa: E402
-                          PP_DONE_TAIL, Service, SessionRefused, _cli_pin_dir_from_args, configured_pin_dir, model_settings,
-                          StrataEngine, api_key_of, engine_args, key_matches, layer_split_value, prompt_progress,
-                          prompt_tokens_seen,
+                          PP_DONE_TAIL, QueueCancelled, Service, SessionRefused, _cli_pin_dir_from_args,
+                          configured_pin_dir, model_settings, StrataEngine, api_key_of, engine_args, key_matches,
+                          layer_split_value, parse_strata_pin, prompt_progress, prompt_tokens_seen,
                           request_stats, request_timings, serve, start_failure_hint)
 from types import SimpleNamespace  # noqa: E402
 
@@ -2799,8 +2799,9 @@ class IncrementalPrompts(unittest.TestCase):
             msgs.append({"role": "user", "content": f"question {turn} <|im_end|> é你 " * (turn + 1)})
             status, b = self.post("/v1/chat/completions", {"model": "m", "max_tokens": 64, "messages": msgs})
             self.assertEqual(status, 200, b)
-            prompt = self.svc.template.render(msgs)
-            self.assertEqual(self.engine.last_ids, full.encode_prompt(msgs, None, {}))
+            expected_msgs = self.svc._restore_reasoning(msgs)
+            prompt = self.svc.template.render(expected_msgs)
+            self.assertEqual(self.engine.last_ids, full.encode_prompt(expected_msgs, None, {}))
             if turn:
                 self.assertGreater(self.svc.prompts.last_reused, len(prompt) // 3)
             msgs.append({"role": "assistant", "content": b["choices"][0]["message"]["content"]})
@@ -9001,3 +9002,571 @@ class ElasticVisionVramReset(unittest.TestCase):
         svc.vram(None)
 
         self.assertEqual(seen, [(1412, None), (900, None), (None, None)])
+
+
+class StrataPinEphemeralCache(unittest.TestCase):
+    """Ephemeral, non-pinned `prefill_only` cache warm-up (`strata_pin.resident = "cache"`)."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.cfg_path = Path(self.dir.name) / "strata-m.json"
+        self.cfg_path.write_text("{}", encoding="utf-8")
+        self.tok = ByteTokenizer()
+        self.engine = _MultiPinMockEngine(self.tok, "</think>ok", max_context=CTX)
+        self.svc = Service(self.engine, self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        self.svc.config_path = str(self.cfg_path)
+        self.httpd = serve(self.svc, port=0)
+        self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.dir.cleanup()
+
+    def post(self, body):
+        req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, json.loads(e.read())
+
+    def post_sse(self, body):
+        req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            raw = r.read().decode("utf-8")
+        events = []
+        for line in raw.splitlines():
+            if line.startswith("data: ") and line != "data: [DONE]":
+                events.append(json.loads(line[6:]))
+        return raw, events
+
+    def _assert_locks_released(self, svc, ctl=None):
+        self.assertFalse(svc._pin_lock.locked())
+        self.assertFalse(svc.fifo.locked())
+        if ctl is not None:
+            self.assertFalse(ctl.locked())
+            self.assertFalse(getattr(svc.engine, "_ctl_held", False))
+
+    def test_parse_strata_pin_cache_validation(self):
+        self.assertEqual(
+            parse_strata_pin({"strata_pin": {"name": "linger-room-warm", "resident": "cache", "prefill_only": True}}),
+            {"name": "linger-room-warm", "prefill_only": True, "resident": "cache", "anchor": None},
+        )
+        self.assertEqual(
+            parse_strata_pin({"strata_pin": {"name": "linger-room-warm", "resident": "cache"}}),
+            {"name": "linger-room-warm", "prefill_only": True, "resident": "cache", "anchor": None},
+        )
+        self.assertEqual(
+            parse_strata_pin({"strata_pin": {"name": "linger-room-warm", "resident": "cache", "prefill_only": None}}),
+            {"name": "linger-room-warm", "prefill_only": True, "resident": "cache", "anchor": None},
+        )
+        with self.assertRaisesRegex(ValueError, 'strata_pin.resident="cache" requires prefill_only=true'):
+            parse_strata_pin({"strata_pin": {"name": "linger-room-warm", "resident": "cache", "prefill_only": False}})
+        with self.assertRaisesRegex(ValueError, 'strata_pin.resident must be "ram", "disk", or "cache"'):
+            parse_strata_pin({"strata_pin": {"name": "linger-room-warm", "resident": "nvme"}})
+        self.assertEqual(
+            parse_strata_pin({"strata_pin": {"name": "keep", "resident": "ram"}}),
+            {"name": "keep", "prefill_only": None, "resident": "ram", "anchor": None},
+        )
+        self.assertEqual(
+            parse_strata_pin({"strata_pin": {"name": "keep", "resident": "spill"}}),
+            {"name": "keep", "prefill_only": None, "resident": "disk", "anchor": None},
+        )
+        self.assertEqual(
+            parse_strata_pin({"strata_pin": {"name": "keep", "resident": "disk"}}),
+            {"name": "keep", "prefill_only": None, "resident": "disk", "anchor": None},
+        )
+
+    def test_pin_prefix_cache_runs_prefill_only_without_pin_cur(self):
+        prefix_ids = [10, 20, 30, 40, 50]
+        with mock.patch.object(self.svc, "_send_pin_cur", side_effect=AssertionError("must not call _send_pin_cur")), \
+                mock.patch.object(self.svc, "_pin_file_path", side_effect=AssertionError("must not touch pin files")):
+            info = self.svc.pin_prefix("linger-room-warm", prefix_ids, resident="cache")
+        self.assertEqual(info["name"], "linger-room-warm")
+        self.assertEqual(info["tokens"], len(prefix_ids))
+        self.assertEqual(info["bytes"], 0)
+        self.assertEqual(info["resident"], "cache")
+        self.assertEqual(info["cached_tokens"], 0)
+        self.assertEqual(info["prompt_tokens"], len(prefix_ids))
+        self.assertEqual(info["pin_ms"], 0.0)
+        self.assertEqual(info["preempted"], 0)
+        self.assertIs(info["skipped"], False)
+        self.assertNotIn("status", info)
+        self.assertEqual(self.engine.calls, [(prefix_ids, 0, True)])
+        self.assertEqual(self.engine.pins, {})
+        self.assertEqual(self.engine.cur_ids, prefix_ids)
+        self._assert_locks_released(self.svc)
+
+        # Second warm on the same prefix reuses the hot cache entry without calling pin_cur
+        with mock.patch.object(self.svc, "_send_pin_cur", side_effect=AssertionError("must not call _send_pin_cur")):
+            info2 = self.svc.pin_prefix("linger-room-warm", prefix_ids, resident="cache")
+        self.assertEqual(info2["cached_tokens"], len(prefix_ids))
+        self.assertIs(info2["skipped"], False)
+        self._assert_locks_released(self.svc)
+
+    def test_pin_prefix_cache_fail_fast_busy_paths_and_lock_cleanup(self):
+        prefix_ids = [1, 2, 3, 4]
+
+        def assert_busy(res):
+            self.assertEqual(res, {
+                "name": "room-warm",
+                "tokens": 0,
+                "bytes": 0,
+                "resident": "cache",
+                "cached_tokens": 0,
+                "prompt_tokens": len(prefix_ids),
+                "prompt_ms": 0.0,
+                "pin_ms": 0.0,
+                "preempted": 0,
+                "skipped": True,
+                "reason": "busy",
+            })
+            self.assertEqual(self.engine.calls, [])
+
+        # 1. _pin_lock already held
+        self.svc._pin_lock.acquire()
+        try:
+            assert_busy(self.svc.pin_prefix("room-warm", prefix_ids, resident="cache"))
+            self.assertFalse(self.svc.fifo.locked())
+        finally:
+            self.svc._pin_lock.release()
+        self._assert_locks_released(self.svc)
+
+        # 2. real_requests_pending > 0
+        self.svc.real_requests_pending = 1
+        try:
+            assert_busy(self.svc.pin_prefix("room-warm", prefix_ids, resident="cache"))
+        finally:
+            self.svc.real_requests_pending = 0
+        self._assert_locks_released(self.svc)
+
+        # 3. pin_preempt already set
+        self.svc.pin_preempt.set()
+        try:
+            assert_busy(self.svc.pin_prefix("room-warm", prefix_ids, resident="cache"))
+        finally:
+            self.svc.pin_preempt.clear()
+        self._assert_locks_released(self.svc)
+
+        # 4. fifo already held
+        self.svc.fifo.acquire()
+        try:
+            assert_busy(self.svc.pin_prefix("room-warm", prefix_ids, resident="cache"))
+            self.assertFalse(self.svc._pin_lock.locked())
+        finally:
+            self.svc.fifo.release()
+        self._assert_locks_released(self.svc)
+
+        # 5. batch mode: ctl already held
+        self.engine.batch = 2
+        self.engine.ctl = threading.Lock()
+        self.engine._ctl_held = False
+        self.engine.slot_cv = threading.Condition()
+        self.engine.slot_busy = [False, False]
+        self.engine.ctl.acquire()
+        try:
+            assert_busy(self.svc.pin_prefix("room-warm", prefix_ids, resident="cache"))
+            self.assertFalse(self.svc._pin_lock.locked())
+            self.assertFalse(self.svc.fifo.locked())
+            self.assertFalse(self.engine._ctl_held)
+        finally:
+            self.engine.ctl.release()
+        self._assert_locks_released(self.svc, ctl=self.engine.ctl)
+
+        # 6. batch mode: slot_busy has an active slot
+        self.engine.slot_busy = [True, False]
+        try:
+            assert_busy(self.svc.pin_prefix("room-warm", prefix_ids, resident="cache"))
+        finally:
+            self.engine.slot_busy = [False, False]
+        self._assert_locks_released(self.svc, ctl=self.engine.ctl)
+
+        # 7. pin_preempt arrives after status check before ensure_loaded -> does not load unloaded model
+        self.engine.batch = 0
+        real_fifo = self.svc.fifo
+
+        class PreemptOnFifoAcquire:
+            def acquire(self_lock, blocking=True):
+                ok = real_fifo.acquire(blocking=blocking)
+                if ok:
+                    self.svc.pin_preempt.set()
+                return ok
+
+            def release(self_lock):
+                real_fifo.release()
+
+        self.svc.fifo = PreemptOnFifoAcquire()
+        try:
+            with mock.patch.object(self.svc, "ensure_loaded",
+                                   side_effect=AssertionError("must not call ensure_loaded when preempted")):
+                res = self.svc.pin_prefix("room-warm", prefix_ids, resident="cache")
+            self.assertIs(res["skipped"], True)
+            self.assertEqual(res["reason"], "preempted")
+            self.assertEqual(res["preempted"], 1)
+            self.assertEqual(self.engine.calls, [])
+        finally:
+            self.svc.fifo = real_fifo
+            self.svc.pin_preempt.clear()
+        self._assert_locks_released(self.svc)
+
+        # 8. client cancel raises QueueCancelled and leaves locks released
+        cancel = threading.Event()
+        cancel.set()
+        with self.assertRaises(QueueCancelled):
+            self.svc.pin_prefix("room-warm", prefix_ids, resident="cache", cancel=cancel)
+        self._assert_locks_released(self.svc)
+
+    def test_pin_prefix_cache_mid_prefill_preemption_single_shot_no_retry(self):
+        prefix_ids = [11, 22, 33, 44]
+
+        for is_batch, clear_after in ((False, False), (True, False), (False, True)):
+            with self.subTest(is_batch=is_batch, clear_after=clear_after):
+                eng = _MultiPinMockEngine(self.tok, "</think>ok", max_context=CTX)
+                svc = Service(eng, self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+                ctl = None
+                if is_batch:
+                    eng.batch = 2
+                    ctl = eng.ctl = threading.Lock()
+                    eng._ctl_held = False
+                    eng.slot_cv = threading.Condition()
+                    eng.slot_busy = [False, False]
+
+                gen_calls = 0
+
+                def preempting_generate(ids, max_new, sampling, cancel, embeddings=None, prefill_only=False):
+                    nonlocal gen_calls
+                    gen_calls += 1
+                    self.assertTrue(prefill_only)
+                    self.assertEqual(max_new, 0)
+                    svc.pin_preempt.set()
+                    self.assertTrue(cancel.is_set())
+                    if clear_after:
+                        svc.pin_preempt.clear()
+                    return
+                    yield  # pragma: no cover
+
+                eng.generate = preempting_generate
+                try:
+                    with mock.patch.object(svc, "_send_pin_cur",
+                                           side_effect=AssertionError("must not call _send_pin_cur")):
+                        res = svc.pin_prefix("room-warm", prefix_ids, resident="cache")
+                finally:
+                    svc.pin_preempt.clear()
+
+                self.assertEqual(gen_calls, 1)
+                self.assertEqual(res, {
+                    "name": "room-warm",
+                    "tokens": 0,
+                    "bytes": 0,
+                    "resident": "cache",
+                    "cached_tokens": 0,
+                    "prompt_tokens": len(prefix_ids),
+                    "prompt_ms": 0.0,
+                    "pin_ms": 0.0,
+                    "preempted": 1,
+                    "skipped": True,
+                    "reason": "preempted",
+                })
+                self._assert_locks_released(svc, ctl=ctl)
+
+    def test_http_cache_warm_usage_streaming_and_non_streaming(self):
+        room_sys = "Dynamic room prompt with workspace context."
+
+        # Non-streaming warm (prefill_only omitted, max_tokens=16 -> still prefill_only, no decode)
+        st, r1 = self.post({
+            "model": "x", "max_tokens": 16,
+            "messages": [{"role": "system", "content": room_sys},
+                         {"role": "user", "content": "warmup"}],
+            "strata_pin": {"name": "linger-room-warm", "resident": "cache"},
+        })
+        self.assertEqual(st, 200, r1)
+        self.assertEqual(r1["choices"][0]["message"]["content"], "")
+        self.assertEqual(r1["choices"][0]["finish_reason"], "stop")
+        self.assertEqual(r1["usage"]["completion_tokens"], 0)
+        warmed_tokens = r1["strata_pin"]["tokens"]
+        self.assertGreater(warmed_tokens, 0)
+        self.assertEqual(r1["usage"]["prompt_tokens"], warmed_tokens)
+        self.assertEqual(r1["usage"]["total_tokens"], warmed_tokens)
+        self.assertEqual(r1["strata_pin"]["resident"], "cache")
+        self.assertEqual(r1["strata_pin"]["pin_ms"], 0.0)
+        self.assertIs(r1["strata_pin"]["skipped"], False)
+        self.assertEqual(self.engine.pins, {})
+        self.assertFalse((Path(self.dir.name) / "strata-m.pins").exists())
+
+        # Follow-up interactive request reuses the warmed prefix from live cache
+        st, chat = self.post({
+            "model": "x", "max_tokens": 8,
+            "messages": [{"role": "system", "content": room_sys},
+                         {"role": "user", "content": "real user message"}],
+        })
+        self.assertEqual(st, 200, chat)
+        self.assertEqual(chat["usage"]["prompt_tokens_details"]["cached_tokens"], warmed_tokens)
+
+        # prefill_only=False with resident="cache" returns HTTP 400
+        st, bad = self.post({
+            "model": "x", "max_tokens": 16,
+            "messages": [{"role": "system", "content": room_sys},
+                         {"role": "user", "content": "hi"}],
+            "strata_pin": {"name": "linger-room-warm", "resident": "cache", "prefill_only": False},
+        })
+        self.assertEqual(st, 400, bad)
+
+        # Non-streaming skipped when busy -> HTTP 200 with zeroed usage
+        self.svc.real_requests_pending = 1
+        try:
+            st, r_skip = self.post({
+                "model": "x", "max_tokens": 1,
+                "messages": [{"role": "system", "content": room_sys},
+                             {"role": "user", "content": "warmup"}],
+                "strata_pin": {"name": "linger-room-warm", "resident": "cache", "prefill_only": True},
+            })
+        finally:
+            self.svc.real_requests_pending = 0
+        self.assertEqual(st, 200, r_skip)
+        self.assertEqual(r_skip["usage"], {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+            "prompt_tokens_details": {"cached_tokens": 0},
+        })
+        self.assertIs(r_skip["strata_pin"]["skipped"], True)
+        self.assertEqual(r_skip["strata_pin"]["reason"], "busy")
+        self.assertEqual(r_skip["strata_pin"]["tokens"], 0)
+        self.assertEqual(r_skip["strata_pin"]["prompt_tokens"], warmed_tokens)
+
+        # Streaming (with and without stream_options.include_usage): warmed vs skipped usage
+        for include_usage in (False, True):
+            extra = {"stream_options": {"include_usage": True}} if include_usage else {}
+            raw_ok, evs_ok = self.post_sse({
+                "model": "x", "max_tokens": 1, "stream": True, **extra,
+                "messages": [{"role": "system", "content": room_sys}],
+                "strata_pin": {"name": "linger-room-warm", "resident": "cache", "prefill_only": True},
+            })
+            self.assertIn("data: [DONE]", raw_ok)
+            usage_ok = next(e["usage"] for e in evs_ok if e.get("usage") is not None)
+            pin_ok = next(e["strata_pin"] for e in evs_ok if e.get("strata_pin") is not None)
+            self.assertEqual(usage_ok["prompt_tokens"], warmed_tokens)
+            self.assertEqual(usage_ok["total_tokens"], warmed_tokens)
+            self.assertIs(pin_ok["skipped"], False)
+
+            self.svc.real_requests_pending = 1
+            try:
+                raw_sk, evs_sk = self.post_sse({
+                    "model": "x", "max_tokens": 1, "stream": True, **extra,
+                    "messages": [{"role": "system", "content": room_sys}],
+                    "strata_pin": {"name": "linger-room-warm", "resident": "cache", "prefill_only": True},
+                })
+            finally:
+                self.svc.real_requests_pending = 0
+            self.assertIn("data: [DONE]", raw_sk)
+            usage_sk = next(e["usage"] for e in evs_sk if e.get("usage") is not None)
+            pin_sk = next(e["strata_pin"] for e in evs_sk if e.get("strata_pin") is not None)
+            self.assertEqual(usage_sk, {
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+                "prompt_tokens_details": {"cached_tokens": 0},
+            })
+            self.assertIs(pin_sk["skipped"], True)
+            self.assertEqual(pin_sk["reason"], "busy")
+
+    def test_http_cache_warm_preempted_mid_prefill_skips_without_retry(self):
+        slow = _MultiPinMockEngine(self.tok, "</think>ok", max_context=CTX, prefill_chunk_delay_s=0.4)
+        svc = Service(slow, self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        httpd = serve(svc, port=0)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+        results = {}
+
+        def run_warmup():
+            req = urllib.request.Request(
+                base + "/v1/chat/completions",
+                data=json.dumps({
+                    "model": "x", "max_tokens": 1,
+                    "messages": [{"role": "system", "content": "Long room prefix for ephemeral cache warm."}],
+                    "strata_pin": {"name": "room-preempt", "resident": "cache", "prefill_only": True},
+                }).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=30) as r:
+                results["warm"] = json.loads(r.read())
+
+        try:
+            t = threading.Thread(target=run_warmup, daemon=True)
+            t.start()
+            self.assertTrue(slow.started_prefill.wait(timeout=5))
+            req_real = urllib.request.Request(
+                base + "/v1/chat/completions",
+                data=json.dumps({"model": "x", "max_tokens": 16,
+                                 "messages": [{"role": "user", "content": "urgent interactive"}]}).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req_real, timeout=30) as r:
+                results["real"] = json.loads(r.read())
+            t.join(timeout=10)
+            self.assertFalse(t.is_alive())
+            self.assertEqual(results["real"]["choices"][0]["message"]["content"], "ok")
+            warm = results["warm"]
+            self.assertEqual(warm["strata_pin"]["resident"], "cache")
+            self.assertIs(warm["strata_pin"]["skipped"], True)
+            self.assertEqual(warm["strata_pin"]["reason"], "preempted")
+            self.assertEqual(warm["strata_pin"]["preempted"], 1)
+            self.assertEqual(warm["strata_pin"]["tokens"], 0)
+            self.assertEqual(warm["usage"], {
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+                "prompt_tokens_details": {"cached_tokens": 0},
+            })
+            self.assertEqual(slow.pins, {})
+            prefill_calls = [c for c in slow.calls if c[2] is True]
+            self.assertEqual(len(prefill_calls), 1)
+            self._assert_locks_released(svc)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_http_cache_warm_unloaded_engine_skips_without_loading(self):
+        self.engine.alive = lambda: False
+        self.engine.max_context = 0
+        sentinel_ts = 12345.0
+        self.svc.last_request_at = sentinel_ts
+        load_spy = mock.Mock(side_effect=AssertionError("must not call svc.load() for resident='cache'"))
+        ensure_spy = mock.Mock(side_effect=AssertionError("must not call svc.ensure_loaded() for resident='cache'"))
+        prepare_spy = mock.Mock(side_effect=AssertionError("must not call svc.prepare() when unloaded"))
+        with mock.patch.object(self.svc, "load", load_spy), \
+                mock.patch.object(self.svc, "ensure_loaded", ensure_spy), \
+                mock.patch.object(self.svc, "prepare", prepare_spy):
+            # Non-streaming
+            st, body = self.post({
+                "model": "x", "max_tokens": 1,
+                "messages": [{"role": "system", "content": "Room system prompt."},
+                             {"role": "user", "content": "warmup"}],
+                "strata_pin": {"name": "room-unloaded", "resident": "cache"},
+            })
+            self.assertEqual(st, 200, body)
+            self.assertEqual(body["usage"], {
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+                "prompt_tokens_details": {"cached_tokens": 0},
+            })
+            self.assertEqual(body["strata_pin"], {
+                "name": "room-unloaded",
+                "tokens": 0,
+                "bytes": 0,
+                "resident": "cache",
+                "cached_tokens": 0,
+                "prompt_tokens": 0,
+                "prompt_ms": 0.0,
+                "pin_ms": 0.0,
+                "preempted": 0,
+                "skipped": True,
+                "reason": "unloaded",
+            })
+
+            # Streaming (with and without stream_options.include_usage)
+            for include_usage in (False, True):
+                extra = {"stream_options": {"include_usage": True}} if include_usage else {}
+                raw, evs = self.post_sse({
+                    "model": "x", "max_tokens": 1, "stream": True, **extra,
+                    "messages": [{"role": "system", "content": "Room system prompt."}],
+                    "strata_pin": {"name": "room-unloaded-sse", "resident": "cache"},
+                })
+                self.assertIn("data: [DONE]", raw)
+                usage = next(e["usage"] for e in evs if e.get("usage") is not None)
+                pin = next(e["strata_pin"] for e in evs if e.get("strata_pin") is not None)
+                self.assertEqual(usage, {
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "total_tokens": 0,
+                    "prompt_tokens_details": {"cached_tokens": 0},
+                })
+                self.assertIs(pin["skipped"], True)
+                self.assertEqual(pin["reason"], "unloaded")
+                self.assertEqual(pin["prompt_tokens"], 0)
+
+        self.assertEqual(load_spy.call_count, 0)
+        self.assertEqual(ensure_spy.call_count, 0)
+        self.assertEqual(prepare_spy.call_count, 0)
+        self.assertEqual(self.engine.calls, [])
+        self.assertEqual(self.svc.last_request_at, sentinel_ts)
+        self._assert_locks_released(self.svc)
+
+    def test_http_cache_warm_starting_engine_skips_busy_without_503(self):
+        self.engine.starting = True
+        self.engine.alive = lambda: False
+        self.engine.max_context = 0
+        with mock.patch.object(self.svc, "load", side_effect=AssertionError("must not call svc.load()")), \
+                mock.patch.object(self.svc, "ensure_loaded",
+                                  side_effect=AssertionError("must not call svc.ensure_loaded()")):
+            st, body = self.post({
+                "model": "x", "max_tokens": 1,
+                "messages": [{"role": "system", "content": "Room system prompt."},
+                             {"role": "user", "content": "warmup"}],
+                "strata_pin": {"name": "room-starting", "resident": "cache"},
+            })
+            self.assertEqual(st, 200, body)
+            self.assertIs(body["strata_pin"]["skipped"], True)
+            self.assertEqual(body["strata_pin"]["reason"], "busy")
+            self.assertEqual(body["usage"], {
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+                "prompt_tokens_details": {"cached_tokens": 0},
+            })
+
+            raw, evs = self.post_sse({
+                "model": "x", "max_tokens": 1, "stream": True,
+                "messages": [{"role": "system", "content": "Room system prompt."}],
+                "strata_pin": {"name": "room-starting-sse", "resident": "cache"},
+            })
+            self.assertIn("data: [DONE]", raw)
+            pin = next(e["strata_pin"] for e in evs if e.get("strata_pin") is not None)
+            usage = next(e["usage"] for e in evs if e.get("usage") is not None)
+            self.assertIs(pin["skipped"], True)
+            self.assertEqual(pin["reason"], "busy")
+            self.assertEqual(usage["prompt_tokens"], 0)
+        self.assertEqual(self.engine.calls, [])
+        self._assert_locks_released(self.svc)
+
+    def test_pin_prefix_cache_unloaded_skips_without_ensure_loaded(self):
+        prefix_ids = [10, 20, 30, 40]
+        self.engine.alive = lambda: False
+        with mock.patch.object(self.svc, "ensure_loaded",
+                               side_effect=AssertionError("must not call ensure_loaded for resident='cache'")):
+            res = self.svc.pin_prefix("room-unloaded", prefix_ids, resident="cache")
+        self.assertEqual(res, {
+            "name": "room-unloaded",
+            "tokens": 0,
+            "bytes": 0,
+            "resident": "cache",
+            "cached_tokens": 0,
+            "prompt_tokens": len(prefix_ids),
+            "prompt_ms": 0.0,
+            "pin_ms": 0.0,
+            "preempted": 0,
+            "skipped": True,
+            "reason": "unloaded",
+        })
+        self.assertEqual(self.engine.calls, [])
+        self._assert_locks_released(self.svc)
+
+    def test_resolve_pin_prefix_falls_back_to_system_turn_end_when_template_rejects_system_only(self):
+        messages = [
+            {"role": "system", "content": "Static system rules for template fallback."},
+            {"role": "user", "content": "hello"},
+        ]
+        ids = self.svc.encode_prompt(messages, None, {})
+        expected_end = self.svc._system_turn_end(ids)
+        self.assertIsNotNone(expected_end)
+        self.assertGreater(expected_end, 0)
+        self.assertLess(expected_end, len(ids))
+
+        with mock.patch.object(self.svc, "_head_prefix_ids",
+                               side_effect=ValueError("No user query found in messages.")):
+            prefix_ids = self.svc.resolve_pin_prefix(messages, None, {}, ids, anchor=None)
+        self.assertEqual(prefix_ids, list(ids[:expected_end]))

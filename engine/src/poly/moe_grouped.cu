@@ -39,7 +39,7 @@ using strata::kernels::pdl_wait;
 
 constexpr int kLdsRb = 64;  // rows per CTA in poly_down_lds_kernel
 constexpr int kLdsNt = 4;   // entries staged in LDS per chunk (keeps register count low for full SM occupancy)
-constexpr int kMaxGroupSlots = 128;
+constexpr int kMaxGroupSlots = 255;
 
 constexpr int VDR_Q4_K = 2;
 constexpr int VDR_Q5_K = 2;
@@ -64,7 +64,7 @@ struct PolyMoeGroups {
     uint8_t ent_slot[kMaxGroupSlots];
     uint8_t ent_tok[kMaxGroupSlots];
 };
-static_assert(sizeof(PolyMoeGroups) <= 1024, "PolyMoeGroups must fit kMmvqIdsGroupBytes (1024 B)");
+static_assert(sizeof(PolyMoeGroups) <= 4096, "PolyMoeGroups must fit kMmvqIdsGroupBytes (4096 B)");
 
 // ---- Low-level device helpers (CUDA + wave32 HIP) ----
 
@@ -746,20 +746,21 @@ poly_moe_group_kernel(const int32_t* ids_, int count, int n_used, PolyMoeGroups*
     if (lane == 0) s_mask[warp] = wm;
     __syncthreads();
 
-    const uint64_t m_lo = static_cast<uint64_t>(s_mask[0]) | (static_cast<uint64_t>(s_mask[1]) << 32);
-    const uint64_t m_hi = (NTH > 64) ? (static_cast<uint64_t>(s_mask[2]) | (static_cast<uint64_t>(s_mask[3]) << 32)) : 0ULL;
-    const int ng_lo = __popcll(m_lo);
-    const int ng = ng_lo + ((NTH > 64) ? __popcll(m_hi) : 0);
+    constexpr int n_warps = NTH / 32;
+    int ng = 0;
+#pragma unroll
+    for (int w = 0; w < n_warps; ++w) ng += __popc(s_mask[w]);
     if (tid == 0) out->n_groups = ng;
     if (is_lead) {
         int g = 0;
-        if (tid < 64) {
-            const uint64_t below = tid == 0 ? 0ULL : ((1ULL << tid) - 1ULL);
-            g = __popcll(m_lo & below);
-        } else {
-            const int hi_bit = tid - 64;
-            const uint64_t below = hi_bit == 0 ? 0ULL : ((1ULL << hi_bit) - 1ULL);
-            g = ng_lo + __popcll(m_hi & below);
+#pragma unroll
+        for (int w = 0; w < n_warps; ++w) {
+            if (w < warp) {
+                g += __popc(s_mask[w]);
+            } else if (w == warp) {
+                const uint32_t below = lane == 0 ? 0u : ((1u << lane) - 1u);
+                g += __popc(s_mask[w] & below);
+            }
         }
         s_grp[tid] = static_cast<uint8_t>(g);
         int cnt = 1;
@@ -1214,8 +1215,10 @@ bool poly_moe_fused_run(int gu_type, int d_type, const PolyMoeFusedArgs& a, void
         PolyMoeGroups* gbuf = static_cast<PolyMoeGroups*>(a.grp_buf);
         if (rr <= 64) {
             launch_pdl(poly_moe_group_kernel<64>, dim3(1), dim3(64), 0, s, a.ids, rr, a.n_used, gbuf);
-        } else {
+        } else if (rr <= 128) {
             launch_pdl(poly_moe_group_kernel<128>, dim3(1), dim3(128), 0, s, a.ids, rr, a.n_used, gbuf);
+        } else {
+            launch_pdl(poly_moe_group_kernel<256>, dim3(1), dim3(256), 0, s, a.ids, rr, a.n_used, gbuf);
         }
         check_launch("poly_moe_group_kernel");
         grp = gbuf;

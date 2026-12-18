@@ -347,7 +347,12 @@ void Spill::map() const {
     if (mapping_) view_ = (uint8_t*) MapViewOfFile(mapping_, FILE_MAP_READ, 0, 0, n_);
 #else
     void* p = mmap(nullptr, n_, PROT_READ, MAP_SHARED, (int) file_, 0);
-    if (p != MAP_FAILED) view_ = (uint8_t*) p;
+    if (p != MAP_FAILED) {
+#if defined(__linux__) && defined(MADV_NOHUGEPAGE)
+        (void) madvise(p, n_, MADV_NOHUGEPAGE);
+#endif
+        view_ = (uint8_t*) p;
+    }
 #endif
     if (!view_) throw std::runtime_error("the conversation cache could not map its temporary file");
     cold_ = true;

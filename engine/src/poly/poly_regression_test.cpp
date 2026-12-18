@@ -719,6 +719,93 @@ struct ColdLutTestAccess {
 };
 
 struct StageNextTestAccess {
+    static bool check_negative_expert_swaps_no_throw(Engine& e) {
+        const int saved_swaps = e.opt_.expert_swaps;
+        const int saved_cached = e.cached_;
+        if (e.swap_) return false;
+        e.opt_.expert_swaps = -1;
+        if (e.cached_ == 0) e.cached_ = 1;
+        bool ok = false;
+        try {
+            // Regression for #816: start_swaps() and shrink_cache() must treat expert_swaps == -1 (auto)
+            // as "not yet resolved" rather than casting -1 to size_t (std::bad_array_new_length).
+            e.start_swaps();
+            ok = (e.swap_ == nullptr && e.n_swap_ == 0);
+        } catch (...) {
+            ok = false;
+        }
+        e.opt_.expert_swaps = saved_swaps;
+        e.cached_ = saved_cached;
+        return ok;
+    }
+
+    static bool check_should_load_embedded_draft() {
+        using E = Engine;
+        if (E::should_load_embedded_draft(/*draft=*/false, 8, false, false, 0, false, false)) return false;
+        if (E::should_load_embedded_draft(/*draft=*/true, 1, false, false, 0, false, false)) return false;
+        if (!E::should_load_embedded_draft(/*draft=*/true, 8, false, false, 0, false, false)) return false;
+        // Solo DFlash2 skips embedded MTP.
+        if (E::should_load_embedded_draft(/*draft=*/true, 8, /*ext=*/true, /*split=*/false, /*batch=*/0, false, false))
+            return false;
+        // --dflash2 + --batch > 0 (without hybrid_df2 or native_batch_df2) disables DFlash2 -> MUST fall back to embedded MTP.
+        if (!E::should_load_embedded_draft(/*draft=*/true, 8, /*ext=*/true, /*split=*/false, /*batch=*/4, false, false,
+                                           /*native_batch_df2=*/false))
+            return false;
+        if (!E::should_load_embedded_draft(/*draft=*/true, 8, /*ext=*/true, /*split=*/false, /*batch=*/4, false, true,
+                                           /*native_batch_df2=*/false))
+            return false;
+        // Native CUDA batched DFlash2 (--dflash2 + --batch > 0 on Qwen4 with default batch-mtp auto/off) MUST skip
+        // embedded MTP so guessing stays false and step_batch() runs instead of being bypassed.
+        if (E::should_load_embedded_draft(/*draft=*/true, 8, /*ext=*/true, /*split=*/false, /*batch=*/4, false, true,
+                                          /*native_batch_df2=*/true))
+            return false;
+        if (E::should_load_embedded_draft(/*draft=*/true, 8, /*ext=*/true, /*split=*/false, /*batch=*/4, false, false,
+                                          /*native_batch_df2=*/true))
+            return false;
+        // --dflash2 + --layer-split disables DFlash2 -> MUST fall back to embedded MTP.
+        if (!E::should_load_embedded_draft(/*draft=*/true, 8, /*ext=*/true, /*split=*/true, /*batch=*/0, false, false))
+            return false;
+        if (!E::should_load_embedded_draft(/*draft=*/true, 8, /*ext=*/true, /*split=*/true, /*batch=*/4, true, false))
+            return false;
+        // Hybrid DFlash2 under --batch > 0 keeps embedded MTP only when --batch-mtp is enabled.
+        if (!E::should_load_embedded_draft(/*draft=*/true, 8, /*ext=*/true, /*split=*/false, /*batch=*/4, true, true))
+            return false;
+        if (E::should_load_embedded_draft(/*draft=*/true, 8, /*ext=*/true, /*split=*/false, /*batch=*/4, true, false))
+            return false;
+        return true;
+    }
+
+    static bool check_pre_sm80_spec_policy() {
+        using E = Engine;
+        // #818: Turing (sm_75, pre_sm80=true) keeps default Qwen4 mtp_window at kBlockWindow (4)
+        // and disables DraftPolicy::set_all_cached(), while SM80+ / Metal / HIP / SYCL (pre_sm80=false)
+        // stay unchanged at window=8 and all_cached=true.
+        if (E::resolve_mtp_window(/*req=*/0, /*most=*/8, /*block=*/4, /*qwen4=*/true, /*pre_sm80=*/true) != 4)
+            return false;
+        if (E::resolve_mtp_window(/*req=*/0, /*most=*/8, /*block=*/4, /*qwen4=*/true, /*pre_sm80=*/false) != 8)
+            return false;
+        // Explicit --mtp-window / STRATA_POLY_MTP_WINDOW always wins (clamped to [1, most]) on all GPUs.
+        if (E::resolve_mtp_window(/*req=*/8, /*most=*/8, /*block=*/4, /*qwen4=*/true, /*pre_sm80=*/true) != 8)
+            return false;
+        if (E::resolve_mtp_window(/*req=*/12, /*most=*/8, /*block=*/4, /*qwen4=*/true, /*pre_sm80=*/true) != 8)
+            return false;
+        if (E::resolve_mtp_window(/*req=*/4, /*most=*/8, /*block=*/4, /*qwen4=*/true, /*pre_sm80=*/false) != 4)
+            return false;
+        // Non-Qwen4 and narrow max window stay at min(most, block_window) on all GPUs.
+        if (E::resolve_mtp_window(/*req=*/0, /*most=*/8, /*block=*/4, /*qwen4=*/false, /*pre_sm80=*/false) != 4)
+            return false;
+        if (E::resolve_mtp_window(/*req=*/0, /*most=*/8, /*block=*/4, /*qwen4=*/false, /*pre_sm80=*/true) != 4)
+            return false;
+        if (E::resolve_mtp_window(/*req=*/0, /*most=*/2, /*block=*/4, /*qwen4=*/true, /*pre_sm80=*/false) != 2)
+            return false;
+        // DraftPolicy all_cached gating: disabled on pre-SM80 CUDA, enabled when all experts resident on SM80+/non-CUDA.
+        if (E::should_use_all_cached_policy(/*cached=*/10496, /*total=*/10496, /*pre_sm80=*/true)) return false;
+        if (!E::should_use_all_cached_policy(/*cached=*/10496, /*total=*/10496, /*pre_sm80=*/false)) return false;
+        if (E::should_use_all_cached_policy(/*cached=*/10000, /*total=*/10496, /*pre_sm80=*/false)) return false;
+        if (E::should_use_all_cached_policy(/*cached=*/0, /*total=*/0, /*pre_sm80=*/false)) return false;
+        return true;
+    }
+
     static size_t cold_pool_readers(const Engine& e) { return e.pool_threads_.size(); }
 #ifdef _WIN32
     static bool check_soft_budget(Engine& e) {
@@ -5693,7 +5780,16 @@ int main() {
                    "#573-B: CUDA_LAUNCH_BLOCKING=1 auto-disables GPU doorbell without deadlocking eval()");
             expect(StageNextTestAccess::test_host_min_free_and_shrink_idempotent(*eng, kExpectedFloor),
                    "#800: Options::host_min_free_bytes propagates and shrink_host_ram(SIZE_MAX) skips mirror & is idempotent");
+            Options o_noswap = o;
+            o_noswap.expert_swaps = 0;
+            auto eng_noswap = Engine::open(o_noswap);
+            expect(StageNextTestAccess::check_negative_expert_swaps_no_throw(*eng_noswap),
+                   "#816: start_swaps() with opt_.expert_swaps == -1 (auto) returns cleanly without bad_array_new_length");
         }
+        expect(StageNextTestAccess::check_should_load_embedded_draft(),
+               "poly: --dflash2 disabled by --batch > 0 or --layer-split falls back to embedded MTP");
+        expect(StageNextTestAccess::check_pre_sm80_spec_policy(),
+               "#818: pre-SM80 CUDA keeps Qwen4 default mtp_window=4 and kShape DraftPolicy");
     }
 
     std::printf("%d checks, %d failed\n", checks, failed);

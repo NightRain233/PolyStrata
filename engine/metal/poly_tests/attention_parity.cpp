@@ -1,10 +1,55 @@
 #include "test_utils.hpp"
 #include "strata/gpu/metal.hpp"
 #include "strata/poly/kernels.hpp"
+#include "quantized.hpp"
+#include <Foundation/Foundation.hpp>
+#include <Metal/Metal.hpp>
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <iterator>
+#include <string>
 namespace p=strata::poly;
 int main(){
     int bad=0; g::Stream s;ck(g::stream_create(&s));
+    // Explicit MSL 3.1 compile gate: flash_mma.metal must compile cleanly without Metal 4 / MPP.
+    {
+        NS::AutoreleasePool* pool=NS::AutoreleasePool::alloc()->init();
+        std::ifstream f(STRATA_POLY_FLASH_MMA_SOURCE);
+        if(!f){ std::fprintf(stderr,"FAIL cannot read %s\n",STRATA_POLY_FLASH_MMA_SOURCE); ++bad; }
+        else {
+            const std::string src{std::istreambuf_iterator<char>(f),{}};
+            MTL::Device* dev=g::metal::device();
+            MTL::CompileOptions* co=MTL::CompileOptions::alloc()->init();
+            co->setLanguageVersion(MTL::LanguageVersion3_1);
+            co->setMathMode(MTL::MathModeSafe);
+            NS::Error* err=nullptr;
+            MTL::Library* lib=dev->newLibrary(NS::String::string(src.c_str(),NS::UTF8StringEncoding),co,&err);
+            co->release();
+            if(!lib){
+                std::fprintf(stderr,"FAIL flash_mma.metal MSL 3.1 compile: %s\n",err?err->localizedDescription()->utf8String():"unknown");
+                ++bad;
+            } else {
+                for(const char* fn:{"poly_flash_64_mma_0","poly_flash_64_mma_1","poly_flash_128_mma_0","poly_flash_128_mma_1",
+                                    "poly_flash_256_mma_0","poly_flash_256_mma_1"}){
+                    MTL::Function* k=lib->newFunction(NS::String::string(fn,NS::UTF8StringEncoding));
+                    if(!k){ std::fprintf(stderr,"FAIL flash_mma.metal missing kernel %s\n",fn); ++bad; }
+                    else k->release();
+                }
+                std::printf("flash_mma.metal MSL 3.1 compile gate: OK\n");
+                lib->release();
+            }
+        }
+        pool->release();
+        const char* be=p::metal_detail::metal_flash_backend_name();
+        const char* no_mpp=std::getenv("STRATA_METAL_FLASH_NO_MPP");
+        std::printf("metal_flash_backend_name=%s (STRATA_METAL_FLASH_NO_MPP=%s)\n",be,no_mpp?no_mpp:"unset");
+        if(no_mpp && std::strcmp(no_mpp,"1")==0 && std::strcmp(be,"metal3-mma")!=0){
+            std::fprintf(stderr,"FAIL expected metal3-mma with STRATA_METAL_FLASH_NO_MPP=1, got %s\n",be);
+            ++bad;
+        }
+    }
     // One attend() call against a CPU reference over the cache as store wrote it: `total` rows, the last `rows` of
     // them the call's tokens.  recorded: captured, with the position on the card and the launch sized for `room` rows.
     // batch: attend_batch() instead, whose products take the queries and the weights in fp16 (flash.metal): the
@@ -91,10 +136,18 @@ int main(){
         attention(256,quant,window,window?96:0,whole,per*2,2,37,160,false,0,true);
         attention(256,quant,window?7:0,window?11:0,whole,per*2,2,37,37,false,0,true);
     }
-    // D=256 attend_batch with non-null ml_out (poly_flash_256_mma vs CPU ref) + multi-chunk merge_attn_piece
+    // D=64/128/256 attend_batch odd row counts (1, 7, 17, 33) + large per (12, 20) + window/ring/whole
+    for(int dim:{64,128,256})for(bool quant:{false,true})for(int rows:{1,7,17,33})for(bool whole:{false,true}){
+        attention(dim,quant,0,0,whole,8,2,rows,rows+75,false,0,true);
+        attention(dim,quant,19,24,whole,8,2,rows,rows+35,false,0,true);
+    }
+    for(int dim:{64,128})for(int per:{1,3,8,12,20})for(bool quant:{false,true})for(bool whole:{false,true}){
+        attention(dim,quant,37,48,whole,per*2,2,17,110,false,0,true);
+    }
+    // D=64/128/256 attend_batch with non-null ml_out (vs CPU ref) + multi-chunk merge_attn_piece
     {
-        auto test_ml=[&](int heads,int kv,int rows,int total,bool quant,bool whole){
-            const int dim=256,pos=total-rows,n=kv*dim;
+        auto test_ml=[&](int dim,int heads,int kv,int rows,int total,bool quant,bool whole){
+            const int pos=total-rows,n=kv*dim;
             auto keys=values(size_t(total)*n),vals=values(size_t(total)*n,.63f),query=values(size_t(rows)*heads*dim,.42f);
             Buffer dk(keys),dv(vals),dq(query),kcache(size_t(total)*n*2),vcache(size_t(total)*n*2),
                    kscale(size_t(total)*n/32*2),vscale(size_t(total)*n/32*2),
@@ -137,7 +190,7 @@ int main(){
             ck(g::stream_synchronize(s));
             g::metal::set_optimize(false);
             char lbl[128];
-            std::snprintf(lbl,sizeof lbl,"flash256_ml per=%d%s%s rows=%d total=%d",heads/kv,quant?" q8":"",whole?" whole":"",rows,total);
+            std::snprintf(lbl,sizeof lbl,"flash%d_ml per=%d%s%s rows=%d total=%d",dim,heads/kv,quant?" q8":"",whole?" whole":"",rows,total);
             bad+=compare(out.read(ref_out.size()),ref_out,lbl,2e-3f);
             auto got_ml=ml.read(ref_ml.size());
             float max_m=0,max_l_rel=0;
@@ -150,13 +203,13 @@ int main(){
                 ++bad;
             }
         };
-        for(int per:{3,8})for(bool quant:{false,true})for(bool whole:{false,true}){
-            test_ml(per*2,2,37,160,quant,whole);
-            test_ml(per*2,2,37,37,quant,whole);
+        for(int dim:{64,128,256})for(int per:{3,8})for(bool quant:{false,true})for(bool whole:{false,true}){
+            test_ml(dim,per*2,2,37,160,quant,whole);
+            test_ml(dim,per*2,2,17,17,quant,whole);
         }
         // Multi-chunk online softmax (simulating attn_basinkv_exact): 3 chunks [0,128), [128,256), [256,317)
-        for(bool quant:{false,true}){
-            const int dim=256,heads=16,kv=2,rows=37,total=317,pos=total-rows,n=kv*dim;
+        for(int dim:{64,128,256})for(bool quant:{false,true}){
+            const int heads=16,kv=2,rows=37,total=317,pos=total-rows,n=kv*dim;
             auto keys=values(size_t(total)*n),vals=values(size_t(total)*n,.63f),query=values(size_t(rows)*heads*dim,.42f);
             Buffer dq(query),acc_out(size_t(rows)*heads*dim*4),acc_ml(size_t(rows)*heads*8),
                    part_out(size_t(rows)*heads*dim*4),piece_ml(size_t(rows)*heads*8);
@@ -209,7 +262,9 @@ int main(){
             }
             ck(g::stream_synchronize(s));
             g::metal::set_optimize(false);
-            bad+=compare(acc_out.read(ref.size()),ref,quant?"flash256_multichunk_q8":"flash256_multichunk_f16",2e-3f);
+            char lbl[64];
+            std::snprintf(lbl,sizeof lbl,"flash%d_multichunk_%s",dim,quant?"q8":"f16");
+            bad+=compare(acc_out.read(ref.size()),ref,lbl,2e-3f);
         }
     }
     // store_q4, store_q4_at, dequant_q4_to_q8, merge_attn_piece parity

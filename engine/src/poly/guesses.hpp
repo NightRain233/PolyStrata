@@ -383,10 +383,12 @@ public:
     }
 
     /// The round is over: a window of t tokens wrote `wrote` of them in `ms`.  Returns the time as it counts,
-    /// which is the policy's too: none for a round that recorded launches, which took many rounds' time.
+    /// which is the policy's too: none for a round that recorded launches or had cold-expert swap warm-up churn,
+    /// which took many rounds' time and would otherwise pollute `ms_[t]` or falsely trip `gate`.
     /// `fused`: true when the window also ran the next round's draft block inside the same GPU sync.
-    double end(int t, int wrote, double ms, bool recorded, bool fused = false) {
-        if (recorded) {
+    /// `warmup`: true when cold experts were swapped into VRAM during this round (Magnitude 60f1ffe3e).
+    double end(int t, int wrote, double ms, bool recorded, bool fused = false, bool warmup = false) {
+        if (recorded || warmup) {
             ask_ms_ = prev_ask_ms_;
             asked_at_ = prev_asked_at_;
             return 0.0;

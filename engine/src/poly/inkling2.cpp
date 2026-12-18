@@ -1,6 +1,7 @@
 // src/poly/inkling2.cpp - the layers of Inkling 2 with a looped core.  The reference for the math is llama.cpp's
 // inkling2 graph (src/models/inkling2.cpp and inkling2-loop.cpp).
 #include "inkling2.hpp"
+#include "dspark_q8.hpp"
 
 #include "runtime.hpp"
 #include "strata/poly/kernels.hpp"
@@ -1199,11 +1200,25 @@ void Inkling2::ds_load() {
         ck(cudaMemcpy(ds_alpha_, al, sizeof(al), cudaMemcpyHostToDevice), "the drafter");
     }
     {   // mask_embd.weight: [E] (shared across draft slots) or [E, ds_block_ - 1] (one row per draft slot)
+        // Supports F32 (Unsloth DSpark) and Q8_0 (ISTA-DASLab GSQ-RCO DSpark, #589).
         const TensorInfo* mt = f.find("mask_embd.weight");
-        if (mt && mt->type == kTypeF32 && !mt->shape.empty() && mt->shape[0] == E &&
-            mt->elements() == E * (uint64_t) (ds_block_ - 1)) {
+        const uint64_t multi_elems = E * (uint64_t) (ds_block_ - 1);
+        const bool is_multi = mt && !mt->shape.empty() && mt->shape[0] == E && mt->elements() == multi_elems;
+        if (is_multi && mt->type == kTypeF32) {
             ds_mask_multi_ = true;
             ds_mask_ = (float*) to_dev(mt);
+        } else if (is_multi && mt->type == kDsparkTypeQ8_0) {
+            ds_mask_multi_ = true;
+            f.payload(*mt);
+            const auto deq = dequant_q8_0_to_f32(f.data(*mt), (size_t) multi_elems);
+            ds_mask_ = (float*) dmalloc(deq.size() * sizeof(float), "the drafter");
+            ck(cudaMemcpy(ds_mask_, deq.data(), deq.size() * sizeof(float), cudaMemcpyHostToDevice), "the drafter");
+        } else if (mt && mt->type == kDsparkTypeQ8_0 && mt->elements() == E) {
+            ds_mask_multi_ = false;
+            f.payload(*mt);
+            const auto deq = dequant_q8_0_to_f32(f.data(*mt), (size_t) E);
+            ds_mask_ = (float*) dmalloc(deq.size() * sizeof(float), "the drafter");
+            ck(cudaMemcpy(ds_mask_, deq.data(), deq.size() * sizeof(float), cudaMemcpyHostToDevice), "the drafter");
         } else {
             ds_mask_multi_ = false;
             ds_mask_ = f32("mask_embd.weight", E);
@@ -1212,27 +1227,39 @@ void Inkling2::ds_load() {
     ds_norm_ = f32("output_norm.weight", E);
     ds_mnorm_ = f32(f.find("markov_ctx_norm.weight") ? "markov_ctx_norm.weight" : "dspark_norm.weight", E);
     ds_jb_ = f32("joint_proj.bias", 3 * R);
-    {   // markov_w1.weight: [R, V] or [R, n_unpadded_] (zero-padded to V on device)
+    {   // markov_w1.weight: [R, V] or [R, n_unpadded_] (BF16 or Q8_0, zero-padded to V on device; #589)
         const TensorInfo* w1 = f.find("markov_w1.weight");
-        if (!w1 || w1->type != kTypeBF16 || w1->shape.size() != 2 || w1->shape[0] != R ||
-            (w1->shape[1] != V && w1->shape[1] != (uint64_t) n_unpadded_))
+        if (!w1 || (w1->type != kTypeBF16 && w1->type != kDsparkTypeQ8_0) || w1->shape.size() != 2 ||
+            w1->shape[0] != R || (w1->shape[1] != V && w1->shape[1] != (uint64_t) n_unpadded_))
             throw std::runtime_error(opt_.draft_model + ": markov_w1.weight is " + (w1 ? shape_of(*w1) : "missing"));
-        const size_t src_bytes = f.payload(*w1);
         const size_t dst_bytes = (size_t) V * (size_t) R * 2;
         ds_w1_ = (uint16_t*) dmalloc(dst_bytes, "the drafter");
-        if (src_bytes < dst_bytes) ck(cudaMemset(ds_w1_, 0, dst_bytes), "the drafter");
-        ck(cudaMemcpy(ds_w1_, f.data(*w1), src_bytes, cudaMemcpyHostToDevice), "the drafter");
+        if (w1->type == kTypeBF16) {
+            const size_t src_bytes = f.payload(*w1);
+            if (src_bytes < dst_bytes) ck(cudaMemset(ds_w1_, 0, dst_bytes), "the drafter");
+            ck(cudaMemcpy(ds_w1_, f.data(*w1), src_bytes, cudaMemcpyHostToDevice), "the drafter");
+        } else {
+            f.payload(*w1);
+            const auto bf = dequant_q8_0_to_bf16(f.data(*w1), R, w1->shape[1], V);
+            ck(cudaMemcpy(ds_w1_, bf.data(), dst_bytes, cudaMemcpyHostToDevice), "the drafter");
+        }
     }
     {   // the recurrence's projection by its inputs: [state ; previous token's row] | hidden | context
         const uint64_t in = 2 * R + 2 * E;
-        const TensorInfo* t = find("joint_proj.weight", kTypeBF16, in, 3 * R);
+        const TensorInfo* t = f.find("joint_proj.weight");
+        const uint32_t jtype = (t && t->type == kDsparkTypeQ8_0) ? kDsparkTypeQ8_0 : kTypeBF16;
+        t = find("joint_proj.weight", jtype, in, 3 * R);
         f.payload(*t);
-        const uint16_t* w = (const uint16_t*) f.data(*t);
         std::vector<uint16_t> sp(3 * R * 2 * R), h(3 * R * E), c(3 * R * E);
-        for (uint64_t o = 0; o < 3 * R; ++o) {
-            std::memcpy(&sp[o * 2 * R], w + o * in, 2 * R * 2);
-            std::memcpy(&h[o * E], w + o * in + 2 * R, E * 2);
-            std::memcpy(&c[o * E], w + o * in + 2 * R + E, E * 2);
+        if (jtype == kTypeBF16) {
+            const uint16_t* w = (const uint16_t*) f.data(*t);
+            for (uint64_t o = 0; o < 3 * R; ++o) {
+                std::memcpy(&sp[o * 2 * R], w + o * in, 2 * R * 2);
+                std::memcpy(&h[o * E], w + o * in + 2 * R, E * 2);
+                std::memcpy(&c[o * E], w + o * in + 2 * R + E, E * 2);
+            }
+        } else {
+            split_joint_proj_q8_0_to_bf16(f.data(*t), R, E, sp, h, c);
         }
         const auto up = [&](const std::vector<uint16_t>& v, uint64_t n_in) {
             void* d = dmalloc(v.size() * 2, "the drafter");
@@ -1252,14 +1279,17 @@ void Inkling2::ds_load() {
     h_ds_row_ = (float*) hmalloc(E * 4, "pinned memory");
     h_ds_at_ = (long long*) hmalloc((2 * kDsRows + 1) * sizeof(long long), "pinned memory");
     if (ds_new_dspark_) {
-        // Pre-folded markov_w2.weight (BF16 [R, V_src]) + markov_w2.bias (F32 [V_src]): quantize directly to Q8_0.
+        // Pre-folded markov_w2.weight (BF16 or Q8_0 [R, V_src]) + markov_w2.bias (F32 [V_src]):
+        // BF16 quantizes to Q8_0; Q8_0 (ISTA-DASLab GSQ-RCO DSpark, #589) copies directly without re-quantizing.
         const TensorInfo* w2 = f.find("markov_w2.weight");
-        if (!w2 || w2->type != kTypeBF16 || w2->shape.size() != 2 || w2->shape[0] != R ||
-            (w2->shape[1] != V && w2->shape[1] != (uint64_t) n_unpadded_))
+        if (!w2 || (w2->type != kTypeBF16 && w2->type != kDsparkTypeQ8_0) || w2->shape.size() != 2 ||
+            w2->shape[0] != R || (w2->shape[1] != V && w2->shape[1] != (uint64_t) n_unpadded_))
             throw std::runtime_error(opt_.draft_model + ": markov_w2.weight is " + (w2 ? shape_of(*w2) : "missing"));
         const uint64_t v_src = w2->shape[1];
         f.payload(*w2);
-        const auto q8 = quant_bf16_to_q8_0((const uint16_t*) f.data(*w2), R, v_src, V);
+        const auto q8 = w2->type == kTypeBF16
+                            ? quant_bf16_to_q8_0((const uint16_t*) f.data(*w2), R, v_src, V)
+                            : copy_q8_0_padded(f.data(*w2), R, v_src, V);
         ck(cudaMemcpy(ds_fold_.p, q8.data(), q8.size(), cudaMemcpyHostToDevice), "the drafter");
         const TensorInfo* b2 = find("markov_w2.bias", kTypeF32, v_src, 1);
         f.payload(*b2);
