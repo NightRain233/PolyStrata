@@ -58,6 +58,25 @@ jobs:
           - os: windows-2022
             timeout_scale: 2
     steps:
+      - name: Exclude workspace and temp from Windows Defender
+        if: ${{ matrix.os == 'windows-2022' }}
+        shell: pwsh
+        run: |
+          try {
+            $status = Get-MpComputerStatus -ErrorAction Stop
+            Write-Host "Defender RealTimeProtectionEnabled: $($status.RealTimeProtectionEnabled)"
+            $before = (Get-MpPreference -ErrorAction Stop).ExclusionPath
+            Write-Host "Existing ExclusionPath: $($before -join '; ')"
+            if ($status.RealTimeProtectionEnabled) {
+              $paths = @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP) | Where-Object { $_ } | Select-Object -Unique
+              if ($paths.Count -gt 0) {
+                Add-MpPreference -ExclusionPath $paths -ErrorAction Stop
+                Write-Host "Added Defender exclusions: $($paths -join '; ')"
+              }
+            }
+          } catch {
+            Write-Warning "Skipping Defender exclusion (best-effort): $_"
+          }
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
