@@ -127,7 +127,12 @@ class EphemeralWarmupTests(unittest.TestCase):
         with mock.patch.object(
             server.subprocess,
             "Popen",
-            lambda cmd, **kw: real_popen([sys.executable, str(script), *cmd[1:]], **kw),
+            lambda cmd, **kw: real_popen(
+                [sys.executable, str(script), *cmd[1:]]
+                if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "strata-poly"
+                else cmd,
+                **kw,
+            ),
         ):
             eng = server.StrataEngine("strata-poly", cmd_args)
         self.addCleanup(eng.close)
@@ -1250,6 +1255,409 @@ class EphemeralWarmupTests(unittest.TestCase):
         self.assertIs(poly16_status_view.get("ephemeral_transactional") is True, False)
         self.assertIs(status16.get("ephemeral_transactional") is True, False)
         self.assertIs(status17.get("ephemeral_transactional") is True, True)
+
+    def test_parse_strata_pin_require_transactional_validation(self):
+        # Accepted shapes: omitted and None preserve the 4-key dict; True/False preserved explicitly.
+        self.assertEqual(
+            server.parse_strata_pin({"strata_pin": {"name": "room-l2", "resident": "cache"}}),
+            {"name": "room-l2", "prefill_only": True, "resident": "cache", "anchor": None},
+        )
+        self.assertEqual(
+            server.parse_strata_pin({
+                "strata_pin": {"name": "room-l2", "resident": "cache", "require_transactional": None},
+            }),
+            {"name": "room-l2", "prefill_only": True, "resident": "cache", "anchor": None},
+        )
+        self.assertEqual(
+            server.parse_strata_pin({
+                "strata_pin": {"name": "room-l2", "resident": "cache", "require_transactional": True},
+            }),
+            {
+                "name": "room-l2",
+                "prefill_only": True,
+                "resident": "cache",
+                "anchor": None,
+                "require_transactional": True,
+            },
+        )
+        self.assertEqual(
+            server.parse_strata_pin({
+                "strata_pin": {"name": "room-l2", "resident": "cache", "require_transactional": False},
+            }),
+            {
+                "name": "room-l2",
+                "prefill_only": True,
+                "resident": "cache",
+                "anchor": None,
+                "require_transactional": False,
+            },
+        )
+        for non_cache in ("ram", "disk"):
+            self.assertEqual(
+                server.parse_strata_pin({
+                    "strata_pin": {"name": "keep", "resident": non_cache, "require_transactional": False},
+                }),
+                {
+                    "name": "keep",
+                    "prefill_only": None,
+                    "resident": non_cache,
+                    "anchor": None,
+                    "require_transactional": False,
+                },
+            )
+
+        # Rejected non-bool values.
+        for bad_val in ("yes", 1, 0, ["true"]):
+            with self.subTest(bad_val=bad_val):
+                with self.assertRaisesRegex(ValueError, "strata_pin.require_transactional must be true or false"):
+                    server.parse_strata_pin({
+                        "strata_pin": {"name": "room-l2", "resident": "cache", "require_transactional": bad_val},
+                    })
+
+        # Rejected when require_transactional=True with non-cache residents.
+        for bad_resident in ("ram", "disk", "spill"):
+            with self.subTest(bad_resident=bad_resident):
+                with self.assertRaisesRegex(ValueError, 'strata_pin.require_transactional requires resident="cache"'):
+                    server.parse_strata_pin({
+                        "strata_pin": {
+                            "name": "keep",
+                            "resident": bad_resident,
+                            "require_transactional": True,
+                        },
+                    })
+
+        # HTTP handler surfaces validation errors as HTTP 400 before touching the engine.
+        tok = ByteTokenizer()
+        eng = server.MockEngine(tok, "</think>ok", max_context=CTX)
+        eng.alive = lambda: True
+        _, base = self._start_http(eng)
+        for bad_pin in (
+            {"name": "room-l2", "resident": "cache", "require_transactional": "yes"},
+            {"name": "room-l2", "resident": "cache", "require_transactional": 1},
+            {"name": "keep", "resident": "ram", "require_transactional": True},
+            {"name": "keep", "resident": "disk", "require_transactional": True},
+        ):
+            with self.subTest(http_bad_pin=bad_pin):
+                st, body = self._post(base, {
+                    "model": "x",
+                    "max_tokens": 1,
+                    "messages": [{"role": "user", "content": "invalid pin"}],
+                    "strata_pin": bad_pin,
+                })
+                self.assertEqual(st, 400, body)
+
+    def test_restart_downgrade_clears_stale_capability_flags_and_blocks_gen(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        script = Path(tmp.name) / "fake_engine.py"
+        script.write_text(FAKE_ENGINE, encoding="utf-8")
+        real_popen = server.subprocess.Popen
+        popen_patch = mock.patch.object(
+            server.subprocess,
+            "Popen",
+            lambda cmd, **kw: real_popen(
+                [sys.executable, str(script), *cmd[1:]]
+                if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "strata-poly"
+                else cmd,
+                **kw,
+            ),
+        )
+        popen_patch.start()
+        self.addCleanup(popen_patch.stop)
+
+        log_1 = Path(tmp.name) / "wire_1.log"
+        started_1 = Path(tmp.name) / "started_1.txt"
+        eng = server.StrataEngine(
+            "strata-poly",
+            [
+                "--log", str(log_1),
+                "--started", str(started_1),
+                "--info", "ephemeral_prefill=1 ephemeral_transactional=1 all_cached=0 engine=0.1.66",
+            ],
+        )
+        self.addCleanup(eng.close)
+        # Non-capability metadata attached by the server should still carry across restart().
+        eng.info["vram_elastic"] = True
+
+        svc, base = self._start_http(eng)
+        st0, status0 = self._get(base, "/v1/status")
+        self.assertEqual(st0, 200)
+        self.assertIs(status0["ephemeral_non_evicting"], True)
+        self.assertIs(status0["ephemeral_transactional"], True)
+        self.assertIs(status0["all_cached"], False)
+
+        # 1. Restart the SAME StrataEngine object into a poly.16-style binary emitting ephemeral_prefill=1 only
+        #    (omitting ephemeral_transactional and all_cached).
+        log_2 = Path(tmp.name) / "wire_2.log"
+        started_2 = Path(tmp.name) / "started_2.txt"
+        eng.spawn = (
+            eng.spawn[0],
+            [
+                "--log", str(log_2),
+                "--started", str(started_2),
+                "--info", "ephemeral_prefill=1 engine=0.1.66",
+            ],
+            *eng.spawn[2:],
+        )
+        eng.restart()
+
+        self.assertEqual(eng.info.get("ephemeral_prefill"), 1)
+        self.assertNotIn("ephemeral_transactional", eng.info)
+        self.assertNotIn("all_cached", eng.info)
+        self.assertIs(eng.info.get("vram_elastic"), True)
+
+        st1, status1 = self._get(base, "/v1/status")
+        self.assertEqual(st1, 200)
+        self.assertIs(status1["ephemeral_non_evicting"], True)
+        self.assertIs(status1["ephemeral_transactional"], False)
+        self.assertIsNone(status1["all_cached"])
+
+        zero_usage = {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+            "prompt_tokens_details": {"cached_tokens": 0},
+        }
+        st_req, body_req = self._post(base, {
+            "model": "x",
+            "max_tokens": 1,
+            "messages": [{"role": "system", "content": "Layer-2 warm-up after restart downgrade to poly.16."}],
+            "strata_pin": {
+                "name": "room-l2-p16",
+                "resident": "cache",
+                "prefill_only": True,
+                "require_transactional": True,
+            },
+        })
+        self.assertEqual(st_req, 200, body_req)
+        self.assertIs(body_req["strata_pin"]["skipped"], True)
+        self.assertEqual(body_req["strata_pin"]["reason"], "unsupported")
+        self.assertEqual(body_req["usage"], zero_usage)
+        self.assertEqual(svc.gate.users, 0)
+
+        st_sse, raw_sse, evs_sse = self._post_sse(base, {
+            "model": "x",
+            "max_tokens": 1,
+            "stream": True,
+            "messages": [{"role": "system", "content": "Streaming Layer-2 warm-up after restart downgrade."}],
+            "strata_pin": {
+                "name": "room-l2-p16",
+                "resident": "cache",
+                "prefill_only": True,
+                "require_transactional": True,
+            },
+        })
+        self.assertEqual(st_sse, 200)
+        self.assertIn("data: [DONE]", raw_sse)
+        pin_ev = next(e for e in evs_sse if e.get("strata_pin") is not None)
+        self.assertIs(pin_ev["strata_pin"]["skipped"], True)
+        self.assertEqual(pin_ev["strata_pin"]["reason"], "unsupported")
+        self.assertEqual(pin_ev["usage"], zero_usage)
+
+        log_2_lines = log_2.read_text(encoding="utf-8").splitlines() if log_2.exists() else []
+        self.assertEqual([ln for ln in log_2_lines if ln.startswith("GEN ")], [])
+
+        # 2. Restart the SAME StrataEngine object again into an older binary with neither ephemeral flag nor all_cached.
+        log_3 = Path(tmp.name) / "wire_3.log"
+        started_3 = Path(tmp.name) / "started_3.txt"
+        eng.spawn = (
+            eng.spawn[0],
+            [
+                "--log", str(log_3),
+                "--started", str(started_3),
+                "--info", "engine=0.1.64",
+            ],
+            *eng.spawn[2:],
+        )
+        eng.restart()
+
+        self.assertNotIn("ephemeral_prefill", eng.info)
+        self.assertNotIn("ephemeral_transactional", eng.info)
+        self.assertNotIn("all_cached", eng.info)
+        self.assertIs(eng.info.get("vram_elastic"), True)
+
+        st2, status2 = self._get(base, "/v1/status")
+        self.assertEqual(st2, 200)
+        self.assertIs(status2["ephemeral_non_evicting"], False)
+        self.assertIs(status2["ephemeral_transactional"], False)
+        self.assertIsNone(status2["all_cached"])
+
+        st_req2, body_req2 = self._post(base, {
+            "model": "x",
+            "max_tokens": 1,
+            "messages": [{"role": "system", "content": "Layer-2 warm-up after restart downgrade to legacy."}],
+            "strata_pin": {
+                "name": "room-l2-legacy",
+                "resident": "cache",
+                "prefill_only": True,
+                "require_transactional": True,
+            },
+        })
+        self.assertEqual(st_req2, 200, body_req2)
+        self.assertIs(body_req2["strata_pin"]["skipped"], True)
+        self.assertEqual(body_req2["strata_pin"]["reason"], "unsupported")
+        self.assertEqual(body_req2["usage"], zero_usage)
+        self.assertEqual(svc.gate.users, 0)
+
+        log_3_lines = log_3.read_text(encoding="utf-8").splitlines() if log_3.exists() else []
+        self.assertEqual([ln for ln in log_3_lines if ln.startswith("GEN ")], [])
+
+    def test_require_transactional_enforced_across_engine_swap_wrappers_and_direct_pin_prefix(self):
+        zero_usage = {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+            "prompt_tokens_details": {"cached_tokens": 0},
+        }
+        # 1. Capable poly.17 engine: GET /v1/status advertises ephemeral_transactional=True,
+        #    and POST with require_transactional=True executes 1 GEN with prefill=1 ephemeral=1.
+        eng_p17, log_p17, _ = self._spawn_engine(
+            info="all_cached=1 ephemeral_prefill=1 ephemeral_transactional=1 engine=0.1.66",
+        )
+        svc, base = self._start_http(eng_p17)
+        st_probe, status_probe = self._get(base, "/v1/status")
+        self.assertEqual(st_probe, 200)
+        self.assertIs(status_probe["ephemeral_transactional"], True)
+
+        st_ok, body_ok = self._post(base, {
+            "model": "x",
+            "max_tokens": 1,
+            "messages": [{"role": "system", "content": "Capable poly.17 transactional warm-up."}],
+            "strata_pin": {
+                "name": "room-l2-p17",
+                "resident": "cache",
+                "prefill_only": True,
+                "require_transactional": True,
+            },
+        })
+        self.assertEqual(st_ok, 200, body_ok)
+        self.assertIs(body_ok["strata_pin"]["skipped"], False)
+        gen_p17 = [ln for ln in log_p17.read_text(encoding="utf-8").splitlines() if ln.startswith("GEN ")]
+        self.assertEqual(len(gen_p17), 1)
+        self.assertIn(" prefill=1 ", gen_p17[0])
+        self.assertIn(" ephemeral=1 ", gen_p17[0])
+
+        # 2. Swap svc.engine AFTER the client's /v1/status probe to a poly.16-style engine before POST.
+        eng_p16, log_p16, _ = self._spawn_engine(
+            info="all_cached=1 ephemeral_prefill=1 engine=0.1.66",
+        )
+        svc.engine = eng_p16
+
+        st_swap, body_swap = self._post(base, {
+            "model": "x",
+            "max_tokens": 1,
+            "messages": [{"role": "system", "content": "Warm-up racing a swap to poly.16."}],
+            "strata_pin": {
+                "name": "room-l2-swap",
+                "resident": "cache",
+                "prefill_only": True,
+                "require_transactional": True,
+            },
+        })
+        self.assertEqual(st_swap, 200, body_swap)
+        self.assertIs(body_swap["strata_pin"]["skipped"], True)
+        self.assertEqual(body_swap["strata_pin"]["reason"], "unsupported")
+        self.assertEqual(body_swap["usage"], zero_usage)
+        self.assertEqual(svc.gate.users, 0)
+
+        st_swap_sse, raw_swap_sse, evs_swap_sse = self._post_sse(base, {
+            "model": "x",
+            "max_tokens": 1,
+            "stream": True,
+            "messages": [{"role": "system", "content": "Streaming warm-up racing a swap to poly.16."}],
+            "strata_pin": {
+                "name": "room-l2-swap",
+                "resident": "cache",
+                "prefill_only": True,
+                "require_transactional": True,
+            },
+        })
+        self.assertEqual(st_swap_sse, 200)
+        self.assertIn("data: [DONE]", raw_swap_sse)
+        pin_ev = next(e for e in evs_swap_sse if e.get("strata_pin") is not None)
+        self.assertIs(pin_ev["strata_pin"]["skipped"], True)
+        self.assertEqual(pin_ev["strata_pin"]["reason"], "unsupported")
+        self.assertEqual(pin_ev["usage"], zero_usage)
+
+        # Direct svc.pin_prefix(..., resident="cache", require_transactional=True) on poly.16 also sends 0 GEN.
+        direct = svc.pin_prefix("room-l2-direct", [1, 2, 3, 4], resident="cache", require_transactional=True)
+        self.assertIs(direct["skipped"], True)
+        self.assertEqual(direct["reason"], "unsupported")
+        self.assertFalse(svc._pin_lock.locked())
+        self.assertFalse(svc.fifo.locked())
+
+        # Mid-request TOCTOU: capability passes pre-lock check then flips False before fifo completes -> 0 GEN.
+        with mock.patch.object(svc, "_engine_supports_ephemeral_transactional", side_effect=[True, False]):
+            raced = svc.pin_prefix("room-l2-fifo-race", [1, 2, 3, 4], resident="cache", require_transactional=True)
+        self.assertIs(raced["skipped"], True)
+        self.assertEqual(raced["reason"], "unsupported")
+        self.assertFalse(svc._pin_lock.locked())
+        self.assertFalse(svc.fifo.locked())
+
+        log_p16_before_opt_out = log_p16.read_text(encoding="utf-8").splitlines() if log_p16.exists() else []
+        self.assertEqual([ln for ln in log_p16_before_opt_out if ln.startswith("GEN ")], [])
+
+        # Existing callers omitting require_transactional preserve poly.16 warm-up behavior.
+        st_compat, body_compat = self._post(base, {
+            "model": "x",
+            "max_tokens": 1,
+            "messages": [{"role": "system", "content": "Legacy caller without require_transactional."}],
+            "strata_pin": {"name": "room-l2-compat", "resident": "cache", "prefill_only": True},
+        })
+        self.assertEqual(st_compat, 200, body_compat)
+        self.assertIs(body_compat["strata_pin"]["skipped"], False)
+        gen_p16_after = [ln for ln in log_p16.read_text(encoding="utf-8").splitlines() if ln.startswith("GEN ")]
+        self.assertEqual(len(gen_p16_after), 1)
+        self.assertIn(" prefill=1 ", gen_p16_after[0])
+        self.assertIn(" ephemeral=1 ", gen_p16_after[0])
+
+        # 3. Swapping to ReplicaEngine or SplitEngine wrappers also returns unsupported with 0 worker generate calls.
+        tok = ByteTokenizer()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        worker_calls: list[int] = []
+
+        class _CountingWorker(server.MockEngine):
+            def __init__(self):
+                super().__init__(tok, "</think>ok", max_context=CTX)
+                self.info = {"all_cached": 1, "ephemeral_prefill": 1, "ephemeral_transactional": 1}
+                self.last = {"reused": 0, "prompt_ms": 1.0}
+                self.batch = 0
+                self.waiting = 0
+                self.unloaded = False
+                self.starting = False
+                self.known_ctx = CTX
+
+            def alive(self) -> bool:
+                return True
+
+            def generate(self, ids, max_new, sampling, cancel, embeddings=None, **kw):
+                worker_calls.append(1)
+                return super().generate(ids, max_new, sampling, cancel, embeddings=embeddings)
+
+        for label, wrapper in (
+            ("ReplicaEngine", rp.ReplicaEngine([_CountingWorker(), _CountingWorker()])),
+            ("SplitEngine", sp.SplitEngine(_CountingWorker(), _CountingWorker(), work_dir=tmp.name)),
+        ):
+            with self.subTest(wrapper=label):
+                svc.engine = wrapper
+                st_w, body_w = self._post(base, {
+                    "model": "x",
+                    "max_tokens": 1,
+                    "messages": [{"role": "system", "content": f"Warm-up after swap to {label}."}],
+                    "strata_pin": {
+                        "name": "room-l2-wrap",
+                        "resident": "cache",
+                        "prefill_only": True,
+                        "require_transactional": True,
+                    },
+                })
+                self.assertEqual(st_w, 200, body_w)
+                self.assertIs(body_w["strata_pin"]["skipped"], True)
+                self.assertEqual(body_w["strata_pin"]["reason"], "unsupported")
+                self.assertEqual(body_w["usage"], zero_usage)
+                self.assertEqual(worker_calls, [])
+                self.assertEqual(svc.gate.users, 0)
 
 
 if __name__ == "__main__":

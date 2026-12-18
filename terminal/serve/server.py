@@ -716,13 +716,13 @@ INKLING_EFFORT_RE = re.compile(r"<\|message_system\|>(?:<\|content_text\|>)?Thin
 
 
 def parse_strata_pin(req: dict) -> dict | None:
-    """Validate optional OpenAI top-level `strata_pin` object (`{"name", "prefill_only", "resident", "anchor"}`)."""
+    """Validate optional OpenAI top-level `strata_pin` object (`{"name", "prefill_only", "resident", "anchor", "require_transactional"}`)."""
     spec = req.get("strata_pin")
     if spec is None:
         return None
     if not isinstance(spec, dict):
         raise ValueError("strata_pin must be an object")
-    allowed = {"name", "prefill_only", "resident", "anchor"}
+    allowed = {"name", "prefill_only", "resident", "anchor", "require_transactional"}
     unknown = [k for k in spec if k not in allowed]
     if unknown:
         raise ValueError(f"strata_pin: unknown field {unknown[0]!r}")
@@ -745,7 +745,15 @@ def parse_strata_pin(req: dict) -> dict | None:
     anchor = spec.get("anchor")
     if anchor is not None and not isinstance(anchor, str):
         raise ValueError("strata_pin.anchor must be a string or null")
-    return {"name": name, "prefill_only": prefill_only, "resident": resident, "anchor": anchor or None}
+    require_transactional = spec.get("require_transactional")
+    if require_transactional is not None and not isinstance(require_transactional, bool):
+        raise ValueError("strata_pin.require_transactional must be true or false")
+    if require_transactional and resident != "cache":
+        raise ValueError('strata_pin.require_transactional requires resident="cache"')
+    parsed = {"name": name, "prefill_only": prefill_only, "resident": resident, "anchor": anchor or None}
+    if require_transactional is not None:
+        parsed["require_transactional"] = require_transactional
+    return parsed
 
 
 def _cli_pin_dir_from_args(args) -> str | None:
@@ -2428,6 +2436,11 @@ class StrataEngine:
         self.unloaded = True
 
     RESTART_RETRY_S = 15.0   # between the tries of restart(): a dying engine's VRAM may take a while to come back
+    # Process-local capability flags must come strictly from the restarted process's own INFO line,
+    # never carried forward from a predecessor binary across restart().
+    _RESTART_FRESH_INFO_KEYS = frozenset((
+        "ephemeral_prefill", "ephemeral_transactional", "all_cached",
+    ))
 
     @staticmethod
     def _ready_pump(proc, out: queue.Queue) -> None:
@@ -2474,7 +2487,8 @@ class StrataEngine:
                           f"{self.RESTART_RETRY_S:g} s", flush=True)
                     time.sleep(self.RESTART_RETRY_S)
             with self._info_lock:
-                self.info = {**info, **self.info}
+                carried = {k: v for k, v in info.items() if k not in self._RESTART_FRESH_INFO_KEYS}
+                self.info = {**carried, **self.info}
         finally:
             self.starting = False
             # a lazy first start never reached the post-READY __init__ where slot_cv is made (#1527)
@@ -11895,7 +11909,8 @@ class Service:
             return self.engine.session_file("pin_cur", " ".join(parts))
         raise ValueError("this engine does not support named prefix pinning (PIN_CUR)")
 
-    def pin_prefix(self, name: str, prefix_ids: list[int], resident: str = "ram", cancel=None) -> dict:
+    def pin_prefix(self, name: str, prefix_ids: list[int], resident: str = "ram", cancel=None,
+                   require_transactional: bool = False) -> dict:
         """Prefill `prefix_ids` and capture into named slot `name` (`ram` or SSD-only `disk`; preemptible).
 
         With `resident="cache"`, runs a single-shot fail-fast ephemeral `prefill_only` warm-up without calling
@@ -11939,6 +11954,8 @@ class Service:
 
             if not self._engine_generate_accepts("prefill_only"):
                 return _skipped("unsupported")
+            if require_transactional and not self._engine_supports_ephemeral_transactional():
+                return _skipped("unsupported")
 
             with contextlib.ExitStack() as stack:
                 if not self._pin_lock.acquire(blocking=False):
@@ -11963,6 +11980,8 @@ class Service:
                     return _skipped("busy")
                 if not self.loaded():
                     return _skipped("unloaded")
+                if require_transactional and not self._engine_supports_ephemeral_transactional():
+                    return _skipped("unsupported")
 
                 is_batch = bool(getattr(self.engine, "batch", 0))
                 ctl = getattr(self.engine, "ctl", None) if is_batch else None
@@ -15074,6 +15093,12 @@ def make_handler(svc: Service):
                     self._watch_client(self.cancel)
                     if ephemeral_pin is not None and ephemeral_pin["resident"] == "cache":
                         _, skip_reason = self.held.enter_context(svc.try_use_loaded_model(req.get("model")))
+                        if (
+                            skip_reason is None
+                            and bool(ephemeral_pin.get("require_transactional"))
+                            and not svc._engine_supports_ephemeral_transactional()
+                        ):
+                            skip_reason = "unsupported"
                         if skip_reason is not None:
                             self._ephemeral_skip = (skip_reason, ephemeral_pin["name"])
                     else:
@@ -15581,6 +15606,8 @@ def make_handler(svc: Service):
                         skip_reason = "unloaded"
                     elif getattr(svc.engine, "max_context", 0) <= 0 and getattr(svc.engine, "known_ctx", 0) <= 0:
                         skip_reason = "busy"
+                    elif bool(pin_spec.get("require_transactional")) and not svc._engine_supports_ephemeral_transactional():
+                        skip_reason = "unsupported"
                     if skip_reason is not None:
                         chunks = _pin_prefill_chunks({
                             "name": pin_spec["name"],
@@ -15642,14 +15669,20 @@ def make_handler(svc: Service):
                 pin_resolved = req.pop("_strata_pin_resolved", None)
                 _debug_req("openai", req, messages, prompt_tools, max_new, thinking, len(ids))
                 if pin_resolved is not None and pin_resolved["prefill_only"]:
-                    pin_info = svc.pin_prefix(pin_resolved["name"], pin_resolved["prefix_ids"],
-                                              resident=pin_resolved["resident"], cancel=cancel)
+                    pin_info = svc.pin_prefix(
+                        pin_resolved["name"], pin_resolved["prefix_ids"],
+                        resident=pin_resolved["resident"], cancel=cancel,
+                        require_transactional=bool(pin_resolved.get("require_transactional")),
+                    )
                     chunks = _pin_prefill_chunks(pin_info)
                 else:
                     pin_info = None
                     if pin_resolved is not None:
-                        pin_info = svc.pin_prefix(pin_resolved["name"], pin_resolved["prefix_ids"],
-                                                  resident=pin_resolved["resident"], cancel=cancel)
+                        pin_info = svc.pin_prefix(
+                            pin_resolved["name"], pin_resolved["prefix_ids"],
+                            resident=pin_resolved["resident"], cancel=cancel,
+                            require_transactional=bool(pin_resolved.get("require_transactional")),
+                        )
                     # An inline pin must finish first. Keep preemption through compilation, SSE headers
                     # and the last chunk, including the gap before the lazy run() iterator starts.
                     self._hold_interactive()
