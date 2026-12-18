@@ -102,7 +102,7 @@ usage() {
   --snap-dtype <FMT>         覆盖 --snap-dtype（f32 | fp16 | bf16；<=24 GB 开启缓存或 <48 GB 多路默认 fp16；>=48 GB 无损默认 f32）
   --ple-direct               显式启用 --ple-direct（<32 GB 默认开启，>=32 GB 默认使用 --ple-mmap）
   --ple-mmap                 显式启用 --ple-mmap（>=32 GB 默认开启）
-  --prompt-batch <N>         覆盖 --prompt-batch（<32 GB 默认 256，>=32 GB 默认省略由引擎决定：1024，Apple10 >=64 GiB 自动 4096）
+  --prompt-batch <N>         覆盖 --prompt-batch（<32 GB M1–M4 默认 256、M5+ 默认 512，>=32 GB 默认省略由引擎决定：1024，Apple10 >=64 GiB 自动 4096）
   --radix-prefix             启用动态 Radix 前缀复用（linger/linger-batch2/multi 默认开启，single/single-lossless 默认关闭）
   --no-radix-prefix          关闭动态 Radix 前缀复用（所有模式均可用）
   --stage-mib <N>            固定专家暂存缓冲区大小（正整数 MiB，不可与 --stage-fit 同用）
@@ -362,6 +362,16 @@ else
   RAM_GB="$(( (MEM_BYTES + 536870912) / 1073741824 ))"
 fi
 
+if [ "${POLYSTRATA_TEST_CHIP+x}" = "x" ]; then
+  CHIP_BRAND="$POLYSTRATA_TEST_CHIP"
+else
+  CHIP_BRAND="$(sysctl -n machdep.cpu.brand_string 2>/dev/null || true)"
+fi
+AUTOTUNE_DISABLED=0
+case "${STRATA_METAL_AUTOTUNE:-}" in
+  0|[Oo][Ff][Ff]|[Ff][Aa][Ll][Ss][Ee]|[Nn][Oo]) AUTOTUNE_DISABLED=1 ;;
+esac
+
 if [ -z "$USE_DRAFT_VOCAB" ]; then
   if [ "$RAM_GB" -le 24 ]; then
     USE_DRAFT_VOCAB="1"
@@ -386,11 +396,17 @@ fi
 
 # Omit --prompt-batch on >= 32 GiB Macs unless explicitly overridden so strata-poly's
 # hw_topo + STRATA_METAL_AUTOTUNE selects 1024 (or 4096 on >= 64 GiB Apple10).
+# Below 32 GiB, promote Apple M5+ to 512 when autotune is active; keep M1-M4 / unknown at 256.
+M5_PLUS_RE='^Apple M([5-9]|[1-9][0-9]+)([^0-9]|$)'
 PROMPT_BATCH=""
 if [ -n "$PROMPT_BATCH_OVERRIDE" ]; then
   PROMPT_BATCH="$PROMPT_BATCH_OVERRIDE"
 elif [ "$RAM_GB" -lt 32 ]; then
-  PROMPT_BATCH="256"
+  if [ "$AUTOTUNE_DISABLED" = "0" ] && [[ "$CHIP_BRAND" =~ $M5_PLUS_RE ]]; then
+    PROMPT_BATCH="512"
+  else
+    PROMPT_BATCH="256"
+  fi
 fi
 
 if [ "$PLE_MODE_OVERRIDE" = "direct" ]; then
@@ -867,11 +883,6 @@ if [ "$MODE" = "linger" ] || [ "$MODE" = "linger-batch2" ]; then
   export STRATA_METAL_STAGERS="${STRATA_METAL_STAGERS:-8}"
 fi
 
-CHIP_BRAND="${POLYSTRATA_TEST_CHIP:-$(sysctl -n machdep.cpu.brand_string 2>/dev/null || true)}"
-AUTOTUNE_DISABLED=0
-case "${STRATA_METAL_AUTOTUNE:-}" in
-  0|[Oo][Ff][Ff]|[Ff][Aa][Ll][Ss][Ee]|[Nn][Oo]) AUTOTUNE_DISABLED=1 ;;
-esac
 if [ "$CHIP_BRAND" = "Apple M5 Ultra" ] && [ "$AUTOTUNE_DISABLED" = "0" ]; then
   # Preserve explicit values (including zero). Thresholds alone do not enable INT8.
   export STRATA_METAL_DENSE_I8_MIN_N="${STRATA_METAL_DENSE_I8_MIN_N-256}"

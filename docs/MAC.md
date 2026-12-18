@@ -177,7 +177,7 @@ What `--mode linger` picks:
 | 96 GB or more | 131,072 | 8 | whole Q8_0 cache in memory (`--kv-whole --kv q8_0`) | off |
 
 Below 32 GB the launcher also reads the PLE table straight from disk (`--ple-direct`), reads prompts 256 tokens at a
-time and passes `--defer-rank 0`; it passes `--partial-window 4` at 24 GB or less with the speed-ups on, and
+time (or 512 on Apple M5 and newer when `STRATA_METAL_AUTOTUNE` is not disabled) and passes `--defer-rank 0`; it passes `--partial-window 4` at 24 GB or less with the speed-ups on, and
 `--window 2` otherwise. From 32 GB it maps the PLE table (`--ple-mmap`) and omits `--prompt-batch` unless you
 pass one. With `--prompt-batch` omitted, `STRATA_METAL_AUTOTUNE` on, Metal optimization on, at least 4096
 tokens of context and the small-RAM cap inactive, Apple10 Macs with at least 64 GiB raise the default 1024 to

@@ -892,6 +892,7 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                 for mode in ("multi", "linger", "linger-batch2", "single", "single-lossless"):
                     for extra in extras:
                         env = {**os.environ, "POLYSTRATA_TEST_RAM_GB": str(ram_gb),
+                               "POLYSTRATA_TEST_CHIP": "Apple M4",
                                "POLYSTRATA_BIN": str(Path(td) / "no-engine")}
                         out = subprocess.run(
                             ["bash", str(RUN_QWEN4_SH), "--model", str(model_file), "--cache-dir",
@@ -918,10 +919,15 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             model_file.write_bytes(b"GGUF")
             cache_dir = Path(td) / "cache"
 
-            def dry_run_full(ram_gb: int, *extra: str, extra_env: dict | None = None, **overrides: str) -> tuple[str, dict]:
+            def dry_run_full(ram_gb: int, *extra: str, chip_brand: str = "Apple M4",
+                             extra_env: dict | None = None, **overrides: str) -> tuple[str, dict]:
                 env = {k: v for k, v in os.environ.items()
                        if not k.startswith(("STRATA_", "POLYSTRATA_")) and k != "USE_DRAFT_VOCAB"}
-                env.update(POLYSTRATA_TEST_RAM_GB=str(ram_gb), POLYSTRATA_BIN=str(Path(td) / "no-engine"))
+                env.update(
+                    POLYSTRATA_TEST_RAM_GB=str(ram_gb),
+                    POLYSTRATA_TEST_CHIP=chip_brand,
+                    POLYSTRATA_BIN=str(Path(td) / "no-engine"),
+                )
                 if extra_env:
                     env.update(extra_env)
                 env.update(overrides)
@@ -1133,6 +1139,51 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             self.assertIn("STRATA_METAL_SERVE_WARMUP=0", out_diag)
             self.assertIn("STRATA_METAL_BELL_DIRECT=0", out_diag)
 
+            # Below 32 GB, Apple M5+ promotes default --prompt-batch from 256 to 512 when autotune is active;
+            # M1-M4 / unknown chips and STRATA_METAL_AUTOTUNE=0 keep 256; >= 32 GB omits --prompt-batch.
+            non_m5_chips = (
+                "Apple M1", "Apple M2 Pro", "Apple M3 Max", "Apple M4", "Apple M4 Max",
+                "", "Intel(R) Core(TM) i7", "Apple M0", "Apple M05",
+            )
+            for ram_gb in (16, 18, 24):
+                for chip in non_m5_chips:
+                    with self.subTest(prompt_batch_non_m5=chip, ram_gb=ram_gb):
+                        out_lo, cfg_lo = dry_run_full(ram_gb, "--mode", "linger", chip_brand=chip)
+                        self.assertEqual(P.flag_value(cfg_lo["args"], "--prompt-batch"), "256")
+                        if chip == "":
+                            for key in ultra:
+                                self.assertNotIn(f"{key}=", out_lo, key)
+            m5_plus_chips = (
+                "Apple M5", "Apple M5 Pro", "Apple M5 Max", "Apple M5 Ultra",
+                "Apple M6", "Apple M9", "Apple M10", "Apple M12 Pro",
+            )
+            for ram_gb in (16, 18, 24):
+                for chip in m5_plus_chips:
+                    with self.subTest(prompt_batch_m5_plus=chip, ram_gb=ram_gb):
+                        _, cfg_m5 = dry_run_full(ram_gb, "--mode", "linger", chip_brand=chip)
+                        self.assertEqual(P.flag_value(cfg_m5["args"], "--prompt-batch"), "512")
+            for ram_gb in (32, 48, 96):
+                with self.subTest(prompt_batch_m5_ge32=ram_gb):
+                    _, cfg_hi = dry_run_full(ram_gb, "--mode", "linger", chip_brand="Apple M5")
+                    self.assertNotIn("--prompt-batch", cfg_hi["args"])
+            for off_val in ("0", "off", "OFF", "false", "no"):
+                with self.subTest(prompt_batch_m5_autotune_off=off_val):
+                    _, cfg_m5_off = dry_run_full(
+                        16, "--mode", "linger", chip_brand="Apple M5", STRATA_METAL_AUTOTUNE=off_val
+                    )
+                    self.assertEqual(P.flag_value(cfg_m5_off["args"], "--prompt-batch"), "256")
+            for chip, extra_pb, extra_env_pb, expected_pb in (
+                ("Apple M5", ("--prompt-batch", "256"), {}, "256"),
+                ("Apple M5", ("--prompt-batch", "1024"), {}, "1024"),
+                ("Apple M4", ("--prompt-batch", "512"), {}, "512"),
+                ("Apple M5", ("--prompt-batch", "512"), {"STRATA_METAL_AUTOTUNE": "0"}, "512"),
+            ):
+                with self.subTest(chip=chip, extra_pb=extra_pb, extra_env_pb=extra_env_pb):
+                    _, cfg_ovr_pb = dry_run_full(
+                        16, "--mode", "linger", *extra_pb, chip_brand=chip, **extra_env_pb
+                    )
+                    self.assertEqual(P.flag_value(cfg_ovr_pb["args"], "--prompt-batch"), expected_pb)
+
             # STRATA_METAL_GR_FUSED=1 defaults ON across ALL modes (overridable to 0),
             # and --trace / --trace-events opt-in forwards --trace-events cleanly
             for m in ("linger", "linger-batch2", "multi", "single", "single-lossless"):
@@ -1264,6 +1315,7 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                 ["bash", str(RUN_QWEN4_SH), "--help"], capture_output=True, text=True, check=True
             ).stdout
             self.assertIn("--api-monitor", help_out)
+            self.assertIn("<32 GB M1–M4 默认 256、M5+ 默认 512", help_out)
 
             # STRATA_TRACE_EVENTS is passed through cleanly in --dry-run ENV summary when set
             out_te, _ = dry_run_full(16, "--mode", "linger", extra_env={"STRATA_TRACE_EVENTS": "1"})
