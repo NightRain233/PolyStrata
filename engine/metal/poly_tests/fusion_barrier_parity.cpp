@@ -5,8 +5,11 @@
 //   - q4_gr_fused_read(..., &Q4GrMoeCombine) across Q4_K, Q8_0, Q6_K, BF16, F16 (merged & split)
 //   - All 10 B6 deferral/boundary conditions
 //   - Direct stream & captured Graph/ICB ParallelScope barrier reduction + numerical parity
+//   - head_norm_rope / head_norm_rope_rows Metal hazard extent (`x_b`) barrier regression
+//   - Two-dispatch q4_idx_store_pool (rows > 32 - idx_block) barrier & parity regression
 
 #include "test_utils.hpp"
+#include "../src/poly/hw_topo.hpp"
 #include "qwen4_kernels.hpp"
 #include "strata/gpu/metal.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -435,11 +438,12 @@ int test_b6_ten_boundaries() {
             std::printf("PASS %s: deferral disabled -> falls back to materialized r_\n", c.name);
         }
     }
-    // Also confirm default env opt-in flags start at 0 when unset.
+    // Confirm env flag getters match explicit env overrides or the apple10 default.
+    const bool default_on = p::metal_detail::hw_topo().is_apple10;
     const char* env_pw = std::getenv("STRATA_METAL_PARALLEL_WAVES");
     const char* env_fe = std::getenv("STRATA_METAL_FUSED_EPILOGUE");
-    const bool expect_pw = (env_pw && std::strcmp(env_pw, "1") == 0);
-    const bool expect_fe = (env_fe && std::strcmp(env_fe, "1") == 0);
+    const bool expect_pw = (env_pw && *env_pw) ? (std::strcmp(env_pw, "1") == 0) : default_on;
+    const bool expect_fe = (env_fe && *env_fe) ? (std::strcmp(env_fe, "1") == 0) : default_on;
     if (p::q4_metal_parallel_waves_enabled() != expect_pw || p::q4_metal_fused_epilogue_enabled() != expect_fe) {
         std::printf("FAIL opt-in env flag getters mismatch\n");
         ++bad;
@@ -594,6 +598,292 @@ int test_parallel_waves_direct_and_icb(g::Stream stream, std::mt19937& rng) {
     return bad;
 }
 
+// 6) Regression test for head_norm_rope / head_norm_rope_rows Metal hazard extent (`x_b`).
+// Writes only to the last head's slice of an interleaved Q+gate buffer `x` (well past the old
+// buggy `x_b`), then immediately dispatches head_norm_rope / head_norm_rope_rows on the same
+// stream and verifies that the hazard tracker emits a memory barrier and matches a synchronized
+// reference run.
+int test_head_norm_rope_hazard_extent(g::Stream stream, std::mt19937& rng) {
+    int bad = 0;
+    if (g::metal::prof_level() < 1) {
+        std::printf("FAIL test_head_norm_rope_hazard_extent: STRATA_METAL_PROF must be >= 1\n");
+        return 1;
+    }
+
+    struct Case {
+        int rows;
+        int heads;
+        int dim;
+        int stride;
+    };
+    const Case cases[] = {
+        {16, 8, 128, 256},  // total 131072 B, last head at [130048, 130560); old buggy x_b = 19456 B
+        {1,  8, 128, 256},  // total   8192 B, last head at [  7168,   7680); old buggy x_b =  4096 B
+    };
+    const int rot = 64;
+    const float theta_scale = 0.91f;
+    const float eps = 1e-6f;
+    const int64_t pos0 = 7;
+
+    for (const auto& c : cases) {
+        const size_t n_heads = static_cast<size_t>(c.rows) * static_cast<size_t>(c.heads);
+        const size_t x_floats = n_heads * static_cast<size_t>(c.stride);
+        const size_t y_floats = n_heads * static_cast<size_t>(c.dim);
+        const size_t upper_off = (n_heads - 1) * static_cast<size_t>(c.stride);
+        const int slice_floats = c.dim;
+
+        auto x_init = rand_vec(x_floats, rng, 0.8f);
+        auto patch = rand_vec(static_cast<size_t>(slice_floats), rng, 0.8f);
+        for (float& v : patch) v += 3.0f;
+        auto w = rand_vec(static_cast<size_t>(c.dim), rng, 0.5f);
+        for (float& v : w) v += 0.9f;
+
+        std::vector<float> x_final = x_init;
+        std::copy(patch.begin(), patch.end(), x_final.begin() + static_cast<ptrdiff_t>(upper_off));
+
+        std::vector<long long> turns(static_cast<size_t>(c.rows) * 2u, 0LL);
+        for (int r = 0; r < c.rows; ++r) turns[static_cast<size_t>(r) * 2u] = pos0 + r;
+
+        Buffer d_w(w);
+        Buffer d_patch(patch);
+        Buffer d_x_ref(x_final);
+        Buffer d_y_ref(y_floats * sizeof(float));
+        Buffer d_x(x_init);
+        Buffer d_y(y_floats * sizeof(float));
+        Buffer d_turns(turns.size() * sizeof(long long));
+        d_turns.put(turns.data(), turns.size() * sizeof(long long));
+
+        for (bool use_rows_api : {false, true}) {
+            const char* api_name = use_rows_api ? "head_norm_rope_rows" : "head_norm_rope";
+
+            // Synchronized reference on x_final (also warms up poly_rope pipeline).
+            ck(g::memset_async(d_y_ref.ptr, 0, y_floats * sizeof(float), stream));
+            ck(g::stream_synchronize(stream));
+            if (use_rows_api) {
+                p::head_norm_rope_rows(d_x_ref.as(), c.stride, d_w.as(), d_y_ref.as(),
+                                       c.dim, c.heads, rot, theta_scale, c.rows, eps, stream, 1,
+                                       d_turns.as<long long>());
+            } else {
+                p::head_norm_rope(d_x_ref.as(), c.stride, d_w.as(), d_y_ref.as(),
+                                  c.dim, c.heads, rot, theta_scale, pos0, c.rows, eps, stream);
+            }
+            ck(g::stream_synchronize(stream));
+            const auto ref_y = d_y_ref.read(y_floats);
+
+            // Reset d_x to x_init, sync to start a fresh compute encoder, then write ONLY the
+            // upper slice [upper_off, upper_off + slice_floats) and immediately dispatch rope.
+            d_x.put(x_init.data(), x_floats * sizeof(float));
+            ck(g::memset_async(d_y.ptr, 0, y_floats * sizeof(float), stream));
+            ck(g::stream_synchronize(stream));
+
+            p::axpy(d_patch.as(), 1.0f, d_x.as() + upper_off, slice_floats, /*add=*/false, stream);
+            const uint64_t b0 = g::metal::prof_counts().barriers;
+            if (use_rows_api) {
+                p::head_norm_rope_rows(d_x.as(), c.stride, d_w.as(), d_y.as(),
+                                       c.dim, c.heads, rot, theta_scale, c.rows, eps, stream, 1,
+                                       d_turns.as<long long>());
+            } else {
+                p::head_norm_rope(d_x.as(), c.stride, d_w.as(), d_y.as(),
+                                  c.dim, c.heads, rot, theta_scale, pos0, c.rows, eps, stream);
+            }
+            const uint64_t b1 = g::metal::prof_counts().barriers;
+            ck(g::stream_synchronize(stream));
+
+            const uint64_t emitted = b1 - b0;
+            const bool bar_ok = emitted > 0;
+            std::printf("%s %s hazard_extent (r=%d h=%d d=%d s=%d): barriers=%llu\n",
+                        bar_ok ? "PASS" : "FAIL", api_name, c.rows, c.heads, c.dim, c.stride,
+                        static_cast<unsigned long long>(emitted));
+            if (!bar_ok) ++bad;
+
+            char lbl[128];
+            std::snprintf(lbl, sizeof(lbl), "%s hazard_extent (r=%d h=%d d=%d s=%d) parity",
+                          api_name, c.rows, c.heads, c.dim, c.stride);
+            bad += compare(d_y.read(y_floats), ref_y, lbl, 0.0f);
+        }
+    }
+    return bad;
+}
+
+// 7) Regression test for two-dispatch q4_idx_store_pool (rows > 32 - idx_block) barrier emission
+// outside ParallelScope and numerical parity against sequential single-token accumulation.
+int test_idx_store_pool_two_dispatch_barrier(g::Stream stream, std::mt19937& rng) {
+    int bad = 0;
+    if (g::metal::prof_level() < 1) {
+        std::printf("FAIL test_idx_store_pool_two_dispatch_barrier: STRATA_METAL_PROF must be >= 1\n");
+        return 1;
+    }
+
+    constexpr int kIdxRawRing = 128;
+    const int idx_dim = 128;
+    const int idx_block = 4;
+    const int n = kIdxRawRing - 1;  // 127 > kIdxRawRing - idx_block (124): triggers pool_only -> save_tail two-dispatch path
+    const int followup = 2;
+    const int n_rot = 64;
+    const int sections = 1;
+    const float theta_scale = 0.91f;
+    const float eps = 1e-6f;
+    const int64_t pos0 = 3;  // pre-populated ring[0..2]; save_tail overwrites ring[31, 0, 1] (WAR hazard!)
+    const int n_blocks = int((pos0 + n) / idx_block);              // (3 + 31) / 4 = 8 completed blocks
+    const int n_blocks_all = int((pos0 + n + followup) / idx_block);  // (3 + 31 + 2) / 4 = 9 completed blocks
+    const int tail_keep = idx_block - 1;                           // 3 tail rows saved to ring[31, 0, 1]
+
+    auto ring_init = rand_vec(static_cast<size_t>(kIdxRawRing) * static_cast<size_t>(idx_dim), rng, 0.7f);
+    auto kraw = rand_vec(static_cast<size_t>(n + followup) * static_cast<size_t>(idx_dim), rng, 0.7f);
+    auto w_knorm = rand_vec(static_cast<size_t>(idx_dim), rng, 0.4f);
+    for (float& v : w_knorm) v += 0.9f;
+
+    Buffer d_wn(w_knorm);
+    Buffer d_kraw(kraw);
+
+    // Synchronized single-token sequential accumulation reference (each row uses single-dispatch small kernel).
+    Buffer d_ring_ref(ring_init);
+    Buffer d_pool_ref(static_cast<size_t>(n_blocks_all) * static_cast<size_t>(idx_dim) * sizeof(float));
+    ck(g::memset_async(d_pool_ref.ptr, 0,
+                       static_cast<size_t>(n_blocks_all) * static_cast<size_t>(idx_dim) * sizeof(float), stream));
+    ck(g::stream_synchronize(stream));
+    for (int t = 0; t < n; ++t) {
+        p::q4_idx_store_pool(d_kraw.as() + static_cast<size_t>(t) * static_cast<size_t>(idx_dim), d_wn.as(),
+                             d_ring_ref.as(), d_pool_ref.as(),
+                             idx_dim, idx_block, n_rot, theta_scale, sections,
+                             pos0 + t, pos0 + t, 1, eps, stream);
+        ck(g::stream_synchronize(stream));
+    }
+    const auto ref_pool = d_pool_ref.read(static_cast<size_t>(n_blocks) * static_cast<size_t>(idx_dim));
+
+    for (int t = n; t < n + followup; ++t) {
+        p::q4_idx_store_pool(d_kraw.as() + static_cast<size_t>(t) * static_cast<size_t>(idx_dim), d_wn.as(),
+                             d_ring_ref.as(), d_pool_ref.as(),
+                             idx_dim, idx_block, n_rot, theta_scale, sections,
+                             pos0 + t, pos0 + t, 1, eps, stream);
+        ck(g::stream_synchronize(stream));
+    }
+    const auto ref_pool_all = d_pool_ref.read(static_cast<size_t>(n_blocks_all) * static_cast<size_t>(idx_dim));
+
+    // Two-dispatch path outside ParallelScope on a fresh encoder.
+    Buffer d_ring(ring_init);
+    Buffer d_pool(static_cast<size_t>(n_blocks_all) * static_cast<size_t>(idx_dim) * sizeof(float));
+    ck(g::memset_async(d_pool.ptr, 0,
+                       static_cast<size_t>(n_blocks_all) * static_cast<size_t>(idx_dim) * sizeof(float), stream));
+    ck(g::stream_synchronize(stream));
+
+    const auto c0 = g::metal::prof_counts();
+    p::q4_idx_store_pool(d_kraw.as(), d_wn.as(), d_ring.as(), d_pool.as(),
+                         idx_dim, idx_block, n_rot, theta_scale, sections,
+                         pos0, pos0, n, eps, stream);
+    const auto c1 = g::metal::prof_counts();
+    ck(g::stream_synchronize(stream));
+
+    const uint64_t emitted_barriers = c1.barriers - c0.barriers;
+    const uint64_t skipped_barriers = c1.parallel_skipped_barriers - c0.parallel_skipped_barriers;
+    const bool bar_ok = (emitted_barriers > 0) && (skipped_barriers == 0);
+    std::printf("%s q4_idx_store_pool two-dispatch (n=%d idx_block=%d): barriers=%llu parallel_skipped=%llu\n",
+                bar_ok ? "PASS" : "FAIL", n, idx_block,
+                static_cast<unsigned long long>(emitted_barriers),
+                static_cast<unsigned long long>(skipped_barriers));
+    if (!bar_ok) ++bad;
+
+    bad += compare(d_pool.read(static_cast<size_t>(n_blocks) * static_cast<size_t>(idx_dim)),
+                   ref_pool, "q4_idx_store_pool two-dispatch idx_pool", 1e-4f);
+
+    // Check saved tail slots in idx_raw_ring (positions pos0+n-tail_keep .. pos0+n-1 -> ring slots 31, 0, 1).
+    const auto got_ring = d_ring.read(static_cast<size_t>(kIdxRawRing) * static_cast<size_t>(idx_dim));
+    std::vector<float> got_tail(static_cast<size_t>(tail_keep) * static_cast<size_t>(idx_dim));
+    std::vector<float> ref_tail(static_cast<size_t>(tail_keep) * static_cast<size_t>(idx_dim));
+    for (int k = 0; k < tail_keep; ++k) {
+        const int t = n - tail_keep + k;
+        const size_t slot = static_cast<size_t>((pos0 + t) & (kIdxRawRing - 1));
+        std::copy_n(got_ring.data() + slot * static_cast<size_t>(idx_dim),
+                    static_cast<size_t>(idx_dim),
+                    got_tail.data() + static_cast<size_t>(k) * static_cast<size_t>(idx_dim));
+        std::copy_n(kraw.data() + static_cast<size_t>(t) * static_cast<size_t>(idx_dim),
+                    static_cast<size_t>(idx_dim),
+                    ref_tail.data() + static_cast<size_t>(k) * static_cast<size_t>(idx_dim));
+    }
+    bad += compare(got_tail, ref_tail, "q4_idx_store_pool two-dispatch idx_raw_ring tail", 1e-4f);
+
+    // Follow-up tokens (pos 34, 35) consume the saved tail ring slots [0, 1] to complete block 8.
+    p::q4_idx_store_pool(d_kraw.as() + static_cast<size_t>(n) * static_cast<size_t>(idx_dim), d_wn.as(),
+                         d_ring.as(), d_pool.as(),
+                         idx_dim, idx_block, n_rot, theta_scale, sections,
+                         pos0 + n, pos0 + n, followup, eps, stream);
+    ck(g::stream_synchronize(stream));
+    bad += compare(d_pool.read(static_cast<size_t>(n_blocks_all) * static_cast<size_t>(idx_dim)),
+                   ref_pool_all, "q4_idx_store_pool two-dispatch followup block", 1e-4f);
+
+    // Exact boundary contract checks at kIdxRawRing - idx_block (28) vs +1 (29) on dedicated scratch buffers.
+    {
+        const int single_max = kIdxRawRing - idx_block;  // 28
+        Buffer d_ring_b(ring_init);
+        Buffer d_pool_b(static_cast<size_t>(n_blocks_all) * static_cast<size_t>(idx_dim) * sizeof(float));
+
+        // (1) n == 28 inside ParallelScope: single dispatch, zero barriers, zero skipped barriers.
+        ck(g::stream_synchronize(stream));
+        const auto s0 = g::metal::prof_counts();
+        {
+            g::metal::ParallelScope par(stream, true);
+            p::q4_idx_store_pool(d_kraw.as(), d_wn.as(), d_ring_b.as(), d_pool_b.as(),
+                                 idx_dim, idx_block, n_rot, theta_scale, sections,
+                                 pos0, pos0, single_max, eps, stream);
+        }
+        const auto s1 = g::metal::prof_counts();
+        ck(g::stream_synchronize(stream));
+        const uint64_t s_disp = s1.dispatches - s0.dispatches;
+        const uint64_t s_bar = s1.barriers - s0.barriers;
+        const uint64_t s_skip = s1.parallel_skipped_barriers - s0.parallel_skipped_barriers;
+        const bool s_ok = (s_disp == 1) && (s_bar == 0) && (s_skip == 0);
+        std::printf("%s q4_idx_store_pool boundary (n=%d ParallelScope=1): dispatches=%llu barriers=%llu parallel_skipped=%llu\n",
+                    s_ok ? "PASS" : "FAIL", single_max,
+                    static_cast<unsigned long long>(s_disp),
+                    static_cast<unsigned long long>(s_bar),
+                    static_cast<unsigned long long>(s_skip));
+        if (!s_ok) ++bad;
+
+        // (2) n == 29 outside ParallelScope: two dispatches, barrier emitted, zero skipped barriers.
+        ck(g::stream_synchronize(stream));
+        const auto t0 = g::metal::prof_counts();
+        p::q4_idx_store_pool(d_kraw.as(), d_wn.as(), d_ring_b.as(), d_pool_b.as(),
+                             idx_dim, idx_block, n_rot, theta_scale, sections,
+                             pos0, pos0, single_max + 1, eps, stream);
+        const auto t1 = g::metal::prof_counts();
+        ck(g::stream_synchronize(stream));
+        const uint64_t t_disp = t1.dispatches - t0.dispatches;
+        const uint64_t t_bar = t1.barriers - t0.barriers;
+        const uint64_t t_skip = t1.parallel_skipped_barriers - t0.parallel_skipped_barriers;
+        const bool t_ok = (t_disp == 2) && (t_bar > 0) && (t_skip == 0);
+        std::printf("%s q4_idx_store_pool boundary (n=%d ParallelScope=0): dispatches=%llu barriers=%llu parallel_skipped=%llu\n",
+                    t_ok ? "PASS" : "FAIL", single_max + 1,
+                    static_cast<unsigned long long>(t_disp),
+                    static_cast<unsigned long long>(t_bar),
+                    static_cast<unsigned long long>(t_skip));
+        if (!t_ok) ++bad;
+
+        // (3) n == 29 inside ParallelScope (scratch): two dispatches, WAR barrier skipped (> 0).
+        ck(g::stream_synchronize(stream));
+        const auto u0 = g::metal::prof_counts();
+        {
+            g::metal::ParallelScope par(stream, true);
+            p::q4_idx_store_pool(d_kraw.as(), d_wn.as(), d_ring_b.as(), d_pool_b.as(),
+                                 idx_dim, idx_block, n_rot, theta_scale, sections,
+                                 pos0, pos0, single_max + 1, eps, stream);
+        }
+        const auto u1 = g::metal::prof_counts();
+        ck(g::stream_synchronize(stream));
+        const uint64_t u_disp = u1.dispatches - u0.dispatches;
+        const uint64_t u_bar = u1.barriers - u0.barriers;
+        const uint64_t u_skip = u1.parallel_skipped_barriers - u0.parallel_skipped_barriers;
+        const bool u_ok = (u_disp == 2) && (u_skip > 0);
+        std::printf("%s q4_idx_store_pool boundary (n=%d ParallelScope=1): dispatches=%llu barriers=%llu parallel_skipped=%llu\n",
+                    u_ok ? "PASS" : "FAIL", single_max + 1,
+                    static_cast<unsigned long long>(u_disp),
+                    static_cast<unsigned long long>(u_bar),
+                    static_cast<unsigned long long>(u_skip));
+        if (!u_ok) ++bad;
+    }
+
+    return bad;
+}
+
 }  // namespace
 
 int main() {
@@ -611,6 +901,8 @@ int main() {
     bad += test_gr_fused_moe_combine(stream, rng);
     bad += test_b6_ten_boundaries();
     bad += test_parallel_waves_direct_and_icb(stream, rng);
+    bad += test_head_norm_rope_hazard_extent(stream, rng);
+    bad += test_idx_store_pool_two_dispatch_barrier(stream, rng);
 
     ck(g::stream_destroy(stream));
     std::printf("\npoly_fusion_barrier_parity: %s (%d failures)\n", bad == 0 ? "ALL PASS" : "FAILED", bad);

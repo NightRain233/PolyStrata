@@ -479,6 +479,9 @@ public:
 #ifdef MADV_SEQUENTIAL
         (void) ::madvise(p, sz, MADV_SEQUENTIAL);
 #endif
+#if defined(__linux__) && defined(MADV_NOHUGEPAGE)
+        (void) ::madvise(p, sz, MADV_NOHUGEPAGE);
+#endif
         fd_ = fd;
         data_ = static_cast<const uint8_t*>(p);
         size_ = static_cast<uint64_t>(sz);

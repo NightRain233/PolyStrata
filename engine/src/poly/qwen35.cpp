@@ -1385,7 +1385,14 @@ int Qwen35::head_key(int il, int n) const {
     return room_key(n);
 }
 
+void Qwen35::on_eval_abort() {
+    if (kv_stream_) ck(cudaStreamSynchronize(cs(kv_stream_)), "abort kv_stream");
+    prefetched_il_ = -1;
+}
+
 void Qwen35::on_reset() {
+    if (kv_stream_) ck(cudaStreamSynchronize(cs(kv_stream_)), "reset kv_stream");
+    prefetched_il_ = -1;
     if (BasinKvPool* pool = basinkv_cur()) pool->reset_all(st_);
 }
 

@@ -36,7 +36,7 @@ KEEP = "|".join((
     r"Niko1221/Strata\">Strata",                        # an HTML link to it
     r"(?:Niko1221|eddoursul)/Strata",                   # their repositories, in an address or by name
     r"[Tt]he\s+Strata project|Strata 项目|Strata maintainers",
-    r"(?:Projekts|proyecto|projet|projeto)\s+Strata|Strata\s*プロジェクト|Strata\s+projesi",   # "the Strata project", translated
+    r"(?:Projekts|proyecto|projet|projeto)\s+Strata|Strata\s*プロジェクト|Strata\s+projesi|Strata\s+projekt(?:é)?",   # "the Strata project", translated
     r"Strata-Paper",                                    # the paper's file
     r"Strata-(?=\S*?(?:windows-x64-setup|linux-x86_64\\?\.AppImage|macos-arm64))",   # the Strata app's installers (docs/data/release.json)
     r"Strata\.Example",                                 # a host name a test spells in capitals
@@ -100,7 +100,7 @@ def demo() -> None:
     same = ("https://github.com/Niko1221/Strata/releases", "[Strata](https://github.com/Niko1221/Strata) by",
             "StrataEngine", "PolyStrata", "paper/Strata-Paper.pdf", "class Strata:", "M.Strata(root)",
             "strata: Strata)", "The Strata project's author", "the\nStrata project's 0.1.41",
-            "Strata.ports()", "des Projekts Strata", "Strata プロジェクト", "strata-engine/Hy4-Flash-Strata",
+            "Strata.ports()", "des Projekts Strata", "Strata プロジェクト", "a Strata projekté", "strata-engine/Hy4-Flash-Strata",
             '<a href="https://github.com/Niko1221/Strata">Strata</a>', "X-Strata-Progress")
     for s in same:
         assert rename(s) == s, s

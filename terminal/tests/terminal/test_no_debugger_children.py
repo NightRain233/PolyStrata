@@ -165,9 +165,10 @@ STRATA_PROGRAMS = {
     "strata_cli/launch/runner.py": 2,     # setup.py and the other children (_env)
     "strata_cli/launch/params.py": 2,     # engine --help (inherits)
     "strata_cli/cli.py": 2,               # setup.py, the revise command
-    "setup.py": 21,                       # builds, engine probes, the helpers it runs (main sets it); the update's git calls (P6: symbolic-ref) and the
-                                          # re-run of the pulled setup.py (it inherits main's environment, Q6); the ready-made Linux
-                                          # strata-poly's loader check (poly_will_not_start, #181: os.environ plus LD_LIBRARY_PATH)
+    "setup.py": 24,                       # builds, engine probes, the helpers it runs (main sets it); the update's git calls (P6: symbolic-ref),
+                                          # update_pull_release_tag's git fetch/checkout and re-run of the pulled setup.py (#797, all inherit main's
+                                          # environment), and the branch-update re-run (Q6); the ready-made Linux strata-poly's loader check
+                                          # (poly_will_not_start, #181: os.environ plus LD_LIBRARY_PATH)
 }
 OTHER_PROGRAMS = {
     "serve/build_fast_stream.py": 1,     # the C compiler for the optional _fast_stream extension

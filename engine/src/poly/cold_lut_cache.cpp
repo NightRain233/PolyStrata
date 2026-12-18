@@ -107,7 +107,12 @@ std::unique_ptr<ColdLutMapping> map_valid(const fs::path& path, const Header& he
     struct stat st{};
     if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && uint64_t(st.st_size) == header.file_size) {
         void* p = mmap(nullptr, header.file_size, PROT_READ, MAP_SHARED, fd, 0);
-        if (p != MAP_FAILED) m->data = static_cast<const uint8_t*>(p);
+        if (p != MAP_FAILED) {
+#if defined(__linux__) && defined(MADV_NOHUGEPAGE)
+            (void) madvise(p, header.file_size, MADV_NOHUGEPAGE);
+#endif
+            m->data = static_cast<const uint8_t*>(p);
+        }
     }
     close(fd);
 #endif

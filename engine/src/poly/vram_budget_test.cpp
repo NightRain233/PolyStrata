@@ -1,9 +1,12 @@
 #include "strata/poly/vram_budget.hpp"
 #include "vram_kv_fallback.hpp"
 #include "vram_physical.hpp"
+#include "wddm_runtime_floor.hpp"
 
 #include <cstdio>
 #include <limits>
+#include <stdexcept>
+#include <thread>
 #include <vector>
 
 using namespace strata::poly;
@@ -987,6 +990,107 @@ void test_parse_max_vram_mib_strict_758() {
     CHECK(!parse_max_vram_mib("99999999999999999999999", out));
 }
 
+void test_wddm_8gb_secondary_request_floor_guard() {
+    // Unclamped 8 GB WDDM solo (reserve=384 MiB): secondary requests must NOT halve keep/shrink to 192/96 MiB.
+    WddmRuntimeMarginInput solo{};
+    solo.wddm_small_gpu = true;
+    solo.reserve_mib = 384;
+    const WddmRuntimeMargins m_solo = compute_wddm_runtime_margins(solo);
+    CHECK(m_solo.keep_mib == 384);
+    CHECK(m_solo.shrink_mib == 256);
+
+    // Unclamped 8 GB WDDM --batch (reserve=512 MiB): hold 512 keep / 384 shrink floor (128 MiB deadband).
+    WddmRuntimeMarginInput batch = solo;
+    batch.batch_on = true;
+    batch.reserve_mib = 512;
+    const WddmRuntimeMargins m_batch = compute_wddm_runtime_margins(batch);
+    CHECK(m_batch.keep_mib == 512);
+    CHECK(m_batch.shrink_mib == 384);
+
+    // Cliff-clamped 8 GB WDDM (wddm_cliff_cap > 0, already well below raw DXGI budget): compact margin below cliff.
+    WddmRuntimeMarginInput cliff_solo = solo;
+    cliff_solo.wddm_cliff_cap = 5500 * MiB;
+    const WddmRuntimeMargins m_cliff_solo = compute_wddm_runtime_margins(cliff_solo);
+    CHECK(m_cliff_solo.keep_mib == 128);
+    CHECK(m_cliff_solo.shrink_mib == 96);
+
+    WddmRuntimeMarginInput cliff_batch = batch;
+    cliff_batch.wddm_cliff_cap = 5500 * MiB;
+    const WddmRuntimeMargins m_cliff_batch = compute_wddm_runtime_margins(cliff_batch);
+    CHECK(m_cliff_batch.keep_mib == 192);
+    CHECK(m_cliff_batch.shrink_mib == 128);
+
+    // Non-WDDM 8 GB card preserves existing half-reserve deadband (128 keep / 64 shrink).
+    WddmRuntimeMarginInput linux_8g{};
+    linux_8g.wddm_small_gpu = false;
+    linux_8g.reserve_mib = 256;
+    const WddmRuntimeMargins m_linux = compute_wddm_runtime_margins(linux_8g);
+    CHECK(m_linux.keep_mib == 128);
+    CHECK(m_linux.shrink_mib == 64);
+}
+
+void test_wait_with_periodic_kick() {
+    // 1. Fast path: already done -> 0 ticks, immediate return.
+    {
+        std::mutex mtx;
+        std::condition_variable cv;
+        std::atomic<bool> done{true};
+        int ticks = 0;
+        wait_with_periodic_kick(mtx, cv, done, std::chrono::milliseconds(2), [&]() -> KickTick {
+            ++ticks;
+            return KickTick::Continue;
+        });
+        CHECK(ticks == 0);
+    }
+
+    // 2. Slow path: ticks run outside mtx while waiting, then stop polling on KickTick::Done.
+    {
+        std::mutex mtx;
+        std::condition_variable cv;
+        std::atomic<bool> done{false};
+        std::atomic<int> ticks{0};
+        bool lock_free_in_tick = true;
+        std::thread producer([&] {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+            while (ticks.load(std::memory_order_acquire) < 2 && std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                done.store(true, std::memory_order_release);
+            }
+            cv.notify_all();
+        });
+        wait_with_periodic_kick(mtx, cv, done, std::chrono::milliseconds(2), [&]() -> KickTick {
+            std::unique_lock<std::mutex> probe(mtx, std::try_to_lock);
+            if (!probe.owns_lock()) lock_free_in_tick = false;
+            const int n = ticks.fetch_add(1, std::memory_order_acq_rel) + 1;
+            return n >= 2 ? KickTick::Done : KickTick::Continue;
+        });
+        producer.join();
+        CHECK(lock_free_in_tick);
+        CHECK(ticks.load() == 2);
+    }
+
+    // 3. Fault path: exception from on_tick aborts wait immediately with mtx unlocked.
+    {
+        std::mutex mtx;
+        std::condition_variable cv;
+        std::atomic<bool> done{false};
+        bool threw = false;
+        try {
+            wait_with_periodic_kick(mtx, cv, done, std::chrono::milliseconds(2), [&]() -> KickTick {
+                throw std::runtime_error("async gpu fault");
+            });
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        CHECK(threw);
+        std::unique_lock<std::mutex> check_unlocked(mtx, std::try_to_lock);
+        CHECK(check_unlocked.owns_lock());
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1015,6 +1119,8 @@ int main() {
     test_dynamic_kv_growth_and_vpool_max_vram_758();
     test_reclaimable_cache_headroom_max_vram_758();
     test_parse_max_vram_mib_strict_758();
+    test_wddm_8gb_secondary_request_floor_guard();
+    test_wait_with_periodic_kick();
     if (failed) {
         std::fprintf(stderr, "poly_vram_budget_test: %d failed\n", failed);
         return 1;

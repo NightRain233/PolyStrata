@@ -185,6 +185,108 @@ public:
     bool draft_launch(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, std::string& err);
     bool draft_finish(int32_t* drafts, float* probs, std::string& err);
 
+    static constexpr int kMaxBatchSlots = 8;
+
+    /// One concurrent slot's request inside a batched Metal `draft_slots()` call.
+    struct SlotDraftItem {
+        int slot = 0;                ///< ring slot index in [0, n_slot_rings())
+        const float* taps = nullptr; ///< [n_new][n_taps * N] fp32 on device (may be null if n_new == 0)
+        int n_new = 0;               ///< new accepted context rows to ingest for this slot (0..kMaxRows)
+        int64_t pos0 = 0;            ///< start position of taps if n_new > 0, else anchor position s
+        int32_t anchor = 0;          ///< anchor token at position s = pos0 + n_new
+        int32_t* drafts = nullptr;   ///< output [ndraft] drafted tokens
+        float* probs = nullptr;      ///< output [ndraft] selector probabilities (may be null)
+    };
+
+    /// Lightweight per-slot private KV rings & batched multi-slot DFlash2 drafting (CUDA/HIP):
+    /// Shares all drafter weights, head, codebooks, and streams across slots while giving each slot its own
+    /// private KV ring (~10 MiB/slot on Qwen4 DFlash2).
+    struct BatchSlotItem {
+        int slot = 0;                     ///< KV ring slot index in [0, num_slot_rings())
+        const float* taps_dev = nullptr;  ///< optional per-slot device taps [n_new][n_taps * N] if !taps_in_batch
+        int n_new = 0;                    ///< committed rows for this slot in this round (0..kMaxRows, or >kMaxRows)
+        int64_t pos0 = 0;                 ///< position of first committed row (or anchor pos when n_new == 0)
+        int32_t anchor = 0;               ///< last committed token (anchor at pos0 + n_new)
+        int32_t* out_drafts = nullptr;    ///< receives kMaxDrafts entries (first nd populated, rest 0)
+        float* out_probs = nullptr;       ///< optional; receives kMaxDrafts probabilities
+        bool taps_in_batch = false;       ///< true when caller already gathered taps into batch_taps() at offset
+    };
+
+#if defined(STRATA_GPU_METAL)
+    /// Allocate contiguous multi-slot KV rings (`n_slots` in 1..kMaxBatchSlots+1; slot 0 aliases the default ring).
+    bool init_slot_rings(int n_slots, std::string& err);
+    int n_slot_rings() const;
+    void reset_slot(int slot);
+    bool copy_slot_ring(int from_slot, int to_slot, std::string& err);
+    bool context_slot(int slot, const float* taps_dev, int64_t n, int64_t pos0, std::string& err);
+    /// Batched multi-slot context ingest + block forward + LM head + selector (reads all weights ONCE across `n_items` slots).
+    bool draft_slots(const SlotDraftItem* items, int n_items, int ndraft_req, std::string& err);
+    bool ensure_slot_rings(int, std::string& err) {
+        err = "dflash2_poly: ensure_slot_rings not implemented on Metal";
+        return false;
+    }
+    int num_slot_rings() const { return n_slot_rings(); }
+    void set_active_slot(int) {}
+    int active_slot() const { return 0; }
+    float* batch_taps(std::string& err) {
+        err = "dflash2_poly: batch_taps not implemented on Metal";
+        return nullptr;
+    }
+    bool can_draft_slots(const BatchSlotItem*, int) const { return false; }
+    bool draft_slots(const BatchSlotItem*, int, int, std::string& err) {
+        err = "dflash2_poly: BatchSlotItem draft_slots not implemented on Metal";
+        return false;
+    }
+#elif !defined(STRATA_GPU_SYCL)
+    bool init_slot_rings(int, std::string& err) { err = "dflash2_poly: multi-slot rings Metal-only"; return false; }
+    int n_slot_rings() const { return num_slot_rings(); }
+    bool draft_slots(const SlotDraftItem*, int, int, std::string& err) {
+        err = "dflash2_poly: SlotDraftItem draft_slots Metal-only";
+        return false;
+    }
+    bool ensure_slot_rings(int n_slots, std::string& err);
+    int num_slot_rings() const;
+    void set_active_slot(int slot);
+    int active_slot() const;
+    void reset_slot(int slot);
+    bool copy_slot_ring(int from_slot, int to_slot, std::string& err);
+    bool context_slot(int slot, const float* taps_dev, int64_t n, int64_t pos0, std::string& err);
+    float* batch_taps(std::string& err);
+    bool can_draft_slots(const BatchSlotItem* items, int n_items) const;
+    bool draft_slots(const BatchSlotItem* items, int n_items, int max_drafts, std::string& err);
+#else
+    bool init_slot_rings(int, std::string& err) { err = "dflash2_poly: multi-slot rings not implemented on SYCL"; return false; }
+    int n_slot_rings() const { return 1; }
+    bool draft_slots(const SlotDraftItem*, int, int, std::string& err) {
+        err = "dflash2_poly: draft_slots not implemented on SYCL";
+        return false;
+    }
+    bool ensure_slot_rings(int, std::string& err) {
+        err = "dflash2_poly: multi-slot rings not implemented on this backend";
+        return false;
+    }
+    int num_slot_rings() const { return 1; }
+    void set_active_slot(int) {}
+    int active_slot() const { return 0; }
+    void reset_slot(int slot) { if (slot == 0) reset(); }
+    bool copy_slot_ring(int, int, std::string& err) {
+        err = "dflash2_poly: copy_slot_ring not implemented on this backend";
+        return false;
+    }
+    bool context_slot(int slot, const float* taps_dev, int64_t n, int64_t pos0, std::string& err) {
+        return slot == 0 ? context(taps_dev, n, pos0, err) : false;
+    }
+    float* batch_taps(std::string& err) {
+        err = "dflash2_poly: batch_taps not implemented on this backend";
+        return nullptr;
+    }
+    bool can_draft_slots(const BatchSlotItem*, int) const { return false; }
+    bool draft_slots(const BatchSlotItem*, int, int, std::string& err) {
+        err = "dflash2_poly: draft_slots not implemented on this backend";
+        return false;
+    }
+#endif
+
 #if !defined(STRATA_GPU_SYCL)
     /// Self-speculative 2nd-block extension (Wave 2A): immediately after a Block 1 draft at `pos_blk1` produced
     /// `anchor_blk2 = drafts1[B-2]`, runs a captured Block 2 at `pos_blk2 = pos_blk1 + (B - 1)` attending over
@@ -278,7 +380,9 @@ public:
     double ms_ctx = 0.0;
     double ms_capture = 0.0;
     double ms_head = 0.0;
+    double ms_batch_slots = 0.0;
     int64_t rounds = 0;
+    int64_t batch_slot_rounds = 0;
 
 private:
     struct Impl;

@@ -1,4 +1,4 @@
-"""Runtime unit tests for Windows CREATE_NO_WINDOW helpers and call sites (WHI-1687).
+"""Runtime unit tests for Windows CREATE_NO_WINDOW helpers and call sites.
 
 Verifies:
 1. Unified helpers in ``strata_control.childenv`` (bitwise OR flag preservation, POSIX no-op,

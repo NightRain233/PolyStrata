@@ -1,4 +1,4 @@
-"""Static AST regression guard for Windows CREATE_NO_WINDOW (WHI-1687).
+"""Static AST regression guard for Windows CREATE_NO_WINDOW.
 
 Ensures every Windows-reachable subprocess or process-pool launch under:
 - ``terminal/serve/**/*.py`` (excluding test files)

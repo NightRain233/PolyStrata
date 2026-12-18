@@ -411,7 +411,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 35;
+constexpr uint32_t kPolyEngineAbiRev = 37;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -717,6 +717,37 @@ public:
     bool has_own_blocks() const { return next_ ? next_->has_own_blocks() : own_blocks(); }
     /// Opt-in Hybrid DFlash2 (active=1 DFlash2 / active>=2 --batch-mtp) via STRATA_POLY_HYBRID_DF2=1.
     bool hybrid_df2_active() const { return !next_ && !split_ && hybrid_df2_enabled() && own_blocks(); }
+    /// Native multi-concurrency batched DFlash2 speculative decoding (Metal step_multi or CUDA step_batch).
+    virtual bool batch_df2_active() const { return !next_ && !split_ && supports_batch_df2(); }
+    virtual bool supports_batch_df2() const { return false; }
+    virtual int batch_df2_max_rows() const { return 0; }
+    virtual int batch_df2_block_size() const { return 0; }
+    virtual bool batch_df2_slot_ready(int seq) const {
+        (void) seq;
+        return false;
+    }
+    virtual bool draft_batch_df2(const int* seqs, const int32_t* anchors, const int64_t* pos0, const int* n_new, int n,
+                                 int max_drafts, int32_t* out_drafts, float* out_probs, bool use_step_taps = false,
+                                 const int* step_first = nullptr) {
+        (void) seqs;
+        (void) anchors;
+        (void) pos0;
+        (void) n_new;
+        (void) n;
+        (void) max_drafts;
+        (void) out_drafts;
+        (void) out_probs;
+        (void) use_step_taps;
+        (void) step_first;
+        return false;
+    }
+    /// Multi-row concurrent batch verify step (for native Batched DFlash2).
+    /// Feeds `row_counts[i]` tokens for `seqs[i]` contiguously in `tokens`; optional `pad_mask[i] != 0` marks
+    /// a fixed-graph dummy pad slot (settled with kept[i] = 0). Must be followed by keep_step_batch().
+    void step_batch(const int* seqs, const int32_t* tokens, const int* row_counts, int n,
+                    const uint8_t* pad_mask = nullptr);
+    /// Commit `kept[i] in [0..row_counts[i]]` tokens per sequence from the pending step_batch() call.
+    void keep_step_batch(const int* kept);
     /// True when the bound sequence's external block drafter needs a 1-token eval() seed before block drafting.
     virtual bool df2_needs_seed() const { return false; }
     /// Ask the next greedy window() (with eval_picks()) to fuse GPU accept + draft block before its single sync.
@@ -901,6 +932,23 @@ public:
     /// draft(tokens[i], 0, &p) for each sequence seqs[i] at its position, in one pass of the draft block: the
     /// guesses for step() with guesses.
     void draft_many(const int* seqs, const int32_t* tokens, int n, int32_t* guesses);
+    /// Draft up to `max_drafts` speculative tokens per sequence in `seqs[0..n)` in one batched drafter pass.
+    virtual void draft_batch_slots(const int* seqs, const int32_t* anchors, int n, int max_drafts,
+                                   int32_t* out_toks, float* out_probs) {
+        (void) seqs;
+        (void) anchors;
+        (void) n;
+        (void) max_drafts;
+        (void) out_toks;
+        (void) out_probs;
+    }
+    /// Concurrent multi-draft verify step: each sequence `seqs[i]` submits `tokens[i]` followed by `n_drafts[i]`
+    /// draft tokens (`drafts_flat[i * draft_stride + 0..n_drafts[i]-1]`) using read-only recurrent verification.
+    /// Settle with keep_step_multi().
+    void step_multi(const int* seqs, const int32_t* tokens, int n, const int32_t* drafts_flat,
+                    const int* n_drafts, int draft_stride);
+    /// Settle a pending step_multi() call: sequence `i` keeps `kept[i]` rows (`1..1+n_drafts[i]`).
+    void keep_step_multi(const int* kept);
     /// Whether step() takes guesses: Options::batch_mtp, a draft block, one card, and an architecture whose
     /// step() rows can leave the recurrent state after a row (rows_snaps()).
     bool steps_guesses() const;
@@ -914,6 +962,23 @@ public:
     virtual bool metal_bell_defer_ok() const { return true; }
     /// Core Engine layout as compiled into engine.cpp (for check_tu_abi() cross-TU verification).
     PolyEngineAbiLayout core_abi_layout() const noexcept;
+    /// True on CUDA GPUs with compute capability < 8.0 (e.g. Turing sm_75, which lack SM80+ Tensor-Core
+    /// multi-row MMA verify and bitplane LM-head kernels); always false on Metal / HIP / SYCL.
+    bool is_pre_sm80() const noexcept;
+    /// Default MTP speculative window for Session::configure_spec():
+    /// explicit req_mtp_window > 0 always wins (clamped to [1, most]); otherwise Qwen4 widens to 8 on
+    /// SM80+/Metal/HIP/SYCL when most >= 8, while pre-SM80 CUDA (Turing sm_75) stays at block_window (4).
+    static int resolve_mtp_window(int req_mtp_window, int most, int block_window,
+                                  bool is_qwen4, bool pre_sm80) noexcept {
+        if (req_mtp_window > 0) return std::clamp(req_mtp_window, 1, std::max(1, most));
+        const bool wide_mtp_ok = is_qwen4 && most >= 8 && !pre_sm80;
+        return std::min(most, wide_mtp_ok ? 8 : block_window);
+    }
+    /// Whether DraftPolicy should enable the flat all-cached verify cost prior (kShapeAllCached):
+    /// true only when all routed experts are resident in VRAM and the GPU is not pre-SM80 CUDA.
+    static bool should_use_all_cached_policy(int cached_experts, int total_experts, bool pre_sm80) noexcept {
+        return total_experts > 0 && cached_experts >= total_experts && !pre_sm80;
+    }
     /// Whether this architecture's route_card() applies Options::cache_bias on the card (via slots_moved()),
     /// allowing bell_on() and picks_like_alone() when --cache-bias > 0.
     virtual bool card_cache_bias() const { return false; }
@@ -989,6 +1054,7 @@ protected:
     virtual void on_keep(int64_t pos0, int n) { (void) pos0; (void) n; }
     virtual void on_keep_replay(bool active) { (void) active; }
     virtual void on_reset() {}
+    virtual void on_eval_abort() {}
     /// kv_demoted_ changed: the rows of the VRAM arrays take the other layout, refilled from the pinned rows
     virtual void kv_layout_changed() {}
     /// demote_kv(), before the layout changes: the pinned rows get every cell of the attention arrays (the cache is whole in VRAM)
@@ -1204,6 +1270,10 @@ protected:
                                     float threshold = -1.f) const;
     void prefetch_expert_pages(const Layer& L, const int32_t* experts, int m) const;
     void prefetch_layer_cold_experts(int il) const;
+    std::vector<std::pair<const uint8_t*, size_t>> win_cold_expert_spans(int target_il) const;
+    void win_release_cold_layer_pages(int il) const;
+    void wddm_wait_with_kick(std::mutex& m, std::condition_variable& cv, const std::atomic<bool>& done,
+                             const char* what) const;
     /// Whether two-pass batch-consensus routing is active for layer `il` and `n` decode rows (Contract S1: never in
     /// speculative guess steps `in_step_guesses_`, block passes, draft layer `il >= n_layer_`, prefill, or `all_cached()`).
     bool consensus_routing_active(int il, int n) const noexcept;
@@ -1252,6 +1322,21 @@ protected:
     static bool prefill_fast_enabled() noexcept;
     /// Opt-in Hybrid DFlash2 (active=1 DFlash2 / active>=2 --batch-mtp, STRATA_POLY_HYBRID_DF2=1, default OFF).
     static bool hybrid_df2_enabled() noexcept;
+    /// Whether Engine::load_shape() should load the model's embedded MTP draft block.
+    /// When an external block drafter (e.g. --dflash2) is configured:
+    /// - if native CUDA/HIP batched DFlash2 will serve --batch > 0 (`native_batch_df2`), skip embedded MTP so
+    ///   `guessing` stays false and step_batch() runs by default;
+    /// - if --layer-split or --batch > 0 disables DFlash2 (neither hybrid nor native_batch_df2), fall back to
+    ///   embedded MTP rather than dropping all speculation;
+    /// - if hybrid DFlash2 is active under --batch > 0, load embedded MTP only when --batch-mtp is enabled.
+    static bool should_load_embedded_draft(bool draft, int window, bool ext_block_drafter, bool split, int batch,
+                                           bool hybrid_df2, bool batch_mtp, bool native_batch_df2 = false) noexcept {
+        if (!draft || window == 1) return false;
+        if (!ext_block_drafter) return true;
+        if (native_batch_df2) return false;
+        if (split || (batch > 0 && !hybrid_df2)) return true;
+        return hybrid_df2 && batch > 0 && !split && batch_mtp;
+    }
 #if defined(STRATA_GPU_METAL)
     /// Opt-in zero-copy GPU token_embd gather on >=32 GiB Metal Macs (STRATA_METAL_GPU_EMBED=1, default OFF).
     static bool metal_gpu_embed_enabled() noexcept;
@@ -1353,6 +1438,17 @@ protected:
     virtual bool tail_by_rows() const { return false; }
     /// The architecture's step() rows leave the recurrent state after a row at Row::snap (step() with guesses).
     virtual bool rows_snaps() const { return false; }
+    virtual bool step_ro_verify_supported() const { return false; }
+    virtual void alloc_step_ro_verify() {}
+    virtual void commit_step_ro_verify(const int* seqs, const int* first, const int* kept, const int32_t* tokens,
+                                       const int64_t* pos0, int n) {
+        (void) seqs;
+        (void) first;
+        (void) kept;
+        (void) tokens;
+        (void) pos0;
+        (void) n;
+    }
     /// While step() runs a head in one call: each row's sequence and position, row after row; else null.  snap: for
     /// the first of a sequence's two rows, where every recurrent layer leaves the state after it (at its place in
     /// state_, as a window's snapshots), for keep_step() to go back to; else null.
@@ -1521,6 +1617,26 @@ protected:
     virtual void commit_ro_verify_tree(int n, const PolyCommitPath& path) {
         (void) n;
         (void) path;
+    }
+    virtual bool ro_verify_seqs_active(int total_rows) const {
+        (void) total_rows;
+        return false;
+    }
+    virtual void commit_ro_verify_seqs(const int* seqs, const int* first, const int* keep, int n_seqs) {
+        (void) seqs;
+        (void) first;
+        (void) keep;
+        (void) n_seqs;
+    }
+    virtual void on_before_step_multi() {}
+    virtual void on_keep_step_multi(const int* seqs, const int64_t* pos0, const int* first,
+                                    const int* kept, const int* rows, int n_seqs) {
+        (void) seqs;
+        (void) pos0;
+        (void) first;
+        (void) kept;
+        (void) rows;
+        (void) n_seqs;
     }
     const Image* image_at(int64_t row) const;
     bool input(int32_t token, int64_t row, float* dst) const;
@@ -1762,6 +1878,9 @@ protected:
     };
     void vmm_reserve(Mapped& m, size_t bytes);
     void vmm_map(Mapped& m, size_t bytes, size_t piece, const char* what);
+    size_t wddm_clamp_free_bytes(size_t free_b) const;
+    size_t vmm_map_wddm_guarded(Mapped& m, size_t target_bytes, size_t piece, size_t margin_bytes, const char* what,
+                                bool zero_pieces, size_t cliff_margin_bytes = 0);
     void vmm_unmap(Mapped& m, size_t bytes);
     void vmm_settle();
     void vmm_free(Mapped& m);
@@ -1778,7 +1897,10 @@ protected:
     void clear_tracked_dev_allocs();
     uint64_t engine_ledger_vram_bytes() const;
     uint64_t engine_vram_used_bytes(const VramBudgetSnapshot* snap = nullptr) const;
-    size_t projected_step_kv_bytes(const int* seqs, int n, const int32_t* guesses) const;
+    size_t projected_step_kv_bytes(const int* seqs, int n, const int32_t* guesses,
+                                   const int* multi_n_drafts = nullptr) const;
+    void step_impl(const int* seqs, const int32_t* tokens, int n, const int32_t* guesses,
+                   const int32_t* multi_drafts, const int* multi_n_drafts, int multi_stride);
     VramBudgetConfig vram_budget_config() const;
     VramBudgetSnapshot query_vram_snapshot(size_t extra_need_bytes, bool force);
     bool ensure_vram_for_kv(size_t more, bool allow_reclaim);
@@ -2213,6 +2335,8 @@ protected:
     VramBudgetRateLimiter vram_limiter_;
     int64_t vram_last_mid_poll_ms_ = -1;
     DxgiReclaimTracker dxgi_reclaim_;
+    uint64_t wddm_cliff_cap_ = 0;  ///< proven highest DXGI local usage before WDDM budget snap-collapse (0 = unknown)
+    bool wddm_small_gpu_ = false;  ///< <= 10 GiB Windows WDDM GPU (tighter batch/runtime reserve accounting)
     size_t grain_ = 0;           ///< what the card maps VRAM in
     std::vector<Kv> kv_;         ///< the attention caches that grow with the sequence
     std::vector<Kv> kv_lazy_;    ///< kv_alloc_lazy()'s
@@ -2296,6 +2420,12 @@ protected:
     uint64_t snap_ovf_fallbacks_ = 0; ///< count of FP16 -> BF16 snapshot overflow fallbacks
     bool ro_verify_ = false;     ///< the call under way is a read-only verify window (no recurrent state mutation)
     bool win_ro_verify_ = false; ///< pending window() used ro_verify_ and awaits commit_ro_verify() in keep()
+    bool step_ro_verify_ = false;    ///< the call under way is a multi-slot RO verify step_batch()
+    bool in_step_batch_df2_ = false; ///< active during step_batch() so Qwen4 records DFlash2 taps into step buffer
+    std::vector<int> step_batch_seqs_, step_batch_rows_, step_batch_first_;
+    std::vector<int32_t> step_batch_tok_;
+    std::vector<int64_t> step_batch_pos0_;
+    std::vector<uint8_t> step_batch_pad_;
     bool tree_verify_ = false;   ///< the call under way is a B<=8 tree verify window (implies ro_verify_)
     bool win_tree_verify_ = false; ///< pending window() used tree_verify_ and awaits commit_ro_verify_tree() in keep()
     PolyTreeSpec cur_tree_{};    ///< host copy of active tree topology during window()
@@ -2310,6 +2440,9 @@ protected:
     bool step_picks_keep_logits_ = false, eval_picks_keep_logits_ = false, picks_has_logits_ = false;
     virtual void draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out);
     std::vector<int> step_seqs_, step_rows_, step_snap_idx_;   ///< the sequences of the step, row counts, and snap slots
+    std::vector<int> step_first_;                              ///< row offset per sequence in step_multi()
+    std::vector<int64_t> step_pos0_;                           ///< start pos per sequence in step_multi()
+    bool step_multi_ro_verify_ = false;                        ///< pending step_multi() awaits keep_step_multi()
     std::vector<int32_t> step_tok_;            ///< each sequence's token and guess, two places a sequence
     int win_ = 0;                ///< the tokens of the window that keep() has not settled yet
     int burst_n_ = 0;            ///< active AIMD burst lookup window tokens awaiting burst_keep()
@@ -2382,6 +2515,8 @@ protected:
     float *h_x_def_[2] = {}, *h_cpu_def_[2] = {};
     int defer_slot_ = 0;
     bool eval_wants_logits_ = false;   ///< eval(want_logits) context for gating decode-only deferral on n == 1
+    const std::function<bool(int, int)>* eval_abort_ = nullptr;   ///< optional layer-boundary abort callback during read() chunk eval
+    bool eval_aborted_ = false;                                    ///< true when the latest eval()/run() returned early on abort
 
     // A prompt batch's MoE (moe_rows).  A row is a token and one of the experts it routes to.
     std::unique_ptr<Mmq> mmq_;   ///< null when the card has no MMQ tile for the experts' types
@@ -2506,6 +2641,7 @@ protected:
     void* up_ = nullptr;                          ///< the stream of the uploads that start before the routing
     void* ev_ahead_ = nullptr;                    ///< marks the last of them
     void* ev_free_ = nullptr;                     ///< marks a layer's last read of the staging buffer
+    void* ev_wddm_kick_ = nullptr;                ///< polled via cudaEventQuery during Windows WDDM prefill waits
     void* ev_slot_free_[2] = {};                  ///< stage_ring: marks the last read of each half of the buffer
     void* ev_slot_ready_[2] = {};                 ///< stage_ring: marks the copy that filled each half
     size_t ring_stride_ = 0, ring_for_ = 0;       ///< stage_ring: a half's bytes, for the stage_bytes_ they were made for

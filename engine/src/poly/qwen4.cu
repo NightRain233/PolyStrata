@@ -1071,10 +1071,12 @@ __global__ void q4_idx_store_pool_seqs_kernel(
     const long long p = at[2 * r];
     const long long trn = at[2 * r + 1];
     float* ring = seqs.raw_ring[r];
-    // A sequence in step() has 1 row, or 2 consecutive rows (r-1 and r) with --batch-mtp.
-    const bool prev_same = (r > 0 && seqs.raw_ring[r - 1] == ring);
-    const long long p0 = prev_same ? at[2 * (r - 1)] : p;
-    const float* raw_cur = idx_kraw + (size_t) (prev_same ? (r - 1) : r) * idx_dim;
+    // Walk back to the first row of this sequence's contiguous segment so pool_and_rope_block reads all
+    // in-flight rows from read-only idx_kraw (zero race with sibling blocks writing raw_ring).
+    int r0 = r;
+    while (r0 > 0 && seqs.raw_ring[r0 - 1] == ring) --r0;
+    const long long p0 = at[2 * r0];
+    const float* raw_cur = idx_kraw + (size_t) r0 * idx_dim;
 
     if (p % idx_block == idx_block - 1) {
         const long long b = p / idx_block;
@@ -8010,6 +8012,340 @@ void q4_gdn_decode_fused_seqs(const float* qkv_gate, const float* beta_alpha, co
         launch_pdl(q4_gdn_out_sigmoid_quant_kernel<false>, dim3(total_rows * v_heads), dim3(s_dim), 0, cs(stream),
                    out, qkv_gate, o_norm, (QB*) nullptr, s_dim, v_heads, conv_dim, eps);
     launched("q4_gdn_out_sigmoid_quant_seqs");
+}
+
+namespace {
+
+__global__ void __launch_bounds__(128)
+q4_gdn_conv_l2_gates_segs_ro_kernel(const float* __restrict__ qkv_gate, const float* __restrict__ beta_alpha,
+                                    const float* __restrict__ conv_w, const Q4GdnSegs segs,
+                                    float* __restrict__ ro_raw_qkv, float* __restrict__ qkv_out,
+                                    float* __restrict__ alpha_out, float* __restrict__ beta_out,
+                                    const float* __restrict__ dt, const float* __restrict__ a,
+                                    int s_dim, int k_heads, int v_heads, float eps) {
+    pdl_trigger();
+    pdl_wait();
+    const int conv_heads = 2 * k_heads + v_heads;
+    const int b = (int) blockIdx.x;
+    const int sg = (int) blockIdx.y;
+    const int d = (int) threadIdx.x;
+    const int r0 = segs.first[sg];
+    const int m = segs.rows[sg];
+
+    if (b == conv_heads) {
+        const int total = m * v_heads;
+        for (int at = d; at < total; at += (int) blockDim.x) {
+            const int lt = at / v_heads;
+            const int h = at - lt * v_heads;
+            const int t = r0 + lt;
+            const float* ba = beta_alpha + (size_t) t * (size_t) (2 * v_heads);
+            const float raw_b = ba[h];
+            const float raw_a = ba[v_heads + h];
+            const float g = raw_a + dt[h];
+            alpha_out[(size_t) t * (size_t) v_heads + (size_t) h] =
+                expf((g > 20.0f ? g : logf(1.0f + expf(g))) * a[h]);
+            beta_out[(size_t) t * (size_t) v_heads + (size_t) h] = q4_sigmoid(raw_b);
+        }
+        return;
+    }
+
+    __shared__ float part[4];
+    const int conv_dim = conv_heads * s_dim;
+    const int d_inner = v_heads * s_dim;
+    const size_t qg_stride = (size_t) (conv_dim + d_inner);
+    const int c = b * s_dim + d;
+    const bool is_q = (b < k_heads);
+    const bool is_qk = (b < 2 * k_heads);
+    const float q_scale = 1.0f / sqrtf(float(s_dim));
+
+    const float* wc = conv_w + (size_t) c * 4;
+    const float w0 = wc[0], w1 = wc[1], w2 = wc[2], w3 = wc[3];
+    const float* st = segs.past[sg] + (size_t) c * 3;
+    float s0 = st[0], s1 = st[1], s2 = st[2];
+
+    for (int lt = 0; lt < m; ++lt) {
+        const int t = r0 + lt;
+        const float v = qkv_gate[(size_t) t * qg_stride + (size_t) c];
+        ro_raw_qkv[(size_t) t * (size_t) conv_dim + (size_t) c] = v;
+        const float sum = s0 * w0 + s1 * w1 + s2 * w2 + v * w3;
+        s0 = s1;
+        s1 = s2;
+        s2 = v;
+        float y = sum * q4_sigmoid(sum);
+        if (is_qk) {
+            const float ss = block_sum_128(y * y, part);
+            y = y / sqrtf(ss + eps);
+            if (is_q) y *= q_scale;
+        }
+        qkv_out[(size_t) t * (size_t) conv_dim + (size_t) c] = y;
+    }
+}
+
+template <int PER>
+__global__ void __launch_bounds__(128)
+q4_gdn_state_reg_segs_ro_kernel(const float* __restrict__ qkv, const float* __restrict__ decay,
+                                const float* __restrict__ share, const Q4GdnSegs segs, float* __restrict__ out,
+                                int dim, int n_head, int k_heads) {
+    pdl_trigger();
+    pdl_wait();
+    const int sg = (int) blockIdx.y;
+    const int r0 = segs.first[sg];
+    const int m = segs.rows[sg];
+    const int per_head = dim / int(blockDim.x / WARP);
+    const int h = (int) blockIdx.x / per_head, hk = h % k_heads;
+    const int j = ((int) blockIdx.x % per_head) * int(blockDim.x / WARP) + int(threadIdx.x / WARP);
+    const int lane = (int) threadIdx.x & (WARP - 1);
+    if (j >= dim) return;
+    const size_t keys = (size_t) dim * (size_t) k_heads;
+    const size_t d_inner = (size_t) dim * (size_t) n_head;
+    const size_t row_n = 2 * keys + d_inner;
+    const size_t mine = ((size_t) h * (size_t) dim + (size_t) j) * (size_t) dim;
+    const float* col = segs.state[sg] + mine;
+    float c[PER];
+#pragma unroll
+    for (int k = 0; k < PER; ++k) c[k] = col[lane + k * WARP];
+
+    float qa[PER], ka[PER], va = 0.0f, da = 0.0f, sa = 0.0f;
+    auto fetch = [&](int row, float* q, float* kk, float& v, float& dc, float& sh) {
+        const float* x = qkv + (size_t) row * row_n;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) {
+            q[k] = x[(size_t) hk * (size_t) dim + lane + k * WARP];
+            kk[k] = x[keys + (size_t) hk * (size_t) dim + lane + k * WARP];
+        }
+        v = x[2 * keys + (size_t) h * (size_t) dim + j];
+        dc = decay[(size_t) row * (size_t) n_head + h];
+        sh = share[(size_t) row * (size_t) n_head + h];
+    };
+    if (m > 0) fetch(r0, qa, ka, va, da, sa);
+    for (int lt = 0; lt < m; ++lt) {
+        float qb[PER], kb[PER], vb = 0.0f, db = 0.0f, sb = 0.0f;
+        if (lt + 1 < m) fetch(r0 + lt + 1, qb, kb, vb, db, sb);
+        float sk = 0.0f;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) sk = fmaf(da * c[k], ka[k], sk);
+        sk = warp_sum(sk);
+        const float delta = (va - sk) * sa;
+        float o = 0.0f;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) {
+            const float nv = fmaf(da, c[k], ka[k] * delta);
+            c[k] = nv;
+            o = fmaf(nv, qa[k], o);
+        }
+        o = warp_sum(o);
+        if (lane == 0) out[(size_t) (r0 + lt) * d_inner + (size_t) h * (size_t) dim + j] = o;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) qa[k] = qb[k], ka[k] = kb[k];
+        va = vb;
+        da = db;
+        sa = sb;
+    }
+}
+
+template <int PER>
+__global__ void __launch_bounds__(128)
+q4_gdn_commit_segs_all_layers_kernel(const Q4BatchGdnRoLayer* __restrict__ layers, const Q4BatchCommitSegs segs,
+                                     int dim, int n_head, int k_heads, int state_blocks) {
+    const int sg = (int) blockIdx.z;
+    const int n_keep = segs.keep[sg];
+    if (n_keep <= 0) return;
+    const int r0 = segs.first[sg];
+    const Q4BatchGdnRoLayer info = layers[blockIdx.y];
+    float* const sbase = segs.state_base[sg];
+    const int bx = (int) blockIdx.x;
+    if (bx >= state_blocks) {
+        const int conv_heads = 2 * k_heads + n_head;
+        const int conv_dim = conv_heads * dim;
+        const int cb = bx - state_blocks;
+        if (cb >= conv_heads) return;
+        const int c = cb * dim + (int) threadIdx.x;
+        float* st = sbase + info.past_off + (size_t) c * 3;
+        float s0 = st[0], s1 = st[1], s2 = st[2];
+        for (int step = 0; step < n_keep; ++step) {
+            const float v = info.raw_qkv[(size_t) (r0 + step) * (size_t) conv_dim + (size_t) c];
+            s0 = s1;
+            s1 = s2;
+            s2 = v;
+        }
+        st[0] = s0;
+        st[1] = s1;
+        st[2] = s2;
+        return;
+    }
+    const int per_head = dim / int(blockDim.x / WARP);
+    const int h = bx / per_head, hk = h % k_heads;
+    const int j = (bx % per_head) * int(blockDim.x / WARP) + int(threadIdx.x / WARP);
+    const int lane = (int) threadIdx.x & (WARP - 1);
+    if (j >= dim) return;
+    const size_t keys = (size_t) dim * (size_t) k_heads;
+    const size_t d_inner = (size_t) dim * (size_t) n_head;
+    const size_t row_n = 2 * keys + d_inner;
+    const size_t mine = ((size_t) h * (size_t) dim + (size_t) j) * (size_t) dim;
+    float* col = sbase + info.state_off + mine;
+    float c[PER];
+#pragma unroll
+    for (int k = 0; k < PER; ++k) c[k] = col[lane + k * WARP];
+
+    for (int step = 0; step < n_keep; ++step) {
+        const int row = r0 + step;
+        const float* x = info.qkv + (size_t) row * row_n;
+        float ka[PER];
+#pragma unroll
+        for (int k = 0; k < PER; ++k) ka[k] = x[keys + (size_t) hk * (size_t) dim + lane + k * WARP];
+        const float va = x[2 * keys + (size_t) h * (size_t) dim + j];
+        const float da = info.alpha[(size_t) row * (size_t) n_head + h];
+        const float sa = info.beta[(size_t) row * (size_t) n_head + h];
+        float sk = 0.0f;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) sk = fmaf(da * c[k], ka[k], sk);
+        sk = warp_sum(sk);
+        const float delta = (va - sk) * sa;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) c[k] = fmaf(da, c[k], ka[k] * delta);
+    }
+#pragma unroll
+    for (int k = 0; k < PER; ++k) col[lane + k * WARP] = c[k];
+}
+
+__global__ void __launch_bounds__(256)
+q4_ple_conv_res_segs_ro_kernel(const float* __restrict__ conv_in, const float* __restrict__ gated,
+                               const float* __restrict__ w_conv, const SeqStates seqs,
+                               float* __restrict__ ro_in, float* __restrict__ hidden,
+                               int channels, int conv_k, int dil) {
+    const int c = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
+    const int sg = (int) blockIdx.y;
+    if (c >= channels || sg >= seqs.n) return;
+    const int hlen = (conv_k - 1) * dil;
+    float h[16];
+    const float* hc_ptr = seqs.state[sg] + (size_t) c * hlen;
+    for (int r = 0; r < hlen; ++r) h[r] = hc_ptr[r];
+
+    const float* wc = w_conv + (size_t) c * conv_k;
+    const int r0 = seqs.first[sg];
+    const int m = seqs.rows[sg];
+    for (int lt = 0; lt < m; ++lt) {
+        const size_t idx = (size_t) (r0 + lt) * (size_t) channels + (size_t) c;
+        const float x_cur = conv_in[idx];
+        ro_in[idx] = x_cur;
+        float sum = 0.0f;
+        for (int k = 0; k < conv_k - 1; ++k) sum = fmaf(h[k * dil], wc[k], sum);
+        sum = fmaf(x_cur, wc[conv_k - 1], sum);
+        const float act = sum * q4_sigmoid(sum);
+        hidden[idx] += gated[idx] + act;
+        for (int r = 0; r < hlen - 1; ++r) h[r] = h[r + 1];
+        h[hlen - 1] = x_cur;
+    }
+}
+
+__global__ void __launch_bounds__(256)
+q4_ple_hist_commit_segs_kernel(const float* __restrict__ ro_in, size_t ple_hist_off, const Q4BatchCommitSegs segs,
+                               int channels, int hlen) {
+    const int c = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
+    const int sg = (int) blockIdx.y;
+    if (c >= channels || sg >= segs.n_segs) return;
+    const int n_keep = segs.keep[sg];
+    if (n_keep <= 0) return;
+    const int r0 = segs.first[sg];
+    float h[16];
+    float* hc_ptr = segs.state_base[sg] + ple_hist_off + (size_t) c * hlen;
+    for (int r = 0; r < hlen; ++r) h[r] = hc_ptr[r];
+    for (int step = 0; step < n_keep; ++step) {
+        for (int r = 0; r < hlen - 1; ++r) h[r] = h[r + 1];
+        h[hlen - 1] = ro_in[(size_t) (r0 + step) * (size_t) channels + (size_t) c];
+    }
+    for (int r = 0; r < hlen; ++r) hc_ptr[r] = h[r];
+}
+
+__global__ void __launch_bounds__(256)
+q4_gather_batch_df2_taps_kernel(const float* __restrict__ step_taps, float* __restrict__ dst_taps,
+                                Q4TapGatherMap map, int tap_floats) {
+    const int dst_r = (int) blockIdx.x;
+    if (dst_r >= map.n_rows) return;
+    const int src_r = map.src_row[dst_r];
+    const float* src = step_taps + (size_t) src_r * (size_t) tap_floats;
+    float* dst = dst_taps + (size_t) dst_r * (size_t) tap_floats;
+    for (int i = (int) threadIdx.x; i < tap_floats; i += (int) blockDim.x) dst[i] = src[i];
+}
+
+}  // namespace
+
+void q4_gdn_decode_fused_seqs_ro(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
+                                 const Q4GdnSegs& segs, float* ro_raw_qkv, float* ro_qkv, float* ro_alpha,
+                                 float* ro_beta, const float* dt, const float* a, const float* o_norm,
+                                 float* out, void* out_xq, int s_dim, int v_heads, int k_heads, int total_rows,
+                                 float eps, void* stream) {
+    if (total_rows <= 0 || segs.n_segs <= 0) return;
+    if (s_dim != 128 || segs.n_segs > Q4GdnSegs::kMax)
+        throw std::invalid_argument("q4_gdn_decode_fused_seqs_ro: requires s_dim == 128 and n_segs <= 32");
+    const int conv_heads = 2 * k_heads + v_heads;
+    const int conv_dim = conv_heads * s_dim;
+
+    launch_pdl(q4_gdn_conv_l2_gates_segs_ro_kernel, dim3(conv_heads + 1, segs.n_segs), dim3(s_dim), 0, cs(stream),
+               qkv_gate, beta_alpha, conv_w, segs, ro_raw_qkv, ro_qkv, ro_alpha, ro_beta, dt, a,
+               s_dim, k_heads, v_heads, eps);
+    launched("q4_gdn_conv_l2_gates_segs_ro");
+
+    const int columns = std::min(s_dim, 128 / WARP);
+    const int blocks = v_heads * ((s_dim + columns - 1) / columns);
+    const int threads = columns * WARP;
+    launch_pdl(q4_gdn_state_reg_segs_ro_kernel<4>, dim3(blocks, segs.n_segs), dim3(threads), 0, cs(stream),
+               ro_qkv, ro_alpha, ro_beta, segs, out, s_dim, v_heads, k_heads);
+    launched("q4_gdn_state_reg_segs_ro");
+
+    if (out_xq)
+        launch_pdl(q4_gdn_out_sigmoid_quant_kernel<true>, dim3(total_rows * v_heads), dim3(s_dim), 0, cs(stream),
+                   out, qkv_gate, o_norm, (QB*) out_xq, s_dim, v_heads, conv_dim, eps);
+    else
+        launch_pdl(q4_gdn_out_sigmoid_quant_kernel<false>, dim3(total_rows * v_heads), dim3(s_dim), 0, cs(stream),
+                   out, qkv_gate, o_norm, (QB*) nullptr, s_dim, v_heads, conv_dim, eps);
+    launched("q4_gdn_out_sigmoid_quant_seqs_ro");
+}
+
+void q4_gdn_commit_segs_all_layers(const Q4BatchGdnRoLayer* d_layers, int n_layers, const Q4BatchCommitSegs& segs,
+                                   int s_dim, int v_heads, int k_heads, void* stream) {
+    if (n_layers <= 0 || segs.n_segs <= 0) return;
+    if (s_dim != 128 || segs.n_segs > Q4BatchCommitSegs::kMax)
+        throw std::invalid_argument("q4_gdn_commit_segs_all_layers: requires s_dim == 128 and n_segs <= 32");
+    const int columns = std::min(s_dim, 128 / WARP);
+    const int state_blocks = v_heads * ((s_dim + columns - 1) / columns);
+    const int conv_heads = 2 * k_heads + v_heads;
+    const int threads = columns * WARP;
+    q4_gdn_commit_segs_all_layers_kernel<4><<<dim3((unsigned) (state_blocks + conv_heads), (unsigned) n_layers,
+                                                   (unsigned) segs.n_segs),
+                                              dim3((unsigned) threads), 0, cs(stream)>>>(
+        d_layers, segs, s_dim, v_heads, k_heads, state_blocks);
+    launched("q4_gdn_commit_segs_all_layers");
+}
+
+void q4_ple_conv_res_segs_ro(const float* conv_in, const float* gated, const float* w_conv, const SeqStates& seqs,
+                             float* ro_in, float* hidden, int channels, int conv_k, int dil, void* stream) {
+    if (seqs.n <= 0 || channels <= 0) return;
+    const int hlen = (conv_k - 1) * dil;
+    if (hlen <= 0 || hlen > 16)
+        throw std::invalid_argument("q4_ple_conv_res_segs_ro: hist_len must be 1..16");
+    q4_ple_conv_res_segs_ro_kernel<<<dim3(grid_div(channels, 256), (unsigned) seqs.n), 256, 0, cs(stream)>>>(
+        conv_in, gated, w_conv, seqs, ro_in, hidden, channels, conv_k, dil);
+    launched("q4_ple_conv_res_segs_ro");
+}
+
+void q4_ple_hist_commit_segs(const float* ro_in, size_t ple_hist_off, const Q4BatchCommitSegs& segs,
+                             int channels, int conv_k, int dil, void* stream) {
+    if (segs.n_segs <= 0 || channels <= 0) return;
+    const int hlen = (conv_k - 1) * dil;
+    if (hlen <= 0 || hlen > 16)
+        throw std::invalid_argument("q4_ple_hist_commit_segs: hist_len must be 1..16");
+    q4_ple_hist_commit_segs_kernel<<<dim3(grid_div(channels, 256), (unsigned) segs.n_segs), 256, 0, cs(stream)>>>(
+        ro_in, ple_hist_off, segs, channels, hlen);
+    launched("q4_ple_hist_commit_segs");
+}
+
+void q4_gather_batch_df2_taps(const float* step_taps, float* dst_taps, const Q4TapGatherMap& map,
+                              int tap_floats, void* stream) {
+    if (map.n_rows <= 0 || tap_floats <= 0) return;
+    q4_gather_batch_df2_taps_kernel<<<(unsigned) map.n_rows, 256, 0, cs(stream)>>>(
+        step_taps, dst_taps, map, tap_floats);
+    launched("q4_gather_batch_df2_taps");
 }
 
 bool q4_seg_attend_generic(const float* q, const QsaSegSlot* d_slots, QsaSegRowMap row_map,
