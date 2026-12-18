@@ -105,6 +105,9 @@ class TestWorkerResultValidation(unittest.TestCase):
                 "expected_failures": 0,
                 "unexpected_successes": 0,
                 "was_successful": True,
+                "passed_test_ids": ["test_a.Case.test_ok"],
+                "failed_test_ids": [],
+                "retryable_failures": False,
             }
 
             # Mismatched module name
@@ -119,11 +122,15 @@ class TestWorkerResultValidation(unittest.TestCase):
             self.assertIsNone(data)
             self.assertIn("imported", err)
 
-            # Boolean where int is required, negative int, non-bool was_successful
+            # Invalid field types / values
             for bad_patch in (
                 {"tests_run": True},
                 {"skipped": -1},
                 {"was_successful": 1},
+                {"retryable_failures": 1},
+                {"passed_test_ids": "not-a-list"},
+                {"passed_test_ids": [""]},
+                {"failed_test_ids": [123]},
             ):
                 _write(res_path, json.dumps({**base, **bad_patch}))
                 data, err = RUP._load_worker_result(res_path, "test_a", expected)
@@ -907,6 +914,337 @@ class NestedOutputCase(unittest.TestCase):
             self.assertEqual(report["tests_run"], 1)
             self.assertEqual(report["skipped"], 0)
 
+    def test_retry_flakes_disabled_by_default_never_retries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            counter = root / "count.txt"
+            report_path = root / "report.json"
+            _write(
+                root / "test_transient.py",
+                f"""from pathlib import Path
+import unittest
+
+COUNTER = Path({str(counter)!r})
+
+class TransientCase(unittest.TestCase):
+    def test_flips_on_second_run(self):
+        n = int(COUNTER.read_text(encoding="utf-8")) if COUNTER.exists() else 0
+        n += 1
+        COUNTER.write_text(str(n), encoding="utf-8")
+        if n == 1:
+            self.fail("transient first-run failure")
+""",
+            )
+            proc = _run_runner("--start-dir", str(root), "--jobs", "1", "--json", str(report_path))
+            self.assertEqual(proc.returncode, 1)
+            self.assertEqual(int(counter.read_text(encoding="utf-8")), 1)
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertFalse(report["passed"])
+            self.assertEqual(report["flaky"], [])
+
+    def test_retry_flakes_recovers_transient_failure_without_inflating_counts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            steady_counter = root / "steady.txt"
+            flaky_counter = root / "flaky.txt"
+            report_path = root / "report.json"
+            _write(
+                root / "test_flaky.py",
+                f"""from pathlib import Path
+import unittest
+
+STEADY = Path({str(steady_counter)!r})
+FLAKY = Path({str(flaky_counter)!r})
+
+def _bump(path: Path) -> int:
+    n = int(path.read_text(encoding="utf-8")) if path.exists() else 0
+    n += 1
+    path.write_text(str(n), encoding="utf-8")
+    return n
+
+class FlakyCase(unittest.TestCase):
+    def test_steady_pass(self):
+        _bump(STEADY)
+        self.assertTrue(True)
+
+    @unittest.skip("always skipped")
+    def test_skipped(self):
+        self.fail("should never run")
+
+    def test_flaky_once(self):
+        if _bump(FLAKY) == 1:
+            self.fail("transient failure on parallel pass")
+""",
+            )
+
+            env_local = dict(os.environ)
+            env_local.pop("GITHUB_ACTIONS", None)
+            proc = _run_runner(
+                "--start-dir",
+                str(root),
+                "--jobs",
+                "2",
+                "--retry-flakes",
+                "1",
+                "--json",
+                str(report_path),
+                env=env_local,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertEqual(int(steady_counter.read_text(encoding="utf-8")), 1)
+            self.assertEqual(int(flaky_counter.read_text(encoding="utf-8")), 2)
+
+            expected_tid = "test_flaky.FlakyCase.test_flaky_once"
+            self.assertIn("FLAKY (passed on serial retry):", proc.stdout)
+            self.assertIn(f"  {expected_tid}", proc.stdout)
+            self.assertNotIn("::warning title=Flaky test retried::", proc.stdout)
+            self.assertIn("Ran 3 tests across 1 files in ", proc.stdout)
+            self.assertIn("OK (skipped=1)", proc.stdout)
+
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertTrue(report["passed"])
+            self.assertEqual(report["tests_run"], 3)
+            self.assertEqual(report["skipped"], 1)
+            self.assertEqual(report["flaky"], [expected_tid])
+            self.assertEqual(report["results"][0]["flaky"], [expected_tid])
+
+            # With GITHUB_ACTIONS=true, workflow warning annotation must be emitted.
+            steady_counter.unlink()
+            flaky_counter.unlink()
+            env_gha = dict(os.environ, GITHUB_ACTIONS="true")
+            proc_gha = _run_runner(
+                "--start-dir",
+                str(root),
+                "--jobs",
+                "2",
+                "--retry-flakes",
+                "1",
+                env=env_gha,
+            )
+            self.assertEqual(proc_gha.returncode, 0, proc_gha.stdout + proc_gha.stderr)
+            self.assertIn(
+                f"::warning title=Flaky test retried::{expected_tid} passed on serial retry",
+                proc_gha.stdout,
+            )
+
+    def test_retry_flakes_deterministic_failure_stays_failed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            counter = root / "count.txt"
+            report_path = root / "report.json"
+            _write(
+                root / "test_always_fail.py",
+                f"""from pathlib import Path
+import unittest
+
+COUNTER = Path({str(counter)!r})
+
+class AlwaysFailCase(unittest.TestCase):
+    def test_broken(self):
+        n = int(COUNTER.read_text(encoding="utf-8")) if COUNTER.exists() else 0
+        COUNTER.write_text(str(n + 1), encoding="utf-8")
+        self.fail("deterministic failure")
+""",
+            )
+            proc = _run_runner(
+                "--start-dir",
+                str(root),
+                "--jobs",
+                "1",
+                "--retry-flakes",
+                "1",
+                "--json",
+                str(report_path),
+            )
+            self.assertEqual(proc.returncode, 1)
+            self.assertEqual(int(counter.read_text(encoding="utf-8")), 2)
+            self.assertIn("serial retry attempt 1/1", proc.stdout)
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertFalse(report["passed"])
+            self.assertEqual(report["flaky"], [])
+
+    def test_retry_flakes_exceeding_max_failed_skips_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            counter_a = root / "a.txt"
+            counter_b = root / "b.txt"
+            report_path = root / "report.json"
+            _write(
+                root / "test_two_flakes.py",
+                f"""from pathlib import Path
+import unittest
+
+def _bump(path: Path) -> int:
+    n = int(path.read_text(encoding="utf-8")) if path.exists() else 0
+    n += 1
+    path.write_text(str(n), encoding="utf-8")
+    return n
+
+class TwoFlakesCase(unittest.TestCase):
+    def test_a(self):
+        if _bump(Path({str(counter_a)!r})) == 1:
+            self.fail("fail a")
+
+    def test_b(self):
+        if _bump(Path({str(counter_b)!r})) == 1:
+            self.fail("fail b")
+""",
+            )
+            proc = _run_runner(
+                "--start-dir",
+                str(root),
+                "--jobs",
+                "1",
+                "--retry-flakes",
+                "1",
+                "--retry-flakes-max-failed",
+                "1",
+                "--json",
+                str(report_path),
+            )
+            self.assertEqual(proc.returncode, 1)
+            self.assertEqual(int(counter_a.read_text(encoding="utf-8")), 1)
+            self.assertEqual(int(counter_b.read_text(encoding="utf-8")), 1)
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertFalse(report["passed"])
+            self.assertEqual(report["flaky"], [])
+
+    def test_retry_flakes_test_becoming_skipped_on_retry_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            counter = root / "count.txt"
+            report_path = root / "report.json"
+            _write(
+                root / "test_skip_on_retry.py",
+                f"""from pathlib import Path
+import unittest
+
+COUNTER = Path({str(counter)!r})
+
+class SkipOnRetryCase(unittest.TestCase):
+    def test_turns_into_skip(self):
+        n = int(COUNTER.read_text(encoding="utf-8")) if COUNTER.exists() else 0
+        n += 1
+        COUNTER.write_text(str(n), encoding="utf-8")
+        if n == 1:
+            self.fail("failed first time")
+        self.skipTest("skipped on retry must not count as recovered")
+""",
+            )
+            proc = _run_runner(
+                "--start-dir",
+                str(root),
+                "--jobs",
+                "1",
+                "--retry-flakes",
+                "2",
+                "--json",
+                str(report_path),
+            )
+            self.assertEqual(proc.returncode, 1)
+            # Must abort immediately after the first retry skips (never loop to retry 2).
+            self.assertEqual(int(counter.read_text(encoding="utf-8")), 2)
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertFalse(report["passed"])
+            self.assertEqual(report["flaky"], [])
+
+    def test_retry_flakes_never_retries_non_retryable_failures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cases = [
+                (
+                    "hard_crash",
+                    "test_crash.py",
+                    """from pathlib import Path
+import os, unittest
+
+COUNTER = Path({counter!r})
+
+class CrashCase(unittest.TestCase):
+    def test_boom(self):
+        n = int(COUNTER.read_text(encoding="utf-8")) if COUNTER.exists() else 0
+        COUNTER.write_text(str(n + 1), encoding="utf-8")
+        os._exit(2)
+""",
+                    "30",
+                ),
+                (
+                    "import_error",
+                    "test_import_err.py",
+                    """from pathlib import Path
+
+COUNTER = Path({counter!r})
+n = int(COUNTER.read_text(encoding="utf-8")) if COUNTER.exists() else 0
+COUNTER.write_text(str(n + 1), encoding="utf-8")
+import definitely_missing_module_retry_guard_12345
+""",
+                    "30",
+                ),
+                (
+                    "timeout",
+                    "test_timeout_err.py",
+                    """from pathlib import Path
+import time, unittest
+
+COUNTER = Path({counter!r})
+
+class TimeoutCase(unittest.TestCase):
+    def test_hang(self):
+        n = int(COUNTER.read_text(encoding="utf-8")) if COUNTER.exists() else 0
+        COUNTER.write_text(str(n + 1), encoding="utf-8")
+        time.sleep(30)
+""",
+                    "1.5",
+                ),
+                (
+                    "setup_class_error",
+                    "test_setup_class.py",
+                    """from pathlib import Path
+import unittest
+
+COUNTER = Path({counter!r})
+
+class BadSetupClassCase(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        n = int(COUNTER.read_text(encoding="utf-8")) if COUNTER.exists() else 0
+        COUNTER.write_text(str(n + 1), encoding="utf-8")
+        raise RuntimeError("setUpClass boom")
+
+    def test_never_runs(self):
+        self.assertTrue(True)
+""",
+                    "30",
+                ),
+            ]
+            for label, filename, body, timeout_arg in cases:
+                with self.subTest(kind=label):
+                    case_dir = root / label
+                    counter = root / f"{label}.count"
+                    report_path = root / f"{label}.json"
+                    _write(case_dir / filename, body.format(counter=str(counter)))
+                    proc = _run_runner(
+                        "--start-dir",
+                        str(case_dir),
+                        "--jobs",
+                        "1",
+                        "--timeout",
+                        timeout_arg,
+                        "--retry-flakes",
+                        "1",
+                        "--json",
+                        str(report_path),
+                    )
+                    self.assertEqual(proc.returncode, 1)
+                    self.assertEqual(
+                        int(counter.read_text(encoding="utf-8")),
+                        1,
+                        f"{label} should never have been retried",
+                    )
+                    report = json.loads(report_path.read_text(encoding="utf-8"))
+                    self.assertFalse(report["passed"])
+                    self.assertEqual(report["flaky"], [])
+
     def test_invalid_cli_arguments_exit_2(self):
         with tempfile.TemporaryDirectory() as tmp:
             for bad_args in (
@@ -915,6 +1253,9 @@ class NestedOutputCase(unittest.TestCase):
                 ("--start-dir", tmp, "--jobs", "-2"),
                 ("--start-dir", tmp, "--timeout", "0"),
                 ("--start-dir", tmp, "--timeout", "-1.5"),
+                ("--start-dir", tmp, "--retry-flakes", "-1"),
+                ("--start-dir", tmp, "--retry-flakes-max-failed", "0"),
+                ("--start-dir", tmp, "--retry-flakes-max-failed", "-3"),
             ):
                 with self.subTest(bad_args=bad_args):
                     proc = _run_runner(*bad_args)

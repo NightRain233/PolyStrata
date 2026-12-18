@@ -4,7 +4,8 @@
 Discovers test modules matching `unittest discover -s <start_dir> -t <top_level_dir> -p <pattern>`,
 schedules them in longest-processing-time (LPT) file-size order across a worker pool, enforces
 per-file isolation (dedicated worker temp directory, exact module.__file__ verification, structured
-JSON worker results, and process-group timeout cleanup), and fails closed unless every file exits 0
+JSON worker results, and process-group timeout cleanup), optionally retries a bounded set of
+retryable test failures serially (`--retry-flakes`), and fails closed unless every file exits 0
 with a valid passing result and at least one test ran across the suite.
 """
 
@@ -12,7 +13,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import fnmatch
 import importlib
 import importlib.util
@@ -55,6 +56,15 @@ class FileResult:
     reason: str
     duration_s: float
     output: str
+    failures: int = 0
+    errors: int = 0
+    expected_failures: int = 0
+    unexpected_successes: int = 0
+    passed_test_ids: tuple[str, ...] = ()
+    failed_test_ids: tuple[str, ...] = ()
+    retryable_failures: bool = False
+    valid_worker_result: bool = False
+    flaky: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -69,7 +79,24 @@ class FileResult:
             "status": self.status,
             "reason": self.reason,
             "duration_s": round(self.duration_s, 3),
+            "flaky": list(self.flaky),
         }
+
+
+class _TrackingTextTestResult(unittest.TextTestResult):
+    """TextTestResult that records every passing test ID."""
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        super().__init__(*args, **kwargs)
+        self.passed_ids: list[str] = []
+
+    def addSuccess(self, test: unittest.TestCase) -> None:
+        super().addSuccess(test)
+        self.passed_ids.append(test.id())
+
+    def addExpectedFailure(self, test: unittest.TestCase, err: object) -> None:
+        super().addExpectedFailure(test, err)
+        self.passed_ids.append(test.id())
 
 
 def default_jobs() -> int:
@@ -179,6 +206,19 @@ def _norm_resolved_path(path: Path | str) -> str:
     return os.path.normcase(str(Path(path).resolve()))
 
 
+def _is_retryable_test_case(test: object, module_name: str) -> bool:
+    if not isinstance(test, unittest.TestCase):
+        return False
+    if type(test).__name__ in ("_ErrorHolder", "_SubTest"):
+        return False
+    tid = test.id()
+    prefix = f"{module_name}."
+    if not tid.startswith(prefix):
+        return False
+    rel_parts = tid[len(prefix) :].split(".")
+    return len(rel_parts) >= 2 and all(part.isidentifier() for part in rel_parts)
+
+
 def _write_worker_result(path: Path, payload: dict[str, object]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}")
@@ -193,8 +233,44 @@ def _run_worker(
     expected_file: Path,
     top_level_dir: Path,
     result_path: Path,
+    selected_tests_json: str | None = None,
 ) -> int:
     """Execute one test module inside the worker subprocess and write structured JSON results."""
+    selected_rel_names: list[str] | None = None
+    if selected_tests_json is not None:
+        try:
+            raw_ids = json.loads(selected_tests_json)
+        except json.JSONDecodeError as exc:
+            print(f"ERROR: invalid --_worker-tests JSON: {exc}", file=sys.stderr, flush=True)
+            return 1
+        if (
+            not isinstance(raw_ids, list)
+            or not raw_ids
+            or not all(type(tid) is str and tid for tid in raw_ids)
+        ):
+            print(
+                "ERROR: --_worker-tests must be a non-empty JSON list of test IDs",
+                file=sys.stderr,
+                flush=True,
+            )
+            return 1
+        prefix = f"{module_name}."
+        selected_rel_names = []
+        for tid in raw_ids:
+            if not tid.startswith(prefix):
+                print(
+                    f"ERROR: test ID {tid!r} does not belong to module {module_name!r}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return 1
+            rel = tid[len(prefix) :]
+            rel_parts = rel.split(".")
+            if len(rel_parts) < 2 or not all(part.isidentifier() for part in rel_parts):
+                print(f"ERROR: invalid test ID {tid!r}", file=sys.stderr, flush=True)
+                return 1
+            selected_rel_names.append(rel)
+
     top_resolved = Path(top_level_dir).resolve()
     expected_resolved = Path(expected_file).resolve()
     script_dir = Path(__file__).resolve().parent
@@ -222,6 +298,9 @@ def _run_worker(
                 "expected_failures": 0,
                 "unexpected_successes": 0,
                 "was_successful": True,
+                "passed_test_ids": [],
+                "failed_test_ids": [],
+                "retryable_failures": False,
                 "module_skipped": str(exc),
             },
         )
@@ -256,9 +335,38 @@ def _run_worker(
         return 1
 
     loader = unittest.TestLoader()
-    suite = loader.loadTestsFromModule(mod)
-    runner = unittest.TextTestRunner(stream=sys.stderr, verbosity=1)
+    if selected_rel_names is not None:
+        try:
+            suite = loader.loadTestsFromNames(selected_rel_names, module=mod)
+        except BaseException:
+            traceback.print_exc(file=sys.stderr)
+            sys.stderr.flush()
+            return 1
+    else:
+        suite = loader.loadTestsFromModule(mod)
+
+    runner = unittest.TextTestRunner(
+        stream=sys.stderr,
+        verbosity=1,
+        resultclass=_TrackingTextTestResult,
+    )
     result = runner.run(suite)
+
+    failed_entries = (
+        [t for t, _ in result.failures]
+        + [t for t, _ in result.errors]
+        + list(result.unexpectedSuccesses)
+    )
+    failed_test_ids = list(dict.fromkeys(t.id() for t in failed_entries))
+    failed_id_set = set(failed_test_ids)
+    passed_test_ids = [
+        tid
+        for tid in dict.fromkeys(getattr(result, "passed_ids", ()))
+        if tid not in failed_id_set
+    ]
+    retryable_failures = bool(failed_entries) and all(
+        _is_retryable_test_case(t, module_name) for t in failed_entries
+    )
 
     was_successful = bool(result.wasSuccessful())
     _write_worker_result(
@@ -273,6 +381,9 @@ def _run_worker(
             "expected_failures": len(result.expectedFailures),
             "unexpected_successes": len(result.unexpectedSuccesses),
             "was_successful": was_successful,
+            "passed_test_ids": passed_test_ids,
+            "failed_test_ids": failed_test_ids,
+            "retryable_failures": retryable_failures,
         },
     )
     return 0 if was_successful else 1
@@ -310,8 +421,14 @@ def _load_worker_result(
         val = raw.get(key)
         if type(val) is not int or val < 0:
             return None, f"worker result has invalid {key!r}: {val!r}"
-    if type(raw.get("was_successful")) is not bool:
-        return None, f"worker result has invalid 'was_successful': {raw.get('was_successful')!r}"
+    for key in ("was_successful", "retryable_failures"):
+        val = raw.get(key)
+        if type(val) is not bool:
+            return None, f"worker result has invalid {key!r}: {val!r}"
+    for key in ("passed_test_ids", "failed_test_ids"):
+        val = raw.get(key)
+        if not isinstance(val, list) or not all(type(item) is str and item for item in val):
+            return None, f"worker result has invalid {key!r}: {val!r}"
     return raw, ""
 
 
@@ -382,8 +499,9 @@ def run_test_module(
     top_level_dir: Path,
     cwd: str,
     timeout: float,
+    selected_tests: list[str] | None = None,
 ) -> FileResult:
-    """Execute one discovered test module in an isolated child subprocess."""
+    """Execute one discovered test module (or selected test IDs) in an isolated subprocess."""
     started = time.monotonic()
     worker_tmpdir_obj = tempfile.TemporaryDirectory(
         prefix="unittest-worker-",
@@ -420,6 +538,9 @@ def run_test_module(
             "--_worker-result",
             str(result_file),
         ]
+        if selected_tests is not None:
+            cmd.extend(["--_worker-tests", json.dumps(selected_tests)])
+
         popen_kwargs: dict[str, object] = {
             "cwd": cwd,
             "env": env,
@@ -533,8 +654,12 @@ def run_test_module(
         skipped = int(data["skipped"])
         failures = int(data["failures"])
         errors = int(data["errors"])
+        expected_failures = int(data["expected_failures"])
         unexpected_successes = int(data["unexpected_successes"])
         was_successful = bool(data["was_successful"])
+        passed_test_ids = tuple(data["passed_test_ids"])
+        failed_test_ids = tuple(data["failed_test_ids"])
+        retryable_failures = bool(data["retryable_failures"])
         status = _format_worker_status(data)
 
         passed = (
@@ -546,7 +671,13 @@ def run_test_module(
         )
         if passed:
             reason = ""
-        elif returncode != 0 and was_successful and failures == 0 and errors == 0 and unexpected_successes == 0:
+        elif (
+            returncode != 0
+            and was_successful
+            and failures == 0
+            and errors == 0
+            and unexpected_successes == 0
+        ):
             reason = f"nonzero exit code {returncode} despite {status}"
         else:
             reason = status
@@ -564,10 +695,175 @@ def run_test_module(
             reason=reason,
             duration_s=elapsed,
             output=output,
+            failures=failures,
+            errors=errors,
+            expected_failures=expected_failures,
+            unexpected_successes=unexpected_successes,
+            passed_test_ids=passed_test_ids,
+            failed_test_ids=failed_test_ids,
+            retryable_failures=retryable_failures,
+            valid_worker_result=True,
         )
     finally:
         _cleanup_tempdir(worker_tmpdir_obj, worker_tmpdir)
         _cleanup_tempdir(result_tmpdir_obj, result_tmpdir)
+
+
+def _can_retry_failed_files(failed_files: list[FileResult], max_failed: int) -> bool:
+    """Fail-closed eligibility check before attempting bounded serial flake retries."""
+    if not failed_files:
+        return False
+    for res in failed_files:
+        if (
+            res.timed_out
+            or not res.valid_worker_result
+            or not res.retryable_failures
+            or not res.failed_test_ids
+            or res.returncode != 1
+        ):
+            return False
+    raw_failed = sum(r.failures + r.errors + r.unexpected_successes for r in failed_files)
+    unique_failed = {tid for r in failed_files for tid in r.failed_test_ids}
+    return 1 <= raw_failed <= max_failed and 1 <= len(unique_failed) <= max_failed
+
+
+def _retry_failed_files_serially(
+    results: list[FileResult],
+    *,
+    retry_flakes: int,
+    retry_flakes_max_failed: int,
+    top_level_dir: Path,
+    cwd: str,
+    timeout: float,
+) -> list[FileResult]:
+    """Serially retry a bounded set of retryable test failures; fail closed on any ambiguity."""
+    if retry_flakes <= 0:
+        return results
+    failed_files = [r for r in results if not r.passed]
+    if not _can_retry_failed_files(failed_files, retry_flakes_max_failed):
+        return results
+
+    updated: list[FileResult] = []
+    for res in results:
+        if res.passed:
+            updated.append(res)
+            continue
+
+        item = DiscoveredModule(module=res.module, path=res.path, size_bytes=res.size_bytes)
+        remaining = list(res.failed_test_ids)
+        recovered: list[str] = []
+        combined_output = res.output
+        total_duration = res.duration_s
+        final_res = res
+
+        for attempt in range(1, retry_flakes + 1):
+            retry = run_test_module(
+                item,
+                top_level_dir,
+                cwd,
+                timeout,
+                selected_tests=remaining,
+            )
+            total_duration += retry.duration_s
+            prefix_nl = "" if not combined_output or combined_output.endswith("\n") else "\n"
+            banner = f"--- serial retry attempt {attempt}/{retry_flakes} ({len(remaining)} test(s)) ---\n"
+            combined_output = (
+                f"{combined_output}{prefix_nl}{banner}"
+                f"{retry.output or '(no output captured)'}"
+            )
+
+            if retry.timed_out or not retry.valid_worker_result:
+                final_res = replace(
+                    res,
+                    duration_s=total_duration,
+                    output=combined_output,
+                    reason=f"{res.reason}; retry {attempt} failed: {retry.reason}",
+                )
+                break
+
+            remaining_set = set(remaining)
+            retry_failed_set = set(retry.failed_test_ids)
+            retry_passed_set = set(retry.passed_test_ids)
+            unexpected = [tid for tid in retry.failed_test_ids if tid not in remaining_set]
+            if unexpected:
+                final_res = replace(
+                    res,
+                    duration_s=total_duration,
+                    output=combined_output,
+                    reason=f"{res.reason}; unexpected failure on retry: {', '.join(unexpected)}",
+                )
+                break
+
+            newly_recovered = [
+                tid
+                for tid in remaining
+                if tid in retry_passed_set and tid not in retry_failed_set
+            ]
+            for tid in newly_recovered:
+                if tid not in recovered:
+                    recovered.append(tid)
+            newly_recovered_set = set(newly_recovered)
+            remaining = [tid for tid in remaining if tid not in newly_recovered_set]
+
+            if not remaining:
+                if retry.passed:
+                    status_data: dict[str, object] = {
+                        "failures": 0,
+                        "errors": 0,
+                        "skipped": res.skipped,
+                        "expected_failures": res.expected_failures,
+                        "unexpected_successes": 0,
+                        "was_successful": True,
+                    }
+                    final_res = FileResult(
+                        module=res.module,
+                        path=res.path,
+                        size_bytes=res.size_bytes,
+                        passed=True,
+                        returncode=0,
+                        timed_out=False,
+                        tests_run=res.tests_run,
+                        skipped=res.skipped,
+                        status=_format_worker_status(status_data),
+                        reason="",
+                        duration_s=total_duration,
+                        output=combined_output,
+                        failures=0,
+                        errors=0,
+                        expected_failures=res.expected_failures,
+                        unexpected_successes=0,
+                        passed_test_ids=tuple(dict.fromkeys((*res.passed_test_ids, *recovered))),
+                        failed_test_ids=(),
+                        retryable_failures=False,
+                        valid_worker_result=True,
+                        flaky=tuple(sorted(recovered)),
+                    )
+                else:
+                    final_res = replace(
+                        res,
+                        duration_s=total_duration,
+                        output=combined_output,
+                    )
+                break
+
+            # Still have unrecovered test(s): fail closed if retry did not end in a normal retryable failure
+            # (e.g. a failing test silently became skipped or dropped).
+            if retry.returncode != 1 or not retry.failed_test_ids or not retry.retryable_failures:
+                final_res = replace(
+                    res,
+                    duration_s=total_duration,
+                    output=combined_output,
+                )
+                break
+
+            final_res = replace(
+                res,
+                duration_s=total_duration,
+                output=combined_output,
+            )
+
+        updated.append(final_res)
+    return updated
 
 
 def build_report(
@@ -584,6 +880,7 @@ def build_report(
     files_failed = files_total - files_passed
     tests_run = sum(r.tests_run for r in ordered)
     skipped = sum(r.skipped for r in ordered)
+    flaky = sorted({tid for r in ordered for tid in r.flaky})
     suite_passed = files_total > 0 and files_failed == 0 and tests_run > 0
     return {
         "schema_version": 1,
@@ -598,6 +895,7 @@ def build_report(
         "skipped": skipped,
         "duration_s": round(duration_s, 3),
         "passed": suite_passed,
+        "flaky": flaky,
         "results": [r.to_dict() for r in ordered],
     }
 
@@ -643,6 +941,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="per-file timeout in seconds (default: 300.0)",
     )
     parser.add_argument(
+        "--retry-flakes",
+        type=int,
+        default=0,
+        help="serially retry up to N times when at most --retry-flakes-max-failed tests fail (default: 0)",
+    )
+    parser.add_argument(
+        "--retry-flakes-max-failed",
+        type=int,
+        default=3,
+        help="maximum failing tests eligible for --retry-flakes (default: 3)",
+    )
+    parser.add_argument(
         "--require-venv",
         action="store_true",
         help="fail fast if Python is not running inside a virtual environment",
@@ -666,6 +976,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--_worker-file", type=Path, default=None, help=argparse.SUPPRESS)
     parser.add_argument("--_worker-top-dir", type=Path, default=None, help=argparse.SUPPRESS)
     parser.add_argument("--_worker-result", type=Path, default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--_worker-tests", default=None, help=argparse.SUPPRESS)
     return parser
 
 
@@ -673,20 +984,21 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    worker_args = (
+    required_worker_args = (
         args._worker_module,
         args._worker_file,
         args._worker_top_dir,
         args._worker_result,
     )
-    if any(val is not None for val in worker_args):
-        if not all(val is not None for val in worker_args):
+    if any(val is not None for val in (*required_worker_args, args._worker_tests)):
+        if not all(val is not None for val in required_worker_args):
             parser.error("incomplete internal worker arguments")
         return _run_worker(
             module_name=args._worker_module,
             expected_file=args._worker_file,
             top_level_dir=args._worker_top_dir,
             result_path=args._worker_result,
+            selected_tests_json=args._worker_tests,
         )
 
     if args.start_dir is None:
@@ -695,6 +1007,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--jobs must be > 0")
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("--timeout must be a finite number > 0")
+    if args.retry_flakes < 0:
+        parser.error("--retry-flakes must be >= 0")
+    if args.retry_flakes_max_failed < 1:
+        parser.error("--retry-flakes-max-failed must be >= 1")
 
     isolation_error = check_isolation(args.require_venv, args.forbid_module)
     if isolation_error is not None:
@@ -745,8 +1061,18 @@ def main(argv: list[str] | None = None) -> int:
         for fut in concurrent.futures.as_completed(futures):
             results.append(fut.result())
 
-    elapsed = time.monotonic() - started
     results.sort(key=lambda r: r.module)
+    if args.retry_flakes > 0:
+        results = _retry_failed_files_serially(
+            results,
+            retry_flakes=args.retry_flakes,
+            retry_flakes_max_failed=args.retry_flakes_max_failed,
+            top_level_dir=top_level_dir,
+            cwd=cwd,
+            timeout=args.timeout,
+        )
+
+    elapsed = time.monotonic() - started
     report = build_report(
         start_dir=start_dir,
         pattern=args.pattern,
@@ -770,6 +1096,19 @@ def main(argv: list[str] | None = None) -> int:
                 print(res.output, end="" if res.output.endswith("\n") else "\n", flush=True)
             else:
                 print("(no output captured)", flush=True)
+
+    flaky = list(report["flaky"])
+    if flaky:
+        print("FLAKY (passed on serial retry):", flush=True)
+        for tid in flaky:
+            print(f"  {tid}", flush=True)
+        if os.environ.get("GITHUB_ACTIONS", "").lower() == "true":
+            for tid in flaky:
+                clean_tid = tid.replace("\r", " ").replace("\n", " ")
+                print(
+                    f"::warning title=Flaky test retried::{clean_tid} passed on serial retry",
+                    flush=True,
+                )
 
     files_total = int(report["files_total"])
     files_failed = int(report["files_failed"])

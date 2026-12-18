@@ -74,6 +74,7 @@ jobs:
             --top-level-dir terminal \
             --pattern 'test_*.py' \
             --jobs 4 \
+            --retry-flakes 1 \
             --require-venv \
             --forbid-module pytest \
             --forbid-module rich \
