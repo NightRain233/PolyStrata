@@ -23299,6 +23299,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_FLASH256_FAST",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/attention.cpp",
+     "line": 320,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "rollback",
+   "owner": "metal/poly",
+   "note": "Metal 4 MPP dim=256 batch FlashAttention mode: default auto selects zero-copy direct-device KV 32x64 (tgq on Apple10, dkv on non-Apple10) for FP16 ring==0 and TGSM 32x32 for Q8_0/ring>0; 0 rolls back to legacy Metal 3 poly_flash_256_mma; explicit modes: tgq|dkv|v1|v1a.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_FLASH256_MMA",
    "backends": [
     "metal"
