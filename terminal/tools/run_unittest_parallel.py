@@ -83,6 +83,21 @@ class FileResult:
         }
 
 
+def _safe_test_id(test: object) -> str:
+    """Return a test's dotted ID even if a TestCase shadows `self.id` with a data attribute."""
+    if isinstance(test, unittest.TestCase) and type(test).__name__ not in ("_ErrorHolder", "_SubTest"):
+        return unittest.TestCase.id(test)
+    id_attr = getattr(test, "id", None)
+    if callable(id_attr):
+        try:
+            res = id_attr()
+        except Exception:
+            res = None
+        if isinstance(res, str) and res:
+            return res
+    return str(test) or repr(test)
+
+
 class _TrackingTextTestResult(unittest.TextTestResult):
     """TextTestResult that records every passing test ID."""
 
@@ -92,11 +107,11 @@ class _TrackingTextTestResult(unittest.TextTestResult):
 
     def addSuccess(self, test: unittest.TestCase) -> None:
         super().addSuccess(test)
-        self.passed_ids.append(test.id())
+        self.passed_ids.append(_safe_test_id(test))
 
     def addExpectedFailure(self, test: unittest.TestCase, err: object) -> None:
         super().addExpectedFailure(test, err)
-        self.passed_ids.append(test.id())
+        self.passed_ids.append(_safe_test_id(test))
 
 
 def default_jobs() -> int:
@@ -211,7 +226,7 @@ def _is_retryable_test_case(test: object, module_name: str) -> bool:
         return False
     if type(test).__name__ in ("_ErrorHolder", "_SubTest"):
         return False
-    tid = test.id()
+    tid = _safe_test_id(test)
     prefix = f"{module_name}."
     if not tid.startswith(prefix):
         return False
@@ -357,7 +372,7 @@ def _run_worker(
         + [t for t, _ in result.errors]
         + list(result.unexpectedSuccesses)
     )
-    failed_test_ids = list(dict.fromkeys(t.id() for t in failed_entries))
+    failed_test_ids = list(dict.fromkeys(_safe_test_id(t) for t in failed_entries))
     failed_id_set = set(failed_test_ids)
     passed_test_ids = [
         tid

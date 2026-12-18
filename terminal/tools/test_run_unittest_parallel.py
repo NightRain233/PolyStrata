@@ -1245,6 +1245,78 @@ class BadSetupClassCase(unittest.TestCase):
                     self.assertFalse(report["passed"])
                     self.assertEqual(report["flaky"], [])
 
+    def test_shadowed_self_id_attribute_passes_and_retries_cleanly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pass_dir = root / "passing"
+            pass_file = _write(
+                pass_dir / "test_shadowed_pass.py",
+                """import unittest
+
+class ShadowedPassCase(unittest.TestCase):
+    def setUp(self):
+        self.id = {"tok": 0}
+
+    def test_ok(self):
+        self.assertEqual(self.id["tok"], 0)
+""",
+            )
+            discovered = RUP.DiscoveredModule(
+                module="test_shadowed_pass",
+                path=pass_file,
+                size_bytes=pass_file.stat().st_size,
+            )
+            pass_res = RUP.run_test_module(discovered, pass_dir.resolve(), str(root), 30.0)
+            self.assertTrue(pass_res.passed, pass_res.output)
+            self.assertEqual(
+                pass_res.passed_test_ids,
+                ("test_shadowed_pass.ShadowedPassCase.test_ok",),
+            )
+
+            retry_dir = root / "retry"
+            counter = root / "shadow_flaky.count"
+            report_path = root / "shadow_retry.json"
+            _write(
+                retry_dir / "test_shadowed_flaky.py",
+                f"""from pathlib import Path
+import unittest
+
+COUNTER = Path({str(counter)!r})
+
+class ShadowedFlakyCase(unittest.TestCase):
+    def setUp(self):
+        self.id = {{"tok": 0}}
+
+    def test_steady_ok(self):
+        self.assertEqual(self.id["tok"], 0)
+
+    def test_flaky_once(self):
+        n = int(COUNTER.read_text(encoding="utf-8")) if COUNTER.exists() else 0
+        n += 1
+        COUNTER.write_text(str(n), encoding="utf-8")
+        if n == 1:
+            self.fail("transient failure with shadowed self.id")
+""",
+            )
+            proc = _run_runner(
+                "--start-dir",
+                str(retry_dir),
+                "--jobs",
+                "1",
+                "--retry-flakes",
+                "1",
+                "--json",
+                str(report_path),
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertTrue(report["passed"])
+            self.assertEqual(report["tests_run"], 2)
+            self.assertEqual(
+                report["flaky"],
+                ["test_shadowed_flaky.ShadowedFlakyCase.test_flaky_once"],
+            )
+
     def test_invalid_cli_arguments_exit_2(self):
         with tempfile.TemporaryDirectory() as tmp:
             for bad_args in (
