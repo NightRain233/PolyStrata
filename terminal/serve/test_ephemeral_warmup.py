@@ -1543,6 +1543,11 @@ class EphemeralWarmupTests(unittest.TestCase):
         )
         svc.engine = eng_p16
 
+        with svc.try_use_loaded_model("x", require_transactional=True) as (acquired, reason):
+            self.assertIs(acquired, False)
+            self.assertEqual(reason, "unsupported")
+            self.assertEqual(svc.gate.users, 0, "ModelGate lease must be released before yielding unsupported skip")
+
         st_swap, body_swap = self._post(base, {
             "model": "x",
             "max_tokens": 1,

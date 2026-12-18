@@ -8863,7 +8863,7 @@ class Service:
             raise ClientGone() from None
 
     @contextlib.contextmanager
-    def try_use_loaded_model(self, name):
+    def try_use_loaded_model(self, name, *, require_transactional: bool = False):
         """Hold a non-blocking lease on the currently loaded model for an ephemeral cache warm-up.
 
         Never blocks, enqueues, starts an unloaded model, or triggers a switch_on_request switch.
@@ -8894,6 +8894,8 @@ class Service:
                 skip_reason = "unloaded"
             elif getattr(self.engine, "max_context", 0) <= 0 and getattr(self.engine, "known_ctx", 0) <= 0:
                 skip_reason = "busy"
+            elif require_transactional and not self._engine_supports_ephemeral_transactional():
+                skip_reason = "unsupported"
             else:
                 yield (True, None)
                 return
@@ -15092,13 +15094,10 @@ def make_handler(svc: Service):
                     self.cancel = threading.Event()
                     self._watch_client(self.cancel)
                     if ephemeral_pin is not None and ephemeral_pin["resident"] == "cache":
-                        _, skip_reason = self.held.enter_context(svc.try_use_loaded_model(req.get("model")))
-                        if (
-                            skip_reason is None
-                            and bool(ephemeral_pin.get("require_transactional"))
-                            and not svc._engine_supports_ephemeral_transactional()
-                        ):
-                            skip_reason = "unsupported"
+                        _, skip_reason = self.held.enter_context(svc.try_use_loaded_model(
+                            req.get("model"),
+                            require_transactional=bool(ephemeral_pin.get("require_transactional")),
+                        ))
                         if skip_reason is not None:
                             self._ephemeral_skip = (skip_reason, ephemeral_pin["name"])
                     else:
