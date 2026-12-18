@@ -1295,6 +1295,17 @@ int default_reserve_mib(size_t total_b, bool ram_tight) {
     return (int) std::clamp<size_t>(total_b >> 25, 256, 768);
 }
 
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+int wddm_small_gpu_auto_reserve_mib(int batch) {
+    const char* v = std::getenv("STRATA_POLY_WDDM_RESERVE_FLOOR_MIB");
+    if (v && *v) {
+        const int n = std::atoi(v);
+        if (n >= 128 && n <= 1024) return n;
+    }
+    return batch > 0 ? 512 : 384;
+}
+#endif
+
 #ifdef __linux__
 // A cgroup's memory limit is not in /proc/meminfo: a container, or a systemd scope, with one shows the host's RAM.
 // The room under the tightest limit on the way to the root: each limit less what its group holds that the kernel
@@ -5196,6 +5207,7 @@ void Engine::shrink_cache(size_t bytes) {
         if (was_all_cached && !all_cached()) {
             if (mmq_ && !h_stage_[0]) stage_pins();
             if (!swap_ && cached_ > 0 && opt_.expert_swaps > 0) start_swaps();
+            if (swap_ && cached_ > 0 && !all_cached()) start_async_ranker();
 #if !defined(STRATA_GPU_METAL)
             if (h_bell_ && bell_retain_ && started_all_cached_ && !bell_evict_logged_) {
                 bell_evict_logged_ = true;
@@ -6196,15 +6208,7 @@ void Engine::fill_expert_cache() {
     // On <= 10 GiB Windows WDDM GPUs (e.g. 8 GB RTX 5060 Laptop), enforce an auto reserve floor below DXGI budget.
     // Solo decode uses 384 MiB; concurrent --batch reserves 512 MiB so multi-slot KV + step graphs hold <= 6.9-7.1 GiB.
     if (post_cache_budget_ && opt_.vram_reserve_mib < 0 && expert_cap_ < 0 && wddm_small_gpu_) {
-        static const int wddm_env_floor = [] {
-            const char* v = std::getenv("STRATA_POLY_WDDM_RESERVE_FLOOR_MIB");
-            if (v && *v) {
-                const int n = std::atoi(v);
-                if (n >= 128 && n <= 1024) return n;
-            }
-            return -1;
-        }();
-        reserve_mib_ = wddm_env_floor > 0 ? wddm_env_floor : (opt_.batch > 0 ? 512 : 384);
+        reserve_mib_ = wddm_small_gpu_auto_reserve_mib(opt_.batch);
     }
 #endif
     size_t reserve = size_t(reserve_mib_) << 20;
@@ -6962,11 +6966,8 @@ void Engine::stage_pins() {
 
 // The thread and the stream that bring experts into the cache while an answer is written (follow()).
 void Engine::start_swaps() {
-    if (swap_ || cached_ == 0 || opt_.expert_swaps <= 0) return;
+    if (swap_ || cached_ == 0 || all_cached() || opt_.expert_swaps <= 0) return;
     OnCard here(device_, split_);
-#if defined(STRATA_GPU_METAL)
-    if (opt_.metal_balanced && all_cached()) return;
-#endif
     swap_ = std::make_unique<Swap[]>((size_t) opt_.expert_swaps);
     cudaStream_t up = nullptr;
     ck(cudaStreamCreateWithFlags(&up, cudaStreamNonBlocking), "cudaStreamCreate");
@@ -7386,6 +7387,138 @@ void Engine::resize_card_cache(int mib) {
         return;
     }
 #endif
+#if !defined(STRATA_GPU_METAL)
+    {
+#if !defined(STRATA_GPU_SYCL)
+        bool mxfp8_would_run = false;
+        if (moe_mxfp8::enabled() && moe_mxfp8::device_supported() && card_route_supported() &&
+            (n_embd_ % 128) == 0 && (n_ff_exp_ % 128) == 0 && !opt_.dump && !split_ && n_moe_ > 0) {
+            for (const Layer& L : layers_) {
+                if (L.moe && L.gu_type == 8u && L.u_type == 8u && L.d_type == 8u &&
+                    L.h_s_gate.empty() && L.h_s_up.empty() && L.h_s_down.empty()) {
+                    mxfp8_would_run = true;
+                    break;
+                }
+            }
+        }
+        const bool mxfp8_mode_changed = (mxfp8_experts_on_ != mxfp8_would_run);
+#else
+        constexpr bool mxfp8_mode_changed = false;
+#endif
+        if (exp_ != nullptr && all_cached() && !prompt_lent_ && !work_lent_ && !loan_ret_.active() &&
+            !swaps_in_flight() && refill_.empty() && !(stage_trims_ && stage_ && stage_full_ > stage_bytes_) &&
+            !mxfp8_mode_changed) {
+            const int asked_mib = mib < 0 ? asked_reserve_mib_ : mib;
+            size_t free_b = 0, total_b = 0;
+            ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+            int new_reserve_mib = asked_mib >= 0 ? std::max(asked_mib, 256) : default_reserve_mib(total_b, ram_tight_);
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+            if (post_cache_budget_ && asked_mib < 0 && expert_cap_ < 0 && total_b <= (size_t(10) << 30)) {
+                new_reserve_mib = wddm_small_gpu_auto_reserve_mib(opt_.batch);
+            }
+#endif
+            const VramBudgetSnapshot snap = query_vram_snapshot(0, /*force=*/true);
+            const uint64_t max_vram_bytes = max_vram_mib_to_bytes(opt_.max_vram_mib);
+            const bool over_max_vram = max_vram_bytes > 0 && engine_vram_used_bytes(&snap) > max_vram_bytes;
+            if (!over_max_vram) {
+                if (pool_on_ && vmm_ && pool_claimed_) {
+                    const auto refresh_pool_budget = [&]() {
+                        const size_t stage_slack = (size_t(opt_.stage_mib > 0 ? opt_.stage_mib : 128) + 8) << 20;
+                        const size_t pool_reserve =
+                            (stage_map_.base || !mmq_)
+                                ? 0
+                                : (stage_pool_bytes_ > 0 && stage_bytes_ > 0
+                                       ? std::min(stage_slack, up_to(stage_bytes_ + 256 + kTail, pg_))
+                                       : stage_slack);
+                        const size_t pool_total = arena_.mapped + vpool_bytes();
+                        budget_ = (pool_total > pool_reserve ? pool_total - pool_reserve : arena_.mapped) + other_rows();
+                        for (const Kv& k : kv_) budget_ += k.mapped;
+                        for (const Kv& k : kv_lazy_) budget_ += k.mapped;
+                    };
+                    const size_t target_reserve = size_t(new_reserve_mib) << 20;
+                    const size_t cap_total = stage_pool_bytes_ > 0 ? up_to(stage_pool_bytes_, pg_) : pool_cap_bytes_;
+                    const size_t held_total = pool_bytes_total();
+                    const size_t room_cap = cap_total > held_total ? cap_total - held_total : 0;
+                    const VpoolResizePlan plan =
+                        plan_vpool_resize(snap, vram_physical_, target_reserve, pg_, room_cap);
+                    if (plan.release_bytes > 0) {
+                        const size_t need_rel = (size_t) std::min<uint64_t>(plan.release_bytes, (uint64_t) SIZE_MAX);
+                        if (pg_ > 0 && vpool_bytes() >= up_to(need_rel, pg_)) {
+                            size_t rel = 0;
+                            vpool_release(need_rel, &rel);
+                            dxgi_reclaim_.note_reclaim(snap.dxgi_valid, snap.dxgi_usage_bytes, rel);
+                            const bool changed = (reserve_mib_ != new_reserve_mib) || (rel > 0);
+                            opt_.vram_reserve_mib = asked_mib;
+                            reserve_mib_ = new_reserve_mib;
+                            if (changed) {
+                                wddm_cliff_cap_ = 0;
+                                vram_limiter_.reset();
+                            }
+                            refresh_pool_budget();
+                            return;
+                        }
+                    } else {
+                        size_t claimed = 0;
+                        if (pg_ > 0 && plan.claim_cap_bytes >= pg_) {
+                            size_t add_cap = (size_t) std::min<uint64_t>(plan.claim_cap_bytes, (uint64_t) SIZE_MAX);
+                            if (max_vram_bytes > 0) {
+                                const uint64_t cap_headroom =
+                                    vram_saturating_sub(max_vram_bytes, engine_vram_used_bytes(&snap));
+                                add_cap = std::min<size_t>(
+                                    add_cap,
+                                    static_cast<size_t>(std::min<uint64_t>(cap_headroom, (uint64_t) SIZE_MAX)));
+                            }
+                            const size_t limit_pool = vpool_bytes() + add_cap;
+                            if (!vpool_claim_to_budget(target_reserve, limit_pool, claimed)) {
+                                const size_t before = vpool_.size();
+                                vpool_claim(add_cap);
+                                claimed = (vpool_.size() - before) * pg_;
+                            }
+                            dxgi_reclaim_.note_alloc(claimed);
+                        }
+                        const bool changed = (reserve_mib_ != new_reserve_mib) || (claimed > 0);
+                        opt_.vram_reserve_mib = asked_mib;
+                        reserve_mib_ = new_reserve_mib;
+                        if (changed) {
+                            wddm_cliff_cap_ = 0;
+                            vram_limiter_.reset();
+                        }
+                        refresh_pool_budget();
+                        return;
+                    }
+                } else {
+                    const size_t effective_reserve =
+                        (size_t(new_reserve_mib) << 20) + (expert_cap_ < 0 ? post_cache_vram_breakdown().total() : 0);
+                    size_t avail = (size_t) std::min<uint64_t>(snap.cuda_free_bytes, (uint64_t) SIZE_MAX);
+                    if (!vram_physical_ && snap.dxgi_valid) {
+                        const uint64_t dxgi_free = vram_saturating_sub(snap.dxgi_budget_bytes, snap.dxgi_usage_bytes);
+                        avail = std::min<size_t>(avail, (size_t) std::min<uint64_t>(dxgi_free, (uint64_t) SIZE_MAX));
+                    }
+                    if (avail >= effective_reserve) {
+                        opt_.vram_reserve_mib = asked_mib;
+                        reserve_mib_ = new_reserve_mib;
+                        wddm_cliff_cap_ = 0;
+                        vram_limiter_.reset();
+                        if (vmm_) {
+                            size_t extra_room = avail - effective_reserve;
+                            if (max_vram_bytes > 0) {
+                                const uint64_t cap_headroom =
+                                    vram_saturating_sub(max_vram_bytes, engine_vram_used_bytes(&snap));
+                                extra_room = std::min<size_t>(
+                                    extra_room,
+                                    static_cast<size_t>(std::min<uint64_t>(cap_headroom, (uint64_t) SIZE_MAX)));
+                            }
+                            budget_ = arena_.mapped + extra_room + other_rows();
+                            for (const Kv& k : kv_) budget_ += k.mapped;
+                            for (const Kv& k : kv_lazy_) budget_ += k.mapped;
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+    }
+#endif
     stop_async_ranker();
 #if defined(STRATA_GPU_METAL)
     // Every Metal graph retains its indirect resources, including in the legacy memory mode.
@@ -7599,6 +7732,7 @@ void Engine::resize_card_cache(int mib) {
     recompute_outside_bytes();
     refresh_stage_uncached();
     start_swaps();
+    if (swap_ && cached_ > 0 && !all_cached()) start_async_ranker();
     if (was_all_cached != all_cached()) {
         invalidate_card_moe_graphs();
         if (mmq_ && !all_cached() && !h_stage_[0]) stage_pins();
@@ -8519,6 +8653,8 @@ int Engine::grow_cache(size_t bytes, bool later) {
         refresh_stage_uncached();
     }
     if (was_all_cached != all_cached()) invalidate_card_moe_graphs();
+    if (!swap_ && cached_ > 0 && !all_cached() && opt_.expert_swaps > 0) start_swaps();
+    else if (swap_ && cached_ > 0 && !all_cached()) start_async_ranker();
     return (int) taken.size();
 }
 
@@ -8787,6 +8923,8 @@ void Engine::finish_async_loan_return(bool wait) {
     loan_ret_.published = 0;
     loan_ret_.recorded.store(0, std::memory_order_relaxed);
     loan_ret_.copy_error.clear();
+    if (!swap_ && cached_ > 0 && !all_cached() && opt_.expert_swaps > 0) start_swaps();
+    else if (swap_ && cached_ > 0 && !all_cached()) start_async_ranker();
 #endif
 }
 
@@ -9581,7 +9719,7 @@ void Engine::follow(int written) {
         }
         n_free += s.at.load() == Swap::kFree;
     }
-    if (written <= 0) return;
+    if (written <= 0 || n_swap_ == 0 || (all_cached() && refill_.empty())) return;
     const float keep = std::exp2(-(float) written / (float) swap_half());
     for (float& r : recent_) r *= keep;
     const auto from_pool = [&](Swap& s) {   // the slot follow_loop() copies s from, held until s arrives
