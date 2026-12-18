@@ -71,19 +71,27 @@ struct GdnMppArgs {
     const void* p[17];
     int heads, keys, rows, num_chunks;
     float eps;
-    int sigmoid_gate, pad0, pad1;
+    int flags, z_stride, ab_stride;
 };
 static_assert(sizeof(GdnMppArgs) == 168);
 
 void gdn_step_impl(float* qkv,float* alpha,float* beta,const float* dt,const float* a,float* state,const float* z,
                    const float* norm,float* out,int dim,int heads,int keys,int rows,float eps,void* s,
-                   void* snap,size_t stride,unsigned snaps,bool sigmoid_gate,int snap_fmt,uint32_t* snap_ovf) {
+                   void* snap,size_t stride,unsigned snaps,bool sigmoid_gate,int snap_fmt,uint32_t* snap_ovf,
+                   int z_stride = 0,int ab_stride = 0,void* out_h = nullptr) {
     if(dim<=0 || dim>256 || dim%32 || keys<=0 || heads%keys) throw std::invalid_argument("Metal GDN shape");
     if(rows<=0) return;
     void* ovf = (snap && snaps && snap_fmt == 1) ? static_cast<void*>(snap_ovf) : nullptr;
-    struct Args { const void* p[11]; uint64_t stride; int dim,heads,keys,rows; float eps; unsigned snaps; int snap_fmt, pad; }
-        args{{qkv,alpha,beta,dt,a,state,z,norm,out,snap,ovf},stride,dim,heads,keys,rows,eps,snaps,snap_fmt,0};
-    static_assert(sizeof(Args)==128);
+    struct Args {
+        const void* p[12];
+        uint64_t stride;
+        int dim,heads,keys,rows;
+        float eps;
+        unsigned snaps;
+        int snap_fmt, z_stride, ab_stride, pad;
+    } args{{qkv,alpha,beta,dt,a,state,z,norm,out,snap,ovf,out_h},
+           stride,dim,heads,keys,rows,eps,snaps,snap_fmt,z_stride,ab_stride,0};
+    static_assert(sizeof(Args)==144);
     static const auto source=metal_detail::read_source(STRATA_POLY_RECURRENT_SOURCE);
     static const std::string dev_name=[] {
         gpu::DeviceProp prop{};
@@ -101,10 +109,14 @@ void gdn_step_impl(float* qkv,float* alpha,float* beta,const float* dt,const flo
         return "poly_gdn_scan_128";
     }();
     const size_t qkv_b=4ULL*size_t(rows)*size_t(2*keys+heads)*size_t(dim);
-    const size_t gate_b=4ULL*size_t(rows)*size_t(heads);
+    const size_t eff_ab=(ab_stride>0)?size_t(ab_stride):size_t(heads);
+    const size_t eff_z=(z_stride>0)?size_t(z_stride):size_t(heads)*size_t(dim);
+    const size_t gate_b=(rows>1)?4ULL*(size_t(rows-1)*eff_ab+size_t(heads)):4ULL*size_t(heads);
+    const size_t z_b=(rows>1)?4ULL*(size_t(rows-1)*eff_z+size_t(heads)*size_t(dim)):4ULL*size_t(heads)*size_t(dim);
     const size_t head_b=4ULL*size_t(heads);
     const size_t state_b=4ULL*size_t(heads)*size_t(dim)*size_t(dim);
     const size_t out_b=4ULL*size_t(rows)*size_t(heads)*size_t(dim);
+    const size_t out_h_b=out_h?(2ULL*size_t(rows)*size_t(heads)*size_t(dim)):0ULL;
     const size_t norm_b=4ULL*size_t(dim);
     auto run=[&](const char* kernel,uint32_t groups,uint32_t threads,const gpu::metal::Resources& res) {
         metal_detail::dispatch("poly_recurrent",source,kernel,args,s,{groups,1,1},threads,res);
@@ -114,7 +126,9 @@ void gdn_step_impl(float* qkv,float* alpha,float* beta,const float* dt,const flo
     // Fuses Q/K L2-norm + FP16 pack, direct log-decay/beta gates, 2-matmul sequential state scan,
     // and parallel output + RMSNorm + sigmoid/silu gate (replaces all 4 legacy GDN kernels).
     bool did_mpp = false;
-    if (rows >= 64 && dim == 128 && snaps == 0 && !snap && gpu::metal::optimize() &&
+    const bool z_vec4_ok = ((reinterpret_cast<uintptr_t>(z) & 15u) == 0u) && ((z_stride % 4) == 0) &&
+                           (!out_h || (reinterpret_cast<uintptr_t>(out_h) & 7u) == 0u);
+    if (rows >= 64 && dim == 128 && snaps == 0 && !snap && z_vec4_ok && gpu::metal::optimize() &&
         gdn_mpp_enabled() && gdn_mpp_ready()) {
         const int num_chunks = (rows + 63) / 64;
         const size_t qk_b = align256(size_t(num_chunks) * size_t(keys) * 8192ULL * 2ULL);
@@ -132,8 +146,10 @@ void gdn_step_impl(float* qkv,float* alpha,float* beta,const float* dt,const flo
             void* m_qk = base + 2ULL * qk_b + 3ULL * vuw_b;
             void* meta = base + 2ULL * qk_b + 3ULL * vuw_b + mqk_b;
             void* s_chunks = base + 2ULL * qk_b + 3ULL * vuw_b + mqk_b + meta_b;
-            GdnMppArgs ma{{qkv, alpha, beta, dt, a, state, out, z, norm, qh, kh, vh, wh, uh, m_qk, meta, s_chunks},
-                          heads, keys, rows, num_chunks, eps, sigmoid_gate ? 1 : 0, 0, 0};
+            void* out_dst = out_h ? out_h : static_cast<void*>(out);
+            const int flags = (sigmoid_gate ? 1 : 0) | (out_h ? 2 : 0);
+            GdnMppArgs ma{{qkv, alpha, beta, dt, a, state, out_dst, z, norm, qh, kh, vh, wh, uh, m_qk, meta, s_chunks},
+                          heads, keys, rows, num_chunks, eps, flags, z_stride, ab_stride};
             if (prof) {
                 gpu::metal::prof_push_hint({gpu::metal::ProfCat::GdnOther, qkv_b + 2ULL * qk_b + vuw_b,
                                             4ULL * uint64_t(rows) * keys * dim});
@@ -174,13 +190,14 @@ void gdn_step_impl(float* qkv,float* alpha,float* beta,const float* dt,const flo
             }
             if (prof) {
                 const uint64_t fl = 3ULL * uint64_t(rows) * heads * dim * dim;
-                gpu::metal::prof_push_hint({gpu::metal::ProfCat::GdnScan, qk_b + schunk_b + mqk_b + vuw_b + 2ULL * out_b, fl});
+                gpu::metal::prof_push_hint({gpu::metal::ProfCat::GdnScan,
+                                            qk_b + schunk_b + mqk_b + vuw_b + out_b + (out_h ? out_h_b : out_b), fl});
             }
             {
-                const void* ro[4] = {base, z, norm, out};
+                const void* ro[4] = {base, z, norm, out_dst};
                 const gpu::metal::Access mo[4] = {gpu::metal::Access::R, gpu::metal::Access::R,
                                                   gpu::metal::Access::R, gpu::metal::Access::W};
-                const size_t so[4] = {total_ws, out_b, norm_b, out_b};
+                const size_t so[4] = {total_ws, z_b, norm_b, out_h ? out_h_b : out_b};
                 metal_detail::dispatch("poly_gdn_mpp", gdn_mpp_source(), "poly_gdn_wy_out_fused", ma, s,
                                        {uint32_t(num_chunks * 2), uint32_t(heads), 1u}, 128u,
                                        {ro, 4, true, nullptr, mo, so});
@@ -221,15 +238,43 @@ void gdn_step_impl(float* qkv,float* alpha,float* beta,const float* dt,const flo
             else if(rows>=8 && dim==64) run("poly_gdn_scan_64",heads*dim/32,64,scan_res);
             else run("poly_gdn_state",heads*dim,32,scan_res);
         }
-        if(prof) gpu::metal::prof_push_hint({gpu::metal::ProfCat::GdnOther,12ULL*uint64_t(rows)*heads*dim,4ULL*uint64_t(rows)*heads*dim});
-        {
+        if(prof) gpu::metal::prof_push_hint({gpu::metal::ProfCat::GdnOther,
+                                             out_b*2ULL+(out_h?out_h_b:out_b),
+                                             4ULL*uint64_t(rows)*heads*dim});
+        if (out_h) {
+            const void* r[4]={z,norm,out,out_h};
+            const gpu::metal::Access m[4]={gpu::metal::Access::R,gpu::metal::Access::R,
+                                           gpu::metal::Access::R,gpu::metal::Access::W};
+            const size_t sz[4]={z_b,norm_b,out_b,out_h_b};
+            run(sigmoid_gate?"poly_gdn_out_sigmoid":"poly_gdn_out",rows*heads,32,{r,4,true,nullptr,m,sz});
+        } else {
             const void* r[3]={z,norm,out};
             const gpu::metal::Access m[3]={gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::RW};
-            const size_t sz[3]={out_b,norm_b,out_b};
+            const size_t sz[3]={z_b,norm_b,out_b};
             run(sigmoid_gate?"poly_gdn_out_sigmoid":"poly_gdn_out",rows*heads,32,{r,3,true,nullptr,m,sz});
         }
     }
 }
+}
+bool metal_gdn_strided_enabled() noexcept {
+    static const int env = []() -> int {
+        const char* v = std::getenv("STRATA_METAL_GDN_STRIDED");
+        if (!v || !*v) return -1;
+        char buf[16];
+        size_t len = 0;
+        while (v[len] && len < sizeof(buf) - 1) {
+            const unsigned char ch = static_cast<unsigned char>(v[len]);
+            buf[len] = (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch + ('a' - 'A')) : static_cast<char>(ch);
+            ++len;
+        }
+        buf[len] = '\0';
+        const std::string_view sv(buf, len);
+        if (sv == "0" || sv == "off" || sv == "false" || sv == "no") return 0;
+        if (sv == "1" || sv == "on" || sv == "true" || sv == "yes" || sv == "auto") return 1;
+        return -1;
+    }();
+    if (env == 0) return false;
+    return gpu::metal::optimize();
 }
 namespace metal_detail {
 void prewarm_gdn_mpp() {
@@ -245,6 +290,13 @@ void gdn_step_sigmoid(float* qkv,float* alpha,float* beta,const float* dt,const 
                       const float* norm,float* out,int dim,int heads,int keys,int rows,float eps,void* s,
                       void* snap,size_t stride,unsigned snaps,int snap_fmt,uint32_t* snap_ovf) {
     gdn_step_impl(qkv,alpha,beta,dt,a,state,z,norm,out,dim,heads,keys,rows,eps,s,snap,stride,snaps,true,snap_fmt,snap_ovf);
+}
+void gdn_step_sigmoid_strided(float* qkv,float* alpha,float* beta,int ab_stride,const float* dt,const float* a,
+                              float* state,const float* z,int z_stride,const float* norm,float* out,void* out_h,
+                              int dim,int heads,int keys,int rows,float eps,void* s,
+                              void* snap,size_t stride,unsigned snaps,int snap_fmt,uint32_t* snap_ovf) {
+    gdn_step_impl(qkv,alpha,beta,dt,a,state,z,norm,out,dim,heads,keys,rows,eps,s,
+                  snap,stride,snaps,true,snap_fmt,snap_ovf,z_stride,ab_stride,out_h);
 }
 void gdn_step_seqs_sigmoid(float* qkv,float* alpha,float* beta,const float* dt,const float* a,const SeqStates& seqs,
                            const float* z,const float* norm,float* out,int dim,int heads,int keys,int rows,

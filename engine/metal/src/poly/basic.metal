@@ -390,14 +390,18 @@ struct ConvArgs {
     ulong stride;
     int channels, rows, kind;
     uint snaps;
-    int snap_fmt, pad;
+    int snap_fmt, x_stride;
 };
 // A channel's input at row r: B * x (kind 0) or x (kind 1); before the call's first row, the state's (it holds the
 // `past` values before row 0, oldest first)
 inline float conv_in(constant ConvArgs& a, uint c, int r, int past) {
     if (r < 0) return a.state[ulong(c) * past + past + r];
-    device const float* x = a.x + ulong(r) * a.channels * (a.kind ? 1 : 3);
-    return a.kind ? x[c] : x[c] * x[2 * a.channels + c];
+    if (a.kind) {
+        const ulong x_str = ulong(a.x_stride > 0 ? a.x_stride : a.channels);
+        return (a.x + ulong(r) * x_str)[c];
+    }
+    device const float* x = a.x + ulong(r) * ulong(a.channels) * 3ul;
+    return x[c] * x[2 * a.channels + c];
 }
 // A thread to each channel of each row: a row reads the inputs of the `past` rows before it, so the rows need not
 // go in order.  poly_conv_state then moves the state on (here a row's thread could still read the old one).

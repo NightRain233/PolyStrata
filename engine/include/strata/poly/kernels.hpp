@@ -727,6 +727,22 @@ void gdn_step_sigmoid(float* qkv, float* alpha, float* beta, const float* dt, co
 void gdn_step_seqs_sigmoid(float* qkv, float* alpha, float* beta, const float* dt, const float* a,
                            const SeqStates& seqs, const float* z, const float* o_norm, float* out, int dim,
                            int n_head, int k_heads, int rows, float norm_eps, void* stream);
+#if defined(STRATA_GPU_METAL)
+/// Whether Metal zero-copy strided GDN and direct FP16 output fusion are enabled
+/// (STRATA_METAL_GDN_STRIDED; default follows --metal-optimize, =0 disables).
+bool metal_gdn_strided_enabled() noexcept;
+/// conv4_silu() reading each row of x with stride `x_stride` floats (0: channels).
+void conv4_silu_strided(const float* x, int x_stride, float* state, const float* w, float* out, int channels, int rows,
+                        void* stream, void* snap = nullptr, size_t stride = 0, unsigned snaps = 0,
+                        int snap_fmt = 0, uint32_t* snap_ovf = nullptr);
+/// gdn_step_sigmoid() reading strided alpha/beta (`ab_stride` floats/row, 0: heads) and z (`z_stride` floats/row,
+/// 0: heads * dim), optionally writing direct FP16 output to `out_h` instead of FP32 `out`.
+void gdn_step_sigmoid_strided(float* qkv, float* alpha, float* beta, int ab_stride, const float* dt, const float* a,
+                              float* state, const float* z, int z_stride, const float* norm, float* out, void* out_h,
+                              int dim, int heads, int keys, int rows, float eps, void* stream,
+                              void* snap = nullptr, size_t stride = 0, unsigned snaps = 0,
+                              int snap_fmt = 0, uint32_t* snap_ovf = nullptr);
+#endif
 /// conv4_silu() for a block of `rows` tokens that see each other (Clover's block guesses): a token's sum adds
 /// input t + d of the block times right[d - 1] for d = 1 to 3, right (3, channels).  The state is only read.
 void conv4_block_silu(const float* x, const float* state, const float* w, const float* right, float* out,

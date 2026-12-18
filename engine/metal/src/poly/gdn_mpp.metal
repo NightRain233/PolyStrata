@@ -18,7 +18,7 @@ struct GdnMppArgs {
     device void* p[17];
     int heads, keys, rows, num_chunks;
     float eps;
-    int sigmoid_gate, pad0, pad1;
+    int flags, z_stride, ab_stride;
 };
 
 constant float kGdnHalfMax = 65504.0f;
@@ -109,7 +109,8 @@ kernel void poly_gdn_wy_prepare(constant GdnMppArgs& a [[buffer(0)]],
     if (tid < 64u) {
         const int r = int(tid);
         if (r < len) {
-            const ulong gi = ulong(r0 + r) * ulong(a.heads) + ulong(h);
+            const ulong ab_str = ulong(a.ab_stride > 0 ? a.ab_stride : a.heads);
+            const ulong gi = ulong(r0 + r) * ab_str + ulong(h);
             const float g = alpha[gi] + dt[h];
             g_cum[r] = (g > 20.0f ? g : log(1.0f + exp(g))) * a_w[h];
             s_beta[r] = 1.0f / (1.0f + exp(-beta[gi]));
@@ -411,7 +412,6 @@ kernel void poly_gdn_wy_out_fused(constant GdnMppArgs& a [[buffer(0)]],
     device const float* meta = static_cast<device const float*>(a.p[15]) + ch * 132ul + ulong(r_half * 32);
     device const float* z_ptr = static_cast<device const float*>(a.p[7]);
     device const float* norm_ptr = static_cast<device const float*>(a.p[8]);
-    device float* out_ptr = static_cast<device float*>(a.p[6]);
 
     tensor<device half, dextents<int32_t, 2>, tensor_inline> tQ(qh_sub, dextents<int32_t, 2>(128, 32));
     tensor<device half, dextents<int32_t, 2>, tensor_inline> tS(schunk, dextents<int32_t, 2>(128, 128));
@@ -450,15 +450,23 @@ kernel void poly_gdn_wy_out_fused(constant GdnMppArgs& a [[buffer(0)]],
     const uint lane = tid & 31u;
     const float4 nw = *reinterpret_cast<device const float4*>(norm_ptr + lane * 4u);
     const ulong head_off = ulong(h) * 128ul + ulong(lane * 4u);
-    const bool use_sig = (a.sigmoid_gate != 0);
+    const ulong z_str = ulong(a.z_stride > 0 ? a.z_stride : int(inner));
+    const bool use_sig = (a.flags & 1) != 0;
+    const bool out_f16 = (a.flags & 2) != 0;
 
     for (int r = int(warp); r < len; r += 4) {
         const float4 ov = *reinterpret_cast<threadgroup const float4*>(sOut + r * 128 + lane * 4u);
         const float ss = simd_sum(dot(ov, ov));
         const float inv = rsqrt(ss * (1.0f / 128.0f) + a.eps);
         const ulong row_off = ulong(r0 + r) * inner + head_off;
-        const float4 zv = *reinterpret_cast<device const float4*>(z_ptr + row_off);
+        const ulong z_off = ulong(r0 + r) * z_str + head_off;
+        const float4 zv = *reinterpret_cast<device const float4*>(z_ptr + z_off);
         const float4 g = use_sig ? (1.0f / (1.0f + exp(-zv))) : (zv / (1.0f + exp(-zv)));
-        *reinterpret_cast<device float4*>(out_ptr + row_off) = ov * (inv * nw * g);
+        const float4 res = ov * (inv * nw * g);
+        if (out_f16) {
+            *reinterpret_cast<device half4*>(static_cast<device half*>(a.p[6]) + row_off) = half4(res);
+        } else {
+            *reinterpret_cast<device float4*>(static_cast<device float*>(a.p[6]) + row_off) = res;
+        }
     }
 }
