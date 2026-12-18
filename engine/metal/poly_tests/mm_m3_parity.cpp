@@ -633,21 +633,25 @@ int test_quantized_m3_parity(g::Stream stream, bool has_m4) {
                 }
             }
 
-            // On Metal 4, mul_at(nullptr, ...) must throw invalid_argument
+            // On Metal 4, mul_at(nullptr, d_ptrs, ...) also supports multi-buffer pointer tables (bit-exact vs contiguous).
             if (has_m4 && type == 8) {
                 md::set_mm_backend_for_test(2);
-                Buffer db_min(8), dx_min(p::Mmq::q8_bytes(4, ni)), dy_min(4 * no * 4);
+                Buffer db_min(8), dx_f32(4 * ni * 4), qx_min(p::Mmq::q8_bytes(4, ni));
+                Buffer dy_ref(4 * no * 4), dy_ptr(4 * no * 4);
                 int32_t b01[2] = {0, 4};
+                auto xf_min = values(size_t(4) * size_t(ni), 0.7f);
                 db_min.put(b01, 8);
-                bool threw = false;
-                try {
-                    mmq.mul_at(nullptr, d_ptrs.as<int64_t>(), type, no, ni, 1, dx_min.ptr,
-                               db_min.as<int32_t>(), nullptr, 4, 4, dy_min.as(), no, stream);
-                } catch (const std::invalid_argument&) {
-                    threw = true;
-                }
-                if (!threw) {
-                    std::printf("FAIL: mul_at(nullptr, ...) did not throw on Metal4Mpp\n");
+                dx_f32.put(xf_min.data(), xf_min.size() * 4);
+                p::Mmq::quantize(dx_f32.as(), nullptr, qx_min.ptr, type, ni, ni, 4, stream);
+                mmq.mul(dw_contig.ptr, type, no, ni, wb_aligned, 1, qx_min.ptr,
+                        db_min.as<int32_t>(), nullptr, 4, 4, dy_ref.as(), no, stream);
+                mmq.mul_at(nullptr, d_ptrs.as<int64_t>(), type, no, ni, 1, qx_min.ptr,
+                           db_min.as<int32_t>(), nullptr, 4, 4, dy_ptr.as(), no, stream);
+                ck(g::stream_synchronize(stream));
+                auto ref_m4 = dy_ref.read(size_t(4) * size_t(no));
+                auto ptr_m4 = dy_ptr.read(size_t(4) * size_t(no));
+                if (std::memcmp(ref_m4.data(), ptr_m4.data(), ref_m4.size() * sizeof(float)) != 0) {
+                    std::printf("FAIL: mul_at(nullptr, ptrs) not bit-exact on Metal4Mpp\n");
                     ++bad;
                 }
                 md::set_mm_backend_for_test(1);
