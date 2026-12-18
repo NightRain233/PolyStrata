@@ -347,7 +347,6 @@ int main() {
     temp_dir.cleanup();
 #endif
 
-    check(false, "TEMP ccache anti-false-hit proof");
     std::printf("spill_test: %d checks passed\n", checks);
     return 0;
 }
