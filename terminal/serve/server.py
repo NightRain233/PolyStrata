@@ -10796,6 +10796,7 @@ class Service:
         cd = self.supports_constrained_decoding()
         queued = self.queued_requests()
         eng_info = getattr(self.engine, "info", None) or {}
+        raw_all_cached = eng_info.get("all_cached")
         return {
             "service": "strata", "model": self.model,
             "loaded": self.loaded(), "auto_load": hasattr(self.engine, "restart"),
@@ -10807,7 +10808,7 @@ class Service:
                 "tool_call_grammar": self.supports_tool_call_grammar(),
             },
             "engine": eng_info.get("version"),
-            "all_cached": eng_info.get("all_cached") in (1, True, "1"),
+            "all_cached": None if raw_all_cached is None else raw_all_cached in (1, True, "1"),
             "ephemeral_non_evicting": self._engine_supports_ephemeral_prefill(),
             "started": int(self.started_at), "uptime_s": int(time.time() - self.started_at),
             "cache_max_tokens": ctx,
@@ -11825,8 +11826,7 @@ class Service:
             if not anchor_found:
                 print("[strata] strata_pin.anchor not found in system prompt; using full system prefix", flush=True)
             elif head is None:
-                print("[strata] strata_pin.anchor matched but template rejected system-only split; using full system prefix",
-                      flush=True)
+                raise ValueError("strata_pin.anchor matched but chat template rejected system-only prefix split")
         if head is None:
             if sys_end == 0 and not tools:
                 raise ValueError("strata_pin requires a system prompt or tools prefix")
@@ -15133,7 +15133,7 @@ def make_handler(svc: Service):
             except EngineStuck as e:                         # an unload or restart that could not end the engine
                 self._json(503, {"error": {"type": "server_error", "message": str(e)}})
 
-            except ClientGone:                               # #1999: the client left while the request was prepared
+            except (ClientGone, QueueCancelled):             # #1999: the client left while the request was prepared or queued
                 self._note(outcome="disconnected")
             except (ConnectionError, TimeoutError):
                 self._note(outcome="disconnected")

@@ -3522,7 +3522,7 @@ int serve(Session& ss) {
                 "shared_prefix_mib=%lld prefix_at=%d shared_prefix_persist=%d radix_prefix=%d prefill_cache_bias=%.6g prefill_cache_bias_max=%d prefill_prefetch=%d "
                 "grammar=%d grammar_tool=%d stage_fit=%d moe_agg=%d ephemeral_prefill=1 engine=" STRATA_VERSION,
                 engine.max_context(), cached_experts, total_experts,
-                (total_experts > 0 && cached_experts >= total_experts) ? 1 : 0,
+                (total_experts == 0 || cached_experts >= total_experts) ? 1 : 0,
                 (long long) (engine.cached_gib() * 1024.0),
                 engine.threads(), (long long) ss.flags.o.park_mib, ss.flags.o.park_slots, ss.flags.min_free_mib,
                 engine.reserve_mib(), (long long) engine.vram_free_mib(), (long long) engine.vram_used_mib(), (int) slots.size(),
@@ -3572,7 +3572,7 @@ int serve(Session& ss) {
         const int tot = engine.total_experts();
         std::printf("CSTAT expert_slots=%d experts=%d all_cached=%d expert_cache_mib=%lld "
                     "vram_free_mib=%lld vram_used_mib=%lld\n",
-                    cur_exp, tot, (tot > 0 && cur_exp >= tot) ? 1 : 0, cur_mib,
+                    cur_exp, tot, (tot == 0 || cur_exp >= tot) ? 1 : 0, cur_mib,
                     (long long) engine.vram_free_mib(), (long long) engine.vram_used_mib());
         std::fflush(stdout);
     };
@@ -5286,7 +5286,7 @@ int serve(Session& ss) {
                 std::printf("VRAM reserve_mib=%d expert_slots=%d expert_slots_full=%d experts=%d all_cached=%d expert_cache_mib=%lld "
                             "expert_cache_full_mib=%lld vram_free_mib=%lld prompt_chunk=%d\n",
                             engine.reserve_mib(), cached_exp, engine.full_experts(), total_exp,
-                            (total_exp > 0 && cached_exp >= total_exp) ? 1 : 0,
+                            (total_exp == 0 || cached_exp >= total_exp) ? 1 : 0,
                             (long long) (engine.cached_gib() * 1024.0), (long long) (engine.full_gib() * 1024.0),
                             free_mib, engine.max_rows());
                 sync_cstat_seen();

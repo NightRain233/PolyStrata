@@ -1,5 +1,8 @@
 """Unit tests for non-evicting ephemeral Layer-2 warm-ups, /v1/status capability flags, and fast-poll STOP."""
+import contextlib
+import io
 import json
+import socket
 import sys
 import tempfile
 import threading
@@ -292,9 +295,10 @@ class EphemeralWarmupTests(unittest.TestCase):
     def test_v1_status_reports_all_cached_and_ephemeral_non_evicting(self):
         cases = [
             ("all_cached=1 ephemeral_prefill=1 engine=0.1.66", True, True),
+            ("expert_slots=0 experts=0 all_cached=1 ephemeral_prefill=1 engine=0.1.66", True, True),
             ("all_cached=0 ephemeral_prefill=1 engine=0.1.66", False, True),
             ("all_cached=1 engine=0.1.65", True, False),
-            ("engine=0.1.64", False, False),
+            ("engine=0.1.64", None, False),
         ]
         for info_str, want_cached, want_eph in cases:
             with self.subTest(info=info_str):
@@ -305,18 +309,31 @@ class EphemeralWarmupTests(unittest.TestCase):
                 self.assertIs(status["all_cached"], want_cached)
                 self.assertIs(status["ephemeral_non_evicting"], want_eph)
 
-        # Unloaded / missing info engine reports booleans cleanly without raising.
+        # Unloaded / missing info engine reports unknown all_cached as None and ephemeral_non_evicting as False.
         tok = ByteTokenizer()
         mock_eng = server.MockEngine(tok, "</think>ok", max_context=CTX)
         svc = server.Service(mock_eng, tok, server.ChatTemplate(ROOT / "serve/chat_template.jinja"))
         status_none = svc.v1_status()
-        self.assertIs(status_none["all_cached"], False)
+        self.assertIsNone(status_none["all_cached"])
         self.assertIs(status_none["ephemeral_non_evicting"], False)
 
         mock_eng.info = {}
         status_empty = svc.v1_status()
-        self.assertIs(status_empty["all_cached"], False)
+        self.assertIsNone(status_empty["all_cached"])
         self.assertIs(status_empty["ephemeral_non_evicting"], False)
+
+        for raw_val, want in (
+            (None, None),
+            (1, True),
+            (True, True),
+            ("1", True),
+            (0, False),
+            (False, False),
+            ("0", False),
+        ):
+            with self.subTest(raw_all_cached=raw_val):
+                mock_eng.info = {"all_cached": raw_val}
+                self.assertIs(svc.v1_status()["all_cached"], want)
 
     def test_v1_status_wrapper_forwarding_info_without_ephemeral_generate_reports_false(self):
         tok = ByteTokenizer()
@@ -975,6 +992,169 @@ class EphemeralWarmupTests(unittest.TestCase):
         self.assertEqual(body["strata_pin"]["reason"], "busy")
         self.assertEqual(body["model"], "loaded-model")
         self.assertEqual(svc1.gate.users, 0)
+
+    def test_cache_pin_client_disconnect_records_disconnected_without_500(self):
+        tok = ByteTokenizer()
+        eng = server.MockEngine(tok, "</think>ok", max_context=CTX)
+        eng.alive = lambda: True
+        eng.info = {"all_cached": 1, "ephemeral_prefill": 1}
+        prefill_started = threading.Event()
+        prefill_canceled = threading.Event()
+
+        def slow_prefill(ids, max_new, sampling, cancel, embeddings=None,
+                         prefill_only=False, ephemeral=False):
+            if prefill_only:
+                prefill_started.set()
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    if cancel is not None and cancel.is_set():
+                        prefill_canceled.set()
+                        eng.last = {"finish": "cancel", "reused": 0, "prompt_ms": 2.0}
+                        return
+                    time.sleep(0.005)
+                eng.last = {"finish": "stop", "reused": 0, "prompt_ms": 5000.0}
+                return
+                yield  # pragma: no cover - make this a generator
+            yield from server.MockEngine.generate(eng, ids, max_new, sampling, cancel, embeddings=embeddings)
+
+        eng.generate = slow_prefill
+        svc = server.Service(eng, tok, server.ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc.api_monitor = True
+
+        queue_cancelled_seen = threading.Event()
+        real_pin_prefix = svc.pin_prefix
+
+        def spy_pin_prefix(*args, **kwargs):
+            try:
+                return real_pin_prefix(*args, **kwargs)
+            except server.QueueCancelled:
+                queue_cancelled_seen.set()
+                raise
+
+        svc.pin_prefix = spy_pin_prefix
+
+        httpd = server.serve(svc, port=0)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        port = httpd.server_address[1]
+
+        payload = json.dumps({
+            "model": "x",
+            "max_tokens": 1,
+            "messages": [{"role": "system", "content": "Layer-2 warm-up that disconnects mid-prefill."}],
+            "strata_pin": {"name": "room-l2-disconnect", "resident": "cache", "prefill_only": True},
+        }).encode("utf-8")
+        raw_req = (
+            b"POST /v1/chat/completions HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n"
+            b"Content-Type: application/json\r\n"
+            + f"Content-Length: {len(payload)}\r\n".encode("ascii")
+            + b"Connection: close\r\n\r\n"
+            + payload
+        )
+
+        stdout_buf = io.StringIO()
+        with contextlib.redirect_stdout(stdout_buf):
+            sock = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+            try:
+                sock.sendall(raw_req)
+                self.assertTrue(prefill_started.wait(5.0), "ephemeral warmup did not enter prefill")
+            finally:
+                sock.close()
+
+            deadline = time.monotonic() + 5.0
+            record = None
+            while time.monotonic() < deadline:
+                recs = svc.request_records()
+                if recs and recs[0].get("finished_at") is not None:
+                    record = recs[0]
+                    break
+                time.sleep(0.01)
+
+        out = stdout_buf.getvalue()
+        self.assertTrue(prefill_canceled.is_set(), "disconnect did not cancel in-flight warmup")
+        self.assertTrue(queue_cancelled_seen.is_set(), "pin_prefix did not raise QueueCancelled on disconnect")
+        self.assertIsNotNone(record, "request record did not finish after disconnect")
+        self.assertNotIn("500 internal error", out)
+        self.assertNotIn("QueueCancelled", out)
+        self.assertEqual(record.get("outcome"), "disconnected")
+        self.assertEqual(record.get("state"), "disconnected")
+        self.assertIsNone(record.get("error"))
+        self.assertFalse(svc._pin_lock.locked())
+        self.assertFalse(svc.fifo.locked())
+        self.assertEqual(svc.gate.users, 0)
+
+    def test_resolve_pin_prefix_matched_anchor_raises_when_template_rejects_system_only(self):
+        tok = ByteTokenizer()
+        eng = server.MockEngine(tok, "</think>ok", max_context=CTX)
+        eng.alive = lambda: True
+        svc = server.Service(eng, tok, server.ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        anchor = "<!-- PIN_END -->"
+
+        # String-content and list-part system messages with a matched anchor must raise ValueError
+        # instead of silently falling back to full system prefix (which would pin dynamic content).
+        msg_variants = [
+            (
+                "string_content",
+                [
+                    {"role": "system", "content": f"Static rules.{anchor}Dynamic per-turn state."},
+                    {"role": "user", "content": "hello"},
+                ],
+            ),
+            (
+                "list_content",
+                [
+                    {"role": "system", "content": [
+                        {"type": "text", "text": f"Static rules.{anchor}Dynamic per-turn state."},
+                    ]},
+                    {"role": "user", "content": "hello"},
+                ],
+            ),
+        ]
+        for label, messages in msg_variants:
+            with self.subTest(variant=label):
+                ids = svc.encode_prompt(messages, None, {})
+                with mock.patch.object(svc, "_head_prefix_ids",
+                                       side_effect=ValueError("No user query found in messages.")), \
+                     mock.patch.object(svc, "_system_turn_end",
+                                       side_effect=AssertionError("must not widen past matched anchor")):
+                    with self.assertRaisesRegex(
+                        ValueError,
+                        "strata_pin.anchor matched but chat template rejected system-only prefix split",
+                    ):
+                        svc.resolve_pin_prefix(messages, None, {}, ids, anchor=anchor)
+
+        # Unmatched anchor still warns and falls back to full system prefix (_system_turn_end).
+        messages_unmatched = [
+            {"role": "system", "content": "Static system rules without anchor."},
+            {"role": "user", "content": "hello"},
+        ]
+        ids_unmatched = svc.encode_prompt(messages_unmatched, None, {})
+        expected_end = svc._system_turn_end(ids_unmatched)
+        self.assertIsNotNone(expected_end)
+        with mock.patch.object(svc, "_head_prefix_ids",
+                               side_effect=ValueError("No user query found in messages.")):
+            prefix_ids = svc.resolve_pin_prefix(
+                messages_unmatched, None, {}, ids_unmatched, anchor="<!-- NOT_PRESENT -->",
+            )
+        self.assertEqual(prefix_ids, list(ids_unmatched[:expected_end]))
+
+        # HTTP check: matched anchor with system-only rejection surfaces as HTTP 400 (not silent widening).
+        _, base = self._start_http(eng)
+        with mock.patch.object(server.Service, "_head_prefix_ids",
+                               side_effect=ValueError("No user query found in messages.")):
+            st, body = self._post(base, {
+                "model": "x",
+                "max_tokens": 1,
+                "messages": [
+                    {"role": "system", "content": f"Static rules.{anchor}Dynamic per-turn state."},
+                    {"role": "user", "content": "hello"},
+                ],
+                "strata_pin": {"name": "room-l2-anchor", "resident": "cache", "prefill_only": True, "anchor": anchor},
+            })
+        self.assertEqual(st, 400, body)
+        self.assertIn("strata_pin.anchor matched but chat template rejected system-only prefix split",
+                      body["error"]["message"])
 
 
 if __name__ == "__main__":
