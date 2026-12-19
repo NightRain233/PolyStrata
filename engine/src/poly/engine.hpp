@@ -638,6 +638,16 @@ public:
     static bool parse_metal_bool_env(const char* raw, const char* name);
     static int parse_metal_moe_agg_window_env(const char* raw, uint64_t total_ram_bytes);
     static int parse_metal_moe_agg_window_env(const char* raw);
+    struct AggWindow {
+        int p0 = 0;
+        int p1 = 0;
+        int tokens = 0;
+    };
+    static bool metal_agg_defer_gr_enabled() noexcept;
+    static std::vector<AggWindow> partition_agg_windows(const int* pack_m, int n_packs, int max_window);
+    static bool should_agg_win_outer(bool agg_base_ok, bool has_next, bool has_pass, bool all_cached_now,
+                                     size_t n_windows, bool has_agg_win, bool has_defer_layer,
+                                     bool defer_gr_enabled) noexcept;
 #endif
     /// Optional hint from caller before a multi-chunk prompt read loop giving the total target prompt length,
     /// allowing sliding-window drafters (DFlash2/DMTP) to skip D2H/context work for tokens outside the final window.
@@ -1226,6 +1236,10 @@ protected:
     /// Per-token scratch floats preserved from layer_head() to layer_tail() across Phase B (e.g. Qwen4 gr_inj_ffn_).
     virtual int agg_tail_state_floats() const { return 0; }
     virtual float* agg_tail_state_ptr() { return nullptr; }
+    /// Whether window-outer moe_agg prefill may defer layer `il`'s layer_tail() into layer `il + 1`'s layer_head().
+    virtual bool agg_can_defer_tail(int /*il*/) const { return false; }
+    /// Arm or disarm a deferred layer_tail() residual write for the upcoming layer_head() call.
+    virtual void agg_set_deferred_tail(bool /*active*/, const float* /*tail_state*/) {}
     /// Where the staging buffer cannot be lent (ROCm on Linux), whether load() may size it to what the filled cache
     /// leaves out of a layer (trim_stage()) in place of a whole layer.
     virtual bool trims_stage() const { return false; }

@@ -9325,6 +9325,33 @@ int Engine::parse_metal_moe_agg_window_env(const char* raw, uint64_t total_ram_b
 int Engine::parse_metal_moe_agg_window_env(const char* raw) {
     return parse_metal_moe_agg_window_env(raw, metal_system_ram_bytes());
 }
+bool Engine::metal_agg_defer_gr_enabled() noexcept {
+    const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_AGG_DEFER_GR");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_autotune_enabled();
+}
+std::vector<Engine::AggWindow> Engine::partition_agg_windows(const int* pack_m, int n_packs, int max_window) {
+    std::vector<AggWindow> wins;
+    if (!pack_m || n_packs <= 0) return wins;
+    const int cap = std::max(1, max_window);
+    for (int w_p0 = 0; w_p0 < n_packs;) {
+        int w_p1 = w_p0;
+        int win_tokens = 0;
+        while (w_p1 < n_packs && (w_p1 == w_p0 || win_tokens + pack_m[w_p1] <= cap)) {
+            win_tokens += pack_m[w_p1];
+            ++w_p1;
+        }
+        wins.push_back({w_p0, w_p1, win_tokens});
+        w_p0 = w_p1;
+    }
+    return wins;
+}
+bool Engine::should_agg_win_outer(bool agg_base_ok, bool has_next, bool has_pass, bool all_cached_now,
+                                  size_t n_windows, bool has_agg_win, bool has_defer_layer,
+                                  bool defer_gr_enabled) noexcept {
+    return agg_base_ok && !has_next && !has_pass && (all_cached_now || n_windows == 1) && n_windows > 0 &&
+           has_agg_win && has_defer_layer && defer_gr_enabled;
+}
 void Engine::metal_stage_loop() {
     lower_background_thread_priority();
     for (;;) {
@@ -25637,22 +25664,60 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     float* const r0 = r_;
     const int64_t pos0 = pos_;
     const bool host = n_packs > 2;
+#if defined(STRATA_GPU_METAL)
+    const bool all_single_pack = std::all_of(packs_.begin(), packs_.end(), [](const Pack& pk) { return pk.n == 1; });
+    const bool agg_base_ok =
+        opt_.moe_agg && supports_moe_agg() && mmq_ && mq_ != nullptr && !opt_.dump && !split_ && !block_pass_ &&
+        n_co == 0 && all_single_pack && n_packs >= 2 && all >= kStageRows &&
+        mm_rows_active(n_embd_) && mm_rows_active(n_ff_exp_) && (n_embd_ % 64 == 0);
+    std::vector<AggWindow> agg_wins;
+    int max_win_rows = all;
+    bool has_agg_win = false;
+    bool has_defer_layer = false;
+    if (agg_base_ok) {
+        std::vector<int> pack_m((size_t) n_packs);
+        for (int p = 0; p < n_packs; ++p) pack_m[(size_t) p] = packs_[(size_t) p].m;
+        agg_wins = partition_agg_windows(pack_m.data(), n_packs, agg_max_window());
+        max_win_rows = 0;
+        for (const AggWindow& w : agg_wins) {
+            max_win_rows = std::max(max_win_rows, w.tokens);
+            if (w.p1 - w.p0 >= 2 && w.tokens >= moe_stage_min_rows()) has_agg_win = true;
+        }
+        const int lim = std::min(hi_, n_layer_);
+        for (int il = lo_; il < lim; ++il) {
+            if (agg_can_defer_tail(il)) {
+                has_defer_layer = true;
+                break;
+            }
+        }
+    }
+    bool want_win_outer =
+        should_agg_win_outer(agg_base_ok, next_ != nullptr, pass_ != nullptr, all_cached(), agg_wins.size(),
+                             has_agg_win, has_defer_layer, metal_agg_defer_gr_enabled());
+    const int need_h_res_rows = want_win_outer ? max_win_rows : all;
+    if (host && (!h_res_buf_.ptr || h_res_buf_.rows < need_h_res_rows))
+        alloc_h_res(need_h_res_rows, r_bytes);
+    // A pinned residual buffer can be read and written directly by every layer on UMA.
+    float* d_h_res = host && (metal_zero_copy_res_ || opt_.moe_agg) && h_res_buf_.pinned
+        ? static_cast<float*>(gpu::metal_host_ptr(h_res_buf_.ptr, size_t(need_h_res_rows) * r_bytes)) : nullptr;
+    if (host && want_win_outer && !d_h_res) {
+        // Pinned UMA mapping unavailable: fall back cleanly to legacy layer-outer path with full-prompt h_res_buf_.
+        want_win_outer = false;
+        if (!h_res_buf_.ptr || h_res_buf_.rows < all)
+            alloc_h_res(all, r_bytes);
+        if ((metal_zero_copy_res_ || opt_.moe_agg) && h_res_buf_.pinned) {
+            d_h_res = static_cast<float*>(gpu::metal_host_ptr(h_res_buf_.ptr, size_t(all) * r_bytes));
+        }
+    }
+#else
     if (host && (!h_res_buf_.ptr || h_res_buf_.rows < all))
         alloc_h_res(all, r_bytes);
-#if defined(STRATA_GPU_METAL)
-    // A pinned residual buffer can be read and written directly by every layer on UMA.
-    float* const d_h_res = host && (metal_zero_copy_res_ || opt_.moe_agg) && h_res_buf_.pinned
-        ? static_cast<float*>(gpu::metal_host_ptr(h_res_buf_.ptr, size_t(all) * r_bytes)) : nullptr;
-#else
     float* const d_h_res = nullptr;
 #endif
     const bool uma_res = d_h_res != nullptr;
 #if defined(STRATA_GPU_METAL)
-    const bool all_single_pack = std::all_of(packs_.begin(), packs_.end(), [](const Pack& pk) { return pk.n == 1; });
-    const bool agg_read_ok =
-        opt_.moe_agg && supports_moe_agg() && mmq_ && mq_ != nullptr && !opt_.dump && !split_ && !block_pass_ &&
-        n_co == 0 && all_single_pack && n_packs >= 2 && all >= kStageRows && (!host || uma_res) &&
-        mm_rows_active(n_embd_) && mm_rows_active(n_ff_exp_) && (n_embd_ % 64 == 0);
+    const bool agg_read_ok = agg_base_ok && (!host || uma_res);
+    const bool agg_win_outer = want_win_outer && agg_read_ok;
 #endif
     const auto home = [&](int p) { return h_res_buf_.ptr + (size_t) packs_[(size_t) p].at * r_row; };
     const auto half = [&](int p) {
@@ -25665,29 +25730,34 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
            "read");
         ck(cudaEventRecord((cudaEvent_t) ev_in_[p % 2], cs(rs_)), "read");
     };
-    for (int p = 0; p < n_packs; ++p) {
-        const Pack& pk = packs_[(size_t) p];
-        float* const rows = host ? home(p) : h_r_;
-        for (int c = pk.first; c < pk.first + pk.n; ++c) {
-            const Call& call = calls_[(size_t) c];
-            float* const at = rows + (size_t) (call.at - pk.at) * r_row;
-            if (pass_)
-                std::memcpy(at, pass_ + (size_t) (pos0 + call.at - pass_at_) * r_row, (size_t) call.m * r_bytes);
-            if (!pass_) {
-                if (call.seq != bound_) hold(call.seq);   // its pictures, none for a co-read
-                embed_rows(call.tok, call.pos, call.m, at);
+#if defined(STRATA_GPU_METAL)
+    if (!agg_win_outer || !host)
+#endif
+    {
+        for (int p = 0; p < n_packs; ++p) {
+            const Pack& pk = packs_[(size_t) p];
+            float* const rows = host ? home(p) : h_r_;
+            for (int c = pk.first; c < pk.first + pk.n; ++c) {
+                const Call& call = calls_[(size_t) c];
+                float* const at = rows + (size_t) (call.at - pk.at) * r_row;
+                if (pass_)
+                    std::memcpy(at, pass_ + (size_t) (pos0 + call.at - pass_at_) * r_row, (size_t) call.m * r_bytes);
+                if (!pass_) {
+                    if (call.seq != bound_) hold(call.seq);   // its pictures, none for a co-read
+                    embed_rows(call.tok, call.pos, call.m, at);
+                }
             }
+            if (host) continue;
+            ck(cudaMemcpyAsync(half(p), h_r_, (size_t) pk.m * r_bytes, cudaMemcpyHostToDevice, cs(st_)), "embed");
+            sync_st("embed");   // h_r_ is filled again
         }
-        if (host) continue;
-        ck(cudaMemcpyAsync(half(p), h_r_, (size_t) pk.m * r_bytes, cudaMemcpyHostToDevice, cs(st_)), "embed");
-        sync_st("embed");   // h_r_ is filled again
-    }
-    if (bound_ != lead) hold(lead);
-    if (uma_res) {
-        std::atomic_thread_fence(std::memory_order_release);
-    } else if (host) {
-        fetch(0);
-        fetch(1);
+        if (bound_ != lead) hold(lead);
+        if (uma_res) {
+            std::atomic_thread_fence(std::memory_order_release);
+        } else if (host) {
+            fetch(0);
+            fetch(1);
+        }
     }
     // a turn for each layer, and one for the model's output, which the draft block keeps a row of
     const int turns = hi_ - lo_ + (draft_ ? 1 : 0);
@@ -25754,7 +25824,300 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         ~WinLayerAhead() { cancel_and_join(); }
     } win_ahead;
 #endif
+#if defined(STRATA_GPU_METAL)
+    // Shared pre-Phase-A async cold-expert staging kickoff and Phase A / B / C window-layer driver
+    // used by both window-outer (agg_win_outer) and legacy layer-outer (agg_read_ok) paths.
+    const auto launch_agg_pre_stage = [&](Layer& L, int il, int win_tokens) {
+        if (all_cached()) return;
+        int ring_n = 0;
+        const bool ahead = moe_rows_ahead(win_tokens);
+        const bool metal_ring =
+            stage_ring_enabled() && ring_plan_for(L, &ring_n) && stage_ && gpu::host_view(stage_) != nullptr;
+        if (!ahead || !metal_ring) return;
+        plan_ahead(L, il);
+        const int n_ahead = (int) L.ahead.size();
+        if (n_ahead <= 0) return;
+        const int m_chunk[2] = {std::min(ring_n, n_ahead), std::max(0, std::min(ring_n, n_ahead - ring_n))};
+        const int32_t* p_chunk[2] = {L.ahead.data(), L.ahead.data() + m_chunk[0]};
+        bool chunk_present[2] = {false, false};
+        bool slot_used[2] = {mstage_half_[0].il == il, mstage_half_[1].il == il};
+        for (int c = 0; c < 2; ++c) {
+            if (m_chunk[c] <= 0) continue;
+            for (int s = 0; s < 2; ++s) {
+                if (mstage_half_[s].matches(il, p_chunk[c], m_chunk[c])) {
+                    chunk_present[c] = true;
+                    slot_used[s] = true;
+                    break;
+                }
+            }
+        }
+        bool submitted = false;
+        for (int c = 0; c < 2; ++c) {
+            if (m_chunk[c] <= 0 || chunk_present[c]) continue;
+            const int dst_slot = !slot_used[0] ? 0 : (!slot_used[1] ? 1 : -1);
+            if (dst_slot < 0) break;
+            if (!submitted) {
+                ck(gpu::metal::submit(cs(st_)), "expert staging");
+                submitted = true;
+            }
+            metal_stage_launch(L, il, p_chunk[c], m_chunk[c], (unsigned) dst_slot);
+            slot_used[dst_slot] = true;
+        }
+    };
+    const auto run_agg_window_layer = [&](Layer& L, int il, int k, int w_p0, int w_p1, int win_tokens, int win_at0,
+                                          int layer_next_moe, int tail_floats, float* fo0, float* rl0,
+                                          bool prev_deferred, bool allow_defer, auto&& pack_half) -> bool {
+        if (soft_mmap_ && host_min_free_bytes_ && !all_cached()) {
+            // A long prefill can fault in many GiB before it returns to the server's pressure poll.
+            // Leave room for this layer's distinct experts. Only sacrifice hot pages below the floor itself.
+            const size_t layer_bytes = saturating_mul_sz(
+                (size_t) std::min(n_expert_, win_tokens * n_used_), L.gu2() + L.d_bytes);
+            trim_soft_budget(saturating_add_sz(host_min_free_bytes_, layer_bytes));
+        }
+        launch_agg_pre_stage(L, il, win_tokens);
+        // Phase A: per-pack layer_head (fusing prior layer's deferred GR write when prev_deferred)
+        // + state mark + tail state save + FP16 quantize + router + moe_shared.
+        for (int p = w_p0; p < w_p1; ++p) {
+            const Pack& pk = packs_[(size_t) p];
+            const Call& call = calls_[(size_t) pk.first];
+            const int local_at = pk.at - win_at0;
+            if (call.seq != bound_) hold(call.seq);
+            r_ = pack_half(p);
+            pos_ = call.pos;
+            tok_ = call.tok;
+            uint8_t* const pack_xq = agg_d_xq_ + (size_t) local_at * (size_t) n_embd_ * 2;
+            if (prev_deferred) {
+                fo_ = agg_fo_ + (size_t) local_at * (size_t) n_embd_;
+                agg_set_deferred_tail(
+                    true, tail_floats > 0 ? (agg_tail_ + (size_t) local_at * (size_t) tail_floats) : nullptr);
+            }
+            {
+                InReadGuard head_guard(agg_layer_head_);
+                layer_head(L, il, call.m);
+            }
+            if (prev_deferred) {
+                fo_ = fo0;
+                agg_set_deferred_tail(false, nullptr);
+            }
+            if (uint8_t* state = call.mark >= 0 ? marks[call.mark].state : nullptr) {
+                uint8_t* const to = staged[(size_t) call.mark] ? staged[(size_t) call.mark] : state;
+                save_layer(il, pos_ + call.m, to);
+            }
+            if (tail_floats > 0) {
+                float* const tail_src = agg_tail_state_ptr();
+                if (!tail_src) throw std::logic_error("moe_agg: null agg_tail_state_ptr");
+                ck(cudaMemcpyAsync(agg_tail_ + (size_t) local_at * (size_t) tail_floats, tail_src,
+                                   (size_t) call.m * (size_t) tail_floats * sizeof(float),
+                                   cudaMemcpyDeviceToDevice, cs(st_)),
+                   "moe_agg tail save");
+            }
+            Mmq::quantize(xn_, nullptr, pack_xq, (int) L.gu_type, n_embd_, n_embd_, call.m, st_);
+            {
+                SameX same(*this);
+                if (quantize_once()) hold_x(xn_, n_embd_, call.m, (int) L.gu_type, pack_xq);
+                rl_ = agg_d_rl_ + (size_t) local_at * (size_t) n_expert_;
+                router_scores(L, call.m);
+                rl_ = rl0;
+                fo_ = agg_fo_ + (size_t) local_at * (size_t) n_embd_;
+                moe_shared(L, il, call.m);
+                fo_ = fo0;
+            }
+        }
+        ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+        ck(gpu::metal::submit(cs(st_)), "moe_agg phase A");
+        // Phase B: whole-window token-aggregated streaming MoE (pause dense DqCache so MoE uses dq_store)
+        dq_cache_pause(st_);
+        tok_ = tokens ? tokens + win_at0 : nullptr;
+        const int next_moe_il_for_window = (w_p1 == n_packs) ? layer_next_moe : -1;
+        moe_rows_agg(L, il, win_tokens, next_moe_il_for_window);
+        // Phase C: defer residual write into layer il+1's hc_attn gr_read_after_write when allowed & safe;
+        // otherwise restore each pack's tail state and materialize layer_tail() immediately.
+        const bool defer_this =
+            allow_defer && (k + 1 < turns) && (il + 1 < n_layer_) &&
+            layers_[(size_t) (il + 1)].moe && layers_[(size_t) (il + 1)].mmq &&
+            agg_can_defer_tail(il) && agg_fo_ != nullptr &&
+            (tail_floats == 0 || agg_tail_ != nullptr);
+        if (defer_this) return true;
+        for (int p = w_p0; p < w_p1; ++p) {
+            const Pack& pk = packs_[(size_t) p];
+            const Call& call = calls_[(size_t) pk.first];
+            const int local_at = pk.at - win_at0;
+            if (call.seq != bound_) hold(call.seq);
+            r_ = pack_half(p);
+            pos_ = call.pos;
+            tok_ = call.tok;
+            fo_ = agg_fo_ + (size_t) local_at * (size_t) n_embd_;
+            if (tail_floats > 0) {
+                float* const tail_dst = agg_tail_state_ptr();
+                ck(cudaMemcpyAsync(tail_dst, agg_tail_ + (size_t) local_at * (size_t) tail_floats,
+                                   (size_t) call.m * (size_t) tail_floats * sizeof(float),
+                                   cudaMemcpyDeviceToDevice, cs(st_)),
+                   "moe_agg tail restore");
+            }
+            layer_tail(L, il, call.m);
+            fo_ = fo0;
+            if (k == turns - 1) {
+                if (uint8_t* state = call.mark >= 0 ? marks[call.mark].state : nullptr) {
+                    uint8_t* const to = staged[(size_t) call.mark] ? staged[(size_t) call.mark] : state;
+                    const int64_t pos = pos_ + call.m;
+                    for (int j = n_layer_; j < (int) layers_.size(); ++j) save_layer(j, pos, to);
+                    save_last(to);
+                }
+            }
+        }
+        return false;
+    };
+#endif
     try {
+#if defined(STRATA_GPU_METAL)
+        if (agg_win_outer) {
+            struct AggDeferredGuard {
+                Engine& e;
+                ~AggDeferredGuard() { e.agg_set_deferred_tail(false, nullptr); }
+            } agg_deferred_guard{*this};
+            float* const fo0 = fo_;
+            float* const rl0 = rl_;
+            struct AggPtrGuard {
+                float*& fo;
+                float*& rl;
+                float* saved_fo;
+                float* saved_rl;
+                ~AggPtrGuard() {
+                    fo = saved_fo;
+                    rl = saved_rl;
+                }
+            } agg_ptr_guard{fo_, rl_, fo0, rl0};
+            const auto win_half = [&](int p, int win_at0) {
+                return uma_res ? d_h_res + (size_t) (packs_[(size_t) p].at - win_at0) * r_row
+                               : r0 + (size_t) p * part;
+            };
+            const int tail_floats = agg_tail_state_floats();
+            const int n_wins = (int) agg_wins.size();
+            const int total_steps = n_wins * turns;
+            for (int wi = 0; wi < n_wins; ++wi) {
+                const AggWindow& w = agg_wins[(size_t) wi];
+                const int win_at0 = packs_[(size_t) w.p0].at;
+                const bool win_agg = (w.p1 - w.p0 >= 2 && w.tokens >= moe_stage_min_rows());
+                if (host) {
+                    for (int p = w.p0; p < w.p1; ++p) {
+                        const Pack& pk = packs_[(size_t) p];
+                        const Call& call = calls_[(size_t) pk.first];
+                        float* const dst = h_res_buf_.ptr + (size_t) (pk.at - win_at0) * r_row;
+                        if (call.seq != bound_) hold(call.seq);
+                        embed_rows(call.tok, call.pos, call.m, dst);
+                    }
+                    if (bound_ != lead) hold(lead);
+                    std::atomic_thread_fence(std::memory_order_release);
+                }
+                if (win_agg) {
+                    // Allocate window buffers once before the layer loop so deferred agg_fo_/agg_tail_ never reallocate.
+                    ensure_agg_buffers(w.tokens, tail_floats);
+                }
+                bool prev_deferred = false;
+                for (int k = 0; k < turns; ++k) {
+                    const int il = lo_ + k;
+                    const int cur_step = wi * turns + k;
+                    if (turn && cur_step > 0 && !(*turn)(cur_step, total_steps)) {
+                        agg_set_deferred_tail(false, nullptr);
+                        if (up_) ck(cudaStreamSynchronize(cs(up_)), "read");
+                        sync_st("read");
+                        shared_ahead_ = false;
+                        rebind.now(false);
+                        r_ = r0;
+                        pos_ = pos0;
+                        return false;
+                    }
+                    if (n_packs >= 2) {
+                        if ((w.p1 - w.p0 >= 2) && il < n_layer_) {
+                            dq_cache_begin_layer(st_);
+                            metal_dq_cache_used_ = true;
+                        } else {
+                            dq_cache_pause(st_);
+                        }
+                    }
+                    if (k == 0 && il < n_layer_ && cross_layer_prefetch && !all_cached() && n_wins == 1)
+                        prefetch_layer_cold_experts(il);
+                    int layer_next_moe = -1;
+                    if (n_co == 0 && il < n_layer_) {
+                        const int lim = std::min(hi_, n_layer_);
+                        for (int j = il + 1; j < lim; ++j) {
+                            if (layers_[(size_t) j].moe) {
+                                layer_next_moe = j;
+                                break;
+                            }
+                        }
+                    }
+                    if (win_agg && il < n_layer_ && layers_[(size_t) il].moe && layers_[(size_t) il].mmq) {
+                        Layer& L = layers_[(size_t) il];
+                        if (cross_layer_prefetch && !all_cached() && n_wins == 1 && layer_next_moe >= 0) {
+                            prefetch_layer_cold_experts(layer_next_moe);
+                        }
+                        prev_deferred = run_agg_window_layer(
+                            L, il, k, w.p0, w.p1, w.tokens, win_at0, layer_next_moe, tail_floats, fo0, rl0,
+                            prev_deferred, /*allow_defer=*/true, [&](int p) { return win_half(p, win_at0); });
+                    } else {
+                        if (prev_deferred) {
+                            throw std::logic_error("moe_agg: deferred tail active entering non-agg layer or draft turn");
+                        }
+                        for (int p = w.p0; p < w.p1; ++p) {
+                            const Pack& pk = packs_[(size_t) p];
+                            for (int c = pk.first; c < pk.first + pk.n; ++c) {
+                                const Call& call = calls_[(size_t) c];
+                                if (call.seq != bound_) hold(call.seq);
+                                r_ = win_half(p, win_at0) + (size_t) (call.at - pk.at) * r_row;
+                                pos_ = call.pos;
+                                tok_ = call.tok;
+                                if (il < n_layer_) {
+                                    ring_last_call_ = (p == n_packs - 1 && c == pk.first + pk.n - 1);
+                                    read_next_moe_il_ = ring_last_call_ ? layer_next_moe : -1;
+                                    prefill_more_packs_ = (n_co == 0 && !ring_last_call_);
+                                    layer(il, call.m);
+                                    prefill_more_packs_ = false;
+                                    read_next_moe_il_ = -1;
+                                    ring_last_call_ = false;
+                                } else {
+                                    if (draft_h_from_residual()) {
+                                        const size_t dh = (size_t) draft_h_floats();
+                                        ck(cudaMemcpyAsync(hn_ + dh, r_, (size_t) call.m * dh * sizeof(float),
+                                                           cudaMemcpyDeviceToDevice, cs(st_)),
+                                           "draft");
+                                    } else {
+                                        output_rows(0, call.m, hn_ + n_embd_);
+                                    }
+                                    prefill_more_packs_ =
+                                        (n_co == 0 && !(p == n_packs - 1 && c == pk.first + pk.n - 1));
+                                    if (uma_res) r_ = r0;
+                                    draft_rows(call.tok, ahead_pos_ == pos_ && call.tok[0] == ahead_tok_ ? 1 : 0,
+                                               call.m);
+                                    prefill_more_packs_ = false;
+                                    ++read_draft_calls_;
+                                }
+                            }
+                            if (p == w.p0 && il < n_layer_ && cross_layer_prefetch && !all_cached() && n_wins == 1 &&
+                                layer_next_moe >= 0) {
+                                prefetch_layer_cold_experts(layer_next_moe);
+                            }
+                            const Call& call = calls_[(size_t) (pk.first + pk.n - 1)];
+                            if (uint8_t* state = call.mark >= 0 ? marks[call.mark].state : nullptr) {
+                                uint8_t* const to = staged[(size_t) call.mark] ? staged[(size_t) call.mark] : state;
+                                const int64_t pos = pos_ + call.m;
+                                if (il < n_layer_) save_layer(il, pos, to);
+                                if (k == turns - 1) {
+                                    for (int j = n_layer_; j < (int) layers_.size(); ++j) save_layer(j, pos, to);
+                                    save_last(to);
+                                }
+                            }
+                        }
+                    }
+                }
+                prev_deferred = false;
+                agg_set_deferred_tail(false, nullptr);
+                if (wi + 1 < n_wins) {
+                    sync_st("read");
+                }
+            }
+        } else
+#endif
         for (int k = 0; k < turns; ++k) {
             const int il = lo_ + k;
             // Between two turns the caller may give the read up.  The layers so far have the read's tokens in
@@ -25851,16 +26214,9 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                         rl = saved_rl;
                     }
                 } agg_ptr_guard{fo_, rl_, fo0, rl0};
-                for (int w_p0 = 0; w_p0 < n_packs;) {
-                    int w_p1 = w_p0;
-                    int win_tokens = 0;
-                    while (w_p1 < n_packs &&
-                           (w_p1 == w_p0 || win_tokens + packs_[(size_t) w_p1].m <= agg_max_window())) {
-                        win_tokens += packs_[(size_t) w_p1].m;
-                        ++w_p1;
-                    }
-                    if (w_p1 - w_p0 < 2 || win_tokens < moe_stage_min_rows()) {
-                        for (int p = w_p0; p < w_p1; ++p) {
+                for (const AggWindow& w : agg_wins) {
+                    if (w.p1 - w.p0 < 2 || w.tokens < moe_stage_min_rows()) {
+                        for (int p = w.p0; p < w.p1; ++p) {
                             const Pack& pk = packs_[(size_t) p];
                             const Call& call = calls_[(size_t) pk.first];
                             if (call.seq != bound_) hold(call.seq);
@@ -25880,133 +26236,13 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                                 }
                             }
                         }
-                        w_p0 = w_p1;
                         continue;
                     }
-                    if (soft_mmap_ && host_min_free_bytes_ && !all_cached()) {
-                        // A long prefill can fault in many GiB before it returns to the server's pressure poll.
-                        // Leave room for this layer's distinct experts. Only sacrifice hot pages below the floor itself.
-                        const size_t layer_bytes = saturating_mul_sz(
-                            (size_t) std::min(n_expert_, win_tokens * n_used_), L.gu2() + L.d_bytes);
-                        trim_soft_budget(saturating_add_sz(host_min_free_bytes_, layer_bytes));
-                    }
-                    ensure_agg_buffers(win_tokens, tail_floats);
-                    if (w_p0 > 0) dq_cache_resume(st_);
-                    const int win_at0 = packs_[(size_t) w_p0].at;
-                    // Pre-Phase-A async cold-expert staging kickoff to overlap behind Phase A.
-                    {
-                        int ring_n = 0;
-                        const bool ahead = moe_rows_ahead(win_tokens);
-                        const bool metal_ring = stage_ring_enabled() && ring_plan_for(L, &ring_n) && stage_ &&
-                                                gpu::host_view(stage_) != nullptr;
-                        if (ahead && metal_ring) {
-                            plan_ahead(L, il);
-                            const int n_ahead = (int) L.ahead.size();
-                            if (n_ahead > 0) {
-                                const int m_chunk[2] = {std::min(ring_n, n_ahead),
-                                                        std::max(0, std::min(ring_n, n_ahead - ring_n))};
-                                const int32_t* p_chunk[2] = {L.ahead.data(), L.ahead.data() + m_chunk[0]};
-                                bool chunk_present[2] = {false, false};
-                                bool slot_used[2] = {mstage_half_[0].il == il, mstage_half_[1].il == il};
-                                for (int c = 0; c < 2; ++c) {
-                                    if (m_chunk[c] <= 0) continue;
-                                    for (int s = 0; s < 2; ++s) {
-                                        if (mstage_half_[s].matches(il, p_chunk[c], m_chunk[c])) {
-                                            chunk_present[c] = true;
-                                            slot_used[s] = true;
-                                            break;
-                                        }
-                                    }
-                                }
-                                bool submitted = false;
-                                for (int c = 0; c < 2; ++c) {
-                                    if (m_chunk[c] <= 0 || chunk_present[c]) continue;
-                                    const int dst_slot = !slot_used[0] ? 0 : (!slot_used[1] ? 1 : -1);
-                                    if (dst_slot < 0) break;
-                                    if (!submitted) {
-                                        ck(gpu::metal::submit(cs(st_)), "expert staging");
-                                        submitted = true;
-                                    }
-                                    metal_stage_launch(L, il, p_chunk[c], m_chunk[c], (unsigned) dst_slot);
-                                    slot_used[dst_slot] = true;
-                                }
-                            }
-                        }
-                    }
-                    // Phase A: per-pack layer_head + state mark + tail state save + FP16 quantize + router + moe_shared
-                    for (int p = w_p0; p < w_p1; ++p) {
-                        const Pack& pk = packs_[(size_t) p];
-                        const Call& call = calls_[(size_t) pk.first];
-                        const int local_at = pk.at - win_at0;
-                        if (call.seq != bound_) hold(call.seq);
-                        r_ = half(p);
-                        pos_ = call.pos;
-                        tok_ = call.tok;
-                        uint8_t* const pack_xq = agg_d_xq_ + (size_t) local_at * (size_t) n_embd_ * 2;
-                        {
-                            InReadGuard head_guard(agg_layer_head_);
-                            layer_head(L, il, call.m);
-                        }
-                        if (uint8_t* state = call.mark >= 0 ? marks[call.mark].state : nullptr) {
-                            uint8_t* const to = staged[(size_t) call.mark] ? staged[(size_t) call.mark] : state;
-                            save_layer(il, pos_ + call.m, to);
-                        }
-                        if (tail_floats > 0) {
-                            float* const tail_src = agg_tail_state_ptr();
-                            if (!tail_src) throw std::logic_error("moe_agg: null agg_tail_state_ptr");
-                            ck(cudaMemcpyAsync(agg_tail_ + (size_t) local_at * (size_t) tail_floats, tail_src,
-                                               (size_t) call.m * (size_t) tail_floats * sizeof(float),
-                                               cudaMemcpyDeviceToDevice, cs(st_)),
-                               "moe_agg tail save");
-                        }
-                        Mmq::quantize(xn_, nullptr, pack_xq, (int) L.gu_type, n_embd_, n_embd_, call.m, st_);
-                        {
-                            SameX same(*this);
-                            if (quantize_once()) hold_x(xn_, n_embd_, call.m, (int) L.gu_type, pack_xq);
-                            rl_ = agg_d_rl_ + (size_t) local_at * (size_t) n_expert_;
-                            router_scores(L, call.m);
-                            rl_ = rl0;
-                            fo_ = agg_fo_ + (size_t) local_at * (size_t) n_embd_;
-                            moe_shared(L, il, call.m);
-                            fo_ = fo0;
-                        }
-                    }
-                    ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
-                    ck(gpu::metal::submit(cs(st_)), "moe_agg phase A");
-                    // Phase B: whole-window token-aggregated streaming MoE (pause dense DqCache so MoE uses dq_store)
-                    dq_cache_pause(st_);
-                    tok_ = tokens ? tokens + win_at0 : nullptr;
-                    const int next_moe_il_for_window = (w_p1 == n_packs) ? layer_next_moe : -1;
-                    moe_rows_agg(L, il, win_tokens, next_moe_il_for_window);
-                    // Phase C: restore each pack's tail state and finish its residual update.
-                    for (int p = w_p0; p < w_p1; ++p) {
-                        const Pack& pk = packs_[(size_t) p];
-                        const Call& call = calls_[(size_t) pk.first];
-                        const int local_at = pk.at - win_at0;
-                        if (call.seq != bound_) hold(call.seq);
-                        r_ = half(p);
-                        pos_ = call.pos;
-                        tok_ = call.tok;
-                        fo_ = agg_fo_ + (size_t) local_at * (size_t) n_embd_;
-                        if (tail_floats > 0) {
-                            float* const tail_dst = agg_tail_state_ptr();
-                            ck(cudaMemcpyAsync(tail_dst, agg_tail_ + (size_t) local_at * (size_t) tail_floats,
-                                               (size_t) call.m * (size_t) tail_floats * sizeof(float),
-                                               cudaMemcpyDeviceToDevice, cs(st_)),
-                               "moe_agg tail restore");
-                        }
-                        layer_tail(L, il, call.m);
-                        fo_ = fo0;
-                        if (k == turns - 1) {
-                            if (uint8_t* state = call.mark >= 0 ? marks[call.mark].state : nullptr) {
-                                uint8_t* const to = staged[(size_t) call.mark] ? staged[(size_t) call.mark] : state;
-                                const int64_t pos = pos_ + call.m;
-                                for (int j = n_layer_; j < (int) layers_.size(); ++j) save_layer(j, pos, to);
-                                save_last(to);
-                            }
-                        }
-                    }
-                    w_p0 = w_p1;
+                    ensure_agg_buffers(w.tokens, tail_floats);
+                    if (w.p0 > 0) dq_cache_resume(st_);
+                    const int win_at0 = packs_[(size_t) w.p0].at;
+                    (void) run_agg_window_layer(L, il, k, w.p0, w.p1, w.tokens, win_at0, layer_next_moe, tail_floats,
+                                                fo0, rl0, /*prev_deferred=*/false, /*allow_defer=*/false, half);
                 }
                 continue;
             }

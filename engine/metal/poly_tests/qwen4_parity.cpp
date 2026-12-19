@@ -3785,6 +3785,141 @@ int test_commit_compact_layer_cache_invalidation(g::Stream s) {
     return bad;
 }
 
+// 11) Bit-exactness of cross-layer deferred GR write + norm fusion across multi-pack window slices
+//     with offset agg_fo_ and agg_tail_ pointers (both q4_gr_write_norm_half no_xn=false/true and
+//     q4_gr_write_norm_quant for short tail packs < 32).
+int test_gr_agg_defer_parity(g::Stream s) {
+    int bad = 0;
+    const int hc = 4;
+    const float eps = 1e-6f;
+    const int packs[] = {64, 64, 37};
+    const int win_rows = 64 + 64 + 37;
+
+    for (int ne : {256, 2048, 5120}) {
+        const size_t r_elems = size_t(win_rows) * size_t(hc) * size_t(ne);
+        const size_t fo_elems = size_t(win_rows) * size_t(ne);
+        const size_t inj_elems = size_t(win_rows) * size_t(hc);
+        const size_t wn_elems = size_t(hc) * size_t(ne);
+
+        auto h_r = values(r_elems, 0.9f);
+        auto h_fo = values(fo_elems, 0.5f);
+        auto h_inj = values(inj_elems, 0.7f);
+        auto h_wn = values(wn_elems, 0.2f);
+        for (auto& v : h_wn) v += 1.0f;
+
+        Buffer d_agg_fo(h_fo);
+        Buffer d_agg_tail(h_inj);
+        Buffer d_wn(h_wn);
+
+        for (bool no_xn : {false, true}) {
+            Buffer d_r_ref(h_r);
+            Buffer d_r_got(h_r);
+            const size_t max_m = 64;
+            const size_t pack_r_elems = max_m * size_t(hc) * size_t(ne);
+            Buffer d_xn_ref(pack_r_elems * sizeof(float));
+            Buffer d_xn_got(pack_r_elems * sizeof(float));
+            Buffer d_mq_ref(pack_r_elems * sizeof(uint16_t));
+            Buffer d_mq_got(pack_r_elems * sizeof(uint16_t));
+            Buffer d_inv_ref(max_m * size_t(hc) * sizeof(float));
+            Buffer d_inv_got(max_m * size_t(hc) * sizeof(float));
+
+            int local_at = 0;
+            for (int pi = 0; pi < 3; ++pi) {
+                const int m = packs[pi];
+                const size_t r_off = size_t(local_at) * size_t(hc) * size_t(ne);
+                const size_t fo_off = size_t(local_at) * size_t(ne);
+                const size_t inj_off = size_t(local_at) * size_t(hc);
+                const size_t cur_r_elems = size_t(m) * size_t(hc) * size_t(ne);
+                const size_t cur_inv_elems = size_t(m) * size_t(hc);
+
+                // Reference: separate Phase C q4_gr_write + next-layer q4_gr_norm_half
+                p::q4_gr_write(d_r_ref.as() + r_off, d_agg_fo.as() + fo_off, d_agg_tail.as() + inj_off,
+                               ne, hc, m, s);
+                p::q4_gr_norm_half(d_r_ref.as() + r_off, d_wn.as(), d_xn_ref.as(), d_mq_ref.ptr,
+                                   ne, hc, m, eps, s, no_xn ? d_inv_ref.as() : nullptr);
+
+                // Fused deferred: single q4_gr_write_norm_half using offset agg_fo_ and agg_tail_ slices
+                p::q4_gr_write_norm_half(d_r_got.as() + r_off, d_agg_fo.as() + fo_off, d_agg_tail.as() + inj_off,
+                                         d_wn.as(), d_xn_got.as(), d_mq_got.ptr,
+                                         ne, hc, m, eps, s, no_xn ? d_inv_got.as() : nullptr);
+                ck(g::stream_synchronize(s));
+
+                auto mq_ref = d_mq_ref.read<uint16_t>(cur_r_elems);
+                auto mq_got = d_mq_got.read<uint16_t>(cur_r_elems);
+                if (std::memcmp(mq_ref.data(), mq_got.data(), cur_r_elems * sizeof(uint16_t)) != 0) {
+                    std::printf("FAIL gr_agg_defer mq mismatch ne=%d no_xn=%d pack=%d (local_at=%d m=%d)\n",
+                                ne, int(no_xn), pi, local_at, m);
+                    ++bad;
+                }
+                if (!no_xn) {
+                    auto xn_ref = d_xn_ref.read<uint32_t>(cur_r_elems);
+                    auto xn_got = d_xn_got.read<uint32_t>(cur_r_elems);
+                    if (std::memcmp(xn_ref.data(), xn_got.data(), cur_r_elems * sizeof(uint32_t)) != 0) {
+                        std::printf("FAIL gr_agg_defer xn mismatch ne=%d pack=%d (local_at=%d m=%d)\n",
+                                    ne, pi, local_at, m);
+                        ++bad;
+                    }
+                } else {
+                    auto inv_ref = d_inv_ref.read<uint32_t>(cur_inv_elems);
+                    auto inv_got = d_inv_got.read<uint32_t>(cur_inv_elems);
+                    if (std::memcmp(inv_ref.data(), inv_got.data(), cur_inv_elems * sizeof(uint32_t)) != 0) {
+                        std::printf("FAIL gr_agg_defer inv mismatch ne=%d pack=%d (local_at=%d m=%d)\n",
+                                    ne, pi, local_at, m);
+                        ++bad;
+                    }
+                }
+                local_at += m;
+            }
+
+            auto r_ref_all = d_r_ref.read<uint32_t>(r_elems);
+            auto r_got_all = d_r_got.read<uint32_t>(r_elems);
+            if (std::memcmp(r_ref_all.data(), r_got_all.data(), r_elems * sizeof(uint32_t)) != 0) {
+                std::printf("FAIL gr_agg_defer r mismatch ne=%d no_xn=%d\n", ne, int(no_xn));
+                ++bad;
+            }
+        }
+
+        // Also check short tail pack (m=15 < 32) through q4_gr_write_norm_quant at non-zero offset
+        const int tail_at = 128;
+        const int tail_m = 15;
+        const size_t r_off = size_t(tail_at) * size_t(hc) * size_t(ne);
+        const size_t fo_off = size_t(tail_at) * size_t(ne);
+        const size_t inj_off = size_t(tail_at) * size_t(hc);
+        const size_t cur_r_elems = size_t(tail_m) * size_t(hc) * size_t(ne);
+        const size_t qb = k::native_q8_1_bytes(ne, tail_m * hc);
+
+        Buffer d_r_ref(h_r), d_r_got(h_r);
+        Buffer d_xn_ref(cur_r_elems * sizeof(float)), d_xn_got(cur_r_elems * sizeof(float));
+        Buffer d_xq_ref(qb), d_xq_got(qb);
+
+        p::q4_gr_write(d_r_ref.as() + r_off, d_agg_fo.as() + fo_off, d_agg_tail.as() + inj_off,
+                       ne, hc, tail_m, s);
+        p::q4_gr_norm_quant(d_r_ref.as() + r_off, d_wn.as(), d_xn_ref.as(), d_xq_ref.ptr,
+                            ne, hc, tail_m, eps, s);
+        p::q4_gr_write_norm_quant(d_r_got.as() + r_off, d_agg_fo.as() + fo_off, d_agg_tail.as() + inj_off,
+                                  d_wn.as(), d_xn_got.as(), d_xq_got.ptr,
+                                  ne, hc, tail_m, eps, s);
+        ck(g::stream_synchronize(s));
+
+        auto rr = d_r_ref.read<uint32_t>(r_elems);
+        auto rg = d_r_got.read<uint32_t>(r_elems);
+        auto xr = d_xn_ref.read<uint32_t>(cur_r_elems);
+        auto xg = d_xn_got.read<uint32_t>(cur_r_elems);
+        auto qr = d_xq_ref.read<uint8_t>(qb);
+        auto qg = d_xq_got.read<uint8_t>(qb);
+        if (std::memcmp(rr.data(), rg.data(), r_elems * sizeof(uint32_t)) != 0 ||
+            std::memcmp(xr.data(), xg.data(), cur_r_elems * sizeof(uint32_t)) != 0 ||
+            std::memcmp(qr.data(), qg.data(), qb) != 0) {
+            std::printf("FAIL gr_agg_defer short tail q4_gr_write_norm_quant ne=%d\n", ne);
+            ++bad;
+        }
+    }
+    if (bad == 0) {
+        std::printf("gr_agg_defer_parity: 0-bit diff across ne={256,2048,5120}, no_xn={0,1}, multi-pack + tail\n");
+    }
+    return bad;
+}
+
 }  // namespace
 
 int main() {
@@ -3802,6 +3937,7 @@ int main() {
     bad += test_qsa_topk_small_and_attend_gated(s);
     bad += test_multi_seq_qsa_and_ro_gdn(s);
     bad += test_commit_compact_layer_cache_invalidation(s);
+    bad += test_gr_agg_defer_parity(s);
     ck(g::stream_destroy(s));
     if (bad) std::printf("FAIL: %d total mismatches\n", bad);
     else std::printf("PASS: all Qwen4 Metal parity checks\n");

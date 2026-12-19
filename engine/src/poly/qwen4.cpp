@@ -2651,6 +2651,7 @@ void Qwen4::reset_call() {
     ple_wait_needed_ = false;
     gr_deferred_write_ = false;
     gr_deferred_moe_combine_ = false;
+    gr_deferred_inj_ptr_ = nullptr;
     sh_gu_mode_ = 0;
     df2_row_off_ = 0;
     df2_l36_ev_ready_ = false;
@@ -6909,18 +6910,39 @@ void Qwen4::apply_loop_mixer(int pass, int mi, const float* m_src, int n) {
 #endif
 }
 
+bool Qwen4::agg_can_defer_tail(int il) const {
+    if (loop_on() || opt_.dump) return false;
+    if (il < lo_ || il + 1 >= hi_ || il + 1 >= n_layer_) return false;
+    if ((size_t) (il + 1) >= blocks_.size() || (size_t) (il + 1) >= layers_.size()) return false;
+    if (blocks_[(size_t) (il + 1)].has_ple) return false;
+    if (df2_ && !df2_tap_block_input_ && il < (int) df2_tap_slot_.size() && df2_tap_slot_[(size_t) il] >= 0)
+        return false;
+    if (opt_.defer_rank >= 0 && can_defer_step(il)) return false;
+    return layers_[(size_t) il].moe && layers_[(size_t) il].mmq &&
+           layers_[(size_t) (il + 1)].moe && layers_[(size_t) (il + 1)].mmq;
+}
+
+void Qwen4::agg_set_deferred_tail(bool active, const float* tail_state) {
+    gr_deferred_write_ = active;
+    gr_deferred_moe_combine_ = false;
+    gr_deferred_inj_ptr_ = active ? tail_state : nullptr;
+}
+
 void Qwen4::layer_head(Layer& L, int il, int n) {
     if (il == lo_ && (!loop_on() || il != loop_core_start_ || pass_ == 0)) {
         if (il != loop_core_start_) pass_ = 0;
         gr_deferred_write_ = false;
         gr_deferred_moe_combine_ = false;
+        gr_deferred_inj_ptr_ = nullptr;
     }
     Block& B = blocks_[(size_t) il];
     CacheSlot& S = active_slot(il);
     const bool deferred = gr_deferred_write_;
     const bool deferred_mc = gr_deferred_moe_combine_;
+    const float* const deferred_inj = gr_deferred_inj_ptr_ ? gr_deferred_inj_ptr_ : gr_inj_ffn_;
     gr_deferred_write_ = false;
     gr_deferred_moe_combine_ = false;
+    gr_deferred_inj_ptr_ = nullptr;
     sh_gu_mode_ = 0;
     if (B.has_ple) {
         ple(B, n);
@@ -6960,13 +6982,13 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
 #if defined(STRATA_GPU_METAL)
         if (deferred_mc) {
             const Q4GrMoeCombine mc{sh_fo_, sg_, d_, d_wts_, n_used_};
-            gr_read_after_write(B.hc_attn, r_, fo_, gr_inj_ffn_, xn_, gr_xq, gr_inj_attn_, n, &mc);
+            gr_read_after_write(B.hc_attn, r_, fo_, deferred_inj, xn_, gr_xq, gr_inj_attn_, n, &mc);
         } else {
-            gr_read_after_write(B.hc_attn, r_, fo_, gr_inj_ffn_, xn_, gr_xq, gr_inj_attn_, n);
+            gr_read_after_write(B.hc_attn, r_, fo_, deferred_inj, xn_, gr_xq, gr_inj_attn_, n);
         }
 #else
         (void) deferred_mc;
-        gr_read_after_write(B.hc_attn, r_, fo_, gr_inj_ffn_, xn_, gr_xq, gr_inj_attn_, n);
+        gr_read_after_write(B.hc_attn, r_, fo_, deferred_inj, xn_, gr_xq, gr_inj_attn_, n);
 #endif
     } else {
         gr_read(B.hc_attn, r_, xn_, gr_xq, gr_inj_attn_, n);
