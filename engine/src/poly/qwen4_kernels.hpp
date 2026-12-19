@@ -459,6 +459,13 @@ bool gdn_conv4_step_sigmoid_strided_try(
     float* alpha, float* beta, int ab_stride, const float* dt, const float* a,
     float* state, const float* z, int z_stride, const float* norm,
     float* out, void* out_h, int dim, int heads, int keys, int rows, float eps, void* stream);
+
+/// Fused QSA split-attend + merge + sigmoid gate + Q8_1 quantization over native NVFP4-G16 KV pools.
+/// Returns true if launched via the split path; false to fall back unfused.
+bool q4_qsa_attend_nvfp4_gated_try(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
+                                   const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                                   float* out, const float* qg, void* q8, float* part_buf, size_t part_floats,
+                                   int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream);
 #else
 /// Multi-sequence variant of q4_gdn_decode_fused for Engine::step() (replaces 2x q4_split_2d + conv4_silu_seqs +
 /// gdn_step_seqs_sigmoid + B.wo Q8_1 quant: 8 launches -> 3 launches across all sequences in one pass).
@@ -548,8 +555,9 @@ void q4_head2_pack(const void* head_q6k, int n_in, int64_t n_rows, void* copy, v
 /// their copy's scores.  *out may be mapped host memory.
 void q4_head2_pick(const void* copy, const void* head_q6k, const float* x, int64_t n_rows, void* scratch,
                    Likeliest* out, void* stream);
+#endif
 
-// ---- 8. Native Unrotated NVFP4-G16 KV Cache Kernels (--kv nvfp4, SM80+ CUDA; qwen4.cu) ----
+// ---- 8. Native Unrotated NVFP4-G16 KV Cache Kernels (--kv nvfp4, SM80+ CUDA & Metal; qwen4.cu / metal qwen4.cpp) ----
 
 /// Quantize `rows` K and V vectors [rows, n_kv, head_dim] into native NVFP4-G16 KV pools starting at row `pos`
 /// (or wrapped modulo `ring` when `ring > 0`). Per-head stride is head_dim/2 + head_dim/16 bytes (144 B at HD=256).
@@ -561,15 +569,16 @@ void q4_kv_store_nvfp4_at(const float* k, const float* v, uint8_t* k_nvfp4, uint
                           int n_kv, int head_dim, const long long* at, int rows, int ring, void* stream);
 
 /// Sparse QSA GQA attention directly over native NVFP4-G16 K/V pools.
-/// Uses split-K fused CUDA decode when rows <= 16 and part_buf fits, SM80+ FP16 Tensor Core prompt attention
-/// (exact E2M1 x UE4M3 -> FP16) when rows > 16 and dim == 256 on Ampere+, and fused SIMT batch fallback otherwise.
+/// Uses split-K fused decode when rows <= 16 and part_buf fits, FP16 MMA/Tensor Core prompt attention
+/// (exact E2M1 x UE4M3 -> FP16) when rows > 16 and dim == 256, and fused SIMT batch fallback otherwise.
 void q4_qsa_attend_nvfp4(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
                          const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                          float* out, float* part_buf, size_t part_floats,
                          int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream);
 
-/// For tests: false forces q4_qsa_attend_nvfp4() to take the fused SIMT batch kernel instead of the SM80+ FP16
-/// Tensor Core prompt kernel so the two can be compared against each other and FP64 (default true).
+/// For tests: false forces q4_qsa_attend_nvfp4() (and on Metal, q4_attend_nvfp4()) to take the fused SIMT batch
+/// kernel instead of the FP16 MMA/Tensor Core prompt kernel so the two can be compared against each other and FP64
+/// (default true).
 void q4_qsa_attend_nvfp4_tc(bool on);
 
 /// Dense causal (or `whole`) GQA attention directly over native NVFP4-G16 K/V pools.
@@ -581,6 +590,7 @@ void q4_attend_nvfp4(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nv
                      bool whole = false, const long long* at = nullptr, int room = 0,
                      int ring = 0, float* ml_out = nullptr);
 
+#if !defined(STRATA_GPU_METAL)
 // ---- 9. Opt-in Batched FP16 KV Append (STRATA_POLY_BATCH_KV_F16=1, ported from upstream 744b5d74b) ----
 
 /// True when STRATA_POLY_BATCH_KV_F16=1 is set (default OFF).
