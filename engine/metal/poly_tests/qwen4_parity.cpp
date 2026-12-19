@@ -2,6 +2,7 @@
 #include "test_utils.hpp"
 #include "../src/poly/hw_topo.hpp"
 #include "../src/poly/quantized.hpp"
+#include "mmq.hpp"
 #include "qwen4_kernels.hpp"
 #include "strata/gpu/metal.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -4104,6 +4105,333 @@ int test_qsa_prefill_mpp_and_topk2pass(g::Stream s) {
     return bad;
 }
 
+int test_gr_up_mean_mpp(g::Stream s) {
+    int bad = 0;
+    const bool prev_opt = g::metal::optimize();
+    const char* prev_env_raw = std::getenv("STRATA_METAL_GR_FUSED");
+    const bool had_prev_env = (prev_env_raw != nullptr);
+    const std::string prev_env = had_prev_env ? std::string(prev_env_raw) : std::string();
+
+    auto restore_env = [&]() {
+        if (had_prev_env) setenv("STRATA_METAL_GR_FUSED", prev_env.c_str(), 1);
+        else unsetenv("STRATA_METAL_GR_FUSED");
+    };
+
+    g::metal::set_optimize(true);
+    p::metal_detail::MetalHwTopo topo = p::metal_detail::hw_topo();
+    topo.is_apple10 = true;
+    p::metal_detail::set_hw_topo_override_for_test(&topo);
+    setenv("STRATA_METAL_GR_FUSED", "1", 1);
+
+    const int n_embd = 2048, hc = 4, hc_lr = 256;
+    const int n_out = hc * n_embd;
+
+    struct PackedW {
+        std::vector<uint8_t> bytes;
+        std::vector<float> deq;
+    };
+    auto pack_weights = [&](int wt, const std::vector<float>& wf) -> PackedW {
+        PackedW out;
+        out.deq.resize(wf.size());
+        if (wt == int(GGML_TYPE_F16)) {
+            out.bytes.resize(wf.size() * 2);
+            auto* dst = reinterpret_cast<ggml_fp16_t*>(out.bytes.data());
+            for (size_t i = 0; i < wf.size(); ++i) {
+                dst[i] = ggml_fp32_to_fp16(wf[i]);
+                out.deq[i] = ggml_fp16_to_fp32(dst[i]);
+            }
+        } else if (wt == int(GGML_TYPE_BF16)) {
+            out.bytes.resize(wf.size() * 2);
+            auto* dst = reinterpret_cast<ggml_bf16_t*>(out.bytes.data());
+            for (size_t i = 0; i < wf.size(); ++i) {
+                dst[i] = ggml_fp32_to_bf16(wf[i]);
+                out.deq[i] = ggml_bf16_to_fp32(dst[i]);
+            }
+        } else {
+            const ggml_type gt = ggml_type(wt);
+            ggml_quantize_init(gt);
+            const size_t wb = k::native_mmvq_weight_bytes(wt, hc_lr, n_out);
+            out.bytes.resize(wb);
+            std::vector<float> imp(hc_lr, 1.0f);
+            ggml_quantize_chunk(gt, wf.data(), out.bytes.data(), 0, n_out, hc_lr, imp.data());
+            ggml_get_type_traits(gt)->to_float(out.bytes.data(), out.deq.data(), out.deq.size());
+        }
+        return out;
+    };
+
+    auto w_base = values(size_t(n_out) * size_t(hc_lr), 0.35f);
+    auto w_f16 = pack_weights(int(GGML_TYPE_F16), w_base);
+    Buffer d_wf16(w_f16.bytes.size());
+    d_wf16.put(w_f16.bytes.data(), w_f16.bytes.size());
+
+    // 1) Guard & rollback checks
+    {
+        const int g_rows = 32;
+        auto lo = values(size_t(g_rows) * hc_lr, 0.5f);
+        auto r = values(size_t(g_rows) * hc * n_embd, 0.7f);
+        auto inv = values(size_t(g_rows) * hc, 0.5f);
+        auto wn = values(size_t(hc) * n_embd, 0.2f);
+        Buffer d_lo(lo), d_r(r), d_inv(inv), d_wn(wn), d_out(size_t(g_rows) * n_embd * 4);
+
+        auto expect_false = [&](bool got, const char* what) {
+            if (got) {
+                std::printf("FAIL gr_up_mean_mpp guard (%s): expected false, got true\n", what);
+                ++bad;
+            }
+        };
+        expect_false(p::q4_gr_up_mean_mpp_try(int(GGML_TYPE_F16), d_wf16.ptr, d_lo.as(), d_r.as(), d_inv.as(),
+                                              d_wn.as(), d_out.as(), n_embd, hc, hc_lr, 16, s),
+                     "rows=16");
+        expect_false(p::q4_gr_up_mean_mpp_try(int(GGML_TYPE_F16), d_wf16.ptr, d_lo.as(), d_r.as(), d_inv.as(),
+                                              d_wn.as(), d_out.as(), n_embd, 2, hc_lr, g_rows, s),
+                     "hc=2");
+        expect_false(p::q4_gr_up_mean_mpp_try(int(GGML_TYPE_F16), d_wf16.ptr, d_lo.as(), d_r.as(), d_inv.as(),
+                                              d_wn.as(), d_out.as(), n_embd, hc, 128, g_rows, s),
+                     "hc_lr=128");
+        expect_false(p::q4_gr_up_mean_mpp_try(int(GGML_TYPE_F16), d_wf16.ptr, d_lo.as(), d_r.as(), d_inv.as(),
+                                              d_wn.as(), d_out.as(), 96, hc, hc_lr, g_rows, s),
+                     "n_embd=96");
+        expect_false(p::q4_gr_up_mean_mpp_try(int(GGML_TYPE_F32), d_wf16.ptr, d_lo.as(), d_r.as(), d_inv.as(),
+                                              d_wn.as(), d_out.as(), n_embd, hc, hc_lr, g_rows, s),
+                     "w_type=F32");
+        expect_false(p::q4_gr_up_mean_mpp_try(int(GGML_TYPE_F16), d_wf16.ptr, d_lo.as(), d_r.as(), d_inv.as(),
+                                              d_wn.as(), d_r.as(), n_embd, hc, hc_lr, g_rows, s),
+                     "alias out==r");
+
+        // Rollback via STRATA_METAL_GR_FUSED=0 / false / off
+        for (const char* off_val : {"0", "false", "off"}) {
+            setenv("STRATA_METAL_GR_FUSED", off_val, 1);
+            char lbl[64];
+            std::snprintf(lbl, sizeof(lbl), "STRATA_METAL_GR_FUSED=%s", off_val);
+            expect_false(p::q4_gr_up_mean_mpp_try(int(GGML_TYPE_F16), d_wf16.ptr, d_lo.as(), d_r.as(), d_inv.as(),
+                                                  d_wn.as(), d_out.as(), n_embd, hc, hc_lr, g_rows, s),
+                         lbl);
+        }
+        setenv("STRATA_METAL_GR_FUSED", "1", 1);
+
+        // Non-Apple10 guard
+        topo.is_apple10 = false;
+        p::metal_detail::set_hw_topo_override_for_test(&topo);
+        expect_false(p::q4_gr_up_mean_mpp_try(int(GGML_TYPE_F16), d_wf16.ptr, d_lo.as(), d_r.as(), d_inv.as(),
+                                              d_wn.as(), d_out.as(), n_embd, hc, hc_lr, g_rows, s),
+                     "is_apple10=false");
+        topo.is_apple10 = true;
+        p::metal_detail::set_hw_topo_override_for_test(&topo);
+
+        // optimize=false guard
+        g::metal::set_optimize(false);
+        expect_false(p::q4_gr_up_mean_mpp_try(int(GGML_TYPE_F16), d_wf16.ptr, d_lo.as(), d_r.as(), d_inv.as(),
+                                              d_wn.as(), d_out.as(), n_embd, hc, hc_lr, g_rows, s),
+                     "optimize=false");
+        g::metal::set_optimize(true);
+    }
+
+    p::Mmq mmq;
+    const int weight_types[] = {
+        int(GGML_TYPE_F16),
+        int(GGML_TYPE_BF16),
+        int(GGML_TYPE_Q8_0),
+        int(GGML_TYPE_Q4_K),
+        int(GGML_TYPE_Q5_K),
+        int(GGML_TYPE_Q6_K),
+    };
+
+    // 2) Full parity matrix across F16, BF16, Q8_0, Q4_K, Q5_K, Q6_K x rows={32, 65, 512, 1024}
+    //    Includes non-unit gr_inv, distinct per-stream w_norm[4, n_embd], and extreme +/- logits for sigmoid saturation.
+    {
+        std::vector<float> wn(size_t(hc) * size_t(n_embd));
+        auto wn_noise = values(wn.size(), 0.25f);
+        for (int c = 0; c < hc; ++c) {
+            for (int d = 0; d < n_embd; ++d) {
+                wn[size_t(c) * n_embd + d] = 0.65f + 0.45f * float(c) + wn_noise[size_t(c) * n_embd + d];
+            }
+        }
+        Buffer d_wn(wn);
+
+        const int max_rows = 1024;
+        auto lo_all = values(size_t(max_rows) * hc_lr, 0.7f);
+        // Saturate gate logits to extreme positive/negative values on rows 0..3 and rows 64..67
+        for (int t : {0, 1, 2, 3, 64, 65, 66, 67}) {
+            const float scale = (t & 1) ? -25.0f : 25.0f;
+            for (int i = 0; i < hc_lr; ++i) lo_all[size_t(t) * hc_lr + i] *= scale;
+        }
+        auto r_all = values(size_t(max_rows) * hc * n_embd, 1.3f);
+        auto inv_all = values(size_t(max_rows) * hc, 0.9f);
+        for (float& v : inv_all) v = 1.4f + v;  // strictly positive non-unit scales in [0.5, 2.3]
+
+        Buffer d_lo(lo_all), d_r(r_all), d_inv(inv_all);
+        Buffer d_lo_h(size_t(max_rows) * hc_lr * 2);
+        Buffer d_lo_q(p::Mmq::q8_bytes(max_rows, hc_lr));
+        Buffer d_gate_ref(size_t(max_rows) * n_out * 4);
+        Buffer d_out_ref(size_t(max_rows) * n_embd * 4);
+        Buffer d_out_got(size_t(max_rows) * n_embd * 4);
+
+        for (int wt : weight_types) {
+            const ggml_type gt = ggml_type(wt);
+            const char* tname = ggml_type_name(gt);
+            PackedW pw = pack_weights(wt, w_base);
+            Buffer d_w(pw.bytes.size());
+            d_w.put(pw.bytes.data(), pw.bytes.size());
+
+            for (int rows : {32, 65, 512, 1024}) {
+                // Reference unfused GPU path: mat(w_up, lo) -> d_gate_ref, then q4_gr_gate_mean_r
+                if (wt == int(GGML_TYPE_F16) || wt == int(GGML_TYPE_BF16)) {
+                    p::metal_detail::to_half(d_lo.as(), d_lo_h.ptr, hc_lr, hc_lr, rows, s);
+                    const auto prec = (wt == int(GGML_TYPE_BF16)) ? p::metal_detail::GemmPrec::F16_BF16
+                                                                  : p::metal_detail::GemmPrec::F16;
+                    if (!p::metal_detail::mm_gemm_ex(d_lo_h.ptr, d_w.ptr, d_gate_ref.as(), rows, n_out, hc_lr, prec, s)) {
+                        std::printf("FAIL gr_up_mean_mpp ref mm_gemm_ex returned false (%s rows=%d)\n", tname, rows);
+                        ++bad;
+                        continue;
+                    }
+                } else {
+                    p::Mmq::quantize(d_lo.as(), nullptr, d_lo_q.ptr, wt, hc_lr, hc_lr, rows, s);
+                    mmq.mul(d_w.ptr, wt, n_out, hc_lr, 0, 1, d_lo_q.ptr, nullptr, nullptr, rows, rows,
+                            d_gate_ref.as(), n_out, s);
+                }
+                p::q4_gr_gate_mean_r(d_r.as(), d_inv.as(), d_wn.as(), d_gate_ref.as(), d_out_ref.as(),
+                                     nullptr, n_embd, hc, rows, s);
+
+                // Fused Metal 4 MPP path
+                ck(g::memset_async(d_out_got.ptr, 0, size_t(rows) * n_embd * 4, s));
+                const bool ok = p::q4_gr_up_mean_mpp_try(wt, d_w.ptr, d_lo.as(), d_r.as(), d_inv.as(),
+                                                         d_wn.as(), d_out_got.as(), n_embd, hc, hc_lr, rows, s);
+                ck(g::stream_synchronize(s));
+                if (!ok) {
+                    std::printf("FAIL q4_gr_up_mean_mpp_try returned false (%s rows=%d)\n", tname, rows);
+                    ++bad;
+                    continue;
+                }
+                const size_t out_n = size_t(rows) * n_embd;
+                auto got_v = d_out_got.read(out_n);
+                auto ref_v = d_out_ref.read(out_n);
+                char lbl[96];
+                std::snprintf(lbl, sizeof(lbl), "gr_up_mean_mpp %s rows=%d vs gpu_ref", tname, rows);
+                bad += compare(got_v, ref_v, lbl, 1e-3f);
+
+                // Independent CPU FP64 reference check at non-aligned rows=65 across all weight types
+                if (rows == 65) {
+                    std::vector<float> cpu_ref(out_n, 0.0f);
+                    for (int t = 0; t < rows; ++t) {
+                        for (int d = 0; d < n_embd; ++d) {
+                            double acc = 0.0;
+                            for (int c = 0; c < hc; ++c) {
+                                const size_t w_row = size_t(c * n_embd + d) * hc_lr;
+                                double g_dot = 0.0;
+                                for (int kk = 0; kk < hc_lr; ++kk) {
+                                    g_dot += double(lo_all[size_t(t) * hc_lr + kk]) * double(pw.deq[w_row + kk]);
+                                }
+                                const double g = 1.0 / (1.0 + std::exp(-g_dot));
+                                const double x = (double(r_all[(size_t(t) * hc + c) * n_embd + d]) *
+                                                  double(inv_all[size_t(t) * hc + c])) *
+                                                 double(wn[size_t(c) * n_embd + d]);
+                                acc += g * x;
+                            }
+                            cpu_ref[size_t(t) * n_embd + d] = float(acc * 0.25);
+                        }
+                    }
+                    std::snprintf(lbl, sizeof(lbl), "gr_up_mean_mpp %s rows=65 vs cpu_fp64", tname);
+                    bad += compare(got_v, cpu_ref, lbl, 3e-3f);
+                }
+            }
+        }
+
+        // 3) Verify shared layer_dq_cache() reuse across consecutive calls for quantized w_up
+        {
+            const int rows = 65;
+            PackedW pw8 = pack_weights(int(GGML_TYPE_Q8_0), w_base);
+            Buffer d_w8(pw8.bytes.size());
+            d_w8.put(pw8.bytes.data(), pw8.bytes.size());
+            Buffer d_o1(size_t(rows) * n_embd * 4), d_o2(size_t(rows) * n_embd * 4);
+
+            p::dq_cache_begin_layer(s);
+            p::metal_detail::dq_cache_reset_stats();
+            const bool ok1 = p::q4_gr_up_mean_mpp_try(int(GGML_TYPE_Q8_0), d_w8.ptr, d_lo.as(), d_r.as(), d_inv.as(),
+                                                      d_wn.as(), d_o1.as(), n_embd, hc, hc_lr, rows, s);
+            const bool ok2 = p::q4_gr_up_mean_mpp_try(int(GGML_TYPE_Q8_0), d_w8.ptr, d_lo.as(), d_r.as(), d_inv.as(),
+                                                      d_wn.as(), d_o2.as(), n_embd, hc, hc_lr, rows, s);
+            ck(g::stream_synchronize(s));
+            const auto st = p::metal_detail::dq_cache_stats();
+            p::dq_cache_end_read(s);
+            if (!ok1 || !ok2) {
+                std::printf("FAIL gr_up_mean_mpp layer_dq_cache call returned false\n");
+                ++bad;
+            } else {
+                bad += compare(d_o2.read(size_t(rows) * n_embd), d_o1.read(size_t(rows) * n_embd),
+                               "gr_up_mean_mpp layer_dq_cache repeat", 0.0f);
+                if (st.active && (st.misses != 1 || st.hits != 1)) {
+                    std::printf("FAIL gr_up_mean_mpp layer_dq_cache stats: misses=%llu hits=%llu (expected 1, 1)\n",
+                                (unsigned long long) st.misses, (unsigned long long) st.hits);
+                    ++bad;
+                } else {
+                    std::printf("gr_up_mean_mpp layer_dq_cache: active=%d misses=%llu hits=%llu OK\n",
+                                int(st.active), (unsigned long long) st.misses, (unsigned long long) st.hits);
+                }
+            }
+        }
+
+        // 4) Prefill microbenchmark: rows=512 & 1024, n_embd=2048, BF16 & Q8_0 (unfused vs fused 64x64_sg8)
+        {
+            PackedW pw_bf16 = pack_weights(int(GGML_TYPE_BF16), w_base);
+            PackedW pw_q8 = pack_weights(int(GGML_TYPE_Q8_0), w_base);
+            Buffer d_wbf(pw_bf16.bytes.size()), d_wq8(pw_q8.bytes.size());
+            d_wbf.put(pw_bf16.bytes.data(), pw_bf16.bytes.size());
+            d_wq8.put(pw_q8.bytes.data(), pw_q8.bytes.size());
+
+            const int warmup = 3, iters = 20;
+            for (int wt : {int(GGML_TYPE_BF16), int(GGML_TYPE_Q8_0)}) {
+                const bool is_bf16 = (wt == int(GGML_TYPE_BF16));
+                const void* dw = is_bf16 ? d_wbf.ptr : d_wq8.ptr;
+                const char* tname = is_bf16 ? "BF16" : "Q8_0";
+                p::dq_cache_begin_layer(s);
+                for (int rows : {512, 1024}) {
+                    auto run_unfused = [&]() {
+                        if (is_bf16) {
+                            p::metal_detail::to_half(d_lo.as(), d_lo_h.ptr, hc_lr, hc_lr, rows, s);
+                            p::metal_detail::mm_gemm_ex(d_lo_h.ptr, dw, d_gate_ref.as(), rows, n_out, hc_lr,
+                                                        p::metal_detail::GemmPrec::F16_BF16, s);
+                        } else {
+                            p::Mmq::quantize(d_lo.as(), nullptr, d_lo_q.ptr, wt, hc_lr, hc_lr, rows, s);
+                            mmq.mul(dw, wt, n_out, hc_lr, 0, 1, d_lo_q.ptr, nullptr, nullptr, rows, rows,
+                                    d_gate_ref.as(), n_out, s);
+                        }
+                        p::q4_gr_gate_mean_r(d_r.as(), d_inv.as(), d_wn.as(), d_gate_ref.as(), d_out_ref.as(),
+                                             nullptr, n_embd, hc, rows, s);
+                    };
+                    auto run_fused = [&]() {
+                        p::q4_gr_up_mean_mpp_try(wt, dw, d_lo.as(), d_r.as(), d_inv.as(), d_wn.as(),
+                                                 d_out_got.as(), n_embd, hc, hc_lr, rows, s);
+                    };
+                    for (int i = 0; i < warmup; ++i) run_unfused();
+                    ck(g::stream_synchronize(s));
+                    const auto u0 = std::chrono::steady_clock::now();
+                    for (int i = 0; i < iters; ++i) run_unfused();
+                    ck(g::stream_synchronize(s));
+                    const auto u1 = std::chrono::steady_clock::now();
+                    const double ms_unfused = std::chrono::duration<double, std::milli>(u1 - u0).count() / iters;
+
+                    for (int i = 0; i < warmup; ++i) run_fused();
+                    ck(g::stream_synchronize(s));
+                    const auto f0 = std::chrono::steady_clock::now();
+                    for (int i = 0; i < iters; ++i) run_fused();
+                    ck(g::stream_synchronize(s));
+                    const auto f1 = std::chrono::steady_clock::now();
+                    const double ms_fused = std::chrono::duration<double, std::milli>(f1 - f0).count() / iters;
+
+                    std::printf("  bench gr_up_mean_mpp %s rows=%d n_embd=%d: unfused=%.3f ms  fused=%.3f ms  speedup=%.2fx\n",
+                                tname, rows, n_embd, ms_unfused, ms_fused, ms_unfused / std::max(ms_fused, 1e-6));
+                }
+                p::dq_cache_end_read(s);
+            }
+        }
+    }
+
+    p::metal_detail::set_hw_topo_override_for_test(nullptr);
+    restore_env();
+    g::metal::set_optimize(prev_opt);
+    return bad;
+}
+
 }  // namespace
 
 int main() {
@@ -4122,6 +4450,7 @@ int main() {
     bad += test_qsa_topk_small_and_attend_gated(s);
     bad += test_multi_seq_qsa_and_ro_gdn(s);
     bad += test_commit_compact_layer_cache_invalidation(s);
+    bad += test_gr_up_mean_mpp(s);
     ck(g::stream_destroy(s));
     if (bad) std::printf("FAIL: %d total mismatches\n", bad);
     else std::printf("PASS: all Qwen4 Metal parity checks\n");

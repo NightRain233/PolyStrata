@@ -147,6 +147,76 @@ void run_qsa_mpp(const char* name, const Args& a, void* stream, gpu::metal::Grid
     metal_detail::dispatch("poly_qsa_mpp", qsa_mpp_source(), name, a, stream, groups, threads, res);
 }
 
+const std::string& gr_mpp_source() {
+    static const std::string src = []() -> std::string {
+        try {
+            std::filesystem::path p(STRATA_POLY_QWEN4_SOURCE);
+            p.replace_filename("gr_mpp.metal");
+            return metal_detail::read_source(p.string().c_str());
+        } catch (...) {
+            return {};
+        }
+    }();
+    return src;
+}
+
+bool gr_mpp_ready() {
+    static const bool ok = [] {
+        const std::string& src = gr_mpp_source();
+        if (src.empty()) return false;
+        std::string err;
+        return gpu::metal::pipeline("poly_gr_mpp", src.c_str(), "q4_gr_pack_lo", err) != nullptr &&
+               gpu::metal::pipeline("poly_gr_mpp", src.c_str(), "q4_gr_up_mean_mpp_f16", err) != nullptr &&
+               gpu::metal::pipeline("poly_gr_mpp", src.c_str(), "q4_gr_up_mean_mpp_bf16", err) != nullptr;
+    }();
+    return ok;
+}
+
+struct GrMppStore {
+    std::mutex mu;
+    void* buf = nullptr;
+    size_t bytes = 0;
+    std::vector<void*> retired;
+    ~GrMppStore() {
+        if (buf || !retired.empty()) {
+            gpu::device_synchronize();
+            if (buf) gpu::free_device(buf);
+            for (void* p : retired) gpu::free_device(p);
+        }
+    }
+    void* ensure(size_t need) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (need > bytes) {
+            void* next = nullptr;
+            if (gpu::malloc_device_raw(&next, need) != gpu::kSuccess) return nullptr;
+            if (buf) retired.push_back(buf);
+            buf = next;
+            bytes = need;
+        }
+        return buf;
+    }
+};
+GrMppStore& gr_mpp_store() {
+    static GrMppStore s;
+    return s;
+}
+
+bool gr_up_mpp_enabled() noexcept {
+    const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_GR_FUSED");
+    if (env >= 0) return env != 0;
+    return q4_metal_gr_fused_enabled();
+}
+
+void prewarm_gr_mpp_impl() {
+    if (gpu::metal::optimize() && gr_up_mpp_enabled() && metal_detail::hw_topo().is_apple10) (void) gr_mpp_ready();
+}
+
+template <class Args>
+void run_gr_mpp(const char* name, const Args& a, void* stream, gpu::metal::Grid groups, uint32_t threads,
+                gpu::metal::Resources res) {
+    metal_detail::dispatch("poly_gr_mpp", gr_mpp_source(), name, a, stream, groups, threads, res);
+}
+
 template <class Args>
 void run(const char* name, const Args& a, void* stream, gpu::metal::Grid groups, uint32_t threads,
          gpu::metal::Resources res, size_t tg_bytes = 0) {
@@ -445,6 +515,84 @@ void q4_gr_gate_mean_r(const float* r, const float* inv, const float* w_norm, co
     run(mixed_xq ? "q4_gr_gate_mean_r_vec4_1" : "q4_gr_gate_mean_r_vec4_0", a, stream,
         {grid_div(size_t(n_embd4), threads), uint32_t(rows), 1}, threads,
         {a.p, mixed_xq ? 6u : 5u, true, nullptr, modes, sizes});
+}
+
+bool q4_gr_up_mean_mpp_try(int w_type, const void* w_up, const float* gr_lo,
+                           const float* r, const float* gr_inv, const float* w_norm,
+                           float* out_mixed, int n_embd, int hc, int hc_lr, int rows, void* stream) {
+    if (!gpu::metal::optimize() || !gr_up_mpp_enabled() || !metal_detail::hw_topo().is_apple10 || !gr_mpp_ready())
+        return false;
+    if (hc != 4 || hc_lr != 256 || rows < 32 || n_embd <= 0 || (n_embd % 64) != 0)
+        return false;
+    if (!w_up || !gr_lo || !r || !gr_inv || !w_norm || !out_mixed)
+        return false;
+    if (out_mixed == r || out_mixed == gr_lo || out_mixed == gr_inv || out_mixed == w_norm)
+        return false;
+    if (((uintptr_t(gr_lo)) & 15u) != 0u)
+        return false;
+    if (gpu::stream_capturing(static_cast<gpu::Stream>(stream)))
+        return false;
+
+    const bool is_bf16 = (w_type == 30);
+    const void* w_dev = is_bf16
+                            ? w_up
+                            : metal_detail::dq_to_half_cached(w_up, w_type,
+                                                              int64_t(hc) * int64_t(n_embd),
+                                                              int64_t(hc_lr), stream);
+    if (!w_dev) return false;
+
+    const int rows_pad64 = (rows + 63) & ~63;
+    const size_t lo_f_b = 4ULL * size_t(rows) * 256ULL;
+    const size_t lo_h_b = 2ULL * size_t(rows_pad64) * 256ULL;
+    void* gr_lo_h = gr_mpp_store().ensure(lo_h_b);
+    if (!gr_lo_h) return false;
+
+    {
+        Q4Args ap;
+        ap.p[0] = gr_lo;
+        ap.p[1] = gr_lo_h;
+        ap.n[1] = rows;
+        ap.n[2] = rows_pad64;
+        const gpu::metal::Access modes_p[2] = {gpu::metal::Access::R, gpu::metal::Access::W};
+        const size_t sizes_p[2] = {lo_f_b, lo_h_b};
+        if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+            gpu::metal::prof_push_hint({gpu::metal::ProfCat::Quantize, uint64_t(lo_f_b + lo_h_b), 0ULL});
+        }
+        run_gr_mpp("q4_gr_pack_lo", ap, stream, {grid_div(size_t(rows_pad64), 4u), 1u, 1u}, 256u,
+                   {ap.p, 2u, true, nullptr, modes_p, sizes_p});
+    }
+
+    {
+        Q4Args a;
+        a.p[0] = gr_lo_h;
+        a.p[1] = w_dev;
+        a.p[2] = r;
+        a.p[3] = gr_inv;
+        a.p[4] = w_norm;
+        a.p[5] = out_mixed;
+        a.n[0] = n_embd;
+        a.n[1] = rows;
+        a.n[2] = rows_pad64;
+
+        const size_t w_b = 2ULL * 4ULL * size_t(n_embd) * 256ULL;
+        const size_t r_b = 4ULL * size_t(rows) * 4ULL * size_t(n_embd);
+        const size_t inv_b = 4ULL * size_t(rows) * 4ULL;
+        const size_t wn_b = 4ULL * 4ULL * size_t(n_embd);
+        const size_t out_b = 4ULL * size_t(rows) * size_t(n_embd);
+        const gpu::metal::Access modes[6] = {
+            gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+            gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W};
+        const size_t sizes[6] = {lo_h_b, w_b, r_b, inv_b, wn_b, out_b};
+        if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+            const uint64_t bytes = uint64_t(r_b + w_b + lo_h_b + inv_b + wn_b + out_b);
+            const uint64_t flops = 2ULL * uint64_t(rows) * 4ULL * uint64_t(n_embd) * 256ULL;
+            gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemmPrefill, bytes, flops});
+        }
+        run_gr_mpp(is_bf16 ? "q4_gr_up_mean_mpp_bf16" : "q4_gr_up_mean_mpp_f16", a, stream,
+                   {uint32_t(n_embd / 64), uint32_t((rows + 63) / 64), 1u}, 256u,
+                   {a.p, 6u, true, nullptr, modes, sizes});
+    }
+    return true;
 }
 
 // ---- 2. PLE N-gram Engram (blk.1) ----
@@ -3446,6 +3594,9 @@ void q4_gdn_decode_fused_ro_tree(const float* qkv_gate, const float* beta_alpha,
 namespace metal_detail {
 void prewarm_qsa_mpp() {
     prewarm_qsa_mpp_impl();
+}
+void prewarm_gr_mpp() {
+    prewarm_gr_mpp_impl();
 }
 }  // namespace metal_detail
 
