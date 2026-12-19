@@ -633,6 +633,8 @@ public:
     static bool compute_stage_uncached(int env_mode, bool has_nocache, bool is_unified_metal, bool all_cached,
                                        bool lock_experts, bool has_ram_pool, size_t outside_bytes,
                                        size_t ram_avail, size_t ram_headroom) noexcept;
+    static size_t compute_metal_cover_shrink_target(size_t held_bytes, size_t room, size_t peak,
+                                                    size_t min_cut, size_t budget_target) noexcept;
 #if defined(STRATA_GPU_METAL)
     static uint64_t metal_system_ram_bytes();
     static bool parse_metal_bool_env(const char* raw, const char* name);
@@ -2013,6 +2015,7 @@ protected:
     bool metal_predict_partial_cache() const;
     virtual std::optional<uint64_t> metal_host_available() const;
     virtual std::optional<uint64_t> metal_small_ram_host_avail() const;
+    std::optional<uint64_t> metal_host_avail_for_budget(size_t small_cap) const;
     virtual uint64_t metal_host_total_bytes() const;
     virtual size_t metal_current_allocated_bytes() const;
     size_t metal_host_reserve() const;

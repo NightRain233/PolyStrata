@@ -457,6 +457,261 @@ void test_metal_stage_ring_plan_and_lifecycle() {
     std::printf("  [PASS] test_metal_stage_ring_plan_and_lifecycle\n");
 }
 
+#if defined(STRATA_GPU_METAL)
+class MetalCoverBudgetTestEngine final : public Engine {
+public:
+    std::optional<uint64_t> mock_host = uint64_t(16) << 30;
+    std::optional<uint64_t> mock_small_host;
+    uint64_t mock_total_ram = uint64_t(16) << 30;
+    size_t mock_non_cache_metal = 0;
+    size_t mock_host_extra = 0;
+    MetalVmStats mock_vm{0, 0, 0, 0, true, 1, 0};
+    uint64_t mock_now_ms = 100000;
+    unsigned resizes = 0;
+    size_t last_resize_limit = 0;
+    std::function<void(size_t)> on_resize;
+
+    MetalCoverBudgetTestEngine() {
+        opt_.metal_balanced = true;
+        opt_.kv_grow = true;
+        opt_.max_context = 16384;
+        opt_.gpu_experts = false;
+        cudaStream_t s = nullptr;
+        if (cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess)
+            throw std::runtime_error("cudaStreamCreateWithFlags failed");
+        st_ = s;
+        layers_.resize(1);
+        alloc_caches();
+        cover(1);
+    }
+
+    void attach_mock_exp(size_t cache_bytes) {
+        opt_.gpu_experts = true;
+        n_moe_ = 1;
+        n_expert_ = 2;
+        cached_ = 1;
+        if (!exp_) exp_ = static_cast<uint8_t*>(dmalloc(256, "test mock expert allocation"));
+        metal_cache_bytes_ = cache_bytes;
+        freeze_experts_ = false;
+    }
+
+    void grow(int64_t rows) { cover(rows); }
+    int64_t covered() const { return kv_rows_; }
+    size_t cache_bytes() const { return metal_cache_bytes_; }
+    size_t test_small_ram_cap() const { return metal_small_ram_cap(); }
+    std::optional<uint64_t> test_host_avail_for_budget(size_t small_cap) const {
+        return metal_host_avail_for_budget(small_cap);
+    }
+    size_t test_host_headroom() { return metal_host_headroom(); }
+    size_t test_compute_target(bool for_runtime_mind) {
+        return metal_compute_target_cache_bytes(for_runtime_mind);
+    }
+    void set_pending_free(const strata::poly::MetalPendingFreeSnapshot& snap) { metal_pending_free_ = snap; }
+    size_t pending_freed_bytes() const { return metal_pending_free_.freed_bytes; }
+
+protected:
+    MetalVmStats metal_vm_stats() const override { return mock_vm; }
+    uint64_t metal_now_ms() const override { return mock_now_ms; }
+    std::optional<uint64_t> metal_host_available() const override { return mock_host; }
+    std::optional<uint64_t> metal_small_ram_host_avail() const override {
+        return mock_small_host ? mock_small_host : mock_host;
+    }
+    uint64_t metal_host_total_bytes() const override { return mock_total_ram; }
+    size_t metal_current_allocated_bytes() const override { return mock_non_cache_metal + metal_cache_bytes_; }
+    size_t host_extra_bytes() const override { return mock_host_extra; }
+    void metal_resize_cache(size_t limit) override {
+        ++resizes;
+        last_resize_limit = limit;
+        if (limit != SIZE_MAX) metal_cache_bytes_ = limit;
+        if (on_resize) on_resize(limit);
+    }
+    void alloc_caches() override { (void) kv_alloc(8, 1); }
+    void load_geometry() override {}
+    void load_layer(int) override {}
+    size_t recurrent_floats() const override { return 0; }
+    size_t card_row_bytes() const override { return 0; }
+    void save_card_rows(int64_t, int64_t, uint8_t*) override {}
+    void load_card_rows(const uint8_t*, int64_t, int64_t, int64_t, int64_t) override {}
+    void assign_scratch() override {}
+    int widest() const override { return 1; }
+    int streams() const override { return 1; }
+    void layer_head(Layer&, int, int) override {}
+    void layer_tail(Layer&, int, int) override {}
+    void output_rows(int, int, float*) override {}
+    void route(int, const float*, int32_t, int*, float*, float*) const override {}
+    void moe_shared(const Layer&, int, int) override {}
+    void save_layer(int, int64_t, uint8_t*) override {}
+};
+#endif
+
+void test_metal_cover_budget_shrink() {
+    constexpr size_t KiB = size_t(1) << 10;
+    constexpr size_t MiB = size_t(1) << 20;
+
+    // 1. Engine::compute_metal_cover_shrink_target() unit invariants (all platforms)
+    // (a) room == 0 with existing overage (budget_target < held_bytes): clears overage + peak instead of only min_cut.
+    require(Engine::compute_metal_cover_shrink_target(4150 * MiB, 0, 200 * MiB, 256 * MiB, 3506 * MiB) == 3306 * MiB,
+            "room==0 with overage must shrink to budget_target - peak (3306 MiB), not held - min_cut (3894 MiB)");
+    require(Engine::compute_metal_cover_shrink_target(4150 * MiB, 0, 200 * MiB, 512 * MiB, 3506 * MiB) == 3306 * MiB,
+            "room==0 with overage must shrink to 3306 MiB even with 512 MiB min_cut");
+
+    // (b) Normal case without overage (budget_target >= held_bytes): respects min_cut hysteresis.
+    require(Engine::compute_metal_cover_shrink_target(4150 * MiB, 100 * MiB, 200 * MiB, 512 * MiB, 4150 * MiB) ==
+                3638 * MiB,
+            "normal case without overage must respect min_cut hysteresis");
+    require(Engine::compute_metal_cover_shrink_target(400 * MiB, 16 * KiB, 80 * KiB, 0, 400 * MiB + 16 * KiB) ==
+                (400 * MiB - 64 * KiB),
+            "small cache with min_cut==0 cuts exact peak - room");
+
+    // (c) peak >= budget_target (or delta_cut >= held_bytes) clamps cleanly to 0 without underflow.
+    require(Engine::compute_metal_cover_shrink_target(4150 * MiB, 0, 300 * MiB, 256 * MiB, 300 * MiB) == 0,
+            "budget_target == peak must clamp cleanly to 0");
+    require(Engine::compute_metal_cover_shrink_target(4150 * MiB, 0, 300 * MiB, 256 * MiB, 150 * MiB) == 0,
+            "peak > budget_target must clamp cleanly to 0 without underflow");
+    require(Engine::compute_metal_cover_shrink_target(4150 * MiB, 0, 300 * MiB, 256 * MiB, 0) == 0,
+            "budget_target == 0 must clamp cleanly to 0");
+    require(Engine::compute_metal_cover_shrink_target(128 * MiB, 0, 200 * MiB, 256 * MiB, 4000 * MiB) == 0,
+            "delta_cut >= held_bytes must clamp cleanly to 0 without underflow");
+
+    // (d) room >= peak returns held_bytes unchanged even if budget_target < held_bytes.
+    require(Engine::compute_metal_cover_shrink_target(4150 * MiB, 200 * MiB, 200 * MiB, 512 * MiB, 1000 * MiB) ==
+                4150 * MiB,
+            "room == peak must return held_bytes unchanged");
+    require(Engine::compute_metal_cover_shrink_target(4150 * MiB, 500 * MiB, 200 * MiB, 512 * MiB, 0) == 4150 * MiB,
+            "room > peak must return held_bytes unchanged");
+
+#if defined(STRATA_GPU_METAL)
+    // 2. Engine::metal_host_avail_for_budget() pending-free credit in both headroom and target budget.
+    {
+        MetalCoverBudgetTestEngine eng;
+        eng.mock_total_ram = uint64_t(16) << 30;
+        const size_t small_cap = eng.test_small_ram_cap();
+        require(small_cap != SIZE_MAX, "16 GiB must have finite small_cap");
+
+        // Without pending free: small_cap != SIZE_MAX uses metal_small_ram_host_avail(), SIZE_MAX uses metal_host_available().
+        eng.mock_host = 1200 * MiB;
+        eng.mock_small_host = 2000 * MiB;
+        eng.set_pending_free({});
+        const auto no_pf_small = eng.test_host_avail_for_budget(small_cap);
+        const auto no_pf_large = eng.test_host_avail_for_budget(SIZE_MAX);
+        require(no_pf_small && *no_pf_small == 2000 * MiB, "small_cap without pending free uses small_ram_host_avail");
+        require(no_pf_large && *no_pf_large == 1200 * MiB, "SIZE_MAX without pending free uses host_available");
+
+        // With pending free (1024 MiB just freed, XNU host_statistics64 completely lagging):
+        eng.mock_small_host.reset();
+        const strata::poly::MetalVmSample stale_vm{7500 * MiB, 3500 * MiB, 1200 * MiB, 2000 * MiB, true, 2, 0};
+        eng.mock_vm = stale_vm;
+        eng.mock_host = 1200 * MiB; // below 1536 MiB 16 GiB host reserve
+        eng.attach_mock_exp(2000 * MiB);
+        eng.mock_non_cache_metal = 2000 * MiB;
+        eng.mock_host_extra = 0;
+
+        // Before crediting pending free: headroom is 0 and target_cache_bytes is clamped below held (1664 MiB < 2000 MiB).
+        require(eng.test_host_headroom() == 0, "stale 1200 MiB host without pending free must yield 0 headroom");
+        require(eng.test_compute_target(/*for_runtime_mind=*/false) == (1200 + 2000 - 1536) * MiB,
+                "stale 1200 MiB host without pending free clamps target to 1664 MiB");
+
+        // After crediting 1024 MiB pending free: avail rises to 2224 MiB, headroom rises to 688 MiB,
+        // and metal_compute_target_cache_bytes() credits the pending free instead of suppressing refill.
+        const strata::poly::MetalPendingFreeSnapshot snap{1024 * MiB, 1200 * MiB, stale_vm};
+        eng.set_pending_free(snap);
+        const auto pf_avail = eng.test_host_avail_for_budget(small_cap);
+        require(pf_avail && *pf_avail == 2224 * MiB,
+                "pending free must credit full unreclaimed 1024 MiB against lagging XNU counters");
+        require(eng.test_host_headroom() == (2224 - 1536) * MiB,
+                "metal_host_headroom() must reflect pending-free credit");
+        require(eng.test_compute_target(/*for_runtime_mind=*/false) ==
+                    (2224 + 2000 - 1536) * MiB - strata::poly::kMetalRefillCushionBytes,
+                "metal_compute_target_cache_bytes() must reflect pending-free credit");
+
+        // Partial XNU reclaim (400 MiB reclaimed via wired drop + reclaimable rise): only remaining 624 MiB credited.
+        eng.mock_vm.wired_bytes = 7100 * MiB;
+        eng.mock_vm.reclaimable_bytes = 1600 * MiB;
+        eng.mock_host = 1500 * MiB;
+        const auto partial_avail = eng.test_host_avail_for_budget(small_cap);
+        require(partial_avail && *partial_avail == 2224 * MiB,
+                "partial XNU reclaim must not double-count reclaimed bytes");
+
+        // Full XNU reclaim (>= 1024 MiB reclaimed): 0 extra credited.
+        eng.mock_vm.wired_bytes = 6400 * MiB;
+        eng.mock_vm.reclaimable_bytes = 2400 * MiB;
+        eng.mock_host = 2300 * MiB;
+        const auto full_avail = eng.test_host_avail_for_budget(small_cap);
+        require(full_avail && *full_avail == 2400 * MiB,
+                "full XNU reclaim must add 0 pending-free credit");
+        eng.set_pending_free({});
+    }
+
+    // 3. Engine::metal_cover() end-to-end 16 GiB overage + complete XNU lag (no false KvFull).
+    {
+        MetalCoverBudgetTestEngine cov;
+        cov.mock_total_ram = uint64_t(16) << 30;
+        cov.mock_vm = {7500 * MiB, 3500 * MiB, 1500 * MiB, 0, true, 2, 0};
+        cov.mock_host = 1500 * MiB; // < 1536 MiB reserve and deliberately stays stale across shrink (XNU lag)
+        const size_t cap16 = cov.test_small_ram_cap();
+        cov.attach_mock_exp(4150 * MiB);
+        cov.mock_non_cache_metal = 3200 * MiB;
+        // Set host_extra so non-cache total leaves budget_target = 3506 MiB (644 MiB overage above eff_small_cap).
+        cov.mock_host_extra = cap16 - (3200 * MiB + 3506 * MiB);
+
+        cov.grow(4097); // grows 4096 -> 8192 rows (peak = 64 KiB)
+        require(cov.covered() == 8192, "16 GiB overage + XNU lag metal_cover() must grow KV without false KvFull");
+        require(cov.resizes == 1 && cov.cache_bytes() == (3506 * MiB - 64 * KiB),
+                "metal_cover() must shrink directly to budget_target - peak in 1 resize");
+        require(cov.pending_freed_bytes() == 0, "MetalPendingFreeGuard must restore metal_pending_free_");
+    }
+
+    // 4. Engine::metal_cover() bounded retry loop handles residual deficit when 1st shrink leaves room < peak.
+    {
+        MetalCoverBudgetTestEngine retry;
+        retry.mock_total_ram = uint64_t(16) << 30;
+        retry.mock_vm = {7500 * MiB, 3500 * MiB, 1500 * MiB, 0, true, 2, 0};
+        retry.mock_host = 1500 * MiB;
+        const size_t cap16 = retry.test_small_ram_cap();
+        retry.attach_mock_exp(4150 * MiB);
+        retry.mock_non_cache_metal = 3200 * MiB;
+        retry.mock_host_extra = cap16 - (3200 * MiB + 3506 * MiB);
+        retry.on_resize = [&](size_t) {
+            if (retry.resizes == 1) {
+                // Concurrent +40 KiB pressure during 1st shrink leaves room = 24 KiB < peak = 64 KiB.
+                retry.mock_host_extra += 40 * KiB;
+            }
+        };
+
+        retry.grow(4097);
+        require(retry.covered() == 8192, "metal_cover() retry loop must recover from residual deficit");
+        require(retry.resizes == 2 && retry.cache_bytes() == (3506 * MiB - 104 * KiB),
+                "metal_cover() retry loop must shrink by exact residual need_more (40 KiB) on 2nd pass");
+        require(retry.pending_freed_bytes() == 0, "MetalPendingFreeGuard must restore metal_pending_free_ after retry");
+    }
+
+    // 5. Unrecoverable memory exhaustion still throws KvFull cleanly and restores metal_pending_free_.
+    {
+        MetalCoverBudgetTestEngine oom;
+        oom.mock_total_ram = uint64_t(16) << 30;
+        oom.mock_vm = {7500 * MiB, 3500 * MiB, 1500 * MiB, 0, true, 2, 0};
+        oom.mock_host = 1500 * MiB;
+        const size_t cap16 = oom.test_small_ram_cap();
+        oom.attach_mock_exp(512 * MiB);
+        oom.mock_non_cache_metal = cap16 + 100 * MiB; // non-cache alone exceeds eff_small_cap even after shrinking to 0
+        oom.mock_host_extra = 0;
+
+        bool threw_kvfull = false;
+        try {
+            oom.grow(4097);
+        } catch (const strata::poly::KvFull&) {
+            threw_kvfull = true;
+        }
+        require(threw_kvfull, "unrecoverable exhaustion must still throw KvFull");
+        require(oom.covered() == 4096, "failed metal_cover() must preserve existing kv_rows_");
+        require(oom.cache_bytes() == 0, "failed metal_cover() must have exhausted evictable expert cache first");
+        require(oom.pending_freed_bytes() == 0, "MetalPendingFreeGuard must restore metal_pending_free_ on KvFull");
+    }
+#endif
+
+    std::printf("  [PASS] test_metal_cover_budget_shrink\n");
+}
+
 }  // namespace
 
 int main() {
@@ -889,6 +1144,8 @@ int main() {
         require(su_eng.test_stage_expert_uncached(0, 0), "stage_uncached=true -> unkept expert uses uncached I/O");
         require(!su_eng.test_stage_expert_uncached(0, 1), "stage_uncached=true -> kept expert stays cached/mapped");
     }
+
+    test_metal_cover_budget_shrink();
 
     std::puts("prefill_ttft_test: ALL PASSED");
     return 0;

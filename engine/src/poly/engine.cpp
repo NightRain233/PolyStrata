@@ -2785,6 +2785,15 @@ size_t Engine::metal_external_reserve_bytes() const noexcept {
     return metal_external_reserve_bytes(opt_.vram_reserve_mib, asked_reserve_mib_);
 }
 
+size_t Engine::compute_metal_cover_shrink_target(size_t held_bytes, size_t room, size_t peak,
+                                                 size_t min_cut, size_t budget_target) noexcept {
+    if (room >= peak) return held_bytes;
+    const size_t delta_cut = std::max(peak - room, min_cut);
+    const size_t target_by_delta = held_bytes > delta_cut ? held_bytes - delta_cut : 0;
+    const size_t target_by_budget = budget_target > peak ? budget_target - peak : 0;
+    return std::min(target_by_delta, target_by_budget);
+}
+
 #if defined(STRATA_GPU_METAL)
 namespace {
 constexpr size_t kMetalHostReserve = kMetalHostReserveBytes;
@@ -2796,6 +2805,16 @@ constexpr uint64_t kMetalMidGenPollIntervalMs = 500;
 constexpr uint64_t kMetalIdlePollIntervalMs = 1000;
 constexpr uint64_t kMetalShrinkGrowthCooldownMs = 30000;
 constexpr uint64_t kMetalGrowthSampleSpacingMs = 5000;
+
+struct MetalPendingFreeGuard {
+    MetalPendingFreeSnapshot& dst;
+    MetalPendingFreeSnapshot prev;
+    explicit MetalPendingFreeGuard(MetalPendingFreeSnapshot& slot, const MetalPendingFreeSnapshot& next)
+        : dst(slot), prev(slot) {
+        dst = next;
+    }
+    ~MetalPendingFreeGuard() { dst = prev; }
+};
 }
 
 uint64_t Engine::metal_system_ram_bytes() {
@@ -2993,6 +3012,19 @@ int Engine::default_stage_mib(bool lend) const {
     return lend ? 128 : 2048;
 }
 
+std::optional<uint64_t> Engine::metal_host_avail_for_budget(size_t small_cap) const {
+    if (metal_pending_free_.freed_bytes > 0) {
+        const uint64_t total_ram = metal_host_total_bytes();
+        const uint64_t mem_lim = strata::core::memory_limit_bytes();
+        const uint64_t cap_ram = mem_lim > 0 ? mem_lim : total_ram;
+        const MetalVmStats post_vm = metal_vm_stats();
+        return metal_avail_with_pending_free_calc(
+            metal_host_available(), total_ram, cap_ram, post_vm,
+            small_cap != SIZE_MAX && mem_lim == 0, metal_pending_free_);
+    }
+    return small_cap != SIZE_MAX ? metal_small_ram_host_avail() : metal_host_available();
+}
+
 size_t Engine::metal_host_headroom() {
     const size_t ext = metal_external_reserve_bytes();
     const size_t small_cap = metal_small_ram_cap();
@@ -3000,18 +3032,7 @@ size_t Engine::metal_host_headroom() {
         metal_effective_host_reserve(metal_host_reserve(), ext, small_cap, /*for_runtime_mind=*/false);
     const size_t eff_small_cap = metal_effective_small_cap(small_cap, ext);
     size_t room = SIZE_MAX;
-    std::optional<uint64_t> memory;
-    if (metal_pending_free_.freed_bytes > 0) {
-        const uint64_t total_ram = metal_host_total_bytes();
-        const uint64_t mem_lim = strata::core::memory_limit_bytes();
-        const uint64_t cap_ram = mem_lim > 0 ? mem_lim : total_ram;
-        const MetalVmStats post_vm = metal_vm_stats();
-        memory = metal_avail_with_pending_free_calc(
-            metal_host_available(), total_ram, cap_ram, post_vm,
-            small_cap != SIZE_MAX && mem_lim == 0, metal_pending_free_);
-    } else {
-        memory = small_cap != SIZE_MAX ? metal_small_ram_host_avail() : metal_host_available();
-    }
+    const std::optional<uint64_t> memory = metal_host_avail_for_budget(small_cap);
     if (memory) {
         room = *memory > host_reserve ? size_t(*memory - host_reserve) : 0;
     } else if (!metal_host_warning_) {
@@ -3389,7 +3410,7 @@ size_t Engine::metal_compute_target_cache_bytes(bool for_runtime_mind) {
     const size_t host_reserve =
         metal_effective_host_reserve(metal_host_reserve(), ext, small_cap, for_runtime_mind);
     const size_t eff_small_cap = metal_effective_small_cap(small_cap, ext);
-    const auto host = small_cap != SIZE_MAX ? metal_small_ram_host_avail() : metal_host_available();
+    const auto host = metal_host_avail_for_budget(small_cap);
     if (host) {
         const size_t host_total = *host > SIZE_MAX - held ? SIZE_MAX : size_t(*host) + held;
         const size_t host_target = host_total > host_reserve ? host_total - host_reserve : 0;
@@ -4112,13 +4133,32 @@ void Engine::metal_cover(int64_t end) {
     if (room < peak && exp_) {
         if (freeze_experts_)
             throw KvFull("balanced Metal KV growth needs memory held by frozen experts; reduce context or unfreeze the cache");
+        MetalPendingFreeSnapshot cover_free_snap{};
+        cover_free_snap.pre_file_backed = metal_host_available();
+        cover_free_snap.pre_vm = metal_vm_stats();
+        const size_t before_cache = metal_cache_bytes_;
         const size_t min_cut = metal_cache_bytes_ > kMetalShrinkHysteresisBytes ? kMetalShrinkHysteresisBytes : 0;
-        const size_t cut = std::max(peak - room, min_cut);
-        metal_resize_cache(metal_cache_bytes_ > cut ? metal_cache_bytes_ - cut : 0);
+        const size_t budget_target = metal_compute_target_cache_bytes(/*for_runtime_mind=*/true);
+        const size_t target = compute_metal_cover_shrink_target(metal_cache_bytes_, room, peak, min_cut, budget_target);
+        metal_resize_cache(target);
         reduced = true;
+        cover_free_snap.freed_bytes = before_cache > metal_cache_bytes_ ? before_cache - metal_cache_bytes_ : 0;
+        {
+            MetalPendingFreeGuard free_guard(metal_pending_free_, cover_free_snap);
+            room = headroom();
+            for (int tries = 0; tries < 4 && room < peak && metal_cache_bytes_ > 0; ++tries) {
+                const size_t prev = metal_cache_bytes_;
+                const size_t need_more = peak - room;
+                const size_t next_target = prev > need_more ? prev - need_more : 0;
+                metal_resize_cache(next_target);
+                if (metal_cache_bytes_ >= prev) break;
+                cover_free_snap.freed_bytes = before_cache > metal_cache_bytes_ ? before_cache - metal_cache_bytes_ : 0;
+                metal_pending_free_ = cover_free_snap;
+                room = headroom();
+            }
+        }
         metal_refresh_vm_baseline();
         metal_last_shrink_ms_ = metal_now_ms();
-        room = headroom();
     }
     if (room < peak)
         throw KvFull("not enough unified memory to grow the Metal attention cache; existing rows are preserved");
@@ -4155,6 +4195,11 @@ void Engine::metal_cover(int64_t end) {
         for (const Replacement& r : next) release(r.p);
         throw;
     }
+    MetalPendingFreeSnapshot kv_free_snap{};
+    if (reduced && !freeze_experts_) {
+        kv_free_snap.pre_file_backed = metal_host_available();
+        kv_free_snap.pre_vm = metal_vm_stats();
+    }
     size_t freed_old = 0;
     for (const Replacement& r : next) {
         freed_old += old[r.index].capacity;
@@ -4168,8 +4213,12 @@ void Engine::metal_cover(int64_t end) {
         if (freed_old >= kMetalGrowthMarginBytes) {
             // Refill only after retiring a substantial old KV allocation; small KV trims are left to
             // request-boundary metal_mind_memory(true) to avoid an immediate double SSD cache reload.
+            kv_free_snap.freed_bytes = freed_old;
             try {
-                metal_resize_cache(SIZE_MAX);
+                {
+                    MetalPendingFreeGuard kv_free_guard(metal_pending_free_, kv_free_snap);
+                    metal_resize_cache(SIZE_MAX);
+                }
                 metal_refresh_vm_baseline();
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "strata-poly: Metal expert cache remains reduced: %s\n", e.what());
@@ -7595,15 +7644,6 @@ void Engine::resize_card_cache(int mib) {
     // Snapshot XNU VM state BEFORE cudaFree(exp_): Metal's currentAllocatedSize() drops synchronously on release,
     // while XNU host_statistics64 / available_host_bytes can lag by ~0.5-2 s. Crediting the unreclaimed remainder
     // prevents VRAM <mib> from mistaking our just-freed expert cache for host RAM exhaustion (5049 -> 0).
-    struct MetalPendingFreeGuard {
-        MetalPendingFreeSnapshot& dst;
-        MetalPendingFreeSnapshot prev;
-        explicit MetalPendingFreeGuard(MetalPendingFreeSnapshot& slot, const MetalPendingFreeSnapshot& next)
-            : dst(slot), prev(slot) {
-            dst = next;
-        }
-        ~MetalPendingFreeGuard() { dst = prev; }
-    };
     MetalPendingFreeSnapshot metal_free_snap{};
     if (opt_.metal_balanced && exp_ && metal_cache_bytes_ > 0 && metal_cache_limit_ == SIZE_MAX) {
         metal_free_snap.freed_bytes = metal_cache_bytes_;
