@@ -9280,6 +9280,16 @@ void Engine::refresh_stage_uncached(size_t ram_avail, size_t ram_headroom) {
     }
 }
 
+bool Engine::parse_metal_basinkv_qsa_prefill_env(const char* raw) {
+    if (!raw || !*raw) return true;
+    std::string s(raw);
+    for (char& c : s) c = (char) std::tolower((unsigned char) c);
+    if (s == "1" || s == "on" || s == "true" || s == "yes" || s == "auto") return true;
+    if (s == "0" || s == "off" || s == "false" || s == "no") return false;
+    throw std::runtime_error(
+        std::string("invalid STRATA_METAL_BASINKV_QSA_PREFILL (expected 0/1/on/off/auto): ") + raw);
+}
+
 #if defined(STRATA_GPU_METAL)
 bool Engine::parse_metal_bool_env(const char* raw, const char* name) {
     if (!raw || !*raw) return false;

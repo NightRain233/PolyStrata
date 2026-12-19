@@ -2158,7 +2158,7 @@ void Qwen4::alloc_caches() {
                 basin_qsa_buf_ = (float*) dmalloc((size_t) max_qsa_blocks * sizeof(float), "BasinKV QSA block scores");
 #if defined(STRATA_GPU_METAL)
                 const char* qsa_pf_env = std::getenv("STRATA_METAL_BASINKV_QSA_PREFILL");
-                const bool qsa_pf_on = qsa_pf_env && std::strcmp(qsa_pf_env, "1") == 0;
+                const bool qsa_pf_on = parse_metal_basinkv_qsa_prefill_env(qsa_pf_env);
                 if (qsa_pf_on && cfg.block_size > 0 && idx_heads_ > 0 && idx_dim_ > 0) {
                     basin_qsa_probe_q_ = (float*) dmalloc(8u * (size_t) idx_heads_ * (size_t) idx_dim_ * sizeof(float),
                                                           "BasinKV QSA prefill probe Q");
@@ -2172,7 +2172,7 @@ void Qwen4::alloc_caches() {
                 std::fprintf(stderr, "strata-poly: Qwen4 BasinKV-QSA: trunk indexer resident (%d blocks x %d dim, ratio %d%s)\n",
                              max_qsa_blocks, idx_dim_,
                              std::max(1, cfg.block_size / min_idx_block),
-                             basin_qsa_sel_blks_ ? ", QSA-sparse prefill ON" : "");
+                             basin_qsa_sel_blks_ ? ", QSA-sparse prefill ON (STRATA_METAL_BASINKV_QSA_PREFILL=0 to disable)" : "");
             }
         }
     }

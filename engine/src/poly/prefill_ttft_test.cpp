@@ -1147,6 +1147,28 @@ int main() {
 
     test_metal_cover_budget_shrink();
 
+    // 9. Engine::parse_metal_basinkv_qsa_prefill_env (default ON on Metal with explicit =0 rollback)
+    {
+        for (const char* on_v :
+             {static_cast<const char*>(nullptr), "", "1", "on", "ON", "true", "TRUE", "yes", "YES", "auto", "Auto", "AUTO"}) {
+            require(Engine::parse_metal_basinkv_qsa_prefill_env(on_v),
+                    "STRATA_METAL_BASINKV_QSA_PREFILL unset/empty/truthy/auto must return true");
+        }
+        for (const char* off_v : {"0", "off", "OFF", "false", "False", "FALSE", "no", "NO"}) {
+            require(!Engine::parse_metal_basinkv_qsa_prefill_env(off_v),
+                    "STRATA_METAL_BASINKV_QSA_PREFILL 0/off/false/no must return false");
+        }
+        for (const char* bad_v : {"2", "maybe", "-1", " 1", "auto1", "on1"}) {
+            bool threw = false;
+            try {
+                (void) Engine::parse_metal_basinkv_qsa_prefill_env(bad_v);
+            } catch (const std::runtime_error& ex) {
+                threw = std::strstr(ex.what(), "STRATA_METAL_BASINKV_QSA_PREFILL") != nullptr;
+            }
+            require(threw, "invalid STRATA_METAL_BASINKV_QSA_PREFILL must throw std::runtime_error");
+        }
+    }
+
     std::puts("prefill_ttft_test: ALL PASSED");
     return 0;
 }

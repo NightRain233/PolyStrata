@@ -635,6 +635,7 @@ public:
                                        size_t ram_avail, size_t ram_headroom) noexcept;
     static size_t compute_metal_cover_shrink_target(size_t held_bytes, size_t room, size_t peak,
                                                     size_t min_cut, size_t budget_target) noexcept;
+    static bool parse_metal_basinkv_qsa_prefill_env(const char* raw);
 #if defined(STRATA_GPU_METAL)
     static uint64_t metal_system_ram_bytes();
     static bool parse_metal_bool_env(const char* raw, const char* name);
