@@ -442,6 +442,15 @@ bool q4_qsa_attend_gated_try(const float* q, const uint16_t* keys, const uint16_
                              const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                              float* out, const float* qg, void* q8, float* part_buf, size_t part_floats,
                              int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream);
+
+/// Fused Metal 4 MPP conv4+SiLU + Q/K L2-norm + FP16 pack + chunked WY GDN prefill scan (dim == 128, rows >= 64).
+/// Eliminates standalone conv4_silu_strided (and the FP32 qkv_ DRAM round-trip) when Metal 4 GDN MPP is active.
+/// Returns true if launched, false to fall back to separate conv4_silu_strided + gdn_step_sigmoid_strided.
+bool gdn_conv4_step_sigmoid_strided_try(
+    const float* proj, int x_stride, float* conv_state, const float* conv_w,
+    float* alpha, float* beta, int ab_stride, const float* dt, const float* a,
+    float* state, const float* z, int z_stride, const float* norm,
+    float* out, void* out_h, int dim, int heads, int keys, int rows, float eps, void* stream);
 #else
 /// Multi-sequence variant of q4_gdn_decode_fused for Engine::step() (replaces 2x q4_split_2d + conv4_silu_seqs +
 /// gdn_step_seqs_sigmoid + B.wo Q8_1 quant: 8 launches -> 3 launches across all sequences in one pass).
