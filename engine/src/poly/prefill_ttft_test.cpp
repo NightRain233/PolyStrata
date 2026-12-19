@@ -81,6 +81,94 @@ public:
     static bool test_parse_stage_sort(const char* raw) { return parse_metal_stage_sort_env(raw); }
     static int test_parse_stagers(const char* raw) { return parse_metal_stagers_env(raw); }
 
+    void set_mock_metal_budget(uint64_t total_ram, std::optional<uint64_t> host_avail, size_t metal_alloc,
+                               MetalVmStats vm, int reserve_mib = 256, int asked_mib = 256,
+                               size_t cache_bytes = 0) {
+        mock_metal_budget_ = true;
+        mock_total_ram_ = total_ram;
+        mock_host_avail_ = host_avail;
+        mock_metal_alloc_ = metal_alloc;
+        mock_vm_ = vm;
+        opt_.vram_reserve_mib = reserve_mib;
+        asked_reserve_mib_ = asked_mib;
+        metal_cache_bytes_ = cache_bytes;
+    }
+    void set_mock_pending_free(const strata::poly::MetalPendingFreeSnapshot& snap) { metal_pending_free_ = snap; }
+    std::optional<uint64_t> call_metal_host_avail_for_budget(size_t small_cap) const {
+        return metal_host_avail_for_budget(small_cap);
+    }
+    size_t call_metal_compute_target(bool for_runtime_mind, bool for_prompt_regrow = false) {
+        return metal_compute_target_cache_bytes(for_runtime_mind, for_prompt_regrow);
+    }
+    void setup_step_card_test(bool two_scratch, bool prompt_scratch, int rows, int buf_rows, bool all_cached_v) {
+        two_scratch_ = two_scratch;
+        prompt_scratch_ = prompt_scratch;
+        rows_ = rows;
+        buf_rows_ = buf_rows;
+        cached_ = all_cached_v ? n_expert_ : 2;
+        d_slots_ = reinterpret_cast<void**>(dummy_vram_.data());
+        opt_.dump = false;
+        opt_.batch = 15;
+    }
+    bool call_metal_step_moe_card() const { return metal_step_moe_card(); }
+    int call_step_rows_alone() const { return step_rows_alone(); }
+    void setup_metal_lend_state(bool prompt_lent, size_t prompt_cut, bool all_cached_v, bool with_prompt_buf = false) {
+        prompt_lends_ = true;
+        metal_prompt_lends_ = true;
+        prompt_lent_ = prompt_lent;
+        prompt_cut_ = prompt_cut;
+        cached_ = all_cached_v ? n_expert_ : 2;
+        opt_.gpu_experts = true;
+        freeze_experts_ = false;
+        two_scratch_ = false;
+        prompt_scratch_ = false;
+        if (with_prompt_buf) {
+            if (!metal_prompt_buf_) {
+                void* p = nullptr;
+                require(cudaMalloc(&p, 4096) == cudaSuccess && p != nullptr, "cudaMalloc test prompt buf");
+                track_dev_alloc(p, 4096);
+                metal_prompt_buf_ = p;
+                metal_prompt_buf_bytes_ = 4096;
+            }
+        } else {
+            metal_free_prompt_buf();
+        }
+    }
+    void call_lend_prompt() { lend_prompt(); }
+    size_t get_prompt_cut() const { return prompt_cut_; }
+    bool get_prompt_lent() const { return prompt_lent_; }
+    bool has_metal_prompt_buf() const { return metal_prompt_buf_ != nullptr; }
+    void clear_test_d_slots() { d_slots_ = nullptr; }
+
+    MetalVmStats metal_vm_stats() const override {
+        return mock_metal_budget_ ? mock_vm_ : Engine::metal_vm_stats();
+    }
+    std::optional<uint64_t> metal_host_available() const override {
+        if (mock_metal_budget_) {
+            if (metal_pending_free_.freed_bytes > observed_pending_free_bytes_) {
+                observed_pending_free_bytes_ = metal_pending_free_.freed_bytes;
+                observed_pending_pre_avail_ = metal_pending_free_.pre_file_backed;
+            }
+            return mock_host_avail_;
+        }
+        return Engine::metal_host_available();
+    }
+    void reset_observed_pending_free() {
+        observed_pending_free_bytes_ = 0;
+        observed_pending_pre_avail_.reset();
+    }
+    size_t get_observed_pending_free_bytes() const { return observed_pending_free_bytes_; }
+    std::optional<uint64_t> get_observed_pending_pre_avail() const { return observed_pending_pre_avail_; }
+    std::optional<uint64_t> metal_small_ram_host_avail() const override {
+        return mock_metal_budget_ ? mock_host_avail_ : Engine::metal_small_ram_host_avail();
+    }
+    uint64_t metal_host_total_bytes() const override {
+        return mock_metal_budget_ ? mock_total_ram_ : Engine::metal_host_total_bytes();
+    }
+    size_t metal_current_allocated_bytes() const override {
+        return mock_metal_budget_ ? mock_metal_alloc_ : Engine::metal_current_allocated_bytes();
+    }
+
     void test_stage_copy_parity() {
         Layer& L = layers_[0];
         const int ne = 16;
@@ -275,6 +363,15 @@ protected:
 private:
     std::vector<uint8_t> dummy_vram_;
     std::vector<uint8_t> dummy_exp_;
+#if defined(STRATA_GPU_METAL)
+    bool mock_metal_budget_ = false;
+    uint64_t mock_total_ram_ = 0;
+    std::optional<uint64_t> mock_host_avail_;
+    size_t mock_metal_alloc_ = 0;
+    MetalVmStats mock_vm_{};
+    mutable size_t observed_pending_free_bytes_ = 0;
+    mutable std::optional<uint64_t> observed_pending_pre_avail_;
+#endif
 };
 
 namespace {
@@ -888,6 +985,154 @@ int main() {
         su_eng.set_stage_uncached(true);
         require(su_eng.test_stage_expert_uncached(0, 0), "stage_uncached=true -> unkept expert uses uncached I/O");
         require(!su_eng.test_stage_expert_uncached(0, 1), "stage_uncached=true -> kept expert stays cached/mapped");
+    }
+
+    // 9. Metal prompt buffer lending env parser & pure shrink/regrow budget helpers
+    {
+        for (const char* off_v : {static_cast<const char*>(nullptr), "", "auto", "AUTO", "Auto", "0", "off", "OFF",
+                                  "false", "FALSE", "no", "NO", "No"}) {
+            require(!Engine::parse_metal_prompt_lend_env(off_v),
+                    "parse_metal_prompt_lend_env must treat default/off/false/no/auto values as false");
+        }
+        for (const char* on_v : {"1", "on", "ON", "On", "true", "TRUE", "True", "yes", "YES", "Yes"}) {
+            require(Engine::parse_metal_prompt_lend_env(on_v),
+                    "parse_metal_prompt_lend_env must treat 1/on/true/yes values as true");
+        }
+        for (const char* bad_v : {"2", "-1", "maybe", " 1", "1 ", "y", "n", "enabled"}) {
+            bool threw = false;
+            try {
+                (void) Engine::parse_metal_prompt_lend_env(bad_v);
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            require(threw, "invalid STRATA_METAL_PROMPT_LEND must throw std::runtime_error");
+        }
+
+        constexpr size_t MiB = size_t(1) << 20;
+        // Shrink target: normal, exact zero, underflow saturation, zero want
+        require(Engine::compute_metal_prompt_shrink_target(4096 * MiB, 250 * MiB) == 3846 * MiB,
+                "normal prompt shrink target");
+        require(Engine::compute_metal_prompt_shrink_target(250 * MiB, 250 * MiB) == 0,
+                "exact zero prompt shrink target");
+        require(Engine::compute_metal_prompt_shrink_target(128 * MiB, 512 * MiB) == 0,
+                "underflow saturates prompt shrink target to 0");
+        require(Engine::compute_metal_prompt_shrink_target(4096 * MiB, 0) == 4096 * MiB,
+                "zero want_bytes keeps shrink target unchanged");
+        require(Engine::compute_metal_prompt_shrink_target(0, 1) == 0,
+                "zero target_now saturates to 0");
+
+        // Regrow target: normal symmetric, budget-capped, prompt_cut==0 no-op, budget<=held no-op, overflow saturation
+        require(Engine::compute_metal_prompt_regrow_target(4096 * MiB, 3584 * MiB, 256 * MiB) == 3840 * MiB,
+                "normal symmetric prompt regrow target");
+        require(Engine::compute_metal_prompt_regrow_target(3700 * MiB, 3584 * MiB, 256 * MiB) == 3700 * MiB,
+                "budget-capped prompt regrow target");
+        require(Engine::compute_metal_prompt_regrow_target(4096 * MiB, 3584 * MiB, 0) == 3584 * MiB,
+                "prompt_cut == 0 is a no-op even when budget > held");
+        require(Engine::compute_metal_prompt_regrow_target(2048 * MiB, 3584 * MiB, 0) == 3584 * MiB,
+                "prompt_cut == 0 is a no-op when budget < held");
+        require(Engine::compute_metal_prompt_regrow_target(3000 * MiB, 3584 * MiB, 256 * MiB) == 3584 * MiB,
+                "budget below held is a no-op (never shrinks)");
+        require(Engine::compute_metal_prompt_regrow_target(3584 * MiB, 3584 * MiB, 256 * MiB) == 3584 * MiB,
+                "budget equal to held is a no-op");
+        require(Engine::compute_metal_prompt_regrow_target(SIZE_MAX, SIZE_MAX - 64, 128) == SIZE_MAX,
+                "held + prompt_cut overflow saturates safely to SIZE_MAX");
+
+#if defined(STRATA_GPU_METAL)
+        // 9b. Fix #1: metal_step_moe_card() / step_rows_alone() must never exceed 31 rows under two_scratch_
+        {
+            PrefillTestEngine e;
+            e.setup_step_card_test(/*two_scratch=*/true, /*prompt_scratch=*/true, /*rows=*/256, /*buf_rows=*/256,
+                                   /*all_cached=*/true);
+            require(!e.call_metal_step_moe_card(),
+                    "metal_step_moe_card() must be false under two_scratch_ even while prompt_scratch_==true");
+            require(e.call_step_rows_alone() == 31,
+                    "step_rows_alone() must clamp to kStageRows-1 (31) under two_scratch_");
+            e.clear_test_d_slots();
+        }
+
+        // 9c. Fix #3: lend_prompt() drains stranded prompt_cut_ even if prompt_lent_==true, and preserves
+        // metal_prompt_buf_ when !prompt_lent_ && all_cached() && prompt_cut_==0
+        {
+            PrefillTestEngine e;
+            e.init_gpu_stream();
+            strata::poly::MetalVmSample crit_vm{};
+            crit_vm.valid = true;
+            crit_vm.pressure_level = 4;   // CRITICAL skips actual slab allocation while testing early-return gating
+            e.set_mock_metal_budget(uint64_t(16) << 30, uint64_t(6) << 30, size_t(2) << 30, crit_vm);
+            e.setup_metal_lend_state(/*prompt_lent=*/true, /*prompt_cut=*/64 * MiB, /*all_cached=*/false,
+                                     /*with_prompt_buf=*/false);
+            e.call_lend_prompt();
+            require(e.get_prompt_cut() == 0 && e.get_prompt_lent(),
+                    "lend_prompt() must NOT early-return when prompt_lent_==true && prompt_cut_>0");
+
+            e.setup_metal_lend_state(/*prompt_lent=*/false, /*prompt_cut=*/0, /*all_cached=*/true,
+                                     /*with_prompt_buf=*/true);
+            e.call_lend_prompt();
+            require(!e.get_prompt_lent() && e.has_metal_prompt_buf(),
+                    "lend_prompt() must keep metal_prompt_buf_ allocated when all_cached() && prompt_cut_==0");
+            e.setup_metal_lend_state(/*prompt_lent=*/true, /*prompt_cut=*/0, /*all_cached=*/true,
+                                     /*with_prompt_buf=*/false);
+        }
+
+        // 9d. Fix #4 & #6: for_runtime_mind avoids double-counting external reserve on > 24 GiB Macs,
+        // for_prompt_regrow uses kMetalSmallInitCushion (128 MiB) on <= 24 GiB Macs, and
+        // metal_host_avail_for_budget() credits metal_pending_free_ when XNU host_statistics64 lags.
+        {
+            constexpr uint64_t GiB = uint64_t(1) << 30;
+            PrefillTestEngine e;
+            strata::poly::MetalVmSample calm_vm{};
+            calm_vm.valid = true;
+            calm_vm.pressure_level = 1;
+            // > 24 GiB Mac (64 GiB) with 2 GiB external reserve (vram_reserve_mib=2304 vs asked=256)
+            // Keep host_avail tight so host_target is the active limiter (well below GPU free_b).
+            e.set_mock_metal_budget(64 * GiB, 6 * GiB, size_t(1) << 30, calm_vm, /*reserve_mib=*/2304,
+                                    /*asked_mib=*/256, /*cache_bytes=*/512 * MiB);
+            const size_t t_load = e.call_metal_compute_target(/*for_runtime_mind=*/false, /*for_prompt_regrow=*/false);
+            const size_t t_run = e.call_metal_compute_target(/*for_runtime_mind=*/true, /*for_prompt_regrow=*/false);
+            require(t_run > t_load,
+                    "for_runtime_mind=true must not double-deduct external reserve on > 24 GiB Macs");
+
+            // Pending-free credit on XNU lag: pre_file_backed == post_file_backed == 6 GiB, freed 256 MiB
+            strata::poly::MetalPendingFreeSnapshot pfree{};
+            pfree.freed_bytes = 256 * MiB;
+            pfree.pre_file_backed = 6 * GiB;
+            pfree.pre_vm = calm_vm;
+            e.set_mock_pending_free(pfree);
+            const auto avail_pf = e.call_metal_host_avail_for_budget(SIZE_MAX);
+            require(avail_pf.has_value() && *avail_pf == 6 * GiB + 256 * MiB,
+                    "metal_host_avail_for_budget() must credit unreclaimed metal_pending_free_.freed_bytes");
+            e.set_mock_pending_free({});
+
+            // <= 24 GiB Mac (16 GiB): for_prompt_regrow uses kMetalSmallInitCushion (128 MiB) vs kMetalRefillCushion (256 MiB)
+            // eff_small_cap = 48% of 16 GiB = 7864 MiB; non_cache = 3000 MiB -> cap_target = 4864 MiB; held = 4096 MiB
+            e.set_mock_metal_budget(16 * GiB, 10 * GiB, (size_t(3000) + 4096) * MiB, calm_vm,
+                                    /*reserve_mib=*/256, /*asked_mib=*/256, /*cache_bytes=*/4096 * MiB);
+            const size_t t_std = e.call_metal_compute_target(/*for_runtime_mind=*/true, /*for_prompt_regrow=*/false);
+            const size_t t_regrow = e.call_metal_compute_target(/*for_runtime_mind=*/true, /*for_prompt_regrow=*/true);
+            require(t_regrow == t_std + 128 * MiB,
+                    "for_prompt_regrow=true on <= 24 GiB Mac must use 128 MiB init cushion instead of 256 MiB refill cushion");
+
+            // 9e. lend_prompt() accumulates metal_prompt_buf_bytes_ onto an existing end_read() pending-free snapshot
+            // without overwriting the earlier pre_file_backed baseline.
+            e.init_gpu_stream();
+            e.set_mock_metal_budget(16 * GiB, 4 * GiB, size_t(4096) * MiB, calm_vm,
+                                    /*reserve_mib=*/256, /*asked_mib=*/256, /*cache_bytes=*/4096 * MiB);
+            strata::poly::MetalPendingFreeSnapshot prior_end_read{};
+            prior_end_read.freed_bytes = 512 * MiB;
+            prior_end_read.pre_file_backed = 3 * GiB;   // distinct from current mock_host_avail_ (4 GiB)
+            prior_end_read.pre_vm = calm_vm;
+            e.set_mock_pending_free(prior_end_read);
+            e.reset_observed_pending_free();
+            e.setup_metal_lend_state(/*prompt_lent=*/false, /*prompt_cut=*/64 * MiB, /*all_cached=*/false,
+                                     /*with_prompt_buf=*/true);   // 4096 B test metal_prompt_buf_
+            e.call_lend_prompt();
+            require(e.get_observed_pending_free_bytes() == 512 * MiB + 4096,
+                    "lend_prompt() must accumulate metal_prompt_buf_bytes_ onto existing metal_pending_free_");
+            require(e.get_observed_pending_pre_avail().has_value() && *e.get_observed_pending_pre_avail() == 3 * GiB,
+                    "lend_prompt() must preserve existing pre_file_backed baseline when accumulating pending free");
+            e.set_mock_pending_free({});
+        }
+#endif
     }
 
     std::puts("prefill_ttft_test: ALL PASSED");

@@ -633,6 +633,9 @@ public:
     static bool compute_stage_uncached(int env_mode, bool has_nocache, bool is_unified_metal, bool all_cached,
                                        bool lock_experts, bool has_ram_pool, size_t outside_bytes,
                                        size_t ram_avail, size_t ram_headroom) noexcept;
+    static bool parse_metal_prompt_lend_env(const char* raw);
+    static size_t compute_metal_prompt_shrink_target(size_t target_now, size_t want_bytes) noexcept;
+    static size_t compute_metal_prompt_regrow_target(size_t budget_now, size_t held_bytes, size_t prompt_cut) noexcept;
 #if defined(STRATA_GPU_METAL)
     static uint64_t metal_system_ram_bytes();
     static bool parse_metal_bool_env(const char* raw, const char* name);
@@ -1934,6 +1937,13 @@ protected:
     bool prompt_mixed_tiles_ = false;
     bool prompt_init_mapped_ = false;
     bool prompt_lends_ = false, prompt_lent_ = false;
+#if defined(STRATA_GPU_METAL)
+    bool metal_prompt_lend_ = false;
+    bool metal_prompt_lends_ = false;
+    void* metal_prompt_buf_ = nullptr;
+    size_t metal_prompt_buf_bytes_ = 0;
+    void metal_free_prompt_buf() noexcept;
+#endif
     /// The prompt products' work memory (Mmq::give()) where the prompt's buffers are lent: lent with them, and
     /// from the start (alloc()).
     Mapped work_map_;
@@ -2013,6 +2023,7 @@ protected:
     bool metal_predict_partial_cache() const;
     virtual std::optional<uint64_t> metal_host_available() const;
     virtual std::optional<uint64_t> metal_small_ram_host_avail() const;
+    std::optional<uint64_t> metal_host_avail_for_budget(size_t small_cap) const;
     virtual uint64_t metal_host_total_bytes() const;
     virtual size_t metal_current_allocated_bytes() const;
     size_t metal_host_reserve() const;
@@ -2037,7 +2048,7 @@ protected:
     }
     void metal_register_slab_indirect();
     void metal_release_all_slabs();
-    size_t metal_compute_target_cache_bytes(bool for_runtime_mind);
+    size_t metal_compute_target_cache_bytes(bool for_runtime_mind, bool for_prompt_regrow = false);
     size_t metal_shrink_cache(size_t target_bytes);
     int metal_grow_cache(size_t target_bytes, int max_slabs = 0,
                          const std::function<bool()>& should_yield = {});

@@ -195,7 +195,7 @@ protected:
     void on_burst_rollback() override;
     void alloc_caches() override;
     void assign_scratch() override;
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+#if !defined(STRATA_USE_HIP)
     bool scratch_layouts() const override { return true; }
 #endif
     int widest() const override;
@@ -702,6 +702,9 @@ private:
     float* cache_b_ = nullptr;   ///< --cache-bias: each layer's pick bias for the card (slots_moved())
     float* prefill_cache_b_ = nullptr;   ///< --prefill-cache-bias: each layer's pick bias for short prefill (slots_moved())
     size_t score_floats_ = 0, work_halves_ = 0;
+#if defined(STRATA_GPU_METAL)
+    size_t score_floats_batch_ = 0, score_floats_few_ = 0;
+#endif
     bool fattn_ = false, fdec_ = false;
     int64_t fdec_from_ = 0;
 

@@ -1637,6 +1637,9 @@ Engine::~Engine() {
     vmm_free(stage_map_);
     vmm_free(carry_map_);
     vmm_free(prompt_map_);
+#if defined(STRATA_GPU_METAL)
+    metal_free_prompt_buf();
+#endif
     vmm_free(work_map_);
     for (unsigned long long h : vpool_) cuMemRelease(h);   // the pool goes back to the card with the engine
     vpool_.clear();
@@ -2796,6 +2799,18 @@ constexpr uint64_t kMetalMidGenPollIntervalMs = 500;
 constexpr uint64_t kMetalIdlePollIntervalMs = 1000;
 constexpr uint64_t kMetalShrinkGrowthCooldownMs = 30000;
 constexpr uint64_t kMetalGrowthSampleSpacingMs = 5000;
+
+struct MetalPendingFreeGuard {
+    MetalPendingFreeSnapshot& dst;
+    MetalPendingFreeSnapshot prev;
+    explicit MetalPendingFreeGuard(MetalPendingFreeSnapshot& slot, const MetalPendingFreeSnapshot& next)
+        : dst(slot), prev(slot) {
+        dst = next;
+    }
+    ~MetalPendingFreeGuard() { dst = prev; }
+    MetalPendingFreeGuard(const MetalPendingFreeGuard&) = delete;
+    MetalPendingFreeGuard& operator=(const MetalPendingFreeGuard&) = delete;
+};
 }
 
 uint64_t Engine::metal_system_ram_bytes() {
@@ -2993,6 +3008,19 @@ int Engine::default_stage_mib(bool lend) const {
     return lend ? 128 : 2048;
 }
 
+std::optional<uint64_t> Engine::metal_host_avail_for_budget(size_t small_cap) const {
+    if (metal_pending_free_.freed_bytes > 0) {
+        const uint64_t total_ram = metal_host_total_bytes();
+        const uint64_t mem_lim = strata::core::memory_limit_bytes();
+        const uint64_t cap_ram = mem_lim > 0 ? mem_lim : total_ram;
+        const MetalVmStats post_vm = metal_vm_stats();
+        return metal_avail_with_pending_free_calc(
+            metal_host_available(), total_ram, cap_ram, post_vm,
+            small_cap != SIZE_MAX && mem_lim == 0, metal_pending_free_);
+    }
+    return small_cap != SIZE_MAX ? metal_small_ram_host_avail() : metal_host_available();
+}
+
 size_t Engine::metal_host_headroom() {
     const size_t ext = metal_external_reserve_bytes();
     const size_t small_cap = metal_small_ram_cap();
@@ -3000,18 +3028,7 @@ size_t Engine::metal_host_headroom() {
         metal_effective_host_reserve(metal_host_reserve(), ext, small_cap, /*for_runtime_mind=*/false);
     const size_t eff_small_cap = metal_effective_small_cap(small_cap, ext);
     size_t room = SIZE_MAX;
-    std::optional<uint64_t> memory;
-    if (metal_pending_free_.freed_bytes > 0) {
-        const uint64_t total_ram = metal_host_total_bytes();
-        const uint64_t mem_lim = strata::core::memory_limit_bytes();
-        const uint64_t cap_ram = mem_lim > 0 ? mem_lim : total_ram;
-        const MetalVmStats post_vm = metal_vm_stats();
-        memory = metal_avail_with_pending_free_calc(
-            metal_host_available(), total_ram, cap_ram, post_vm,
-            small_cap != SIZE_MAX && mem_lim == 0, metal_pending_free_);
-    } else {
-        memory = small_cap != SIZE_MAX ? metal_small_ram_host_avail() : metal_host_available();
-    }
+    const std::optional<uint64_t> memory = metal_host_avail_for_budget(small_cap);
     if (memory) {
         room = *memory > host_reserve ? size_t(*memory - host_reserve) : 0;
     } else if (!metal_host_warning_) {
@@ -3364,7 +3381,7 @@ void Engine::metal_release_all_slabs() {
     }
 }
 
-size_t Engine::metal_compute_target_cache_bytes(bool for_runtime_mind) {
+size_t Engine::metal_compute_target_cache_bytes(bool for_runtime_mind, bool for_prompt_regrow) {
     size_t free_b = 0, total_b = 0;
     ck(cudaMemGetInfo(&free_b, &total_b), "balanced Metal budget");
     reserve_mib_ = opt_.vram_reserve_mib >= 0 ? std::max(opt_.vram_reserve_mib, 256) : 256;
@@ -3389,7 +3406,7 @@ size_t Engine::metal_compute_target_cache_bytes(bool for_runtime_mind) {
     const size_t host_reserve =
         metal_effective_host_reserve(metal_host_reserve(), ext, small_cap, for_runtime_mind);
     const size_t eff_small_cap = metal_effective_small_cap(small_cap, ext);
-    const auto host = small_cap != SIZE_MAX ? metal_small_ram_host_avail() : metal_host_available();
+    const auto host = metal_host_avail_for_budget(small_cap);
     if (host) {
         const size_t host_total = *host > SIZE_MAX - held ? SIZE_MAX : size_t(*host) + held;
         const size_t host_target = host_total > host_reserve ? host_total - host_reserve : 0;
@@ -3406,7 +3423,9 @@ size_t Engine::metal_compute_target_cache_bytes(bool for_runtime_mind) {
     if (metal_cache_limit_ != SIZE_MAX) {
         target = std::min(target, metal_cache_limit_);
     } else if (target > held && target > (size_t(512) << 20)) {
-        target = std::max(held, target > kMetalRefillCushion ? target - kMetalRefillCushion : 0);
+        const size_t cushion =
+            (for_prompt_regrow && eff_small_cap != SIZE_MAX) ? kMetalSmallInitCushion : kMetalRefillCushion;
+        target = std::max(held, target > cushion ? target - cushion : 0);
     }
     return target;
 }
@@ -6535,6 +6554,17 @@ void Engine::fill_expert_cache() {
                 metal_stage_need += kMetalRefillCushion;
             }
             arena = arena > metal_stage_need ? arena - metal_stage_need : 0;
+        } else if (metal_prompt_lends_ && mmq_ && !stage_ && opt_.stage_fit && opt_.stage_mib <= 0) {
+            const int trunk_lim = std::min((int) layers_.size(), n_layer_);
+            const bool ring = stage_ring_enabled();
+            size_t layer_full = stage_bytes_;
+            for (int il = 0; il < trunk_lim; ++il) {
+                const Layer& L = layers_[(size_t) il];
+                if (!L.moe) continue;
+                layer_full = std::max(
+                    layer_full, metal_stage_fit_bytes(L.gu_step, L.d_bytes, n_expert_, ring, stage_bytes_, SIZE_MAX));
+            }
+            metal_stage_fit_cap_ = std::min(layer_full, std::max(stage_bytes_, arena / 4));
         }
     }
 #endif
@@ -7379,12 +7409,35 @@ void Engine::resize_card_cache(int mib) {
     if (opt_.metal_balanced && (!metal_slabs_.empty() || !exp_)) {
         opt_.vram_reserve_mib = mib < 0 ? asked_reserve_mib_ : mib;
         const size_t held = metal_cache_bytes_;
-        const size_t new_target = metal_compute_target_cache_bytes(/*for_runtime_mind=*/false);
+        size_t new_target = metal_compute_target_cache_bytes(/*for_runtime_mind=*/false);
+        if (metal_prompt_lends_ && !prompt_lent_ && metal_prompt_buf_ != nullptr && !prompt_scratch_ &&
+            new_target < held) {
+            sync_st("metal resize prompt");
+            MetalPendingFreeSnapshot prompt_free_snap{};
+            if (metal_prompt_buf_bytes_ > 0) {
+                prompt_free_snap.freed_bytes = metal_prompt_buf_bytes_;
+                prompt_free_snap.pre_file_backed = metal_host_available();
+                prompt_free_snap.pre_vm = metal_vm_stats();
+            }
+            metal_free_prompt_buf();
+            gu_ = hx_ = dx_ = hf_ = nullptr;
+            mq_ = mq2_ = mqu_ = mqx_ = nullptr;
+            scratch_batch_ = nullptr;
+            mqx_bytes_ = 0;
+            prompt_cap_rows_ = 0;
+            prompt_lent_ = true;
+            prompt_cut_ = 0;
+            MetalPendingFreeGuard free_guard(metal_pending_free_, prompt_free_snap);
+            new_target = metal_compute_target_cache_bytes(/*for_runtime_mind=*/false);
+        }
         const Clock::time_point t0 = Clock::now();
         const int before_exp = cached_;
         const size_t before_slabs = metal_slabs_.size();
         if (new_target < held) metal_shrink_cache(new_target);
         else if (new_target > held) metal_grow_cache(new_target);
+        if (metal_prompt_lends_) {
+            prompt_cut_ = (!prompt_lent_ && !all_cached()) ? metal_prompt_buf_bytes_ : 0;
+        }
         const double elapsed_ms = ms_since(t0);
         metal_refresh_vm_baseline();
         const uint64_t post_ms = metal_now_ms();
@@ -7405,6 +7458,15 @@ void Engine::resize_card_cache(int mib) {
         }
         fit_metal_stage();
         ensure_stage();
+        if (metal_prompt_lends_ && all_cached() && prompt_lent_) {
+            const bool eager_take_ok =
+                metal_cache_bytes_ <= SIZE_MAX - prompt_bytes_ &&
+                metal_compute_target_cache_bytes(/*for_runtime_mind=*/false) >= metal_cache_bytes_ + prompt_bytes_;
+            if (eager_take_ok) {
+                take_prompt(rows_);
+                if (two_scratch_) use_scratch(false);
+            }
+        }
         start_swaps();
         if (swap_ && cached_ > 0 && !all_cached()) start_async_ranker();
         if (was_all_cached != all_cached()) {
@@ -7595,15 +7657,6 @@ void Engine::resize_card_cache(int mib) {
     // Snapshot XNU VM state BEFORE cudaFree(exp_): Metal's currentAllocatedSize() drops synchronously on release,
     // while XNU host_statistics64 / available_host_bytes can lag by ~0.5-2 s. Crediting the unreclaimed remainder
     // prevents VRAM <mib> from mistaking our just-freed expert cache for host RAM exhaustion (5049 -> 0).
-    struct MetalPendingFreeGuard {
-        MetalPendingFreeSnapshot& dst;
-        MetalPendingFreeSnapshot prev;
-        explicit MetalPendingFreeGuard(MetalPendingFreeSnapshot& slot, const MetalPendingFreeSnapshot& next)
-            : dst(slot), prev(slot) {
-            dst = next;
-        }
-        ~MetalPendingFreeGuard() { dst = prev; }
-    };
     MetalPendingFreeSnapshot metal_free_snap{};
     if (opt_.metal_balanced && exp_ && metal_cache_bytes_ > 0 && metal_cache_limit_ == SIZE_MAX) {
         metal_free_snap.freed_bytes = metal_cache_bytes_;
@@ -8028,6 +8081,19 @@ bool Engine::mind_card_vram(bool allow_grow, bool mid_gen) {
 // A call of kStageRows rows or more needs the buffers lend_prompt() gave the expert cache: it takes the VRAM back,
 // the cache's least used experts first, and maps them again.  The products' work memory (work_map_) is lent from
 // the start, so the first prompt takes it here.
+#if defined(STRATA_GPU_METAL)
+void Engine::metal_free_prompt_buf() noexcept {
+    if (!metal_prompt_buf_) {
+        metal_prompt_buf_bytes_ = 0;
+        return;
+    }
+    untrack_dev_alloc(metal_prompt_buf_);
+    if (cudaFree(metal_prompt_buf_) != cudaSuccess) (void) cudaGetLastError();
+    metal_prompt_buf_ = nullptr;
+    metal_prompt_buf_bytes_ = 0;
+}
+#endif
+
 size_t Engine::layout_prompt_buffers(int cap_rows, bool assign) {
     cap_rows = std::clamp(cap_rows, std::min(rows_, kStageRows), std::max(rows_, 1));
     size_t cap_batch_floats = 0;
@@ -8064,8 +8130,13 @@ size_t Engine::layout_prompt_buffers(int cap_rows, bool assign) {
         at[i] = total;
         total += (sizes[i] + 255) / 256 * 256;
     }
-    if (assign && prompt_map_.base) {
-        uint8_t* const base = (uint8_t*) prompt_map_.base;
+#if defined(STRATA_GPU_METAL)
+    uint8_t* const base =
+        metal_prompt_lends_ ? static_cast<uint8_t*>(metal_prompt_buf_) : (uint8_t*) prompt_map_.base;
+#else
+    uint8_t* const base = (uint8_t*) prompt_map_.base;
+#endif
+    if (assign && base) {
         gu_ = (float*) (base + at[0]);
         hx_ = (float*) (base + at[1]);
         dx_ = (float*) (base + at[2]);
@@ -8105,6 +8176,102 @@ size_t Engine::reclaimable_cache_headroom() {
 }
 
 void Engine::take_prompt(int need_rows) {
+#if defined(STRATA_GPU_METAL)
+    if (metal_prompt_lends_) {
+        int want_rows = rows_;
+        if (draft_ && need_rows > 0 && need_rows < rows_)
+            need_rows = (int) std::min<int64_t>(rows_, (int64_t) need_rows * 4);
+        if (need_rows > 0 && need_rows < rows_)
+            want_rows = std::clamp((need_rows + 255) / 256 * 256, std::min(rows_, 256), rows_);
+        if (!prompt_lent_ && prompt_cap_rows_ > want_rows) want_rows = prompt_cap_rows_;
+        const size_t want_bytes = layout_prompt_buffers(want_rows, false);
+        if (!prompt_lent_ && metal_prompt_buf_ != nullptr && metal_prompt_buf_bytes_ >= want_bytes) {
+            if (prompt_cap_rows_ != want_rows) layout_prompt_buffers(want_rows, true);
+            if (two_scratch_ && !prompt_scratch_) use_scratch(true);
+            return;
+        }
+        if (up_) ck(cudaStreamSynchronize(cs(up_)), "metal take prompt");
+        sync_st("metal take prompt");
+        MetalPendingFreeSnapshot free_snap{};
+        if (metal_prompt_buf_ != nullptr) {
+            if (two_scratch_ && prompt_scratch_) use_scratch(false);
+            if (metal_prompt_buf_bytes_ > 0) {
+                free_snap.freed_bytes = metal_prompt_buf_bytes_;
+                free_snap.pre_file_backed = metal_host_available();
+                free_snap.pre_vm = metal_vm_stats();
+            }
+            metal_free_prompt_buf();
+            gu_ = hx_ = dx_ = hf_ = nullptr;
+            mq_ = mq2_ = mqu_ = mqx_ = nullptr;
+            scratch_batch_ = nullptr;
+            mqx_bytes_ = 0;
+            prompt_cap_rows_ = 0;
+            prompt_lent_ = true;
+        }
+        MetalPendingFreeGuard free_guard(metal_pending_free_, free_snap);
+        const size_t alloc_bytes = std::max<size_t>(want_bytes, 256);
+        auto rollback_prompt_cut = [&]() noexcept {
+            const size_t want_restore = std::exchange(prompt_cut_, 0);
+            if (want_restore > 0 && opt_.gpu_experts && n_moe_ > 0 && !all_cached()) {
+                try {
+                    const size_t rollback_budget =
+                        metal_compute_target_cache_bytes(/*for_runtime_mind=*/true, /*for_prompt_regrow=*/true);
+                    const size_t rollback_target =
+                        compute_metal_prompt_regrow_target(rollback_budget, metal_cache_bytes_, want_restore);
+                    if (rollback_target > metal_cache_bytes_) {
+                        const size_t before_bytes = metal_cache_bytes_;
+                        const int before_exp = cached_;
+                        metal_grow_cache(rollback_target);
+                        if (metal_cache_bytes_ > before_bytes || cached_ > before_exp) {
+                            metal_last_grow_ms_ = metal_now_ms();
+                        }
+                    }
+                    metal_refresh_vm_baseline();
+                } catch (...) {
+                }
+            }
+        };
+        void* p = nullptr;
+        try {
+            const bool was_all_cached = all_cached();
+            const size_t target_now = metal_compute_target_cache_bytes(/*for_runtime_mind=*/true);
+            const size_t target_with_prompt = compute_metal_prompt_shrink_target(target_now, alloc_bytes);
+            const size_t had = metal_cache_bytes_;
+            if (had > target_with_prompt) {
+                metal_shrink_cache(target_with_prompt);
+                const size_t cut_now = had > metal_cache_bytes_ ? (had - metal_cache_bytes_) : 0;
+                prompt_cut_ += cut_now;
+            }
+            if (was_all_cached && !all_cached()) {
+                const size_t target_after_stage = metal_compute_target_cache_bytes(/*for_runtime_mind=*/true);
+                const size_t target_with_prompt2 =
+                    compute_metal_prompt_shrink_target(target_after_stage, alloc_bytes);
+                const size_t had2 = metal_cache_bytes_;
+                if (had2 > target_with_prompt2) {
+                    metal_shrink_cache(target_with_prompt2);
+                    const size_t cut2 = had2 > metal_cache_bytes_ ? (had2 - metal_cache_bytes_) : 0;
+                    prompt_cut_ += cut2;
+                }
+            }
+            const cudaError_t err = cudaMalloc(&p, alloc_bytes);
+            if (err != cudaSuccess || !p) {
+                const cudaError_t fail_err = err != cudaSuccess ? err : cudaErrorMemoryAllocation;
+                (void) cudaGetLastError();
+                ck(fail_err, "metal prompt buffers");
+            }
+        } catch (...) {
+            rollback_prompt_cut();
+            throw;
+        }
+        track_dev_alloc(p, alloc_bytes);
+        metal_prompt_buf_ = p;
+        metal_prompt_buf_bytes_ = alloc_bytes;
+        prompt_lent_ = false;
+        layout_prompt_buffers(want_rows, true);
+        if (two_scratch_) use_scratch(true);
+        return;
+    }
+#endif
     finish_async_loan_return(true);
     int want_rows = rows_;
     if (prompt_lends_) {
@@ -8174,6 +8341,55 @@ void Engine::take_prompt(int need_rows) {
 // Between prompts, the expert cache has the VRAM of the buffers only a prompt's calls use (alloc()), the scratch's
 // layout for a prompt's batch among them: a call of a few tokens has its own.
 void Engine::lend_prompt() {
+#if defined(STRATA_GPU_METAL)
+    if (metal_prompt_lends_) {
+        if (two_scratch_ && prompt_scratch_) use_scratch(false);
+        if (freeze_experts_) return;
+        if (prompt_lent_ && prompt_cut_ == 0) return;
+        if (!prompt_lent_ && all_cached() && prompt_cut_ == 0) return;
+        MetalPendingFreeSnapshot free_snap = metal_pending_free_;
+        if (!prompt_lent_) {
+            sync_st("metal lend prompt");
+            if (metal_prompt_buf_bytes_ > 0) {
+                if (free_snap.freed_bytes == 0) {
+                    free_snap.pre_file_backed = metal_host_available();
+                    free_snap.pre_vm = metal_vm_stats();
+                }
+                free_snap.freed_bytes = free_snap.freed_bytes > SIZE_MAX - metal_prompt_buf_bytes_
+                                            ? SIZE_MAX
+                                            : (free_snap.freed_bytes + metal_prompt_buf_bytes_);
+            }
+            metal_free_prompt_buf();
+            gu_ = hx_ = dx_ = hf_ = nullptr;
+            mq_ = mq2_ = mqu_ = mqx_ = nullptr;
+            scratch_batch_ = nullptr;
+            mqx_bytes_ = 0;
+            prompt_cap_rows_ = 0;
+            prompt_lent_ = true;
+        }
+        const size_t want_grow = prompt_cut_;
+        prompt_cut_ = 0;
+        if (want_grow > 0 && opt_.gpu_experts && n_moe_ > 0 && !all_cached()) {
+            const MetalVmStats vm = metal_vm_stats();
+            if (!vm.valid || vm.pressure_level < 4) {
+                MetalPendingFreeGuard free_guard(metal_pending_free_, free_snap);
+                const size_t budget =
+                    metal_compute_target_cache_bytes(/*for_runtime_mind=*/true, /*for_prompt_regrow=*/true);
+                const size_t target = compute_metal_prompt_regrow_target(budget, metal_cache_bytes_, want_grow);
+                if (target > metal_cache_bytes_) {
+                    const size_t before_bytes = metal_cache_bytes_;
+                    const int before_exp = cached_;
+                    metal_grow_cache(target);
+                    if (metal_cache_bytes_ > before_bytes || cached_ > before_exp) {
+                        metal_last_grow_ms_ = metal_now_ms();
+                    }
+                }
+                metal_refresh_vm_baseline(&vm);
+            }
+        }
+        return;
+    }
+#endif
     if (two_scratch_ && prompt_scratch_) use_scratch(false);
     if (prompt_lent_ || !prompt_lends_ || freeze_experts_ || !exp_ || all_cached()) return;
     finish_async_loan_return(true);
@@ -8313,15 +8529,42 @@ void Engine::end_read() {
     on_end_read();
     lend_give();
 #if defined(STRATA_GPU_METAL)
+    MetalPendingFreeSnapshot end_read_free_snap = metal_pending_free_;
     if (opt_.metal_balanced &&
         (h_res_buf_.ptr != nullptr || agg_rows_ > 0 || agg_cpu_rows_ > 0 || metal_dq_cache_used_) &&
         (metal_small_ram_cap() != SIZE_MAX || !all_cached())) {
         if (st_) sync_st("metal end_read");
+        const size_t metal_before = metal_prompt_lends_ ? metal_current_allocated_bytes() : 0;
+        const size_t freed_unpinned_host =
+            (metal_prompt_lends_ && h_res_buf_.ptr && !h_res_buf_.pinned) ? h_res_buf_.bytes : 0;
+        const std::optional<uint64_t> pre_avail =
+            (metal_prompt_lends_ && end_read_free_snap.freed_bytes == 0) ? metal_host_available()
+                                                                         : end_read_free_snap.pre_file_backed;
+        const MetalVmStats pre_vm =
+            (metal_prompt_lends_ && end_read_free_snap.freed_bytes == 0) ? metal_vm_stats()
+                                                                         : end_read_free_snap.pre_vm;
         free_h_res();
         free_agg_buffers();
         if (metal_dq_cache_used_) dq_cache_free(st_);
         metal_dq_cache_used_ = false;
+        if (metal_prompt_lends_) {
+            const size_t metal_after = metal_current_allocated_bytes();
+            const size_t freed_metal = metal_before > metal_after ? (metal_before - metal_after) : 0;
+            const size_t freed_total =
+                freed_metal > SIZE_MAX - freed_unpinned_host ? SIZE_MAX : (freed_metal + freed_unpinned_host);
+            if (freed_total > 0) {
+                if (end_read_free_snap.freed_bytes == 0) {
+                    end_read_free_snap.pre_file_backed = pre_avail;
+                    end_read_free_snap.pre_vm = pre_vm;
+                }
+                end_read_free_snap.freed_bytes =
+                    end_read_free_snap.freed_bytes > SIZE_MAX - freed_total
+                        ? SIZE_MAX
+                        : (end_read_free_snap.freed_bytes + freed_total);
+            }
+        }
     }
+    MetalPendingFreeGuard end_read_free_guard(metal_pending_free_, end_read_free_snap);
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     if (dense_tc_ && dense_tc_->has_scratch()) {
@@ -9192,6 +9435,26 @@ bool Engine::compute_stage_uncached(int env_mode, bool has_nocache, bool is_unif
            (has_ram_pool || (ram_avail > 0 && need > ram_avail));
 }
 
+bool Engine::parse_metal_prompt_lend_env(const char* raw) {
+    if (!raw || !*raw) return false;
+    std::string s(raw);
+    for (char& c : s) c = (char) std::tolower((unsigned char) c);
+    if (s == "auto" || s == "0" || s == "off" || s == "false" || s == "no") return false;
+    if (s == "1" || s == "on" || s == "true" || s == "yes") return true;
+    throw std::runtime_error(
+        std::string("invalid STRATA_METAL_PROMPT_LEND (expected auto/0/1/on/off/true/false/yes/no): ") + raw);
+}
+
+size_t Engine::compute_metal_prompt_shrink_target(size_t target_now, size_t want_bytes) noexcept {
+    return target_now > want_bytes ? target_now - want_bytes : 0;
+}
+
+size_t Engine::compute_metal_prompt_regrow_target(size_t budget_now, size_t held_bytes, size_t prompt_cut) noexcept {
+    if (prompt_cut == 0 || budget_now <= held_bytes) return held_bytes;
+    const size_t cap = held_bytes > SIZE_MAX - prompt_cut ? SIZE_MAX : held_bytes + prompt_cut;
+    return std::min(budget_now, cap);
+}
+
 void Engine::recompute_outside_bytes() noexcept {
     size_t total = 0;
     for (const Layer& L : layers_) {
@@ -9262,6 +9525,9 @@ void Engine::fit_metal_stage() {
             const Layer& L = layers_[(size_t) il];
             if (!L.moe) continue;
             cap = std::max(cap, metal_stage_fit_bytes(L.gu_step, L.d_bytes, n_expert_, ring, stage_bytes_, SIZE_MAX));
+        }
+        if (metal_prompt_lends_ && metal_cache_bytes_ > 0) {
+            cap = std::min(cap, std::max(stage_bytes_, metal_cache_bytes_ / 4));
         }
     }
     int trunk_max_cold = 0;
@@ -10240,6 +10506,7 @@ void Engine::load(const Options& o) {
         std::fprintf(stderr, "strata-poly: Metal staging opt: stage_sort=%s stagers=%d\n",
                      metal_stage_sort_ ? "on" : "off", metal_stagers_);
     }
+    metal_prompt_lend_ = parse_metal_prompt_lend_env(std::getenv("STRATA_METAL_PROMPT_LEND"));
 #if defined(STRATA_HAS_METAL_SME)
     // Validate STRATA_METAL_SME_LONG eagerly at load so bad env values fail fast.
     (void) read_sme_prefill_env();
@@ -10789,8 +11056,18 @@ void Engine::load(const Options& o) {
 #endif
     ensure_stage();
     if (all_cached() && prompt_lends_ && (prompt_lent_ || work_lent_)) {
-        take_prompt(rows_);
-        if (two_scratch_) use_scratch(false);
+#if defined(STRATA_GPU_METAL)
+        const bool eager_take_ok =
+            !metal_prompt_lends_ ||
+            (metal_cache_bytes_ <= SIZE_MAX - prompt_bytes_ &&
+             metal_compute_target_cache_bytes(/*for_runtime_mind=*/false) >= metal_cache_bytes_ + prompt_bytes_);
+#else
+        constexpr bool eager_take_ok = true;
+#endif
+        if (eager_take_ok) {
+            take_prompt(rows_);
+            if (two_scratch_) use_scratch(false);
+        }
     }
 #if !defined(STRATA_GPU_METAL)
     if (mmq_ && !all_cached()) stage_pins();
@@ -11296,6 +11573,7 @@ void Engine::shared_scratch() {
     rl_ = fbuf(n * n_expert_);
     logits_ = fbuf((size_t) n_vocab_);
     if (buf_rows_ >= kStageRows && bf16_max_ > 0) wf_ = fbuf(bf16_max_);   // a BF16 matrix as floats, for lin()
+    else wf_ = nullptr;
 }
 
 void Engine::use_scratch(bool batch) {
@@ -11304,6 +11582,12 @@ void Engine::use_scratch(bool batch) {
     scratch_at_ = 0;
     shared_scratch();
     assign_scratch();
+#if defined(STRATA_GPU_METAL)
+    logits_host_ = h_logits_;
+    if (const auto* hv = static_cast<const float*>(gpu::host_view(logits_))) {
+        logits_host_ = hv;
+    }
+#endif
     prompt_scratch_ = batch;
 }
 
@@ -11471,15 +11755,24 @@ void Engine::alloc() {
     // a prompt's batch is lent with them, and a call of a few tokens has a layout of its own.  At a prompt batch of
     // 2,048 Qwen3.6's scratch is 450 MB, of which the few tokens' layout keeps some 70 (the attention's scores).
     const int most_step = (opt_.batch + 1) * (use_batch_mtp ? 2 : 1);
+#if defined(STRATA_GPU_METAL)
+    const bool metal_lends =
+        metal_prompt_lend_ && opt_.metal_balanced && opt_.gpu_experts && n_moe_ > 0 &&
+        !split_ && !freeze_experts_ && !freeze_experts_asked_ && expert_cap_ < 0 &&
+        !opt_.dump && mmq_ && rows_ >= kStageRows &&
+        std::max({opt_.window, most_step, metal_multi_rows, bdf2_rows}) < kStageRows;
+#else
+    constexpr bool metal_lends = false;
+#endif
     // Whether the prompt's buffers are lent (prompt_lends_, below).  Not on HIP (STRATA_VMM_NO_PROMPT_LEND, below):
     // there nothing is lent, so the scratch keeps one layout, and a call of a few tokens never finds the prompt's
     // layout left in place (which kept graph replay off for every later step).
 #ifdef STRATA_VMM_NO_PROMPT_LEND
-    const bool lends = false;
+    const bool lends = metal_lends;
 #else
-    const bool lends = vmm_ && !split_ && std::max(opt_.window, most_step) < kStageRows;
+    const bool lends = (vmm_ && !split_ && std::max(opt_.window, most_step) < kStageRows) || metal_lends;
 #endif
-    two_scratch_ = scratch_layouts() && mmq_ && vmm_ && !split_ && rows_ >= kStageRows &&
+    two_scratch_ = scratch_layouts() && mmq_ && (vmm_ || metal_lends) && !split_ && rows_ >= kStageRows &&
                    std::max(opt_.window, most_step) < kStageRows && lends;
     if (two_scratch_) {
         buf_rows_ = kStageRows - 1;
@@ -11599,33 +11892,57 @@ void Engine::alloc() {
         }
         uint8_t* base = nullptr;
         if (prompt_lends_) {
-            vmm_reserve(prompt_map_, total);
-            base = (uint8_t*) prompt_map_.base;
-            prompt_bytes_ = total;
-            prompt_cap_rows_ = rows_;
-            if (freeze_experts_ || freeze_experts_asked_ || expert_cap_ >= 0) {
-                vmm_map(prompt_map_, total, SIZE_MAX, "a prompt's buffers");
-                prompt_lent_ = false;
-                prompt_init_mapped_ = true;
-            } else {
+#if defined(STRATA_GPU_METAL)
+            if (metal_lends) {
+                metal_prompt_lends_ = true;
+                prompt_bytes_ = total;
+                prompt_cap_rows_ = 0;
                 prompt_lent_ = true;
                 prompt_init_mapped_ = false;
+                metal_prompt_buf_ = nullptr;
+                metal_prompt_buf_bytes_ = 0;
+                gu_ = hx_ = dx_ = hf_ = nullptr;
+                mq_ = mq2_ = mqu_ = mqx_ = nullptr;
+                mqx_bytes_ = 0;
+                scratch_batch_ = nullptr;
+                if (two_scratch_) use_scratch(false);
+                std::fprintf(stderr,
+                             "strata-poly: STRATA_METAL_PROMPT_LEND=1: prompt buffers (%.1f MiB, rows=%d) "
+                             "lent to Metal expert cache between reads (two_scratch=%d)\n",
+                             (double) total / 1048576.0, rows_, two_scratch_ ? 1 : 0);
+            } else
+#endif
+            {
+                vmm_reserve(prompt_map_, total);
+                base = (uint8_t*) prompt_map_.base;
+                prompt_bytes_ = total;
+                prompt_cap_rows_ = rows_;
+                if (freeze_experts_ || freeze_experts_asked_ || expert_cap_ >= 0) {
+                    vmm_map(prompt_map_, total, SIZE_MAX, "a prompt's buffers");
+                    prompt_lent_ = false;
+                    prompt_init_mapped_ = true;
+                } else {
+                    prompt_lent_ = true;
+                    prompt_init_mapped_ = false;
+                }
             }
         } else {
             base = (uint8_t*) dmalloc(total, "scratch");
         }
-        gu_ = (float*) (base + at[0]);
-        hx_ = (float*) (base + at[1]);
-        dx_ = (float*) (base + at[2]);
-        hf_ = (float*) (base + at[3]);
-        mq_ = base + at[4];
-        mq2_ = base + at[5];
-        if (mixed_tiles) mqu_ = base + at[6];
-        mqx_ = base + at[7];
-        mqx_bytes_ = sizes[7];
-        if (two_scratch_) {
-            scratch_batch_ = (float*) (base + at[8]);
-            use_scratch(false);
+        if (base) {
+            gu_ = (float*) (base + at[0]);
+            hx_ = (float*) (base + at[1]);
+            dx_ = (float*) (base + at[2]);
+            hf_ = (float*) (base + at[3]);
+            mq_ = base + at[4];
+            mq2_ = base + at[5];
+            if (mixed_tiles) mqu_ = base + at[6];
+            mqx_ = base + at[7];
+            mqx_bytes_ = sizes[7];
+            if (two_scratch_) {
+                scratch_batch_ = (float*) (base + at[8]);
+                use_scratch(false);
+            }
         }
 #if !defined(STRATA_GPU_METAL)
         uint8_t* w = base + at[9];
@@ -17491,8 +17808,13 @@ void Engine::build_mirror() {
     // The RAM it takes is about the VRAM the prompt takes.  STRATA_POLY_MIRROR_LENT=0 leaves it out.
     {
         const char* off = std::getenv("STRATA_POLY_MIRROR_LENT");
+#if defined(STRATA_GPU_METAL)
+        const bool mirror_prompt = prompt_lends_ && !metal_prompt_lends_;
+#else
+        const bool mirror_prompt = prompt_lends_;
+#endif
         const size_t lent = !(off && off[0] == '0')
-                                ? (prompt_lends_ ? prompt_bytes_ + work_bytes_ : 0) + (stage_wide_ > stage_narrow_ ? stage_wide_ - stage_narrow_ : 0)
+                                ? (mirror_prompt ? prompt_bytes_ + work_bytes_ : 0) + (stage_wide_ > stage_narrow_ ? stage_wide_ - stage_narrow_ : 0)
                                 : 0;
         if (lent > 0) {
             struct Low {
@@ -19854,7 +20176,8 @@ void Engine::free_agg_buffers() noexcept {
 
 void Engine::ensure_agg_buffers(int win_rows, int tail_floats) {
     const int want_rows = std::min(agg_max_window(), std::max(1024, ((win_rows + 1023) / 1024) * 1024));
-    const size_t rr_cap = std::max<size_t>(1, (size_t) rows_ * (size_t) std::max(1, n_used_));
+    const int cap_r = (prompt_lends_ && prompt_cap_rows_ > 0) ? prompt_cap_rows_ : rows_;
+    const size_t rr_cap = std::max<size_t>(1, (size_t) cap_r * (size_t) std::max(1, n_used_));
     const size_t rr_all = (size_t) want_rows * (size_t) std::max(1, n_used_);
     const size_t max_sb = std::max<size_t>(1, 2 * ((rr_all + rr_cap - 1) / rr_cap) + (size_t) n_expert_ + 16);
     const size_t want_tab_bytes =
@@ -19941,7 +20264,8 @@ void Engine::moe_rows_agg(Layer& L, int il, int n, int next_moe_il) {
     std::atomic_thread_fence(std::memory_order_acquire);
 
     const int rr_all = n * n_used_;
-    const int rr_cap = std::max(1, rows_ * n_used_);
+    const int cap_r = (prompt_lends_ && prompt_cap_rows_ > 0) ? prompt_cap_rows_ : rows_;
+    const int rr_cap = std::max(1, cap_r * std::max(1, n_used_));
     const bool pbias = prefill_bias_active(n);
     const bool ahead = moe_rows_ahead(n);
     int ring_n = 0;
@@ -22797,8 +23121,9 @@ bool Engine::metal_step_moe_card() const {
         const char* v = std::getenv("STRATA_METAL_STEP_MOE_CARD");
         return v && std::strcmp(v, "1") == 0;
     }();
+    const int decode_rows = two_scratch_ ? (kStageRows - 1) : buf_rows_;
     return enabled && !opt_.dump && d_slots_ && all_cached() && n_used_ > 0 && n_used_ <= 8 &&
-           n_used_ * 32 <= card_rows() && buf_rows_ >= 32;
+           n_used_ * 32 <= card_rows() && decode_rows >= 32;
 }
 #endif
 
@@ -22880,13 +23205,15 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
             throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
     }
     if (is_multi) {
-        if (total_rows_check > std::min(rows_, wlogits_rows_) ||
+        if (total_rows_check > std::min({rows_, buf_rows_, wlogits_rows_}) ||
             (picks && total_rows_check > d_picks_rows_) ||
             !ro_verify_seqs_active(total_rows_check)) {
             throw std::logic_error("step_multi: rows exceed multi-seq RO verify capacity");
         }
         on_before_step_multi();
         ro_verify_ = true;
+    } else if (total_rows_check > buf_rows_) {
+        throw std::logic_error("step: rows exceed scratch capacity");
     }
     on_before_step(seqs, n);
     if (opt_.basinkv_pool_mib != 0) {
@@ -24079,7 +24406,7 @@ void Engine::step_batch(const int* seqs, const int32_t* tokens, const int* row_c
             throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
         R += m;
     }
-    const int max_r = std::min(rows_, batch_df2_max_rows());
+    const int max_r = std::min({rows_, buf_rows_, batch_df2_max_rows()});
     if (R > max_r) throw std::logic_error("step_batch: total rows exceed batch_df2_max_rows()");
 
     const int home = bound_;
@@ -25633,7 +25960,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
 #endif
     if (groups) return read_groups(marks, n_marks, turn, n);
     const size_t e_row = (size_t) n_embd_, r_row = (size_t) streams() * e_row, r_bytes = r_row * sizeof(float);
-    const size_t part = (size_t) std::max(streams(), draft_ ? 3 : 1) * rows_ * e_row;   // a call's rows of r_
+    const size_t part = (size_t) std::max(streams(), draft_ ? 3 : 1) * (size_t) buf_rows_ * e_row;   // a call's rows of r_
     float* const r0 = r_;
     const int64_t pos0 = pos_;
     const bool host = n_packs > 2;
@@ -26756,7 +27083,7 @@ void Engine::burst_keep(int n) {
     check_snap_overflow_and_fallback();
     if (draft_) draft_rows(burst_tok_.data(), ahead_pos_ == pos_ && burst_tok_[0] == ahead_tok_ ? 1 : 0, n);
     on_eval_done(pos_, n);
-    if (prompt_scratch_) end_read();
+    if (prompt_scratch_ || (prompt_lends_ && !prompt_lent_ && (!all_cached() || prompt_cut_ > 0))) end_read();
     pos_ += n;
     stats_.tokens += n;
     burst_n_ = 0;

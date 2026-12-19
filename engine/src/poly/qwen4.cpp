@@ -2188,6 +2188,21 @@ void Qwen4::alloc_caches() {
     const size_t qsa_part_sf = qsa_chunks > 0 ? size_t(16) * (size_t) n_head_ * qsa_chunks * (size_t) (head_dim_ + 2) : 0;
     const size_t qsa_score_min = (qsa_sel_cap_ > 0 && !basinkv_on()) ? (size_t) std::max(8, opt_.window) * (size_t) ((opt_.max_context + 3) / 4) : 0;
     score_floats_ = std::max({dense_sf, qsa_part_sf, qsa_score_min});
+#if defined(STRATA_GPU_METAL)
+    score_floats_batch_ = score_floats_;
+    if (basinkv_on() || qsa_sel_cap_ <= 0) {
+        score_floats_few_ = 0;
+    } else {
+        int min_idx_block = 0;
+        for (const Block& B : blocks_) {
+            if (B.idx_block > 0 && (min_idx_block == 0 || B.idx_block < min_idx_block)) min_idx_block = B.idx_block;
+        }
+        if (min_idx_block <= 0) min_idx_block = 4;
+        const size_t max_qsa_blocks = (size_t) ((opt_.max_context + min_idx_block - 1) / min_idx_block);
+        const size_t qsa_few_score = (size_t) std::max(kStageRows - 1, opt_.window) * max_qsa_blocks;
+        score_floats_few_ = std::min(score_floats_batch_, std::max(qsa_part_sf, qsa_few_score));
+    }
+#endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     score_ = (float*) dmalloc(score_floats_ * sizeof(float), "the attention's scores");
 #endif
@@ -2565,6 +2580,7 @@ void Qwen4::assign_scratch() {
     v_ = at(layout.b[4]);
     att_ = at(layout.b[5]);
     if (buf_rows_ >= kStageRows) awork_ = at(layout.b[6]);
+    else awork_ = nullptr;
     idx_qraw_ = at(layout.b[7]);
     idx_q_ = at(layout.b[8]);
     idx_kraw_ = at(layout.b[9]);
@@ -2605,7 +2621,12 @@ void Qwen4::assign_scratch() {
         loop_cat_ = loop_delta_ = loop_lo_ = loop_stats_ = nullptr;
     }
 
-#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP)
+#if defined(STRATA_GPU_METAL)
+    const size_t active_score_floats =
+        (two_scratch_ && buf_rows_ < kStageRows) ? score_floats_few_ : score_floats_batch_;
+    if (scratch_) score_floats_ = active_score_floats;
+    score_ = active_score_floats > 0 ? fbuf(active_score_floats) : nullptr;
+#elif defined(STRATA_USE_HIP)
     score_ = score_floats_ > 0 ? fbuf(score_floats_) : nullptr;
 #endif
 #if !defined(STRATA_GPU_METAL)
@@ -2616,6 +2637,9 @@ void Qwen4::assign_scratch() {
     if (buf_rows_ >= kStageRows && (codes_read() || basinkv_q8_hot)) {
         work_halves_ = kQ8WorkRows * (size_t) n_kv_ * (size_t) head_dim_;
         q8w_ = fbuf((2 * work_halves_ + 1) / 2);
+    } else {
+        work_halves_ = 0;
+        q8w_ = nullptr;
     }
     if (kv_ring_alloc() > 0 || basinkv_on()) {
         part_out_ = fbuf(heads);
