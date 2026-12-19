@@ -225,6 +225,8 @@ protected:
     bool supports_moe_agg() const override { return true; }
     int agg_tail_state_floats() const override { return hc_; }
     float* agg_tail_state_ptr() override { return gr_inj_ffn_; }
+    bool agg_can_defer_tail(int il) const override;
+    void agg_set_deferred_tail(bool active, const float* tail_state) override;
     void layer_head(Layer& L, int il, int n) override;
     void layer_tail(Layer& L, int il, int n) override;
     bool can_defer_step(int il) const override;
@@ -662,6 +664,7 @@ private:
     bool ple_wait_needed_ = false;
     bool gr_deferred_write_ = false;
     bool gr_deferred_moe_combine_ = false;
+    const float* gr_deferred_inj_ptr_ = nullptr;
     int sh_gu_mode_ = 0;               // 0=none, 1=sh_q8_ ready (fused ids_gu_swiglu), 2=g_/u_ ready (lin_pair)
     bool all_layers_moe_combine_ok_ = false;
     PleWarmer ple_warmer_;
