@@ -430,6 +430,14 @@ bool q4_gr_fused_read(int w_down_type, const void* w_down,
                       void* stream,
                       const Q4GrMoeCombine* moe_combine = nullptr);
 
+/// Apple10 Metal 4 fused GR up-projection + sigmoid + hc-stream mean (prefill, rows >= 32, hc == 4, hc_lr == 256,
+/// n_embd % 64 == 0): eliminates the [rows, 4 * n_embd] FP32 gr_gate_ DRAM round-trip.
+/// Supports all quantized w_up formats (via layer_dq_cache FP16 dequant), F16 (type 1), and BF16 (type 30).
+/// Returns true if launched, false to fall back to separate lin(w.up) + q4_gr_gate_mean_r.
+bool q4_gr_up_mean_mpp_try(int w_type, const void* w_up, const float* gr_lo,
+                           const float* r, const float* gr_inv, const float* w_norm,
+                           float* out_mixed, int n_embd, int hc, int hc_lr, int rows, void* stream);
+
 /// Fused Router logits [rows, n_expert] (F32 or BF16 weights) + Shared-Expert scalar gate [rows] (F32 weights)
 /// in a single Metal dispatch (eliminating standalone q4_shexp_gate_mul).
 void q4_router_plus_shgate(const void* w_gate, bool gate_is_bf16, const float* w_sh_gate,
