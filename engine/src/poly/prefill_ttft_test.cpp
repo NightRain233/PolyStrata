@@ -6,6 +6,7 @@
 #endif
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -1167,6 +1168,161 @@ int main() {
             }
             require(threw, "invalid STRATA_METAL_BASINKV_QSA_PREFILL must throw std::runtime_error");
         }
+    }
+
+    // 10. Metal moe_rows_agg wider rr_cap headroom policy & Apple10 long-prompt defaults
+    {
+        constexpr uint64_t GiB = uint64_t(1) << 30;
+        constexpr size_t MiB = size_t(1) << 20;
+        constexpr size_t kRow32K = 32768;
+
+        // 9a. compute_metal_agg_rr_cap
+        require(Engine::compute_metal_agg_rr_cap(4096, 16384, 8, 16 * GiB, 12 * GiB, true, kRow32K) == 4096,
+                "16 GiB Mac stays at base_rr_cap");
+        require(Engine::compute_metal_agg_rr_cap(4096, 16384, 8, 24 * GiB, 18 * GiB, true, kRow32K) == 4096,
+                "24 GiB Mac stays at base_rr_cap");
+        require(Engine::compute_metal_agg_rr_cap(4096, 16384, 8, 32 * GiB - 1, 24 * GiB, true, kRow32K) == 4096,
+                "<32 GiB Mac stays at base_rr_cap");
+        require(Engine::compute_metal_agg_rr_cap(4096, 32768, 8, 64 * GiB, 48 * GiB, false, kRow32K) == 4096,
+                "!all_cached stays at base_rr_cap");
+        require(Engine::compute_metal_agg_rr_cap(4096, 16384, 8, 32 * GiB, 20 * GiB, true, kRow32K) == 16384,
+                "32 GiB all-cached Mac widens rr_cap to 16384");
+        require(Engine::compute_metal_agg_rr_cap(4096, 32768, 8, 64 * GiB, 40 * GiB, true, kRow32K) == 32768,
+                "64 GiB all-cached Mac widens rr_cap to 32768");
+        require(Engine::compute_metal_agg_rr_cap(4096, 32768, 8, 128 * GiB, 80 * GiB, true, kRow32K) == 32768,
+                "128 GiB all-cached Mac caps rr_cap at 32768");
+        // Headroom throttling with 4 GiB reserve (at 32 KiB/row: 32768 rows = 1 GiB, 16384 = 512 MiB, 8192 = 256 MiB)
+        require(Engine::compute_metal_agg_rr_cap(4096, 32768, 8, 64 * GiB, 5 * GiB, true, kRow32K) == 32768,
+                "exact 4 GiB reserve + 1 GiB need allows 32768");
+        require(Engine::compute_metal_agg_rr_cap(4096, 32768, 8, 64 * GiB, 5 * GiB - 1, true, kRow32K) == 16384,
+                "just below 5 GiB steps down cleanly from 32768 to 16384");
+        require(Engine::compute_metal_agg_rr_cap(4096, 32768, 8, 64 * GiB, 4 * GiB + 512 * MiB, true, kRow32K) == 16384,
+                "4 GiB + 512 MiB allows 16384");
+        require(Engine::compute_metal_agg_rr_cap(4096, 32768, 8, 64 * GiB, 4 * GiB + 512 * MiB - 1, true, kRow32K) == 8192,
+                "below 4 GiB + 512 MiB steps down to 8192");
+        require(Engine::compute_metal_agg_rr_cap(4096, 32768, 8, 64 * GiB, 4 * GiB + 256 * MiB - 1, true, kRow32K) == 4096,
+                "below 4 GiB + 256 MiB steps down to base_rr_cap");
+        require(Engine::compute_metal_agg_rr_cap(4096, 32768, 8, 64 * GiB, 4 * GiB, true, kRow32K) == 4096,
+                "avail == 4 GiB reserve stays at base_rr_cap");
+        require(Engine::compute_metal_agg_rr_cap(4096, 32768, 8, 64 * GiB, 0, true, kRow32K) == 4096,
+                "avail == 0 stays at base_rr_cap");
+        // Clamp to win_rows * n_used and safe handling of zero/negative/overflow inputs
+        require(Engine::compute_metal_agg_rr_cap(4096, 1024, 8, 64 * GiB, 40 * GiB, true, kRow32K) == 8192,
+                "win_rows * n_used < target clamps to 8192");
+        require(Engine::compute_metal_agg_rr_cap(4096, 256, 8, 64 * GiB, 40 * GiB, true, kRow32K) == 4096,
+                "win_rows * n_used <= base_rr_cap returns base_rr_cap");
+        require(Engine::compute_metal_agg_rr_cap(0, 16384, 8, 16 * GiB, 12 * GiB, true, kRow32K) == 1,
+                "base_rr_cap == 0 clamps to 1");
+        require(Engine::compute_metal_agg_rr_cap(-8, 16384, 8, 16 * GiB, 12 * GiB, true, kRow32K) == 1,
+                "negative base_rr_cap clamps to 1");
+        require(Engine::compute_metal_agg_rr_cap(4096, 0, 8, 64 * GiB, 40 * GiB, true, kRow32K) == 4096,
+                "win_rows == 0 returns base_rr_cap");
+        require(Engine::compute_metal_agg_rr_cap(4096, -1, 8, 64 * GiB, 40 * GiB, true, kRow32K) == 4096,
+                "negative win_rows returns base_rr_cap");
+        require(Engine::compute_metal_agg_rr_cap(4096, 16384, 0, 64 * GiB, 40 * GiB, true, kRow32K) == 4096,
+                "n_used == 0 returns base_rr_cap");
+        require(Engine::compute_metal_agg_rr_cap(4096, 16384, 8, 64 * GiB, 40 * GiB, true, 0) == 4096,
+                "bytes_per_row == 0 returns base_rr_cap");
+        require(Engine::compute_metal_agg_rr_cap(4096, 32768, 8, 64 * GiB, 40 * GiB, true, SIZE_MAX) == 4096,
+                "huge bytes_per_row avoids overflow and returns base_rr_cap");
+        require(Engine::compute_metal_agg_rr_cap(4096, INT_MAX, INT_MAX, 64 * GiB, 40 * GiB, true, kRow32K) == 32768,
+                "huge win_rows * n_used avoids overflow and clamps to 32768");
+
+        // 9b. compute_metal_moe_i8_rr_cap
+        constexpr size_t kDq64M = size_t(64) << 20;
+        {
+            const int q4_cap = Engine::compute_metal_moe_i8_rr_cap(32768, 4096, kDq64M, 2048, 512, 1024);
+            require(q4_cap > 4096 && q4_cap < 16384, "2048/512 INT8 cap reserves >= half dq_store plus scales");
+            require(size_t(q4_cap) * 2048u + size_t(q4_cap) * 4u + 1024u * 2048u + 1024u * 4u <= kDq64M,
+                    "2048/512 INT8 cap fits gu x_i8 + w_gu_one in dq_store");
+
+            // n_ff_exp > n_embd (2048 / 4096 / 8192): down activation row (4096 + k256 scales) bounds cap
+            const int wide_ff = Engine::compute_metal_moe_i8_rr_cap(32768, 4096, kDq64M, 2048, 4096, 8192);
+            require(wide_ff > 4096 && wide_ff <= 8192, "n_ff_exp > n_embd must cap by n_ff_exp, not n_embd");
+            const size_t down_x_need = size_t(wide_ff) * 4096u + size_t(wide_ff) * (4096u / 256u) * 4u + 512u;
+            const size_t down_w_need = 2048u * 4096u + 2048u * (4096u / 256u) * 4u + 512u;
+            require(down_x_need + down_w_need <= kDq64M, "n_ff_exp > n_embd INT8 cap fits down in dq_store");
+
+            // w_one > dq_max / 2 (4096 / 4096 / 8192 -> w_gu_raw = 32 MiB + scales > 32 MiB)
+            const int big_w = Engine::compute_metal_moe_i8_rr_cap(32768, 4096, kDq64M, 4096, 4096, 8192);
+            require(big_w > 4096 && big_w < 8192, "w_one > dq_max/2 must reserve full w_one before sizing x_i8");
+            const size_t gu_x_need = size_t(big_w) * 4096u + size_t(big_w) * 4u + 512u;
+            const size_t gu_w_need = 8192u * 4096u + 8192u * 4u + 512u;
+            require(gu_x_need + gu_w_need <= kDq64M, "w_one > dq_max/2 INT8 cap fits gu x_i8 + 1 expert in dq_store");
+
+            // Expert weight alone exceeds dq_max -> fallback to base_rr_cap
+            require(Engine::compute_metal_moe_i8_rr_cap(32768, 4096, kDq64M, 4096, 8192, 16384) == 4096,
+                    "oversized expert falls back to base_rr_cap");
+            // Small wide_rr_cap clamp & invalid inputs
+            require(Engine::compute_metal_moe_i8_rr_cap(8192, 4096, kDq64M, 2048, 512, 1024) == 8192,
+                    "INT8 cap never exceeds wide_rr_cap");
+            require(Engine::compute_metal_moe_i8_rr_cap(32768, 4096, 0, 2048, 512, 1024) == 4096,
+                    "dq_max == 0 returns base_rr_cap");
+            require(Engine::compute_metal_moe_i8_rr_cap(32768, 4096, kDq64M, 0, 512, 1024) == 4096,
+                    "n_embd == 0 returns base_rr_cap");
+        }
+
+        // 9c. prefer_metal_agg_over_mpp
+        require(!Engine::prefer_metal_agg_over_mpp(0, 64 * GiB, true, false, true), "all=0 -> false");
+        require(!Engine::prefer_metal_agg_over_mpp(4096, 64 * GiB, true, false, true), "all=4096 -> false");
+        require(!Engine::prefer_metal_agg_over_mpp(8191, 64 * GiB, true, false, true), "all=8191 -> false");
+        require(Engine::prefer_metal_agg_over_mpp(8192, 64 * GiB, true, false, true), "all=8192 64 GiB Apple10 -> true");
+        require(Engine::prefer_metal_agg_over_mpp(32768, 32 * GiB, true, false, true), "all=32768 32 GiB Apple10 -> true");
+        require(!Engine::prefer_metal_agg_over_mpp(8192, 24 * GiB, true, false, true), "24 GiB Apple10 -> false");
+        require(!Engine::prefer_metal_agg_over_mpp(8192, 32 * GiB - 1, true, false, true), "<32 GiB Apple10 -> false");
+        require(!Engine::prefer_metal_agg_over_mpp(8192, 64 * GiB, false, false, true), "non-Apple10 (M4) -> false");
+        require(!Engine::prefer_metal_agg_over_mpp(8192, 64 * GiB, true, true, true), "explicit STRATA_METAL_MOE_MPP -> false");
+        require(!Engine::prefer_metal_agg_over_mpp(8192, 64 * GiB, true, false, false), "autotune=0 disables auto agg switch");
+
+        // 9d. effective_metal_agg_window
+        require(Engine::effective_metal_agg_window(8192, true, true, 64 * GiB, true, true) == 8192,
+                "explicit env 8192 wins on 64 GiB Apple10");
+        require(Engine::effective_metal_agg_window(4096, true, true, 32 * GiB, true, true) == 4096,
+                "explicit env 4096 wins on 32 GiB Apple10");
+        require(Engine::effective_metal_agg_window(16384, true, false, 16 * GiB, false, false) == 16384,
+                "explicit env 16384 wins even when autotune=0");
+        require(Engine::effective_metal_agg_window(8192, false, true, 64 * GiB, true, true) == 32768,
+                "64 GiB Apple10 all_cached -> 32768");
+        require(Engine::effective_metal_agg_window(8192, false, true, 128 * GiB, true, true) == 32768,
+                "128 GiB Apple10 all_cached -> 32768");
+        require(Engine::effective_metal_agg_window(8192, false, true, 32 * GiB, true, true) == 16384,
+                "32 GiB Apple10 all_cached -> 16384");
+        require(Engine::effective_metal_agg_window(8192, false, true, 64 * GiB - 1, true, true) == 16384,
+                "64 GiB - 1 Apple10 all_cached -> 16384");
+        require(Engine::effective_metal_agg_window(8192, false, true, 24 * GiB, true, true) == 8192,
+                "24 GiB Apple10 stays 8192");
+        require(Engine::effective_metal_agg_window(8192, false, true, 16 * GiB, true, true) == 8192,
+                "16 GiB Apple10 stays 8192");
+        require(Engine::effective_metal_agg_window(8192, false, false, 64 * GiB, true, true) == 8192,
+                "!all_cached stays 8192");
+        require(Engine::effective_metal_agg_window(8192, false, true, 64 * GiB, false, true) == 8192,
+                "non-Apple10 (M4) stays 8192");
+        require(Engine::effective_metal_agg_window(8192, false, true, 64 * GiB, true, false) == 8192,
+                "autotune=0 disables auto window upgrade");
+
+        // 9e. default_metal_moe_dq_min_rows
+        require(Engine::default_metal_moe_dq_min_rows(0, true, true, 64 * GiB, true, true, 16384) == 0,
+                "explicit STRATA_METAL_MOE_DQ_MIN_ROWS=0 always wins");
+        require(Engine::default_metal_moe_dq_min_rows(256, true, true, 16 * GiB, false, false, 16384) == 256,
+                "explicit STRATA_METAL_MOE_DQ_MIN_ROWS=256 wins even on 16 GiB / autotune=0");
+        require(Engine::default_metal_moe_dq_min_rows(0, false, true, 32 * GiB, true, true, 8192) == 128,
+                "32 GiB Apple10 all_cached n=8192 defaults to 128");
+        require(Engine::default_metal_moe_dq_min_rows(0, false, true, 64 * GiB, true, true, 32768) == 128,
+                "64 GiB Apple10 all_cached n=32768 defaults to 128");
+        require(Engine::default_metal_moe_dq_min_rows(0, false, true, 16 * GiB, true, true, 16384) == 0,
+                "16 GiB Apple10 stays 0");
+        require(Engine::default_metal_moe_dq_min_rows(0, false, true, 24 * GiB, true, true, 16384) == 0,
+                "24 GiB Apple10 stays 0");
+        require(Engine::default_metal_moe_dq_min_rows(0, false, true, 32 * GiB - 1, true, true, 16384) == 0,
+                "<32 GiB Apple10 stays 0");
+        require(Engine::default_metal_moe_dq_min_rows(0, false, true, 64 * GiB, true, false, 16384) == 0,
+                "autotune=0 disables auto moe_dq_min_rows");
+        require(Engine::default_metal_moe_dq_min_rows(0, false, true, 64 * GiB, true, true, 8191) == 0,
+                "Apple10 all_cached n=8191 stays 0");
+        require(Engine::default_metal_moe_dq_min_rows(0, false, false, 64 * GiB, true, true, 16384) == 0,
+                "!all_cached stays 0");
+        require(Engine::default_metal_moe_dq_min_rows(0, false, true, 64 * GiB, false, true, 16384) == 0,
+                "non-Apple10 (M4) stays 0");
     }
 
     std::puts("prefill_ttft_test: ALL PASSED");

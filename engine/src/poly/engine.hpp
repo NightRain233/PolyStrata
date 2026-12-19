@@ -636,6 +636,18 @@ public:
     static size_t compute_metal_cover_shrink_target(size_t held_bytes, size_t room, size_t peak,
                                                     size_t min_cut, size_t budget_target) noexcept;
     static bool parse_metal_basinkv_qsa_prefill_env(const char* raw);
+    static int compute_metal_agg_rr_cap(int base_rr_cap, int win_rows, int n_used,
+                                        uint64_t total_ram_bytes, size_t avail_bytes,
+                                        bool all_cached, size_t bytes_per_row) noexcept;
+    static int compute_metal_moe_i8_rr_cap(int wide_rr_cap, int base_rr_cap, size_t dq_max,
+                                           int64_t n_embd, int64_t n_ff_exp, int64_t gu_rows) noexcept;
+    static bool prefer_metal_agg_over_mpp(int all_tokens, uint64_t total_ram_bytes,
+                                          bool is_apple10, bool moe_mpp_explicit, bool autotune_on) noexcept;
+    static int effective_metal_agg_window(int configured_window, bool explicit_env, bool all_cached,
+                                          uint64_t total_ram_bytes, bool is_apple10, bool autotune_on) noexcept;
+    static int default_metal_moe_dq_min_rows(int configured_min_rows, bool explicit_env, bool all_cached,
+                                             uint64_t total_ram_bytes, bool is_apple10, bool autotune_on,
+                                             int win_tokens) noexcept;
 #if defined(STRATA_GPU_METAL)
     static uint64_t metal_system_ram_bytes();
     static bool parse_metal_bool_env(const char* raw, const char* name);
@@ -1814,12 +1826,13 @@ protected:
     void metal_stage_clear_halves();
     void metal_stage_stop();
     static constexpr int kMaxAggWindow = 8192;
-    int agg_max_window() const noexcept { return metal_moe_agg_window_; }
+    int agg_max_window() const;
     void ensure_agg_buffers(int win_rows, int tail_floats);
     void ensure_agg_cpu_buffer(int win_rows);
+    void free_agg_work() noexcept;
     void free_agg_buffers() noexcept;
     size_t agg_buffers_bytes() const noexcept;
-    void moe_rows_agg(Layer& L, int il, int n, int next_moe_il);
+    void moe_rows_agg(Layer& L, int il, int n, int next_moe_il, int mid_tokens = 0);
 #endif
     // The pinned mirror (build_mirror()): the routed experts the card does not hold, in pinned host memory in a
     // card slot's layout.
@@ -2725,8 +2738,10 @@ protected:
     metal_detail::OnlineTwoWayBandit sme_share_bandit_; ///< in-situ EMA bandit for SME_SHARE (0.0 vs 0.30) under SME_LONG
 #endif
     int metal_moe_agg_window_ = kMaxAggWindow;    ///< opt-in STRATA_METAL_MOE_AGG_WINDOW (default 8192; auto or 4096..32768 step 1024)
+    bool metal_moe_agg_window_explicit_ = false;  ///< true when STRATA_METAL_MOE_AGG_WINDOW was explicitly set in env
     size_t metal_stage_fit_cap_ = 0;              ///< balanced Metal arena/4 cap computed in fill_expert_cache() for --stage-fit
     // Whole-layer token-aggregated streaming MoE buffers (--moe-agg / STRATA_METAL_MOE_AGG=1), lazily allocated.
+    void* ev_agg_mid_ = nullptr;                  ///< midpoint event in Phase A to overlap CPU routing with GPU Phase A
     int agg_rows_ = 0;
     size_t agg_tab_bytes_ = 0;
     int agg_tail_floats_ = 0;
@@ -2741,6 +2756,16 @@ protected:
     int agg_cpu_rows_ = 0;
     float* agg_h_cpu_ = nullptr;
     float* agg_d_cpu_ = nullptr;
+    void* agg_work_ = nullptr;                    ///< headroom-gated wider scratch slab on >=32 GiB all-cached Macs
+    size_t agg_work_bytes_ = 0;
+    int agg_rr_cap_ = 0;
+    bool agg_work_tried_ = false;
+    float* agg_gu_ = nullptr;
+    float* agg_hx_ = nullptr;
+    float* agg_dx_ = nullptr;
+    void* agg_mq_ = nullptr;
+    void* agg_mq2_ = nullptr;
+    int32_t* agg_iota_ = nullptr;
     std::vector<int32_t> agg_ids_;
     std::vector<float> agg_wts_;
     std::vector<uint32_t> agg_tok_mark_;
