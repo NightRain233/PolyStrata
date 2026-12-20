@@ -3,6 +3,7 @@
 #include "strata/poly/kernels.hpp"
 #if defined(STRATA_GPU_METAL)
 #include "strata/gpu/metal.hpp"
+#include <unistd.h>
 #endif
 
 #include <algorithm>
@@ -126,6 +127,422 @@ public:
         // Verify sorted scratch order is ascending by expert_id.
         for (size_t i = 1; i < scratch.size(); ++i)
             require(scratch[i - 1].expert <= scratch[i].expert, "stage_order not sorted ascending");
+    }
+
+    void test_stage_copy_fused_and_coalesced() {
+        using strata::poly::kTail;
+        using strata::poly::pad;
+
+        struct TempFile {
+            std::string path;
+            explicit TempFile(const std::vector<uint8_t>& data) {
+                char tmpl[] = "/tmp/strata_stage_test_XXXXXX";
+                const int fd = ::mkstemp(tmpl);
+                require(fd >= 0, "mkstemp failed for stage copy test");
+                path = tmpl;
+                size_t done = 0;
+                while (done < data.size()) {
+                    const ssize_t w = ::write(fd, data.data() + done, data.size() - done);
+                    require(w > 0, "write failed for stage copy test");
+                    done += (size_t) w;
+                }
+                ::close(fd);
+            }
+            ~TempFile() {
+                if (!path.empty()) ::unlink(path.c_str());
+            }
+        };
+
+        auto fill_pattern = [](uint8_t* dst, size_t n, uint8_t tag, uint8_t seed) {
+            for (size_t i = 0; i < n; ++i) dst[i] = (uint8_t) ((tag * 37u + seed * 17u + (i * 13u) + (i >> 8)) & 0xFFu);
+        };
+
+        Workers w1(1), w4(4);
+        std::vector<StageCopyItem> scratch;
+
+        // 1. Fused contiguous gate_up layout (half-16KiB gu_bytes=24KiB -> gu2=48KiB aligned, d_bytes=16KiB):
+        //    Test BOTH real uncached file-backed coalesced reads (distinct from mmap sentinel) AND fallback path.
+        {
+            Layer& L = layers_[0];
+            const int ne = 12;
+            n_expert_ = ne;
+            L.slot.assign((size_t) ne, nullptr);
+            L.gu_bytes = 24576;   // 1.5 * 16 KiB (unaligned alone; gu2 = 48 KiB = 3 * 16 KiB)
+            L.u_bytes = 24576;
+            L.d_bytes = 16384;
+            L.gu_stride = L.gu2();
+            L.u_stride = L.gu2();
+            L.gu_step = L.gu2();
+            const size_t gu_region = (size_t) ne * L.gu_stride;
+            const size_t down_off = gu_region;
+            const size_t file_size = down_off + (size_t) ne * L.d_bytes;
+
+            std::vector<uint8_t> file_bytes(file_size, 0);
+            for (int e = 0; e < ne; ++e) {
+                fill_pattern(file_bytes.data() + (size_t) e * L.gu_stride, L.gu_bytes, 0x11, (uint8_t) e);
+                fill_pattern(file_bytes.data() + (size_t) e * L.gu_stride + L.gu_bytes, L.u_bytes, 0x22, (uint8_t) e);
+                fill_pattern(file_bytes.data() + down_off + (size_t) e * L.d_bytes, L.d_bytes, 0x33, (uint8_t) e);
+            }
+            TempFile tf(file_bytes);
+            // Distinct sentinel in mapped backing proves uncached read_file() actually read from the temp file.
+            std::vector<uint8_t> mapped_sentinel(file_size, 0xEE);
+            L.exp_gate = mapped_sentinel.data();
+            L.exp_up = L.exp_gate + L.gu_bytes;
+            L.exp_down = mapped_sentinel.data() + down_off;
+            views_ = {{mapped_sentinel.data(), mapped_sentinel.size(), tf.path}};
+            opt_.ram_experts_mib = -1;
+            bounded_pinned_ = false;
+            pool_.reset();
+            kept_.clear();
+            stage_uncached_ = true;
+
+            // Contiguous runs {0,1,2,3} and {6,7,8,9} + single {11}
+            const int32_t experts[] = {0, 1, 2, 3, 6, 7, 8, 9, 11};
+            const int m = (int) (sizeof(experts) / sizeof(experts[0]));
+            const size_t down_at = pad((size_t) m * L.gu_step);
+            const size_t used_bytes = down_at + (size_t) m * L.d_bytes;
+            const size_t total = used_bytes + kTail;
+
+            // Allocate 16 KiB-aligned staging buffers to exercise zero-bounce direct read_uncached().
+            std::vector<uint8_t> raw_unsorted(total + 16384, 0xCC);
+            std::vector<uint8_t> raw_sorted(total + 16384, 0xDD);
+            auto align16k = [](uint8_t* p) -> uint8_t* {
+                const uintptr_t u = (uintptr_t) p;
+                return reinterpret_cast<uint8_t*>((u + 16383u) & ~uintptr_t(16383u));
+            };
+            uint8_t* dst_unsorted = align16k(raw_unsorted.data());
+            uint8_t* dst_sorted = align16k(raw_sorted.data());
+
+            metal_stage_sort_ = false;
+            metal_stage_copy(L, 0, experts, m, dst_unsorted, w1, scratch);
+            metal_stage_sort_ = true;
+            metal_stage_copy(L, 0, experts, m, dst_sorted, w4, scratch);
+
+            require(std::memcmp(dst_unsorted, dst_sorted, used_bytes) == 0,
+                    "fused contiguous unsorted vs sorted/coalesced must be bit-identical");
+            for (int j = 0; j < m; ++j) {
+                const size_t e = (size_t) experts[j];
+                require(std::memcmp(dst_sorted + (size_t) j * L.gu_step,
+                                    file_bytes.data() + e * L.gu_stride, L.gu2()) == 0,
+                        "fused contiguous gate_up must match uncached file bytes (not mmap sentinel)");
+                require(std::memcmp(dst_sorted + down_at + (size_t) j * L.d_bytes,
+                                    file_bytes.data() + down_off + e * L.d_bytes, L.d_bytes) == 0,
+                        "fused contiguous down must match uncached file bytes");
+            }
+            for (size_t k = 0; k < kTail; ++k) {
+                require(dst_unsorted[used_bytes + k] == 0 && dst_sorted[used_bytes + k] == 0,
+                        "fused contiguous kTail must be zeroed");
+            }
+
+            // Fallback path when read_file() returns false (empty views_): must still match bit-for-bit.
+            views_.clear();
+            L.exp_gate = file_bytes.data();
+            L.exp_up = L.exp_gate + L.gu_bytes;
+            L.exp_down = file_bytes.data() + down_off;
+            std::vector<uint8_t> dst_fb_unsorted(total, 0xAA);
+            std::vector<uint8_t> dst_fb_sorted(total, 0xBB);
+            metal_stage_sort_ = false;
+            metal_stage_copy(L, 0, experts, m, dst_fb_unsorted.data(), w1, scratch);
+            metal_stage_sort_ = true;
+            metal_stage_copy(L, 0, experts, m, dst_fb_sorted.data(), w4, scratch);
+            require(std::memcmp(dst_fb_unsorted.data(), dst_sorted, used_bytes) == 0 &&
+                        std::memcmp(dst_fb_sorted.data(), dst_sorted, used_bytes) == 0,
+                    "fused coalesced read_file()==false fallback must be bit-identical");
+        }
+
+        // 2a. Fused layout with destination inter-expert padding (gu_step > gu2()):
+        //     single-expert fused read works and does NOT erroneously coalesce across padding.
+        {
+            Layer& L = layers_[0];
+            const int ne = 8;
+            n_expert_ = ne;
+            L.slot.assign((size_t) ne, nullptr);
+            L.gu_bytes = 64;
+            L.u_bytes = 64;
+            L.d_bytes = 96;
+            L.gu_stride = 128;   // == gu2()
+            L.u_stride = 128;
+            L.gu_step = 192;     // > gu2() (64 bytes of inter-expert padding in dst)
+            const size_t down_off = (size_t) ne * L.gu_stride;
+            std::vector<uint8_t> file_bytes(down_off + (size_t) ne * L.d_bytes, 0);
+            for (int e = 0; e < ne; ++e) {
+                fill_pattern(file_bytes.data() + (size_t) e * L.gu_stride, L.gu_bytes, 0x41, (uint8_t) e);
+                fill_pattern(file_bytes.data() + (size_t) e * L.gu_stride + L.gu_bytes, L.u_bytes, 0x42, (uint8_t) e);
+                fill_pattern(file_bytes.data() + down_off + (size_t) e * L.d_bytes, L.d_bytes, 0x43, (uint8_t) e);
+            }
+            TempFile tf(file_bytes);
+            std::vector<uint8_t> mapped_sentinel(file_bytes.size(), 0xEE);
+            L.exp_gate = mapped_sentinel.data();
+            L.exp_up = L.exp_gate + L.gu_bytes;
+            L.exp_down = mapped_sentinel.data() + down_off;
+            views_ = {{mapped_sentinel.data(), mapped_sentinel.size(), tf.path}};
+            pool_.reset();
+            kept_.clear();
+            stage_uncached_ = true;
+
+            const int32_t experts[] = {0, 1, 2, 3};
+            const int m = 4;
+            const size_t down_at = pad((size_t) m * L.gu_step);
+            const size_t total = down_at + (size_t) m * L.d_bytes + kTail;
+            std::vector<uint8_t> dst_u(total, 0xA5);
+            std::vector<uint8_t> dst_s(total, 0xA5);
+
+            metal_stage_sort_ = false;
+            metal_stage_copy(L, 0, experts, m, dst_u.data(), w1, scratch);
+            metal_stage_sort_ = true;
+            metal_stage_copy(L, 0, experts, m, dst_s.data(), w4, scratch);
+
+            require(std::memcmp(dst_u.data(), dst_s.data(), down_at + (size_t) m * L.d_bytes) == 0,
+                    "gu_step > gu2() unsorted vs sorted must be bit-identical");
+            for (int j = 0; j < m; ++j) {
+                const size_t e = (size_t) experts[j];
+                require(std::memcmp(dst_s.data() + (size_t) j * L.gu_step,
+                                    file_bytes.data() + e * L.gu_stride, L.gu2()) == 0,
+                        "gu_step > gu2() gate_up bytes mismatch");
+                for (size_t p = L.gu2(); p < L.gu_step; ++p)
+                    require(dst_s[(size_t) j * L.gu_step + p] == 0xA5,
+                            "gu_step > gu2() must not overwrite destination inter-expert padding");
+                require(std::memcmp(dst_s.data() + down_at + (size_t) j * L.d_bytes,
+                                    file_bytes.data() + down_off + e * L.d_bytes, L.d_bytes) == 0,
+                        "gu_step > gu2() down bytes mismatch");
+            }
+            views_.clear();
+        }
+
+        // 2b. Fused layout with source inter-expert stride padding (gu_stride > gu2()):
+        //     single-expert fused read works and does NOT erroneously coalesce across source padding.
+        {
+            Layer& L = layers_[0];
+            const int ne = 8;
+            n_expert_ = ne;
+            L.slot.assign((size_t) ne, nullptr);
+            L.gu_bytes = 64;
+            L.u_bytes = 64;
+            L.d_bytes = 96;
+            L.gu_stride = 192;   // > gu2() (64 bytes of inter-expert padding in source)
+            L.u_stride = 192;
+            L.gu_step = 128;     // == gu2()
+            const size_t down_off = (size_t) ne * L.gu_stride;
+            std::vector<uint8_t> file_bytes(down_off + (size_t) ne * L.d_bytes, 0x77);
+            for (int e = 0; e < ne; ++e) {
+                fill_pattern(file_bytes.data() + (size_t) e * L.gu_stride, L.gu_bytes, 0x51, (uint8_t) e);
+                fill_pattern(file_bytes.data() + (size_t) e * L.gu_stride + L.gu_bytes, L.u_bytes, 0x52, (uint8_t) e);
+                fill_pattern(file_bytes.data() + down_off + (size_t) e * L.d_bytes, L.d_bytes, 0x53, (uint8_t) e);
+            }
+            TempFile tf(file_bytes);
+            std::vector<uint8_t> mapped_sentinel(file_bytes.size(), 0xEE);
+            L.exp_gate = mapped_sentinel.data();
+            L.exp_up = L.exp_gate + L.gu_bytes;
+            L.exp_down = mapped_sentinel.data() + down_off;
+            views_ = {{mapped_sentinel.data(), mapped_sentinel.size(), tf.path}};
+            pool_.reset();
+            kept_.clear();
+            stage_uncached_ = true;
+
+            const int32_t experts[] = {0, 1, 2, 3};
+            const int m = 4;
+            const size_t down_at = pad((size_t) m * L.gu_step);
+            const size_t total = down_at + (size_t) m * L.d_bytes + kTail;
+            std::vector<uint8_t> dst_u(total, 0xC1);
+            std::vector<uint8_t> dst_s(total, 0xC2);
+
+            metal_stage_sort_ = false;
+            metal_stage_copy(L, 0, experts, m, dst_u.data(), w1, scratch);
+            metal_stage_sort_ = true;
+            metal_stage_copy(L, 0, experts, m, dst_s.data(), w4, scratch);
+
+            require(std::memcmp(dst_u.data(), dst_s.data(), down_at + (size_t) m * L.d_bytes) == 0,
+                    "gu_stride > gu2() unsorted vs sorted must be bit-identical");
+            for (int j = 0; j < m; ++j) {
+                const size_t e = (size_t) experts[j];
+                require(std::memcmp(dst_s.data() + (size_t) j * L.gu_step,
+                                    file_bytes.data() + e * L.gu_stride, L.gu2()) == 0,
+                        "gu_stride > gu2() must read each expert without coalescing across stride padding");
+                require(std::memcmp(dst_s.data() + down_at + (size_t) j * L.d_bytes,
+                                    file_bytes.data() + down_off + e * L.d_bytes, L.d_bytes) == 0,
+                        "gu_stride > gu2() down bytes mismatch");
+            }
+            views_.clear();
+        }
+
+        // 3. Contiguous runs mixed with non-contiguous gaps, pooled experts, kept experts, and non-monotonic inputs.
+        {
+            Layer& L = layers_[0];
+            const int ne = 16;
+            n_expert_ = ne;
+            L.slot.assign((size_t) ne, nullptr);
+            L.gu_bytes = 64;
+            L.u_bytes = 64;
+            L.d_bytes = 96;
+            L.gu_stride = 128;
+            L.u_stride = 128;
+            L.gu_step = 128;
+            const size_t down_off = (size_t) ne * L.gu_stride;
+            std::vector<uint8_t> file_bytes(down_off + (size_t) ne * L.d_bytes, 0);
+            std::vector<uint8_t> mmap_bytes(down_off + (size_t) ne * L.d_bytes, 0);
+            for (int e = 0; e < ne; ++e) {
+                fill_pattern(file_bytes.data() + (size_t) e * L.gu_stride, L.gu_bytes, 0x61, (uint8_t) e);
+                fill_pattern(file_bytes.data() + (size_t) e * L.gu_stride + L.gu_bytes, L.u_bytes, 0x62, (uint8_t) e);
+                fill_pattern(file_bytes.data() + down_off + (size_t) e * L.d_bytes, L.d_bytes, 0x63, (uint8_t) e);
+
+                fill_pattern(mmap_bytes.data() + (size_t) e * L.gu_stride, L.gu_bytes, 0x71, (uint8_t) e);
+                fill_pattern(mmap_bytes.data() + (size_t) e * L.gu_stride + L.gu_bytes, L.u_bytes, 0x72, (uint8_t) e);
+                fill_pattern(mmap_bytes.data() + down_off + (size_t) e * L.d_bytes, L.d_bytes, 0x73, (uint8_t) e);
+            }
+            TempFile tf(file_bytes);
+            L.exp_gate = mmap_bytes.data();
+            L.exp_up = L.exp_gate + L.gu_bytes;
+            L.exp_down = mmap_bytes.data() + down_off;
+            views_ = {{mmap_bytes.data(), mmap_bytes.size(), tf.path}};
+            stage_uncached_ = true;
+
+            // Mark expert 10 as kept_ (uses mmap_bytes and breaks uncached coalescing).
+            kept_.assign((size_t) ne, 0);
+            kept_[10] = 1;
+
+            // Populate pool_ with experts 3 (slot 0) and 8 (slot 1) using distinct bytes in [gate, up, down] layout.
+            const size_t slot_bytes = (L.gu2() + L.d_bytes + 63) / 64 * 64;
+            pool_ = std::make_unique<uint8_t[]>(2 * slot_bytes);
+            pool_base_ = pool_.get();
+            pool_sizes_ = {{slot_bytes, 0, 0, 2, 0, 0, 0}};
+            pool_size_of_.assign(layers_.size(), 0);
+            pool_of_.assign((size_t) ne, -1);
+            pool_of_[3] = 0;
+            pool_of_[8] = 1;
+            pool_state_ = std::make_unique<std::atomic<uint8_t>[]>(2);
+            pool_state_[0].store(0, std::memory_order_relaxed);
+            pool_state_[1].store(0, std::memory_order_relaxed);
+            fill_pattern(pool_at(0), L.gu_bytes, 0x81, 3);
+            fill_pattern(pool_at(0) + L.gu_bytes, L.u_bytes, 0x82, 3);
+            fill_pattern(pool_at(0) + L.gu2(), L.d_bytes, 0x83, 3);
+            fill_pattern(pool_at(1), L.gu_bytes, 0x81, 8);
+            fill_pattern(pool_at(1) + L.gu_bytes, L.u_bytes, 0x82, 8);
+            fill_pattern(pool_at(1) + L.gu2(), L.d_bytes, 0x83, 8);
+
+            auto verify_list = [&](const std::vector<int32_t>& ex_list, const char* label) {
+                const int m = (int) ex_list.size();
+                const size_t down_at = pad((size_t) m * L.gu_step);
+                const size_t total = down_at + (size_t) m * L.d_bytes + kTail;
+                std::vector<uint8_t> dst_u(total, 0xCC);
+                std::vector<uint8_t> dst_s(total, 0xDD);
+
+                metal_stage_sort_ = false;
+                metal_stage_copy(L, 0, ex_list.data(), m, dst_u.data(), w1, scratch);
+                metal_stage_sort_ = true;
+                metal_stage_copy(L, 0, ex_list.data(), m, dst_s.data(), w4, scratch);
+
+                require(std::memcmp(dst_u.data(), dst_s.data(), down_at + (size_t) m * L.d_bytes) == 0, label);
+                for (int j = 0; j < m; ++j) {
+                    const int e = ex_list[(size_t) j];
+                    const uint8_t* exp_gu = nullptr;
+                    const uint8_t* exp_dn = nullptr;
+                    if (const uint8_t* p = pool_has(0, e)) {
+                        exp_gu = p;
+                        exp_dn = p + L.gu2();
+                    } else if (kept_[(size_t) e]) {
+                        exp_gu = mmap_bytes.data() + (size_t) e * L.gu_stride;
+                        exp_dn = mmap_bytes.data() + down_off + (size_t) e * L.d_bytes;
+                    } else {
+                        exp_gu = file_bytes.data() + (size_t) e * L.gu_stride;
+                        exp_dn = file_bytes.data() + down_off + (size_t) e * L.d_bytes;
+                    }
+                    require(std::memcmp(dst_s.data() + (size_t) j * L.gu_step, exp_gu, L.gu2()) == 0,
+                            "mixed runs gate_up byte mismatch");
+                    require(std::memcmp(dst_s.data() + down_at + (size_t) j * L.d_bytes, exp_dn, L.d_bytes) == 0,
+                            "mixed runs down byte mismatch");
+                }
+            };
+
+            // Ascending list with coalesced runs {1,2}, {11,12}, pooled {3,8}, kept {10}, and gaps.
+            verify_list({1, 2, 3, 4, 7, 8, 9, 10, 11, 12},
+                        "mixed contiguous/gaps/pooled/kept unsorted vs sorted must be bit-identical");
+            // Non-monotonic order where sorted experts are adjacent but destination indices j are not.
+            verify_list({12, 11, 4, 2, 3, 1, 8, 10},
+                        "non-monotonic mixed experts unsorted vs sorted must be bit-identical");
+
+            views_.clear();
+            pool_.reset();
+            pool_base_ = nullptr;
+            pool_sizes_.clear();
+            pool_of_.clear();
+            pool_state_.reset();
+            kept_.clear();
+            stage_uncached_ = false;
+        }
+
+        // 4. plan_ahead() with non-monotonic prior_ weights:
+        //    Half 0 holds exact top-half hottest experts sorted ascending by ID;
+        //    Half 1 holds exact next hottest experts sorted ascending by ID;
+        //    non-ring mode holds exact top-cap hottest experts sorted ascending by ID.
+        {
+            PrefillTestEngine pa;
+            const int ne = 16;
+            const size_t gu = 1024, d = 2048;   // step = 2048, down = 2048
+            const size_t one_half_4 = pad(pad(4 * (2 * gu)) + 4 * d + kTail);
+            const size_t stage_bytes = 2 * one_half_4;
+            pa.init_ring_test(gu, d, stage_bytes, /*metal_ring=*/true);
+            pa.n_expert_ = ne;
+            Layer& L = pa.layers_[0];
+            L.slot.assign((size_t) ne, nullptr);
+            pa.dummy_vram_.assign(2, 1);
+            L.slot[0] = &pa.dummy_vram_[0];   // VRAM-cached
+            L.slot[5] = &pa.dummy_vram_[1];   // VRAM-cached
+            pa.create_ring_events(/*with_up=*/false);
+            int half = 0;
+            require(pa.ring_plan_for(L, &half) && half == 4, "plan_ahead test expects half == 4");
+
+            // Non-monotonic weights across the 14 uncached experts:
+            // Top 4 (Half 0): 14(1000), 2(900), 11(800), 6(700) -> sorted ascending: {2, 6, 11, 14}
+            // Next 4 (Half 1): 15(600), 3(500), 12(400), 1(300) -> sorted ascending: {1, 3, 12, 15}
+            // Cooler 6: 4(60), 13(50), 7(40), 10(30), 8(20), 9(10)
+            pa.prior_.assign((size_t) ne, 0);
+            pa.prior_[0] = 9999;   // cached -> excluded
+            pa.prior_[5] = 8888;   // cached -> excluded
+            pa.prior_[14] = 1000;
+            pa.prior_[2] = 900;
+            pa.prior_[11] = 800;
+            pa.prior_[6] = 700;
+            pa.prior_[15] = 600;
+            pa.prior_[3] = 500;
+            pa.prior_[12] = 400;
+            pa.prior_[1] = 300;
+            pa.prior_[4] = 60;
+            pa.prior_[13] = 50;
+            pa.prior_[7] = 40;
+            pa.prior_[10] = 30;
+            pa.prior_[8] = 20;
+            pa.prior_[9] = 10;
+
+            pa.plan_ahead(L, 0);
+            const std::vector<int32_t> expected_ring = {2, 6, 11, 14, 1, 3, 12, 15};
+            require(L.ahead == expected_ring,
+                    "plan_ahead ring mode must place top-half in Half 0 and next-half in Half 1, each sorted ascending");
+
+            // Partial Half 1 (only 6 uncached experts remaining): Half 0 has top 4 ascending, Half 1 has remaining 2 ascending.
+            pa.dummy_vram_.assign(10, 1);
+            L.slot[0] = &pa.dummy_vram_[0];
+            L.slot[5] = &pa.dummy_vram_[1];
+            for (int e : {4, 7, 8, 9, 10, 13, 1, 12}) L.slot[(size_t) e] = &pa.dummy_vram_[2];
+            pa.plan_ahead(L, 0);
+            const std::vector<int32_t> expected_partial = {2, 6, 11, 14, 3, 15};
+            require(L.ahead == expected_partial,
+                    "plan_ahead partial Half 1 must keep Half 0 and partial Half 1 each sorted ascending");
+
+            // Non-ring mode (single staging buffer): entire top-cap sorted ascending by expert ID.
+            L.slot.assign((size_t) ne, nullptr);
+            L.slot[0] = &pa.dummy_vram_[0];
+            L.slot[5] = &pa.dummy_vram_[1];
+            pa.set_metal_stage_ring(false);
+            pa.set_opt_stage_ring(false);
+            pa.set_stage_bytes(6 * (L.gu_step + L.d_bytes));   // cap = 6
+            pa.plan_ahead(L, 0);
+            // Top 6 hottest: 14, 2, 11, 6, 15, 3 -> sorted ascending: {2, 3, 6, 11, 14, 15}
+            const std::vector<int32_t> expected_non_ring = {2, 3, 6, 11, 14, 15};
+            require(L.ahead == expected_non_ring,
+                    "plan_ahead non-ring mode must sort all top-cap experts ascending by ID");
+        }
+
+        std::printf("  [PASS] test_stage_copy_fused_and_coalesced\n");
     }
 
 #if defined(STRATA_HAS_METAL_SME)
@@ -825,6 +1242,10 @@ int main() {
         require(threw, "invalid stagers must throw");
     }
     eng.test_stage_copy_parity();
+    {
+        PrefillTestEngine fused_eng;
+        fused_eng.test_stage_copy_fused_and_coalesced();
+    }
 
 #if defined(STRATA_HAS_METAL_SME)
     // 5. Cold-only STRATA_METAL_SME_LONG=1 on top of upstream STRATA_POLY_SME_PREFILL

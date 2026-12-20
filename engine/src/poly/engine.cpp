@@ -10243,9 +10243,22 @@ void Engine::plan_ahead(Layer& L, int il) {
     }
     size_t cap = stage_bytes_ / (L.gu_step + L.d_bytes);
     int half = 0;
-    if (stage_ring_enabled() && ring_plan_for(L, &half))
+    const bool ring_ok = stage_ring_enabled() && ring_plan_for(L, &half);
+    if (ring_ok)
         cap = std::min(cap, (size_t) 2 * (size_t) half);   // two rounds, a half each
     L.ahead.resize(std::min(L.ahead.size(), cap));
+#if defined(STRATA_GPU_METAL)
+    // Preserve which experts are prioritized into Half 0 vs Half 1, while sorting each staged chunk
+    // ascending by expert ID so metal_stage_copy() issues sequential/coalesced SSD reads.
+    if (ring_ok && half > 0) {
+        const size_t n = L.ahead.size();
+        const size_t split = std::min(n, (size_t) half);
+        std::sort(L.ahead.begin(), L.ahead.begin() + (ptrdiff_t) split);
+        if (n > split) std::sort(L.ahead.begin() + (ptrdiff_t) split, L.ahead.end());
+    } else {
+        std::sort(L.ahead.begin(), L.ahead.end());
+    }
+#endif
 }
 
 void Engine::drop_next_gather() noexcept {
@@ -18523,10 +18536,15 @@ int Engine::parse_metal_stagers_env(const char* raw) {
 void Engine::metal_stage_copy(const Layer& L, int il, const int32_t* experts, int m, uint8_t* dst, Workers& pool,
                               std::vector<StageCopyItem>& scratch_order) const {
     const size_t step = L.gu_step, down_at = pad((size_t) m * step);
+    const size_t gu2 = L.gu2();
+    const bool fused_gu = (L.exp_gate != nullptr && L.gu_bytes > 0 && L.u_bytes > 0 &&
+                           L.exp_up == L.exp_gate + L.gu_bytes && L.u_stride == L.gu_stride &&
+                           step >= gu2 && L.gu_stride >= gu2);
     const auto put = [&](void* to, const void* src, size_t bytes) {
         if (stream_stage_) stage_copy_streaming(to, src, bytes);
         else std::memcpy(to, src, bytes);
     };
+    enum CopyPhase { kCopyGate = 0, kCopyUp = 1, kCopyDown = 2, kCopyGateUp = 3 };
     const auto copy_piece = [&](size_t j, size_t e, int phase) {
         const uint8_t* in = pool_has(il, (int) e);
         const bool use_uncached = stage_expert_uncached(il, e);
@@ -18539,9 +18557,10 @@ void Engine::metal_stage_copy(const Layer& L, int il, const int32_t* experts, in
                 put(to, src, n);
             }
         };
-        if (phase == 0) get(dst + j * step, L.exp_gate + e * L.gu_stride, L.gu_bytes, 0);
-        else if (phase == 1) get(dst + j * step + L.gu_bytes, L.exp_up + e * L.u_stride, L.u_bytes, L.gu_bytes);
-        else get(dst + down_at + j * L.d_bytes, L.exp_down + e * L.d_bytes, L.d_bytes, L.gu2());
+        if (phase == kCopyGate) get(dst + j * step, L.exp_gate + e * L.gu_stride, L.gu_bytes, 0);
+        else if (phase == kCopyUp) get(dst + j * step + L.gu_bytes, L.exp_up + e * L.u_stride, L.u_bytes, L.gu_bytes);
+        else if (phase == kCopyGateUp) get(dst + j * step, L.exp_gate + e * L.gu_stride, gu2, 0);
+        else get(dst + down_at + j * L.d_bytes, L.exp_down + e * L.d_bytes, L.d_bytes, gu2);
     };
     if (m > 0) {
         if (metal_stage_sort_) {
@@ -18551,43 +18570,73 @@ void Engine::metal_stage_copy(const Layer& L, int il, const int32_t* experts, in
             std::sort(scratch_order.begin(), scratch_order.end(), [](const StageCopyItem& a, const StageCopyItem& b) {
                 return a.expert != b.expert ? a.expert < b.expert : a.j < b.j;
             });
-            struct DownRun {
+            struct StageRun {
                 int start_idx;
                 int count;
             };
             constexpr size_t kMaxCoalesceBytes = 8ULL << 20;
-            std::vector<DownRun> down_runs;
-            down_runs.reserve((size_t) m);
-            const bool can_coalesce_down = (L.d_bytes > 0 && L.d_bytes <= kMaxCoalesceBytes);
-            const auto can_coalesce_item = [&](const StageCopyItem& it) -> bool {
-                return can_coalesce_down && it.expert >= 0 &&
-                       !pool_has(il, it.expert) && stage_expert_uncached(il, (size_t) it.expert);
-            };
-            for (int k = 0; k < m;) {
-                int count = 1;
-                if (can_coalesce_item(scratch_order[(size_t) k])) {
-                    while (k + count < m) {
-                        const StageCopyItem& prev = scratch_order[(size_t) (k + count - 1)];
-                        const StageCopyItem& cur = scratch_order[(size_t) (k + count)];
-                        if (cur.expert != prev.expert + 1 || cur.j != prev.j + 1) break;
-                        if (!can_coalesce_item(cur)) break;
-                        if ((size_t) (count + 1) * L.d_bytes > kMaxCoalesceBytes) break;
-                        ++count;
+            const auto build_runs = [&](std::vector<StageRun>& runs, size_t item_bytes, bool can_coalesce) {
+                runs.clear();
+                runs.reserve((size_t) m);
+                const auto can_item = [&](const StageCopyItem& it) -> bool {
+                    return can_coalesce && it.expert >= 0 &&
+                           !pool_has(il, it.expert) && stage_expert_uncached(il, (size_t) it.expert);
+                };
+                for (int k = 0; k < m;) {
+                    int count = 1;
+                    if (can_item(scratch_order[(size_t) k])) {
+                        while (k + count < m) {
+                            const StageCopyItem& prev = scratch_order[(size_t) (k + count - 1)];
+                            const StageCopyItem& cur = scratch_order[(size_t) (k + count)];
+                            if (cur.expert != prev.expert + 1 || cur.j != prev.j + 1) break;
+                            if (!can_item(cur)) break;
+                            if ((size_t) (count + 1) * item_bytes > kMaxCoalesceBytes) break;
+                            ++count;
+                        }
                     }
+                    runs.push_back({k, count});
+                    k += count;
                 }
-                down_runs.push_back({k, count});
-                k += count;
+            };
+            std::vector<StageRun> gu_runs;
+            if (fused_gu) {
+                const bool can_coalesce_gu = (L.gu_stride == gu2 && step == gu2 && gu2 <= kMaxCoalesceBytes);
+                build_runs(gu_runs, gu2, can_coalesce_gu);
             }
-            const int n_tasks = 2 * m + (int) down_runs.size();
+            std::vector<StageRun> down_runs;
+            const bool can_coalesce_down = (L.exp_down != nullptr && L.d_bytes > 0 && L.d_bytes <= kMaxCoalesceBytes);
+            build_runs(down_runs, L.d_bytes, can_coalesce_down);
+
+            const int n_gu = fused_gu ? (int) gu_runs.size() : 2 * m;
+            const int n_tasks = n_gu + (int) down_runs.size();
             pool.run(n_tasks, [&](int i) {
-                if (i < m) {
-                    const StageCopyItem item = scratch_order[(size_t) i];
-                    copy_piece((size_t) item.j, (size_t) item.expert, 0);
-                } else if (i < 2 * m) {
-                    const StageCopyItem item = scratch_order[(size_t) (i - m)];
-                    copy_piece((size_t) item.j, (size_t) item.expert, 1);
+                if (i < n_gu) {
+                    if (fused_gu) {
+                        const StageRun run = gu_runs[(size_t) i];
+                        if (run.count > 1) {
+                            const StageCopyItem first = scratch_order[(size_t) run.start_idx];
+                            const size_t j0 = (size_t) first.j;
+                            const size_t e0 = (size_t) first.expert;
+                            if (!read_file(dst + j0 * step, L.exp_gate + e0 * L.gu_stride,
+                                           (size_t) run.count * gu2, /*copy=*/false, /*uncached=*/true)) {
+                                for (int t = 0; t < run.count; ++t) {
+                                    const StageCopyItem item = scratch_order[(size_t) (run.start_idx + t)];
+                                    copy_piece((size_t) item.j, (size_t) item.expert, kCopyGateUp);
+                                }
+                            }
+                        } else {
+                            const StageCopyItem item = scratch_order[(size_t) run.start_idx];
+                            copy_piece((size_t) item.j, (size_t) item.expert, kCopyGateUp);
+                        }
+                    } else if (i < m) {
+                        const StageCopyItem item = scratch_order[(size_t) i];
+                        copy_piece((size_t) item.j, (size_t) item.expert, kCopyGate);
+                    } else {
+                        const StageCopyItem item = scratch_order[(size_t) (i - m)];
+                        copy_piece((size_t) item.j, (size_t) item.expert, kCopyUp);
+                    }
                 } else {
-                    const DownRun run = down_runs[(size_t) (i - 2 * m)];
+                    const StageRun run = down_runs[(size_t) (i - n_gu)];
                     if (run.count > 1) {
                         const StageCopyItem first = scratch_order[(size_t) run.start_idx];
                         const size_t j0 = (size_t) first.j;
@@ -18596,14 +18645,19 @@ void Engine::metal_stage_copy(const Layer& L, int il, const int32_t* experts, in
                                        (size_t) run.count * L.d_bytes, /*copy=*/false, /*uncached=*/true)) {
                             for (int t = 0; t < run.count; ++t) {
                                 const StageCopyItem item = scratch_order[(size_t) (run.start_idx + t)];
-                                copy_piece((size_t) item.j, (size_t) item.expert, 2);
+                                copy_piece((size_t) item.j, (size_t) item.expert, kCopyDown);
                             }
                         }
                     } else {
                         const StageCopyItem item = scratch_order[(size_t) run.start_idx];
-                        copy_piece((size_t) item.j, (size_t) item.expert, 2);
+                        copy_piece((size_t) item.j, (size_t) item.expert, kCopyDown);
                     }
                 }
+            });
+        } else if (fused_gu) {
+            pool.run(2 * m, [&](int i) {
+                const size_t j = (size_t) i / 2;
+                copy_piece(j, (size_t) experts[j], (i & 1) == 0 ? kCopyGateUp : kCopyDown);
             });
         } else {
             pool.run(3 * m, [&](int i) {
