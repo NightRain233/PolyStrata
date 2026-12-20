@@ -6434,6 +6434,7 @@ class Vision:
         self.elastic = self.elastic_of(cfg)
         self.elastic_mib = self.elastic_ask_mib(cfg, self.max_tokens)
         self.elastic_idle_s = float(cfg.get("elastic_idle_s") or 120)
+        self.elastic_release_after_encode = cfg.get("elastic_release_after_encode") is True
         if not lazy and not self.elastic:
             self._start()
 
@@ -10055,6 +10056,45 @@ class Service:
         elif note:
             print(f"[strata] images: the expert cache did not make room for the image encoder{note}; starting it anyway", flush=True)
 
+    def _vision_release_after_encode(self):
+        """Immediately unload an elastic encoder and restore engine VRAM right after encoding while the caller still
+        holds self.fifo and _quiesce_batch().  Used on <= 24 GiB macOS so the image encoder's memory and VRAM
+        reservation are freed before prompt prefill starts."""
+        v = self.vision
+        if not (getattr(v, "elastic", False) and getattr(v, "elastic_release_after_encode", False)):
+            return
+        needs_unload = False
+        still_alive = False
+        try:
+            was_alive = bool(v.alive())
+            needs_unload = (was_alive or getattr(v, "proc", None) is not None
+                            or getattr(v, "_in_shm", None) is not None
+                            or (not getattr(v, "cpu_only", False) and getattr(v, "on_cpu", False)))
+            if needs_unload:
+                v.unload()
+            still_alive = bool(v.alive())
+        except Exception as e:  # noqa: BLE001 - cleanup must not mask a primary encode error
+            still_alive = True
+            print(f"[strata] images: failed to unload the image encoder after encoding ({e})", flush=True)
+        back = ""
+        restored = False
+        if self.vision_held and not still_alive:
+            if hasattr(self.engine, "vram") and self.loaded():
+                try:
+                    out = self.engine.vram(self._engine_reserve())
+                    self.vision_held = False
+                    restored = True
+                    if isinstance(out, dict) and out.get("expert_cache_mib") is not None:
+                        back = (f"; the expert cache took its VRAM back ({out.get('expert_cache_mib')} of "
+                                f"{out.get('expert_cache_full_mib')} MiB)")
+                except Exception as e:  # noqa: BLE001 - leave vision_held=True so _vision_idle_down can retry
+                    print(f"[strata] images: failed to restore engine VRAM after encoding ({e})", flush=True)
+            else:
+                self.vision_held = False
+                restored = True
+        if (needs_unload and not still_alive) or restored:
+            print(f"[strata] images: released the image encoder after encoding{back}", flush=True)
+
     def _vision_idle_down(self, force: bool = False) -> str:
         """An elastic encoder idle for elastic_idle_s (or force) stops, and the expert cache takes its VRAM back:
         "down", "busy" (a request holds the turn, or a picture came more recently) or "nothing" (not elastic or not
@@ -10062,7 +10102,8 @@ class Service:
         v = self.vision
         if not getattr(v, "elastic", False) or not (self.vision_held or v.alive()):
             return "nothing"
-        if not force and time.time() - self.last_image_at < v.elastic_idle_s:
+        ignore_age = force or getattr(v, "elastic_release_after_encode", False)
+        if not ignore_age and time.time() - self.last_image_at < v.elastic_idle_s:
             return "busy"
         if not self.fifo.acquire(blocking=False):
             return "busy"
@@ -10070,7 +10111,7 @@ class Service:
         try:
             if not (self.vision_held or v.alive()):
                 return "nothing"
-            if not force and time.time() - self.last_image_at < v.elastic_idle_s:
+            if not ignore_age and time.time() - self.last_image_at < v.elastic_idle_s:
                 return "busy"
             if getattr(self.engine, "batch", 0):
                 # Non-blocking try-quiesce: never stall active --batch text traffic for idle teardown.
@@ -10081,7 +10122,7 @@ class Service:
                     self._vision_quiescing = True
                     quiesced = True
             was_alive = v.alive()
-            if was_alive:
+            if was_alive or getattr(v, "proc", None) is not None or getattr(v, "_in_shm", None) is not None:
                 v.unload()
             back = ""
             if self.vision_held:
@@ -10111,9 +10152,14 @@ class Service:
         v = self.vision
         if not getattr(v, "elastic", False):
             return
-        print(f"[strata] images: the image encoder starts with the first picture and stops after {v.elastic_idle_s:g} s "
-              "without one" + ("; it runs on the CPU, and its RAM is free in between ('\"elastic\": false' in the vision "
-                               "section keeps it running)" if getattr(v, "on_cpu", False) else ""), flush=True)
+        if getattr(v, "elastic_release_after_encode", False):
+            print("[strata] images: the image encoder starts on demand and releases immediately after encoding"
+                  + ("; it runs on the CPU, and its RAM is free in between ('\"elastic\": false' in the vision "
+                     "section keeps it running)" if getattr(v, "on_cpu", False) else ""), flush=True)
+        else:
+            print(f"[strata] images: the image encoder starts with the first picture and stops after {v.elastic_idle_s:g} s "
+                  "without one" + ("; it runs on the CPU, and its RAM is free in between ('\"elastic\": false' in the vision "
+                                   "section keeps it running)" if getattr(v, "on_cpu", False) else ""), flush=True)
 
         def loop():
             while True:
@@ -11777,9 +11823,12 @@ class Service:
                                     use_quiesce = not getattr(self.vision, "cpu_only", False)
                                     quiesce_ctx = self._quiesce_batch(cancel) if use_quiesce else contextlib.nullcontext()
                                     with quiesce_ctx:
-                                        if not (hasattr(self.vision, "all_cached") and self.vision.all_cached([src])):
-                                            self._vision_up(cancel)   # an elastic encoder is not running until a picture needs it
-                                        self.vision.encode(src)
+                                        try:
+                                            if not (hasattr(self.vision, "all_cached") and self.vision.all_cached([src])):
+                                                self._vision_up(cancel)   # an elastic encoder is not running until a picture needs it
+                                            self.vision.encode(src)
+                                        finally:
+                                            self._vision_release_after_encode()
                         else:
                             # Hy4-Flash in-process vision: validate readability without invoking a sidecar encoder
                             Vision.normalize(src if isinstance(src, bytes) else Vision.load(src))
@@ -11973,13 +12022,16 @@ class Service:
                     use_quiesce = not getattr(self.vision, "cpu_only", False)
                     quiesce_ctx = self._quiesce_batch(cancel) if use_quiesce else contextlib.nullcontext()
                     with quiesce_ctx:
-                        if not (hasattr(self.vision, "all_cached") and self.vision.all_cached(images)):
-                            self._vision_up(cancel)
                         try:
-                            encoded = (self.vision.encode_all(images, cancel) if hasattr(self.vision, "encode_all")
-                                       else [self.vision.encode(src) for src in images])
+                            if not (hasattr(self.vision, "all_cached") and self.vision.all_cached(images)):
+                                self._vision_up(cancel)
+                            try:
+                                encoded = (self.vision.encode_all(images, cancel) if hasattr(self.vision, "encode_all")
+                                           else [self.vision.encode(src) for src in images])
+                            finally:
+                                self.last_image_at = time.time()
                         finally:
-                            self.last_image_at = time.time()
+                            self._vision_release_after_encode()
             # one <|image_pad|> per image -> one per image token.  Only the markers the template writes for an image
             # (right after <|vision_start|>) are images: the same text inside a message (an agent reading these docs,
             # #150) is kept as plain text, or it took an image's place and the counts no longer matched.  A template
@@ -17116,21 +17168,47 @@ VISION_ON_DEMAND_AMD_BY_DEFAULT = False
 VISION_NO_RESERVE_BY_DEFAULT = True
 
 
+DARWIN_SMALL_RAM_VISION_MAX_BYTES = 24 * (1 << 30)
+
+
+def _darwin_total_ram_bytes() -> int | None:
+    """Total physical host RAM in bytes on macOS, or None when unavailable."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        page_size = int(os.sysconf("SC_PAGE_SIZE"))
+        phys_pages = int(os.sysconf("SC_PHYS_PAGES"))
+        if page_size > 0 and phys_pages > 0:
+            return page_size * phys_pages
+    except (AttributeError, OSError, ValueError):
+        pass
+    return None
+
+
 def vision_on_demand_by_default(cfg: dict) -> bool:
     """True when this config's GPU reader should start on demand without the config saying so: a GPU reader (vision.gpu) of the NVIDIA
-    kind (or AMD's, with its CPU reader) on one GPU, no batch slots, no --kv-grow, no helper caches, and nothing in the vision section that says otherwise.  Not Intel or a Mac (not measured there), not a reader pinned to another card (vision.cuda_device)."""
+    kind (or AMD's, with its CPU reader) on one GPU, no batch slots, no --kv-grow, no helper caches, and nothing in the vision section that says otherwise;
+    or on <= 24 GiB macOS Metal (strata-vision, where the encoder unloads immediately after encoding before prompt prefill).  Not Intel, not > 24 GiB Macs,
+    not a reader pinned to another card (vision.cuda_device)."""
     vis = cfg.get("vision")
     if not VISION_ON_DEMAND_BY_DEFAULT or not isinstance(vis, dict) or vis.get("gpu") is not True or "elastic" in vis:
         return False
-    if vis.get("cuda_device") is not None or sys.platform == "darwin":
+    if vis.get("cuda_device") is not None:
         return False
     backend = cfg.get("backend")
+    name = re.split(r"[\\/:]", str(vis.get("exe") or ""))[-1].lower()      # a path or a "component:..." reference
+    if sys.platform == "darwin":
+        if backend not in (None, "metal"):
+            return False
+        if name != vision_reader.CPU_READER:
+            return False
+        ram = _darwin_total_ram_bytes()
+        return ram is not None and ram <= DARWIN_SMALL_RAM_VISION_MAX_BYTES
     if backend not in (None, "cuda", "hip"):
         return False
     args = [str(a) for a in (cfg.get("args") or [])]
     if len(gpu_list(cfg)) > 1 or parallel_slots(cfg) or any(a in args for a in _ON_DEMAND_NOT_WITH):
         return False
-    name = re.split(r"[\\/:]", str(vis.get("exe") or ""))[-1].lower()      # a path or a "component:..." reference
     if backend == "hip":       # AMD: the HIP reader, with the CPU reader setup wrote beside it to read when the card has no room
         return VISION_ON_DEMAND_AMD_BY_DEFAULT and name in (vision_reader.GPU_READER, vision_reader.GPU_READER + ".exe") and bool(vis.get("cpu_exe"))
     if vision_reader.shared_memory_nvidia_host():      # a DGX Spark: the reader stays loaded (owner 2026-11-11; vision_reader.shared_memory_nvidia_host)
@@ -17140,6 +17218,8 @@ def vision_on_demand_by_default(cfg: dict) -> bool:
 
 def apply_vision_defaults(cfg: dict) -> dict:
     """cfg with the on-demand reader switched on (vision.elastic) where vision_on_demand_by_default says so; the same dict.
+    macOS <= 24 GiB: turns on vision.elastic and vision.elastic_release_after_encode (unless already set) without injecting
+    --vram-reserve-mib or vram_elastic (strata-poly on Metal already supports VRAM natively).
     NVIDIA (owner 11-11, "picture reader loaded on demand with no memory reserve": Ok): no room is held back for the reader before the first
     picture.  The expert cache is started in segments ("vram_elastic": the engine's --vram-elastic) and makes the reader's room when a picture
     arrives, then takes it back after vision.elastic_idle_s; the reserve setup wrote (700 MiB, or none) stays as it is.  Measured on an RTX A6000
@@ -17148,6 +17228,12 @@ def apply_vision_defaults(cfg: dict) -> dict:
     setup writes for a GPU reader that stays on the card (700 MiB, or none) becomes VISION_RESERVE_MIB; a reserve the person or the app chose
     (any other number) is kept."""
     if not vision_on_demand_by_default(cfg):
+        return cfg
+    if sys.platform == "darwin":
+        vis = {**cfg["vision"], "elastic": True}
+        if "elastic_release_after_encode" not in vis:
+            vis["elastic_release_after_encode"] = True
+        cfg["vision"] = vis
         return cfg
     cfg["vision"] = {**cfg["vision"], "elastic": True}
     if VISION_NO_RESERVE_BY_DEFAULT and cfg.get("backend") != "hip" and "vram_elastic" not in cfg:
