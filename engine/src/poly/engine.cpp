@@ -2850,6 +2850,37 @@ size_t Engine::compute_metal_cover_shrink_target(size_t held_bytes, size_t room,
     return std::min(target_by_delta, target_by_budget);
 }
 
+Engine::MetalCoverSequentialPlan Engine::compute_metal_cover_sequential_peak(
+    const std::vector<MetalCoverGrowthItem>& items) {
+    std::vector<MetalCoverGrowthItem> ordered;
+    ordered.reserve(items.size());
+    for (const MetalCoverGrowthItem& item : items) {
+        if (item.new_capacity > item.old_capacity) ordered.push_back(item);
+    }
+    // Migrate the largest old buffers first while running_delta is smallest so transient peak is minimal.
+    std::stable_sort(ordered.begin(), ordered.end(), [](const MetalCoverGrowthItem& a,
+                                                        const MetalCoverGrowthItem& b) {
+        return a.old_capacity > b.old_capacity;
+    });
+    size_t peak = 0;
+    size_t running_delta = 0;
+    for (const MetalCoverGrowthItem& item : ordered) {
+        if (item.new_capacity > SIZE_MAX - running_delta)
+            throw std::runtime_error("Metal attention cache size overflow");
+        const size_t step_peak = running_delta + item.new_capacity;
+        peak = std::max(peak, step_peak);
+        const size_t delta = item.new_capacity - item.old_capacity;
+        if (delta > SIZE_MAX - running_delta)
+            throw std::runtime_error("Metal attention cache size overflow");
+        running_delta += delta;
+    }
+    MetalCoverSequentialPlan plan{};
+    plan.peak_bytes = peak;
+    plan.net_delta_bytes = running_delta;
+    plan.transient_freed_bytes = peak > running_delta ? peak - running_delta : 0;
+    return plan;
+}
+
 #if defined(STRATA_GPU_METAL)
 namespace {
 constexpr size_t kMetalHostReserve = kMetalHostReserveBytes;
@@ -4174,19 +4205,28 @@ void Engine::metal_cover(int64_t end) {
     if (end < 0 || end > opt_.max_context) throw std::runtime_error("the context is full");
     if (end <= kv_rows_) { kv_reach_ = std::max(kv_reach_, end); return; }
     const int64_t rows = kv_rows_for(end);
-    struct Replacement { size_t index, capacity; void* p; };
+    struct Replacement { size_t index, capacity; };
     std::vector<Replacement> next;
-    size_t peak = 0;
+    std::vector<MetalCoverGrowthItem> growth_items;
     for (size_t i = 0; i < bufs_.size(); ++i) {
         const Buf& b = bufs_[i];
         if (!b.per) continue;
         const size_t capacity = size_t((rows + b.per - 1) / b.per) * b.bytes;
         if (capacity <= b.capacity) continue;
-        if (capacity > SIZE_MAX - peak) throw std::runtime_error("Metal attention cache size overflow");
-        peak += capacity; // old buffers stay alive until every replacement has been copied and rebound
-        next.push_back({i, capacity, nullptr});
+        next.push_back({i, capacity});
+        growth_items.push_back({b.capacity, capacity});
     }
     if (next.empty()) { kv_rows_ = rows; kv_reach_ = std::max(kv_reach_, end); return; }
+    // Migrate the largest old buffers first while running_delta is smallest so transient peak is minimal.
+    std::sort(next.begin(), next.end(), [&](const Replacement& a, const Replacement& b) {
+        if (bufs_[a.index].capacity != bufs_[b.index].capacity)
+            return bufs_[a.index].capacity > bufs_[b.index].capacity;
+        return a.index < b.index;
+    });
+    const MetalCoverSequentialPlan seq_plan = compute_metal_cover_sequential_peak(growth_items);
+    const size_t peak = seq_plan.peak_bytes;
+    const size_t net_delta = seq_plan.net_delta_bytes;
+    const size_t transient_freed = seq_plan.transient_freed_bytes;
     metal_sync_memory();
     const auto query_headroom = [&]() -> MetalHeadroomBreakdown {
         size_t free_b = 0, total_b = 0;
@@ -4203,10 +4243,13 @@ void Engine::metal_cover(int64_t end) {
         hb = query_headroom();
     }
     bool reduced = false;
+    std::optional<uint64_t> cover_pre_file_backed;
+    MetalVmStats cover_pre_vm{};
+    size_t cache_freed = 0;
     std::optional<MetalPendingFreeGuard> wired_free_guard;
     if (hb.room < peak && exp_ && !freeze_experts_) {
-        const std::optional<uint64_t> pre_file_backed = metal_host_available();
-        const MetalVmStats pre_vm = metal_vm_stats();
+        cover_pre_file_backed = metal_host_available();
+        cover_pre_vm = metal_vm_stats();
         const MetalPendingFreeSnapshot base_pending = metal_pending_free_;
         const size_t before_cache = metal_cache_bytes_;
         const size_t min_cut = metal_cache_bytes_ > kMetalShrinkHysteresisBytes ? kMetalShrinkHysteresisBytes : 0;
@@ -4215,10 +4258,10 @@ void Engine::metal_cover(int64_t end) {
         metal_resize_cache(target);
         reduced = true;
         const auto update_wired_pending = [&]() {
-            const size_t wired_freed = before_cache > metal_cache_bytes_ ? before_cache - metal_cache_bytes_ : 0;
-            if (wired_freed == 0) return;
+            cache_freed = before_cache > metal_cache_bytes_ ? before_cache - metal_cache_bytes_ : 0;
+            if (cache_freed == 0) return;
             const MetalPendingFreeSnapshot snap = metal_compose_pending_free_snapshot(
-                base_pending, wired_freed, /*pageable_freed_bytes=*/0, pre_file_backed, pre_vm);
+                base_pending, cache_freed, /*pageable_freed_bytes=*/0, cover_pre_file_backed, cover_pre_vm);
             if (!wired_free_guard) {
                 wired_free_guard.emplace(metal_pending_free_, snap);
             } else {
@@ -4301,59 +4344,74 @@ void Engine::metal_cover(int64_t end) {
         untrack_dev_alloc(p);
         ck(cudaFree(p), "retiring a Metal attention cache");
     };
-    const std::vector<Buf> old = bufs_;
+    bool graphs_invalidated = false;
+    bool any_migrated = false;
     try {
-        for (Replacement& r : next) {
-            r.p = dmalloc(r.capacity, "growing the attention cache");
-            if (old[r.index].draft && r.capacity > old[r.index].capacity)
-                zero_vram((uint8_t*) r.p + old[r.index].capacity, r.capacity - old[r.index].capacity);
-            // Preserve the entire old capacity: speculative draft rows can extend beyond pos_.
-            ck(cudaMemcpyAsync(r.p, old[r.index].p, old[r.index].capacity, cudaMemcpyDeviceToDevice, cs(st_)),
-               "copying the attention cache");
+        for (const Replacement& r : next) {
+            void* const old_p = bufs_[r.index].p;
+            const size_t old_cap = bufs_[r.index].capacity;
+            void* p = dmalloc(r.capacity, "growing the attention cache");
+            try {
+                const bool need_zero = bufs_[r.index].draft && r.capacity > old_cap;
+                if (need_zero) zero_vram((uint8_t*) p + old_cap, r.capacity - old_cap);
+                // Preserve the entire old capacity: speculative draft rows can extend beyond pos_.
+                if (old_cap > 0)
+                    ck(cudaMemcpyAsync(p, old_p, old_cap, cudaMemcpyDeviceToDevice, cs(st_)),
+                       "copying the attention cache");
+                if (need_zero || old_cap > 0) sync_st("copying the attention cache");
+                if (!graphs_invalidated) {
+                    metal_invalidate_graphs();
+                    graphs_invalidated = true;
+                }
+            } catch (...) {
+                (void) cudaStreamSynchronize(cs(st_));
+                release(p);
+                throw;
+            }
+            bufs_[r.index].p = p;
+            bufs_[r.index].capacity = r.capacity;
+            any_migrated = true;
+            release(old_p);
         }
-        sync_st("copying the attention cache");
-        metal_invalidate_graphs();
-        for (const Replacement& r : next) { bufs_[r.index].p = r.p; bufs_[r.index].capacity = r.capacity; }
         again_ = 0;
         alloc_caches();
         again_ = SIZE_MAX;
     } catch (...) {
-        // Rebind the old addresses before freeing replacements, including on an architecture rebind failure.
-        bufs_ = old;
-        again_ = 0;
-        try { alloc_caches(); } catch (...) { again_ = SIZE_MAX; std::terminate(); }
-        again_ = SIZE_MAX;
-        (void) cudaStreamSynchronize(cs(st_));
-        for (const Replacement& r : next) release(r.p);
+        // Already-migrated buffers hold an exact copy of 0..old_cap and their old pointers were retired;
+        // rebind live bufs_ pointers while leaving kv_rows_ unchanged so existing rows remain valid.
+        if (any_migrated) {
+            again_ = 0;
+            try { alloc_caches(); } catch (...) { again_ = SIZE_MAX; std::terminate(); }
+            again_ = SIZE_MAX;
+        } else {
+            again_ = SIZE_MAX;
+        }
         throw;
-    }
-    std::optional<uint64_t> kv_pre_file_backed;
-    MetalVmStats kv_pre_vm{};
-    if (reduced && !freeze_experts_) {
-        kv_pre_file_backed = metal_host_available();
-        kv_pre_vm = metal_vm_stats();
-    }
-    size_t freed_old = 0;
-    for (const Replacement& r : next) {
-        freed_old += old[r.index].capacity;
-        release(old[r.index].p);
     }
     kv_rows_ = rows;
     kv_reach_ = std::max(kv_reach_, end);
     if (reduced && !freeze_experts_) {
         metal_refresh_vm_baseline();
         metal_last_shrink_ms_ = metal_now_ms();
-        if (freed_old >= kMetalGrowthMarginBytes) {
-            // Refill only after retiring a substantial old KV allocation; small KV trims are left to
-            // request-boundary metal_mind_memory(true) to avoid an immediate double SSD cache reload.
+        if (transient_freed >= kMetalGrowthMarginBytes && cache_freed > 0) {
+            // Refill only when a large single-buffer transient peak forced a substantial temporary
+            // over-eviction; smaller sequential growths are left to request-boundary metal_mind_memory(true)
+            // to avoid an immediate double SSD cache reload. Credit only net freed bytes since pre-eviction
+            // so XNU counters are never over-credited.
+            const size_t net_wired_freed = cache_freed > net_delta ? cache_freed - net_delta : 0;
             const MetalPendingFreeSnapshot kv_free_snap = metal_compose_pending_free_snapshot(
-                metal_pending_free_, freed_old, /*pageable_freed_bytes=*/0, kv_pre_file_backed, kv_pre_vm);
+                metal_pending_free_, net_wired_freed, /*pageable_freed_bytes=*/0, cover_pre_file_backed, cover_pre_vm);
             try {
+                bool refilled = false;
                 {
                     MetalPendingFreeGuard kv_free_guard(metal_pending_free_, kv_free_snap);
-                    metal_resize_cache(SIZE_MAX);
+                    const size_t refill_target = metal_compute_target_cache_bytes(/*for_runtime_mind=*/false);
+                    if (refill_target > metal_cache_bytes_) {
+                        metal_resize_cache(refill_target);
+                        refilled = true;
+                    }
                 }
-                metal_refresh_vm_baseline();
+                if (refilled) metal_refresh_vm_baseline();
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "strata-poly: Metal expert cache remains reduced: %s\n", e.what());
             }

@@ -645,6 +645,17 @@ public:
                                        size_t ram_avail, size_t ram_headroom) noexcept;
     static size_t compute_metal_cover_shrink_target(size_t held_bytes, size_t room, size_t peak,
                                                     size_t min_cut, size_t budget_target) noexcept;
+    struct MetalCoverGrowthItem {
+        size_t old_capacity = 0;
+        size_t new_capacity = 0;
+    };
+    struct MetalCoverSequentialPlan {
+        size_t peak_bytes = 0;
+        size_t net_delta_bytes = 0;
+        size_t transient_freed_bytes = 0;
+    };
+    static MetalCoverSequentialPlan compute_metal_cover_sequential_peak(
+        const std::vector<MetalCoverGrowthItem>& items);
     static bool parse_metal_basinkv_qsa_prefill_env(const char* raw);
     static int compute_metal_agg_rr_cap(int base_rr_cap, int win_rows, int n_used,
                                         uint64_t total_ram_bytes, size_t avail_bytes,

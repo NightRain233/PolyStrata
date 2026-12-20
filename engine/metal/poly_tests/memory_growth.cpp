@@ -2248,11 +2248,13 @@ int main() {
             e.fail_rebind = true;
             bool failed = false;
             try { e.grow(4097); } catch (const std::runtime_error&) { failed = true; }
-            require(failed && e.key == old && e.capacity() == 4096 * 8 && e.covered() == 4096,
-                    "failed relocation changed the live KV allocation");
+            require(failed && e.key != old && e.capacity() == 8192 * 8 && e.covered() == 4096,
+                    "failed rebind after sequential migration did not rebind live KV or preserve kv_rows_");
             require(e.allocations() == count, "failed relocation leaked allocations");
             e.check_prefix(4096 * 8, 31);
-            e.grow(4097); e.check_prefix(4096 * 8, 31);
+            e.grow(4097);
+            require(e.covered() == 8192, "retry after failed rebind did not advance kv_rows_");
+            e.check_prefix(4096 * 8, 31);
         }
         {
             MemoryEngine e; e.fill(29);
@@ -2262,9 +2264,13 @@ int main() {
             bool failed = false;
             try { e.grow(4097); } catch (const std::runtime_error&) { failed = true; }
             g::metal::testing::fail_allocation_after(-1);
-            require(failed && e.key == old && e.covered() == 4096, "allocation failure changed live KV");
-            require(e.allocations() == count && g::metal::testing::allocated_bytes() == allocated,
-                    "allocation failure leaked a replacement buffer");
+            require(failed && e.key != old && e.capacity() == 8192 * 8 && e.covered() == 4096,
+                    "mid-loop allocation failure did not keep migrated buffer live or preserve kv_rows_");
+            require(e.allocations() == count && g::metal::testing::allocated_bytes() == allocated + (size_t(4096 * 8)),
+                    "mid-loop allocation failure leaked a replacement buffer");
+            e.check_prefix(4096 * 8, 29);
+            e.grow(4097);
+            require(e.covered() == 8192, "retry after partial sequential migration did not complete");
             e.check_prefix(4096 * 8, 29);
         }
         {
@@ -4932,9 +4938,9 @@ int main() {
                                 "6f.8: request boundary within 30s cooldown unexpectedly ping-ponged (expected 1 total resize)");
                     }
 
-                    // (9) metal_cover() secondary hardening: shrinking for a small KV growth (freed_old < 512 MiB)
+                    // (9) metal_cover() secondary hardening: shrinking for a small KV growth (transient_freed < 512 MiB)
                     //     cuts at least kMetalShrinkHysteresis (512 MiB) when cache > 512 MiB, does NOT immediately
-                    //     issue a 2nd metal_resize_cache(SIZE_MAX) refill, refreshes VM baselines, and sets shrink cooldown.
+                    //     issue a 2nd refill resize, refreshes VM baselines, and sets shrink cooldown.
                     {
                         MemoryEngine cov;
                         cov.manual_clock = true;
@@ -4942,8 +4948,9 @@ int main() {
                         cov.attach_mock_exp(1024 * kMiB);
                         cov.set_swap_baseline(3 * kGiB, 3 * kGiB, 100 * kMiB);
                         cov.mock_vm_stats = {2 * kGiB, 1 * kGiB, 8 * kGiB, 3 * kGiB, true, 1, 100 * kMiB};
-                        // Initial KV: 4096*8 + 2048*4 = 40 KiB; growing to 8192 rows needs peak = 80 KiB (freed_old = 40 KiB < 512 MiB).
-                        // Set headroom = 16 KiB (< 80 KiB peak -> peak - room = 64 KiB, well below 512 MiB min_cut).
+                        // Initial KV: 4096*8 + 2048*4 = 40 KiB; sequential grow to 8192 rows needs peak = 64 KiB
+                        // (transient_freed = 24 KiB < 512 MiB). Set headroom = 16 KiB (< 64 KiB peak -> peak - room = 48 KiB,
+                        // well below 512 MiB min_cut).
                         cov.host = 4 * kGiB + (size_t(16) << 10);
                         cov.on_resize = [&](size_t new_lim) {
                             const size_t freed = (1024 * kMiB > new_lim) ? (1024 * kMiB - new_lim) : 0;
@@ -4966,7 +4973,7 @@ int main() {
                         require(!cov.mind_at(310000, true) && cov.resizes == 1,
                                 "6f.9: metal_cover() shrink did not engage 30s post-shrink growth cooldown");
 
-                        // When cache <= 512 MiB (e.g. 400 MiB), min_cut is 0 so metal_cover() cuts only peak - room (64 KiB).
+                        // When cache <= 512 MiB (e.g. 400 MiB), min_cut is 0 so metal_cover() cuts only peak - room (48 KiB).
                         MemoryEngine cov_small;
                         cov_small.manual_clock = true;
                         cov_small.mock_now_ms = 400000;
@@ -4977,7 +4984,7 @@ int main() {
                             cov_small.host = 4 * kGiB + (size_t(16) << 10) + freed;
                         };
                         cov_small.grow(4097);
-                        require(cov_small.resizes == 1 && cov_small.resized_to == (400 * kMiB - (size_t(64) << 10)),
+                        require(cov_small.resizes == 1 && cov_small.resized_to == (400 * kMiB - (size_t(48) << 10)),
                                 "6f.9: metal_cover() with cache <= 512 MiB should cut only peak - room without immediate refill");
                     }
                 }
@@ -5757,7 +5764,7 @@ int main() {
                 constexpr uint64_t kMiB = uint64_t(1) << 20;
                 constexpr uint64_t kGiB = uint64_t(1) << 30;
                 constexpr uint64_t total_16g = 16 * kGiB;
-                constexpr size_t kPeak8192 = size_t(80) << 10; // 8192*8 + 4096*4 = 80 KiB
+                constexpr size_t kPeak8192 = size_t(64) << 10; // sequential max(8192*8, 4096*8 + 4096*4) = 64 KiB
 
                 // 9a. Ample headroom: hook must NEVER be invoked.
                 {
@@ -5839,7 +5846,7 @@ int main() {
                     MemoryEngine cap_only;
                     cap_only.total_ram = total_16g;
                     const size_t cap16 = cap_only.small_cap();
-                    cap_only.mock_metal_used = cap16 - (size_t(16) << 10); // cap_room = 16 KiB < 80 KiB peak
+                    cap_only.mock_metal_used = cap16 - (size_t(16) << 10); // cap_room = 16 KiB < 64 KiB peak
                     cap_only.host = 8 * kGiB;
                     cap_only.small_host = 8 * kGiB;
                     cap_only.mock_vm_stats = {3 * kGiB, 1 * kGiB, 8 * kGiB, 0, true, 1, 0};
@@ -5890,7 +5897,7 @@ int main() {
                     moe_lag.attach_mock_exp(1024 * kMiB);
                     moe_lag.mock_metal_used = 2 * kGiB;
                     const size_t hres16 = moe_lag.host_reserve(); // 1536 MiB
-                    moe_lag.host = hres16 + (size_t(16) << 10);   // room = 16 KiB < 80 KiB peak
+                    moe_lag.host = hres16 + (size_t(16) << 10);   // room = 16 KiB < 64 KiB peak
                     moe_lag.small_host = moe_lag.host;
                     moe_lag.mock_vm_stats = {5000 * kMiB, 2000 * kMiB, hres16 + (size_t(16) << 10), 1000 * kMiB,
                                              true, 1, 0};

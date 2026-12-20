@@ -1029,6 +1029,12 @@ void test_metal_stage_ring_plan_and_lifecycle() {
 #if defined(STRATA_GPU_METAL)
 class MetalCoverBudgetTestEngine final : public Engine {
 public:
+    struct KvBufSpec {
+        size_t bytes = 8;
+        int per = 1;
+        bool draft = false;
+    };
+
     std::optional<uint64_t> mock_host = uint64_t(16) << 30;
     std::optional<uint64_t> mock_small_host;
     uint64_t mock_total_ram = uint64_t(16) << 30;
@@ -1038,12 +1044,18 @@ public:
     uint64_t mock_now_ms = 100000;
     unsigned resizes = 0;
     size_t last_resize_limit = 0;
+    std::vector<size_t> resize_limits;
     std::function<void(size_t)> on_resize;
+    std::function<void()> on_drop_recordings_cb;
+    bool fail_alloc_caches_once = false;
+    bool fail_drop_recordings_once = false;
+    unsigned alloc_caches_calls = 0;
 
-    MetalCoverBudgetTestEngine() {
+    explicit MetalCoverBudgetTestEngine(std::vector<KvBufSpec> specs = {{8, 1, false}}, int max_ctx = 16384)
+        : specs_(std::move(specs)) {
         opt_.metal_balanced = true;
         opt_.kv_grow = true;
-        opt_.max_context = 16384;
+        opt_.max_context = max_ctx;
         opt_.gpu_experts = false;
         cudaStream_t s = nullptr;
         if (cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess)
@@ -1052,6 +1064,7 @@ public:
         layers_.resize(1);
         alloc_caches();
         cover(1);
+        sync_st("init test caches");
     }
 
     void attach_mock_exp(size_t cache_bytes) {
@@ -1077,6 +1090,12 @@ public:
     }
     void set_pending_free(const strata::poly::MetalPendingFreeSnapshot& snap) { metal_pending_free_ = snap; }
     size_t pending_freed_bytes() const { return metal_pending_free_.freed_bytes; }
+    size_t buf_count() const { return bufs_.size(); }
+    void* buf_ptr(size_t i) const { return bufs_[i].p; }
+    size_t buf_cap(size_t i) const { return bufs_[i].capacity; }
+    void* bound_ptr(size_t i) const { return bound_ptrs_[i]; }
+    size_t dev_alloc_count() const { return dev_allocs_.size(); }
+    uint64_t dev_alloc_bytes() const { return dev_alloc_bytes_; }
 
     size_t run_fit_metal_stage_case(uint64_t ram_bytes, int n_exp, int n_cached, size_t step, size_t down,
                                     bool ring_on, size_t stage_min, size_t fit_cap) {
@@ -1124,10 +1143,32 @@ protected:
     void metal_resize_cache(size_t limit) override {
         ++resizes;
         last_resize_limit = limit;
+        resize_limits.push_back(limit);
         if (limit != SIZE_MAX) metal_cache_bytes_ = limit;
         if (on_resize) on_resize(limit);
     }
-    void alloc_caches() override { (void) kv_alloc(8, 1); }
+    void on_drop_recordings() override {
+        if (on_drop_recordings_cb) on_drop_recordings_cb();
+        if (fail_drop_recordings_once) {
+            fail_drop_recordings_once = false;
+            throw std::runtime_error("injected drop_recordings failure");
+        }
+    }
+    void alloc_caches() override {
+        ++alloc_caches_calls;
+        if (fail_alloc_caches_once) {
+            fail_alloc_caches_once = false;
+            throw std::runtime_error("injected alloc_caches failure");
+        }
+        bound_ptrs_.clear();
+        bound_ptrs_.reserve(specs_.size());
+        for (const KvBufSpec& s : specs_) {
+            alloc_for_draft_ = s.draft;
+            void* p = s.per > 0 ? kv_alloc(s.bytes, s.per) : seq_alloc(s.bytes, "test seq buf");
+            alloc_for_draft_ = false;
+            bound_ptrs_.push_back(p);
+        }
+    }
     void load_geometry() override {}
     void load_layer(int) override {}
     size_t recurrent_floats() const override { return 0; }
@@ -1143,6 +1184,10 @@ protected:
     void route(int, const float*, int32_t, int*, float*, float*) const override {}
     void moe_shared(const Layer&, int, int) override {}
     void save_layer(int, int64_t, uint8_t*) override {}
+
+private:
+    std::vector<KvBufSpec> specs_;
+    std::vector<void*> bound_ptrs_;
 };
 #endif
 
@@ -1181,6 +1226,84 @@ void test_metal_cover_budget_shrink() {
             "room == peak must return held_bytes unchanged");
     require(Engine::compute_metal_cover_shrink_target(4150 * MiB, 500 * MiB, 200 * MiB, 512 * MiB, 0) == 4150 * MiB,
             "room > peak must return held_bytes unchanged");
+
+    // 1b. Engine::compute_metal_cover_sequential_peak() unit invariants (all platforms)
+    {
+        using GrowthItem = Engine::MetalCoverGrowthItem;
+        using SeqPlan = Engine::MetalCoverSequentialPlan;
+
+        const SeqPlan empty = Engine::compute_metal_cover_sequential_peak({});
+        require(empty.peak_bytes == 0 && empty.net_delta_bytes == 0 && empty.transient_freed_bytes == 0,
+                "empty growth list must yield zero plan");
+
+        const SeqPlan no_grow = Engine::compute_metal_cover_sequential_peak({
+            {64 * MiB, 64 * MiB},
+            {64 * MiB, 32 * MiB},
+        });
+        require(no_grow.peak_bytes == 0 && no_grow.net_delta_bytes == 0 && no_grow.transient_freed_bytes == 0,
+                "non-growing buffers must yield zero plan");
+
+        // Single-buffer grow (matches existing MetalCoverBudgetTestEngine 32 KiB -> 64 KiB): peak == new_cap.
+        const SeqPlan single = Engine::compute_metal_cover_sequential_peak({{32 * KiB, 64 * KiB}});
+        require(single.peak_bytes == 64 * KiB && single.net_delta_bytes == 32 * KiB &&
+                    single.transient_freed_bytes == 32 * KiB,
+                "single-buffer grow must have peak == new_cap");
+
+        // Qwen4 11-layer NVFP4 252K -> 256K: 22 K/V planes (70.875 -> 72.000 MiB) + 11 idx_pool (31.500 -> 32.000 MiB).
+        // Pass idx_pool first (worst-case input order) to verify descending-old-capacity ordering minimizes peak.
+        std::vector<GrowthItem> q4_252_to_256_unsorted;
+        for (int i = 0; i < 11; ++i) q4_252_to_256_unsorted.push_back({32256 * KiB, 32768 * KiB});
+        for (int i = 0; i < 22; ++i) q4_252_to_256_unsorted.push_back({72576 * KiB, 73728 * KiB});
+        std::vector<GrowthItem> q4_252_to_256_interleaved;
+        for (int i = 0; i < 11; ++i) {
+            q4_252_to_256_interleaved.push_back({72576 * KiB, 73728 * KiB});
+            q4_252_to_256_interleaved.push_back({72576 * KiB, 73728 * KiB});
+            q4_252_to_256_interleaved.push_back({32256 * KiB, 32768 * KiB});
+        }
+        const size_t q4_all_at_once = 22 * 72 * MiB + 11 * 32 * MiB;  // 1936 MiB
+        const SeqPlan p252 = Engine::compute_metal_cover_sequential_peak(q4_252_to_256_unsorted);
+        const SeqPlan p252_inter = Engine::compute_metal_cover_sequential_peak(q4_252_to_256_interleaved);
+        require(p252.peak_bytes == 97920 * KiB, "252K->256K sequential peak must be 95.625 MiB (vs 1936 MiB sum)");
+        require(p252.net_delta_bytes == 30976 * KiB, "252K->256K net_delta must be 30.25 MiB");
+        require(p252.transient_freed_bytes == 66944 * KiB, "252K->256K transient_freed must be 65.375 MiB");
+        require(p252.transient_freed_bytes < strata::poly::kMetalGrowthMarginBytes,
+                "252K->256K transient_freed must stay below 512 MiB refill threshold");
+        require(p252.peak_bytes * 20 < q4_all_at_once, "252K->256K sequential peak must achieve >20x reduction");
+        require(p252_inter.peak_bytes == p252.peak_bytes && p252_inter.net_delta_bytes == p252.net_delta_bytes &&
+                    p252_inter.transient_freed_bytes == p252.transient_freed_bytes,
+                "sequential plan must be order-independent due to descending old-capacity sorting");
+
+        // Qwen4 11-layer NVFP4 128K -> 256K jump: 22 K/V (36 -> 72 MiB) + 11 idx_pool (16 -> 32 MiB).
+        std::vector<GrowthItem> q4_128_to_256;
+        for (int i = 0; i < 11; ++i) q4_128_to_256.push_back({16 * MiB, 32 * MiB});
+        for (int i = 0; i < 22; ++i) q4_128_to_256.push_back({36 * MiB, 72 * MiB});
+        const SeqPlan p128 = Engine::compute_metal_cover_sequential_peak(q4_128_to_256);
+        require(p128.peak_bytes == 984 * MiB, "128K->256K sequential peak must be 984 MiB");
+        require(p128.peak_bytes < q4_all_at_once, "128K->256K sequential peak must be strictly below sum(new_cap)");
+        require(p128.net_delta_bytes == 968 * MiB, "128K->256K net_delta must be 968 MiB");
+        require(p128.transient_freed_bytes == 16 * MiB, "128K->256K transient_freed must be 16 MiB");
+
+        // Large single-buffer transient peak exceeding 512 MiB refill margin.
+        const SeqPlan huge_single = Engine::compute_metal_cover_sequential_peak({{600 * MiB, 640 * MiB}});
+        require(huge_single.peak_bytes == 640 * MiB && huge_single.net_delta_bytes == 40 * MiB &&
+                    huge_single.transient_freed_bytes == 600 * MiB &&
+                    huge_single.transient_freed_bytes >= strata::poly::kMetalGrowthMarginBytes,
+                "huge single-buffer grow must report >= 512 MiB transient_freed");
+
+        // Overflow guards must throw std::runtime_error.
+        for (const std::vector<GrowthItem>& ovf : {
+                 std::vector<GrowthItem>{{1024, SIZE_MAX - 1024}, {512, 4096}},
+                 std::vector<GrowthItem>{{0, SIZE_MAX / 2 + 1}, {0, SIZE_MAX / 2 + 1}},
+             }) {
+            bool threw_ovf = false;
+            try {
+                (void) Engine::compute_metal_cover_sequential_peak(ovf);
+            } catch (const std::runtime_error&) {
+                threw_ovf = true;
+            }
+            require(threw_ovf, "sequential peak overflow must throw std::runtime_error");
+        }
+    }
 
 #if defined(STRATA_GPU_METAL)
     // 2. Engine::metal_host_avail_for_budget() pending-free credit in both headroom and target budget.
@@ -1308,6 +1431,251 @@ void test_metal_cover_budget_shrink() {
         require(oom.covered() == 4096, "failed metal_cover() must preserve existing kv_rows_");
         require(oom.cache_bytes() == 0, "failed metal_cover() must have exhausted evictable expert cache first");
         require(oom.pending_freed_bytes() == 0, "MetalPendingFreeGuard must restore metal_pending_free_ on KvFull");
+    }
+
+    // 6. Multi-buffer (33 KV + 1 non-growing seq_alloc) sequential metal_cover() on simulated 16 GiB:
+    //    succeeds when headroom lies strictly between sequential peak (4.625 MiB) and all-at-once sum (55 MiB),
+    //    preserves every byte across all buffers, zeroes draft tail, leaves per==0 untouched, and leaks 0 buffers.
+    {
+        using Spec = MetalCoverBudgetTestEngine::KvBufSpec;
+        std::vector<Spec> specs;
+        specs.push_back({4096, 0, false});  // index 0: fixed seq_alloc (per == 0), must never be reallocated
+        for (int i = 0; i < 11; ++i) specs.push_back({16, 1, false});  // 11 smaller idx_pool buffers first
+        for (int i = 0; i < 21; ++i) specs.push_back({32, 1, false});  // 21 larger K/V buffers
+        specs.push_back({32, 1, true});                                // 1 draft K/V buffer (tail must be zeroed)
+
+        MetalCoverBudgetTestEngine seq(specs, /*max_ctx=*/65536);
+        seq.mock_total_ram = uint64_t(16) << 30;
+        const size_t cap16 = seq.test_small_ram_cap();
+        seq.mock_vm = {4000 * MiB, 1000 * MiB, 6000 * MiB, 0, true, 1, 0};
+        seq.mock_host = 6000 * MiB;
+        seq.mock_non_cache_metal = 1000 * MiB;
+        seq.mock_host_extra = 0;
+
+        // First advance to 61440 rows with ample headroom.
+        seq.grow(57345);
+        require(seq.covered() == 61440, "setup grow must reach 61440 rows");
+
+        // Stamp every buffer (all 33 KV buffers + fixed seq buffer) with distinct deterministic bytes.
+        std::vector<size_t> old_caps(seq.buf_count());
+        void* const fixed_ptr_before = seq.buf_ptr(0);
+        for (size_t i = 0; i < seq.buf_count(); ++i) {
+            old_caps[i] = seq.buf_cap(i);
+            uint8_t* hv = static_cast<uint8_t*>(strata::gpu::host_view(seq.buf_ptr(i)));
+            require(hv != nullptr, "host_view of KV buffer before sequential grow");
+            const size_t len = (i == 0) ? 4096u : old_caps[i];
+            for (size_t k = 0; k < len; ++k) hv[k] = static_cast<uint8_t>(((i * 31u + k * 7u + 13u) & 0xFFu));
+        }
+
+        // Now clamp 16 GiB headroom to 10 MiB with NO evictable experts:
+        // 61440 -> 65536 sequential peak = 4.625 MiB <= 10 MiB < 55 MiB old all-at-once sum (previously KvFull!).
+        seq.mock_non_cache_metal = cap16 - 10 * MiB;
+        seq.mock_host_extra = 0;
+        const size_t allocs_before = seq.dev_alloc_count();
+
+        seq.grow(61441);  // grows 61440 -> 65536 rows
+        require(seq.covered() == 65536,
+                "sequential metal_cover() must succeed with 10 MiB headroom (peak 4.625 MiB vs old 55 MiB sum)");
+        require(seq.dev_alloc_count() == allocs_before, "sequential metal_cover() must not leak device allocations");
+        require(seq.buf_ptr(0) == fixed_ptr_before && seq.bound_ptr(0) == fixed_ptr_before,
+                "per==0 seq_alloc buffer must stay untouched across metal_cover()");
+
+        for (size_t i = 0; i < seq.buf_count(); ++i) {
+            require(seq.bound_ptr(i) == seq.buf_ptr(i), "alloc_caches() must rebind every buffer pointer");
+            const uint8_t* hv = static_cast<const uint8_t*>(strata::gpu::host_view(seq.buf_ptr(i)));
+            require(hv != nullptr, "host_view of KV buffer after sequential grow");
+            const size_t check_len = (i == 0) ? 4096u : old_caps[i];
+            for (size_t k = 0; k < check_len; ++k) {
+                require(hv[k] == static_cast<uint8_t>(((i * 31u + k * 7u + 13u) & 0xFFu)),
+                        "sequential migration must preserve every old buffer byte");
+            }
+            if (i == seq.buf_count() - 1) {
+                require(seq.buf_cap(i) > old_caps[i], "draft buffer must have grown");
+                for (size_t k = old_caps[i]; k < seq.buf_cap(i); ++k)
+                    require(hv[k] == 0, "draft buffer newly grown tail must be zeroed");
+            }
+        }
+    }
+
+    // 7. Multi-buffer shrink on simulated 16 GiB does NOT trigger spurious metal_resize_cache(SIZE_MAX)
+    //    double-reload when transient_freed < 512 MiB.
+    {
+        using Spec = MetalCoverBudgetTestEngine::KvBufSpec;
+        std::vector<Spec> specs;
+        for (int i = 0; i < 11; ++i) specs.push_back({16, 1, false});
+        for (int i = 0; i < 22; ++i) specs.push_back({32, 1, false});
+
+        MetalCoverBudgetTestEngine shrink(specs, /*max_ctx=*/65536);
+        shrink.mock_total_ram = uint64_t(16) << 30;
+        const size_t cap16 = shrink.test_small_ram_cap();
+        shrink.mock_vm = {4000 * MiB, 1000 * MiB, 6000 * MiB, 0, true, 1, 0};
+        shrink.mock_host = 6000 * MiB;
+        shrink.mock_non_cache_metal = 1000 * MiB;
+        shrink.grow(57345);  // 61440 rows
+
+        // Attach 2000 MiB expert cache and leave only 2 MiB headroom (< 4.625 MiB sequential peak).
+        shrink.attach_mock_exp(2000 * MiB);
+        shrink.mock_non_cache_metal = cap16 - 2002 * MiB;
+        shrink.mock_host_extra = 0;
+
+        shrink.grow(61441);  // 61440 -> 65536 rows: peak = 4.625 MiB, transient_freed = 1.1875 MiB < 512 MiB
+        require(shrink.covered() == 65536, "multi-buffer shrink grow must reach 65536 rows");
+        require(shrink.resizes == 1 && shrink.resize_limits.size() == 1,
+                "transient_freed < 512 MiB must NOT trigger a spurious refill resize");
+        require(shrink.resize_limits[0] == (2000 * MiB - strata::poly::kMetalShrinkHysteresisBytes),
+                "shrink without overage must respect 512 MiB hysteresis cut");
+        require(shrink.cache_bytes() == (2000 * MiB - strata::poly::kMetalShrinkHysteresisBytes),
+                "cache_bytes must equal single hysteresis shrink target");
+        require(shrink.pending_freed_bytes() == 0, "MetalPendingFreeGuard must restore metal_pending_free_");
+    }
+
+    // 8. Failure rollback & alloc_caches() rebind consistency in sequential metal_cover():
+    //    (a) step-0 failure inside metal_invalidate_graphs() frees the new allocation with zero leaks and
+    //        leaves bufs_ / kv_rows_ completely untouched;
+    //    (b) post-migration failure inside alloc_caches() triggers recovery rebind to live bufs_ pointers,
+    //        leaves kv_rows_ unchanged, preserves all data, and permits a clean retry.
+    {
+        using Spec = MetalCoverBudgetTestEngine::KvBufSpec;
+        std::vector<Spec> specs;
+        for (int i = 0; i < 4; ++i) specs.push_back({16, 1, false});
+        for (int i = 0; i < 4; ++i) specs.push_back({32, 1, i == 3});
+
+        MetalCoverBudgetTestEngine fail(specs, /*max_ctx=*/16384);
+        fail.mock_total_ram = uint64_t(16) << 30;
+        fail.mock_vm = {4000 * MiB, 1000 * MiB, 6000 * MiB, 0, true, 1, 0};
+        fail.mock_host = 6000 * MiB;
+        fail.mock_non_cache_metal = 1000 * MiB;
+
+        std::vector<void*> ptrs_before(fail.buf_count());
+        std::vector<size_t> caps_before(fail.buf_count());
+        for (size_t i = 0; i < fail.buf_count(); ++i) {
+            ptrs_before[i] = fail.buf_ptr(i);
+            caps_before[i] = fail.buf_cap(i);
+            uint8_t* hv = static_cast<uint8_t*>(strata::gpu::host_view(fail.buf_ptr(i)));
+            require(hv != nullptr, "host_view before failure test");
+            for (size_t k = 0; k < caps_before[i]; ++k)
+                hv[k] = static_cast<uint8_t>(((i * 19u + k * 5u + 3u) & 0xFFu));
+        }
+        const size_t allocs_before = fail.dev_alloc_count();
+        const uint64_t bytes_before = fail.dev_alloc_bytes();
+
+        // (a) Step-0 throw inside metal_invalidate_graphs() (via on_drop_recordings).
+        fail.fail_drop_recordings_once = true;
+        bool threw_drop = false;
+        try {
+            fail.grow(4097);
+        } catch (const std::runtime_error&) {
+            threw_drop = true;
+        }
+        require(threw_drop, "injected drop_recordings failure must propagate");
+        require(fail.covered() == 4096, "step-0 failure must leave kv_rows_ unchanged");
+        require(fail.dev_alloc_count() == allocs_before && fail.dev_alloc_bytes() == bytes_before,
+                "step-0 failure must free replacement buffer without leaking device memory");
+        for (size_t i = 0; i < fail.buf_count(); ++i) {
+            require(fail.buf_ptr(i) == ptrs_before[i] && fail.buf_cap(i) == caps_before[i] &&
+                        fail.bound_ptr(i) == ptrs_before[i],
+                    "step-0 failure must leave bufs_ and bound pointers completely unchanged");
+        }
+
+        // (b) Post-migration throw inside alloc_caches(): catch block must rebind live bufs_ pointers.
+        const unsigned calls_before = fail.alloc_caches_calls;
+        fail.fail_alloc_caches_once = true;
+        bool threw_rebind = false;
+        try {
+            fail.grow(4097);
+        } catch (const std::runtime_error&) {
+            threw_rebind = true;
+        }
+        require(threw_rebind, "injected alloc_caches failure must propagate");
+        require(fail.covered() == 4096, "rebind failure must leave kv_rows_ at old value");
+        require(fail.alloc_caches_calls == calls_before + 2,
+                "catch block must run recovery alloc_caches() after migrating buffers");
+        require(fail.dev_alloc_count() == allocs_before, "rebind failure must not leak old or new buffers");
+        for (size_t i = 0; i < fail.buf_count(); ++i) {
+            require(fail.bound_ptr(i) == fail.buf_ptr(i),
+                    "recovery alloc_caches() must rebind every architecture pointer to live bufs_");
+            const uint8_t* hv = static_cast<const uint8_t*>(strata::gpu::host_view(fail.bound_ptr(i)));
+            require(hv != nullptr, "host_view after recovery rebind");
+            for (size_t k = 0; k < caps_before[i]; ++k) {
+                require(hv[k] == static_cast<uint8_t>(((i * 19u + k * 5u + 3u) & 0xFFu)),
+                        "recovery rebind must preserve every byte of 0..old_cap");
+            }
+        }
+
+        // Subsequent retry of the same grow(4097) sees all capacities already >= target and completes cleanly.
+        fail.grow(4097);
+        require(fail.covered() == 8192, "retry after recovery rebind must advance kv_rows_ cleanly");
+        require(fail.dev_alloc_count() == allocs_before, "retry must not leak device allocations");
+    }
+
+    // 9. Post-migration refill branch (transient_freed >= kMetalGrowthMarginBytes) is strictly grow-only:
+    //    (a) when XNU has faulted the newly-copied KV pages while lagging on frees, refill_target < held
+    //        and metal_cover() must NOT trigger a spurious second shrink;
+    //    (b) when XNU has reclaimed the net freed bytes, grow-only refill grows cache_bytes() back cleanly.
+    {
+        using Spec = MetalCoverBudgetTestEngine::KvBufSpec;
+        // Single buffer: 132 KiB/row, max_ctx=4097 -> 4096 rows = 528 MiB -> 4097 rows = 528 MiB + 132 KiB.
+        // peak = 528 MiB + 132 KiB, net_delta = 132 KiB, transient_freed = 528 MiB >= 512 MiB.
+        constexpr size_t kRowBytes = 132 * KiB;
+        constexpr size_t kOldCap = 4096 * kRowBytes;  // 528 MiB
+        constexpr size_t kPeak = 4097 * kRowBytes;    // 528 MiB + 132 KiB
+        const std::vector<Spec> specs = {{kRowBytes, 1, false}};
+
+        // (a) XNU charges the newly-faulted KV copy pages while lagging on frees -> NO second shrink.
+        {
+            MetalCoverBudgetTestEngine lag(specs, /*max_ctx=*/4097);
+            lag.mock_total_ram = uint64_t(16) << 30;
+            lag.mock_vm = {4000 * MiB, 1000 * MiB, 1536 * MiB, 0, true, 2, 0};
+            lag.mock_host = 1536 * MiB;  // exact 16 GiB host reserve -> room == 0
+            lag.attach_mock_exp(2000 * MiB);
+            lag.mock_non_cache_metal = 2000 * MiB;
+            lag.mock_host_extra = 0;
+
+            lag.on_drop_recordings_cb = [&]() {
+                // Newly-copied KV pages (kPeak) faulted in XNU while expert + old-KV frees still lag.
+                lag.mock_host = 1536 * MiB - kPeak;
+                lag.mock_vm.reclaimable_bytes = 1536 * MiB - kPeak;
+                lag.mock_vm.wired_bytes = 4000 * MiB + kPeak;
+            };
+
+            lag.grow(4097);
+            require(lag.covered() == 4097, "transient_freed >= 512 MiB lag case must grow to 4097 rows");
+            require(lag.resizes == 1 && lag.resize_limits.size() == 1,
+                    "lagging XNU after KV copy page-faults must NOT trigger a spurious second shrink");
+            require(lag.resize_limits[0] == (2000 * MiB - kPeak) && lag.cache_bytes() == (2000 * MiB - kPeak),
+                    "cache_bytes must stay at initial shrink target without second shrink");
+            require(lag.pending_freed_bytes() == 0, "MetalPendingFreeGuard must restore metal_pending_free_");
+        }
+
+        // (b) XNU has caught up and reclaimed the net freed bytes (+528 MiB) -> grow-only refill grows cache back.
+        {
+            MetalCoverBudgetTestEngine refill(specs, /*max_ctx=*/4097);
+            refill.mock_total_ram = uint64_t(16) << 30;
+            refill.mock_vm = {4000 * MiB, 1000 * MiB, 1536 * MiB, 0, true, 2, 0};
+            refill.mock_host = 1536 * MiB;  // room == 0
+            refill.attach_mock_exp(2000 * MiB);
+            refill.mock_non_cache_metal = 2000 * MiB;
+            refill.mock_host_extra = 0;
+
+            refill.on_drop_recordings_cb = [&]() {
+                // XNU reclaimed the net freed bytes (cache_freed - net_delta = kOldCap = 528 MiB).
+                refill.mock_host = 1536 * MiB + kOldCap;
+                refill.mock_vm.reclaimable_bytes = 1536 * MiB + kOldCap;
+                refill.mock_vm.wired_bytes = 4000 * MiB - kOldCap;
+            };
+
+            refill.grow(4097);
+            const size_t shrunk_to = 2000 * MiB - kPeak;
+            const size_t expected_refill = (2000 * MiB - kRowBytes) - strata::poly::kMetalRefillCushionBytes;
+            require(refill.covered() == 4097, "transient_freed >= 512 MiB refill case must grow to 4097 rows");
+            require(refill.resizes == 2 && refill.resize_limits.size() == 2,
+                    "caught-up XNU with transient_freed >= 512 MiB must perform grow-only refill");
+            require(refill.resize_limits[0] == shrunk_to, "1st resize must shrink to budget_target - peak");
+            require(refill.resize_limits[1] == expected_refill && refill.resize_limits[1] > shrunk_to,
+                    "2nd resize must grow cache to expected cushion-damped refill target");
+            require(refill.cache_bytes() == expected_refill, "cache_bytes must reflect grow-only refill");
+            require(refill.pending_freed_bytes() == 0, "MetalPendingFreeGuard must restore metal_pending_free_");
+        }
     }
 #endif
 
