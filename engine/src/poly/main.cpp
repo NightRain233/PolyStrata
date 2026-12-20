@@ -1292,6 +1292,31 @@ struct Session {
         const int prefill_scope_n = (int) std::min<int64_t>(prefill_total, INT_MAX);
         Engine::PrefillScope prefill_scope(engine, prefill_scope_n);
         if (!pictures_any && co_read.empty()) engine.set_prompt_end_hint(n);
+        if (!stop.load() && n > engine.pos() && n <= engine.max_context()) {
+            struct CacheSyncGuard {
+                Session& s;
+                const std::function<void()>* on_change;
+                int had;
+                ~CacheSyncGuard() {
+                    try {
+                        if (s.engine.cached_experts() != had) {
+                            s.sync_policy_all_cached();
+                            if (on_change && *on_change) (*on_change)();
+                        }
+                    } catch (...) {
+                    }
+                }
+            } cache_sync_guard{*this, on_cache_change, engine.cached_experts()};
+            engine.prepare_prompt_kv(n);
+        }
+        const auto finish_read = [&](bool allow_refill) {
+            const int had = engine.cached_experts();
+            engine.end_read(allow_refill);
+            if (engine.cached_experts() != had) {
+                sync_policy_all_cached();
+                if (on_cache_change && *on_cache_change) (*on_cache_change)();
+            }
+        };
         for (int64_t i = r.resume; i < n;) {
             if (stop.load()) {
                 r.finish = "cancel";
@@ -1348,7 +1373,7 @@ struct Session {
                     co_done = engine.read(ids.data() + i, 0, nullptr, 0, nullptr, co_read.data(), (int) co_read.size());
                     co_read.clear();
                 }
-                if (last) engine.end_read();   // the last token, as the answer's, with the whole expert cache
+                if (last) finish_read(/*allow_refill=*/true);   // the last token, as the answer's, with the whole expert cache
                 engine.eval(ids.data() + i, (int) m, last && !prefill_only);
             }
             kept.read(ids.data() + i, m);
@@ -1375,7 +1400,7 @@ struct Session {
                 break;
             }
         }
-        engine.end_read();
+        finish_read(/*allow_refill=*/std::strcmp(r.finish, "cancel") != 0 && !stop.load());
         kept.prompt_was(n);
         r.prompt_ms = ms_since(t0);
         if (std::strcmp(r.finish, "cancel") == 0) return r;
@@ -6311,10 +6336,14 @@ int serve(Session& ss) {
             seq0_lost = false;
             // the engine's state is unknown now: the conversation it was reading is lost
             ss.kept.drop();
-            try { engine.end_read(); } catch (const std::exception& ce) {
+            try { engine.end_read(/*allow_refill=*/false); } catch (const std::exception& ce) {
                 if (is_fatal_gpu_exception(ce)) exit_poly_fatal_gpu(ce.what());
             }
             try { engine.reset(); } catch (const std::exception& ce) {
+                if (is_fatal_gpu_exception(ce)) exit_poly_fatal_gpu(ce.what());
+            }
+            ss.sync_policy_all_cached();
+            try { maybe_emit_cache(); } catch (const std::exception& ce) {
                 if (is_fatal_gpu_exception(ce)) exit_poly_fatal_gpu(ce.what());
             }
             std::printf("ERR %s\n", e.what());

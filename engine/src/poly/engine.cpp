@@ -4729,6 +4729,17 @@ void Engine::cover_pages(int64_t end) {
     cover(end);
 }
 
+void Engine::prepare_prompt_kv(int64_t end) {
+#if defined(STRATA_GPU_METAL)
+    if (!opt_.metal_balanced || !opt_.kv_grow) return;
+    if (end <= 0 || end <= kv_rows_ || end > opt_.max_context) return;
+    OnCard here(device_, split_);
+    cover_pages(end);
+#else
+    (void) end;
+#endif
+}
+
 // --kv-block-stage-above reads a prompt with the whole attention cache in VRAM.  Where the card cannot map more of it, the cache is
 // cut here (the rows read so far go to the pinned RAM) and the rest of the prompt is read through the ring and the block cache:
 // slower, but a prompt as long as the pinned RAM holds is read.  A call starts here, so every row before pos_ is complete.
@@ -9583,7 +9594,7 @@ void Engine::narrow_stage() {
     }
 }
 
-void Engine::end_read() {
+void Engine::end_read(bool allow_refill) {
     full_graph_synced_ = false;
     OnCard here(device_, split_);
     on_end_read();
@@ -9593,10 +9604,79 @@ void Engine::end_read() {
         (h_res_buf_.ptr != nullptr || agg_rows_ > 0 || agg_cpu_rows_ > 0 || metal_dq_cache_used_) &&
         (metal_small_ram_cap() != SIZE_MAX || !all_cached())) {
         if (st_) sync_st("metal end_read");
+        const bool can_refill =
+            allow_refill && opt_.gpu_experts && n_moe_ > 0 && expert_cap_ < 0 && !freeze_experts_ && !all_cached();
+        MetalPendingFreeSnapshot end_free_snap{};
+        size_t before_alloc = 0;
+        if (can_refill) {
+            end_free_snap.pre_file_backed = metal_host_available();
+            end_free_snap.pre_vm = metal_vm_stats();
+            before_alloc = metal_current_allocated_bytes();
+        }
         free_h_res();
         free_agg_buffers();
         if (metal_dq_cache_used_) dq_cache_free(st_);
         metal_dq_cache_used_ = false;
+        if (can_refill) {
+            const size_t after_alloc = metal_current_allocated_bytes();
+            const size_t freed_prompt = before_alloc > after_alloc ? before_alloc - after_alloc : 0;
+            constexpr size_t kMetalEndReadRefillMinFreed = size_t(64) << 20;
+            constexpr size_t kMetalEndReadRefillMinGrow = size_t(32) << 20;
+            if (freed_prompt >= kMetalEndReadRefillMinFreed) {
+                const MetalVmStats post_vm = metal_vm_stats();
+                const uint32_t post_pressure = metal_effective_pressure(post_vm.pressure_level, post_vm.valid);
+                const bool swap_growing = metal_swap_is_growing_calc(
+                    post_vm, metal_swap_prev_bytes_, metal_swap_low_bytes_, metal_swapout_window_base_bytes_);
+                if (post_pressure < kMetalVmPressureCritical && !swap_growing) {
+                    end_free_snap.freed_bytes = freed_prompt;
+                    const size_t before_bytes = metal_cache_bytes_;
+                    const int before_exp = cached_;
+                    const size_t before_slabs = metal_slabs_.size();
+                    const Clock::time_point t0 = Clock::now();
+                    size_t target_used = 0;
+                    try {
+                        MetalPendingFreeGuard end_free_guard(metal_pending_free_, end_free_snap);
+                        const size_t held = metal_cache_bytes_;
+                        size_t target = metal_compute_target_cache_bytes(/*for_runtime_mind=*/false);
+                        const size_t small_cap = metal_small_ram_cap();
+                        const size_t host_reserve = metal_effective_host_reserve(
+                            metal_host_reserve(), metal_external_reserve_bytes(), small_cap,
+                            /*for_runtime_mind=*/false);
+                        const bool pre_below_reserve =
+                            end_free_snap.pre_file_backed &&
+                            (*end_free_snap.pre_file_backed < host_reserve) &&
+                            (held < host_reserve - *end_free_snap.pre_file_backed);
+                        if (metal_cache_limit_ == SIZE_MAX && target > held && target <= (size_t(512) << 20) &&
+                            (held == 0 || pre_below_reserve)) {
+                            target = std::max(held, target > kMetalRefillCushion ? target - kMetalRefillCushion : 0);
+                        }
+                        const size_t max_reclaim =
+                            held > SIZE_MAX - freed_prompt ? SIZE_MAX : held + freed_prompt;
+                        target = std::min(target, max_reclaim);
+                        if (target > held && (target - held) >= kMetalEndReadRefillMinGrow) {
+                            target_used = target;
+                            metal_resize_cache(target);
+                        }
+                    } catch (const std::exception& e) {
+                        std::fprintf(stderr, "strata-poly: Metal expert cache end_read refill skipped: %s\n",
+                                     e.what());
+                    }
+                    const bool grew = (metal_cache_bytes_ > before_bytes || cached_ > before_exp);
+                    if (grew) {
+                        const uint64_t now_ms = metal_now_ms();
+                        metal_last_grow_ms_ = now_ms;
+                        metal_last_mid_poll_ms_ = now_ms;
+                        metal_refresh_vm_baseline();
+                        std::fprintf(
+                            stderr,
+                            "strata-poly: Metal cache grow %d -> %d experts (%zu -> %zu slabs, %.2f GiB) "
+                            "in %.1f ms [reason=end-read-reclaim freed=%zu held=%zu target=%zu]\n",
+                            before_exp, cached_, before_slabs, metal_slabs_.size(), cached_gib(),
+                            ms_since(t0), freed_prompt >> 20, before_bytes >> 20, target_used >> 20);
+                    }
+                }
+            }
+        }
     } else if (agg_work_ != nullptr) {
         if (st_) sync_st("end_read agg_work");
         free_agg_work();
@@ -9694,7 +9774,7 @@ void Engine::end_read() {
         } else if (exp_ && unmapped_any) {
             held_is_budget();
         }
-        if (next_) next_->end_read();
+        if (next_) next_->end_read(allow_refill);
         return;
     }
 #endif
@@ -9705,7 +9785,7 @@ void Engine::end_read() {
     if (carry_lent_ || carry_cut_ > 0) carry_give();
     prompt_cut_ += extra_cut;
     if (prompt_lends_) lend_prompt();
-    if (next_) next_->end_read();
+    if (next_) next_->end_read(allow_refill);
 }
 
 // ROCm on Linux lends nothing (vmm_unmap() gives VRAM back only with its addresses), so the staging buffer is a

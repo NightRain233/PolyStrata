@@ -610,9 +610,13 @@ public:
     bool co_reads() const { return !next_ && !split_ && read_rows_ > rows_ && reads_by_layer(); }
     bool read(const int32_t* tokens, int n, const Mark* marks = nullptr, int n_marks = 0,
               const std::function<bool(int, int)>* turn = nullptr, const CoRead* co = nullptr, int n_co = 0);
+    /// Pre-grow the bound sequence's attention caches once for a prompt reaching `end` rows before a multi-chunk
+    /// read() loop (Metal balanced + kv_grow only; no-op elsewhere or when `end` is out of range or already covered).
+    void prepare_prompt_kv(int64_t end);
     /// The prompt's reads are done: the expert cache takes back what Options::stage_read_mib lent the staging
-    /// buffer.  window() and step() do it too, if the caller has not.
-    void end_read();
+    /// buffer.  window() and step() do it too, if the caller has not.  Pass allow_refill=false on paths about to
+    /// yield or reset (e.g. BYIELD / error cleanup) so Metal skips reloading expert slabs from disk.
+    void end_read(bool allow_refill = true);
     /// Synchronize the compute stream across this card and any later layer-split stages.
     void sync_stream(const char* what = "sync");
     bool stage_fit() const {

@@ -1096,6 +1096,46 @@ public:
     void* bound_ptr(size_t i) const { return bound_ptrs_[i]; }
     size_t dev_alloc_count() const { return dev_allocs_.size(); }
     uint64_t dev_alloc_bytes() const { return dev_alloc_bytes_; }
+    void set_metal_kv_opts(bool balanced, bool kv_grow) {
+        opt_.metal_balanced = balanced;
+        opt_.kv_grow = kv_grow;
+    }
+    void set_frozen(bool f) { freeze_experts_ = f; }
+    void set_all_cached_mock(bool all) {
+        cached_ = all ? n_moe_ * n_expert_ : (n_moe_ * n_expert_ > 0 ? 1 : 0);
+    }
+    void clear_mock_exp_ptr() {
+        exp_ = nullptr;
+        metal_cache_bytes_ = 0;
+        cached_ = 0;
+    }
+    void attach_mock_prompt_h_res(size_t tracked_bytes, bool pinned = true) {
+        free_h_res();
+        if (pinned) {
+            void* p = nullptr;
+            require(cudaMallocHost(&p, 64) == cudaSuccess && p != nullptr, "mock pinned h_res cudaMallocHost failed");
+            h_res_buf_.ptr = static_cast<float*>(p);
+        } else {
+            h_res_buf_.ptr = static_cast<float*>(std::malloc(64));
+            require(h_res_buf_.ptr != nullptr, "mock pageable h_res malloc failed");
+        }
+        h_res_buf_.rows = 8192;
+        h_res_buf_.pinned = pinned;
+        h_res_buf_.bytes = tracked_bytes;
+    }
+    bool has_h_res() const { return h_res_buf_.ptr != nullptr; }
+    uint64_t last_grow_ms() const { return metal_last_grow_ms_; }
+    uint64_t last_mid_poll_ms() const { return metal_last_mid_poll_ms_; }
+    void set_swap_baseline(uint64_t prev_swap, uint64_t low_swap, uint64_t swapout_win_base) {
+        metal_swap_prev_bytes_ = prev_swap;
+        metal_swap_low_bytes_ = low_swap;
+        metal_swapout_prev_bytes_ = swapout_win_base;
+        metal_swapout_window_base_bytes_ = swapout_win_base;
+    }
+    uint64_t swap_prev_bytes() const { return metal_swap_prev_bytes_; }
+    uint64_t swapout_window_base_bytes() const { return metal_swapout_window_base_bytes_; }
+    void add_mock_cache_bytes(size_t delta) { metal_cache_bytes_ += delta; }
+    bool mock_resize_noop = false;
 
     size_t run_fit_metal_stage_case(uint64_t ram_bytes, int n_exp, int n_cached, size_t step, size_t down,
                                     bool ring_on, size_t stage_min, size_t fit_cap) {
@@ -1138,13 +1178,15 @@ protected:
         return mock_small_host ? mock_small_host : mock_host;
     }
     uint64_t metal_host_total_bytes() const override { return mock_total_ram; }
-    size_t metal_current_allocated_bytes() const override { return mock_non_cache_metal + metal_cache_bytes_; }
+    size_t metal_current_allocated_bytes() const override {
+        return mock_non_cache_metal + metal_cache_bytes_ + (h_res_buf_.pinned ? h_res_buf_.bytes : 0);
+    }
     size_t host_extra_bytes() const override { return mock_host_extra; }
     void metal_resize_cache(size_t limit) override {
         ++resizes;
         last_resize_limit = limit;
         resize_limits.push_back(limit);
-        if (limit != SIZE_MAX) metal_cache_bytes_ = limit;
+        if (!mock_resize_noop && limit != SIZE_MAX) metal_cache_bytes_ = limit;
         if (on_resize) on_resize(limit);
     }
     void on_drop_recordings() override {
@@ -1682,6 +1724,428 @@ void test_metal_cover_budget_shrink() {
     std::printf("  [PASS] test_metal_cover_budget_shrink\n");
 }
 
+void test_metal_prepare_prompt_kv() {
+#if defined(STRATA_GPU_METAL)
+    constexpr size_t MiB = size_t(1) << 20;
+
+    // 1. Out-of-range / already-covered hints are defensive no-ops and never throw.
+    {
+        MetalCoverBudgetTestEngine eng;
+        eng.mock_total_ram = uint64_t(16) << 30;
+        eng.mock_vm = {4000 * MiB, 1000 * MiB, 8000 * MiB, 0, true, 1, 0};
+        eng.mock_host = 8000 * MiB;
+        require(eng.covered() == 4096, "initial cover(1) must cover 4096 rows");
+
+        eng.prepare_prompt_kv(-1);
+        eng.prepare_prompt_kv(0);
+        eng.prepare_prompt_kv(1024);
+        eng.prepare_prompt_kv(4096);
+        eng.prepare_prompt_kv(eng.max_context() + 1);
+        require(eng.covered() == 4096, "non-positive, already-covered, and > max_context hints must be no-ops");
+        require(eng.resizes == 0, "no-op prepare_prompt_kv() must not resize expert cache");
+
+        // Disabled metal_balanced or kv_grow -> no-op.
+        eng.set_metal_kv_opts(/*balanced=*/false, /*kv_grow=*/true);
+        eng.prepare_prompt_kv(12000);
+        require(eng.covered() == 4096, "prepare_prompt_kv() must no-op when metal_balanced is false");
+        eng.set_metal_kv_opts(/*balanced=*/true, /*kv_grow=*/false);
+        eng.prepare_prompt_kv(12000);
+        require(eng.covered() == 4096, "prepare_prompt_kv() must no-op when kv_grow is false");
+        eng.set_metal_kv_opts(/*balanced=*/true, /*kv_grow=*/true);
+
+        // 2. Single-shot growth to kv_rows_for(end); subsequent chunk covers become no-ops.
+        eng.prepare_prompt_kv(12000);
+        require(eng.covered() == 16384, "prepare_prompt_kv(12000) must grow directly to kv_rows_for(12000)=16384");
+        eng.grow(8192);
+        eng.grow(12000);
+        eng.prepare_prompt_kv(12000);
+        eng.prepare_prompt_kv(16384);
+        require(eng.covered() == 16384, "subsequent chunk cover() / prepare_prompt_kv() must stay at 16384");
+    }
+
+    // 3. Single-shot growth under 16 GiB budget shrinks expert cache at most once before chunk loop.
+    {
+        MetalCoverBudgetTestEngine cov;
+        cov.mock_total_ram = uint64_t(16) << 30;
+        cov.mock_vm = {7500 * MiB, 3500 * MiB, 1500 * MiB, 0, true, 2, 0};
+        cov.mock_host = 1500 * MiB;
+        const size_t cap16 = cov.test_small_ram_cap();
+        cov.attach_mock_exp(4150 * MiB);
+        cov.mock_non_cache_metal = 3200 * MiB;
+        cov.mock_host_extra = cap16 - (3200 * MiB + 3506 * MiB);
+
+        cov.prepare_prompt_kv(16384);
+        require(cov.covered() == 16384, "single-shot prepare_prompt_kv(16384) must cover full prompt");
+        require(cov.resizes == 1, "single-shot prepare_prompt_kv(16384) must shrink expert cache only once");
+        // Multi-chunk loop afterwards must trigger 0 additional covers or resizes.
+        cov.grow(8192);
+        cov.grow(12288);
+        cov.grow(16384);
+        require(cov.resizes == 1, "subsequent prompt chunks after prepare_prompt_kv() must trigger 0 resizes");
+        require(cov.pending_freed_bytes() == 0, "prepare_prompt_kv() must leave pending_free cleared");
+    }
+#endif
+    std::printf("  [PASS] test_metal_prepare_prompt_kv\n");
+}
+
+void test_metal_end_read_reclaim() {
+#if defined(STRATA_GPU_METAL)
+    constexpr size_t MiB = size_t(1) << 20;
+    constexpr size_t kPromptFreed = 492 * MiB;
+    constexpr size_t kHeld = 2360 * MiB;
+    constexpr size_t kBaseMetal = 4500 * MiB;
+
+    // 1. 16 GiB prompt-buffer reclamation with lagging XNU counters + idempotency on 2nd end_read().
+    {
+        MetalCoverBudgetTestEngine eng;
+        eng.mock_total_ram = uint64_t(16) << 30;
+        const size_t cap16 = eng.test_small_ram_cap();
+        // Stale XNU counters: without 492 MiB pending-free credit, host_target = 1500 + 2360 - 1536 = 2324 MiB < 2360 MiB.
+        // With 492 MiB pending-free credit, eff_avail = 1992 MiB -> host_target = 2816 MiB, cap_target = 2852 MiB,
+        // minus kMetalRefillCushionBytes (256 MiB) -> target = 2560 MiB (+200 MiB grow).
+        eng.mock_vm = {7500 * MiB, 3500 * MiB, 1500 * MiB, 0, true, 2, 0};
+        eng.mock_host = 1500 * MiB;
+        eng.attach_mock_exp(kHeld);
+        eng.mock_non_cache_metal = kBaseMetal;
+        eng.mock_host_extra = cap16 - (kBaseMetal + kPromptFreed + kHeld);
+        eng.attach_mock_prompt_h_res(kPromptFreed);
+
+        size_t observed_pending = 0;
+        eng.on_resize = [&](size_t) { observed_pending = eng.pending_freed_bytes(); };
+
+        eng.end_read();
+        const size_t expected_target = (1500 + 492 + 2360 - 1536) * MiB - strata::poly::kMetalRefillCushionBytes;
+        require(!eng.has_h_res(), "end_read() must free prompt h_res_buf_");
+        require(eng.resizes == 1, "end_read() must invoke metal_resize_cache() once after freeing >= 64 MiB");
+        require(observed_pending == kPromptFreed,
+                "MetalPendingFreeGuard must credit exact freed prompt bytes during end_read() resize");
+        require(eng.last_resize_limit == expected_target && eng.cache_bytes() == expected_target,
+                "end_read() must grow cache to exact pending-free-credited target");
+        require(eng.pending_freed_bytes() == 0, "MetalPendingFreeGuard must restore metal_pending_free_ to 0");
+        require(eng.last_grow_ms() == eng.mock_now_ms, "end_read() refill must stamp metal_last_grow_ms_");
+        require(eng.last_mid_poll_ms() == eng.mock_now_ms,
+                "end_read() refill must stamp metal_last_mid_poll_ms_ to let XNU reclaim retired buffers");
+
+        // 2nd end_read() (simulating main.cpp before last token + after prompt loop) must be a no-op.
+        eng.end_read();
+        require(eng.resizes == 1, "2nd end_read() must be idempotent and not call metal_resize_cache()");
+        require(eng.cache_bytes() == expected_target, "2nd end_read() must preserve cache_bytes");
+        require(eng.pending_freed_bytes() == 0, "2nd end_read() must leave metal_pending_free_ at 0");
+    }
+
+    // 2. freeze_experts_ == true: frees prompt buffers without resizing expert cache.
+    {
+        MetalCoverBudgetTestEngine eng;
+        eng.mock_total_ram = uint64_t(16) << 30;
+        const size_t cap16 = eng.test_small_ram_cap();
+        eng.mock_vm = {7500 * MiB, 3500 * MiB, 1500 * MiB, 0, true, 2, 0};
+        eng.mock_host = 1500 * MiB;
+        eng.attach_mock_exp(kHeld);
+        eng.set_frozen(true);
+        eng.mock_non_cache_metal = kBaseMetal;
+        eng.mock_host_extra = cap16 - (kBaseMetal + kPromptFreed + kHeld);
+        eng.attach_mock_prompt_h_res(kPromptFreed);
+
+        eng.end_read();
+        require(!eng.has_h_res(), "frozen end_read() must still free prompt buffers");
+        require(eng.resizes == 0 && eng.cache_bytes() == kHeld,
+                "frozen end_read() must never call metal_resize_cache()");
+        require(eng.pending_freed_bytes() == 0, "frozen end_read() must leave metal_pending_free_ at 0");
+    }
+
+    // 3. all_cached() == true: frees prompt buffers without resizing expert cache.
+    {
+        MetalCoverBudgetTestEngine eng;
+        eng.mock_total_ram = uint64_t(16) << 30;
+        const size_t cap16 = eng.test_small_ram_cap();
+        eng.mock_vm = {7500 * MiB, 3500 * MiB, 1500 * MiB, 0, true, 2, 0};
+        eng.mock_host = 1500 * MiB;
+        eng.attach_mock_exp(kHeld);
+        eng.set_all_cached_mock(true);
+        eng.mock_non_cache_metal = kBaseMetal;
+        eng.mock_host_extra = cap16 - (kBaseMetal + kPromptFreed + kHeld);
+        eng.attach_mock_prompt_h_res(kPromptFreed);
+
+        eng.end_read();
+        require(!eng.has_h_res(), "all_cached end_read() must still free prompt buffers on small-RAM Mac");
+        require(eng.resizes == 0 && eng.cache_bytes() == kHeld,
+                "all_cached end_read() must never call metal_resize_cache()");
+    }
+
+    // 4. XNU CRITICAL pressure: frees prompt buffers without shrinking or growing expert cache.
+    {
+        MetalCoverBudgetTestEngine eng;
+        eng.mock_total_ram = uint64_t(16) << 30;
+        const size_t cap16 = eng.test_small_ram_cap();
+        eng.mock_vm = {6000 * MiB, 2000 * MiB, 5000 * MiB, 0, true, strata::poly::kMetalVmPressureCritical, 0};
+        eng.mock_host = 5000 * MiB;
+        eng.attach_mock_exp(kHeld);
+        eng.mock_non_cache_metal = kBaseMetal;
+        eng.mock_host_extra = cap16 - (kBaseMetal + kPromptFreed + kHeld);
+        eng.attach_mock_prompt_h_res(kPromptFreed);
+
+        eng.end_read();
+        require(!eng.has_h_res(), "CRITICAL pressure end_read() must still free prompt buffers");
+        require(eng.resizes == 0 && eng.cache_bytes() == kHeld,
+                "CRITICAL pressure end_read() must not grow or shrink expert cache");
+        require(eng.pending_freed_bytes() == 0, "CRITICAL pressure end_read() must leave metal_pending_free_ at 0");
+    }
+
+    // 5. External pressure lowers target < held: end_read() frees prompt buffers without shrinking.
+    {
+        MetalCoverBudgetTestEngine eng;
+        eng.mock_total_ram = uint64_t(16) << 30;
+        const size_t cap16 = eng.test_small_ram_cap();
+        eng.mock_vm = {7500 * MiB, 3500 * MiB, 1000 * MiB, 0, true, 2, 0};
+        eng.mock_host = 1000 * MiB; // even with +492 MiB pending free: 1492 + 2360 - 1536 = 2316 MiB < 2360 MiB
+        eng.attach_mock_exp(kHeld);
+        eng.mock_non_cache_metal = kBaseMetal;
+        eng.mock_host_extra = cap16 - (kBaseMetal + kPromptFreed + kHeld);
+        eng.attach_mock_prompt_h_res(kPromptFreed);
+
+        eng.end_read();
+        require(!eng.has_h_res(), "tight-host end_read() must still free prompt buffers");
+        require(eng.resizes == 0 && eng.cache_bytes() == kHeld,
+                "end_read() must never shrink expert cache when target < held");
+        require(eng.pending_freed_bytes() == 0, "tight-host end_read() must restore metal_pending_free_ to 0");
+    }
+
+    // 6. Freed prompt buffer below 64 MiB threshold: frees buffer without triggering resize churn.
+    {
+        MetalCoverBudgetTestEngine eng;
+        eng.mock_total_ram = uint64_t(16) << 30;
+        eng.mock_vm = {4000 * MiB, 1000 * MiB, 6000 * MiB, 0, true, 1, 0};
+        eng.mock_host = 6000 * MiB;
+        eng.attach_mock_exp(kHeld);
+        eng.mock_non_cache_metal = 2000 * MiB;
+        eng.mock_host_extra = 0;
+        eng.attach_mock_prompt_h_res(32 * MiB);
+
+        eng.end_read();
+        require(!eng.has_h_res(), "small-buffer end_read() must still free prompt buffers");
+        require(eng.resizes == 0 && eng.cache_bytes() == kHeld,
+                "freed_prompt < 64 MiB must not trigger end_read() cache resize");
+    }
+
+    // 7a. Cache shrunk all the way to 0 slabs (exp_ == nullptr): regrows with kMetalRefillCushionBytes cliff guard.
+    {
+        MetalCoverBudgetTestEngine eng;
+        eng.mock_total_ram = uint64_t(16) << 30;
+        const size_t cap16 = eng.test_small_ram_cap();
+        eng.mock_vm = {7500 * MiB, 3500 * MiB, 1500 * MiB, 0, true, 2, 0};
+        eng.mock_host = 1500 * MiB; // below 1536 MiB reserve; +492 MiB -> 456 MiB raw, minus 256 MiB cushion -> 200 MiB
+        eng.attach_mock_exp(0);
+        eng.clear_mock_exp_ptr();
+        eng.mock_non_cache_metal = 5500 * MiB;
+        eng.mock_host_extra = cap16 - (5500 * MiB + kPromptFreed);
+        eng.attach_mock_prompt_h_res(kPromptFreed);
+
+        eng.end_read();
+        const size_t expected_zero_target = (1500 + 492 - 1536) * MiB - strata::poly::kMetalRefillCushionBytes;
+        require(!eng.has_h_res(), "zero-cache end_read() must free prompt buffers");
+        require(eng.resizes == 1 && eng.cache_bytes() == expected_zero_target,
+                "zero-cache end_read() must regrow with kMetalRefillCushionBytes cliff margin");
+        require(eng.last_mid_poll_ms() == eng.mock_now_ms,
+                "zero-cache end_read() regrow must stamp metal_last_mid_poll_ms_");
+        require(eng.pending_freed_bytes() == 0, "zero-cache end_read() must restore metal_pending_free_ to 0");
+    }
+
+    // 7b. Cliff-edge held == 0 with pre_file_backed far below host_reserve: cushion leaves < 32 MiB -> skips regrow.
+    {
+        MetalCoverBudgetTestEngine eng;
+        eng.mock_total_ram = uint64_t(16) << 30;
+        const size_t cap16 = eng.test_small_ram_cap();
+        eng.mock_vm = {7500 * MiB, 3500 * MiB, 1300 * MiB, 0, true, 2, 0};
+        eng.mock_host = 1300 * MiB; // +492 MiB -> 1792 - 1536 = 256 MiB raw, minus 256 MiB cushion = 0 < 32 MiB
+        eng.attach_mock_exp(0);
+        eng.clear_mock_exp_ptr();
+        eng.mock_non_cache_metal = 5500 * MiB;
+        eng.mock_host_extra = cap16 - (5500 * MiB + kPromptFreed);
+        eng.attach_mock_prompt_h_res(kPromptFreed);
+
+        eng.end_read();
+        require(!eng.has_h_res(), "cliff-edge zero-cache end_read() must still free prompt buffers");
+        require(eng.resizes == 0 && eng.cache_bytes() == 0,
+                "cliff-edge zero-cache end_read() must skip regrow to avoid emergency_zero flip-flop");
+    }
+
+    // 8. Pageable h_res_buf_ fallback (pinned == false): freed_prompt == 0 Metal bytes -> frees buffer without refill.
+    {
+        MetalCoverBudgetTestEngine eng;
+        eng.mock_total_ram = uint64_t(16) << 30;
+        eng.mock_vm = {4000 * MiB, 1000 * MiB, 6000 * MiB, 0, true, 1, 0};
+        eng.mock_host = 6000 * MiB;
+        eng.attach_mock_exp(kHeld);
+        eng.mock_non_cache_metal = 2000 * MiB;
+        eng.mock_host_extra = 0;
+        eng.attach_mock_prompt_h_res(kPromptFreed, /*pinned=*/false);
+
+        eng.end_read();
+        require(!eng.has_h_res(), "pageable h_res_buf_ end_read() must free buffer");
+        require(eng.resizes == 0 && eng.cache_bytes() == kHeld,
+                "pageable h_res_buf_ releases 0 Metal bytes and must not trigger Metal refill");
+    }
+
+    // 9. Target clamped strictly to held + freed_prompt even when unrelated headroom is much larger.
+    {
+        MetalCoverBudgetTestEngine eng;
+        eng.mock_total_ram = uint64_t(16) << 30;
+        eng.mock_vm = {4000 * MiB, 1000 * MiB, 6000 * MiB, 0, true, 1, 0};
+        eng.mock_host = 6000 * MiB;
+        const size_t small_held = 1000 * MiB;
+        const size_t freed_200 = 200 * MiB;
+        eng.attach_mock_exp(small_held);
+        eng.mock_non_cache_metal = 2000 * MiB;
+        eng.mock_host_extra = 0;
+        eng.attach_mock_prompt_h_res(freed_200);
+
+        eng.end_read();
+        require(!eng.has_h_res(), "clamped end_read() must free prompt buffers");
+        require(eng.resizes == 1 && eng.last_resize_limit == small_held + freed_200 &&
+                    eng.cache_bytes() == small_held + freed_200,
+                "end_read() must clamp refill target strictly to held + freed_prompt");
+    }
+
+    // 10. Active swap_growing (swapout jump against window base) suppresses end_read() refill.
+    {
+        MetalCoverBudgetTestEngine eng;
+        eng.mock_total_ram = uint64_t(16) << 30;
+        const size_t cap16 = eng.test_small_ram_cap();
+        eng.set_swap_baseline(3000 * MiB, 3000 * MiB, 100 * MiB);
+        // swapout_bytes jumped +100 MiB (> 32 MiB kMetalSwapJumpBytes) over swapout_window_base_bytes_
+        eng.mock_vm = {6500 * MiB, 2500 * MiB, 2500 * MiB, 3000 * MiB, true, 2, 200 * MiB};
+        eng.mock_host = 2500 * MiB;
+        eng.attach_mock_exp(kHeld);
+        eng.mock_non_cache_metal = kBaseMetal;
+        eng.mock_host_extra = cap16 - (kBaseMetal + kPromptFreed + kHeld);
+        eng.attach_mock_prompt_h_res(kPromptFreed);
+
+        eng.end_read();
+        require(!eng.has_h_res(), "swap-thrashing end_read() must still free prompt buffers");
+        require(eng.resizes == 0 && eng.cache_bytes() == kHeld,
+                "active swap_growing must suppress end_read() refill");
+        require(eng.swap_prev_bytes() == 3000 * MiB && eng.swapout_window_base_bytes() == 100 * MiB,
+                "suppressed end_read() must preserve VM swap baseline");
+    }
+
+    // 11. Target growth below 32 MiB min-grow deadband suppresses end_read() resize.
+    {
+        MetalCoverBudgetTestEngine eng;
+        eng.mock_total_ram = uint64_t(16) << 30;
+        const size_t cap16 = eng.test_small_ram_cap();
+        const size_t freed_280 = 280 * MiB;
+        // host_avail + freed = 1536 + 280 = 1816; host_target = 1816 + 2360 - 1536 = 2640;
+        // minus 256 MiB cushion = 2384 MiB -> delta = +24 MiB < 32 MiB min-grow.
+        eng.mock_vm = {7500 * MiB, 3500 * MiB, 1536 * MiB, 0, true, 2, 0};
+        eng.mock_host = 1536 * MiB;
+        eng.attach_mock_exp(kHeld);
+        eng.mock_non_cache_metal = kBaseMetal;
+        eng.mock_host_extra = cap16 - (kBaseMetal + freed_280 + kHeld);
+        eng.attach_mock_prompt_h_res(freed_280);
+
+        eng.end_read();
+        require(!eng.has_h_res(), "deadband end_read() must still free prompt buffers");
+        require(eng.resizes == 0 && eng.cache_bytes() == kHeld,
+                "target - held < 32 MiB must suppress end_read() resize");
+    }
+
+    // 12. 0-slab no-op metal_resize_cache() must NOT wipe VM swap baseline or stamp grow timestamps.
+    {
+        MetalCoverBudgetTestEngine eng;
+        eng.mock_total_ram = uint64_t(16) << 30;
+        const size_t cap16 = eng.test_small_ram_cap();
+        eng.set_swap_baseline(1000 * MiB, 900 * MiB, 50 * MiB);
+        eng.mock_vm = {7500 * MiB, 3500 * MiB, 1500 * MiB, 1010 * MiB, true, 2, 60 * MiB};
+        eng.mock_host = 1500 * MiB;
+        eng.attach_mock_exp(kHeld);
+        eng.mock_non_cache_metal = kBaseMetal;
+        eng.mock_host_extra = cap16 - (kBaseMetal + kPromptFreed + kHeld);
+        eng.attach_mock_prompt_h_res(kPromptFreed);
+        eng.mock_resize_noop = true;
+
+        eng.end_read();
+        require(eng.resizes == 1 && eng.cache_bytes() == kHeld, "no-op mock resize should run once without growth");
+        require(eng.swap_prev_bytes() == 1000 * MiB && eng.swapout_window_base_bytes() == 50 * MiB,
+                "0-slab no-op resize must NOT wipe VM swap baseline");
+        require(eng.last_grow_ms() == UINT64_MAX && eng.last_mid_poll_ms() == UINT64_MAX,
+                "0-slab no-op resize must NOT stamp grow or mid-poll timestamps");
+    }
+
+    // 13a. metal_resize_cache() throwing before growing restores metal_pending_free_ and preserves VM baseline.
+    {
+        MetalCoverBudgetTestEngine eng;
+        eng.mock_total_ram = uint64_t(16) << 30;
+        const size_t cap16 = eng.test_small_ram_cap();
+        eng.set_swap_baseline(1000 * MiB, 900 * MiB, 50 * MiB);
+        eng.mock_vm = {7500 * MiB, 3500 * MiB, 1500 * MiB, 1010 * MiB, true, 2, 60 * MiB};
+        eng.mock_host = 1500 * MiB;
+        eng.attach_mock_exp(kHeld);
+        eng.mock_non_cache_metal = kBaseMetal;
+        eng.mock_host_extra = cap16 - (kBaseMetal + kPromptFreed + kHeld);
+        eng.attach_mock_prompt_h_res(kPromptFreed);
+        eng.mock_resize_noop = true;
+        eng.on_resize = [&](size_t) { throw std::runtime_error("injected resize failure"); };
+
+        eng.end_read();
+        require(!eng.has_h_res(), "throwing end_read() must still have freed prompt buffers");
+        require(eng.resizes == 1 && eng.cache_bytes() == kHeld, "throwing resize left cache unchanged");
+        require(eng.pending_freed_bytes() == 0, "throwing resize must restore metal_pending_free_ to 0");
+        require(eng.swap_prev_bytes() == 1000 * MiB && eng.swapout_window_base_bytes() == 50 * MiB,
+                "0-growth throw must NOT wipe VM swap baseline");
+        require(eng.last_grow_ms() == UINT64_MAX && eng.last_mid_poll_ms() == UINT64_MAX,
+                "0-growth throw must NOT stamp grow or mid-poll timestamps");
+    }
+
+    // 13b. Partial growth before throw DOES refresh VM baseline and timestamps while restoring metal_pending_free_.
+    {
+        MetalCoverBudgetTestEngine eng;
+        eng.mock_total_ram = uint64_t(16) << 30;
+        const size_t cap16 = eng.test_small_ram_cap();
+        eng.set_swap_baseline(1000 * MiB, 900 * MiB, 50 * MiB);
+        eng.mock_vm = {7500 * MiB, 3500 * MiB, 1500 * MiB, 1010 * MiB, true, 2, 60 * MiB};
+        eng.mock_host = 1500 * MiB;
+        eng.attach_mock_exp(kHeld);
+        eng.mock_non_cache_metal = kBaseMetal;
+        eng.mock_host_extra = cap16 - (kBaseMetal + kPromptFreed + kHeld);
+        eng.attach_mock_prompt_h_res(kPromptFreed);
+        eng.mock_resize_noop = true;
+        eng.on_resize = [&](size_t) {
+            eng.add_mock_cache_bytes(64 * MiB);
+            throw std::runtime_error("injected partial-grow failure");
+        };
+
+        eng.end_read();
+        require(eng.resizes == 1 && eng.cache_bytes() == kHeld + 64 * MiB,
+                "partial-growth throw keeps committed slabs");
+        require(eng.pending_freed_bytes() == 0, "partial-growth throw must restore metal_pending_free_ to 0");
+        require(eng.swap_prev_bytes() == 1010 * MiB && eng.swapout_window_base_bytes() == 60 * MiB,
+                "partial-growth throw must refresh VM swap baseline");
+        require(eng.last_grow_ms() == eng.mock_now_ms && eng.last_mid_poll_ms() == eng.mock_now_ms,
+                "partial-growth throw must stamp grow and mid-poll timestamps");
+    }
+
+    // 14. end_read(false) (BYIELD / error recovery) frees prompt buffers without refilling.
+    {
+        MetalCoverBudgetTestEngine eng;
+        eng.mock_total_ram = uint64_t(16) << 30;
+        const size_t cap16 = eng.test_small_ram_cap();
+        eng.mock_vm = {7500 * MiB, 3500 * MiB, 1500 * MiB, 0, true, 2, 0};
+        eng.mock_host = 1500 * MiB;
+        eng.attach_mock_exp(kHeld);
+        eng.mock_non_cache_metal = kBaseMetal;
+        eng.mock_host_extra = cap16 - (kBaseMetal + kPromptFreed + kHeld);
+        eng.attach_mock_prompt_h_res(kPromptFreed);
+
+        eng.end_read(/*allow_refill=*/false);
+        require(!eng.has_h_res(), "end_read(false) must still free prompt buffers");
+        require(eng.resizes == 0 && eng.cache_bytes() == kHeld,
+                "end_read(false) must skip expert-cache refill");
+        require(eng.pending_freed_bytes() == 0, "end_read(false) must leave metal_pending_free_ at 0");
+    }
+#endif
+    std::printf("  [PASS] test_metal_end_read_reclaim\n");
+}
+
 }  // namespace
 
 int main() {
@@ -2198,6 +2662,8 @@ int main() {
     }
 
     test_metal_cover_budget_shrink();
+    test_metal_prepare_prompt_kv();
+    test_metal_end_read_reclaim();
 
     // 9. Engine::parse_metal_basinkv_qsa_prefill_env (default OFF / opt-in on Metal)
     {
