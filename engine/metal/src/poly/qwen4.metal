@@ -724,9 +724,30 @@ kernel void q4_ple_hist_update_kernel(constant Q4Args& a [[buffer(0)]],
 
 // ---- 3. QSA Indexer & Sparse GQA Attention Kernels ----
 
+inline void store_pool_val(device float* dst, uint idx, float v) {
+    dst[idx] = v;
+}
+inline void store_pool_val(device half* dst, uint idx, float v) {
+    dst[idx] = half(clamp(v, -kHalfMax, kHalfMax));
+}
+inline float4 load_pool_f4(device const float* p, uint off) {
+    return *reinterpret_cast<device const float4*>(p + off);
+}
+inline float4 load_pool_f4(device const half* p, uint off) {
+    return float4(*reinterpret_cast<device const half4*>(p + off));
+}
+inline half4 load_pool_h4(device const float* p, uint off) {
+    const float4 kv = *reinterpret_cast<device const float4*>(p + off);
+    return half4(clamp(kv, float4(-kHalfMax), float4(kHalfMax)));
+}
+inline half4 load_pool_h4(device const half* p, uint off) {
+    return *reinterpret_cast<device const half4*>(p + off);
+}
+
+template <typename PoolT>
 inline void pool_and_rope_block(
         device const float* raw_cur, device const float* raw_ring,
-        device const float* w_k_norm, device float* dst_pool,
+        device const float* w_k_norm, device PoolT* dst_pool,
         int idx_dim, int idx_block, int n_rot, float theta_scale, int sections,
         long p_end, long p0, long turn_first, device const int* block_axis3,
         float eps, uint d, threadgroup float* s_vec, threadgroup float* s_part) {
@@ -759,16 +780,17 @@ inline void pool_and_rope_block(
         const float s = precise::sin(theta);
         const float x0 = s_vec[d];
         const float x1 = s_vec[d + half_rot];
-        dst_pool[d] = x0 * c - x1 * s;
-        dst_pool[d + half_rot] = x0 * s + x1 * c;
+        store_pool_val(dst_pool, d, x0 * c - x1 * s);
+        store_pool_val(dst_pool, d + half_rot, x0 * s + x1 * c);
     } else if (int(d) >= n_rot) {
-        dst_pool[d] = s_vec[d];
+        store_pool_val(dst_pool, d, s_vec[d]);
     }
 }
 
-kernel void q4_idx_store_pool_small_kernel(constant Q4Args& a [[buffer(0)]],
-                                           uint t [[threadgroup_position_in_grid]],
-                                           uint d [[thread_index_in_threadgroup]]) {
+template <typename PoolT>
+kernel void q4_idx_store_pool_small_tmpl(constant Q4Args& a [[buffer(0)]],
+                                         uint t [[threadgroup_position_in_grid]],
+                                         uint d [[thread_index_in_threadgroup]]) {
     threadgroup float s_vec[256];
     threadgroup float s_part[8];
     const int idx_dim = a.n[0];
@@ -781,7 +803,7 @@ kernel void q4_idx_store_pool_small_kernel(constant Q4Args& a [[buffer(0)]],
     device const float* idx_kraw = static_cast<device const float*>(a.p[0]);
     device const float* w_k_norm = static_cast<device const float*>(a.p[1]);
     device float* idx_raw_ring = static_cast<device float*>(a.p[2]);
-    device float* idx_pool = static_cast<device float*>(a.p[3]);
+    device PoolT* idx_pool = static_cast<device PoolT*>(a.p[3]);
     device const long* at = static_cast<device const long*>(a.p[4]);
     device const int* block_axes = static_cast<device const int*>(a.p[5]);
 
@@ -799,10 +821,15 @@ kernel void q4_idx_store_pool_small_kernel(constant Q4Args& a [[buffer(0)]],
     }
     idx_raw_ring[ulong(p & (kIdxRawRing - 1)) * ulong(idx_dim) + d] = idx_kraw[ulong(t) * ulong(idx_dim) + d];
 }
+template [[host_name("q4_idx_store_pool_small_kernel")]]
+kernel decltype(q4_idx_store_pool_small_tmpl<float>) q4_idx_store_pool_small_tmpl<float>;
+template [[host_name("q4_idx_store_pool_small_f16_kernel")]]
+kernel decltype(q4_idx_store_pool_small_tmpl<half>) q4_idx_store_pool_small_tmpl<half>;
 
-kernel void q4_idx_pool_only_kernel(constant Q4Args& a [[buffer(0)]],
-                                    uint t [[threadgroup_position_in_grid]],
-                                    uint d [[thread_index_in_threadgroup]]) {
+template <typename PoolT>
+kernel void q4_idx_pool_only_tmpl(constant Q4Args& a [[buffer(0)]],
+                                  uint t [[threadgroup_position_in_grid]],
+                                  uint d [[thread_index_in_threadgroup]]) {
     threadgroup float s_vec[256];
     threadgroup float s_part[8];
     const int idx_dim = a.n[0];
@@ -819,7 +846,7 @@ kernel void q4_idx_pool_only_kernel(constant Q4Args& a [[buffer(0)]],
     device const float* idx_kraw = static_cast<device const float*>(a.p[0]);
     device const float* w_k_norm = static_cast<device const float*>(a.p[1]);
     device const float* idx_raw_ring = static_cast<device const float*>(a.p[2]);
-    device float* idx_pool = static_cast<device float*>(a.p[3]);
+    device PoolT* idx_pool = static_cast<device PoolT*>(a.p[3]);
     device const int* block_axes = static_cast<device const int*>(a.p[5]);
     device const int* ax = block_axes ? (block_axes + ulong(t) * 3ul) : nullptr;
 
@@ -827,6 +854,10 @@ kernel void q4_idx_pool_only_kernel(constant Q4Args& a [[buffer(0)]],
                         idx_dim, idx_block, n_rot, theta_scale, sections,
                         p, a.pos, turn_first, ax, eps, d, s_vec, s_part);
 }
+template [[host_name("q4_idx_pool_only_kernel")]]
+kernel decltype(q4_idx_pool_only_tmpl<float>) q4_idx_pool_only_tmpl<float>;
+template [[host_name("q4_idx_pool_only_f16_kernel")]]
+kernel decltype(q4_idx_pool_only_tmpl<half>) q4_idx_pool_only_tmpl<half>;
 
 kernel void q4_idx_save_tail_kernel(constant Q4Args& a [[buffer(0)]],
                                     uint d [[thread_index_in_threadgroup]]) {
@@ -843,9 +874,10 @@ kernel void q4_idx_save_tail_kernel(constant Q4Args& a [[buffer(0)]],
     }
 }
 
-kernel void q4_qsa_score_kernel(constant Q4Args& a [[buffer(0)]],
-                                uint2 group [[threadgroup_position_in_grid]],
-                                uint tid [[thread_index_in_threadgroup]]) {
+template <typename PoolT>
+kernel void q4_qsa_score_tmpl(constant Q4Args& a [[buffer(0)]],
+                              uint2 group [[threadgroup_position_in_grid]],
+                              uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float sQ[16 * 128];
 
     const int score_stride = a.n[0];
@@ -877,7 +909,7 @@ kernel void q4_qsa_score_kernel(constant Q4Args& a [[buffer(0)]],
     }
 
     const float inv_sqrt_d = rsqrt(float(idx_dim));
-    device const float* k_pool = static_cast<device const float*>(a.p[1]);
+    device const PoolT* k_pool = static_cast<device const PoolT*>(a.p[1]);
     for (int bk = 0; bk < bpw; ++bk) {
         const int b = b_base + bk * 8;
         if (b >= max_blocks) return;
@@ -885,10 +917,10 @@ kernel void q4_qsa_score_kernel(constant Q4Args& a [[buffer(0)]],
             if (lane == 0u) score[ulong(t) * ulong(score_stride) + ulong(b)] = -INFINITY;
             continue;
         }
-        device const float* kb = k_pool + ulong(b) * ulong(idx_dim);
+        device const PoolT* kb = k_pool + ulong(b) * ulong(idx_dim);
         float total = 0.0f;
         if (use_sq) {
-            const float4 k4 = *reinterpret_cast<device const float4*>(kb + lane * 4u);
+            const float4 k4 = load_pool_f4(kb, lane * 4u);
             for (int h = 0; h < idx_heads; ++h) {
                 const float4 q4 = *reinterpret_cast<threadgroup const float4*>(sQ + h * 128 + int(lane * 4u));
                 float d = dot(k4, q4);
@@ -896,7 +928,7 @@ kernel void q4_qsa_score_kernel(constant Q4Args& a [[buffer(0)]],
                 total += (d > 0.0f ? d : 0.0f);
             }
         } else if (idx_dim == 128) {
-            const float4 k4 = *reinterpret_cast<device const float4*>(kb + lane * 4u);
+            const float4 k4 = load_pool_f4(kb, lane * 4u);
             for (int h = 0; h < idx_heads; ++h) {
                 const float4 q4 = *reinterpret_cast<device const float4*>(qt + ulong(h) * 128ul + lane * 4u);
                 float d = dot(k4, q4);
@@ -907,7 +939,7 @@ kernel void q4_qsa_score_kernel(constant Q4Args& a [[buffer(0)]],
             for (int h = 0; h < idx_heads; ++h) {
                 device const float* qh = qt + ulong(h) * ulong(idx_dim);
                 float d = 0.0f;
-                for (int i = int(lane); i < idx_dim; i += 32) d = fma(kb[i], qh[i], d);
+                for (int i = int(lane); i < idx_dim; i += 32) d = fma(float(kb[i]), qh[i], d);
                 d = simd_sum(d);
                 total += (d > 0.0f ? d : 0.0f);
             }
@@ -915,14 +947,19 @@ kernel void q4_qsa_score_kernel(constant Q4Args& a [[buffer(0)]],
         if (lane == 0u) score[ulong(t) * ulong(score_stride) + ulong(b)] = total * inv_sqrt_d;
     }
 }
+template [[host_name("q4_qsa_score_kernel")]]
+kernel decltype(q4_qsa_score_tmpl<float>) q4_qsa_score_tmpl<float>;
+template [[host_name("q4_qsa_score_f16_kernel")]]
+kernel decltype(q4_qsa_score_tmpl<half>) q4_qsa_score_tmpl<half>;
 
 // High-throughput simdgroup_matrix batch QSA indexer scoring for idx_dim == 128.
 // 128 threads = 4 simdgroups (2x2 layout of 8x16 sub-tiles -> 16x32 tile per TG).
 // Grid: {ceil(max_blocks / 32), ceil(rows / 16), 1}, Threads: 128.
 // Total TG memory = 8,704 (sK) + 4,352 (sQ) + 2,048 (sDot) = 15,104 B (<= 16 KB -> 2 TGs/core on Apple9).
-kernel void q4_qsa_score_batch_mma(constant Q4Args& a [[buffer(0)]],
-                                   uint2 group [[threadgroup_position_in_grid]],
-                                   uint tid [[thread_index_in_threadgroup]]) {
+template <typename PoolT>
+kernel void q4_qsa_score_batch_mma_tmpl(constant Q4Args& a [[buffer(0)]],
+                                        uint2 group [[threadgroup_position_in_grid]],
+                                        uint tid [[thread_index_in_threadgroup]]) {
     constexpr int kStride = 136;  // 128 + 8 half -> 16-byte aligned rows, avoids TG bank conflicts
     threadgroup uint4 sK_raw[(32 * kStride) / 8];   // 8,704 B -> sK[32][136]
     threadgroup uint4 sQ_raw[(16 * kStride) / 8];   // 4,352 B -> sQ[16][136]
@@ -970,9 +1007,9 @@ kernel void q4_qsa_score_batch_mma(constant Q4Args& a [[buffer(0)]],
     threadgroup float* sDot = reinterpret_cast<threadgroup float*>(sDot_raw);
 
     device const float* q_ptr = static_cast<device const float*>(a.p[0]);
-    device const float* k_pool = static_cast<device const float*>(a.p[1]);
+    device const PoolT* k_pool = static_cast<device const PoolT*>(a.p[1]);
 
-    // Cooperative coalesced load of K_tile [32, 128] once across all heads (8 rows per warp, 4 floats per lane).
+    // Cooperative coalesced load of K_tile [32, 128] once across all heads (8 rows per warp, 4 elems per lane).
     // Zero-pad out-of-range or future causal blocks (b >= nv_max) so unwritten pool slots never inject NaN/Inf.
 #pragma clang loop unroll(full)
     for (uint r = 0u; r < 8u; ++r) {
@@ -980,8 +1017,7 @@ kernel void q4_qsa_score_batch_mma(constant Q4Args& a [[buffer(0)]],
         const int b = b0 + int(b_loc);
         half4 kh = half4(0.0h);
         if (b < max_blocks && long(b) < nv_max) {
-            const float4 kv = *reinterpret_cast<device const float4*>(k_pool + ulong(b) * 128ul + lane * 4u);
-            kh = half4(clamp(kv, float4(-kHalfMax), float4(kHalfMax)));
+            kh = load_pool_h4(k_pool + ulong(b) * 128ul, lane * 4u);
         }
         *reinterpret_cast<threadgroup half4*>(sK + b_loc * uint(kStride) + lane * 4u) = kh;
     }
@@ -1048,6 +1084,10 @@ kernel void q4_qsa_score_batch_mma(constant Q4Args& a [[buffer(0)]],
         }
     }
 }
+template [[host_name("q4_qsa_score_batch_mma")]]
+kernel decltype(q4_qsa_score_batch_mma_tmpl<float>) q4_qsa_score_batch_mma_tmpl<float>;
+template [[host_name("q4_qsa_score_batch_mma_f16")]]
+kernel decltype(q4_qsa_score_batch_mma_tmpl<half>) q4_qsa_score_batch_mma_tmpl<half>;
 
 inline uint order_key(float s) {
     const float v = s + 0.0f;
@@ -2737,9 +2777,10 @@ struct Q4IdxSeqsArgs {
     float theta_scale, eps;
 };
 
-kernel void q4_idx_store_pool_seqs_kernel(constant Q4IdxSeqsArgs& a [[buffer(0)]],
-                                          uint t [[threadgroup_position_in_grid]],
-                                          uint d [[thread_index_in_threadgroup]]) {
+template <typename PoolT>
+kernel void q4_idx_store_pool_seqs_tmpl(constant Q4IdxSeqsArgs& a [[buffer(0)]],
+                                        uint t [[threadgroup_position_in_grid]],
+                                        uint d [[thread_index_in_threadgroup]]) {
     if (int(t) >= a.rows) return;
     threadgroup float s_vec[256];
     threadgroup float s_part[8];
@@ -2754,7 +2795,7 @@ kernel void q4_idx_store_pool_seqs_kernel(constant Q4IdxSeqsArgs& a [[buffer(0)]
     device const float* w_k_norm = static_cast<device const float*>(a.p[1]);
     device const long* at = static_cast<device const long*>(a.p[2]);
     device float* ring_r = static_cast<device float*>(a.raw_ring[t]);
-    device float* pool_r = static_cast<device float*>(a.pool[t]);
+    device PoolT* pool_r = static_cast<device PoolT*>(a.pool[t]);
 
     const int rf = int(a.seq_first[t]);
     const long p0 = at[2 * rf];
@@ -2771,17 +2812,22 @@ kernel void q4_idx_store_pool_seqs_kernel(constant Q4IdxSeqsArgs& a [[buffer(0)]
     }
     ring_r[ulong(p & (kIdxRawRing - 1)) * ulong(idx_dim) + d] = idx_kraw[ulong(t) * ulong(idx_dim) + d];
 }
+template [[host_name("q4_idx_store_pool_seqs_kernel")]]
+kernel decltype(q4_idx_store_pool_seqs_tmpl<float>) q4_idx_store_pool_seqs_tmpl<float>;
+template [[host_name("q4_idx_store_pool_seqs_f16_kernel")]]
+kernel decltype(q4_idx_store_pool_seqs_tmpl<half>) q4_idx_store_pool_seqs_tmpl<half>;
 
 // Single-launch multi-sequence QSA block scoring (up to 32 rows across sequences; per-row pool[t] and at[2*t]).
 struct Q4QsaScoreSeqsArgs {
     device void* p[4];        // [0]: idx_q, [1]: score, [2]: at, [3]: unused
-    device const float* pool[32];
+    device const void* pool[32];
     int score_stride, max_blocks, idx_heads, idx_dim, idx_block, rows, bpw, pad;
 };
 
-kernel void q4_qsa_score_seqs_kernel(constant Q4QsaScoreSeqsArgs& a [[buffer(0)]],
-                                     uint2 group [[threadgroup_position_in_grid]],
-                                     uint tid [[thread_index_in_threadgroup]]) {
+template <typename PoolT>
+kernel void q4_qsa_score_seqs_tmpl(constant Q4QsaScoreSeqsArgs& a [[buffer(0)]],
+                                   uint2 group [[threadgroup_position_in_grid]],
+                                   uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float sQ[16 * 128];
     const int t = int(group.y);
     if (t >= a.rows) return;
@@ -2814,7 +2860,7 @@ kernel void q4_qsa_score_seqs_kernel(constant Q4QsaScoreSeqsArgs& a [[buffer(0)]
     }
 
     const float inv_sqrt_d = rsqrt(float(idx_dim));
-    device const float* k_pool = a.pool[t];
+    device const PoolT* k_pool = static_cast<device const PoolT*>(a.pool[t]);
     for (int bk = 0; bk < bpw; ++bk) {
         const int b = b_base + bk * 8;
         if (b >= max_blocks) return;
@@ -2822,17 +2868,17 @@ kernel void q4_qsa_score_seqs_kernel(constant Q4QsaScoreSeqsArgs& a [[buffer(0)]
             if (lane == 0u) score[ulong(t) * ulong(score_stride) + ulong(b)] = -INFINITY;
             continue;
         }
-        device const float* kb = k_pool + ulong(b) * ulong(idx_dim);
+        device const PoolT* kb = k_pool + ulong(b) * ulong(idx_dim);
         float total = 0.0f;
         if (use_sq) {
-            const float4 k4 = *reinterpret_cast<device const float4*>(kb + lane * 4u);
+            const float4 k4 = load_pool_f4(kb, lane * 4u);
             for (int h = 0; h < idx_heads; ++h) {
                 const float4 q4 = *reinterpret_cast<threadgroup const float4*>(sQ + h * 128 + int(lane * 4u));
                 float d = simd_sum(dot(k4, q4));
                 total += (d > 0.0f ? d : 0.0f);
             }
         } else if (idx_dim == 128) {
-            const float4 k4 = *reinterpret_cast<device const float4*>(kb + lane * 4u);
+            const float4 k4 = load_pool_f4(kb, lane * 4u);
             for (int h = 0; h < idx_heads; ++h) {
                 const float4 q4 = *reinterpret_cast<device const float4*>(qt + ulong(h * 128) + lane * 4u);
                 float d = simd_sum(dot(k4, q4));
@@ -2842,7 +2888,7 @@ kernel void q4_qsa_score_seqs_kernel(constant Q4QsaScoreSeqsArgs& a [[buffer(0)]
             for (int h = 0; h < idx_heads; ++h) {
                 device const float* qh = qt + ulong(h * idx_dim);
                 float d = 0.0f;
-                for (int i = int(lane); i < idx_dim; i += 32) d = fma(qh[i], kb[i], d);
+                for (int i = int(lane); i < idx_dim; i += 32) d = fma(qh[i], float(kb[i]), d);
                 d = simd_sum(d);
                 total += (d > 0.0f ? d : 0.0f);
             }
@@ -2850,6 +2896,10 @@ kernel void q4_qsa_score_seqs_kernel(constant Q4QsaScoreSeqsArgs& a [[buffer(0)]
         if (lane == 0u) score[ulong(t) * ulong(score_stride) + ulong(b)] = total * inv_sqrt_d;
     }
 }
+template [[host_name("q4_qsa_score_seqs_kernel")]]
+kernel decltype(q4_qsa_score_seqs_tmpl<float>) q4_qsa_score_seqs_tmpl<float>;
+template [[host_name("q4_qsa_score_seqs_f16_kernel")]]
+kernel decltype(q4_qsa_score_seqs_tmpl<half>) q4_qsa_score_seqs_tmpl<half>;
 
 struct Row256Q8 {
     uint2 raw;

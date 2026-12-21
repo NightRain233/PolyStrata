@@ -29,7 +29,15 @@ constant float kQsaHalfMax = 65504.0f;
 
 // ---- 1. Metal 4 matmul2d QSA Indexer Scoring (supports at != nullptr!) ----
 
-template <int TM, int TN, int SG>
+inline half4 qsa_mpp_load_k_h4(device const float* k_pool, ulong b, int d4) {
+    const float4 kv = *reinterpret_cast<device const float4*>(k_pool + b * 128ul + ulong(d4 * 4));
+    return half4(clamp(kv, float4(-kQsaHalfMax), float4(kQsaHalfMax)));
+}
+inline half4 qsa_mpp_load_k_h4(device const half* k_pool, ulong b, int d4) {
+    return *reinterpret_cast<device const half4*>(k_pool + b * 128ul + ulong(d4 * 4));
+}
+
+template <int TM, int TN, int SG, typename PoolT>
 kernel void q4_qsa_score_mpp_kernel(constant Q4Args& a [[buffer(0)]],
                                     uint2 group [[threadgroup_position_in_grid]],
                                     ushort tid [[thread_index_in_threadgroup]]) {
@@ -68,7 +76,7 @@ kernel void q4_qsa_score_mpp_kernel(constant Q4Args& a [[buffer(0)]],
     }
 
     device const float* q_ptr = static_cast<device const float*>(a.p[0]);
-    device const float* k_pool = static_cast<device const float*>(a.p[1]);
+    device const PoolT* k_pool = static_cast<device const PoolT*>(a.p[1]);
 
     for (int idx4 = int(tid); idx4 < TN * 32; idx4 += NTH) {
         const int b_loc = idx4 >> 5;
@@ -76,8 +84,7 @@ kernel void q4_qsa_score_mpp_kernel(constant Q4Args& a [[buffer(0)]],
         const int b = b0 + b_loc;
         half4 kh = half4(0.0h);
         if (b < max_blocks && long(b) < nv_max) {
-            const float4 kv = *reinterpret_cast<device const float4*>(k_pool + ulong(b) * 128ul + ulong(d4 * 4));
-            kh = half4(clamp(kv, float4(-kQsaHalfMax), float4(kQsaHalfMax)));
+            kh = qsa_mpp_load_k_h4(k_pool, ulong(b), d4);
         }
         *reinterpret_cast<threadgroup half4*>(sK + idx4 * 4) = kh;
     }
@@ -138,9 +145,13 @@ kernel void q4_qsa_score_mpp_kernel(constant Q4Args& a [[buffer(0)]],
 }
 
 template [[host_name("q4_qsa_score_mpp_32x64")]]
-kernel decltype(q4_qsa_score_mpp_kernel<32, 64, 4>) q4_qsa_score_mpp_kernel<32, 64, 4>;
+kernel decltype(q4_qsa_score_mpp_kernel<32, 64, 4, float>) q4_qsa_score_mpp_kernel<32, 64, 4, float>;
 template [[host_name("q4_qsa_score_mpp_16x32")]]
-kernel decltype(q4_qsa_score_mpp_kernel<16, 32, 2>) q4_qsa_score_mpp_kernel<16, 32, 2>;
+kernel decltype(q4_qsa_score_mpp_kernel<16, 32, 2, float>) q4_qsa_score_mpp_kernel<16, 32, 2, float>;
+template [[host_name("q4_qsa_score_mpp_32x64_f16")]]
+kernel decltype(q4_qsa_score_mpp_kernel<32, 64, 4, half>) q4_qsa_score_mpp_kernel<32, 64, 4, half>;
+template [[host_name("q4_qsa_score_mpp_16x32_f16")]]
+kernel decltype(q4_qsa_score_mpp_kernel<16, 32, 2, half>) q4_qsa_score_mpp_kernel<16, 32, 2, half>;
 
 // Pack k_pool[max_blocks, 128] float -> contiguous k_pool_h[blocks_pad64, 128] half once per score call.
 // Zero-pads b >= min(max_blocks, nv_max) so tK never reads OOB or unwritten future causal slots.
@@ -220,8 +231,11 @@ kernel void q4_qsa_score_mpp_64x64_f16k(constant Q4Args& a [[buffer(0)]],
     device const float* q_ptr = static_cast<device const float*>(a.p[0]);
     device half* k_pool_h = static_cast<device half*>(a.p[4]);
 
+    // Bound hardware tensor DMA height to valid blocks in [b0, min(max_blocks, nv_max)) so native FP16
+    // idx_pool can be read directly with zero OOB reads on tail tiles and zero NaN reads on future slots.
+    const int n_valid = int(min(long(TN), min(long(max_blocks), nv_max) - long(b0)));
     tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tQ(sQ, dextents<int32_t, 2>(128, TM));
-    tensor<device half, dextents<int32_t, 2>, tensor_inline> tK(k_pool_h + ulong(b0) * 128ul, dextents<int32_t, 2>(128, TN));
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tK(k_pool_h + ulong(b0) * 128ul, dextents<int32_t, 2>(128, n_valid));
     constexpr auto desc = matmul2d_descriptor(TM, TN, 128, false, true, false);
     matmul2d<desc, execution_simdgroups<SG>> op;
     auto cDot = op.template get_destination_cooperative_tensor<decltype(tQ), decltype(tK), float>();

@@ -334,7 +334,8 @@ private:
 
         // QSA / full attention state
         float* idx_raw_ring = nullptr;   ///< seq_alloc: 32 * idx_dim floats
-        float* idx_pool = nullptr;       ///< kv_alloc: idx_dim floats per idx_block rows
+        float* idx_pool = nullptr;       ///< kv_alloc: idx_dim floats per idx_block rows (FP32)
+        uint16_t* idx_pool_f16 = nullptr;///< kv_alloc: idx_dim FP16 halves per idx_block rows (Metal default)
         uint16_t* keys = nullptr;
         uint16_t* vals = nullptr;
         int8_t*   k_codes = nullptr;
@@ -545,7 +546,7 @@ private:
     void attn_run_stream(Block& B, CacheSlot& S, int slot_idx, int64_t pos, int n);
     void attn_stream_dense(CacheSlot& S, int slot_idx, int64_t pos, int n, const float* q, float* out);
     void attn_stream_qsa(Block& B, CacheSlot& S, int slot_idx, int64_t pos, int n, const float* q, float* out,
-                         const float* idx_q = nullptr, const float* idx_pool = nullptr);
+                         const float* idx_q = nullptr, const void* idx_pool = nullptr);
     void attn_basinkv(Block& B, CacheSlot& S, int il, int64_t pos, int n);
     void attn_basinkv_exact(CacheSlot& S, int64_t pos, int n, const float* q, float* out);
     bool attn_basinkv_qsa_prefill(Block& B, CacheSlot& S, int64_t pos, int n, const float* q, float* out);
@@ -567,7 +568,29 @@ private:
     void upload_dmtp_ring(int64_t pos0, int64_t n);
     void ensure_df2_owner_for_pos(int64_t pos0);
     bool fuse_sh_gate(const Layer& L, int il, int n) const;
+    bool idx_pool_fp16() const noexcept {
 #if defined(STRATA_GPU_METAL)
+        return opt_.metal_optimize && metal_idx_pool_fp16_enabled();
+#else
+        return false;
+#endif
+    }
+    static bool has_idx_pool(const CacheSlot& S) noexcept {
+        return S.idx_pool != nullptr || S.idx_pool_f16 != nullptr;
+    }
+    static void* idx_pool_ptr(const CacheSlot& S) noexcept {
+        return S.idx_pool_f16 ? static_cast<void*>(S.idx_pool_f16) : static_cast<void*>(S.idx_pool);
+    }
+    size_t idx_pool_block_bytes() const noexcept {
+        return (size_t) idx_dim_ * (idx_pool_fp16() ? sizeof(uint16_t) : sizeof(float));
+    }
+    void idx_store_pool_raw(const float* idx_kraw, const float* w_k_norm, float* idx_raw_ring, void* idx_pool,
+                            int idx_block, int64_t pos, int64_t turn0, int rows,
+                            const long long* at = nullptr, const int32_t* block_axes = nullptr) const;
+    void qsa_score_pool(const float* idx_q, const void* pool_base, float* score, int score_stride,
+                        int max_blocks, int idx_block, int64_t pos, int rows, const long long* at = nullptr) const;
+#if defined(STRATA_GPU_METAL)
+    static bool metal_idx_pool_fp16_enabled() noexcept;
     static bool metal_gpu_ple_enabled() noexcept;
     static bool metal_mtp_chain_enabled() noexcept;
     static int metal_mtp_chain_k() noexcept;

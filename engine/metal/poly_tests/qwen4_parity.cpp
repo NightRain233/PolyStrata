@@ -7,6 +7,7 @@
 #include "strata/gpu/metal.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/kernels.hpp"
+#include "strata/quant/fp16.hpp"
 
 #include "ggml.h"
 
@@ -5052,6 +5053,361 @@ int test_qsa_256k_decode_and_score_sizing(g::Stream s) {
     return bad;
 }
 
+
+int test_qsa_idx_pool_f16_parity(g::Stream s) {
+    int bad = 0;
+    const bool prev_opt = g::metal::optimize();
+    const char* prev_mpp_raw = std::getenv("STRATA_METAL_QSA_MPP");
+    const bool had_prev_mpp = (prev_mpp_raw != nullptr);
+    const std::string prev_mpp = had_prev_mpp ? std::string(prev_mpp_raw) : std::string();
+    auto restore_env = [&]() {
+        if (had_prev_mpp) setenv("STRATA_METAL_QSA_MPP", prev_mpp.c_str(), 1);
+        else unsetenv("STRATA_METAL_QSA_MPP");
+        g::metal::set_optimize(prev_opt);
+    };
+    g::metal::set_optimize(true);
+
+    auto f32_to_clamped_f16 = [](float x) -> uint16_t {
+        if (std::isnan(x)) return 0x7E00u;
+        const float c = x < -65504.0f ? -65504.0f : (x > 65504.0f ? 65504.0f : x);
+        return strata::quant::fp32_to_fp16(c);
+    };
+    auto make_buf = [&](const auto& vec) {
+        auto b = std::make_unique<Buffer>(vec.size() * sizeof(vec[0]));
+        b->put(vec.data(), vec.size() * sizeof(vec[0]));
+        return b;
+    };
+
+    const int idx_dim = 128, idx_block = 4, n_rot = 64, sections = 24;
+    const float theta_scale = std::pow(10000000.0f, -2.0f / float(n_rot));
+    const float eps = 1e-6f;
+
+    // 1) q4_idx_store_pool_f16: large batch (pool_only + save_tail, rows=133) + small (41, 5) + overflow clamp + block_axes
+    {
+        constexpr int kRing = 128;
+        const int total_rows = 179;
+        auto kraw = values(total_rows * idx_dim, 0.6f);
+        auto wn = values(idx_dim, 0.2f);
+        for (auto& v : wn) v += 1.0f;
+        // Inject extreme weights on two lanes to verify [-65504, 65504] clamping prevents FP16 +/-Inf
+        wn[3] = 2.0e5f;
+        wn[97] = -2.0e5f;
+        const int max_b = total_rows / idx_block;
+        std::vector<int32_t> h_axes(size_t(total_rows) * 3);
+        for (int t = 0; t < total_rows; ++t) {
+            h_axes[size_t(t) * 3 + 0] = t / 4;
+            h_axes[size_t(t) * 3 + 1] = (t % 7) + 1;
+            h_axes[size_t(t) * 3 + 2] = (t % 5) + 2;
+        }
+        Buffer dkraw(kraw), dwn(wn), daxes(h_axes.size() * sizeof(int32_t));
+        daxes.put(h_axes.data(), h_axes.size() * sizeof(int32_t));
+        Buffer dring_f32(kRing * idx_dim * 4), dring_f16(kRing * idx_dim * 4);
+        Buffer dpool_f32(max_b * idx_dim * 4), dpool_f16(max_b * idx_dim * 2);
+        ck(g::memset_async(dring_f32.ptr, 0, kRing * idx_dim * 4, s));
+        ck(g::memset_async(dring_f16.ptr, 0, kRing * idx_dim * 4, s));
+        ck(g::memset_async(dpool_f32.ptr, 0, max_b * idx_dim * 4, s));
+        ck(g::memset_async(dpool_f16.ptr, 0, max_b * idx_dim * 2, s));
+
+        p::q4_idx_store_pool(dkraw.as(), dwn.as(), dring_f32.as(), dpool_f32.as(),
+                             idx_dim, idx_block, n_rot, theta_scale, sections, 0, 0, 133, eps, s, nullptr, daxes.as<int32_t>());
+        p::q4_idx_store_pool(dkraw.as() + 133 * idx_dim, dwn.as(), dring_f32.as(), dpool_f32.as(),
+                             idx_dim, idx_block, n_rot, theta_scale, sections, 133, 133, 41, eps, s);
+        p::q4_idx_store_pool(dkraw.as() + 174 * idx_dim, dwn.as(), dring_f32.as(), dpool_f32.as(),
+                             idx_dim, idx_block, n_rot, theta_scale, sections, 174, 174, 5, eps, s);
+
+        p::q4_idx_store_pool_f16(dkraw.as(), dwn.as(), dring_f16.as(), dpool_f16.as<uint16_t>(),
+                                 idx_dim, idx_block, n_rot, theta_scale, sections, 0, 0, 133, eps, s, nullptr, daxes.as<int32_t>());
+        p::q4_idx_store_pool_f16(dkraw.as() + 133 * idx_dim, dwn.as(), dring_f16.as(), dpool_f16.as<uint16_t>(),
+                                 idx_dim, idx_block, n_rot, theta_scale, sections, 133, 133, 41, eps, s);
+        p::q4_idx_store_pool_f16(dkraw.as() + 174 * idx_dim, dwn.as(), dring_f16.as(), dpool_f16.as<uint16_t>(),
+                                 idx_dim, idx_block, n_rot, theta_scale, sections, 174, 174, 5, eps, s);
+        ck(g::stream_synchronize(s));
+
+        auto ref_f32 = dpool_f32.read(size_t(max_b) * idx_dim);
+        auto got_f16 = dpool_f16.read<uint16_t>(size_t(max_b) * idx_dim);
+        int bit_mm = 0, inf_cnt = 0;
+        for (size_t i = 0; i < ref_f32.size(); ++i) {
+            const uint16_t exp_h = f32_to_clamped_f16(ref_f32[i]);
+            if (got_f16[i] != exp_h) ++bit_mm;
+            if ((got_f16[i] & 0x7FFFu) >= 0x7C00u) ++inf_cnt;
+        }
+        auto ring_ref = dring_f32.read<uint32_t>(kRing * idx_dim);
+        auto ring_got = dring_f16.read<uint32_t>(kRing * idx_dim);
+        const int ring_mm = (std::memcmp(ring_ref.data(), ring_got.data(), ring_ref.size() * 4) != 0) ? 1 : 0;
+        std::printf("q4_idx_store_pool_f16 (large+small+axes+clamp): %d bit mismatches, %d non-finite, %d ring diff\n",
+                    bit_mm, inf_cnt, ring_mm);
+        bad += bit_mm + inf_cnt + ring_mm;
+    }
+
+    // 2) q4_idx_store_pool_seqs_f16: 3 sequences with m = {1, 5, 3} spanning block boundaries -> 0 bit mismatches vs FP32 cast
+    {
+        constexpr int kRing = 128;
+        const int seq_pos0[3] = {15, 22, 31};
+        const int seq_m[3] = {1, 5, 3};
+        const int total_rows = 9;
+        const int max_b = 12;
+
+        auto kraw = values(total_rows * idx_dim, 0.5f);
+        auto wn = values(idx_dim, 0.2f);
+        for (auto& v : wn) v += 1.0f;
+        wn[11] = 1.5e5f;
+
+        std::vector<long long> h_at(total_rows * 2);
+        std::vector<std::unique_ptr<Buffer>> rings_f32, rings_f16, pools_f32, pools_f16;
+        for (int si = 0; si < 3; ++si) {
+            auto rinit = values(kRing * idx_dim, 0.4f + 0.1f * si);
+            auto pinit32 = std::vector<float>(max_b * idx_dim, 0.0f);
+            auto pinit16 = std::vector<uint16_t>(max_b * idx_dim, 0u);
+            rings_f32.push_back(make_buf(rinit));
+            rings_f16.push_back(make_buf(rinit));
+            pools_f32.push_back(make_buf(pinit32));
+            pools_f16.push_back(make_buf(pinit16));
+        }
+        Buffer dkraw(kraw), dwn(wn);
+        p::Q4IdxSeqs iseq32{};
+        p::Q4IdxSeqsF16 iseq16{};
+        int row = 0;
+        for (int si = 0; si < 3; ++si) {
+            for (int j = 0; j < seq_m[si]; ++j) {
+                h_at[2 * row] = seq_pos0[si] + j;
+                h_at[2 * row + 1] = seq_pos0[si] + j;
+                iseq32.raw_ring[row] = rings_f32[si]->as();
+                iseq32.pool[row] = pools_f32[si]->as();
+                iseq16.raw_ring[row] = rings_f16[si]->as();
+                iseq16.pool[row] = pools_f16[si]->as<uint16_t>();
+                ++row;
+            }
+        }
+        auto dat = make_buf(h_at);
+        p::q4_idx_store_pool_seqs(dkraw.as(), dwn.as(), iseq32, dat->as<long long>(),
+                                  idx_dim, idx_block, n_rot, theta_scale, sections, total_rows, eps, s);
+        p::q4_idx_store_pool_seqs_f16(dkraw.as(), dwn.as(), iseq16, dat->as<long long>(),
+                                      idx_dim, idx_block, n_rot, theta_scale, sections, total_rows, eps, s);
+        ck(g::stream_synchronize(s));
+        int bit_mm = 0, ring_mm = 0;
+        for (int si = 0; si < 3; ++si) {
+            auto pf32 = pools_f32[si]->read(max_b * idx_dim);
+            auto pf16 = pools_f16[si]->read<uint16_t>(max_b * idx_dim);
+            for (size_t i = 0; i < pf32.size(); ++i) {
+                if (pf16[i] != f32_to_clamped_f16(pf32[i])) ++bit_mm;
+            }
+            auto r32 = rings_f32[si]->read<uint32_t>(kRing * idx_dim);
+            auto r16 = rings_f16[si]->read<uint32_t>(kRing * idx_dim);
+            if (std::memcmp(r32.data(), r16.data(), r32.size() * 4) != 0) ++ring_mm;
+        }
+        std::printf("q4_idx_store_pool_seqs_f16: %d bit mismatches, %d ring diff\n", bit_mm, ring_mm);
+        bad += bit_mm + ring_mm;
+    }
+
+    // 3) q4_qsa_score_f16 across ALL 4 score kernels:
+    //    - q4_qsa_score_f16_kernel (rows=1, bpw=1/4, idx_dim=128 & 64, multi-row at!=null MPP=0)
+    //    - q4_qsa_score_batch_mma_f16 (rows=4/17, MPP=0, at==null)
+    //    - q4_qsa_score_mpp_32x64_f16 (rows=24, MPP=1; rows=64 max_blocks=40 MPP=1)
+    //    - q4_qsa_score_mpp_64x64_f16k DIRECT on idx_pool_f16 without pack_k (max_blocks=64, 100 exact-size, 1027, 16384)
+    {
+        struct F16ScoreCase {
+            const char* name;
+            int rows;
+            int max_blocks;
+            int score_stride;
+            int64_t pos;
+            int idx_heads;
+            int idx_dim;
+            bool use_at;
+            int mpp_mode;  // 0 or 1
+        };
+        const F16ScoreCase cases[] = {
+            {"scalar_r1_b100_d128",      1,   100,   100,   380, 16, 128, false, 0},
+            {"scalar_r1_b1027_bpw4",     1,  1027,  1040,  4050, 16, 128, true,  0},
+            {"scalar_r1_b100_d64",       1,   100,   100,   350,  8,  64, false, 0},
+            {"scalar_r4_b100_at",        4,   100,   100,   320, 16, 128, true,  0},
+            {"mma_r4_b100",              4,   100,   100,   300, 16, 128, false, 0},
+            {"mma_r17_b1027",           17,  1027,  1040,  3500, 16, 128, false, 0},
+            {"mpp32x64_r24_b100_host",  24,   100,   100,   300, 16, 128, false, 1},
+            {"mpp32x64_r24_b100_at",    24,   100,   108,   280, 16, 128, true,  1},
+            {"mpp32x64_r64_b40_small",  64,    40,    40,   100, 16, 128, false, 1},
+            {"mpp64x64_r64_b64_mul64",  64,    64,    64,   200, 16, 128, false, 1},
+            {"mpp64x64_r64_b100_full",  64,   100,   100,   396, 16, 128, false, 1}, // non-mul64 exact buf, nv_max > max_blocks
+            {"mpp64x64_r64_b100_part",  64,   100,   100,   236, 16, 128, true,  1}, // non-mul64 exact buf, nv_max=75 < 100 + NaN tail
+            {"mpp64x64_r64_b1027_at",   64,  1027,  1040,  3500, 16, 128, true,  1},
+            {"mpp64x64_r512_b16384",   512, 16384, 16384, 64000, 16, 128, false, 1},
+        };
+        for (const auto& tc : cases) {
+            auto iq = values(size_t(tc.rows) * tc.idx_heads * tc.idx_dim, 0.5f);
+            auto pool_f32 = values(size_t(tc.max_blocks) * tc.idx_dim, 0.5f);
+            std::vector<uint16_t> pool_f16(size_t(tc.max_blocks) * tc.idx_dim);
+            const int64_t nv_max_all = (tc.pos + tc.rows) / idx_block;
+            for (int b = 0; b < tc.max_blocks; ++b) {
+                for (int d = 0; d < tc.idx_dim; ++d) {
+                    const size_t i = size_t(b) * tc.idx_dim + d;
+                    if (b >= int(std::max<int64_t>(0, nv_max_all))) {
+                        pool_f32[i] = std::numeric_limits<float>::quiet_NaN();
+                        pool_f16[i] = 0x7E00u;
+                    } else {
+                        pool_f16[i] = f32_to_clamped_f16(pool_f32[i]);
+                    }
+                }
+            }
+            Buffer diq(iq), dpool32(pool_f32);
+            // Exact byte size (NOT padded to 64 blocks) to catch any OOB read in mpp_64x64_f16k
+            Buffer dpool16(pool_f16.size() * sizeof(uint16_t));
+            dpool16.put(pool_f16.data(), pool_f16.size() * sizeof(uint16_t));
+            Buffer dsc32(size_t(tc.rows) * tc.score_stride * 4), dsc16(size_t(tc.rows) * tc.score_stride * 4);
+            std::vector<float> init_sc(size_t(tc.rows) * tc.score_stride, 777.0f);
+            dsc32.put(init_sc.data(), init_sc.size() * 4);
+            dsc16.put(init_sc.data(), init_sc.size() * 4);
+
+            Buffer dat(8);
+            const long long h_at = static_cast<long long>(tc.pos);
+            dat.put(&h_at, 8);
+            const long long* at_p = tc.use_at ? dat.as<long long>() : nullptr;
+            const int64_t call_pos = tc.use_at ? 0 : tc.pos;
+
+            setenv("STRATA_METAL_QSA_MPP", tc.mpp_mode ? "1" : "0", 1);
+            p::q4_qsa_score(diq.as(), dpool32.as(), dsc32.as(), tc.score_stride, tc.max_blocks,
+                            tc.idx_heads, tc.idx_dim, idx_block, call_pos, tc.rows, s, at_p);
+            p::q4_qsa_score_f16(diq.as(), dpool16.as<uint16_t>(), dsc16.as(), tc.score_stride, tc.max_blocks,
+                                tc.idx_heads, tc.idx_dim, idx_block, call_pos, tc.rows, s, at_p);
+            ck(g::stream_synchronize(s));
+
+            auto g32 = dsc32.read(size_t(tc.rows) * tc.score_stride);
+            auto g16 = dsc16.read(size_t(tc.rows) * tc.score_stride);
+            int mm = 0;
+            float max_err = 0.0f;
+            for (int t = 0; t < tc.rows; ++t) {
+                for (int b = 0; b < tc.score_stride; ++b) {
+                    const size_t idx = size_t(t) * tc.score_stride + b;
+                    const float a = g32[idx], c = g16[idx];
+                    if (b >= tc.max_blocks) {
+                        if (a != 777.0f || c != 777.0f) ++mm;
+                    } else if (!std::isfinite(a) || !std::isfinite(c)) {
+                        if (!(std::isinf(a) && std::isinf(c) && a < 0.0f && c < 0.0f)) ++mm;
+                    } else {
+                        const float err = std::abs(c - a);
+                        max_err = std::max(max_err, err);
+                        if (err > 2e-3f) ++mm;
+                    }
+                }
+            }
+            std::printf("q4_qsa_score_f16 %s: %d mismatches, max_abs_err=%g\n", tc.name, mm, max_err);
+            bad += mm;
+        }
+    }
+
+    // 4) q4_qsa_score_seqs_metal_f16 vs q4_qsa_score_seqs_metal (3 seqs, mixed dense+sparse)
+    {
+        const int idx_heads = 16;
+        const int seq_pos0[3] = {600, 2600, 2400};
+        const int seq_m[3] = {2, 4, 1};
+        const int rows = 7;
+        const int max_blocks = 2610 / idx_block;
+        auto iq = values(size_t(rows) * idx_heads * idx_dim, 0.4f);
+        std::vector<long long> h_at(size_t(rows) * 2);
+        std::vector<std::unique_ptr<Buffer>> pools32, pools16;
+        for (int si = 0; si < 3; ++si) {
+            const int nb = (seq_pos0[si] + seq_m[si]) / idx_block + 2;
+            auto pf32 = values(size_t(nb) * idx_dim, 0.45f + 0.05f * si);
+            std::vector<uint16_t> pf16(pf32.size());
+            for (size_t i = 0; i < pf32.size(); ++i) pf16[i] = f32_to_clamped_f16(pf32[i]);
+            pools32.push_back(make_buf(pf32));
+            pools16.push_back(make_buf(pf16));
+        }
+        const float* ptrs32[32]{};
+        const uint16_t* ptrs16[32]{};
+        int r = 0;
+        for (int si = 0; si < 3; ++si) {
+            for (int j = 0; j < seq_m[si]; ++j) {
+                h_at[2 * r] = seq_pos0[si] + j;
+                h_at[2 * r + 1] = seq_pos0[si] + j;
+                ptrs32[r] = pools32[si]->as();
+                ptrs16[r] = pools16[si]->as<uint16_t>();
+                ++r;
+            }
+        }
+        Buffer diq(iq);
+        auto dat = make_buf(h_at);
+        Buffer dsc32(size_t(rows) * max_blocks * 4), dsc16(size_t(rows) * max_blocks * 4);
+        p::q4_qsa_score_seqs_metal(diq.as(), ptrs32, dsc32.as(), max_blocks, max_blocks,
+                                   idx_heads, idx_dim, idx_block, dat->as<long long>(), rows, s);
+        p::q4_qsa_score_seqs_metal_f16(diq.as(), ptrs16, dsc16.as(), max_blocks, max_blocks,
+                                       idx_heads, idx_dim, idx_block, dat->as<long long>(), rows, s);
+        ck(g::stream_synchronize(s));
+        auto g32 = dsc32.read(size_t(rows) * max_blocks);
+        auto g16 = dsc16.read(size_t(rows) * max_blocks);
+        int mm = 0;
+        float max_err = 0.0f;
+        for (size_t i = 0; i < g32.size(); ++i) {
+            const float a = g32[i], c = g16[i];
+            if (!std::isfinite(a) || !std::isfinite(c)) {
+                if (!(std::isinf(a) && std::isinf(c) && a < 0.0f && c < 0.0f)) ++mm;
+            } else {
+                const float err = std::abs(c - a);
+                max_err = std::max(max_err, err);
+                if (err > 2e-3f) ++mm;
+            }
+        }
+        std::printf("q4_qsa_score_seqs_metal_f16: %d mismatches, max_abs_err=%g\n", mm, max_err);
+        bad += mm;
+    }
+
+    // 5) FP16 <-> FP32 serialization round-trip (all 65536 half bit patterns + unaligned save/load block mapping)
+    {
+        int rt_mm = 0;
+        for (uint32_t h = 0; h < 65536u; ++h) {
+            const uint16_t h16 = static_cast<uint16_t>(h);
+            const uint16_t exp_bits = h16 & 0x7C00u;
+            const float f = strata::quant::fp16_to_fp32(h16);
+            const uint16_t back = f32_to_clamped_f16(f);
+            if (exp_bits < 0x7C00u) {
+                // Every finite FP16 (normal, subnormal, +0, -0) round-trips bit-identically through FP32
+                if (back != h16) ++rt_mm;
+            } else if ((h16 & 0x03FFu) == 0u) {
+                // +/-Inf clamps to +/-65504 (0x7BFF / 0xFBFF)
+                const uint16_t want = (h16 & 0x8000u) ? 0xFBFFu : 0x7BFFu;
+                if (back != want) ++rt_mm;
+            } else {
+                // NaN maps to canonical quiet NaN 0x7E00
+                if (back != 0x7E00u) ++rt_mm;
+            }
+        }
+        if (f32_to_clamped_f16(1e9f) != 0x7BFFu || f32_to_clamped_f16(-1e9f) != 0xFBFFu) ++rt_mm;
+
+        // Unaligned save/load card-row mapping (first=1, n=15, r=4 -> blocks 0..3 at rows 2,6,10,14)
+        const int64_t r = 4, first = 1, n = 15;
+        const int64_t b0 = (first + r) / r - 1;
+        const int64_t b1 = (first + n) / r;
+        const size_t nb = size_t(b1 - b0);
+        const size_t f32_key_b = size_t(idx_dim) * sizeof(float);
+        auto src_f = values(size_t(b1) * idx_dim, 5.0f);
+        std::vector<uint16_t> dev_f16(size_t(b1) * idx_dim);
+        for (size_t i = 0; i < src_f.size(); ++i) dev_f16[i] = f32_to_clamped_f16(src_f[i]);
+        std::vector<uint8_t> card(size_t(n) * f32_key_b, 0u);
+        for (size_t bi = 0; bi < nb; ++bi) {
+            std::vector<float> tmp(idx_dim);
+            for (int d = 0; d < idx_dim; ++d)
+                tmp[d] = strata::quant::fp16_to_fp32(dev_f16[size_t(b0 + int64_t(bi)) * idx_dim + d]);
+            const size_t row_idx = size_t((b0 + int64_t(bi)) * r + r - 1 - first);
+            std::memcpy(card.data() + row_idx * f32_key_b, tmp.data(), f32_key_b);
+        }
+        std::vector<uint16_t> restored_f16(size_t(b1) * idx_dim, 0xBEEFu);
+        for (size_t bi = 0; bi < nb; ++bi) {
+            std::vector<float> tmp(idx_dim);
+            const size_t row_idx = size_t((b0 + int64_t(bi)) * r + r - 1 - first);
+            std::memcpy(tmp.data(), card.data() + row_idx * f32_key_b, f32_key_b);
+            for (int d = 0; d < idx_dim; ++d)
+                restored_f16[size_t(b0 + int64_t(bi)) * idx_dim + d] = f32_to_clamped_f16(tmp[d]);
+        }
+        for (size_t i = size_t(b0) * idx_dim; i < size_t(b1) * idx_dim; ++i) {
+            if (restored_f16[i] != dev_f16[i]) ++rt_mm;
+        }
+        std::printf("qsa_idx_pool_f16 save/load round-trip: %d mismatches\n", rt_mm);
+        bad += rt_mm;
+    }
+
+    restore_env();
+    return bad;
+}
+
 }  // namespace
 
 int main() {
@@ -5073,6 +5429,7 @@ int main() {
     bad += test_gr_up_mean_mpp(s);
     bad += test_gr_agg_defer_parity(s);
     bad += test_qsa_256k_decode_and_score_sizing(s);
+    bad += test_qsa_idx_pool_f16_parity(s);
     ck(g::stream_destroy(s));
     if (bad) std::printf("FAIL: %d total mismatches\n", bad);
     else std::printf("PASS: all Qwen4 Metal parity checks\n");
