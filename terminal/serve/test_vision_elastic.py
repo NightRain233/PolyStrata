@@ -1457,6 +1457,133 @@ class ElasticReleaseAfterEncode(unittest.TestCase):
         self.assertFalse(svc._vision_quiescing)
         self.assertEqual(svc.live_reqs, {})
 
+    def test_idle_down_cleans_up_dangling_proc_or_in_shm_when_not_alive_and_no_vram_held(self):
+        for field in ("proc", "_in_shm"):
+            for release_flag in (False, True):
+                with self.subTest(field=field, release_after_encode=release_flag):
+                    svc, eng, vis, _ = self._make_recording(release_after_encode=release_flag)
+                    vis.up = False
+                    vis.proc = None
+                    vis._in_shm = None
+                    # Keep on_cpu=True across unload() to verify mock ElasticVision still returns "nothing" on 2nd tick.
+                    vis.on_cpu = True
+                    svc.vision_held = False
+                    svc.last_image_at = time.time() if release_flag else 0.0
+                    setattr(vis, field, mock.Mock())
+
+                    orig_unload = vis.unload
+
+                    def cleanup_unload():
+                        vis.proc = None
+                        vis._in_shm = None
+                        orig_unload()
+
+                    vis.unload = cleanup_unload
+
+                    self.assertEqual(svc._vision_idle_down(), "down")
+                    self.assertEqual(vis.unloads, 1)
+                    self.assertIsNone(vis.proc)
+                    self.assertIsNone(vis._in_shm)
+                    self.assertEqual(eng.calls, [])
+                    self.assertEqual(svc._vision_idle_down(), "nothing")
+                    self.assertEqual(vis.unloads, 1)
+
+    def test_release_after_encode_clears_vision_held_when_engine_dies_during_vram_restore(self):
+        svc, eng, vis, _ = self._make_recording(release_after_encode=True)
+        orig_vram = eng.vram
+        calls = {"n": 0}
+
+        def dying_vram(reserve_mib, timeout=120.0, device=None):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                eng.loaded = False
+                raise EngineDied("engine exited during VRAM restore")
+            return orig_vram(reserve_mib, timeout=timeout, device=device)
+
+        eng.vram = dying_vram
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            ids, _, _ = svc.prepare([{"role": "user", "content": [{"type": "text", "text": "die"}, IMAGE]}], None, {})
+        self.assertGreater(len(ids), 0)
+        self.assertFalse(vis.up)
+        self.assertEqual(vis.unloads, 1)
+        self.assertFalse(svc.vision_held)
+        self.assertIn("failed to restore engine VRAM after encoding", out.getvalue())
+
+    def test_multiple_uncached_tool_images_share_single_start_and_release_cycle(self):
+        # 3 valid uncached tool images -> 1 start, 3 encodes, 1 unload, 2 VRAM calls ([2048, 0]).
+        svc, eng, vis, trace = self._make_recording(release_after_encode=True)
+        msgs = [
+            {"role": "user", "content": "inspect all three"},
+            {"role": "tool", "tool_call_id": "t1", "content": [
+                {"type": "image", "source": "a.png"},
+                {"type": "image", "source": "b.png"},
+            ]},
+            {"role": "tool", "tool_call_id": "t2", "content": [
+                {"type": "image", "source": "c.png"},
+            ]},
+        ]
+        svc._note_unreadable_tool_images(msgs)
+        self.assertFalse(vis.up)
+        self.assertFalse(svc.vision_held)
+        self.assertEqual(vis.starts, 1)
+        self.assertEqual(vis.unloads, 1)
+        self.assertEqual(eng.calls, [2048, 0])
+        self.assertEqual(
+            trace,
+            [("vram", 2048), ("restart",), ("encode", "a.png"), ("encode", "b.png"), ("encode", "c.png"), ("unload",), ("vram", 0)],
+        )
+        self.assertEqual(msgs[1]["content"][0]["type"], "image")
+        self.assertEqual(msgs[1]["content"][1]["type"], "image")
+        self.assertEqual(msgs[2]["content"][0]["type"], "image")
+
+        # Mixed batch with one unreadable image in the middle still uses a single start/release cycle.
+        svc2, eng2, vis2, trace2 = self._make_recording(release_after_encode=True)
+        orig_encode2 = vis2.encode
+
+        def fail_second(source):
+            if source == "bad.png":
+                trace2.append(("encode", source))
+                raise ValueError("corrupt tool image")
+            return orig_encode2(source)
+
+        vis2.encode = fail_second
+        msgs2 = [
+            {"role": "user", "content": "check mixed"},
+            {"role": "tool", "tool_call_id": "t1", "content": [
+                {"type": "image", "source": "ok1.png"},
+                {"type": "image", "source": "bad.png"},
+                {"type": "image", "source": "ok2.png"},
+            ]},
+        ]
+        svc2._note_unreadable_tool_images(msgs2)
+        self.assertFalse(vis2.up)
+        self.assertFalse(svc2.vision_held)
+        self.assertEqual(vis2.starts, 1)
+        self.assertEqual(vis2.unloads, 1)
+        self.assertEqual(eng2.calls, [2048, 0])
+        self.assertEqual(
+            trace2,
+            [("vram", 2048), ("restart",), ("encode", "ok1.png"), ("encode", "bad.png"), ("encode", "ok2.png"), ("unload",), ("vram", 0)],
+        )
+        self.assertEqual(msgs2[1]["content"][0]["type"], "image")
+        self.assertEqual(msgs2[1]["content"][1], {"type": "text", "text": "[image omitted: corrupt tool image]"})
+        self.assertEqual(msgs2[1]["content"][2]["type"], "image")
+
+    def test_idle_down_logs_deferred_post_encode_release_on_retry(self):
+        svc, eng, vis, _ = self._make_recording(release_after_encode=True)
+        vis.up = True
+        svc.vision_held = True
+        svc.last_image_at = time.time()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(svc._vision_idle_down(), "down")
+        self.assertFalse(vis.up)
+        self.assertFalse(svc.vision_held)
+        self.assertEqual(eng.calls, [0])
+        self.assertIn("the image encoder stopped after deferred post-encode release", out.getvalue())
+        self.assertNotIn("without a picture", out.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

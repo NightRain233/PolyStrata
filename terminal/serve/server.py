@@ -10088,6 +10088,8 @@ class Service:
                         back = (f"; the expert cache took its VRAM back ({out.get('expert_cache_mib')} of "
                                 f"{out.get('expert_cache_full_mib')} MiB)")
                 except Exception as e:  # noqa: BLE001 - leave vision_held=True so _vision_idle_down can retry
+                    if not self.loaded():
+                        self.vision_held = False
                     print(f"[strata] images: failed to restore engine VRAM after encoding ({e})", flush=True)
             else:
                 self.vision_held = False
@@ -10100,7 +10102,8 @@ class Service:
         "down", "busy" (a request holds the turn, or a picture came more recently) or "nothing" (not elastic or not
         holding anything)."""
         v = self.vision
-        if not getattr(v, "elastic", False) or not (self.vision_held or v.alive()):
+        has_dangling = (getattr(v, "proc", None) is not None or getattr(v, "_in_shm", None) is not None)
+        if not getattr(v, "elastic", False) or not (self.vision_held or v.alive() or has_dangling):
             return "nothing"
         ignore_age = force or getattr(v, "elastic_release_after_encode", False)
         if not ignore_age and time.time() - self.last_image_at < v.elastic_idle_s:
@@ -10109,7 +10112,8 @@ class Service:
             return "busy"
         quiesced = False
         try:
-            if not (self.vision_held or v.alive()):
+            has_dangling = (getattr(v, "proc", None) is not None or getattr(v, "_in_shm", None) is not None)
+            if not (self.vision_held or v.alive() or has_dangling):
                 return "nothing"
             if not ignore_age and time.time() - self.last_image_at < v.elastic_idle_s:
                 return "busy"
@@ -10133,8 +10137,12 @@ class Service:
                 self.vision_held = False
             # also when the cache never made room (a layer split, an engine without --vram-elastic): the stop happened
             if was_alive:
-                print(f"[strata] images: the image encoder stopped after {v.elastic_idle_s:g} s without a picture{back}",
-                      flush=True)
+                if getattr(v, "elastic_release_after_encode", False) and not force:
+                    print(f"[strata] images: the image encoder stopped after deferred post-encode release{back}",
+                          flush=True)
+                else:
+                    print(f"[strata] images: the image encoder stopped after {v.elastic_idle_s:g} s without a picture{back}",
+                          flush=True)
             elif back:
                 print(f"[strata] images: the expert cache took its VRAM back after an earlier encoder stop{back[1:]}",
                       flush=True)
@@ -11795,6 +11803,7 @@ class Service:
         the conversation; a picture the user sends keeps the 400.  A picture that encodes stays in the cache, so the
         prompt's own encode below finds it."""
         fetched = {}                     # a URL's bytes, so prepare() does not download the same picture again
+        uncached: list[tuple[list, int, str | bytes]] = []
         for m in messages:
             content = m.get("content")
             if m.get("role") != "tool" or not isinstance(content, list):
@@ -11819,16 +11828,7 @@ class Service:
                                 else (hasattr(self.vision, "all_cached") and self.vision.all_cached([src]))
                             )
                             if not cached_hit:
-                                with self._turn(cancel):  # the encoder takes its turn with the requests (see below)
-                                    use_quiesce = not getattr(self.vision, "cpu_only", False)
-                                    quiesce_ctx = self._quiesce_batch(cancel) if use_quiesce else contextlib.nullcontext()
-                                    with quiesce_ctx:
-                                        try:
-                                            if not (hasattr(self.vision, "all_cached") and self.vision.all_cached([src])):
-                                                self._vision_up(cancel)   # an elastic encoder is not running until a picture needs it
-                                            self.vision.encode(src)
-                                        finally:
-                                            self._vision_release_after_encode()
+                                uncached.append((content, n, src))
                         else:
                             # Hy4-Flash in-process vision: validate readability without invoking a sidecar encoder
                             Vision.normalize(src if isinstance(src, bytes) else Vision.load(src))
@@ -11839,6 +11839,26 @@ class Service:
                 if why is not None:
                     print(f"[strata] a picture a tool returned was left out of the prompt: {why}", flush=True)
                     content[n] = {"type": "text", "text": f"[image omitted: {why}]"}
+        if uncached:
+            with self._turn(cancel):  # the encoder takes its turn with the requests (see below)
+                use_quiesce = not getattr(self.vision, "cpu_only", False)
+                quiesce_ctx = self._quiesce_batch(cancel) if use_quiesce else contextlib.nullcontext()
+                with quiesce_ctx:
+                    try:
+                        for content, n, src in uncached:
+                            if cancel is not None and cancel.is_set():
+                                raise ClientGone()
+                            try:
+                                if not (hasattr(self.vision, "all_cached") and self.vision.all_cached([src])):
+                                    self._vision_up(cancel)   # an elastic encoder is not running until a picture needs it
+                                self.vision.encode(src)
+                            except ModelBusy:
+                                raise
+                            except (ValueError, OSError, RuntimeError) as e:    # RuntimeError: the encoder did not start
+                                print(f"[strata] a picture a tool returned was left out of the prompt: {e}", flush=True)
+                                content[n] = {"type": "text", "text": f"[image omitted: {e}]"}
+                    finally:
+                        self._vision_release_after_encode()
         return fetched
 
     def drop_oldest_turns(self, messages, tools, kwargs, ids, max_new):
