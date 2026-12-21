@@ -89,6 +89,7 @@ bool qsa_mpp_ready() {
         if (src.empty()) return false;
         std::string err;
         return gpu::metal::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_score_mpp_32x64", err) != nullptr &&
+               gpu::metal::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_score_mpp_16x32", err) != nullptr &&
                gpu::metal::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_pack_k", err) != nullptr &&
                gpu::metal::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_score_mpp_64x64_f16k", err) != nullptr &&
                gpu::metal::pipeline("poly_qsa_mpp", src.c_str(), "q4_qsa_pack_q", err) != nullptr &&
@@ -969,9 +970,9 @@ void q4_qsa_score(const float* idx_q, const float* idx_pool, float* score, int s
         }
     };
     const bool aligned16 = ((uintptr_t(idx_q) | uintptr_t(idx_pool)) & 15u) == 0u;
-    if (gpu::metal::optimize() && rows >= 4 && idx_dim == 128 &&
+    if (gpu::metal::optimize() && rows >= 2 && (rows >= 4 || max_blocks >= 512) && idx_dim == 128 &&
         idx_heads >= 1 && idx_heads <= 16 && idx_block > 0 && aligned16) {
-        if (rows > 16 && qsa_mpp_enabled() && qsa_mpp_ready()) {
+        if (qsa_mpp_enabled() && qsa_mpp_ready()) {
             if (rows >= 32 && max_blocks >= 64) {
                 const int blocks_pad64 = (max_blocks + 63) & ~63;
                 const size_t kh_b = size_t(blocks_pad64) * 128ULL * 2ULL;
@@ -1003,18 +1004,22 @@ void q4_qsa_score(const float* idx_q, const float* idx_pool, float* score, int s
                 }
             }
             push_score_hint(4ULL * uint64_t(max_blocks) * uint64_t(idx_dim));
-            run_qsa_mpp("q4_qsa_score_mpp_32x64", a, stream,
-                        {grid_div(size_t(max_blocks), 64), grid_div(size_t(rows), 32), 1}, 128,
-                        {a.p, at ? 4u : 3u, true, nullptr, modes, sizes});
+            if (rows > 16) {
+                run_qsa_mpp("q4_qsa_score_mpp_32x64", a, stream,
+                            {grid_div(size_t(max_blocks), 64), grid_div(size_t(rows), 32), 1}, 128,
+                            {a.p, at ? 4u : 3u, true, nullptr, modes, sizes});
+            } else {
+                run_qsa_mpp("q4_qsa_score_mpp_16x32", a, stream,
+                            {grid_div(size_t(max_blocks), 32), grid_div(size_t(rows), 16), 1}, 64,
+                            {a.p, at ? 4u : 3u, true, nullptr, modes, sizes});
+            }
             return;
         }
-        if (at == nullptr) {
-            push_score_hint(4ULL * uint64_t(max_blocks) * uint64_t(idx_dim));
-            run("q4_qsa_score_batch_mma", a, stream,
-                {grid_div(size_t(max_blocks), 32), grid_div(size_t(rows), 16), 1}, 128,
-                {a.p, 3, true, nullptr, modes, sizes});
-            return;
-        }
+        push_score_hint(4ULL * uint64_t(max_blocks) * uint64_t(idx_dim));
+        run("q4_qsa_score_batch_mma", a, stream,
+            {grid_div(size_t(max_blocks), 32), grid_div(size_t(rows), 16), 1}, 128,
+            {a.p, at ? 4u : 3u, true, nullptr, modes, sizes});
+        return;
     }
     push_score_hint(4ULL * uint64_t(max_blocks) * uint64_t(idx_dim));
     const int bpw = (max_blocks >= 512) ? 4 : 1;

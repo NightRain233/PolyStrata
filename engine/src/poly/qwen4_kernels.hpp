@@ -193,6 +193,34 @@ void q4_idx_store_pool_seqs(const float* idx_kraw, const float* w_k_norm, const 
                             const long long* at, int idx_dim, int idx_block, int n_rot, float theta_scale,
                             int sections, int rows, float eps, void* stream);
 
+/// Computes Metal `score_` workspace size in floats for Qwen4.
+/// Metal dense attention uses online softmax (attend_split_floats() == 0) and never reads `score_`, so only
+/// QSA/NVFP4 split-K partial buffers (<= 16 rows) and QSA score buffers require space: temporary `scratch_batch_`
+/// (`is_batch_scratch == true`, freed at `end_read()`) sizes up to 512 rows capped at 64 MiB (floor 64 rows to
+/// preserve 64-row MPP prefill tiles and avoid micro-chunk dispatch overhead), while permanently resident
+/// `scratch_few_` (`is_batch_scratch == false`) sizes for decode/RO-burst windows (max(16, window) * max_blocks).
+inline size_t q4_metal_score_floats(int max_context, int n_head, int head_dim, int window,
+                                    int qsa_sel_cap, int min_idx_block, bool basinkv_on, bool nvfp4_kv,
+                                    bool is_batch_scratch) {
+    if (basinkv_on || max_context <= 0 || n_head <= 0 || head_dim <= 0) return 0;
+    const size_t qsa_chunks = qsa_sel_cap > 0 ? size_t((qsa_sel_cap + 63) / 64) : 0;
+    const size_t qsa_part_sf = qsa_chunks > 0 ? size_t(16) * size_t(n_head) * qsa_chunks * size_t(head_dim + 2) : 0;
+    const size_t nvfp4_part_sf = nvfp4_kv ? size_t(16) * size_t(n_head) * size_t(32) * size_t(head_dim + 2) : 0;
+    const int qsa_blk = min_idx_block > 0 ? min_idx_block : 4;
+    const size_t max_blocks = size_t((int64_t(max_context) + int64_t(qsa_blk) - 1) / int64_t(qsa_blk));
+    int min_rows = 16;
+    if (is_batch_scratch) {
+        constexpr size_t kBatchCapFloats = size_t(16) << 20;  // 64 MiB temporary prefill score cap
+        const size_t fit = max_blocks > 0 ? (kBatchCapFloats / max_blocks) : size_t(512);
+        const int fit_rows = fit < size_t(512) ? int(fit) : 512;
+        min_rows = fit_rows > 64 ? fit_rows : 64;
+    }
+    const int score_rows = window > min_rows ? window : min_rows;
+    const size_t qsa_score_min = qsa_sel_cap > 0 ? size_t(score_rows) * max_blocks : 0;
+    const size_t best_part = qsa_part_sf > nvfp4_part_sf ? qsa_part_sf : nvfp4_part_sf;
+    return qsa_score_min > best_part ? qsa_score_min : best_part;
+}
+
 /// Scores complete pooled blocks b in [0, max_blocks) for `rows` queries idx_q [rows, idx_heads, idx_dim]:
 ///   score[t, b] = (b < (p+1)/idx_block) ? (1/sqrt(idx_dim)) * sum_h relu(dot(idx_q[t, h], idx_pool[b])) : -inf.
 void q4_qsa_score(const float* idx_q, const float* idx_pool, float* score, int score_stride,

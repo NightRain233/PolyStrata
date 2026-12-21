@@ -945,9 +945,11 @@ kernel void q4_qsa_score_batch_mma(constant Q4Args& a [[buffer(0)]],
     const uint ti = sg_t * 8u + (lane >> 2u);
     const uint bi = sg_b * 16u + (lane & 3u) * 4u;
 
+    device const long* at = static_cast<device const long*>(a.p[3]);
+    const long base_pos = at ? at[0] : a.pos;
     device float* score = static_cast<device float*>(a.p[2]);
     const int t_last = min(t0 + 16, rows) - 1;
-    const long nv_max = (a.pos + long(t_last) + 1l) / long(idx_block);
+    const long nv_max = (base_pos + long(t_last) + 1l) / long(idx_block);
 
     // Causal early-out: entire tile lies beyond the last valid block for all rows in this tile.
     if (long(b0) >= nv_max) {
@@ -1034,7 +1036,7 @@ kernel void q4_qsa_score_batch_mma(constant Q4Args& a [[buffer(0)]],
     const int t = t0 + int(ti);
     if (t < rows) {
         const float inv_sqrt_d = rsqrt(128.0f);
-        const long nv = (a.pos + long(t) + 1l) / long(idx_block);
+        const long nv = (base_pos + long(t) + 1l) / long(idx_block);
         const ulong row_off = ulong(t) * ulong(score_stride);
         const float4 vals = tot * inv_sqrt_d;
 #pragma clang loop unroll(full)
@@ -1527,21 +1529,20 @@ kernel void q4_qsa_topk_small_kernel(constant Q4Args& a [[buffer(0)]],
 template [[host_name("q4_qsa_topk_small_4")]]  kernel decltype(q4_qsa_topk_small_kernel<4>)  q4_qsa_topk_small_kernel<4>;
 template [[host_name("q4_qsa_topk_small_16")]] kernel decltype(q4_qsa_topk_small_kernel<16>) q4_qsa_topk_small_kernel<16>;
 
-// 2-pass 11-bit radix QSA top-K for large contexts (4096 < score_stride, nv <= 65534, top_blocks <= 512).
+// 2-pass 11-bit radix QSA top-K for large contexts (4096 < score_stride, top_blocks <= 512, arbitrary nv).
 // Pass 1 builds a 2048-bin histogram (top 11 bits) in 1 coalesced float4 DRAM pass; Pass 2 collects strictly-greater
 // block IDs into s_gt[512] and target-bucket candidates into TG memory (<= 2048). Remaining 21 bits, lowest-ID tie
-// breaking, and 512-element bitonic sort all execute purely in TG memory (0 extra DRAM passes!).
-// Automatically falls back to the exact 4-pass radix + chunk-of-256 path if target bucket > 2048, top_blocks > 512,
-// or nv > 65534.
-// Grid: {rows, 1, 1}, Threads: 256 (8 warps). Total TG memory: 25.1 KiB (< 32 KiB).
+// breaking (reusing dead hist[0..2047] then s_cand_key[0..n_eq) for equal-score IDs), and 512-element bitonic sort
+// all execute purely in TG memory (0 extra DRAM passes!).
+// Automatically falls back to the exact 4-pass radix + chunk-of-256 path if target bucket > 2048 or top_blocks > 512.
+// Grid: {rows, 1, 1}, Threads: 256 (8 warps). Total TG memory: 26,684 B (~26.1 KiB < 32 KiB).
 kernel void q4_qsa_topk_large_2pass(constant Q4Args& a [[buffer(0)]],
                                     uint qi [[threadgroup_position_in_grid]],
                                     uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup atomic_uint hist[2048];   // 8,192 B (also reused as hist[0..255] in TG radix & fallback)
-    threadgroup uint s_cand_key[2048];    // 8,192 B (also reused as s_cand / int s_win[512] in fallback)
-    threadgroup ushort s_cand_id[2048];   // 4,096 B
-    threadgroup ushort s_gt[512];         // 1,024 B
-    threadgroup ushort s_eq[2048];        // 4,096 B
+    threadgroup atomic_uint hist[2048];   // 8,192 B (also reused for eq IDs, TG radix hist[0..255], and fallback)
+    threadgroup uint s_cand_key[2048];    // 8,192 B (also reused for tie-break IDs and fallback s_cand / s_win[512])
+    threadgroup uint s_cand_id[2048];     // 8,192 B
+    threadgroup uint s_gt[512];           // 2,048 B
     threadgroup int s_wt[8];              //    32 B
     threadgroup int s_target_bin;         //     4 B
     threadgroup int s_above;              //     4 B
@@ -1579,7 +1580,7 @@ kernel void q4_qsa_topk_large_2pass(constant Q4Args& a [[buffer(0)]],
     const bool aligned4 = ((ulong(score_stride) & 3ul) == 0ul) && (a.n[5] != 0);
     const int nv4 = nv >> 2;
 
-    if (top_blocks > 0 && top_blocks <= 512 && nv <= 65534) {
+    if (top_blocks > 0 && top_blocks <= 512) {
         // ---- Pass 1: 11-bit (2048-bin) histogram over sc[0..nv) ----
 #pragma clang loop unroll(full)
         for (uint j = 0u; j < 8u; ++j) {
@@ -1667,11 +1668,11 @@ kernel void q4_qsa_topk_large_2pass(constant Q4Args& a [[buffer(0)]],
                         const uint k = ks[lane4];
                         const uint bin = k >> 21u;
                         if (bin > tbin) {
-                            s_gt[atomic_fetch_add_explicit(&s_gt_cnt, 1, memory_order_relaxed)] = ushort(b0 + lane4);
+                            s_gt[atomic_fetch_add_explicit(&s_gt_cnt, 1, memory_order_relaxed)] = uint(b0 + lane4);
                         } else if (bin == tbin) {
                             const int idx = atomic_fetch_add_explicit(&s_cand_cnt, 1, memory_order_relaxed);
                             s_cand_key[idx] = k;
-                            s_cand_id[idx] = ushort(b0 + lane4);
+                            s_cand_id[idx] = uint(b0 + lane4);
                         }
                     }
                 }
@@ -1680,11 +1681,11 @@ kernel void q4_qsa_topk_large_2pass(constant Q4Args& a [[buffer(0)]],
                     const uint k = order_key_safe(sc[b_tail]);
                     const uint bin = k >> 21u;
                     if (bin > tbin) {
-                        s_gt[atomic_fetch_add_explicit(&s_gt_cnt, 1, memory_order_relaxed)] = ushort(b_tail);
+                        s_gt[atomic_fetch_add_explicit(&s_gt_cnt, 1, memory_order_relaxed)] = uint(b_tail);
                     } else if (bin == tbin) {
                         const int idx = atomic_fetch_add_explicit(&s_cand_cnt, 1, memory_order_relaxed);
                         s_cand_key[idx] = k;
-                        s_cand_id[idx] = ushort(b_tail);
+                        s_cand_id[idx] = uint(b_tail);
                     }
                 }
             } else {
@@ -1692,11 +1693,11 @@ kernel void q4_qsa_topk_large_2pass(constant Q4Args& a [[buffer(0)]],
                     const uint k = order_key_safe(sc[b]);
                     const uint bin = k >> 21u;
                     if (bin > tbin) {
-                        s_gt[atomic_fetch_add_explicit(&s_gt_cnt, 1, memory_order_relaxed)] = ushort(b);
+                        s_gt[atomic_fetch_add_explicit(&s_gt_cnt, 1, memory_order_relaxed)] = uint(b);
                     } else if (bin == tbin) {
                         const int idx = atomic_fetch_add_explicit(&s_cand_cnt, 1, memory_order_relaxed);
                         s_cand_key[idx] = k;
-                        s_cand_id[idx] = ushort(b);
+                        s_cand_id[idx] = uint(b);
                     }
                 }
             }
@@ -1768,7 +1769,7 @@ kernel void q4_qsa_topk_large_2pass(constant Q4Args& a [[buffer(0)]],
             const uint thr = prefix | uint(s_digit);
             const int eq_budget = top_blocks - s_above;
 
-            // Partition s_cand into k > thr (-> s_gt) and k == thr (-> s_eq)
+            // Partition s_cand into k > thr (-> s_gt) and k == thr (-> hist[0..n_eq), reusing dead hist storage)
             if (tid == 0u) atomic_store_explicit(&s_eq_cnt, 0, memory_order_relaxed);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             for (int i = int(tid); i < n_cand; i += 256) {
@@ -1776,7 +1777,8 @@ kernel void q4_qsa_topk_large_2pass(constant Q4Args& a [[buffer(0)]],
                 if (k > thr) {
                     s_gt[atomic_fetch_add_explicit(&s_gt_cnt, 1, memory_order_relaxed)] = s_cand_id[i];
                 } else if (k == thr) {
-                    s_eq[atomic_fetch_add_explicit(&s_eq_cnt, 1, memory_order_relaxed)] = s_cand_id[i];
+                    const int idx = atomic_fetch_add_explicit(&s_eq_cnt, 1, memory_order_relaxed);
+                    atomic_store_explicit(&hist[idx], s_cand_id[i], memory_order_relaxed);
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1786,18 +1788,25 @@ kernel void q4_qsa_topk_large_2pass(constant Q4Args& a [[buffer(0)]],
                 if (n_eq <= eq_budget) {
                     const int gt_base = atomic_load_explicit(&s_gt_cnt, memory_order_relaxed);
                     for (int i = int(tid); i < n_eq; i += 256) {
-                        s_gt[gt_base + i] = s_eq[i];
+                        s_gt[gt_base + i] = atomic_load_explicit(&hist[i], memory_order_relaxed);
                     }
                 } else {
-                    // 2-pass ascending 8-bit radix select over unique ushort IDs in s_eq[0..n_eq) (lowest ID wins ties!).
+                    // Move equal-score IDs out of hist[0..n_eq) into now-dead s_cand_key[0..n_eq) so hist[0..255]
+                    // can run ascending 8-bit radix select over unique uint IDs (lowest ID wins ties!).
+                    for (int i = int(tid); i < n_eq; i += 256) {
+                        s_cand_key[i] = atomic_load_explicit(&hist[i], memory_order_relaxed);
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+
                     uint id_prefix = 0u;
                     int below = 0;
-                    for (int shift = 8; shift >= 0; shift -= 8) {
+                    const int start_shift = (nv <= 65536) ? 8 : ((nv <= 16777216) ? 16 : 24);
+                    for (int shift = start_shift; shift >= 0; shift -= 8) {
                         atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
                         threadgroup_barrier(mem_flags::mem_threadgroup);
-                        const uint hi_mask = (shift == 8) ? 0u : 0xFF00u;
+                        const uint hi_mask = (shift == start_shift) ? 0u : (0xFFFFFFFFu << uint(shift + 8));
                         for (int i = int(tid); i < n_eq; i += 256) {
-                            const uint id = uint(s_eq[i]);
+                            const uint id = s_cand_key[i];
                             if ((id & hi_mask) == id_prefix) {
                                 atomic_fetch_add_explicit(&hist[(id >> uint(shift)) & 255u], 1u, memory_order_relaxed);
                             }
@@ -1826,8 +1835,8 @@ kernel void q4_qsa_topk_large_2pass(constant Q4Args& a [[buffer(0)]],
                     }
                     const uint id_thr = id_prefix;
                     for (int i = int(tid); i < n_eq; i += 256) {
-                        const ushort id = s_eq[i];
-                        if (uint(id) <= id_thr) {
+                        const uint id = s_cand_key[i];
+                        if (id <= id_thr) {
                             s_gt[atomic_fetch_add_explicit(&s_gt_cnt, 1, memory_order_relaxed)] = id;
                         }
                     }
@@ -1837,7 +1846,7 @@ kernel void q4_qsa_topk_large_2pass(constant Q4Args& a [[buffer(0)]],
 
             // ---- 512-element parallel bitonic sort ascending on s_gt[0..512) ----
             for (int j = int(tid); j < 512; j += 256) {
-                if (j >= top_blocks) s_gt[j] = 0xFFFFu;
+                if (j >= top_blocks) s_gt[j] = 0xFFFFFFFFu;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1847,8 +1856,8 @@ kernel void q4_qsa_topk_large_2pass(constant Q4Args& a [[buffer(0)]],
                     const uint ix0 = pos;
                     const uint ix1 = pos + j;
                     const bool asc = ((ix0 & k) == 0u);
-                    const ushort v0 = s_gt[ix0];
-                    const ushort v1 = s_gt[ix1];
+                    const uint v0 = s_gt[ix0];
+                    const uint v1 = s_gt[ix1];
                     if ((v0 > v1) == asc) {
                         s_gt[ix0] = v1;
                         s_gt[ix1] = v0;
@@ -1870,7 +1879,7 @@ kernel void q4_qsa_topk_large_2pass(constant Q4Args& a [[buffer(0)]],
         }
     }
 
-    // ---- Exact fallback (bkt_cnt > 2048 or top_blocks > 512 or nv > 65534): 4-pass 8-bit radix + chunk-of-256 ----
+    // ---- Exact fallback (bkt_cnt > 2048 or top_blocks > 512): 4-pass 8-bit radix + chunk-of-256 ----
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint prefix = 0u;
     int above = 0;

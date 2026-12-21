@@ -2211,15 +2211,22 @@ void Qwen4::alloc_caches() {
 
     // Ensure score_ holds dense attention scores (non-Metal) and QSA split-K partial buffers (<= 16 rows).
 #if defined(STRATA_GPU_METAL)
-    // Metal dense attention uses online softmax (attend_split_floats() == 0) and never reads score_; drop it under BasinKV.
-    const size_t dense_sf = basinkv_on() ? 0 : (size_t) chunk_ * (size_t) n_head_ * (size_t) opt_.max_context;
+    // Metal dense attention uses online softmax (attend_split_floats() == 0) and never reads score_; drop dense_sf
+    // unconditionally. Actual per-scratch score_floats_ is finalized in assign_scratch() for scratch_batch_ vs scratch_few_.
+    int min_idx_block = 0;
+    for (const auto& B : blocks_) {
+        if (B.idx_block > 0 && (min_idx_block == 0 || B.idx_block < min_idx_block)) min_idx_block = B.idx_block;
+    }
+    score_floats_ = q4_metal_score_floats(opt_.max_context, n_head_, head_dim_, opt_.window,
+                                          qsa_sel_cap_, min_idx_block, basinkv_on(), nvfp4_kv(),
+                                          rows_ >= kStageRows);
 #else
     const size_t dense_sf = (size_t) chunk_ * (size_t) n_head_ * (size_t) opt_.max_context;
-#endif
     const size_t qsa_chunks = (qsa_sel_cap_ > 0 && !basinkv_on()) ? (size_t) ((qsa_sel_cap_ + 63) / 64) : 0;
     const size_t qsa_part_sf = qsa_chunks > 0 ? size_t(16) * (size_t) n_head_ * qsa_chunks * (size_t) (head_dim_ + 2) : 0;
     const size_t qsa_score_min = (qsa_sel_cap_ > 0 && !basinkv_on()) ? (size_t) std::max(8, opt_.window) * (size_t) ((opt_.max_context + 3) / 4) : 0;
     score_floats_ = std::max({dense_sf, qsa_part_sf, qsa_score_min});
+#endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     score_ = (float*) dmalloc(score_floats_ * sizeof(float), "the attention's scores");
 #endif
@@ -2637,7 +2644,19 @@ void Qwen4::assign_scratch() {
         loop_cat_ = loop_delta_ = loop_lo_ = loop_stats_ = nullptr;
     }
 
-#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP)
+#if defined(STRATA_GPU_METAL)
+    {
+        int min_idx_block = 0;
+        for (const auto& B : blocks_) {
+            if (B.idx_block > 0 && (min_idx_block == 0 || B.idx_block < min_idx_block)) min_idx_block = B.idx_block;
+        }
+        const size_t sf = q4_metal_score_floats(opt_.max_context, n_head_, head_dim_, opt_.window,
+                                                qsa_sel_cap_, min_idx_block, basinkv_on(), nvfp4_kv(),
+                                                buf_rows_ >= kStageRows);
+        score_ = sf > 0 ? fbuf(sf) : nullptr;
+        if (scratch_ != nullptr) score_floats_ = sf;
+    }
+#elif defined(STRATA_USE_HIP)
     score_ = score_floats_ > 0 ? fbuf(score_floats_) : nullptr;
 #endif
 #if !defined(STRATA_GPU_METAL)
@@ -6452,9 +6471,13 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
         const int max_blocks = at ? (room(n) / B.idx_block) : (int) ((pos + n) / B.idx_block);
         const size_t hq = (size_t) n_head_ * head_dim_;
         const size_t iq = (size_t) idx_heads_ * idx_dim_;
-        int q_chunk = at ? n : std::max(1, std::min(n, (int) (score_floats_ / std::max(1, max_blocks))));
+        const int max_q_chunk = std::max(1, (int) (score_floats_ / (size_t) std::max(1, max_blocks)));
+        int q_chunk = at ? n : std::min(n, max_q_chunk);
         const bool hk_rec = kv_ring() > 0 && hk_recordable(B, n);
         if (hk_rec) q_chunk = std::min(q_chunk, hk_rows_per_call());
+        if (at && (size_t) q_chunk * (size_t) std::max(1, max_blocks) > score_floats_) {
+            throw std::logic_error("Qwen4 QSA: score_ workspace too small for recorded batch");
+        }
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
         bool try_v3_fused = q4_qsa_v3_enabled() && !hk_rec;
         bool all_v3_fused = try_v3_fused;
@@ -7095,18 +7118,24 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
         if (B.idx_block > 0 && sized > idx_top_k_) {
             const int max_blocks = sized / B.idx_block;
             const float* pool = (const float*) seq_buf(r.seq, S.idx_pool);
-            q4_qsa_score(idx_q_ + (size_t) i * iq, pool, score_, max_blocks, max_blocks,
-                         idx_heads_, idx_dim_, B.idx_block, r.pos, m, st_, ai);
-            q4_qsa_topk(score_, max_blocks, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
-                        qsa_top_blocks(B.idx_block), B.idx_block, r.pos, m, st_, ai);
-            if (nv4)
-                q4_qsa_attend_nvfp4(q_ + (size_t) i * hq, knv4, vnv4, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
-                                    att_ + (size_t) i * hq, score_, score_floats_, head_dim_, n_head_, n_kv_, m,
-                                    attn_scale_, 0, st_);
-            else
-                q4_qsa_attend(q_ + (size_t) i * hq, kc, vc, kq, vq, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
-                              att_ + (size_t) i * hq, score_, score_floats_, head_dim_, n_head_, n_kv_, m,
-                              attn_scale_, 0, st_);
+            const int q_chunk = std::max(1, std::min(m, (int) (score_floats_ / (size_t) std::max(1, max_blocks))));
+            const int top_blocks = qsa_top_blocks(B.idx_block);
+            for (int off = 0; off < m; off += q_chunk) {
+                const int mc = std::min(q_chunk, m - off);
+                const long long* ac = ai ? (ai + 2 * off) : nullptr;
+                q4_qsa_score(idx_q_ + (size_t) (i + off) * iq, pool, score_, max_blocks, max_blocks,
+                             idx_heads_, idx_dim_, B.idx_block, r.pos + off, mc, st_, ac);
+                q4_qsa_topk(score_, max_blocks, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
+                            top_blocks, B.idx_block, r.pos + off, mc, st_, ac);
+                if (nv4)
+                    q4_qsa_attend_nvfp4(q_ + (size_t) (i + off) * hq, knv4, vnv4, qsa_sel_ids_, qsa_sel_cap_,
+                                        qsa_sel_count_, att_ + (size_t) (i + off) * hq, score_, score_floats_,
+                                        head_dim_, n_head_, n_kv_, mc, attn_scale_, 0, st_);
+                else
+                    q4_qsa_attend(q_ + (size_t) (i + off) * hq, kc, vc, kq, vq, qsa_sel_ids_, qsa_sel_cap_,
+                                  qsa_sel_count_, att_ + (size_t) (i + off) * hq, score_, score_floats_, head_dim_,
+                                  n_head_, n_kv_, mc, attn_scale_, 0, st_);
+            }
         } else if (nv4) {
             q4_attend_nvfp4(q_ + (size_t) i * hq, knv4, vnv4, r.pos, m, att_ + (size_t) i * hq, score_, score_floats_,
                             head_dim_, n_head_, n_kv_, attn_scale_, st_, false, ai, sized, 0, nullptr);
