@@ -11,10 +11,12 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <random>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace p = strata::poly;
@@ -232,7 +234,7 @@ std::vector<float> ref_dense_fp64(const std::vector<float>& Q, const std::vector
 
 // 1. Bit-exact store tests: edge values, geometries, single-plane, ring wrap, rows > ring, device `at`.
 int test_kv_store_bit_exact(g::Stream s) {
-    std::printf("[1/4] q4_kv_store_nvfp4 & q4_kv_store_nvfp4_at (bit-exact vs host codec)\n");
+    std::printf("[1/5] q4_kv_store_nvfp4 & q4_kv_store_nvfp4_at (bit-exact vs host codec)\n");
     int bad = 0;
     std::mt19937 rng(42);
     std::normal_distribution<float> nd(0.0f, 1.0f);
@@ -528,7 +530,7 @@ int test_kv_store_bit_exact(g::Stream s) {
 
 // 2. QSA sparse attention parity: prefill MMA, SIMT fallback, decode split, ring, negative sel_ids, gated_try.
 int test_qsa_attend_nvfp4(g::Stream s) {
-    std::printf("[2/4] q4_qsa_attend_nvfp4 & q4_qsa_attend_nvfp4_gated_try (vs FP64 ref)\n");
+    std::printf("[2/5] q4_qsa_attend_nvfp4 & q4_qsa_attend_nvfp4_gated_try (vs FP64 ref)\n");
     int bad = 0;
     std::mt19937 rng(1337);
     std::normal_distribution<float> nd(0.0f, 0.5f);
@@ -796,7 +798,7 @@ int test_qsa_attend_nvfp4(g::Stream s) {
 
 // 3. Dense causal / whole NVFP4 attention parity + two-piece ml_out merge_attn_piece.
 int test_dense_attend_nvfp4(g::Stream s) {
-    std::printf("[3/4] q4_attend_nvfp4 (causal, whole, at+room, ring, MMA/SIMT, ml_out+merge)\n");
+    std::printf("[3/5] q4_attend_nvfp4 (causal, whole, at+room, ring, MMA/SIMT, ml_out+merge)\n");
     int bad = 0;
     std::mt19937 rng(2026);
     std::normal_distribution<float> nd(0.0f, 0.5f);
@@ -1000,7 +1002,7 @@ int test_dense_attend_nvfp4(g::Stream s) {
 
 // 4. q4_kv_compact_all_layers with kv_mode = 2 (NVFP4): bit-exact multi-layer compaction.
 int test_kv_compact_nvfp4(g::Stream s) {
-    std::printf("[4/4] q4_kv_compact_all_layers (kv_mode=2 NVFP4, bit-exact)\n");
+    std::printf("[4/5] q4_kv_compact_all_layers (kv_mode=2 NVFP4, bit-exact)\n");
     int bad = 0;
     std::mt19937 rng(777);
 
@@ -1066,7 +1068,538 @@ int test_kv_compact_nvfp4(g::Stream s) {
     return bad;
 }
 
-// 5. 64K-scale QSA MMA A/B microbenchmark: Q8_0 vs NVFP4 (Qwen4 64K prefill geometry).
+// 5. Metal 4 matmul2d streaming-union NVFP4 QSA attention (SPLIT_K=true decode & gated_try, plus MMA prefill guard).
+int test_qsa_attend_nvfp4_union_mpp(g::Stream s) {
+    std::printf("[5/5] q4_qsa_attend_union_split_mpp_nvfp4 (MPP ON vs FP64 ref & MPP OFF + prefill MMA)\n");
+    int bad = 0;
+
+    const char* prev_env = std::getenv("STRATA_METAL_QSA_MPP");
+    const bool had_env = (prev_env != nullptr);
+    const std::string saved_env = prev_env ? prev_env : "";
+    auto restore_env = [&]() {
+        if (had_env) setenv("STRATA_METAL_QSA_MPP", saved_env.c_str(), 1);
+        else unsetenv("STRATA_METAL_QSA_MPP");
+    };
+
+    std::mt19937 rng(20261220);
+    std::normal_distribution<float> nd(0.0f, 0.45f);
+
+    bool mpp_active = false;
+
+    // 5a. Exhaustive 256 x 16 = 4,096 (ue4m3_byte, e2m1_nibble) decode parity (tol=0.0):
+    //     rows=256 prefill must stay on 1-dispatch MMA batch path; rows=16 x 16 exercises union_split_mpp_nvfp4.
+    {
+        const int dim = 256;
+        const size_t hb = p::kv_nvfp4_bytes_per_head(dim);
+        std::vector<uint8_t> hVn(size_t(256) * hb, 0);
+        std::vector<float> refV(size_t(256) * size_t(dim), 0.0f);
+        for (int c = 0; c < 256; ++c) {
+            uint8_t* dst = hVn.data() + size_t(c) * hb;
+            const float sc = p::kv_nvfp4_ue4m3_to_f32(uint8_t(c));
+            for (int g = 0; g < 16; ++g) {
+                dst[128 + g] = uint8_t(c);
+                for (int pair = 0; pair < 8; ++pair) {
+                    const uint8_t lo = uint8_t(pair * 2);
+                    const uint8_t hi = uint8_t(pair * 2 + 1);
+                    dst[g * 8 + pair] = uint8_t(lo | (hi << 4));
+                    refV[size_t(c) * size_t(dim) + size_t(g * 16 + pair * 2)] = p::kv_nvfp4_e2m1_to_f32(lo) * sc;
+                    refV[size_t(c) * size_t(dim) + size_t(g * 16 + pair * 2 + 1)] = p::kv_nvfp4_e2m1_to_f32(hi) * sc;
+                }
+            }
+        }
+        std::vector<uint8_t> hKnZero(size_t(256) * hb, 0);
+        std::vector<float> hQZero(size_t(256) * size_t(dim), 0.0f);
+        std::vector<int32_t> hIds(256), hCnt(256, 1);
+        for (int c = 0; c < 256; ++c) hIds[size_t(c)] = c;
+
+        Buffer dKnZ(hKnZero.size()), dVn(hVn.size()), dQ(hQZero), dIds(hIds.size() * 4), dCnt(hCnt.size() * 4);
+        Buffer dOut(refV.size() * 4);
+        const size_t part_f = size_t(16) * 1 * 1 * (dim + 2);
+        Buffer dPart(part_f * 4);
+        dKnZ.put(hKnZero.data(), hKnZero.size());
+        dVn.put(hVn.data(), hVn.size());
+        dIds.put(hIds.data(), hIds.size() * 4);
+        dCnt.put(hCnt.data(), hCnt.size() * 4);
+
+        std::vector<float> poison(refV.size(), std::numeric_limits<float>::quiet_NaN());
+
+        setenv("STRATA_METAL_QSA_MPP", "1", 1);
+        dOut.put(poison.data(), poison.size() * 4);
+        const uint64_t b0 = g::metal::stats().dispatches;
+        p::q4_qsa_attend_nvfp4(dQ.as(), dKnZ.as<uint8_t>(), dVn.as<uint8_t>(),
+                               dIds.as<int32_t>(), 1, dCnt.as<int32_t>(),
+                               dOut.as(), nullptr, 0, dim, 1, 1, 256, 1.0f, 0, s);
+        const uint64_t b_disp = g::metal::stats().dispatches - b0;
+        ck(g::stream_synchronize(s));
+        if (b_disp != 1) {
+            std::printf("  FAIL prefill rows=256 dispatched %llu kernels (want 1 MMA batch)\n",
+                        static_cast<unsigned long long>(b_disp));
+            ++bad;
+        }
+        bad += compare_abs(dOut.read(refV.size()), refV, "prefill MMA 4096 (c,nib) exact decode", 0.0f);
+
+        dOut.put(poison.data(), poison.size() * 4);
+        uint64_t s_disp = 0;
+        for (int blk = 0; blk < 16; ++blk) {
+            const uint64_t d0 = g::metal::stats().dispatches;
+            p::q4_qsa_attend_nvfp4(dQ.as() + size_t(blk * 16) * dim, dKnZ.as<uint8_t>(), dVn.as<uint8_t>(),
+                                   dIds.as<int32_t>() + blk * 16, 1, dCnt.as<int32_t>() + blk * 16,
+                                   dOut.as() + size_t(blk * 16) * dim, dPart.as(), part_f,
+                                   dim, 1, 1, 16, 1.0f, 0, s);
+            if (blk == 0) s_disp = g::metal::stats().dispatches - d0;
+        }
+        ck(g::stream_synchronize(s));
+        std::printf("  [info] union_split_mpp_nvfp4 dispatches=%llu (3=MPP active, 2=fallback)\n",
+                    static_cast<unsigned long long>(s_disp));
+        mpp_active = (s_disp == 3);
+        bad += compare_abs(dOut.read(refV.size()), refV, "mpp split 4096 (c,nib) exact decode", 0.0f);
+    }
+
+    // Shared realistic NVFP4 KV pool (2500 rows, n_kv=2, dim=256) + ring pool (ring=173).
+    const int dim = 256, n_kv = 2, pool_rows = 2500, ring_rows = 173;
+    const float scale = 1.0f / std::sqrt(float(dim));
+    const size_t rb = p::kv_nvfp4_bytes_per_row(n_kv, dim);
+
+    std::vector<float> hK(size_t(pool_rows) * n_kv * dim), hV(hK.size());
+    for (float& x : hK) x = nd(rng);
+    for (float& x : hV) x = nd(rng);
+    Buffer dK(hK), dV(hV), dKn(size_t(pool_rows) * rb), dVn(size_t(pool_rows) * rb);
+    p::q4_kv_store_nvfp4(dK.as(), dV.as(), dKn.as<uint8_t>(), dVn.as<uint8_t>(), n_kv, dim, 0, pool_rows, s);
+    ck(g::stream_synchronize(s));
+    auto deq_k = dequant_pool_host(dKn.read<uint8_t>(size_t(pool_rows) * rb), pool_rows, n_kv, dim);
+    auto deq_v = dequant_pool_host(dVn.read<uint8_t>(size_t(pool_rows) * rb), pool_rows, n_kv, dim);
+
+    Buffer dKnR(size_t(ring_rows) * rb), dVnR(size_t(ring_rows) * rb);
+    p::q4_kv_store_nvfp4(dK.as(), dV.as(), dKnR.as<uint8_t>(), dVnR.as<uint8_t>(), n_kv, dim, 0, ring_rows, s);
+    ck(g::stream_synchronize(s));
+    auto deq_kr = dequant_pool_host(dKnR.read<uint8_t>(size_t(ring_rows) * rb), ring_rows, n_kv, dim);
+    auto deq_vr = dequant_pool_host(dVnR.read<uint8_t>(size_t(ring_rows) * rb), ring_rows, n_kv, dim);
+
+    enum class IdPattern { OverlapSorted, DisjointSorted, UnsortedDupNeg };
+
+    auto build_ids = [&](int rows, int sel_cap, const std::vector<int32_t>& cnts,
+                         IdPattern pat, int max_tok) -> std::vector<int32_t> {
+        std::vector<int32_t> ids(size_t(rows) * size_t(sel_cap), -1);
+        for (int qi = 0; qi < rows; ++qi) {
+            const int cnt = std::min(cnts[size_t(qi)], sel_cap);
+            int32_t* dst = ids.data() + size_t(qi) * size_t(sel_cap);
+            if (cnt <= 0) continue;
+            if (pat == IdPattern::OverlapSorted) {
+                // Sorted idx_block=4 blocks with ~80% overlap across adjacent 4-query groups + tail.
+                std::vector<int> chosen;
+                chosen.reserve(size_t(cnt));
+                const int n_full = cnt / 4;
+                const int rem = cnt % 4;
+                const int n_blk = std::max(1, (max_tok - rem) / 4);
+                std::vector<int> blks;
+                const int shared = (n_full * 4) / 5;
+                for (int b = 0; b < shared && b < n_blk; ++b) blks.push_back((b * n_blk) / std::max(1, n_full + 4));
+                for (int b = 0; int(blks.size()) < n_full && b < n_blk; ++b) {
+                    const int cand = (b * 7 + (qi & 3) * 3 + (qi >> 2) * 5) % n_blk;
+                    blks.push_back(cand);
+                }
+                std::sort(blks.begin(), blks.end());
+                blks.erase(std::unique(blks.begin(), blks.end()), blks.end());
+                for (int b = 0; int(blks.size()) < n_full && b < n_blk; ++b) {
+                    if (!std::binary_search(blks.begin(), blks.end(), b)) {
+                        blks.push_back(b);
+                        std::sort(blks.begin(), blks.end());
+                    }
+                }
+                blks.resize(size_t(std::min<int>(n_full, int(blks.size()))));
+                for (int b : blks) {
+                    for (int t = 0; t < 4; ++t) chosen.push_back(b * 4 + t);
+                }
+                const int tail0 = std::max(0, max_tok - rem);
+                for (int t = 0; t < rem; ++t) chosen.push_back(tail0 + t);
+                std::sort(chosen.begin(), chosen.end());
+                chosen.erase(std::unique(chosen.begin(), chosen.end()), chosen.end());
+                for (int t = 0; int(chosen.size()) < cnt && t < max_tok; ++t) {
+                    if (!std::binary_search(chosen.begin(), chosen.end(), t)) {
+                        chosen.push_back(t);
+                        std::sort(chosen.begin(), chosen.end());
+                    }
+                }
+                for (int i = 0; i < cnt; ++i) dst[i] = chosen[size_t(i)];
+            } else if (pat == IdPattern::DisjointSorted) {
+                // Strictly increasing AND completely disjoint across the 4 queries in each group (mod 4).
+                const int slot = qi & 3;
+                for (int i = 0; i < cnt; ++i) dst[i] = (i * 4 + slot) % max_tok;
+                std::sort(dst, dst + cnt);
+                int w = 0;
+                for (int i = 0; i < cnt; ++i) {
+                    if (w == 0 || dst[i] != dst[w - 1]) dst[w++] = dst[i];
+                }
+                for (int i = w; i < cnt; ++i) dst[i] = (dst[std::max(0, w - 1)] + (i - w + 1));
+                for (int i = 0; i < cnt; ++i) {
+                    if (dst[i] >= max_tok) dst[i] = max_tok - cnt + i;
+                }
+            } else {
+                // Deliberately unsorted + duplicate + negative (-1) entries to force `!use_union` fallback.
+                for (int i = 0; i < cnt; ++i) {
+                    if (qi % 4 == 3 && i < 32) {
+                        dst[i] = -1;  // all-(-1) first 32-token tile
+                    } else if (i % 17 == 5) {
+                        dst[i] = -1;
+                    } else if (i % 13 == 3 && i > 0) {
+                        dst[i] = dst[i - 1];  // duplicate
+                    } else {
+                        dst[i] = ((cnt - 1 - i) * 19 + qi * 11) % max_tok;
+                    }
+                }
+            }
+        }
+        return ids;
+    };
+
+    auto run_mpp_vs_ref_and_off = [&](int n_head, int rows, int sel_cap, const std::vector<int32_t>& cnts,
+                                      IdPattern pat, int ring, bool test_gated, const char* label,
+                                      size_t part_override = 0) {
+        const int max_tok = (ring > 0) ? (ring * 5 + 37) : pool_rows;
+        auto hIds = build_ids(rows, sel_cap, cnts, pat, max_tok);
+        std::vector<int32_t> eff_cnts(static_cast<size_t>(rows), 0);
+        for (int qi = 0; qi < rows; ++qi) eff_cnts[size_t(qi)] = std::max(0, std::min(cnts[size_t(qi)], sel_cap));
+
+        std::vector<float> hQ(size_t(rows) * size_t(n_head) * size_t(dim));
+        for (float& x : hQ) x = nd(rng);
+
+        const auto& rk = (ring > 0) ? deq_kr : deq_k;
+        const auto& rv = (ring > 0) ? deq_vr : deq_v;
+        const Buffer& bKn = (ring > 0) ? dKnR : dKn;
+        const Buffer& bVn = (ring > 0) ? dVnR : dVn;
+
+        auto ref = ref_qsa_fp64(hQ, rk, rv, hIds, eff_cnts, sel_cap, rows, n_head, n_kv, dim, scale, ring);
+
+        const int n_chunks = std::max(1, (sel_cap + 63) / 64);
+        const size_t full_part_f = size_t(rows) * size_t(n_head) * size_t(n_chunks) * size_t(dim + 2);
+        const size_t part_f = part_override ? part_override : full_part_f;
+
+        Buffer dQ(hQ), dIds(hIds.size() * 4), dCnt(cnts.size() * 4);
+        Buffer dPart(std::max<size_t>(full_part_f, part_f) * 4);
+        Buffer dOutOn(ref.size() * 4), dOutOff(ref.size() * 4);
+        dIds.put(hIds.data(), hIds.size() * 4);
+        dCnt.put(cnts.data(), cnts.size() * 4);
+        std::vector<float> poison(ref.size(), std::numeric_limits<float>::quiet_NaN());
+
+        // MPP OFF fallback
+        dOutOff.put(poison.data(), poison.size() * 4);
+        setenv("STRATA_METAL_QSA_MPP", "0", 1);
+        p::q4_qsa_attend_nvfp4(dQ.as(), bKn.as<uint8_t>(), bVn.as<uint8_t>(),
+                               dIds.as<int32_t>(), sel_cap, dCnt.as<int32_t>(),
+                               dOutOff.as(), dPart.as(), full_part_f,
+                               dim, n_head, n_kv, rows, scale, ring, s);
+
+        // MPP ON
+        dOutOn.put(poison.data(), poison.size() * 4);
+        setenv("STRATA_METAL_QSA_MPP", "1", 1);
+        p::q4_qsa_attend_nvfp4(dQ.as(), bKn.as<uint8_t>(), bVn.as<uint8_t>(),
+                               dIds.as<int32_t>(), sel_cap, dCnt.as<int32_t>(),
+                               dOutOn.as(), dPart.as(), part_f,
+                               dim, n_head, n_kv, rows, scale, ring, s);
+        ck(g::stream_synchronize(s));
+
+        auto got_on = dOutOn.read(ref.size());
+        auto got_off = dOutOff.read(ref.size());
+        char lbl[128];
+        std::snprintf(lbl, sizeof(lbl), "%s [vs FP64]", label);
+        bad += compare_abs(got_on, ref, lbl, 2e-3f);
+        std::snprintf(lbl, sizeof(lbl), "%s [vs MPP=0]", label);
+        bad += compare_abs(got_on, got_off, lbl, 2e-3f);
+
+        if (test_gated && rows <= 16) {
+            p::set_qsa_merge_gate_q8_for_test(1);
+            std::vector<float> hQG(size_t(rows) * size_t(n_head) * 2 * size_t(dim));
+            for (float& x : hQG) x = nd(rng);
+            const size_t q8_b = k::native_q8_1_bytes(n_head * dim, rows);
+            Buffer dQG(hQG), dQ8Ref(q8_b), dQ8On0(q8_b), dQ8On1(q8_b), dOutG(ref.size() * 4);
+            dOutG.put(poison.data(), poison.size() * 4);
+
+            p::q4_mul_sigmoid_q8_1(dOutOn.as(), dQG.as(), dQ8Ref.ptr, dim, n_head, rows, s);
+
+            setenv("STRATA_METAL_QSA_MPP", "1", 1);
+            const bool ok0 = p::q4_qsa_attend_nvfp4_gated_try(
+                dQ.as(), bKn.as<uint8_t>(), bVn.as<uint8_t>(), dIds.as<int32_t>(), sel_cap, dCnt.as<int32_t>(),
+                nullptr, dQG.as(), dQ8On0.ptr, dPart.as(), part_f, dim, n_head, n_kv, rows, scale, ring, s);
+            const bool ok1 = p::q4_qsa_attend_nvfp4_gated_try(
+                dQ.as(), bKn.as<uint8_t>(), bVn.as<uint8_t>(), dIds.as<int32_t>(), sel_cap, dCnt.as<int32_t>(),
+                dOutG.as(), dQG.as(), dQ8On1.ptr, dPart.as(), part_f, dim, n_head, n_kv, rows, scale, ring, s);
+            ck(g::stream_synchronize(s));
+            p::set_qsa_merge_gate_q8_for_test(-1);
+
+            if (!ok0 || !ok1) {
+                std::printf("  FAIL %s gated_try returned false (ok0=%d ok1=%d)\n", label, int(ok0), int(ok1));
+                ++bad;
+            } else {
+                std::snprintf(lbl, sizeof(lbl), "%s [gated out=null q8]", label);
+                bad += compare_q8_bytes(dQ8On0, dQ8Ref, q8_b, lbl);
+                std::snprintf(lbl, sizeof(lbl), "%s [gated out!=null q8]", label);
+                bad += compare_q8_bytes(dQ8On1, dQ8Ref, q8_b, lbl);
+                std::snprintf(lbl, sizeof(lbl), "%s [gated fp32 vs on]", label);
+                bad += compare_abs(dOutG.read(ref.size()), got_on, lbl, 1e-5f);
+            }
+        }
+    };
+
+    // 5b. Decode SPLIT_K = true across rows = 1, 2, 3, 4, 8, 16 (both attend & gated_try)
+    for (int rows : {1, 2, 3, 4, 8, 16}) {
+        std::vector<int32_t> cnts(static_cast<size_t>(rows), 0);
+        const int pat_len[6] = {33, 64, 129, 256, 31, 193};
+        for (int i = 0; i < rows; ++i) cnts[size_t(i)] = pat_len[i % 6];
+        char lbl[80];
+        std::snprintf(lbl, sizeof(lbl), "mpp decode overlap r=%d", rows);
+        run_mpp_vs_ref_and_off(16, rows, 256, cnts, IdPattern::OverlapSorted, 0, true, lbl);
+    }
+
+    // 5c. Prefill rows > 16 MMA batch path (rows = 17, 32, 64, 128 + G=1 and G=4) under STRATA_METAL_QSA_MPP=1
+    for (int rows : {17, 32, 64, 128}) {
+        std::vector<int32_t> cnts(static_cast<size_t>(rows), 0);
+        const int pat_len[8] = {0, 1, 31, 32, 33, 64, 129, 256};
+        for (int i = 0; i < rows; ++i) cnts[size_t(i)] = pat_len[i % 8];
+        char lbl[80];
+        std::snprintf(lbl, sizeof(lbl), "mpp prefill overlap r=%d", rows);
+        run_mpp_vs_ref_and_off(16, rows, 256, cnts, IdPattern::OverlapSorted, 0, false, lbl);
+    }
+    run_mpp_vs_ref_and_off(2, 21, 128, std::vector<int32_t>(21, 97), IdPattern::OverlapSorted, 0, false,
+                           "mpp prefill G=1 r=21");
+    run_mpp_vs_ref_and_off(8, 21, 128, std::vector<int32_t>(21, 97), IdPattern::OverlapSorted, 0, false,
+                           "mpp prefill G=4 r=21");
+
+    // 5d. Edge cases: sel_count = 0, 1, 31, 32, 33, 2051 (+ >sel_cap clamp), disjoint, unsorted/dup/neg, ring > 0!
+    // Mixed -5, 0, 1, 31, 32, 33 (including negative sel_count, q0==0 in a 4-query Split-K group AND all-zero group)
+    run_mpp_vs_ref_and_off(16, 8, 64, {-5, 1, 31, 32, 0, -5, 0, 0}, IdPattern::OverlapSorted, 0, true,
+                           "mpp decode edge cnt={-5,1,31,32,0,-5,0,0}");
+    run_mpp_vs_ref_and_off(16, 4, 64, {31, 32, 33, 1}, IdPattern::DisjointSorted, 0, true,
+                           "mpp decode disjoint cnt={31,32,33,1}");
+    run_mpp_vs_ref_and_off(16, 20, 64,
+                           {-5, 0, 1, 31, 32, 33, 0, 0, 0, 33, 32, 31, 1, -5, 31, 33, 32, 1, 0, 33},
+                           IdPattern::DisjointSorted, 0, false, "mpp prefill disjoint edge+neg cnts");
+
+    // Large non-4-aligned sel_cap = 2051 (+ sel_count > sel_cap clamping + compact 8-split scratch buffer)
+    {
+        const int sel_cap = 2051;
+        const size_t compact_part = size_t(4) * 16 * 8 * (dim + 2);  // sized for n_splits=8 (< n_chunks=33)
+        run_mpp_vs_ref_and_off(16, 4, sel_cap, {2051, 2051, 2060, 1025}, IdPattern::OverlapSorted, 0, true,
+                               "mpp decode sel_cap=2051 (8-split scratch)", mpp_active ? compact_part : 0);
+        run_mpp_vs_ref_and_off(16, 20, sel_cap, std::vector<int32_t>(20, 2051), IdPattern::OverlapSorted, 0, false,
+                               "mpp prefill sel_cap=2051 r=20");
+    }
+
+    // Disjoint 4-way union on decode & prefill (maximum unique KV tiles per group)
+    run_mpp_vs_ref_and_off(16, 8, 256, {256, 256, 256, 256, 128, 64, 33, 17}, IdPattern::DisjointSorted, 0, true,
+                           "mpp decode disjoint r=8 cap=256");
+    run_mpp_vs_ref_and_off(16, 24, 256, std::vector<int32_t>(24, 200), IdPattern::DisjointSorted, 0, false,
+                           "mpp prefill disjoint r=24 cap=256");
+
+    // Unsorted + duplicate + negative (-1) sel_ids (forces `!sorted_ok` per-row fallback!)
+    run_mpp_vs_ref_and_off(16, 8, 192, {0, 17, 65, 96, 33, 128, 192, 64}, IdPattern::UnsortedDupNeg, 0, true,
+                           "mpp decode unsorted+dup+neg (!sorted_ok)");
+    run_mpp_vs_ref_and_off(16, 20, 192,
+                           {0, 1, 31, 32, 33, 64, 96, 192, 17, 65, 128, 32, 0, 48, 100, 192, 15, 31, 63, 191},
+                           IdPattern::UnsortedDupNeg, 0, false, "mpp prefill unsorted+dup+neg (!sorted_ok)");
+
+    // Ring > 0 wrap-around (sorted union + unsorted fallback, decode & prefill)
+    run_mpp_vs_ref_and_off(16, 8, 256, {0, 1, 31, 32, 33, 128, 193, 256}, IdPattern::OverlapSorted, ring_rows, true,
+                           "mpp decode ring=173 sorted");
+    run_mpp_vs_ref_and_off(16, 24, 256, std::vector<int32_t>(24, 193), IdPattern::OverlapSorted, ring_rows, false,
+                           "mpp prefill ring=173 sorted");
+    run_mpp_vs_ref_and_off(16, 4, 192, {33, 96, 128, 64}, IdPattern::UnsortedDupNeg, ring_rows, true,
+                           "mpp decode ring=173 unsorted");
+
+    // 5e. Escape hatch: q4_qsa_attend_nvfp4_tc(false) must bypass MPP on prefill, decode split, AND gated_try
+    {
+        setenv("STRATA_METAL_QSA_MPP", "1", 1);
+        const int n_head = 16, sel_cap = 128;
+
+        // Prefill rows = 20 -> SIMT batch fallback (1 dispatch)
+        {
+            const int rows = 20;
+            std::vector<int32_t> cnts(static_cast<size_t>(rows), 97);
+            auto hIds = build_ids(rows, sel_cap, cnts, IdPattern::OverlapSorted, pool_rows);
+            std::vector<float> hQ(size_t(rows) * n_head * dim);
+            for (float& x : hQ) x = nd(rng);
+            auto ref = ref_qsa_fp64(hQ, deq_k, deq_v, hIds, cnts, sel_cap, rows, n_head, n_kv, dim, scale, 0);
+            Buffer dQ(hQ), dIds(hIds.size() * 4), dCnt(cnts.size() * 4), dOut(ref.size() * 4);
+            dIds.put(hIds.data(), hIds.size() * 4);
+            dCnt.put(cnts.data(), cnts.size() * 4);
+            p::q4_qsa_attend_nvfp4_tc(false);
+            const uint64_t d0 = g::metal::stats().dispatches;
+            p::q4_qsa_attend_nvfp4(dQ.as(), dKn.as<uint8_t>(), dVn.as<uint8_t>(),
+                                   dIds.as<int32_t>(), sel_cap, dCnt.as<int32_t>(),
+                                   dOut.as(), nullptr, 0, dim, n_head, n_kv, rows, scale, 0, s);
+            const uint64_t disp = g::metal::stats().dispatches - d0;
+            p::q4_qsa_attend_nvfp4_tc(true);
+            ck(g::stream_synchronize(s));
+            if (disp != 1) {
+                std::printf("  FAIL tc=false prefill escape hatch dispatched %llu kernels (want 1)\n",
+                            static_cast<unsigned long long>(disp));
+                ++bad;
+            }
+            bad += compare_abs(dOut.read(ref.size()), ref, "mpp tc=false prefill escape hatch [vs FP64]", 2e-3f);
+        }
+
+        // Decode rows = 4 + gated_try -> scalar split + merge fallback (2 dispatches each)
+        {
+            const int rows = 4;
+            std::vector<int32_t> cnts = {33, 64, 97, 128};
+            auto hIds = build_ids(rows, sel_cap, cnts, IdPattern::OverlapSorted, pool_rows);
+            std::vector<float> hQ(size_t(rows) * n_head * dim), hQG(size_t(rows) * n_head * 2 * dim);
+            for (float& x : hQ) x = nd(rng);
+            for (float& x : hQG) x = nd(rng);
+            auto ref = ref_qsa_fp64(hQ, deq_k, deq_v, hIds, cnts, sel_cap, rows, n_head, n_kv, dim, scale, 0);
+            const size_t part_f = size_t(rows) * n_head * ((sel_cap + 63) / 64) * (dim + 2);
+            const size_t q8_b = k::native_q8_1_bytes(n_head * dim, rows);
+            Buffer dQ(hQ), dQG(hQG), dIds(hIds.size() * 4), dCnt(cnts.size() * 4);
+            Buffer dPart(part_f * 4), dOut(ref.size() * 4), dOutG(ref.size() * 4), dQ8Ref(q8_b), dQ8Got(q8_b);
+            dIds.put(hIds.data(), hIds.size() * 4);
+            dCnt.put(cnts.data(), cnts.size() * 4);
+
+            p::set_qsa_merge_gate_q8_for_test(1);
+            p::q4_qsa_attend_nvfp4_tc(false);
+            const uint64_t d0 = g::metal::stats().dispatches;
+            p::q4_qsa_attend_nvfp4(dQ.as(), dKn.as<uint8_t>(), dVn.as<uint8_t>(),
+                                   dIds.as<int32_t>(), sel_cap, dCnt.as<int32_t>(),
+                                   dOut.as(), dPart.as(), part_f, dim, n_head, n_kv, rows, scale, 0, s);
+            const uint64_t disp_dec = g::metal::stats().dispatches - d0;
+
+            const uint64_t g0 = g::metal::stats().dispatches;
+            const bool ok_g = p::q4_qsa_attend_nvfp4_gated_try(
+                dQ.as(), dKn.as<uint8_t>(), dVn.as<uint8_t>(), dIds.as<int32_t>(), sel_cap, dCnt.as<int32_t>(),
+                dOutG.as(), dQG.as(), dQ8Got.ptr, dPart.as(), part_f, dim, n_head, n_kv, rows, scale, 0, s);
+            const uint64_t disp_gated = g::metal::stats().dispatches - g0;
+            p::q4_qsa_attend_nvfp4_tc(true);
+            p::set_qsa_merge_gate_q8_for_test(-1);
+            p::q4_mul_sigmoid_q8_1(dOut.as(), dQG.as(), dQ8Ref.ptr, dim, n_head, rows, s);
+            ck(g::stream_synchronize(s));
+
+            if (disp_dec != 2 || !ok_g || disp_gated != 2) {
+                std::printf("  FAIL tc=false decode escape hatch disp_dec=%llu ok_g=%d disp_gated=%llu (want 2, 1, 2)\n",
+                            static_cast<unsigned long long>(disp_dec), int(ok_g),
+                            static_cast<unsigned long long>(disp_gated));
+                ++bad;
+            }
+            bad += compare_abs(dOut.read(ref.size()), ref, "mpp tc=false decode escape hatch [vs FP64]", 2e-3f);
+            bad += compare_abs(dOutG.read(ref.size()), ref, "mpp tc=false gated escape hatch [vs FP64]", 2e-3f);
+            bad += compare_q8_bytes(dQ8Got, dQ8Ref, q8_b, "mpp tc=false gated escape hatch [q8]");
+        }
+    }
+
+    // 5f. Non-16-byte-aligned sel_ids pointer with sel_cap % 4 == 0 (verifies aligned4 guard avoids unaligned int4 loads)
+    {
+        setenv("STRATA_METAL_QSA_MPP", "1", 1);
+        const int n_head = 16, sel_cap = 64;
+        for (int rows : {4, 20}) {
+            std::vector<int32_t> cnts(static_cast<size_t>(rows), 64);
+            auto hIds = build_ids(rows, sel_cap, cnts, IdPattern::OverlapSorted, pool_rows);
+            std::vector<int32_t> hIdsShifted(hIds.size() + 1, -1);
+            std::memcpy(hIdsShifted.data() + 1, hIds.data(), hIds.size() * 4);
+            std::vector<float> hQ(size_t(rows) * n_head * dim);
+            for (float& x : hQ) x = nd(rng);
+            auto ref = ref_qsa_fp64(hQ, deq_k, deq_v, hIds, cnts, sel_cap, rows, n_head, n_kv, dim, scale, 0);
+            const size_t part_f = size_t(rows) * n_head * ((sel_cap + 63) / 64) * (dim + 2);
+            Buffer dQ(hQ), dIds(hIdsShifted.size() * 4), dCnt(cnts.size() * 4), dPart(part_f * 4), dOut(ref.size() * 4);
+            dIds.put(hIdsShifted.data(), hIdsShifted.size() * 4);
+            dCnt.put(cnts.data(), cnts.size() * 4);
+            p::q4_qsa_attend_nvfp4(dQ.as(), dKn.as<uint8_t>(), dVn.as<uint8_t>(),
+                                   dIds.as<int32_t>() + 1, sel_cap, dCnt.as<int32_t>(),
+                                   dOut.as(), rows <= 16 ? dPart.as() : nullptr, rows <= 16 ? part_f : 0,
+                                   dim, n_head, n_kv, rows, scale, 0, s);
+            ck(g::stream_synchronize(s));
+            char lbl[96];
+            std::snprintf(lbl, sizeof(lbl), "mpp unaligned sel_ids+1 r=%d [vs FP64]", rows);
+            bad += compare_abs(dOut.read(ref.size()), ref, lbl, 2e-3f);
+        }
+    }
+
+    // 5g. Metal Graph / ICB capture (>=4 dispatches) + qsa_mpp_store() growth (n_kv=8, r=16 -> 512 KiB retired) + replay
+    {
+        setenv("STRATA_METAL_QSA_MPP", "1", 1);
+        const int rows = 4, n_head = 16, sel_cap = 256;
+        std::vector<int32_t> cnts = {64, 129, 193, 256};
+        auto hIds = build_ids(rows, sel_cap, cnts, IdPattern::OverlapSorted, pool_rows);
+        const size_t q_n = size_t(rows) * n_head * dim;
+        const size_t part_f = size_t(rows) * n_head * ((sel_cap + 63) / 64) * (dim + 2);
+        const size_t q8_b = k::native_q8_1_bytes(n_head * dim, rows);
+
+        Buffer dQ(q_n * 4), dQG(2 * q_n * 4), dIds(hIds.size() * 4), dCnt(cnts.size() * 4);
+        Buffer dPart(part_f * 4), dOutCap(q_n * 4), dOutGCap(q_n * 4), dQ8Cap(q8_b), dQ8Ref(q8_b);
+        dIds.put(hIds.data(), hIds.size() * 4);
+        dCnt.put(cnts.data(), cnts.size() * 4);
+
+        p::set_qsa_merge_gate_q8_for_test(1);
+        g::Graph gr = nullptr;
+        g::GraphExec gx = nullptr;
+        ck(g::begin_capture(s));
+        // 3 dispatches (attend) + 3 dispatches (gated_try) = 6 dispatches >= 4 -> exercises Metal ICB segment!
+        p::q4_qsa_attend_nvfp4(dQ.as(), dKn.as<uint8_t>(), dVn.as<uint8_t>(),
+                               dIds.as<int32_t>(), sel_cap, dCnt.as<int32_t>(),
+                               dOutCap.as(), dPart.as(), part_f, dim, n_head, n_kv, rows, scale, 0, s);
+        const bool cap_ok = p::q4_qsa_attend_nvfp4_gated_try(
+            dQ.as(), dKn.as<uint8_t>(), dVn.as<uint8_t>(), dIds.as<int32_t>(), sel_cap, dCnt.as<int32_t>(),
+            dOutGCap.as(), dQG.as(), dQ8Cap.ptr, dPart.as(), part_f, dim, n_head, n_kv, rows, scale, 0, s);
+        ck(g::end_capture(s, &gr));
+        ck(g::graph_instantiate(&gx, gr));
+        p::set_qsa_merge_gate_q8_for_test(-1);
+        if (!cap_ok) {
+            std::printf("  FAIL mpp graph capture gated_try returned false\n");
+            ++bad;
+        }
+
+        // Grow qsa_mpp_store() via decode rows=16, n_kv=8 (qh_b=512 KiB > prior 128 KiB), moving captured qh into `retired`!
+        {
+            const int grow_rows = 16, grow_n_kv = 8, grow_n_head = 16, grow_cap = 32;
+            const size_t grow_rb = p::kv_nvfp4_bytes_per_row(grow_n_kv, dim);
+            const size_t grow_part_f = size_t(grow_rows) * grow_n_head * 1 * (dim + 2);
+            std::vector<int32_t> gCnt(static_cast<size_t>(grow_rows), grow_cap);
+            std::vector<int32_t> gIds(size_t(grow_rows) * grow_cap, 0);
+            for (int qi = 0; qi < grow_rows; ++qi)
+                for (int i = 0; i < grow_cap; ++i) gIds[size_t(qi) * grow_cap + i] = i;
+            std::vector<float> gQ(size_t(grow_rows) * grow_n_head * dim, 0.1f);
+            std::vector<uint8_t> gKv(size_t(grow_cap) * grow_rb, 0);
+            Buffer dGQ(gQ), dGKn(gKv.size()), dGVn(gKv.size()), dGIds(gIds.size() * 4);
+            Buffer dGCnt(gCnt.size() * 4), dGPart(grow_part_f * 4), dGOut(gQ.size() * 4);
+            dGKn.put(gKv.data(), gKv.size());
+            dGVn.put(gKv.data(), gKv.size());
+            dGIds.put(gIds.data(), gIds.size() * 4);
+            dGCnt.put(gCnt.data(), gCnt.size() * 4);
+            p::q4_qsa_attend_nvfp4(dGQ.as(), dGKn.as<uint8_t>(), dGVn.as<uint8_t>(),
+                                   dGIds.as<int32_t>(), grow_cap, dGCnt.as<int32_t>(),
+                                   dGOut.as(), dGPart.as(), grow_part_f, dim, grow_n_head, grow_n_kv, grow_rows, scale, 0, s);
+            ck(g::stream_synchronize(s));
+        }
+
+        // Replay captured graph twice with fresh Q/QG inputs and verify against CPU FP64 ref + fresh Q8_1!
+        std::vector<float> poison(q_n, std::numeric_limits<float>::quiet_NaN());
+        for (int rep = 0; rep < 2; ++rep) {
+            std::vector<float> hQ(q_n), hQG(2 * q_n);
+            for (float& x : hQ) x = nd(rng);
+            for (float& x : hQG) x = nd(rng);
+            auto ref = ref_qsa_fp64(hQ, deq_k, deq_v, hIds, cnts, sel_cap, rows, n_head, n_kv, dim, scale, 0);
+            dQ.put(hQ.data(), hQ.size() * 4);
+            dQG.put(hQG.data(), hQG.size() * 4);
+            dOutCap.put(poison.data(), poison.size() * 4);
+            dOutGCap.put(poison.data(), poison.size() * 4);
+
+            ck(g::graph_launch(gx, s));
+            p::q4_mul_sigmoid_q8_1(dOutCap.as(), dQG.as(), dQ8Ref.ptr, dim, n_head, rows, s);
+            ck(g::stream_synchronize(s));
+
+            char lbl[96];
+            std::snprintf(lbl, sizeof(lbl), "mpp graph+retire replay rep=%d attend [vs FP64]", rep);
+            bad += compare_abs(dOutCap.read(q_n), ref, lbl, 2e-3f);
+            std::snprintf(lbl, sizeof(lbl), "mpp graph+retire replay rep=%d gated fp32", rep);
+            bad += compare_abs(dOutGCap.read(q_n), dOutCap.read(q_n), lbl, 1e-5f);
+            std::snprintf(lbl, sizeof(lbl), "mpp graph+retire replay rep=%d gated q8", rep);
+            bad += compare_q8_bytes(dQ8Cap, dQ8Ref, q8_b, lbl);
+        }
+        ck(g::graph_exec_destroy(gx));
+        ck(g::graph_destroy(gr));
+    }
+
+    restore_env();
+    return bad;
+}
+
+// 6. 64K-scale QSA MMA A/B microbenchmark: Q8_0 vs NVFP4 (Qwen4 64K prefill geometry).
 void bench_qsa_64k_q8_vs_nvfp4(g::Stream s) {
     std::printf("[bench] 64K QSA MMA A/B: Q8_0 vs NVFP4 (rows=512 sel_cap=2048 n_ctx=65536 HD=256 G=8)\n");
     const int rows = 512, sel_cap = 2048, n_ctx = 65536, dim = 256, n_head = 16, n_kv = 2;
@@ -1198,6 +1731,7 @@ int main() {
     bad += test_qsa_attend_nvfp4(s);
     bad += test_dense_attend_nvfp4(s);
     bad += test_kv_compact_nvfp4(s);
+    bad += test_qsa_attend_nvfp4_union_mpp(s);
     if (bad == 0) bench_qsa_64k_q8_vs_nvfp4(s);
     g::metal::set_optimize(prev_opt);
     ck(g::stream_destroy(s));
