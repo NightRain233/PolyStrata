@@ -1,4 +1,5 @@
 #include "engine.hpp"
+#include "mmq.hpp"
 #include "runtime.hpp"
 #include "strata/poly/kernels.hpp"
 #if defined(STRATA_GPU_METAL)
@@ -927,6 +928,38 @@ public:
     void set_pending_free(const strata::poly::MetalPendingFreeSnapshot& snap) { metal_pending_free_ = snap; }
     size_t pending_freed_bytes() const { return metal_pending_free_.freed_bytes; }
 
+    size_t run_fit_metal_stage_case(uint64_t ram_bytes, int n_exp, int n_cached, size_t step, size_t down,
+                                    bool ring_on, size_t stage_min, size_t fit_cap) {
+        mock_total_ram = ram_bytes;
+        mock_vm = {0, 0, 0, 0, true, 1, 0};
+        opt_.metal_balanced = true;
+        opt_.stage_fit = true;
+        opt_.stage_mib = 0;
+        opt_.stage_ring = ring_on;
+        metal_stage_ring_ = ring_on;
+        if (!mmq_) mmq_ = std::make_unique<strata::poly::Mmq>();
+        stage_ = nullptr;
+        stage_bytes_ = stage_narrow_ = stage_wide_ = stage_min;
+        metal_stage_fit_cap_ = fit_cap;
+        n_layer_ = 1;
+        n_moe_ = 1;
+        n_expert_ = n_exp;
+        cached_ = n_cached;
+        layers_.resize(1);
+        Layer& L = layers_[0];
+        L.moe = true;
+        L.gu_step = step;
+        L.d_bytes = down;
+        L.slot.assign((size_t) n_exp, nullptr);
+        dummy_slots_.assign((size_t) std::max(0, n_cached), 1);
+        for (int e = 0; e < n_cached && e < n_exp; ++e) L.slot[(size_t) e] = &dummy_slots_[(size_t) e];
+        fit_metal_stage();
+        return stage_bytes_;
+    }
+
+private:
+    std::vector<uint8_t> dummy_slots_;
+
 protected:
     MetalVmStats metal_vm_stats() const override { return mock_vm; }
     uint64_t metal_now_ms() const override { return mock_now_ms; }
@@ -1401,44 +1434,73 @@ int main() {
         constexpr uint64_t GiB = uint64_t(1) << 30;
         constexpr size_t kLegacyRead = size_t(2048) << 20;
 
-        // 8a. compute_metal_read_bytes_cap: auto proportional scaling + floor/ceiling clamp + explicit overrides
+        // 8a. compute_metal_read_bytes_cap: auto proportional scaling (Apple9/older: RAM/64; Apple10: RAM/32) + floor/ceiling clamp + explicit overrides
         for (const char* auto_v : {static_cast<const char*>(nullptr), "", "auto", "AUTO", "Auto"}) {
+            // Default (is_apple10 = false): Apple9 and older keep total_ram / 64
             require(Engine::compute_metal_read_bytes_cap(auto_v, 0) == kLegacyRead,
-                    "auto with unknown total RAM keeps legacy 2048 MiB");
+                    "auto with unknown total RAM keeps legacy 2048 MiB (Apple9/older)");
             require(Engine::compute_metal_read_bytes_cap(auto_v, 2 * GiB) == 64 * MiB,
-                    "auto clamps tiny RAM to 64 MiB floor");
+                    "auto clamps tiny RAM to 64 MiB floor (Apple9/older)");
             require(Engine::compute_metal_read_bytes_cap(auto_v, 8 * GiB) == 128 * MiB,
-                    "auto on 8 GiB -> 128 MiB");
+                    "auto on 8 GiB Apple9/older -> 128 MiB");
             require(Engine::compute_metal_read_bytes_cap(auto_v, 16 * GiB) == 256 * MiB,
-                    "auto on 16 GiB -> 256 MiB");
+                    "auto on 16 GiB Apple9/older -> 256 MiB");
             require(Engine::compute_metal_read_bytes_cap(auto_v, 24 * GiB) == 384 * MiB,
-                    "auto on 24 GiB -> 384 MiB");
+                    "auto on 24 GiB Apple9/older -> 384 MiB");
             require(Engine::compute_metal_read_bytes_cap(auto_v, 32 * GiB) == 512 * MiB,
-                    "auto on 32 GiB -> 512 MiB");
+                    "auto on 32 GiB Apple9/older -> 512 MiB");
             require(Engine::compute_metal_read_bytes_cap(auto_v, 64 * GiB) == 1024 * MiB,
-                    "auto on 64 GiB -> 1024 MiB");
+                    "auto on 64 GiB Apple9/older -> 1024 MiB");
             require(Engine::compute_metal_read_bytes_cap(auto_v, 128 * GiB) == kLegacyRead,
-                    "auto on 128 GiB -> 2048 MiB");
+                    "auto on 128 GiB Apple9/older -> 2048 MiB");
             require(Engine::compute_metal_read_bytes_cap(auto_v, 256 * GiB) == kLegacyRead,
-                    "auto on 256 GiB clamps to 2048 MiB");
+                    "auto on 256 GiB Apple9/older clamps to 2048 MiB");
+
+            // Apple10 (is_apple10 = true): widens auto cap to total_ram / 32
+            require(Engine::compute_metal_read_bytes_cap(auto_v, 0, kLegacyRead, true) == kLegacyRead,
+                    "auto with unknown total RAM keeps legacy 2048 MiB (Apple10)");
+            require(Engine::compute_metal_read_bytes_cap(auto_v, 2 * GiB, kLegacyRead, true) == 64 * MiB,
+                    "auto clamps tiny RAM to 64 MiB floor (Apple10)");
+            require(Engine::compute_metal_read_bytes_cap(auto_v, 8 * GiB, kLegacyRead, true) == 256 * MiB,
+                    "auto on 8 GiB Apple10 -> 256 MiB");
+            require(Engine::compute_metal_read_bytes_cap(auto_v, 16 * GiB, kLegacyRead, true) == 512 * MiB,
+                    "auto on 16 GiB Apple10 -> 512 MiB (16K Qwen4 Layer-Outer)");
+            require(Engine::compute_metal_read_bytes_cap(auto_v, 24 * GiB, kLegacyRead, true) == 768 * MiB,
+                    "auto on 24 GiB Apple10 -> 768 MiB");
+            require(Engine::compute_metal_read_bytes_cap(auto_v, 32 * GiB, kLegacyRead, true) == 1024 * MiB,
+                    "auto on 32 GiB Apple10 -> 1024 MiB");
+            require(Engine::compute_metal_read_bytes_cap(auto_v, 64 * GiB, kLegacyRead, true) == kLegacyRead,
+                    "auto on 64 GiB Apple10 -> 2048 MiB");
+            require(Engine::compute_metal_read_bytes_cap(auto_v, 128 * GiB, kLegacyRead, true) == kLegacyRead,
+                    "auto on 128 GiB Apple10 -> 2048 MiB");
+            require(Engine::compute_metal_read_bytes_cap(auto_v, 256 * GiB, kLegacyRead, true) == kLegacyRead,
+                    "auto on 256 GiB Apple10 clamps to 2048 MiB");
         }
-        require(Engine::compute_metal_read_bytes_cap("0", 16 * GiB) == kLegacyRead,
-                "STRATA_METAL_MAX_READ_MIB=0 rolls back to full 2048 MiB");
-        require(Engine::compute_metal_read_bytes_cap("64", 16 * GiB) == 64 * MiB,
-                "explicit 64 MiB cap");
-        require(Engine::compute_metal_read_bytes_cap("128", 64 * GiB) == 128 * MiB,
-                "explicit 128 MiB cap");
-        require(Engine::compute_metal_read_bytes_cap("2048", 16 * GiB) == 2048 * MiB,
-                "explicit 2048 MiB cap");
-        for (const char* bad_cap :
-             {"32", "4096", "-1", "abc", "256m", " 128", "+128", "00", "99999999999999999999999"}) {
-            bool threw = false;
-            try {
-                (void) Engine::compute_metal_read_bytes_cap(bad_cap, 16 * GiB);
-            } catch (const std::runtime_error&) {
-                threw = true;
+        for (bool apple10 : {false, true}) {
+            require(Engine::compute_metal_read_bytes_cap("0", 16 * GiB, kLegacyRead, apple10) == kLegacyRead,
+                    "STRATA_METAL_MAX_READ_MIB=0 rolls back to full 2048 MiB");
+            require(Engine::compute_metal_read_bytes_cap("64", 16 * GiB, kLegacyRead, apple10) == 64 * MiB,
+                    "explicit 64 MiB cap");
+            require(Engine::compute_metal_read_bytes_cap("128", 64 * GiB, kLegacyRead, apple10) == 128 * MiB,
+                    "explicit 128 MiB cap");
+            require(Engine::compute_metal_read_bytes_cap("256", 16 * GiB, kLegacyRead, apple10) == 256 * MiB,
+                    "explicit 256 MiB cap rolls back 16 GiB to 8K");
+            require(Engine::compute_metal_read_bytes_cap("512", 16 * GiB, kLegacyRead, apple10) == 512 * MiB,
+                    "explicit 512 MiB cap");
+            require(Engine::compute_metal_read_bytes_cap("1024", 16 * GiB, kLegacyRead, apple10) == 1024 * MiB,
+                    "explicit 1024 MiB cap enables 32K FP32 Layer-Outer on 16 GiB");
+            require(Engine::compute_metal_read_bytes_cap("2048", 16 * GiB, kLegacyRead, apple10) == 2048 * MiB,
+                    "explicit 2048 MiB cap");
+            for (const char* bad_cap :
+                 {"32", "4096", "-1", "abc", "256m", " 128", "+128", "00", "99999999999999999999999"}) {
+                bool threw = false;
+                try {
+                    (void) Engine::compute_metal_read_bytes_cap(bad_cap, 16 * GiB, kLegacyRead, apple10);
+                } catch (const std::runtime_error&) {
+                    threw = true;
+                }
+                require(threw, "invalid STRATA_METAL_MAX_READ_MIB must throw std::runtime_error");
             }
-            require(threw, "invalid STRATA_METAL_MAX_READ_MIB must throw std::runtime_error");
         }
 
         // 8b. compute_read_rows invariants
@@ -1446,6 +1508,10 @@ int main() {
         require(r_q4_256 == 8192 && r_q4_256 > 256, "4-stream 32 KiB/tok rows=256 under 256 MiB -> 8192 (co_reads ok)");
         require(Engine::compute_read_rows(1024, 65536, 32768, 256 * MiB) == 8192,
                 "4-stream 32 KiB/tok rows=1024 under 256 MiB -> 8192");
+        require(Engine::compute_read_rows(512, 262144, 32768, 512 * MiB) == 16384,
+                "4-stream 32 KiB/tok rows=512 under 512 MiB (16 GiB auto) -> 16384 (2x 8K Layer-Outer)");
+        require(Engine::compute_read_rows(512, 262144, 32768, 1024 * MiB) == 32768,
+                "4-stream 32 KiB/tok rows=512 under 1024 MiB (opt-in 32K) -> 32768 (4x 8K Layer-Outer)");
         // Single-buffer invariant: when read_rows_ == rows_ (e.g. STRATA_METAL_MAX_READ_MIB=64 with rows=2048),
         // shared_scratch() allocates only one r_ buffer and Engine::read() routes n_marks >= 1 through eval().
         require(Engine::compute_read_rows(2048, 65536, 32768, 64 * MiB) == 2048,
@@ -1565,6 +1631,51 @@ int main() {
         su_eng.set_stage_uncached(true);
         require(su_eng.test_stage_expert_uncached(0, 0), "stage_uncached=true -> unkept expert uses uncached I/O");
         require(!su_eng.test_stage_expert_uncached(0, 1), "stage_uncached=true -> kept expert stays cached/mapped");
+
+#if defined(STRATA_GPU_METAL)
+        // 8g. fit_metal_stage() small-RAM ring sizing prevents n_round=3 cliff when 256K KV shrinks VRAM experts
+        {
+            MetalCoverBudgetTestEngine eng;
+            const size_t iq3_step = 802816;
+            const size_t iq3_down = 401408;
+            const size_t min_stage = 128 * MiB;
+            const size_t cap_fit = 512 * MiB;
+
+            // 16 GiB balanced + ring ON + startup 86/256 cached (cold=170): sizes for n_expert=256 so 256K cold=241..256 stays n_round<=2.
+            const size_t got_16g_ring =
+                eng.run_fit_metal_stage_case(16 * GiB, 256, 86, iq3_step, iq3_down, true, min_stage, cap_fit);
+            const size_t want_256_ring =
+                Engine::metal_stage_fit_bytes(iq3_step, iq3_down, 256, true, min_stage, cap_fit);
+            require(got_16g_ring == want_256_ring,
+                    "16 GiB balanced ring fit_metal_stage() must size for n_expert=256");
+            const int h_16g =
+                Engine::metal_ring_half_for_layer(Engine::metal_ring_half_bytes(got_16g_ring), iq3_step, iq3_down);
+            require(2 * h_16g >= 256 && (241 + h_16g - 1) / h_16g <= 2,
+                    "16 GiB fit_metal_stage() must keep n_round<=2 even after 256K KV shrinks experts to cold=241..256");
+
+            // 16 GiB with tight metal_stage_fit_cap_ respects safety cap.
+            const size_t tight_cap = 220 * MiB;
+            const size_t got_16g_cap =
+                eng.run_fit_metal_stage_case(16 * GiB, 256, 86, iq3_step, iq3_down, true, min_stage, tight_cap);
+            require(got_16g_cap == tight_cap, "16 GiB fit_metal_stage() must obey metal_stage_fit_cap_");
+
+            // 16 GiB with ring OFF preserves cold + 24 headroom (194).
+            const size_t got_16g_noring =
+                eng.run_fit_metal_stage_case(16 * GiB, 256, 86, iq3_step, iq3_down, false, min_stage, cap_fit);
+            const size_t want_194_noring =
+                Engine::metal_stage_fit_bytes(iq3_step, iq3_down, 194, false, min_stage, cap_fit);
+            require(got_16g_noring == want_194_noring,
+                    "16 GiB non-ring fit_metal_stage() must preserve cold+24 headroom");
+
+            // 64 GiB (metal_small_ram_cap == SIZE_MAX) preserves startup cold=170 sizing.
+            const size_t got_64g_ring =
+                eng.run_fit_metal_stage_case(64 * GiB, 256, 86, iq3_step, iq3_down, true, min_stage, cap_fit);
+            const size_t want_170_ring =
+                Engine::metal_stage_fit_bytes(iq3_step, iq3_down, 170, true, min_stage, cap_fit);
+            require(got_64g_ring == want_170_ring,
+                    "64 GiB fit_metal_stage() must preserve exact cold sizing");
+        }
+#endif
     }
 
     test_metal_cover_budget_shrink();

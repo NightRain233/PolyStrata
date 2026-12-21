@@ -174,6 +174,54 @@ void test_per_layer_ring_plan() {
     CHECK(2 * h_fit >= 200);
 }
 
+void test_small_ram_ring_256k_stability() {
+    // 1. metal_stage_fit_target matrix:
+    //    - small_ram && ring: targets full n_expert so 256K KV shrink never pushes n_round from 2 to 3.
+    //    - small_ram && !ring: preserves cold + 24 headroom.
+    //    - !small_ram: preserves exact cold count.
+    CHECK(Engine::metal_stage_fit_target(0, 256, true, true) == 0);
+    CHECK(Engine::metal_stage_fit_target(-1, 256, true, true) == 0);
+    CHECK(Engine::metal_stage_fit_target(170, 0, true, true) == 0);
+    CHECK(Engine::metal_stage_fit_target(1, 256, true, true) == 256);
+    CHECK(Engine::metal_stage_fit_target(170, 256, true, true) == 256);
+    CHECK(Engine::metal_stage_fit_target(241, 256, true, true) == 256);
+    CHECK(Engine::metal_stage_fit_target(256, 256, true, true) == 256);
+    CHECK(Engine::metal_stage_fit_target(170, 256, true, false) == 194);
+    CHECK(Engine::metal_stage_fit_target(241, 256, true, false) == 256);
+    CHECK(Engine::metal_stage_fit_target(170, 256, false, true) == 170);
+    CHECK(Engine::metal_stage_fit_target(170, 256, false, false) == 170);
+
+    // 2. 16 GB balanced Qwen4 IQ3_XXS-like layer (~1.15 MiB/expert, n_expert=256):
+    //    startup cold=170 -> 256K KV shrink drops cached experts so cold grows to 241..256.
+    const size_t iq3_step = 802816;   // gate+up ~784 KiB
+    const size_t iq3_down = 401408;   // down ~392 KiB (~1.15 MiB/expert total)
+    const size_t min_stage = size_t(128) << 20;
+    const size_t cap_fit = size_t(512) << 20;
+
+    // Legacy cold + 24 = 194 sizing cliffs to n_round = 3 at cold = 241 (ring thrash!).
+    const size_t legacy_stage = Engine::metal_stage_fit_bytes(iq3_step, iq3_down, 194, true, min_stage, cap_fit);
+    const int legacy_h =
+        Engine::metal_ring_half_for_layer(Engine::metal_ring_half_bytes(legacy_stage), iq3_step, iq3_down);
+    CHECK(legacy_h >= 97);
+    CHECK((241 + legacy_h - 1) / legacy_h >= 3);
+
+    // New small-RAM ring target = n_expert (256) keeps n_round <= 2 unconditionally up to cold = 256.
+    const int target = Engine::metal_stage_fit_target(170, 256, /*small_ram=*/true, /*ring=*/true);
+    CHECK(target == 256);
+    const size_t stable_stage = Engine::metal_stage_fit_bytes(iq3_step, iq3_down, target, true, min_stage, cap_fit);
+    const int stable_h =
+        Engine::metal_ring_half_for_layer(Engine::metal_ring_half_bytes(stable_stage), iq3_step, iq3_down);
+    CHECK(stable_h >= 128);
+    for (int cold : {1, 128, 170, 194, 241, 256}) {
+        const int n_round = (cold + stable_h - 1) / stable_h;
+        CHECK(n_round <= 2);
+    }
+
+    // Tight safety cap still clamps stage size cleanly.
+    const size_t tight_cap = size_t(220) << 20;
+    CHECK(Engine::metal_stage_fit_bytes(iq3_step, iq3_down, target, true, min_stage, tight_cap) == tight_cap);
+}
+
 #if defined(STRATA_GPU_METAL)
 void test_parse_metal_bool_env() {
     CHECK(!Engine::parse_metal_bool_env(nullptr, "STRATA_METAL_STAGE_FIT"));
@@ -361,6 +409,7 @@ int main() {
     test_zero_and_bounds();
     test_ring_and_non_ring_formulas();
     test_per_layer_ring_plan();
+    test_small_ram_ring_256k_stability();
     test_poly_default_conversation_min_free_mib();
 #if defined(STRATA_GPU_METAL)
     test_parse_metal_bool_env();

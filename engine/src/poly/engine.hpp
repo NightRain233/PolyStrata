@@ -625,11 +625,13 @@ public:
     }
     static size_t metal_stage_fit_bytes(size_t step_max, size_t down_max, int target_cold, bool ring,
                                         size_t min_bytes, size_t cap_bytes) noexcept;
+    static int metal_stage_fit_target(int cold, int n_expert, bool small_ram, bool ring) noexcept;
     static size_t metal_ring_half_bytes(size_t stage_bytes) noexcept;
     static int metal_ring_half_for_layer(size_t half_bytes, size_t step, size_t down) noexcept;
     static constexpr size_t kDefaultReadBytes = size_t(2048) << 20;   ///< matches runtime.hpp's kReadBytes
     static size_t compute_metal_read_bytes_cap(const char* env_raw, uint64_t total_ram_bytes,
-                                               size_t default_read_bytes = kDefaultReadBytes);
+                                               size_t default_read_bytes = kDefaultReadBytes,
+                                               bool is_apple10 = false);
     static int compute_read_rows(int rows, int max_context, size_t r_bytes, size_t read_bytes_cap) noexcept;
     static int parse_stage_uncached_env(const char* raw);
     static bool compute_stage_uncached(int env_mode, bool has_nocache, bool is_unified_metal, bool all_cached,

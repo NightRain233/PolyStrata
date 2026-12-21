@@ -25259,7 +25259,7 @@
    "last_date": "",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Cap Metal Engine::read() host residual buffer in MiB: auto scales as total_ram / 64 clamped to 64..2048 MiB (128+ GiB stays 2048 MiB); 0 rolls back to full 2048 MiB; explicit integer in 64..2048.",
+   "note": "Cap Metal Engine::read() host residual buffer in MiB: auto scales as total_ram / 32 on Apple10 (64+ GiB stays 2048 MiB) and total_ram / 64 on Apple9 and older (128+ GiB stays 2048 MiB), clamped to 64..2048 MiB; 0 rolls back to full 2048 MiB; explicit integer in 64..2048.",
    "retire_after": "",
    "retired_in": ""
   },

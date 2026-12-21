@@ -10339,6 +10339,13 @@ size_t Engine::metal_stage_fit_bytes(size_t step_max, size_t down_max, int targe
     return std::clamp(need, min_bytes, std::max(min_bytes, cap_bytes));
 }
 
+int Engine::metal_stage_fit_target(int cold, int n_expert, bool small_ram, bool ring) noexcept {
+    if (cold <= 0 || n_expert <= 0) return 0;
+    if (small_ram && ring) return n_expert;
+    const int headroom = small_ram ? 24 : 0;
+    return std::min(n_expert, cold + headroom);
+}
+
 size_t Engine::metal_ring_half_bytes(size_t stage_bytes) noexcept {
     return ((stage_bytes + 256 + kTail) / 2) & ~(size_t) 255;
 }
@@ -10352,11 +10359,13 @@ int Engine::metal_ring_half_for_layer(size_t half_bytes, size_t step, size_t dow
 
 static_assert(Engine::kDefaultReadBytes == kReadBytes, "kDefaultReadBytes must match kReadBytes");
 
-size_t Engine::compute_metal_read_bytes_cap(const char* env_raw, uint64_t total_ram_bytes, size_t default_read_bytes) {
+size_t Engine::compute_metal_read_bytes_cap(const char* env_raw, uint64_t total_ram_bytes, size_t default_read_bytes,
+                                            bool is_apple10) {
     const auto auto_cap = [&]() -> size_t {
         if (total_ram_bytes == 0) return default_read_bytes;
         const size_t lo = std::min<size_t>(size_t(64) << 20, default_read_bytes);
-        const uint64_t scaled = total_ram_bytes / 64;
+        const uint64_t divisor = is_apple10 ? 32u : 64u;
+        const uint64_t scaled = total_ram_bytes / divisor;
         if (scaled >= default_read_bytes) return default_read_bytes;
         return std::clamp<size_t>(size_t(scaled), lo, default_read_bytes);
     };
@@ -10551,7 +10560,7 @@ bool Engine::parse_metal_bool_env(const char* raw, const char* name) {
 void Engine::fit_metal_stage() {
     if (!opt_.metal_balanced || !opt_.stage_fit || opt_.stage_mib > 0 || !moe_tiles_ || stage_ || all_cached()) return;
     const int lim = std::min((int) layers_.size(), n_layer_);
-    const int headroom = metal_small_ram_cap() != SIZE_MAX ? 24 : 0;
+    const bool small_ram = metal_small_ram_cap() != SIZE_MAX;
     const bool ring = stage_ring_enabled();
     size_t cap = metal_stage_fit_cap_;
     if (cap == 0) {
@@ -10575,7 +10584,9 @@ void Engine::fit_metal_stage() {
         if (cold <= 0) continue;
         any_cold = true;
         trunk_max_cold = std::max(trunk_max_cold, cold);
-        const int target_il = std::min(n_expert_, cold + headroom);
+        // On <= 24 GiB balanced Metal with ring staging, size for all n_expert_ (bounded by cap) so KV growth
+        // shrinking cached experts up to 256K never pushes n_round from 2 to 3 and thrashes mstage_half_[0..1].
+        const int target_il = metal_stage_fit_target(cold, n_expert_, small_ram, ring);
         const size_t need_il = metal_stage_fit_bytes(L.gu_step, L.d_bytes, target_il, ring, stage_bytes_, cap);
         if (need_il > fit_bytes || (need_il == fit_bytes && target_il > win_target)) {
             fit_bytes = need_il;
@@ -12672,8 +12683,9 @@ void Engine::alloc() {
     rows_ = opt_.dump ? 1 : std::min(opt_.prompt_batch, opt_.max_context);
     const size_t r_bytes = (size_t) streams() * (size_t) n_embd_ * sizeof(float);
 #if defined(STRATA_GPU_METAL)
-    const size_t read_cap =
-        compute_metal_read_bytes_cap(std::getenv("STRATA_METAL_MAX_READ_MIB"), metal_host_total_bytes(), kReadBytes);
+    const size_t read_cap = compute_metal_read_bytes_cap(
+        std::getenv("STRATA_METAL_MAX_READ_MIB"), metal_host_total_bytes(), kReadBytes,
+        metal_detail::hw_topo().is_apple10);
 #else
     const size_t read_cap = kReadBytes;
 #endif
