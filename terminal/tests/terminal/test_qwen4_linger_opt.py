@@ -47,6 +47,9 @@ RUN_QWEN4_SH = TERMINAL / "tools" / "run-qwen4.sh"
 
 
 class _SysTok:
+    def __init__(self, pre: str = ""):
+        self.pre = pre
+
     def encode(self, text, parse_special=False):
         return [8678] if text == "system" else [1, 2]
 
@@ -77,7 +80,7 @@ class _ThinkingEngine(MockEngine):
             yield t
 
 
-class TestQwen4EffortPositionEnd(unittest.TestCase):
+class TestQwen4EffortPositionStart(unittest.TestCase):
     def setUp(self):
         self.tok = ByteTokenizer()
         self.tpl = ChatTemplate(QWEN4_TPL)
@@ -85,58 +88,164 @@ class TestQwen4EffortPositionEnd(unittest.TestCase):
                            model_name="qwen4-35b-a3b")
 
     def test_effective_effort_position_defaults_and_overrides(self):
-        # Plain config with no arch and no prefix/conversation cache stays "start"
+        # Default is "start" everywhere, regardless of arch or KV caching flags (#913)
         self.assertEqual(effective_effort_position({}), "start")
-        # Qwen4 (qwen4exp) defaults to "end"
-        self.assertEqual(effective_effort_position({"arch": "qwen4exp"}), "end")
-        # Shared-prefix or conversation cache defaults to "end"
-        self.assertEqual(effective_effort_position({"shared_prefix_mib": 512}), "end")
-        self.assertEqual(effective_effort_position({"args": ["--shared-prefix-mib", "512"]}), "end")
-        self.assertEqual(effective_effort_position({"args": ["--conversation-cache-mib", "1024"]}), "end")
-        self.assertEqual(effective_effort_position({"args": ["--conversation-cache-mib", "auto"]}), "end")
+        self.assertEqual(effective_effort_position({"arch": "qwen4exp"}), "start")
+        self.assertEqual(effective_effort_position({"shared_prefix_mib": 512}), "start")
+        self.assertEqual(effective_effort_position({"args": ["--shared-prefix-mib", "512"]}), "start")
+        self.assertEqual(effective_effort_position({"args": ["--conversation-cache-mib", "1024"]}), "start")
+        self.assertEqual(effective_effort_position({"args": ["--conversation-cache-mib", "auto"]}), "start")
         self.assertEqual(effective_effort_position({"args": ["--conversation-cache-mib", "0"]}), "start")
-        # Explicit "start" ALWAYS overrides even on qwen4exp + caching
+        # Qwen3.8-Flash-Next shares GGUF arch "qwen4exp" on upstream `strata` and keeps #458 opt-in "end"
+        self.assertEqual(effective_effort_position({"arch": "qwen4exp", "effort_position": "end"}), "end")
+        self.assertEqual(
+            effective_effort_position({"exe": "/opt/bin/strata", "arch": "qwen4exp", "effort_position": "end"}),
+            "end",
+        )
+        # Legacy Qwen4 configs on strata-poly (including case variants and arch-omitted hints) resolve to "start"
         self.assertEqual(
             effective_effort_position({
+                "exe": "/opt/bin/strata-poly",
                 "arch": "qwen4exp",
                 "shared_prefix_mib": 512,
                 "args": ["--conversation-cache-mib", "1024"],
-                "effort_position": "start",
+                "effort_position": "end",
             }),
             "start",
         )
+        self.assertEqual(
+            effective_effort_position({
+                "exe": "/opt/bin/strata-poly",
+                "arch": "Qwen4Exp",
+                "effort_position": "end",
+            }),
+            "start",
+        )
+        self.assertEqual(
+            effective_effort_position({"effort_position": "end"}, tok=_SysTok(pre="qwen4")),
+            "start",
+        )
+        self.assertEqual(
+            effective_effort_position({
+                "exe": "/opt/bin/strata-poly",
+                "model_name": "qwen4-35b-a3b",
+                "effort_position": "end",
+            }),
+            "start",
+        )
+        self.assertEqual(
+            effective_effort_position({
+                "exe": "/opt/bin/strata-poly",
+                "args": ["--model", "/models/Qwen4-35B-A3B.gguf"],
+                "effort_position": "end",
+            }),
+            "start",
+        )
+        self.assertEqual(effective_effort_position({"arch": "qwen4exp", "effort_position": "start"}), "start")
+        # Upstream #458 opt-in "effort_position": "end" remains intact for non-Qwen4 configs
+        self.assertEqual(effective_effort_position({"effort_position": "end"}), "end")
+        self.assertEqual(effective_effort_position({"effort_position": "start"}), "start")
         with self.assertRaises(ValueError):
             effective_effort_position({"effort_position": "middle"})
+        with self.assertRaises(ValueError):
+            effective_effort_position({"exe": "/opt/bin/strata-poly", "arch": "qwen4exp", "effort_position": "middle"})
 
-    def test_strata_poly_enables_effort_end_without_tail_role_cli_flag(self):
+    def test_resolve_effort_end_ignores_qwen4_and_preserves_non_qwen4(self):
         q4_poly = {
             "exe": "/opt/bin/strata-poly",
             "arch": "qwen4exp",
             "args": ["--model", "qwen4.gguf", "--conversation-cache-mib", "1024"],
         }
-        # strata-poly must NEVER receive --tail-role-token (it uses Python turn_at=POS instead)
+        # Qwen4 default never enables effort_end or passes --tail-role-token
         self.assertIsNone(effort_end_args(q4_poly, "/opt/bin/strata-poly", _SysTok()))
-        with contextlib.redirect_stdout(io.StringIO()):
+        out_default = io.StringIO()
+        with contextlib.redirect_stdout(out_default):
             enabled, cli = resolve_effort_end(q4_poly, "/opt/bin/strata-poly", _SysTok())
-        self.assertTrue(enabled)
+        self.assertFalse(enabled)
         self.assertIsNone(cli)
+        self.assertEqual(out_default.getvalue(), "")
 
-        # Explicit effort_position="start" disables it cleanly
+        # Legacy Qwen4 JSON with explicit "effort_position": "end" resolves to (False, None) and logs notice
+        legacy_end = {**q4_poly, "effort_position": "end"}
+        self.assertIsNone(effort_end_args(legacy_end, "/opt/bin/strata-poly", _SysTok()))
+        out_legacy = io.StringIO()
+        with contextlib.redirect_stdout(out_legacy):
+            enabled_leg, cli_leg = resolve_effort_end(legacy_end, "/opt/bin/strata-poly", _SysTok(), announce=True)
+        self.assertFalse(enabled_leg)
+        self.assertIsNone(cli_leg)
+        self.assertIn('[strata] effort_position "end" is ignored for Qwen4 (using "start", #913)',
+                      out_legacy.getvalue())
+        self.assertNotIn("effort_position end:", out_legacy.getvalue())
+
+        # announce=False suppresses the startup notice
+        out_quiet = io.StringIO()
+        with contextlib.redirect_stdout(out_quiet):
+            self.assertEqual(resolve_effort_end(legacy_end, "/opt/bin/strata-poly", _SysTok(), announce=False),
+                             (False, None))
+        self.assertEqual(out_quiet.getvalue(), "")
+
+        # Legacy arch-omitted Qwen4 configs: detected via tok.pre=="qwen4", model_name, or --model arg
+        for label, cfg_legacy, tok_legacy in (
+            ("tok_pre_qwen4", {"exe": "/opt/bin/strata-poly", "effort_position": "end"}, _SysTok(pre="qwen4")),
+            ("model_name_hint", {"exe": "/opt/bin/strata-poly", "model_name": "qwen4-35b-a3b",
+                                 "effort_position": "end"}, _SysTok()),
+            ("args_model_hint", {"exe": "/opt/bin/strata-poly", "args": ["--model", "/m/Qwen4-35B-A3B.gguf"],
+                                 "effort_position": "end"}, _SysTok()),
+        ):
+            with self.subTest(legacy_case=label):
+                out_case = io.StringIO()
+                with contextlib.redirect_stdout(out_case):
+                    res = resolve_effort_end(cfg_legacy, "/opt/bin/strata-poly", tok_legacy, announce=True)
+                self.assertEqual(res, (False, None))
+                self.assertIn('[strata] effort_position "end" is ignored for Qwen4 (using "start", #913)',
+                              out_case.getvalue())
+                self.assertNotIn("effort_position end:", out_case.getvalue())
+
+        # Explicit effort_position="start" is silent and disabled
         explicit_start = {**q4_poly, "effort_position": "start"}
-        self.assertEqual(resolve_effort_end(explicit_start, "/opt/bin/strata-poly", _SysTok(), announce=False),
+        self.assertEqual(resolve_effort_end(explicit_start, "/opt/bin/strata-poly", _SysTok(), announce=True),
                          (False, None))
 
-        # Strata's own engine with --tail-role-token support still receives the CLI flag
+        # Non-Qwen4 strata-poly config with explicit "end" still enables effort_end without CLI flag
+        q36_poly = {
+            "exe": "/opt/bin/strata-poly",
+            "arch": "qwen35moe",
+            "model_name": "qwen3.6-35b-a3b",
+            "effort_position": "end",
+        }
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(resolve_effort_end(q36_poly, "/opt/bin/strata-poly", _SysTok(pre="qwen35")),
+                             (True, None))
+
+        # Upstream Strata engine (including Qwen3.8-Flash-Next with arch=="qwen4exp") keeps #458 opt-in "end"
         with tempfile.TemporaryDirectory() as td:
             eng_bin = Path(td) / "strata"
             eng_bin.write_bytes(b"\x7fELF ... --tail-role-token ... --serve ...")
-            with contextlib.redirect_stdout(io.StringIO()):
-                enabled_s, cli_s = resolve_effort_end({"arch": "qwen4exp"}, str(eng_bin), _SysTok())
-            self.assertTrue(enabled_s)
-            self.assertEqual(cli_s, ["--tail-role-token", "8678"])
+            for cfg_end in (
+                {"effort_position": "end"},
+                {"arch": "qwen4exp", "effort_position": "end"},
+            ):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    enabled_s, cli_s = resolve_effort_end(cfg_end, str(eng_bin), _SysTok(pre="qwen35"))
+                self.assertTrue(enabled_s, cfg_end)
+                self.assertEqual(cli_s, ["--tail-role-token", "8678"], cfg_end)
+            # Without explicit "end", arch="qwen4exp" and caching flags stay "start"
+            self.assertEqual(resolve_effort_end({"arch": "qwen4exp"}, str(eng_bin), _SysTok(), announce=False),
+                             (False, None))
+            self.assertEqual(resolve_effort_end({"shared_prefix_mib": 512}, str(eng_bin), _SysTok(), announce=False),
+                             (False, None))
+            # If tok.pre == "qwen4", even a non-poly exe resolves to (False, None)
+            out_q4tok = io.StringIO()
+            with contextlib.redirect_stdout(out_q4tok):
+                self.assertEqual(
+                    resolve_effort_end({"arch": "qwen4exp", "effort_position": "end"}, str(eng_bin),
+                                       _SysTok(pre="qwen4")),
+                    (False, None),
+                )
+            self.assertIn('[strata] effort_position "end" is ignored for Qwen4 (using "start", #913)',
+                          out_q4tok.getvalue())
 
-    def test_qwen4_effort_end_keeps_system_and_history_prefix_identical(self):
-        self.svc.effort_end = True
+    def test_qwen4_always_uses_native_start_header_even_when_effort_end_forced(self):
         long_sys = "You are Linger local agent. " + ("Policy rule alpha beta gamma. " * 40)
         tools = [{
             "name": "bash",
@@ -147,178 +256,191 @@ class TestQwen4EffortPositionEnd(unittest.TestCase):
             {"role": "system", "content": long_sys},
             {"role": "user", "content": "hi"},
         ]
-
         cases = (
-            ("omit", {}),
-            ("high", {"reasoning_effort": "high"}),
-            ("medium", {"reasoning_effort": "medium"}),
-            ("none", {"reasoning_effort": "none"}),
-            ("off", {"enable_thinking": False}),
-            ("low", {"reasoning_effort": "low"}),
-            ("xhigh", {"reasoning_effort": "xhigh"}),
+            ("omit", {}, "high", "<think>"),
+            ("high", {"reasoning_effort": "high"}, "high", "<think>"),
+            ("medium", {"reasoning_effort": "medium"}, "high", "<think>"),
+            ("low", {"reasoning_effort": "low"}, "low", "<think>"),
+            ("xhigh", {"reasoning_effort": "xhigh"}, "xhigh", "<think>"),
+            ("none", {"reasoning_effort": "none"}, "off", "<think></think>"),
+            ("off", {"enable_thinking": False}, "off", "<think></think>"),
         )
-        prompts = {label: self.svc.render_prompt(msgs, tools, kw) for label, kw in cases}
 
-        # Top of prompt NEVER starts with Qwen4's Turn-0 effort header for ANY effort when effort_end=True
-        for label, prompt in prompts.items():
-            self.assertFalse(
-                prompt.startswith("<|im_start|>system\nReasoning effort is set to"),
-                f"top effort header leaked for {label}: {prompt[:120]!r}",
+        # Baseline with effort_end=False
+        self.svc.effort_end = False
+        base_prompts = {label: self.svc.render_prompt(msgs, tools, kw) for label, kw, _, _ in cases}
+        base_encoded = {label: self.svc.encode_prompt(msgs, tools, kw) for label, kw, _, _ in cases}
+
+        # Forcing effort_end=True (and re-running _read_tokenizer) must be a complete no-op on Qwen4
+        self.svc.effort_end = True
+        self.assertEqual(self.svc.effective_effort_position(), "start")
+        self.assertEqual(self.svc._effort_tail_ids, ())
+        self.assertEqual(self.svc.engine.effort_tail_ids, ())
+        self.svc._read_tokenizer(self.tok)
+        self.assertEqual(self.svc._effort_tail_ids, ())
+        self.assertEqual(self.svc.engine.effort_tail_ids, ())
+
+        # Verify switch_model order (effort_end=True before _read_tokenizer) also keeps effort_tail_ids empty
+        eng2 = MockEngine(self.tok, "ok", max_context=32768)
+        svc2 = Service(eng2, self.tok, self.tpl, model_name="qwen4-35b-a3b")
+        svc2.qwen4 = False
+        svc2.effort_end = True
+        self.assertTrue(eng2.effort_tail_ids)
+        svc2._read_tokenizer(self.tok)
+        self.assertTrue(svc2.qwen4)
+        self.assertEqual(svc2._effort_tail_ids, ())
+        self.assertEqual(eng2.effort_tail_ids, ())
+
+        prompts = {}
+        for label, kw, want_level, want_gen in cases:
+            prompt = self.svc.render_prompt(msgs, tools, kw)
+            prompts[label] = prompt
+            self.assertEqual(prompt, base_prompts[label], f"effort_end=True altered Qwen4 prompt for {label}")
+            self.assertEqual(self.svc.encode_prompt(msgs, tools, kw), base_encoded[label], label)
+            self.assertTrue(
+                prompt.startswith(f"<|im_start|>system\nReasoning effort is set to {want_level}.\n\n# Tools\n"),
+                f"{label}: {prompt[:140]!r}",
             )
-            self.assertTrue(prompt.startswith("<|im_start|>system\n# Tools\n"), f"{label}: {prompt[:80]!r}")
+            self.assertTrue(
+                prompt.endswith(f"<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n{want_gen}"),
+                f"{label}: {prompt[-140:]!r}",
+            )
+            after_user = prompt.split("<|im_start|>user\n", 1)[1]
+            self.assertNotIn("<|im_start|>system\nReasoning effort is set to", after_user, label)
+            self.assertNotIn("Keep your thinking brief", prompt, label)
+            self.assertNotIn("Please think carefully", prompt, label)
 
-        # omit/high/medium are identical and end with Qwen4's native high trailing turn + open <think>
         self.assertEqual(prompts["omit"], prompts["high"])
         self.assertEqual(prompts["omit"], prompts["medium"])
-        self.assertTrue(
-            prompts["omit"].endswith(
-                "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>assistant\n<think>"
-            ),
-            prompts["omit"][-160:],
-        )
-
-        # low has NO "Reasoning effort is set to high." anywhere and uses exact Qwen4 native sentence (no Qwen3.8 text)
-        self.assertNotIn("Reasoning effort is set to high.", prompts["low"])
-        self.assertNotIn("Keep your thinking brief", prompts["low"])
-        self.assertTrue(
-            prompts["low"].endswith(
-                "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>assistant\n<think>"
-            ),
-            prompts["low"][-160:],
-        )
-
-        # xhigh has NO "Reasoning effort is set to high." anywhere and uses exact Qwen4 native sentence
-        self.assertNotIn("Reasoning effort is set to high.", prompts["xhigh"])
-        self.assertNotIn("Please think carefully", prompts["xhigh"])
-        self.assertTrue(
-            prompts["xhigh"].endswith(
-                "<|im_start|>system\nReasoning effort is set to xhigh.<|im_end|>\n<|im_start|>assistant\n<think>"
-            ),
-            prompts["xhigh"][-160:],
-        )
-
-        # none/off have NO "Reasoning effort is set to" anywhere and end with closed <think></think>
         self.assertEqual(prompts["none"], prompts["off"])
-        self.assertNotIn("Reasoning effort is set to", prompts["none"])
-        self.assertTrue(prompts["none"].endswith("<|im_start|>assistant\n<think></think>"))
 
-        # Token-for-token KV prefix alignment across ALL efforts (system turn, turn_key, and _head_prefix_ids)
-        encoded = {label: self.svc.encode_prompt(msgs, tools, kw) for label, kw in cases}
-        ids_omit = encoded["omit"]
-        sys_end = self.svc._system_turn_end(ids_omit)
-        self.assertIsNotNone(sys_end)
-        self.assertGreater(sys_end, 256)
-
-        eng = StrataEngine("strata-poly", [], lazy=True)
-        eng.turn_ids = self.svc.turn_ids
-        eng.effort_tail_ids = self.svc.engine.effort_tail_ids
-        self.assertTrue(eng.effort_tail_ids)
-        at_omit = int(eng.turn_key(ids_omit).split("=")[1])
-
-        h_omit = self.svc._head_prefix_ids(msgs[:1], tools, {})
-        self.assertEqual(h_omit, ids_omit[:len(h_omit)])
-        self.assertEqual(len(h_omit), sys_end)
-
-        marker_msgs = [{"role": "system", "content": long_sys[:80] + Service.PREFIX_END + long_sys[80:]}]
-        hm_omit = self.svc._head_prefix_ids(marker_msgs, tools, {})
-        self.assertEqual(hm_omit, ids_omit[:len(hm_omit)])
-        self.assertLess(len(hm_omit), sys_end)
-
-        for label, kw in cases:
-            ids = encoded[label]
-            self.assertEqual(self.svc._system_turn_end(ids), sys_end, label)
-            self.assertEqual(ids[:sys_end], ids_omit[:sys_end], f"system prefix diverged for {label}")
-            at = int(eng.turn_key(ids).split("=")[1])
-            self.assertEqual(at, at_omit, f"turn_key position diverged for {label}")
-            self.assertEqual(ids[:at], ids_omit[:at_omit], f"turn_key prefix diverged for {label}")
-            self.assertEqual(self.svc._head_prefix_ids(msgs[:1], tools, kw), h_omit, label)
-            self.assertEqual(self.svc._head_prefix_ids(marker_msgs, tools, kw), hm_omit, label)
-
-    def test_qwen4_effort_end_toolless_prompts_and_alignment(self):
+    def test_qwen4_same_effort_prefix_and_multiturn_alignment(self):
         self.svc.effort_end = True
         eng = StrataEngine("strata-poly", [], lazy=True)
         eng.turn_ids = self.svc.turn_ids
         eng.effort_tail_ids = self.svc.engine.effort_tail_ids
+        self.assertEqual(eng.effort_tail_ids, ())
+
+        long_sys = "You are Linger local agent. " + ("Policy rule alpha beta gamma. " * 40)
+        tools = [{
+            "name": "bash",
+            "description": "Run shell command",
+            "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}},
+        }]
+        turn1 = [
+            {"role": "system", "content": long_sys},
+            {"role": "user", "content": "hi"},
+        ]
+        turn2 = turn1 + [
+            {"role": "assistant", "content": "Hello! How can I help?", "reasoning_content": "greet"},
+            {"role": "user", "content": "Follow-up question."},
+        ]
+        marker_msgs = [{"role": "system", "content": long_sys[:80] + Service.PREFIX_END + long_sys[80:]}]
 
         effort_cases = (
-            ("none", {"reasoning_effort": "none"}, "<|im_start|>assistant\n<think></think>"),
-            ("low", {"reasoning_effort": "low"},
-             "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>assistant\n<think>"),
-            ("high", {"reasoning_effort": "high"},
-             "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>assistant\n<think>"),
-            ("xhigh", {"reasoning_effort": "xhigh"},
-             "<|im_start|>system\nReasoning effort is set to xhigh.<|im_end|>\n<|im_start|>assistant\n<think>"),
+            ("omit", {}, "high", "<think>"),
+            ("low", {"reasoning_effort": "low"}, "low", "<think>"),
+            ("high", {"reasoning_effort": "high"}, "high", "<think>"),
+            ("xhigh", {"reasoning_effort": "xhigh"}, "xhigh", "<think>"),
+            ("none", {"reasoning_effort": "none"}, "off", "<think></think>"),
         )
 
-        # 1) Tool-less system + user
+        # 1) Multi-turn with tools: same effort keeps exact system prefix, marker prefix, and turn_key checkpoint
+        for label, kw, want_level, want_gen in effort_cases:
+            with self.subTest(case="tools_multiturn", effort=label):
+                ids1 = self.svc.encode_prompt(turn1, tools, kw)
+                ids2 = self.svc.encode_prompt(turn2, tools, kw)
+                sys_end1 = self.svc._system_turn_end(ids1)
+                sys_end2 = self.svc._system_turn_end(ids2)
+                self.assertIsNotNone(sys_end1)
+                self.assertGreater(sys_end1, 256)
+                self.assertEqual(sys_end2, sys_end1)
+                self.assertEqual(ids1[:sys_end1], ids2[:sys_end1])
+                self.assertTrue(self.tok.decode(ids1[sys_end1:]).startswith("<|im_start|>user\n"))
+
+                head_ids = self.svc._head_prefix_ids(turn1[:1], tools, kw)
+                self.assertEqual(head_ids, ids1[:sys_end1])
+                hm_ids = self.svc._head_prefix_ids(marker_msgs, tools, kw)
+                self.assertEqual(hm_ids, ids1[:len(hm_ids)])
+                self.assertEqual(hm_ids, ids2[:len(hm_ids)])
+                self.assertLess(len(hm_ids), sys_end1)
+
+                at1 = int(eng.turn_key(ids1).split("=")[1])
+                self.assertTrue(self.tok.decode(ids1[at1:]).startswith(f"<|im_start|>assistant\n{want_gen}"))
+                self.assertEqual(ids2[:at1], ids1[:at1])
+
+        # 2) Tool-less system + user
         sys_user = [
             {"role": "system", "content": "Be concise and accurate. " * 15},
             {"role": "user", "content": "What is 2 + 2?"},
         ]
-        ref_ids = self.svc.encode_prompt(sys_user, None, {"reasoning_effort": "none"})
-        ref_sys_end = self.svc._system_turn_end(ref_ids)
-        self.assertIsNotNone(ref_sys_end)
-        self.assertTrue(self.tok.decode(ref_ids[ref_sys_end:]).startswith("<|im_start|>user\n"))
-        ref_at = int(eng.turn_key(ref_ids).split("=")[1])
-        ref_head = self.svc._head_prefix_ids(sys_user[:1], None, {})
-        self.assertEqual(ref_head, ref_ids[:ref_sys_end])
+        for label, kw, want_level, want_gen in effort_cases:
+            with self.subTest(case="toolless_sys_user", effort=label):
+                p = self.svc.render_prompt(sys_user, None, kw)
+                self.assertTrue(
+                    p.startswith(
+                        f"<|im_start|>system\nReasoning effort is set to {want_level}.<|im_end|>\n"
+                        f"<|im_start|>system\nBe concise and accurate."
+                    ),
+                    f"{label}: {p[:140]!r}",
+                )
+                self.assertTrue(p.endswith(f"<|im_start|>user\nWhat is 2 + 2?<|im_end|>\n<|im_start|>assistant\n{want_gen}"))
+                ids = self.svc.encode_prompt(sys_user, None, kw)
+                sys_end = self.svc._system_turn_end(ids)
+                self.assertIsNotNone(sys_end)
+                self.assertTrue(self.tok.decode(ids[sys_end:]).startswith("<|im_start|>user\n"))
+                self.assertEqual(self.svc._head_prefix_ids(sys_user[:1], None, kw), ids[:sys_end])
+                at = int(eng.turn_key(ids).split("=")[1])
+                self.assertTrue(self.tok.decode(ids[at:]).startswith("<|im_start|>assistant\n"))
 
-        for label, kw, want_tail in effort_cases:
-            p = self.svc.render_prompt(sys_user, None, kw)
-            self.assertNotIn("<|im_start|>system\n<|im_end|>\n", p, label)
-            self.assertTrue(p.startswith("<|im_start|>system\nBe concise and accurate."), label)
-            self.assertTrue(p.endswith(want_tail), f"{label}: {p[-120:]!r}")
-            ids = self.svc.encode_prompt(sys_user, None, kw)
-            self.assertEqual(self.svc._system_turn_end(ids), ref_sys_end, label)
-            self.assertEqual(ids[:ref_sys_end], ref_ids[:ref_sys_end], label)
-            at = int(eng.turn_key(ids).split("=")[1])
-            self.assertEqual(at, ref_at, label)
-            self.assertEqual(ids[:at], ref_ids[:ref_at], label)
-            self.assertEqual(self.svc._head_prefix_ids(sys_user[:1], None, kw), ref_head, label)
-
-        # 2) Tool-less user-only
+        # 3) Tool-less user-only
         user_only = [{"role": "user", "content": "Just a quick question about prefix caching."}]
-        u_ref = self.svc.encode_prompt(user_only, None, {"reasoning_effort": "none"})
-        u_at = int(eng.turn_key(u_ref).split("=")[1])
         u_marker = [{"role": "user", "content": "Just a quick " + Service.PREFIX_END + "question about prefix caching."}]
-        u_head = self.svc._head_prefix_ids(u_marker, None, {})
-        self.assertEqual(u_head, u_ref[:len(u_head)])
-        for label, kw, want_tail in effort_cases:
-            p = self.svc.render_prompt(user_only, None, kw)
-            self.assertNotIn("<|im_start|>system\n<|im_end|>\n", p, label)
-            self.assertTrue(p.startswith("<|im_start|>user\nJust a quick"), label)
-            self.assertTrue(p.endswith(want_tail), f"{label}: {p[-120:]!r}")
-            ids = self.svc.encode_prompt(user_only, None, kw)
-            self.assertIsNone(self.svc._system_turn_end(ids), label)
-            at = int(eng.turn_key(ids).split("=")[1])
-            self.assertEqual(at, u_at, label)
-            self.assertEqual(ids[:at], u_ref[:u_at], label)
-            self.assertEqual(self.svc._head_prefix_ids(u_marker, None, kw), u_head, label)
+        for label, kw, want_level, want_gen in effort_cases:
+            with self.subTest(case="toolless_user_only", effort=label):
+                p = self.svc.render_prompt(user_only, None, kw)
+                self.assertTrue(
+                    p.startswith(
+                        f"<|im_start|>system\nReasoning effort is set to {want_level}.<|im_end|>\n"
+                        f"<|im_start|>user\nJust a quick"
+                    ),
+                    f"{label}: {p[:140]!r}",
+                )
+                self.assertTrue(
+                    p.endswith(f"<|im_start|>user\nJust a quick question about prefix caching.<|im_end|>\n"
+                               f"<|im_start|>assistant\n{want_gen}")
+                )
+                ids = self.svc.encode_prompt(user_only, None, kw)
+                sys_end = self.svc._system_turn_end(ids)
+                self.assertIsNotNone(sys_end)
+                self.assertTrue(self.tok.decode(ids[sys_end:]).startswith("<|im_start|>user\n"))
+                u_head = self.svc._head_prefix_ids(u_marker, None, kw)
+                self.assertEqual(u_head, ids[:len(u_head)])
+                at = int(eng.turn_key(ids).split("=")[1])
+                self.assertTrue(self.tok.decode(ids[at:]).startswith("<|im_start|>assistant\n"))
 
-        # 3) Tool-less system-only
+        # 4) Tool-less system-only
         sys_only = [{"role": "system", "content": "Only system warmup prompt. " * 20}]
-        s_ref = self.svc.encode_prompt(sys_only, None, {"reasoning_effort": "none"})
-        s_end = self.svc._system_turn_end(s_ref)
-        self.assertIsNotNone(s_end)
-        self.assertTrue(self.tok.decode(s_ref[s_end:]).startswith("<|im_start|>assistant\n"))
-        s_at = int(eng.turn_key(s_ref).split("=")[1])
-        self.assertEqual(s_at, s_end)
-        s_head = self.svc._head_prefix_ids(sys_only, None, {})
-        self.assertEqual(s_head, s_ref[:s_end])
-        for label, kw, want_tail in effort_cases:
-            p = self.svc.render_prompt(sys_only, None, kw)
-            self.assertNotIn("<|im_start|>system\n<|im_end|>\n", p, label)
-            self.assertTrue(p.startswith("<|im_start|>system\nOnly system warmup prompt."), label)
-            self.assertTrue(p.endswith(want_tail), f"{label}: {p[-120:]!r}")
-            ids = self.svc.encode_prompt(sys_only, None, kw)
-            self.assertEqual(self.svc._system_turn_end(ids), s_end, label)
-            self.assertEqual(ids[:s_end], s_ref[:s_end], label)
-            at = int(eng.turn_key(ids).split("=")[1])
-            self.assertEqual(at, s_at, label)
-            self.assertEqual(ids[:at], s_ref[:s_at], label)
-            self.assertEqual(self.svc._head_prefix_ids(sys_only, None, kw), s_head, label)
+        for label, kw, want_level, want_gen in effort_cases:
+            with self.subTest(case="toolless_sys_only", effort=label):
+                p = self.svc.render_prompt(sys_only, None, kw)
+                self.assertTrue(
+                    p.startswith(
+                        f"<|im_start|>system\nReasoning effort is set to {want_level}.<|im_end|>\n"
+                        f"<|im_start|>system\nOnly system warmup prompt."
+                    ),
+                    f"{label}: {p[:140]!r}",
+                )
+                self.assertTrue(p.endswith(f"<|im_start|>assistant\n{want_gen}"))
+                ids = self.svc.encode_prompt(sys_only, None, kw)
+                s_end = self.svc._system_turn_end(ids)
+                self.assertIsNotNone(s_end)
+                self.assertTrue(self.tok.decode(ids[s_end:]).startswith("<|im_start|>assistant\n"))
+                self.assertEqual(self.svc._head_prefix_ids(sys_only, None, kw), ids[:s_end])
+                at = int(eng.turn_key(ids).split("=")[1])
+                self.assertEqual(at, s_end)
 
-    def test_qwen4_effort_end_agp_false_start_mode_and_user_system_literal(self):
+    def test_qwen4_agp_false_and_user_system_literal_under_forced_effort_end(self):
         tools = [{
             "name": "bash",
             "description": "Run shell command",
@@ -329,42 +451,34 @@ class TestQwen4EffortPositionEnd(unittest.TestCase):
             {"role": "user", "content": "hello"},
         ]
 
-        # 1) add_generation_prompt=False under effort_end=True returns neutralized history with no tail or gen prompt
-        self.svc.effort_end = True
-        hist_default = self.svc.render_prompt(msgs, tools, {"add_generation_prompt": False})
-        for kw in (
-            {"add_generation_prompt": False, "reasoning_effort": "low"},
-            {"add_generation_prompt": False, "reasoning_effort": "high"},
-            {"add_generation_prompt": False, "reasoning_effort": "xhigh"},
-            {"add_generation_prompt": False, "reasoning_effort": "none"},
-            {"add_generation_prompt": False, "enable_thinking": False},
-        ):
-            hist = self.svc.render_prompt(msgs, tools, kw)
-            self.assertEqual(hist, hist_default, kw)
-            self.assertNotIn("Reasoning effort is set to", hist, kw)
-            self.assertNotIn("<|im_start|>assistant", hist, kw)
-            self.assertTrue(hist.startswith("<|im_start|>system\n# Tools\n"), kw)
-            self.assertTrue(hist.endswith("<|im_start|>user\nhello<|im_end|>\n"), kw)
+        # 1) add_generation_prompt=False keeps native Turn-0 header with no assistant turn, even if effort_end=True
+        for effort_end in (False, True):
+            self.svc.effort_end = effort_end
+            for kw, want_level in (
+                ({"add_generation_prompt": False}, "high"),
+                ({"add_generation_prompt": False, "reasoning_effort": "low"}, "low"),
+                ({"add_generation_prompt": False, "reasoning_effort": "high"}, "high"),
+                ({"add_generation_prompt": False, "reasoning_effort": "xhigh"}, "xhigh"),
+                ({"add_generation_prompt": False, "reasoning_effort": "none"}, "off"),
+                ({"add_generation_prompt": False, "enable_thinking": False}, "off"),
+            ):
+                hist = self.svc.render_prompt(msgs, tools, kw)
+                self.assertTrue(
+                    hist.startswith(f"<|im_start|>system\nReasoning effort is set to {want_level}.\n\n# Tools\n"),
+                    (effort_end, kw),
+                )
+                self.assertNotIn("<|im_start|>assistant", hist, (effort_end, kw))
+                self.assertTrue(hist.endswith("<|im_start|>user\nhello<|im_end|>\n"), (effort_end, kw))
 
-        # Tool-less add_generation_prompt=False also drops the Turn-0 header cleanly
-        hist_notools = self.svc.render_prompt(msgs, None, {"add_generation_prompt": False, "reasoning_effort": "low"})
-        self.assertEqual(
-            hist_notools,
-            "<|im_start|>system\nYou are helpful.<|im_end|>\n<|im_start|>user\nhello<|im_end|>\n",
-        )
+            hist_notools = self.svc.render_prompt(msgs, None, {"add_generation_prompt": False, "reasoning_effort": "low"})
+            self.assertEqual(
+                hist_notools,
+                "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n"
+                "<|im_start|>system\nYou are helpful.<|im_end|>\n"
+                "<|im_start|>user\nhello<|im_end|>\n",
+            )
 
-        # 2) effort_end=False (effort_position="start") on Qwen4 remains untouched (top header preserved)
-        self.svc.effort_end = False
-        for kw, want_top in (
-            ({}, "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n"),
-            ({"reasoning_effort": "low"}, "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n"),
-            ({"reasoning_effort": "xhigh"}, "<|im_start|>system\nReasoning effort is set to xhigh.<|im_end|>\n"),
-            ({"reasoning_effort": "none"}, "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"),
-        ):
-            p_start = self.svc.render_prompt(msgs, None, kw)
-            self.assertTrue(p_start.startswith(want_top), f"{kw}: {p_start[:100]!r}")
-
-        # 3) A user system message containing "Reasoning effort is set to high." is NOT stripped under effort_end=True
+        # 2) A user system message containing "Reasoning effort is set to high." stays untouched alongside Turn-0 header
         self.svc.effort_end = True
         literal_msgs = [
             {"role": "system", "content": "Reasoning effort is set to high."},
@@ -373,6 +487,7 @@ class TestQwen4EffortPositionEnd(unittest.TestCase):
         p_lit_none = self.svc.render_prompt(literal_msgs, None, {"reasoning_effort": "none"})
         self.assertEqual(
             p_lit_none,
+            "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"
             "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n"
             "<|im_start|>user\nhi<|im_end|>\n"
             "<|im_start|>assistant\n<think></think>",
@@ -380,60 +495,14 @@ class TestQwen4EffortPositionEnd(unittest.TestCase):
         p_lit_low = self.svc.render_prompt(literal_msgs, None, {"reasoning_effort": "low"})
         self.assertEqual(
             p_lit_low,
+            "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n"
             "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n"
             "<|im_start|>user\nhi<|im_end|>\n"
-            "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n"
             "<|im_start|>assistant\n<think>",
         )
         p_lit_tools = self.svc.render_prompt(literal_msgs, tools, {"reasoning_effort": "none"})
-        self.assertTrue(p_lit_tools.startswith("<|im_start|>system\n# Tools\n"))
+        self.assertTrue(p_lit_tools.startswith("<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n"))
         self.assertIn("<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n", p_lit_tools)
-
-    def test_qwen4_effort_end_single_jinja_render_via_agp_const_tail(self):
-        self.assertTrue(self.tpl._agp_const_tail)
-        self.svc.effort_end = True
-        tools = [{
-            "name": "bash",
-            "description": "Run shell command",
-            "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}},
-        }]
-        msgs = [
-            {"role": "system", "content": "You are helpful."},
-            {"role": "user", "content": "hello"},
-        ]
-        cases = (
-            ("omit", {}),
-            ("high", {"reasoning_effort": "high"}),
-            ("medium", {"reasoning_effort": "medium"}),
-            ("low", {"reasoning_effort": "low"}),
-            ("xhigh", {"reasoning_effort": "xhigh"}),
-            ("none", {"reasoning_effort": "none"}),
-            ("off", {"enable_thinking": False}),
-        )
-
-        # Reference outputs from the generic full/mine fallback path
-        refs = {}
-        with mock.patch.object(self.tpl, "_agp_const_tail", False):
-            for label, kw in cases:
-                refs[label] = self.svc.render_prompt(msgs, tools, kw)
-
-        # Warm _qwen_const_parts cache once per effort, then verify steady-state render_prompt calls render() once
-        for label, kw in cases:
-            warm = self.svc.render_prompt(msgs, tools, kw)
-            self.assertEqual(warm, refs[label], label)
-
-        orig_render = self.tpl.render
-        for label, kw in cases:
-            calls = []
-
-            def counted_render(*args, **rkw):
-                calls.append((args, rkw))
-                return orig_render(*args, **rkw)
-
-            with mock.patch.object(self.tpl, "render", side_effect=counted_render):
-                got = self.svc.render_prompt(msgs, tools, kw)
-            self.assertEqual(got, refs[label], label)
-            self.assertEqual(len(calls), 1, f"{label}: expected 1 template.render call, got {len(calls)}")
 
     def test_qwen4_system_turn_end_few_shot_assistant_after_effort_like_system_msg(self):
         self.svc.effort_end = True
@@ -484,6 +553,7 @@ class TestQwen4EffortPositionEnd(unittest.TestCase):
         eng = StrataEngine("strata-poly", [], lazy=True)
         eng.turn_ids = self.svc.turn_ids
         eng.effort_tail_ids = self.svc.engine.effort_tail_ids
+        self.assertEqual(eng.effort_tail_ids, ())
         at = int(eng.turn_key(ids).split("=")[1])
         # Must checkpoint right before <|im_start|>assistant, NOT step back over the user's real system turn
         self.assertTrue(self.tok.decode(ids[at:]).startswith("<|im_start|>assistant\n"))
@@ -511,6 +581,142 @@ class TestQwen4EffortPositionEnd(unittest.TestCase):
             p_low = svc.render_prompt([{"role": "user", "content": "hi"}], None, {"reasoning_effort": "low"})
             self.assertTrue(p_low.endswith("<|assistant|><think>"), p_low)
             self.assertNotIn("<|im_start|>", p_low)
+
+    def test_switch_model_and_counter_for_qwen38_and_qwen4(self):
+        import struct
+        from serve import models as registry
+
+        def write_gguf(path: Path, arch: str, name: str) -> Path:
+            def text(s: str) -> bytes:
+                b = s.encode()
+                return struct.pack("<Q", len(b)) + b
+            meta = {"general.architecture": arch, "general.name": name, f"{arch}.context_length": 262144}
+            out = b"GGUF" + struct.pack("<IQQ", 3, 0, len(meta))
+            for k, v in meta.items():
+                if isinstance(v, int):
+                    out += text(k) + struct.pack("<II", 4, v)
+                else:
+                    out += text(k) + struct.pack("<I", 8) + text(v)
+            path.write_bytes(out)
+            return path
+
+        class _SwitchTok(ByteTokenizer):
+            def __init__(self, pre: str):
+                super().__init__()
+                self.pre = pre
+
+            def encode(self, text, parse_special=False, plain=()):
+                if text == "system" and parse_special and not plain:
+                    return [8678]
+                return super().encode(text, parse_special=parse_special, plain=plain)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            strata_bin = root / "strata"
+            strata_bin.write_bytes(b"\x7fELF ... --tail-role-token ... --serve ...")
+            poly_bin = root / "strata-poly"
+            poly_bin.write_bytes(b"\x7fELF ... --serve ...")
+
+            q38_gguf = write_gguf(root / "qwen38.gguf", "qwen4exp", "Qwen3.8-Flash-Next")
+            q4_gguf = write_gguf(root / "qwen4.gguf", "qwen4exp", "Qwen4-35B-A3B")
+
+            q38_tok_dir = root / "q38-tok"
+            q38_tok_dir.mkdir()
+            (q38_tok_dir / "vocab.json").write_text("{}", encoding="utf-8")
+
+            q4_tok_dir = root / "q4-tok"
+            q4_tok_dir.mkdir()
+            (q4_tok_dir / "vocab.json").write_text("{}", encoding="utf-8")
+            (q4_tok_dir / "chat_template.jinja").write_text(QWEN4_TPL.read_text(encoding="utf-8"), encoding="utf-8")
+
+            cfg_q38 = root / "strata-qwen38.json"
+            cfg_q38.write_text(json.dumps({
+                "exe": str(strata_bin),
+                "arch": "qwen4exp",
+                "effort_position": "end",
+                "args": ["--model", str(q38_gguf), "--max-context", "8192"],
+                "cwd": str(root),
+                "tokenizer": str(q38_tok_dir),
+                "model_name": "qwen38",
+            }), encoding="utf-8")
+
+            cfg_q4 = root / "strata-qwen4.json"
+            cfg_q4.write_text(json.dumps({
+                "exe": str(poly_bin),
+                "arch": "qwen4exp",
+                "effort_position": "end",
+                "args": ["--model", str(q4_gguf), "--max-context", "8192"],
+                "cwd": str(root),
+                "tokenizer": str(q4_tok_dir),
+                "model_name": "qwen4",
+            }), encoding="utf-8")
+
+            tok_q38 = _SwitchTok(pre="qwen35")
+            tok_q4 = _SwitchTok(pre="qwen4")
+
+            def fake_load_tok(p):
+                return tok_q4 if Path(p).resolve() == q4_tok_dir.resolve() else tok_q38
+
+            def fake_start_model(cfg, tok, lazy=False):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    eff_on, eff_cli = resolve_effort_end(cfg, S.engine_exe(cfg), tok)
+                eff = eff_cli if eff_cli is not None else (True if eff_on else None)
+                return MockEngine(tok, "ok", max_context=8192), None, {}, eff, []
+
+            registry._seen.clear()
+            try:
+                svc = Service(MockEngine(tok_q38, "ok", max_context=8192), tok_q38,
+                              ChatTemplate(TERMINAL / "serve" / "chat_template.jinja"), model_name="qwen38")
+                svc.effort_end = True
+                svc.switch_on_request = True
+                svc.config_path = str(cfg_q38)
+                svc.models_root = root
+
+                with mock.patch.object(S, "load_tokenizer", side_effect=fake_load_tok), \
+                        mock.patch.object(S, "start_model", side_effect=fake_start_model), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    # Initial Qwen3.8 state (effort_position="end" on strata with arch="qwen4exp")
+                    self.assertFalse(svc.qwen4)
+                    self.assertTrue(svc.effort_end)
+                    self.assertEqual(svc.effective_effort_position(), "end")
+                    self.assertTrue(svc._effort_tail_ids)
+                    self.assertTrue(svc.engine.effort_tail_ids)
+
+                    # counter_for("qwen4") from Qwen3.8 sees legacy "end" -> False / "start" / ()
+                    c_q4 = svc.counter_for("qwen4")
+                    self.assertIsNot(c_q4, svc)
+                    self.assertTrue(c_q4.qwen4)
+                    self.assertFalse(c_q4.effort_end)
+                    self.assertEqual(c_q4.effective_effort_position(), "start")
+                    self.assertEqual(c_q4._effort_tail_ids, ())
+                    self.assertEqual(c_q4.engine.effort_tail_ids, ())
+
+                    # Switch Qwen3.8 -> Qwen4 (legacy "effort_position": "end")
+                    svc.switch_model("qwen4")
+                    self.assertTrue(svc.qwen4)
+                    self.assertFalse(svc.effort_end)
+                    self.assertEqual(svc.effective_effort_position(), "start")
+                    self.assertEqual(svc._effort_tail_ids, ())
+                    self.assertEqual(svc.engine.effort_tail_ids, ())
+
+                    # counter_for("qwen38") from Qwen4 keeps Qwen3.8's #458 opt-in "end"
+                    c_q38 = svc.counter_for("qwen38")
+                    self.assertIsNot(c_q38, svc)
+                    self.assertFalse(c_q38.qwen4)
+                    self.assertTrue(c_q38.effort_end)
+                    self.assertEqual(c_q38.effective_effort_position(), "end")
+                    self.assertTrue(c_q38._effort_tail_ids)
+                    self.assertTrue(c_q38.engine.effort_tail_ids)
+
+                    # Switch Qwen4 -> Qwen3.8 restores #458 opt-in "end" and tail IDs
+                    svc.switch_model("qwen38")
+                    self.assertFalse(svc.qwen4)
+                    self.assertTrue(svc.effort_end)
+                    self.assertEqual(svc.effective_effort_position(), "end")
+                    self.assertTrue(svc._effort_tail_ids)
+                    self.assertTrue(svc.engine.effort_tail_ids)
+            finally:
+                registry._seen.clear()
 
 
 class TestReasoningBudgetSafetyGuard(unittest.TestCase):
@@ -800,7 +1006,8 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
         self.assertIn("--prefill-prefetch", args_16)
         self.assertEqual(P.flag_value(args_16, "--snap-dtype"), "fp16")
         self.assertEqual(args_16.count("--snap-dtype"), 1)
-        self.assertEqual(cfg_16["effort_position"], "end")
+        self.assertNotIn("effort_position", cfg_16)
+        self.assertNotIn("effort_position", plan_16["cfg_updates"])
         self.assertNotIn("reasoning_budget_tokens", cfg_16)
         self.assertEqual(plan_16["profile"], "fast")
 
@@ -828,25 +1035,31 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
         )
         self.assertNotIn("--snap-dtype", cfg_no_cache["args"])
 
-        # Turning profile off cleans up unmodified auto cfg defaults, while preserving explicit user edits
-        cfg_off = {"args": ["--metal-optimize", "--metal-memory", "balanced"]}
-        ns_off = type("A", (), {"poly_profile": "off"})()
-        plan_off = P.apply_auto_profile(
-            cfg_off, ns_off, cfg_16,
-            info={"chip": "Apple M4", "ram_gb": 16.0, "perf_cores": 4},
-            family="qwen4", model="UD-IQ2_XS", model_spec=self.qwen4_spec,
-            context=24576, parallel=1, draft=True,
-        )
-        done = {**cfg_16, **cfg_off}
-        P.reconcile_carried_config(done, plan_off, cfg_16)
-        self.assertNotIn("effort_position", done)
-        self.assertNotIn("reasoning_budget_tokens", done)
-        self.assertNotIn("poly_auto_cfg_defaults", done)
+        # Rerunning setup on a legacy config with auto-owned "effort_position": "end" cleans it up cleanly (#913)
+        legacy_old = {
+            **cfg_16,
+            "effort_position": "end",
+            "poly_auto_cfg_defaults": {"effort_position": "end"},
+        }
+        for prof in ("fast", "off"):
+            cfg_up = {"args": ["--metal-optimize", "--metal-memory", "balanced"]}
+            ns_up = type("A", (), {"poly_profile": prof})()
+            plan_up = P.apply_auto_profile(
+                cfg_up, ns_up, legacy_old,
+                info={"chip": "Apple M4", "ram_gb": 16.0, "perf_cores": 4},
+                family="qwen4", model="UD-IQ2_XS", model_spec=self.qwen4_spec,
+                context=24576, parallel=1, draft=True,
+            )
+            done = {**legacy_old, **cfg_up}
+            P.reconcile_carried_config(done, plan_up, legacy_old)
+            self.assertNotIn("effort_position", done, prof)
+            self.assertNotIn("reasoning_budget_tokens", done, prof)
+            self.assertNotIn("poly_auto_cfg_defaults", done, prof)
 
-        # User hand-edits reasoning_budget_tokens=0 and effort_position="start" -> rerun must preserve both
-        edited_old = {**cfg_16, "reasoning_budget_tokens": 0, "effort_position": "start"}
+        # User hand-edits reasoning_budget_tokens=0 and effort_position="start" -> rerun preserves both
+        edited_old = {**legacy_old, "reasoning_budget_tokens": 0, "effort_position": "start"}
         cfg_rerun = {"args": ["--metal-optimize", "--metal-memory", "balanced"]}
-        P.apply_auto_profile(
+        plan_rerun = P.apply_auto_profile(
             cfg_rerun, ns_fast, edited_old,
             info={"chip": "Apple M4", "ram_gb": 16.0, "perf_cores": 4},
             family="qwen4", model="UD-IQ2_XS", model_spec=self.qwen4_spec,
@@ -854,9 +1067,13 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
         )
         self.assertNotIn("effort_position", cfg_rerun)
         self.assertNotIn("reasoning_budget_tokens", cfg_rerun)
+        done_edited = {**edited_old, **cfg_rerun}
+        P.reconcile_carried_config(done_edited, plan_rerun, edited_old)
+        self.assertEqual(done_edited["effort_position"], "start")
+        self.assertEqual(done_edited["reasoning_budget_tokens"], 0)
 
         # >= 48 GB Mac lossless behavior must NOT regress (no fast bias/requant/forced budget cap),
-        # while enabling --kv-whole, proportional conversation cache, and effort_position=end on all_cached.
+        # while enabling --kv-whole and proportional conversation cache (effort_position stays default "start").
         for ram_gb, exp_conv in ((48.0, "2048"), (96.0, "8192"), (256.0, "8192")):
             plan_hi = P.recommend_poly_args(
                 {"chip": "Apple M5 Ultra" if ram_gb >= 96.0 else "Apple M4 Max", "ram_gb": ram_gb, "perf_cores": 12},
@@ -866,7 +1083,7 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             self.assertEqual(plan_hi["regime"], "all_cached")
             self.assertIn("--kv-whole", plan_hi["args"])
             self.assertEqual(P.flag_value(plan_hi["args"], "--conversation-cache-mib"), exp_conv)
-            self.assertEqual(plan_hi["cfg_updates"].get("effort_position"), "end")
+            self.assertNotIn("effort_position", plan_hi["cfg_updates"])
             for forbidden in ("--dense-requant", "--cache-bias", "--prefill-cache-bias",
                               "--prefill-cache-bias-max", "--snap-dtype", "--basinkv"):
                 self.assertNotIn(forbidden, plan_hi["args"])
@@ -965,7 +1182,7 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                 cfg = dry_run(16, "--mode", mode)
                 args = cfg["args"]
                 self.assertEqual(cfg["arch"], "qwen4exp")
-                self.assertEqual(cfg["effort_position"], "end")
+                self.assertEqual(cfg["effort_position"], "start")
                 self.assertEqual(cfg["reasoning_budget_tokens"], 0)
                 self.assertEqual(cfg["shared_prefix_mib"], 512)
                 self.assertEqual(P.flag_value(args, "--shared-prefix-mib"), "512")
@@ -1017,8 +1234,20 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
 
             # Explicit --reasoning-budget override remains opt-in and renders directly into config JSON
             cfg_budget = dry_run(16, "--mode", "linger", "--reasoning-budget", "2048")
-            self.assertEqual(cfg_budget["effort_position"], "end")
+            self.assertEqual(cfg_budget["effort_position"], "start")
             self.assertEqual(cfg_budget["reasoning_budget_tokens"], 2048)
+
+            # --effort-position accepts only "start"; "end" is rejected with exit 2 (#913)
+            cfg_ep_start = dry_run(16, "--mode", "linger", "--effort-position", "start")
+            self.assertEqual(cfg_ep_start["effort_position"], "start")
+            bad_ep = subprocess.run(
+                ["bash", str(RUN_QWEN4_SH), "--model", str(model_file), "--cache-dir", str(cache_dir),
+                 "--dry-run", "--mode", "linger", "--effort-position", "end"],
+                capture_output=True, text=True,
+                env={**os.environ, "POLYSTRATA_TEST_RAM_GB": "16", "POLYSTRATA_TEST_CHIP": "Apple M4"},
+            )
+            self.assertEqual(bad_ep.returncode, 2)
+            self.assertIn("start", bad_ep.stderr)
 
             # Auto-tiered --mode linger matrix across 16 / 18 / 24 / 32 / 36 / 48 / 64 / 96 / 128 / 256 GB Macs,
             # matching metal_poly_setup.recommend_linger_tier() 1-to-1 and removing <=24 GB crutches on >=32 GB Macs
@@ -1507,7 +1736,7 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                     self.assertNotIn(approx, cfg_ll["args"])
                 self.assertEqual(P.flag_value(cfg_ll["args"], "--conversation-cache-mib"), exp_conv)
                 self.assertEqual(P.flag_value(cfg_ll["args"], "--shared-prefix-mib"), exp_sp)
-                self.assertEqual(cfg_ll["effort_position"], "end")
+                self.assertEqual(cfg_ll["effort_position"], "start")
                 if ram_gb <= 24:
                     self.assertEqual(P.flag_value(cfg_ll["args"], "--snap-dtype"), "fp16")
                 else:

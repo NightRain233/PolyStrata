@@ -41,7 +41,7 @@ BATCH_OVERRIDE=""
 CONV_CACHE_MIB_OVERRIDE=""
 SHARED_PREFIX_MIB_OVERRIDE=""
 PREFILL_BIAS_MAX="2048"
-EFFORT_POSITION="end"
+EFFORT_POSITION="start"
 REASONING_BUDGET_OVERRIDE=""
 SNAP_DTYPE_OVERRIDE=""
 PLE_MODE_OVERRIDE=""
@@ -114,7 +114,7 @@ usage() {
   --dflash2 <PATH>           启用 DFlash2 草稿模型（透传 --dflash2 <PATH>；未显式指定 --batch 或 --batch 0 时自动切为单路以释放 7-draft 窗口）
   --mmproj <PATH>            启用视觉编码器（写入 server.py vision 配置；默认自动查找同目录 strata-vision，可用 POLYSTRATA_VISION_BIN 覆盖）
   --save-profile <PATH>      指定并持续记录热点专家统计文件（透传给 strata-poly --expert-profile，如 expert-profile-linger.txt）
-  --effort-position <POS>    覆盖 server JSON effort_position：end（默认，保持 KV 前缀对齐）或 start
+  --effort-position <POS>    server JSON effort_position：Qwen4 仅支持 start（默认，使用原生模板 Turn-0 思考强度头；不支持 end，#913）
   --reasoning-budget <N>     覆盖未指定预算时的默认思考上限 reasoning_budget_tokens（默认 0，交由 server answer_room 动态为回答预留 25% max_tokens；可显式指定正整数硬上限如 2048）
   --draft-vocab              启用零拷贝 106K 中英草稿词表（--draft-vocab-file，MTP/DFlash2 草稿只在其中猜词；<=24 GB 默认开启，>=32 GB 默认关闭以保留 131K 英文/代码命中率，仅占 0.41 MB）
   --no-draft-vocab           关闭草稿词表（也可用环境变量 USE_DRAFT_VOCAB=0 覆盖）
@@ -133,7 +133,7 @@ usage() {
   * >=32 GB Mac 自动解除小内存限制：启用 --ple-mmap，并省略 --prompt-batch、--defer-rank 0 与 --window 2（由引擎自动选择 prompt batch 与默认 8 窗口供 3-draft MTP / 7-draft DFlash2 使用）。
   * --stage-fit 和 --moe-agg 未指定时由引擎选择，可设 STRATA_METAL_AUTOTUNE=0 关闭自动调优。暂存环默认跟随 --metal-optimize，可用 -- --stage-ring 0 关闭。
   * 仅 Apple M5 Ultra 在未设置且未关闭 STRATA_METAL_AUTOTUNE 时使用 STRATA_METAL_DENSE_I8_MIN_N=256、STRATA_METAL_DENSE_I8_MIN_K=512、STRATA_POLY_MTP_WINDOW=4、STRATA_METAL_MOE_DQ_MIN_ROWS=640。INT8 计算默认关闭。
-  * 所有模式默认开启 effort_position="end"、reasoning_budget_tokens=0（交由 server answer_room 动态为回答预留 25% max_tokens，仍支持 --reasoning-budget <N> 显式设限）与 3-bit 退化工具调用循环保护（STRATA_DEGENERATE_LOOP_GUARD=1）；客户端显式传参始终优先。
+  * 所有模式默认使用 effort_position="start"（Qwen4 原生 Turn-0 思考强度头，不支持 end）、reasoning_budget_tokens=0（交由 server answer_room 动态为回答预留 25% max_tokens，仍支持 --reasoning-budget <N> 显式设限）与 3-bit 退化工具调用循环保护（STRATA_DEGENERATE_LOOP_GUARD=1）；客户端显式传参始终优先。
   * 启动前若本机存在 C 编译器将自动增量编译 terminal/serve/_fast_stream 加速扩展（缺失编译器时自动无缝回退纯 Python）。
   * 启动后 OpenAI/Anthropic API 地址：http://127.0.0.1:<PORT>/v1 ，Monitor 实时监控面板：http://127.0.0.1:<PORT> （瓶颈分析：/#ttrace）
 EOF
@@ -258,8 +258,8 @@ if [ -n "$SNAP_DTYPE_OVERRIDE" ]; then
 fi
 
 case "$EFFORT_POSITION" in
-  start|end) ;;
-  *) echo "错误: --effort-position 仅支持 start | end，收到 '$EFFORT_POSITION'" >&2; exit 2;;
+  start) ;;
+  *) echo "错误: Qwen4 的 --effort-position 仅支持 start（不支持 end，#913），收到 '$EFFORT_POSITION'" >&2; exit 2;;
 esac
 
 case "$PREFILL_BIAS_MAX" in

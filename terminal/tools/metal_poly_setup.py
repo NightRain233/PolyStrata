@@ -449,7 +449,7 @@ def recommend_linger_tier(ram_gb: float) -> dict:
             "conversation_cache_mib": 8192,
             "min_free_mib": 2560,
             "swap_adaptive": False,
-            "effort_position": "end",
+            "effort_position": "start",
             "reasoning_budget_tokens": 0,
         }
     if ram >= 48.0:
@@ -469,7 +469,7 @@ def recommend_linger_tier(ram_gb: float) -> dict:
             "conversation_cache_mib": 2048,
             "min_free_mib": 2560,
             "swap_adaptive": False,
-            "effort_position": "end",
+            "effort_position": "start",
             "reasoning_budget_tokens": 0,
         }
     if ram > 18.0:
@@ -489,7 +489,7 @@ def recommend_linger_tier(ram_gb: float) -> dict:
             "conversation_cache_mib": 1024,
             "min_free_mib": default_min_free_mib(ram) or 2560,
             "swap_adaptive": ram <= 24.0,
-            "effort_position": "end",
+            "effort_position": "start",
             "reasoning_budget_tokens": 0,
         }
     return {
@@ -508,7 +508,7 @@ def recommend_linger_tier(ram_gb: float) -> dict:
         "conversation_cache_mib": 512,
         "min_free_mib": default_min_free_mib(ram) or 2560,
         "swap_adaptive": True,
-        "effort_position": "end",
+        "effort_position": "start",
         "reasoning_budget_tokens": 0,
     }
 
@@ -598,16 +598,10 @@ def recommend_poly_args(info, *, family, model="", model_spec=None, context=8192
     if family == "qwen4" and 0.0 < ram_gb <= 24.0:
         args += ["--conversation-cache-mib", "1024"]
         reasons.append("conversation KV cache (1024 MiB, bounded by host RAM floor) survives interleaved requests")
-        cfg_updates["effort_position"] = "end"
-        reasons.append("effort_position=end preserves KV prefix across reasoning_effort changes; "
-                       "server answer_room handles dynamic thinking room unless an explicit budget is set")
     elif regime == "all_cached" and ram_gb >= 48.0:
         conv_mib = 8192 if ram_gb >= 96.0 else 2048
         args += ["--conversation-cache-mib", str(conv_mib)]
         reasons.append(f"all_cached >=48 GB: conversation KV cache ({conv_mib} MiB) keeps multi-turn sessions hot")
-        if family == "qwen4":
-            cfg_updates["effort_position"] = "end"
-            reasons.append("effort_position=end preserves KV prefix across reasoning_effort changes")
 
     if has_ple and ((0.0 < ram_gb <= 32.0) or (ram_gb > 0.0 and active_weights_gb + ple_gb + 6.0 > ram_gb)):
         args.append("--ple-direct")

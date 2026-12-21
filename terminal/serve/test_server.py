@@ -8689,14 +8689,14 @@ class StrataPinHttpAndPreemption(unittest.TestCase):
         self.svc.config_effort = "medium"
         self.assertEqual(self.svc.reasoning_effort_info()["default_effort"], "high")
 
-        # Switching effort_end=True reports effort_position="end"
+        # Even if effort_end=True is forced on Qwen4, /v1/status and /props still report "start" (#913)
         self.svc.effort_end = True
         self.svc.config_effort = None
         for path in ("/v1/status", "/props"):
             code, body = get_json(path)
             self.assertEqual(code, 200)
             re_meta = body["reasoning_effort"]
-            self.assertEqual(re_meta["effort_position"], "end", path)
+            self.assertEqual(re_meta["effort_position"], "start", path)
             self.assertEqual(re_meta["default_effort"], "high", path)
 
         # Hy4 always reports effort_position="start" and normalizes config_effort="low" -> "high", "off" -> "none"
@@ -8714,7 +8714,7 @@ class StrataPinHttpAndPreemption(unittest.TestCase):
         self.assertEqual(self.svc.reasoning_effort_info()["default_effort"], "none")
         self.svc.config_effort = None
 
-        # Bundled Qwen3.8 template reports default_effort="xhigh" and supported_efforts
+        # Bundled Qwen3.8 template reports default_effort="xhigh", supported_efforts, and keeps #458 opt-in "end"
         self.svc.hy4 = False
         self.svc.call_format = "function"
         self.svc.effort_end = False
@@ -8722,6 +8722,12 @@ class StrataPinHttpAndPreemption(unittest.TestCase):
         self.assertEqual(re_q38["effort_position"], "start")
         self.assertEqual(re_q38["default_effort"], "xhigh")
         self.assertEqual(re_q38["supported_efforts"], ["none", "low", "medium", "xhigh"])
+        self.svc.effort_end = True
+        for path in ("/v1/status", "/props"):
+            code, body = get_json(path)
+            self.assertEqual(code, 200)
+            self.assertEqual(body["reasoning_effort"]["effort_position"], "end", path)
+        self.svc.effort_end = False
         self.svc.config_effort = "high"
         self.assertEqual(self.svc.reasoning_effort_info()["default_effort"], "xhigh")
         self.svc.config_effort = None

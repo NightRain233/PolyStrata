@@ -984,18 +984,18 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
                 self.assertEqual(P.flag_value(a1, '--defer-rank'), '0')
                 self.assertEqual(P.flag_value(a1, '--shared-prefix-mib'), '512')
                 self.assertEqual(P.flag_value(a1, '--snap-dtype'), 'fp16')
-                self.assertEqual(p1['cfg_updates'].get('effort_position'), 'end')
+                self.assertNotIn('effort_position', p1['cfg_updates'])
                 self.assertNotIn('reasoning_budget_tokens', p1['cfg_updates'])
                 for forbidden in ('--ram-experts-mib', '--cold-q2-lut', '--basinkv', '--cache-bias',
                                   '--prefill-cache-bias', '--dense-requant'):
                     self.assertNotIn(forbidden, a1)
 
-                # Single 8K lossless still gets shared-prefix + conversation-cache + effort_position=end
+                # Single 8K lossless still gets shared-prefix + conversation-cache (effort_position stays default start)
                 p1_8k = self._plan(chip, 16, 'qwen4', 'UD-IQ2_XS', context=8192, parallel=1, profile='lossless')
                 self.assertEqual(P.flag_value(p1_8k['args'], '--shared-prefix-mib'), '512')
                 self.assertEqual(P.flag_value(p1_8k['args'], '--conversation-cache-mib'), '1024')
                 self.assertEqual(P.flag_value(p1_8k['args'], '--snap-dtype'), 'fp16')
-                self.assertEqual(p1_8k['cfg_updates'].get('effort_position'), 'end')
+                self.assertNotIn('effort_position', p1_8k['cfg_updates'])
                 self.assertNotIn('reasoning_budget_tokens', p1_8k['cfg_updates'])
 
                 # Single 16K fast
@@ -1013,7 +1013,7 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
                 self.assertEqual(P.flag_value(a1f, '--shared-prefix-mib'), '512')
                 self.assertEqual(P.flag_value(a1f, '--snap-dtype'), 'fp16')
                 self.assertEqual(a1f.count('--snap-dtype'), 1)
-                self.assertEqual(p1f['cfg_updates'].get('effort_position'), 'end')
+                self.assertNotIn('effort_position', p1f['cfg_updates'])
                 self.assertNotIn('reasoning_budget_tokens', p1f['cfg_updates'])
                 self.assertNotIn('--ram-experts-mib', a1f)
                 self.assertNotIn('--cold-q2-lut', a1f)
@@ -1139,7 +1139,7 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
         self.assertEqual(p48_q4['regime'], 'all_cached')
         self.assertIn('--kv-whole', p48_q4['args'])
         self.assertEqual(P.flag_value(p48_q4['args'], '--conversation-cache-mib'), '2048')
-        self.assertEqual(p48_q4['cfg_updates'].get('effort_position'), 'end')
+        self.assertNotIn('effort_position', p48_q4['cfg_updates'])
         for absent in ('--ple-direct', '--defer-rank', '--basinkv', '--dense-requant', '--cache-bias',
                        '--prefill-cache-bias', '--prefill-cache-bias-max',
                        '--snap-dtype', '--window'):
@@ -1163,7 +1163,7 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
                 self.assertEqual('--ple-direct' in p_single['args'], expect_ple)
                 self.assertIn('--kv-whole', p_single['args'])
                 self.assertEqual(P.flag_value(p_single['args'], '--conversation-cache-mib'), exp_conv)
-                self.assertEqual(p_single['cfg_updates'].get('effort_position'), 'end')
+                self.assertNotIn('effort_position', p_single['cfg_updates'])
                 for absent in ('--basinkv', '--defer-rank', '--window', '--cache-bias', '--dense-requant',
                                '--conversation-cache-min-free-mib'):
                     self.assertNotIn(absent, p_single['args'])
@@ -1172,7 +1172,7 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
                 self.assertEqual(p_batch['regime'], 'all_cached')
                 self.assertIn('--kv-whole', p_batch['args'])
                 self.assertEqual(P.flag_value(p_batch['args'], '--conversation-cache-mib'), exp_conv)
-                self.assertEqual(p_batch['cfg_updates'].get('effort_position'), 'end')
+                self.assertNotIn('effort_position', p_batch['cfg_updates'])
                 self.assertEqual(P.flag_value(p_batch['args'], '--batch-mtp'), 'auto')
                 self.assertEqual(P.flag_value(p_batch['args'], '--shared-prefix-mib'), '4096')
                 self.assertNotIn('--snap-dtype', p_batch['args'])
@@ -1379,7 +1379,7 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
                               t['conversation_cache_mib'], t['shared_prefix_mib'], t['min_free_mib'],
                               t['swap_adaptive'], t['effort_position'], t['reasoning_budget_tokens']),
                              ('>=96GB', 'linger-flagship-batch8', 131072, 8, 8, 16, 'q8_0', True, True, None,
-                              8192, 8192, 2560, False, 'end', 0))
+                              8192, 8192, 2560, False, 'start', 0))
 
     def test_setup_mac_qwen4_default_model_and_context_by_ram(self):
         from contextlib import ExitStack
@@ -1435,7 +1435,7 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
         for ram in (16, 18, 24, 32, 48, 64, 128):
             with self.subTest(ram_gb=ram):
                 t = P.recommend_linger_tier(ram)
-                self.assertEqual(t['effort_position'], 'end')
+                self.assertEqual(t['effort_position'], 'start')
                 self.assertEqual(t['reasoning_budget_tokens'], 0)
 
     @unittest.skipIf(sys.platform == "win32", "run-qwen4.sh is a macOS Apple Silicon bash launcher")
@@ -1465,11 +1465,11 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
                 return json.loads(proc.stdout[proc.stdout.index('\n', idx) + 1:].strip())
 
             cfg_default = dry_run_cfg('--mode', 'linger')
-            self.assertEqual(cfg_default['effort_position'], 'end')
+            self.assertEqual(cfg_default['effort_position'], 'start')
             self.assertEqual(cfg_default['reasoning_budget_tokens'], 0)
 
             cfg_override = dry_run_cfg('--mode', 'linger', '--reasoning-budget', '2048')
-            self.assertEqual(cfg_override['effort_position'], 'end')
+            self.assertEqual(cfg_override['effort_position'], 'start')
             self.assertEqual(cfg_override['reasoning_budget_tokens'], 2048)
 
             bad = subprocess.run(
