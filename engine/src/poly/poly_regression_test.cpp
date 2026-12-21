@@ -6214,6 +6214,152 @@ int main() {
         expect(cross_ok, "Qwen4 unsplit GDN state_: RO_VERIFY=1 vs RO_VERIFY=0 end-to-end logits parity");
     }
 
+    // 23. Engine::run() -> draft_input() host staging buffer (h_r_) synchronization:
+    //     Verify window(8)->keep(4), window(5)->keep(4), window(8)->keep(7) (all exercising from < n
+    //     recurrent rollback replay via run() immediately followed by draft_rows() -> draft_input()),
+    //     and eval(tokens, 4, false) after draft() (first=1 shift in draft_rows()) match step-by-step
+    //     AR eval(..., true) for both graphs=false and graphs=true.
+    {
+        const fs::path q35_hr_path = tmp.path / "qwen35_keep_replay_hr.gguf";
+        write_synthetic_qwen35_draft(q35_hr_path);
+        const std::vector<int32_t> prefix = {3, 19, 41, 73};
+        const std::vector<int32_t> probes = {5, 27, 61, 103};
+
+        for (bool graphs : {false, true}) {
+            bool all_ok = true;
+            try {
+                ScopedEnv no_cap("STRATA_GPU_EXPERTS", nullptr);
+                Options o;
+                o.model = q35_hr_path.string();
+                o.max_context = 256;
+                o.prompt_batch = 64;
+                o.window = 8;
+                o.threads = 2;
+                o.draft = true;
+                o.graphs = graphs;
+                o.kv_grow = false;
+                o.gpu_experts = true;
+                o.freeze_experts = true;
+                o.cpu_share = 0.0f;
+
+                auto eng = Engine::open(o);
+                if (!eng->drafts() || eng->state_bytes() == 0) {
+                    all_ok = false;
+                } else {
+                    struct HrSnap {
+                        std::vector<uint8_t> state;
+                        std::vector<std::vector<float>> logits;
+                        std::vector<int32_t> picks;
+                        int32_t draft_tok = -1;
+                    };
+                    auto capture = [&]() -> HrSnap {
+                        HrSnap s;
+                        s.state.resize(eng->state_bytes());
+                        if (!s.state.empty()) eng->save_state(s.state.data());
+                        for (int32_t tok : probes) {
+                            eng->eval(&tok, 1, true);
+                            std::vector<float> lg(eng->logits(), eng->logits() + eng->n_vocab());
+                            s.picks.push_back((int32_t) most_likely(lg.data(), eng->n_vocab()));
+                            s.logits.push_back(std::move(lg));
+                        }
+                        float prob = 0.f;
+                        s.draft_tok = eng->draft(s.picks.back(), 0, &prob);
+                        return s;
+                    };
+                    auto run_ar = [&](const std::vector<int32_t>& body) -> HrSnap {
+                        eng->bind(0);
+                        eng->reset();
+                        eng->eval(prefix.data(), (int) prefix.size(), true);
+                        for (int32_t tok : body) eng->eval(&tok, 1, true);
+                        return capture();
+                    };
+                    auto check_snap = [&](const char* name, const HrSnap& ref, const HrSnap& got) {
+                        float max_st = 0.f, max_lg = 0.f;
+                        const size_t nf = ref.state.size() / sizeof(float);
+                        for (size_t i = 0; i < nf; ++i) {
+                            float fa = 0.f, fb = 0.f;
+                            std::memcpy(&fa, ref.state.data() + i * sizeof(float), sizeof(float));
+                            std::memcpy(&fb, got.state.data() + i * sizeof(float), sizeof(float));
+                            if (!std::isfinite(fa) || !std::isfinite(fb)) { max_st = INFINITY; break; }
+                            max_st = std::max(max_st, std::fabs(fa - fb));
+                        }
+                        for (size_t p = 0; p < ref.logits.size(); ++p) {
+                            for (size_t i = 0; i < ref.logits[p].size(); ++i) {
+                                if (!std::isfinite(ref.logits[p][i]) || !std::isfinite(got.logits[p][i])) { max_lg = INFINITY; break; }
+                                max_lg = std::max(max_lg, std::fabs(ref.logits[p][i] - got.logits[p][i]));
+                            }
+                        }
+                        const bool ok = std::isfinite(max_st) && max_st <= 1e-2f &&
+                                        std::isfinite(max_lg) && max_lg <= 2e-2f &&
+                                        got.picks == ref.picks && got.draft_tok == ref.draft_tok;
+                        if (!ok) {
+                            std::fprintf(stderr,
+                                         "  run() h_r_ sync (%s, graphs=%d): state=%g logit=%g picks=%d draft=%d\n",
+                                         name, (int) graphs, max_st, max_lg,
+                                         got.picks == ref.picks ? 1 : 0, got.draft_tok == ref.draft_tok ? 1 : 0);
+                            all_ok = false;
+                        }
+                    };
+                    const int nv = eng->n_vocab();
+                    auto test_win = [&](const char* name, int wlen, int klen, int rounds, bool prime) {
+                        std::vector<int32_t> body;
+                        std::vector<std::vector<int32_t>> wins((size_t) rounds);
+                        for (int r = 0; r < rounds; ++r) {
+                            wins[(size_t) r].resize((size_t) wlen);
+                            for (int i = 0; i < wlen; ++i)
+                                wins[(size_t) r][(size_t) i] = (int32_t) ((r * 29 + i * 17 + 7) % nv);
+                            for (int i = 0; i < klen; ++i) body.push_back(wins[(size_t) r][(size_t) i]);
+                        }
+                        const HrSnap ref = run_ar(body);
+                        eng->bind(0);
+                        eng->reset();
+                        eng->eval(prefix.data(), (int) prefix.size(), true);
+                        for (int r = 0; r < rounds; ++r) {
+                            if (prime) {
+                                float prob = 0.f;
+                                (void) eng->draft(wins[(size_t) r][0], 0, &prob);
+                            }
+                            eng->window(wins[(size_t) r].data(), wlen);
+                            eng->keep(klen);
+                        }
+                        check_snap(name, ref, capture());
+                    };
+                    for (bool prime : {false, true}) {
+                        test_win(prime ? "win8->keep4 prime=1" : "win8->keep4 prime=0", 8, 4, 3, prime);
+                        test_win(prime ? "win5->keep4 prime=1" : "win5->keep4 prime=0", 5, 4, 3, prime);
+                        test_win(prime ? "win8->keep7 prime=1" : "win8->keep7 prime=0", 8, 7, 2, prime);
+                        std::vector<int32_t> body;
+                        std::vector<std::vector<int32_t>> chunks(3);
+                        for (int r = 0; r < 3; ++r) {
+                            chunks[(size_t) r].resize(4);
+                            for (int i = 0; i < 4; ++i)
+                                chunks[(size_t) r][(size_t) i] = (int32_t) ((r * 31 + i * 19 + 11) % nv);
+                            body.insert(body.end(), chunks[(size_t) r].begin(), chunks[(size_t) r].end());
+                        }
+                        const HrSnap ref = run_ar(body);
+                        eng->bind(0);
+                        eng->reset();
+                        eng->eval(prefix.data(), (int) prefix.size(), true);
+                        for (int r = 0; r < 3; ++r) {
+                            if (prime) {
+                                float prob = 0.f;
+                                (void) eng->draft(chunks[(size_t) r][0], 0, &prob);
+                            }
+                            eng->eval(chunks[(size_t) r].data(), 4, false);
+                        }
+                        check_snap(prime ? "eval(4,false) prime=1" : "eval(4,false) prime=0", ref, capture());
+                    }
+                    all_ok = all_ok && cudaGetLastError() == cudaSuccess;
+                }
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "  run() h_r_ sync (graphs=%d) threw: %s\n", (int) graphs, e.what());
+                all_ok = false;
+            }
+            expect(all_ok, graphs ? "poly: run()->draft_input() h_r_ sync matches AR (graphs=true)"
+                                  : "poly: run()->draft_input() h_r_ sync matches AR (graphs=false)");
+        }
+    }
+
     std::printf("%d checks, %d failed\n", checks, failed);
     return failed ? 1 : 0;
 }

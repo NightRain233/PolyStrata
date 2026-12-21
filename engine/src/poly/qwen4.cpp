@@ -9874,7 +9874,8 @@ void Qwen4::draft_input_q4(const int32_t* tokens, int64_t row, const float* h, i
         } else {
             ck(cudaEventSynchronize((cudaEvent_t) ev_hr_), "embed");
         }
-        if (ev_hr_alt_ && (size_t) n > ((size_t) rows_ * (size_t) streams()) / 2) {
+        const size_t half_hr_rows = ((size_t) rows_ * (size_t) streams()) / 2;
+        if (ev_hr_alt_ && (size_t) n > half_hr_rows) {
             ck(cudaEventSynchronize((cudaEvent_t) ev_hr_alt_), "embed");
         }
         const auto one = [&](int t) { input(tokens[t], row + t, h_r_ + (size_t) t * e); };
@@ -9889,6 +9890,7 @@ void Qwen4::draft_input_q4(const int32_t* tokens, int64_t row, const float* h, i
         if (n < kStageRows) copy2(h_r_, cur_, n * n_embd_, nullptr, nullptr, 0, st_);
         else ck(cudaMemcpyAsync(cur_, h_r_, (size_t) n * e * sizeof(float), cudaMemcpyHostToDevice, cs(st_)), "embed");
         ck(cudaEventRecord((cudaEvent_t) ev_hr_, cs(st_)), "embed");
+        if ((size_t) n > half_hr_rows) hr_slot_ = 0;
     }
 #if defined(STRATA_GPU_METAL)
     }
@@ -10299,7 +10301,7 @@ void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likelie
         // waiting on ev_hr_ for keep_step()'s K/V work before writing the next embeddings.
         const bool can_pp = !gpu_emb_ok && half_hr_rows >= (size_t) m && h_at_stride_ >= (size_t) m * 2;
         const int slot = can_pp ? (hr_slot_ & 1) : 0;
-        if (can_pp) hr_slot_ = slot ^ 1;
+        hr_slot_ = can_pp ? (slot ^ 1) : 0;
         void*& ev_slot = (slot == 0) ? ev_hr_ : ev_hr_alt_;
         if (!ev_slot) {
             cudaEvent_t ev = nullptr;

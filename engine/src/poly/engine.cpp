@@ -23281,6 +23281,15 @@ void Engine::run(const int32_t* tokens, int n) {
     }
     tok_ = tokens;
     const size_t e_row = (size_t) n_embd_, r_row = (size_t) streams() * e_row;
+    const auto mark_hr_copy = [&] {
+        if (!ev_hr_) {
+            cudaEvent_t ev = nullptr;
+            ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
+            ev_hr_ = ev;
+        }
+        ck(cudaEventRecord((cudaEvent_t) ev_hr_, cs(st_)), "embed");
+        hr_slot_ = 0;
+    };
 #if defined(STRATA_GPU_METAL)
     bool used_gpu_embed = false;
     if (!pass_ && d_tok_embd_ && d_tok_ids_) {
@@ -23301,6 +23310,7 @@ void Engine::run(const int32_t* tokens, int n) {
                 ck(cudaMemcpyAsync(d_tok_ids_, h_tok_ids_, (size_t) n * sizeof(int32_t), cudaMemcpyHostToDevice,
                                    cs(st_)),
                    "token ids");
+                mark_hr_copy();
             }
             q4_embed_gather(d_tok_embd_, tok_type_, tok_row_, (uint64_t) n_vocab_, d_tok_ids_, r_, n_embd_,
                             streams(), n, embed_scale(), st_);
@@ -23315,6 +23325,9 @@ void Engine::run(const int32_t* tokens, int n) {
         embed_rows(tokens, pos_, n, h_r_);
     if (n < kStageRows) copy2(h_r_, r_, n * (int) r_row, nullptr, nullptr, 0, st_);
     else ck(cudaMemcpyAsync(r_, h_r_, (size_t) n * r_row * sizeof(float), cudaMemcpyHostToDevice, cs(st_)), "embed");
+    // Callers like keep(), burst_keep(), and eval(..., want_logits=false) invoke draft_rows() -> draft_input()
+    // immediately after run() without sync_st(); record ev_hr_ so the next host write to h_r_ waits for this copy.
+    mark_hr_copy();
 #if defined(STRATA_GPU_METAL)
     }
 #endif
@@ -23359,6 +23372,7 @@ void Engine::run(const int32_t* tokens, int n) {
             }
         }
         copy2(h_at_, at_, n * 2 * (int) (sizeof(long long) / 4), nullptr, nullptr, 0, st_);
+        mark_hr_copy();
     }
     // A layer's launches around its routed experts.  up(): to its router's copy, with the shared expert behind it.
     // tail(): what the layer does with the experts' sum.  `rec` numbers the recording of m tokens' launches: a
@@ -25912,7 +25926,7 @@ void Engine::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeli
     const size_t half_hr_rows = ((size_t) rows_ * (size_t) streams()) / 2;
     const bool can_pp = half_hr_rows >= (size_t) n && h_at_stride_ >= (size_t) n * 2;
     const int slot = can_pp ? (hr_slot_ & 1) : 0;
-    if (can_pp) hr_slot_ = slot ^ 1;
+    hr_slot_ = can_pp ? (slot ^ 1) : 0;
     void*& ev_slot = (slot == 0) ? ev_hr_ : ev_hr_alt_;
     if (!ev_slot) {
         cudaEvent_t ev = nullptr;
@@ -28511,7 +28525,8 @@ float* Engine::draft_input(const int32_t* tokens, int64_t row, const float* h, i
     } else {
         ck(cudaEventSynchronize((cudaEvent_t) ev_hr_), "embed");
     }
-    if (ev_hr_alt_ && rows > ((size_t) rows_ * (size_t) streams()) / 2) {
+    const size_t half_hr_rows = ((size_t) rows_ * (size_t) streams()) / 2;
+    if (ev_hr_alt_ && rows > half_hr_rows) {
         ck(cudaEventSynchronize((cudaEvent_t) ev_hr_alt_), "embed");
     }
     // a call's rows on the CPU threads, as embed_rows() makes them: on this thread a prompt's call of 2,048 held the
@@ -28528,6 +28543,7 @@ float* Engine::draft_input(const int32_t* tokens, int64_t row, const float* h, i
     if (n < kStageRows) copy2(h_r_, cur_, n * n_embd_, nullptr, nullptr, 0, st_);
     else ck(cudaMemcpyAsync(cur_, h_r_, rows * e * sizeof(float), cudaMemcpyHostToDevice, cs(st_)), "embed");
     ck(cudaEventRecord((cudaEvent_t) ev_hr_, cs(st_)), "embed");
+    if (rows > half_hr_rows) hr_slot_ = 0;
     rms_norm(cur_, fp(d_enorm_), r_, n_embd_, n, rms_eps_, st_, 2 * n_embd_);
     rms_norm(h, fp(d_hnorm_), r_ + e, n_embd_, n, rms_eps_, st_, 2 * n_embd_);
     float* x = r_ + 2 * rows * e;
