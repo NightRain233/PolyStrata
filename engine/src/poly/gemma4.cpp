@@ -29,6 +29,8 @@ int64_t of_layer(const MetaValue& v, int il) {
 void Gemma4::begin_pass() {
     blocks_.assign(layers_.size(), Block{});
     freq_ = Dev{};
+    n_swa_ = 0;
+    swa_wm_.clear();
 }
 
 void Gemma4::load_geometry() {
@@ -260,6 +262,11 @@ int Gemma4::widest() const {
 void Gemma4::alloc_caches() {
     ring_ = std::min(opt_.max_context, window_ + rows_);
     keep_ = std::min(window_, ring_);
+    int n_swa = 0;
+    for (int il = 0; il < (int) blocks_.size(); ++il)
+        if (runs(il) && blocks_[(size_t) il].swa) ++n_swa;
+    n_swa_ = n_swa;
+    swa_wm_.ensure(std::max<int>({opt_.batch + 1, bound_ + 1, 1}));
     max_dim_ = std::max(dim_full_, dim_swa_);
     if (int8()) {
         const bool vq8 = !int8k();   // --kv int8k: the keys' side is codes, the values' stays fp16
@@ -624,7 +631,25 @@ void Gemma4::save_ring(int il, int64_t pos, uint8_t* rings) {
     save_ring((const uint8_t*) B.vals, code_row * sizeof(uint16_t));
 }
 
-void Gemma4::load_extra(const uint8_t* src, int64_t pos) {
+int64_t Gemma4::live_trim_floor() const {
+    int64_t local = INT64_MAX;
+    if (state_n_ == 0 && !draft_) {
+        local = (ring_ <= 0 || n_swa_ <= 0) ? (card_state_bytes() == 0 ? 0 : INT64_MAX)
+                                            : swa_wm_.floor(bound_, keep_);
+    }
+    return next_ ? std::max(local, next_->live_trim_floor()) : local;
+}
+
+void Gemma4::on_reset() { swa_wm_.reset(bound_); }
+
+void Gemma4::on_copy_seq(int from, int to) { swa_wm_.copy(to, from); }
+
+void Gemma4::on_seq_write(int seq, int64_t end_pos) {
+    if (n_swa_ > 0) swa_wm_.note_write(seq, end_pos, ring_);
+}
+
+void Gemma4::restore_extra_only(const uint8_t* src, int64_t pos) {
+    if (!src) return;
     for (const Block& B : blocks_) {
         if (!B.swa) continue;
         const size_t code_row = (size_t) B.n_kv * B.dim;
@@ -650,6 +675,20 @@ void Gemma4::load_extra(const uint8_t* src, int64_t pos) {
         load_ring((uint8_t*) B.keys, code_row * sizeof(uint16_t));
         load_ring((uint8_t*) B.vals, code_row * sizeof(uint16_t));
     }
+}
+
+void Gemma4::load_extra(const uint8_t* src, int64_t pos) {
+    if (!src) {
+        if (ring_ <= 0 || n_swa_ <= 0) return;
+        if (pos > pos_) throw std::logic_error("load_state: live rewind position exceeds current pos()");
+        if (pos < live_trim_floor())
+            throw std::logic_error("load_state: live rewind position is below live_trim_floor()");
+        if (const Image* im = image_at(pos); im && pos != im->at)
+            throw std::logic_error("load_state: cannot live-rewind into the middle of a picture");
+        return;
+    }
+    restore_extra_only(src, pos);
+    if (ring_ > 0 && n_swa_ > 0) swa_wm_.note_load(bound_, pos, keep_);
 }
 
 // The recordings of a full layer's head are numbered by the rows they are sized for; a window layer's never

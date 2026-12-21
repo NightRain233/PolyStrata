@@ -171,6 +171,10 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(poly_grammar_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
   target_link_libraries(poly_grammar_test PRIVATE strata_poly_xgrammar Threads::Threads)
   add_test(NAME poly_grammar_test COMMAND poly_grammar_test)
+  add_executable(think_budget_test src/poly/think_budget_test.cpp)
+  target_include_directories(think_budget_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+  target_link_libraries(think_budget_test PRIVATE Threads::Threads)
+  add_test(NAME think_budget_test COMMAND think_budget_test)
 endif()
 
 # Shared prepared-input GDN recurrence on the tensor cores (gdn_mma_tiles.cuh has the tiles it takes from llama.cpp's

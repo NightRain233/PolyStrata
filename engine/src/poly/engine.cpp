@@ -117,6 +117,7 @@
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <mach/mach.h>
+#include <malloc/malloc.h>
 #include <sys/mman.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
@@ -2849,11 +2850,13 @@ constexpr uint64_t kMetalGrowthSampleSpacingMs = 5000;
 struct MetalPendingFreeGuard {
     MetalPendingFreeSnapshot& dst;
     MetalPendingFreeSnapshot prev;
-    explicit MetalPendingFreeGuard(MetalPendingFreeSnapshot& slot, const MetalPendingFreeSnapshot& next)
+    MetalPendingFreeGuard(MetalPendingFreeSnapshot& slot, const MetalPendingFreeSnapshot& next) noexcept
         : dst(slot), prev(slot) {
         dst = next;
     }
     ~MetalPendingFreeGuard() { dst = prev; }
+    MetalPendingFreeGuard(const MetalPendingFreeGuard&) = delete;
+    MetalPendingFreeGuard& operator=(const MetalPendingFreeGuard&) = delete;
 };
 }
 
@@ -3053,7 +3056,7 @@ int Engine::default_stage_mib(bool lend) const {
 }
 
 std::optional<uint64_t> Engine::metal_host_avail_for_budget(size_t small_cap) const {
-    if (metal_pending_free_.freed_bytes > 0) {
+    if (metal_pending_free_.has_pending()) {
         const uint64_t total_ram = metal_host_total_bytes();
         const uint64_t mem_lim = strata::core::memory_limit_bytes();
         const uint64_t cap_ram = mem_lim > 0 ? mem_lim : total_ram;
@@ -3065,16 +3068,17 @@ std::optional<uint64_t> Engine::metal_host_avail_for_budget(size_t small_cap) co
     return small_cap != SIZE_MAX ? metal_small_ram_host_avail() : metal_host_available();
 }
 
-size_t Engine::metal_host_headroom() {
+Engine::MetalHeadroomBreakdown Engine::metal_host_headroom_breakdown() {
     const size_t ext = metal_external_reserve_bytes();
     const size_t small_cap = metal_small_ram_cap();
     const size_t host_reserve =
         metal_effective_host_reserve(metal_host_reserve(), ext, small_cap, /*for_runtime_mind=*/false);
     const size_t eff_small_cap = metal_effective_small_cap(small_cap, ext);
-    size_t room = SIZE_MAX;
-    const std::optional<uint64_t> memory = metal_host_avail_for_budget(small_cap);
-    if (memory) {
-        room = *memory > host_reserve ? size_t(*memory - host_reserve) : 0;
+    MetalHeadroomBreakdown out{};
+    out.host_reserve = host_reserve;
+    out.avail = metal_host_avail_for_budget(small_cap);
+    if (out.avail) {
+        out.room = *out.avail > host_reserve ? size_t(*out.avail - host_reserve) : 0;
     } else if (!metal_host_warning_) {
         std::fprintf(stderr, "strata-poly: host memory is unavailable; balanced Metal uses the Metal budget only\n");
         metal_host_warning_ = true;
@@ -3083,21 +3087,25 @@ size_t Engine::metal_host_headroom() {
         const size_t metal_used = metal_current_allocated_bytes();
         const size_t host_own = metal_host_footprint_bytes();
         const size_t used = metal_used > SIZE_MAX - host_own ? SIZE_MAX : metal_used + host_own;
-        const size_t cap_room = eff_small_cap > used ? eff_small_cap - used : 0;
-        if (cap_room < room) {
+        out.cap_room = eff_small_cap > used ? eff_small_cap - used : 0;
+        if (out.cap_room < out.room) {
             if (!metal_small_cap_logged_) {
                 std::fprintf(stderr,
                              "strata-poly: <= 24 GiB balanced Metal budget: capping total working set at "
                              "%zu MiB (48%% of %zu MiB RAM; %zu MiB Metal + %zu MiB host used, %zu MiB headroom, "
                              "%zu MiB host reserve)\n",
                              eff_small_cap >> 20, size_t(metal_host_total_bytes() >> 20), metal_used >> 20,
-                             host_own >> 20, cap_room >> 20, host_reserve >> 20);
+                             host_own >> 20, out.cap_room >> 20, host_reserve >> 20);
                 metal_small_cap_logged_ = true;
             }
-            room = cap_room;
+            out.room = out.cap_room;
         }
     }
-    return room;
+    return out;
+}
+
+size_t Engine::metal_host_headroom() {
+    return metal_host_headroom_breakdown().room;
 }
 
 bool Engine::metal_predict_partial_cache() const {
@@ -4165,50 +4173,112 @@ void Engine::metal_cover(int64_t end) {
     }
     if (next.empty()) { kv_rows_ = rows; kv_reach_ = std::max(kv_reach_, end); return; }
     metal_sync_memory();
-    const auto headroom = [&] {
+    const auto query_headroom = [&]() -> MetalHeadroomBreakdown {
         size_t free_b = 0, total_b = 0;
         ck(cudaMemGetInfo(&free_b, &total_b), "growing Metal attention cache");
         const size_t reserve = size_t(std::max(reserve_mib_, 256)) << 20;
-        return std::min(free_b > reserve ? free_b - reserve : 0, metal_host_headroom());
+        MetalHeadroomBreakdown hb = metal_host_headroom_breakdown();
+        hb.vram_room = free_b > reserve ? free_b - reserve : 0;
+        hb.room = std::min(hb.vram_room, hb.room);
+        return hb;
     };
-    size_t room = headroom();
-    if (room < peak && agg_work_ != nullptr) {
+    MetalHeadroomBreakdown hb = query_headroom();
+    if (hb.room < peak && agg_work_ != nullptr) {
         free_agg_work();
-        room = headroom();
+        hb = query_headroom();
     }
     bool reduced = false;
-    if (room < peak && exp_) {
-        if (freeze_experts_)
-            throw KvFull("balanced Metal KV growth needs memory held by frozen experts; reduce context or unfreeze the cache");
-        MetalPendingFreeSnapshot cover_free_snap{};
-        cover_free_snap.pre_file_backed = metal_host_available();
-        cover_free_snap.pre_vm = metal_vm_stats();
+    std::optional<MetalPendingFreeGuard> wired_free_guard;
+    if (hb.room < peak && exp_ && !freeze_experts_) {
+        const std::optional<uint64_t> pre_file_backed = metal_host_available();
+        const MetalVmStats pre_vm = metal_vm_stats();
+        const MetalPendingFreeSnapshot base_pending = metal_pending_free_;
         const size_t before_cache = metal_cache_bytes_;
         const size_t min_cut = metal_cache_bytes_ > kMetalShrinkHysteresisBytes ? kMetalShrinkHysteresisBytes : 0;
         const size_t budget_target = metal_compute_target_cache_bytes(/*for_runtime_mind=*/true);
-        const size_t target = compute_metal_cover_shrink_target(metal_cache_bytes_, room, peak, min_cut, budget_target);
+        const size_t target = compute_metal_cover_shrink_target(metal_cache_bytes_, hb.room, peak, min_cut, budget_target);
         metal_resize_cache(target);
         reduced = true;
-        cover_free_snap.freed_bytes = before_cache > metal_cache_bytes_ ? before_cache - metal_cache_bytes_ : 0;
-        {
-            MetalPendingFreeGuard free_guard(metal_pending_free_, cover_free_snap);
-            room = headroom();
-            for (int tries = 0; tries < 4 && room < peak && metal_cache_bytes_ > 0; ++tries) {
-                const size_t prev = metal_cache_bytes_;
-                const size_t need_more = peak - room;
-                const size_t next_target = prev > need_more ? prev - need_more : 0;
-                metal_resize_cache(next_target);
-                if (metal_cache_bytes_ >= prev) break;
-                cover_free_snap.freed_bytes = before_cache > metal_cache_bytes_ ? before_cache - metal_cache_bytes_ : 0;
-                metal_pending_free_ = cover_free_snap;
-                room = headroom();
+        const auto update_wired_pending = [&]() {
+            const size_t wired_freed = before_cache > metal_cache_bytes_ ? before_cache - metal_cache_bytes_ : 0;
+            if (wired_freed == 0) return;
+            const MetalPendingFreeSnapshot snap = metal_compose_pending_free_snapshot(
+                base_pending, wired_freed, /*pageable_freed_bytes=*/0, pre_file_backed, pre_vm);
+            if (!wired_free_guard) {
+                wired_free_guard.emplace(metal_pending_free_, snap);
+            } else {
+                metal_pending_free_ = snap;
             }
+        };
+        update_wired_pending();
+        hb = query_headroom();
+        for (int tries = 0; tries < 4 && hb.room < peak && metal_cache_bytes_ > 0; ++tries) {
+            const size_t prev = metal_cache_bytes_;
+            const size_t need_more = peak - hb.room;
+            const size_t next_target = prev > need_more ? prev - need_more : 0;
+            metal_resize_cache(next_target);
+            if (metal_cache_bytes_ >= prev) break;
+            update_wired_pending();
+            hb = query_headroom();
         }
         metal_refresh_vm_baseline();
         metal_last_shrink_ms_ = metal_now_ms();
     }
-    if (room < peak)
+    if (hb.room < peak) {
+        const size_t room_before = hb.room;
+        const MetalKvGrowthReclaimPlan plan =
+            metal_kv_growth_reclaim_plan(peak, hb.vram_room, hb.avail, hb.host_reserve, hb.cap_room);
+        const std::optional<uint64_t> pre_file_backed = metal_host_available();
+        const MetalVmStats pre_vm = metal_vm_stats();
+        size_t host_cache_freed = 0;
+        if (plan.host_cache_target > 0 && host_reclaim_hook_) {
+            host_cache_freed = host_reclaim_hook_(plan.host_cache_target);
+        }
+        size_t scratch_freed = 0;
+        const size_t scratch_target = plan.scratch_target_after_host_cache(host_cache_freed);
+        if (scratch_target > 0 && !in_read_) {
+            scratch_freed = shrink_host_ram(scratch_target);
+        }
+        if (host_cache_freed > 0 || scratch_freed > 0) {
+#if defined(__APPLE__)
+            if (host_cache_freed > 0) malloc_zone_pressure_relief(nullptr, 0);
+#endif
+            // Only proven C++ heap frees (host_cache_freed) enter pageable_freed_bytes; shrink_host_ram()
+            // can include virtual madvise spans, while its real Metal/host releases update headroom directly.
+            std::optional<MetalPendingFreeGuard> pageable_free_guard;
+            if (host_cache_freed > 0) {
+                const MetalPendingFreeSnapshot snap = metal_compose_pending_free_snapshot(
+                    metal_pending_free_, /*wired_freed_bytes=*/0, host_cache_freed, pre_file_backed, pre_vm);
+                pageable_free_guard.emplace(metal_pending_free_, snap);
+            }
+            hb = query_headroom();
+            if (host_cache_freed > 0 && scratch_freed > 0) {
+                std::fprintf(stderr,
+                             "strata-poly: balanced Metal KV growth: reclaimed %zu MiB host cache + %zu MiB engine scratch"
+                             " (deficit %zu MiB, headroom %zu -> %zu MiB)\n",
+                             host_cache_freed >> 20, scratch_freed >> 20,
+                             plan.engine_scratch_target >> 20, room_before >> 20, hb.room >> 20);
+            } else if (scratch_freed > 0) {
+                std::fprintf(stderr,
+                             "strata-poly: balanced Metal KV growth: reclaimed %zu MiB engine scratch"
+                             " (deficit %zu MiB, headroom %zu -> %zu MiB)\n",
+                             scratch_freed >> 20,
+                             plan.engine_scratch_target >> 20, room_before >> 20, hb.room >> 20);
+            } else {
+                std::fprintf(stderr,
+                             "strata-poly: balanced Metal KV growth: reclaimed %zu MiB host cache"
+                             " (deficit %zu MiB, headroom %zu -> %zu MiB)\n",
+                             host_cache_freed >> 20,
+                             plan.engine_scratch_target >> 20, room_before >> 20, hb.room >> 20);
+            }
+        }
+    }
+    wired_free_guard.reset();
+    if (hb.room < peak) {
+        if (exp_ && freeze_experts_)
+            throw KvFull("balanced Metal KV growth needs memory held by frozen experts; reduce context or unfreeze the cache");
         throw KvFull("not enough unified memory to grow the Metal attention cache; existing rows are preserved");
+    }
     const auto release = [&](void* p) {
         if (!p) return;
         const auto it = std::find(dev_allocs_.begin(), dev_allocs_.end(), p);
@@ -4242,10 +4312,11 @@ void Engine::metal_cover(int64_t end) {
         for (const Replacement& r : next) release(r.p);
         throw;
     }
-    MetalPendingFreeSnapshot kv_free_snap{};
+    std::optional<uint64_t> kv_pre_file_backed;
+    MetalVmStats kv_pre_vm{};
     if (reduced && !freeze_experts_) {
-        kv_free_snap.pre_file_backed = metal_host_available();
-        kv_free_snap.pre_vm = metal_vm_stats();
+        kv_pre_file_backed = metal_host_available();
+        kv_pre_vm = metal_vm_stats();
     }
     size_t freed_old = 0;
     for (const Replacement& r : next) {
@@ -4260,7 +4331,8 @@ void Engine::metal_cover(int64_t end) {
         if (freed_old >= kMetalGrowthMarginBytes) {
             // Refill only after retiring a substantial old KV allocation; small KV trims are left to
             // request-boundary metal_mind_memory(true) to avoid an immediate double SSD cache reload.
-            kv_free_snap.freed_bytes = freed_old;
+            const MetalPendingFreeSnapshot kv_free_snap = metal_compose_pending_free_snapshot(
+                metal_pending_free_, freed_old, /*pageable_freed_bytes=*/0, kv_pre_file_backed, kv_pre_vm);
             try {
                 {
                     MetalPendingFreeGuard kv_free_guard(metal_pending_free_, kv_free_snap);
@@ -13238,6 +13310,26 @@ void Engine::load_state(const uint8_t* src, int64_t pos) {
     if (pos < 0 || pos > opt_.max_context) throw std::logic_error("load_state: the position is outside the context");
     OnCard here(device_, split_);
     sync_st("load state");
+    if (!src) {
+        if (state_bytes() == 0) {
+            // Pure stateless KV (no recurrent, draft, or SWA-ring state on this card or any downstream stage):
+            // valid for both forward position restores after load_rows() (pos > pos_) and live rewinds (pos <= pos_).
+            load_extra(nullptr, pos);
+            pos_ = draft_pos_ = pos;
+            ahead_pos_ = -1;
+            if (next_) next_->load_state(nullptr, pos);
+            return;
+        }
+        if (state_n_ > 0) throw std::logic_error("load_state: live rewind requires empty recurrent/draft state");
+        if (pos > pos_) throw std::logic_error("load_state: live rewind position exceeds current pos()");
+        if (pos < live_trim_floor())
+            throw std::logic_error("load_state: live rewind position is below live_trim_floor()");
+        load_extra(nullptr, pos);
+        pos_ = draft_pos_ = pos;
+        ahead_pos_ = -1;
+        if (next_) next_->load_state(nullptr, pos);
+        return;
+    }
     if (checkpoint_packed()) {
         if (state_n_ > 0) {
             const size_t raw_bytes = card_raw_state_bytes();
@@ -13260,7 +13352,7 @@ void Engine::load_state(const uint8_t* src, int64_t pos) {
             h2d(state_, h_state_, state_n_ * sizeof(float));
             sync_st("load state");
         }
-    } else {
+    } else if (state_n_ > 0) {
         h2d(state_, src, state_n_ * sizeof(float));
         sync_st("load state");
     }
@@ -13702,6 +13794,10 @@ void Engine::trim_soft_budget(uint64_t target_free) {
 void Engine::set_host_min_free_bytes(uint64_t bytes) {
     host_min_free_bytes_ = bytes;
     if (next_) next_->set_host_min_free_bytes(bytes);
+}
+
+void Engine::set_host_reclaim_hook(HostReclaimHook hook) {
+    host_reclaim_hook_ = std::move(hook);
 }
 
 void Engine::note_host_ram_ok() {
@@ -17817,6 +17913,12 @@ void Engine::run_cpu_experts_pool(const Layer& L, int il, CpuExpert* host, int n
 void Engine::sync_st(const char* what) {
     if (bell_pending_) bell_serve();
     if (st_) ck(cudaStreamSynchronize(cs(st_)), what);
+}
+
+void Engine::sync_stream(const char* what) {
+    OnCard here(device_, split_);
+    sync_st(what);
+    if (next_) next_->sync_stream(what);
 }
 
 void Engine::bell_job_defer(uint32_t seq) {
@@ -23446,6 +23548,7 @@ void Engine::run(const int32_t* tokens, int n) {
 #endif
     carry_in(pos_ - pass_at_, n);
     begin_step(tokens, n);
+    if (n > 0) on_seq_write(bound_, pos_ + n);
 
     // A token alone, or a window of guessed ones, hands the card the same launches every time, some thirty a
     // layer up to the router, and they cost this thread more than the card.  They are recorded once, a graph a
@@ -24757,6 +24860,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
     }
     begin_step(rtok.data(), R);
     rows_of_ = nullptr;
+    for (int i = 0; i < R; ++i) on_seq_write(rseq[(size_t) i], at[(size_t) i] + 1);
     std::vector<int> key;
     // The output of rows [r0, r0 + m), whose rows of the buffers are at xn_ (shift_rows()), into their logits
     const auto logits_rows = [&](int r0, int m) {
@@ -25826,6 +25930,7 @@ void Engine::step_batch(const int* seqs, const int32_t* tokens, const int* row_c
     n_rows_of_ = R;
     begin_step(rtok.data(), R);
     rows_of_ = nullptr;
+    for (int i = 0; i < R; ++i) on_seq_write(rseq[(size_t) i], at[(size_t) i] + 1);
 
     const auto logits_rows = [&](int r0, int m) {
         float* lg = wlogits_ + (size_t) r0 * n_vocab_;
@@ -26393,6 +26498,7 @@ bool Engine::try_eval_full_graph(const int32_t* tokens, bool picks, bool keep_lo
     int extra_words = 0;
     if (!prepare_step_host_only(tokens, 1, &h_extra, &d_extra, &extra_words)) return false;
 
+    on_seq_write(bound_, pos_ + 1);
     tok_ = tokens;
     const size_t r_words = (size_t) streams() * (size_t) n_embd_;
     const int at_words = 2 * (int) (sizeof(long long) / 4);
@@ -26638,6 +26744,7 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
     int extra_words = 0;
     if (!prepare_step_host_only(tokens, t, &h_extra, &d_extra, &extra_words)) return false;
 
+    on_seq_write(bound_, pos_ + t);
     tok_ = tokens;
     const size_t r_words = (size_t) t * (size_t) streams() * (size_t) n_embd_;
     const int at_words = t * 2 * (int) (sizeof(long long) / 4);
@@ -27140,6 +27247,9 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         else cover(pos_ + n);
     }
     if (n_co == 0) read_begins(tokens, n);
+    if (n > 0) on_seq_write(lead, pos_ + n);
+    for (int j = 0; j < n_co; ++j)
+        if (co[j].n > 0) on_seq_write(co[j].seq, co[j].n);
     // On several cards, each reads through its own layers and hands the rows on, and `turn` hears of a card's
     // turns as its share of the model's layers: [lo_, to).
     const std::function<bool(int, int)>* asked = turn;

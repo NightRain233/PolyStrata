@@ -63,10 +63,76 @@ struct MetalVmSample {
 };
 
 struct MetalPendingFreeSnapshot {
-    size_t freed_bytes = 0;
+    size_t freed_bytes = 0;            // wired Metal GPU buffers freed (e.g. expert cache slabs)
     std::optional<uint64_t> pre_file_backed;
     MetalVmSample pre_vm{};
+    size_t pageable_freed_bytes = 0;   // pageable host heap freed (e.g. Conversations delete[]); never lowers wired_bytes
+
+    bool has_pending() const noexcept { return freed_bytes > 0 || pageable_freed_bytes > 0; }
 };
+
+// Compose a newly reclaimed free snapshot with any already-active pending-free snapshot:
+// when an outer snapshot is already active, preserve its pre-free baseline and saturating-add
+// wired and pageable freed bytes independently; otherwise install the fresh snapshot.
+inline MetalPendingFreeSnapshot metal_compose_pending_free_snapshot(
+    const MetalPendingFreeSnapshot& existing,
+    size_t wired_freed_bytes,
+    size_t pageable_freed_bytes,
+    std::optional<uint64_t> pre_file_backed,
+    const MetalVmSample& pre_vm) noexcept {
+    if (wired_freed_bytes == 0 && pageable_freed_bytes == 0) return existing;
+    const auto sat_add = [](size_t a, size_t b) noexcept {
+        return a > SIZE_MAX - b ? SIZE_MAX : a + b;
+    };
+    if (existing.has_pending()) {
+        MetalPendingFreeSnapshot merged = existing;
+        merged.freed_bytes = sat_add(merged.freed_bytes, wired_freed_bytes);
+        merged.pageable_freed_bytes = sat_add(merged.pageable_freed_bytes, pageable_freed_bytes);
+        return merged;
+    }
+    return MetalPendingFreeSnapshot{wired_freed_bytes, pre_file_backed, pre_vm, pageable_freed_bytes};
+}
+
+struct MetalKvGrowthReclaimPlan {
+    size_t host_cache_target = 0;      // bytes to request from external host cache (Conversations): avail_need only
+    size_t metal_or_cap_need = 0;      // max(vram_need, cap_need): only engine-owned Metal/host buffers reduce this
+    size_t engine_scratch_target = 0;  // total shortfall = max(host_cache_target, metal_or_cap_need)
+
+    size_t scratch_target_after_host_cache(size_t host_cache_freed) const noexcept {
+        const size_t rem_host = host_cache_target > host_cache_freed ? host_cache_target - host_cache_freed : 0;
+        return std::max(rem_host, metal_or_cap_need);
+    }
+};
+
+// Compute exact reclaim targets when balanced Metal KV growth needs `peak` bytes.
+// Unlike `peak - clamped_room`, this preserves any shortfall where `*avail_opt < host_reserve`
+// (which `metal_host_headroom()` clamps to 0), and keeps Metal-only `vram_need` and <= 24 GiB
+// process-local `cap_need` out of `host_cache_target` so external conversations are not evicted
+// when only Metal VRAM or engine working-set cap is short.
+inline MetalKvGrowthReclaimPlan metal_kv_growth_reclaim_plan(
+    size_t peak,
+    size_t vram_room,
+    std::optional<uint64_t> avail_opt,
+    size_t host_reserve,
+    size_t cap_room) noexcept {
+    const size_t vram_need = peak > vram_room ? peak - vram_room : 0;
+    size_t avail_need = 0;
+    if (avail_opt) {
+        const uint64_t want_avail =
+            uint64_t(host_reserve) > UINT64_MAX - uint64_t(peak)
+                ? UINT64_MAX
+                : uint64_t(host_reserve) + uint64_t(peak);
+        if (*avail_opt < want_avail) {
+            const uint64_t diff = want_avail - *avail_opt;
+            avail_need = diff > uint64_t(SIZE_MAX) ? SIZE_MAX : size_t(diff);
+        }
+    }
+    const size_t cap_need = peak > cap_room ? peak - cap_room : 0;
+    const size_t host_cache_target = avail_need;
+    const size_t metal_or_cap_need = std::max(vram_need, cap_need);
+    const size_t engine_scratch_target = std::max(host_cache_target, metal_or_cap_need);
+    return {host_cache_target, metal_or_cap_need, engine_scratch_target};
+}
 
 inline size_t metal_external_reserve_bytes_calc(int vram_reserve_mib, int asked_reserve_mib) noexcept {
     const int base_mib = asked_reserve_mib >= 0 ? std::max(asked_reserve_mib, 256) : 256;
@@ -188,26 +254,51 @@ inline bool metal_swap_is_growing_calc(const MetalVmSample& vm,
     return jumped || crept || thrashing;
 }
 
-// Compute how much of a just-freed expert cache XNU has not yet reflected in host_statistics64 / available_host_bytes.
-// Metal's currentAllocatedSize() drops synchronously on buffer release, whereas XNU's VM counters lag by ~0.5-2 s.
+struct MetalUnreclaimedFree {
+    uint64_t wired_bytes = 0;
+    uint64_t pageable_bytes = 0;
+
+    uint64_t total_bytes() const noexcept {
+        return wired_bytes > UINT64_MAX - pageable_bytes ? UINT64_MAX : wired_bytes + pageable_bytes;
+    }
+};
+
+// Compute how much of just-freed wired GPU slabs and/or pageable host heap XNU has not yet reflected
+// in host_statistics64 / available_host_bytes. Wired frees reconcile against file-backed, reclaimable,
+// and wired drops; pageable frees reconcile only against leftover file-backed / reclaimable gains and
+// are tracked separately so they never lower effective wired_bytes.
+inline MetalUnreclaimedFree metal_unreclaimed_free_split_calc(const MetalPendingFreeSnapshot& pending,
+                                                              std::optional<uint64_t> post_file_backed,
+                                                              const MetalVmSample& post_vm) noexcept {
+    if (!pending.has_pending()) return {};
+    uint64_t reclaim_gain = 0;
+    if (pending.pre_file_backed && post_file_backed && *post_file_backed > *pending.pre_file_backed) {
+        reclaim_gain = std::max(reclaim_gain, *post_file_backed - *pending.pre_file_backed);
+    }
+    uint64_t wired_drop = 0;
+    if (pending.pre_vm.valid && post_vm.valid) {
+        if (post_vm.reclaimable_bytes > pending.pre_vm.reclaimable_bytes) {
+            reclaim_gain = std::max(reclaim_gain, post_vm.reclaimable_bytes - pending.pre_vm.reclaimable_bytes);
+        }
+        if (pending.pre_vm.wired_bytes > post_vm.wired_bytes) {
+            wired_drop = pending.pre_vm.wired_bytes - post_vm.wired_bytes;
+        }
+    }
+    const uint64_t wired_freed = uint64_t(pending.freed_bytes);
+    const uint64_t wired_reclaimed = std::min(wired_freed, std::max(reclaim_gain, wired_drop));
+    const uint64_t unreturned_wired = wired_freed - wired_reclaimed;
+    const uint64_t reclaim_used_by_wired = std::min(reclaim_gain, wired_reclaimed);
+    const uint64_t pageable_reclaimed = reclaim_gain - reclaim_used_by_wired;
+    const uint64_t pageable_freed = uint64_t(pending.pageable_freed_bytes);
+    const uint64_t unreturned_pageable =
+        pageable_freed > pageable_reclaimed ? pageable_freed - pageable_reclaimed : 0;
+    return {unreturned_wired, unreturned_pageable};
+}
+
 inline uint64_t metal_unreclaimed_free_bytes_calc(const MetalPendingFreeSnapshot& pending,
                                                   std::optional<uint64_t> post_file_backed,
                                                   const MetalVmSample& post_vm) noexcept {
-    if (pending.freed_bytes == 0) return 0;
-    uint64_t reclaimed = 0;
-    if (pending.pre_file_backed && post_file_backed && *post_file_backed > *pending.pre_file_backed) {
-        reclaimed = std::max(reclaimed, *post_file_backed - *pending.pre_file_backed);
-    }
-    if (pending.pre_vm.valid && post_vm.valid) {
-        if (post_vm.reclaimable_bytes > pending.pre_vm.reclaimable_bytes) {
-            reclaimed = std::max(reclaimed, post_vm.reclaimable_bytes - pending.pre_vm.reclaimable_bytes);
-        }
-        if (pending.pre_vm.wired_bytes > post_vm.wired_bytes) {
-            reclaimed = std::max(reclaimed, pending.pre_vm.wired_bytes - post_vm.wired_bytes);
-        }
-    }
-    const uint64_t freed = uint64_t(pending.freed_bytes);
-    return freed > reclaimed ? freed - reclaimed : 0;
+    return metal_unreclaimed_free_split_calc(pending, post_file_backed, post_vm).total_bytes();
 }
 
 inline std::optional<uint64_t> metal_avail_with_pending_free_calc(
@@ -218,17 +309,21 @@ inline std::optional<uint64_t> metal_avail_with_pending_free_calc(
     bool use_small_ram_vm,
     const MetalPendingFreeSnapshot& pending) noexcept {
     if (!post_file_backed) return std::nullopt;
-    const uint64_t unreturned = metal_unreclaimed_free_bytes_calc(pending, post_file_backed, post_vm);
+    const MetalUnreclaimedFree unreturned = metal_unreclaimed_free_split_calc(pending, post_file_backed, post_vm);
+    const uint64_t unreturned_total = unreturned.total_bytes();
     const auto sat_add = [cap_ram](uint64_t a, uint64_t b) noexcept -> uint64_t {
         const uint64_t sum = a > UINT64_MAX - b ? UINT64_MAX : a + b;
         return cap_ram > 0 ? std::min(sum, cap_ram) : sum;
     };
-    const uint64_t eff_file_backed = sat_add(*post_file_backed, unreturned);
+    const uint64_t eff_file_backed = sat_add(*post_file_backed, unreturned_total);
     if (!use_small_ram_vm || total_ram == 0 || !post_vm.valid) {
         return eff_file_backed;
     }
-    const uint64_t eff_wired = post_vm.wired_bytes > unreturned ? post_vm.wired_bytes - unreturned : 0;
-    const uint64_t eff_reclaim = sat_add(post_vm.reclaimable_bytes, unreturned);
+    // Only wired Metal frees reduce effective wired_bytes; pageable host-heap frees must never
+    // weaken the 55% wired or 65% wired+compressor hard OOM guards.
+    const uint64_t eff_wired =
+        post_vm.wired_bytes > unreturned.wired_bytes ? post_vm.wired_bytes - unreturned.wired_bytes : 0;
+    const uint64_t eff_reclaim = sat_add(post_vm.reclaimable_bytes, unreturned_total);
     return metal_small_ram_avail_from_vm_calc(
         eff_file_backed, total_ram, eff_wired, eff_reclaim,
         post_vm.compressor_bytes, post_vm.swap_used_bytes, post_vm.pressure_level);

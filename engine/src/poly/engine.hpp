@@ -607,6 +607,8 @@ public:
     /// The prompt's reads are done: the expert cache takes back what Options::stage_read_mib lent the staging
     /// buffer.  window() and step() do it too, if the caller has not.
     void end_read();
+    /// Synchronize the compute stream across this card and any later layer-split stages.
+    void sync_stream(const char* what = "sync");
     bool stage_fit() const {
 #if defined(STRATA_GPU_METAL)
         return opt_.metal_balanced && opt_.stage_fit && opt_.stage_mib <= 0;
@@ -842,7 +844,16 @@ public:
     /// Copy the compacted state_bytes() staged by pack_state_stage() into dst.
     void pack_state_take(uint8_t* dst) const;
     /// Back to position `pos` with the recurrent state it had there.  The rows before pos must be the sequence's.
+    /// With `src == nullptr` (live rewind to `pos <= pos()`), rewinds directly without restoring a snapshot when
+    /// `pos >= live_trim_floor()`.
     void load_state(const uint8_t* src, int64_t pos);
+    /// Earliest token position `at <= pos()` to which the currently live bound sequence can be rewound
+    /// directly without a saved checkpoint (0 for pure stateless KV; INT64_MAX when live rewind is unsupported,
+    /// e.g. recurrent GDN/SSM models or when the SWA ring has overwritten older rows).
+    virtual int64_t live_trim_floor() const {
+        const int64_t local = card_state_bytes() == 0 ? 0 : INT64_MAX;
+        return next_ ? std::max(local, next_->live_trim_floor()) : local;
+    }
     /// The rows of positions [first, first + n), n * row_bytes() long: layer after layer, a layer's rows together.
     void save_rows(int64_t first, int64_t n, uint8_t* dst);
     /// Rows [first, first + n) out of what save_rows wrote for [from, from + count).
@@ -950,6 +961,11 @@ public:
     void warn_host_ram_config() const;
     void note_host_ram_ok();
     size_t shrink_host_ram(size_t target_bytes = SIZE_MAX);
+    /// Optional host-RAM reclaim callback invoked by balanced Metal KV growth when headroom is tight
+    /// (e.g. evicting parked conversations and auto-captured shared prefixes). Takes target deficit bytes
+    /// and returns exact host heap bytes freed. Must never call back into Engine.
+    using HostReclaimHook = std::function<size_t(size_t)>;
+    void set_host_reclaim_hook(HostReclaimHook hook);
     bool uses_mapped_cold_experts() const { return soft_mmap_ || (next_ && next_->uses_mapped_cold_experts()); }
     static int metal_auto_window(int default_window, bool has_recurrent, bool partial_cache, bool auto_enabled) {
         return (auto_enabled && has_recurrent && partial_cache && default_window > 2) ? 2 : default_window;
@@ -1173,6 +1189,10 @@ protected:
     virtual void reset_call() {}
     /// Optional host hook called in run() and step() after r_ (and at_) upload, before any layer or CUDA Graph launch.
     virtual void begin_step(const int32_t* tokens, int n) { (void) tokens; (void) n; }
+    /// Called before any forward pass (eval, full-graph eval/window, burst_window, step/step_multi/step_batch,
+    /// read/BCO co-read) writes tokens up to `end_pos` (exclusive) into `seq`'s attention/ring caches, including
+    /// speculative draft rows that keep() may later discard.
+    virtual void on_seq_write(int seq, int64_t end_pos) { (void) seq; (void) end_pos; }
     /// A read's tokens, all of them, before its first call (read(), one sequence at pos_): an architecture may start
     /// fetching what the calls will need of them.
     virtual void read_begins(const int32_t* tokens, int n) { (void) tokens; (void) n; }
@@ -2091,6 +2111,14 @@ protected:
     size_t metal_planned_pool_bytes() const;
     int64_t metal_auto_ram_experts_mib(size_t budget_bytes) const;
     int default_stage_mib(bool lend) const;
+    struct MetalHeadroomBreakdown {
+        size_t room = SIZE_MAX;
+        size_t vram_room = SIZE_MAX;
+        std::optional<uint64_t> avail;
+        size_t host_reserve = 0;
+        size_t cap_room = SIZE_MAX;
+    };
+    MetalHeadroomBreakdown metal_host_headroom_breakdown();
     size_t metal_host_headroom();
     void metal_invalidate_graphs();
     void metal_sync_memory();
@@ -2611,6 +2639,7 @@ protected:
         if (x < trim_dropped_slot_.size()) trim_dropped_slot_[x] = nullptr;
     }
     uint64_t host_min_free_bytes_ = uint64_t(2560) << 20;   ///< target free host RAM headroom for F2 shrink / mark_buffers
+    HostReclaimHook host_reclaim_hook_;
     void copy_parallel(const uint8_t* from, uint8_t* to, size_t bytes) const;
     void pack_card_state(const uint8_t* raw, uint8_t* dst) const;
     void save_raw_state(uint8_t* dst);

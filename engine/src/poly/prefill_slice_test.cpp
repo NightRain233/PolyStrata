@@ -151,6 +151,28 @@ void test_simulated_clock_room_a_tpot_under_25ms() {
                 max_tpot_ms, decode_tokens);
 }
 
+void test_byield_min_remaining_512_alignment() {
+    // Matches server.py YIELD_MIN_REMAINING_TOKENS = 512 and main.cpp kBatchDenseSoloPieceMax = 512
+    // with inclusive remaining >= yield_min check.
+    require(PrefillSliceController::kLegacyWritingChunk == 512, "legacy writing chunk must be 512");
+
+    PrefillSliceController legacy_ctl(PrefillSliceConfig{});  // enabled = false
+    const int64_t legacy_min_cached = legacy_ctl.byield_min_remaining(512, true);
+    const int64_t legacy_min_partial = legacy_ctl.byield_min_remaining(512, false);
+    require(legacy_min_cached == 512, "legacy byield_min_remaining(512, true) == 512");
+    require(legacy_min_partial == 512, "legacy byield_min_remaining(512, false) == 512");
+    require(512 >= legacy_min_cached, "exact 512 remaining must be eligible for BYIELD");
+    require(!(511 >= legacy_min_cached), "511 remaining must be rejected for BYIELD");
+
+    PrefillSliceConfig active_cfg;
+    active_cfg.enabled = true;
+    PrefillSliceController active_ctl(active_cfg);
+    require(active_ctl.byield_min_remaining(512, true) == 512, "active 512 piece -> 512 min remaining");
+    require(active_ctl.byield_min_remaining(256, true) == 256, "active 256 piece -> 256 min remaining");
+    require(active_ctl.byield_min_remaining(64, true) == 128, "active 64 piece floors min remaining at 128");
+    require(active_ctl.byield_min_remaining(512, false) == 512, "inactive (!all_cached) keeps 512");
+}
+
 }  // namespace
 
 int main() {
@@ -159,5 +181,6 @@ int main() {
     test_all_cached_multiples_of_64_and_adaptation();
     test_weight_floor_guard_prevents_collapse();
     test_simulated_clock_room_a_tpot_under_25ms();
+    test_byield_min_remaining_512_alignment();
     return 0;
 }

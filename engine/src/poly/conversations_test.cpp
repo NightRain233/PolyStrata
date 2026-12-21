@@ -5,6 +5,7 @@
 #include "conversations.hpp"
 #include "checkpoint_dtype.hpp"
 #include "shared_prefix_writer.hpp"
+#include "swa_ring_watermark.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -11618,6 +11619,2066 @@ void disk_restored_ephemeral_drops_without_eviction() {
 #endif
 }
 
+// Pure-attention mock engine (`state_bytes() == 0`, `row_bytes() == 16`).
+// Every KV row depends on the causal prefix hash up to that position, so any corrupted, missing, or
+// out-of-order row immediately fails holds(). Strictly checks non-null load_state pointers and bounds
+// on save_rows()/load_rows().
+struct StatelessFake {
+    static constexpr int64_t kCtx = 1 << 16;
+    int64_t at = 0, read = 0;
+    size_t row_sz = 16;
+    mutable int64_t save_state_calls = 0;
+    mutable int64_t save_rows_calls = 0;
+    mutable int64_t saved_rows_total = 0;
+    int64_t load_state_calls = 0;
+    int64_t load_rows_calls = 0;
+    int64_t loaded_rows_total = 0;
+    std::vector<uint64_t> a = std::vector<uint64_t>(kCtx), b = std::vector<uint64_t>(kCtx);
+
+    int64_t pos() const { return at; }
+    void reset() { at = 0; }
+    void eval(const int32_t* t, int64_t n) {
+        check(n >= 0 && at + n <= kCtx, "stateless eval within context");
+        uint64_t h = at == 0 ? 1 : a[(size_t) (at - 1)];
+        for (int64_t i = 0; i < n; ++i, ++at, ++read) {
+            h = mix(h, t[i]);
+            a[(size_t) at] = h;
+            b[(size_t) at] = (uint64_t) t[i];
+        }
+    }
+    size_t state_bytes() const { return 0; }
+    void save_state(uint8_t* dst) const {
+        check(dst != nullptr, "stateless save_state never receives nullptr");
+        ++save_state_calls;
+    }
+    void load_state(const uint8_t* src, int64_t p) {
+        check(src != nullptr, "stateless load_state never receives nullptr");
+        check(p >= 0 && p <= kCtx, "stateless load_state pos within context");
+        at = p;
+        ++load_state_calls;
+    }
+    size_t row_bytes() const { return row_sz; }
+    void save_rows(int64_t first, int64_t n, uint8_t* dst) const {
+        check(dst != nullptr, "stateless save_rows dst non-null");
+        check(first >= 0 && n >= 0 && first + n <= at, "stateless save_rows within live engine pos");
+        ++save_rows_calls;
+        saved_rows_total += n;
+        if (n > 0) {
+            std::memcpy(dst, &a[(size_t) first], (size_t) n * 8);
+            std::memcpy(dst + n * 8, &b[(size_t) first], (size_t) n * 8);
+            if (row_sz > 16) std::memset(dst + n * 16, 0, (size_t) n * (row_sz - 16));
+        }
+    }
+    void load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
+        check(src != nullptr, "stateless load_rows src non-null");
+        check(from >= 0 && count >= 0 && first >= from && n >= 0 && first + n <= from + count && first + n <= kCtx,
+              "stateless load_rows bounds valid");
+        ++load_rows_calls;
+        loaded_rows_total += n;
+        if (n > 0) {
+            std::memcpy(&a[(size_t) first], src + (first - from) * 8, (size_t) n * 8);
+            std::memcpy(&b[(size_t) first], src + count * 8 + (first - from) * 8, (size_t) n * 8);
+        }
+    }
+    bool holds(const std::vector<int32_t>& ids) const {
+        if (at != (int64_t) ids.size()) return false;
+        uint64_t x = 1;
+        for (size_t i = 0; i < ids.size(); ++i)
+            if (a[i] != (x = mix(x, ids[i])) || b[i] != (uint64_t) ids[i]) return false;
+        return true;
+    }
+};
+
+void test_stateless_kv_prefix_trim() {
+
+    struct StatelessChat {
+        StatelessFake e;
+        Conversations<StatelessFake> kept;
+        std::mt19937 rng{19};
+        explicit StatelessChat(const CacheOptions& o, size_t row_sz = 16) : kept(e, o) { e.row_sz = row_sz; }
+
+        int64_t ask(std::vector<int32_t>& ids, int reply = 0, int64_t turn = -1, int64_t prefix = -1,
+                    bool auto_capture = false, bool auto_capture_fork = false,
+                    const std::vector<int64_t>& extra = {}) {
+            const int64_t n = (int64_t) ids.size();
+            const int64_t from = kept.resume(ids);
+            kept.turn_at(turn);
+            if (prefix > 0 && prefix < n) kept.prefix_at(prefix);
+            if (!extra.empty()) kept.extra_marks(extra);
+            check(from >= 0 && from < n && e.at == from, "stateless: resume leaves engine before last token");
+            for (int64_t i = from; i < n;) {
+                const bool last = i == n - 1;
+                const int64_t room = std::min<int64_t>(n - 1 - i, 128);
+                const int64_t m = last ? 1 : kept.until_checkpoint(i, room);
+                kept.before(i, last);
+                e.eval(ids.data() + i, m);
+                kept.read(ids.data() + i, m);
+                i += m;
+            }
+            kept.prompt_was(n);
+            for (int k = 0; k < reply; ++k) {
+                const int32_t t = 1000000 + (int32_t) (rng() % 1000);
+                e.eval(&t, 1);
+                kept.read(&t, 1);
+                ids.push_back(t);
+            }
+            check(e.holds(ids) && kept.seq() == ids, "stateless: engine holds exact prompt and reply rows");
+            if (auto_capture && prefix > 0 && prefix < n) (void) kept.pin_auto_prefix(prefix);
+            if (auto_capture_fork) {
+                const int64_t fp = kept.active_fork_pos();
+                if (fp > 0 && fp < n && fp != prefix) (void) kept.pin_auto_prefix(fp);
+                const int64_t bp = kept.reused_branch_pos();
+                if (bp > 0 && bp < n) (void) kept.pin_auto_prefix(bp);
+            }
+            kept.release();
+            return from;
+        }
+    };
+
+    // 1. Live cur_ arbitrary truncation below `every` (1913 < 2048) with 0 load_rows and default parked intact.
+    {
+        StatelessChat c(options(/*park_mib=*/16, /*slots=*/4));
+        const std::vector<int32_t> shared = text(901, 1913);
+        std::vector<int32_t> def_seq = shared + text(902, 3530 - 1913);
+        std::vector<int32_t> heavy_seq = shared + text(903, 600);
+        check(c.ask(def_seq, /*reply=*/0) == 0, "stateless 1: initial default prompt");
+        const int64_t loads_before = c.e.load_rows_calls;
+        check(c.kept.max_reach(heavy_seq) == 1913, "stateless 1: max_reach reports 1913 below every=2048");
+        check(c.ask(heavy_seq, /*reply=*/0) == 1913, "stateless 1: live cur_ truncates cleanly to 1913");
+        check(c.e.load_rows_calls == loads_before, "stateless 1: zero load_rows on live GPU truncation");
+        check(c.kept.parked() == 1, "stateless 1: default prompt parked intact");
+        std::vector<int32_t> def_next = def_seq + text(904, 50);
+        check(c.kept.max_reach(def_next) == 3530, "stateless 1: parked default retains all 3530 rows");
+        check(c.ask(def_next, /*reply=*/0) == 3530, "stateless 1: parked default resumes at 3530");
+    }
+
+    // 2. Cross-room live branch + return + third room (3542 -> 3237 -> 3542 -> 3237).
+    {
+        StatelessChat c(options(/*park_mib=*/16, /*slots=*/4));
+        const std::vector<int32_t> shared = text(910, 3237);
+        std::vector<int32_t> room_a = shared + text(911, 3542 - 3237);
+        std::vector<int32_t> room_b = shared + text(912, 363);
+        std::vector<int32_t> room_c = shared + text(913, 263);
+
+        check(c.ask(room_a, /*reply=*/0) == 0, "stateless 2: Room A initial");
+        const int64_t loads_ab = c.e.load_rows_calls;
+        check(c.ask(room_b, /*reply=*/0) == 3237, "stateless 2: Room A -> Room B resumes at 3237");
+        check(c.e.load_rows_calls == loads_ab, "stateless 2: Room A -> Room B requires 0 load_rows");
+
+        std::vector<int32_t> room_a2 = room_a + text(914, 80);
+        check(c.ask(room_a2, /*reply=*/0) == 3542, "stateless 2: Room A returns at 3542 from parked slot");
+
+        const int64_t loads_ac = c.e.load_rows_calls;
+        check(c.ask(room_c, /*reply=*/0) == 3237, "stateless 2: Room C resumes at 3237");
+        check(c.e.load_rows_calls == loads_ac, "stateless 2: Room C prefers live cur_ on tie with 0 load_rows");
+    }
+
+    // 3. Parked slot arbitrary truncation (Room A parked at 3542, Room X active, Room B shares 1913).
+    {
+        StatelessChat c(options(/*park_mib=*/16, /*slots=*/4));
+        const std::vector<int32_t> shared = text(920, 1913);
+        std::vector<int32_t> room_a = shared + text(921, 3542 - 1913);
+        std::vector<int32_t> room_x = text(922, 2200);
+        std::vector<int32_t> room_b = shared + text(923, 500);
+
+        check(c.ask(room_a, /*reply=*/0) == 0, "stateless 3: Room A");
+        check(c.ask(room_x, /*reply=*/0) == 0, "stateless 3: Room X replaces cur_ and parks Room A");
+        check(c.kept.max_reach(room_b) == 1913, "stateless 3: max_reach sees 1913 on parked Room A");
+        check(c.ask(room_b, /*reply=*/0) == 1913, "stateless 3: Room B restores exact 0..1912 from parked Room A");
+        std::vector<int32_t> room_a2 = room_a + text(924, 40);
+        check(c.ask(room_a2, /*reply=*/0) == 3542, "stateless 3: Room A remains intact at 3542");
+    }
+
+    // 4. Generated reply tokens preserved on park (2000 prompt + 300 reply -> park -> resume at 2300).
+    {
+        StatelessChat c(options(/*park_mib=*/16, /*slots=*/4));
+        std::vector<int32_t> room_a = text(930, 2000);
+        check(c.ask(room_a, /*reply=*/300) == 0, "stateless 4: Room A 2000 prompt + 300 reply");
+        check(room_a.size() == 2300, "stateless 4: Room A length is 2300");
+        std::vector<int32_t> room_x = text(931, 2000);
+        check(c.ask(room_x, /*reply=*/0) == 0, "stateless 4: Room X parks Room A");
+        std::vector<int32_t> room_a_next = room_a + text(932, 100);
+        check(c.kept.max_reach(room_a_next) == 2300, "stateless 4: max_reach includes generated reply (2300)");
+        check(c.ask(room_a_next, /*reply=*/0) == 2300, "stateless 4: Room A resumes at 2300 (not 1999)");
+
+        // Prompt shorter than park_min (500 < 1024), but prompt + reply >= park_min (1300 >= 1024): still parked!
+        StatelessChat c2(options(/*park_mib=*/16, /*slots=*/4));
+        std::vector<int32_t> short_p = text(933, 500);
+        check(c2.ask(short_p, /*reply=*/800) == 0, "stateless 4b: 500 prompt + 800 reply");
+        std::vector<int32_t> other = text(934, 1500);
+        check(c2.ask(other, /*reply=*/0) == 0, "stateless 4b: switch away parks 1300-token conversation");
+        std::vector<int32_t> short_p_next = short_p + text(935, 50);
+        check(c2.ask(short_p_next, /*reply=*/0) == 1300, "stateless 4b: resumes at full 1300");
+    }
+
+    // 5. RAM-resident pinned_ and auto_prefixes_ arbitrary truncation without mutating the pinned slot.
+    {
+        CacheOptions o = options(/*park_mib=*/0, /*slots=*/4);
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_min = 256;
+        StatelessChat c(o);
+
+        // Named RAM pin of 3000 tokens -> prompt sharing 1777 resumes at 1777.
+        const std::vector<int32_t> pin_shared = text(940, 1777);
+        std::vector<int32_t> pin_full = pin_shared + text(941, 3000 - 1777);
+        check(c.ask(pin_full, /*reply=*/0) == 0, "stateless 5: warm pin prefix");
+        check(c.kept.pin_current("sys", /*resident=*/true) == Conversations<StatelessFake>::Restored::ok,
+              "stateless 5: pin_current succeeds");
+        std::vector<int32_t> unrelated = text(942, 1800);
+        check(c.ask(unrelated, /*reply=*/0) == 0, "stateless 5: clear cur_ via unrelated prompt");
+
+        std::vector<int32_t> partial = pin_shared + text(943, 300);
+        check(c.kept.max_reach(partial) == 1777, "stateless 5: max_reach sees 1777 on RAM pin");
+        check(c.ask(partial, /*reply=*/0) == 1777, "stateless 5: RAM pin resumes at 1777 with exact rows");
+        check(c.kept.pinned_tokens("sys") == 3000, "stateless 5: pinned slot length unmutated");
+
+        // Subsequent prompt sharing all 3000 tokens still gets full 3000 from unmutated pin!
+        std::vector<int32_t> full_follow = pin_full + text(944, 120);
+        check(c.ask(full_follow, /*reply=*/0) == 3000, "stateless 5: unmutated RAM pin still serves full 3000");
+
+        // Auto-captured RAM prefix of 2600 tokens -> prompt sharing 1777 resumes at 1777.
+        c.kept.unpin_all();
+        const std::vector<int32_t> auto_shared = text(945, 1777);
+        std::vector<int32_t> auto_prompt = auto_shared + text(946, 3000 - 1777);
+        check(c.ask(auto_prompt, /*reply=*/0, /*turn=*/-1, /*prefix=*/2600, /*auto_capture=*/true) == 0,
+              "stateless 5: capture 2600-token auto-prefix");
+        check(c.kept.auto_prefix_count() == 1 && c.kept.auto_prefix_tokens() == 2600,
+              "stateless 5: auto-prefix captured at 2600");
+        std::vector<int32_t> unrelated2 = text(947, 1600);
+        check(c.ask(unrelated2, /*reply=*/0) == 0, "stateless 5: clear cur_ before testing auto-prefix");
+
+        std::vector<int32_t> auto_partial = auto_shared + text(948, 250);
+        check(c.kept.max_reach(auto_partial) == 1777, "stateless 5: max_reach sees 1777 on RAM auto-prefix");
+        check(c.ask(auto_partial, /*reply=*/0) == 1777, "stateless 5: RAM auto-prefix resumes at 1777");
+        check(c.kept.auto_prefix_tokens() == 2600, "stateless 5: auto-prefix slot unmutated");
+    }
+
+    // 6. rewind() after arbitrary-position resume (both from live cur_ and from RAM pinned_).
+    {
+        StatelessChat c(options(/*park_mib=*/16, /*slots=*/4));
+        const std::vector<int32_t> shared = text(950, 1913);
+        std::vector<int32_t> def_seq = shared + text(951, 3530 - 1913);
+        check(c.ask(def_seq, /*reply=*/0) == 0, "stateless 6: seed default");
+
+        std::vector<int32_t> heavy = shared + text(952, 400);
+        check(c.kept.resume(heavy) == 1913, "stateless 6: resume at 1913");
+        check(c.e.at == 1913, "stateless 6: engine at 1913");
+        // Read 100 tokens without hitting another checkpoint (next periodic is 2048), then simulate abort + rewind.
+        c.e.eval(heavy.data() + 1913, 100);
+        c.kept.read(heavy.data() + 1913, 100);
+        c.e.eval(heavy.data() + 2013, 20);   // uncommitted tail
+        const int64_t back = c.kept.rewind();
+        check(back == 1913 && c.e.at == 1913 && c.kept.seq() == shared && c.e.holds(shared),
+              "stateless 6: rewind returns cleanly to 1913 (not 0)");
+
+        // Also test rewind() right after resuming from a RAM pinned prefix at arbitrary 1777.
+        StatelessChat cp(options(/*park_mib=*/0, /*slots=*/2));
+        const std::vector<int32_t> pshared = text(953, 1777);
+        std::vector<int32_t> pfull = pshared + text(954, 3000 - 1777);
+        check(cp.ask(pfull, /*reply=*/0) == 0, "stateless 6b: warm pin");
+        check(cp.kept.pin_current("p", true) == Conversations<StatelessFake>::Restored::ok, "stateless 6b: pin");
+        std::vector<int32_t> other = text(955, 1000);
+        check(cp.ask(other, /*reply=*/0) == 0, "stateless 6b: switch cur_");
+        std::vector<int32_t> pnext = pshared + text(956, 200);
+        check(cp.kept.resume(pnext) == 1777, "stateless 6b: resume from pin at 1777");
+        cp.e.eval(pnext.data() + 1777, 80);
+        cp.kept.read(pnext.data() + 1777, 80);
+        const int64_t pback = cp.kept.rewind();
+        check(pback == 1777 && cp.e.at == 1777 && cp.kept.seq() == pshared && cp.e.holds(pshared),
+              "stateless 6b: rewind after pinned arbitrary resume returns 1777");
+    }
+
+    // 7. enter(best, at) + branch(at, full_live=false) safety: never calls save_rows beyond engine pos!
+    {
+        StatelessChat c(options(/*park_mib=*/16, /*slots=*/4));
+        const std::vector<int32_t> shared = text(960, 3237);
+        std::vector<int32_t> room_a = shared + text(961, 3542 - 3237);
+        std::vector<int32_t> room_x = text(962, 1500);   // shorter than both 3237 and 3542
+        std::vector<int32_t> room_b = shared + text(963, 363);
+
+        check(c.ask(room_a, /*reply=*/0) == 0, "stateless 7: Room A (3542)");
+        check(c.ask(room_x, /*reply=*/0) == 0, "stateless 7: Room X (1500) parks Room A");
+        const int64_t saved_before = c.e.saved_rows_total;
+        // Switching Room X -> Room B enters Room A at 3237 (parking Room X's 1500 rows) and calls
+        // branch(3237, /*full_live=*/false) on Room A. Room A is already saved, so save_rows must ONLY
+        // save Room X's 1500 rows and never touch rows past engine pos!
+        check(c.ask(room_b, /*reply=*/0) == 3237, "stateless 7: Room B enters Room A and branches at 3237 safely");
+        check(c.e.saved_rows_total - saved_before == 1500,
+              "stateless 7: branch(3237, false) performed 0 extra save_rows on already-parked Room A");
+        std::vector<int32_t> room_a2 = room_a + text(964, 50);
+        check(c.ask(room_a2, /*reply=*/0) == 3542, "stateless 7: Room A still intact at 3542");
+    }
+
+    // 8. o_.checkpoints == 0 stays disabled for arbitrary truncation on stateless engines.
+    {
+        CacheOptions o = options(/*park_mib=*/16, /*slots=*/4);
+        o.checkpoints = 0;
+        StatelessChat c(o);
+        const std::vector<int32_t> shared = text(970, 1913);
+        std::vector<int32_t> room_a = shared + text(971, 3530 - 1913);
+        std::vector<int32_t> room_b = shared + text(972, 500);
+        check(c.ask(room_a, /*reply=*/0) == 0, "stateless 8: initial prompt with checkpoints=0");
+        check(c.kept.max_reach(room_b) == 0, "stateless 8: checkpoints=0 disables arbitrary truncation");
+        check(c.ask(room_b, /*reply=*/0) == 0, "stateless 8: checkpoints=0 rereads divergent prompt from 0");
+        std::vector<int32_t> room_b_cont = room_b + text(973, 100);
+        check(c.ask(room_b_cont, /*reply=*/0) == (int64_t) room_b.size(),
+              "stateless 8: exact tip continuation still works with checkpoints=0");
+    }
+
+    // 9. Stateful engine (state_bytes() > 0) stays strictly checkpoint-based (byte-identical regression check).
+    {
+        Chat c(options(/*park_mib=*/16, /*slots=*/4));
+        const std::vector<int32_t> shared_short = text(980, 1913);
+        std::vector<int32_t> room_a = shared_short + text(981, 3542 - 1913);
+        std::vector<int32_t> room_b = shared_short + text(982, 500);
+        check(c.ask(room_a, /*reply=*/0) == 0, "stateful 9: Room A initial");
+        check(c.kept.max_reach(room_b) == 0, "stateful 9: no mid-checkpoint hit below 2048");
+        check(c.ask(room_b, /*reply=*/0) == 0, "stateful 9: resumes at 0 when shared < 2048");
+
+        const std::vector<int32_t> shared_mid = text(983, 3237);
+        std::vector<int32_t> room_c = shared_mid + text(984, 3542 - 3237);
+        std::vector<int32_t> room_d = shared_mid + text(985, 363);
+        check(c.ask(room_c, /*reply=*/0) == 0, "stateful 9: Room C initial");
+        check(c.kept.max_reach(room_d) == 2048, "stateful 9: max_reach snaps strictly to 2048 checkpoint");
+        check(c.ask(room_d, /*reply=*/0) == 2048, "stateful 9: resumes strictly at 2048 (never 3237)");
+    }
+
+    // 10. Radix prefix (o_.radix_prefix = true) compatibility: immediate resume at 3237 + auto-prefix capture,
+    //     and after fully evicting room_a and room_b from slots_, auto_prefixes_ serves both exact 3237 and 1777.
+    {
+        CacheOptions o = options(/*park_mib=*/16, /*slots=*/1);
+        o.radix_prefix = true;
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_min = 256;
+        StatelessChat c(o);
+
+        const std::vector<int32_t> shared = text(990, 3237);
+        std::vector<int32_t> room_a = shared + text(991, 3542 - 3237);
+        std::vector<int32_t> room_b = shared + text(992, 363);
+        check(c.ask(room_a, /*reply=*/3) == 0, "stateless 10: Room A with radix_prefix");
+
+        const int64_t loads_before = c.e.load_rows_calls;
+        const int64_t from_b = c.kept.resume(room_b);
+        check(from_b == 3237, "stateless 10: Room B resumes immediately at 3237");
+        check(c.e.load_rows_calls == loads_before, "stateless 10: 0 load_rows on radix live branch");
+        check(c.kept.armed_fork_pos() == -1, "stateless 10: no redundant fork checkpoint armed when best_lcp == at");
+        for (int64_t i = from_b; i < (int64_t) room_b.size();) {
+            const bool last = i == (int64_t) room_b.size() - 1;
+            const int64_t room = std::min<int64_t>((int64_t) room_b.size() - 1 - i, 128);
+            const int64_t m = last ? 1 : c.kept.until_checkpoint(i, room);
+            c.kept.before(i, last);
+            c.e.eval(room_b.data() + i, m);
+            c.kept.read(room_b.data() + i, m);
+            i += m;
+        }
+        c.kept.prompt_was((int64_t) room_b.size());
+        check(c.e.holds(room_b), "stateless 10: Room B holds exact KV rows");
+        check(c.kept.reused_branch_pos() == 3237, "stateless 10: reused_branch_pos reports 3237");
+        check(c.kept.pin_auto_prefix(3237) == Conversations<StatelessFake>::Restored::ok,
+              "stateless 10: auto-prefix capture at 3237 succeeds");
+        check(c.kept.auto_prefix_count() == 1 && c.kept.auto_prefix_tokens() == 3237 &&
+                  c.kept.auto_prefix_bytes() == (size_t) 3237 * c.e.row_bytes(),
+              "stateless 10: auto-prefix holds exact 3237 tokens with zero parent bloat");
+
+        // With park_slots == 1, two unrelated prompts guarantee both room_a and room_b are evicted from slots_.
+        auto evict_slots = [&](int seed_base) {
+            std::vector<int32_t> x1 = text(seed_base, 2000);
+            std::vector<int32_t> x2 = text(seed_base + 1, 2000);
+            check(c.ask(x1, /*reply=*/0) == 0, "stateless 10: unrelated prompt 1 evicts prior slot");
+            check(c.ask(x2, /*reply=*/0) == 0, "stateless 10: unrelated prompt 2 evicts all prior slots");
+            check(c.kept.parked() == 1, "stateless 10: only unrelated slot remains parked");
+        };
+        evict_slots(993);
+
+        // Exact 3237 match must come strictly from auto_prefixes_ via from_pinned().
+        std::vector<int32_t> room_c = shared + text(995, 300);
+        const int64_t loads_before_c = c.e.load_rows_calls;
+        check(c.kept.max_reach(room_c) == 3237, "stateless 10: max_reach sees exact 3237 on auto_prefixes_");
+        check(c.ask(room_c, /*reply=*/0) == 3237, "stateless 10: exact 3237 served from auto_prefixes_");
+        check(c.e.load_rows_calls > loads_before_c, "stateless 10: exact 3237 loaded via from_pinned()");
+
+        evict_slots(996);
+
+        // Truncated 1777 match must come strictly from auto_prefixes_ via from_pinned().
+        std::vector<int32_t> room_d(shared.begin(), shared.begin() + 1777);
+        room_d = room_d + text(998, 400);
+        const int64_t loads_before_d = c.e.load_rows_calls;
+        check(c.kept.max_reach(room_d) == 1777, "stateless 10: max_reach sees truncated 1777 on auto_prefixes_");
+        check(c.ask(room_d, /*reply=*/0) == 1777, "stateless 10: truncated 1777 served from auto_prefixes_");
+        check(c.e.load_rows_calls > loads_before_d, "stateless 10: truncated 1777 loaded via from_pinned()");
+    }
+
+    // 11. Short-prefix thrash & immortal parent blob leak prevention (shared 3-token template opener).
+    {
+        StatelessChat c(options(/*park_mib=*/16, /*slots=*/2));
+        const std::vector<int32_t> hdr = {60001, 60002, 60003};
+        std::vector<int32_t> big_a = hdr + text(1001, 16000 - 3);
+        check(c.ask(big_a, /*reply=*/0) == 0, "stateless 11: initial 16K Chat A");
+
+        for (int k = 0; k < 6; ++k) {
+            std::vector<int32_t> small_chat = hdr + text(1010 + k, 1500 - 3);
+            small_chat[3] = 55000 + k;   // diverge immediately after 3-token opener
+            check(c.kept.max_reach(small_chat) == 0, "stateless 11: 3-token opener does not trigger arbitrary hit");
+            check(c.ask(small_chat, /*reply=*/0) == 0, "stateless 11: unrelated chat starts at 0 without thrash");
+        }
+        check(c.kept.parked() == 2, "stateless 11: 2 small chats parked");
+        check(c.kept.parked_bytes() == (size_t) 2 * 1500 * c.e.row_bytes(),
+              "stateless 11: zero bytes leaked from evicted 16K Chat A");
+
+        // Also verify pinned_ ignores 3-token shared opener (< 128).
+        StatelessChat cp(options(/*park_mib=*/0, /*slots=*/2));
+        std::vector<int32_t> pin_seq = hdr + text(1020, 2000 - 3);
+        check(cp.ask(pin_seq, /*reply=*/0) == 0, "stateless 11b: warm pin");
+        check(cp.kept.pin_current("sys", true) == Conversations<StatelessFake>::Restored::ok,
+              "stateless 11b: pin_current");
+        std::vector<int32_t> other = text(1021, 1200);
+        check(cp.ask(other, /*reply=*/0) == 0, "stateless 11b: clear cur_");
+        std::vector<int32_t> hdr_only = hdr + text(1022, 1200);
+        hdr_only[3] = pin_seq[3] + 1;
+        check(cp.kept.max_reach(hdr_only) == 0 && cp.ask(hdr_only, /*reply=*/0) == 0,
+              "stateless 11b: RAM pin does not thrash on 3-token template opener");
+    }
+
+    // 12. Tight park_mib budget without oversized parent blob poisoning (row_bytes=256 -> 1 MiB = 4096 rows).
+    {
+        constexpr size_t kBigRow = 256;   // 3500 rows = 896 KB <= 1 MiB, 2500 rows = 640 KB <= 1 MiB, sum > 1 MiB
+        // 12a: 3-token shared opener
+        {
+            CacheOptions o = options(/*park_mib=*/1, /*slots=*/4);
+            StatelessChat c(o, kBigRow);
+            const std::vector<int32_t> hdr = {61001, 61002, 61003};
+            std::vector<int32_t> chat_a = hdr + text(1030, 3500 - 3);
+            std::vector<int32_t> chat_b = hdr + text(1031, 2500 - 3);
+            chat_b[3] = chat_a[3] + 1;
+            std::vector<int32_t> chat_c = text(1032, 1500);
+
+            check(c.ask(chat_a, /*reply=*/0) == 0, "stateless 12a: Chat A (3500)");
+            check(c.ask(chat_b, /*reply=*/0) == 0, "stateless 12a: Chat B (2500) starts cleanly at 0");
+            check(c.ask(chat_c, /*reply=*/0) == 0, "stateless 12a: Chat C parks Chat B by evicting Chat A");
+            std::vector<int32_t> chat_b2 = chat_b + text(1033, 50);
+            check(c.kept.max_reach(chat_b2) == 2500, "stateless 12a: Chat B survived in tight 1 MiB park_mib");
+            check(c.ask(chat_b2, /*reply=*/0) == 2500, "stateless 12a: Chat B resumes cleanly at 2500");
+        }
+        // 12b: 1913-token arbitrary branch from 3500-row Chat A under tight 1 MiB park_mib
+        {
+            CacheOptions o = options(/*park_mib=*/1, /*slots=*/4);
+            StatelessChat c(o, kBigRow);
+            const std::vector<int32_t> shared = text(1034, 1913);
+            std::vector<int32_t> chat_a = shared + text(1035, 3500 - 1913);
+            std::vector<int32_t> chat_b = shared + text(1036, 2500 - 1913);
+            chat_b[1913] = chat_a[1913] + 1;
+            std::vector<int32_t> chat_c = text(1037, 1500);
+
+            check(c.ask(chat_a, /*reply=*/0) == 0, "stateless 12b: Chat A (3500)");
+            check(c.ask(chat_b, /*reply=*/0) == 1913, "stateless 12b: Chat B branches at 1913 without inheriting 3500-row blob");
+            check(c.ask(chat_c, /*reply=*/0) == 0, "stateless 12b: Chat C parks Chat B cleanly (evicting Chat A)");
+            std::vector<int32_t> chat_b2 = chat_b + text(1038, 50);
+            check(c.kept.max_reach(chat_b2) == 2500, "stateless 12b: Chat B parked cleanly in tight 1 MiB budget");
+            check(c.ask(chat_b2, /*reply=*/0) == 2500, "stateless 12b: Chat B resumes at 2500 with exact rows");
+        }
+    }
+
+    // 13. pin_auto_prefix() and pin_current() under tight 1 MiB budget after 1913-token branch from 8000-row parent.
+    {
+        constexpr size_t kBigRow = 256;   // 8000 rows = 2 MiB (> 1 MiB), 1913 rows = 490 KB, 2200 rows = 563 KB
+        CacheOptions o = options(/*park_mib=*/4, /*slots=*/4);
+        o.radix_prefix = true;
+        o.auto_prefix_mib = 1;
+        o.auto_prefix_min = 256;
+        o.pin_mib = 1;
+        StatelessChat c(o, kBigRow);
+
+        const std::vector<int32_t> shared = text(1040, 1913);
+        std::vector<int32_t> parent = shared + text(1041, 8000 - 1913);
+        std::vector<int32_t> child = shared + text(1042, 2200 - 1913);
+        child[1913] = parent[1913] + 1;
+
+        check(c.ask(parent, /*reply=*/0) == 0, "stateless 13: 8000-row parent");
+        const int64_t loads_before = c.e.load_rows_calls;
+        check(c.ask(child, /*reply=*/0) == 1913, "stateless 13: child branches at 1913");
+        check(c.e.load_rows_calls == loads_before, "stateless 13: 0 load_rows on live branch");
+        check(c.kept.reused_branch_pos() == 1913, "stateless 13: reused_branch_pos is 1913");
+
+        check(c.kept.pin_auto_prefix(1913) == Conversations<StatelessFake>::Restored::ok,
+              "stateless 13: pin_auto_prefix(1913) succeeds under tight 1 MiB budget");
+        check(c.kept.auto_prefix_bytes() == (size_t) 1913 * kBigRow,
+              "stateless 13: auto-prefix allocates exact 1913 rows (not 8000)");
+
+        check(c.kept.pin_current("child", /*resident=*/true) == Conversations<StatelessFake>::Restored::ok,
+              "stateless 13: pin_current succeeds under tight 1 MiB budget");
+        check(c.kept.pinned_bytes("child") == (size_t) 2200 * kBigRow,
+              "stateless 13: pin_current allocates exact 2200 rows (not 8000)");
+
+        // Also verify from_pinned() truncation does not retain an oversized parent pin blob in c.rows.
+        CacheOptions op = options(/*park_mib=*/0, /*slots=*/2);
+        op.pin_mib = 2;   // fits 3000 + 2000 rows (1.28 MiB) without bloating child to 3000+3000
+        StatelessChat cp(op, kBigRow);
+        const std::vector<int32_t> pshared = text(1043, 1777);
+        std::vector<int32_t> pfull = pshared + text(1044, 3000 - 1777);
+        check(cp.ask(pfull, /*reply=*/0) == 0, "stateless 13b: warm 3000-row pin");
+        check(cp.kept.pin_current("big_pin", /*resident=*/true) == Conversations<StatelessFake>::Restored::ok,
+              "stateless 13b: pin 3000-row prefix");
+        std::vector<int32_t> clear_seq = text(1045, 1000);
+        check(cp.ask(clear_seq, /*reply=*/0) == 0, "stateless 13b: clear cur_");
+        std::vector<int32_t> pchild = pshared + text(1046, 2000 - 1777);
+        pchild[1777] = pfull[1777] + 1;
+        check(cp.ask(pchild, /*reply=*/0) == 1777, "stateless 13b: resume 1777 from 3000-row pin");
+        check(cp.kept.pin_current("small_child", /*resident=*/true) == Conversations<StatelessFake>::Restored::ok,
+              "stateless 13b: pin_current on truncated child succeeds");
+        check(cp.kept.pinned_bytes("small_child") == (size_t) 2000 * kBigRow,
+              "stateless 13b: truncated child pin allocates exact 2000 rows (not 3000)");
+    }
+
+    // 14. Radix linear multi-turn on stateless-KV (thinking-stripped, effort_position="end", and genuine role conflict).
+    {
+        constexpr int32_t kOp = 70001, kSys = 70002, kAsst = 70003, kUser = 70004, kNl = 70005, kThink = 70006,
+                          kEff = 70007, kEnd = 70008;
+        CacheOptions o = options(/*park_mib=*/16, /*slots=*/4);
+        o.radix_prefix = true;
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_min = 256;
+        o.park_checkpoints = 2;
+        o.every = 2048;
+
+        // 14a: Thinking-stripped linear turn (last_turn=2100, prompt=2105, same=2103 -> linear_continue=true).
+        {
+            StatelessChat c(o);
+            const std::vector<int32_t> hist = text(1050, 2100);
+            std::vector<int32_t> t1 = hist;
+            t1.insert(t1.end(), {kOp, kAsst, kNl, kThink, kNl});   // prompt = 2105
+            check(c.ask(t1, /*reply=*/10, /*turn=*/2100, -1, false, /*auto_capture_fork=*/true) == 0,
+                  "stateless 14a: thinking turn 1");
+
+            std::vector<int32_t> t2 = hist;
+            t2.insert(t2.end(), {kOp, kAsst, kNl});   // matches 2103 tokens, strips <think>
+            t2 = t2 + text(1051, 60);
+            check(c.ask(t2, /*reply=*/5, /*turn=*/2140, -1, false, /*auto_capture_fork=*/true) == 2103,
+                  "stateless 14a: thinking-stripped turn 2 resumes at 2103");
+            check(c.kept.reused_branch_pos() == -1 && c.kept.parked() == 0 && c.kept.auto_prefix_count() == 0,
+                  "stateless 14a: thinking-stripped linear turn causes 0 false branch/park/auto_prefix churn");
+        }
+
+        // 14b: effort_position="end" linear turn (last_turn=2100, prompt=2107, same=2101 -> linear_continue=true).
+        {
+            StatelessChat c(o);
+            const std::vector<int32_t> hist = text(1052, 2100);
+            std::vector<int32_t> t1 = hist;
+            t1.insert(t1.end(), {kOp, kSys, kEff, kEnd, kOp, kAsst, kNl});   // prompt = 2107
+            check(c.ask(t1, /*reply=*/10, /*turn=*/2100, -1, false, /*auto_capture_fork=*/true) == 0,
+                  "stateless 14b: effort_position=end turn 1");
+
+            std::vector<int32_t> t2 = hist;
+            t2.insert(t2.end(), {kOp, kAsst, kNl});   // matches 2101 tokens (`kOp`), reply role matches second op
+            t2 = t2 + text(1053, 60);
+            check(c.ask(t2, /*reply=*/5, /*turn=*/2140, -1, false, /*auto_capture_fork=*/true) == 2101,
+                  "stateless 14b: effort_position=end turn 2 resumes at 2101");
+            check(c.kept.reused_branch_pos() == -1 && c.kept.parked() == 0 && c.kept.auto_prefix_count() == 0,
+                  "stateless 14b: effort_position=end linear turn causes 0 false branch/park/auto_prefix churn");
+        }
+
+        // 14c: Genuine shared-opener role conflict (`<|im_start|> assistant` vs `<|im_start|> user`) STILL branches!
+        {
+            StatelessChat c(o);
+            const std::vector<int32_t> hist = text(1054, 2100);
+            std::vector<int32_t> t1 = hist;
+            t1.insert(t1.end(), {kOp, kAsst, kNl, 71001, 71002});   // prompt = 2105
+            check(c.ask(t1, /*reply=*/5, /*turn=*/2100, -1, false, /*auto_capture_fork=*/true) == 0,
+                  "stateless 14c: assistant turn 1");
+
+            std::vector<int32_t> sibling = hist;
+            sibling.insert(sibling.end(), {kOp, kUser, kNl});   // same == 2101, role conflict!
+            sibling = sibling + text(1055, 60);
+            check(c.ask(sibling, /*reply=*/5, /*turn=*/-1, -1, false, /*auto_capture_fork=*/true) == 2101,
+                  "stateless 14c: sibling resumes at 2101");
+            check(c.kept.reused_branch_pos() == 2101 && c.kept.parked() == 1 && c.kept.auto_prefix_count() == 1,
+                  "stateless 14c: genuine shared-opener role conflict still branches, parks parent, and captures prefix");
+        }
+    }
+
+    // 15. explicit_mark protection in ensure_stateless_mark() and min_keep / rollback safety in park().
+    {
+        // 15a: explicit_mark at 1900 has smaller gap than periodic mark at 1000, yet ensure_stateless_mark(2650)
+        //      must evict unprotected periodic 1000 and preserve explicit_mark 1900.
+        CacheOptions o = options(/*park_mib=*/16, /*slots=*/4);
+        o.checkpoints = 3;
+        o.radix_prefix = true;
+        o.every = 1000;
+        StatelessChat c(o);
+
+        std::vector<int32_t> p = text(1060, 2600);
+        check(c.ask(p, /*reply=*/50, /*turn=*/-1, /*prefix=*/-1, false, false, /*extra=*/{1900}) == 0,
+              "stateless 15a: prompt with explicit breakpoint 1900 and 50 reply tokens");
+        // Switch away to trigger park() -> ensure_stateless_mark(s, 2650) evicts 1 mark out of {1000, 1900, 2599, 2650}.
+        std::vector<int32_t> other = text(1061, 1500);
+        check(c.ask(other, /*reply=*/0) == 0, "stateless 15a: switch away parks p at 2650");
+        // Return to p -> cur() gets the parked slot's marks; prefix_save_bytes(2650) counts endpoint + surviving explicit marks.
+        std::vector<int32_t> p2 = p + text(1062, 50);
+        check(c.ask(p2, /*reply=*/0) == 2650, "stateless 15a: p resumes cleanly at 2650");
+        const uint64_t expected_2_marks =
+            sizeof(Conversations<StatelessFake>::Saved) + (uint64_t) 2650 * 4 + 2 * (8 + 0) + (uint64_t) 2650 * 16;
+        check(c.kept.prefix_save_bytes(2650) == expected_2_marks,
+              "stateless 15a: ensure_stateless_mark protected explicit_mark 1900 ahead of periodic 1000");
+
+        // 15b: Branching at arbitrary `at` when park() refuses (admit returns false) falls back cleanly to cut(cur(), at).
+        CacheOptions o2 = options(/*park_mib=*/16, /*slots=*/4);
+        o2.admit = [](size_t) { return false; };
+        StatelessChat c2(o2);
+        const std::vector<int32_t> shared = text(1063, 3000);
+        std::vector<int32_t> a = shared + text(1064, 500);
+        std::vector<int32_t> b = shared + text(1065, 300);
+        b[3000] = a[3000] + 1;
+        check(c2.ask(a, /*reply=*/0) == 0, "stateless 15b: seed a");
+        check(c2.ask(b, /*reply=*/0) == 3000, "stateless 15b: park refusal falls back cleanly to cut(cur(), 3000)");
+        check(c2.kept.parked() == 0, "stateless 15b: nothing parked when admit refuses");
+    }
+
+    // 16. Transactional ephemeral warm-up x stateless-KV:
+    //     (a) Exact hit (n == len(cur())) stays read-only and is not demoted.
+    //     (b) Extending past live non-ephemeral cur() with generated tail branches at full len(cur()) when room exists,
+    //         preserving cur() in RAM and isolating the ephemeral warm-up in a fresh slot.
+    //     (c) Extending past live non-ephemeral cur() refuses (-1) without mutating cur() or evicting a parked 10K dialog.
+    {
+        CacheOptions o = options(/*park_mib=*/16, /*slots=*/2);
+        o.every = 2000;
+        StatelessChat c(o);
+
+        std::vector<int32_t> live = text(1070, 2200);
+        check(c.ask(live, /*reply=*/35) == 0, "stateless 16: seed live dialog with 35 generated tail tokens");
+        const int64_t live_len = (int64_t) live.size();  // 2235 (last checkpoint was 2199)
+
+        // (a) Exact full-length hit during ephemeral resume is read-only.
+        check(c.kept.resume(live, /*allow_exact=*/true, /*ephemeral=*/true) == live_len,
+              "stateless 16a: exact ephemeral hit returns full len(cur())");
+        c.kept.mark_cur_ephemeral(true);
+        check(c.kept.seq() == live && c.kept.parked() == 0,
+              "stateless 16a: live cur() untouched and not parked on exact hit");
+        // Verify live was NOT demoted to ephemeral by switching to unrelated dialog: live must park!
+        std::vector<int32_t> probe = text(1071, 1500);
+        check(c.ask(probe, /*reply=*/0) == 0, "stateless 16a: switch away after exact ephemeral hit");
+        check(c.kept.parked() == 1 && c.kept.max_reach(live + text(1072, 10)) == live_len,
+              "stateless 16a: non-ephemeral live was not demoted and parked cleanly at full len");
+
+        // (b) Extending past live non-ephemeral cur() with generated tail branches at full live_len.
+        CacheOptions o2 = options(/*park_mib=*/16, /*slots=*/2);
+        o2.every = 2000;
+        StatelessChat c2(o2);
+        std::vector<int32_t> live2 = text(1073, 2200);
+        check(c2.ask(live2, /*reply=*/35) == 0, "stateless 16b: seed live2 with 35 tail tokens");
+        const int64_t live2_len = (int64_t) live2.size();
+        std::vector<int32_t> ext = live2 + text(1074, 40);
+        check(c2.kept.resume(ext, /*allow_exact=*/true, /*ephemeral=*/true) == live2_len,
+              "stateless 16b: ephemeral extension branches at full stateless len(cur())");
+        c2.kept.mark_cur_ephemeral(true);
+        check(c2.kept.parked() == 1 && c2.kept.evictions() == 0,
+              "stateless 16b: original live2 parked in RAM while ephemeral branch took fresh slot");
+        check(c2.kept.max_reach(live2 + text(1075, 10)) == live2_len,
+              "stateless 16b: parked live2 retains full reach");
+
+        // (c) Refuses (-1) when branching/parking live non-ephemeral cur() would evict a parked protected 10K dialog.
+        CacheOptions o3 = options(/*park_mib=*/16, /*slots=*/1);
+        o3.every = 2000;
+        StatelessChat c3(o3);
+        std::vector<int32_t> long_10k = text(1076, 9500);
+        std::vector<int32_t> live3 = text(1077, 2200);
+        check(c3.ask(long_10k, /*reply=*/10) == 0, "stateless 16c: seed protected 9510-token dialog");
+        check(c3.ask(live3, /*reply=*/35) == 0, "stateless 16c: seed live3 (parks protected 9510-token dialog)");
+        check(c3.kept.parked() == 1 && c3.kept.evictions() == 0, "stateless 16c: 10K dialog parked in single slot");
+        std::vector<int32_t> ext3 = live3 + text(1078, 40);
+        check(c3.kept.resume(ext3, /*allow_exact=*/true, /*ephemeral=*/true) == -1,
+              "stateless 16c: ephemeral extension refuses when parking live3 would evict protected 10K dialog");
+        check(c3.kept.seq() == live3 && c3.e.holds(live3) && c3.kept.parked() == 1 && c3.kept.evictions() == 0,
+              "stateless 16c: live3 and parked 10K untouched after refusal");
+        check(c3.kept.max_reach(long_10k + text(1079, 8)) == (int64_t) long_10k.size(),
+              "stateless 16c: parked protected 10K remains fully reachable");
+    }
+}
+
+struct ReentrantFake : Fake {
+    std::function<void()> on_load_rows;
+    void load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
+        if (on_load_rows) on_load_rows();
+        Fake::load_rows(src, from, count, first, n);
+    }
+};
+
+template <class E>
+int64_t ask_heap_only(ChatT<E>& c, std::vector<int32_t>& ids, int reply = 3, int64_t turn = -1, int64_t prefix = -1,
+                      bool auto_capture = false) {
+    const int64_t n = (int64_t) ids.size(), from = c.kept.resume(ids);
+    c.kept.turn_at(turn);
+    if (prefix > 0 && prefix < n) c.kept.prefix_at(prefix);
+    check(from >= 0 && from < n && c.e.at == from, "kv-growth ask: resumed before last token");
+    for (int64_t i = from; i < n;) {
+        const bool last = i == n - 1;
+        const int64_t room = std::min<int64_t>(n - 1 - i, 100);
+        const int64_t m = last ? 1 : c.kept.until_checkpoint(i, room);
+        c.kept.before(i, last);
+        c.e.eval(ids.data() + i, m);
+        c.kept.read(ids.data() + i, m);
+        i += m;
+    }
+    check(c.e.holds(ids), "kv-growth ask: prompt holds exact state");
+    c.kept.prompt_was(n);
+    for (int k = 0; k < reply; ++k) {
+        const int32_t tok = (int32_t) (c.rng() % 50000);
+        c.e.eval(&tok, 1);
+        c.kept.read(&tok, 1);
+        ids.push_back(tok);
+    }
+    check(c.e.holds(ids), "kv-growth ask: reply holds exact state");
+    if (auto_capture && prefix > 0 && prefix < n) {
+        check(c.kept.pin_auto_prefix(prefix) == Conversations<E>::Restored::ok,
+              "kv-growth ask: auto_capture pin_auto_prefix succeeded");
+    }
+    // Intentionally omit c.kept.release() so Spill blobs remain deterministically heap-backed.
+    return from;
+}
+
+void evict_for_kv_growth_cases() {
+    // 1. target_bytes == 0 is a strict no-op, and heap-backed parked slots stop once target_bytes is met
+    //    without touching cur_ or explicit pinned_, returning exact heap bytes freed.
+    {
+        CacheOptions o = options(64, 4);
+        Chat maker(options(0));
+        std::vector<int32_t> pin_ids = text(810, 1500);
+        ask_heap_only(maker, pin_ids, 0);
+        const std::vector<uint8_t> pin_bin = saved(maker);
+
+        Chat c(o);
+        check(pinned(c, pin_bin) == Restored::ok && c.kept.pinned_count() == 1,
+              "kv-growth: explicit pin installed");
+
+        std::vector<int32_t> p1 = text(811, 2200), p2 = text(812, 2200), p3 = text(813, 2200), cur_p = text(814, 2200);
+        ask_heap_only(c, p1);
+        const size_t bytes_1 = c.kept.parked_bytes();
+        ask_heap_only(c, p2);
+        const size_t bytes_p1 = c.kept.parked_bytes();
+        ask_heap_only(c, p3);
+        const size_t bytes_p12 = c.kept.parked_bytes();
+        ask_heap_only(c, cur_p);
+        const size_t bytes_p123 = c.kept.parked_bytes();
+        check(bytes_1 == 0 && bytes_p1 > 0 && bytes_p12 == 2 * bytes_p1 && bytes_p123 == 3 * bytes_p1,
+              "kv-growth: three disjoint parked conversations have exact equal heap bytes");
+        check(c.kept.parked() == 3 && c.kept.evictions() == 0, "kv-growth: 3 parked before reclaim");
+
+        // Zero target is a no-op.
+        check(c.kept.evict_for_kv_growth(0) == 0 && c.kept.parked() == 3 && c.kept.evictions() == 0,
+              "kv-growth: target 0 is a no-op");
+
+        // Request 1 byte -> evicts exactly 1 oldest slot (p1), returns exact heap bytes of p1.
+        const size_t f1 = c.kept.evict_for_kv_growth(1);
+        check(f1 == bytes_p1 && c.kept.parked() == 2 && c.kept.evictions() == 1,
+              "kv-growth: stops after 1 parked slot meets target_bytes");
+        check(c.kept.seq() == cur_p && c.kept.pinned_count() == 1,
+              "kv-growth: cur_ and explicit pin untouched after partial eviction");
+
+        // Request slightly more than 1 slot -> evicts both remaining parked slots (p2, p3).
+        const size_t f2 = c.kept.evict_for_kv_growth(bytes_p1 + 1);
+        check(f2 == 2 * bytes_p1 && c.kept.parked() == 0 && c.kept.evictions() == 3,
+              "kv-growth: evicts remaining 2 parked slots with exact heap bytes");
+        check(c.kept.seq() == cur_p && c.kept.pinned_count() == 1,
+              "kv-growth: cur_ and explicit pin preserved after full parked drain");
+
+        // Idempotent when nothing evictable remains.
+        check(c.kept.evict_for_kv_growth(size_t(1) << 30) == 0 && c.kept.evictions() == 3,
+              "kv-growth: idempotent 0 return when no evictable entries remain");
+        check(c.kept.evict_for_kv_growth(size_t(1) << 30) == 0 && c.kept.evictions() == 3,
+              "kv-growth: repeated empty reclaim remains 0 with no loop");
+    }
+
+    // 2. Shared blobs with cur_ or explicit pinned_ are NOT overcounted (exact heap bytes actually freed).
+    {
+        CacheOptions o = options(64, 4);
+        o.every = 500;
+        o.checkpoints = 8;
+        Chat c(o);
+        const std::vector<int32_t> shared = text(820, 1500);
+        std::vector<int32_t> branch_a = shared + text(821, 1200);
+        std::vector<int32_t> branch_b = shared + text(822, 1200);
+        ask_heap_only(c, branch_a, /*reply=*/3);
+        const int64_t r = ask_heap_only(c, branch_b, /*reply=*/3);
+        check(r >= 1500 && c.kept.parked() == 1, "kv-growth shared: branch_a parked sharing prefix with cur_ branch_b");
+        const size_t held_total = c.kept.parked_bytes();
+        // branch_a shares the first 1500-token rows & checkpoints with cur_ (branch_b), so freeing branch_a
+        // must only credit branch_a's exclusive tail heap bytes (< held_total).
+        const size_t freed = c.kept.evict_for_kv_growth(size_t(1) << 30);
+        check(freed > 0 && freed < held_total && c.kept.parked() == 0 && c.kept.evictions() == 1,
+              "kv-growth shared: excludes heap blobs still kept alive by cur_");
+        check(c.e.holds(branch_b), "kv-growth shared: cur_ engine state intact");
+    }
+
+    // 3. Reentrant load_rows() -> evict_for_kv_growth() during resume() from a parked slot (enter()):
+    //    protects the restoring slot from self-eviction, evicts OTHER parked slots first, and allows evicting
+    //    the already-parked outgoing `slots_[cur_]` in enter()'s post-park load_rows() window when still short.
+    {
+        // 3a. 4-conversation switch: requesting 1 slot's bytes evicts oldest non-cur parked slot (s1) and
+        //     spares outgoing cur_ (s4); requesting huge bytes evicts s1, s3, AND outgoing s4 while preserving s2.
+        CacheOptions o = options(64, 4);
+        ChatT<ReentrantFake> c(o);
+        std::vector<int32_t> s1 = text(830, 2200), s2 = text(831, 2200), s3 = text(832, 2200), s4 = text(833, 2200);
+        ask_heap_only(c, s1, /*reply=*/2);
+        ask_heap_only(c, s2, /*reply=*/2);
+        const size_t one_slot_bytes = c.kept.parked_bytes();
+        ask_heap_only(c, s3, /*reply=*/2);
+        ask_heap_only(c, s4, /*reply=*/2);
+        check(c.kept.parked() == 3 && one_slot_bytes > 0,
+              "kv-growth reentrant slot: 3 slots parked (s1, s2, s3), cur=s4");
+
+        int reentrant_calls = 0;
+        size_t reentrant_freed = 0;
+        c.e.on_load_rows = [&]() {
+            ++reentrant_calls;
+            // First request just enough for 2 other parked slots (s1, s3) -> outgoing s4 stays parked.
+            reentrant_freed += c.kept.evict_for_kv_growth(2 * one_slot_bytes);
+        };
+
+        std::vector<int32_t> s2_cont = s2 + text(834, 40);
+        const int64_t resumed_at = ask_heap_only(c, s2_cont, /*reply=*/2);
+        c.e.on_load_rows = nullptr;
+        check(reentrant_calls >= 1 && reentrant_freed == 2 * one_slot_bytes,
+              "kv-growth reentrant slot: evicted non-cur parked slots (s1, s3) first");
+        check(resumed_at >= 2000 && c.e.holds(s2_cont),
+              "kv-growth reentrant slot: restoring slot s2 stayed intact and engine state is bit-exact");
+        check(c.kept.evictions() == 2 && c.kept.parked() == 1,
+              "kv-growth reentrant slot: outgoing s4 stayed parked once non-cur slots met target");
+
+        // 3b. 2-conversation switch (Conv A in cur_, Conv B parked): switching back to Conv B can reclaim
+        //     already-parked outgoing Conv A (`slots_[cur_]`) during enter()'s load_rows() window while
+        //     preserving Conv B (`loading_slot_`), whereas normal cur_ outside enter() is NEVER evicted!
+        ChatT<ReentrantFake> c2(o);
+        std::vector<int32_t> conv_b = text(835, 2200), conv_a = text(836, 2200);
+        ask_heap_only(c2, conv_b, /*reply=*/2);
+        ask_heap_only(c2, conv_a, /*reply=*/2);
+        check(c2.kept.parked() == 1 && c2.kept.seq() == conv_a,
+              "kv-growth 2-conv switch: conv_b parked, conv_a is cur_");
+
+        int calls2 = 0;
+        size_t freed2 = 0;
+        c2.e.on_load_rows = [&]() {
+            ++calls2;
+            freed2 += c2.kept.evict_for_kv_growth(size_t(1) << 30);
+        };
+        std::vector<int32_t> conv_b_cont = conv_b + text(837, 40);
+        const int64_t r2 = ask_heap_only(c2, conv_b_cont, /*reply=*/2);
+        c2.e.on_load_rows = nullptr;
+        check(calls2 >= 1 && freed2 == one_slot_bytes,
+              "kv-growth 2-conv switch: reclaimed already-parked outgoing conv_a during enter() load_rows()");
+        check(r2 >= 2000 && c2.e.holds(conv_b_cont) && c2.kept.seq() == conv_b_cont,
+              "kv-growth 2-conv switch: restoring conv_b stayed completely intact");
+        check(c2.kept.parked() == 0 && c2.kept.evictions() == 1,
+              "kv-growth 2-conv switch: conv_a evicted and evictions_ incremented");
+        // Outside enter(), cur_ (conv_b_cont) must NEVER be evicted!
+        check(c2.kept.evict_for_kv_growth(size_t(1) << 30) == 0 && c2.kept.seq() == conv_b_cont &&
+                  c2.kept.evictions() == 1,
+              "kv-growth 2-conv switch: normal cur_ outside enter() is never evicted");
+    }
+
+    // 4. Reentrant load_rows() -> evict_for_kv_growth() during resume() from an auto-prefix (from_pinned()):
+    //    restores MIDDLE auto_prefixes_[1] while dropping RAM-only auto_prefixes_[0] and [2] without
+    //    dangling references, index shifting, or leftover tombstones.
+    {
+        CacheOptions o = options(0, 0);
+        o.auto_prefix_mib = 32;
+        o.auto_prefix_slots = 4;
+        o.auto_prefix_min = 256;
+        ChatT<ReentrantFake> c(o);
+
+        const std::vector<int32_t> pre0 = text(840, 512);
+        const std::vector<int32_t> pre1 = text(841, 512);
+        const std::vector<int32_t> pre2 = text(842, 512);
+        std::vector<int32_t> r0 = pre0 + text(843, 60);
+        std::vector<int32_t> r1 = pre1 + text(844, 60);
+        std::vector<int32_t> r2 = pre2 + text(845, 60);
+        std::vector<int32_t> noise = text(846, 80);
+
+        check(ask_heap_only(c, r0, 1, -1, 512, true) == 0, "kv-growth reentrant auto: capture pre0 (idx 0)");
+        check(ask_heap_only(c, r1, 1, -1, 512, true) == 0, "kv-growth reentrant auto: capture pre1 (idx 1)");
+        check(ask_heap_only(c, r2, 1, -1, 512, true) == 0, "kv-growth reentrant auto: capture pre2 (idx 2)");
+        check(ask_heap_only(c, noise, 1) == 0, "kv-growth reentrant auto: clear cur_ so restore reads from auto_prefixes_[1]");
+        check(c.kept.auto_prefix_count() == 3, "kv-growth reentrant auto: 3 RAM-only auto-prefixes resident");
+        const size_t bytes_all3 = c.kept.auto_prefix_bytes();
+        const size_t one_prefix_bytes = bytes_all3 / 3;
+        check(bytes_all3 == 3 * one_prefix_bytes && one_prefix_bytes > 0,
+              "kv-growth reentrant auto: equal RAM sizes for all 3 prefixes");
+
+        int reentrant_calls = 0;
+        size_t reentrant_freed = 0;
+        c.e.on_load_rows = [&]() {
+            ++reentrant_calls;
+            // Call twice inside the same restore to verify idempotency while defer_auto_erase_ is active.
+            reentrant_freed += c.kept.evict_for_kv_growth(size_t(1) << 30);
+            reentrant_freed += c.kept.evict_for_kv_growth(size_t(1) << 30);
+        };
+
+        std::vector<int32_t> q1 = pre1 + text(847, 50);
+        const int64_t got = ask_heap_only(c, q1, 1, -1, 512, false);
+        c.e.on_load_rows = nullptr;
+        check(reentrant_calls >= 1 && reentrant_freed == 2 * one_prefix_bytes,
+              "kv-growth reentrant auto: dropped pre0 and pre2 with exact freed bytes while protecting pre1");
+        check(got == 512 && c.e.holds(q1),
+              "kv-growth reentrant auto: restored middle auto-prefix pre1 bit-exactly");
+        check(c.kept.auto_prefix_count() == 1 && c.kept.auto_prefix_bytes() == one_prefix_bytes,
+              "kv-growth reentrant auto: tombstones compacted cleanly leaving only pre1");
+        check(c.kept.max_reach(pre0 + text(848, 10)) == 0 && c.kept.max_reach(pre2 + text(849, 10)) == 0 &&
+                  c.kept.max_reach(pre1 + text(850, 10)) == 512,
+              "kv-growth reentrant auto: only pre1 remains reachable");
+
+        // Also test exception unwind during reentrant auto-prefix restore: tombstones & guards still clean up!
+        std::vector<int32_t> r0_again = pre0 + text(853, 60);
+        std::vector<int32_t> noise2 = text(854, 80);
+        check(ask_heap_only(c, r0_again, 1, -1, 512, true) == 0, "kv-growth reentrant unwind: re-capture pre0");
+        check(ask_heap_only(c, noise2, 1) == 0, "kv-growth reentrant unwind: wipe cur_");
+        check(c.kept.auto_prefix_count() == 2, "kv-growth reentrant unwind: 2 auto-prefixes present");
+        c.e.on_load_rows = [&]() {
+            (void) c.kept.evict_for_kv_growth(size_t(1) << 30);
+            throw std::runtime_error("simulated KvFull during auto-prefix restore");
+        };
+        bool threw = false;
+        try {
+            (void) c.kept.resume(pre1 + text(851, 20));
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        c.e.on_load_rows = nullptr;
+        check(threw, "kv-growth reentrant unwind: simulated exception propagated");
+        check(c.kept.auto_prefix_count() == 1 && c.kept.max_reach(pre1 + text(852, 10)) == 512,
+              "kv-growth reentrant unwind: tombstones pruned on exception unwind and pre1 preserved");
+        // Verify loading_auto_prefix_ was restored to SIZE_MAX so pre1 can now be dropped when not restoring.
+        check(c.kept.evict_for_kv_growth(size_t(1) << 30) == one_prefix_bytes && c.kept.auto_prefix_count() == 0,
+              "kv-growth reentrant unwind: loading_auto_prefix_ reset cleanly on exception unwind");
+    }
+
+    // 5. Stage ordering: Stage 1 (parked) -> Stage 2 (dehydrate disk-backed auto-prefixes preserving disk_lazy)
+    //    -> Stage 3 (drop RAM-only auto-prefixes); already-dehydrated disk_lazy entries are never double-counted.
+    {
+        CacheOptions o = options(64, 4);
+        o.auto_prefix_mib = 32;
+        o.auto_prefix_slots = 4;
+        o.auto_prefix_min = 256;
+        Chat c(o);
+
+        const std::vector<int32_t> disk_sys = text(860, 512);
+        const std::vector<int32_t> ram_sys = text(861, 512);
+        std::vector<int32_t> req_disk = disk_sys + text(862, 60);
+        std::vector<int32_t> req_ram = ram_sys + text(863, 60);
+        std::vector<int32_t> parked_conv = text(864, 2200);
+        std::vector<int32_t> cur_conv = text(865, 2200);
+
+        check(ask_heap_only(c, req_disk, 1, -1, 512, true) == 0, "kv-growth stages: capture disk-backed auto-prefix");
+        check(c.kept.attach_auto_prefix_disk_path(512, req_disk, "/fake/prefix-disk.bin"),
+              "kv-growth stages: attach disk path to first auto-prefix");
+        check(ask_heap_only(c, req_ram, 1, -1, 512, true) == 0, "kv-growth stages: capture RAM-only auto-prefix");
+        check(ask_heap_only(c, parked_conv, 1) == 0, "kv-growth stages: read parked_conv");
+        check(ask_heap_only(c, cur_conv, 1) == 0, "kv-growth stages: read cur_conv (parks parked_conv)");
+
+        check(c.kept.parked() == 1 && c.kept.auto_prefix_count() == 2 && c.kept.auto_prefix_disk_lazy_count() == 0,
+              "kv-growth stages: 1 parked + 1 disk-backed RAM auto-prefix + 1 RAM-only auto-prefix");
+        const size_t parked_b = c.kept.parked_bytes();
+        const size_t auto_total_b = c.kept.auto_prefix_bytes();
+        const size_t auto_each_b = auto_total_b / 2;
+        check(auto_total_b == 2 * auto_each_b && auto_each_b > 0,
+              "kv-growth stages: equal RAM size per auto-prefix");
+
+        // Stage 1 + Stage 2 only (target = parked_b + 1): evicts parked_conv AND dehydrates disk_sys,
+        // leaving ram_sys untouched in RAM!
+        const size_t f_s12 = c.kept.evict_for_kv_growth(parked_b + 1);
+        check(f_s12 == parked_b + auto_each_b,
+              "kv-growth stages: Stage 1 + Stage 2 freed exact parked + disk-backed auto-prefix bytes");
+        check(c.kept.parked() == 0 && c.kept.evictions() == 1, "kv-growth stages: parked slot evicted");
+        check(c.kept.auto_prefix_count() == 2 && c.kept.auto_prefix_disk_lazy_count() == 1 &&
+                  c.kept.auto_prefix_bytes() == auto_each_b,
+              "kv-growth stages: disk-backed entry dehydrated to disk_lazy while RAM-only entry stayed resident");
+        check(c.kept.max_reach(ram_sys + text(866, 10)) == 512,
+              "kv-growth stages: RAM-only auto-prefix still hit in RAM");
+
+        // Next call: already-dehydrated disk_lazy entry MUST return 0 and NOT be double-counted;
+        // Stage 3 drops ram_sys and returns exactly auto_each_b.
+        const size_t f_s3 = c.kept.evict_for_kv_growth(size_t(1) << 30);
+        check(f_s3 == auto_each_b,
+              "kv-growth stages: Stage 3 dropped RAM-only prefix and skipped already-dehydrated disk_lazy entry");
+        check(c.kept.auto_prefix_count() == 1 && c.kept.auto_prefix_disk_lazy_count() == 1 &&
+                  c.kept.auto_prefix_bytes() == 0,
+              "kv-growth stages: only disk_lazy entry remains with 0 RAM bytes");
+
+        // Calling again with only disk_lazy remaining returns 0 (never double-counted or dropped).
+        check(c.kept.evict_for_kv_growth(size_t(1) << 30) == 0 && c.kept.auto_prefix_count() == 1 &&
+                  c.kept.auto_prefix_disk_lazy_count() == 1,
+              "kv-growth stages: repeated call with only disk_lazy returns 0 and preserves disk_lazy");
+    }
+
+    // 6. Never calls back into Engine (even with CoW auto-prefixes): release_cow_prefix is deferred until
+    //    the next resume() / destruction, never invoked inside evict_for_kv_growth().
+    {
+        CowFake e;
+        CacheOptions o = options(0, 0);
+        o.auto_prefix_mib = 32;
+        o.auto_prefix_slots = 4;
+        o.auto_prefix_min = 256;
+        {
+            Conversations<CowFake> kept(e, o);
+            auto feed = [&](const std::vector<int32_t>& ids, int64_t prefix_pos, bool capture) {
+                const int64_t from = kept.resume(ids);
+                if (prefix_pos > 0) kept.prefix_at(prefix_pos);
+                for (int64_t i = from; i < (int64_t) ids.size(); ++i) {
+                    kept.before(i, i == (int64_t) ids.size() - 1);
+                    e.eval(ids.data() + i, 1);
+                    kept.read(ids.data() + i, 1);
+                }
+                kept.prompt_was((int64_t) ids.size());
+                if (capture) check(kept.pin_auto_prefix(prefix_pos) == Restored::ok, "kv-growth cow: capture");
+            };
+            const std::vector<int32_t> sys = text(870, 512);
+            feed(sys + text(871, 30), 512, true);
+            feed(text(872, 60), -1, false);
+            check(e.snaps.size() == 1 && kept.auto_prefix_count() == 1, "kv-growth cow: 1 CoW prefix resident");
+            const int64_t rel_before = e.cow_release_calls;
+            const size_t freed = kept.evict_for_kv_growth(size_t(1) << 30);
+            check(freed == e.state_bytes() && kept.auto_prefix_count() == 0,
+                  "kv-growth cow: freed exact checkpoint heap bytes of CoW entry");
+            check(e.cow_release_calls == rel_before,
+                  "kv-growth cow: evict_for_kv_growth did NOT call back into Engine::release_cow_prefix");
+            // Next resume() drains deferred CoW releases cleanly.
+            (void) kept.resume(text(873, 40));
+            check(e.cow_release_calls == rel_before + 1 && e.snaps.empty(),
+                  "kv-growth cow: deferred CoW snapshot released on next resume()");
+        }
+        check(e.snaps.empty(), "kv-growth cow: zero leaked CoW snapshots");
+    }
+
+    // 7. Already-spilled file-backed slots (has_heap() == false) are NOT counted as heap RAM freed.
+    {
+        const char* no_spill_env = std::getenv("STRATA_NO_SPILL");
+        if (!no_spill_env || std::atoi(no_spill_env) == 0) {
+            CacheOptions o = options(64, 4);
+            Chat c(o);
+            std::vector<int32_t> p1 = text(880, 2200), cur_p = text(881, 2200);
+            ask_heap_only(c, p1);
+            ask_heap_only(c, cur_p);
+            check(c.kept.parked() == 1, "kv-growth spilled: 1 parked slot");
+            // Enqueue spill of c's blobs, followed by a FIFO Spill fence on the same single background Writer.
+            c.kept.release();
+            auto fence = std::make_shared<strata::poly::Spill>(4096);
+            fence->release();
+            for (int tries = 0; tries < 400 && fence->has_heap(); ++tries) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            if (!fence->has_heap()) {
+                // All prior queued blobs in c have finished Spill::write() and dropped heap_.
+                const size_t ev_before = c.kept.evictions();
+                const size_t freed = c.kept.evict_for_kv_growth(size_t(1) << 30);
+                check(freed == 0 && c.kept.parked() == 1 && c.kept.evictions() == ev_before,
+                      "kv-growth spilled: file-backed parked slot with no heap returns 0 freed and is preserved");
+            }
+        }
+    }
+
+    // 8. Transactional ephemeral protection: reentrant evict_for_kv_growth() during resume(..., /*ephemeral=*/true)
+    //    must immediately return 0 and leave parked protected conversations and auto-prefixes untouched.
+    {
+        CacheOptions o = options(64, 4);
+        o.auto_prefix_mib = 32;
+        o.auto_prefix_slots = 4;
+        o.auto_prefix_min = 256;
+        ChatT<ReentrantFake> c(o);
+
+        const std::vector<int32_t> pre_ephem = text(885, 512);
+        std::vector<int32_t> pre_req = pre_ephem + text(886, 60);
+        std::vector<int32_t> long_10k = text(887, 9000);
+        std::vector<int32_t> live_cur = text(888, 2200);
+
+        check(ask_heap_only(c, pre_req, /*reply=*/1, -1, 512, /*auto_capture=*/true) == 0,
+              "kv-growth ephemeral: capture auto-prefix");
+        check(ask_heap_only(c, long_10k, /*reply=*/2) == 0, "kv-growth ephemeral: read protected 9000-token dialog");
+        check(ask_heap_only(c, live_cur, /*reply=*/2) == 0,
+              "kv-growth ephemeral: read live_cur (parks protected 9000-token dialog)");
+        check(c.kept.parked() == 1 && c.kept.auto_prefix_count() == 1 && c.kept.evictions() == 0,
+              "kv-growth ephemeral: 1 protected parked slot + 1 auto-prefix resident");
+
+        int reentrant_calls = 0;
+        size_t reentrant_freed = 0;
+        c.e.on_load_rows = [&]() {
+            ++reentrant_calls;
+            reentrant_freed += c.kept.evict_for_kv_growth(size_t(1) << 30);
+        };
+
+        // Restore auto-prefix during ephemeral resume: load_rows() triggers reentrant evict_for_kv_growth(),
+        // which must return 0 while ephemeral_guard_ is true.
+        std::vector<int32_t> ephem_probe = pre_ephem + text(889, 40);
+        const int64_t got = c.kept.resume(ephem_probe, /*allow_exact=*/true, /*ephemeral=*/true);
+        c.e.on_load_rows = nullptr;
+        check(got == 512, "kv-growth ephemeral: ephemeral resume restored auto-prefix");
+        check(reentrant_calls >= 1 && reentrant_freed == 0,
+              "kv-growth ephemeral: reentrant evict_for_kv_growth returned 0 during ephemeral resume");
+        check(c.kept.evictions() == 0 && c.kept.parked() == 2 && c.kept.auto_prefix_count() == 1,
+              "kv-growth ephemeral: parked protected dialog and auto-prefix untouched");
+        check(c.kept.max_reach(long_10k + text(890, 8)) >= 8999,
+              "kv-growth ephemeral: protected long dialog remains intact and reachable");
+
+        // Once ephemeral resume finishes, normal eviction works again.
+        const size_t freed_after = c.kept.evict_for_kv_growth(size_t(1) << 30);
+        check(freed_after > 0 && c.kept.parked() == 0 && c.kept.auto_prefix_count() == 0,
+              "kv-growth ephemeral: normal eviction restored after ephemeral resume exits");
+    }
+
+    // 9. ScopedSuppressKvReclaim: blocks evict_for_kv_growth() while active (including nested scopes),
+    //    ignores inactive (active=false) scopes, and restores normal eviction once all active scopes exit.
+    {
+        CacheOptions o = options(64, 4);
+        o.auto_prefix_mib = 32;
+        o.auto_prefix_slots = 4;
+        o.auto_prefix_min = 256;
+        Chat c(o);
+
+        const std::vector<int32_t> sys = text(891, 512);
+        std::vector<int32_t> pre_req = sys + text(892, 60);
+        std::vector<int32_t> p1 = text(893, 2200), p2 = text(894, 2200), cur_p = text(895, 2200);
+
+        check(ask_heap_only(c, pre_req, /*reply=*/1, -1, 512, /*auto_capture=*/true) == 0,
+              "kv-growth suppress: capture auto-prefix");
+        check(ask_heap_only(c, p1, /*reply=*/1) == 0, "kv-growth suppress: read p1");
+        check(ask_heap_only(c, p2, /*reply=*/1) == 0, "kv-growth suppress: read p2 (parks p1)");
+        const size_t one_slot_bytes = c.kept.parked_bytes();
+        check(ask_heap_only(c, cur_p, /*reply=*/1) == 0, "kv-growth suppress: read cur_p (parks p2)");
+        check(c.kept.parked() == 2 && c.kept.auto_prefix_count() == 1 && one_slot_bytes > 0,
+              "kv-growth suppress: 2 parked slots + 1 auto-prefix ready");
+
+        {
+            Conversations<Fake>::ScopedSuppressKvReclaim outer(c.kept, /*active=*/true);
+            check(c.kept.evict_for_kv_growth(size_t(1) << 30) == 0 && c.kept.parked() == 2 &&
+                      c.kept.auto_prefix_count() == 1 && c.kept.evictions() == 0,
+                  "kv-growth suppress: outer active scope blocks eviction");
+            {
+                Conversations<Fake>::ScopedSuppressKvReclaim inner_off(c.kept, /*active=*/false);
+                check(c.kept.evict_for_kv_growth(size_t(1) << 30) == 0,
+                      "kv-growth suppress: inactive nested scope keeps outer suppression intact");
+            }
+            check(c.kept.evict_for_kv_growth(size_t(1) << 30) == 0 && c.kept.parked() == 2,
+                  "kv-growth suppress: exiting inactive nested scope does not decrement suppression count");
+            {
+                Conversations<Fake>::ScopedSuppressKvReclaim inner_on(c.kept);
+                check(c.kept.evict_for_kv_growth(size_t(1) << 30) == 0,
+                      "kv-growth suppress: nested active scope keeps suppression active");
+            }
+            check(c.kept.evict_for_kv_growth(size_t(1) << 30) == 0 && c.kept.parked() == 2 &&
+                      c.kept.auto_prefix_count() == 1 && c.kept.evictions() == 0,
+                  "kv-growth suppress: exiting inner active scope still leaves outer scope active");
+        }
+
+        // Standalone inactive scope (active=false) must NOT suppress eviction.
+        {
+            Conversations<Fake>::ScopedSuppressKvReclaim off_only(c.kept, /*active=*/false);
+            const size_t f1 = c.kept.evict_for_kv_growth(1);
+            check(f1 == one_slot_bytes && c.kept.parked() == 1 && c.kept.evictions() == 1,
+                  "kv-growth suppress: inactive scope allows normal eviction");
+        }
+
+        // Remaining parked slot + auto-prefix reclaim cleanly once all scopes are gone.
+        const size_t f_rest = c.kept.evict_for_kv_growth(size_t(1) << 30);
+        check(f_rest > one_slot_bytes && c.kept.parked() == 0 && c.kept.auto_prefix_count() == 0 &&
+                  c.kept.evictions() == 2,
+              "kv-growth suppress: normal eviction fully restored after scopes exit");
+    }
+
+    // 10. Stateless-KV (state_bytes() == 0) already-spilled slots and auto-prefixes:
+    //     Spill(0) leaves a non-null 0-byte heap_ where has_heap() stays true after release(),
+    //     so slot_has_heap() / collect_heap_blobs() must require bytes() > 0 && has_heap() to avoid
+    //     evicting spilled stateless-KV slots or auto-prefixes for 0 bytes reclaimed.
+    {
+        const char* no_spill_env = std::getenv("STRATA_NO_SPILL");
+        if (!no_spill_env || std::atoi(no_spill_env) == 0) {
+            CacheOptions o = options(64, 4);
+            o.auto_prefix_mib = 32;
+            o.auto_prefix_slots = 4;
+            o.auto_prefix_min = 256;
+            ChatT<StatelessFake> c(o);
+
+            const std::vector<int32_t> disk_sys = text(896, 512);
+            const std::vector<int32_t> ram_sys = text(897, 512);
+            std::vector<int32_t> req_disk = disk_sys + text(898, 80);
+            std::vector<int32_t> req_ram = ram_sys + text(899, 80);
+            std::vector<int32_t> p1 = text(900, 2200), cur_p = text(901, 2200);
+
+            check(ask_heap_only(c, req_disk, /*reply=*/1, -1, 512, /*auto_capture=*/true) == 0,
+                  "kv-growth stateless spilled: capture disk-backed auto-prefix");
+            check(c.kept.attach_auto_prefix_disk_path(512, req_disk, "/fake/stateless-prefix-disk.bin"),
+                  "kv-growth stateless spilled: attach disk path to first auto-prefix");
+            check(ask_heap_only(c, req_ram, /*reply=*/1, -1, 512, /*auto_capture=*/true) == 0,
+                  "kv-growth stateless spilled: capture RAM-only auto-prefix");
+            check(ask_heap_only(c, p1, /*reply=*/1) == 0, "kv-growth stateless spilled: read p1");
+            check(ask_heap_only(c, cur_p, /*reply=*/1) == 0, "kv-growth stateless spilled: read cur_p");
+            check(c.kept.parked() == 1 && c.kept.parked_bytes() > 0 && c.kept.auto_prefix_count() == 2 &&
+                      c.kept.auto_prefix_disk_lazy_count() == 0 && c.kept.auto_prefix_bytes() > 0,
+                  "kv-growth stateless spilled: 1 parked slot + 2 auto-prefixes before release");
+
+            // Spill all non-zero row blobs to disk; 0-byte stateless m.state blobs still report has_heap() == true.
+            c.kept.release();
+            auto fence = std::make_shared<strata::poly::Spill>(4096);
+            fence->release();
+            for (int tries = 0; tries < 400 && fence->has_heap(); ++tries) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            if (!fence->has_heap()) {
+                const size_t ev_before = c.kept.evictions();
+                const size_t freed = c.kept.evict_for_kv_growth(size_t(1) << 30);
+                check(freed == 0 && c.kept.parked() == 1 && c.kept.auto_prefix_count() == 2 &&
+                          c.kept.auto_prefix_disk_lazy_count() == 0 && c.kept.evictions() == ev_before,
+                      "kv-growth stateless spilled: 0-byte checkpoints must not trigger 0-byte eviction or dehydration");
+                check(c.kept.max_reach(p1 + text(902, 16)) >= 2200 &&
+                          c.kept.max_reach(disk_sys + text(903, 16)) == 512 &&
+                          c.kept.max_reach(ram_sys + text(904, 16)) == 512,
+                      "kv-growth stateless spilled: preserved parked slot and auto-prefixes remain reachable");
+            }
+        }
+    }
+}
+
+struct SwaRingFakeEngine {
+    static constexpr int64_t kCtx = 1 << 16;
+    static constexpr int64_t kKeep = 512;
+    static constexpr int64_t kRing = 1536;   // slack = kRing - kKeep = 1024
+
+    int64_t pos_ = 0;
+    strata::poly::SwaRingWatermark wm_;
+    bool force_oom_state_bytes = false;
+    mutable int64_t save_state_calls = 0;
+    int64_t live_rewind_calls = 0;
+    int64_t snapshot_load_calls = 0;
+
+    std::vector<uint64_t> full_a = std::vector<uint64_t>((size_t) kCtx, 0);
+    std::vector<uint64_t> full_b = std::vector<uint64_t>((size_t) kCtx, 0);
+    std::vector<uint64_t> ring = std::vector<uint64_t>((size_t) kRing, 0);
+
+    SwaRingFakeEngine() { wm_.ensure(1); }
+
+    static uint64_t swa_row_value(int64_t p, int32_t tok, uint64_t prefix_hash) {
+        return mix(prefix_hash ^ (uint64_t) (p + 1) * 0xD6E8FEB86659FD93ull, tok);
+    }
+
+    int64_t pos() const { return pos_; }
+    int64_t live_ring_lo() const { return wm_.lo(0); }
+    int64_t live_trim_floor() const { return wm_.floor(0, (int) kKeep); }
+    size_t state_bytes() const {
+        return force_oom_state_bytes ? std::numeric_limits<size_t>::max() : (size_t) kKeep * sizeof(uint64_t);
+    }
+    size_t row_bytes() const { return 16; }
+
+    void reset() {
+        pos_ = 0;
+        wm_.reset(0);
+        std::fill(ring.begin(), ring.end(), 0);
+    }
+
+    void eval(const int32_t* t, int64_t n) {
+        if (n > 0) wm_.note_write(0, pos_ + n, (int) kRing);
+        for (int64_t i = 0; i < n; ++i) {
+            const uint64_t prev_h = pos_ > 0 ? full_a[(size_t) (pos_ - 1)] : 1ull;
+            const uint64_t h = mix(prev_h, t[i]);
+            full_a[(size_t) pos_] = h;
+            full_b[(size_t) pos_] = (uint64_t) (uint32_t) t[i];
+            ring[(size_t) (pos_ % kRing)] = swa_row_value(pos_, t[i], h);
+            ++pos_;
+        }
+    }
+
+    // Models Metal try_window_full_graph(tokens, window_n) followed by keep(keep_n < window_n):
+    // all window_n positions overwrite ring slots [pos_, pos_ + window_n) before keep() advances pos_ by keep_n.
+    void window_and_keep(const int32_t* t, int64_t window_n, int64_t keep_n) {
+        if (window_n > 0) wm_.note_write(0, pos_ + window_n, (int) kRing);
+        int64_t cur_pos = pos_;
+        for (int64_t i = 0; i < window_n; ++i) {
+            const uint64_t prev_h = cur_pos > 0 ? full_a[(size_t) (cur_pos - 1)] : 1ull;
+            const uint64_t h = mix(prev_h, t[i]);
+            full_a[(size_t) cur_pos] = h;
+            full_b[(size_t) cur_pos] = (uint64_t) (uint32_t) t[i];
+            ring[(size_t) (cur_pos % kRing)] = swa_row_value(cur_pos, t[i], h);
+            ++cur_pos;
+        }
+        pos_ += keep_n;
+    }
+
+    // Models Engine::burst_window(t, burst_n) followed by Engine::burst_keep(keep_n < burst_n):
+    // saves [pos_ - kKeep, pos_), runs burst_n speculative rows (advancing watermark monotonically to
+    // max(lo, pos_ + burst_n - kRing)), restores [pos_ - kKeep, pos_) via restore_extra_only() WITHOUT calling
+    // wm_.note_load(), then replays the kept prefix [pos_, pos_ + keep_n).
+    void restore_extra_only(const uint8_t* src, int64_t at) {
+        const auto* in = reinterpret_cast<const uint64_t*>(src);
+        for (int64_t p = std::max<int64_t>(0, at - kKeep); p < at; ++p) {
+            const size_t slot = (size_t) (p - (at - kKeep));
+            ring[(size_t) (p % kRing)] = in[slot];
+        }
+    }
+
+    void burst_window_and_keep(const int32_t* t, int64_t burst_n, int64_t keep_n) {
+        std::vector<uint8_t> saved((size_t) kKeep * sizeof(uint64_t), 0);
+        auto* out = reinterpret_cast<uint64_t*>(saved.data());
+        for (int64_t p = std::max<int64_t>(0, pos_ - kKeep); p < pos_; ++p) {
+            const size_t slot = (size_t) (p - (pos_ - kKeep));
+            out[slot] = ring[(size_t) (p % kRing)];
+        }
+        if (burst_n > 0) wm_.note_write(0, pos_ + burst_n, (int) kRing);
+        int64_t cur_pos = pos_;
+        for (int64_t i = 0; i < burst_n; ++i) {
+            const uint64_t prev_h = cur_pos > 0 ? full_a[(size_t) (cur_pos - 1)] : 1ull;
+            const uint64_t h = mix(prev_h, t[i]);
+            full_a[(size_t) cur_pos] = h;
+            full_b[(size_t) cur_pos] = (uint64_t) (uint32_t) t[i];
+            ring[(size_t) (cur_pos % kRing)] = swa_row_value(cur_pos, t[i], h);
+            ++cur_pos;
+        }
+        if (keep_n < burst_n) {
+            restore_extra_only(saved.data(), pos_);
+            eval(t, keep_n);
+        } else {
+            pos_ += keep_n;
+        }
+    }
+
+    void save_state(uint8_t* dst) const {
+        ++save_state_calls;
+        auto* out = reinterpret_cast<uint64_t*>(dst);
+        std::memset(out, 0, (size_t) kKeep * sizeof(uint64_t));
+        for (int64_t p = std::max<int64_t>(0, pos_ - kKeep); p < pos_; ++p) {
+            const size_t slot = (size_t) (p - (pos_ - kKeep));
+            out[slot] = ring[(size_t) (p % kRing)];
+        }
+    }
+
+    void load_state(const uint8_t* src, int64_t at) {
+        if (!src) {
+            if (at > pos_ || at < live_trim_floor()) {
+                throw std::logic_error("SwaRingFakeEngine: invalid live rewind");
+            }
+            ++live_rewind_calls;
+            pos_ = at;
+            return;
+        }
+        ++snapshot_load_calls;
+        const auto* in = reinterpret_cast<const uint64_t*>(src);
+        for (int64_t p = std::max<int64_t>(0, at - kKeep); p < at; ++p) {
+            const size_t slot = (size_t) (p - (at - kKeep));
+            ring[(size_t) (p % kRing)] = in[slot];
+        }
+        pos_ = at;
+        wm_.note_load(0, at, (int) kKeep);
+    }
+
+    void save_rows(int64_t first, int64_t n, uint8_t* dst) const {
+        std::memcpy(dst, &full_a[(size_t) first], (size_t) n * sizeof(uint64_t));
+        std::memcpy(dst + (size_t) n * sizeof(uint64_t), &full_b[(size_t) first], (size_t) n * sizeof(uint64_t));
+    }
+
+    void load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
+        std::memcpy(&full_a[(size_t) first], src + (size_t) (first - from) * sizeof(uint64_t),
+                    (size_t) n * sizeof(uint64_t));
+        std::memcpy(&full_b[(size_t) first],
+                    src + (size_t) count * sizeof(uint64_t) + (size_t) (first - from) * sizeof(uint64_t),
+                    (size_t) n * sizeof(uint64_t));
+    }
+
+    bool verify_bit_exact(const std::vector<int32_t>& seq) const {
+        if (pos_ != (int64_t) seq.size()) return false;
+        SwaRingFakeEngine ref;
+        if (!seq.empty()) ref.eval(seq.data(), (int64_t) seq.size());
+        for (int64_t p = 0; p < pos_; ++p) {
+            if (full_a[(size_t) p] != ref.full_a[(size_t) p] || full_b[(size_t) p] != ref.full_b[(size_t) p])
+                return false;
+        }
+        for (int64_t p = std::max<int64_t>(0, pos_ - kKeep); p < pos_; ++p) {
+            if (ring[(size_t) (p % kRing)] != ref.ring[(size_t) (p % kRing)]) return false;
+        }
+        std::vector<uint8_t> got_state(state_bytes()), ref_state(ref.state_bytes());
+        save_state(got_state.data());
+        ref.save_state(ref_state.data());
+        return got_state == ref_state;
+    }
+};
+
+struct SwaChat {
+    SwaRingFakeEngine engine;
+    Conversations<SwaRingFakeEngine> kept;
+
+    explicit SwaChat(CacheOptions o) : kept(engine, std::move(o)) {}
+
+    int64_t ask(const std::vector<int32_t>& prompt, int reply = 0, bool allow_exact = false, bool ephemeral = false) {
+        const int64_t n = (int64_t) prompt.size();
+        const int64_t from = kept.resume(prompt, allow_exact, ephemeral);
+        if (from < 0) return from;
+        if (from > 0) {
+            std::vector<int32_t> prefix(prompt.begin(), prompt.begin() + (std::ptrdiff_t) from);
+            check(engine.verify_bit_exact(prefix), "swa-ring: bit-exact immediately after resume()");
+        }
+        for (int64_t i = from; i < n;) {
+            const bool last = (i == n - 1);
+            kept.before(i, last);
+            int64_t take = last ? 1 : std::min(kept.until_checkpoint(i, (n - 1) - i), (n - 1) - i);
+            if (take < 1) take = 1;
+            engine.eval(prompt.data() + i, take);
+            kept.read(prompt.data() + i, take);
+            i += take;
+        }
+        kept.prompt_was(n);
+        std::vector<int32_t> full = prompt;
+        for (int k = 0; k < reply; ++k) {
+            const int32_t tok = 900000 + (int32_t) (engine.pos() + k);
+            engine.eval(&tok, 1);
+            kept.read(&tok, 1);
+            full.push_back(tok);
+        }
+        check(engine.verify_bit_exact(full), "swa-ring: bit-exact after prompt + reply");
+        return from;
+    }
+};
+
+struct NonSwaRecurrentFake : Fake {
+    int64_t pos() const { return at; }
+    int64_t live_trim_floor() const { return INT64_MAX; }
+};
+
+// Pure stateless KV engine (e.g. Laguna M.1 with window_ == 0): state_bytes() == 0, live_trim_floor() == 0,
+// and load_state(nullptr, pos) supports both forward restores after reset() + load_rows() and live rewinds.
+struct StatelessKvFakeEngine {
+    static constexpr int64_t kCtx = 1 << 16;
+    int64_t pos_ = 0;
+    int64_t forward_loads = 0;
+    int64_t forward_null_loads = 0;
+    int64_t rewind_null_loads = 0;
+    std::vector<uint64_t> full_a = std::vector<uint64_t>((size_t) kCtx, 0);
+    std::vector<uint64_t> full_b = std::vector<uint64_t>((size_t) kCtx, 0);
+
+    int64_t pos() const { return pos_; }
+    int64_t live_trim_floor() const { return 0; }
+    size_t state_bytes() const { return 0; }
+    size_t row_bytes() const { return 16; }
+
+    void reset() {
+        pos_ = 0;
+        std::fill(full_a.begin(), full_a.end(), 0);
+        std::fill(full_b.begin(), full_b.end(), 0);
+    }
+
+    void eval(const int32_t* t, int64_t n) {
+        for (int64_t i = 0; i < n; ++i) {
+            const uint64_t prev_h = pos_ > 0 ? full_a[(size_t) (pos_ - 1)] : 1ull;
+            full_a[(size_t) pos_] = mix(prev_h, t[i]);
+            full_b[(size_t) pos_] = (uint64_t) (uint32_t) t[i];
+            ++pos_;
+        }
+    }
+
+    void save_state(uint8_t*) const {}
+
+    void load_state(const uint8_t* src, int64_t at) {
+        if (at < 0 || at > kCtx) throw std::logic_error("StatelessKvFakeEngine: position out of range");
+        if (at > pos_) {
+            ++forward_loads;
+            if (!src) ++forward_null_loads;
+        } else if (!src) {
+            ++rewind_null_loads;
+        }
+        pos_ = at;
+    }
+
+    void save_rows(int64_t first, int64_t n, uint8_t* dst) const {
+        std::memcpy(dst, &full_a[(size_t) first], (size_t) n * sizeof(uint64_t));
+        std::memcpy(dst + (size_t) n * sizeof(uint64_t), &full_b[(size_t) first], (size_t) n * sizeof(uint64_t));
+    }
+
+    void load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
+        std::memcpy(&full_a[(size_t) first], src + (size_t) (first - from) * sizeof(uint64_t),
+                    (size_t) n * sizeof(uint64_t));
+        std::memcpy(&full_b[(size_t) first],
+                    src + (size_t) count * sizeof(uint64_t) + (size_t) (first - from) * sizeof(uint64_t),
+                    (size_t) n * sizeof(uint64_t));
+    }
+
+    bool verify_bit_exact(const std::vector<int32_t>& seq) const {
+        if (pos_ != (int64_t) seq.size()) return false;
+        StatelessKvFakeEngine ref;
+        if (!seq.empty()) ref.eval(seq.data(), (int64_t) seq.size());
+        for (int64_t p = 0; p < pos_; ++p) {
+            if (full_a[(size_t) p] != ref.full_a[(size_t) p] || full_b[(size_t) p] != ref.full_b[(size_t) p])
+                return false;
+        }
+        return true;
+    }
+};
+
+void test_swa_live_ring_trim() {
+    // Helper options matching SWA defaults (every=2048, checkpoints=6, generous park budget).
+    auto swa_opts = [](int64_t park_mib, int park_slots, bool radix = false) {
+        CacheOptions o;
+        o.checkpoints = 6;
+        o.every = 2048;
+        o.park_mib = park_mib;
+        o.park_slots = park_slots;
+        o.park_min = 1024;
+        o.radix_prefix = radix;
+        o.read_disk_env = false;
+        return o;
+    };
+
+    // 1. Live rewind within slack (len=3640, lcp=3362, keep=512, ring=1536 -> lo=2104, floor=2616):
+    //    resume() returns 3362 (NOT 2048), materializes bit-exact SWA mark at 3362, parks outgoing Room A intact,
+    //    and integrates cleanly with radix_prefix reused_branch_pos() & pin_auto_prefix().
+    {
+        CacheOptions o = swa_opts(/*park_mib=*/64, /*park_slots=*/4, /*radix=*/true);
+        o.auto_prefix_mib = 32;
+        o.auto_prefix_slots = 4;
+        o.auto_prefix_min = 256;
+        SwaChat c(o);
+
+        const std::vector<int32_t> shared = text(9100, 3362);
+        const std::vector<int32_t> room_a = shared + text(9101, 278);   // len = 3640
+        const std::vector<int32_t> room_b = shared + text(9102, 400);   // lcp = 3362, len = 3762
+
+        check(c.ask(room_a) == 0, "swa-1: initial Room A prefill");
+        check(c.engine.pos() == 3640, "swa-1: Room A pos == 3640");
+        check(c.engine.live_ring_lo() == 2104, "swa-1: Room A lo == 3640 - 1536 == 2104");
+        check(c.engine.live_trim_floor() == 2616, "swa-1: Room A floor == 2104 + 512 == 2616");
+        check(c.kept.max_reach(room_b) == 3362, "swa-1: max_reach sees live-ring trim at 3362");
+
+        const int64_t rewinds_before = c.engine.live_rewind_calls;
+        const int64_t saves_before = c.engine.save_state_calls;
+        const int64_t got_b = c.ask(room_b);
+        check(got_b == 3362, "swa-1: Room B resumed at 3362 via live-ring trim (NOT 2048)");
+        check(c.engine.live_rewind_calls == rewinds_before + 1, "swa-1: used load_state(nullptr, 3362)");
+        check(c.engine.save_state_calls > saves_before, "swa-1: materialized real SWA checkpoint at 3362");
+        check(c.kept.parked() == 1, "swa-1: outgoing Room A parked intact");
+        check(c.kept.max_reach(room_a + text(9103, 5)) == 3639, "swa-1: parked Room A reachable up to 3639");
+        check(c.kept.reused_branch_pos() == 3362, "swa-1: radix reused_branch_pos reports materialized 3362");
+        check(c.kept.armed_fork_pos() == -1, "swa-1: no redundant radix fork armed when resumed_at == best_lcp");
+        check(c.kept.pin_auto_prefix(3362) == Conversations<SwaRingFakeEngine>::Restored::ok,
+              "swa-1: pin_auto_prefix(3362) promotes materialized SWA mark");
+    }
+
+    // 2. Live rewind beyond slack (len=3640, lcp=2500 < floor=2616):
+    //    refuses live trim and safely falls back to last real mark (2048).
+    {
+        SwaChat c(swa_opts(64, 4));
+        const std::vector<int32_t> room_a = text(9200, 3640);
+        std::vector<int32_t> room_b(room_a.begin(), room_a.begin() + 2500);
+        room_b = room_b + text(9201, 400);
+
+        check(c.ask(room_a) == 0, "swa-2: initial Room A");
+        check(c.engine.live_trim_floor() == 2616, "swa-2: floor == 2616");
+        check(c.kept.max_reach(room_b) == 2048, "swa-2: max_reach refuses 2500 < 2616 and falls back to 2048");
+        const int64_t rewinds_before = c.engine.live_rewind_calls;
+        check(c.ask(room_b) == 2048, "swa-2: Room B safely fell back to 2048");
+        check(c.engine.live_rewind_calls == rewinds_before, "swa-2: no live rewind attempted beyond slack");
+    }
+
+    // 3. After restoring a parked conversation (load_state(non_null, 3639)):
+    //    live_ring_lo_ resets to 3639 - 512 = 3127 -> floor = 3639 -> refuses unsafe rewind to 3362, falls back to 2048.
+    {
+        SwaChat c(swa_opts(64, 4));
+        const std::vector<int32_t> shared = text(9300, 3362);
+        const std::vector<int32_t> room_a = shared + text(9301, 278);   // len = 3640, end mark at 3639
+        const std::vector<int32_t> other = text(9302, 2200);
+        const std::vector<int32_t> room_b = shared + text(9303, 300);
+
+        check(c.ask(room_a) == 0, "swa-3: read Room A");
+        check(c.ask(other) == 0, "swa-3: switch to other parks Room A");
+        check(c.kept.parked() == 1, "swa-3: Room A parked");
+
+        // Restore Room A via non-null snapshot load at 3639, then read 1 token (pos = 3640).
+        const int64_t snaps_before = c.engine.snapshot_load_calls;
+        check(c.ask(room_a) == 3639, "swa-3: restore parked Room A at 3639");
+        check(c.engine.snapshot_load_calls == snaps_before + 1, "swa-3: snapshot load occurred");
+        // After loading 3639 (lo = 3127) and reading token 3639 (pos = 3640 <= 3127 + 1536): lo stays 3127, floor = 3639!
+        check(c.engine.live_ring_lo() == 3127 && c.engine.live_trim_floor() == 3639,
+              "swa-3: restored snapshot resets lo=3127, floor=3639");
+
+        const int64_t rewinds_before = c.engine.live_rewind_calls;
+        check(c.kept.max_reach(room_b) == 2048, "swa-3: max_reach refuses unsafe 3362 < floor 3639");
+        check(c.ask(room_b) == 2048, "swa-3: Room B safely falls back to 2048 after parked restore");
+        check(c.engine.live_rewind_calls == rewinds_before, "swa-3: zero live rewinds after parked restore");
+    }
+
+    // 4. Subsequent Room C (lcp=3362) hits the materialized mark at 3362 even AFTER Room B grew to 10,000 tokens!
+    {
+        SwaChat c(swa_opts(64, 4, /*radix=*/true));
+        const std::vector<int32_t> shared = text(9400, 3362);
+        const std::vector<int32_t> room_a = shared + text(9401, 278);     // len = 3640
+        const std::vector<int32_t> room_b = shared + text(9402, 6638);    // len = 10000 (overwrites ring completely!)
+        const std::vector<int32_t> room_c = shared + text(9403, 500);     // lcp = 3362
+
+        check(c.ask(room_a) == 0, "swa-4: Room A");
+        check(c.ask(room_b) == 3362, "swa-4: Room B live-trims to 3362 and grows to 10000");
+        check(c.engine.pos() == 10000 && c.engine.live_ring_lo() == 10000 - 1536,
+              "swa-4: Room B overwrote ring (lo=8464, floor=8976)");
+        check(c.engine.live_trim_floor() == 8976, "swa-4: floor == 8976 > 3362");
+
+        const int64_t rewinds_before = c.engine.live_rewind_calls;
+        const int64_t snaps_before = c.engine.snapshot_load_calls;
+        check(c.ask(room_c) == 3362, "swa-4: Room C hits materialized mark at 3362 after ring overwrite");
+        check(c.engine.live_rewind_calls == rewinds_before, "swa-4: Room C used saved mark, not live rewind");
+        check(c.engine.snapshot_load_calls == snaps_before + 1, "swa-4: Room C loaded materialized SWA snapshot");
+    }
+
+    // 5. Multi-rewind sequence: len=3640 -> rewind to 3362 -> grow to 3900 -> rewind to 3500
+    //    Verify live_ring_lo_ stays monotonic (max(2104, 3900-1536)=2364) and bit-exact SWA contents!
+    //    Also test unwrapped ring (len=1200 <= ring=1536 -> lo=0, floor=0) rewinding to 500.
+    {
+        SwaChat c(swa_opts(64, 4));
+        const std::vector<int32_t> p1 = text(9500, 3362);
+        const std::vector<int32_t> s1 = p1 + text(9501, 278);             // len = 3640
+        const std::vector<int32_t> p2 = p1 + text(9502, 138);             // len = 3500
+        const std::vector<int32_t> s2 = p2 + text(9503, 400);             // len = 3900
+        const std::vector<int32_t> s3 = p2 + text(9504, 200);             // lcp = 3500, len = 3700
+
+        check(c.ask(s1) == 0, "swa-5: s1 len=3640");
+        check(c.engine.live_ring_lo() == 2104, "swa-5: lo=2104 after s1");
+        check(c.kept.resume(s2) == 3362, "swa-5: first live rewind to 3362");
+        check(c.engine.live_ring_lo() == 2104, "swa-5: lo stayed monotonic (2104) on live rewind");
+        check(c.engine.verify_bit_exact(p1), "swa-5: bit-exact at 3362 after first rewind");
+
+        // Grow from 3362 to 3900
+        for (int64_t i = 3362; i < 3900; ++i) {
+            c.kept.before(i, i == 3899);
+            c.engine.eval(&s2[(size_t) i], 1);
+            c.kept.read(&s2[(size_t) i], 1);
+        }
+        c.kept.prompt_was(3900);
+        check(c.engine.pos() == 3900 && c.engine.live_ring_lo() == 2364 && c.engine.live_trim_floor() == 2876,
+              "swa-5: grew to 3900 -> lo=2364, floor=2876");
+
+        // Unsafe rewind below 2876 must be refused
+        std::vector<int32_t> too_deep(s2.begin(), s2.begin() + 2800);
+        too_deep = too_deep + text(9505, 100);
+        check(c.kept.max_reach(too_deep) == 2048, "swa-5: 2800 < floor 2876 refused");
+
+        // Safe second live rewind to 3500 (>= 2876)
+        check(c.ask(s3) == 3500, "swa-5: second live rewind to 3500 succeeded");
+        check(c.engine.live_ring_lo() == 2364, "swa-5: lo remained monotonic (2364) after second rewind");
+
+        // Unwrapped ring (len=1200 <= ring=1536 -> lo=0, floor=0)
+        SwaChat c_unwrapped(swa_opts(64, 4));
+        const std::vector<int32_t> u1 = text(9510, 1200);
+        std::vector<int32_t> u2(u1.begin(), u1.begin() + 500);
+        u2 = u2 + text(9511, 200);
+        check(c_unwrapped.ask(u1) == 0, "swa-5u: unwrapped len=1200");
+        check(c_unwrapped.engine.live_ring_lo() == 0 && c_unwrapped.engine.live_trim_floor() == 0,
+              "swa-5u: unwrapped lo=0, floor=0");
+        check(c_unwrapped.ask(u2) == 500, "swa-5u: unwrapped live rewind to 500");
+        check(c_unwrapped.engine.live_ring_lo() == 0, "swa-5u: unwrapped lo still 0 after len=700");
+    }
+
+    // 6. #807 transactional ephemeral protection:
+    //    ephemeral resume(..., ephemeral=true) on live SWA cur_ when parking would evict a protected 9000-token
+    //    dialog MUST abort cleanly (return -1), leaving cur_ AND engine pos_ AND ring untouched!
+    {
+        SwaChat c(swa_opts(/*park_mib=*/64, /*park_slots=*/1));
+        const std::vector<int32_t> protected_9k = text(9600, 9000);
+        const std::vector<int32_t> shared = text(9601, 3362);
+        const std::vector<int32_t> live_cur = shared + text(9602, 278);   // len = 3640
+        const std::vector<int32_t> ephem_req = shared + text(9603, 200);  // lcp = 3362
+
+        check(c.ask(protected_9k) == 0, "swa-6: read 9000-token protected dialog");
+        check(c.ask(live_cur) == 0, "swa-6: switch to live_cur parks protected 9000-token dialog");
+        check(c.kept.parked() == 1, "swa-6: 1 parked slot occupied by 9000-token dialog");
+
+        const int64_t pos_before = c.engine.pos();
+        const int64_t lo_before = c.engine.live_ring_lo();
+        const int64_t rewinds_before = c.engine.live_rewind_calls;
+        const int64_t snaps_before = c.engine.snapshot_load_calls;
+        const std::vector<uint64_t> ring_before = c.engine.ring;
+
+        const int64_t r = c.kept.resume(ephem_req, /*allow_exact=*/false, /*ephemeral=*/true);
+        check(r == -1, "swa-6: ephemeral live-ring trim refused when parking would evict protected 9K dialog");
+        check(c.engine.pos() == pos_before && c.engine.live_ring_lo() == lo_before,
+              "swa-6: engine pos and lo completely untouched on ephemeral abort");
+        check(c.engine.live_rewind_calls == rewinds_before && c.engine.snapshot_load_calls == snaps_before,
+              "swa-6: zero load_state calls on ephemeral abort");
+        check(c.engine.ring == ring_before, "swa-6: ring contents untouched on ephemeral abort");
+        check(c.kept.seq() == live_cur, "swa-6: cur() untouched on ephemeral abort");
+        check(c.kept.parked() == 1 && c.kept.max_reach(protected_9k + text(9604, 4)) == 8999,
+              "swa-6: protected 9K dialog stayed intact in RAM");
+    }
+
+    // 6b. #807 ephemeral extending past live cur() (at == len(cur()), n > len(cur()), marks.back().pos < len(cur())):
+    //     both allowed branch (with free park slot) and refused abort (with protected 9K dialog).
+    {
+        // Case A: free park slot -> branches cleanly at 3640 via live-ring trim and materializes SWA mark.
+        SwaChat c_ok(swa_opts(/*park_mib=*/64, /*park_slots=*/2));
+        const std::vector<int32_t> prompt_a = text(9650, 2050);
+        check(c_ok.ask(prompt_a, /*reply=*/1590) == 0, "swa-6b-ok: cur len=3640 with last mark at 2049");
+        std::vector<int32_t> cur_seq = c_ok.kept.seq();
+        check((int64_t) cur_seq.size() == 3640, "swa-6b-ok: cur_seq len == 3640");
+        const std::vector<int32_t> ephem_ext = cur_seq + text(9651, 60);
+        const int64_t got = c_ok.ask(ephem_ext, /*reply=*/0, /*allow_exact=*/true, /*ephemeral=*/true);
+        check(got == 3640, "swa-6b-ok: ephemeral extension branched via live-ring trim at 3640");
+        check(c_ok.kept.parked() == 1, "swa-6b-ok: outgoing cur_ parked cleanly");
+
+        // Case B: park_slots=1 occupied by protected 9K -> must abort with -1 leaving cur_ & engine untouched.
+        SwaChat c_deny(swa_opts(/*park_mib=*/64, /*park_slots=*/1));
+        const std::vector<int32_t> protected_9k = text(9660, 9000);
+        check(c_deny.ask(protected_9k) == 0, "swa-6b-deny: read 9K");
+        check(c_deny.ask(prompt_a, /*reply=*/1590) == 0, "swa-6b-deny: switch to 3640-token cur");
+        const std::vector<int32_t> cur_seq_b = c_deny.kept.seq();
+        const int64_t pos_b = c_deny.engine.pos();
+        const int64_t r = c_deny.kept.resume(cur_seq_b + text(9661, 60), /*allow_exact=*/true, /*ephemeral=*/true);
+        check(r == -1 && c_deny.engine.pos() == pos_b && c_deny.kept.seq() == cur_seq_b,
+              "swa-6b-deny: ephemeral extension aborted cleanly without evicting protected 9K");
+    }
+
+    // 7. Dedicated cur().marks.back().pos < at branch test:
+    //    Room A has prompt=2050 (marks [2048, 2049]) + 1590 reply tokens -> len=3640, marks.back().pos=2049 < 3362.
+    //    Force !linear_continue (e.g. adopt(seq) where prompt=3640 and last mark is 2048, or ephemeral branch) so
+    //    branch(3362, full_live=true) runs when park() cuts outgoing Room A to 2048!
+    {
+        SwaChat c(swa_opts(/*park_mib=*/64, /*park_slots=*/4));
+        const std::vector<int32_t> prompt_a = text(9700, 2050);
+        check(c.ask(prompt_a, /*reply=*/1590) == 0, "swa-7: Room A len=3640 with marks=[2048, 2049]");
+        const std::vector<int32_t> full_a = c.kept.seq();
+        check((int64_t) full_a.size() == 3640, "swa-7: full_a len == 3640");
+
+        // Trigger branch(3362, full_live=true) via ephemeral=true (forces linear_continue=false on non-ephemeral cur_),
+        // so park() cuts outgoing Room A to 2049 while branch() must still preserve full_a[0..3362)!
+        std::vector<int32_t> room_b(full_a.begin(), full_a.begin() + 3362);
+        room_b = room_b + text(9701, 200);
+        const int64_t got_b = c.ask(room_b, /*reply=*/0, /*allow_exact=*/false, /*ephemeral=*/true);
+        check(got_b == 3362, "swa-7: branch(3362) succeeded even though cur().marks.back().pos (2049) < 3362");
+        check(c.kept.parked() == 1, "swa-7: outgoing Room A parked at 2049");
+        check(c.kept.max_reach(prompt_a + text(9702, 5)) == 2049, "swa-7: parked Room A intact at 2049");
+        check((int64_t) c.kept.seq().size() == 3562, "swa-7: branched Room B has full 3562 tokens");
+        check(c.engine.verify_bit_exact(room_b), "swa-7: branched Room B is bit-exact across full+SWA");
+
+        // Also test via adopt() with exact-lineage inherited mark at 2048 < at=3362 (non-ephemeral !linear_continue):
+        SwaChat c2(swa_opts(/*park_mib=*/64, /*park_slots=*/4));
+        const std::vector<int32_t> base_a = text(9710, 2050);
+        check(c2.ask(base_a) == 0, "swa-7b: read base_a");
+        const uint64_t lin = c2.kept.current_lineage();
+        c2.kept.leave();   // parks base_a at 2049 with lineage `lin`
+        // Simulate batch slot extending base_a to 3640 tokens then promoting back via adopt(full_seq, lin):
+        const std::vector<int32_t> ext_a = base_a + text(9711, 1590);
+        c2.engine.reset();
+        c2.engine.eval(ext_a.data(), (int64_t) ext_a.size());
+        c2.kept.adopt(ext_a, lin);   // cur().prompt = 3640, inherited marks = [2048, 2049] < 3362!
+        std::vector<int32_t> sibling(ext_a.begin(), ext_a.begin() + 3362);
+        sibling = sibling + text(9712, 150);   // same = 3362 < prompt = 3640 -> linear_continue = false!
+        check(c2.ask(sibling) == 3362, "swa-7b: non-ephemeral branch(3362) after adopt() with marks.back()==2049");
+        check(c2.engine.verify_bit_exact(sibling), "swa-7b: sibling after adopt() live-trim branch is bit-exact");
+    }
+
+    // 8. Anti-thrashing guard: short match < 128 tokens never triggers live-ring trim; >= 128 does.
+    {
+        SwaChat c(swa_opts(64, 4));
+        const std::vector<int32_t> room_a = text(9800, 1000);   // unwrapped: lo=0, floor=0
+        std::vector<int32_t> short_100(room_a.begin(), room_a.begin() + 100);
+        short_100 = short_100 + text(9801, 200);
+        std::vector<int32_t> exact_128(room_a.begin(), room_a.begin() + 128);
+        exact_128 = exact_128 + text(9802, 200);
+
+        check(c.ask(room_a) == 0, "swa-8: read unwrapped room_a");
+        check(c.kept.max_reach(short_100) == 0, "swa-8: match 100 < 128 rejected by anti-thrashing guard");
+        const int64_t rewinds_before = c.engine.live_rewind_calls;
+        check(c.ask(short_100) == 0, "swa-8: resume on 100-token match does not live-trim");
+        check(c.engine.live_rewind_calls == rewinds_before, "swa-8: zero live rewinds for <128 match");
+
+        // Reset to room_a and test exact 128-token match
+        check(c.ask(room_a) == 0, "swa-8: re-read room_a");
+        check(c.kept.max_reach(exact_128) == 128, "swa-8: match == 128 allowed");
+        check(c.ask(exact_128) == 128, "swa-8: resume live-trims at 128");
+        check(c.engine.live_rewind_calls == rewinds_before + 1, "swa-8: 128-token match used live rewind");
+    }
+
+    // 9. Non-SWA recurrent engine (live_trim_floor() == INT64_MAX): completely unchanged.
+    {
+        NonSwaRecurrentFake eng;
+        CacheOptions o = swa_opts(64, 4);
+        Conversations<NonSwaRecurrentFake> kept(eng, o);
+        auto run_prompt = [&](const std::vector<int32_t>& p) {
+            const int64_t n = (int64_t) p.size();
+            const int64_t from = kept.resume(p);
+            for (int64_t i = from; i < n;) {
+                const bool last = (i == n - 1);
+                kept.before(i, last);
+                int64_t take = last ? 1 : std::min(kept.until_checkpoint(i, (n - 1) - i), (n - 1) - i);
+                if (take < 1) take = 1;
+                eng.eval(p.data() + i, take);
+                kept.read(p.data() + i, take);
+                i += take;
+            }
+            kept.prompt_was(n);
+            check(eng.holds(p), "swa-9: recurrent engine bit-exact");
+            return from;
+        };
+        const std::vector<int32_t> shared = text(9900, 3362);
+        const std::vector<int32_t> room_a = shared + text(9901, 278);
+        const std::vector<int32_t> room_b = shared + text(9902, 200);
+        check(run_prompt(room_a) == 0, "swa-9: recurrent Room A");
+        check(kept.max_reach(room_b) == 2048, "swa-9: recurrent max_reach unchanged at 2048");
+        check(run_prompt(room_b) == 2048, "swa-9: recurrent Room B falls back strictly to 2048");
+    }
+
+    // 10. Mid-image negative-token span guard: never live-rewind into the middle of a negative-token picture span.
+    {
+        SwaChat c(swa_opts(64, 4));
+        std::vector<int32_t> room_a = text(9950, 3000);
+        for (int i = 0; i < 400; ++i) room_a.push_back(-(1000 + i));   // picture at [3000, 3400)
+        room_a = room_a + text(9951, 240);                             // len = 3640, floor = 2616
+        std::vector<int32_t> room_b(room_a.begin(), room_a.begin() + 3200);
+        for (int i = 0; i < 200; ++i) room_b.push_back(-(5000 + i));   // diverges mid-picture at 3200
+        room_b = room_b + text(9952, 100);
+
+        check(c.ask(room_a) == 0, "swa-10: read multimodal room_a");
+        check(c.kept.max_reach(room_b) == 3000, "swa-10: stepped back from 3200 to picture start 3000");
+        check(c.ask(room_b) == 3000, "swa-10: live-trimmed cleanly to picture boundary 3000");
+    }
+
+    // 11. SwaRingWatermark direct invariants + full-graph speculative window write (try_window_full_graph + keep(n < t)):
+    //     when window writes t tokens past ring wrap and keep() only retains n < t tokens, watermark MUST reflect
+    //     full pos + t so corrupted ring slots [0 .. pos + t - ring) are never trusted on live rewind.
+    {
+        strata::poly::SwaRingWatermark wm;
+        check(wm.floor(0, 512) == INT64_MAX, "swa-11: uninitialized watermark returns INT64_MAX");
+        wm.ensure(2);
+        check(wm.floor(0, 512) == 0 && wm.floor(1, 512) == 0, "swa-11: fresh sequences start at floor 0");
+        wm.note_write(0, 2000, 1536);
+        check(wm.lo(0) == 464 && wm.floor(0, 512) == 976, "swa-11: note_write advances lo and floor");
+        wm.ensure(4);   // matches Engine::take_bound() re-running alloc_caches()
+        check(wm.lo(0) == 464 && wm.floor(0, 512) == 976 && wm.lo(1) == 0 && wm.lo(3) == 0,
+              "swa-11: ensure() grows without zeroing existing sequence watermarks");
+        wm.copy(2, 0);
+        check(wm.lo(2) == 464 && wm.floor(2, 512) == 976, "swa-11: copy(dst, src) copies watermark");
+        wm.reset(0);
+        check(wm.lo(0) == 0 && wm.floor(0, 512) == 0 && wm.lo(2) == 464,
+              "swa-11: reset(0) clears only seq 0 and preserves seq 2");
+        wm.note_load(1, 3640, 512);
+        check(wm.lo(1) == 3128 && wm.floor(1, 512) == 3640, "swa-11: note_load sets lo=pos-keep, floor=pos");
+        wm.note_write(1, 3648, 1536);
+        check(wm.lo(1) == 3128 && wm.floor(1, 512) == 3640, "swa-11: monotonic max keeps lo=3128 while pos-ring<lo");
+
+        // End-to-end speculative window wrap test: pos=1534 (ring=1536, keep=512 -> lo=0, floor=0),
+        // then try_window_full_graph(t=8) overwrites ring slots [1534,1535,0,1,2,3,4,5], keep(1) commits pos=1535.
+        SwaChat c(swa_opts(64, 4));
+        const std::vector<int32_t> base = text(9960, 1534);
+        check(c.ask(base) == 0, "swa-11e: base len=1534 fits unwrapped in ring=1536");
+        check(c.engine.pos() == 1534 && c.engine.live_ring_lo() == 0 && c.engine.live_trim_floor() == 0,
+              "swa-11e: unwrapped before speculative window");
+
+        const std::vector<int32_t> draft_win = text(9961, 8);
+        c.engine.window_and_keep(draft_win.data(), /*window_n=*/8, /*keep_n=*/1);
+        c.kept.read(draft_win.data(), 1);
+        check(c.engine.pos() == 1535, "swa-11e: keep(1) committed pos=1535 <= ring=1536");
+        check(c.engine.live_ring_lo() == 6 && c.engine.live_trim_floor() == 518,
+              "swa-11e: speculative 8-token window advanced lo=1542-1536=6, floor=518 despite keep(1)");
+
+        // Unsafe rewind to 500 (< 518): would depend on ring slots [0..5] overwritten by rejected drafts!
+        std::vector<int32_t> unsafe_q(base.begin(), base.begin() + 500);
+        unsafe_q = unsafe_q + text(9962, 100);
+        check(c.kept.max_reach(unsafe_q) == 0, "swa-11e: max_reach refuses unsafe rewind 500 < floor 518");
+        const int64_t rewinds_before = c.engine.live_rewind_calls;
+        // Safe rewind to exact floor 518 (needs ring rows [6..518), all untouched by draft overwrite of [0..5]).
+        std::vector<int32_t> safe_q(base.begin(), base.begin() + 518);
+        safe_q = safe_q + text(9963, 100);
+        check(c.kept.max_reach(safe_q) == 518, "swa-11e: max_reach allows exact safe floor 518");
+        check(c.ask(safe_q) == 518, "swa-11e: live rewind to exact floor 518 succeeded bit-exact");
+        check(c.engine.live_rewind_calls == rewinds_before + 1, "swa-11e: used live rewind at 518");
+    }
+
+    // 12. live_mark_buf OOM fallback in Conversations::resume():
+    //     when live_trim candidate on cur_ (3362) fails blob(e_.state_bytes()) allocation, resume() must re-evaluate
+    //     all candidates with skip_live_trim=true and select a better parked or pinned checkpoint (3000 > marked(cur)=2048).
+    {
+        const std::vector<int32_t> shared_3000 = text(9970, 3000);
+        const std::vector<int32_t> shared_3362 = shared_3000 + text(9971, 362);
+        const std::vector<int32_t> room_live = shared_3362 + text(9972, 278);   // len=3640, floor=2616
+        const std::vector<int32_t> query = shared_3362 + text(9973, 200);       // lcp(cur)=3362, lcp(3000)=3000
+
+        // Case A: parked slot at 3000 beats marked(cur)=2048 when live_mark_buf OOMs.
+        {
+            SwaChat c(swa_opts(/*park_mib=*/64, /*park_slots=*/4));
+            std::vector<int32_t> prefix_2049(shared_3000.begin(), shared_3000.begin() + 2049);
+            check(c.ask(prefix_2049) == 0, "swa-12a: seed 2048 lineage checkpoint");
+            const uint64_t lin_2048 = c.kept.current_lineage();
+            c.kept.leave();   // parks prefix_2049 with mark at 2048
+
+            const std::vector<int32_t> room_parked = shared_3000 + text(9974, 1);   // len=3001 -> mark at 3000
+            check(c.ask(room_parked) == 2048, "swa-12a: build parked slot with checkpoint at 3000");
+            check(c.ask(text(9975, 1200)) == 0, "swa-12a: unrelated chat parks 3000-token slot");
+
+            // Promote room_live via adopt(..., lin_2048): cur_ has marked(cur)=2048 and live-trim candidate=3362.
+            c.engine.reset();
+            c.engine.eval(room_live.data(), (int64_t) room_live.size());
+            c.kept.adopt(room_live, lin_2048);
+            check(c.kept.max_reach(query) == 3362, "swa-12a: live-trim candidate is 3362 before OOM");
+
+            const int64_t rewinds_before = c.engine.live_rewind_calls;
+            c.engine.force_oom_state_bytes = true;
+            const int64_t got = c.kept.resume(query);
+            c.engine.force_oom_state_bytes = false;
+            check(got == 3000, "swa-12a: OOM on live_mark_buf falls back to parked slot at 3000 (not 2048 or 0)");
+            check(c.engine.live_rewind_calls == rewinds_before, "swa-12a: zero live rewinds after OOM fallback");
+            check(c.engine.verify_bit_exact(shared_3000), "swa-12a: engine bit-exact at parked 3000 after fallback");
+        }
+
+        // Case B: explicit pinned prefix at 3000 beats marked(cur)=2048 when live_mark_buf OOMs.
+        {
+            SwaChat c(swa_opts(/*park_mib=*/64, /*park_slots=*/4));
+            std::vector<int32_t> prefix_2049(shared_3000.begin(), shared_3000.begin() + 2049);
+            check(c.ask(prefix_2049) == 0, "swa-12b: seed 2048 lineage checkpoint");
+            const uint64_t lin_2048 = c.kept.current_lineage();
+            c.kept.leave();
+
+            check(c.ask(shared_3000) == 2048, "swa-12b: build 3000-token prefix to pin");
+            check(c.kept.pin_current("pin_3000", /*resident=*/true) == Conversations<SwaRingFakeEngine>::Restored::ok,
+                  "swa-12b: pinned 3000-token prefix");
+
+            c.engine.reset();
+            c.engine.eval(room_live.data(), (int64_t) room_live.size());
+            c.kept.adopt(room_live, lin_2048);
+            check(c.kept.max_reach(query) == 3362, "swa-12b: live-trim candidate is 3362 before OOM");
+
+            const int64_t rewinds_before = c.engine.live_rewind_calls;
+            c.engine.force_oom_state_bytes = true;
+            const int64_t got = c.kept.resume(query);
+            c.engine.force_oom_state_bytes = false;
+            check(got == 3000, "swa-12b: OOM on live_mark_buf falls back to pinned prefix at 3000 (not 2048 or 0)");
+            check(c.engine.live_rewind_calls == rewinds_before, "swa-12b: zero live rewinds after pinned fallback");
+            check(c.engine.verify_bit_exact(shared_3000), "swa-12b: engine bit-exact at pinned 3000 after fallback");
+        }
+    }
+
+    // 13. Stateless KV (state_bytes() == 0, e.g. Laguna M.1 with window_ == 0):
+    //     reset() -> load_rows() -> load_state(nullptr, pos) MUST support forward restore (pos > pos_) as well as
+    //     live rewind (pos <= pos_), across direct calls, RAM park/pin restore, and .bcs disk-tier restore.
+    {
+        StatelessKvFakeEngine direct;
+        const std::vector<int32_t> seq4k = text(9980, 4096);
+        direct.eval(seq4k.data(), (int64_t) seq4k.size());
+        std::vector<uint8_t> saved_rows((size_t) 4096 * direct.row_bytes());
+        direct.save_rows(0, 4096, saved_rows.data());
+        direct.reset();
+        check(direct.pos() == 0, "swa-13: reset brings stateless engine to 0");
+        direct.load_rows(saved_rows.data(), 0, 4096, 0, 4096);
+        direct.load_state(nullptr, 4096);   // forward restore: pos (4096) > pos_ (0)
+        check(direct.pos() == 4096 && direct.forward_null_loads == 1 && direct.verify_bit_exact(seq4k),
+              "swa-13: direct stateless reset -> load_rows -> load_state(nullptr, 4096) forward restore bit-exact");
+        direct.load_state(nullptr, 2048);   // live rewind: pos (2048) <= pos_ (4096)
+        std::vector<int32_t> seq2k(seq4k.begin(), seq4k.begin() + 2048);
+        check(direct.pos() == 2048 && direct.rewind_null_loads == 1 && direct.verify_bit_exact(seq2k),
+              "swa-13: direct stateless live rewind to 2048 bit-exact");
+
+        // Through Conversations: RAM park/restore + pin restore with state_bytes() == 0.
+        StatelessKvFakeEngine eng;
+        CacheOptions o = swa_opts(/*park_mib=*/64, /*park_slots=*/2);
+        Conversations<StatelessKvFakeEngine> kept(eng, o);
+        auto ask_stateless = [&](const std::vector<int32_t>& prompt) {
+            const int64_t n = (int64_t) prompt.size();
+            const int64_t from = kept.resume(prompt);
+            for (int64_t i = from; i < n;) {
+                const bool last = (i == n - 1);
+                kept.before(i, last);
+                int64_t take = last ? 1 : std::min(kept.until_checkpoint(i, (n - 1) - i), (n - 1) - i);
+                if (take < 1) take = 1;
+                eng.eval(prompt.data() + i, take);
+                kept.read(prompt.data() + i, take);
+                i += take;
+            }
+            kept.prompt_was(n);
+            check(eng.verify_bit_exact(prompt), "swa-13: stateless Conversations bit-exact");
+            return from;
+        };
+
+        const std::vector<int32_t> pin_3072 = text(9981, 3072);
+        check(ask_stateless(pin_3072) == 0, "swa-13: read 3072-token stateless prefix");
+        check(kept.pin_current("stateless_pin", /*resident=*/true) ==
+                  Conversations<StatelessKvFakeEngine>::Restored::ok,
+              "swa-13: pin 3072-token stateless prefix");
+
+        const std::vector<int32_t> conv_4097 = text(9982, 4097);   // last checkpoint at n-1 == 4096
+        check(ask_stateless(conv_4097) == 0, "swa-13: read 4097-token stateless conversation");
+        check(ask_stateless(text(9983, 256)) == 0, "swa-13: switch to unrelated parks 4096-token stateless conv");
+
+        const int64_t fwd_before = eng.forward_loads;
+        check(ask_stateless(conv_4097 + text(9984, 32)) == 4097,
+              "swa-13: parked stateless conversation restored forward to full 4097 tip");
+        check(eng.forward_loads > fwd_before, "swa-13: parked restore exercised forward load_state(pos > pos_)");
+
+        check(ask_stateless(text(9985, 256)) == 0, "swa-13: switch to short prompt before pinned forward restore");
+        const int64_t fwd_pin_before = eng.forward_loads;
+        check(ask_stateless(pin_3072 + text(9991, 32)) == 3072,
+              "swa-13: pinned stateless prefix restored forward to 3072");
+        check(eng.forward_loads > fwd_pin_before,
+              "swa-13: pinned restore exercised forward load_state(pos > pos_)");
+
+        // Exercise Conversations::restore_disk_pin() with state_bytes() == 0 and o.checkpoints == 0:
+        // restore_disk_pin() calls e_.reset() -> e_.load_rows(...) -> e_.load_state(nullptr, 3072) with pos > pos_!
+        {
+            constexpr size_t kPiece = 1000;
+            std::vector<uint8_t> raw;
+            auto put = [&](const void* p, size_t n) {
+                raw.insert(raw.end(), static_cast<const uint8_t*>(p), static_cast<const uint8_t*>(p) + n);
+                return true;
+            };
+            check(kept.save_prefix(3072, kPiece, put), "swa-13-pin: save_prefix(3072) for stateless engine");
+            check(!raw.empty(), "swa-13-pin: serialized stateless prefix payload non-empty");
+
+            StatelessKvFakeEngine deng;
+            CacheOptions dp_opt = swa_opts(/*park_mib=*/16, /*park_slots=*/2);
+            dp_opt.checkpoints = 0;   // triggers target_state.get() == nullptr in restore_disk_pin()
+            dp_opt.load_disk_pin = [&](const std::string&, const PrefixStreamLoader& load) -> DiskPrefixLoad {
+                size_t off = 0;
+                auto get = [&](void* dst, size_t n) {
+                    if (off + n > raw.size()) return false;
+                    std::memcpy(dst, raw.data() + off, n);
+                    off += n;
+                    return true;
+                };
+                const auto r = load(raw.size(), StatelessKvFakeEngine::kCtx, kPiece, get);
+                return r == Conversations<StatelessKvFakeEngine>::Restored::ok ? DiskPrefixLoad::ok
+                                                                                : DiskPrefixLoad::corrupt;
+            };
+            Conversations<StatelessKvFakeEngine> dkept(deng, dp_opt);
+            check(dkept.register_disk_pin("stateless_disk_pin", pin_3072, "/mem/stateless_pin.bin"),
+                  "swa-13-pin: register lazy disk pin");
+            const int64_t null_fwd_before = deng.forward_null_loads;
+            const int64_t got = dkept.resume(pin_3072 + text(9989, 16));
+            check(got == 3072, "swa-13-pin: restore_disk_pin() with state_bytes()==0 restored forward to 3072");
+            check(deng.forward_null_loads == null_fwd_before + 1,
+                  "swa-13-pin: restore_disk_pin() called load_state(nullptr, pos > pos_)");
+            check(deng.verify_bit_exact(pin_3072), "swa-13-pin: stateless disk pin restore bit-exact");
+        }
+    }
+
+    // 14. burst_window(t=15) + burst_keep(n=4 < 15) -> restore_extra_only() MUST preserve unoverwritten SWA ring
+    //     slack (lo = max(prev_lo, pos + 15 - ring)) rather than collapsing floor to pos via note_load().
+    {
+        SwaChat c(swa_opts(/*park_mib=*/64, /*park_slots=*/4));
+        const std::vector<int32_t> shared = text(9995, 3362);
+        const std::vector<int32_t> room_a = shared + text(9996, 278);   // len = 3640, lo = 2104, floor = 2616
+        const std::vector<int32_t> room_b = shared + text(9997, 300);   // lcp = 3362
+        const std::vector<int32_t> draft15 = text(9998, 15);
+
+        check(c.ask(room_a) == 0, "swa-14: initial Room A prefill len=3640");
+        check(c.engine.live_ring_lo() == 2104 && c.engine.live_trim_floor() == 2616,
+              "swa-14: pre-burst lo=2104, floor=2616");
+
+        c.engine.burst_window_and_keep(draft15.data(), /*burst_n=*/15, /*keep_n=*/4);
+        c.kept.read(draft15.data(), 4);
+        check(c.engine.pos() == 3644, "swa-14: burst_keep(4) advanced pos to 3644");
+        check(c.engine.live_ring_lo() == 2119 && c.engine.live_trim_floor() == 2631,
+              "swa-14: restore_extra_only preserved unoverwritten slack (lo=2119, floor=2631, NOT 3640)");
+        std::vector<int32_t> full_a = room_a;
+        full_a.insert(full_a.end(), draft15.begin(), draft15.begin() + 4);
+        check(c.engine.verify_bit_exact(full_a), "swa-14: post-burst_keep state is bit-exact");
+
+        // Unsafe rewind below 2631 (needs ring row 2118 overwritten by rejected draft token #14) must be refused.
+        std::vector<int32_t> unsafe_q(room_a.begin(), room_a.begin() + 2630);
+        unsafe_q = unsafe_q + text(9999, 64);
+        check(c.kept.max_reach(unsafe_q) == 2048, "swa-14: unsafe rewind 2630 < floor 2631 safely refused");
+
+        // Exact floor 2631 is reachable, and Room B (lcp=3362) live-trims bit-exact!
+        std::vector<int32_t> exact_floor_q(room_a.begin(), room_a.begin() + 2631);
+        exact_floor_q = exact_floor_q + text(9994, 64);
+        check(c.kept.max_reach(exact_floor_q) == 2631, "swa-14: exact floor 2631 remains reachable");
+        const int64_t rewinds_before = c.engine.live_rewind_calls;
+        check(c.ask(room_b) == 3362, "swa-14: Room B resumed bit-exact at 3362 after rejected burst drafts");
+        check(c.engine.live_rewind_calls == rewinds_before + 1, "swa-14: Room B used live-ring rewind");
+    }
+}
+
 int main() {
     spill();
     spill_read_pin_releases_heap();
@@ -11681,6 +13742,9 @@ int main() {
     ephemeral_does_not_demote_reused_real_conversation();
     ephemeral_resume_non_evicting_cases();
     disk_restored_ephemeral_drops_without_eviction();
+    test_stateless_kv_prefix_trim();
+    evict_for_kv_growth_cases();
+    test_swa_live_ring_trim();
     std::printf("conversations_test: %d checks passed\n", checks);
     return 0;
 }

@@ -69,6 +69,7 @@ public:
     size_t allocations() const { return dev_allocs_.size(); }
     int64_t covered() const { return kv_rows_; }
     size_t headroom() { return metal_host_headroom(); }
+    bool pending_free_active() const { return metal_pending_free_.has_pending(); }
     size_t host_reserve() const { return metal_host_reserve(); }
     size_t small_cap() const { return metal_small_ram_cap(); }
     bool test_predict_partial_cache() const { return metal_predict_partial_cache(); }
@@ -5750,6 +5751,242 @@ int main() {
                 require(st.mind_at(105000, /*allow_grow=*/false, /*mid_gen=*/false) && st.resizes == 1 &&
                             st.resized_to == severe_cap_cache,
                         "8c: > 256 MiB sustained swapout window must escalate to severe -2 GiB trim");
+            }
+            {
+                // 9. Balanced Metal KV growth host_reclaim_hook_ & wired/pageable pending-free integration.
+                constexpr uint64_t kMiB = uint64_t(1) << 20;
+                constexpr uint64_t kGiB = uint64_t(1) << 30;
+                constexpr uint64_t total_16g = 16 * kGiB;
+                constexpr size_t kPeak8192 = size_t(80) << 10; // 8192*8 + 4096*4 = 80 KiB
+
+                // 9a. Ample headroom: hook must NEVER be invoked.
+                {
+                    MemoryEngine ample;
+                    ample.total_ram = total_16g;
+                    ample.mock_metal_used = 2 * kGiB;
+                    ample.host = 6 * kGiB;
+                    ample.small_host = 6 * kGiB;
+                    ample.mock_vm_stats = {3 * kGiB, 1 * kGiB, 6 * kGiB, 0, true, 1, 0};
+                    int calls = 0;
+                    ample.set_host_reclaim_hook([&](size_t) -> size_t {
+                        ++calls;
+                        return size_t(1) << 30;
+                    });
+                    ample.grow(4097);
+                    require(ample.covered() == 8192 && calls == 0 && !ample.pending_free_active(),
+                            "9a: ample headroom must not invoke host_reclaim_hook_");
+                }
+
+                // 9b. Dense model (exp_ == nullptr) with clamped-zero avail < host_reserve (1536 MiB)
+                //     and 100% lagging XNU VM counters: hook receives FULL unclamped deficit (below_res + peak),
+                //     pageable pending-free recovers headroom cleanly, and metal_pending_free_ resets on exit.
+                {
+                    MemoryEngine dense;
+                    dense.total_ram = total_16g;
+                    dense.mock_metal_used = 2 * kGiB;
+                    const size_t hres16 = dense.host_reserve(); // 1536 MiB
+                    const size_t below_res = size_t(200) << 10; // 200 KiB below reserve -> room clamped to 0
+                    const uint64_t avail0 = uint64_t(hres16 - below_res);
+                    dense.host = avail0;
+                    dense.small_host = avail0;
+                    // wired (6000) + comp (4800) > 65% of 16 GiB -> stays strictly on file_backed (avail0).
+                    dense.mock_vm_stats = {6000 * kMiB, 4800 * kMiB, avail0, 3000 * kMiB, true, 2, 0};
+
+                    int calls = 0;
+                    size_t seen_need = 0;
+                    dense.set_host_reclaim_hook([&](size_t need) -> size_t {
+                        ++calls;
+                        seen_need = need;
+                        // Simulate 100% lagging XNU counters: dense.host stays unchanged!
+                        return below_res + kPeak8192 + (size_t(16) << 10);
+                    });
+                    dense.grow(4097);
+                    require(calls == 1 && seen_need == below_res + kPeak8192,
+                            "9b: dense model hook must receive full unclamped avail_need across host_reserve");
+                    require(dense.covered() == 8192 && !dense.pending_free_active(),
+                            "9b: dense model KV growth should succeed via pageable pending-free and restore snapshot");
+                }
+
+                // 9c. P0 #1 OOM guard invariant on real metal_cover(): pageable heap free must NEVER reduce
+                //     effective wired_bytes below the 65% (wired + comp) threshold to jump to reclaimable_bytes!
+                {
+                    MemoryEngine guarded;
+                    guarded.total_ram = total_16g;
+                    guarded.mock_metal_used = 2 * kGiB;
+                    // wired (6000) + comp (4800) = 10800 MiB > 65% (10649 MiB); file_backed = 1200 MiB, reclaim = 4500 MiB.
+                    guarded.host = 1200 * kMiB;
+                    guarded.small_host = 1200 * kMiB;
+                    guarded.mock_vm_stats = {6000 * kMiB, 4800 * kMiB, 4500 * kMiB, 2000 * kMiB, true, 2, 0};
+                    int calls = 0;
+                    guarded.set_host_reclaim_hook([&](size_t) -> size_t {
+                        ++calls;
+                        // Free 200 MiB pageable heap: 1200 + 200 = 1400 MiB < 1536 MiB reserve (still short!).
+                        // If pageable free wrongly lowered wired_bytes, 5800 + 4800 = 10600 <= 10649 would jump to 4700 MiB!
+                        return size_t(200) * kMiB;
+                    });
+                    bool threw_kvfull = false;
+                    try {
+                        guarded.grow(4097);
+                    } catch (const strata::poly::KvFull&) {
+                        threw_kvfull = true;
+                    }
+                    require(calls == 1 && threw_kvfull && guarded.covered() == 4096 && !guarded.pending_free_active(),
+                            "9c: pageable free must not disengage 65% wired+compressor OOM guard in metal_cover()");
+                }
+
+                // 9d. Process-local cap_room-only bottleneck: host_reclaim_hook_ must NOT be called.
+                {
+                    MemoryEngine cap_only;
+                    cap_only.total_ram = total_16g;
+                    const size_t cap16 = cap_only.small_cap();
+                    cap_only.mock_metal_used = cap16 - (size_t(16) << 10); // cap_room = 16 KiB < 80 KiB peak
+                    cap_only.host = 8 * kGiB;
+                    cap_only.small_host = 8 * kGiB;
+                    cap_only.mock_vm_stats = {3 * kGiB, 1 * kGiB, 8 * kGiB, 0, true, 1, 0};
+                    int calls = 0;
+                    cap_only.set_host_reclaim_hook([&](size_t) -> size_t {
+                        ++calls;
+                        return size_t(512) * kMiB;
+                    });
+                    bool threw_kvfull = false;
+                    try {
+                        cap_only.grow(4097);
+                    } catch (const strata::poly::KvFull&) {
+                        threw_kvfull = true;
+                    }
+                    require(calls == 0 && threw_kvfull && cap_only.covered() == 4096,
+                            "9d: cap_room-only shortfall must not invoke host_reclaim_hook_");
+                }
+
+                // 9e. Hook clearing via set_host_reclaim_hook({}): previous callback is no longer invoked.
+                {
+                    MemoryEngine cleared;
+                    cleared.total_ram = total_16g;
+                    cleared.mock_metal_used = 2 * kGiB;
+                    cleared.host = 1000 * kMiB;
+                    cleared.small_host = 1000 * kMiB;
+                    cleared.mock_vm_stats = {6000 * kMiB, 4800 * kMiB, 1000 * kMiB, 2000 * kMiB, true, 2, 0};
+                    int calls = 0;
+                    cleared.set_host_reclaim_hook([&](size_t) -> size_t {
+                        ++calls;
+                        return size_t(1) << 30;
+                    });
+                    cleared.set_host_reclaim_hook({});
+                    bool threw_kvfull = false;
+                    try {
+                        cleared.grow(4097);
+                    } catch (const strata::poly::KvFull&) {
+                        threw_kvfull = true;
+                    }
+                    require(calls == 0 && threw_kvfull && cleared.covered() == 4096,
+                            "9e: cleared host_reclaim_hook_ must not be called");
+                }
+
+                // 9f. MoE Step 1 wired shrink with 100% lagging XNU VM counters credits wired pending-free
+                //     so KV growth succeeds without needlessly invoking host_reclaim_hook_.
+                {
+                    MemoryEngine moe_lag;
+                    moe_lag.total_ram = total_16g;
+                    moe_lag.attach_mock_exp(1024 * kMiB);
+                    moe_lag.mock_metal_used = 2 * kGiB;
+                    const size_t hres16 = moe_lag.host_reserve(); // 1536 MiB
+                    moe_lag.host = hres16 + (size_t(16) << 10);   // room = 16 KiB < 80 KiB peak
+                    moe_lag.small_host = moe_lag.host;
+                    moe_lag.mock_vm_stats = {5000 * kMiB, 2000 * kMiB, hres16 + (size_t(16) << 10), 1000 * kMiB,
+                                             true, 1, 0};
+                    // Resize shrinks metal_cache_bytes_ by 512 MiB, while host & mock_vm_stats lag completely!
+                    moe_lag.on_resize = [&](size_t) {};
+                    int hook_calls = 0;
+                    moe_lag.set_host_reclaim_hook([&](size_t) -> size_t {
+                        ++hook_calls;
+                        return size_t(512) * kMiB;
+                    });
+                    moe_lag.grow(4097);
+                    require(moe_lag.resizes == 1 && moe_lag.resized_to == 512 * kMiB && moe_lag.covered() == 8192,
+                            "9f: MoE Step 1 wired shrink under lagging XNU counters should grow KV via wired pending-free");
+                    require(hook_calls == 0 && !moe_lag.pending_free_active(),
+                            "9f: MoE Step 1 wired shrink satisfying peak must not needlessly invoke host_reclaim_hook_");
+                }
+
+                // 9g. MoE wired shrink + residual deficit falling through to host_reclaim_hook_:
+                //     wired pending-free credit (256 MiB) stays active while computing the residual host reclaim
+                //     target (244 MiB + peak, NOT 500 MiB + peak) and composes with pageable free without double-count.
+                {
+                    MemoryEngine fused;
+                    fused.total_ram = total_16g;
+                    fused.attach_mock_exp(256 * kMiB);
+                    fused.mock_metal_used = 2 * kGiB;
+                    const size_t hres16 = fused.host_reserve(); // 1536 MiB
+                    const size_t below_res = size_t(500) * kMiB;
+                    const uint64_t avail0 = uint64_t(hres16 - below_res); // 1036 MiB
+                    fused.host = avail0;
+                    fused.small_host = avail0;
+                    // wired (6200) - 256 + comp (4800) = 10744 MiB > 65% (10649 MiB) -> stays strictly on file_backed.
+                    fused.mock_vm_stats = {6200 * kMiB, 4800 * kMiB, avail0, 3000 * kMiB, true, 2, 0};
+                    int hook_calls = 0;
+                    size_t seen_need = 0;
+                    const size_t expected_residual = (below_res - size_t(256) * kMiB) + kPeak8192;
+                    fused.set_host_reclaim_hook([&](size_t need) -> size_t {
+                        ++hook_calls;
+                        seen_need = need;
+                        return expected_residual + (size_t(16) << 10);
+                    });
+                    fused.grow(4097);
+                    require(fused.cache_bytes() == 0 && fused.covered() == 8192,
+                            "9g: MoE shrink + residual host reclaim should compose wired+pageable pending-free and grow KV");
+                    require(hook_calls == 1 && seen_need == expected_residual,
+                            "9g: host_reclaim_hook_ must receive exact residual deficit after wired shrink credit");
+                    require(!fused.pending_free_active(),
+                            "9g: nested wired+pageable MetalPendingFreeGuard must restore metal_pending_free_");
+                }
+
+                // 9h. Frozen experts (`exp_ && freeze_experts_`): host_reclaim_hook_ rescues KV growth without
+                //     touching experts when it covers the deficit, and preserves the frozen-experts KvFull when not.
+                {
+                    MemoryEngine frozen_ok;
+                    frozen_ok.total_ram = total_16g;
+                    frozen_ok.attach_mock_exp(512 * kMiB);
+                    frozen_ok.freeze_policy();
+                    frozen_ok.mock_metal_used = 2 * kGiB;
+                    const size_t hres16 = frozen_ok.host_reserve();
+                    const size_t below_res = size_t(200) << 10;
+                    const uint64_t avail0 = uint64_t(hres16 - below_res);
+                    frozen_ok.host = avail0;
+                    frozen_ok.small_host = avail0;
+                    frozen_ok.mock_vm_stats = {6000 * kMiB, 4800 * kMiB, avail0, 3000 * kMiB, true, 2, 0};
+                    int calls = 0;
+                    frozen_ok.set_host_reclaim_hook([&](size_t need) -> size_t {
+                        ++calls;
+                        return need + (size_t(16) << 10);
+                    });
+                    frozen_ok.grow(4097);
+                    require(calls == 1 && frozen_ok.resizes == 0 && frozen_ok.cache_bytes() == 512 * kMiB &&
+                                frozen_ok.covered() == 8192 && !frozen_ok.pending_free_active(),
+                            "9h: frozen experts with sufficient host reclaim must grow KV without shrinking experts");
+
+                    MemoryEngine frozen_oom;
+                    frozen_oom.total_ram = total_16g;
+                    frozen_oom.attach_mock_exp(512 * kMiB);
+                    frozen_oom.freeze_policy();
+                    frozen_oom.mock_metal_used = 2 * kGiB;
+                    frozen_oom.host = avail0;
+                    frozen_oom.small_host = avail0;
+                    frozen_oom.mock_vm_stats = {6000 * kMiB, 4800 * kMiB, avail0, 3000 * kMiB, true, 2, 0};
+                    int oom_calls = 0;
+                    frozen_oom.set_host_reclaim_hook([&](size_t) -> size_t {
+                        ++oom_calls;
+                        return 0;
+                    });
+                    std::string err;
+                    try {
+                        frozen_oom.grow(4097);
+                    } catch (const strata::poly::KvFull& e) {
+                        err = e.what();
+                    }
+                    require(oom_calls == 1 && frozen_oom.resizes == 0 && frozen_oom.covered() == 4096 &&
+                                err.find("frozen experts") != std::string::npos && !frozen_oom.pending_free_active(),
+                            "9h: frozen experts with insufficient host reclaim must preserve frozen-experts KvFull error");
+                }
             }
         }
         std::puts("Metal KV growth, rollback, graphs, sequences and memory reserve: OK");

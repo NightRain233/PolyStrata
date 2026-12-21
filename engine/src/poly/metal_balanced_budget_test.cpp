@@ -531,6 +531,238 @@ void test_max_cache_bytes_clamps_grow_and_shrink() {
     CHECK(std::strcmp(shrunk.reason, "shrink-max-vram") == 0);
 }
 
+void test_pending_free_snapshot_composition_and_host_reclaim() {
+    constexpr uint64_t total_16g = 16 * GiB;
+    const size_t hres16 = metal_host_reserve_for_ram_calc(total_16g);
+    CHECK(hres16 == size_t(1536) * MiB);
+
+    // 1. Fresh pageable snapshot composition when no outer pending free is active.
+    const MetalVmSample pre_vm{5500 * MiB, 5100 * MiB, 1600 * MiB, 3000 * MiB, true, kMetalVmPressureWarn, 0};
+    const MetalPendingFreeSnapshot empty{};
+    CHECK(!metal_compose_pending_free_snapshot(empty, 0, 0, 1600 * MiB, pre_vm).has_pending());
+
+    const MetalPendingFreeSnapshot host_snap =
+        metal_compose_pending_free_snapshot(empty, /*wired=*/0, /*pageable=*/size_t(400) * MiB, 1600 * MiB, pre_vm);
+    CHECK(host_snap.freed_bytes == 0 && host_snap.pageable_freed_bytes == size_t(400) * MiB && host_snap.has_pending());
+    CHECK(host_snap.pre_file_backed.has_value() && *host_snap.pre_file_backed == 1600 * MiB);
+    CHECK(host_snap.pre_vm.wired_bytes == pre_vm.wired_bytes &&
+          host_snap.pre_vm.reclaimable_bytes == pre_vm.reclaimable_bytes);
+
+    // 2. Dense-model 16 GiB KV growth headroom recovery (pageable frees ONLY):
+    //    wired (5600) + comp (5200) = 10800 MiB > 65% of 16 GiB (10649 MiB) -> falls back to file_backed = 1600 MiB.
+    const MetalVmSample tight_vm{5600 * MiB, 5200 * MiB, 1600 * MiB, 3000 * MiB, true, kMetalVmPressureWarn, 0};
+    const auto avail_before = metal_small_ram_avail_from_vm_calc(
+        1600 * MiB, total_16g, tight_vm.wired_bytes, tight_vm.reclaimable_bytes,
+        tight_vm.compressor_bytes, tight_vm.swap_used_bytes, tight_vm.pressure_level);
+    CHECK(avail_before.has_value() && *avail_before == 1600 * MiB);
+    const size_t room_before = size_t(*avail_before - hres16);
+    CHECK(room_before == size_t(64) * MiB);
+
+    const size_t peak = size_t(400) * MiB;
+    const MetalPendingFreeSnapshot reclaim_snap =
+        metal_compose_pending_free_snapshot(empty, /*wired=*/0, /*pageable=*/size_t(400) * MiB, 1600 * MiB, tight_vm);
+
+    // 2a. XNU VM counters completely lag -> full 400 MiB pageable credited onto file_backed -> 2000 MiB (room 464 MiB).
+    const auto avail_lag = metal_avail_with_pending_free_calc(
+        1600 * MiB, total_16g, total_16g, tight_vm, /*use_small_ram_vm=*/true, reclaim_snap);
+    CHECK(avail_lag.has_value() && *avail_lag == 2000 * MiB);
+    CHECK(size_t(*avail_lag - hres16) == size_t(464) * MiB && size_t(*avail_lag - hres16) >= peak);
+
+    // 2b. XNU partially reflected 250 MiB in file_backed -> unreturned = 150 MiB -> exact 2000 MiB (no double-count).
+    const MetalVmSample partial_vm{5600 * MiB, 5200 * MiB, 1850 * MiB, 3000 * MiB, true, kMetalVmPressureWarn, 0};
+    const MetalUnreclaimedFree split_partial = metal_unreclaimed_free_split_calc(reclaim_snap, 1850 * MiB, partial_vm);
+    CHECK(split_partial.wired_bytes == 0 && split_partial.pageable_bytes == 150 * MiB);
+    const auto avail_partial = metal_avail_with_pending_free_calc(
+        1850 * MiB, total_16g, total_16g, partial_vm, /*use_small_ram_vm=*/true, reclaim_snap);
+    CHECK(avail_partial.has_value() && *avail_partial == 2000 * MiB);
+
+    // 2c. XNU fully reflected all 400 MiB -> unreturned = 0 -> exact 2000 MiB (no double-count).
+    const MetalVmSample done_vm{5600 * MiB, 5200 * MiB, 2000 * MiB, 3000 * MiB, true, kMetalVmPressureWarn, 0};
+    CHECK(metal_unreclaimed_free_bytes_calc(reclaim_snap, 2000 * MiB, done_vm) == 0);
+    const auto avail_done = metal_avail_with_pending_free_calc(
+        2000 * MiB, total_16g, total_16g, done_vm, /*use_small_ram_vm=*/true, reclaim_snap);
+    CHECK(avail_done.has_value() && *avail_done == 2000 * MiB);
+
+    // 2d. Insufficient host reclaim (100 MiB freed for 336 MiB deficit) stays below peak (still fails with KvFull).
+    const MetalPendingFreeSnapshot small_snap =
+        metal_compose_pending_free_snapshot(empty, /*wired=*/0, /*pageable=*/size_t(100) * MiB, 1600 * MiB, tight_vm);
+    const auto avail_short = metal_avail_with_pending_free_calc(
+        1600 * MiB, total_16g, total_16g, tight_vm, /*use_small_ram_vm=*/true, small_snap);
+    CHECK(avail_short.has_value() && size_t(*avail_short - hres16) == size_t(164) * MiB &&
+          size_t(*avail_short - hres16) < peak);
+
+    // 2e. CRITICAL OOM GUARD INVARIANT: pageable heap frees MUST NEVER lower effective wired_bytes or
+    //     disengage the 65% (wired + compressor) or 55% (wired) hard guards to jump to reclaimable_bytes!
+    {
+        // Counterexample 1: wired=6000 MiB, comp=4800 MiB (10800 > 65% = 10649 MiB), file_backed=1200, reclaim=4500.
+        // Freeing 200 MiB pageable heap MUST yield 1400 MiB (file_backed + 200), NEVER 4700 MiB!
+        const MetalVmSample guard65_vm{6000 * MiB, 4800 * MiB, 4500 * MiB, 2000 * MiB, true, kMetalVmPressureWarn, 0};
+        const MetalPendingFreeSnapshot pag200 =
+            metal_compose_pending_free_snapshot(empty, /*wired=*/0, /*pageable=*/size_t(200) * MiB, 1200 * MiB, guard65_vm);
+        const auto res65 = metal_avail_with_pending_free_calc(
+            1200 * MiB, total_16g, total_16g, guard65_vm, /*use_small_ram_vm=*/true, pag200);
+        CHECK(res65.has_value() && *res65 == 1400 * MiB);
+
+        // Counterexample 2: wired=9100 MiB (> 55% = 9011 MiB), comp=0, file_backed=1200, reclaim=4500.
+        // Freeing 100 MiB pageable heap MUST keep wired > 55% and yield 1300 MiB, NEVER 4600 MiB!
+        const MetalVmSample guard55_vm{9100 * MiB, 0, 4500 * MiB, 1000 * MiB, true, kMetalVmPressureWarn, 0};
+        const MetalPendingFreeSnapshot pag100 =
+            metal_compose_pending_free_snapshot(empty, /*wired=*/0, /*pageable=*/size_t(100) * MiB, 1200 * MiB, guard55_vm);
+        const auto res55 = metal_avail_with_pending_free_calc(
+            1200 * MiB, total_16g, total_16g, guard55_vm, /*use_small_ram_vm=*/true, pag100);
+        CHECK(res55.has_value() && *res55 == 1300 * MiB);
+
+        // Pageable frees also ignore unrelated wired_bytes drops (only reconcile against file_backed/reclaimable).
+        const MetalVmSample wired_dropped_vm{8800 * MiB, 0, 4500 * MiB, 1000 * MiB, true, kMetalVmPressureWarn, 0};
+        const MetalUnreclaimedFree split_wd = metal_unreclaimed_free_split_calc(pag100, 1200 * MiB, wired_dropped_vm);
+        CHECK(split_wd.wired_bytes == 0 && split_wd.pageable_bytes == 100 * MiB);
+    }
+
+    // 3. Nested composition of wired outer free (1000 MiB) + pageable inner free (400 MiB):
+    //    preserves outer baseline, tracks wired and pageable independently, and never double-counts reclamation.
+    {
+        const MetalVmSample outer_vm{7000 * MiB, 4500 * MiB, 1400 * MiB, 2500 * MiB, true, kMetalVmPressureWarn, 0};
+        const MetalPendingFreeSnapshot outer{size_t(1000) * MiB, 1400 * MiB, outer_vm};
+        const MetalVmSample inner_vm{6400 * MiB, 4500 * MiB, 2000 * MiB, 2500 * MiB, true, kMetalVmPressureWarn, 0};
+        const MetalPendingFreeSnapshot composed =
+            metal_compose_pending_free_snapshot(outer, /*wired=*/0, /*pageable=*/size_t(400) * MiB, 2000 * MiB, inner_vm);
+        CHECK(composed.freed_bytes == size_t(1000) * MiB && composed.pageable_freed_bytes == size_t(400) * MiB);
+        CHECK(composed.pre_file_backed.has_value() && *composed.pre_file_backed == 1400 * MiB);
+        CHECK(composed.pre_vm.wired_bytes == outer_vm.wired_bytes &&
+              composed.pre_vm.reclaimable_bytes == outer_vm.reclaimable_bytes);
+        // XNU already reclaimed 600 MiB (wired dropped 600, file_backed & reclaimable rose 600):
+        // wired unreturned = 400 MiB, pageable unreturned = 400 MiB, total = 800 MiB.
+        const MetalUnreclaimedFree sp1 = metal_unreclaimed_free_split_calc(composed, 2000 * MiB, inner_vm);
+        CHECK(sp1.wired_bytes == 400 * MiB && sp1.pageable_bytes == 400 * MiB && sp1.total_bytes() == 800 * MiB);
+
+        // XNU reclaimed 1150 MiB in file_backed/reclaimable (covers all 1000 MiB wired + 150 MiB pageable):
+        // wired unreturned = 0, pageable unreturned = 250 MiB (no double-counting!).
+        const MetalVmSample post_both{6000 * MiB, 4500 * MiB, 2550 * MiB, 2500 * MiB, true, kMetalVmPressureWarn, 0};
+        const MetalUnreclaimedFree sp2 = metal_unreclaimed_free_split_calc(composed, 2550 * MiB, post_both);
+        CHECK(sp2.wired_bytes == 0 && sp2.pageable_bytes == 250 * MiB && sp2.total_bytes() == 250 * MiB);
+    }
+
+    // 4. Saturation on size_t overflow for both wired and pageable fields.
+    const MetalVmSample sat_vm{7000 * MiB, 4500 * MiB, 1400 * MiB, 2500 * MiB, true, kMetalVmPressureWarn, 0};
+    const MetalPendingFreeSnapshot near_max{SIZE_MAX - 10, 1400 * MiB, sat_vm, SIZE_MAX - 5};
+    const MetalPendingFreeSnapshot sat = metal_compose_pending_free_snapshot(near_max, 100, 50, 2000 * MiB, sat_vm);
+    CHECK(sat.freed_bytes == SIZE_MAX && sat.pageable_freed_bytes == SIZE_MAX);
+}
+
+void test_kv_growth_reclaim_plan() {
+    constexpr uint64_t total_16g = 16 * GiB;
+    const size_t hres16 = metal_host_reserve_for_ram_calc(total_16g);
+    CHECK(hres16 == size_t(1536) * MiB);
+
+    // 1. Exact 16 GiB clamped-zero shortfall: avail = 1273 MiB < host_reserve = 1536 MiB (room clamps to 0),
+    //    peak = 306 MiB, parked = 347 MiB + auto_prefix = 249 MiB = 596 MiB.
+    //    Target MUST include the 263 MiB shortfall below host_reserve: 263 + 306 = 569 MiB (NOT clamped 306 MiB!).
+    {
+        const size_t peak = size_t(306) * MiB;
+        const size_t vram_room = size_t(5000) * MiB;
+        const size_t cap_room = size_t(3000) * MiB;
+        const uint64_t avail_before = 1273 * MiB;
+        const MetalKvGrowthReclaimPlan plan =
+            metal_kv_growth_reclaim_plan(peak, vram_room, avail_before, hres16, cap_room);
+        CHECK(plan.host_cache_target == size_t(569) * MiB);
+        CHECK(plan.metal_or_cap_need == 0);
+        CHECK(plan.engine_scratch_target == size_t(569) * MiB);
+
+        // Parked alone (347 MiB) is < 569 MiB, so Conversations continues into Stage 2 auto-prefixes (+249 MiB = 596 MiB).
+        CHECK(size_t(347) * MiB < plan.host_cache_target);
+        const size_t host_cache_freed = size_t(347 + 249) * MiB; // 596 MiB
+        CHECK(host_cache_freed >= plan.host_cache_target);
+        CHECK(plan.scratch_target_after_host_cache(host_cache_freed) == 0);
+
+        // Pending-free headroom recovery under lagging XNU counters: 1273 + 596 = 1869 -> room = 333 MiB >= 306 MiB!
+        const MetalVmSample lag_vm{5800 * MiB, 5100 * MiB, avail_before, 3000 * MiB, true, kMetalVmPressureWarn, 0};
+        const MetalPendingFreeSnapshot snap = metal_compose_pending_free_snapshot(
+            MetalPendingFreeSnapshot{}, /*wired=*/0, /*pageable=*/host_cache_freed, avail_before, lag_vm);
+        const auto avail_after = metal_avail_with_pending_free_calc(
+            avail_before, total_16g, total_16g, lag_vm, /*use_small_ram_vm=*/true, snap);
+        CHECK(avail_after.has_value() && *avail_after == 1869 * MiB);
+        const size_t room_after = size_t(*avail_after - hres16);
+        CHECK(room_after == size_t(333) * MiB && room_after >= peak);
+    }
+
+    // 2. Process-local <= 24 GiB cap (`cap_room`) ONLY bottleneck:
+    //    vram_room and avail have ample headroom -> host_cache_target MUST be 0 (do NOT evict parked conversations!),
+    //    while engine_scratch_target / scratch_target_after_host_cache(0) asks shrink_host_ram for cap_need.
+    {
+        const size_t peak = size_t(400) * MiB;
+        const MetalKvGrowthReclaimPlan plan = metal_kv_growth_reclaim_plan(
+            peak, /*vram_room=*/size_t(5000) * MiB, /*avail_opt=*/4000 * MiB, hres16, /*cap_room=*/size_t(200) * MiB);
+        CHECK(plan.host_cache_target == 0);
+        CHECK(plan.metal_or_cap_need == size_t(200) * MiB);
+        CHECK(plan.engine_scratch_target == size_t(200) * MiB);
+        CHECK(plan.scratch_target_after_host_cache(0) == size_t(200) * MiB);
+    }
+
+    // 3. Metal-only VRAM (`vram_room`) bottleneck: Conversations holds C++ heap (zero MTLBuffers),
+    //    so host_cache_target MUST be 0 and scratch_target_after_host_cache(0) MUST equal vram_need!
+    {
+        const size_t peak = size_t(400) * MiB;
+        const MetalKvGrowthReclaimPlan plan = metal_kv_growth_reclaim_plan(
+            peak, /*vram_room=*/size_t(200) * MiB, /*avail_opt=*/4000 * MiB, hres16, /*cap_room=*/size_t(3000) * MiB);
+        CHECK(plan.host_cache_target == 0);
+        CHECK(plan.metal_or_cap_need == size_t(200) * MiB);
+        CHECK(plan.engine_scratch_target == size_t(200) * MiB);
+        CHECK(plan.scratch_target_after_host_cache(0) == size_t(200) * MiB);
+    }
+
+    // 4. Combined avail_need + metal_or_cap_need bottlenecks:
+    //    External conversation eviction reduces avail_need, NOT vram_need or cap_need.
+    {
+        // 4a: avail_need (100 MiB) < cap_need (200 MiB); freeing 150 MiB of parked convs clears avail_need,
+        //     yet shrink_host_ram MUST still be asked for the full 200 MiB cap_need!
+        const size_t peak = size_t(400) * MiB;
+        const uint64_t avail = uint64_t(hres16) + uint64_t(300) * MiB; // avail_need = 100 MiB
+        const MetalKvGrowthReclaimPlan p1 = metal_kv_growth_reclaim_plan(
+            peak, /*vram_room=*/size_t(5000) * MiB, avail, hres16, /*cap_room=*/size_t(200) * MiB);
+        CHECK(p1.host_cache_target == size_t(100) * MiB);
+        CHECK(p1.metal_or_cap_need == size_t(200) * MiB);
+        CHECK(p1.engine_scratch_target == size_t(200) * MiB);
+        CHECK(p1.scratch_target_after_host_cache(size_t(150) * MiB) == size_t(200) * MiB);
+
+        // 4b: avail_need (100 MiB) < vram_need (200 MiB); freeing 150 MiB of parked convs clears avail_need,
+        //     yet shrink_host_ram MUST still be asked for the full 200 MiB vram_need!
+        const MetalKvGrowthReclaimPlan p_vr = metal_kv_growth_reclaim_plan(
+            peak, /*vram_room=*/size_t(200) * MiB, avail, hres16, /*cap_room=*/size_t(3000) * MiB);
+        CHECK(p_vr.host_cache_target == size_t(100) * MiB);
+        CHECK(p_vr.metal_or_cap_need == size_t(200) * MiB);
+        CHECK(p_vr.scratch_target_after_host_cache(size_t(150) * MiB) == size_t(200) * MiB);
+
+        // 4c: avail_need (300 MiB) > cap_need (200 MiB); freeing 50 MiB of parked convs leaves rem_host = 250 MiB,
+        //     so shrink_host_ram is asked for max(250, 200) = 250 MiB.
+        const uint64_t avail2 = uint64_t(hres16) + uint64_t(100) * MiB; // avail_need = 300 MiB
+        const MetalKvGrowthReclaimPlan p2 = metal_kv_growth_reclaim_plan(
+            peak, /*vram_room=*/size_t(5000) * MiB, avail2, hres16, /*cap_room=*/size_t(200) * MiB);
+        CHECK(p2.host_cache_target == size_t(300) * MiB);
+        CHECK(p2.metal_or_cap_need == size_t(200) * MiB);
+        CHECK(p2.engine_scratch_target == size_t(300) * MiB);
+        CHECK(p2.scratch_target_after_host_cache(size_t(50) * MiB) == size_t(250) * MiB);
+    }
+
+    // 5. Host availability unavailable (std::nullopt): vram_need goes only to engine scratch, not host cache.
+    {
+        const MetalKvGrowthReclaimPlan p_vram = metal_kv_growth_reclaim_plan(
+            size_t(400) * MiB, /*vram_room=*/size_t(150) * MiB, std::nullopt, hres16, SIZE_MAX);
+        CHECK(p_vram.host_cache_target == 0 && p_vram.metal_or_cap_need == size_t(250) * MiB &&
+              p_vram.engine_scratch_target == size_t(250) * MiB);
+
+        const MetalKvGrowthReclaimPlan p_ok = metal_kv_growth_reclaim_plan(
+            size_t(400) * MiB, /*vram_room=*/size_t(500) * MiB, std::nullopt, hres16, SIZE_MAX);
+        CHECK(p_ok.host_cache_target == 0 && p_ok.metal_or_cap_need == 0 && p_ok.engine_scratch_target == 0);
+    }
+
+    // 6. No deficit anywhere: all targets 0.
+    {
+        const MetalKvGrowthReclaimPlan p_none = metal_kv_growth_reclaim_plan(
+            size_t(306) * MiB, size_t(5000) * MiB, 2000 * MiB, hres16, size_t(3000) * MiB);
+        CHECK(p_none.host_cache_target == 0 && p_none.metal_or_cap_need == 0 && p_none.engine_scratch_target == 0);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -543,6 +775,8 @@ int main() {
     test_grow_shrink_cooldown_and_oom_invariants();
     test_mid_gen_vs_request_boundary_separation();
     test_max_cache_bytes_clamps_grow_and_shrink();
+    test_pending_free_snapshot_composition_and_host_reclaim();
+    test_kv_growth_reclaim_plan();
     std::printf("poly_metal_balanced_budget_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

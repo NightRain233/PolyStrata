@@ -1793,6 +1793,165 @@ def configured_decode_cap(cfg: dict) -> tuple[int | str | None, int | None]:
 _GRAMMAR_KEYS = (
     GRAMMAR_KEY, GRAMMAR_TRIG_KEY, GRAMMAR_BAN_KEY, GRAMMAR_SPEC_KEY, GRAMMAR_TOOL_KEY, GRAMMAR_REPLAY_KEY,
 )
+THINK_BUDGET_KEY = "_strata_think_budget"
+_THINK_BUDGET_INT32_MAX = 2_147_483_647
+
+
+def native_think_budget_enabled() -> bool:
+    """Opt-in switch for engine-native soft/hard thinking budget (default off)."""
+    raw = os.environ.get("STRATA_NATIVE_THINK_BUDGET", "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
+def _kmp_lps(pat: tuple[int, ...]) -> list[int]:
+    lps = [0] * len(pat)
+    length = 0
+    for i in range(1, len(pat)):
+        while length > 0 and pat[i] != pat[length]:
+            length = lps[length - 1]
+        if pat[i] == pat[length]:
+            length += 1
+        lps[i] = length
+    return lps
+
+
+def _kmp_step(pat: tuple[int, ...], lps: list[int], matched: int, tok: int) -> int:
+    if not pat:
+        return 0
+    if matched >= len(pat):
+        matched = len(pat) - 1
+    while matched > 0 and tok != pat[matched]:
+        matched = lps[matched - 1]
+    if tok == pat[matched]:
+        matched += 1
+    return matched
+
+
+def _advance_think_budget_cfg(cfg: dict | None, emitted: list[int]) -> dict | None:
+    """Project a pass's native think_budget config onto a continuation leg after `emitted` tokens.
+    Mirrors engine `ThinkBudgetState` 1-to-1: preserves original `budget` + `elapsed` (zero soft_start drift),
+    exact KMP `end_match`, exact reply-start prefix `open_match`, and remaining `inject_ids` suffix."""
+    if not isinstance(cfg, dict):
+        return None
+    if not emitted:
+        return cfg
+    budget = cfg.get("budget")
+    end_ids = tuple(cfg.get("end_ids") or ())
+    inject_ids = tuple(cfg.get("inject_ids") or ())
+    open_ids = tuple(cfg.get("open_ids") or ())
+    initially_open = bool(cfg.get("initially_open", True))
+    if isinstance(budget, bool) or not isinstance(budget, int) or budget < 0 or not end_ids:
+        return None
+    budget = min(int(budget), _THINK_BUDGET_INT32_MAX)
+    active_inj = inject_ids if inject_ids else end_ids
+    end_lps = _kmp_lps(end_ids)
+
+    init_elapsed = min(max(0, int(cfg.get("elapsed") or 0)), _THINK_BUDGET_INT32_MAX)
+    init_end_m = min(max(0, int(cfg.get("end_match") or 0)), len(end_ids) - 1) if len(end_ids) > 1 else 0
+    init_open_m = max(0, int(cfg.get("open_match") or 0))
+
+    in_think = False
+    injecting = False
+    inject_idx = 0
+    think_tokens = 0
+    open_match = 0
+    end_match = 0
+    done_think = False
+
+    def enter_injecting() -> None:
+        nonlocal injecting, inject_idx, in_think, done_think, end_match
+        injecting = True
+        if not inject_ids:
+            inject_idx = end_match
+        elif end_match > 0 and end_match <= len(inject_ids) and end_ids[:end_match] == inject_ids[:end_match]:
+            inject_idx = end_match
+        else:
+            inject_idx = 0
+        if inject_idx >= len(active_inj):
+            injecting = False
+            in_think = False
+            done_think = True
+            end_match = 0
+
+    if initially_open:
+        in_think = True
+        think_tokens = init_elapsed
+        end_match = init_end_m
+        if think_tokens >= budget:
+            enter_injecting()
+    elif not open_ids:
+        done_think = True
+    elif init_open_m >= len(open_ids):
+        in_think = True
+        think_tokens = init_elapsed
+        end_match = init_end_m
+        if think_tokens >= budget:
+            enter_injecting()
+    else:
+        open_match = init_open_m
+
+    for tok in emitted:
+        if done_think:
+            return None
+        if injecting:
+            inject_idx += 1
+            if inject_idx >= len(active_inj):
+                return None
+            continue
+        if not in_think:
+            if open_match < len(open_ids) and tok == open_ids[open_match]:
+                open_match += 1
+                if open_match == len(open_ids):
+                    in_think = True
+                    think_tokens = 0
+                    open_match = 0
+                    end_match = 0
+                    if budget == 0:
+                        enter_injecting()
+            else:
+                return None
+            continue
+        end_match = _kmp_step(end_ids, end_lps, end_match, tok)
+        if end_match == len(end_ids):
+            return None
+        if think_tokens < _THINK_BUDGET_INT32_MAX:
+            think_tokens += 1
+        if think_tokens >= budget:
+            enter_injecting()
+    if done_think:
+        return None
+    if injecting:
+        rem_inj = active_inj[inject_idx:]
+        if not rem_inj:
+            return None
+        return {
+            **cfg,
+            "budget": 0,
+            "end_ids": end_ids,
+            "inject_ids": rem_inj if rem_inj != end_ids else (),
+            "open_ids": (),
+            "initially_open": True,
+            "elapsed": 0,
+            "end_match": 0,
+            "open_match": 0,
+        }
+    if in_think:
+        return {
+            **cfg,
+            "budget": budget,
+            "open_ids": (),
+            "initially_open": True,
+            "elapsed": think_tokens,
+            "end_match": end_match,
+            "open_match": 0,
+        }
+    return {
+        **cfg,
+        "initially_open": False,
+        "elapsed": 0,
+        "end_match": 0,
+        "open_match": open_match,
+    }
 
 
 class StrataEngine:
@@ -1908,6 +2067,7 @@ class StrataEngine:
         self._compiled_grammars_gen = -1
         self.__dict__.setdefault("_grammar_stop_ids", ())
         self.__dict__.setdefault("_grammar_lock", threading.Lock())
+        self.__dict__.setdefault("_recent_seqs", collections.deque(maxlen=self.RECENT_SEQ_MAX))
         try:                            # a ready-made engine's BUILD.json says its version
             start_info["version"] = json.loads((Path(exe).parent / "BUILD.json").read_text()).get("version")
         except (OSError, ValueError):
@@ -1986,6 +2146,8 @@ class StrataEngine:
                 self.can_stop = "stop" in f[2:]
                 self.can_hold = "hold" in f[2:]
                 self.can_hold_batch = "holdb" in f[2:]
+                if "think_budget=1" in f[2:]:
+                    start_info["think_budget"] = 1
                 break
         loading.set()
         if self.max_context <= 0:
@@ -2090,6 +2252,7 @@ class StrataEngine:
             with self.slot_cv:
                 self.cvec_gate.clear()
                 self.slot_cv.notify_all()
+        self._clear_recent_seqs(reset_cvec=True)
         self.lines: queue.Queue = queue.Queue()
         # --batch: concurrent requests in the engine's batch slots (see generate_batched).  The engine says how many
         # it runs (INFO batch_slots=N: it may have fewer than asked, or none, when they do not fit)
@@ -2446,7 +2609,7 @@ class StrataEngine:
     # Process-local capability flags must come strictly from the restarted process's own INFO line,
     # never carried forward from a predecessor binary across restart().
     _RESTART_FRESH_INFO_KEYS = frozenset((
-        "ephemeral_prefill", "ephemeral_transactional", "all_cached",
+        "ephemeral_prefill", "ephemeral_transactional", "all_cached", "think_budget",
     ))
 
     @staticmethod
@@ -2475,6 +2638,7 @@ class StrataEngine:
         self.starting = True                     # prepare() answers 503 "starting" meanwhile (#344)
         try:
             self.close()
+            self._clear_recent_seqs(reset_cvec=True)
             for i in range(tries):
                 # #344: not alive until READY - __init__ sets max_context to 0 and blocks until the engine says
                 # READY, and a request that saw alive() in that window skipped load() and failed with "context
@@ -2977,7 +3141,52 @@ class StrataEngine:
                 gr = sampling.get(GRAMMAR_REPLAY_KEY)
                 if isinstance(gr, int) and not isinstance(gr, bool) and gr > 0:
                     keys += f" greplay={gr}"
+            tb = sampling.get(THINK_BUDGET_KEY)
+            if isinstance(tb, dict) and not hy4:
+                keys += StrataEngine._think_budget_wire_keys(tb)
         return keys + StrataEngine.projection_key(sampling) + bias_api.engine_key(sampling.get("logit_bias"))
+
+    @staticmethod
+    def _think_budget_wire_keys(tb: dict) -> str:
+        budget = tb.get("budget")
+        end_ids = tb.get("end_ids")
+        if (isinstance(budget, bool) or not isinstance(budget, int) or budget < 0
+                or not isinstance(end_ids, (list, tuple)) or not end_ids
+                or not all(isinstance(i, int) and not isinstance(i, bool) and 0 <= i <= _THINK_BUDGET_INT32_MAX for i in end_ids)):
+            return ""
+        budget = min(int(budget), _THINK_BUDGET_INT32_MAX)
+        parts = [
+            f" think_budget={budget}",
+            " think_end_ids=" + ",".join(str(i) for i in end_ids),
+        ]
+        inject_ids = tb.get("inject_ids")
+        if (isinstance(inject_ids, (list, tuple)) and inject_ids
+                and tuple(inject_ids) != tuple(end_ids)
+                and all(isinstance(i, int) and not isinstance(i, bool) and 0 <= i <= _THINK_BUDGET_INT32_MAX for i in inject_ids)):
+            parts.append(" think_inject_ids=" + ",".join(str(i) for i in inject_ids))
+        open_ids = tb.get("open_ids")
+        if (isinstance(open_ids, (list, tuple)) and open_ids
+                and all(isinstance(i, int) and not isinstance(i, bool) and 0 <= i <= _THINK_BUDGET_INT32_MAX for i in open_ids)):
+            parts.append(" think_open_ids=" + ",".join(str(i) for i in open_ids))
+        initially_open = tb.get("initially_open", True)
+        if isinstance(initially_open, bool):
+            parts.append(f" think_initially_open={1 if initially_open else 0}")
+        sr = tb.get("soft_ratio")
+        if isinstance(sr, (int, float)) and not isinstance(sr, bool) and math.isfinite(float(sr)):
+            parts.append(f" think_soft_ratio={float(sr):.6g}")
+        sb = tb.get("soft_bias")
+        if isinstance(sb, (int, float)) and not isinstance(sb, bool) and math.isfinite(float(sb)):
+            parts.append(f" think_soft_bias={float(sb):.6g}")
+        elapsed = tb.get("elapsed")
+        if isinstance(elapsed, int) and not isinstance(elapsed, bool) and elapsed > 0:
+            parts.append(f" think_elapsed={min(int(elapsed), _THINK_BUDGET_INT32_MAX)}")
+        end_match = tb.get("end_match")
+        if isinstance(end_match, int) and not isinstance(end_match, bool) and end_match > 0:
+            parts.append(f" think_end_match={min(int(end_match), _THINK_BUDGET_INT32_MAX)}")
+        open_match = tb.get("open_match")
+        if isinstance(open_match, int) and not isinstance(open_match, bool) and open_match > 0:
+            parts.append(f" think_open_match={min(int(open_match), _THINK_BUDGET_INT32_MAX)}")
+        return "".join(parts)
 
     @staticmethod
     def projection_key(sampling: dict) -> str:
@@ -3215,7 +3424,11 @@ class StrataEngine:
                 try:
                     # A client can leave before the first PP/token.  Poll its Event as often as _take_control does;
                     # the ten-second HTTP heartbeat is independent of how promptly STOP reaches the engine.
-                    line = lines_q.get(timeout=0.5)
+                    # During prefill/admit with an active BYIELD probe (`on_quiet`), poll at 50 ms so a newly arrived
+                    # short or cached waiter triggers BYIELD before the current prefill chunk completes even when PP
+                    # lines arrive >= 500 ms apart.
+                    poll_s = 0.05 if (on_quiet is not None and cur_phase != "decode") else 0.5
+                    line = lines_q.get(timeout=poll_s)
                 except queue.Empty:
                     if cancel.is_set() and not stopped:
                         send_stop()
@@ -3430,7 +3643,8 @@ class StrataEngine:
         if self.gen == born and self.alive():
             self._silent(what)
 
-    def _release_slot_when_done(self, slot: int, stream: list[int] | None = None, born: int | None = None, done=None):
+    def _release_slot_when_done(self, slot: int, stream: list[int] | None = None, born: int | None = None, done=None,
+                                prompt_len: int = 0):
         """A slot whose consumer left (a stop token, a stop string, a disconnect): BSTOP it and free it once the engine
         says BDONE (in the background).  `stream`: the prompt and every token of it so far - with the tokens still to
         come before BDONE, all but the last are what the slot holds then (the next turn of its conversation).
@@ -3497,6 +3711,8 @@ class StrataEngine:
                 # lines still to come - the engine is ended instead (a dead engine's slots are free by being gone)
                 self._end_out_of_step(born, "the engine did not end a stopped batch slot (BSTOP) in time")
             held[slot] = tail[:-1] if stream and tail else []
+            if confirmed and held[slot] and prompt_len > 0:
+                self._record_recent_seq(held[slot], prompt_len, born=born)
             with self.slot_cv:
                 busy[slot] = False
                 releasing.discard(slot)
@@ -4012,6 +4228,126 @@ class StrataEngine:
             return self.DECODE_QUANTUM_DEFAULT
         return max(0, int(q))
 
+    RECENT_SEQ_MAX = 8                        # bounded cache of recent KV-resident sequences for waiter unread estimation
+    RECENT_SEQ_MAX_TOKENS = 65536             # cap per stored entry (~<=2 MiB total as int32 arrays)
+    WAIT_EST_MIN_LCP = 128                    # ignore short incidental prefix overlaps
+    WAIT_EST_TAIL_MARGIN = 16                 # tolerate minor assistant-header/template delta on same-room turns
+    WAIT_EST_CHECKPOINT_STEP = 2048           # conservative checkpoint floor for cross-room hits on non-radix engines
+
+    @staticmethod
+    def _lcp_len(a, b) -> int:
+        """Longest common prefix length of two token sequences via O(N) C-level memoryview comparisons."""
+        n = min(len(a), len(b))
+        if n == 0 or a[0] != b[0]:
+            return 0
+        if not isinstance(a, memoryview):
+            a = memoryview(a if isinstance(a, array.array) and a.typecode == "i" else array.array("i", a[:n]))
+        if not isinstance(b, memoryview):
+            b = memoryview(b if isinstance(b, array.array) and b.typecode == "i" else array.array("i", b[:n]))
+        if a[:n] == b[:n]:
+            return n
+        lo, hi = 1, n
+        while lo + 1 < hi:
+            mid = (lo + hi) // 2
+            if a[lo:mid] == b[lo:mid]:
+                lo = mid
+            else:
+                hi = mid
+        return lo
+
+    def _recent_seqs_store(self) -> collections.deque:
+        recent = self.__dict__.get("_recent_seqs")
+        if recent is None:
+            recent = self._recent_seqs = collections.deque(maxlen=self.RECENT_SEQ_MAX)
+        return recent
+
+    def _record_recent_seq(self, seq, prompt_len: int, *, born: int | None = None, proc0=None) -> None:
+        """Record a KV-resident token sequence and its original prompt length for waiter unread estimation."""
+        if not seq or len(seq) < self.WAIT_EST_MIN_LCP or prompt_len <= 0:
+            return
+        capped = array.array("i", seq[:self.RECENT_SEQ_MAX_TOKENS])
+        plen = int(prompt_len)
+        cv = getattr(self, "slot_cv", None)
+        with (cv if cv is not None else contextlib.nullcontext()):
+            if getattr(self, "ended", False):
+                return
+            if born is not None and getattr(self, "gen", None) != born:
+                return
+            if proc0 is not None and getattr(self, "proc", None) is not proc0:
+                return
+            recent = self._recent_seqs_store()
+            capped_mv = memoryview(capped)
+            for idx, (old_seq, _) in enumerate(recent):
+                old_len = len(old_seq)
+                if old_len <= len(capped) and capped_mv[:old_len] == memoryview(old_seq):
+                    del recent[idx]
+                    break
+            recent.append((capped, plen))
+
+    def _clear_recent_seqs(self, *, reset_cvec: bool = False) -> None:
+        cv = getattr(self, "slot_cv", None)
+        with (cv if cv is not None else contextlib.nullcontext()):
+            recent = self.__dict__.get("_recent_seqs")
+            if recent is not None:
+                recent.clear()
+            if reset_cvec:
+                self._last_cvec = None
+
+    def _note_cvec(self, cvec_val: int) -> None:
+        """Drop recent-sequence cache hints when the effective cvec flag flips (engine drops all KV on flip)."""
+        val = 0 if cvec_val == 0 else 1
+        cv = getattr(self, "slot_cv", None)
+        with (cv if cv is not None else contextlib.nullcontext()):
+            prev = self.__dict__.get("_last_cvec")
+            self._last_cvec = val
+            if prev is not None and prev != val:
+                recent = self.__dict__.get("_recent_seqs")
+                if recent is not None:
+                    recent.clear()
+
+    def _estimate_waiter_unread(self, prompt, embeddings=None, *, cvec: int | None = None) -> int:
+        """Conservative unread-token estimate for a queued waiter, accounting for likely KV prefix reuse."""
+        if embeddings or not prompt:
+            return len(prompt) if prompt else 0
+        plen = len(prompt)
+        cv = getattr(self, "slot_cv", None)
+        with (cv if cv is not None else contextlib.nullcontext()):
+            if cvec is not None:
+                prev_cvec = self.__dict__.get("_last_cvec")
+                if prev_cvec is not None and prev_cvec != (0 if cvec == 0 else 1):
+                    return plen
+            recent = self.__dict__.get("_recent_seqs")
+            if not recent:
+                return plen
+            snapshot = list(recent)
+        p0 = prompt[0]
+        candidates = [(seq, seq_prompt_len) for seq, seq_prompt_len in snapshot if seq and seq[0] == p0]
+        if not candidates:
+            return plen
+        prompt_arr = (
+            prompt
+            if isinstance(prompt, array.array) and prompt.typecode == "i"
+            else array.array("i", prompt[:self.RECENT_SEQ_MAX_TOKENS])
+        )
+        prompt_mv = memoryview(prompt_arr)
+        radix_prefix = bool((getattr(self, "info", None) or {}).get("radix_prefix"))
+        best_reused = 0
+        for seq, seq_prompt_len in candidates:
+            lcp = self._lcp_len(prompt_mv, memoryview(seq))
+            if lcp < self.WAIT_EST_MIN_LCP:
+                continue
+            if lcp >= seq_prompt_len - self.WAIT_EST_TAIL_MARGIN:
+                est = lcp
+            elif radix_prefix:
+                est = lcp
+            else:
+                est = (lcp // self.WAIT_EST_CHECKPOINT_STEP) * self.WAIT_EST_CHECKPOINT_STEP
+            if est > best_reused:
+                best_reused = est
+        if best_reused <= 0:
+            return plen
+        return max(1, min(plen, plen - best_reused))
+
     YIELD_MIN_REMAINING_TOKENS = 512          # avoid park/restore overhead when fewer unread tokens remain
     YIELD_WAITER_MAX_TOKENS = 2048            # never preempt an active prefill for another heavy prompt
     YIELD_PAST_HALF_WAITER_MAX_TOKENS = 1024  # past 50% unread prefill, yield only to short interactive waiters
@@ -4081,6 +4417,7 @@ class StrataEngine:
         hold = (sampling or {}).get(HOLD_KEY)           # the thinking budget's hold (P2b): the reasoning tokens left when this pass starts, and </think>'s id
         hy4 = getattr(self, "hy4_engine", False)
         split = getattr(self, "split_engine", False)
+        think_budget_cfg = (sampling or {}).get(THINK_BUDGET_KEY) if (not hy4 and not split) else None
         raw_gspec = (sampling or {}).get(GRAMMAR_SPEC_KEY)
         grammar_spec = (
             raw_gspec
@@ -4133,10 +4470,10 @@ class StrataEngine:
         def _build_keys0(eff_sampling) -> str:
             k0 = self.sampling_keys(
                 {k: v for k, v in (eff_sampling or {}).items()
-                 if k not in (HOLD_KEY, PREFIX_AT_KEY, EXTRA_MARKS_KEY, GRAMMAR_SPEC_KEY, GRAMMAR_REPLAY_KEY)},
+                 if k not in (HOLD_KEY, THINK_BUDGET_KEY, PREFIX_AT_KEY, EXTRA_MARKS_KEY, GRAMMAR_SPEC_KEY, GRAMMAR_REPLAY_KEY)},
                 hy4=hy4,
                 split=split,
-            )   # (hold= and greplay= go on per leg: leg_keys below)
+            )   # (hold=, think_budget=, and greplay= go on per leg: leg_keys below)
             # turn_at as the one-request path sends it: the engine reads a prompt in calls that stop at that checkpoint,
             # and Inkling 2's greedy answer depends on how a prompt's rows are grouped into calls
             k0 += "" if getattr(self, "hy4_engine", False) else self.turn_key(ids)
@@ -4170,6 +4507,10 @@ class StrataEngine:
             k = keys0
             if isinstance(hold, tuple) and len(hold) == 2 and hold[0] > 0 and hold[1] >= 0 and hold[1] not in out:
                 k += f" hold={max(1, hold[0] - len(out))}:{hold[1]}"
+            if isinstance(think_budget_cfg, dict):
+                leg_tb = _advance_think_budget_cfg(think_budget_cfg, out)
+                if leg_tb is not None:
+                    k += self._think_budget_wire_keys(leg_tb)
             if has_grammar and can_grammar_replay:
                 r_cnt = base_greplay + len(out)
                 if r_cnt > 0:
@@ -4199,8 +4540,11 @@ class StrataEngine:
                 if not go:
                     self._release_preslot(cancel)
                     return
-                ok = yield from self._take_control(cancel, len(prompt), new=True,
-                                                   prompt=prompt if (self._co_n() > 1 and not embeddings) else None)
+                ok = yield from self._take_control(
+                    cancel, self._estimate_waiter_unread(prompt, embeddings=embeddings, cvec=my_cvec),
+                    new=True,
+                    prompt=prompt if (self._co_n() > 1 and not embeddings) else None,
+                )
                 if not ok:
                     self._cvec_unwait(self.gen, cvec_gen_id)
                     self._release_preslot(cancel)
@@ -4209,6 +4553,7 @@ class StrataEngine:
                 if not self._cvec_try(my_cvec, born, cvec_gen_id):   # different batch slipped in between wait and ctl
                     self.ctl.release()
                     continue                                # back to _cvec_wait, without ctl or slot
+                self._note_cvec(my_cvec)
                 cvec_entered, cvec_gen = True, born
                 break
         finally:
@@ -4249,7 +4594,9 @@ class StrataEngine:
             while True:   # a request in a slot that is left alone goes back to the solo path, or resumes after a quantum pause
                 if not resuming_slot:
                     if not holding:
-                        ok = yield from self._take_control(cancel, 1 if out else len(prompt))
+                        ok = yield from self._take_control(
+                            cancel, 1 if out else self._estimate_waiter_unread(prompt, embeddings=embeddings, cvec=my_cvec),
+                        )
                         if not ok:
                             return
                         if cvec_entered and self.gen != cvec_gen:       # restart: my gate count was on the old engine
@@ -4431,6 +4778,10 @@ class StrataEngine:
                         finish = (self.last or {}).get("finish") if isinstance(self.last, dict) else None
                         left = int(max_new) - len(out)
                         if cancel.is_set() or left <= 0 or finish in ("stop", "length", "hold") or (out and out[-1] in self.eos_ids):
+                            if not embeddings and (out or finish in ("stop", "length", "hold")):
+                                self._record_recent_seq(
+                                    list(ids) + out[:-1] if len(out) > 1 else list(ids), orig_len, born=born,
+                                )
                             if self._solo_live is solo_live:
                                 self._solo_live = None
                             return                          # ("hold": the budget's cut: the caller wraps up or asks for more)
@@ -4441,6 +4792,10 @@ class StrataEngine:
                         carry_leg(carry, self.last)         # #1869: the solo leg's figures; the slot's admission (a copy of
                         carried_last = self.last
                                                             # the held prefix: prompt_read 1) and BDONE replace them
+                        if not embeddings and out:
+                            self._record_recent_seq(
+                                list(ids) + out[:-1] if len(out) > 1 else list(ids), orig_len, born=born,
+                            )
                         prompt = list(ids) + out            # promoted: it continues in a batch slot from here
                         if bin_ok:
                             have = (len(prompt_bytes) // 4) if (prompt_bytes is not None and len(prompt_bytes) % 4 == 0) else -1
@@ -4502,7 +4857,9 @@ class StrataEngine:
                             if cancel.is_set():
                                 return
                             if not holding:
-                                ok = yield from self._take_control(cancel, 1 if out else len(prompt))
+                                ok = yield from self._take_control(
+                                    cancel, 1 if out else self._estimate_waiter_unread(prompt, embeddings=embeddings, cvec=my_cvec),
+                                )
                                 if not ok:
                                     return
                                 if cvec_entered and self.gen != cvec_gen:  # restart: gate count was on the old engine
@@ -4528,7 +4885,10 @@ class StrataEngine:
                                 if slot is not None and slot < len(self.slot_live) and isinstance(self.slot_live[slot], dict):
                                     self.slot_live[slot]["initial_reused"] = initial_reused
                                     self.slot_live[slot]["prompt_reused"] = initial_reused
-                        self.slot_held[slot] = list(prompt[:self._yielded[1]])
+                        yielded_at = int(self._yielded[1])
+                        self.slot_held[slot] = list(prompt[:yielded_at])
+                        if not embeddings and yielded_at > 0:
+                            self._record_recent_seq(prompt[:yielded_at], yielded_at, born=born)
                         self._yielded = None
                         yields += 1
                         if has_decode_permit and self.gen == born:
@@ -4540,7 +4900,10 @@ class StrataEngine:
                         holding = False
                         with self.slot_cv:
                             epoch = self.ctl_epoch
-                        ok = yield from self._take_control(cancel, 1 if out else len(prompt), after_epoch=epoch)
+                        ok = yield from self._take_control(
+                            cancel, 1 if out else self._estimate_waiter_unread(prompt, embeddings=embeddings, cvec=my_cvec),
+                            after_epoch=epoch,
+                        )
                         if not ok:
                             return
                         if self.gen != born:                    # #4451: the slot it holds was the old engine's
@@ -4614,7 +4977,9 @@ class StrataEngine:
                                     beat = time.monotonic()
                                     yield None
                         if not holding:
-                            ok = yield from self._take_control(cancel, 1 if out else len(prompt))
+                            ok = yield from self._take_control(
+                                cancel, 1 if out else self._estimate_waiter_unread(prompt, embeddings=embeddings, cvec=my_cvec),
+                            )
                             if not ok:
                                 return
                             if self.gen != born:
@@ -4780,6 +5145,8 @@ class StrataEngine:
                         continue                            # gave way: again once the shorter request is in
                     if not cont and self._done_finish() in ("stop", "length", "hold"):
                         self.slot_held[slot] = list(prompt)
+                        if not embeddings:
+                            self._record_recent_seq(prompt, orig_len, born=born)
                     break
                 self.ctl.release()
                 holding = False
@@ -4787,6 +5154,8 @@ class StrataEngine:
                     return
                 # slot_read: a turn read in the slot itself has no admission token - the slot's first BT is the reply's first
                 adm_tok = len(out) > adm_from
+                if not embeddings and adm_tok:
+                    self._record_recent_seq(prompt, orig_len, born=born)
                 if live.get("initial_reused") is not None:
                     initial_reused = live["initial_reused"]
                 elif isinstance(self.last, dict) and self.last.get("reused") is not None:
@@ -4915,6 +5284,8 @@ class StrataEngine:
                             self.slot_held[slot] = []
                             raise EngineNonFinite("the engine's logits became non-finite (#879)")
                         self._raise_if_closed_under(f[3] if len(f) > 3 else None, cancel)   # #6055
+                        if not embeddings and (self.slot_held[slot] or out or f[3:4] in (["stop"], ["length"], ["hold"])):
+                            self._record_recent_seq(self.slot_held[slot] or prompt, orig_len, born=born)
                         if (yielding_slice and f[3:4] == ["cancel"] and not cancel.is_set() and len(out) < int(max_new)
                                 and not (out and out[-1] in self.eos_ids)):
                             # Yielded our decode quantum to a waiting resident slot: retain this slot's KV cache
@@ -4973,8 +5344,14 @@ class StrataEngine:
                     phase = "none"                      # #1059: it ended on the engine's ERR: no DONE to wait 300 s for
                 if phase == "solo":
                     self._send_for(born, "STOP")
-                    if self._drain_control("DONE", born=born, lines_q=lines_q) is None and self.gen == born and self.alive():
+                    drained = self._drain_control("DONE", born=born, lines_q=lines_q)
+                    if drained is None and self.gen == born and self.alive():
                         undrained = "DONE"
+                    elif (isinstance(drained, str) and drained.startswith("DONE") and not embeddings
+                          and out and (self.last or {}).get("finish") != "nonfinite"):
+                        self._record_recent_seq(
+                            list(ids) + out[:-1] if len(out) > 1 else list(ids), orig_len, born=born,
+                        )
                 elif phase == "admit":
                     if len(out) == adm_from:            # still reading the prompt (no admission token yet): abort the read
                         self._send_for(born, "STOP")
@@ -5045,6 +5422,8 @@ class StrataEngine:
                 if phase == "slot" and bdone_in:
                     stream = list(prompt) + out[gen0:] if gen0 is not None and len(out) > gen0 else None
                     held[slot] = stream[:-1] if stream else []     # as the BDONE wait leaves it
+                    if not embeddings and (held[slot] or out):
+                        self._record_recent_seq(held[slot] or prompt, orig_len, born=born)
                     with self.slot_cv:
                         busy[slot] = False
                         claims.discard(slot)
@@ -5057,7 +5436,9 @@ class StrataEngine:
                 elif phase == "slot":
                     held[slot] = []
                     stream = list(prompt) + out[gen0:] if gen0 is not None and len(out) > gen0 else None
-                    self._release_slot_when_done(slot, stream, born, done=cvec_done_cb)   # keeps active_decode until BDONE
+                    self._release_slot_when_done(
+                        slot, stream, born, done=cvec_done_cb, prompt_len=orig_len if not embeddings else 0,
+                    )   # keeps active_decode until BDONE
                     if cvec_done_cb is not None:
                         cvec_gate_handled = True        # the background path now owns the gate release
                 else:
@@ -5333,6 +5714,7 @@ class StrataEngine:
                 + ("" if hy4 else self.turn_key(ids))
                 + ("" if embeddings else self.prefix_key(sampling, ids))
                 + ("" if embeddings else self.extra_marks_key(sampling, ids)))
+        self._note_cvec(0 if " cvec=0" in keys else 1)
         if prefill_only:                                 # split serving (serve/split.py): read the prompt, make no token
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
@@ -5347,6 +5729,8 @@ class StrataEngine:
         else:
             self._send_gen("GEN", int(max_new), keys, ids, embeddings=embeddings, proc0=proc0, via_send=False)   # (a bad id stays the request's own ValueError)
         done = False
+        solo_out: list[int] = []
+        solo_out_cap = max(0, self.RECENT_SEQ_MAX_TOKENS - len(ids)) if (not embeddings and not ephemeral) else 0
         # #481: how long the engine may stay silent from here.  Until the first line: the request's first prompt
         # chunk at the slowest prompt reading on top of silence_s; a PP line resets it to its own chunk's time.
         silence = float(self.silence_s or 0)
@@ -5437,6 +5821,8 @@ class StrataEngine:
                     if cancel.is_set():
                         return
                     t = int(line[2:])
+                    if len(solo_out) < solo_out_cap:
+                        solo_out.append(t)
                     if want_lp:
                         # the engine writes the token and its `LP` line in one flush, so the line is
                         # here now; an engine without logprobs leaves the next line a normal one
@@ -5458,7 +5844,10 @@ class StrataEngine:
                             except queue.Empty:
                                 break
                             if isinstance(nxt, str) and nxt.startswith("T "):
-                                batch_ts.append(int(nxt[2:]))
+                                t2 = int(nxt[2:])
+                                batch_ts.append(t2)
+                                if len(solo_out) < solo_out_cap:
+                                    solo_out.append(t2)
                             else:
                                 carry = nxt
                                 break
@@ -5503,6 +5892,10 @@ class StrataEngine:
                     if self.last.get("finish") == "nonfinite":   # #879
                         raise EngineNonFinite("the engine's logits became non-finite (#879)")
                     self._raise_if_closed_under(self.last.get("finish"), cancel)
+                    if not embeddings and not ephemeral and (solo_out or (self.last or {}).get("finish") != "cancel"):
+                        self._record_recent_seq(
+                            list(ids) + solo_out[:-1] if len(solo_out) > 1 else list(ids), len(ids), proc0=proc0,
+                        )
                     return
                 elif line.startswith("ERR"):
                     done = True
@@ -5548,6 +5941,11 @@ class StrataEngine:
                         break
                     if line.startswith("DONE"):
                         self._parse_done(line)
+                        if (not embeddings and not ephemeral and (solo_out or solo_phase == "decode")
+                                and (self.last or {}).get("finish") != "nonfinite"):
+                            self._record_recent_seq(
+                                list(ids) + solo_out[:-1] if len(solo_out) > 1 else list(ids), len(ids), proc0=proc0,
+                            )
                         break
                     if not self.can_stop:
                         heard = time.monotonic()
@@ -5723,13 +6121,16 @@ class StrataEngine:
         in INFO return `status="unsupported"` cleanly.
         """
         extra = {"evicted": 0, "freed_mib": 0.0} if evict_ram else {}
-        if not self.alive():
-            return {"status": "not_loaded", "flushed": 0, "skipped": 0, "timed_out": False, "ms": 0.0, **extra}
-        if not int((self.info or {}).get("cache_flush") or 0):
-            return {"status": "unsupported", "flushed": 0, "skipped": 0, "timed_out": False, "ms": 0.0, **extra}
-        budget_ms = max(100, min(30000, int(timeout_ms)))
-        with self._exclusive_control():
-            return self._flush_cache(budget_ms, evict_ram=evict_ram)
+        try:
+            if not self.alive():
+                return {"status": "not_loaded", "flushed": 0, "skipped": 0, "timed_out": False, "ms": 0.0, **extra}
+            if not int((self.info or {}).get("cache_flush") or 0):
+                return {"status": "unsupported", "flushed": 0, "skipped": 0, "timed_out": False, "ms": 0.0, **extra}
+            budget_ms = max(100, min(30000, int(timeout_ms)))
+            with self._exclusive_control():
+                return self._flush_cache(budget_ms, evict_ram=evict_ram)
+        finally:
+            self._clear_recent_seqs()
 
     def _flush_cache(self, timeout_ms: int, evict_ram: bool = False) -> dict:
         extra = {"evicted": 0, "freed_mib": 0.0} if evict_ram else {}
@@ -5950,6 +6351,8 @@ class StrataEngine:
                 self._pump_terminated = False
                 self.progress, self.last = None, {}
                 self.progress_ms, self.reused = 0, 0
+                if hasattr(self, "_clear_recent_seqs"):
+                    self._clear_recent_seqs(reset_cvec=True)
 
 
 IMAGE_URL_MAX = 32 << 20        # an image URL is read up to this (the web app attaches pictures of up to 20 MB)
@@ -7849,14 +8252,17 @@ _REASONING_BUDGET_KEYS = (
 )
 
 
-def budget_tokens(value) -> int | None:
+def budget_tokens(value, *, allow_zero: bool = False) -> int | None:
     """#123: a reasoning_budget_tokens value as the most tokens to think, or None for no budget (0 or less).
-    ValueError (a 400) for anything that is not a whole number."""
+    When allow_zero=True (opt-in native thinking budget), an explicit 0 is preserved as 0 (zero-thinking budget)
+    while negative values still return None. ValueError (a 400) for anything that is not a whole number."""
     if isinstance(value, float) and value.is_integer():
         value = int(value)
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError(f"reasoning_budget_tokens={value!r}: expected a whole number of tokens (0: no budget)")
-    return value if value > 0 else None
+    if value > 0:
+        return value
+    return 0 if (allow_zero and value == 0) else None
 
 
 def diagnose_bottleneck(live: dict, hardware: dict, engine: dict) -> dict:
@@ -9367,14 +9773,76 @@ class Service:
             return True
         return bool(self.hy4 and (getattr(self.engine, "info", None) or {}).get("images") == 1)
 
-    def reasoning_budget(self, req) -> int | None:
+    def reasoning_budget(self, req, *, allow_zero: bool = False) -> int | None:
         """Use the first non-null request budget in priority order, then the configured default.
-        Zero or less disables the budget. Invalid values raise ValueError (HTTP 400)."""
+        Zero or less disables the budget unless allow_zero=True (opt-in native zero-thinking request).
+        Invalid values raise ValueError (HTTP 400)."""
         if isinstance(req, dict):
             for key in _REASONING_BUDGET_KEYS:
                 if req.get(key) is not None:
-                    return budget_tokens(req[key])
+                    return budget_tokens(req[key], allow_zero=allow_zero)
         return budget_tokens(self.reasoning_budget_tokens)
+
+    def _engine_supports_native_think_budget(self) -> bool:
+        """True when opt-in STRATA_NATIVE_THINK_BUDGET=1 is active, this model format supports in-place
+        closing tags, and the engine advertises think_budget=1."""
+        if not native_think_budget_enabled():
+            return False
+        if self.call_format == "inkling":
+            return False
+        if getattr(self.engine, "split_engine", False) is True or getattr(self.engine, "hy4_engine", False) is True:
+            return False
+        eng_info = getattr(self.engine, "info", None)
+        return isinstance(eng_info, dict) and eng_info.get("think_budget") in (1, True, "1")
+
+    def _native_think_budget_spec(self, parser, budget: int | None, *, elapsed: int = 0) -> dict | None:
+        """Build engine-side think_budget config from the current parser state, or None when not applicable."""
+        if budget is None or budget < 0 or self.call_format == "inkling":
+            return None
+        budget = min(int(budget), _THINK_BUDGET_INT32_MAX)
+        elapsed = min(max(0, int(elapsed)), _THINK_BUDGET_INT32_MAX)
+        think_end = getattr(parser, "think_end", None)
+        if not isinstance(think_end, str) or not think_end:
+            return None
+        end_ids = tuple(int(i) for i in self.tok.encode(think_end, parse_special=True))
+        if not end_ids:
+            return None
+        inject_ids: tuple[int, ...] = ()
+        if getattr(parser, "quotes_end", False):
+            # #537: OutputParser._quoted_think_end can swallow a bare </think> right after an opening quote
+            # or unclosed backtick span unless separated by newline boundaries. Keep bare `end_ids` for natural
+            # detection & soft bias, and pass newline-bounded `inject_ids` for hard forced closure.
+            safe_close = (think_end + "\n") if budget == 0 else ("\n\n" + think_end + "\n")
+            cand = tuple(int(i) for i in self.tok.encode(safe_close, parse_special=True))
+            if cand and cand != end_ids:
+                inject_ids = cand
+        if parser.state in ("reasoning", "rcall"):
+            return {
+                "budget": budget,
+                "end_ids": end_ids,
+                "inject_ids": inject_ids,
+                "open_ids": (),
+                "initially_open": True,
+                "elapsed": elapsed,
+            }
+        if getattr(parser, "opening", False):
+            think_open = getattr(parser, "think_open", None)
+            if not isinstance(think_open, str) or not think_open:
+                return None
+            # Gemma 4 enters reasoning on "<|channel>thought" with or without a trailing "\n".
+            open_prefix = think_open.rstrip("\n") if self.call_format == "gemma" else think_open
+            open_ids = tuple(int(i) for i in self.tok.encode(open_prefix, parse_special=True))
+            if not open_ids:
+                return None
+            return {
+                "budget": budget,
+                "end_ids": end_ids,
+                "inject_ids": inject_ids,
+                "open_ids": open_ids,
+                "initially_open": False,
+                "elapsed": 0,
+            }
+        return None
 
     def _script_vocab(self) -> ScriptVocab:
         tid = id(self.tok)
@@ -12577,6 +13045,8 @@ class Service:
             self.model_arch, thinking,
             greedy=asks_greedy(sampling, self.shared, self.sampling_defaults),
         )
+        raw_req_sampling = sampling if isinstance(sampling, dict) else {}
+        req_has_budget = any(raw_req_sampling.get(k) is not None for k in _REASONING_BUDGET_KEYS)
         defaults = {**card, **self.sampling_defaults, **self.shared}
         if defaults:                   # the request's own fields win (explicit 0 stays greedy)
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
@@ -12584,8 +13054,23 @@ class Service:
                 for key in _REASONING_BUDGET_KEYS:
                     defaults.pop(key, None)
             sampling = {**defaults, **req_values}
-        # #123: read after the merge, so a budget shared through POST /settings is seen like the other keys
-        budget = self.reasoning_budget(sampling) if thinking else None
+        # #123: read after the merge, so a budget shared through POST /settings is seen like the other keys;
+        # allow_zero=True applies ONLY to explicit client request keys (never to shared/config default 0 = unlimited).
+        native_budget_ok = self._engine_supports_native_think_budget()
+        explicit_zero_budget = (
+            thinking
+            and req_has_budget
+            and self.call_format != "inkling"
+            and native_think_budget_enabled()
+            and self.reasoning_budget(raw_req_sampling, allow_zero=True) == 0
+        )
+        if thinking:
+            if req_has_budget:
+                budget = self.reasoning_budget(raw_req_sampling, allow_zero=native_budget_ok)
+            else:
+                budget = self.reasoning_budget(sampling, allow_zero=False)
+        else:
+            budget = None
         req_sf = validate_script_filter((sampling or {}).get("script_filter"))
         sf_mode = self.script_filter if req_sf is None else req_sf
         req_cb = validate_thinking_max_codeblocks((sampling or {}).get("thinking_max_codeblocks"))
@@ -12602,7 +13087,7 @@ class Service:
         # had 416 tokens left in a full 32K context, thought through all of them and gave no answer.
         ctx = self.engine.max_context or getattr(self.engine, "known_ctx", 0)
         by_context = bool(max_new) and ctx > 0 and max_new >= ctx - CTX_SLACK - len(ids)
-        if (thinking and not budget and self.answer_room and max_new
+        if (thinking and budget is None and not explicit_zero_budget and self.answer_room and max_new
                 and (max_new >= ANSWER_ROOM_MIN_CAP or by_context)):
             # 0.1.45: max_tokens counts the thinking too.  A client that caps the reply at 8192 (the desktop agent's
             # harness sends max_completion_tokens: 8192 on every request) and a task the model thinks long about got
@@ -12864,10 +13349,35 @@ class Service:
                     before = getattr(self.engine, "last", None)
                     last_print = time.time()
                     prompt, thought = ids, 0            # thought: the reasoning tokens so far (the budget's count)
+                    # Re-check capability after ensure_loaded() in case the engine was lazy-started.
+                    native_budget_ok = self._engine_supports_native_think_budget()
+                    if explicit_zero_budget:
+                        if native_budget_ok:
+                            if budget != 0:
+                                budget = 0
+                                with self.status_lock:
+                                    st["thinking_budget"] = 0
+                                    self.status["thinking_budget"] = 0
+                        else:
+                            new_budget = None
+                            if self.answer_room and max_new:
+                                ctx_now = self.engine.max_context or getattr(self.engine, "known_ctx", 0)
+                                by_ctx_now = ctx_now > 0 and max_new >= ctx_now - CTX_SLACK - len(ids)
+                                if max_new >= ANSWER_ROOM_MIN_CAP or by_ctx_now:
+                                    new_budget = max_new - min(max(ANSWER_RESERVE_MIN, max_new // 4), max_new // 2)
+                                    if max_new <= 32768:
+                                        print(f"[strata] thinking limited to {new_budget} of max_tokens {max_new} so the answer has room "
+                                              "(\"answer_room\": false in the config turns this off)", flush=True)
+                            if new_budget != budget:
+                                budget = new_budget
+                                with self.status_lock:
+                                    st["thinking_budget"] = budget
+                                    self.status["thinking_budget"] = budget
                     # the engine stops at the budget itself (HOLD_KEY), when it can and </think> is one token: a --batch engine
                     # only when its slots say they hold too (READY holdb)
                     hold_end = None
                     if (budget and getattr(self.engine, "can_hold", False) is True
+                            and not (native_budget_ok and self._native_think_budget_spec(parser, budget) is not None)
                             and (not getattr(self.engine, "batch", 0) or getattr(self.engine, "can_hold_batch", False) is True)
                             and getattr(self.engine, "split_engine", False) is not True
                             and getattr(self.engine, "hy4_engine", False) is not True     # (the split & Hy4 parsers refuse hold=)
@@ -12901,12 +13411,23 @@ class Service:
                                 marks = [p for p in cache_marks
                                          if isinstance(p, int) and not isinstance(p, bool) and 1 <= p < len(prompt) - 1]
                                 extra_marks = sorted({p for p in marks if p != prefix_at})[-4:]
-                        held = hold_end is not None and budget is not None
-                        internal_keys = (HOLD_KEY, PREFIX_AT_KEY, EXTRA_MARKS_KEY, *_GRAMMAR_KEYS)
-                        if (held or prefix_at is not None or extra_marks
+                        native_think_cfg = (
+                            self._native_think_budget_spec(parser, int(budget), elapsed=thought)
+                            if (native_budget_ok and budget is not None) else None
+                        )
+                        native_budget_active = native_think_cfg is not None
+                        native_backstop = (
+                            int(budget) + len(native_think_cfg.get("inject_ids") or native_think_cfg["end_ids"]) + 4
+                            if (native_budget_active and budget is not None) else None
+                        )
+                        held = (not native_budget_active) and hold_end is not None and budget is not None
+                        internal_keys = (HOLD_KEY, THINK_BUDGET_KEY, PREFIX_AT_KEY, EXTRA_MARKS_KEY, *_GRAMMAR_KEYS)
+                        if (held or native_budget_active or prefix_at is not None or extra_marks
                                 or (sampling and any(k in sampling for k in internal_keys))):
                             pass_sampling = {k: v for k, v in (sampling or {}).items() if k not in internal_keys}
-                            if held:
+                            if native_budget_active:
+                                pass_sampling[THINK_BUDGET_KEY] = native_think_cfg
+                            elif held:
                                 pass_sampling[HOLD_KEY] = (max(1, int(budget) - thought), int(hold_end))
                             if prefix_at is not None:
                                 pass_sampling[PREFIX_AT_KEY] = int(prefix_at)
@@ -13040,12 +13561,18 @@ class Service:
                                         if (
                                             field is not None
                                             and parser.fast_path_ok(field)
-                                            and (field != "reasoning_content" or (not budget and max_codeblocks <= 0))
+                                            and (field != "reasoning_content" or ((not budget or native_budget_active) and max_codeblocks <= 0))
                                             and (field != "content" or loop_guard is None or loop_guard.fast_path_ok())
                                         ):
                                             cand = []
                                             sim_run_tok, sim_run_len = run_tok, run_len
                                             cap_n = max(0, max_new - n)
+                                            if (
+                                                field == "reasoning_content"
+                                                and native_budget_active
+                                                and native_backstop is not None
+                                            ):
+                                                cap_n = min(cap_n, max(0, native_backstop - thought - 1))
                                             if (
                                                 field == "reasoning_content"
                                                 and loop_recovery
@@ -13089,6 +13616,8 @@ class Service:
                                                         run_tok = tid
                                                     if field == "reasoning_content":
                                                         thinking_n += consumed
+                                                        if native_budget_active:
+                                                            thought += consumed
                                                         if loop_recovery:
                                                             reasoning_text += joined
                                                     else:
@@ -13257,10 +13786,19 @@ class Service:
                                                 if recover_prompt is not None:
                                                     stop_gen = True
                                                     break
-                                    if budget and parser.state == "reasoning":
+                                    if budget and not native_budget_active and parser.state == "reasoning":
                                         thought += 1
                                         # at a clean point: no tag held back, no character split across tokens
                                         if thought >= budget and parser.clean and not detok.pending():
+                                            wrap = True
+                                            stop_gen = True
+                                            break
+                                    elif native_budget_active and budget is not None and parser.state == "reasoning":
+                                        thought += 1
+                                        # Python backstop if the engine disarms early (e.g. quoted </think>
+                                        # with quotes_end=True) while OutputParser stays in reasoning.
+                                        if (native_backstop is not None and thought >= native_backstop
+                                                and parser.clean and not detok.pending()):
                                             wrap = True
                                             stop_gen = True
                                             break
@@ -14998,7 +15536,13 @@ def make_handler(svc: Service):
                 if not isinstance(on, bool):
                     self._json(400, {"error": {"type": "invalid_request_error", "message": "'on' must be true or false"}})
                     return
+                prev_on = CVEC_STATE["enabled"]
                 CVEC_STATE["enabled"] = on
+                if on != prev_on:
+                    targets = getattr(svc.engine, "engines", None) or (svc.engine,)
+                    for eng in targets:
+                        if eng is not None and hasattr(eng, "_clear_recent_seqs"):
+                            eng._clear_recent_seqs()
                 print(f"[strata] control vector {'on' if on else 'off'} globally (web toggle)", flush=True)
                 self._json(200, {"loaded": True, "enabled": on})
                 return
@@ -15650,8 +16194,8 @@ def make_handler(svc: Service):
                 }, model_override=model_label)
             else:
                 req = svc.with_shared(req, "openai")
-                if isinstance(req, dict) and any(k in req for k in _GRAMMAR_KEYS):
-                    req = {k: v for k, v in req.items() if k not in _GRAMMAR_KEYS}
+                if isinstance(req, dict) and any(k in req for k in (*_GRAMMAR_KEYS, THINK_BUDGET_KEY)):
+                    req = {k: v for k, v in req.items() if k not in (*_GRAMMAR_KEYS, THINK_BUDGET_KEY)}
                 pin_spec = parse_strata_pin(req)
                 bias_api.normalize(req.get("logit_bias"), len(getattr(svc.tok, "tokens", ())) or None)
                 messages, tools, kw = openai_to_messages(req)
@@ -16054,7 +16598,7 @@ def make_handler(svc: Service):
 
         def _responses_prepare(self, req, cancel=None):
             responses_api.check_request(req)
-            internal_keys = ("_strata_effort_defaulted", *_GRAMMAR_KEYS)
+            internal_keys = ("_strata_effort_defaulted", *_GRAMMAR_KEYS, THINK_BUDGET_KEY)
             if isinstance(req, dict) and any(k in req for k in internal_keys):
                 req = {k: v for k, v in req.items() if k not in internal_keys}
             messages = responses_api.input_messages(req)
@@ -16154,8 +16698,8 @@ def make_handler(svc: Service):
         def _anthropic(self, req):
             svc.load()
             req = svc.with_shared(req, "anthropic")
-            if isinstance(req, dict) and any(k in req for k in _GRAMMAR_KEYS):
-                req = {k: v for k, v in req.items() if k not in _GRAMMAR_KEYS}
+            if isinstance(req, dict) and any(k in req for k in (*_GRAMMAR_KEYS, THINK_BUDGET_KEY)):
+                req = {k: v for k, v in req.items() if k not in (*_GRAMMAR_KEYS, THINK_BUDGET_KEY)}
             messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
             self._no_local_images(messages)
             callable_tools, deferred = anthropic_tools(req)     # #4663: the deferred tools are callable, unlisted

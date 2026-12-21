@@ -39,6 +39,8 @@ int64_t of_layer(const MetaValue& v, int il) {
 void Kolibri1::begin_pass() {
     blocks_.assign(layers_.size(), Block{});
     n_full_ = 0;
+    n_swa_ = 0;
+    swa_wm_.clear();
 }
 
 void Kolibri1::load_geometry() {
@@ -130,6 +132,11 @@ void Kolibri1::load_layer(int il) {
 void Kolibri1::alloc_caches() {
     ring_ = std::min(opt_.max_context, window_ + rows_);
     keep_ = std::min(window_, ring_);
+    int n_swa = 0;
+    for (int il = 0; il < (int) blocks_.size(); ++il)
+        if (runs(il) && blocks_[(size_t) il].swa) ++n_swa;
+    n_swa_ = n_swa;
+    swa_wm_.ensure(std::max<int>({opt_.batch + 1, bound_ + 1, 1}));
     const size_t row = (size_t) n_kv_ * head_dim_;                               // codes, or fp16 values
     const size_t scales = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t);  // a q8_0 row's scales
     if (q8()) {
@@ -328,16 +335,10 @@ size_t Kolibri1::extra_bytes() const {
     return b;
 }
 
-// A window layer's rows, which are no recurrent state here, so straight in, after the window layers before it.
-void Kolibri1::save_layer(int il, int64_t pos, uint8_t* dst) {
-    if (!blocks_[(size_t) il].swa) return;
+void Kolibri1::save_ring(const Block& B, int64_t pos, uint8_t*& dst) {
     const size_t codes = (size_t) n_kv_ * head_dim_,
                  scales = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t);
-    const size_t part = 2 * (size_t) keep_ * (q8() ? codes + scales : codes * sizeof(uint16_t));
-    for (int j = 0; j < il; ++j)
-        if (blocks_[(size_t) j].swa) dst += part;
-    const Block& B = blocks_[(size_t) il];
-    const auto save_ring = [&](const uint8_t* cache, size_t row) {
+    const auto copy_ring = [&](const uint8_t* cache, size_t row) {
         std::memset(dst, 0, (size_t) keep_ * row);   // the places of positions before the sequence's start
         window_runs(pos, [&](size_t slot, size_t at, size_t m) {
             ck(cudaMemcpyAsync(dst + slot * row, cache + at * row, m * row, cudaMemcpyDeviceToHost, cs(st_)),
@@ -346,17 +347,55 @@ void Kolibri1::save_layer(int il, int64_t pos, uint8_t* dst) {
         dst += (size_t) keep_ * row;
     };
     if (q8()) {
-        save_ring((const uint8_t*) B.k_codes, codes);
-        save_ring((const uint8_t*) B.k_scales, scales);
-        save_ring((const uint8_t*) B.v_codes, codes);
-        save_ring((const uint8_t*) B.v_scales, scales);
+        copy_ring((const uint8_t*) B.k_codes, codes);
+        copy_ring((const uint8_t*) B.k_scales, scales);
+        copy_ring((const uint8_t*) B.v_codes, codes);
+        copy_ring((const uint8_t*) B.v_scales, scales);
         return;
     }
-    save_ring((const uint8_t*) B.keys, codes * sizeof(uint16_t));
-    save_ring((const uint8_t*) B.vals, codes * sizeof(uint16_t));
+    copy_ring((const uint8_t*) B.keys, codes * sizeof(uint16_t));
+    copy_ring((const uint8_t*) B.vals, codes * sizeof(uint16_t));
 }
 
-void Kolibri1::load_extra(const uint8_t* src, int64_t pos) {
+// A window layer's rows, which are no recurrent state here, so straight in, after the window layers before it.
+void Kolibri1::save_layer(int il, int64_t pos, uint8_t* dst) {
+    if (!blocks_[(size_t) il].swa) return;
+    const size_t codes = (size_t) n_kv_ * head_dim_,
+                 scales = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t);
+    const size_t part = 2 * (size_t) keep_ * (q8() ? codes + scales : codes * sizeof(uint16_t));
+    for (int j = 0; j < il; ++j)
+        if (blocks_[(size_t) j].swa) dst += part;
+    save_ring(blocks_[(size_t) il], pos, dst);
+}
+
+// The window layers' rows alone, as restore_extra_only() / load_extra() read them back: what burst_window() saves
+// before a burst and puts back when not all guesses are accepted.
+void Kolibri1::save_extra_only(uint8_t* dst) {
+    if (!dst || n_swa_ <= 0 || keep_ <= 0) return;
+    for (const Block& B : blocks_)
+        if (B.swa) save_ring(B, pos_, dst);
+    ck(cudaStreamSynchronize(cs(st_)), "save state");
+}
+
+int64_t Kolibri1::live_trim_floor() const {
+    int64_t local = INT64_MAX;
+    if (state_n_ == 0 && !draft_) {
+        local = (ring_ <= 0 || n_swa_ <= 0) ? (card_state_bytes() == 0 ? 0 : INT64_MAX)
+                                            : swa_wm_.floor(bound_, keep_);
+    }
+    return next_ ? std::max(local, next_->live_trim_floor()) : local;
+}
+
+void Kolibri1::on_reset() { swa_wm_.reset(bound_); }
+
+void Kolibri1::on_copy_seq(int from, int to) { swa_wm_.copy(to, from); }
+
+void Kolibri1::on_seq_write(int seq, int64_t end_pos) {
+    if (n_swa_ > 0) swa_wm_.note_write(seq, end_pos, ring_);
+}
+
+void Kolibri1::restore_extra_only(const uint8_t* src, int64_t pos) {
+    if (!src) return;
     const size_t codes = (size_t) n_kv_ * head_dim_,
                  scales = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t);
     const auto load_ring = [&](uint8_t* cache, size_t row) {
@@ -377,6 +416,18 @@ void Kolibri1::load_extra(const uint8_t* src, int64_t pos) {
         load_ring((uint8_t*) B.keys, codes * sizeof(uint16_t));
         load_ring((uint8_t*) B.vals, codes * sizeof(uint16_t));
     }
+}
+
+void Kolibri1::load_extra(const uint8_t* src, int64_t pos) {
+    if (!src) {
+        if (ring_ <= 0 || n_swa_ <= 0) return;
+        if (pos > pos_) throw std::logic_error("load_state: live rewind position exceeds current pos()");
+        if (pos < live_trim_floor())
+            throw std::logic_error("load_state: live rewind position is below live_trim_floor()");
+        return;
+    }
+    restore_extra_only(src, pos);
+    if (ring_ > 0 && n_swa_ > 0) swa_wm_.note_load(bound_, pos, keep_);
 }
 
 // n tokens' rows from position `pos` into a layer's cache.  A ring's rows may end and go on from its start.  A

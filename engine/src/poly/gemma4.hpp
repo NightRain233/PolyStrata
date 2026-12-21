@@ -12,6 +12,7 @@
 #pragma once
 
 #include "engine.hpp"
+#include "swa_ring_watermark.hpp"
 #include "strata/poly/kernels.hpp"   // KvInt8: what cache_int8() hands the attention under --kv int8
 
 namespace strata::poly {
@@ -24,6 +25,7 @@ public:
     void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) override;
     bool sees() const override { return true; }
     int64_t whole(int64_t at, int64_t m) const override;
+    int64_t live_trim_floor() const override;
 
 protected:
     void load_geometry() override;
@@ -51,6 +53,10 @@ protected:
     void save_layer(int il, int64_t pos, uint8_t* dst) override;
     void load_extra(const uint8_t* src, int64_t pos) override;
     void save_extra_only(uint8_t* dst) override;
+    void restore_extra_only(const uint8_t* src, int64_t pos) override;
+    void on_reset() override;
+    void on_copy_seq(int from, int to) override;
+    void on_seq_write(int seq, int64_t end_pos) override;
     void load_drafter() override;
     void draft_step(int32_t token, int i) override;
     int head_key(int il, int n) const override;
@@ -114,6 +120,8 @@ private:
     int window_ = 0;   ///< the tokens a window layer attends, the token itself among them
     int ring_ = 0;     ///< rows of a window layer's caches: the window and a call's tokens
     int keep_ = 0;     ///< rows of a window layer a sequence's state keeps
+    int n_swa_ = 0;    ///< window layers this card runs
+    SwaRingWatermark swa_wm_;   ///< per-sequence earliest intact row in SWA rings
     float softcap_ = 0;
     Dev freq_;         ///< the full layers' rotary frequency factors
     int chunk_ = 1;    ///< tokens the attention takes at a time
