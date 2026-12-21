@@ -3710,8 +3710,9 @@ int Engine::metal_grow_cache(size_t target_bytes, int max_slabs, const std::func
     for (int il = 0; il < (int) layers_.size(); ++il) {
         const Layer& L = layers_[(size_t) il];
         if (L.trade < 0 || L.slot_bytes == 0 || !L.exp_gate || !L.exp_up || !L.exp_down) continue;
-        const double draft_boost =
-            (draft_ && il == n_layer_ && opt_.draft_cache_boost > 1.0f) ? (double) opt_.draft_cache_boost : 1.0;
+        const double draft_boost = (draft_ && il == n_layer_) ? (double) effective_draft_cache_boost() : 1.0;
+        const bool explicit_boost = opt_.draft_cache_boost_explicit || opt_.draft_cache_boost > 1.0f;
+        const bool has_prior = !prior_.empty();
         const int lim_e = (int) std::min<size_t>(L.slot.size(), ne);
         for (int e = 0; e < lim_e; ++e) {
             const size_t i = (size_t) il * ne + (size_t) e;
@@ -3719,10 +3720,9 @@ int Engine::metal_grow_cache(size_t target_bytes, int max_slabs, const std::func
             if (i < coming_.size() && coming_[i]) continue;
             double used = (double) ((i < prior_.size() ? prior_[i] : 0) + (i < use_.size() ? use_[i] : 0));
             if (i < recent_.size()) used += (double) recent_[i];
-            if (draft_boost > 1.0) {
-                used = used > 0.0 ? used * draft_boost : (prior_.empty() ? 1e-6 : 0.0);
-            }
-            cands.push_back({il, e, L.slot_bytes, L.trade, used / (double) L.slot_bytes});
+            const double val = compute_draft_candidate_value(used, L.slot_bytes, e, draft_boost, explicit_boost,
+                                                             has_prior, /*draft_unprofiled=*/false, 0.0);
+            cands.push_back({il, e, L.slot_bytes, L.trade, val});
         }
     }
     if (cands.empty()) return 0;
@@ -7473,15 +7473,36 @@ void Engine::fill_expert_cache() {
         if (std::find(sizes.begin(), sizes.end(), bytes) == sizes.end()) sizes.push_back(bytes);
         L.trade = (int) (std::find(sizes.begin(), sizes.end(), bytes) - sizes.begin());
         slot_max_ = std::max(slot_max_, bytes);
-        const double draft_boost =
-            (draft_ && il == n_layer_ && opt_.draft_cache_boost > 1.0f) ? (double) opt_.draft_cache_boost : 1.0;
+        const double draft_boost = (draft_ && il == n_layer_) ? (double) effective_draft_cache_boost() : 1.0;
+        const bool explicit_boost = opt_.draft_cache_boost_explicit || opt_.draft_cache_boost > 1.0f;
+        const bool has_prior = !prior_.empty();
+        bool draft_unprofiled = false;
+        double draft_seed_value = 0.0;
+        if (draft_ && il == n_layer_ && draft_boost > 1.0 && has_prior && expert_cap_ < 0) {
+            bool any_draft_count = false;
+            for (int e = 0; e < n_expert_; ++e) {
+                const size_t i = (size_t) il * n_expert_ + (size_t) e;
+                if (prior_[i] > 0 || use_[i] > 0) {
+                    any_draft_count = true;
+                    break;
+                }
+            }
+            if (!any_draft_count) {
+                std::vector<double> trunk_vals;
+                trunk_vals.reserve(cands.size());
+                for (const Cand& c : cands) {
+                    if (c.il < n_layer_ && c.value > 0.0) trunk_vals.push_back(c.value);
+                }
+                draft_seed_value = compute_unprofiled_draft_seed(std::move(trunk_vals));
+                draft_unprofiled = draft_seed_value > 0.0;
+            }
+        }
         for (int e = 0; e < n_expert_; ++e) {
             const size_t i = (size_t) il * n_expert_ + e;
-            double used = (double) ((prior_.empty() ? 0 : prior_[i]) + use_[i]);
-            if (draft_boost > 1.0) {
-                used = used > 0.0 ? used * draft_boost : (prior_.empty() ? 1e-6 : 0.0);
-            }
-            cands.push_back({il, e, bytes, used / (double) bytes});
+            const double used = (double) ((has_prior ? prior_[i] : 0) + use_[i]);
+            const double val = compute_draft_candidate_value(used, bytes, e, draft_boost, explicit_boost, has_prior,
+                                                             draft_unprofiled, draft_seed_value);
+            cands.push_back({il, e, bytes, val});
             all += bytes;
         }
     }
@@ -8202,15 +8223,17 @@ void Engine::start_async_ranker() {
                     std::sort(v.begin(), mid, cmp);
                 };
                 const int n_layers = (int) p->req_trade.size();
+                const float eff_draft_boost = effective_draft_cache_boost();
                 for (int il = 0; il < n_layers; ++il) {
                     const int c = p->req_trade[(size_t) il];
                     if (c < 0 || c >= n_trade) continue;
+                    const float draft_boost = (draft_ && il == n_layer_) ? eff_draft_boost : 1.0f;
                     auto& vc = sc.vict[(size_t) c];
                     auto& cc = sc.cand[(size_t) c];
                     auto& oc = sc.once[(size_t) c];
                     for (int e = 0; e < n_expert_; ++e) {
                         const size_t i = (size_t) il * ne + (size_t) e;
-                        const float r = p->req_recent[i];
+                        const float r = draft_boost > 1.0f ? p->req_recent[i] * draft_boost : p->req_recent[i];
                         const int64_t pr = prior_.empty() ? 0 : prior_[i];
                         if (p->req_resident[i]) {
                             vc.push_back({il, e, r, pr});
@@ -8340,15 +8363,17 @@ void Engine::rank_swaps_fast(const std::vector<float>& recent, const std::vector
         if (mid != v.end()) std::nth_element(v.begin(), mid, v.end(), cmp);
         std::sort(v.begin(), mid, cmp);
     };
+    const float eff_draft_boost = effective_draft_cache_boost();
     for (int il = 0; il < (int) layers_.size(); ++il) {
         const Layer& L = layers_[(size_t) il];
         if (L.trade < 0 || L.trade >= n_trade_) continue;
+        const float draft_boost = (draft_ && il == n_layer_) ? eff_draft_boost : 1.0f;
         auto& vc = sc.vict[(size_t) L.trade];
         auto& cc = sc.cand[(size_t) L.trade];
         auto& oc = sc.once[(size_t) L.trade];
         for (int e = 0; e < n_expert_; ++e) {
             const size_t i = (size_t) il * ne + (size_t) e;
-            const float r = recent[i];
+            const float r = draft_boost > 1.0f ? recent[i] * draft_boost : recent[i];
             const int64_t pr = prior_.empty() ? 0 : prior_[i];
             if (resident[i]) {
                 vc.push_back({il, e, r, pr});
@@ -8429,7 +8454,7 @@ void Engine::kick_async_rank(int predicted_written) {
         return;
     int nf = n_swap_;
     if (card_far_) nf = std::max(0, std::min(nf, kFarTrades));
-    nf = std::min(nf, kSwapTrades);
+    nf = std::min(nf, warm_trades_ > 0 ? warm_trades_ : kSwapTrades);
     if (nf <= 0) return;
     const size_t ne = (size_t) n_expert_;
     const size_t total = layers_.size() * ne;
@@ -10863,8 +10888,12 @@ void Engine::follow_loop() {
             if (from >= 0) {
                 std::memcpy(h, pool_at((size_t) from), gu2 + L.d_bytes);
             } else {
-                get(h, L.exp_gate + e * L.gu_stride, gu);
-                get(h + gu, L.exp_up + e * L.u_stride, L.u_bytes);
+                if (L.fused_gate_up()) {
+                    get(h, L.exp_gate + e * L.gu_stride, gu2);
+                } else {
+                    get(h, L.exp_gate + e * L.gu_stride, gu);
+                    get(h + gu, L.exp_up + e * L.u_stride, L.u_bytes);
+                }
                 get(h + gu2, L.exp_down + e * L.d_bytes, L.d_bytes);
             }
             err = cudaMemcpyAsync(s->slot, h, gu2 + L.d_bytes, cudaMemcpyHostToDevice, cs(swap_st_));
@@ -10977,6 +11006,40 @@ int Engine::swap_half() const { return warm_half_ > 0 ? warm_half_ : kSwapHalf; 
 // slots.  Then, for written tokens, the experts used lately that the cache lacks start on their way, each to the
 // slot of the cached expert of its size that was used least (among equals, the one the profile ranks last).
 //
+double Engine::compute_unprofiled_draft_seed(std::vector<double> trunk_values) {
+    trunk_values.erase(
+        std::remove_if(trunk_values.begin(), trunk_values.end(), [](double v) { return !(v > 0.0) || !std::isfinite(v); }),
+        trunk_values.end());
+    if (trunk_values.empty()) return 0.0;
+    const size_t idx = std::min((trunk_values.size() * 3) / 4, trunk_values.size() - 1);
+    std::nth_element(trunk_values.begin(), trunk_values.begin() + (ptrdiff_t) idx, trunk_values.end());
+    return trunk_values[idx];
+}
+
+double Engine::compute_draft_candidate_value(double raw_used, size_t bytes, int e, double draft_boost,
+                                             bool explicit_boost, bool has_prior, bool draft_unprofiled,
+                                             double draft_seed_value) noexcept {
+    if (bytes == 0) return 0.0;
+    if (draft_boost <= 1.0) return raw_used / (double) bytes;
+    if (draft_unprofiled && e >= 0 && e < kDraftWarmExperts && draft_seed_value > 0.0) return draft_seed_value;
+    double used = raw_used;
+    if (used > 0.0) {
+        used *= draft_boost;
+    } else if (!has_prior && (explicit_boost || (e >= 0 && e < kDraftWarmExperts))) {
+        used = 1e-6;
+    }
+    return used / (double) bytes;
+}
+
+float Engine::effective_draft_cache_boost() const noexcept {
+    if (!draft_) return 1.0f;
+    if (opt_.draft_cache_boost_explicit || opt_.draft_cache_boost > 1.0f) return opt_.draft_cache_boost;
+#if defined(STRATA_GPU_METAL)
+    if (expert_cap_ < 0) return 2.0f;
+#endif
+    return 1.0f;
+}
+
 int Engine::adaptive_swap_trade_cap(int base_cap, std::optional<uint64_t> avail_bytes,
                                     uint64_t min_free_bytes, int in_flight) noexcept {
     if (base_cap <= 0) return 0;
@@ -11247,8 +11310,7 @@ void Engine::follow(int written) {
             if (L.trade < 0) continue;
             Pick* in = in_.data() + (size_t) L.trade * most;
             Pick* out = out_.data() + (size_t) L.trade * most;
-            const float draft_boost =
-                (draft_ && il == n_layer_ && opt_.draft_cache_boost > 1.0f) ? opt_.draft_cache_boost : 1.0f;
+            const float draft_boost = (draft_ && il == n_layer_) ? effective_draft_cache_boost() : 1.0f;
             for (int e = 0; e < n_expert_; ++e) {
                 const size_t i = (size_t) il * ne + (size_t) e;
                 const float r = draft_boost > 1.0f ? recent_[i] * draft_boost : recent_[i];
@@ -16128,9 +16190,11 @@ const uint8_t* Engine::pool_has(int il, int e) const {
 
 void Engine::pool_read(const Layer& L, PoolRead& r) {
     uint8_t* p = pool_at((size_t) r.s);
-    r.ok = read_file(p, L.exp_gate + r.e * L.gu_stride, L.gu_bytes) &&
-           read_file(p + L.gu_bytes, L.exp_up + r.e * L.u_stride, L.u_bytes) &&
-           read_file(p + L.gu2(), L.exp_down + r.e * L.d_bytes, L.d_bytes);
+    const bool gu_ok = L.fused_gate_up()
+                           ? read_file(p, L.exp_gate + r.e * L.gu_stride, L.gu2())
+                           : (read_file(p, L.exp_gate + r.e * L.gu_stride, L.gu_bytes) &&
+                              read_file(p + L.gu_bytes, L.exp_up + r.e * L.u_stride, L.u_bytes));
+    r.ok = gu_ok && read_file(p + L.gu2(), L.exp_down + r.e * L.d_bytes, L.d_bytes);
 }
 
 // The routed experts of tokens that come a few at a time.  moe_router() is on its way, with ev_ behind it.  True
@@ -23276,13 +23340,31 @@ void Engine::moe_rows_agg(Layer& L, int il, int n, int next_moe_il, int mid_toke
 }
 #endif
 
-// The rows a recorded attention launch is sized for, for n tokens from pos(): the power of two from 1024 that
-// holds their rows and the ones before them, or the context if that is less.  room_key() numbers the sizes.
-int Engine::room(int n) const { return (int) std::min<int64_t>(int64_t(1024) << room_key(n), opt_.max_context); }
+// The rows a recorded attention launch is sized for, for n tokens from pos(): powers of two from 1024 through
+// 131,072 (keys 0..7), 32,768-token steps through 262,144 (keys 8..11: 160K, 192K, 224K, 256K), and powers of two
+// above 262,144 (keys 12+: 512K, 1M, ...), clamped to opt_.max_context.  room_key() numbers the sizes (< 30).
+static int64_t room_size_for_key(int key) noexcept {
+    if (key <= 7) return int64_t(1024) << key;
+    if (key <= 11) return int64_t(131072) + int64_t(key - 7) * int64_t(32768);
+    return int64_t(262144) << (key - 11);
+}
+
+int Engine::room(int n) const {
+    return (int) std::min<int64_t>(room_size_for_key(room_key(n)), opt_.max_context);
+}
 
 int Engine::room_key(int n) const {
-    int key = 0;
-    for (int64_t r = 1024; r < pos_ + n; r *= 2) ++key;
+    const int64_t need = pos_ + n;
+    if (need <= 131072) {
+        int key = 0;
+        for (int64_t r = 1024; r < need; r *= 2) ++key;
+        return key;
+    }
+    if (need <= 262144) {
+        return 7 + (int) ((need - 131072 + 32767) / 32768);
+    }
+    int key = 11;
+    for (int64_t r = 262144; r < need && key < 29; r *= 2) ++key;
     return key;
 }
 

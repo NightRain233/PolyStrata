@@ -314,6 +314,7 @@ struct Options {
     float batch_mtp_min_hit = 0.60f;    ///< min decode VRAM expert hit EMA for partial-cache --batch-mtp auto
     SnapDtype snap_dtype = SnapDtype::kF32;   ///< rollback snapshot dtype (--snap-dtype f32|fp16|bf16)
     float draft_cache_boost = 1.0f;     ///< VRAM cache priority multiplier for MTP draft layer (--draft-cache-boost)
+    bool draft_cache_boost_explicit = false; ///< true when --draft-cache-boost or STRATA_DRAFT_CACHE_BOOST was set
     CheckpointDtype checkpoint_dtype = CheckpointDtype::kF32;   ///< host checkpoint state dtype (--checkpoint-dtype f32|bf16|q8_0)
     bool all_logits = false;      ///< size wlogits_ / Mmq::work for sliced eval_all_logits()
     bool hc_fp8 = false;          ///< opt-in Qwen4 row-scaled FP8 E4M3 Hyper-Connection rows (--hc-fp8 / STRATA_POLY_HC_FP8=1)
@@ -359,6 +360,11 @@ struct Layer {
     size_t u_bytes = 0, u_stride = 0;
     bool mixed() const { return u_type != gu_type; }
     size_t gu2() const { return gu_bytes + u_bytes; }   ///< an expert's gate and up: where its down starts in a slot
+    /// True when each expert's gate and up weights are contiguous in one interleaved tensor (ffn_gate_up_exps.weight).
+    bool fused_gate_up() const noexcept {
+        return exp_gate != nullptr && gu_bytes > 0 && u_bytes > 0 && exp_up == exp_gate + gu_bytes &&
+               u_stride == gu_stride && gu_stride >= gu_bytes && gu_stride - gu_bytes >= u_bytes;
+    }
     size_t gu_step = 0;   ///< from a staged expert's gate|up to the next one's: gu2(), and in a mixed layer whole
                           ///< blocks of both types, since MMQ takes the stride in blocks (Mmq::mul)
     // NVFP4 experts converted from NVIDIA's checkpoints: each expert's global scale of gate, up and down (the
@@ -652,6 +658,11 @@ public:
     static int default_metal_moe_dq_min_rows(int configured_min_rows, bool explicit_env, bool all_cached,
                                              uint64_t total_ram_bytes, bool is_apple10, bool autotune_on,
                                              int win_tokens) noexcept;
+    static constexpr int kDraftWarmExperts = 16;
+    static double compute_unprofiled_draft_seed(std::vector<double> trunk_values);
+    static double compute_draft_candidate_value(double raw_used, size_t bytes, int e, double draft_boost,
+                                                bool explicit_boost, bool has_prior, bool draft_unprofiled,
+                                                double draft_seed_value) noexcept;
 #if defined(STRATA_GPU_METAL)
     static uint64_t metal_system_ram_bytes();
     static bool parse_metal_bool_env(const char* raw, const char* name);
@@ -3168,6 +3179,7 @@ protected:
                          const std::vector<size_t>& outside_cnt_cls, size_t& slots_out, size_t& bytes_out);
     static int adaptive_swap_trade_cap(int base_cap, std::optional<uint64_t> avail_bytes,
                                        uint64_t min_free_bytes, int in_flight) noexcept;
+    float effective_draft_cache_boost() const noexcept;
     std::optional<uint64_t> swap_avail_cached_;
     std::chrono::steady_clock::time_point swap_avail_at_{};
     bool swap_avail_valid_ = false;

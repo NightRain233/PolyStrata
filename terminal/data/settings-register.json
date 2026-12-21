@@ -7891,7 +7891,7 @@
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 6908,
+     "line": 7205,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -7912,7 +7912,7 @@
    "last_date": "2026-12-11",
    "status": "opt-in",
    "owner": "poly",
-   "note": "opt-in (poly): expert cache priority multiplier for draft layer (default 1.0); same as --draft-cache-boost.",
+   "note": "opt-in (poly): expert cache priority multiplier for MTP draft layer (1.0..16.0, default 1.0 on CUDA/HIP/SYCL, auto 2.0 on partial-cache Metal; set 1.0 to disable auto boost); same as --draft-cache-boost.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -30746,7 +30746,16 @@
    "parse": "flag",
    "default_state": null,
    "code_default": null,
-   "engine_sets": [],
+   "engine_sets": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 7081
+    },
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 7083
+    }
+   ],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
@@ -30762,7 +30771,7 @@
    "last_date": "2026-12-11",
    "status": "opt-in",
    "owner": "quant",
-   "note": "1 enables bit-exact ARM64 NEON dotprod multi-row IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S dot_rows kernels in dot_neon.cpp; off by default",
+   "note": "1 enables bit-exact ARM64 NEON dotprod multi-row IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S dot_rows kernels in dot_neon.cpp; defaulted to 1 on ARM64 in strata-poly main.cpp (set 0 to disable), off by default in standalone/upstream strata",
    "retire_after": "",
    "retired_in": ""
   },

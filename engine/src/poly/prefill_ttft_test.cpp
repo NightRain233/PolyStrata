@@ -13,6 +13,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include <vector>
 
@@ -69,6 +71,154 @@ public:
     static int test_adaptive_swap_trade_cap(int base_cap, std::optional<uint64_t> avail_bytes,
                                             uint64_t min_free_bytes, int in_flight = 0) noexcept {
         return adaptive_swap_trade_cap(base_cap, avail_bytes, min_free_bytes, in_flight);
+    }
+    void set_pos_and_max_context(int64_t pos, int max_ctx) {
+        pos_ = pos;
+        opt_.max_context = max_ctx;
+    }
+    int test_room(int n) const { return room(n); }
+    int test_room_key(int n) const { return room_key(n); }
+    void set_draft_state(bool draft, float boost, bool explicit_boost, int expert_cap = -1) {
+        draft_ = draft;
+        opt_.draft_cache_boost = boost;
+        opt_.draft_cache_boost_explicit = explicit_boost;
+        expert_cap_ = expert_cap;
+    }
+    float test_effective_draft_cache_boost() const noexcept { return effective_draft_cache_boost(); }
+
+    void test_pool_read_fused_and_unfused_parity() {
+        namespace fs = std::filesystem;
+        const fs::path tmp = fs::temp_directory_path() / "polystrata_prefill_ttft_pool_read_test.bin";
+        struct Cleanup {
+            fs::path p;
+            ~Cleanup() {
+                std::error_code ec;
+                fs::remove(p, ec);
+            }
+        } cleanup{tmp};
+
+        constexpr int ne = 4;
+        constexpr size_t gu = 192;
+        constexpr size_t u_same = 192;
+        constexpr size_t u_mixed = 128;
+        constexpr size_t dn = 160;
+        // Build a synthetic file holding:
+        //   [0 .. fused_gu_end): fused gate|up (4 experts * (192 + 192) = 1536 bytes)
+        //   [off_gate ..):       unfused gate  (4 experts * 192 = 768 bytes)
+        //   [off_up ..):         unfused up    (4 experts * 192 = 768 bytes)
+        //   [off_up_mix ..):     mixed up      (4 experts * 128 = 512 bytes)
+        //   [off_down ..):       down          (4 experts * 160 = 640 bytes)
+        const size_t off_fused = 0;
+        const size_t off_gate = off_fused + (size_t) ne * (gu + u_same);
+        const size_t off_up = off_gate + (size_t) ne * gu;
+        const size_t off_up_mix = off_up + (size_t) ne * u_same;
+        const size_t off_down = off_up_mix + (size_t) ne * u_mixed;
+        const size_t total = off_down + (size_t) ne * dn;
+
+        std::vector<uint8_t> backing(total, 0);
+        for (int e = 0; e < ne; ++e) {
+            for (size_t i = 0; i < gu; ++i) {
+                const uint8_t b = (uint8_t) ((e * 37 + i * 3 + 11) & 0xFF);
+                backing[off_fused + (size_t) e * (gu + u_same) + i] = b;
+                backing[off_gate + (size_t) e * gu + i] = b;
+            }
+            for (size_t i = 0; i < u_same; ++i) {
+                const uint8_t b = (uint8_t) ((e * 53 + i * 5 + 29) & 0xFF);
+                backing[off_fused + (size_t) e * (gu + u_same) + gu + i] = b;
+                backing[off_up + (size_t) e * u_same + i] = b;
+            }
+            for (size_t i = 0; i < u_mixed; ++i) {
+                backing[off_up_mix + (size_t) e * u_mixed + i] = (uint8_t) ((e * 71 + i * 7 + 43) & 0xFF);
+            }
+            for (size_t i = 0; i < dn; ++i) {
+                backing[off_down + (size_t) e * dn + i] = (uint8_t) ((e * 97 + i * 11 + 61) & 0xFF);
+            }
+        }
+        {
+            std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(backing.data()), (std::streamsize) backing.size());
+            require(out.good(), "failed to write temp backing file for pool_read parity test");
+        }
+
+        views_.clear();
+        views_.push_back(FileView{backing.data(), backing.size(), tmp.string()});
+        const size_t slot_sz = gu + u_same + dn;
+        std::vector<uint8_t> pool_buf(2 * slot_sz, 0xA5);
+        pool_base_ = pool_buf.data();
+        pool_sizes_.assign(1, PoolSize{slot_sz, 0, 0, 2, 0, 0, 0});
+        pool_uncached_ = false;
+
+        Layer L_fused{};
+        L_fused.exp_gate = backing.data() + off_fused;
+        L_fused.exp_up = L_fused.exp_gate + gu;
+        L_fused.exp_down = backing.data() + off_down;
+        L_fused.gu_bytes = gu;
+        L_fused.u_bytes = u_same;
+        L_fused.d_bytes = dn;
+        L_fused.gu_stride = gu + u_same;
+        L_fused.u_stride = gu + u_same;
+        require(L_fused.fused_gate_up(), "fused gate+up layer must report fused_gate_up() == true");
+
+        Layer L_unfused{};
+        L_unfused.exp_gate = backing.data() + off_gate;
+        L_unfused.exp_up = backing.data() + off_up;
+        L_unfused.exp_down = backing.data() + off_down;
+        L_unfused.gu_bytes = gu;
+        L_unfused.u_bytes = u_same;
+        L_unfused.d_bytes = dn;
+        L_unfused.gu_stride = gu;
+        L_unfused.u_stride = u_same;
+        require(!L_unfused.fused_gate_up(), "unfused gate+up layer must report fused_gate_up() == false");
+
+        for (size_t e : {size_t(0), size_t(1), size_t(3)}) {
+            std::fill(pool_buf.begin(), pool_buf.end(), 0xCC);
+            PoolRead r_fused{e, 0, false};
+            PoolRead r_unfused{e, 1, false};
+            pool_read(L_fused, r_fused);
+            pool_read(L_unfused, r_unfused);
+            require(r_fused.ok && r_unfused.ok, "pool_read must succeed for both fused and unfused layouts");
+            require(std::memcmp(pool_buf.data(), pool_buf.data() + slot_sz, slot_sz) == 0,
+                    "fused pool_read must be bit-identical to unfused pool_read");
+        }
+
+        // Mixed-size unfused layout (u_bytes != gu_bytes, u_stride != gu_stride)
+        Layer L_mixed{};
+        L_mixed.exp_gate = backing.data() + off_gate;
+        L_mixed.exp_up = backing.data() + off_up_mix;
+        L_mixed.exp_down = backing.data() + off_down;
+        L_mixed.gu_bytes = gu;
+        L_mixed.u_bytes = u_mixed;
+        L_mixed.d_bytes = dn;
+        L_mixed.gu_stride = gu;
+        L_mixed.u_stride = u_mixed;
+        require(!L_mixed.fused_gate_up(), "mixed gate+up layer must report fused_gate_up() == false");
+        {
+            std::fill(pool_buf.begin(), pool_buf.end(), 0x5A);
+            PoolRead r_mix{2, 0, false};
+            pool_read(L_mixed, r_mix);
+            require(r_mix.ok, "mixed pool_read must succeed");
+            require(std::memcmp(pool_buf.data(), backing.data() + off_gate + 2 * gu, gu) == 0,
+                    "mixed pool_read gate bytes mismatch");
+            require(std::memcmp(pool_buf.data() + gu, backing.data() + off_up_mix + 2 * u_mixed, u_mixed) == 0,
+                    "mixed pool_read up bytes mismatch");
+            require(std::memcmp(pool_buf.data() + gu + u_mixed, backing.data() + off_down + 2 * dn, dn) == 0,
+                    "mixed pool_read down bytes mismatch");
+        }
+
+        // Guard edge cases for fused_gate_up(): adjacent 1-expert unfused (gu_stride < gu2()), null, zero bytes
+        Layer L_adj = L_unfused;
+        L_adj.exp_up = L_adj.exp_gate + L_adj.gu_bytes;   // adjacent in memory, but gu_stride == gu_bytes < gu2()
+        require(!L_adj.fused_gate_up(), "adjacent unfused layout with gu_stride < gu2() must not fuse");
+        Layer L_null = L_fused;
+        L_null.exp_gate = nullptr;
+        require(!L_null.fused_gate_up(), "null exp_gate must not fuse");
+        Layer L_zero = L_fused;
+        L_zero.gu_bytes = 0;
+        require(!L_zero.fused_gate_up(), "zero gu_bytes must not fuse");
+
+        pool_base_ = nullptr;
+        pool_sizes_.clear();
+        views_.clear();
     }
     float test_eff_skip(bool pb) const { return effective_prefill_skip_weight(pb); }
     int64_t test_prune(int n, int32_t* ids, float* w, float thresh = -1.f) const {
@@ -1856,6 +2006,130 @@ int main() {
                 "!all_cached stays 0");
         require(Engine::default_metal_moe_dq_min_rows(0, false, true, 64 * GiB, false, true, 16384) == 0,
                 "non-Apple10 (M4) stays 0");
+    }
+
+    // 11. 32K intermediate room() steps, fused gate+up pool_read, and MTP draft cache boost
+    {
+        // 11a. room() / room_key() powers of 2 <= 128K, 32K steps 128K..256K, doubling > 256K
+        PrefillTestEngine rm_eng;
+        struct RoomCase {
+            int64_t pos;
+            int n;
+            int max_ctx;
+            int want_key;
+            int want_room;
+        };
+        const RoomCase room_cases[] = {
+            {0, 1, 1048576, 0, 1024},
+            {1023, 1, 1048576, 0, 1024},
+            {1024, 1, 1048576, 1, 2048},
+            {65535, 1, 1048576, 6, 65536},
+            {131071, 1, 1048576, 7, 131072},
+            {131072, 1, 1048576, 8, 163840},
+            {163839, 1, 1048576, 8, 163840},
+            {163840, 1, 1048576, 9, 196608},
+            {196607, 1, 1048576, 9, 196608},
+            {199999, 1, 1048576, 10, 229376},   // 200K -> 224K (229,376) instead of 256K
+            {229375, 1, 1048576, 10, 229376},
+            {229376, 1, 1048576, 11, 262144},
+            {262143, 1, 1048576, 11, 262144},
+            {262144, 1, 1048576, 12, 524288},
+            {524287, 1, 1048576, 12, 524288},
+            {524288, 1, 1048576, 13, 1048576},
+            {200000, 1, 210000, 10, 210000},    // clamps to opt_.max_context
+        };
+        int prev_key = -1;
+        int prev_room = 0;
+        for (size_t i = 0; i < sizeof(room_cases) / sizeof(room_cases[0]); ++i) {
+            const RoomCase& c = room_cases[i];
+            rm_eng.set_pos_and_max_context(c.pos, c.max_ctx);
+            const int k = rm_eng.test_room_key(c.n);
+            const int r = rm_eng.test_room(c.n);
+            require(k == c.want_key, "room_key() mismatch");
+            require(r == c.want_room, "room() mismatch");
+            require(k >= 0 && k < 30, "room_key() must stay strictly below BasinKV sentinel 30");
+            if (c.max_ctx == 1048576) {
+                require(k >= prev_key && r >= prev_room, "room_key() and room() must be monotonic");
+                prev_key = k;
+                prev_room = r;
+            }
+        }
+
+        // 11b. Layer::fused_gate_up() & Engine::pool_read() fused/unfused/mixed parity
+        rm_eng.test_pool_read_fused_and_unfused_parity();
+
+        // 11c. Embedded MTP draft cache boost and unprofiled draft seed
+        rm_eng.set_draft_state(/*draft=*/false, 1.0f, false);
+        require(rm_eng.test_effective_draft_cache_boost() == 1.0f, "no draft -> boost 1.0");
+        rm_eng.set_draft_state(/*draft=*/true, 1.0f, /*explicit=*/true);
+        require(rm_eng.test_effective_draft_cache_boost() == 1.0f, "explicit --draft-cache-boost 1.0 must be honored");
+        rm_eng.set_draft_state(/*draft=*/true, 3.0f, /*explicit=*/true);
+        require(rm_eng.test_effective_draft_cache_boost() == 3.0f, "explicit --draft-cache-boost 3.0 must be honored");
+        rm_eng.set_draft_state(/*draft=*/true, 1.0f, /*explicit=*/false, /*expert_cap=*/2);
+        require(rm_eng.test_effective_draft_cache_boost() == 1.0f, "STRATA_GPU_EXPERTS pins default boost to 1.0");
+#if defined(STRATA_GPU_METAL)
+        rm_eng.set_draft_state(/*draft=*/true, 1.0f, /*explicit=*/false, /*expert_cap=*/-1);
+        require(rm_eng.test_effective_draft_cache_boost() == 2.0f, "Metal partial-cache draft auto-boosts to 2.0");
+#endif
+        require(Engine::compute_unprofiled_draft_seed({}) == 0.0, "empty trunk values -> 0 seed");
+        require(Engine::compute_unprofiled_draft_seed({0.0, -1.0, NAN}) == 0.0, "non-positive/NaN trunk -> 0 seed");
+        require(Engine::compute_unprofiled_draft_seed({10.0, 40.0, 20.0, 30.0}) == 40.0,
+                "75th-percentile trunk seed of 4 values");
+        require(Engine::compute_unprofiled_draft_seed({1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0}) == 7.0,
+                "75th-percentile trunk seed of 8 values");
+
+        // (a) Explicit draft_cache_boost = 1.0f (or non-Metal default 1.0f) disables both boost and unprofiled seeding.
+        constexpr size_t kSlotBytes = 1024;
+        require(Engine::compute_draft_candidate_value(0.0, kSlotBytes, 0, /*draft_boost=*/1.0, /*explicit_boost=*/true,
+                                                      /*has_prior=*/true, /*draft_unprofiled=*/true, 40.0) == 0.0,
+                "draft_boost=1.0 must disable unprofiled p75 draft seeding");
+        require(Engine::compute_draft_candidate_value(0.0, kSlotBytes, 0, /*draft_boost=*/1.0, /*explicit_boost=*/true,
+                                                      /*has_prior=*/false, /*draft_unprofiled=*/false, 0.0) == 0.0,
+                "draft_boost=1.0 must disable prior_.empty() 1e-6 draft seeding");
+        require(Engine::compute_draft_candidate_value(100.0, kSlotBytes, 0, /*draft_boost=*/1.0, /*explicit_boost=*/true,
+                                                      /*has_prior=*/true, /*draft_unprofiled=*/false, 0.0) ==
+                    100.0 / (double) kSlotBytes,
+                "draft_boost=1.0 must keep raw used/bytes");
+
+        // (b) Auto Metal boost (draft_boost=2.0, !explicit_boost) with prior_.empty() seeds ONLY kDraftWarmExperts (16),
+        //     not all 256 draft experts ahead of trunk experts.
+        int auto_empty_seeded = 0;
+        for (int e = 0; e < 256; ++e) {
+            const double v = Engine::compute_draft_candidate_value(0.0, kSlotBytes, e, /*draft_boost=*/2.0,
+                                                                   /*explicit_boost=*/false, /*has_prior=*/false,
+                                                                   /*draft_unprofiled=*/false, 0.0);
+            if (e < Engine::kDraftWarmExperts) {
+                require(v > 0.0, "auto boost with prior_.empty() must seed e < kDraftWarmExperts");
+                ++auto_empty_seeded;
+            } else {
+                require(v == 0.0, "auto boost with prior_.empty() must NOT seed e >= kDraftWarmExperts");
+            }
+        }
+        require(auto_empty_seeded == Engine::kDraftWarmExperts, "expected exactly 16 auto-seeded draft experts");
+
+        // Explicit --draft-cache-boost > 1.0 with prior_.empty() still seeds all draft experts as requested.
+        require(Engine::compute_draft_candidate_value(0.0, kSlotBytes, 255, /*draft_boost=*/2.0,
+                                                      /*explicit_boost=*/true, /*has_prior=*/false,
+                                                      /*draft_unprofiled=*/false, 0.0) > 0.0,
+                "explicit draft_cache_boost > 1.0 with prior_.empty() preserves full draft layer tie-breaker");
+
+        // Unprofiled draft with !prior_.empty() under draft_boost > 1.0 seeds only e < kDraftWarmExperts with p75 seed.
+        require(Engine::compute_draft_candidate_value(0.0, kSlotBytes, 0, /*draft_boost=*/2.0, /*explicit_boost=*/false,
+                                                      /*has_prior=*/true, /*draft_unprofiled=*/true, 40.0) == 40.0,
+                "unprofiled draft e=0 gets trunk p75 seed under draft_boost > 1.0");
+        require(Engine::compute_draft_candidate_value(0.0, kSlotBytes, Engine::kDraftWarmExperts - 1,
+                                                      /*draft_boost=*/2.0, /*explicit_boost=*/false, /*has_prior=*/true,
+                                                      /*draft_unprofiled=*/true, 40.0) == 40.0,
+                "unprofiled draft e=15 gets trunk p75 seed under draft_boost > 1.0");
+        require(Engine::compute_draft_candidate_value(0.0, kSlotBytes, Engine::kDraftWarmExperts,
+                                                      /*draft_boost=*/2.0, /*explicit_boost=*/false, /*has_prior=*/true,
+                                                      /*draft_unprofiled=*/true, 40.0) == 0.0,
+                "unprofiled draft e=16 gets 0.0");
+        // Profiled draft counts multiply by draft_boost cleanly.
+        require(Engine::compute_draft_candidate_value(100.0, kSlotBytes, 200, /*draft_boost=*/2.0,
+                                                      /*explicit_boost=*/false, /*has_prior=*/true,
+                                                      /*draft_unprofiled=*/false, 0.0) == 200.0 / (double) kSlotBytes,
+                "profiled draft expert multiplies raw_used by draft_boost");
     }
 
     std::puts("prefill_ttft_test: ALL PASSED");

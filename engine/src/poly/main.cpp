@@ -7121,7 +7121,7 @@ void usage() {
                  "                         (default, byte-identical), fp16 (half VRAM, auto-switches to bf16 on\n"
                  "                         overflow), or bf16 (half VRAM, full F32 range; STRATA_SNAP_DTYPE)\n"
                  "  --draft-cache-boost F  VRAM expert cache priority multiplier for the MTP draft layer\n"
-                 "                         (1.0..16.0, default 1.0 = off; STRATA_DRAFT_CACHE_BOOST)\n"
+                 "                         (1.0..16.0, default 1.0, or 2.0 auto on Metal; STRATA_DRAFT_CACHE_BOOST)\n"
                  "  --check-batch K        with --tokens and --batch K or more: K prompts answered on their own and\n"
                  "                         then together, compared token by token (takes --kv-whole and\n"
                  "                         --cpu-share 0 and freezes the experts' split, so the expert cache stays as\n"
@@ -7338,6 +7338,14 @@ static bool poly_load_control_vectors(const Options& o, std::string& err) {
 int main(int argc, char** argv) {
     std::set_terminate(on_terminate);
     no_power_throttling();
+#if defined(__aarch64__) || defined(_M_ARM64)
+    // Enable ARM64 NEON multi-row dot kernels by default unless the caller explicitly sets STRATA_NEON_DOT_ROWS (e.g. =0).
+#ifdef _WIN32
+    if (!std::getenv("STRATA_NEON_DOT_ROWS")) _putenv_s("STRATA_NEON_DOT_ROWS", "1");
+#else
+    setenv("STRATA_NEON_DOT_ROWS", "1", 0);
+#endif
+#endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     // The cached experts' warp kernel and 32 of them a launch (native_mmvq_slots_wide()), the HIP build's default,
     // here too unless STRATA_SLOTS_WARP says otherwise: the same bits, and on lab-pro6000 (RTX PRO 6000) Qwen3.6
@@ -7465,6 +7473,7 @@ int main(int argc, char** argv) {
             return 2;
         }
         o.draft_cache_boost = x;
+        o.draft_cache_boost_explicit = true;
     }
     if (const char* v = std::getenv("STRATA_RADIX_PREFIX"); v && *v) {
         bool on = false;
@@ -7876,6 +7885,7 @@ int main(int argc, char** argv) {
                 return 2;
             }
             o.draft_cache_boost = x;
+            o.draft_cache_boost_explicit = true;
         } else {
             cli_handled = false;
         }
