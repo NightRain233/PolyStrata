@@ -1090,6 +1090,7 @@ public:
     }
     void set_pending_free(const strata::poly::MetalPendingFreeSnapshot& snap) { metal_pending_free_ = snap; }
     size_t pending_freed_bytes() const { return metal_pending_free_.freed_bytes; }
+    size_t pending_pageable_freed_bytes() const { return metal_pending_free_.pageable_freed_bytes; }
     size_t buf_count() const { return bufs_.size(); }
     void* buf_ptr(size_t i) const { return bufs_[i].p; }
     size_t buf_cap(size_t i) const { return bufs_[i].capacity; }
@@ -1718,6 +1719,39 @@ void test_metal_cover_budget_shrink() {
             require(refill.cache_bytes() == expected_refill, "cache_bytes must reflect grow-only refill");
             require(refill.pending_freed_bytes() == 0, "MetalPendingFreeGuard must restore metal_pending_free_");
         }
+
+        // (c) Partial slab growth before refill throws STILL refreshes VM baseline while restoring metal_pending_free_.
+        {
+            MetalCoverBudgetTestEngine partial(specs, /*max_ctx=*/4097);
+            partial.mock_total_ram = uint64_t(16) << 30;
+            partial.mock_vm = {4000 * MiB, 1000 * MiB, 1536 * MiB, 1000 * MiB, true, 2, 50 * MiB};
+            partial.mock_host = 1536 * MiB;
+            partial.attach_mock_exp(2000 * MiB);
+            partial.mock_non_cache_metal = 2000 * MiB;
+            partial.mock_host_extra = 0;
+
+            partial.on_drop_recordings_cb = [&]() {
+                partial.mock_host = 1536 * MiB + kOldCap;
+                partial.mock_vm.reclaimable_bytes = 1536 * MiB + kOldCap;
+                partial.mock_vm.wired_bytes = 4000 * MiB - kOldCap;
+            };
+            partial.on_resize = [&](size_t) {
+                if (partial.resizes == 2) {
+                    // Simulate swap/swapout moving during partial slab reload before throwing.
+                    partial.mock_vm.swap_used_bytes = 1040 * MiB;
+                    partial.mock_vm.swapout_bytes = 75 * MiB;
+                    throw std::runtime_error("injected post-cover partial refill throw");
+                }
+            };
+
+            partial.grow(4097);
+            require(partial.covered() == 4097 && partial.resizes == 2,
+                    "partial post-cover refill throw must preserve completed KV growth");
+            require(partial.pending_freed_bytes() == 0,
+                    "partial post-cover refill throw must restore metal_pending_free_");
+            require(partial.swap_prev_bytes() == 1040 * MiB && partial.swapout_window_base_bytes() == 75 * MiB,
+                    "partial post-cover refill throw must still refresh VM swap baseline");
+        }
     }
 #endif
 
@@ -2141,6 +2175,118 @@ void test_metal_end_read_reclaim() {
         require(eng.resizes == 0 && eng.cache_bytes() == kHeld,
                 "end_read(false) must skip expert-cache refill");
         require(eng.pending_freed_bytes() == 0, "end_read(false) must leave metal_pending_free_ at 0");
+    }
+
+    // 15. Monotonic single-cushion regression for raw_target in (512 MiB, 768 MiB] under both
+    //     held == 0 and pre_below_reserve == true (guards against double-deducting kMetalRefillCushion).
+    {
+        // 15a. held == 0, raw_target = 540 MiB -> must yield 284 MiB (single 256 MiB cushion, NOT 28 MiB / skipped).
+        {
+            MetalCoverBudgetTestEngine eng;
+            eng.mock_total_ram = uint64_t(16) << 30;
+            const size_t freed = 600 * MiB;
+            eng.mock_vm = {8000 * MiB, 4000 * MiB, 1476 * MiB, 0, true, 2, 0};
+            eng.mock_host = 1476 * MiB; // 1476 + 600 - 1536 = 540 MiB raw
+            eng.attach_mock_exp(0);
+            eng.clear_mock_exp_ptr();
+            eng.mock_non_cache_metal = 5500 * MiB;
+            eng.mock_host_extra = 0;
+            eng.attach_mock_prompt_h_res(freed);
+
+            eng.end_read();
+            require(eng.resizes == 1 && eng.last_resize_limit == 284 * MiB && eng.cache_bytes() == 284 * MiB,
+                    "15a: held == 0 at raw_target 540 MiB must apply cushion once (-> 284 MiB)");
+        }
+
+        // 15b. held == 0, raw_target = 768 MiB -> must yield 512 MiB (single 256 MiB cushion, NOT 256 MiB).
+        {
+            MetalCoverBudgetTestEngine eng;
+            eng.mock_total_ram = uint64_t(16) << 30;
+            const size_t freed = 800 * MiB;
+            eng.mock_vm = {8500 * MiB, 4000 * MiB, 1504 * MiB, 0, true, 2, 0};
+            eng.mock_host = 1504 * MiB; // 1504 + 800 - 1536 = 768 MiB raw
+            eng.attach_mock_exp(0);
+            eng.clear_mock_exp_ptr();
+            eng.mock_non_cache_metal = 5500 * MiB;
+            eng.mock_host_extra = 0;
+            eng.attach_mock_prompt_h_res(freed);
+
+            eng.end_read();
+            require(eng.resizes == 1 && eng.last_resize_limit == 512 * MiB && eng.cache_bytes() == 512 * MiB,
+                    "15b: held == 0 at raw_target 768 MiB must apply cushion once (-> 512 MiB)");
+        }
+
+        // 15c. pre_below_reserve == true (held = 100 MiB < 1536 - 1336 = 200 MiB), raw_target = 540 MiB -> 284 MiB.
+        {
+            MetalCoverBudgetTestEngine eng;
+            eng.mock_total_ram = uint64_t(16) << 30;
+            const size_t held = 100 * MiB;
+            const size_t freed = 640 * MiB;
+            eng.mock_vm = {8500 * MiB, 4000 * MiB, 1336 * MiB, 0, true, 2, 0};
+            eng.mock_host = 1336 * MiB; // 1336 + 640 + 100 - 1536 = 540 MiB raw
+            eng.attach_mock_exp(held);
+            eng.mock_non_cache_metal = 5500 * MiB;
+            eng.mock_host_extra = 0;
+            eng.attach_mock_prompt_h_res(freed);
+
+            eng.end_read();
+            require(eng.resizes == 1 && eng.last_resize_limit == 284 * MiB && eng.cache_bytes() == 284 * MiB,
+                    "15c: pre_below_reserve at raw_target 540 MiB must apply cushion once (-> 284 MiB)");
+        }
+
+        // 15d. pre_below_reserve == true (held = 100 MiB < 1536 - 1336 = 200 MiB), raw_target = 768 MiB -> 512 MiB.
+        {
+            MetalCoverBudgetTestEngine eng;
+            eng.mock_total_ram = uint64_t(16) << 30;
+            const size_t held = 100 * MiB;
+            const size_t freed = 868 * MiB;
+            eng.mock_vm = {8500 * MiB, 4000 * MiB, 1336 * MiB, 0, true, 2, 0};
+            eng.mock_host = 1336 * MiB; // 1336 + 868 + 100 - 1536 = 768 MiB raw
+            eng.attach_mock_exp(held);
+            eng.mock_non_cache_metal = 5500 * MiB;
+            eng.mock_host_extra = 0;
+            eng.attach_mock_prompt_h_res(freed);
+
+            eng.end_read();
+            require(eng.resizes == 1 && eng.last_resize_limit == 512 * MiB && eng.cache_bytes() == 512 * MiB,
+                    "15d: pre_below_reserve at raw_target 768 MiB must apply cushion once (-> 512 MiB)");
+        }
+    }
+
+    // 16. Nested metal_pending_free_ composition in end_read() preserves outer wired + pageable credits and restores them.
+    {
+        MetalCoverBudgetTestEngine eng;
+        eng.mock_total_ram = uint64_t(16) << 30;
+        const size_t cap16 = eng.test_small_ram_cap();
+        eng.mock_vm = {8500 * MiB, 4000 * MiB, 1500 * MiB, 0, true, 2, 0};
+        eng.mock_host = 1500 * MiB;
+        eng.attach_mock_exp(kHeld);
+        eng.mock_non_cache_metal = kBaseMetal;
+        eng.mock_host_extra = cap16 - (kBaseMetal + kPromptFreed + kHeld);
+        eng.attach_mock_prompt_h_res(kPromptFreed);
+
+        strata::poly::MetalPendingFreeSnapshot outer{};
+        outer.freed_bytes = 100 * MiB;
+        outer.pageable_freed_bytes = 50 * MiB;
+        outer.pre_file_backed = 1500 * MiB;
+        outer.pre_vm = eng.mock_vm;
+        eng.set_pending_free(outer);
+
+        size_t observed_wired = 0;
+        size_t observed_pageable = 0;
+        eng.on_resize = [&](size_t) {
+            observed_wired = eng.pending_freed_bytes();
+            observed_pageable = eng.pending_pageable_freed_bytes();
+        };
+
+        eng.end_read();
+        require(eng.resizes == 1, "16: nested end_read() must still refill");
+        require(observed_wired == outer.freed_bytes + kPromptFreed &&
+                    observed_pageable == outer.pageable_freed_bytes,
+                "16: end_read() must compose freed_prompt onto outer wired + pageable pending-free snapshot");
+        require(eng.pending_freed_bytes() == outer.freed_bytes &&
+                    eng.pending_pageable_freed_bytes() == outer.pageable_freed_bytes,
+                "16: end_read() must restore exact outer metal_pending_free_ snapshot on exit");
     }
 #endif
     std::printf("  [PASS] test_metal_end_read_reclaim\n");

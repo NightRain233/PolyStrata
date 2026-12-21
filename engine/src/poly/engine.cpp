@@ -3479,7 +3479,7 @@ void Engine::metal_release_all_slabs() {
     }
 }
 
-size_t Engine::metal_compute_target_cache_bytes(bool for_runtime_mind) {
+size_t Engine::metal_compute_target_cache_bytes(bool for_runtime_mind, bool force_refill_cushion) {
     size_t free_b = 0, total_b = 0;
     ck(cudaMemGetInfo(&free_b, &total_b), "balanced Metal budget");
     reserve_mib_ = opt_.vram_reserve_mib >= 0 ? std::max(opt_.vram_reserve_mib, 256) : 256;
@@ -3520,7 +3520,7 @@ size_t Engine::metal_compute_target_cache_bytes(bool for_runtime_mind) {
     }
     if (metal_cache_limit_ != SIZE_MAX) {
         target = std::min(target, metal_cache_limit_);
-    } else if (target > held && target > (size_t(512) << 20)) {
+    } else if (target > held && (target > (size_t(512) << 20) || force_refill_cushion)) {
         target = std::max(held, target > kMetalRefillCushion ? target - kMetalRefillCushion : 0);
     }
     return target;
@@ -4337,12 +4337,13 @@ void Engine::metal_cover(int64_t end) {
             throw KvFull("balanced Metal KV growth needs memory held by frozen experts; reduce context or unfreeze the cache");
         throw KvFull("not enough unified memory to grow the Metal attention cache; existing rows are preserved");
     }
-    const auto release = [&](void* p) {
+    const auto release = [&](void* p, bool nothrow = false) {
         if (!p) return;
         const auto it = std::find(dev_allocs_.begin(), dev_allocs_.end(), p);
         if (it != dev_allocs_.end()) dev_allocs_.erase(it);
         untrack_dev_alloc(p);
-        ck(cudaFree(p), "retiring a Metal attention cache");
+        if (nothrow) (void) cudaFree(p);
+        else ck(cudaFree(p), "retiring a Metal attention cache");
     };
     bool graphs_invalidated = false;
     bool any_migrated = false;
@@ -4365,7 +4366,7 @@ void Engine::metal_cover(int64_t end) {
                 }
             } catch (...) {
                 (void) cudaStreamSynchronize(cs(st_));
-                release(p);
+                release(p, /*nothrow=*/true);
                 throw;
             }
             bufs_[r.index].p = p;
@@ -4401,19 +4402,19 @@ void Engine::metal_cover(int64_t end) {
             const size_t net_wired_freed = cache_freed > net_delta ? cache_freed - net_delta : 0;
             const MetalPendingFreeSnapshot kv_free_snap = metal_compose_pending_free_snapshot(
                 metal_pending_free_, net_wired_freed, /*pageable_freed_bytes=*/0, cover_pre_file_backed, cover_pre_vm);
+            const size_t before_refill_bytes = metal_cache_bytes_;
+            const int before_refill_exp = cached_;
             try {
-                bool refilled = false;
-                {
-                    MetalPendingFreeGuard kv_free_guard(metal_pending_free_, kv_free_snap);
-                    const size_t refill_target = metal_compute_target_cache_bytes(/*for_runtime_mind=*/false);
-                    if (refill_target > metal_cache_bytes_) {
-                        metal_resize_cache(refill_target);
-                        refilled = true;
-                    }
+                MetalPendingFreeGuard kv_free_guard(metal_pending_free_, kv_free_snap);
+                const size_t refill_target = metal_compute_target_cache_bytes(/*for_runtime_mind=*/false);
+                if (refill_target > metal_cache_bytes_) {
+                    metal_resize_cache(refill_target);
                 }
-                if (refilled) metal_refresh_vm_baseline();
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "strata-poly: Metal expert cache remains reduced: %s\n", e.what());
+            }
+            if (metal_cache_bytes_ > before_refill_bytes || cached_ > before_refill_exp) {
+                metal_refresh_vm_baseline();
             }
         }
     }
@@ -9606,11 +9607,12 @@ void Engine::end_read(bool allow_refill) {
         if (st_) sync_st("metal end_read");
         const bool can_refill =
             allow_refill && opt_.gpu_experts && n_moe_ > 0 && expert_cap_ < 0 && !freeze_experts_ && !all_cached();
-        MetalPendingFreeSnapshot end_free_snap{};
+        std::optional<uint64_t> pre_file_backed;
+        MetalVmStats pre_vm{};
         size_t before_alloc = 0;
         if (can_refill) {
-            end_free_snap.pre_file_backed = metal_host_available();
-            end_free_snap.pre_vm = metal_vm_stats();
+            pre_file_backed = metal_host_available();
+            pre_vm = metal_vm_stats();
             before_alloc = metal_current_allocated_bytes();
         }
         free_h_res();
@@ -9628,7 +9630,8 @@ void Engine::end_read(bool allow_refill) {
                 const bool swap_growing = metal_swap_is_growing_calc(
                     post_vm, metal_swap_prev_bytes_, metal_swap_low_bytes_, metal_swapout_window_base_bytes_);
                 if (post_pressure < kMetalVmPressureCritical && !swap_growing) {
-                    end_free_snap.freed_bytes = freed_prompt;
+                    const MetalPendingFreeSnapshot end_free_snap = metal_compose_pending_free_snapshot(
+                        metal_pending_free_, freed_prompt, /*pageable_freed_bytes=*/0, pre_file_backed, pre_vm);
                     const size_t before_bytes = metal_cache_bytes_;
                     const int before_exp = cached_;
                     const size_t before_slabs = metal_slabs_.size();
@@ -9637,19 +9640,16 @@ void Engine::end_read(bool allow_refill) {
                     try {
                         MetalPendingFreeGuard end_free_guard(metal_pending_free_, end_free_snap);
                         const size_t held = metal_cache_bytes_;
-                        size_t target = metal_compute_target_cache_bytes(/*for_runtime_mind=*/false);
                         const size_t small_cap = metal_small_ram_cap();
                         const size_t host_reserve = metal_effective_host_reserve(
                             metal_host_reserve(), metal_external_reserve_bytes(), small_cap,
                             /*for_runtime_mind=*/false);
                         const bool pre_below_reserve =
-                            end_free_snap.pre_file_backed &&
-                            (*end_free_snap.pre_file_backed < host_reserve) &&
-                            (held < host_reserve - *end_free_snap.pre_file_backed);
-                        if (metal_cache_limit_ == SIZE_MAX && target > held && target <= (size_t(512) << 20) &&
-                            (held == 0 || pre_below_reserve)) {
-                            target = std::max(held, target > kMetalRefillCushion ? target - kMetalRefillCushion : 0);
-                        }
+                            pre_file_backed &&
+                            (*pre_file_backed < host_reserve) &&
+                            (held < host_reserve - *pre_file_backed);
+                        const bool force_cushion = (held == 0 || pre_below_reserve);
+                        size_t target = metal_compute_target_cache_bytes(/*for_runtime_mind=*/false, force_cushion);
                         const size_t max_reclaim =
                             held > SIZE_MAX - freed_prompt ? SIZE_MAX : held + freed_prompt;
                         target = std::min(target, max_reclaim);

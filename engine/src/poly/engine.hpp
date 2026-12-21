@@ -2163,7 +2163,7 @@ protected:
     }
     void metal_register_slab_indirect();
     void metal_release_all_slabs();
-    size_t metal_compute_target_cache_bytes(bool for_runtime_mind);
+    size_t metal_compute_target_cache_bytes(bool for_runtime_mind, bool force_refill_cushion = false);
     size_t metal_shrink_cache(size_t target_bytes);
     int metal_grow_cache(size_t target_bytes, int max_slabs = 0,
                          const std::function<bool()>& should_yield = {});

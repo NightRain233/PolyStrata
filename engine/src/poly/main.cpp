@@ -1292,7 +1292,9 @@ struct Session {
         const int prefill_scope_n = (int) std::min<int64_t>(prefill_total, INT_MAX);
         Engine::PrefillScope prefill_scope(engine, prefill_scope_n);
         if (!pictures_any && co_read.empty()) engine.set_prompt_end_hint(n);
-        if (!stop.load() && n > engine.pos() && n <= engine.max_context()) {
+        // Solo mode only (!between): under --batch >= 2, BYIELD can preempt after chunk 1, so pre-growing
+        // seq 0 KV to the full prompt length would pin unused unified memory that Metal trim_kv() does not shrink.
+        if (!between && !stop.load() && n > engine.pos() && n <= engine.max_context()) {
             struct CacheSyncGuard {
                 Session& s;
                 const std::function<void()>* on_change;
