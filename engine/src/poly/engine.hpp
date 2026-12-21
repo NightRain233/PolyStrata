@@ -1694,8 +1694,17 @@ protected:
     void lin(const Dev& w, const float* x, float* y, int n, const void* xq = nullptr, int rows_per_x = 0);
     void lin_half(const Dev& w, const float* x, float* y, int n, const void* x_h, int rows_per_x = 0);
     /// lin(w1 -> y1) and lin(w2 -> y2) of one input, in one launch where the two are Q8_0 of one shape.
-    void lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, float* y2, int n, const void* xq);
+    void lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, float* y2, int n, const void* xq,
+                  bool xq_is_half = false);
     void lin_raw(const Dev& w, const float* x, float* y, int n, const void* xq, int rows_per_x, bool xq_is_half = false);
+    /// Fused residual add (optional) + RMS norm + projection input quantization (FP16 into mqx_ on Metal prefill,
+    /// else Q8_1 into xq_q8). Returns the populated input buffer (or nullptr) and sets xq_is_half accordingly.
+    const void* norm_proj_in(float* r, const float* add, const float* w, float* xn, void* xq_q8,
+                             bool& xq_is_half, int n, float eps = -1.0f);
+    /// Fused dense FFN: Metal decode uses 2-launch dense_gu_{swiglu,geglu}_q8 + down; Metal prefill uses
+    /// lin_pair + {swiglu_clamp_half,geglu_half} into mqx_ + lin_half(down); safe fallback elsewhere.
+    void dense_ffn_fused(const Dev& gate, const Dev& up, const Dev& down, const float* x, const void* xq,
+                         bool xq_is_half, float* y, int n, bool gelu = false, float clamp = 0.0f);
     /// Products of one x, nothing writing x between them: in the scope a prompt's lin() quantizes x once for the
     /// products of one type (SYCL: Mmq::quantize() writes the same halves each time, so the same bits).  Scopes nest.
     /// STRATA_SYCL_QUANTIZE_ONCE=0: each product quantizes x, as before.

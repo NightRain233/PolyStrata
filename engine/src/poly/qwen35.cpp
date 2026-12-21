@@ -6,6 +6,7 @@
 #include "q35_scratch_arena.hpp"
 
 #include "fattn.hpp"
+#include "mmq.hpp"
 
 #include "runtime.hpp"
 #include "strata/poly/kernels.hpp"
@@ -23,7 +24,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace strata::poly {
@@ -42,6 +45,7 @@ constexpr size_t kQ8WorkRows = 2048;
 void Qwen35::begin_pass() {
     blocks_.assign(layers_.size(), Block{});
     n_gdn_ = n_attn_ = 0;
+    pending_ffn_add_ = false;
 }
 
 Qwen35::~Qwen35() {
@@ -854,8 +858,11 @@ void Qwen35::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int
 // The gated delta net.  One projection gives the queries, keys and values, which a convolution over the last
 // four tokens mixes; another gives the gate of the output.
 void Qwen35::gdn(Block& B, int n) {
-    lin_pair(B.wqkv, B.wz, xn_, proj_, z_, n, xq_);
-    lin_pair(B.alpha, B.beta, xn_, alpha_, beta_, n, xq_);
+    {
+        SameX same(*this);
+        lin_pair(B.wqkv, B.wz, xn_, proj_, z_, n, xq_);
+        lin_pair(B.alpha, B.beta, xn_, alpha_, beta_, n, xq_);
+    }
 #if !defined(STRATA_GPU_METAL)
     if (rows_of_) {   // step(): each sequence's rows with its own convolution and state, all sequences a launch
         // a token and its guess (step() with guesses) are a sequence's two rows, leaving the state after the first
@@ -900,6 +907,24 @@ void Qwen35::gdn(Block& B, int n) {
     } else {
         conv4_silu(proj_, B.past, fp(B.conv), qkv_, conv_dim_, n, st_,
                    snap_bits_ ? snap_at_ + (B.past - state_) : nullptr, rec_n_, snap_bits_);
+#if defined(STRATA_GPU_METAL)
+        const bool wo_takes_half =
+            metal_gdn_strided_enabled() && !recording_ && !in_step_ && !opt_.dump && n >= kStageRows &&
+            mqx_ != nullptr && mm_rows_active(B.wo.n_in) &&
+            (size_t) n * (size_t) B.wo.n_in * sizeof(uint16_t) <= mqx_bytes_ &&
+            B.wo.p != nullptr && B.wo.type != kTypeF32 && B.wo.type != kTypeBF16 &&
+            mmq_ && Mmq::fits((int) B.wo.type, B.wo.n_out, B.wo.n_in) &&
+            !(half_sum_guard_ && Mmq::half_sums((int) B.wo.type)) &&
+            !prompt_lent_ && !work_lent_;
+        if (wo_takes_half) {
+            drop_held_x();
+            gdn_step_strided(qkv_, alpha_, beta_, 0, fp(B.dt), fp(B.a), B.s, z_, 0, fp(B.o_norm),
+                             gated_, mqx_, s_dim_, v_heads_, k_heads_, n, rms_eps_, st_,
+                             snap_bits_ ? snap_at_ + (B.s - state_) : nullptr, rec_n_, snap_bits_);
+            lin_half(B.wo, gated_, ao_, n, mqx_);
+            return;
+        }
+#endif
 #ifdef STRATA_POLY_GDN_MMA
         if (!(gdn_mma_.enabled() && !recording_ && gdn_mma_step(qkv_, alpha_, beta_, fp(B.dt), fp(B.a), B.s, z_, fp(B.o_norm), gated_,
                                           s_dim_, v_heads_, k_heads_, n, rms_eps_, st_, snap_bits_ != 0)))
@@ -913,9 +938,12 @@ void Qwen35::gdn(Block& B, int n) {
 // gdn() for a block of guesses (Engine::guess_block()): the block's tokens see each other and the state is only
 // read.  The scratch of the attention's scores holds the block's weights: no attention runs meanwhile.
 void Qwen35::gdn_block_pass(Block& B, int n) {
-    lin(B.wqkv, xn_, proj_, n, xq_);
-    lin(B.wz, xn_, z_, n, xq_);
-    lin(B.alpha, xn_, alpha_, n, xq_);
+    {
+        SameX same(*this);
+        lin(B.wqkv, xn_, proj_, n, xq_);
+        lin(B.wz, xn_, z_, n, xq_);
+        lin(B.alpha, xn_, alpha_, n, xq_);
+    }
     conv4_block_silu(proj_, B.past, fp(B.conv), fp(B.conv_right), qkv_, conv_dim_, n, st_);
     gdn_block(qkv_, alpha_, beta_, fp(B.dt), fp(B.a), B.s, z_, fp(B.o_norm), fp(B.bd_scale), fp(B.bd_hist_b),
               fp(B.bd_hist_c), gated_, score_, s_dim_, v_heads_, k_heads_, n, rms_eps_, st_);
@@ -1175,10 +1203,13 @@ void Qwen35::attn_run(Block& B, int il, int64_t pos, int n, bool whole) {
     if (recording_) throw std::logic_error("a streamed attention layer is not recorded: its copies come from the host");
     int64_t first;
     const int32_t* axes = turns(pos, n, &first);
-    lin(B.wq, xn_, qg_, n, xq_);
-    head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first, n, rms_eps_,
-                   st_, nullptr, axes, sections_, nullptr);
-    attn_store(B, pos, n);
+    {
+        SameX same(*this);
+        lin(B.wq, xn_, qg_, n, xq_);
+        head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first, n, rms_eps_,
+                       st_, nullptr, axes, sections_, nullptr);
+        attn_store(B, pos, n);
+    }
     attn_stream(B, il, pos, n, whole, q_, att_);
     mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_);
     lin(B.wo, att_, ao_, n);
@@ -1388,11 +1419,13 @@ int Qwen35::head_key(int il, int n) const {
 void Qwen35::on_eval_abort() {
     if (kv_stream_) ck(cudaStreamSynchronize(cs(kv_stream_)), "abort kv_stream");
     prefetched_il_ = -1;
+    pending_ffn_add_ = false;
 }
 
 void Qwen35::on_reset() {
     if (kv_stream_) ck(cudaStreamSynchronize(cs(kv_stream_)), "reset kv_stream");
     prefetched_il_ = -1;
+    pending_ffn_add_ = false;
     if (BasinKvPool* pool = basinkv_cur()) pool->reset_all(st_);
 }
 
@@ -1426,10 +1459,12 @@ bool Qwen35::can_record(int n) const {
 }
 
 void Qwen35::on_before_capture() {
+    pending_ffn_add_ = false;
     for (auto& p : basinkvs_) if (p) p->join_all_pending(st_);
 }
 
 void Qwen35::on_end_capture() {
+    pending_ffn_add_ = false;
     for (auto& p : basinkvs_) if (p) p->join_bg_in_capture(st_);
 }
 
@@ -1500,6 +1535,8 @@ void Qwen35::attn_basinkv(Block& B, int, int64_t pos, int n, bool whole) {
     const int32_t* axes = turns(pos, n, &first);
     const bool graph_cap = recording_ && !direct_;
     const long long* at = graph_cap ? at_ : nullptr;
+    std::optional<SameX> same;
+    same.emplace(*this);
     lin(B.wq, xn_, qg_, n, xq_);
     head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first, n, rms_eps_,
                    st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
@@ -1521,6 +1558,7 @@ void Qwen35::attn_basinkv(Block& B, int, int64_t pos, int n, bool whole) {
     if (graph_cap) {
         if (n != 1 || whole) throw std::logic_error("BasinKV graph capture supports single-token decode only");
         attn_store(B, pos, 1);
+        same.reset();
         const long long* d_epos = pool->d_eff_pos(B.basin_layer);
         const int eff_room = pos < res ? std::min({room(1), res, opt_.max_context}) : std::min(res, opt_.max_context);
         const int64_t bucket_pos = pos < res ? pos : (int64_t) res - 1;
@@ -1534,6 +1572,7 @@ void Qwen35::attn_basinkv(Block& B, int, int64_t pos, int n, bool whole) {
         pool->submit_lookahead_graph_f32(B.basin_layer, q_, st_);
     } else if (n == 1 && !whole) {
         attn_store(B, pos, 1);
+        same.reset();
         const int64_t epos = pool->effective_pos(pos);
         if (!(fdec_ && epos >= fdec_from_ &&
               (q8_hot ? fdec_q8(q_, kq8, vq8, epos, 1, nullptr, 0, att_, head_dim_, n_head_, n_kv_, scale, score_,
@@ -1545,6 +1584,7 @@ void Qwen35::attn_basinkv(Block& B, int, int64_t pos, int n, bool whole) {
         pool->submit_lookahead_f32(B.basin_layer, q_, st_);
     } else if (pos + n <= res) {
         attn_store(B, pos, n);
+        same.reset();
         if (whole) {
             attend(q_, hk, hv, pos, n, score_, chunk_, att_, head_dim_, n_head_, n_kv_, scale, st_, 0, 0, true,
                    nullptr, 0, 0, kq8, vq8);
@@ -1569,6 +1609,7 @@ void Qwen35::attn_basinkv(Block& B, int, int64_t pos, int n, bool whole) {
         // Long-context speculative decoding window: compute K/V once, then step by contiguous block segments so
         // every token attends over the zero-hole sparse hot slab with exact causal ordering.
         lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
+        same.reset();
         head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, first, n, rms_eps_,
                        st_, nullptr, axes, sections_, nullptr);
         const int blk_sz = pool->config().block_size;
@@ -1600,6 +1641,7 @@ void Qwen35::attn_basinkv(Block& B, int, int64_t pos, int n, bool whole) {
     } else {
         // Long-context prefill chunk (or block_pass): exact attention via materialized host KV + prime sparse working set
         attn_store(B, pos, n);
+        same.reset();
         attn_basinkv_exact(B, pos, n, whole, q_, att_);
         if (!whole) {
             const float* q_last = q_ + (size_t) (n - 1) * n_head_ * head_dim_;
@@ -1625,10 +1667,13 @@ void Qwen35::attn(Block& B, int il, int64_t pos, int n) {
     int64_t first;
     const int32_t* axes = turns(pos, n, &first);
     const long long* at = recording_ ? at_ : nullptr;
-    lin(B.wq, xn_, qg_, n, xq_);
-    head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first, n, rms_eps_,
-                   st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
-    attn_store(B, pos, n);
+    {
+        SameX same(*this);
+        lin(B.wq, xn_, qg_, n, xq_);
+        head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first, n, rms_eps_,
+                       st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
+        attn_store(B, pos, n);
+    }
     const float scale = 1.f / std::sqrt((float) head_dim_);
     const bool q8 = codes_read();
     // a prompt batch through cuBLAS; a few tokens with the kernels that give a token the same bits in any company
@@ -1669,10 +1714,13 @@ void Qwen35::attn_block_pass(Block& B, int il, int64_t pos, int n) {
     int64_t first;
     const int32_t* axes = turns(pos, n, &first);
     const long long* at = recording_ ? at_ : nullptr;
-    lin(B.wq, xn_, qg_, n, xq_);
-    head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first, n, rms_eps_,
-                   st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
-    attn_store(B, pos, n);
+    {
+        SameX same(*this);
+        lin(B.wq, xn_, qg_, n, xq_);
+        head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first, n, rms_eps_,
+                       st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
+        attn_store(B, pos, n);
+    }
     const bool q8 = codes_read();
     attend(q_, q8 ? nullptr : B.keys, q8 ? nullptr : B.vals, pos, n, score_, chunk_, att_, head_dim_, n_head_, n_kv_,
            1.f / std::sqrt((float) head_dim_), st_, 0, 0, true, at, at ? room(n) : 0, 0,
@@ -1685,8 +1733,11 @@ void Qwen35::attn_block_pass(Block& B, int il, int64_t pos, int n) {
 // each row's keys and values stored and attended to in its own sequence's caches.
 void Qwen35::attn_rows(Block& B, int il, int n) {
     const long long* at = at_;
-    lin(B.wq, xn_, qg_, n, xq_);
-    lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
+    {
+        SameX same(*this);
+        lin(B.wq, xn_, qg_, n, xq_);
+        lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
+    }
     const float scale = 1.f / std::sqrt((float) head_dim_);
     const bool q8 = opt_.kv_format == KvFmt::kQ8_0;
     const bool q4 = opt_.kv_format == KvFmt::kQ4_0;
@@ -1812,16 +1863,24 @@ void Qwen35::attn_rows(Block& B, int il, int n) {
         }
     }
 #endif
+#if defined(STRATA_GPU_METAL)
+    head_norm_rope_rows(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, n,
+                        rms_eps_, st_, sections_, at + 1);
+    head_norm_rope_rows(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, n,
+                        rms_eps_, st_, sections_, at + 1);
+#endif
     for (int i = 0, m; i < n; i += m) {
         const Row& r = rows_of_[i];
         const long long* ai = at + 2 * i;
         // a sequence's rows at a time: one, or a token and its guess (step() with guesses), a window of two.  The
         // turn takes one position and counts on from it, which suits a window's rows only.
         m = i + 1 < n && rows_of_[i + 1].seq == r.seq ? 2 : 1;
+#if !defined(STRATA_GPU_METAL)
         head_norm_rope(qg_ + 2 * i * hq, 2 * head_dim_, fp(B.q_norm), q_ + i * hq, head_dim_, n_head_, n_rot_,
                        theta_scale_, 0, m, rms_eps_, st_, nullptr, nullptr, sections_, ai + 1);
         head_norm_rope(kraw_ + i * kv, head_dim_, fp(B.k_norm), k_ + i * kv, head_dim_, n_kv_, n_rot_, theta_scale_, 0, m,
                        rms_eps_, st_, nullptr, nullptr, sections_, ai + 1);
+#endif
         if (basinkv_on()) {
             BasinKvPool* pool = basinkv_of(r.seq);
             if (!pool || B.basin_layer < 0) throw std::logic_error("Qwen35 BasinKV: missing sequence pool");
@@ -1926,17 +1985,27 @@ void Qwen35::attn_rows(Block& B, int il, int n) {
 
 // A layer from its input to its router's copy.  A prompt batch's MoE (moe_rows) does its own routing.
 // A norm and its quantization are one launch, and so are the residual's sum and the next norm
-// (native_add_rms_norm_q8_1(), the same bytes as the launches it stands for: poly_norm_q8_test).  Metal keeps them
-// apart.
+// (native_add_rms_norm_q8_1(), the same bytes as the launches it stands for: poly_norm_q8_test).  On Metal prefill
+// (n >= kStageRows with FP16 matrix-unit rows active), projections read FP16 rather than Q8_1, so Q8_1 quantization
+// is skipped.
 void Qwen35::layer_head(Layer& L, int il, int n) {
+    if (il == lo_) pending_ffn_add_ = false;
+    const bool add_fo = std::exchange(pending_ffn_add_, false);
     Block& B = blocks_[(size_t) il];
-#if defined(STRATA_GPU_METAL)
-    rms_norm(r_, fp(L.attn_norm), xn_, n_embd_, n, rms_eps_, st_);
-    kernels::native_quantize_q8_1(xn_, xq_, n_embd_ * n, 1, st_);
-#else
     const int threads = sum_threads(n_embd_);
-    kernels::native_add_rms_norm_q8_1(r_, nullptr, fp(L.attn_norm), xn_, xq_, n_embd_, n, rms_eps_, threads, st_);
+    hip_xn_f16_rows_ = 0;
+#if defined(STRATA_GPU_METAL)
+    const bool skip_attn_q8 = !in_step_ && n >= kStageRows && mmq_ && mm_rows_active(n_embd_);
+    const bool skip_ffn_q8 = skip_attn_q8 && (!L.moe || batched(L, n));
+    if (skip_attn_q8) {
+        if (add_fo) axpy(fo_, 1.f, r_, n * n_embd_, true, st_);
+        rms_norm(r_, fp(L.attn_norm), xn_, n_embd_, n, rms_eps_, st_);
+    } else
 #endif
+    {
+        kernels::native_add_rms_norm_q8_1(r_, add_fo ? fo_ : nullptr, fp(L.attn_norm), xn_, xq_, n_embd_, n,
+                                          rms_eps_, threads, st_);
+    }
     dbg("attn_in", il, xn_, n_embd_);
     if (block_pass_) {
         if (B.gdn) gdn_block_pass(B, n);
@@ -1947,18 +2016,35 @@ void Qwen35::layer_head(Layer& L, int il, int n) {
         attn(B, il, pos_, n);
     }
     dbg("attn", il, ao_, n_embd_);
+    hip_xn_f16_rows_ = 0;
 #if defined(STRATA_GPU_METAL)
-    axpy(ao_, 1.f, r_, n * n_embd_, true, st_);
-    rms_norm(r_, fp(L.ffn_norm), xn_, n_embd_, n, rms_eps_, st_);
-    kernels::native_quantize_q8_1(xn_, xq_, n_embd_ * n, 1, st_);
-#else
-    kernels::native_add_rms_norm_q8_1(r_, ao_, fp(L.ffn_norm), xn_, xq_, n_embd_, n, rms_eps_, threads, st_);
+    if (skip_ffn_q8) {
+        axpy(ao_, 1.f, r_, n * n_embd_, true, st_);
+        rms_norm(r_, fp(L.ffn_norm), xn_, n_embd_, n, rms_eps_, st_);
+    } else
 #endif
+    {
+        kernels::native_add_rms_norm_q8_1(r_, ao_, fp(L.ffn_norm), xn_, xq_, n_embd_, n, rms_eps_, threads, st_);
+    }
     dbg("ffn_in", il, xn_, n_embd_);
     if (!batched(L, n)) moe_router(L, n);
 }
 
-void Qwen35::layer_tail(Layer&, int, int n) { axpy(fo_, 1.f, r_, n * n_embd_, true, st_); }
+void Qwen35::layer_tail(Layer&, int il, int n) {
+#if defined(STRATA_GPU_METAL)
+    const bool layer_major_active = layer_major_read_;
+#else
+    const bool layer_major_active = false;
+#endif
+    const bool can_defer =
+        whole_rec_ && !layer_major_active && !whole_chunk_end_ && !opt_.dump &&
+        !rows_of_ && !in_step_ && n < kStageRows && xq_ != nullptr && il + 1 < hi_;
+    if (can_defer) {
+        pending_ffn_add_ = true;
+        return;
+    }
+    axpy(fo_, 1.f, r_, n * n_embd_, true, st_);
+}
 
 void Qwen35::output_rows(int first, int rows, float* h) {
     rms_norm(r_ + (size_t) first * n_embd_, fp(out_norm_), h, n_embd_, rows, rms_eps_, st_);
@@ -2081,8 +2167,38 @@ bool Qwen35::route_card(int il, int n, int32_t* ids, float* w) {
 // The shared expert, times the sigmoid of its own gate.  It runs on the GPU while the host routes.
 void Qwen35::moe_shared(const Layer& L, int il, int n) {
     lin_pair(L.sh_gate, L.sh_up, xn_, g_, u_, n, xq_);
+#if defined(STRATA_GPU_METAL)
+    const bool q_down = (!std::isfinite(clamp_shexp_[(size_t) il]) || clamp_shexp_[(size_t) il] <= 0.f) &&
+                        n < kStageRows && L.sh_down.p != nullptr &&
+                        L.sh_down.type != kTypeF32 && L.sh_down.type != kTypeBF16 &&
+                        kernels::native_mmvq_supported((int) L.sh_down.type) &&
+                        (n_ff_shexp_ % 32 == 0) && q8_ != nullptr &&
+                        kernels::native_q8_1_bytes(n_ff_shexp_, n) <= q8_bytes_;
+    if (q_down) {
+        kernels::native_swiglu_quantize_q8_1(g_, u_, q8_, n_ff_shexp_, n, st_);
+        lin(L.sh_down, h_, fo_, n, q8_);
+    } else {
+        const bool sh_takes_half =
+            metal_gdn_strided_enabled() && !recording_ && !in_step_ && !opt_.dump && n >= kStageRows &&
+            mqx_ != nullptr && mm_rows_active(n_ff_shexp_) &&
+            (size_t) n * (size_t) n_ff_shexp_ * sizeof(uint16_t) <= mqx_bytes_ &&
+            L.sh_down.p != nullptr && L.sh_down.type != kTypeF32 && L.sh_down.type != kTypeBF16 &&
+            mmq_ && Mmq::fits((int) L.sh_down.type, L.sh_down.n_out, L.sh_down.n_in) &&
+            !(half_sum_guard_ && Mmq::half_sums((int) L.sh_down.type)) &&
+            !prompt_lent_ && !work_lent_;
+        if (sh_takes_half) {
+            drop_held_x();
+            swiglu_clamp_half(g_, u_, mqx_, n * n_ff_shexp_, clamp_shexp_[(size_t) il], st_);
+            lin_half(L.sh_down, h_, fo_, n, mqx_);
+        } else {
+            swiglu_clamp(g_, u_, h_, n * n_ff_shexp_, clamp_shexp_[(size_t) il], st_);
+            lin(L.sh_down, h_, fo_, n);
+        }
+    }
+#else
     swiglu_clamp(g_, u_, h_, n * n_ff_shexp_, clamp_shexp_[(size_t) il], st_);
     lin(L.sh_down, h_, fo_, n);
+#endif
     lin(blocks_[(size_t) il].sh_gate_inp, xn_, sg_, n);
     mul_sigmoid(fo_, sg_, n_embd_, n, 1, true, st_);
 }

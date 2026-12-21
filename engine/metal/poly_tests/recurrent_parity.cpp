@@ -315,6 +315,78 @@ int main(){
         }
         g::metal::set_optimize(prev_opt);
     }
+    // Direct FP16 gdn_step_strided (silu gate, contiguous and strided) matches gdn_step + to_half bit-for-bit
+    // on both Metal 3 (poly_gdn_out, optimize=false) and Metal 4 (gdn_mpp, optimize=true, rows >= 64).
+    {
+        const bool prev_opt = g::metal::optimize();
+        const int dim = 128, heads = 4, keys = 2;
+        const int conv_dim = (2 * keys + heads) * dim;
+        const int d_inner = heads * dim;
+        const int z_stride = conv_dim + d_inner;
+        const int ab_stride = 2 * heads;
+        const size_t state_n = size_t(heads) * size_t(dim) * size_t(dim);
+        for (bool opt_mode : {false, true}) {
+            g::metal::set_optimize(opt_mode);
+            for (int grows : {1, 16, 32, 64, 128}) {
+                const size_t qkv_n = size_t(grows) * size_t(conv_dim);
+                const size_t out_n = size_t(grows) * size_t(d_inner);
+                auto qkv = values(qkv_n, 0.7f);
+                auto qg = values(size_t(grows) * size_t(z_stride), 0.8f);
+                auto ba = values(size_t(grows) * size_t(ab_stride), 0.35f);
+                auto dt = values(heads, 0.1f);
+                auto dec = values(heads, 0.1f);
+                for (auto& v : dec) v = -0.4f - std::abs(v);
+                auto st0 = values(state_n, 0.03f);
+                auto norm = values(dim, 0.1f);
+                for (auto& v : norm) v += 1.0f;
+
+                Buffer ddt(dt), ddec(dec), dnorm(norm);
+                // Reference: split + packed gdn_step + to_half
+                Buffer dqkv_r(qkv), dqg_r(qg), dba_r(ba), dst_r(st0);
+                Buffer dproj_r(qkv_n * 4), dz_r(out_n * 4);
+                Buffer dbeta_r(size_t(grows) * size_t(heads) * 4), dalpha_r(size_t(grows) * size_t(heads) * 4);
+                Buffer dout_r(out_n * 4), douth_r(out_n * 2);
+                p::q4_split_2d(dqg_r.as(), dproj_r.as(), dz_r.as(), conv_dim, d_inner, grows, stream);
+                p::q4_split_2d(dba_r.as(), dbeta_r.as(), dalpha_r.as(), heads, heads, grows, stream);
+                p::gdn_step(dqkv_r.as(), dalpha_r.as(), dbeta_r.as(), ddt.as(), ddec.as(), dst_r.as(),
+                            dz_r.as(), dnorm.as(), dout_r.as(), dim, heads, keys, grows, 1e-5f, stream);
+                p::to_half(dout_r.as(), douth_r.ptr, d_inner, d_inner, grows, stream);
+
+                // Contiguous (ab_stride=0, z_stride=0) direct FP16 (out_h != nullptr) — Qwen35::gdn() path
+                Buffer dqkv_c(qkv), dqg_c(qg), dba_c(ba), dst_c(st0);
+                Buffer dproj_c(qkv_n * 4), dz_c(out_n * 4);
+                Buffer dbeta_c(size_t(grows) * size_t(heads) * 4), dalpha_c(size_t(grows) * size_t(heads) * 4);
+                Buffer dout_c(out_n * 4), douth_c(out_n * 2);
+                p::q4_split_2d(dqg_c.as(), dproj_c.as(), dz_c.as(), conv_dim, d_inner, grows, stream);
+                p::q4_split_2d(dba_c.as(), dbeta_c.as(), dalpha_c.as(), heads, heads, grows, stream);
+                p::gdn_step_strided(dqkv_c.as(), dalpha_c.as(), dbeta_c.as(), 0,
+                                    ddt.as(), ddec.as(), dst_c.as(), dz_c.as(), 0,
+                                    dnorm.as(), dout_c.as(), douth_c.ptr, dim, heads, keys, grows, 1e-5f, stream);
+
+                // Strided direct FP16 (out_h != nullptr)
+                Buffer dqkv_s(qkv), dqg_s(qg), dba_s(ba), dst_s(st0), dout_s(out_n * 4), douth_s(out_n * 2);
+                p::gdn_step_strided(dqkv_s.as(), dba_s.as() + heads, dba_s.as(), ab_stride,
+                                    ddt.as(), ddec.as(), dst_s.as(), dqg_s.as() + conv_dim, z_stride,
+                                    dnorm.as(), dout_s.as(), douth_s.ptr, dim, heads, keys, grows, 1e-5f, stream);
+                ck(g::stream_synchronize(stream));
+
+                const auto ref_st = dst_r.read(state_n);
+                const auto ref_h = douth_r.read<uint16_t>(out_n);
+                char lbl[128];
+                std::snprintf(lbl, sizeof(lbl), "gdn_step_strided opt=%d rows=%d contig f16 out", int(opt_mode), grows);
+                bad += compare_u16_exact(douth_c.read<uint16_t>(out_n), ref_h, lbl);
+                std::snprintf(lbl, sizeof(lbl), "gdn_step_strided opt=%d rows=%d contig f16 state", int(opt_mode), grows);
+                bad += compare_f32_exact(dst_c.read(state_n), ref_st, lbl);
+                std::snprintf(lbl, sizeof(lbl), "gdn_step_strided opt=%d rows=%d strided f16 out", int(opt_mode), grows);
+                bad += compare_u16_exact(douth_s.read<uint16_t>(out_n), ref_h, lbl);
+                std::snprintf(lbl, sizeof(lbl), "gdn_step_strided opt=%d rows=%d strided f16 state", int(opt_mode), grows);
+                bad += compare_f32_exact(dst_s.read(state_n), ref_st, lbl);
+                std::snprintf(lbl, sizeof(lbl), "gdn_step_strided opt=%d rows=%d strided qkv untouched", int(opt_mode), grows);
+                bad += check_slice_untouched(dqg_s.read(qg.size()), qg, grows, z_stride, 0, conv_dim, lbl);
+            }
+        }
+        g::metal::set_optimize(prev_opt);
+    }
     // Direct FP16 swiglu_clamp_half matches swiglu_clamp + to_half bit-for-bit (unclamped and clamped).
     {
         const int srows = 64, n_ff = 256;

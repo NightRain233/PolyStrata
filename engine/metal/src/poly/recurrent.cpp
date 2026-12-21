@@ -334,6 +334,13 @@ void gdn_step(float* qkv,float* alpha,float* beta,const float* dt,const float* a
               void* snap,size_t stride,unsigned snaps,int snap_fmt,uint32_t* snap_ovf) {
     gdn_step_impl(qkv,alpha,beta,dt,a,state,z,norm,out,dim,heads,keys,rows,eps,s,snap,stride,snaps,false,snap_fmt,snap_ovf);
 }
+void gdn_step_strided(float* qkv,float* alpha,float* beta,int ab_stride,const float* dt,const float* a,
+                      float* state,const float* z,int z_stride,const float* norm,float* out,void* out_h,
+                      int dim,int heads,int keys,int rows,float eps,void* s,
+                      void* snap,size_t stride,unsigned snaps,int snap_fmt,uint32_t* snap_ovf) {
+    gdn_step_impl(qkv,alpha,beta,dt,a,state,z,norm,out,dim,heads,keys,rows,eps,s,
+                  snap,stride,snaps,false,snap_fmt,snap_ovf,z_stride,ab_stride,out_h);
+}
 void gdn_step_sigmoid(float* qkv,float* alpha,float* beta,const float* dt,const float* a,float* state,const float* z,
                       const float* norm,float* out,int dim,int heads,int keys,int rows,float eps,void* s,
                       void* snap,size_t stride,unsigned snaps,int snap_fmt,uint32_t* snap_ovf) {

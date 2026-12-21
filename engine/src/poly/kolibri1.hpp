@@ -64,8 +64,8 @@ private:
     };
 
     bool q8() const { return opt_.kv_format == KvFmt::kQ8_0; }
-    void attn(Block& B, int64_t pos, int n);
-    void attn_rows(Block& B, int n);
+    void attn(Block& B, int64_t pos, int n, const void* xq_in, bool xq_is_half);
+    void attn_rows(Block& B, int n, const void* xq_in, bool xq_is_half);
     void store(const float* x, uint16_t* cache, const Block& B, int64_t pos, int n);
     void store_q8(const float* x, int8_t* codes, uint16_t* scales, const Block& B, int64_t pos, int n);
     template <class F>

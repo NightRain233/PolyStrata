@@ -1017,3 +1017,465 @@ PFLASH256_DEVKV(64,64,8,"dkv_64x64_sg8")
 PFLASH256_TGQ_DEVKV(32,32,4,"tgq_32x32_sg4")
 PFLASH256_TGQ_DEVKV(32,64,4,"tgq_32x64_sg4")
 PFLASH256_TGQ_DEVKV(32,64,8,"tgq_32x64_sg8")
+
+// Fast dim == 128 Metal 4 matmul2d flash attention using execution_simdgroups<4> (128 threads/TG, one query head
+// per TG -> zero idle SIMD groups for any GQA ratio per). Full K=128 score GEMM and full N=128 output GEMM in
+// single matmul2d runs, 16-byte coalesced KV loads, bank-conflict-free parallel online softmax with fast::exp2.
+
+kernel void poly_flash_pack_q_128(constant Args& a [[buffer(0)]],
+                                  uint tg [[threadgroup_position_in_grid]],
+                                  ushort sg [[simdgroup_index_in_threadgroup]],
+                                  ushort lane [[thread_index_in_simdgroup]]) {
+    const ulong vec_id = ulong(tg) * 4ul + ulong(sg);
+    const ulong total = ulong(a.rows) * ulong(a.heads);
+    if (vec_id >= total) return;
+    const ulong t = vec_id / ulong(a.heads);
+    const ulong h = vec_id % ulong(a.heads);
+    device const float4* src = reinterpret_cast<device const float4*>(
+        static_cast<device const float*>(a.p[0]) + vec_id * 128ul);
+    device half4* dst = reinterpret_cast<device half4*>(
+        static_cast<device half*>(a.p[9]) + (h * ulong(a.rows) + t) * 128ul);
+    dst[lane] = half4(src[lane]);
+}
+
+template<int KC_T, bool IS_Q8>
+inline void load_kv_tile_128(device const void* raw, device const void* codes, device const void* scales,
+                             threadgroup half* kv, long c0, int nc, int nkv, int kh, int ring, uint tid) {
+    if (IS_Q8) {
+        device const char* cptr = static_cast<device const char*>(codes);
+        device const half* sptr = static_cast<device const half*>(scales);
+        for (int it = int(tid); it < KC_T * 8; it += 128) {
+            const int c = it >> 3;
+            const int d = (it & 7) << 4;
+            threadgroup half4* dst = reinterpret_cast<threadgroup half4*>(kv + (c << 7) + d);
+            if (c >= nc) {
+                dst[0] = half4(0.0h);
+                dst[1] = half4(0.0h);
+                dst[2] = half4(0.0h);
+                dst[3] = half4(0.0h);
+                continue;
+            }
+            const long pos_k = c0 + long(c);
+            const long cell = ring > 0 ? (pos_k % long(ring)) : pos_k;
+            const ulong at = (ulong(cell) * ulong(nkv) + ulong(kh)) * 128ul + ulong(d);
+            const half hsc = sptr[at >> 5];
+            const uint4 raw16 = *reinterpret_cast<device const uint4*>(cptr + at);
+            dst[0] = half4(as_type<char4>(raw16.x)) * hsc;
+            dst[1] = half4(as_type<char4>(raw16.y)) * hsc;
+            dst[2] = half4(as_type<char4>(raw16.z)) * hsc;
+            dst[3] = half4(as_type<char4>(raw16.w)) * hsc;
+        }
+    } else {
+        device const half* hptr = static_cast<device const half*>(raw);
+        for (int it = int(tid); it < KC_T * 16; it += 128) {
+            const int c = it >> 4;
+            const int d = (it & 15) << 3;
+            threadgroup uint4* dst = reinterpret_cast<threadgroup uint4*>(kv + (c << 7) + d);
+            if (c >= nc) {
+                *dst = uint4(0u);
+                continue;
+            }
+            const long pos_k = c0 + long(c);
+            const long cell = ring > 0 ? (pos_k % long(ring)) : pos_k;
+            const ulong at = (ulong(cell) * ulong(nkv) + ulong(kh)) * 128ul + ulong(d);
+            *dst = *reinterpret_cast<device const uint4*>(hptr + at);
+        }
+    }
+}
+
+template<int QB_T, int KC_T>
+inline void flash128_softmax_step(threadgroup const float* sp, threadgroup half* p,
+                                  threadgroup float* fac, threadgroup uint* sg_changed,
+                                  thread float& m_run, thread float& l_run,
+                                  int n, long c0, int nc, long lo, long hi,
+                                  bool full_block, float scale_log2,
+                                  ushort tid, ushort sg, ushort lane) {
+    constexpr int TPR = 128 / QB_T;
+    constexpr int KPT = KC_T / TPR;
+    const int r = int(tid) / TPR;
+    const int j = int(tid) % TPR;
+    const int sp_base = r * KC_T;
+
+    bool changed = false;
+    if (r < n) {
+        if (full_block) {
+            float m_blk = -INFINITY;
+            for (int k = 0; k < KPT; ++k) {
+                const int c = (((k + r) & (KPT - 1)) * TPR) + j;
+                const float v = sp[sp_base + c] * scale_log2;
+                m_blk = max(m_blk, v);
+            }
+            m_blk = max(m_blk, simd_shuffle_xor(m_blk, 1));
+            if (TPR >= 4) m_blk = max(m_blk, simd_shuffle_xor(m_blk, 2));
+            if (m_blk == -INFINITY) {
+                for (int k = 0; k < KPT; ++k) {
+                    const int c = (((k + r) & (KPT - 1)) * TPR) + j;
+                    p[sp_base + c] = half(0.0h);
+                }
+                if (j == 0) fac[r] = 1.0f;
+            } else {
+                const float m_old = m_run;
+                const float m_new = max(m_old, m_blk);
+                const float f = (m_old == -INFINITY) ? 0.0f : ((m_new == m_old) ? 1.0f : fast::exp2(m_old - m_new));
+                changed = (f != 1.0f);
+                float l_part = 0.0f;
+                for (int k = 0; k < KPT; ++k) {
+                    const int c = (((k + r) & (KPT - 1)) * TPR) + j;
+                    const float e = fast::exp2((sp[sp_base + c] * scale_log2) - m_new);
+                    l_part += e;
+                    p[sp_base + c] = half(e);
+                }
+                l_part += simd_shuffle_xor(l_part, 1);
+                if (TPR >= 4) l_part += simd_shuffle_xor(l_part, 2);
+                m_run = m_new;
+                l_run = l_run * f + l_part;
+                if (j == 0) fac[r] = f;
+            }
+        } else {
+            const int c1 = int(clamp(lo - c0, 0L, long(nc)));
+            const int c2 = int(clamp(hi - c0 + 1L, 0L, long(nc)));
+            if (c1 >= c2) {
+                for (int k = 0; k < KPT; ++k) {
+                    const int c = (((k + r) & (KPT - 1)) * TPR) + j;
+                    p[sp_base + c] = half(0.0h);
+                }
+                if (j == 0) fac[r] = 1.0f;
+            } else {
+                float m_blk = -INFINITY;
+                for (int k = 0; k < KPT; ++k) {
+                    const int c = (((k + r) & (KPT - 1)) * TPR) + j;
+                    if (c >= c1 && c < c2) {
+                        const float v = sp[sp_base + c] * scale_log2;
+                        m_blk = max(m_blk, v);
+                    }
+                }
+                m_blk = max(m_blk, simd_shuffle_xor(m_blk, 1));
+                if (TPR >= 4) m_blk = max(m_blk, simd_shuffle_xor(m_blk, 2));
+                if (m_blk == -INFINITY) {
+                    for (int k = 0; k < KPT; ++k) {
+                        const int c = (((k + r) & (KPT - 1)) * TPR) + j;
+                        p[sp_base + c] = half(0.0h);
+                    }
+                    if (j == 0) fac[r] = 1.0f;
+                } else {
+                    const float m_old = m_run;
+                    const float m_new = max(m_old, m_blk);
+                    const float f = (m_old == -INFINITY) ? 0.0f : ((m_new == m_old) ? 1.0f : fast::exp2(m_old - m_new));
+                    changed = (f != 1.0f);
+                    float l_part = 0.0f;
+                    for (int k = 0; k < KPT; ++k) {
+                        const int c = (((k + r) & (KPT - 1)) * TPR) + j;
+                        float e = 0.0f;
+                        if (c >= c1 && c < c2) {
+                            e = fast::exp2((sp[sp_base + c] * scale_log2) - m_new);
+                            l_part += e;
+                        }
+                        p[sp_base + c] = half(e);
+                    }
+                    l_part += simd_shuffle_xor(l_part, 1);
+                    if (TPR >= 4) l_part += simd_shuffle_xor(l_part, 2);
+                    m_run = m_new;
+                    l_run = l_run * f + l_part;
+                    if (j == 0) fac[r] = f;
+                }
+            }
+        }
+    } else {
+        for (int k = 0; k < KPT; ++k) {
+            const int c = (((k + r) & (KPT - 1)) * TPR) + j;
+            p[sp_base + c] = half(0.0h);
+        }
+        if (j == 0) fac[r] = 0.0f;
+    }
+    const uint any_sg = simd_any(changed) ? 1u : 0u;
+    if (lane == 0u) sg_changed[sg] = any_sg;
+}
+
+template<int QB_T, int KC_T, bool ALIAS_SP, bool IS_Q8>
+kernel void poly_flash_128_devq(constant Args& a [[buffer(0)]],
+                                uint2 tg [[threadgroup_position_in_grid]],
+                                ushort tid [[thread_index_in_threadgroup]],
+                                ushort sg [[simdgroup_index_in_threadgroup]],
+                                ushort lane [[thread_index_in_simdgroup]]) {
+    constexpr int KV_BYTES = KC_T * 128 * 2;
+    constexpr int SP_BYTES = QB_T * KC_T * 4;
+    constexpr int RAW_BYTES = ALIAS_SP ? (KV_BYTES > SP_BYTES ? KV_BYTES : SP_BYTES) : KV_BYTES;
+    threadgroup uint4 raw[RAW_BYTES / 16];
+    threadgroup uint4 sp_sep_raw[ALIAS_SP ? 1 : ((QB_T * KC_T) / 4)];
+    threadgroup uint4 p_raw[(QB_T * KC_T) / 8];
+    threadgroup float fac[QB_T], lsum[QB_T], mrun[QB_T];
+    threadgroup uint sg_changed[4];
+
+    threadgroup half* kv = reinterpret_cast<threadgroup half*>(raw);
+    threadgroup float* sp = ALIAS_SP ? reinterpret_cast<threadgroup float*>(raw)
+                                     : reinterpret_cast<threadgroup float*>(sp_sep_raw);
+    threadgroup half* p = reinterpret_cast<threadgroup half*>(p_raw);
+
+    // Grid is {n_qtiles * per, kv, 1}: keep all query tiles/heads of one KV head resident in L2 before moving to
+    // the next KV head, and reverse query-tile order so the longest causal tiles run first (zero tail imbalance).
+    const int per = a.heads / a.kv;
+    const int kh = int(tg.y);
+    const int n_qtiles = (a.rows + QB_T - 1) / QB_T;
+    const int raw_tb = int(tg.x) / per;
+    const int h_loc = int(tg.x) % per;
+    const int h = kh * per + h_loc;
+    const int t0 = (n_qtiles - 1 - raw_tb) * QB_T;
+    const int n = min(QB_T, a.rows - t0);
+    const long start = a.pos;
+    const long first = a.window > 0 ? max(0L, start + long(t0) - long(a.window) + 1L) : 0L;
+    const long last = a.whole ? (start + long(a.rows) - 1L) : (start + long(t0 + n - 1));
+    const long lo_max = a.window > 0 ? max(0L, start + long(t0 + n - 1) - long(a.window) + 1L) : 0L;
+    const long hi_min = a.whole ? (start + long(a.rows) - 1L) : (start + long(t0));
+
+    constexpr int TPR = 128 / QB_T;
+    const int r = int(tid) / TPR;
+    const int j = int(tid) % TPR;
+    const long own = start + long(t0 + r);
+    const long lo = a.window > 0 ? max(0L, own - long(a.window) + 1L) : 0L;
+    const long hi = a.whole ? (start + long(a.rows) - 1L) : own;
+    const float scale_log2 = a.scale * 1.4426950408889634f;
+    float m_run = -INFINITY;
+    float l_run = 0.0f;
+
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tQ_head(
+        static_cast<device half*>(a.p[9]) + ulong(h) * ulong(a.rows) * 128ul,
+        dextents<int32_t, 2>(128, a.rows));
+    auto mQ = tQ_head.slice(0, t0);
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tKV(kv, dextents<int32_t, 2>(128, KC_T));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tP(p, dextents<int32_t, 2>(KC_T, QB_T));
+    tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tS(sp, dextents<int32_t, 2>(KC_T, QB_T));
+
+    constexpr auto dS = matmul2d_descriptor(QB_T, KC_T, 128, false, true, false, matmul2d_descriptor::mode::multiply);
+    constexpr auto dO = matmul2d_descriptor(QB_T, 128, KC_T, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<dS, execution_simdgroups<4>> opS;
+    matmul2d<dO, execution_simdgroups<4>> opO;
+
+    using QType = __tensor_ops_detail::__remove_addrspace_t<decltype(mQ)>;
+    using KType = __tensor_ops_detail::__remove_addrspace_t<decltype(tKV)>;
+    using PType = __tensor_ops_detail::__remove_addrspace_t<decltype(tP)>;
+    auto tot = opO.template get_destination_cooperative_tensor<PType, KType, float>();
+    for (uint16_t i = 0; i < tot.get_capacity(); ++i)
+        if (tot.is_valid_element(i)) tot[i] = 0.0f;
+
+    for (long c0 = first; c0 <= last; c0 += long(KC_T)) {
+        const int nc = int(min(long(KC_T), last - c0 + 1L));
+        const bool full_block = (nc == KC_T) && (c0 >= lo_max) && (c0 + long(KC_T) - 1L <= hi_min);
+
+        load_kv_tile_128<KC_T, IS_Q8>(a.p[1], a.p[5], a.p[6], kv, c0, nc, a.kv, kh, a.ring, tid);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (ALIAS_SP) {
+            {
+                auto s = opS.template get_destination_cooperative_tensor<QType, KType, float>();
+                opS.run(mQ, tKV, s);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                s.store(tS);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            flash128_softmax_step<QB_T, KC_T>(sp, p, fac, sg_changed, m_run, l_run,
+                                              n, c0, nc, lo, hi, full_block, scale_log2, tid, sg, lane);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            load_kv_tile_128<KC_T, IS_Q8>(a.p[2], a.p[7], a.p[8], kv, c0, nc, a.kv, kh, a.ring, tid);
+            if (c0 > first && ((sg_changed[0] | sg_changed[1] | sg_changed[2] | sg_changed[3]) != 0u)) {
+                for (uint16_t i = 0; i < tot.get_capacity(); ++i)
+                    if (tot.is_valid_element(i))
+                        tot[i] *= fac[tot.get_multidimensional_index(i)[1]];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        } else {
+            {
+                auto s = opS.template get_destination_cooperative_tensor<QType, KType, float>();
+                opS.run(mQ, tKV, s);
+                s.store(tS);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            load_kv_tile_128<KC_T, IS_Q8>(a.p[2], a.p[7], a.p[8], kv, c0, nc, a.kv, kh, a.ring, tid);
+            flash128_softmax_step<QB_T, KC_T>(sp, p, fac, sg_changed, m_run, l_run,
+                                              n, c0, nc, lo, hi, full_block, scale_log2, tid, sg, lane);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (c0 > first && ((sg_changed[0] | sg_changed[1] | sg_changed[2] | sg_changed[3]) != 0u)) {
+                for (uint16_t i = 0; i < tot.get_capacity(); ++i)
+                    if (tot.is_valid_element(i))
+                        tot[i] *= fac[tot.get_multidimensional_index(i)[1]];
+            }
+        }
+
+        opO.run(tP, tKV, tot);
+        if (c0 + long(KC_T) <= last)
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (j == 0) {
+        mrun[r] = m_run;
+        lsum[r] = l_run;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device float* out = static_cast<device float*>(a.p[3]);
+    for (uint16_t i = 0; i < tot.get_capacity(); ++i) {
+        if (tot.is_valid_element(i)) {
+            const auto ix = tot.get_multidimensional_index(i);
+            const int rr = ix[1];
+            if (rr < n) {
+                const float ls = lsum[rr];
+                out[(ulong(t0 + rr) * ulong(a.heads) + ulong(h)) * 128ul + ulong(ix[0])] =
+                    (ls > 0.0f) ? (tot[i] / ls) : 0.0f;
+            }
+        }
+    }
+    if (a.p[10] && int(tid) < n) {
+        const int rr = int(tid);
+        const float ls = lsum[rr];
+        device float* ml = static_cast<device float*>(a.p[10]) + 2ul * (ulong(t0 + rr) * ulong(a.heads) + ulong(h));
+        ml[0] = (ls > 0.0f) ? (mrun[rr] * 0.6931471805599453f) : -INFINITY;
+        ml[1] = ls;
+    }
+}
+
+template<int QB_T, int KC_T, bool IS_Q8>
+kernel void poly_flash_128_tgq(constant Args& a [[buffer(0)]],
+                               uint2 tg [[threadgroup_position_in_grid]],
+                               ushort tid [[thread_index_in_threadgroup]],
+                               ushort sg [[simdgroup_index_in_threadgroup]],
+                               ushort lane [[thread_index_in_simdgroup]]) {
+    constexpr int KV_BYTES = KC_T * 128 * 2;
+    constexpr int SP_BYTES = QB_T * KC_T * 4;
+    constexpr int RAW_BYTES = KV_BYTES > SP_BYTES ? KV_BYTES : SP_BYTES;
+    threadgroup uint4 qs_raw[(QB_T * 128) / 8];
+    threadgroup uint4 raw[RAW_BYTES / 16];
+    threadgroup uint4 p_raw[(QB_T * KC_T) / 8];
+    threadgroup float fac[QB_T], lsum[QB_T], mrun[QB_T];
+    threadgroup uint sg_changed[4];
+
+    threadgroup half* qs = reinterpret_cast<threadgroup half*>(qs_raw);
+    threadgroup half* kv = reinterpret_cast<threadgroup half*>(raw);
+    threadgroup float* sp = reinterpret_cast<threadgroup float*>(raw);
+    threadgroup half* p = reinterpret_cast<threadgroup half*>(p_raw);
+
+    const int per = a.heads / a.kv;
+    const int kh = int(tg.y);
+    const int n_qtiles = (a.rows + QB_T - 1) / QB_T;
+    const int raw_tb = int(tg.x) / per;
+    const int h_loc = int(tg.x) % per;
+    const int h = kh * per + h_loc;
+    const int t0 = (n_qtiles - 1 - raw_tb) * QB_T;
+    const int n = min(QB_T, a.rows - t0);
+    const long start = a.pos;
+    const long first = a.window > 0 ? max(0L, start + long(t0) - long(a.window) + 1L) : 0L;
+    const long last = a.whole ? (start + long(a.rows) - 1L) : (start + long(t0 + n - 1));
+    const long lo_max = a.window > 0 ? max(0L, start + long(t0 + n - 1) - long(a.window) + 1L) : 0L;
+    const long hi_min = a.whole ? (start + long(a.rows) - 1L) : (start + long(t0));
+
+    device const float* q = static_cast<device const float*>(a.p[0]);
+    for (int qr = int(sg); qr < QB_T; qr += 4) {
+        threadgroup half4* dst = reinterpret_cast<threadgroup half4*>(qs + qr * 128 + int(lane) * 4);
+        if (qr < n) {
+            const float4 qv = *reinterpret_cast<device const float4*>(
+                q + (ulong(t0 + qr) * ulong(a.heads) + ulong(h)) * 128ul + ulong(lane) * 4ul);
+            *dst = half4(qv);
+        } else {
+            *dst = half4(0.0h);
+        }
+    }
+
+    constexpr int TPR = 128 / QB_T;
+    const int r = int(tid) / TPR;
+    const int j = int(tid) % TPR;
+    const long own = start + long(t0 + r);
+    const long lo = a.window > 0 ? max(0L, own - long(a.window) + 1L) : 0L;
+    const long hi = a.whole ? (start + long(a.rows) - 1L) : own;
+    const float scale_log2 = a.scale * 1.4426950408889634f;
+    float m_run = -INFINITY;
+    float l_run = 0.0f;
+
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tQ(qs, dextents<int32_t, 2>(128, QB_T));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tKV(kv, dextents<int32_t, 2>(128, KC_T));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tP(p, dextents<int32_t, 2>(KC_T, QB_T));
+    tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tS(sp, dextents<int32_t, 2>(KC_T, QB_T));
+
+    constexpr auto dS = matmul2d_descriptor(QB_T, KC_T, 128, false, true, false, matmul2d_descriptor::mode::multiply);
+    constexpr auto dO = matmul2d_descriptor(QB_T, 128, KC_T, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<dS, execution_simdgroups<4>> opS;
+    matmul2d<dO, execution_simdgroups<4>> opO;
+
+    using QType = __tensor_ops_detail::__remove_addrspace_t<decltype(tQ)>;
+    using KType = __tensor_ops_detail::__remove_addrspace_t<decltype(tKV)>;
+    using PType = __tensor_ops_detail::__remove_addrspace_t<decltype(tP)>;
+    auto tot = opO.template get_destination_cooperative_tensor<PType, KType, float>();
+    for (uint16_t i = 0; i < tot.get_capacity(); ++i)
+        if (tot.is_valid_element(i)) tot[i] = 0.0f;
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (long c0 = first; c0 <= last; c0 += long(KC_T)) {
+        const int nc = int(min(long(KC_T), last - c0 + 1L));
+        const bool full_block = (nc == KC_T) && (c0 >= lo_max) && (c0 + long(KC_T) - 1L <= hi_min);
+
+        load_kv_tile_128<KC_T, IS_Q8>(a.p[1], a.p[5], a.p[6], kv, c0, nc, a.kv, kh, a.ring, tid);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        {
+            auto s = opS.template get_destination_cooperative_tensor<QType, KType, float>();
+            opS.run(tQ, tKV, s);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            s.store(tS);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        flash128_softmax_step<QB_T, KC_T>(sp, p, fac, sg_changed, m_run, l_run,
+                                          n, c0, nc, lo, hi, full_block, scale_log2, tid, sg, lane);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        load_kv_tile_128<KC_T, IS_Q8>(a.p[2], a.p[7], a.p[8], kv, c0, nc, a.kv, kh, a.ring, tid);
+        if (c0 > first && ((sg_changed[0] | sg_changed[1] | sg_changed[2] | sg_changed[3]) != 0u)) {
+            for (uint16_t i = 0; i < tot.get_capacity(); ++i)
+                if (tot.is_valid_element(i))
+                    tot[i] *= fac[tot.get_multidimensional_index(i)[1]];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        opO.run(tP, tKV, tot);
+        if (c0 + long(KC_T) <= last)
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (j == 0) {
+        mrun[r] = m_run;
+        lsum[r] = l_run;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device float* out = static_cast<device float*>(a.p[3]);
+    for (uint16_t i = 0; i < tot.get_capacity(); ++i) {
+        if (tot.is_valid_element(i)) {
+            const auto ix = tot.get_multidimensional_index(i);
+            const int rr = ix[1];
+            if (rr < n) {
+                const float ls = lsum[rr];
+                out[(ulong(t0 + rr) * ulong(a.heads) + ulong(h)) * 128ul + ulong(ix[0])] =
+                    (ls > 0.0f) ? (tot[i] / ls) : 0.0f;
+            }
+        }
+    }
+    if (a.p[10] && int(tid) < n) {
+        const int rr = int(tid);
+        const float ls = lsum[rr];
+        device float* ml = static_cast<device float*>(a.p[10]) + 2ul * (ulong(t0 + rr) * ulong(a.heads) + ulong(h));
+        ml[0] = (ls > 0.0f) ? (mrun[rr] * 0.6931471805599453f) : -INFINITY;
+        ml[1] = ls;
+    }
+}
+
+#define PFLASH128_DEVQ(QB_T,KC_T,AL,TAG,Q8) template [[host_name("poly_flash_128_" TAG "_" #Q8)]] kernel decltype(poly_flash_128_devq<QB_T,KC_T,AL,bool(Q8)>) poly_flash_128_devq<QB_T,KC_T,AL,bool(Q8)>;
+#define PFLASH128_TGQ(QB_T,KC_T,TAG,Q8) template [[host_name("poly_flash_128_" TAG "_" #Q8)]] kernel decltype(poly_flash_128_tgq<QB_T,KC_T,bool(Q8)>) poly_flash_128_tgq<QB_T,KC_T,bool(Q8)>;
+PFLASH128_DEVQ(64,64,true,"64x64",0)
+PFLASH128_DEVQ(64,64,true,"64x64",1)
+PFLASH128_DEVQ(64,32,true,"64x32",0)
+PFLASH128_DEVQ(64,32,true,"64x32",1)
+PFLASH128_DEVQ(32,32,false,"32x32d",0)
+PFLASH128_DEVQ(32,32,false,"32x32d",1)
+PFLASH128_TGQ(32,64,"32x64",0)
+PFLASH128_TGQ(32,64,"32x64",1)

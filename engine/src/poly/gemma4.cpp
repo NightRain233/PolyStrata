@@ -703,8 +703,8 @@ int64_t Gemma4::whole(int64_t at, int64_t m) const {
 
 // Queries and keys are normed a head and turned by the position; values are normed without weights.  The scores
 // are not scaled: the norms set their size.
-void Gemma4::attn(Block& B, int64_t pos, int n) {
-    if (rows_of_) return attn_rows(B, n);
+void Gemma4::attn(Block& B, int64_t pos, int n, const void* xq_in, bool xq_is_half) {
+    if (rows_of_) return attn_rows(B, n, xq_in, xq_is_half);
     // a call is a picture or has no row of one (whole())
     const Image* im = image_at(pos);
     for (const Image& o : images_)
@@ -713,16 +713,22 @@ void Gemma4::attn(Block& B, int64_t pos, int n) {
     const bool sees_all = B.swa && im != nullptr;
     const float* freq = B.swa ? nullptr : fp(freq_);
     const long long* at = recording_ ? at_ : nullptr;   // a recorded launch: the tokens from what at_ holds
-    lin(B.wq, xn_, qraw_, n, xq_);
-    head_norm_rope(qraw_, B.dim, fp(B.q_norm), q_, B.dim, n_head_, B.n_rot, B.theta_scale, pos, n, rms_eps_, st_,
-                   freq, nullptr, 1, at);
-    lin(B.wk, xn_, kraw_, n, xq_);
-    head_norm_rope(kraw_, B.dim, fp(B.k_norm), k_, B.dim, B.n_kv, B.n_rot, B.theta_scale, pos, n, rms_eps_, st_,
-                   freq, nullptr, 1, at);
     const float* values = kraw_;   // a layer without a value projection takes the keys'
-    if (B.wv.p) {
-        lin(B.wv, xn_, vraw_, n, xq_);
-        values = vraw_;
+    {
+        SameX same(*this);
+        if (xq_is_half) lin_half(B.wq, xn_, qraw_, n, xq_in);
+        else lin(B.wq, xn_, qraw_, n, xq_in);
+        head_norm_rope(qraw_, B.dim, fp(B.q_norm), q_, B.dim, n_head_, B.n_rot, B.theta_scale, pos, n, rms_eps_, st_,
+                       freq, nullptr, 1, at);
+        if (xq_is_half) lin_half(B.wk, xn_, kraw_, n, xq_in);
+        else lin(B.wk, xn_, kraw_, n, xq_in);
+        head_norm_rope(kraw_, B.dim, fp(B.k_norm), k_, B.dim, B.n_kv, B.n_rot, B.theta_scale, pos, n, rms_eps_, st_,
+                       freq, nullptr, 1, at);
+        if (B.wv.p) {
+            if (xq_is_half) lin_half(B.wv, xn_, vraw_, n, xq_in);
+            else lin(B.wv, xn_, vraw_, n, xq_in);
+            values = vraw_;
+        }
     }
     head_norm_rope(values, B.dim, nullptr, v_, B.dim, B.n_kv, 0, 1.f, pos, n, rms_eps_, st_);
     store(k_, B, pos, n, false);
@@ -766,14 +772,20 @@ void Gemma4::attn(Block& B, int64_t pos, int n) {
 // step()'s rows, each of its own sequence and past its pictures: the products for all of them at once, and a row
 // at a time the turn (it takes one position and counts on from it), the stored keys and values and the attention,
 // in the row's sequence.  A layer's rows are its heads at its own width.
-void Gemma4::attn_rows(Block& B, int n) {
+void Gemma4::attn_rows(Block& B, int n, const void* xq_in, bool xq_is_half) {
     const float* freq = B.swa ? nullptr : fp(freq_);
-    lin(B.wq, xn_, qraw_, n, xq_);
-    lin(B.wk, xn_, kraw_, n, xq_);
     const float* values = kraw_;   // a layer without a value projection takes the keys'
-    if (B.wv.p) {
-        lin(B.wv, xn_, vraw_, n, xq_);
-        values = vraw_;
+    {
+        SameX same(*this);
+        if (xq_is_half) lin_half(B.wq, xn_, qraw_, n, xq_in);
+        else lin(B.wq, xn_, qraw_, n, xq_in);
+        if (xq_is_half) lin_half(B.wk, xn_, kraw_, n, xq_in);
+        else lin(B.wk, xn_, kraw_, n, xq_in);
+        if (B.wv.p) {
+            if (xq_is_half) lin_half(B.wv, xn_, vraw_, n, xq_in);
+            else lin(B.wv, xn_, vraw_, n, xq_in);
+            values = vraw_;
+        }
     }
     head_norm_rope(values, B.dim, nullptr, v_, B.dim, B.n_kv, 0, 1.f, 0, n, rms_eps_, st_);   // a norm, no turn
     const size_t hq = (size_t) n_head_ * B.dim, kv = (size_t) B.n_kv * B.dim;
@@ -830,10 +842,13 @@ void Gemma4::attn_rows(Block& B, int n) {
 void Gemma4::layer_head(Layer& L, int il, int n) {
     Block& B = blocks_[(size_t) il];
     const int all = n * n_embd_;
-    rms_norm(r_, fp(L.attn_norm), xn_, n_embd_, n, rms_eps_, st_);
-    kernels::native_quantize_q8_1(xn_, xq_, all, 1, st_);
-    dbg("attn_in", il, xn_, n_embd_);
-    attn(B, pos_, n);
+    {
+        SameX same(*this);
+        bool attn_half = false;
+        const void* const attn_xq = norm_proj_in(r_, nullptr, fp(L.attn_norm), xn_, xq_, attn_half, n);
+        dbg("attn_in", il, xn_, n_embd_);
+        attn(B, pos_, n, attn_xq, attn_half);
+    }
     rms_norm(ao_, fp(B.post_attn), cur_, n_embd_, n, rms_eps_, st_);
     dbg("attn", il, cur_, n_embd_);
     axpy(cur_, 1.f, r_, all, true, st_);
@@ -848,10 +863,26 @@ void Gemma4::layer_head(Layer& L, int il, int n) {
     }
     // the MLP is beside the experts, and goes after the router, while the host routes (moe_shared())
     rms_norm(r_, fp(B.rscale), rin_, n_embd_, n, rms_eps_, st_);
-    rms_norm(r_, fp(B.pre_moe), xn_, n_embd_, n, rms_eps_, st_);
-    kernels::native_quantize_q8_1(xn_, xq_, all, 1, st_);
-    dbg("ffn_in", il, xn_, n_embd_);
-    if (!batched(L, n)) moe_router(L, n);
+    if (batched(L, n)) {
+#if defined(STRATA_GPU_METAL)
+        if (n >= kStageRows && !in_step_ && !opt_.dump && mmq_ != nullptr && mm_rows_active(n_embd_) &&
+            (n_embd_ % 32) == 0) {
+            kernels::native_add_rms_norm_q8_1(r_, nullptr, fp(B.pre_moe), xn_, nullptr, n_embd_, n, rms_eps_,
+                                              sum_threads(n_embd_), st_);
+        } else
+#endif
+        {
+            bool pre_half = false;
+            (void) norm_proj_in(r_, nullptr, fp(B.pre_moe), xn_, xq_, pre_half, n);
+        }
+        dbg("ffn_in", il, xn_, n_embd_);
+    } else {
+        hip_xn_f16_rows_ = 0;
+        kernels::native_add_rms_norm_q8_1(r_, nullptr, fp(B.pre_moe), xn_, xq_, n_embd_, n, rms_eps_,
+                                          sum_threads(n_embd_), st_);
+        dbg("ffn_in", il, xn_, n_embd_);
+        moe_router(L, n);
+    }
 }
 
 // The router reads the residual, normed and scaled a value at a time (rin_).
@@ -860,11 +891,12 @@ void Gemma4::router_scores(const Layer& L, int n) { lin(L.gate_inp, rin_, rl_, n
 // The dense MLP of the layer's normed residual, into `out`.
 void Gemma4::mlp(const Layer& L, int il, int n, float* out) {
     const Block& B = blocks_[(size_t) il];
-    rms_norm(r_, fp(L.ffn_norm), cur_, n_embd_, n, rms_eps_, st_);
-    lin(B.ffn_gate, cur_, g_, n);
-    lin(B.ffn_up, cur_, u_, n);
-    geglu(g_, u_, h_, n * n_ff_, st_);
-    lin(B.ffn_down, h_, out, n);
+    SameX same(*this);
+    bool mlp_half = false;
+    // In MoE layers, xq_ holds pre_moe Q8_1 for routed experts (moe_card/moe); do not clobber xq_.
+    void* const xq_dst = L.moe ? nullptr : xq_;
+    const void* const mlp_xq = norm_proj_in(r_, nullptr, fp(L.ffn_norm), cur_, xq_dst, mlp_half, n);
+    dense_ffn_fused(B.ffn_gate, B.ffn_up, B.ffn_down, cur_, mlp_xq, mlp_half, out, n, /*gelu=*/true);
 }
 
 // No expert is shared: the routed experts' sum starts from nothing.  The MLP beside them goes here, after the

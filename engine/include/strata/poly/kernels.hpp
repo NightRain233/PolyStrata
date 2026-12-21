@@ -735,6 +735,13 @@ bool metal_gdn_strided_enabled() noexcept;
 void conv4_silu_strided(const float* x, int x_stride, float* state, const float* w, float* out, int channels, int rows,
                         void* stream, void* snap = nullptr, size_t stride = 0, unsigned snaps = 0,
                         int snap_fmt = 0, uint32_t* snap_ovf = nullptr);
+/// gdn_step() reading strided alpha/beta (`ab_stride` floats/row, 0: heads) and z (`z_stride` floats/row,
+/// 0: heads * dim), optionally writing direct FP16 output to `out_h` instead of FP32 `out`.
+void gdn_step_strided(float* qkv, float* alpha, float* beta, int ab_stride, const float* dt, const float* a,
+                      float* state, const float* z, int z_stride, const float* norm, float* out, void* out_h,
+                      int dim, int heads, int keys, int rows, float eps, void* stream,
+                      void* snap = nullptr, size_t stride = 0, unsigned snaps = 0,
+                      int snap_fmt = 0, uint32_t* snap_ovf = nullptr);
 /// gdn_step_sigmoid() reading strided alpha/beta (`ab_stride` floats/row, 0: heads) and z (`z_stride` floats/row,
 /// 0: heads * dim), optionally writing direct FP16 output to `out_h` instead of FP32 `out`.
 void gdn_step_sigmoid_strided(float* qkv, float* alpha, float* beta, int ab_stride, const float* dt, const float* a,

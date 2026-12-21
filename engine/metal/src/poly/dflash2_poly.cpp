@@ -836,8 +836,13 @@ struct DFlash2Drafter::Impl {
         if (n_mats < 1 || n_mats > 3 || ncols < 1) throw std::invalid_argument("dflash2_poly: bad gemm args");
         const int n_in = mats[0]->n_in;
         const WeightQuant fmt = mats[0]->fmt;
+        static const bool df2_q4_fast = [] {
+            const char* v = std::getenv("STRATA_METAL_DF2_Q4_FAST");
+            return v == nullptr || std::strcmp(v, "0") != 0;
+        }();
         const bool use_ctx_mma =
-            (ncols > 8 && fmt == WeightQuant::kQ8_0 && gpu::metal::optimize() && (n_in & 63) == 0);
+            (ncols > 8 && gpu::metal::optimize() && (n_in & 63) == 0 &&
+             (fmt == WeightQuant::kQ8_0 || (fmt == WeightQuant::kQ4_0 && df2_q4_fast)));
         if (ncols > 8 && !use_ctx_mma) {
             const int nb = n_in >> 5;
             for (int c0 = 0; c0 < ncols; c0 += 8) {
@@ -911,7 +916,8 @@ struct DFlash2Drafter::Impl {
                 gpu::metal::prof_push_hint({gpu::metal::ProfCat::DraftDs, wb,
                                             2ULL * uint64_t(ncols) * uint64_t(total_rows) * uint64_t(n_in)});
             }
-            run_df2("df2_gemm_q8_ctx_mma", a, st, {grid_div(total_rows, 32u), grid_div(ncols, 64u), 1}, 128u,
+            const char* ctx_kname = (fmt == WeightQuant::kQ4_0) ? "df2_gemm_q4_ctx_mma" : "df2_gemm_q8_ctx_mma";
+            run_df2(ctx_kname, a, st, {grid_div(total_rows, 32u), grid_div(ncols, 64u), 1}, 128u,
                     {a.p, 11u, true, nullptr, modes, sizes});
             return;
         }
@@ -951,6 +957,32 @@ struct DFlash2Drafter::Impl {
                     // 2 warps = 2 rows/TG (1024 TGs for 2048 rows) with 128-bit coalesced uint4 loads,
                     // avoiding df2_gemm_q8_mma32's 165 GB/s strided 32B/row cache-line bottleneck on Apple10.
                     kname = "df2_gemm_q8_2";
+                    rows_per_tg = 2u;
+                    threads = 64u;
+                }
+            }
+        } else if (fmt == WeightQuant::kQ4_0 && df2_q4_fast && gpu::metal::optimize() && (n_in & 31) == 0) {
+            if (ncols >= 4 && ncols <= 8 && n_in >= 256 && (n_in & 255) == 0) {
+                bool all_mult8 = true;
+                for (int i = 0; i < n_mats; ++i) {
+                    if ((mats[i]->n_out & 7) != 0) {
+                        all_mult8 = false;
+                        break;
+                    }
+                }
+                if (all_mult8) {
+                    kname = "df2_gemm_q4_mma32";
+                    rows_per_tg = 32u;
+                    threads = 128u;
+                }
+            }
+            if (rows_per_tg == 4u) {
+                if (total_rows <= 512 && n_in >= 1024) {
+                    kname = "df2_gemm_q4_k4";
+                    rows_per_tg = 1u;
+                    threads = 128u;
+                } else {
+                    kname = "df2_gemm_q4_2";
                     rows_per_tg = 2u;
                     threads = 64u;
                 }

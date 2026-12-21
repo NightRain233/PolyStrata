@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -417,6 +418,19 @@ bool swiglu_clamp_half_rows(const float* gu,void* out_h,int n,int rows,float lim
     return true;
 }
 void geglu(const float* g,const float* u,float* o,int n,void* s) { activation(g,u,o,n,1,0,6,s); }
+namespace metal_detail {
+void geglu_half(const float* gate, const float* up, uint16_t* out_h, int64_t n, void* s) {
+    if (n <= 0) return;
+    if (!gate || !up || !out_h) throw std::invalid_argument("geglu_half: null pointer");
+    if (uint64_t(n) > uint64_t(std::numeric_limits<uint32_t>::max()) - 255ULL)
+        throw std::invalid_argument("geglu_half: count overflow");
+    BasicArgs a{{gate, up, out_h, nullptr}};
+    a.n = 1;
+    a.count = uint64_t(n);
+    a.kind = 16;
+    element(a, s);
+}
+}
 void geglu_rows(const float* gu,float* o,int n,int rows,void* s,const ExpertScales* sc) {
     if (scaled(sc) || (sc && sc->ids)) expert_rows(gu,o,n,rows,*sc,6,0,s);
     else activation(gu,nullptr,o,n,rows,0,6,s);

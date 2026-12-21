@@ -363,14 +363,18 @@ void Flint::store(const float* x, const Block& B, int64_t pos, int n, bool value
 
 // The attention: queries and keys normed a head, and in a window layer turned by the position; the keys and
 // values into the caches; each head's softmax with its sink.
-void Flint::attn(Block& B, int64_t pos, int n) {
-    if (rows_of_) return attn_rows(B, n);
+void Flint::attn(Block& B, int64_t pos, int n, const void* xq_in, bool xq_is_half) {
+    if (rows_of_) return attn_rows(B, n, xq_in, xq_is_half);
     const long long* at = recording_ ? at_ : nullptr;   // a recorded launch: the tokens from what at_ holds
     const int n_rot = B.rope ? head_dim_ : 0;
-    lin(B.wq, xn_, qraw_, n, xq_);
-    head_norm_rope(qraw_, head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot, theta_scale_, pos, n, rms_eps_, st_,
-                   nullptr, nullptr, 1, at ? at + 1 : nullptr);
-    lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
+    {
+        SameX same(*this);
+        if (xq_is_half) lin_half(B.wq, xn_, qraw_, n, xq_in);
+        else lin(B.wq, xn_, qraw_, n, xq_in);
+        head_norm_rope(qraw_, head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot, theta_scale_, pos, n, rms_eps_, st_,
+                       nullptr, nullptr, 1, at ? at + 1 : nullptr);
+        lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_in, xq_is_half);
+    }
     head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot, theta_scale_, pos, n, rms_eps_, st_,
                    nullptr, nullptr, 1, at ? at + 1 : nullptr);
     store(k_, B, pos, n, false);
@@ -397,10 +401,14 @@ void Flint::attn(Block& B, int64_t pos, int n) {
 
 // step()'s rows, each of its own sequence: the products for all of them at once, and a row at a time the turn (it
 // takes one position and counts on from it), the stored keys and values and the attention, in the row's sequence.
-void Flint::attn_rows(Block& B, int n) {
+void Flint::attn_rows(Block& B, int n, const void* xq_in, bool xq_is_half) {
     const int n_rot = B.rope ? head_dim_ : 0;
-    lin(B.wq, xn_, qraw_, n, xq_);
-    lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
+    {
+        SameX same(*this);
+        if (xq_is_half) lin_half(B.wq, xn_, qraw_, n, xq_in);
+        else lin(B.wq, xn_, qraw_, n, xq_in);
+        lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_in, xq_is_half);
+    }
     const float scale = 1.f / std::sqrt((float) head_dim_);
     const size_t kv = (size_t) n_kv_ * head_dim_, hq = (size_t) n_head_ * head_dim_;
     const int window = B.swa ? window_ : 0, ring = B.swa ? ring_ : 0;
@@ -435,29 +443,52 @@ void Flint::attn_rows(Block& B, int n) {
     lin(B.wo, att_, ao_, n);
 }
 
-void Flint::dense_ffn(Block& B, int il, int n) {
-    lin_pair(B.ffn_gate, B.ffn_up, xn_, g_, u_, n, xq_);
-    swiglu_clamp(g_, u_, h_, n * n_ff_, clamp_shexp_[(size_t) il], st_);
-    lin(B.ffn_down, h_, fo_, n);
+void Flint::dense_ffn(Block& B, int il, int n, const void* xq_in, bool xq_is_half) {
+    dense_ffn_fused(B.ffn_gate, B.ffn_up, B.ffn_down, xn_, xq_in, xq_is_half, fo_, n, /*gelu=*/false,
+                    clamp_shexp_[(size_t) il]);
 }
 
 // A layer from its input to its router's copy (a dense layer: to its end).  A prompt batch's MoE (moe_rows) does
 // its own routing.  A norm and its quantization are one launch, and so are the residual's sum and the next norm.
 void Flint::layer_head(Layer& L, int il, int n) {
     Block& B = blocks_[(size_t) il];
-    const int threads = sum_threads(n_embd_);
-    kernels::native_add_rms_norm_q8_1(r_, nullptr, fp(L.attn_norm), xn_, xq_, n_embd_, n, rms_eps_, threads, st_);
-    dbg("attn_in", il, xn_, n_embd_);
-    attn(B, pos_, n);
+    {
+        SameX same(*this);
+        bool attn_half = false;
+        const void* const attn_xq = norm_proj_in(r_, nullptr, fp(L.attn_norm), xn_, xq_, attn_half, n);
+        dbg("attn_in", il, xn_, n_embd_);
+        attn(B, pos_, n, attn_xq, attn_half);
+    }
     dbg("attn", il, ao_, n_embd_);
 
-    kernels::native_add_rms_norm_q8_1(r_, ao_, fp(L.ffn_norm), xn_, xq_, n_embd_, n, rms_eps_, threads, st_);
-    dbg("ffn_in", il, xn_, n_embd_);
     if (!L.moe) {
-        dense_ffn(B, il, n);
+        {
+            SameX same(*this);
+            bool ffn_half = false;
+            const void* const ffn_xq = norm_proj_in(r_, ao_, fp(L.ffn_norm), xn_, xq_, ffn_half, n);
+            dbg("ffn_in", il, xn_, n_embd_);
+            dense_ffn(B, il, n, ffn_xq, ffn_half);
+        }
         dbg("ffn", il, fo_, n_embd_);
         axpy(fo_, 1.f, r_, n * n_embd_, true, st_);
-    } else if (!batched(L, n)) {
+    } else if (batched(L, n)) {
+#if defined(STRATA_GPU_METAL)
+        if (n >= kStageRows && !in_step_ && !opt_.dump && mmq_ != nullptr && mm_rows_active(n_embd_) &&
+            (n_embd_ % 32) == 0) {
+            kernels::native_add_rms_norm_q8_1(r_, ao_, fp(L.ffn_norm), xn_, nullptr, n_embd_, n, rms_eps_,
+                                              sum_threads(n_embd_), st_);
+        } else
+#endif
+        {
+            bool ffn_half = false;
+            (void) norm_proj_in(r_, ao_, fp(L.ffn_norm), xn_, xq_, ffn_half, n);
+        }
+        dbg("ffn_in", il, xn_, n_embd_);
+    } else {
+        hip_xn_f16_rows_ = 0;
+        kernels::native_add_rms_norm_q8_1(r_, ao_, fp(L.ffn_norm), xn_, xq_, n_embd_, n, rms_eps_,
+                                          sum_threads(n_embd_), st_);
+        dbg("ffn_in", il, xn_, n_embd_);
         moe_router(L, n);
     }
 }

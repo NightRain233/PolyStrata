@@ -403,19 +403,25 @@ void Kolibri1::store_q8(const float* x, int8_t* codes, uint16_t* scales, const B
 
 // Queries and keys are normed a head and, in a window layer, turned by the position; the values are normed
 // without weights and go as they come.
-void Kolibri1::attn(Block& B, int64_t pos, int n) {
-    if (rows_of_) return attn_rows(B, n);   // step(): every row in its own sequence
+void Kolibri1::attn(Block& B, int64_t pos, int n, const void* xq_in, bool xq_is_half) {
+    if (rows_of_) return attn_rows(B, n, xq_in, xq_is_half);   // step(): every row in its own sequence
     const float scale = 1.f / std::sqrt((float) head_dim_);   // llama.cpp's kq_scale
     const long long* at = recording_ ? at_ : nullptr;   // a recorded launch: the tokens from what at_ holds
     const long long* rot = at ? at + 1 : nullptr;   // and the turn each of them is given, read there too
-    lin(B.wq, xn_, qraw_, n, xq_);
-    head_norm_rope(qraw_, head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, B.n_rot, theta_scale_, pos, n, rms_eps_,
-                   st_, nullptr, nullptr, 1, rot);
-    lin(B.wk, xn_, kraw_, n, xq_);
-    head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, B.n_rot, theta_scale_, pos, n, rms_eps_, st_,
-                   nullptr, nullptr, 1, rot);
-    lin(B.wv, xn_, v_, n, xq_);   // the values are not normed: the full layers have no position, and their queries
-                                   // and keys have no turn there either (n_rot is 0)
+    {
+        SameX same(*this);
+        if (xq_is_half) lin_half(B.wq, xn_, qraw_, n, xq_in);
+        else lin(B.wq, xn_, qraw_, n, xq_in);
+        head_norm_rope(qraw_, head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, B.n_rot, theta_scale_, pos, n, rms_eps_,
+                       st_, nullptr, nullptr, 1, rot);
+        if (xq_is_half) lin_half(B.wk, xn_, kraw_, n, xq_in);
+        else lin(B.wk, xn_, kraw_, n, xq_in);
+        head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, B.n_rot, theta_scale_, pos, n, rms_eps_, st_,
+                       nullptr, nullptr, 1, rot);
+        if (xq_is_half) lin_half(B.wv, xn_, v_, n, xq_in);
+        else lin(B.wv, xn_, v_, n, xq_in);   // the values are not normed: the full layers have no position, and their queries
+                                             // and keys have no turn there either (n_rot is 0)
+    }
     const bool is_q8 = q8();
     if (is_q8) {
         store_q8(k_, B.k_codes, B.k_scales, B, pos, n);
@@ -451,11 +457,17 @@ void Kolibri1::attn(Block& B, int64_t pos, int n) {
 // step()'s rows, each of its own sequence and past its pictures: the products for all of them at once, and a row at
 // a time the turn (it takes one position and counts on from it), the stored keys and values and the attention, in
 // the row's sequence.
-void Kolibri1::attn_rows(Block& B, int n) {
+void Kolibri1::attn_rows(Block& B, int n, const void* xq_in, bool xq_is_half) {
     const float scale = 1.f / std::sqrt((float) head_dim_);
-    lin(B.wq, xn_, qraw_, n, xq_);
-    lin(B.wk, xn_, kraw_, n, xq_);
-    lin(B.wv, xn_, v_, n, xq_);
+    {
+        SameX same(*this);
+        if (xq_is_half) lin_half(B.wq, xn_, qraw_, n, xq_in);
+        else lin(B.wq, xn_, qraw_, n, xq_in);
+        if (xq_is_half) lin_half(B.wk, xn_, kraw_, n, xq_in);
+        else lin(B.wk, xn_, kraw_, n, xq_in);
+        if (xq_is_half) lin_half(B.wv, xn_, v_, n, xq_in);
+        else lin(B.wv, xn_, v_, n, xq_in);
+    }
     const size_t hq = (size_t) n_head_ * head_dim_, kv = (size_t) n_kv_ * head_dim_;
     const int window = B.swa ? window_ : 0, ring = B.swa ? ring_ : 0;
     const bool is_q8 = q8();
@@ -498,16 +510,36 @@ void Kolibri1::attn_rows(Block& B, int n) {
 // A layer from its input to its router's copy.  A norm and its quantization are one launch, and so are the
 // attention's sum into the residual and the next norm.  A prompt batch's MoE (moe_rows) does its own routing.
 void Kolibri1::layer_head(Layer& L, int il, int n) {
-    const int threads = sum_threads(n_embd_);
-    kernels::native_add_rms_norm_q8_1(r_, nullptr, fp(L.attn_norm), xn_, xq_, n_embd_, n, rms_eps_, threads, st_);
-    dbg("attn_in", il, xn_, n_embd_);
-    attn(blocks_[(size_t) il], pos_, n);
+    {
+        SameX same(*this);
+        bool attn_half = false;
+        const void* const attn_xq = norm_proj_in(r_, nullptr, fp(L.attn_norm), xn_, xq_, attn_half, n);
+        dbg("attn_in", il, xn_, n_embd_);
+        attn(blocks_[(size_t) il], pos_, n, attn_xq, attn_half);
+    }
     rms_norm(ao_, fp(blocks_[(size_t) il].post_attn), cur_, n_embd_, n, rms_eps_, st_);
     dbg("attn", il, cur_, n_embd_);
     // the sandwich norm the attention's output has joined the residual under
-    kernels::native_add_rms_norm_q8_1(r_, cur_, fp(L.ffn_norm), xn_, xq_, n_embd_, n, rms_eps_, threads, st_);
-    dbg("ffn_in", il, xn_, n_embd_);
-    if (!batched(L, n)) moe_router(L, n);
+    if (batched(L, n)) {
+#if defined(STRATA_GPU_METAL)
+        if (n >= kStageRows && !in_step_ && !opt_.dump && mmq_ != nullptr && mm_rows_active(n_embd_) &&
+            (n_embd_ % 32) == 0) {
+            kernels::native_add_rms_norm_q8_1(r_, cur_, fp(L.ffn_norm), xn_, nullptr, n_embd_, n, rms_eps_,
+                                              sum_threads(n_embd_), st_);
+        } else
+#endif
+        {
+            bool ffn_half = false;
+            (void) norm_proj_in(r_, cur_, fp(L.ffn_norm), xn_, xq_, ffn_half, n);
+        }
+        dbg("ffn_in", il, xn_, n_embd_);
+    } else {
+        hip_xn_f16_rows_ = 0;
+        kernels::native_add_rms_norm_q8_1(r_, cur_, fp(L.ffn_norm), xn_, xq_, n_embd_, n, rms_eps_,
+                                          sum_threads(n_embd_), st_);
+        dbg("ffn_in", il, xn_, n_embd_);
+        moe_router(L, n);
+    }
 }
 
 // The shared expert's output and the routed experts' sum, normed, go into the residual.
@@ -522,10 +554,9 @@ void Kolibri1::output_rows(int first, int rows, float* h) {
 
 // The shared expert: ungated, beside the routed ones, and its output is where their sum starts.
 void Kolibri1::moe_shared(const Layer& L, int il, int n) {
-    lin(L.sh_gate, xn_, g_, n, xq_);
-    lin(L.sh_up, xn_, u_, n, xq_);
-    swiglu_clamp(g_, u_, h_, n * n_ff_shexp_, clamp_shexp_[(size_t) il], st_);
-    lin(L.sh_down, h_, fo_, n);
+    const void* const xq_in = n >= kStageRows ? nullptr : xq_;
+    dense_ffn_fused(L.sh_gate, L.sh_up, L.sh_down, xn_, xq_in, false, fo_, n, /*gelu=*/false,
+                    clamp_shexp_[(size_t) il]);
 }
 
 // What ggml's MoE graph does for this model: the n_used largest of the scores and the selection bias are picked,

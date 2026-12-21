@@ -798,7 +798,8 @@ bool run_synthetic_suite() {
                 cudaFree(d_taps);
                 return false;
             }
-            // Verify multi-column batched context() (n=100 > 64, non-multiple of 64) under Q8_0 matches CPU ref
+            // Verify multi-column batched context() (n=100 > 64, non-multiple of 64) under Q8_0 and Q4_0 matches CPU ref
+            // (exercises df2_gemm_q{8,4}_ctx_mma with tail cols + fused k_proj+v_proj, plus decode _2 / _k4 kernels).
             {
 #if defined(STRATA_GPU_METAL)
                 const bool prev_opt = strata::gpu::metal::optimize();
@@ -819,44 +820,330 @@ bool run_synthetic_suite() {
                 cudaMalloc(&d_big_taps, big_taps.size() * sizeof(float));
                 cudaMemcpy(d_big_taps, big_taps.data(), big_taps.size() * sizeof(float), cudaMemcpyHostToDevice);
 
-                DFlash2Drafter df_ctx;
-                std::string err;
-                DFlash2Drafter::LoadOptions opt;
-                opt.quant = DFlash2Drafter::WeightQuant::kQ8_0;
-                opt.target_n_layer = 4;
-                opt.target_n_embd = N;
-                opt.target_n_vocab = ref.V;
-                int32_t bt[7] = {};
-                float bp[7] = {};
-                std::vector<float> big_gpu_fn;
-                const bool ok_ctx = df_ctx.load(tmpdir.string(), 0, err, opt) &&
-                                    df_ctx.bind_device_embed(d_emb, 0u, ref.V, err) &&
-                                    df_ctx.bind_head(d_head, 0u, ref.V, {}, err) &&
-                                    df_ctx.context(d_big_taps, n_big, 0, err) &&
-                                    df_ctx.draft(nullptr, 0, n_big, anchor, bt, bp, err) &&
-                                    df_ctx.debug_final_hidden(big_gpu_fn, err);
+                auto check_batched_ctx = [&](DFlash2Drafter::WeightQuant qm, const char* label, double rmse_lim,
+                                             double cos_lim, std::vector<float>& out_fn) -> bool {
+                    DFlash2Drafter df_ctx;
+                    std::string err;
+                    DFlash2Drafter::LoadOptions opt;
+                    opt.quant = qm;
+                    opt.target_n_layer = 4;
+                    opt.target_n_embd = N;
+                    opt.target_n_vocab = ref.V;
+                    int32_t bt[7] = {};
+                    float bp[7] = {};
+                    const bool ok_ctx = df_ctx.load(tmpdir.string(), 0, err, opt) &&
+                                        df_ctx.bind_device_embed(d_emb, 0u, ref.V, err) &&
+                                        df_ctx.bind_head(d_head, 0u, ref.V, {}, err) &&
+                                        df_ctx.context(d_big_taps, n_big, 0, err) &&
+                                        df_ctx.draft(nullptr, 0, n_big, anchor, bt, bp, err) &&
+                                        df_ctx.debug_final_hidden(out_fn, err);
+                    if (!ok_ctx) {
+                        std::fprintf(stderr, "FAIL batched_ctx_%s(n=%d): %s\n", label, n_big, err.c_str());
+                        return false;
+                    }
+                    double mse = 0.0, dot = 0.0, na = 0.0, nb = 0.0;
+                    for (size_t i = 0; i < big_ref_fn.size(); ++i) {
+                        const double a = out_fn[i], b = big_ref_fn[i];
+                        mse += (a - b) * (a - b);
+                        dot += a * b;
+                        na += a * a;
+                        nb += b * b;
+                    }
+                    const double rmse = std::sqrt(mse / (double) big_ref_fn.size());
+                    const double cos_sim = dot / (std::sqrt(na) * std::sqrt(nb) + 1e-12);
+                    std::fprintf(stderr, "[PASS] batched_ctx_%s(n=%d): cos=%.6f rmse=%.6f\n", label, n_big, cos_sim, rmse);
+                    if (rmse > rmse_lim || cos_sim < cos_lim) {
+                        std::fprintf(stderr, "FAIL batched_ctx_%s(n=%d): cos=%.6f rmse=%.6f\n", label, n_big, cos_sim, rmse);
+                        return false;
+                    }
+                    // Also check split 97 + 3 (odd tail cols in ctx_mma + ncols=3 decode hitting k4 on fc & _2 on k+v)
+                    // and graph vs non-graph bit-exactness for Q4_0.
+                    if (qm == DFlash2Drafter::WeightQuant::kQ4_0) {
+                        std::vector<float> split_fn, ng_split_fn;
+                        int32_t st_tok[7] = {}, ng_tok[7] = {};
+                        float st_prob[7] = {}, ng_prob[7] = {};
+                        df_ctx.reset();
+                        const bool ok_split =
+                            df_ctx.context(d_big_taps, n_big - 3, 0, err) &&
+                            df_ctx.draft(d_big_taps + (size_t) (n_big - 3) * TAP_N, 3, n_big - 3, anchor, st_tok,
+                                         st_prob, err) &&
+                            df_ctx.debug_final_hidden(split_fn, err);
+                        if (!ok_split) {
+                            std::fprintf(stderr, "FAIL batched_ctx_%s(split 97+3): %s\n", label, err.c_str());
+                            return false;
+                        }
+                        df_ctx.reset();
+                        df_ctx.set_graphs_enabled(false);
+                        const bool ok_ng =
+                            df_ctx.context(d_big_taps, n_big - 3, 0, err) &&
+                            df_ctx.draft(d_big_taps + (size_t) (n_big - 3) * TAP_N, 3, n_big - 3, anchor, ng_tok,
+                                         ng_prob, err) &&
+                            df_ctx.debug_final_hidden(ng_split_fn, err);
+                        if (!ok_ng || std::memcmp(split_fn.data(), ng_split_fn.data(), split_fn.size() * 4) != 0) {
+                            std::fprintf(stderr, "FAIL batched_ctx_%s(split 97+3): graph!=non-graph (%s)\n", label,
+                                         err.c_str());
+                            return false;
+                        }
+                        double smse = 0.0, sdot = 0.0, sna = 0.0, snb = 0.0;
+                        for (size_t i = 0; i < out_fn.size(); ++i) {
+                            const double a = split_fn[i], b = out_fn[i];
+                            smse += (a - b) * (a - b);
+                            sdot += a * b;
+                            sna += a * a;
+                            snb += b * b;
+                        }
+                        const double srmse = std::sqrt(smse / (double) out_fn.size());
+                        const double scos = sdot / (std::sqrt(sna) * std::sqrt(snb) + 1e-12);
+                        std::fprintf(stderr,
+                                     "[PASS] batched_ctx_%s(split 97+3 vs 100): cos=%.6f rmse=%.6f graph==non-graph\n",
+                                     label, scos, srmse);
+                        if (srmse > 1e-3 || scos < 0.99999) {
+                            std::fprintf(stderr, "FAIL batched_ctx_%s(split 97+3 vs 100): cos=%.6f rmse=%.6f\n",
+                                         label, scos, srmse);
+                            return false;
+                        }
+                    }
+                    return true;
+                };
+
+                std::vector<float> q8_fn, q4_fast_fn;
+                bool ok_batched = check_batched_ctx(DFlash2Drafter::WeightQuant::kQ8_0, "q8_0", 5e-2, 0.995, q8_fn) &&
+                                  check_batched_ctx(DFlash2Drafter::WeightQuant::kQ4_0, "q4_0", 3.5e-1, 0.950, q4_fast_fn);
+#if defined(STRATA_GPU_METAL)
+                if (ok_batched) {
+                    // Tight kernel parity: Q4_0 fast (ctx_mma + k4 + _2) vs legacy scalar df2_gemm_q4 (optimize=false).
+                    strata::gpu::metal::set_optimize(false);
+                    std::vector<float> q4_legacy_fn;
+                    ok_batched = check_batched_ctx(DFlash2Drafter::WeightQuant::kQ4_0, "q4_0_legacy", 3.5e-1, 0.950,
+                                                   q4_legacy_fn);
+                    strata::gpu::metal::set_optimize(true);
+                    if (ok_batched) {
+                        double lrmse_acc = 0.0, lmax = 0.0, ldot = 0.0, lna = 0.0, lnb = 0.0;
+                        for (size_t i = 0; i < q4_fast_fn.size(); ++i) {
+                            const double a = q4_fast_fn[i], b = q4_legacy_fn[i];
+                            lmax = std::max(lmax, std::fabs(a - b));
+                            lrmse_acc += (a - b) * (a - b);
+                            ldot += a * b;
+                            lna += a * a;
+                            lnb += b * b;
+                        }
+                        const double lrmse = std::sqrt(lrmse_acc / (double) q4_fast_fn.size());
+                        const double lcos = ldot / (std::sqrt(lna) * std::sqrt(lnb) + 1e-12);
+                        std::fprintf(stderr,
+                                     "[PASS] batched_ctx_q4_0 fast vs legacy: cos=%.7f rmse=%.2e max_diff=%.2e\n",
+                                     lcos, lrmse, lmax);
+                        if (lrmse > 5e-3 || lcos < 0.99995) {
+                            std::fprintf(stderr,
+                                         "FAIL batched_ctx_q4_0 fast vs legacy: cos=%.7f rmse=%.2e max_diff=%.2e\n",
+                                         lcos, lrmse, lmax);
+                            ok_batched = false;
+                        }
+                    }
+                }
+#endif
                 cudaFree(d_big_taps);
-                if (!ok_ctx) {
-                    std::fprintf(stderr, "FAIL batched_ctx_q8_0(n=%d): %s\n", n_big, err.c_str());
+                if (!ok_batched) {
                     cudaFree(d_phead);
                     cudaFree(d_emb);
                     cudaFree(d_head);
                     cudaFree(d_taps);
                     return false;
                 }
-                double mse = 0.0, dot = 0.0, na = 0.0, nb = 0.0;
-                for (size_t i = 0; i < big_ref_fn.size(); ++i) {
-                    const double a = big_gpu_fn[i], b = big_ref_fn[i];
-                    mse += (a - b) * (a - b);
-                    dot += a * b;
-                    na += a * a;
-                    nb += b * b;
+            }
+            // Verify Q4_0 df2_gemm_q4_mma32 (ncols=4..8, n_mats=1..3, and non-multiple-of-32 total_rows=48 tail via
+            // N=1536, conv_group_size=128) plus ncols=1..3 fallback to df2_gemm_q4_k4 (fused k_proj+v_proj total_rows=512,
+            // n_in=1536) and df2_gemm_q4_2 (fc.weight total_rows=1536) against CPU ref and legacy df2_gemm_q4.
+            {
+                const std::filesystem::path k4_dir = tmpdir / "q4_mma_k4_1536";
+                std::filesystem::create_directories(k4_dir);
+                CpuRef ref_k4;
+                ref_k4.N = 1536;
+                ref_k4.L = 1;
+                ref_k4.NH = 8;
+                ref_k4.NKV = 2;
+                ref_k4.I = 1024;
+                ref_k4.V = 64;
+                ref_k4.grp = 128;  // DYN_R = 2 * 2 * (1536 / 128) = 48 (mult of 8 & 16, non-mult of 32!)
+                ref_k4.is_causal = true;
+                Rng rng_k4(424242ull);
+                std::vector<StTensor> k4_tensors;
+                auto add_k4 = [&](const std::string& name, std::vector<int64_t> shape, float scale, float bias = 0.0f) {
+                    int64_t n_el = 1;
+                    for (int64_t d : shape) n_el *= d;
+                    StTensor t;
+                    t.name = name;
+                    t.shape = std::move(shape);
+                    t.bf16.resize((size_t) n_el);
+                    std::vector<float> wf((size_t) n_el);
+                    for (int64_t i = 0; i < n_el; ++i) {
+                        const float v = bias + rng_k4.uniform(-scale, scale);
+                        t.bf16[(size_t) i] = f32_to_bf16(v);
+                        wf[(size_t) i] = bf16_to_f32(t.bf16[(size_t) i]);
+                    }
+                    ref_k4.w[name] = std::move(wf);
+                    k4_tensors.push_back(std::move(t));
+                };
+                const int N4 = ref_k4.N, I4 = ref_k4.I, HQ4 = ref_k4.NH * ref_k4.HD, KV4 = ref_k4.NKV * ref_k4.HD;
+                const int TAP4 = (int) ref_k4.taps.size() * N4;
+                const int DYN4 = 2 * ref_k4.ks * (N4 / ref_k4.grp);
+                add_k4("fc.weight", {N4, TAP4}, 0.04f);
+                add_k4("hidden_norm.weight", {N4}, 0.1f, 1.0f);
+                add_k4("norm.weight", {N4}, 0.1f, 1.0f);
+                add_k4("candidate_selector.hidden_projection.weight", {ref_k4.rank, N4}, 0.04f);
+                add_k4("candidate_selector.predecessor_codebook", {ref_k4.V, ref_k4.rank}, 0.1f);
+                add_k4("candidate_selector.successor_codebook", {ref_k4.V, ref_k4.rank}, 0.1f);
+                add_k4("layers.0.input_layernorm.weight", {N4}, 0.1f, 1.0f);
+                add_k4("layers.0.post_attention_layernorm.weight", {N4}, 0.1f, 1.0f);
+                add_k4("layers.0.self_attn.q_norm.weight", {ref_k4.HD}, 0.1f, 1.0f);
+                add_k4("layers.0.self_attn.k_norm.weight", {ref_k4.HD}, 0.1f, 1.0f);
+                add_k4("layers.0.attention_conv.base_kernel", {2, 2, N4}, 0.05f, 0.5f);
+                add_k4("layers.0.mlp_conv.base_kernel", {2, 2, N4}, 0.05f, 0.5f);
+                add_k4("layers.0.attention_conv.kernel_projection.weight", {DYN4, N4}, 0.04f);
+                add_k4("layers.0.mlp_conv.kernel_projection.weight", {DYN4, N4}, 0.04f);
+                add_k4("layers.0.self_attn.q_proj.weight", {HQ4, N4}, 0.04f);
+                add_k4("layers.0.self_attn.k_proj.weight", {KV4, N4}, 0.04f);
+                add_k4("layers.0.self_attn.v_proj.weight", {KV4, N4}, 0.04f);
+                add_k4("layers.0.self_attn.o_proj.weight", {N4, HQ4}, 0.04f);
+                add_k4("layers.0.mlp.gate_proj.weight", {I4, N4}, 0.04f);
+                add_k4("layers.0.mlp.up_proj.weight", {I4, N4}, 0.04f);
+                add_k4("layers.0.mlp.down_proj.weight", {N4, I4}, 0.04f);
+                write_safetensors((k4_dir / "model.safetensors").string(), k4_tensors);
+                {
+                    std::ofstream cf(k4_dir / "config.json");
+                    cf << "{\n"
+                       << "  \"hidden_size\": " << N4 << ",\n"
+                       << "  \"vocab_size\": " << ref_k4.V << ",\n"
+                       << "  \"draft_vocab_size\": " << ref_k4.V << ",\n"
+                       << "  \"num_hidden_layers\": 1,\n"
+                       << "  \"intermediate_size\": " << I4 << ",\n"
+                       << "  \"rms_norm_eps\": 1e-6,\n"
+                       << "  \"num_attention_heads\": " << ref_k4.NH << ",\n"
+                       << "  \"num_key_value_heads\": " << ref_k4.NKV << ",\n"
+                       << "  \"head_dim\": " << ref_k4.HD << ",\n"
+                       << "  \"is_causal\": true,\n"
+                       << "  \"sliding_window\": " << ref_k4.win << ",\n"
+                       << "  \"use_sliding_window\": true,\n"
+                       << "  \"rope_theta\": " << ref_k4.theta << ",\n"
+                       << "  \"block_size\": " << ref_k4.B << ",\n"
+                       << "  \"dflash_config\": {\n"
+                       << "    \"block_size\": " << ref_k4.B << ",\n"
+                       << "    \"target_layer_ids\": [1, 3],\n"
+                       << "    \"mask_token_id\": " << ref_k4.mask_id << ",\n"
+                       << "    \"conv_kernel_size\": 2,\n"
+                       << "    \"conv_group_size\": " << ref_k4.grp << ",\n"
+                       << "    \"selector_rank\": 256,\n"
+                       << "    \"selector_top_k\": 16,\n"
+                       << "    \"output_multiplier\": 1.0,\n"
+                       << "    \"final_logit_softcapping\": null\n"
+                       << "  }\n"
+                       << "}\n";
                 }
-                const double rmse = std::sqrt(mse / (double) big_ref_fn.size());
-                const double cos_sim = dot / (std::sqrt(na) * std::sqrt(nb) + 1e-12);
-                std::fprintf(stderr, "[PASS] batched_ctx_q8_0(n=%d): cos=%.6f rmse=%.6f\n", n_big, cos_sim, rmse);
-                if (rmse > 5e-2 || cos_sim < 0.995) {
-                    std::fprintf(stderr, "FAIL batched_ctx_q8_0(n=%d): cos=%.6f rmse=%.6f\n", n_big, cos_sim, rmse);
+                ref_k4.embed.resize((size_t) ref_k4.V * N4);
+                ref_k4.head.resize((size_t) ref_k4.V * N4);
+                for (float& x : ref_k4.embed) x = rng_k4.uniform(-0.3f, 0.3f);
+                for (float& x : ref_k4.head) x = rng_k4.uniform(-0.3f, 0.3f);
+                const int k4_tot = 8;
+                std::vector<float> k4_taps((size_t) k4_tot * TAP4);
+                for (float& x : k4_taps) x = rng_k4.uniform(-0.35f, 0.35f);
+                std::vector<float> k4_ref_fn, k4_ref_p;
+                std::vector<int32_t> k4_ref_tok;
+                ref_k4.run(k4_taps, k4_tot, anchor, k4_ref_fn, k4_ref_tok, k4_ref_p);
+
+                float *d_k4_emb = nullptr, *d_k4_head = nullptr, *d_k4_taps = nullptr;
+                cudaMalloc(&d_k4_emb, ref_k4.embed.size() * sizeof(float));
+                cudaMalloc(&d_k4_head, ref_k4.head.size() * sizeof(float));
+                cudaMalloc(&d_k4_taps, k4_taps.size() * sizeof(float));
+                cudaMemcpy(d_k4_emb, ref_k4.embed.data(), ref_k4.embed.size() * sizeof(float), cudaMemcpyHostToDevice);
+                cudaMemcpy(d_k4_head, ref_k4.head.data(), ref_k4.head.size() * sizeof(float), cudaMemcpyHostToDevice);
+                cudaMemcpy(d_k4_taps, k4_taps.data(), k4_taps.size() * sizeof(float), cudaMemcpyHostToDevice);
+
+                auto run_k4_split = [&](int n_pre_s, int n_new_s, std::vector<float>& out_fn, std::string& err) -> bool {
+                    DFlash2Drafter df_k4;
+                    DFlash2Drafter::LoadOptions opt;
+                    opt.quant = DFlash2Drafter::WeightQuant::kQ4_0;
+                    opt.target_n_layer = 4;
+                    opt.target_n_embd = N4;
+                    opt.target_n_vocab = ref_k4.V;
+                    int32_t kt[7] = {};
+                    float kp[7] = {};
+                    return df_k4.load(k4_dir.string(), 0, err, opt) &&
+                           df_k4.bind_device_embed(d_k4_emb, 0u, ref_k4.V, err) &&
+                           df_k4.bind_head(d_k4_head, 0u, ref_k4.V, {}, err) &&
+                           df_k4.context(d_k4_taps, n_pre_s, 0, err) &&
+                           df_k4.draft(d_k4_taps + (size_t) n_pre_s * TAP4, n_new_s, n_pre_s, anchor, kt, kp, err) &&
+                           df_k4.debug_final_hidden(out_fn, err);
+                };
+
+                bool ok_k4 = true;
+                std::string k4_err;
+                std::vector<float> k4_leg_fn;
+#if defined(STRATA_GPU_METAL)
+                const bool prev_opt_k4 = strata::gpu::metal::optimize();
+                struct OptGuardK4 {
+                    bool prev;
+                    ~OptGuardK4() { strata::gpu::metal::set_optimize(prev); }
+                } opt_guard_k4{prev_opt_k4};
+                strata::gpu::metal::set_optimize(false);
+                ok_k4 = run_k4_split(4, 4, k4_leg_fn, k4_err);
+                strata::gpu::metal::set_optimize(true);
+#endif
+                // Splits cover ncols=4..8 (df2_gemm_q4_mma32 + total_rows=48 tail) and ncols=1..3 (df2_gemm_q4_k4 & _2).
+                const int splits[3][2] = {{4, 4}, {5, 3}, {7, 1}};
+                for (int si = 0; ok_k4 && si < 3; ++si) {
+                    const int sp = splits[si][0], sn = splits[si][1];
+                    std::vector<float> k4_fast_fn;
+                    ok_k4 = run_k4_split(sp, sn, k4_fast_fn, k4_err);
+                    if (!ok_k4) {
+                        std::fprintf(stderr, "FAIL q4_0_mma32_k4(%d+%d): %s\n", sp, sn, k4_err.c_str());
+                        break;
+                    }
+                    double mse = 0.0, dot = 0.0, na = 0.0, nb = 0.0;
+                    for (size_t i = 0; i < k4_ref_fn.size(); ++i) {
+                        const double a = k4_fast_fn[i], b = k4_ref_fn[i];
+                        mse += (a - b) * (a - b);
+                        dot += a * b;
+                        na += a * a;
+                        nb += b * b;
+                    }
+                    const double rmse = std::sqrt(mse / (double) k4_ref_fn.size());
+                    const double cos_sim = dot / (std::sqrt(na) * std::sqrt(nb) + 1e-12);
+                    if (rmse > 3.5e-1 || cos_sim < 0.950) {
+                        std::fprintf(stderr, "FAIL q4_0_mma32_k4(%d+%d) vs CPU ref: cos=%.6f rmse=%.6f\n",
+                                     sp, sn, cos_sim, rmse);
+                        ok_k4 = false;
+                        break;
+                    }
+#if defined(STRATA_GPU_METAL)
+                    double lmse = 0.0, lmax = 0.0, ldot = 0.0, lna = 0.0, lnb = 0.0;
+                    for (size_t i = 0; i < k4_fast_fn.size(); ++i) {
+                        const double a = k4_fast_fn[i], b = k4_leg_fn[i];
+                        lmax = std::max(lmax, std::fabs(a - b));
+                        lmse += (a - b) * (a - b);
+                        ldot += a * b;
+                        lna += a * a;
+                        lnb += b * b;
+                    }
+                    const double lrmse = std::sqrt(lmse / (double) k4_fast_fn.size());
+                    const double lcos = ldot / (std::sqrt(lna) * std::sqrt(lnb) + 1e-12);
+                    std::fprintf(stderr,
+                                 "[PASS] q4_0_mma32_k4(N=1536, dyn=48, %d+%d): ref_cos=%.6f | vs_legacy cos=%.7f rmse=%.2e max=%.2e\n",
+                                 sp, sn, cos_sim, lcos, lrmse, lmax);
+                    if (lrmse > 5e-3 || lcos < 0.99995) {
+                        std::fprintf(stderr,
+                                     "FAIL q4_0_mma32_k4(%d+%d) fast vs legacy: cos=%.7f rmse=%.2e max=%.2e\n",
+                                     sp, sn, lcos, lrmse, lmax);
+                        ok_k4 = false;
+                        break;
+                    }
+#else
+                    std::fprintf(stderr, "[PASS] q4_0_mma32_k4(N=1536, dyn=48, %d+%d): ref_cos=%.6f rmse=%.6f\n",
+                                 sp, sn, cos_sim, rmse);
+#endif
+                }
+                cudaFree(d_k4_taps);
+                cudaFree(d_k4_head);
+                cudaFree(d_k4_emb);
+                if (!ok_k4) {
                     cudaFree(d_phead);
                     cudaFree(d_emb);
                     cudaFree(d_head);
@@ -1098,7 +1385,8 @@ bool run_synthetic_suite() {
                 };
 
                 const bool ok_ms = run_ms_check(DFlash2Drafter::WeightQuant::kBF16, "bf16", true) &&
-                                   run_ms_check(DFlash2Drafter::WeightQuant::kQ8_0, "q8_0", false);
+                                   run_ms_check(DFlash2Drafter::WeightQuant::kQ8_0, "q8_0", false) &&
+                                   run_ms_check(DFlash2Drafter::WeightQuant::kQ4_0, "q4_0", false);
                 for (float* p : d_slot_taps) cudaFree(p);
                 if (!ok_ms) {
                     cudaFree(d_phead);

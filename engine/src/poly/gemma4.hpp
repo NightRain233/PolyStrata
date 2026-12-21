@@ -97,8 +97,8 @@ private:
     };
 
     void load_draft_shape();
-    void attn(Block& B, int64_t pos, int n);
-    void attn_rows(Block& B, int n);
+    void attn(Block& B, int64_t pos, int n, const void* xq_in, bool xq_is_half);
+    void attn_rows(Block& B, int n, const void* xq_in, bool xq_is_half);
     void store(const float* x, const Block& B, int64_t pos, int n, bool value);
     /// One side of a layer's cache as the (code, delta) pair attend_int8 reads: the fp16 pointers under --kv int8
     /// would be null, so the callers take this instead of naming keys/vals themselves.

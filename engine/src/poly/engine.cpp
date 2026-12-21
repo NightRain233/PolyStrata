@@ -14143,8 +14143,10 @@ const void* Engine::prepare_half_x(const float* x, int64_t cols, int n, bool req
 // projections and the shared expert in Q8_0): one launch, each output the bits of its own launch, the second
 // matrix's rows after the first's (a recurrent layer's 8,192 rows of queries, keys and values and 4,096 of its
 // output gate).  A small matrix alone leaves most of the card idle for its launch.
-void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, float* y2, int n, const void* xq) {
+void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, float* y2, int n, const void* xq,
+                      bool xq_is_half) {
 #if !defined(STRATA_GPU_METAL)
+    if (xq_is_half) xq = nullptr;
 #if !defined(STRATA_GPU_SYCL)
     const bool any_q8p =
         (w1.type == prefill_q8::kTypeQ8Planes || w2.type == prefill_q8::kTypeQ8Planes);
@@ -14224,6 +14226,17 @@ void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, f
     }
 #endif
 #else
+    if (xq_is_half && xq != nullptr && n >= kStageRows && w1.n_in == w2.n_in &&
+        !(half_sum_guard_ && (Mmq::half_sums((int) w1.type) || Mmq::half_sums((int) w2.type)))) {
+        SameX same(*this);
+        if (quantize_once() && mm_rows_active(w1.n_in) && held_xq_ != xq) {
+            hold_x(x, w1.n_in, n, -1, xq);
+        }
+        lin_half(w1, x, y1, n, xq);
+        lin_half(w2, x, y2, n, xq);
+        return;
+    }
+    if (xq_is_half) xq = nullptr;
     if (n >= kStageRows && w1.n_in == w2.n_in && !quantize_once()) {
         const bool bf16_pair = (w1.type == kTypeBF16 && w2.type == kTypeBF16);
         if (const void* xh = prepare_half_x(x, w1.n_in, n, !bf16_pair)) {
@@ -14254,6 +14267,108 @@ void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, f
     SameX same(*this);
     lin(w1, x, y1, n, xq);
     lin(w2, x, y2, n, xq);
+}
+
+const void* Engine::norm_proj_in(float* r, const float* add, const float* w, float* xn, void* xq_q8,
+                                 bool& xq_is_half, int n, float eps) {
+    xq_is_half = false;
+    if (n <= 0) return nullptr;
+    if (xn == xn_) hip_xn_f16_rows_ = 0;
+    const float eff_eps = eps < 0.0f ? rms_eps_ : eps;
+#if defined(STRATA_GPU_METAL)
+    if (!opt_.dump && !in_step_ && !recording_ && n >= kStageRows && mmq_ != nullptr && mqx_ != nullptr &&
+        !prompt_lent_ && !work_lent_ && mm_rows_active(n_embd_) && (n_embd_ % 4) == 0 && xn != nullptr &&
+        (size_t) n * (size_t) n_embd_ * sizeof(uint16_t) <= mqx_bytes_) {
+        drop_held_x();
+        metal_detail::add_rms_norm_half(r, add, w, xn, mqx_, n_embd_, n, eff_eps, st_);
+        if (same_x_ > 0 && quantize_once()) hold_x(xn, n_embd_, n, -1, mqx_);
+        xq_is_half = true;
+        return mqx_;
+    }
+#endif
+    if (xq_q8 != nullptr && w != nullptr && xn != nullptr && (n_embd_ % 32) == 0) {
+        kernels::native_add_rms_norm_q8_1(r, add, w, xn, xq_q8, n_embd_, n, eff_eps, sum_threads(n_embd_), st_);
+        return xq_q8;
+    }
+#if defined(STRATA_GPU_METAL)
+    if (!opt_.dump && xq_q8 == nullptr && xn != nullptr && (n_embd_ % 32) == 0) {
+        kernels::native_add_rms_norm_q8_1(r, add, w, xn, nullptr, n_embd_, n, eff_eps, sum_threads(n_embd_), st_);
+        return nullptr;
+    }
+#endif
+    if (add != nullptr) axpy(add, 1.f, r, n * n_embd_, true, st_);
+    rms_norm(r, w, xn, n_embd_, n, eff_eps, st_);
+    if (xq_q8 != nullptr && xn != nullptr && (n_embd_ % 32) == 0) {
+        kernels::native_quantize_q8_1(xn, xq_q8, n_embd_ * n, 1, st_);
+        return xq_q8;
+    }
+    return nullptr;
+}
+
+void Engine::dense_ffn_fused(const Dev& gate, const Dev& up, const Dev& down, const float* x, const void* xq,
+                             bool xq_is_half, float* y, int n, bool gelu, float clamp) {
+    if (n <= 0) return;
+    const int n_in = gate.n_in;
+    const int n_ff = down.n_in;
+    const bool no_clamp = !std::isfinite(clamp) || clamp <= 0.0f;
+    const float eff_clamp = no_clamp ? INFINITY : clamp;
+#if defined(STRATA_GPU_METAL)
+    const bool down_q8_ok =
+        !opt_.dump && n < kStageRows && down.p != nullptr &&
+        down.type != kTypeF32 && down.type != kTypeBF16 &&
+        kernels::native_mmvq_supported((int) down.type) &&
+        (n_ff % 32) == 0 && q8_ != nullptr &&
+        (size_t) n * kernels::native_q8_1_bytes(n_ff) <= q8_bytes_;
+    if (down_q8_ok && n >= 1 && n <= 8 && no_clamp && xq != nullptr && !xq_is_half && xq != q8_ &&
+        gate.p != nullptr && up.p != nullptr && gate.type == up.type && !gate.planar && !up.planar &&
+        gate.n_in == up.n_in && gate.n_out == n_ff && up.n_out == n_ff &&
+        gate.scale == 1.0f && up.scale == 1.0f &&
+        metal_detail::dense_gu_swiglu_q8_supported((int) gate.type, n_in, n_ff, n)) {
+        const bool launched = gelu
+            ? metal_detail::dense_gu_geglu_q8((int) gate.type, gate.p, up.p, xq, q8_, n, n_in, n_ff, st_)
+            : metal_detail::dense_gu_swiglu_q8((int) gate.type, gate.p, up.p, xq, q8_, n, n_in, n_ff, st_);
+        if (launched) {
+            lin(down, h_, y, n, q8_);
+            return;
+        }
+    }
+    lin_pair(gate, up, x, g_, u_, n, xq, xq_is_half);
+    if (down_q8_ok && !gelu && no_clamp) {
+        kernels::native_swiglu_quantize_q8_1(g_, u_, q8_, n_ff, n, st_);
+        lin(down, h_, y, n, q8_);
+        return;
+    }
+    const bool down_takes_half =
+        !opt_.dump && !in_step_ && !recording_ && n >= kStageRows &&
+        mmq_ != nullptr && mqx_ != nullptr && !prompt_lent_ && !work_lent_ &&
+        mm_rows_active(n_ff) &&
+        (size_t) n * (size_t) n_ff * sizeof(uint16_t) <= mqx_bytes_ &&
+        (int64_t) n * (int64_t) n_ff <= (int64_t) INT32_MAX &&
+        down.p != nullptr && down.type != kTypeF32 && down.type != kTypeBF16 &&
+        Mmq::fits((int) down.type, down.n_out, down.n_in) &&
+        !(half_sum_guard_ && Mmq::half_sums((int) down.type));
+    if (down_takes_half) {
+        drop_held_x();
+        if (gelu) {
+            metal_detail::geglu_half(g_, u_, static_cast<uint16_t*>(mqx_), (int64_t) n * (int64_t) n_ff, st_);
+            lin_half(down, h_, y, n, mqx_);
+            return;
+        }
+        if (swiglu_clamp_half(g_, u_, mqx_, n * n_ff, eff_clamp, st_)) {
+            lin_half(down, h_, y, n, mqx_);
+            return;
+        }
+    }
+    if (gelu) geglu(g_, u_, h_, n * n_ff, st_);
+    else swiglu_clamp(g_, u_, h_, n * n_ff, eff_clamp, st_);
+    lin(down, h_, y, n);
+#else
+    (void) n_in;
+    lin_pair(gate, up, x, g_, u_, n, xq_is_half ? nullptr : xq);
+    if (gelu) geglu(g_, u_, h_, n * n_ff, st_);
+    else swiglu_clamp(g_, u_, h_, n * n_ff, eff_clamp, st_);
+    lin(down, h_, y, n);
+#endif
 }
 
 ExpertScales Engine::expert_scales(const Layer& L, const int32_t* ids) const {
@@ -14480,9 +14595,7 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
         if (guard) scale_rows(y, w.n_out, w.n_out, n, nullptr, hf_, false, st_);
         return;
     }
-#if defined(STRATA_GPU_METAL)
     if (skip_mmq || xq_is_half) xq = nullptr;
-#endif
 #if defined(STRATA_POLY_HIP_F16_WMMA)
     // Concurrent decode crossover (n = 12..31, or n = 17..31 for Q8_0 when 1-pass hip_q8_mmvq<16> covers 1..16):
     // Wave32 F16 WMMA reads dense weights ONCE instead of multi-chunk GEMV passes.
@@ -25950,8 +26063,14 @@ void Engine::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeli
     rms_norm(step_h_, fp(d_hnorm_), r_ + e, n_embd_, n, rms_eps_, st_, 2 * n_embd_);
     float* x = r_ + 2 * (size_t) n * e;
     lin(d_proj_, r_, x, n);
-    rms_norm(x, fp(L.attn_norm), xn_, n_embd_, n, rms_eps_, st_);
-    kernels::native_quantize_q8_1(xn_, xq_, n_embd_ * n, 1, st_);
+    hip_xn_f16_rows_ = 0;
+    if (!opt_.dump && L.attn_norm.p && xq_ && (n_embd_ % 32) == 0) {
+        kernels::native_add_rms_norm_q8_1(x, nullptr, fp(L.attn_norm), xn_, xq_, n_embd_, n, rms_eps_,
+                                          sum_threads(n_embd_), st_);
+    } else {
+        rms_norm(x, fp(L.attn_norm), xn_, n_embd_, n, rms_eps_, st_);
+        kernels::native_quantize_q8_1(xn_, xq_, n_embd_ * n, 1, st_);
+    }
     struct Clear {
         const Row*& p;
         ~Clear() { p = nullptr; }
@@ -25961,19 +26080,41 @@ void Engine::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeli
     block_attend(rows[0].pos, n);
     rows_of_ = nullptr;
     if (!out) return;
-    axpy(ao_, 1.f, x, n * n_embd_, true, st_);
-    rms_norm(x, fp(L.ffn_norm), xn_, n_embd_, n, rms_eps_, st_);
-    kernels::native_quantize_q8_1(xn_, xq_, n_embd_ * n, 1, st_);
+    hip_xn_f16_rows_ = 0;
+    if (!opt_.dump && L.ffn_norm.p && xq_ && (n_embd_ % 32) == 0) {
+        kernels::native_add_rms_norm_q8_1(x, ao_, fp(L.ffn_norm), xn_, xq_, n_embd_, n, rms_eps_,
+                                          sum_threads(n_embd_), st_);
+    } else {
+        axpy(ao_, 1.f, x, n * n_embd_, true, st_);
+        rms_norm(x, fp(L.ffn_norm), xn_, n_embd_, n, rms_eps_, st_);
+        kernels::native_quantize_q8_1(xn_, xq_, n_embd_ * n, 1, st_);
+    }
     moe_router(L, n);
     ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
     moe_shared(L, n_layer_, n);
     tok_ = nullptr;   // a guess's row has no token of the sequence
     if (moe(L, n_layer_, n)) moe_add(n);
-    axpy(fo_, 1.f, x, n * n_embd_, true, st_);
-    rms_norm(x, fp(d_head_), step_h_, n_embd_, n, rms_eps_, st_);
     Dev head = output_;   // the matrix's first rows are the common tokens'
     head.n_out = draft_rows();
-    lin(head, step_h_, wlogits_, n);
+    const bool head_q8 = n < kStageRows && head.type != kTypeF32 && head.type != kTypeBF16 &&
+                         kernels::native_mmvq_supported((int) head.type);
+    if (!opt_.dump && d_head_.p && (n_embd_ % 32) == 0 && head_q8 && xq_) {
+        kernels::native_add_rms_norm_q8_1(x, fo_, fp(d_head_), step_h_, xq_, n_embd_, n, rms_eps_,
+                                          sum_threads(n_embd_), st_);
+        lin(head, step_h_, wlogits_, n, xq_);
+    } else {
+#if defined(STRATA_GPU_METAL)
+        if (!opt_.dump && d_head_.p && (n_embd_ % 32) == 0) {
+            kernels::native_add_rms_norm_q8_1(x, fo_, fp(d_head_), step_h_, nullptr, n_embd_, n, rms_eps_,
+                                              sum_threads(n_embd_), st_);
+        } else
+#endif
+        {
+            axpy(fo_, 1.f, x, n * n_embd_, true, st_);
+            rms_norm(x, fp(d_head_), step_h_, n_embd_, n, rms_eps_, st_);
+        }
+        lin(head, step_h_, wlogits_, n);
+    }
     finish_logits(wlogits_, n);
     likeliest_rows(wlogits_, head.n_out, n, out, st_);
 }
@@ -28548,8 +28689,15 @@ float* Engine::draft_input(const int32_t* tokens, int64_t row, const float* h, i
     rms_norm(h, fp(d_hnorm_), r_ + e, n_embd_, n, rms_eps_, st_, 2 * n_embd_);
     float* x = r_ + 2 * rows * e;
     lin(d_proj_, r_, x, n);
-    rms_norm(x, fp(layers_[(size_t) n_layer_].attn_norm), xn_, n_embd_, n, rms_eps_, st_);
-    kernels::native_quantize_q8_1(xn_, xq_, n_embd_ * n, 1, st_);
+    const Dev& an = layers_[(size_t) n_layer_].attn_norm;
+    hip_xn_f16_rows_ = 0;
+    if (!opt_.dump && an.p && xq_ && (n_embd_ % 32) == 0) {
+        kernels::native_add_rms_norm_q8_1(x, nullptr, fp(an), xn_, xq_, n_embd_, n, rms_eps_,
+                                          sum_threads(n_embd_), st_);
+    } else {
+        rms_norm(x, fp(an), xn_, n_embd_, n, rms_eps_, st_);
+        kernels::native_quantize_q8_1(xn_, xq_, n_embd_ * n, 1, st_);
+    }
     return x;
 }
 
@@ -28606,19 +28754,41 @@ void Engine::draft_step(int32_t token, int i) {
     float* own = hn_ + n_embd_;   // the block's output, which stands in for the model's from the second guess on
     float* x = draft_input(&token, pos_ + i, i == 0 ? hn_ : own, 1);
     block_attend(pos_ + i, 1);
-    axpy(ao_, 1.f, x, n_embd_, true, st_);
-    rms_norm(x, fp(L.ffn_norm), xn_, n_embd_, 1, rms_eps_, st_);
-    kernels::native_quantize_q8_1(xn_, xq_, n_embd_, 1, st_);
+    hip_xn_f16_rows_ = 0;
+    if (!opt_.dump && L.ffn_norm.p && xq_ && (n_embd_ % 32) == 0) {
+        kernels::native_add_rms_norm_q8_1(x, ao_, fp(L.ffn_norm), xn_, xq_, n_embd_, 1, rms_eps_,
+                                          sum_threads(n_embd_), st_);
+    } else {
+        axpy(ao_, 1.f, x, n_embd_, true, st_);
+        rms_norm(x, fp(L.ffn_norm), xn_, n_embd_, 1, rms_eps_, st_);
+        kernels::native_quantize_q8_1(xn_, xq_, n_embd_, 1, st_);
+    }
     moe_router(L, 1);
     ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
     moe_shared(L, n_layer_, 1);
     tok_ = nullptr;   // a guess's row has no token of the sequence
     if (moe(L, n_layer_, 1)) moe_add(1);
-    axpy(fo_, 1.f, x, n_embd_, true, st_);
-    rms_norm(x, fp(d_head_), own, n_embd_, 1, rms_eps_, st_);
     Dev head = output_;   // the matrix's first rows are the common tokens'
     head.n_out = draft_rows();
-    lin(head, own, logits_, 1);
+    const bool head_q8 = head.type != kTypeF32 && head.type != kTypeBF16 &&
+                         kernels::native_mmvq_supported((int) head.type);
+    if (!opt_.dump && d_head_.p && (n_embd_ % 32) == 0 && head_q8 && xq_) {
+        kernels::native_add_rms_norm_q8_1(x, fo_, fp(d_head_), own, xq_, n_embd_, 1, rms_eps_,
+                                          sum_threads(n_embd_), st_);
+        lin(head, own, logits_, 1, xq_);
+    } else {
+#if defined(STRATA_GPU_METAL)
+        if (!opt_.dump && d_head_.p && (n_embd_ % 32) == 0) {
+            kernels::native_add_rms_norm_q8_1(x, fo_, fp(d_head_), own, nullptr, n_embd_, 1, rms_eps_,
+                                              sum_threads(n_embd_), st_);
+        } else
+#endif
+        {
+            axpy(fo_, 1.f, x, n_embd_, true, st_);
+            rms_norm(x, fp(d_head_), own, n_embd_, 1, rms_eps_, st_);
+        }
+        lin(head, own, logits_, 1);
+    }
     finish_logits(logits_, 1);
 }
 

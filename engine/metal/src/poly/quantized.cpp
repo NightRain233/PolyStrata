@@ -231,6 +231,19 @@ struct GuSwigluArgs {   // quantized.metal's GuSwigluArgs
     int ni=0,n_ff=0,count=0,every=1;
 };
 static_assert(sizeof(GuSwigluArgs)==80);
+struct NormQ8Args {   // quantized.metal's NormQ8Args
+    const void* p[5]{};
+    int n=0,rows=0;
+    float eps=0.0f;
+    int kind=0;
+};
+static_assert(sizeof(NormQ8Args)==56);
+struct DenseGuSwigluArgs {   // quantized.metal's DenseGuSwigluArgs
+    const void* p[4]{};
+    uint64_t xstride=0;
+    int ni=0,n_ff=0,rows=0,pad=0;
+};
+static_assert(sizeof(DenseGuSwigluArgs)==56);
 // The fp16 copy of a dense matrix (poly_dq) that poly_gemm reads: grown in geometric power-of-2 buckets
 // (1, 2, 4, 8, 16, 32, 64 MiB) up to kDqMax so retired slabs (kept until process exit so live GraphExec ICB
 // args_buf pointers never dangle) stay strictly bounded (< kDqMax, <= 63 MiB worst case).  Larger matrices
@@ -1456,6 +1469,155 @@ bool metal_iq3s_k1_enabled() {
     if (env >= 0) return env != 0;
     return metal_autotune_enabled();
 }
+namespace {
+std::atomic<int> g_fused_norm_q8_override{-1};
+std::atomic<int> g_dense_gu_swiglu_override{-1};
+}
+void set_fused_norm_q8_for_test(int mode) noexcept {
+    g_fused_norm_q8_override.store(mode, std::memory_order_release);
+}
+void set_dense_gu_swiglu_for_test(int mode) noexcept {
+    g_dense_gu_swiglu_override.store(mode, std::memory_order_release);
+}
+bool fused_norm_q8_enabled() noexcept {
+    const int ov = g_fused_norm_q8_override.load(std::memory_order_acquire);
+    if (__builtin_expect(ov >= 0, 0)) return ov != 0;
+    static const bool on = parse_optional_bool_env("STRATA_METAL_FUSED_NORM_Q8") != 0;
+    return on;
+}
+bool dense_gu_swiglu_enabled() noexcept {
+    const int ov = g_dense_gu_swiglu_override.load(std::memory_order_acquire);
+    if (__builtin_expect(ov >= 0, 0)) return ov != 0;
+    static const bool on = parse_optional_bool_env("STRATA_METAL_DENSE_GU_SWIGLU") != 0;
+    return on;
+}
+void launch_add_rms_norm_q(float* x, const float* add, const float* w, float* y, void* q,
+                           int n, int rows, float eps, int kind, void* s) {
+    static const auto source = quant_source();
+    NormQ8Args a;
+    a.p[0] = x;
+    a.p[1] = add;
+    a.p[2] = w;
+    a.p[3] = y;
+    a.p[4] = q;
+    a.n = n;
+    a.rows = rows;
+    a.eps = eps;
+    a.kind = kind;
+    const size_t x_b = 4ULL * size_t(n) * size_t(rows);
+    const size_t q_b = q ? (kind == 0 ? size_t(n / 32) * 36ULL * size_t(rows)
+                                      : 2ULL * size_t(n) * size_t(rows))
+                         : 0ULL;
+    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+        const uint64_t bytes = uint64_t(x_b) + (add ? 2ULL * uint64_t(x_b) : 0ULL) +
+                               (w ? 4ULL * uint64_t(n) : 0ULL) + (y ? uint64_t(x_b) : 0ULL) +
+                               uint64_t(q_b);
+        const uint64_t flops = ((add ? 1ULL : 0ULL) + 4ULL + (q && kind == 0 ? 2ULL : 0ULL)) *
+                               uint64_t(n) * uint64_t(rows);
+        gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem, bytes, flops});
+    }
+    const bool x_eq_y = (x == y);
+    const bool x_written = (add != nullptr) || x_eq_y;
+    const bool add_written = (add != nullptr) && ((add == x) || (add == y));
+    const gpu::metal::Access modes[5] = {
+        x_written ? gpu::metal::Access::RW : gpu::metal::Access::R,
+        add_written ? gpu::metal::Access::RW : gpu::metal::Access::R,
+        gpu::metal::Access::R,
+        x_eq_y ? gpu::metal::Access::RW : gpu::metal::Access::W,
+        gpu::metal::Access::W
+    };
+    const size_t sizes[5] = {
+        x_b,
+        add ? x_b : 0ULL,
+        w ? 4ULL * size_t(n) : 0ULL,
+        y ? x_b : 0ULL,
+        q_b
+    };
+    const uint32_t threads = std::min<uint32_t>(256u, std::max<uint32_t>(32u, uint32_t(n / 32) * 32u));
+    dispatch("poly_quantized", source, "poly_add_rms_norm_q8_1", a, s,
+             {uint32_t(rows), 1, 1}, threads, {a.p, 5, true, nullptr, modes, sizes});
+}
+void axpy_rows(const float* add, float* x, int n, int rows, void* s) {
+    const int64_t max_rows = std::max<int64_t>(1, int64_t(std::numeric_limits<int>::max()) / int64_t(n));
+    for (int64_t r = 0; r < int64_t(rows); ) {
+        const int64_t chunk = std::min<int64_t>(int64_t(rows) - r, max_rows);
+        const size_t off = size_t(r) * size_t(n);
+        poly::axpy(add + off, 1.0f, x + off, int(chunk * int64_t(n)), true, s);
+        r += chunk;
+    }
+}
+void add_rms_norm_half(float* x, const float* add, const float* w, float* y, void* y_half,
+                       int n, int rows, float eps, void* s) {
+    if (rows <= 0 || n <= 0) return;
+    if (!x) throw std::invalid_argument("add_rms_norm_half: null x");
+    if (y_half && (n % 4) != 0)
+        throw std::invalid_argument("add_rms_norm_half: n must be a multiple of 4 when y_half is non-null");
+    if (y_half && !y)
+        throw std::invalid_argument("add_rms_norm_half: y must be non-null when y_half is non-null");
+    if (gpu::metal::optimize() && fused_norm_q8_enabled() && (n % 32) == 0) {
+        launch_add_rms_norm_q(x, add, w, y, y_half, n, rows, eps, 1, s);
+        return;
+    }
+    if (add) axpy_rows(add, x, n, rows, s);
+    if (y) poly::rms_norm(x, w, y, n, rows, eps, s);
+    if (y_half) to_half(y, y_half, n, n, rows, s);
+}
+bool dense_gu_swiglu_q8_supported(int ggml_type, int ni, int n_ff, int rows) {
+    if (ggml_type != 8 && ggml_type != 12 && ggml_type != 13 && ggml_type != 14) return false;
+    if (!gpu::metal::optimize() || !dense_gu_swiglu_enabled()) return false;
+    return rows >= 1 && rows <= 8 && ni > 0 && (ni % 256) == 0 && n_ff > 0 && (n_ff % 32) == 0;
+}
+namespace {
+bool launch_dense_gu_glu_q8(int ggml_type, const void* w_gate, const void* w_up,
+                            const void* x_q8_1, void* q8_out,
+                            int rows, int ni, int n_ff, bool gelu, void* s) {
+    if (!dense_gu_swiglu_q8_supported(ggml_type, ni, n_ff, rows)) return false;
+    if (!w_gate || !w_up || !x_q8_1 || !q8_out) return false;
+    if (ggml_type == 8 && poly::metal_planar_q8_registry_active() &&
+        (poly::metal_planar_q8_is_registered(w_gate) || poly::metal_planar_q8_is_registered(w_up)))
+        return false;
+    static const auto source = quant_source();
+    const size_t w_b = quant::row_bytes(ggml_type, ni) * size_t(n_ff);
+    const size_t x_row_b = size_t(ni / 32) * 36ULL;
+    const size_t x_b = x_row_b * size_t(rows);
+    const size_t q_b = size_t(n_ff / 32) * 36ULL * size_t(rows);
+    DenseGuSwigluArgs g;
+    g.p[0] = w_gate;
+    g.p[1] = w_up;
+    g.p[2] = x_q8_1;
+    g.p[3] = q8_out;
+    g.xstride = x_row_b;
+    g.ni = ni;
+    g.n_ff = n_ff;
+    g.rows = rows;
+    g.pad = 0;
+    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+        const uint64_t b = 2ULL * uint64_t(w_b) + uint64_t(x_b) + uint64_t(q_b);
+        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode, b,
+                                    4ULL * uint64_t(rows) * uint64_t(ni) * uint64_t(n_ff)});
+    }
+    const gpu::metal::Access modes[4] = {
+        gpu::metal::Access::R, gpu::metal::Access::R,
+        gpu::metal::Access::R, gpu::metal::Access::W
+    };
+    const size_t sizes[4] = {w_b, w_b, x_b, q_b};
+    const std::string k = std::string(gelu ? "poly_dense_gu_geglu_q8_" : "poly_dense_gu_swiglu_q8_") +
+                          quant_name(ggml_type) + (rows == 1 ? "_r1" : "_mma");
+    dispatch("poly_quantized", source, k.c_str(), g, s, {uint32_t(n_ff / 32), 1, 1}, 128u,
+             {g.p, 4, true, nullptr, modes, sizes});
+    return true;
+}
+}
+bool dense_gu_swiglu_q8(int ggml_type, const void* w_gate, const void* w_up,
+                        const void* x_q8_1, void* q8_out,
+                        int rows, int ni, int n_ff, void* s) {
+    return launch_dense_gu_glu_q8(ggml_type, w_gate, w_up, x_q8_1, q8_out, rows, ni, n_ff, false, s);
+}
+bool dense_gu_geglu_q8(int ggml_type, const void* w_gate, const void* w_up,
+                       const void* x_q8_1, void* q8_out,
+                       int rows, int ni, int n_ff, void* s) {
+    return launch_dense_gu_glu_q8(ggml_type, w_gate, w_up, x_q8_1, q8_out, rows, ni, n_ff, true, s);
+}
 }
 namespace strata::kernels {
 using namespace poly::metal_detail;
@@ -1487,9 +1649,20 @@ void native_swiglu_quantize_q8_1(const float* gate,const float* up,void* q,int n
     qrun("poly_quantize",a,s,{uint32_t(n/32),uint32_t(rows),1});
 }
 void native_add_rms_norm_q8_1(float* x,const float* add,const float* w,float* y,void* q,int n,int rows,float eps,int,void* s) {
-    if(add) poly::axpy(add,1,x,n*rows,true,s);
-    poly::rms_norm(x,w,y,n,rows,eps,s);
-    native_quantize_q8_1(y,q,n,rows,s);
+    if(rows<=0 || n<=0) return;
+    if(!x) throw std::invalid_argument("native_add_rms_norm_q8_1: null x");
+    if(q && (n%32)!=0)
+        throw std::invalid_argument("native_add_rms_norm_q8_1: n must be a multiple of 32 when q is non-null");
+    const bool use_fused = gpu::metal::optimize() && fused_norm_q8_enabled() && (n%32)==0;
+    if(!use_fused && q && !y)
+        throw std::invalid_argument("native_add_rms_norm_q8_1 fallback requires y when q is non-null");
+    if(use_fused) {
+        launch_add_rms_norm_q(x,add,w,y,q,n,rows,eps,0,s);
+        return;
+    }
+    if(add) axpy_rows(add,x,n,rows,s);
+    if(y) poly::rms_norm(x,w,y,n,rows,eps,s);
+    if(q) native_quantize_q8_1(y,q,n,rows,s);
 }
 void native_mmvq(int type,const void* w,const void* x,float* y,int ni,int no,int rows,void* s) {
     const size_t w_b=native_mmvq_weight_bytes(type,ni,no);
@@ -1979,7 +2152,16 @@ Mmq::Mmq() {
                        "poly_mul_nvfp4_k1_gu_swiglu_q8","poly_mul_q4_K_k1_gu_swiglu_q8",
                        "poly_mul_iq2_s_k1_gu_swiglu_q8","poly_mul_iq2_xs_k1_gu_swiglu_q8","poly_mul_iq3_xxs_k1_gu_swiglu_q8",
                        "poly_mul_nvfp4_k1g_gu_swiglu_q8","poly_mul_q4_K_k1g_gu_swiglu_q8",
-                       "poly_mul_iq2_s_k1g_gu_swiglu_q8","poly_mul_iq2_xs_k1g_gu_swiglu_q8","poly_mul_iq3_xxs_k1g_gu_swiglu_q8"})
+                       "poly_mul_iq2_s_k1g_gu_swiglu_q8","poly_mul_iq2_xs_k1g_gu_swiglu_q8","poly_mul_iq3_xxs_k1g_gu_swiglu_q8",
+                       "poly_add_rms_norm_q8_1",
+                       "poly_dense_gu_swiglu_q8_q4_K_r1","poly_dense_gu_swiglu_q8_q4_K_mma",
+                       "poly_dense_gu_swiglu_q8_q5_K_r1","poly_dense_gu_swiglu_q8_q5_K_mma",
+                       "poly_dense_gu_swiglu_q8_q6_K_r1","poly_dense_gu_swiglu_q8_q6_K_mma",
+                       "poly_dense_gu_swiglu_q8_q8_0_r1","poly_dense_gu_swiglu_q8_q8_0_mma",
+                       "poly_dense_gu_geglu_q8_q4_K_r1","poly_dense_gu_geglu_q8_q4_K_mma",
+                       "poly_dense_gu_geglu_q8_q5_K_r1","poly_dense_gu_geglu_q8_q5_K_mma",
+                       "poly_dense_gu_geglu_q8_q6_K_r1","poly_dense_gu_geglu_q8_q6_K_mma",
+                       "poly_dense_gu_geglu_q8_q8_0_r1","poly_dense_gu_geglu_q8_q8_0_mma"})
         gpu::metal::pipeline("poly_quantized",source.c_str(),k,error);
     if(metal_iq3s_k1_enabled()) {
         for(const char* k:{"poly_mul_iq2_xxs_k1","poly_mul_iq3_s_k1",

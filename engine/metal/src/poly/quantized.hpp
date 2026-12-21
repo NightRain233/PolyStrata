@@ -133,4 +133,21 @@ void dq_cache_reset_stats();
 void prewarm_gdn_mpp();
 void prewarm_qsa_mpp();
 void prewarm_gr_mpp();
+/// Fused residual add (optional) + RMS norm + FP16 output (for Metal prefill paths); falls back when unoptimized.
+/// When y_half is non-null, requires y != nullptr and (n % 4) == 0 so fused and fallback paths share one contract.
+void add_rms_norm_half(float* x, const float* add, const float* w, float* y, void* y_half,
+                       int n, int rows, float eps, void* stream);
+/// Direct 2-pointer fused Gate + Up + SwiGLU/GeGLU + Q8_1 for dense FFN decode (rows = 1..8; Q4_K, Q5_K, Q6_K, Q8_0).
+bool dense_gu_swiglu_q8_supported(int ggml_type, int ni, int n_ff, int rows);
+bool dense_gu_swiglu_q8(int ggml_type, const void* w_gate, const void* w_up,
+                        const void* x_q8_1, void* q8_out,
+                        int rows, int ni, int n_ff, void* stream);
+bool dense_gu_geglu_q8(int ggml_type, const void* w_gate, const void* w_up,
+                       const void* x_q8_1, void* q8_out,
+                       int rows, int ni, int n_ff, void* stream);
+/// Separate-pointer GeGLU directly into FP16 output (for Metal prefill without an FP32 h_ round-trip).
+void geglu_half(const float* gate, const float* up, uint16_t* out_h, int64_t n, void* stream);
+/// Test hooks: -1 = env/default, 0 = off, 1 = on.
+void set_fused_norm_q8_for_test(int mode) noexcept;
+void set_dense_gu_swiglu_for_test(int mode) noexcept;
 }
