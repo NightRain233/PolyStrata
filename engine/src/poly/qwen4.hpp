@@ -111,6 +111,10 @@ protected:
     void on_eval_done(int64_t pos0, int n) override;
     void on_read_done(int64_t pos0, int n) override;
     void on_end_read() override;
+#if defined(STRATA_GPU_METAL)
+    size_t metal_end_read_scratch_bytes() const noexcept override;
+    void release_metal_end_read_scratch() override;
+#endif
     void set_prompt_end_hint(int64_t end_pos) override { prompt_end_hint_ = end_pos; }
     void on_keep(int64_t pos0, int n) override;
     void on_keep_replay(bool active) override;

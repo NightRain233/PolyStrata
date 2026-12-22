@@ -23019,6 +23019,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_DENSE_I8_SPLITK_SMALL_N",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/quantized.cpp",
+     "line": 681,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Metal 4 Row-INT8 Split-K dense prefill GEMM for narrow-N shapes (e.g. GDN/QSA projections) on Apple10; default OFF.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_DENSE_I8_XCACHE",
    "backends": [
     "metal"
@@ -23050,6 +23078,34 @@
    "status": "rollback",
    "owner": "metal/poly",
    "note": "Reuse the INT8 activation and its scales within one SameX epoch when dense INT8 is enabled.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_DF2_CTX_MPP",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/dflash2_poly.cpp",
+     "line": 62,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Apple10 Metal 4 INT8 matmul2d<32,32,32> context GEMM for DFlash2 Q8_0 drafter prefill; default OFF, zero extra VRAM.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -24026,6 +24082,62 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_GDN_V2_FP16_OUT",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/gdn_mpp_v2.cpp",
+     "line": 43,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in direct FP16 output mode for Apple10 GDN Prefill WY V2/V3; default OFF.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_GDN_WY_V3",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/gdn_mpp_v2.cpp",
+     "line": 55,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Apple10 GDN Prefill WY V3 (v_tile=16, 4-barrier TGSM-persistent FP32 state); default OFF.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_GEMM64",
    "backends": [
     "metal"
@@ -24325,6 +24437,62 @@
    "status": "rollback",
    "owner": "metal/poly",
    "note": "Opt-in fused 2-kernel Metal Qwen4 Gated Residual read kernel (off by default, =1 enables) (default ON on Apple10 M5; =0 disables).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_GR_PREFILL_I8",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/gr_mpp_i8.cpp",
+     "line": 428,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Apple10 INT8 Gated-Residual (GR) prefill V1 up_gate_mean kernel and dual-INT8 4-stream norm; default OFF.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_GR_PREFILL_I8_V2",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/gr_mpp_i8.cpp",
+     "line": 435,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Apple10 INT8 Gated-Residual (GR) prefill V2 (4-SG 64x64x256 TGSM-staged up_gate_mean); default OFF.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -26544,6 +26712,146 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_PREFILL_A10",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/quantized.cpp",
+     "line": 669,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in master switch enabling Apple10 prefill optimizations (Dense/GR/GDN sub-paths and 2048 writing chunk auto); default OFF.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_PREFILL_A10_DENSE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/quantized.cpp",
+     "line": 670,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in sub-switch for Apple10 Dense INT8 prefill tuning (defaults to ON when STRATA_METAL_PREFILL_A10=1, OFF otherwise).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_PREFILL_A10_GDN",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/gdn_mpp_v2.cpp",
+     "line": 34,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in sub-switch for Apple10 GDN Prefill WY V2/V3 path (defaults to ON when STRATA_METAL_PREFILL_A10=1, OFF otherwise).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_PREFILL_A10_GR",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/gr_mpp_i8.cpp",
+     "line": 419,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in sub-switch for Apple10 GR prefill 4-stream norm and up_gate_mean path (defaults to ON when STRATA_METAL_PREFILL_A10=1, OFF otherwise).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_PREFILL_A10_MOE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/moe_mpp_a10.cpp",
+     "line": 34,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Apple10 MoE prefill acceleration mode (0=off, 1..4=SLC-tiled INT8 ping-pong / M_CAP=64 static-K NAX); default 0.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_PREFILL_FUSE",
    "backends": [
     "metal"
@@ -27277,6 +27585,146 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_QSA_PREFILL_V3",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/qwen4.cpp",
+     "line": 258,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Metal 4 QSA Prefill V3 batched attention for FP16/Q8_0 KV caches (rows > 16; does not alter NVFP4 KV); default OFF.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_QSA_PREFILL_V3_FAST",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/qwen4.cpp",
+     "line": 265,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in ring-free Q8_0 fast variant of QSA Prefill V3 when ring == 0; default OFF.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_QSA_SCORE_V3",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/qwen4.cpp",
+     "line": 272,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Metal 4 64x64 monotonic-uint16 QSA indexer score + uint16 top-K prefill path (compatible with FP16/Q8_0/NVFP4 KV); default OFF.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_QSA_SCORE_V4",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/qwen4.cpp",
+     "line": 279,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in QSA Score V4 64x64 uint16 indexer kernel variant (used when STRATA_METAL_QSA_SCORE_V3=1); default OFF.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_QSA_TOPK_PART_RELEASE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/qwen4.cpp",
+     "line": 251,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in release of uncaptured QsaMppStore scratch buffers at end_read() on both Apple9/M4 and Apple10; default OFF.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_QSA_TOPK_SMALL",
    "backends": [
     "metal"
@@ -27520,6 +27968,34 @@
    "status": "research",
    "owner": "metal/engine",
    "note": "[reviewed] Leave-one-class-out profiling switch on Metal. [phaseA-tests/notes-mac-ssd.md:61]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_SKIP_UNUSED_MMQ",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 1787,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in deferred allocation and end_read() release of legacy Metal MoE MMQ scratch buffers; saves VRAM on Apple9/M4 (on-demand + end_read release) and achieves zero-alloc on Apple10 with moe_mpp_a10; default OFF.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -39384,6 +39860,75 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_ALIGN_CACHE_EVERY",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 321,
+     "backend": "cuda-hip",
+     "fn": "env_truthy"
+    },
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 324,
+     "backend": "cuda-hip",
+     "fn": "env_truthy"
+    },
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 327,
+     "backend": "cuda-hip",
+     "fn": "env_truthy"
+    },
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 107,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 8312,
+     "backend": "cuda-hip",
+     "fn": "env_truthy"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 310
+    },
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 313
+    },
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 316
+    },
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 319
+    }
+   ],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in alignment of prompt-cache checkpoint interval to engine max_rows (when --prompt-cache-every is not explicit) plus Chunk-0 dense/QSA FlashAttention split for non-NVFP4 KV; default OFF.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_ASYNC_RETURN",
    "backends": [
     "cuda-hip"
@@ -39512,6 +40057,43 @@
    "status": "rollback",
    "owner": "poly",
    "note": "0: roll back automatic loading of built-in expert hotness profile terminal/data/profiles/qwen4exp-40x256.prof when --expert-profile is unset (default ON; engine/src/poly/engine.cpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_BATCH_DECODE_CAP_MS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/prefill_slice.hpp",
+     "line": 104,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 269
+    },
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 280
+    }
+   ],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in cap in milliseconds on decode burst budget between prefill slices during batched writing (default 40.0 ms).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -39668,6 +40250,47 @@
    "status": "opt-in",
    "owner": "poly",
    "note": "Cap drafted slots per --batch-mtp step (same as --batch-mtp-cap, default 0 = auto row budget; engine/src/poly/main.cpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_BATCH_PREFILL_CHUNK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/prefill_slice.hpp",
+     "line": 97,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 268
+    },
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 275
+    },
+    {
+     "file": "engine/src/poly/prefill_slice_test.cpp",
+     "line": 279
+    }
+   ],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in prefill writing chunk size for batched sessions (-1=auto, 0=legacy 512, >0=multiple of 64 up to max_rows); default -1 (legacy 512 unless STRATA_METAL_PREFILL_A10=1).",
    "retire_after": "",
    "retired_in": ""
   },

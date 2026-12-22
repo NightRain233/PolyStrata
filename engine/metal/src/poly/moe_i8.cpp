@@ -467,7 +467,8 @@ bool metal_moe_i8_gu(const MoeI8GuParams& p) {
     if (max_e < 1u) return false;
 
     const size_t need = total_need(max_e);
-    void* base = dq_store_ensure(need);
+    DqStoreLease dq_lease = dq_store_ensure_leased(need, p.stream);
+    void* base = dq_lease.ptr;
     if (!base) return false;
 
     uint8_t* p_base = static_cast<uint8_t*>(base);
@@ -562,7 +563,8 @@ bool metal_moe_i8_down(const MoeI8DownParams& p) {
     if (max_e < 1u) return false;
 
     const size_t need = total_need(max_e);
-    void* base = dq_store_ensure(need);
+    DqStoreLease dq_lease = dq_store_ensure_leased(need, p.stream);
+    void* base = dq_lease.ptr;
     if (!base) return false;
 
     uint8_t* p_base = static_cast<uint8_t*>(base);

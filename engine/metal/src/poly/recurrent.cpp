@@ -6,6 +6,7 @@
 #endif
 #include "hw_topo.hpp"
 #include "launch.hpp"
+#include <atomic>
 #include <cstdlib>
 #include <filesystem>
 #include <mutex>
@@ -50,6 +51,7 @@ struct GdnMppStore {
     std::mutex mu;
     void* buf = nullptr;
     size_t bytes = 0;
+    std::atomic<size_t> alloc_bytes{0};
     std::vector<void*> retired;
     ~GdnMppStore() {
         if (buf || !retired.empty()) {
@@ -66,6 +68,7 @@ struct GdnMppStore {
             if (buf) retired.push_back(buf);
             buf = next;
             bytes = need;
+            alloc_bytes.store(bytes, std::memory_order_release);
         }
         return buf;
     }
@@ -443,4 +446,12 @@ void gdn_step_seqs_sigmoid(float* qkv,float* alpha,float* beta,const float* dt,c
                       seqs.snap_fmt,seqs.snap_ovf);
     }
 }
+namespace metal_detail {
+void* gdn_mpp_store_ensure(size_t need) {
+    return gdn_mpp_store().ensure(need);
+}
+size_t gdn_mpp_store_allocated_bytes() noexcept {
+    return gdn_mpp_store().alloc_bytes.load(std::memory_order_acquire);
+}
+}  // namespace metal_detail
 }

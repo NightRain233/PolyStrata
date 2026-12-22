@@ -6,11 +6,13 @@
 //   - Zero-copy reuse of target output.weight LM head via strata::kernels::native_mmvq.
 //   - Full single-stream Metal ICB graph capture for n_new = 0..8.
 #include "dflash2_poly.hpp"
+#include "dflash2_ctx_mpp_test.hpp"
 #include "draft_head_q4.hpp"
 #include "qwen4_ple_mtp.hpp"
 
 #include "hw_topo.hpp"
 #include "launch.hpp"
+#include "quantized.hpp"
 #include "strata/gpu/metal.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/kernels.hpp"
@@ -18,6 +20,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -43,6 +46,360 @@ inline double ms_since(Clock::time_point t) {
 
 constexpr int kHd = 128;
 constexpr int kAttnChunk = 64;
+
+// ============================================================================
+// Opt-in Apple10 Metal 4 INT8 Context GEMM (STRATA_METAL_DF2_CTX_MPP, default OFF)
+// ============================================================================
+// matmul2d<32, 32, 32> int8 -> int32 with zero-barrier simd_shuffle scale broadcast
+// and 16 KiB-capped intra-TG K_SG reduction (0 extra VRAM, 0 device atomics).
+// Separate Metal 4 library so dflash2.metal stays free of MetalPerformancePrimitives.
+
+std::atomic<int> g_override_df2_ctx_mpp{-1};
+
+bool df2_ctx_mpp_flag_on_impl() noexcept {
+    const int ov = g_override_df2_ctx_mpp.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool env_on = (metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_CTX_MPP") == 1);
+    return env_on;
+}
+
+constexpr const char* kDf2CtxMppLibName = "poly_dflash2_ctx_mpp";
+
+struct Df2CtxMppArgs {
+    const void* w_q[3]{};       // int8_t[no[j], ni]
+    const void* w_d[3]{};       // half[no[j], ni >> 5]
+    void* y[3]{};               // float[ncols, no[j]]
+    const void* x_q = nullptr;  // int8_t[ncols, ni]
+    const void* x_d = nullptr;  // float[ncols, ni >> 5]
+    uint32_t no[4]{};
+    uint32_t tile_off[4]{};     // per-matrix prefix sum of ceil(no[j] / 32); tile_off[n_mats] == grid.x
+    int32_t n_mats = 1;
+    int32_t ni = 0;
+    int32_t ncols = 0;
+    uint32_t pad0 = 0u;
+};
+static_assert(sizeof(Df2CtxMppArgs) == 136);
+
+const char* kDf2CtxMppMslSource = R"MSL(
+#include <metal_stdlib>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+using namespace mpp::tensor_ops;
+
+struct Df2CtxMppArgs {
+    device const int8_t* w_q[3];
+    device const half* w_d[3];
+    device float* y[3];
+    device const int8_t* x_q;
+    device const float* x_d;
+    uint no[4];
+    uint tile_off[4];
+    int n_mats;
+    int ni;
+    int ncols;
+    uint pad0;
+};
+static_assert(sizeof(Df2CtxMppArgs) == 136, "Df2CtxMppArgs size mismatch");
+
+template <int K_SG>
+kernel void df2_ctx_mpp_i8_32_32(constant Df2CtxMppArgs& a [[buffer(0)]],
+                                 uint3 tg [[threadgroup_position_in_grid]],
+                                 ushort sg [[simdgroup_index_in_threadgroup]],
+                                 ushort lane [[thread_index_in_simdgroup]]) {
+    static_assert(K_SG == 2 || K_SG == 4 || K_SG == 8, "K_SG must be 2, 4, or 8");
+    constexpr int TM = 32;
+    constexpr int TN = 32;
+    constexpr int TK = 32;
+    constexpr int CAP = 32;
+    constexpr int RED_SLOTS = (K_SG == 8) ? 4 : K_SG;
+
+    int mat = 0;
+    for (; mat + 1 < a.n_mats && tg.x >= a.tile_off[mat + 1]; ++mat) {}
+    const int n0 = int(tg.x - a.tile_off[mat]) * TN;
+    const int cur_no = int(a.no[mat]);
+    if (n0 >= cur_no) return;
+    const int m0 = int(tg.y) * TM;
+    if (m0 >= a.ncols) return;
+
+    const int nb = a.ni >> 5;
+    const int b_s = (int(sg) * nb) / K_SG;
+    const int b_e = ((int(sg) + 1) * nb) / K_SG;
+
+    tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tA(
+        const_cast<device int8_t*>(a.x_q), dextents<int32_t, 2>(a.ni, a.ncols));
+    tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tB(
+        const_cast<device int8_t*>(a.w_q[mat]), dextents<int32_t, 2>(a.ni, cur_no));
+    constexpr auto desc = matmul2d_descriptor(TM, TN, TK, false, true, false,
+                                              matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroup> op;
+    auto mA0 = tA.slice(0, m0);
+    auto mB0 = tB.slice(0, n0);
+    auto tmp = op.template get_destination_cooperative_tensor<
+        __tensor_ops_detail::__remove_addrspace_t<decltype(mA0)>,
+        __tensor_ops_detail::__remove_addrspace_t<decltype(mB0)>, int32_t>();
+
+    const uint16_t cap = tmp.get_capacity();
+    device const float* xd = a.x_d;
+    device const half* wd = a.w_d[mat];
+    const int r_lane = m0 + int(lane);
+    const int c_lane = n0 + int(lane);
+    const bool vr = (r_lane < a.ncols);
+    const bool vc = (c_lane < cur_no);
+    const int tid = int(sg) * 32 + int(lane);
+    constexpr int NTH = K_SG * 32;
+
+    threadgroup float red[RED_SLOTS][TM * TN];
+    if (cap <= CAP) {
+        ushort row_i[CAP];
+        ushort col_i[CAP];
+        float acc[CAP];
+#pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < CAP; ++i) {
+            acc[i] = 0.0f;
+            if (i < cap && tmp.is_valid_element(i)) {
+                const auto ix = tmp.get_multidimensional_index(i);
+                row_i[i] = ushort(ix[1]);
+                col_i[i] = ushort(ix[0]);
+            } else {
+                row_i[i] = 0u;
+                col_i[i] = 0u;
+            }
+        }
+
+        for (int b = b_s; b < b_e; ++b) {
+            const float xd0 = vr ? xd[ulong(r_lane) * ulong(nb) + ulong(b)] : 0.0f;
+            const float wd0 = vc ? float(wd[ulong(c_lane) * ulong(nb) + ulong(b)]) : 0.0f;
+            auto mA = tA.slice(b << 5, m0);
+            auto mB = tB.slice(b << 5, n0);
+            op.run(mA, mB, tmp);
+#pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < CAP; ++i) {
+                if (i < cap) {
+                    const float sx = simd_shuffle(xd0, row_i[i]);
+                    const float sw = simd_shuffle(wd0, col_i[i]);
+                    if (tmp.is_valid_element(i)) {
+                        acc[i] = fma(float(tmp[i]), sx * sw, acc[i]);
+                    }
+                }
+            }
+        }
+
+        if constexpr (K_SG == 8) {
+            if (sg < 4u) {
+#pragma clang loop unroll(full)
+                for (uint16_t i = 0; i < CAP; ++i) {
+                    if (i < cap && tmp.is_valid_element(i)) {
+                        red[sg][int(row_i[i]) * TN + int(col_i[i])] = acc[i];
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg >= 4u) {
+#pragma clang loop unroll(full)
+                for (uint16_t i = 0; i < CAP; ++i) {
+                    if (i < cap && tmp.is_valid_element(i)) {
+                        red[sg - 4u][int(row_i[i]) * TN + int(col_i[i])] += acc[i];
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        } else {
+#pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < CAP; ++i) {
+                if (i < cap && tmp.is_valid_element(i)) {
+                    red[sg][int(row_i[i]) * TN + int(col_i[i])] = acc[i];
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    } else {
+        for (int it = tid; it < RED_SLOTS * TM * TN; it += NTH) {
+            red[it >> 10][it & 1023] = 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        constexpr int PASSES = (K_SG == 8) ? 2 : 1;
+        for (int pass = 0; pass < PASSES; ++pass) {
+            const bool active = (K_SG != 8) || (pass == 0 ? (sg < 4u) : (sg >= 4u));
+            if (active) {
+                const uint slot = (K_SG == 8 && pass == 1) ? uint(sg - 4u) : uint(sg);
+                for (int b = b_s; b < b_e; ++b) {
+                    const float xd0 = vr ? xd[ulong(r_lane) * ulong(nb) + ulong(b)] : 0.0f;
+                    const float wd0 = vc ? float(wd[ulong(c_lane) * ulong(nb) + ulong(b)]) : 0.0f;
+                    auto mA = tA.slice(b << 5, m0);
+                    auto mB = tB.slice(b << 5, n0);
+                    op.run(mA, mB, tmp);
+                    for (uint16_t i = 0; i < cap; ++i) {
+                        const bool v = tmp.is_valid_element(i);
+                        ushort rl = 0u;
+                        ushort cl = 0u;
+                        if (v) {
+                            const auto ix = tmp.get_multidimensional_index(i);
+                            rl = ushort(ix[1]);
+                            cl = ushort(ix[0]);
+                        }
+                        const float sx = simd_shuffle(xd0, rl);
+                        const float sw = simd_shuffle(wd0, cl);
+                        if (v) {
+                            const int off = int(rl) * TN + int(cl);
+                            red[slot][off] = fma(float(tmp[i]), sx * sw, red[slot][off]);
+                        }
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    const int rm = min(TM, a.ncols - m0);
+    const int tot = rm * TN;
+    device float* y_out = a.y[mat];
+    for (int it = tid; it < tot; it += NTH) {
+        const int rl = it >> 5;
+        const int cl = it & 31;
+        const int c = n0 + cl;
+        if (c < cur_no) {
+            float sum = red[0][it];
+#pragma clang loop unroll(full)
+            for (int s = 1; s < RED_SLOTS; ++s) {
+                sum += red[s][it];
+            }
+            y_out[ulong(m0 + rl) * ulong(cur_no) + ulong(c)] = sum;
+        }
+    }
+}
+
+template [[host_name("df2_ctx_mpp_i8_32_32_k2")]]
+kernel decltype(df2_ctx_mpp_i8_32_32<2>) df2_ctx_mpp_i8_32_32<2>;
+template [[host_name("df2_ctx_mpp_i8_32_32_k4")]]
+kernel decltype(df2_ctx_mpp_i8_32_32<4>) df2_ctx_mpp_i8_32_32<4>;
+template [[host_name("df2_ctx_mpp_i8_32_32_k8")]]
+kernel decltype(df2_ctx_mpp_i8_32_32<8>) df2_ctx_mpp_i8_32_32<8>;
+)MSL";
+
+const std::string& df2_ctx_mpp_source_impl() {
+    static const std::string src(kDf2CtxMppMslSource);
+    return src;
+}
+
+bool df2_ctx_mpp_pipe_ok(const char* name, uint32_t need_threads) noexcept {
+    try {
+        std::string err;
+        auto* p = gpu::metal::pipeline(kDf2CtxMppLibName, df2_ctx_mpp_source_impl().c_str(),
+                                       name, err, /*fast_math=*/true);
+        return p != nullptr && gpu::metal::max_threads(p) >= need_threads;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool df2_ctx_mpp_pipelines_ready() noexcept {
+    if (metal_detail::mm_backend() != metal_detail::MmBackend::Metal4Mpp) return false;
+    static const bool ok =
+        df2_ctx_mpp_pipe_ok("df2_ctx_mpp_i8_32_32_k2", 64u) &&
+        df2_ctx_mpp_pipe_ok("df2_ctx_mpp_i8_32_32_k4", 128u) &&
+        df2_ctx_mpp_pipe_ok("df2_ctx_mpp_i8_32_32_k8", 256u);
+    return ok;
+}
+
+bool df2_ctx_mpp_enabled_impl() noexcept {
+    return df2_ctx_mpp_flag_on_impl() && metal_detail::hw_topo().is_apple10 &&
+           metal_detail::mm_backend() == metal_detail::MmBackend::Metal4Mpp &&
+           gpu::metal::optimize() && df2_ctx_mpp_pipelines_ready();
+}
+
+int select_df2_ctx_mpp_ksg(int n_in, uint32_t total_tiles_32, int ncols) noexcept {
+    const int nb = n_in >> 5;
+    if (nb < 2 || total_tiles_32 == 0u || ncols <= 0) return 0;
+    const uint64_t grid_tgs = uint64_t(total_tiles_32) * uint64_t((ncols + 31) / 32);
+    if (grid_tgs >= 400ULL) return 2;
+    if (nb >= 8) return 8;
+    if (nb >= 4) return 4;
+    return 2;
+}
+
+bool dispatch_df2_ctx_mpp_q8(const void* const* w_q, const void* const* w_d,
+                             const void* x_q, const void* x_d,
+                             float* const* ys, const int* n_outs, int n_mats,
+                             int n_in, int ncols, int k_sg_override, void* stream) {
+    if (!metal_detail::hw_topo().is_apple10 ||
+        metal_detail::mm_backend() != metal_detail::MmBackend::Metal4Mpp ||
+        !gpu::metal::optimize()) return false;
+    if (!w_q || !w_d || !x_q || !x_d || !ys || !n_outs) return false;
+    if (n_mats < 1 || n_mats > 3 || ncols < 1 || n_in < 64 || (n_in & 31) != 0) return false;
+
+    const int nb = n_in >> 5;
+    Df2CtxMppArgs a{};
+    a.x_q = x_q;
+    a.x_d = x_d;
+    a.n_mats = n_mats;
+    a.ni = n_in;
+    a.ncols = ncols;
+    a.tile_off[0] = 0u;
+
+    const void* ptrs[11]{};
+    gpu::metal::Access modes[11]{};
+    size_t sizes[11]{};
+    size_t nres = 0;
+
+    ptrs[nres] = x_q;
+    modes[nres] = gpu::metal::Access::R;
+    sizes[nres++] = size_t(ncols) * size_t(n_in);
+    ptrs[nres] = x_d;
+    modes[nres] = gpu::metal::Access::R;
+    sizes[nres++] = size_t(ncols) * size_t(nb) * 4u;
+
+    uint64_t total_w_bytes = 0;
+    uint64_t total_rows = 0;
+    for (int j = 0; j < n_mats; ++j) {
+        if (!w_q[j] || !w_d[j] || !ys[j] || n_outs[j] <= 0) return false;
+        a.w_q[j] = w_q[j];
+        a.w_d[j] = w_d[j];
+        a.y[j] = ys[j];
+        a.no[j] = uint32_t(n_outs[j]);
+        a.tile_off[j + 1] = a.tile_off[j] + uint32_t((n_outs[j] + 31) / 32);
+
+        const size_t q_b = size_t(n_outs[j]) * size_t(n_in);
+        const size_t d_b = size_t(n_outs[j]) * size_t(nb) * 2u;
+        const size_t y_b = size_t(ncols) * size_t(n_outs[j]) * 4u;
+        ptrs[nres] = w_q[j];
+        modes[nres] = gpu::metal::Access::R;
+        sizes[nres++] = q_b;
+        ptrs[nres] = w_d[j];
+        modes[nres] = gpu::metal::Access::R;
+        sizes[nres++] = d_b;
+        ptrs[nres] = ys[j];
+        modes[nres] = gpu::metal::Access::W;
+        sizes[nres++] = y_b;
+        total_w_bytes += q_b + d_b;
+        total_rows += uint64_t(n_outs[j]);
+    }
+
+    const uint32_t total_tiles = a.tile_off[n_mats];
+    if (total_tiles == 0u) return false;
+
+    const int k_sg = (k_sg_override > 0) ? k_sg_override
+                                         : select_df2_ctx_mpp_ksg(n_in, total_tiles, ncols);
+    const char* kname = nullptr;
+    if (k_sg == 2) kname = "df2_ctx_mpp_i8_32_32_k2";
+    else if (k_sg == 4) kname = "df2_ctx_mpp_i8_32_32_k4";
+    else if (k_sg == 8) kname = "df2_ctx_mpp_i8_32_32_k8";
+    else return false;
+
+    if (!df2_ctx_mpp_pipelines_ready()) return false;
+
+    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+        gpu::metal::prof_push_hint({gpu::metal::ProfCat::DraftDs, total_w_bytes,
+                                    2ULL * uint64_t(ncols) * total_rows * uint64_t(n_in)});
+    }
+
+    const uint32_t gy = uint32_t((size_t(ncols) + 31u) / 32u);
+    metal_detail::dispatch(kDf2CtxMppLibName, df2_ctx_mpp_source_impl(), kname, a, stream,
+                           {total_tiles, gy, 1u}, uint32_t(k_sg * 32),
+                           {ptrs, nres, true, nullptr, modes, sizes},
+                           /*threadgroup_bytes=*/0, /*fast_math=*/true);
+    return true;
+}
 constexpr int kMaxAttnChunks = 33;
 constexpr int kTopBlocks = 64;
 constexpr int kTopK = 16;
@@ -467,6 +824,7 @@ struct DFlash2Drafter::Impl {
     cudaGraphExec_t fused_exec[kMaxRows + 1] = {};
     const float* fused_taps = nullptr;
     cudaGraphExec_t exec_chain = nullptr;
+    int graph_ctx_mpp = 0;
 
     int32_t* d_meta = nullptr;
     int32_t* h_meta = nullptr;
@@ -618,6 +976,16 @@ struct DFlash2Drafter::Impl {
         }
     }
 
+    void sync_graph_ctx_mpp() {
+        const int cur = (wquant == WeightQuant::kQ8_0 && df2_ctx_mpp_enabled_impl()) ? 1 : 0;
+        if (graph_ctx_mpp != cur) {
+            if (cs) (void) cudaStreamSynchronize(cs);
+            if (commit_cs) (void) cudaStreamSynchronize(commit_cs);
+            drop_graphs();
+            graph_ctx_mpp = cur;
+        }
+    }
+
     void free_ctx_batch() {
         if (!ctx_batch) return;
         auto* cb = ctx_batch;
@@ -640,6 +1008,7 @@ struct DFlash2Drafter::Impl {
         early_inflight = false;
         if (cs) cudaStreamSynchronize(cs);
         drop_graphs();
+        graph_ctx_mpp = 0;
         free_ms_scratch();
         free_ctx_batch();
         auto fr = [](void* p) { if (p) cudaFree(p); };
@@ -910,6 +1279,23 @@ struct DFlash2Drafter::Impl {
         }
 
         if (use_ctx_mma) {
+            if (fmt == WeightQuant::kQ8_0 && df2_ctx_mpp_enabled_impl()) {
+                const void* w_q[3]{};
+                const void* w_d[3]{};
+                int n_outs[3]{};
+                for (int i = 0; i < n_mats; ++i) {
+                    const MatSlot& m = *mats[i];
+                    const uint8_t* base = blob + m.off;
+                    const size_t q_bytes = size_t(m.n_out) * size_t(n_in);
+                    w_q[i] = base;
+                    w_d[i] = base + q_bytes;
+                    n_outs[i] = m.n_out;
+                }
+                if (dispatch_df2_ctx_mpp_q8(w_q, w_d, xq_in, xd_in, outs, n_outs, n_mats, n_in, ncols,
+                                            /*k_sg_override=*/0, st)) {
+                    return;
+                }
+            }
             if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
                 uint64_t wb = 0;
                 for (int i = 0; i < n_mats; ++i) wb += sizes[i * 3 + 0] + sizes[i * 3 + 1];
@@ -2638,6 +3024,10 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
         return false;
     }
 
+    if (impl_->wquant == WeightQuant::kQ8_0) {
+        (void) df2_ctx_mpp_enabled_impl();
+    }
+    impl_->graph_ctx_mpp = (impl_->wquant == WeightQuant::kQ8_0 && df2_ctx_mpp_enabled_impl()) ? 1 : 0;
     impl_->loaded = true;
     return true;
 }
@@ -2886,6 +3276,7 @@ bool DFlash2Drafter::warm_commit(std::string& err) {
         return false;
     }
     if (!early_commit_sync(err) || !context_wait(err)) return false;
+    if (impl_->graphs_on) impl_->sync_graph_ctx_mpp();
     const int max_cap = impl_->chain_on ? kLandingRows : kMaxRows;
     for (int i = 0; i < max_cap; ++i) impl_->h_cmeta[i] = i;
     impl_->h_cmeta[18] = impl_->epoch;
@@ -2913,6 +3304,7 @@ bool DFlash2Drafter::commit_after(void* ev_after, const float* taps_dev, int n, 
     }
     if (!early_commit_sync(err)) return false;
     if (!context_wait(err)) return false;
+    if (impl_->graphs_on) impl_->sync_graph_ctx_mpp();
     if (ev_after) {
         const cudaError_t we = cudaStreamWaitEvent(impl_->commit_cs, static_cast<cudaEvent_t>(ev_after), 0);
         if (we != cudaSuccess) {
@@ -2962,6 +3354,7 @@ bool DFlash2Drafter::draft_fused_after_window(const float* taps_dev, int t, cons
     }
     if (!context_wait(err)) return false;
     wait_early_commit(target_stream);
+    if (impl_->graphs_on) impl_->sync_graph_ctx_mpp();
     if (impl_->graphs_on && (!impl_->fused_exec[t] || impl_->fused_taps != taps_dev)) {
         // Pre-capture on idle drafter stream cs before queuing on target_stream.
         if (!early_commit_sync(err)) return false;
@@ -3046,6 +3439,7 @@ bool DFlash2Drafter::context(const float* taps_dev, int64_t n, int64_t pos0, std
     }
     if (!early_commit_sync(err)) return false;
     if (!context_wait(err)) return false;
+    if (impl_->graphs_on) impl_->sync_graph_ctx_mpp();
     const Clock::time_point t0 = Clock::now();
     const int N = impl_->cfg.hidden_size;
     const int tap_n = (int) impl_->cfg.tap_layers.size() * N;
@@ -3121,6 +3515,7 @@ bool DFlash2Drafter::prepare(const float* taps_dev, std::string& err) {
         return false;
     }
     if (!impl_->graphs_on) return true;
+    impl_->sync_graph_ctx_mpp();
     const Clock::time_point t0 = Clock::now();
     if (impl_->graph_taps != taps_dev) {
         impl_->drop_graphs();
@@ -3179,6 +3574,7 @@ bool DFlash2Drafter::draft_launch(const float* taps_dev, int n_new, int64_t pos0
 
     const bool use_graph = impl_->graphs_on && (n_new == 0 || taps_dev != nullptr);
     if (use_graph) {
+        impl_->sync_graph_ctx_mpp();
         if (n_new > 0 && impl_->graph_taps != taps_dev) {
             impl_->drop_graphs();
             impl_->graph_taps = taps_dev;
@@ -3278,6 +3674,7 @@ bool DFlash2Drafter::draft_chain(int64_t pos_blk2, int32_t anchor_blk2, int32_t*
     if (impl_->embed_kind == Impl::EmbedKind::kHostFn) {
         impl_->host_embed_fn(anchor_blk2, impl_->h_anchor_emb);
     }
+    if (impl_->graphs_on) impl_->sync_graph_ctx_mpp();
 
     if (impl_->graphs_on) {
         if (!impl_->exec_chain) {
@@ -3561,6 +3958,7 @@ bool DFlash2Drafter::context_slot(int slot, const float* taps_dev, int64_t n, in
     if (!impl_->loaded) { err = "dflash2_poly: not loaded"; return false; }
     if (slot < 0 || slot >= impl_->n_rings) { err = "dflash2_poly: context_slot out of range"; return false; }
     if (slot == 0) return context(taps_dev, n, pos0, err);
+    if (impl_->graphs_on) impl_->sync_graph_ctx_mpp();
     if (n <= 0) return true;
     if (pos0 < 0) { err = "dflash2_poly: negative pos0"; return false; }
     if (!impl_->cfg.use_sliding_window && pos0 + n > kRing) {
@@ -3660,6 +4058,7 @@ bool DFlash2Drafter::draft_slots(const SlotDraftItem* items, int n_items, int nd
     const int B = impl_->cfg.block_size;
     const int nd = std::max(1, std::min(ndraft_req, B - 1));
     if (!early_commit_sync(err) || !context_wait(err)) return false;
+    if (impl_->graphs_on) impl_->sync_graph_ctx_mpp();
     if (!impl_->ensure_ms_scratch(err)) return false;
 
     const Clock::time_point t0 = Clock::now();
@@ -3789,5 +4188,39 @@ bool DFlash2Drafter::draft_slots(const SlotDraftItem* items, int n_items, int nd
     ++rounds;
     return true;
 }
+
+namespace metal_detail {
+
+const std::string& df2_ctx_mpp_source() {
+    return df2_ctx_mpp_source_impl();
+}
+
+bool df2_ctx_mpp_enabled() noexcept {
+    return df2_ctx_mpp_enabled_impl();
+}
+
+void df2_ctx_mpp_set_override(int v) noexcept {
+    g_override_df2_ctx_mpp.store(v, std::memory_order_relaxed);
+}
+
+int df2_ctx_mpp_pick_ksg(int n_in, const int* n_outs, int n_mats, int ncols) noexcept {
+    if (!n_outs || n_mats < 1 || n_mats > 3 || n_in < 64 || (n_in & 31) != 0 || ncols <= 0) return 0;
+    uint32_t total_tiles = 0u;
+    for (int j = 0; j < n_mats; ++j) {
+        if (n_outs[j] <= 0) return 0;
+        total_tiles += uint32_t((n_outs[j] + 31) / 32);
+    }
+    return select_df2_ctx_mpp_ksg(n_in, total_tiles, ncols);
+}
+
+bool df2_ctx_mpp_gemm_q8(const void* const* w_q, const void* const* w_d,
+                         const void* x_q, const void* x_d,
+                         float* const* ys, const int* n_outs, int n_mats,
+                         int n_in, int ncols, int k_sg_override, void* stream) {
+    return dispatch_df2_ctx_mpp_q8(w_q, w_d, x_q, x_d, ys, n_outs, n_mats, n_in, ncols,
+                                   k_sg_override, stream);
+}
+
+}  // namespace metal_detail
 
 }  // namespace strata::poly

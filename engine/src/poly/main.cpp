@@ -5324,7 +5324,13 @@ int serve(Session& ss) {
         const Clock::time_point t0 = Clock::now();
         bool traced_between = false;
         int burst_steps = 0;
-        while (writing() && ss.prefill_slice.decode_burst_continue(burst_steps, ms_since(t0), piece_ms, cached)) {
+        double last_step_ms = 0.0;
+        const int64_t writing_chunk = ss.piece_max_tokens > 0
+                                          ? ss.piece_max_tokens
+                                          : ss.prefill_slice.next_chunk(engine.max_rows(), writing(), cached);
+        while (writing() &&
+               ss.prefill_slice.decode_burst_continue(burst_steps, ms_since(t0), piece_ms, cached, writing_chunk,
+                                                      last_step_ms)) {
             if (burst_steps > 0) drain_bstop_active();
             if (ss.trace_events && !traced_between) {
                 // Close the prompt segment before decoding. PP may have just traced this same boundary.
@@ -5334,10 +5340,12 @@ int serve(Session& ss) {
                 }
                 traced_between = true;
             }
+            const Clock::time_point step_t0 = Clock::now();
             if (!step(/*seq0_busy=*/true)) {
                 failed = true;
                 throw std::runtime_error("a batch step failed");
             }
+            last_step_ms = ms_since(step_t0);
             if (seq0_lost) {   // the paged cold pool lost a block of the read's own sequence: the read fails
                 flush_batch_decode_window(true);
                 flush_solo_df2_decode_window(true);
@@ -7401,6 +7409,7 @@ int main(int argc, char** argv) {
 #endif
     Options o;
     CacheFlags cache;
+    bool prompt_cache_every_explicit = false;
 #if defined(STRATA_GPU_METAL) && defined(__APPLE__) && defined(__aarch64__)
     // Set the default before option parsing so an explicit floor, including zero, always wins.
     cache.min_free_mib = strata::poly::poly_default_conversation_min_free_mib(Engine::metal_system_ram_bytes(), true);
@@ -7962,7 +7971,10 @@ int main(int argc, char** argv) {
         else if (a == "--stage-read-mib") o.stage_read_mib = std::atoi(val());
         else if (a == "--cpu-share") o.cpu_share = (float) std::atof(val());
         else if (a == "--prompt-cache") cache.o.checkpoints = std::atoi(val());
-        else if (a == "--prompt-cache-every") cache.o.every = std::atoll(val());
+        else if (a == "--prompt-cache-every") {
+            cache.o.every = std::atoll(val());
+            prompt_cache_every_explicit = true;
+        }
         else if (a == "--conversation-cache-mib") {
             const std::string v = val();
             cache.park_auto = v == "auto";
@@ -8295,6 +8307,9 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata-poly: conversation cache off: not enough free RAM to park conversations "
                                      "(--conversation-cache-mib N asks for one anyway)\n");
         }
+        cache.o.every = strata::poly::align_cache_every_for_max_rows(
+            cache.o.every, engine.max_rows(), prompt_cache_every_explicit,
+            strata::poly::PrefillSliceConfig::env_truthy("STRATA_POLY_ALIGN_CACHE_EVERY", false));
         Session ss(engine, eos, cache, lookup);
         ss.configure_spec(req_mtp_window, want_leviathan, want_stochastic_mtp, draw_temp_scale, mtp_draw_temp_scale,
                           want_lookup_aimd, batch_mtp_cap);

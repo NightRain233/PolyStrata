@@ -9,6 +9,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#if defined(STRATA_GPU_METAL)
+#include <string>
+#endif
 
 namespace strata::poly {
 
@@ -503,6 +506,47 @@ bool q4_qsa_attend_nvfp4_gated_try(const float* q, const uint8_t* k_nvfp4, const
                                    const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                                    float* out, const float* qg, void* q8, float* part_buf, size_t part_floats,
                                    int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream);
+
+/// Opt-in release of uncaptured QsaMppStore scratch at end_read() (STRATA_METAL_QSA_TOPK_PART_RELEASE=1, default OFF).
+/// Works on both Apple9/M4 and Apple10; never frees buffers that were touched during graph capture.
+bool q4_metal_qsa_topk_part_release_enabled() noexcept;
+void set_qsa_topk_part_release_for_test(int mode) noexcept;
+void metal_qsa_topk_part_release_scratch(void* stream);
+
+/// Opt-in Metal 4 64x64 monotonic-uint16 QSA indexer score + top-K (STRATA_METAL_QSA_SCORE_V3=1, default OFF).
+bool q4_metal_qsa_score_v3_enabled() noexcept;
+void set_qsa_score_v3_for_test(int mode) noexcept;
+bool q4_qsa_score_v3_u16_ready(bool f16_idx);
+bool q4_qsa_score_v3_u16(const float* idx_q, const void* idx_pool, bool pool_f16, uint16_t* score_u16,
+                         int score_stride, int max_blocks, int idx_heads, int idx_dim, int idx_block,
+                         int64_t pos, int rows, void* stream, const long long* at = nullptr,
+                         bool uniform_committed = false, void* idx_qh_scratch = nullptr,
+                         size_t idx_qh_scratch_bytes = 0);
+bool q4_qsa_topk_v3_u16(const uint16_t* score_u16, int score_stride, int32_t* sel_ids, int sel_cap,
+                        int32_t* sel_count, int top_blocks, int idx_block, int64_t pos, int rows,
+                        void* stream, const long long* at = nullptr, bool per_row_at = false);
+
+namespace metal_detail {
+const std::string& qsa_mpp_source();
+bool q4_qsa_score_v3_raw(const float* idx_q, const void* idx_pool, bool pool_f16, void* score_out,
+                         int score_stride, int max_blocks, int idx_heads, int idx_dim, int idx_block,
+                         int64_t pos, int rows, void* stream, const long long* at = nullptr,
+                         bool uniform_committed = false, void* idx_qh_scratch = nullptr,
+                         size_t idx_qh_scratch_bytes = 0, int force_path = 0);
+bool q4_qsa_attend_v3_raw(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
+                          const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+                          float* out, float* part_buf, size_t part_floats,
+                          int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream);
+void set_qsa_prefill_v3_for_test(int mode) noexcept;
+void set_qsa_prefill_v3_fast_for_test(int mode) noexcept;
+bool q4_qsa_prefill_v3_enabled() noexcept;
+bool q4_qsa_prefill_v3_fast_enabled() noexcept;
+bool qsa_score_v4_enabled() noexcept;
+void set_qsa_score_v4_for_test(int mode) noexcept;
+size_t q4_qsa_mpp_store_bytes() noexcept;
+size_t q4_qsa_mpp_k_store_bytes() noexcept;
+void q4_qsa_mpp_reset_capture_pin_for_test() noexcept;
+}  // namespace metal_detail
 #else
 /// Test override for STRATA_POLY_GR_FAST (opt-in float4 MoE combine + fence-free GR + Q4_K/Q5_K GR):
 /// -1 = read STRATA_POLY_GR_FAST env (default OFF), 0 = force OFF, 1 = force ON.

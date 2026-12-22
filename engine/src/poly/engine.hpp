@@ -62,6 +62,9 @@ struct ColdLutMapping;
 struct ColdLutLayer;
 struct PoolClassPlan;
 enum class LinuxNumaReason : int;
+#if defined(STRATA_GPU_METAL)
+void clear_dense_i8_prequant() noexcept;
+#endif
 
 /// The attention caches could not grow to the rows asked for (balanced Metal: not memory enough beside the experts).
 /// The rows they hold are as they were, so a caller can end the answers that needed more and go on.
@@ -1140,6 +1143,10 @@ protected:
     virtual void on_eval_done(int64_t pos0, int n) { (void) pos0; (void) n; }
     virtual void on_read_done(int64_t pos0, int n) { (void) pos0; (void) n; }
     virtual void on_end_read() {}
+#if defined(STRATA_GPU_METAL)
+    virtual size_t metal_end_read_scratch_bytes() const noexcept { return 0; }
+    virtual void release_metal_end_read_scratch() {}
+#endif
     virtual void on_keep(int64_t pos0, int n) { (void) pos0; (void) n; }
     virtual void on_keep_replay(bool active) { (void) active; }
     virtual void on_reset() {}
@@ -1777,6 +1784,7 @@ protected:
         held_xq_ = nullptr;
 #if defined(STRATA_GPU_METAL)
         if (held_x_epoch_) invalidate_held_x_epoch();
+        clear_dense_i8_prequant();
 #endif
     }
     /// In a SameX scope: held_xq_ (default mqx_) holds x's n rows of cols as Mmq::quantize() writes them for a product of type.
@@ -2070,6 +2078,19 @@ protected:
     float* scratch_few_ = nullptr;
     float* scratch_batch_ = nullptr;
     void use_scratch(bool batch);
+#if defined(STRATA_GPU_METAL)
+    static bool metal_skip_unused_mmq_enabled() noexcept;
+    std::atomic<bool> metal_moe_mmq_deferred_{false};
+    bool metal_moe_mmq_mixed_ = false;
+    bool metal_moe_mmq_captured_ = false;
+    void* metal_moe_mmq_base_ = nullptr;
+    size_t metal_moe_mmq_total_ = 0;
+    size_t metal_moe_mmq_at_[6] = {};
+    std::mutex metal_moe_mmq_mu_;
+    void dfree_tracked(void*& p);
+    void ensure_metal_moe_mmq_buffers();
+    void release_metal_moe_mmq_buffers();
+#endif
     void fill_now();
     void widen_stage(bool two_layers = false);
     void narrow_stage();

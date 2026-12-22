@@ -19,12 +19,32 @@
 
 namespace strata::poly {
 
+#if defined(STRATA_GPU_METAL)
+namespace metal_detail {
+bool metal_prefill_a10_enabled() noexcept;
+}  // namespace metal_detail
+#endif
+
+// Align periodic prompt-cache checkpoints up to engine.max_rows() when opt-in
+// STRATA_POLY_ALIGN_CACHE_EVERY=1 is set and --prompt-cache-every was not given explicitly.
+// Prevents cutting large prefill chunks (e.g. 4096 rows) in half at the 2048-token default mark.
+inline int64_t align_cache_every_for_max_rows(int64_t every, int64_t max_rows, bool explicit_every,
+                                              bool align_enabled) noexcept {
+    if (align_enabled && !explicit_every && every > 0 && max_rows > every) {
+        return max_rows;
+    }
+    return every;
+}
+
 struct PrefillSliceConfig {
-    bool enabled = false;           // STRATA_POLY_MIXED_BATCH=1 (default 0: opt-in)
-    double target_slice_ms = 20.0;  // STRATA_POLY_PREFILL_SLICE_MS (target max prefill slice while decoding)
-    int64_t min_chunk = 64;         // STRATA_POLY_PREFILL_MIN_CHUNK (multiple of 64, [64, 512])
-    int64_t max_chunk = 512;        // STRATA_POLY_PREFILL_MAX_CHUNK (multiple of 64, [min_chunk, 512])
-    double decode_share = 0.5;      // STRATA_POLY_DECODE_SHARE (clamped [0.1, 2.0])
+    bool enabled = false;                   // STRATA_POLY_MIXED_BATCH=1 (default 0: opt-in)
+    double target_slice_ms = 20.0;          // STRATA_POLY_PREFILL_SLICE_MS (target max prefill slice while decoding)
+    int64_t min_chunk = 64;                 // STRATA_POLY_PREFILL_MIN_CHUNK (multiple of 64, [64, 512])
+    int64_t max_chunk = 512;                // STRATA_POLY_PREFILL_MAX_CHUNK (multiple of 64, [min_chunk, 512])
+    double decode_share = 0.5;              // STRATA_POLY_DECODE_SHARE (clamped [0.1, 2.0])
+    int64_t batch_prefill_chunk = -1;       // STRATA_POLY_BATCH_PREFILL_CHUNK (-1=auto, 0=legacy 512, >0=mult of 64)
+    double batch_decode_cap_ms = 40.0;      // STRATA_POLY_BATCH_DECODE_CAP_MS (cap inside between() when chunk > 512)
+    bool auto_large_writing_chunk = false;  // Apple10 STRATA_METAL_PREFILL_A10=1 auto writing chunk (up to 2048)
 
     static int64_t round_down_64(int64_t v) { return (v / 64) * 64; }
 
@@ -74,6 +94,21 @@ struct PrefillSliceConfig {
             const double x = std::strtod(v, &end);
             if (end != v && std::isfinite(x)) c.decode_share = std::clamp(x, 0.1, 2.0);
         }
+        if (const char* v = std::getenv("STRATA_POLY_BATCH_PREFILL_CHUNK"); v && *v) {
+            char* end = nullptr;
+            const long long x = std::strtoll(v, &end, 10);
+            if (end != v) {
+                c.batch_prefill_chunk = (x < 0) ? -1 : ((x == 0) ? 0 : std::max<int64_t>(64, round_down_64(x)));
+            }
+        }
+        if (const char* v = std::getenv("STRATA_POLY_BATCH_DECODE_CAP_MS"); v && *v) {
+            char* end = nullptr;
+            const double x = std::strtod(v, &end);
+            if (end != v && std::isfinite(x)) c.batch_decode_cap_ms = std::clamp(x, 0.0, 10000.0);
+        }
+#if defined(STRATA_GPU_METAL)
+        c.auto_large_writing_chunk = metal_detail::metal_prefill_a10_enabled();
+#endif
         return c;
     }
 };
@@ -81,12 +116,17 @@ struct PrefillSliceConfig {
 class PrefillSliceController {
 public:
     static constexpr int64_t kLegacyWritingChunk = 512;
+    static constexpr int64_t kAutoA10WritingChunk = 2048;
 
     explicit PrefillSliceController(PrefillSliceConfig cfg = {}) : cfg_(cfg) {
         cfg_.min_chunk = PrefillSliceConfig::clamp_chunk_64(cfg_.min_chunk, 64, 512);
         cfg_.max_chunk = PrefillSliceConfig::clamp_chunk_64(cfg_.max_chunk, cfg_.min_chunk, 512);
         cfg_.target_slice_ms = std::clamp(cfg_.target_slice_ms, 5.0, 200.0);
         cfg_.decode_share = std::clamp(cfg_.decode_share, 0.1, 2.0);
+        if (cfg_.batch_prefill_chunk > 0) {
+            cfg_.batch_prefill_chunk = std::max<int64_t>(64, PrefillSliceConfig::round_down_64(cfg_.batch_prefill_chunk));
+        }
+        cfg_.batch_decode_cap_ms = std::clamp(cfg_.batch_decode_cap_ms, 0.0, 10000.0);
         cur_chunk_ = PrefillSliceConfig::clamp_chunk_64(128, cfg_.min_chunk, cfg_.max_chunk);
     }
 
@@ -96,13 +136,27 @@ public:
     double ewma_chunk_ms() const { return ewma_chunk_ms_; }
     int64_t current_chunk() const { return cur_chunk_; }
 
+    // Effective non-adaptive writing chunk when STRATA_POLY_MIXED_BATCH=0.
+    // Returns exact legacy min(max_rows, 512) whenever !all_cached, non-Apple10 default, or explicitly 0/512.
+    int64_t writing_chunk(int64_t max_rows, bool all_cached) const {
+        const int64_t legacy = std::min<int64_t>(max_rows, kLegacyWritingChunk);
+        if (!all_cached || max_rows < 64) return legacy;
+        if (cfg_.batch_prefill_chunk == 0) return legacy;
+        if (cfg_.batch_prefill_chunk > 0) {
+            return PrefillSliceConfig::clamp_chunk_64(cfg_.batch_prefill_chunk, 64, max_rows);
+        }
+        if (cfg_.auto_large_writing_chunk) {
+            return std::min<int64_t>(max_rows, kAutoA10WritingChunk);
+        }
+        return legacy;
+    }
+
     // Next piece_max_tokens for Session::generate().
     // Returns 0 when no decode slots are writing (full kPiece * max_rows solo prefill).
-    // Returns exact legacy min(max_rows, 512) whenever !enabled or !all_cached.
+    // Returns writing_chunk(max_rows, all_cached) whenever !enabled or !all_cached.
     int64_t next_chunk(int64_t max_rows, bool writing, bool all_cached) const {
         if (!writing) return 0;
-        const int64_t legacy = std::min<int64_t>(max_rows, kLegacyWritingChunk);
-        if (!active(all_cached) || max_rows < 64) return legacy;
+        if (!active(all_cached) || max_rows < 64) return writing_chunk(max_rows, all_cached);
         const int64_t eff_max = PrefillSliceConfig::clamp_chunk_64(std::min(max_rows, cfg_.max_chunk), 64, 512);
         const int64_t eff_min = std::min(eff_max, cfg_.min_chunk);
         return PrefillSliceConfig::clamp_chunk_64(cur_chunk_, eff_min, eff_max);
@@ -157,17 +211,34 @@ public:
     }
 
     // Decode burst budget inside between().
-    double decode_budget_ms(double piece_ms, bool all_cached) const {
-        if (!active(all_cached)) return 0.5 * piece_ms;
+    // When !active(all_cached) and writing_chunk > 512 (with all_cached), caps decode burst at
+    // batch_decode_cap_ms (default 40 ms) so large concurrent prefill chunks are not stretched by 0.5 * piece_ms.
+    double decode_budget_ms(double piece_ms, bool all_cached, int64_t writing_chunk = 0) const {
+        if (!active(all_cached)) {
+            if (all_cached && writing_chunk > kLegacyWritingChunk) {
+                return std::min(0.5 * piece_ms, cfg_.batch_decode_cap_ms);
+            }
+            return 0.5 * piece_ms;
+        }
         return std::min(cfg_.decode_share * piece_ms, cfg_.target_slice_ms);
     }
 
     // Whether between() should run another decode step() before returning to prefill.
-    // When active, guarantees >=1 decode step per prefill chunk boundary so decode never starves.
-    bool decode_burst_continue(int steps_done, double elapsed_ms, double piece_ms, bool all_cached) const {
-        if (!active(all_cached)) return elapsed_ms < 0.5 * piece_ms;
+    // When active OR writing_chunk > 512 (with all_cached), guarantees >=1 decode step per prefill chunk
+    // boundary so active decode slots never starve, and predicts whether another step would overshoot the
+    // budget using 0.5 * last_step_ms.
+    bool decode_burst_continue(int steps_done, double elapsed_ms, double piece_ms, bool all_cached,
+                               int64_t writing_chunk = 0, double last_step_ms = 0.0) const {
+        const double pad = (last_step_ms > 0.0 && std::isfinite(last_step_ms)) ? 0.5 * last_step_ms : 0.0;
+        if (!active(all_cached)) {
+            if (all_cached && writing_chunk > kLegacyWritingChunk) {
+                if (steps_done == 0) return true;
+                return elapsed_ms + pad < decode_budget_ms(piece_ms, all_cached, writing_chunk);
+            }
+            return elapsed_ms < 0.5 * piece_ms;
+        }
         if (steps_done == 0) return true;
-        return elapsed_ms < decode_budget_ms(piece_ms, all_cached);
+        return elapsed_ms + pad < decode_budget_ms(piece_ms, all_cached);
     }
 
     int64_t byield_min_remaining(int64_t piece_lim, bool all_cached) const {

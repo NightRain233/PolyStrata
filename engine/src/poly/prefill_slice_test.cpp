@@ -79,6 +79,11 @@ void test_all_cached_multiples_of_64_and_adaptation() {
 
     // When writing stops, reverts to 0 (full solo kPiece * max_rows)
     require(ctl.next_chunk(1024, false, true) == 0, "solo prefill reverts to 0");
+
+    // Active (MIXED_BATCH=1) predictive decode cap respects steps_done==0 guarantee and 0.5*last_step_ms pad
+    require(ctl.decode_burst_continue(0, 0.0, 40.0, true, 0, 18.0), "active steps_done==0 always returns true");
+    require(!ctl.decode_burst_continue(1, 15.0, 40.0, true, 0, 12.0), "active 15 + 6 >= 20 stops");
+    require(ctl.decode_burst_continue(1, 13.0, 40.0, true, 0, 12.0), "active 13 + 6 < 20 continues");
 }
 
 void test_weight_floor_guard_prevents_collapse() {
@@ -173,6 +178,159 @@ void test_byield_min_remaining_512_alignment() {
     require(active_ctl.byield_min_remaining(512, false) == 512, "inactive (!all_cached) keeps 512");
 }
 
+void test_batch_prefill_chunk_and_decode_cap() {
+    // 1) Auto Apple10 PREFILL_A10=1 with all_cached -> min(max_rows, 2048)
+    {
+        PrefillSliceConfig cfg;
+        cfg.enabled = false;
+        cfg.auto_large_writing_chunk = true;
+        PrefillSliceController ctl(cfg);
+        require(ctl.next_chunk(2048, false, true) == 0, "auto A10 not writing -> 0");
+        require(ctl.next_chunk(2048, true, true) == 2048, "auto A10 all_cached max_rows=2048 -> 2048");
+        require(ctl.next_chunk(1024, true, true) == 1024, "auto A10 all_cached max_rows=1024 -> 1024");
+        require(ctl.next_chunk(4096, true, true) == 2048, "auto A10 all_cached max_rows=4096 -> capped at 2048");
+        // !all_cached guard (e.g. 16 GB M4 partial expert cache): strictly 512 + legacy 0.5*piece_ms!
+        require(ctl.next_chunk(2048, true, false) == 512, "auto A10 !all_cached -> strictly 512");
+        require(std::fabs(ctl.decode_budget_ms(300.0, false, 2048) - 150.0) < 1e-9,
+                "!all_cached must keep legacy 0.5 * piece_ms even if chunk arg > 512");
+        require(!ctl.decode_burst_continue(0, 0.0, 0.0, false, 2048),
+                "!all_cached keeps strict legacy < 0.5 * piece_ms");
+        // When writing_chunk > 512 and all_cached: capped at batch_decode_cap_ms (40 ms default) with >=1 step!
+        require(std::fabs(ctl.decode_budget_ms(300.0, true, 2048) - 40.0) < 1e-9,
+                "writing_chunk=2048 caps decode budget at 40 ms instead of 150 ms");
+        require(std::fabs(ctl.decode_budget_ms(40.0, true, 2048) - 20.0) < 1e-9,
+                "writing_chunk=2048 keeps min(0.5*piece_ms, 40 ms)");
+        require(ctl.decode_burst_continue(0, 0.0, 0.0, true, 2048),
+                "writing_chunk>512 guarantees >=1 decode step at chunk boundary");
+        require(ctl.decode_burst_continue(1, 39.0, 300.0, true, 2048),
+                "writing_chunk>512 continues below 40 ms cap when last_step_ms=0");
+        require(!ctl.decode_burst_continue(1, 40.0, 300.0, true, 2048),
+                "writing_chunk>512 stops at 40 ms cap");
+        // Predictive cap: a 35 ms step at elapsed=39 ms (39 + 17.5 = 56.5 >= 40) must NOT launch a 2nd step!
+        require(!ctl.decode_burst_continue(1, 39.0, 300.0, true, 2048, 35.0),
+                "predictive cap blocks 2nd 35 ms step at elapsed=39 ms (budget=40 ms)");
+        require(!ctl.decode_burst_continue(1, 25.0, 300.0, true, 2048, 35.0),
+                "predictive cap blocks 2nd 35 ms step at elapsed=25 ms (25 + 17.5 = 42.5 >= 40)");
+        require(ctl.decode_burst_continue(1, 20.0, 300.0, true, 2048, 35.0),
+                "predictive cap allows 2nd step when elapsed + 0.5*last_step_ms < budget (20 + 17.5 < 40)");
+        require(ctl.decode_burst_continue(0, 100.0, 0.0, true, 2048, 35.0),
+                "steps_done==0 always guarantees >=1 decode step even with large last_step_ms");
+        require(ctl.decode_burst_continue(1, 39.0, 300.0, true, 2048, -10.0),
+                "negative last_step_ms clamped to 0");
+        require(ctl.decode_burst_continue(1, 39.0, 300.0, true, 2048, std::nan("")),
+                "NaN last_step_ms ignored safely");
+        // When writing_chunk <= 512: legacy 0.5 * piece_ms
+        require(std::fabs(ctl.decode_budget_ms(300.0, true, 512) - 150.0) < 1e-9,
+                "writing_chunk=512 keeps legacy 0.5 * piece_ms");
+        require(!ctl.decode_burst_continue(0, 0.0, 0.0, true, 512),
+                "writing_chunk=512 keeps strict legacy < 0.5 * piece_ms");
+    }
+
+    // 2) Rollback: explicit 0 or 512 overrides auto A10 back to exact 512
+    {
+        PrefillSliceConfig cfg;
+        cfg.auto_large_writing_chunk = true;
+        cfg.batch_prefill_chunk = 0;
+        PrefillSliceController ctl0(cfg);
+        require(ctl0.next_chunk(2048, true, true) == 512, "explicit chunk=0 reverts auto A10 to 512");
+
+        cfg.batch_prefill_chunk = 512;
+        PrefillSliceController ctl512(cfg);
+        require(ctl512.next_chunk(2048, true, true) == 512, "explicit chunk=512 returns 512");
+    }
+
+    // 3) Explicit positive chunks (1024, 1500->1472, 4096 without truncation) + custom decode cap
+    {
+        PrefillSliceConfig cfg;
+        cfg.auto_large_writing_chunk = false;
+        cfg.batch_prefill_chunk = 1024;
+        cfg.batch_decode_cap_ms = 25.0;
+        PrefillSliceController ctl(cfg);
+        require(ctl.next_chunk(2048, true, true) == 1024, "explicit 1024 honored when all_cached");
+        require(ctl.next_chunk(2048, true, false) == 512, "explicit 1024 blocked when !all_cached");
+        require(std::fabs(ctl.decode_budget_ms(200.0, true, 1024) - 25.0) < 1e-9,
+                "custom batch_decode_cap_ms=25.0 honored");
+
+        cfg.batch_prefill_chunk = 1500;
+        PrefillSliceController ctl_round(cfg);
+        require(ctl_round.next_chunk(2048, true, true) == 1472, "non-multiple of 64 rounds down to 1472");
+
+        cfg.batch_prefill_chunk = 4096;
+        PrefillSliceController ctl4k(cfg);
+        require(ctl4k.next_chunk(4096, true, true) == 4096, "explicit 4096 chunk honored without truncation");
+        require(ctl4k.next_chunk(2048, true, true) == 2048, "explicit 4096 clamped to max_rows=2048");
+        require(ctl4k.next_chunk(4096, true, false) == 512, "explicit 4096 blocked when !all_cached");
+    }
+
+    // 4) Environment parsing round-trip via PrefillSliceConfig::from_env()
+    {
+#if !defined(_WIN32)
+        setenv("STRATA_POLY_BATCH_PREFILL_CHUNK", "4096", 1);
+        setenv("STRATA_POLY_BATCH_DECODE_CAP_MS", "35.5", 1);
+        const PrefillSliceConfig env_cfg = PrefillSliceConfig::from_env();
+        require(env_cfg.batch_prefill_chunk == 4096, "from_env parses STRATA_POLY_BATCH_PREFILL_CHUNK=4096");
+        require(std::fabs(env_cfg.batch_decode_cap_ms - 35.5) < 1e-9,
+                "from_env parses STRATA_POLY_BATCH_DECODE_CAP_MS=35.5");
+
+        setenv("STRATA_POLY_BATCH_PREFILL_CHUNK", "0", 1);
+        const PrefillSliceConfig env_zero = PrefillSliceConfig::from_env();
+        require(env_zero.batch_prefill_chunk == 0, "from_env parses STRATA_POLY_BATCH_PREFILL_CHUNK=0");
+
+        setenv("STRATA_POLY_BATCH_PREFILL_CHUNK", "-1", 1);
+        PrefillSliceConfig env_auto = PrefillSliceConfig::from_env();
+        require(env_auto.batch_prefill_chunk == -1, "from_env parses STRATA_POLY_BATCH_PREFILL_CHUNK=-1 as auto");
+        env_auto.auto_large_writing_chunk = true;
+        require(PrefillSliceController(env_auto).next_chunk(4096, true, true) == 2048,
+                "STRATA_POLY_BATCH_PREFILL_CHUNK=-1 with auto_large_writing_chunk=true returns 2048");
+        env_auto.auto_large_writing_chunk = false;
+        require(PrefillSliceController(env_auto).next_chunk(4096, true, true) == 512,
+                "STRATA_POLY_BATCH_PREFILL_CHUNK=-1 with auto_large_writing_chunk=false returns 512");
+
+        unsetenv("STRATA_POLY_BATCH_PREFILL_CHUNK");
+        unsetenv("STRATA_POLY_BATCH_DECODE_CAP_MS");
+        const PrefillSliceConfig env_unset = PrefillSliceConfig::from_env();
+        require(env_unset.batch_prefill_chunk == -1, "unset STRATA_POLY_BATCH_PREFILL_CHUNK defaults to -1 (auto)");
+        require(std::fabs(env_unset.batch_decode_cap_ms - 40.0) < 1e-9,
+                "unset STRATA_POLY_BATCH_DECODE_CAP_MS defaults to 40.0");
+#endif
+    }
+    std::printf("PASS prefill_slice_test (batch_prefill_chunk + batch_decode_cap_ms + !all_cached guard)\n");
+}
+
+void test_align_cache_every_for_max_rows() {
+    using strata::poly::align_cache_every_for_max_rows;
+
+    // 1) Default OFF: keeps original every regardless of max_rows.
+    require(align_cache_every_for_max_rows(2048, 4096, false, false) == 2048,
+            "align_cache_every OFF keeps every=2048");
+    // 2) Enabled + implicit every + max_rows > every: raises every to max_rows.
+    require(align_cache_every_for_max_rows(2048, 4096, false, true) == 4096,
+            "align_cache_every ON raises every 2048 -> 4096");
+    // 3) Explicit --prompt-cache-every always wins even when enabled.
+    require(align_cache_every_for_max_rows(2048, 4096, true, true) == 2048,
+            "align_cache_every ON preserves explicit --prompt-cache-every");
+    // 4) Small max_rows (e.g. 1024 <= 2048): does not shrink every.
+    require(align_cache_every_for_max_rows(2048, 1024, false, true) == 2048,
+            "align_cache_every ON does not shrink every when max_rows <= every");
+    // 5) Periodic checkpoints disabled (every == 0): stays 0.
+    require(align_cache_every_for_max_rows(0, 4096, false, true) == 0,
+            "align_cache_every ON keeps every=0");
+
+#if !defined(_WIN32)
+    unsetenv("STRATA_POLY_ALIGN_CACHE_EVERY");
+    require(!PrefillSliceConfig::env_truthy("STRATA_POLY_ALIGN_CACHE_EVERY", false),
+            "unset STRATA_POLY_ALIGN_CACHE_EVERY defaults to false");
+    setenv("STRATA_POLY_ALIGN_CACHE_EVERY", "1", 1);
+    require(PrefillSliceConfig::env_truthy("STRATA_POLY_ALIGN_CACHE_EVERY", false),
+            "STRATA_POLY_ALIGN_CACHE_EVERY=1 parses true");
+    setenv("STRATA_POLY_ALIGN_CACHE_EVERY", "0", 1);
+    require(!PrefillSliceConfig::env_truthy("STRATA_POLY_ALIGN_CACHE_EVERY", false),
+            "STRATA_POLY_ALIGN_CACHE_EVERY=0 parses false");
+    unsetenv("STRATA_POLY_ALIGN_CACHE_EVERY");
+#endif
+    std::printf("PASS prefill_slice_test (align_cache_every_for_max_rows)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -182,5 +340,7 @@ int main() {
     test_weight_floor_guard_prevents_collapse();
     test_simulated_clock_room_a_tpot_under_25ms();
     test_byield_min_remaining_512_alignment();
+    test_batch_prefill_chunk_and_decode_cap();
+    test_align_cache_every_for_max_rows();
     return 0;
 }
