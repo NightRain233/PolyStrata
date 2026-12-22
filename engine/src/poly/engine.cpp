@@ -1659,7 +1659,7 @@ Engine::~Engine() {
         const void* empty = nullptr;
         if (d_slot_at_) (void) gpu::metal::register_indirect(d_slot_at_, &empty, 0);
         if (agg_d_tab_) (void) gpu::metal::register_indirect(agg_d_tab_, &empty, 0);
-        if (d_slots_) (void) gpu::metal::register_indirect(d_slots_, &empty, 0);
+        clear_metal_slots_indirect(/*no_throw=*/true);
     }
     free_agg_buffers();
     metal_slabs_.clear();
@@ -3311,10 +3311,7 @@ void Engine::metal_invalidate_graphs() {
     // Force the next GPU-routed call to upload fresh expert addresses, including indirect dependencies.
     h_slots_.clear();
     slots_table_dirty_ = true;
-    if (d_slots_) {
-        const void* empty = nullptr;
-        ck(gpu::metal::register_indirect(d_slots_, &empty, 0), "clearing expert dependencies");
-    }
+    clear_metal_slots_indirect();
 }
 
 bool Engine::metal_register_nocopy(const void** out_ptr, const uint8_t* ptr, size_t payload_bytes,
@@ -3516,6 +3513,55 @@ void Engine::metal_register_slab_indirect() {
     reg(agg_d_tab_, "registering Metal agg slab pointer table");
 }
 
+void Engine::clear_metal_slots_indirect(bool no_throw) {
+    const void* empty = nullptr;
+    auto clear_one = [&](const void* ptr, const char* what) {
+        if (!ptr) return;
+        if (no_throw) (void) gpu::metal::register_indirect(ptr, &empty, 0);
+        else ck(gpu::metal::register_indirect(ptr, &empty, 0), what);
+    };
+    clear_one(d_slots_, "clearing expert dependencies");
+    for (const Layer& L : layers_) {
+        clear_one(L.metal_d_slots, "clearing layer expert dependencies");
+    }
+}
+
+void Engine::upload_metal_layer_d_slots(bool include_draft) {
+    if (n_expert_ <= 0) return;
+    const size_t ne = (size_t) n_expert_;
+    const size_t bytes = ne * sizeof(void*);
+    auto upload_one = [&](int jl) {
+        if (jl < 0 || (size_t) jl >= layers_.size()) return;
+        const Layer& L = layers_[(size_t) jl];
+        if (!L.moe || !L.metal_d_slots || L.slot.size() != ne) return;
+        const size_t base = (size_t) jl * ne;
+        if (base + ne > h_slots_.size()) return;
+        h2d(L.metal_d_slots, h_slots_.data() + base, bytes);
+    };
+    for (int jl = lo_; jl < hi_; ++jl) upload_one(jl);
+    if (include_draft && (size_t) n_layer_ < layers_.size()) upload_one(n_layer_);
+}
+
+void Engine::register_metal_layer_d_slots(bool include_draft) {
+    if (n_expert_ <= 0) return;
+    const size_t ne = (size_t) n_expert_;
+    const void* empty = nullptr;
+    for (size_t jl = 0; jl < layers_.size(); ++jl) {
+        const Layer& L = layers_[jl];
+        if (!L.metal_d_slots) continue;
+        const bool active =
+            L.moe && (((int) jl >= lo_ && (int) jl < hi_) || (include_draft && (int) jl == n_layer_));
+        const size_t base = jl * ne;
+        if (active && L.slot.size() == ne && base + ne <= h_slots_.size()) {
+            ck(gpu::metal::register_indirect(L.metal_d_slots, h_slots_.data() + base, ne),
+               "layer expert dependencies");
+        } else {
+            ck(gpu::metal::register_indirect(L.metal_d_slots, &empty, 0),
+               "clearing inactive layer expert dependencies");
+        }
+    }
+}
+
 void Engine::metal_release_all_slabs() {
     if (metal_slabs_.empty()) {
         metal_free_slots_.clear();
@@ -3529,10 +3575,7 @@ void Engine::metal_release_all_slabs() {
     metal_cache_bytes_ = 0;
     h_slots_.clear();
     slots_table_dirty_ = true;
-    if (d_slots_) {
-        const void* empty = nullptr;
-        ck(gpu::metal::register_indirect(d_slots_, &empty, 0), "clearing expert dependencies");
-    }
+    clear_metal_slots_indirect();
     metal_register_slab_indirect();
     for (const MetalExpertSlab& s : old) {
         if (!s.base) continue;
@@ -3727,10 +3770,7 @@ size_t Engine::metal_shrink_cache(size_t target_bytes) {
     exp_ = metal_slabs_.empty() ? nullptr : metal_slabs_.front().base;
     h_slots_.clear();
     slots_table_dirty_ = true;
-    if (d_slots_) {
-        const void* empty = nullptr;
-        ck(gpu::metal::register_indirect(d_slots_, &empty, 0), "clearing expert dependencies");
-    }
+    clear_metal_slots_indirect();
     metal_register_slab_indirect();
     size_t freed_bytes = 0;
     for (const MetalExpertSlab& slab : retired) {
@@ -13466,6 +13506,14 @@ void Engine::alloc() {
         if (bells() && (opt_.batch > 0 || opt_.window > 1))
             h_wts_ = (float*) hmalloc(card_rr * sizeof(float), "pinned memory");
         d_slots_ = (void**) dmalloc(layers_.size() * (size_t) n_expert_ * sizeof(void*), "scratch");
+#if defined(STRATA_GPU_METAL)
+        if (n_expert_ > 0) {
+            for (Layer& L : layers_) {
+                if (!L.moe) continue;
+                L.metal_d_slots = (void**) dmalloc((size_t) n_expert_ * sizeof(void*), "layer expert slots");
+            }
+        }
+#endif
 #if !defined(STRATA_GPU_METAL)
         d_far_ = (void**) dmalloc((size_t) n_layer_ * n_expert_ * sizeof(void*), "scratch");
         d_tab_ = (void**) dmalloc((size_t) n_expert_ * sizeof(void*), "scratch");
@@ -17563,6 +17611,9 @@ bool Engine::card_moe(int n) {
             std::copy(L.slot.begin(), L.slot.end(), h_slots_.begin() + (ptrdiff_t) n_layer_ * n_expert_);
         }
         h2d(d_slots_, h_slots_.data(), h_slots_.size() * sizeof(void*));
+#if defined(STRATA_GPU_METAL)
+        upload_metal_layer_d_slots(include_draft);
+#endif
         std::vector<void*> z;
         if (d_zslots_) {   // the doorbell's table: a miss reads the expert of zeros (+1 trailing sentinel slot)
             z = h_slots_;
@@ -17576,6 +17627,7 @@ bool Engine::card_moe(int n) {
         slots_moved();
 #if defined(STRATA_GPU_METAL)
         ck(gpu::metal::register_indirect(d_slots_, h_slots_.data(), h_slots_.size()), "expert dependencies");
+        register_metal_layer_d_slots(include_draft);
 #endif
         slots_table_dirty_ = false;
     } else if (all_cached()) {
@@ -17614,7 +17666,7 @@ bool Engine::moe_card_ring(Layer& L, int il, int n, bool defer_active, bool defe
     }
     L.card = 1;
     const int rr = n * n_used_;
-    const void* const* table = d_slots_ + (size_t) il * n_expert_;
+    const void* const* table = layer_d_slots(il);
     if (!block_pass_) count_picks(d_ids_, rr, n_expert_, d_use_ + (size_t) il * n_expert_, st_);
     const int skip_from = opt_.tail_skip > 0 ? opt_.tail_skip : n_used_;
     const float* esc_dev = opt_.tail_renorm ? expert_route_scale_dev(il) : nullptr;
@@ -17678,7 +17730,7 @@ bool Engine::metal_route_card(Layer& L, int il, int n) {
 
 bool Engine::metal_bell_ring_layer(Layer& L, int il, int n, int slot_idx, bool defer_cur) {
     if (!metal_route_card(L, il, n)) return false;
-    const void* const* table = d_slots_ + (size_t) il * n_expert_;
+    const void* const* table = layer_d_slots(il);
     const int defer_from = (defer_cur && opt_.defer_rank >= 0) ? std::min(opt_.defer_rank, n_used_) : n_used_;
     const float* esc_dev = (opt_.tail_renorm || opt_.skip_weight > 0.f) ? expert_route_scale_dev(il) : nullptr;
     metal_bell_ring(table, d_ids_, d_wts_, xn_, d_bell_ids_, d_metal_bell_ + slot_idx, d_bell_x_[slot_idx & 1],
@@ -17696,7 +17748,7 @@ bool Engine::metal_bell_ring_layer(Layer& L, int il, int n, int slot_idx, bool d
 bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, int prev_pass, bool defer_cur,
                       bool pre_rung) {
     const int rr = n * n_used_;
-    const void* const* table = d_slots_ + (size_t) il * n_expert_;
+    const void* const* table = layer_d_slots(il);
 #if defined(STRATA_GPU_METAL)
     (void) defer_active, (void) prev_pass, (void) defer_cur, (void) pre_rung;
     const bool rings_metal = bell_ && n >= 1;
@@ -20673,9 +20725,11 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                     std::copy(LL.slot.begin(), LL.slot.end(), h_slots_.begin() + (ptrdiff_t) n_layer_ * n_expert_);
                 }
                 h2d(d_slots_, h_slots_.data(), h_slots_.size() * sizeof(void*));
+                upload_metal_layer_d_slots(include_draft);
                 sync_st("expert slots");
                 slots_moved();
                 ck(gpu::metal::register_indirect(d_slots_, h_slots_.data(), h_slots_.size()), "expert dependencies");
+                register_metal_layer_d_slots(include_draft);
                 if (!d_zslots_) slots_table_dirty_ = false;
             }
             moe_shared(L, il, n);
@@ -20684,7 +20738,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             // The MPP path routes on the card without a host sync, so it skips the host use_ / prompt_use_ /
             // prompt_rows_ counts the paths below keep.  It needs all_cached(): no eviction decisions this run read
             // them; only a later --profile save sees fewer prompt picks.
-            if (metal_moe_mpp_a10_run(d_slots_ + (size_t) il * n_expert_, (int) L.gu_type, (int) L.d_type,
+            if (metal_moe_mpp_a10_run(layer_d_slots(il), (int) L.gu_type, (int) L.d_type,
                                       L.gu_bytes, L.gu2(), n_expert_, n_used_, n_embd_, n_ff_exp_, n,
                                       clamp_exp_[(size_t) il], xn_, d_ids_, d_wts_, fo_, st_,
                                       /*xn_h_pre=*/nullptr, /*add_to_out=*/true, /*planar_q6_n8=*/false)) {
@@ -20694,7 +20748,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             }
             ensure_metal_moe_mmq_buffers();
             bool combined = false;
-            if (metal_moe_mpp_run(d_slots_ + (size_t) il * n_expert_, (int) L.gu_type, (int) L.d_type,
+            if (metal_moe_mpp_run(layer_d_slots(il), (int) L.gu_type, (int) L.d_type,
                                   L.gu_bytes, L.gu2(), n_expert_, n_used_, n_embd_, n_ff_exp_, n,
                                   clamp_exp_[(size_t) il], xn_, d_ids_, dx_, st_, d_wts_, fo_, &combined)) {
                 stats_.batch_cached += rr;

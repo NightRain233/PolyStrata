@@ -2218,7 +2218,7 @@ bool Qwen35::route_card(int il, int n, int32_t* ids, float* w) {
     if (block_pass_ && coreset_ > 0.f) coreset_mask(rl_, n_expert_, n_used_, n, coreset_, st_);   // route_block()'s
     const bool is_batched = il >= 0 && (size_t) il < layers_.size() && batched(layers_[(size_t) il], n);
     if (!is_batched && consensus_routing_active(il, n) && d_slots_ && !h_slots_.empty()) {
-        route_rows_consensus(rl_, d_slots_ + (size_t) il * n_expert_, n_expert_, n_used_, n, 1.f,
+        route_rows_consensus(rl_, layer_d_slots(il), n_expert_, n_used_, n, 1.f,
                              opt_.cache_bias, opt_.consensus_bias, opt_.cache_bias_from_rank, true, 0.f, ids, w, st_);
         return true;
     }

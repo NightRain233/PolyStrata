@@ -394,6 +394,9 @@ struct Layer {
     bool mxfp8_slots = false;          ///< opt-in STRATA_POLY_MXFP8_EXPERTS=1: cached Q8_0 slots hold MXFP8 on sm_120a
     size_t mxfp8_gu_bytes = 0;         ///< MXFP8 byte size of one expert's gate (or up) matrix
     size_t mxfp8_d_bytes = 0;          ///< MXFP8 byte size of one expert's down matrix
+#if defined(STRATA_GPU_METAL)
+    void** metal_d_slots = nullptr;    ///< per-layer expert pointer table (n_expert_ entries) for narrow Metal indirect residency
+#endif
 };
 
 /// A routed expert is run from the VRAM cache or on the CPU when tokens come a few at a time, as an answer's do
@@ -1779,18 +1782,23 @@ protected:
     uint64_t held_x_epoch() noexcept;
     void invalidate_held_x_epoch() noexcept;
 #endif
-    void drop_held_x() noexcept {
+    void drop_held_x(bool clear_prequant = true) noexcept {
         held_x_ = nullptr;
         held_xq_ = nullptr;
 #if defined(STRATA_GPU_METAL)
         if (held_x_epoch_) invalidate_held_x_epoch();
-        clear_dense_i8_prequant();
+        if (clear_prequant) clear_dense_i8_prequant();
+#else
+        (void) clear_prequant;
 #endif
     }
     /// In a SameX scope: held_xq_ (default mqx_) holds x's n rows of cols as Mmq::quantize() writes them for a product of type.
     void hold_x(const float* x, int64_t cols, int n, int type, const void* xh = nullptr) {
         if (same_x_ == 0) return;
-        drop_held_x();
+        // Preserve fresh DenseI8XCache prequant written immediately before hold_x() (e.g. q4_gr_*norm_half):
+        // SameX entry/exit still clears prequant_pending via default drop_held_x(), and every mqx_ writer
+        // clears or commits prequant_pending for the buffer it writes.
+        drop_held_x(/*clear_prequant=*/false);
         held_x_ = x, held_xq_ = xh ? xh : mqx_, held_cols_ = cols, held_n_ = n, held_type_ = type;
     }
     const void* prepare_half_x(const float* x, int64_t cols, int n, bool require_mm_rows = true);
@@ -2746,6 +2754,13 @@ protected:
     const int32_t* step_ids_ = nullptr;
     void** d_slots_ = nullptr;                    ///< every layer's L.slot on the card, n_expert_ a layer (moe_card())
     std::vector<void*> h_slots_;                  ///< what d_slots_ holds
+    const void* const* layer_d_slots(int il) const noexcept {
+#if defined(STRATA_GPU_METAL)
+        if (il >= 0 && (size_t) il < layers_.size() && layers_[(size_t) il].metal_d_slots)
+            return layers_[(size_t) il].metal_d_slots;
+#endif
+        return d_slots_ + (size_t) il * (size_t) n_expert_;
+    }
     // card_far_: with most experts cached, a few tokens route on the card even so (card_moe()), and a call's experts
     // the card lacks are copied from their mirror slots into the staging buffer by the card first (moe_card())
     bool card_far_ = false;
@@ -3300,6 +3315,11 @@ private:
     void activate_cold_pool(size_t slots, size_t alloc_bytes,
                             const std::vector<PoolClassPlan>* commit_classes = nullptr);
     bool init_unbounded_cold_pool(bool lazy);
+#if defined(STRATA_GPU_METAL)
+    void clear_metal_slots_indirect(bool no_throw = false);
+    void upload_metal_layer_d_slots(bool include_draft);
+    void register_metal_layer_d_slots(bool include_draft);
+#endif
 };
 
 extern template void verify_poly_options_abi<sizeof(Options), kPolyEngineAbiRev>(const PolyOptionsAbiLayout&,
