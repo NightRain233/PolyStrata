@@ -450,7 +450,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 45;
+constexpr uint32_t kPolyEngineAbiRev = 46;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -1489,6 +1489,8 @@ protected:
     virtual void read_begins(const int32_t* tokens, int n) { (void) tokens; (void) n; }
     /// Optional hook called by copy_seq() to duplicate any architecture-private per-sequence host state.
     virtual void on_copy_seq(int from, int to) { (void) from; (void) to; }
+    /// Called after hold() switches bound_ from `prev` to `next` (prev != next).
+    virtual void on_bind(int prev, int next) { (void) prev; (void) next; }
     /// Promise the paged cold pool the blocks that appending tokens[i] tokens to seqs[i] may take, before any
     /// state changes; throws KvFull (rows preserved) when they cannot be had. No-op without a paged pool.
     virtual void reserve_cold(const int* seqs, const int* tokens, int n) { (void) seqs; (void) tokens; (void) n; }
@@ -3471,6 +3473,7 @@ protected:
     friend struct MetalElasticReserveTestAccess;
     friend struct SaveExtraOnlyTestAccess;
     friend struct BatchMtpChainTestAccess;
+    friend struct MultiSeqBindTestAccess;
     bool next_read_ = false;                      ///< a read whose layers' last calls may copy the next one's experts
     uint8_t* next_pin_[2] = {nullptr, nullptr};   ///< the gathered experts, as the staging buffer lays them out
     size_t next_pin_bytes_ = 0;

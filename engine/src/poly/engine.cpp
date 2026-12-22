@@ -5574,8 +5574,10 @@ void Engine::take_bound(int s) {
 
 void Engine::hold(int s) {
     if (s == bound_) return;
+    const int prev = bound_;
     park_bound();
     take_bound(s);
+    on_bind(prev, s);
 }
 
 #if defined(STRATA_GPU_METAL)
@@ -6656,13 +6658,14 @@ void Engine::drop_all_recordings() {
     passes_.clear();
     pass_used_.clear();
     full_eval_passes_.clear();
+    full_window_passes_.clear();
     step_passes_.clear();
     step_used_.clear();   // (destroyed with graphs_ above)
     rec_made_.clear();
     tail_ = tail_picks_ = tail_picks_logits_ = nullptr;
     for (Seq& q : seqs_) {
         q.heads.clear(); q.passes.clear(); q.pass_used.clear(); q.full_eval_passes.clear();
-        q.tail = q.tail_picks = q.tail_picks_logits = nullptr;
+        q.full_window_passes.clear(); q.tail = q.tail_picks = q.tail_picks_logits = nullptr;
     }
     recorded_ = false;
     full_graph_synced_ = false;

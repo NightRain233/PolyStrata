@@ -59,6 +59,31 @@ struct DraftHeadTestAccess {
     }
 };
 
+struct MultiSeqBindTestAccess {
+    static void drop_all_recordings(Engine& engine) {
+        engine.drop_all_recordings();
+    }
+    static bool ro_verify_supported(const Engine& engine) {
+        return engine.ro_verify_supported();
+    }
+    static bool ro_verify_active(const Engine& engine, int t) {
+        return engine.ro_verify_active(t);
+    }
+    static bool full_window_passes_cleared(const Engine& engine) {
+        if (!engine.full_window_passes_.empty()) return false;
+        for (const Engine::Seq& q : engine.seqs_) {
+            if (!q.full_window_passes.empty()) return false;
+        }
+        return true;
+    }
+    static void set_prefetched_il(Qwen4& q4, int il) {
+        q4.prefetched_il_ = il;
+    }
+    static int prefetched_il(const Qwen4& q4) {
+        return q4.prefetched_il_;
+    }
+};
+
 struct MetalElasticReserveTestAccess {
     static void set_reserves(Engine& engine, int asked_reserve_mib, int vram_reserve_mib) {
         engine.asked_reserve_mib_ = asked_reserve_mib;
@@ -6479,6 +6504,233 @@ int main() {
             expect(all_ok, graphs ? "poly: run()->draft_input() h_r_ sync matches AR (graphs=true)"
                                   : "poly: run()->draft_input() h_r_ sync matches AR (graphs=false)");
         }
+    }
+
+    // 24. Multi-sequence Solo bind() + RO-GDN verify isolation + drop_all_recordings() full_window_passes_ safety:
+    //     Verify that with batch >= 2 on Qwen4 (s_dim=128), switching bind(0) <-> bind(1) across window() + keep()
+    //     preserves exact per-sequence recurrent state and logits vs single-seq baseline in BOTH default mode and
+    //     opt-in STRATA_POLY_GDN_RO_VERIFY=1 mode (exercising per-seq d_gdn_ro_ in commit_ro_verify()), resets
+    //     singleton prefetch state on_bind(), and survives drop_all_recordings() followed by another window() + keep().
+    {
+        const fs::path q4_ms_path = tmp.path / "qwen4_multiseq_bind_ro.gguf";
+        write_synthetic_qwen4_s128(q4_ms_path);
+
+        const std::vector<int32_t> p0 = {3, 11, 29, 47, 5, 19};
+        const std::vector<int32_t> p1 = {41, 7, 53, 13, 61, 23};
+        const int32_t win0[3][4] = {
+            {9, 21, 35, 49},
+            {15, 27, 43, 57},
+            {2, 18, 34, 50},
+        };
+        const int keep0[3] = {1, 2, 3};
+        const int32_t win1[3][4] = {
+            {44, 12, 58, 6},
+            {31, 55, 8, 24},
+            {60, 14, 38, 4},
+        };
+        const int keep1[3] = {2, 3, 1};
+        const int32_t probe0 = 23;
+        const int32_t probe1 = 17;
+        const int32_t win0_post[4] = {25, 39, 51, 10};
+        const int32_t win1_post[4] = {48, 22, 36, 1};
+        const int32_t probe0_post = 31;
+        const int32_t probe1_post = 59;
+
+        auto make_opts = [&](int batch, bool graphs) {
+            Options o;
+            o.model = q4_ms_path.string();
+            o.max_context = 256;
+            o.prompt_batch = 64;
+            o.window = 4;
+            o.threads = 2;
+            o.batch = batch;
+            o.draft = false;
+            o.graphs = graphs;
+            o.kv_grow = false;
+            o.gpu_experts = true;
+            o.freeze_experts = true;
+            o.cpu_share = 0.0f;
+            return o;
+        };
+
+        auto max_f32_diff = [](const std::vector<float>& a, const std::vector<float>& b) -> double {
+            if (a.size() != b.size() || a.empty()) return INFINITY;
+            double md = 0.0;
+            for (size_t i = 0; i < a.size(); ++i) {
+                if (!std::isfinite(a[i]) || !std::isfinite(b[i])) return INFINITY;
+                md = std::max(md, std::fabs((double) a[i] - (double) b[i]));
+            }
+            return md;
+        };
+
+        auto max_state_diff = [](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) -> double {
+            if (a.size() != b.size() || a.empty() || (a.size() % sizeof(float)) != 0) return INFINITY;
+            const size_t nf = a.size() / sizeof(float);
+            double md = 0.0;
+            for (size_t i = 0; i < nf; ++i) {
+                float fa = 0.f, fb = 0.f;
+                std::memcpy(&fa, a.data() + i * sizeof(float), sizeof(float));
+                std::memcpy(&fb, b.data() + i * sizeof(float), sizeof(float));
+                if (!std::isfinite(fa) || !std::isfinite(fb)) return INFINITY;
+                md = std::max(md, std::fabs((double) fa - (double) fb));
+            }
+            return md;
+        };
+
+        struct SeqRef {
+            std::vector<uint8_t> state;
+            std::vector<float> logits;
+            std::vector<uint8_t> post_state;
+            std::vector<float> post_logits;
+        };
+
+        SeqRef ref0, ref1;
+        bool refs_ok = false;
+        try {
+            ScopedEnv no_cap("STRATA_GPU_EXPERTS", nullptr);
+            ScopedEnv env_ro("STRATA_POLY_GDN_RO_VERIFY", nullptr);
+            auto ref = Engine::open(make_opts(0, false));
+            const int V = ref->n_vocab();
+            auto run_ref = [&](const std::vector<int32_t>& prompt, const int32_t wins[3][4], const int keeps[3],
+                               int32_t probe, const int32_t post_win[4], int post_keep, int32_t post_probe) -> SeqRef {
+                SeqRef out;
+                ref->bind(0);
+                ref->reset();
+                ref->eval(prompt.data(), (int) prompt.size(), false);
+                for (int r = 0; r < 3; ++r) {
+                    ref->window(wins[r], 4);
+                    ref->keep(keeps[r]);
+                }
+                out.state.resize(ref->state_bytes());
+                ref->save_state(out.state.data());
+                ref->eval(&probe, 1, true);
+                out.logits.assign(ref->logits(), ref->logits() + V);
+                ref->window(post_win, 4);
+                ref->keep(post_keep);
+                out.post_state.resize(ref->state_bytes());
+                ref->save_state(out.post_state.data());
+                ref->eval(&post_probe, 1, true);
+                out.post_logits.assign(ref->logits(), ref->logits() + V);
+                return out;
+            };
+            ref0 = run_ref(p0, win0, keep0, probe0, win0_post, 2, probe0_post);
+            ref1 = run_ref(p1, win1, keep1, probe1, win1_post, 3, probe1_post);
+            const double logit_sep = max_f32_diff(ref0.logits, ref1.logits);
+            const double state_sep = max_state_diff(ref0.state, ref1.state);
+            refs_ok = std::isfinite(logit_sep) && logit_sep > 1e-2 && std::isfinite(state_sep) && state_sep > 1e-2 &&
+                      cudaGetLastError() == cudaSuccess;
+            if (!refs_ok) {
+                std::fprintf(stderr, "  qwen4 multiseq bind ref sep too small: logit=%g state=%g\n",
+                             logit_sep, state_sep);
+            }
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  qwen4 multiseq bind ref threw: %s\n", e.what());
+        }
+
+        auto run_multiseq_case = [&](const char* ro_env, const char* label) {
+            bool ok = false;
+            try {
+                ScopedEnv no_cap("STRATA_GPU_EXPERTS", nullptr);
+                ScopedEnv env_ro("STRATA_POLY_GDN_RO_VERIFY", ro_env);
+                auto eng = Engine::open(make_opts(2, true));
+                const int V = eng->n_vocab();
+                const bool ro_explicit = (ro_env != nullptr && ro_env[0] == '1');
+                const bool ro_sup = MultiSeqBindTestAccess::ro_verify_supported(*eng);
+                const bool ro_act = MultiSeqBindTestAccess::ro_verify_active(*eng, 4);
+#if defined(STRATA_GPU_METAL)
+                const bool ro_gate_ok = ro_explicit ? (ro_sup && ro_act) : true;
+#else
+                const bool ro_gate_ok = ro_explicit ? (ro_sup && ro_act) : !ro_sup;
+#endif
+                bool bind_hook_ok = true;
+                if (auto* q4 = dynamic_cast<Qwen4*>(eng.get())) {
+                    eng->bind(0);
+                    MultiSeqBindTestAccess::set_prefetched_il(*q4, 1);
+                    eng->bind(1);
+                    bind_hook_ok = (MultiSeqBindTestAccess::prefetched_il(*q4) == -1);
+                }
+
+                eng->bind(0);
+                eng->reset();
+                eng->eval(p0.data(), (int) p0.size(), false);
+
+                eng->bind(1);
+                eng->reset();
+                eng->eval(p1.data(), (int) p1.size(), false);
+
+                for (int r = 0; r < 3; ++r) {
+                    eng->bind(0);
+                    eng->window(win0[r], 4);
+                    eng->keep(keep0[r]);
+
+                    eng->bind(1);
+                    eng->window(win1[r], 4);
+                    eng->keep(keep1[r]);
+                }
+
+                eng->bind(0);
+                std::vector<uint8_t> st0(eng->state_bytes());
+                eng->save_state(st0.data());
+                eng->eval(&probe0, 1, true);
+                std::vector<float> lg0(eng->logits(), eng->logits() + V);
+
+                eng->bind(1);
+                std::vector<uint8_t> st1(eng->state_bytes());
+                eng->save_state(st1.data());
+                eng->eval(&probe1, 1, true);
+                std::vector<float> lg1(eng->logits(), eng->logits() + V);
+
+                // Drop all recordings while bound_ == 1 and seq 0 is parked, then replay window() + keep() on both.
+                MultiSeqBindTestAccess::drop_all_recordings(*eng);
+#if !defined(STRATA_GPU_METAL)
+                const bool dropped_ok = MultiSeqBindTestAccess::full_window_passes_cleared(*eng);
+#else
+                const bool dropped_ok = true;
+#endif
+                eng->bind(0);
+                eng->window(win0_post, 4);
+                eng->keep(2);
+                std::vector<uint8_t> post_st0(eng->state_bytes());
+                eng->save_state(post_st0.data());
+                eng->eval(&probe0_post, 1, true);
+                std::vector<float> post_lg0(eng->logits(), eng->logits() + V);
+
+                eng->bind(1);
+                eng->window(win1_post, 4);
+                eng->keep(3);
+                std::vector<uint8_t> post_st1(eng->state_bytes());
+                eng->save_state(post_st1.data());
+                eng->eval(&probe1_post, 1, true);
+                std::vector<float> post_lg1(eng->logits(), eng->logits() + V);
+
+                const double sd0 = max_state_diff(st0, ref0.state);
+                const double ld0 = max_f32_diff(lg0, ref0.logits);
+                const double sd1 = max_state_diff(st1, ref1.state);
+                const double ld1 = max_f32_diff(lg1, ref1.logits);
+                const double psd0 = max_state_diff(post_st0, ref0.post_state);
+                const double pld0 = max_f32_diff(post_lg0, ref0.post_logits);
+                const double psd1 = max_state_diff(post_st1, ref1.post_state);
+                const double pld1 = max_f32_diff(post_lg1, ref1.post_logits);
+
+                ok = refs_ok && ro_gate_ok && bind_hook_ok && dropped_ok && eng->sequences() == 3 &&
+                     sd0 < 1e-3 && ld0 < 1e-3 && sd1 < 1e-3 && ld1 < 1e-3 &&
+                     psd0 < 1e-3 && pld0 < 1e-3 && psd1 < 1e-3 && pld1 < 1e-3 &&
+                     cudaGetLastError() == cudaSuccess;
+                if (!ok) {
+                    std::fprintf(stderr,
+                                 "  %s failed: refs=%d ro_gate=%d(sup=%d,act=%d) bind=%d drop=%d "
+                                 "s0=(%g,%g) s1=(%g,%g) post0=(%g,%g) post1=(%g,%g)\n",
+                                 label, (int) refs_ok, (int) ro_gate_ok, (int) ro_sup, (int) ro_act,
+                                 (int) bind_hook_ok, (int) dropped_ok, sd0, ld0, sd1, ld1, psd0, pld0, psd1, pld1);
+                }
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "  %s threw: %s\n", label, e.what());
+            }
+            expect(ok, label);
+        };
+
+        run_multiseq_case(nullptr, "Qwen4 multiseq bind(0/1) window+keep + drop_all_recordings parity (default)");
+        run_multiseq_case("1", "Qwen4 multiseq bind(0/1) window+keep + drop_all_recordings parity (STRATA_POLY_GDN_RO_VERIFY=1)");
     }
 
     std::printf("%d checks, %d failed\n", checks, failed);

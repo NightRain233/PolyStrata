@@ -42,6 +42,7 @@ struct QsaSegSlot;
 class Qwen4 final : public Engine {
     friend struct DraftHeadTestAccess;
     friend struct PleGlobalPrefetchTestAccess;
+    friend struct MultiSeqBindTestAccess;
 public:
     ~Qwen4() override;
     void prompt_begins(const int32_t* tokens, int64_t pos0, int64_t total_n) override;
@@ -278,6 +279,7 @@ protected:
 #endif
     void read_begins(const int32_t* tokens, int n) override;   // --ple-direct's prompt read-ahead
     void on_copy_seq(int from, int to) override;
+    void on_bind(int prev, int next) override;
     bool supports_cow_prefix() const override;
     uint64_t capture_cow_prefix(int64_t len) override;
     bool prepare_save_rows(int64_t end) override;
@@ -909,7 +911,11 @@ private:
     Q4HkScratch hk_scratch_;
     long long* hk_at_off_ = nullptr;     ///< device positions of the later pieces of a recorded call that the cache takes in pieces
     int32_t* hk_ids_ = nullptr;          ///< [kHkRows * qsa_sel_cap_]
-    bool hk_ready_ = false;              ///< the cache entries have been emptied since they were allocated
+    std::vector<uint8_t> hk_ready_seq_;  ///< per-sequence flag: S.hk_ent has been emptied since seq_alloc()
+    bool hk_counters_init_ = false;      ///< shared hk_scratch_.counters clock initialized to 1 once
+    bool hk_ready_cur() const noexcept {
+        return bound_ >= 0 && (size_t) bound_ < hk_ready_seq_.size() && hk_ready_seq_[(size_t) bound_] != 0;
+    }
     static constexpr int kHkRows = 32;
     // A window of guessed tokens writes its rows into the ring before it is checked; the ones that are turned down leave
     // the oldest cells of the ring overwritten. The cells that close to the ring's old end come from the pinned rows.
@@ -975,6 +981,7 @@ private:
     uint32_t* qsa_mc_ctr_ = nullptr;   ///< [2 * slots]: each layer's clock and the call's count of cells added
     int qsa_mc_rows_ = 0;
     int64_t qsa_mc_hi_ = 0;
+    int qsa_mc_seq_ = -1;
     void qsa_mc_clear();
 
     // Opt-in BasinKV per-sequence sparse KV-cache offload & lookahead prefetch (--basinkv)
@@ -1193,6 +1200,7 @@ private:
     int seg_slot_stride_ = 0;
 #endif
     bool ro_verify_en_ = true;
+    bool ro_verify_explicit_ = false;
     int gdn_ro_count_ = 0;
     int gdn_ro_max_rows_ = 0;
     bool batch_ro_step_logged_ = false;
