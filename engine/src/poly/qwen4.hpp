@@ -431,6 +431,8 @@ private:
         size_t ks_buf_idx = SIZE_MAX;
         size_t vc_buf_idx = SIZE_MAX;
         size_t vs_buf_idx = SIZE_MAX;
+        size_t knv4_buf_idx = SIZE_MAX;
+        size_t vnv4_buf_idx = SIZE_MAX;
         size_t idx_pool_buf_idx = SIZE_MAX;
 #endif
     };

@@ -1090,13 +1090,13 @@ struct Nvfp4HalfRow {
 };
 
 // KV_FMT: 0 = F16, 1 = Q8_0 (with optional 2-segment CoW prefix), 2 = NVFP4-G16 (144 B/head at dim == 256).
-template <int KV_FMT>
+template <int KV_FMT, bool HAS_COW = false>
 inline void prefetch_kv32x256_cells(device const half* f16_ptr, ulong f16_rs,
                                     device const char* q8_codes, device const half* q8_scales,
                                     device const char* pfx_q8_codes, device const half* pfx_q8_scales,
                                     int pfx_len, int sfx_ring,
                                     ulong cs, ulong ss,
-                                    device const uchar* nv4_ptr, int n_kv,
+                                    device const uchar* nv4_ptr, device const uchar* pfx_nv4_ptr, int n_kv,
                                     threadgroup const int* cells, int n_sub,
                                     int kvh, ushort tid,
                                     thread Q8HalfRow (&q8_buf)[4],
@@ -1121,10 +1121,20 @@ inline void prefetch_kv32x256_cells(device const half* f16_ptr, ulong f16_rs,
                 q8_buf[rr].raw = *reinterpret_cast<device const uint2*>(kc + row * cs + col_off);
                 q8_buf[rr].sc = ks[row * ss + sc_off];
             } else if (KV_FMT == 2) {
-                const ulong row = ulong(cell);
-                device const uchar* base = nv4_ptr + (row * ulong(n_kv) + ulong(kvh)) * 144ul;
-                nv4_buf[rr].packed = *reinterpret_cast<device const uint*>(base + ulong(lane * 4u));
-                nv4_buf[rr].sc_raw = base[128ul + ulong(lane >> 1u)];
+                if (HAS_COW) {
+                    const bool in_pfx = (pfx_len > 0 && cell < pfx_len);
+                    int r_idx = in_pfx ? cell : (cell - pfx_len);
+                    if (pfx_len > 0 && !in_pfx && sfx_ring > 0) r_idx %= sfx_ring;
+                    device const uchar* pool = in_pfx ? pfx_nv4_ptr : nv4_ptr;
+                    device const uchar* base = pool + (ulong(r_idx) * ulong(n_kv) + ulong(kvh)) * 144ul;
+                    nv4_buf[rr].packed = *reinterpret_cast<device const uint*>(base + ulong(lane * 4u));
+                    nv4_buf[rr].sc_raw = base[128ul + ulong(lane >> 1u)];
+                } else {
+                    const ulong row = ulong(cell);
+                    device const uchar* base = nv4_ptr + (row * ulong(n_kv) + ulong(kvh)) * 144ul;
+                    nv4_buf[rr].packed = *reinterpret_cast<device const uint*>(base + ulong(lane * 4u));
+                    nv4_buf[rr].sc_raw = base[128ul + ulong(lane >> 1u)];
+                }
             } else {
                 const ulong row = ulong(cell);
                 f16_buf[rr] = *reinterpret_cast<device const uint4*>(f16_ptr + row * f16_rs + col_off);
@@ -1241,7 +1251,7 @@ inline int merge_tile32_warp0(device const int* my_ids, thread int& ptr, int end
     return n_sub;
 }
 
-template <int KV_FMT, bool SPLIT_K>
+template <int KV_FMT, bool SPLIT_K, bool HAS_COW = false>
 kernel void q4_qsa_attend_union_mpp_kernel(constant Q4Args& a [[buffer(0)]],
                                            uint3 group [[threadgroup_position_in_grid]],
                                            ushort tid [[thread_index_in_threadgroup]]) {
@@ -1287,6 +1297,8 @@ kernel void q4_qsa_attend_union_mpp_kernel(constant Q4Args& a [[buffer(0)]],
     device const half* v_f16 = static_cast<device const half*>(a.p[2]);
     device const uchar* k_nv4 = static_cast<device const uchar*>(a.p[1]);
     device const uchar* v_nv4 = static_cast<device const uchar*>(a.p[2]);
+    device const uchar* pfx_k_nv4 = static_cast<device const uchar*>(a.pfx_p[0]);
+    device const uchar* pfx_v_nv4 = static_cast<device const uchar*>(a.pfx_p[2]);
     device const char* k_codes = static_cast<device const char*>(a.p[3]);
     device const half* k_scales = static_cast<device const half*>(a.p[4]);
     device const char* v_codes = static_cast<device const char*>(a.p[5]);
@@ -1295,7 +1307,7 @@ kernel void q4_qsa_attend_union_mpp_kernel(constant Q4Args& a [[buffer(0)]],
     device const half* pfx_k_scales = static_cast<device const half*>(a.pfx_p[1]);
     device const char* pfx_v_codes = static_cast<device const char*>(a.pfx_p[2]);
     device const half* pfx_v_scales = static_cast<device const half*>(a.pfx_p[3]);
-    const int pfx_len = (KV_FMT == 1 && a.pfx_len > 0) ? a.pfx_len : 0;
+    const int pfx_len = ((KV_FMT == 1 || (KV_FMT == 2 && HAS_COW)) && a.pfx_len > 0) ? a.pfx_len : 0;
     const int eff_ring = (pfx_len > 0) ? 0 : ring;
     const int sfx_ring = (pfx_len > 0) ? ring : 0;
     device const int* sel_ids = static_cast<device const int*>(a.p[7]);
@@ -1425,16 +1437,18 @@ kernel void q4_qsa_attend_union_mpp_kernel(constant Q4Args& a [[buffer(0)]],
             if (n_sub == 0) break;
 
             // 1) Load & dequant K[32, 256] -> sKV, ONE full-dim matmul2d(kQR, 32, 256), overlap V prefetch!
-            prefetch_kv32x256_cells<KV_FMT>(k_f16, kv_f16_rs, k_codes, k_scales, pfx_k_codes, pfx_k_scales,
-                                            pfx_len, sfx_ring, k_cs, k_ss,
-                                            k_nv4, n_kv, s_cells, n_sub, kvh, tid, q8_buf, f16_buf, nv4_buf);
+            prefetch_kv32x256_cells<KV_FMT, HAS_COW>(k_f16, kv_f16_rs, k_codes, k_scales, pfx_k_codes, pfx_k_scales,
+                                                     pfx_len, sfx_ring, k_cs, k_ss,
+                                                     k_nv4, pfx_k_nv4, n_kv, s_cells, n_sub, kvh, tid,
+                                                     q8_buf, f16_buf, nv4_buf);
             store_kv32x256<KV_FMT>(q8_buf, f16_buf, nv4_buf, sKV, tid);
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             op_qk.run(tQ, tKV, cS);
-            prefetch_kv32x256_cells<KV_FMT>(v_f16, kv_f16_rs, v_codes, v_scales, pfx_v_codes, pfx_v_scales,
-                                            pfx_len, sfx_ring, v_cs, v_ss,
-                                            v_nv4, n_kv, s_cells, n_sub, kvh, tid, q8_buf, f16_buf, nv4_buf);
+            prefetch_kv32x256_cells<KV_FMT, HAS_COW>(v_f16, kv_f16_rs, v_codes, v_scales, pfx_v_codes, pfx_v_scales,
+                                                     pfx_len, sfx_ring, v_cs, v_ss,
+                                                     v_nv4, pfx_v_nv4, n_kv, s_cells, n_sub, kvh, tid,
+                                                     q8_buf, f16_buf, nv4_buf);
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             // 2) Scatter cS -> sS -> warp-parallel masked online softmax -> sP[kQR, 32]
@@ -1509,16 +1523,18 @@ kernel void q4_qsa_attend_union_mpp_kernel(constant Q4Args& a [[buffer(0)]],
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
 
-                prefetch_kv32x256_cells<KV_FMT>(k_f16, kv_f16_rs, k_codes, k_scales, pfx_k_codes, pfx_k_scales,
-                                                pfx_len, sfx_ring, k_cs, k_ss,
-                                                k_nv4, n_kv, s_cells, n_sub, kvh, tid, q8_buf, f16_buf, nv4_buf);
+                prefetch_kv32x256_cells<KV_FMT, HAS_COW>(k_f16, kv_f16_rs, k_codes, k_scales, pfx_k_codes, pfx_k_scales,
+                                                         pfx_len, sfx_ring, k_cs, k_ss,
+                                                         k_nv4, pfx_k_nv4, n_kv, s_cells, n_sub, kvh, tid,
+                                                         q8_buf, f16_buf, nv4_buf);
                 store_kv32x256<KV_FMT>(q8_buf, f16_buf, nv4_buf, sKV, tid);
                 threadgroup_barrier(mem_flags::mem_threadgroup);
 
                 op_qk.run(tQ, tKV, cS);
-                prefetch_kv32x256_cells<KV_FMT>(v_f16, kv_f16_rs, v_codes, v_scales, pfx_v_codes, pfx_v_scales,
-                                                pfx_len, sfx_ring, v_cs, v_ss,
-                                                v_nv4, n_kv, s_cells, n_sub, kvh, tid, q8_buf, f16_buf, nv4_buf);
+                prefetch_kv32x256_cells<KV_FMT, HAS_COW>(v_f16, kv_f16_rs, v_codes, v_scales, pfx_v_codes, pfx_v_scales,
+                                                         pfx_len, sfx_ring, v_cs, v_ss,
+                                                         v_nv4, pfx_v_nv4, n_kv, s_cells, n_sub, kvh, tid,
+                                                         q8_buf, f16_buf, nv4_buf);
                 threadgroup_barrier(mem_flags::mem_threadgroup);
 
 #pragma clang loop unroll(full)
@@ -1614,11 +1630,13 @@ kernel void q4_qsa_attend_union_mpp_kernel(constant Q4Args& a [[buffer(0)]],
 }
 
 template [[host_name("q4_qsa_attend_union_split_mpp_q8")]]
-kernel decltype(q4_qsa_attend_union_mpp_kernel<1, true>) q4_qsa_attend_union_mpp_kernel<1, true>;
+kernel decltype(q4_qsa_attend_union_mpp_kernel<1, true, false>) q4_qsa_attend_union_mpp_kernel<1, true, false>;
 template [[host_name("q4_qsa_attend_union_split_mpp_f16")]]
-kernel decltype(q4_qsa_attend_union_mpp_kernel<0, true>) q4_qsa_attend_union_mpp_kernel<0, true>;
+kernel decltype(q4_qsa_attend_union_mpp_kernel<0, true, false>) q4_qsa_attend_union_mpp_kernel<0, true, false>;
 template [[host_name("q4_qsa_attend_union_split_mpp_nvfp4")]]
-kernel decltype(q4_qsa_attend_union_mpp_kernel<2, true>) q4_qsa_attend_union_mpp_kernel<2, true>;
+kernel decltype(q4_qsa_attend_union_mpp_kernel<2, true, false>) q4_qsa_attend_union_mpp_kernel<2, true, false>;
+template [[host_name("q4_qsa_attend_union_split_mpp_nvfp4_cow")]]
+kernel decltype(q4_qsa_attend_union_mpp_kernel<2, true, true>) q4_qsa_attend_union_mpp_kernel<2, true, true>;
 
 // ---- 4. Opt-in Apple10 4-Barrier Parallel-Merge Overlapped-Prefetch Metal 4 matmul2d QSA Prefill V3 ----
 // STRATA_METAL_QSA_PREFILL_V3=1 (default OFF), STRATA_METAL_QSA_PREFILL_V3_FAST=1 (default OFF).

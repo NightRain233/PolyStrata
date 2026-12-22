@@ -714,11 +714,13 @@ bool qsa_a10_attend_seqs_raw(const float* q, const Q4MetalKvSeqs& seqs,
         return false;
     }
 
+    if (seqs.is_nvfp4 != 0) return false;
     const bool is_q8 = (seqs.is_q8 != 0);
     const uint64_t k_cs = is_q8 ? (uint64_t(n_kv) * 256ULL) : 0ULL;
     const uint64_t v_cs = is_q8 ? (uint64_t(n_kv) * 256ULL) : 0ULL;
 
     for (int r = 0; r < rows; ++r) {
+        if (seqs.pfx_len[r] > 0) return false;
         if (!seqs.k_data[r] || !seqs.v_data[r]) return false;
         if (((uintptr_t(seqs.k_data[r]) | uintptr_t(seqs.v_data[r])) & 7u) != 0u) return false;
         if (is_q8) {

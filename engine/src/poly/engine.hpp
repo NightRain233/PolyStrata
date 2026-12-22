@@ -2295,7 +2295,11 @@ protected:
                    const int32_t* multi_drafts, const int* multi_n_drafts, int multi_stride);
     VramBudgetConfig vram_budget_config() const;
     VramBudgetSnapshot query_vram_snapshot(size_t extra_need_bytes, bool force);
-    bool ensure_vram_for_kv(size_t more, bool allow_reclaim);
+    bool ensure_vram_for_kv(size_t more, bool allow_reclaim
+#if defined(STRATA_GPU_METAL)
+                            , MetalPendingFreeSnapshot* persist_pending = nullptr
+#endif
+    );
     void shrink_cache(size_t bytes);
     int grow_cache(size_t bytes, bool later = false);
     /// Chunked hipMalloc expert slabs (in-place O(delta) shrink & delta grow without VMM readdress penalties)

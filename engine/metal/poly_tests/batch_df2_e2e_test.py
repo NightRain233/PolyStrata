@@ -1,5 +1,5 @@
 """Synthetic Metal Qwen4 E2E parity test for concurrent batch DFlash2, generic Metal 4-way mini-tree,
-and uniform-QSA Metal KV CoW (Q8_0 positive hit vs NVFP4 fail-closed):
+and uniform-QSA Metal KV CoW (Q8_0 & NVFP4 positive hit vs FP16 fail-closed):
 Verifies concurrent batch DFlash2 (--serve --batch 4 --dflash2, STRATA_POLY_BATCH_DF2=1)
 using multi-seq Copy-on-Commit RO-GDN/PLE + unified varlen step_windows()/keep_step()
 + lazy per-slot batched DFlash2Drafter produces bit-identical greedy tokens to
@@ -12,9 +12,9 @@ single-stream --window 1 --no-draft baseline across:
   5) Default-OFF (unset) and explicit STRATA_POLY_BATCH_DF2=0 rollback
   6) 4-way shared-prefix BCO + batch DFlash2 warm taps + fused step(B=4) + toggles ON/OFF
   7) Solo GEN chained DFlash2 (STRATA_METAL_SOLO_DF2_CHAIN=1/0) + dcut min_slope parity
-  8) Generic Metal 4-way Mini-Tree E2E (STRATA_POLY_BATCH_MINI_TREE=1, FP16 & Q8_0 KV)
-  9) Uniform-QSA STRATA_METAL_KV_COW=1 positive hit (--kv q8_0 -> kv_cow_hit=1)
-     and fail-closed check (--kv nvfp4 -> kv_cow_hit=0) with bit-exact parity
+  8) Generic Metal 4-way Mini-Tree E2E (STRATA_POLY_BATCH_MINI_TREE=1, FP16, Q8_0 & NVFP4 KV)
+  9) Uniform-QSA STRATA_METAL_KV_COW=1 positive hit (--kv q8_0 & --kv nvfp4 -> kv_cow_hit=1,
+     including STRATA_METAL_BATCH_NVFP4=0 rollback) and fail-closed check (--kv fp16 -> kv_cow_hit=0)
 """
 import json
 import os
@@ -164,6 +164,7 @@ def clean_env(overrides):
             "STRATA_METAL_DF2_FUSE_NEXT",
             "STRATA_METAL_COPY_SEQ_BATCH",
             "STRATA_METAL_SOLO_DF2_CHAIN",
+            "STRATA_METAL_BATCH_NVFP4",
             "STRATA_METAL_KV_COW",
             "STRATA_TRACE_EVENTS",
         )
@@ -1066,8 +1067,8 @@ def main() -> int:
 
         # 8) Generic Metal 4-Way Mini-Tree E2E (STRATA_POLY_BATCH_DF2=1 + STRATA_POLY_BATCH_MINI_TREE=1)
         #    Exercises generic q4_gdn_decode_fused_ro_seqs_tree + q4_ple_conv_res_ro_seqs_tree +
-        #    q4_attend_seqs_256_qsa_metal across dense -> sparse QSA boundary on both FP16 and Q8_0 KV!
-        for kv_fmt in ("fp16", "q8_0"):
+        #    q4_attend_seqs_256_qsa_metal across dense -> sparse QSA boundary on FP16, Q8_0, and NVFP4 KV!
+        for kv_fmt in ("fp16", "q8_0", "nvfp4"):
             mt_base = [
                 run_single_baseline(exe, tree256_model, p, 24, kv_flag=kv_flag, extra_args=("--kv", kv_fmt))
                 for p in shared_prompts
@@ -1095,8 +1096,9 @@ def main() -> int:
                     f"4-way Mini-Tree ({kv_fmt}) mismatch slot {i}:\n  got : {got_mt[i]}\n  base: {mt_base[i]}"
                 )
 
-        # 9) Uniform-QSA Metal KV CoW positive hit (--kv q8_0 -> kv_cow_hit=1) vs --kv nvfp4 fail-closed (kv_cow_hit=0)
-        for kv_fmt, expect_hit in (("q8_0", 1), ("nvfp4", 0)):
+        # 9) Uniform-QSA Metal KV CoW positive hit (--kv q8_0 & --kv nvfp4 -> kv_cow_hit=1)
+        #    vs --kv fp16 fail-closed (kv_cow_hit=0), plus STRATA_METAL_BATCH_NVFP4=0 rollback parity
+        for kv_fmt, expect_hit in (("q8_0", 1), ("nvfp4", 1), ("fp16", 0)):
             cow_base = [
                 run_single_baseline(
                     exe, tree256_model, bco_prefix + suf, 12, max_ctx=512, prompt_batch=256,
@@ -1117,11 +1119,25 @@ def main() -> int:
             assert all(t.get("kv_cow_hit") == 0 for t in pins0), f"KV_COW=0 must never hit: {pins0}"
             if expect_hit:
                 assert any(t.get("kv_cow_hit") == 1 for t in pins1), (
-                    f"Expected kv_cow_hit=1 for --kv q8_0 with STRATA_METAL_KV_COW=1, got {pins1}"
+                    f"Expected kv_cow_hit=1 for --kv {kv_fmt} with STRATA_METAL_KV_COW=1, got {pins1}"
                 )
             else:
                 assert all(t.get("kv_cow_hit") == 0 for t in pins1), (
-                    f"--kv nvfp4 MUST fail closed (kv_cow_hit=0), got {pins1}"
+                    f"--kv {kv_fmt} MUST fail closed (kv_cow_hit=0), got {pins1}"
+                )
+            if kv_fmt == "nvfp4":
+                got_rb, tr_rb = run_kv_cow_uniform_qsa_case(
+                    exe, tree256_model, kv_fmt, "1", bco_prefix, bco_sufs, 12,
+                    extra_env={"STRATA_METAL_BATCH_NVFP4": "0"},
+                )
+                for i in range(4):
+                    assert got_rb[i] == cow_base[i], (
+                        f"NVFP4 KV CoW STRATA_METAL_BATCH_NVFP4=0 rollback mismatch slot {i}:\n"
+                        f"  got : {got_rb[i]}\n  base: {cow_base[i]}"
+                    )
+                pins_rb = [t for t in tr_rb if t.get("kind") == "pin_restore"]
+                assert any(t.get("kv_cow_hit") == 1 for t in pins_rb), (
+                    f"Expected kv_cow_hit=1 under STRATA_METAL_BATCH_NVFP4=0 rollback, got {pins_rb}"
                 )
 
         # 10) Regression C1: STRATA_POLY_COMPACT_IDX_SAVE=1 STRATA_METAL_QSA_IDX_FP16=0 park -> overwrite
@@ -1182,7 +1198,7 @@ def main() -> int:
         f"batch_df2_e2e_test ({kv_flag}): ALL PASSED (4x shared-prefix, staggered 1->4->reuse->1, "
         "prefill-pause M=1 -> batch_df2 resume, adaptive budget waterfill ON/OFF, BCO warm taps + "
         "fused step(B=4) + PACK_QSA_PAR + COPY_SEQ_BATCH ON/OFF, SOLO_DF2_CHAIN ON/OFF, "
-        "4-way generic Metal Mini-Tree FP16/Q8_0, uniform-QSA KV CoW Q8_0 hit & NVFP4 fail-closed, "
+        "4-way generic Metal Mini-Tree FP16/Q8_0/NVFP4, uniform-QSA KV CoW Q8_0/NVFP4 hit & FP16 fail-closed, "
         "COMPACT_IDX_SAVE park/restore at pos%idx_block==0, PACK_QSA_PAR MPP FP32/CoW parity, "
         "and default-OFF / BATCH_DF2=0 rollback)"
     )

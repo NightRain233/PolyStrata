@@ -1,4 +1,4 @@
-// metal/poly_tests/kv_cow_2seg_parity.cpp - Standalone parity test for Metal 2-segment CoW Q8_0 KV
+// metal/poly_tests/kv_cow_2seg_parity.cpp - Standalone parity test for Metal 2-segment CoW Q8_0 & NVFP4 KV
 // and QSA idx_pool store, score, attend, compaction, and path-commit kernels.
 //
 // Compares contiguous KV/pool vs 2-segment (pfx_len=64, pfx_blocks=16, boundary tokens 62..66)
@@ -9,6 +9,7 @@
 #include "../src/poly/hw_topo.hpp"
 #include "../src/poly/quantized.hpp"
 #include "qwen4_kernels.hpp"
+#include "qwen4_kv_nvfp4.hpp"
 #include "strata/gpu/metal.hpp"
 #include "strata/poly/kernels.hpp"
 
@@ -1181,6 +1182,224 @@ bool test_qsa_attend(std::mt19937& rng) {
     return ok;
 }
 
+bool test_nvfp4_2seg(std::mt19937& rng) {
+    bool ok = true;
+    constexpr int kCells = 96;
+    constexpr int kSfxCells = kCells - kPfxLen;   // 32
+    constexpr int kSelCap = 48;
+    const size_t row_b = p::kv_nvfp4_bytes_per_row(kNKv, kDim);
+    const float scale = 1.0f / std::sqrt(float(kDim));
+
+    const auto k_all = rand_floats(size_t(kCells) * kKvElems, rng, -1.2f, 1.2f);
+    const auto v_all = rand_floats(size_t(kCells) * kKvElems, rng, -1.2f, 1.2f);
+    Buffer dk_f(k_all), dv_f(v_all);
+    Buffer kn_full(size_t(kCells) * row_b), vn_full(size_t(kCells) * row_b);
+    p::q4_kv_store_nvfp4(dk_f.as(), dv_f.as(), kn_full.as<uint8_t>(), vn_full.as<uint8_t>(),
+                         kNKv, kDim, 0, kCells, nullptr, 0, 0);
+    const auto kn_ref = kn_full.read<uint8_t>(size_t(kCells) * row_b);
+    const auto vn_ref = vn_full.read<uint8_t>(size_t(kCells) * row_b);
+
+    // 1) 2-segment store: q4_kv_store_nvfp4 (host pos + at) and q4_kv_store_seqs_metal (is_nvfp4=1 + skip < pfx_len)
+    Buffer kn_pfx(size_t(kPfxLen) * row_b), vn_pfx(size_t(kPfxLen) * row_b);
+    kn_pfx.put(kn_ref.data(), size_t(kPfxLen) * row_b);
+    vn_pfx.put(vn_ref.data(), size_t(kPfxLen) * row_b);
+    const auto kn_pfx_before = kn_pfx.read<uint8_t>(size_t(kPfxLen) * row_b);
+    const auto vn_pfx_before = vn_pfx.read<uint8_t>(size_t(kPfxLen) * row_b);
+
+    Buffer kn_sfx(size_t(kSfxCells) * row_b), vn_sfx(size_t(kSfxCells) * row_b);
+    std::vector<uint8_t> poison(size_t(kSfxCells) * row_b, 0xA5u);
+    kn_sfx.put(poison.data(), poison.size());
+    vn_sfx.put(poison.data(), poison.size());
+    p::q4_kv_store_nvfp4(dk_f.as() + size_t(kPfxLen) * kKvElems, dv_f.as() + size_t(kPfxLen) * kKvElems,
+                         kn_sfx.as<uint8_t>(), vn_sfx.as<uint8_t>(),
+                         kNKv, kDim, kPfxLen, kSfxCells, nullptr, 0, kPfxLen);
+    std::vector<uint8_t> kn_sfx_ref(kn_ref.begin() + ptrdiff_t(size_t(kPfxLen) * row_b), kn_ref.end());
+    std::vector<uint8_t> vn_sfx_ref(vn_ref.begin() + ptrdiff_t(size_t(kPfxLen) * row_b), vn_ref.end());
+    ok &= check_bytes(kn_sfx.read<uint8_t>(kn_sfx_ref.size()), kn_sfx_ref, "q4_kv_store_nvfp4 K [2seg]");
+    ok &= check_bytes(vn_sfx.read<uint8_t>(vn_sfx_ref.size()), vn_sfx_ref, "q4_kv_store_nvfp4 V [2seg]");
+
+    {
+        // Guard: q4_kv_store_seqs_metal with row 0 writing suffix pos=66 and row 1 attempting pos=63 (< pfx_len=64)
+        Buffer sk_g(size_t(kSfxCells) * row_b), sv_g(size_t(kSfxCells) * row_b);
+        sk_g.put(poison.data(), poison.size());
+        sv_g.put(poison.data(), poison.size());
+        std::vector<float> k2(size_t(2) * kKvElems), v2(size_t(2) * kKvElems);
+        std::memcpy(k2.data(), k_all.data() + size_t(66) * kKvElems, size_t(kKvElems) * 4ULL);
+        std::memcpy(v2.data(), v_all.data() + size_t(66) * kKvElems, size_t(kKvElems) * 4ULL);
+        std::memcpy(k2.data() + kKvElems, k_all.data() + size_t(63) * kKvElems, size_t(kKvElems) * 4ULL);
+        std::memcpy(v2.data() + kKvElems, v_all.data() + size_t(63) * kKvElems, size_t(kKvElems) * 4ULL);
+        Buffer dk2(k2), dv2(v2);
+        const long long at2[4] = {66, 66, 63, 63};
+        Buffer dat2(sizeof(at2));
+        dat2.put(at2, sizeof(at2));
+        p::Q4MetalKvSeqs qs{};
+        qs.n_rows = 2;
+        qs.is_nvfp4 = 1;
+        qs.k_data[0] = qs.k_data[1] = sk_g.ptr;
+        qs.v_data[0] = qs.v_data[1] = sv_g.ptr;
+        qs.pfx_len[0] = qs.pfx_len[1] = kPfxLen;
+        p::q4_kv_store_seqs_metal(dk2.as(), dv2.as(), qs, dat2.as<long long>(), kKvElems, nullptr, kDim);
+        std::vector<uint8_t> exp_k = poison, exp_v = poison;
+        std::memcpy(exp_k.data() + size_t(2) * row_b, kn_ref.data() + size_t(66) * row_b, row_b);
+        std::memcpy(exp_v.data() + size_t(2) * row_b, vn_ref.data() + size_t(66) * row_b, row_b);
+        ok &= check_bytes(sk_g.read<uint8_t>(exp_k.size()), exp_k, "q4_kv_store_seqs_metal nvfp4 guard K [2seg]");
+        ok &= check_bytes(sv_g.read<uint8_t>(exp_v.size()), exp_v, "q4_kv_store_seqs_metal nvfp4 guard V [2seg]");
+    }
+
+    // 2) NVFP4 KV compaction (kv_mode=2): q4_kv_compact_all_layers + q4_kv_compact_seqs_path (2seg + guard)
+    {
+        p::Q4CommitPath path{};
+        path.idx[0] = 0; path.idx[1] = 2; path.idx[2] = 4; path.idx[3] = 7;
+        const int64_t pos0 = kPfxLen + 2;
+        Buffer c_ref_k(kn_ref.size()), c_ref_v(vn_ref.size());
+        Buffer c_sfx_k(kn_sfx_ref.size()), c_sfx_v(vn_sfx_ref.size());
+        c_ref_k.put(kn_ref.data(), kn_ref.size());
+        c_ref_v.put(vn_ref.data(), vn_ref.size());
+        c_sfx_k.put(kn_sfx_ref.data(), kn_sfx_ref.size());
+        c_sfx_v.put(vn_sfx_ref.data(), vn_sfx_ref.size());
+        p::Q4KvCompactLayer lr{c_ref_k.ptr, c_ref_v.ptr, nullptr, nullptr, nullptr, nullptr};
+        p::Q4KvCompactLayer ls{c_sfx_k.ptr, c_sfx_v.ptr, nullptr, nullptr, nullptr, nullptr};
+        Buffer dlr(sizeof(lr)), dls(sizeof(ls));
+        dlr.put(&lr, sizeof(lr));
+        dls.put(&ls, sizeof(ls));
+        p::q4_kv_compact_all_layers(dlr.as<p::Q4KvCompactLayer>(), 1, /*kv_mode=*/2,
+                                    kNKv, kDim, 0, pos0, 4, path, nullptr, 0);
+        p::q4_kv_compact_all_layers(dls.as<p::Q4KvCompactLayer>(), 1, /*kv_mode=*/2,
+                                    kNKv, kDim, 0, pos0, 4, path, nullptr, kPfxLen);
+        auto rk = c_ref_k.read<uint8_t>(kn_ref.size());
+        auto rv = c_ref_v.read<uint8_t>(vn_ref.size());
+        std::vector<uint8_t> rk_s(rk.begin() + ptrdiff_t(size_t(kPfxLen) * row_b), rk.end());
+        std::vector<uint8_t> rv_s(rv.begin() + ptrdiff_t(size_t(kPfxLen) * row_b), rv.end());
+        ok &= check_bytes(c_sfx_k.read<uint8_t>(rk_s.size()), rk_s, "q4_kv_compact_all_layers nvfp4 K [2seg]");
+        ok &= check_bytes(c_sfx_v.read<uint8_t>(rv_s.size()), rv_s, "q4_kv_compact_all_layers nvfp4 V [2seg]");
+
+        // Multi-seq q4_kv_compact_seqs_path (kv_mode=2): item 0 valid suffix, item 1 guard pos0 < pfx_len
+        Buffer s_k0(kn_sfx_ref.size()), s_v0(vn_sfx_ref.size());
+        Buffer s_k1(kn_sfx_ref.size()), s_v1(vn_sfx_ref.size());
+        s_k0.put(kn_sfx_ref.data(), kn_sfx_ref.size());
+        s_v0.put(vn_sfx_ref.data(), vn_sfx_ref.size());
+        s_k1.put(poison.data(), poison.size());
+        s_v1.put(poison.data(), poison.size());
+        const uint64_t packed = uint64_t(0u) | (uint64_t(2u) << 8) | (uint64_t(4u) << 16) | (uint64_t(7u) << 24);
+        p::Q4KvCompactSeqItem items[2]{};
+        items[0] = {s_k0.ptr, s_v0.ptr, nullptr, nullptr, nullptr, nullptr, pos0, kPfxLen, packed, 4, 0};
+        items[1] = {s_k1.ptr, s_v1.ptr, nullptr, nullptr, nullptr, nullptr, kPfxLen - 4, kPfxLen, packed, 4, 0};
+        p::q4_kv_compact_seqs_path(items, 2, /*kv_mode=*/2, kNKv, kDim, 0, nullptr);
+        ok &= check_bytes(s_k0.read<uint8_t>(rk_s.size()), rk_s, "q4_kv_compact_seqs_path nvfp4 K [2seg]");
+        ok &= check_bytes(s_v0.read<uint8_t>(rv_s.size()), rv_s, "q4_kv_compact_seqs_path nvfp4 V [2seg]");
+        ok &= check_bytes(s_k1.read<uint8_t>(poison.size()), poison, "q4_kv_compact_seqs_path nvfp4 guard K");
+        ok &= check_bytes(s_v1.read<uint8_t>(poison.size()), poison, "q4_kv_compact_seqs_path nvfp4 guard V");
+    }
+
+    // 3) Single-stream dense + QSA + pure-prefix (k_nvfp4==nullptr) + mixed batch seqs attend (NVFP4 2seg)
+    {
+        p::QsaKv2Seg seg_pfx{};
+        seg_pfx.k_nvfp4 = kn_pfx.as<uint8_t>();
+        seg_pfx.v_nvfp4 = vn_pfx.as<uint8_t>();
+        seg_pfx.pfx_len = kPfxLen;
+
+        constexpr int kRows = 4;
+        const auto q_h = rand_floats(size_t(kRows) * kNHead * kDim, rng, -1.0f, 1.0f);
+        const auto qg_h = rand_floats(size_t(kRows) * kNHead * 2 * kDim, rng, -1.5f, 1.5f);
+        Buffer dq(q_h), dqg(qg_h);
+        const size_t out_n = size_t(kRows) * kNHead * kDim;
+        const size_t part_floats = size_t(kRows) * kNHead * 16ULL * size_t(kDim + 2);
+        const size_t q8_b = size_t(kRows) * size_t((kNHead * kDim) / 32) * 36ULL;
+        Buffer d_part(part_floats * 4ULL), o_ref(out_n * 4ULL), o_2(out_n * 4ULL);
+        Buffer q8_ref(q8_b), q8_2(q8_b);
+
+        // Dense pure-prefix read with null suffix pointers (pos=48, rows=4 -> all < 64)
+        p::q4_attend_nvfp4(dq.as(), kn_full.as<uint8_t>(), vn_full.as<uint8_t>(), 48, kRows,
+                           o_ref.as(), d_part.as(), part_floats, kDim, kNHead, kNKv, scale, nullptr);
+        p::q4_attend_nvfp4(dq.as(), nullptr, nullptr, 48, kRows,
+                           o_2.as(), d_part.as(), part_floats, kDim, kNHead, kNKv, scale, nullptr,
+                           false, nullptr, 0, 0, nullptr, &seg_pfx);
+        ok &= check_f32(o_2.read<float>(out_n), o_ref.read<float>(out_n),
+                        "q4_attend_nvfp4 pure-prefix null-sfx [2seg]", true);
+
+        // Dense straddling boundary (pos=62, rows=4 -> tokens 62..65 cross pfx_len=64)
+        p::q4_attend_nvfp4(dq.as(), kn_full.as<uint8_t>(), vn_full.as<uint8_t>(), 62, kRows,
+                           o_ref.as(), d_part.as(), part_floats, kDim, kNHead, kNKv, scale, nullptr);
+        p::q4_attend_nvfp4(dq.as(), kn_sfx.as<uint8_t>(), vn_sfx.as<uint8_t>(), 62, kRows,
+                           o_2.as(), d_part.as(), part_floats, kDim, kNHead, kNKv, scale, nullptr,
+                           false, nullptr, 0, 0, nullptr, &seg_pfx);
+        ok &= check_f32(o_2.read<float>(out_n), o_ref.read<float>(out_n),
+                        "q4_attend_nvfp4 dense straddle [2seg]", true);
+
+        // QSA straddling boundary (+ ring wrap + union MPP + gated_try)
+        std::vector<int32_t> ids_h(size_t(kRows) * kSelCap, -1);
+        std::vector<int32_t> cnt_h(size_t(kRows), 0);
+        for (int r = 0; r < kRows; ++r) {
+            int c = 0;
+            for (int t = 40; t < 64 && c < kSelCap; ++t) ids_h[size_t(r) * kSelCap + size_t(c++)] = t;
+            for (int t = 64; t < 80 && c < kSelCap; ++t) ids_h[size_t(r) * kSelCap + size_t(c++)] = t;
+            cnt_h[size_t(r)] = c;
+        }
+        Buffer d_ids(ids_h.size() * 4ULL), d_cnt(cnt_h.size() * 4ULL);
+        d_ids.put(ids_h.data(), ids_h.size() * 4ULL);
+        d_cnt.put(cnt_h.data(), cnt_h.size() * 4ULL);
+        {
+            ScopedEnv mpp_env("STRATA_METAL_QSA_MPP", "1");
+            p::q4_qsa_attend_nvfp4(dq.as(), kn_full.as<uint8_t>(), vn_full.as<uint8_t>(),
+                                   d_ids.as<int32_t>(), kSelCap, d_cnt.as<int32_t>(),
+                                   o_ref.as(), d_part.as(), part_floats, kDim, kNHead, kNKv, kRows, scale, 0, nullptr);
+            p::q4_qsa_attend_nvfp4(dq.as(), kn_sfx.as<uint8_t>(), vn_sfx.as<uint8_t>(),
+                                   d_ids.as<int32_t>(), kSelCap, d_cnt.as<int32_t>(),
+                                   o_2.as(), d_part.as(), part_floats, kDim, kNHead, kNKv, kRows, scale, 0, nullptr,
+                                   &seg_pfx);
+            ok &= check_f32(o_2.read<float>(out_n), o_ref.read<float>(out_n),
+                            "q4_qsa_attend_nvfp4 union_mpp [2seg]", true);
+        }
+
+        // Mixed multi-seq batch (seq 0 pfx=0; seqs 1..3 share pfx=64 with distinct suffixes)
+        p::Q4MetalKvSeqs seqs_ref{}, seqs_2{};
+        seqs_ref.n_rows = seqs_2.n_rows = kRows;
+        seqs_ref.is_nvfp4 = seqs_2.is_nvfp4 = 1;
+        for (int r = 0; r < kRows; ++r) {
+            seqs_ref.k_data[r] = kn_full.ptr;
+            seqs_ref.v_data[r] = vn_full.ptr;
+            seqs_2.k_data[r] = (r == 0) ? kn_full.ptr : kn_sfx.ptr;
+            seqs_2.v_data[r] = (r == 0) ? vn_full.ptr : vn_sfx.ptr;
+            if (r > 0) {
+                seqs_2.pfx_k_data[r] = kn_pfx.ptr;
+                seqs_2.pfx_v_data[r] = vn_pfx.ptr;
+                seqs_2.pfx_len[r] = kPfxLen;
+            }
+        }
+        bool r_ok = p::q4_attend_seqs_256_qsa_metal(dq.as(), seqs_ref, d_ids.as<int32_t>(), kSelCap,
+                                                    d_cnt.as<int32_t>(), kSelCap, o_ref.as(), dqg.as(), q8_ref.ptr,
+                                                    kNHead, kNKv, scale, nullptr);
+        r_ok &= p::q4_attend_seqs_256_qsa_metal(dq.as(), seqs_2, d_ids.as<int32_t>(), kSelCap,
+                                                d_cnt.as<int32_t>(), kSelCap, o_2.as(), dqg.as(), q8_2.ptr,
+                                                kNHead, kNKv, scale, nullptr);
+        ok &= r_ok;
+        if (r_ok) {
+            ok &= check_f32(o_2.read<float>(out_n), o_ref.read<float>(out_n),
+                            "q4_attend_seqs_256_qsa_metal nvfp4 mixed gated f32 [2seg]", true);
+            ok &= check_bytes(q8_2.read<uint8_t>(q8_b), q8_ref.read<uint8_t>(q8_b),
+                              "q4_attend_seqs_256_qsa_metal nvfp4 mixed gated q8 [2seg]");
+        }
+        const long long h_at[8] = {75, 0, 63, 0, 70, 0, 95, 0};
+        Buffer d_at(sizeof(h_at));
+        d_at.put(h_at, sizeof(h_at));
+        r_ok = p::q4_attend_seqs_256_metal(dq.as(), seqs_ref, d_at.as<long long>(), kCells, o_ref.as(),
+                                           dqg.as(), q8_ref.ptr, kNHead, kNKv, scale, nullptr);
+        r_ok &= p::q4_attend_seqs_256_metal(dq.as(), seqs_2, d_at.as<long long>(), kCells, o_2.as(),
+                                            dqg.as(), q8_2.ptr, kNHead, kNKv, scale, nullptr);
+        ok &= r_ok;
+        if (r_ok) {
+            ok &= check_f32(o_2.read<float>(out_n), o_ref.read<float>(out_n),
+                            "q4_attend_seqs_256_metal nvfp4 mixed dense [2seg]", true);
+            ok &= check_bytes(q8_2.read<uint8_t>(q8_b), q8_ref.read<uint8_t>(q8_b),
+                              "q4_attend_seqs_256_metal nvfp4 mixed dense q8 [2seg]");
+        }
+    }
+
+    ok &= check_bytes(kn_pfx.read<uint8_t>(kn_pfx_before.size()), kn_pfx_before, "nvfp4 K pfx read-only");
+    ok &= check_bytes(vn_pfx.read<uint8_t>(vn_pfx_before.size()), vn_pfx_before, "nvfp4 V pfx read-only");
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -1198,6 +1417,7 @@ int main() {
     ok &= test_kv_compact_2seg(rng);
     ok &= test_qsa_score(rng, idx_fp16);
     ok &= test_qsa_attend(rng);
+    ok &= test_nvfp4_2seg(rng);
 
     std::printf("kv_cow_2seg_parity: %s\n", ok ? "ALL PASS" : "FAILED");
     return ok ? 0 : 1;

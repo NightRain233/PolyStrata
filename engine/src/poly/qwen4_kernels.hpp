@@ -249,13 +249,16 @@ struct Kvq8Pfx {
     const uint16_t* scales = nullptr;
 };
 
-/// Optional immutable read-only prefix segment descriptor for 2-segment CoW Q8_0 KV/indexer kernels (Metal only).
-/// Invariant: pfx_len >= 0, pfx_len % idx_block == 0, pfx_blocks = pfx_len / idx_block.
-/// Logical row `cell < pfx_len` reads from `k`/`v`; `cell >= pfx_len` reads from `sfx` at `cell - pfx_len`.
+/// Optional immutable read-only prefix segment descriptor for 2-segment CoW Q8_0/NVFP4 KV/indexer kernels (Metal only).
+/// Invariant: pfx_len >= 0, and for QSA layers pfx_len % idx_block == 0 with pfx_blocks = pfx_len / idx_block.
+/// Logical row `cell < pfx_len` reads from `k`/`v` (Q8_0) or `k_nvfp4`/`v_nvfp4` (NVFP4); `cell >= pfx_len` reads
+/// from `sfx` at `cell - pfx_len`.
 /// Logical block `b < pfx_blocks` reads from `idx_pool` (`float*` or `uint16_t*`); `b >= pfx_blocks` reads `sfx` at `b - pfx_blocks`.
 struct QsaKv2Seg {
     Kvq8Pfx k;
     Kvq8Pfx v;
+    const uint8_t* k_nvfp4 = nullptr;
+    const uint8_t* v_nvfp4 = nullptr;
     const void* idx_pool = nullptr;
     int32_t pfx_len = 0;
     int32_t pfx_blocks = 0;
@@ -839,7 +842,8 @@ bool gdn_conv4_step_sigmoid_strided_try(
 bool q4_qsa_attend_nvfp4_gated_try(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
                                    const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                                    float* out, const float* qg, void* q8, float* part_buf, size_t part_floats,
-                                   int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream);
+                                   int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
+                                   const QsaKv2Seg* pfx = nullptr);
 
 /// Opt-in release of uncaptured QsaMppStore scratch at end_read() (STRATA_METAL_QSA_TOPK_PART_RELEASE=1, default OFF).
 /// Works on both Apple9/M4 and Apple10; never frees buffers that were touched during graph capture.
@@ -963,12 +967,22 @@ void q4_head2_pick_batch(const void* copy, const void* head_q6k, const float* x,
 
 /// Quantize `rows` K and V vectors [rows, n_kv, head_dim] into native NVFP4-G16 KV pools starting at row `pos`
 /// (or wrapped modulo `ring` when `ring > 0`). Per-head stride is head_dim/2 + head_dim/16 bytes (144 B at HD=256).
+/// On Metal, `prefix_len > 0` activates 2-segment CoW suffix addressing: rows `< prefix_len` are skipped and
+/// rows `>= prefix_len` are written to `row - prefix_len` (or `(row - prefix_len) % ring`).
 void q4_kv_store_nvfp4(const float* k, const float* v, uint8_t* k_nvfp4, uint8_t* v_nvfp4,
-                       int n_kv, int head_dim, int64_t pos, int rows, void* stream, int ring = 0);
+                       int n_kv, int head_dim, int64_t pos, int rows, void* stream, int ring = 0
+#if defined(STRATA_GPU_METAL)
+                       , int64_t prefix_len = 0
+#endif
+                       );
 
 /// CUDA Graph / multi-batch variant of q4_kv_store_nvfp4 reading the starting row from device `*at`.
 void q4_kv_store_nvfp4_at(const float* k, const float* v, uint8_t* k_nvfp4, uint8_t* v_nvfp4,
-                          int n_kv, int head_dim, const long long* at, int rows, int ring, void* stream);
+                          int n_kv, int head_dim, const long long* at, int rows, int ring, void* stream
+#if defined(STRATA_GPU_METAL)
+                          , int64_t prefix_len = 0
+#endif
+                          );
 
 /// Sparse QSA GQA attention directly over native NVFP4-G16 K/V pools.
 /// Uses split-K fused decode when rows <= 16 and part_buf fits, FP16 MMA/Tensor Core prompt attention
@@ -976,7 +990,11 @@ void q4_kv_store_nvfp4_at(const float* k, const float* v, uint8_t* k_nvfp4, uint
 void q4_qsa_attend_nvfp4(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
                          const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                          float* out, float* part_buf, size_t part_floats,
-                         int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream);
+                         int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream
+#if defined(STRATA_GPU_METAL)
+                         , const QsaKv2Seg* pfx = nullptr
+#endif
+                         );
 
 /// For tests: false forces q4_qsa_attend_nvfp4() (and on Metal, q4_attend_nvfp4()) to take the fused SIMT batch
 /// kernel instead of the FP16 MMA/Tensor Core prompt kernel so the two can be compared against each other and FP64
@@ -990,7 +1008,11 @@ void q4_attend_nvfp4(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nv
                      int64_t pos, int rows, float* out, float* part_buf, size_t part_floats,
                      int dim, int n_head, int n_kv, float scale, void* stream,
                      bool whole = false, const long long* at = nullptr, int room = 0,
-                     int ring = 0, float* ml_out = nullptr);
+                     int ring = 0, float* ml_out = nullptr
+#if defined(STRATA_GPU_METAL)
+                     , const QsaKv2Seg* pfx = nullptr
+#endif
+                     );
 
 #if !defined(STRATA_GPU_METAL)
 // ---- 9. Opt-in Batched FP16 KV Append (STRATA_POLY_BATCH_KV_F16=1, ported from upstream 744b5d74b) ----
@@ -1311,6 +1333,7 @@ struct Q4MetalKvSeqs {
     static constexpr int kMax = 32;
     int n_rows = 0;
     int is_q8 = 0;
+    int is_nvfp4 = 0;   ///< mutually exclusive with is_q8 (1 = native NVFP4-G16 K/V in k_data/v_data)
     void* k_data[kMax] = {};
     void* k_scales[kMax] = {};
     void* v_data[kMax] = {};
@@ -1322,9 +1345,13 @@ struct Q4MetalKvSeqs {
     int32_t pfx_len[kMax] = {};
 };
 
-/// Single-launch multi-sequence K+V scatter store on Metal (Q8_0 or FP16, up to 32 rows).
+/// True when batched multi-sequence NVFP4 attention on Metal is enabled (STRATA_METAL_BATCH_NVFP4, default ON; =0 disables).
+bool q4_metal_batch_nvfp4_enabled() noexcept;
+
+/// Single-launch multi-sequence K+V scatter store on Metal (FP16, Q8_0, or NVFP4-G16, up to 32 rows).
+/// `head_dim` is required when `seqs.is_nvfp4 != 0`.
 void q4_kv_store_seqs_metal(const float* k, const float* v, const Q4MetalKvSeqs& seqs, const long long* at,
-                            int kv_elems, void* stream);
+                            int kv_elems, void* stream, int head_dim = 0);
 
 /// Single-launch multi-sequence vectorized GQA-4 split-K attention (head_dim == 256) + fused sigmoid gate & Q8_1 quant.
 bool q4_attend_seqs_256_metal(const float* q, const Q4MetalKvSeqs& seqs, const long long* at, int max_room,

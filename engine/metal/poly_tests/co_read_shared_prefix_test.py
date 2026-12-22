@@ -5,7 +5,8 @@
   STRATA_POLY_RADIX_TAIL_MARK, STRATA_POLY_PREFIX_ZERO_COPY)
 - Mid-read cancel safety
 - Default-OFF & explicit =0 rollback checks
-- --kv nvfp4 + STRATA_METAL_KV_COW=1 fail-closed parity check
+- --kv nvfp4 + STRATA_METAL_KV_COW=1 active CoW parity check (including dense & MTP draft layers)
+- --kv fp16 + STRATA_METAL_KV_COW=1 fail-closed parity check
 """
 import json
 import os
@@ -40,6 +41,7 @@ PR1_CLEAN_KEYS = (
     "STRATA_METAL_COPY_SEQ_BATCH",
     "STRATA_POLY_RADIX_TAIL_MARK",
     "STRATA_POLY_PREFIX_ZERO_COPY",
+    "STRATA_METAL_BATCH_NVFP4",
     "STRATA_METAL_KV_COW",
     "STRATA_TRACE_EVENTS",
 )
@@ -524,12 +526,18 @@ def test_bco_fuse_lead_max_new_1(expected):
         log.close()
 
 
-def test_nvfp4_kv_cow_fail_closed():
-    """Verify --kv nvfp4 + STRATA_METAL_KV_COW=1 fails closed (kv_cow_hit=0) with bit-exact parity vs =0."""
-    nvfp4_cli = ["--no-draft", "--kv", "nvfp4", "--kv-grow", "--metal-optimize", "--metal-memory", "balanced"]
-    solo_nv = {s: solo_tokens(PROMPTS[s], prompt_batch=256, cli_override=nvfp4_cli) for s in range(4)}
+def test_nvfp4_kv_cow_and_fp16_fail_closed():
+    """Verify --kv nvfp4 + STRATA_METAL_KV_COW=1 actively hits (kv_cow_hit=1) across QSA + dense/MTP layers
+    with bit-exact parity vs =0 and solo, while --kv fp16 fails closed (kv_cow_hit=0)."""
+    # Use a suffix > 128 tokens past prefix_at + --conversation-cache-min-tokens 32 so branch_kv_cow(len(PREFIX))
+    # actually runs on the 512-ctx synthetic model (default park_min is 1024).
+    cow_prime = PREFIX + [((i * 19 + 5) % 240) + 1 for i in range(140)]
 
-    def run_nvfp4(cow_val):
+    def run_kv_fmt(kv_fmt, cow_val):
+        cli = list(extra) + [
+            "--kv", kv_fmt, "--kv-grow", "--metal-optimize", "--metal-memory", "balanced",
+            "--conversation-cache-min-tokens", "32",
+        ]
         proc, lines, log = start_proc(
             extra_env={
                 "STRATA_COALESCE_SHARED_PREFIX": "1",
@@ -538,11 +546,13 @@ def test_nvfp4_kv_cow_fail_closed():
             },
             batch=4,
             prompt_batch=256,
-            cli_override=nvfp4_cli,
+            cli_override=cli,
         )
         try:
             read_until(lines, lambda l: l.startswith("READY "))
-            prime_prefix(proc, lines)
+            proc.stdin.write(f"GEN 1 temperature=0 prefix_at={len(PREFIX)} {fmt(cow_prime)}\n")
+            proc.stdin.flush()
+            read_until(lines, lambda l: l.startswith("DONE "))
             proc.stdin.write(
                 f"BCO 1 {fmt(PROMPTS[1])}\n"
                 f"BCO 2 {fmt(PROMPTS[2])}\n"
@@ -623,16 +633,34 @@ def test_nvfp4_kv_cow_fail_closed():
                 proc.wait()
             log.close()
 
-    got_on, traces_on = run_nvfp4("1")
-    got_off, _ = run_nvfp4("0")
+    nvfp4_cli = list(extra) + ["--kv", "nvfp4", "--kv-grow", "--metal-optimize", "--metal-memory", "balanced"]
+    solo_nv = {s: solo_tokens(PROMPTS[s], prompt_batch=256, cli_override=nvfp4_cli) for s in range(4)}
+    got_on, traces_on = run_kv_fmt("nvfp4", "1")
+    got_off, traces_off = run_kv_fmt("nvfp4", "0")
     for s in range(4):
         assert got_on[s] == got_off[s] == solo_nv[s], (
             f"--kv nvfp4 KV_COW=1 mismatch slot {s}:\n  cow1={got_on[s]}\n  cow0={got_off[s]}\n  solo={solo_nv[s]}"
         )
-    pin_traces = [t for t in traces_on if t.get("kind") == "pin_restore"]
-    assert pin_traces, f"expected pin_restore TTRACE under --kv nvfp4, got {traces_on}"
-    assert all(t.get("kv_cow_hit") == 0 for t in pin_traces), (
-        f"--kv nvfp4 MUST fail closed (kv_cow_hit=0), got {pin_traces}"
+    pin_traces_on = [t for t in traces_on if t.get("kind") == "pin_restore"]
+    pin_traces_off = [t for t in traces_off if t.get("kind") == "pin_restore"]
+    assert pin_traces_on and pin_traces_off, f"expected pin_restore TTRACE under --kv nvfp4, got {traces_on}"
+    assert any(t.get("kv_cow_hit") == 1 for t in pin_traces_on), (
+        f"--kv nvfp4 + STRATA_METAL_KV_COW=1 expected kv_cow_hit=1, got {pin_traces_on}"
+    )
+    assert all(t.get("kv_cow_hit") == 0 for t in pin_traces_off), (
+        f"--kv nvfp4 + STRATA_METAL_KV_COW=0 must never hit, got {pin_traces_off}"
+    )
+
+    fp16_on, fp16_tr_on = run_kv_fmt("fp16", "1")
+    fp16_off, _ = run_kv_fmt("fp16", "0")
+    for s in range(4):
+        assert fp16_on[s] == fp16_off[s], (
+            f"--kv fp16 KV_COW=1 mismatch slot {s}:\n  cow1={fp16_on[s]}\n  cow0={fp16_off[s]}"
+        )
+    fp16_pins = [t for t in fp16_tr_on if t.get("kind") == "pin_restore"]
+    assert fp16_pins, f"expected pin_restore TTRACE under --kv fp16, got {fp16_tr_on}"
+    assert all(t.get("kv_cow_hit") == 0 for t in fp16_pins), (
+        f"--kv fp16 MUST fail closed (kv_cow_hit=0), got {fp16_pins}"
     )
 
 
@@ -665,11 +693,11 @@ test_mid_read_cancel_cleans_co_slots(expected)
 # Default-OFF (unset) and explicit =0 rollback checks for STRATA_COALESCE_SHARED_PREFIX:
 test_rollback_env_disables_shared_prefix_fork(expected, extra_env={})
 test_rollback_env_disables_shared_prefix_fork(expected, extra_env={"STRATA_COALESCE_SHARED_PREFIX": "0"})
-# Mandatory --kv nvfp4 + STRATA_METAL_KV_COW=1 fail-closed check:
-test_nvfp4_kv_cow_fail_closed()
+# Mandatory --kv nvfp4 active CoW + --kv fp16 fail-closed check:
+test_nvfp4_kv_cow_and_fp16_fail_closed()
 
 print(
     f"co_read_shared_prefix_test ({' '.join(extra)}): 4-way start_pos>0 parity (multi-pack + single-pack), "
     "opt-in toggles & rollbacks, max_new=1 edge, mixed BCO, cancel cleanup, default-OFF check, "
-    "and --kv nvfp4 KV CoW fail-closed passed"
+    "--kv nvfp4 active KV CoW, and --kv fp16 KV CoW fail-closed passed"
 )
