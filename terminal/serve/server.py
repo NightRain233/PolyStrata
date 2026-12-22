@@ -12141,7 +12141,8 @@ class Service:
                 )
         if conv_digest:
             self._record_prompt_digest(ids, conv_digest)
-        if ((self.reasoning_loop_recovery is True or self.reasoning_loop_recovery == "recover")
+        rec_mode = getattr(self, "reasoning_loop_recovery", False)
+        if ((rec_mode is True or rec_mode == "recover")
                 and not has_any_images and not truncated and thinking_on):
             rec_orig_ids = list(ids)
             if _effort_at_or_below_low(kwargs.get("reasoning_effort")):
