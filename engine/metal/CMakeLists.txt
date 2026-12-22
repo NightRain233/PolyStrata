@@ -904,6 +904,11 @@ if(STRATA_METAL_POLY AND BUILD_TESTING)
   add_test(NAME poly_spark25_test COMMAND poly_spark25_test)
   set_tests_properties(poly_spark25_test PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK metal_gpu TIMEOUT 300
     LABELS "metal;gpu;poly;synthetic")
+  add_executable(poly_save_extra_only_test ${S}/poly/save_extra_only_test.cpp)
+  target_link_libraries(poly_save_extra_only_test PRIVATE poly_engine_test_host)
+  add_test(NAME poly_save_extra_only_test COMMAND poly_save_extra_only_test)
+  set_tests_properties(poly_save_extra_only_test PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK metal_gpu TIMEOUT 120
+    LABELS "metal;gpu;poly")
   add_executable(poly_nanbeige_test ${S}/poly/nanbeige_test.cpp)
   target_link_libraries(poly_nanbeige_test PRIVATE poly_engine_test_host)
   add_test(NAME poly_nanbeige_test COMMAND poly_nanbeige_test)

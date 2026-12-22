@@ -60,4 +60,16 @@ struct SwaRingWatermark {
     }
 };
 
+/// Whether writing `t` speculative tokens at `[pos, pos + t)` into a ring of length `ring` can overwrite any active
+/// slot in `[max(0, pos - keep), pos)`. Returns false when the write range is strictly disjoint from the active window
+/// (either the ring has not wrapped yet: `pos <= ring - t`, or the ring slack `ring - keep >= t`).
+inline bool swa_burst_needs_extra(int64_t pos, int t, int ring, int keep) noexcept {
+    if (t <= 0 || keep <= 0) return false;
+    if (ring <= 0) return true;
+    const int64_t r64 = (int64_t) ring;
+    const int64_t t64 = (int64_t) t;
+    const int64_t k64 = (int64_t) keep;
+    return !((pos >= 0 && pos <= r64 - t64) || t64 <= r64 - k64);
+}
+
 }  // namespace strata::poly

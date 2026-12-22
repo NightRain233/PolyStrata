@@ -828,7 +828,7 @@ int main() {
                     return true;
                 });
                 CHECK(!burst_lg1.empty(), "burst_window should visit row 1");
-                eng->burst_keep(2);  // triggers load_extra() rollback of SWA ring!
+                eng->burst_keep(2);  // exercises SWA rollback path (zero-copy when burst_needs_extra(t) is false)
                 eng->eval(&prompt40[25], 1, true);
                 d_burst = std::max(max_abs_diff(burst_lg1.data(), seq_lg1.data(), sp.n_vocab),
                                    max_abs_diff(eng->logits(), seq_after.data(), sp.n_vocab));
@@ -1144,8 +1144,9 @@ int main() {
             expect_logic_err([&] { eng->load_state(nullptr, 3641); },
                              "Spark25 live rewind above pos() (3641 > 3640) must throw");
 
-            // Rejected burst_window() drafts -> burst_keep(2) triggers restore_extra_only(src, 3640):
-            // must preserve unoverwritten SWA ring slack (floor = 2616 + burst_t <= 2644, NOT 3640!).
+            // Rejected burst_window() drafts -> burst_keep(2) exercises SWA rollback (zero-copy when
+            // burst_needs_extra(t) is false): must preserve unoverwritten SWA ring slack (floor = 2616 + burst_t
+            // <= 2644, NOT 3640!).
             int64_t expected_floor = 2616;
 #if !defined(STRATA_GPU_SYCL)
             CHECK(eng->can_burst_window() && eng->max_burst_window() >= 4,
@@ -1160,7 +1161,7 @@ int main() {
                 expected_floor = 2616 + burst_t;
                 CHECK(eng->pos() == 3642, "Spark25 pos() must be 3642 after burst_keep(2)");
                 CHECK(eng->live_trim_floor() == expected_floor && eng->live_trim_floor() <= 2644,
-                      "Spark25 restore_extra_only() on burst_keep(2) must preserve ring slack (floor <= 2644, not 3640)");
+                      "Spark25 SWA rollback on burst_keep(2) must preserve ring slack (floor <= 2644, not 3640)");
                 expect_logic_err([&] { eng->load_state(nullptr, expected_floor - 1); },
                                  "Spark25 live rewind below post-burst live_trim_floor() must throw");
             }

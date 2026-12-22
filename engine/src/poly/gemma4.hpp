@@ -53,6 +53,7 @@ protected:
     void save_layer(int il, int64_t pos, uint8_t* dst) override;
     void load_extra(const uint8_t* src, int64_t pos) override;
     void save_extra_only(uint8_t* dst) override;
+    bool burst_needs_extra(int t) const override;
     void restore_extra_only(const uint8_t* src, int64_t pos) override;
     void on_reset() override;
     void on_copy_seq(int from, int to) override;
@@ -63,6 +64,8 @@ protected:
     bool batch_heads() const override { return true; }
 
 private:
+    friend struct SaveExtraOnlyTestAccess;
+
     void mlp(const Layer& L, int il, int n, float* out);
     void save_ring(int il, int64_t pos, uint8_t* rings);
 

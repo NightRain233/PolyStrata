@@ -1008,6 +1008,24 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     add_test(NAME poly_spark25_test COMMAND poly_spark25_test)
     set_tests_properties(poly_spark25_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 
+    # Unit tests for save_extra_only() and burst_needs_extra() across poly architectures.
+    add_executable(poly_save_extra_only_test src/poly/save_extra_only_test.cpp src/poly/engine.cpp src/poly/basinkv.cpp
+                                             src/poly/expert_card.cpp src/poly/glm5next.cpp
+                                             src/poly/qwen35.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp
+                                             src/poly/lfm2moe.cpp src/poly/flint.cpp src/poly/nanbeige.cpp
+                                             src/poly/kolibri1.cpp src/poly/spark25.cpp src/poly/laguna.cpp
+                                             src/poly/qwen4.cpp src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp
+                                             src/poly/cpu_experts.cpp src/core/conversation_memory.cpp)
+    target_include_directories(poly_save_extra_only_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                                 ${_strata_gpu_include_directories})
+    target_link_libraries(poly_save_extra_only_test PRIVATE strata_poly_kernels strata_poly_mmq ${_strata_poly_upstream_lib}
+                                                            strata_spec strata_quant ${_strata_gpu_blas_target}
+                                                            ${_strata_gpu_runtime_target} ${_strata_poly_driver}
+                                                            Threads::Threads)
+    _strata_poly_attach_stack(poly_save_extra_only_test)
+    add_test(NAME poly_save_extra_only_test COMMAND poly_save_extra_only_test)
+    set_tests_properties(poly_save_extra_only_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+
     add_executable(poly_nanbeige_test src/poly/nanbeige_test.cpp src/poly/engine.cpp src/poly/basinkv.cpp
                                       src/poly/expert_card.cpp src/poly/glm5next.cpp
                                       src/poly/qwen35.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp

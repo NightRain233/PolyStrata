@@ -13679,6 +13679,89 @@ void test_swa_live_ring_trim() {
     }
 }
 
+void test_swa_burst_needs_extra() {
+    using strata::poly::swa_burst_needs_extra;
+    constexpr int kIntMin = std::numeric_limits<int>::min();
+    constexpr int kIntMax = std::numeric_limits<int>::max();
+    constexpr int64_t kI64Min = std::numeric_limits<int64_t>::min();
+    constexpr int64_t kI64Max = std::numeric_limits<int64_t>::max();
+
+    // 1. Non-positive t or keep never need extra; non-positive ring conservatively needs extra.
+    check(!swa_burst_needs_extra(100, 0, 16, 8), "swa-burst: t==0 -> false");
+    check(!swa_burst_needs_extra(100, -1, 16, 8), "swa-burst: t<0 -> false");
+    check(!swa_burst_needs_extra(100, kIntMin, 0, 8), "swa-burst: t==INT_MIN -> false");
+    check(!swa_burst_needs_extra(100, 4, 16, 0), "swa-burst: keep==0 -> false");
+    check(!swa_burst_needs_extra(100, 4, 0, -3), "swa-burst: keep<0 -> false");
+    check(swa_burst_needs_extra(0, 1, 0, 1), "swa-burst: ring==0 -> conservative true");
+    check(swa_burst_needs_extra(10, 4, -8, 4), "swa-burst: ring<0 -> conservative true");
+
+    // 2. Unwrapped ring boundary: pos + t <= ring is disjoint.
+    check(!swa_burst_needs_extra(0, 8, 8, 8), "swa-burst: pos=0, t==ring -> false");
+    check(swa_burst_needs_extra(1, 8, 8, 8), "swa-burst: pos=1, t==ring -> wraps onto active slot 0");
+    check(!swa_burst_needs_extra(10, 6, 16, 16), "swa-burst: pos+t==ring -> false");
+    check(swa_burst_needs_extra(11, 6, 16, 16), "swa-burst: pos+t==ring+1, zero slack -> true");
+
+    // 3. Exact slack boundary: t <= ring - keep vs t == ring - keep + 1.
+    check(!swa_burst_needs_extra(100, 7, 20, 12), "swa-burst: wrapped, t < slack -> false");
+    check(!swa_burst_needs_extra(100, 8, 20, 12), "swa-burst: wrapped, t == slack -> false");
+    check(swa_burst_needs_extra(100, 9, 20, 12), "swa-burst: wrapped, t == slack + 1 -> true");
+    check(!swa_burst_needs_extra(11, 9, 20, 12), "swa-burst: unwrapped overrides t > slack -> false");
+    check(swa_burst_needs_extra(12, 9, 20, 12), "swa-burst: first wrap with t > slack -> true");
+    check(!swa_burst_needs_extra(5, 3, 8, 10), "swa-burst: keep > ring, unwrapped -> false");
+    check(swa_burst_needs_extra(5, 4, 8, 10), "swa-burst: keep > ring, wrapped -> true");
+
+    // 4. Overflow and negative pos guards.
+    check(!swa_burst_needs_extra(kI64Max, 1, 16, 8), "swa-burst: INT64_MAX pos with slack -> false");
+    check(swa_burst_needs_extra(kI64Max, 9, 16, 8), "swa-burst: INT64_MAX pos exceeding slack -> true");
+    check(swa_burst_needs_extra(kI64Max - 2, 4, 16, 16), "swa-burst: INT64_MAX-2 pos zero slack -> true");
+    check(swa_burst_needs_extra(-1, 1, 16, 16), "swa-burst: negative pos not treated as unwrapped");
+    check(!swa_burst_needs_extra(-1, 4, 16, 8), "swa-burst: negative pos still disjoint when t <= slack");
+    check(swa_burst_needs_extra(kI64Min, 4, 16, 16), "swa-burst: INT64_MIN pos zero slack -> true");
+    check(!swa_burst_needs_extra(kI64Max, 1, kIntMax, 1), "swa-burst: INT_MAX ring large slack -> false");
+    check(swa_burst_needs_extra(1, 1, 1, kIntMax), "swa-burst: ring=1, keep=INT_MAX -> true without 32-bit overflow");
+
+    // 5. Brute-force slot-set overlap oracle across (ring, keep, t, pos).
+    const int rings[] = {1, 2, 3, 4, 7, 8, 12, 16};
+    const int keeps[] = {1, 2, 3, 4, 7, 8, 12, 16};
+    const int ts[] = {1, 2, 3, 4, 5, 8, 9, 17};
+    bool oracle_ok = true;
+    for (int ring : rings) {
+        for (int keep : keeps) {
+            for (int t : ts) {
+                for (int64_t pos = 0; pos <= (int64_t) ring * 2 + 3; ++pos) {
+                    std::vector<uint8_t> active((size_t) ring, 0);
+                    const int64_t lo = std::max<int64_t>(0, pos - keep);
+                    for (int64_t a = lo; a < pos; ++a) active[(size_t) (a % ring)] = 1;
+                    bool overlap = false;
+                    for (int64_t w = pos; w < pos + t; ++w) {
+                        if (active[(size_t) (w % ring)]) {
+                            overlap = true;
+                            break;
+                        }
+                    }
+                    const bool got = swa_burst_needs_extra(pos, t, ring, keep);
+                    if (pos > 0) {
+                        if (got != overlap) {
+                            oracle_ok = false;
+                            break;
+                        }
+                    } else {
+                        // pos == 0 has an empty active window: helper must be false for t <= ring and never unsafe.
+                        if (overlap || (t <= ring && got)) {
+                            oracle_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if (!oracle_ok) break;
+            }
+            if (!oracle_ok) break;
+        }
+        if (!oracle_ok) break;
+    }
+    check(oracle_ok, "swa-burst: brute-force slot-set overlap oracle matched all (ring, keep, t, pos)");
+}
+
 int main() {
     spill();
     spill_read_pin_releases_heap();
@@ -13745,6 +13828,7 @@ int main() {
     test_stateless_kv_prefix_trim();
     evict_for_kv_growth_cases();
     test_swa_live_ring_trim();
+    test_swa_burst_needs_extra();
     std::printf("conversations_test: %d checks passed\n", checks);
     return 0;
 }

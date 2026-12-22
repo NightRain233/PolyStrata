@@ -1497,7 +1497,19 @@ protected:
     /// What a sequence has beside its recurrent state and its rows, in bytes: it is saved and brought back with
     /// the state (save_state(), load_state()).  load_extra() gets the position the state is for.
     virtual size_t extra_bytes() const { return 0; }
-    virtual void save_extra_only(uint8_t* dst) { (void) dst; }
+    virtual void save_extra_only(uint8_t* dst) {
+        (void) dst;
+        if (extra_bytes() > 0) {
+            throw std::logic_error(
+                "save_extra_only: architecture reports extra_bytes() > 0 without overriding save_extra_only()");
+        }
+    }
+    /// Whether a non-RO `burst_window(tokens, t)` at `pos_` may overwrite any extra_bytes() slot needed on rollback
+    /// (or needs `restore_extra_only()` side effects on rollback). Conservative default: true when `extra_bytes() > 0`.
+    virtual bool burst_needs_extra(int t) const {
+        (void) t;
+        return extra_bytes() > 0;
+    }
     virtual void load_extra(const uint8_t* src, int64_t pos) { (void) src, (void) pos; }
     virtual void restore_extra_only(const uint8_t* src, int64_t pos) { load_extra(src, pos); }
     virtual void on_burst_rollback() {}
@@ -2918,6 +2930,7 @@ protected:
     friend struct ColdLutTestAccess;
     friend struct MetalElasticReserveTestAccess;
     friend struct Spark25TestAccess;
+    friend struct SaveExtraOnlyTestAccess;
     bool next_read_ = false;                      ///< a read whose layers' last calls may copy the next one's experts
     uint8_t* next_pin_[2] = {nullptr, nullptr};   ///< the gathered experts, as the staging buffer lays them out
     size_t next_pin_bytes_ = 0;

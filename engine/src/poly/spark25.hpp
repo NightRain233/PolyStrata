@@ -43,6 +43,7 @@ protected:
     size_t extra_bytes() const override;
     void save_layer(int il, int64_t pos, uint8_t* dst) override;
     void save_extra_only(uint8_t* dst) override;
+    bool burst_needs_extra(int t) const override;
     void restore_extra_only(const uint8_t* src, int64_t pos) override;
     void load_extra(const uint8_t* src, int64_t pos) override;
     void on_reset() override;
@@ -56,6 +57,7 @@ protected:
 
 private:
     friend struct Spark25TestAccess;
+    friend struct SaveExtraOnlyTestAccess;
 
     struct Block {
         bool swa = false;   ///< sliding-window layer: compact ring buffer + SWA RoPE parameters

@@ -45,6 +45,8 @@ protected:
     size_t recurrent_floats() const override;
     void save_layer(int il, int64_t pos, uint8_t* dst) override;
     size_t extra_bytes() const override;
+    void save_extra_only(uint8_t* dst) override;
+    bool burst_needs_extra(int t) const override;
     void load_extra(const uint8_t* src, int64_t pos) override;
     void alloc_caches() override;
     void assign_scratch() override;
@@ -115,6 +117,8 @@ protected:
     void moe_shared(const Layer& L, int il, int n) override;
 
 private:
+    friend struct SaveExtraOnlyTestAccess;
+
     static constexpr int kCtrl = 4;     ///< a looped layer's controllers: Q, K, V and the FFN
     static constexpr int kBlocks = 4;   ///< the most residual streams before the current one
 
@@ -346,6 +350,7 @@ private:
     float* home_[kBlocks + 2] = {};   ///< bl_, bank_ and bank_out_ in the scratch, where carry_at(nullptr) puts them
     float* ds_home_ = nullptr;         ///< ds_tap_ in the scratch, likewise
     static constexpr int kDsTaps = 4;  ///< ds_tap_'s blocks of rows_ rows: three layer runs' inputs, the final state
+    void save_slot_swa(const Slot& s, int64_t pos, uint8_t* dst);
     void save_slots(int il, int pass, int64_t pos, uint8_t* dst);
     float* in_[3] = {};
     float* xin_[3] = {};

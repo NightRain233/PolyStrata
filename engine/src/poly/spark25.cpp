@@ -387,6 +387,10 @@ void Spark25::save_extra_only(uint8_t* dst) {
     ck(cudaStreamSynchronize(cs(st_)), "save state");
 }
 
+bool Spark25::burst_needs_extra(int t) const {
+    return extra_bytes() > 0 && swa_burst_needs_extra(pos_, t, ring_, keep_);
+}
+
 int64_t Spark25::live_trim_floor() const {
     int64_t local = INT64_MAX;
     if (state_n_ == 0 && !draft_) {

@@ -44,6 +44,7 @@ protected:
     void save_layer(int il, int64_t pos, uint8_t* dst) override;
     void load_extra(const uint8_t* src, int64_t pos) override;
     void save_extra_only(uint8_t* dst) override;
+    bool burst_needs_extra(int t) const override;
     void restore_extra_only(const uint8_t* src, int64_t pos) override;
     void on_reset() override;
     void on_copy_seq(int from, int to) override;
@@ -52,6 +53,8 @@ protected:
     bool batch_heads() const override { return true; }
 
 private:
+    friend struct SaveExtraOnlyTestAccess;
+
     /// A layer's weights beside the ones every architecture has (Layer), and its caches.
     struct Block {
         bool swa = false;   ///< attends a sliding window; its caches are rings and it turns its queries and keys

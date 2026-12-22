@@ -3,6 +3,7 @@
 
 #include "mmq.hpp"
 #include "runtime.hpp"
+#include "swa_ring_watermark.hpp"
 #include "strata/poly/kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 
@@ -335,34 +336,59 @@ size_t Glm5Next::extra_bytes() const { return (size_t) n_dsa_ * (kpool_ - 1) * 2
 
 void Glm5Next::load_extra(const uint8_t* src, int64_t pos) {
     const size_t row = size_t(2) * idx_dim_ * sizeof(float);
+    bool copied = false;
     for (const Block& B : blocks_) {
         if (!B.dsa) continue;
-        for (int64_t p = pos - pos % kpool_; p < pos; ++p)
-            ck(cudaMemcpy(B.ring + (size_t) (p % ring_) * 2 * idx_dim_, src + (size_t) (p % kpool_) * row, row,
-                          cudaMemcpyHostToDevice),
-               "load state");
+        if (B.ring && ring_ > 0 && kpool_ > 1)
+            for (int64_t p = pos - pos % kpool_; p < pos; ++p) {
+                h2d(B.ring + (size_t) (p % ring_) * 2 * idx_dim_, src + (size_t) (p % kpool_) * row, row);
+                copied = true;
+            }
         src += (size_t) (kpool_ - 1) * row;
     }
+    if (copied) sync_st("load state");
+}
+
+void Glm5Next::save_block_extra(const Block& B, int64_t pos, uint8_t* dst) {
+    const size_t row = size_t(2) * idx_dim_ * sizeof(float), part = (size_t) (kpool_ - 1) * row;
+    std::memset(dst, 0, part);
+    if (!B.ring || ring_ <= 0 || kpool_ <= 1) return;
+    for (int64_t p = pos - pos % kpool_; p < pos; ++p)
+        ck(cudaMemcpyAsync(dst + (size_t) (p % kpool_) * row, B.ring + (size_t) (p % ring_) * 2 * idx_dim_, row,
+                           cudaMemcpyDeviceToHost, cs(st_)),
+           "save state");
 }
 
 // A recurrent layer's convolution and delta-rule state lie one behind the other in state_ (alloc_caches()).
 void Glm5Next::save_layer(int il, int64_t pos, uint8_t* dst) {
     const Block& B = blocks_[(size_t) il];
     if (B.dsa) {
-        const size_t row = size_t(2) * idx_dim_ * sizeof(float), part = (size_t) (kpool_ - 1) * row;
+        const size_t part = (size_t) (kpool_ - 1) * 2 * idx_dim_ * sizeof(float);
         dst += state_n_ * sizeof(float);
         for (int j = 0; j < il; ++j) dst += blocks_[(size_t) j].dsa ? part : 0;
-        std::memset(dst, 0, part);
-        for (int64_t p = pos - pos % kpool_; p < pos; ++p)
-            ck(cudaMemcpyAsync(dst + (size_t) (p % kpool_) * row, B.ring + (size_t) (p % ring_) * 2 * idx_dim_, row,
-                               cudaMemcpyDeviceToHost, cs(st_)),
-               "save state");
+        save_block_extra(B, pos, dst);
         return;
     }
     const size_t n = size_t(3) * d_inner_ * (kConv - 1) + size_t(n_head_) * kda_dim_ * kda_dim_;
     ck(cudaMemcpyAsync(dst + (size_t) (B.conv - state_) * sizeof(float), B.conv, n * sizeof(float),
                        cudaMemcpyDeviceToHost, cs(st_)),
        "save state");
+}
+
+void Glm5Next::save_extra_only(uint8_t* dst) {
+    if (!dst || extra_bytes() == 0) return;
+    const size_t part = (size_t) (kpool_ - 1) * 2 * idx_dim_ * sizeof(float);
+    for (const Block& B : blocks_) {
+        if (!B.dsa) continue;
+        save_block_extra(B, pos_, dst);
+        dst += part;
+    }
+    ck(cudaStreamSynchronize(cs(st_)), "save state");
+}
+
+bool Glm5Next::burst_needs_extra(int t) const {
+    if (extra_bytes() == 0 || t <= 0) return false;
+    return swa_burst_needs_extra(pos_, t, ring_, kpool_ - 1);
 }
 
 // A row: the latent the attention reads, and room for a pool's key, which the row that ends the pool has.

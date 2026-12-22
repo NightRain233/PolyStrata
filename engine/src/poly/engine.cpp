@@ -29069,24 +29069,31 @@ void Engine::burst_window(const int32_t* tokens, int t, bool picks,
     if (!use_ro_burst && rec_n_ > 0 && (!snap_ || snap_alloc_bytes_ < rec_n_ * snap_elem_bytes())) {
         throw std::logic_error("burst_window: snap_ buffer too small for recurrent state backup");
     }
-    burst_tok_.assign(tokens, tokens + t);
-    burst_n_ = t;
-    burst_ro_verify_ = use_ro_burst;
+    burst_n_ = 0;
+    burst_ro_verify_ = false;
     if (use_ro_burst) {
         burst_extra_.clear();
-        ro_verify_ = true;
     } else {
         if (rec_n_ > 0) {
             save_snap(snap_, state_, rec_n_);
         }
         const size_t eb = extra_bytes();
-        if (eb > 0) {
+        if (eb > 0 && burst_needs_extra(t)) {
             burst_extra_.resize(eb);
-            save_extra_only(burst_extra_.data());
+            try {
+                save_extra_only(burst_extra_.data());
+            } catch (...) {
+                burst_extra_.clear();
+                throw;
+            }
         } else {
             burst_extra_.clear();
         }
     }
+    burst_tok_.assign(tokens, tokens + t);
+    burst_n_ = t;
+    burst_ro_verify_ = use_ro_burst;
+    ro_verify_ = use_ro_burst;
 
     snap_bits_ = 0;
     try {
