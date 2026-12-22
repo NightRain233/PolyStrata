@@ -13762,6 +13762,53 @@ void test_swa_burst_needs_extra() {
     check(oracle_ok, "swa-burst: brute-force slot-set overlap oracle matched all (ring, keep, t, pos)");
 }
 
+void drop_auto_prefix_at_cases() {
+    namespace fs = std::filesystem;
+    CacheOptions o = options(0, 0);
+    o.auto_prefix_mib = 16;
+    o.auto_prefix_slots = 4;
+    o.auto_prefix_min = 256;
+    Chat c(o);
+
+    const std::vector<int32_t> sys1 = text(7101, 512);
+    const std::vector<int32_t> sys2 = text(7102, 512);
+    std::vector<int32_t> p1 = sys1 + text(7103, 96);
+    std::vector<int32_t> p2 = sys2 + text(7104, 96);
+
+    check(c.ask(p1, 1, 550, 512, true) == 0, "drop_auto_prefix_at: capture sys1");
+    check(c.ask(p2, 1, 550, 512, true) == 0, "drop_auto_prefix_at: capture sys2");
+    check(c.kept.auto_prefix_count() == 2, "drop_auto_prefix_at: two auto prefixes captured");
+
+    // Attach a real temporary file to sys1 to verify disk cleanup alongside RAM eviction.
+    const fs::path tmp_file = fs::temp_directory_path() / "polystrata_drop_auto_prefix_test.bin";
+    {
+        std::ofstream out(tmp_file, std::ios::binary | std::ios::trunc);
+        out << "poisoned-prefix";
+    }
+    const auto u8 = tmp_file.u8string();
+    const std::string tmp_utf8(reinterpret_cast<const char*>(u8.data()), u8.size());
+    check(fs::exists(tmp_file), "drop_auto_prefix_at: temp disk prefix file created");
+    check(c.kept.attach_auto_prefix_disk_path(512, p1, tmp_utf8), "drop_auto_prefix_at: attach disk path to sys1");
+
+    // Drop cur_ so max_reach queries auto_prefixes_ only.
+    c.kept.drop();
+    check(c.kept.max_reach(sys1 + text(7105, 40)) == 512, "drop_auto_prefix_at: sys1 reachable before drop");
+    check(c.kept.max_reach(sys2 + text(7106, 40)) == 512, "drop_auto_prefix_at: sys2 reachable before drop");
+
+    // Non-matching length or invalid length returns false and removes nothing.
+    check(!c.kept.drop_auto_prefix_at(p1, 0), "drop_auto_prefix_at: rejects at=0");
+    check(!c.kept.drop_auto_prefix_at(p1, 400), "drop_auto_prefix_at: non-matching length returns false");
+    check(c.kept.auto_prefix_count() == 2, "drop_auto_prefix_at: non-matching drop keeps both entries");
+
+    // Exact drop removes sys1 from RAM and deletes its disk file while keeping sys2 intact.
+    check(c.kept.drop_auto_prefix_at(p1, 512), "drop_auto_prefix_at: removes matching sys1 entry");
+    check(c.kept.auto_prefix_count() == 1, "drop_auto_prefix_at: count decremented to 1");
+    check(!fs::exists(tmp_file), "drop_auto_prefix_at: deleted attached disk prefix file");
+    check(c.kept.max_reach(sys1 + text(7105, 40)) == 0, "drop_auto_prefix_at: sys1 no longer reachable");
+    check(c.kept.max_reach(sys2 + text(7106, 40)) == 512, "drop_auto_prefix_at: unrelated sys2 preserved");
+    check(!c.kept.drop_auto_prefix_at(p1, 512), "drop_auto_prefix_at: second drop is idempotent no-op");
+}
+
 int main() {
     spill();
     spill_read_pin_releases_heap();
@@ -13829,6 +13876,7 @@ int main() {
     evict_for_kv_growth_cases();
     test_swa_live_ring_trim();
     test_swa_burst_needs_extra();
+    drop_auto_prefix_at_cases();
     std::printf("conversations_test: %d checks passed\n", checks);
     return 0;
 }

@@ -3837,9 +3837,9 @@ int serve(Session& ss) {
             }
         }
     };
-    const auto end_slot = [&](size_t b) {
+    const auto end_slot = [&](size_t b, const char* fin = "length") {
         Slot& sl = slots[b];
-        if (sl.active) emit_bdone(b, sl, "length");
+        if (sl.active) emit_bdone(b, sl, fin);
         sl = Slot{};
         if (solo_df2.slot == (int) b) solo_df2.prefetched = false;
         try {
@@ -3931,7 +3931,12 @@ int serve(Session& ss) {
                 struct RestoreBound {
                     strata::poly::Engine& e;
                     ~RestoreBound() {
-                        try { e.bind(0); } catch (...) {}
+                        try {
+                            e.bind(0);
+                        } catch (...) {
+                            e.abandon_pending();
+                            try { e.bind(0); } catch (...) {}
+                        }
                     }
                 } restore_bound{engine};
                 engine.bind(seq);
@@ -4213,9 +4218,18 @@ int serve(Session& ss) {
                     std::fflush(stdout);
                     maybe_emit_cache();
                     return true;
+                } catch (const strata::poly::NonFiniteLogitsError& e) {
+                    flush_solo_df2_decode_window(true);
+                    std::fprintf(stderr, "strata-poly: batch-df2: %s; ending slot %zu (nonfinite)\n", e.what(), b);
+                    engine.abandon_pending();
+                    end_slot(b, "nonfinite");
+                    std::fflush(stdout);
+                    maybe_emit_cache();
+                    return true;
                 } catch (const std::exception& e) {
                     flush_solo_df2_decode_window(true);
                     if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
+                    engine.abandon_pending();
                     std::fprintf(stderr, "strata-poly: batch-df2: %s\n", e.what());
                     std::printf("ERR %s\n", e.what());
                     std::fflush(stdout);
@@ -4324,11 +4338,13 @@ int serve(Session& ss) {
                     std::vector<int32_t> out_toks(which.size() * (size_t) kMaxEmit, -1);
                     std::vector<int> out_cnt(which.size(), 0);
                     std::vector<int> out_acc(which.size(), 0);
+                    std::vector<uint8_t> slot_nonfinite(which.size(), 0);
                     std::exception_ptr pick_err;
                     std::mutex pick_err_mu;
                     engine.on_threads((int) which.size(), [&](int i) {
+                        Slot& sl = slots[which[(size_t) i]];
+                        const size_t held0 = sl.held.size();
                         try {
-                            Slot& sl = slots[which[(size_t) i]];
                             Sampler& sp = samplers[which[(size_t) i]];
                             const int r0 = row_of[(size_t) i];
                             const int nd = multi_n_drafts[(size_t) i];
@@ -4390,7 +4406,15 @@ int serve(Session& ss) {
                             for (int p = 0; p < pushed; ++p) sl.held.pop_back();
                             out_cnt[(size_t) i] = cnt;
                             out_acc[(size_t) i] = acc;
+                        } catch (const strata::poly::NonFiniteLogitsError& e) {
+                            sl.held.resize(held0);
+                            slot_nonfinite[(size_t) i] = 1;
+                            out_cnt[(size_t) i] = 0;
+                            out_acc[(size_t) i] = 0;
+                            std::fprintf(stderr, "strata-poly: batch-df2: slot %zu: %s; ending slot (nonfinite)\n",
+                                         which[(size_t) i], e.what());
                         } catch (...) {
+                            sl.held.resize(held0);
                             std::lock_guard<std::mutex> lk(pick_err_mu);
                             if (!pick_err) pick_err = std::current_exception();
                         }
@@ -4412,6 +4436,10 @@ int serve(Session& ss) {
                         return false;
                     }
                     for (size_t i = 0; i < which.size(); ++i) {
+                        if (slot_nonfinite[i]) {
+                            kept[i] = 1;
+                            continue;
+                        }
                         Slot& sl = slots[which[i]];
                         sl.drafts_off += (uint64_t) multi_n_drafts[i];
                         const auto emit = [&](int32_t t) {
@@ -4447,6 +4475,7 @@ int serve(Session& ss) {
                         ++bdec_steps;
                         bdec_slots_max = std::max(bdec_slots_max, (int) which.size());
                         for (size_t i = 0; i < which.size(); ++i) {
+                            if (slot_nonfinite[i]) continue;
                             bdec_tokens += kept[i];
                             bdec_drafts_off += (uint64_t) multi_n_drafts[i];
                             bdec_drafts_acc += (uint64_t) out_acc[i];
@@ -4461,6 +4490,9 @@ int serve(Session& ss) {
                         std::printf("ERR %s\n", e.what());
                         std::fflush(stdout);
                         return false;
+                    }
+                    for (size_t i = 0; i < which.size(); ++i) {
+                        if (slot_nonfinite[i]) end_slot(which[i], "nonfinite");
                     }
                     drain_lost(seq0_busy);
                     if (ss.trace_events) flush_batch_decode_window(!writing());
@@ -4668,11 +4700,13 @@ int serve(Session& ss) {
                     const char* fin = nullptr;
                 };
                 std::array<VerifyRes, strata::poly::DFlash2Drafter::kMaxBatchSlots> vres{};
+                std::vector<uint8_t> slot_nonfinite((size_t) n_act, 0);
                 std::exception_ptr pick_err_df2;
                 std::mutex pick_err_mu_df2;
                 auto verify_one = [&](int i) {
+                    Slot& sl = slots[which[(size_t) i]];
+                    const size_t held0 = sl.held.size();
                     try {
-                        Slot& sl = slots[which[(size_t) i]];
                         Sampler& sp = samplers[which[(size_t) i]];
                         VerifyRes& vr = vres[(size_t) i];
                         const int row0 = b_first[(size_t) i];
@@ -4749,7 +4783,14 @@ int serve(Session& ss) {
                         sl.drafts_off += eff_w;
                         sl.drafts_acc += right;
                         sl.df2_draft_n = 0;
+                    } catch (const strata::poly::NonFiniteLogitsError& e) {
+                        sl.held.resize(held0);
+                        slot_nonfinite[(size_t) i] = 1;
+                        vres[(size_t) i] = VerifyRes{};
+                        std::fprintf(stderr, "strata-poly: batch-df2: slot %zu: %s; ending slot (nonfinite)\n",
+                                     which[(size_t) i], e.what());
                     } catch (...) {
+                        sl.held.resize(held0);
                         std::lock_guard<std::mutex> lk(pick_err_mu_df2);
                         if (!pick_err_df2) pick_err_df2 = std::current_exception();
                     }
@@ -4777,6 +4818,10 @@ int serve(Session& ss) {
                 }
 
                 for (int i = 0; i < n_act; ++i) {
+                    if (slot_nonfinite[(size_t) i]) {
+                        b_kept[(size_t) i] = 1;
+                        continue;
+                    }
                     const size_t b = which[(size_t) i];
                     Slot& sl = slots[b];
                     const VerifyRes& vr = vres[(size_t) i];
@@ -4794,6 +4839,7 @@ int serve(Session& ss) {
                     ++bdec_steps;
                     bdec_slots_max = std::max(bdec_slots_max, n_act);
                     for (int i = 0; i < n_act; ++i) {
+                        if (slot_nonfinite[(size_t) i]) continue;
                         bdec_tokens += vres[(size_t) i].n_toks;
                         bdec_drafts_off += b_eff_w[(size_t) i];
                         bdec_drafts_acc += vres[(size_t) i].acc;
@@ -4819,6 +4865,9 @@ int serve(Session& ss) {
                     std::printf("ERR %s\n", e.what());
                     std::fflush(stdout);
                     return false;
+                }
+                for (int i = 0; i < n_act; ++i) {
+                    if (slot_nonfinite[(size_t) i]) end_slot(which[(size_t) i], "nonfinite");
                 }
 
                 // Post-step batched DFlash2 context update + draft for all continuing active slots.
@@ -5022,11 +5071,13 @@ int serve(Session& ss) {
         // the CPU's threads take a slot each, where one thread took 1.1 ms of a 16-slot step.  A guess that is what
         // was picked has been through the model already, so the token after it is picked too, unless the answer ends
         // with the first; the token an answer ends with is shown and never fed, as without guesses.
+        std::vector<uint8_t> slot_nonfinite(which.size(), 0);
         std::exception_ptr pick_err;
         std::mutex pick_err_mu;
         engine.on_threads((int) which.size(), [&](int i) {
+            Slot& sl = slots[which[(size_t) i]];
+            const size_t held0 = sl.held.size();
             try {
-                Slot& sl = slots[which[(size_t) i]];
                 Sampler& sp = samplers[which[(size_t) i]];
                 const auto pick_and_accept = [&](int row) -> int32_t {
                     int32_t forced = -1;
@@ -5076,12 +5127,21 @@ int serve(Session& ss) {
                 const int32_t t2 = pick_and_accept(row_of[(size_t) i] + 1);
                 picked[2 * (size_t) i + 1] = t2;
                 sl.held.pop_back();
+            } catch (const strata::poly::NonFiniteLogitsError& e) {
+                sl.held.resize(held0);
+                slot_nonfinite[(size_t) i] = 1;
+                picked[2 * (size_t) i] = -1;
+                picked[2 * (size_t) i + 1] = -1;
+                std::fprintf(stderr, "strata-poly: batch: slot %zu: %s; ending slot (nonfinite)\n",
+                             which[(size_t) i], e.what());
             } catch (...) {
+                sl.held.resize(held0);
                 std::lock_guard<std::mutex> lk(pick_err_mu);
                 if (!pick_err) pick_err = std::current_exception();
             }
         });
         if (pick_err) {
+            engine.abandon_pending();
             flush_batch_decode_window(true);
             try {
                 std::rethrow_exception(pick_err);
@@ -5097,6 +5157,10 @@ int serve(Session& ss) {
             return false;
         }
         for (size_t i = 0; i < which.size(); ++i) {
+            if (slot_nonfinite[i]) {
+                kept[i] = 1;
+                continue;
+            }
             Slot& sl = slots[which[i]];
             if (guessing && guess[i] >= 0) {
                 ++sl.drafts_off;
@@ -5129,6 +5193,7 @@ int serve(Session& ss) {
             ++bdec_steps;
             bdec_slots_max = std::max(bdec_slots_max, (int) which.size());
             for (size_t i = 0; i < which.size(); ++i) {
+                if (slot_nonfinite[i]) continue;
                 bdec_tokens += kept[i];   // one BT, and a second when the slot's guess let it go on
                 if (guessing && guess[i] >= 0) {
                     ++bdec_drafts_off;
@@ -5158,6 +5223,9 @@ int serve(Session& ss) {
                 std::fflush(stdout);
                 return false;
             }
+        }
+        for (size_t i = 0; i < which.size(); ++i) {
+            if (slot_nonfinite[i]) end_slot(which[i], "nonfinite");
         }
         drain_lost(seq0_busy);   // the step's own commits that lost a block (its readback finished them)
         if (ss.trace_events) flush_batch_decode_window(!writing());
@@ -6143,6 +6211,8 @@ int serve(Session& ss) {
                            pictures.at.empty();
         int64_t resumed_yielded_unread = 0;
         size_t yielded_slot = slots.size();
+        std::vector<int64_t> new_auto_prefix_ats;
+        int64_t produced_so_far = 0;
         try {
             if (ahead) {
                 r.resume = n;
@@ -6228,6 +6298,7 @@ int serve(Session& ss) {
                                 Conversations<Engine>::Restored::ok) {
                                 return false;
                             }
+                            if (captured_new && !explicit_pin_hit) new_auto_prefix_ats.push_back(at);
                             if (!explicit_pin_hit && !ss.shared_prefix_dir.empty()) {
                                 if (captured_new || existing_disk.empty()) {
                                     save_shared_prefix_file(ss, at, ids);
@@ -6275,6 +6346,7 @@ int serve(Session& ss) {
                     ids, pictures, pad, turn_at, max_new, s, lines.stop,
                     [&](int32_t t) {
                         first = t;
+                        ++produced_so_far;
                         std::printf("T %d\n", (int) t);
                     },
                     [&](int64_t at, int64_t total, double ms, bool first) {
@@ -6329,6 +6401,71 @@ int serve(Session& ss) {
             } else if (yielded_slot < slots.size()) {
                 slots[yielded_slot].yielded_unread = 0;
             }
+        } catch (const strata::poly::NonFiniteLogitsError& e) {
+            pictures.release_views();
+            if (failed) return 1;
+            std::fprintf(stderr, "strata-poly: %s; dropping request state (nonfinite)\n", e.what());
+            seq0_lost = false;
+            ss.kept.drop();
+            if (!new_auto_prefix_ats.empty()) {
+                ss.shared_prefix_writer.flush();
+                ss.drain_completed_prefix_saves();
+                for (int64_t pat : new_auto_prefix_ats) ss.kept.drop_auto_prefix_at(ids, pat);
+            }
+            engine.abandon_pending();
+            if (ahead && admit >= 0 && (size_t) admit < slots.size()) {
+                slots[(size_t) admit] = Slot{};
+                try {
+                    engine.bind(admit + 1);
+                    engine.reset();
+                } catch (const std::exception& ce) {
+                    if (is_fatal_gpu_exception(ce)) exit_poly_fatal_gpu(ce.what());
+                }
+            }
+            try { engine.end_read(/*allow_refill=*/false); } catch (const std::exception& ce) {
+                if (is_fatal_gpu_exception(ce)) exit_poly_fatal_gpu(ce.what());
+            }
+            try {
+                engine.bind(0);
+                engine.reset();
+            } catch (const std::exception& ce) {
+                if (is_fatal_gpu_exception(ce)) exit_poly_fatal_gpu(ce.what());
+            }
+            ss.sync_policy_all_cached();
+            const strata::poly::Stats& now = engine.stats();
+            const long long hits = now.gpu_experts - before.gpu_experts;
+            const long long misses = now.cpu_experts - before.cpu_experts;
+            const int64_t nf_produced = std::max<int64_t>(r.produced, produced_so_far);
+            const int64_t nf_resume = std::max<int64_t>(r.resume, resume);
+            const int64_t nf_read = std::max<int64_t>(r.read, std::max<int64_t>(0, n - nf_resume));
+            if (ss.trace_events) {
+                char extra[384];
+                std::snprintf(extra, sizeof(extra),
+                              "\"prompt_tokens\":%lld,\"reused\":%lld,\"prompt_read\":%lld,"
+                              "\"prompt_ms\":%.2f,\"generated\":%lld,\"decode_ms\":%.2f,\"finish\":\"nonfinite\","
+                              "\"drafts_offered\":%lld,\"drafts_accepted\":%lld",
+                              (long long) n, (long long) nf_resume, (long long) nf_read, r.prompt_ms,
+                              (long long) nf_produced, r.decode_ms, (long long) r.guessed, (long long) r.guessed_right);
+                emit_ttrace_stats("request_done", unix_ms_now(), r.prompt_ms + r.decode_ms, now, before, extra);
+            }
+            std::printf("DONE %lld %lld %.1f %.1f nonfinite %lld %lld %lld %lld %lld 0 0 0.0 %lld 0\n",
+                        (long long) nf_produced, n, r.prompt_ms, r.decode_ms, (long long) r.guessed_right,
+                        (long long) r.guessed, (long long) nf_resume, hits, hits + misses, (long long) nf_read);
+            if (admit >= 0) {
+                // BGEN control loop in server.py waits for BADM before returning; 0 rejects promotion cleanly.
+                std::printf("BADM %d 0\n", admit);
+                admit = -1;
+                drain_bstop_active();
+            }
+            std::fflush(stdout);
+            try { engine.trim(); } catch (const std::exception& ce) {
+                if (is_fatal_gpu_exception(ce)) exit_poly_fatal_gpu(ce.what());
+            }
+            try { maybe_emit_cache(); } catch (const std::exception& ce) {
+                if (is_fatal_gpu_exception(ce)) exit_poly_fatal_gpu(ce.what());
+            }
+            ss.kept.release();
+            continue;
         } catch (const std::exception& e) {
             if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
             pictures.release_views();
@@ -6336,12 +6473,17 @@ int serve(Session& ss) {
             // --basinkv-pool-mib: other sequences the pool lost blocks of start again too (sequence 0 below)
             if (const auto* bl = dynamic_cast<const strata::poly::BasinKvBlockLost*>(&e)) lost(*bl, true);
             seq0_lost = false;
+            admit = -1;
             // the engine's state is unknown now: the conversation it was reading is lost
             ss.kept.drop();
+            engine.abandon_pending();
             try { engine.end_read(/*allow_refill=*/false); } catch (const std::exception& ce) {
                 if (is_fatal_gpu_exception(ce)) exit_poly_fatal_gpu(ce.what());
             }
-            try { engine.reset(); } catch (const std::exception& ce) {
+            try {
+                engine.bind(0);
+                engine.reset();
+            } catch (const std::exception& ce) {
                 if (is_fatal_gpu_exception(ce)) exit_poly_fatal_gpu(ce.what());
             }
             ss.sync_policy_all_cached();
@@ -6515,17 +6657,30 @@ int serve(Session& ss) {
 
 // The n most likely next tokens with their probabilities, to hold against another engine's on the same prompt.
 void print_top(const float* logits, int n_vocab, int n) {
+    if (!logits || n_vocab <= 0 || n <= 0) return;
     std::vector<int> order((size_t) n_vocab);
     for (int i = 0; i < n_vocab; ++i) order[(size_t) i] = i;
     n = std::min(n, n_vocab);
-    std::partial_sort(order.begin(), order.begin() + n, order.end(),
-                      [logits](int a, int b) { return logits[a] > logits[b]; });
+    auto cmp = [logits](int a, int b) {
+        const float la = logits[a], lb = logits[b];
+        const bool fa = std::isfinite(la), fb = std::isfinite(lb);
+        if (fa != fb) return fa;
+        if (!fa) return a < b;
+        return la != lb ? la > lb : a < b;
+    };
+    std::partial_sort(order.begin(), order.begin() + n, order.end(), cmp);
     const float top = logits[order[0]];
     double sum = 0.0;
-    for (int i = 0; i < n_vocab; ++i) sum += std::exp((double) (logits[i] - top));
+    if (std::isfinite(top)) {
+        for (int i = 0; i < n_vocab; ++i)
+            if (std::isfinite(logits[i])) sum += std::exp((double) (logits[i] - top));
+    }
     std::fprintf(stderr, "top");
-    for (int i = 0; i < n; ++i)
-        std::fprintf(stderr, " %d:%.6g", order[(size_t) i], std::exp((double) (logits[order[(size_t) i]] - top)) / sum);
+    for (int i = 0; i < n; ++i) {
+        const float v = logits[order[(size_t) i]];
+        const double prob = (sum > 0.0 && std::isfinite(v)) ? std::exp((double) (v - top)) / sum : 0.0;
+        std::fprintf(stderr, " %d:%.6g", order[(size_t) i], prob);
+    }
     std::fprintf(stderr, "\n");
 }
 

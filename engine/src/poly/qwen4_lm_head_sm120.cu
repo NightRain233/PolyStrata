@@ -1257,8 +1257,10 @@ __global__ void vhead_extract_likeliest_kernel(const unsigned long long* __restr
     const int t = (int) threadIdx.x;
     if (t < T) {
         const unsigned long long packed = d_best[t];
-        out_picks[t].token = (packed != 0ull) ? (int32_t) (0xFFFFFFFFu - (uint32_t) (packed & 0xFFFFFFFFull)) : 0;
-        out_picks[t].prob = 1.0f;
+        const bool valid =
+            (packed != 0ull) && isfinite(ordered_to_float((int32_t) ((uint32_t) (packed >> 32) ^ 0x80000000u)));
+        out_picks[t].token = valid ? (int32_t) (0xFFFFFFFFu - (uint32_t) (packed & 0xFFFFFFFFull)) : 0;
+        out_picks[t].prob = valid ? 1.0f : 0.0f;
     }
 }
 

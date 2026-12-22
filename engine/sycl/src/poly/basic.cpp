@@ -488,7 +488,7 @@ void likeliest_rows(const float* logits, int n, int rows, Likeliest* out, void* 
             for (int i = c.tx(); i < n; i += c.dx()) {
                 const float v = x[i];
                 if (v == m) best = sycl::min(best, i);
-                if (v > m - 20.0f) sum += sycl::exp(v - m);
+                if (v - m > -20.0f) sum += sycl::exp(v - m);
             }
             for (int o = WARP / 2; o > 0; o >>= 1) best = sycl::min(best, shfl_xor(best, o));
             if ((c.tx() & 31) == 0) first[c.tx() >> 5] = best;

@@ -175,6 +175,10 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(think_budget_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
   target_link_libraries(think_budget_test PRIVATE Threads::Threads)
   add_test(NAME think_budget_test COMMAND think_budget_test)
+  add_executable(sampler_guard_test src/poly/sampler_guard_test.cpp)
+  target_include_directories(sampler_guard_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+  target_link_libraries(sampler_guard_test PRIVATE Threads::Threads)
+  add_test(NAME sampler_guard_test COMMAND sampler_guard_test)
 endif()
 
 # Shared prepared-input GDN recurrence on the tensor cores (gdn_mma_tiles.cuh has the tiles it takes from llama.cpp's
@@ -1074,6 +1078,24 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     _strata_poly_attach_stack(poly_qwen35_dense_test)
     add_test(NAME poly_qwen35_dense_test COMMAND poly_qwen35_dense_test)
     set_tests_properties(poly_qwen35_dense_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
+    # GPU likeliest()/likeliest_rows() + Engine::picked() non-finite logits guardrail test.
+    add_executable(poly_likeliest_guard_test src/poly/likeliest_guard_test.cpp src/poly/engine.cpp src/poly/basinkv.cpp
+                                             src/poly/expert_card.cpp src/poly/glm5next.cpp
+                                             src/poly/qwen35.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp
+                                             src/poly/lfm2moe.cpp src/poly/flint.cpp src/poly/nanbeige.cpp
+                                             src/poly/kolibri1.cpp src/poly/spark25.cpp src/poly/laguna.cpp src/poly/qwen4.cpp
+                                             src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp src/poly/cpu_experts.cpp
+                                             src/core/conversation_memory.cpp)
+    target_include_directories(poly_likeliest_guard_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                                 ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                                                                 ${_strata_gpu_include_directories})
+    target_link_libraries(poly_likeliest_guard_test PRIVATE strata_poly_kernels strata_poly_mmq ${_strata_poly_upstream_lib} strata_spec strata_quant
+                                                            ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target}
+                                                            ${_strata_poly_driver} Threads::Threads)
+    _strata_poly_attach_stack(poly_likeliest_guard_test)
+    add_test(NAME poly_likeliest_guard_test COMMAND poly_likeliest_guard_test)
+    set_tests_properties(poly_likeliest_guard_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
   endif()
   # --kv int8/int8k's kernels (store_int8 / attend_int8) against ggml's own quantizer and against attend() over the
   # same numbers in fp16.  The reference is ggml-cpu's quantize_row_q8_0_ref, hence the ggml links; under HIP the

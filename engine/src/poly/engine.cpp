@@ -7,6 +7,7 @@
 #include "basinkv.hpp"
 #include "device_pick.hpp"
 #include "q4k_quant.hpp"
+#include "sampler.hpp"
 #include "stage_copy.hpp"
 #include "win_direct_io.hpp"
 #include "vram_kv_fallback.hpp"
@@ -1087,21 +1088,6 @@ void cu_ck(CUresult r, const char* what) {
 }
 
 size_t up_to(size_t n, size_t grain) { return (n + grain - 1) / grain * grain; }
-
-// The largest of n values, as eight maxima side by side: one best-so-far is a chain every compare waits on, and
-// a vocabulary is 150,000 values.
-constexpr int kLanes = 8;
-float largest(const float* x, int n) {
-    float mx[kLanes];
-    std::fill(mx, mx + kLanes, -INFINITY);
-    int i = 0;
-    for (; i + kLanes <= n; i += kLanes)
-        for (int j = 0; j < kLanes; ++j) mx[j] = std::max(mx[j], x[i + j]);
-    float best = -INFINITY;
-    for (int j = 0; j < kLanes; ++j) best = std::max(best, mx[j]);
-    for (; i < n; ++i) best = std::max(best, x[i]);
-    return best;
-}
 
 // The CUDA calls of a card's engine go to its card: a split's engines share the caller's thread (but in read()),
 // and the card is the thread's.  Back to the caller's card at the end.  One engine alone changes nothing.
@@ -26034,7 +26020,16 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
 
 int32_t Engine::picked(int i) const {
     if (next_) return next_->picked(i);   // a layer split: the last card's pick, or its logits
-    return picks_ ? h_picks_[i].token : most_likely(logits_of(i), n_vocab_);
+    if (picks_) {
+        const Likeliest p = h_picks_[i];
+        if (!(p.prob > 0.0f) || !std::isfinite(p.prob)) {
+            record_nonfinite_collapse("gpu_greedy", 1);
+            throw NonFiniteLogitsError("non-finite logits detected on GPU greedy pick (row=" +
+                                       std::to_string(i) + ", prob=" + std::to_string(p.prob) + ")");
+        }
+        return p.token;
+    }
+    return most_likely(logits_of(i), n_vocab_);
 }
 
 const float* Engine::logits_of_picked(int i) const {
@@ -29421,8 +29416,7 @@ int32_t Engine::draft(int32_t token, int i, float* prob) {
 }
 
 int most_likely(const float* logits, int n) {
-    const float* at = std::find(logits, logits + n, largest(logits, n));
-    return at == logits + n ? 0 : (int) (at - logits);
+    return most_likely_guarded(logits, n);
 }
 
 }  // namespace strata::poly

@@ -3584,7 +3584,7 @@ __global__ void likeliest_kernel(const float* __restrict__ x, int n, Likeliest* 
     float sum = 0.0f;
     const auto one = [&](float v, int i) {
         if (v == m) at = min(at, i);
-        if (v > m - 20.0f) sum += expf(v - m);
+        if (v - m > -20.0f) sum += expf(v - m);
     };
 #pragma unroll 4
     for (int i = threadIdx.x; i < n4; i += blockDim.x) {
