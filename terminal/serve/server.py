@@ -914,6 +914,27 @@ def effective_radix_prefix(cfg: dict, args: list[str] | None = None) -> bool:
 _INKLING_Q2_RE = re.compile(r"(?:^|[^a-z0-9])q2(?:[_\-.]|$)", re.IGNORECASE)
 
 
+def _effort_at_or_below_low(val) -> bool:
+    """True when an explicit reasoning_effort is already at or below 'low' (including Inkling 2 numeric <= 0.2)."""
+    if val is None:
+        return False
+    if isinstance(val, bool):
+        return not val
+    if isinstance(val, (int, float)):
+        return val <= 0.2
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if not s:
+            return False
+        if s in ("low", "minimal", "none", "off"):
+            return True
+        try:
+            return float(s) <= 0.2
+        except ValueError:
+            return False
+    return False
+
+
 def inkling_default_effort(model_name: str | None = None, model_path: str | None = None):
     """Default reasoning_effort for Inkling 2 Mini when neither client nor config sets one:
     "low" (0.2) for Q2 quantizations (e.g. UD-Q2_K_XL) and 0.4 for Q3/Q4 and other sizes."""
@@ -11872,6 +11893,7 @@ class Service:
         prompt; with thinking, Service.run writes it once the thinking is over."""
         # `cancel` (#1999): set when the client hangs up; the downloads, the wait for the turn and the encodes stop
         # between pictures and raise ClientGone
+        self.embeddings.recovery_rerender = None
         # Cached tool images are references in browser history, never arbitrary file paths or huge base64 strings.
         for message in messages:
             for part in message.get("content", []) if isinstance(message.get("content"), list) else []:
@@ -12119,6 +12141,21 @@ class Service:
                 )
         if conv_digest:
             self._record_prompt_digest(ids, conv_digest)
+        if ((self.reasoning_loop_recovery is True or self.reasoning_loop_recovery == "recover")
+                and not has_any_images and not truncated and thinking_on):
+            rec_orig_ids = list(ids)
+            if _effort_at_or_below_low(kwargs.get("reasoning_effort")):
+                self.embeddings.recovery_rerender = (rec_orig_ids, "skip")
+            else:
+                rec_messages = list(messages)
+                rec_tools = list(tools) if tools is not None else None
+                rec_kwargs = {**kwargs, "reasoning_effort": "low"}
+
+                def _rerender():
+                    low_ids = self.encode_prompt(rec_messages, rec_tools, rec_kwargs, store=False)
+                    return low_ids if low_ids != rec_orig_ids else None
+
+                self.embeddings.recovery_rerender = (rec_orig_ids, _rerender)
         return ids, thinking_on, max_new
 
     PREFIX_END = "\u0001strata-prefix-end\u0001"          # marks where a message's shared part ends in the rendered prompt
@@ -12803,6 +12840,7 @@ class Service:
         ends): a request can end before its answer starts - its client gone, anything raised after prepare() - and
         then nothing else would.  The handler calls this when a request is done."""
         path, self.embeddings.path = getattr(self.embeddings, "path", None), None
+        self.embeddings.recovery_rerender = None
         if path is not None:
             if hasattr(path, "release"):
                 path.release()
@@ -13274,6 +13312,7 @@ class Service:
         nf_retried = False                              # #879: the request was sent again after non-finite logits
         timings, before = None, None                    # this request's timings; the engine's `last` before it
         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
+        recovery_attempted = False
         loop_recovery = self.reasoning_loop_recovery
         wrap_loops = loop_recovery == "wrap"
         loop_check_step = LOOP_WRAP_CHECK_EVERY if wrap_loops else LOOP_CHECK_EVERY
@@ -13285,6 +13324,9 @@ class Service:
         raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
         admission_rejected = False                      # #3040: the engine's batch slots refused it before it read anything
         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
+        rec_entry, self.embeddings.recovery_rerender = getattr(self.embeddings, "recovery_rerender", None), None
+        if not thinking:
+            rec_entry = None
         # strata-poly finds the images' rows by their token; the split engine knows its own (its parser refuses the key: tests/split/test_split_gen_keys.py)
         if emb and getattr(self.engine, "split_engine", False) is not True:
             sampling = {**(sampling or {}), "image_pad": self.embeddings.pad}
@@ -13689,6 +13731,7 @@ class Service:
                                                 field == "reasoning_content"
                                                 and loop_recovery
                                                 and not recovery_count
+                                                and not recovery_attempted
                                             ):
                                                 cap_n = min(cap_n, max(0, next_loop_check - n - 1))
                                             for tid in rem_toks:
@@ -13876,7 +13919,14 @@ class Service:
                                                 finish = "length"
                                                 stop_gen = True
                                                 break
-                                    if (loop_recovery and not recovery_count and parser.state == "reasoning"
+                                    if rec_entry is not None and (
+                                        answered
+                                        or (prev_state in ("reasoning", "rcall")
+                                            and parser.state not in ("reasoning", "rcall"))
+                                    ):
+                                        rec_entry = None
+                                    if (loop_recovery and not recovery_count and not recovery_attempted
+                                            and parser.state == "reasoning"
                                             and n >= next_loop_check and not parser.buf and not parser.pending
                                             and not detok.pending() and (not wrap_loops or parser.clean)):
                                         next_loop_check = n + loop_check_step
@@ -13893,11 +13943,34 @@ class Service:
                                                 looped = True        # #728: end the reply here, as for a repeated token
                                                 stop_gen = True
                                                 break
-                                            if not emb:              # "recover": not for a request with pictures
-                                                recover_prompt = focused_recovery_prompt(self.tok, ids, raw_ids)
+                                            recovery_attempted = True
+                                            if not emb and not hy4_images and n < max_new:   # "recover": not for a request with pictures
+                                                recover_prompt = None
+                                                used_layer1 = False
+                                                if rec_entry is not None and rec_entry[0] == ids:
+                                                    action = rec_entry[1]
+                                                    if action == "skip":
+                                                        used_layer1 = True
+                                                    else:
+                                                        try:
+                                                            low_ids = action()
+                                                            used_layer1 = True
+                                                        except Exception:
+                                                            low_ids = None
+                                                        if low_ids is not None:
+                                                            recover_prompt = low_ids + list(raw_ids)
+                                                rec_entry = None
+                                                if not used_layer1:
+                                                    recover_prompt = focused_recovery_prompt(self.tok, ids, raw_ids)
+                                                ctx_now = self.reported_ctx()
+                                                if (recover_prompt is not None and ctx_now > CTX_SLACK
+                                                        and len(recover_prompt) >= ctx_now - CTX_SLACK):
+                                                    recover_prompt = None
                                                 if recover_prompt is not None:
                                                     stop_gen = True
                                                     break
+                                            else:
+                                                rec_entry = None
                                     if budget and not native_budget_active and parser.state == "reasoning":
                                         thought += 1
                                         # at a clean point: no tag held back, no character split across tokens
@@ -13986,6 +14059,14 @@ class Service:
                                   "reads its prompt from the start", flush=True)
                             finish = "length"
                             break
+                        if recover_prompt is not None and not cancel.is_set() and n < max_new:
+                            ctx_now = self.reported_ctx()
+                            if ctx_now > CTX_SLACK:
+                                ctx_room = ctx_now - CTX_SLACK - len(recover_prompt)
+                                if ctx_room < 1:
+                                    recover_prompt = None
+                                elif max_new - n > ctx_room:
+                                    max_new = n + ctx_room
                         if recover_prompt is not None and not cancel.is_set() and n < max_new:
                             recovery_count += 1
                             # Only the two settings that keep the same words coming are raised (temperature to at
