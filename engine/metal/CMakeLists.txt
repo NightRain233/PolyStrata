@@ -795,11 +795,29 @@ if(STRATA_METAL_POLY AND BUILD_TESTING)
     --batch-mtp)
   set_tests_properties(poly_tiny_qwen_batch_mtp PROPERTIES LABELS "metal;gpu;poly;synthetic"
     RESOURCE_LOCK metal_gpu TIMEOUT 120 FIXTURES_REQUIRED tiny_qwen35moe)
+  add_test(NAME poly_tiny_qwen4exp_merged_fixture COMMAND poly_tiny_model_fixture
+    ${CMAKE_CURRENT_BINARY_DIR}/tiny-qwen4exp-merged.gguf qwen4exp-merged)
+  set_tests_properties(poly_tiny_qwen4exp_merged_fixture PROPERTIES LABELS "metal;poly;synthetic"
+    FIXTURES_SETUP tiny_qwen4exp_merged)
   add_test(NAME poly_tiny_qwen4_batch_mtp COMMAND strata-poly --model ${CMAKE_CURRENT_BINARY_DIR}/tiny-qwen4exp.gguf
     --tokens 1,2,3,4,5,6,7,8,9,10,11 --max-new 8 --max-context 128 --prompt-batch 32 --threads 2 --window 2 --batch 2
     --check-batch 2 --batch-mtp)
   set_tests_properties(poly_tiny_qwen4_batch_mtp PROPERTIES LABELS "metal;gpu;poly;synthetic"
     RESOURCE_LOCK metal_gpu TIMEOUT 120 FIXTURES_REQUIRED tiny_qwen4exp)
+  add_test(NAME poly_tiny_qwen4_batch_mtp_chain_k2 COMMAND strata-poly
+    --model ${CMAKE_CURRENT_BINARY_DIR}/tiny-qwen4exp-merged.gguf
+    --tokens 1,2,3,4,5,6,7,8,9,10,11 --max-new 12 --max-context 128 --prompt-batch 32 --threads 2 --window 4 --batch 2
+    --check-batch 2 --batch-mtp)
+  set_tests_properties(poly_tiny_qwen4_batch_mtp_chain_k2 PROPERTIES LABELS "metal;gpu;poly;synthetic"
+    RESOURCE_LOCK metal_gpu TIMEOUT 120 FIXTURES_REQUIRED tiny_qwen4exp_merged
+    ENVIRONMENT "STRATA_METAL_BATCH_MTP_K=2;STRATA_METAL_BATCH_MTP_MIN_PROB=0")
+  add_test(NAME poly_tiny_qwen4_batch_mtp_chain_k3 COMMAND strata-poly
+    --model ${CMAKE_CURRENT_BINARY_DIR}/tiny-qwen4exp-merged.gguf
+    --tokens 1,2,3,4,5,6,7,8,9,10,11 --max-new 12 --max-context 128 --prompt-batch 32 --threads 2 --window 4 --batch 4
+    --check-batch 4 --batch-mtp)
+  set_tests_properties(poly_tiny_qwen4_batch_mtp_chain_k3 PROPERTIES LABELS "metal;gpu;poly;synthetic"
+    RESOURCE_LOCK metal_gpu TIMEOUT 120 FIXTURES_REQUIRED tiny_qwen4exp_merged
+    ENVIRONMENT "STRATA_METAL_BATCH_MTP_K=3;STRATA_METAL_BATCH_MTP_MIN_PROB=0")
   add_test(NAME poly_tiny_qwen4_ple_mode COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/poly_tests/ple_mode_test.py
     $<TARGET_FILE:strata-poly> ${CMAKE_CURRENT_BINARY_DIR}/tiny-qwen4exp.gguf)
   set_tests_properties(poly_tiny_qwen4_ple_mode PROPERTIES LABELS "metal;gpu;poly;synthetic"
@@ -1088,6 +1106,17 @@ if(STRATA_METAL_POLY AND BUILD_TESTING)
   set_tests_properties(poly_keep_replay_hr_test PROPERTIES RESOURCE_LOCK metal_gpu TIMEOUT 120
     LABELS "metal;gpu;poly;synthetic" FIXTURES_REQUIRED tiny_qwen35moe
     ENVIRONMENT "STRATA_METAL_GPU_EMBED=0")
+  add_executable(poly_qwen4_batch_mtp_chain_test poly_tests/qwen4_batch_mtp_chain_test.cpp)
+  target_link_libraries(poly_qwen4_batch_mtp_chain_test PRIVATE poly_engine_test_host)
+  add_test(NAME poly_qwen4_batch_mtp_chain_test COMMAND poly_qwen4_batch_mtp_chain_test
+    ${CMAKE_CURRENT_BINARY_DIR}/tiny-qwen4exp-merged.gguf)
+  set_tests_properties(poly_qwen4_batch_mtp_chain_test PROPERTIES RESOURCE_LOCK metal_gpu TIMEOUT 120
+    LABELS "metal;gpu;poly;synthetic" FIXTURES_REQUIRED tiny_qwen4exp_merged)
+  add_test(NAME poly_qwen4_batch_mtp_chain_test_fused COMMAND poly_qwen4_batch_mtp_chain_test
+    ${CMAKE_CURRENT_BINARY_DIR}/tiny-qwen4exp-merged.gguf)
+  set_tests_properties(poly_qwen4_batch_mtp_chain_test_fused PROPERTIES RESOURCE_LOCK metal_gpu TIMEOUT 120
+    LABELS "metal;gpu;poly;synthetic" FIXTURES_REQUIRED tiny_qwen4exp_merged
+    ENVIRONMENT "STRATA_METAL_MTP_CHAIN=1;STRATA_METAL_FUSED_EPILOGUE=1")
   add_executable(poly_save_extra_only_test ${S}/poly/save_extra_only_test.cpp)
   target_link_libraries(poly_save_extra_only_test PRIVATE poly_engine_test_host)
   add_test(NAME poly_save_extra_only_test COMMAND poly_save_extra_only_test)

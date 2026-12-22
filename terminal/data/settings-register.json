@@ -22575,6 +22575,68 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_BATCH_MTP_K",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 13073,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 886,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Chained multi-way native MTP draft depth per sequence on Metal (1 = default legacy k=1 draft_many + step + keep_step; 2 or 3 = opt-in draft_many_chain + step_multi + keep_step_multi; clamped to 1..3, invalid values fall back to 1).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_BATCH_MTP_MIN_PROB",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 13074,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": "0.35",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Minimum cumulative draft probability cutoff in [0.0, 1.0] for chained native batch MTP hops j >= 1 (default 0.35; 0 disables pruning and drafts full STRATA_METAL_BATCH_MTP_K tokens).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_BATCH_OVERLAP",
    "backends": [
     "metal"

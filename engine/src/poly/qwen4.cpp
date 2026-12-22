@@ -320,6 +320,7 @@ void Qwen4::drop_qwen4_metal_graphs() {
     for (auto& kv : draft_rows_graphs_)
         if (kv.second) cudaGraphExecDestroy((cudaGraphExec_t) kv.second);
     draft_rows_graphs_.clear();
+    draft_rows_graph_used_.clear();
     mtp_chain_n_ = 0;
     mtp_chain_pos_ = -1;
     mtp_chain_bound_ = -1;
@@ -876,11 +877,16 @@ void Qwen4::load_geometry() {
         const char* rv = std::getenv("STRATA_POLY_GDN_RO_VERIFY");
 #if defined(STRATA_GPU_METAL)
         // Auto-enable GDN read-only verify on <= 24 GiB Macs (eliminates up to 379 MiB of recurrent state
-        // snapshots, returning +180..+340 extra hot experts directly to the VRAM cache) AND whenever DFlash2
+        // snapshots, returning +180..+340 extra hot experts directly to the VRAM cache), whenever DFlash2
         // is loaded (unlocks zero-replay M<=15 RO burst verify for 2-block chained DFlash2 B=8->15 while
-        // keeping single-sync fused next-round DFlash2 active on M=8 rounds).
+        // keeping single-sync fused next-round DFlash2 active on M=8 rounds), and whenever opt-in chained
+        // multi-way batch MTP (STRATA_METAL_BATCH_MTP_K >= 2) is requested.
+        const bool want_batch_mtp_chain =
+            opt_.batch > 0 && batch_mtp_enabled() && opt_.draft_model.empty() &&
+            parse_metal_batch_mtp_k_env(std::getenv("STRATA_METAL_BATCH_MTP_K")) >= 2;
         ro_verify_en_ = (rv && rv[0] == '1') ||
-                        (!(rv && rv[0] == '0') && (metal_small_ram_cap() != SIZE_MAX || !opt_.draft_model.empty()));
+                        (!(rv && rv[0] == '0') &&
+                         (metal_small_ram_cap() != SIZE_MAX || !opt_.draft_model.empty() || want_batch_mtp_chain));
 #else
         ro_verify_en_ = !(rv && rv[0] == '0');
 #endif
@@ -11863,6 +11869,11 @@ void Qwen4::alloc_ro_verify() {
     const bool wide_ro_mac = metal_detail::hw_topo().host_ram_bytes >= (64ULL << 30);
     gdn_ro_max_rows_ = wide_ro_mac ? std::max(std::min(rows_, 64), 15) : std::max(std::min(opt_.window, 16), 15);
     if (opt_.batch > 0 && batch_df2_enabled()) gdn_ro_max_rows_ = std::max(gdn_ro_max_rows_, 32);
+    if (metal_batch_mtp_k_ >= 2 && opt_.batch > 0 && batch_mtp_enabled() && draft_ && !block_guess_ &&
+        opt_.draft_model.empty() && !basinkv_on() && kv_ring() == 0) {
+        const int chain_ro = std::min({rows_, 32, (opt_.batch + 1) * (1 + metal_batch_mtp_k_)});
+        if (chain_ro > gdn_ro_max_rows_) gdn_ro_max_rows_ = chain_ro;
+    }
     h_gdn_ro_seq_.clear();
     h_gdn_ro_seq_.reserve((size_t) n_gdn_slots_);
 #else
@@ -14806,7 +14817,7 @@ bool Qwen4::try_mtp_chain_draft(int32_t token, int i, float* prob, int32_t* out_
 #endif
 }
 
-void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out) {
+void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out, float* out_h) {
     if (n <= 0) return;
     Layer& L = layers_[(size_t) n_layer_];
     Block& B = blocks_[(size_t) n_layer_];
@@ -14828,7 +14839,9 @@ void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likelie
     const size_t half_hr_rows = ((size_t) rows_ * (size_t) streams()) / 2;
     for (int at = 0, m = 0; at < n; at += m) {
         m = std::min(step_cap, n - at);
-        if (m > 1 && at + m < n && rows[at + m - 1].seq == rows[at + m].seq) --m;
+        const int orig_m = m;
+        while (m > 1 && at + m < n && rows[at + m - 1].seq == rows[at + m].seq) --m;
+        if (m == 1 && orig_m > 1 && at + 1 < n && rows[at].seq == rows[at + 1].seq) m = orig_m;
         const Row* chunk_rows = rows + at;
         const int32_t* chunk_toks = tokens + at;
         const float* chunk_h = step_h_ + (size_t) at * dh;
@@ -14883,17 +14896,21 @@ void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likelie
                 metal_mtp_chain_enabled() && opt_.graphs && all_cached() && !bell_ && !basinkv_on() &&
                 kv_ring() == 0 && !opt_.dump && !prompt_scratch_ && !head2_ && !mtp_dvocab_ &&
                 at == 0 && m == n && (out == nullptr || out == h_guesses_) &&
+                (out_h == nullptr || (out != nullptr && out_h == step_chain_h_)) &&
                 !(prompt_lent_ || work_lent_) && (m * hc_ <= kStageRows) && (m * hc_ <= rows_) &&
                 (!out || (card_moe(m) && L.card != 0 &&
                           kernels::native_mmvq_ids_supported((int) L.gu_type) &&
                           kernels::native_mmvq_ids_supported((int) L.u_type) &&
                           kernels::native_mmvq_ids_supported((int) L.d_type)));
             if (can_graph) {
-                std::vector<int> gkey{out ? 1 : 0, m};
+                std::vector<int> gkey{out ? (out_h ? 2 : 1) : 0, m};
                 for (int i = 0; i < m; ++i) {
                     hold(rows[i].seq);
+                    const int64_t keep_pos = pos_;
+                    pos_ = rows[i].pos;
                     gkey.push_back(rows[i].seq);
                     gkey.push_back(head_key(n_layer_, 1));
+                    pos_ = keep_pos;
                 }
                 auto git = draft_rows_graphs_.find(gkey);
                 void* g = git != draft_rows_graphs_.end() ? git->second : nullptr;
@@ -14935,6 +14952,7 @@ void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likelie
                             tok_ = nullptr;
                             moe_card(L, n_layer_, m);
                             q4_gr_write(r_, fo_, gr_inj_ffn_, n_embd_, hc_, m, st_);
+                            if (out_h) copy2(r_, out_h, m * hc_dim_, nullptr, nullptr, 0, st_);
                             gr_read(d_hc_head_, r_, xn_, xq_, nullptr, m);
                             Dev head = output_;
                             head.n_out = Engine::draft_rows();
@@ -14959,6 +14977,28 @@ void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likelie
                         if (cap_ok && ce == cudaSuccess && graph) {
                             cudaGraphExec_t exec = nullptr;
                             if (cudaGraphInstantiate(&exec, graph, 0) == cudaSuccess && exec) {
+                                constexpr size_t kMaxDraftRowsGraphs = 32;
+                                if (draft_rows_graphs_.size() >= kMaxDraftRowsGraphs) {
+                                    auto victim = draft_rows_graphs_.end();
+                                    uint64_t oldest = UINT64_MAX;
+                                    for (auto it = draft_rows_graphs_.begin(); it != draft_rows_graphs_.end(); ++it) {
+                                        const auto u = draft_rows_graph_used_.find(it->second);
+                                        const uint64_t seen = u != draft_rows_graph_used_.end() ? u->second : 0;
+                                        if (seen < oldest) {
+                                            oldest = seen;
+                                            victim = it;
+                                        }
+                                    }
+                                    if (victim != draft_rows_graphs_.end()) {
+                                        sync_st("evict graph");
+                                        void* old_g = victim->second;
+                                        draft_rows_graphs_.erase(victim);
+                                        if (old_g) {
+                                            draft_rows_graph_used_.erase(old_g);
+                                            cudaGraphExecDestroy((cudaGraphExec_t) old_g);
+                                        }
+                                    }
+                                }
                                 g = exec;
                                 draft_rows_graphs_[gkey] = g;
                                 recorded_ = true;
@@ -14973,6 +15013,7 @@ void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likelie
                     }
                 }
                 if (g) {
+                    draft_rows_graph_used_[g] = ++draft_rows_graph_clock_;
                     on_graph_launch();
                     launch_graph(g, "draft_rows_of graph");
                     return;
@@ -15039,6 +15080,7 @@ void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likelie
             if (moe(L, n_layer_, m)) moe_add(m);
         }
         q4_gr_write(r_, fo_, gr_inj_ffn_, n_embd_, hc_, m, st_);
+        if (out_h) copy2(r_, out_h + (size_t) at * dh, m * hc_dim_, nullptr, nullptr, 0, st_);
         gr_read(d_hc_head_, r_, xn_, xq_, nullptr, m);
 #if !defined(STRATA_GPU_METAL)
         if (head2_) {

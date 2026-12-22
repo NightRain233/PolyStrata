@@ -60,6 +60,7 @@ public:
         opt_.gpu_experts = false;
         g::Stream stream; ck(g::stream_create(&stream)); st_ = stream;
         state_n_ = 4;
+        state_dev_n_ = state_n_;
         state_ = static_cast<float*>(dmalloc(16, "test state"));
         layers_.resize(1);
         alloc_caches(); cover(1); seqs_.resize(1);
@@ -406,6 +407,7 @@ public:
         exp_at_ = 0;
         scratch_at_ = fake_scratch_floats;
         state_n_ = fake_state_floats;
+        state_dev_n_ = state_n_;
         if (alloc_h_state && !h_state_) {
             h_state_bytes_ = 16;
             h_state_ = static_cast<uint8_t*>(hmalloc(h_state_bytes_, "test h_state"));
@@ -1561,7 +1563,9 @@ public:
         draft_ = true;
         block_layer_ = true;
         rec_n_ = kEmbd;
+        rec_dev_n_ = rec_n_;
         state_n_ = rec_n_ + kEmbd;
+        state_dev_n_ = state_n_;
         const size_t state_floats = state_n_ + size_t(rows_) * kEmbd;
         for (int s = 0; s < kSeqs; ++s) {
             seqs_[s].state = static_cast<float*>(dmalloc(state_floats * sizeof(float), "step seq state"));
@@ -1574,6 +1578,7 @@ public:
         step_snap_slots_ = kSeqs;
         step_snap_ = static_cast<float*>(dmalloc(size_t(kSeqs) * snap_stride_ * sizeof(float), "step snap"));
         snap_ = step_snap_;
+        step_h_rows_ = 2 * kSeqs;
         step_h_ = static_cast<float*>(dmalloc(size_t(2 * kSeqs) * kEmbd * sizeof(float), "step h"));
         h_guesses_ = static_cast<strata::poly::Likeliest*>(
             hmalloc(size_t(kSeqs) * sizeof(strata::poly::Likeliest), "step guesses"));
@@ -1684,7 +1689,7 @@ protected:
         last_can_record_n_ = n;
         return true;
     }
-    void draft_rows_of(const Row*, const int32_t*, int, strata::poly::Likeliest*) override {}
+    void draft_rows_of(const Row*, const int32_t*, int, strata::poly::Likeliest*, float*) override {}
     void slots_moved() override {
         if (!(opt_.cache_bias > 0.f)) return;
         const size_t ne = size_t(n_expert_);
@@ -1951,7 +1956,9 @@ public:
 
         // State + hn_ (row 0 = model output, row 1 = draft own output).
         rec_n_ = 0;
+        rec_dev_n_ = 0;
         state_n_ = kEmbd;
+        state_dev_n_ = state_n_;
         state_ = static_cast<float*>(dmalloc(size_t(1 + rows_) * kEmbd * sizeof(float), "draft state"));
         hn_ = state_;
         float* h_hn = static_cast<float*>(g::host_view(hn_));

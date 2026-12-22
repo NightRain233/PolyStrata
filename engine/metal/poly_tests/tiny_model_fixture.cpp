@@ -11,8 +11,9 @@ int main(int argc,char** argv){
     const bool fp16_only=requested=="qwen35moe-fp16";
     const bool qwen4tree=requested=="qwen4exp-tree"||requested=="qwen4exp-tree256";
     const bool qwen4tree256=requested=="qwen4exp-tree256";
+    const bool qwen4_merged=requested=="qwen4exp-merged";
     auto* ctx=ggml_init({size_t(qwen4tree?64:32)*1024*1024,nullptr,false});auto* file=gguf_init_empty();
-    const std::string arch=fp16_only?"qwen35moe":(qwen4tree?"qwen4exp":requested);
+    const std::string arch=fp16_only?"qwen35moe":((qwen4tree||qwen4_merged)?"qwen4exp":requested);
     const int head_dim=fp16_only?48:64;
     const bool lfm=arch=="lfm2moe",qwen=arch=="qwen35moe",qwen4=arch=="qwen4exp",gemma=arch=="gemma4",glm=arch=="glm5-next",deep=arch=="deepseek4",
                ink=arch=="inkling2_loop";
@@ -230,9 +231,14 @@ int main(int argc,char** argv){
                 tensor(p+"indexer.q_norm.weight",{128},false,true);tensor(p+"indexer.k_norm.weight",{128},false,true);
             }
             if(layer==0){
-                tensor(p+"attn_qkv.weight",{256,512},true);tensor(p+"attn_gate.weight",{256,256},true);
+                if(qwen4_merged){
+                    tensor(p+"attn_qkv_gate.weight",{256,768},true);
+                    tensor(p+"ssm_beta_alpha.weight",{256,4},true);
+                }else{
+                    tensor(p+"attn_qkv.weight",{256,512},true);tensor(p+"attn_gate.weight",{256,256},true);
+                    tensor(p+"ssm_alpha.weight",{256,2},true);tensor(p+"ssm_beta.weight",{256,2},true);
+                }
                 tensor(p+"ssm_conv1d.weight",{4,512});tensor(p+"ssm_dt.bias",{2});tensor(p+"ssm_a",{2});
-                tensor(p+"ssm_alpha.weight",{256,2},true);tensor(p+"ssm_beta.weight",{256,2},true);
                 tensor(p+"ssm_norm.weight",{128},false,true);tensor(p+"ssm_out.weight",{256,256},true);
             }else{
                 tensor(p+"attn_q.weight",{256,512},true);tensor(p+"attn_k.weight",{256,64},true);tensor(p+"attn_v.weight",{256,64},true);

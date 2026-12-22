@@ -424,7 +424,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 42;
+constexpr uint32_t kPolyEngineAbiRev = 43;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -1053,6 +1053,12 @@ public:
     /// draft(tokens[i], 0, &p) for each sequence seqs[i] at its position, in one pass of the draft block: the
     /// guesses for step() with guesses.
     void draft_many(const int* seqs, const int32_t* tokens, int n, int32_t* guesses);
+    /// Draft up to `max_depth` chained speculative tokens per sequence in `seqs[0..n)` using the embedded draft block.
+    /// Hop 0 always emits one token per eligible sequence (matching draft_many()); hops j >= 1 continue while
+    /// cumulative draft probability >= min_cum_prob (or unconditionally when min_cum_prob <= 0.0f).
+    void draft_many_chain(const int* seqs, const int32_t* tokens, int n, int max_depth,
+                          int32_t* out_drafts_flat, int* out_n_drafts, int stride,
+                          float min_cum_prob = 0.35f);
     /// Draft up to `max_drafts` speculative tokens per sequence in `seqs[0..n)` in one batched drafter pass.
     virtual void draft_batch_slots(const int* seqs, const int32_t* anchors, int n, int max_drafts,
                                    int32_t* out_toks, float* out_probs) {
@@ -1073,6 +1079,15 @@ public:
     /// Whether step() takes guesses: Options::batch_mtp, a draft block, one card, and an architecture whose
     /// step() rows can leave the recurrent state after a row (rows_snaps()).
     bool steps_guesses() const;
+    /// Whether step_multi() / keep_step_multi() supports native chained multi-way MTP on this engine.
+    bool steps_multi_mtp() const;
+    /// Active native batch MTP chain depth (1 = default legacy k=1; 2..3 = opt-in Metal chained multi-way MTP).
+    int batch_mtp_chain_k() const;
+    /// Cumulative probability cutoff for chained batch MTP hops j >= 1 (0.0 disables pruning; default 0.35).
+    float batch_mtp_chain_min_prob() const noexcept { return metal_batch_mtp_min_prob_; }
+    static int parse_metal_batch_mtp_k_env(const char* raw) noexcept;
+    static float parse_metal_batch_mtp_min_prob_env(const char* raw) noexcept;
+    static int prune_batch_mtp_chain_probs(const float* probs, int max_depth, float min_cum_prob) noexcept;
     /// Whether step_windows() is supported: unified varlen read-only verify across multiple sequences (batch DFlash2).
     bool steps_windows() const;
     /// Maximum aggregate rows accepted by one step_windows() call (capped by decode/logits/card_rows budgets).
@@ -2945,18 +2960,24 @@ protected:
     // step() with guesses: shared rollback buffer (aliased with snap_ when both are present)
     float* step_snap_ = nullptr;
     float* step_h_ = nullptr;           ///< draft_many() and keep_step(): the rows' model outputs, gathered
+    int step_h_rows_ = 0;               ///< allocated rows in step_h_
+    float* step_chain_h_ = nullptr;     ///< draft_many_chain(): per-hop post-block hidden states for continuing seqs
     Likeliest* h_guesses_ = nullptr;    ///< draft_many()'s guesses, pinned
     Likeliest *d_picks_ = nullptr, *h_picks_ = nullptr;   ///< step_picks()'s, on the card and pinned
     int d_picks_rows_ = 0;                                ///< allocated rows in d_picks_ / h_picks_
     bool step_picks_ = false, picks_ = false;            ///< asked for the next step(); what the last one left
     bool eval_picks_ = false;                            ///< asked for the next eval()
     bool step_picks_keep_logits_ = false, eval_picks_keep_logits_ = false, picks_has_logits_ = false;
-    virtual void draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out);
+    virtual void draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out,
+                               float* out_h = nullptr);
     std::vector<int> step_seqs_, step_rows_, step_snap_idx_;   ///< the sequences of the step, row counts, and snap slots
     std::vector<int> step_first_;                              ///< row offset per sequence in step_multi()
     std::vector<int64_t> step_pos0_;                           ///< start pos per sequence in step_multi()
     bool step_multi_ro_verify_ = false;                        ///< pending step_multi() awaits keep_step_multi()
-    std::vector<int32_t> step_tok_;            ///< step() tokens/guesses or step_windows() flat verified tokens
+    bool step_multi_has_mtp_ = false;                          ///< pending step_multi() captured native MTP hn_ / step_tok_
+    int metal_batch_mtp_k_ = 1;                                ///< STRATA_METAL_BATCH_MTP_K (1 = default legacy; 2..3 = chained)
+    float metal_batch_mtp_min_prob_ = 0.35f;                   ///< STRATA_METAL_BATCH_MTP_MIN_PROB (0.0 disables pruning)
+    std::vector<int32_t> step_tok_;            ///< step() tokens/guesses, step_multi() native MTP tokens, or step_windows() flat verified tokens
     std::vector<int> step_win_tok_off_;        ///< step_windows() prefix offsets into step_tok_ per sequence
     std::vector<int64_t> step_win_pos0_;       ///< step_windows() starting pos_ per sequence
     int win_ = 0;                ///< the tokens of the window that keep() has not settled yet
@@ -3273,6 +3294,7 @@ protected:
     friend struct ColdLutTestAccess;
     friend struct MetalElasticReserveTestAccess;
     friend struct SaveExtraOnlyTestAccess;
+    friend struct BatchMtpChainTestAccess;
     bool next_read_ = false;                      ///< a read whose layers' last calls may copy the next one's experts
     uint8_t* next_pin_[2] = {nullptr, nullptr};   ///< the gathered experts, as the staging buffer lays them out
     size_t next_pin_bytes_ = 0;

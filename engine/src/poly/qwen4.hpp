@@ -183,7 +183,8 @@ protected:
     bool supports_snap16() const override { return true; }
     void draft_rows(const int32_t* tokens, int first, int n) override;
     void draft_step(int32_t token, int i) override;
-    void draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out) override;
+    void draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out,
+                       float* out_h = nullptr) override;
     bool try_mtp_chain_draft(int32_t token, int i, float* prob, int32_t* out_tok) override;
     size_t recurrent_floats() const override;
     void init_state_layout() override;
@@ -314,11 +315,11 @@ protected:
     bool moe_sum_later(int n) const override {
 #if defined(STRATA_GPU_METAL)
         return q4_metal_fused_epilogue_enabled() && opt_.metal_optimize && all_layers_moe_combine_ok_ &&
-               whole_rec_ && !bell_ && all_cached() && !opt_.dump && !basinkv_on() &&
+               whole_rec_ && !mtp_chain_rec_ && !bell_ && all_cached() && !opt_.dump && !basinkv_on() &&
                snap_bits_ == 0 && !gelu_ && !(situ_beta_ > 0.f) && sh_fo_ != nullptr && sg_ != nullptr &&
                n >= 1 && n <= 31;
 #else
-        return whole_rec_ && !bell_ && !rows_of_ && !opt_.dump && n >= 1 && n <= 8;
+        return whole_rec_ && !mtp_chain_rec_ && !bell_ && !rows_of_ && !opt_.dump && n >= 1 && n <= 8;
 #endif
     }
 #if defined(STRATA_GPU_METAL)
@@ -1163,6 +1164,8 @@ private:
     long long* d_mtp_at_ = nullptr;
     std::map<std::vector<int>, void*> mtp_chain_graphs_;
     std::map<std::vector<int>, void*> draft_rows_graphs_;
+    std::map<void*, uint64_t> draft_rows_graph_used_;
+    uint64_t draft_rows_graph_clock_ = 0;
     int mtp_chain_n_ = 0;
     int64_t mtp_chain_pos_ = -1;
     int mtp_chain_bound_ = -1;
