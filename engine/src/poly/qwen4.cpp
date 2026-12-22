@@ -3206,7 +3206,8 @@ void Qwen4::alloc_caches() {
     }
 #endif
     upload_loop_adapter();
-    if (hostkv_planned() && hk_scratch_.counters != nullptr) hk_init_state();   // (assign_scratch() runs before this)
+    if (again_ == SIZE_MAX && hostkv_planned() && hk_scratch_.counters != nullptr)
+        hk_init_state();   // (assign_scratch() runs before this; skip on take_bound() re-entry)
 }
 
 void Qwen4::assign_scratch() {
@@ -3622,6 +3623,7 @@ void Qwen4::on_copy_seq(int from, int to) {
 
 void Qwen4::on_bind(int prev, int next) {
     (void) prev;
+    if (in_kv_reclaim_hook()) return;
     prefetched_il_ = -1;
     if (qsa_mc_hi_ > 0 && qsa_mc_seq_ != next) qsa_mc_clear();
     if (hostkv_on() && !hk_ready_cur()) hk_clear_all();
@@ -13690,10 +13692,16 @@ void Qwen4::hk_init_state() {
     const int n_seq = std::max(1, sequences());
     if ((int) hk_ready_seq_.size() < n_seq) hk_ready_seq_.resize((size_t) n_seq, 0);
     for (int s = 0; s < n_seq; ++s) {
+        const bool is_cur = (s == bound_ || seqs_.empty());
+        if (!is_cur && (s >= (int) seqs_.size() || seqs_[(size_t) s].bufs.empty() ||
+                        seqs_[(size_t) s].bufs.size() != bufs_.size())) {
+            continue;
+        }
         bool any = false;
         for (const CacheSlot& S : slots_) {
             if (S.hk_ent == nullptr) continue;
-            void* ent = (s == bound_ || sequences() == 0) ? (void*) S.hk_ent : seq_buf(s, S.hk_ent);
+            void* ent = is_cur ? (void*) S.hk_ent : seq_buf(s, S.hk_ent);
+            if (ent == nullptr) continue;
             ck(cudaMemsetAsync(ent, 0, (size_t) hk_cache() * sizeof(uint64_t), cs(st_)), "host-KV entries");
             any = true;
         }
@@ -13779,19 +13787,22 @@ void Qwen4::on_eval_abort() {
 }
 
 void Qwen4::on_reset() {
+    const bool reclaiming = in_kv_reclaim_hook();
     if (kv_stream_) ck(cudaStreamSynchronize(cs(kv_stream_)), "reset kv_stream");
-    prefetched_il_ = -1;
-    prompt_end_hint_ = -1;
+    if (!reclaiming) {
+        prefetched_il_ = -1;
+        prompt_end_hint_ = -1;
 #if defined(STRATA_GPU_METAL)
-    df2_tap_ev_pre_recorded_ = false;
+        df2_tap_ev_pre_recorded_ = false;
 #endif
-    qsa_mc_clear();
+    }
+    if (!reclaiming || qsa_mc_seq_ == bound_) qsa_mc_clear();
 #if defined(STRATA_GPU_METAL)
     for (CacheSlot& S : slots_) {
         S.kv_dirty_lo = S.kv_dirty_hi = 0;
         S.kv_cold_written_hi = 0;
     }
-    if (kv_cold_fd_ >= 0 && kv_cold_file_bytes_ > 0) {
+    if (!reclaiming && kv_cold_fd_ >= 0 && kv_cold_file_bytes_ > 0) {
         // Reclaim APFS sparse blocks on conversation reset while preserving logical file length.
         if (::ftruncate(kv_cold_fd_, 0) != 0 || ::ftruncate(kv_cold_fd_, (off_t) kv_cold_file_bytes_) != 0) {
             throw std::runtime_error(std::string("on_reset: cold KV sparse reclaim ftruncate failed: ") +
@@ -13801,8 +13812,10 @@ void Qwen4::on_reset() {
     }
 #endif
     if (hostkv_on()) hk_clear_all();
-    ple_global_reset(/*emit_stats=*/false);
-    ple_ahead_reset();   // a read given up, or the decode window's: nothing of it is the next request's
+    if (!reclaiming) {
+        ple_global_reset(/*emit_stats=*/false);
+        ple_ahead_reset();   // a read given up, or the decode window's: nothing of it is the next request's
+    }
 #if defined(STRATA_GPU_METAL)
     if (bound_ == mtp_chain_bound_) {
         mtp_chain_n_ = 0;
@@ -13810,7 +13823,7 @@ void Qwen4::on_reset() {
         mtp_chain_bound_ = -1;
     }
 #endif
-    if (dmtp_) {
+    if (dmtp_ && !reclaiming) {
         dmtp_->reset();
         dmtp_pending_pos0_ = 0;
         dmtp_pending_n_ = 0;
@@ -13827,7 +13840,7 @@ void Qwen4::on_reset() {
     if (df2_) {
 #if defined(STRATA_GPU_METAL)
         if (metal_win_batch_df2_active()) {
-            invalidate_df2_batch_early();
+            if (!reclaiming) invalidate_df2_batch_early();
             ensure_df2_seqs();
             if (co_df2_deferred_upload_ && !co_df2_seqs_.empty()) {
                 co_df2_seqs_.erase(
@@ -13838,17 +13851,19 @@ void Qwen4::on_reset() {
             }
             if (bound_ >= 0 && bound_ < (int) df2_seqs_.size()) {
                 if (bound_ == 0) {
-                    clear_fused_draft();
+                    if (!reclaiming) clear_fused_draft();
                     df2_early_pos0_ = 0;
                     df2_early_n_ = 0;
                     df2_fused_pos0_ = 0;
                     df2_fused_n_ = 0;
-                    df2_ring_dirty_ = false;
-                    df2_ring_start_ = -1;
-                    df2_ring_end_ = 0;
                 }
                 df2_->reset_slot(bound_);
                 df2_seqs_[(size_t) bound_] = {0, 0, 0, 0, 0, false};
+            }
+            if (!reclaiming) {
+                df2_ring_dirty_ = false;
+                df2_ring_start_ = -1;
+                df2_ring_end_ = 0;
             }
         } else if (df2_multi_on_) {
             if (bound_ >= 0 && bound_ < (int) df2_slots_.size()) {
@@ -13857,13 +13872,15 @@ void Qwen4::on_reset() {
                 df2_slots_[(size_t) bound_].synced_pos = 0;
                 if (df2_landing_owner_ == bound_) df2_landing_owner_ = -1;
             }
-            df2_ring_dirty_ = false;
-            df2_ring_start_ = -1;
-            df2_ring_end_ = 0;
+            if (!reclaiming) {
+                df2_ring_dirty_ = false;
+                df2_ring_start_ = -1;
+                df2_ring_end_ = 0;
+            }
         } else
 #endif
         if (batch_df2_on_ && bound_ >= 0 && bound_ < df2_->num_slot_rings()) {
-            clear_fused_draft();
+            if (!reclaiming) clear_fused_draft();
             df2_->reset_slot(bound_);
             if ((size_t) bound_ < df2_slot_synced_pos_.size()) {
                 df2_slot_synced_pos_[(size_t) bound_] = 0;
@@ -13882,8 +13899,8 @@ void Qwen4::on_reset() {
                 df2_synced_pos_ = 0;
                 df2_warm_tokens_ = 0;
             }
-        } else if (!hybrid_df2_enabled() || df2_owner_seq_ == bound_ || df2_owner_seq_ < 0) {
-            clear_fused_draft();
+        } else if ((!reclaiming && (!hybrid_df2_enabled() || df2_owner_seq_ < 0)) || df2_owner_seq_ == bound_) {
+            if (!reclaiming) clear_fused_draft();
             df2_->reset();
             df2_pending_pos0_ = 0;
             df2_pending_n_ = 0;
@@ -13894,7 +13911,7 @@ void Qwen4::on_reset() {
             df2_ring_dirty_ = false;
             df2_ring_start_ = -1;
             df2_ring_end_ = 0;
-            df2_owner_seq_ = bound_;
+            df2_owner_seq_ = reclaiming ? -1 : bound_;
             df2_synced_pos_ = 0;
             df2_warm_tokens_ = 0;
         }
@@ -17879,13 +17896,13 @@ void Qwen4::restore_extra_only(const uint8_t* src, int64_t pos) {
                     df2_early_n_ = 0;
                     df2_fused_pos0_ = 0;
                     df2_fused_n_ = 0;
-                    df2_ring_dirty_ = false;
-                    df2_ring_start_ = -1;
-                    df2_ring_end_ = 0;
                 }
                 df2_->reset_slot(bound_);
                 df2_seqs_[(size_t) bound_] = {0, 0, 0, 0, 0, false};
             }
+            df2_ring_dirty_ = false;
+            df2_ring_start_ = -1;
+            df2_ring_end_ = 0;
         } else if (df2_multi_on_) {
             if (bound_ >= 0 && bound_ < (int) df2_slots_.size()) {
                 df2_->reset_slot(bound_);

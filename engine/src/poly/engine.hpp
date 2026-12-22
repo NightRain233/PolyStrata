@@ -1023,6 +1023,7 @@ public:
     int reserve_mib() const { return reserve_mib_; }
     int64_t vram_free_mib() const;
     int64_t vram_used_mib() const;
+    int64_t vram_total_mib() const;
     /// Normalized PCI bus IDs ("domain:bus:dev.fn", comma-separated across split cards) of the GPUs this engine uses;
     /// empty on backends without PCI bus IDs (Metal/SYCL) or when unavailable.
     std::string gpu_pci_bus_ids() const;
@@ -1076,6 +1077,16 @@ public:
     /// and returns exact host heap bytes freed. Must never call back into Engine.
     using HostReclaimHook = std::function<size_t(size_t)>;
     void set_host_reclaim_hook(HostReclaimHook hook);
+    /// Optional KV VRAM reclaim callback invoked before shrinking the GPU expert cache when growing KV
+    /// (e.g. evicting idle GPU-resident conversations). Takes target deficit bytes and the sequence index to protect,
+    /// returning exact KV bytes freed. Re-entrancy is guarded by `in_kv_reclaim_hook_`.
+    using KvReclaimHook = std::function<size_t(size_t need_bytes, int protect_seq)>;
+    void set_kv_reclaim_hook(KvReclaimHook hook);
+    /// Optional paged BasinKV cold-pool reclaim callback invoked 1-by-1 when `reserve_cold_all()` hits `KvFull`.
+    /// Takes the sequence index to protect (`-1` when none beyond active batch/prefill guards), returning `1` if an
+    /// idle GPU sequence was evicted or `0` when none remain. Re-entrancy is guarded by `in_kv_reclaim_hook_`.
+    using PagedKvReclaimHook = std::function<size_t(int protect_seq)>;
+    void set_paged_kv_reclaim_hook(PagedKvReclaimHook hook);
     bool uses_mapped_cold_experts() const { return soft_mmap_ || (next_ && next_->uses_mapped_cold_experts()); }
     static int metal_auto_window(int default_window, bool has_recurrent, bool partial_cache, bool auto_enabled) {
         return (auto_enabled && has_recurrent && partial_cache && default_window > 2) ? 2 : default_window;
@@ -2458,7 +2469,7 @@ protected:
                    const int32_t* multi_drafts, const int* multi_n_drafts, int multi_stride);
     VramBudgetConfig vram_budget_config() const;
     VramBudgetSnapshot query_vram_snapshot(size_t extra_need_bytes, bool force);
-    bool ensure_vram_for_kv(size_t more, bool allow_reclaim
+    bool ensure_vram_for_kv(size_t more, bool allow_reclaim, int protect_seq = -2
 #if defined(STRATA_GPU_METAL)
                             , MetalPendingFreeSnapshot* persist_pending = nullptr
 #endif
@@ -3069,6 +3080,7 @@ protected:
     int64_t kv_cow_pfx_blocks_ = 0;
     std::unordered_map<uint64_t, std::shared_ptr<PfxSlab>> kv_cow_slabs_;
     uint64_t kv_cow_next_id_ = 1;
+    size_t kv_cow_live_bytes_ = 0;
     int64_t metal_kv_cow_sfx_rows_cap() const noexcept;
     int64_t metal_all_per_rows_cap() const noexcept;
     void free_kv_cow_slab(PfxSlab& slab) noexcept;
@@ -3837,8 +3849,14 @@ protected:
     void fold_stage_use_and_rank(int written);
     StageKvCeiling kv_ceiling_card(int stage_idx, int64_t cap_tokens = -1) const;
     const Engine* stage_at(int stage) const;
+    bool in_kv_reclaim_hook() const noexcept { return in_kv_reclaim_hook_; }
 
 private:
+    struct KvReclaimScope;
+    KvReclaimHook kv_reclaim_hook_;
+    PagedKvReclaimHook paged_kv_reclaim_hook_;
+    bool in_kv_reclaim_hook_ = false;
+    void reserve_cold_all_with_reclaim(const int* seqs, const int* tokens, int n, int protect_seq);
     void recompute_outside_bytes() noexcept;
     void refresh_stage_uncached(size_t ram_avail = 0, size_t ram_headroom = 0);
     void activate_cold_pool(size_t slots, size_t alloc_bytes,
