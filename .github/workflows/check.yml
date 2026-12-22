@@ -155,7 +155,7 @@ jobs:
     timeout-minutes: 120
     strategy:
       fail-fast: false
-      max-parallel: 2
+      max-parallel: 3
       matrix:
         include:
           - { name: 'Python tests/ (1/2)', only: py-tests, shard: '1/2' }
@@ -277,39 +277,4 @@ jobs:
           path: |
             ${{ runner.temp }}\check\*.log
             ${{ runner.temp }}\check\result.json
-          retention-days: 7
-
-  macos:
-    # Cheap and useful (the audit found Python fixtures reading the Mac's own paths), but this job has not run on a
-    # Mac runner yet: it reports and does not block until its first green run.
-    name: macOS / ${{ matrix.name }}
-    runs-on: macos-15
-    timeout-minutes: 60
-    continue-on-error: true
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: Python terminal/tools/, only: py-tools }
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-          cache: pip
-          cache-dependency-path: requirements*.txt
-      - name: Python packages
-        run: python -m pip install -r terminal/requirements.txt -r terminal/requirements-dev.txt
-      - name: tools/check
-        run: python tools/check --only "${{ matrix.only }}" --retry-flakes 1 --keep --scratch "$RUNNER_TEMP/check" --json "$RUNNER_TEMP/check/result.json"
-      - name: Logs
-        if: ${{ failure() }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: check-macos-${{ strategy.job-index }}
-          path: |
-            ${{ runner.temp }}/check/*.log
-            ${{ runner.temp }}/check/result.json
           retention-days: 7

@@ -262,6 +262,53 @@ class FlakeRetryPytest(unittest.TestCase):
             stale_removed = not stale_marker.exists()
         return res, calls, log_text, stale_removed
 
+    def test_actions_summary_ranks_first_attempt_and_reports_retry(self):
+        first = """<testsuite>
+          <testcase file="tests/a.py" classname="a.C" name="test_x" time="2.0"/>
+          <testcase file="tests/a.py" classname="a.D" name="test_y" time="2.5"/>
+          <testcase file="tests/b.py" classname="b" name="test_z[&lt;tag&gt;]" time="3.0"><failure/></testcase>
+          <testcase file="skip.py" name="skipped" time="60"><skipped/></testcase>
+        </testsuite>"""
+        retry = _junit_xml([("b", "test_z[&lt;tag&gt;]", "pass")])
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = Path(tmp) / "summary.md"
+            result, calls, _, _ = self._run_pytest_step(
+                [(1, first), (0, retry)], env_over={"GITHUB_STEP_SUMMARY": str(summary)})
+            self.assertEqual(result.status, "passed")
+            report = summary.read_text(encoding="utf-8")
+        self.assertIn("junit_family=xunit1", calls[0])  # pytest includes file paths
+        self.assertLess(report.index("tests/a.py"), report.index("tests/b.py"))
+        self.assertIn("4.50", report)
+        self.assertLess(report.index("b::test_z"), report.index("a.D::test_y"))
+        self.assertNotIn("skip.py", report)
+        self.assertNotIn("<tag>", report)
+        self.assertIn("Passed on retry", report)
+
+    def test_summary_write_error_preserves_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result, _, _, _ = self._run_pytest_step(
+                [(1, _junit_xml([("a", "test_x", "fail")]))], retry_flakes=0,
+                env_over={"GITHUB_STEP_SUMMARY": tmp})
+        self.assertEqual(result.failures, ["a::test_x"])
+        self.assertEqual(result.status, "failed")
+
+    def test_summary_keeps_top_files_and_tests_for_a_failing_shard(self):
+        cases = "".join(
+            f'<testcase file="file{i}.py" classname="m" name="test_{i}" time="{i}"/>'
+            for i in range(1, 35)
+        )
+        xml = f'<testsuite>{cases}<testcase name="broken" time="NaN"><failure/></testcase></testsuite>'
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = Path(tmp) / "summary.md"
+            result, _, _, _ = self._run_pytest_step(
+                [(1, xml)], retry_flakes=0, env_over={"GITHUB_STEP_SUMMARY": str(summary)})
+            report = summary.read_text(encoding="utf-8")
+        self.assertEqual(result.status, "failed")
+        self.assertEqual(report.count(".py\n"), 20)
+        self.assertEqual(report.count("m::test_"), 30)
+        self.assertIn("file15.py", report)
+        self.assertIn("m::test_5", report)
+
     def test_default_retry_zero_keeps_no_cacheprovider_and_never_retries(self):
         fail_xml = _junit_xml([("m", "test_ok", "pass"), ("m", "test_flaky", "fail")])
         res, calls, _, _ = self._run_pytest_step([(1, fail_xml)], retry_flakes=0)
@@ -949,7 +996,17 @@ class CmakeDefineAndShard(unittest.TestCase):
         if yaml is not None:
             data = yaml.safe_load(text)
             win = data["jobs"]["windows"]
-            self.assertEqual(win["strategy"]["max-parallel"], 2)
+            self.assertEqual(win["strategy"]["max-parallel"], 3)
+            self.assertEqual(data["jobs"]["linux"]["strategy"]["max-parallel"], 2)
+            self.assertNotIn("macos", data["jobs"])
+            mac = yaml.safe_load(wf_path.with_name("check-macos.yml").read_text(encoding="utf-8"))
+            self.assertNotEqual(mac["concurrency"]["group"], data["concurrency"]["group"])
+            self.assertTrue(any("--only py-tools" in step.get("run", "") for step in mac["jobs"]["macos"]["steps"]))
+            for event in ("push", "pull_request"):
+                # PyYAML parses the unquoted workflow key 'on' as True.
+                triggers = data[True][event]
+                self.assertEqual(set(mac[True][event]["paths"]),
+                                 set(triggers["paths"]) | {".github/workflows/check-macos.yml"})
             inc = win["strategy"]["matrix"]["include"]
             self.assertEqual([(e["only"], e.get("shard")) for e in inc[:2]], [("py-tests", "1/2"), ("py-tests", "2/2")])
             self.assertEqual({e["only"] for e in inc}, {"py-tests", "py-serve", "py-tools", "cmake-cpu"})
