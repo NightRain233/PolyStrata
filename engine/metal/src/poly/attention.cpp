@@ -35,7 +35,7 @@ void store(const float* x,void* cache,void* scales,int n,int64_t pos,const long 
 }
 void head_norm_rope(const float* x,int stride,const float* w,float* y,int dim,int heads,int rot,float theta,
                     int64_t pos,int rows,float eps,void* s,const float* freq,const int32_t* axes,int sections,const long long* at) {
-    if(dim<=0 || dim>1024 || std::abs(rot)>dim || rot%2 || sections<=0) throw std::invalid_argument("Metal head norm/rope shape");
+    if(dim<=0 || dim>1024 || rot<0 || rot>dim || rot%2 || sections<=0) throw std::invalid_argument("Metal head norm/rope shape");
     Args a; a.p[0]=x;a.p[1]=w;a.p[2]=y;a.p[3]=freq;a.p[4]=axes;a.p[5]=at;
     a.dim=dim;a.stride=stride;a.heads=heads;a.rot=rot;a.scale=theta;a.pos=pos;a.rows=rows;a.eps=eps;a.sections=sections;
     if(__builtin_expect(gpu::metal::prof_level()>0,0)) {
@@ -53,7 +53,7 @@ void head_norm_rope(const float* x,int stride,const float* w,float* y,int dim,in
 }
 void head_norm_rope_rows(const float* x,int stride,const float* w,float* y,int dim,int heads,int rot,float theta,
                          int rows,float eps,void* s,int sections,const long long* turns) {
-    if(dim<=0 || dim>1024 || std::abs(rot)>dim || rot%2 || sections<=0) throw std::invalid_argument("Metal head norm/rope rows shape");
+    if(dim<=0 || dim>1024 || rot<0 || rot>dim || rot%2 || sections<=0) throw std::invalid_argument("Metal head norm/rope rows shape");
     if(rows<=0) return;
     Args a; a.p[0]=x;a.p[1]=w;a.p[2]=y;a.p[5]=turns;
     a.dim=dim;a.stride=stride;a.heads=heads;a.rot=rot;a.scale=theta;a.pos=0;a.rows=rows;a.eps=eps;a.sections=sections;a.kind=1;

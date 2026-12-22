@@ -424,7 +424,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 41;
+constexpr uint32_t kPolyEngineAbiRev = 42;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -2781,8 +2781,7 @@ protected:
     bool eval_aborted_ = false;                                    ///< true when the latest eval()/run() returned early on abort
 
     // A prompt batch's MoE (moe_rows).  A row is a token and one of the experts it routes to.
-    std::unique_ptr<Mmq> mmq_;   ///< null when the card has no MMQ tile for the experts' or dense mats' types
-    bool moe_tiles_ = false;     ///< true only when at least one MoE layer uses MMQ tiles (governs staging/lending)
+    std::unique_ptr<Mmq> mmq_;   ///< null when the card has no MMQ tile for the experts' types
     float *gu_ = nullptr, *hx_ = nullptr, *dx_ = nullptr;   ///< the rows' gate|up, hidden and down values
     float* hf_ = nullptr;   ///< the power of two a row was divided by for its half sums (guard_half_sums())
     void *mq_ = nullptr, *mq2_ = nullptr;                   ///< the rows quantized for the two products
@@ -3014,7 +3013,6 @@ protected:
     friend struct InklingBellTestAccess;
     friend struct ColdLutTestAccess;
     friend struct MetalElasticReserveTestAccess;
-    friend struct Spark25TestAccess;
     friend struct SaveExtraOnlyTestAccess;
     bool next_read_ = false;                      ///< a read whose layers' last calls may copy the next one's experts
     uint8_t* next_pin_[2] = {nullptr, nullptr};   ///< the gathered experts, as the staging buffer lays them out

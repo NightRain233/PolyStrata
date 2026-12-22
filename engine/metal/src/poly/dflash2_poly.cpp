@@ -1460,7 +1460,7 @@ struct DFlash2Drafter::Impl {
 
     void launch_attention(int layer_idx, cudaStream_t st, int n_spec = 0) {
         const int gqa = cfg.num_heads / cfg.num_kv_heads;
-        const int q_tiles = (gqa + 3) / 4;
+        const int q_tiles = gqa / 4;
         const int n_tiles = cfg.num_kv_heads * q_tiles;
         const int win = cfg.use_sliding_window ? cfg.sliding_window : 0;
         const int causal = cfg.is_causal ? 1 : 0;
@@ -2108,7 +2108,7 @@ struct DFlash2Drafter::Impl {
         const size_t hkv = (size_t) cfg.num_kv_heads * kHd;
         const size_t dyn_s = (size_t) (2 * cfg.conv_kernel_size * (cfg.hidden_size / cfg.conv_group_size));
         const size_t gqa = (size_t) (cfg.num_heads / cfg.num_kv_heads);
-        const size_t n_tiles = (size_t) cfg.num_kv_heads * ((gqa + 3u) / 4u);
+        const size_t n_tiles = (size_t) cfg.num_kv_heads * (gqa / 4);
         const size_t x_max = std::max({N, I, hq});
         const size_t xq_head_b = kernels::native_q8_1_bytes(cfg.hidden_size, kMsMaxHeadRows);
         auto dev = [&](auto** p, size_t cnt) {
@@ -2246,7 +2246,7 @@ struct DFlash2Drafter::Impl {
             const int dyn_half = cfg.conv_kernel_size * (N / G);
             const bool bf16 = (wquant == WeightQuant::kBF16);
             const int gqa = cfg.num_heads / cfg.num_kv_heads;
-            const int q_tiles = (gqa + 3) / 4;
+            const int q_tiles = gqa / 4;
             const int n_tiles = cfg.num_kv_heads * q_tiles;
             const int win = cfg.use_sliding_window ? cfg.sliding_window : 0;
             const int causal = cfg.is_causal ? 1 : 0;
@@ -2744,10 +2744,6 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
         const JsonVal* v = obj.get(k);
         return (v && v->type == JsonVal::kNum) ? (float) v->num : def;
     };
-    auto get_d = [&](const JsonVal& obj, const char* k, double def) -> double {
-        const JsonVal* v = obj.get(k);
-        return (v && v->type == JsonVal::kNum) ? v->num : def;
-    };
     auto get_b = [&](const JsonVal& obj, const char* k, bool def) -> bool {
         const JsonVal* v = obj.get(k);
         return (v && v->type == JsonVal::kBool) ? v->b : def;
@@ -2766,19 +2762,9 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
     C.is_causal = get_b(jcfg, "is_causal", false);
     C.use_gemma_norm = get_b(jcfg, "use_gemma_norm", false);
     C.rms_norm_eps = get_f(jcfg, "rms_norm_eps", 1e-6f);
-    double rope_theta_d = get_d(jcfg, "rope_theta", 10000.0);
-    if (const JsonVal* rs = jcfg.get("rope_scaling")) rope_theta_d = get_d(*rs, "rope_theta", rope_theta_d);
-    if (const JsonVal* rp = jcfg.get("rope_parameters")) rope_theta_d = get_d(*rp, "rope_theta", rope_theta_d);
-    C.rope_theta = (float) rope_theta_d;
-
-    if (opts.ring_window_fallback && !C.use_sliding_window) {
-        C.use_sliding_window = true;
-        C.sliding_window = kRing - 16;
-        std::fprintf(stderr,
-                     "strata-poly: dflash2_poly: config has use_sliding_window=false; enabling bounded %d-token "
-                     "drafter ring fallback (target remains full-context lossless)\n",
-                     C.sliding_window);
-    }
+    C.rope_theta = get_f(jcfg, "rope_theta", 10000.0f);
+    if (const JsonVal* rs = jcfg.get("rope_scaling")) C.rope_theta = get_f(*rs, "rope_theta", C.rope_theta);
+    if (const JsonVal* rp = jcfg.get("rope_parameters")) C.rope_theta = get_f(*rp, "rope_theta", C.rope_theta);
 
     const JsonVal* dc = jcfg.get("dflash_config");
     if (!dc || dc->type != JsonVal::kObj) {
@@ -2818,7 +2804,7 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
         C.intermediate_size <= 0 || C.intermediate_size % 512 != 0 ||
         C.num_layers < 1 || C.num_layers > 8 || C.head_dim != kHd ||
         C.num_kv_heads < 1 || C.num_kv_heads > 16 || C.num_heads < C.num_kv_heads ||
-        C.num_heads % C.num_kv_heads != 0 || (C.num_heads % 4) != 0 ||
+        C.num_heads % C.num_kv_heads != 0 || ((C.num_heads / C.num_kv_heads) % 4) != 0 ||
         C.block_size < 2 || C.block_size > kMaxRows || C.conv_kernel_size != 2 ||
         C.conv_group_size <= 0 || C.hidden_size % C.conv_group_size != 0 ||
         ((2 * C.conv_kernel_size * (C.hidden_size / C.conv_group_size)) % 16) != 0 ||
@@ -3126,7 +3112,7 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
     const size_t B = kMaxRows;
     const size_t CL = kLandingRows;
     const size_t max_k_act = std::max<size_t>({(size_t) TAP_N, (size_t) I, (size_t) HQ, (size_t) N});
-    const int n_tiles = C.num_kv_heads * (((C.num_heads / C.num_kv_heads) + 3) / 4);
+    const int n_tiles = C.num_kv_heads * ((C.num_heads / C.num_kv_heads) / 4);
 
     bool ok = dev_alloc(&impl_->d_meta, 32) &&
               dev_alloc(&impl_->d_cmeta, 32) &&
@@ -3241,7 +3227,7 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
 
     float inv_hi[64], inv_lo[64];
     for (int i = 0; i < 64; ++i) {
-        const double inv = std::pow(rope_theta_d, -(double) (2 * i) / (double) kHd);
+        const double inv = std::pow((double) C.rope_theta, -(double) (2 * i) / (double) kHd);
         inv_hi[i] = (float) inv;
         inv_lo[i] = (float) (inv - (double) inv_hi[i]);
     }

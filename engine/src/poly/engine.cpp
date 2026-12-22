@@ -18,10 +18,8 @@
 #include "gemma4.hpp"
 #include "glm5next.hpp"
 #include "kolibri1.hpp"
-#include "spark25.hpp"
 #include "lfm2moe.hpp"
 #include "flint.hpp"
-#include "nanbeige.hpp"
 #include "inkling2.hpp" // its kernels: inkling2.cu, and metal/src/poly/inkling.cpp on Metal
 #include "qwen4.hpp"
 #include "qwen4_loop.hpp"    // its kernels: qwen4.cu, and metal/src/poly/qwen4.cpp on Metal
@@ -1121,7 +1119,6 @@ template <class P, class F> void expert_runs(const Layer& L, int n_expert, P&& t
 
 // Lines of "layer expert count".  A missing file is not an error: the first run writes it.
 void read_profile(const std::string& path, int n_layer, int n_expert, std::vector<int64_t>& out) {
-    if (n_expert <= 0) return;
     FILE* f = std::fopen(path.c_str(), "r");
     if (!f) return;
     out.assign((size_t) n_layer * n_expert, 0);
@@ -1319,7 +1316,7 @@ double card_gbs(int d) {
 // of different speeds, "auto" may take another start and swap the cards (*swap: the second device takes the first
 // layers) where split_plan.hpp estimates that clearly faster: the loop on the faster card.
 std::vector<int> layer_starts(const std::string& split, const Shards& file, int n_layer, int cards, int keep_lo = 0,
-                              int keep_hi = 0, int loop_runs = 1, bool* swap = nullptr, int weight_period = 0) {
+                              int keep_hi = 0, int loop_runs = 1, bool* swap = nullptr) {
     if (split.empty() || cards < 2) return {};
     const auto inside = [&](int il) { return il > keep_lo && il < keep_hi; };
     std::vector<int> starts{0};
@@ -1351,26 +1348,14 @@ std::vector<int> layer_starts(const std::string& split, const Shards& file, int 
     std::vector<double> before((size_t) n_layer + 1, 0.0);   // the bytes of the layers before each one
     std::vector<SplitLayer> layers((size_t) n_layer);         // split_plan.hpp's
     double head = 0;
-    const int phys_lim = weight_period > 0 ? weight_period : n_layer;
     file.each([&](const TensorInfo& t) {
         int il = -1;
-        if (std::sscanf(t.name.c_str(), "blk.%d.", &il) == 1 && il >= 0 && il < phys_lim) {
-            const double bytes = (double) file.payload(t);
-            const bool is_exp = t.name.find("_exps.") != std::string::npos;
-            if (weight_period > 0) {
-                // Whole-stack looped architectures (e.g. nanbeige) reuse physical block il at logical layers
-                // il, il + weight_period, ...; credit each logical layer with its physical block's footprint so
-                // auto-split divides logical layers evenly instead of bunching cuts inside Pass 0.
-                for (int dst = il; dst < n_layer; dst += weight_period) {
-                    before[(size_t) dst + 1] += bytes;
-                    (is_exp ? layers[(size_t) dst].experts : layers[(size_t) dst].dense) += bytes;
-                }
-            } else {
-                before[(size_t) il + 1] += bytes;
-                (is_exp ? layers[(size_t) il].experts : layers[(size_t) il].dense) += bytes;
-            }
+        if (std::sscanf(t.name.c_str(), "blk.%d.", &il) == 1 && il >= 0 && il < n_layer) {
+            before[(size_t) il + 1] += (double) file.payload(t);
+            (t.name.find("_exps.") != std::string::npos ? layers[(size_t) il].experts : layers[(size_t) il].dense) +=
+                (double) file.payload(t);
         }
-        else if (il >= phys_lim || t.name == "output.weight")   // the draft block, the output
+        else if (il >= n_layer || t.name == "output.weight")   // the draft block, the output
             head += (double) file.payload(t);
     });
     if (!file.find("output.weight") && file.find("token_embd.weight"))   // the output is the token table
@@ -4005,7 +3990,7 @@ size_t Engine::metal_shrink_cache(size_t target_bytes) {
         if (was_all_cached && !all_cached()) {
             fit_metal_stage();
             ensure_stage();
-            if (moe_tiles_ && !h_stage_[0]) stage_pins();
+            if (mmq_ && !h_stage_[0]) stage_pins();
             if (!swap_ && cached_ > 0 && opt_.expert_swaps != 0) start_swaps();
         }
     }
@@ -5797,7 +5782,7 @@ void Engine::shrink_cache(size_t bytes) {
     if (was_all_cached != all_cached()) {
         invalidate_card_moe_graphs();
         if (was_all_cached && !all_cached()) {
-            if (moe_tiles_ && !h_stage_[0]) stage_pins();
+            if (mmq_ && !h_stage_[0]) stage_pins();
             if (!swap_ && cached_ > 0 && opt_.expert_swaps > 0) start_swaps();
             if (swap_ && cached_ > 0 && !all_cached()) start_async_ranker();
 #if !defined(STRATA_GPU_METAL)
@@ -5912,81 +5897,26 @@ void Engine::load_shape() {
     const TensorInfo* te = gg_->find("token_embd.weight");
     n_vocab_ = vocab ? (int) vocab->u : te && te->shape.size() == 2 ? (int) te->shape[1] : 0;
     rms_eps_ = shape_f("attention.layer_norm_rms_epsilon");
-    const MetaValue* arch = gg_->get("general.architecture");
-    const bool dense_qwen35 = arch && arch->s == "qwen35";
-    const bool dense_spark25 = arch && arch->s == "spark2_5";
-    const bool dense_nanbeige = arch && arch->s == "nanbeige";
-    const MetaValue* exp_cnt = meta_in(*gg_, "expert_count");
-    const bool dense_arch = dense_qwen35 || dense_spark25 || dense_nanbeige;
+    n_expert_ = shape_i("expert_count");
+    n_used_ = shape_i("expert_used_count");
+    n_ff_exp_ = shape_i("expert_feed_forward_length");
+    const MetaValue* shexp = meta_in(*gg_, "expert_shared_feed_forward_length");
+    n_ff_shexp_ = shexp ? (int) shexp->u : n_ff_exp_;
+
     auto need = [](bool ok, const char* what) {
         if (!ok) throw std::runtime_error(std::string("unsupported model: ") + what);
     };
     need(n_layer_ > 0 && n_embd_ > 0 && n_embd_ % 32 == 0 && n_vocab_ > 0, "bad block_count or embedding_length");
-    if (dense_arch) {
-        const auto is_int_meta = [](const MetaValue& v) {
-            return v.is_num() && v.type != MetaType::BOOL && v.type != MetaType::F32 && v.type != MetaType::F64;
-        };
-        if (dense_qwen35) {
-            need(!exp_cnt || (is_int_meta(*exp_cnt) && exp_cnt->u == 0),
-                 "qwen35 cannot have routed experts (use qwen35moe)");
-        } else if (dense_nanbeige) {
-            need(!exp_cnt || (is_int_meta(*exp_cnt) && exp_cnt->u == 0),
-                 "nanbeige cannot have routed experts");
-        }
-        n_expert_ = 0;
-        n_used_ = 0;
-        n_ff_exp_ = 0;
-        n_ff_shexp_ = 0;
-        if (dense_qwen35) {
-            const MetaValue* ffl = meta_in(*gg_, "feed_forward_length");
-            if (ffl && ffl->type == MetaType::ARRAY) {
-                const int n_all_meta = n_layer_ + (nextn ? (int) nextn->u : 0);
-                need((int) ffl->items.size() == n_layer_ || (int) ffl->items.size() == n_all_meta,
-                     "bad feed_forward_length");
-                need(!ffl->items.empty() && is_int_meta(ffl->items[0]) && ffl->items[0].u > 0 &&
-                         ffl->items[0].u <= (uint64_t) INT_MAX,
-                     "bad feed_forward_length");
-                const uint64_t first_ff = ffl->items[0].u;
-                for (const MetaValue& it : ffl->items)
-                    need(is_int_meta(it) && it.u == first_ff, "non-uniform feed_forward_length");
-                n_ff_ = (int) first_ff;
-            } else {
-                need(!ffl || (is_int_meta(*ffl) && ffl->u > 0 && ffl->u <= (uint64_t) INT_MAX),
-                     "bad feed_forward_length");
-                n_ff_ = shape_i("feed_forward_length");
-            }
-        } else {
-            n_ff_ = shape_i("feed_forward_length");
-        }
-        need(n_ff_ > 0 && n_ff_ % 32 == 0, "bad feed_forward_length");
-    } else {
-        n_expert_ = shape_i("expert_count");
-        n_used_ = shape_i("expert_used_count");
-        n_ff_exp_ = shape_i("expert_feed_forward_length");
-        const MetaValue* shexp = meta_in(*gg_, "expert_shared_feed_forward_length");
-        n_ff_shexp_ = shexp ? (int) shexp->u : n_ff_exp_;
-        need(n_used_ >= 1 && n_used_ <= kMaxUsed && n_used_ <= n_expert_, "bad expert_used_count");
-    }
+    need(n_used_ >= 1 && n_used_ <= kMaxUsed && n_used_ <= n_expert_, "bad expert_used_count");
 
     // a block from another file must be this model's: a pruned model's has fewer experts to choose among
     if (block_ && block_ != gg_.get()) {
-        if (n_expert_ == 0) {
-            const TensorInfo* gate = tensor(n_layer_, "ffn_gate.weight");
-            if (!gate || gate->shape.size() != 2 || (int64_t) gate->shape[0] != n_embd_ ||
-                (int64_t) gate->shape[1] != n_ff_)
-                throw std::runtime_error(opt_.draft_model + " is not a file of this model: its block's FFN gate is " +
-                                         (gate ? shape_of(*gate) : std::string("missing")) +
-                                         ", the model's layers have [" + std::to_string(n_embd_) + ", " +
-                                         std::to_string(n_ff_) + "]");
-        } else {
-            const TensorInfo* gate = tensor(n_layer_, "ffn_gate_inp.weight");
-            if (!gate || gate->shape.size() != 2 || (int64_t) gate->shape[0] != n_embd_ ||
-                (int64_t) gate->shape[1] != n_expert_)
-                throw std::runtime_error(opt_.draft_model + " is not a file of this model: its block's router is " +
-                                         (gate ? shape_of(*gate) : std::string("missing")) +
-                                         ", the model's layers have [" + std::to_string(n_embd_) + ", " +
-                                         std::to_string(n_expert_) + "]");
-        }
+        const TensorInfo* gate = tensor(n_layer_, "ffn_gate_inp.weight");
+        if (!gate || gate->shape.size() != 2 || (int64_t) gate->shape[0] != n_embd_ ||
+            (int64_t) gate->shape[1] != n_expert_)
+            throw std::runtime_error(opt_.draft_model + " is not a file of this model: its block's router is " +
+                                     (gate ? shape_of(*gate) : std::string("missing")) + ", the model's layers have [" +
+                                     std::to_string(n_embd_) + ", " + std::to_string(n_expert_) + "]");
     }
 }
 
@@ -6165,22 +6095,21 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
         o.snap_dtype = SnapDtype::kF32;
     }
 #endif
-    // Clover is a qwen35moe model trained to also guess a block of tokens at once; qwen35 is the dense sibling (Qwen35)
-    const bool qwen35_moe = name == "qwen35moe" || name == "clover_moe";
-    const bool qwen35 = qwen35_moe || name == "qwen35";
+    // Clover is a qwen35moe model trained to also guess a block of tokens at once (Qwen35)
+    const bool qwen35 = name == "qwen35moe" || name == "clover_moe";
     const bool qwen4 = name == "qwen4exp";
-    const bool nanbeige = name == "nanbeige";
     if (!o.ple_gguf.empty() && !qwen4)
         throw std::runtime_error("--ple-gguf is supported only for qwen4exp; this is a '" + name + "' model");
-    if (o.kv_format == KvFmt::kQ8_0 && !qwen35 && !qwen4 && !nanbeige && name != "kolibri1" && name != "spark2_5" &&
-        name != "flint" && name != "lfm2moe" && name != "laguna" && name != "inkling2_loop" && name != "inkling2")
-        throw std::runtime_error("--kv q8_0 is supported for qwen35moe, qwen4exp, nanbeige, kolibri1, spark2_5, flint, "
-                                 "lfm2moe, laguna and Inkling 2 models in v1; this is a '" + name + "' model");
-    // q4_0 is Qwen35's, Qwen4's, Nanbeige's and Inkling 2's (the other architectures read a q8_0 cache, not this one,
-    // and would run fp16 without a word)
-    if (o.kv_format == KvFmt::kQ4_0 && !qwen35 && !qwen4 && !nanbeige && name != "inkling2_loop" && name != "inkling2")
-        throw std::runtime_error("--kv q4_0 is supported for qwen35moe, qwen4exp, nanbeige and Inkling 2 models in v1; "
-                                 "this is a '" + name + "' model");
+    if (o.kv_format == KvFmt::kQ8_0 && !qwen35 && !qwen4 && name != "kolibri1" && name != "flint" && name != "lfm2moe" &&
+        name != "laguna" && name != "inkling2_loop" &&
+        name != "inkling2")
+        throw std::runtime_error("--kv q8_0 is supported for qwen35moe, qwen4exp, kolibri1, flint, lfm2moe, laguna and "
+                                 "Inkling 2 models in v1; this is a '" + name + "' model");
+    // q4_0 is Qwen35's, Qwen4's and Inkling 2's (the other architectures read a q8_0 cache, not this one, and would
+    // run fp16 without a word)
+    if (o.kv_format == KvFmt::kQ4_0 && !qwen35 && !qwen4 && name != "inkling2_loop" && name != "inkling2")
+        throw std::runtime_error("--kv q4_0 is supported for qwen35moe, qwen4exp and Inkling 2 models in v1; this is a '" +
+                                 name + "' model");
     // --kv-resident streams the attention caches from host RAM: Qwen35's and Qwen4's (kv_stage_, the pinned rows)
     if (o.kv_resident > 0 && !qwen35 && !qwen4)
         throw std::runtime_error("--kv-resident is supported for qwen35moe and qwen4exp models in v1; this is a '" +
@@ -6202,8 +6131,8 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
     // Inkling 2: the inkling2_loop files llama.cpp runs, or Unsloth's own layout of the same weights ("inkling2")
     const bool inkling = name == "inkling2_loop" || name == "inkling2";
     if (o.basinkv) {
-        if (!qwen35 && !qwen4 && !inkling && !nanbeige)
-            throw std::runtime_error("--basinkv is supported for qwen35moe / clover_moe / qwen4exp / inkling2 / nanbeige models in v1; this is a '" +
+        if (!qwen35 && !qwen4 && !inkling)
+            throw std::runtime_error("--basinkv is supported for qwen35moe / clover_moe / qwen4exp / inkling2 models in v1; this is a '" +
                                      name + "' model");
         if (!basinkv_gpu_available())
             throw std::runtime_error("--basinkv is not supported on this backend (requires CUDA, HIP, or Metal)");
@@ -6276,10 +6205,10 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
         throw std::runtime_error("--kv int8 and --kv int8k are Gemma 4's; for a qwen35moe or kolibri1 model use "
                                  "--kv q8_0 (this is a '" + name + "' model)");
     // route_cached(): the engine's is qwen35moe's/qwen4exp's router (softmax weights); Inkling 2 has its own
-    if (o.cache_bias > 0.f && !qwen35_moe && !qwen4 && !inkling)
+    if (o.cache_bias > 0.f && !qwen35 && !qwen4 && !inkling)
         throw std::runtime_error("--cache-bias is supported for qwen35moe, qwen4exp and Inkling 2 models; this is a '" +
                                  name + "' model");
-    if ((o.cache_bias_from_rank > 0 || o.consensus_bias > 0.f) && !qwen35_moe && !qwen4)
+    if ((o.cache_bias_from_rank > 0 || o.consensus_bias > 0.f) && !qwen35 && !qwen4)
         throw std::runtime_error("--cache-bias-from-rank and --consensus-bias are supported for qwen35moe and qwen4exp "
                                  "models; this is a '" + name + "' model");
     const bool gemma4 = name == "gemma4";
@@ -6327,10 +6256,8 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
         if (name == "lfm2moe") return std::make_unique<Lfm2Moe>();
         if (name == "flint") return std::make_unique<Flint>();
         if (name == "kolibri1") return std::make_unique<Kolibri1>();
-        if (name == "spark2_5") return std::make_unique<Spark25>();
         if (inkling) return std::make_unique<Inkling2>();
         if (qwen4) return std::make_unique<Qwen4>();
-        if (nanbeige) return std::make_unique<Nanbeige>();
 #if !defined(STRATA_GPU_METAL)
         if (name == "laguna") return std::make_unique<Laguna>();
 #endif
@@ -6394,24 +6321,10 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
             keep_hi = lcfg.core_end;
             loop_runs = o.loop_passes > 0 ? o.loop_passes : lcfg.num_passes;
         }
-        const uint64_t nextn_u = nextn ? nextn->u : 0;
-        if (blocks->u <= nextn_u || blocks->u - nextn_u > 1024u)
-            throw std::runtime_error("unsupported model: bad " + name + ".block_count");
-        const uint64_t phys_blocks_u = blocks->u - nextn_u;
-        int n_blocks = (int) phys_blocks_u;
-        int weight_period = 0;
-        if (nanbeige) {
-            const MetaValue* nl = file.get(name + ".num_loops");
-            const uint64_t loops_u = nl ? nl->u : 1u;
-            if (loops_u < 1u || loops_u > 1024u || phys_blocks_u * loops_u > 1024u)
-                throw std::runtime_error("unsupported model: bad " + name + ".num_loops");
-            n_blocks = (int) (phys_blocks_u * loops_u);
-            if (loops_u > 1u) weight_period = (int) phys_blocks_u;
-        }
         int was = 0;
         ck(cudaGetDevice(&was), "cudaGetDevice");
-        starts = layer_starts(o.layer_split, file, n_blocks, cards, keep_lo,
-                              keep_hi, loop_runs, &swap, weight_period);
+        starts = layer_starts(o.layer_split, file, (int) blocks->u - (nextn ? (int) nextn->u : 0), cards, keep_lo,
+                              keep_hi, loop_runs, &swap);
         ck(cudaSetDevice(was), "cudaSetDevice");
     }
     if (starts.empty()) {
@@ -7765,7 +7678,7 @@ Engine::PostCacheVramBreakdown Engine::post_cache_vram_breakdown() const {
         }
     }
 #endif
-    if (moe_tiles_ && !stage_ && !pool_on_ && stage_narrow_ > 0) bd.stage = stage_narrow_ + 256 + kTail;
+    if (mmq_ && !stage_ && !pool_on_) bd.stage = stage_narrow_ + 256 + kTail;
     return bd;
 }
 
@@ -7955,7 +7868,7 @@ void Engine::fill_expert_cache() {
             est_all += sb * (size_t) n_expert_;
         }
         size_t pinned_after = card_state_bytes();
-        if (moe_tiles_) pinned_after += 2 * (chunk_bytes_ ? chunk_bytes_ : (size_t(64) << 20));
+        if (mmq_) pinned_after += 2 * (chunk_bytes_ ? chunk_bytes_ : (size_t(64) << 20));
         if (opt_.expert_swaps != 0) pinned_after += kSwapPins * est_slot_max;
         const char* asked_mirror = std::getenv("STRATA_POLY_MIRROR");
         const bool mirror_off = asked_mirror && asked_mirror[0] == '0';
@@ -8003,7 +7916,7 @@ void Engine::fill_expert_cache() {
     const size_t stage_slack = (size_t(opt_.stage_mib > 0 ? opt_.stage_mib : 128) + 8) << 20;
     if (pool_on_ && !claim_later) {
         free_b = vpool_bytes();
-        reserve = (stage_map_.base || !moe_tiles_)
+        reserve = (stage_map_.base || !mmq_)
                       ? 0
                       : (stage_pool_bytes_ > 0 && stage_bytes_ > 0
                              ? std::min(stage_slack, up_to(stage_bytes_ + 256 + kTail, pg_))
@@ -8153,7 +8066,7 @@ void Engine::fill_expert_cache() {
                                                        : "of the card's free VRAM"),
                      limit >> 20);
         free_b = vpool_bytes();
-        const size_t eff_stage_slack = (stage_map_.base || !moe_tiles_)
+        const size_t eff_stage_slack = (stage_map_.base || !mmq_)
                                            ? 0
                                            : (stage_pool_bytes_ > 0 && stage_bytes_ > 0
                                                   ? std::min(stage_slack, up_to(stage_bytes_ + 256 + kTail, pg_))
@@ -8204,7 +8117,7 @@ void Engine::fill_expert_cache() {
             // Only reserve post-fill allocations that have not happened yet: stage_, kSwapPins pinned swap
             // buffers (2, not 64), h_state_, and init_cushion. scratch_ and state_ were already allocated
             // in alloc() before fill_expert_cache() and are already reflected in free_b / currentAllocatedSize().
-            if (moe_tiles_ && !stage_) {
+            if (mmq_ && !stage_) {
                 if (opt_.stage_fit && opt_.stage_mib <= 0) {
                     const int trunk_lim = std::min((int) layers_.size(), n_layer_);
                     const bool ring = stage_ring_enabled();
@@ -8743,7 +8656,7 @@ void Engine::fill_expert_cache() {
 }
 
 void Engine::ensure_stage() {
-    if (!moe_tiles_ || stage_) return;
+    if (!mmq_ || stage_) return;
 #if defined(STRATA_GPU_METAL)
     if (opt_.metal_balanced && all_cached()) return;
 #endif
@@ -9197,7 +9110,7 @@ void Engine::resize_card_cache(int mib) {
         if (swap_ && cached_ > 0 && !all_cached()) start_async_ranker();
         if (was_all_cached != all_cached()) {
             invalidate_card_moe_graphs();
-            if (moe_tiles_ && !all_cached() && !h_stage_[0]) stage_pins();
+            if (mmq_ && !all_cached() && !h_stage_[0]) stage_pins();
         }
         return;
     }
@@ -9240,7 +9153,7 @@ void Engine::resize_card_cache(int mib) {
                     const auto refresh_pool_budget = [&]() {
                         const size_t stage_slack = (size_t(opt_.stage_mib > 0 ? opt_.stage_mib : 128) + 8) << 20;
                         const size_t pool_reserve =
-                            (stage_map_.base || !moe_tiles_)
+                            (stage_map_.base || !mmq_)
                                 ? 0
                                 : (stage_pool_bytes_ > 0 && stage_bytes_ > 0
                                        ? std::min(stage_slack, up_to(stage_bytes_ + 256 + kTail, pg_))
@@ -9672,7 +9585,7 @@ void Engine::resize_card_cache(int mib) {
     if (swap_ && cached_ > 0 && !all_cached()) start_async_ranker();
     if (was_all_cached != all_cached()) {
         invalidate_card_moe_graphs();
-        if (moe_tiles_ && !all_cached() && !h_stage_[0]) stage_pins();
+        if (mmq_ && !all_cached() && !h_stage_[0]) stage_pins();
     }
 }
 
@@ -9962,15 +9875,15 @@ size_t Engine::layout_prompt_buffers(int cap_rows, bool assign) {
         scratch_at_ = prev_at;
         if (!assign && prev_scratch != nullptr) use_scratch(was_batch);
     }
-    const size_t rr = moe_tiles_ ? (size_t) cap_rows * (size_t) n_used_ : 0;
+    const size_t rr = (size_t) cap_rows * (size_t) n_used_;
     const size_t sizes[] = {
         rr * 2 * (size_t) n_ff_exp_ * sizeof(float),
         rr * (size_t) n_ff_exp_ * sizeof(float),
         rr * (size_t) n_embd_ * sizeof(float),
-        std::max(rr, (size_t) cap_rows) * sizeof(float),
-        moe_tiles_ ? Mmq::q8_bytes((int64_t) rr, n_embd_) : 0,
-        moe_tiles_ ? Mmq::q8_bytes((int64_t) rr, n_ff_exp_) : 0,
-        (moe_tiles_ && prompt_mixed_tiles_) ? Mmq::q8_bytes((int64_t) rr, n_embd_) : 0,
+        rr * sizeof(float),
+        Mmq::q8_bytes((int64_t) rr, n_embd_),
+        Mmq::q8_bytes((int64_t) rr, n_ff_exp_),
+        prompt_mixed_tiles_ ? Mmq::q8_bytes((int64_t) rr, n_embd_) : 0,
         Mmq::q8_bytes(cap_rows, prompt_q_max_),
         two_scratch_ ? cap_batch_floats * sizeof(float) : 0,
     };
@@ -9981,13 +9894,13 @@ size_t Engine::layout_prompt_buffers(int cap_rows, bool assign) {
     }
     if (assign && prompt_map_.base) {
         uint8_t* const base = (uint8_t*) prompt_map_.base;
-        gu_ = moe_tiles_ ? (float*) (base + at[0]) : nullptr;
-        hx_ = moe_tiles_ ? (float*) (base + at[1]) : nullptr;
-        dx_ = moe_tiles_ ? (float*) (base + at[2]) : nullptr;
+        gu_ = (float*) (base + at[0]);
+        hx_ = (float*) (base + at[1]);
+        dx_ = (float*) (base + at[2]);
         hf_ = (float*) (base + at[3]);
-        mq_ = moe_tiles_ ? base + at[4] : nullptr;
-        mq2_ = moe_tiles_ ? base + at[5] : nullptr;
-        mqu_ = (moe_tiles_ && prompt_mixed_tiles_) ? base + at[6] : nullptr;
+        mq_ = base + at[4];
+        mq2_ = base + at[5];
+        mqu_ = prompt_mixed_tiles_ ? base + at[6] : nullptr;
         mqx_ = base + at[7];
         mqx_bytes_ = sizes[7];
         prompt_cap_rows_ = cap_rows;
@@ -10460,7 +10373,7 @@ void Engine::end_read(bool allow_refill) {
 void Engine::trim_stage() {
 #if defined(STRATA_VMM_RELEASE_WITH_ADDRESSES) && !defined(STRATA_GPU_METAL)
     constexpr int kStageSpare = 4, kAheadSlots = 4;
-    if (!stage_trims_ || !moe_tiles_ || !stage_ || !exp_ || all_cached()) return;
+    if (!stage_trims_ || !mmq_ || !stage_ || !exp_ || all_cached()) return;
     // what the cache may still give up: the attention caches still to map, and the reserve that mind_vram() keeps
     // free once the recorded launches have taken theirs
     size_t kv_left = size_t(std::max(reserve_mib_, 0)) << 20;
@@ -11381,7 +11294,7 @@ bool Engine::parse_metal_bool_env(const char* raw, const char* name) {
 }
 
 void Engine::fit_metal_stage() {
-    if (!opt_.metal_balanced || !opt_.stage_fit || opt_.stage_mib > 0 || !moe_tiles_ || stage_ || all_cached()) return;
+    if (!opt_.metal_balanced || !opt_.stage_fit || opt_.stage_mib > 0 || !mmq_ || stage_ || all_cached()) return;
     const int lim = std::min((int) layers_.size(), n_layer_);
     const bool small_ram = metal_small_ram_cap() != SIZE_MAX;
     const bool ring = stage_ring_enabled();
@@ -12292,34 +12205,13 @@ void Engine::load(const Options& o) {
 #if defined(STRATA_GPU_METAL)
     if (opt_.kv_format == KvFmt::kAuto) {
         const MetaValue* arch = gg_->get("general.architecture");
-        if (!opt_.basinkv && arch && (arch->s == "qwen35moe" || arch->s == "qwen35")) {
-            const MetaValue* heads = meta_in(*gg_, "attention.head_count_kv");
-            const MetaValue* key = meta_in(*gg_, "attention.key_length");
-            const MetaValue* value = meta_in(*gg_, "attention.value_length");
-            // The Q8 attention kernels store a scale for each 32 values within each head; BasinKV owns an FP16 hot slab.
-            opt_.kv_format = heads && heads->u > 0 && key && key->u > 0 && key->u % 32 == 0 && value && value->u == key->u
-                                 ? KvFmt::kQ8_0 : KvFmt::kFp16;
-        } else if (!opt_.basinkv && arch && arch->s == "spark2_5") {
-            const MetaValue* heads = gg_->get("spark2_5.attention.head_count_kv");
-            const MetaValue* key = gg_->get("spark2_5.attention.key_length");
-            const MetaValue* value = gg_->get("spark2_5.attention.value_length");
-            const bool val_ok = !value || (key && value->u == key->u);
-            opt_.kv_format = heads && heads->u > 0 && key && key->u > 0 && key->u % 32 == 0 && val_ok
-                                 ? KvFmt::kQ8_0 : KvFmt::kFp16;
-        } else if (!opt_.basinkv && arch && arch->s == "nanbeige") {
-            const MetaValue* heads = gg_->get("nanbeige.attention.head_count_kv");
-            const MetaValue* hq = gg_->get("nanbeige.attention.head_count");
-            const MetaValue* emb = gg_->get("nanbeige.embedding_length");
-            const MetaValue* key = gg_->get("nanbeige.attention.key_length");
-            const MetaValue* value = gg_->get("nanbeige.attention.value_length");
-            const uint64_t n_kv = heads ? heads->u : (hq ? hq->u : 0);
-            const uint64_t k_dim = key ? key->u : (emb && hq && hq->u > 0 ? emb->u / hq->u : 0);
-            const uint64_t v_dim = value ? value->u : k_dim;
-            opt_.kv_format = n_kv > 0 && k_dim > 0 && k_dim % 32 == 0 && v_dim == k_dim
-                                 ? KvFmt::kQ8_0 : KvFmt::kFp16;
-        } else {
-            opt_.kv_format = KvFmt::kFp16;
-        }
+        const MetaValue* heads = gg_->get("qwen35moe.attention.head_count_kv");
+        const MetaValue* key = gg_->get("qwen35moe.attention.key_length");
+        const MetaValue* value = gg_->get("qwen35moe.attention.value_length");
+        // The Q8 attention kernels store a scale for each 32 values within each head; BasinKV owns an FP16 hot slab.
+        opt_.kv_format = !opt_.basinkv && arch && arch->s == "qwen35moe" && heads && heads->u > 0 &&
+                         key && key->u > 0 && key->u % 32 == 0 && value && value->u == key->u
+                             ? KvFmt::kQ8_0 : KvFmt::kFp16;
     }
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
@@ -12978,7 +12870,7 @@ void Engine::load(const Options& o) {
                      snap_places_, (double) snap_alloc_bytes_ / 1048576.0, more,
                      snap_dtype_ == SnapDtype::kF32 ? "; --snap-dtype fp16 halves them" : "");
     }
-    if (!opt_.profile.empty() && n_expert_ > 0) {
+    if (!opt_.profile.empty()) {
         read_profile(opt_.profile, (int) layers_.size(), n_expert_, prior_);
     } else {
         const char* ap = std::getenv("STRATA_POLY_AUTO_PROFILE");
@@ -13051,7 +12943,7 @@ void Engine::load(const Options& o) {
         if (two_scratch_) use_scratch(false);
     }
 #if !defined(STRATA_GPU_METAL)
-    if (moe_tiles_ && !all_cached()) stage_pins();
+    if (mmq_ && !all_cached()) stage_pins();
 #endif
     // The weights and the expert cache are written on st_ now (h2d(), zero_vram()): the load is not over until
     // those are done, so that everything after it - a read of what the cache holds, the first request's cover()
@@ -13151,7 +13043,7 @@ void Engine::load(const Options& o) {
         if (avail) avail = avail > held ? avail - held : 1;   // 0 is "cannot tell"
 #endif
         opt_.ram_experts_mib = -1;
-        if (avail && !opt_.lock_experts && outside_bytes_ > 0 && outside_bytes_ + kRamHeadroom > avail) {
+        if (avail && !opt_.lock_experts && outside_bytes_ + kRamHeadroom > avail) {
             size_t budget = std::min(avail > kRamHeadroom ? avail - kRamHeadroom : 0, outside_bytes_);
             std::fprintf(stderr, "strata-poly: %.1f GiB of RAM free for %.1f GiB of experts outside VRAM: they do not fit, "
                                  "so the ones used most stay in RAM (--ram-experts-mib -1 maps them all)\n",
@@ -13242,7 +13134,7 @@ void Engine::load(const Options& o) {
                 const char* asked = std::getenv("STRATA_POLY_MIRROR");
                 const size_t kHeadroom = prefill_fast_enabled() ? (size_t(2) << 30) : (size_t(4) << 30);
                 const size_t avail = ram_available();
-                if (!(asked && asked[0] == '0') && opt_.ram_experts_mib == -1 && !pool_ && moe_tiles_ && stage_ &&
+                if (!(asked && asked[0] == '0') && opt_.ram_experts_mib == -1 && !pool_ && mmq_ && stage_ &&
                     !all_cached() && !split_ && n_trade_ >= 1 && !opt_.cold_lut && !opt_.cold_q2_lut &&
                     avail > kHeadroom && outside_bytes_ <= avail - kHeadroom) {
                     int unified = 0;
@@ -13759,10 +13651,10 @@ void Engine::shared_scratch() {
     xn_ = fbuf(e);
     ao_ = fbuf(e);
     fo_ = fbuf(e);
-    g_ = fbuf(n_ff_exp_ > 0 ? std::max(ff, 2 * card_ff) : ff);   // a routed expert's gate and up rows come out of one launch, back to back
+    g_ = fbuf(std::max(ff, 2 * card_ff));   // a routed expert's gate and up rows come out of one launch, back to back
     u_ = fbuf(ff);
     h_ = fbuf(std::max(ff, card_ff));
-    d_ = fbuf(n_moe_ > 0 ? (size_t) card_rows() * n_embd_ : 0);   // the routed experts of a few tokens, until they are added up
+    d_ = fbuf((size_t) card_rows() * n_embd_);   // the routed experts of a few tokens, until they are added up
     rl_ = fbuf(n * n_expert_);
     logits_ = fbuf((size_t) n_vocab_);
     if (buf_rows_ >= kStageRows && bf16_max_ > 0) wf_ = fbuf(bf16_max_);   // a BF16 matrix as floats, for lin()
@@ -13946,21 +13838,7 @@ void Engine::alloc() {
         mixed_tiles = mixed_tiles || (L.mmq && L.mixed());
         one_expert = std::max(one_expert, L.gu_step + L.d_bytes);
     }
-    moe_tiles_ = tiles;
-    bool dense_tiles = false;
-    if (!moe_tiles_ && n_moe_ == 0 && rows_ >= kStageRows) {
-        for (const Dev& d : mats_) {
-            if (Mmq::fits((int) d.type, d.n_out, d.n_in)) {
-                dense_tiles = true;
-                break;
-            }
-        }
-#if defined(STRATA_GPU_METAL)
-        // On Metal, upload() omits BF16 from mats_ while lin_raw() uses mqx_ for BF16 prefill GEMM.
-        if (!dense_tiles && bf16_max_ > 0) dense_tiles = true;
-#endif
-    }
-    if (moe_tiles_ || dense_tiles) mmq_ = std::make_unique<Mmq>();
+    if (tiles) mmq_ = std::make_unique<Mmq>();
 #if defined(STRATA_GPU_METAL)
     if (opt_.metal_optimize) {
         poly::warm_dense_a10_pipelines();
@@ -13987,7 +13865,7 @@ void Engine::alloc() {
 #else
     const bool lends = vmm_ && !split_ && std::max(opt_.window, most_step) < kStageRows;
 #endif
-    two_scratch_ = scratch_layouts() && moe_tiles_ && vmm_ && !split_ && rows_ >= kStageRows &&
+    two_scratch_ = scratch_layouts() && mmq_ && vmm_ && !split_ && rows_ >= kStageRows &&
                    std::max(opt_.window, most_step) < kStageRows && lends;
     if (two_scratch_) {
         buf_rows_ = kStageRows - 1;
@@ -14045,12 +13923,9 @@ void Engine::alloc() {
 #endif
 
     if (mmq_) {
-        const size_t rr = moe_tiles_ ? n * n_used_ : 0,
-                     tab = moe_tiles_
-                               ? (3 * rr + 3 * (size_t) n_expert_ + 3 + kClasses * ((size_t) n_expert_ + 1) +
-                                  2 * kMaxStagedTiles * (2 * (size_t) n_expert_ + 2)) *
-                                     sizeof(int32_t)
-                               : 0;
+        const size_t rr = n * n_used_,
+                     tab = (3 * rr + 3 * (size_t) n_expert_ + 3 + kClasses * ((size_t) n_expert_ + 1) +
+                            2 * kMaxStagedTiles * (2 * (size_t) n_expert_ + 2)) * sizeof(int32_t);
         // What the products take beside their arguments (Mmq::work(): mmq_own.cu's FP16 and BLAS paths): the
         // experts', whose rows go by ids, and lin()'s, with the quantized matrices upload() kept, the output's only
         // where a step can have kStageRows rows.  Made by the products themselves, it came out of the reserve the
@@ -14095,16 +13970,14 @@ void Engine::alloc() {
         // inside hipLaunchKernel, the dequantize launch of a prompt's dense product into the lent work memory) in 15
         // of 16 runs of Inkling 2 Mini IQ4_NL on an RX 9070 XT with 2,443 of its 3,072 experts in VRAM, ROCm 7.2.4
         // under WSL2 (librocdxg), and issue 305's access violation in amdhip64_7.dll on Windows fits the same path.
-        prompt_lends_ = moe_tiles_ && lends;
+        prompt_lends_ = lends;
         prompt_mixed_tiles_ = mixed_tiles;
         prompt_q_max_ = q_max;
         const size_t sizes[] = {rr * 2 * n_ff_exp_ * sizeof(float), rr * n_ff_exp_ * sizeof(float),
-                                rr * n_embd_ * sizeof(float), std::max(rr, n) * sizeof(float),
-                                moe_tiles_ ? Mmq::q8_bytes((int64_t) rr, n_embd_) : 0,
-                                moe_tiles_ ? Mmq::q8_bytes((int64_t) rr, n_ff_exp_) : 0,
-                                (moe_tiles_ && mixed_tiles) ? Mmq::q8_bytes((int64_t) rr, n_embd_) : 0,
-                                Mmq::q8_bytes(rows_, q_max), two_scratch_ ? batch_floats * sizeof(float) : 0,
-                                prompt_lends_ ? 0 : work};
+                                rr * n_embd_ * sizeof(float), rr * sizeof(float),
+                                Mmq::q8_bytes((int64_t) rr, n_embd_), Mmq::q8_bytes((int64_t) rr, n_ff_exp_),
+                                mixed_tiles ? Mmq::q8_bytes((int64_t) rr, n_embd_) : 0, Mmq::q8_bytes(rows_, q_max),
+                                two_scratch_ ? batch_floats * sizeof(float) : 0, prompt_lends_ ? 0 : work};
         size_t at[10], total = 0;
         for (int i = 0; i < 10; ++i) {
             at[i] = total;
@@ -14114,7 +13987,7 @@ void Engine::alloc() {
 #if defined(STRATA_GPU_METAL)
         bool deferred_mmq = false;
         if (!prompt_lends_ && opt_.metal_optimize && !opt_.dump && opt_.gpu_experts && !split_ &&
-            n_moe_ > 0 && moe_tiles_ && !gelu_ && situ_beta_ <= 0.f && metal_skip_unused_mmq_enabled()) {
+            n_moe_ > 0 && mmq_ && !gelu_ && situ_beta_ <= 0.f && metal_skip_unused_mmq_enabled()) {
             auto align256 = [](size_t x) noexcept { return (x + 255) / 256 * 256; };
             const size_t keep_at_hf = 0;
             size_t keep_total = align256(sizes[3]);
@@ -14166,15 +14039,13 @@ void Engine::alloc() {
             } else {
                 base = (uint8_t*) dmalloc(total, "scratch");
             }
-            if (moe_tiles_) {
-                gu_ = (float*) (base + at[0]);
-                hx_ = (float*) (base + at[1]);
-                dx_ = (float*) (base + at[2]);
-                mq_ = base + at[4];
-                mq2_ = base + at[5];
-                if (mixed_tiles) mqu_ = base + at[6];
-            }
+            gu_ = (float*) (base + at[0]);
+            hx_ = (float*) (base + at[1]);
+            dx_ = (float*) (base + at[2]);
             hf_ = (float*) (base + at[3]);
+            mq_ = base + at[4];
+            mq2_ = base + at[5];
+            if (mixed_tiles) mqu_ = base + at[6];
             mqx_ = base + at[7];
             mqx_bytes_ = sizes[7];
             if (two_scratch_) {
@@ -14194,7 +14065,6 @@ void Engine::alloc() {
                    need.halves, blas_);
         if (blas_ws_ && blas_ws_bytes_ > 0) mmq_->set_blas_workspace(blas_ws_, blas_ws_bytes_);
 #endif
-        if (moe_tiles_) {
         const size_t card_rr = std::max(rr, (size_t) card_rows());
         d_ids_ = (int32_t*) dmalloc(card_rr * sizeof(int32_t), "scratch");
         d_wts_ = (float*) dmalloc(card_rr * sizeof(float), "scratch");
@@ -14403,9 +14273,7 @@ void Engine::alloc() {
         up_ = up;
         ids_.resize(rr);
         first_.resize((size_t) n_expert_);
-        }
-    }
-    if (read_rows_ > rows_ || moe_tiles_) {
+
         for (void** e : {&ev_in_[0], &ev_in_[1], &ev_out_[0], &ev_out_[1]}) {   // read()
             cudaEvent_t ev = nullptr;
             ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
@@ -14419,7 +14287,7 @@ void Engine::alloc() {
 }
 
 void Engine::save_profile() const {
-    if (opt_.profile.empty() || n_expert_ <= 0) return;
+    if (opt_.profile.empty()) return;
     const std::string tmp = opt_.profile + ".tmp";
     // every card's engine counts its own layers' experts, and the last one's profile has the draft block's too
     const Engine* last = this;
@@ -18394,7 +18262,6 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
 // With every routed expert in VRAM, a few tokens' experts are routed on the card and found there by its picks
 // (moe_card()), so a layer never waits for the host.  The cache's slots go to the card again when they changed.
 bool Engine::card_moe(int n) {
-    if (n_moe_ == 0) return !opt_.dump;
     const bool bell = bell_on(n);
     if (!(card_routes() || bell) || !d_slots_ || n * n_used_ > card_rows() || opt_.dump) return false;
 #if !defined(STRATA_GPU_METAL)
@@ -20502,7 +20369,7 @@ void Engine::build_mirror() {
     const char* asked = std::getenv("STRATA_POLY_MIRROR");
     int unified = 0;   // the card reads host memory at the host's addresses (the gather)
     cudaDeviceGetAttribute(&unified, cudaDevAttrUnifiedAddressing, device_);
-    if ((asked && asked[0] == '0') || !unified || opt_.ram_experts_mib != -1 || pool_ || !moe_tiles_ || !stage_ ||
+    if ((asked && asked[0] == '0') || !unified || opt_.ram_experts_mib != -1 || pool_ || !mmq_ || !stage_ ||
         all_cached() || split_ || n_trade_ < 1 ||
         (cold_lut_active() && !(asked && asked[0] == '1') && (cold_lut_mapped_ || !opt_.lock_experts))) {
         if (opt_.lock_experts && !all_cached() && !bounded_pinned_ && !cold_lut_active())
@@ -25755,7 +25622,7 @@ void Engine::run(const int32_t* tokens, int n) {
     // cold experts per layer: overlap sequential read_ahead() of layer il+1 with periodic cudaEventQuery WDDM
     // kicks while waiting, and release finished layer's cold working set pages just like Engine::read().
     const bool win_run_ahead =
-        !in_read_ && n >= 256 && moe_tiles_ && !all_cached() && read_ahead_on() && gg_ != nullptr && !pool_uncached_;
+        !in_read_ && n >= 256 && mmq_ && !all_cached() && read_ahead_on() && gg_ != nullptr && !pool_uncached_;
     struct WinRunAhead {
         std::mutex m;
         std::condition_variable cv;
@@ -27792,15 +27659,11 @@ void Engine::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeli
         rms_norm(x, fp(L.ffn_norm), xn_, n_embd_, n, rms_eps_, st_);
         kernels::native_quantize_q8_1(xn_, xq_, n_embd_ * n, 1, st_);
     }
+    moe_router(L, n);
+    ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+    moe_shared(L, n_layer_, n);
     tok_ = nullptr;   // a guess's row has no token of the sequence
-    if (!L.moe) {
-        moe_shared(L, n_layer_, n);
-    } else {
-        moe_router(L, n);
-        ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
-        moe_shared(L, n_layer_, n);
-        if (moe(L, n_layer_, n)) moe_add(n);
-    }
+    if (moe(L, n_layer_, n)) moe_add(n);
     Dev head = output_;   // the matrix's first rows are the common tokens'
     head.n_out = draft_rows();
     const bool head_q8 = n < kStageRows && head.type != kTypeF32 && head.type != kTypeBF16 &&
@@ -28906,7 +28769,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     const bool mq_avail = mq_ != nullptr || metal_moe_mmq_deferred_.load(std::memory_order_acquire);
     const bool allow_agg_all_cached =
         all_cached() && opt_.moe_agg && !moe_mpp_prefill && supports_moe_agg() && reads_by_layer() && !groups &&
-        !opt_.dump && !split_ && !block_pass_ && moe_tiles_ && mq_avail && n_calls >= 2 && all >= kStageRows &&
+        !opt_.dump && !split_ && !block_pass_ && mmq_ && mq_avail && n_calls >= 2 && all >= kStageRows &&
         read_rows_ > rows_ && mm_rows_active(n_embd_) && mm_rows_active(n_ff_exp_) && (n_embd_ % 64 == 0);
 #else
     constexpr bool allow_agg_all_cached = false;
@@ -28914,7 +28777,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     // Co-reads always go through the layers in packs. When read_rows_ <= rows_, shared_scratch() allocates only
     // one r_ buffer (no ping-pong half(1)), so single-sequence reads with marks must route through eval().
     if (n_co == 0 &&
-        (n_calls == 1 || read_rows_ <= rows_ || !moe_tiles_ || (all_cached() && !allow_agg_all_cached) ||
+        (n_calls == 1 || read_rows_ <= rows_ || !mmq_ || (all_cached() && !allow_agg_all_cached) ||
          (!allow_agg_all_cached && all < opt_.stage_ahead) || !(reads_by_layer() || groups))) {
         turn = share_to(n_layer_);   // eval() takes the calls through the cards after this one
         // On several cards the next one takes a call on a thread of its own, while this one runs the call after
@@ -29030,7 +28893,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
 #if defined(STRATA_GPU_METAL)
     const bool all_single_pack = std::all_of(packs_.begin(), packs_.end(), [](const Pack& pk) { return pk.n == 1; });
     const bool agg_base_ok =
-        opt_.moe_agg && supports_moe_agg() && moe_tiles_ && mq_avail && !opt_.dump && !split_ && !block_pass_ &&
+        opt_.moe_agg && supports_moe_agg() && mmq_ && mq_avail && !opt_.dump && !split_ && !block_pass_ &&
         n_co == 0 && all_single_pack && n_packs >= 2 && all >= kStageRows &&
         mm_rows_active(n_embd_) && mm_rows_active(n_ff_exp_) && (n_embd_ % 64 == 0);
     std::vector<AggWindow> agg_wins;
@@ -30532,15 +30395,11 @@ void Engine::draft_step(int32_t token, int i) {
         rms_norm(x, fp(L.ffn_norm), xn_, n_embd_, 1, rms_eps_, st_);
         kernels::native_quantize_q8_1(xn_, xq_, n_embd_, 1, st_);
     }
+    moe_router(L, 1);
+    ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+    moe_shared(L, n_layer_, 1);
     tok_ = nullptr;   // a guess's row has no token of the sequence
-    if (!L.moe) {
-        moe_shared(L, n_layer_, 1);
-    } else {
-        moe_router(L, 1);
-        ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
-        moe_shared(L, n_layer_, 1);
-        if (moe(L, n_layer_, 1)) moe_add(1);
-    }
+    if (moe(L, n_layer_, 1)) moe_add(1);
     Dev head = output_;   // the matrix's first rows are the common tokens'
     head.n_out = draft_rows();
     const bool head_q8 = head.type != kTypeF32 && head.type != kTypeBF16 &&

@@ -301,8 +301,8 @@ if(STRATA_METAL_POLY)
     STRATA_POLY_BASINKV_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/basinkv.metal")
   target_link_libraries(strata_poly_metal_kernels PUBLIC strata_quant)
   add_executable(strata-poly ${S}/poly/cold_lut_cache.cpp ${S}/poly/main.cpp ${S}/poly/grammar.cpp ${S}/poly/engine.cpp ${S}/poly/basinkv.cpp ${S}/poly/qwen35.cpp ${S}/poly/qwen4.cpp
-    ${S}/poly/gemma4.cpp ${S}/poly/lfm2moe.cpp ${S}/poly/glm5next.cpp ${S}/poly/deepseek4.cpp ${S}/poly/flint.cpp ${S}/poly/nanbeige.cpp
-    ${S}/poly/kolibri1.cpp ${S}/poly/spark25.cpp ${S}/poly/inkling2.cpp ${S}/poly/inkling2_pictures.cpp ${S}/poly/cpu_experts.cpp ${S}/poly/spill.cpp ${S}/platform/memory.cpp
+    ${S}/poly/gemma4.cpp ${S}/poly/lfm2moe.cpp ${S}/poly/glm5next.cpp ${S}/poly/deepseek4.cpp ${S}/poly/flint.cpp
+    ${S}/poly/kolibri1.cpp ${S}/poly/inkling2.cpp ${S}/poly/inkling2_pictures.cpp ${S}/poly/cpu_experts.cpp ${S}/poly/spill.cpp ${S}/platform/memory.cpp
     ${S}/poly/conversation_disk_store.cpp ${S}/poly/win_direct_io.cpp
     ${S}/ngram/ple_reader.cpp ${S}/platform/direct_file.cpp ${S}/platform/io_priority.cpp
     ${S}/core/conversation_memory.cpp ${S}/core/conversation_file.cpp ${S}/spec/draft_policy.cpp
@@ -1006,32 +1006,9 @@ if(STRATA_METAL_POLY AND BUILD_TESTING)
   set_tests_properties(poly_keep_replay_hr_test PROPERTIES RESOURCE_LOCK metal_gpu TIMEOUT 120
     LABELS "metal;gpu;poly;synthetic" FIXTURES_REQUIRED tiny_qwen35moe
     ENVIRONMENT "STRATA_METAL_GPU_EMBED=0")
-  add_executable(poly_spark25_test ${S}/poly/spark25_test.cpp)
-  target_link_libraries(poly_spark25_test PRIVATE poly_engine_test_host)
-  add_test(NAME poly_spark25_test COMMAND poly_spark25_test)
-  set_tests_properties(poly_spark25_test PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK metal_gpu TIMEOUT 300
-    LABELS "metal;gpu;poly;synthetic")
   add_executable(poly_save_extra_only_test ${S}/poly/save_extra_only_test.cpp)
   target_link_libraries(poly_save_extra_only_test PRIVATE poly_engine_test_host)
   add_test(NAME poly_save_extra_only_test COMMAND poly_save_extra_only_test)
   set_tests_properties(poly_save_extra_only_test PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK metal_gpu TIMEOUT 120
     LABELS "metal;gpu;poly")
-  add_executable(poly_nanbeige_test ${S}/poly/nanbeige_test.cpp)
-  target_link_libraries(poly_nanbeige_test PRIVATE poly_engine_test_host)
-  add_test(NAME poly_nanbeige_test COMMAND poly_nanbeige_test)
-  set_tests_properties(poly_nanbeige_test PROPERTIES RESOURCE_LOCK metal_gpu TIMEOUT 300
-    SKIP_RETURN_CODE 77 LABELS "metal;gpu;poly;synthetic")
-  add_executable(poly_nanbeige_dflash2_test ${S}/poly/nanbeige_dflash2_test.cpp)
-  target_link_libraries(poly_nanbeige_dflash2_test PRIVATE poly_engine_test_host)
-  add_test(NAME poly_nanbeige_dflash2_test COMMAND poly_nanbeige_dflash2_test)
-  set_tests_properties(poly_nanbeige_dflash2_test PROPERTIES RESOURCE_LOCK metal_gpu TIMEOUT 300
-    SKIP_RETURN_CODE 77 LABELS "metal;gpu;poly;synthetic")
-  add_test(NAME poly_nanbeige_dflash2_test_full_graph COMMAND poly_nanbeige_dflash2_test)
-  set_tests_properties(poly_nanbeige_dflash2_test_full_graph PROPERTIES RESOURCE_LOCK metal_gpu TIMEOUT 300
-    SKIP_RETURN_CODE 77 LABELS "metal;gpu;poly;synthetic" ENVIRONMENT "STRATA_POLY_FULL_GRAPH=1")
-  add_executable(poly_qwen35_dense_test ${S}/poly/qwen35_dense_test.cpp)
-  target_link_libraries(poly_qwen35_dense_test PRIVATE poly_engine_test_host)
-  add_test(NAME poly_qwen35_dense_test COMMAND poly_qwen35_dense_test)
-  set_tests_properties(poly_qwen35_dense_test PROPERTIES RESOURCE_LOCK metal_gpu SKIP_RETURN_CODE 77 TIMEOUT 180
-    LABELS "metal;gpu;poly;synthetic")
 endif()

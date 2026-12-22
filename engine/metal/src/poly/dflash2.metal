@@ -640,7 +640,7 @@ kernel void df2_attn_part(constant Df2Args& a [[buffer(0)]], uint3 tg [[threadgr
     const int ring_slots = a.n[0], window = a.n[1], n_heads = a.n[2], n_kv = a.n[3];
     const int q_tiles = a.n[4], n_blk = a.n[5], is_causal = a.n[6], n_spec = a.n[7];
     const int multi_slot = a.n[8];
-    const int gqa = n_heads / n_kv;
+    const int gqa = q_tiles * 4;
     const int n_tiles = n_kv * q_tiles;
 
     const int si = int(tg.z);
@@ -654,9 +654,7 @@ kernel void df2_attn_part(constant Df2Args& a [[buffer(0)]], uint3 tg [[threadgr
     const int kvh = tile_idx / q_tiles;
     const int qt = tile_idx - kvh * q_tiles;
     const int qi = row * 4 + sg;
-    const int g = qt * 4 + sg;
-    if (g >= gqa) return;
-    const int qh = kvh * gqa + g;
+    const int qh = kvh * gqa + qt * 4 + sg;
 
     const int s = static_cast<device const int*>(a.p[5])[si];
     const int lo = (window > 0 && s - (window - 1) > 0) ? (s - (window - 1)) : 0;
@@ -748,11 +746,11 @@ kernel void df2_attn_merge(constant Df2Args& a [[buffer(0)]], uint2 grp_xy [[thr
     const int qi = int(grp & 31u);
     const int kvh = tile_idx / q_tiles;
     const int qt = tile_idx - kvh * q_tiles;
-    const int gqa = n_heads / n_kv;
+    const int gqa = q_tiles * 4;
     const int n_tiles = n_kv * q_tiles;
     const int row = qi >> 2;
     const int g = qt * 4 + (qi & 3);
-    if (row >= n_blk || g >= gqa) return;
+    if (row >= n_blk) return;
     const int row_g = si * n_blk + row;
 
     const int s = static_cast<device const int*>(a.p[1])[si];

@@ -1148,7 +1148,6 @@ public:
         opt_.stage_ring = ring_on;
         metal_stage_ring_ = ring_on;
         if (!mmq_) mmq_ = std::make_unique<strata::poly::Mmq>();
-        moe_tiles_ = true;
         stage_ = nullptr;
         stage_bytes_ = stage_narrow_ = stage_wide_ = stage_min;
         metal_stage_fit_cap_ = fit_cap;

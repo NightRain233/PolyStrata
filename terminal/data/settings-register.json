@@ -45358,39 +45358,6 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_POLY_NANBEIGE_EARLY_EXIT_PROBE",
-   "backends": [
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/nanbeige.cpp",
-     "line": 30,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "",
-   "first_date": "",
-   "since": null,
-   "last_commit": "",
-   "last_date": "",
-   "status": "research",
-   "owner": "poly",
-   "note": "Opt-in diagnostic probe (default 0): during single-token decode on looped nanbeige models (num_loops > 1), compare Pass-1 early-exit argmax against the final loop argmax and log pass1_top1_match on teardown; zero overhead when off.",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
    "name": "STRATA_POLY_NV4_TILE",
    "backends": [
     "cuda-hip"
