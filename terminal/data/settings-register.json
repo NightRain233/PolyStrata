@@ -24052,6 +24052,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_DF2_BATCH_A10_MPP",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/df2_batch_a10.cpp",
+     "line": 26,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Default OFF (0); set =1 on Apple10 Metal 4 to enable 32-Q shared-KV MPP batched DFlash2 attention (df2_attn_part_batch_f16_mpp; requires STRATA_POLY_DF2_KV_FP16=1 and STRATA_METAL_DF2_ATTN_BATCH=1) and zero-atomic M=17..32 sk=1 Q8_0 GEMM for total_rows >= 2048 (requires STRATA_METAL_DF2_A10=1 and STRATA_METAL_DF2_Q8_V2=1).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_DF2_BATCH_EARLY_COMMIT",
    "backends": [
     "metal"
