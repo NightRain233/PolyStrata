@@ -44794,6 +44794,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_BELL_PREARM",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 15505,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "1: pre-arm Layer::card=1 on Token 0 under CUDA/HIP GPU doorbell in Engine::run() so the whole-pass graph captures directly without throwaway per-layer graphs; opt-in, default OFF leaving Metal/SYCL and the default path untouched (engine/src/poly/engine.cpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_BELL_RETAIN",
    "backends": [
     "cuda-hip"
@@ -47226,6 +47259,39 @@
    "status": "opt-in",
    "owner": "poly",
    "note": "DMTP projection weight format override: auto (nvfp4 on sm_120+, q8 on sm_80/89 and HIP), nvfp4, q8, or bf16 (same as --dmtp-weights; engine/src/poly/dmtp_poly.cu, engine/src/poly/qwen4.cpp)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_DRAFT_GRAPH",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 1328,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "1: capture position/token-independent non-MoE segments of Qwen4::draft_step() (pre-MoE, shared expert, post-MoE tail; routed MoE stays outside with 0 extra L40 VRAM) into CUDA/HIP graphs; opt-in, default OFF leaving Metal/SYCL and the default path untouched (engine/src/poly/qwen4.cpp)",
    "retire_after": "",
    "retired_in": ""
   },
