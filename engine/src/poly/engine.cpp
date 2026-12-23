@@ -47,6 +47,7 @@
 
 #include "split_plan.hpp"
 #include "wide_cap.hpp"
+#include "guesses.hpp"
 #include "strata/poly/cold_budget.hpp"
 #include "strata/poly/cpu_topology.hpp"
 #include "strata/poly/kernels.hpp"
@@ -5574,6 +5575,37 @@ double Engine::default_dcut_min_slope() const noexcept {
 #else
     return 0.16;
 #endif
+}
+
+float Engine::effective_dflash2_conf_cut() const noexcept {
+    float mode = opt_.dflash2_conf_cut;
+    if (mode == -2.f) {
+        const char* raw = std::getenv("STRATA_POLY_DF2_CONF_CUT");
+        bool valid = true;
+        mode = parse_df2_conf_cut_env(raw, &valid);
+        if (!valid) {
+            static std::atomic<bool> warned{false};
+            if (!warned.exchange(true, std::memory_order_relaxed)) {
+                std::fprintf(stderr,
+                             "strata-poly: ignoring invalid STRATA_POLY_DF2_CONF_CUT='%s' "
+                             "(expected auto|on|off|0 or float in (0, 1]); defaulting to off\n",
+                             raw ? raw : "");
+            }
+            return 0.f;
+        }
+    }
+    if (mode == -1.f) {
+        const int tot = total_experts();
+        const bool all_resident = (tot == 0) || (cached_experts() >= tot);
+#if defined(STRATA_GPU_METAL)
+        const int gpu_cores = metal_detail::hw_topo().gpu_cores;
+#else
+        const int gpu_cores = 0;
+#endif
+        return resolve_df2_conf_cut_auto(gpu_cores, all_resident);
+    }
+    if (!std::isfinite(mode) || mode <= 0.f) return 0.f;
+    return std::min(mode, 1.f);
 }
 
 void Engine::copy_seq_many(int from, const std::vector<int>& dsts) {

@@ -1910,6 +1910,9 @@ struct Session {
                             dctx.clear();
                         }
                     }
+                    const float df2_conf_cut =
+                        (engine.guesses_at_once() && !engine.is_dmtp_active()) ? engine.effective_dflash2_conf_cut()
+                                                                               : 0.f;
                     if (engine.is_dmtp_active() && !use_leviathan && max_d > 0) {
                         // DMTP already applies its own adaptive confidence cut inside Qwen4::guess_block();
                         // skip Guesses::dcut / takes() to eliminate double-cutting.
@@ -1944,13 +1947,19 @@ struct Session {
                                 dp[i] = engine.block_prob(i);
                             }
                         }
-                        n_d = guesses.choose_block(dp, avail, ask_ms);
+                        n_d = guesses.choose_block(dp, avail, ask_ms, df2_conf_cut);
                         dcut_sent = n_d;
                     } else if (use_prefetched) {
                         engine.finish_fused_draft();
                         const int avail = std::min(max_d, engine.block_drafts());
+                        double df2_chain = 1.0;
                         for (int i = 0; i < avail && guesses.wants(n_d); ++i) {
                             const float p = engine.block_prob(i);
+                            if (df2_conf_cut > 0.f) {
+                                if (!std::isfinite(p) || p <= 0.f) break;
+                                df2_chain *= std::min((double) p, 1.0);
+                                if (df2_chain < (double) df2_conf_cut) break;
+                            }
                             d[n_d] = engine.block_token(i);
                             dp[n_d] = p;
                             if (!guesses.takes(n_d, p, 0.0)) break;
@@ -1969,6 +1978,7 @@ struct Session {
                             if (!guesses.mtp_takes(n_d, p, ms_since(asked_at))) break;
                         }
                     } else {
+                        double df2_chain = 1.0;
                         for (int32_t from = t; n_d < max_d && guesses.wants(n_d); from = d[n_d++]) {
                             float p = 0.f;
                             const Clock::time_point asked_at = Clock::now();
@@ -1976,6 +1986,11 @@ struct Session {
                             dp[n_d] = p;
                             ++drafts_called;
                             if (!guesses.takes(n_d, p, ms_since(asked_at))) break;
+                            if (df2_conf_cut > 0.f) {
+                                if (!std::isfinite(p) || p <= 0.f) break;
+                                df2_chain *= std::min((double) p, 1.0);
+                                if (df2_chain < (double) df2_conf_cut) break;
+                            }
                         }
                     }
                     use = policy.choose(1 + n_d, k, match);
@@ -4183,6 +4198,9 @@ int serve(Session& ss) {
                     int32_t w[strata::spec::DraftPolicy::kMaxT], d[strata::spec::DraftPolicy::kMaxT];
                     float dp[strata::spec::DraftPolicy::kMaxT];
                     const bool use_dcut = Guesses::dcut_enabled();
+                    const float df2_conf_cut =
+                        (engine.guesses_at_once() && !engine.is_dmtp_active()) ? engine.effective_dflash2_conf_cut()
+                                                                               : 0.f;
                     const int64_t solo_swaps0 = engine.stats().swapped_experts;
                     const bool tb_allows_spec = !sl.think_budget || sl.think_budget->max_spec_window(2) >= 2;
                     const bool ask = tb_allows_spec &&
@@ -4227,21 +4245,34 @@ int serve(Session& ss) {
                                     dp[i] = engine.block_prob(i);
                                 }
                             }
-                            n_d = solo_df2.guesses.choose_block(dp, avail, ask_ms);
+                            n_d = solo_df2.guesses.choose_block(dp, avail, ask_ms, df2_conf_cut);
                             dcut_sent = n_d;
                         } else if (have_prefetched && solo_df2.guesses.has_ask_ms()) {
                             const int avail = std::min(max_d, engine.block_drafts());
+                            double df2_chain = 1.0;
                             for (int i = 0; i < avail && solo_df2.guesses.wants(n_d); ++i) {
+                                const float p = engine.block_prob(i);
+                                if (df2_conf_cut > 0.f) {
+                                    if (!std::isfinite(p) || p <= 0.f) break;
+                                    df2_chain *= std::min((double) p, 1.0);
+                                    if (df2_chain < (double) df2_conf_cut) break;
+                                }
                                 d[n_d] = engine.block_token(i);
-                                if (!solo_df2.guesses.takes(n_d, engine.block_prob(i), 0.0)) break;
+                                if (!solo_df2.guesses.takes(n_d, p, 0.0)) break;
                                 ++n_d;
                             }
                         } else {
+                            double df2_chain = 1.0;
                             for (int32_t from = sl.next; n_d < max_d && solo_df2.guesses.wants(n_d); from = d[n_d++]) {
                                 float p = 0.f;
                                 const Clock::time_point asked_at = Clock::now();
                                 d[n_d] = engine.draft(from, n_d, &p);
                                 if (!solo_df2.guesses.takes(n_d, p, ms_since(asked_at))) break;
+                                if (df2_conf_cut > 0.f) {
+                                    if (!std::isfinite(p) || p <= 0.f) break;
+                                    df2_chain *= std::min((double) p, 1.0);
+                                    if (df2_chain < (double) df2_conf_cut) break;
+                                }
                             }
                         }
                         use = solo_df2.policy.choose(1 + n_d, 0, 0);
@@ -8248,6 +8279,8 @@ void usage() {
                  "                         (also STRATA_POLY_DMTP_FULL_WINDOW)\n"
                  "  --dmtp-conf-cut F      DMTP cumulative confidence cutoff base in [0, 1] (default auto = 0.35 with 0.65x\n"
                  "                         adaptive scale; 0 or off = disabled; also STRATA_POLY_DMTP_CONF_CUT)\n"
+                 "  --dflash2-conf-cut F   opt-in DFlash2 cumulative confidence cutoff: off (default), auto, on, or a float\n"
+                 "                         in [0, 1] (also STRATA_POLY_DF2_CONF_CUT)\n"
                  "  --draft-vocab N        the block guesses among the vocabulary's first N tokens (default:\n"
                  "                         131072 for Qwen3.6, Ornith and Tiel, all of it for the others; 0 = all)\n"
                  "  --draft-vocab-file PATH  opt-in curated draft vocabulary file of raw int32 token ids (e.g.\n"
@@ -9033,6 +9066,26 @@ int main(int argc, char** argv) {
                     return 2;
                 }
                 o.dmtp_conf_cut = x;
+            }
+        }
+        else if (a == "--dflash2-conf-cut") {
+            const char* raw = val();
+            std::string lo(raw);
+            for (char& c : lo) c = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+            if (lo == "auto" || lo == "on") {
+                o.dflash2_conf_cut = -1.f;
+            } else if (lo == "off" || lo == "0") {
+                o.dflash2_conf_cut = 0.f;
+            } else {
+                char* end = nullptr;
+                const float x = std::strtof(raw, &end);
+                if (end == raw || *end != '\0' || !std::isfinite(x) || std::signbit(x) || x < 0.f || x > 1.f) {
+                    std::fprintf(stderr,
+                                 "strata-poly: --dflash2-conf-cut %s: expected auto, on, off, or a float in [0, 1]\n",
+                                 raw);
+                    return 2;
+                }
+                o.dflash2_conf_cut = (x == 0.f) ? 0.f : x;
             }
         }
         else if (a == "--expert-swaps") o.expert_swaps = std::atoi(val());

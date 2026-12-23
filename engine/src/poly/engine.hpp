@@ -249,6 +249,7 @@ struct Options {
     std::string dmtp_weights;     ///< DMTP weight format (--dmtp-weights auto|nvfp4|q8|bf16 / STRATA_POLY_DMTP_WEIGHTS)
     int dmtp_full_window = -1;    ///< DMTP layer-4 full-attention window (--dmtp-full-window N / STRATA_POLY_DMTP_FULL_WINDOW); -1 = auto, 0 = uncapped
     float dmtp_conf_cut = -1.f;   ///< DMTP cumulative confidence cutoff base (--dmtp-conf-cut F / STRATA_POLY_DMTP_CONF_CUT); <0 = auto (0.35), 0 = off
+    float dflash2_conf_cut = -2.f; ///< DFlash2 cumulative confidence cutoff (--dflash2-conf-cut F|auto|off / STRATA_POLY_DF2_CONF_CUT); -2 = unset (default off), -1 = auto, 0 = off, (0,1] = explicit threshold
     int tail_skip = 0;            ///< a routed expert outside VRAM that every token of a call ranks this far down or
                                   ///< further (the router's first choice is 0) is left out (--tail-skip,
                                   ///< STRATA_ROUTE_TAIL_SKIP); 0: none is
@@ -424,7 +425,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 42;
+constexpr uint32_t kPolyEngineAbiRev = 43;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -842,6 +843,9 @@ public:
     virtual bool solo_df2_chain_tuned() const { return false; }
     /// Default dcut minimum marginal slope (fraction of one_ per extra token) when STRATA_POLY_DCUT_MIN_SLOPE is unset.
     double default_dcut_min_slope() const noexcept;
+    /// Effective DFlash2 cumulative confidence cutoff (0 = off, (0, 1] = threshold).
+    /// Explicit CLI (--dflash2-conf-cut) wins over STRATA_POLY_DF2_CONF_CUT; default off.
+    float effective_dflash2_conf_cut() const noexcept;
     /// Extend the last Block 1 draft from `anchor2` at position `pos() + offset` into `toks`/`probs`.
     /// Returns number of additional drafted tokens written (0 if unsupported/unavailable).
     virtual int draft_extend(int32_t /*anchor2*/, int /*offset*/, int32_t* /*toks*/, float* /*probs*/) { return 0; }
