@@ -52,6 +52,23 @@ bool metal_serve_warmup_enabled() noexcept;
 /// Test-only runtime override for metal_autotune_enabled(): -1 = env, 0 = off, 1 = on.
 void set_metal_autotune_override_for_test(int mode);
 
+/// Pure tri-state boolean parser for a raw string: nullptr/empty -> -1,
+/// 1/on/true/yes (case-insensitive) -> 1, any other non-empty string -> 0.
+inline int parse_optional_bool_str(const char* v) noexcept {
+    if (!v || !*v) return -1;
+    auto eq = [&](const char* lit) noexcept {
+        for (size_t i = 0;; ++i) {
+            unsigned char a = static_cast<unsigned char>(v[i]);
+            unsigned char b = static_cast<unsigned char>(lit[i]);
+            if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+            if (a != b) return false;
+            if (b == 0) return true;
+        }
+    };
+    if (eq("1") || eq("on") || eq("true") || eq("yes")) return 1;
+    return 0;
+}
+
 /// Shared tri-state boolean env helper: -1 = unset/empty, 1 = truthy (1/on/true/yes), 0 = falsy.
 int parse_optional_bool_env(const char* name) noexcept;
 
@@ -67,6 +84,13 @@ inline bool is_apple9_m4_tier(const MetalHwTopo& topo) noexcept {
     return !topo.is_apple10 && topo.gpu_gen >= 16 &&
            topo.gpu_cores >= 8 && topo.gpu_cores <= 16 &&
            ram_bytes > 0 && ram_bytes <= (uint64_t(24) << 30);
+}
+
+/// Tri-state policy resolution for STRATA_METAL_KV_COLD_INTERLEAVE (-1=auto, 0=off, 1=on).
+inline bool metal_kv_cold_interleave_policy(int env_tri, bool autotune_on,
+                                            const MetalHwTopo& topo) noexcept {
+    if (env_tri >= 0) return env_tri != 0;
+    return autotune_on && is_apple9_m4_tier(topo);
 }
 
 /// Print one concise startup topology summary line to stderr.

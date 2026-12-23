@@ -248,19 +248,7 @@ void set_metal_autotune_override_for_test(int mode) {
 
 int parse_optional_bool_env(const char* name) noexcept {
     if (!name || !*name) return -1;
-    const char* v = std::getenv(name);
-    if (!v || !*v) return -1;
-    auto eq = [&](const char* lit) noexcept {
-        for (size_t i = 0;; ++i) {
-            unsigned char a = static_cast<unsigned char>(v[i]);
-            unsigned char b = static_cast<unsigned char>(lit[i]);
-            if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
-            if (a != b) return false;
-            if (b == 0) return true;
-        }
-    };
-    if (eq("1") || eq("on") || eq("true") || eq("yes")) return 1;
-    return 0;
+    return parse_optional_bool_str(std::getenv(name));
 }
 
 bool metal_prefill_fuse_enabled() noexcept {

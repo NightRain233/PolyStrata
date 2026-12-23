@@ -27239,6 +27239,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_KV_COLD_INTERLEAVE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 442,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": "",
+   "last_commit": "",
+   "last_date": "",
+   "status": "rollback",
+   "owner": "poly/metal",
+   "note": "Compact row-interleaved [K_row, V_row] layout + 16 KiB VM-page gap coalescing for Metal file-backed cold KV in engine/src/poly/qwen4.cpp:442 (unset/empty (auto): ON on verified Apple9 M4 <= 24 GiB when STRATA_METAL_AUTOTUNE!=0, OFF on Apple10 and unmeasured tiers; =0 forces legacy planar layout + contiguous-only runs; =1 forces interleaved layout + gap coalescing).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_KV_COLD_IO_THREADS",
    "backends": [
     "metal"

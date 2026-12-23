@@ -16,6 +16,7 @@
 #include "gdn_mma_control.hpp"
 #include "hk_chunked_mirror.hpp"
 #include "kv_cold_io_pool.hpp"
+#include "kv_cold_layout.hpp"
 #include "ple_global_prefetch.hpp"
 #include "ple_warmer.hpp"
 #include "qwen4_kernels.hpp"
@@ -826,6 +827,7 @@ private:
                         ) const;
 #if defined(STRATA_GPU_METAL)
     static bool metal_idx_pool_fp16_enabled() noexcept;
+    static bool metal_kv_cold_interleave_enabled() noexcept;
     static bool metal_gpu_ple_enabled() noexcept;
     static bool metal_mtp_chain_enabled() noexcept;
     static int metal_mtp_chain_k() noexcept;
@@ -1036,15 +1038,13 @@ private:
     void hk_clear_all();                                       ///< empties every layer's cache
 #if defined(STRATA_GPU_METAL)
     // Unlinked sparse temp file backing cold KV rows on Metal (0 anonymous RSS, 0 GPU residency; clean UBC page cache
-    // with F_RDAHEAD=0 by default, or opt-in F_NOCACHE=1 via STRATA_METAL_KV_COLD_NOCACHE=1).
+    // with F_RDAHEAD=0 by default, or opt-in F_NOCACHE=1 via STRATA_METAL_KV_COLD_NOCACHE=1; compact row-interleaved
+    // [K_row, V_row] layout + 16 KiB VM-page gap coalescing controlled by STRATA_METAL_KV_COLD_INTERLEAVE).
     int kv_cold_fd_ = -1;
     bool kv_cold_nocache_ = false;
     mutable bool kv_cold_dirty_fsync_ = false;
     int n_kv_cold_layers_ = 0;
-    int kv_cold_n_planes_ = 0;
-    std::array<size_t, 4> kv_cold_row_bytes_{};
-    std::array<int64_t, 4> kv_cold_plane_off_{};
-    int64_t kv_cold_layer_stride_ = 0;
+    KvColdLayout kv_cold_layout_;
     int64_t kv_cold_file_bytes_ = 0;
     std::unique_ptr<KvColdIoPool> hk_io_pool_;
     int hk_io_pool_threads_ = 0;
@@ -1053,6 +1053,10 @@ private:
     int64_t kv_cold_offset(int cold_layer_idx, int plane, int64_t row) const noexcept;
     void kv_cold_pread(void* dst, size_t len, int64_t off) const;
     void kv_cold_pwrite(const void* src, size_t len, int64_t off) const;
+    void kv_cold_read_interleaved(int cold_layer_idx, int64_t row0, int64_t n_rows,
+                                  uint8_t* const* plane_dst) const;
+    void kv_cold_write_interleaved(int cold_layer_idx, int64_t row0, int64_t n_rows,
+                                   const uint8_t* const* plane_src) const;
     void kv_cold_flush_slot(CacheSlot& S, bool already_synced = false);
     void kv_cold_flush_all(bool already_synced = false);
     void kv_cold_restore_ring_range(const CacheSlot& S, int64_t r_lo, int64_t r_hi) const;

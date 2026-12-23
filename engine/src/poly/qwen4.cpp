@@ -438,6 +438,12 @@ bool Qwen4::metal_idx_pool_fp16_enabled() noexcept {
     return env >= 0 ? (env != 0) : true;
 }
 
+bool Qwen4::metal_kv_cold_interleave_enabled() noexcept {
+    const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_KV_COLD_INTERLEAVE");
+    return metal_detail::metal_kv_cold_interleave_policy(
+        env, metal_detail::metal_autotune_enabled(), metal_detail::hw_topo());
+}
+
 bool Qwen4::metal_gpu_ple_enabled() noexcept {
     static const int env = [] {
         const char* v = std::getenv("STRATA_METAL_GPU_PLE");
@@ -8146,6 +8152,33 @@ void Qwen4::start_kv_stage_dma(const CacheSlot& B, int buf, int64_t row0, int m,
             kv_cold_flush_slot(const_cast<CacheSlot&>(B));
         }
         KvStage& S = kv_stage_[buf];
+        if (kv_cold_layout_.interleaved) {
+            void* dev_ptrs[KvColdLayout::kMaxPlanes] = {};
+            int n_planes = 0;
+            if (nvfp4_kv()) {
+                n_planes = 2;
+                dev_ptrs[0] = S.k_nvfp4;
+                dev_ptrs[1] = S.v_nvfp4;
+            } else if (opt_.kv_format == KvFmt::kQ8_0) {
+                n_planes = 4;
+                dev_ptrs[0] = S.k_codes;
+                dev_ptrs[1] = S.v_codes;
+                dev_ptrs[2] = S.k_scales;
+                dev_ptrs[3] = S.v_scales;
+            } else {
+                n_planes = 2;
+                dev_ptrs[0] = S.keys;
+                dev_ptrs[1] = S.vals;
+            }
+            uint8_t* dst_p[KvColdLayout::kMaxPlanes] = {};
+            for (int p = 0; p < n_planes; ++p) {
+                dst_p[p] = static_cast<uint8_t*>(gpu::host_view(dev_ptrs[p]));
+                if (!dst_p[p]) throw std::runtime_error("start_kv_stage_dma: missing Metal host_view");
+            }
+            kv_cold_read_interleaved(B.kv_cold_layer, row0, m, dst_p);
+            std::atomic_thread_fence(std::memory_order_release);
+            return;
+        }
         auto fill_stage = [&](int plane, void* dst_dev, size_t rb) {
             void* dst = gpu::host_view(dst_dev);
             if (!dst) throw std::runtime_error("start_kv_stage_dma: missing Metal host_view");
@@ -14470,36 +14503,28 @@ void Qwen4::hk_planes(const CacheSlot& S, Q4HkLayer& L) const {
 void Qwen4::kv_cold_open(int n_layers) {
     if (kv_cold_fd_ >= 0 || n_layers <= 0) return;
     const size_t kv_stride = (size_t) n_kv_ * (size_t) head_dim_;
-    kv_cold_row_bytes_.fill(0);
-    kv_cold_plane_off_.fill(0);
+    int n_planes = 0;
+    std::array<size_t, 4> rb{};
     if (nvfp4_kv()) {
-        kv_cold_n_planes_ = 2;
-        kv_cold_row_bytes_[0] = nvfp4_row_bytes();
-        kv_cold_row_bytes_[1] = nvfp4_row_bytes();
+        n_planes = 2;
+        rb[0] = nvfp4_row_bytes();
+        rb[1] = nvfp4_row_bytes();
     } else if (opt_.kv_format == KvFmt::kQ8_0) {
-        kv_cold_n_planes_ = 4;
+        n_planes = 4;
         const size_t srow = (size_t) n_kv_ * (size_t) (head_dim_ / 32) * sizeof(uint16_t);
-        kv_cold_row_bytes_[0] = kv_stride;
-        kv_cold_row_bytes_[1] = kv_stride;
-        kv_cold_row_bytes_[2] = srow;
-        kv_cold_row_bytes_[3] = srow;
+        rb[0] = kv_stride;
+        rb[1] = kv_stride;
+        rb[2] = srow;
+        rb[3] = srow;
     } else {
-        kv_cold_n_planes_ = 2;
-        kv_cold_row_bytes_[0] = kv_stride * sizeof(uint16_t);
-        kv_cold_row_bytes_[1] = kv_stride * sizeof(uint16_t);
+        n_planes = 2;
+        rb[0] = kv_stride * sizeof(uint16_t);
+        rb[1] = kv_stride * sizeof(uint16_t);
     }
-    const int64_t max_ctx = opt_.max_context;
-    int64_t off = 0;
-    size_t row_sum = 0;
-    for (int p = 0; p < kv_cold_n_planes_; ++p) {
-        kv_cold_plane_off_[(size_t) p] = off;
-        const int64_t raw = max_ctx * (int64_t) kv_cold_row_bytes_[(size_t) p];
-        off += (raw + 4095) & ~int64_t(4095);
-        row_sum += kv_cold_row_bytes_[(size_t) p];
-    }
-    kv_cold_layer_stride_ = off;
-    kv_cold_file_bytes_ = (int64_t) n_layers * kv_cold_layer_stride_;
-    n_kv_cold_layers_ = n_layers;
+    const bool interleaved = metal_kv_cold_interleave_enabled();
+    KvColdLayout layout;
+    layout.init(n_layers, opt_.max_context, n_planes, rb.data(), interleaved);
+    const size_t row_sum = layout.row_stride;
 
     const char* nc_env = std::getenv("STRATA_METAL_KV_COLD_NOCACHE");
     const bool nocache = (nc_env && *nc_env) ? parse_metal_bool_env(nc_env, "STRATA_METAL_KV_COLD_NOCACHE") : false;
@@ -14520,9 +14545,8 @@ void Qwen4::kv_cold_open(int n_layers) {
         ::close(fd);
         throw std::runtime_error(std::string("kv_cold_open: unlink failed: ") + std::strerror(e));
     }
-    kv_cold_nocache_ = nocache;
     bool rdahead_off = false;
-    if (kv_cold_nocache_) {
+    if (nocache) {
         if (::fcntl(fd, F_NOCACHE, 1) != 0) {
             const int e = errno;
             ::close(fd);
@@ -14533,27 +14557,32 @@ void Qwen4::kv_cold_open(int n_layers) {
         // discardable at 0 swap cost under GPU pressure; disable kernel sequential read-ahead on random QSA misses.
         rdahead_off = (::fcntl(fd, F_RDAHEAD, 0) == 0);
     }
-    if (::ftruncate(fd, (off_t) kv_cold_file_bytes_) != 0) {
+    if (::ftruncate(fd, (off_t) layout.file_bytes) != 0) {
         const int e = errno;
         ::close(fd);
-        throw std::runtime_error(std::string("kv_cold_open: ftruncate(") + std::to_string(kv_cold_file_bytes_) +
+        throw std::runtime_error(std::string("kv_cold_open: ftruncate(") + std::to_string(layout.file_bytes) +
                                  ") failed: " + std::strerror(e));
     }
     kv_cold_fd_ = fd;
+    kv_cold_nocache_ = nocache;
+    kv_cold_layout_ = layout;
+    kv_cold_file_bytes_ = layout.file_bytes;
+    n_kv_cold_layers_ = n_layers;
     kv_cold_dirty_fsync_ = false;
     const double gpu_kv_mib = double((size_t) n_layers * (size_t) opt_.kv_resident * row_sum) / double(1ull << 20);
     const double cold_mib = double(kv_cold_file_bytes_) / double(1ull << 20);
+    const char* layout_str = kv_cold_layout_.interleaved ? "interleaved" : "planar";
     if (kv_cold_nocache_) {
         std::fprintf(stderr,
                      "strata-poly: Metal file-backed KV offload: %d attn layers, ring=%d, cache=%d blocks, bypass=%d | "
-                     "GPU KV %.1f MiB, unlinked sparse file %.1f MiB (F_NOCACHE=on, 0 anonymous RSS)\n",
-                     n_layers, kv_ring(), hk_cache(), opt_.kv_block_bypass, gpu_kv_mib, cold_mib);
+                     "GPU KV %.1f MiB, unlinked sparse file %.1f MiB (layout=%s, F_NOCACHE=on, 0 anonymous RSS)\n",
+                     n_layers, kv_ring(), hk_cache(), opt_.kv_block_bypass, gpu_kv_mib, cold_mib, layout_str);
     } else {
         std::fprintf(stderr,
                      "strata-poly: Metal file-backed KV offload: %d attn layers, ring=%d, cache=%d blocks, bypass=%d | "
-                     "GPU KV %.1f MiB, unlinked sparse file %.1f MiB (F_NOCACHE=off, F_RDAHEAD=%s, 0 anonymous RSS)\n",
+                     "GPU KV %.1f MiB, unlinked sparse file %.1f MiB (layout=%s, F_NOCACHE=off, F_RDAHEAD=%s, 0 anonymous RSS)\n",
                      n_layers, kv_ring(), hk_cache(), opt_.kv_block_bypass, gpu_kv_mib, cold_mib,
-                     rdahead_off ? "off" : "default");
+                     layout_str, rdahead_off ? "off" : "default");
     }
 }
 
@@ -14565,13 +14594,12 @@ void Qwen4::kv_cold_close() noexcept {
     kv_cold_nocache_ = false;
     kv_cold_dirty_fsync_ = false;
     n_kv_cold_layers_ = 0;
+    kv_cold_layout_.reset();
     kv_cold_file_bytes_ = 0;
 }
 
 int64_t Qwen4::kv_cold_offset(int cold_layer_idx, int plane, int64_t row) const noexcept {
-    return (int64_t) cold_layer_idx * kv_cold_layer_stride_ +
-           kv_cold_plane_off_[(size_t) plane] +
-           row * (int64_t) kv_cold_row_bytes_[(size_t) plane];
+    return kv_cold_layout_.plane_offset(cold_layer_idx, plane, row);
 }
 
 void Qwen4::kv_cold_pread(void* dst, size_t len, int64_t off) const {
@@ -14607,38 +14635,106 @@ void Qwen4::kv_cold_pwrite(const void* src, size_t len, int64_t off) const {
     kv_cold_dirty_fsync_ = true;
 }
 
+void Qwen4::kv_cold_read_interleaved(int cold_layer_idx, int64_t row0, int64_t n_rows,
+                                     uint8_t* const* plane_dst) const {
+    if (n_rows <= 0) return;
+    const size_t row_stride = kv_cold_layout_.row_stride;
+    const int n_planes = kv_cold_layout_.n_planes;
+    if (row_stride == 0 || n_planes <= 0) return;
+    thread_local std::vector<uint8_t> bounce;
+    const size_t cap_rows = std::min<size_t>((size_t) n_rows, KvColdLayout::kChunkRows);
+    const size_t need_cap = cap_rows * row_stride;
+    if (bounce.size() < need_cap) bounce.resize(need_cap);
+    for (int64_t done = 0; done < n_rows; ) {
+        const size_t m = std::min<size_t>((size_t) (n_rows - done), KvColdLayout::kChunkRows);
+        kv_cold_pread(bounce.data(), m * row_stride,
+                      kv_cold_layout_.row_offset(cold_layer_idx, row0 + done));
+        uint8_t* dst_p[KvColdLayout::kMaxPlanes] = {};
+        for (int p = 0; p < n_planes; ++p) {
+            dst_p[p] = plane_dst[p]
+                ? (plane_dst[p] + (size_t) done * kv_cold_layout_.row_bytes[(size_t) p])
+                : nullptr;
+        }
+        kv_cold_layout_.unpack_rows(bounce.data(), m, dst_p);
+        done += (int64_t) m;
+    }
+}
+
+void Qwen4::kv_cold_write_interleaved(int cold_layer_idx, int64_t row0, int64_t n_rows,
+                                      const uint8_t* const* plane_src) const {
+    if (n_rows <= 0) return;
+    const size_t row_stride = kv_cold_layout_.row_stride;
+    const int n_planes = kv_cold_layout_.n_planes;
+    if (row_stride == 0 || n_planes <= 0) return;
+    thread_local std::vector<uint8_t> bounce;
+    const size_t cap_rows = std::min<size_t>((size_t) n_rows, KvColdLayout::kChunkRows);
+    const size_t need_cap = cap_rows * row_stride;
+    if (bounce.size() < need_cap) bounce.resize(need_cap);
+    for (int64_t done = 0; done < n_rows; ) {
+        const size_t m = std::min<size_t>((size_t) (n_rows - done), KvColdLayout::kChunkRows);
+        const uint8_t* src_p[KvColdLayout::kMaxPlanes] = {};
+        for (int p = 0; p < n_planes; ++p) {
+            src_p[p] = plane_src[p] + (size_t) done * kv_cold_layout_.row_bytes[(size_t) p];
+        }
+        kv_cold_layout_.pack_rows(src_p, m, bounce.data());
+        kv_cold_pwrite(bounce.data(), m * row_stride,
+                       kv_cold_layout_.row_offset(cold_layer_idx, row0 + done));
+        done += (int64_t) m;
+    }
+}
+
 void Qwen4::kv_cold_flush_slot(CacheSlot& S, bool already_synced) {
     if (kv_cold_fd_ < 0 || S.kv_cold_layer < 0 || S.kv_dirty_lo >= S.kv_dirty_hi) return;
     if (!already_synced) sync_st("kv_cold_flush");
     const int ring = kv_ring();
     const int64_t lo = S.kv_dirty_lo;
     const int64_t hi = S.kv_dirty_hi;
-    auto flush_plane = [&](int plane_idx, const void* dev_ptr, size_t rb) {
-        const auto* base = static_cast<const uint8_t*>(gpu::host_view(dev_ptr));
-        if (!base) throw std::runtime_error("kv_cold_flush: missing Metal host_view");
+    if (kv_cold_layout_.interleaved) {
+        Q4HkLayer L;
+        hk_planes(S, L);
+        const uint8_t* base[KvColdLayout::kMaxPlanes] = {};
+        for (int p = 0; p < L.n_planes; ++p) {
+            base[p] = static_cast<const uint8_t*>(gpu::host_view(L.plane[p].dev));
+            if (!base[p]) throw std::runtime_error("kv_cold_flush: missing Metal host_view");
+        }
         for (int64_t r = lo; r < hi; ) {
             const int p0 = (int) (r % ring);
-            const int m = (int) std::min<int64_t>(hi - r, ring - p0);
-            kv_cold_pwrite(base + (size_t) p0 * rb, (size_t) m * rb,
-                           kv_cold_offset(S.kv_cold_layer, plane_idx, r));
+            const int64_t m = std::min<int64_t>(hi - r, (int64_t) (ring - p0));
+            const uint8_t* src_p[KvColdLayout::kMaxPlanes] = {};
+            for (int p = 0; p < L.n_planes; ++p) {
+                src_p[p] = base[p] + (size_t) p0 * kv_cold_layout_.row_bytes[(size_t) p];
+            }
+            kv_cold_write_interleaved(S.kv_cold_layer, r, m, src_p);
             r += m;
         }
-    };
-    if (nvfp4_kv()) {
-        const size_t rb = nvfp4_row_bytes();
-        flush_plane(0, S.k_nvfp4, rb);
-        flush_plane(1, S.v_nvfp4, rb);
-    } else if (opt_.kv_format == KvFmt::kQ8_0) {
-        const size_t crow = (size_t) n_kv_ * (size_t) head_dim_;
-        const size_t srow = (size_t) n_kv_ * (size_t) (head_dim_ / 32) * sizeof(uint16_t);
-        flush_plane(0, S.k_codes, crow);
-        flush_plane(1, S.v_codes, crow);
-        flush_plane(2, S.k_scales, srow);
-        flush_plane(3, S.v_scales, srow);
     } else {
-        const size_t rb = (size_t) n_kv_ * (size_t) head_dim_ * sizeof(uint16_t);
-        flush_plane(0, S.keys, rb);
-        flush_plane(1, S.vals, rb);
+        auto flush_plane = [&](int plane_idx, const void* dev_ptr, size_t rb) {
+            const auto* base = static_cast<const uint8_t*>(gpu::host_view(dev_ptr));
+            if (!base) throw std::runtime_error("kv_cold_flush: missing Metal host_view");
+            for (int64_t r = lo; r < hi; ) {
+                const int p0 = (int) (r % ring);
+                const int m = (int) std::min<int64_t>(hi - r, ring - p0);
+                kv_cold_pwrite(base + (size_t) p0 * rb, (size_t) m * rb,
+                               kv_cold_offset(S.kv_cold_layer, plane_idx, r));
+                r += m;
+            }
+        };
+        if (nvfp4_kv()) {
+            const size_t rb = nvfp4_row_bytes();
+            flush_plane(0, S.k_nvfp4, rb);
+            flush_plane(1, S.v_nvfp4, rb);
+        } else if (opt_.kv_format == KvFmt::kQ8_0) {
+            const size_t crow = (size_t) n_kv_ * (size_t) head_dim_;
+            const size_t srow = (size_t) n_kv_ * (size_t) (head_dim_ / 32) * sizeof(uint16_t);
+            flush_plane(0, S.k_codes, crow);
+            flush_plane(1, S.v_codes, crow);
+            flush_plane(2, S.k_scales, srow);
+            flush_plane(3, S.v_scales, srow);
+        } else {
+            const size_t rb = (size_t) n_kv_ * (size_t) head_dim_ * sizeof(uint16_t);
+            flush_plane(0, S.keys, rb);
+            flush_plane(1, S.vals, rb);
+        }
     }
     S.kv_cold_written_hi = std::max(S.kv_cold_written_hi, hi);
     S.kv_dirty_lo = S.kv_dirty_hi = 0;
@@ -14658,6 +14754,32 @@ void Qwen4::kv_cold_flush_all(bool already_synced) {
 void Qwen4::kv_cold_restore_ring_range(const CacheSlot& S, int64_t r_lo, int64_t r_hi) const {
     const int ring = kv_ring();
     if (kv_cold_fd_ < 0 || S.kv_cold_layer < 0 || ring <= 0 || r_hi <= r_lo) return;
+    if (kv_cold_layout_.interleaved) {
+        Q4HkLayer L;
+        hk_planes(S, L);
+        uint8_t* base[KvColdLayout::kMaxPlanes] = {};
+        bool any_plane = false;
+        for (int p = 0; p < L.n_planes; ++p) {
+            if (!L.plane[p].dev) continue;
+            base[p] = static_cast<uint8_t*>(gpu::host_view(L.plane[p].dev));
+            if (!base[p]) throw std::runtime_error("kv_cold_restore_ring_range: missing Metal host_view");
+            any_plane = true;
+        }
+        if (!any_plane) return;
+        for (int64_t r = r_lo; r < r_hi; ) {
+            const int p0 = (int) (r % ring);
+            const int64_t m = std::min<int64_t>(r_hi - r, (int64_t) (ring - p0));
+            uint8_t* dst_p[KvColdLayout::kMaxPlanes] = {};
+            for (int p = 0; p < L.n_planes; ++p) {
+                dst_p[p] = base[p]
+                    ? (base[p] + (size_t) p0 * kv_cold_layout_.row_bytes[(size_t) p])
+                    : nullptr;
+            }
+            kv_cold_read_interleaved(S.kv_cold_layer, r, m, dst_p);
+            r += m;
+        }
+        return;
+    }
     auto reload_plane = [&](int plane, void* dst_dev, size_t rb) {
         if (!dst_dev) return;
         auto* dst = static_cast<uint8_t*>(gpu::host_view(dst_dev));
@@ -14692,8 +14814,19 @@ void Qwen4::kv_cold_zero_rows(const CacheSlot& S, int64_t from, int64_t to) cons
     const int64_t z_to = std::min(to, S.kv_cold_written_hi);
     if (kv_cold_fd_ < 0 || S.kv_cold_layer < 0 || z_to <= from) return;
     static const std::array<uint8_t, 65536> zeros{};
-    for (int p = 0; p < kv_cold_n_planes_; ++p) {
-        const size_t rb = kv_cold_row_bytes_[(size_t) p];
+    if (kv_cold_layout_.interleaved) {
+        size_t rem = (size_t) (z_to - from) * kv_cold_layout_.row_stride;
+        int64_t off = kv_cold_layout_.row_offset(S.kv_cold_layer, from);
+        while (rem > 0) {
+            const size_t chunk = std::min(rem, zeros.size());
+            kv_cold_pwrite(zeros.data(), chunk, off);
+            off += (int64_t) chunk;
+            rem -= chunk;
+        }
+        return;
+    }
+    for (int p = 0; p < kv_cold_layout_.n_planes; ++p) {
+        const size_t rb = kv_cold_layout_.row_bytes[(size_t) p];
         size_t rem = (size_t) (z_to - from) * rb;
         int64_t off = kv_cold_offset(S.kv_cold_layer, p, from);
         while (rem > 0) {
@@ -14777,39 +14910,49 @@ bool Qwen4::hk_attend(CacheSlot& CS, const float* q, float* out, int m, int64_t 
             }
         }
         const int64_t max_ctx = opt_.max_context;
-        struct MissItem {
-            int32_t blk;
-            int32_t slot;
-        };
-        struct MissRun {
-            int start;
-            int len;
-        };
-        std::vector<MissItem> items((size_t) n_miss);
+        std::vector<KvColdMissItem> items((size_t) n_miss);
         for (int i = 0; i < n_miss; ++i) {
             items[(size_t) i] = {miss_blk[i], miss_slot[i]};
         }
-        if (n_miss >= 4) {
-            std::sort(items.begin(), items.end(), [](const MissItem& a, const MissItem& b) {
+        if (n_miss >= 2) {
+            std::sort(items.begin(), items.end(), [](const KvColdMissItem& a, const KvColdMissItem& b) {
                 return a.blk < b.blk;
             });
         }
-        constexpr int kMaxRunBlks = 32;   // <= 128 rows per coalesced pread
-        std::vector<MissRun> runs;
-        runs.reserve((size_t) n_miss);
-        for (int i = 0; i < n_miss; ) {
-            int len = 1;
-            while (len < kMaxRunBlks && i + len < n_miss &&
-                   items[(size_t) (i + len)].blk == items[(size_t) (i + len - 1)].blk + 1) {
-                ++len;
-            }
-            runs.push_back({i, len});
-            i += len;
-        }
+        const bool interleaved = kv_cold_layout_.interleaved;
+        std::vector<KvColdMissRun> runs;
+        build_kv_cold_miss_runs(items.data(), n_miss, (size_t) 4 * kv_cold_layout_.row_stride, interleaved, runs);
         auto fill_run = [&](int ri) {
-            const MissRun run = runs[(size_t) ri];
+            const KvColdMissRun run = runs[(size_t) ri];
+            if (interleaved) {
+                const int32_t first_blk = items[(size_t) run.start].blk;
+                const int32_t last_blk = items[(size_t) (run.start + run.len - 1)].blk;
+                const int64_t run_row0 = (int64_t) first_blk * 4;
+                const int64_t span_rows = std::min<int64_t>(
+                    (int64_t) (last_blk - first_blk + 1) * 4, max_ctx - run_row0);
+                if (span_rows <= 0) return;
+                const size_t row_stride = kv_cold_layout_.row_stride;
+                const size_t need = (size_t) span_rows * row_stride;
+                thread_local std::vector<uint8_t> bounce;
+                if (bounce.size() < need) bounce.resize(need);
+                kv_cold_pread(bounce.data(), need, kv_cold_layout_.row_offset(CS.kv_cold_layer, run_row0));
+                for (int k = 0; k < run.len; ++k) {
+                    const KvColdMissItem it = items[(size_t) (run.start + k)];
+                    const int64_t b_row0 = (int64_t) it.blk * 4;
+                    const int64_t b_rows = std::min<int64_t>(4, max_ctx - b_row0);
+                    if (b_rows <= 0) continue;
+                    const size_t rel_row = (size_t) (b_row0 - run_row0);
+                    const size_t dst_row = (size_t) ring + (size_t) it.slot * 4;
+                    uint8_t* slot_dst[KvColdLayout::kMaxPlanes] = {};
+                    for (int p = 0; p < kv_cold_layout_.n_planes; ++p) {
+                        slot_dst[p] = dst_base[p] + dst_row * kv_cold_layout_.row_bytes[(size_t) p];
+                    }
+                    kv_cold_layout_.unpack_rows(bounce.data() + rel_row * row_stride, (size_t) b_rows, slot_dst);
+                }
+                return;
+            }
             if (run.len == 1) {
-                const MissItem it = items[(size_t) run.start];
+                const KvColdMissItem it = items[(size_t) run.start];
                 const int64_t row0 = (int64_t) it.blk * 4;
                 const int64_t rows = std::min<int64_t>(4, max_ctx - row0);
                 if (rows <= 0) return;
@@ -14821,8 +14964,11 @@ bool Qwen4::hk_attend(CacheSlot& CS, const float* q, float* out, int m, int64_t 
                 }
                 return;
             }
-            const int64_t run_row0 = (int64_t) items[(size_t) run.start].blk * 4;
-            const int64_t total_rows = std::min<int64_t>((int64_t) run.len * 4, max_ctx - run_row0);
+            const int32_t first_blk = items[(size_t) run.start].blk;
+            const int32_t last_blk = items[(size_t) (run.start + run.len - 1)].blk;
+            const int64_t run_row0 = (int64_t) first_blk * 4;
+            const int64_t total_rows = std::min<int64_t>(
+                (int64_t) (last_blk - first_blk + 1) * 4, max_ctx - run_row0);
             if (total_rows <= 0) return;
             thread_local std::vector<uint8_t> bounce;
             for (int p = 0; p < L.n_planes; ++p) {
@@ -14831,11 +14977,11 @@ bool Qwen4::hk_attend(CacheSlot& CS, const float* q, float* out, int m, int64_t 
                 if (bounce.size() < need) bounce.resize(need);
                 kv_cold_pread(bounce.data(), need, kv_cold_offset(CS.kv_cold_layer, p, run_row0));
                 for (int k = 0; k < run.len; ++k) {
-                    const MissItem it = items[(size_t) (run.start + k)];
+                    const KvColdMissItem it = items[(size_t) (run.start + k)];
                     const int64_t b_row0 = (int64_t) it.blk * 4;
                     const int64_t b_rows = std::min<int64_t>(4, max_ctx - b_row0);
-                    if (b_rows <= 0) break;
-                    const size_t src_off = (size_t) (k * 4) * rb;
+                    if (b_rows <= 0) continue;
+                    const size_t src_off = (size_t) (b_row0 - run_row0) * rb;
                     const size_t dst_row = (size_t) ring + (size_t) it.slot * 4;
                     std::memcpy(dst_base[p] + dst_row * rb, bounce.data() + src_off, (size_t) b_rows * rb);
                 }
@@ -20607,8 +20753,14 @@ void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
             if (ring > 0) {
 #if defined(STRATA_GPU_METAL)
                 if (kv_cold_fd_ >= 0 && B.kv_cold_layer >= 0) {
-                    kv_cold_pread(dst, bytes, kv_cold_offset(B.kv_cold_layer, 0, first)); dst += bytes;
-                    kv_cold_pread(dst, bytes, kv_cold_offset(B.kv_cold_layer, 1, first)); dst += bytes;
+                    if (kv_cold_layout_.interleaved) {
+                        uint8_t* plane_dst[2] = {dst, dst + bytes};
+                        kv_cold_read_interleaved(B.kv_cold_layer, first, n, plane_dst);
+                        dst += 2 * bytes;
+                    } else {
+                        kv_cold_pread(dst, bytes, kv_cold_offset(B.kv_cold_layer, 0, first)); dst += bytes;
+                        kv_cold_pread(dst, bytes, kv_cold_offset(B.kv_cold_layer, 1, first)); dst += bytes;
+                    }
                     continue;
                 }
 #elif !defined(STRATA_GPU_SYCL)
@@ -20701,10 +20853,23 @@ void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
             if (!B.k_codes) continue;
 #if defined(STRATA_GPU_METAL)
             if (ring > 0 && kv_cold_fd_ >= 0 && B.kv_cold_layer >= 0) {
-                kv_cold_pread(dst, (size_t) n * crow, kv_cold_offset(B.kv_cold_layer, 0, first)); dst += (size_t) n * crow;
-                kv_cold_pread(dst, (size_t) n * srow, kv_cold_offset(B.kv_cold_layer, 2, first)); dst += (size_t) n * srow;
-                kv_cold_pread(dst, (size_t) n * crow, kv_cold_offset(B.kv_cold_layer, 1, first)); dst += (size_t) n * crow;
-                kv_cold_pread(dst, (size_t) n * srow, kv_cold_offset(B.kv_cold_layer, 3, first)); dst += (size_t) n * srow;
+                const size_t cbytes = (size_t) n * crow;
+                const size_t sbytes = (size_t) n * srow;
+                if (kv_cold_layout_.interleaved) {
+                    uint8_t* plane_dst[4] = {
+                        dst,
+                        dst + cbytes + sbytes,
+                        dst + cbytes,
+                        dst + 2 * cbytes + sbytes,
+                    };
+                    kv_cold_read_interleaved(B.kv_cold_layer, first, n, plane_dst);
+                    dst += 2 * cbytes + 2 * sbytes;
+                } else {
+                    kv_cold_pread(dst, cbytes, kv_cold_offset(B.kv_cold_layer, 0, first)); dst += cbytes;
+                    kv_cold_pread(dst, sbytes, kv_cold_offset(B.kv_cold_layer, 2, first)); dst += sbytes;
+                    kv_cold_pread(dst, cbytes, kv_cold_offset(B.kv_cold_layer, 1, first)); dst += cbytes;
+                    kv_cold_pread(dst, sbytes, kv_cold_offset(B.kv_cold_layer, 3, first)); dst += sbytes;
+                }
                 continue;
             }
 #elif !defined(STRATA_GPU_SYCL)
@@ -20732,8 +20897,14 @@ void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
             if (ring > 0) {
 #if defined(STRATA_GPU_METAL)
                 if (kv_cold_fd_ >= 0 && B.kv_cold_layer >= 0) {
-                    kv_cold_pread(dst, bytes, kv_cold_offset(B.kv_cold_layer, 0, first)); dst += bytes;
-                    kv_cold_pread(dst, bytes, kv_cold_offset(B.kv_cold_layer, 1, first)); dst += bytes;
+                    if (kv_cold_layout_.interleaved) {
+                        uint8_t* plane_dst[2] = {dst, dst + bytes};
+                        kv_cold_read_interleaved(B.kv_cold_layer, first, n, plane_dst);
+                        dst += 2 * bytes;
+                    } else {
+                        kv_cold_pread(dst, bytes, kv_cold_offset(B.kv_cold_layer, 0, first)); dst += bytes;
+                        kv_cold_pread(dst, bytes, kv_cold_offset(B.kv_cold_layer, 1, first)); dst += bytes;
+                    }
                     continue;
                 }
 #elif !defined(STRATA_GPU_SYCL)
@@ -21294,8 +21465,14 @@ void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int6
             if (ring > 0) {
 #if defined(STRATA_GPU_METAL)
                 if (kv_cold_fd_ >= 0 && B.kv_cold_layer >= 0) {
-                    kv_cold_pwrite(src + sk, bytes, kv_cold_offset(B.kv_cold_layer, 0, first)); src += all;
-                    kv_cold_pwrite(src + sk, bytes, kv_cold_offset(B.kv_cold_layer, 1, first)); src += all;
+                    if (kv_cold_layout_.interleaved) {
+                        const uint8_t* plane_src[2] = {src + sk, src + all + sk};
+                        kv_cold_write_interleaved(B.kv_cold_layer, first, n, plane_src);
+                        src += 2 * all;
+                    } else {
+                        kv_cold_pwrite(src + sk, bytes, kv_cold_offset(B.kv_cold_layer, 0, first)); src += all;
+                        kv_cold_pwrite(src + sk, bytes, kv_cold_offset(B.kv_cold_layer, 1, first)); src += all;
+                    }
                     B.kv_cold_written_hi = std::max(B.kv_cold_written_hi, first + n);
                     continue;
                 }
@@ -21367,14 +21544,23 @@ void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int6
             if (!B.k_codes) continue;
 #if defined(STRATA_GPU_METAL)
             if (ring > 0 && kv_cold_fd_ >= 0 && B.kv_cold_layer >= 0) {
-                kv_cold_pwrite(src + (size_t) (first - from) * crow, (size_t) n * crow, kv_cold_offset(B.kv_cold_layer, 0, first));
-                src += (size_t) count * crow;
-                kv_cold_pwrite(src + (size_t) (first - from) * srow, (size_t) n * srow, kv_cold_offset(B.kv_cold_layer, 2, first));
-                src += (size_t) count * srow;
-                kv_cold_pwrite(src + (size_t) (first - from) * crow, (size_t) n * crow, kv_cold_offset(B.kv_cold_layer, 1, first));
-                src += (size_t) count * crow;
-                kv_cold_pwrite(src + (size_t) (first - from) * srow, (size_t) n * srow, kv_cold_offset(B.kv_cold_layer, 3, first));
-                src += (size_t) count * srow;
+                if (kv_cold_layout_.interleaved) {
+                    const uint8_t* kc = src + (size_t) (first - from) * crow; src += (size_t) count * crow;
+                    const uint8_t* ks = src + (size_t) (first - from) * srow; src += (size_t) count * srow;
+                    const uint8_t* vc = src + (size_t) (first - from) * crow; src += (size_t) count * crow;
+                    const uint8_t* vs = src + (size_t) (first - from) * srow; src += (size_t) count * srow;
+                    const uint8_t* plane_src[4] = {kc, vc, ks, vs};
+                    kv_cold_write_interleaved(B.kv_cold_layer, first, n, plane_src);
+                } else {
+                    kv_cold_pwrite(src + (size_t) (first - from) * crow, (size_t) n * crow, kv_cold_offset(B.kv_cold_layer, 0, first));
+                    src += (size_t) count * crow;
+                    kv_cold_pwrite(src + (size_t) (first - from) * srow, (size_t) n * srow, kv_cold_offset(B.kv_cold_layer, 2, first));
+                    src += (size_t) count * srow;
+                    kv_cold_pwrite(src + (size_t) (first - from) * crow, (size_t) n * crow, kv_cold_offset(B.kv_cold_layer, 1, first));
+                    src += (size_t) count * crow;
+                    kv_cold_pwrite(src + (size_t) (first - from) * srow, (size_t) n * srow, kv_cold_offset(B.kv_cold_layer, 3, first));
+                    src += (size_t) count * srow;
+                }
                 B.kv_cold_written_hi = std::max(B.kv_cold_written_hi, first + n);
                 continue;
             }
@@ -21407,8 +21593,14 @@ void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int6
             if (ring > 0) {
 #if defined(STRATA_GPU_METAL)
                 if (kv_cold_fd_ >= 0 && B.kv_cold_layer >= 0) {
-                    kv_cold_pwrite(src + sk, bytes, kv_cold_offset(B.kv_cold_layer, 0, first)); src += all;
-                    kv_cold_pwrite(src + sk, bytes, kv_cold_offset(B.kv_cold_layer, 1, first)); src += all;
+                    if (kv_cold_layout_.interleaved) {
+                        const uint8_t* plane_src[2] = {src + sk, src + all + sk};
+                        kv_cold_write_interleaved(B.kv_cold_layer, first, n, plane_src);
+                        src += 2 * all;
+                    } else {
+                        kv_cold_pwrite(src + sk, bytes, kv_cold_offset(B.kv_cold_layer, 0, first)); src += all;
+                        kv_cold_pwrite(src + sk, bytes, kv_cold_offset(B.kv_cold_layer, 1, first)); src += all;
+                    }
                     B.kv_cold_written_hi = std::max(B.kv_cold_written_hi, first + n);
                     continue;
                 }
