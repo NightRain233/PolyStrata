@@ -9,6 +9,7 @@
 #endif
 #include "fattn.hpp"
 #include "gguf_types.hpp"
+#include "guesses.hpp"
 #include "hybrid_df2_policy.hpp"
 #include "mmq.hpp"
 #if defined(STRATA_POLY_HIP_K128)
@@ -1266,7 +1267,9 @@ void Qwen4::load_geometry() {
         tree_en_ = tree_force_;
 #endif
         if (const char* e = std::getenv("STRATA_POLY_TREE_TEMP"); e && *e) tree_temp_ = std::strtof(e, nullptr);
-        if (const char* e = std::getenv("STRATA_POLY_TREE_DECAY"); e && *e) tree_decay_ = std::strtof(e, nullptr);
+        const char* tree_d_env = std::getenv("STRATA_POLY_TREE_DECAY");
+        const bool has_tree_d_env = (tree_d_env && *tree_d_env);
+        if (has_tree_d_env) tree_decay_ = std::strtof(tree_d_env, nullptr);
         const char* tree_w_env = std::getenv("STRATA_POLY_TREE_WIDTH");
         const bool has_tree_w_env = (tree_w_env && *tree_w_env);
         if (has_tree_w_env) tree_width_ = std::atoi(tree_w_env);
@@ -1284,6 +1287,13 @@ void Qwen4::load_geometry() {
                 tree16_width_ = std::clamp(has_tree_w_env ? tree_width_ : 3, 2, 4);
                 tree16_temp_ = std::clamp(tree_temp_, 0.05f, 4.0f);
                 tree16_decay_ = std::clamp(tree_decay_, 0.50f, 1.0f);
+                if (Guesses::tree16_adapt_enabled()) {
+                    if (!has_tree_d_env) tree16_decay_ = 0.90f;
+                    tree16_width_d0_ = 6;
+                    tree16_width_d1_ = 3;
+                    tree16_width_d2_ = 2;
+                    tree16_off_spine_permille_ = 750;
+                }
             }
         }
 #endif
@@ -15755,10 +15765,20 @@ void Qwen4::alloc_ro_verify() {
                     (size_t) qsa_ro_max_rows_ * (size_t) idx_dim_ * sizeof(float),
                     "QSA tree16 spec pool");
             }
-            std::fprintf(stderr,
-                         "strata-poly: qwen4: Metal Apple10 Tree16 verify ready (N=%d, width=%d, temp=%.2f, decay=%.2f, "
-                         "%d QSA layers, %d-row stash)\n",
-                         tree16_max_nodes_, tree16_width_, tree16_temp_, tree16_decay_, qsa_ro_count_, qsa_ro_max_rows_);
+            if (Guesses::tree16_adapt_enabled()) {
+                std::fprintf(stderr,
+                             "strata-poly: qwen4: Metal Apple10 Tree16 verify ready (N=%d, width=%d, "
+                             "adapt_shape=%d/%d/%d, off_spine=%d, temp=%.2f, decay=%.2f, "
+                             "%d QSA layers, %d-row stash)\n",
+                             tree16_max_nodes_, tree16_width_, tree16_width_d0_, tree16_width_d1_, tree16_width_d2_,
+                             tree16_off_spine_permille_, tree16_temp_, tree16_decay_, qsa_ro_count_, qsa_ro_max_rows_);
+            } else {
+                std::fprintf(stderr,
+                             "strata-poly: qwen4: Metal Apple10 Tree16 verify ready (N=%d, width=%d, temp=%.2f, "
+                             "decay=%.2f, %d QSA layers, %d-row stash)\n",
+                             tree16_max_nodes_, tree16_width_, tree16_temp_, tree16_decay_, qsa_ro_count_,
+                             qsa_ro_max_rows_);
+            }
         }
     }
 #endif
@@ -17498,7 +17518,8 @@ void Qwen4::guess_block(int32_t token) {
         if (df2_->tree_mode()) df2_->set_tree_mode(false);
         const bool eff_tree16 = want_tree16 && nd >= 2;
         if (eff_tree16 != df2_->tree16_mode()) {
-            df2_->set_tree16_mode(eff_tree16, tree16_max_nodes_, tree16_temp_, tree16_decay_, tree16_width_);
+            df2_->set_tree16_mode(eff_tree16, tree16_max_nodes_, tree16_temp_, tree16_decay_, tree16_width_,
+                                  tree16_width_d0_, tree16_width_d1_, tree16_width_d2_, tree16_off_spine_permille_);
         }
         if (nd != df2_->max_drafts()) df2_->set_max_drafts(nd);
 
@@ -17578,7 +17599,8 @@ void Qwen4::guess_block(int32_t token) {
     if (eff_tree16) {
         if (df2_->tree_mode()) df2_->set_tree_mode(false);
         if (!df2_->tree16_mode()) {
-            df2_->set_tree16_mode(true, tree16_max_nodes_, tree16_temp_, tree16_decay_, tree16_width_);
+            df2_->set_tree16_mode(true, tree16_max_nodes_, tree16_temp_, tree16_decay_, tree16_width_,
+                                  tree16_width_d0_, tree16_width_d1_, tree16_width_d2_, tree16_off_spine_permille_);
         }
     } else {
         if (df2_->tree16_mode()) df2_->set_tree16_mode(false);

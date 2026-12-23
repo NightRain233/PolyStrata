@@ -1348,6 +1348,10 @@ private:
     bool tree16_has_dense_only_attn_ = false;
     int tree16_max_nodes_ = 0;
     int tree16_width_ = 3;
+    int tree16_width_d0_ = 0;
+    int tree16_width_d1_ = 0;
+    int tree16_width_d2_ = 0;
+    int tree16_off_spine_permille_ = 0;
     float tree16_temp_ = 1.0f;
     float tree16_decay_ = 0.96f;
     PolyTreeSpec16* d_tree16_ = nullptr;
