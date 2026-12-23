@@ -137,6 +137,14 @@ void metal_step_parallel_wave_set_override(int v) noexcept;
 bool metal_widem_verify_enabled() noexcept;
 void metal_widem_verify_set_override(int v) noexcept;
 
+/// Opt-in Apple10 Wide-M & software-pipelined TileQ8_0_K8 dense decode path
+/// (STRATA_METAL_DENSE_A10_WIDEM, default 0). Routes M in {4, 6, 8}..16 TileQ8_0_K8 dense projections
+/// through FP16-FMA pure-SIMT (`simt_k8_h16` k4_r4/k1_r6/k4_r6/k1_r8) and software-pipelined
+/// `pipe16_k8_d` (`& 63` pair-aligned fast path, sk=1, 0 atomics). Strictly default OFF and fail-closed
+/// on non-Apple10 / gpu_gen < 17 (0 extra scratch, 0 extra Metal pipelines compiled when OFF or on non-Apple10).
+bool metal_dense_a10_widem_enabled() noexcept;
+void metal_dense_a10_widem_set_override(int v) noexcept;
+
 /// Compile all dense_a10 Metal 4 pipelines and pre-allocate fixed scratch (~2.75 MiB) once on Apple10
 /// when enabled. Zero-cost immediate return when disabled or on non-Apple10. Safe before ICB capture.
 void warm_dense_a10_pipelines();
@@ -252,10 +260,23 @@ int a10_small_n_flag_val() noexcept;
 bool step_parallel_wave_flag_on() noexcept;
 bool widem_verify_flag_on() noexcept;
 
+/// Pure env/override check and pipeline probe status for STRATA_METAL_DENSE_A10_WIDEM (policy tests).
+bool dense_a10_widem_flag_on() noexcept;
+bool dense_a10_widem_ready_probed() noexcept;
+
 /// Direct pure-SIMT TileQ8_0_K8 launcher for live parity & micro-benchmark sweeping on all Macs.
 bool dense_a10_simt_k8_raw(const void* const* ws, const void* x_h, float* const* ys,
                            const int* n_outs, int count, int ni, int rows,
                            int nr_out, int k_sg, int r_cap, void* stream);
+
+/// Direct pipelined TileQ8_0_K8 cooperative matmul2d launcher (`pipe_16_k8_d`, TN=16, K_SG=8, sk=1, 0 atomics).
+bool dense_a10_mul_many_f16_pipe16_k8_d(const void* const* ws, const void* x_h, float* const* ys,
+                                        const int* n_outs, int count, int ni, int rows, void* stream);
+
+/// Direct FP16-FMA pure-SIMT TileQ8_0_K8 launcher (`simt_k8_h16`: k4_r4, k1_r6, k4_r6, k1_r8; sk=1).
+bool dense_a10_simt_k8_h16_raw(const void* const* ws, const void* x_h, float* const* ys,
+                               const int* n_outs, int count, int ni, int rows,
+                               int k_sg, void* stream);
 
 /// Active uint32 stride of DenseA10Scratch::tile_arrive (0 if unallocated, 1 if 4B, 32 if 128B padded).
 uint32_t dense_a10_arrive_stride() noexcept;

@@ -224,6 +224,8 @@ int a10_small_n_flag_val_impl() noexcept {
 
 std::atomic<int> g_override_step_parallel_wave{-1};
 std::atomic<int> g_override_widem_verify{-1};
+std::atomic<int> g_override_widem{-1};
+std::atomic<bool> g_widem_ready_probed{false};
 
 bool step_parallel_wave_flag_on_impl() noexcept {
     const int ov = g_override_step_parallel_wave.load(std::memory_order_relaxed);
@@ -241,6 +243,48 @@ bool widem_verify_flag_on_impl() noexcept {
         return metal_detail::parse_optional_bool_env("STRATA_METAL_WIDEM_VERIFY") == 1;
     }();
     return env_on;
+}
+
+bool dense_a10_widem_flag_on_impl() noexcept {
+    const int ov = g_override_widem.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool env_on = [] {
+        return metal_detail::parse_optional_bool_env("STRATA_METAL_DENSE_A10_WIDEM") == 1;
+    }();
+    return env_on;
+}
+
+constexpr const char* kCoopPipeKernel = "poly_a10_ksg_coop_pipe_q8_0_k8_16_k8_d";
+
+constexpr const char* kSimtK8H16Kernels[] = {
+    "poly_a10_dense_simt_k8_h16_k4_r4",
+    "poly_a10_dense_simt_k8_h16_k1_r6",
+    "poly_a10_dense_simt_k8_h16_k4_r6",
+    "poly_a10_dense_simt_k8_h16_k1_r8",
+};
+
+bool dense_a10_widem_ready() noexcept {
+    static const bool ok = [] {
+        g_widem_ready_probed.store(true, std::memory_order_release);
+        try {
+            std::string err;
+            const auto& simt_src = metal_detail::dense_a10_simt_source();
+            for (const char* k : kSimtK8H16Kernels) {
+                auto* pipe = strata::poly::metal_detail::pipeline(
+                    kSimtLibName, simt_src.c_str(), k, err, /*fast_math=*/false);
+                if (!pipe || gpu::metal::max_threads(pipe) < 128u) {
+                    return false;
+                }
+            }
+            const auto& src = metal_detail::dense_a10_source();
+            auto* pipe = strata::poly::metal_detail::pipeline(
+                kLibName, src.c_str(), kCoopPipeKernel, err, /*fast_math=*/false);
+            return pipe != nullptr && gpu::metal::max_threads(pipe) >= 256u;
+        } catch (...) {
+            return false;
+        }
+    }();
+    return ok;
 }
 
 constexpr const char* kSimtK8Kernels[] = {
@@ -1042,36 +1086,47 @@ bool widem_verify_flag_on() noexcept {
     return widem_verify_flag_on_impl();
 }
 
-bool dense_a10_simt_k8_raw(const void* const* ws, const void* x_h, float* const* ys,
-                           const int* n_outs, int count, int ni, int rows,
-                           int nr_out, int k_sg, int r_cap, void* stream) {
-    if (!ws || !x_h || !ys || !n_outs || count < 1 || count > 8 || rows < 1 || rows > 8) return false;
-    if (ni < 256 || (ni % 256) != 0) return false;
-    if ((reinterpret_cast<uintptr_t>(x_h) & 7ULL) != 0ULL) return false;
-    if (!valid_simt_k8_cfg(nr_out, k_sg, r_cap) || r_cap != rows) return false;
-    if (!metal_planar_pack_registry_active()) return false;
+bool dense_a10_widem_flag_on() noexcept {
+    return dense_a10_widem_flag_on_impl();
+}
 
-    const int tile_cols = (k_sg == 1) ? 4 : 1;
-    const uint64_t row_bytes = quant::row_bytes(8, ni);
-    if (row_bytes == 0ULL) return false;
-    DenseA10Args a{};
-    a.x_h = x_h;
-    a.row_bytes = row_bytes;
-    a.ni = ni;
-    a.rows = rows;
-    a.count = count;
-    a.sk = 1;
-    a.tile_off[0] = 0u;
+bool dense_a10_widem_ready_probed() noexcept {
+    return g_widem_ready_probed.load(std::memory_order_acquire);
+}
 
+namespace {
+
+struct PreparedK8Many {
+    DenseA10Args args{};
     const void* ptrs[17]{};
     gpu::metal::Access modes[17]{};
     size_t sizes[17]{};
     size_t nres = 0;
+    uint32_t total_tiles = 0;
+    uint64_t total_bytes = 0;
+    uint64_t total_no = 0;
+};
+
+bool prepare_k8_many_args(const void* const* ws, const void* x_h, float* const* ys,
+                          const int* n_outs, int count, int ni, int rows, int tile_cols,
+                          PreparedK8Many& out) noexcept {
+    if (!metal_planar_pack_registry_active()) return false;
+    const uint64_t row_bytes = quant::row_bytes(8, ni);
+    if (row_bytes == 0ULL) return false;
+    out.args = DenseA10Args{};
+    out.args.x_h = x_h;
+    out.args.row_bytes = row_bytes;
+    out.args.ni = ni;
+    out.args.rows = rows;
+    out.args.count = count;
+    out.args.sk = 1;
+    out.args.tile_off[0] = 0u;
+    out.nres = 0;
 
     const size_t x_bytes = size_t(rows) * size_t(ni) * 2ULL;
-    ptrs[nres] = x_h;
-    modes[nres] = gpu::metal::Access::R;
-    sizes[nres++] = x_bytes;
+    out.ptrs[out.nres] = x_h;
+    out.modes[out.nres] = gpu::metal::Access::R;
+    out.sizes[out.nres++] = x_bytes;
 
     uint64_t total_w_bytes = 0;
     uint64_t total_y_bytes = 0;
@@ -1080,39 +1135,123 @@ bool dense_a10_simt_k8_raw(const void* const* ws, const void* x_h, float* const*
         if (!ws[j] || !ys[j] || n_outs[j] <= 0) return false;
         if ((reinterpret_cast<uintptr_t>(ws[j]) & 15ULL) != 0ULL) return false;
         if (metal_planar_pack_query(ws[j]) != PlanarPackFormat::Q8_0_K8) return false;
-        a.w[j] = ws[j];
-        a.y[j] = static_cast<void*>(ys[j]);
-        a.no[j] = uint32_t(n_outs[j]);
-        a.tile_off[j + 1] = a.tile_off[j] + uint32_t((n_outs[j] + tile_cols - 1) / tile_cols);
+        out.args.w[j] = ws[j];
+        out.args.y[j] = static_cast<void*>(ys[j]);
+        out.args.no[j] = uint32_t(n_outs[j]);
+        out.args.tile_off[j + 1] = out.args.tile_off[j] + uint32_t((n_outs[j] + tile_cols - 1) / tile_cols);
         const size_t w_b = size_t(row_bytes) * size_t(n_outs[j]);
-        ptrs[nres] = ws[j];
-        modes[nres] = gpu::metal::Access::R;
-        sizes[nres++] = w_b;
+        out.ptrs[out.nres] = ws[j];
+        out.modes[out.nres] = gpu::metal::Access::R;
+        out.sizes[out.nres++] = w_b;
         total_w_bytes += w_b;
         total_no += uint64_t(n_outs[j]);
     }
-    const uint32_t total_tiles = a.tile_off[count];
-    if (total_tiles == 0u) return false;
+    out.total_tiles = out.args.tile_off[count];
+    if (out.total_tiles == 0u) return false;
 
     for (int j = 0; j < count; ++j) {
         const size_t y_b = size_t(rows) * size_t(n_outs[j]) * sizeof(float);
-        ptrs[nres] = ys[j];
-        modes[nres] = gpu::metal::Access::W;
-        sizes[nres++] = y_b;
+        out.ptrs[out.nres] = ys[j];
+        out.modes[out.nres] = gpu::metal::Access::W;
+        out.sizes[out.nres++] = y_b;
         total_y_bytes += y_b;
     }
+    out.total_bytes = total_w_bytes + x_bytes + total_y_bytes;
+    out.total_no = total_no;
+    return true;
+}
+
+}  // namespace
+
+bool dense_a10_simt_k8_raw(const void* const* ws, const void* x_h, float* const* ys,
+                           const int* n_outs, int count, int ni, int rows,
+                           int nr_out, int k_sg, int r_cap, void* stream) {
+    if (!ws || !x_h || !ys || !n_outs || count < 1 || count > 8 || rows < 1 || rows > 8) return false;
+    if (ni < 256 || (ni % 256) != 0) return false;
+    if ((reinterpret_cast<uintptr_t>(x_h) & 7ULL) != 0ULL) return false;
+    if (!valid_simt_k8_cfg(nr_out, k_sg, r_cap) || r_cap != rows) return false;
+
+    const int tile_cols = (k_sg == 1) ? 4 : 1;
+    PreparedK8Many prep;
+    if (!prepare_k8_many_args(ws, x_h, ys, n_outs, count, ni, rows, tile_cols, prep)) return false;
 
     char kname[64];
     std::snprintf(kname, sizeof kname, "poly_a10_dense_simt_k8_k%d_r%d", k_sg, rows);
     const uint32_t threads = 128u;
     if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
         gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode,
-                                    total_w_bytes + x_bytes + total_y_bytes,
-                                    2ULL * uint64_t(rows) * uint64_t(ni) * total_no});
+                                    prep.total_bytes,
+                                    2ULL * uint64_t(rows) * uint64_t(ni) * prep.total_no});
     }
-    dispatch(kSimtLibName, dense_a10_simt_source(), kname, a, stream,
-             {total_tiles, 1u, 1u}, threads, {ptrs, nres, true, nullptr, modes, sizes},
+    dispatch(kSimtLibName, dense_a10_simt_source(), kname, prep.args, stream,
+             {prep.total_tiles, 1u, 1u}, threads, {prep.ptrs, prep.nres, true, nullptr, prep.modes, prep.sizes},
              /*threadgroup_bytes=*/0u, /*fast_math=*/true);
+    return true;
+}
+
+bool dense_a10_mul_many_f16_pipe16_k8_d(const void* const* ws, const void* x_h, float* const* ys,
+                                        const int* n_outs, int count, int ni, int rows, void* stream) {
+    if (!metal_dense_a10_enabled()) return false;
+    const int max_rows = metal_a10_max_decode_rows();
+    if (!ws || !x_h || !ys || !n_outs || count < 1 || count > 8 || rows < 1 || rows > max_rows) return false;
+    if (ni < 256 || (ni % 256) != 0) return false;
+
+    constexpr int kTn = 16;
+    constexpr uint32_t kThreads = 256u;  // K_SG = 8
+    PreparedK8Many prep;
+    if (!prepare_k8_many_args(ws, x_h, ys, n_outs, count, ni, rows, kTn, prep)) return false;
+
+    const uint32_t m_tiles = uint32_t((rows + 15) / 16);
+    if (m_tiles == 0u || m_tiles > kMaxMTiles) return false;
+
+    const bool fast_math = dense_a10_fast_math_flag_on_impl();
+    std::string err;
+    auto* pipe = strata::poly::metal_detail::pipeline(
+        kLibName, metal_detail::dense_a10_source().c_str(), kCoopPipeKernel, err, fast_math);
+    if (!pipe || gpu::metal::max_threads(pipe) < kThreads) {
+        return false;
+    }
+
+    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode,
+                                    prep.total_bytes,
+                                    2ULL * uint64_t(rows) * uint64_t(ni) * prep.total_no});
+    }
+
+    const auto rc = gpu::metal::dispatch(static_cast<gpu::Stream>(stream), pipe, &prep.args, sizeof(prep.args),
+                                         {prep.total_tiles, 1u, m_tiles}, {kThreads, 1u, 1u},
+                                         /*threadgroup_bytes=*/0u,
+                                         {prep.ptrs, prep.nres, true, nullptr, prep.modes, prep.sizes});
+    if (rc != gpu::kSuccess) throw std::runtime_error(gpu::error_string(rc));
+    return true;
+}
+
+bool dense_a10_simt_k8_h16_raw(const void* const* ws, const void* x_h, float* const* ys,
+                               const int* n_outs, int count, int ni, int rows,
+                               int k_sg, void* stream) {
+    if (!ws || !x_h || !ys || !n_outs || count < 1 || count > 8) return false;
+    const bool valid_pair = (k_sg == 4 && rows == 4) ||
+                            ((k_sg == 1 || k_sg == 4) && rows == 6) ||
+                            (k_sg == 1 && rows == 8);
+    if (!valid_pair) return false;
+    if (ni < 256 || (ni % 256) != 0) return false;
+    if ((reinterpret_cast<uintptr_t>(x_h) & 7ULL) != 0ULL) return false;
+
+    const int tile_cols = (k_sg == 1) ? 4 : 1;
+    PreparedK8Many prep;
+    if (!prepare_k8_many_args(ws, x_h, ys, n_outs, count, ni, rows, tile_cols, prep)) return false;
+
+    char kname[64];
+    std::snprintf(kname, sizeof kname, "poly_a10_dense_simt_k8_h16_k%d_r%d", k_sg, rows);
+    const uint32_t threads = 128u;
+    if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
+        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode,
+                                    prep.total_bytes,
+                                    2ULL * uint64_t(rows) * uint64_t(ni) * prep.total_no});
+    }
+    dispatch(kSimtLibName, dense_a10_simt_source(), kname, prep.args, stream,
+             {prep.total_tiles, 1u, 1u}, threads, {prep.ptrs, prep.nres, true, nullptr, prep.modes, prep.sizes},
+             /*threadgroup_bytes=*/0u, /*fast_math=*/false);
     return true;
 }
 
@@ -1408,6 +1547,18 @@ void metal_widem_verify_set_override(int v) noexcept {
     g_override_widem_verify.store(v, std::memory_order_relaxed);
 }
 
+bool metal_dense_a10_widem_enabled() noexcept {
+    if (!dense_a10_widem_flag_on_impl()) return false;
+    const auto& topo = metal_detail::hw_topo();
+    if (!topo.is_apple10 || topo.gpu_gen < 17) return false;
+    if (!metal_dense_a10_enabled()) return false;
+    return dense_a10_widem_ready();
+}
+
+void metal_dense_a10_widem_set_override(int v) noexcept {
+    g_override_widem.store(v, std::memory_order_relaxed);
+}
+
 void warm_dense_a10_pipelines() {
     if (!metal_dense_a10_enabled()) {
         if (metal_dense_simt_k8_standalone_enabled()) {
@@ -1606,6 +1757,11 @@ void warm_dense_a10_pipelines() {
             }
         }
     }
+    if (metal_dense_a10_widem_enabled() && dense_a10_fast_math_flag_on_impl()) {
+        const auto& src = metal_detail::dense_a10_source();
+        std::string err;
+        strata::poly::metal_detail::pipeline(kLibName, src.c_str(), kCoopPipeKernel, err, /*fast_math=*/true);
+    }
 }
 
 bool metal_dense_a10_fits(int type, int ni, int no, int rows) noexcept {
@@ -1767,6 +1923,47 @@ bool metal_dense_a10_mul_many_f16(int type, const void* const* ws, const void* x
             else if (fmt != PlanarPackFormat::None) return false;
         }
         if (n_k8 > 0 && n_k8 < count) return false;
+        if (n_k8 == count && rows >= 4 && rows <= 16 && metal_dense_a10_widem_enabled() &&
+            ni >= 256 && (ni % 256) == 0 && (reinterpret_cast<uintptr_t>(x_h) & 7ULL) == 0ULL) {
+            if (rows >= 9) {
+                if (metal_detail::dense_a10_mul_many_f16_pipe16_k8_d(ws, x_h, ys, n_outs, count, ni, rows, stream)) {
+                    return true;
+                }
+            } else if (rows == 4 || rows == 6 || rows == 8) {
+                int64_t total_no = 0;
+                bool ok_args = true;
+                for (int j = 0; j < count; ++j) {
+                    if (!ys[j] || n_outs[j] <= 0 || (reinterpret_cast<uintptr_t>(ws[j]) & 15ULL) != 0ULL) {
+                        ok_args = false;
+                        break;
+                    }
+                    total_no += int64_t(n_outs[j]);
+                }
+                if (!ok_args) return false;
+                if (rows == 8) {
+                    if (total_no <= 1024 && ni >= 1024) {
+                        if (metal_detail::dense_a10_simt_k8_h16_raw(ws, x_h, ys, n_outs, count, ni, 8, 1, stream)) {
+                            return true;
+                        }
+                    } else {
+                        if (metal_detail::dense_a10_mul_many_f16_pipe16_k8_d(ws, x_h, ys, n_outs, count, ni, 8, stream)) {
+                            return true;
+                        }
+                    }
+                } else if (ni == 512 && total_no <= 2048) {
+                    // rows in {4, 6} on sh_down: fall through cleanly to simt_k8.
+                } else if (rows == 4) {
+                    if (metal_detail::dense_a10_simt_k8_h16_raw(ws, x_h, ys, n_outs, count, ni, 4, 4, stream)) {
+                        return true;
+                    }
+                } else {  // rows == 6
+                    const int k_sg = (total_no == 2048 && ni >= 2048) ? 4 : 1;
+                    if (metal_detail::dense_a10_simt_k8_h16_raw(ws, x_h, ys, n_outs, count, ni, 6, k_sg, stream)) {
+                        return true;
+                    }
+                }
+            }
+        }
         if (n_k8 == count && rows >= 1 && rows <= 8 &&
             (metal_dense_a10_simt_k8_enabled() || metal_dense_simt_k8_standalone_enabled()) &&
             ni >= 256 && (ni % 256) == 0 && (reinterpret_cast<uintptr_t>(x_h) & 7ULL) == 0ULL) {
