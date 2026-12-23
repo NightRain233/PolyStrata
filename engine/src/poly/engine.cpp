@@ -3397,6 +3397,9 @@ size_t Engine::vmm_map_wddm_guarded(Mapped& m, size_t target_bytes, size_t piece
             }
         }
         if (budget_collapsed) {
+            const int64_t cliff_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            wddm_hyst_.note_shrink(cliff_ms);
             std::fprintf(stderr,
                          "strata-poly: WDDM VRAM cliff at %llu MiB (budget %llu -> %llu MiB); "
                          "cap=%llu MiB, arena=%zu MiB (margin=%zu MiB)\n",
@@ -6724,6 +6727,47 @@ void Engine::prepare_prompt_kv(int64_t end) {
 // cut here (the rows read so far go to the pinned RAM) and the rest of the prompt is read through the ring and the block cache:
 // slower, but a prompt as long as the pinned RAM holds is read.  A call starts here, so every row before pos_ is complete.
 void Engine::cover(int64_t end) {
+    if (kv_staged_ && !kv_demoted_ && !kv_promoting_ && pos_ > 0 && opt_.kv_stage_above > 0 &&
+        pos_ >= opt_.kv_stage_above && end > kv_rows_ && !kv_.empty()) {
+        const int64_t target_whole_rows = kv_rows_for(end);
+        if (kv_stage_resident_ > 0 && target_whole_rows > kv_stage_resident_) {
+            const size_t more = kv_bytes_needed_for(end);
+            if (more > 0) {
+                size_t eff_need = more;
+                size_t avail_free = more;
+                if (pool_on_ && pool_claimed_) {
+                    avail_free = vpool_bytes();
+                } else {
+                    const VramBudgetConfig cfg = vram_budget_config();
+                    const size_t have_pool = pool_on_ ? vpool_bytes() : 0;
+                    const size_t from_pool = std::min(have_pool, more);
+                    VramBudgetSnapshot snap = query_vram_snapshot(more - from_pool, /*force=*/true);
+                    if (pool_on_) snap.vpool_bytes = have_pool - from_pool;
+                    const VramPressureDecision dec = evaluate_vram_budget(cfg, snap);
+                    if (!dec.can_cover_need) {
+                        const size_t deficit =
+                            (size_t) std::min<uint64_t>(dec.shrink_target_bytes, (uint64_t) SIZE_MAX);
+                        eff_need = std::max(more, deficit);
+                        avail_free = eff_need > deficit ? (eff_need - deficit) : 0;
+                    }
+                }
+                if (should_proactive_demote_kv(pos_, target_whole_rows, kv_stage_resident_, opt_.kv_stage_above,
+                                               eff_need, avail_free, expert_cache_bytes(),
+                                               /*min_free_headroom_bytes=*/0)) {
+                    std::fprintf(stderr,
+                                 "strata-poly: proactive demote_kv at %lld tokens (need %zu MiB for %lld rows > "
+                                 "resident %d, free=%zu MiB, experts=%zu MiB)\n",
+                                 (long long) pos_, eff_need >> 20, (long long) target_whole_rows, kv_stage_resident_,
+                                 avail_free >> 20, expert_cache_bytes() >> 20);
+                    try {
+                        demote_kv(/*force=*/true);
+                    } catch (const KvFull&) {
+                        // Fall through to cover_rows() and its reactive demote/rollback path if demotion could not fit yet.
+                    }
+                }
+            }
+        }
+    }
     try {
         cover_rows(end);
     } catch (const KvFull& e) {
@@ -6733,6 +6777,29 @@ void Engine::cover(int64_t end) {
         demote_kv(/*force=*/true);
         cover_rows(end);
     }
+}
+
+size_t Engine::kv_bytes_needed_for(int64_t end) const {
+    if (kv_.empty() || end <= kv_rows_) return 0;
+    if (opt_.kv_resident > 0 && kv_rows_ >= opt_.kv_resident) return 0;
+    const int64_t rows = kv_rows_for(end);
+    const auto size = [rows](const Kv& k) { return (size_t) ((rows + k.per - 1) / k.per) * k.bytes; };
+    size_t more = 0;
+    for (const Kv& k : kv_) {
+#ifdef STRATA_VMM_EQUAL_PIECES
+        // what vmm_map() below maps: with equal pieces, whole pieces
+        const size_t piece = pool_on_ ? pg_
+                             : !vmm_equal_pieces()
+                                 ? grain_
+                                 : vmm_piece(k.reserved, k.pieces.empty() ? 0 : k.pieces.front().second, size(k),
+                                             (size_t) ((kv_grow() + k.per - 1) / k.per) * k.bytes, vmm_unit(grain_));
+        const size_t want = std::min(up_to(size(k), piece), k.reserved);
+#else
+        const size_t want = std::min(up_to(size(k), pool_on_ ? pg_ : grain_), k.reserved);
+#endif
+        if (want > k.mapped) more += want - k.mapped;   // trim_card_kv() leaves a piece it cuts through
+    }
+    return more;
 }
 
 void Engine::cover_rows(int64_t end) {
@@ -6754,21 +6821,7 @@ void Engine::cover_rows(int64_t end) {
     if (opt_.kv_resident > 0 && kv_rows_ >= opt_.kv_resident) return;
     const int64_t rows = kv_rows_for(end);
     const auto size = [rows](const Kv& k) { return (size_t) ((rows + k.per - 1) / k.per) * k.bytes; };
-    size_t more = 0;
-    for (const Kv& k : kv_) {
-#ifdef STRATA_VMM_EQUAL_PIECES
-        // what vmm_map() below maps: with equal pieces, whole pieces
-        const size_t piece = pool_on_ ? pg_
-                             : !vmm_equal_pieces()
-                                 ? grain_
-                                 : vmm_piece(k.reserved, k.pieces.empty() ? 0 : k.pieces.front().second, size(k),
-                                             (size_t) ((kv_grow() + k.per - 1) / k.per) * k.bytes, vmm_unit(grain_));
-        const size_t want = std::min(up_to(size(k), piece), k.reserved);
-#else
-        const size_t want = std::min(up_to(size(k), pool_on_ ? pg_ : grain_), k.reserved);
-#endif
-        if (want > k.mapped) more += want - k.mapped;   // trim_card_kv() leaves a piece it cuts through
-    }
+    const size_t more = kv_bytes_needed_for(end);
     if (more > 0 && !ensure_vram_for_kv(more, /*allow_reclaim=*/true)) {
         char why[256];
         std::snprintf(why, sizeof why,
@@ -6871,31 +6924,164 @@ void Engine::demote_kv(bool force) {
     const auto t0 = std::chrono::steady_clock::now();
     ck(cudaDeviceSynchronize(), "demoting the attention cache");
     kv_to_host(pos_);   // the whole cache is in VRAM and nothing was written through: the pinned rows get it now
-    const int was_resident = opt_.kv_resident, was_cache = opt_.kv_block_cache;
-    opt_.kv_resident = kv_stage_resident_;
-    opt_.kv_block_cache = kv_stage_cache_;
+    const size_t exp_start = expert_cache_bytes();
+
+    struct DemoteRollbackGuard {
+        Engine& eng;
+        int was_resident;
+        int was_cache;
+        int was_stage_resident;
+        int was_stage_cache;
+        bool active = true;
+        explicit DemoteRollbackGuard(Engine& e) noexcept
+            : eng(e),
+              was_resident(e.opt_.kv_resident),
+              was_cache(e.opt_.kv_block_cache),
+              was_stage_resident(e.kv_stage_resident_),
+              was_stage_cache(e.kv_stage_cache_) {}
+        void disarm() noexcept { active = false; }
+        ~DemoteRollbackGuard() {
+            if (!active) return;
+            eng.opt_.kv_resident = was_resident;   // nothing else has changed yet: the cache stays whole
+            eng.opt_.kv_block_cache = was_cache;
+            eng.kv_stage_resident_ = was_stage_resident;
+            eng.kv_stage_cache_ = was_stage_cache;
+            eng.kv_demoted_ = false;
+        }
+    };
+    DemoteRollbackGuard rollback(*this);
+
+    const int orig_stage_resident = kv_stage_resident_;
+    const int orig_stage_cache = kv_stage_cache_;
+    const int orig_bypass = opt_.kv_block_bypass;
+    const int ring_rows = orig_stage_resident - 4 * (orig_stage_cache + orig_bypass);
+
+    opt_.kv_resident = orig_stage_resident;
+    opt_.kv_block_cache = orig_stage_cache;
     kv_demoted_ = true;
-    try {
-        cover(kv_stage_resident_);   // the block cache's rows follow the ring's and are all used at once: map them before the refill
-    } catch (...) {
-        opt_.kv_resident = was_resident;   // nothing else has changed yet: the cache stays whole
-        opt_.kv_block_cache = was_cache;
-        kv_demoted_ = false;
-        throw;
+
+    const auto shrink_and_retry_cover = [&](int target_rows) -> bool {
+        if (!exp_ || freeze_experts_ || expert_cache_bytes() == 0) return false;
+        const size_t need = kv_bytes_needed_for(target_rows);
+        if (need == 0) return false;
+        const VramBudgetSnapshot snap_before = query_vram_snapshot(0, /*force=*/true);
+        const size_t had_exp = expert_cache_bytes();
+        shrink_cache(need);
+        const size_t now_exp = expert_cache_bytes();
+        if (had_exp <= now_exp) return false;
+        if (!pool_on_) {
+            dxgi_reclaim_.note_reclaim(snap_before.dxgi_valid, snap_before.dxgi_usage_bytes, had_exp - now_exp);
+        }
+        held_is_budget();
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+        if (!vram_physical_) {
+            const int64_t shrink_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            wddm_hyst_.note_shrink(shrink_ms);
+        }
+#endif
+        try {
+            cover(target_rows);
+            return true;
+        } catch (const KvFull&) {
+            return false;
+        }
+    };
+
+    bool mapped_ok = (kv_rows_ >= orig_stage_resident);
+    bool fell_back = false;
+    std::string last_kvfull_msg;
+    if (!mapped_ok) {
+        // Under forced demotion (VRAM already tight), probe non-destructive fit first so we do not evict
+        // experts before checking whether a zero-additional-VRAM fallback layout already fits.
+        const size_t need_orig = kv_bytes_needed_for(orig_stage_resident);
+        const bool try_orig_first =
+            !force || need_orig == 0 || ensure_vram_for_kv(need_orig, /*allow_reclaim=*/false);
+        if (try_orig_first) {
+            try {
+                cover(orig_stage_resident);   // the block cache's rows follow the ring's and are all used at once: map them before the refill
+                mapped_ok = true;
+            } catch (const KvFull& e) {
+                last_kvfull_msg = e.what();
+            }
+        }
+        if (!mapped_ok) {
+            fell_back = true;
+            const std::vector<DemoteCacheLayout> plans =
+                plan_fallback_demote_layout(ring_rows, orig_stage_cache, orig_bypass, kv_rows_);
+            // Phase 1: Prefer zero-additional-VRAM layouts (resident_rows <= kv_rows_) with zero expert eviction.
+            for (const DemoteCacheLayout& p : plans) {
+                if (kv_rows_ < p.resident_rows) continue;
+                opt_.kv_resident = p.resident_rows;
+                opt_.kv_block_cache = p.cache_blocks;
+                kv_stage_resident_ = p.resident_rows;
+                kv_stage_cache_ = p.cache_blocks;
+                mapped_ok = true;
+                std::fprintf(stderr,
+                             "strata-poly: demote_kv: reduced block cache %d -> %d blocks (bypass=%d) "
+                             "to fit under tight VRAM\n",
+                             orig_stage_cache, p.cache_blocks, orig_bypass);
+                break;
+            }
+            // Phase 2: No zero-VRAM layout fits (kv_rows_ < min resident). Step down with reclaim.
+            if (!mapped_ok && plans.empty()) {
+                opt_.kv_resident = orig_stage_resident;
+                opt_.kv_block_cache = orig_stage_cache;
+                kv_stage_resident_ = orig_stage_resident;
+                kv_stage_cache_ = orig_stage_cache;
+                if (!try_orig_first) {
+                    try {
+                        cover(orig_stage_resident);
+                        mapped_ok = true;
+                    } catch (const KvFull& e) {
+                        last_kvfull_msg = e.what();
+                    }
+                }
+                if (!mapped_ok) mapped_ok = shrink_and_retry_cover(orig_stage_resident);
+            } else if (!mapped_ok) {
+                for (const DemoteCacheLayout& p : plans) {
+                    opt_.kv_resident = p.resident_rows;
+                    opt_.kv_block_cache = p.cache_blocks;
+                    kv_stage_resident_ = p.resident_rows;
+                    kv_stage_cache_ = p.cache_blocks;
+                    try {
+                        cover(p.resident_rows);
+                        mapped_ok = true;
+                    } catch (const KvFull& e) {
+                        last_kvfull_msg = e.what();
+                        mapped_ok = shrink_and_retry_cover(p.resident_rows);
+                    }
+                    if (mapped_ok) {
+                        std::fprintf(stderr,
+                                     "strata-poly: demote_kv: reduced block cache %d -> %d blocks (bypass=%d) "
+                                     "to fit under tight VRAM\n",
+                                     orig_stage_cache, p.cache_blocks, orig_bypass);
+                        break;
+                    }
+                }
+            }
+        }
     }
+    if (!mapped_ok) {
+        throw KvFull(last_kvfull_msg.empty() ? "not enough VRAM to map the attention ring and minimum block cache"
+                                             : last_kvfull_msg);
+    }
+    rollback.disarm();
     kv_layout_changed();
     const size_t freed = trim_kv(pos_);
     const int had = cached_experts();
+    const bool experts_shrunk_in_fallback = fell_back && (expert_cache_bytes() < exp_start);
     // mind_card_vram() leaves its first call of a run alone (nothing is recorded before the first request): this is a
     // request's, and the VRAM the cut gave back is for the expert cache
     if (minds_ == 0) minds_ = 1;
     // The poll limiter lets a poll through when the KV step grew or its interval has passed, and a cut makes the step smaller: a cut
     // that follows a poll within the interval (the forced cut of cover() comes straight after the one that found the card full)
     // would give the VRAM back to nobody.  The cut changes the card's free VRAM by gigabytes: poll now.
-    if (freed)
+    const bool should_refill = freed > 0 || experts_shrunk_in_fallback;
+    if (should_refill)
         for (Engine* e = this; e; e = e->next_.get()) e->vram_limiter_.reset();
-    if (freed) mind_vram();
-    if (freed && cached_experts() == had)
+    if (should_refill) mind_vram();
+    if (should_refill && cached_experts() == had)
         for (Engine* e = this; e; e = e->next_.get()) e->grow_from_pool();
     std::fprintf(stderr, "strata-poly: the attention cache is cut to its %d-row ring and the block cache at %lld tokens "
                          "(%.0f ms): %.2f GiB given back, the expert cache %d -> %d experts\n",
@@ -6926,6 +7112,10 @@ bool Engine::promote_kv() {
         return false;
     }
     kv_promoting_ = false;
+    if (kv_stage_init_resident_ > 0 && kv_stage_init_cache_ > 0) {
+        kv_stage_resident_ = kv_stage_init_resident_;
+        kv_stage_cache_ = kv_stage_init_cache_;
+    }
     if (pos_ > 0)
         std::fprintf(stderr, "strata-poly: the attention cache is whole again for %lld tokens (%.0f ms)\n",
                      (long long) pos_, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
@@ -11198,6 +11388,7 @@ void Engine::resize_card_cache(int mib) {
                             reserve_mib_ = new_reserve_mib;
                             if (changed) {
                                 wddm_cliff_cap_ = 0;
+                                wddm_hyst_.reset();
                                 vram_limiter_.reset();
                             }
                             refresh_pool_budget();
@@ -11227,6 +11418,7 @@ void Engine::resize_card_cache(int mib) {
                         reserve_mib_ = new_reserve_mib;
                         if (changed) {
                             wddm_cliff_cap_ = 0;
+                            wddm_hyst_.reset();
                             vram_limiter_.reset();
                         }
                         refresh_pool_budget();
@@ -11244,6 +11436,7 @@ void Engine::resize_card_cache(int mib) {
                         opt_.vram_reserve_mib = asked_mib;
                         reserve_mib_ = new_reserve_mib;
                         wddm_cliff_cap_ = 0;
+                        wddm_hyst_.reset();
                         vram_limiter_.reset();
                         if (vmm_ || slab_experts_enabled()) {
                             size_t extra_room = avail - effective_reserve;
@@ -11446,6 +11639,7 @@ void Engine::resize_card_cache(int mib) {
         }
     }
     wddm_cliff_cap_ = 0;
+    wddm_hyst_.reset();
 #if defined(STRATA_GPU_METAL)
     metal_cache_bytes_ = 0;
 #endif
@@ -11717,7 +11911,7 @@ bool Engine::mind_card_vram(bool allow_grow, bool mid_gen) {
         return true;
     }
     const bool first_call = allow_grow && (minds_++ == 0);
-    const VramBudgetConfig cfg = vram_budget_config();
+    VramBudgetConfig cfg = vram_budget_config();
     const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
     const size_t cur_kv_step = kv_step_bytes();
@@ -11806,6 +12000,11 @@ bool Engine::mind_card_vram(bool allow_grow, bool mid_gen) {
         if (arena_freed_from_vram > 0) {
             dxgi_reclaim_.note_reclaim(snap.dxgi_valid, snap.dxgi_usage_bytes, arena_freed_from_vram);
         }
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+        if (!vram_physical_ && (arena_freed_from_vram > 0 || released > 0)) {
+            wddm_hyst_.note_shrink(now_ms);
+        }
+#endif
         held_is_budget();
         const auto credit_loans = [&](size_t gained) {
             for (size_t* cut : {&stage_cut_, &carry_cut_, &prompt_cut_}) {
@@ -11846,9 +12045,50 @@ bool Engine::mind_card_vram(bool allow_grow, bool mid_gen) {
         }
         return true;
     }
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+    if (!vram_physical_ && luid_valid_ && wddm_cliff_cap_ > 0) {
+        uint64_t raw_b = 0, raw_u = 0;
+        std::string why;
+        if (strata::platform::gpu_local_memory_budget(luid_, raw_b, raw_u, why) && raw_b > 0) {
+            const uint64_t prev_cap = wddm_cliff_cap_;
+            const uint64_t next_cap = wddm_hyst_.maybe_relax_cliff_cap(
+                now_ms, prev_cap, raw_b, raw_u, /*under_pressure=*/false, snap.cuda_free_bytes);
+            if (next_cap != prev_cap) {
+                wddm_cliff_cap_ = next_cap;
+                if (next_cap == 0) {
+                    std::fprintf(stderr,
+                                 "strata-poly: WDDM VRAM cliff cap cleared (was %llu MiB, raw DXGI=%llu/%llu MiB, "
+                                 "cuda_free=%llu MiB)\n",
+                                 (unsigned long long) (prev_cap >> 20), (unsigned long long) (raw_u >> 20),
+                                 (unsigned long long) (raw_b >> 20),
+                                 (unsigned long long) (snap.cuda_free_bytes >> 20));
+                } else {
+                    std::fprintf(stderr,
+                                 "strata-poly: WDDM VRAM cliff cap relaxed %llu -> %llu MiB (raw DXGI=%llu/%llu MiB)\n",
+                                 (unsigned long long) (prev_cap >> 20), (unsigned long long) (next_cap >> 20),
+                                 (unsigned long long) (raw_u >> 20), (unsigned long long) (raw_b >> 20));
+                }
+                if (!first_call && allow_grow) {
+                    cfg = vram_budget_config();
+                    snap = query_vram_snapshot(0, /*force=*/true);
+                    dec = evaluate_vram_budget(cfg, snap);
+                }
+            }
+        }
+    }
+#endif
     if (first_call || !allow_grow) return false;   // nothing is recorded before the first request; never grow mid-decode
     if (dec.action == VramPressureAction::GrowCache) {
         if (split_ && split_elastic_ && swaps_in_flight()) return false;
+        const size_t full_grow_budget = (size_t) dec.grow_budget_bytes;
+        size_t step_cap = full_grow_budget;
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+        if (!vram_physical_) {
+            if (wddm_hyst_.in_shrink_cooldown(now_ms)) return false;
+            step_cap = wddm_hyst_.filter_grow_bytes(now_ms, full_grow_budget);
+            if (step_cap == 0) return false;
+        }
+#endif
         const auto credit_loans = [&](size_t gained) {
             for (size_t* cut : {&stage_cut_, &carry_cut_, &prompt_cut_}) {
                 const size_t take = std::min(*cut, gained);
@@ -11857,35 +12097,50 @@ bool Engine::mind_card_vram(bool allow_grow, bool mid_gen) {
             }
         };
         if (pool_on_) {
-            if (vpool_bytes() < (size_t) dec.grow_budget_bytes && pool_bytes_total() < pool_cap_bytes_) {
+            const size_t cur_vpool = vpool_bytes();
+            const size_t room_cap = pool_bytes_total() < pool_cap_bytes_ ? (pool_cap_bytes_ - pool_bytes_total()) : 0;
+            const WddmVpoolGrowStep vstep =
+                plan_wddm_vpool_grow_step(full_grow_budget, cur_vpool, room_cap, step_cap);
+            if (vstep.claim_add_bytes >= pg_) {
                 size_t claimed = 0;
-                const size_t room_cap = pool_cap_bytes_ - pool_bytes_total();
-                const size_t add = std::min(room_cap, (size_t) dec.grow_budget_bytes - vpool_bytes());
-                if (add >= pg_) {
-                    vpool_claim_to_budget((size_t) dec.grow_margin_bytes, vpool_bytes() + add, claimed);
-                    dxgi_reclaim_.note_alloc(claimed);
-                }
+                vpool_claim_to_budget((size_t) dec.grow_margin_bytes, cur_vpool + vstep.claim_add_bytes, claimed);
+                dxgi_reclaim_.note_alloc(claimed);
             }
             const size_t have = vpool_bytes(), slack = 2 * cur_kv_step;
             if (have >= slack + (16u << 20)) {
-                const size_t want = std::min(have - slack, (size_t) dec.grow_budget_bytes);
+                const size_t want = std::min(have - slack, vstep.remap_cap_bytes);
                 if (want >= (16u << 20)) {
                     const size_t before_grow = expert_cache_bytes();
                     const bool grew = grow_cache(want) > 0;
-                    if (expert_cache_bytes() > before_grow) credit_loans(expert_cache_bytes() - before_grow);
+                    const size_t after_grow = expert_cache_bytes();
+                    if (after_grow > before_grow) {
+                        const size_t gained = after_grow - before_grow;
+                        credit_loans(gained);
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+                        if (!vram_physical_) wddm_hyst_.note_grow(now_ms, gained);
+#endif
+                    }
                     return grew;
                 }
             }
             return false;
         }
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+        const uint64_t shrink_seq_before = wddm_hyst_.shrink_seq();
+#endif
         const size_t before_grow = expert_cache_bytes();
-        const bool grew = grow_cache((size_t) dec.grow_budget_bytes) > 0;
+        const bool grew = grow_cache(step_cap) > 0;
         const size_t after_grow = expert_cache_bytes();
         if (after_grow > before_grow) {
             const size_t gained = after_grow - before_grow;
             dxgi_reclaim_.note_alloc(gained);
             credit_loans(gained);
             held_is_budget();
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+            if (!vram_physical_ && wddm_hyst_.shrink_seq() == shrink_seq_before) {
+                wddm_hyst_.note_grow(now_ms, gained);
+            }
+#endif
         }
         return grew;
     }
@@ -14238,11 +14493,13 @@ void Engine::load(const Options& o) {
 #else
     if (opt_.kv_stage_above > 0 && opt_.kv_resident > 0 && opt_.kv_block_cache > 0) {
         // the cache is whole (the ring spans the context) until demote_kv(): remember the layout asked for
-        kv_stage_resident_ = opt_.kv_resident;
-        kv_stage_cache_ = opt_.kv_block_cache;
+        kv_stage_resident_ = kv_stage_init_resident_ = opt_.kv_resident;
+        kv_stage_cache_ = kv_stage_init_cache_ = opt_.kv_block_cache;
         opt_.kv_resident = opt_.kv_block_cache = 0;
         kv_staged_ = true;
     } else {
+        kv_stage_resident_ = kv_stage_init_resident_ = 0;
+        kv_stage_cache_ = kv_stage_init_cache_ = 0;
         opt_.kv_stage_above = 0;
     }
 #endif
