@@ -129,7 +129,9 @@ class Walk(unittest.TestCase):
                     if key == "enter" and step == "save":            # starts the launch and leaves; test_run_paths covers it
                         continue
                     await pilot.press(key)
-                    await settle(pilot)
+                    # Flush the screen after each key. Keep the longer waits for
+                    # explicit screen changes and dismissing pop-ups.
+                    await pilot.pause(0)
                     await dismiss_extras(app, pilot)
                     self.assertTrue(alive(app), f"app died: key {key!r} on {step} ({pick}, {size})")
                     if app.screen_stack and type(app.screen).__name__ in ("RunScreen",):
