@@ -49,19 +49,17 @@ std::atomic<uint64_t> g_adjoint_seqs_dispatch_count{0};
 bool gdn_a10_seqs_flag_on() noexcept {
     const int ov = g_override_gdn_a10_seqs.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
-        return metal_detail::parse_optional_bool_env("STRATA_METAL_GDN_A10_SEQS") == 1;
-    }();
-    return env_on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_GDN_A10_SEQS");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().gdn_a10_seqs;
 }
 
 bool gdn_commit_v2_flag_on() noexcept {
     const int ov = g_override_gdn_commit_v2.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
-        return metal_detail::parse_optional_bool_env("STRATA_METAL_GDN_COMMIT_V2") == 1;
-    }();
-    return env_on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_GDN_COMMIT_V2");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().gdn_commit_v2;
 }
 
 struct GdnA10Args {
@@ -604,28 +602,25 @@ int parse_gdn_a10_tree16_compact_str(const char* raw) noexcept {
 bool gdn_a10_pad_head_done_flag_on() noexcept {
     const int ov = g_override_gdn_a10_pad_head_done.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
-        return metal_detail::parse_optional_bool_env("STRATA_METAL_GDN_A10_PAD_HEAD_DONE") == 1;
-    }();
-    return env_on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_GDN_A10_PAD_HEAD_DONE");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().gdn_a10_pad_head_done;
 }
 
 bool gdn_a10_tree_adjoint_flag_on() noexcept {
     const int ov = g_override_gdn_a10_tree_adjoint.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
-        return metal_detail::parse_optional_bool_env("STRATA_METAL_GDN_A10_TREE_ADJOINT") == 1;
-    }();
-    return env_on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_GDN_A10_TREE_ADJOINT");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().gdn_a10_tree_adjoint;
 }
 
 bool gdn_a10_seqs_adjoint_flag_on() noexcept {
     const int ov = g_override_gdn_a10_seqs_adjoint.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
-        return metal_detail::parse_optional_bool_env("STRATA_METAL_GDN_A10_SEQS_ADJOINT") == 1;
-    }();
-    return env_on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_GDN_A10_SEQS_ADJOINT");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().gdn_a10_seqs_adjoint;
 }
 
 bool gdn_state_bf16_flag_on() noexcept {
@@ -1617,9 +1612,12 @@ int metal_gdn_a10_mode() noexcept {
         return 0;
     }
     static const int env_mode = [] {
-        return metal_detail::parse_gdn_a10_mode_str(std::getenv("STRATA_METAL_GDN_A10"));
+        const char* raw = std::getenv("STRATA_METAL_GDN_A10");
+        if (!raw || !*raw) return -1;
+        return metal_detail::parse_gdn_a10_mode_str(raw);
     }();
-    return env_mode;
+    if (env_mode >= 0) return env_mode;
+    return metal_detail::metal_tier_defaults_now().gdn_a10_mode;
 }
 
 void metal_gdn_a10_set_override(int v) noexcept {
@@ -1770,11 +1768,13 @@ void warm_gdn_a10_pipelines() {
             (void) gdn_a10_tree16_compact_ready(compact_mode, false);
             if (warm_bf16) (void) gdn_a10_tree16_compact_ready(compact_mode, true);
         }
-        if (metal_gdn_a10_tree_adjoint_enabled() && warm_bf16) {
-            (void) gdn_a10_adjoint_ready(true);
+        if (metal_gdn_a10_tree_adjoint_enabled()) {
+            (void) gdn_a10_adjoint_ready(false);
+            if (warm_bf16) (void) gdn_a10_adjoint_ready(true);
         }
-        if (metal_gdn_a10_seqs_adjoint_enabled(warm_bf16)) {
+        if (metal_gdn_a10_seqs_adjoint_enabled(false)) {
             (void) sc.ensure(nullptr);
+            if (warm_bf16) (void) gdn_a10_adjoint_seqs_ready(true);
         }
         if (metal_gdn_a10_seqs_enabled()) {
             (void) sc.ensure(nullptr);

@@ -206,14 +206,24 @@ int test_qsa_prefill_v3_and_fast_parity(g::Stream s) {
     } restore{prev_opt};
     g::metal::set_optimize(true);
 
-    // 0) Policy & override checks (default OFF unless explicitly set via env).
+    // 0) Policy & override checks (tier-aware defaults + autotune=0 rollback).
     {
-        auto check_flag = [&](const char* env_name, bool (*getter)() noexcept, void (*setter)(int) noexcept) {
-            const char* env = std::getenv(env_name);
-            const bool expect_on = (env != nullptr && std::strcmp(env, "1") == 0);
+        const auto td = md::metal_tier_defaults_now();
+        auto check_flag = [&](const char* env_name, bool tier_default,
+                              bool (*getter)() noexcept, void (*setter)(int) noexcept) {
+            const int env = md::parse_optional_bool_env(env_name);
+            const bool expect_on = (env >= 0) ? (env != 0) : tier_default;
             if (getter() != expect_on) {
                 std::printf("[FAIL] %s default policy: got=%d expected=%d\n", env_name, int(getter()), int(expect_on));
                 ++bad;
+            }
+            if (env < 0) {
+                md::set_metal_autotune_override_for_test(0);
+                if (getter()) {
+                    std::printf("[FAIL] %s autotune=0 rollback\n", env_name);
+                    ++bad;
+                }
+                md::set_metal_autotune_override_for_test(-1);
             }
             setter(1);
             if (!getter()) { std::printf("[FAIL] %s override(1)\n", env_name); ++bad; }
@@ -222,9 +232,10 @@ int test_qsa_prefill_v3_and_fast_parity(g::Stream s) {
             setter(-1);
             if (getter() != expect_on) { std::printf("[FAIL] %s override(-1)\n", env_name); ++bad; }
         };
-        check_flag("STRATA_METAL_QSA_PREFILL_V3", md::q4_qsa_prefill_v3_enabled, md::set_qsa_prefill_v3_for_test);
-        check_flag("STRATA_METAL_QSA_PREFILL_V3_FAST", md::q4_qsa_prefill_v3_fast_enabled,
-                   md::set_qsa_prefill_v3_fast_for_test);
+        check_flag("STRATA_METAL_QSA_PREFILL_V3", td.qsa_prefill_v3,
+                   md::q4_qsa_prefill_v3_enabled, md::set_qsa_prefill_v3_for_test);
+        check_flag("STRATA_METAL_QSA_PREFILL_V3_FAST", td.qsa_prefill_v3_fast,
+                   md::q4_qsa_prefill_v3_fast_enabled, md::set_qsa_prefill_v3_fast_for_test);
     }
 
     constexpr int kDim = 256;
@@ -658,12 +669,22 @@ int test_qsa_score_v3_v4_and_topk_u16_parity(g::Stream s) {
 
     // 0) Policy & override checks + CPU uint16 encoder edge invariants.
     {
-        auto check_flag = [&](const char* env_name, bool (*getter)() noexcept, void (*setter)(int) noexcept) {
-            const char* env = std::getenv(env_name);
-            const bool expect_on = (env != nullptr && std::strcmp(env, "1") == 0);
+        const auto td = md::metal_tier_defaults_now();
+        auto check_flag = [&](const char* env_name, bool tier_default,
+                              bool (*getter)() noexcept, void (*setter)(int) noexcept) {
+            const int env = md::parse_optional_bool_env(env_name);
+            const bool expect_on = (env >= 0) ? (env != 0) : tier_default;
             if (getter() != expect_on) {
                 std::printf("[FAIL] %s default policy: got=%d expected=%d\n", env_name, int(getter()), int(expect_on));
                 ++bad;
+            }
+            if (env < 0) {
+                md::set_metal_autotune_override_for_test(0);
+                if (getter()) {
+                    std::printf("[FAIL] %s autotune=0 rollback\n", env_name);
+                    ++bad;
+                }
+                md::set_metal_autotune_override_for_test(-1);
             }
             setter(1);
             if (!getter()) { std::printf("[FAIL] %s override(1)\n", env_name); ++bad; }
@@ -672,8 +693,10 @@ int test_qsa_score_v3_v4_and_topk_u16_parity(g::Stream s) {
             setter(-1);
             if (getter() != expect_on) { std::printf("[FAIL] %s override(-1)\n", env_name); ++bad; }
         };
-        check_flag("STRATA_METAL_QSA_SCORE_V3", p::q4_metal_qsa_score_v3_enabled, p::set_qsa_score_v3_for_test);
-        check_flag("STRATA_METAL_QSA_SCORE_V4", md::qsa_score_v4_enabled, md::set_qsa_score_v4_for_test);
+        check_flag("STRATA_METAL_QSA_SCORE_V3", td.qsa_score_v3,
+                   p::q4_metal_qsa_score_v3_enabled, p::set_qsa_score_v3_for_test);
+        check_flag("STRATA_METAL_QSA_SCORE_V4", td.qsa_score_v4,
+                   md::qsa_score_v4_enabled, md::set_qsa_score_v4_for_test);
 
         if (cpu_encode_qsa_score_u16(-0.0f, false) != 1u ||
             cpu_encode_qsa_score_u16(+0.0f, false) != 1u ||
@@ -1373,17 +1396,22 @@ int test_qsa_topk_part_release_and_capture_pin(g::Stream s) {
     } restore{prev_opt};
     g::metal::set_optimize(true);
 
-    // 1) Policy check: Apple9 M4 tier default ON (when autotune ON), unmeasured Apple9 & Apple10 default OFF,
-    //    explicit env/override =0/=1 wins on both Apple9 and Apple10.
+    // 1) Policy check: NO is_apple10() gate — honors env, tier default, autotune=0 rollback, and override on Apple9/M4 and Apple10!
     {
-        const int env_state = md::parse_optional_bool_env("STRATA_METAL_QSA_TOPK_PART_RELEASE");
-        const bool expect_on = (env_state >= 0)
-                                   ? (env_state != 0)
-                                   : (md::metal_autotune_enabled() && md::is_apple9_m4_tier(md::hw_topo()));
+        const int env = md::parse_optional_bool_env("STRATA_METAL_QSA_TOPK_PART_RELEASE");
+        const bool expect_on = (env >= 0) ? (env != 0) : md::metal_tier_defaults_now().qsa_topk_part_release;
         if (p::q4_metal_qsa_topk_part_release_enabled() != expect_on) {
             std::printf("[FAIL] QSA_TOPK_PART_RELEASE policy: got=%d expected=%d\n",
                         int(p::q4_metal_qsa_topk_part_release_enabled()), int(expect_on));
             ++bad;
+        }
+        if (env < 0) {
+            md::set_metal_autotune_override_for_test(0);
+            if (p::q4_metal_qsa_topk_part_release_enabled()) {
+                std::printf("[FAIL] QSA_TOPK_PART_RELEASE autotune=0 rollback failed\n");
+                ++bad;
+            }
+            md::set_metal_autotune_override_for_test(-1);
         }
         p::set_qsa_topk_part_release_for_test(1);
         if (!p::q4_metal_qsa_topk_part_release_enabled()) {
@@ -1502,12 +1530,22 @@ int test_qsa_topk_part_release_and_capture_pin(g::Stream s) {
 
 int test_qsa_policy_and_cpu_invariants() {
     int bad = 0;
-    auto check_flag = [&](const char* env_name, bool (*getter)() noexcept, void (*setter)(int) noexcept) {
-        const char* env = std::getenv(env_name);
-        const bool expect_on = (env != nullptr && std::strcmp(env, "1") == 0);
+    const auto td = md::metal_tier_defaults_now();
+    auto check_flag = [&](const char* env_name, bool tier_default,
+                          bool (*getter)() noexcept, void (*setter)(int) noexcept) {
+        const int env = md::parse_optional_bool_env(env_name);
+        const bool expect_on = (env >= 0) ? (env != 0) : tier_default;
         if (getter() != expect_on) {
             std::printf("[FAIL] %s default policy: got=%d expected=%d\n", env_name, int(getter()), int(expect_on));
             ++bad;
+        }
+        if (env < 0) {
+            md::set_metal_autotune_override_for_test(0);
+            if (getter()) {
+                std::printf("[FAIL] %s autotune=0 rollback\n", env_name);
+                ++bad;
+            }
+            md::set_metal_autotune_override_for_test(-1);
         }
         setter(1);
         if (!getter()) { std::printf("[FAIL] %s override(1)\n", env_name); ++bad; }
@@ -1516,14 +1554,20 @@ int test_qsa_policy_and_cpu_invariants() {
         setter(-1);
         if (getter() != expect_on) { std::printf("[FAIL] %s override(-1)\n", env_name); ++bad; }
     };
-    check_flag("STRATA_METAL_QSA_PREFILL_V3", md::q4_qsa_prefill_v3_enabled, md::set_qsa_prefill_v3_for_test);
-    check_flag("STRATA_METAL_QSA_PREFILL_V3_FAST", md::q4_qsa_prefill_v3_fast_enabled,
-               md::set_qsa_prefill_v3_fast_for_test);
-    check_flag("STRATA_METAL_QSA_SCORE_V3", p::q4_metal_qsa_score_v3_enabled, p::set_qsa_score_v3_for_test);
-    check_flag("STRATA_METAL_QSA_SCORE_V4", md::qsa_score_v4_enabled, md::set_qsa_score_v4_for_test);
+    check_flag("STRATA_METAL_QSA_PREFILL_V3", td.qsa_prefill_v3,
+               md::q4_qsa_prefill_v3_enabled, md::set_qsa_prefill_v3_for_test);
+    check_flag("STRATA_METAL_QSA_PREFILL_V3_FAST", td.qsa_prefill_v3_fast,
+               md::q4_qsa_prefill_v3_fast_enabled, md::set_qsa_prefill_v3_fast_for_test);
+    check_flag("STRATA_METAL_QSA_SCORE_V3", td.qsa_score_v3,
+               p::q4_metal_qsa_score_v3_enabled, p::set_qsa_score_v3_for_test);
+    check_flag("STRATA_METAL_QSA_SCORE_V4", td.qsa_score_v4,
+               md::qsa_score_v4_enabled, md::set_qsa_score_v4_for_test);
+    check_flag("STRATA_METAL_QSA_TOPK_PART_RELEASE", td.qsa_topk_part_release,
+               p::q4_metal_qsa_topk_part_release_enabled, p::set_qsa_topk_part_release_for_test);
 
     // Tier-matrix policy check for STRATA_METAL_QSA_TOPK_PART_RELEASE:
-    // Apple9 M4 (16 GiB) ON when autotune ON; M3/M4-32G/M4-Pro-20c/Apple10 OFF; AUTOTUNE=0 OFF; explicit =0/=1 wins.
+    // Verified Apple9 M4 (16 GiB) and Apple10 >= 64 GiB ON when autotune ON;
+    // unmeasured M3/M4-32G/M4-Pro-20c/Apple10-48G OFF; AUTOTUNE=0 OFF; explicit =0/=1 wins.
     {
         const char* orig_env_raw = std::getenv("STRATA_METAL_QSA_TOPK_PART_RELEASE");
         const bool had_env = orig_env_raw != nullptr;
@@ -1556,6 +1600,7 @@ int test_qsa_policy_and_cpu_invariants() {
         const md::MetalHwTopo m3_16 = make_topo(false, 15, 10, 16);
         const md::MetalHwTopo m4_32 = make_topo(false, 16, 10, 32);
         const md::MetalHwTopo m4_pro = make_topo(false, 16, 20, 24);
+        const md::MetalHwTopo a10_48 = make_topo(true, 17, 20, 48);
         const md::MetalHwTopo a10_64 = make_topo(true, 17, 20, 64);
 
         md::set_hw_topo_override_for_test(&m4_16);
@@ -1569,11 +1614,20 @@ int test_qsa_policy_and_cpu_invariants() {
         if (p::q4_metal_qsa_topk_part_release_enabled()) { std::printf("[FAIL] QSA_TOPK_PART_RELEASE M4-32G default OFF\n"); ++bad; }
         md::set_hw_topo_override_for_test(&m4_pro);
         if (p::q4_metal_qsa_topk_part_release_enabled()) { std::printf("[FAIL] QSA_TOPK_PART_RELEASE M4-Pro-20c default OFF\n"); ++bad; }
+        md::set_hw_topo_override_for_test(&a10_48);
+        if (p::q4_metal_qsa_topk_part_release_enabled()) { std::printf("[FAIL] QSA_TOPK_PART_RELEASE A10-48G default OFF\n"); ++bad; }
         md::set_hw_topo_override_for_test(&a10_64);
-        if (p::q4_metal_qsa_topk_part_release_enabled()) { std::printf("[FAIL] QSA_TOPK_PART_RELEASE A10-64G default OFF\n"); ++bad; }
+        if (!p::q4_metal_qsa_topk_part_release_enabled()) { std::printf("[FAIL] QSA_TOPK_PART_RELEASE A10-64G default ON\n"); ++bad; }
+        md::set_metal_autotune_override_for_test(0);
+        if (p::q4_metal_qsa_topk_part_release_enabled()) { std::printf("[FAIL] QSA_TOPK_PART_RELEASE A10-64G AUTOTUNE=0 rollback\n"); ++bad; }
+        md::set_metal_autotune_override_for_test(1);
 
+        md::set_hw_topo_override_for_test(&a10_48);
         setenv("STRATA_METAL_QSA_TOPK_PART_RELEASE", "1", 1);
-        if (!p::q4_metal_qsa_topk_part_release_enabled()) { std::printf("[FAIL] QSA_TOPK_PART_RELEASE explicit =1 on A10\n"); ++bad; }
+        if (!p::q4_metal_qsa_topk_part_release_enabled()) { std::printf("[FAIL] QSA_TOPK_PART_RELEASE explicit =1 on A10-48G\n"); ++bad; }
+        md::set_hw_topo_override_for_test(&a10_64);
+        setenv("STRATA_METAL_QSA_TOPK_PART_RELEASE", "0", 1);
+        if (p::q4_metal_qsa_topk_part_release_enabled()) { std::printf("[FAIL] QSA_TOPK_PART_RELEASE explicit =0 on A10-64G\n"); ++bad; }
         md::set_hw_topo_override_for_test(&m4_16);
         setenv("STRATA_METAL_QSA_TOPK_PART_RELEASE", "0", 1);
         if (p::q4_metal_qsa_topk_part_release_enabled()) { std::printf("[FAIL] QSA_TOPK_PART_RELEASE explicit =0 on M4-16G\n"); ++bad; }

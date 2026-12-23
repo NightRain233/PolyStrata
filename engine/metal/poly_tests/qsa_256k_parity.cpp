@@ -161,12 +161,14 @@ int test_policy_and_zero_alloc(g::Stream s, bool is_a10) {
         make_topo(true, 17, 40, 64),
     };
 
-    auto check_a9_m4_policy = [&](const char* env_name, auto set_ov, auto fn, bool apple10_auto_on) {
+    // apple10_mode: 0 = OFF on all Apple10, 1 = ON on all Apple10 when m5_decode=1,
+    //               2 = ON only on verified Apple10 >= 64 GiB (is_apple10_verified_tier).
+    auto check_a9_m4_policy = [&](const char* env_name, auto set_ov, auto fn, int apple10_mode) {
         const bool env_unset = (md::parse_optional_bool_env(env_name) < 0);
         const bool m5_unset = (md::parse_optional_bool_env("STRATA_METAL_M5_DECODE") < 0);
         set_ov(-1);
         md::set_m5_decode_for_test(-1);
-        if (env_unset && (!apple10_auto_on || m5_unset)) {
+        if (env_unset && (apple10_mode != 1 || m5_unset)) {
             md::set_metal_autotune_override_for_test(1);
             for (const auto& t : a9_m4_on) {
                 md::set_hw_topo_override_for_test(&t);
@@ -188,13 +190,16 @@ int test_policy_and_zero_alloc(g::Stream s, bool is_a10) {
             }
             for (const auto& t : a10_tiers) {
                 md::set_hw_topo_override_for_test(&t);
-                if (fn() != apple10_auto_on) {
-                    std::printf("FAIL policy %s: expected %s on Apple10\n",
-                                env_name, apple10_auto_on ? "ON" : "OFF");
+                const bool want_a10 = (apple10_mode == 1) ||
+                                      (apple10_mode == 2 && md::is_apple10_verified_tier(t));
+                if (fn() != want_a10) {
+                    std::printf("FAIL policy %s: expected %s on Apple10 (c=%d ram=%lluG)\n",
+                                env_name, want_a10 ? "ON" : "OFF", t.gpu_cores,
+                                static_cast<unsigned long long>(t.host_ram_bytes >> 30));
                     ++bad;
                 }
             }
-            if (apple10_auto_on) {
+            if (apple10_mode == 1) {
                 md::set_hw_topo_override_for_test(&a10_tiers[1]);
                 md::set_m5_decode_for_test(0);
                 if (fn()) {
@@ -239,19 +244,33 @@ int test_policy_and_zero_alloc(g::Stream s, bool is_a10) {
     check_a9_m4_policy("STRATA_METAL_QSA_TOPK_DECODE_PAR",
                        p::set_qsa_topk_decode_par_for_test,
                        p::q4_metal_qsa_topk_decode_par_enabled,
-                       /*apple10_auto_on=*/false);
+                       /*apple10_mode=*/2);
     check_a9_m4_policy("STRATA_METAL_QSA_MERGE_GATE_Q8",
                        p::set_qsa_merge_gate_q8_for_test,
                        p::q4_metal_qsa_merge_gate_q8_enabled,
-                       /*apple10_auto_on=*/true);
+                       /*apple10_mode=*/1);
     check_a9_m4_policy("STRATA_METAL_QSA_SCORE_SIMT_R",
                        p::q4_metal_qsa_score_simt_r_set_override,
                        p::q4_metal_qsa_score_simt_r_enabled,
-                       /*apple10_auto_on=*/false);
+                       /*apple10_mode=*/0);
 
-    if (!std::getenv("STRATA_METAL_QSA_DECODE_U16")) {
-        expect(!p::q4_metal_qsa_decode_u16_enabled(), "QSA_DECODE_U16 must default OFF");
+    const auto td = md::metal_tier_defaults_now();
+    if (!std::getenv("STRATA_METAL_QSA_TOPK_DECODE_PAR")) {
+        expect(p::q4_metal_qsa_topk_decode_par_enabled() == (g::metal::optimize() && td.qsa_topk_decode_par),
+               "QSA_TOPK_DECODE_PAR default must match tier default");
     }
+    if (!std::getenv("STRATA_METAL_QSA_DECODE_U16")) {
+        expect(p::q4_metal_qsa_decode_u16_enabled() == (is_a10 && g::metal::optimize() && td.qsa_decode_u16),
+               "QSA_DECODE_U16 default must match tier default");
+    }
+    md::set_metal_autotune_override_for_test(0);
+    if (!std::getenv("STRATA_METAL_QSA_TOPK_DECODE_PAR")) {
+        expect(!p::q4_metal_qsa_topk_decode_par_enabled(), "QSA_TOPK_DECODE_PAR autotune=0 must roll back to OFF");
+    }
+    if (!std::getenv("STRATA_METAL_QSA_DECODE_U16")) {
+        expect(!p::q4_metal_qsa_decode_u16_enabled(), "QSA_DECODE_U16 autotune=0 must roll back to OFF");
+    }
+    md::set_metal_autotune_override_for_test(-1);
 
     // Zero-alloc check: prewarm when disabled must allocate 0 bytes
     p::set_qsa_topk_decode_par_for_test(0);

@@ -427,15 +427,17 @@ bool prefill_a10_gr_flag_on() noexcept {
 bool gr_prefill_i8_flag_on() noexcept {
     const int ov = g_override_gr_prefill_i8.load(std::memory_order_acquire);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = (parse_optional_bool_env("STRATA_METAL_GR_PREFILL_I8") == 1);
-    return env_on;
+    static const int env = parse_optional_bool_env("STRATA_METAL_GR_PREFILL_I8");
+    if (env >= 0) return env != 0;
+    return metal_tier_defaults_now().gr_prefill_i8;
 }
 
 bool gr_prefill_i8_v2_flag_on() noexcept {
     const int ov = g_override_gr_prefill_i8_v2.load(std::memory_order_acquire);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = (parse_optional_bool_env("STRATA_METAL_GR_PREFILL_I8_V2") == 1);
-    return env_on;
+    static const int env = parse_optional_bool_env("STRATA_METAL_GR_PREFILL_I8_V2");
+    if (env >= 0) return env != 0;
+    return metal_tier_defaults_now().gr_prefill_i8_v2;
 }
 
 void gr_mpp_norm_half_4s_raw(const float* r, const float* w_norm, float* xn, void* mq,

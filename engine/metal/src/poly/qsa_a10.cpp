@@ -1146,10 +1146,8 @@ bool metal_qsa_a10_fast_enabled() noexcept {
     if (ov >= 0) {
         on = (ov != 0);
     } else {
-        static const bool env_on = [] {
-            return metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_A10_FAST") == 1;
-        }();
-        on = env_on;
+        static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_A10_FAST");
+        on = (env >= 0) ? (env != 0) : metal_detail::metal_tier_defaults_now().qsa_a10_fast;
     }
     if (!on) return false;
     return qsa_a10_ready();
@@ -1189,10 +1187,8 @@ bool metal_qsa_a10_fexp_enabled() noexcept {
     if (ov >= 0) {
         on = (ov != 0);
     } else {
-        static const bool env_on = [] {
-            return metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_A10_FEXP") == 1;
-        }();
-        on = env_on;
+        static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_A10_FEXP");
+        on = (env >= 0) ? (env != 0) : metal_detail::metal_tier_defaults_now().qsa_a10_fexp;
     }
     if (!on) return false;
     return metal_detail::qsa_a10_fexp_ready();
@@ -1209,10 +1205,8 @@ bool metal_qsa_a10_merge_v2_enabled() noexcept {
     if (ov >= 0) {
         on = (ov != 0);
     } else {
-        static const bool env_on = [] {
-            return metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_A10_MERGE_V2") == 1;
-        }();
-        on = env_on;
+        static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_A10_MERGE_V2");
+        on = (env >= 0) ? (env != 0) : metal_detail::metal_tier_defaults_now().qsa_a10_merge_v2;
     }
     if (!on) return false;
     return metal_detail::qsa_a10_merge_v2_ready();
@@ -1229,10 +1223,8 @@ bool metal_qsa_a10_cow_enabled() noexcept {
     if (ov >= 0) {
         on = (ov != 0);
     } else {
-        static const bool env_on = [] {
-            return metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_A10_COW") == 1;
-        }();
-        on = env_on;
+        static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_A10_COW");
+        on = (env >= 0) ? (env != 0) : metal_detail::metal_tier_defaults_now().qsa_a10_cow;
     }
     if (!on) return false;
     return metal_detail::qsa_a10_cow_ready();
@@ -1249,9 +1241,12 @@ int metal_qsa_seqs_split_boost() noexcept {
         return (ov <= 1) ? ov : std::min(ov, 64);
     }
     static const int env_val = [] {
-        return metal_detail::parse_qsa_seqs_split_boost_env(std::getenv("STRATA_METAL_QSA_SEQS_SPLIT_BOOST"));
+        const char* raw = std::getenv("STRATA_METAL_QSA_SEQS_SPLIT_BOOST");
+        if (!raw || !*raw) return -1;
+        return metal_detail::parse_qsa_seqs_split_boost_env(raw);
     }();
-    return env_val;
+    if (env_val >= 0) return env_val;
+    return metal_detail::metal_tier_defaults_now().qsa_seqs_split_boost;
 }
 
 bool metal_qsa_seqs_split_boost_enabled() noexcept {
@@ -1270,10 +1265,8 @@ bool metal_qsa_decode_shared_pfx_enabled() noexcept {
     if (ov >= 0) {
         on = (ov != 0);
     } else {
-        static const bool env_on = [] {
-            return metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_DECODE_SHARED_PFX") == 1;
-        }();
-        on = env_on;
+        static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_DECODE_SHARED_PFX");
+        on = (env >= 0) ? (env != 0) : metal_detail::metal_tier_defaults_now().qsa_decode_shared_pfx;
     }
     if (!on) return false;
     return metal_detail::qsa_a10_shared_pfx_ready();

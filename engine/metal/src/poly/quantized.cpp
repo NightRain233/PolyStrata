@@ -662,13 +662,13 @@ MoEProfStats moe_prof_stats(const int32_t* bounds,int n,int64_t total,int64_t ma
 constexpr int64_t kDqRows=128;
 thread_local bool g_suppress_dense_i8 = false;
 struct PrefillA10Env {
-    bool master = false;
+    int master = -1;
     bool dense = true;
 };
 const PrefillA10Env& prefill_a10_env() noexcept {
     static const PrefillA10Env cfg = []() noexcept {
         PrefillA10Env c;
-        c.master = (parse_optional_bool_env("STRATA_METAL_PREFILL_A10") == 1);
+        c.master = parse_optional_bool_env("STRATA_METAL_PREFILL_A10");
         const int ed = parse_optional_bool_env("STRATA_METAL_PREFILL_A10_DENSE");
         c.dense = (ed < 0) ? true : (ed != 0);
         return c;
@@ -679,9 +679,9 @@ std::atomic<int> prefill_a10_override_master{-1};
 std::atomic<int> prefill_a10_override_dense{-1};
 std::atomic<bool> prefill_a10_override_force{false};
 std::atomic<int> dense_i8_row_tile_override{int(DenseI8RowTile::Auto)};
-bool dense_i8_splitk_small_n_env() noexcept {
-    static const bool on = (parse_optional_bool_env("STRATA_METAL_DENSE_I8_SPLITK_SMALL_N") == 1);
-    return on;
+int dense_i8_splitk_small_n_env() noexcept {
+    static const int env = parse_optional_bool_env("STRATA_METAL_DENSE_I8_SPLITK_SMALL_N");
+    return env;
 }
 std::atomic<int> dense_i8_splitk_small_n_override{-1};
 std::atomic<int> dq_store_release_override{-1};
@@ -936,7 +936,13 @@ void set_dq_cache_i8_enabled_for_test(int mode) {
 bool metal_prefill_a10_enabled() noexcept {
     if (!gpu::metal::optimize()) return false;
     const int ov = prefill_a10_override_master.load(std::memory_order_acquire);
-    const bool want = (ov >= 0) ? (ov != 0) : prefill_a10_env().master;
+    bool want = false;
+    if (ov >= 0) {
+        want = (ov != 0);
+    } else {
+        const int env_m = prefill_a10_env().master;
+        want = (env_m >= 0) ? (env_m != 0) : metal_tier_defaults_now().prefill_a10;
+    }
     if (!want) return false;
     const bool force = (ov > 0) && prefill_a10_override_force.load(std::memory_order_acquire);
     return is_apple10() || force;
@@ -956,7 +962,10 @@ void set_dense_i8_row_tile_for_test(DenseI8RowTile tile) noexcept {
 }
 bool dense_i8_splitk_small_n_enabled() noexcept {
     const int ov = dense_i8_splitk_small_n_override.load(std::memory_order_acquire);
-    return (ov >= 0) ? (ov != 0) : dense_i8_splitk_small_n_env();
+    if (ov >= 0) return ov != 0;
+    const int env = dense_i8_splitk_small_n_env();
+    if (env >= 0) return env != 0;
+    return metal_tier_defaults_now().dense_i8_splitk_small_n;
 }
 void set_dense_i8_splitk_small_n_for_test(int mode) noexcept {
     dense_i8_splitk_small_n_override.store(mode, std::memory_order_release);
@@ -1396,7 +1405,7 @@ bool metal_iq4xs_fast_enabled() {
     if (env >= 0) return env != 0;
     const auto& topo = hw_topo();
     const uint64_t ram = topo.host_ram_bytes ? topo.host_ram_bytes : dq_host_ram_bytes();
-    if (topo.is_apple10) return ram > (uint64_t(24) << 30);
+    if (topo.is_apple10) return metal_autotune_enabled() && ram > (uint64_t(24) << 30);
     return metal_autotune_enabled() && topo.gpu_gen >= 16 &&
            topo.gpu_cores >= 8 && topo.gpu_cores <= 16 &&
            ram > 0 && ram <= (uint64_t(24) << 30);

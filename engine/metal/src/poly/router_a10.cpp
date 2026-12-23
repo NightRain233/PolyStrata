@@ -54,10 +54,9 @@ bool router_a10_bitmap_sort_flag_on() noexcept {
 bool router_a10_route_desc_v3_flag_on() noexcept {
     const int ov = g_override_route_desc_v3.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
-        return metal_detail::parse_optional_bool_env("STRATA_METAL_ROUTE_DESC_V3") == 1;
-    }();
-    return env_on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_ROUTE_DESC_V3");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().route_desc_v3;
 }
 
 bool router_a10_v2_flag_on() noexcept {
@@ -72,10 +71,9 @@ bool router_a10_v2_flag_on() noexcept {
 bool router_a10_v3_flag_on() noexcept {
     const int ov = g_override_router_v3.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
-        return metal_detail::parse_optional_bool_env("STRATA_METAL_ROUTER_A10_V3") == 1;
-    }();
-    return env_on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_ROUTER_A10_V3");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().router_a10_v3;
 }
 
 int parse_router_a10_sk_val(long v) noexcept {
