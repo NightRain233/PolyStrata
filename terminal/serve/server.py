@@ -13514,8 +13514,6 @@ class Service:
                 conv_digest = self._conv_digest(messages)
             else:
                 messages, conv_digest = self._restore_reasoning_and_digest(messages)
-        if self.preserve_thinking and kwargs.get("preserve_thinking") is not False:
-            messages = self.restore_reasoning(messages)
         ids = encoded_ids = (
             self.encode_prompt(messages, tools, kwargs, cancel=cancel)
             if cancel is not None
@@ -14635,13 +14633,11 @@ class Service:
             ka.acquire()
         try:
             capture_recent = bool(getattr(self, "restore_reasoning_enabled", False) and hasattr(self, "_reasoning_lock"))
-            capture_legacy = bool(self.preserve_thinking)
-            if not capture_recent and not capture_legacy:
+            if not capture_recent:
                 yield from self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred,
                                      suppress_tools=suppress_tools, cache_marks=cache_marks)
                 return
             reasoning, text, calls = [], [], []
-            legacy_saved = False
             for kind, payload in self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred,
                                            suppress_tools=suppress_tools, cache_marks=cache_marks):
                 if kind == "event":
@@ -14660,16 +14656,8 @@ class Service:
                 elif kind == "done":
                     finished_ok = (payload.get("finish") != "cancel") if isinstance(payload, dict) else True
                     if finished_ok:
-                        joined_text = "".join(text)
-                        joined_reasoning = "".join(reasoning)
-                        if capture_recent:
-                            self._remember_reasoning(ids, joined_text, calls, joined_reasoning)
-                        if capture_legacy:
-                            self.remember_reasoning(joined_text, joined_reasoning)
-                            legacy_saved = True
+                        self._remember_reasoning(ids, "".join(text), calls, "".join(reasoning))
                 yield kind, payload
-            if capture_legacy and not legacy_saved and not cancel.is_set():
-                self.remember_reasoning("".join(text), "".join(reasoning))
         finally:
             if ka is not None:
                 ka.release()
@@ -14840,8 +14828,9 @@ class Service:
         return restored
 
     def remember_reasoning(self, text: str, reasoning: str):
-        """#25: an answer's thinking, by its text, for a client that sends the answer back without it (the chat page,
-        Open WebUI and VS Code's Copilot do): restore_reasoning() puts it back.  The last 512 answers with text."""
+        """Legacy text-keyed store kept for direct-call compatibility only; no longer called automatically by
+        prepare() or run(), which use prefix-keyed _remember_reasoning() / _restore_reasoning_and_digest().
+        The last 512 answers with text."""
         key, reasoning = text.strip(), reasoning.strip()
         if not key or not reasoning:
             return
@@ -14853,8 +14842,8 @@ class Service:
                 self.reasoning_memory.popitem(last=False)
 
     def restore_reasoning(self, messages):
-        """The earlier answers of `messages` with their thinking where the client left it out and this server wrote
-        them (remember_reasoning())."""
+        """Legacy text-keyed lookup kept for direct-call compatibility only; no longer called automatically by
+        prepare() or run(), which use prefix-keyed _remember_reasoning() / _restore_reasoning_and_digest()."""
         lock = getattr(self, "_reasoning_lock", None)
         out = []
         for m in messages:
