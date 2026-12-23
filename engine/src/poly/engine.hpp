@@ -4025,6 +4025,9 @@ protected:
     int64_t pos_ = 0;
     bool kv_staged_ = false, kv_demoted_ = false;   ///< --kv-block-stage-above
     bool kv_promoting_ = false;                     ///< promote_kv() is mapping the cache whole: cover() must not cut it again
+    bool demote_reclaim_ = false;                   ///< STRATA_POLY_DEMOTE_RECLAIM=1: skip short-context demote_kv & drain un-lent cuts post-demote
+    bool kv_demote_skipped_ = false;                ///< post-prefill demote_kv() skipped for resident fit; cover() force-demotes on overflow
+    int64_t load_rows_hi_ = 0;                      ///< upper row bound already written to VRAM by prior load_rows() chunks
     int kv_stage_resident_ = 0, kv_stage_cache_ = 0;   ///< what --kv-resident and --kv-block-cache asked, kept while the cache is whole
     int kv_stage_init_resident_ = 0, kv_stage_init_cache_ = 0;   ///< original staged layout before tight-VRAM fallback
     int64_t draft_pos_ = 0;              ///< rows written into the draft block's caches (< pos_ after undrafted step())

@@ -6,6 +6,7 @@
 #include "bell_obs.hpp"
 #include "cold_lut_cache.hpp"
 #include "basinkv.hpp"
+#include "demote_reclaim.hpp"
 #include "device_pick.hpp"
 #include "nvfp4_swiglu_fuse_policy.hpp"
 #include "ple_global_prefetch.hpp"
@@ -7419,38 +7420,52 @@ void Engine::cover(int64_t end) {
         pos_ >= opt_.kv_stage_above && end > kv_rows_ && !kv_.empty()) {
         const int64_t target_whole_rows = kv_rows_for(end);
         if (kv_stage_resident_ > 0 && target_whole_rows > kv_stage_resident_) {
-            const size_t more = kv_bytes_needed_for(end);
-            if (more > 0) {
-                size_t eff_need = more;
-                size_t avail_free = more;
-                if (pool_on_ && pool_claimed_) {
-                    avail_free = vpool_bytes();
-                } else {
-                    const VramBudgetConfig cfg = vram_budget_config();
-                    const size_t have_pool = pool_on_ ? vpool_bytes() : 0;
-                    const size_t from_pool = std::min(have_pool, more);
-                    VramBudgetSnapshot snap = query_vram_snapshot(more - from_pool, /*force=*/true);
-                    if (pool_on_) snap.vpool_bytes = have_pool - from_pool;
-                    const VramPressureDecision dec = evaluate_vram_budget(cfg, snap);
-                    if (!dec.can_cover_need) {
-                        const size_t deficit =
-                            (size_t) std::min<uint64_t>(dec.shrink_target_bytes, (uint64_t) SIZE_MAX);
-                        eff_need = std::max(more, deficit);
-                        avail_free = eff_need > deficit ? (eff_need - deficit) : 0;
-                    }
+            if (should_proactive_demote_on_resident_overflow(demote_reclaim_, kv_demote_skipped_, kv_staged_,
+                                                             kv_demoted_, kv_promoting_, pos_, target_whole_rows,
+                                                             kv_stage_resident_)) {
+                std::fprintf(stderr,
+                             "strata-poly: proactive demote_kv at %lld tokens (generation target %lld rows > "
+                             "resident %d)\n",
+                             (long long) pos_, (long long) target_whole_rows, kv_stage_resident_);
+                try {
+                    demote_kv(/*force=*/true);
+                } catch (const KvFull&) {
+                    // Fall through to cover_rows() and its reactive demote/rollback path if demotion could not fit yet.
                 }
-                if (should_proactive_demote_kv(pos_, target_whole_rows, kv_stage_resident_, opt_.kv_stage_above,
-                                               eff_need, avail_free, expert_cache_bytes(),
-                                               /*min_free_headroom_bytes=*/0)) {
-                    std::fprintf(stderr,
-                                 "strata-poly: proactive demote_kv at %lld tokens (need %zu MiB for %lld rows > "
-                                 "resident %d, free=%zu MiB, experts=%zu MiB)\n",
-                                 (long long) pos_, eff_need >> 20, (long long) target_whole_rows, kv_stage_resident_,
-                                 avail_free >> 20, expert_cache_bytes() >> 20);
-                    try {
-                        demote_kv(/*force=*/true);
-                    } catch (const KvFull&) {
-                        // Fall through to cover_rows() and its reactive demote/rollback path if demotion could not fit yet.
+            } else {
+                const size_t more = kv_bytes_needed_for(end);
+                if (more > 0) {
+                    size_t eff_need = more;
+                    size_t avail_free = more;
+                    if (pool_on_ && pool_claimed_) {
+                        avail_free = vpool_bytes();
+                    } else {
+                        const VramBudgetConfig cfg = vram_budget_config();
+                        const size_t have_pool = pool_on_ ? vpool_bytes() : 0;
+                        const size_t from_pool = std::min(have_pool, more);
+                        VramBudgetSnapshot snap = query_vram_snapshot(more - from_pool, /*force=*/true);
+                        if (pool_on_) snap.vpool_bytes = have_pool - from_pool;
+                        const VramPressureDecision dec = evaluate_vram_budget(cfg, snap);
+                        if (!dec.can_cover_need) {
+                            const size_t deficit =
+                                (size_t) std::min<uint64_t>(dec.shrink_target_bytes, (uint64_t) SIZE_MAX);
+                            eff_need = std::max(more, deficit);
+                            avail_free = eff_need > deficit ? (eff_need - deficit) : 0;
+                        }
+                    }
+                    if (should_proactive_demote_kv(pos_, target_whole_rows, kv_stage_resident_, opt_.kv_stage_above,
+                                                   eff_need, avail_free, expert_cache_bytes(),
+                                                   /*min_free_headroom_bytes=*/0)) {
+                        std::fprintf(stderr,
+                                     "strata-poly: proactive demote_kv at %lld tokens (need %zu MiB for %lld rows > "
+                                     "resident %d, free=%zu MiB, experts=%zu MiB)\n",
+                                     (long long) pos_, eff_need >> 20, (long long) target_whole_rows, kv_stage_resident_,
+                                     avail_free >> 20, expert_cache_bytes() >> 20);
+                        try {
+                            demote_kv(/*force=*/true);
+                        } catch (const KvFull&) {
+                            // Fall through to cover_rows() and its reactive demote/rollback path if demotion could not fit yet.
+                        }
                     }
                 }
             }
@@ -7631,10 +7646,23 @@ void Engine::drop_all_recordings() {
 }
 
 void Engine::demote_kv(bool force) {
-    if (!kv_staged_ || kv_demoted_ || (!force && pos_ < opt_.kv_stage_above)) return;
+    if (!kv_staged_ || kv_demoted_) return;
+    if (!force && pos_ < opt_.kv_stage_above) {
+        if (demote_reclaim_ && pos_ > 0) kv_demote_skipped_ = true;
+        return;
+    }
+    if (demote_reclaim_) {
+        const int64_t whole_rows_needed = kv_rows_for(pos_);
+        if (should_skip_demote_for_resident_fit(demote_reclaim_, force, whole_rows_needed, kv_rows_,
+                                                 kv_stage_resident_)) {
+            kv_demote_skipped_ = true;
+            return;
+        }
+    }
     const auto t0 = std::chrono::steady_clock::now();
+    const int64_t sync_rows = demote_kv_live_rows(demote_reclaim_, pos_, load_rows_hi_);
     ck(cudaDeviceSynchronize(), "demoting the attention cache");
-    kv_to_host(pos_);   // the whole cache is in VRAM and nothing was written through: the pinned rows get it now
+    kv_to_host(sync_rows);   // the whole cache is in VRAM and nothing was written through: the pinned rows get it now
     const size_t exp_start = expert_cache_bytes();
 
     struct DemoteRollbackGuard {
@@ -7778,25 +7806,108 @@ void Engine::demote_kv(bool force) {
                                              : last_kvfull_msg);
     }
     rollback.disarm();
+    kv_demote_skipped_ = false;
     kv_layout_changed();
-    const size_t freed = trim_kv(pos_);
+    const size_t freed = trim_kv(sync_rows);
     const int had = cached_experts();
     const bool experts_shrunk_in_fallback = fell_back && (expert_cache_bytes() < exp_start);
+    const auto snapshot_cuts = [](const Engine* e) -> PendingLoanCuts {
+        PendingLoanCuts c{};
+        c.stage_cut = e->stage_cut_;
+        c.prompt_cut = e->prompt_cut_;
+        c.carry_cut = e->carry_cut_;
+        c.lend_cut = e->lend_cut_;
+        c.stage_mapped = e->stage_lent_;
+        c.prompt_mapped =
+            (e->prompt_lends_ && !e->prompt_lent_) || (e->work_map_.base != 0 && !e->work_lent_);
+        c.carry_mapped = e->carry_lent_;
+        c.lend_mapped = !e->lent_maps_.empty();
+        return c;
+    };
+    const auto store_cuts = [](Engine* e, const PendingLoanCuts& c) {
+        e->stage_cut_ = c.stage_cut;
+        e->prompt_cut_ = c.prompt_cut;
+        e->carry_cut_ = c.carry_cut;
+        e->lend_cut_ = c.lend_cut;
+    };
+    struct CardCutBaseline {
+        Engine* eng = nullptr;
+        size_t before_bytes = 0;
+        size_t before_all_cuts = 0;
+    };
+    std::vector<CardCutBaseline> cut_baselines;
+    bool has_pending_unlent_cuts = false;
+    if (demote_reclaim_) {
+        for (Engine* e = this; e; e = e->next_.get()) {
+            if (e->freeze_experts_ || (!e->exp_ && !e->slab_experts_enabled()) || e->all_cached()) continue;
+            const PendingLoanCuts cuts = snapshot_cuts(e);
+            if (sum_unlent_cuts(cuts) > 0) {
+                has_pending_unlent_cuts = true;
+                cut_baselines.push_back({e, e->expert_cache_bytes(), sum_all_cuts(cuts)});
+            }
+        }
+    }
     // mind_card_vram() leaves its first call of a run alone (nothing is recorded before the first request): this is a
     // request's, and the VRAM the cut gave back is for the expert cache
     if (minds_ == 0) minds_ = 1;
     // The poll limiter lets a poll through when the KV step grew or its interval has passed, and a cut makes the step smaller: a cut
     // that follows a poll within the interval (the forced cut of cover() comes straight after the one that found the card full)
     // would give the VRAM back to nobody.  The cut changes the card's free VRAM by gigabytes: poll now.
-    const bool should_refill = freed > 0 || experts_shrunk_in_fallback;
+    const bool should_refill = freed > 0 || experts_shrunk_in_fallback || has_pending_unlent_cuts;
     if (should_refill)
         for (Engine* e = this; e; e = e->next_.get()) e->vram_limiter_.reset();
     if (should_refill) mind_vram();
     if (should_refill && cached_experts() == had)
         for (Engine* e = this; e; e = e->next_.get()) e->grow_from_pool();
+    if (demote_reclaim_ && !cut_baselines.empty()) {
+        for (const CardCutBaseline& b : cut_baselines) {
+            Engine* e = b.eng;
+            if (e->freeze_experts_ || (!e->exp_ && !e->slab_experts_enabled()) || e->all_cached()) continue;
+            PendingLoanCuts cuts = snapshot_cuts(e);
+            const size_t after_all_cuts = sum_all_cuts(cuts);
+            const size_t uncredited = compute_uncredited_refill_growth(
+                b.before_bytes, e->expert_cache_bytes(), b.before_all_cuts, after_all_cuts);
+            if (uncredited > 0) {
+                deduct_unlent_cuts(cuts, uncredited);
+                store_cuts(e, cuts);
+            }
+            const size_t remaining = sum_unlent_cuts(cuts);
+            if (remaining == 0) continue;
+            OnCard here(e->device_, e->split_);
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+            const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            if (!e->vram_physical_ && e->wddm_hyst_.in_shrink_cooldown(now_ms)) continue;
+            const uint64_t shrink_seq_before = e->wddm_hyst_.shrink_seq();
+#endif
+            size_t grow = compute_post_demote_cut_grow(remaining, e->reclaimable_cache_headroom());
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+            if (!e->vram_physical_ && grow > 0) {
+                grow = e->wddm_hyst_.filter_grow_bytes(now_ms, grow);
+            }
+#endif
+            if (grow == 0) continue;
+            const size_t before_grow = e->expert_cache_bytes();
+            e->grow_cache(grow, /*later=*/false);
+            const size_t after_grow = e->expert_cache_bytes();
+            const size_t actual_grow = after_grow > before_grow ? (after_grow - before_grow) : 0;
+            if (actual_grow > 0) {
+                if (!e->pool_on_ || !e->pool_claimed_) {
+                    e->dxgi_reclaim_.note_alloc(actual_grow);
+                }
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+                if (!e->vram_physical_ && e->wddm_hyst_.shrink_seq() == shrink_seq_before) {
+                    e->wddm_hyst_.note_grow(now_ms, actual_grow);
+                }
+#endif
+                deduct_unlent_cuts(cuts, actual_grow);
+                store_cuts(e, cuts);
+            }
+        }
+    }
     std::fprintf(stderr, "strata-poly: the attention cache is cut to its %d-row ring and the block cache at %lld tokens "
                          "(%.0f ms): %.2f GiB given back, the expert cache %d -> %d experts\n",
-                 opt_.kv_resident - 4 * (opt_.kv_block_cache + opt_.kv_block_bypass), (long long) pos_,
+                 opt_.kv_resident - 4 * (opt_.kv_block_cache + opt_.kv_block_bypass), (long long) sync_rows,
                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
                  double(freed) / double(1ull << 30), had, cached_experts());
 }
@@ -7857,6 +7968,7 @@ bool Engine::promote_kv() {
         return false;
     }
     kv_promoting_ = false;
+    kv_demote_skipped_ = false;
     if (kv_stage_init_resident_ > 0 && kv_stage_init_cache_ > 0) {
         kv_stage_resident_ = kv_stage_init_resident_;
         kv_stage_cache_ = kv_stage_init_cache_;
@@ -8277,6 +8389,7 @@ size_t Engine::release_kv() {
 
 size_t Engine::release_card_kv() {
     if (pos_ != 0 || win_ != 0) throw std::logic_error("release_kv: sequence is not reset");
+    kv_demote_skipped_ = false;
 #if defined(STRATA_GPU_METAL)
     size_t cow_freed = 0;
     if (kv_cow_pfx_) {
@@ -15621,7 +15734,9 @@ void Engine::load(const Options& o) {
             opt_.kv_resident = opt_.kv_block_cache = opt_.kv_stage_above = 0;
         }
     }
-    kv_staged_ = kv_demoted_ = false;
+    kv_staged_ = kv_demoted_ = kv_demote_skipped_ = false;
+    load_rows_hi_ = 0;
+    demote_reclaim_ = demote_reclaim_flag_on(std::getenv("STRATA_POLY_DEMOTE_RECLAIM"));
     if (opt_.kv_block_cache > 0 && opt_.kv_resident >= opt_.max_context) {
         // the ring, cache and bypass hold the whole context: nothing would ever be cut (and a staged cut would find no mirror to
         // restore from), so the cache is off and the plain whole cache is used
@@ -18058,6 +18173,8 @@ void Engine::reset() {
     ck(cudaMemsetAsync(state_, 0, state_dev_n_ * sizeof(float), cs(st_)), "reset");
     pos_ = draft_pos_ = 0;
     ahead_pos_ = -1;
+    kv_demote_skipped_ = false;
+    load_rows_hi_ = 0;
     if (!in_kv_reclaim_hook_ && kv_demoted_) promote_kv();   // a new conversation reads its prompt with the cache whole again
 #if defined(STRATA_GPU_METAL)
     if (!in_kv_reclaim_hook_ && !in_read_) {
@@ -18248,6 +18365,8 @@ void Engine::save_last(uint8_t* dst) {
 
 void Engine::load_state(const uint8_t* src, int64_t pos) {
     full_graph_synced_ = false;
+    kv_demote_skipped_ = false;
+    load_rows_hi_ = 0;
 #if defined(STRATA_GPU_METAL)
     st_host_srcs_idle_ = false;
 #endif
@@ -18366,9 +18485,18 @@ void Engine::save_rows(int64_t first, int64_t n, uint8_t* dst) {
 
 void Engine::load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
     full_graph_synced_ = false;
+    kv_demote_skipped_ = false;
 #if defined(STRATA_GPU_METAL)
     st_host_srcs_idle_ = false;
 #endif
+    struct LoadRowsHiGuard {
+        int64_t& hi;
+        int64_t prev;
+        LoadRowsHiGuard(int64_t& slot, int64_t next_hi) noexcept : hi(slot), prev(slot) { hi = next_hi; }
+        ~LoadRowsHiGuard() noexcept { hi = prev; }
+        LoadRowsHiGuard(const LoadRowsHiGuard&) = delete;
+        LoadRowsHiGuard& operator=(const LoadRowsHiGuard&) = delete;
+    } load_rows_hi_guard(load_rows_hi_, std::max<int64_t>(0, first));
     OnCard here(device_, split_);
     load_card_rows(src, from, count, first, n);
     if (next_) next_->load_rows(src + (size_t) count * card_row_bytes(), from, count, first, n);
@@ -35170,6 +35298,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                   const std::function<bool(int, int)>* turn, const CoRead* co, int n_co,
                   bool want_last_logits) {
     full_graph_synced_ = false;
+    kv_demote_skipped_ = false;
 #if defined(STRATA_GPU_METAL)
     st_host_srcs_idle_ = false;
 #endif
