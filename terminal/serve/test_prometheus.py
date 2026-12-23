@@ -16,7 +16,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.prometheus import BUCKETS, Latencies, render, wants_prometheus  # noqa: E402
-from serve.server import ByteTokenizer, MockEngine, Service, serve  # noqa: E402
+from serve.server import ByteTokenizer, MockEngine, Service, StrataEngine, serve  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -175,6 +175,112 @@ class Batched(unittest.TestCase):
         self.assertEqual(after["vllm:e2e_request_latency_seconds_count"], 3)
         self.assertEqual(after["vllm:time_to_first_token_seconds_count"], 3)
         self.assertEqual(svc.metrics()["totals"]["requests"], 3)          # the JSON agrees
+
+
+class ReaderMetrics(unittest.TestCase):
+    def test_parse_done_and_bdone_update_ple_and_host_kv_metrics(self):
+        tok = ByteTokenizer()
+        eng = MockEngine(tok, "ok", max_context=4096)
+        eng.reader_metrics = {}
+        StrataEngine._parse_done(
+            eng,
+            "DONE 10 20 100.0 200.0 stop 0 0 5 18 20 0 0 0.0 15 0 "
+            "chunk=15 ple_rows=790822 ple_hits=627927 ple_reads=162836 ple_bytes=708866048 ple_wait_ms=3977.2 "
+            "hk_calls=5158 hk_missed=64475 hk_bypassed=12 hk_sel_max=512",
+        )
+        self.assertEqual(eng.last["prompt_read"], 15)
+        self.assertEqual(eng.last["chunk"], 15)
+        pt = eng.reader_metrics["ple_table"]
+        self.assertEqual(pt["rows_asked"], 790822)
+        self.assertEqual(pt["row_cache_hits"], 627927)
+        self.assertEqual(pt["ssd_reads"], 162836)
+        self.assertEqual(pt["ssd_read_bytes"], 708866048)
+        self.assertAlmostEqual(pt["collect_wait_ms"], 3977.2)
+        hk = eng.reader_metrics["host_kv_block_cache"]
+        self.assertEqual(hk["calls"], 5158)
+        self.assertEqual(hk["missed"], 64475)
+        self.assertEqual(hk["bypassed"], 12)
+        self.assertEqual(hk["selected_max"], 512)
+        self.assertAlmostEqual(hk["missed_per_call"], 12.5)
+        self.assertAlmostEqual(hk["bypass_share"], round(12 / 5158, 3))
+
+        StrataEngine._apply_bdone(
+            eng,
+            "BDONE 0 12 stop 250.0 read=3.0 drafts=4:2 ple_rows=800000 ple_hits=635000 "
+            "ple_reads=164000 ple_bytes=714000000 ple_wait_ms=4010.5 hk_calls=5200 hk_missed=65000 hk_bypassed=15 hk_sel_max=512".split(),
+        )
+        self.assertEqual(eng.reader_metrics["ple_table"]["rows_asked"], 800000)
+        self.assertEqual(eng.reader_metrics["host_kv_block_cache"]["calls"], 5200)
+
+        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"), model_name="m")
+        metrics_json = svc.metrics()
+        self.assertIn("ple_table", metrics_json["engine"])
+        self.assertIn("host_kv_block_cache", metrics_json["engine"])
+
+        got = parse(render(metrics_json, Latencies().snapshot()))
+        lab = 'model_name="m"'
+        self.assertEqual(got[("strata:ple_table_rows_asked_total", lab)], 800000)
+        self.assertEqual(got[("strata:ple_table_ssd_read_bytes_total", lab)], 714000000)
+        self.assertAlmostEqual(got[("strata:ple_table_collect_wait_seconds_total", lab)], 4.011)
+        self.assertEqual(got[("strata:host_kv_block_cache_calls_total", lab)], 5200)
+        self.assertEqual(got[("strata:host_kv_block_cache_missed_blocks_total", lab)], 65000)
+        self.assertEqual(got[("strata:host_kv_block_cache_bypassed_total", lab)], 15)
+
+        prom = svc.prometheus()
+        self.assertIn("strata:ple_table_rows_asked_total 800000", prom)
+        self.assertIn("strata:host_kv_block_cache_calls_total 5200", prom)
+
+    def test_nonblocking_bdone_ple_only_without_host_kv_metrics(self):
+        tok = ByteTokenizer()
+        eng = MockEngine(tok, "ok", max_context=4096)
+        eng.last = {"decode_ms": 10.0, "prompt_ms": 5.0}
+        eng.reader_metrics = {}
+
+        # Non-blocking BDONE emits PLE counters without host-KV GPU readback.
+        StrataEngine._apply_bdone(
+            eng,
+            "BDONE 0 12 stop 250.0 read=3.0 drafts=4:2 ple_rows=1000 ple_hits=800 "
+            "ple_reads=200 ple_bytes=655360 ple_wait_ms=12.5".split(),
+        )
+        self.assertEqual(eng.reader_metrics["ple_table"]["rows_asked"], 1000)
+        self.assertNotIn("host_kv_block_cache", eng.reader_metrics)
+
+        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"), model_name="m")
+        metrics_json = svc.metrics()
+        self.assertIn("ple_table", metrics_json["engine"])
+        self.assertNotIn("host_kv_block_cache", metrics_json["engine"])
+        text = render(metrics_json, Latencies().snapshot())
+        self.assertIn("strata:ple_table_rows_asked_total", text)
+        self.assertNotIn("strata:host_kv_block_cache_", text)
+        self.assertIn("strata:ple_table_rows_asked_total 1000", svc.prometheus())
+        self.assertNotIn("strata:host_kv_block_cache_", svc.prometheus())
+
+        # A subsequent DONE syncs host-KV stats; a following PLE-only BDONE preserves them.
+        StrataEngine._parse_done(
+            eng,
+            "DONE 10 20 100.0 200.0 stop 0 0 5 18 20 0 0 0.0 15 0 "
+            "ple_rows=1100 ple_hits=880 ple_reads=220 ple_bytes=720896 ple_wait_ms=14.0 "
+            "hk_calls=40 hk_missed=120 hk_bypassed=2 hk_sel_max=256",
+        )
+        StrataEngine._apply_bdone(
+            eng,
+            "BDONE 1 8 length 120.0 ple_rows=1200 ple_hits=950 ple_reads=250 ple_bytes=819200 ple_wait_ms=15.5".split(),
+        )
+        self.assertEqual(eng.reader_metrics["ple_table"]["rows_asked"], 1200)
+        self.assertEqual(eng.reader_metrics["host_kv_block_cache"]["calls"], 40)
+        self.assertEqual(eng.reader_metrics["host_kv_block_cache"]["missed"], 120)
+
+    def test_absent_reader_metrics_emit_no_extra_samples(self):
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "ok", max_context=4096), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        metrics_json = svc.metrics()
+        self.assertNotIn("ple_table", metrics_json["engine"])
+        self.assertNotIn("host_kv_block_cache", metrics_json["engine"])
+        text = render(metrics_json, Latencies().snapshot())
+        self.assertNotIn("strata:ple_table_", text)
+        self.assertNotIn("strata:host_kv_block_cache_", text)
+        self.assertNotIn("strata:ple_table_", svc.prometheus())
+        self.assertNotIn("strata:host_kv_block_cache_", svc.prometheus())
 
 
 if __name__ == "__main__":

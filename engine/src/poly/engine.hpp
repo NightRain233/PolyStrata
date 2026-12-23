@@ -154,6 +154,7 @@ struct Options {
                                   ///< --vram-pool-physical / STRATA_VRAM_POOL_PHYSICAL=1): size the expert cache, the
                                   ///< pool and the runtime guard from the card's physical free VRAM (NVML on Windows
                                   ///< NVIDIA) and ignore the Windows OS DXGI budget; for GPUs that drive no display
+    bool disable_wddm_cliff_cap = false; ///< opt-in: do not learn or apply the persistent WDDM cliff cap
     std::string profile;          ///< expert use counts; orders the expert cache, and save_profile() adds to it
     bool gpu_experts = true;
     bool dump = false;            ///< print a checksum of every stage, for comparing against llama.cpp
@@ -324,6 +325,7 @@ struct Options {
     int prefill_cache_bias_max = 256;    ///< max unread prompt tokens for prefill_cache_bias (0 = unlimited, or
                                          ///< kPrefillBiasMinTokens..kPrefillBiasMaxTokens; --prefill-cache-bias-max)
     bool prefill_prefetch = false;       ///< opt-in async page prefetch advisory for cold prefill experts (--prefill-prefetch)
+    bool cold_expert_prefetch = false;   ///< opt-in whole-expert mmap prefetch before CPU expert calls (--cold-expert-prefetch)
     int cache_bias_from_rank = 0; ///< opt-in rank-gated --cache-bias (--cache-bias-from-rank K): keep Top-K [0..K-1]
                                   ///< completely unbiased and apply cache/consensus bias only to tail slots k >= K;
                                   ///< 0: legacy flat --cache-bias on all slots (default, byte-identical)
@@ -444,6 +446,23 @@ struct Stats {
     double cpu_ms = 0, route_wait_ms = 0, stage_wait_ms = 0;
 };
 
+struct PleTableStats {
+    bool active = false;
+    uint64_t requests = 0;
+    uint64_t cache_hits = 0;
+    uint64_t reads = 0;
+    uint64_t bytes = 0;
+    double wait_ms = 0.0;
+};
+
+struct HostKvCacheStats {
+    bool active = false;
+    uint64_t calls = 0;
+    uint64_t missed = 0;
+    uint64_t bypassed = 0;
+    int selected_max = 0;
+};
+
 /// The most likely token of n logits: the first of the largest.
 int most_likely(const float* logits, int n);
 
@@ -451,7 +470,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 47;
+constexpr uint32_t kPolyEngineAbiRev = 57;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -980,6 +999,12 @@ public:
     void load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n);
 
     const Stats& stats() const;
+    virtual PleTableStats ple_table_stats() const {
+        return next_ ? next_->ple_table_stats() : PleTableStats{};
+    }
+    virtual HostKvCacheStats host_kv_cache_stats(bool allow_sync = true) {
+        return next_ ? next_->host_kv_cache_stats(allow_sync) : HostKvCacheStats{};
+    }
     /// Between requests, and once after the load: of the experts the card has, the pages of the half used most
     /// lately leave this process's working set (after the load only under Options::ram_experts_mib), and so do the
     /// CPU's experts' under Options::ram_experts_mib and cuBLAS's pages; the pinned memory only a long prompt needs
@@ -998,6 +1023,7 @@ public:
     int prefill_cache_bias_max() const { return opt_.prefill_cache_bias_max; }
     float prefill_skip_weight() const { return opt_.prefill_skip_weight; }
     bool prefill_prefetch() const { return opt_.prefill_prefetch; }
+    bool cold_expert_prefetch() const { return cold_expert_prefetch_; }
 
     /// Request-level unread prompt token scope for opt-in short-increment prefill cache bias (propagates to next_).
     void set_prefill_request_tokens(int n) {
@@ -1390,6 +1416,17 @@ protected:
     virtual void on_co_read_done() {}
     virtual void on_co_read_abort() {}
     virtual void on_end_read() {}
+    /// Lifecycle hooks for model-owned drafter side-caches keyed by the saved card state buffer & position.
+    virtual void on_state_saved(const uint8_t* state, size_t bytes, int64_t pos) {
+        (void) state;
+        (void) bytes;
+        (void) pos;
+    }
+    virtual void on_state_loaded(const uint8_t* state, size_t bytes, int64_t pos) {
+        (void) state;
+        (void) bytes;
+        (void) pos;
+    }
 #if defined(STRATA_GPU_METAL)
     virtual size_t metal_end_read_scratch_bytes() const noexcept { return 0; }
     virtual void release_metal_end_read_scratch() {}
@@ -1634,6 +1671,9 @@ protected:
     /// Bytes of external architecture-owned files outside gg_/dg_ (e.g. Qwen4's --ple-gguf), so fill_expert_cache()
     /// accounts for them in RAM-tightness checks.
     virtual size_t extra_file_bytes() const { return 0; }
+    /// Live GPU VRAM bytes owned by architecture-specific subsystems outside dmalloc() (e.g. BasinKV pools and
+    /// DFlash2/DMTP drafters), included in engine_ledger_vram_bytes() so --max-vram-mib stays accurate without DXGI.
+    virtual uint64_t subsystem_vram_bytes() const { return 0; }
     /// follow(): the tokens over which an expert's recent uses halve (kSwapHalf for every family but Inkling 2).
     virtual int swap_half() const;
     /// Options::expert_swaps when it is not given (-1): the uploads on their way into the cache at a time.
@@ -1672,9 +1712,13 @@ protected:
     void prefetch_expert_pages(const Layer& L, const int32_t* experts, int m) const;
     void prefetch_layer_cold_experts(int il) const;
     std::vector<std::pair<const uint8_t*, size_t>> win_cold_expert_spans(int target_il) const;
+    bool win_prefill_read_ahead_on() const;
     void win_release_cold_layer_pages(int il) const;
+    int wddm_prefill_kick_ms() const noexcept;
+    void refresh_wddm_prefill_kick_env() noexcept;
     void wddm_wait_with_kick(std::mutex& m, std::condition_variable& cv, const std::atomic<bool>& done,
                              const char* what) const;
+    void maybe_prefetch_cpu_experts(const Layer& L, const CpuExpert* host, int n_host) const;
     /// Whether two-pass batch-consensus routing is active for layer `il` and `n` decode rows (Contract S1: never in
     /// speculative guess steps `in_step_guesses_`, block passes, draft layer `il >= n_layer_`, prefill, or `all_cached()`).
     bool consensus_routing_active(int il, int n) const noexcept;
@@ -2406,6 +2450,12 @@ protected:
     /// As kv_alloc(), for a buffer that must reach the whole sequence even where the other attention arrays are cut to a ring
     /// (Qwen4's QSA indexer pool, --kv-block-stage-above): it grows with cover(), whatever kv_resident says, and trim_kv() leaves it.
     void* kv_alloc_lazy(size_t bytes, int per);
+    /// Zeroes rows [row0, row1) of a cache whose first row is `p` on st_'s stream (no synchronize): `row_bytes` is
+    /// a row (for a kv_alloc_lazy() pool, its `per`-row block).  A buffer in a kv_alloc()/kv_alloc_lazy() reservation
+    /// takes its stride and row count from the reservation and only its mapped rows are touched; the rest is left
+    /// alone and counted in skipped_rows.  Every memset is checked; the first error is logged with `what` and returned.
+    int kv_zero_rows(const void* p, size_t row_bytes, int64_t row0, int64_t row1, const char* what,
+                     int64_t* skipped_rows = nullptr);  // 0, or the cudaError_t that failed
     void cover_lazy(int64_t end);
     /// A buffer of the sequence's own that does not grow with it, such as a window layer's ring of rows.
     void* seq_alloc(size_t bytes, const char* what);
@@ -2453,6 +2503,7 @@ protected:
     /// VRAM in every attention cache for the rows below `end`, before a call writes them.
     void cover(int64_t end);
     void cover_rows(int64_t end);   // cover() without --kv-block-stage-above's fall-back
+    size_t kv_unmapped_bytes(int64_t rows);   // what cover_rows() maps for `rows` rows beyond what is mapped
     /// cover() for rows whose cold blocks are not written here (copy_seq(), a CoW mount): no paged BasinKV promise.
     void cover_pages(int64_t end);
 
@@ -2804,6 +2855,9 @@ protected:
     std::unique_ptr<Aside> aside_;       ///< hands the card a call's cached experts while the workers do the CPU's
     std::unique_ptr<Aside> defer_aside_; ///< runs deferred CPU experts asynchronously while the card advances to next layer
 #if !defined(STRATA_GPU_METAL)
+    std::unique_ptr<Aside> bell_aside_; ///< answers the doorbell's rings beside the caller (bell_serve_aside())
+#endif
+#if !defined(STRATA_GPU_METAL)
     std::unique_ptr<ExpertCard> ecard_;  ///< --expert-gpu's card, or null
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
@@ -3066,7 +3120,9 @@ protected:
     DxgiReclaimTracker dxgi_reclaim_;
     uint64_t wddm_cliff_cap_ = 0;  ///< proven highest DXGI local usage before WDDM budget snap-collapse (0 = unknown)
     WddmCacheHysteresis wddm_hyst_; ///< WDDM post-shrink grow damping and stale cliff-cap recovery
+    uint64_t wddm_cliff_peak_b_ = 0;  ///< pre-collapse DXGI budget when wddm_cliff_cap_ was learned (0 = unknown)
     bool wddm_small_gpu_ = false;  ///< <= 10 GiB Windows WDDM GPU (tighter batch/runtime reserve accounting)
+    int wddm_prefill_kick_env_ = -1;  ///< parsed STRATA_POLY_WDDM_PREFILL_KICK_MS (-1 = auto, 0 = off, >0 = poll ms)
     size_t grain_ = 0;           ///< what the card maps VRAM in
     std::vector<Kv> kv_;         ///< the attention caches that grow with the sequence
     std::vector<Kv> kv_lazy_;    ///< kv_alloc_lazy()'s
@@ -3377,6 +3433,9 @@ protected:
     bool bell_ = false;                           ///< this call rings (run())
     bool bell_defer_ = false;                     ///< this call uses deferred doorbell slots (dslot[0..1], ack_def)
     bool bell_multi_ = false;                     ///< STRATA_POLY_BELL_MULTI=1: allow multi-row GPU doorbell
+#if !defined(STRATA_GPU_METAL)
+    bool bell_thread_ = false;                    ///< STRATA_POLY_BELL_THREAD=1: answer doorbell rings on bell_aside_ (#688)
+#endif
     bool bell_counts_ = false;                    ///< a call since follow() last read d_use_ rang: picks to read
     bool bell_pending_ = false;                   ///< a doorbell ring is queued on st_ and awaiting bell_serve() (#419)
     virtual bool bell_on(int n) const;
@@ -3392,6 +3451,9 @@ protected:
     void run_cpu_experts_pool(const Layer& L, int il, CpuExpert* host, int n_host, int rows, const float* hx,
                               float* out);
     void bell_serve();
+#if !defined(STRATA_GPU_METAL)
+    void bell_serve_aside(); ///< bell_serve() with the rings answered on bell_aside_ (STRATA_POLY_BELL_THREAD=1)
+#endif
     bool bell_job(uint32_t seq);
     bool bell_job_one(ExpertBell* bell, uint32_t seq, const float* hx, float* hcpu);
     void bell_job_defer(uint32_t seq);
@@ -3680,7 +3742,9 @@ protected:
     /// (ram_keep()). On Windows a soft budget lets the mapped pages outside this set go first.
     std::vector<uint8_t> kept_;
     size_t outside_bytes_ = 0;   ///< the routed experts the card does not have, after load()
+    const Engine* split_root_ = nullptr;   ///< stage 0 root for cross-stage host RAM accounting in --layer-split
     bool soft_mmap_ = false;   ///< Windows budget for mapped hot experts. The cold tail can leave the working set.
+    bool win_cold_pass_warmed_ = false;   ///< true after a full Windows prefill pass warmed all cold layers into Standby
     bool mapped_expert(int il, size_t e) const;
     bool stage_expert_uncached(int il, size_t e) const noexcept;
     void trim_mapped_experts(bool hot, uint64_t target_free);
@@ -3746,6 +3810,7 @@ protected:
     bool pool_uncached_ = false;          ///< cgroup limit or opt-in --pool-uncached: read_file() bypasses OS file cache
     bool stage_uncached_ = false;         ///< cyclic-scan uncached cold-expert prefill staging (F_NOCACHE / O_DIRECT)
     int stage_uncached_env_ = -1;         ///< STRATA_POLY_STAGE_UNCACHED (-1=auto, 0=off, 1=on)
+    bool cold_expert_prefetch_ = false;   ///< resolved opt_.cold_expert_prefetch or STRATA_POLY_COLD_EXPERT_PREFETCH
     uint8_t* pool_at(size_t v) const;
     size_t pool_slot_of(int il, const uint8_t* p) const;
     std::vector<uint8_t> pool_pin_;     ///< per slot: an upload to the card copies it (follow_loop())

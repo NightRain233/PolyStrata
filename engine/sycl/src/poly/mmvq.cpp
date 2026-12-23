@@ -2575,13 +2575,15 @@ inline int xmx_tok(int64_t max_rows) { return max_rows <= 32 ? 32 : 64; }
 
 
 
-inline bool xmx_on() {
-    static const bool on = [] {   // STRATA_SYCL_MMQ_XMX=0: the integer kernel for the experts' products
+inline bool xmx_on(const sycl::device& d) {
+    // #775: Alchemist (DG2) lacks SPV_INTEL_2d_block_io / SG16 DPAS; fall back to SG32 integer MMQ automatically.
+    static const bool env_on = [] {   // STRATA_SYCL_MMQ_XMX=0: the integer kernel for the experts' products
         const char* v = std::getenv("STRATA_SYCL_MMQ_XMX");
         return !(v && v[0] == '0');
     }();
-    return on;
+    return env_on && strata::poly::xe::has_2d_block_io(d);
 }
+inline bool xmx_on() { return xmx_on(q(nullptr).q.get_device()); }
 
 bool Mmq::fits(int ggml_type, int64_t w_rows, int64_t w_cols) {
     const int be = mmq_block(ggml_type);
@@ -2694,10 +2696,11 @@ void Mmq::mul(const void* w, int ggml_type, int64_t w_rows, int64_t w_cols, size
         // the dpas kernel where it was faster than oneMKL in the model: 4096 columns at 768 rows of the batch or more (a
         // recurrent layer's output, 2048 x 4096: 612 -> 520 us a 1024-row batch on the Arc B390; at 8192 x 2048 and
         // 4096 x 2048 the two were the same).  STRATA_SYCL_DENSE_DPAS=0: oneMKL for all.
-        static const bool dpas_on = [] {
+        static const bool dpas_env_on = [] {
             const char* v = std::getenv("STRATA_SYCL_DENSE_DPAS");
             return !(v && v[0] == '0');
         }();
+        const bool dpas_on = dpas_env_on && strata::poly::xe::has_2d_block_io(q(stream).q.get_device());
         const bool fits = dpas_on && w_cols % 32 == 0 && ld_dst % 8 == 0 && w_rows <= INT32_MAX && total_rows <= INT32_MAX;
         if (fits && w_cols >= 4096 && total_rows >= 768 && w_rows % 128 == 0) {
             dense_dpas<4, 4, 4, 8>(q(stream).q, wh, xh, dst, ld_dst, int(w_rows), int(w_cols), int(total_rows));
@@ -2713,7 +2716,7 @@ void Mmq::mul(const void* w, int ggml_type, int64_t w_rows, int64_t w_cols, size
         return;
     }
     const auto* xh = reinterpret_cast<const sycl::half*>(static_cast<const uint8_t*>(xq) + xq_halves_at(total_rows, w_cols));
-    if (const int sgs = xmx_sgs(w_rows); xmx_on() && sgs && w_cols % 32 == 0) {
+    if (const int sgs = xmx_sgs(w_rows); xmx_on(q(stream).q.get_device()) && sgs && w_cols % 32 == 0) {
         mmq_by_type(ggml_type, [&](auto t) {
             mmq_xmx_any<t()>(sgs, xmx_tok(bounds ? max_rows : total_rows), static_cast<const uint8_t*>(w), static_cast<const int64_t*>(nullptr), stride, n, xh, bounds, ids, total_rows,
                          bounds ? max_rows : total_rows, dst, ld_dst, int(w_rows), int(w_cols), stream);
@@ -2808,7 +2811,7 @@ void Mmq::mul_at(const void* w, const int64_t* at, int ggml_type, int64_t w_rows
     if (from) throw std::runtime_error("Mmq::mul_at: rows read by index are not taken on SYCL");
     if (n <= 0 || max_rows <= 0) return;
     const auto* xh = reinterpret_cast<const sycl::half*>(static_cast<const uint8_t*>(xq) + xq_halves_at(total_rows, w_cols));
-    if (const int sgs = xmx_sgs(w_rows); xmx_on() && sgs && w_cols % 32 == 0) {
+    if (const int sgs = xmx_sgs(w_rows); xmx_on(q(stream).q.get_device()) && sgs && w_cols % 32 == 0) {
         mmq_by_type(ggml_type, [&](auto t) {
             mmq_xmx_any<t()>(sgs, xmx_tok(bounds ? max_rows : total_rows), static_cast<const uint8_t*>(w), static_cast<const int64_t*>(at), 0, n, xh, bounds, ids, total_rows,
                          bounds ? max_rows : total_rows, dst, ld_dst, int(w_rows), int(w_cols), stream);

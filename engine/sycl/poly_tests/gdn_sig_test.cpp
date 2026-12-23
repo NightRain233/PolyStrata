@@ -1,6 +1,6 @@
 // engine/sycl/poly_tests/gdn_sig_test.cpp - Qwen4's gdn_step_sigmoid() at its shape (heads of 128, 32 value heads, 16
 // key heads): the token-by-token update with several columns a sub-group (state_reg_cols, STRATA_SYCL_Q4_GDN_COLS=2,
-// 4 or 8) against one column a sub-group (state_reg), bit for bit: the outputs and the state after 1, 7, 200 and 1,024
+// 4 or 8, and four by warp_sums<4>(), STRATA_SYCL_Q4_GDN_RS) against one column a sub-group (state_reg), bit for bit: the outputs and the state after 1, 7, 200 and 1,024
 // tokens of random inputs.  GDN_SIG_BENCH=1 also times state_reg and four columns at 1,024 and 4,096 tokens.  Needs
 // the GPU.
 #include "strata/poly/kernels.hpp"
@@ -15,7 +15,7 @@
 #include <vector>
 
 namespace strata::gpu { sycl::queue& sycl_queue(void*); }
-namespace strata::poly { void q4_gdn_cols_force(int v); }
+namespace strata::poly { void q4_gdn_cols_force(int v); void q4_gdn_rs_force(int v); }
 
 int main() {
     sycl::queue& q = strata::gpu::sycl_queue(nullptr);
@@ -47,8 +47,10 @@ int main() {
         return d;
     };
     // one gdn_step_sigmoid() with `cols` (0 = state_reg) on fresh copies of `in`: the outputs, then the state
+    // cols 2, 4 or 8 (0 = state_reg); cols 104: four columns with warp_sums<4>() (q4_gdn_rs_force)
     auto run = [&](const In& in, int rows, int cols) {
-        strata::poly::q4_gdn_cols_force(cols);
+        strata::poly::q4_gdn_rs_force(cols == 104 ? 1 : 0);
+        strata::poly::q4_gdn_cols_force(cols == 104 ? 4 : cols);
         float *dq = up(in.qkv), *da = up(in.alpha), *db = up(in.beta), *ddt = up(in.dt), *dA = up(in.a), *ds = up(in.st),
               *dz = up(in.z), *don = up(in.on);
         float* dout = sycl::malloc_device<float>(d_inner * rows, q);
@@ -62,11 +64,11 @@ int main() {
     for (int rows : {1, 7, 200, 1024}) {
         const In in = make(rows, 5 + rows);
         const std::vector<float> ref = run(in, rows, 0);
-        for (int cols : {2, 4, 8}) {
+        for (int cols : {2, 4, 8, 104}) {
             const std::vector<float> got = run(in, rows, cols);
             size_t diff = 0;
             for (size_t i = 0; i < ref.size(); ++i) diff += std::memcmp(&ref[i], &got[i], 4) != 0;
-            std::printf("rows %4d, %d columns a sub-group: %zu of %zu floats differ from state_reg %s\n", rows, cols, diff,
+            std::printf("rows %4d, %d columns a sub-group (104: 4 by warp_sums): %zu of %zu floats differ from state_reg %s\n", rows, cols, diff,
                         ref.size(), diff ? "FAIL" : "ok");
             fails += diff != 0;
         }
@@ -77,8 +79,9 @@ int main() {
             float *dq = up(in.qkv), *da = up(in.alpha), *db = up(in.beta), *ddt = up(in.dt), *dA = up(in.a),
                   *ds = up(in.st), *dz = up(in.z), *don = up(in.on);
             float* dout = sycl::malloc_device<float>(d_inner * rows, q);
-            for (int cols : {0, 4, 0}) {
-                strata::poly::q4_gdn_cols_force(cols);
+            for (int cols : {0, 4, 104, 4, 104}) {
+                strata::poly::q4_gdn_rs_force(cols == 104 ? 1 : 0);
+                strata::poly::q4_gdn_cols_force(cols == 104 ? 4 : cols);
                 for (int w = 0; w < 2; ++w)
                     strata::poly::gdn_step_sigmoid(dq, da, db, ddt, dA, ds, dz, don, dout, dim, n_head, k_heads, rows, eps, nullptr);
                 q.wait();
@@ -94,5 +97,6 @@ int main() {
         }
     }
     strata::poly::q4_gdn_cols_force(-1);
+    strata::poly::q4_gdn_rs_force(-1);
     return fails ? 1 : 0;
 }

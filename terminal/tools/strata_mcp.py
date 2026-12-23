@@ -150,6 +150,17 @@ FALLBACK_FAMILIES = {
                  "tag": "dsv4-", "engine": "poly", "vision": False, "experimental": True,
                  "models": {"UD-IQ2_XXS": {"about": "2-bit i-quant experts (Unsloth Dynamic), 3-bit and MXFP4 where "
                                                     "they write", "download_gb": 90.9, "ram_gb": 72, "arena_gb": 83.9}}},
+    "qwen3next": {"title": "Qwen3-Next 80B-A3B", "about": "Linux, one NVIDIA card (run on 16 GB), ~51 to 84 GB of RAM beside "
+                                                          "it; a 48 to 85 GB download, no images",
+                  "tag": "qwen3next-80b", "engine": "poly", "vision": False, "experimental": True,
+                  "models": {"Q6_K": {"about": "the whole model at 6 bits, in the two files of a split GGUF",
+                                      "download_gb": 65.53, "ram_gb": 71, "arena_gb": 63.4},
+                             "Q4_K_M": {"about": "4-bit experts, higher bits where they write, in one file; the size "
+                                                 "setup takes when the 6-bit file's RAM does not fit",
+                                        "download_gb": 48.49, "ram_gb": 51, "arena_gb": 46.8},
+                             "Q8_0": {"about": "8-bit throughout, in the three files of a split GGUF: has run on no "
+                                               "machine, wants about 76 to 84 GB of RAM by setup's estimate",
+                                      "download_gb": 84.81, "ram_gb": 84, "arena_gb": 79.8}}},
     "lfm25": {"title": "LFM2.5-24B-A2B", "about": "on the strata-poly engine: one NVIDIA card, Linux or Windows; a "
                                                    "15 GB file, ~20 GB of RAM beside an 8 GB card; four other sizes "
                                                    "too, no images",

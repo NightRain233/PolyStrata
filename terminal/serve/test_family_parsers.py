@@ -39,6 +39,7 @@ MATRIX = {
     "lfm25": ("other", OutputParser, "lfm2"),
     "flint": ("json", JsonOutputParser, "glm"),
     "kolibri": ("json", JsonOutputParser, "function"),
+    "qwen3next": ("json", JsonOutputParser, "function"),
     "qwen36": ("xml", OutputParser, "function"),
     "clover": ("xml", OutputParser, "function"),
     "ornith": ("xml", OutputParser, "function"),

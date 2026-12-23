@@ -82,7 +82,7 @@ By the PC's RAM. Ask the user whether they mainly want it for code, because the 
 `--family swift` (Swift 1.5, a fine-tune that thinks shorter) is the alternative to `qwen`. Without `--model`, setup
 picks the recommended size for the RAM. More: [MODELS.md](MODELS.md).
 
-The other eleven models run on PolyStrata's own engine (strata-poly) and are experimental. Take one only when the user
+The other twelve models run on PolyStrata's own engine (strata-poly) and are experimental. Take one only when the user
 asks for it, and read its guide first. RAM is setup's estimate for the size it takes; leave `--model` out and setup
 takes that size, or a smaller one on a PC with too little RAM for it.
 
@@ -99,6 +99,7 @@ takes that size, or a smaller one on a PC with too little RAM for it.
 | `tiel` | Tiel Coder 35B-A3B: as `qwen36`, about 21 GB of RAM, a 14 to 23 GB download, reads pictures | [tiel.md](models/tiel.md) |
 | `minicpmv` | MiniCPM-V 4.7 35B-A3B: as `qwen36`, about 25 GB of RAM, a 16 to 29 GB download, made to read pictures | [minicpmv.md](models/minicpmv.md) |
 | `kolibri` | Kolibri 1: Windows or Linux, an NVIDIA card of 8 GB or more, about 33 GB of RAM beside an 8 GB card, a 29 to 48 GB download, text only | [kolibri.md](models/kolibri.md) |
+| `qwen3next` | Qwen3-Next 80B-A3B: Linux, one NVIDIA card of 16 GB or more (run on 16 GB), about 43 to 71 GB of RAM beside it; a 48 GB (Q4_K_M) or 66 GB (Q6_K) download, text only; Q8_0's 85 GB runs on no PC yet and installs by name | [BACKENDS.md](BACKENDS.md#qwen3-next-80b-a3b-one-card) |
 
 `--family ornith122` (Ornith 1.5 122B, [ORNITH.md](ORNITH.md)) and `--family qwen36-strata` (Qwen3.6-35B-A3B on the
 Strata project's own engine, UD-Q4_K_XL and up, 32 GB of RAM or more, [QWEN36.md](QWEN36.md)) are also offered.

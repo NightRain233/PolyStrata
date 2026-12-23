@@ -687,6 +687,10 @@ class VisionLazyProbeTests(unittest.TestCase):
                 self.release_calls += 1
                 self.refcount -= 1
 
+            def is_alive(self) -> bool:
+                with self._lock:
+                    return not self._closed and not self.evicted
+
             def close(self):
                 self._closed = True
 
@@ -724,6 +728,10 @@ class VisionLazyProbeTests(unittest.TestCase):
                 self._closed = False
                 self._lock = threading.Lock()
                 self._handle = None
+
+            def is_alive(self) -> bool:
+                with self._lock:
+                    return not self._closed and not self.evicted
 
             def close(self):
                 with self._lock:

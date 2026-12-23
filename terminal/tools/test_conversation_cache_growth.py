@@ -2,13 +2,15 @@
 import copy
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # runnable as tools/test_x.py from the repo root too
+TERMINAL = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(TERMINAL))   # runnable as tools/test_x.py from the repo root too
 
 from tools.conversation_cache_growth import NAMES, SECRET, SETTINGS, STATE_KEYS, verify
 
@@ -64,15 +66,19 @@ class GrowthGate(unittest.TestCase):
     def test_optimized_python_rejects_missing_reuse(self):
         code = ('from tools.test_conversation_cache_growth import fixture,verify; '
                 'r=fixture(); [p.update(reused_kv_bytes=0) for p in r["arms"][1]["parks"]]; verify(r)')
-        run = subprocess.run([sys.executable,'-O','-c',code],capture_output=True,text=True)
+        env = dict(os.environ)
+        env['PYTHONPATH'] = os.pathsep.join(filter(None, [str(TERMINAL), env.get('PYTHONPATH')]))
+        run = subprocess.run([sys.executable, '-O', '-c', code], capture_output=True, text=True,
+                             cwd=TERMINAL, env=env)
         self.assertNotEqual(run.returncode,0)
         self.assertIn('did not reuse KV bytes',run.stderr)
 
     def test_dry_run_leaves_server_and_output_alone(self):
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp)/'absent'
-            run = subprocess.run([sys.executable,'tools/conversation_cache_growth.py','--config','/absent',
-                                  '--engine','/absent','--output',str(output)],capture_output=True,text=True)
+            run = subprocess.run([sys.executable, str(Path(__file__).with_name('conversation_cache_growth.py')),
+                                  '--config', '/absent', '--engine', '/absent', '--output', str(output)],
+                                 capture_output=True, text=True, cwd=TERMINAL)
             self.assertEqual(run.returncode,0,run.stderr)
             self.assertFalse(output.exists())
 

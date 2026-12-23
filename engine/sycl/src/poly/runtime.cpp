@@ -529,6 +529,17 @@ Error event_elapsed_ms(float* ms, Event a, Event b) {
 }
 
 // ---- graphs: the stream's commands recorded into a SYCL command graph
+namespace {
+size_t graph_floor_bytes() {
+    static const size_t b = [] {
+        if (const char* v = std::getenv("STRATA_SYCL_GRAPH_FLOOR_MIB"); v && v[0])
+            return size_t(std::max(0, std::atoi(v))) << 20;
+        return size_t(384) << 20;
+    }();
+    return b;
+}
+}  // namespace
+
 Error begin_capture(Stream s) {
     sycl::queue& q = q_of(s);
     if (!s) return fail(kErrorUnsupported);   // CUDA refuses to capture the legacy default stream too
@@ -577,6 +588,16 @@ Error graph_node_count(Graph g, size_t* n) {
 }
 Error graph_instantiate(GraphExec* x, Graph g) {
     if (!g) return fail(kErrorInvalidValue);
+    if (!integrated()) {
+        // Level Zero / i915 can silently overcommit VRAM during finalize() instead of throwing memory_allocation,
+        // bypassing Engine::instantiate()'s drop_recordings() eviction path and corrupting outputs at 0 MiB free.
+        const size_t floor_b = graph_floor_bytes();
+        if (floor_b > 0) {
+            size_t fr = 0, tot = 0;
+            if (mem_get_info(&fr, &tot) == kSuccess && tot > 0 && fr < floor_b)
+                return fail(kErrorMemoryAllocation);
+        }
+    }
     return guarded([&] { *x = new GraphExecImpl{g->g.finalize()}; });
 }
 Error graph_launch(GraphExec x, Stream s) {
@@ -599,6 +620,8 @@ Error graph_destroy(Graph g) {
     return kSuccess;
 }
 Error graph_exec_destroy(GraphExec x) {
+    if (!x) return kSuccess;
+    if (!integrated()) (void) guarded([] { wait_all(); });
     delete x;
     return kSuccess;
 }

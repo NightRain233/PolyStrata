@@ -34,6 +34,8 @@ in that order instead of the engine dying under a request.
 | The server is killed (`taskkill /F`, `kill -9`, crash) | the engine is in a kill-on-close job object owned by the server: it ends at once | `PR_SET_PDEATHSIG` = SIGKILL, set before the engine starts, from one long-lived thread (the signal is tied to the thread that forks, not the process) | a watcher process holds a pipe to the server; when the server dies the watcher ends the engine after checking its PID and start time |
 | The owner host (`runtime start`) is killed | the job object holding the server tree ends it | the server's owner pipe closes: it gets SIGTERM and a clean stop, SIGKILL after the grace period | same |
 
+For systemd units, set `KillMode=mixed`: systemd's default `KillMode=control-group` sends `SIGTERM` to both the server and `strata-poly` at once, whereas `KillMode=mixed` signals the server first so it can run its graceful `STOP`/`QUIT` drain (`strata-poly` also turns a direct `SIGTERM` into `QUIT` so destructor summaries are still flushed).
+
 `terminal/strata_control/procs.py` is the identity rule behind every "is this still the process I started": PID **and** start time
 **and** command line, checked again at the moment of each signal. A PID alone is never signalled.
 

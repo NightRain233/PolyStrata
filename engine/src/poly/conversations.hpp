@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <functional>
 #include <limits>
@@ -2908,7 +2909,7 @@ public:
                     }
 #if STRATA_POLY_HAVE_DISK_STORE
                     if (has_disk_store && n >= disk_min) {
-                        ok = flush_bound_to_disk_store_locked(s.seq, s.prompt, &s) || ok;
+                        ok = flush_bound_to_disk_store_locked(s.seq, s.prompt, &s, idx) || ok;
                     }
 #endif
                     if (ok) ++out.flushed;
@@ -2928,7 +2929,7 @@ public:
                         }
 #if STRATA_POLY_HAVE_DISK_STORE
                         if (has_disk_store && n >= disk_min) {
-                            ok = flush_bound_to_disk_store_locked(s.seq, s.prompt, &s) || ok;
+                            ok = flush_bound_to_disk_store_locked(s.seq, s.prompt, &s, cur_) || ok;
                         }
 #endif
                         if (ok) ++out.flushed;
@@ -3070,6 +3071,14 @@ public:
         }
 #endif
         return any_ok;
+    }
+
+    /// Mark that shutdown flushing has already been handled (e.g. by `serve()`'s bounded
+    /// `flush_caches()` or an error teardown) so `~Conversations()` skips its best-effort
+    /// active-conversation disk flush.
+    void mark_shutdown_flushed(bool skip = true) {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        skip_shutdown_active_flush_ = skip;
     }
 
 #if STRATA_POLY_HAVE_DISK_STORE
@@ -7478,7 +7487,47 @@ private:
     void shutdown_disk_tier() {
 #if STRATA_POLY_HAVE_DISK_STORE
         if (disk_ && disk_->enabled()) {
-            // Persist any parked RAM slots before shutting down so conversations survive clean restart.
+            // Persist the active conversation (`cur_`) up to its full end or latest checkpoint (#705)
+            // before persisting parked RAM slots so single-session workflows survive clean model unload.
+            // Skip when shutdown was already flushed / exited via an error path, when unwinding an
+            // exception, or when a non-zero batch sequence is currently bound on `e_`.
+            if (!skip_shutdown_active_flush_ && std::uncaught_exceptions() == 0) {
+                if (multi_gpu_enabled()) {
+                    const int orig_seq = active_seq_;
+                    struct RestoreSeq {
+                        Conversations& self;
+                        int orig;
+                        ~RestoreSeq() {
+                            if (self.active_seq_ != orig) {
+                                try { self.bind_seq(orig); } catch (...) {}
+                            }
+                        }
+                    } restore_seq{*this, orig_seq};
+                    for (size_t i = 0; i < slots_.size(); ++i) {
+                        const Slot& s = slots_[i];
+                        if (s.gpu_seq < 0 || s.batch_locked || s.seq.empty()) continue;
+                        try {
+                            bind_seq(s.gpu_seq);
+                            (void) flush_bound_to_disk_store_locked(s.seq, s.prompt, &s, i);
+                        } catch (...) {
+                            // Best-effort during teardown: never throw out of destructor.
+                        }
+                    }
+                } else if (!cur().seq.empty()) {
+                    bool slot0_bound = true;
+                    if constexpr (requires(const E& e) { e.bound(); }) {
+                        const int expect_seq = (cur().gpu_seq >= 0) ? cur().gpu_seq : 0;
+                        slot0_bound = (e_.bound() == expect_seq);
+                    }
+                    if (slot0_bound) {
+                        try {
+                            (void) flush_bound_to_disk_store_locked(cur().seq, cur().prompt, &cur(), cur_);
+                        } catch (...) {
+                            // Best-effort during teardown: never throw out of destructor.
+                        }
+                    }
+                }
+            }
             for (size_t i = 0; i < slots_.size(); ++i) {
                 if (i == cur_ || slots_[i].gpu_seq >= 0 || slots_[i].seq.empty()) continue;
                 spill_slot_to_disk_with_fallback(slots_[i], i, nullptr,
@@ -8125,8 +8174,14 @@ private:
     // `opt_slot = &cur()`, or an idle `--batch` slot `1..batch` with `opt_slot = nullptr`) into
     // the `.bcs` DiskConversationStore without mutating live VRAM or `cur_`.
     bool flush_bound_to_disk_store_locked(const std::vector<int32_t>& tokens, int64_t prompt_tokens,
-                                          const Slot* opt_slot) {
+                                          const Slot* opt_slot, size_t opt_slot_idx = SIZE_MAX) {
         if (!disk_ || !disk_->enabled()) return false;
+        if (opt_slot != nullptr) {
+            if constexpr (requires(const E& e) { e.bound(); }) {
+                const int expect_seq = (opt_slot->gpu_seq >= 0) ? opt_slot->gpu_seq : 0;
+                if (e_.bound() != expect_seq) return false;
+            }
+        }
         const size_t rb = e_.row_bytes(), sb = e_.state_bytes();
         if (rb == 0 || sb == 0) return false;
         const int64_t n = (int64_t) tokens.size();
@@ -8158,7 +8213,7 @@ private:
         // If every row [0..end) and checkpoint at `end` are already in RAM, flush purely from RAM
         // without touching `e_` (safe even when `e_.pos() < end`).
         if (opt_slot != nullptr && !need_live_end_state && rows_cover_from_zero(*opt_slot, end)) {
-            return flush_ram_slot_to_disk_store_locked(*opt_slot, cur_);
+            return flush_ram_slot_to_disk_store_locked(*opt_slot, (opt_slot_idx != SIZE_MAX) ? opt_slot_idx : cur_);
         }
 
         // Any path below may call `e_.save_rows()` up to `end`; strictly reject stale/truncated VRAM!
@@ -8477,6 +8532,7 @@ private:
     bool cur_fresh_ = false;                // true only when the latest resume() created a fresh cur_ slot
     bool ephemeral_guard_ = false;          // true during resume(..., /*ephemeral=*/true)
     bool ephemeral_refused_ = false;        // set when ephemeral_guard_ refuses an eviction/drop/spill
+    bool skip_shutdown_active_flush_ = false; // true after bounded serve() flush or error teardown
     uint64_t clock_ = 0;
     uint64_t next_lineage_ = 0;
     size_t evictions_ = 0;

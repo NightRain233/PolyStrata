@@ -43,6 +43,7 @@ struct QsaSegSlot;
 class Qwen4 final : public Engine {
     friend struct DraftHeadTestAccess;
     friend struct PleGlobalPrefetchTestAccess;
+    friend struct Qwen4RaceTestAccess;
     friend struct Qwen4RoVerifyTestAccess;
     friend struct MultiSeqBindTestAccess;
 #if defined(STRATA_GPU_METAL)
@@ -73,6 +74,8 @@ public:
     static bool cuda_idx_pool_fp16_enabled() noexcept;
     static void cuda_idx_pool_fp16_override(int mode) noexcept;
 #endif
+    PleTableStats ple_table_stats() const override;
+    HostKvCacheStats host_kv_cache_stats(bool allow_sync = true) override;
 
 protected:
     using Engine::draft_rows;
@@ -162,6 +165,8 @@ protected:
     void on_co_read_done() override;
     void on_co_read_abort() override;
     void on_end_read() override;
+    void on_state_saved(const uint8_t* state, size_t bytes, int64_t pos) override;
+    void on_state_loaded(const uint8_t* state, size_t bytes, int64_t pos) override;
 #if defined(STRATA_GPU_METAL)
     size_t metal_end_read_scratch_bytes() const noexcept override;
     void release_metal_end_read_scratch() override;
@@ -251,8 +256,9 @@ protected:
         if (bell_) return false;
         if (whole_rec_ && (bells_on_ || ((full_graph_enabled() || mtp_chain_rec_) && !bell_))) return false;
 #if !defined(STRATA_GPU_SYCL)
-        if (all_card_routed_ && all_cached() && !split_ && !opt_.dump && !ecard_ && !in_read_ &&
-            d_slots_ != nullptr && card_routes() && n * n_used_ <= card_rows())
+        if (all_card_routed_ && all_cached() && !split_ && !opt_.dump && !ecard_ && !in_read_ && !block_pass_ &&
+            d_slots_ != nullptr && card_routes() && n < moe_stage_min_rows() &&
+            n * n_used_ <= card_rows())
             return false;
 #else
         (void) n;
@@ -357,6 +363,15 @@ protected:
     bool route_card(int il, int n, int32_t* ids, float* w) override;
     size_t direct_file_bytes() const override { return (ple_direct_ ? ple_table_bytes_ : 0) + gg_shadowed_ple_bytes_; }
     size_t extra_file_bytes() const override { return ple_gg_bytes_; }
+    uint64_t subsystem_vram_bytes() const override {
+        uint64_t total = 0;
+        for (const auto& p : basinkvs_) {
+            if (p) total = vram_saturating_add(total, p->vram_bytes());
+        }
+        if (df2_) total = vram_saturating_add(total, df2_->vram_bytes());
+        if (dmtp_) total = vram_saturating_add(total, dmtp_->vram_bytes());
+        return total;
+    }
     bool moe_sum_later(int n) const override {
 #if defined(STRATA_GPU_METAL)
         return q4_metal_fused_epilogue_enabled() && opt_.metal_optimize && all_layers_moe_combine_ok_ &&
@@ -757,6 +772,8 @@ private:
                     bool whole, float* out, float* ml_out, bool fd);
     void start_kv_stage_dma(const CacheSlot& S, int buf, int64_t row0, int m, bool wait_store = false);
     void sync_hot_ring(int64_t pos);
+    /// Zeroes stale K/V rows and indexer blocks at/above `pos` after restore_extra_only() (cold restore only).
+    int clear_stale_kv_at_restore(int64_t pos);  // 0, or the cudaError_t that failed
     void turn_of(int64_t row, int32_t* thw) const;
     const int32_t* turns(int64_t pos, int n, int64_t* first);
     const int32_t* block_turns(int64_t pos, int n, int idx_block);
@@ -837,6 +854,8 @@ private:
     int n_gdn_ = 0, n_attn_ = 0, n_qsa_ = 0;
     int n_gdn_slots_ = 0, n_attn_slots_ = 0, n_qsa_slots_ = 0;
     size_t kv_rs_ = 0;
+    int8_t* kv_codes_slab_ = nullptr;    ///< the Q8_0 ring==0 slab of all layers' codes (kv_rs_ bytes a row)
+    uint16_t* kv_scales_slab_ = nullptr; ///< its matching scales slab
     size_t extra_bytes_ = 0;
     size_t ple_extra_off_ = 0;
     size_t ple_logical_off_ = 0;
@@ -906,6 +925,9 @@ private:
     float* h_ple_emb_ = nullptr;   ///< pinned [rows_, ple_dim_]
     void* ple_stream_ = nullptr;
     void* ev_ple_ = nullptr;
+    void* ev_ple_used_ = nullptr;   ///< #573: recorded on st_ after ple_emb_/d_ple_ctx_ read; waited on by ple_stream_ before overwrite
+    bool ple_used_recorded_ = false;
+    bool ple_graph_used_ = false;
     int ple_prepared_rows_ = 0;
     bool ple_inflight_ = false;
     bool ple_wait_needed_ = false;
@@ -1096,6 +1118,8 @@ private:
     float* basin_qsa_probe_q_ = nullptr;       ///< [8, idx_heads_, idx_dim_] opt-in QSA-sparse BasinKV prefill probes
     float* basin_qsa_probe_scores_ = nullptr;  ///< [8, max_qsa_blocks] opt-in QSA-sparse BasinKV prefill scores
     int32_t* basin_qsa_sel_blks_ = nullptr;    ///< [basin_stage_rows_ / block_size] selected past block IDs (device)
+    int32_t* h_basin_qsa_sel_blks_ = nullptr;  ///< pinned staging buffer for basin_qsa_sel_blks_ H2D (#573)
+    int basin_qsa_sel_blks_cap_ = 0;
     int basin_qsa_max_blocks_ = 0;
 
     // Optional external DFlash2 speculative block drafter (--draft-model / --dflash2)
@@ -1403,6 +1427,19 @@ private:
     float* d_batch_df2_step_taps_ = nullptr;
     std::vector<int64_t> df2_slot_synced_pos_;
     std::vector<int64_t> df2_slot_warm_tokens_;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    struct Df2RingSnap {
+        uint64_t key = 0;
+        int64_t pos = -1;
+        int64_t warm_tokens = 0;
+        int32_t epoch = 1;
+        uint64_t stamp = 0;
+        std::vector<uint8_t> buf;
+    };
+    static constexpr size_t kDf2RingCacheMax = 4;
+    std::vector<Df2RingSnap> df2_ring_cache_;
+    uint64_t df2_ring_cache_clock_ = 0;
+#endif
 };
 
 }  // namespace strata::poly

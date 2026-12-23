@@ -13,7 +13,7 @@ Qwen3.8-Flash-Next, Hy4-Flash, GLM 5.3 Flash, DeepSeek V4 Flash, LFM2.5, Flint, 
 <sub>8 GB 카드 탑재 노트북에서 Qwen3.6-35B-A3B UD-Q3_K_M으로 실행한 Claude Code 실시간 데모: 작은 프로그램에 <code>--json</code> 옵션을 추가하고 테스트를 작성해 실행합니다. 서버는 시작할 때 Claude Code의 시스템 프롬프트를 미리 읽어 두었습니다(<code>"warm_start": true</code>).</sub></p>
 
 <p align="center"><img src="docs/media/linger-inkling-3d.gif" width="820" alt="PolyStrata 위에서 Linger가 3D 마을을 작성하는 모습"><br>
-<sub>PolyStrata 위에서 동작하는 <a href="https://github.com/simplexai-labs/linger">Linger</a>: 8 GB 카드 탑재 노트북에서 Inkling 2 Mini UD-Q3_K_XL이 초당 약 33토큰 속도로 three.js 기반 로우 폴리 마을을 three.js 파일 하나에 작성하고, Linger가 바로 열어 줍니다.</sub></p>
+<sub>PolyStrata 위에서 동작하는 <a href="https://github.com/simplexai-labs/linger">Linger</a>: 8 GB 카드 탑재 노트북에서 Inkling 2 Mini UD-Q3_K_XL이 초당 약 33토큰 속도로 로우 폴리 마을을 three.js 파일 하나에 작성하고, Linger가 바로 열어 줍니다.</sub></p>
 
 PolyStrata는 보통 서버가 필요한 대형 AI 모델을 일반 PC에서 실행합니다. 대화하고, 코드를 작성하며,
 앱이나 코딩 에이전트와 함께 동작합니다. 모든 데이터는 PC 밖으로 나가지 않습니다.
@@ -109,7 +109,7 @@ PolyStrata 자체 엔진으로 동작하는 13개 모델은 내장 벤치마크�
 
 0.1.45-poly.7부터 13개 모델의 엔진은 그래픽카드에 이미 올라간 모델 파일 부분을 RAM에 중복 보관하지 않아 RAM 사용량이 줄었습니다. 노트북에서 32,000토큰 프롬프트 후 Qwen3.6-35B-A3B의 RAM 점유량은 0.1.45-poly.6에서 17.9 GiB였으나 지금은 13.1 GiB이며 답변 속도도 그대로입니다. Linux에서는 17.8 GiB에서 12.6 GiB로 줄었습니다.
 
-더 적게 사용하려면 `strata-<model>.json`([파일 위치](docs/INSTALL.md#where-things-are-stored))의 `"args"` 목록에 `"--ram-experts-mib", "6144"`를 추가하고 재시작하세요. 그러면 엔진은 답변을 생성하는 동안에도 VRAM 밖에 남는 expert용으로 지정된 MiB만큼만 RAM을 점유하고 시작 로그에 이를 표시합니다. 나머지는 시스템 파일 캐시에 남아 다른 프로그램이 해당 메모리를 회수해 쓸 수 있으며, 토큰이 필요할 때만 다시 읽어 옵니다. 여유 RAM에 expert가 전부 들어갈 때는 작성 속도가 다소 느려지므로 기본값이 꺼짐이며(계속 개선 중), 들어가지 않을 때는 엔진이 자동으로 켭니다(아래 설명 참고). 노트북(RTX 4070 Laptop 8 GB, 32 GB RAM, Windows 11), Qwen3.6-35B-A3B UD-Q3_K_M 기준:
+더 적게 사용하려면 `strata-<model>.json`([파일 위치](docs/INSTALL.md#where-things-are-stored))의 `"args"` 목록에 `"--ram-experts-mib", "6144"`를 추가하고 재시작하세요. 그러면 엔진은 답변을 생성하는 동안에도 VRAM 밖에 남는 expert용으로 지정된 MiB만큼만 RAM을 점유하고 시작 로그에 이를 표시합니다. 나머지는 시스템 파일 캐시에 남아 다른 프로그램이 해당 메모리를 회수해 쓸 수 있으며, 토큰을 처리할 때 필요한 expert만 다시 읽어 옵니다. 여유 RAM에 expert가 전부 들어갈 때는 작성 속도가 다소 느려지므로 기본값이 꺼짐이며(계속 개선 중), 들어가지 않을 때는 엔진이 자동으로 켭니다(아래 설명 참고). 노트북(RTX 4070 Laptop 8 GB, 32 GB RAM, Windows 11), Qwen3.6-35B-A3B UD-Q3_K_M 기준:
 
 | | 기본값 | `--ram-experts-mib 6144` |
 | --- | ---: | ---: |
@@ -123,7 +123,7 @@ PolyStrata 자체 엔진으로 동작하는 13개 모델은 내장 벤치마크�
 
 이 측정 당시에는 다른 프로그램이 카드의 VRAM 일부를 점유하고 있어 두 열 모두 카드가 비어 있을 때보다 느렸습니다. 다른 두 번의 실행에서는 32K 프롬프트 후 6~8%, 이어진 대화에서 8~10% 느렸습니다. Linux(약 8 GB로 제한한 RTX PRO 6000)에서는 기본 12.3~14.3 GiB에서 7.0~7.7 GiB로 줄었고 작성 속도는 7~14% 느려졌습니다. 릴리스 검증과 같이 expert 캐시를 고정한 상태에서는 토큰 단위까지 동일한 답변을 생성합니다.
 
-VRAM 밖에 남은 expert가 여유 RAM에 다 들어가지 않으면, 엔진은 여유 RAM에서 4 GiB를 뺀 용량만큼을 예산으로 잡아 가장 자주 쓰이는 expert만 RAM에 유지하고 나머지는 토큰에 필요할 때 SSD에서 읽어 옵니다(시작 시 안내 출력). 이전에는 전부를 매핑해 시스템이 페이지 폴트 단위로 다시 읽어야 했습니다. 컨테이너 메모리 제한도 함께 계산에 반영합니다. Linux에서 약 8 GB로 제한한 RTX PRO 6000을 대상으로 측정했습니다. 16 GB PC에서 엔진에 남는 수준인 12 GB와 10 GB RAM 제한을 걸고, 매 시작 시 파일 캐시를 비운 상태에서의 Qwen3.6-35B-A3B UD-Q3_K_M 속도입니다(첫 짧은 대화 / 24,000토큰 프롬프트 후 / 이어진 짧은 대화, 토큰/초):
+VRAM 밖에 남은 expert가 여유 RAM에 다 들어가지 않으면, 엔진은 여유 RAM에서 4 GiB를 뺀 용량만큼을 예산으로 잡아 가장 자주 쓰이는 expert만 RAM에 유지하고 나머지는 토큰을 처리할 때 필요한 것만 SSD에서 읽어 옵니다(시작 시 안내 출력). 이전에는 전부를 매핑해 시스템이 페이지 폴트 단위로 다시 읽어야 했습니다. 컨테이너 메모리 제한도 함께 계산에 반영합니다. Linux에서 약 8 GB로 제한한 RTX PRO 6000을 대상으로 측정했습니다. 16 GB PC에서 엔진에 남는 수준인 12 GB와 10 GB RAM 제한을 걸고, 매 시작 시 파일 캐시를 비운 상태에서의 Qwen3.6-35B-A3B UD-Q3_K_M 속도입니다(첫 짧은 대화 / 24,000토큰 프롬프트 후 / 이어진 짧은 대화, 토큰/초):
 
 | 엔진용 RAM | 전체 매핑(이전) | 현재 예산 방식 |
 | --- | ---: | ---: |
@@ -132,7 +132,7 @@ VRAM 밖에 남은 expert가 여유 RAM에 다 들어가지 않으면, 엔진은
 
 제한이 없을 때 같은 머신은 63 / 169 / 203을 기록합니다. Windows에서는 측정하지 않았지만 같은 코드가 동작합니다. `"--ram-experts-mib", "-1"`을 주면 예전처럼 전체를 매핑합니다.
 
-반대로 `"--lock-experts"`를 추가하면 VRAM 밖의 expert를 RAM에 잠금 유지해 OS가 다른 프로그램에 메모리를 넘겨 나중에 SSD에서 다시 읽지 않도록 합니다. NVIDIA 단일 카드에서는 로드 시 시스템이 페이지아웃하지 않고 `ulimit -l` 제한도 받지 않는 고정(pinned) 메모리에 복사하며, 이후 VRAM에서 내려온 expert는 요청 사이에 모델 파일에서 복사해 넣습니다. 이러한 복사본을 만들지 않는 경우(AMD 카드, Mac, 다중 카드 레이어 분할, 여유 RAM 부족)에는 대신 모델 파일의 페이지를 잠그며, Linux에서는 `ulimit -l` 한도에서 멈추고 시작 줄에 해당 한도와 상향 방법이 출력됩니다.
+반대로 `"--lock-experts"`를 추가하면 VRAM 밖의 expert를 RAM에 잠가 두어, OS가 메모리를 다른 프로그램에 넘겨 엔진이 나중에 SSD에서 다시 읽는 일을 막습니다. NVIDIA 단일 카드에서는 로드 시 시스템이 페이지아웃하지 않고 `ulimit -l` 제한도 받지 않는 고정(pinned) 메모리에 복사하며, 이후 VRAM에서 내려온 expert는 요청 사이에 모델 파일에서 복사해 넣습니다. 이러한 복사본을 만들지 않는 경우(AMD 카드, Mac, 다중 카드 레이어 분할, 여유 RAM 부족)에는 대신 모델 파일의 페이지를 잠그며, Linux에서는 `ulimit -l` 한도에서 멈추고 엔진 시작 로그에 해당 한도와 상향 방법이 출력됩니다.
 
 프롬프트 읽기에 필요한 VRAM도 350~400 MiB 줄었습니다. 줄어든 만큼을 expert 캐시가 더 활용하거나(Qwen3.6은 VRAM 내 expert 수가 2,444개에서 2,712개로 증가) `--vram-reserve-mib`로 다른 프로그램에 남겨 둘 수 있습니다.
 동작 원리와 측정 방법: [docs/BACKENDS.md](docs/BACKENDS.md#less-of-the-pcs-ram-and-vram).
@@ -157,7 +157,7 @@ VRAM 밖에 남은 expert가 여유 RAM에 다 들어가지 않으면, 엔진은
 | [Inkling 2 Mini](docs/models/inkling.md) (실험적) | NVIDIA, 8 GB 이상; RTX 4090 D 및 RTX 4070 Laptop(8 GB, UD-Q3_K_XL)에서 실행 확인 | 8 GB 카드에서 UD-Q4_K_XL 기준 약 21 GB(설치 프로그램 추정치) | 9~18 GB | Windows, Linux, Mac (베타) |
 | [Hy4-Flash](https://github.com/Niko1221/Strata/releases/tag/v0.2.18) ([Strata](https://github.com/Niko1221/Strata) 프로젝트의 엔진) | NVIDIA V100~RTX 50, 8 GB 이상; AMD RX 6000~9000 및 Strix Halo; Intel Arc | SQ-64는 64 GB 이상, SQ-96은 96 GB, SQ-128은 128 GB | 130~181 GB (SSD) | Windows, Linux, Mac |
 
-RAM 수치는 설치 프로그램의 추정치이며 그래픽카드가 클수록 적게 듭니다. 나머지는 모두 설치 프로그램이 처리합니다. Windows에서는 미리 빌드된 엔진을 다운로드하며, AVX2가 없는 CPU, AMD 카드용 PolyStrata 자체 모델, 또는 최신 릴리스보다 새 엔진이 포함된 경우에만 PC에서 직접 컴파일합니다(필요한 도구가 없으면 설치 여부를 묻습니다). 2장 또는 3장의 카드로 모델 하나를 나누어 실행할 수도 있습니다([멀티 GPU](docs/MULTI_GPU.md)). 구형 그래픽카드, Intel Arc, Apple Silicon Mac(Qwen3.8-Flash-Next, 그리고 베타로 Qwen3.6·LFM2.5·Inkling 2 Mini 지원), Strix Halo, AVX2 미지원 구형 CPU 안내는 [전체 지원 목록](docs/INSTALL.md#what-you-need)에서 확인하세요. 각 모델의 상세 카드·RAM·크기 조건은 모델별 페이지에 정리되어 있습니다.
+RAM 수치는 설치 프로그램의 추정치이며 그래픽카드가 클수록 적게 듭니다. 나머지는 모두 설치 프로그램이 처리합니다. Windows에서는 미리 빌드된 엔진을 다운로드하며, AVX2가 없는 CPU, AMD 카드에서 PolyStrata 자체 모델을 실행할 때, 또는 받은 사본의 엔진 코드가 최신 릴리스보다 새로울 때만 PC에서 직접 컴파일합니다(필요한 도구가 없으면 설치 여부를 묻습니다). 2장 또는 3장의 카드로 모델 하나를 나누어 실행할 수도 있습니다([멀티 GPU](docs/MULTI_GPU.md)). 구형 그래픽카드, Intel Arc, Apple Silicon Mac(Qwen3.8-Flash-Next, 그리고 베타로 Qwen3.6·LFM2.5·Inkling 2 Mini 지원), Strix Halo, AVX2 미지원 구형 CPU 안내는 [전체 지원 목록](docs/INSTALL.md#what-you-need)에서 확인하세요. 각 모델의 상세 카드·RAM·크기 조건은 모델별 페이지에 정리되어 있습니다.
 
 Qwen3.6, Clover, Ornith 1.5, Gemma 4, Tiel Coder, MiniCPM-V 각각의 요구 사양과 검증 방식: [docs/BACKENDS.md](docs/BACKENDS.md#install).
 
@@ -178,7 +178,7 @@ AI가 그래픽카드, RAM, 디스크를 확인해 알맞은 모델을 골라 �
 [PolyStrata 다운로드](https://github.com/simplexai-labs/PolyStrata/archive/refs/heads/main.zip) 후 압축을 풀거나 `git clone`으로 받으세요.
 **Windows:** **`START-HERE.bat`**를 더블클릭하세요. **Linux:** PolyStrata 폴더에서 **`./setup.sh`**를 실행하세요.
 
-**Mac (Apple Silicon, M1~M5, macOS 15 이상):** 터미널에서 한 번만 Apple Command Line Tools를 설치하세요(`xcode-select --install`, Xcode 전체는 필요하지 않습니다). 그런 다음 PolyStrata 폴더에서 터미널을 열고 **`./setup.sh`**를 실행하세요. Mac용 엔진을 로컬에서 빌드하고(약 7분) 동일한 질문 몇 가지를 거친 뒤 모델을 받아 실행합니다. 다음부터는 `./setup.sh`가 바로 시작됩니다. Mac에 맞는 크기와 속도 정보: [docs/MAC.md](docs/MAC.md). 기본값으로는 Qwen3.8-Flash-Next를 설정합니다. `./setup.sh --family qwen36` 또는 `--family lfm25`를 실행하면 `strata-poly` Metal 엔진용 Qwen3.6 또는 LFM2.5(베타)를 설정합니다. M5 Ultra에서 Qwen3.6 UD-Q2_K_XL은 짧은 대화에서 초당 134토큰을 작성했고 3,768토큰 프롬프트를 초당 2,978토큰으로 읽었습니다. `--family inkling`으로 Inkling 2 Mini도 같은 방식으로 설정할 수 있으며, M5 Ultra에서 UD-Q3_K_XL이 짧은 대화 105 tokens/s, 32,768토큰 프롬프트 읽기 2,442 tokens/s, 이후 답변 107 tokens/s를 기록했습니다(이미지는 CPU에서 처리). 설치 프로그램은 Mac용 GLM, DeepSeek, Ornith, Gemma 4, Tiel Coder, MiniCPM-V 메뉴도 제공하지만 실제 가중치로 실행 검증되지는 않았습니다. Kolibri, Flint, Clover는 NVIDIA 또는 AMD 카드가 필요합니다.
+**Mac (Apple Silicon, M1~M5, macOS 15 이상):** 터미널에서 한 번만 Apple Command Line Tools를 설치하세요(`xcode-select --install`, Xcode 전체는 필요하지 않습니다). 그런 다음 PolyStrata 폴더에서 터미널을 열고 **`./setup.sh`**를 실행하세요. Mac용 엔진을 로컬에서 빌드하고(약 7분) 동일한 질문 몇 가지를 거친 뒤 모델을 받아 실행합니다. 다음부터는 `./setup.sh`를 실행하면 모델이 바로 시작됩니다. Mac에 맞는 크기와 속도 정보: [docs/MAC.md](docs/MAC.md). 기본값으로는 Qwen3.8-Flash-Next를 설정합니다. `./setup.sh --family qwen36` 또는 `--family lfm25`를 실행하면 `strata-poly` Metal 엔진용 Qwen3.6 또는 LFM2.5(베타)를 설정합니다. M5 Ultra에서 Qwen3.6 UD-Q2_K_XL은 짧은 대화 작성 134 tokens/s, 3,768토큰 프롬프트 읽기 2,978 tokens/s를 기록했습니다. `--family inkling`으로 Inkling 2 Mini도 같은 방식으로 설정할 수 있으며, M5 Ultra에서 UD-Q3_K_XL이 짧은 대화 105 tokens/s, 32,768토큰 프롬프트 읽기 2,442 tokens/s, 이후 답변 107 tokens/s를 기록했습니다(이미지는 CPU에서 처리). 설치 프로그램은 Mac용 GLM, DeepSeek, Ornith, Gemma 4, Tiel Coder, MiniCPM-V 메뉴도 제공하지만 실제 가중치로 실행 검증되지는 않았습니다. Kolibri, Flint, Clover는 NVIDIA 또는 AMD 카드가 필요합니다.
 
 설치 프로그램이 그래픽카드를 감지하고 알맞은 엔진을 구성한 뒤 몇 가지를 묻습니다:
 
@@ -192,12 +192,12 @@ AI가 그래픽카드, RAM, 디스크를 확인해 알맞은 모델을 골라 �
 설치 프로그램 목록에는 14개 모델이 모두 들어 있습니다. `./setup.sh --family glm`, `deepseek`, `lfm25`, `flint`, `qwen36`, `clover`, `ornith`,
 `gemma4`, `tiel`, `minicpmv`, `kolibri`, `groot`, `inkling`처럼 지정하면 해당 모델 설정으로 바로 진입합니다([질문 항목 및 설정 파일 생성 설명](docs/GLM.md#install)).
 
-> **모델이 처음 시작되는 동안 1~3분간 PC가 느려지거나 응답하지 않을 수 있습니다**(최초 실행 시 가장 깁니다).
+> **모델이 시작되는 동안 1~3분간 PC가 느려지거나 응답하지 않을 수 있습니다**(최초 실행 시 가장 깁니다).
 > PolyStrata가 RAM에 35~55 GB를 불러와 일부를 그래픽카드용으로 잠그기 때문이며 정상 동작입니다. 창을 닫지 말고
 > 기다리세요. 진행 중인 작업은 창에 계속 표시됩니다.
 
 **다음에 다시 실행할 때**는 `START-HERE.bat`(또는 `./setup.sh`)만 다시 실행하면 됩니다. 중복 다운로드 없이 곧바로 시작됩니다. 모델을 종료하려면 실행 창을 닫으세요. `UPDATE.bat`(`./setup.sh --update`)는 모델을 시작하지 않고 PolyStrata만 업데이트합니다.
-0.1.45-poly.10 이전 버전에서 넘어오는 경우 설정 스크립트가 `terminal/` 안으로 이동했습니다([변경 사항 안내](docs/INSTALL.md#coming-from-0145-poly10-or-older)).
+0.1.45-poly.10 이하 버전에서 업데이트하는 경우 설치 프로그램과 설정·엔진 파일들이 `terminal/` 안으로 이동했습니다([변경 사항 안내](docs/INSTALL.md#coming-from-0145-poly10-or-older)).
 업데이트, 다중 카드, 파일 저장 경로 및 모든 옵션 설명: [docs/INSTALL.md](docs/INSTALL.md).
 
 **내 PC에서 얼마나 빠른지 측정해 보려면** `tools/BENCH.bat`(`tools/bench.sh`)를 실행하세요. 약 5~10분 동안 현재 설정으로 짧은 대화, 4K/16K 프롬프트, 에이전트 스타일 세션을 측정하고 공유 가능한 보고서를 작성합니다([방법](docs/COMMUNITY_BENCHMARKS.md#run-the-benchmark)).
@@ -278,7 +278,7 @@ AI가 그래픽카드, RAM, 디스크를 확인해 알맞은 모델을 골라 �
 
 ## 어떻게 동작하나요?
 
-이와 같은 대형 모델은 보통 수백 기가바이트의 그래픽 메모리를 갖춘 서버에서 실행합니다. 일반 PC 그래픽카드는 8~32 GB입니다. PolyStrata는 **PC 전체 자원으로 작업을 나누어** 모델이 실행되도록 합니다. 주방에 비유하면 자주 쓰는 도구는 조리대에 올려 두고 나머지는 식료품 저장실에 보관하는 것과 같습니다.
+이와 같은 대형 모델은 보통 수백 기가바이트의 그래픽 메모리를 갖춘 서버에서 실행합니다. 일반 PC 그래픽카드는 8~32 GB입니다. PolyStrata는 **PC 전체 자원으로 작업을 나누어** 모델이 실행되도록 합니다. 주방에 비유하면 늘 쓰는 재료와 도구는 조리대 위에 두고 나머지는 찬장(팬트리)에 보관하는 것과 같습니다.
 
 모델별 도식과 동작 원리: [docs/HOW_IT_WORKS_MODELS.md](docs/HOW_IT_WORKS_MODELS.md).
 

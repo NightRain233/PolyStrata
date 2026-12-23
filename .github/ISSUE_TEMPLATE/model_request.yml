@@ -1,6 +1,6 @@
 name: Model request
 description: Ask for a model PolyStrata does not run yet
-title: "[Model]: "
+title: "[Model] "
 labels: ["enhancement"]
 body:
   - type: markdown

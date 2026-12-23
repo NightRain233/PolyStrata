@@ -120,7 +120,7 @@ public:
         tensors_.push_back({name, std::move(dims), ggml_type, std::move(raw)});
     }
 
-    void write(const fs::path& path) const {
+    void write(const fs::path& path, bool pad_4d = false) const {
         std::vector<uint8_t> hdr;
         hdr.insert(hdr.end(), {'G', 'G', 'U', 'F'});
         put_u32(hdr, 3u);
@@ -134,8 +134,10 @@ public:
         uint64_t off = 0;
         for (const auto& t : tensors_) {
             put_str(hdr, t.name);
-            put_u32(hdr, (uint32_t) t.dims.size());
+            const uint32_t out_dims = (pad_4d && t.dims.size() < 4u) ? 4u : (uint32_t) t.dims.size();
+            put_u32(hdr, out_dims);
             for (uint64_t d : t.dims) put_u64(hdr, d);
+            for (size_t d = t.dims.size(); d < (size_t) out_dims; ++d) put_u64(hdr, 1u);
             put_u32(hdr, t.type);
             put_u64(hdr, off);
             off += align32((uint64_t) t.data.size());
@@ -194,7 +196,7 @@ private:
     }
 };
 
-inline void write_synthetic_inkling2_nonzero_iq3s(const fs::path& model_path) {
+inline void write_synthetic_inkling2_nonzero_iq3s(const fs::path& model_path, bool pad_4d = false) {
     constexpr uint32_t kLayers = 3, kEmbd = 256, kVocab = 64, kFfExp = 256;
     constexpr uint32_t kExp = 8, kUsed = 4, kHead = 8, kKv = 4, kDim = 128, kRel = 16;
     constexpr uint32_t kTaps = 4, kWin = 16, kRank = 32;
@@ -305,7 +307,7 @@ inline void write_synthetic_inkling2_nonzero_iq3s(const fs::path& model_path) {
                                   bseed + 50u);
         m.add_quant_tensor_seeded(p + "ffn_down_exps.weight", 20u, 32u, 18u, {kFfExp, kEmbd, kExp}, bseed + 60u);
     }
-    m.write(model_path);
+    m.write(model_path, pad_4d);
 }
 
 struct ScopedEnv {

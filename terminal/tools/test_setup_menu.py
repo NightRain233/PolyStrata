@@ -22,7 +22,8 @@ import setup  # noqa: E402
 class FamilyOrder(unittest.TestCase):
     def test_the_menu_order_on_nvidia(self):
         fams = setup.menu_families(False) + list(setup.OWN_PATH_FAMILIES)
-        self.assertEqual(fams, ["qwen", "swift", "coder", "unsloth", "gyro", "nvfp4", "glm", "deepseek", "lfm25", "inkling",
+        self.assertEqual(fams, ["qwen", "swift", "coder", "unsloth", "gyro", "nvfp4", "glm", "deepseek", "qwen3next",
+                                "lfm25", "inkling",
                                 "flint", "kolibri", "groot", "qwen36", "clover", "ornith", "gemma4", "tiel", "minicpmv",
                                 "ornith122", "qwen36-strata"])
 
@@ -33,7 +34,8 @@ class FamilyOrder(unittest.TestCase):
     def test_nvfp4_is_not_listed_on_amd_and_intel(self):
         fams = setup.menu_families(True)
         self.assertNotIn("nvfp4", fams)
-        self.assertEqual(fams, ["qwen", "swift", "coder", "unsloth", "gyro", "glm", "deepseek", "lfm25", "inkling", "flint",
+        self.assertEqual(fams, ["qwen", "swift", "coder", "unsloth", "gyro", "glm", "deepseek", "qwen3next", "lfm25",
+                                "inkling", "flint",
                                 "kolibri", "groot", "qwen36", "clover", "ornith", "gemma4", "tiel", "minicpmv", "ornith122"])
         self.assertIn("nvfp4", setup.FAMILIES)             # --family nvfp4 still exists, and says why not
 

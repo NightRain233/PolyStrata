@@ -279,5 +279,38 @@ class KvWhole(unittest.TestCase):
         self.assertNotIn("--kv-whole", cfg["args"])
 
 
+class StartHereLauncher(unittest.TestCase):
+    """START-HERE.bat preserves setup.py's exit code after pause in both :bundled and :run."""
+
+    def test_start_here_bat_exit_code_preservation_structure(self):
+        import re
+
+        bat = (ROOT.parent / "START-HERE.bat").read_bytes().decode("utf-8")
+        bundled_idx = bat.lower().index(":bundled")
+        self.assertNotIn("enabledelayedexpansion", bat[:bundled_idx].lower())
+        lines = bat.replace("\r\n", "\n").splitlines()
+        for label in (":bundled", ":run"):
+            with self.subTest(label=label):
+                start = next(i for i, ln in enumerate(lines) if ln.strip().lower() == label) + 1
+                end = next(
+                    (i for i in range(start, len(lines)) if lines[i].strip().startswith(":") and not lines[i].strip().startswith("::")),
+                    len(lines),
+                )
+                section = "\n".join(lines[start:end])
+                self.assertIn("if errorlevel 1 (", section.lower())
+                self.assertRegex(section, r'(?i)call\s+set\s+"_STRATA_RC=%%ERRORLEVEL%%"')
+                pause_match = re.search(r"(?im)^\s*pause\s*$", section)
+                self.assertIsNotNone(pause_match)
+                self.assertNotIn("enabledelayedexpansion", section[:pause_match.end()].lower())
+                self.assertRegex(section[pause_match.end():], r"(?im)^\s*setlocal\s+EnableDelayedExpansion\s*$")
+                self.assertRegex(section[pause_match.end():], r"(?im)^\s*exit\s+/b\s+!_STRATA_RC!\s*$")
+                else_match = re.search(r"(?im)^\s*\)\s*else\s*\(\s*$", section)
+                self.assertIsNotNone(else_match)
+                exit_zero = re.search(r"(?im)^\s*exit\s+/b\s+0\s*$", section[else_match.end():])
+                self.assertIsNotNone(exit_zero)
+                self.assertIsNone(re.search(r"(?im)^\s*exit\s+/b\b", section[else_match.end() + exit_zero.end():]))
+                self.assertIsNone(re.search(r"(?i)exit\s+/b\s+%errorlevel%", section))
+
+
 if __name__ == "__main__":
     unittest.main()

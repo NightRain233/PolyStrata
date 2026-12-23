@@ -2,6 +2,7 @@
 #include "mmq.hpp"
 #include "runtime.hpp"
 #include "strata/poly/kernels.hpp"
+#include "temp_mmap_buf.hpp"
 #if defined(STRATA_GPU_METAL)
 #include "strata/gpu/metal.hpp"
 #include "../../metal/src/poly/gr_mpp_i8.hpp"
@@ -4688,6 +4689,65 @@ int main() {
 #if defined(STRATA_GPU_METAL)
     test_metal_temp_stage_reclaim_and_reseed();
 #endif
+
+    // 10. TempMmapBuf: anonymous mmap backing for >= 256 KiB staging buffers on Apple (avoids XZone malloc retention)
+    {
+        strata::poly::TempMmapBuf<uint16_t> buf;
+        require(buf.empty() && buf.size() == 0 && !buf.is_mmap(), "default TempMmapBuf is empty");
+
+        // Small allocation (< 256 KiB): stays on vector fast path.
+        buf.resize_discard(1024);
+        require(buf.size() == 1024 && !buf.is_mmap(), "2 KiB allocation stays non-mmap");
+        buf[0] = 0x1234u;
+        buf[1023] = 0x5678u;
+        require(buf[0] == 0x1234u && buf[1023] == 0x5678u, "small buffer read/write");
+
+        // Large allocation (>= 256 KiB): uses anonymous mmap on Apple, vector elsewhere.
+        constexpr size_t kLargeElems = (size_t(512) << 10) / sizeof(uint16_t);
+        buf.resize_discard(kLargeElems);
+        require(buf.size() == kLargeElems && buf.data() != nullptr, "512 KiB allocation succeeds");
+#if defined(__APPLE__)
+        require(buf.is_mmap(), "512 KiB allocation on Apple must use anonymous mmap");
+#else
+        require(!buf.is_mmap(), "512 KiB allocation on non-Apple stays on vector");
+#endif
+        require(buf[0] == 0u && buf[kLargeElems - 1] == 0u, "fresh large buffer is zero-initialized");
+        buf[0] = 0xABCDu;
+        buf[kLargeElems - 1] = 0xBEEFu;
+
+        // Shrinking reuses existing mmap without unmapping; growing remaps cleanly.
+        const uint16_t* prev_ptr = buf.data();
+        buf.resize_discard(4096);
+        require(buf.size() == 4096, "shrink preserves size");
+#if defined(__APPLE__)
+        require(buf.is_mmap() && buf.data() == prev_ptr, "shrink reuses existing mmap region");
+#endif
+        (void) prev_ptr;
+
+        constexpr size_t kBiggerElems = (size_t(1024) << 10) / sizeof(uint16_t);
+        buf.resize_discard(kBiggerElems);
+        require(buf.size() == kBiggerElems && buf[kBiggerElems - 1] == 0u, "grow to 1 MiB succeeds and zero-inits");
+        buf[kBiggerElems - 1] = 0xCAFEu;
+
+        // Move semantics transfer ownership cleanly without double-unmap.
+        strata::poly::TempMmapBuf<uint16_t> moved(std::move(buf));
+        require(buf.empty() && !buf.is_mmap(), "moved-from TempMmapBuf is empty");
+        require(moved.size() == kBiggerElems && moved[kBiggerElems - 1] == 0xCAFEu, "moved-to preserves data");
+
+        moved.release();
+        require(moved.empty() && !moved.is_mmap(), "release() unmaps and resets TempMmapBuf");
+
+        // Overflow protection throws std::bad_alloc.
+        bool threw_bad_alloc = false;
+        try {
+            strata::poly::TempMmapBuf<uint32_t> bad_buf(SIZE_MAX / sizeof(uint32_t) + 1);
+            (void) bad_buf;
+        } catch (const std::bad_alloc&) {
+            threw_bad_alloc = true;
+        }
+        require(threw_bad_alloc, "TempMmapBuf overflow must throw std::bad_alloc");
+    }
+
     std::puts("prefill_ttft_test: ALL PASSED");
     return 0;
 }

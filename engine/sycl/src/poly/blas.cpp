@@ -343,7 +343,9 @@ bool attend_batch_mkl(const float* q, const uint16_t* kc, const uint16_t* vc, in
         const char* v = std::getenv("STRATA_SYCL_ATTN_FUSED");
         return v && v[0] == '0' ? std::numeric_limits<int64_t>::max() : int64_t(0);
     }();
-    const bool fused_ok = dim == kFusedDim && int64_t(rows) * n_head >= 16 && reinterpret_cast<uintptr_t>(kh) % 64 == 0 && (ld_kv * 2) % 16 == 0 &&
+    const bool fused_ok = fused_min != std::numeric_limits<int64_t>::max() &&
+                          strata::poly::xe::has_2d_block_io(sq.get_device()) &&
+                          dim == kFusedDim && int64_t(rows) * n_head >= 16 && reinterpret_cast<uintptr_t>(kh) % 64 == 0 && (ld_kv * 2) % 16 == 0 &&
                           ld_kv * 2 < (int64_t(1) << 24) && most_keys < (int64_t(1) << 24);
     // the block's queries times scale as halves, a head's tokens side by side: [head][token][dim], at qh + at
     const auto to_halves = [&](int64_t b0, int64_t tb, sycl::half* at) {

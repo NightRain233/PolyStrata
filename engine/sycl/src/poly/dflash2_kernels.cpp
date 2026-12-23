@@ -1138,6 +1138,7 @@ void kv_ring_bf16(unsigned gx, unsigned gy, unsigned bx, void* st, const float* 
 bool xmx_bf16(void* st) {
     namespace mx = sycl::ext::oneapi::experimental::matrix;
     const sycl::device d = Q(st).get_device();
+    if (!strata::poly::xe::has_2d_block_io(d)) return false;
     for (const auto& c : d.get_info<sycl::ext::oneapi::experimental::info::device::matrix_combinations>())
         if (c.atype == mx::matrix_type::bf16 && c.btype == mx::matrix_type::bf16 && c.nsize == 16 && c.ksize == 16)
             return true;
@@ -1488,6 +1489,7 @@ void gemm_xmx(bool q4, bool batch, unsigned gx, unsigned gy, void* st, const Seg
 bool xmx_s8(void* st) {
     namespace mx = sycl::ext::oneapi::experimental::matrix;
     const sycl::device d = Q(st).get_device();
+    if (!strata::poly::xe::has_2d_block_io(d)) return false;
     for (const auto& c : d.get_info<sycl::ext::oneapi::experimental::info::device::matrix_combinations>())
         if (c.atype == mx::matrix_type::sint8 && c.btype == mx::matrix_type::sint8 && c.nsize == 16 && c.ksize == 32)
             return true;

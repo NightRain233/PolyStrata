@@ -799,6 +799,69 @@
    ]
   }
  },
+ "qwen3next/Q6_K": {
+  "engine": "strata-poly",
+  "archs": [
+   "qwen3next"
+  ],
+  "files": [
+   "Qwen3-Next-80B-A3B-Instruct-Q6_K-00001-of-00002.gguf",
+   "Qwen3-Next-80B-A3B-Instruct-Q6_K-00002-of-00002.gguf"
+  ],
+  "repo": "lmstudio-community/Qwen3-Next-80B-A3B-Instruct-GGUF",
+  "pins": {
+   "Qwen3-Next-80B-A3B-Instruct-Q6_K-00001-of-00002.gguf": [
+    39816541344,
+    "f9ce334d7a393c9e1be4070cb34b6b3c4d2ea425fcb53fad197437e3242e0cd2"
+   ],
+   "Qwen3-Next-80B-A3B-Instruct-Q6_K-00002-of-00002.gguf": [
+    25711922144,
+    "468cdc7af83eddf39864ef8687c9296a6394390cac49bcd2493da8d64c9dbdec"
+   ]
+  }
+ },
+ "qwen3next/Q4_K_M": {
+  "engine": "strata-poly",
+  "archs": [
+   "qwen3next"
+  ],
+  "files": [
+   "Qwen3-Next-80B-A3B-Instruct-Q4_K_M.gguf"
+  ],
+  "repo": "lmstudio-community/Qwen3-Next-80B-A3B-Instruct-GGUF",
+  "pins": {
+   "Qwen3-Next-80B-A3B-Instruct-Q4_K_M.gguf": [
+    48487028672,
+    "eeece92fb61a7810d58a76bf211cb38331b74945e277921cd3fa7b8b575a4472"
+   ]
+  }
+ },
+ "qwen3next/Q8_0": {
+  "engine": "strata-poly",
+  "archs": [
+   "qwen3next"
+  ],
+  "files": [
+   "Qwen3-Next-80B-A3B-Instruct-Q8_0-00001-of-00003.gguf",
+   "Qwen3-Next-80B-A3B-Instruct-Q8_0-00002-of-00003.gguf",
+   "Qwen3-Next-80B-A3B-Instruct-Q8_0-00003-of-00003.gguf"
+  ],
+  "repo": "lmstudio-community/Qwen3-Next-80B-A3B-Instruct-GGUF",
+  "pins": {
+   "Qwen3-Next-80B-A3B-Instruct-Q8_0-00001-of-00003.gguf": [
+    39835336672,
+    "8d508316934e4a0ba28859855dd6f1ff71a6e8a540ab011fdbea7214b961ad99"
+   ],
+   "Qwen3-Next-80B-A3B-Instruct-Q8_0-00002-of-00003.gguf": [
+    39746147936,
+    "bafb3095727567453f24d664ff7fe7b85399a196fde9848769e2c307bc524c6b"
+   ],
+   "Qwen3-Next-80B-A3B-Instruct-Q8_0-00003-of-00003.gguf": [
+    5230570144,
+    "b1dfa6dd9de0b878f34eaad7160885e6792047c717d580993e8bf24f16892d03"
+   ]
+  }
+ },
  "lfm25/UD-Q4_K_XL": {
   "engine": "strata-poly",
   "archs": [

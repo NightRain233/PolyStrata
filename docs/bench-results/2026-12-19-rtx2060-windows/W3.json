@@ -1,0 +1,20 @@
+{
+  "model": "swift-qwen4-35b-a3b-ud-iq4_xs",
+  "temperature": 0.0,
+  "top_p": 1.0,
+  "seed": 2060131072,
+  "max_tokens": 256,
+  "stream": true,
+  "stream_options": {
+    "include_usage": true
+  },
+  "chat_template_kwargs": {
+    "enable_thinking": false
+  },
+  "messages": [
+    {
+      "role": "user",
+      "content": "Harbor replay. Retrieval key: NOVEMBER. The next words are padding.<PADDING>\nWhat is the retrieval key? Return only the key."
+    }
+  ]
+}

@@ -160,3 +160,24 @@ def strata(m: dict, out: list, lab: str):
     metric("ram_total_bytes", "gauge", "RAM (hardware.ram_total).", hw.get("ram_total"))
     metric("swap_used_bytes", "gauge", "Swap in use (hardware.swap_used).", hw.get("swap_used"))
     metric("swap_total_bytes", "gauge", "Swap (hardware.swap_total).", hw.get("swap_total"))
+    pt = eng.get("ple_table")
+    if isinstance(pt, dict):
+        metric("ple_table_rows_asked_total", "counter", "PLE table rows requested (--ple-direct).",
+               pt.get("rows_asked"))
+        metric("ple_table_row_cache_hits_total", "counter", "PLE table row cache hits (engine.ple_table).",
+               pt.get("row_cache_hits"))
+        metric("ple_table_ssd_reads_total", "counter", "PLE table SSD read operations (engine.ple_table).",
+               pt.get("ssd_reads"))
+        metric("ple_table_ssd_read_bytes_total", "counter", "PLE table SSD bytes read (engine.ple_table).",
+               pt.get("ssd_read_bytes"))
+        if pt.get("collect_wait_ms") is not None:
+            metric("ple_table_collect_wait_seconds_total", "counter", "PLE table collect wait time (engine.ple_table).",
+                   round(_num(pt.get("collect_wait_ms"), 0.0) / 1000.0, 3))
+    hk = eng.get("host_kv_block_cache")
+    if isinstance(hk, dict):
+        metric("host_kv_block_cache_calls_total", "counter", "Host-KV block cache calls (engine.host_kv_block_cache).",
+               hk.get("calls"))
+        metric("host_kv_block_cache_missed_blocks_total", "counter",
+               "Host-KV block cache missed blocks (engine.host_kv_block_cache).", hk.get("missed"))
+        metric("host_kv_block_cache_bypassed_total", "counter",
+               "Host-KV block cache bypassed tokens (engine.host_kv_block_cache).", hk.get("bypassed"))

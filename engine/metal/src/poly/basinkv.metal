@@ -2315,24 +2315,36 @@ kernel void bkv_materialize_i8(
         if (bidx < 0) return;
         const long src_base = (bidx * long(B) + long(off)) * long(D);
         device const char*  cpu_k  = static_cast<device const char*>(a.p[0]);
-        device const char*  cpu_v  = static_cast<device const char*>(a.p[1]);
         device const float* cpu_sk = static_cast<device const float*>(a.p[2]);
-        device const float* cpu_sv = static_cast<device const float*>(a.p[3]);
         const float ks = cpu_sk[bidx * long(B) + long(off)];
-        const float vs = cpu_sv[bidx * long(B) + long(off)];
-        for (int d = int(tid); d < D; d += int(nt)) {
-            dst_k[dst_off + d] = half(float(cpu_k[src_base + d]) * ks);
-            dst_v[dst_off + d] = half(float(cpu_v[src_base + d]) * vs);
+        if (dst_v != nullptr) {
+            device const char*  cpu_v  = static_cast<device const char*>(a.p[1]);
+            device const float* cpu_sv = static_cast<device const float*>(a.p[3]);
+            const float vs = cpu_sv[bidx * long(B) + long(off)];
+            for (int d = int(tid); d < D; d += int(nt)) {
+                dst_k[dst_off + d] = half(float(cpu_k[src_base + d]) * ks);
+                dst_v[dst_off + d] = half(float(cpu_v[src_base + d]) * vs);
+            }
+        } else {
+            for (int d = int(tid); d < D; d += int(nt)) {
+                dst_k[dst_off + d] = half(float(cpu_k[src_base + d]) * ks);
+            }
         }
     } else {
         const int off = log_row - flushed_rows;
         const long hot_row = long(tail_slot) * long(B) + long(off);
         const long src_off = (hot_row * long(H_kv) + long(h)) * long(D);
         device const half* hot_k = static_cast<device const half*>(a.p[4]);
-        device const half* hot_v = static_cast<device const half*>(a.p[5]);
-        for (int d = int(tid); d < D; d += int(nt)) {
-            dst_k[dst_off + d] = hot_k[src_off + d];
-            dst_v[dst_off + d] = hot_v[src_off + d];
+        if (dst_v != nullptr) {
+            device const half* hot_v = static_cast<device const half*>(a.p[5]);
+            for (int d = int(tid); d < D; d += int(nt)) {
+                dst_k[dst_off + d] = hot_k[src_off + d];
+                dst_v[dst_off + d] = hot_v[src_off + d];
+            }
+        } else {
+            for (int d = int(tid); d < D; d += int(nt)) {
+                dst_k[dst_off + d] = hot_k[src_off + d];
+            }
         }
     }
 }
@@ -2366,21 +2378,29 @@ kernel void bkv_materialize_wht4_t(
         if (bidx < 0) return;
         const long src_base = (bidx * long(B) + long(off)) * long(DH);
         device const uchar* sk    = static_cast<device const uchar*>(a.p[0]) + src_base;
-        device const uchar* sv    = static_cast<device const uchar*>(a.p[1]) + src_base;
         device const float* cpu_sk = static_cast<device const float*>(a.p[2]);
-        device const float* cpu_sv = static_cast<device const float*>(a.p[3]);
         device const float* signs  = static_cast<device const float*>(a.p[8]);
         dequantize_vec_wht4_to_f16_warp<D_CONST>(sk, cpu_sk[bidx * long(B) + long(off)], signs, dst_k + dst_off, lane);
-        dequantize_vec_wht4_to_f16_warp<D_CONST>(sv, cpu_sv[bidx * long(B) + long(off)], signs, dst_v + dst_off, lane);
+        if (dst_v != nullptr) {
+            device const uchar* sv    = static_cast<device const uchar*>(a.p[1]) + src_base;
+            device const float* cpu_sv = static_cast<device const float*>(a.p[3]);
+            dequantize_vec_wht4_to_f16_warp<D_CONST>(sv, cpu_sv[bidx * long(B) + long(off)], signs, dst_v + dst_off, lane);
+        }
     } else {
         const int off = log_row - flushed_rows;
         const long hot_row = long(tail_slot) * long(B) + long(off);
         const long src_off = (hot_row * long(H_kv) + long(h)) * long(D_CONST);
         device const half* hot_k = static_cast<device const half*>(a.p[4]);
-        device const half* hot_v = static_cast<device const half*>(a.p[5]);
-        for (int d = int(lane); d < D_CONST; d += 32) {
-            dst_k[dst_off + d] = hot_k[src_off + d];
-            dst_v[dst_off + d] = hot_v[src_off + d];
+        if (dst_v != nullptr) {
+            device const half* hot_v = static_cast<device const half*>(a.p[5]);
+            for (int d = int(lane); d < D_CONST; d += 32) {
+                dst_k[dst_off + d] = hot_k[src_off + d];
+                dst_v[dst_off + d] = hot_v[src_off + d];
+            }
+        } else {
+            for (int d = int(lane); d < D_CONST; d += 32) {
+                dst_k[dst_off + d] = hot_k[src_off + d];
+            }
         }
     }
 }

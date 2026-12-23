@@ -211,11 +211,14 @@ finally:
     child.terminate()
     child.wait()
 '''
-        result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=40)
+        env = dict(os.environ)
+        terminal_dir = str(Path(__file__).resolve().parents[2])
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, [terminal_dir, env.get("PYTHONPATH")]))
+        result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=40, env=env)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_only_the_users_own_folders_are_ever_repaired(self):
-        self.assertFalse(pf.repair_access(os.environ.get("SystemRoot", "C:\Windows") + "\System32\drivers"))
+        self.assertFalse(pf.repair_access(os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "drivers")))
 
     def test_a_profile_that_was_locked_loads(self):
         from strata_control import profiles

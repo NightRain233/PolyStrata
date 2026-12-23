@@ -1,4 +1,4 @@
-**The title must start with its area: [Engine], [GUI], [TUI], [Benchmark], [Docs] or [Other], for example "[Engine] fix decode stop on long prompts" or "[GUI] keep the model list after a tab switch".**
+**The title must start with its area: [Engine], [GUI], [TUI], [Benchmark], [Docs], [Other] or [Model], for example "[Engine] fix decode stop on long prompts" or "[GUI] keep the model list after a tab switch".**
 
 <!--
 Read CONTRIBUTING.md first. Lead with the problem and the result, not a file-by-file list.

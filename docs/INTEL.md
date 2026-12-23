@@ -472,16 +472,25 @@ speed followed how much of the table the page cache kept: on the B390 the same 4
 tokens/s mapped and at 1,120 to 1,175 read directly, with the same logits. `--ple-mmap` or `STRATA_PLE_DIRECT=0` maps
 it.
 
-**Speed.** Arc B390 (Core Ultra X7 358H, 64 GB), Linux, 2026-12-11: `tools/bench/bench_vs_llama.py` with 3 rounds of
-the 4K and 32K cells, 256 tokens out at temperature 0 and 0.7, `--lookup 0`, with the draft block
-(the default) and with `--no-draft`. Medians of 12 answers at 4K and 6 at 32K, with the lowest and highest:
+**Speed.** Arc B390 (Core Ultra X7 358H, 64 GB), Linux, 2026-12-18, UD-Q4_K_XL: `tools/bench/bench_vs_llama.py`
+with 4 rounds of the 4K and 32K cells (two server runs of 2 rounds, between runs of other builds), 256 tokens out
+at temperature 0 and 0.7, with the draft block (the default), with `--no-draft` and with the DFlash2 drafter.
+Medians of 16 answers at 4K and 8 at 32K, with the lowest and highest:
 
 | Setting | Prompt | Prompt tokens/s | First token | Answer tokens/s |
 | --- | --- | --- | --- | --- |
-| Default | 4K | 1,005 (985 to 1,011) | 4.05 s | 37.0 (35.2 to 41.6) |
-| Default | 32K | 804 (785 to 822) | 39.9 s | 36.5 (35.2 to 39.7) |
-| `--no-draft` | 4K | 1,012 (1,007 to 1,015) | 4.02 s | 28.0 (27.8 to 28.3) |
-| `--no-draft` | 32K | 814 (798 to 826) | 39.4 s | 27.4 (27.3 to 27.4) |
+| Default | 4K | 1,103 (1,096 to 1,107) | 3.68 s | 38.0 (35.0 to 41.2) |
+| Default | 32K | 877 (830 to 895) | 36.6 s | 37.4 (36.8 to 37.9) |
+| `--no-draft` | 4K | 1,110 (1,105 to 1,118) | 3.66 s | 28.2 (23.0 to 28.8) |
+| `--no-draft` | 32K | 883 (861 to 901) | 36.4 s | 27.3 (26.7 to 27.6) |
+| `--draft-model Qwen4-35B-A3B-Dflash2` | 4K | 1,094 (841 to 1,099) | 3.72 s | 40.8 (30.7 to 46.3) |
+| `--draft-model Qwen4-35B-A3B-Dflash2` | 32K | 881 (862 to 900) | 36.4 s | 37.8 (33.9 to 39.3) |
+
+Measured earlier, on 2026-12-11 (the build of that day, 3 rounds, `--lookup 0`, medians of 12 answers at 4K and 6
+at 32K), with two opt-ins and against llama.cpp:
+
+| Setting | Prompt | Prompt tokens/s | First token | Answer tokens/s |
+| --- | --- | --- | --- | --- |
 | `--no-draft STRATA_SYCL_Q4_GDN_CHUNK=1 STRATA_SYCL_Q4_PATTN=1` | 4K | 1,233 (1,226 to 1,242) | 3.30 s | 28.0 (27.8 to 28.2) |
 | `--no-draft STRATA_SYCL_Q4_GDN_CHUNK=1 STRATA_SYCL_Q4_PATTN=1` | 32K | 1,017 (931 to 1,039) | 31.5 s | 27.4 (26.2 to 27.5) |
 | llama.cpp b12887, SYCL FP16, same day, 1 round | 4K | 654 | 6.22 s | 25.6 |
@@ -492,6 +501,28 @@ the 4K and 32K cells, 256 tokens out at temperature 0 and 0.7, `--lookup 0`, wit
 At temperature 0 the answers were the same tokens with and without the draft block, and so were the top 5
 probabilities of every token (256 tokens out of a 4K prompt in UD-Q4_K_XL, UD-IQ4_XS and UD-Q2_K_XL, and of a 32K
 prompt in UD-Q4_K_XL).
+
+**Fastest: all the opt-ins.** The same machine and script on 2026-12-18, UD-Q4_K_XL, with
+`STRATA_SYCL_Q4_IDX_XMX=1 STRATA_SYCL_Q4_DEC_TILE=1 STRATA_SYCL_Q4_PATTN=1 STRATA_SYCL_Q4_GDN_CHUNK=1 STRATA_SYCL_MOE_HALF=1`,
+on a build that also has the prompt and decode kernels of
+[#847](https://github.com/simplexai-labs/PolyStrata/pull/847). 4 rounds of the 4K and 32K cells (two server runs of 2
+rounds, between runs of other builds), 256 tokens out at temperature 0 and 0.7. Medians of 16 answers at 4K and 8 at
+32K, with the lowest and highest:
+
+| Setting | Prompt | Prompt tokens/s | First token | Answer tokens/s |
+| --- | --- | --- | --- | --- |
+| Default draft block | 4K | 1,309 (1,298 to 1,316) | 3.10 s | 39.1 (37.1 to 40.5) |
+| Default draft block | 32K | 1,202 (1,119 to 1,232) | 26.7 s | 37.6 (35.4 to 38.1) |
+| `--no-draft` | 4K | 1,319 (1,313 to 1,328) | 3.08 s | 28.4 (28.0 to 29.0) |
+| `--no-draft` | 32K | 1,209 (1,175 to 1,244) | 26.5 s | 27.3 (26.7 to 28.0) |
+| `--draft-model Qwen4-35B-A3B-Dflash2` | 4K | 1,298 (1,290 to 1,303) | 3.13 s | 41.6 (29.3 to 45.0) |
+| `--draft-model Qwen4-35B-A3B-Dflash2` | 32K | 1,210 (1,128 to 1,240) | 26.5 s | 39.4 (37.4 to 40.7) |
+
+In the same runs, main without switches read the 4K prompt at 1,039 tokens/s and the 32K prompt at 834 (`--no-draft`),
+and answered at the same speeds within their spread. The opt-ins change the bits. Against llama.cpp's logits on the
+CPU (4K and 32K, 512 tokens), the most likely token agreed in 484 to 497 of 512 with `STRATA_SYCL_Q4_IDX_XMX=1`,
+`STRATA_SYCL_Q4_DEC_TILE=1` or both, and in 491 and 493 without. `STRATA_SYCL_Q4_GDN_CHUNK=1 STRATA_SYCL_Q4_PATTN=1`
+is in the accuracy table below; `STRATA_SYCL_MOE_HALF=1` was not measured against llama.cpp.
 
 **With the DFlash2 drafter.** The same machine and script on 2026-12-15, UD-Q4_K_XL, 4 rounds for each setting (two
 server runs of 2 rounds, each running the draft block, then `--no-draft`, then DFlash2). Medians of 8 answers at 4K and 4 at 32K, with the lowest and
@@ -527,12 +558,13 @@ error.
 
 With every default switch below at `=0`, the 4,096-token test with UD-Q4_K_XL gave the same logits bytes as the default.
 
-**Switches.** The default ones give the same logits bits with `=0` as without, for checking. The two opt-ins change
+**Switches.** The default ones give the same logits bits with `=0` as without, for checking. The opt-ins change
 the bits.
 
 | Switch | Default | Effect |
 | --- | --- | --- |
 | `STRATA_SYCL_Q4_GDN_COLS` | 4 | Columns a sub-group of a prompt's delta-net recurrence (2, 4 or 8); `0` one column |
+| `STRATA_SYCL_Q4_GDN_RS` | On | `=0`: the four-column delta-net recurrence sums each column on its own, not four at once |
 | `STRATA_SYCL_Q4_ATTN_VAHEAD` | On | `=0`: a prompt's QSA attention loads each value as it adds it, not 8 ahead |
 | `STRATA_SYCL_Q4_DEFER_GR` | On | `=0`: a prompt layer writes its residual at once, not in the next layer's read |
 | `STRATA_SYCL_Q4_GR_NO_XN` | On | `=0`: a prompt's HC norm writes its normalized rows, not only their scale |
@@ -543,12 +575,15 @@ the bits.
 | `STRATA_SYCL_Q4_SPLIT_VIEW` | On | `=0`: a prompt's delta-net layers copy the two parts of their projection apart before reading them |
 | `STRATA_SYCL_Q4_IDX_BATCH` | On | `=0`: a prompt's QSA indexer scores one token and block at a time, not 8 tokens at once |
 | `STRATA_SYCL_GEMV_PICK` | On | `=0`: the BF16 and F32 products of several tokens on the work-group kernel, and of one token with fewer than 256 outputs too |
+| `STRATA_SYCL_GEMV_ROWSP` | On | `=0`: the BF16 and F32 products of 2 to 8 tokens without the kernel that takes 1 or 2 outputs and all of the tokens a work-group |
 | `STRATA_SYCL_MMVQ_SPLIT` | On | `=0`: a guess window's dense products keep all of its tokens in one work-group |
 | `STRATA_SYCL_DF2_ATTN_PAIR` | On | `=0`: the DFlash2 drafter's attention loads its keys once for each group of 4 heads, not once for 8 |
 | `STRATA_POLY_DF2_BATCH_TC` | On | `=0`: the DFlash2 drafter's products for a prompt on the vector units, not the XMX engines (other guesses, the same text) |
 | `STRATA_SYCL_Q4_GDN_CHUNK` | Off | `=1`: a prompt's delta-net layers in chunks |
 | `STRATA_SYCL_Q4_PATTN` | Off | `=1`: a prompt's QSA attention on FP16 XMX products |
 | `STRATA_SYCL_MOE_HALF` | Off | `=1`: the experts' down products write halves |
+| `STRATA_SYCL_Q4_IDX_XMX` | Off | `=1`: a prompt's QSA indexer scores on FP16 XMX products of hi and lo halves |
+| `STRATA_SYCL_Q4_DEC_TILE` | Off | `=1`: the QSA attention of up to 16 decode rows on FP16 XMX products, a row a work-group (guesses keep the text of no guesses) |
 
 **Not run.** The speed of the other Qwen4 files, DFlash2 with the other Qwen4 files, other Intel GPUs, Windows, and
 oneAPI 2026.1.

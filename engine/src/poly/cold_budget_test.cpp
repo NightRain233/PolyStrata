@@ -1,4 +1,5 @@
 #include "strata/poly/cold_budget.hpp"
+#include "win_read_ahead.hpp"
 
 #include <cstdio>
 #include <limits>
@@ -565,6 +566,120 @@ void test_plan_unbounded_cold_pool_bound_multi_class() {
     }
 }
 
+void test_win_prefill_read_ahead_866() {
+    constexpr uint64_t kGiB = uint64_t(1) << 30;
+    // 1. Env var parsing preserves explicit overrides and defaults to Auto.
+    CHECK(parse_win_read_ahead_mode(nullptr) == WinReadAheadMode::Auto);
+    CHECK(parse_win_read_ahead_mode("") == WinReadAheadMode::Auto);
+    CHECK(parse_win_read_ahead_mode("auto") == WinReadAheadMode::Auto);
+    CHECK(parse_win_read_ahead_mode("0") == WinReadAheadMode::Off);
+    CHECK(parse_win_read_ahead_mode("off") == WinReadAheadMode::Off);
+    CHECK(parse_win_read_ahead_mode("false") == WinReadAheadMode::Off);
+    CHECK(parse_win_read_ahead_mode("1") == WinReadAheadMode::ForceOn);
+    CHECK(parse_win_read_ahead_mode("on") == WinReadAheadMode::ForceOn);
+    CHECK(parse_win_read_ahead_mode("true") == WinReadAheadMode::ForceOn);
+
+    // Load-time read-ahead stays ON in Auto and ForceOn, OFF only when explicitly disabled.
+    CHECK(should_win_load_read_ahead(WinReadAheadMode::Auto));
+    CHECK(should_win_load_read_ahead(WinReadAheadMode::ForceOn));
+    CHECK(!should_win_load_read_ahead(WinReadAheadMode::Off));
+
+    // 2. #866 exact scenario: 48 GB RAM Windows host, 2x RTX 2060, 25.84 GiB combined cold experts,
+    //    ~28 GiB avail_phys + ~14 GiB mapped WS = 42 GiB, 8 GiB headroom, soft_mmap == false, mapper_done == true.
+    WinPrefillReadAheadInput box48{};
+    box48.mode = WinReadAheadMode::Auto;
+    box48.mapper_done = true;
+    box48.host_pages_dropped = false;
+    box48.soft_mmap = false;
+    box48.avail_phys_bytes = 28 * kGiB;
+    box48.mapped_ws_bytes = 14 * kGiB;
+    box48.total_outside_bytes = 26 * kGiB;
+    box48.headroom_bytes = 8 * kGiB;
+    CHECK(!should_win_prefill_read_ahead(box48));
+
+    // Explicit STRATA_READ_AHEAD=1 overrides Auto even on 48 GB host; =0 always disables.
+    WinPrefillReadAheadInput box48_force = box48;
+    box48_force.mode = WinReadAheadMode::ForceOn;
+    CHECK(should_win_prefill_read_ahead(box48_force));
+    WinPrefillReadAheadInput box48_off = box48;
+    box48_off.mode = WinReadAheadMode::Off;
+    CHECK(!should_win_prefill_read_ahead(box48_off));
+
+    // 3. Cold startup window (!mapper_done_) on 48 GB host still enables read-ahead until mapper finishes.
+    WinPrefillReadAheadInput cold_start = box48;
+    cold_start.mapper_done = false;
+    CHECK(should_win_prefill_read_ahead(cold_start));
+
+    // 4. Post-load external RAM pressure (e.g. heavy app leaves 12 GiB avail + 6 GiB WS < 26 + 8 GiB)
+    //    or host_pages_dropped_ re-enables read-ahead dynamically.
+    WinPrefillReadAheadInput pressure = box48;
+    pressure.avail_phys_bytes = 12 * kGiB;
+    pressure.mapped_ws_bytes = 6 * kGiB;
+    CHECK(should_win_prefill_read_ahead(pressure));
+
+    WinPrefillReadAheadInput dropped = box48;
+    dropped.host_pages_dropped = true;
+    CHECK(should_win_prefill_read_ahead(dropped));
+
+    // 5. Genuinely RAM-constrained 16 GB Windows laptop (20 GiB cold experts, 6.5 GiB avail + 4 GiB WS, soft_mmap):
+    //    read-ahead stays ON even after cold_pass_warmed == true.
+    WinPrefillReadAheadInput laptop16{};
+    laptop16.mode = WinReadAheadMode::Auto;
+    laptop16.mapper_done = true;
+    laptop16.soft_mmap = true;
+    laptop16.cold_pass_warmed = true;
+    laptop16.avail_phys_bytes = 6 * kGiB;
+    laptop16.mapped_ws_bytes = 4 * kGiB;
+    laptop16.total_outside_bytes = 14 * kGiB;
+    laptop16.headroom_bytes = 4 * kGiB;
+    CHECK(should_win_prefill_read_ahead(laptop16));
+
+    // 6. Multi-GPU --layer-split on 32 GB RAM host (25 GiB combined cold experts across 2 cards, 24 GiB capacity):
+    //    soft_mmap_ may be false per card, yet combined total_outside_bytes + headroom > capacity -> ON.
+    WinPrefillReadAheadInput split32{};
+    split32.mode = WinReadAheadMode::Auto;
+    split32.mapper_done = true;
+    split32.soft_mmap = false;
+    split32.avail_phys_bytes = 14 * kGiB;
+    split32.mapped_ws_bytes = 10 * kGiB;
+    split32.total_outside_bytes = 25 * kGiB;
+    split32.headroom_bytes = 4 * kGiB;
+    CHECK(should_win_prefill_read_ahead(split32));
+
+    // 7. Explicit --ram-experts-mib N on 48 GB host (soft_mmap_ == true, RAM sufficient):
+    //    warms cold tail on pass 1 (!cold_pass_warmed -> ON), then skips redundant ReadFile on pass 2+ (OFF).
+    WinPrefillReadAheadInput explicit_budget = box48;
+    explicit_budget.soft_mmap = true;
+    explicit_budget.cold_pass_warmed = false;
+    CHECK(should_win_prefill_read_ahead(explicit_budget));
+    explicit_budget.cold_pass_warmed = true;
+    CHECK(!should_win_prefill_read_ahead(explicit_budget));
+
+    // 8. All-cached, uncached pool/stage, unknown avail_phys fallback, and uint64_t overflow safety.
+    WinPrefillReadAheadInput cached = laptop16;
+    cached.all_cached = true;
+    CHECK(!should_win_prefill_read_ahead(cached));
+    WinPrefillReadAheadInput uncached = laptop16;
+    uncached.stage_uncached = true;
+    CHECK(!should_win_prefill_read_ahead(uncached));
+    WinPrefillReadAheadInput unknown_ram = box48;
+    unknown_ram.avail_phys_bytes = 0;
+    unknown_ram.soft_mmap = false;
+    CHECK(!should_win_prefill_read_ahead(unknown_ram));
+    unknown_ram.soft_mmap = true;
+    CHECK(should_win_prefill_read_ahead(unknown_ram));
+
+    WinPrefillReadAheadInput ov = box48;
+    ov.avail_phys_bytes = std::numeric_limits<uint64_t>::max() - 10;
+    ov.mapped_ws_bytes = 100;
+    ov.total_outside_bytes = 26 * kGiB;
+    CHECK(!should_win_prefill_read_ahead(ov));
+    ov.total_outside_bytes = std::numeric_limits<uint64_t>::max() - 10;
+    ov.headroom_bytes = 100;
+    ov.avail_phys_bytes = 28 * kGiB;
+    CHECK(should_win_prefill_read_ahead(ov));
+}
+
 }  // namespace
 
 int main() {
@@ -584,6 +699,7 @@ int main() {
     test_plan_unbounded_cold_pool_edge_cases();
     test_plan_unbounded_cold_pool_near_size_max();
     test_plan_unbounded_cold_pool_bound_multi_class();
+    test_win_prefill_read_ahead_866();
     if (failed) {
         std::fprintf(stderr, "poly_cold_budget_test: %d failed\n", failed);
         return 1;

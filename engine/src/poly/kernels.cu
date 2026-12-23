@@ -6,6 +6,7 @@
 #include "bell_limits.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
+#include "gdn_head_map.hpp"
 #ifdef STRATA_POLY_GDN_MMA
 #include "gdn_mma.hpp"
 #include "strata/kernels/gdn_mma_policy.hpp"
@@ -2554,6 +2555,14 @@ __device__ __forceinline__ void attn_softmax_body(float* score, int n_keys, long
     for (int j = threadIdx.x; j < own; j += blockDim.x) o[size_t(j) * VALUE_QUERIES] = 0.0f;
     for (int j = threadIdx.x; j < n; j += blockDim.x) o[size_t(own + j) * VALUE_QUERIES] = row[j] * inv;
     for (int j = own + n + threadIdx.x; j < span; j += blockDim.x) o[size_t(j) * VALUE_QUERIES] = 0.0f;
+    // Zero trailing query-block padding lanes so attn_value_t_body's float4 loads never read uninitialized memory.
+    if (query + 1 == tokens * per) {
+        const int lane_in_blk = query % VALUE_QUERIES;
+        for (int pad = lane_in_blk + 1; pad < VALUE_QUERIES; ++pad) {
+            float* op = o + (pad - lane_in_blk);
+            for (int j = threadIdx.x; j < span; j += blockDim.x) op[size_t(j) * VALUE_QUERIES] = 0.0f;
+        }
+    }
 }
 
 __global__ void attn_softmax_kernel(float* score, int n_keys, long long pos, int first, int tokens, int window,
@@ -3954,13 +3963,14 @@ __global__ void gdn_log_gates_kernel(float* __restrict__ alpha, float* __restric
 // few terms a lane and a sum over the warp.  The block walks the tokens, and no warp waits for another.
 // s[i + dim * j] holds key dimension i of column j.  out gets the output before its norm.  decay and share are
 // what gdn_gates_kernel left.  dim is a multiple of 32.
+template <GdnHeadMap MAP>
 __device__ __forceinline__ void gdn_state_body(const float* __restrict__ qkv, const float* __restrict__ decay,
                                                const float* __restrict__ share, float* __restrict__ s,
                                                float* __restrict__ out, int dim, int n_head, int k_heads, int rows,
                                                void* __restrict__ snap, size_t stride, unsigned snaps, int snap_fmt,
                                                uint32_t* snap_ovf) {
     const int per_head = dim / int(blockDim.x / WARP);   // blocks a head
-    const int h = blockIdx.x / per_head, hk = h % k_heads;
+    const int h = blockIdx.x / per_head, hk = gdn_key_head(h, n_head, k_heads, MAP);
     const int j = (blockIdx.x % per_head) * int(blockDim.x / WARP) + int(threadIdx.x / WARP);
     const int lane = threadIdx.x & (WARP - 1);
     if (j >= dim) return;   // a whole warp: the last block of a head whose columns do not fill it
@@ -3995,11 +4005,13 @@ __device__ __forceinline__ void gdn_state_body(const float* __restrict__ qkv, co
     if (ovf && snap_ovf) atomicOr(snap_ovf, 1u);
 }
 
+template <GdnHeadMap MAP>
 __global__ void gdn_state_kernel(const float* __restrict__ qkv, const float* __restrict__ decay,
                                  const float* __restrict__ share, float* __restrict__ s, float* __restrict__ out,
                                  int dim, int n_head, int k_heads, int rows, void* __restrict__ snap, size_t stride,
                                  unsigned snaps, int snap_fmt, uint32_t* snap_ovf) {
-    gdn_state_body(qkv, decay, share, s, out, dim, n_head, k_heads, rows, snap, stride, snaps, snap_fmt, snap_ovf);
+    gdn_state_body<MAP>(qkv, decay, share, s, out, dim, n_head, k_heads, rows, snap, stride, snaps, snap_fmt,
+                        snap_ovf);
 }
 
 // gdn_state_kernel with the warp's column in registers, PER values a lane, for the whole walk over the tokens:
@@ -4007,14 +4019,14 @@ __global__ void gdn_state_kernel(const float* __restrict__ qkv, const float* __r
 // token's inputs are read while the token before is computed: a walk that waited for each token's reads took
 // about a microsecond a token, the latency of those reads.  A block is 32 warps, so the bound: without it PER 8
 // took 79 registers a thread on sm_70 and 71 on sm_75, more than a 1024-thread launch can have.
-template <int PER>
+template <int PER, GdnHeadMap MAP>
 __device__ __forceinline__ void gdn_state_reg_body(const float* __restrict__ qkv, const float* __restrict__ decay,
                                                    const float* __restrict__ share, float* __restrict__ s,
                                                    float* __restrict__ out, int dim, int n_head, int k_heads, int rows,
                                                    void* __restrict__ snap, size_t stride, unsigned snaps,
                                                    int snap_fmt, uint32_t* snap_ovf) {
     const int per_head = dim / int(blockDim.x / WARP);
-    const int h = blockIdx.x / per_head, hk = h % k_heads;
+    const int h = blockIdx.x / per_head, hk = gdn_key_head(h, n_head, k_heads, MAP);
     const int j = (blockIdx.x % per_head) * int(blockDim.x / WARP) + int(threadIdx.x / WARP);
     const int lane = threadIdx.x & (WARP - 1);
     if (j >= dim) return;
@@ -4072,26 +4084,26 @@ __device__ __forceinline__ void gdn_state_reg_body(const float* __restrict__ qkv
     for (int k = 0; k < PER; ++k) col[lane + k * WARP] = c[k];
 }
 
-template <int PER>
+template <int PER, GdnHeadMap MAP>
 __global__ void __launch_bounds__(1024)
 gdn_state_reg_kernel(const float* __restrict__ qkv, const float* __restrict__ decay, const float* __restrict__ share,
                      float* __restrict__ s, float* __restrict__ out, int dim, int n_head, int k_heads, int rows,
                      void* __restrict__ snap, size_t stride, unsigned snaps, int snap_fmt, uint32_t* snap_ovf) {
-    gdn_state_reg_body<PER>(qkv, decay, share, s, out, dim, n_head, k_heads, rows, snap, stride, snaps, snap_fmt,
-                            snap_ovf);
+    gdn_state_reg_body<PER, MAP>(qkv, decay, share, s, out, dim, n_head, k_heads, rows, snap, stride, snaps, snap_fmt,
+                                 snap_ovf);
 }
 
 // gdn_state_reg_body with NC columns a warp (j .. j + NC - 1 of the same head): their walks are independent and
 // interleave, and they share the token's query and key reads.  Each column's products and sums are gdn_state_reg_body's,
 // in its order, so the result is the same bits.  On an RX 5700 XT (HIP, gfx1010) Qwen4-35B-A3B's 30 GDN layers' scans of
 // a 6,000-token prompt took 386-405 ms with two columns a warp and 8 a block, 769 ms with one and 32 (gdn_step_impl()).
-template <int PER, int NC>
+template <int PER, int NC, GdnHeadMap MAP>
 __global__ void __launch_bounds__(1024)
 gdn_state_multi_kernel(const float* __restrict__ qkv, const float* __restrict__ decay, const float* __restrict__ share,
                        float* __restrict__ s, float* __restrict__ out, int dim, int n_head, int k_heads, int rows,
                        float* __restrict__ snap, size_t stride, unsigned snaps) {
     const int nw = int(blockDim.x / WARP), per_head = dim / (NC * nw);
-    const int h = blockIdx.x / per_head, hk = h % k_heads;
+    const int h = blockIdx.x / per_head, hk = gdn_key_head(h, n_head, k_heads, MAP);
     const int j = ((blockIdx.x % per_head) * nw + int(threadIdx.x / WARP)) * NC;   // this warp's columns: j .. j + NC - 1
     const int lane = threadIdx.x & (WARP - 1);
     const size_t keys = size_t(dim) * k_heads, d_inner = size_t(dim) * n_head, row_n = 2 * keys + d_inner;
@@ -4170,7 +4182,7 @@ gdn_state_multi_kernel(const float* __restrict__ qkv, const float* __restrict__ 
 
 // The state's update for each sequence of a step, blockIdx.y the sequence: gdn_state_reg_kernel's code (PER > 0) or
 // gdn_state_kernel's on its rows and state.
-template <int PER>
+template <int PER, GdnHeadMap MAP>
 __global__ void __launch_bounds__(1024)
 gdn_state_seqs_kernel(const float* __restrict__ qkv, const float* __restrict__ decay, const float* __restrict__ share,
                       const SeqStates seqs, float* __restrict__ out, int dim, int n_head, int k_heads) {
@@ -4183,11 +4195,11 @@ gdn_state_seqs_kernel(const float* __restrict__ qkv, const float* __restrict__ d
     float* o = out + row0 * d_inner;
     const unsigned sn = seqs.snap[k] ? 1u : 0u;
     if constexpr (PER > 0)
-        gdn_state_reg_body<PER>(q, dc, sh, seqs.state[k], o, dim, n_head, k_heads, seqs.rows[k], seqs.snap[k], 0, sn,
-                                seqs.snap_fmt, seqs.snap_ovf);
+        gdn_state_reg_body<PER, MAP>(q, dc, sh, seqs.state[k], o, dim, n_head, k_heads, seqs.rows[k], seqs.snap[k], 0,
+                                     sn, seqs.snap_fmt, seqs.snap_ovf);
     else
-        gdn_state_body(q, dc, sh, seqs.state[k], o, dim, n_head, k_heads, seqs.rows[k], seqs.snap[k], 0, sn,
-                       seqs.snap_fmt, seqs.snap_ovf);
+        gdn_state_body<MAP>(q, dc, sh, seqs.state[k], o, dim, n_head, k_heads, seqs.rows[k], seqs.snap[k], 0, sn,
+                            seqs.snap_fmt, seqs.snap_ovf);
 }
 
 // One block a token and value head: the output's norm, its weights and the gate.
@@ -6610,7 +6622,7 @@ bool gdn_mma_step_sigmoid(float* qkv, float* alpha, float* beta, const float* dt
 }
 #endif
 
-template <bool SIGMOID>
+template <bool SIGMOID, GdnHeadMap MAP>
 static void gdn_step_impl(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s,
                           const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows,
                           float norm_eps, void* stream, void* snap, size_t stride, unsigned snaps, int snap_fmt,
@@ -6629,21 +6641,21 @@ static void gdn_step_impl(float* qkv, float* alpha, float* beta, const float* dt
     const int blocks = n_head * ((dim + columns - 1) / columns), threads = columns * WARP;
     const unsigned sn = snap ? snaps : 0u;
     switch (dim / WARP) {
-    case 1: gdn_state_reg_kernel<1><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads,
+    case 1: gdn_state_reg_kernel<1, MAP><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads,
                                                                           rows, snap, stride, sn, snap_fmt, snap_ovf); break;
-    case 2: gdn_state_reg_kernel<2><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads,
+    case 2: gdn_state_reg_kernel<2, MAP><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads,
                                                                           rows, snap, stride, sn, snap_fmt, snap_ovf); break;
     case 4:
         if (pairs && dim % 16 == 0 && (snap_fmt == 0 || !snap || !sn)) {
-            gdn_state_multi_kernel<4, 2><<<n_head * (dim / 16), 8 * WARP, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head,
+            gdn_state_multi_kernel<4, 2, MAP><<<n_head * (dim / 16), 8 * WARP, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head,
                                                                                           k_heads, rows, static_cast<float*>(snap), stride, sn);
             break;
         }
-        gdn_state_reg_kernel<4><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads,
+        gdn_state_reg_kernel<4, MAP><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads,
                                                                           rows, snap, stride, sn, snap_fmt, snap_ovf); break;
-    case 8: gdn_state_reg_kernel<8><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads,
+    case 8: gdn_state_reg_kernel<8, MAP><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads,
                                                                           rows, snap, stride, sn, snap_fmt, snap_ovf); break;
-    default: gdn_state_kernel<<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads, rows,
+    default: gdn_state_kernel<MAP><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads, rows,
                                                                   snap, stride, sn, snap_fmt, snap_ovf);
     }
     gdn_out_kernel<SIGMOID><<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps);
@@ -6652,15 +6664,29 @@ static void gdn_step_impl(float* qkv, float* alpha, float* beta, const float* dt
 void gdn_step(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s, const float* z,
               const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows, float norm_eps, void* stream,
               void* snap, size_t stride, unsigned snaps, int snap_fmt, uint32_t* snap_ovf) {
-    gdn_step_impl<false>(qkv, alpha, beta, dt, a, s, z, o_norm, out, dim, n_head, k_heads, rows, norm_eps, stream, snap,
-                         stride, snaps, snap_fmt, snap_ovf);
+    gdn_step_impl<false, GdnHeadMap::modulo>(qkv, alpha, beta, dt, a, s, z, o_norm, out, dim, n_head, k_heads, rows,
+                                             norm_eps, stream, snap, stride, snaps, snap_fmt, snap_ovf);
 }
 
 void gdn_step_sigmoid(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s, const float* z,
                       const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows, float norm_eps,
                       void* stream, void* snap, size_t stride, unsigned snaps, int snap_fmt, uint32_t* snap_ovf) {
-    gdn_step_impl<true>(qkv, alpha, beta, dt, a, s, z, o_norm, out, dim, n_head, k_heads, rows, norm_eps, stream, snap,
-                        stride, snaps, snap_fmt, snap_ovf);
+    gdn_step_impl<true, GdnHeadMap::modulo>(qkv, alpha, beta, dt, a, s, z, o_norm, out, dim, n_head, k_heads, rows,
+                                            norm_eps, stream, snap, stride, snaps, snap_fmt, snap_ovf);
+}
+
+// gdn_step() with the architecture's head map (gdn_head_map.hpp).  Qwen35's own map is the modulo, so its calls
+// land on the same instantiation gdn_step() uses; nothing else about the launch changes.
+void gdn_step_mapped(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s, const float* z,
+                     const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows, float norm_eps,
+                     void* stream, void* snap, size_t stride, unsigned snaps, int snap_fmt, uint32_t* snap_ovf,
+                     GdnHeadMap map) {
+    if (map == GdnHeadMap::interleave)
+        gdn_step_impl<false, GdnHeadMap::interleave>(qkv, alpha, beta, dt, a, s, z, o_norm, out, dim, n_head, k_heads,
+                                                     rows, norm_eps, stream, snap, stride, snaps, snap_fmt, snap_ovf);
+    else
+        gdn_step_impl<false, GdnHeadMap::modulo>(qkv, alpha, beta, dt, a, s, z, o_norm, out, dim, n_head, k_heads,
+                                                 rows, norm_eps, stream, snap, stride, snaps, snap_fmt, snap_ovf);
 }
 
 // A step's sequences one launch a kernel.  Of gdn_step()'s four kernels only the state's update reads a sequence's
@@ -6676,7 +6702,7 @@ void conv4_silu_seqs(const float* x, const SeqStates& seqs, const float* w, floa
     conv4_silu_seqs_kernel<<<dim3(grid(channels, 256), seqs.n), 256, 0, cs(stream)>>>(x, seqs, w, out, channels);
 }
 
-template <bool SIGMOID>
+template <bool SIGMOID, GdnHeadMap MAP>
 static void gdn_step_seqs_impl(float* qkv, float* alpha, float* beta, const float* dt, const float* a,
                                const SeqStates& seqs, const float* z, const float* o_norm, float* out, int dim,
                                int n_head, int k_heads, int rows, float norm_eps, void* stream) {
@@ -6689,11 +6715,11 @@ static void gdn_step_seqs_impl(float* qkv, float* alpha, float* beta, const floa
     const dim3 blocks(unsigned(n_head * ((dim + columns - 1) / columns)), unsigned(seqs.n));
     const int threads = columns * WARP;
     switch (dim / WARP) {
-    case 1: gdn_state_seqs_kernel<1><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, seqs, out, dim, n_head, k_heads); break;
-    case 2: gdn_state_seqs_kernel<2><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, seqs, out, dim, n_head, k_heads); break;
-    case 4: gdn_state_seqs_kernel<4><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, seqs, out, dim, n_head, k_heads); break;
-    case 8: gdn_state_seqs_kernel<8><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, seqs, out, dim, n_head, k_heads); break;
-    default: gdn_state_seqs_kernel<0><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, seqs, out, dim, n_head, k_heads);
+    case 1: gdn_state_seqs_kernel<1, MAP><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, seqs, out, dim, n_head, k_heads); break;
+    case 2: gdn_state_seqs_kernel<2, MAP><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, seqs, out, dim, n_head, k_heads); break;
+    case 4: gdn_state_seqs_kernel<4, MAP><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, seqs, out, dim, n_head, k_heads); break;
+    case 8: gdn_state_seqs_kernel<8, MAP><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, seqs, out, dim, n_head, k_heads); break;
+    default: gdn_state_seqs_kernel<0, MAP><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, seqs, out, dim, n_head, k_heads);
     }
     gdn_out_kernel<SIGMOID><<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps);
 }
@@ -6701,15 +6727,27 @@ static void gdn_step_seqs_impl(float* qkv, float* alpha, float* beta, const floa
 void gdn_step_seqs(float* qkv, float* alpha, float* beta, const float* dt, const float* a, const SeqStates& seqs,
                    const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows,
                    float norm_eps, void* stream) {
-    gdn_step_seqs_impl<false>(qkv, alpha, beta, dt, a, seqs, z, o_norm, out, dim, n_head, k_heads, rows, norm_eps,
-                              stream);
+    gdn_step_seqs_impl<false, GdnHeadMap::modulo>(qkv, alpha, beta, dt, a, seqs, z, o_norm, out, dim, n_head, k_heads,
+                                                  rows, norm_eps, stream);
 }
 
 void gdn_step_seqs_sigmoid(float* qkv, float* alpha, float* beta, const float* dt, const float* a,
                            const SeqStates& seqs, const float* z, const float* o_norm, float* out, int dim,
                            int n_head, int k_heads, int rows, float norm_eps, void* stream) {
-    gdn_step_seqs_impl<true>(qkv, alpha, beta, dt, a, seqs, z, o_norm, out, dim, n_head, k_heads, rows, norm_eps,
-                             stream);
+    gdn_step_seqs_impl<true, GdnHeadMap::modulo>(qkv, alpha, beta, dt, a, seqs, z, o_norm, out, dim, n_head, k_heads,
+                                                 rows, norm_eps, stream);
+}
+
+// gdn_step_seqs() with the architecture's head map (gdn_head_map.hpp), as gdn_step_mapped() is to gdn_step().
+void gdn_step_seqs_mapped(float* qkv, float* alpha, float* beta, const float* dt, const float* a,
+                          const SeqStates& seqs, const float* z, const float* o_norm, float* out, int dim,
+                          int n_head, int k_heads, int rows, float norm_eps, void* stream, GdnHeadMap map) {
+    if (map == GdnHeadMap::interleave)
+        gdn_step_seqs_impl<false, GdnHeadMap::interleave>(qkv, alpha, beta, dt, a, seqs, z, o_norm, out, dim, n_head,
+                                                          k_heads, rows, norm_eps, stream);
+    else
+        gdn_step_seqs_impl<false, GdnHeadMap::modulo>(qkv, alpha, beta, dt, a, seqs, z, o_norm, out, dim, n_head,
+                                                      k_heads, rows, norm_eps, stream);
 }
 
 void conv4_block_silu(const float* x, const float* state, const float* w, const float* right, float* out,

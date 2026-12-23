@@ -228,7 +228,8 @@ int main(int argc,char** argv){
                 ++bad;
             } else {
                 for(const char* fn:{"poly_flash_64_mma_0","poly_flash_64_mma_1","poly_flash_128_mma_0","poly_flash_128_mma_1",
-                                    "poly_flash_256_mma_0","poly_flash_256_mma_1"}){
+                                    "poly_flash_256_mma_0","poly_flash_256_mma_1","poly_flash_512_mma_0",
+                                    "poly_flash_512_mma_1"}){
                     MTL::Function* k=lib->newFunction(NS::String::string(fn,NS::UTF8StringEncoding));
                     if(!k){ std::fprintf(stderr,"FAIL flash_mma.metal missing kernel %s\n",fn); ++bad; }
                     else k->release();
@@ -332,6 +333,14 @@ int main(int argc,char** argv){
         attention(256,quant,window,window?96:0,whole,per*2,2,37,160,false,0,true);
         attention(256,quant,window?7:0,window?11:0,whole,per*2,2,37,37,false,0,true);
     }
+    // D=512 attend_batch (poly_flash_512_mma for FP16, poly_attention for Q8_0): per=1,2,4,8, window & whole, a
+    // window whose ring the keys wrap (160 keys in 96 cells), and one past many 64-key chunks (1,200 keys, 1,024 cells)
+    for(int per:{1,2,4,8})for(bool quant:{false,true})for(int window:{0,70})for(bool whole:{false,true}){
+        attention(512,quant,window,window?96:0,whole,per*2,2,37,160,false,0,true);
+        attention(512,quant,window?7:0,window?11:0,whole,per*2,2,37,37,false,0,true);
+    }
+    for(bool quant:{false,true})for(int window:{0,700})
+        attention(512,quant,window,window?1024:0,false,16,2,40,1200,false,0,true);
     // D=64/128/256 attend_batch odd row counts (1, 7, 17, 33) + large per (12, 20) + window/ring/whole
     for(int dim:{64,128,256})for(bool quant:{false,true})for(int rows:{1,7,17,33})for(bool whole:{false,true}){
         attention(dim,quant,0,0,whole,8,2,rows,rows+75,false,0,true);
@@ -361,7 +370,7 @@ int main(int argc,char** argv){
         attention(128,quant,win,0,false,12,2,70,200,false,0,true);
         attention(128,quant,win,17,false,12,2,130,200,false,0,true);
     }
-    // D=64/128/256 attend_batch with non-null ml_out (vs CPU ref) + multi-chunk merge_attn_piece
+    // D=64/128/256/512 attend_batch with non-null ml_out (vs CPU ref) + multi-chunk merge_attn_piece
     {
         auto test_ml=[&](int dim,int heads,int kv,int rows,int total,bool quant,bool whole){
             const int pos=total-rows,n=kv*dim;
@@ -420,7 +429,7 @@ int main(int argc,char** argv){
                 ++bad;
             }
         };
-        for(int dim:{64,128,256})for(int per:{3,8})for(bool quant:{false,true})for(bool whole:{false,true}){
+        for(int dim:{64,128,256,512})for(int per:{3,8})for(bool quant:{false,true})for(bool whole:{false,true}){
             test_ml(dim,per*2,2,37,160,quant,whole);
             test_ml(dim,per*2,2,17,17,quant,whole);
         }
@@ -751,7 +760,7 @@ int main(int argc,char** argv){
             ck(g::stream_destroy(s1));ck(g::stream_destroy(s2));
         }
         // Multi-chunk online softmax (simulating attn_basinkv_exact): 3 chunks [0,128), [128,256), [256,317)
-        for(int dim:{64,128,256})for(bool quant:{false,true}){
+        for(int dim:{64,128,256,512})for(bool quant:{false,true}){
             const int heads=16,kv=2,rows=37,total=317,pos=total-rows,n=kv*dim;
             auto keys=values(size_t(total)*n),vals=values(size_t(total)*n,.63f),query=values(size_t(rows)*heads*dim,.42f);
             Buffer dq(query),acc_out(size_t(rows)*heads*dim*4),acc_ml(size_t(rows)*heads*8),

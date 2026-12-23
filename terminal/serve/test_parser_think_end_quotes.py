@@ -100,6 +100,22 @@ class ThinkEndQuotes(unittest.TestCase):
         self.check("plan" + END + "answer", "plan", "answer")
         self.check("Simple.\n" + END + "\n\n2", "Simple.\n", "2")
 
+    def test_a_call_glued_to_the_tag_after_a_backtick_ends_the_thinking(self):
+        """upstream #10195: inline code span followed directly by `</think><tool_call>...` ends the thinking."""
+        call = ("<tool_call>\n<function=edit>\n<parameter=filePath>\nf.js\n</parameter>\n</function>\n</tool_call>")
+        tools = [{"name": "edit", "parameters": {"properties": {"filePath": {"type": "string"}}}}]
+        text = "plan `var p = fract(uv) * TAU - 250.0;`" + END + call + call
+        for step in (1, 2, 7, 100000):
+            p = OutputParser(thinking=True, tools=tools, stream_tools=True, recover=True)
+            ev = []
+            for k in range(0, len(text), step):
+                ev += p.feed(text[k:k + step])
+            ev += p.finish("stop")
+            self.assertEqual([e.call.name for e in ev if e.kind == "tool_call"], ["edit", "edit"], step)
+            self.assertEqual("".join(e.text for e in ev if e.kind == "reasoning"),
+                             "plan `var p = fract(uv) * TAU - 250.0;`", step)
+            self.assertEqual((p.rescued, p.refused), (0, 0), step)
+
 
 if __name__ == "__main__":
     unittest.main()

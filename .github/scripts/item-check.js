@@ -2,7 +2,7 @@
 // Format check for issues and pull requests (see CONTRIBUTING.md and .github/ISSUE_TEMPLATE/*.yml).
 // Pure functions only: no network, no filesystem. Used by intake.yml and reopen.yml through reset-bot.js.
 
-const AREAS = ['Engine', 'GUI', 'TUI', 'Benchmark', 'Docs', 'Other'];
+const AREAS = ['Engine', 'GUI', 'TUI', 'Benchmark', 'Docs', 'Other', 'Model'];
 const TITLE_RE = new RegExp('^\\[(' + AREAS.join('|') + ')\\] \\S');
 const NO_ANSWER = /^(_no response_|none|n\/a|na|-|todo|tbd|\.|\?)$/i;
 const NOT_RUN_LABELS = /^\*\*(passed|failed|not run)\s*:?\*\*\s*:?/gim;
@@ -50,7 +50,28 @@ function findSection(sections, re) {
 }
 
 // Required parts of each issue form: [display name, heading regex, minimum characters of real text].
+// amd_split goes before bug: both forms have a 'What happened' heading, and the AMD report has none of
+// bug's other parts. model_request is PolyStrata's own form (title '[Model] ').
 const FORMS = {
+  amd_split: {
+    detect: /card model and count/i,
+    parts: [
+      ['Card model and count', /card model and count/i, 2],
+      ['Architecture (the gfx name)', /architecture/i, 2],
+      ['ROCm / driver version', /rocm|driver version/i, 2],
+      ['Model and quantization', /model and quantization/i, 2],
+      ['The self-test line', /self-test line/i, 2],
+      ['What happened', /what happened/i, 10],
+    ],
+  },
+  model_request: {
+    detect: /why this model/i,
+    parts: [
+      ['Model', /^model$/i, 3],
+      ['GGUF', /^gguf$/i, 3],
+      ['Why this model?', /why this model/i, 10],
+    ],
+  },
   bug: {
     detect: /what happened/i,
     parts: [
@@ -90,7 +111,7 @@ const FORMS = {
 function checkIssue({ title, body, labels = [], mode = 'intake' }) {
   const missing = [];
   if (!hasAreaPrefix(title)) {
-    missing.push('Start the title with its area: [Engine], [GUI], [TUI], [Benchmark], [Docs] or [Other], then a short description. Example: "[Engine] decode stops after 2 minutes".');
+    missing.push('Start the title with its area: [Engine], [GUI], [TUI], [Benchmark], [Docs], [Other] or [Model], then a short description. Example: "[Engine] decode stops after 2 minutes".');
   }
   const text = stripComments(body);
   const sections = parseSections(text);
@@ -175,7 +196,7 @@ function checklist(missing) {
   return missing.map((m) => '- [ ] ' + m).join('\n');
 }
 
-const CONTRIB = 'https://github.com/Niko1221/Strata/blob/main/.github/CONTRIBUTING.md';
+const CONTRIB = 'https://github.com/simplexai-labs/PolyStrata/blob/main/.github/CONTRIBUTING.md';
 
 function intakeComment(isPull, missing) {
   return [

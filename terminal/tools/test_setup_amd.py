@@ -247,11 +247,11 @@ class GpuLists(unittest.TestCase):
             setup.rocm_root = lambda archs: (calls.setdefault("archs", archs) and root, [str(root / "lib")])
             try:
                 setup.build_engine_hip({"arch": "gfx1201", "archs": ["gfx1201", "gfx1100", "gfx1201"]}, root)
-                self.assertEqual(calls["archs"], ["gfx1100", "gfx1201"])
-                self.assertIn("-DCMAKE_HIP_ARCHITECTURES=gfx1100;gfx1201", calls["defs"])
+                self.assertEqual(calls["archs"], ["gfx1100", "gfx1200", "gfx1201"])
+                self.assertIn("-DCMAKE_HIP_ARCHITECTURES=gfx1100;gfx1200;gfx1201", calls["defs"])
                 import json
                 self.assertEqual(json.loads((root / "engine" / "BUILD.json").read_text())["archs"],
-                                 ["gfx1100", "gfx1201"])
+                                 ["gfx1100", "gfx1200", "gfx1201"])
                 calls.clear()                            # one of those cards alone: already built, no compile
                 setup.build_engine_hip({"arch": "gfx1100"}, root)
                 self.assertNotIn("defs", calls)
@@ -1184,6 +1184,236 @@ class TdrPointer(unittest.TestCase):
         for env in ("STRATA_PF_STEP_SYNC", "STRATA_KV_HOST_DMA"):
             self.assertIn(env, doc)
             self.assertIn(env, (Path(setup.__file__).resolve().parent.parent / "engine" / "src/prefill/prefill.cpp").read_text(encoding="utf-8"))
+
+
+class LinuxHipRdna4ArchExpansion(unittest.TestCase):
+    """Issue #908: Linux HIP builds targeting gfx1201 also compile gfx1200; Windows HIP builds stay unchanged."""
+
+    def test_hip_build_archs(self):
+        self.assertEqual(setup.hip_build_archs("gfx1201"), ["gfx1200", "gfx1201"])
+        self.assertEqual(setup.hip_build_archs(["gfx1201:sramecc-:xnack-"]), ["gfx1200", "gfx1201"])
+        self.assertEqual(setup.hip_build_archs(["gfx1200"]), ["gfx1200"])
+        self.assertEqual(setup.hip_build_archs(["gfx1100"]), ["gfx1100"])
+        self.assertEqual(setup.hip_build_archs(["gfx1030"]), ["gfx1030"])
+        self.assertEqual(setup.hip_build_archs(["gfx1151"]), ["gfx1151"])
+        self.assertEqual(setup.hip_build_archs(["gfx1201", "gfx1100", "gfx1200"]), ["gfx1100", "gfx1200", "gfx1201"])
+
+    def test_build_engine_hip_linux_expands_gfx1201(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            calls = []
+            rocm_archs = []
+            vision_calls = []
+
+            def fake_cmake(src_dir, bdir, target, defs, vcvars, bat):
+                calls.append((target, defs))
+                bdir.mkdir(parents=True, exist_ok=True)
+                (bdir / setup.EXE).write_text("engine")
+
+            def fake_rocm(archs):
+                rocm_archs.append(list(archs))
+                return root / "rocm", [str(root / "rocm" / "lib")]
+
+            def fake_vision(eng, stamp, meta, llama, vsrc, archs, vision):
+                vision_calls.append((list(archs), vision))
+                stamp.write_text(json.dumps({**meta, "vision": vision, "vision_src": vsrc,
+                                             "vision_archs": list(archs)}, indent=1))
+                return eng
+
+            class Sh:
+                which = staticmethod(lambda name: "/usr/bin/" + name)
+                copy2 = staticmethod(lambda a, b: Path(b).write_text(Path(a).read_text()))
+
+            with mock.patch.object(setup, "ROOT", root), mock.patch.object(setup, "WIN", False), \
+                    mock.patch.object(setup, "cmake_build", fake_cmake), \
+                    mock.patch.object(setup, "rocm_root", fake_rocm), \
+                    mock.patch.object(setup, "build_vision_hip", fake_vision), \
+                    mock.patch.object(setup, "shutil", Sh), \
+                    mock.patch.object(setup, "source_hash", lambda parts: "vsrc" if parts == setup.VISION_SOURCES else "esrc"), \
+                    mock.patch.object(setup, "source_version", lambda: "0.1.66"), \
+                    mock.patch.object(setup, "cpu_info", lambda: ("Test CPU", True, False)), \
+                    mock.patch.object(setup, "cpu_floor", lambda avx2: ""), \
+                    mock.patch.object(setup, "stale_binary", lambda exe: False), \
+                    mock.patch.object(setup, "ok", lambda *a: None), \
+                    mock.patch.object(setup, "say", lambda *a: None), \
+                    mock.patch.dict(os.environ, {}, clear=False):
+                setup.build_engine_hip({"arch": "gfx1201"}, root / "llama.cpp")
+                self.assertEqual(len(calls), 1)
+                self.assertIn("-DCMAKE_HIP_ARCHITECTURES=gfx1200;gfx1201", calls[0][1])
+                self.assertEqual(rocm_archs, [["gfx1200", "gfx1201"]])
+                meta = json.loads((root / "engine" / "BUILD.json").read_text(encoding="utf-8"))
+                self.assertEqual(meta["archs"], ["gfx1200", "gfx1201"])
+
+                # Second call with same arch does not rebuild
+                calls.clear()
+                setup.build_engine_hip({"arch": "gfx1201"}, root / "llama.cpp")
+                self.assertEqual(calls, [])
+
+                # Stale BUILD.json with only ["gfx1201"] triggers rebuild
+                (root / "engine" / "BUILD.json").write_text(json.dumps({**meta, "archs": ["gfx1201"]}), encoding="utf-8")
+                setup.build_engine_hip({"arch": "gfx1201"}, root / "llama.cpp")
+                self.assertEqual(len(calls), 1)
+                self.assertIn("-DCMAKE_HIP_ARCHITECTURES=gfx1200;gfx1201", calls[0][1])
+
+                # vision="gpu" passes ["gfx1200", "gfx1201"] to build_vision_hip
+                calls.clear()
+                setup.build_engine_hip({"arch": "gfx1201"}, root / "llama.cpp", vision="gpu")
+                self.assertEqual(calls, [])
+                self.assertEqual(vision_calls, [(["gfx1200", "gfx1201"], "gpu")])
+
+    def test_build_engine_poly_hip_and_readers_linux_expand_gfx1201(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            calls = []
+            rocm_archs = []
+
+            def fake_cmake(src_dir, bdir, target, defs, vcvars, bat):
+                calls.append((target, defs))
+                bdir.mkdir(parents=True, exist_ok=True)
+                (bdir / setup.POLY_EXE).write_text("poly")
+
+            def fake_rocm(archs):
+                rocm_archs.append(list(archs))
+                return root / "rocm", [str(root / "rocm" / "lib")]
+
+            class Sh:
+                which = staticmethod(lambda name: "/usr/bin/" + name)
+                copy2 = staticmethod(lambda a, b: Path(b).write_text(Path(a).read_text()))
+
+            with mock.patch.object(setup, "ROOT", root), mock.patch.object(setup, "WIN", False), \
+                    mock.patch.object(setup, "cmake_build", fake_cmake), \
+                    mock.patch.object(setup, "rocm_root", fake_rocm), \
+                    mock.patch.object(setup, "shutil", Sh), \
+                    mock.patch.object(setup, "source_hash", lambda parts: "psrc"), \
+                    mock.patch.object(setup, "source_version", lambda: "0.1.66"), \
+                    mock.patch.object(setup, "ok", lambda *a: None), \
+                    mock.patch.object(setup, "say", lambda *a: None), \
+                    mock.patch.dict(os.environ, {}, clear=False):
+                eng = setup.build_engine_poly_hip({"arch": "gfx1201"}, root / "llama.cpp")
+                self.assertEqual(len(calls), 1)
+                self.assertIn("-DCMAKE_HIP_ARCHITECTURES=gfx1200;gfx1201", calls[0][1])
+                self.assertEqual(rocm_archs, [["gfx1200", "gfx1201"]])
+                meta = json.loads((eng / "BUILD.json").read_text(encoding="utf-8"))
+                self.assertEqual(meta["archs"], ["gfx1200", "gfx1201"])
+
+                calls.clear()
+                setup.build_engine_poly_hip({"arch": "gfx1201"}, root / "llama.cpp")
+                self.assertEqual(calls, [])
+
+                (eng / "BUILD.json").write_text(json.dumps({**meta, "archs": ["gfx1201"]}), encoding="utf-8")
+                setup.build_engine_poly_hip({"arch": "gfx1201"}, root / "llama.cpp")
+                self.assertEqual(len(calls), 1)
+
+            built_readers = []
+            with mock.patch.object(setup, "source_hash", return_value="v2"), \
+                    mock.patch.object(setup, "build_vision_hip", lambda *a: built_readers.append(a[5:])), \
+                    mock.patch.object(setup, "hip_reader", lambda e, v, g: (v, "reader")):
+                got = setup.poly_hip_readers(eng, "gpu", {"arch": "gfx1201"}, None)
+                self.assertEqual(got, ("gpu", "reader"))
+                self.assertEqual(built_readers, [(["gfx1200", "gfx1201"], "gpu")])
+
+    def test_update_installed_engine_linux_heals_stale_gfx1201_and_skips_complete_rdna4(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            eng = root / "engine"
+            eng.mkdir()
+            (eng / setup.EXE).write_text("engine")
+            built = []
+            with mock.patch.object(setup, "ROOT", root), mock.patch.object(setup, "WIN", False), \
+                    mock.patch.object(setup, "source_hash", lambda parts: "same"), \
+                    mock.patch.object(setup, "stale_binary", lambda exe: False), \
+                    mock.patch.object(setup, "amd_gpus", lambda: [{"arch": "gfx1201", "index": 0}]), \
+                    mock.patch.object(setup, "amd_problem", lambda gpu: None), \
+                    mock.patch.object(setup, "llama_override", lambda: root / "llama.cpp"), \
+                    mock.patch.object(setup, "build_engine_hip",
+                                      lambda gpu, llama, vision="none", portable=False: built.append(gpu)):
+                # Stale local-hip with only ["gfx1201"] triggers rebuild even when src matches
+                (eng / "BUILD.json").write_text(json.dumps({"backend": "hip", "source": "local-hip",
+                                                            "archs": ["gfx1201"], "src": "same"}), encoding="utf-8")
+                setup.update_installed_engine("https://example.invalid", 13)
+                self.assertEqual(len(built), 1)
+
+                # release-hip rdna4 already containing ["gfx1200", "gfx1201"] does not rebuild
+                built.clear()
+                (eng / "BUILD.json").write_text(json.dumps({"backend": "hip", "source": "release-hip",
+                                                            "archs": ["gfx1200", "gfx1201"], "src": "same"}),
+                                                encoding="utf-8")
+                setup.update_installed_engine("https://example.invalid", 13)
+                self.assertEqual(built, [])
+
+    def test_update_poly_engine_linux_heals_stale_gfx1201_and_skips_complete_rdna4(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            eng = root / setup.ENGINE_POLY_DIR
+            eng.mkdir()
+            (eng / setup.POLY_EXE).write_text("poly")
+            cfg = {"exe": str(eng / setup.POLY_EXE), "gpu": 0, "args": [], "lib_dirs": []}
+            built = []
+            prebuilt = mock.Mock(return_value=False)
+            with mock.patch.object(setup, "ROOT", root), mock.patch.object(setup, "WIN", False), \
+                    mock.patch.object(setup, "source_hash", lambda parts: "same"), \
+                    mock.patch.object(setup, "amd_gpus", lambda: [{"arch": "gfx1201", "index": 0}]), \
+                    mock.patch.object(setup, "amd_problem", lambda gpu: None), \
+                    mock.patch.object(setup, "get_llama_cpp", lambda: root / "llama.cpp"), \
+                    mock.patch.object(setup, "get_poly_prebuilt_hip", prebuilt), \
+                    mock.patch.object(setup, "engine_lib_dirs", lambda e: []), \
+                    mock.patch.object(setup, "build_engine_poly_hip",
+                                      lambda gpu, llama, portable=False, **kw: built.append(gpu) or eng):
+                # Stale local-hip with only ["gfx1201"] triggers rebuild even when src matches
+                (eng / "BUILD.json").write_text(json.dumps({"backend": "hip", "source": "local-hip",
+                                                            "archs": ["gfx1201"], "src": "same"}), encoding="utf-8")
+                setup.update_poly_engine(dict(cfg))
+                self.assertEqual(len(built), 1)
+                self.assertEqual(built[0]["archs"], ["gfx1200", "gfx1201"])
+
+                # release-hip rdna4 already containing ["gfx1200", "gfx1201"] does not rebuild
+                built.clear()
+                (eng / "BUILD.json").write_text(json.dumps({"backend": "hip", "source": "release-hip",
+                                                            "archs": ["gfx1200", "gfx1201"], "src": "same"}),
+                                                encoding="utf-8")
+                setup.update_poly_engine(dict(cfg))
+                self.assertEqual(built, [])
+                prebuilt.assert_not_called()
+
+    def test_windows_hip_builds_do_not_expand_gfx1201(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            win_calls = []
+            rocm_win_calls = []
+
+            def fake_cmake(src_dir, bdir, target, defs, vcvars, bat):
+                win_calls.append((target, defs))
+                bdir.mkdir(parents=True, exist_ok=True)
+                for name in (setup.EXE, "strata-device.exe", setup.POLY_EXE):
+                    (bdir / name).write_text("exe")
+
+            def fake_rocm_win(archs):
+                rocm_win_calls.append(list(archs))
+                return root / "rocm", [str(root / "rocm" / "bin")]
+
+            with mock.patch.object(setup, "ROOT", root), mock.patch.object(setup, "WIN", True), \
+                    mock.patch.object(setup, "source_hash", lambda parts: "wsrc"), \
+                    mock.patch.object(setup, "source_version", lambda: "0.1.66"), \
+                    mock.patch.object(setup, "find_vcvars", lambda: "vcvars"), \
+                    mock.patch.object(setup, "rocm_win_root", fake_rocm_win), \
+                    mock.patch.object(setup, "cmake_build", fake_cmake), \
+                    mock.patch.object(setup, "hipblaslt_version", lambda dirs: None), \
+                    mock.patch.object(setup, "hip_runtime_beside_exe", lambda eng: None), \
+                    mock.patch.object(setup, "stale_binary", lambda exe: False), \
+                    mock.patch.object(setup, "ok", lambda *a: None), \
+                    mock.patch.object(setup, "say", lambda *a: None), \
+                    mock.patch.dict(os.environ, {}, clear=False):
+                setup.build_engine_hip({"arch": "gfx1201"}, root / "llama.cpp")
+                setup.build_engine_poly_hip({"arch": "gfx1201"}, root / "llama.cpp")
+
+            self.assertEqual(rocm_win_calls, [["gfx1201"], ["gfx1201"]])
+            self.assertEqual(len(win_calls), 2)
+            for _, defs in win_calls:
+                self.assertIn("-DCMAKE_HIP_ARCHITECTURES=gfx1201", defs)
+            self.assertEqual(json.loads((root / "engine" / "BUILD.json").read_text(encoding="utf-8"))["archs"],
+                             ["gfx1201"])
+            self.assertEqual(json.loads((root / setup.ENGINE_POLY_DIR / "BUILD.json").read_text(encoding="utf-8"))["archs"],
+                             ["gfx1201"])
 
 
 if __name__ == "__main__":

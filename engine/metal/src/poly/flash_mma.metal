@@ -1,6 +1,6 @@
 // Pure Metal 3 simdgroup_matrix FlashAttention kernels (no Metal 4 / MetalPerformancePrimitives).
 // Compiles cleanly under MSL 3.1 on Apple Silicon (macOS 14/15 and macOS 26+).
-// Loads K and V directly from fp16 or q8_0 caches (with ring wrapping) into <= 16 KiB TGSM.
+// Loads K and V directly from fp16 or q8_0 caches (with ring wrapping) into <= 16 KiB TGSM (28 KiB for D=512).
 #include <metal_stdlib>
 using namespace metal;
 
@@ -1008,3 +1008,358 @@ kernel void poly_flash_128_mma(constant Args& a [[buffer(0)]],
 
 template [[host_name("poly_flash_128_mma_0")]] kernel decltype(poly_flash_128_mma<false>) poly_flash_128_mma<false>;
 template [[host_name("poly_flash_128_mma_1")]] kernel decltype(poly_flash_128_mma<true>) poly_flash_128_mma<true>;
+
+// ---- dim == 512 (Gemma 4's global layers), 1 <= per <= 8: poly_flash_256_mma widened to a 512 head. ----
+// Same 128 threads = 4 warps, qt = 8 / per tokens packed per TG, grid = (kv, (rows + qt - 1) / qt, 1), 64-key chunks
+// and FP32 online softmax.  Each lane moves 16 halves of a 512 row; QK^T splits the head in two 256 halves (dh); each
+// warp keeps 16 O tiles (128 output columns).  TG memory = 8,320 + 16,640 + 2,048 + 1,152 + 96 = 28,256 B.
+struct FlashRow512Q8 {
+    uint4 raw;
+    half sc;
+};
+struct FlashRow512F16 {
+    uint4 lo, hi;
+};
+
+inline FlashRow512Q8 flash_prefetch_row512_q8(device const char* q8_codes,
+                                              device const half* q8_scales,
+                                              ulong cs, ulong ss,
+                                              long cell, int kvh, uint lane) {
+    if (cell < 0L) return {uint4(0u), half(0.0h)};
+    const ulong row = ulong(cell);
+    const ulong col_off = ulong(kvh * 512) + ulong(lane * 16u);
+    return {
+        *reinterpret_cast<device const uint4*>(q8_codes + row * cs + col_off),
+        q8_scales[row * ss + ulong(kvh * 16) + ulong(lane >> 1u)]
+    };
+}
+
+inline FlashRow512F16 flash_prefetch_row512_f16(device const half* f16_ptr,
+                                                ulong f16_rs,
+                                                long cell, int kvh, uint lane) {
+    if (cell < 0L) return {uint4(0u), uint4(0u)};
+    device const uint4* src = reinterpret_cast<device const uint4*>(
+        f16_ptr + ulong(cell) * f16_rs + ulong(kvh * 512) + ulong(lane * 16u));
+    return {src[0], src[1]};
+}
+
+inline void flash_store_row512_q8(FlashRow512Q8 b, threadgroup half* dst_row, uint lane) {
+    const float sc = float(b.sc);
+    threadgroup half4* d = reinterpret_cast<threadgroup half4*>(dst_row + lane * 16u);
+    d[0] = half4(float4(as_type<char4>(b.raw.x)) * sc);
+    d[1] = half4(float4(as_type<char4>(b.raw.y)) * sc);
+    d[2] = half4(float4(as_type<char4>(b.raw.z)) * sc);
+    d[3] = half4(float4(as_type<char4>(b.raw.w)) * sc);
+}
+
+inline void flash_store_row512_f16(FlashRow512F16 b, threadgroup half* dst_row, uint lane) {
+    threadgroup uint4* d = reinterpret_cast<threadgroup uint4*>(dst_row + lane * 16u);
+    d[0] = b.lo;
+    d[1] = b.hi;
+}
+
+template <bool IS_Q8>
+kernel void poly_flash_512_mma(constant Args& a [[buffer(0)]],
+                               uint2 tg [[threadgroup_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]]) {
+    constexpr int kQStride = 520;   // 512 + 8 half -> 4 banks mod 32
+    constexpr int kKvStride = 520;  // 512 + 8 half (16-byte aligned rows)
+    constexpr int kPfStride = 64;
+    constexpr int kPhStride = 72;
+
+    threadgroup half sq_h[8][kQStride];                  //  8,320 B
+    threadgroup uint4 skv_raw[(16 * kKvStride) / 8];     // 16,640 B -> skv[16][520] + o_tmp
+    threadgroup float sp_f[8][kPfStride];                //  2,048 B
+    threadgroup uint4 sp_h_raw[(8 * kPhStride) / 8];     //  1,152 B -> sp_h[8][72] + sp_tmp[2][64]
+    threadgroup float s_m[8];
+    threadgroup float s_l[8];
+    threadgroup float s_alpha[8];
+
+    threadgroup half* skv = reinterpret_cast<threadgroup half*>(skv_raw);
+    threadgroup half* sp_h = reinterpret_cast<threadgroup half*>(sp_h_raw);
+    threadgroup float* sp_tmp = reinterpret_cast<threadgroup float*>(sp_h_raw);
+
+    const int per = a.heads / a.kv;
+    const int qt = 8 / per;
+    const int kvh = int(tg.x);
+    const int t0 = int(tg.y) * qt;
+    const int n_tok = min(qt, a.rows - t0);
+    const int active_rows = n_tok * per;
+    const uint lane = tid & 31u;
+    const uint warp = tid >> 5u;
+
+    device const float* q = static_cast<device const float*>(a.p[0]);
+    for (int m = 0; m < 8; ++m) {
+        if (m < active_rows) {
+            const int dt = m / per;
+            const int h_loc = m % per;
+            device const float* q_row = q + (ulong(t0 + dt) * ulong(a.heads) + ulong(kvh * per + h_loc)) * 512ul;
+#pragma clang loop unroll(full)
+            for (uint d = 0u; d < 512u; d += 128u) sq_h[m][tid + d] = half(q_row[tid + d]);
+        } else {
+#pragma clang loop unroll(full)
+            for (uint d = 0u; d < 512u; d += 128u) sq_h[m][tid + d] = half(0.0h);
+        }
+    }
+    if (tid < 8u) {
+        s_m[tid] = -INFINITY;
+        s_l[tid] = 0.0f;
+        s_alpha[tid] = 1.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device const half* k_f16 = static_cast<device const half*>(a.p[1]);
+    device const half* v_f16 = static_cast<device const half*>(a.p[2]);
+    device const char* k_codes = static_cast<device const char*>(a.p[5]);
+    device const half* k_scales = static_cast<device const half*>(a.p[6]);
+    device const char* v_codes = static_cast<device const char*>(a.p[7]);
+    device const half* v_scales = static_cast<device const half*>(a.p[8]);
+    const ulong f16_rs = ulong(a.kv) * 512ul;
+    const ulong q8_cs = ulong(a.kv) * 512ul;
+    const ulong q8_ss = ulong(a.kv) * 16ul;
+
+    // Warp-private 1,040-float slice inside skv (4 rows = 4,160 B): holds all 16 O_acc tiles (1,024 floats) at once.
+    threadgroup float* o_tmp = reinterpret_cast<threadgroup float*>(skv + warp * 4u * uint(kKvStride));
+    const uint kh = warp >> 1u;
+    const uint dh = warp & 1u;
+
+    simdgroup_float8x8 O_acc[16];
+#pragma clang loop unroll(full)
+    for (int j = 0; j < 16; ++j) {
+        O_acc[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+
+    const long first_tg = a.window > 0 ? max(0L, a.pos + long(t0) - long(a.window) + 1L) : 0L;
+    const long last_tg = a.whole ? (a.pos + long(a.rows) - 1L) : (a.pos + long(t0 + n_tok) - 1L);
+
+    for (long c0 = first_tg; c0 <= last_tg; c0 += 64L) {
+        const int n_here = int(min(64L, last_tg - c0 + 1L));
+
+        // Phase 1: Q (8x512) * K_chunk^T (512x64) -> sp_f (8x64), 16 K rows a step.
+        {
+            FlashRow512Q8 kq_buf[4];
+            FlashRow512F16 kf_buf[4];
+#pragma clang loop unroll(full)
+            for (uint r = 0u; r < 4u; ++r) {
+                const long cell = flash_key_cell(c0, int(warp * 4u + r), n_here, a.ring);
+                if (IS_Q8) kq_buf[r] = flash_prefetch_row512_q8(k_codes, k_scales, q8_cs, q8_ss, cell, kvh, lane);
+                else       kf_buf[r] = flash_prefetch_row512_f16(k_f16, f16_rs, cell, kvh, lane);
+            }
+
+            for (int c_tile = 0; c_tile < n_here; c_tile += 16) {
+#pragma clang loop unroll(full)
+                for (uint r = 0u; r < 4u; ++r) {
+                    threadgroup half* dst = skv + (warp * 4u + r) * uint(kKvStride);
+                    if (IS_Q8) flash_store_row512_q8(kq_buf[r], dst, lane);
+                    else       flash_store_row512_f16(kf_buf[r], dst, lane);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                if (c_tile + 16 < n_here) {
+#pragma clang loop unroll(full)
+                    for (uint r = 0u; r < 4u; ++r) {
+                        const long cell = flash_key_cell(c0, c_tile + 16 + int(warp * 4u + r), n_here, a.ring);
+                        if (IS_Q8) kq_buf[r] = flash_prefetch_row512_q8(k_codes, k_scales, q8_cs, q8_ss, cell, kvh, lane);
+                        else       kf_buf[r] = flash_prefetch_row512_f16(k_f16, f16_rs, cell, kvh, lane);
+                    }
+                }
+
+                if (c_tile + int(kh) * 8 < n_here) {
+                    simdgroup_float8x8 S_acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                    const int d_base = int(dh) * 256;
+                    threadgroup half* sk_half = skv + kh * 8u * uint(kKvStride) + d_base;
+#pragma clang loop unroll(full)
+                    for (int d = 0; d < 256; d += 8) {
+                        simdgroup_half8x8 mq, mk;
+                        simdgroup_load(mq, &sq_h[0][d_base + d], kQStride, ulong2(0, 0), false);
+                        simdgroup_load(mk, sk_half + d, kKvStride, ulong2(0, 0), true);
+                        simdgroup_multiply_accumulate(S_acc, mq, mk, S_acc);
+                    }
+                    if (dh == 0u) {
+                        simdgroup_store(S_acc, &sp_f[0][c_tile + int(kh) * 8], kPfStride, ulong2(0, 0), false);
+                    } else {
+                        simdgroup_store(S_acc, sp_tmp + kh * 64u, 8, ulong2(0, 0), false);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                const uint mh = tid >> 4u;
+                const uint mc = tid & 15u;
+                if (c_tile + int(mc) < n_here) {
+                    sp_f[mh][c_tile + int(mc)] += sp_tmp[(mc >> 3u) * 64u + mh * 8u + (mc & 7u)];
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        // Phase 2: FP32 online softmax (as poly_flash_256_mma).
+        for (int hh = 0; hh < 2; ++hh) {
+            const int m = int(warp) + hh * 4;
+            if (m < active_rows) {
+                const int dt = m / per;
+                const long own = a.pos + long(t0 + dt);
+                const long lo_m = a.window > 0 ? max(0L, own - long(a.window) + 1L) : 0L;
+                const long hi_m = a.whole ? (a.pos + long(a.rows) - 1L) : own;
+                const long k0_pos = c0 + long(lane);
+                const long k1_pos = k0_pos + 32L;
+                const bool valid0 = (int(lane) < n_here) && (k0_pos >= lo_m) && (k0_pos <= hi_m);
+                const bool valid1 = (int(lane) + 32 < n_here) && (k1_pos >= lo_m) && (k1_pos <= hi_m);
+                const float s0 = valid0 ? (sp_f[m][lane] * a.scale) : -INFINITY;
+                const float s1 = valid1 ? (sp_f[m][lane + 32u] * a.scale) : -INFINITY;
+                const float m_chunk = simd_max(max(s0, s1));
+                float alpha = 1.0f;
+                float w0 = 0.0f;
+                float w1 = 0.0f;
+                if (m_chunk != -INFINITY) {
+                    const float m_old = s_m[m];
+                    const float m_new = max(m_old, m_chunk);
+                    alpha = (m_old == -INFINITY) ? 0.0f : exp(m_old - m_new);
+                    w0 = valid0 ? exp(s0 - m_new) : 0.0f;
+                    w1 = valid1 ? exp(s1 - m_new) : 0.0f;
+                    const float l_chunk = simd_sum(w0 + w1);
+                    if (lane == 0u) {
+                        s_m[m] = m_new;
+                        s_l[m] = fma(s_l[m], alpha, l_chunk);
+                    }
+                }
+                sp_h[m * kPhStride + int(lane)] = half(w0);
+                sp_h[m * kPhStride + int(lane) + 32] = half(w1);
+                if (lane == 0u) s_alpha[m] = alpha;
+            } else {
+                sp_h[m * kPhStride + int(lane)] = half(0.0h);
+                sp_h[m * kPhStride + int(lane) + 32] = half(0.0h);
+                if (lane == 0u) s_alpha[m] = 1.0f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Phase 3: P (8x64) * V_chunk (64x512) -> O_acc[0..15] (8x128 per warp).
+        if (c0 > first_tg) {
+            bool need_rescale = false;
+            for (int m = 0; m < active_rows; ++m) {
+                if (s_alpha[m] != 1.0f) need_rescale = true;
+            }
+            if (need_rescale) {
+                const uint r0 = lane >> 3u;
+                const uint r1 = (lane + 32u) >> 3u;
+                const float a0 = s_alpha[r0];
+                const float a1 = s_alpha[r1];
+#pragma clang loop unroll(full)
+                for (int j = 0; j < 16; ++j) {
+                    simdgroup_store(O_acc[j], o_tmp + uint(j) * 64u, 8, ulong2(0, 0), false);
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(full)
+                for (uint j = 0u; j < 16u; ++j) {
+                    o_tmp[j * 64u + lane] *= a0;
+                    o_tmp[j * 64u + lane + 32u] *= a1;
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(full)
+                for (int j = 0; j < 16; ++j) {
+                    simdgroup_load(O_acc[j], o_tmp + uint(j) * 64u, 8, ulong2(0, 0), false);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+
+        {
+            FlashRow512Q8 vq_buf[4];
+            FlashRow512F16 vf_buf[4];
+#pragma clang loop unroll(full)
+            for (uint r = 0u; r < 4u; ++r) {
+                const long cell = flash_key_cell(c0, int(warp * 4u + r), n_here, a.ring);
+                if (IS_Q8) vq_buf[r] = flash_prefetch_row512_q8(v_codes, v_scales, q8_cs, q8_ss, cell, kvh, lane);
+                else       vf_buf[r] = flash_prefetch_row512_f16(v_f16, f16_rs, cell, kvh, lane);
+            }
+
+            const uint d_warp = warp * 128u;
+            for (int k0 = 0; k0 < n_here; k0 += 16) {
+#pragma clang loop unroll(full)
+                for (uint r = 0u; r < 4u; ++r) {
+                    threadgroup half* dst = skv + (warp * 4u + r) * uint(kKvStride);
+                    if (IS_Q8) flash_store_row512_q8(vq_buf[r], dst, lane);
+                    else       flash_store_row512_f16(vf_buf[r], dst, lane);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                if (k0 + 16 < n_here) {
+#pragma clang loop unroll(full)
+                    for (uint r = 0u; r < 4u; ++r) {
+                        const long cell = flash_key_cell(c0, k0 + 16 + int(warp * 4u + r), n_here, a.ring);
+                        if (IS_Q8) vq_buf[r] = flash_prefetch_row512_q8(v_codes, v_scales, q8_cs, q8_ss, cell, kvh, lane);
+                        else       vf_buf[r] = flash_prefetch_row512_f16(v_f16, f16_rs, cell, kvh, lane);
+                    }
+                }
+
+                simdgroup_half8x8 mp0;
+                simdgroup_load(mp0, sp_h + k0, kPhStride, ulong2(0, 0), false);
+#pragma clang loop unroll(full)
+                for (int j = 0; j < 16; ++j) {
+                    simdgroup_half8x8 mv;
+                    simdgroup_load(mv, skv + d_warp + uint(j) * 8u, kKvStride, ulong2(0, 0), false);
+                    simdgroup_multiply_accumulate(O_acc[j], mp0, mv, O_acc[j]);
+                }
+                if (k0 + 8 < n_here) {
+                    simdgroup_half8x8 mp1;
+                    simdgroup_load(mp1, sp_h + k0 + 8, kPhStride, ulong2(0, 0), false);
+                    threadgroup half* sv1 = skv + 8u * uint(kKvStride) + d_warp;
+#pragma clang loop unroll(full)
+                    for (int j = 0; j < 16; ++j) {
+                        simdgroup_half8x8 mv;
+                        simdgroup_load(mv, sv1 + uint(j) * 8u, kKvStride, ulong2(0, 0), false);
+                        simdgroup_multiply_accumulate(O_acc[j], mp1, mv, O_acc[j]);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+    }
+
+    // Phase 4: O_acc[0..15] / s_l -> out.
+    const uint r0 = lane >> 3u;
+    const uint c0_l = lane & 7u;
+    const uint r1 = (lane + 32u) >> 3u;
+    const float l0 = (int(r0) < active_rows) ? s_l[r0] : 0.0f;
+    const float l1 = (int(r1) < active_rows) ? s_l[r1] : 0.0f;
+    const float inv_l0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
+    const float inv_l1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
+#pragma clang loop unroll(full)
+    for (int j = 0; j < 16; ++j) {
+        simdgroup_store(O_acc[j], o_tmp + uint(j) * 64u, 8, ulong2(0, 0), false);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    device float* out = static_cast<device float*>(a.p[3]);
+    const uint d_base = warp * 128u + c0_l;
+    if (int(r0) < active_rows) {
+        const int dt0 = int(r0) / per;
+        const int h0 = int(r0) % per;
+        device float* o_row0 = out + (ulong(t0 + dt0) * ulong(a.heads) + ulong(kvh * per + h0)) * 512ul;
+#pragma clang loop unroll(full)
+        for (uint j = 0u; j < 16u; ++j) {
+            o_row0[ulong(d_base + j * 8u)] = o_tmp[j * 64u + lane] * inv_l0;
+        }
+    }
+    if (int(r1) < active_rows) {
+        const int dt1 = int(r1) / per;
+        const int h1 = int(r1) % per;
+        device float* o_row1 = out + (ulong(t0 + dt1) * ulong(a.heads) + ulong(kvh * per + h1)) * 512ul;
+#pragma clang loop unroll(full)
+        for (uint j = 0u; j < 16u; ++j) {
+            o_row1[ulong(d_base + j * 8u)] = o_tmp[j * 64u + lane + 32u] * inv_l1;
+        }
+    }
+    if (a.p[10] && warp == 0u && int(lane) < active_rows) {
+        const int m = int(lane);
+        const int dt = m / per;
+        const int h_loc = m % per;
+        const float ls = s_l[m];
+        device float* ml = static_cast<device float*>(a.p[10]) +
+                           2ul * (ulong(t0 + dt) * ulong(a.heads) + ulong(kvh * per + h_loc));
+        ml[0] = (ls > 0.0f) ? s_m[m] : -INFINITY;
+        ml[1] = ls;
+    }
+}
+
+template [[host_name("poly_flash_512_mma_0")]] kernel decltype(poly_flash_512_mma<false>) poly_flash_512_mma<false>;
+template [[host_name("poly_flash_512_mma_1")]] kernel decltype(poly_flash_512_mma<true>) poly_flash_512_mma<true>;

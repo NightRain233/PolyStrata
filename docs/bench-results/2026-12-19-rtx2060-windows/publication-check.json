@@ -1,0 +1,183 @@
+{
+  "measured": "2026-12-19",
+  "release": {
+    "tag": "v0.2.20-poly.16",
+    "commit": "bb3381bda362cfac82dd15ae5ff791f95672f9ce",
+    "sha256": "99c37fa38eeac5e2913df41c9aeb8cfb2d99c98e5ba7dbe8989f1a1162bfaae5",
+    "bytes": 84602368,
+    "build_metadata": {
+      "source": "local",
+      "version": "0.1.66",
+      "archs": [
+        75
+      ],
+      "cuda": "13.0"
+    },
+    "provenance": "Both campaigns used the same local SM75 Release build of the unmodified official tag. Verified against both manifests and the installed BUILD.json."
+  },
+  "model_sha256": {
+    "Swift-Qwen4-35B-A3B-IQ4_XS-00001-of-00002.gguf": "5789d454f5edafd01ad383212d223d30ed7c6859c1525f98f8c251adb45bb2b3",
+    "Swift-Qwen4-35B-A3B-IQ4_XS-00002-of-00002.gguf": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+  },
+  "seed_sha256": "03a6057febe08baa8c538ea986e9435051a62fb440c01f0f18ff5326626db4bf",
+  "fixtures": {
+    "warmup": {
+      "request_sha256": "3674bc6fe4581b7dbc6d025fb2a3b4ac391c59daaf1884e4e9b519ddda3bbbf7",
+      "token_ids_sha256": "43923fb8e01b766cc1b101103d135240b8b0c3f72f8bac6e9148f372b374b3ae",
+      "expected_input_tokens": 48,
+      "max_tokens": 16
+    },
+    "W1": {
+      "request_sha256": "0516cf1c00778fd2a8f91e8a52f63e819bdc65bfce35fc91009a6dd0dce3975a",
+      "token_ids_sha256": "4b37c30baa823189f9841c5caa69ea3d3667ecc68ccf27a3e42eb4996f500a73",
+      "expected_input_tokens": 159,
+      "max_tokens": 768
+    },
+    "W2": {
+      "request_sha256": "c48a1ed48048a6751edfe98d625a62698f2e42a76463ad9765b1b0a08dbecf9e",
+      "token_ids_sha256": "050786232285c4482764c360f25e0b7905a230f5c1d28c809d9d9ebe01f274c4",
+      "expected_input_tokens": 3072,
+      "max_tokens": 256
+    },
+    "W3": {
+      "request_sha256": "6cde9d79a84842035ff39f84ef8a131f9bd8684939e582f724b1aae48a5efcaf",
+      "token_ids_sha256": "42cf7f1fed791929df51d7a04d78dfda79f692370148350b9f95608737c23c7e",
+      "expected_input_tokens": 40960,
+      "max_tokens": 256
+    }
+  },
+  "campaigns": {
+    "B1": {
+      "status": "B1_COMPLETE",
+      "manifest_sha256": "b010cd1c7629f7bc96924e8c533f618fc0159a5da0961f2bbaed409d2ce1e120",
+      "summary_sha256": "70f30085d2aef5735e935ba1a90c25831e455ac431f886e2fcdf2d1d072cf7f3",
+      "sessions": 9,
+      "measured": 27,
+      "validity": {
+        "verified_official_binary": true,
+        "identical_model_identity": true,
+        "correct_physical_gpu_selection": true,
+        "documented_configuration_differences": true,
+        "comparable_workload_token_counts": true,
+        "cold_prefill_zero_reuse": true,
+        "semantic_checks_pass": true,
+        "exact_output_parity_all": false,
+        "no_cuda_errors_or_oom": true,
+        "clean_diagnostic_shutdown": true,
+        "logs_intact": true
+      }
+    },
+    "B2": {
+      "status": "B2_CONFIGURATION_TRADEOFF",
+      "manifest_sha256": "a9dc8a8dd6d40e941be1fd2b474bc158d90af62849fabf13aa9216e2a97dfa04",
+      "summary_sha256": "1dcbd5d0ae648559aeda404da7ed3d849b05ddc8f59c2dd6a98114d62ee40d82",
+      "sessions": 6,
+      "measured": 12,
+      "validity": {
+        "verified_official_binary": true,
+        "identical_model_identity": true,
+        "correct_physical_gpu_selection": true,
+        "documented_configuration_differences": true,
+        "comparable_workload_token_counts": true,
+        "cold_prefill_zero_reuse": true,
+        "semantic_checks_pass": true,
+        "exact_output_parity_all": false,
+        "no_cuda_errors_or_oom": true,
+        "no_detected_production_interference": true,
+        "clean_diagnostic_shutdown": true,
+        "logs_intact": true,
+        "matched_inputs_and_config": true,
+        "complete": true,
+        "expected_counts": true
+      }
+    }
+  },
+  "route": {
+    "repository": "simplexai-labs/PolyStrata",
+    "base": "main",
+    "type": "results-only community benchmark PR",
+    "folder": "docs/bench-results/2026-12-19-rtx2060-windows",
+    "reviewed": [
+      ".github/CONTRIBUTING.md",
+      ".github/ISSUE_TEMPLATE/benchmark.yml",
+      ".github/pull_request_template.md",
+      "AGENTS.md",
+      "docs/COMMUNITY_BENCHMARKS.md",
+      "docs/BENCHMARK_PROTOCOL.md"
+    ],
+    "related": [
+      "pull/739",
+      "pull/616",
+      "issues/534",
+      "issues/579",
+      "issues/818",
+      "issues/819",
+      "pull/880"
+    ],
+    "duplicate_check": "Targeted open and closed issue and PR search for RTX 2060, Turing, dual vs single, asymmetric PCIe and WDDM/DXGI. No matching paired study identified.",
+    "report": "README.md",
+    "protocol": "Custom community measurements outside the draft standard."
+  },
+  "calculations": {
+    "B2_D_over_A_W2_medians": 4.873731980779499,
+    "B2_W2_pairs": [
+      4.979350631707648,
+      4.181151952364594,
+      4.750266951414842
+    ],
+    "median_pair_ratio": 4.750266951414842,
+    "B2_W1_pct": -8.529098051458162,
+    "B2_W2_latency_reduction_pct": 69.70205421989981,
+    "B1_W3_B_R1_sensitivity_C_over_B": 1.6609847362687948,
+    "cross_campaign": {
+      "C_over_D_W1_decode": 1.1186416575418439,
+      "C_over_D_W2_decode": 1.6307169852659251,
+      "D_over_C_W2_prefill": 1.373210016358374,
+      "C_minus_D_ms": -359,
+      "C_minus_D_gpu_J": -117.61699999999996
+    }
+  },
+  "checks": {
+    "arms": "A/B/C/D normalized config matches archived round 1",
+    "request_bytes": "All four generated bodies match original SHA-256",
+    "statistics": "Median, min, max and n checked against summaries for prefill, decode, TTFT, end-to-end and energy across all 13 groups",
+    "timing_minutes_approx": 41.83,
+    "review_date": "2026-12-19",
+    "rounding": "Use canonical unrounded table inputs for ratios. B1 W1 A 76.605 and W2 C 397.350 rounded half up in draft.",
+    "limitations": "Private seed identified by digest only. No fresh runs or standard protocol validation.",
+    "related_work_review": {
+      "date": "2026-12-19",
+      "issue": 818,
+      "comments_reviewed": [
+        7795641457,
+        7812306735,
+        7829420141
+      ],
+      "mtp_fix": "26cdc8573323de55597a3df707e0a3be8e71836d",
+      "follow_up": "Reporter confirmed MTP fix. Guard concern separate, residual gap unexplained, physical workaround untested in that comment. PR 880 open in draft."
+    },
+    "portable_links": "Package files use ./ relative links. External citations use public PolyStrata HTTPS URLs."
+  },
+  "hygiene": {
+    "result": "PASS",
+    "scope": "All package files including metadata. Field allowlist, synthetic requests, selected engine lines, local identifiers, filesystem and network addresses, secret patterns, CSV formulas, relative links and request hashes checked.",
+    "omitted": [
+      "model weights",
+      "profile contents",
+      "private traffic",
+      "raw logs",
+      "system identifiers"
+    ]
+  },
+  "file_sha256": {
+    ".gitattributes": "07012a4d711b6636e733a5cfe41b5905b84e76233d8a8bbf1c1e0671872f39d9",
+    "README.md": "ea4e1f0f3ada59daf522ebc1f198f2d76f4667ac4a301d673fedb317548582cc",
+    "REPRODUCE.md": "f3c9947e5bfc189536decc378b541ff35cefe838cde1a87a2e3ea8203b2a43ba",
+    "results.csv": "f09927029ca7c23b5fcc86077ba660d12113375be8e8c79ed223f15865b76ca7",
+    "session.py": "98370dc3215361d91c1e1084a1781b5cb4817686c0d9c3d41275bf257fa06ebd",
+    "W1.json": "0516cf1c00778fd2a8f91e8a52f63e819bdc65bfce35fc91009a6dd0dce3975a",
+    "W2.json": "c48a1ed48048a6751edfe98d625a62698f2e42a76463ad9765b1b0a08dbecf9e",
+    "W3.json": "b26237d957c5c3af18ff5080cf4e7cd5086a9c6ae32f59053a9d79c02206ddfe",
+    "warmup.json": "3674bc6fe4581b7dbc6d025fb2a3b4ac391c59daaf1884e4e9b519ddda3bbbf7"
+  }
+}

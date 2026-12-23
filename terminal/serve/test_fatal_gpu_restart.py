@@ -72,6 +72,14 @@ class FatalGpuRestart(unittest.TestCase):
         self.assertTrue(eng.ended)                                  # the next request starts the engine at once
         self.assertTrue(eng.last_err.startswith("fatal GPU error"))
 
+    def test_fatal_gpu_error_preserves_device_id(self):
+        eng = types.SimpleNamespace(last_err=None, ended=False)
+        with self.assertRaises(S.EngineDied) as cm:
+            S.StrataEngine._raise_if_fatal_gpu(eng, "ERR fatal GPU error: native MMVQ launch (device 1): unspecified launch failure")
+        self.assertIn("unspecified launch failure", str(cm.exception))
+        self.assertIn("(device 1)", eng.last_err)
+        self.assertTrue(eng.ended)
+
     def test_an_ordinary_engine_error_stays_a_bad_request(self):
         eng = types.SimpleNamespace(last_err=None, ended=False)
         S.StrataEngine._raise_if_fatal_gpu(eng, "ERR the prompt (9 tokens) and max_new 5 are more than the context 8")   # no exception

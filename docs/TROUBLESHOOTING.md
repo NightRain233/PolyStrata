@@ -46,10 +46,11 @@ run the one-line installer once more; it keeps models and settings. Control and 
 numbers. A PolyStrata copy is updated as in [updating](INSTALL.md#updating).
 
 **A new engine misbehaves after an update.**
-Stop the model, then run `strata components rollback`. An update keeps the engine it
-replaced (one generation, about 210 MiB). Source-checkout engines use a separate rollback workflow, in `engine\.previous`:
-`python terminal/setup.py --rollback-engine` puts the old one back and keeps the newer one there, so run it again to go forward
-(#670). It is described in [source setup](SOURCE_INSTALL.md).
+Stop the model, then run `strata components rollback`. An update keeps one previous engine.
+In a Windows or Linux source checkout, run `python terminal/setup.py --rollback-engine` to swap the installed and
+previous engines. Run it again to go forward. If more than one rollback is available, name the engine folder, for
+example `python terminal/setup.py --rollback-engine engine-poly`. Use `--rollback-engine engine --cuda 12` for a
+CUDA 12 installation of the Strata project's engine. See [source setup](SOURCE_INSTALL.md).
 
 **Checking what is installed: `strata doctor`.**
 It is a read-only check of the installed engine parts (it changes nothing): which engine and helper files a saved model

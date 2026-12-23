@@ -4877,6 +4877,368 @@ void test_wave2_materialize_blocks_f16(BasinHostQuant hq, bool paged, bool disab
     gpu::stream_destroy(st);
 }
 
+// ---- Packed I/O optimization: V-skip summary rebuild, reusable scratch, block-major I/O, deferred Case C ----
+void test_packed_io_opt_multisegment_and_deferred(BasinIndexMode idx_mode, BasinHostQuant hq_mode,
+                                                  BasinHotQuant hotq_mode, bool paged, bool disable_uva) {
+    if (paged && disable_uva) return;
+    std::printf("[T25] Packed I/O opt (idx=%s, host=%s, hot=%s, paged=%s, uva=%s)...\n",
+                basinkv_index_mode_name(idx_mode), basinkv_host_quant_name(hq_mode),
+                basinkv_hot_quant_name(hotq_mode), paged ? "on" : "off", disable_uva ? "off" : "on");
+
+    gpu::Stream st = nullptr;
+    check_gpu(gpu::stream_create(&st), "t25 stream");
+
+    BasinKvConfig cfg;
+    cfg.n_layers = 2;
+    cfg.n_head_q = 8;
+    cfg.n_head_kv = 2;
+    cfg.head_dim = 128;
+    cfg.rope_dim = 64;
+    cfg.block_size = 16;
+    cfg.sink_blocks = 2;
+    cfg.sparse_blocks = 10;
+    cfg.local_blocks = 4; // W = 16 -> W * B = 256 resident tokens
+    cfg.max_seq_len = 1024;
+    cfg.transfer_cap = 4;
+    cfg.index_mode = idx_mode;
+    cfg.host_quant = hq_mode;
+    cfg.hot_quant = hotq_mode;
+    cfg.disable_uva = disable_uva;
+
+    const int32_t Hq = cfg.n_head_q, Hk = cfg.n_head_kv, D = cfg.head_dim, B = cfg.block_size;
+    const size_t kv_stride = static_cast<size_t>(Hk) * D;
+    const size_t hq_stride = static_cast<size_t>(Hq) * D;
+    const int32_t import_len = 507; // 31 full blocks + 11 open tail (> W * B = 256)
+    const int32_t dec_steps  = 18;  // crosses block 31->32 boundary at 512 -> 525
+    const int32_t total_n    = import_len + dec_steps;
+    const int32_t needle_blk = 7;
+
+    std::mt19937 rng(25001u + static_cast<unsigned>(idx_mode) * 31u + static_cast<unsigned>(hq_mode) * 17u +
+                     static_cast<unsigned>(hotq_mode) * 7u + (paged ? 3u : 0u) + (disable_uva ? 1u : 0u));
+    std::normal_distribution<float> nd(0.0f, 0.75f);
+    std::vector<float> h_k(static_cast<size_t>(total_n) * kv_stride);
+    std::vector<float> h_v(static_cast<size_t>(total_n) * kv_stride);
+    std::vector<float> h_q(static_cast<size_t>(dec_steps) * hq_stride);
+    for (float& x : h_k) x = nd(rng);
+    for (float& x : h_v) x = nd(rng);
+    for (float& x : h_q) x = nd(rng);
+    for (int32_t t = 0; t < B; ++t) {
+        for (int32_t h = 0; h < Hk; ++h) {
+            for (int32_t d = 0; d < D; ++d) {
+                const size_t idx = (static_cast<size_t>(needle_blk * B + t) * Hk + h) * D + d;
+                h_k[idx] = 3.5f * h_q[static_cast<size_t>(h * (Hq / Hk)) * D + d];
+                h_v[idx] = (d % 2 == 0) ? 1.25f : -0.75f;
+            }
+        }
+    }
+
+    float *d_k = nullptr, *d_v = nullptr, *d_q = nullptr, *d_oa = nullptr, *d_ob = nullptr, *d_sc = nullptr;
+    uint16_t *d_mka = nullptr, *d_mva = nullptr, *d_mkb = nullptr, *d_mvb = nullptr;
+    long long* d_pos = nullptr;
+    check_gpu(gpu::malloc_device(&d_k, h_k.size() * sizeof(float)), "t25 dk");
+    check_gpu(gpu::malloc_device(&d_v, h_v.size() * sizeof(float)), "t25 dv");
+    check_gpu(gpu::malloc_device(&d_q, h_q.size() * sizeof(float)), "t25 dq");
+    check_gpu(gpu::malloc_device(&d_oa, hq_stride * sizeof(float)), "t25 oa");
+    check_gpu(gpu::malloc_device(&d_ob, hq_stride * sizeof(float)), "t25 ob");
+    check_gpu(gpu::malloc_device(&d_sc, static_cast<size_t>(Hk) * cfg.max_blocks() * sizeof(float)), "t25 sc");
+    check_gpu(gpu::malloc_device(&d_mka, static_cast<size_t>(total_n) * kv_stride * sizeof(uint16_t)), "t25 mka");
+    check_gpu(gpu::malloc_device(&d_mva, static_cast<size_t>(total_n) * kv_stride * sizeof(uint16_t)), "t25 mva");
+    check_gpu(gpu::malloc_device(&d_mkb, static_cast<size_t>(total_n) * kv_stride * sizeof(uint16_t)), "t25 mkb");
+    check_gpu(gpu::malloc_device(&d_mvb, static_cast<size_t>(total_n) * kv_stride * sizeof(uint16_t)), "t25 mvb");
+    check_gpu(gpu::malloc_device(&d_pos, sizeof(long long)), "t25 dpos");
+    check_gpu(gpu::memcpy_sync(d_k, h_k.data(), h_k.size() * sizeof(float), gpu::kHostToDevice), "t25 h2d k");
+    check_gpu(gpu::memcpy_sync(d_v, h_v.data(), h_v.size() * sizeof(float), gpu::kHostToDevice), "t25 h2d v");
+    check_gpu(gpu::memcpy_sync(d_q, h_q.data(), h_q.size() * sizeof(float), gpu::kHostToDevice), "t25 h2d q");
+
+    std::shared_ptr<BasinKvBlockStore> store;
+    if (paged) store = BasinKvBlockStore::create(cfg, 8, 0, 800);
+
+    auto init_pool = [&](BasinKvPool& p) {
+        if (paged) p.init(cfg, store);
+        else       p.init(cfg);
+    };
+
+    BasinKvPool src_pool, single_pool, multi_pool;
+    init_pool(src_pool);
+    init_pool(single_pool);
+    init_pool(multi_pool);
+
+    const size_t row_b = src_pool.packed_row_bytes();
+    std::vector<std::vector<uint8_t>> packed(static_cast<size_t>(cfg.n_layers),
+                                             std::vector<uint8_t>(static_cast<size_t>(import_len) * row_b));
+    for (int32_t l = 0; l < cfg.n_layers; ++l) {
+        src_pool.append_prefill_chunk_f32(l, d_k, d_v, 0, import_len, st);
+        src_pool.export_rows_packed(l, 0, import_len, packed[static_cast<size_t>(l)].data(), st);
+    }
+
+    // 1) Single-segment vs 5-segment restore (including short->sparse crossing, intra-tail while deferred,
+    //    exact block boundary completion, and open-tail continuation).
+    const int32_t segs[][2] = {{0, 117}, {117, 193}, {310, 7}, {317, 179}, {496, 11}};
+    for (int32_t l = 0; l < cfg.n_layers; ++l) {
+        const auto& src_b = packed[static_cast<size_t>(l)];
+        single_pool.import_rows_packed(l, src_b.data(), 0, import_len, st);
+        for (const auto& sg : segs) {
+            multi_pool.import_rows_packed(l, src_b.data() + static_cast<size_t>(sg[0]) * row_b, sg[0], sg[1], st);
+        }
+    }
+
+    auto read_mat = [&](BasinKvPool& p, int32_t l, int32_t row0, int32_t cnt,
+                        uint16_t* dk, uint16_t* dv, std::vector<uint16_t>& hk, std::vector<uint16_t>& hv) {
+        p.materialize_range_f16(l, row0, cnt, dk, dv, st);
+        check_gpu(gpu::stream_synchronize(st), "t25 mat sync");
+        hk.resize(static_cast<size_t>(cnt) * kv_stride);
+        hv.resize(static_cast<size_t>(cnt) * kv_stride);
+        check_gpu(gpu::memcpy_sync(hk.data(), dk, hk.size() * sizeof(uint16_t), gpu::kDeviceToHost), "t25 d2h mk");
+        check_gpu(gpu::memcpy_sync(hv.data(), dv, hv.size() * sizeof(uint16_t), gpu::kDeviceToHost), "t25 d2h mv");
+    };
+
+    const bool is_q8 = (hotq_mode == BasinHotQuant::kQ8_0);
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    auto run_attend = [&](BasinKvPool& p, int32_t l, const float* q_row, int32_t pos, float* d_out) {
+        const int64_t epos = p.effective_pos(pos);
+        if (is_q8) {
+            const Kvq8 kq{p.hot_k_q8(l), p.hot_k_scale(l), kv_stride};
+            const Kvq8 vq{p.hot_v_q8(l), p.hot_v_scale(l), kv_stride};
+            attend(q_row, nullptr, nullptr, epos, 1, nullptr, 1, d_out, D, Hq, Hk, scale, st, 0, 0, false, nullptr, 0, 0, kq, vq);
+        } else {
+            attend(q_row, p.hot_k(l), p.hot_v(l), epos, 1, nullptr, 1, d_out, D, Hq, Hk, scale, st);
+        }
+    };
+
+    // Verify BEFORE settling: full & unaligned packed export, rebuilt summaries, and full materialize_range_f16 (incl. open tail).
+    for (int32_t l = 0; l < cfg.n_layers; ++l) {
+        const auto& src_b = packed[static_cast<size_t>(l)];
+        std::vector<uint8_t> out_s(src_b.size()), out_m(src_b.size());
+        single_pool.export_rows_packed(l, 0, import_len, out_s.data(), st);
+        multi_pool.export_rows_packed(l, 0, import_len, out_m.data(), st);
+        expect_true(out_s == src_b && out_m == src_b, "t25 deferred export_rows_packed is 100% bit-identical");
+
+        // Unaligned block-major slice export checks (sub-block, cross-block, and open-tail boundary).
+        for (const auto& sl : std::vector<std::pair<int32_t, int32_t>>{{5, 7}, {13, 379}, {491, 16}}) {
+            std::vector<uint8_t> sl_s(static_cast<size_t>(sl.second) * row_b);
+            std::vector<uint8_t> sl_m(sl_s.size());
+            single_pool.export_rows_packed(l, sl.first, sl.second, sl_s.data(), st);
+            multi_pool.export_rows_packed(l, sl.first, sl.second, sl_m.data(), st);
+            expect_true(std::memcmp(sl_s.data(), src_b.data() + static_cast<size_t>(sl.first) * row_b, sl_s.size()) == 0 &&
+                            sl_s == sl_m,
+                        "t25 unaligned block-major slice export_rows_packed is 100% bit-identical");
+        }
+
+        // Rebuilt Quest / Sphere summaries (V-skip rebuild) must match bit-for-bit and rank planted needle #1.
+        if (idx_mode == BasinIndexMode::kQuestInt8) {
+            std::vector<int8_t> mn_s, mx_s, mn_m, mx_m;
+            std::vector<float> smn_s, smx_s, smn_m, smx_m;
+            single_pool.read_quest_index(l, mn_s, mx_s, smn_s, smx_s, st);
+            multi_pool.read_quest_index(l, mn_m, mx_m, smn_m, smx_m, st);
+            expect_true(mn_s == mn_m && mx_s == mx_m && smn_s == smn_m && smx_s == smx_m,
+                        "t25 multi-segment Quest summary index matches single-segment bit-identically");
+        } else {
+            std::vector<uint8_t> pk_s, pk_m;
+            std::vector<float> sc_s, sc_m;
+            std::vector<uint16_t> rad_s, rad_m;
+            single_pool.read_sphere_index(l, pk_s, sc_s, rad_s, st);
+            multi_pool.read_sphere_index(l, pk_m, sc_m, rad_m, st);
+            expect_true(pk_s == pk_m && sc_s == sc_m && rad_s == rad_m,
+                        "t25 multi-segment Sphere summary index matches single-segment bit-identically");
+        }
+
+        multi_pool.score_layer_f32(l, d_q, d_sc, st);
+        check_gpu(gpu::stream_synchronize(st), "t25 score sync");
+        std::vector<float> h_sc(static_cast<size_t>(Hk) * cfg.max_blocks());
+        check_gpu(gpu::memcpy_sync(h_sc.data(), d_sc, h_sc.size() * sizeof(float), gpu::kDeviceToHost), "t25 d2h sc");
+        const int32_t nb = (import_len + B - 1) / B;
+        const int32_t elig_end = nb - cfg.local_blocks;
+        for (int32_t h = 0; h < Hk; ++h) {
+            int32_t best_b = -1;
+            float best_v = -std::numeric_limits<float>::infinity();
+            for (int32_t b = cfg.sink_blocks; b < elig_end; ++b) {
+                const float v = h_sc[static_cast<size_t>(h) * cfg.max_blocks() + b];
+                if (v > best_v) { best_v = v; best_b = b; }
+            }
+            expect_true(best_b == needle_blk, "t25 V-skip rebuilt summary ranks planted needle #1");
+        }
+
+        // Materialize all rows [0..507) (including open tail from host!) while still deferred.
+        std::vector<uint16_t> ks, vs, km, vm;
+        read_mat(single_pool, l, 0, import_len, d_mka, d_mva, ks, vs);
+        read_mat(multi_pool, l, 0, import_len, d_mkb, d_mvb, km, vm);
+        expect_true(ks == km && vs == vm, "t25 deferred materialize_range_f16 (incl. open tail) is 100% bit-identical");
+
+        // Settle via read_page_tables: page tables must match bit-identically and satisfy invariants.
+        std::vector<int32_t> g_s, c_s, g_m, c_m;
+        single_pool.read_page_tables(l, g_s, c_s, st);
+        multi_pool.read_page_tables(l, g_m, c_m, st);
+        expect_true(g_s == g_m && c_s == c_m, "t25 multi-segment page tables match single-segment bit-identically");
+        verify_page_table_invariants(multi_pool, l, "t25_multi_settled");
+    }
+
+    // 2) Decode attention parity across block boundary [507..525).
+    for (int32_t s = 0; s < dec_steps; ++s) {
+        const int32_t pos = import_len + s;
+        const float* k_row = d_k + static_cast<size_t>(pos) * kv_stride;
+        const float* v_row = d_v + static_cast<size_t>(pos) * kv_stride;
+        const float* q_row = d_q + static_cast<size_t>(s) * hq_stride;
+        for (int32_t l = 0; l < cfg.n_layers; ++l) {
+            single_pool.append_decode_token_f32(l, k_row, v_row, pos, st);
+            run_attend(single_pool, l, q_row, pos, d_oa);
+            single_pool.submit_lookahead_f32(l, q_row, st);
+
+            multi_pool.append_decode_token_f32(l, k_row, v_row, pos, st);
+            run_attend(multi_pool, l, q_row, pos, d_ob);
+            multi_pool.submit_lookahead_f32(l, q_row, st);
+
+            check_gpu(gpu::stream_synchronize(st), "t25 dec sync");
+            std::vector<float> oa(hq_stride), ob(hq_stride);
+            check_gpu(gpu::memcpy_sync(oa.data(), d_oa, oa.size() * sizeof(float), gpu::kDeviceToHost), "t25 d2h oa");
+            check_gpu(gpu::memcpy_sync(ob.data(), d_ob, ob.size() * sizeof(float), gpu::kDeviceToHost), "t25 d2h ob");
+            expect_true(oa == ob, "t25 multi-segment post-restore decode attention is 100% bit-identical");
+        }
+    }
+
+    // 3) Overwrite (first < seq_len), truncate_layer (same-block & cross-block), append_prefill_chunk_f32,
+    //    copy_from, capture_prefix_cow, and graph-decode guard right after deferred import.
+    {
+        BasinKvPool ref_imp;
+        init_pool(ref_imp);
+        for (int32_t l = 0; l < cfg.n_layers; ++l)
+            ref_imp.import_rows_packed(l, packed[static_cast<size_t>(l)].data(), 0, import_len, st);
+        std::vector<uint16_t> kr_def, vr_def;
+        read_mat(ref_imp, 0, 0, import_len, d_mka, d_mva, kr_def, vr_def);
+        std::vector<int32_t> g_ref, c_ref;
+        ref_imp.read_page_tables(0, g_ref, c_ref, st);
+        std::vector<uint16_t> kr_all, vr_all;
+        read_mat(ref_imp, 0, 0, import_len, d_mka, d_mva, kr_all, vr_all);
+
+        // (a) Overwrite while deferred (intra-tail & cross-block)
+        {
+            BasinKvPool ow_pool;
+            init_pool(ow_pool);
+            ow_pool.import_rows_packed(0, packed[0].data(), 0, import_len, st);
+            ow_pool.import_rows_packed(0, packed[0].data() + static_cast<size_t>(501) * row_b, 501, 6, st);
+            ow_pool.import_rows_packed(0, packed[0].data() + static_cast<size_t>(280) * row_b, 280, import_len - 280, st);
+            std::vector<uint16_t> k_ow, v_ow;
+            read_mat(ow_pool, 0, 0, import_len, d_mkb, d_mvb, k_ow, v_ow);
+            expect_true(k_ow == kr_def && v_ow == vr_def, "t25 overwrite right after deferred import is bit-identical while deferred");
+            verify_page_table_invariants(ow_pool, 0, "t25_ow");
+            read_mat(ow_pool, 0, 0, import_len, d_mkb, d_mvb, k_ow, v_ow);
+            expect_true(k_ow == kr_all && v_ow == vr_all, "t25 overwrite right after deferred import is bit-identical after settle");
+        }
+
+        // (b) truncate_layer right after deferred import (same open block 507->501, cross-block 501->300, short 300->150)
+        {
+            BasinKvPool tr_pool;
+            init_pool(tr_pool);
+            tr_pool.import_rows_packed(0, packed[0].data(), 0, import_len, st);
+            tr_pool.truncate_layer(0, 501, st);
+            std::vector<uint16_t> k_tr, v_tr;
+            read_mat(tr_pool, 0, 0, 501, d_mkb, d_mvb, k_tr, v_tr);
+            expect_true(std::memcmp(k_tr.data(), kr_all.data(), static_cast<size_t>(501) * kv_stride * sizeof(uint16_t)) == 0 &&
+                            std::memcmp(v_tr.data(), vr_all.data(), static_cast<size_t>(501) * kv_stride * sizeof(uint16_t)) == 0,
+                        "t25 same-block truncate right after deferred import preserves host open tail bit-identically");
+            verify_page_table_invariants(tr_pool, 0, "t25_tr501");
+            tr_pool.truncate_layer(0, 300, st);
+            verify_page_table_invariants(tr_pool, 0, "t25_tr300");
+            tr_pool.truncate_layer(0, 150, st);
+            verify_page_table_invariants(tr_pool, 0, "t25_tr150");
+        }
+
+        // (c) Unaligned append_prefill_chunk_f32 right after deferred import (completes host open tail block 31)
+        {
+            BasinKvPool pf_def, pf_set;
+            init_pool(pf_def);
+            init_pool(pf_set);
+            pf_def.import_rows_packed(0, packed[0].data(), 0, import_len, st);
+            pf_set.import_rows_packed(0, packed[0].data(), 0, import_len, st);
+            pf_set.join_all_pending(st); // explicitly settle pf_set first
+            pf_def.append_prefill_chunk_f32(0, d_k + static_cast<size_t>(import_len) * kv_stride,
+                                            d_v + static_cast<size_t>(import_len) * kv_stride, import_len, dec_steps, st);
+            pf_set.append_prefill_chunk_f32(0, d_k + static_cast<size_t>(import_len) * kv_stride,
+                                            d_v + static_cast<size_t>(import_len) * kv_stride, import_len, dec_steps, st);
+            std::vector<uint16_t> kp_d, vp_d, kp_s, vp_s;
+            read_mat(pf_def, 0, 0, total_n, d_mka, d_mva, kp_d, vp_d);
+            read_mat(pf_set, 0, 0, total_n, d_mkb, d_mvb, kp_s, vp_s);
+            expect_true(kp_d == kp_s && vp_d == vp_s, "t25 unaligned prefill after deferred import matches settled pool bit-identically");
+        }
+
+        // (d) copy_from right after deferred import (no manual settle!)
+        {
+            BasinKvPool cf_src, cf_dst;
+            init_pool(cf_src);
+            init_pool(cf_dst);
+            for (int32_t l = 0; l < cfg.n_layers; ++l)
+                cf_src.import_rows_packed(l, packed[static_cast<size_t>(l)].data(), 0, import_len, st);
+            cf_dst.copy_from(cf_src, st);
+            std::vector<int32_t> g_cf, c_cf;
+            cf_dst.read_page_tables(0, g_cf, c_cf, st);
+            expect_true(g_cf == g_ref && c_cf == c_ref, "t25 copy_from right after deferred import reproduces exact page tables");
+            std::vector<uint16_t> k_cf, v_cf;
+            read_mat(cf_dst, 0, 0, import_len, d_mkb, d_mvb, k_cf, v_cf);
+            expect_true(k_cf == kr_all && v_cf == vr_all, "t25 copy_from right after deferred import reproduces exact K/V");
+        }
+
+        // (e) capture_prefix_cow + mount_prefix_cow right after deferred import (paged mode)
+        if (paged) {
+            BasinKvPool cow_src, cow_dst;
+            init_pool(cow_src);
+            init_pool(cow_dst);
+            for (int32_t l = 0; l < cfg.n_layers; ++l)
+                cow_src.import_rows_packed(l, packed[static_cast<size_t>(l)].data(), 0, import_len, st);
+            const uint64_t snap_id = cow_src.capture_prefix_cow(import_len, st);
+            expect_true(snap_id != 0, "t25 capture_prefix_cow right after deferred import succeeds");
+            expect_true(cow_dst.mount_prefix_cow(snap_id, -1, st), "t25 mount_prefix_cow after deferred capture succeeds");
+            std::vector<int32_t> g_cw, c_cw;
+            cow_dst.read_page_tables(0, g_cw, c_cw, st);
+            expect_true(g_cw == g_ref && c_cw == c_ref, "t25 CoW mounted page tables match reference");
+            std::vector<uint16_t> k_cw, v_cw;
+            read_mat(cow_dst, 0, 0, import_len, d_mkb, d_mvb, k_cw, v_cw);
+            expect_true(k_cw == kr_all && v_cw == vr_all, "t25 CoW mounted K/V matches reference");
+            store->release_prefix(snap_id, st);
+        }
+
+        // (f) Graph decode guard while deferred + automatic settle via join_all_pending() (UVA mode)
+        if (!disable_uva) {
+            BasinKvPool g_pool, e_pool;
+            init_pool(g_pool);
+            init_pool(e_pool);
+            g_pool.import_rows_packed(0, packed[0].data(), 0, import_len, st);
+            e_pool.import_rows_packed(0, packed[0].data(), 0, import_len, st);
+            const long long p0 = import_len;
+            check_gpu(gpu::memcpy_sync(d_pos, &p0, sizeof(long long), gpu::kHostToDevice), "t25 dpos");
+            expect_throws([&] {
+                g_pool.append_decode_token_graph_f32(0, d_k + static_cast<size_t>(import_len) * kv_stride,
+                                                     d_v + static_cast<size_t>(import_len) * kv_stride, d_pos, st);
+            }, "t25 graph decode before settle throws");
+            g_pool.join_all_pending(st);
+            g_pool.append_decode_token_graph_f32(0, d_k + static_cast<size_t>(import_len) * kv_stride,
+                                                 d_v + static_cast<size_t>(import_len) * kv_stride, d_pos, st);
+            g_pool.sync_host_state(st);
+            e_pool.append_decode_token_f32(0, d_k + static_cast<size_t>(import_len) * kv_stride,
+                                           d_v + static_cast<size_t>(import_len) * kv_stride, import_len, st);
+            std::vector<uint16_t> kg, vg, ke, ve;
+            read_mat(g_pool, 0, 0, import_len + 1, d_mka, d_mva, kg, vg);
+            read_mat(e_pool, 0, 0, import_len + 1, d_mkb, d_mvb, ke, ve);
+            expect_true(kg == ke && vg == ve, "t25 graph decode after join_all_pending settle matches eager bit-identically");
+        }
+    }
+
+    if (paged) {
+        expect_true(store->verify(st).consistent, "t25 paged store accounting consistent after all deferred packed ops");
+    }
+
+    gpu::free_device(d_pos);
+    gpu::free_device(d_mvb);
+    gpu::free_device(d_mkb);
+    gpu::free_device(d_mva);
+    gpu::free_device(d_mka);
+    gpu::free_device(d_sc);
+    gpu::free_device(d_ob);
+    gpu::free_device(d_oa);
+    gpu::free_device(d_q);
+    gpu::free_device(d_v);
+    gpu::free_device(d_k);
+    gpu::stream_destroy(st);
+}
+
 }  // namespace
 
 int main() {
@@ -4964,6 +5326,17 @@ int main() {
     test_wave2_materialize_blocks_f16(BasinHostQuant::kWhtInt4, true, false);
     test_wave2_materialize_blocks_f16(BasinHostQuant::kInt8, false, true);
     test_wave2_materialize_blocks_f16(BasinHostQuant::kWhtInt4, false, true);
+    test_packed_io_opt_multisegment_and_deferred(BasinIndexMode::kQuestInt8,  BasinHostQuant::kInt8,    BasinHotQuant::kF16,  false, false);
+    test_packed_io_opt_multisegment_and_deferred(BasinIndexMode::kQuestInt8,  BasinHostQuant::kInt8,    BasinHotQuant::kF16,  false, true);
+    test_packed_io_opt_multisegment_and_deferred(BasinIndexMode::kQuestInt8,  BasinHostQuant::kInt8,    BasinHotQuant::kF16,  true,  false);
+    test_packed_io_opt_multisegment_and_deferred(BasinIndexMode::kSphereInt4, BasinHostQuant::kWhtInt4, BasinHotQuant::kF16,  false, false);
+    test_packed_io_opt_multisegment_and_deferred(BasinIndexMode::kSphereInt4, BasinHostQuant::kWhtInt4, BasinHotQuant::kF16,  false, true);
+    test_packed_io_opt_multisegment_and_deferred(BasinIndexMode::kSphereInt4, BasinHostQuant::kWhtInt4, BasinHotQuant::kF16,  true,  false);
+    test_packed_io_opt_multisegment_and_deferred(BasinIndexMode::kQuestInt8,  BasinHostQuant::kInt8,    BasinHotQuant::kQ8_0, false, false);
+    test_packed_io_opt_multisegment_and_deferred(BasinIndexMode::kQuestInt8,  BasinHostQuant::kInt8,    BasinHotQuant::kQ8_0, true,  false);
+    test_packed_io_opt_multisegment_and_deferred(BasinIndexMode::kSphereInt4, BasinHostQuant::kWhtInt4, BasinHotQuant::kQ8_0, false, false);
+    test_packed_io_opt_multisegment_and_deferred(BasinIndexMode::kSphereInt4, BasinHostQuant::kWhtInt4, BasinHotQuant::kQ8_0, false, true);
+    test_packed_io_opt_multisegment_and_deferred(BasinIndexMode::kSphereInt4, BasinHostQuant::kWhtInt4, BasinHotQuant::kQ8_0, true,  false);
 
     if (g_failures > 0) {
         std::fprintf(stderr, "poly_basinkv_parity: %d failure(s)\n", g_failures);

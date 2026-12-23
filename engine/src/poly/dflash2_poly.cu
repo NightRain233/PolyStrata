@@ -6677,6 +6677,100 @@ bool DFlash2Drafter::copy_slot_ring(int from_slot, int to_slot, std::string& err
     return true;
 }
 
+size_t DFlash2Drafter::slot_ring_bytes() const {
+    if (!impl_ || !impl_->loaded) return 0;
+    const size_t ring_elems = (size_t) kRing * (size_t) impl_->cfg.num_kv_heads * (size_t) kHd;
+    const size_t elem_b = impl_->kv_bf16 ? sizeof(uint16_t) : sizeof(float);
+    return (size_t) impl_->cfg.num_layers * 2u * ring_elems * elem_b + (size_t) kRing * sizeof(int64_t);
+}
+
+bool DFlash2Drafter::save_slot_ring_host(int slot, void* host_dst, int32_t& epoch_out, std::string& err) {
+    if (!impl_ || !impl_->loaded) {
+        err = "dflash2_poly: not loaded";
+        return false;
+    }
+    if (slot < 0 || slot >= num_slot_rings() || !host_dst) {
+        err = "dflash2_poly: save_slot_ring_host invalid args";
+        return false;
+    }
+    if (!context_wait(err) || !early_commit_sync(err)) return false;
+    const OnDevice on_dev(impl_->device);
+    if (impl_->launched) {
+        (void) cudaStreamSynchronize(impl_->cs);
+        impl_->launched = false;
+    }
+    const auto& src = impl_->ring_of(slot);
+    const size_t ring_elems = (size_t) kRing * (size_t) impl_->cfg.num_kv_heads * (size_t) kHd;
+    const size_t elem_b = impl_->kv_bf16 ? sizeof(uint16_t) : sizeof(float);
+    const size_t kv_bytes = ring_elems * elem_b;
+    uint8_t* p = static_cast<uint8_t*>(host_dst);
+    for (int l = 0; l < impl_->cfg.num_layers; ++l) {
+        const void* ks = impl_->kv_bf16 ? (const void*) src.kring_b[l] : (const void*) src.kring[l];
+        const void* vs = impl_->kv_bf16 ? (const void*) src.vring_b[l] : (const void*) src.vring[l];
+        if (cudaMemcpyAsync(p, ks, kv_bytes, cudaMemcpyDeviceToHost, impl_->cs) != cudaSuccess ||
+            cudaMemcpyAsync(p + kv_bytes, vs, kv_bytes, cudaMemcpyDeviceToHost, impl_->cs) != cudaSuccess) {
+            err = std::string("dflash2_poly: save_slot_ring_host kv: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        p += 2u * kv_bytes;
+    }
+    if (cudaMemcpyAsync(p, src.tag, (size_t) kRing * sizeof(int64_t), cudaMemcpyDeviceToHost, impl_->cs) !=
+        cudaSuccess) {
+        err = std::string("dflash2_poly: save_slot_ring_host tag: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    if (cudaStreamSynchronize(impl_->cs) != cudaSuccess) {
+        err = std::string("dflash2_poly: save_slot_ring_host sync: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    epoch_out = src.epoch;
+    return true;
+}
+
+bool DFlash2Drafter::load_slot_ring_host(int slot, const void* host_src, int32_t epoch_in, std::string& err) {
+    if (!impl_ || !impl_->loaded) {
+        err = "dflash2_poly: not loaded";
+        return false;
+    }
+    if (slot < 0 || slot >= num_slot_rings() || !host_src) {
+        err = "dflash2_poly: load_slot_ring_host invalid args";
+        return false;
+    }
+    if (!context_wait(err) || !early_commit_sync(err)) return false;
+    const OnDevice on_dev(impl_->device);
+    if (impl_->launched) {
+        (void) cudaStreamSynchronize(impl_->cs);
+        impl_->launched = false;
+    }
+    auto& dst = impl_->ring_of(slot);
+    const size_t ring_elems = (size_t) kRing * (size_t) impl_->cfg.num_kv_heads * (size_t) kHd;
+    const size_t elem_b = impl_->kv_bf16 ? sizeof(uint16_t) : sizeof(float);
+    const size_t kv_bytes = ring_elems * elem_b;
+    const uint8_t* p = static_cast<const uint8_t*>(host_src);
+    for (int l = 0; l < impl_->cfg.num_layers; ++l) {
+        void* kd = impl_->kv_bf16 ? (void*) dst.kring_b[l] : (void*) dst.kring[l];
+        void* vd = impl_->kv_bf16 ? (void*) dst.vring_b[l] : (void*) dst.vring[l];
+        if (cudaMemcpyAsync(kd, p, kv_bytes, cudaMemcpyHostToDevice, impl_->cs) != cudaSuccess ||
+            cudaMemcpyAsync(vd, p + kv_bytes, kv_bytes, cudaMemcpyHostToDevice, impl_->cs) != cudaSuccess) {
+            err = std::string("dflash2_poly: load_slot_ring_host kv: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        p += 2u * kv_bytes;
+    }
+    if (cudaMemcpyAsync(dst.tag, p, (size_t) kRing * sizeof(int64_t), cudaMemcpyHostToDevice, impl_->cs) !=
+        cudaSuccess) {
+        err = std::string("dflash2_poly: load_slot_ring_host tag: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    dst.epoch = epoch_in;
+    if (slot == 0) impl_->epoch = dst.epoch;
+    if (cudaStreamSynchronize(impl_->cs) != cudaSuccess) {
+        err = std::string("dflash2_poly: load_slot_ring_host sync: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    return true;
+}
+
 bool DFlash2Drafter::context_slot(int slot, const float* taps_dev, int64_t n, int64_t pos0, std::string& err) {
     if (!impl_->loaded) {
         err = "dflash2_poly: not loaded";

@@ -915,7 +915,8 @@ def main() -> int:
     import argparse
     ap = argparse.ArgumentParser()
     ap.add_argument("--gguf", required=True)
-    ap.add_argument("--out", required=True)
+    ap.add_argument("--out", required=True,
+                    help="pack/model directory that receives the tokenizer/ subfolder (point the server's tokenizer setting at <out>/tokenizer)")
     ap.add_argument("--check", action="store_true", help="round-trip a corpus and report")
     args = ap.parse_args()
     cfg = extract(args.gguf, args.out)

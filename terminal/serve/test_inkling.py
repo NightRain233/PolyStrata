@@ -155,6 +155,23 @@ class Blocks(unittest.TestCase):
         self.assertEqual([(e.call.name, e.call.arguments) for e in evs if e.kind == "tool_call"],
                          [("get_weather", {"city": "Rome"})])
 
+    def test_tool_call_recovered_when_boundaries_omitted_10163(self):
+        """upstream #10163: recover tool call when model omits <|end_message|> and/or <|message_model|>."""
+        body = '{"name":"get_weather","args":{"city":"Rome"}}'
+        cases = [
+            ("get_weather<|content_invoke_tool_json|>" + body + END, "", "get_weather"),
+            ("<|message_model|><|content_thinking|>plan<|content_invoke_tool_json|>" + body + END, "plan", ""),
+            (THINK + "get_weather<|content_invoke_tool_json|>" + body + END, "the capital of Italy", "get_weather"),
+        ]
+        for text, want_r, want_c in cases:
+            for step in (1, 5, 1000):
+                with self.subTest(text=text[:40], step=step):
+                    evs = read(text, step, tools=SCHEMA)
+                    self.assertEqual(said(evs, "reasoning"), want_r)
+                    self.assertEqual(said(evs, "content"), want_c)
+                    self.assertEqual([(e.call.name, e.call.arguments) for e in evs if e.kind == "tool_call"],
+                                     [("get_weather", {"city": "Rome"})])
+
 
 class InklingTokens(ByteTokenizer):
     SPECIALS = ["<|message_system|>", "<|message_user|>", "<|message_tool|>", "<|message_model|>", "<|content_text|>",

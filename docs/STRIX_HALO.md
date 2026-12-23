@@ -70,7 +70,7 @@ the default is about half of the RAM) and `amd_iommu=off`. Both are host setting
 The engine build needs no llama.cpp checkout.
 
 ```sh
-git clone https://github.com/Niko1221/Strata.git && cd PolyStrata
+git clone https://github.com/simplexai-labs/PolyStrata.git && cd PolyStrata
 cmake -S engine -B build-halo -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF \
   -DCMAKE_HIP_ARCHITECTURES=gfx1151 \

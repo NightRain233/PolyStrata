@@ -10,6 +10,7 @@
 #include "dflash2_poly.hpp"
 #include "draft_head_q4.hpp"
 #include "repack.hpp"
+#include "temp_mmap_buf.hpp"
 
 #include "launch.hpp"
 #include "strata/gpu/metal.hpp"
@@ -1694,7 +1695,7 @@ bool DmtpDrafter::load(const std::string& path, int device, std::string& err, co
         (size_t) wide * (size_t) std::max(lr, hc),
         (size_t) C.vocab_size * (size_t) R,
     });
-    std::vector<uint16_t> host_buf;
+    strata::poly::TempMmapBuf<uint16_t> host_buf;
     uint16_t* d_stage = nullptr;
     if (cudaMalloc((void**) &d_stage, max_mat_elems * 2) != cudaSuccess) {
         err = "dmtp_poly: out of device memory for load staging";
@@ -1706,7 +1707,7 @@ bool DmtpDrafter::load(const std::string& path, int device, std::string& err, co
     } free_stage{d_stage};
 
     auto read_bf16 = [&](const std::string& name, std::initializer_list<int64_t> want,
-                         std::vector<uint16_t>& dst) -> bool {
+                         strata::poly::TempMmapBuf<uint16_t>& dst) -> bool {
         const SafeTensorsFile::Entry* e = st.find(name);
         if (!e) { err = "dmtp_poly: missing tensor " + name; return false; }
         if (e->dtype != "BF16") { err = "dmtp_poly: tensor " + name + " is " + e->dtype + ", expected BF16"; return false; }
@@ -1714,7 +1715,7 @@ bool DmtpDrafter::load(const std::string& path, int device, std::string& err, co
         int64_t elems = 1;
         for (int64_t w : want) elems *= w;
         if (e->bytes != (uint64_t) elems * 2) { err = "dmtp_poly: wrong byte size for " + name; return false; }
-        dst.resize((size_t) elems);
+        dst.resize_discard((size_t) elems);
         sf.seekg((std::streamoff) e->offset);
         sf.read(reinterpret_cast<char*>(dst.data()), (std::streamsize) e->bytes);
         if (!sf) { err = "dmtp_poly: short read on " + name; return false; }
@@ -1860,7 +1861,7 @@ bool DmtpDrafter::load(const std::string& path, int device, std::string& err, co
         if (!impl->pred_cb || !impl->succ_cb) return false;
 
         impl->layers.resize((size_t) C.num_layers);
-        std::vector<uint16_t> q_tmp, g_tmp, qg_tmp;
+        strata::poly::TempMmapBuf<uint16_t> q_tmp, g_tmp, qg_tmp;
         for (int l = 0; l < C.num_layers; ++l) {
             const std::string p = "layers." + std::to_string(l) + ".";
             LayerWeights& L = impl->layers[(size_t) l];
@@ -1870,7 +1871,7 @@ bool DmtpDrafter::load(const std::string& path, int device, std::string& err, co
 
             if (!read_bf16(p + "self_attn.q_proj.weight", {AQ, N}, q_tmp)) return false;
             if (!read_bf16(p + "self_attn.output_gate_proj.weight", {AQ, N}, g_tmp)) return false;
-            qg_tmp.resize(size_t(2) * size_t(AQ) * size_t(N));
+            qg_tmp.resize_discard(size_t(2) * size_t(AQ) * size_t(N));
             for (int h = 0; h < C.num_heads; ++h) {
                 for (int r = 0; r < C.head_dim; ++r) {
                     std::memcpy(&qg_tmp[(size_t(2 * h) * C.head_dim + r) * N],
@@ -1903,7 +1904,7 @@ bool DmtpDrafter::load(const std::string& path, int device, std::string& err, co
         return false;
     }
 
-    host_buf.clear(); host_buf.shrink_to_fit();
+    host_buf.release();
     cudaFree(d_stage);
     d_stage = nullptr;
 

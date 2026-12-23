@@ -50,6 +50,7 @@ class BuildScript(unittest.TestCase):
             with mock.patch.object(setup, "WIN", True), mock.patch.object(setup, "ROOT", root), \
                     mock.patch.object(setup.acquisition, "require"), \
                     mock.patch.object(setup, "ensure_build_tools", return_value=("cmake", NINJA)), \
+                    mock.patch.object(setup, "vcvars_has_windows_sdk", return_value=True), \
                     mock.patch.object(setup, "fresh_if_other_generator"), \
                     mock.patch.object(setup, "run", side_effect=lambda *a, **k: seen.append(a[0]) or mock.Mock(returncode=0)):
                 setup.cmake_build(root / "src", root / "build", "strata",

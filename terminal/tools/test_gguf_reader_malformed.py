@@ -172,5 +172,41 @@ class ReaderCompatibility(unittest.TestCase):
         self.refused(header(1) + gstr(b'w') + struct.pack('<I', 2**32 - 1) + bytes(12))
 
 
+def tensor_nd(name: bytes, shape: tuple[int, ...], type_id: int, offset: int) -> bytes:
+    return gstr(name) + struct.pack(f"<I{len(shape)}QIQ", len(shape), *shape, type_id, offset)
+
+
+class TrailingSingletonDimensions(unittest.TestCase):
+    def test_trims_trailing_singleton_dimensions(self):
+        cases = [
+            ((256, 1, 1, 1), [256]),
+            ((256, 64, 1, 1), [256, 64]),
+            ((256, 512, 128, 1), [256, 512, 128]),
+            ((1, 1, 1, 1), [1]),
+            ((256, 0, 1, 1), [256, 0]),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            for idx, (padded, want) in enumerate(cases):
+                with self.subTest(padded=padded):
+                    p_pad = Path(tmp) / f"pad_{idx}.gguf"
+                    p_raw = Path(tmp) / f"raw_{idx}.gguf"
+                    p_pad.write_bytes(pad(header(1) + tensor_nd(b"w", padded, 0, 0), 0))
+                    p_raw.write_bytes(pad(header(1) + tensor_nd(b"w", tuple(want), 0, 0), 0))
+                    t_pad = GGUFFile(p_pad).tensors[0]
+                    t_raw = GGUFFile(p_raw).tensors[0]
+                    self.assertEqual(t_pad.shape, want)
+                    self.assertEqual(t_pad.expected_bytes(), t_raw.expected_bytes())
+
+    def test_split_engine_scan_model_reports_experts_for_4d_padded_tensor(self):
+        from strata_control.split_engine import scan_model
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "model.gguf"
+            p.write_bytes(pad(header(1) + tensor_nd(b"blk.0.ffn_gate_exps.weight", (256, 512, 128, 1), 8, 0), 0))
+            facts = scan_model(p)
+            self.assertEqual(facts.experts, 128)
+            self.assertEqual(facts.layers, 1)
+
+
 if __name__ == "__main__":
     unittest.main()

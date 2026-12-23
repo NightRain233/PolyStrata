@@ -205,47 +205,113 @@ constexpr int kTypeBF16_Id = 30;
 std::atomic<int> g_gr_fast_override{-1};
 
 int q4_device_sm_count() {
-    static const int mp = [] {
-        int dev = 0, val = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess) return 0;
-        if (cudaDeviceGetAttribute(&val, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) return 0;
-        return val;
-    }();
-    return mp;
+    static std::atomic<int> mp_cache[64] = {};   // 0: unqueried, -1: unavailable, >0: SM count
+    int dev = -1;
+    const cudaError_t derr = cudaGetDevice(&dev);
+    if (derr != cudaSuccess || dev < 0) {
+        if (derr != cudaSuccess) (void) cudaGetLastError();
+        return 0;
+    }
+    if (dev < 64) {
+        int val = mp_cache[dev].load(std::memory_order_relaxed);
+        if (val == 0) {
+            int attr = 0;
+            if (cudaDeviceGetAttribute(&attr, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess) {
+                val = attr > 0 ? attr : -1;
+            } else {
+                (void) cudaGetLastError();
+                val = -1;
+            }
+            mp_cache[dev].store(val, std::memory_order_relaxed);
+        }
+        return val > 0 ? val : 0;
+    }
+    int attr = 0;
+    if (cudaDeviceGetAttribute(&attr, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return 0;
+    }
+    return attr > 0 ? attr : 0;
 }
 
 bool q4_device_sm80() {
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
-    static const bool ok = [] {
-        int dev = 0, major = 0;
-        return cudaGetDevice(&dev) == cudaSuccess &&
-               cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-               major >= 8;
-    }();
-    return ok;
+    static std::atomic<int> sm80_cache[64] = {};   // 0: unqueried, 1: <SM80, 2: SM80+
+    int dev = -1;
+    const cudaError_t derr = cudaGetDevice(&dev);
+    if (derr != cudaSuccess || dev < 0) {
+        if (derr != cudaSuccess) (void) cudaGetLastError();
+        return false;
+    }
+    if (dev < 64) {
+        int c = sm80_cache[dev].load(std::memory_order_relaxed);
+        if (c == 0) {
+            int major = 0;
+            const bool ok = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess;
+            if (!ok) (void) cudaGetLastError();
+            c = (ok && major >= 8) ? 2 : 1;
+            sm80_cache[dev].store(c, std::memory_order_relaxed);
+        }
+        return c == 2;
+    }
+    int major = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return major >= 8;
 #else
     return false;
 #endif
 }
 
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+/// Per-device SM80+ capability cache for compiled CUDA kernels on mixed-GPU splits (#713).
+template <typename KernelFn>
+bool q4_kernel_sm80(std::atomic<int> (&cache)[64], KernelFn fn) {
+    int dev = -1;
+    const cudaError_t derr = cudaGetDevice(&dev);
+    if (derr != cudaSuccess || dev < 0) {
+        if (derr != cudaSuccess) (void) cudaGetLastError();
+        return false;
+    }
+    auto query = [&]() -> bool {
+        cudaFuncAttributes attr{};
+        if (cudaFuncGetAttributes(&attr, fn) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        return attr.binaryVersion >= 80 || attr.ptxVersion >= 80;
+    };
+    if (dev < 64) {
+        int c = cache[dev].load(std::memory_order_relaxed);
+        if (c == 0) {
+            c = query() ? 2 : 1;
+            cache[dev].store(c, std::memory_order_relaxed);
+        }
+        return c == 2;
+    }
+    return query();
+}
+#endif
+
 bool q4_gr_fast_active() noexcept {
     const int ov = g_gr_fast_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
+    static const int env_mode = [] {
         const char* v = std::getenv("STRATA_POLY_GR_FAST");
-        if (v != nullptr && v[0] != '\0') return v[0] != '0';
-#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
-        // Low-SM CUDA GPUs (e.g. 26-SM RTX 5060 Laptop) gain +10.9% on AR with 0-ULP parity;
-        // high-SM GPUs (SM >= 64, e.g. 114-SM RTX 4090 D) use GR_FUSED instead (-21% MTP if GR_FAST forced).
-        const int sm = q4_device_sm_count();
-        return sm > 0 && sm < 64;
-#else
-        // On AMD RDNA HIP GPUs, inline-quant fence-free GR eliminates 160 __threadfence()+atomics
-        // and 80 q4_gr_quant_lo_pdl launches per token (opt-out via STRATA_POLY_GR_FAST=0).
-        return true;
-#endif
+        if (v != nullptr && v[0] != '\0') return v[0] != '0' ? 1 : 0;
+        return -1;
     }();
-    return env_on;
+    if (env_mode >= 0) return env_mode != 0;
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    // Low-SM CUDA GPUs (e.g. 26-SM RTX 5060 Laptop) gain +10.9% on AR with 0-ULP parity;
+    // high-SM GPUs (SM >= 64, e.g. 114-SM RTX 4090 D) use GR_FUSED instead (-21% MTP if GR_FAST forced).
+    const int sm = q4_device_sm_count();
+    return sm > 0 && sm < 64;
+#else
+    return false;
+#endif
 }
 
 __device__ __forceinline__ int load_int_b2(const void* x, int i32) {
@@ -5622,14 +5688,8 @@ bool q4_gr_down_q8_mma(const void* w, const void* xn_xq,
         const char* v = std::getenv("STRATA_POLY_GR_DOWN_MMA");
         return !(v && v[0] == '0');
     }();
-    static const bool gr_down_mma_sm80 = [] {
-        cudaFuncAttributes attr{};
-        if (cudaFuncGetAttributes(&attr, q4_gr_down_q8_mma_splitk_kernel<1>) != cudaSuccess) {
-            (void) cudaGetLastError();
-            return false;
-        }
-        return attr.binaryVersion >= 80 || attr.ptxVersion >= 80;
-    }();
+    static std::atomic<int> gr_down_mma_cache[64] = {};
+    const bool gr_down_mma_sm80 = q4_kernel_sm80(gr_down_mma_cache, q4_gr_down_q8_mma_splitk_kernel<1>);
     const int ov = g_gr_fast_override.load(std::memory_order_relaxed);
     if (!gr_down_mma_on || ov == 0) return false;
     if (!w || !xn_xq || !lo || !splitk_scratch) return false;
@@ -5799,14 +5859,8 @@ bool q4_gr_up_gate_mean_quant(int w_type, const void* w_up, const void* lo_xq, c
                 const char* v = std::getenv("STRATA_POLY_GR_MMA");
                 return !(v && v[0] == '0');
             }();
-            static const bool gr_mma_kernel_sm80 = [] {
-                cudaFuncAttributes attr{};
-                if (cudaFuncGetAttributes(&attr, q4_gr_up_q6k_mma_nt_kernel<1>) != cudaSuccess) {
-                    (void) cudaGetLastError();
-                    return false;
-                }
-                return attr.binaryVersion >= 80 || attr.ptxVersion >= 80;
-            }();
+            static std::atomic<int> gr_up_mma_cache[64] = {};
+            const bool gr_mma_kernel_sm80 = q4_kernel_sm80(gr_up_mma_cache, q4_gr_up_q6k_mma_nt_kernel<1>);
             const int ov = g_gr_fast_override.load(std::memory_order_relaxed);
             if (((gr_mma_on && ov < 0) || ov == 3) && rows >= 3 && rows <= 16 && (n_embd % 16) == 0 &&
                 q4_device_sm80() && gr_mma_kernel_sm80) {

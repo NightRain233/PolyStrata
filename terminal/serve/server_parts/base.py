@@ -591,6 +591,17 @@ def focused_recovery_prompt(tok, ids, generated):
                                 new = _encode_plain_safe(tok, pre + _QWEN4_LOW_EFFORT + suf)
                                 if new is not None:
                                     return ids[:start_idx] + new + ids[end_idx:] + list(generated)
+                    # Also handle tokenizers where `.\n\n` (or `.\n`) is a single merged BPE token after `xhigh`/`high`:
+                    # match without the trailing `.` so the merged boundary token stays intact (#10159).
+                    old_no_dot = _encode_plain_safe(tok, pre + body[:-1])
+                    if old_no_dot:
+                        end_no_dot = start_idx + len(old_no_dot)
+                        if head[start_idx:end_no_dot] == old_no_dot and end_no_dot < len(head):
+                            next_piece = tok.decode(head[end_no_dot:end_no_dot + 1])
+                            if next_piece == "." or next_piece.startswith(".\n"):
+                                new_no_dot = _encode_plain_safe(tok, pre + _QWEN4_LOW_EFFORT[:-1])
+                                if new_no_dot is not None:
+                                    return ids[:start_idx] + new_no_dot + ids[end_no_dot:] + list(generated)
     return None
 
 

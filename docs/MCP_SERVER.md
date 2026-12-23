@@ -25,7 +25,7 @@ direction: *your assistant* manages PolyStrata.
 This is an optional **source-checkout tool**. It is not required to install the released app or Terminal.
 For normal agent-assisted installation, use [AI_SETUP.md](AI_SETUP.md).
 
-You need a copy of PolyStrata: the zip from GitHub, or `git clone https://github.com/Niko1221/Strata`. Below,
+You need a copy of PolyStrata: the zip from GitHub, or `git clone https://github.com/simplexai-labs/PolyStrata`. Below,
 `C:\Users\you\PolyStrata` (Windows) and `/home/you/PolyStrata` (Linux) stand for that folder. Use `python3` on Linux. On
 Windows, use `py` if `python` is not on your PATH.
 

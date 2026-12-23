@@ -392,7 +392,8 @@ void write_synthetic_inkling2(const fs::path& model_path, bool mixed_odd_quant =
     m.write(model_path);
 }
 
-void write_synthetic_qwen4_nvfp4(const fs::path& model_path, uint32_t idx_top_k = 16, bool with_draft = false, uint32_t idx_dim = 64) {
+void write_synthetic_qwen4_nvfp4(const fs::path& model_path, uint32_t idx_top_k = 16, bool with_draft = false,
+                                 uint32_t idx_dim = 64, bool omit_vocab_meta = false, bool pad_4d = false) {
     constexpr uint32_t kTrunk = 2, kEmbd = 256, kVocab = 64, kHc = 4, kHcLr = 64, kHcDim = kHc * kEmbd;
     const uint32_t kLayers = with_draft ? (kTrunk + 1u) : kTrunk;
     constexpr uint32_t kExp = 4, kUsed = 2, kFfExp = 64, kFfSh = 64;
@@ -406,7 +407,7 @@ void write_synthetic_qwen4_nvfp4(const fs::path& model_path, uint32_t idx_top_k 
     m.add_u32("qwen4exp.block_count", kLayers);
     if (with_draft) m.add_u32("qwen4exp.nextn_predict_layers", 1u);
     m.add_u32("qwen4exp.embedding_length", kEmbd);
-    m.add_u32("qwen4exp.vocab_size", kVocab);
+    if (!omit_vocab_meta) m.add_u32("qwen4exp.vocab_size", kVocab);
     m.add_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
     m.add_u32("qwen4exp.expert_count", kExp);
     m.add_u32("qwen4exp.expert_used_count", kUsed);
@@ -494,7 +495,7 @@ void write_synthetic_qwen4_nvfp4(const fs::path& model_path, uint32_t idx_top_k 
         m.add_q8_0_tensor(mp + "nextn.hc_head_down.weight", {kHcDim, kHcLr}, ++seed);
         m.add_q8_0_tensor(mp + "nextn.hc_head_up.weight", {kHcLr, kHcDim}, ++seed);
     }
-    m.write(model_path);
+    m.write(model_path, pad_4d);
 }
 
 // Synthetic Qwen4 with s_dim == 128 and merged attn_qkv_gate + ssm_beta_alpha to exercise q4_gdn_decode_fused(_seqs),
@@ -961,6 +962,53 @@ struct StageNextTestAccess {
         return true;
     }
 
+    static bool check_wddm_prefill_kick_policy(Engine& e) {
+        const bool saved_small = e.wddm_small_gpu_;
+        const int saved_cached = e.cached_;
+        const int saved_kick_env = e.wddm_prefill_kick_env_;
+        const int total_exp = e.n_moe_ * e.n_expert_;
+        bool ok = total_exp > 0;
+        if (ok) {
+            test::ScopedEnv kick_auto("STRATA_POLY_WDDM_PREFILL_KICK_MS", nullptr);
+            e.refresh_wddm_prefill_kick_env();
+            e.wddm_small_gpu_ = true;
+            e.cached_ = 0;
+            ok = ok && (e.wddm_prefill_kick_ms() == 4);
+            e.wddm_small_gpu_ = false;
+            ok = ok && (e.wddm_prefill_kick_ms() == 0);
+            e.wddm_small_gpu_ = true;
+            e.cached_ = total_exp;
+            ok = ok && (e.wddm_prefill_kick_ms() == 0);
+
+            {
+                test::ScopedEnv kick_off("STRATA_POLY_WDDM_PREFILL_KICK_MS", "0");
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+                e.refresh_wddm_prefill_kick_env();
+#else
+                e.wddm_prefill_kick_env_ = 0;
+#endif
+                e.wddm_small_gpu_ = true;
+                e.cached_ = 0;
+                ok = ok && (e.wddm_prefill_kick_ms() == 0);
+            }
+            {
+                test::ScopedEnv kick_12("STRATA_POLY_WDDM_PREFILL_KICK_MS", "12");
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+                e.refresh_wddm_prefill_kick_env();
+#else
+                e.wddm_prefill_kick_env_ = 12;
+#endif
+                e.wddm_small_gpu_ = false;
+                e.cached_ = total_exp;
+                ok = ok && (e.wddm_prefill_kick_ms() == 12);
+            }
+        }
+        e.wddm_small_gpu_ = saved_small;
+        e.cached_ = saved_cached;
+        e.wddm_prefill_kick_env_ = saved_kick_env;
+        return ok;
+    }
+
     static bool check_all_cached_resize_preserves_cache(Engine& e, int32_t tok) {
         if (!e.all_cached()) return false;
         e.reset();
@@ -1210,6 +1258,22 @@ struct StageNextTestAccess {
         return !e.h_bell_ && !e.bell_on(1);
 #endif
     }
+    static bool bell_thread_enabled(const Engine& e) {
+#if defined(STRATA_GPU_METAL)
+        (void) e;
+        return false;
+#else
+        return e.bell_thread_;
+#endif
+    }
+    static bool bell_thread_used(const Engine& e) {
+#if defined(STRATA_GPU_METAL)
+        (void) e;
+        return false;
+#else
+        return e.bell_aside_ != nullptr;
+#endif
+    }
     // #800 regression:
     //   1) Options::host_min_free_bytes propagates into Engine::host_min_free_bytes_ at open().
     //   2) shrink_host_ram(SIZE_MAX) skips experts backed by pinned mirror_of_ and initializes host_dropped_
@@ -1265,6 +1329,235 @@ struct StageNextTestAccess {
         e.kept_ = saved_kept;
 
         return first == one_expert_bytes && second == 0 && dropped_marked;
+    }
+
+    // #573 regression 1: mirror_give() must drain st_ and swap_st_ (in addition to up_) before returning a pinned
+    // mirror buffer to mirror_spare_, preventing host-side overwrite / reuse WAR races.
+    static bool test_mirror_give_war_sync(Engine& e) {
+#if defined(STRATA_GPU_METAL)
+        (void) e;
+        return true;
+#else
+        int il = -1;
+        for (int l = e.lo_; l < e.hi_; ++l) {
+            if (e.layers_[(size_t) l].moe && e.layers_[(size_t) l].trade >= 0 && e.n_expert_ >= 1) { il = l; break; }
+        }
+        if (il < 0 || !e.st_) return false;
+        const int c = e.layers_[(size_t) il].trade;
+        const size_t ne = (size_t) e.n_expert_;
+        const size_t total = e.layers_.size() * ne;
+        constexpr size_t kCopyBytes = size_t(1) << 20;
+
+        uint8_t* h_mir = nullptr;
+        uint8_t* d_st = nullptr;
+        uint8_t* d_swap = nullptr;
+        cudaEvent_t ev_st = nullptr;
+        cudaEvent_t ev_swap = nullptr;
+        cudaStream_t temp_swap_st = nullptr;
+
+        const auto saved_mirror_of = e.mirror_of_;
+        const auto saved_mirror_spare = e.mirror_spare_;
+        void* const saved_swap_st = e.swap_st_;
+
+        bool ok = false;
+        do {
+            if (cudaMallocHost((void**) &h_mir, kCopyBytes) != cudaSuccess) break;
+            if (cudaMalloc((void**) &d_st, kCopyBytes) != cudaSuccess) break;
+            if (cudaMalloc((void**) &d_swap, kCopyBytes) != cudaSuccess) break;
+            if (cudaEventCreateWithFlags(&ev_st, cudaEventDisableTiming) != cudaSuccess) break;
+            if (cudaEventCreateWithFlags(&ev_swap, cudaEventDisableTiming) != cudaSuccess) break;
+            if (!e.swap_st_) {
+                if (cudaStreamCreateWithFlags(&temp_swap_st, cudaStreamNonBlocking) != cudaSuccess) break;
+                e.swap_st_ = temp_swap_st;
+            }
+
+            std::memset(h_mir, 0x55, kCopyBytes);
+            e.mirror_of_.assign(total, nullptr);
+            if (e.mirror_spare_.size() <= (size_t) c) e.mirror_spare_.resize((size_t) c + 1);
+            const size_t spare_before = e.mirror_spare_[(size_t) c].size();
+            e.mirror_of_[(size_t) il * ne + 0] = h_mir;
+
+            // Queue back-to-back async reads of h_mir on BOTH st_ and swap_st_.
+            bool queued = true;
+            for (int r = 0; r < 64; ++r) {
+                if (cudaMemcpyAsync(d_st, h_mir, kCopyBytes, cudaMemcpyHostToDevice, (cudaStream_t) e.st_) != cudaSuccess ||
+                    cudaMemcpyAsync(d_swap, h_mir, kCopyBytes, cudaMemcpyHostToDevice, (cudaStream_t) e.swap_st_) != cudaSuccess) {
+                    queued = false;
+                    break;
+                }
+            }
+            if (!queued) break;
+            if (cudaEventRecord(ev_st, (cudaStream_t) e.st_) != cudaSuccess) break;
+            if (cudaEventRecord(ev_swap, (cudaStream_t) e.swap_st_) != cudaSuccess) break;
+
+            // mirror_give() must synchronously drain st_, up_, and swap_st_ before releasing h_mir.
+            e.mirror_give(il, 0);
+
+            const bool st_done = (cudaEventQuery(ev_st) == cudaSuccess);
+            const bool swap_done = (cudaEventQuery(ev_swap) == cudaSuccess);
+            const bool returned = (e.mirror_of_[(size_t) il * ne + 0] == nullptr) &&
+                                  (e.mirror_spare_[(size_t) c].size() == spare_before + 1) &&
+                                  (e.mirror_spare_[(size_t) c].back() == h_mir);
+
+            // Immediately clobber h_mir after mirror_give(); device buffers must still hold 0x55 (no WAR race).
+            std::memset(h_mir, 0xAA, kCopyBytes);
+            std::vector<uint8_t> check_st(kCopyBytes, 0), check_swap(kCopyBytes, 0);
+            const bool rb_ok =
+                cudaMemcpy(check_st.data(), d_st, kCopyBytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                cudaMemcpy(check_swap.data(), d_swap, kCopyBytes, cudaMemcpyDeviceToHost) == cudaSuccess;
+            bool bytes_ok = rb_ok;
+            for (size_t i = 0; bytes_ok && i < kCopyBytes; i += 4096) {
+                if (check_st[i] != 0x55 || check_swap[i] != 0x55) bytes_ok = false;
+            }
+            ok = st_done && swap_done && returned && bytes_ok && (cudaGetLastError() == cudaSuccess);
+        } while (false);
+
+        e.swap_st_ = saved_swap_st;
+        e.mirror_of_ = saved_mirror_of;
+        e.mirror_spare_ = saved_mirror_spare;
+        if (temp_swap_st) {
+            cudaStreamSynchronize(temp_swap_st);
+            cudaStreamDestroy(temp_swap_st);
+        }
+        if (ev_st) cudaEventDestroy(ev_st);
+        if (ev_swap) cudaEventDestroy(ev_swap);
+        if (d_st) cudaFree(d_st);
+        if (d_swap) cudaFree(d_swap);
+        if (h_mir) cudaFreeHost(h_mir);
+        return ok;
+#endif
+    }
+
+    // #573 regression 3: follow() dispatch_pair must record s->freed on st_ and set s->wait_freed even when
+    // card_far_ == false (and no mirror spare), preventing swap_st_ H2D from overwriting an evicted slot while
+    // st_ still has in-flight reads from it.
+    static bool test_follow_slot_freed_event_card_far_false(Engine& e) {
+#if defined(STRATA_GPU_METAL)
+        (void) e;
+        return true;
+#else
+        // Unfreeze STRATA_GPU_EXPERTS cap (which sets freeze_experts_=true and opt_.expert_swaps=0 at load)
+        // and force card_far_ = false + empty mirror_of_ so follow() dispatches a real swap.
+        e.freeze_experts_ = false;
+        if (e.opt_.expert_swaps <= 0) e.opt_.expert_swaps = 2;
+        if (!e.swap_) e.start_swaps();
+        if (!e.swap_ || e.n_swap_ <= 0 || !e.st_ || !e.swap_st_ || e.all_cached()) return false;
+        int il = -1, out_e = -1, in_e = -1;
+        for (int l = e.lo_; l < e.hi_ && il < 0; ++l) {
+            const Layer& L = e.layers_[(size_t) l];
+            if (!L.moe || L.trade < 0 || L.slot_bytes == 0) continue;
+            int r = -1, u = -1;
+            for (int ex = 0; ex < e.n_expert_; ++ex) {
+                if (L.slot[(size_t) ex] && r < 0) r = ex;
+                if (!L.slot[(size_t) ex] && u < 0) u = ex;
+            }
+            if (r >= 0 && u >= 0) { il = l; out_e = r; in_e = u; }
+        }
+        if (il < 0) return false;
+        Layer& L = e.layers_[(size_t) il];
+        const size_t ne = (size_t) e.n_expert_;
+        const size_t sb = L.slot_bytes;
+        uint8_t* const orig_slot = L.slot[(size_t) out_e];
+
+        e.card_far_ = false;
+        e.mirror_of_.clear();
+        e.async_swap_ = false;
+        e.recent_.assign(e.layers_.size() * ne, 0.f);
+        e.use_.assign(e.layers_.size() * ne, 0);
+        if (!e.prior_.empty()) e.prior_.assign(e.layers_.size() * ne, 0);
+        e.coming_.assign(e.layers_.size() * ne, 0);
+        // Make (il, out_e) the unique coldest resident expert and (il, in_e) the unique hot unresident expert.
+        for (size_t l = 0; l < e.layers_.size(); ++l) {
+            const Layer& LL = e.layers_[l];
+            if (LL.trade < 0) continue;
+            for (size_t ex = 0; ex < ne; ++ex)
+                if (LL.slot[ex]) e.recent_[l * ne + ex] = 50.f;
+        }
+        e.recent_[(size_t) il * ne + (size_t) in_e] = 1000.f;
+        e.recent_[(size_t) il * ne + (size_t) out_e] = 0.f;
+
+        uint8_t* d_verify = nullptr;
+        uint8_t* d_busy_a = nullptr;
+        uint8_t* d_busy_b = nullptr;
+        constexpr size_t kBusyBytes = size_t(4) << 20;
+        bool ok = false;
+        do {
+            if (cudaMalloc((void**) &d_verify, sb) != cudaSuccess) break;
+            if (cudaMalloc((void**) &d_busy_a, kBusyBytes) != cudaSuccess) break;
+            if (cudaMalloc((void**) &d_busy_b, kBusyBytes) != cudaSuccess) break;
+
+            // Fill evicted slot with 0x5A before queuing work on st_.
+            if (cudaMemsetAsync(orig_slot, 0x5A, sb, (cudaStream_t) e.st_) != cudaSuccess) break;
+            if (cudaStreamSynchronize((cudaStream_t) e.st_) != cudaSuccess) break;
+
+            // Busy-pad st_ then read orig_slot into d_verify on st_.
+            for (int r = 0; r < 64; ++r) {
+                if (cudaMemcpyAsync(d_busy_b, d_busy_a, kBusyBytes, cudaMemcpyDeviceToDevice, (cudaStream_t) e.st_) != cudaSuccess)
+                    break;
+            }
+            if (cudaMemcpyAsync(d_verify, orig_slot, sb, cudaMemcpyDeviceToDevice, (cudaStream_t) e.st_) != cudaSuccess) break;
+
+            // Evict out_e and schedule H2D of in_e into orig_slot on swap_st_ while st_ is still busy.
+            e.follow(1);
+            if (L.slot[(size_t) out_e] != nullptr) break;  // must have dispatched the swap
+
+            // Drain both streams and complete the swap.
+            if (cudaStreamSynchronize((cudaStream_t) e.st_) != cudaSuccess) break;
+            for (int tries = 0; tries < 500 && e.swaps_in_flight(); ++tries) {
+                e.follow(0);
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            e.follow(0);
+
+            std::vector<uint8_t> got_verify(sb, 0);
+            if (cudaMemcpy(got_verify.data(), d_verify, sb, cudaMemcpyDeviceToHost) != cudaSuccess) break;
+            bool verify_intact = true;
+            for (size_t i = 0; i < sb; ++i) {
+                if (got_verify[i] != 0x5A) { verify_intact = false; break; }
+            }
+            ok = verify_intact && (L.slot[(size_t) in_e] == orig_slot) && (cudaGetLastError() == cudaSuccess);
+        } while (false);
+
+        if (d_verify) cudaFree(d_verify);
+        if (d_busy_a) cudaFree(d_busy_a);
+        if (d_busy_b) cudaFree(d_busy_b);
+        return ok;
+#endif
+    }
+};
+
+struct Qwen4RaceTestAccess {
+    // #573 regression 2: Qwen4::ple() records ev_ple_used_ on st_ and prepare_ple(async_stream=true) waits on it
+    // on ple_stream_ before overwriting ple_emb_ / d_ple_ctx_, matching synchronous execution bit-exact.
+    static bool test_ple_async_war_event(Qwen4& q_async, Qwen4& q_sync) {
+        if (!q_async.has_ple_ || !q_async.ev_ple_used_ || !q_async.ple_stream_) return false;
+        if (!q_sync.has_ple_) return false;
+        // Disable async ple_stream_ on the reference instance to force synchronous st_ uploads.
+        void* const saved_sync_stream = q_sync.ple_stream_;
+        q_sync.ple_stream_ = nullptr;
+
+        std::vector<int32_t> chunk(32);
+        bool ok = true;
+        for (int c = 0; c < 4 && ok; ++c) {
+            for (int i = 0; i < 32; ++i) chunk[(size_t) i] = (int32_t) ((c * 31 + i * 7 + 1) % 64);
+            q_async.eval(chunk.data(), 32, true);
+            q_sync.eval(chunk.data(), 32, true);
+            if (!q_async.ple_used_recorded_) ok = false;
+            const int V = q_async.n_vocab();
+            for (int v = 0; ok && v < V; ++v) {
+                if (q_async.logits()[v] != q_sync.logits()[v]) ok = false;
+            }
+        }
+        // Verify graph-launch -> next async prepare_ple() transition also records ev_ple_used_ on st_ and clears flag.
+        if (ok) {
+            q_async.on_graph_launch();
+            if (!q_async.ple_graph_used_) ok = false;
+            q_async.prepare_ple(chunk.data(), 32, /*async_stream=*/true, /*direct_metal=*/false, /*upload_gpu=*/true);
+            if (q_async.ple_graph_used_ || !q_async.ple_used_recorded_) ok = false;
+            if (cudaStreamSynchronize((cudaStream_t) q_async.ple_stream_) != cudaSuccess) ok = false;
+        }
+        q_sync.ple_stream_ = saved_sync_stream;
+        return ok && cudaGetLastError() == cudaSuccess;
     }
 };
 }  // namespace strata::poly
@@ -2692,12 +2985,12 @@ int main() {
                 expect(rewind_ok, (P + "a conversation rewound with load_state() gives the resident cache's logits").c_str());
                 if (!rewind_ok) std::fprintf(stderr, "  rewind: max |dlogit| %g\n", d_rewind);
                 }
+
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
                 q4_qsa_v3_override(-1);
 #endif
             }
         }
-
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
         // 8e. Opt-in CUDA/HIP native FP16 QSA indexer idx_pool (STRATA_POLY_IDX_POOL_FP16=1, idx_dim=128):
         //     solo --kv nvfp4 (SM80+) / q8_0 --kv-block-cache (prefill + decode + park/restore card-row round-trip +
@@ -3210,6 +3503,95 @@ int main() {
             }
         }
 #endif
+                // 8b-clear: a conversation restore at pos must zero every K/V row and QSA index block above pos for
+                // every KV format (fp16, Q8_0 with its shared slab, Q4_0, NVFP4), without a ring and with
+                // --kv-resident 24 under VMM, and the restored prefix must replay the continuation bit-for-bit.
+                for (KvFmt fmt : {KvFmt::kFp16, KvFmt::kQ8_0, KvFmt::kQ4_0, KvFmt::kNvfp4}) {
+                    if (fmt == KvFmt::kNvfp4 && !is_cuda_sm80) continue;   // NVFP4 needs SM80+; fp16/Q8_0/Q4_0 run on Turing
+
+                    const char* fname = fmt == KvFmt::kFp16   ? "fp16"
+                                        : fmt == KvFmt::kQ8_0 ? "q8_0"
+                                        : fmt == KvFmt::kQ4_0 ? "q4_0"
+                                                              : "nvfp4";
+                    std::vector<int32_t> prompt(23), turn2(11);
+                    for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = (int32_t) (i % 64);
+                    for (size_t i = 0; i < turn2.size(); ++i) turn2[i] = (int32_t) ((i + 7) % 64);
+                    std::vector<int32_t> dec_toks = {3, 17, 42};
+                    for (int resident : {0, 24}) {
+                        std::string label = std::string("Qwen4 restore clear ") + fname +
+                                            (resident ? " resident-24" : " resident-0") +
+                                            ": restore at pos zeroes K/V rows above pos and replays the continuation";
+                        bool ok = false;
+                        try {
+                            Options o;
+                            o.model = qwen4_path.string();
+                            // Larger than Metal's kv_rows_for(1) (4096): the restore clear must stop at a plain
+                            // cache's recorded capacity rather than memset to max_context (R2-1).
+                            o.max_context = 8192;
+                            o.prompt_batch = 128;
+                            o.graphs = false;
+                            o.kv_grow = true;   // VMM path: maps a prefix, and --kv-resident caps the cache
+                            o.kv_resident = resident;
+                            o.kv_format = fmt;
+                            auto eng = Engine::open(o);
+                            eng->eval(prompt.data(), (int) prompt.size(), true);
+                            std::vector<uint8_t> snap_rows((size_t) 23 * eng->row_bytes());
+                            std::vector<uint8_t> snap_state(eng->state_bytes());
+                            eng->save_rows(0, 23, snap_rows.data());
+                            eng->save_state(snap_state.data());
+                            eng->eval(turn2.data(), (int) turn2.size(), true);
+                            std::vector<float> ref_logits;
+                            for (int32_t tok : dec_toks) eng->eval(&tok, 1, true);
+                            ref_logits.assign(eng->logits(), eng->logits() + eng->n_vocab());
+                            // Dirty the cache with a retired conversation (long enough to wrap the ring), then restore.
+                            eng->reset();
+                            std::vector<int32_t> old_conv(70);  // long enough to complete index block 0 (row 63)
+                            for (int i = 0; i < 70; ++i) old_conv[(size_t) i] = (i * 13 + 5) % 64;
+                            eng->eval(old_conv.data(), (int) old_conv.size(), true);
+                            eng->load_rows(snap_rows.data(), 0, 23, 0, 23);
+                            eng->load_state(snap_state.data(), 23);
+                            // Rows directly above the prefix must read back as zero (all KV bytes; the 64*4 B indexer
+                            // tail of a row is only written when a block completes).
+                            // save_rows() lays out every slot's K then V rows for the 4 rows, then the indexer tail.
+                            const size_t kv_total = 4 * (eng->row_bytes() - 256);
+                            cudaDeviceSynchronize();  // save_rows() reads on another stream; wait for the restore clear
+                            const size_t rb = eng->row_bytes();
+                            std::vector<uint8_t> stale(4 * rb, 0xAA);
+                            eng->save_rows(23, 4, stale.data());
+                            bool zero_ok = true;
+                            for (size_t b = 0; b < kv_total; ++b)
+                                if (stale[b] != 0) zero_ok = false;
+                            // Index block 0 ended at row 63 of the retired conversation; the restore at 23 reloaded
+                            // no block, so its pooled key at the end of row 63 must be zero too.
+                            std::vector<uint8_t> chk(64 * rb, 0xAA);
+                            eng->save_rows(0, 64, chk.data());
+                            const size_t idx_key = 64 * (rb - 256) + 63 * 256;
+                            bool idx_zero = true;
+                            for (size_t b = 0; b < 256; ++b)
+                                if (chk[idx_key + b] != 0) idx_zero = false;
+                            zero_ok = zero_ok && idx_zero;
+                            // The restored prefix must replay the continuation exactly.
+                            eng->eval(turn2.data(), (int) turn2.size(), true);
+                            for (int32_t tok : dec_toks) eng->eval(&tok, 1, true);
+                            double d = 0.0;
+                            bool same = !ref_logits.empty() && (size_t) eng->n_vocab() == ref_logits.size();
+                            for (int i = 0; same && i < eng->n_vocab(); ++i)
+                                d = std::max(d, std::fabs((double) eng->logits()[i] - (double) ref_logits[(size_t) i]));
+                            ok = zero_ok && same && std::isfinite(d) && d <= 1e-5;
+                            if (!ok) {
+                                size_t nz = 0, first = 0;
+                                for (size_t b = 0; b < kv_total; ++b)
+                                    if (stale[b] != 0) { if (!nz) first = b; ++nz; }
+                                std::fprintf(stderr, "  %s: stale_zero=%d same=%d maxdiff=%g rb=%zu nz=%zu first=%zu val=%02x idxz=%d\n",
+                                             label.c_str(), (int) zero_ok, (int) same, d, rb, nz, first,
+                                             first < stale.size() ? stale[first] : 0, (int) idx_zero);
+                            }
+                        } catch (const std::exception& e) {
+                            std::fprintf(stderr, "  %s threw: %s\n", label.c_str(), e.what());
+                        }
+                        expect(ok, label.c_str());
+                    }
+                }
     }
 
     // 9. Poly.12 Qwen4 curated draft vocab + 4-bit (Q4_0) draft head: default-OFF bit-exactness, high-ID remapping,
@@ -4626,11 +5008,14 @@ int main() {
                        "P2-B bell: baseline Qwen4 partial-spill logits are finite non-zero");
             }
             // 13a. STRATA_QWEN4_BELL=1 + STRATA_POLY_BELL_MULTI=1 (whole CUDA graph + early ring)
+            std::vector<float> b1, b2, b8;
             {
                 ScopedEnv e1("STRATA_QWEN4_BELL", "1");
                 ScopedEnv e2("STRATA_POLY_BELL_MULTI", "1");
+                ScopedEnv bt_unset("STRATA_POLY_BELL_THREAD", nullptr);
                 auto e = Engine::open(make_bell_opts(-1, -1, true));
-                std::vector<float> b1, b2, b8;
+                expect(!StageNextTestAccess::bell_thread_enabled(*e) && !StageNextTestAccess::bell_thread_used(*e),
+                       "#688: STRATA_POLY_BELL_THREAD defaults OFF");
                 run_suite(*e, b1, b2, b8);
                 const float d1 = max_abs_diff(ref1, b1);
                 const float d2 = max_abs_diff(ref2, b2);
@@ -4684,9 +5069,9 @@ int main() {
                        "P2-B bell: Qwen4 doorbell + pool_ (--ram-experts-mib 1) matches baseline");
             }
             // 13c. STRATA_QWEN4_BELL=1 + STRATA_POLY_BELL_MULTI=1 + --ram-experts-mib 1 + --defer-rank 1 vs non-bell defer
+            std::vector<float> dref1, dref2, dref8, dp1, dp2, dp8;
             {
                 ScopedEnv pool("STRATA_COLD_POOL", "1");
-                std::vector<float> dref1, dref2, dref8;
                 {
                     ScopedEnv e1("STRATA_QWEN4_BELL", "0");
                     ScopedEnv e2("STRATA_POLY_BELL_MULTI", "0");
@@ -4695,8 +5080,8 @@ int main() {
                 }
                 ScopedEnv e1("STRATA_QWEN4_BELL", "1");
                 ScopedEnv e2("STRATA_POLY_BELL_MULTI", "1");
+                ScopedEnv bt_unset("STRATA_POLY_BELL_THREAD", nullptr);
                 auto e = Engine::open(make_bell_opts(1, 1, true));
-                std::vector<float> dp1, dp2, dp8;
                 run_suite(*e, dp1, dp2, dp8);
                 expect(max_abs_diff(dref1, dp1) < 1e-4f && max_abs_diff(dref2, dp2) < 1e-4f &&
                            max_abs_diff(dref8, dp8) < 1e-4f,
@@ -4736,6 +5121,61 @@ int main() {
                            max_abs_diff(ref8, t8) < 1e-4f,
                        "P2-B vram/lru/async: Qwen4 TRIM_STACK + PASS_GRAPHS=2 + ASYNC_RETURN matches baseline");
             }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+            // 13e. #688: Qwen4 STRATA_POLY_BELL_THREAD=1 (bell_serve_aside()) bitwise parity across inline, pool_, defer
+            {
+                {
+                    ScopedEnv e1("STRATA_QWEN4_BELL", "1");
+                    ScopedEnv e2("STRATA_POLY_BELL_MULTI", "1");
+                    ScopedEnv bt("STRATA_POLY_BELL_THREAD", "0");
+                    auto e = Engine::open(make_bell_opts(-1, -1, true));
+                    std::vector<float> off1, off2, off8;
+                    run_suite(*e, off1, off2, off8);
+                    expect(!StageNextTestAccess::bell_thread_enabled(*e) &&
+                               !StageNextTestAccess::bell_thread_used(*e) &&
+                               off1 == b1 && off2 == b2 && off8 == b8,
+                           "#688: Qwen4 STRATA_POLY_BELL_THREAD=0 keeps inline bell_serve() path bit-identical");
+                }
+                {
+                    ScopedEnv e1("STRATA_QWEN4_BELL", "1");
+                    ScopedEnv e2("STRATA_POLY_BELL_MULTI", "1");
+                    ScopedEnv bt("STRATA_POLY_BELL_THREAD", "1");
+                    auto e = Engine::open(make_bell_opts(-1, -1, true));
+                    std::vector<float> bt1, bt2, bt8;
+                    run_suite(*e, bt1, bt2, bt8);
+                    expect(StageNextTestAccess::bell_thread_enabled(*e) &&
+                               StageNextTestAccess::bell_thread_used(*e) &&
+                               bt1 == b1 && bt2 == b2 && bt8 == b8,
+                           "#688: Qwen4 STRATA_POLY_BELL_THREAD=1 matches inline bell_serve() bit-exactly (n=1/2/8 + replay)");
+                }
+                {
+                    ScopedEnv pool("STRATA_COLD_POOL", "1");
+                    ScopedEnv e1("STRATA_QWEN4_BELL", "1");
+                    ScopedEnv e2("STRATA_POLY_BELL_MULTI", "1");
+                    ScopedEnv bt("STRATA_POLY_BELL_THREAD", "1");
+                    auto e = Engine::open(make_bell_opts(1, -1, true));
+                    std::vector<float> tp1, tp2, tp8;
+                    run_suite(*e, tp1, tp2, tp8);
+                    expect(StageNextTestAccess::bell_thread_used(*e) &&
+                               max_abs_diff(ref1, tp1) < 1e-4f && max_abs_diff(ref2, tp2) < 1e-4f &&
+                               max_abs_diff(ref8, tp8) < 1e-4f,
+                           "#688: Qwen4 STRATA_POLY_BELL_THREAD=1 + pool_ (--ram-experts-mib 1) matches baseline");
+                }
+                {
+                    ScopedEnv pool("STRATA_COLD_POOL", "1");
+                    ScopedEnv e1("STRATA_QWEN4_BELL", "1");
+                    ScopedEnv e2("STRATA_POLY_BELL_MULTI", "1");
+                    ScopedEnv bt("STRATA_POLY_BELL_THREAD", "1");
+                    auto e = Engine::open(make_bell_opts(1, 1, true));
+                    std::vector<float> td1, td2, td8;
+                    run_suite(*e, td1, td2, td8);
+                    expect(StageNextTestAccess::bell_thread_enabled(*e) &&
+                               StageNextTestAccess::bell_thread_used(*e) &&
+                               td1 == dp1 && td2 == dp2 && td8 == dp8,
+                           "#688: Qwen4 STRATA_POLY_BELL_THREAD=1 + pool_ + --defer-rank 1 matches inline defer bit-exactly");
+                }
+            }
+#endif
         }
     }
 
@@ -6310,6 +6750,16 @@ int main() {
         check_bell(10, -1, "13a Inkling 2 partial-VRAM bell matches solo, host and permuted rows");
         check_bell(10, 2, "13b Inkling 2 bell_add_ink_defer_rows matches solo and host with looped layers");
         check_bell(8, -1, "13c Inkling 2 cold pool bell and STRATA_POLY_BELL=nopool match solo");
+        {
+            bool ok = false;
+            try {
+                test::inkling_bell::check_bell_thread(ink_iq3s_path.string(), default_kv);
+                ok = cudaGetLastError() == cudaSuccess;
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "  13c2 bell_thread: %s\n", e.what());
+            }
+            expect(ok, "13c2 Inkling 2 STRATA_POLY_BELL_THREAD=1 bitwise parity and default-off check (#688)");
+        }
 #else
         // load_geometry() disables --batch on HIP. Never count a solo run as coverage.
         std::puts("SKIP 13a-c Inkling 2 does not support --batch on HIP");
@@ -6450,6 +6900,62 @@ int main() {
             }
             expect(pool_resize_ok, "PR #611: --vram-pool resize_cache() physically releases and reclaims pool handles");
             expect(phys_no_leak_ok, "#614/#579: vram_physical_reader() does not leak across Engine lifecycles");
+
+            // Issue #717: opt-in cold CPU expert mmap prefetch parity.
+            expect(!Options{}.cold_expert_prefetch, "#717: cold_expert_prefetch defaults to off (byte-identical)");
+
+            bool cold_prefetch_ok = false;
+            bool cold_prefetch_env_ok = false;
+            try {
+                ScopedEnv gpu_exps("STRATA_GPU_EXPERTS", "0"), cold_pool("STRATA_COLD_POOL", nullptr),
+                    pin("STRATA_POLY_WARM_PIN_MIB", "0"),
+                    prefetch_clear("STRATA_POLY_COLD_EXPERT_PREFETCH", nullptr);
+                auto run_once = [&](bool prefetch, bool& getter_val) -> std::vector<float> {
+                    Options o;
+                    o.model = ink_iq3s_path.string();
+                    o.max_context = 128;
+                    o.prompt_batch = 128;
+                    o.graphs = false;
+                    o.draft = false;
+                    o.threads = 2;
+                    o.kv_format = default_kv;
+                    o.cold_expert_prefetch = prefetch;
+                    auto eng = Engine::open(o);
+                    getter_val = eng->cold_expert_prefetch();
+                    const int32_t tok = 3;
+                    eng->eval(&tok, 1, true);
+                    const float* lg = eng->logits();
+                    return std::vector<float>(lg, lg + eng->n_vocab());
+                };
+                bool off_val = true, on_val = false;
+                const std::vector<float> lg_off = run_once(false, off_val);
+                const std::vector<float> lg_on = run_once(true, on_val);
+                cold_prefetch_ok = !off_val && on_val && lg_off.size() == lg_on.size() && !lg_off.empty() &&
+                                   std::memcmp(lg_off.data(), lg_on.data(), lg_off.size() * sizeof(float)) == 0 &&
+                                   cudaGetLastError() == cudaSuccess;
+
+                // Env var must be re-evaluated on each Engine::load() (no process-wide one-shot cache).
+                bool env_on_val = false, env_off_val = true, opt_wins_val = false;
+                std::vector<float> lg_env_on;
+                {
+                    ScopedEnv prefetch_on("STRATA_POLY_COLD_EXPERT_PREFETCH", "1");
+                    lg_env_on = run_once(false, env_on_val);
+                }
+                {
+                    ScopedEnv prefetch_off("STRATA_POLY_COLD_EXPERT_PREFETCH", "0");
+                    (void) run_once(false, env_off_val);
+                    (void) run_once(true, opt_wins_val);
+                }
+                cold_prefetch_env_ok = env_on_val && !env_off_val && opt_wins_val &&
+                                       lg_env_on.size() == lg_off.size() &&
+                                       std::memcmp(lg_off.data(), lg_env_on.data(), lg_off.size() * sizeof(float)) == 0 &&
+                                       cudaGetLastError() == cudaSuccess;
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "  cold_expert_prefetch test threw: %s\n", e.what());
+            }
+            expect(cold_prefetch_ok, "#717: opt-in cold_expert_prefetch keeps bit-identical cold CPU expert logits");
+            expect(cold_prefetch_env_ok,
+                   "#717: STRATA_POLY_COLD_EXPERT_PREFETCH toggles cleanly across Engine loads and keeps option precedence");
         }
     }
 
@@ -6616,6 +7122,8 @@ int main() {
             auto eng_noswap = Engine::open(o_noswap);
             expect(StageNextTestAccess::check_negative_expert_swaps_no_throw(*eng_noswap),
                    "#816: start_swaps() with opt_.expert_swaps == -1 (auto) returns cleanly without bad_array_new_length");
+            expect(StageNextTestAccess::check_wddm_prefill_kick_policy(*eng),
+                   "#904: WDDM prefill kick auto-gates to small partial-cache GPUs and honors STRATA_POLY_WDDM_PREFILL_KICK_MS");
         }
         expect(StageNextTestAccess::check_should_load_embedded_draft(),
                "poly: --dflash2 disabled by --batch > 0 or --layer-split falls back to embedded MTP");
@@ -8130,6 +8638,463 @@ int main() {
         expect(null_input_throws_ok, "Engine::input throws on uncached rows == nullptr image");
         expect(null_input_mt_throws_ok, "Engine::embed_rows(n>=64) throws catchable error on main thread (no SIGABRT)");
         expect(imrope_parity_ok, "Qwen4 metadata-only historical image IMRoPE parity matches full rows");
+    }
+
+
+    // 22. #841: normalize trailing singleton dimensions (e.g. [cols, rows, 1, 1] -> [cols, rows]) emitted by recent
+    //     llama.cpp llama-quantize builds across Inkling-2-Mini, Qwen4 (incl. omitted vocab_size), and --ple-gguf.
+    {
+        using strata::TensorInfo;
+        auto check_norm = [](std::vector<uint64_t> in, const std::vector<uint64_t>& want) {
+            TensorInfo t;
+            t.name = "t";
+            t.shape = std::move(in);
+            return normalize_tensor_shape(t).shape == want;
+        };
+        expect(check_norm({256}, {256}) && check_norm({256, 1, 1, 1}, {256}) &&
+                   check_norm({256, 64, 1, 1}, {256, 64}) && check_norm({256, 512, 8, 1}, {256, 512, 8}) &&
+                   check_norm({1, 1, 1, 1}, {1}) && check_norm({256, 0, 1, 1}, {256, 0}),
+               "#841: normalize_tensor_shape trims trailing singleton dimensions without collapsing 1D or zero dims");
+
+        const fs::path ink_2d = tmp.path / "ink_2d_841.gguf";
+        const fs::path ink_4d = tmp.path / "ink_4d_841.gguf";
+        write_synthetic_inkling2_nonzero_iq3s(ink_2d, false);
+        write_synthetic_inkling2_nonzero_iq3s(ink_4d, true);
+
+        const fs::path q4_novocab_2d = tmp.path / "qwen4_novocab_2d_841.gguf";
+        const fs::path q4_novocab_4d = tmp.path / "qwen4_novocab_4d_841.gguf";
+        write_synthetic_qwen4_nvfp4(q4_novocab_2d, 16, false, 64, true, false);
+        write_synthetic_qwen4_nvfp4(q4_novocab_4d, 16, false, 64, true, true);
+
+        bool ink_4d_ok = false;
+        bool q4_4d_ok = false;
+        bool ple_4d_ok = false;
+        try {
+            strata::GgufFile raw_ink(ink_4d.string());
+            Shards sh_ink(ink_4d.string());
+            const TensorInfo* te_raw = raw_ink.find("token_embd.weight");
+            const TensorInfo* te_sh1 = sh_ink.find("token_embd.weight");
+            const TensorInfo* te_sh2 = sh_ink.find("token_embd.weight");
+            bool shapes_ok = te_raw && te_raw->shape.size() == 4 && te_sh1 && te_sh1 == te_sh2 &&
+                             te_sh1->shape == std::vector<uint64_t>({256, 64});
+            if (shapes_ok) {
+                auto run_model = [&](const fs::path& p) {
+                    Options o;
+                    o.model = p.string();
+                    o.max_context = 64;
+                    o.prompt_batch = 64;
+                    o.graphs = false;
+                    o.draft = false;
+                    o.threads = 2;
+                    o.kv_format = default_kv;
+                    auto eng = Engine::open(o);
+                    const int32_t tok = 5;
+                    eng->eval(&tok, 1, true);
+                    const float* lg = eng->logits();
+                    return std::vector<float>(lg, lg + eng->n_vocab());
+                };
+                const std::vector<float> lg_2d = run_model(ink_2d);
+                const std::vector<float> lg_4d = run_model(ink_4d);
+                ink_4d_ok = !lg_2d.empty() && lg_2d == lg_4d && cudaGetLastError() == cudaSuccess;
+            }
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  #841 inkling2 4D test threw: %s\n", e.what());
+        }
+        expect(ink_4d_ok, "#841: 4D-padded Inkling-2 GGUF loads and matches 2D logits bit-exact");
+
+        try {
+            strata::GgufFile raw_q4(q4_novocab_4d.string());
+            Shards sh_q4(q4_novocab_4d.string());
+            const TensorInfo* te_raw = raw_q4.find("token_embd.weight");
+            const TensorInfo* te_sh = sh_q4.find("token_embd.weight");
+            if (te_raw && te_raw->shape.size() == 4 && te_sh && te_sh->shape == std::vector<uint64_t>({256, 64})) {
+                auto run_q4 = [&](const fs::path& p) {
+                    Options o;
+                    o.model = p.string();
+                    o.max_context = 64;
+                    o.prompt_batch = 32;
+                    o.graphs = false;
+                    o.draft = false;
+                    o.kv_grow = false;
+                    o.kv_format = KvFmt::kFp16;
+                    auto eng = Engine::open(o);
+                    const int32_t tok = 7;
+                    eng->eval(&tok, 1, true);
+                    const float* lg = eng->logits();
+                    return std::vector<float>(lg, lg + eng->n_vocab());
+                };
+                const std::vector<float> lg_2d = run_q4(q4_novocab_2d);
+                const std::vector<float> lg_4d = run_q4(q4_novocab_4d);
+                q4_4d_ok = !lg_2d.empty() && lg_2d == lg_4d && cudaGetLastError() == cudaSuccess;
+            }
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  #841 qwen4 4D no-vocab test threw: %s\n", e.what());
+        }
+        expect(q4_4d_ok, "#841: 4D-padded Qwen4 GGUF without vocab_size loads and matches 2D logits bit-exact");
+
+        try {
+            const fs::path ple_4d_path = tmp.path / "ple_4d_841.gguf";
+            GgufBuilder pg;
+            pg.add_f32_tensor("per_layer_token_embd.weight", {256, 16}, 0.25f);
+            pg.write(ple_4d_path, true);
+            strata::GgufFile ple_gg(ple_4d_path.string());
+            const TensorInfo* raw_pt = ple_gg.find("per_layer_token_embd.weight");
+            if (raw_pt && raw_pt->shape.size() == 4) {
+                const TensorInfo norm_pt = normalize_tensor_shape(*raw_pt);
+                ple_4d_ok = norm_pt.shape == std::vector<uint64_t>({256, 16}) &&
+                            Shards::tensor_payload(ple_gg, norm_pt) == size_t(256) * 16 * sizeof(float);
+            }
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  #841 external PLE 4D test threw: %s\n", e.what());
+        }
+        expect(ple_4d_ok, "#841: normalize_tensor_shape trims 4D external PLE tensor and preserves payload size");
+    }
+
+    // 24. #869: Qwen4 all_cached() router_rows_to_host() skips D2H rl_ -> h_rl_ copy, so host-routed MTP
+    //     fallback in draft_step() (!mega_graph_) and draft_rows_of() (--batch-mtp) must copy rl_/xn_ before moe().
+    {
+        constexpr uint32_t kTrunk = 1, kNextn = 1, kAll = kTrunk + kNextn;
+        constexpr uint32_t kEmbd = 256, kVocab = 256, kHc = 4, kHcDim = kHc * kEmbd, kHcLr = 64;
+        constexpr uint32_t kExp = 4, kUsed = 2, kFfExp = 64, kFfSh = 64;
+        constexpr uint32_t kHead = 2, kKv = 1, kDim = 64;
+
+        const fs::path q4_869_path = tmp.path / "qwen4_mtp_router_869.gguf";
+        {
+            GgufBuilder m;
+            m.add_str("general.architecture", "qwen4exp");
+            m.add_u32("qwen4exp.block_count", kAll);
+            m.add_u32("qwen4exp.nextn_predict_layers", kNextn);
+            m.add_u32("qwen4exp.embedding_length", kEmbd);
+            m.add_u32("qwen4exp.vocab_size", kVocab);
+            m.add_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
+            m.add_u32("qwen4exp.hyper_connection.count", kHc);
+            m.add_u32("qwen4exp.hyper_connection.low_rank", kHcLr);
+            m.add_u32("qwen4exp.expert_count", kExp);
+            m.add_u32("qwen4exp.expert_used_count", kUsed);
+            m.add_u32("qwen4exp.expert_feed_forward_length", kFfExp);
+            m.add_u32("qwen4exp.expert_shared_feed_forward_length", kFfSh);
+            m.add_u32("qwen4exp.attention.head_count", kHead);
+            m.add_u32("qwen4exp.attention.head_count_kv", kKv);
+            m.add_u32("qwen4exp.attention.key_length", kDim);
+            m.add_u32("qwen4exp.attention.value_length", kDim);
+            m.add_f32("qwen4exp.rope.freq_base", 10000000.0f);
+            m.add_u32("qwen4exp.ssm.conv_kernel", 4u);
+            m.add_u32("qwen4exp.ssm.state_size", 32u);
+            m.add_u32("qwen4exp.ssm.group_count", 1u);
+            m.add_u32("qwen4exp.ssm.time_step_rank", 1u);
+            m.add_u32("qwen4exp.ssm.inner_size", 32u);
+            m.add_u32_arr("qwen4exp.attention.recurrent_layers", {0u, 0u});
+            m.add_u32_arr("qwen4exp.attention.compress_ratios", {0u, 0u});
+
+            std::vector<float> emb((size_t) kVocab * kEmbd, 0.25f);
+            for (uint32_t tok = 0; tok < kVocab; ++tok)
+                for (uint32_t i = 0; i < kEmbd; ++i)
+                    emb[(size_t) tok * kEmbd + i] = 0.25f + 0.02f * (float) ((tok + i) % 7u);
+            m.add_f32_tensor_data("token_embd.weight", {kEmbd, kVocab}, emb);
+
+            // Distinct pseudo-random output rows so experts {0, 1} vs {2, 3} produce different top-1 tokens and probs.
+            std::vector<float> out_w((size_t) kVocab * kEmbd, 0.0f);
+            uint32_t os = 869777u;
+            for (size_t i = 0; i < out_w.size(); ++i) {
+                os = os * 1664525u + 1013904223u;
+                out_w[i] = ((float) ((int) (os >> 24) - 128)) / 256.0f;
+            }
+            m.add_f32_tensor_data("output.weight", {kEmbd, kVocab}, out_w);
+
+            auto add_gr = [&](const std::string& prefix, bool need_inject) {
+                m.add_f32_tensor(prefix + "_norm.weight", {kHcDim}, 1.0f);
+                m.add_f32_tensor(prefix + "_down.weight", {kHcDim, kHcLr}, 0.0f);
+                m.add_f32_tensor(prefix + "_up.weight", {kHcLr, kHcDim}, 0.0f);
+                if (need_inject) m.add_f32_tensor(prefix + "_inject.weight", {kHcDim, kHc}, 0.0f);
+            };
+            add_gr("output_hc", false);
+
+            uint32_t seed = 86900u;
+            for (uint32_t il = 0; il < kAll; ++il) {
+                const std::string p = "blk." + std::to_string(il) + ".";
+                add_gr(p + "hc_attn", true);
+                add_gr(p + "hc_ffn", true);
+                m.add_q8_0_tensor(p + "attn_q.weight", {kEmbd, 2u * kHead * kDim}, ++seed);
+                m.add_q8_0_tensor(p + "attn_k.weight", {kEmbd, kKv * kDim}, ++seed);
+                m.add_q8_0_tensor(p + "attn_v.weight", {kEmbd, kKv * kDim}, ++seed);
+                m.add_f32_tensor(p + "attn_q_norm.weight", {kDim}, 1.0f);
+                m.add_f32_tensor(p + "attn_k_norm.weight", {kDim}, 1.0f);
+                m.add_q8_0_tensor(p + "attn_output.weight", {kHead * kDim, kEmbd}, ++seed);
+
+                // Trunk (blk.0) strongly prefers experts {0, 1}; MTP (blk.1) strongly prefers experts {2, 3}.
+                std::vector<float> gate((size_t) kExp * kEmbd, 0.0f);
+                for (uint32_t e = 0; e < kExp; ++e) {
+                    const float val = (il == 0) ? ((e < 2u) ? 1.5f : -1.5f) : ((e < 2u) ? -2.0f : 2.0f);
+                    std::fill(gate.begin() + (ptrdiff_t) e * kEmbd,
+                              gate.begin() + (ptrdiff_t) (e + 1u) * kEmbd, val);
+                }
+                m.add_f32_tensor_data(p + "ffn_gate_inp.weight", {kEmbd, kExp}, gate);
+                m.add_f32_tensor(p + "ffn_gate_inp_shexp.weight", {kEmbd}, 0.0f);
+                m.add_q8_0_tensor(p + "ffn_gate_shexp.weight", {kEmbd, kFfSh});
+                m.add_q8_0_tensor(p + "ffn_up_shexp.weight", {kEmbd, kFfSh});
+                m.add_q8_0_tensor(p + "ffn_down_shexp.weight", {kFfSh, kEmbd});
+                if (il == 0) {
+                    m.add_q8_0_tensor(p + "ffn_gate_up_exps.weight", {kEmbd, 2u * kFfExp, kExp}, ++seed);
+                    m.add_q8_0_tensor(p + "ffn_down_exps.weight", {kFfExp, kEmbd, kExp}, ++seed);
+                } else {
+                    // Distinct seeded Q8_0 routed experts (zero shared expert + small eh_proj) so selecting
+                    // {2, 3} vs stale {0, 1} produces unmistakably different MTP hidden states and top-1 tokens.
+                    m.add_q8_0_tensor("blk.1.ffn_gate_up_exps.weight", {kEmbd, 2u * kFfExp, kExp}, 869101u);
+                    m.add_q8_0_tensor("blk.1.ffn_down_exps.weight", {kFfExp, kEmbd, kExp}, 869202u);
+                }
+            }
+            const std::string mp = "blk." + std::to_string(kTrunk) + ".";
+            std::vector<float> eh((size_t) kEmbd * (2u * kEmbd), 0.0f);
+            for (uint32_t i = 0; i < kEmbd; ++i) eh[(size_t) i * (2u * kEmbd) + i] = 0.01f;
+            m.add_f32_tensor_data(mp + "nextn.eh_proj.weight", {2u * kEmbd, kEmbd}, eh);
+            m.add_f32_tensor(mp + "nextn.enorm.weight", {kEmbd}, 1.0f);
+            m.add_f32_tensor(mp + "nextn.hnorm.weight", {kHcDim}, 1.0f);
+            add_gr(mp + "nextn.hc_head", false);
+            m.write(q4_869_path);
+        }
+
+        const std::vector<int32_t> pr_a = {3, 7, 11, 15};
+        const std::vector<int32_t> pr_b = {5, 9, 13, 17};
+        auto run_solo = [&](const char* mega_val, const std::vector<int32_t>& pr, bool& cached_ok,
+                            std::vector<float>& trunk_logits, int32_t& t0, float& p0, int32_t& t1, float& p1) {
+            ScopedEnv e_mega("STRATA_POLY_MEGA_GRAPH", mega_val);
+            Options o;
+            o.model = q4_869_path.string();
+            o.max_context = 64;
+            o.prompt_batch = 32;
+            o.graphs = false;
+            o.kv_grow = false;
+            o.draft = true;
+            auto eng = Engine::open(o);
+            cached_ok = eng->total_experts() > 0 && eng->cached_experts() >= eng->total_experts();
+            eng->eval(pr.data(), (int) pr.size(), true);
+            const float* lg = eng->logits();
+            trunk_logits.assign(lg, lg + eng->n_vocab());
+            const int32_t next = most_likely(lg, eng->n_vocab());
+            t0 = eng->draft(next, 0, &p0);
+            t1 = eng->draft(t0, 1, &p1);
+        };
+
+        bool cached_card_a = false, cached_host_a = false;
+        bool cached_card_b = false, cached_host_b = false;
+        std::vector<float> lg_card_a, lg_host_a, lg_card_b, lg_host_b;
+        int32_t t0_card_a = -1, t1_card_a = -1, t0_host_a = -1, t1_host_a = -1;
+        int32_t t0_card_b = -1, t1_card_b = -1, t0_host_b = -1, t1_host_b = -1;
+        float p0_card_a = 0.f, p1_card_a = 0.f, p0_host_a = 0.f, p1_host_a = 0.f;
+        float p0_card_b = 0.f, p1_card_b = 0.f, p0_host_b = 0.f, p1_host_b = 0.f;
+        bool solo_ok = false, batch_ok = false, trunk_ok = false;
+        try {
+            run_solo("1", pr_a, cached_card_a, lg_card_a, t0_card_a, p0_card_a, t1_card_a, p1_card_a);
+            run_solo("0", pr_a, cached_host_a, lg_host_a, t0_host_a, p0_host_a, t1_host_a, p1_host_a);
+            run_solo("1", pr_b, cached_card_b, lg_card_b, t0_card_b, p0_card_b, t1_card_b, p1_card_b);
+            run_solo("0", pr_b, cached_host_b, lg_host_b, t0_host_b, p0_host_b, t1_host_b, p1_host_b);
+            solo_ok = cached_card_a && cached_host_a && cached_card_b && cached_host_b &&
+                      t0_host_a == t0_card_a && t1_host_a == t1_card_a &&
+                      t0_host_b == t0_card_b && t1_host_b == t1_card_b &&
+                      std::fabs(p0_host_a - p0_card_a) < 1e-3f && std::fabs(p1_host_a - p1_card_a) < 1e-3f &&
+                      std::fabs(p0_host_b - p0_card_b) < 1e-3f && std::fabs(p1_host_b - p1_card_b) < 1e-3f;
+            if (!solo_ok) {
+                std::fprintf(stderr,
+                             "  #869 solo mismatch: cached=(%d,%d,%d,%d) a=(card %d/%.5f,%d/%.5f host %d/%.5f,%d/%.5f) "
+                             "b=(card %d/%.5f,%d/%.5f host %d/%.5f,%d/%.5f)\n",
+                             (int) cached_card_a, (int) cached_host_a, (int) cached_card_b, (int) cached_host_b,
+                             t0_card_a, p0_card_a, t1_card_a, p1_card_a, t0_host_a, p0_host_a, t1_host_a, p1_host_a,
+                             t0_card_b, p0_card_b, t1_card_b, p1_card_b, t0_host_b, p0_host_b, t1_host_b, p1_host_b);
+            }
+            trunk_ok = !lg_card_a.empty() && lg_card_a == lg_host_a && !lg_card_b.empty() && lg_card_b == lg_host_b &&
+                       cudaGetLastError() == cudaSuccess;
+
+            ScopedEnv e_mega("STRATA_POLY_MEGA_GRAPH", "0");
+            Options ob;
+            ob.model = q4_869_path.string();
+            ob.max_context = 64;
+            ob.prompt_batch = 32;
+            ob.graphs = false;
+            ob.kv_grow = false;
+            ob.draft = true;
+            ob.batch = 2;
+            ob.batch_mtp = true;
+            auto eng_b = Engine::open(ob);
+            eng_b->bind(0);
+            eng_b->eval(pr_a.data(), (int) pr_a.size(), true);
+            const int32_t next_a = most_likely(eng_b->logits(), eng_b->n_vocab());
+            eng_b->copy_seq(0, 1);
+
+            eng_b->bind(0);
+            eng_b->reset();
+            eng_b->eval(pr_b.data(), (int) pr_b.size(), true);
+            const int32_t next_b = most_likely(eng_b->logits(), eng_b->n_vocab());
+            eng_b->copy_seq(0, 2);
+
+            const int seqs[2] = {1, 2};
+            const int32_t feed[2] = {next_a, next_b};
+            int32_t g[2] = {-1, -1};
+            eng_b->draft_many(seqs, feed, 2, g);
+            batch_ok = eng_b->total_experts() > 0 && eng_b->cached_experts() >= eng_b->total_experts() &&
+                       g[0] == t0_card_a && g[1] == t0_card_b &&
+                       cudaGetLastError() == cudaSuccess;
+            if (!batch_ok) {
+                std::fprintf(stderr, "  #869 batch mismatch: cached=%d/%d got=(%d,%d) want=(%d,%d)\n",
+                             eng_b->cached_experts(), eng_b->total_experts(), g[0], g[1], t0_card_a, t0_card_b);
+            }
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  #869 test threw: %s\n", e.what());
+        }
+        expect(solo_ok, "#869: all_cached() host-routed Qwen4 draft() matches GPU card-routed draft()");
+        expect(batch_ok, "#869: all_cached() host-routed Qwen4 draft_many() matches GPU card-routed draft()");
+        expect(trunk_ok, "#869: trunk decode logits match bit-exact across STRATA_POLY_MEGA_GRAPH=0 and 1");
+    }
+
+    // 26. #573: Cross-stream synchronization regressions (mirror_give WAR sync, Qwen4 PLE async WAR event,
+    //     follow() dispatch_pair unconditional s->freed fence when card_far_ == false).
+    {
+        const fs::path q4_573_path = tmp.path / "qwen4_573_races.gguf";
+        {
+            constexpr uint32_t kEmbd = 256, kVocab = 64, kHc = 4, kHcDim = kHc * kEmbd, kHcLr = 64;
+            constexpr uint32_t kHead = 4, kKv = 1, kDim = 64, kRot = 64;
+            constexpr uint32_t kSDim = 64, kVHeads = 4, kKHeads = 2, kDInner = kVHeads * kSDim;
+            constexpr uint32_t kConvDim = 2 * kKHeads * kSDim + kDInner, kConv = 4;
+            constexpr uint32_t kFfSh = 128, kFfExp = 64, kExp = 8, kUsed = 2, kLayers = 2;
+            constexpr uint32_t kPleNgram = 3, kPlePerGram = 2;
+            constexpr uint32_t kPleHeadDim = 64, kPleRows = 64, kPleConvK = 4;
+
+            GgufBuilder m;
+            m.add_str("general.architecture", "qwen4exp");
+            m.add_u32("qwen4exp.vocab_size", kVocab);
+            m.add_u32("qwen4exp.context_length", 256);
+            m.add_u32("qwen4exp.embedding_length", kEmbd);
+            m.add_u32("qwen4exp.block_count", kLayers);
+            m.add_u32("qwen4exp.expert_count", kExp);
+            m.add_u32("qwen4exp.expert_used_count", kUsed);
+            m.add_u32("qwen4exp.expert_feed_forward_length", kFfExp);
+            m.add_u32("qwen4exp.expert_shared_feed_forward_length", kFfSh);
+            m.add_u32("qwen4exp.hyper_connection.count", kHc);
+            m.add_u32("qwen4exp.hyper_connection.low_rank", kHcLr);
+            m.add_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
+            m.add_u32("qwen4exp.attention.head_count", kHead);
+            m.add_u32("qwen4exp.attention.head_count_kv", kKv);
+            m.add_u32("qwen4exp.attention.key_length", kDim);
+            m.add_u32("qwen4exp.attention.value_length", kDim);
+            m.add_u32("qwen4exp.rope.dimension_count", kRot);
+            m.add_f32("qwen4exp.rope.freq_base", 10000000.0f);
+            m.add_u32("qwen4exp.ssm.state_size", kSDim);
+            m.add_u32("qwen4exp.ssm.group_count", kKHeads);
+            m.add_u32("qwen4exp.ssm.time_step_rank", kVHeads);
+            m.add_u32("qwen4exp.ssm.inner_size", kDInner);
+            m.add_u32("qwen4exp.ssm.conv_kernel", kConv);
+            m.add_u32_arr("qwen4exp.attention.recurrent_layers", {1u, 0u});
+            m.add_u32_arr("qwen4exp.attention.compress_ratios", {0u, 0u});
+            m.add_u32_arr("qwen4exp.ple.layers", {1u});
+            m.add_u32("qwen4exp.ple.ngram_size", kPleNgram);
+            m.add_u32("qwen4exp.ple.heads_per_ngram", kPlePerGram);
+            m.add_u32("qwen4exp.ple.conv_kernel", kPleConvK);
+            m.add_u32("qwen4exp.embedding_length_per_layer_input", kPleHeadDim);
+            m.add_u32("qwen4exp.ple.eos_token_id", 0u);
+            m.add_u32_arr("qwen4exp.ple.layer_multipliers", {131u, 257u, 521u});
+            m.add_u32_arr("qwen4exp.ple.head_offsets", {0u, 16u, 32u, 48u});
+            m.add_u32_arr("qwen4exp.ple.head_vocab_sizes", {16u, 16u, 16u, 16u});
+
+            uint32_t seed = 573;
+            m.add_q8_0_tensor("token_embd.weight", {kEmbd, kVocab}, ++seed);
+            m.add_q8_0_tensor("output.weight", {kEmbd, kVocab}, ++seed);
+            m.add_f32_tensor("output_hc_norm.weight", {kHcDim}, 1.0f);
+            m.add_q8_0_tensor("output_hc_down.weight", {kHcDim, kHcLr}, ++seed);
+            m.add_q8_0_tensor("output_hc_up.weight", {kHcLr, kHcDim}, ++seed);
+            m.add_q8_0_tensor("per_layer_token_embd.weight", {kPleHeadDim, kPleRows}, ++seed);
+            for (uint32_t il = 0; il < kLayers; ++il) {
+                const std::string p = "blk." + std::to_string(il) + ".";
+                m.add_f32_tensor(p + "hc_attn_norm.weight", {kHcDim}, 1.0f);
+                m.add_q8_0_tensor(p + "hc_attn_down.weight", {kHcDim, kHcLr}, ++seed);
+                m.add_q8_0_tensor(p + "hc_attn_inject.weight", {kHcDim, kHc}, ++seed);
+                m.add_q8_0_tensor(p + "hc_attn_up.weight", {kHcLr, kHcDim}, ++seed);
+                m.add_f32_tensor(p + "hc_ffn_norm.weight", {kHcDim}, 1.0f);
+                m.add_q8_0_tensor(p + "hc_ffn_down.weight", {kHcDim, kHcLr}, ++seed);
+                m.add_q8_0_tensor(p + "hc_ffn_inject.weight", {kHcDim, kHc}, ++seed);
+                m.add_q8_0_tensor(p + "hc_ffn_up.weight", {kHcLr, kHcDim}, ++seed);
+                if (il == 1) {
+                    m.add_q8_0_tensor(p + "ple_key.weight", {kEmbd, kHcDim}, ++seed);
+                    m.add_q8_0_tensor(p + "ple_value.weight", {kEmbd, kEmbd}, ++seed);
+                    m.add_f32_tensor(p + "ple_norm_key.weight", {kHcDim}, 1.0f);
+                    m.add_f32_tensor(p + "ple_norm_query.weight", {kHcDim}, 1.0f);
+                    m.add_f32_tensor(p + "ple_norm_conv.weight", {kHcDim}, 1.0f);
+                    m.add_f32_tensor(p + "ple_conv1d.weight", {kPleConvK, kHcDim}, 0.25f);
+                }
+                if (il == 0) {
+                    m.add_q8_0_tensor(p + "attn_qkv.weight", {kEmbd, kConvDim}, ++seed);
+                    m.add_q8_0_tensor(p + "attn_gate.weight", {kEmbd, kDInner}, ++seed);
+                    m.add_q8_0_tensor(p + "ssm_alpha.weight", {kEmbd, kVHeads}, ++seed);
+                    m.add_q8_0_tensor(p + "ssm_beta.weight", {kEmbd, kVHeads}, ++seed);
+                    m.add_f32_tensor(p + "ssm_conv1d.weight", {kConv, kConvDim}, 0.1f);
+                    m.add_f32_tensor(p + "ssm_dt.bias", {kVHeads}, 0.0f);
+                    m.add_f32_tensor(p + "ssm_a", {kVHeads}, -0.5f);
+                    m.add_f32_tensor(p + "ssm_norm.weight", {kSDim}, 1.0f);
+                    m.add_q8_0_tensor(p + "ssm_out.weight", {kDInner, kEmbd}, ++seed);
+                } else {
+                    m.add_q8_0_tensor(p + "attn_q.weight", {kEmbd, 2 * kHead * kDim}, ++seed);
+                    m.add_q8_0_tensor(p + "attn_k.weight", {kEmbd, kKv * kDim}, ++seed);
+                    m.add_q8_0_tensor(p + "attn_v.weight", {kEmbd, kKv * kDim}, ++seed);
+                    m.add_f32_tensor(p + "attn_q_norm.weight", {kDim}, 1.0f);
+                    m.add_f32_tensor(p + "attn_k_norm.weight", {kDim}, 1.0f);
+                    m.add_q8_0_tensor(p + "attn_output.weight", {kHead * kDim, kEmbd}, ++seed);
+                }
+                m.add_f32_tensor(p + "ffn_gate_inp.weight", {kEmbd, kExp}, 0.01f);
+                m.add_f32_tensor(p + "ffn_gate_inp_shexp.weight", {kEmbd}, 0.01f);
+                m.add_q8_0_tensor(p + "ffn_gate_shexp.weight", {kEmbd, kFfSh}, ++seed);
+                m.add_q8_0_tensor(p + "ffn_up_shexp.weight", {kEmbd, kFfSh}, ++seed);
+                m.add_q8_0_tensor(p + "ffn_down_shexp.weight", {kFfSh, kEmbd}, ++seed);
+                m.add_q8_0_tensor(p + "ffn_gate_up_exps.weight", {kEmbd, 2 * kFfExp, kExp}, ++seed);
+                m.add_q8_0_tensor(p + "ffn_down_exps.weight", {kFfExp, kEmbd, kExp}, ++seed);
+            }
+            m.write(q4_573_path);
+        }
+
+        // 26a: test_mirror_give_war_sync & 26b: test_ple_async_war_event
+        bool mirror_573_ok = false;
+        bool ple_573_ok = false;
+        try {
+            ScopedEnv no_cap("STRATA_GPU_EXPERTS", nullptr);
+            Options o;
+            o.model = q4_573_path.string();
+            o.max_context = 256;
+            o.prompt_batch = 64;
+            o.graphs = false;
+            o.draft = false;
+            o.kv_grow = false;
+            o.gpu_experts = true;
+            o.expert_swaps = 2;
+            auto eng_a = Engine::open(o);
+            auto eng_b = Engine::open(o);
+            mirror_573_ok = StageNextTestAccess::test_mirror_give_war_sync(*eng_a);
+            if (auto* qa = dynamic_cast<Qwen4*>(eng_a.get())) {
+                if (auto* qb = dynamic_cast<Qwen4*>(eng_b.get())) {
+                    ple_573_ok = Qwen4RaceTestAccess::test_ple_async_war_event(*qa, *qb);
+                }
+            }
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  #573 mirror/ple test threw: %s\n", e.what());
+        }
+        expect(mirror_573_ok, "#573: mirror_give() drains st_ and swap_st_ before releasing pinned mirror (no WAR race)");
+        expect(ple_573_ok, "#573: Qwen4 PLE ev_ple_used_ fences ple_stream_ behind st_ across async chunks & graph launches");
+
+        // 26c: test_follow_slot_freed_event_card_far_false (partial cache so swap_ is active)
+        bool follow_573_ok = false;
+        try {
+            ScopedEnv cap_exp("STRATA_GPU_EXPERTS", "4");
+            Options o;
+            o.model = q4_573_path.string();
+            o.max_context = 128;
+            o.prompt_batch = 32;
+            o.graphs = false;
+            o.draft = false;
+            o.kv_grow = false;
+            o.gpu_experts = true;
+            o.expert_swaps = 2;
+            auto eng_partial = Engine::open(o);
+            follow_573_ok = StageNextTestAccess::test_follow_slot_freed_event_card_far_false(*eng_partial);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  #573 follow swap test threw: %s\n", e.what());
+        }
+        expect(follow_573_ok, "#573: follow() dispatch_pair fences swap_st_ behind st_ via s->freed even when card_far_=false");
     }
 
     std::printf("%d checks, %d failed\n", checks, failed);

@@ -64,7 +64,9 @@ def targets(text):
 
 
 def slug(heading):
-    h = re.sub(r"<[^>]+>", "", heading).strip().lower()
+    # Strip raw HTML tags outside inline code spans (`...`), matching GitHub anchor slugs.
+    parts = re.split(r"(`+[^`]*`+)", heading)
+    h = "".join(p if p.startswith("`") else re.sub(r"<[^>]+>", "", p) for p in parts).strip().lower()
     h = re.sub(r"[`*~]", "", h)
     h = re.sub(r"[^\w\- ]", "", h, flags=re.U)
     return h.replace(" ", "-")

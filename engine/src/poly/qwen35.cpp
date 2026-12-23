@@ -40,6 +40,34 @@ constexpr size_t kScoreFloats = size_t(16) << 20;  // the attention's scores of 
 // about 16/3 * head_dim rows, well under this, so real prompts take the same products the fp16 path takes.
 constexpr size_t kQ8WorkRows = 2048;
 
+// gdn()'s two step launches, with the architecture's value head to key head map (gdn_head_map.hpp).  Metal and
+// SYCL build only the plain ones, and engine.cpp's factory runs no architecture there whose map is not the
+// modulo, so every call there has map == modulo and the plain call is the mapped one, bit for bit.
+void gdn_step_map(GdnHeadMap map, float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s,
+                  const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows,
+                  float norm_eps, void* stream, void* snap, size_t stride, unsigned snaps) {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+    (void) map;
+    gdn_step(qkv, alpha, beta, dt, a, s, z, o_norm, out, dim, n_head, k_heads, rows, norm_eps, stream, snap, stride,
+             snaps);
+#else
+    gdn_step_mapped(qkv, alpha, beta, dt, a, s, z, o_norm, out, dim, n_head, k_heads, rows, norm_eps, stream, snap,
+                    stride, snaps, 0, nullptr, map);
+#endif
+}
+
+void gdn_step_seqs_map(GdnHeadMap map, float* qkv, float* alpha, float* beta, const float* dt, const float* a,
+                       const SeqStates& seqs, const float* z, const float* o_norm, float* out, int dim, int n_head,
+                       int k_heads, int rows, float norm_eps, void* stream) {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+    (void) map;
+    gdn_step_seqs(qkv, alpha, beta, dt, a, seqs, z, o_norm, out, dim, n_head, k_heads, rows, norm_eps, stream);
+#else
+    gdn_step_seqs_mapped(qkv, alpha, beta, dt, a, seqs, z, o_norm, out, dim, n_head, k_heads, rows, norm_eps, stream,
+                         map);
+#endif
+}
+
 }  // namespace
 
 void Qwen35::begin_pass() {
@@ -65,6 +93,12 @@ void Qwen35::check_draft_block() {
     if (blocks_[(size_t) n_layer_].gdn)
         throw std::runtime_error("the block that guesses ahead is not one this engine runs; --no-draft loads "
                                  "the model without it");
+}
+
+// beta and alpha as two projections, which every architecture's file but Qwen3Next's holds them as (qwen35.hpp).
+void Qwen35::load_gdn_ba(int il, Dev& alpha, Dev& beta) {
+    alpha = upload(tensor(il, "ssm_alpha.weight"), blk(il, "ssm_alpha.weight"), n_embd_, v_heads_, kAnyMat);
+    beta = upload(tensor(il, "ssm_beta.weight"), blk(il, "ssm_beta.weight"), n_embd_, v_heads_, kAnyMat);
 }
 
 void Qwen35::load_geometry() {
@@ -97,6 +131,7 @@ void Qwen35::load_geometry() {
     need(shape_i("ssm.conv_kernel") == kConv, "ssm.conv_kernel is not 4");
     need(s_dim_ > 0 && s_dim_ % 32 == 0 && s_dim_ <= 256, "ssm.state_size is not a multiple of 32 up to 256");
     need(k_heads_ > 0 && v_heads_ % k_heads_ == 0 && d_inner_ == v_heads_ * s_dim_, "bad ssm head counts");
+    gdn_map_ = gdn_head_map();   // a fact about the architecture's graph, held so the kernels get it as a constant
 
     // The rotary embedding has an axis for time, two for an image and a spare one, and its sections say which
     // pairs turn by which.  A token of text has its position on the first three and none on the spare one, so
@@ -111,7 +146,7 @@ void Qwen35::load_geometry() {
         const MetaValue* on = find("moe_block_coreset_enabled");
         const MetaValue* share = find("moe_block_coreset_top_p");
         coreset_ = on && on->u && share && share->is_num() ? (float) share->num() : 0.f;
-    } else {
+    } else if (rope_sections_required()) {
         const MetaValue* sec = find("rope.dimension_sections");
         need(sec && sec->type == MetaType::ARRAY && sec->items.size() >= 3, "no rope.dimension_sections");
         int sections[4] = {}, covered = 0;
@@ -152,8 +187,7 @@ void Qwen35::load_layer(int il) {
         B.a = clover_ ? upload(tensor(il, "ssm_a"), blk(il, "ssm_a"), v_heads_, 1, kF32,
                                [](float a) { return -std::exp(a); })
                       : f32("ssm_a", v_heads_);
-        B.alpha = mat("ssm_alpha.weight", n_embd_, v_heads_);
-        B.beta = mat("ssm_beta.weight", n_embd_, v_heads_);
+        load_gdn_ba(il, B.alpha, B.beta);   // the file's two projections, or the halves of its fused one (qwen35.hpp)
         B.o_norm = f32("ssm_norm.weight", s_dim_);
         B.wo = mat("ssm_out.weight", d_inner_, n_embd_);
         if (mask_ >= 0) {
@@ -519,7 +553,10 @@ void Qwen35::assign_scratch() {
 #endif
         })) {
         std::fprintf(stderr, "strata-poly: STRATA_GDN_MMA: %s\n",
-                     gdn_mma_.enabled() ? "prefill through chunked GDN MMA; decode and snapshots unchanged"
+                     gdn_mma_.enabled() ? (gdn_map_ == GdnHeadMap::modulo
+                             ? "prefill through chunked GDN MMA; decode and snapshots unchanged"
+                             : "unchanged: this architecture pairs its value heads another way, and the core's "
+                               "tensor-core prefill pairs the modulo only (gdn_head_map.hpp)")
 #ifdef STRATA_POLY_GDN_MMA
                                         : "unchanged (unsupported shape, architecture or shared memory)"
 #else
@@ -890,8 +927,8 @@ void Qwen35::gdn(Block& B, int n) {
         }
         if (n <= SeqStates::kMax) {
             conv4_silu_seqs(proj_, conv, fp(B.conv), qkv_, conv_dim_, st_);
-            gdn_step_seqs(qkv_, alpha_, beta_, fp(B.dt), fp(B.a), delta, z_, fp(B.o_norm), gated_, s_dim_, v_heads_,
-                          k_heads_, n, rms_eps_, st_);
+            gdn_step_seqs_map(gdn_map_, qkv_, alpha_, beta_, fp(B.dt), fp(B.a), delta, z_, fp(B.o_norm), gated_,
+                              s_dim_, v_heads_, k_heads_, n, rms_eps_, st_);
             lin(B.wo, gated_, ao_, n);
             return;
         }
@@ -907,9 +944,9 @@ void Qwen35::gdn(Block& B, int n) {
             const size_t c = (size_t) i * conv_dim_, h = (size_t) i * v_heads_, d = (size_t) i * d_inner_;
             conv4_silu(proj_ + c, seq_state(s, B.past), fp(B.conv), qkv_ + c, conv_dim_, m, st_,
                        snap ? snap + (B.past - state_) : nullptr, rec_n_, snap ? 1u : 0u);
-            gdn_step(qkv_ + c, alpha_ + h, beta_ + h, fp(B.dt), fp(B.a), seq_state(s, B.s), z_ + d, fp(B.o_norm),
-                     gated_ + d, s_dim_, v_heads_, k_heads_, m, rms_eps_, st_, snap ? snap + (B.s - state_) : nullptr,
-                     rec_n_, snap ? 1u : 0u);
+            gdn_step_map(gdn_map_, qkv_ + c, alpha_ + h, beta_ + h, fp(B.dt), fp(B.a), seq_state(s, B.s), z_ + d,
+                         fp(B.o_norm), gated_ + d, s_dim_, v_heads_, k_heads_, m, rms_eps_, st_,
+                         snap ? snap + (B.s - state_) : nullptr, rec_n_, snap ? 1u : 0u);
         }
     } else {
         conv4_silu(proj_, B.past, fp(B.conv), qkv_, conv_dim_, n, st_,
@@ -936,11 +973,15 @@ void Qwen35::gdn(Block& B, int n) {
         }
 #endif
 #ifdef STRATA_POLY_GDN_MMA
-        if (!(gdn_mma_.enabled() && !recording_ && gdn_mma_step(qkv_, alpha_, beta_, fp(B.dt), fp(B.a), B.s, z_, fp(B.o_norm), gated_,
+        // the core's tensor-core prefill pairs value head h with key head h % key_heads, and only that
+        // (include/strata/kernels/gdn_mma.hpp): an architecture with another map takes the stock launches below
+        if (!(gdn_mma_.enabled() && gdn_map_ == GdnHeadMap::modulo && !recording_ &&
+              gdn_mma_step(qkv_, alpha_, beta_, fp(B.dt), fp(B.a), B.s, z_, fp(B.o_norm), gated_,
                                           s_dim_, v_heads_, k_heads_, n, rms_eps_, st_, snap_bits_ != 0)))
 #endif
-        gdn_step(qkv_, alpha_, beta_, fp(B.dt), fp(B.a), B.s, z_, fp(B.o_norm), gated_, s_dim_, v_heads_, k_heads_, n,
-                 rms_eps_, st_, snap_bits_ ? snap_at_ + (B.s - state_) : nullptr, rec_n_, snap_bits_);
+        gdn_step_map(gdn_map_, qkv_, alpha_, beta_, fp(B.dt), fp(B.a), B.s, z_, fp(B.o_norm), gated_,
+                     s_dim_, v_heads_, k_heads_, n, rms_eps_, st_,
+                     snap_bits_ ? snap_at_ + (B.s - state_) : nullptr, rec_n_, snap_bits_);
     }
     lin(B.wo, gated_, ao_, n);
 }
@@ -1448,10 +1489,13 @@ void Qwen35::on_copy_seq(int from, int to) {
 
 void Qwen35::on_keep_truncate(int64_t new_pos, int, int) {
     BasinKvPool* pool = basinkv_cur();
-    if (!pool) return;
-    for (int il = 0; il < n_layer_; ++il) {
-        if (runs(il) && blocks_[(size_t) il].basin_layer >= 0)
-            pool->truncate_layer(blocks_[(size_t) il].basin_layer, (int32_t) new_pos, st_);
+    if (pool) {
+        for (int il = 0; il < n_layer_; ++il) {
+            if (runs(il) && blocks_[(size_t) il].basin_layer >= 0)
+                pool->truncate_layer(blocks_[(size_t) il].basin_layer, (int32_t) new_pos, st_);
+        }
+    } else if (kv_ring() > 0) {
+        sync_hot_ring(new_pos);
     }
 }
 

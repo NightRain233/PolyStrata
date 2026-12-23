@@ -124,6 +124,7 @@ class StaleMsvcDeps(unittest.TestCase):
         with mock.patch.object(setup, "WIN", True), mock.patch.object(setup, "ROOT", self.root), \
                 mock.patch.object(setup.acquisition, "require"), \
                 mock.patch.object(setup, "ensure_build_tools", return_value=("cmake", "ninja")), \
+                mock.patch.object(setup, "vcvars_has_windows_sdk", return_value=True), \
                 mock.patch.object(setup, "run", return_value=mock.Mock(returncode=0)):
             setup.cmake_build(self.root / "src", bdir, "strata-poly", [], r"C:\VS\vcvars64.bat", "b.bat")
         lines = (self.root / "b.bat").read_text(encoding="utf-8").splitlines()

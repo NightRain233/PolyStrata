@@ -34,6 +34,7 @@ class ContextOverflow(unittest.TestCase):
 
     def setUp(self):
         self.svc.fit_max_tokens = False
+        self.svc.min_answer_tokens = 0
 
     def post(self, path, budget_key, prompt_tokens, max_tokens=None, stream=False):
         body = {"input": "hi"} if path == "/v1/responses" else {
@@ -222,6 +223,58 @@ class ContextOverflow(unittest.TestCase):
         with mock.patch.object(self.svc, "encode_prompt", return_value=ids):
             with self.assertRaisesRegex(ValueError, "context window"):
                 self.svc.prepare([{"role": "user", "content": "oversized"}], None, {}, CTX)
+
+
+    def test_min_answer_tokens_headroom_and_overrides(self):
+        # #819: opt-in --min-answer-tokens / "min_answer_tokens" reserves answer headroom when max_tokens is omitted
+        # or shortened by fit_max_tokens, while keeping explicit fitting max_tokens allowed and 0 unchanged.
+        from serve.server import model_settings
+
+        self.assertEqual(model_settings({})["min_answer_tokens"], 0)
+        self.assertEqual(model_settings({"min_answer_tokens": 4096})["min_answer_tokens"], 4096)
+        self.assertEqual(model_settings({"min_answer_tokens": 4096}, {"min_answer_tokens": 2048})["min_answer_tokens"], 2048)
+        self.assertEqual(model_settings({"min_answer_tokens": 4096}, {"min_answer_tokens": 0})["min_answer_tokens"], 0)
+        self.assertEqual(model_settings({"min_answer_tokens": 4096}, {"min_answer_tokens": None})["min_answer_tokens"], 4096)
+        for bad in (-1, True, "abc"):
+            with self.assertRaises(ValueError):
+                model_settings({"min_answer_tokens": bad})
+
+        self.svc.min_answer_tokens = 4096
+        tight = CTX - CTX_SLACK - 2000  # 2000 < 4096
+        for path, key in APIS:
+            with self.subTest(path=path, case="omitted_max_tokens_rejected"):
+                self.svc.fit_max_tokens = True
+                status, _, body = self.post(path, key, tight, None)
+                self.assertEqual(status, 400, body)
+                msg = body["error"]["message"]
+                self.assertIn("leaves 2000", msg)
+                self.assertIn("fewer than the 4096 an answer needs", msg)
+                if path == "/v1/messages":
+                    self.assertTrue(msg.startswith(
+                        f"prompt is too long: {tight} tokens > {CTX - CTX_SLACK - 4096} maximum; "), msg)
+                if path == "/v1/responses":
+                    self.assertEqual(body["error"]["code"], "context_length_exceeded")
+            with self.subTest(path=path, case="omitted_max_tokens_at_floor"):
+                status, _, body = self.post(path, key, CTX - CTX_SLACK - 4096, None)
+                self.assertEqual(status, 200, body)
+            with self.subTest(path=path, case="overshoot_fit_rejected_below_custom_floor"):
+                self.svc.fit_max_tokens = True
+                status, _, body = self.post(path, key, tight, 8192)
+                self.assertEqual(status, 400, body)
+                self.assertIn("fewer than the 4096 an answer needs", body["error"]["message"])
+            with self.subTest(path=path, case="explicit_small_max_tokens_still_fits"):
+                with mock.patch.object(self.engine, "generate", wraps=self.engine.generate) as generate:
+                    status, _, body = self.post(path, key, tight, 200)
+                self.assertEqual(status, 200, body)
+                self.assertEqual(generate.call_args.args[1], 200)
+
+        # Custom floor smaller than FIT_MIN_ROOM (1024) is also honored when explicitly configured.
+        self.svc.fit_max_tokens = True
+        self.svc.min_answer_tokens = 256
+        with mock.patch.object(self.engine, "generate", wraps=self.engine.generate) as generate:
+            status, _, body = self.post("/v1/chat/completions", "max_tokens", CTX - CTX_SLACK - 300, 4096)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(generate.call_args.args[1], 300)
 
 
 if __name__ == "__main__":

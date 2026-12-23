@@ -14,6 +14,7 @@ This list is edited by the maintainers. An item stays until a report answers it.
 | Three or four NVIDIA GPUs | No multi-GPU NVIDIA rig of that size here | #880 |
 | Pascal (sm_61: Tesla P40, P100, GTX 10 series) | Older cards run on the fp32 path and can behave differently from newer ones | #875, #876 |
 | A Linux host with 32 GB of RAM or less | The expert file tier and the resident mode depend on how much of the model fits in RAM | #1194 |
+| A PC with about 96 GB of RAM or more: Qwen3-Next 80B-A3B Q8_0 (`setup.py --family qwen3next --model Q8_0`) | The 8-bit file (three shards, 84.8 GB) has run on no machine: setup's numbers for it are arithmetic from its published sizes, and one measured report turns them into speeds | none yet |
 | A long soak (an hour or more of back-to-back requests) on a split or resident setup | Shows crashes, drift and heat that a short run does not | #848 |
 | AMD RX 7000 series (RX 7900 XTX, 7900 XT, 7800 XT and similar, RDNA 3) on Linux or Windows | The RX 7000 builds have not been run on a real RX 7000 card by us; the Docker image for them is also untested on a card | none yet |
 | Windows with an AMD card: the app or the Terminal, one model, one picture sent | The Windows AMD build has not been run on a real card, and neither has its picture reader (CPU under 24 GB, GPU from 24 GB) | none yet |

@@ -88,6 +88,16 @@ class Gates(unittest.TestCase):
         self.check("Two steps.\n" + CALL + "\n\n" + CALL, 2)
         self.check("Two steps.\n" + CALL + "\n</think>\n\ndone", 1)
 
+    def test_inline_glued_call_after_prose_10174(self):
+        """upstream #10174: `<tool_call>` glued directly after `:` or a closing tag like `</actokens>` in reasoning
+        recovers on natural stop while keeping mid-sentence prose mentions (`Plan: <tool_call>`, `I could run <tool_call>`)
+        and length cuts as reasoning."""
+        self.check("assertions in the tests:" + CALL, 1, finish="stop")
+        self.check("Let me check git status now.  <actokens>19</actokens>" + CALL, 1, finish="stop")
+        self.check("assertions in the tests:" + CALL, 0, finish="length")
+        self.check("assertions in the tests:" + CALL + " and wait", 0, finish="stop")
+        self.check("`assertions in the tests:" + CALL + "`", 0, finish="stop")
+
     def test_recovered_call_keeps_the_text_before_it(self):
         evs = parse("Let me think.\n\n" + CALL, 3)
         self.assertEqual(reasoning(evs), "Let me think.\n\n")

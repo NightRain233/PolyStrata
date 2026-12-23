@@ -1241,6 +1241,214 @@ void disk_spill_exceeds_queue_cap_sync_fallback() {
     }
 }
 
+
+// Single active conversation (no conversation switch / eviction) survives clean teardown via ~Conversations()
+// into DiskConversationStore, preserving both full assistant reply continuation and prompt-boundary fallback (#705).
+void disk_active_conversation_survives_unload() {
+    const std::string dir1 = disk_test_dir("active_tip");
+    std::vector<int32_t> conv = text(611, 5000);
+    {
+        CacheOptions o = options(64, 4);
+        o.disk_dir = dir1;
+        o.disk_mib = 128;
+        o.disk_min_tokens = 1024;
+        o.disk_space_floor_bytes = 0;
+        o.read_disk_env = false;
+
+        Chat c(o);
+        check(c.ask(conv, /*reply=*/12) == 0, "active persistence: turn 1 from 0");
+        conv.insert(conv.end(), {71001, 71002, 71003});
+        check(c.ask(conv, /*reply=*/10) == 5012, "active persistence: turn 2 continues at 5012");
+        check(c.kept.parked() == 0, "single active conversation never parked or evicted");
+    }
+    const std::string dir1_b = disk_test_dir("active_tip_b");
+    std::error_code ec;
+    std::filesystem::copy(std::filesystem::path(dir1), std::filesystem::path(dir1_b),
+                          std::filesystem::copy_options::recursive | std::filesystem::copy_options::overwrite_existing,
+                          ec);
+    check(!ec, "copied persisted active directory for prompt-boundary reopen check");
+    // Reopen 1: normal follow-up reuses the ENTIRE conversation including assistant reply!
+    {
+        CacheOptions o = options(0, 0);
+        o.disk_dir = dir1;
+        o.disk_mib = 128;
+        o.disk_min_tokens = 1024;
+        o.disk_space_floor_bytes = 0;
+        o.read_disk_env = false;
+
+        Chat reopened(o);
+        check(reopened.kept.disk_stats().files >= 1, "reopened recovered active conversation from disk");
+        std::vector<int32_t> follow = conv + text(612, 20);
+        check(reopened.ask(follow, 4) == (int64_t) conv.size(),
+              "reopened resumes at full assistant turn end without re-prefill");
+    }
+    // Reopen 2: prompt-boundary fallback on Session 1's snapshot (e.g. client stripped <think> after prompt end)
+    // still hits 5014 (< 5025).
+    {
+        CacheOptions o = options(0, 0);
+        o.disk_dir = dir1_b;
+        o.disk_mib = 128;
+        o.disk_min_tokens = 1024;
+        o.disk_space_floor_bytes = 0;
+        o.read_disk_env = false;
+
+        Chat reopened(o);
+        std::vector<int32_t> stripped(conv.begin(), conv.begin() + 5015);
+        stripped.insert(stripped.end(), {88801, 88802, 88803});
+        check(reopened.ask(stripped, 2) == 5014,
+              "reopened falls back to prompt-boundary checkpoint when suffix diverges after prompt");
+    }
+    std::filesystem::remove_all(std::filesystem::path(dir1), ec);
+    std::filesystem::remove_all(std::filesystem::path(dir1_b), ec);
+}
+
+// Verify ~Conversations() destructor safety guards (#705):
+// (a) mark_shutdown_flushed() skips redundant/error-exit cur_ flush in ~Conversations();
+// (b) a non-zero bound batch slot (e.bound() != 0) prevents ~Conversations() and flush_to_disk()
+//     from flushing cur_ against the wrong VRAM slot;
+// (c) with bound() == 0 and mark_shutdown_flushed() unset, active persistence still succeeds.
+void disk_shutdown_active_flush_guards() {
+    struct BoundFake : Fake {
+        int bound_slot = 0;
+        int bound() const { return bound_slot; }
+        int64_t pos() const { return at; }
+    };
+    std::error_code ec;
+
+    // (a) mark_shutdown_flushed() skips cur_ flush in ~Conversations().
+    {
+        const std::string dir = disk_test_dir("shutdown_skip_flag");
+        std::vector<int32_t> conv = text(615, 5000);
+        int64_t state_before = 0, rows_before = 0;
+        int64_t state_after = 0, rows_after = 0;
+        {
+            CacheOptions o = options(64, 4);
+            o.disk_dir = dir;
+            o.disk_mib = 128;
+            o.disk_min_tokens = 1024;
+            o.disk_space_floor_bytes = 0;
+            o.read_disk_env = false;
+
+            BoundFake e;
+            {
+                Conversations<BoundFake> kept(e, o);
+                const int64_t at = kept.resume(conv);
+                check(at == 0, "shutdown guard (a): fresh resume at 0");
+                e.eval(conv.data(), (int64_t) conv.size());
+                kept.read(conv.data(), (int64_t) conv.size());
+                kept.prompt_was((int64_t) conv.size());
+                kept.mark_shutdown_flushed();
+                state_before = e.save_state_calls;
+                rows_before = e.save_rows_calls;
+            }
+            state_after = e.save_state_calls;
+            rows_after = e.save_rows_calls;
+        }
+        check(state_after == state_before && rows_after == rows_before,
+              "shutdown guard (a): mark_shutdown_flushed() skipped engine saves in ~Conversations()");
+        {
+            CacheOptions o = options(0, 0);
+            o.disk_dir = dir;
+            o.disk_mib = 128;
+            o.disk_min_tokens = 1024;
+            o.disk_space_floor_bytes = 0;
+            o.read_disk_env = false;
+
+            Chat reopened(o);
+            check(reopened.kept.disk_stats().files == 0,
+                  "shutdown guard (a): no disk file written when mark_shutdown_flushed() is set");
+        }
+        std::filesystem::remove_all(std::filesystem::path(dir), ec);
+    }
+
+    // (b) non-zero bound batch slot (bound() != 0) blocks both flush_to_disk() and ~Conversations() cur_ flush.
+    {
+        const std::string dir = disk_test_dir("shutdown_wrong_slot");
+        std::vector<int32_t> conv = text(616, 5000);
+        int64_t state_before = 0, rows_before = 0;
+        int64_t state_after = 0, rows_after = 0;
+        {
+            CacheOptions o = options(64, 4);
+            o.disk_dir = dir;
+            o.disk_mib = 128;
+            o.disk_min_tokens = 1024;
+            o.disk_space_floor_bytes = 0;
+            o.read_disk_env = false;
+
+            BoundFake e;
+            {
+                Conversations<BoundFake> kept(e, o);
+                const int64_t at = kept.resume(conv);
+                check(at == 0, "shutdown guard (b): fresh resume at 0");
+                e.eval(conv.data(), (int64_t) conv.size());
+                kept.read(conv.data(), (int64_t) conv.size());
+                kept.prompt_was((int64_t) conv.size());
+                e.bound_slot = 1;
+                state_before = e.save_state_calls;
+                rows_before = e.save_rows_calls;
+                const auto fr = kept.flush_to_disk(1000, /*skip_current=*/false, /*drain_disk_tier=*/true);
+                check(fr.flushed == 0, "shutdown guard (b): flush_to_disk() refuses cur_ while batch slot 1 is bound");
+                check(e.save_state_calls == state_before && e.save_rows_calls == rows_before,
+                      "shutdown guard (b): flush_to_disk() did not read VRAM from batch slot 1");
+            }
+            state_after = e.save_state_calls;
+            rows_after = e.save_rows_calls;
+        }
+        check(state_after == state_before && rows_after == rows_before,
+              "shutdown guard (b): ~Conversations() skipped engine saves while batch slot 1 was bound");
+        {
+            CacheOptions o = options(0, 0);
+            o.disk_dir = dir;
+            o.disk_mib = 128;
+            o.disk_min_tokens = 1024;
+            o.disk_space_floor_bytes = 0;
+            o.read_disk_env = false;
+
+            Chat reopened(o);
+            check(reopened.kept.disk_stats().files == 0,
+                  "shutdown guard (b): no disk file written while non-zero batch slot was bound");
+        }
+        std::filesystem::remove_all(std::filesystem::path(dir), ec);
+    }
+
+    // (c) positive control: BoundFake with bound() == 0 and no skip flag persists cur_ cleanly on unload.
+    {
+        const std::string dir = disk_test_dir("shutdown_slot0_ok");
+        std::vector<int32_t> conv = text(617, 5000);
+        {
+            CacheOptions o = options(64, 4);
+            o.disk_dir = dir;
+            o.disk_mib = 128;
+            o.disk_min_tokens = 1024;
+            o.disk_space_floor_bytes = 0;
+            o.read_disk_env = false;
+
+            BoundFake e;
+            Conversations<BoundFake> kept(e, o);
+            check(kept.resume(conv) == 0, "shutdown guard (c): fresh resume at 0");
+            e.eval(conv.data(), (int64_t) conv.size());
+            kept.read(conv.data(), (int64_t) conv.size());
+            kept.prompt_was((int64_t) conv.size());
+        }
+        {
+            CacheOptions o = options(0, 0);
+            o.disk_dir = dir;
+            o.disk_mib = 128;
+            o.disk_min_tokens = 1024;
+            o.disk_space_floor_bytes = 0;
+            o.read_disk_env = false;
+
+            Chat reopened(o);
+            check(reopened.kept.disk_stats().files >= 1,
+                  "shutdown guard (c): slot 0 active conversation persisted on clean unload");
+            std::vector<int32_t> follow = conv + text(618, 20);
+            check(reopened.ask(follow, 4) == (int64_t) conv.size(),
+                  "shutdown guard (c): reopened resumes at full active end");
+        }
+        std::filesystem::remove_all(std::filesystem::path(dir), ec);
+    }
+}
+
 }  // namespace
 #endif
 
@@ -19138,6 +19346,137 @@ void cached_logits_exact_resume_cases() {
     }
 }
 
+#if STRATA_POLY_HAVE_DISK_STORE
+void multi_resident_disk_store_flush_and_teardown_test() {
+    auto run_conv = [](MultiSeqFakeEngine& e, Conversations<MultiSeqFakeEngine>& kept, std::vector<int32_t>& ids) {
+        const int64_t n = (int64_t) ids.size();
+        const int64_t from = kept.resume(ids);
+        check(from == 0, "multi-res .bcs: fresh conversation resumes at 0");
+        check(e.bound() == kept.cur_gpu_seq(), "multi-res .bcs: engine bound matches cur_gpu_seq");
+        for (int64_t i = from; i < n;) {
+            const bool last = (i == n - 1);
+            const int64_t room = std::min<int64_t>(n - 1 - i, 256);
+            const int64_t m = last ? 1 : kept.until_checkpoint(i, room);
+            kept.before(i, last);
+            e.eval(ids.data() + i, m);
+            kept.read(ids.data() + i, m);
+            i += m;
+        }
+        kept.prompt_was(n);
+        for (int r = 0; r < 4; ++r) {
+            const int32_t tok = 700000 + (int32_t) (e.pos() & 0xFFFF) + r;
+            e.eval(&tok, 1);
+            kept.read(&tok, 1);
+            ids.push_back(tok);
+        }
+        check(e.holds(ids), "multi-res .bcs: bit-exact engine state after run");
+    };
+
+    // (a) Explicit flush_to_disk() with cur().gpu_seq == 1 and distinct conversation on gpu_seq == 0:
+    //     both must persist to .bcs under their own token keys with zero cross-conversation corruption.
+    {
+        const std::string dir = disk_test_dir("multi_resident_flush");
+        std::vector<int32_t> conv_a = text(8101, 1200);
+        std::vector<int32_t> conv_b = text(8202, 1300);
+        {
+            MultiSeqFakeEngine eng(4);
+            CacheOptions o = options(64, 4);
+            o.gpu_resident_max = 4;
+            o.disk_dir = dir;
+            o.disk_mib = 128;
+            o.disk_min_tokens = 1024;
+            o.disk_space_floor_bytes = 0;
+            o.read_disk_env = false;
+            Conversations<MultiSeqFakeEngine> kept(eng, o);
+            check(kept.multi_gpu_enabled(), "multi-res .bcs (a): multi_gpu_enabled");
+            run_conv(eng, kept, conv_a);
+            const int seq_a = kept.cur_gpu_seq();
+            run_conv(eng, kept, conv_b);
+            const int seq_b = kept.cur_gpu_seq();
+            check(seq_a == 0 && seq_b == 1 && eng.bound() == 1,
+                  "multi-res .bcs (a): conv A on seq 0, cur conv B on seq 1");
+            const auto fr = kept.flush_to_disk(5000, /*skip_current=*/false, /*drain_disk_tier=*/true);
+            check(fr.flushed == 2 && fr.skipped == 0 && !fr.timed_out,
+                  "multi-res .bcs (a): flush_to_disk persisted both GPU-resident slots");
+            check(eng.bound() == 1, "multi-res .bcs (a): active seq restored to 1 after flush");
+            kept.mark_shutdown_flushed();
+        }
+        {
+            MultiSeqFakeEngine eng(4);
+            CacheOptions o = options(64, 4);
+            o.gpu_resident_max = 4;
+            o.disk_dir = dir;
+            o.disk_mib = 128;
+            o.disk_min_tokens = 1024;
+            o.disk_space_floor_bytes = 0;
+            o.read_disk_env = false;
+            Conversations<MultiSeqFakeEngine> reopened(eng, o);
+            check(reopened.disk_stats().files == 2, "multi-res .bcs (a): 2 distinct .bcs files on disk");
+            std::vector<int32_t> qa = conv_a + text(8303, 5);
+            const int64_t ra = reopened.resume(qa);
+            check(ra == (int64_t) conv_a.size() && eng.holds(conv_a),
+                  "multi-res .bcs (a): conv A restored bit-exact from .bcs without corruption");
+            std::vector<int32_t> qb = conv_b + text(8404, 5);
+            const int64_t rb = reopened.resume(qb);
+            check(rb == (int64_t) conv_b.size() && eng.holds(conv_b),
+                  "multi-res .bcs (a): conv B restored bit-exact from .bcs without corruption");
+        }
+        std::error_code ec;
+        std::filesystem::remove_all(std::filesystem::path(dir), ec);
+    }
+
+    // (b) Clean ~Conversations() teardown without prior flush_to_disk() when cur().gpu_seq == 1 and
+    //     conv A sits on gpu_seq == 0: destructor must persist both GPU-resident slots cleanly.
+    {
+        const std::string dir = disk_test_dir("multi_resident_teardown");
+        std::vector<int32_t> conv_a = text(8505, 1200);
+        std::vector<int32_t> conv_b = text(8606, 1300);
+        {
+            MultiSeqFakeEngine eng(4);
+            CacheOptions o = options(64, 4);
+            o.gpu_resident_max = 4;
+            o.disk_dir = dir;
+            o.disk_mib = 128;
+            o.disk_min_tokens = 1024;
+            o.disk_space_floor_bytes = 0;
+            o.read_disk_env = false;
+            {
+                Conversations<MultiSeqFakeEngine> kept(eng, o);
+                run_conv(eng, kept, conv_a);
+                const int seq_a = kept.cur_gpu_seq();
+                run_conv(eng, kept, conv_b);
+                const int seq_b = kept.cur_gpu_seq();
+                check(seq_a == 0 && seq_b == 1 && eng.bound() == 1,
+                      "multi-res .bcs (b): conv A on seq 0, cur conv B on seq 1 before teardown");
+            }
+            check(eng.bound() == 1, "multi-res .bcs (b): teardown restored bound seq to 1");
+        }
+        {
+            MultiSeqFakeEngine eng(4);
+            CacheOptions o = options(64, 4);
+            o.gpu_resident_max = 4;
+            o.disk_dir = dir;
+            o.disk_mib = 128;
+            o.disk_min_tokens = 1024;
+            o.disk_space_floor_bytes = 0;
+            o.read_disk_env = false;
+            Conversations<MultiSeqFakeEngine> reopened(eng, o);
+            check(reopened.disk_stats().files == 2, "multi-res .bcs (b): teardown wrote both .bcs files");
+            std::vector<int32_t> qa = conv_a + text(8707, 5);
+            const int64_t ra = reopened.resume(qa);
+            check(ra == (int64_t) conv_a.size() && eng.holds(conv_a),
+                  "multi-res .bcs (b): conv A restored bit-exact after teardown");
+            std::vector<int32_t> qb = conv_b + text(8808, 5);
+            const int64_t rb = reopened.resume(qb);
+            check(rb == (int64_t) conv_b.size() && eng.holds(conv_b),
+                  "multi-res .bcs (b): conv B restored bit-exact after teardown");
+        }
+        std::error_code ec;
+        std::filesystem::remove_all(std::filesystem::path(dir), ec);
+    }
+}
+#endif
+
 int main() {
     spill();
     spill_read_pin_releases_heap();
@@ -19189,6 +19528,8 @@ int main() {
     disk_ram_eviction_and_reopen();
     disk_env_vars_and_prefault();
     disk_spill_exceeds_queue_cap_sync_fallback();
+    disk_active_conversation_survives_unload();
+    disk_shutdown_active_flush_guards();
     flush_to_disk_store_and_bound_batch_slot_cases();
     flush_to_disk_store_review_regressions();
 #endif
@@ -19217,6 +19558,9 @@ int main() {
     pin_auto_prefix_cow2_test();
     multi_resident_gpu_seq_pool_tests();
     multi_resident_kv_cow_seam_tests();
+#if STRATA_POLY_HAVE_DISK_STORE
+    multi_resident_disk_store_flush_and_teardown_test();
+#endif
     cached_logits_exact_resume_cases();
     std::printf("conversations_test: %d checks passed\n", checks);
     return 0;

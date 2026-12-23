@@ -1,6 +1,8 @@
 """Unit and protocol tests for cross-platform zero-copy Vision SHM IPC, capability fallback,
 EXIF orientation parsing, and header-only image dimension inspection."""
 import contextlib
+import ctypes
+import hashlib
 import io
 import os
 import struct
@@ -13,7 +15,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from serve.server import Service, StrataEngine, Vision
+from serve.server import ByteTokenizer, ChatTemplate, Service, StrataEngine, Vision
 from serve.server_parts import vision_shm as vshm
 
 try:
@@ -95,9 +97,19 @@ class _FakeShmEntry:
         self.nbytes = len(data)
         self.key16 = key16
         self.tokens = tokens
+        self.meta = None
         self.refcount = 0
         self.evicted = False
         self.closed = False
+        self.alive = True
+        self.meta = None
+
+    def read_header(self) -> bytes:
+        assert not self.closed
+        return self._data[:20]
+
+    def is_alive(self) -> bool:
+        return self.alive and not self.closed and not self.evicted
 
     def retain(self) -> None:
         assert not self.closed
@@ -134,6 +146,118 @@ class TestVisionShmHelpers(unittest.TestCase):
             self.assertTrue(n1.startswith("/sv_"))
             self.assertLessEqual(len(n1), 30)
             self.assertLessEqual(len(n2), 30)
+
+    def test_next_shm_name_preserves_full_linux_and_macos_pids_within_posix_limit(self):
+        # 64-bit Linux 6-hex PID (pid_max = 4194304 -> 0x400000), macOS 5-hex PID,
+        # and extreme 8-hex PID + large seq must all preserve full pid_x within <= 30 chars.
+        cases = [
+            ("linux", 2161520, "sv_in", 1),          # 0x20fb70: previously truncated to fb70 on call #1
+            ("linux", 2161520, "sv", 0x100),         # 0x20fb70: previously truncated to fb70 at seq=256
+            ("linux", 4194304, "sv_in", 0xFFFF),     # 0x400000
+            ("darwin", 99999, "sv_in", 1),           # 0x1869f
+            ("linux", 0x7FFFFFFF, "sv_in", 1 << 36), # extreme 32-bit PID + huge seq folds seq, never pid
+        ]
+        for plat, pid, prefix, seq in cases:
+            pid_hex = f"{pid:x}"
+            with mock.patch.object(vshm.os, "name", "posix"), \
+                 mock.patch.object(vshm.sys, "platform", plat), \
+                 mock.patch.object(vshm.os, "getpid", return_value=pid), \
+                 mock.patch.object(vshm, "_SEQ", iter([seq])):
+                name = vshm.next_shm_name(prefix)
+            self.assertTrue(name.startswith(f"/{prefix}_{pid_hex}_"), (plat, pid_hex, prefix, name))
+            self.assertLessEqual(len(name), 30, name)
+            rand_part = name.rsplit("_", 1)[-1]
+            self.assertGreaterEqual(len(rand_part), 4, name)
+
+    def test_sweep_orphan_linux_shm_guards_legacy_4hex_and_cleans_dead(self):
+        with tempfile.TemporaryDirectory() as td:
+            shm_dir = Path(td) / "shm"
+            proc_dir = Path(td) / "proc"
+            shm_dir.mkdir()
+            proc_dir.mkdir()
+
+            live_6hex_pid = 2161520  # 0x20fb70 -> low 16 bits 0xfb70 (64368)
+            perm_pid = 0x301234
+            (proc_dir / str(live_6hex_pid)).mkdir()
+            (proc_dir / str(os.getpid())).mkdir()
+
+            files = {
+                "legacy_live_in": shm_dir / "sv_in_fb70_1_0123456789abcd",
+                "legacy_live_out": shm_dir / "sv_fb70_100_0123456789abcdef",
+                "full_live_out": shm_dir / "sv_20fb70_100_0123456789abcde",
+                "perm_other_user": shm_dir / "sv_301234_1_0123456789abcdef",
+                "dead_full_orphan": shm_dir / "sv_dead01_1_fedcba9876543210",
+                "dead_legacy_4hex": shm_dir / "sv_beef_1_fedcba9876543210",
+                "bad_zero_pid": shm_dir / "sv_0_1_abcd",
+                "bad_neg_pid": shm_dir / "sv_-1_1_abcd",
+                "unrelated": shm_dir / "sem.other_app",
+            }
+            for p in files.values():
+                p.write_bytes(b"x")
+
+            def fake_kill(pid, sig):
+                if pid in (live_6hex_pid, os.getpid()):
+                    return None
+                if pid == perm_pid:
+                    raise PermissionError(pid)
+                raise ProcessLookupError(pid)
+
+            with mock.patch.object(vshm.sys, "platform", "linux"), \
+                 mock.patch.object(vshm.os, "kill", side_effect=fake_kill):
+                removed = vshm.sweep_orphan_linux_shm(shm_dir=shm_dir, proc_dir=proc_dir)
+
+            self.assertEqual(set(removed), {"sv_dead01_1_fedcba9876543210", "sv_beef_1_fedcba9876543210"})
+            self.assertTrue(files["legacy_live_in"].exists())
+            self.assertTrue(files["legacy_live_out"].exists())
+            self.assertTrue(files["full_live_out"].exists())
+            self.assertTrue(files["perm_other_user"].exists())
+            self.assertTrue(files["bad_zero_pid"].exists())
+            self.assertTrue(files["bad_neg_pid"].exists())
+            self.assertTrue(files["unrelated"].exists())
+            self.assertFalse(files["dead_full_orphan"].exists())
+            self.assertFalse(files["dead_legacy_4hex"].exists())
+
+            # If /proc is unreadable/missing, legacy 4-hex segments must be skipped (fail-safe).
+            files["dead_legacy_4hex"].write_bytes(b"x")
+            with mock.patch.object(vshm.sys, "platform", "linux"), \
+                 mock.patch.object(vshm.os, "kill", side_effect=fake_kill):
+                removed2 = vshm.sweep_orphan_linux_shm(shm_dir=shm_dir, proc_dir=Path(td) / "no_proc")
+            self.assertEqual(removed2, [])
+            self.assertTrue(files["dead_legacy_4hex"].exists())
+
+    def test_shm_exists_and_entry_is_alive_posix(self):
+        live = {"/sv_20fb70_1_abcdef012345678"}
+
+        class _FakePosix:
+            def shm_open(self, raw_name, flags):
+                return 88 if raw_name.decode("utf-8") in live else -1
+
+            def shm_unlink(self, raw_name):
+                live.discard(raw_name.decode("utf-8"))
+                return 0
+
+        with mock.patch.object(vshm.os, "name", "posix"), \
+             mock.patch.object(vshm, "_posix_lib", _FakePosix(), create=True), \
+             mock.patch.object(vshm.os, "close") as mock_close:
+            self.assertTrue(vshm.shm_exists("/sv_20fb70_1_abcdef012345678"))
+            mock_close.assert_called_with(88)
+            mock_close.reset_mock()
+
+            entry = vshm.VisionShmEntry("/sv_20fb70_1_abcdef012345678", 32, "0123456789abcdef", 4)
+            self.assertTrue(entry.is_alive())
+            live.clear()
+            self.assertFalse(vshm.shm_exists("/sv_20fb70_1_abcdef012345678"))
+            self.assertFalse(entry.is_alive())
+            entry.close()
+            self.assertFalse(entry.is_alive())
+
+    @unittest.skipIf(os.name == "nt", "POSIX-only real _posix_lib.shm_open probe")
+    def test_real_posix_shm_exists_nonexistent_probe_and_argtypes(self):
+        # Pure read-only probe against the real platform _posix_lib (never creates or unlinks /dev/shm).
+        self.assertIsNotNone(vshm._posix_lib)
+        self.assertEqual(list(vshm._posix_lib.shm_open.argtypes), [ctypes.c_char_p, ctypes.c_int])
+        self.assertEqual(vshm._posix_lib.shm_open.restype, ctypes.c_int)
+        self.assertFalse(vshm.shm_exists("/sv_nonexistent_probe_xyz"))
 
     def test_shm_ref_retain_release_and_eviction(self):
         e1 = _FakeShmEntry("sv_a", b"AAA", "0123456789abcdef", 10)
@@ -205,6 +329,53 @@ class TestVisionLifecycleAndPrepare(unittest.TestCase):
             self.assertTrue(e1.evicted)
             self.assertTrue(e1.closed)
             self.assertEqual(len(v.cache), 0)
+
+    def test_encode_full_dev_shm_falls_back_to_a_file(self):
+        """A reader that finds /dev/shm full says ERR (vision_shm.hpp: posix_fallocate) instead of dying of SIGBUS: the
+        picture is encoded through a file, shared memory stays off, and the next picture goes straight to the file."""
+        png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+
+        class _Proc:
+            def __init__(self, replies):
+                self.stdin, self.replies, self.sent = self, list(replies), []
+
+            def write(self, s):
+                self.sent.append(s.split()[0])
+
+            def flush(self):
+                pass
+
+        for full_at in ("INSHM", "ENCS"):
+            with self.subTest(full_at=full_at), tempfile.TemporaryDirectory() as td:
+                v = Vision.__new__(Vision)
+                v.lock = threading.Lock()
+                v.cache = OrderedDict()
+                v.dir = Path(td)
+                v.max_size = None
+                v.max_tokens = 0
+                v.supports_shm = True
+                in_shm = None if full_at == "INSHM" else mock.MagicMock(capacity=1 << 20, name="/sv_in_x")
+                v._in_shm = in_shm
+                full = "ERR /dev/shm has no room for 9 MiB (No space left on device)"
+                v.proc = _Proc([full, "OK 4 2 2 1", "OK 6 3 2 1"])
+                v._ensure_dir = lambda: False
+                v.alive = lambda: True
+                v._readline = lambda timeout, what: v.proc.replies.pop(0)
+                with mock.patch("serve.server.shm_enabled", return_value=True), \
+                     mock.patch("serve.server.shm_available", return_value=True), \
+                     contextlib.redirect_stdout(io.StringIO()) as log:
+                    out, tokens = v.encode(png)
+                    out2, tokens2 = v.encode(png + b"x")
+                self.assertIsInstance(out, Path)
+                self.assertEqual(out.suffix, ".sve")
+                self.assertEqual((tokens, tokens2), (4, 6))
+                self.assertFalse(v.supports_shm)
+                self.assertIsNone(v._in_shm)
+                if in_shm is not None:
+                    in_shm.close.assert_called_once()
+                self.assertEqual(v.proc.sent, [full_at, "ENC", "ENC"])
+                self.assertIn("--shm-size", log.getvalue())
+                self.assertEqual(log.getvalue().count("/dev/shm has no room"), 1)
 
     def test_service_prepare_zero_copy_vs_fallback(self):
         v = Vision.__new__(Vision)
@@ -281,6 +452,275 @@ class TestVisionLifecycleAndPrepare(unittest.TestCase):
                 tmp_path = svc.embeddings.path
                 svc.drop_embeddings()
                 self.assertFalse(tmp_path.exists())
+
+    def test_vision_restart_closes_and_clears_in_shm_while_preserving_cache(self):
+        with tempfile.TemporaryDirectory() as td:
+            v = Vision.__new__(Vision)
+            v.dir = Path(td)
+            v.lock = threading.Lock()
+            v.proc = mock.MagicMock()
+            v.stopped = False
+            v.supports_shm = True
+            in_shm = mock.MagicMock()
+            in_shm.close.side_effect = OSError("already unlinked")
+            v._in_shm = in_shm
+            e1 = _FakeShmEntry("sv_keep", b"1234", "1111222233334444", 8)
+            v.cache = OrderedDict([("k1", (e1, 8))])
+            v._start = mock.MagicMock()
+
+            v.restart()
+
+            in_shm.close.assert_called_once()
+            self.assertIsNone(v._in_shm)
+            v._start.assert_called_once()
+            self.assertIn("k1", v.cache)
+            self.assertFalse(e1.evicted)
+
+    def test_vision_cache_evicts_dead_shm_and_recreates_dead_in_shm(self):
+        png = b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + struct.pack(">II", 16, 16) + b"\x08\x02\x00\x00\x00"
+        key = hashlib.sha256(Vision.normalize(png)).hexdigest()[:32]
+        with tempfile.TemporaryDirectory() as td:
+            v = Vision.__new__(Vision)
+            v.dir = Path(td)
+            v.lock = threading.Lock()
+            v.proc = None
+            v.stopped = True
+            v.max_size = None
+            v.supports_shm = True
+            v._in_shm = None
+            v.cache = OrderedDict()
+
+            dead = _FakeShmEntry("/sv_dead_1_abcdef0123456789", b"DATA", key[:16], 8)
+            dead.alive = False
+            v.cache[key] = (dead, 8)
+
+            with mock.patch("serve.server.VisionShmEntry", _FakeShmEntry):
+                self.assertFalse(v.all_cached([png]))
+                self.assertNotIn(key, v.cache)
+                self.assertTrue(dead.evicted)
+
+                dead2 = _FakeShmEntry("/sv_dead_2_abcdef0123456789", b"DATA", key[:16], 8)
+                dead2.alive = False
+                v.cache[key] = (dead2, 8)
+                self.assertIsNone(v.encode_cached_all([png]))
+                self.assertNotIn(key, v.cache)
+                self.assertTrue(dead2.evicted)
+
+                # encode() must also evict dead cache entry AND detect dead _in_shm,
+                # recreating INSHM cleanly before running ENCS.
+                dead3 = _FakeShmEntry("/sv_dead_3_abcdef0123456789", b"DATA", key[:16], 8)
+                dead3.alive = False
+                v.cache[key] = (dead3, 8)
+                stale_in = mock.MagicMock()
+                stale_in.capacity = 1 << 20
+                stale_in.is_alive.return_value = False
+                v._in_shm = stale_in
+
+                written_cmds: list[str] = []
+                fake_proc = mock.MagicMock()
+                fake_proc.poll.return_value = None
+                fake_proc.stdin.write.side_effect = written_cmds.append
+                v.proc = fake_proc
+                v.stopped = False
+
+                responses = iter(["OK 1048576\n", "OK 8 2 4 5 64\n"])
+                v._readline = lambda timeout, what: next(responses)
+                fresh_in = mock.MagicMock()
+                fresh_in.name = "/sv_in_fresh"
+                fresh_in.capacity = 1 << 20
+                fresh_in.is_alive.return_value = True
+
+                class _FakeShmEntryCtor(_FakeShmEntry):
+                    def __init__(self, name: str, nbytes: int, key16: str, tokens: int):
+                        super().__init__(name, b"X" * nbytes, key16, tokens)
+
+                with mock.patch("serve.server.shm_enabled", return_value=True), \
+                     mock.patch("serve.server.shm_available", return_value=True), \
+                     mock.patch("serve.server.VisionShmIn", return_value=fresh_in) as mock_in_cls, \
+                     mock.patch("serve.server.VisionShmEntry", _FakeShmEntryCtor), \
+                     mock.patch.object(vshm, "VisionShmEntry", _FakeShmEntryCtor):
+                    dead3.__class__ = _FakeShmEntryCtor
+                    obj, toks = v.encode(png)
+
+                self.assertEqual(toks, 8)
+                self.assertIsNot(obj, dead3)
+                self.assertTrue(dead3.evicted)
+                stale_in.close.assert_called_once()
+                mock_in_cls.assert_called_once()
+                self.assertTrue(any(c.startswith("INSHM ") for c in written_cmds))
+                self.assertTrue(any(c.startswith("ENCS shm:/sv_in_fresh:") for c in written_cmds))
+
+    def test_service_run_invalidates_shm_cache_only_on_missing_or_shm_error(self):
+        tpl = ChatTemplate(Path(__file__).resolve().parent / "chat_template.jinja")
+        with tempfile.TemporaryDirectory() as td:
+            v = Vision.__new__(Vision)
+            v.dir = Path(td)
+            v.lock = threading.Lock()
+            v.proc = None
+            v.stopped = True
+            v.elastic = True
+            v.supports_shm = True
+            v._in_shm = None
+            e_bad = _FakeShmEntry("/sv_missing_1_abcdef0123456", b"1234", "1111222233334444", 4)
+            e_good = _FakeShmEntry("/sv_alive_2_abcdef012345678", b"5678", "5555666677778888", 4)
+            v.cache = OrderedDict([("k_bad", (e_bad, 4)), ("k_good", (e_good, 4))])
+
+            class _ErrEngine:
+                max_context = 4096
+                batch = 0
+                info = {"vision_shm": True}
+                last = None
+                err_msg = "invalid sampling option"
+
+                def alive(self):
+                    return True
+
+                def generate(self, prompt, max_new, sampling, cancel, embeddings=None):
+                    raise ValueError(self.err_msg)
+                    yield  # pragma: no cover
+
+            eng = _ErrEngine()
+            svc = Service(eng, ByteTokenizer(), tpl, vision=v)
+
+            with mock.patch("serve.server.VisionShmEntry", _FakeShmEntry):
+                # 1) Unrelated engine ValueError must NOT evict alive SHM entries.
+                svc.embeddings.path = vshm.VisionShmRef([e_bad, e_good])
+                svc.embeddings.pad = 100
+                svc.embeddings.keys = [e_bad.key16, e_good.key16]
+                with self.assertRaises(ValueError):
+                    list(svc.run([1, 2, 3], False, None, 8, {}, threading.Event()))
+                self.assertIn("k_bad", v.cache)
+                self.assertIn("k_good", v.cache)
+                self.assertFalse(e_bad.evicted)
+
+                # 2) Engine shm_open ENOENT error must evict affected entry while keeping alive others.
+                e_bad.alive = False
+                eng.err_msg = "shm_open(/sv_missing_1_abcdef0123456) failed (No such file or directory)"
+                svc.embeddings.path = vshm.VisionShmRef([e_bad, e_good])
+                svc.embeddings.pad = 100
+                svc.embeddings.keys = [e_bad.key16, e_good.key16]
+                with self.assertRaises(ValueError):
+                    list(svc.run([1, 2, 3], False, None, 8, {}, threading.Event()))
+                self.assertNotIn("k_bad", v.cache)
+                self.assertTrue(e_bad.evicted)
+                self.assertTrue(e_bad.closed)
+                self.assertIn("k_good", v.cache)
+                self.assertFalse(e_good.evicted)
+
+                # 3) Batched engine mode (batch=2) routes through the same Service._run() ValueError handler.
+                e_batch_bad = _FakeShmEntry("/sv_batch_missing_1_abcdef012", b"9999", "9999888877776666", 4)
+                v.cache["k_batch"] = (e_batch_bad, 4)
+                eng.batch = 2
+                e_batch_bad.alive = False
+                eng.err_msg = "shm_open(/sv_batch_missing_1_abcdef012) failed (No such file or directory)"
+                svc.embeddings.path = vshm.VisionShmRef([e_batch_bad, e_good])
+                svc.embeddings.pad = 100
+                svc.embeddings.keys = [e_batch_bad.key16, e_good.key16]
+                with self.assertRaises(ValueError):
+                    list(svc.run([1, 2, 3], False, None, 8, {}, threading.Event()))
+                self.assertNotIn("k_batch", v.cache)
+                self.assertTrue(e_batch_bad.evicted)
+                self.assertTrue(e_batch_bad.closed)
+                self.assertIn("k_good", v.cache)
+
+                # 4) VisionMixedRef (meta + SHM) also invalidates dead SHM on engine ValueError.
+                e_mix_bad = _FakeShmEntry("/sv_mix_missing_1_abcdef0123", b"7777", "7777666655554444", 4)
+                v.cache["k_mix"] = (e_mix_bad, 4)
+                eng.batch = 0
+                e_mix_bad.alive = False
+                eng.err_msg = "shm_open(/sv_mix_missing_1_abcdef0123) failed (No such file or directory)"
+                with mock.patch.object(vshm, "VisionShmEntry", _FakeShmEntry):
+                    svc.embeddings.path = vshm.VisionMixedRef([vshm.VisionMetaRef("aaaa1111bbbb2222", 4, 2), e_mix_bad])
+                svc.embeddings.pad = 100
+                svc.embeddings.keys = ["aaaa1111bbbb2222", e_mix_bad.key16]
+                with self.assertRaises(ValueError):
+                    list(svc.run([1, 2, 3], False, None, 8, {}, threading.Event()))
+                self.assertNotIn("k_mix", v.cache)
+                self.assertTrue(e_mix_bad.evicted)
+                self.assertTrue(e_mix_bad.closed)
+                self.assertIn("k_good", v.cache)
+
+    def test_lookup_emb_cached_and_build_embeddings_ref_invalidate_dead_shm(self):
+        with tempfile.TemporaryDirectory() as td:
+            v = Vision.__new__(Vision)
+            v.dir = Path(td)
+            v.lock = threading.Lock()
+            v.cache = OrderedDict()
+
+            dead = _FakeShmEntry("/sv_lookup_dead_1_abcdef0123", b"DATA", "1111222233334444", 4)
+            dead.alive = False
+            v.cache["k_dead"] = (dead, 4)
+
+            with mock.patch("serve.server.VisionShmEntry", _FakeShmEntry):
+                self.assertIsNone(v.lookup_emb_cached("k_dead"))
+            self.assertNotIn("k_dead", v.cache)
+            self.assertTrue(dead.evicted)
+
+            # Fallback write_mixed_temporary OSError in _build_embeddings_ref (combined + mixed paths).
+            svc = Service.__new__(Service)
+            svc.vision = v
+            svc.engine = SimpleNamespace(info={})
+
+            e_comb = _FakeShmEntry("/sv_comb_err_1_abcdef012345", b"1234", "2222333344445555", 4)
+            e_comb.alive = False
+            v.cache["k_comb"] = (e_comb, 4)
+            with mock.patch("serve.server.VisionShmEntry", _FakeShmEntry), \
+                 mock.patch("serve.server.write_mixed_temporary", side_effect=OSError("shm_open failed")):
+                with self.assertRaises(OSError):
+                    svc._build_embeddings_ref([(e_comb, 4)], 100)
+            self.assertNotIn("k_comb", v.cache)
+            self.assertTrue(e_comb.evicted)
+
+            e_meta_mix = _FakeShmEntry("/sv_meta_err_1_abcdef012345", b"1234", "3333444455556666", 4)
+            e_meta_mix.alive = False
+            v.cache["k_meta_mix"] = (e_meta_mix, 4)
+            with mock.patch("serve.server.VisionShmEntry", _FakeShmEntry), \
+                 mock.patch("serve.server.write_mixed_temporary", side_effect=OSError("shm_open failed")):
+                with self.assertRaises(OSError):
+                    svc._build_embeddings_ref([(vshm.VisionMetaRef("aaaa1111bbbb2222", 4, 2), 4), (e_meta_mix, 4)], 100)
+            self.assertNotIn("k_meta_mix", v.cache)
+            self.assertTrue(e_meta_mix.evicted)
+    def test_vision_encode_encs_error_clears_dead_or_shm_failed_in_shm(self):
+        png = b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + struct.pack(">II", 16, 16) + b"\x08\x02\x00\x00\x00"
+        with tempfile.TemporaryDirectory() as td:
+            cases = [
+                # (response_line, in_shm_alive_after_encs, expect_cleared)
+                ("ERR shm_open failed (No such file or directory)\n", True, True),
+                ("ERR cannot decode the image\n", False, True),
+                ("\n", True, True),  # encoder stopped unexpectedly
+                ("ERR cannot decode the image\n", True, False),  # healthy _in_shm preserved
+            ]
+            for resp_line, alive_after, expect_cleared in cases:
+                with self.subTest(resp=resp_line.strip(), alive_after=alive_after):
+                    v = Vision.__new__(Vision)
+                    v.dir = Path(td)
+                    v.lock = threading.Lock()
+                    v.proc = mock.MagicMock()
+                    v.proc.poll.return_value = None
+                    v.stopped = False
+                    v.max_size = None
+                    v.supports_shm = True
+                    v.cache = OrderedDict()
+
+                    in_shm = mock.MagicMock()
+                    in_shm.name = "/sv_in_20fb70_1_0123456789abcd"
+                    in_shm.capacity = 1 << 20
+                    # Alive before ENCS (passes pre-check), then `alive_after` during error handling.
+                    in_shm.is_alive.side_effect = [True, alive_after]
+                    v._in_shm = in_shm
+                    v._readline = lambda timeout, what, _r=resp_line: _r
+
+                    with mock.patch("serve.server.shm_enabled", return_value=True), \
+                         mock.patch("serve.server.shm_available", return_value=True):
+                        with self.assertRaises(ValueError):
+                            v.encode(png)
+
+                    if expect_cleared:
+                        self.assertIsNone(v._in_shm)
+                        in_shm.close.assert_called_once()
+                    else:
+                        self.assertIs(v._in_shm, in_shm)
+                        in_shm.close.assert_not_called()
 
 
 if __name__ == "__main__":

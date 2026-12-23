@@ -12,6 +12,7 @@
 #include "draft_head_q4.hpp"
 #include "qwen4_ple_mtp.hpp"
 #include "repack.hpp"
+#include "temp_mmap_buf.hpp"
 
 #include "hw_topo.hpp"
 #include "launch.hpp"
@@ -2140,9 +2141,9 @@ struct SafeTensorsFile {
         return it == tensors.end() ? nullptr : &it->second;
     }
 
-    bool read_into(std::ifstream& f, const Entry& e, std::vector<uint8_t>& buf, std::string& err) const {
+    bool read_into(std::ifstream& f, const Entry& e, strata::poly::TempMmapBuf<uint8_t>& buf, std::string& err) const {
         const size_t n = (size_t) (e.end - e.begin);
-        buf.resize(n);
+        buf.resize_discard(n);
         f.seekg((std::streamoff) (data_base + e.begin));
         if (n > 0) f.read(reinterpret_cast<char*>(buf.data()), (std::streamsize) n);
         if (!f) {
@@ -5390,7 +5391,7 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
         impl_->release_all();
         return false;
     }
-    std::vector<uint8_t> hbuf;
+    strata::poly::TempMmapBuf<uint8_t> hbuf;
     std::unordered_map<std::string, size_t> slot_off;
     try {
         for (const PlanItem& item : plan) {

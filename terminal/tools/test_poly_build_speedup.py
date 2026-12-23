@@ -959,6 +959,10 @@ class ReleaseScriptsAndSetupTests(unittest.TestCase):
             z_rdna4.write_bytes(b"zip")
             self.assertEqual(make_poly_hip_release.resolve_hip_reuse_source(d, "rdna4", "abc123"), z_rdna4)
             self.assertIsNone(make_poly_hip_release.resolve_hip_reuse_source(d, "rdna3", "abc123"))
+            companion = d / "strata-poly-windows-x64-hip-rdna4-ffffff.from-abc123.delta.zip"
+            companion.write_bytes(b"delta")
+            self.assertEqual(make_poly_hip_release.resolve_hip_reuse_source(d, "rdna4", "different"), z_rdna4)
+            self.assertIsNone(make_poly_hip_release.resolve_hip_reuse_source(companion, "rdna4", "different"))
 
             # Exact src under custom prefix / tar.gz beats a lexicographically newer non-matching archive
             d2 = Path(td) / "history"

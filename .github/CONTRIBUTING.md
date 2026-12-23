@@ -7,8 +7,8 @@ You should be able to explain every changed line and answer review questions abo
 
 ## Before starting
 
-1. Search [issues](https://github.com/Niko1221/Strata/issues) and
-   [pull requests](https://github.com/Niko1221/Strata/pulls), including closed discussions. Add new evidence to an
+1. Search [issues](https://github.com/simplexai-labs/PolyStrata/issues) and
+   [pull requests](https://github.com/simplexai-labs/PolyStrata/pulls), including closed discussions. Add new evidence to an
    existing thread when it covers your problem.
 2. Read [AGENTS.md](../AGENTS.md) and the documentation for the component you want to change.
 3. Get maintainer agreement on scope before substantial features, refactors, architecture changes, or changes to
@@ -21,7 +21,7 @@ the situation, bring it to the original discussion and let a maintainer decide w
 
 ## Report a problem people can investigate
 
-Use the matching [issue form](https://github.com/Niko1221/Strata/issues/new/choose). A bug report should include:
+Use the matching [issue form](https://github.com/simplexai-labs/PolyStrata/issues/new/choose). A bug report should include:
 
 - The smallest steps or command that reproduce the problem, and the expected and actual behavior.
 - PolyStrata version or commit, OS, GPU and VRAM, and relevant model, quantization, and configuration.
@@ -48,7 +48,7 @@ Reproduction status: <reproduced locally OR unconfirmed static analysis>
 ## Titles
 
 Every issue and pull request title starts with its area in square brackets, then a short description: `[Engine]`, `[GUI]`, `[TUI]`,
-`[Benchmark]`, `[Docs]` or `[Other]`. For example `[Engine] fix decode stop on long prompts` or `[GUI] keep the model list after a tab
+`[Benchmark]`, `[Docs]`, `[Other]` or `[Model]`. For example `[Engine] fix decode stop on long prompts` or `[GUI] keep the model list after a tab
 switch`. The issue forms ask for the area and a check on the title fails when the prefix is missing.
 
 ## Prepare a focused pull request

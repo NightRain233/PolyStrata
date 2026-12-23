@@ -32,12 +32,14 @@ add_library(strata_spec STATIC ${_poly_src}/spec/suffix_drafter.cpp ${_poly_src}
             ${_poly_src}/spec/draft_policy.cpp ${_poly_src}/spec/draft_source.cpp)
 target_include_directories(strata_spec PUBLIC ${STRATA_ROOT}/include)
 
-set(_poly_sycl_flags -fsycl)
+# #775: per-kernel device code split isolates Xe2-only SPIR-V extensions (SPV_INTEL_2d_block_io) into their own
+# device images so Intel Arc Alchemist (DG2) JIT-compiles standard SG32 kernels without Invalid SPIR-V module errors.
+set(_poly_sycl_flags -fsycl -fsycl-device-code-split=per_kernel)
 if(STRATA_POLY_SYCL_AOT)
   list(APPEND _poly_sycl_flags -fsycl-targets=spir64_gen,spir64)
-  set(_poly_sycl_link -fsycl -fsycl-targets=spir64_gen,spir64 "SHELL:-Xsycl-target-backend=spir64_gen \"-device ${STRATA_POLY_SYCL_AOT}\"")
+  set(_poly_sycl_link -fsycl -fsycl-device-code-split=per_kernel -fsycl-targets=spir64_gen,spir64 "SHELL:-Xsycl-target-backend=spir64_gen \"-device ${STRATA_POLY_SYCL_AOT}\"")
 else()
-  set(_poly_sycl_link -fsycl)
+  set(_poly_sycl_link -fsycl -fsycl-device-code-split=per_kernel)
 endif()
 # the SPIR-V extensions of the Xe built-ins some kernels take (2D block loads, dpas with registers, dp4a)
 list(APPEND _poly_sycl_link "SHELL:-Xspirv-translator -spirv-ext=+SPV_INTEL_2d_block_io,+SPV_INTEL_subgroup_matrix_multiply_accumulate,+SPV_KHR_integer_dot_product")
@@ -129,7 +131,7 @@ if(BUILD_TESTING)
   add_test(NAME poly_sycl_usage COMMAND strata-poly)   # no arguments: the usage, and the end
   set_tests_properties(poly_sycl_usage PROPERTIES PASS_REGULAR_EXPRESSION "usage: strata-poly" LABELS "sycl;poly")
   # the kernels against the host (they need the GPU)
-  foreach(t mmvq attend gdn mmq gemv q4small pattn gdn_sig qsa_score)
+  foreach(t mmvq attend gdn mmq gemv q4small pattn gdn_sig qsa_score gemv_rows qsa_dec)
     add_executable(poly_sycl_${t}_test ${_poly_dir}/poly_tests/${t}_test.cpp)
     target_compile_options(poly_sycl_${t}_test PRIVATE ${_poly_sycl_flags})
     target_include_directories(poly_sycl_${t}_test PRIVATE ${STRATA_ROOT}/include ${_poly_src})

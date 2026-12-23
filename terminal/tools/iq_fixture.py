@@ -28,12 +28,11 @@ import struct
 import sys
 from pathlib import Path
 
-import numpy as np
-
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
 try:
+    import numpy as np
     from _paths import gguf_lib
     gguf = gguf_lib()                       # tools/strata_gguf.py (STRATA_GGUF_PY selects llama.cpp's gguf-py)
     gguf_dequantize = gguf.quants.dequantize

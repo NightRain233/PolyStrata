@@ -5,6 +5,7 @@
 #include "launch.hpp"
 #include "moe_mpp.hpp"
 #include "quantized.hpp"
+#include "../../../src/poly/temp_mmap_buf.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 
 #include <algorithm>
@@ -512,7 +513,7 @@ void repack_q8_0_to_planar_inplace(void* dev_ptr, int64_t n_in, int64_t n_out, v
     // 34*(k+1) > 32*(k+1), so left-to-right compaction never overwrites any unread GGUF block!
     const size_t nb = size_t(n_in / 32);
     const size_t total_blks = size_t(n_out) * nb;
-    std::vector<uint16_t> scales(total_blks);
+    TempMmapBuf<uint16_t> scales(total_blks);
     for (size_t k = 0; k < total_blks; ++k) {
         const uint8_t* blk = base + k * 34ULL;
         uint16_t d = 0;

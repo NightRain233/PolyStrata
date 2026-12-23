@@ -144,6 +144,12 @@ and no question is asked. Close the model's window first (a running engine canno
 with `START-HERE.bat` as usual. In a copy that was downloaded as a zip it says to download the new zip (below): it
 cannot fetch new files itself. `START-HERE.bat --rollback-engine` puts back the engine an update replaced.
 
+On Windows with a ready-made AMD HIP engine, set `STRATA_POLY_HIP_DELTA=1` before running
+`START-HERE.bat --update` to allow incremental engine downloads. Setup uses a published delta when the
+installed engine and runtime files match. Setup verifies the release checksum and falls back to the full
+engine when the delta is unavailable or fails validation. If the full archive cannot be verified either, setup
+keeps the installed engine. Run `START-HERE.bat --rollback-engine engine-poly` to switch back.
+
 Or by hand: download the new version and unzip it anywhere (or `git pull`), then run `START-HERE.bat` (Linux:
 `./setup.sh`) in it. The model files are kept in a `PolyStrata-data` folder next to your PolyStrata folder, so a new copy
 finds them and sets itself up the same way - nothing big is downloaded again. On Linux after a `git pull`, setup

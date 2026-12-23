@@ -140,9 +140,10 @@ class VisualStudio(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             vcvars = self.vs(Path(t) / "2026", "14.51.36231", "14.44.35207")
             with mock.patch.object(setup, "WIN", True), mock.patch.object(setup, "ROOT", Path(t)), \
+                    mock.patch.object(setup, "vcvars_has_windows_sdk", lambda *a, **k: True), \
                     mock.patch.object(setup, "find_tool", lambda name: name), mock.patch.object(setup, "run"):
                 setup.cmake_build(Path(t), Path(t) / "b", "strata-poly", [], vcvars, "build.bat")
-            self.assertIn(f'call "{vcvars}" -vcvars_ver=14.44.35207 >nul', (Path(t) / "build.bat").read_text())
+            self.assertIn(f'call "{vcvars}" -vcvars_ver=14.44.35207 >nul || exit /b 1', (Path(t) / "build.bat").read_text())
 
 
 if __name__ == "__main__":

@@ -23,6 +23,9 @@ _SEQ_LOCK = threading.Lock()
 _SEQ = itertools.count(1)
 _LIVE_LOCK = threading.Lock()
 _LIVE_POSIX_SHM: set[str] = set()
+_POSIX_SHM_NAME_MAX = 30
+_MIN_POSIX_RAND_HEX = 4
+_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
 
 
 def shm_enabled() -> bool:
@@ -37,12 +40,21 @@ def next_shm_name(prefix: str = "sv") -> str:
     rand_x = secrets.token_hex(8)
     if os.name == "nt":
         return f"Local\\{prefix}_{pid_x}_{seq_x}_{rand_x}"
-    name = f"/{prefix}_{pid_x}_{seq_x}_{rand_x}"
-    if len(name) > 30:
-        # Keep strictly under macOS PSHMNAMLEN (31 bytes including null terminator)
-        # while retaining hex PID prefix for orphan sweep and random entropy suffix.
-        name = f"/{prefix}_{pid_x[-4:]}_{seq_x}_{rand_x}"
-    return name[:30]
+    # Keep strictly <= 30 chars on POSIX to satisfy both macOS PSHMNAMLEN
+    # (31 bytes incl. NUL) and C++ strata::vision_shm::is_valid_shm_name() on
+    # Linux/macOS without ever truncating pid_x (which broke Linux orphan sweep
+    # PID matching for 6-hex-digit Linux PIDs).
+    base = f"/{prefix}_{pid_x}_{seq_x}"
+    avail = _POSIX_SHM_NAME_MAX - len(base) - 1
+    if avail < _MIN_POSIX_RAND_HEX:
+        # Only reachable after > 2^32 encodes or unusually long custom prefixes:
+        # fold seq_x before trimming rand_x; never truncate pid_x.
+        seq_x = f"{seq & 0xFFFFFFFF:x}"
+        base = f"/{prefix}_{pid_x}_{seq_x}"
+        avail = _POSIX_SHM_NAME_MAX - len(base) - 1
+    if avail > 0:
+        return f"{base}_{rand_x[:avail]}"
+    return base[:_POSIX_SHM_NAME_MAX]
 
 
 if os.name == "nt":
@@ -110,49 +122,109 @@ def _cleanup_all_posix_shm() -> None:
 atexit.register(_cleanup_all_posix_shm)
 
 
-def _sweep_orphan_linux_shm() -> None:
-    if not sys.platform.startswith("linux"):
-        return
-    shm_dir = Path("/dev/shm")
-    if not shm_dir.is_dir():
-        return
+def _read_proc_pids(proc_dir: Path) -> set[int] | None:
     try:
-        entries = list(shm_dir.iterdir())
+        if not proc_dir.is_dir():
+            return None
+        pids: set[int] = set()
+        for entry in proc_dir.iterdir():
+            name = entry.name
+            if name.isdecimal():
+                pids.add(int(name))
+        return pids
     except OSError:
-        return
+        return None
+
+
+def sweep_orphan_linux_shm(shm_dir: Path | str = "/dev/shm", proc_dir: Path | str = "/proc") -> list[str]:
+    """Remove orphaned Linux /dev/shm/sv_* segments whose owning process is dead.
+
+    Must be called explicitly at server/vision startup rather than on module import.
+    Guards against legacy 4-hex-digit truncated PIDs from older versions by checking
+    /proc for any live PID sharing the same low 16 bits.
+    """
+    removed: list[str] = []
+    if not sys.platform.startswith("linux"):
+        return removed
+    shm_path = Path(shm_dir)
+    if not shm_path.is_dir():
+        return removed
+    try:
+        entries = list(shm_path.iterdir())
+    except OSError:
+        return removed
+    with _LIVE_LOCK:
+        live_names = set(_LIVE_POSIX_SHM)
+    my_pid = os.getpid()
+    proc_pids: set[int] | None = None
+    proc_scanned = False
     for p in entries:
         fn = p.name
-        if not (fn.startswith("sv_") or fn.startswith("sv_in_")):
+        if not fn.startswith("sv_"):
+            continue
+        if f"/{fn}" in live_names:
             continue
         parts = fn.split("_")
-        # sv_<pid_hex>_<seq_hex> or sv_in_<pid_hex>_<seq_hex>
-        pid_part = parts[2] if fn.startswith("sv_in_") and len(parts) >= 4 else (parts[1] if len(parts) >= 3 else "")
-        if not pid_part:
+        # sv_<pid_hex>_<seq_hex>[_<rand>] or sv_in_<pid_hex>_<seq_hex>[_<rand>]
+        if fn.startswith("sv_in_"):
+            pid_part = parts[2] if len(parts) >= 4 else ""
+        else:
+            pid_part = parts[1] if len(parts) >= 3 else ""
+        if not pid_part or any(c not in _HEX_CHARS for c in pid_part):
             continue
         try:
             pid = int(pid_part, 16)
         except ValueError:
             continue
-        if pid == os.getpid():
+        if pid <= 0 or pid == my_pid:
             continue
+        if len(pid_part) == 4:
+            # Older versions truncated >4-hex Linux PIDs via pid_x[-4:].
+            # Skip unlinking if any live PID shares these low 16 bits or /proc is unreadable.
+            if not proc_scanned:
+                proc_pids = _read_proc_pids(Path(proc_dir))
+                proc_scanned = True
+            if proc_pids is None or any((lp & 0xFFFF) == pid for lp in proc_pids):
+                continue
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
             try:
                 p.unlink(missing_ok=True)
+                removed.append(fn)
             except OSError:
                 pass
         except PermissionError:
             pass
         except OSError:
             pass
+    return removed
 
 
-_sweep_orphan_linux_shm()
+_sweep_orphan_linux_shm = sweep_orphan_linux_shm
 
 
 def shm_available() -> bool:
     return os.name == "nt" or _posix_lib is not None
+
+
+def shm_exists(name: str) -> bool:
+    """Return True if the named shared-memory segment can currently be opened read-only."""
+    if not name:
+        return False
+    if os.name == "nt":
+        h = _OpenFileMappingW(_FILE_MAP_READ, False, name)
+        if not h:
+            return False
+        _CloseHandle(h)
+        return True
+    if _posix_lib is None:
+        return False
+    fd = _posix_lib.shm_open(name.encode("utf-8"), os.O_RDONLY)
+    if fd < 0:
+        return False
+    os.close(fd)
+    return True
 
 
 class VisionShmIn:
@@ -199,6 +271,13 @@ class VisionShmIn:
                 raise
             finally:
                 os.close(fd)
+
+    def is_alive(self) -> bool:
+        if self._closed:
+            return False
+        if os.name == "nt":
+            return self._handle is not None and self._ptr is not None
+        return shm_exists(self.name)
 
     def write(self, data: bytes) -> None:
         if self._closed:
@@ -270,6 +349,14 @@ class VisionShmEntry:
             os.close(fd)
             with _LIVE_LOCK:
                 _LIVE_POSIX_SHM.add(name)
+
+    def is_alive(self) -> bool:
+        with self._lock:
+            if self._closed or self.evicted:
+                return False
+            if os.name == "nt":
+                return self._handle is not None
+        return shm_exists(self.name)
 
     def retain(self) -> None:
         with self._lock:

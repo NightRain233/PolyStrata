@@ -290,12 +290,32 @@ void test_widem_verify_policy() {
     CHECK(burst_window_slice_cap(4, 8, true) == 4);
 }
 
+void test_clamp_burst_want() {
+    using strata::poly::clamp_burst_want;
+    // Steady state with all experts cached: capped at min(aimd_win, live_max_burst, proposed_cap)
+    CHECK(clamp_burst_want(8, 48, 64, 1000, 1000) == 48);
+    CHECK(clamp_burst_want(8, 48, 64, 1000, 1000, 24) == 24);
+    // Expert cache shrinks mid-generation (all_cached: true -> false): live_max_burst drops 64 -> 15 (#719)
+    CHECK(clamp_burst_want(8, 48, 15, 1000, 1000) == 15);
+    CHECK(clamp_burst_want(8, 48, 15, 1000, 1000, 32) == 15);
+    // Live burst capacity drops to ordinary window (e.g. draft + 16-bit snap_): returns 0 so caller falls back
+    CHECK(clamp_burst_want(8, 48, 8, 1000, 1000) == 0);
+    CHECK(clamp_burst_want(8, 48, 8, 1000, 1000, 32) == 0);
+    // Recovery once experts fit back in VRAM: burst resumes up to aimd_win
+    CHECK(clamp_burst_want(8, 48, 64, 1000, 1000, 32) == 32);
+    // Context / remaining-token ceilings at or below `most` suppress burst cleanly
+    CHECK(clamp_burst_want(8, 48, 64, 8, 1000) == 0);
+    CHECK(clamp_burst_want(8, 48, 64, 1000, 8) == 0);
+    CHECK(clamp_burst_want(8, 48, 64, 12, 1000) == 12);
+    CHECK(clamp_burst_want(8, 48, 64, 1000, 11, 20) == 11);
+}
 }  // namespace
 
 int main() {
     test_partial_window();
     test_burst_window_cap();
     test_widem_verify_policy();
+    test_clamp_burst_want();
     test_inactive();
     test_rise_and_ceiling();
     test_streak_rules();

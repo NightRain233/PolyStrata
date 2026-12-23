@@ -37,7 +37,15 @@ first-start and later load times depend on the pack, disk, RAM and backend. A mo
 Run again over an installed model, setup pre-selects the size that is installed and marks it "(installed)", and `--yes` takes it: a repeat run
 does not move the model to the recommended size.
 
-When no ready-made engine fits the PC, setup compiles one. That needs the Visual Studio 2022 Build Tools with the C++ workload;
+If a ready-made engine fits your PC, run `START-HERE.bat` without `--build` to use it. You can skip the compiler and SDK.
+If no package fits or you run `START-HERE.bat --setup --build`, setup compiles the engine. In Visual Studio Installer,
+select **Desktop development with C++** for Visual Studio 2022 Build Tools and include the MSVC x64/x86 tools and a Windows SDK.
+
+If CMake cannot find `rc.exe` or shows `CMAKE_MT-NOTFOUND`, check the SDK even if CMake found `cl.exe`. In the x64 Native
+Tools Command Prompt for the same Visual Studio installation, run `where.exe rc.exe` and `where.exe mt.exe`. If either
+is missing, install or repair the Windows SDK, reopen the prompt and retry setup. The [reporter of #899](https://github.com/simplexai-labs/PolyStrata/issues/899#issuecomment-7867350725)
+confirmed that Windows 11 SDK 10.0.26100 worked on their PC.
+
 Visual Studio 2019 is too old (the sources are C++20). With a CUDA toolkit, CUDA 13.0 to 13.2 accept Visual Studio 2022 only, and
 Visual Studio 2026 works from CUDA 13.3. The CPU image encoder alone (no CUDA toolkit on the PC) builds with MSVC and takes any
 Visual Studio that has the C++ tools. If setup cannot find an install it could use, name the file before running it, for example

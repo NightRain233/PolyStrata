@@ -1,0 +1,21 @@
+{
+  "model": "swift-qwen4-35b-a3b-ud-iq4_xs",
+  "stream": true,
+  "temperature": 0.0,
+  "top_p": 1.0,
+  "seed": 42,
+  "max_tokens": 768,
+  "chat_template_kwargs": {
+    "enable_thinking": false
+  },
+  "messages": [
+    {
+      "role": "system",
+      "content": "You are a precise deterministic data formatter. Output only the requested table with no commentary before or after."
+    },
+    {
+      "role": "user",
+      "content": "Generate a Markdown table with exactly 80 rows numbered 001 to 080. Columns: | ID | Code | Value | Checksum |. For row k (1..80): ID is ROW-00k (3 digits), Code is HEX of (k * 17 + 5) in 4 uppercase hex digits, Value is (k * 13 + 7), Checksum is (k * 31) mod 997. Output all 80 rows continuously."
+    }
+  ]
+}

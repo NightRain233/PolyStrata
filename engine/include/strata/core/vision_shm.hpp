@@ -227,6 +227,21 @@ struct ShmRegion {
             err = "ftruncate failed (" + std::string(std::strerror(e)) + ")";
             return false;
         }
+#if defined(__linux__)
+        // ftruncate on tmpfs only sets the size: with /dev/shm full (Docker's default is 64 MB) the first write to a
+        // page that has no room kills the writer with SIGBUS. Take the pages now, so a full /dev/shm is an error here.
+        int fa = 0;
+        do {
+            fa = posix_fallocate(f, 0, (off_t) nbytes);
+        } while (fa == EINTR);
+        if (fa != 0 && fa != EOPNOTSUPP && fa != EINVAL && fa != ENOSYS) {   // those three: no fallocate here, as before
+            ::close(f);
+            shm_unlink(shm_name.c_str());
+            err = "/dev/shm has no room for " + std::to_string((nbytes + (1u << 20) - 1) >> 20) + " MiB (" +
+                  std::string(std::strerror(fa)) + ")";
+            return false;
+        }
+#endif
         void* p = mmap(nullptr, nbytes, PROT_READ | PROT_WRITE, MAP_SHARED, f, 0);
         if (p == MAP_FAILED) {
             const int e = errno;

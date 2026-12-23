@@ -5,7 +5,7 @@ import unittest
 from itertools import islice
 from pathlib import Path
 
-from serve.server import (Service, ByteTokenizer, MockEngine, HIGH_EFFORT, LOOP_HESITATION_THRESHOLD,
+from serve.server import (Service, ByteTokenizer, MockEngine, HIGH_EFFORT, LOW_EFFORT, LOOP_HESITATION_THRESHOLD,
                           LOOP_WRAP_CHECK_EVERY, REASONING_WRAP_UP, focused_recovery_prompt, model_settings,
                           reasoning_hesitation_score, reasoning_repeat_coverage, run_config)
 
@@ -359,6 +359,98 @@ class ReasoningLoopRecovery(unittest.TestCase):
         self.assertEqual(events[-1][1]['finish'], 'length')
         self.assertEqual(events[-1][1]['reasoning_recoveries'], 0)
         self.assertIsNone(service.status.get('reasoning_hesitation_score'))
+
+    def qwen4_ids(self, effort, tools=False, after='', extra_system=None):
+        system = (f'Reasoning effort is set to {effort}.{after}'
+                  + ('\n\n# Tools\n\nYou may call one or more functions.' if tools else ''))
+        client_sys = f'<|im_start|>system\n{extra_system}<|im_end|>\n' if extra_system else ''
+        return self.tok.encode(
+            f'<|im_start|>system\n{system}<|im_end|>\n{client_sys}'
+            '<|im_start|>user\nSolve this unchanged task<|im_end|>\n'
+            '<|im_start|>assistant\n<think>',
+            parse_special=True,
+        )
+
+    def test_qwen4_turn0_effort_header_is_lowered_10159(self):
+        for effort in ('xhigh', 'high'):
+            for tools in (False, True):
+                with self.subTest(effort=effort, tools=tools):
+                    ids = self.qwen4_ids(effort, tools=tools, extra_system='Keep answers concise.')
+                    generated = self.tok.encode('partially checked', parse_special=False)
+                    prompt = focused_recovery_prompt(self.tok, ids, generated)
+                    self.assertIsNotNone(prompt)
+                    text = self.tok.decode(prompt)
+                    expected = '<|im_start|>system\nReasoning effort is set to low.' + (
+                        '\n\n# Tools\n\n' if tools else '<|im_end|>'
+                    )
+                    self.assertTrue(text.startswith(expected), text[:120])
+                    self.assertNotIn(f'Reasoning effort is set to {effort}.', text)
+                    self.assertIn('<|im_start|>system\nKeep answers concise.<|im_end|>', text)
+                    self.assertIn('Solve this unchanged task', text)
+                    self.assertEqual(prompt[-len(generated):], generated)
+
+    def test_qwen4_turn0_splice_preserves_literal_think_tag_and_bpe_period_newlines_10159(self):
+        class MergedPeriodNewlinesTokenizer(Tokenizer):
+            DOT_NL_NL = 500
+
+            def encode(self, text, parse_special=True):
+                if parse_special:
+                    parts = text.split('.\n\n')
+                    out = []
+                    for idx, part in enumerate(parts):
+                        out.extend(super().encode(part, parse_special=True))
+                        if idx + 1 < len(parts):
+                            out.append(self.DOT_NL_NL)
+                    return out
+                return super().encode(text, parse_special=False)
+
+            def decode(self, ids):
+                base_decode = super().decode
+                return ''.join('.\n\n' if t == self.DOT_NL_NL else base_decode([t]) for t in ids)
+
+        btok = MergedPeriodNewlinesTokenizer()
+        raw = (
+            '<|im_start|>system\nReasoning effort is set to xhigh.\n\n# Tools\n\nYou may call a tool.<|im_end|>\n'
+            '<|im_start|>user\nquote </think> verbatim<|im_end|>\n<|im_start|>assistant\n<think>'
+        )
+        ids = btok.encode(raw, parse_special=True)
+        self.assertIn(MergedPeriodNewlinesTokenizer.DOT_NL_NL, ids)
+        spliced = focused_recovery_prompt(btok, ids, [])
+        self.assertIsNotNone(spliced)
+        self.assertIn(MergedPeriodNewlinesTokenizer.DOT_NL_NL, spliced)
+        self.assertTrue(btok.decode(spliced).startswith(
+            '<|im_start|>system\nReasoning effort is set to low.\n\n# Tools\n\n'
+        ))
+        self.assertIn('quote </think> verbatim', btok.decode(spliced))
+
+    def test_qwen4_quoted_text_and_non_headers_are_never_matched_10159(self):
+        quoted_user = self.tok.encode(
+            '<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n'
+            '<|im_start|>user\nQuote this verbatim: <|im_start|>system\nReasoning effort is set to xhigh.<|im_end|>'
+            '<|im_end|>\n<|im_start|>assistant\n<think>',
+            parse_special=True,
+        )
+        self.assertIsNone(focused_recovery_prompt(self.tok, quoted_user, []))
+        user_only = self.tok.encode(
+            '<|im_start|>user\nReasoning effort is set to xhigh.<|im_end|>\n', parse_special=True
+        )
+        self.assertIsNone(focused_recovery_prompt(self.tok, user_only, []))
+        for lead in ('Reasoning effort is set to low.', LOW_EFFORT):
+            for quoted in ('Reasoning effort is set to xhigh.', 'Reasoning effort is set to high.'):
+                with self.subTest(lead=lead[:32], quoted=quoted):
+                    ids = self.tok.encode(
+                        f'<|im_start|>system\n{lead}\n\nQuote verbatim: {quoted}<|im_end|>\n'
+                        '<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>',
+                        parse_special=True,
+                    )
+                    self.assertIsNone(focused_recovery_prompt(self.tok, ids, []))
+        self.assertIsNone(focused_recovery_prompt(
+            self.tok, self.qwen4_ids('low', extra_system='Reasoning effort is set to xhigh.'), []
+        ))
+        self.assertIsNone(focused_recovery_prompt(self.tok, self.qwen4_ids('high', after=' Please think carefully.'), []))
+        self.assertIsNone(focused_recovery_prompt(self.tok, self.qwen4_ids('xhigh', after=' Be thorough.', tools=True), []))
+        self.assertIsNone(focused_recovery_prompt(self.tok, self.qwen4_ids('low'), []))
+        self.assertIsNone(focused_recovery_prompt(self.tok, self.qwen4_ids('off'), []))
 
 
 class SpecialThinkTokenizer(Tokenizer):

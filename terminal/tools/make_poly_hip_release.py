@@ -40,7 +40,7 @@ import poly_build_cache as pbc  # noqa: E402
 import setup  # noqa: E402
 import package_windows as hip_pkg  # noqa: E402
 from dll_closure import dll_closure  # noqa: E402
-from strata_control import hipblaslt_tuning as ht  # noqa: E402
+from strata_control import hipblaslt_tuning as ht, poly_hip_delta  # noqa: E402
 
 TWO_GIB = 2 * 1024**3
 
@@ -160,7 +160,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                     help="fail instead of falling back to compiling when --reuse-engine-from does not match")
     ap.add_argument("--zip-level", type=int, default=9,
                     help="DEFLATE compression level 1..9 for output family zips (default: 9)")
-    return ap.parse_args(argv)
+    ap.add_argument("--delta-from", type=Path, help="directory of prior full Windows HIP family ZIPs")
+    ap.add_argument("--delta-only", action="store_true",
+                    help="produce deltas for the full ZIPs already in OUT_DIR, without building")
+    a = ap.parse_args(argv)
+    if a.delta_only and not a.delta_from:
+        ap.error("--delta-only requires --delta-from")
+    if a.delta_from and not a.delta_from.is_dir():
+        ap.error("--delta-from must be a directory of prior full archives")
+    return a
 
 
 def default_rocm_venv() -> Path:
@@ -210,7 +218,7 @@ def resolve_hip_reuse_source(source: Path, fam: str, src: str) -> Path | None:
     """Locate the matching HIP release archive or unpacked folder for `fam` inside `source`."""
     source = Path(source)
     if source.is_file():
-        return source
+        return None if source.name.endswith(".delta.zip") else source
     if not source.is_dir():
         return None
     if (source / "BUILD.json").is_file():
@@ -223,7 +231,7 @@ def resolve_hip_reuse_source(source: Path, fam: str, src: str) -> Path | None:
         f"*-hip-{fam}-{src}.tar.gz",
         f"*-hip-{fam}-{src}.tgz",
     ):
-        hits = sorted(p for p in source.glob(pat) if p.is_file())
+        hits = sorted(p for p in source.glob(pat) if p.is_file() and not p.name.endswith(".delta.zip"))
         if hits:
             return hits[-1]
     for sub in (source / f"stage-poly-hip-{fam}", source / fam):
@@ -234,7 +242,7 @@ def resolve_hip_reuse_source(source: Path, fam: str, src: str) -> Path | None:
         f"*-hip-{fam}-*.tar.gz",
         f"*-hip-{fam}-*.tgz",
     ):
-        hits = sorted(p for p in source.glob(pat) if p.is_file())
+        hits = sorted(p for p in source.glob(pat) if p.is_file() and not p.name.endswith(".delta.zip"))
         if hits:
             return hits[-1]
     return None
@@ -435,12 +443,28 @@ def package_family(
     return z
 
 
+def package_release_deltas(previous: Path, out: Path, targets: list[Path]) -> None:
+    deltas = [delta for target in sorted(targets) for delta in poly_hip_delta.package_deltas(previous, target)]
+    poly_hip_delta.write_release_index(out, targets + deltas)
+    for path in deltas:
+        print(f"  {path.name} ({path.stat().st_size:,} bytes)")
+    print(f"Packaged {len(deltas)} Windows HIP delta(s) and {poly_hip_delta.RELEASE_INDEX} in {out}")
+
+
 def main(argv: list[str] | None = None) -> int:
     a = parse_args(argv)
+    families = parse_families(a.families)
+    out = a.out_dir.resolve()
+    if a.delta_only:
+        targets = [p for p in out.glob("*.zip") if (match := poly_hip_delta.FULL_ASSET.fullmatch(p.name))
+                   and match[1] in families]
+        if not targets or len(targets) != len({poly_hip_delta.FULL_ASSET.fullmatch(p.name)[1] for p in targets}):
+            sys.exit("OUT_DIR must contain one full target ZIP per selected family to package")
+        package_release_deltas(a.delta_from.resolve(), out, targets)
+        return 0
     if not setup.WIN:
         sys.exit("make_poly_hip_release.py builds Windows AMD HIP packages and must run on Windows")
     zip_level = validate_zip_level(a.zip_level)
-    families = parse_families(a.families)
     family_parallelism = {
         fam: pbc.resolve_build_parallelism(
             os.cpu_count(),
@@ -454,7 +478,6 @@ def main(argv: list[str] | None = None) -> int:
     }
 
     check_engine_sources_clean()
-    out = a.out_dir.resolve()
     out.mkdir(parents=True, exist_ok=True)
 
     launcher, launcher_defs = pbc.resolve_compiler_launcher(a.compiler_launcher, backend="hip")
@@ -524,6 +547,8 @@ def main(argv: list[str] | None = None) -> int:
         built.append(package_family(fam, archs, exe, rocm_root, rocm_ver, cdir, src, out, zip_level=zip_level))
 
     print(f"\nPackaged {len(built)} Windows HIP family zip(s) in {out}")
+    if a.delta_from:
+        package_release_deltas(a.delta_from.resolve(), out, built)
     return 0
 
 

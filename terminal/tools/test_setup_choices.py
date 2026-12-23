@@ -405,6 +405,7 @@ class ExperimentalSm60(unittest.TestCase):
             return nvcc(below)
 
         with mock.patch.object(setup, "find_nvcc", find), mock.patch.object(setup, "find_vcvars", lambda cuda_v=None: "vcvars"), \
+                mock.patch.object(setup, "vcvars_has_windows_sdk", lambda *a, **k: True), \
                 mock.patch.object(setup.shutil, "which", lambda n: "/usr/bin/" + n):
             got, _ = quiet(setup.install_build_tools, {"arch": str(archs[0]), "archs": archs}, True)
         return got, seen
@@ -464,7 +465,7 @@ class HipVision(unittest.TestCase):
             if vexe:
                 (eng / setup.VEXE).write_bytes(b"vision")
             src, vsrc = "S", "V"
-            (eng / "BUILD.json").write_text(json.dumps({"backend": "hip", "archs": ["gfx1201"], "src": src, **meta}))
+            (eng / "BUILD.json").write_text(json.dumps({"backend": "hip", "archs": ["gfx1200", "gfx1201"], "src": src, **meta}))
             built = []
 
             def cmake_build(src_dir, bdir, target, defs, vcvars, bat):

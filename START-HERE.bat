@@ -53,16 +53,28 @@ set "PYTHONPATH="
 rem one block, read before it runs: setup.py --update pulls the newest code, which can change this very file
 (
   "python\python.exe" setup.py %*
-  if errorlevel 1 pause
-  exit /b
+  if errorlevel 1 (
+    call set "_STRATA_RC=%%ERRORLEVEL%%"
+    pause
+    setlocal EnableDelayedExpansion
+    exit /b !_STRATA_RC!
+  ) else (
+    exit /b 0
+  )
 )
 
 :run
 rem one block, read before it runs: setup.py --update pulls the newest code, which can change this very file
 (
   ".venv\Scripts\python.exe" setup.py %*
-  if errorlevel 1 pause
-  exit /b
+  if errorlevel 1 (
+    call set "_STRATA_RC=%%ERRORLEVEL%%"
+    pause
+    setlocal EnableDelayedExpansion
+    exit /b !_STRATA_RC!
+  ) else (
+    exit /b 0
+  )
 )
 
 :findpy

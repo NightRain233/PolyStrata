@@ -190,3 +190,65 @@ test('sweep closes only old flagged items', async () => {
   await bot.sweep({ github: gh, context: { repo }, core });
   assert.deepStrictEqual(calls.map((c) => c[0]), ['comment', 'update']);
 });
+
+// --- PolyStrata's own forms: AMD split report and Model request (added with this fix)
+const formBody = (fields) => Object.entries(fields).map(([k, v]) => `### ${k}\n\n${v}`).join('\n\n');
+
+const amdSplitForm = (over = {}) => formBody({
+  'Card model and count': '2x Radeon RX 7900 XTX 24 GB',
+  'Architecture (the gfx name)': 'gfx1100',
+  'ROCm / driver version': 'ROCm 7.0, Mesa 25',
+  'Model and quantization': 'qwen36 35B-A3B UD-Q3_K_M',
+  'The self-test line': 'AMD split self-test: PASS (2 cards, 24 GB each)',
+  'What happened': 'Split engine prints garbage tokens after 800 tokens with --split-engine on.',
+  'Speed, tok/s (the split engine, then the layer split with `--split-engine off` if you tried both)': '41 tok/s, 30 tok/s',
+  'Anything else': '_No response_',
+  ...over,
+});
+
+const modelRequestForm = (over = {}) => formBody({
+  'Model': 'Acme-7B https://hf.co/acme/acme-7b',
+  'GGUF': 'acme-7b-Q4_K_M.gguf on Hugging Face',
+  'Does llama.cpp run it?': 'yes, llama.cpp b4000 runs it',
+  'Total and active parameters': '7B total, 1B active',
+  'Architecture': 'qwen2moe',
+  'Why this model?': 'Fast on 8 GB cards and very popular.',
+  ...over,
+});
+
+test('title prefix accepts [Model]', () => {
+  assert.ok(c.hasAreaPrefix('[Model] Acme-7B'));
+  assert.ok(!c.hasAreaPrefix('[Model]: Acme-7B'));
+});
+
+test('model request form passes against its own headings', () => {
+  const r = c.checkIssue({ title: '[Model] Acme-7B', body: modelRequestForm(), labels: ['enhancement'] });
+  assert.deepStrictEqual(r.missing, []);
+  assert.strictEqual(r.kind, 'model_request');
+});
+
+test('AMD split report is checked against its own form, not the bug form', () => {
+  const r = c.checkIssue({
+    title: '[Engine] AMD split engine: 2x RX 7900 XTX',
+    body: amdSplitForm(),
+    labels: ['engine', 'amd-split-report'],
+  });
+  assert.deepStrictEqual(r.missing, []);
+  assert.strictEqual(r.kind, 'amd_split');
+});
+
+test('AMD split report: a missing self-test line is named', () => {
+  const r = c.checkIssue({
+    title: '[Engine] AMD split engine: 2x RX 7900 XTX',
+    body: amdSplitForm({ 'The self-test line': '_No response_' }),
+    labels: ['engine', 'amd-split-report'],
+  });
+  assert.ok(!r.ok);
+  assert.ok(r.missing.some((m) => m.includes('The self-test line')));
+});
+
+test('bot links point at this repository', () => {
+  const m = c.intakeComment(false, ['a']);
+  assert.ok(m.includes('simplexai-labs/PolyStrata'));
+  assert.ok(!m.includes('Niko1221/Strata'));
+});

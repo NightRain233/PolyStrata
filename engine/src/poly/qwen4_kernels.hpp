@@ -1288,6 +1288,8 @@ bool q4_qsa_score_v2(const float* idx_q, const float* idx_pool, float* score, in
 bool q4_qsa_topk_v2(const float* score, int score_stride, int32_t* sel_ids, int sel_cap, int32_t* sel_count,
                     int top_blocks, int idx_block, int64_t pos, int rows, void* stream,
                     const long long* at = nullptr);
+/// Pre-allocate per-device partitioned prompt top-k scratch at model load (#573) to avoid hot-path cudaMalloc/cudaFree.
+void q4_qsa_select_prealloc(int dev, int max_context, int idx_block, int max_rows);
 #elif defined(STRATA_USE_HIP) || defined(__HIPCC__)
 // ---- 9. AMD RDNA3 / RDNA3.5 / RDNA4 (gfx11/gfx12) Wave32 WMMA QSA & GDN Prompt Kernels ----
 

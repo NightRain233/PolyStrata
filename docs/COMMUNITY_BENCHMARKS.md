@@ -359,7 +359,7 @@ Include enough information for someone else to repeat your run:
 - **Hardware:** GPU model, VRAM, selected GPUs for a multi-GPU run, CPU, installed
   RAM, and storage type. Include PCIe link speed and width, GPU power limits, and
   other workloads when known or relevant.
-- **Software:** OS, Strata commit and engine version, driver and CUDA version
+- **Software:** OS, PolyStrata commit and engine version, driver and CUDA version
   (or ROCm for HIP), and release binary or source build. Include changed build options.
 - **Model:** exact repository and revision when available, quantization, GGUF
   filenames, and vision encoder if enabled. Identify custom packs, expert
@@ -438,14 +438,14 @@ successes. A needle test measures recall on those inputs, not overall model qual
 
 ## Submit a report
 
-1. Fork Strata and create a branch for your report.
+1. Fork PolyStrata and create a branch for your report.
 2. Add a folder such as `docs/bench-results/YYYY-MM-DD-community-rtx-5090/`. Use the
    measurement date and a short hardware label; add a suffix if the name exists.
 3. Put a `README.md` based on the template below in that folder, together with
    per-run JSON or CSV and small scripts or prompts needed to repeat it. Use your
    own data format and document its fields and units. Keep large model files and
    generated packs out of the PR.
-4. Open a pull request against `Niko1221/Strata:main`. Summarize the hardware,
+4. Open a pull request against `simplexai-labs/PolyStrata:main`. Summarize the hardware,
    model, configurations tested, and limitations. Keep a results-only submission
    separate from engine changes so reviewers can assess the measurements directly.
 
@@ -469,7 +469,7 @@ Measured on DATE by HANDLE. State what was tested and the main limitation.
 
 - GPU and VRAM; CPU; installed RAM; storage; PCIe link if known:
 - OS; driver; CUDA or ROCm:
-- Strata commit; engine version; release binary or source build:
+- PolyStrata commit; engine version; release binary or source build:
 - Background workloads and any power limits:
 
 ## Model and configuration

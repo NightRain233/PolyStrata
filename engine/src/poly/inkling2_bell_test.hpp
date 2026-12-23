@@ -85,6 +85,10 @@ struct InklingBellTestAccess {
             throw std::runtime_error("prefill did not refresh every host router row");
         std::printf("  prefill rows=%d refreshed scores=%d inputs=%d\n", n, n * e.n_expert_, n * e.n_embd_);
     }
+#if !defined(STRATA_GPU_METAL)
+    static bool bell_thread_enabled(const Engine& e) { return e.bell_thread_; }
+    static bool bell_aside_used(const Engine& e) { return e.bell_aside_ != nullptr; }
+#endif
 };
 
 namespace test::inkling_bell {
@@ -99,7 +103,8 @@ inline void require(bool ok, const char* error) {
 }
 
 inline Trace run(const std::string& path, KvFmt kv, int cached, int rank, bool greedy, const std::vector<int>& seq,
-                 const char* bell, const char* multi, bool graphs, int pool, bool expect_bell) {
+                 const char* bell, const char* multi, bool graphs, int pool, bool expect_bell,
+                 bool* out_bell_thread = nullptr, bool* out_bell_aside = nullptr) {
     const std::vector<int32_t> prompt[] = {{3, 7, 11, 15, 19, 23, 27},
                                            {2, 5, 9, 14, 18, 21, 25, 29, 33, 37, 41}, {10, 8, 1, 31, 21}};
     const int32_t feed[][steps] = {{4, 12, 20, 28, 36, 44}, {6, 13, 22, 31, 39, 47}, {21, 28, 33, 15, 29, 41}};
@@ -198,6 +203,13 @@ inline Trace run(const std::string& path, KvFmt kv, int cached, int rank, bool g
         require(solo > 0, "no solo doorbell graph replay");
 #endif
     if (pool > 0) require(pool_steps == steps && fills > 0, "decode did not refill and use the bounded cold pool");
+#if !defined(STRATA_GPU_METAL)
+    if (out_bell_thread) *out_bell_thread = Access::bell_thread_enabled(*e);
+    if (out_bell_aside) *out_bell_aside = Access::bell_aside_used(*e);
+#else
+    (void) out_bell_thread;
+    (void) out_bell_aside;
+#endif
     return out;
 }
 
@@ -284,6 +296,70 @@ inline void check(const std::string& path, KvFmt kv, int cached, int rank) {
         }
     }
 }
+
+#if !defined(STRATA_GPU_METAL)
+inline void check_bell_thread(const std::string& path, KvFmt kv) {
+    ScopedEnv cold("STRATA_COLD_POOL", "1"), generic("STRATA_POLY_BELL_MULTI", "1");
+#ifdef _WIN32
+    const int pool = 1;
+#else
+    const int pool = 16;
+#endif
+    // Default (unset): STRATA_POLY_BELL_THREAD must remain off and never allocate bell_aside_.
+    {
+        ScopedEnv cache("STRATA_GPU_EXPERTS", "10"), env_unset("STRATA_POLY_BELL_THREAD", nullptr);
+        for (const std::vector<int>& seq : {std::vector<int>{1}, std::vector<int>{1, 2}}) {
+            bool enabled = true, aside = true;
+            const bool expect_bell = seq.size() > 1;
+            (void) run(path, kv, 10, -1, false, seq, "1", "1", true, -1, expect_bell, &enabled, &aside);
+            require(!enabled, "STRATA_POLY_BELL_THREAD default-off check failed (bell_thread_ enabled)");
+            require(!aside, "STRATA_POLY_BELL_THREAD default-off check failed (bell_aside_ allocated)");
+        }
+    }
+
+    struct Scenario {
+        const char* name;
+        int cached;
+        int rank;
+        std::vector<int> seq;
+        int pool_mib;
+    };
+    const Scenario scenarios[] = {
+        {"solo", 10, -1, {1}, -1},
+        {"multi-row", 10, -1, {1, 2}, -1},
+        {"deferred", 10, 2, {1, 2}, -1},
+        {"cold-pool", 8, -1, {1, 2}, pool},
+    };
+    for (const Scenario& sc : scenarios) {
+        const std::string cap = std::to_string(sc.cached);
+        ScopedEnv cache("STRATA_GPU_EXPERTS", cap.c_str());
+        const bool expect_bell = sc.seq.size() > 1;
+        Trace traces[2];
+        for (int t = 0; t <= 1; ++t) {
+            ScopedEnv bt("STRATA_POLY_BELL_THREAD", t ? "1" : "0");
+            bool enabled = !t, aside = !t;
+            traces[t] = run(path, kv, sc.cached, sc.rank, false, sc.seq, "1", "1", true, sc.pool_mib, expect_bell,
+                            &enabled, &aside);
+            require(enabled == (t == 1), "bell_thread_enabled mismatch for STRATA_POLY_BELL_THREAD");
+            require(aside == (t == 1), "bell_aside_used mismatch for STRATA_POLY_BELL_THREAD");
+        }
+        size_t populated = 0;
+        for (size_t q = 0; q < traces[0].size(); ++q) {
+            const auto& v0 = traces[0][q];
+            const auto& v1 = traces[1][q];
+            require(v0.size() == v1.size(), "bell_thread trace size mismatch");
+            if (v0.empty()) continue;
+            require(v0.size() == steps * vocab, "incomplete bell_thread slot trace");
+            require(std::memcmp(v0.data(), v1.data(), v0.size() * sizeof(float)) == 0,
+                    "STRATA_POLY_BELL_THREAD=1 logits differ bitwise from =0");
+            ++populated;
+        }
+        require(populated == sc.seq.size(), "unexpected populated slot count in bell_thread check");
+        std::printf("  bell_thread scenario=%s slots=%zu bitwise_parity=OK\n", sc.name, populated);
+        std::fflush(stdout);
+    }
+}
+#endif
 
 }  // namespace test::inkling_bell
 }  // namespace strata::poly

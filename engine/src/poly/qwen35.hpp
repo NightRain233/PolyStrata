@@ -9,11 +9,12 @@
 
 #include "basinkv.hpp"
 #include "engine.hpp"
+#include "gdn_head_map.hpp"
 #include "gdn_mma_control.hpp"
 
 namespace strata::poly {
 
-class Qwen35 final : public Engine {
+class Qwen35 : public Engine {
 public:
     ~Qwen35() override;
     size_t card_row_bytes() const override;
@@ -24,6 +25,16 @@ public:
     bool card_cache_bias() const override { return true; }
 
 protected:
+    /// Which key head a value head of the gated delta net reads (gdn_head_map.hpp).  An architecture whose
+    /// llama.cpp graph pairs them another way says so; load_geometry() resolves it once, before any launch.
+    virtual GdnHeadMap gdn_head_map() const { return GdnHeadMap::modulo; }
+    /// A layer's delta-net beta and alpha, as its file gives them: two projections, or - Qwen3Next's file - one
+    /// fused projection whose halves the subclass takes out (qwen3next.hpp).
+    virtual void load_gdn_ba(int il, Dev& alpha, Dev& beta);
+    /// Whether the file must name the rotary embedding's axes.  A model that reads no pictures can leave the key
+    /// out: every pair turns by the position, which is what the sections_ = 1 default means.
+    virtual bool rope_sections_required() const { return true; }
+
     void load_geometry() override;
     void load_layer(int il) override;
     void begin_pass() override;
@@ -42,6 +53,13 @@ protected:
 #endif
     int widest() const override;
     int streams() const override { return 1; }
+    uint64_t subsystem_vram_bytes() const override {
+        uint64_t total = 0;
+        for (const auto& p : basinkvs_) {
+            if (p) total = vram_saturating_add(total, p->vram_bytes());
+        }
+        return total;
+    }
     bool supports_moe_agg() const override { return true; }
     void layer_head(Layer& L, int il, int n) override;
     void layer_tail(Layer& L, int il, int n) override;
@@ -78,6 +96,11 @@ protected:
     void on_before_capture() override;
     void on_end_capture() override;
     void on_graph_launch() override;
+
+    /// The gated delta net's shape (load_geometry()) and the head map it resolved: a subclass that reads a file
+    /// whose beta/alpha it must split indexes these itself.
+    int s_dim_ = 0, k_heads_ = 0, v_heads_ = 0, d_inner_ = 0, conv_dim_ = 0;
+    GdnHeadMap gdn_map_ = GdnHeadMap::modulo;
 
 private:
     /// A layer's weights beside the ones every architecture has (Layer), and its places in the state and caches.
@@ -176,7 +199,6 @@ private:
     int64_t axes_pos_ = -1;           ///< the call axes_ holds: its first row, its rows and the pictures it was
     int axes_n_ = 0;                  ///< made for (images_set_)
     uint64_t axes_set_ = 0;
-    int s_dim_ = 0, k_heads_ = 0, v_heads_ = 0, d_inner_ = 0, conv_dim_ = 0;
     int n_gdn_ = 0, n_attn_ = 0;
     size_t kv_rs_ = 0;   ///< q8_0 on CUDA: the codes of every attention layer's key and value a row (Kvq8::rs)
     GdnMmaControl gdn_mma_;           ///< captured request and per-engine capability (STRATA_GDN_MMA=1)

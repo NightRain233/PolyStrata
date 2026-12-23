@@ -30,6 +30,39 @@ class AptRepo(unittest.TestCase):
             with self.subTest(osr=osr):
                 self.assertEqual(setup.cuda_apt_repo(osr), want)
 
+    def test_derivatives_use_their_base_release(self):
+        mint_22_3 = {"ID": "linuxmint", "ID_LIKE": '"ubuntu debian"', "VERSION_ID": '"22.3"',
+                     "VERSION_CODENAME": "zena", "UBUNTU_CODENAME": "noble"}      # Linux Mint 22.3's os-release
+        for osr, want in (mint_22_3, "ubuntu2404"), \
+                          ({"ID": "pop", "VERSION_ID": '"22.04"', "UBUNTU_CODENAME": "jammy"}, "ubuntu2204"), \
+                          ({"ID": "linuxmint", "VERSION_ID": '"6"', "DEBIAN_CODENAME": "bookworm"}, "debian12"), \
+                          ({"ID": "linuxmint", "VERSION_ID": '"21.3"', "UBUNTU_CODENAME": "jammy"}, "ubuntu2204"), \
+                          ({"ID": "linuxmint", "VERSION_ID": '"20.3"', "UBUNTU_CODENAME": "focal"}, None), \
+                          ({"ID": "linuxmint", "ID_LIKE": '"ubuntu debian"', "VERSION_ID": '"22.3"'}, None):
+            with self.subTest(osr=osr):
+                self.assertEqual(setup.cuda_apt_repo(osr), want)
+
+    def test_linux_mint_installs_from_the_ubuntu_2404_repo(self):
+        installed = []
+
+        def fake_run(cmd, **kw):
+            if cmd[0:2] == ["sudo", "apt-get"] and cmd[2] == "install":
+                installed.append(cmd[-1])
+            return types.SimpleNamespace(returncode=0)
+
+        mint = 'NAME="Linux Mint"\nID=linuxmint\nID_LIKE="ubuntu debian"\nVERSION_ID="22.3"\nUBUNTU_CODENAME=noble\n'
+        with mock.patch.object(setup, "WIN", False), \
+                mock.patch.object(setup, "is_arm64", return_value=False), \
+                mock.patch.object(setup, "find_nvcc", side_effect=[(None, (0, 0)), ("/usr/local/cuda-13.0/bin/nvcc", (13, 0))]), \
+                mock.patch.object(setup.shutil, "which", lambda n: "/usr/bin/" + n), \
+                mock.patch("builtins.open", mock.mock_open(read_data=mint)), \
+                mock.patch.object(setup, "download") as download, \
+                mock.patch.object(setup, "run", side_effect=fake_run), \
+                contextlib.redirect_stdout(io.StringIO()):
+            setup.install_build_tools({"arch": "86", "archs": [86]}, True)
+        self.assertIn("repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb", download.call_args[0][0])
+        self.assertEqual(installed, ["cuda-toolkit-13-0"])
+
     def test_debian_13_falls_back_to_the_oldest_13_x_it_has(self):
         # the repo has no 13-0: apt fails on it, setup must try 13-1 and stop there (not install 13-2+)
         installed = []

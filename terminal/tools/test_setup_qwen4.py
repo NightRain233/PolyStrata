@@ -163,6 +163,22 @@ class Qwen4CatalogAndPins(unittest.TestCase):
             (790326352, "50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d"),
         )
 
+    def test_dblaze_ft_pins(self):
+        repo = setup.QWEN4_DBLAZE_REPO
+        self.assertEqual(setup.HF_REVISIONS[repo], "e51eddfdceab82247fa024e14487ce8f47d159cf")
+        self.assertIs(setup.REPO_PINS[repo], setup.QWEN4_DBLAZE_FILES)
+        base = setup.hf(repo)
+        self.assertEqual(setup.file_pin(base + "model.safetensors"),
+                         (790326352, "cc242be6e4a6933f2c87b6855414304241b413d746ca3d5de9bd111ae1429d2c"))
+        self.assertEqual(setup.file_pin(base + "config.json"),
+                         (2109, "1a901f78a885734542585aeef95c977b36ea49f3a839a050f7ca061fcd4c6cb5"))
+        for name in ("LICENSE", "NOTICE"):          # Apache-2.0: its licence and notices stay with the copy
+            sz, sha = setup.file_pin(base + name)
+            self.assertGreater(sz, 1000)
+            self.assertRegex(sha, HEX64)
+        self.assertEqual(set(setup.QWEN4_DFLASH2_DRAFTERS), {"radixark", "dblaze-ft"})
+        self.assertEqual(setup.QWEN4_DFLASH2_DRAFTERS["radixark"][0], setup.QWEN4_DFLASH2_REPO)
+
     def test_recommended_size_by_ram(self):
         fam = setup.QWEN4_FAMILIES["qwen4"]
         self.assertEqual(setup.qwen4_recommended_size(fam, 16.0), "UD-IQ2_XS")
@@ -302,7 +318,7 @@ class InstallQwen4OnStrataPoly(unittest.TestCase):
             vram_reserve_mib=None, host=None, api_key=None, browser=None, no_start=True,
             data_dir=str(t / "data"), gpu=None, build=False, drafter=None, mtp=None,
             no_draft=False, max_compatibility=False, _custom_gguf_shards=None, warm_start=None,
-            vision_tokens=None, parallel=None, layer_split=None,
+            vision_tokens=None, parallel=None, layer_split=None, dflash2_drafter=None,
         )
         defaults.update(overrides)
         return argparse.Namespace(**defaults)
@@ -461,6 +477,46 @@ class InstallQwen4OnStrataPoly(unittest.TestCase):
             ch = setup.choices_from_config(cfg_path)
             self.assertEqual((ch["family"], ch["model"], ch["context"], ch["kv"], ch["vision"]),
                              ("qwen4", "UD-Q4_K_XL", 65536, "q8_0", "gpu"))
+
+    def test_dflash2_drafter_dblaze_ft_fetches_its_own_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            a = self._base_args(t, drafter="dflash2", dflash2_drafter="dblaze-ft", vision="no")
+            rc, out, _eng, _cmds, downloads = self._run_install(t, a)
+            self.assertEqual(rc, 0, out)
+            self.assertIn("nxtlvltech/DBlaze-FT-Qwen4-35B-A3B", out)
+            got = {dst.name: url for url, dst in downloads if dst.parent.name == "qwen4-dblaze-ft"}
+            self.assertEqual(set(got), {"model.safetensors", "config.json", "LICENSE", "NOTICE"})
+            for name, url in got.items():
+                self.assertTrue(url.startswith(setup.hf(setup.QWEN4_DBLAZE_REPO)), url)
+                self.assertEqual(setup.file_pin(url), setup.QWEN4_DBLAZE_FILES[name])
+            self.assertFalse(any(dst.parent.name == "qwen4-dflash2" for _, dst in downloads))
+            cfg = json.loads((t / "strata-qwen4-ud-q4_k_xl.json").read_text(encoding="utf-8"))
+            self.assertEqual(cfg["drafting"], "dflash2")
+            dm = cfg["args"][cfg["args"].index("--draft-model") + 1]
+            self.assertTrue(dm.endswith("qwen4-dblaze-ft" + os.sep + "model.safetensors"), dm)
+            self.assertEqual(S.engine_args(cfg, announce=False)[S.engine_args(cfg, announce=False).index("--draft-model") + 1], dm)
+
+    def test_dflash2_drafter_default_and_without_dflash2(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            # radixark spelled out: the same files and folder as no choice at all
+            a = self._base_args(t, drafter="dflash2", dflash2_drafter="radixark", vision="no")
+            rc, out, _eng, _cmds, downloads = self._run_install(t, a)
+            self.assertEqual(rc, 0, out)
+            self.assertIn("RadixArk/Qwen4-35B-A3B-Dflash2", out)
+            self.assertEqual({dst.name for _, dst in downloads if dst.parent.name == "qwen4-dflash2"},
+                             {"model.safetensors", "config.json"})
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            # dblaze-ft without --drafter dflash2: a warning, no DFlash2 download, the MTP config as before
+            a = self._base_args(t, dflash2_drafter="dblaze-ft", vision="no")
+            rc, out, _eng, _cmds, downloads = self._run_install(t, a)
+            self.assertEqual(rc, 0, out)
+            self.assertIn("--dflash2-drafter dblaze-ft is used with --drafter dflash2 only", out)
+            self.assertFalse(any(dst.parent.name.startswith("qwen4-d") for _, dst in downloads))
+            cfg = json.loads((t / "strata-qwen4-ud-q4_k_xl.json").read_text(encoding="utf-8"))
+            self.assertNotIn("drafting", cfg)
 
     def test_mtp_off_passes_no_draft_and_shard2_hardlink_reuses_ple_across_tiers(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -19,6 +19,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -26,8 +27,6 @@
 #include <string>
 #include <type_traits>
 #if defined(__HIPCC__)
-#include <atomic>
-
 #include "strata/kernels/gfx_arch.hpp"
 #endif
 
@@ -4801,14 +4800,32 @@ int flash_ptx() {
 }
 
 bool flash_lean() {   // ink_flash_kernel's LEAN on sm_80 (A100 class) only: the card it was faster on
-    static const bool lean = [] {
-        int dev = 0, major = 0, minor = 0;
-        return cudaGetDevice(&dev) == cudaSuccess &&
-               cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-               cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess && major == 8 &&
-               minor == 0;
-    }();
-    return lean;
+    static std::atomic<int> cache[64] = {};   // 0: unqueried, 1: false, 2: true
+    int dev = -1;
+    const cudaError_t derr = cudaGetDevice(&dev);
+    if (derr != cudaSuccess || dev < 0) {
+        if (derr != cudaSuccess) (void) cudaGetLastError();
+        return false;
+    }
+    if (dev < 64) {
+        int c = cache[dev].load(std::memory_order_relaxed);
+        if (c == 0) {
+            int major = 0, minor = 0;
+            const bool ok = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
+            if (!ok) (void) cudaGetLastError();
+            c = (ok && major == 8 && minor == 0) ? 2 : 1;
+            cache[dev].store(c, std::memory_order_relaxed);
+        }
+        return c == 2;
+    }
+    int major = 0, minor = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return major == 8 && minor == 0;
 }
 
 bool flash_fast() {   // STRATA_FAST_ATTN=1: ink_fast_kernel for full layers (opt-in, other bits)
@@ -4946,14 +4963,33 @@ bool ink_attend_batch_rows(const InkAttn& a, void* stream, int tokens) {
     if (flash_fast() && a.window <= 0 && !a.kvq8 && !a.kvq4) {   // ink_fast_kernel reads fp16 and FP8 caches
         // HACC where the tensor cores sum fp16 products into floats at half rate: all but sm_80, sm_90 and sm_100,
         // whose whitepapers give the same dense FP16 TFLOPS with FP32 accumulation as with FP16
-        static const bool hacc = [] {
-            int dev = 0, major = 0, minor = 0;
-            if (cudaGetDevice(&dev) != cudaSuccess ||
-                cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
-                cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess)
-                return true;
-            return !((major == 8 && minor == 0) || major == 9 || major == 10);
-        }();
+        static std::atomic<int> hacc_cache[64] = {};   // 0: unqueried, 1: false, 2: true
+        bool hacc = true;
+        int hdev = -1;
+        const cudaError_t hderr = cudaGetDevice(&hdev);
+        if (hderr != cudaSuccess || hdev < 0) {
+            if (hderr != cudaSuccess) (void) cudaGetLastError();
+        } else if (hdev < 64) {
+            int hc = hacc_cache[hdev].load(std::memory_order_relaxed);
+            if (hc == 0) {
+                int major = 0, minor = 0;
+                const bool ok = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, hdev) == cudaSuccess &&
+                                cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, hdev) == cudaSuccess;
+                if (!ok) (void) cudaGetLastError();
+                const bool use_hacc = !ok || !((major == 8 && minor == 0) || major == 9 || major == 10);
+                hc = use_hacc ? 2 : 1;
+                hacc_cache[hdev].store(hc, std::memory_order_relaxed);
+            }
+            hacc = (hc == 2);
+        } else {
+            int major = 0, minor = 0;
+            if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, hdev) == cudaSuccess &&
+                cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, hdev) == cudaSuccess) {
+                hacc = !((major == 8 && minor == 0) || major == 9 || major == 10);
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
         const auto run = [&](auto kernel, int g) {
             kernel<<<dim3(grid((size_t) a.rows, fast_tokens(g)), a.n_kv), kFastThreads, 0, cs(stream)>>>(a);
         };

@@ -186,9 +186,19 @@ inline void ck(cudaError_t e, const char* what) {
     if (e == cudaSuccess) return;
     const char* err = cudaGetErrorString(e);
     cudaGetLastError();
-    const std::string msg = std::string(what) + ": " + (err ? err : "unknown error");
-    if (is_fatal_gpu_error_text(err)) throw FatalGpuError(msg);
-    throw std::runtime_error(msg);
+    if (is_fatal_gpu_error_text(err)) {
+        int dev = -1;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
+            (void) cudaGetLastError();
+            dev = -1;
+        }
+#endif
+        const std::string tag =
+            dev >= 0 ? (std::string(what) + " (device " + std::to_string(dev) + ")") : std::string(what);
+        throw FatalGpuError(tag + ": " + (err ? err : "unknown error"));
+    }
+    throw std::runtime_error(std::string(what) + ": " + (err ? err : "unknown error"));
 }
 
 // 2D row copy avoiding cross-VMM-piece hipMemcpy2D (ROCm/clr#301, #554): 1D hipMemcpy succeeds across hipMemMap
@@ -340,6 +350,14 @@ inline std::vector<float> clamp_limits(const MetaValue* v, int n_layer) {
     return out;
 }
 
+/// Trim trailing singleton dimensions (e.g. [cols, rows, 1, 1] -> [cols, rows]) emitted by newer
+/// llama.cpp llama-quantize builds that serialize all 4 ggml ne[] slots (#841).
+inline TensorInfo normalize_tensor_shape(const TensorInfo& src) {
+    TensorInfo out = src;
+    while (out.shape.size() > 1 && out.shape.back() == 1) out.shape.pop_back();
+    return out;
+}
+
 // The model's GGUF: one file, or the numbered files llama.cpp splits a large one into.  The first has the
 // metadata, and a tensor is in the file that lists it.
 class Shards {
@@ -388,7 +406,7 @@ public:
         }
         for (const auto& f : files_)
             for (const TensorInfo& t : f->tensors())
-                if (!where_.emplace(t.name, Where{&t, f.get()}).second)
+                if (!where_.emplace(t.name, Where{normalize_tensor_shape(t), f.get()}).second)
                     throw std::runtime_error("tensor " + t.name + " is in two of the model's files");
     }
 
@@ -396,7 +414,7 @@ public:
     const std::vector<std::string>& paths() const { return paths_; }
     const TensorInfo* find(const std::string& name) const {
         const auto it = where_.find(name);
-        return it == where_.end() ? nullptr : it->second.t;
+        return it == where_.end() ? nullptr : &it->second.info;
     }
     const uint8_t* data(const TensorInfo& t) const { return where_.at(t.name).file->tensor_data(t); }
     /// Each file's mapped bytes, in the order of paths(); {nullptr, 0} for a file without tensors.
@@ -431,7 +449,7 @@ public:
     /// f(tensor) for every tensor of the model, in no order.
     template <class F>
     void each(F&& f) const {
-        for (const auto& w : where_) f(*w.second.t);
+        for (const auto& w : where_) f(w.second.info);
     }
     /// A tensor's byte count in a given GgufFile, after checking that the file holds that much.
     static size_t tensor_payload(const GgufFile& g, const TensorInfo& t) {
@@ -445,7 +463,7 @@ public:
 
 private:
     struct Where {
-        const TensorInfo* t;
+        TensorInfo info;
         const GgufFile* file;
     };
     std::vector<std::unique_ptr<GgufFile>> files_;

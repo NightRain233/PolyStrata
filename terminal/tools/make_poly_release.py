@@ -1747,7 +1747,7 @@ def main(argv: list[str] | None = None) -> int:
                 sys.exit(f"macOS binary dependency closure check failed: {bad_deps}")
 
         prof = ROOT / "data" / "profiles" / "qwen4exp-40x256.prof"
-        if prof.is_file() and platform_key in ("win32-x64", "linux-x64"):
+        if prof.is_file() and platform_key in ("win32-x64", "linux-x64", "darwin-arm64"):
             (stage / "profiles").mkdir(exist_ok=True)
             shutil.copy2(prof, stage / "profiles" / prof.name)
 

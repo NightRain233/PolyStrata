@@ -38,7 +38,8 @@ Useful options:
   `--mtp off` or `--no-draft` to disable it (`--no-draft` in the run config). With `--batch N` (or `"parallel": N`), pass
   `--batch-mtp` (or `STRATA_BATCH_MTP=1`) so concurrent batch slots also draft and verify embedded/standalone MTP
   proposals. Pass `--drafter dflash2` on Windows / Linux (CUDA & HIP) or macOS (Apple Silicon Metal) to fetch the optional
-  DFlash2 drafter (`RadixArk/Qwen4-35B-A3B-Dflash2`, 790 MB, passed via `--draft-model`; solo decoding only). On Metal,
+  DFlash2 drafter (`RadixArk/Qwen4-35B-A3B-Dflash2`, 790 MB, passed via `--draft-model`; solo decoding only; add
+  `--dflash2-drafter dblaze-ft` for nxtlvltech's DBlaze-FT retrain, see below). On Metal,
   DFlash2 defaults to `Q8_0` weights (542 MiB VRAM); set `STRATA_POLY_DF2_QUANT=q4_0` for `Q4_0` (414 MiB VRAM). By
   default both drafters guess among the first 131,072 tokens; three opt-in draft LM head modes are available (all off by
   default, target `output.weight` stays untouched so greedy verification has zero quality loss):
@@ -121,6 +122,15 @@ Optional helper files (all pinned and SHA-256 verified):
   rate and net speedup can vary across shard revisions and small-VRAM cards compared to the updated embedded MTP
   head; if DFlash2 acceptance drops on a given shard, switching back to embedded MTP (omitting `--draft-model`) is
   recommended.
+- **DBlaze-FT drafter (opt-in):** `--drafter dflash2 --dflash2-drafter dblaze-ft` fetches
+  [nxtlvltech/DBlaze-FT-Qwen4-35B-A3B](https://huggingface.co/nxtlvltech/DBlaze-FT-Qwen4-35B-A3B) commit
+  `e51eddfdceab82247fa024e14487ce8f47d159cf` instead: `model.safetensors` (790,326,352 bytes), `config.json`
+  (2,109 bytes), `LICENSE` and `NOTICE` (Apache-2.0), into `drafters/qwen4-dblaze-ft`. It is nxtlvltech's retrain of
+  RadixArk's drafter on Qwen4 answers to agent and tool-calling prompts: the same format and settings (its
+  `config.json` adds only `"quantization_config": null`), trained on the block-input taps strata-poly gives a Qwen4
+  DFlash2 drafter by default (`STRATA_POLY_DF2_TAP=output` is the old tap, not what it was trained on). The drafter
+  only proposes tokens, so answers are the model's own either way. Give `--dflash2-drafter` on every setup run that
+  should keep it, as with `--drafter`; without it setup goes back to RadixArk's drafter.
 
 ## GSQ-RCO builds (--family qwen4-gsq)
 
@@ -556,7 +566,8 @@ matters most; use this where every selected block must be exact. The quality los
   tokens/s and 61.0 tokens/s. The gather's staging rows are VRAM the expert cache lends the read and gives back when it ends (CUDA, and HIP on a card with 32-lane warps; SYCL and wave64 cards keep the per-token gather).
 
 - The cut is made once, when a prompt ends: a long decode keeps the ring and cache it started with, and a conversation that
-  continues with a large new prompt maps the cache whole again first (a context that does not fit VRAM is the case above).
+  continues with a large new prompt maps the cache whole again first (a context that does not fit VRAM is the case above). If the
+  whole cache plus the prompt buffers would not fit in VRAM, it stays cut and reads on through the ring.
 - The pinned RAM rows are allocated for the whole `--max-context` at load.
 - The attention layers of the cut cache run in the CUDA graph only for steps of up to 32 rows.
 - One card: with a layer split over several cards the cut acts on the first card only.

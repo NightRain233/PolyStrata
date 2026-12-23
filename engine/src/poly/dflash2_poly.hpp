@@ -232,6 +232,15 @@ public:
     int n_slot_rings() const;
     void reset_slot(int slot);
     bool copy_slot_ring(int from_slot, int to_slot, std::string& err);
+    size_t slot_ring_bytes() const { return 0; }
+    bool save_slot_ring_host(int, void*, int32_t&, std::string& err) {
+        err = "dflash2_poly: save_slot_ring_host not implemented on Metal";
+        return false;
+    }
+    bool load_slot_ring_host(int, const void*, int32_t, std::string& err) {
+        err = "dflash2_poly: load_slot_ring_host not implemented on Metal";
+        return false;
+    }
     bool context_slot(int slot, const float* taps_dev, int64_t n, int64_t pos0, std::string& err);
     /// Copy KV ring & epoch state from `from_slot` to `to_slot` (lazily allocating `to_slot` if > 0).
     bool copy_slot(int from_slot, int to_slot, std::string& err);
@@ -324,6 +333,9 @@ public:
     int active_slot() const;
     void reset_slot(int slot);
     bool copy_slot_ring(int from_slot, int to_slot, std::string& err);
+    size_t slot_ring_bytes() const;
+    bool save_slot_ring_host(int slot, void* host_dst, int32_t& epoch_out, std::string& err);
+    bool load_slot_ring_host(int slot, const void* host_src, int32_t epoch_in, std::string& err);
     bool context_slot(int slot, const float* taps_dev, int64_t n, int64_t pos0, std::string& err);
     float* batch_taps(std::string& err);
     bool can_draft_slots(const BatchSlotItem* items, int n_items) const;
@@ -375,6 +387,15 @@ public:
     void reset_slot(int slot) { if (slot == 0) reset(); }
     bool copy_slot_ring(int, int, std::string& err) {
         err = "dflash2_poly: copy_slot_ring not implemented on this backend";
+        return false;
+    }
+    size_t slot_ring_bytes() const { return 0; }
+    bool save_slot_ring_host(int, void*, int32_t&, std::string& err) {
+        err = "dflash2_poly: save_slot_ring_host not implemented on this backend";
+        return false;
+    }
+    bool load_slot_ring_host(int, const void*, int32_t, std::string& err) {
+        err = "dflash2_poly: load_slot_ring_host not implemented on this backend";
         return false;
     }
     bool context_slot(int slot, const float* taps_dev, int64_t n, int64_t pos0, std::string& err) {

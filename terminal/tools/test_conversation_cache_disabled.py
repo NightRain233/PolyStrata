@@ -2,13 +2,15 @@
 import copy
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # runnable as tools/test_x.py from the repo root too
+TERMINAL = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(TERMINAL))   # runnable as tools/test_x.py from the repo root too
 
 from tools.conversation_cache_disabled import NAMES, SETTINGS, STATE_KEYS, common_args, state_hashes, verify
 
@@ -81,7 +83,10 @@ class DisabledCacheGateTest(unittest.TestCase):
     def test_optimized_python_still_rejects(self):
         code = ('from tools.test_conversation_cache_disabled import fixture, verify; '
                 'r=fixture(); r["arms"][1]["records"][0]["ids"]=[5]; verify(r)')
-        p = subprocess.run([sys.executable, '-O', '-c', code], capture_output=True, text=True)
+        env = dict(os.environ)
+        env['PYTHONPATH'] = os.pathsep.join(filter(None, [str(TERMINAL), env.get('PYTHONPATH')]))
+        p = subprocess.run([sys.executable, '-O', '-c', code], capture_output=True, text=True,
+                           cwd=TERMINAL, env=env)
         self.assertNotEqual(p.returncode, 0)
         self.assertIn('output differs', p.stderr)
 
@@ -95,9 +100,10 @@ class DisabledCacheGateTest(unittest.TestCase):
     def test_dry_run_does_not_load_or_create_output(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / 'absent'
-            p = subprocess.run([sys.executable, 'tools/conversation_cache_disabled.py', '--config', '/absent',
-                                '--upstream', '/absent', '--candidate', '/absent', '--output', str(out)],
-                               capture_output=True, text=True)
+            p = subprocess.run([sys.executable, str(Path(__file__).with_name('conversation_cache_disabled.py')),
+                                '--config', '/absent', '--upstream', '/absent', '--candidate', '/absent',
+                                '--output', str(out)],
+                               capture_output=True, text=True, cwd=TERMINAL)
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertFalse(out.exists())
 

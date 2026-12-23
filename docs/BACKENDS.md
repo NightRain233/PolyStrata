@@ -26,9 +26,10 @@ a second machine, a Windows laptop whose card has 8 GB.
 | Kolibri 1 | `kolibri1` | `strata-poly` | Hob-forge Q4_K_M, Q2_K and Q3_K_M, 28.6 to 47.5 GB | repeats only: there is no draft model |
 | Clover-35B-A3B-Preview | `clover_moe` | `strata-poly` | maternion Q3_K_M and Q4_K_M, IsValorum APEX-I-NanoPlus, 12.6 to 21.2 GB | repeats only: its own block guesses are off ([below](#clover-35b-a3b-preview)) |
 | Inkling 2 Mini (experimental) | `inkling2_loop` | `strata-poly` | Unsloth UD-Q4_K_XL, UD-Q3_K_XL, UD-Q2_K_XL and ISTA-DASLab GSQ-RCO IQ3_S, 9.1 to 17.6 GB | DSpark draft model, 0.4 GB ([below](#inkling-2-mini-one-card)) |
+| Qwen3-Next 80B-A3B (experimental) | `qwen3next` | `strata-poly` | lmstudio-community Q6_K, two files, 65.5 GB | repeats only: the file carries no draft block ([below](#qwen3-next-80b-a3b-one-card)) |
 
 `strata` is the first engine and runs Qwen3.8 only; nothing in it changed. `strata-poly` is the engine that reads a
-GGUF in place, and it now has nine architectures. It was called `strata-glm`, after its first model; an install
+GGUF in place, and it now has ten architectures. It was called `strata-glm`, after its first model; an install
 from then keeps its engine and moves to the new name the next time setup updates it.
 
 The CUDA [GDN prefill adapter](DETAILS.md#strata-poly-chunked-gdn-prefill) reads eligible Qwen35 prompts on the
@@ -66,6 +67,49 @@ on an RTX 4070 Laptop (8 GB). Not run yet: its image tower, its draft file, AMD 
 several requests at once, which the engine refuses for it (setup writes `"parallel": 1`).
 UD-Q2_K_XL's 1-bit (IQ1_S) experts, in six of its layers, are held in the card's expert cache like the others. Speeds
 and the comparison with llama.cpp are in [inkling.md](models/inkling.md).
+
+### Qwen3-Next 80B-A3B (one card)
+
+`python setup.py --family qwen3next` installs lmstudio-community's files, which come in three sizes. Q6_K
+(two shards, 65.5 GB) is the default and the file most of the numbers here come from. Q4_K_M (one file, 48.5 GB)
+is the size setup takes on a PC with too little RAM for the 6-bit one, and its own runs are measured below. Q8_0
+(three shards, 84.8 GB) has run on no machine yet and setup installs it only when you name it. All three are
+`general.architecture` `qwen3next`, the layout llama.cpp runs, and the engine reads the shards in place.
+
+The model has 48 layers of 2,048 hidden values: 36 of them carry the last tokens in gated-delta-net state instead
+of attention, and 12 read the whole context with 16 query heads and 2 key-value heads of 256 each. Every layer
+sends each token to 10 of 512 experts of 512, plus a shared expert of the same width, and those routed experts are
+96.8% of the file's bytes (63.4 GB of its 65.5 GB, read from the two shards' tensor tables): they stay in the file
+and the card holds what it has room for. The file carries no draft block, so an answer is guessed ahead by repeats
+only.
+
+Its file differs from the Qwen3.6 files the same engine reads in two places, both in how it is read: the delta
+net's beta and alpha come as one fused projection (`ssm_ba`), which the engine splits into the two halves
+llama.cpp's graph reads, and its value heads find their key head by groups of two rather than by the tiling
+Qwen3.6 uses. The file names no rotary sections, which for a text-only model means every rotary pair turns by the
+position. The card numbers beside the family in setup are from runs of this file on an RTX 4080 SUPER 16 GB with
+64 GB of RAM by the first port of this architecture (December 2026).
+
+The port onto today's main measured this PC (an RTX 4080 SUPER 16 GB with 61 GB of RAM, CUDA 13.2.51, December
+2026): three 256-token greedy answers at 43.1 to 43.5 tokens a second, the same 46-token prompt prefilled at 41.6
+to 44.9, and the whole model loaded in 61 to 95 seconds (median 74 over 45 runs), with the server's engine
+loading in 47.8 seconds on a warm file cache. For acceptance, the fifteen greedy prompts of the first port, run
+three times each with the experts frozen, were compared with the llama.cpp reference recorded on this PC in
+December 2026: eleven agree token for token, and the other four (the special-token prompts, where the first port
+diverged the same way) differ at the same positions. All forty-five runs match the first port's answers token for
+token.
+
+The same PC measured Q4_K_M: its routed experts are 46.8 GB at 4.84 bits a weight (77% Q4_K, 23% Q6_K promoted,
+from `strata_inspect` on the downloaded file), the card held 6,430 of the 24,576 experts where the 6-bit file held
+4,398, three 256-token greedy answers ran at 55.9 to 56.9 tokens a second, and the model loaded in 7 to 21
+seconds. Its acceptance is against llama.cpp's own greedy dumps of that same file: fourteen of the fifteen
+prompts agree token for token in all three runs, and the remaining one splits on the first token, whose two
+front-runners sit 0.26 logits apart in llama.cpp's own numbers. At this size the engine's known non-determinism
+reaches long answers: three 256-token runs differed at two positions where the 6-bit runs were byte-identical,
+which is why acceptance compares six-token runs repeated three times. The numbers setup shows for Q8_0 are
+arithmetic from its published file sizes, not a run: on this card setup's check wants about 76 GB of RAM for it
+and says its experts would be read from the SSD. Not run yet: AMD cards, a Mac, Windows, several cards at once,
+a same-day comparison with llama.cpp, and any run of Q8_0 at all.
 
 ## Install
 
@@ -133,6 +177,7 @@ straight to it. The larger models have pages of their own,
 | `clover` | Clover-35B-A3B-Preview | maternion Q3_K_M | 16.8 GB | about 20 GB |
 | | | IsValorum APEX-I-NanoPlus | 12.6 GB | about 16 GB |
 | | | maternion Q4_K_M | 21.2 GB | about 25 GB |
+| `qwen3next` | Qwen3-Next 80B-A3B | lmstudio-community Q6_K, two files | 65.5 GB | about 71 GB (needs a 16 GB+ card) |
 
 Kolibri 1's file is 29 to 48 GB, so its three numbers are the RAM beside an 8 GB card: an 8 GB card holds
 about a tenth of its 19,200 experts, reads the rest through the OS cache; a 32 GB card fits about two thirds
@@ -269,6 +314,7 @@ key, so a model the engine cannot run is listed as unavailable with the reason i
 | `lfm2moe` | `Lfm2Moe` |
 | `kolibri1` | `Kolibri1` |
 | `clover_moe` | `Qwen35` |
+| `qwen3next` | `Qwen3Next` |
 
 Within an architecture the shape comes from the file: layer counts, widths, head counts, expert counts, which
 layers have which attention, whether there is a draft block. Qwen3.6 and Ornith 1.5 are one class because their

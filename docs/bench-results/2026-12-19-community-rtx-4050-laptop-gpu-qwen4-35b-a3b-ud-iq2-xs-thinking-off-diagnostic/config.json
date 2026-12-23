@@ -1,0 +1,25 @@
+{
+  "engine_options": {
+    "--model": "Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf",
+    "--max-context": "20480",
+    "--expert-profile": "expert-profile.txt",
+    "--conversation-cache-mib": "auto",
+    "--vram-reserve-mib": "640",
+    "--conversation-cache-min-free-mib": "7168"
+  },
+  "other_engine_options": {
+    "--model": "Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf",
+    "--max-context": "20480",
+    "--conversation-cache-mib": "auto",
+    "--conversation-cache-min-free-mib": "7168"
+  },
+  "server_defaults": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "n_predict": -1
+  },
+  "total_slots": 1,
+  "context": 20480,
+  "source": "effective engine arguments of the profile"
+}

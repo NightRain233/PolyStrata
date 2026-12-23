@@ -4,7 +4,7 @@ Raw results and short reports from measurement runs, one folder per run, named b
 the PolyStrata version, hardware and method of its own day, and none is a statement about a later release. Current numbers are in the
 [docs](../README.md) and the [README](../../README.md); how to measure is in [BENCHMARK_PROTOCOL.md](../BENCHMARK_PROTOCOL.md).
 
-This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 245 folders and 3 loose files, 5098 files in all.
+This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 251 folders and 3 loose files, 5133 files in all.
 
 
 ## 2026-09
@@ -271,6 +271,12 @@ This page is built by `python tools/bench_results_index.py` (`--check` fails whe
 | [2026-12-14-rtx4060-poly14-qwen4-ud-iq4-xs-standard](2026-12-14-rtx4060-poly14-qwen4-ud-iq4-xs-standard/) | Strata standard benchmark: NVIDIA GeForce RTX 4060 | 8 |
 | [2026-12-15-community-rtx-3060-laptop-qwen4-35b-a3b-iq4-xs](2026-12-15-community-rtx-3060-laptop-qwen4-35b-a3b-iq4-xs/) | Community benchmark on NVIDIA GeForce RTX 3060 <host> GPU | 2 |
 | [2026-12-16-rtx3060-poly15-official](2026-12-16-rtx3060-poly15-official/) | Community benchmark on NVIDIA RTX 3060 12 GB | 14 |
+| [2026-12-17-community-gtx-1080-qwen4-35b-a3b-ud-q4-k-xl](2026-12-17-community-gtx-1080-qwen4-35b-a3b-ud-q4-k-xl/) | Community benchmark on NVIDIA GeForce GTX 1080 | 3 |
+| [2026-12-18-community-gtx-1070-inkling-2-mini-ud-iq2-xxs](2026-12-18-community-gtx-1070-inkling-2-mini-ud-iq2-xxs/) | Community benchmark on NVIDIA GeForce GTX 1070 | 2 |
+| [2026-12-18-community-rtx-3050-6gb-laptop-gpu-qwen4-35b-a3b-gsq-rco-iq2-s](2026-12-18-community-rtx-3050-6gb-laptop-gpu-qwen4-35b-a3b-gsq-rco-iq2-s/) | Community benchmark on NVIDIA GeForce RTX 3050 6GB Laptop GPU | 2 |
+| [2026-12-19-community-rtx-4050-laptop-gpu-qwen4-35b-a3b-ud-iq2-xs-standard-v1](2026-12-19-community-rtx-4050-laptop-gpu-qwen4-35b-a3b-ud-iq2-xs-standard-v1/) | Qwen4-35B-A3B UD-IQ2_XS — RTX 4050 Laptop | 9 |
+| [2026-12-19-community-rtx-4050-laptop-gpu-qwen4-35b-a3b-ud-iq2-xs-thinking-off-diagnostic](2026-12-19-community-rtx-4050-laptop-gpu-qwen4-35b-a3b-ud-iq2-xs-thinking-off-diagnostic/) | Qwen4-35B-A3B UD-IQ2_XS — Thinking-Off Diagnostic | 9 |
+| [2026-12-19-rtx2060-windows](2026-12-19-rtx2060-windows/) | [Benchmark] Single vs. dual RTX 2060 on Windows with Swift Qwen4 35B A3B | 10 |
 
 ## Loose files
 

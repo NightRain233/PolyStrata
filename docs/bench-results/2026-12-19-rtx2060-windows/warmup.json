@@ -1,0 +1,24 @@
+{
+  "model": "swift-qwen4-35b-a3b-ud-iq4_xs",
+  "stream": true,
+  "stream_options": {
+    "include_usage": true
+  },
+  "temperature": 0.0,
+  "top_p": 1.0,
+  "seed": 42,
+  "max_tokens": 16,
+  "chat_template_kwargs": {
+    "enable_thinking": false
+  },
+  "messages": [
+    {
+      "role": "system",
+      "content": "You are a concise health-check responder."
+    },
+    {
+      "role": "user",
+      "content": "Remember the word NOVEMBER. Reply only with NOVEMBER."
+    }
+  ]
+}
