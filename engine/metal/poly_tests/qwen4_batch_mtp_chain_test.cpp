@@ -2,6 +2,8 @@
 // for opt-in native chained multi-way MTP (STRATA_METAL_BATCH_MTP_K=2|3, STRATA_METAL_BATCH_MTP_MIN_PROB)
 // over draft_many_chain() + step_multi() + keep_step_multi().
 #include "engine.hpp"
+#include "qwen4.hpp"
+#include "strata/artifact/gguf_reader.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -29,6 +31,17 @@ struct BatchMtpChainTestAccess {
     static bool step_multi_pending(const Engine& e) {
         return !e.step_seqs_.empty() || !e.step_tok_.empty() || e.step_multi_ro_verify_ || e.step_multi_has_mtp_;
     }
+    static void seed_df2_fused_state(Qwen4& q, int64_t pos0, int n, bool ready) {
+        q.df2_fused_pos0_ = pos0;
+        q.df2_fused_n_ = n;
+        q.df2_early_pos0_ = pos0;
+        q.df2_early_n_ = n;
+        q.fused_draft_ready_ = ready;
+    }
+    static int df2_fused_n(const Qwen4& q) { return q.df2_fused_n_; }
+    static int64_t df2_fused_pos0(const Qwen4& q) { return q.df2_fused_pos0_; }
+    static int df2_early_n(const Qwen4& q) { return q.df2_early_n_; }
+    static int64_t df2_early_pos0(const Qwen4& q) { return q.df2_early_pos0_; }
 };
 
 }  // namespace strata::poly
@@ -39,6 +52,7 @@ using strata::poly::BatchMtpChainTestAccess;
 using strata::poly::BatchMtpMode;
 using strata::poly::Engine;
 using strata::poly::Options;
+using strata::poly::Qwen4;
 using strata::poly::most_likely;
 
 void require(bool ok, const std::string& msg) {
@@ -111,6 +125,27 @@ void test_env_and_pruning_unit() {
                 "prune: NaN prob treated as 0.0, hop 0 kept, hops >= 1 stopped");
     }
     std::puts("PASS env_and_pruning_unit");
+}
+
+void test_df2_abandon_clears_fused_state() {
+    Qwen4 q;
+    BatchMtpChainTestAccess::seed_df2_fused_state(q, /*pos0=*/42, /*n=*/3, /*ready=*/true);
+    require(q.fused_draft_ready(), "df2 abandon: expected seeded fused_draft_ready");
+    require(BatchMtpChainTestAccess::df2_fused_n(q) == 3, "df2 abandon: expected seeded df2_fused_n");
+    require(BatchMtpChainTestAccess::df2_fused_pos0(q) == 42, "df2 abandon: expected seeded df2_fused_pos0");
+
+    q.abandon_pending();
+    require(!q.fused_draft_ready(), "df2 abandon: fused_draft_ready must be cleared");
+    require(BatchMtpChainTestAccess::df2_fused_n(q) == 0, "df2 abandon: df2_fused_n must be reset to 0");
+    require(BatchMtpChainTestAccess::df2_fused_pos0(q) == 0, "df2 abandon: df2_fused_pos0 must be reset to 0");
+    require(BatchMtpChainTestAccess::df2_early_n(q) == 0, "df2 abandon: df2_early_n must be reset to 0");
+    require(BatchMtpChainTestAccess::df2_early_pos0(q) == 0, "df2 abandon: df2_early_pos0 must be reset to 0");
+
+    // Idempotent repeated abandon_pending().
+    q.abandon_pending();
+    require(!q.fused_draft_ready() && BatchMtpChainTestAccess::df2_fused_n(q) == 0,
+            "df2 abandon: repeated abandon_pending must stay cleared");
+    std::puts("PASS df2_abandon_clears_fused_state");
 }
 
 float max_f32_diff(const uint8_t* a, const uint8_t* b, size_t nbytes) {
@@ -543,8 +578,17 @@ void test_heterogeneous_accept_and_state_parity(const std::string& model_path) {
         eng->step_picks();
         eng->step_multi(seqs, feed, 2, drafts, n_drafts, kStride);
         require(BatchMtpChainTestAccess::step_multi_pending(*eng), "abandon: expected pending step_multi state");
+        auto* q4 = dynamic_cast<Qwen4*>(eng.get());
+        require(q4 != nullptr, "abandon: expected Qwen4 engine");
+        BatchMtpChainTestAccess::seed_df2_fused_state(*q4, /*pos0=*/eng->pos(), /*n=*/2, /*ready=*/true);
+        require(eng->fused_draft_ready() && BatchMtpChainTestAccess::df2_fused_n(*q4) == 2,
+                "abandon: expected seeded fused draft state");
         eng->abandon_pending();
         require(!BatchMtpChainTestAccess::step_multi_pending(*eng), "abandon: pending state was not cleared");
+        require(!eng->fused_draft_ready(), "abandon: live engine fused_draft_ready was not cleared");
+        require(BatchMtpChainTestAccess::df2_fused_n(*q4) == 0 && BatchMtpChainTestAccess::df2_fused_pos0(*q4) == 0 &&
+                    BatchMtpChainTestAccess::df2_early_n(*q4) == 0 && BatchMtpChainTestAccess::df2_early_pos0(*q4) == 0,
+                "abandon: live engine df2_fused/df2_early state was not cleared");
         eng->bind(1);
         const int32_t t1b = eval_prompt(*eng, p1);
         eng->bind(2);
@@ -773,6 +817,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         test_env_and_pruning_unit();
+        test_df2_abandon_clears_fused_state();
         if (argc >= 2 && argv[1] && argv[1][0]) {
             const std::string model_path = argv[1];
             test_batch_parity_k1_vs_k2_k3(model_path, 2, /*graphs=*/false);

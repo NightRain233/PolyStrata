@@ -15758,6 +15758,11 @@ void Qwen4::on_abandon_step() {
     df2_step_capture_ = false;
     df2_tap_ev_pre_recorded_ = false;
     invalidate_df2_batch_early();
+    df2_early_pos0_ = 0;
+    df2_early_n_ = 0;
+    df2_fused_pos0_ = 0;
+    df2_fused_n_ = 0;
+    clear_fused_draft();
     if (!df2_ || !metal_win_batch_df2_active()) return;
     ensure_df2_seqs();
     for (int s = 0; s < (int) df2_seqs_.size(); ++s) {
