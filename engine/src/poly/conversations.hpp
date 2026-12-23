@@ -5180,21 +5180,80 @@ private:
     }
 
     // When `base_rows` ends with unshared partially-retained `branch()` segments accumulating >= 64
-    // dead tail rows, returns the compacted prefix to re-save cleanly from the live engine.
-    bool build_compacted_rows(const std::vector<Rows>& base_rows, size_t keep, std::vector<Rows>& out) const {
+    // dead tail rows, or (when `compact_fragments` is true and the park is strictly growing) >= 4
+    // unshared contiguous tail fragments in a disjoint base-4 geometric size band within the rewrite
+    // cap, returns the compacted prefix to re-save cleanly from the live engine.
+    bool build_compacted_rows(const std::vector<Rows>& base_rows, size_t keep, std::vector<Rows>& out,
+                              int64_t end = INT64_MAX, bool compact_fragments = false,
+                              int64_t max_frag_seg = 16384, int64_t expected_origin = 0) const {
         if (e_.row_bytes() == 0 || base_rows.empty()) return false;
+        static constexpr size_t kFragMinCount = 4;
+        static constexpr int64_t kFragMaxRewrite = 49152;
+        static constexpr size_t kNumFragBands = 6;
+        static constexpr int64_t kBandHi[kNumFragBands] = {16, 64, 256, 1024, 4096, 16384};
+        const int64_t base_end = base_rows.back().first + base_rows.back().keep;
+        const int64_t new_rows = (end < INT64_MAX && end > base_end) ? (end - base_end) : 0;
+        const bool frag_ok = compact_fragments && max_frag_seg > 0 && base_end < end && new_rows < kFragMaxRewrite;
+
         const std::vector<uint8_t> will_drop = compute_eager_drop_mask(keep);
-        size_t compact_idx = base_rows.size();
+        const std::vector<uint8_t> no_drop;
+        size_t dead_idx = base_rows.size();
         int64_t dead_rows = 0;
+        bool band_open[kNumFragBands]{};
+        size_t band_cnt[kNumFragBands]{};
+        size_t band_idx[kNumFragBands]{};
+        int64_t band_rows[kNumFragBands]{};
+        bool any_band_open = false;
+        for (size_t b = 0; b < kNumFragBands; ++b) {
+            const int64_t lo = (b == 0) ? 1 : kBandHi[b - 1];
+            band_open[b] = frag_ok && lo < max_frag_seg;
+            band_idx[b] = base_rows.size();
+            any_band_open = any_band_open || band_open[b];
+        }
+
         for (size_t k = base_rows.size(); k > 0; --k) {
             const Rows& r = base_rows[k - 1];
             if (blob_shared_with_kept(r.blob.get(), keep, will_drop)) break;
             if (r.keep < r.count) {
                 dead_rows += (r.count - r.keep);
-                compact_idx = k - 1;
+                dead_idx = k - 1;
+            }
+            if (any_band_open) {
+                const bool contiguous = (k == base_rows.size()) || (r.first + r.keep == base_rows[k].first);
+                const bool origin_ok = (k > 1) || (r.first == expected_origin);
+                if (!contiguous || !origin_ok || r.keep <= 0 || r.first + r.keep > end ||
+                    blob_shared_with_kept(r.blob.get(), keep, no_drop)) {
+                    for (size_t b = 0; b < kNumFragBands; ++b) band_open[b] = false;
+                    any_band_open = false;
+                    continue;
+                }
+                any_band_open = false;
+                for (size_t b = 0; b < kNumFragBands; ++b) {
+                    if (!band_open[b]) continue;
+                    const int64_t lo = (b == 0) ? 1 : kBandHi[b - 1];
+                    const int64_t hi = std::min<int64_t>(kBandHi[b], max_frag_seg);
+                    if (r.keep < hi && band_rows[b] + r.keep + new_rows <= kFragMaxRewrite) {
+                        band_rows[b] += r.keep;
+                        if (r.keep >= lo) {
+                            ++band_cnt[b];
+                            band_idx[b] = k - 1;
+                        }
+                        any_band_open = true;
+                    } else {
+                        band_open[b] = false;
+                    }
+                }
             }
         }
-        if (dead_rows < 64 || compact_idx >= base_rows.size()) return false;
+
+        size_t compact_idx = base_rows.size();
+        if (dead_rows >= 64 && dead_idx < compact_idx) compact_idx = dead_idx;
+        if (compact_fragments) {
+            for (size_t b = 0; b < kNumFragBands; ++b) {
+                if (band_cnt[b] >= kFragMinCount && band_idx[b] < compact_idx) compact_idx = band_idx[b];
+            }
+        }
+        if (compact_idx >= base_rows.size()) return false;
         out.assign(base_rows.begin(), base_rows.begin() + (std::ptrdiff_t) compact_idx);
         return true;
     }
@@ -5541,12 +5600,17 @@ private:
             return true;
         };
 
+        const int64_t rows_origin = (s.kv_cow_id != 0 && cow2_has(s.kv_cow_id)) ? s.kv_cow_len : 0;
+        const int64_t uncompacted_from = s.rows.empty() ? rows_origin : s.rows.back().first + s.rows.back().keep;
         bool ok = false;
         if (allow_disk_fallback) {
             std::vector<Rows> compacted;
-            if (build_compacted_rows(s.rows, keep, compacted)) ok = try_ram_park(std::move(compacted));
+            if (build_compacted_rows(s.rows, keep, compacted, end,
+                                     /*compact_fragments=*/!ephemeral_guard_ && !chunked,
+                                     /*max_frag_seg=*/16384, rows_origin))
+                ok = try_ram_park(std::move(compacted));
         }
-        if (!ok && !prep_failed) ok = try_ram_park(s.rows);
+        if (!ok && (!prep_failed || uncompacted_from >= end)) ok = try_ram_park(s.rows);
         if (!ok) {
             marks_guard.restore();
             if (ephemeral_guard_) {
@@ -6192,12 +6256,18 @@ private:
                     return true;
                 };
 
+                const int64_t rows_origin = (s.kv_cow_id != 0 && cow2_has(s.kv_cow_id)) ? s.kv_cow_len : 0;
+                const int64_t uncompacted_from =
+                    aligned_rows.empty() ? rows_origin : aligned_rows.back().first + aligned_rows.back().keep;
                 bool ok = false;
                 if (!ephemeral_guard_ && allow_disk_fallback) {
                     std::vector<Rows> compacted;
-                    if (build_compacted_rows(aligned_rows, keep, compacted)) ok = try_disk_ram_park(std::move(compacted));
+                    if (build_compacted_rows(aligned_rows, keep, compacted, end,
+                                             /*compact_fragments=*/true,
+                                             /*max_frag_seg=*/kDiskBlockCells, rows_origin))
+                        ok = try_disk_ram_park(std::move(compacted));
                 }
-                if (!ok && !prep_failed) ok = try_disk_ram_park(std::move(aligned_rows));
+                if (!ok && (!prep_failed || uncompacted_from >= end)) ok = try_disk_ram_park(std::move(aligned_rows));
                 if (ok) {
                     std::vector<Checkpoint> pre_marks = marks_guard.release_saved();
                     if (pre_trim_marks && !pre_marks.empty()) *pre_trim_marks = std::move(pre_marks);

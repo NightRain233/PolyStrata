@@ -15902,6 +15902,959 @@ void drop_auto_prefix_at_cases() {
     check(!c.kept.drop_auto_prefix_at(p1, 512), "drop_auto_prefix_at: second drop is idempotent no-op");
 }
 
+void tail_fragment_lsm_compaction_cases() {
+    struct TraceFake : Fake {
+        mutable std::vector<std::pair<int64_t, int64_t>> save_ranges;
+        std::vector<std::pair<int64_t, int64_t>> load_ranges;
+
+        void save_rows(int64_t first, int64_t n, uint8_t* dst) const {
+            save_ranges.push_back({first, n});
+            Fake::save_rows(first, n, dst);
+        }
+        void load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
+            load_ranges.push_back({first, n});
+            Fake::load_rows(src, from, count, first, n);
+        }
+    };
+
+    auto poison_kv = [](Fake& e) {
+        std::fill(e.a.begin(), e.a.end(), 0xDEADull);
+        std::fill(e.b.begin(), e.b.end(), 0xBEEFull);
+    };
+
+    // 1a. Multi-turn RAM park micro-tier fragmentation bound, bounded write amplification, & bit-exact restore:
+    //     60 alternating turns (~250 tokens/turn) between room A and room B.
+    {
+        CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+        o.park_min = 256;
+        o.every = 0;
+        o.read_disk_env = false;
+        ChatT<TraceFake> c(o);
+
+        std::vector<int32_t> a = text(8100, 1024);
+        std::vector<int32_t> b = text(8101, 1024);
+        check(c.ask(a, 3) == 0, "lsm-1a: prime room A");
+        check(c.ask(b, 0) == 0, "lsm-1a: prime room B (parks room A)");
+
+        int64_t max_restore_loads = 0;
+        int64_t total_saved_rows = 0;
+        for (int turn = 1; turn <= 60; ++turn) {
+            a = a + text(8110 + turn, 250);
+            const int64_t loads_before = c.e.load_rows_calls;
+            const int64_t from = c.ask(a, 3);
+            const int64_t restore_loads = c.e.load_rows_calls - loads_before;
+            check(from > 0, "lsm-1a: room A resumed from parked RAM");
+            if (restore_loads > max_restore_loads) max_restore_loads = restore_loads;
+            c.e.save_ranges.clear();
+            check(c.ask(b, 0) == (int64_t) b.size() - 1, "lsm-1a: room B resumed (parks room A)");
+            for (const auto& sr : c.e.save_ranges) total_saved_rows += sr.second;
+        }
+        check(max_restore_loads <= 9, "lsm-1a: 60 alternating turns keep room A restore load_rows <= 9");
+        check(total_saved_rows <= 4 * 15000, "lsm-1a: total saved rows across 60 turns stays <= 4x");
+
+        // Final bit-exact verification from cold KV arrays.
+        c.kept.drop();   // drop active room B while keeping parked room A
+        poison_kv(c.e);
+        c.e.load_ranges.clear();
+        std::vector<int32_t> a_verify = a + text(8199, 16);
+        const int64_t got = c.ask(a_verify, 0);
+        check(got == (int64_t) a.size() - 4, "lsm-1a: final verify resumed at last parked checkpoint");
+        check((int64_t) c.e.load_ranges.size() <= 9, "lsm-1a: final verify load_rows <= 9");
+        check(c.e.holds(a_verify), "lsm-1a: final verify KV rows are bit-exact");
+    }
+
+    // 1b. Top-band coalescing ([4096, 16384)) and immutability of >= 16384 segments past 32K+ tokens:
+    //     12 alternating turns of 4500 tokens/turn reach 54,000 tokens.
+    {
+        CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+        o.park_min = 256;
+        o.every = 0;
+        o.read_disk_env = false;
+        ChatT<TraceFake> c(o);
+
+        std::vector<int32_t> a = text(8150, 4501);   // checkpoint at 4500 (band [4096, 16384))
+        std::vector<int32_t> b = text(8151, 1024);
+        check(c.ask(a, 0) == 0, "lsm-1b: prime room A (4500)");
+        check(c.ask(b, 0) == 0, "lsm-1b: park room A (4500)");
+
+        bool saw_top_band_coalesce = false;
+        int64_t locked_prefix_end = 0;   // first coalesced segment >= 16384; must never be rewritten again
+        for (int turn = 2; turn <= 12; ++turn) {
+            a = a + text(8150 + turn, 4500);
+            check(c.ask(a, 0) == (int64_t) (turn - 1) * 4500, "lsm-1b: room A resumed at previous checkpoint");
+            c.e.save_ranges.clear();
+            check(c.ask(b, 0) == (int64_t) b.size() - 1, "lsm-1b: room B resumed (parks room A)");
+            for (const auto& sr : c.e.save_ranges) {
+                if (locked_prefix_end > 0) {
+                    check(sr.first >= locked_prefix_end,
+                          "lsm-1b: >= 16384 segment is never rewritten on subsequent parks");
+                }
+                if (sr.second >= 18000) saw_top_band_coalesce = true;
+                if (locked_prefix_end == 0 && sr.first == 0 && sr.second >= 16384) locked_prefix_end = sr.second;
+            }
+        }
+        check(saw_top_band_coalesce, "lsm-1b: top-band coalescing triggered for >= 4 segments in [4096, 16384)");
+        check(locked_prefix_end >= 16384, "lsm-1b: coalesced a >= 16384 prefix segment");
+
+        c.kept.drop();
+        poison_kv(c.e);
+        c.e.load_ranges.clear();
+        std::vector<int32_t> a_verify = a + text(8198, 20);
+        check(c.ask(a_verify, 0) == 54000, "lsm-1b: resumed at 54000 tokens");
+        check((int64_t) c.e.load_ranges.size() <= 4,
+              "lsm-1b: 54K-token conversation restores in <= 4 load_rows segments");
+        check(c.e.holds(a_verify), "lsm-1b: 54K-token restore is bit-exact");
+    }
+
+    // 1c. Adversarial mixed-size write-amplification bounds (large prefix + many small turns):
+    //     Disjoint base-4 geometric bands must NEVER let small tail segments trigger rewriting the large prefix.
+    {
+        auto run_mixed_wa = [&](int64_t init_len, int turns, int64_t step, int64_t max_wa_num, int64_t max_loads,
+                                bool with_disk_store, int seed) {
+            std::string dir;
+            CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+            o.park_min = 256;
+            o.every = 0;
+            o.read_disk_env = false;
+#if STRATA_POLY_HAVE_DISK_STORE
+            if (with_disk_store) {
+                dir = disk_test_dir("lsm_mixed_wa");
+                o.disk_dir = dir;
+                o.disk_mib = 32;
+                o.disk_queue_mib = 16;
+                o.disk_min_tokens = 1024;
+                o.disk_space_floor_bytes = 0;
+            }
+#else
+            (void) with_disk_store;
+#endif
+            {
+                ChatT<TraceFake> c(o);
+                std::vector<int32_t> a = text(seed, (int) init_len + 1);   // checkpoint at init_len
+                std::vector<int32_t> b = text(seed + 1, 1024);
+                check(c.ask(a, 0) == 0, "lsm-1c: prime large prefix");
+                check(c.ask(b, 0) == 0, "lsm-1c: park large prefix");
+
+                int64_t total_saved = 0;
+                for (int t = 1; t <= turns; ++t) {
+                    a = a + text(seed + 10 + t, (int) step);
+                    check(c.ask(a, 0) == init_len + (int64_t) (t - 1) * step, "lsm-1c: resumed at prior turn");
+                    c.e.save_ranges.clear();
+                    check(c.ask(b, 0) == (int64_t) b.size() - 1, "lsm-1c: park room A");
+                    for (const auto& sr : c.e.save_ranges) {
+                        check(sr.first >= init_len,
+                              "lsm-1c: large prefix is never rewritten by small tail merges");
+                        total_saved += sr.second;
+                    }
+                }
+                const int64_t total_new = (int64_t) turns * step;
+                check(total_saved <= max_wa_num * total_new,
+                      "lsm-1c: write amplification stays strictly bounded by geometric bands");
+#if STRATA_POLY_HAVE_DISK_STORE
+                if (with_disk_store) check(c.kept.disk_spills() == 0, "lsm-1c: zero disk spills");
+#endif
+                c.kept.drop();
+                poison_kv(c.e);
+                c.e.load_ranges.clear();
+                std::vector<int32_t> a_verify = a + text(seed + 999, 16);
+                check(c.ask(a_verify, 0) == init_len + total_new, "lsm-1c: cold restore hit final checkpoint");
+                if (max_loads > 0) {
+                    check((int64_t) c.e.load_ranges.size() <= max_loads,
+                          "lsm-1c: cold restore segment count stays logarithmic");
+                }
+                check(c.e.holds(a_verify), "lsm-1c: cold restore bit-exact");
+            }
+#if STRATA_POLY_HAVE_DISK_STORE
+            if (!dir.empty()) {
+                std::error_code ec;
+                std::filesystem::remove_all(std::filesystem::path(dir), ec);
+            }
+#endif
+        };
+
+        run_mixed_wa(/*init_len=*/15000, /*turns=*/68, /*step=*/20, /*max_wa_num=*/6, /*max_loads=*/8,
+                     /*with_disk_store=*/false, /*seed=*/8170);
+        run_mixed_wa(/*init_len=*/12000, /*turns=*/44, /*step=*/100, /*max_wa_num=*/5, /*max_loads=*/8,
+                     /*with_disk_store=*/false, /*seed=*/8180);
+#if STRATA_POLY_HAVE_DISK_STORE
+        run_mixed_wa(/*init_len=*/3000, /*turns=*/48, /*step=*/20, /*max_wa_num=*/6, /*max_loads=*/8,
+                     /*with_disk_store=*/true, /*seed=*/8190);
+#endif
+    }
+
+    // 2. Shared prefix / branched sibling preservation:
+    //    (2a) auto-pinned prefix [0..1024), (2b) live branched sibling sharing [0..1024).
+    {
+        // 2a: auto-pinned shared prefix
+        {
+            CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+            o.park_min = 256;
+            o.every = 0;
+            o.auto_prefix_mib = 16;
+            o.auto_prefix_min = 256;
+            o.read_disk_env = false;
+            ChatT<TraceFake> c(o);
+
+            const std::vector<int32_t> sys = text(8200, 1024);
+            std::vector<int32_t> prime = sys + text(8201, 100);
+            check(c.ask(prime, 0, -1, 1024, /*auto_capture=*/true) == 0, "lsm-2a: auto-pin shared prefix");
+            check(c.kept.auto_prefix_count() == 1, "lsm-2a: shared prefix captured");
+            c.kept.drop();
+
+            std::vector<int32_t> a = sys + text(8202, 201);
+            std::vector<int32_t> b = text(8209, 1024);
+            check(c.ask(a, 0) == 1024, "lsm-2a: room A mounts auto-pinned prefix");
+            c.e.save_ranges.clear();
+            check(c.ask(b, 0) == 0, "lsm-2a: prime room B (parks room A)");
+            for (const auto& sr : c.e.save_ranges)
+                check(sr.first >= 1024, "lsm-2a: initial park keeps shared prefix [0..1024)");
+
+            bool saw_tail_coalesce = false;
+            for (int turn = 1; turn <= 10; ++turn) {
+                a = a + text(8210 + turn, 250);
+                check(c.ask(a, 0) > 1024, "lsm-2a: room A resumed");
+                c.e.save_ranges.clear();
+                check(c.ask(b, 0) == (int64_t) b.size() - 1, "lsm-2a: room B resumed (parks room A)");
+                for (const auto& sr : c.e.save_ranges) {
+                    check(sr.first >= 1024, "lsm-2a: shared auto-prefix blob is never re-saved");
+                    if (sr.first == 1024 && sr.second >= 1000) saw_tail_coalesce = true;
+                }
+            }
+            check(saw_tail_coalesce, "lsm-2a: unshared tail deltas after 1024 coalesced");
+
+            c.kept.drop();
+            poison_kv(c.e);
+            c.e.load_ranges.clear();
+            std::vector<int32_t> a_verify = a + text(8229, 16);
+            check(c.ask(a_verify, 0) == (int64_t) a.size() - 1, "lsm-2a: final restore hit end checkpoint");
+            check((int64_t) c.e.load_ranges.size() <= 5, "lsm-2a: tail coalescing bounds load_rows <= 5");
+            check(c.e.holds(a_verify), "lsm-2a: bit-exact restore");
+        }
+
+        // 2b: branched live sibling sharing [0..1024)
+        {
+            CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+            o.park_min = 256;
+            o.every = 0;
+            o.auto_prefix_mib = 0;
+            o.read_disk_env = false;
+            ChatT<TraceFake> c(o);
+
+            const std::vector<int32_t> sys = text(8230, 1024);
+            std::vector<int32_t> a = sys + text(8231, 1);   // checkpoint at 1024 -> blob0 [0..1024)
+            std::vector<int32_t> other = text(8239, 1024);
+            check(c.ask(a, 0) == 0, "lsm-2b: prime prefix blob0");
+            check(c.ask(other, 0) == 0, "lsm-2b: park blob0 [0..1024)");
+
+            // Extend room A past 1024 while retaining checkpoint at 1024 so sibling branches off blob0.
+            a = sys + text(8231, 201);
+            check(c.ask(a, 0, -1, 1024) == 1024, "lsm-2b: room A extends past 1024");
+            check(c.ask(other, 0) == (int64_t) other.size() - 1, "lsm-2b: park room A with [0..1024) + [1024..1224)");
+
+            std::vector<int32_t> sib = sys + text(8232, 300);
+            check(c.ask(sib, 0) == 1024, "lsm-2b: sibling branches from room A at 1024 sharing blob0");
+            check(c.ask(other, 0) == (int64_t) other.size() - 1, "lsm-2b: park sibling holding blob0");
+            check(c.kept.parked() == 2, "lsm-2b: both room A and sibling remain parked");
+
+            bool saw_tail_coalesce = false;
+            for (int turn = 1; turn <= 10; ++turn) {
+                a = a + text(8240 + turn, 250);
+                check(c.ask(a, 0) > 1024, "lsm-2b: room A resumed");
+                c.e.save_ranges.clear();
+                check(c.ask(other, 0) == (int64_t) other.size() - 1, "lsm-2b: park room A");
+                for (const auto& sr : c.e.save_ranges) {
+                    check(sr.first >= 1024, "lsm-2b: sibling-shared prefix blob [0..1024) is never re-saved");
+                    if (sr.first == 1024 && sr.second >= 1000) saw_tail_coalesce = true;
+                }
+            }
+            check(saw_tail_coalesce, "lsm-2b: unshared tail deltas after 1024 coalesced");
+
+            c.kept.drop();
+            poison_kv(c.e);
+            c.e.load_ranges.clear();
+            std::vector<int32_t> a_verify = a + text(8260, 16);
+            check(c.ask(a_verify, 0) == (int64_t) a.size() - 1, "lsm-2b: room A final restore");
+            check((int64_t) c.e.load_ranges.size() <= 5, "lsm-2b: room A load_rows bounded <= 5");
+            check(c.e.holds(a_verify), "lsm-2b: room A bit-exact");
+
+            c.kept.drop();
+            poison_kv(c.e);
+            std::vector<int32_t> sib_verify = sib + text(8261, 16);
+            check(c.ask(sib_verify, 0) == (int64_t) sib.size() - 1, "lsm-2b: sibling remains intact");
+            check(c.e.holds(sib_verify), "lsm-2b: sibling bit-exact");
+        }
+    }
+
+    // 3. `prefix_zero_copy` (`chunked == true`) non-thrash invariant:
+    //    8+ unshared pieces of size 256 (< 2048) must NOT be re-saved by fragment compaction.
+    {
+        CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+        o.park_min = 256;
+        o.every = 0;
+        o.read_disk_env = false;
+        o.prefix_zero_copy = true;
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_min = 256;
+        o.auto_prefix_piece_bytes = 256u * 16u;   // 256 rows/piece (< 2048)
+        ChatT<TraceFake> c(o);
+
+        std::vector<int32_t> a = text(8300, 2049);   // checkpoint at 2048 -> 8 unshared 256-row pieces
+        std::vector<int32_t> b = text(8301, 1024);
+        check(c.ask(a, 0) == 0, "lsm-3: prime room A (8 pieces)");
+        c.e.save_ranges.clear();
+        check(c.ask(b, 0) == 0, "lsm-3: park room A (chunked into 8 pieces)");
+        check(c.e.save_ranges.size() == 8, "lsm-3: initial chunked park emitted 8 piece-aligned blobs");
+
+        int64_t prev_end = 2048;
+        for (int turn = 1; turn <= 5; ++turn) {
+            a = a + text(8310 + turn, 256);
+            const int64_t new_end = prev_end + 256;
+            check(c.ask(a, 0) == prev_end, "lsm-3: room A resumed at prev_end");
+            c.e.save_ranges.clear();
+            check(c.ask(b, 0) == (int64_t) b.size() - 1, "lsm-3: park room A (chunked)");
+            int64_t saved_total = 0;
+            for (const auto& sr : c.e.save_ranges) {
+                check(sr.first >= prev_end, "lsm-3: chunked park never re-saves earlier pieces");
+                saved_total += sr.second;
+            }
+            check(saved_total == new_end - prev_end, "lsm-3: chunked park saves only the new tail delta");
+            prev_end = new_end;
+        }
+
+        c.kept.drop();
+        poison_kv(c.e);
+        c.e.load_ranges.clear();
+        std::vector<int32_t> a_verify = a + text(8399, 16);
+        check(c.ask(a_verify, 0) == prev_end, "lsm-3: chunked room A restored at prev_end");
+        check(c.e.load_ranges.size() == 13, "lsm-3: all 13 piece-aligned chunks preserved without coalescing");
+        check(c.e.holds(a_verify), "lsm-3: chunked room A bit-exact");
+    }
+
+#if STRATA_POLY_HAVE_DISK_STORE
+    // 4. `disk_conv_enabled` sub-`kDiskBlockCells` (4096) tail coalescing:
+    //    26 alternating turns of 500 tokens/turn crossing 4096 and 8192 boundaries and verifying
+    //    aligned 4096-cell blocks are never rewritten even through subsequent tail compactions.
+    {
+        const std::string dir = disk_test_dir("lsm_tail_compact");
+        {
+            CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+            o.park_min = 256;
+            o.every = 0;
+            o.read_disk_env = false;
+            o.disk_dir = dir;
+            o.disk_mib = 32;
+            o.disk_queue_mib = 16;
+            o.disk_min_tokens = 1024;
+            o.disk_space_floor_bytes = 0;
+            ChatT<TraceFake> c(o);
+            check(c.kept.disk_enabled(), "lsm-4: disk store enabled");
+
+            std::vector<int32_t> a = text(8400, 501);   // checkpoint at 500
+            std::vector<int32_t> b = text(8401, 1024);
+            check(c.ask(a, 0) == 0, "lsm-4: prime room A (500)");
+            check(c.ask(b, 0) == 0, "lsm-4: park room A (500)");
+
+            bool saw_block0 = false;
+            bool saw_block1 = false;
+            for (int turn = 2; turn <= 26; ++turn) {
+                a = a + text(8410 + turn, 500);
+                check(c.ask(a, 0) == (int64_t) (turn - 1) * 500, "lsm-4: room A resumed");
+                c.e.save_ranges.clear();
+                check(c.ask(b, 0) == (int64_t) b.size() - 1, "lsm-4: park room A in RAM with disk tier");
+                for (const auto& sr : c.e.save_ranges) {
+                    if (saw_block0) check(sr.first >= 4096, "lsm-4: aligned block [0..4096) is never rewritten");
+                    if (saw_block1) check(sr.first >= 8192, "lsm-4: aligned block [4096..8192) is never rewritten");
+                    if (sr.first == 0 && sr.second == 4096) saw_block0 = true;
+                    if (sr.first == 4096 && sr.second == 4096) saw_block1 = true;
+                }
+            }
+            check(saw_block0 && saw_block1, "lsm-4: coalescing emitted aligned 4096-cell blocks [0..4096) and [4096..8192)");
+            check(c.kept.disk_spills() == 0, "lsm-4: zero disk spills with ample RAM budget");
+
+            c.kept.drop();
+            poison_kv(c.e);
+            c.e.load_ranges.clear();
+            std::vector<int32_t> a_verify = a + text(8499, 16);
+            check(c.ask(a_verify, 0) == 13000, "lsm-4: resumed at 13000 tokens");
+            check((int64_t) c.e.load_ranges.size() <= 6, "lsm-4: sub-4096 tail coalescing keeps load_rows <= 6");
+            check(c.e.holds(a_verify), "lsm-4: bit-exact restore");
+        }
+        std::error_code ec;
+        std::filesystem::remove_all(std::filesystem::path(dir), ec);
+    }
+#endif
+
+    // 5. Tight RAM budget / rollback fallback:
+    //    When admission rejects the compaction rewrite but accepts the incremental delta, rollback leaves
+    //    existing `s.rows` intact, incremental park succeeds, and KV rows restore bit-exactly.
+    {
+        auto run_rollback_fallback = [&](bool with_disk_store) {
+            std::string dir;
+            size_t admit_cap = SIZE_MAX;
+            size_t rejected_rewrite_count = 0;
+            CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+            o.park_min = 256;
+            o.every = 0;
+            o.read_disk_env = false;
+            o.admit = [&](size_t extra) {
+                if (extra > admit_cap) {
+                    ++rejected_rewrite_count;
+                    return false;
+                }
+                return true;
+            };
+#if STRATA_POLY_HAVE_DISK_STORE
+            if (with_disk_store) {
+                dir = disk_test_dir("lsm_rollback_fallback");
+                o.disk_dir = dir;
+                o.disk_mib = 32;
+                o.disk_queue_mib = 16;
+                o.disk_min_tokens = 1024;
+                o.disk_space_floor_bytes = 0;
+            }
+#else
+            (void) with_disk_store;
+#endif
+            {
+                ChatT<TraceFake> c(o);
+                std::vector<int32_t> a = text(8500, 501);
+                std::vector<int32_t> b = text(8501, 1024);
+                check(c.ask(a, 0) == 0, "lsm-5: prime room A");
+                check(c.ask(b, 0) == 0, "lsm-5: park room A seg 1");
+
+                // Accumulate 4 tail segments [0..500), [500..1000), [1000..1500), [1500..2000).
+                for (int turn = 2; turn <= 4; ++turn) {
+                    a = a + text(8510 + turn, 500);
+                    check(c.ask(a, 0) == (int64_t) (turn - 1) * 500, "lsm-5: room A resumed");
+                    check(c.ask(b, 0) == (int64_t) b.size() - 1, "lsm-5: park room A incremental seg");
+                }
+
+                // Cap admission to <= 600 rows: compaction rewrite (>= 2500 rows) is rejected,
+                // while incremental 500-row park succeeds after rollback restores `s.rows`.
+                admit_cap = 600u * c.e.row_bytes();
+                for (int turn = 5; turn <= 6; ++turn) {
+                    a = a + text(8510 + turn, 500);
+                    check(c.ask(a, 0) == (int64_t) (turn - 1) * 500, "lsm-5: room A resumed under tight cap");
+                    c.e.save_ranges.clear();
+                    const size_t rej_before = rejected_rewrite_count;
+                    check(c.ask(b, 0) == (int64_t) b.size() - 1, "lsm-5: fallback incremental park succeeded");
+                    check(rejected_rewrite_count > rej_before, "lsm-5: compaction rewrite attempted and rejected");
+                    check(c.e.save_ranges.size() == 1 &&
+                          c.e.save_ranges[0].first == (int64_t) (turn - 1) * 500 &&
+                          c.e.save_ranges[0].second == 500,
+                          "lsm-5: rollback left prior rows intact and saved only incremental 500-row delta");
+                }
+
+                // Verify all 6 uncompacted segments restore bit-exactly.
+                c.kept.drop();
+                poison_kv(c.e);
+                c.e.load_ranges.clear();
+                std::vector<int32_t> a_mid = a + text(8580, 500);
+                check(c.ask(a_mid, 0) == 3000, "lsm-5: restored all 6 fallback segments");
+                check(c.e.load_ranges.size() == 6, "lsm-5: rollback preserved all 6 original segments");
+                check(c.e.holds(a_mid), "lsm-5: fallback restore is bit-exact");
+
+                // Lifting admission cap allows compaction to coalesce all 6 segments + new delta cleanly.
+                // (`b` was dropped above to verify cold restore of `a_mid`, so `b` reads from 0 while parking `a_mid`.)
+                admit_cap = SIZE_MAX;
+                c.e.save_ranges.clear();
+                check(c.ask(b, 0) == 0, "lsm-5: compaction succeeds once cap lifted");
+                check(c.e.save_ranges.size() == 1 && c.e.save_ranges[0].first == 0 &&
+                      c.e.save_ranges[0].second == 3500,
+                      "lsm-5: coalesced all 3500 rows into one segment after cap lifted");
+
+                c.kept.drop();
+                poison_kv(c.e);
+                c.e.load_ranges.clear();
+                std::vector<int32_t> a_final = a_mid + text(8581, 16);
+                check(c.ask(a_final, 0) == 3500, "lsm-5: final restore after recovery");
+                check(c.e.load_ranges.size() == 1, "lsm-5: single coalesced segment loaded");
+                check(c.e.holds(a_final), "lsm-5: final restore bit-exact");
+            }
+#if STRATA_POLY_HAVE_DISK_STORE
+            if (!dir.empty()) {
+                std::error_code ec;
+                std::filesystem::remove_all(std::filesystem::path(dir), ec);
+            }
+#endif
+        };
+
+        run_rollback_fallback(/*with_disk_store=*/false);
+#if STRATA_POLY_HAVE_DISK_STORE
+        run_rollback_fallback(/*with_disk_store=*/true);
+#endif
+    }
+
+    // 6. `kv_cow_len > 0` origin preservation:
+    //    Attach a CoW prefix of length 512, accumulate 5 small unshared tail segments after 512, and
+    //    verify compaction re-saves starting at 512 (NOT row 0) and restores bit-exact KV rows.
+    {
+        struct KvCowState {
+            struct Slab {
+                int64_t len = 0;
+                int refs = 0;
+                std::vector<uint64_t> sa;
+                std::vector<uint64_t> sb;
+            };
+            std::unordered_map<uint64_t, Slab> slabs;
+            std::vector<std::pair<int64_t, int64_t>> save_ranges;
+            std::vector<std::pair<int64_t, int64_t>> load_ranges;
+            uint64_t next_id = 1;
+        };
+
+        struct TraceKvCowFake : Fake {
+            KvCowState* st = nullptr;
+            uint64_t bound_id = 0;
+            int64_t bound_len = 0;
+
+            void reset() {
+                Fake::reset();
+                bound_id = 0;
+                bound_len = 0;
+            }
+            void save_rows(int64_t first, int64_t n, uint8_t* dst) const {
+                if (st) st->save_ranges.push_back({first, n});
+                Fake::save_rows(first, n, dst);
+            }
+            void load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
+                if (st) st->load_ranges.push_back({first, n});
+                Fake::load_rows(src, from, count, first, n);
+            }
+            bool supports_kv_cow_prefix() const { return true; }
+            int64_t kv_cow_idx_block() const { return 4; }
+            int64_t kv_cow_min_len() const { return 64; }
+            uint64_t capture_kv_cow_prefix(int64_t len, int64_t tail_end, uint8_t* tail_dst) {
+                if (!st || len <= 0 || tail_end < len) return 0;
+                if (tail_dst && tail_end > len) save_rows(len, tail_end - len, tail_dst);
+                const uint64_t id = st->next_id++;
+                KvCowState::Slab sl;
+                sl.len = len;
+                sl.refs = 1;
+                sl.sa.assign(a.begin(), a.begin() + static_cast<std::ptrdiff_t>(len));
+                sl.sb.assign(b.begin(), b.begin() + static_cast<std::ptrdiff_t>(len));
+                st->slabs.emplace(id, std::move(sl));
+                bound_id = id;
+                bound_len = len;
+                at = len;
+                return id;
+            }
+            bool mount_kv_cow_prefix(uint64_t id, int64_t len) {
+                if (!st) return false;
+                const auto it = st->slabs.find(id);
+                if (it == st->slabs.end() || len <= 0 || len > it->second.len) return false;
+                std::copy_n(it->second.sa.begin(), len, a.begin());
+                std::copy_n(it->second.sb.begin(), len, b.begin());
+                bound_id = id;
+                bound_len = len;
+                return true;
+            }
+            bool has_kv_cow_prefix(uint64_t id) const {
+                if (!st) return false;
+                const auto it = st->slabs.find(id);
+                return it != st->slabs.end() && it->second.refs > 0;
+            }
+            size_t kv_cow_prefix_bytes(uint64_t id) const {
+                if (!st) return 0;
+                const auto it = st->slabs.find(id);
+                return it != st->slabs.end() ? static_cast<size_t>(it->second.len) * row_bytes() : 0;
+            }
+            bool retain_kv_cow_prefix(uint64_t id) noexcept {
+                if (!st) return false;
+                const auto it = st->slabs.find(id);
+                if (it == st->slabs.end() || it->second.refs <= 0) return false;
+                ++it->second.refs;
+                return true;
+            }
+            void release_kv_cow_prefix(uint64_t id) noexcept {
+                if (!st) return;
+                const auto it = st->slabs.find(id);
+                if (it == st->slabs.end()) return;
+                if (--it->second.refs <= 0) st->slabs.erase(it);
+            }
+            uint64_t kv_cow_bound_id() const noexcept { return bound_id; }
+            int64_t kv_cow_bound_len() const noexcept { return bound_len; }
+        };
+
+        auto run_cow_origin = [&](bool with_disk_store) {
+            std::string dir;
+            KvCowState st;
+            CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+            o.park_min = 64;
+            o.every = 0;
+            o.read_disk_env = false;
+#if STRATA_POLY_HAVE_DISK_STORE
+            if (with_disk_store) {
+                dir = disk_test_dir("lsm_cow_origin");
+                o.disk_dir = dir;
+                o.disk_mib = 32;
+                o.disk_queue_mib = 16;
+                o.disk_min_tokens = 1024;
+                o.disk_space_floor_bytes = 0;
+            }
+#else
+            (void) with_disk_store;
+#endif
+            {
+                ChatT<TraceKvCowFake> c(o);
+                c.e.st = &st;
+                const int64_t cow_len = 512;
+                const std::vector<int32_t> shared = text(8600, cow_len);
+                std::vector<int32_t> p1 = shared + text(8601, 200);
+                std::vector<int32_t> a = shared + text(8602, 201);   // checkpoint at 712 (200 rows after cow_len)
+                std::vector<int32_t> b = text(8650, 300);
+
+                check(c.ask(p1, 0, cow_len, cow_len) == 0, "lsm-6: prime p1");
+                check(c.ask(a, 0, cow_len, cow_len) == cow_len, "lsm-6: branch room A via kv_cow (len=512)");
+                check(c.e.kv_cow_bound_id() != 0 && c.e.kv_cow_bound_len() == cow_len,
+                      "lsm-6: room A bound to kv_cow prefix");
+
+                st.save_ranges.clear();
+                check(c.ask(b, 0) == 0, "lsm-6: park room A seg 1 after cow_len");
+                check(st.save_ranges.size() == 1 && st.save_ranges[0].first == cow_len &&
+                      st.save_ranges[0].second == 200,
+                      "lsm-6: first tail segment saved starting at cow_len=512");
+
+                bool saw_cow_coalesce = false;
+                for (int turn = 2; turn <= 6; ++turn) {
+                    a = a + text(8610 + turn, 200);
+                    check(c.ask(a, 0) == cow_len + (int64_t) (turn - 1) * 200, "lsm-6: room A resumed");
+                    st.save_ranges.clear();
+                    check(c.ask(b, 0) == (int64_t) b.size() - 1, "lsm-6: park room A");
+                    for (const auto& sr : st.save_ranges) {
+                        check(sr.first >= cow_len, "lsm-6: compaction never re-saves rows below kv_cow_len");
+                        if (sr.first == cow_len && sr.second >= 1000) saw_cow_coalesce = true;
+                    }
+                }
+                check(saw_cow_coalesce, "lsm-6: tail segments coalesced starting at kv_cow_len=512 (not 0)");
+
+                c.kept.drop();
+                poison_kv(c.e);
+                st.load_ranges.clear();
+                std::vector<int32_t> a_verify = a + text(8699, 16);
+                check(c.ask(a_verify, 0) == cow_len + 6 * 200, "lsm-6: restored room A after CoW compaction");
+                check(!st.load_ranges.empty() && st.load_ranges.size() <= 2,
+                      "lsm-6: CoW tail coalescing bounds load_rows <= 2");
+                for (const auto& lr : st.load_ranges)
+                    check(lr.first >= cow_len, "lsm-6: load_rows skips [0..kv_cow_len) mounted from CoW slab");
+                check(c.e.holds(a_verify), "lsm-6: CoW + coalesced tail restore is bit-exact");
+            }
+            check(st.slabs.empty(), "lsm-6: CoW slab refcounts balanced to 0");
+#if STRATA_POLY_HAVE_DISK_STORE
+            if (!dir.empty()) {
+                std::error_code ec;
+                std::filesystem::remove_all(std::filesystem::path(dir), ec);
+            }
+#endif
+        };
+
+        run_cow_origin(/*with_disk_store=*/false);
+#if STRATA_POLY_HAVE_DISK_STORE
+        run_cow_origin(/*with_disk_store=*/true);
+#endif
+    }
+
+    // 7. `prepare_save_rows() == false` at `base_end == end`:
+    //    Neither a 4-fragment conversation nor a `dead_rows >= 64` branched conversation may be dropped
+    //    when `prepare_save_rows()` fails on a zero-growth re-park (both non-disk and disk-enabled paths).
+    {
+        struct PrepTraceFake : TraceFake {
+            bool allow_prepare = true;
+            mutable int64_t prepare_calls = 0;
+            bool prepare_save_rows(int64_t) const {
+                ++prepare_calls;
+                return allow_prepare;
+            }
+        };
+        static_assert(strata::poly::detail::HasPrepareSaveRows<PrepTraceFake>::value,
+                      "PrepTraceFake must satisfy HasPrepareSaveRows");
+
+        auto run_prep_fail_zero_growth = [&](bool with_disk_store) {
+            std::string dir;
+            CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+            o.park_min = 256;
+            o.every = 0;
+            o.read_disk_env = false;
+#if STRATA_POLY_HAVE_DISK_STORE
+            if (with_disk_store) {
+                dir = disk_test_dir("lsm_prep_zero_growth");
+                o.disk_dir = dir;
+                o.disk_mib = 32;
+                o.disk_queue_mib = 16;
+                o.disk_min_tokens = 1024;
+                o.disk_space_floor_bytes = 0;
+            }
+#else
+            (void) with_disk_store;
+#endif
+            // 7a: 4-fragment conversation at base_end == end -> frag_ok is false, zero prepare/save DMA.
+            {
+                ChatT<PrepTraceFake> c(o);
+                std::vector<int32_t> a = text(8700, 501);
+                std::vector<int32_t> b = text(8701, 1024);
+                check(c.ask(a, 0) == 0, "lsm-7a: prime room A");
+                check(c.ask(b, 0) == 0, "lsm-7a: park room A seg 1");
+                for (int turn = 2; turn <= 4; ++turn) {
+                    a = a + text(8710 + turn, 500);
+                    check(c.ask(a, 0) == (int64_t) (turn - 1) * 500, "lsm-7a: room A resumed");
+                    check(c.ask(b, 0) == (int64_t) b.size() - 1, "lsm-7a: park room A seg");
+                }
+                // Re-enter room A with identical tokens so base_end == end == 2000.
+                check(c.ask(a, 0) == 2000, "lsm-7a: zero-growth resume at 2000");
+
+                c.e.allow_prepare = false;
+                c.e.prepare_calls = 0;
+                c.e.save_ranges.clear();
+                check(c.ask(b, 0) == (int64_t) b.size() - 1, "lsm-7a: zero-growth re-park with prepare disabled");
+                check(c.e.prepare_calls == 0, "lsm-7a: zero-growth re-park skipped optional fragment compaction DMA");
+                check(c.e.save_ranges.empty(), "lsm-7a: zero-growth re-park performed zero save_rows calls");
+                check(c.kept.max_reach(a) == 2000, "lsm-7a: conversation remained parked in RAM");
+
+                c.e.allow_prepare = true;
+                c.kept.drop();
+                poison_kv(c.e);
+                std::vector<int32_t> a_verify = a + text(8720, 16);
+                check(c.ask(a_verify, 0) == 2000, "lsm-7a: cold restore hit 2000");
+                check(c.e.holds(a_verify), "lsm-7a: cold restore bit-exact");
+            }
+
+            // 7b: `dead_rows >= 64` branched conversation at base_end == end -> compaction tries and fails
+            //     `prepare_save_rows()`, uncompacted fallback still succeeds with zero DMA.
+            {
+                CacheOptions o2 = o;
+                o2.park_slots = 2;
+                o2.radix_prefix = true;
+                ChatT<PrepTraceFake> c(o2);
+                const std::vector<int32_t> shared = text(8730, 2000);
+                std::vector<int32_t> p = shared + text(8731, 120);        // end = 2119, extra mark at 2000
+                std::vector<int32_t> a1 = shared + text(8732, 200);       // branches at 2000 -> 119 dead rows in B0
+                std::vector<int32_t> other = text(8733, 1024);
+                std::vector<int32_t> evictor = text(8734, 1024);
+
+                check(c.ask(p, 0, -1, -1, false, {2000}) == 0, "lsm-7b: prime parent p (2119)");
+                check(c.ask(other, 0) == 0, "lsm-7b: park parent p");
+                check(c.ask(a1, 0) == 2000, "lsm-7b: branch a1 from p at 2000 (119 dead rows)");
+                // Park a1 while p still shares B0 (so B0 is NOT compacted yet), evicting oldest slot `other`.
+                check(c.ask(evictor, 0) == 0, "lsm-7b: park a1 while p still alive");
+                // Re-entering a1 parks evictor into the 2-slot cache, LRU-evicting oldest slot `p` so B0 becomes unshared.
+                check(c.ask(a1, 0) == 2199, "lsm-7b: re-enter a1 at 2199 (base_end == end)");
+                check(c.kept.max_reach(p) == 2000, "lsm-7b: parent p evicted, B0 is now unshared with 119 dead rows");
+
+                c.e.allow_prepare = false;
+                c.e.prepare_calls = 0;
+                c.e.save_ranges.clear();
+                check(c.ask(evictor, 0) == (int64_t) evictor.size() - 1,
+                      "lsm-7b: zero-growth re-park with dead_rows >= 64 and prepare disabled");
+                check(c.e.prepare_calls == 1, "lsm-7b: dead-row compaction attempted prepare_save_rows once");
+                check(c.e.save_ranges.empty(), "lsm-7b: fallback zero-DMA uncompacted park made zero save_rows calls");
+                check(c.kept.max_reach(a1) == 2199, "lsm-7b: already-saved conversation was NOT dropped");
+
+                c.e.allow_prepare = true;
+                c.kept.drop();
+                poison_kv(c.e);
+                std::vector<int32_t> a1_verify = a1 + text(8739, 16);
+                check(c.ask(a1_verify, 0) == 2199, "lsm-7b: cold restore hit 2199");
+                check(c.e.holds(a1_verify), "lsm-7b: cold restore bit-exact");
+            }
+#if STRATA_POLY_HAVE_DISK_STORE
+            if (!dir.empty()) {
+                std::error_code ec;
+                std::filesystem::remove_all(std::filesystem::path(dir), ec);
+            }
+#endif
+        };
+
+        run_prep_fail_zero_growth(/*with_disk_store=*/false);
+#if STRATA_POLY_HAVE_DISK_STORE
+        run_prep_fail_zero_growth(/*with_disk_store=*/true);
+#endif
+    }
+
+    // 8. Rescued Tier-1 fallback preservation under tight `park_mib = 11 MiB` (`row_bytes = 1024`) with a
+    //    `will_drop` slot (`A_5500`) sharing 4 tail segments `[1500..5500)` and `S_old` sharing `[0..1500)`:
+    //    Optional fragment compaction must not rewrite blobs still live in `A_5500` during `fit()`,
+    //    avoiding double-counting that would evict the older rescued Tier-1 fallback `S_old`.
+    {
+        struct Big1KTraceFake : TraceFake {
+            size_t row_bytes() const { return 1024; }
+            void save_rows(int64_t first, int64_t n, uint8_t* dst) const {
+                save_ranges.push_back({first, n});
+                ++save_rows_calls;
+                for (int64_t i = 0; i < n; ++i) {
+                    uint8_t* p = dst + (size_t) i * 1024;
+                    std::memset(p, 0, 1024);
+                    std::memcpy(p, &a[(size_t) (first + i)], 8);
+                    std::memcpy(p + 8, &b[(size_t) (first + i)], 8);
+                }
+            }
+            void load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
+                (void) count;
+                load_ranges.push_back({first, n});
+                ++load_rows_calls;
+                for (int64_t i = 0; i < n; ++i) {
+                    const uint8_t* p = src + (size_t) (first - from + i) * 1024;
+                    std::memcpy(&a[(size_t) (first + i)], p, 8);
+                    std::memcpy(&b[(size_t) (first + i)], p + 8, 8);
+                }
+            }
+        };
+
+        CacheOptions o = options(/*park_mib=*/11, /*slots=*/6);   // 11 MiB = 11,264 KiB at 1 KiB/row
+        o.checkpoints = 2;
+        o.park_checkpoints = 0;
+        o.every = 0;
+        o.park_min = 256;
+        o.auto_prefix_mib = 1;   // allow prefix_at() to record last_prefix=1500 without auto-capturing
+        o.read_disk_env = false;
+        ChatT<Big1KTraceFake> c(o);
+
+        const std::vector<int32_t> sys = text(8810, 1500);
+        std::vector<int32_t> s_old = sys + text(8811, 1);    // checkpoint at 1500, last_prefix = 1500 (1500 KiB)
+        std::vector<int32_t> b = text(8800, 4501);           // checkpoint at 4500 (4500 KiB)
+
+        check(c.ask(s_old, 0, -1, 1500) == 0, "lsm-8: prime S_old (1500 KiB, last_prefix=1500)");
+        const uint64_t lin_a = c.kept.current_lineage();
+        check(c.ask(b, 0) == 0, "lsm-8: prime Room B (4500 KiB, parks S_old)");
+        c.kept.leave();   // park Room B too (slots: S_old=1500 KiB, Room B=4500 KiB)
+
+        // Create A_2500 via adopt() inheriting B0 [0..1500) and dropping mark 1500 (so Pass B2 rescues S_old).
+        std::vector<int32_t> a = sys + text(8812, 999);
+        c.e.reset();
+        c.e.eval(a.data(), (int64_t) a.size());
+        c.kept.adopt(a, lin_a);
+        const int32_t t1 = 910001, t2 = 910002;
+        c.kept.before(2499, true);
+        c.e.eval(&t1, 1);
+        c.kept.read(&t1, 1);
+        a.push_back(t1);
+        c.kept.before(2500, true);
+        c.e.eval(&t2, 1);
+        c.kept.read(&t2, 1);
+        a.push_back(t2);
+        check(c.e.holds(a), "lsm-8: engine holds A_2500");
+        check(c.ask(b, 0) == 4500, "lsm-8: park A_2500 (B0 shared with S_old, B1=[1500..2500))");
+        check(c.kept.max_reach(sys + text(8899, 20)) == 1500, "lsm-8: S_old rescued after A_2500 park");
+
+        // Accumulate 3 more 1000-row tail segments so A_5500 holds B0 + 4 tail segments B1..B4 [1500..5500).
+        for (int turn = 2; turn <= 4; ++turn) {
+            a = a + text(8812 + turn, 1000);
+            check(c.ask(a, 0) == 1500 + (int64_t) (turn - 1) * 1000, "lsm-8: room A resumed");
+            check(c.ask(b, 0) == 4500, "lsm-8: park room A incremental tail segment");
+        }
+        check(c.kept.max_reach(sys + text(8899, 20)) == 1500, "lsm-8: S_old intact before A_6500 adopt");
+        c.kept.leave();   // park Room B -> RAM holds S_old (1500) + A_5500 (B0+4000) + Room B (4500) = 10,000 KiB
+
+        // Extend A_5500 via adopt() to A_6500 (marks {5500, 6500}) while A_5500 (marks {4500, 5500}) is still
+        // live in `slots_` as a Tier-1 `will_drop` slot and older S_old is a rescued Tier-1 fallback.
+        std::vector<int32_t> a6500(a.begin(), a.begin() + 5500);
+        a6500 = a6500 + text(8819, 1000);
+        c.e.reset();
+        c.e.eval(a6500.data(), (int64_t) a6500.size());
+        c.kept.adopt(a6500, lin_a);
+        const int32_t t3 = 910003;
+        c.kept.before(6500, true);
+        c.e.eval(&t3, 1);
+        c.kept.read(&t3, 1);
+        a6500.push_back(t3);
+        check(c.e.holds(a6500), "lsm-8: engine holds A_6500");
+
+        // Park A_6500 while keeping Room B (4500 KiB): incremental park needs 1000 KiB (11,000 <= 11,264 KiB)
+        // and evicts ZERO slots; double-counting compaction rewrite (5000 KiB) would have evicted S_old!
+        c.e.save_ranges.clear();
+        check(c.ask(b, 0) == 4500, "lsm-8: park A_6500 keeping Room B");
+        check(c.e.save_ranges.size() == 1 && c.e.save_ranges[0].first == 5500 && c.e.save_ranges[0].second == 1000,
+              "lsm-8: skipped fragment compaction on blobs still live in will_drop slot A_5500");
+        check(c.kept.max_reach(sys + text(8899, 20)) == 1500,
+              "lsm-8: rescued Tier-1 fallback S_old survived tight 11 MiB park");
+        check(c.kept.max_reach(a6500) == 6500, "lsm-8: A_6500 parked cleanly");
+
+        // Drop Room B, verify bit-exact restore of A_6500, and verify next growing park (now that A_5500
+        // was eagerly dropped) coalesces unshared tail [1500..) cleanly while keeping S_old intact.
+        c.kept.drop();
+        poison_kv(c.e);
+        std::vector<int32_t> a_next = a6500 + text(8897, 200);
+        check(c.ask(a_next, 0) == 6500, "lsm-8: A_6500 cold restore hit 6500");
+        check(c.e.holds(a_next), "lsm-8: A_6500 cold restore bit-exact");
+
+        c.e.save_ranges.clear();
+        c.kept.leave();
+        check(c.e.save_ranges.size() == 1 && c.e.save_ranges[0].first == 1500 && c.e.save_ranges[0].second == 5200,
+              "lsm-8: unshared tail [1500..6700) coalesced once A_5500 was dropped, preserving S_old B0");
+
+        poison_kv(c.e);
+        std::vector<int32_t> s_old_verify = sys + text(8898, 20);
+        check(c.ask(s_old_verify, 0) == 1500, "lsm-8: S_old cold restore hit 1500");
+        check(c.e.holds(s_old_verify), "lsm-8: S_old cold restore bit-exact");
+    }
+
+    // 9. `ephemeral_guard_` (`resume(..., /*ephemeral=*/true)`) on a 4+ fragment growing conversation:
+    //    Parking under ephemeral_guard_ must NOT trigger fragment compaction rewrites and must keep the
+    //    conversation intact and bit-exact (both non-disk and disk-enabled paths).
+    {
+        auto run_ephemeral_guard = [&](bool with_disk_store) {
+            std::string dir;
+            CacheOptions o = options(/*park_mib=*/64, /*slots=*/4);
+            o.park_min = 256;
+            o.every = 0;
+            o.read_disk_env = false;
+#if STRATA_POLY_HAVE_DISK_STORE
+            if (with_disk_store) {
+                dir = disk_test_dir("lsm_ephemeral_guard");
+                o.disk_dir = dir;
+                o.disk_mib = 32;
+                o.disk_queue_mib = 16;
+                o.disk_min_tokens = 1024;
+                o.disk_space_floor_bytes = 0;
+            }
+#else
+            (void) with_disk_store;
+#endif
+            {
+                ChatT<TraceFake> c(o);
+                std::vector<int32_t> a = text(8900, 501);
+                std::vector<int32_t> b = text(8901, 1024);
+                check(c.ask(a, 0) == 0, "lsm-9: prime room A");
+                check(c.ask(b, 0) == 0, "lsm-9: park room A seg 1");
+                for (int turn = 2; turn <= 4; ++turn) {
+                    a = a + text(8910 + turn, 500);
+                    check(c.ask(a, 0) == (int64_t) (turn - 1) * 500, "lsm-9: room A resumed");
+                    check(c.ask(b, 0) == (int64_t) b.size() - 1, "lsm-9: park room A seg");
+                }
+                // Advance room A to 2500 tokens (4 parked segments [0..2000) + 500 new rows ready to park).
+                a = a + text(8920, 500);
+                check(c.ask(a, 0) == 2000, "lsm-9: room A active at 2500 with 4 prior segments");
+
+                // Ephemeral probe parks room A under ephemeral_guard_ == true: must NOT compact!
+                const std::vector<int32_t> probe = text(8950, 300);
+                c.e.save_ranges.clear();
+                check(c.kept.resume(probe, /*allow_exact=*/false, /*ephemeral=*/true) == 0,
+                      "lsm-9: ephemeral probe parked room A");
+                check(c.e.save_ranges.size() == 1 && c.e.save_ranges[0].first == 2000 &&
+                      c.e.save_ranges[0].second == 500,
+                      "lsm-9: ephemeral_guard_ disabled fragment compaction and saved only [2000..2500)");
+
+                c.kept.drop();   // drop ephemeral probe
+                poison_kv(c.e);
+                c.e.load_ranges.clear();
+                std::vector<int32_t> a_verify = a + text(8999, 16);
+                check(c.ask(a_verify, 0) == 2500, "lsm-9: room A restored intact at 2500");
+                check(c.e.load_ranges.size() == 5, "lsm-9: all 5 uncompacted segments preserved under ephemeral_guard_");
+                check(c.e.holds(a_verify), "lsm-9: room A restore bit-exact");
+            }
+#if STRATA_POLY_HAVE_DISK_STORE
+            if (!dir.empty()) {
+                std::error_code ec;
+                std::filesystem::remove_all(std::filesystem::path(dir), ec);
+            }
+#endif
+        };
+
+        run_ephemeral_guard(/*with_disk_store=*/false);
+#if STRATA_POLY_HAVE_DISK_STORE
+        run_ephemeral_guard(/*with_disk_store=*/true);
+#endif
+    }
+}
+
 int main() {
     spill();
     spill_read_pin_releases_heap();
@@ -15976,6 +16929,7 @@ int main() {
     kv_cow_enter_fork_preserves_parent_test();
     test_swa_burst_needs_extra();
     drop_auto_prefix_at_cases();
+    tail_fragment_lsm_compaction_cases();
     std::printf("conversations_test: %d checks passed\n", checks);
     return 0;
 }
