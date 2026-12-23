@@ -3237,6 +3237,452 @@ kernel void df2_select_tree16_kernel(constant Df2Args& a [[buffer(0)]], uint tid
 template [[host_name("df2_select_tree16_bf16")]] kernel decltype(df2_select_tree16_kernel<false>) df2_select_tree16_kernel<false>;
 template [[host_name("df2_select_tree16_q4")]] kernel decltype(df2_select_tree16_kernel<true>) df2_select_tree16_kernel<true>;
 
+// Opt-in parallelized Tree16 selector (STRATA_METAL_DF2_SELECT_FAST=1, default OFF).
+// Vectorized aligned-uint32 Q4 nibble decode + warp-parallel kTopK softmax +
+// 256-thread 2-stage candidate search with exact (ui, j) tie-breaking +
+// 16-thread parallel MetalPolyTreeSpec16 epilogue. Pure MSL (Apple7/8/9/10 safe).
+inline float df2_q4row_dot8_lane(device const uchar* sr, uint lane, threadgroup const float* vp) {
+    const uint blk_idx = lane >> 2u;
+    const uint sub = lane & 3u;
+    const bool hi_nib = (sub >= 2u);
+    const bool upper8 = ((sub & 1u) != 0u);
+    device const uchar* blk = sr + ulong(blk_idx) * 18ul;
+    float d;
+    uint w0, w1;
+    if ((blk_idx & 1u) == 0u) {
+        if (!upper8) {
+            const uint u0 = *reinterpret_cast<device const uint*>(blk);
+            const uint u1 = *reinterpret_cast<device const uint*>(blk + 4u);
+            const uint u2 = *reinterpret_cast<device const uint*>(blk + 8u);
+            d = float(as_type<half>(ushort(u0 & 0xFFFFu)));
+            w0 = (u0 >> 16u) | (u1 << 16u);
+            w1 = (u1 >> 16u) | (u2 << 16u);
+        } else {
+            d = float(*reinterpret_cast<device const half*>(blk));
+            const uint u2 = *reinterpret_cast<device const uint*>(blk + 8u);
+            const uint u3 = *reinterpret_cast<device const uint*>(blk + 12u);
+            const ushort u4 = *reinterpret_cast<device const ushort*>(blk + 16u);
+            w0 = (u2 >> 16u) | (u3 << 16u);
+            w1 = (u3 >> 16u) | (uint(u4) << 16u);
+        }
+    } else {
+        d = float(*reinterpret_cast<device const half*>(blk));
+        device const uint* q32 = reinterpret_cast<device const uint*>(blk + (upper8 ? 10u : 2u));
+        w0 = q32[0];
+        w1 = q32[1];
+    }
+    if (hi_nib) {
+        w0 >>= 4u;
+        w1 >>= 4u;
+    }
+    const float4 q0 = float4(
+        float(int(w0 & 15u) - 8),
+        float(int((w0 >> 8u) & 15u) - 8),
+        float(int((w0 >> 16u) & 15u) - 8),
+        float(int((w0 >> 24u) & 15u) - 8));
+    const float4 q1 = float4(
+        float(int(w1 & 15u) - 8),
+        float(int((w1 >> 8u) & 15u) - 8),
+        float(int((w1 >> 16u) & 15u) - 8),
+        float(int((w1 >> 24u) & 15u) - 8));
+    const uint b0 = lane * 8u;
+    const float4 v0 = *reinterpret_cast<threadgroup const float4*>(vp + b0);
+    const float4 v1 = *reinterpret_cast<threadgroup const float4*>(vp + b0 + 4u);
+    return (dot(q0, v0) + dot(q1, v1)) * d;
+}
+
+template <bool Q4>
+inline void df2_score_candidates_fast(int prev, int row_idx, int rank, long vocab_size,
+                                      float out_mult, float softcap,
+                                      device const float* hp, device const float* unary, device const int* tok,
+                                      device const ushort* pred_cb, device const ushort* succ_cb,
+                                      threadgroup float* vp, threadgroup float* sc, uint tid) {
+    const uint w = tid >> 5u, lane = tid & 31u;
+    if (Q4) {
+        device const uchar* pr = reinterpret_cast<device const uchar*>(pred_cb) + ulong(prev) * ulong((rank >> 5) * 18);
+        device const uchar* blk = pr + ulong(tid >> 5u) * 18ul;
+        const float d = float(*reinterpret_cast<device const half*>(blk));
+        const int j = int(tid & 31u);
+        const uchar b = blk[2 + (j & 15)];
+        const float pv = float(((j < 16) ? (b & 15) : (b >> 4)) - 8) * d;
+        vp[tid] = pv * hp[ulong(row_idx) * ulong(rank) + ulong(tid)];
+    } else {
+        vp[tid] = df2_bf16f(pred_cb[ulong(prev) * ulong(rank) + ulong(tid)]) *
+                  hp[ulong(row_idx) * ulong(rank) + ulong(tid)];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int j = int(w) * 2; j < int(w) * 2 + 2; ++j) {
+        const int t = tok[row_idx * kTopK + j];
+        const bool valid = t >= 0 && long(t) < vocab_size;
+        float acc = 0.0f;
+        if (valid) {
+            if (Q4) {
+                device const uchar* sr =
+                    reinterpret_cast<device const uchar*>(succ_cb) + ulong(t) * ulong((rank >> 5) * 18);
+                acc = df2_q4row_dot8_lane(sr, lane, vp);
+            } else {
+                device const ushort4* sr = reinterpret_cast<device const ushort4*>(
+                    succ_cb + ulong(t) * ulong(rank) + ulong(lane) * 8ul);
+                const ushort4 u0 = sr[0], u1 = sr[1];
+                const float4 s0 = float4(df2_bf16f(u0.x), df2_bf16f(u0.y), df2_bf16f(u0.z), df2_bf16f(u0.w));
+                const float4 s1 = float4(df2_bf16f(u1.x), df2_bf16f(u1.y), df2_bf16f(u1.z), df2_bf16f(u1.w));
+                const uint b0 = lane * 8u;
+                const float4 v0 = *reinterpret_cast<threadgroup const float4*>(vp + b0);
+                const float4 v1 = *reinterpret_cast<threadgroup const float4*>(vp + b0 + 4u);
+                acc = dot(s0, v0) + dot(s1, v1);
+            }
+        }
+        acc = simd_sum(acc);
+        if (lane == 0u) {
+            float val = valid ? (unary[row_idx * kTopK + j] * out_mult + acc) : -INFINITY;
+            if (valid && softcap > 0.0f) val = softcap * precise::tanh(val / softcap);
+            sc[j] = val;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+inline void df2_fill_linear_tree16_par(device MetalPolyTreeSpec16* ts, int n, uint tid) {
+    if (tid >= 16u) return;
+    if (n < 1) n = 1;
+    if (n > 16) n = 16;
+    const int b = int(tid);
+    if (b == 0) {
+        ts->n = uchar(n);
+        ts->is_linear = 1;
+        ts->max_branch_slot = 0;
+        for (int i = 0; i < 5; ++i) ts->_pad[i] = 0;
+        for (int i = 0; i < 8; ++i) ts->_tail_pad[i] = 0;
+    }
+    if (b >= n) {
+        ts->parent[b] = char(-1);
+        ts->depth[b] = uchar(0);
+        ts->branch_slot[b] = char(-1);
+        ts->mask[b] = 0u;
+        for (int d = 0; d < 16; ++d) ts->anc[b][d] = 0;
+        for (int k = 0; k < 3; ++k) ts->gdn_anc[b][k] = char(-1);
+        for (int k = 0; k < 3; ++k) ts->ple_anc[b][k] = char(-1);
+    } else {
+        ts->parent[b] = (b == 0) ? char(-1) : char(b - 1);
+        ts->depth[b] = uchar(b);
+        ts->branch_slot[b] = char(-1);
+        ts->mask[b] = ushort((1u << (b + 1)) - 1u);
+        for (int d = 0; d < 16; ++d) ts->anc[b][d] = (d <= b) ? uchar(d) : uchar(0);
+        ts->gdn_anc[b][0] = char(b - 3);
+        ts->gdn_anc[b][1] = char(b - 2);
+        ts->gdn_anc[b][2] = char(b - 1);
+        ts->ple_anc[b][0] = char(b - 9);
+        ts->ple_anc[b][1] = char(b - 6);
+        ts->ple_anc[b][2] = char(b - 3);
+    }
+}
+
+template <bool Q4>
+kernel void df2_select_tree16_fast_kernel(constant Df2Args& a [[buffer(0)]],
+                                          uint tid [[thread_index_in_threadgroup]]) {
+    alignas(16) threadgroup float vp[256];
+    threadgroup float sc[kTopK];
+    threadgroup float cand_prob[16][kTopK];
+    threadgroup uchar cand_used[16][kTopK];
+    threadgroup int raw_tok[16];
+    threadgroup char raw_par[16];
+    threadgroup uchar raw_dep[16];
+    threadgroup uchar raw_nch[16];
+    threadgroup float raw_prob[16];
+    threadgroup float red_p[8];
+    threadgroup int red_idx[8];
+    threadgroup int expand_u;
+    threadgroup int n_actual;
+    threadgroup uchar ch[16][16];
+    threadgroup uchar ch_cnt[16];
+    threadgroup uchar stk[16];
+    threadgroup uchar dfs_to_raw[16];
+    threadgroup uchar raw_to_dfs[16];
+    threadgroup char dfs_par[16];
+    threadgroup uchar dfs_dep[16];
+    threadgroup char dfs_bslot[16];
+    threadgroup int dfs_count;
+    threadgroup uchar dfs_is_lin;
+    threadgroup uchar dfs_max_bslot;
+
+    device const float* hp = static_cast<device const float*>(a.p[0]);
+    device const float* unary = static_cast<device const float*>(a.p[1]);
+    device const int* tok = static_cast<device const int*>(a.p[2]);
+    device const ushort* pred_cb = static_cast<device const ushort*>(a.p[3]);
+    device const ushort* succ_cb = static_cast<device const ushort*>(a.p[4]);
+    device const int* anchor_tok = static_cast<device const int*>(a.p[5]);
+    device int* out_tok = static_cast<device int*>(a.p[6]);
+    device float* out_prob = static_cast<device float*>(a.p[7]);
+    device MetalPolyTreeSpec16* out_tree = static_cast<device MetalPolyTreeSpec16*>(a.p[8]);
+    const long vocab_size = a.i64[0];
+    const int rank = a.n[0], rows = a.n[1], max_width = a.n[2], target_nodes = a.n[3];
+    const float out_mult = a.f[0], softcap = a.f[1], tree_temp = a.f[2], depth_decay = a.f[3];
+
+    const uint w = tid >> 5u, lane = tid & 31u;
+    const bool use_tree = (rows >= 2 && rows <= 7 && target_nodes >= 2 && tree_temp > 0.0f && max_width >= 2);
+
+    if (!use_tree) {
+        const int lin_rows = clamp(min(rows, max(0, target_nodes - 1)), 0, 7);
+        if (tid == 0u) {
+            int anc = *anchor_tok;
+            if (anc < 0 || long(anc) >= vocab_size) anc = 0;
+            raw_tok[0] = anc;
+        }
+        if (out_tree) df2_fill_linear_tree16_par(out_tree, lin_rows + 1, tid);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int i = 0; i < lin_rows; ++i) {
+            df2_score_candidates_fast<Q4>(raw_tok[i], i, rank, vocab_size, out_mult, softcap,
+                                          hp, unary, tok, pred_cb, succ_cb, vp, sc, tid);
+            if (tid < 32u) {
+                const bool active = (tid < uint(kTopK));
+                const float sv = active ? sc[tid] : -INFINITY;
+                const int tk_lane = active ? tok[i * kTopK + int(tid)] : 0x7fffffff;
+                float bv = sv;
+                int btk = tk_lane;
+                int bj = active ? int(tid) : 32;
+#pragma clang loop unroll(full)
+                for (ushort off = 8u; off > 0u; off >>= 1u) {
+                    const float ov = simd_shuffle_xor(bv, off);
+                    const int otk = simd_shuffle_xor(btk, off);
+                    const int oj = simd_shuffle_xor(bj, off);
+                    if (ov > bv || (ov == bv && (otk < btk || (otk == btk && oj < bj)))) {
+                        bv = ov;
+                        btk = otk;
+                        bj = oj;
+                    }
+                }
+                const float max_v = simd_broadcast_first(bv);
+                const float e = (active && sv != -INFINITY) ? exp(sv - max_v) : 0.0f;
+                const float z = simd_sum(e);
+                if (tid == 0u) {
+                    const int tk = tok[i * kTopK + bj];
+                    out_tok[i] = tk;
+                    out_prob[i] = z > 0.0f ? (1.0f / z) : 0.0f;
+                    if (i + 1 < 16) raw_tok[i + 1] = (tk >= 0 && long(tk) < vocab_size) ? tk : 0;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (tid < 16u && int(tid) >= lin_rows) {
+            out_tok[tid] = 0;
+            out_prob[tid] = 0.0f;
+        }
+        return;
+    }
+
+    const int clamped_target = clamp(target_nodes, 2, 16);
+    const int max_drafts_to_add = clamped_target - 1;
+    const int width_cap = clamp(max_width, 2, 4);
+
+    if (tid == 0u) {
+        int anc = *anchor_tok;
+        if (anc < 0 || long(anc) >= vocab_size) anc = 0;
+        raw_tok[0] = anc;
+        raw_par[0] = char(-1);
+        raw_dep[0] = uchar(0);
+        raw_nch[0] = uchar(0);
+        raw_prob[0] = 1.0f;
+        expand_u = 0;
+        n_actual = 1;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float inv_tree_t = 1.0f / tree_temp;
+    for (int step = 0; step < max_drafts_to_add; ++step) {
+        const int u = expand_u;
+        if (u >= 0) {
+            df2_score_candidates_fast<Q4>(raw_tok[u], int(raw_dep[u]), rank, vocab_size, out_mult, softcap,
+                                          hp, unary, tok, pred_cb, succ_cb, vp, sc, tid);
+            // Warp-parallel kTopK=16 softmax across warp 0 (all 32 lanes participate in simd_max/simd_sum)
+            if (tid < 32u) {
+                const bool active = (tid < uint(kTopK));
+                const float sv = active ? sc[tid] : -INFINITY;
+                const float bv = simd_max(sv);
+                const float e = (active && sv != -INFINITY) ? exp((sv - bv) * inv_tree_t) : 0.0f;
+                const float sum_e = simd_sum(e);
+                if (active) {
+                    const float scale_p = (sum_e > 0.0f) ? ((raw_prob[u] * depth_decay) / sum_e) : 0.0f;
+                    cand_prob[u][tid] = (sv == -INFINITY) ? -1.0f : (e * scale_p);
+                    cand_used[u][tid] = 0;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        // 256-thread 2-stage parallel best-candidate search over all (ui, cj) with exact (ui, cj) ascending tie-break.
+        const int cur_n = n_actual;
+        const int ui = int(tid >> 4u);
+        const int cj = int(tid & 15u);
+        float my_p = -1.0f;
+        int my_idx = 1024;
+        if (ui < cur_n && int(raw_dep[ui]) < rows && int(raw_nch[ui]) < width_cap &&
+            cand_used[ui][cj] == 0) {
+            const float cp = cand_prob[ui][cj];
+            if (cp >= 0.0f) {
+                my_p = cp;
+                my_idx = int(tid);
+            }
+        }
+#pragma clang loop unroll(full)
+        for (ushort off = 16u; off > 0u; off >>= 1u) {
+            const float op = simd_shuffle_xor(my_p, off);
+            const int oi = simd_shuffle_xor(my_idx, off);
+            if (op > my_p || (op == my_p && oi < my_idx)) {
+                my_p = op;
+                my_idx = oi;
+            }
+        }
+        if (lane == 0u) {
+            red_p[w] = my_p;
+            red_idx[w] = my_idx;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid < 32u) {
+            float wp = (tid < 8u) ? red_p[tid] : -1.0f;
+            int wi = (tid < 8u) ? red_idx[tid] : 1024;
+#pragma clang loop unroll(full)
+            for (ushort off = 4u; off > 0u; off >>= 1u) {
+                const float op = simd_shuffle_xor(wp, off);
+                const int oi = simd_shuffle_xor(wi, off);
+                if (op > wp || (op == wp && oi < wi)) {
+                    wp = op;
+                    wi = oi;
+                }
+            }
+            if (tid == 0u) {
+                if (wp < 0.0f || wi >= cur_n * kTopK) {
+                    expand_u = -1;
+                } else {
+                    const int best_u = wi >> 4;
+                    const int best_c = wi & 15;
+                    const int v = cur_n;
+                    const int s_par = int(raw_dep[best_u]);
+                    cand_used[best_u][best_c] = 1;
+                    raw_nch[best_u]++;
+                    int tk = tok[s_par * kTopK + best_c];
+                    if (tk < 0 || long(tk) >= vocab_size) tk = 0;
+                    raw_tok[v] = tk;
+                    raw_par[v] = char(best_u);
+                    raw_dep[v] = uchar(s_par + 1);
+                    raw_nch[v] = uchar(0);
+                    raw_prob[v] = wp > 0.0f ? wp : 0.0f;
+                    n_actual = v + 1;
+                    expand_u = (int(raw_dep[v]) < rows && step + 1 < max_drafts_to_add) ? v : -1;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (n_actual <= step + 1) break;
+    }
+
+    // Tiny <=16-node DFS ordering in TGSM on tid==0, then 16-thread parallel MetalPolyTreeSpec16 fill.
+    if (tid == 0u) {
+        const int n_nodes = n_actual;
+        for (int i = 0; i < 16; ++i) ch_cnt[i] = 0;
+        for (int r = 1; r < n_nodes; ++r) {
+            const int p = int(raw_par[r]);
+            ch[p][ch_cnt[p]++] = uchar(r);
+        }
+        for (int p = 0; p < n_nodes; ++p) {
+            const int cnt = int(ch_cnt[p]);
+            for (int i = 1; i < cnt; ++i) {
+                const uchar key = ch[p][i];
+                const float kp = raw_prob[int(key)];
+                int j = i - 1;
+                while (j >= 0 && raw_prob[int(ch[p][j])] < kp) {
+                    ch[p][j + 1] = ch[p][j];
+                    --j;
+                }
+                ch[p][j + 1] = key;
+            }
+        }
+        int top = 0, n_dfs = 0;
+        stk[top++] = 0;
+        while (top > 0) {
+            const int r = int(stk[--top]);
+            raw_to_dfs[r] = uchar(n_dfs);
+            dfs_to_raw[n_dfs] = uchar(r);
+            ++n_dfs;
+            for (int i = int(ch_cnt[r]) - 1; i >= 0; --i) stk[top++] = ch[r][i];
+        }
+        int next_bslot = 0;
+        int is_lin = 1;
+        for (int b = 0; b < n_dfs; ++b) {
+            const int r = int(dfs_to_raw[b]);
+            const char par = (b == 0) ? char(-1) : char(raw_to_dfs[int(raw_par[r])]);
+            const int dep = (b == 0) ? 0 : (int(dfs_dep[int(par)]) + 1);
+            dfs_par[b] = par;
+            dfs_dep[b] = uchar(dep);
+            if (b > 0 && int(par) != b - 1) is_lin = 0;
+            dfs_bslot[b] = (int(ch_cnt[r]) >= 2) ? char(next_bslot++) : char(-1);
+        }
+        dfs_count = n_dfs;
+        dfs_is_lin = uchar(is_lin);
+        dfs_max_bslot = uchar(next_bslot);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < 16u) {
+        const int b = int(tid);
+        const int n_dfs = dfs_count;
+        if (b + 1 < n_dfs) {
+            const int r_next = int(dfs_to_raw[b + 1]);
+            out_tok[b] = raw_tok[r_next];
+            out_prob[b] = raw_prob[r_next];
+        } else {
+            out_tok[b] = 0;
+            out_prob[b] = 0.0f;
+        }
+        if (out_tree) {
+            if (b == 0) {
+                out_tree->n = uchar(n_dfs);
+                out_tree->is_linear = dfs_is_lin;
+                out_tree->max_branch_slot = dfs_max_bslot;
+                for (int i = 0; i < 5; ++i) out_tree->_pad[i] = 0;
+                for (int i = 0; i < 8; ++i) out_tree->_tail_pad[i] = 0;
+            }
+            if (b >= n_dfs) {
+                out_tree->parent[b] = char(-1);
+                out_tree->depth[b] = uchar(0);
+                out_tree->branch_slot[b] = char(-1);
+                out_tree->mask[b] = 0u;
+                for (int d = 0; d < 16; ++d) out_tree->anc[b][d] = 0;
+                for (int k = 0; k < 3; ++k) out_tree->gdn_anc[b][k] = char(-1);
+                for (int k = 0; k < 3; ++k) out_tree->ple_anc[b][k] = char(-1);
+            } else {
+                const char par = dfs_par[b];
+                const int dep = int(dfs_dep[b]);
+                out_tree->parent[b] = par;
+                out_tree->depth[b] = uchar(dep);
+                out_tree->branch_slot[b] = dfs_bslot[b];
+                uchar my_anc[16];
+                for (int d = 0; d < 16; ++d) my_anc[d] = 0;
+                ushort m = 0u;
+                int cur = b;
+                for (int d = dep; d >= 0; --d) {
+                    my_anc[d] = uchar(cur);
+                    m |= ushort(1u << uint(cur));
+                    cur = (cur > 0) ? int(dfs_par[cur]) : -1;
+                }
+                out_tree->mask[b] = m;
+                for (int d = 0; d < 16; ++d) out_tree->anc[b][d] = my_anc[d];
+                out_tree->gdn_anc[b][0] = (dep >= 3) ? char(my_anc[dep - 3]) : char(dep - 3);
+                out_tree->gdn_anc[b][1] = (dep >= 2) ? char(my_anc[dep - 2]) : char(dep - 2);
+                out_tree->gdn_anc[b][2] = (dep >= 1) ? char(my_anc[dep - 1]) : char(dep - 1);
+                out_tree->ple_anc[b][0] = (dep >= 9) ? char(my_anc[dep - 9]) : char(dep - 9);
+                out_tree->ple_anc[b][1] = (dep >= 6) ? char(my_anc[dep - 6]) : char(dep - 6);
+                out_tree->ple_anc[b][2] = (dep >= 3) ? char(my_anc[dep - 3]) : char(dep - 3);
+            }
+        }
+    }
+}
+
+template [[host_name("df2_select_tree16_fast_bf16")]]
+kernel decltype(df2_select_tree16_fast_kernel<false>) df2_select_tree16_fast_kernel<false>;
+template [[host_name("df2_select_tree16_fast_q4")]]
+kernel decltype(df2_select_tree16_fast_kernel<true>) df2_select_tree16_fast_kernel<true>;
+
 // Batched candidate selector walk: 1 TG per request (grid = {n_reqs, 1, 1}, 256 threads/TG).
 template <bool Q4>
 kernel void df2_select_batch_kernel(constant Df2Args& a [[buffer(0)]],

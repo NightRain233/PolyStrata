@@ -24052,6 +24052,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_DF2_ATTN_MPP",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/dflash2_poly.cpp",
+     "line": 570,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in Apple10 Metal 4 32-query shared-KV solo attention partition kernel (df2_attn_part_f16_mpp) for DFlash2 FP16 KV rings (default OFF =0; =1 enables on Apple10 when gqa>=4, gqa%4==0, B==8, kHd==128).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_DF2_BATCH_EARLY_COMMIT",
    "backends": [
     "metal"
@@ -24378,6 +24411,39 @@
    "status": "opt-in",
    "owner": "metal/poly",
    "note": "Opt-in Apple10 Metal 4 M=17..32 Q8_0 GEMM library with cacheline-padded Split-K counters in Metal DFlash2 drafter (default OFF =0; requires STRATA_METAL_DF2_A10=1).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_DF2_SELECT_FAST",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/dflash2_poly.cpp",
+     "line": 576,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in parallelized Tree16 candidate selector kernel (df2_select_tree16_fast_{bf16,q4}) in Metal DFlash2 drafter with warp-parallel softmax, 256-thread candidate search, vectorized Q4 nibble decode, and 16-thread MetalPolyTreeSpec16 epilogue (default OFF =0; =1 enables).",
    "retire_after": "",
    "retired_in": ""
   },
