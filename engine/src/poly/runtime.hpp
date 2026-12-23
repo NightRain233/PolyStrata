@@ -80,6 +80,26 @@ inline double ms_since(Clock::time_point t) {
     return std::chrono::duration<double, std::milli>(Clock::now() - t).count();
 }
 
+// The CUDA calls of a card's engine go to its card: a split's engines share the caller's thread (but in read()),
+// and the card is the thread's.  Back to the caller's card at the end.  One engine alone changes nothing.
+class OnCard {
+public:
+    OnCard(int device, bool split) : split_(split) {
+        if (!split_) return;
+        cudaGetDevice(&was_);
+        cudaSetDevice(device);   // a failure shows in the calls that follow
+    }
+    ~OnCard() {
+        if (split_) cudaSetDevice(was_);
+    }
+    OnCard(const OnCard&) = delete;
+    OnCard& operator=(const OnCard&) = delete;
+
+private:
+    bool split_;
+    int was_ = 0;
+};
+
 /// Unrecoverable sticky GPU context error (device fault, command buffer failure, illegal memory access, etc.).
 /// Under `--serve` the engine ends itself immediately via `std::_Exit(3)` so the server can restart it cleanly.
 struct FatalGpuError : std::runtime_error {

@@ -1721,6 +1721,46 @@ void q4_hk_totals(const Q4HkScratch& S, unsigned long long* misses, unsigned lon
 void q4_hk_clear(uint64_t* ent, int slots, void* stream);
 bool q4_hk_supported();
 
+/// One plane of a shared multi-sequence host-KV layer (--batch > 0 + --kv-block-cache):
+/// `dev` holds [seq0_ring | ... | seqK_ring | shared_cache | bypass] contiguously in VRAM, while
+/// `host_chunks` is a fixed-address device pointer table [max_chunks] of 8192-row pinned host chunks.
+struct Q4HkChunkedPlane {
+    uint8_t* dev = nullptr;
+    uint8_t* const* host_chunks = nullptr;
+    int row_bytes = 0;
+    int host_row_bytes = 0;
+    int conv = 0;
+};
+
+/// One attention layer's shared multi-sequence block cache: 32-way set-associative 64-bit entries
+/// `(age << 32) | (epoch << 20) | (blk + 1)` with device-side epoch pointer for CUDA Graph safety.
+struct Q4HkSharedLayer {
+    uint64_t* ent = nullptr;
+    int n_planes = 0;
+    Q4HkChunkedPlane plane[4];
+};
+
+/// Multi-sequence shared block-cache translation: ring cells map to `ring_base + (cell % ring)`;
+/// cold blocks hit/insert in `[cache_base, cache_base + 4 * (slots + bypass))` tagged by `*d_epoch`.
+void q4_hk_translate_shared(const int32_t* sel_ids, int sel_cap, const int32_t* sel_count, int rows, int32_t* out_ids,
+                            long long ring_lo, const long long* at, int n_call, int slack, int ring, int ring_base,
+                            int cache_base, int slots, int bypass, const uint32_t* d_epoch, const Q4HkSharedLayer& L,
+                            const Q4HkScratch& S, void* stream);
+
+/// Mirrors `rows` newest rows from `ring_base + (cell % ring)` into the sequence's 8192-row chunked pinned mirror.
+void q4_hk_mirror_chunked(const Q4HkSharedLayer& L, const long long* at, long long pos, int rows, int ring,
+                          int ring_base, void* stream);
+
+/// Stores `rows` Q4_0 rows from `stage_k`/`stage_v` into the sequence's chunked pinned Q4_0 mirror and as Q8_0
+/// into `ring_base + (cell % ring)`.
+void q4_hk_q4_store_chunked(const block_q4_0* stage_k, const block_q4_0* stage_v, const long long* at, long long pos,
+                            int rows, int ring, int ring_base, int kvw, int8_t* k_codes, uint16_t* k_scales,
+                            int8_t* v_codes, uint16_t* v_scales, uint8_t* const* h_k_q4_chunks,
+                            uint8_t* const* h_v_q4_chunks, void* stream);
+
+/// Updates one sequence's device-side epoch word in stream order (zero host lifetime hazard, graph-safe).
+void q4_hk_set_epoch(uint32_t* d_epoch, uint32_t val, void* stream);
+
 #if defined(STRATA_GPU_METAL)
 /// Stage 1 of Metal hybrid file-backed host-KV block cache: probes 32-way set-associative `ent`, records misses in
 /// `S.miss_blk`, claims cache/bypass slots into `S.miss_slot`, synchronizes `stream`, checks overflow/error flags,

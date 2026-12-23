@@ -10318,10 +10318,15 @@ int main(int argc, char** argv) {
             return 2;
         }
         o.kv_stage_above = kv_block_stage_arg >= 0 ? kv_block_stage_arg : kDefaultStageAbove;
-        if (!o.kv_grow || o.batch > 0) {
-            std::fprintf(stderr, "strata-poly: %s takes precedence over --kv-block-cache (caches fully resident in VRAM); "
-                                 "--kv-block-cache and --kv-block-stage-above are off\n", !o.kv_grow ? "--kv-whole" : "--batch");
+        if (!o.kv_grow) {
+            std::fprintf(stderr, "strata-poly: --kv-whole takes precedence over --kv-block-cache (caches fully resident in VRAM); "
+                                 "--kv-block-cache and --kv-block-stage-above are off\n");
             o.kv_block_cache = o.kv_stage_above = 0;
+        } else if (o.batch > 0) {
+            // Multi-sequence host-KV runs permanently in ring + shared block cache mode (no staged demote/promote);
+            // Engine::load() validates architecture/backend support via supports_batch_hostkv().
+            o.kv_stage_above = 0;
+            o.kv_resident = Engine::kBatchBlockRing;
         } else {
             // kv_resident counts every row the attention arrays hold in VRAM: the ring, then the cache and its bypass
             o.kv_resident = kBlockRing + 4 * (o.kv_block_cache + o.kv_block_bypass);
@@ -10331,7 +10336,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata-poly: --kv-whole takes precedence over --kv-resident (caches fully resident in VRAM)\n");
         o.kv_resident = 0;
     }
-    if (o.batch > 0 && o.kv_resident > 0) {
+    if (o.batch > 0 && o.kv_resident > 0 && o.kv_block_cache == 0) {
         std::fprintf(stderr, "strata-poly: --batch takes precedence over --kv-resident (caches resident in VRAM)\n");
         o.kv_resident = 0;
     }

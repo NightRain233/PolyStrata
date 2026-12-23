@@ -14,6 +14,7 @@
 #include "dmtp_poly.hpp"
 #include "engine.hpp"
 #include "gdn_mma_control.hpp"
+#include "hk_chunked_mirror.hpp"
 #include "ple_global_prefetch.hpp"
 #include "ple_warmer.hpp"
 #include "qwen4_kernels.hpp"
@@ -170,6 +171,14 @@ protected:
     void on_keep_replay(bool active) override;
     void on_reset() override;
     void on_eval_abort() override;
+    void on_cover(int64_t end) override;
+    bool supports_batch_hostkv() const noexcept override {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        return true;
+#else
+        return false;
+#endif
+    }
     void kv_layout_changed() override;
     void kv_to_host(int64_t pos) override;
     void restore_whole_from_host(int64_t pos);
@@ -458,7 +467,8 @@ private:
         block_q4_0* h_v_q4 = nullptr;
         uint8_t*    h_k_nvfp4 = nullptr;
         uint8_t*    h_v_nvfp4 = nullptr;
-        uint64_t* hk_ent = nullptr;   ///< --kv-block-cache: this layer's cache entries (seq_alloc)
+        uint64_t* hk_ent = nullptr;   ///< --kv-block-cache: this layer's cache entries (seq_alloc, or shared dmalloc in batch host-KV)
+        int hk_mirror_slot = -1;      ///< --batch > 0 + --kv-block-cache: slot index in hk_mirror_
 #if defined(STRATA_GPU_METAL)
         int kv_cold_layer = -1;       ///< index into kv_cold_fd_ (0..n_kv_cold_layers_-1), -1 if none
         int64_t kv_dirty_lo = 0;      ///< [kv_dirty_lo, kv_dirty_hi) in ring not yet flushed to kv_cold_fd_
@@ -498,6 +508,17 @@ private:
     /// A recorded step's K/V rows into the ring and the pinned mirror, from the device's position
     void store_hk(CacheSlot& S, int n);
     void hk_init_state();
+    /// Multi-sequence shared host-KV helpers (--batch > 0 + --kv-block-cache on CUDA/HIP)
+    void hk_shared_planes(const CacheSlot& S, int seq, Q4HkSharedLayer& L) const;
+    void ensure_hk_host_mirror(int seq, int64_t end_rows);
+    void bump_hk_epoch(int seq);
+    void store_hk_seq(CacheSlot& S, int seq, const long long* at, int64_t pos, int n, const float* ks, const float* vs);
+    void hk_attend_seq(CacheSlot& S, int seq, const float* q, float* out, int m, int64_t pos, int n,
+                       const long long* at, const int32_t* sel_ids = nullptr, const int32_t* sel_count = nullptr);
+    void start_kv_stage_dma_seq(const CacheSlot& S, int seq, int buf, int64_t row0, int m, bool wait_store);
+    void attn_stream_qsa_batch(Block& B, CacheSlot& S, int seq, int64_t pos, int n, const float* q, float* out,
+                               const float* idx_q = nullptr, const void* idx_pool = nullptr);
+    void restore_ring_range_batch(const CacheSlot& S, int seq, int64_t r_lo, int64_t r_hi, bool sync_q4 = true);
     /// the rows a translate call can take: each may miss every block it selects
     int hk_rows_per_call() const {
         return std::max(1, std::min(kHkRows, (hk_cache() / 2 + opt_.kv_block_bypass) / (qsa_sel_cap_ / 4 + 2)));
@@ -563,6 +584,11 @@ private:
     /// --kv-block-cache's size also while --kv-block-stage-above keeps the cache whole (opt_.kv_block_cache is 0 then)
     int hk_cache() const { return kv_staged_ ? kv_stage_cache_ : opt_.kv_block_cache; }
     int kv_ring() const {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        if (opt_.batch > 0 && opt_.kv_block_cache > 0) {
+            return opt_.kv_resident > 0 && opt_.kv_resident < opt_.max_context ? opt_.kv_resident : 0;
+        }
+#endif
         const int r = opt_.kv_resident - kv_cache_rows();
         return opt_.kv_resident > 0 && opt_.kv_resident < opt_.max_context && r > 0 ? r : 0;
     }
@@ -590,6 +616,15 @@ private:
         return hk_cache() > 0 && kv_ring() > 0 && hk_format();
 #endif
     }
+    bool batch_hostkv_on() const noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        return opt_.batch > 0 && hostkv_on();
+#else
+        return false;
+#endif
+    }
+    int hk_n_seq() const noexcept { return std::max(1, opt_.batch + 1); }
+    int hk_cache_base() const noexcept { return hk_n_seq() * kv_ring(); }
     bool metal_file_hostkv() const {
 #if defined(STRATA_GPU_METAL)
         return !kv_cow_pfx_ && kv_cow_slabs_.empty() && hostkv_planned();
@@ -710,7 +745,7 @@ private:
     size_t drop_ple_pages(size_t target_bytes = SIZE_MAX);
     void store_ring(CacheSlot& S, int64_t pos, int n, const float* ks, const float* vs);
     void attn_run_stream(Block& B, CacheSlot& S, int slot_idx, int64_t pos, int n);
-    void attn_stream_dense(CacheSlot& S, int slot_idx, int64_t pos, int n, const float* q, float* out);
+    void attn_stream_dense(CacheSlot& S, int slot_idx, int64_t pos, int n, const float* q, float* out, int seq = -1);
     void attn_stream_qsa(Block& B, CacheSlot& S, int slot_idx, int64_t pos, int n, const float* q, float* out,
                          const float* idx_q = nullptr, const void* idx_pool = nullptr,
                          const float* qg_sub = nullptr, void* q8_sub = nullptr, bool* gated_done = nullptr);
@@ -954,6 +989,10 @@ private:
     int32_t* hk_ids_ = nullptr;          ///< [kHkRows * qsa_sel_cap_]
     std::vector<uint8_t> hk_ready_seq_;  ///< per-sequence flag: S.hk_ent has been emptied since seq_alloc()
     bool hk_counters_init_ = false;      ///< shared hk_scratch_.counters clock initialized to 1 once
+    bool hk_shared_cleared_ = false;     ///< batch host-KV: shared S.hk_ent tables zeroed once
+    HkChunkedMirror hk_mirror_;          ///< batch host-KV: lazy 8192-row chunked pinned host mirrors per (seq, slot, plane)
+    HkEpochTable hk_epochs_;             ///< batch host-KV: monotonic per-sequence epoch tags (1..4095)
+    uint32_t* d_seq_epoch_ = nullptr;    ///< batch host-KV: fixed-address device epoch array [n_seq] (graph-safe)
     bool hk_ready_cur() const noexcept {
         return bound_ >= 0 && (size_t) bound_ < hk_ready_seq_.size() && hk_ready_seq_[(size_t) bound_] != 0;
     }

@@ -1222,26 +1222,6 @@ void cu_ck(CUresult r, const char* what) {
 
 size_t up_to(size_t n, size_t grain) { return (n + grain - 1) / grain * grain; }
 
-// The CUDA calls of a card's engine go to its card: a split's engines share the caller's thread (but in read()),
-// and the card is the thread's.  Back to the caller's card at the end.  One engine alone changes nothing.
-class OnCard {
-public:
-    OnCard(int device, bool split) : split_(split) {
-        if (!split_) return;
-        cudaGetDevice(&was_);
-        cudaSetDevice(device);   // a failure shows in the calls that follow
-    }
-    ~OnCard() {
-        if (split_) cudaSetDevice(was_);
-    }
-    OnCard(const OnCard&) = delete;
-    OnCard& operator=(const OnCard&) = delete;
-
-private:
-    bool split_;
-    int was_ = 0;
-};
-
 // Work on a thread of its own, whose exception wait() throws.  Going out of scope it waits and drops the exception.
 class Behind {
 public:
@@ -1824,6 +1804,7 @@ Engine::~Engine() {
     for (Kv& k : kv_lazy_) vmm_free(k);
     for (Seq& q : seqs_) {
         for (Kv& k : q.kv) vmm_free(k);
+        for (Kv& k : q.kv_lazy) vmm_free(k);
         // The fp16 twins of the int8 caches (Gemma 4's --kv int8) are the sequences'.
         if (q.twin_k.base) vmm_free(q.twin_k);
         if (q.twin_v.base) vmm_free(q.twin_v);
@@ -2475,8 +2456,10 @@ size_t Engine::kv_step_bytes() const {
         }
     };
     add_kv(kv_);
+    add_kv(kv_lazy_);
     for (const Seq& q : seqs_) {
         if (!q.kv.empty()) add_kv(q.kv);
+        if (!q.kv_lazy.empty()) add_kv(q.kv_lazy);
     }
     return b;
 }
@@ -2487,6 +2470,7 @@ size_t Engine::total_kv_mapped_bytes() const {
     for (const Kv& k : kv_lazy_) b += k.mapped;
     for (const Seq& q : seqs_) {
         for (const Kv& k : q.kv) b += k.mapped;
+        for (const Kv& k : q.kv_lazy) b += k.mapped;
     }
     return b;
 }
@@ -2552,25 +2536,32 @@ size_t Engine::projected_step_kv_bytes(const int* seqs, int n, const int32_t* gu
         const int64_t s_pos = (s == bound_) ? pos_ : seqs_[(size_t) s].pos;
         const int64_t s_kv_rows = (s == bound_) ? kv_rows_ : seqs_[(size_t) s].kv_rows;
         const std::vector<Kv>& s_kv = (s == bound_) ? kv_ : seqs_[(size_t) s].kv;
+        const std::vector<Kv>& s_kv_lazy = (s == bound_) ? kv_lazy_ : seqs_[(size_t) s].kv_lazy;
         const int m = multi_n_drafts ? (1 + std::max(0, multi_n_drafts[i])) : (guesses && guesses[i] >= 0 ? 2 : 1);
         const int64_t end = s_pos + m;
+        auto project_vec = [&](const std::vector<Kv>& kvs, int64_t rows) {
+            for (const Kv& k : kvs) {
+                const size_t sz = (size_t) ((rows + k.per - 1) / k.per) * k.bytes;
+#ifdef STRATA_VMM_EQUAL_PIECES
+                const size_t piece = pool_on_ ? pg_
+                                     : !vmm_equal_pieces()
+                                         ? grain_
+                                         : vmm_piece(k.reserved, k.pieces.empty() ? 0 : k.pieces.front().second, sz,
+                                                     (size_t) ((kv_grow() + k.per - 1) / k.per) * k.bytes, vmm_unit(grain_));
+                const size_t want = std::min(up_to(sz, piece), k.reserved);
+#else
+                const size_t want = std::min(up_to(sz, pool_on_ ? pg_ : grain_), k.reserved);
+#endif
+                if (want > k.mapped) total_more += want - k.mapped;
+            }
+        };
+        if (!s_kv_lazy.empty()) {
+            const int64_t lrows = std::min<int64_t>(opt_.max_context, (end + kv_ahead() + kv_grow() - 1) / kv_grow() * kv_grow());
+            project_vec(s_kv_lazy, lrows);
+        }
         if (s_kv.empty() || end <= s_kv_rows) continue;
         if (opt_.kv_resident > 0 && s_kv_rows >= opt_.kv_resident) continue;
-        const int64_t rows = kv_rows_for(end);
-        for (const Kv& k : s_kv) {
-            const size_t sz = (size_t) ((rows + k.per - 1) / k.per) * k.bytes;
-#ifdef STRATA_VMM_EQUAL_PIECES
-            const size_t piece = pool_on_ ? pg_
-                                 : !vmm_equal_pieces()
-                                     ? grain_
-                                     : vmm_piece(k.reserved, k.pieces.empty() ? 0 : k.pieces.front().second, sz,
-                                                 (size_t) ((kv_grow() + k.per - 1) / k.per) * k.bytes, vmm_unit(grain_));
-            const size_t want = std::min(up_to(sz, piece), k.reserved);
-#else
-            const size_t want = std::min(up_to(sz, pool_on_ ? pg_ : grain_), k.reserved);
-#endif
-            if (want > k.mapped) total_more += want - k.mapped;
-        }
+        project_vec(s_kv, kv_rows_for(end));
     }
     return total_more;
 #endif
@@ -2631,25 +2622,32 @@ size_t Engine::projected_step_windows_kv_bytes(const int* seqs, const int* count
         const int64_t s_pos = (s == bound_) ? pos_ : seqs_[(size_t) s].pos;
         const int64_t s_kv_rows = (s == bound_) ? kv_rows_ : seqs_[(size_t) s].kv_rows;
         const std::vector<Kv>& s_kv = (s == bound_) ? kv_ : seqs_[(size_t) s].kv;
+        const std::vector<Kv>& s_kv_lazy = (s == bound_) ? kv_lazy_ : seqs_[(size_t) s].kv_lazy;
         const int m = counts[i];
         const int64_t end = s_pos + m;
+        auto project_vec = [&](const std::vector<Kv>& kvs, int64_t rows) {
+            for (const Kv& k : kvs) {
+                const size_t sz = (size_t) ((rows + k.per - 1) / k.per) * k.bytes;
+#ifdef STRATA_VMM_EQUAL_PIECES
+                const size_t piece = pool_on_ ? pg_
+                                     : !vmm_equal_pieces()
+                                         ? grain_
+                                         : vmm_piece(k.reserved, k.pieces.empty() ? 0 : k.pieces.front().second, sz,
+                                                     (size_t) ((kv_grow() + k.per - 1) / k.per) * k.bytes, vmm_unit(grain_));
+                const size_t want = std::min(up_to(sz, piece), k.reserved);
+#else
+                const size_t want = std::min(up_to(sz, pool_on_ ? pg_ : grain_), k.reserved);
+#endif
+                if (want > k.mapped) total_more += want - k.mapped;
+            }
+        };
+        if (!s_kv_lazy.empty()) {
+            const int64_t lrows = std::min<int64_t>(opt_.max_context, (end + kv_ahead() + kv_grow() - 1) / kv_grow() * kv_grow());
+            project_vec(s_kv_lazy, lrows);
+        }
         if (s_kv.empty() || end <= s_kv_rows) continue;
         if (opt_.kv_resident > 0 && s_kv_rows >= opt_.kv_resident) continue;
-        const int64_t rows = kv_rows_for(end);
-        for (const Kv& k : s_kv) {
-            const size_t sz = (size_t) ((rows + k.per - 1) / k.per) * k.bytes;
-#ifdef STRATA_VMM_EQUAL_PIECES
-            const size_t piece = pool_on_ ? pg_
-                                 : !vmm_equal_pieces()
-                                     ? grain_
-                                     : vmm_piece(k.reserved, k.pieces.empty() ? 0 : k.pieces.front().second, sz,
-                                                 (size_t) ((kv_grow() + k.per - 1) / k.per) * k.bytes, vmm_unit(grain_));
-            const size_t want = std::min(up_to(sz, piece), k.reserved);
-#else
-            const size_t want = std::min(up_to(sz, pool_on_ ? pg_ : grain_), k.reserved);
-#endif
-            if (want > k.mapped) total_more += want - k.mapped;
-        }
+        project_vec(s_kv, kv_rows_for(end));
     }
     return total_more;
 #endif
@@ -5775,6 +5773,7 @@ void* Engine::kv_alloc(size_t bytes, int per) {
     b.p = p;
     b.bytes = bytes;
     b.per = per;
+    b.max_rows = cap_rows;
 #if defined(STRATA_GPU_METAL)
     b.capacity = all;
     b.kv_cow = alloc_for_kv_cow_;
@@ -5807,7 +5806,12 @@ void* Engine::kv_alloc_lazy(size_t bytes, int per) {
         kv_lazy_.push_back(std::move(k));
         p = (void*) kv_lazy_.back().base;
     }
-    bufs_.push_back({p, bytes, per});
+    Buf b;
+    b.p = p;
+    b.bytes = bytes;
+    b.per = per;
+    b.max_rows = opt_.max_context;
+    bufs_.push_back(b);
     return p;
 }
 
@@ -5869,6 +5873,7 @@ void Engine::park_bound() {
     q.ahead_tok = ahead_tok_;
     q.state = state_;
     q.kv = std::exchange(kv_, {});
+    q.kv_lazy = std::exchange(kv_lazy_, {});
     q.bufs = std::exchange(bufs_, {});
 #if defined(STRATA_GPU_METAL)
     q.kv_cow_pfx = std::exchange(kv_cow_pfx_, nullptr);
@@ -5908,6 +5913,7 @@ void Engine::take_bound(int s) {
     state_ = q.state;
     if (draft_) hn_ = state_ + rec_dev_n_;
     kv_ = std::exchange(q.kv, {});
+    kv_lazy_ = std::exchange(q.kv_lazy, {});
     bufs_ = std::exchange(q.bufs, {});
 #if defined(STRATA_GPU_METAL)
     kv_cow_pfx_ = std::exchange(q.kv_cow_pfx, nullptr);
@@ -6669,7 +6675,10 @@ void Engine::copy_seq(int from, int to) {
             again_ = SIZE_MAX;
         }
 #endif
-        if (pos > 0) cover_pages(pos);   // paged BasinKV: copy_from() shares the cold blocks
+        if (pos > 0) {
+            cover_pages(pos);   // paged BasinKV: copy_from() shares the cold blocks
+            on_cover(pos);      // pre-ensure destination host-KV mirror chunks before mutating `to`
+        }
         // Re-fetch source pointers after cover_pages() in case kv_reclaim_hook_ touched sibling buffers.
         if (seqs_[(size_t) from].pos < pos)
             throw KvFull("copy_seq: source sequence was evicted during KV growth");
@@ -6685,7 +6694,8 @@ void Engine::copy_seq(int from, int to) {
             } else
 #endif
             {
-                bytes = b.per ? (size_t) ((pos + b.per - 1) / b.per) * b.bytes : b.bytes;
+                const int64_t copy_rows = (b.max_rows > 0) ? std::min<int64_t>(pos, b.max_rows) : pos;
+                bytes = b.per ? (size_t) ((copy_rows + b.per - 1) / b.per) * b.bytes : b.bytes;
             }
             if (bytes) ck(cudaMemcpyAsync(bufs_[i].p, b.p, bytes, cudaMemcpyDeviceToDevice, cs(st_)), "copy_seq");
         }
@@ -6821,13 +6831,17 @@ void Engine::copy_seq_many(int from, const std::vector<int>& dsts) {
             alloc_caches();
             again_ = SIZE_MAX;
         }
-        if (pos > 0) cover_pages(pos);
+        if (pos > 0) {
+            cover_pages(pos);
+            on_cover(pos);
+        }
     }
 #else
     if (pos > 0) {
         for (int to : clean_dsts) {
             hold(to);
             cover_pages(pos);
+            on_cover(pos);   // pre-ensure destination host-KV mirror chunks before Pass 2/3 mutations
         }
     }
 #endif
@@ -6849,7 +6863,8 @@ void Engine::copy_seq_many(int from, const std::vector<int>& dsts) {
             } else
 #endif
             {
-                bytes = b.per ? (size_t) ((pos + b.per - 1) / b.per) * b.bytes : b.bytes;
+                const int64_t copy_rows = (b.max_rows > 0) ? std::min<int64_t>(pos, b.max_rows) : pos;
+                bytes = b.per ? (size_t) ((copy_rows + b.per - 1) / b.per) * b.bytes : b.bytes;
             }
             if (bytes) ck(cudaMemcpyAsync(bufs_[i].p, b.p, bytes, cudaMemcpyDeviceToDevice, cs(st_)), "copy_seq_many");
         }
@@ -6990,8 +7005,10 @@ void Engine::cover_rows(int64_t end) {
 #endif
     kv_reach_ = std::max(kv_reach_, end);
     cover_lazy(end);
-    if (kv_.empty() || end <= kv_rows_) return;
-    if (opt_.kv_resident > 0 && kv_rows_ >= opt_.kv_resident) return;
+    if (kv_.empty() || end <= kv_rows_ || (opt_.kv_resident > 0 && kv_rows_ >= opt_.kv_resident)) {
+        if (!map_only_) on_cover(end);
+        return;
+    }
     const int64_t rows = kv_rows_for(end);
     const auto size = [rows](const Kv& k) { return (size_t) ((rows + k.per - 1) / k.per) * k.bytes; };
     const size_t more = kv_bytes_needed_for(end);
@@ -7034,6 +7051,7 @@ void Engine::cover_rows(int64_t end) {
         dxgi_reclaim_.note_alloc(added);
     }
     kv_rows_ = rows;
+    if (!map_only_) on_cover(end);
 }
 
 int64_t Engine::kv_rows_for(int64_t end) const {
@@ -7429,7 +7447,7 @@ StageKvCeiling Engine::kv_ceiling_card(int stage_idx, int64_t cap_tokens) const 
     const int64_t total_max = (int64_t) n_seq * (int64_t) opt_.max_context;
     const int64_t step = std::max<int64_t>(kv_grow(), 1);
 
-    if (!vmm_ || !opt_.kv_grow || kv_.empty()) {
+    if (!vmm_ || !opt_.kv_grow || (kv_.empty() && kv_lazy_.empty())) {
         out.max_tokens = total_max;
         out.coordinated_tokens = cap_tokens >= 0 ? std::min(total_max, cap_tokens) : total_max;
         out.kv_bytes_for_coord = (size_t) out.coordinated_tokens * out.row_bytes;
@@ -7468,14 +7486,22 @@ StageKvCeiling Engine::kv_ceiling_card(int stage_idx, int64_t cap_tokens) const 
     const auto seq_kv_vec = [&](int s) -> const std::vector<Kv>& {
         return s == bound_ ? kv_ : seqs_[(size_t) s].kv;
     };
+    const auto seq_kv_lazy_vec = [&](int s) -> const std::vector<Kv>& {
+        return s == bound_ ? kv_lazy_ : seqs_[(size_t) s].kv_lazy;
+    };
     const auto seq_backed = [&](int s) -> int64_t {
         return s == bound_ ? kv_rows_ : seqs_[(size_t) s].kv_rows;
     };
     const auto kv_extra_bytes = [&](int s, int64_t target_rows) -> size_t {
-        const std::vector<Kv>& vec = seq_kv_vec(s);
-        if (target_rows <= seq_backed(s)) return 0;
         size_t extra = 0;
-        for (const Kv& k : vec) {
+        if (target_rows > seq_backed(s)) {
+            for (const Kv& k : seq_kv_vec(s)) {
+                const size_t sz = (size_t) ((target_rows + k.per - 1) / k.per) * k.bytes;
+                const size_t want = std::min(up_to(sz, unit), k.reserved);
+                if (want > k.mapped) extra += want - k.mapped;
+            }
+        }
+        for (const Kv& k : seq_kv_lazy_vec(s)) {
             const size_t sz = (size_t) ((target_rows + k.per - 1) / k.per) * k.bytes;
             const size_t want = std::min(up_to(sz, unit), k.reserved);
             if (want > k.mapped) extra += want - k.mapped;
@@ -7483,9 +7509,13 @@ StageKvCeiling Engine::kv_ceiling_card(int stage_idx, int64_t cap_tokens) const 
         return extra;
     };
     const auto kv_total_bytes_at = [&](int s, int64_t target_rows) -> size_t {
-        const std::vector<Kv>& vec = seq_kv_vec(s);
         size_t total = 0;
-        for (const Kv& k : vec) {
+        for (const Kv& k : seq_kv_vec(s)) {
+            const size_t sz = (size_t) ((target_rows + k.per - 1) / k.per) * k.bytes;
+            const size_t want = std::min(up_to(sz, unit), k.reserved);
+            total += std::max(k.mapped, want);
+        }
+        for (const Kv& k : seq_kv_lazy_vec(s)) {
             const size_t sz = (size_t) ((target_rows + k.per - 1) / k.per) * k.bytes;
             const size_t want = std::min(up_to(sz, unit), k.reserved);
             total += std::max(k.mapped, want);
@@ -7770,12 +7800,17 @@ size_t Engine::release_card_kv() {
         return freed + cow_freed;
     }
 #endif
-    if (!kv_.empty()) {
+    if (!kv_.empty() || !kv_lazy_.empty()) {
         OnCard here(device_, split_);
         finish_async_loan_return(true);
         ck(cudaDeviceSynchronize(), "the attention cache");
         size_t freed = 0;
         for (Kv& k : kv_) {
+            const size_t had = k.mapped;
+            vmm_unmap(k, 0);
+            freed += had - k.mapped;
+        }
+        for (Kv& k : kv_lazy_) {
             const size_t had = k.mapped;
             vmm_unmap(k, 0);
             freed += had - k.mapped;
@@ -8288,20 +8323,29 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
         throw std::runtime_error("--kv q4_0 is supported for qwen35moe, qwen4exp and Inkling 2 models in v1; this is a '" +
                                  name + "' model");
     // --kv-resident streams the attention caches from host RAM: Qwen35's and Qwen4's (kv_stage_, the pinned rows)
-    if (o.kv_resident > 0 && !qwen35 && !qwen4)
+    const bool batch_hk_defer = (o.batch > 0 && o.kv_block_cache > 0);
+    if (o.kv_resident > 0 && !batch_hk_defer && !qwen35 && !qwen4)
         throw std::runtime_error("--kv-resident is supported for qwen35moe and qwen4exp models in v1; this is a '" +
                                  name + "' model");
     if (o.kv_block_cache > 0) {
-        if (!qwen4)
-            throw std::runtime_error("--kv-block-cache is supported for qwen4exp models in v1; this is a '" + name + "' model");
+        if (!batch_hk_defer) {
+            if (!qwen4)
+                throw std::runtime_error("--kv-block-cache is supported for qwen4exp models in v1; this is a '" + name + "' model");
 #if defined(STRATA_GPU_SYCL)
-        throw std::runtime_error("--kv-block-cache is supported on CUDA, HIP and Metal builds only in v1");
+            throw std::runtime_error("--kv-block-cache is supported on CUDA, HIP and Metal builds only in v1");
 #endif
 #if defined(STRATA_GPU_METAL)
-        validate_metal_kv_block_cache_options(o.max_context, o.kv_resident, o.kv_block_cache, o.kv_block_bypass, o.kv_format);
+            validate_metal_kv_block_cache_options(o.max_context, o.kv_resident, o.kv_block_cache, o.kv_block_bypass, o.kv_format);
 #else
-        if (o.kv_format != KvFmt::kQ8_0 && o.kv_format != KvFmt::kQ4_0 && o.kv_format != KvFmt::kFp16 && o.kv_format != KvFmt::kNvfp4)
+            if (o.kv_format != KvFmt::kQ8_0 && o.kv_format != KvFmt::kQ4_0 && o.kv_format != KvFmt::kFp16 && o.kv_format != KvFmt::kNvfp4)
+                throw std::runtime_error("--kv-block-cache needs --kv fp16, q8_0, q4_0 or nvfp4 in v1");
+#endif
+        }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        else if (qwen4 && o.kv_format != KvFmt::kQ8_0 && o.kv_format != KvFmt::kQ4_0 && o.kv_format != KvFmt::kFp16 &&
+                 o.kv_format != KvFmt::kNvfp4) {
             throw std::runtime_error("--kv-block-cache needs --kv fp16, q8_0, q4_0 or nvfp4 in v1");
+        }
 #endif
     }
 #if defined(STRATA_GPU_METAL)
@@ -10233,8 +10277,10 @@ void Engine::fill_expert_cache() {
         size_t kv_total = 0;
         for (const Kv& k : kv_) kv_total += k.reserved;
         for (const Kv& k : kv_lazy_) kv_total += k.reserved;
-        for (const Seq& q : seqs_)
+        for (const Seq& q : seqs_) {
             for (const Kv& k : q.kv) kv_total += k.reserved;
+            for (const Kv& k : q.kv_lazy) kv_total += k.reserved;
+        }
         const size_t prompt_cap = prompt_lends_ ? prompt_bytes_ + work_bytes_ : 0;
         size_t limit = all + 256 + kv_total + prompt_cap + (size_t(512) << 20);
         if (stage_pool_bytes_ > 0) {
@@ -12912,8 +12958,10 @@ void Engine::trim_stage() {
     size_t kv_left = size_t(std::max(reserve_mib_, 0)) << 20;
     for (const Kv& k : kv_) kv_left += k.reserved - k.mapped;
     for (const Kv& k : kv_lazy_) kv_left += k.reserved - k.mapped;
-    for (const Seq& q : seqs_)
+    for (const Seq& q : seqs_) {
         for (const Kv& k : q.kv) kv_left += k.reserved - k.mapped;
+        for (const Kv& k : q.kv_lazy) kv_left += k.reserved - k.mapped;
+    }
     size_t slots = 0;   // a slot of each MoE layer
     for (const Layer& L : layers_)
         if (L.moe) slots += L.slot_bytes ? L.slot_bytes : L.gu_step + L.d_bytes;
@@ -12980,7 +13028,8 @@ void* Engine::seq_buf(int s, const void* p) const {
 #if defined(STRATA_GPU_METAL)
         const size_t all = b.capacity;
 #else
-        const size_t all = b.per ? (size_t) ((opt_.max_context + b.per - 1) / b.per) * b.bytes : b.bytes;
+        const int64_t buf_rows = (b.max_rows > 0) ? b.max_rows : opt_.max_context;
+        const size_t all = b.per ? (size_t) ((buf_rows + b.per - 1) / b.per) * b.bytes : b.bytes;
 #endif
         const auto* at = (const uint8_t*) b.p;
         if (q >= at && q < at + all) {
@@ -12996,8 +13045,10 @@ void* Engine::seq_buf(int s, const void* p) const {
 // The VRAM the attention caches of the sequences that are not bound hold.
 size_t Engine::other_rows() const {
     size_t b = 0;
-    for (const Seq& q : seqs_)
+    for (const Seq& q : seqs_) {
         for (const Kv& k : q.kv) b += k.mapped;
+        for (const Kv& k : q.kv_lazy) b += k.mapped;
+    }
     return b;
 }
 
@@ -14672,7 +14723,20 @@ void Engine::load(const Options& o) {
     gpu::metal::set_scoped_residency(o.metal_balanced);
 #endif
     opt_ = o;
-    if ((!opt_.kv_grow || opt_.batch > 0) && opt_.kv_resident > 0) opt_.kv_resident = opt_.kv_block_cache = 0;
+    if (!opt_.kv_grow && (opt_.kv_resident > 0 || opt_.kv_block_cache > 0)) {
+        opt_.kv_resident = opt_.kv_block_cache = opt_.kv_stage_above = 0;
+    } else if (opt_.batch > 0) {
+        if (opt_.kv_block_cache > 0 && supports_batch_hostkv()) {
+            opt_.kv_stage_above = 0;
+            if (opt_.kv_resident <= 0) opt_.kv_resident = kBatchBlockRing;
+        } else {
+            if (opt_.kv_block_cache > 0) {
+                std::fprintf(stderr, "strata-poly: --batch takes precedence over --kv-block-cache on this "
+                                     "architecture/backend (caches resident in VRAM); --kv-block-cache is off\n");
+            }
+            opt_.kv_resident = opt_.kv_block_cache = opt_.kv_stage_above = 0;
+        }
+    }
     kv_staged_ = kv_demoted_ = false;
     if (opt_.kv_block_cache > 0 && opt_.kv_resident >= opt_.max_context) {
         // the ring, cache and bypass hold the whole context: nothing would ever be cut (and a staged cut would find no mirror to
@@ -15595,12 +15659,14 @@ void Engine::load(const Options& o) {
     // there now when they fit: VRAM left free is what another program takes, and the caches would then grow out of
     // the expert cache (cover()), which does not get it back when that program ends.  A piece of the expert cache
     // (kArenaPiece) is the margin, so that cover() cuts nothing.
-    if (!kv_.empty() && all_cached()) {
+    if ((!kv_.empty() || !kv_lazy_.empty()) && all_cached()) {
         size_t more = 0;
         for (const Kv& k : kv_) more += k.reserved - k.mapped;
         for (const Kv& k : kv_lazy_) more += k.reserved - k.mapped;
-        for (const Seq& q : seqs_)
+        for (const Seq& q : seqs_) {
             for (const Kv& k : q.kv) more += k.reserved - k.mapped;
+            for (const Kv& k : q.kv_lazy) more += k.reserved - k.mapped;
+        }
         const bool stage_fits =
             stage_pool_bytes_ == 0 ||
             (pool_on_ ? (more + kArenaPiece <= vpool_bytes())

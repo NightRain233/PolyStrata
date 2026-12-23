@@ -451,7 +451,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 46;
+constexpr uint32_t kPolyEngineAbiRev = 47;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -991,6 +991,7 @@ public:
     /// Resolve effective Metal prompt_batch from options, small-RAM cap, hw_topo, and STRATA_METAL_AUTOTUNE.
     static int resolve_metal_prompt_batch(const Options& opt, size_t small_ram_cap) noexcept;
 #endif
+    static constexpr int kBatchBlockRing = 1024;            ///< per-seq ring rows when --batch > 0 combines with --kv-block-cache
     static constexpr int kPrefillBiasMinTokens = 32;        ///< matches runtime.hpp's kStageRows
     static constexpr int kPrefillBiasMaxTokens = 1048576;   ///< upper bound for --prefill-cache-bias-max (0 = unlimited)
     float prefill_cache_bias() const { return opt_.prefill_cache_bias; }
@@ -1397,6 +1398,10 @@ protected:
     virtual void on_keep_replay(bool active) { (void) active; }
     virtual void on_reset() {}
     virtual void on_eval_abort() {}
+    /// Called by cover_rows() on bound_ whenever rows up to `end` are requested outside map-only pre-mapping.
+    virtual void on_cover(int64_t end) { (void) end; }
+    /// Whether this architecture/backend supports --batch > 0 combined with --kv-block-cache.
+    virtual bool supports_batch_hostkv() const noexcept { return false; }
     /// kv_demoted_ changed: the rows of the VRAM arrays take the other layout, refilled from the pinned rows
     virtual void kv_layout_changed() {}
     /// demote_kv(), before the layout changes: the pinned rows get every cell of the attention arrays (the cache is whole in VRAM)
@@ -3073,6 +3078,7 @@ protected:
         void* p = nullptr;
         size_t bytes = 0;   ///< a kv_alloc() buffer's for every `per` rows; a seq_alloc() one's, all of it
         int per = 0;        ///< 0: seq_alloc()'s
+        int64_t max_rows = 0; ///< row capacity of a growing buffer (0 => opt_.max_context)
 #if defined(STRATA_GPU_METAL)
         size_t capacity = 0; ///< allocated bytes, distinct from the logical context's address range
         bool kv_cow = false; ///< Q8_0 KV plane / QSA idx_pool eligible for 2-segment CoW prefix freezing
@@ -3084,6 +3090,7 @@ protected:
         int32_t ahead_tok = 0;
         float* state = nullptr;
         std::vector<Kv> kv;
+        std::vector<Kv> kv_lazy;
         std::vector<Buf> bufs;
 #if defined(STRATA_GPU_METAL)
         std::shared_ptr<PfxSlab> kv_cow_pfx;
