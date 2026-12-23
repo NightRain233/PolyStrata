@@ -441,12 +441,14 @@ public:
 
 #if defined(STRATA_GPU_METAL)
     /// Opt-in B<=16 Apple10 solo speculative tree selector (STRATA_METAL_TREE_VERIFY=1; greedy T=0).
-    void set_tree16_mode(bool on, int max_nodes = 8, float temp = 1.0f, float depth_decay = 0.96f, int max_width = 3);
+    void set_tree16_mode(bool on, int max_nodes = 8, float temp = 1.0f, float depth_decay = 0.96f, int max_width = 3,
+                         int width_d0 = 0, int width_d1 = 0, int width_d2 = 0, int off_spine_permille = 0);
     bool tree16_mode() const;
     /// Mapped pinned PolyTreeSpec16 populated by the last completed draft() / draft_finish() when tree16_mode() is on.
     const PolyTreeSpec16* last_tree16() const;
 #else
-    void set_tree16_mode(bool, int = 8, float = 1.0f, float = 0.96f, int = 3) {}
+    void set_tree16_mode(bool, int = 8, float = 1.0f, float = 0.96f, int = 3,
+                         int = 0, int = 0, int = 0, int = 0) {}
     bool tree16_mode() const { return false; }
     const PolyTreeSpec16* last_tree16() const { return nullptr; }
 #endif
@@ -555,7 +557,8 @@ void dispatch_df2_select_tree16_test(
     const void* pred_cb, const void* succ_cb, const int32_t* anchor_tok,
     int32_t* out_tok, float* out_prob, PolyTreeSpec16* out_tree16, int64_t vocab_size,
     int rank, int rows, int max_width, int target_nodes,
-    float out_mult, float softcap, float tree_temp, float depth_decay, void* stream);
+    float out_mult, float softcap, float tree_temp, float depth_decay, void* stream,
+    int width_d0 = 0, int width_d1 = 0, int width_d2 = 0, int off_spine_permille = 0);
 }  // namespace metal_detail
 #endif
 

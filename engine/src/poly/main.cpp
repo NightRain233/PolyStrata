@@ -1550,6 +1550,7 @@ struct Session {
             float dp[kMaxDraftArr] = {};
             strata::poly::PolyTreeSpec pruned_tree{};
             strata::poly::PolyTreeSpec omni_tree{};
+            strata::poly::PolyTreeSpec16 pruned_tree16{};
             const int block_window = engine.guesses_at_once() ? most : mtp_window;
             const bool use_leviathan = leviathan && s.temperature > 0.f && !follow;
             const bool use_dcut = engine.guesses_at_once() && !engine.is_dmtp_active() && !use_leviathan &&
@@ -1959,10 +1960,43 @@ struct Session {
                         const int t16_cap = engine.tree16_window_cap();
                         const strata::poly::PolyTreeSpec16* bt16 =
                             (!tree16_oom_disabled && t16_cap >= 2) ? engine.block_tree16() : nullptr;
-                        if (bt16 && !bt16->is_linear && (int) bt16->n == t16_cap &&
-                            (int) bt16->n - 1 <= engine.block_drafts() && !use.lookup &&
-                            tb_max_win >= (int) bt16->n &&
-                            engine.pos() + (int) bt16->n <= engine.max_context()) {
+                        if (Guesses::tree16_adapt_enabled() && bt16 && !bt16->is_linear &&
+                            (int) bt16->n >= 4 && (int) bt16->n <= t16_cap &&
+                            (int) bt16->n - 1 <= engine.block_drafts() && !use.lookup) {
+                            // Opt-in STRATA_METAL_TREE16_ADAPT=1: cost-calibrated 3-bucket {4, 8, 12} selector.
+                            const int tn = (int) bt16->n;
+                            const int64_t avail_ctx = engine.max_context() - engine.pos();
+                            const int64_t avail_new = (int64_t) max_new - (int64_t) r.produced;
+                            const int max_allowed = (int) std::min<int64_t>(
+                                {(int64_t) t16_cap, (int64_t) tb_max_win, avail_ctx, avail_new});
+                            int32_t bt_tok[strata::poly::PolyTreeSpec16::kMaxN] = {};
+                            float bt_prob[strata::poly::PolyTreeSpec16::kMaxN] = {};
+                            bt_tok[0] = t;
+                            bt_prob[0] = 1.0f;
+                            for (int b = 1; b < tn; ++b) {
+                                bt_tok[b] = engine.block_token(b - 1);
+                                bt_prob[b] = engine.block_prob(b - 1);
+                            }
+                            int32_t sel_d[strata::poly::PolyTreeSpec16::kMaxN] = {};
+                            float sel_dp[strata::poly::PolyTreeSpec16::kMaxN] = {};
+                            int sel_t = 0;
+                            const strata::poly::PolyTreeSpec16* sel_tree16 =
+                                strata::poly::select_and_prune_tree16_bucket(
+                                    *bt16, bt_tok, bt_prob, max_allowed, guesses, pruned_tree16, sel_d, sel_dp, sel_t);
+                            if (sel_tree16 && sel_t >= 2 && engine.can_tree16_verify(sel_t)) {
+                                for (int b = 1; b < sel_t; ++b) {
+                                    d[b - 1] = sel_d[b - 1];
+                                    dp[b - 1] = sel_dp[b - 1];
+                                }
+                                use.lookup = false;
+                                use.t = sel_t;
+                                active_tree16 = sel_tree16;
+                                dcut_sent = 0;
+                            }
+                        } else if (!Guesses::tree16_adapt_enabled() && bt16 && !bt16->is_linear &&
+                                   (int) bt16->n == t16_cap && (int) bt16->n - 1 <= engine.block_drafts() &&
+                                   !use.lookup && tb_max_win >= (int) bt16->n &&
+                                   engine.pos() + (int) bt16->n <= engine.max_context()) {
                             // Fixed ICB-friendly bucket verify (no unbucketed dynamic pruning).
                             const int tn = (int) bt16->n;
                             for (int b = 1; b < tn; ++b) {
@@ -2479,6 +2513,15 @@ struct Session {
                     ema_win8_tps = ema_win8_tps <= 0.0 ? rtps : (0.85 * ema_win8_tps + 0.15 * rtps);
                 }
                 const bool win_warmup = engine.stats().swapped_experts > round_swaps0;
+                if (Guesses::tree16_adapt_enabled() && active_tree16 != nullptr) {
+                    guesses.observe_tree16_bucket(use.t, win_round_ms, win_recorded, win_warmup);
+                    float obs_prob[strata::poly::PolyTreeSpec16::kMaxN] = {};
+                    obs_prob[0] = 1.0f;
+                    const int obs_n = std::min(use.t, (int) active_tree16->n);
+                    for (int b = 1; b < obs_n; ++b) obs_prob[b] = dp[b - 1];
+                    guesses.observe_tree16_depths(active_tree16->depth, obs_prob, obs_n, right + (more ? 0 : 1),
+                                                  /*stopped_early=*/!more);
+                }
                 policy.observe(use.lookup, use.t, right, match,
                                guesses.end(use.t, right + 1, win_round_ms, win_recorded, engine.fused_draft_ready(),
                                            win_warmup));
@@ -4314,6 +4357,7 @@ int serve(Session& ss) {
 
                     strata::spec::DraftPolicy::Pick use = solo_df2.policy.choose(1, 0, 0);
                     const strata::poly::PolyTreeSpec16* active_tree16 = nullptr;
+                    strata::poly::PolyTreeSpec16 pruned_tree16{};
                     int dcut_sent = 0;
                     engine.set_tree16_request_allowed(
                         sl.s.temperature <= 0.0f && !(sl.grammar && sl.grammar->active()));
@@ -4389,8 +4433,41 @@ int serve(Session& ss) {
                             const int t16_cap = engine.tree16_window_cap();
                             const strata::poly::PolyTreeSpec16* bt16 =
                                 (t16_cap >= 2) ? engine.block_tree16() : nullptr;
-                            if (bt16 && !bt16->is_linear && (int) bt16->n == t16_cap &&
+                            if (Guesses::tree16_adapt_enabled() && bt16 && !bt16->is_linear &&
+                                (int) bt16->n >= 4 && (int) bt16->n <= t16_cap &&
                                 (int) bt16->n - 1 <= engine.block_drafts()) {
+                                const int tn = (int) bt16->n;
+                                const int64_t avail_ctx = engine.max_context() - (int64_t) sl.held.size() - 1;
+                                const int64_t avail_new = (int64_t) sl.max_new - (int64_t) sl.produced;
+                                const int tb_lim = sl.think_budget ? sl.think_budget->max_spec_window(t16_cap) : t16_cap;
+                                const int max_allowed = (int) std::min<int64_t>(
+                                    {(int64_t) t16_cap, avail_new, avail_ctx, (int64_t) tb_lim});
+                                int32_t bt_tok[strata::poly::PolyTreeSpec16::kMaxN] = {};
+                                float bt_prob[strata::poly::PolyTreeSpec16::kMaxN] = {};
+                                bt_tok[0] = sl.next;
+                                bt_prob[0] = 1.0f;
+                                for (int bi = 1; bi < tn; ++bi) {
+                                    bt_tok[bi] = engine.block_token(bi - 1);
+                                    bt_prob[bi] = engine.block_prob(bi - 1);
+                                }
+                                int32_t sel_d[strata::poly::PolyTreeSpec16::kMaxN] = {};
+                                float sel_dp[strata::poly::PolyTreeSpec16::kMaxN] = {};
+                                int sel_t = 0;
+                                const strata::poly::PolyTreeSpec16* sel_tree16 =
+                                    strata::poly::select_and_prune_tree16_bucket(
+                                        *bt16, bt_tok, bt_prob, max_allowed, solo_df2.guesses, pruned_tree16,
+                                        sel_d, sel_dp, sel_t);
+                                if (sel_tree16 && sel_t >= 2 && engine.can_tree16_verify(sel_t)) {
+                                    for (int bi = 1; bi < sel_t; ++bi) {
+                                        d[bi - 1] = sel_d[bi - 1];
+                                        dp[bi - 1] = sel_dp[bi - 1];
+                                    }
+                                    use.t = sel_t;
+                                    active_tree16 = sel_tree16;
+                                    dcut_sent = 0;
+                                }
+                            } else if (!Guesses::tree16_adapt_enabled() && bt16 && !bt16->is_linear &&
+                                       (int) bt16->n == t16_cap && (int) bt16->n - 1 <= engine.block_drafts()) {
                                 const int tn = (int) bt16->n;
                                 const int64_t avail_ctx = engine.max_context() - (int64_t) sl.held.size() - 1;
                                 const int tb_lim = sl.think_budget ? sl.think_budget->max_spec_window(tn) : tn;
@@ -4508,8 +4585,22 @@ int serve(Session& ss) {
                     sl.drafts_off += use.t - 1;
                     sl.drafts_acc += acc_step;
                     if (use_dcut && dcut_sent > 0) solo_df2.guesses.observe_block(use.t - 1, right);
-                    solo_df2.policy.observe(false, use.t, right, 0,
-                                            count(use.t, kept_n, engine.fused_draft_ready()));
+                    const double win_round_ms = ms_since(round);
+                    const bool win_recorded = engine.took_record();
+                    const bool win_warmup = engine.stats().swapped_experts > solo_swaps0;
+                    if (Guesses::tree16_adapt_enabled() && active_tree16 != nullptr) {
+                        solo_df2.guesses.observe_tree16_bucket(use.t, win_round_ms, win_recorded, win_warmup);
+                        float obs_prob[strata::poly::PolyTreeSpec16::kMaxN] = {};
+                        obs_prob[0] = 1.0f;
+                        const int obs_n = std::min(use.t, (int) active_tree16->n);
+                        for (int bi = 1; bi < obs_n; ++bi) obs_prob[bi] = dp[bi - 1];
+                        solo_df2.guesses.observe_tree16_depths(active_tree16->depth, obs_prob, obs_n,
+                                                               right + tree16_last_matched, /*stopped_early=*/!more);
+                    }
+                    solo_df2.policy.observe(
+                        false, use.t, right, 0,
+                        solo_df2.guesses.end(use.t, kept_n, win_round_ms, win_recorded, engine.fused_draft_ready(),
+                                             win_warmup));
                     if (more && engine.fused_draft_ready()) {
                         solo_df2.prefetched = true;
                         solo_df2.prefetched_anchor = t;
