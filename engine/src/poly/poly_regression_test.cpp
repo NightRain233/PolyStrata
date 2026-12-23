@@ -392,13 +392,13 @@ void write_synthetic_inkling2(const fs::path& model_path, bool mixed_odd_quant =
     m.write(model_path);
 }
 
-void write_synthetic_qwen4_nvfp4(const fs::path& model_path, uint32_t idx_top_k = 16) {
+void write_synthetic_qwen4_nvfp4(const fs::path& model_path, uint32_t idx_top_k = 16, uint32_t idx_dim = 64) {
     constexpr uint32_t kLayers = 2, kEmbd = 256, kVocab = 64, kHc = 4, kHcLr = 64, kHcDim = kHc * kEmbd;
     constexpr uint32_t kExp = 4, kUsed = 2, kFfExp = 64, kFfSh = 64;
     constexpr uint32_t kHead = 16, kKv = 2, kDim = 256, kRot = 64;
     constexpr uint32_t kSDim = 64, kKHeads = 2, kVHeads = 4, kDInner = kVHeads * kSDim;
     constexpr uint32_t kConvDim = 2 * kKHeads * kSDim + kDInner, kConv = 4;
-    const uint32_t kIdxHeads = 4, kIdxDim = 64, kIdxTopK = idx_top_k;   // (a larger top-k: the attention reads more blocks a step)
+    const uint32_t kIdxHeads = 4, kIdxDim = idx_dim, kIdxTopK = idx_top_k;   // (a larger top-k: the attention reads more blocks a step)
 
     GgufBuilder m;
     m.add_str("general.architecture", "qwen4exp");
@@ -2679,6 +2679,164 @@ int main() {
 #endif
             }
         }
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        // 8e. Opt-in CUDA/HIP native FP16 QSA indexer idx_pool (STRATA_POLY_IDX_POOL_FP16=1, idx_dim=128):
+        //     solo --kv nvfp4 (SM80+) / q8_0 --kv-block-cache (prefill + decode + park/restore card-row round-trip +
+        //     FP32->FP16 cross-restore) and --batch 2 concurrent step (exercising d_seg_slots_ guard + seqs_f16).
+        {
+            const fs::path qwen4_idx128_path = tmp.path / "qwen4_idx128.gguf";
+            write_synthetic_qwen4_nvfp4(qwen4_idx128_path, 16, 128);
+            struct CudaIdxF16Guard {
+                explicit CudaIdxF16Guard(int mode) { Qwen4::cuda_idx_pool_fp16_override(mode); }
+                ~CudaIdxF16Guard() { Qwen4::cuda_idx_pool_fp16_override(-1); }
+            };
+            const KvFmt fmt = is_cuda_sm80 ? KvFmt::kNvfp4 : KvFmt::kQ8_0;
+            constexpr int kRing = 128, kCache = 32, kBypass = 16;
+            auto make_idx16_opts = [&](bool block_cache, int batch, bool graphs) {
+                Options o;
+                o.model = qwen4_idx128_path.string();
+                o.max_context = 512;
+                o.prompt_batch = 64;
+                o.graphs = graphs;
+                o.kv_grow = true;
+                o.batch = batch;
+                o.kv_format = fmt;
+                if (block_cache) {
+                    o.kv_resident = kRing + 4 * (kCache + kBypass);
+                    o.kv_block_cache = kCache;
+                    o.kv_block_bypass = kBypass;
+                    o.kv_stage_above = 0;
+                }
+                return o;
+            };
+            auto feed = [](Engine& e, const int32_t* ids, int n) {
+                for (int off = 0; off < n; off += 64) e.eval(ids + off, std::min(64, n - off), off + 64 >= n);
+            };
+            auto maxdiff = [](const float* a, const std::vector<float>& b) {
+                double md = 0.0;
+                for (size_t v = 0; v < b.size(); ++v) md = std::max(md, std::fabs((double) a[v] - (double) b[v]));
+                return md;
+            };
+            auto all_finite = [](const std::vector<float>& v) {
+                if (v.empty()) return false;
+                for (float x : v) if (!std::isfinite(x)) return false;
+                return true;
+            };
+
+            std::vector<int32_t> prompt_hk(160);
+            for (int i = 0; i < 160; ++i) prompt_hk[(size_t) i] = (i * 7 + 3) % 64;
+            const int32_t dec_toks[4] = {17, 29, 41, 13};
+
+            // Default OFF check before overriding
+            expect(!Qwen4::cuda_idx_pool_fp16_enabled() ||
+                   (std::getenv("STRATA_POLY_IDX_POOL_FP16") && std::getenv("STRATA_POLY_IDX_POOL_FP16")[0] == '1'),
+                   "QSA idx_pool FP16: default OFF when STRATA_POLY_IDX_POOL_FP16 is unset");
+
+            bool solo_ok = false, cross_ok = false, batch_ok = false;
+            double d_snap = -1.0, d_cross = -1.0, d_vs_f32 = -1.0, d_batch_solo = -1.0, d_batch_pair = -1.0;
+            try {
+                // FP32 baseline with --kv-block-cache
+                size_t rb_f32 = 0;
+                std::vector<uint8_t> f32_rows, f32_state;
+                std::vector<float> logits_f32;
+                {
+                    CudaIdxF16Guard g(0);
+                    auto eng = Engine::open(make_idx16_opts(/*block_cache=*/true, /*batch=*/0, /*graphs=*/true));
+                    rb_f32 = eng->row_bytes();
+                    feed(*eng, prompt_hk.data(), (int) prompt_hk.size());
+                    f32_rows.resize(prompt_hk.size() * rb_f32);
+                    f32_state.resize(eng->state_bytes());
+                    eng->save_rows(0, (int64_t) prompt_hk.size(), f32_rows.data());
+                    eng->save_state(f32_state.data());
+                    for (int32_t tok : dec_toks) eng->eval(&tok, 1, true);
+                    logits_f32.assign(eng->logits(), eng->logits() + eng->n_vocab());
+                }
+
+                // FP16 candidate: solo --kv-block-cache + park/restore + FP32->FP16 cross-restore
+                {
+                    CudaIdxF16Guard g(1);
+                    const char* cidx_env = std::getenv("STRATA_POLY_COMPACT_IDX_SAVE");
+                    const bool compact_idx_on = (cidx_env && cidx_env[0] == '1');
+                    auto eng = Engine::open(make_idx16_opts(/*block_cache=*/true, /*batch=*/0, /*graphs=*/true));
+                    const bool rb_match = (eng->row_bytes() == rb_f32);
+                    const bool rb_ok = compact_idx_on ? true : rb_match;
+                    feed(*eng, prompt_hk.data(), (int) prompt_hk.size());
+                    std::vector<uint8_t> f16_rows(prompt_hk.size() * eng->row_bytes());
+                    std::vector<uint8_t> f16_state(eng->state_bytes());
+                    eng->save_rows(0, (int64_t) prompt_hk.size(), f16_rows.data());
+                    eng->save_state(f16_state.data());
+                    for (int32_t tok : dec_toks) eng->eval(&tok, 1, true);
+                    std::vector<float> logits_f16(eng->logits(), eng->logits() + eng->n_vocab());
+
+                    // Self park/restore round-trip (FP16 -> FP32 card rows -> FP16)
+                    eng->reset();
+                    eng->load_rows(f16_rows.data(), 0, (int64_t) prompt_hk.size(), 0, (int64_t) prompt_hk.size());
+                    eng->load_state(f16_state.data(), (int64_t) prompt_hk.size());
+                    for (int32_t tok : dec_toks) eng->eval(&tok, 1, true);
+                    d_snap = maxdiff(eng->logits(), logits_f16);
+
+                    // Cross-mode restore: FP32 saved card rows -> FP16 engine (skipped if STRATA_POLY_COMPACT_IDX_SAVE=1
+                    // produced compact FP32 row width, which intentionally differs from non-compact FP16 row width).
+                    if (rb_match) {
+                        eng->reset();
+                        eng->load_rows(f32_rows.data(), 0, (int64_t) prompt_hk.size(), 0, (int64_t) prompt_hk.size());
+                        eng->load_state(f32_state.data(), (int64_t) prompt_hk.size());
+                        for (int32_t tok : dec_toks) eng->eval(&tok, 1, true);
+                        d_cross = maxdiff(eng->logits(), logits_f16);
+                        cross_ok = std::isfinite(d_cross) && d_cross < 1e-4;
+                    } else {
+                        cross_ok = compact_idx_on;
+                    }
+
+                    d_vs_f32 = maxdiff(logits_f16.data(), logits_f32);
+                    solo_ok = rb_ok && all_finite(logits_f32) && all_finite(logits_f16) &&
+                              std::isfinite(d_snap) && d_snap < 1e-4 &&
+                              std::isfinite(d_vs_f32) && d_vs_f32 < 0.5;
+                }
+
+                // FP16 candidate: --batch 2 concurrent step (ring == 0, exercises d_seg_slots_ guard + seqs_f16)
+                {
+                    CudaIdxF16Guard g(1);
+                    std::vector<int32_t> p48(48);
+                    for (int i = 0; i < 48; ++i) p48[(size_t) i] = (i * 11 + 5) % 64;
+                    std::vector<float> solo_r0;
+                    {
+                        auto solo = Engine::open(make_idx16_opts(/*block_cache=*/false, /*batch=*/0, /*graphs=*/false));
+                        solo->eval(p48.data(), (int) p48.size(), true);
+                        for (int32_t tok : dec_toks) solo->eval(&tok, 1, true);
+                        solo_r0.assign(solo->logits(), solo->logits() + solo->n_vocab());
+                    }
+                    auto eng = Engine::open(make_idx16_opts(/*block_cache=*/false, /*batch=*/2, /*graphs=*/false));
+                    eng->bind(0);
+                    eng->eval(p48.data(), (int) p48.size(), true);
+                    eng->bind(1);
+                    eng->eval(p48.data(), (int) p48.size(), true);
+                    for (int32_t tok : dec_toks) {
+                        const int seqs[2] = {0, 1};
+                        const int32_t toks[2] = {tok, tok};
+                        eng->step(seqs, toks, 2);
+                    }
+                    std::vector<float> l0(eng->logits_of(0), eng->logits_of(0) + eng->n_vocab());
+                    std::vector<float> l1(eng->logits_of(1), eng->logits_of(1) + eng->n_vocab());
+                    d_batch_solo = std::max(maxdiff(l0.data(), solo_r0), maxdiff(l1.data(), solo_r0));
+                    d_batch_pair = maxdiff(l0.data(), l1);
+                    batch_ok = all_finite(solo_r0) && all_finite(l0) && all_finite(l1) &&
+                               std::isfinite(d_batch_pair) && d_batch_pair < 1e-4 &&
+                               std::isfinite(d_batch_solo) && d_batch_solo < 1e-3;
+                }
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "  8e QSA idx_pool FP16 E2E failed: %s\n", e.what());
+            }
+            if (!(solo_ok && cross_ok && batch_ok)) {
+                std::fprintf(stderr, "  8e diag: d_snap=%.3e d_cross=%.3e d_vs_f32=%.3e d_batch_solo=%.3e d_batch_pair=%.3e\n",
+                             d_snap, d_cross, d_vs_f32, d_batch_solo, d_batch_pair);
+            }
+            expect(solo_ok, "QSA idx_pool FP16: solo block-cache prefill+decode+park/restore matches FP32 card-row contract");
+            expect(cross_ok, "QSA idx_pool FP16: FP32 saved card rows restore cleanly into FP16 idx_pool engine");
+            expect(batch_ok, "QSA idx_pool FP16: --batch 2 concurrent step matches solo FP16 logits");
+        }
+#endif
     }
 
     // 9. Poly.12 Qwen4 curated draft vocab + 4-bit (Q4_0) draft head: default-OFF bit-exactness, high-ID remapping,

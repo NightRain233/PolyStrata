@@ -65,6 +65,9 @@ public:
     bool batch_df2_active() const override;
     void draft_batch_slots(const int* seqs, const int32_t* anchors, int n, int max_drafts,
                            int32_t* out_toks, float* out_probs) override;
+#elif !defined(STRATA_GPU_SYCL)
+    static bool cuda_idx_pool_fp16_enabled() noexcept;
+    static void cuda_idx_pool_fp16_override(int mode) noexcept;
 #endif
 
 protected:
@@ -732,6 +735,8 @@ private:
     bool idx_pool_fp16() const noexcept {
 #if defined(STRATA_GPU_METAL)
         return opt_.metal_optimize && metal_idx_pool_fp16_enabled();
+#elif !defined(STRATA_GPU_SYCL)
+        return cuda_idx_pool_fp16_enabled();
 #else
         return false;
 #endif

@@ -502,6 +502,47 @@ void q4_qsa_gather_slots(const int32_t* sel_ids, int sel_cap, const int32_t* sel
 void q4_qsa_attend_g8(bool on);
 void q4_qsa_score_tiled(bool on);   // the tiled prompt kernel (default) or the warp-per-block one, for tests
 
+#if !defined(STRATA_GPU_SYCL)
+/// Native FP16 idx_pool variants (clamps pooled keys to [-65504, 65504] before FP16 store; halves
+/// idx_pool VRAM & scoring bandwidth on Metal and opt-in CUDA/HIP STRATA_POLY_IDX_POOL_FP16=1).
+void q4_idx_store_pool_f16(const float* idx_kraw, const float* w_k_norm, float* idx_raw_ring, uint16_t* idx_pool_f16,
+                           int idx_dim, int idx_block, int n_rot, float theta_scale, int sections,
+                           int64_t pos, int64_t turn0, int rows, float eps, void* stream,
+                           const long long* at = nullptr, const int32_t* block_axes = nullptr
+#if defined(STRATA_GPU_METAL)
+                           , int32_t pfx_blocks = 0
+#endif
+                           );
+
+struct Q4IdxSeqsF16 {
+#if defined(STRATA_GPU_METAL)
+    static constexpr int kMax = 64;
+#else
+    static constexpr int kMax = 32;
+#endif
+    float* raw_ring[kMax] = {};
+    uint16_t* pool[kMax] = {};
+};
+void q4_idx_store_pool_seqs_f16(const float* idx_kraw, const float* w_k_norm, const Q4IdxSeqsF16& seqs,
+                                const long long* at, int idx_dim, int idx_block, int n_rot, float theta_scale,
+                                int sections, int rows, float eps, void* stream
+#if defined(STRATA_GPU_METAL)
+                                , const int32_t* pfx_blocks = nullptr
+#endif
+                                );
+
+void q4_qsa_score_f16(const float* idx_q, const uint16_t* idx_pool_f16, float* score, int score_stride,
+                      int max_blocks, int idx_heads, int idx_dim, int idx_block,
+                      int64_t pos, int rows, void* stream, const long long* at = nullptr
+#if defined(STRATA_GPU_METAL)
+                      , const QsaKv2Seg* pfx = nullptr, bool uniform_committed = false
+#endif
+                      );
+#if !defined(STRATA_GPU_METAL)
+void q4_qsa_score_f16_tiled(bool on);   // tiled/decode fast paths (default) vs warp-per-block generic, for tests
+#endif
+#endif
+
 // ---- 4. MTP (blk.40) Input Fusion ----
 
 /// Builds eh_proj input [rows * hc, 2 * n_embd] from token embeddings e [rows, n_embd] and trunk residual
@@ -1492,29 +1533,6 @@ void q4_qsa_score_seqs_metal(const float* idx_q, const float* const* pools, floa
                              int rows, void* stream,
                              const float* const* pfx_pools = nullptr, const int32_t* pfx_blocks = nullptr,
                              const int32_t* max_blocks_row = nullptr);
-
-/// Native FP16 idx_pool variants on Metal (clamps pooled keys to [-65504, 65504] before FP16 store; halves
-/// idx_pool VRAM & scoring bandwidth and eliminates q4_qsa_pack_k staging in Metal 4 MPP prefill).
-void q4_idx_store_pool_f16(const float* idx_kraw, const float* w_k_norm, float* idx_raw_ring, uint16_t* idx_pool_f16,
-                           int idx_dim, int idx_block, int n_rot, float theta_scale, int sections,
-                           int64_t pos, int64_t turn0, int rows, float eps, void* stream,
-                           const long long* at = nullptr, const int32_t* block_axes = nullptr,
-                           int32_t pfx_blocks = 0);
-
-struct Q4IdxSeqsF16 {
-    static constexpr int kMax = 64;
-    float* raw_ring[kMax] = {};
-    uint16_t* pool[kMax] = {};
-};
-void q4_idx_store_pool_seqs_f16(const float* idx_kraw, const float* w_k_norm, const Q4IdxSeqsF16& seqs,
-                                const long long* at, int idx_dim, int idx_block, int n_rot, float theta_scale,
-                                int sections, int rows, float eps, void* stream,
-                                const int32_t* pfx_blocks = nullptr);
-
-void q4_qsa_score_f16(const float* idx_q, const uint16_t* idx_pool_f16, float* score, int score_stride,
-                      int max_blocks, int idx_heads, int idx_dim, int idx_block,
-                      int64_t pos, int rows, void* stream, const long long* at = nullptr,
-                      const QsaKv2Seg* pfx = nullptr, bool uniform_committed = false);
 
 void q4_qsa_score_seqs_metal_f16(const float* idx_q, const uint16_t* const* pools, float* score, int score_stride,
                                  int max_blocks, int idx_heads, int idx_dim, int idx_block, const long long* at,
