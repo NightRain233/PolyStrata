@@ -90,6 +90,7 @@
 #include "../../metal/src/poly/gdn_mpp_v2.hpp"
 #include "../../metal/src/poly/moe_i8.hpp"
 #include "../../metal/src/poly/dense_a10.hpp"
+#include "../../metal/src/poly/dense_a10_b32.hpp"
 #include "../../metal/src/poly/gdn_a10.hpp"
 #include "../../metal/src/poly/moe_a10.hpp"
 #include "../../metal/src/poly/moe_a10_b64.hpp"
@@ -18039,6 +18040,7 @@ void Engine::alloc() {
 #if defined(STRATA_GPU_METAL)
     if (opt_.metal_optimize) {
         poly::warm_dense_a10_pipelines();
+        poly::warm_dense_a10_b32_pipelines();
         poly::warm_gdn_a10_pipelines();
         poly::warm_moe_a10_pipelines();
         poly::warm_moe_a10_b64_pipelines();
@@ -20413,6 +20415,26 @@ const void* Engine::prepare_a10_half_x(const float* x, int ni, int n) {
     }
     return xh;
 }
+
+const void* Engine::prepare_a10_b32_half_x(const float* x, int ni, int n) {
+    if (!x || (same_x_ > 0 && held_x_ == x)) return nullptr;
+    if (same_x_ > 0 && a10_held_x_ == x && a10_held_cols_ == ni && a10_held_n_ == n && a10_held_xh_ != nullptr) {
+        return a10_held_xh_;
+    }
+    void* xh = poly::metal_dense_a10_b32_to_half(x, ni, n, st_);
+    if (same_x_ > 0 && xh) {
+        a10_held_x_ = x;
+        a10_held_xh_ = xh;
+        a10_held_cols_ = ni;
+        a10_held_n_ = n;
+    } else {
+        a10_held_x_ = nullptr;
+        a10_held_xh_ = nullptr;
+        a10_held_cols_ = 0;
+        a10_held_n_ = 0;
+    }
+    return xh;
+}
 #endif
 
 // Two Q8_0 matrices on one input, a few tokens' worth (Unsloth's files keep attention, the recurrent layers'
@@ -20579,6 +20601,21 @@ void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, f
             return;
         }
     }
+    if (opt_.metal_optimize && n >= 17 && n <= 64 &&
+        w1.p && w2.p && w1.type == w2.type && w1.n_in == w2.n_in &&
+        w1.scale == 1.0f && w2.scale == 1.0f && x != nullptr &&
+        !poly::metal_planar_q8_is_registered(w1.p) && !poly::metal_planar_q8_is_registered(w2.p)) {
+        const void* ws[2] = {w1.p, w2.p};
+        const int n_outs[2] = {w1.n_out, w2.n_out};
+        if (poly::metal_dense_a10_b32_many_fits((int) w1.type, ws, w1.n_in, n_outs, 2, n)) {
+            if (const void* xh = eff_xh ? eff_xh : prepare_a10_b32_half_x(x, w1.n_in, n)) {
+                float* ys[2] = {y1, y2};
+                if (poly::metal_dense_a10_b32_mul_many_f16((int) w1.type, ws, xh, ys, n_outs, 2, w1.n_in, n, st_)) {
+                    return;
+                }
+            }
+        }
+    }
     if (opt_.metal_optimize && n < kStageRows &&
         w1.p && w2.p && w1.type == w2.type && w1.n_in == w2.n_in &&
         w1.scale == 1.0f && w2.scale == 1.0f && x != nullptr &&
@@ -20621,6 +20658,21 @@ void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, f
                 kernels::native_mmvq_many_rows((int) w1.type, many, w1.n_in, n, st_);
                 return;
             }
+        }
+    }
+    if (eff_xh && opt_.metal_optimize && n >= 17 && n <= 64) {
+        auto b32_ok = [&](const Dev& w) {
+            return w.p && w.scale == 1.0f && !poly::metal_planar_q8_is_registered(w.p) &&
+                   poly::metal_dense_a10_b32_fits((int) w.type, w.p, w.n_in, w.n_out, n);
+        };
+        const bool b1 = b32_ok(w1);
+        const bool b2 = b32_ok(w2);
+        if (b1 || b2) {
+            if (b1) lin_half(w1, x, y1, n, eff_xh);
+            else lin(w1, x, y1, n, xq);
+            if (b2) lin_half(w2, x, y2, n, eff_xh);
+            else lin(w2, x, y2, n, xq);
+            return;
         }
     }
 #endif
@@ -20944,6 +20996,19 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
             head_xq = q8_;
         }
         if (hip_q6k_head_mul(w.p, head_xq, y, w.n_in, w.n_out, n, st_)) return;
+    }
+#endif
+#if defined(STRATA_GPU_METAL)
+    if (opt_.metal_optimize && n >= 17 && n <= 64 &&
+        (xq == nullptr || xq_is_half || (xq == xq_ && x == xn_)) &&
+        (rows_per_x == 0 || rows_per_x == w.n_out) &&
+        w.scale == 1.0f && w.p != nullptr &&
+        !poly::metal_planar_q8_is_registered(w.p) &&
+        poly::metal_dense_a10_b32_fits((int) w.type, w.p, w.n_in, w.n_out, n)) {
+        const void* xh = (xq_is_half && xq) ? xq : prepare_a10_b32_half_x(x, w.n_in, n);
+        if (xh && poly::metal_dense_a10_b32_mul_f16((int) w.type, w.p, xh, y, w.n_in, w.n_out, n, st_)) {
+            return;
+        }
     }
 #endif
 #if defined(STRATA_POLY_HIP_F16_WMMA)
