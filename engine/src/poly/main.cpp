@@ -6674,10 +6674,15 @@ int serve(Session& ss) {
         const bool preempt_writing = is_writing && !allow_no_preempt;
         const bool cached = all_cached_now();
         const bool is_dense = engine.total_experts() == 0;
-        ss.piece_calls = (preempt_writing || is_dense) ? 1 : kPiece;
+        const bool partial_writing = preempt_writing && ss.prefill_slice.partial_writing_active(cached, is_dense);
+        ss.piece_calls = partial_writing
+                             ? (int) ss.prefill_slice.partial_piece_calls(engine.max_rows(), kPiece, engine.max_read())
+                             : ((preempt_writing || is_dense) ? 1 : kPiece);
         int64_t pmax = piece_was_no_preempt
                            ? (4096 - done_unread)
-                           : ss.prefill_slice.next_chunk(engine.max_rows(), preempt_writing, cached);
+                           : (partial_writing
+                                  ? ss.prefill_slice.partial_writing_tokens(engine.max_rows(), engine.max_read(), kPiece)
+                                  : ss.prefill_slice.next_chunk(engine.max_rows(), preempt_writing, cached));
         if (!preempt_writing && !piece_was_no_preempt && is_dense && !slots.empty() && pmax == 0) {
             pmax = std::min<int64_t>(engine.max_rows(), kBatchDenseSoloPieceMax);
         }

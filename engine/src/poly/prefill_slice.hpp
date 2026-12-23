@@ -45,6 +45,7 @@ struct PrefillSliceConfig {
     int64_t batch_prefill_chunk = -1;       // STRATA_POLY_BATCH_PREFILL_CHUNK (-1=auto, 0=legacy 512, >0=mult of 64)
     double batch_decode_cap_ms = 40.0;      // STRATA_POLY_BATCH_DECODE_CAP_MS (cap inside between() when chunk > 512)
     double decode_gap_ms = 0.0;             // STRATA_POLY_PREFILL_DECODE_GAP_MS (0=off; >0 clamped [20, 10000])
+    int64_t partial_writing_chunk = 0;      // STRATA_POLY_PARTIAL_WRITING_CHUNK (0=off; >0 clamped [1024, 8192] mult of 64)
     bool auto_large_writing_chunk = false;  // Apple10 STRATA_METAL_PREFILL_A10=1 auto writing chunk (up to 2048)
 
     static int64_t round_down_64(int64_t v) { return (v / 64) * 64; }
@@ -112,6 +113,11 @@ struct PrefillSliceConfig {
             const double x = std::strtod(v, &end);
             if (end != v && std::isfinite(x) && x > 0.0) c.decode_gap_ms = std::clamp(x, 20.0, 10000.0);
         }
+        if (const char* v = std::getenv("STRATA_POLY_PARTIAL_WRITING_CHUNK"); v && *v) {
+            char* end = nullptr;
+            const long long x = std::strtoll(v, &end, 10);
+            if (end != v && x > 0) c.partial_writing_chunk = clamp_chunk_64(x, 1024, 8192);
+        }
 #if defined(STRATA_GPU_METAL)
         c.auto_large_writing_chunk = metal_detail::metal_prefill_a10_enabled();
 #endif
@@ -123,6 +129,8 @@ class PrefillSliceController {
 public:
     static constexpr int64_t kLegacyWritingChunk = 512;
     static constexpr int64_t kAutoA10WritingChunk = 2048;
+    static constexpr int64_t kMinPartialWritingChunk = 1024;
+    static constexpr int64_t kMaxPartialWritingChunk = 8192;
 
     explicit PrefillSliceController(PrefillSliceConfig cfg = {}) : cfg_(cfg) {
         cfg_.min_chunk = PrefillSliceConfig::clamp_chunk_64(cfg_.min_chunk, 64, 512);
@@ -136,15 +144,51 @@ public:
         cfg_.decode_gap_ms = (cfg_.decode_gap_ms > 0.0 && std::isfinite(cfg_.decode_gap_ms))
                                  ? std::clamp(cfg_.decode_gap_ms, 20.0, 10000.0)
                                  : 0.0;
+        cfg_.partial_writing_chunk =
+            (cfg_.partial_writing_chunk > 0)
+                ? PrefillSliceConfig::clamp_chunk_64(cfg_.partial_writing_chunk, kMinPartialWritingChunk,
+                                                     kMaxPartialWritingChunk)
+                : 0;
         cur_chunk_ = PrefillSliceConfig::clamp_chunk_64(128, cfg_.min_chunk, cfg_.max_chunk);
     }
 
     bool enabled() const { return cfg_.enabled; }
     bool active(bool all_cached) const { return cfg_.enabled && all_cached; }
     bool gap_active(bool all_cached) const { return !cfg_.enabled && cfg_.decode_gap_ms > 0.0 && all_cached; }
+    bool partial_writing_active(bool all_cached, bool is_dense) const {
+        return !all_cached && !is_dense && cfg_.partial_writing_chunk > 0;
+    }
     const PrefillSliceConfig& config() const { return cfg_; }
     double ewma_chunk_ms() const { return ewma_chunk_ms_; }
     int64_t current_chunk() const { return cur_chunk_; }
+
+    // Number of engine.read() calls per piece while decoding on a partial-cache MoE model
+    // (opt-in STRATA_POLY_PARTIAL_WRITING_CHUNK). Values > prompt_batch (e.g. 2048/4096 for
+    // --prompt-batch 1024) yield >= 2 calls so Engine::read() enters layer-major mode instead of
+    // re-streaming cold routed experts per 512-token slice; values <= prompt_batch yield 1 call
+    // and enlarge the single eval() slice up to prompt_batch.
+    int64_t partial_piece_calls(int64_t max_rows, int default_piece_calls, int64_t max_read = 0) const {
+        if (cfg_.partial_writing_chunk <= 0 || max_rows <= 0) return 1;
+        int64_t cap = std::max<int64_t>(1, default_piece_calls);
+        if (max_read > 0) {
+            cap = std::min<int64_t>(cap, std::max<int64_t>(1, max_read / max_rows));
+        }
+        const int64_t need = (cfg_.partial_writing_chunk + max_rows - 1) / max_rows;
+        return std::min<int64_t>(cap, std::max<int64_t>(1, need));
+    }
+
+    // Effective piece_max_tokens when partial_writing_active() is true, bounded by engine.max_read()
+    // and partial_piece_calls(...) * max_rows.
+    int64_t partial_writing_tokens(int64_t max_rows, int64_t max_read, int default_piece_calls) const {
+        if (cfg_.partial_writing_chunk <= 0 || max_rows <= 0) {
+            return std::min<int64_t>(max_rows, kLegacyWritingChunk);
+        }
+        const int64_t calls = partial_piece_calls(max_rows, default_piece_calls, max_read);
+        int64_t lim = calls * max_rows;
+        if (max_read > 0) lim = std::min<int64_t>(lim, max_read);
+        if (lim < 64) return std::max<int64_t>(1, lim);
+        return std::min<int64_t>(cfg_.partial_writing_chunk, PrefillSliceConfig::round_down_64(lim));
+    }
 
     // Effective non-adaptive writing chunk when STRATA_POLY_MIXED_BATCH=0.
     // Returns exact legacy min(max_rows, 512) whenever !all_cached, non-Apple10 default, or explicitly 0/512.

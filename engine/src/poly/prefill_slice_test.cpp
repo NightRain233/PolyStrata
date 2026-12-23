@@ -425,6 +425,122 @@ void test_align_cache_every_for_max_rows() {
     std::printf("PASS prefill_slice_test (align_cache_every_for_max_rows)\n");
 }
 
+void test_partial_writing_chunk() {
+    // 1) Default OFF (0): byte-identical legacy writing_chunk=512 and piece_calls=1 when !all_cached.
+    {
+        PrefillSliceConfig cfg;
+        require(cfg.partial_writing_chunk == 0, "partial_writing_chunk must default to 0 (off)");
+        PrefillSliceController ctl(cfg);
+        require(!ctl.partial_writing_active(/*all_cached=*/false, /*is_dense=*/false),
+                "default partial_writing_chunk=0 must be inactive");
+        require(!ctl.partial_writing_active(/*all_cached=*/true, /*is_dense=*/false),
+                "default partial_writing_chunk=0 inactive when all_cached");
+        require(!ctl.partial_writing_active(/*all_cached=*/false, /*is_dense=*/true),
+                "default partial_writing_chunk=0 inactive when dense");
+        require(ctl.partial_piece_calls(1024, 8) == 1, "default partial_piece_calls -> 1");
+        require(ctl.partial_writing_tokens(1024, 8192, 8) == 512, "default partial_writing_tokens -> 512");
+        require(ctl.next_chunk(1024, true, false) == 512, "default next_chunk(!all_cached) -> exact 512");
+    }
+
+    // 2) Opt-in 2048 and 4096 with max_rows=1024, max_read=8192, kPiece=8:
+    //    active ONLY for !all_cached && !is_dense; enters layer-major (n_calls>=2, tokens>=1024).
+    for (const int64_t target : {int64_t(2048), int64_t(4096)}) {
+        PrefillSliceConfig cfg;
+        cfg.partial_writing_chunk = target;
+        PrefillSliceController ctl(cfg);
+        require(ctl.partial_writing_active(/*all_cached=*/false, /*is_dense=*/false),
+                "opt-in partial_writing_chunk active for !all_cached && !is_dense");
+        require(!ctl.partial_writing_active(/*all_cached=*/true, /*is_dense=*/false),
+                "opt-in partial_writing_chunk must leave all_cached untouched");
+        require(!ctl.partial_writing_active(/*all_cached=*/false, /*is_dense=*/true),
+                "opt-in partial_writing_chunk must leave dense (total_experts==0) untouched");
+        require(!ctl.partial_writing_active(/*all_cached=*/true, /*is_dense=*/true),
+                "opt-in partial_writing_chunk must leave all_cached dense untouched");
+        const int64_t expected_calls = target / 1024;
+        const int64_t calls = ctl.partial_piece_calls(1024, 8, 8192);
+        const int64_t toks = ctl.partial_writing_tokens(1024, 8192, 8);
+        require(ctl.partial_piece_calls(1024, 8) == expected_calls, "2-arg partial_piece_calls matches target/max_rows");
+        require(calls == expected_calls, "3-arg partial_piece_calls matches target/max_rows");
+        require(toks == target, "partial_writing_tokens matches requested 2048/4096 chunk");
+        require(calls >= 2 && toks >= 1024 && toks <= 8192 && toks <= calls * 1024,
+                "partial writing piece satisfies layer-major and max_read bounds");
+        // Between pieces, active decode slots keep legacy 0.5 * piece_ms burst budget so they never starve.
+        require(std::fabs(ctl.decode_budget_ms(2000.0, false, toks) - 1000.0) < 1e-9,
+                "!all_cached keeps 0.5 * piece_ms decode burst between partial writing pieces");
+        require(ctl.decode_burst_continue(0, 0.0, 2000.0, false, toks),
+                "!all_cached runs decode burst after layer-major piece");
+    }
+
+    // 3) Clamping, 64-rounding, max_read bound, and kPiece * max_rows bound.
+    {
+        PrefillSliceConfig cfg_neg;
+        cfg_neg.partial_writing_chunk = -128;
+        require(PrefillSliceController(cfg_neg).config().partial_writing_chunk == 0, "negative clamps to 0 (off)");
+
+        PrefillSliceConfig cfg_lo;
+        cfg_lo.partial_writing_chunk = 512;
+        PrefillSliceController ctl_lo(cfg_lo);
+        require(ctl_lo.config().partial_writing_chunk == 1024, "positive < 1024 clamps up to 1024");
+        require(ctl_lo.partial_piece_calls(512, 8, 8192) == 2, "1024 with max_rows=512 -> 2 calls");
+        require(ctl_lo.partial_writing_tokens(512, 8192, 8) == 1024, "1024 with max_rows=512 -> 1024 tokens");
+        require(ctl_lo.partial_piece_calls(1024, 8, 8192) == 1,
+                "1024 with max_rows=1024 -> 1 call (consistent single eval slice)");
+        require(ctl_lo.partial_writing_tokens(1024, 8192, 8) == 1024, "1024 honors requested token cap");
+
+        PrefillSliceConfig cfg_round;
+        cfg_round.partial_writing_chunk = 2500;
+        PrefillSliceController ctl_round(cfg_round);
+        require(ctl_round.config().partial_writing_chunk == 2496, "2500 rounds down to 2496 (mult of 64)");
+        require(ctl_round.partial_piece_calls(1024, 8, 8192) == 3, "2496 with max_rows=1024 -> 3 calls");
+        require(ctl_round.partial_writing_tokens(1024, 8192, 8) == 2496, "2496 tokens within 3*1024 and max_read");
+
+        PrefillSliceConfig cfg_hi;
+        cfg_hi.partial_writing_chunk = 16384;
+        PrefillSliceController ctl_hi(cfg_hi);
+        require(ctl_hi.config().partial_writing_chunk == 8192, "16384 clamps down to 8192");
+        require(ctl_hi.partial_piece_calls(1024, 8, 4096) == 4, "max_read=4096 caps partial_piece_calls to 4");
+        require(ctl_hi.partial_writing_tokens(1024, 4096, 8) == 4096, "max_read=4096 caps partial_writing_tokens");
+        require(ctl_hi.partial_piece_calls(512, 8, 16384) == 8, "kPiece=8 caps partial_piece_calls to 8");
+        require(ctl_hi.partial_writing_tokens(512, 16384, 8) == 4096,
+                "partial_writing_tokens never exceeds piece_calls * max_rows");
+        require(ctl_hi.partial_piece_calls(1024, 8, 1024) == 1, "single-buffer max_read==max_rows caps calls to 1");
+        require(ctl_hi.partial_writing_tokens(1024, 1024, 8) == 1024,
+                "single-buffer max_read==max_rows caps tokens to max_read");
+    }
+
+    // 4) Environment parsing round-trip via PrefillSliceConfig::from_env()
+    {
+#if !defined(_WIN32)
+        unsetenv("STRATA_POLY_PARTIAL_WRITING_CHUNK");
+        require(PrefillSliceConfig::from_env().partial_writing_chunk == 0,
+                "unset STRATA_POLY_PARTIAL_WRITING_CHUNK defaults to 0");
+        setenv("STRATA_POLY_PARTIAL_WRITING_CHUNK", "0", 1);
+        require(PrefillSliceConfig::from_env().partial_writing_chunk == 0,
+                "STRATA_POLY_PARTIAL_WRITING_CHUNK=0 disables");
+        setenv("STRATA_POLY_PARTIAL_WRITING_CHUNK", "-1", 1);
+        require(PrefillSliceConfig::from_env().partial_writing_chunk == 0,
+                "STRATA_POLY_PARTIAL_WRITING_CHUNK=-1 disables");
+        setenv("STRATA_POLY_PARTIAL_WRITING_CHUNK", "512", 1);
+        require(PrefillSliceConfig::from_env().partial_writing_chunk == 1024,
+                "STRATA_POLY_PARTIAL_WRITING_CHUNK=512 clamps to 1024");
+        setenv("STRATA_POLY_PARTIAL_WRITING_CHUNK", "2048", 1);
+        require(PrefillSliceConfig::from_env().partial_writing_chunk == 2048,
+                "STRATA_POLY_PARTIAL_WRITING_CHUNK=2048");
+        setenv("STRATA_POLY_PARTIAL_WRITING_CHUNK", "2500", 1);
+        require(PrefillSliceConfig::from_env().partial_writing_chunk == 2496,
+                "STRATA_POLY_PARTIAL_WRITING_CHUNK=2500 rounds down to 2496");
+        setenv("STRATA_POLY_PARTIAL_WRITING_CHUNK", "4096", 1);
+        require(PrefillSliceConfig::from_env().partial_writing_chunk == 4096,
+                "STRATA_POLY_PARTIAL_WRITING_CHUNK=4096");
+        setenv("STRATA_POLY_PARTIAL_WRITING_CHUNK", "16384", 1);
+        require(PrefillSliceConfig::from_env().partial_writing_chunk == 8192,
+                "STRATA_POLY_PARTIAL_WRITING_CHUNK=16384 clamps to 8192");
+        unsetenv("STRATA_POLY_PARTIAL_WRITING_CHUNK");
+#endif
+    }
+    std::printf("PASS prefill_slice_test (partial_writing_chunk)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -437,5 +553,6 @@ int main() {
     test_batch_prefill_chunk_and_decode_cap();
     test_decode_gap_ms_mode();
     test_align_cache_every_for_max_rows();
+    test_partial_writing_chunk();
     return 0;
 }
