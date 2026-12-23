@@ -12162,7 +12162,8 @@ void Qwen4::on_end_read() {
 #if defined(STRATA_GPU_METAL)
 size_t Qwen4::metal_end_read_scratch_bytes() const noexcept {
     if (!poly::q4_metal_qsa_topk_part_release_enabled()) return 0;
-    return metal_detail::q4_qsa_mpp_store_bytes() + metal_detail::q4_qsa_mpp_k_store_bytes();
+    return metal_detail::q4_qsa_mpp_store_bytes() + metal_detail::q4_qsa_mpp_k_store_bytes() +
+           metal_detail::q4_qsa_topk_part_scratch_bytes();
 }
 
 void Qwen4::release_metal_end_read_scratch() {

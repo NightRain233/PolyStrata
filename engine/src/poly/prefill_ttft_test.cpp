@@ -4,6 +4,10 @@
 #include "strata/poly/kernels.hpp"
 #if defined(STRATA_GPU_METAL)
 #include "strata/gpu/metal.hpp"
+#include "../../metal/src/poly/gr_mpp_i8.hpp"
+#include "../../metal/src/poly/hw_topo.hpp"
+#include "../../metal/src/poly/moe_mpp_a10.hpp"
+#include "../../metal/src/poly/quantized.hpp"
 #include <unistd.h>
 #endif
 
@@ -2807,6 +2811,31 @@ public:
         opt_.vram_reserve_mib = vram_res_mib;
     }
     void set_max_vram_mib(int mib) { opt_.max_vram_mib = mib; }
+    void* stream_ptr() const { return st_; }
+    void setup_deferred_mmq_fixture(size_t total_bytes) {
+        constexpr size_t kStep = 4096;
+        metal_moe_mmq_total_ = total_bytes;
+        for (size_t i = 0; i < 6; ++i) metal_moe_mmq_at_[i] = std::min(i * kStep, total_bytes > kStep ? total_bytes - kStep : 0);
+        metal_moe_mmq_mixed_ = true;
+        metal_moe_mmq_captured_ = false;
+        metal_moe_mmq_base_ = nullptr;
+        gu_ = hx_ = dx_ = nullptr;
+        mq_ = mq2_ = mqu_ = nullptr;
+        metal_moe_mmq_deferred_.store(total_bytes > 0, std::memory_order_release);
+    }
+    void call_ensure_deferred_mmq() { ensure_metal_moe_mmq_buffers(); }
+    void call_release_deferred_mmq() { release_metal_moe_mmq_buffers(); }
+    void set_deferred_mmq_captured(bool v) { metal_moe_mmq_captured_ = v; }
+    bool deferred_mmq_flag() const { return metal_moe_mmq_deferred_.load(std::memory_order_acquire); }
+    void* deferred_mmq_base() const { return metal_moe_mmq_base_; }
+    bool deferred_mmq_ptrs_cleared() const {
+        return gu_ == nullptr && hx_ == nullptr && dx_ == nullptr &&
+               mq_ == nullptr && mq2_ == nullptr && mqu_ == nullptr;
+    }
+    bool deferred_mmq_ptrs_populated() const {
+        return gu_ != nullptr && hx_ != nullptr && dx_ != nullptr &&
+               mq_ != nullptr && mq2_ != nullptr && mqu_ != nullptr;
+    }
     bool is_dev_tracked(void* p) const {
         return std::find(dev_allocs_.begin(), dev_allocs_.end(), p) != dev_allocs_.end() ||
                dev_alloc_sizes_.find(p) != dev_alloc_sizes_.end();
@@ -3309,6 +3338,86 @@ void test_metal_temp_stage_reclaim_and_reseed() {
         require(eng.reseed_swaps_total() == 3, "STRATA_METAL_END_READ_RESEED_MAX=1 must apply exactly 1 swap");
         require(eng.layer_mut(1).slot[2] != nullptr && eng.layer_mut(0).slot[5] == nullptr,
                 "max=1 with draft_cache_boost=4.0x must pick boosted draft L1 e2 over trunk L0 e5");
+    }
+
+    // 4. DqStore release helper tier gate + end_read() lease safety + deferred MMQ Turn-2 cycle / capture guard.
+    {
+        namespace md = strata::poly::metal_detail;
+        struct OverrideGuard {
+            ~OverrideGuard() {
+                md::set_dq_store_release_for_test(-1);
+                md::set_hw_topo_override_for_test(nullptr);
+            }
+        } ov_guard;
+
+        md::MetalHwTopo topo = md::hw_topo();
+        const bool legacy_955 = strata::poly::metal_moe_mpp_a10_mode() >= 3 ||
+                                md::dense_i8_splitk_small_n_enabled() ||
+                                strata::poly::metal_gr_prefill_i8_enabled();
+
+        md::set_dq_store_release_for_test(-1);
+        topo.host_ram_bytes = 16 * GiB;
+        md::set_hw_topo_override_for_test(&topo);
+        require(md::dq_store_release_on_end_read_enabled(), "16 GiB defaults dq_store_release ON");
+
+        topo.host_ram_bytes = 18 * GiB;
+        md::set_hw_topo_override_for_test(&topo);
+        require(md::dq_store_release_on_end_read_enabled(), "18 GiB defaults dq_store_release ON");
+
+        topo.host_ram_bytes = 24 * GiB;
+        md::set_hw_topo_override_for_test(&topo);
+        require(md::dq_store_release_on_end_read_enabled() == legacy_955,
+                "24 GiB unset preserves #955 dq_store_release condition");
+
+        md::set_dq_store_release_for_test(1);
+        require(md::dq_store_release_on_end_read_enabled(), "override=1 enables dq_store_release on 24 GiB");
+
+        topo.host_ram_bytes = 16 * GiB;
+        md::set_hw_topo_override_for_test(&topo);
+        md::set_dq_store_release_for_test(0);
+        require(!md::dq_store_release_on_end_read_enabled(), "override=0 disables dq_store_release on 16 GiB");
+
+        // Verify active RAII lease blocks end_read() release and unleased end_read() releases cleanly.
+        md::set_dq_store_release_for_test(1);
+        MetalEndReadTestEngine eng;
+        eng.setup_temp_stage_fixture(256 * KiB, 16 * GiB, /*env_mode=*/0);
+        md::DqStoreLease lease = md::dq_store_ensure_leased(2 * MiB, eng.stream_ptr());
+        require(static_cast<bool>(lease) && md::dq_store_cap_bytes() >= 2 * MiB,
+                "dq_store_ensure_leased allocates DqStore");
+        eng.end_read(/*allow_refill=*/false);
+        require(md::dq_store_cap_bytes() >= 2 * MiB, "active DqStoreLease must block end_read() release");
+        lease.reset();
+        eng.end_read(/*allow_refill=*/false);
+        require(md::dq_store_cap_bytes() == 0 && md::dq_store_retired_bytes() == 0,
+                "unleased end_read() must release DqStore");
+
+        // Verify deferred MMQ materialize -> end_read() release -> Turn-2 re-materialize -> capture pin guard.
+        eng.setup_deferred_mmq_fixture(64 * KiB);
+        require(eng.deferred_mmq_flag() && eng.deferred_mmq_base() == nullptr,
+                "deferred MMQ fixture starts unmaterialized");
+        eng.call_ensure_deferred_mmq();
+        void* mmq_p1 = eng.deferred_mmq_base();
+        require(!eng.deferred_mmq_flag() && mmq_p1 != nullptr && eng.deferred_mmq_ptrs_populated(),
+                "Turn-1 ensure_metal_moe_mmq_buffers() materializes and populates pointers");
+        require(eng.is_dev_tracked(mmq_p1), "materialized deferred MMQ base must be tracked");
+
+        eng.end_read(/*allow_refill=*/false);
+        require(eng.deferred_mmq_flag() && eng.deferred_mmq_base() == nullptr && eng.deferred_mmq_ptrs_cleared(),
+                "end_read() releases uncaptured deferred MMQ and resets deferred flag/pointers");
+        require(!eng.is_dev_tracked(mmq_p1), "released deferred MMQ base must be untracked");
+
+        eng.call_ensure_deferred_mmq();
+        void* mmq_p2 = eng.deferred_mmq_base();
+        require(!eng.deferred_mmq_flag() && mmq_p2 != nullptr && eng.deferred_mmq_ptrs_populated(),
+                "Turn-2 ensure_metal_moe_mmq_buffers() re-materializes cleanly");
+        eng.set_deferred_mmq_captured(true);
+        eng.end_read(/*allow_refill=*/false);
+        require(!eng.deferred_mmq_flag() && eng.deferred_mmq_base() == mmq_p2 && eng.deferred_mmq_ptrs_populated(),
+                "captured deferred MMQ must stay resident across end_read()");
+        eng.set_deferred_mmq_captured(false);
+        eng.call_release_deferred_mmq();
+        require(eng.deferred_mmq_flag() && eng.deferred_mmq_base() == nullptr && eng.deferred_mmq_ptrs_cleared(),
+                "uncaptured release_metal_moe_mmq_buffers() frees deferred MMQ after clearing capture flag");
     }
 
     std::printf("  [PASS] test_metal_temp_stage_reclaim_and_reseed\n");

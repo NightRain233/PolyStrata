@@ -24253,6 +24253,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_DQ_STORE_RELEASE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/quantized.cpp",
+     "line": 1000,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "rollback",
+   "owner": "metal/poly",
+   "note": "Release uncaptured DqStore scratch in end_read() and dq_cache_free() (0/1, off/on, false/true). Default on for <= 18 GiB (16 GB tier) unified memory; above 18 GiB keeps the #955 Apple10/splitk/GR-i8 condition unless explicitly overridden.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_DRAFT_VOCAB",
    "backends": [
     "metal"

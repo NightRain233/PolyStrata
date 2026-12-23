@@ -13,6 +13,7 @@
 #include "moe_i8.hpp"
 #include "dense_a10.hpp"
 #include "gr_mpp_i8.hpp"
+#include "metal_balanced_budget.hpp"
 #include "mmq.hpp"
 #include <algorithm>
 #include <atomic>
@@ -683,6 +684,7 @@ bool dense_i8_splitk_small_n_env() noexcept {
     return on;
 }
 std::atomic<int> dense_i8_splitk_small_n_override{-1};
+std::atomic<int> dq_store_release_override{-1};
 enum class DenseI8Mode : int { Off = 0, K256 = 1, Row = 2 };
 struct DenseI8Env {
     DenseI8Mode mode = DenseI8Mode::Off;
@@ -993,6 +995,19 @@ void dq_store_release_uncaptured(void* s) noexcept {
         dq_store().release_uncaptured(s);
     } catch (...) {
     }
+}
+bool dq_store_release_on_end_read_enabled() noexcept {
+    static const int env = parse_optional_bool_env("STRATA_METAL_DQ_STORE_RELEASE");
+    const int ov = dq_store_release_override.load(std::memory_order_acquire);
+    const int mode = (ov >= 0) ? ov : env;
+    const uint64_t ram = hw_topo().host_ram_bytes ? hw_topo().host_ram_bytes : dq_host_ram_bytes();
+    const bool legacy_955 = metal_moe_mpp_a10_mode() >= 3 ||
+                            dense_i8_splitk_small_n_enabled() ||
+                            metal_gr_prefill_i8_enabled();
+    return metal_dq_store_release_enabled_calc(ram, mode, legacy_955);
+}
+void set_dq_store_release_for_test(int mode) noexcept {
+    dq_store_release_override.store(mode, std::memory_order_release);
 }
 void dq_store_end_lease() noexcept {
     dq_store().end_lease();
@@ -3348,9 +3363,7 @@ void dq_cache_resume(void* s) { metal_detail::layer_dq_cache().resume(s); }
 void dq_cache_end_read(void* s) { metal_detail::layer_dq_cache().end_read(s); }
 void dq_cache_free(void* s) {
     metal_detail::layer_dq_cache().free_arena(s);
-    if (metal_moe_mpp_a10_mode() >= 3 ||
-        metal_detail::dense_i8_splitk_small_n_enabled() ||
-        metal_gr_prefill_i8_enabled()) {
+    if (metal_detail::dq_store_release_on_end_read_enabled()) {
         metal_detail::dq_store_release_uncaptured(s);
     }
 }

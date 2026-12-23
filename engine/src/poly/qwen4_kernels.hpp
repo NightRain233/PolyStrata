@@ -883,6 +883,7 @@ bool qsa_score_v4_enabled() noexcept;
 void set_qsa_score_v4_for_test(int mode) noexcept;
 size_t q4_qsa_mpp_store_bytes() noexcept;
 size_t q4_qsa_mpp_k_store_bytes() noexcept;
+size_t q4_qsa_topk_part_scratch_bytes() noexcept;
 void q4_qsa_mpp_reset_capture_pin_for_test() noexcept;
 }  // namespace metal_detail
 #else

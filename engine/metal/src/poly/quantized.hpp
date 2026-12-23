@@ -174,6 +174,12 @@ size_t dq_store_retired_bytes() noexcept;
 /// no active RAII lease is held, and the calling stream is not capturing. Synchronizes before freeing
 /// and invalidates DenseI8XCache under the store lock.
 void dq_store_release_uncaptured(void* s) noexcept;
+/// Whether end_read() / dq_cache_free() should release uncaptured DqStore scratch
+/// (STRATA_METAL_DQ_STORE_RELEASE: 0 disables, 1 enables, unset defaults ON on <= 18 GiB unified memory
+/// and keeps the #955 Apple10/splitk/GR-i8 condition everywhere else).
+bool dq_store_release_on_end_read_enabled() noexcept;
+/// Test-only override for STRATA_METAL_DQ_STORE_RELEASE: -1 = read env, 0 = force off, 1 = force on.
+void set_dq_store_release_for_test(int mode) noexcept;
 /// Test-only hook to clear DqStore's sticky capture pin after isolated capture-pin unit tests.
 void dq_store_reset_capture_pin_for_test() noexcept;
 /// Thread-local RAII guard to keep Mmq::mul() on FP16 even when STRATA_METAL_DENSE_I8 is active

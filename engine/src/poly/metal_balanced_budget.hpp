@@ -595,6 +595,18 @@ constexpr bool metal_end_read_reseed_enabled_calc(bool metal_balanced, bool all_
     return env_override > 0;
 }
 
+// Gate uncaptured DqStore release in end_read() / dq_cache_free() via STRATA_METAL_DQ_STORE_RELEASE:
+// env_override == 0 disables, > 0 enables, unset (< 0) defaults ON strictly on <= 18 GiB unified memory
+// and otherwise preserves the #955 condition so unmeasured tiers stay byte-identical.
+constexpr bool metal_dq_store_release_enabled_calc(uint64_t host_ram_bytes,
+                                                   int env_override,
+                                                   bool legacy_955_enabled) noexcept {
+    if (env_override == 0) return false;
+    if (env_override > 0) return true;
+    if (host_ram_bytes > 0 && host_ram_bytes <= kMetal16GbTierMaxBytes) return true;
+    return legacy_955_enabled;
+}
+
 // Plan bounded in-place hot-for-cold VRAM expert replacements matched strictly within identical L.trade
 // size classes (0 bytes of new VRAM allocated). Only pairs with hot.score > cold.score * min_ratio are selected.
 inline std::vector<MetalEndReadReseedPair> metal_plan_end_read_reseed_calc(

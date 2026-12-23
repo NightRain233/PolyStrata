@@ -1977,6 +1977,9 @@ void Engine::release_metal_moe_mmq_buffers() {
     gu_ = hx_ = dx_ = nullptr;
     mq_ = mq2_ = mqu_ = nullptr;
     metal_moe_mmq_deferred_.store(metal_moe_mmq_total_ > 0, std::memory_order_release);
+    std::fprintf(stderr,
+                 "strata-poly: Metal skip-unused-MMQ released deferred %.1f MiB (gu/hx/dx/mq/mq2/mqu)\n",
+                 (double) metal_moe_mmq_total_ / 1048576.0);
 }
 #endif
 
@@ -11756,14 +11759,13 @@ void Engine::end_read(bool allow_refill) {
     lend_give();
 #if defined(STRATA_GPU_METAL)
     const bool not_capturing = !in_read_ && !gpu::stream_capturing(static_cast<gpu::Stream>(st_));
-    const bool release_deferred_mmq = metal_moe_mmq_base_ != nullptr && not_capturing;
+    const bool release_deferred_mmq =
+        metal_moe_mmq_base_ != nullptr && !metal_moe_mmq_captured_ && not_capturing;
     const bool release_moe_a10 =
         not_capturing && metal_detail::moe_mpp_a10_scratch_allocated_bytes() > 0;
     const bool release_dq_store =
         not_capturing &&
-        (poly::metal_moe_mpp_a10_mode() >= 3 ||
-         metal_detail::dense_i8_splitk_small_n_enabled() ||
-         poly::metal_gr_prefill_i8_enabled()) &&
+        metal_detail::dq_store_release_on_end_read_enabled() &&
         (metal_detail::dq_store_cap_bytes() > 0 || metal_detail::dq_store_retired_bytes() > 0);
     const bool release_model_scratch = not_capturing && metal_end_read_scratch_bytes() > 0;
     const bool want_free_prompt =

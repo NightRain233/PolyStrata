@@ -934,6 +934,35 @@ void test_end_read_reseed_planner() {
     }
 }
 
+void test_dq_store_release_tier_gate() {
+    constexpr uint64_t total_16g = 16 * GiB;
+    constexpr uint64_t total_18g = 18 * GiB;
+    constexpr uint64_t total_18g_plus = 18 * GiB + 1;
+    constexpr uint64_t total_24g = 24 * GiB;
+
+    // Unset (-1): strictly <= 18 GiB defaults ON regardless of #955 flags.
+    CHECK(metal_dq_store_release_enabled_calc(total_16g, -1, false));
+    CHECK(metal_dq_store_release_enabled_calc(total_16g, -1, true));
+    CHECK(metal_dq_store_release_enabled_calc(total_18g, -1, false));
+    CHECK(metal_dq_store_release_enabled_calc(total_18g, -1, true));
+
+    // Unset (-1): > 18 GiB or unknown RAM (0) preserves exact #955 condition.
+    CHECK(!metal_dq_store_release_enabled_calc(total_18g_plus, -1, false));
+    CHECK(metal_dq_store_release_enabled_calc(total_18g_plus, -1, true));
+    CHECK(!metal_dq_store_release_enabled_calc(total_24g, -1, false));
+    CHECK(metal_dq_store_release_enabled_calc(total_24g, -1, true));
+    CHECK(!metal_dq_store_release_enabled_calc(0, -1, false));
+    CHECK(metal_dq_store_release_enabled_calc(0, -1, true));
+
+    // Explicit rollback (=0) disables everywhere; explicit opt-in (=1) enables everywhere.
+    for (uint64_t ram : {uint64_t(0), total_16g, total_18g, total_18g_plus, total_24g}) {
+        CHECK(!metal_dq_store_release_enabled_calc(ram, 0, false));
+        CHECK(!metal_dq_store_release_enabled_calc(ram, 0, true));
+        CHECK(metal_dq_store_release_enabled_calc(ram, 1, false));
+        CHECK(metal_dq_store_release_enabled_calc(ram, 1, true));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -950,6 +979,7 @@ int main() {
     test_kv_growth_reclaim_plan();
     test_end_read_reclaim_policy();
     test_end_read_reseed_planner();
+    test_dq_store_release_tier_gate();
     std::printf("poly_metal_balanced_budget_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
 }
