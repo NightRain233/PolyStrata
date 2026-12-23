@@ -405,6 +405,7 @@ int test_policy_and_guards(g::Stream s, bool is_a10) {
     p::metal_qsa_a10_fexp_set_override(-1);
     p::metal_qsa_a10_merge_v2_set_override(-1);
     p::metal_qsa_a10_cow_set_override(-1);
+    p::metal_qsa_a10_solo_cow_set_override(-1);
     p::metal_qsa_seqs_split_boost_set_override(-1);
     p::metal_qsa_decode_shared_pfx_set_override(-1);
 
@@ -419,6 +420,9 @@ int test_policy_and_guards(g::Stream s, bool is_a10) {
     }
     if (!std::getenv("STRATA_METAL_QSA_A10_COW")) {
         expect(!p::metal_qsa_a10_cow_enabled(), "QSA_A10_COW must default OFF");
+    }
+    if (!std::getenv("STRATA_METAL_QSA_A10_SOLO_COW")) {
+        expect(!p::metal_qsa_a10_solo_cow_enabled(), "QSA_A10_SOLO_COW must default OFF");
     }
     if (!std::getenv("STRATA_METAL_QSA_SEQS_SPLIT_BOOST")) {
         expect(!p::metal_qsa_seqs_split_boost_enabled(), "QSA_SEQS_SPLIT_BOOST must default OFF");
@@ -460,12 +464,14 @@ int test_policy_and_guards(g::Stream s, bool is_a10) {
         p::metal_qsa_a10_fexp_set_override(1);
         p::metal_qsa_a10_merge_v2_set_override(1);
         p::metal_qsa_a10_cow_set_override(1);
+        p::metal_qsa_a10_solo_cow_set_override(1);
         p::metal_qsa_seqs_split_boost_set_override(16);
         p::metal_qsa_decode_shared_pfx_set_override(1);
         expect(!p::metal_qsa_a10_fast_enabled(), "non-Apple10: fast must stay OFF even with override=1");
         expect(!p::metal_qsa_a10_fexp_enabled(), "non-Apple10: fexp must stay OFF even with override=1");
         expect(!p::metal_qsa_a10_merge_v2_enabled(), "non-Apple10: merge_v2 must stay OFF even with override=1");
         expect(!p::metal_qsa_a10_cow_enabled(), "non-Apple10: cow must stay OFF even with override=1");
+        expect(!p::metal_qsa_a10_solo_cow_enabled(), "non-Apple10: solo_cow must stay OFF even with override=1");
         expect(!p::metal_qsa_seqs_split_boost_enabled(), "non-Apple10: boost must stay OFF even with override=1");
         expect(!p::metal_qsa_decode_shared_pfx_enabled(), "non-Apple10: shared_pfx must stay OFF even with override=1");
         expect(md::q4_qsa_mpp_store_bytes() == 0, "non-Apple10: QsaMppStore must remain 0 bytes");
@@ -474,11 +480,13 @@ int test_policy_and_guards(g::Stream s, bool is_a10) {
         p::metal_qsa_a10_fexp_set_override(1);
         p::metal_qsa_a10_merge_v2_set_override(1);
         p::metal_qsa_a10_cow_set_override(1);
+        p::metal_qsa_a10_solo_cow_set_override(1);
         p::metal_qsa_seqs_split_boost_set_override(16);
         expect(!p::metal_qsa_a10_fast_enabled(), "Apple10: fast=0 disables fast");
         expect(!p::metal_qsa_a10_fexp_enabled(), "Apple10: fast=0 disables fexp");
         expect(!p::metal_qsa_a10_merge_v2_enabled(), "Apple10: fast=0 disables merge_v2");
         expect(!p::metal_qsa_a10_cow_enabled(), "Apple10: fast=0 disables cow");
+        expect(!p::metal_qsa_a10_solo_cow_enabled(), "Apple10: fast=0 disables solo_cow");
         expect(!p::metal_qsa_seqs_split_boost_enabled(), "Apple10: fast=0 disables seqs_split_boost");
 
         p::metal_qsa_a10_fast_set_override(1);
@@ -486,11 +494,16 @@ int test_policy_and_guards(g::Stream s, bool is_a10) {
         expect(p::metal_qsa_a10_fexp_enabled(), "Apple10: fast=1+fexp=1 enables fexp");
         expect(p::metal_qsa_a10_merge_v2_enabled(), "Apple10: fast=1+merge_v2=1 enables merge_v2");
         expect(p::metal_qsa_a10_cow_enabled(), "Apple10: fast=1+cow=1 enables cow");
+        expect(p::metal_qsa_a10_solo_cow_enabled(), "Apple10: fast=1+cow=1+solo_cow=1 enables solo_cow");
         expect(p::metal_qsa_seqs_split_boost_enabled(), "Apple10: fast=1+merge_v2=1+boost=16 enables boost");
         expect(p::metal_qsa_seqs_split_boost() == 16, "Apple10: boost value == 16");
 
+        p::metal_qsa_a10_solo_cow_set_override(0);
+        expect(!p::metal_qsa_a10_solo_cow_enabled(), "Apple10: solo_cow=0 disables solo_cow");
+        p::metal_qsa_a10_solo_cow_set_override(1);
         p::metal_qsa_a10_cow_set_override(0);
         expect(!p::metal_qsa_a10_cow_enabled(), "Apple10: cow=0 disables cow");
+        expect(!p::metal_qsa_a10_solo_cow_enabled(), "Apple10: cow=0 disables solo_cow");
 
         p::metal_qsa_a10_merge_v2_set_override(0);
         expect(!p::metal_qsa_seqs_split_boost_enabled(), "Apple10: merge_v2=0 disables seqs_split_boost");
@@ -501,6 +514,7 @@ int test_policy_and_guards(g::Stream s, bool is_a10) {
     p::metal_qsa_a10_fexp_set_override(-1);
     p::metal_qsa_a10_merge_v2_set_override(-1);
     p::metal_qsa_a10_cow_set_override(-1);
+    p::metal_qsa_a10_solo_cow_set_override(-1);
     p::metal_qsa_seqs_split_boost_set_override(-1);
     p::metal_qsa_decode_shared_pfx_set_override(-1);
 
@@ -2186,6 +2200,469 @@ int test_shared_pfx_score(g::Stream s, std::mt19937& rng, bool is_a10) {
     return bad;
 }
 
+int test_qsa_a10_solo_cow_parity(g::Stream s, std::mt19937& rng, bool is_a10) {
+    int bad = 0;
+    auto expect = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("FAIL solo_cow: %s\n", msg);
+            ++bad;
+        }
+    };
+
+    struct SoloCowRestore {
+        ~SoloCowRestore() {
+            p::metal_qsa_a10_fast_set_override(-1);
+            p::metal_qsa_a10_fexp_set_override(-1);
+            p::metal_qsa_a10_merge_v2_set_override(-1);
+            p::metal_qsa_a10_cow_set_override(-1);
+            p::metal_qsa_a10_solo_cow_set_override(-1);
+            p::metal_qsa_seqs_split_boost_set_override(-1);
+            p::set_qsa_merge_gate_q8_for_test(-1);
+            md::set_hw_topo_override_for_test(nullptr);
+        }
+    } restore;
+
+    const int n_head = 16;
+    const int n_kv = 2;
+    const int d_inner = n_head * kDim;
+    const float scale = 1.0f / std::sqrt(float(kDim));
+    const int sel_cap = 1024;
+    const int pfx_cells = 256;
+    const int sfx_cells = 512;
+    const size_t part_floats = size_t(16) * size_t(n_head) * 64u * size_t(kDim + 2);
+    Buffer d_part(part_floats * sizeof(float));
+
+    HostKvPool hpfx = make_kv_pool(pfx_cells, n_kv, /*is_q8=*/true, rng, 0, 0, 0.9f);
+    HostKvPool hsfx = make_kv_pool(sfx_cells, n_kv, /*is_q8=*/true, rng, 0, 0, 0.45f);
+    DevKvPool dpfx(hpfx), dsfx(hsfx);
+
+    p::QsaKv2Seg pfx{};
+    pfx.k = {dpfx.k_buf.as<int8_t>(), dpfx.k_sc.as<uint16_t>()};
+    pfx.v = {dpfx.v_buf.as<int8_t>(), dpfx.v_sc.as<uint16_t>()};
+    pfx.pfx_len = pfx_cells;
+
+    // 1. Default-OFF rollback & dependency gate checks (before any topo override)
+    {
+        std::vector<float> h_q = rand_vec(size_t(4) * size_t(d_inner), rng, -0.5f, 0.5f);
+        std::vector<int32_t> h_ids(size_t(4) * size_t(sel_cap), 0);
+        std::vector<int32_t> h_cnt = {16, 16, 16, 16};
+        for (int r = 0; r < 4; ++r) {
+            for (int j = 0; j < 16; ++j) h_ids[size_t(r) * size_t(sel_cap) + size_t(j)] = pfx_cells - 8 + j;
+        }
+        Buffer d_q(h_q);
+        Buffer d_ids(h_ids.size() * sizeof(int32_t));
+        d_ids.put(h_ids.data(), h_ids.size() * sizeof(int32_t));
+        Buffer d_cnt(h_cnt.size() * sizeof(int32_t));
+        d_cnt.put(h_cnt.data(), h_cnt.size() * sizeof(int32_t));
+        Buffer d_out(size_t(4) * size_t(d_inner) * sizeof(float));
+
+        if (!is_a10) {
+            p::metal_qsa_a10_fast_set_override(1);
+            p::metal_qsa_a10_cow_set_override(1);
+            p::metal_qsa_a10_solo_cow_set_override(1);
+            expect(!p::metal_qsa_a10_solo_cow_enabled(), "non-Apple10: solo_cow stays OFF");
+            expect(!p::q4_qsa_a10_attend_solo_cow_try(
+                       d_q.as<float>(), dsfx.kq8(), dsfx.vq8(), &pfx,
+                       d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                       nullptr, nullptr, d_out.as<float>(), nullptr,
+                       d_part.as<float>(), part_floats, kDim, n_head, n_kv, 4, scale, 0, s),
+                   "non-Apple10: solo_cow_try returns false");
+        }
+
+        // Activate Apple10 topo (no-op on real Apple10; enables full SIMT guard & live parity on Apple9 M4).
+        md::MetalHwTopo a10_topo{};
+        a10_topo.is_apple10 = true;
+        a10_topo.gpu_gen = 17;
+        a10_topo.gpu_cores = 40;
+        a10_topo.host_ram_bytes = uint64_t(64) << 30;
+        if (!is_a10) md::set_hw_topo_override_for_test(&a10_topo);
+
+        // Toggle rollback checks
+        p::metal_qsa_a10_fast_set_override(1);
+        p::metal_qsa_a10_cow_set_override(1);
+        p::metal_qsa_a10_solo_cow_set_override(0);
+        expect(!p::metal_qsa_a10_solo_cow_enabled(), "solo_cow=0 disables");
+        expect(!p::q4_qsa_a10_attend_solo_cow_try(
+                   d_q.as<float>(), dsfx.kq8(), dsfx.vq8(), &pfx,
+                   d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                   nullptr, nullptr, d_out.as<float>(), nullptr,
+                   d_part.as<float>(), part_floats, kDim, n_head, n_kv, 4, scale, 0, s),
+               "solo_cow=0 returns false");
+
+        p::metal_qsa_a10_cow_set_override(0);
+        p::metal_qsa_a10_solo_cow_set_override(1);
+        expect(!p::metal_qsa_a10_solo_cow_enabled(), "cow=0 disables solo_cow");
+        expect(!p::q4_qsa_a10_attend_solo_cow_try(
+                   d_q.as<float>(), dsfx.kq8(), dsfx.vq8(), &pfx,
+                   d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                   nullptr, nullptr, d_out.as<float>(), nullptr,
+                   d_part.as<float>(), part_floats, kDim, n_head, n_kv, 4, scale, 0, s),
+               "cow=0 blocks solo_cow_try");
+
+        p::metal_qsa_a10_fast_set_override(0);
+        p::metal_qsa_a10_cow_set_override(1);
+        p::metal_qsa_a10_solo_cow_set_override(1);
+        expect(!p::metal_qsa_a10_solo_cow_enabled(), "fast=0 disables solo_cow");
+
+        // 2. Guard rejection tests with all toggles ON
+        p::metal_qsa_a10_fast_set_override(1);
+        p::metal_qsa_a10_cow_set_override(1);
+        p::metal_qsa_a10_solo_cow_set_override(1);
+        expect(p::metal_qsa_a10_solo_cow_enabled(), "all 3 toggles ON enables solo_cow");
+
+        expect(!p::q4_qsa_a10_attend_solo_cow_try(
+                   d_q.as<float>(), dsfx.kq8(), dsfx.vq8(), &pfx,
+                   d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                   nullptr, nullptr, d_out.as<float>(), nullptr,
+                   d_part.as<float>(), part_floats, kDim, n_head, n_kv, 4, scale, /*ring=*/64, s),
+               "guard: ring > 0 returns false");
+        expect(!p::q4_qsa_a10_attend_solo_cow_try(
+                   d_q.as<float>(), dsfx.kq8(), dsfx.vq8(), &pfx,
+                   d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                   nullptr, nullptr, d_out.as<float>(), nullptr,
+                   d_part.as<float>(), part_floats, kDim, n_head, n_kv, 4, scale, /*ring=*/-1, s),
+               "guard: ring < 0 returns false");
+        {
+            p::Kvq8 bad_k = dsfx.kq8();
+            bad_k.rs = size_t(n_kv) * 256ULL + 64ULL;
+            expect(!p::q4_qsa_a10_attend_solo_cow_try(
+                       d_q.as<float>(), bad_k, dsfx.vq8(), &pfx,
+                       d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                       nullptr, nullptr, d_out.as<float>(), nullptr,
+                       d_part.as<float>(), part_floats, kDim, n_head, n_kv, 4, scale, 0, s),
+                   "guard: non-contiguous kq8.rs returns false");
+        }
+        {
+            p::Kvq8 bad_v = dsfx.vq8();
+            bad_v.rs = size_t(n_kv) * 256ULL + 64ULL;
+            expect(!p::q4_qsa_a10_attend_solo_cow_try(
+                       d_q.as<float>(), dsfx.kq8(), bad_v, &pfx,
+                       d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                       nullptr, nullptr, d_out.as<float>(), nullptr,
+                       d_part.as<float>(), part_floats, kDim, n_head, n_kv, 4, scale, 0, s),
+                   "guard: non-contiguous vq8.rs returns false");
+        }
+        expect(!p::q4_qsa_a10_attend_solo_cow_try(
+                   d_q.as<float>(), dsfx.kq8(), dsfx.vq8(), &pfx,
+                   d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                   nullptr, nullptr, d_out.as<float>(), nullptr,
+                   d_part.as<float>(), part_floats, kDim, n_head, n_kv, /*rows=*/17, scale, 0, s),
+               "guard: rows > 16 returns false");
+        expect(!p::q4_qsa_a10_attend_solo_cow_try(
+                   d_q.as<float>(), dsfx.kq8(), dsfx.vq8(), &pfx,
+                   d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                   nullptr, nullptr, d_out.as<float>(), nullptr,
+                   d_part.as<float>(), part_floats, kDim, n_head, n_kv, /*rows=*/0, scale, 0, s),
+               "guard: rows == 0 returns false");
+        expect(!p::q4_qsa_a10_attend_solo_cow_try(
+                   d_q.as<float>(), dsfx.kq8(), dsfx.vq8(), &pfx,
+                   d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                   nullptr, nullptr, d_out.as<float>(), nullptr,
+                   d_part.as<float>(), part_floats, /*dim=*/128, n_head, n_kv, 4, scale, 0, s),
+               "guard: dim != 256 returns false");
+        {
+            p::QsaKv2Seg pfx0 = pfx;
+            pfx0.pfx_len = 0;
+            expect(!p::q4_qsa_a10_attend_solo_cow_try(
+                       d_q.as<float>(), dsfx.kq8(), dsfx.vq8(), &pfx0,
+                       d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                       nullptr, nullptr, d_out.as<float>(), nullptr,
+                       d_part.as<float>(), part_floats, kDim, n_head, n_kv, 4, scale, 0, s),
+                   "guard: pfx_len == 0 returns false");
+            pfx0.pfx_len = -8;
+            expect(!p::q4_qsa_a10_attend_solo_cow_try(
+                       d_q.as<float>(), dsfx.kq8(), dsfx.vq8(), &pfx0,
+                       d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                       nullptr, nullptr, d_out.as<float>(), nullptr,
+                       d_part.as<float>(), part_floats, kDim, n_head, n_kv, 4, scale, 0, s),
+                   "guard: pfx_len < 0 returns false");
+        }
+        expect(!p::q4_qsa_a10_attend_solo_cow_try(
+                   d_q.as<float>(), dsfx.kq8(), dsfx.vq8(), nullptr,
+                   d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                   nullptr, nullptr, d_out.as<float>(), nullptr,
+                   d_part.as<float>(), part_floats, kDim, n_head, n_kv, 4, scale, 0, s),
+               "guard: null pfx returns false");
+        {
+            p::QsaKv2Seg bad_pfx = pfx;
+            bad_pfx.k.codes = nullptr;
+            expect(!p::q4_qsa_a10_attend_solo_cow_try(
+                       d_q.as<float>(), dsfx.kq8(), dsfx.vq8(), &bad_pfx,
+                       d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                       nullptr, nullptr, d_out.as<float>(), nullptr,
+                       d_part.as<float>(), part_floats, kDim, n_head, n_kv, 4, scale, 0, s),
+                   "guard: null pfx.k.codes returns false");
+        }
+        // kq8.rs == 0 (default contiguous) must succeed
+        {
+            p::Kvq8 k0 = dsfx.kq8();
+            p::Kvq8 v0 = dsfx.vq8();
+            k0.rs = 0;
+            v0.rs = 0;
+            expect(p::q4_qsa_a10_attend_solo_cow_try(
+                       d_q.as<float>(), k0, v0, &pfx,
+                       d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                       nullptr, nullptr, d_out.as<float>(), nullptr,
+                       d_part.as<float>(), part_floats, kDim, n_head, n_kv, 4, scale, 0, s),
+                   "kq8.rs == 0 default contiguous must succeed");
+            ck(g::stream_synchronize(s));
+        }
+
+        if (!is_a10) md::set_hw_topo_override_for_test(nullptr);
+    }
+
+    // 3. Numerical parity across rows = 1, 4, 6, 8, 16 via BOTH public hooks
+    //    (q4_qsa_attend and q4_qsa_attend_gated_try with out==nullptr & out!=nullptr) vs reference (SOLO_COW=0) & CPU.
+    md::MetalHwTopo a10_topo{};
+    a10_topo.is_apple10 = true;
+    a10_topo.gpu_gen = 17;
+    a10_topo.gpu_cores = 40;
+    a10_topo.host_ram_bytes = uint64_t(64) << 30;
+
+    const int row_cases[] = {1, 4, 6, 8, 16};
+    const int cnt_pat[8] = {259, 0, 13, 515, 7, 1024, 65, 3};
+    p::set_qsa_merge_gate_q8_for_test(1);
+
+    for (int rows : row_cases) {
+        std::vector<float> h_q = rand_vec(size_t(rows) * size_t(d_inner), rng, -0.5f, 0.5f);
+        std::vector<float> h_qg = rand_vec(size_t(rows) * size_t(2 * d_inner), rng, -1.5f, 1.5f);
+        std::vector<int32_t> h_cnt(size_t(rows), 0);
+        std::vector<int32_t> h_ids(size_t(rows) * size_t(sel_cap), -1);
+        std::vector<float> ref_cpu(size_t(rows) * size_t(d_inner), 0.0f);
+        std::uniform_int_distribution<int> id_dist(0, pfx_cells + sfx_cells - 1);
+
+        for (int r = 0; r < rows; ++r) {
+            const int cnt = (rows == 1) ? 317 : cnt_pat[r % 8];
+            h_cnt[size_t(r)] = cnt;
+            int32_t* row_ids = h_ids.data() + size_t(r) * size_t(sel_cap);
+            for (int j = 0; j < cnt; ++j) {
+                row_ids[j] = id_dist(rng);
+            }
+            if (cnt >= 6) {
+                row_ids[0] = 0;
+                row_ids[1] = pfx_cells - 1;
+                row_ids[2] = pfx_cells;
+                row_ids[3] = pfx_cells + 1;
+                row_ids[4] = pfx_cells / 2;
+                row_ids[cnt - 1] = pfx_cells;
+            } else if (cnt >= 3) {
+                row_ids[0] = pfx_cells - 1;
+                row_ids[1] = pfx_cells;
+                row_ids[2] = pfx_cells + 11;
+            }
+            auto r1 = cpu_ref_attend_cow_row(h_q.data() + size_t(r) * size_t(d_inner),
+                                             &hpfx, hsfx, pfx_cells,
+                                             row_ids, cnt, n_head, n_kv, scale);
+            std::memcpy(ref_cpu.data() + size_t(r) * size_t(d_inner), r1.data(), size_t(d_inner) * sizeof(float));
+        }
+        const std::vector<float> ref_gated = apply_gate_ref(ref_cpu, h_qg, rows, n_head);
+
+        const size_t out_n = size_t(rows) * size_t(d_inner);
+        const size_t q8_b = size_t(rows) * q8_1_row_bytes(d_inner);
+        Buffer d_q(h_q), d_qg(h_qg);
+        Buffer d_ids(h_ids.size() * sizeof(int32_t));
+        d_ids.put(h_ids.data(), h_ids.size() * sizeof(int32_t));
+        Buffer d_cnt(h_cnt.size() * sizeof(int32_t));
+        d_cnt.put(h_cnt.data(), h_cnt.size() * sizeof(int32_t));
+        Buffer d_out_ref(out_n * sizeof(float));
+        Buffer d_out_got(out_n * sizeof(float));
+        Buffer d_q8_ref(q8_b);
+        Buffer d_q8_got(q8_b);
+
+        // Reference runs on real host hardware with SOLO_COW=0
+        if (!is_a10) md::set_hw_topo_override_for_test(nullptr);
+        p::metal_qsa_a10_fast_set_override(1);
+        p::metal_qsa_a10_cow_set_override(1);
+        p::metal_qsa_a10_solo_cow_set_override(0);
+        p::metal_qsa_a10_fexp_set_override(0);
+        p::metal_qsa_a10_merge_v2_set_override(0);
+        p::metal_qsa_seqs_split_boost_set_override(0);
+
+        ck(g::memset_device(d_out_ref.ptr, 0xFF, out_n * sizeof(float)));
+        p::q4_qsa_attend(d_q.as<float>(), nullptr, nullptr, dsfx.kq8(), dsfx.vq8(),
+                         d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                         d_out_ref.as<float>(), d_part.as<float>(), part_floats,
+                         kDim, n_head, n_kv, rows, scale, 0, s, &pfx);
+        ck(g::memset_device(d_q8_ref.ptr, 0xFF, q8_b));
+        const bool ref_g_ok = p::q4_qsa_attend_gated_try(
+            d_q.as<float>(), nullptr, nullptr, dsfx.kq8(), dsfx.vq8(),
+            d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+            nullptr, d_qg.as<float>(), d_q8_ref.ptr, d_part.as<float>(), part_floats,
+            kDim, n_head, n_kv, rows, scale, 0, s, &pfx);
+        expect(ref_g_ok, "reference gated_try(SOLO_COW=0) launched");
+        ck(g::stream_synchronize(s));
+        const auto gpu_ref_f32 = d_out_ref.read<float>(out_n);
+        const auto gpu_ref_q8 = decode_q8_1_rows(d_q8_ref.read<uint8_t>(q8_b), rows, d_inner);
+
+        // Solo-CoW runs (mode 0: standard; mode 1: fexp + merge_v2 + boost=16)
+        if (!is_a10) md::set_hw_topo_override_for_test(&a10_topo);
+        for (int cfg = 0; cfg < 2; ++cfg) {
+            const bool fexp = (cfg == 1);
+            p::metal_qsa_a10_fast_set_override(1);
+            p::metal_qsa_a10_cow_set_override(1);
+            p::metal_qsa_a10_solo_cow_set_override(1);
+            p::metal_qsa_a10_fexp_set_override(fexp ? 1 : 0);
+            p::metal_qsa_a10_merge_v2_set_override(fexp ? 1 : 0);
+            p::metal_qsa_seqs_split_boost_set_override(fexp ? 16 : 0);
+
+            auto check_solo_route = [&](uint64_t d0, size_t sb0, const char* tag) {
+                const uint64_t dd = g::metal::stats().dispatches - d0;
+                const size_t sb1 = md::q4_qsa_mpp_store_bytes();
+                if (dd != 2ULL || sb1 != sb0) {
+                    std::printf("FAIL solo_cow routing %s(R=%d,cfg=%d): dispatches=%llu (exp 2) store_delta=%zd (exp 0)\n",
+                                tag, rows, cfg, (unsigned long long) dd,
+                                static_cast<ptrdiff_t>(sb1) - static_cast<ptrdiff_t>(sb0));
+                    ++bad;
+                }
+            };
+
+            // (a) Ungated q4_qsa_attend(..., &pfx) — must route via 2-dispatch Solo CoW (not 3-dispatch union_split_mpp)
+            ck(g::memset_device(d_out_got.ptr, 0xFF, out_n * sizeof(float)));
+            const uint64_t d_a0 = g::metal::stats().dispatches;
+            const size_t sb_a0 = md::q4_qsa_mpp_store_bytes();
+            p::q4_qsa_attend(d_q.as<float>(), nullptr, nullptr, dsfx.kq8(), dsfx.vq8(),
+                             d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                             d_out_got.as<float>(), d_part.as<float>(), part_floats,
+                             kDim, n_head, n_kv, rows, scale, 0, s, &pfx);
+            ck(g::stream_synchronize(s));
+            check_solo_route(d_a0, sb_a0, "ungated");
+            auto got_f32 = d_out_got.read<float>(out_n);
+            char lbl[128];
+            std::snprintf(lbl, sizeof lbl, "solo_cow_ungated_cpu(R=%d,cfg=%d)", rows, cfg);
+            bad += check_rel(got_f32, ref_cpu, fexp ? 1.5e-3f : 3e-4f, lbl);
+            std::snprintf(lbl, sizeof lbl, "solo_cow_ungated_gpu(R=%d,cfg=%d)", rows, cfg);
+            bad += check_rel(got_f32, gpu_ref_f32, fexp ? 1.5e-3f : 5e-4f, lbl);
+
+            // (b) Gated q4_qsa_attend_gated_try(..., out == nullptr, &pfx)
+            ck(g::memset_device(d_q8_got.ptr, 0xFF, q8_b));
+            const uint64_t d_b0 = g::metal::stats().dispatches;
+            const size_t sb_b0 = md::q4_qsa_mpp_store_bytes();
+            const bool g1 = p::q4_qsa_attend_gated_try(
+                d_q.as<float>(), nullptr, nullptr, dsfx.kq8(), dsfx.vq8(),
+                d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                nullptr, d_qg.as<float>(), d_q8_got.ptr, d_part.as<float>(), part_floats,
+                kDim, n_head, n_kv, rows, scale, 0, s, &pfx);
+            expect(g1, "solo_cow gated_try(out==nullptr) launched");
+            ck(g::stream_synchronize(s));
+            check_solo_route(d_b0, sb_b0, "gated_q8only");
+            auto got_q8_a = decode_q8_1_rows(d_q8_got.read<uint8_t>(q8_b), rows, d_inner);
+            std::snprintf(lbl, sizeof lbl, "solo_cow_gated_q8only_cpu(R=%d,cfg=%d)", rows, cfg);
+            bad += check_rel(got_q8_a, ref_gated, 2.5e-2f, lbl);
+            std::snprintf(lbl, sizeof lbl, "solo_cow_gated_q8only_gpu(R=%d,cfg=%d)", rows, cfg);
+            bad += check_rel(got_q8_a, gpu_ref_q8, 2.5e-2f, lbl);
+
+            // (c) Gated q4_qsa_attend_gated_try(..., out != nullptr, &pfx) — writes BOTH out_f32 and q8_out
+            ck(g::memset_device(d_out_got.ptr, 0xFF, out_n * sizeof(float)));
+            ck(g::memset_device(d_q8_got.ptr, 0xFF, q8_b));
+            const uint64_t d_c0 = g::metal::stats().dispatches;
+            const size_t sb_c0 = md::q4_qsa_mpp_store_bytes();
+            const bool g2 = p::q4_qsa_attend_gated_try(
+                d_q.as<float>(), nullptr, nullptr, dsfx.kq8(), dsfx.vq8(),
+                d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                d_out_got.as<float>(), d_qg.as<float>(), d_q8_got.ptr, d_part.as<float>(), part_floats,
+                kDim, n_head, n_kv, rows, scale, 0, s, &pfx);
+            expect(g2, "solo_cow gated_try(out!=nullptr) launched");
+            ck(g::stream_synchronize(s));
+            check_solo_route(d_c0, sb_c0, "gated_both");
+            auto got_f32_b = d_out_got.read<float>(out_n);
+            auto got_q8_b = decode_q8_1_rows(d_q8_got.read<uint8_t>(q8_b), rows, d_inner);
+            std::snprintf(lbl, sizeof lbl, "solo_cow_gated_both_f32_cpu(R=%d,cfg=%d)", rows, cfg);
+            bad += check_rel(got_f32_b, ref_cpu, fexp ? 1.5e-3f : 3e-4f, lbl);
+            std::snprintf(lbl, sizeof lbl, "solo_cow_gated_both_q8_cpu(R=%d,cfg=%d)", rows, cfg);
+            bad += check_rel(got_q8_b, ref_gated, 2.5e-2f, lbl);
+
+            // (d) For rows == 1 (where legacy split also uses 2 dispatches), confirm direct solo_cow_try returns true + 2 dispatches.
+            if (rows == 1) {
+                ck(g::memset_device(d_out_got.ptr, 0xFF, out_n * sizeof(float)));
+                const uint64_t d_r1 = g::metal::stats().dispatches;
+                const size_t sb_r1 = md::q4_qsa_mpp_store_bytes();
+                const bool direct_ok = p::q4_qsa_a10_attend_solo_cow_try(
+                    d_q.as<float>(), dsfx.kq8(), dsfx.vq8(), &pfx,
+                    d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                    nullptr, nullptr, d_out_got.as<float>(), nullptr,
+                    d_part.as<float>(), part_floats, kDim, n_head, n_kv, rows, scale, 0, s);
+                expect(direct_ok, "solo_cow direct try(R=1) returned true");
+                ck(g::stream_synchronize(s));
+                check_solo_route(d_r1, sb_r1, "direct_r1");
+            }
+        }
+    }
+
+    // 4. Negative-sentinel & all-negative row parity directly through q4_qsa_a10_attend_solo_cow_try vs CPU FP64
+    {
+        if (!is_a10) md::set_hw_topo_override_for_test(&a10_topo);
+        p::metal_qsa_a10_fast_set_override(1);
+        p::metal_qsa_a10_cow_set_override(1);
+        p::metal_qsa_a10_solo_cow_set_override(1);
+        p::metal_qsa_a10_fexp_set_override(1);
+        p::metal_qsa_a10_merge_v2_set_override(1);
+        p::metal_qsa_seqs_split_boost_set_override(16);
+
+        constexpr int kNegRows = 4;
+        std::vector<float> h_q = rand_vec(size_t(kNegRows) * size_t(d_inner), rng, -0.5f, 0.5f);
+        std::vector<float> h_qg = rand_vec(size_t(kNegRows) * size_t(2 * d_inner), rng, -1.5f, 1.5f);
+        std::vector<int32_t> h_cnt = {11, 8, 5, 0};
+        std::vector<int32_t> h_ids(size_t(kNegRows) * size_t(sel_cap), -1);
+        // row 0: mixed prefix/suffix + sentinels + 4x aligned sentinel skip
+        const int32_t r0[11] = {0, pfx_cells - 1, pfx_cells, -1, -1, -1, -1, -1, pfx_cells + 3, -1, pfx_cells - 2};
+        for (int j = 0; j < 11; ++j) h_ids[size_t(j)] = r0[j];
+        // row 1: all negative sentinels
+        for (int j = 0; j < 8; ++j) h_ids[size_t(sel_cap) + size_t(j)] = -1;
+        // row 2: boundary + tail sentinel
+        const int32_t r2[5] = {-1, pfx_cells - 1, pfx_cells, pfx_cells + 1, -1};
+        for (int j = 0; j < 5; ++j) h_ids[2u * size_t(sel_cap) + size_t(j)] = r2[j];
+
+        std::vector<float> ref_cpu(size_t(kNegRows) * size_t(d_inner), 0.0f);
+        for (int r = 0; r < kNegRows; ++r) {
+            auto r1 = cpu_ref_attend_cow_row(h_q.data() + size_t(r) * size_t(d_inner),
+                                             &hpfx, hsfx, pfx_cells,
+                                             h_ids.data() + size_t(r) * size_t(sel_cap),
+                                             h_cnt[size_t(r)], n_head, n_kv, scale);
+            std::memcpy(ref_cpu.data() + size_t(r) * size_t(d_inner), r1.data(), size_t(d_inner) * sizeof(float));
+        }
+        const auto ref_gated = apply_gate_ref(ref_cpu, h_qg, kNegRows, n_head);
+
+        const size_t out_n = size_t(kNegRows) * size_t(d_inner);
+        const size_t q8_b = size_t(kNegRows) * q8_1_row_bytes(d_inner);
+        Buffer d_q(h_q), d_qg(h_qg);
+        Buffer d_ids(h_ids.size() * sizeof(int32_t));
+        d_ids.put(h_ids.data(), h_ids.size() * sizeof(int32_t));
+        Buffer d_cnt(h_cnt.size() * sizeof(int32_t));
+        d_cnt.put(h_cnt.data(), h_cnt.size() * sizeof(int32_t));
+        Buffer d_out(out_n * sizeof(float));
+        Buffer d_xh(out_n * sizeof(uint16_t));
+        Buffer d_q8(q8_b);
+
+        ck(g::memset_device(d_out.ptr, 0xFF, out_n * sizeof(float)));
+        ck(g::memset_device(d_xh.ptr, 0xFF, out_n * sizeof(uint16_t)));
+        ck(g::memset_device(d_q8.ptr, 0xFF, q8_b));
+        expect(p::q4_qsa_a10_attend_solo_cow_try(
+                   d_q.as<float>(), dsfx.kq8(), dsfx.vq8(), &pfx,
+                   d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                   d_qg.as<float>(), d_xh.ptr, d_out.as<float>(), nullptr,
+                   d_part.as<float>(), part_floats, kDim, n_head, n_kv, kNegRows, scale, 0, s),
+               "solo_cow negative-sentinel out_xh+out_f32 launch");
+        expect(p::q4_qsa_a10_attend_solo_cow_try(
+                   d_q.as<float>(), dsfx.kq8(), dsfx.vq8(), &pfx,
+                   d_ids.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(),
+                   d_qg.as<float>(), nullptr, nullptr, d_q8.ptr,
+                   d_part.as<float>(), part_floats, kDim, n_head, n_kv, kNegRows, scale, 0, s),
+               "solo_cow negative-sentinel q8_out launch");
+        ck(g::stream_synchronize(s));
+        auto got_f = d_out.read<float>(out_n);
+        auto got_xh_u16 = d_xh.read<uint16_t>(out_n);
+        std::vector<float> got_xh(out_n);
+        for (size_t i = 0; i < out_n; ++i) got_xh[i] = ggml_fp16_to_fp32(got_xh_u16[i]);
+        auto got_q8 = decode_q8_1_rows(d_q8.read<uint8_t>(q8_b), kNegRows, d_inner);
+        bad += check_rel(got_f, ref_cpu, 1.5e-3f, "solo_cow_neg_f32");
+        bad += check_rel(got_xh, ref_gated, 2.5e-3f, "solo_cow_neg_xh");
+        bad += check_rel(got_q8, ref_gated, 2.5e-2f, "solo_cow_neg_q8");
+    }
+
+    std::printf("qsa_a10_solo_cow_parity (R=1/4/6/8/16, ungated+gated, guards, rollback): %s\n", bad ? "FAIL" : "OK");
+    return bad;
+}
+
 }  // namespace
 
 int main() {
@@ -2204,6 +2681,7 @@ int main() {
     bad += test_nvfp4_micro_bench(s, rng, is_a10);
     bad += test_multi_seq_parity(s, rng);
     bad += test_multi_seq_cow_parity(s, rng, is_a10);
+    bad += test_qsa_a10_solo_cow_parity(s, rng, is_a10);
     bad += test_graph_capture_replay(s, rng);
     bad += test_shared_pfx_score(s, rng, is_a10);
 
