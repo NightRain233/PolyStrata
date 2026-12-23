@@ -1120,7 +1120,7 @@ void Qwen4::load_geometry() {
 #if !defined(STRATA_GPU_SYCL)
     {
         const char* rv = std::getenv("STRATA_POLY_GDN_RO_VERIFY");
-        ro_verify_forced_ = (rv && rv[0] == '1');
+        ro_verify_explicit_ = (rv && rv[0] == '1');
 #if defined(STRATA_GPU_METAL)
         // Auto-enable GDN read-only verify on <= 24 GiB Macs (eliminates up to 379 MiB of recurrent state
         // snapshots, returning +180..+340 extra hot experts directly to the VRAM cache), whenever DFlash2
@@ -1130,7 +1130,7 @@ void Qwen4::load_geometry() {
         const bool want_batch_mtp_chain =
             opt_.batch > 0 && batch_mtp_enabled() && opt_.draft_model.empty() &&
             parse_metal_batch_mtp_k_env(std::getenv("STRATA_METAL_BATCH_MTP_K")) >= 2;
-        ro_verify_en_ = ro_verify_forced_ ||
+        ro_verify_en_ = ro_verify_explicit_ ||
                         (!(rv && rv[0] == '0') &&
                          (metal_small_ram_cap() != SIZE_MAX || !opt_.draft_model.empty() || want_batch_mtp_chain));
 #else
@@ -1173,7 +1173,7 @@ void Qwen4::load_geometry() {
         // SYCL: read-only GDN verify on by default, as on CUDA (=0 off); no tree verify yet (its kernels have no SYCL
         // code), so STRATA_POLY_TREE is not read
         const char* rv = std::getenv("STRATA_POLY_GDN_RO_VERIFY");
-        ro_verify_forced_ = (rv && rv[0] == '1');
+        ro_verify_explicit_ = (rv && rv[0] == '1');
         ro_verify_en_ = !(rv && rv[0] == '0');
     }
 #endif
@@ -3216,7 +3216,8 @@ void Qwen4::alloc_caches() {
     }
 #endif
     upload_loop_adapter();
-    if (hostkv_planned() && hk_scratch_.counters != nullptr) hk_init_state();   // (assign_scratch() runs before this)
+    if (again_ == SIZE_MAX && hostkv_planned() && hk_scratch_.counters != nullptr)
+        hk_init_state();   // (assign_scratch() runs before this; skip on take_bound() re-entry)
 }
 
 void Qwen4::assign_scratch() {
@@ -3478,6 +3479,10 @@ void Qwen4::on_copy_seq(int from, int to) {
     if (has_ple_ && runs(ple_layer_) && (size_t) from < ple_ring_.size() && (size_t) to < ple_ring_.size()) {
         ple_ring_[(size_t) to] = ple_ring_[(size_t) from];
     }
+    if (from >= 0 && to >= 0 && (size_t) from < hk_ready_seq_.size()) {
+        if ((size_t) to >= hk_ready_seq_.size()) hk_ready_seq_.resize((size_t) to + 1, 0);
+        hk_ready_seq_[(size_t) to] = hk_ready_seq_[(size_t) from];
+    }
     if (df2_) {
 #if defined(STRATA_GPU_METAL)
         if (metal_win_batch_df2_active()) {
@@ -3624,6 +3629,14 @@ void Qwen4::on_copy_seq(int from, int to) {
         BasinKvPool* dst = basinkv_of(to);
         if (src && dst) dst->copy_from(*src, st_);
     }
+}
+
+void Qwen4::on_bind(int prev, int next) {
+    (void) prev;
+    if (in_kv_reclaim_hook()) return;
+    prefetched_il_ = -1;
+    if (qsa_mc_hi_ > 0 && qsa_mc_seq_ != next) qsa_mc_clear();
+    if (hostkv_on() && !hk_ready_cur()) hk_clear_all();
 }
 
 void Qwen4::shift_rows(ptrdiff_t by) {
@@ -5058,11 +5071,15 @@ bool Qwen4::qsa_gather_rows(int64_t cells) {
 }
 
 void Qwen4::qsa_mc_clear() {
-    if (qsa_mc_hi_ == 0) return;
+    if (qsa_mc_hi_ == 0) {
+        qsa_mc_seq_ = -1;
+        return;
+    }
     for (const QsaCache& M : qsa_mc_)
         if (M.slot_cell)
             ck(cudaMemsetAsync(M.slot_cell, 0xff, (size_t) qsa_mc_rows_ * sizeof(int32_t), cs(st_)), "QSA cell cache");
     qsa_mc_hi_ = 0;
+    qsa_mc_seq_ = -1;
 }
 bool Qwen4::qsa_gather_fits(int64_t cells) const {
     if (!qsa_stamp_) return false;
@@ -5632,7 +5649,7 @@ void Qwen4::on_loaded() {
     }
 #endif
 #if !defined(STRATA_GPU_METAL)
-    // Post-cache admission for non-Metal --batch > 0 solo (seq 0) GDN RO verify + tree verify:
+    // Post-cache admission for non-Metal --batch > 0 multi-seq GDN RO verify + tree verify:
     // runs after fill_expert_cache() and before optional bit-plane LM head so it never evicts routed experts.
     if (opt_.batch > 0) {
         alloc_ro_verify();
@@ -7771,7 +7788,7 @@ void Qwen4::attn_stream_qsa(Block& B, CacheSlot& CS, int slot_idx, int64_t pos, 
 #endif
 #if defined(STRATA_GPU_METAL)
         if (hostkv_on() && CS.hk_ent != nullptr && hk_format() && hk_ids_ != nullptr) {
-            if (!hk_ready_) hk_clear_all();   // seq_alloc() memory is not zeroed
+            if (!hk_ready_cur()) hk_clear_all();   // seq_alloc() memory is not zeroed
             // Adjacent QSA rows share ~90-98% of their selected blocks, so start optimistically at up to kHkRows (32)
             // rows per call (1 sync per MTP verify window or 32-row prefill slice) and halve cleanly on rare overflow.
             int cur_step = std::min(kHkRows, m);
@@ -7813,7 +7830,7 @@ void Qwen4::attn_stream_qsa(Block& B, CacheSlot& CS, int slot_idx, int64_t pos, 
         if (hostkv_on() && CS.hk_ent != nullptr && m <= hk_rows_per_call() && hk_format() && hk_ids_ != nullptr) {   // (more rows may need more slots than the cache and its bypass hold: the gather below takes them)
             // The selected cells become rows of the VRAM arrays: the ring's, or a block cache slot's (a miss is copied from
             // the pinned rows first), and the attend kernels run on them as they do on a full cache: the same bits.
-            if (!hk_ready_) hk_clear_all();   // seq_alloc() memory is not zeroed
+            if (!hk_ready_cur()) hk_clear_all();   // seq_alloc() memory is not zeroed
             hk_attend(CS, q + (size_t) off * hq, out + (size_t) off * hq, m, pos, n, nullptr);
             continue;
         }
@@ -7831,6 +7848,7 @@ void Qwen4::attn_stream_qsa(Block& B, CacheSlot& CS, int slot_idx, int64_t pos, 
                 mc.added = qsa_mc_ctr_ + 2 * slot_idx + 1;
                 mc.rows = qsa_mc_rows_;
                 qsa_mc_hi_ = std::max<int64_t>(qsa_mc_hi_, ring_lo);
+                if (qsa_mc_hi_ > 0) qsa_mc_seq_ = bound_;
             }
             for (int t0 = 0; t0 < m; t0 += qsa_slot_) {
                 const int g = std::min(qsa_slot_, m - t0);
@@ -8001,12 +8019,20 @@ int Qwen4::tail_key(int il, int) const {
 
 void Qwen4::hk_clear_all() {
 #if !defined(STRATA_GPU_SYCL)
+    bool cleared = false;
     for (const CacheSlot& S : slots_) {
         if (S.hk_ent == nullptr) continue;
         q4_hk_clear(S.hk_ent, hk_cache(), st_);
-        hk_ready_ = true;
+        cleared = true;
     }
-    if (hk_scratch_.counters != nullptr) q4_hk_reset_counters(hk_scratch_, st_);   // the clock starts again at 1
+    if (cleared && bound_ >= 0) {
+        if ((size_t) bound_ >= hk_ready_seq_.size()) hk_ready_seq_.resize((size_t) bound_ + 1, 0);
+        hk_ready_seq_[(size_t) bound_] = 1;
+    }
+    if (!hk_counters_init_ && hk_scratch_.counters != nullptr) {
+        q4_hk_reset_counters(hk_scratch_, st_);   // the clock starts at 1 once; never rewind while other seqs hold entries
+        hk_counters_init_ = true;
+    }
 #endif
 }
 
@@ -13679,11 +13705,29 @@ void Qwen4::store_hk(CacheSlot& S, int n) {
 // The cache's entries and the counters start empty (a recorded graph cannot do it: it would repeat).
 void Qwen4::hk_init_state() {
 #if !defined(STRATA_GPU_SYCL)
-    if (hk_scratch_.counters != nullptr) q4_hk_reset_counters(hk_scratch_, st_);
-    for (const CacheSlot& S : slots_)
-        if (S.hk_ent != nullptr) ck(cudaMemsetAsync(S.hk_ent, 0, (size_t) hk_cache() * sizeof(uint64_t), cs(st_)), "host-KV entries");
+    if (!hk_counters_init_ && hk_scratch_.counters != nullptr) {
+        q4_hk_reset_counters(hk_scratch_, st_);
+        hk_counters_init_ = true;
+    }
+    const int n_seq = std::max(1, sequences());
+    if ((int) hk_ready_seq_.size() < n_seq) hk_ready_seq_.resize((size_t) n_seq, 0);
+    for (int s = 0; s < n_seq; ++s) {
+        const bool is_cur = (s == bound_ || seqs_.empty());
+        if (!is_cur && (s >= (int) seqs_.size() || seqs_[(size_t) s].bufs.empty() ||
+                        seqs_[(size_t) s].bufs.size() != bufs_.size())) {
+            continue;
+        }
+        bool any = false;
+        for (const CacheSlot& S : slots_) {
+            if (S.hk_ent == nullptr) continue;
+            void* ent = is_cur ? (void*) S.hk_ent : seq_buf(s, S.hk_ent);
+            if (ent == nullptr) continue;
+            ck(cudaMemsetAsync(ent, 0, (size_t) hk_cache() * sizeof(uint64_t), cs(st_)), "host-KV entries");
+            any = true;
+        }
+        if (any) hk_ready_seq_[(size_t) s] = 1;
+    }
     ck(cudaStreamSynchronize(cs(st_)), "host-KV state");
-    hk_ready_ = true;
 #endif
 }
 
@@ -13763,19 +13807,22 @@ void Qwen4::on_eval_abort() {
 }
 
 void Qwen4::on_reset() {
+    const bool reclaiming = in_kv_reclaim_hook();
     if (kv_stream_) ck(cudaStreamSynchronize(cs(kv_stream_)), "reset kv_stream");
-    prefetched_il_ = -1;
-    prompt_end_hint_ = -1;
+    if (!reclaiming) {
+        prefetched_il_ = -1;
+        prompt_end_hint_ = -1;
 #if defined(STRATA_GPU_METAL)
-    df2_tap_ev_pre_recorded_ = false;
+        df2_tap_ev_pre_recorded_ = false;
 #endif
-    qsa_mc_clear();
+    }
+    if (!reclaiming || qsa_mc_seq_ == bound_) qsa_mc_clear();
 #if defined(STRATA_GPU_METAL)
     for (CacheSlot& S : slots_) {
         S.kv_dirty_lo = S.kv_dirty_hi = 0;
         S.kv_cold_written_hi = 0;
     }
-    if (kv_cold_fd_ >= 0 && kv_cold_file_bytes_ > 0) {
+    if (!reclaiming && kv_cold_fd_ >= 0 && kv_cold_file_bytes_ > 0) {
         // Reclaim APFS sparse blocks on conversation reset while preserving logical file length.
         if (::ftruncate(kv_cold_fd_, 0) != 0 || ::ftruncate(kv_cold_fd_, (off_t) kv_cold_file_bytes_) != 0) {
             throw std::runtime_error(std::string("on_reset: cold KV sparse reclaim ftruncate failed: ") +
@@ -13785,8 +13832,10 @@ void Qwen4::on_reset() {
     }
 #endif
     if (hostkv_on()) hk_clear_all();
-    ple_global_reset(/*emit_stats=*/false);
-    ple_ahead_reset();   // a read given up, or the decode window's: nothing of it is the next request's
+    if (!reclaiming) {
+        ple_global_reset(/*emit_stats=*/false);
+        ple_ahead_reset();   // a read given up, or the decode window's: nothing of it is the next request's
+    }
 #if defined(STRATA_GPU_METAL)
     if (bound_ == mtp_chain_bound_) {
         mtp_chain_n_ = 0;
@@ -13794,7 +13843,7 @@ void Qwen4::on_reset() {
         mtp_chain_bound_ = -1;
     }
 #endif
-    if (dmtp_) {
+    if (dmtp_ && !reclaiming) {
         dmtp_->reset();
         dmtp_pending_pos0_ = 0;
         dmtp_pending_n_ = 0;
@@ -13811,7 +13860,7 @@ void Qwen4::on_reset() {
     if (df2_) {
 #if defined(STRATA_GPU_METAL)
         if (metal_win_batch_df2_active()) {
-            invalidate_df2_batch_early();
+            if (!reclaiming) invalidate_df2_batch_early();
             ensure_df2_seqs();
             if (co_df2_deferred_upload_ && !co_df2_seqs_.empty()) {
                 co_df2_seqs_.erase(
@@ -13822,17 +13871,19 @@ void Qwen4::on_reset() {
             }
             if (bound_ >= 0 && bound_ < (int) df2_seqs_.size()) {
                 if (bound_ == 0) {
-                    clear_fused_draft();
+                    if (!reclaiming) clear_fused_draft();
                     df2_early_pos0_ = 0;
                     df2_early_n_ = 0;
                     df2_fused_pos0_ = 0;
                     df2_fused_n_ = 0;
-                    df2_ring_dirty_ = false;
-                    df2_ring_start_ = -1;
-                    df2_ring_end_ = 0;
                 }
                 df2_->reset_slot(bound_);
                 df2_seqs_[(size_t) bound_] = {0, 0, 0, 0, 0, false};
+            }
+            if (!reclaiming) {
+                df2_ring_dirty_ = false;
+                df2_ring_start_ = -1;
+                df2_ring_end_ = 0;
             }
         } else if (df2_multi_on_) {
             if (bound_ >= 0 && bound_ < (int) df2_slots_.size()) {
@@ -13841,13 +13892,15 @@ void Qwen4::on_reset() {
                 df2_slots_[(size_t) bound_].synced_pos = 0;
                 if (df2_landing_owner_ == bound_) df2_landing_owner_ = -1;
             }
-            df2_ring_dirty_ = false;
-            df2_ring_start_ = -1;
-            df2_ring_end_ = 0;
+            if (!reclaiming) {
+                df2_ring_dirty_ = false;
+                df2_ring_start_ = -1;
+                df2_ring_end_ = 0;
+            }
         } else
 #endif
         if (batch_df2_on_ && bound_ >= 0 && bound_ < df2_->num_slot_rings()) {
-            clear_fused_draft();
+            if (!reclaiming) clear_fused_draft();
             df2_->reset_slot(bound_);
             if ((size_t) bound_ < df2_slot_synced_pos_.size()) {
                 df2_slot_synced_pos_[(size_t) bound_] = 0;
@@ -13866,8 +13919,8 @@ void Qwen4::on_reset() {
                 df2_synced_pos_ = 0;
                 df2_warm_tokens_ = 0;
             }
-        } else if (!hybrid_df2_enabled() || df2_owner_seq_ == bound_ || df2_owner_seq_ < 0) {
-            clear_fused_draft();
+        } else if ((!reclaiming && (!hybrid_df2_enabled() || df2_owner_seq_ < 0)) || df2_owner_seq_ == bound_) {
+            if (!reclaiming) clear_fused_draft();
             df2_->reset();
             df2_pending_pos0_ = 0;
             df2_pending_n_ = 0;
@@ -13878,7 +13931,7 @@ void Qwen4::on_reset() {
             df2_ring_dirty_ = false;
             df2_ring_start_ = -1;
             df2_ring_end_ = 0;
-            df2_owner_seq_ = bound_;
+            df2_owner_seq_ = reclaiming ? -1 : bound_;
             df2_synced_pos_ = 0;
             df2_warm_tokens_ = 0;
         }
@@ -13913,20 +13966,20 @@ bool Qwen4::ro_verify_supported() const {
 }
 
 bool Qwen4::ro_verify_active(int t) const {
-#if !defined(STRATA_GPU_METAL)
-    // Non-Metal d_gdn_ro_ caches raw seq-0 device pointers; never activate on bound_ != 0.
-    if (bound_ != 0) return false;
-#endif
+    if (bound_ < 0 || bound_ >= sequences()) return false;
     return ro_verify_en_ && d_gdn_ro_ != nullptr && t >= 2 && t <= gdn_ro_max_rows_ && !rows_of_ && !in_read_ &&
            !in_keep_replay_;
 }
 
 void Qwen4::alloc_ro_verify() {
     if (!ro_verify_supported() || d_gdn_ro_ != nullptr) return;
+    const int n_seq = sequences();
+    if (n_seq <= 0 || bound_ < 0 || bound_ >= n_seq) {
+        throw std::logic_error("alloc_ro_verify: invalid bound sequence");
+    }
 #if !defined(STRATA_GPU_METAL)
-    if (bound_ != 0) return;
     const bool deferred_batch = (opt_.batch > 0);
-    if (deferred_batch && !all_cached() && !ro_verify_forced_) {
+    if (deferred_batch && !all_cached() && !ro_verify_explicit_) {
         std::fprintf(stderr,
                      "strata-poly: qwen4: GDN read-only verify skipped under --batch > 0 "
                      "(partial expert cache; set STRATA_POLY_GDN_RO_VERIFY=1 to force)\n");
@@ -13978,7 +14031,7 @@ void Qwen4::alloc_ro_verify() {
             ++kv_cnt;
             if (B.idx_block > 0) ++qsa_cnt;
         }
-        tree_bytes = sizeof(PolyTreeSpec) + kv_cnt * sizeof(Q4KvCompactLayer);
+        tree_bytes = sizeof(PolyTreeSpec) + (size_t) n_seq * kv_cnt * sizeof(Q4KvCompactLayer);
         if (qsa_cnt > 0 && idx_dim_ > 0) {
             tree_bytes += qsa_cnt * 8u * (size_t) idx_dim_ * sizeof(float);
         }
@@ -13988,8 +14041,9 @@ void Qwen4::alloc_ro_verify() {
 #endif
 #if !defined(STRATA_GPU_METAL)
     if (deferred_batch) {
-        const size_t need_bytes = total_bytes + (size_t) count * sizeof(Q4GdnRoLayer) + ple_bytes + tree_bytes;
-        const size_t min_margin = ro_verify_forced_ ? (size_t(128) << 20) : (size_t(256) << 20);
+        const size_t need_bytes =
+            total_bytes + (size_t) n_seq * (size_t) count * sizeof(Q4GdnRoLayer) + ple_bytes + tree_bytes;
+        const size_t min_margin = ro_verify_explicit_ ? (size_t(128) << 20) : (size_t(256) << 20);
         const size_t res_bytes = reserve_mib_ > 0 ? (size_t(reserve_mib_) << 20) : 0u;
         const size_t post_cache = post_cache_vram_breakdown().total();
         const size_t reserve_margin = std::max(min_margin, res_bytes) + post_cache;
@@ -14049,8 +14103,18 @@ void Qwen4::alloc_ro_verify() {
         h_gdn_ro_seq_.push_back(sl);
 #endif
     }
-    d_gdn_ro_ = (Q4GdnRoLayer*) dmalloc(h_gdn_ro_.size() * sizeof(Q4GdnRoLayer), "GDN read-only layer table");
-    h2d(d_gdn_ro_, h_gdn_ro_.data(), h_gdn_ro_.size() * sizeof(Q4GdnRoLayer));
+    std::vector<Q4GdnRoLayer> all_ro;
+    all_ro.reserve((size_t) n_seq * (size_t) gdn_ro_count_);
+    for (int s = 0; s < n_seq; ++s) {
+        for (const Q4GdnRoLayer& base : h_gdn_ro_) {
+            Q4GdnRoLayer rl = base;
+            rl.past = seq_state(s, base.past);
+            rl.state = seq_state(s, base.state);
+            all_ro.push_back(rl);
+        }
+    }
+    d_gdn_ro_ = (Q4GdnRoLayer*) dmalloc(all_ro.size() * sizeof(Q4GdnRoLayer), "GDN read-only layer table");
+    h2d(d_gdn_ro_, all_ro.data(), all_ro.size() * sizeof(Q4GdnRoLayer));
 
     if (ple_bytes > 0) {
         ple_ro_in_ = (float*) dmalloc(ple_bytes, "PLE read-only verify stash");
@@ -14063,7 +14127,7 @@ void Qwen4::alloc_ro_verify() {
                  gdn_ro_count_, gdn_ro_max_rows_, (double) (total_bytes + ple_bytes) / 1048576.0,
                  (double) old_snaps / 1048576.0,
 #if !defined(STRATA_GPU_METAL)
-                 deferred_batch ? ", post-cache, seq 0 only" : ""
+                 deferred_batch ? ", post-cache" : ""
 #else
                  ""
 #endif
@@ -14112,9 +14176,23 @@ void Qwen4::alloc_ro_verify() {
         }
         kv_compact_count_ = (int) kv_layers.size();
         if (kv_compact_count_ > 0) {
-            kv_compact_host_ = kv_layers;
-            d_kv_compact_ = (Q4KvCompactLayer*) dmalloc(kv_layers.size() * sizeof(Q4KvCompactLayer), "KV compact table");
-            h2d(d_kv_compact_, kv_layers.data(), kv_layers.size() * sizeof(Q4KvCompactLayer));
+            std::vector<Q4KvCompactLayer> all_kv;
+            all_kv.reserve((size_t) n_seq * (size_t) kv_compact_count_);
+            for (int s = 0; s < n_seq; ++s) {
+                for (const Q4KvCompactLayer& base : kv_layers) {
+                    Q4KvCompactLayer kl{};
+                    kl.k_primary = base.k_primary ? seq_buf(s, base.k_primary) : nullptr;
+                    kl.v_primary = base.v_primary ? seq_buf(s, base.v_primary) : nullptr;
+                    kl.k_aux = base.k_aux ? seq_buf(s, base.k_aux) : nullptr;
+                    kl.v_aux = base.v_aux ? seq_buf(s, base.v_aux) : nullptr;
+                    kl.k_q4 = base.k_q4 ? seq_buf(s, base.k_q4) : nullptr;
+                    kl.v_q4 = base.v_q4 ? seq_buf(s, base.v_q4) : nullptr;
+                    all_kv.push_back(kl);
+                }
+            }
+            kv_compact_host_ = std::move(all_kv);
+            d_kv_compact_ = (Q4KvCompactLayer*) dmalloc(kv_compact_host_.size() * sizeof(Q4KvCompactLayer), "KV compact table");
+            h2d(d_kv_compact_, kv_compact_host_.data(), kv_compact_host_.size() * sizeof(Q4KvCompactLayer));
         }
         qsa_ro_count_ = qsa_idx;
         qsa_ro_max_rows_ = 8;
@@ -14195,9 +14273,12 @@ void Qwen4::alloc_ro_verify() {
             }
             kv_compact_count_ = (int) kv_layers.size();
             if (kv_compact_count_ > 0) {
-                kv_compact_host_ = kv_layers;
-                d_kv_compact_ = (Q4KvCompactLayer*) dmalloc(kv_layers.size() * sizeof(Q4KvCompactLayer), "KV compact table");
-                h2d(d_kv_compact_, kv_layers.data(), kv_layers.size() * sizeof(Q4KvCompactLayer));
+                kv_compact_host_.assign((size_t) n_seq * (size_t) kv_compact_count_, Q4KvCompactLayer{});
+                std::memcpy(kv_compact_host_.data() + (size_t) bound_ * (size_t) kv_compact_count_,
+                            kv_layers.data(), kv_layers.size() * sizeof(Q4KvCompactLayer));
+                d_kv_compact_ =
+                    (Q4KvCompactLayer*) dmalloc(kv_compact_host_.size() * sizeof(Q4KvCompactLayer), "KV compact table");
+                h2d(d_kv_compact_, kv_compact_host_.data(), kv_compact_host_.size() * sizeof(Q4KvCompactLayer));
             }
             qsa_ro_count_ = qsa_idx;
             qsa_ro_max_rows_ = (opt_.batch > 0 && supports_batch_mini_tree()) ? 32 : 16;
@@ -14221,10 +14302,6 @@ void Qwen4::alloc_ro_verify() {
 #if !defined(STRATA_GPU_SYCL)
 void Qwen4::refresh_kv_compact_table() {
     if (!d_kv_compact_ || kv_compact_count_ <= 0) return;
-#if !defined(STRATA_GPU_METAL)
-    // Non-Metal tree verify is seq-0-only; do not overwrite d_kv_compact_ during hold(s != 0).
-    if (bound_ != 0) return;
-#endif
     std::vector<Q4KvCompactLayer> kv_layers;
     kv_layers.reserve((size_t) kv_compact_count_);
     for (CacheSlot& S : slots_) {
@@ -14254,25 +14331,50 @@ void Qwen4::refresh_kv_compact_table() {
         kv_layers.push_back(kl);
     }
     if ((int) kv_layers.size() == kv_compact_count_) {
-        const size_t bytes = kv_layers.size() * sizeof(Q4KvCompactLayer);
-        if (kv_compact_host_.size() != kv_layers.size() ||
-            std::memcmp(kv_compact_host_.data(), kv_layers.data(), bytes) != 0) {
-            kv_compact_host_ = std::move(kv_layers);
+        const int n_seq = sequences();
+        if (n_seq <= 0 || bound_ < 0 || bound_ >= n_seq) return;
 #if defined(STRATA_GPU_METAL)
-            if (auto* hv = gpu::host_view(d_kv_compact_)) {
-                std::memcpy(hv, kv_compact_host_.data(), bytes);
-            } else
-#endif
-            {
-                h2d(d_kv_compact_, kv_compact_host_.data(), bytes);
+        const size_t total = (size_t) n_seq * (size_t) kv_compact_count_;
+        const size_t off = (size_t) bound_ * (size_t) kv_compact_count_;
+        const size_t bytes = kv_layers.size() * sizeof(Q4KvCompactLayer);
+        if (kv_compact_host_.size() == total &&
+            std::memcmp(kv_compact_host_.data() + off, kv_layers.data(), bytes) != 0) {
+            std::memcpy(kv_compact_host_.data() + off, kv_layers.data(), bytes);
+            if (auto* hv = gpu::host_view(d_kv_compact_ + off)) {
+                std::memcpy(hv, kv_compact_host_.data() + off, bytes);
+            } else {
+                h2d(d_kv_compact_ + off, kv_compact_host_.data() + off, bytes);
             }
         }
+#else
+        std::vector<Q4KvCompactLayer> all_kv;
+        all_kv.reserve((size_t) n_seq * (size_t) kv_compact_count_);
+        for (int s = 0; s < n_seq; ++s) {
+            for (const Q4KvCompactLayer& base : kv_layers) {
+                Q4KvCompactLayer kl{};
+                kl.k_primary = base.k_primary ? seq_buf(s, base.k_primary) : nullptr;
+                kl.v_primary = base.v_primary ? seq_buf(s, base.v_primary) : nullptr;
+                kl.k_aux = base.k_aux ? seq_buf(s, base.k_aux) : nullptr;
+                kl.v_aux = base.v_aux ? seq_buf(s, base.v_aux) : nullptr;
+                kl.k_q4 = base.k_q4 ? seq_buf(s, base.k_q4) : nullptr;
+                kl.v_q4 = base.v_q4 ? seq_buf(s, base.v_q4) : nullptr;
+                all_kv.push_back(kl);
+            }
+        }
+        const size_t bytes = all_kv.size() * sizeof(Q4KvCompactLayer);
+        if (kv_compact_host_.size() != all_kv.size() ||
+            std::memcmp(kv_compact_host_.data(), all_kv.data(), bytes) != 0) {
+            kv_compact_host_ = std::move(all_kv);
+            h2d(d_kv_compact_, kv_compact_host_.data(), bytes);
+        }
+#endif
     }
 }
 #endif
 
 void Qwen4::commit_ro_verify(int n) {
     if (n <= 0 || !d_gdn_ro_ || gdn_ro_count_ <= 0) return;
+    if (bound_ < 0 || bound_ >= sequences()) throw std::logic_error("commit_ro_verify: invalid bound sequence");
 #if defined(STRATA_GPU_METAL)
     if (bound_ != 0 && !h_gdn_ro_seq_.empty()) {
         float* st0 = state_;
@@ -14283,10 +14385,8 @@ void Qwen4::commit_ro_verify(int n) {
         q4_gdn_commit_all_layers(d_gdn_ro_, gdn_ro_count_, s_dim_, v_heads_, k_heads_, n, nullptr, st_, gdn_state_bf16_);
     }
 #else
-    if (bound_ != 0) {
-        throw std::logic_error("Qwen4::commit_ro_verify: non-Metal RO verify requires bound_ == 0");
-    }
-    q4_gdn_commit_all_layers(d_gdn_ro_, gdn_ro_count_, s_dim_, v_heads_, k_heads_, n, nullptr, st_);
+    const Q4GdnRoLayer* ro_layers = d_gdn_ro_ + (size_t) bound_ * (size_t) gdn_ro_count_;
+    q4_gdn_commit_all_layers(ro_layers, gdn_ro_count_, s_dim_, v_heads_, k_heads_, n, nullptr, st_);
 #endif
     if (has_ple_ && runs(ple_layer_) && ple_ro_in_) {
         q4_ple_hist_commit(ple_ro_in_, blocks_[(size_t) ple_layer_].ple_hist, hc_dim_, ple_conv_k_, ple_dil_, n,
@@ -14413,10 +14513,24 @@ void Qwen4::ensure_ro_step_verify() {
         sl.beta = rl.beta;
         h_gdn_ro_seq_.push_back(sl);
     }
-    if (!d_gdn_ro_) {
-        d_gdn_ro_ = (Q4GdnRoLayer*) dmalloc(h_gdn_ro_.size() * sizeof(Q4GdnRoLayer), "GDN read-only layer table");
+    const int n_seq = sequences();
+    if (n_seq <= 0 || bound_ < 0 || bound_ >= n_seq) {
+        throw std::logic_error("ensure_ro_step_verify: invalid bound sequence");
     }
-    h2d(d_gdn_ro_, h_gdn_ro_.data(), h_gdn_ro_.size() * sizeof(Q4GdnRoLayer));
+    std::vector<Q4GdnRoLayer> all_ro;
+    all_ro.reserve((size_t) n_seq * (size_t) gdn_ro_count_);
+    for (int s = 0; s < n_seq; ++s) {
+        for (const Q4GdnRoLayer& base : h_gdn_ro_) {
+            Q4GdnRoLayer rl = base;
+            rl.past = seq_state(s, base.past);
+            rl.state = seq_state(s, base.state);
+            all_ro.push_back(rl);
+        }
+    }
+    if (!d_gdn_ro_) {
+        d_gdn_ro_ = (Q4GdnRoLayer*) dmalloc(all_ro.size() * sizeof(Q4GdnRoLayer), "GDN read-only layer table");
+    }
+    h2d(d_gdn_ro_, all_ro.data(), all_ro.size() * sizeof(Q4GdnRoLayer));
 
     size_t ple_bytes = 0;
     if (has_ple_ && runs(ple_layer_) && (!ple_ro_in_ || prev_max_rows < kBatchRoMaxRows)) {
@@ -15227,11 +15341,9 @@ bool Qwen4::tree_verify_supported() const {
 }
 
 bool Qwen4::tree_verify_active(int t) const {
+    if (bound_ < 0 || bound_ >= sequences()) return false;
 #if defined(STRATA_GPU_METAL)
     if (seq_kv_cow_pfx_len(bound_) > 0) return false;
-#else
-    // Non-Metal tree verify shares seq-0 d_gdn_ro_ and d_kv_compact_; never activate on bound_ != 0.
-    if (bound_ != 0) return false;
 #endif
     if (!tree_verify_supported() || t < 2 || t > 8 || rows_of_ || in_read_ || in_keep_replay_ || !images_.empty())
         return false;
@@ -15254,8 +15366,8 @@ const PolyTreeSpec* Qwen4::block_tree() const {
 void Qwen4::prepare_tree_verify(const PolyTreeSpec& tree) {
     if (!d_tree_ || !h_tree_pin_) return;
 #if !defined(STRATA_GPU_METAL)
-    if (bound_ != 0) {
-        throw std::logic_error("Qwen4::prepare_tree_verify: non-Metal tree verify requires bound_ == 0");
+    if (bound_ < 0 || bound_ >= sequences()) {
+        throw std::logic_error("prepare_tree_verify: invalid bound sequence");
     }
     refresh_kv_compact_table();
 #endif
@@ -15322,6 +15434,7 @@ void Qwen4::prepare_tree16_verify(const PolyTreeSpec16& tree) {
 
 void Qwen4::commit_ro_verify_tree(int n, const PolyCommitPath& path) {
     if (n <= 0 || !d_gdn_ro_ || gdn_ro_count_ <= 0) return;
+    if (bound_ < 0 || bound_ >= sequences()) throw std::logic_error("commit_ro_verify_tree: invalid bound sequence");
 #if defined(STRATA_GPU_METAL)
     if (bound_ != 0 && !h_gdn_ro_seq_.empty()) {
         std::vector<Q4GdnRoLayer> cur_layers((size_t) gdn_ro_count_);
@@ -15343,10 +15456,8 @@ void Qwen4::commit_ro_verify_tree(int n, const PolyCommitPath& path) {
                                  gdn_state_bf16_);
     }
 #else
-    if (bound_ != 0) {
-        throw std::logic_error("Qwen4::commit_ro_verify_tree: non-Metal tree verify requires bound_ == 0");
-    }
-    q4_gdn_commit_all_layers(d_gdn_ro_, gdn_ro_count_, s_dim_, v_heads_, k_heads_, n, &path, st_);
+    const Q4GdnRoLayer* ro_layers = d_gdn_ro_ + (size_t) bound_ * (size_t) gdn_ro_count_;
+    q4_gdn_commit_all_layers(ro_layers, gdn_ro_count_, s_dim_, v_heads_, k_heads_, n, &path, st_);
 #endif
     if (has_ple_ && runs(ple_layer_) && ple_ro_in_) {
         q4_ple_hist_commit(ple_ro_in_, blocks_[(size_t) ple_layer_].ple_hist, hc_dim_, ple_conv_k_, ple_dil_, n,
@@ -15367,7 +15478,8 @@ void Qwen4::commit_ro_verify_tree(int n, const PolyCommitPath& path) {
         if (d_kv_compact_ && kv_compact_count_ > 0) {
             refresh_kv_compact_table();
             const int kv_mode = nvfp4_kv() ? 2 : (opt_.kv_format == KvFmt::kQ4_0 ? 3 : (opt_.kv_format == KvFmt::kQ8_0 ? 1 : 0));
-            q4_kv_compact_all_layers(d_kv_compact_, kv_compact_count_, kv_mode, n_kv_, head_dim_, kv_rs_, pos_, n,
+            const Q4KvCompactLayer* kv_layers = d_kv_compact_ + (size_t) bound_ * (size_t) kv_compact_count_;
+            q4_kv_compact_all_layers(kv_layers, kv_compact_count_, kv_mode, n_kv_, head_dim_, kv_rs_, pos_, n,
                                      path, st_
 #if defined(STRATA_GPU_METAL)
                                      , seq_kv_cow_pfx_len(bound_)
@@ -17877,13 +17989,13 @@ void Qwen4::restore_extra_only(const uint8_t* src, int64_t pos) {
                     df2_early_n_ = 0;
                     df2_fused_pos0_ = 0;
                     df2_fused_n_ = 0;
-                    df2_ring_dirty_ = false;
-                    df2_ring_start_ = -1;
-                    df2_ring_end_ = 0;
                 }
                 df2_->reset_slot(bound_);
                 df2_seqs_[(size_t) bound_] = {0, 0, 0, 0, 0, false};
             }
+            df2_ring_dirty_ = false;
+            df2_ring_start_ = -1;
+            df2_ring_end_ = 0;
         } else if (df2_multi_on_) {
             if (bound_ >= 0 && bound_ < (int) df2_slots_.size()) {
                 df2_->reset_slot(bound_);

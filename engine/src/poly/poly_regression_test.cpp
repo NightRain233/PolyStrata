@@ -71,17 +71,62 @@ struct Qwen4RoVerifyTestAccess {
         return std::max<size_t>(size_t(128) << 20, res_bytes) + e.post_cache_vram_breakdown().total();
     }
     static bool batch_df2_allowed() { return poly_batch_df2_enabled() || Qwen4::hybrid_df2_enabled(); }
-    static void commit_ro_verify(Qwen4& e, int n) { e.commit_ro_verify(n); }
+    static bool commit_ro_verify_rejects_invalid_bound(Qwen4& e) {
+        const int saved = e.bound_;
+        e.bound_ = e.sequences();
+        bool threw = false;
+        try {
+            e.commit_ro_verify(1);
+        } catch (const std::logic_error&) {
+            threw = true;
+        }
+        e.bound_ = saved;
+        return threw;
+    }
 #if !defined(STRATA_GPU_SYCL)
     static bool tree_verify_supported(const Qwen4& e) { return e.tree_verify_supported(); }
     static bool tree_verify_active(const Qwen4& e, int t) { return e.tree_verify_active(t); }
     static bool has_d_tree(const Qwen4& e) { return e.d_tree_ != nullptr; }
     static bool has_df2(const Qwen4& e) { return e.df2_ != nullptr; }
     static bool df2_tree_mode(const Qwen4& e) { return e.df2_ != nullptr && e.df2_->tree_mode(); }
-    static void commit_ro_verify_tree(Qwen4& e, int n, const PolyCommitPath& path) {
-        e.commit_ro_verify_tree(n, path);
+    static bool commit_ro_verify_tree_rejects_invalid_bound(Qwen4& e, const PolyCommitPath& path) {
+        const int saved = e.bound_;
+        e.bound_ = e.sequences();
+        bool threw = false;
+        try {
+            e.commit_ro_verify_tree(1, path);
+        } catch (const std::logic_error&) {
+            threw = true;
+        }
+        e.bound_ = saved;
+        return threw;
     }
 #endif
+};
+
+struct MultiSeqBindTestAccess {
+    static void drop_all_recordings(Engine& engine) {
+        engine.drop_all_recordings();
+    }
+    static bool ro_verify_supported(const Engine& engine) {
+        return engine.ro_verify_supported();
+    }
+    static bool ro_verify_active(const Engine& engine, int t) {
+        return engine.ro_verify_active(t);
+    }
+    static bool full_window_passes_cleared(const Engine& engine) {
+        if (!engine.full_window_passes_.empty()) return false;
+        for (const Engine::Seq& q : engine.seqs_) {
+            if (!q.full_window_passes.empty()) return false;
+        }
+        return true;
+    }
+    static void set_prefetched_il(Qwen4& q4, int il) {
+        q4.prefetched_il_ = il;
+    }
+    static int prefetched_il(const Qwen4& q4) {
+        return q4.prefetched_il_;
+    }
 };
 
 struct MetalElasticReserveTestAccess {
@@ -6506,15 +6551,247 @@ int main() {
         }
     }
 
-    // 24. Qwen4 --batch > 0 Solo Read-Only GDN Verify + Tree Verify:
+    // 24. Multi-sequence Solo bind() + RO-GDN verify isolation + drop_all_recordings() full_window_passes_ safety:
+    //     Verify that with batch >= 2 on Qwen4 (s_dim=128), switching bind(0) <-> bind(1) across window() + keep()
+    //     preserves exact per-sequence recurrent state and logits vs single-seq baseline in default (post-cache RO ON),
+    //     explicit STRATA_POLY_GDN_RO_VERIFY=1, and rollback STRATA_POLY_GDN_RO_VERIFY=0 modes (exercising per-seq
+    //     d_gdn_ro_ in commit_ro_verify()), resets singleton prefetch state on_bind(), and survives
+    //     drop_all_recordings() followed by another window() + keep().
+    {
+        const fs::path q4_ms_path = tmp.path / "qwen4_multiseq_bind_ro.gguf";
+        write_synthetic_qwen4_s128(q4_ms_path);
+
+        const std::vector<int32_t> p0 = {3, 11, 29, 47, 5, 19};
+        const std::vector<int32_t> p1 = {41, 7, 53, 13, 61, 23};
+        const int32_t win0[3][4] = {
+            {9, 21, 35, 49},
+            {15, 27, 43, 57},
+            {2, 18, 34, 50},
+        };
+        const int keep0[3] = {1, 2, 3};
+        const int32_t win1[3][4] = {
+            {44, 12, 58, 6},
+            {31, 55, 8, 24},
+            {60, 14, 38, 4},
+        };
+        const int keep1[3] = {2, 3, 1};
+        const int32_t probe0 = 23;
+        const int32_t probe1 = 17;
+        const int32_t win0_post[4] = {25, 39, 51, 10};
+        const int32_t win1_post[4] = {48, 22, 36, 1};
+        const int32_t probe0_post = 31;
+        const int32_t probe1_post = 59;
+
+        auto make_opts = [&](int batch, bool graphs) {
+            Options o;
+            o.model = q4_ms_path.string();
+            o.max_context = 256;
+            o.prompt_batch = 64;
+            o.window = 4;
+            o.threads = 2;
+            o.batch = batch;
+            o.draft = false;
+            o.graphs = graphs;
+            o.kv_grow = false;
+            o.gpu_experts = true;
+            o.freeze_experts = true;
+            o.cpu_share = 0.0f;
+            return o;
+        };
+
+        auto max_f32_diff = [](const std::vector<float>& a, const std::vector<float>& b) -> double {
+            if (a.size() != b.size() || a.empty()) return INFINITY;
+            double md = 0.0;
+            for (size_t i = 0; i < a.size(); ++i) {
+                if (!std::isfinite(a[i]) || !std::isfinite(b[i])) return INFINITY;
+                md = std::max(md, std::fabs((double) a[i] - (double) b[i]));
+            }
+            return md;
+        };
+
+        auto max_state_diff = [](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) -> double {
+            if (a.size() != b.size() || a.empty() || (a.size() % sizeof(float)) != 0) return INFINITY;
+            const size_t nf = a.size() / sizeof(float);
+            double md = 0.0;
+            for (size_t i = 0; i < nf; ++i) {
+                float fa = 0.f, fb = 0.f;
+                std::memcpy(&fa, a.data() + i * sizeof(float), sizeof(float));
+                std::memcpy(&fb, b.data() + i * sizeof(float), sizeof(float));
+                if (!std::isfinite(fa) || !std::isfinite(fb)) return INFINITY;
+                md = std::max(md, std::fabs((double) fa - (double) fb));
+            }
+            return md;
+        };
+
+        struct SeqRef {
+            std::vector<uint8_t> state;
+            std::vector<float> logits;
+            std::vector<uint8_t> post_state;
+            std::vector<float> post_logits;
+        };
+
+        SeqRef ref0, ref1;
+        bool refs_ok = false;
+        try {
+            ScopedEnv no_cap("STRATA_GPU_EXPERTS", nullptr);
+            ScopedEnv env_ro("STRATA_POLY_GDN_RO_VERIFY", nullptr);
+            auto ref = Engine::open(make_opts(0, false));
+            const int V = ref->n_vocab();
+            auto run_ref = [&](const std::vector<int32_t>& prompt, const int32_t wins[3][4], const int keeps[3],
+                               int32_t probe, const int32_t post_win[4], int post_keep, int32_t post_probe) -> SeqRef {
+                SeqRef out;
+                ref->bind(0);
+                ref->reset();
+                ref->eval(prompt.data(), (int) prompt.size(), false);
+                for (int r = 0; r < 3; ++r) {
+                    ref->window(wins[r], 4);
+                    ref->keep(keeps[r]);
+                }
+                out.state.resize(ref->state_bytes());
+                ref->save_state(out.state.data());
+                ref->eval(&probe, 1, true);
+                out.logits.assign(ref->logits(), ref->logits() + V);
+                ref->window(post_win, 4);
+                ref->keep(post_keep);
+                out.post_state.resize(ref->state_bytes());
+                ref->save_state(out.post_state.data());
+                ref->eval(&post_probe, 1, true);
+                out.post_logits.assign(ref->logits(), ref->logits() + V);
+                return out;
+            };
+            ref0 = run_ref(p0, win0, keep0, probe0, win0_post, 2, probe0_post);
+            ref1 = run_ref(p1, win1, keep1, probe1, win1_post, 3, probe1_post);
+            const double logit_sep = max_f32_diff(ref0.logits, ref1.logits);
+            const double state_sep = max_state_diff(ref0.state, ref1.state);
+            refs_ok = std::isfinite(logit_sep) && logit_sep > 1e-2 && std::isfinite(state_sep) && state_sep > 1e-2 &&
+                      cudaGetLastError() == cudaSuccess;
+            if (!refs_ok) {
+                std::fprintf(stderr, "  qwen4 multiseq bind ref sep too small: logit=%g state=%g\n",
+                             logit_sep, state_sep);
+            }
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  qwen4 multiseq bind ref threw: %s\n", e.what());
+        }
+
+        auto run_multiseq_case = [&](const char* ro_env, const char* label) {
+            bool ok = false;
+            try {
+                ScopedEnv no_cap("STRATA_GPU_EXPERTS", nullptr);
+                ScopedEnv env_ro("STRATA_POLY_GDN_RO_VERIFY", ro_env);
+                auto eng = Engine::open(make_opts(2, true));
+                const int V = eng->n_vocab();
+                const bool ro_off = (ro_env != nullptr && ro_env[0] == '0');
+                const bool ro_sup = MultiSeqBindTestAccess::ro_verify_supported(*eng);
+                const bool ro_act = MultiSeqBindTestAccess::ro_verify_active(*eng, 4);
+#if defined(STRATA_GPU_METAL)
+                const bool ro_explicit = (ro_env != nullptr && ro_env[0] == '1');
+                const bool ro_gate_ok = ro_explicit ? (ro_sup && ro_act) : (ro_off ? (!ro_sup && !ro_act) : true);
+#else
+                const bool ro_gate_ok = ro_off ? (!ro_sup && !ro_act) : (ro_sup && ro_act);
+#endif
+                bool bind_hook_ok = true;
+                if (auto* q4 = dynamic_cast<Qwen4*>(eng.get())) {
+                    eng->bind(0);
+                    MultiSeqBindTestAccess::set_prefetched_il(*q4, 1);
+                    eng->bind(1);
+                    bind_hook_ok = (MultiSeqBindTestAccess::prefetched_il(*q4) == -1);
+                }
+
+                eng->bind(0);
+                eng->reset();
+                eng->eval(p0.data(), (int) p0.size(), false);
+
+                eng->bind(1);
+                eng->reset();
+                eng->eval(p1.data(), (int) p1.size(), false);
+
+                for (int r = 0; r < 3; ++r) {
+                    eng->bind(0);
+                    eng->window(win0[r], 4);
+                    eng->keep(keep0[r]);
+
+                    eng->bind(1);
+                    eng->window(win1[r], 4);
+                    eng->keep(keep1[r]);
+                }
+
+                eng->bind(0);
+                std::vector<uint8_t> st0(eng->state_bytes());
+                eng->save_state(st0.data());
+                eng->eval(&probe0, 1, true);
+                std::vector<float> lg0(eng->logits(), eng->logits() + V);
+
+                eng->bind(1);
+                std::vector<uint8_t> st1(eng->state_bytes());
+                eng->save_state(st1.data());
+                eng->eval(&probe1, 1, true);
+                std::vector<float> lg1(eng->logits(), eng->logits() + V);
+
+                // Drop all recordings while bound_ == 1 and seq 0 is parked, then replay window() + keep() on both.
+                MultiSeqBindTestAccess::drop_all_recordings(*eng);
+#if !defined(STRATA_GPU_METAL)
+                const bool dropped_ok = MultiSeqBindTestAccess::full_window_passes_cleared(*eng);
+#else
+                const bool dropped_ok = true;
+#endif
+                eng->bind(0);
+                eng->window(win0_post, 4);
+                eng->keep(2);
+                std::vector<uint8_t> post_st0(eng->state_bytes());
+                eng->save_state(post_st0.data());
+                eng->eval(&probe0_post, 1, true);
+                std::vector<float> post_lg0(eng->logits(), eng->logits() + V);
+
+                eng->bind(1);
+                eng->window(win1_post, 4);
+                eng->keep(3);
+                std::vector<uint8_t> post_st1(eng->state_bytes());
+                eng->save_state(post_st1.data());
+                eng->eval(&probe1_post, 1, true);
+                std::vector<float> post_lg1(eng->logits(), eng->logits() + V);
+
+                const double sd0 = max_state_diff(st0, ref0.state);
+                const double ld0 = max_f32_diff(lg0, ref0.logits);
+                const double sd1 = max_state_diff(st1, ref1.state);
+                const double ld1 = max_f32_diff(lg1, ref1.logits);
+                const double psd0 = max_state_diff(post_st0, ref0.post_state);
+                const double pld0 = max_f32_diff(post_lg0, ref0.post_logits);
+                const double psd1 = max_state_diff(post_st1, ref1.post_state);
+                const double pld1 = max_f32_diff(post_lg1, ref1.post_logits);
+
+                ok = refs_ok && ro_gate_ok && bind_hook_ok && dropped_ok && eng->sequences() == 3 &&
+                     sd0 < 1e-3 && ld0 < 1e-3 && sd1 < 1e-3 && ld1 < 1e-3 &&
+                     psd0 < 1e-3 && pld0 < 1e-3 && psd1 < 1e-3 && pld1 < 1e-3 &&
+                     cudaGetLastError() == cudaSuccess;
+                if (!ok) {
+                    std::fprintf(stderr,
+                                 "  %s failed: refs=%d ro_gate=%d(sup=%d,act=%d) bind=%d drop=%d "
+                                 "s0=(%g,%g) s1=(%g,%g) post0=(%g,%g) post1=(%g,%g)\n",
+                                 label, (int) refs_ok, (int) ro_gate_ok, (int) ro_sup, (int) ro_act,
+                                 (int) bind_hook_ok, (int) dropped_ok, sd0, ld0, sd1, ld1, psd0, pld0, psd1, pld1);
+                }
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "  %s threw: %s\n", label, e.what());
+            }
+            expect(ok, label);
+        };
+
+        run_multiseq_case(nullptr, "Qwen4 multiseq bind(0/1) window+keep + drop_all_recordings parity (default)");
+        run_multiseq_case("1", "Qwen4 multiseq bind(0/1) window+keep + drop_all_recordings parity (STRATA_POLY_GDN_RO_VERIFY=1)");
+        run_multiseq_case("0", "Qwen4 multiseq bind(0/1) window+keep + drop_all_recordings parity (STRATA_POLY_GDN_RO_VERIFY=0)");
+    }
+
+    // 25. Qwen4 --batch > 0 Post-Cache Multi-Seq Read-Only GDN Verify + Tree Verify:
     //     (a) Solo (bound_ == 0) window() + keep() parity with RO verify active vs STRATA_POLY_GDN_RO_VERIFY=0 (< 1e-4);
-    //     (b) Interleaved multi-slot isolation: bind(0) -> bind(1) -> step({0,1}) -> bind(0) RO window+keep ->
-    //         bind(1) non-RO window+keep -> verify BOTH seq 0 & seq 1 logits match single-seq references (< 1e-4)
-    //         and non-Metal bound_ == 1 refuses ro_verify_active() & commit_ro_verify();
-    //     (c) Post-cache partial-VRAM admission (!all_cached() via STRATA_GPU_EXPERTS=2) skips RO verify by default
-    //         (0 experts evicted) and honors STRATA_POLY_GDN_RO_VERIFY=1 force when headroom permits;
-    //     (d) Tree verify (tree_verify_supported / tree_verify_active / df2->tree_mode sync + branching window(tree) +
-    //         keep(path) with KV compaction) under --batch 2 on bound_ == 0 vs bound_ == 1 and !all_cached().
+    //     (b) Interleaved multi-slot RO verify isolation: bind(0) -> bind(1) -> step({0,1}) -> bind(0) RO window+keep ->
+    //         bind(1) RO window+keep -> verify BOTH seq 0 & seq 1 have ro_verify_active() == true, match single-seq
+    //         references (< 1e-4), and commit_ro_verify() rejects invalid out-of-range bound_;
+    //     (c) Post-cache partial-VRAM admission (!all_cached() via STRATA_GPU_EXPERTS=2) skips RO verify on all slots by
+    //         default (0 experts evicted, baseline snap_places_ preserved) and honors STRATA_POLY_GDN_RO_VERIFY=1 force
+    //         when headroom clears reserve_mib_ + post_cache_vram_breakdown();
+    //     (d) Tree verify (tree_verify_supported / tree_verify_active on bound_==0 & bound_==1 / df2->tree_mode sync +
+    //         branching window(tree) + keep(path) with per-seq KV compaction + zero-thrash draft_batch_df2() round-trip
+    //         + !all_cached() skip and tree_mode cleanup).
     {
         ScopedEnv no_cap("STRATA_GPU_EXPERTS", nullptr);
         constexpr uint32_t kTrunk = 4, kNextn = 1, kAll = kTrunk + kNextn;
@@ -6659,7 +6936,7 @@ int main() {
             return std::vector<float>(eng->logits(), eng->logits() + eng->n_vocab());
         };
 
-        // 24a. Solo (bound_ == 0) window() + keep() parity under --batch 2: RO verify ON vs STRATA_POLY_GDN_RO_VERIFY=0
+        // 25a. Solo (bound_ == 0) window() + keep() parity under --batch 2: RO verify ON vs STRATA_POLY_GDN_RO_VERIFY=0
         {
             bool ok = false;
             try {
@@ -6713,9 +6990,10 @@ int main() {
             expect(ok, "Qwen4 --batch 2: solo bound_==0 RO verify active vs STRATA_POLY_GDN_RO_VERIFY=0 parity (<1e-4)");
         }
 
-        // 24b. Interleaved multi-slot isolation under --batch 2 (graphs=false and graphs=true):
-        //      bind(0) eval -> bind(1) eval -> step({0,1}) -> bind(0) RO window+keep -> bind(1) window+keep ->
-        //      verify both seq 0 and seq 1 logits match single-seq references (<1e-4) and non-Metal bound_==1 guard.
+        // 25b. Interleaved multi-slot RO verify isolation under --batch 2 (graphs=false and graphs=true):
+        //      bind(0) eval -> bind(1) eval -> step({0,1}) -> bind(0) RO window+keep -> bind(1) RO window+keep ->
+        //      verify ro_verify_active() is true on BOTH seq 0 and seq 1, both logits match single-seq refs (<1e-4),
+        //      and commit_ro_verify() rejects invalid out-of-range bound_.
         {
             const std::vector<int32_t> s0_pfx = {3, 19, 55, 81};
             const std::vector<int32_t> s1_pfx = {12, 44, 77, 131, 203};
@@ -6763,18 +7041,8 @@ int main() {
                     eng->eval(s0_pfx.data(), (int) s0_pfx.size(), false);
 
                     eng->bind(1);
-#if !defined(STRATA_GPU_METAL)
-                    const bool s1_ro_off = !Qwen4RoVerifyTestAccess::ro_verify_active(*q4, 4);
-                    bool guard_threw = false;
-                    try {
-                        Qwen4RoVerifyTestAccess::commit_ro_verify(*q4, 1);
-                    } catch (const std::logic_error&) {
-                        guard_threw = true;
-                    }
-#else
-                    const bool s1_ro_off = true;
-                    const bool guard_threw = true;
-#endif
+                    const bool s1_ro_on = Qwen4RoVerifyTestAccess::ro_verify_active(*q4, 4);
+                    const bool guard_threw = Qwen4RoVerifyTestAccess::commit_ro_verify_rejects_invalid_bound(*q4);
                     eng->eval(s1_pfx.data(), (int) s1_pfx.size(), false);
 
                     const int seqs[2] = {0, 1};
@@ -6786,11 +7054,7 @@ int main() {
                     eng->keep(3);
 
                     eng->bind(1);
-#if !defined(STRATA_GPU_METAL)
-                    const bool s1_ro_still_off = !Qwen4RoVerifyTestAccess::ro_verify_active(*q4, 4);
-#else
-                    const bool s1_ro_still_off = true;
-#endif
+                    const bool s1_ro_still_on = Qwen4RoVerifyTestAccess::ro_verify_active(*q4, 4);
                     eng->window(s1_win, 4);
                     eng->keep(2);
                     eng->eval(&s1_tail, 1, true);
@@ -6802,28 +7066,29 @@ int main() {
 
                     const double md0 = max_abs_diff(got_s0, ref_s0);
                     const double md1 = max_abs_diff(got_s1, ref_s1);
-                    ok = s0_ro_on && s0_ro_still_on && s1_ro_off && s1_ro_still_off && guard_threw &&
+                    ok = s0_ro_on && s0_ro_still_on && s1_ro_on && s1_ro_still_on && guard_threw &&
                          md0 < 1e-4 && md1 < 1e-4 && cudaGetLastError() == cudaSuccess;
                     if (!ok) {
                         std::fprintf(stderr,
-                                     "  Qwen4 --batch 2 isolation (graphs=%d) failed: s0_ro=%d/%d s1_off=%d/%d "
+                                     "  Qwen4 --batch 2 isolation (graphs=%d) failed: s0_ro=%d/%d s1_ro=%d/%d "
                                      "guard=%d md0=%g md1=%g\n",
-                                     (int) graphs, (int) s0_ro_on, (int) s0_ro_still_on, (int) s1_ro_off,
-                                     (int) s1_ro_still_off, (int) guard_threw, md0, md1);
+                                     (int) graphs, (int) s0_ro_on, (int) s0_ro_still_on, (int) s1_ro_on,
+                                     (int) s1_ro_still_on, (int) guard_threw, md0, md1);
                     }
                 } catch (const std::exception& e) {
                     std::fprintf(stderr, "  Qwen4 --batch 2 isolation (graphs=%d) threw: %s\n", (int) graphs, e.what());
                 }
                 expect(ok, graphs
-                               ? "Qwen4 --batch 2: interleaved seq-0 RO verify + step + seq-1 isolation (graphs=true, <1e-4)"
-                               : "Qwen4 --batch 2: interleaved seq-0 RO verify + step + seq-1 isolation (graphs=false, <1e-4)");
+                               ? "Qwen4 --batch 2: interleaved seq-0/seq-1 RO verify + step isolation (graphs=true, <1e-4)"
+                               : "Qwen4 --batch 2: interleaved seq-0/seq-1 RO verify + step isolation (graphs=false, <1e-4)");
             }
         }
 
 #if !defined(STRATA_GPU_METAL)
-        // 24c. Post-cache partial-VRAM admission (!all_cached() via STRATA_GPU_EXPERTS=2) under --batch 2:
-        //      default skips RO verify (0 experts evicted) and preserves baseline snap_places_ even with --batch-mtp off;
-        //      STRATA_POLY_GDN_RO_VERIFY=1 forces when headroom clears reserve_mib_ + post_cache_vram_breakdown().
+        // 25c. Post-cache partial-VRAM admission (!all_cached() via STRATA_GPU_EXPERTS=2) under --batch 2:
+        //      default skips RO verify on all slots (0 experts evicted, baseline snap_places_ preserved even with
+        //      --batch-mtp off); STRATA_POLY_GDN_RO_VERIFY=1 forces on all slots when headroom clears reserve_mib_
+        //      + post_cache_vram_breakdown().
         {
             bool ok_skip = false;
             bool ok_force = false;
@@ -6846,17 +7111,19 @@ int main() {
                     auto* q4 = dynamic_cast<Qwen4*>(eng.get());
                     if (q4) {
                         eng->bind(0);
+                        const bool b0_off = !Qwen4RoVerifyTestAccess::ro_verify_active(*q4, 4);
+                        eng->bind(1);
+                        const bool b1_off = !Qwen4RoVerifyTestAccess::ro_verify_active(*q4, 4);
                         const int sp = Qwen4RoVerifyTestAccess::snap_places(*q4);
                         ok_skip = !Qwen4RoVerifyTestAccess::all_cached(*q4) &&
                                   !Qwen4RoVerifyTestAccess::has_d_gdn_ro(*q4) &&
-                                  !Qwen4RoVerifyTestAccess::ro_verify_active(*q4, 4) &&
-                                  sp == kSnapPlaces;
+                                  b0_off && b1_off && sp == kSnapPlaces;
                         if (!ok_skip) {
                             std::fprintf(stderr,
-                                         "  Qwen4 --batch 2 partial skip failed: cached=%d gdn_ro=%d act=%d snap_places=%d\n",
+                                         "  Qwen4 --batch 2 partial skip failed: cached=%d gdn_ro=%d b0_off=%d b1_off=%d snap_places=%d\n",
                                          (int) Qwen4RoVerifyTestAccess::all_cached(*q4),
                                          (int) Qwen4RoVerifyTestAccess::has_d_gdn_ro(*q4),
-                                         (int) Qwen4RoVerifyTestAccess::ro_verify_active(*q4, 4), sp);
+                                         (int) b0_off, (int) b1_off, sp);
                         }
                     }
                 }
@@ -6883,25 +7150,26 @@ int main() {
                                            (Qwen4RoVerifyTestAccess::has_d_gdn_ro(*q4) &&
                                             Qwen4RoVerifyTestAccess::ro_verify_active(*q4, 4));
                         eng->bind(1);
-                        const bool b1_off = !Qwen4RoVerifyTestAccess::ro_verify_active(*q4, 4);
-                        ok_force = !Qwen4RoVerifyTestAccess::all_cached(*q4) && b0_ok && b1_off;
+                        const bool b1_ok = !has_headroom || Qwen4RoVerifyTestAccess::ro_verify_active(*q4, 4);
+                        ok_force = !Qwen4RoVerifyTestAccess::all_cached(*q4) && b0_ok && b1_ok;
                     }
                 }
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "  Qwen4 --batch 2 partial-VRAM admission threw: %s\n", e.what());
             }
-            expect(ok_skip, "Qwen4 --batch 2: !all_cached() skips post-cache RO verify and keeps baseline snap_places_");
-            expect(ok_force, "Qwen4 --batch 2: !all_cached() honors STRATA_POLY_GDN_RO_VERIFY=1 on bound_==0 only");
+            expect(ok_skip, "Qwen4 --batch 2: !all_cached() skips post-cache RO verify on all slots and keeps baseline snap_places_");
+            expect(ok_force, "Qwen4 --batch 2: !all_cached() honors STRATA_POLY_GDN_RO_VERIFY=1 across seq 0 and seq 1");
         }
 #endif
 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-        // 24d. Tree Verify + DFlash2 tree_mode sync under --batch 2:
-        //      - all_cached() + STRATA_POLY_TREE=1: tree_verify_supported/active true on bound_==0, false on bound_==1,
-        //        df2->tree_mode() true, branching non-linear window(tree)+keep(path) with KV compaction matches
-        //        single-seq references on BOTH seq 0 and seq 1 (<1e-4), and draft_batch_df2() transitions cleanly;
-        //      - !all_cached() + STRATA_POLY_TREE=1: post-cache skip leaves tree_verify_supported/active false AND
-        //        resets df2->tree_mode() to false cleanly in on_loaded().
+        // 25d. Tree Verify + DFlash2 tree_mode sync under --batch 2:
+        //      - all_cached() + STRATA_POLY_TREE=1: tree_verify_supported/active true on BOTH bound_==0 and bound_==1,
+        //        df2->tree_mode() true, branching non-linear window(tree)+keep(path) with per-seq KV compaction
+        //        matches single-seq references on BOTH seq 0 and seq 1 (<1e-4), commit_ro_verify_tree() rejects
+        //        invalid out-of-range bound_, and solo->draft_batch_df2()->solo preserves df2->tree_mode() cleanly;
+        //      - !all_cached() + STRATA_POLY_TREE=1: post-cache skip leaves tree_verify_supported/active false on all
+        //        slots AND resets df2->tree_mode() to false cleanly in on_loaded().
         {
             const fs::path df2_dir = tmp.path / "qwen4_batch_solo_df2";
             fs::create_directories(df2_dir);
@@ -7034,6 +7302,7 @@ int main() {
 
             const std::vector<int32_t> s0_pfx = {6, 28, 64, 118};
             const std::vector<int32_t> s1_pfx = {14, 52, 96, 140};
+            const int32_t s1_tree_win[5] = {18, 42, 74, 106, 154};
             const int32_t s0_tail = 187, s1_tail = 211;
             const int32_t tree_win2[5] = {35, 49, 67, 125, 163};
             const int32_t s0_tail2 = 229;
@@ -7051,6 +7320,9 @@ int main() {
             s0_ref_rt_toks.push_back(s0_tail2);
 
             std::vector<int32_t> s1_ref_toks = s1_pfx;
+            s1_ref_toks.push_back(s1_tree_win[0]);
+            s1_ref_toks.push_back(s1_tree_win[3]);
+            s1_ref_toks.push_back(s1_tree_win[4]);
             s1_ref_toks.push_back(s1_tail);
 
             const std::vector<float> ref_t0 = run_single_seq_ref(s0_ref_toks);
@@ -7088,24 +7360,20 @@ int main() {
                                            Qwen4RoVerifyTestAccess::ro_verify_active(*q4, 5) &&
                                            Qwen4RoVerifyTestAccess::snap_places(*q4) >= kSnapPlaces;
                         eng->bind(1);
-                        const bool b1_off = !Qwen4RoVerifyTestAccess::ro_verify_active(*q4, 5);
-                        ok_tree_all_cached = b0_ok && b1_off && cudaGetLastError() == cudaSuccess;
+                        const bool b1_ok = Qwen4RoVerifyTestAccess::ro_verify_active(*q4, 5);
+                        ok_tree_all_cached = b0_ok && b1_ok && cudaGetLastError() == cudaSuccess;
                     } else if (q4 && Qwen4RoVerifyTestAccess::has_df2(*q4)) {
                         eng->bind(0);
-                        const bool snap_ok = Qwen4RoVerifyTestAccess::snap_places(*q4) >= 4;
+                        const bool snap_ok = Qwen4RoVerifyTestAccess::snap_places(*q4) >= kSnapPlaces;
                         const bool sup_ok = Qwen4RoVerifyTestAccess::tree_verify_supported(*q4);
                         const bool df2_tm_on = Qwen4RoVerifyTestAccess::df2_tree_mode(*q4);
                         const bool b0_act = Qwen4RoVerifyTestAccess::tree_verify_active(*q4, 5);
                         eng->eval(s0_pfx.data(), (int) s0_pfx.size(), false);
 
                         eng->bind(1);
-                        const bool b1_off = !Qwen4RoVerifyTestAccess::tree_verify_active(*q4, 5);
-                        bool tree_guard_threw = false;
-                        try {
-                            Qwen4RoVerifyTestAccess::commit_ro_verify_tree(*q4, 1, commit_path);
-                        } catch (const std::logic_error&) {
-                            tree_guard_threw = true;
-                        }
+                        const bool b1_act = Qwen4RoVerifyTestAccess::tree_verify_active(*q4, 5);
+                        const bool tree_guard_threw =
+                            Qwen4RoVerifyTestAccess::commit_ro_verify_tree_rejects_invalid_bound(*q4, commit_path);
                         eng->eval(s1_pfx.data(), (int) s1_pfx.size(), false);
 
                         eng->bind(0);
@@ -7113,8 +7381,13 @@ int main() {
                         eng->window(tree_win, 5, &tree);
                         eng->keep(3, &commit_path);
 
+                        // Also exercise branching tree verify + per-seq d_kv_compact_ on bound_ == 1.
                         eng->bind(1);
+                        const bool b1_act_after_switch = Qwen4RoVerifyTestAccess::tree_verify_active(*q4, 5);
+                        eng->window(s1_tree_win, 5, &tree);
+                        eng->keep(3, &commit_path);
                         eng->eval(&s1_tail, 1, true);
+                        const int64_t s1_pos = eng->pos();
                         const std::vector<float> got_t1(eng->logits(), eng->logits() + eng->n_vocab());
 
                         eng->bind(0);
@@ -7128,7 +7401,7 @@ int main() {
                         if (eng->supports_batch_df2()) {
                             const int bseqs[2] = {0, 1};
                             const int32_t banch[2] = {s0_tail, s1_tail};
-                            const int64_t bpos[2] = {eng->pos(), 5};
+                            const int64_t bpos[2] = {eng->pos(), s1_pos};
                             const int bnnew[2] = {0, 0};
                             int32_t out_d[2 * DFlash2Drafter::kMaxDrafts] = {};
                             batch_df2_ok = eng->draft_batch_df2(bseqs, banch, bpos, bnnew, 2, 3, out_d, nullptr);
@@ -7146,17 +7419,18 @@ int main() {
                         const double md0_rt = max_abs_diff(got_t0_rt, ref_t0_rt);
                         const double md1 = max_abs_diff(got_t1, ref_t1);
                         ok_tree_all_cached = !tree.is_linear && snap_ok && sup_ok && df2_tm_on && b0_act &&
-                                             b0_act_after_switch && b0_act_rt && b1_off && tree_guard_threw &&
-                                             batch_df2_ok && df2_tm_preserved && md0 < 1e-4 && md0_rt < 1e-4 &&
-                                             md1 < 1e-4 && cudaGetLastError() == cudaSuccess;
+                                             b0_act_after_switch && b0_act_rt && b1_act && b1_act_after_switch &&
+                                             tree_guard_threw && batch_df2_ok && df2_tm_preserved &&
+                                             md0 < 1e-4 && md0_rt < 1e-4 && md1 < 1e-4 &&
+                                             cudaGetLastError() == cudaSuccess;
                         if (!ok_tree_all_cached) {
                             std::fprintf(stderr,
                                          "  Qwen4 --batch 2 tree verify failed: lin=%d snap=%d sup=%d tm=%d/%d "
-                                         "b0=%d/%d/%d b1_off=%d guard=%d bdf2=%d md0=%g md0_rt=%g md1=%g\n",
+                                         "b0=%d/%d/%d b1=%d/%d guard=%d bdf2=%d md0=%g md0_rt=%g md1=%g\n",
                                          (int) tree.is_linear, (int) snap_ok, (int) sup_ok, (int) df2_tm_on,
                                          (int) df2_tm_preserved, (int) b0_act, (int) b0_act_after_switch,
-                                         (int) b0_act_rt, (int) b1_off, (int) tree_guard_threw, (int) batch_df2_ok,
-                                         md0, md0_rt, md1);
+                                         (int) b0_act_rt, (int) b1_act, (int) b1_act_after_switch,
+                                         (int) tree_guard_threw, (int) batch_df2_ok, md0, md0_rt, md1);
                         }
                     }
                 }
@@ -7180,23 +7454,26 @@ int main() {
                     auto* q4 = dynamic_cast<Qwen4*>(eng.get());
                     if (q4 && (!df2_batch_allowed || Qwen4RoVerifyTestAccess::has_df2(*q4))) {
                         eng->bind(0);
-                        const bool snap_ok = Qwen4RoVerifyTestAccess::snap_places(*q4) >= 4;
+                        const bool b0_off = !Qwen4RoVerifyTestAccess::tree_verify_active(*q4, 5);
+                        eng->bind(1);
+                        const bool b1_off = !Qwen4RoVerifyTestAccess::tree_verify_active(*q4, 5);
+                        const bool snap_ok = Qwen4RoVerifyTestAccess::snap_places(*q4) >= kSnapPlaces;
                         ok_tree_partial_skip = !Qwen4RoVerifyTestAccess::all_cached(*q4) && snap_ok &&
                                                !Qwen4RoVerifyTestAccess::has_d_gdn_ro(*q4) &&
                                                !Qwen4RoVerifyTestAccess::has_d_tree(*q4) &&
                                                !Qwen4RoVerifyTestAccess::tree_verify_supported(*q4) &&
-                                               !Qwen4RoVerifyTestAccess::tree_verify_active(*q4, 5) &&
+                                               b0_off && b1_off &&
                                                !Qwen4RoVerifyTestAccess::df2_tree_mode(*q4);
                         if (!ok_tree_partial_skip) {
                             std::fprintf(stderr,
                                          "  Qwen4 --batch 2 partial tree skip failed: cached=%d snap=%d gdn_ro=%d "
-                                         "d_tree=%d sup=%d act=%d df2_tm=%d\n",
+                                         "d_tree=%d sup=%d b0_off=%d b1_off=%d df2_tm=%d\n",
                                          (int) Qwen4RoVerifyTestAccess::all_cached(*q4),
                                          Qwen4RoVerifyTestAccess::snap_places(*q4),
                                          (int) Qwen4RoVerifyTestAccess::has_d_gdn_ro(*q4),
                                          (int) Qwen4RoVerifyTestAccess::has_d_tree(*q4),
                                          (int) Qwen4RoVerifyTestAccess::tree_verify_supported(*q4),
-                                         (int) Qwen4RoVerifyTestAccess::tree_verify_active(*q4, 5),
+                                         (int) b0_off, (int) b1_off,
                                          (int) Qwen4RoVerifyTestAccess::df2_tree_mode(*q4));
                         }
                     }
@@ -7205,9 +7482,9 @@ int main() {
                 std::fprintf(stderr, "  Qwen4 --batch 2 tree verify test threw: %s\n", e.what());
             }
             expect(ok_tree_all_cached,
-                   "Qwen4 --batch 2: tree verify active on bound_==0, off on bound_==1, branching keep(path) parity (<1e-4)");
+                   "Qwen4 --batch 2: tree verify active on bound_==0 & bound_==1, branching keep(path) parity (<1e-4)");
             expect(ok_tree_partial_skip,
-                   "Qwen4 --batch 2: !all_cached() skips tree verify and resets df2->tree_mode() cleanly");
+                   "Qwen4 --batch 2: !all_cached() skips tree verify on all slots and resets df2->tree_mode() cleanly");
         }
 #endif
     }

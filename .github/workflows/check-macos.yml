@@ -1,6 +1,7 @@
 name: macOS Checks
 
-# Keep the same coverage as Checks, with independent runner allocation and retries.
+# Run py-tools for setup, packaging and Python changes on PRs. Native-only
+# changes still get Linux and Windows py-tools and the full macOS push check.
 on:
   push:
     branches: [main]
@@ -8,7 +9,8 @@ on:
       - .github/workflows/check.yml
       - .github/workflows/check-macos.yml
       - tools/check
-      - requirements*.txt
+      - tools/test_*.py
+      - terminal/requirements*.txt
       - engine/CMakeLists.txt
       - engine/CMakePresets.json
       - engine/cmake/**
@@ -30,19 +32,18 @@ on:
       - engine/metal/**
       - engine/sycl/**
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
     paths:
       - .github/workflows/check.yml
       - .github/workflows/check-macos.yml
       - tools/check
-      - requirements*.txt
-      - engine/CMakeLists.txt
+      - tools/test_*.py
+      - terminal/requirements*.txt
+      - engine/metal/setup_mac.py
+      - engine/sycl/setup_intel.py
+      - engine/**/CMakeLists.txt
       - engine/CMakePresets.json
       - engine/cmake/**
-      - engine/src/**
-      - engine/include/**
-      - engine/bench/micro/**
-      - engine/third_party/**
-      - tests/**
       - terminal/tests/**
       - terminal/serve/**
       - terminal/polystrata.py
@@ -53,19 +54,23 @@ on:
       - terminal/tools/**
       - tools/packaging/**
       - tools/docker/**
-      - engine/metal/**
-      - engine/sycl/**
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: checks-macos-${{ github.ref }}
-  cancel-in-progress: true
+  # Ignore unrelated labels without cancelling an active check on this PR.
+  group: checks-macos-${{ github.event_name }}-${{ github.event.action == 'labeled' && (!github.event.pull_request.draft || github.event.label.name != 'run-ci') && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   macos:
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.action != 'labeled' && !github.event.pull_request.draft) ||
+      (github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'run-ci') &&
+       (github.event.action != 'labeled' || github.event.label.name == 'run-ci'))
     name: macOS / Python terminal/tools/
     runs-on: macos-15
     timeout-minutes: 60
@@ -78,7 +83,7 @@ jobs:
         with:
           python-version: '3.12'
           cache: pip
-          cache-dependency-path: requirements*.txt
+          cache-dependency-path: terminal/requirements*.txt
       - name: Python packages
         run: python -m pip install -r terminal/requirements.txt -r terminal/requirements-dev.txt
       - name: tools/check

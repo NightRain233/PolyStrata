@@ -9,6 +9,7 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import ntpath
 import os
 import subprocess
 import sys
@@ -102,6 +103,14 @@ class StepPytestCommand(unittest.TestCase):
             self.assertEqual(res.status, "passed")
             i = cmd.index("-n")
             self.assertEqual(cmd[i:i + 4], ["-n", "4", "--dist", "loadfile"], step)
+
+    def test_two_way_ci_shards_dispatch_slow_files_first_only_with_xdist(self):
+        for jobs, installed in ((4, True), (4, False), (1, True)):
+            _, cmd = self._run_step("py-tests", jobs=jobs, has_xdist=installed,
+                                    shard=(1, 2), env_over={"CI": "true"})
+            self.assertEqual("--no-loadscope-reorder" in cmd, installed and jobs > 1)
+        _, cmd = self._run_step("py-tests", jobs=4, shard=(2, 3), env_over={"CI": "true"})
+        self.assertNotIn("--no-loadscope-reorder", cmd)
 
     def test_snapshot_uses_worksteal_by_default_and_serial_when_updating(self):
         res, cmd = self._run_step("snapshot", env_over={"CI": "true"}, cpus=4)
@@ -918,6 +927,28 @@ class CmakeDefineAndShard(unittest.TestCase):
                 proc = subprocess.run([sys.executable, check_script, *argv], capture_output=True, text=True)
                 self.assertEqual(proc.returncode, 2, (argv, proc.stderr))
 
+    def test_weighted_shards_keep_long_files_apart_and_cover_unknown_files(self):
+        files = ["a", "b", "c", "d", "e", "f"]
+        weights = {"a": 80, "c": 60, "e": 20, "removed": 300}
+        left, right = CHK.balance_test_files(files, weights)
+        self.assertEqual(sorted(left + right), files)
+        self.assertIn("a", left)
+        self.assertIn("c", right)
+        self.assertIn("e", right)
+        self.assertLessEqual(abs(len(set(left) - weights.keys()) - len(set(right) - weights.keys())), 1)
+        self.assertEqual(CHK.balance_test_files(list(reversed(files)), weights), (left, right))
+        self.assertEqual(CHK.balance_test_files(files, {}), (files[::2], files[1::2]))
+
+    def test_mixed_windows_separators_use_the_same_shard_weights(self):
+        # The py-tests target contains a slash. glob appends backslashes on Windows.
+        root = r"D:\work\terminal/tests"
+        files = [ntpath.join(root, "terminal", name) for name in ("test_a.py", "test_b.py", "test_slow.py")]
+        weights = {ntpath.normpath(files[-1]): 20}
+        with mock.patch.object(CHK.os, "path", ntpath):
+            left, right = CHK.balance_test_files(files, weights)
+        self.assertEqual(left, files[-1:])
+        self.assertEqual(right, files[:2])
+
     def test_py_tests_two_way_shard_partitions_real_tree_disjointly_without_snapshot(self):
         ignore_arg = "--ignore=" + os.path.join(CHK.ROOT, "terminal", "tests", "snapshot")
         captured = {}
@@ -944,8 +975,8 @@ class CmakeDefineAndShard(unittest.TestCase):
         self.assertGreater(len(shard2), 0)
         self.assertEqual(len(shard1), len(set(shard1)))
         self.assertEqual(len(shard2), len(set(shard2)))
-        self.assertEqual(shard1, sorted(shard1))
-        self.assertEqual(shard2, sorted(shard2))
+        self.assertEqual(Path(shard1[0]).name, "test_update_with_model.py")
+        self.assertEqual(Path(shard2[0]).name, "test_launch_tui_walk.py")
         self.assertEqual(set(shard1) & set(shard2), set())
 
         tests_root = ROOT / "terminal" / "tests"
@@ -970,6 +1001,32 @@ class CmakeDefineAndShard(unittest.TestCase):
         self.assertGreaterEqual(len(expected), 300)
         self.assertEqual(set(shard1) | set(shard2), set(expected))
         self.assertEqual(sorted(shard1 + shard2), expected)
+
+    def test_heavy_workflows_resume_on_ready_and_allow_draft_opt_in(self):
+        try:
+            import yaml
+        except ImportError:
+            self.skipTest("requires PyYAML")
+        for name in ("check", "check-macos", "snapshot", "terminal-minimal-server", "terminal-portable-monitor"):
+            with self.subTest(workflow=name):
+                workflow = ROOT / ".github" / "workflows" / (name + ".yml")
+                data = yaml.safe_load(workflow.read_text(encoding="utf-8"))
+                events = data[True]
+                self.assertEqual(set(events["pull_request"]["types"]),
+                                 {"opened", "reopened", "synchronize", "ready_for_review", "labeled"})
+                self.assertIn("workflow_dispatch", events)
+                self.assertIn("github.run_id", data["concurrency"]["group"])
+                self.assertEqual(data["concurrency"]["cancel-in-progress"],
+                                 "${{ github.event_name == 'pull_request' }}")
+                for job in data["jobs"].values():
+                    self.assertIn("run-ci", job["if"])
+                    self.assertIn("github.event.pull_request.draft", job["if"])
+                    for step in job["steps"]:
+                        options = step.get("with", {})
+                        if options.get("cache") == "pip":
+                            self.assertEqual(options["cache-dependency-path"], "terminal/requirements*.txt")
+                            for event in ("push", "pull_request"):
+                                self.assertIn("terminal/requirements*.txt", events[event]["paths"])
 
     def test_check_workflow_structure_sanity(self):
         wf_path = ROOT / ".github" / "workflows" / "check.yml"
@@ -1002,13 +1059,18 @@ class CmakeDefineAndShard(unittest.TestCase):
             mac = yaml.safe_load(wf_path.with_name("check-macos.yml").read_text(encoding="utf-8"))
             self.assertNotEqual(mac["concurrency"]["group"], data["concurrency"]["group"])
             self.assertTrue(any("--only py-tools" in step.get("run", "") for step in mac["jobs"]["macos"]["steps"]))
-            for event in ("push", "pull_request"):
-                # PyYAML parses the unquoted workflow key 'on' as True.
-                triggers = data[True][event]
-                self.assertEqual(set(mac[True][event]["paths"]),
-                                 set(triggers["paths"]) | {".github/workflows/check-macos.yml"})
+            # PyYAML parses the unquoted workflow key 'on' as True.
+            self.assertEqual(set(mac[True]["push"]["paths"]),
+                             set(data[True]["push"]["paths"]) | {".github/workflows/check-macos.yml"})
+            mac_pr = mac[True]["pull_request"]["paths"]
+            self.assertNotIn("engine/src/**", mac_pr)
+            self.assertNotIn("engine/metal/**", mac_pr)
+            for pattern in ("terminal/tools/**", "tools/packaging/**", "engine/metal/setup_mac.py",
+                            "terminal/requirements*.txt", "tools/check", "tools/test_*.py"):
+                self.assertIn(pattern, mac_pr)
             inc = win["strategy"]["matrix"]["include"]
             self.assertEqual([(e["only"], e.get("shard")) for e in inc[:2]], [("py-tests", "1/2"), ("py-tests", "2/2")])
+            self.assertEqual(inc[2]["only"], "cmake-cpu")
             self.assertEqual({e["only"] for e in inc}, {"py-tests", "py-serve", "py-tools", "cmake-cpu"})
 
 

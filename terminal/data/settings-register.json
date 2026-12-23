@@ -45928,6 +45928,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_GPU_RESIDENT_SLOTS",
+   "backends": [
+    "cuda-hip",
+    "metal",
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 9566,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "auto",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": null,
+   "last_commit": "",
+   "last_date": "",
+   "status": "rollback",
+   "owner": "poly",
+   "note": "Max simultaneous GPU-resident conversations under --batch (auto or 1..17; CLI --gpu-resident-slots overrides). Defaults to 1 on <=24 GiB Macs and --batch 0, and auto-enables up to batch+1 on >24 GiB Macs or non-Apple GPUs with basinkv/kv-whole/all-cached 32 GB+ (>=30 GiB reported) VRAM; set 1 to revert to legacy single-seq copy_seq behavior.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_GRAMMAR",
    "backends": [
     "cuda-hip"
