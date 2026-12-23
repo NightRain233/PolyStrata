@@ -12180,3 +12180,233 @@ kernel void q4_compact_rows_seqs_f32_kernel(constant Q4Args& a [[buffer(0)]],
         info.row_base[ulong(step) * row_floats + i] = info.row_base[ulong(src) * row_floats + i];
     }
 }
+
+// ---- Hybrid Metal file-backed host-KV 32-way set-associative block cache (--kv-block-cache) ----
+// Each 64-bit entry in `ent[slot]` has little-endian layout { uint tag = blk + 1 (0 = empty), uint age = last clk }.
+// Because probe and claim run in separate compute dispatches:
+//   - probe reads `tag` (immutable during probe) and atomically updates `age` via 32-bit atomic_fetch_max;
+//   - claim competes for victim ways via 32-bit strong CAS on `age` (old_age -> clk); once won, `age == clk` grants
+//     exclusive ownership of that slot for the rest of claim so writing `tag` is race-free.
+// Zero 64-bit atomics are used, ensuring full compatibility across MSL 3.2 (macOS 15) and MSL 4.0 (macOS 26).
+
+inline bool q4_atomic_cas_i32_strong(device atomic_int* ptr, int expected, int desired) {
+    int cur = expected;
+    while (!atomic_compare_exchange_weak_explicit(ptr, &cur, desired,
+                                                  memory_order_relaxed, memory_order_relaxed)) {
+        if (cur != expected) return false;
+    }
+    return true;
+}
+
+inline bool q4_atomic_cas_u32_strong(device atomic_uint* ptr, uint expected, uint desired) {
+    uint cur = expected;
+    while (!atomic_compare_exchange_weak_explicit(ptr, &cur, desired,
+                                                  memory_order_relaxed, memory_order_relaxed)) {
+        if (cur != expected) return false;
+    }
+    return true;
+}
+
+kernel void q4_hk_probe_kernel(constant Q4Args& a [[buffer(0)]],
+                               uint3 tg [[threadgroup_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]]) {
+    device const int* sel_ids = static_cast<device const int*>(a.p[0]);
+    device const int* sel_count = static_cast<device const int*>(a.p[1]);
+    device int* out_ids = static_cast<device int*>(a.p[2]);
+    device atomic_uint* ent32 = static_cast<device atomic_uint*>(a.p[3]);
+    device atomic_int* mark = static_cast<device atomic_int*>(a.p[4]);
+    device int* miss_blk = static_cast<device int*>(a.p[5]);
+    device atomic_int* counters_base = static_cast<device atomic_int*>(a.p[6]);
+    device const long* at_ptr = static_cast<device const long*>(a.p[7]);
+
+    const int sel_cap = a.n[0];
+    const int n_call = a.n[1];
+    const int slack = a.n[2];
+    const int ring = a.n[3];
+    const int sets = a.n[4];
+    const int miss_cap = a.n[5];
+
+    const uint clk = uint(atomic_load_explicit(&counters_base[12], memory_order_relaxed));
+    if (tg.x == 0u && tg.y == 0u && tid == 0u) {
+        atomic_store_explicit(&counters_base[13], int(clk), memory_order_relaxed);
+    }
+    device atomic_int* counters = counters_base + 4 * int(clk & 1u);
+
+    const long ring_lo = (at_ptr != nullptr) ? max(0l, *at_ptr + long(n_call) - long(ring) + long(slack)) : a.pos;
+    const int row = int(tg.y);
+    const int n = sel_count[row];
+    const int j = int(tg.x) * 256 + int(tid);
+    if (j >= n) return;
+
+    const ulong idx = ulong(row) * ulong(sel_cap) + ulong(j);
+    const int cell = sel_ids[idx];
+    device int* o = out_ids + idx;
+    if (cell < 0) {
+        *o = cell;
+        return;
+    }
+    if (long(cell) >= ring_lo) {
+        *o = cell % ring;
+        return;
+    }
+    const int blk = cell >> 2;
+    const uint want = uint(blk) + 1u;
+    const int set = blk % sets;
+    const ulong set_base = ulong(set) * 32ul;
+    for (int w = 0; w < 32; ++w) {
+        const ulong slot_idx = set_base + ulong(w);
+        const uint tag = atomic_load_explicit(&ent32[2ul * slot_idx], memory_order_relaxed);
+        if (tag == want) {
+            atomic_fetch_max_explicit(&ent32[2ul * slot_idx + 1ul], clk, memory_order_relaxed);
+            *o = ring + int(slot_idx) * 4 + (cell & 3);
+            return;
+        }
+    }
+    *o = -2;
+    if (q4_atomic_cas_i32_strong(&mark[blk], 0, -1)) {
+        const int i = atomic_fetch_add_explicit(&counters[0], 1, memory_order_relaxed);
+        if (i >= miss_cap) {
+            atomic_store_explicit(&counters[2], 1, memory_order_relaxed);
+            atomic_store_explicit(&mark[blk], 0, memory_order_relaxed);
+            return;
+        }
+        miss_blk[i] = blk;
+        atomic_store_explicit(&mark[blk], i + 1, memory_order_relaxed);
+    }
+}
+
+kernel void q4_hk_claim_only_kernel(constant Q4Args& a [[buffer(0)]],
+                                    uint3 tg [[threadgroup_position_in_grid]],
+                                    uint tid [[thread_index_in_threadgroup]]) {
+    device atomic_uint* ent32 = static_cast<device atomic_uint*>(a.p[0]);
+    device const int* miss_blk = static_cast<device const int*>(a.p[1]);
+    device int* miss_slot = static_cast<device int*>(a.p[2]);
+    device atomic_int* counters_base = static_cast<device atomic_int*>(a.p[3]);
+
+    const int slots = a.n[0];
+    const int sets = a.n[1];
+    const int bypass = a.n[2];
+    const int miss_cap = a.n[3];
+
+    const uint clk = uint(atomic_load_explicit(&counters_base[12], memory_order_relaxed));
+    device atomic_int* counters = counters_base + 4 * int(clk & 1u);
+    if (atomic_load_explicit(&counters[2], memory_order_relaxed) != 0) return;
+    const int raw_miss = atomic_load_explicit(&counters[0], memory_order_relaxed);
+    const int n_miss = min(max(raw_miss, 0), miss_cap);
+    const int gid = int(tg.x);
+    if (gid >= n_miss) return;
+
+    const int blk = miss_blk[gid];
+    const uint want = uint(blk) + 1u;
+    const int set = blk % sets;
+    const ulong set_base = ulong(set) * 32ul;
+
+    threadgroup ulong s_key[32];
+    threadgroup int s_won;
+
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        const uint age = atomic_load_explicit(&ent32[2ul * (set_base + ulong(tid)) + 1ul], memory_order_relaxed);
+        const bool evictable = (age < clk);
+        s_key[tid] = evictable ? ((ulong(age) << 5) | ulong(tid)) : ~0ul;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 16u) s_key[tid] = min(s_key[tid], s_key[tid + 16u]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 8u) s_key[tid] = min(s_key[tid], s_key[tid + 8u]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 4u) s_key[tid] = min(s_key[tid], s_key[tid + 4u]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 2u) s_key[tid] = min(s_key[tid], s_key[tid + 2u]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) s_key[0] = min(s_key[0], s_key[1]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const ulong best = s_key[0];
+        if (best == ~0ul) {
+            if (tid == 0u) {
+                const int b = atomic_fetch_add_explicit(&counters[1], 1, memory_order_relaxed);
+                if (b >= bypass) {
+                    atomic_store_explicit(&counters[2], 2, memory_order_relaxed);
+                    miss_slot[gid] = 0;
+                } else {
+                    miss_slot[gid] = slots + b;
+                }
+            }
+            return;
+        }
+        const uint v = uint(best & 31ul);
+        const uint old_age = uint(best >> 5);
+        if (tid == 0u) {
+            const ulong slot_idx = set_base + ulong(v);
+            const bool ok = q4_atomic_cas_u32_strong(&ent32[2ul * slot_idx + 1ul], old_age, clk);
+            if (ok) {
+                atomic_store_explicit(&ent32[2ul * slot_idx], want, memory_order_relaxed);
+                miss_slot[gid] = int(slot_idx);
+            }
+            s_won = ok ? 1 : 0;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (s_won != 0) return;
+    }
+    if (tid == 0u) {
+        atomic_store_explicit(&counters[2], 3, memory_order_relaxed);
+        miss_slot[gid] = 0;
+    }
+}
+
+kernel void q4_hk_resolve_kernel(constant Q4Args& a [[buffer(0)]],
+                                 uint3 tg [[threadgroup_position_in_grid]],
+                                 uint tid [[thread_index_in_threadgroup]]) {
+    device const int* sel_ids = static_cast<device const int*>(a.p[0]);
+    device const int* sel_count = static_cast<device const int*>(a.p[1]);
+    device int* out_ids = static_cast<device int*>(a.p[2]);
+    device const int* mark = static_cast<device const int*>(a.p[3]);
+    device const int* miss_slot = static_cast<device const int*>(a.p[4]);
+
+    const int sel_cap = a.n[0];
+    const int ring = a.n[1];
+    const int row = int(tg.y);
+    const int j = int(tg.x) * 256 + int(tid);
+    if (j >= sel_count[row]) return;
+    const ulong idx = ulong(row) * ulong(sel_cap) + ulong(j);
+    device int* o = out_ids + idx;
+    if (*o != -2) return;
+    const int cell = sel_ids[idx];
+    *o = ring + miss_slot[mark[cell >> 2] - 1] * 4 + (cell & 3);
+}
+
+kernel void q4_hk_unmark_kernel(constant Q4Args& a [[buffer(0)]],
+                                uint3 tg [[threadgroup_position_in_grid]],
+                                uint tid [[thread_index_in_threadgroup]]) {
+    device int* mark = static_cast<device int*>(a.p[0]);
+    device const int* miss_blk = static_cast<device const int*>(a.p[1]);
+    device int* counters_base = static_cast<device int*>(a.p[2]);
+
+    const int miss_cap = a.n[0];
+    const int tg_size = a.n[1];
+    const uint clk = uint(counters_base[13]);
+    device const int* counters = counters_base + 4 * int(clk & 1u);
+    const int raw_miss = counters[0];
+    const int n_miss = min(max(raw_miss, 0), miss_cap);
+    const int i = int(tg.x) * tg_size + int(tid);
+    if (tg.x == 0u) {
+        if (tid < 4u) counters_base[4 * int((clk & 1u) ^ 1u) + int(tid)] = 0;
+        if (tid == 0u) {
+            counters_base[12] = int(clk + 1u);
+            if (counters[2] == 0) {
+                device ulong* total_miss = reinterpret_cast<device ulong*>(counters_base + 8);
+                device ulong* total_bypass = reinterpret_cast<device ulong*>(counters_base + 10);
+                device ulong* total_calls = reinterpret_cast<device ulong*>(counters_base + 14);
+                *total_miss += ulong(n_miss);
+                *total_bypass += ulong(max(counters[1], 0));
+                *total_calls += 1ul;
+            }
+        }
+    }
+    if (i < n_miss) mark[miss_blk[i]] = 0;
+}
+
+kernel void q4_hk_reset_kernel(constant Q4Args& a [[buffer(0)]],
+                               uint tid [[thread_index_in_threadgroup]]) {
+    device int* counters_base = static_cast<device int*>(a.p[0]);
+    if (tid < 8u || tid == 13u) counters_base[tid] = 0;
+    if (tid == 12u) counters_base[12] = 1;
+}

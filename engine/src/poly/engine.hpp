@@ -100,6 +100,30 @@ inline const char* kv_fmt_name(KvFmt fmt) noexcept {
     }
 }
 
+/// Validates Metal file-backed `--kv-block-cache` options (called from `Engine::open()` and unit tests).
+/// Enforces a 32-way set-associative block cache (`>= 32`, multiple of 32), non-negative bypass, positive `kv_resident`,
+/// supported KV formats (`nvfp4`, `q8_0`, `fp16`), and at least `2 * kHkSlack` (128) hot ring rows when offloading.
+inline void validate_metal_kv_block_cache_options(int max_context, int kv_resident, int kv_block_cache,
+                                                  int kv_block_bypass, KvFmt fmt) {
+    if (kv_block_cache < 32 || (kv_block_cache % 32) != 0)
+        throw std::runtime_error("--kv-block-cache on Metal must be a positive multiple of 32");
+    if (kv_block_bypass < 0)
+        throw std::runtime_error("--kv-block-cache on Metal requires kv_block_bypass >= 0");
+    if (kv_resident <= 0)
+        throw std::runtime_error("--kv-block-cache on Metal requires --kv-resident > 0 (ring + block cache rows)");
+    if (fmt != KvFmt::kNvfp4 && fmt != KvFmt::kQ8_0 && fmt != KvFmt::kFp16)
+        throw std::runtime_error("--kv-block-cache on Metal needs --kv nvfp4, q8_0 or fp16");
+    if (kv_resident < max_context) {
+        const int64_t min_resident = 4LL * ((int64_t) kv_block_cache + (int64_t) kv_block_bypass) + 128;
+        if ((int64_t) kv_resident < min_resident)
+            throw std::runtime_error("--kv-resident (" + std::to_string(kv_resident) +
+                                     ") is too small for --kv-block-cache " + std::to_string(kv_block_cache) +
+                                     " + bypass " + std::to_string(kv_block_bypass) +
+                                     " on Metal (need >= " + std::to_string(min_resident) +
+                                     " rows for >= 128 ring rows + block cache)");
+    }
+}
+
 struct Options {
 #if defined(STRATA_GPU_METAL)
     bool metal_optimize = true;
@@ -424,7 +448,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 42;
+constexpr uint32_t kPolyEngineAbiRev = 43;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -1859,6 +1883,13 @@ protected:
     virtual void draft_rows(const int32_t* tokens, int first, int n);
     void zero_draft_gap(int64_t from, int64_t to);
     void heal_draft_gap();
+    /// Optional architecture override that handles the full draft-gap zeroing (ring + cold store + auxiliary buffers).
+    /// Returning true skips `Engine::zero_draft_gap()`'s linear buffer loop and `on_zero_draft_gap()`.
+    virtual bool on_zero_draft_gap_custom(int64_t from, int64_t to) {
+        (void) from;
+        (void) to;
+        return false;
+    }
     virtual void on_zero_draft_gap(int64_t from, int64_t to) {
         (void) from;
         (void) to;

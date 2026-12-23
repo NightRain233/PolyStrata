@@ -4563,6 +4563,7 @@ bool Engine::metal_mind_memory(bool allow_grow, bool mid_gen, int max_slabs,
 void Engine::metal_cover(int64_t end) {
     if (end < 0 || end > opt_.max_context) throw std::runtime_error("the context is full");
     if (end <= kv_rows_) { kv_reach_ = std::max(kv_reach_, end); return; }
+    if (opt_.kv_resident > 0 && kv_rows_ >= opt_.kv_resident) { kv_reach_ = std::max(kv_reach_, end); return; }
     const int64_t rows = kv_rows_for(end);
     const int64_t pfx_len = kv_cow_pfx_ ? kv_cow_pfx_len_ : 0;
     const int64_t sfx_rows = kv_cow_pfx_
@@ -6804,16 +6805,21 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
     if (o.kv_block_cache > 0) {
         if (!qwen4)
             throw std::runtime_error("--kv-block-cache is supported for qwen4exp models in v1; this is a '" + name + "' model");
-#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
-        throw std::runtime_error("--kv-block-cache is supported on CUDA and HIP builds only in v1");
+#if defined(STRATA_GPU_SYCL)
+        throw std::runtime_error("--kv-block-cache is supported on CUDA, HIP and Metal builds only in v1");
 #endif
+#if defined(STRATA_GPU_METAL)
+        validate_metal_kv_block_cache_options(o.max_context, o.kv_resident, o.kv_block_cache, o.kv_block_bypass, o.kv_format);
+#else
         if (o.kv_format != KvFmt::kQ8_0 && o.kv_format != KvFmt::kQ4_0 && o.kv_format != KvFmt::kFp16 && o.kv_format != KvFmt::kNvfp4)
             throw std::runtime_error("--kv-block-cache needs --kv fp16, q8_0, q4_0 or nvfp4 in v1");
+#endif
     }
 #if defined(STRATA_GPU_METAL)
-    // --kv-resident host-PCIe cache streaming is for discrete GPUs (UMA shares host/GPU memory)
-    if (o.kv_resident > 0)
-        throw std::runtime_error("--kv-resident is not supported on Metal unified memory");
+    // --kv-resident host-PCIe cache streaming is for discrete GPUs (UMA shares host/GPU memory);
+    // on Metal it is only supported when paired with --kv-block-cache (file-backed QSA block cache).
+    if (o.kv_resident > 0 && o.kv_block_cache <= 0)
+        throw std::runtime_error("--kv-resident without --kv-block-cache is not supported on Metal unified memory");
 #endif
     // Inkling 2: the inkling2_loop files llama.cpp runs, or Unsloth's own layout of the same weights ("inkling2")
     const bool inkling = name == "inkling2_loop" || name == "inkling2";
@@ -12788,6 +12794,11 @@ void Engine::load(const Options& o) {
                      opt_.kv_resident, opt_.max_context);
         opt_.kv_resident = opt_.kv_block_cache = opt_.kv_stage_above = 0;
     }
+#if defined(STRATA_GPU_METAL)
+    // Metal file-backed --kv-block-cache keeps the bounded GPU ring + block cache active from load
+    // (no VMM demote_kv/trim_card_kv; avoids allocating full max_context KV in unified memory during prefill).
+    opt_.kv_stage_above = 0;
+#else
     if (opt_.kv_stage_above > 0 && opt_.kv_resident > 0 && opt_.kv_block_cache > 0) {
         // the cache is whole (the ring spans the context) until demote_kv(): remember the layout asked for
         kv_stage_resident_ = opt_.kv_resident;
@@ -12797,6 +12808,7 @@ void Engine::load(const Options& o) {
     } else {
         opt_.kv_stage_above = 0;
     }
+#endif
     asked_reserve_mib_ = o.vram_reserve_mib;
     if (opt_.max_context < 16) throw std::runtime_error("the context must be at least 16 tokens");
     if (opt_.prompt_batch < 1 || opt_.prompt_batch > 4096)
@@ -31453,7 +31465,7 @@ void Engine::keep(int n, const PolyCommitPath* path) {
         const unsigned left = snap_tokens(win_) & ((1u << n) - 1u);   // the right tokens that left their state
         const int from = (int) std::bit_width(left);                  // the tokens the state at hand is after
         restore_snap(state_, snap_ptr(snap_, size_t(std::popcount(left) - 1) * snap_stride_), rec_dev_n_);
-        on_keep_truncate(pos_ + from, n, win_);
+        on_keep_truncate(pos_ + from, from, win_);
         if (from < n) {
             pos_ += from;
             on_keep_replay(true);
@@ -31619,6 +31631,7 @@ void Engine::burst_keep(int n) {
             restore_snap(state_, snap_, rec_dev_n_);
         }
         if (!burst_extra_.empty()) restore_extra_only(burst_extra_.data(), pos_);
+        on_keep_truncate(pos_, 0, burst_n_);
         on_burst_rollback();
         run(burst_tok_.data(), n);
         if (draft_) {
@@ -31699,6 +31712,7 @@ void Engine::zero_draft_gap(int64_t from, int64_t to) {
     to = std::min<int64_t>(to, opt_.max_context);
     if (!draft_ || to <= from) return;
     cover(to);
+    if (on_zero_draft_gap_custom(from, to)) return;
     for (const Buf& b : bufs_) {
         if (!b.draft || !b.p) continue;
         if (b.per > 0) {

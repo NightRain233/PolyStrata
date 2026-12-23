@@ -26368,6 +26368,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_KV_COLD_NOCACHE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 11899,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": "",
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "poly/metal",
+   "note": "Set 1/on/true to enable F_NOCACHE on the unlinked Metal cold-KV offload temp file (default 0/off/false uses clean UBC page cache with F_RDAHEAD=0; invalid values fail fast via parse_metal_bool_env in engine/src/poly/qwen4.cpp).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_KV_COW",
    "backends": [
     "metal"

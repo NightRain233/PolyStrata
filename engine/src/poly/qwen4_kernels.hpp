@@ -1531,4 +1531,21 @@ void q4_hk_totals(const Q4HkScratch& S, unsigned long long* misses, unsigned lon
 void q4_hk_clear(uint64_t* ent, int slots, void* stream);
 bool q4_hk_supported();
 
+#if defined(STRATA_GPU_METAL)
+/// Stage 1 of Metal hybrid file-backed host-KV block cache: probes 32-way set-associative `ent`, records misses in
+/// `S.miss_blk`, claims cache/bypass slots into `S.miss_slot`, synchronizes `stream`, checks overflow/error flags,
+/// and returns the number of missing 4-row blocks `n_miss` for the host to fill from the cold file.
+/// If `overflow_out` is non-null and bypass/claim capacity overflows, cleans `S.mark` + `ent`, sets `*overflow_out = true`,
+/// and returns -1 so callers can retry with a smaller row slice.
+int q4_hk_probe_claim(const int32_t* sel_ids, int sel_cap, const int32_t* sel_count, int rows, int32_t* out_ids,
+                      long long ring_lo, const long long* at, int n_call, int slack, int ring, int slots, int bypass,
+                      uint64_t* ent, const Q4HkScratch& S, void* stream, bool* overflow_out = nullptr);
+
+/// Stage 2 of Metal hybrid file-backed host-KV block cache: resolves `-2` entries in `out_ids` using `S.mark` and
+/// `S.miss_slot`, clears `S.mark` for missed blocks, zeros next parity counters, and updates totals & clock.
+/// Passing `n_miss == 0` skips the resolve pass and runs a minimal 1-threadgroup counter/clock update.
+void q4_hk_resolve_unmark(const int32_t* sel_ids, int sel_cap, const int32_t* sel_count, int rows, int32_t* out_ids,
+                          int ring, const Q4HkScratch& S, void* stream, int n_miss = -1);
+#endif
+
 }  // namespace strata::poly

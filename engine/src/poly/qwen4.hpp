@@ -329,6 +329,7 @@ protected:
     void moe_shared(const Layer& L, int il, int n) override;
     void block_attend(int64_t pos, int n) override;
     void block_rows(int64_t pos, int n) override;
+    bool on_zero_draft_gap_custom(int64_t from, int64_t to) override;
     void on_zero_draft_gap(int64_t from, int64_t to) override;
     int head_key(int il, int n) const override;
     int tail_key(int il, int n) const override;
@@ -421,6 +422,12 @@ private:
         uint8_t*    h_k_nvfp4 = nullptr;
         uint8_t*    h_v_nvfp4 = nullptr;
         uint64_t* hk_ent = nullptr;   ///< --kv-block-cache: this layer's cache entries (seq_alloc)
+#if defined(STRATA_GPU_METAL)
+        int kv_cold_layer = -1;       ///< index into kv_cold_fd_ (0..n_kv_cold_layers_-1), -1 if none
+        int64_t kv_dirty_lo = 0;      ///< [kv_dirty_lo, kv_dirty_hi) in ring not yet flushed to kv_cold_fd_
+        int64_t kv_dirty_hi = 0;
+        int64_t kv_cold_written_hi = 0; ///< high-water mark of rows materialized in kv_cold_fd_
+#endif
         int next_attn_slot = -1;
         int basin_layer = -1;
         int seg_idx = -1;
@@ -444,7 +451,11 @@ private:
         return (kv_stride * 2) % 16 == 0;
     }
     /// QSA attention through the block cache for `m` rows of a call of n tokens from `pos` (`at`: the device's position while recorded)
-    void hk_attend(CacheSlot& S, const float* q, float* out, int m, int64_t pos, int n, const long long* at);
+    /// Returns false only when `overflow_out` is set on Metal (bypass/claim capacity overflowed, caller retries with fewer rows).
+    bool hk_attend(CacheSlot& S, const float* q, float* out, int m, int64_t pos, int n, const long long* at,
+                   const int32_t* sel_ids = nullptr, const int32_t* sel_count = nullptr,
+                   const float* qg_sub = nullptr, void* q8_sub = nullptr, bool* gated_done = nullptr,
+                   bool* overflow_out = nullptr);
     /// A recorded step's K/V rows into the ring and the pinned mirror, from the device's position
     void store_hk(CacheSlot& S, int n);
     void hk_init_state();
@@ -454,7 +465,13 @@ private:
     }
     bool hk_layer(const Block& B) const { return hostkv_on() && B.idx_block > 0; }   // the block cache serves this layer
     bool hk_recordable(const Block& B, int n) const {   // ... and a step of n rows can be part of a recorded graph
+#if defined(STRATA_GPU_METAL)
+        (void) B;
+        (void) n;
+        return false;   // Metal hybrid block cache runs CPU pread between GPU Stage 1 and Stage 2
+#else
         return hk_layer(B) && n <= kHkRows && hk_ids_ != nullptr;
+#endif
     }
 
     /// Opt-in Looped Qwen4 sidecar weights resident in VRAM (~22.8 MB for Qwen4-35B-A3B).
@@ -513,19 +530,32 @@ private:
     /// The ring the attention arrays are laid out for: --kv-block-stage-above allocates them as a ring's (per layer, and the pinned
     /// rows) though kv_ring() is 0, the plain whole-cache path, until demote_kv()
     int kv_ring_alloc() const { return kv_staged_ ? opt_.max_context : kv_ring(); }
-    /// --kv-block-cache: QSA decode reads cold cells through a VRAM block cache (qwen4_hostkv.cu), not a host gather.
+    /// --kv-block-cache: QSA decode reads cold cells through a VRAM block cache (qwen4_hostkv.cu / Metal file-backed), not a host gather.
     bool hostkv_planned() const {   // the block cache's arrays exist (also while --kv-block-stage-above keeps the cache whole)
-#if defined(STRATA_GPU_METAL)
+#if defined(STRATA_GPU_SYCL)
         return false;
+#elif defined(STRATA_GPU_METAL)
+        if (kv_cow_pfx_ || !kv_cow_slabs_.empty()) return false;
+        return hk_cache() > 0 && kv_ring_alloc() > 0 && hk_format() && opt_.kv_format != KvFmt::kQ4_0;
 #else
         return hk_cache() > 0 && kv_ring_alloc() > 0 && hk_format();
 #endif
     }
     bool hostkv_on() const {
-#if defined(STRATA_GPU_METAL)
-        return false;   // CUDA and HIP (qwen4_hostkv.cu)
+#if defined(STRATA_GPU_SYCL)
+        return false;
+#elif defined(STRATA_GPU_METAL)
+        if (kv_cow_pfx_ || !kv_cow_slabs_.empty()) return false;
+        return hk_cache() > 0 && kv_ring() > 0 && hk_format() && opt_.kv_format != KvFmt::kQ4_0;
 #else
         return hk_cache() > 0 && kv_ring() > 0 && hk_format();
+#endif
+    }
+    bool metal_file_hostkv() const {
+#if defined(STRATA_GPU_METAL)
+        return !kv_cow_pfx_ && kv_cow_slabs_.empty() && hostkv_planned();
+#else
+        return false;
 #endif
     }
     int kv_stage_rows() const {
@@ -622,7 +652,8 @@ private:
     void attn_run_stream(Block& B, CacheSlot& S, int slot_idx, int64_t pos, int n);
     void attn_stream_dense(CacheSlot& S, int slot_idx, int64_t pos, int n, const float* q, float* out);
     void attn_stream_qsa(Block& B, CacheSlot& S, int slot_idx, int64_t pos, int n, const float* q, float* out,
-                         const float* idx_q = nullptr, const void* idx_pool = nullptr);
+                         const float* idx_q = nullptr, const void* idx_pool = nullptr,
+                         const float* qg_sub = nullptr, void* q8_sub = nullptr, bool* gated_done = nullptr);
     void attn_basinkv(Block& B, CacheSlot& S, int il, int64_t pos, int n);
     void attn_basinkv_exact(CacheSlot& S, int64_t pos, int n, const float* q, float* out);
     bool attn_basinkv_qsa_prefill(Block& B, CacheSlot& S, int64_t pos, int n, const float* q, float* out);
@@ -854,6 +885,28 @@ private:
     // the oldest cells of the ring overwritten. The cells that close to the ring's old end come from the pinned rows.
     static constexpr int kHkSlack = 64;                         ///< cells at the ring's old end that are read from the pinned rows (the engine's windows are at most 8)
     void hk_clear_all();                                       ///< empties every layer's cache
+#if defined(STRATA_GPU_METAL)
+    // Unlinked sparse temp file backing cold KV rows on Metal (0 anonymous RSS, 0 GPU residency; clean UBC page cache
+    // with F_RDAHEAD=0 by default, or opt-in F_NOCACHE=1 via STRATA_METAL_KV_COLD_NOCACHE=1).
+    int kv_cold_fd_ = -1;
+    bool kv_cold_nocache_ = false;
+    mutable bool kv_cold_dirty_fsync_ = false;
+    int n_kv_cold_layers_ = 0;
+    int kv_cold_n_planes_ = 0;
+    std::array<size_t, 4> kv_cold_row_bytes_{};
+    std::array<int64_t, 4> kv_cold_plane_off_{};
+    int64_t kv_cold_layer_stride_ = 0;
+    int64_t kv_cold_file_bytes_ = 0;
+    void kv_cold_open(int n_layers);
+    void kv_cold_close() noexcept;
+    int64_t kv_cold_offset(int cold_layer_idx, int plane, int64_t row) const noexcept;
+    void kv_cold_pread(void* dst, size_t len, int64_t off) const;
+    void kv_cold_pwrite(const void* src, size_t len, int64_t off) const;
+    void kv_cold_flush_slot(CacheSlot& S, bool already_synced = false);
+    void kv_cold_flush_all(bool already_synced = false);
+    void kv_cold_restore_ring_range(const CacheSlot& S, int64_t r_lo, int64_t r_hi) const;
+    void kv_cold_zero_rows(const CacheSlot& S, int64_t from, int64_t to) const;
+#endif
     int32_t* h_sel_count_ = nullptr;
     void* h_qsa_k_ = nullptr;
     void* h_qsa_v_ = nullptr;

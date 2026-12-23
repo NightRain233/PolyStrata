@@ -7366,4 +7366,203 @@ bool q4_qsa_topk_v3_u16(const uint16_t* score_u16, int score_stride, int32_t* se
     return true;
 }
 
+
+// ---- Hybrid Metal file-backed host-KV 32-way set-associative block cache (--kv-block-cache) ----
+
+namespace {
+
+void launch_hk_unmark(const Q4HkScratch& S, int unmark_n, int miss_cap, void* stream) {
+    const int cap = std::min(std::max(miss_cap, 0), S.miss_cap);
+    const int clamped = std::min(std::max(unmark_n, 0), cap);
+    const uint32_t tg_size = (clamped == 0) ? 32u : 256u;
+    const uint32_t groups = (clamped == 0) ? 1u : grid_div(size_t(clamped), tg_size);
+    const size_t miss_b = 4ULL * size_t(S.miss_cap);
+    Q4Args a;
+    a.p[0] = S.mark;
+    a.p[1] = S.miss_blk;
+    a.p[2] = S.counters;
+    a.n[0] = cap;
+    a.n[1] = int(tg_size);
+    const gpu::metal::Access modes[3] = {
+        gpu::metal::Access::W, gpu::metal::Access::R, gpu::metal::Access::RW};
+    const size_t sizes[3] = {0ULL, miss_b, 64ULL};
+    run("q4_hk_unmark_kernel", a, stream, {groups, 1u, 1u}, tg_size,
+        {a.p, 3u, true, nullptr, modes, sizes});
+}
+
+}  // namespace
+
+int q4_hk_probe_claim(const int32_t* sel_ids, int sel_cap, const int32_t* sel_count, int rows, int32_t* out_ids,
+                      long long ring_lo, const long long* at, int n_call, int slack, int ring, int slots, int bypass,
+                      uint64_t* ent, const Q4HkScratch& S, void* stream, bool* overflow_out) {
+    if (overflow_out) *overflow_out = false;
+    if (rows <= 0) return 0;
+    if (sel_cap <= 0 || ring <= 0 || slots < 32 || (slots % 32) != 0 || bypass < 0 ||
+        !sel_ids || !sel_count || !out_ids || !ent || !S.mark || !S.miss_blk || !S.miss_slot || !S.counters) {
+        throw std::invalid_argument("q4_hk_probe_claim: invalid arguments or null buffers");
+    }
+    const int sets = slots / 32;
+    const int max_miss = rows * (sel_cap / 4 + 2);
+    if (max_miss > S.miss_cap) {
+        throw std::invalid_argument("q4_hk_probe_claim: more rows than scratch holds");
+    }
+    const int effective_miss_cap = std::min(S.miss_cap, max_miss);
+    const size_t ids_b = 4ULL * size_t(rows) * size_t(sel_cap);
+    const size_t cnt_b = 4ULL * size_t(rows);
+    const size_t ent_b = 8ULL * size_t(slots);
+    const size_t miss_b = 4ULL * size_t(S.miss_cap);
+
+    {
+        Q4Args a;
+        a.p[0] = sel_ids;
+        a.p[1] = sel_count;
+        a.p[2] = out_ids;
+        a.p[3] = ent;
+        a.p[4] = S.mark;
+        a.p[5] = S.miss_blk;
+        a.p[6] = S.counters;
+        a.p[7] = at;
+        a.pos = int64_t(ring_lo);
+        a.n[0] = sel_cap;
+        a.n[1] = n_call;
+        a.n[2] = slack;
+        a.n[3] = ring;
+        a.n[4] = sets;
+        a.n[5] = effective_miss_cap;
+        const gpu::metal::Access modes[8] = {
+            gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W,
+            gpu::metal::Access::RW, gpu::metal::Access::RW, gpu::metal::Access::W,
+            gpu::metal::Access::RW, gpu::metal::Access::R};
+        const size_t sizes[8] = {ids_b, cnt_b, ids_b, ent_b, 0ULL, miss_b, 64ULL, at ? 8ULL : 0ULL};
+        run("q4_hk_probe_kernel", a, stream, {grid_div(size_t(sel_cap), 256u), uint32_t(rows), 1u}, 256u,
+            {a.p, at ? 8u : 7u, true, nullptr, modes, sizes});
+    }
+    {
+        Q4Args a;
+        a.p[0] = ent;
+        a.p[1] = S.miss_blk;
+        a.p[2] = S.miss_slot;
+        a.p[3] = S.counters;
+        a.n[0] = slots;
+        a.n[1] = sets;
+        a.n[2] = bypass;
+        a.n[3] = effective_miss_cap;
+        const gpu::metal::Access modes[4] = {
+            gpu::metal::Access::RW, gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::RW};
+        const size_t sizes[4] = {ent_b, miss_b, miss_b, 64ULL};
+        run("q4_hk_claim_only_kernel", a, stream, {uint32_t(effective_miss_cap), 1u, 1u}, 32u,
+            {a.p, 4u, true, nullptr, modes, sizes});
+    }
+    const auto rc = gpu::stream_synchronize(static_cast<gpu::Stream>(stream));
+    if (rc != gpu::kSuccess) {
+        throw std::runtime_error(std::string("q4_hk_probe_claim: ") + gpu::error_string(rc));
+    }
+    const auto* counters = static_cast<const int32_t*>(gpu::host_view(S.counters));
+    if (!counters) {
+        throw std::runtime_error("q4_hk_probe_claim: missing Metal host_view for counters");
+    }
+    const uint32_t clk = uint32_t(counters[13]);
+    const int32_t* cur = counters + 4 * int(clk & 1u);
+    const int raw_miss = cur[0];
+    const int err = cur[2];
+    if (err != 0) {
+        // Leave mark[], next-parity counters, and ent[] (which may hold tags whose cold rows were never filled)
+        // clean so callers/tests can safely retry with a smaller slice or recover.
+        launch_hk_unmark(S, std::clamp(raw_miss, 0, effective_miss_cap), effective_miss_cap, stream);
+        q4_hk_clear(ent, slots, stream);
+        (void) gpu::stream_synchronize(static_cast<gpu::Stream>(stream));
+        if (overflow_out && (err == 2 || err == 3)) {
+            *overflow_out = true;
+            return -1;
+        }
+        if (err == 1) {
+            throw std::runtime_error("q4_hk_probe_claim: distinct missed blocks (" + std::to_string(raw_miss) +
+                                     ") exceeded miss_cap (" + std::to_string(effective_miss_cap) + ")");
+        }
+        if (err == 2) {
+            throw std::runtime_error("q4_hk_probe_claim: bypass slots exhausted (" + std::to_string(cur[1]) +
+                                     " > bypass " + std::to_string(bypass) + ")");
+        }
+        throw std::runtime_error("q4_hk_probe_claim: claim contention exceeded 64 retries");
+    }
+    return raw_miss;
+}
+
+void q4_hk_resolve_unmark(const int32_t* sel_ids, int sel_cap, const int32_t* sel_count, int rows, int32_t* out_ids,
+                          int ring, const Q4HkScratch& S, void* stream, int n_miss) {
+    if (rows <= 0) return;
+    if (sel_cap <= 0 || ring <= 0 || !sel_ids || !sel_count || !out_ids ||
+        !S.mark || !S.miss_blk || !S.miss_slot || !S.counters) {
+        throw std::invalid_argument("q4_hk_resolve_unmark: invalid arguments or null buffers");
+    }
+    const int max_miss = rows * (sel_cap / 4 + 2);
+    const int effective_miss_cap = std::min(S.miss_cap, max_miss);
+    if (n_miss != 0) {
+        const size_t ids_b = 4ULL * size_t(rows) * size_t(sel_cap);
+        const size_t cnt_b = 4ULL * size_t(rows);
+        const size_t miss_b = 4ULL * size_t(S.miss_cap);
+        Q4Args a;
+        a.p[0] = sel_ids;
+        a.p[1] = sel_count;
+        a.p[2] = out_ids;
+        a.p[3] = S.mark;
+        a.p[4] = S.miss_slot;
+        a.n[0] = sel_cap;
+        a.n[1] = ring;
+        const gpu::metal::Access modes[5] = {
+            gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::RW,
+            gpu::metal::Access::R, gpu::metal::Access::R};
+        const size_t sizes[5] = {ids_b, cnt_b, ids_b, 0ULL, miss_b};
+        run("q4_hk_resolve_kernel", a, stream, {grid_div(size_t(sel_cap), 256u), uint32_t(rows), 1u}, 256u,
+            {a.p, 5u, true, nullptr, modes, sizes});
+    }
+    launch_hk_unmark(S, n_miss >= 0 ? std::min(n_miss, effective_miss_cap) : effective_miss_cap, effective_miss_cap,
+                     stream);
+}
+
+void q4_hk_reset_counters(const Q4HkScratch& S, void* stream) {
+    if (!S.counters) return;
+    Q4Args a;
+    a.p[0] = S.counters;
+    const gpu::metal::Access modes[1] = {gpu::metal::Access::W};
+    const size_t sizes[1] = {64ULL};
+    run("q4_hk_reset_kernel", a, stream, {1u, 1u, 1u}, 16u,
+        {a.p, 1u, true, nullptr, modes, sizes});
+}
+
+void q4_hk_totals(const Q4HkScratch& S, unsigned long long* misses, unsigned long long* bypassed,
+                  unsigned long long* calls) {
+    if (!S.counters) {
+        if (misses) *misses = 0;
+        if (bypassed) *bypassed = 0;
+        if (calls) *calls = 0;
+        return;
+    }
+    const auto rc = gpu::device_synchronize();
+    if (rc != gpu::kSuccess) {
+        throw std::runtime_error(std::string("q4_hk_totals: ") + gpu::error_string(rc));
+    }
+    const auto* c = static_cast<const int32_t*>(gpu::host_view(S.counters));
+    if (!c) {
+        throw std::runtime_error("q4_hk_totals: missing Metal host_view for counters");
+    }
+    uint64_t m = 0, b = 0, cl = 0;
+    std::memcpy(&m, c + 8, sizeof(m));
+    std::memcpy(&b, c + 10, sizeof(b));
+    std::memcpy(&cl, c + 14, sizeof(cl));
+    if (misses) *misses = m;
+    if (bypassed) *bypassed = b;
+    if (calls) *calls = cl;
+}
+
+void q4_hk_clear(uint64_t* ent, int slots, void* stream) {
+    if (!ent || slots <= 0) return;
+    const auto rc = gpu::memset_async(ent, 0, size_t(slots) * sizeof(uint64_t), static_cast<gpu::Stream>(stream));
+    if (rc != gpu::kSuccess) {
+        throw std::runtime_error(std::string("q4_hk_clear: ") + gpu::error_string(rc));
+    }
+}
+
+bool q4_hk_supported() { return true; }
+
 }  // namespace strata::poly
