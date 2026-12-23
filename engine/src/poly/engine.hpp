@@ -1478,6 +1478,8 @@ protected:
     }
     virtual void on_abandon_step() {}
     virtual void on_drop_recordings() {}
+    /// Free any architecture-owned graph execs outside Engine::graphs_ during OOM recovery; returns count freed.
+    virtual size_t drop_extra_recordings() { return 0; }
     /// Whether the model has a top-level output_norm.weight tensor (false for Qwen4, which uses output_hc_*).
     virtual bool has_output_norm() const { return true; }
     /// Width in floats of one row stored in hn_ for the draft block (n_embd_ by default; hc * n_embd_ for Qwen4).
@@ -3436,6 +3438,7 @@ protected:
 #if !defined(STRATA_GPU_METAL)
     bool bell_thread_ = false;                    ///< STRATA_POLY_BELL_THREAD=1: answer doorbell rings on bell_aside_ (#688)
 #endif
+    bool bell_prearm_ = false;                    ///< STRATA_POLY_BELL_PREARM=1: pre-arm Layer::card=1 under CUDA/HIP doorbell
     bool bell_counts_ = false;                    ///< a call since follow() last read d_use_ rang: picks to read
     bool bell_pending_ = false;                   ///< a doorbell ring is queued on st_ and awaiting bell_serve() (#419)
     virtual bool bell_on(int n) const;

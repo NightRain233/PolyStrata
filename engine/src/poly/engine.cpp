@@ -7,6 +7,7 @@
 #include "cold_lut_cache.hpp"
 #include "basinkv.hpp"
 #include "device_pick.hpp"
+#include "draft_graph_policy.hpp"
 #include "ple_global_prefetch.hpp"
 #include "q4k_quant.hpp"
 #include "sampler.hpp"
@@ -15497,6 +15498,16 @@ void Engine::load(const Options& o) {
         const char* v = std::getenv("STRATA_POLY_BELL_THREAD");
         bell_thread_ = v && v[0] == '1';
     }
+#if !defined(STRATA_GPU_SYCL)
+    // STRATA_POLY_BELL_PREARM: pre-arm Layer::card=1 on Token 0 under CUDA/HIP doorbell so the whole-pass graph
+    // captures directly without throwaway per-layer graphs; opt-in (=1), default OFF.
+    {
+        const char* v = std::getenv("STRATA_POLY_BELL_PREARM");
+        bell_prearm_ = draft_graph_flag_on(v);
+    }
+#else
+    bell_prearm_ = false;
+#endif
     // STRATA_POLY_ASYNC_RETURN: async post-prefill loan return on up_ with blocking-sync event throttle; default ON on CUDA.
     {
         const char* v = std::getenv("STRATA_POLY_ASYNC_RETURN");
@@ -15530,6 +15541,7 @@ void Engine::load(const Options& o) {
     }
 #else
     bell_multi_ = false;
+    bell_prearm_ = false;
     bell_retain_ = false;
     bell_cap_jobs_ = kBellJobs;
     bell_cap_explicit_ = false;
@@ -28384,7 +28396,11 @@ size_t Engine::drop_recordings() {
     std::set<void*> gone;
     for (const auto& [g, call] : rec_made_)
         if (call != rec_call_) gone.insert(g);
-    if (gone.empty()) return 0;
+    const size_t extra = drop_extra_recordings();
+    if (gone.empty()) {
+        rec_dropped_ += extra;
+        return extra;
+    }
     const auto drop = [&](void*& g) {
         if (g && gone.count(g)) g = nullptr;
     };
@@ -28440,11 +28456,11 @@ size_t Engine::drop_recordings() {
         metal_bell_chunk_slots_.erase(g);
 #endif
     }
-    rec_dropped_ += gone.size();
+    rec_dropped_ += gone.size() + extra;
     std::fprintf(stderr, "strata-poly: recordings: dropped %zu made before this call, %zu held; %zu dropped, %zu runs "
                          "unrecorded in all\n",
-                 gone.size(), rec_made_.size(), rec_dropped_, rec_unrecorded_);
-    return gone.size();
+                 gone.size() + extra, rec_made_.size(), rec_dropped_, rec_unrecorded_);
+    return gone.size() + extra;
 }
 
 // A call's start (run(), step()).  After a recording the card had no VRAM for, even with the older ones dropped, the
@@ -28966,7 +28982,34 @@ void Engine::run(const int32_t* tokens, int n) {
     // microseconds from one layer's recording to the next, four of them a layer.
     // Under STRATA_POLY_FULL_GRAPH=1, pre-arm Layer::card=1 for architectures with guaranteed card routing so
     // token 0 captures the whole-pass graph directly without recording throwaway per-layer graphs.
-    if (full_graph_enabled() && card && replay && !bell_ && card_route_supported()) {
+    // Under STRATA_POLY_BELL_PREARM=1 (opt-in, CUDA/HIP only), also pre-arm Layer::card=1 when bell_ is active
+    // after verifying card_moe(n) populated d_slots_/d_zslots_ and all doorbell buffers are ready.
+    const bool prearm_no_bell = full_graph_enabled() && card && replay && !bell_ && card_route_supported();
+    bool prearm_bell = false;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    {
+        BellPrearmInputs bp{};
+        bp.bell_prearm_flag = bell_prearm_;
+        bp.card = card;
+        bp.replay = replay;
+        bp.bell = bell_;
+        bp.card_route_supported = card_route_supported();
+        bp.dump = opt_.dump;
+        bp.cuda_or_hip = true;
+        bp.has_slots = d_slots_ != nullptr && d_ids_ != nullptr && d_wts_ != nullptr &&
+                       (block_pass_ || d_use_ != nullptr);
+        bp.has_zslots = d_zslots_ != nullptr && zero_slot_ != nullptr;
+        bp.has_bell = h_bell_ != nullptr && d_bell_seq_ != nullptr && ev_bell_ != nullptr;
+        bp.bell_chunk_ready =
+            bell_chunk_rows_ <= 0 || n <= bell_chunk_rows_ || (h_bell2_ != nullptr && d_bell_seq2_ != nullptr);
+        bp.bell_defer_ready =
+            !bell_defer_ || (h_x_def_[0] != nullptr && h_x_def_[1] != nullptr &&
+                             h_cpu_def_[0] != nullptr && h_cpu_def_[1] != nullptr);
+        bp.has_route_filter = opt_.skip_weight > 0.f || opt_.route_top > 0;
+        prearm_bell = should_prearm_bell_card(bp);
+    }
+#endif
+    if (prearm_no_bell || prearm_bell) {
         for (int il = lo_; il < hi_; ++il) {
             Layer& L = layers_[(size_t) il];
             if (L.moe && L.card == -1 &&

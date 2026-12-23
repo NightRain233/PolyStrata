@@ -12,6 +12,7 @@
 #include "batch_df2_buckets.hpp"
 #include "dflash2_poly.hpp"
 #include "dmtp_poly.hpp"
+#include "draft_graph_policy.hpp"
 #include "engine.hpp"
 #include "gdn_mma_control.hpp"
 #include "hk_chunked_mirror.hpp"
@@ -29,6 +30,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <thread>
 #include <deque>
@@ -198,6 +200,8 @@ protected:
                       const PolyCommitPath* paths = nullptr) override;
     void on_abandon_step() override;
     void on_drop_recordings() override;
+    size_t drop_extra_recordings() override;
+    void clear_arch_graphs() override;
     void on_keep_truncate(int64_t new_pos, int kept, int win) override;
     void on_after_keep(int64_t new_pos) override;
     bool can_record(int n) const override;
@@ -1302,6 +1306,14 @@ private:
     bool df2_mega_inflight_ = false;
     QsaSegSlot* d_seg_slots_ = nullptr;
     int seg_slot_stride_ = 0;
+#if !defined(STRATA_GPU_SYCL)
+    bool draft_graph_ = false;
+    bool draft_graph_failed_ = false;
+    std::map<DraftGraphKey, void*> draft_graphs_;
+    size_t drop_draft_graphs() noexcept;
+    template <class F>
+    bool run_draft_graph(const DraftGraphKey& key, F&& work);
+#endif
 #endif
     bool ro_verify_en_ = true;
     bool ro_verify_explicit_ = false;
