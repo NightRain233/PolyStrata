@@ -264,7 +264,7 @@ protected:
     void on_burst_rollback() override;
     void alloc_caches() override;
     void assign_scratch() override;
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+#if !defined(STRATA_USE_HIP)
     bool scratch_layouts() const override { return true; }
 #endif
     int widest() const override;

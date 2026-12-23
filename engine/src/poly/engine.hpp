@@ -2559,16 +2559,28 @@ protected:
     void use_scratch(bool batch);
 #if defined(STRATA_GPU_METAL)
     static bool metal_skip_unused_mmq_enabled() noexcept;
+    static bool metal_scratch_shrink_enabled(bool* explicit_on = nullptr) noexcept;
     std::atomic<bool> metal_moe_mmq_deferred_{false};
     bool metal_moe_mmq_mixed_ = false;
-    bool metal_moe_mmq_captured_ = false;
+    bool metal_moe_mmq_has_mqx_ = false;
+    std::atomic<bool> metal_moe_mmq_captured_{false};
     void* metal_moe_mmq_base_ = nullptr;
     size_t metal_moe_mmq_total_ = 0;
-    size_t metal_moe_mmq_at_[6] = {};
+    size_t metal_moe_mmq_at_[7] = {};
     std::mutex metal_moe_mmq_mu_;
     void dfree_tracked(void*& p);
     void ensure_metal_moe_mmq_buffers();
+    void ensure_metal_mqx_buffer();
     void release_metal_moe_mmq_buffers();
+    bool metal_scratch_shrink_eligible_ = false;
+    bool metal_scratch_is_few_ = false;
+    size_t metal_scratch_batch_floats_ = 0;
+    size_t metal_scratch_few_floats_ = 0;
+    virtual void* metal_alloc_scratch(size_t bytes) { return dmalloc(bytes, "scratch"); }
+    void refresh_metal_logits_host() noexcept;
+    void metal_proactive_prompt_headroom(size_t need_bytes);
+    void shrink_metal_scratch_to_few();
+    void regrow_metal_scratch_to_batch(size_t extra_need_bytes = 0);
 #endif
     void fill_now();
     void widen_stage(bool two_layers = false);

@@ -708,8 +708,10 @@ std::atomic<int> g_qsa_score_v4_override{-1};
 bool qsa_topk_part_release_enabled_impl() noexcept {
     const int ov = g_qsa_topk_part_release_override.load(std::memory_order_acquire);
     if (__builtin_expect(ov >= 0, 0)) return ov != 0;
-    static const bool on = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_TOPK_PART_RELEASE") == 1;
-    return on;
+    const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_QSA_TOPK_PART_RELEASE");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_autotune_enabled() &&
+           metal_detail::is_apple9_m4_tier(metal_detail::hw_topo());
 }
 
 bool qsa_prefill_v3_enabled() noexcept {

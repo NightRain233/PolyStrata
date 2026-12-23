@@ -1926,17 +1926,18 @@ void Engine::clear_tracked_dev_allocs() {
 
 #if defined(STRATA_GPU_METAL)
 bool Engine::metal_skip_unused_mmq_enabled() noexcept {
-    const char* v = std::getenv("STRATA_METAL_SKIP_UNUSED_MMQ");
-    if (!v || !*v) return false;
-    auto eq_ci = [](const char* a, const char* b) noexcept {
-        while (*a && *b) {
-            if (std::tolower(static_cast<unsigned char>(*a)) != *b) return false;
-            ++a;
-            ++b;
-        }
-        return *a == '\0' && *b == '\0';
-    };
-    return eq_ci(v, "1") || eq_ci(v, "true") || eq_ci(v, "yes") || eq_ci(v, "on");
+    const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_SKIP_UNUSED_MMQ");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_autotune_enabled() &&
+           metal_detail::is_apple9_m4_tier(metal_detail::hw_topo());
+}
+
+bool Engine::metal_scratch_shrink_enabled(bool* explicit_on) noexcept {
+    const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_SCRATCH_SHRINK");
+    if (explicit_on) *explicit_on = (env == 1);
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_autotune_enabled() &&
+           metal_detail::is_apple9_m4_tier(metal_detail::hw_topo());
 }
 
 void Engine::dfree_tracked(void*& p) {
@@ -1948,12 +1949,166 @@ void Engine::dfree_tracked(void*& p) {
     p = nullptr;
 }
 
+void Engine::refresh_metal_logits_host() noexcept {
+    logits_host_ = h_logits_;
+    if (logits_ != nullptr) {
+        if (const auto* hv = static_cast<const float*>(gpu::host_view(logits_))) {
+            logits_host_ = hv;
+        }
+    }
+}
+
+void Engine::metal_proactive_prompt_headroom(size_t need_bytes) {
+    if (!opt_.metal_balanced || need_bytes == 0 || freeze_experts_ || metal_cache_bytes_ == 0) return;
+    const size_t cur = metal_current_allocated_bytes();
+    size_t deficit = 0;
+    const size_t small_cap = metal_small_ram_cap();
+    if (small_cap != SIZE_MAX) {
+        const size_t eff_small = metal_effective_small_cap(small_cap, metal_external_reserve_bytes());
+        const size_t host_own = metal_host_footprint_bytes();
+        const size_t used = saturating_add_sz(cur, host_own);
+        const size_t projected = saturating_add_sz(used, need_bytes);
+        if (projected > eff_small) {
+            deficit = std::max(deficit, projected - eff_small);
+        }
+    }
+    const uint64_t max_vram_bytes = max_vram_mib_to_bytes(opt_.max_vram_mib);
+    if (max_vram_bytes > 0) {
+        const size_t vram_cap =
+            max_vram_bytes > SIZE_MAX ? SIZE_MAX : static_cast<size_t>(max_vram_bytes);
+        const size_t projected_vram = saturating_add_sz(cur, need_bytes);
+        if (projected_vram > vram_cap) {
+            deficit = std::max(deficit, projected_vram - vram_cap);
+        }
+    }
+    if (deficit == 0) return;
+    const size_t target_cache = metal_cache_bytes_ > deficit ? metal_cache_bytes_ - deficit : 0;
+    const size_t before_cache = metal_cache_bytes_;
+    const size_t prev_shrunk = metal_prompt_shrunk_bytes_;
+    metal_prompt_active_ = true;
+    if (!metal_slabs_.empty()) {
+        metal_shrink_cache(target_cache);
+    } else {
+        metal_resize_cache(target_cache);
+    }
+    const size_t actual_freed = before_cache > metal_cache_bytes_ ? before_cache - metal_cache_bytes_ : 0;
+    const size_t accounted =
+        metal_prompt_shrunk_bytes_ > prev_shrunk ? metal_prompt_shrunk_bytes_ - prev_shrunk : 0;
+    if (actual_freed > accounted) {
+        metal_prompt_shrunk_bytes_ = saturating_add_sz(metal_prompt_shrunk_bytes_, actual_freed - accounted);
+    }
+}
+
+void Engine::shrink_metal_scratch_to_few() {
+    if (!metal_scratch_shrink_eligible_ || metal_scratch_is_few_ || !scratch_ ||
+        metal_scratch_few_floats_ == 0 || metal_scratch_batch_floats_ <= metal_scratch_few_floats_) {
+        return;
+    }
+    // Callers must have synchronized st_ before shrinking scratch_.
+    metal_invalidate_graphs();
+    drop_held_x();
+    void* old = scratch_;
+    scratch_ = nullptr;
+    dfree_tracked(old);
+    const size_t few_bytes = metal_scratch_few_floats_ * sizeof(float);
+    const size_t batch_bytes = metal_scratch_batch_floats_ * sizeof(float);
+    try {
+        scratch_ = static_cast<float*>(metal_alloc_scratch(few_bytes));
+    } catch (...) {
+        try {
+            scratch_ = static_cast<float*>(metal_alloc_scratch(batch_bytes));
+            buf_rows_ = rows_;
+            scratch_at_ = 0;
+            shared_scratch();
+            assign_scratch();
+            refresh_metal_logits_host();
+            metal_scratch_is_few_ = false;
+        } catch (...) {
+            scratch_ = nullptr;
+            scratch_at_ = 0;
+            shared_scratch();
+            assign_scratch();
+            refresh_metal_logits_host();
+        }
+        throw;
+    }
+    const int prev_rows = buf_rows_;
+    buf_rows_ = kStageRows - 1;
+    scratch_at_ = 0;
+    shared_scratch();
+    assign_scratch();
+    refresh_metal_logits_host();
+    metal_scratch_is_few_ = true;
+    std::fprintf(stderr,
+                 "strata-poly: Metal scratch shrunk %.1f -> %.1f MiB (buf_rows %d -> %d)\n",
+                 (double) batch_bytes / 1048576.0, (double) few_bytes / 1048576.0,
+                 prev_rows, buf_rows_);
+}
+
+void Engine::regrow_metal_scratch_to_batch(size_t extra_need_bytes) {
+    if (!metal_scratch_shrink_eligible_ || !metal_scratch_is_few_ ||
+        metal_scratch_batch_floats_ == 0 || metal_scratch_few_floats_ == 0) {
+        return;
+    }
+    if (st_) sync_st("metal scratch regrow");
+    metal_invalidate_graphs();
+    drop_held_x();
+    void* old = scratch_;
+    scratch_ = nullptr;
+    dfree_tracked(old);
+    const size_t batch_bytes = metal_scratch_batch_floats_ * sizeof(float);
+    const size_t few_bytes = metal_scratch_few_floats_ * sizeof(float);
+    try {
+        metal_proactive_prompt_headroom(saturating_add_sz(batch_bytes, extra_need_bytes));
+        scratch_ = static_cast<float*>(metal_alloc_scratch(batch_bytes));
+    } catch (...) {
+        // OOM / shrink-failure rollback: restore a valid few-row scratch so decode remains usable.
+        try {
+            scratch_ = static_cast<float*>(metal_alloc_scratch(few_bytes));
+            buf_rows_ = kStageRows - 1;
+            scratch_at_ = 0;
+            shared_scratch();
+            assign_scratch();
+            refresh_metal_logits_host();
+            metal_scratch_is_few_ = true;
+        } catch (...) {
+            scratch_ = nullptr;
+            scratch_at_ = 0;
+            shared_scratch();
+            assign_scratch();
+            refresh_metal_logits_host();
+        }
+        throw;
+    }
+    const int prev_rows = buf_rows_;
+    buf_rows_ = rows_;
+    scratch_at_ = 0;
+    shared_scratch();
+    assign_scratch();
+    refresh_metal_logits_host();
+    metal_scratch_is_few_ = false;
+    std::fprintf(stderr,
+                 "strata-poly: Metal scratch regrew %.1f -> %.1f MiB (buf_rows %d -> %d)\n",
+                 (double) few_bytes / 1048576.0, (double) batch_bytes / 1048576.0,
+                 prev_rows, buf_rows_);
+}
+
 void Engine::ensure_metal_moe_mmq_buffers() {
-    if (!metal_moe_mmq_deferred_.load(std::memory_order_acquire)) return;
+    if (!metal_moe_mmq_deferred_.load(std::memory_order_acquire)) {
+        if (metal_moe_mmq_base_ && st_ && gpu::stream_capturing(static_cast<gpu::Stream>(st_))) {
+            metal_moe_mmq_captured_.store(true, std::memory_order_release);
+        }
+        return;
+    }
     std::lock_guard<std::mutex> lk(metal_moe_mmq_mu_);
-    if (!metal_moe_mmq_deferred_.load(std::memory_order_relaxed)) return;
-    if (gpu::stream_capturing(static_cast<gpu::Stream>(st_))) {
-        metal_moe_mmq_captured_ = true;
+    if (!metal_moe_mmq_deferred_.load(std::memory_order_relaxed)) {
+        if (metal_moe_mmq_base_ && st_ && gpu::stream_capturing(static_cast<gpu::Stream>(st_))) {
+            metal_moe_mmq_captured_.store(true, std::memory_order_release);
+        }
+        return;
+    }
+    if (st_ && gpu::stream_capturing(static_cast<gpu::Stream>(st_))) {
+        metal_moe_mmq_captured_.store(true, std::memory_order_release);
         std::fprintf(stderr,
                      "strata-poly: WARNING: materializing deferred MMQ scratch during stream capture\n");
     }
@@ -1968,23 +2123,39 @@ void Engine::ensure_metal_moe_mmq_buffers() {
         mq_ = base + metal_moe_mmq_at_[3];
         mq2_ = base + metal_moe_mmq_at_[4];
         mqu_ = metal_moe_mmq_mixed_ ? base + metal_moe_mmq_at_[5] : nullptr;
+        if (metal_moe_mmq_has_mqx_) mqx_ = base + metal_moe_mmq_at_[6];
     }
     metal_moe_mmq_deferred_.store(false, std::memory_order_release);
     std::fprintf(stderr,
-                 "strata-poly: Metal skip-unused-MMQ materialized deferred %.1f MiB (gu/hx/dx/mq/mq2/mqu)\n",
-                 (double) metal_moe_mmq_total_ / 1048576.0);
+                 "strata-poly: Metal skip-unused-MMQ materialized deferred %.1f MiB (%s)\n",
+                 (double) metal_moe_mmq_total_ / 1048576.0,
+                 metal_moe_mmq_has_mqx_ ? "gu/hx/dx/mq/mq2/mqu/mqx" : "gu/hx/dx/mq/mq2/mqu");
+}
+
+void Engine::ensure_metal_mqx_buffer() {
+    if (!metal_moe_mmq_has_mqx_) return;
+    if (!metal_moe_mmq_deferred_.load(std::memory_order_acquire)) {
+        if (metal_moe_mmq_base_ && st_ && gpu::stream_capturing(static_cast<gpu::Stream>(st_))) {
+            metal_moe_mmq_captured_.store(true, std::memory_order_release);
+        }
+        return;
+    }
+    ensure_metal_moe_mmq_buffers();
 }
 
 void Engine::release_metal_moe_mmq_buffers() {
     std::lock_guard<std::mutex> lk(metal_moe_mmq_mu_);
-    if (!metal_moe_mmq_base_ || metal_moe_mmq_captured_) return;
+    if (!metal_moe_mmq_base_ || metal_moe_mmq_captured_.load(std::memory_order_acquire)) return;
+    if (metal_moe_mmq_has_mqx_) drop_held_x();
     dfree_tracked(metal_moe_mmq_base_);
     gu_ = hx_ = dx_ = nullptr;
     mq_ = mq2_ = mqu_ = nullptr;
+    if (metal_moe_mmq_has_mqx_) mqx_ = nullptr;
     metal_moe_mmq_deferred_.store(metal_moe_mmq_total_ > 0, std::memory_order_release);
     std::fprintf(stderr,
-                 "strata-poly: Metal skip-unused-MMQ released deferred %.1f MiB (gu/hx/dx/mq/mq2/mqu)\n",
-                 (double) metal_moe_mmq_total_ / 1048576.0);
+                 "strata-poly: Metal skip-unused-MMQ released deferred %.1f MiB (%s)\n",
+                 (double) metal_moe_mmq_total_ / 1048576.0,
+                 metal_moe_mmq_has_mqx_ ? "gu/hx/dx/mq/mq2/mqu/mqx" : "gu/hx/dx/mq/mq2/mqu");
 }
 #endif
 
@@ -3966,6 +4137,7 @@ void Engine::metal_invalidate_graphs() {
         q.full_window_passes.clear(); q.tail = q.tail_picks = q.tail_picks_logits = nullptr;
     }
     recorded_ = false;
+    metal_moe_mmq_captured_.store(false, std::memory_order_release);
     // Force the next GPU-routed call to upload fresh expert addresses, including indirect dependencies.
     h_slots_.clear();
     slots_table_dirty_ = true;
@@ -11978,6 +12150,23 @@ size_t Engine::reclaimable_cache_headroom() {
 
 void Engine::take_prompt(int need_rows) {
     finish_async_loan_return(true);
+#if defined(STRATA_GPU_METAL)
+    const bool need_regrow =
+        (need_rows <= 0 || need_rows >= kStageRows) &&
+        metal_scratch_is_few_ && metal_scratch_shrink_eligible_;
+    const bool need_mmq =
+        (need_rows <= 0 || need_rows >= moe_stage_min_rows()) &&
+        metal_moe_mmq_has_mqx_ &&
+        metal_moe_mmq_deferred_.load(std::memory_order_acquire);
+    if (need_regrow) {
+        regrow_metal_scratch_to_batch(need_mmq ? metal_moe_mmq_total_ : 0);
+    } else if (need_mmq) {
+        metal_proactive_prompt_headroom(metal_moe_mmq_total_);
+    }
+    if (need_mmq) {
+        ensure_metal_moe_mmq_buffers();
+    }
+#endif
     int want_rows = rows_;
     if (prompt_lends_) {
         if (draft_ && need_rows > 0 && need_rows < rows_)
@@ -12194,7 +12383,7 @@ void Engine::end_read(bool allow_refill) {
 #if defined(STRATA_GPU_METAL)
     const bool not_capturing = !in_read_ && !gpu::stream_capturing(static_cast<gpu::Stream>(st_));
     const bool release_deferred_mmq =
-        metal_moe_mmq_base_ != nullptr && !metal_moe_mmq_captured_ && not_capturing;
+        metal_moe_mmq_base_ != nullptr && !metal_moe_mmq_captured_.load(std::memory_order_acquire) && not_capturing;
     const bool release_moe_a10 =
         not_capturing && metal_detail::moe_mpp_a10_scratch_allocated_bytes() > 0;
     const bool release_dq_store =
@@ -12202,10 +12391,14 @@ void Engine::end_read(bool allow_refill) {
         metal_detail::dq_store_release_on_end_read_enabled() &&
         (metal_detail::dq_store_cap_bytes() > 0 || metal_detail::dq_store_retired_bytes() > 0);
     const bool release_model_scratch = not_capturing && metal_end_read_scratch_bytes() > 0;
+    const bool shrink_scratch =
+        not_capturing && metal_scratch_shrink_eligible_ && !metal_scratch_is_few_ &&
+        scratch_ != nullptr && !metal_step_moe_card();
     const bool want_free_prompt =
         opt_.metal_balanced &&
         (h_res_buf_.ptr != nullptr || agg_rows_ > 0 || agg_cpu_rows_ > 0 || metal_dq_cache_used_ ||
-         release_deferred_mmq || release_moe_a10 || release_dq_store || release_model_scratch) &&
+         release_deferred_mmq || release_moe_a10 || release_dq_store || release_model_scratch ||
+         shrink_scratch) &&
         (metal_small_ram_cap() != SIZE_MAX || !all_cached());
     const bool want_release_stage = (stage_ != nullptr) && metal_end_read_stage_free_enabled();
     const size_t shrunk_during_prompt = metal_prompt_shrunk_bytes_;
@@ -12238,6 +12431,7 @@ void Engine::end_read(bool allow_refill) {
             if (release_moe_a10) poly::metal_moe_mpp_a10_release_scratch(st_);
             if (release_dq_store) metal_detail::dq_store_release_uncaptured(st_);
             if (release_model_scratch) release_metal_end_read_scratch();
+            if (shrink_scratch) shrink_metal_scratch_to_few();
         }
         size_t freed_stage = 0;
         if (want_release_stage) {
@@ -12317,13 +12511,14 @@ void Engine::end_read(bool allow_refill) {
     }
     if (!want_free_prompt &&
         (agg_work_ != nullptr || release_deferred_mmq || release_moe_a10 || release_dq_store ||
-         release_model_scratch)) {
+         release_model_scratch || shrink_scratch)) {
         if (st_) sync_st("end_read scratch");
         if (agg_work_ != nullptr) free_agg_work();
         if (release_deferred_mmq) release_metal_moe_mmq_buffers();
         if (release_moe_a10) poly::metal_moe_mpp_a10_release_scratch(st_);
         if (release_dq_store) metal_detail::dq_store_release_uncaptured(st_);
         if (release_model_scratch) release_metal_end_read_scratch();
+        if (shrink_scratch) shrink_metal_scratch_to_few();
     }
     if (allow_refill) {
         if (metal_end_read_reseed() > 0) metal_refresh_vm_baseline();
@@ -15836,6 +16031,7 @@ void Engine::shared_scratch() {
     rl_ = fbuf(n * n_expert_);
     logits_ = fbuf((size_t) n_vocab_);
     if (buf_rows_ >= kStageRows && bf16_max_ > 0) wf_ = fbuf(bf16_max_);   // a BF16 matrix as floats, for lin()
+    else wf_ = nullptr;
 }
 
 void Engine::use_scratch(bool batch) {
@@ -15844,6 +16040,9 @@ void Engine::use_scratch(bool batch) {
     scratch_at_ = 0;
     shared_scratch();
     assign_scratch();
+#if defined(STRATA_GPU_METAL)
+    refresh_metal_logits_host();
+#endif
     prompt_scratch_ = batch;
 }
 
@@ -16083,6 +16282,34 @@ void Engine::alloc() {
         assign_scratch();
         scratch_few_ = (float*) dmalloc(scratch_at_ * sizeof(float), "scratch");
     } else {
+#if defined(STRATA_GPU_METAL)
+        metal_scratch_shrink_eligible_ = false;
+        metal_scratch_is_few_ = false;
+        metal_scratch_batch_floats_ = 0;
+        metal_scratch_few_floats_ = 0;
+        bool shrink_explicit_on = false;
+        const bool shrink_on = metal_scratch_shrink_enabled(&shrink_explicit_on);
+        const char* smc_env = std::getenv("STRATA_METAL_STEP_MOE_CARD");
+        const bool step_moe_card_env = smc_env && std::strcmp(smc_env, "1") == 0;
+        if (!lends && shrink_on && opt_.metal_balanced && opt_.metal_optimize &&
+            !opt_.dump && !split_ && scratch_layouts() && rows_ >= kStageRows &&
+            std::max(opt_.window, most_step) < kStageRows && !step_moe_card_env &&
+            !metal_step_moe_card() && (metal_small_ram_cap() != SIZE_MAX || shrink_explicit_on)) {
+            buf_rows_ = kStageRows - 1;
+            scratch_ = nullptr;
+            scratch_at_ = 0;
+            shared_scratch();
+            assign_scratch();
+            const size_t few_floats = scratch_at_;
+            const size_t save_bytes = batch_floats > few_floats ? (batch_floats - few_floats) * sizeof(float) : 0;
+            if (save_bytes >= (size_t(16) << 20)) {
+                metal_scratch_batch_floats_ = batch_floats;
+                metal_scratch_few_floats_ = few_floats;
+                metal_scratch_shrink_eligible_ = true;
+            }
+            buf_rows_ = rows_;
+        }
+#endif
         scratch_ = (float*) dmalloc(batch_floats * sizeof(float), "scratch");
         scratch_at_ = 0;
         shared_scratch();
@@ -16124,11 +16351,10 @@ void Engine::alloc() {
         }
     }
     h_logits_ = (float*) hmalloc((size_t) n_vocab_ * sizeof(float), "pinned memory");
-    logits_host_ = h_logits_;
 #if defined(STRATA_GPU_METAL)
-    if (const auto* hv = static_cast<const float*>(gpu::host_view(logits_))) {
-        logits_host_ = hv;
-    }
+    refresh_metal_logits_host();
+#else
+    logits_host_ = h_logits_;
 #endif
 
     if (mmq_) {
@@ -16197,36 +16423,43 @@ void Engine::alloc() {
         bool deferred_mmq = false;
         if (!prompt_lends_ && opt_.metal_optimize && !opt_.dump && opt_.gpu_experts && !split_ &&
             n_moe_ > 0 && mmq_ && !gelu_ && situ_beta_ <= 0.f && metal_skip_unused_mmq_enabled()) {
+            // Keep mqx_ resident when Apple10 moe_mpp_a10 is active so dense prefill never materializes unused MoE MMQ.
+            const bool defer_mqx = !metal_moe_mpp_a10_enabled();
             auto align256 = [](size_t x) noexcept { return (x + 255) / 256 * 256; };
             const size_t keep_at_hf = 0;
             size_t keep_total = align256(sizes[3]);
             const size_t keep_at_mqx = keep_total;
-            keep_total += align256(sizes[7]);
+            if (!defer_mqx) keep_total += align256(sizes[7]);
             const size_t keep_at_sb = keep_total;
             keep_total += align256(sizes[8]);
             base = (uint8_t*) dmalloc(keep_total, "scratch");
             hf_ = (float*) (base + keep_at_hf);
-            mqx_ = base + keep_at_mqx;
+            mqx_ = defer_mqx ? nullptr : (base + keep_at_mqx);
             mqx_bytes_ = sizes[7];
             if (two_scratch_) {
                 scratch_batch_ = (float*) (base + keep_at_sb);
                 use_scratch(false);
             }
-            const int def_idx[6] = {0, 1, 2, 4, 5, 6};
+            const int def_idx[7] = {0, 1, 2, 4, 5, 6, 7};
+            const int def_cnt = defer_mqx ? 7 : 6;
             size_t def_total = 0;
-            for (int k = 0; k < 6; ++k) {
+            for (int k = 0; k < 7; ++k) metal_moe_mmq_at_[k] = 0;
+            for (int k = 0; k < def_cnt; ++k) {
                 metal_moe_mmq_at_[k] = def_total;
                 def_total += align256(sizes[def_idx[k]]);
             }
             metal_moe_mmq_total_ = def_total;
             metal_moe_mmq_mixed_ = mixed_tiles;
+            metal_moe_mmq_has_mqx_ = defer_mqx;
+            metal_moe_mmq_captured_.store(false, std::memory_order_release);
             metal_moe_mmq_base_ = nullptr;
             gu_ = hx_ = dx_ = nullptr;
             mq_ = mq2_ = mqu_ = nullptr;
             metal_moe_mmq_deferred_.store(def_total > 0, std::memory_order_release);
             std::fprintf(stderr,
-                         "strata-poly: Metal skip-unused-MMQ deferred %.1f MiB (gu/hx/dx/mq/mq2/mqu)\n",
-                         (double) def_total / 1048576.0);
+                         "strata-poly: Metal skip-unused-MMQ deferred %.1f MiB (%s)\n",
+                         (double) def_total / 1048576.0,
+                         defer_mqx ? "gu/hx/dx/mq/mq2/mqu/mqx" : "gu/hx/dx/mq/mq2/mqu");
             deferred_mmq = true;
         }
         if (!deferred_mmq)
@@ -17746,8 +17979,9 @@ void Engine::lin_half(const Dev& w, const float* x, float* y, int n, const void*
 
 const void* Engine::prepare_half_x(const float* x, int64_t cols, int n, bool require_mm_rows) {
 #if defined(STRATA_GPU_METAL)
-    if (!mmq_ || !mqx_ || n < kStageRows || cols <= 0 || (cols % 4) != 0) return nullptr;
-    if ((size_t) n * (size_t) cols * 2 > mqx_bytes_) return nullptr;
+    if (!mmq_ || n < kStageRows || cols <= 0 || (cols % 4) != 0) return nullptr;
+    ensure_metal_mqx_buffer();
+    if (!mqx_ || (size_t) n * (size_t) cols * 2 > mqx_bytes_) return nullptr;
     if (require_mm_rows ? !mm_rows_active(cols) : !opt_.metal_optimize) return nullptr;
     drop_held_x();
     to_half(x, mqx_, cols, cols, n, st_);
@@ -17955,6 +18189,10 @@ const void* Engine::norm_proj_in(float* r, const float* add, const float* w, flo
     if (xn == xn_) clear_hip_xn_f16();
     const float eff_eps = eps < 0.0f ? rms_eps_ : eps;
 #if defined(STRATA_GPU_METAL)
+    if (!opt_.dump && !in_step_ && !recording_ && n >= kStageRows && mmq_ != nullptr &&
+        !prompt_lent_ && !work_lent_ && mm_rows_active(n_embd_) && (n_embd_ % 4) == 0 && xn != nullptr) {
+        ensure_metal_mqx_buffer();
+    }
     if (!opt_.dump && !in_step_ && !recording_ && n >= kStageRows && mmq_ != nullptr && mqx_ != nullptr &&
         !prompt_lent_ && !work_lent_ && mm_rows_active(n_embd_) && (n_embd_ % 4) == 0 && xn != nullptr &&
         (size_t) n * (size_t) n_embd_ * sizeof(uint16_t) <= mqx_bytes_) {
@@ -18016,6 +18254,10 @@ void Engine::dense_ffn_fused(const Dev& gate, const Dev& up, const Dev& down, co
         kernels::native_swiglu_quantize_q8_1(g_, u_, q8_, n_ff, n, st_);
         lin(down, h_, y, n, q8_);
         return;
+    }
+    if (!opt_.dump && !in_step_ && !recording_ && n >= kStageRows && mmq_ != nullptr &&
+        !prompt_lent_ && !work_lent_ && mm_rows_active(n_ff)) {
+        ensure_metal_mqx_buffer();
     }
     const bool down_takes_half =
         !opt_.dump && !in_step_ && !recording_ && n >= kStageRows &&
@@ -18144,7 +18386,10 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
             const bool keep = quantize_once() && same_x_ > 0 && mm_rows_active(w.n_in);
             const bool held = keep && held_x_ == x && held_xq_ != nullptr && held_cols_ == w.n_in && held_n_ == n;
             const void* xh = xq_is_half ? xq : (held ? held_xq_ : nullptr);
-            if (!xh) drop_held_x();
+            if (!xh) {
+                drop_held_x();
+                ensure_metal_mqx_buffer();
+            }
             if (gemm_bf16((const uint16_t*) w.p, x, xh, mqx_, mqx_bytes_, y, w.n_in, w.n_out, per, n, st_)) {
                 if (!xh) {
                     held_x_ = keep ? x : nullptr;
@@ -18289,6 +18534,10 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
 #endif
         const void* x_in = held ? held_xq_ : mqx_;
         if (!held) {
+#if defined(STRATA_GPU_METAL)
+            ensure_metal_mqx_buffer();
+            if (mqx_ == nullptr) throw std::logic_error("lin_raw: null mqx_ for Metal MMQ batch");
+#endif
             invalidate_mqx();
             float* xs = const_cast<float*>(x);
             if (guard) guard_half_sums(xs, w.n_in, w.n_in, n, hf_, st_);
@@ -29290,6 +29539,9 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
             throw KvFull("not enough VRAM for concurrent batch attention caches; existing rows are preserved");
     }
 #endif
+#if defined(STRATA_GPU_METAL)
+    if (total_rows_check >= kStageRows) take_prompt(total_rows_check);
+#endif
     const int home = bound_;
     const auto use = [&](int s) { hold(s); };
     struct RestoreBound {
@@ -30701,6 +30953,9 @@ void Engine::step_batch(const int* seqs, const int32_t* tokens, const int* row_c
         if (!ensure_vram_for_kv(total_kv_more, /*allow_reclaim=*/true, /*protect_seq=*/-1))
             throw KvFull("not enough VRAM for concurrent batch attention caches; existing rows are preserved");
     }
+#if defined(STRATA_GPU_METAL)
+    if (R >= kStageRows) take_prompt(R);
+#endif
 
     const int home = bound_;
     const auto use = [&](int s) { hold(s); };
@@ -32612,7 +32867,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
 #endif
     if (groups) return read_groups(marks, n_marks, turn, n);
     const size_t e_row = (size_t) n_embd_, r_row = (size_t) streams() * e_row, r_bytes = r_row * sizeof(float);
-    const size_t part = (size_t) std::max(streams(), draft_ ? 3 : 1) * rows_ * e_row;   // a call's rows of r_
+    const size_t part = (size_t) std::max(streams(), draft_ ? 3 : 1) * (size_t) buf_rows_ * e_row;   // a call's rows of r_
     float* const r0 = r_;
     const int64_t pos0 = pos_;
     const bool host = n_packs > 2;

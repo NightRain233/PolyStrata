@@ -950,8 +950,9 @@ bool q4_qsa_attend_nvfp4_gated_try(const float* q, const uint8_t* k_nvfp4, const
                                    int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
                                    const QsaKv2Seg* pfx = nullptr);
 
-/// Opt-in release of uncaptured QsaMppStore scratch at end_read() (STRATA_METAL_QSA_TOPK_PART_RELEASE=1, default OFF).
-/// Works on both Apple9/M4 and Apple10; never frees buffers that were touched during graph capture.
+/// Release uncaptured QsaMppStore scratch at end_read() (STRATA_METAL_QSA_TOPK_PART_RELEASE; default ON on
+/// verified Apple9 M4 when STRATA_METAL_AUTOTUNE is enabled, default OFF on Apple10 and unmeasured Apple9/older
+/// tiers; =0 disables, =1 forces). Never frees buffers that were touched during graph capture.
 bool q4_metal_qsa_topk_part_release_enabled() noexcept;
 void set_qsa_topk_part_release_for_test(int mode) noexcept;
 void metal_qsa_topk_part_release_scratch(void* stream);

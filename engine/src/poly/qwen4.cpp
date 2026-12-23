@@ -3411,6 +3411,7 @@ void Qwen4::assign_scratch() {
     v_ = at(layout.b[4]);
     att_ = at(layout.b[5]);
     if (buf_rows_ >= kStageRows) awork_ = at(layout.b[6]);
+    else awork_ = nullptr;
     idx_qraw_ = at(layout.b[7]);
     idx_q_ = at(layout.b[8]);
     idx_kraw_ = at(layout.b[9]);
@@ -3474,6 +3475,9 @@ void Qwen4::assign_scratch() {
     if (buf_rows_ >= kStageRows && (codes_read() || basinkv_q8_hot)) {
         work_halves_ = kQ8WorkRows * (size_t) n_kv_ * (size_t) head_dim_;
         q8w_ = fbuf((2 * work_halves_ + 1) / 2);
+    } else {
+        q8w_ = nullptr;
+        work_halves_ = 0;
     }
     if (kv_ring_alloc() > 0 || basinkv_on()) {
         part_out_ = fbuf(heads);
@@ -3492,14 +3496,18 @@ void Qwen4::assign_scratch() {
                                         : "unchanged (unsupported shape, architecture or shared memory)");
     }
 
-    const char* fa = std::getenv("STRATA_FATTN");
-    if (buf_rows_ >= kStageRows && !(fa && std::atoi(fa) == 0) && !fattn_) {
-        fattn_ = fattn_fits(head_dim_, n_head_, n_kv_, buf_rows_, score_floats_);
-    }
-    const char* fd = std::getenv("STRATA_FDEC");
-    if (!(fd && std::atoi(fd) == 0) && !fdec_) {
-        fdec_ = fdec_fits(head_dim_, n_head_, n_kv_, (int) opt_.max_context, score_floats_);
-        fdec_from_ = ((fd && std::atoi(fd) == 1) || fdec_xor_enabled()) ? 0 : 4096;
+    if (scratch_ != nullptr) {
+        const char* fa = std::getenv("STRATA_FATTN");
+        fattn_ = (buf_rows_ >= kStageRows && !(fa && std::atoi(fa) == 0))
+                     ? fattn_fits(head_dim_, n_head_, n_kv_, buf_rows_, score_floats_)
+                     : false;
+        const char* fd = std::getenv("STRATA_FDEC");
+        if (!(fd && std::atoi(fd) == 0)) {
+            fdec_ = fdec_fits(head_dim_, n_head_, n_kv_, (int) opt_.max_context, score_floats_);
+            fdec_from_ = ((fd && std::atoi(fd) == 1) || fdec_xor_enabled()) ? 0 : 4096;
+        } else {
+            fdec_ = false;
+        }
     }
     sg_ = fbuf(n);
 }
@@ -4340,6 +4348,9 @@ void Qwen4::gr_read(const GrWeights& w, const float* r_in, float* out_mixed, voi
     const Dev& w_first = w.down_inject.p ? w.down_inject : w.down;
     const bool q_first = needs_q8(w_first) && (n_embd_ % 32 == 0);
 #if defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_METAL)
+#if defined(STRATA_GPU_METAL)
+    if (n >= kStageRows) ensure_metal_mqx_buffer();
+#endif
     if (const int ht = gr_half_type(w_first, n); ht >= 0) {   // the norm writes xn's halves for the products of xn
         SameX same(*this);
         const bool no_xn = gr_no_xn(w);
@@ -4463,6 +4474,9 @@ void Qwen4::gr_read_after_write(const GrWeights& w, float* r_io, const float* bl
     const Dev& w_first = w.down_inject.p ? w.down_inject : w.down;
     const bool q_first = needs_q8(w_first) && (n_embd_ % 32 == 0);
 #if defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_METAL)
+#if defined(STRATA_GPU_METAL)
+    if (n >= kStageRows) ensure_metal_mqx_buffer();
+#endif
     if (const int ht = gr_half_type(w_first, n); ht >= 0) {
         SameX same(*this);
         const bool no_xn = gr_no_xn(w);
@@ -6802,6 +6816,9 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
         const float* a_src = B.beta_alpha.p ? (beta_alpha_ + v_heads_) : alpha_;
         const float* b_src = B.beta_alpha.p ? beta_alpha_ : beta_;
         const int ab_str = B.beta_alpha.p ? (2 * v_heads_) : v_heads_;
+        if (poly::metal_gdn_mpp_v2_fp16_out_enabled() && !recording_ && n >= kStageRows) {
+            ensure_metal_mqx_buffer();
+        }
         if (poly::metal_gdn_mpp_v2_fp16_out_enabled() && !recording_ && n >= kStageRows &&
             mqx_ != nullptr && mqx_bytes_ >= (size_t) n * (size_t) d_inner_ * 2 &&
             ((uintptr_t) mqx_ & 7u) == 0 && B.wo.p && B.wo.scale == 1.0f &&
@@ -6956,6 +6973,7 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
 
 #if defined(STRATA_GPU_METAL)
     if (metal_strided) {
+        if (!recording_ && !in_step_ && n >= kStageRows) ensure_metal_mqx_buffer();
         const bool wo_takes_half =
             !recording_ && !in_step_ && n >= kStageRows && mqx_ != nullptr &&
             mm_rows_active(d_inner_) &&
@@ -17281,6 +17299,9 @@ void Qwen4::moe_shared(const Layer& L, int il, int n) {
                 kernels::native_swiglu_quantize_q8_1(g_, u_, q8_, n_ff_shexp_, n, st_);
                 lin(L.sh_down, h_, sh_dst, n, q8_);
             } else {
+                if (metal_gdn_strided_enabled() && !recording_ && !in_step_ && n >= kStageRows) {
+                    ensure_metal_mqx_buffer();
+                }
                 const bool sh_takes_half =
                     metal_gdn_strided_enabled() && !recording_ && !in_step_ && n >= kStageRows && mqx_ != nullptr &&
                     mm_rows_active(n_ff_shexp_) &&

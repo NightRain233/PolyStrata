@@ -465,6 +465,7 @@ void Qwen35::assign_scratch() {
         v_ = at(layout.b[4]);
         att_ = at(layout.b[5]);
         if (buf_rows_ >= kStageRows) awork_ = at(layout.b[6]);
+        else awork_ = nullptr;
     } else {
         proj_ = fbuf(n * conv_dim_);
         qkv_ = fbuf(n * conv_dim_);
@@ -487,7 +488,10 @@ void Qwen35::assign_scratch() {
 #if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP)
         score_ = fbuf((size_t) chunk_ * n_head_ * opt_.max_context);   // else alloc_caches()'s
 #endif
-        if (!scratch_alias && buf_rows_ >= kStageRows) awork_ = fbuf(heads + heads / 2 + 1 + 3 * n * n_head_);   // a prompt batch's attention
+        if (!scratch_alias) {
+            if (buf_rows_ >= kStageRows) awork_ = fbuf(heads + heads / 2 + 1 + 3 * n * n_head_);   // a prompt batch's attention
+            else awork_ = nullptr;
+        }
 #if !defined(STRATA_GPU_METAL)
         const bool basinkv_q8_hot = basinkv_on() && basinkv_parse_hot_quant(opt_.basinkv_hot_quant) == BasinHotQuant::kQ8_0;
 #else
@@ -497,6 +501,9 @@ void Qwen35::assign_scratch() {
             // the K and V blocks a q8 prompt batch dequantizes, side by side; work_halves_ halves each
             work_halves_ = kQ8WorkRows * (size_t) n_kv_ * head_dim_;
             q8w_ = fbuf((2 * work_halves_ + 1) / 2);
+        } else {
+            q8w_ = nullptr;
+            work_halves_ = 0;
         }
     }
     if (kv_ring() > 0 || basinkv_on()) {
@@ -908,6 +915,9 @@ void Qwen35::gdn(Block& B, int n) {
         conv4_silu(proj_, B.past, fp(B.conv), qkv_, conv_dim_, n, st_,
                    snap_bits_ ? snap_at_ + (B.past - state_) : nullptr, rec_n_, snap_bits_);
 #if defined(STRATA_GPU_METAL)
+        if (metal_gdn_strided_enabled() && !recording_ && !in_step_ && !opt_.dump && n >= kStageRows) {
+            ensure_metal_mqx_buffer();
+        }
         const bool wo_takes_half =
             metal_gdn_strided_enabled() && !recording_ && !in_step_ && !opt_.dump && n >= kStageRows &&
             mqx_ != nullptr && mm_rows_active(B.wo.n_in) &&
@@ -2178,6 +2188,9 @@ void Qwen35::moe_shared(const Layer& L, int il, int n) {
         kernels::native_swiglu_quantize_q8_1(g_, u_, q8_, n_ff_shexp_, n, st_);
         lin(L.sh_down, h_, fo_, n, q8_);
     } else {
+        if (metal_gdn_strided_enabled() && !recording_ && !in_step_ && !opt_.dump && n >= kStageRows) {
+            ensure_metal_mqx_buffer();
+        }
         const bool sh_takes_half =
             metal_gdn_strided_enabled() && !recording_ && !in_step_ && !opt_.dump && n >= kStageRows &&
             mqx_ != nullptr && mm_rows_active(n_ff_shexp_) &&
